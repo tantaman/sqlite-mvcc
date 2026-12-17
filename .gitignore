@@ -20,5 +20,6 @@ build/
 *.audit
 benchmarks/upstream/
 .cloudflare/
+.wrangler/
 node_modules/
 web/r2-proxy/dist/
