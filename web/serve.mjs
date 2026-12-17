@@ -49,6 +49,18 @@ const ROUTES = {
   "/sqlite_mvcc.wasm": wasmFile,
 };
 
+const localConfigPath = path.join(__dirname, "serve.local.mjs");
+const extraConfig = fs.existsSync(localConfigPath)
+  ? (await import(new URL("./serve.local.mjs", import.meta.url))).getExtraConfig({
+      dirname: __dirname,
+      repoRoot,
+    })
+  : { routes: {}, wasmFiles: [], logs: () => [] };
+
+Object.assign(ROUTES, extraConfig.routes || {});
+const extraWasmFiles = extraConfig.wasmFiles || [];
+const wasmFileSet = new Set([wasmFile, ...extraWasmFiles]);
+
 if (!fs.existsSync(wasmFile)) {
   console.error(`Missing ${wasmFile}. Run \`make wasm\` first.`);
   process.exit(1);
@@ -73,6 +85,9 @@ function getWasmCache(file) {
 }
 
 const initial = getWasmCache(wasmFile);
+const initialExtras = extraWasmFiles
+  .filter((f) => fs.existsSync(f))
+  .map((f) => ({ file: f, cache: getWasmCache(f) }));
 
 const server = http.createServer((req, res) => {
   const urlPath = (req.url || "/").split("?")[0];
@@ -83,7 +98,7 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  if (filePath === wasmFile) {
+  if (wasmFileSet.has(filePath)) {
     const cache = getWasmCache(filePath);
     const ae = String(req.headers["accept-encoding"] || "");
     const headers = {
@@ -119,6 +134,9 @@ const server = http.createServer((req, res) => {
 
 server.listen(port, host, () => {
   console.log(`Kvist product site:       http://${host}:${port}/`);
+  for (const line of (extraConfig.logs ? extraConfig.logs(host, port) : [])) {
+    console.log(line);
+  }
   console.log(`Full-screen WASM CLI:     http://${host}:${port}/playground.html`);
   console.log(`Branching CLI Graph:      http://${host}:${port}/agents.html`);
   console.log(`CodeDB Proof Studio:      http://${host}:${port}/codedb.html`);
@@ -128,4 +146,12 @@ server.listen(port, host, () => {
     `${(initial.gz.length / 1024).toFixed(1)} KiB gzip | ` +
     `${(initial.br.length / 1024).toFixed(1)} KiB brotli`
   );
+  for (const { file, cache } of initialExtras) {
+    console.log(
+      `Serving ${path.relative(repoRoot, file)}: ` +
+      `${(cache.raw.length / 1024).toFixed(1)} KiB raw | ` +
+      `${(cache.gz.length / 1024).toFixed(1)} KiB gzip | ` +
+      `${(cache.br.length / 1024).toFixed(1)} KiB brotli`
+    );
+  }
 });
