@@ -57,7 +57,7 @@
             <li><a href="./agents.html">agents<span class="toc-arrow" aria-hidden="true">&#8599;</span></a></li>
             <li><a href="./codedb.html">codedb<span class="toc-arrow" aria-hidden="true">&#8599;</span></a></li>
             <li><a href="./playground.html">cli<span class="toc-arrow" aria-hidden="true">&#8599;</span></a></li>
-            <li><a href="https://github.com/tantaman/lang-maker/" target="_blank" rel="noopener noreferrer">github<span class="toc-arrow" aria-hidden="true">&#8599;</span></a></li>
+            <li><a href="https://github.com/tantaman/sqlite-mvcc/" target="_blank" rel="noopener noreferrer">github<span class="toc-arrow" aria-hidden="true">&#8599;</span></a></li>
           </ul>
         </div>
       </nav>
@@ -157,7 +157,7 @@ cc -O2 -Iinclude app.c build/libsqlite_mvcc.a -lpthread -lm -o app
 
         <h3>6. Static verification (#lang bedrock + Z3)</h3>
         <p>
-          The library is compiled from two typed layers in <a href="https://github.com/tantaman/lang-maker/" target="_blank" rel="noopener noreferrer"><code>lang-maker</code></a>. The storage core (<code>mvcc.rkt</code>, <code>btree.rkt</code>, <code>kbtree.rkt</code>, <code>cow-pager.rkt</code>, <code>branch.rkt</code>, <code>format.rkt</code>, <code>crc32.rkt</code>), SQL lexer/parser, S3 SigV4/HTTP/cache modules, and <code>sqlite-mvccd</code> HTTP/JSON/baton parsers are written in <code>#lang bedrock</code> with zero <code>unsafe</code> blocks; affine ownership, effects, and array/arithmetic bounds are proved by Z3 <code>QF_BV</code> before LLVM codegen. Query planning, execution, replication, and the C entry points live in <code>#lang bedrock/abi</code> with unsafe pointer ops audited in <code>build/sqlite_engine.audit</code>. Thin C11 adapters handle POSIX I/O, <code>kqueue</code>/<code>epoll</code>, sockets, and dynamic <code>dlopen(libcurl)</code> HTTPS/HTTP2.
+          The library is compiled from two typed layers in <a href="https://github.com/tantaman/sqlite-mvcc/" target="_blank" rel="noopener noreferrer"><code>sqlite-mvcc</code></a>. The storage core (<code>mvcc.rkt</code>, <code>btree.rkt</code>, <code>kbtree.rkt</code>, <code>cow-pager.rkt</code>, <code>branch.rkt</code>, <code>format.rkt</code>, <code>crc32.rkt</code>), SQL lexer/parser, S3 SigV4/HTTP/cache modules, and <code>sqlite-mvccd</code> HTTP/JSON/baton parsers are written in <code>#lang bedrock</code> with zero <code>unsafe</code> blocks; affine ownership, effects, and array/arithmetic bounds are proved by Z3 <code>QF_BV</code> before LLVM codegen. Query planning, execution, replication, and the C entry points live in <code>#lang bedrock/abi</code> with unsafe pointer ops audited in <code>build/sqlite_engine.audit</code>. Thin C11 adapters handle POSIX I/O, <code>kqueue</code>/<code>epoll</code>, sockets, and dynamic <code>dlopen(libcurl)</code> HTTPS/HTTP2.
         </p>
       </div>
     </section>
@@ -477,7 +477,7 @@ python3 benchmarks/compare.py --verify -n 5</code></pre>
           Status is <strong>early / beta</strong>. Check these differences before adopting:
         </p>
         <ul class="man-list">
-          <li><strong>Incompatible file format (Format 5).</strong> Opening a stock SQLite <code>.db</code> file fails safely with <code>SQLITE_NOTADB</code> (26) without modifying it. Dump and replay SQL to migrate.</li>
+          <li><strong>Incompatible file format (Format 6).</strong> Opening a stock SQLite <code>.db</code> file fails safely with <code>SQLITE_NOTADB</code> (26) without modifying it. Dump and replay SQL to migrate.</li>
           <li><strong>No custom virtual tables yet.</strong> <code>FTS3/4/5</code>, <code>R*Tree</code>, and <code>sqlite3_create_module</code> are not implemented; native full-text BM25 and vector search are built in via <code>CREATE INDEX ... USING fts(...)</code>, <code>USING vec_flat(...)</code>, and <code>USING vec_ivf(...)</code>.</li>
           <li><strong>SQL &amp; planner limits.</strong> Tables are capped at 64 columns; no <code>INSTEAD OF</code> triggers on views; <code>ANALYZE</code> is a no-op (no <code>sqlite_stat1</code>; the planner estimates index ranges directly).</li>
           <li><strong>C API omissions.</strong> No UTF-16 entry points, incremental blob I/O (<code>sqlite3_blob_*</code>), custom VFS registration (<code>sqlite3_vfs_*</code>), or <code>sqlite3_serialize</code> / <code>sqlite3_deserialize</code>.</li>
@@ -491,7 +491,7 @@ python3 benchmarks/compare.py --verify -n 5</code></pre>
       <h2>SEE ALSO</h2>
       <div class="man-body">
         <p class="name-line">
-          <a href="https://github.com/tantaman/lang-maker/" target="_blank" rel="noopener noreferrer">github.com/tantaman/lang-maker</a> (source repository),
+          <a href="https://github.com/tantaman/sqlite-mvcc/" target="_blank" rel="noopener noreferrer">github.com/tantaman/sqlite-mvcc</a> (source repository),
           <a href="./agents.html">agents.html</a> (branching CLI DAG),
           <a href="./playground.html">playground.html</a> (full-screen WASM CLI),
           <a href="./playground.html?source=r2-5g">5.5 GiB R2 OSS issue tracker</a>,

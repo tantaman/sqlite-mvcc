@@ -14,9 +14,44 @@ const IDB_STORE = "files";
 const LEADER_LOCK = "lang-maker-sqlite-mvcc-leader-v1";
 const RPC_CHANNEL = "lang-maker-sqlite-mvcc-rpc-v1";
 const WORKER_PROTOCOL_VERSION = 2;
+const COW_META_MAGIC = 0x4c4d434d; // "LMCM"
+const COW_FORMAT_VERSION = 6;
+const COW_PAGE_SIZE = 4096;
 const TAB_ID = globalThis.crypto?.randomUUID
   ? globalThis.crypto.randomUUID()
   : `tab-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
+function readBeU32(bytes, off) {
+  if (!bytes || bytes.length < off + 4) return null;
+  return (
+    ((bytes[off] << 24) >>> 0) |
+    (bytes[off + 1] << 16) |
+    (bytes[off + 2] << 8) |
+    bytes[off + 3]
+  ) >>> 0;
+}
+
+// Inspect pages 0 & 1 of a local CoW database file. Returns `{ incompatible: true, foundVersion, expectedVersion }`
+// only when the file carries our `LMCM` meta magic with an unsupported format version (never touches stock
+// SQLite 3 files or valid v6 databases where one of the two meta slots is current).
+export function inspectLocalCowFormat(page0Head, page1Head, expectedVersion = COW_FORMAT_VERSION) {
+  const m0 = readBeU32(page0Head, 0);
+  const v0 = readBeU32(page0Head, 4);
+  const m1 = readBeU32(page1Head, 0);
+  const v1 = readBeU32(page1Head, 4);
+
+  const has0 = m0 === COW_META_MAGIC && v0 !== null;
+  const has1 = m1 === COW_META_MAGIC && v1 !== null;
+  if (!has0 && !has1) return { incompatible: false };
+  if ((has0 && v0 === expectedVersion) || (has1 && v1 === expectedVersion)) {
+    return { incompatible: false, foundVersion: expectedVersion, expectedVersion };
+  }
+  return {
+    incompatible: true,
+    foundVersion: has0 ? v0 : v1,
+    expectedVersion,
+  };
+}
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -923,6 +958,35 @@ class OpfsVfs {
     return m ? m.size : 0;
   }
 
+  listFileNames() {
+    const names = new Set();
+    for (const name of this.handles.keys()) names.add(name);
+    for (const name of this.fallbackMem.keys()) names.add(name);
+    return Array.from(names);
+  }
+
+  readRange(vpath, off, len) {
+    if (isMemoryPath(vpath) || len <= 0) return new Uint8Array(0);
+    const name = normalizeName(vpath);
+    const h = this.handles.get(name);
+    if (h) {
+      try {
+        const sz = h.getSize();
+        const avail = Math.max(0, Math.min(len, sz - off));
+        if (avail <= 0) return new Uint8Array(0);
+        const buf = new Uint8Array(avail);
+        const n = h.read(buf, { at: off });
+        return n > 0 ? buf.subarray(0, n) : new Uint8Array(0);
+      } catch {
+        return new Uint8Array(0);
+      }
+    }
+    const m = this.fallbackMem.get(name);
+    if (!m) return new Uint8Array(0);
+    const avail = Math.max(0, Math.min(len, m.size - off));
+    return avail > 0 ? m.data.slice(off, off + avail) : new Uint8Array(0);
+  }
+
   async flushAll() {
     for (const h of this.handles.values()) {
       try { h.flush(); } catch {}
@@ -1121,6 +1185,18 @@ class IdbVfs {
     return f ? f.size : 0;
   }
 
+  listFileNames() {
+    return Array.from(this.files.keys());
+  }
+
+  readRange(vpath, off, len) {
+    if (isMemoryPath(vpath) || len <= 0) return new Uint8Array(0);
+    const f = this.files.get(normalizeName(vpath));
+    if (!f) return new Uint8Array(0);
+    const avail = Math.max(0, Math.min(len, f.size - off));
+    return avail > 0 ? f.data.slice(off, off + avail) : new Uint8Array(0);
+  }
+
   async flushAll() {
     const dirtyEntries = [];
     for (const [name, f] of this.files.entries()) {
@@ -1176,6 +1252,7 @@ let instance = null;
 let exp = null;
 let memory = null;
 let outChunks = [];
+const purgedIncompatibleDbs = new Map(); // normalizedName -> { foundVersion, expectedVersion }
 
 // Local tab preferences (persisted across leader failover).
 let myWasmUrl = "./sqlite_mvcc.wasm";
@@ -1421,10 +1498,58 @@ function applySessionLimits(dbPath) {
   }
 }
 
+async function resetIncompatibleLocalDb(vpath) {
+  if (!vfs || isMemoryPath(vpath) || isObjectPath(vpath)) return null;
+  const name = normalizeName(vpath);
+  const prior = purgedIncompatibleDbs.get(name);
+  if (prior) {
+    purgedIncompatibleDbs.delete(name);
+    return prior;
+  }
+  if (!vfs.exists(vpath)) return null;
+  const sz = vfs.fileSize(vpath);
+  if (sz < 8) return null;
+  const p0 = vfs.readRange(vpath, 0, 8);
+  const p1 = sz >= COW_PAGE_SIZE + 8 ? vfs.readRange(vpath, COW_PAGE_SIZE, 8) : null;
+  const info = inspectLocalCowFormat(p0, p1);
+  if (!info.incompatible) return null;
+  await vfs.deleteFile(vpath);
+  await vfs.deleteFile(`${vpath}-shm`);
+  return info;
+}
+
+async function purgeIncompatibleLocalFiles() {
+  if (!vfs || typeof vfs.listFileNames !== "function") return;
+  for (const name of vfs.listFileNames()) {
+    if (name.endsWith("-shm") || name.endsWith("-wal") || name.endsWith("-journal")) continue;
+    const sz = vfs.fileSize(name);
+    if (sz < 8) continue;
+    const p0 = vfs.readRange(name, 0, 8);
+    const p1 = sz >= COW_PAGE_SIZE + 8 ? vfs.readRange(name, COW_PAGE_SIZE, 8) : null;
+    const info = inspectLocalCowFormat(p0, p1);
+    if (info.incompatible) {
+      await vfs.deleteFile(name);
+      await vfs.deleteFile(`${name}-shm`);
+      purgedIncompatibleDbs.set(name, info);
+    }
+  }
+}
+
+function formatIncompatibleResetNotice(dbPath, resetInfo) {
+  return {
+    stream: 2,
+    text: `Notice: cleared incompatible local database ${dbPath} (CoW format v${resetInfo.foundVersion}; engine requires v${resetInfo.expectedVersion}).\n`,
+  };
+}
+
 async function openSessionDatabase(sess, dbPath, mode) {
   sess.dbPath = dbPath || "/demo.db";
   sess.pendingSql = "";
+  let resetInfo = null;
   if (!isObjectPath(sess.dbPath)) {
+    if (!isMemoryPath(sess.dbPath)) {
+      resetInfo = await resetIncompatibleLocalDb(sess.dbPath);
+    }
     await vfs.ensureOpenable(sess.dbPath);
   }
   exp.wasm_cli_session_select(sess.sid);
@@ -1445,7 +1570,9 @@ async function openSessionDatabase(sess, dbPath, mode) {
       await vfs.flushAll();
     }
   }
-  return { rc, chunks: takeChunks() };
+  const chunks = takeChunks();
+  if (resetInfo) chunks.unshift(formatIncompatibleResetNotice(sess.dbPath, resetInfo));
+  return { rc, chunks };
 }
 
 function trackModeChange(sess, text) {
@@ -1455,11 +1582,13 @@ function trackModeChange(sess, text) {
 
 async function prepareForOpenDotCmd(text) {
   const m = String(text || "").trim().match(/^\.open(?:\s+(\S+))?/i);
-  if (!m) return false;
+  if (!m) return { wasOpen: false, target: null, resetInfo: null };
+  let resetInfo = null;
   if (m[1] && !isMemoryPath(m[1]) && !isObjectPath(m[1])) {
+    resetInfo = await resetIncompatibleLocalDb(m[1]);
     await vfs.ensureOpenable(m[1]);
   }
-  return true;
+  return { wasOpen: true, target: m[1] || null, resetInfo };
 }
 
 function ensureFullSyncIfPersistent() {
@@ -1532,6 +1661,7 @@ async function bootLeaderEngine(wasmUrl) {
     if (!vfs) {
       vfs = await IdbVfs.create();
     }
+    await purgeIncompatibleLocalFiles();
   }
   if (!instance) {
     instantiateWasm();
@@ -1600,11 +1730,12 @@ async function leaderHandleCommand(peerId, type, data = {}) {
     if (type === "evalLine") {
       const line = String(data.line ?? "");
       const inCont = Boolean(sess.pendingSql) || exp.wasm_cli_in_continuation() !== 0;
-      let wasOpen = false;
+      let openPrep = { wasOpen: false, target: null, resetInfo: null };
       if (!inCont) {
-        wasOpen = await prepareForOpenDotCmd(line);
+        openPrep = await prepareForOpenDotCmd(line);
         trackModeChange(sess, line);
       }
+      const wasOpen = openPrep.wasOpen;
       const isRemote = isObjectPath(sess.dbPath);
       const trimmedLine = line.trim();
       const isDotOrEmpty = !inCont && (!trimmedLine || trimmedLine.startsWith("."));
@@ -1671,6 +1802,9 @@ async function leaderHandleCommand(peerId, type, data = {}) {
       await vfs.flushAll();
       const elapsedMs = performance.now() - t0;
       const chunks = takeChunks();
+      if (openPrep.resetInfo) {
+        chunks.unshift(formatIncompatibleResetNotice(openPrep.target || sess.dbPath, openPrep.resetInfo));
+      }
       const r2Query = httpObjStore.takeQueryStats();
       if (r2Query.budgetExceeded) {
         chunks.push({
@@ -1685,7 +1819,8 @@ async function leaderHandleCommand(peerId, type, data = {}) {
 
     if (type === "exec") {
       const input = String(data.input ?? "");
-      const wasOpen = await prepareForOpenDotCmd(input);
+      const openPrep = await prepareForOpenDotCmd(input);
+      const wasOpen = openPrep.wasOpen;
       trackModeChange(sess, input);
       const isRemote = isObjectPath(sess.dbPath);
       const isDot = input.trim().startsWith(".");
@@ -1718,6 +1853,9 @@ async function leaderHandleCommand(peerId, type, data = {}) {
       await vfs.flushAll();
       const elapsedMs = performance.now() - t0;
       const chunks = takeChunks();
+      if (openPrep.resetInfo) {
+        chunks.unshift(formatIncompatibleResetNotice(openPrep.target || sess.dbPath, openPrep.resetInfo));
+      }
       const r2Query = httpObjStore.takeQueryStats();
       const truncated = isRemote && !wasOpen && !isDot &&
         typeof exp.wasm_cli_last_truncated === "function" && exp.wasm_cli_last_truncated() !== 0;
