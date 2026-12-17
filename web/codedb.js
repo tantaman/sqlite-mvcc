@@ -3,7 +3,7 @@
 // alpha-canonicalized Z3 QF_BV proof ledger, code FTS, 32-dim vectors,
 // live visual Swarm DAG, zero-copy agent branches, semantic race detection, and 3-way merge.
 
-const worker = new Worker("./agents-worker.js", { type: "module" });
+const worker = new Worker("./agents-worker.js?v=6", { type: "module" });
 let reqId = 1;
 const pending = new Map();
 
@@ -1808,7 +1808,7 @@ async function boot(mode = "init", { autoStartDemo = false } = {}) {
   story.step = 0;
   story.ctx = {};
 
-  const info = await rpc(mode, { wasmUrl: "./sqlite_mvcc.wasm" });
+  const info = await rpc(mode, { wasmUrl: "./sqlite_mvcc.wasm?v=6" });
   if (!info.ok) {
     $dot.className = "live-dot err";
     $telemetry.textContent = `wasm boot failed: ${info.error}`;

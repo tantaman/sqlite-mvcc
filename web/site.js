@@ -541,7 +541,7 @@ const $btnClear = document.getElementById("pg-btn-clear");
 const $btnReset = document.getElementById("pg-btn-reset");
 const $fullLink = document.getElementById("pg-fullscreen-link");
 
-const worker = new Worker("./worker.js", { type: "module" });
+const worker = new Worker("./worker.js?v=6", { type: "module" });
 let nextMsgId = 1;
 const pending = new Map();
 let busy = true;
@@ -992,7 +992,7 @@ $term.addEventListener("click", () => {
   try {
     const initDbPath = sourceToDbPath(currentSource);
     const res = await rpc("init", {
-      wasmUrl: "./sqlite_mvcc.wasm",
+      wasmUrl: "./sqlite_mvcc.wasm?v=6",
       dbPath: initDbPath,
       mode: "box",
     });

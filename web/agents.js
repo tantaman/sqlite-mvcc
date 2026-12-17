@@ -4,7 +4,7 @@
 //   - Merging snapshots the target into a dimmed read-only time-travel pane (`?snapshot=`)
 //     and spawns the new live target pane below both incoming branches (zero backward arrows!).
 
-const worker = new Worker("./agents-worker.js", { type: "module" });
+const worker = new Worker("./agents-worker.js?v=6", { type: "module" });
 let reqId = 1;
 const pending = new Map();
 
@@ -1342,7 +1342,7 @@ async function initOrReset(type) {
   $paneLayer.innerHTML = "";
   $edgeLayer.innerHTML = "";
 
-  const info = await rpc(type, { wasmUrl: "./sqlite_mvcc.wasm" });
+  const info = await rpc(type, { wasmUrl: "./sqlite_mvcc.wasm?v=6" });
   if (!info.ok) {
     $statusDot.className = "live-dot err";
     $telemetry.textContent = `wasm boot failed: ${info.error}`;

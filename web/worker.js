@@ -11,12 +11,19 @@ const te = new TextEncoder();
 const OPFS_SUBDIR = "lang-maker-sqlite-mvcc";
 const IDB_NAME = "lang-maker-sqlite-mvcc-vfs";
 const IDB_STORE = "files";
-const LEADER_LOCK = "lang-maker-sqlite-mvcc-leader-v1";
-const RPC_CHANNEL = "lang-maker-sqlite-mvcc-rpc-v1";
-const WORKER_PROTOCOL_VERSION = 2;
 const COW_META_MAGIC = 0x4c4d434d; // "LMCM"
 const COW_FORMAT_VERSION = 6;
 const COW_PAGE_SIZE = 4096;
+const LEGACY_LEADER_LOCKS = ["lang-maker-sqlite-mvcc-leader-v1"];
+const LEADER_LOCK = `lang-maker-sqlite-mvcc-leader-v${COW_FORMAT_VERSION}`;
+const RPC_CHANNEL = `lang-maker-sqlite-mvcc-rpc-v${COW_FORMAT_VERSION}`;
+const WORKER_PROTOCOL_VERSION = 3;
+export const WORKER_COORD_CONFIG = Object.freeze({
+  leaderLock: LEADER_LOCK,
+  rpcChannel: RPC_CHANNEL,
+  protocolVersion: WORKER_PROTOCOL_VERSION,
+  cowFormatVersion: COW_FORMAT_VERSION,
+});
 const TAB_ID = globalThis.crypto?.randomUUID
   ? globalThis.crypto.randomUUID()
   : `tab-${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -472,10 +479,19 @@ function hex16(v) {
   return BigInt(v).toString(16).padStart(16, "0");
 }
 
-class HttpObjStore {
+// Bypass browser HTTP disk cache (including RFC 9111 heuristic caching on objects
+// previously served without `Cache-Control: no-store`) for mutable `meta/*` reads
+// without adding CORS-preflighted request headers.
+export function appendCacheBustParam(url, token) {
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}_cb=${encodeURIComponent(String(token))}`;
+}
+
+export class HttpObjStore {
   constructor() {
     this.stores = new Map(); // handle -> { baseUrl, writable, chunkCache, httpGets, cacheHits, httpBytes, casPuts, casConflicts, segPuts }
     this.nextHandle = 1;
+    this.reqNonce = 0;
     this.queryGets = 0;
     this.queryCacheHits = 0;
     this.queryBytes = 0;
@@ -641,7 +657,10 @@ class HttpObjStore {
   getHead(h, inmEtag) {
     const st = this.stores.get(h);
     if (!st) return { status: -1 };
-    const url = `${st.baseUrl}/${st.headRelKey}`;
+    const url = appendCacheBustParam(
+      `${st.baseUrl}/${st.headRelKey}`,
+      `v${COW_FORMAT_VERSION}_${Date.now()}_${++this.reqNonce}`
+    );
     const headers = inmEtag ? { "If-None-Match": inmEtag } : null;
     const res = this._syncGet(url, headers);
     st.httpGets++;
@@ -660,7 +679,10 @@ class HttpObjStore {
     const st = this.stores.get(h);
     if (!st || !relKey) return { status: -1 };
     const cleanRel = relKey.replace(/^\/+/, "");
-    const url = `${st.baseUrl}/${cleanRel}`;
+    const url = appendCacheBustParam(
+      `${st.baseUrl}/${cleanRel}`,
+      `v${COW_FORMAT_VERSION}_${Date.now()}_${++this.reqNonce}`
+    );
     const res = this._syncGet(url, null);
     st.httpGets++;
     this.queryGets++;
@@ -789,7 +811,10 @@ class OpfsVfs {
 
     // Retry briefly on NoModificationAllowedError during leader failover while
     // the closing leader tab's OPFS sync handles finish tearing down.
-    const maxAttempts = 12;
+    // If an older-format tab still holds a legacy leader lock, fail fast so we
+    // fall back to IndexedDB immediately (keeping remote S3 demos instant).
+    const legacyHeld = await hasLegacyLeaderLock();
+    const maxAttempts = legacyHeld ? 1 : 12;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const vfs = new OpfsVfs(dir);
       try {
@@ -1255,9 +1280,19 @@ let outChunks = [];
 const purgedIncompatibleDbs = new Map(); // normalizedName -> { foundVersion, expectedVersion }
 
 // Local tab preferences (persisted across leader failover).
-let myWasmUrl = "./sqlite_mvcc.wasm";
+let myWasmUrl = `./sqlite_mvcc.wasm?v=${COW_FORMAT_VERSION}`;
 let myDbPath = "/demo.db";
 let myMode = "box";
+
+async function hasLegacyLeaderLock() {
+  if (!self.navigator?.locks?.query) return false;
+  try {
+    const state = await navigator.locks.query();
+    return (state.held || []).some((l) => LEGACY_LEADER_LOCKS.includes(l.name));
+  } catch {
+    return false;
+  }
+}
 
 // Cross-tab leader/follower state.
 let role = "none"; // "none" | "electing" | "leader" | "follower"
@@ -1471,6 +1506,7 @@ function collectStatusFor(peerId) {
   return {
     version: exp ? readCStr(exp.wasm_cli_version()) : "",
     protocolVersion: WORKER_PROTOCOL_VERSION,
+    cowFormatVersion: COW_FORMAT_VERSION,
     storage: isRemote ? (isWritableRemote ? "R2 (read-write)" : "R2 (read-only)") : (vfs ? vfs.kind : "none"),
     isRemote,
     isWritableRemote,
@@ -1547,10 +1583,13 @@ async function openSessionDatabase(sess, dbPath, mode) {
   sess.pendingSql = "";
   let resetInfo = null;
   if (!isObjectPath(sess.dbPath)) {
+    await vfs.ensureOpenable(sess.dbPath);
     if (!isMemoryPath(sess.dbPath)) {
       resetInfo = await resetIncompatibleLocalDb(sess.dbPath);
+      if (resetInfo) {
+        await vfs.ensureOpenable(sess.dbPath);
+      }
     }
-    await vfs.ensureOpenable(sess.dbPath);
   }
   exp.wasm_cli_session_select(sess.sid);
   takeChunks();
@@ -1585,8 +1624,11 @@ async function prepareForOpenDotCmd(text) {
   if (!m) return { wasOpen: false, target: null, resetInfo: null };
   let resetInfo = null;
   if (m[1] && !isMemoryPath(m[1]) && !isObjectPath(m[1])) {
-    resetInfo = await resetIncompatibleLocalDb(m[1]);
     await vfs.ensureOpenable(m[1]);
+    resetInfo = await resetIncompatibleLocalDb(m[1]);
+    if (resetInfo) {
+      await vfs.ensureOpenable(m[1]);
+    }
   }
   return { wasOpen: true, target: m[1] || null, resetInfo };
 }
@@ -1644,7 +1686,7 @@ function broadcastDbState(sourcePeerId, reason) {
 
 async function bootLeaderEngine(wasmUrl) {
   if (!wasmModule) {
-    const resp = await fetch(wasmUrl);
+    const resp = await fetch(wasmUrl, { cache: "no-cache" });
     if (!resp.ok) {
       throw new Error(`Failed to fetch ${wasmUrl}: HTTP ${resp.status}`);
     }
@@ -2123,7 +2165,7 @@ function setupBroadcastChannel() {
 }
 
 async function initWithCoordination(wasmUrl, dbPath, mode) {
-  myWasmUrl = wasmUrl || "./sqlite_mvcc.wasm";
+  myWasmUrl = wasmUrl || `./sqlite_mvcc.wasm?v=${COW_FORMAT_VERSION}`;
   myDbPath = dbPath || "/demo.db";
   myMode = mode || "box";
 

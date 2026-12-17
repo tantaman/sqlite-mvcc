@@ -12,7 +12,12 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { inspectLocalCowFormat } from "../../web/worker.js";
+import {
+  appendCacheBustParam,
+  HttpObjStore,
+  inspectLocalCowFormat,
+  WORKER_COORD_CONFIG,
+} from "../../web/worker.js";
 import {
   COW_FRAME_HDR_SIZE,
   COW_META_MAGIC,
@@ -85,6 +90,95 @@ function makeMetaHeadStub(magic, ver) {
   assert.equal(r4.foundVersion, 4);
 
   console.log("  [PASS] 1. web/worker.js inspectLocalCowFormat unit checks");
+}
+
+// ============================================================================
+// 1b. Unit Tests for S3/R2 Cache-Busting & Format-Versioned Leader Coordination
+// ============================================================================
+
+{
+  // Format-versioned leader lock & BroadcastChannel prevent v6 tabs from following stale v5 tabs
+  assert.equal(WORKER_COORD_CONFIG.cowFormatVersion, 6);
+  assert.equal(WORKER_COORD_CONFIG.leaderLock, "lang-maker-sqlite-mvcc-leader-v6");
+  assert.equal(WORKER_COORD_CONFIG.rpcChannel, "lang-maker-sqlite-mvcc-rpc-v6");
+  assert.ok(WORKER_COORD_CONFIG.protocolVersion >= 3);
+
+  // appendCacheBustParam handles bare URLs and URLs with existing query strings
+  assert.equal(
+    appendCacheBustParam("https://example.r2.dev/demo/meta/head", "v6_1"),
+    "https://example.r2.dev/demo/meta/head?_cb=v6_1"
+  );
+  assert.equal(
+    appendCacheBustParam("https://example.r2.dev/demo/meta/head?foo=1", "v6_2"),
+    "https://example.r2.dev/demo/meta/head?foo=1&_cb=v6_2"
+  );
+
+  // Mock synchronous XMLHttpRequest to verify HttpObjStore cache-busting on mutable meta/*
+  // reads vs clean URLs on immutable seg/*.cow reads and PUTs.
+  const calls = [];
+  const origXHR = globalThis.XMLHttpRequest;
+  globalThis.XMLHttpRequest = class MockXHR {
+    constructor() {
+      this.headers = {};
+      this.status = 200;
+      this.response = new Uint8Array([1, 2, 3, 4]).buffer;
+      this._etag = '"etag-1"';
+    }
+    open(method, url, asyncFlag) {
+      assert.equal(asyncFlag, false);
+      this.method = method;
+      this.url = url;
+    }
+    setRequestHeader(k, v) {
+      this.headers[k] = v;
+    }
+    getResponseHeader(name) {
+      return name.toLowerCase() === "etag" ? this._etag : "";
+    }
+    send(body) {
+      calls.push({ method: this.method, url: this.url, headers: { ...this.headers }, body });
+    }
+  };
+
+  try {
+    const store = new HttpObjStore();
+    const h = store.open("s3://pub-example.r2.dev/issues5g?rw=1");
+    assert.ok(h > 0);
+
+    // Unconditional getHead: unique _cb query param, zero custom request headers (simple CORS GET)
+    const r1 = store.getHead(h, "");
+    assert.equal(r1.status, 4);
+    const r2 = store.getHead(h, '"etag-1"');
+    assert.equal(r2.status, 4);
+    assert.match(calls[0].url, /^https:\/\/pub-example\.r2\.dev\/issues5g\/meta\/head\?_cb=v6_\d+_\d+$/);
+    assert.deepEqual(calls[0].headers, {});
+    assert.match(calls[1].url, /^https:\/\/pub-example\.r2\.dev\/issues5g\/meta\/head\?_cb=v6_\d+_\d+$/);
+    assert.notEqual(calls[0].url, calls[1].url, "consecutive getHead calls must use distinct cache-bust tokens");
+    assert.deepEqual(calls[1].headers, { "If-None-Match": '"etag-1"' });
+
+    // getMeta: also cache-busted with unique _cb query param
+    const rm = store.getMeta(h, "meta/registry");
+    assert.equal(rm.status, 4);
+    assert.match(calls[2].url, /^https:\/\/pub-example\.r2\.dev\/issues5g\/meta\/registry\?_cb=v6_\d+_\d+$/);
+    assert.deepEqual(calls[2].headers, {});
+
+    // readPage on immutable segment: NO cache-bust param so browser & edge caching work
+    const dst = new Uint8Array(4096);
+    const rp = store.readPage(h, 0x1234n, 0, dst);
+    assert.equal(rp, 4);
+    assert.equal(calls[3].url, "https://pub-example.r2.dev/issues5g/seg/0000000000001234.cow");
+    assert.equal(calls[3].headers.Range, "bytes=0-65535");
+
+    // casHead PUT: clean URL without _cb
+    const rc = store.casHead(h, '"etag-1"', new Uint8Array(4096));
+    assert.equal(rc.status, 0);
+    assert.equal(calls[4].method, "PUT");
+    assert.equal(calls[4].url, "https://pub-example.r2.dev/issues5g/meta/head");
+  } finally {
+    globalThis.XMLHttpRequest = origXHR;
+  }
+
+  console.log("  [PASS] 1b. web/worker.js R2 meta cache-busting & v6 leader coordination checks");
 }
 
 // ============================================================================

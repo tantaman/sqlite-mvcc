@@ -577,7 +577,7 @@
     const $acHint = document.getElementById("ac-hint");
     const $statusLine = document.getElementById("status-line");
 
-    const worker = new Worker("./worker.js", { type: "module" });
+    const worker = new Worker("./worker.js?v=6", { type: "module" });
     let nextMsgId = 1;
     const pending = new Map();
     let busy = true;
@@ -1112,7 +1112,7 @@
       try {
         const initDbPath = sourceToDbPath(currentSource);
         const res = await rpc("init", {
-          wasmUrl: "./sqlite_mvcc.wasm",
+          wasmUrl: "./sqlite_mvcc.wasm?v=6",
           dbPath: initDbPath,
           mode: "box",
         });
