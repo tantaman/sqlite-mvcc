@@ -982,10 +982,13 @@ wasm-fast:
 wasm-bench: wasm wasm-fast
 	node benchmarks/wasm_bench.mjs --mvcc-oz $(WASM_BIN) --mvcc-o3 $(WASM_FAST_BIN)
 
+PAGES_SITE_EXTRA_STAGE ?=
+
 pages-site: $(WASM_BIN) web/index.html web/playground.html web/agents.html web/agents.js web/agents-worker.js web/codedb.html web/codedb.js web/codedb-seed.json web/styles.css web/site.js web/worker.js web/og.png web/og-cli.png web/og-agents.png
 	@rm -rf $(BUILD_DIR)/site
 	@mkdir -p $(BUILD_DIR)/site
 	cp web/index.html web/playground.html web/agents.html web/agents.js web/agents-worker.js web/codedb.html web/codedb.js web/codedb-seed.json web/styles.css web/site.js web/worker.js web/og.png web/og-cli.png web/og-agents.png $(WASM_BIN) $(BUILD_DIR)/site/
+	$(if $(PAGES_SITE_EXTRA_STAGE),$(PAGES_SITE_EXTRA_STAGE))
 	touch $(BUILD_DIR)/site/.nojekyll
 
 cf-deploy: pages-site
@@ -1000,3 +1003,5 @@ web: $(WASM_BIN)
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+-include Makefile.local
