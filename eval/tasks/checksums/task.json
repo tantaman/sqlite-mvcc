@@ -1,0 +1,22 @@
+{
+  "id": "checksums",
+  "title": "Adler-32 and FNV-1a checksums",
+  "difficulty": "easy",
+  "tags": ["bytes", "arithmetic", "throughput"],
+  "api": [
+    {"name": "adler32", "ret": "u32",
+     "params": [{"name": "buf", "type": "in:u8", "len": "len"}, {"name": "len", "type": "u64"}],
+     "doc": "Adler-32 checksum (RFC 1950) of buf[0..len). adler32 of the empty input is 1."},
+    {"name": "fnv1a64", "ret": "u64",
+     "params": [{"name": "buf", "type": "in:u8", "len": "len"}, {"name": "len", "type": "u64"}],
+     "doc": "64-bit FNV-1a hash of buf[0..len): offset basis 0xcbf29ce484222325, prime 0x100000001b3."}
+  ],
+  "followup_api": [
+    {"name": "adler32_update", "ret": "u32",
+     "params": [{"name": "adler", "type": "u32"}, {"name": "buf", "type": "in:u8", "len": "len"}, {"name": "len", "type": "u64"}],
+     "doc": "Continues an Adler-32 checksum: adler32_update(adler32(a), b) == adler32(a ++ b), and\nadler32_update(1, x) == adler32(x)."},
+    {"name": "crc32", "ret": "u32",
+     "params": [{"name": "buf", "type": "in:u8", "len": "len"}, {"name": "len", "type": "u64"}],
+     "doc": "CRC-32 (IEEE 802.3, as in zlib/PNG/gzip: reflected polynomial 0xEDB88320,\ninitial value 0xFFFFFFFF, final XOR 0xFFFFFFFF) of buf[0..len)."}
+  ]
+}

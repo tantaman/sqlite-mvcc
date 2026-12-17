@@ -1,0 +1,1174 @@
+;; Result sets, CTE scopes and the expression evaluator.
+
+(define-fn (rs-init [rs : (Ptr ResultSet)]) -> Unit
+  (memset rs 0 (size-of (deref rs))))
+
+;; Transfer the vector descriptor across the ABI. The checked owner
+;; consumes cells and keeps every row's Val array stable across growth.
+(define-fn (rs-detach [rs : (Ptr ResultSet)]) -> SqlResultRows
+  (when rs.borrowed-rows (abort))
+  (var [owner : SqlResultRows] (init rs.rows rs.nrows rs.cap-rows))
+  (set! rs.rows null)
+  (set! rs.nrows 0)
+  (set! rs.cap-rows 0)
+  (return owner))
+
+(define-fn (rs-attach [rs : (Ptr ResultSet)] [owner : (Ptr SqlResultRows)]) -> Unit
+  (set! rs.rows owner.rows)
+  (set! rs.nrows owner.len)
+  (set! rs.cap-rows owner.cap)
+  (memset owner 0 (sizeof SqlResultRows)))
+
+(define-fn (rs-release-rows [rs : (Ptr ResultSet)]) -> Unit
+  (when rs.borrowed-rows
+    (set! rs.borrowed-rows #f)
+    (set! rs.rows null)
+    (set! rs.nrows 0)
+    (set! rs.cap-rows 0)
+    (return))
+  (var [owner : SqlResultRows] (rs-detach rs))
+  (mvcc_results_drop (addr owner)))
+
+(define-fn (rs-detach-cols [rs : (Ptr ResultSet)]) -> SqlResultColumns
+  (var [cols : SqlResultColumns] (init rs.cols (cast u64 rs.ncols)))
+  (set! rs.cols null)
+  (set! rs.ncols 0)
+  (return cols))
+
+(define-fn (rs-attach-cols [rs : (Ptr ResultSet)] [cols : (Ptr SqlResultColumns)]) -> Unit
+  (set! rs.cols cols.ptr)
+  (set! rs.ncols (cast i32 cols.len))
+  (memset cols 0 (sizeof SqlResultColumns)))
+
+(define-fn (rs-free [rs : (Ptr ResultSet)]) -> Unit
+  (when (not rs) (return))
+  (when rs.cols
+    (var [cols : SqlResultColumns] (rs-detach-cols rs))
+    (mvcc_columns_drop (addr cols)))
+  (rs-release-rows rs)
+  (rs-init rs))
+
+(define-fn (rs-limit [rs : (Ptr ResultSet)] [off : u64] [keep : u64]) -> Unit
+  (var [owner : SqlResultRows] (rs-detach rs))
+  (when (not (mvcc_results_limit (addr owner) off keep)) (abort))
+  (rs-attach rs (addr owner)))
+
+;; Keep the rejected rows in the suffix until the filter succeeds.
+;; On evaluation failure rs-free can still drop the entire result.
+(define-fn (rs-swap [rs : (Ptr ResultSet)] [i : u64] [j : u64]) -> Unit
+  (when (= i j) (return))
+  (var [owner : SqlResultRows] (rs-detach rs))
+  (when (not (mvcc_results_swap (addr owner) i j)) (abort))
+  (rs-attach rs (addr owner)))
+
+(define-fn (rs-append [dst : (Ptr ResultSet)] [src : (Ptr ResultSet)]
+                      [off : u64] [keep-id : bool]) -> Unit
+  (when (or (= dst src) (!= dst.ncols src.ncols)) (abort))
+  (var [to : SqlResultRows] (rs-detach dst))
+  (var [from : SqlResultRows] (rs-detach src))
+  (when (not (mvcc_results_append (addr to) (addr from) off keep-id)) (abort))
+  (rs-attach src (addr from))
+  (rs-attach dst (addr to)))
+
+(define-fn (rs-clear-rows [rs : (Ptr ResultSet)]) -> Unit
+  (when (not rs) (return))
+  (if rs.borrowed-rows (rs-release-rows rs) (rs-limit rs 0 0)))
+
+(define-fn (rs-reserve [rs : (Ptr ResultSet)] [capacity : u64]) -> Unit
+  (var [owner : SqlResultRows] (rs-detach rs))
+  (mvcc_results_reserve (addr owner) capacity)
+  (rs-attach rs (addr owner)))
+
+(define-fn (rs-set-cols [rs : (Ptr ResultSet)] [ncols : i32]) -> Unit
+  (when (< ncols 0) (abort))
+  (var [cols : SqlResultColumns] (rs-detach-cols rs))
+  (mvcc_columns_init (addr cols) (cast u64 ncols))
+  (rs-attach-cols rs (addr cols)))
+
+(define-fn (rs-col-name [rs : (Ptr ResultSet)] [i : i32] [name : (Ptr u8)]) -> Unit
+  (unless (mvcc_column_name rs.cols (cast u64 rs.ncols) (cast u64 i)
+            (if name name (addr g_empty_byte)) (if name (strlen name) 0) (!= name null))
+    (abort)))
+
+(define-fn (rs-qualify [rs : (Ptr ResultSet)] [lbl : (Ptr u8)] [view : bool]) -> Unit
+  (mvcc_columns_qualify rs.cols (cast u64 rs.ncols) lbl (strlen lbl) view))
+
+(define-fn (rs-set-col [rs : (Ptr ResultSet)] [i : i32] [tbl : (Ptr u8)] [name : (Ptr u8)]
+                       [aff : u8] [coll : u8] [rowid : bool] [hidden : bool]) -> Unit
+  (unless (mvcc_column_set rs.cols (cast u64 rs.ncols) (cast u64 i)
+            (if tbl tbl (addr g_empty_byte)) (if tbl (strlen tbl) 0) (!= tbl null)
+            (if name name (addr g_empty_byte)) (if name (strlen name) 0) (!= name null)
+            aff coll rowid hidden)
+    (abort)))
+
+(define-fn (rs-table-cols [rs : (Ptr ResultSet)] [start : i32] [tm : (Ptr TableMeta)]
+                          [lbl : (Ptr u8)] [hidden : bool]) -> Unit
+  (var [none : SqlCollations] (init 0))
+  (unless (mvcc_columns_table rs.cols (cast u64 rs.ncols) (cast u64 start)
+            tm.owner lbl (strlen lbl) hidden
+            (if g_active_coll_db (addr g_active_coll_db.coll-names) (addr none)))
+    (abort)))
+
+(define-fn (rs-copy-cols [rs : (Ptr ResultSet)] [start : i32] [src : (Ptr ResultSet)]
+                         [skip : u64]) -> Unit
+  (unless (mvcc_columns_copy rs.cols (cast u64 rs.ncols) (cast u64 start)
+            src.cols (cast u64 src.ncols) skip)
+    (abort)))
+
+(define-fn (rs-own-cell [v : (Ptr Val)]) -> Unit #:inline never
+  (set! (deref v) (val-own (deref v))))
+
+(define-fn (rs-new-row [width : i32]) -> Row
+  (when (< width 0) (abort))
+  (var [row : Row] (init))
+  (mvcc_result_row_init (addr row) (cast u64 width))
+  (return row))
+
+(define-fn (rs-push-owned-row [rs : (Ptr ResultSet)] [row : (Ptr Row)]) -> Unit
+  (when (!= row.width (cast u64 rs.ncols)) (abort))
+  (for ((var [i : u64] 0) (< i row.width) (inc! i))
+    (when (unlikely (field (at row.vals i) borrowed))
+      (rs-own-cell (addr (at row.vals i)))))
+  (var [owner : SqlResultRows] (rs-detach rs))
+  (mvcc_results_push (addr owner) row)
+  (rs-attach rs (addr owner)))
+
+(define-fn (rs-push-owned-row-id [rs : (Ptr ResultSet)] [row : (Ptr Row)]
+                                 [rowid : i64] [has-rowid : bool]) -> Unit
+  (set! row.rowid rowid)
+  (set! row.has-rowid has-rowid)
+  (rs-push-owned-row rs row))
+
+(define-fn (rs-alloc-row [rs : (Ptr ResultSet)] [rowid : i64] [has-rowid : bool]) -> (Ptr Val)
+  (when (< rs.ncols 0) (abort))
+  (var [owner : SqlResultRows] (rs-detach rs))
+  (mvcc_results_alloc_row (addr owner) (cast u64 rs.ncols) rowid has-rowid)
+  (rs-attach rs (addr owner))
+  (return (field (at rs.rows (- rs.nrows 1)) vals)))
+
+(define-fn (rs-pop-row [rs : (Ptr ResultSet)]) -> Unit
+  (var [owner : SqlResultRows] (rs-detach rs))
+  (mvcc_results_pop (addr owner))
+  (rs-attach rs (addr owner)))
+
+(define-fn (rs-push-empty [rs : (Ptr ResultSet)]) -> Unit
+  (when (!= rs.ncols 0) (abort))
+  (var [owner : SqlResultRows] (rs-detach rs))
+  (mvcc_results_push_empty (addr owner))
+  (rs-attach rs (addr owner)))
+
+(define-fn (rs-push-clone [dst : (Ptr ResultSet)] [src : (Ptr ResultSet)]
+                          [slot : u64] [keep-id : bool]) -> Unit
+  (var [to : SqlResultRows] (rs-detach dst))
+  (var [from : SqlResultRows] (init src.rows src.nrows src.cap-rows))
+  (unless (mvcc_results_push_clone (addr to) (addr from) slot keep-id) (abort))
+  (rs-attach dst (addr to)))
+
+(define-fn (rs-clone-all [dst : (Ptr ResultSet)] [src : (Ptr ResultSet)]) -> Unit
+  (var [to : SqlResultRows] (rs-detach dst))
+  (var [from : SqlResultRows] (init src.rows src.nrows src.cap-rows))
+  (mvcc_results_clone_all (addr to) (addr from))
+  (rs-attach dst (addr to)))
+
+(define-fn (rs-push-pair [dst : (Ptr ResultSet)] [left : (Ptr ResultSet)] [lr : u64]
+                         [right : (Ptr ResultSet)] [rr : u64]
+                         [right-null : bool] [skip : u64]) -> Unit
+  (var [to : SqlResultRows] (rs-detach dst))
+  (var [l : SqlResultRows] (init left.rows left.nrows left.cap-rows))
+  (var [r : SqlResultRows] (init right.rows right.nrows right.cap-rows))
+  (unless (mvcc_results_push_pair (addr to) (addr l) lr (addr r) rr right-null
+                                  (cast u64 right.ncols) skip)
+    (abort))
+  (rs-attach dst (addr to)))
+
+(define-fn (rs-push-left-vals [dst : (Ptr ResultSet)] [left : (Ptr ResultSet)] [lr : u64]
+                              [rvals : (Ptr Val)] [rnc : i32]) -> Unit
+  (when (< rnc 0) (abort))
+  (var [to : SqlResultRows] (rs-detach dst))
+  (var [l : SqlResultRows] (init left.rows left.nrows left.cap-rows))
+  (unless (mvcc_results_push_left_vals (addr to) (addr l) lr rvals (cast u64 rnc)) (abort))
+  (rs-attach dst (addr to)))
+
+(define-fn (cte-lookup [env : (Ptr CteEnv)] [name : (Ptr u8)]) -> (Ptr ResultSet)
+  (when (or (not env) (not name)) (return null))
+  (var [n : u64] (strlen name))
+  (for ((var [e : (Ptr CteEnv)] env) e (set! e e.parent))
+    (when e.scope
+      (var [rs : (Ptr ResultSet)] (mvcc_cte_lookup e.scope name n))
+      (when rs (return rs))))
+  (return null))
+
+(define-fn (alloc-scope-id) -> u64
+  (return (inc! tl_scope_id_gen)))
+
+(define-fn (exec-env-cache [E : (Ptr ExecEnv)]) -> (Ptr SqlExecCache)
+  (when (not E.exec-cache)
+    (set! E.exec-cache (mvcc_exec_cache_new)))
+  (return E.exec-cache))
+
+(define-fn (exec-env-cleanup [E : (Ptr ExecEnv)]) -> Unit
+  (when (not E) (return))
+  (fts-cache-free E)
+  (vec-cache-free E)
+  (when E.exec-cache
+    (mvcc_exec_cache_free E.exec-cache)
+    (set! E.exec-cache null)))
+
+(export-c (mvcc_v_exec_set_err [E : (Ptr ExecEnv)] [code : i32] [fmt : (Ptr u8)]
+                            [ap : (Ptr u8)]) -> Unit
+  (when (!= E.err SQLITE_OK) (return))
+  (set! E.err code)
+  (os_vsnprintf E.errmsg (size-of E.errmsg) fmt ap))
+
+(define-fn (db-progress-cancelled [db : (Ptr sqlite3)]) -> bool
+  (when (or (not db.progress-cb)
+            (<= db.progress-nops 0)
+            (< (inc! db.progress-counter) db.progress-nops))
+    (return #f))
+  (set! db.progress-counter 0)
+  (return (!= (invoke db.progress-cb db.progress-arg) 0)))
+
+(define-fn (env-check-interrupt [E : (Ptr ExecEnv)]) -> bool
+  (when (or (not E) (not E.db)) (return #f))
+  (when (or (atomic-load (addr E.db.interrupted) relaxed) (db-progress-cancelled E.db))
+    (mvcc_exec_error E SQLITE_INTERRUPT "interrupted")
+    (return #t))
+  (return #f))
+
+(define-fn (expr-has-window-fn [e : (Ptr Expr)]) -> bool
+  (return (and e e.facts.window)))
+
+(define-fn (expr-has-subquery [e : (Ptr Expr)]) -> bool
+  (return (and e e.facts.subquery)))
+
+(define-fn (scalar-subq-can-stop-early [s : (Ptr SelectStmt)]) -> bool
+  (return (and s s.facts.early-stop)))
+
+(define-fn (is-rowid-col-name [col : (Ptr u8)]) -> bool
+  (return (and col (or (ci-eq col "rowid") (ci-eq col "_rowid_") (ci-eq col "oid")))))
+
+;; ORDER BY is supplied separately for compound, recursive and rewritten
+;; queries. Check only those actual terms against the current core's aliases.
+(define-fn (select-core-needs-join-rowids [c : (Ptr SelectCore)] [order-by : (Ptr OrderItem)]
+                                         [n-order-by : i32]) -> bool
+  (when (or (not c) (<= c.n-from 1)) (return #f))
+  (var [dummy : OrderItem] (init))
+  (var [n : u64] (if (and order-by (> n-order-by 0)) (cast u64 n-order-by) 0))
+  (return (mvcc_core_needs_join_rowids c (if (> n 0) order-by (addr dummy)) n)))
+
+(define-fn (has-col-in-scope [sc : (Ptr EvalScope)] [tbl : (Ptr u8)] [col : (Ptr u8)]) -> i32
+  (var [dummy : ColDesc] (init))
+  (var [hit : SqlScopeHit] (init))
+  (for ((var [cur : (Ptr EvalScope)] sc) cur (set! cur cur.parent))
+    (when (and (not cur.cols) (not cur.has-rowid)) (continue))
+    (var [n : u64] (if (and cur.cols (> cur.ncols 0)) (cast u64 cur.ncols) 0))
+    (var [st : i32]
+      (mvcc_scope_find_col (if (> n 0) cur.cols (addr dummy)) n cur.has-rowid
+                           (addr tbl) (addr col) (addr hit)))
+    (when (> st 0) (return 1))
+    (when (< st 0) (return 0)))
+  (return 0))
+
+;; Returns 1 if resolved, 0 if not found, -1 if ambiguous.
+(define-fn (resolve-col-in-scope-raw [sc : (Ptr EvalScope)] [tbl : (Ptr u8)] [col : (Ptr u8)]
+                            [out : (Ptr Val)] [out-aff : (Ptr u8)] [out-coll : (Ptr u8)]
+                            [out-depth : (Ptr i32)] [out-cidx : (Ptr i32)]) -> i32
+  (var [dummy : ColDesc] (init))
+  (var [hit : SqlScopeHit] (init))
+  (var [depth : i32] 0)
+  (for ((var [cur : (Ptr EvalScope)] sc) cur (begin (set! cur cur.parent) (post-inc! depth)))
+    (when (and (not cur.cols) (not cur.row) (not cur.has-rowid)) (continue))
+    (var [n : u64] (if (and cur.cols (> cur.ncols 0)) (cast u64 cur.ncols) 0))
+    (var [st : i32]
+      (mvcc_scope_find_col (if (> n 0) cur.cols (addr dummy)) n cur.has-rowid
+                           (addr tbl) (addr col) (addr hit)))
+    (when (< st 0) (return -1))
+    (when (> st 0)
+      (when out
+        (if (>= hit.col-idx 0)
+            (set! (deref out) (if cur.row (val-borrow-ref (addr (at cur.row hit.col-idx))) (val-null)))
+            (set! (deref out) (val-int cur.rowid))))
+      (when out-aff (set! (deref out-aff) hit.affinity))
+      (when out-coll (set! (deref out-coll) hit.collation))
+      (when out-depth (set! (deref out-depth) depth))
+      (when out-cidx (set! (deref out-cidx) hit.col-idx))
+      (return 1)))
+  (return 0))
+
+(export-c (mvcc_scope_bind_col [sc : (Ptr EvalScope)] [e : (Ptr Expr)]
+                               [out-aff : (Ptr u8)] [out-coll : (Ptr u8)]) -> bool
+  (return (> (resolve-col-expr-fast e sc null out-aff out-coll) 0)))
+
+;; Pre-bound O(1) column resolution keyed by (EvalScope.scope_id, EvalScope.cols)
+(define-fn (resolve-col-expr-fast [e : (Ptr Expr)] [sc : (Ptr EvalScope)] [out : (Ptr Val)]
+                            [out-aff : (Ptr u8)] [out-coll : (Ptr u8)]) -> i32
+  (when (and sc
+             (!= sc.scope-id 0)
+             (= e.bind-scope-id sc.scope-id)
+             (= e.bind-cols-key (cast u64 sc.cols)))
+    (when out
+      (var [cur : (Ptr EvalScope)] sc)
+      (for ((var [d : i32] 0) (< d e.bind-depth) (inc! d)) (set! cur cur.parent))
+      (if (>= e.bind-col-idx 0)
+        (set! (deref out)
+          (if cur.row (val-borrow-ref (addr (at cur.row e.bind-col-idx))) (val-null)))
+        (set! (deref out) (if cur.has-rowid (val-int cur.rowid) (val-null)))))
+    (when out-aff (set! (deref out-aff) e.bind-aff))
+    (when out-coll (set! (deref out-coll) e.bind-coll))
+    (return 1))
+  (var [aff : u8] AFF_BLOB)
+  (var [coll : u8] COLL_BINARY)
+  (var [depth : i32] 0)
+  (var [cidx : i32] -1)
+  (var [rc : i32]
+    (resolve-col-in-scope-raw sc e.tbl e.col out (addr aff) (addr coll) (addr depth) (addr cidx)))
+  (when (<= rc 0) (return rc))
+  (when (and sc (!= sc.scope-id 0) (< depth 32767) (< cidx 32767))
+    (var [me : (Ptr Expr)] (cast (Ptr Expr) e))
+    (set! me.bind-scope-id sc.scope-id)
+    (set! me.bind-cols-key (cast u64 sc.cols))
+    (set! me.bind-depth (cast i16 depth))
+    (set! me.bind-col-idx (cast i16 cidx))
+    (set! me.bind-aff aff)
+    (set! me.bind-coll coll))
+  (when out-aff (set! (deref out-aff) aff))
+  (when out-coll (set! (deref out-coll) coll))
+  (return 1))
+
+(define-fn (expr-affinity [e : (Ptr Expr)] [sc : (Ptr EvalScope)]) -> u8
+  (when (not e) (return AFF_NONE))
+  (when (and (= e.kind EXPR_COL) sc
+             (!= sc.scope-id 0)
+             (= e.bind-scope-id sc.scope-id)
+             (= e.bind-cols-key (cast u64 sc.cols)))
+    (return e.bind-aff))
+  (when (= e.kind EXPR_LIT) (return AFF_NONE))
+  (when (= e.kind EXPR_PARAM) (return AFF_NONE))
+  (return (mvcc_expr_affinity e sc)))
+
+;; Comparisons apply NUMERIC even for a REAL column. Rounding an exact
+;; text integer to binary64 first would collapse distinct keys above 2^53.
+(define-fn (cmp-column-affinity [aff : u8]) -> u8
+  (return (if (= aff AFF_REAL) AFF_NUMERIC aff)))
+
+(define-fn (cmp-expr-affinity [e : (Ptr Expr)] [sc : (Ptr EvalScope)]) -> u8
+  (return (cmp-column-affinity (expr-affinity e sc))))
+
+(define-fn (explicit-collation [e : (Ptr Expr)]) -> u8
+  (when (!= e.collation 255) (return e.collation))
+  (return (cast u8 (db-find-collation-id g_active_coll_db e.col))))
+
+(define-fn (expr-collation-with-strength [e : (Ptr Expr)] [sc : (Ptr EvalScope)]
+                            [out-str : (Ptr i32)]) -> u8
+  (when (not e)
+    (set! (deref out-str) 0)
+    (return COLL_BINARY))
+  (when (and (= e.kind EXPR_COL) sc
+             (!= sc.scope-id 0)
+             (= e.bind-scope-id sc.scope-id)
+             (= e.bind-cols-key (cast u64 sc.cols)))
+    (set! (deref out-str) 1)
+    (return e.bind-coll))
+  (when (and (!= e.kind EXPR_COLLATE) (!= e.kind EXPR_COL))
+    (set! (deref out-str) 0)
+    (return COLL_BINARY))
+  (var [none : SqlCollations] (init 0))
+  (return (mvcc_expr_collation
+            (if g_active_coll_db (addr g_active_coll_db.coll-names) (addr none))
+            e sc out-str)))
+
+(define-fn (expr-collation [e : (Ptr Expr)] [sc : (Ptr EvalScope)]) -> u8
+  (var [str : i32] 0)
+  (return (expr-collation-with-strength e sc (addr str))))
+
+;; Exact SQLite comparison collation precedence:
+;; explicit COLLATE on LHS > explicit COLLATE on RHS > column collation on LHS > column collation on RHS > BINARY
+(define-fn (cmp-collation-scopes [ea : (Ptr Expr)] [sca : (Ptr EvalScope)] [eb : (Ptr Expr)]
+                            [scb : (Ptr EvalScope)]) -> u8
+  (var [sa : i32] 0)
+  (var [sb : i32] 0)
+  (var [ca : u8] (expr-collation-with-strength ea sca (addr sa)))
+  (var [cb : u8] (expr-collation-with-strength eb scb (addr sb)))
+  (when (>= sa sb) (return (if (> sa 0) ca COLL_BINARY)))
+  (return cb))
+
+(define-fn (cmp-collation [ea : (Ptr Expr)] [eb : (Ptr Expr)] [sc : (Ptr EvalScope)]) -> u8
+  (return (cmp-collation-scopes ea sc eb sc)))
+
+;; Determine whether comparison affinity conversion is needed on `v` when applying `aff`
+(define-fn (cmp-aff-needs-conv [v : (Ptr Val)] [aff : u8]) -> i32
+  (return (mvcc_affinity_needed v.type aff)))
+
+;; `v` is the value of bound parameter `pe` and needs numeric affinity `aff` (it is TEXT).
+;; Returns the converted value, or `v` itself when the text is not numeric (comparing the
+;; unconverted text is then what `apply_column_affinity` would do too). The result is
+;; memoized in `E` because parameters do not change during one execution.
+(define-fn (cmp-param-aff [E : (Ptr ExecEnv)] [pe : (Ptr Expr)] [v : (Ptr Val)] [aff : u8]) -> (Ptr Val)
+  (for ((var [i : i32] 0) (< i E.n-param-aff) (inc! i))
+    (when (and (= (field (at E.param-aff i) param-idx) pe.param-idx)
+               (= (field (at E.param-aff i) aff) aff))
+      (return (if (field (at E.param-aff i) numeric) (addr (field (at E.param-aff i) conv)) v))))
+  (var [nv : Val] (apply-column-affinity v aff))
+  (var [numeric : bool] (or (= nv.type SQLITE_INTEGER) (= nv.type SQLITE_FLOAT)))
+  (when (not numeric) (val-free (addr nv)))
+  (when (>= E.n-param-aff (cast i32 (/ (size-of E.param-aff) (size-of (at E.param-aff 0)))))
+    ;; Table full: convert into a per-call slot that is never reused.
+    (when (not numeric)
+      ;; Table full: convert into a per-call slot that is never reused.
+      (return v))
+    (set! (field (at E.param-aff 0) param-idx) pe.param-idx)
+    (set! (field (at E.param-aff 0) aff) aff)
+    (set! (field (at E.param-aff 0) numeric) #t)
+    (set! (field (at E.param-aff 0) conv) nv)
+    (return (addr (field (at E.param-aff 0) conv))))
+  (var [k : i32] (post-inc! E.n-param-aff))
+  (set! (field (at E.param-aff k) param-idx) pe.param-idx)
+  (set! (field (at E.param-aff k) aff) aff)
+  (set! (field (at E.param-aff k) numeric) numeric)
+  (set! (field (at E.param-aff k) conv) (if numeric nv (val-null)))
+  (return (if numeric (addr (field (at E.param-aff k) conv)) v)))
+
+;; `cmp_with_expr_affinity` for the expression evaluator: when the operand that needs a
+;; numeric conversion is a bound parameter, its conversion is memoized in `E`.
+(define-fn (cmp-with-expr-affinity-E [E : (Ptr ExecEnv)] [a : (Ptr Val)] [ea : (Ptr Expr)]
+                            [b : (Ptr Val)] [eb : (Ptr Expr)] [sc : (Ptr EvalScope)]) -> i32
+  ;; Declaration-order comparison when comparing an ENUM value against a plain TEXT label.
+  (when (and E E.cat (= a.type SQLITE_TEXT) (= b.type SQLITE_TEXT) (!= a.subtype b.subtype))
+    (when (and (= a.subtype SUBTYPE_ENUM) (= b.subtype SUBTYPE_NONE))
+      (var [tid : u32] (cast u32 (shr (cast u64 a.i) 32)))
+      (var [em : (Ptr EnumMeta)] (catalog-find-enum-by-id E.cat tid))
+      (when em
+        (var [bord : i32] (enum-meta-find-label em (if b.s b.s (addr g_empty_byte)) b.len))
+        (when (>= bord 0)
+          (var [aord : u32] (cast u32 (bitand (cast u64 a.i) (u64 #xFFFFFFFF))))
+          (return (if (< aord (cast u32 bord)) -1 (if (> aord (cast u32 bord)) 1 0))))))
+    (when (and (= b.subtype SUBTYPE_ENUM) (= a.subtype SUBTYPE_NONE))
+      (var [tid : u32] (cast u32 (shr (cast u64 b.i) 32)))
+      (var [em : (Ptr EnumMeta)] (catalog-find-enum-by-id E.cat tid))
+      (when em
+        (var [aord : i32] (enum-meta-find-label em (if a.s a.s (addr g_empty_byte)) a.len))
+        (when (>= aord 0)
+          (var [bord : u32] (cast u32 (bitand (cast u64 b.i) (u64 #xFFFFFFFF))))
+          (return (if (< (cast u32 aord) bord) -1 (if (> (cast u32 aord) bord) 1 0)))))))
+  (var [pa : bool] (and ea (= ea.kind EXPR_PARAM) (= a.type SQLITE_TEXT)))
+  (var [pb : bool] (and eb (= eb.kind EXPR_PARAM) (= b.type SQLITE_TEXT)))
+  (when (or pa pb)
+    (var [aff-a : u8] (cmp-expr-affinity ea sc))
+    (var [aff-b : u8] (cmp-expr-affinity eb sc))
+    (var [a-num : i32] (or (= aff-a AFF_INTEGER) (= aff-a AFF_NUMERIC) (= aff-a AFF_REAL)))
+    (var [b-num : i32] (or (= aff-b AFF_INTEGER) (= aff-b AFF_NUMERIC) (= aff-b AFF_REAL)))
+    (when (and pb a-num (not b-num))
+      (var [coll : u8] (cmp-collation ea eb sc))
+      (return (sql-val-cmp-fast a (cmp-param-aff E eb b aff-a) coll)))
+    (when (and pa b-num (not a-num))
+      (var [coll : u8] (cmp-collation ea eb sc))
+      (return (sql-val-cmp-fast (cmp-param-aff E ea a aff-b) b coll))))
+  (return (cmp-with-expr-affinity a ea b eb sc)))
+
+(define-fn (cmp-with-expr-affinity [a : (Ptr Val)] [ea : (Ptr Expr)] [b : (Ptr Val)]
+                            [eb : (Ptr Expr)] [sc : (Ptr EvalScope)]) -> i32
+  (var [aff-a : u8] (cmp-expr-affinity ea sc))
+  (var [aff-b : u8] (cmp-expr-affinity eb sc))
+  (var [coll : u8] (cmp-collation ea eb sc))
+  (when (or (!= a.subtype 0) (!= b.subtype 0))
+    (return (sql-val-cmp-fast a b coll)))
+  (return (mvcc_cmp_cells_affinity a aff-a b aff-b coll)))
+
+;; Shared by SUBSTR and comparisons that can consume the slice in place.
+;; The offset arithmetic matches sql-substr / sql-substr2 in funcs.rkt.
+(define-fn (substr-slice [source : (Ptr Val)] [start : i64] [length : (Ptr i64)]) -> Val
+  (var [base : (Ptr u8)] (val-bytes-ptr source))
+  (var [size : u64] 0)
+  (var [off : u64]
+    (mvcc_sql_substr_span base source.len (= source.type SQLITE_TEXT) start
+      (if length (deref length) 0) (!= length null) (addr size)))
+  (var [slice : Val] (init (with type source.type) (with borrowed #t) (with not-nul-terminated #t)
+                           (with s (+ base off)) (with len size)))
+  (return slice))
+
+;; Evaluate short, already-bound arithmetic trees without entering the full
+;; SQL evaluator for each operator. Only read leaves and compute numbers here.
+;; A type change, an unbound column, or a non-arithmetic child can therefore
+;; fall back without calling a function twice or consuming a result.
+(define-fn (eval-bound-number [E : (Ptr ExecEnv)] [e : (Ptr Expr)] [sc : (Ptr EvalScope)]
+                              [out : (Ptr Val)]) -> bool
+  (var [op : i32] e.op)
+  (var [compare : bool] (and (>= op TOK_EQ) (<= op TOK_GE)))
+  (when (not (or compare (= op TOK_PLUS) (= op TOK_MINUS) (= op TOK_STAR))) (return #f))
+  (var [left : Val])
+  (var [right : Val])
+  (var [a : (Ptr Val)] (addr left))
+  (var [b : (Ptr Val)] (addr right))
+  (if (= e.a.kind EXPR_BIN)
+    (unless (eval-bound-number E e.a sc a) (return #f))
+    (set! a (bound-leaf E e.a sc)))
+  (when (or (not a) (and (!= a.type SQLITE_INTEGER) (!= a.type SQLITE_FLOAT))) (return #f))
+  (if (= e.b.kind EXPR_BIN)
+    (unless (eval-bound-number E e.b sc b) (return #f))
+    (set! b (bound-leaf E e.b sc)))
+  (when (or (not b) (and (!= b.type SQLITE_INTEGER) (!= b.type SQLITE_FLOAT))) (return #f))
+  ;; A column with TEXT affinity may force its peer to compare as text.
+  (when (and compare (or (and (= e.a.kind EXPR_COL) (= e.a.bind-aff AFF_TEXT))
+                         (and (= e.b.kind EXPR_COL) (= e.b.bind-aff AFF_TEXT))))
+    (return #f))
+  (var [i : i64])
+  (when (and (= a.type SQLITE_INTEGER) (= b.type SQLITE_INTEGER))
+    (unless (eval-integer-op op a.i b.i (addr i)) (return #f))
+    (set! (deref out) (val-int i))
+    (return #t))
+  (when compare
+    (unless (eval-integer-op op (sql-val-cmp-fast a b COLL_BINARY) 0 (addr i)) (return #f))
+    (set! (deref out) (val-int i))
+    (return #t))
+  (var [x : f64] (if (= a.type SQLITE_INTEGER) (cast f64 a.i) a.f))
+  (var [y : f64] (if (= b.type SQLITE_INTEGER) (cast f64 b.i) b.f))
+  (var [z : f64] (if (= op TOK_PLUS) (+ x y) (if (= op TOK_MINUS) (- x y) (* x y))))
+  (when (unlikely (f-nan? z)) (return #f))
+  (set! (deref out) (val-real z))
+  (return #t))
+
+(define-fn (eval-expr-raw [E : (Ptr ExecEnv)] [e : (Ptr Expr)] [sc : (Ptr EvalScope)]) -> Val
+  (when (or (not e) (!= E.err SQLITE_OK)) (return (val-null)))
+  ;; Leaves without the evaluator's call frame: a literal, or a column already bound to
+  ;; this scope layout (`resolve_col_expr_fast`). Aggregate results can stand in for any
+  ;; node, so only when there are none.
+  (when (not E.agg-results)
+    (when (= e.kind EXPR_LIT) (return (val-borrow-ref (addr e.lit))))
+    (when (and (= e.kind EXPR_COL)
+               sc
+               (!= sc.scope-id 0)
+               (= e.bind-scope-id sc.scope-id)
+               (= e.bind-cols-key (cast u64 sc.cols)))
+      (var [cur : (Ptr EvalScope)] sc)
+      (for ((var [d : i32] 0) (< d e.bind-depth) (inc! d)) (set! cur cur.parent))
+      (when (>= e.bind-col-idx 0)
+        (return (if cur.row (val-borrow-ref (addr (at cur.row e.bind-col-idx))) (val-null))))
+      (return (if cur.has-rowid (val-int cur.rowid) (val-null)))))
+  (return (eval-expr-raw-nonleaf E e sc)))
+
+(define-fn (eval-expr-raw-nonleaf [E : (Ptr ExecEnv)] [e : (Ptr Expr)] [sc : (Ptr EvalScope)]) -> Val
+  (when (>= E.eval-depth MVCC_MAX_EXPR_DEPTH)
+    (mvcc_exec_error E SQLITE_ERROR "Expression tree is too large (maximum depth 1000)")
+    (return (val-null)))
+  (when (and (= e.kind EXPR_BIN) (<= e.height 8)
+             (not E.agg-results) (not E.win-results)
+             (< (+ E.eval-depth e.height) MVCC_MAX_EXPR_DEPTH))
+    (var [number : Val])
+    (when (eval-bound-number E e sc (addr number)) (return number)))
+  ;; Once ROUND's arguments have been bound, borrow the current row or
+  ;; parameter values directly. Keep user overrides and result substitutions
+  ;; on the ordinary path, and never evaluate an argument speculatively.
+  (when (and (= e.kind EXPR_FUNC) (= e.facts.scalar-id 13)
+             (or (= e.list-len 1) (= e.list-len 2))
+             (not E.agg-results) (not E.win-results)
+             (< (+ E.eval-depth e.height) MVCC_MAX_EXPR_DEPTH)
+             (not (db-find-udf E.db e.col e.list-len #f)))
+    (var [x : (Ptr Val)] (bound-leaf E (at e.list 0) sc))
+    (when x
+      (when (= e.list-len 1) (return (eval-round x null)))
+      (var [digits : (Ptr Val)] (bound-leaf E (at e.list 1) sc))
+      (when digits (return (eval-round x digits)))))
+  (inc! E.eval-depth)
+  (var [res : Val] (eval-expr-raw-body E e sc))
+  (dec! E.eval-depth)
+  (return res))
+
+;; The extension adapter borrows the SQL cells for this call only.
+(define-fn (call-extension [E : (Ptr ExecEnv)] [id : i32] [args : (Ptr Val)] [argc : i32]) -> Val
+  (var [out : Val] (val-null))
+  (var [err : (Array u8 256)])
+  (set! (at err 0) 0)
+  (when (!= (mvcc_eval_extension id args (cast u64 argc) (addr out) err (size-of err)) 0)
+    (val-free (addr out))
+    (mvcc_exec_error E SQLITE_ERROR "%s" (if (at err 0) err "extension function error"))
+    (return (val-null)))
+  (return out))
+
+;; NULLIF, MIN and MAX use the first argument specifying a collation.
+(define-fn (scalar-collation [e : (Ptr Expr)] [sc : (Ptr EvalScope)]) -> u8
+  (var [none : SqlCollations] (init 0))
+  (return (mvcc_scalar_collation
+            (if g_active_coll_db (addr g_active_coll_db.coll-names) (addr none))
+            e sc)))
+
+;; Resolve application overrides first. Standard functions either own a
+;; fresh output or select one argument that the caller may move intact.
+(define-fn (call-scalar [E : (Ptr ExecEnv)] [e : (Ptr Expr)] [sc : (Ptr EvalScope)]
+                        [args : (Ptr Val)] [argc : i32]) -> Val #:inline never
+  (when (and E.db (> E.db.udfs.len 0))
+    (var [udf : UserFunc])
+    (when (db-enter-udf E.db e.col argc #f (addr udf))
+      (return (call-user-scalar E (addr udf) args argc))))
+  ;; Rich-type built-ins (`typeof` subtype override, `bool`, `uuid*`, `gen_random_uuid`, arrays, etc.)
+  (var [rich-res : Val] (val-null))
+  (when (eval-rich-builtin-fn E e.col args argc (addr rich-res))
+    (return rich-res))
+  (var [id : u32] e.facts.scalar-id)
+  ;; UNIXEPOCH() uses the clock effect. With arguments it uses date parsing.
+  (when (and e.facts.extension-id (or (= id 0) (> argc 0)))
+    (return (call-extension E e.facts.extension-id args argc)))
+  (when (= id 0)
+    (var [fv-res : Val] (val-null))
+    (when (or (try-eval-fts-func E e.col args argc sc (addr fv-res))
+              (try-eval-vec-func E e.col args argc sc (addr fv-res)))
+      (return fv-res)))
+  (when (and (= id 0) (= argc 0))
+    (when (ci-eq e.col "changes") (return (val-int (if E.db E.db.last-changes 0))))
+    (when (ci-eq e.col "total_changes") (return (val-int (if E.db E.db.total-changes 0))))
+    (when (ci-eq e.col "last_insert_rowid") (return (val-int (if E.db E.db.last-insert-rowid 0))))
+    (when (ci-eq e.col "sqlite_version") (return (val-text (sqlite3_libversion)))))
+  (var [coll : u8] (if (and (>= argc 2) (or (= id 11) (= id 18) (= id 24)))
+                       (scalar-collation e sc) COLL_BINARY))
+  (var [out : Val] (val-null))
+  (var [result : i32] (mvcc_eval_builtin id (addr e.col) args (cast u64 argc) coll
+                                        MVCC_MAX_LENGTH (addr out)))
+  (when (and (> result 0) (<= result argc))
+    (set! out (at args (- result 1)))
+    (set! (at args (- result 1)) (val-null))
+    (return out))
+  (switch result
+    (arm (0) (return out))
+    (arm (-1) (mvcc_exec_error E SQLITE_ERROR "integer overflow") (break))
+    (arm (-2) (mvcc_exec_error E SQLITE_TOOBIG "string or blob too big") (break))
+    (arm (-3) (mvcc_exec_error E SQLITE_ERROR "wrong number of arguments to function glob()") (break))
+    (arm (else) (mvcc_exec_error E SQLITE_ERROR "no such function: %s" e.col) (break)))
+  (return out))
+
+(define-fn (eval-expr-col [E : (Ptr ExecEnv)] [e : (Ptr Expr)] [sc : (Ptr EvalScope)]) -> Val
+  #:inline never
+  (var [v : Val] (val-null))
+  (var [rrc : i32] (resolve-col-expr-fast e sc (addr v) null null))
+  (when (> rrc 0) (return v))
+  (if (< rrc 0)
+    (mvcc_exec_error E SQLITE_ERROR "ambiguous column name: %s%s%s" (if e.tbl e.tbl "")
+      (if e.tbl "." "")
+      (if e.col e.col ""))
+    (mvcc_exec_error E SQLITE_ERROR "no such column: %s%s%s" (if e.tbl e.tbl "")
+      (if e.tbl "." "")
+      (if e.col e.col "")))
+  (return (val-null)))
+
+(define-fn (eval-expr-is-null [E : (Ptr ExecEnv)] [e : (Ptr Expr)] [sc : (Ptr EvalScope)]) -> Val
+  #:inline never
+  (var [a : Val] (eval-expr-raw E e.a sc))
+  (var [is-n : i32] (= a.type SQLITE_NULL))
+  (val-free (addr a))
+  (return (val-int (if e.negated (not is-n) is-n))))
+
+(define-fn (eval-expr-is [E : (Ptr ExecEnv)] [e : (Ptr Expr)] [sc : (Ptr EvalScope)]) -> Val
+  #:inline never
+  (var [a : Val] (eval-expr-raw E e.a sc))
+  (var [b : Val] (eval-expr-raw E e.b sc))
+  (var [eq : i32] 0)
+  (if (and (= a.type SQLITE_NULL) (= b.type SQLITE_NULL))
+    (set! eq 1)
+    (if (or (= a.type SQLITE_NULL) (= b.type SQLITE_NULL))
+      (set! eq 0)
+      (set! eq (= (cmp-with-expr-affinity-E E (addr a) e.a (addr b) e.b sc) 0))))
+  (val-free (addr a))
+  (val-free (addr b))
+  (return (val-int (if e.negated (not eq) eq))))
+
+(define-fn (eval-expr-in-list [E : (Ptr ExecEnv)] [e : (Ptr Expr)] [sc : (Ptr EvalScope)]) -> Val
+  #:inline never
+  (var [lhs : Val] (eval-expr-raw E e.a sc))
+  (when (= e.list-len 0)
+    (val-free (addr lhs))
+    (return (val-int (if e.negated 1 0))))
+  (when (= lhs.type SQLITE_NULL) (return (val-null)))
+  (var [saw-null : i32] 0)
+  (var [matched : i32] 0)
+  (for ((var [i : u64] 0) (< i e.list-len) (inc! i))
+    (var [item : Val] (eval-expr-raw E (at e.list i) sc))
+    (when (!= E.err SQLITE_OK)
+      (val-free (addr lhs))
+      (val-free (addr item))
+      (return (val-null)))
+    (if (= item.type SQLITE_NULL)
+      (set! saw-null 1)
+      (block
+        (when (=
+                 (cmp-with-expr-affinity-E E (addr lhs) e.a (addr item)
+                   (if (= (field (at e.list i) kind) EXPR_PARAM) (at e.list i) null)
+                   sc)
+                 0)
+          (set! matched 1))))
+    (val-free (addr item))
+    (when matched (break)))
+  (val-free (addr lhs))
+  (when matched (return (val-int (if e.negated 0 1))))
+  (when saw-null (return (val-null)))
+  (return (val-int (if e.negated 1 0))))
+
+(define-fn (eval-expr-case [E : (Ptr ExecEnv)] [e : (Ptr Expr)] [sc : (Ptr EvalScope)]) -> Val
+  #:inline never
+  (var [base : Val] (if e.a (eval-expr-raw E e.a sc) (val-null)))
+  (when (!= E.err SQLITE_OK)
+    (val-free (addr base))
+    (return (val-null)))
+  (for ((var [i : u64] 0) (< i e.n-whens) (inc! i))
+    (var [w : Val] (eval-expr-raw E (at e.whens i) sc))
+    (when (!= E.err SQLITE_OK)
+      (val-free (addr base))
+      (val-free (addr w))
+      (return (val-null)))
+    (var [match : i32] 0)
+    (if e.a
+      (when (and (!= base.type SQLITE_NULL) (!= w.type SQLITE_NULL))
+        (set! match
+          (= (cmp-with-expr-affinity-E E (addr base) e.a (addr w) (at e.whens i) sc) 0)))
+      (set! match (val-truthy (addr w))))
+    (val-free (addr w))
+    (when match
+      (val-free (addr base))
+      (return (eval-expr-raw E (at e.thens i) sc))))
+  (val-free (addr base))
+  (return (if e.b (eval-expr-raw E e.b sc) (val-null))))
+
+(define-fn (eval-expr-raise [E : (Ptr ExecEnv)] [e : (Ptr Expr)] [sc : (Ptr EvalScope)]) -> Val
+  #:inline never
+  (when (= e.op TOK_IGNORE)
+    (mvcc_exec_error E MVCC_RAISE_IGNORE "RAISE(IGNORE)")
+    (return (val-null)))
+  (var [mv : Val] (if e.a (eval-expr-raw E e.a sc) (val-text "constraint failed")))
+  (var [mt : Val]
+    (if (= mv.type SQLITE_TEXT) (val-borrow-ref (addr mv)) (val-to-text-val (addr mv))))
+  (var [msg : (Ptr u8)] (if (and mt.s (> mt.len 0)) (cast (Ptr u8) mt.s) "constraint failed"))
+  (when (= e.op TOK_ROLLBACK) (set! E.raise-rollback #t))
+  (mvcc_exec_error E SQLITE_CONSTRAINT_TRIGGER "%.*s" (cast i32 mt.len) msg)
+  (val-free (addr mt))
+  (val-free (addr mv))
+  (return (val-null)))
+
+(define-fn (eval-expr-raw-body [E : (Ptr ExecEnv)] [e : (Ptr Expr)] [sc : (Ptr EvalScope)]) -> Val
+  #:inline never
+  (when (or (not e) (!= E.err SQLITE_OK)) (return (val-null)))
+  (when E.agg-results
+    (for ((var [i : u64] 0) (< i E.agg-results.row.width) (inc! i))
+      (when (= (at E.agg-results.nodes i) e)
+        (return (val-borrow-ref (addr (at E.agg-results.row.vals i)))))))
+  (when (and E.win-results (= e.kind EXPR_WINDOW))
+    (for ((var [i : u64] 0) (< i E.win-results.row.width) (inc! i))
+      (when (= (at E.win-results.nodes i) e)
+        (return (val-borrow-ref (addr (at E.win-results.row.vals i)))))))
+  (switch e.kind
+    (arm (EXPR_LIT)
+      (return (val-borrow-ref (addr e.lit))))
+    (arm (EXPR_PARAM)
+      (when (and (>= e.param-idx 1) (<= e.param-idx E.n-params) E.params)
+        (return (val-borrow-ref (addr (at E.params (- e.param-idx 1))))))
+      (return (val-null)))
+    (arm (EXPR_COL)
+      (return (eval-expr-col E e sc)))
+    (arm (EXPR_COLLATE)
+      (return (eval-expr-raw E e.a sc)))
+    (arm (EXPR_UNARY)
+      (block
+        (var [a : Val] (eval-expr-raw E e.a sc))
+        (when (!= E.err SQLITE_OK)
+          (val-free (addr a))
+          (return (val-null)))
+        (when (= a.type SQLITE_NULL) (return a))
+        (when (= e.op TOK_PLUS) (return a))
+        (var [res : Val] (val-null))
+        (if (and (= e.op TOK_NOT) (= a.subtype SUBTYPE_BOOL))
+          (set! res (val-bool (not (val-truthy (addr a)))))
+          (mvcc_eval_unary e.op (addr a) (addr res)))
+        (val-free (addr a))
+        (return res)))
+    (arm (EXPR_IS_NULL)
+      (return (eval-expr-is-null E e sc)))
+    (arm (EXPR_IS)
+      (return (eval-expr-is E e sc)))
+    (arm (EXPR_BETWEEN)
+      (block
+        (var [x : Val] (eval-expr-raw E e.a sc))
+        (var [lo : Val] (eval-expr-raw E e.b sc))
+        (var [hi : Val] (eval-expr-raw E e.c sc))
+        (var [ge-state : i32] -1)
+        (var [le-state : i32] -1)
+        (when (and (!= x.type SQLITE_NULL) (!= lo.type SQLITE_NULL))
+          (set! ge-state (if (>= (cmp-with-expr-affinity-E E (addr x) e.a (addr lo) e.b sc) 0) 1 0)))
+        (when (and (!= x.type SQLITE_NULL) (!= hi.type SQLITE_NULL))
+          (set! le-state (if (<= (cmp-with-expr-affinity-E E (addr x) e.a (addr hi) e.c sc) 0) 1 0)))
+        (val-free (addr x))
+        (val-free (addr lo))
+        (val-free (addr hi))
+        (var [and-res : i32])
+        (if (or (= ge-state 0) (= le-state 0))
+          (set! and-res 0)
+          (if (and (= ge-state 1) (= le-state 1))
+            (set! and-res 1)
+            (set! and-res -1)))
+        (when (< and-res 0) (return (val-null)))
+        (return (val-int (if e.negated (not and-res) and-res)))))
+    (arm (EXPR_LIKE EXPR_GLOB)
+      (block
+        (var [s : Val] (eval-expr-raw E e.a sc))
+        (var [p : Val] (eval-expr-raw E e.b sc))
+        (var [esc : Val] (if e.c (eval-expr-raw E e.c sc) (val-null)))
+        (var [match : i32] -1)
+        (when (= E.err SQLITE_OK)
+          (set! match (mvcc_eval_match (addr s) (addr p) (addr esc) (!= e.c null)
+                        (= e.kind EXPR_GLOB) e.negated)))
+        (val-free (addr s))
+        (val-free (addr p))
+        (val-free (addr esc))
+        (when (= match -2)
+          (mvcc_exec_error E SQLITE_ERROR "ESCAPE expression must be a single character"))
+        (return (if (< match 0) (val-null) (val-int match)))))
+    (arm (EXPR_IN_LIST)
+      (return (eval-expr-in-list E e sc)))
+    (arm (EXPR_IN_SUBQ)
+      (block
+        ;; A scalar LHS learns its projection affinity during evaluation.
+        ;; It may also grow the hoist table, so look up hi afterwards.
+        (var [lhs : Val] (eval-expr-raw E e.a sc))
+        (when (!= E.err SQLITE_OK)
+          (val-free (addr lhs))
+          (return (val-null)))
+        (var [aff : u8] (cmp-expr-affinity e.a sc))
+        (var [coll-str : i32] 0)
+        (var [coll : u8] (expr-collation-with-strength e.a sc (addr coll-str)))
+        (when (and (not (hoist-has-in-set E e)) E.allow-hoist)
+          (hoist-get-or-eval-in-set E e aff coll coll-str)
+          (when (!= E.err SQLITE_OK)
+            (val-free (addr lhs))
+            (return (val-null))))
+        (var [cached-ans : i32] 0)
+        (when (and E.exec-cache
+                   (mvcc_cache_in_test E.exec-cache (cast u64 e) aff coll coll-str
+                                       e.negated (addr lhs) (addr cached-ans)))
+          (val-free (addr lhs))
+          (return (if (< cached-ans 0) (val-null) (val-int (cast i64 cached-ans)))))
+        (var [saved-esl : i32] E.early-stop-limit)
+        (set! E.early-stop-limit 0)
+        (var [sub : ResultSet])
+        (rs-init (addr sub))
+        (var [rc : i32] (exec-select-stmt E e.subq sc (addr sub)))
+        (set! E.early-stop-limit saved-esl)
+        (when (!= rc SQLITE_OK)
+          (val-free (addr lhs))
+          (rs-free (addr sub))
+          (return (val-null)))
+        (when (!= sub.ncols 1)
+          (mvcc_exec_error E SQLITE_ERROR
+            "only a single result allowed for a SELECT that is part of an expression")
+          (val-free (addr lhs))
+          (rs-free (addr sub))
+          (return (val-null)))
+        (when (= sub.nrows 0)
+          (val-free (addr lhs))
+          (rs-free (addr sub))
+          (return (val-int (if e.negated 1 0))))
+        (when (= lhs.type SQLITE_NULL)
+          (rs-free (addr sub))
+          (return (val-null)))
+        (var [aff-b : u8] (cmp-column-affinity (field (at sub.cols 0) affinity)))
+        (var [eff-coll : u8] (if (>= coll-str 1) coll (field (at sub.cols 0) collation)))
+        (var [members : (Ptr SqlInSet)] (in-set-build (addr sub) aff aff-b eff-coll))
+        (rs-free (addr sub))
+        (var [answer : Val] (in-set-result members (addr lhs) e.negated))
+        (mvcc_in_free members)
+        (val-free (addr lhs))
+        (return answer)))
+    (arm (EXPR_EXISTS)
+      (block
+        (var [he : i32] (hoist-find-exists E e))
+        (when (>= he 0) (return (val-int (if e.negated (not he) he))))
+        (var [fast-found : i32] 0)
+        (var [fr : i32] (exec-exists-fast E e sc (addr fast-found)))
+        (when (> fr 0)
+          (when (!= E.err SQLITE_OK) (return (val-null)))
+          (return (val-int (if e.negated (not fast-found) fast-found))))
+        (when (and (= fr 0) E.allow-hoist)
+          (set! he (hoist-get-or-eval-exists E e))
+          (when (!= E.err SQLITE_OK) (return (val-null)))
+          (when (>= he 0) (return (val-int (if e.negated (not he) he)))))
+        (var [saved-esl : i32] E.early-stop-limit)
+        (var [can-es : bool]
+          (and e.subq
+               e.subq.core
+               (not (next-core e.subq.core))
+               (not e.subq.limit-expr)
+               (not e.subq.offset-expr)
+               (= e.subq.n-order-by 0)))
+        (set! E.early-stop-limit (if can-es 1 0))
+        (var [sub : ResultSet])
+        (rs-init (addr sub))
+        (var [rc : i32] (exec-select-stmt E e.subq sc (addr sub)))
+        (set! E.early-stop-limit saved-esl)
+        (when (!= rc SQLITE_OK)
+          (rs-free (addr sub))
+          (return (val-null)))
+        (var [has : i32] (if (> sub.nrows 0) 1 0))
+        (rs-free (addr sub))
+        (return (val-int (if e.negated (not has) has)))))
+    (arm (EXPR_SUBQ)
+      (block
+        (var [hv : Val] (val-null))
+        (when (hoist-borrow-scalar E e (addr hv)) (return hv))
+        (when E.allow-hoist
+          (when (hoist-get-or-eval-scalar E e)
+            (when (hoist-borrow-scalar E e (addr hv)) (return hv)))
+          (when (!= E.err SQLITE_OK) (return (val-null))))
+        (var [saved-esl : i32] E.early-stop-limit)
+        (set! E.early-stop-limit (if (scalar-subq-can-stop-early e.subq) 1 0))
+        (var [sub : ResultSet])
+        (rs-init (addr sub))
+        (var [rc : i32] (exec-select-stmt E e.subq sc (addr sub)))
+        (set! E.early-stop-limit saved-esl)
+        (when (!= rc SQLITE_OK)
+          (rs-free (addr sub))
+          (return (val-null)))
+        (when (!= sub.ncols 1)
+          (mvcc_exec_error E SQLITE_ERROR
+            "only a single result allowed for a SELECT that is part of an expression")
+          (rs-free (addr sub))
+          (return (val-null)))
+        (set! (field (cast (Ptr Expr) e) subq-affinity) (field (at sub.cols 0) affinity))
+        (var [res : Val]
+          (if (and (> sub.nrows 0) (> sub.ncols 0))
+              (val-clone (addr (at (field (at sub.rows 0) vals) 0)))
+              (val-null)))
+        (rs-free (addr sub))
+        (return res)))
+    (arm (EXPR_CASE)
+      (return (eval-expr-case E e sc)))
+    (arm (EXPR_CAST)
+      (block
+        (var [a : Val] (eval-expr-raw E e.a sc))
+        (when (or (!= E.err SQLITE_OK) (= a.type SQLITE_NULL)) (return a))
+        (var [res : Val] (val-null))
+        (when (= (cast-rich-type E e.col (addr a) (addr res)) 0)
+          (var [aff : u8] (compute-affinity e.col))
+          (mvcc_eval_cast aff (addr a) (addr res)))
+        (val-free (addr a))
+        (return res)))
+    (arm (EXPR_BIN)
+      (block
+        (when (or (= e.op TOK_AND) (= e.op TOK_OR))
+          (var [disjunction : bool] (= e.op TOK_OR))
+          (var [a : Val] (eval-expr-raw E e.a sc))
+          (var [left-null : bool] (= a.type SQLITE_NULL))
+          (var [r : i32] (mvcc_eval_logical disjunction #f #f (addr a)))
+          (val-free (addr a))
+          (when (and (= r -2) (= E.err SQLITE_OK))
+            (var [b : Val] (eval-expr-raw E e.b sc))
+            (set! r (mvcc_eval_logical disjunction #t left-null (addr b)))
+            (val-free (addr b)))
+          (return (if (or (< r 0) (!= E.err SQLITE_OK)) (val-null) (val-int r))))
+        ;; A constant concatenation is valid only during this execution.
+        (var [cache : bool]
+          (and (= e.op TOK_CONCAT) (!= E.exec-id 0)
+               e.a (or (= e.a.kind EXPR_LIT) (= e.a.kind EXPR_PARAM))
+               e.b (or (= e.b.kind EXPR_LIT) (= e.b.kind EXPR_PARAM))))
+        (when (and cache (= e.const-exec-id E.exec-id))
+          (return (val-borrow-ref (addr e.const-val))))
+        (var [a : Val] (eval-expr-raw E e.a sc))
+        (var [b : Val] (eval-expr-raw E e.b sc))
+        (when (!= E.err SQLITE_OK)
+          (val-free (addr a))
+          (val-free (addr b))
+          (return (val-null)))
+        (when (or (= e.op TOK_ARROW) (= e.op TOK_ARROW2))
+          (var [args : (Array Val 2)] (init a b))
+          (var [res : Val] (call-extension E e.facts.extension-id args 2))
+          (val-free (addr a))
+          (val-free (addr b))
+          (return res))
+        (when (= e.op TOK_AT_GT)
+          (var [res : Val] (val-null))
+          (when (and (!= a.type SQLITE_NULL) (!= b.type SQLITE_NULL))
+            (if (or (= a.subtype SUBTYPE_ARRAY) (= b.subtype SUBTYPE_ARRAY))
+              (array-contains-op E (addr a) (addr b) (addr res))
+              (block
+                (var [args : (Array Val 2)] (init a b))
+                (set! res (call-extension E e.facts.extension-id args 2)))))
+          (val-free (addr a))
+          (val-free (addr b))
+          (return res))
+        (when (= e.op TOK_AMP2)
+          (var [res : Val] (val-null))
+          (array-overlap-op E (addr a) (addr b) (addr res))
+          (val-free (addr a))
+          (val-free (addr b))
+          (return res))
+        (when (or (= a.type SQLITE_NULL) (= b.type SQLITE_NULL))
+          (val-free (addr a))
+          (val-free (addr b))
+          (return (val-null)))
+        (when (and (= a.type SQLITE_INTEGER) (= b.type SQLITE_INTEGER))
+          ;; Integer operands (nothing to free). A comparison is numeric unless one side
+          ;; has TEXT affinity and the other none, which compares the other as text
+          ;; (`cmp_with_expr_affinity`). Overflow and division edge cases take the
+          ;; general path below.
+          (var [rv : i64])
+          (var [cmp-op : bool] (and (>= e.op TOK_EQ) (<= e.op TOK_GE)))
+          (var [numeric : bool] #t)
+          (when cmp-op
+            (var [aa : u8] (cmp-expr-affinity e.a sc))
+            (var [ab : u8] (cmp-expr-affinity e.b sc))
+            (when (or (and (= aa AFF_TEXT) (= ab AFF_NONE)) (and (= ab AFF_TEXT) (= aa AFF_NONE)))
+              (set! numeric #f)))
+          (when (and numeric (eval-integer-op e.op a.i b.i (addr rv)))
+            (return (val-int rv))))
+        (var [res : Val] (val-null))
+        (switch e.op
+          (arm (TOK_EQ TOK_NE TOK_LT TOK_LE TOK_GT TOK_GE)
+            (var [order : i32] (cmp-with-expr-affinity-E E (addr a) e.a (addr b) e.b sc))
+            (var [truth : i64] 0)
+            (eval-integer-op e.op order 0 (addr truth))
+            (set! res (val-int truth))
+            (break))
+          (arm (TOK_CONCAT)
+            (if (or (= a.subtype SUBTYPE_ARRAY) (= b.subtype SUBTYPE_ARRAY))
+              (array-concat-op E (addr a) (addr b) (addr res))
+              (if (mvcc_eval_concat (addr a) (addr b) MVCC_MAX_LENGTH (addr res))
+                (when cache
+                  (val-free (addr e.const-val))
+                  (set! e.const-val res)
+                  (set! e.const-exec-id E.exec-id)
+                  (set! res (val-borrow-ref (addr e.const-val))))
+                (mvcc_exec_error E SQLITE_TOOBIG "string or blob too big")))
+            (break))
+          (arm (else)
+            (mvcc_eval_arithmetic e.op (addr a) (addr b) (addr res))
+            (break)))
+        (val-free (addr a))
+        (val-free (addr b))
+        (return res)))
+    (arm (EXPR_FUNC)
+      (block
+        (var [argc : i32] (cast i32 e.list-len))
+        (var [stack-args : (Array Val 8)])
+        (var [heap-args : Row] (init))
+        (var [args : (Ptr Val)] stack-args)
+        (when (> argc 8)
+          (set! heap-args (rs-new-row argc))
+          (set! args heap-args.vals))
+        (for ((var [i : i32] 0) (< i argc) (inc! i))
+          (set! (at args i) (eval-expr-raw E (at e.list i) sc))
+          (when (!= E.err SQLITE_OK)
+            (for ((var [j : i32] 0) (<= j i) (inc! j)) (val-free (addr (at args j))))
+            (when (> argc 8) (mvcc_result_row_drop (addr heap-args)))
+            (return (val-null))))
+        (var [res : Val] (call-scalar E e sc args argc))
+        (for ((var [i : i32] 0) (< i argc) (inc! i)) (val-free (addr (at args i))))
+        (when (> argc 8) (mvcc_result_row_drop (addr heap-args)))
+        (return res)))
+    (arm (EXPR_WINDOW)
+      (mvcc_exec_error E SQLITE_ERROR "misuse of window function %s()" (if e.col e.col ""))
+      (return (val-null)))
+    (arm (EXPR_RAISE)
+      (return (eval-expr-raise E e sc))))
+  (return (val-null)))
+
+(define-fn (eval-expr [E : (Ptr ExecEnv)] [e : (Ptr Expr)] [sc : (Ptr EvalScope)]) -> Val
+  (return (val-own (eval-expr-raw E e sc))))
+
+;; These leaves can be read without allocating or performing any observable
+;; action. The first execution binds columns in the ordinary evaluator.
+(define-fn (bound-leaf [E : (Ptr ExecEnv)] [e : (Ptr Expr)] [sc : (Ptr EvalScope)]) -> (Ptr Val)
+  #:inline always
+  (when (= e.kind EXPR_LIT) (return (addr e.lit)))
+  (when (and (= e.kind EXPR_PARAM) E.params (> e.param-idx 0) (<= e.param-idx E.n-params))
+    (return (addr (at E.params (- e.param-idx 1)))))
+  (when (or (!= e.kind EXPR_COL)
+            (not sc)
+            (not sc.scope-id)
+            (!= e.bind-scope-id sc.scope-id)
+            (!= e.bind-cols-key (cast u64 sc.cols))
+            (< e.bind-col-idx 0))
+    (return null))
+  (for ((var [i : i32] 0) (< i e.bind-depth) (inc! i)) (set! sc sc.parent))
+  (return (if sc.row (addr (at sc.row e.bind-col-idx)) null)))
+
+;; Evaluate integer arithmetic without intermediate dynamic SQL values.
+;; On overflow, division by zero or another type, retry with the ordinary
+;; evaluator. The restricted tree never executes user code.
+(define-fn (eval-checked-int [E : (Ptr ExecEnv)] [e : (Ptr Expr)] [sc : (Ptr EvalScope)]
+                            [out : (Ptr i64)]) -> bool
+  (when (!= e.kind EXPR_BIN)
+    (var [v : (Ptr Val)] (bound-leaf E e sc))
+    (when (or (not v) (!= v.type SQLITE_INTEGER)) (return #f))
+    (set! (deref out) v.i)
+    (return #t))
+  (var [a : i64])
+  (var [b : i64])
+  (when (or (not (eval-checked-int E e.a sc (addr a))) (not (eval-checked-int E e.b sc (addr b))))
+    (return #f))
+  (switch e.op
+    (arm (TOK_PLUS)
+      (return (not (add-overflow! a b out))))
+    (arm (TOK_MINUS)
+      (return (not (sub-overflow! a b out))))
+    (arm (TOK_STAR)
+      (return (not (mul-overflow! a b out))))
+    (arm (TOK_SLASH TOK_PERCENT)
+      (when (or (not b) (and (= a INT64_MIN) (= b -1))) (return #f))
+      (set! (deref out) (if (= e.op TOK_SLASH) (/ a b) (rem a b)))
+      (return #t))
+    (arm (else)
+      (return #f))))
+
+(define-fn (eval-slice-predicate [E : (Ptr ExecEnv)] [e : (Ptr Expr)] [sc : (Ptr EvalScope)]) -> i32
+  (var [fn : (Ptr Expr)] (if (= e.a.kind EXPR_FUNC) e.a e.b))
+  (when (or (!= fn.facts.scalar-id 5)
+            (and (!= fn.list-len 2) (!= fn.list-len 3))
+            (db-find-udf E.db fn.col fn.list-len #f))
+    (return -1))
+  (var [other : (Ptr Expr)] (if (= fn e.a) e.b e.a))
+  (var [value : (Ptr Val)] (bound-leaf E other sc))
+  (var [source : (Ptr Val)] (bound-leaf E (at fn.list 0) sc))
+  (when (or (not value)
+            (not source)
+            (and (!= source.type SQLITE_TEXT) (!= source.type SQLITE_BLOB)))
+    (return -1))
+  (var [start : i64])
+  (var [length : i64])
+  (when (or (not (eval-checked-int E (at fn.list 1) sc (addr start)))
+            (and (= fn.list-len 3) (not (eval-checked-int E (at fn.list 2) sc (addr length)))))
+    (return -1))
+  (when (= value.type SQLITE_NULL) (return 0))
+  (var [slice : Val] (substr-slice source start (if (= fn.list-len 3) (addr length) null)))
+  ;; SUBSTR has no affinity. A literal, parameter or bound column with
+  ;; nonnumeric affinity can compare binary text in place.
+  (when (and (= slice.type SQLITE_TEXT) (= value.type SQLITE_TEXT)
+             (or (!= other.kind EXPR_COL)
+                 (and (= other.bind-coll COLL_BINARY)
+                      (or (= other.bind-aff AFF_NONE) (= other.bind-aff AFF_BLOB)
+                          (= other.bind-aff AFF_TEXT)))))
+    (var [equal : bool]
+      (and (= slice.len value.len)
+           (or (= slice.len 0)
+               (if (= slice.len 1)
+                   (= (at slice.s 0) (at value.s 0))
+                   (= (memcmp slice.s value.s slice.len) 0)))))
+    (return (if (= e.op TOK_EQ) equal (not equal))))
+  (var [cmp : i32]
+    (cmp-with-expr-affinity-E E (if (= fn e.a) (addr slice) value) e.a
+      (if (= fn e.b) (addr slice) value)
+      e.b
+      sc))
+  (return (if (= e.op TOK_EQ) (= cmp 0) (!= cmp 0))))
+
+(define-fn (eval-where-truthy [E : (Ptr ExecEnv)] [e : (Ptr Expr)] [sc : (Ptr EvalScope)]) -> i32
+  (when (and e
+             (= e.kind EXPR_BIN)
+             (not E.agg-results)
+             (not E.win-results)
+             (= E.err SQLITE_OK)
+             (< (+ E.eval-depth e.height) MVCC_MAX_EXPR_DEPTH))
+    ;; In a filter, NULL and false both require checking the next disjunct.
+    (when (= e.op TOK_OR)
+      (return
+        (or (eval-where-truthy E e.a sc) (and (= E.err SQLITE_OK) (eval-where-truthy E e.b sc)))))
+    (when (and (or (= e.op TOK_EQ) (= e.op TOK_NE))
+               (or (= e.a.kind EXPR_FUNC) (= e.b.kind EXPR_FUNC)))
+      (var [result : i32] (eval-slice-predicate E e sc))
+      (when (>= result 0) (return result))))
+  (var [v : Val] (eval-expr-raw E e sc))
+  (var [ok : i32] (val-truthy (addr v)))
+  (val-free (addr v))
+  (return ok))

@@ -1,0 +1,353 @@
+;; Adapt one arena-owned planner node at a time. The checked builder
+;; owns all executable state and performs operator fusion on the stack.
+(define-const BV_PRED 0)
+(define-const BV_OUTPUT 1)
+(define-const BV_LEFT 2)
+(define-const BV_RIGHT 3)
+
+(define-fn (bv-table [p : (Ptr SqlPlan)] [tm : (Ptr TableMeta)]) -> bool
+  (unless (and tm (not tm.has-rich-cols) (> tm.ncols 0) (<= tm.ncols 64)
+               (mvcc_plan_bind p tm.table-id tm.owner))
+    (return #f))
+  (when tm.without-rowid (mvcc_plan_bind_clustered p tm.clustered-idx-id))
+  (return #t))
+
+(define-fn (bv-index [p : (Ptr SqlPlan)] [tm : (Ptr TableMeta)] [im : (Ptr IndexMeta)]) -> bool
+  (return (and tm tm.owner im (mvcc_schema_plan p tm.owner im))))
+
+;; The catalog, UDF registry and statement own the pointer-based AST.
+;; Resolve one node at a time. The compiler retains only scalar descriptors
+;; and copies of literal bytes, even for bound parameters.
+(define-fn (bv-bind-column [input : (Ptr SqlPlan)] [source : i32] [col : i32]
+                           [direct : bool]) -> bool
+  (var [t : SqlExprTerm]
+    (init (with kind EXPR_COL) (with op source) (with arg col) (with direct direct)))
+  (return (mvcc_plan_term input (addr t))))
+
+(define-fn (bv-bind-name [e : (Ptr Expr)] [c : (Ptr BvExprCtx)] [input : (Ptr SqlPlan)]) -> bool
+  (when (or (not c.sc) (not e.col)) (return #f))
+  (var [depth : i32] 0)
+  (var [col : i32] -1)
+  (when (<= (resolve-col-in-scope-raw c.sc e.tbl e.col null null null (addr depth) (addr col)) 0)
+    (return #f))
+  (return (mvcc_plan_resolve input depth col c.split-lnc c.agg-mode
+                            (if c.out-direct-map c.out-direct-map (addr c.split-lnc))
+                            (cast u64 c.out-direct-len))))
+
+(define-fn (bv-bind-comparison [t : (Ptr SqlExprTerm)] [l : (Ptr Expr)] [r : (Ptr Expr)]
+                               [sc : (Ptr EvalScope)] [swapped : bool]) -> Unit
+  (set! t.lhs (cmp-expr-affinity l sc))
+  (set! t.rhs (cmp-expr-affinity r sc))
+  (set! t.coll (if swapped (cmp-collation r l sc) (cmp-collation l r sc))))
+
+(define-fn (bv-bind-expr [e : (Ptr Expr)] [c : (Ptr BvExprCtx)] [input : (Ptr SqlPlan)]
+                         [depth : i32]) -> bool
+  (when (or (not e) (> depth 96)) (return #f))
+  (when c.agg-mode
+    (for ((var [a : i32] 0) (< a c.n-aggs) (inc! a))
+      (when (= e (at c.agg-nodes a)) (return (bv-bind-column input 0 a #f))))
+    (when (and (!= e.kind EXPR_LIT) (!= e.kind EXPR_PARAM))
+      (when (and (= e.kind EXPR_COLLATE) (>= e.collation 3)) (return #f))
+      (for ((var [g : i32] 0) (< g c.n-grp) (inc! g))
+        (when (volcano-expr-struct-eq e (at c.grp-exprs g))
+          (return (bv-bind-column input 0 (+ c.n-aggs g) #f))))))
+  (when (= e.kind EXPR_COL) (return (bv-bind-name e c input)))
+  (when (or (= e.kind EXPR_LIT) (= e.kind EXPR_PARAM))
+    (var [missing : Val] (val-null))
+    (var [v : (Ptr Val)] (addr e.lit))
+    (when (= e.kind EXPR_PARAM)
+      (set! v (if (and (>= e.param-idx 1) (<= e.param-idx c.E.n-params) c.E.params)
+                  (addr (at c.E.params (- e.param-idx 1))) (addr missing))))
+    (when (!= v.subtype SUBTYPE_NONE) (return #f))
+    (return (mvcc_plan_literal input v.type v.i v.f (val-bytes-ptr v) v.len)))
+  (var [t : SqlExprTerm] (init (with kind e.kind) (with op e.op) (with negated e.negated)))
+  (var [d : i32] (+ depth 1))
+  (switch e.kind
+    (arm (EXPR_COLLATE EXPR_UNARY EXPR_IS_NULL EXPR_CAST)
+      (when (= e.kind EXPR_COLLATE) (set! t.coll e.collation))
+      (when (= e.kind EXPR_CAST)
+        (when (or (rich-type-name-is-rich e.col)
+                  (and c.E c.E.cat (!= (catalog-find-enum c.E.cat e.col) null)))
+          (return #f))
+        (set! t.lhs (compute-affinity e.col)))
+      (return (and (mvcc_plan_term input (addr t)) (bv-bind-expr e.a c input d))))
+    (arm (EXPR_IS EXPR_BIN EXPR_BETWEEN EXPR_LIKE)
+      (when (and (= e.kind EXPR_BIN)
+                 (or (= e.op TOK_ARROW) (= e.op TOK_ARROW2) (= e.op TOK_AT_GT) (= e.op TOK_AMP2)))
+        (return #f))
+      (when (or (= e.kind EXPR_IS) (= e.kind EXPR_BETWEEN)
+                (and (= e.kind EXPR_BIN) (>= e.op TOK_EQ) (<= e.op TOK_GE)))
+        (bv-bind-comparison (addr t) e.a e.b c.sc #f))
+      (when (= e.kind EXPR_BETWEEN)
+        (set! t.high (cmp-expr-affinity e.c c.sc))
+        (set! t.high-coll (cmp-collation e.a e.c c.sc)))
+      (when (and (= e.kind EXPR_LIKE) e.c) (set! t.arg 1))
+      (return (and (mvcc_plan_term input (addr t))
+                   (bv-bind-expr e.a c input d) (bv-bind-expr e.b c input d)
+                   (or (not (or (= e.kind EXPR_BETWEEN) (and (= e.kind EXPR_LIKE) e.c)))
+                       (bv-bind-expr e.c c input d)))))
+    (arm (EXPR_IN_LIST EXPR_FUNC)
+      (set! t.arg e.list-len)
+      (if (= e.kind EXPR_IN_LIST)
+        (block
+          (set! t.lhs (cmp-expr-affinity e.a c.sc))
+          (set! t.coll (expr-collation e.a c.sc)))
+        (block
+          (when (or (not e.col) (ci-eq e.col "typeof")
+                    (and c.E.db (> c.E.db.udfs.len 0) (db-find-udf c.E.db e.col t.arg #f)))
+            (return #f))
+          (set! t.op (cast i32 e.facts.scalar-id))
+          (when (and (= t.op 11) (= t.arg 2))
+            (var [sa : i32] 0)
+            (var [sb : i32] 0)
+            (var [ca : u8] (expr-collation-with-strength (at e.list 0) c.sc (addr sa)))
+            (var [cb : u8] (expr-collation-with-strength (at e.list 1) c.sc (addr sb)))
+            (set! t.coll (if (> sa 0) ca (if (> sb 0) cb COLL_BINARY))))))
+      (when (not (mvcc_plan_term input (addr t))) (return #f))
+      (when (and (= e.kind EXPR_IN_LIST) (not (bv-bind-expr e.a c input d))) (return #f))
+      (for ((var [i : i32] 0) (< i t.arg) (inc! i))
+        (when (not (bv-bind-expr (at e.list i) c input d)) (return #f)))
+      (return #t))
+    (arm (EXPR_CASE)
+      (set! t.has-base (!= e.a null))
+      (set! t.has-else (!= e.b null))
+      (set! t.arg e.n-whens)
+      (when (not (mvcc_plan_term input (addr t))) (return #f))
+      (when (and e.a (not (bv-bind-expr e.a c input d))) (return #f))
+      (for ((var [i : i32] 0) (< i e.n-whens) (inc! i))
+        (when e.a
+          (var [cmp : SqlExprTerm] (init (with kind EXPR_BIN) (with op TOK_EQ)))
+          (bv-bind-comparison (addr cmp) e.a (at e.whens i) c.sc #f)
+          (when (not (mvcc_plan_term input (addr cmp))) (return #f)))
+        (when (or (not (bv-bind-expr (at e.whens i) c input d))
+                  (not (bv-bind-expr (at e.thens i) c input d))) (return #f)))
+      (return (or (not e.b) (bv-bind-expr e.b c input d))))
+    (arm (else) (return #f))))
+
+(define-fn (bv-expression [p : (Ptr SqlPlan)] [c : (Ptr BvExprCtx)] [e : (Ptr Expr)]
+                          [group : u8]) -> bool
+  (return (and (bv-bind-expr e c p 0) (mvcc_plan_expr p group))))
+
+(define-fn (bv-expressions [p : (Ptr SqlPlan)] [c : (Ptr BvExprCtx)] [exprs : (Ptr (Ptr Expr))]
+                           [n : i32] [group : u8]) -> bool
+  (for ((var [i : i32] 0) (< i n) (inc! i))
+    (unless (bv-expression p c (at exprs i) group) (return #f)))
+  (return #t))
+
+(define-fn (bv-equality [p : (Ptr SqlPlan)] [c : (Ptr BvExprCtx)]
+                       [el : (Ptr Expr)] [er : (Ptr Expr)] [swapped : bool]) -> bool
+  (var [cmp : SqlExprTerm] (init (with kind EXPR_BIN) (with op TOK_EQ)))
+  (bv-bind-comparison (addr cmp) el er c.sc swapped)
+  (return (and (mvcc_plan_term p (addr cmp)) (bv-bind-expr el c p 0) (bv-bind-expr er c p 0)
+               (mvcc_plan_expr p BV_PRED))))
+
+(define-fn (bv-projections [p : (Ptr SqlPlan)] [c : (Ptr BvExprCtx)]
+                          [projs : (Ptr ProjCol)] [cols : (Ptr i32)] [n : i32]) -> bool
+  (for ((var [i : i32] 0) (< i n) (inc! i))
+    (when (and (or (not cols) (= (at cols i) -1))
+               (not (bv-expression p c (field (at projs i) expr) BV_OUTPUT))) (return #f)))
+  (return #t))
+
+;; ORDER BY keys may bind either to the projected row or its child.
+(define-fn (bv-sort-keys [p : (Ptr SqlPlan)] [n : (Ptr OutputNode)] [c : (Ptr BvExprCtx)]) -> bool
+  (for ((var [i : i32] 0) (< i n.n-order-by) (inc! i))
+    (var [e : (Ptr Expr)] (field (at n.order-by i) expr))
+    (if (and e (= e.kind EXPR_LIT) (= e.lit.type SQLITE_INTEGER)
+             (>= e.lit.i 1) (<= e.lit.i n.base.ncols))
+      (unless (mvcc_plan_order_col p (cast i32 (- e.lit.i 1))
+                                   (if c.out-direct-map c.out-direct-map (addr c.split-lnc))
+                                   (cast u64 c.out-direct-len)) (return #f))
+      (unless (bv-expression p c e BV_LEFT) (return #f))))
+  (return #t))
+
+(define-fn (bv-output [p : (Ptr SqlPlan)] [n : (Ptr OutputNode)] [E : (Ptr ExecEnv)]) -> bool
+  (var [sc : EvalScope] (init n.child.cols n.child.ncols null 0 n.child.preserves-rowid null 0))
+  (var [defer : bool] (and n.projs (not n.distinct)))
+  (var [osc : EvalScope] (init n.base.cols n.base.ncols null 0 #f (if defer (addr sc) null) 0))
+  (var [on-child : bool] #f)
+  (for ((var [i : i32] 0) (< i n.n-order-by) (inc! i))
+    (var [o : (Ptr OrderItem)] (addr (at n.order-by i)))
+    (var [e : (Ptr Expr)] o.expr)
+    (var [coll : u8]
+      (if (and e (= e.kind EXPR_LIT) (= e.lit.type SQLITE_INTEGER)
+               (>= e.lit.i 1) (<= e.lit.i n.base.ncols))
+          (field (at n.base.cols (- e.lit.i 1)) collation)
+          (expr-collation e (addr osc))))
+    (unless (mvcc_plan_order p o.desc o.nulls-order coll) (return #f)))
+  (when (> n.n-order-by 0)
+    (when defer
+      (var [early : BvExprCtx] (init E (addr osc) -1 n.direct-col n.n-projs #f null 0 null 0))
+      (set! on-child (bv-sort-keys p n (addr early)))
+      (unless on-child (mvcc_plan_retry p)))
+    (unless on-child
+      (var [scope : (Ptr EvalScope)] (if (or n.projs n.distinct) (addr osc) (addr sc)))
+      (var [c : BvExprCtx] (init E scope -1 null 0 #f null 0 null 0))
+      (unless (bv-sort-keys p n (addr c)) (return #f))))
+  (when n.projs
+    (var [c : BvExprCtx] (init E (addr sc) -1 null 0 #f null 0 null 0))
+    (unless (bv-projections p (addr c) n.projs n.direct-col n.n-projs) (return #f)))
+  (var [colls : (Ptr u8)] (addr g_empty_byte))
+  (when (and n.distinct (> n.base.ncols 0))
+    (set! colls (cast (Ptr u8) (bv-arena-alloc g_bv_plan_arena (cast u64 n.base.ncols))))
+    (for ((var [i : i32] 0) (< i n.base.ncols) (inc! i))
+      (set! (at colls i) (field (at n.base.cols i) collation))))
+  (return (mvcc_plan_output p (if n.projs n.direct-col (addr n.n-projs)) (cast u64 n.n-projs)
+                            colls (if n.distinct (cast u64 n.base.ncols) 0) n.distinct
+                            n.child.preserves-rowid on-child n.limit n.offset)))
+
+(define-fn (bv-nested [p : (Ptr SqlPlan)] [n : (Ptr NestedLoopJoinNode)] [E : (Ptr ExecEnv)]) -> bool
+  (when (or (< n.layout.count 0) (> n.layout.count 32)) (return #f))
+  (var [sc : EvalScope] (init n.full-cols n.full-ncols null 0 #f null 0))
+  (var [c : BvExprCtx] (init E (addr sc) n.left.ncols null 0 #f null 0 null 0))
+  (return (and (or (not n.on-expr) (bv-expression p (addr c) n.on-expr BV_PRED))
+               (bv-expressions p (addr c) n.step-res n.n-step-res BV_PRED)
+               (mvcc_plan_nested p (cast u8 n.join-kind) n.layout.pairs (cast u64 n.layout.count)))))
+
+(define-fn (bv-lookup [p : (Ptr SqlPlan)] [n : (Ptr IndexNestedLoopJoinNode)] [E : (Ptr ExecEnv)]) -> bool
+  (when (or (< n.drv-ei 0) (>= n.drv-ei n.n-equi) (> n.n-equi 16)
+            (not (bv-table p n.tm)) (and (not n.is-pk) (not (bv-index p n.tm n.im)))) (return #f))
+  (var [l : EvalScope] (init n.outer.cols n.outer.ncols null 0 n.outer.preserves-rowid null 0))
+  (var [r : EvalScope] (init n.right-cols n.tm.ncols null 0 #t null 0))
+  (var [j : EvalScope] (init n.base.cols n.base.ncols null 0 #f null 0))
+  (var [lc : BvExprCtx] (init E (addr l) -1 null 0 #f null 0 null 0))
+  (var [rc : BvExprCtx] (init E (addr r) -1 null 0 #f null 0 null 0))
+  (var [jc : BvExprCtx] (init E (addr j) n.outer.ncols null 0 #f null 0 null 0))
+  (unless (bv-expression p (addr lc) (at n.equi-l n.drv-ei) BV_LEFT) (return #f))
+  (unless (bv-expressions p (addr rc) n.pushed-inner n.n-pushed-inner BV_RIGHT) (return #f))
+  (for ((var [i : i32] 0) (< i n.n-equi) (inc! i))
+    (when (= i n.drv-ei) (continue))
+    (unless (bv-equality p (addr jc) (at n.equi-l i) (at n.equi-r i) (at n.equi-swapped i))
+      (return #f)))
+  (return (and (bv-expressions p (addr jc) n.step-res n.n-step-res BV_PRED)
+               (mvcc_plan_lookup p (cast u8 n.join-kind) n.is-pk n.drv-r-ci
+                                 n.col-mask n.drv-aff-l n.drv-aff-r))))
+
+(define-fn (bv-hash [p : (Ptr SqlPlan)] [n : (Ptr HashJoinNode)] [E : (Ptr ExecEnv)]) -> bool
+  (when (or (<= n.n-equi 0) (> n.n-equi 16)) (return #f))
+  (var [l : EvalScope] (init n.left.cols n.left.ncols null 0 n.left.preserves-rowid null 0))
+  (var [r : EvalScope] (init n.right.cols n.right.ncols null 0 n.right.preserves-rowid null 0))
+  (var [j : EvalScope] (init n.base.cols n.base.ncols null 0 #f null 0))
+  (var [lc : BvExprCtx] (init E (addr l) -1 null 0 #f null 0 null 0))
+  (var [rc : BvExprCtx] (init E (addr r) -1 null 0 #f null 0 null 0))
+  (var [jc : BvExprCtx] (init E (addr j) n.left.ncols null 0 #f null 0 null 0))
+  (var [rules : (Array SqlHashRule 16)])
+  (for ((var [i : i32] 0) (< i n.n-equi) (inc! i))
+    (var [plan : (Ptr EquiKeyPlan)] (addr (at n.plans i)))
+    (var [rule : SqlHashRule] (init plan.norm-l plan.norm-r
+                                  (cmp-expr-affinity (at n.equi-l i) (addr j))
+                                  (cmp-expr-affinity (at n.equi-r i) (addr j)) plan.coll))
+    (set! (at rules i) rule))
+  (return (and (bv-expressions p (addr lc) n.equi-l n.n-equi BV_LEFT)
+               (bv-expressions p (addr rc) n.equi-r n.n-equi BV_RIGHT)
+               (bv-expressions p (addr jc) n.step-res n.n-step-res BV_PRED)
+               (mvcc_plan_hash p (cast u8 n.join-kind) n.build-is-right rules (cast u64 n.n-equi)))))
+
+(define-fn (bv-agg [p : (Ptr SqlPlan)] [n : (Ptr AggNode)] [E : (Ptr ExecEnv)]) -> bool
+  (var [sc : EvalScope] (init n.child.cols n.child.ncols null 0 n.child.preserves-rowid null 0))
+  (var [c : BvExprCtx] (init E (addr sc) -1 null 0 #f null 0 null 0))
+  (var [ac : BvExprCtx] (init E (addr sc) -1 null 0 #t n.agg-nodes n.n-aggs n.grp-exprs n.n-grp))
+  (when (and n.having-expr (not (bv-expression p (addr ac) n.having-expr BV_PRED))) (return #f))
+  (unless (bv-projections p (addr ac) n.projs null n.n-projs) (return #f))
+  (unless (bv-expressions p (addr c) n.grp-exprs n.n-grp BV_LEFT) (return #f))
+  (for ((var [a : i32] 0) (< a n.n-aggs) (inc! a))
+    (unless (= (at n.agg-kinds a) 0)
+      (var [e : (Ptr Expr)] (at n.agg-nodes a))
+      (unless (and e (= e.list-len 1) (bv-expression p (addr c) (at e.list 0) BV_RIGHT))
+        (return #f))))
+  (return (mvcc_plan_aggregate p (if n.grp-colls n.grp-colls (addr g_empty_byte)) (cast u64 n.n-grp)
+                             (if n.agg-kinds n.agg-kinds (addr g_empty_byte))
+                             (if n.agg-colls n.agg-colls (addr g_empty_byte)) (cast u64 n.n-aggs))))
+
+(define-fn (bv-compile-node [p : (Ptr SqlPlan)] [node : (Ptr VolcanoNode)]
+                           [E : (Ptr ExecEnv)] [range : (Ptr (Ptr Expr))] [depth : i32]) -> bool
+  (when (or (not node) (> depth 56) (< node.ncols 0)) (return #f))
+  (var [d : i32] (+ depth 1))
+  (when (= node.kind BV_NODE_EMPTY) (return (mvcc_plan_empty p node.ncols)))
+  (when (= node.kind BV_NODE_PK_POINT)
+    (var [n : (Ptr PkPointScanNode)] (cast (Ptr PkPointScanNode) node))
+    (return (and (bv-table p n.tm) (mvcc_plan_point p n.pk-key n.col-mask))))
+  (when (= node.kind BV_NODE_TABLE_SCAN)
+    (var [n : (Ptr TableScanNode)] (cast (Ptr TableScanNode) node))
+    (return (and (bv-table p n.tm)
+                 (mvcc_plan_scan p n.pk-lo n.pk-hi n.skip-offset n.scan-desc n.col-mask))))
+  (when (= node.kind BV_NODE_IDX_SCAN)
+    (var [n : (Ptr IdxScanNode)] (cast (Ptr IdxScanNode) node))
+    ;; This candidate is used only if the checked tree has a single
+    ;; driving index. No AST address survives the end of compilation.
+    (set! (deref range) n.range-pred)
+    (return (and (bv-table p n.tm) (bv-index p n.tm n.im)
+                 (mvcc_plan_seek p (if n.lo-ptr n.lo-ptr (addr g_empty_byte)) n.lo-len
+                                   (if n.hi-ptr n.hi-ptr (addr g_empty_byte)) n.hi-len
+                                   n.skip-offset n.scan-desc n.is-covering n.col-mask))))
+  (when (= node.kind BV_NODE_IN_LIST_SCAN)
+    (var [n : (Ptr InListScanNode)] (cast (Ptr InListScanNode) node))
+    (return (and E.cat (bv-table p n.tm)
+                 (mvcc_probe_compile p n.tm.owner E.cat.indexes (addr n.plan) #f n.col-mask))))
+  (when (= node.kind BV_NODE_OR_UNION)
+    (var [n : (Ptr OrUnionScanNode)] (cast (Ptr OrUnionScanNode) node))
+    (return (and E.cat n.tm n.tm.owner
+                 (mvcc_or_compile p n.tm.owner E.cat.indexes n.tm.table-id
+                                  (addr n.plan) n.base.ncols n.col-mask))))
+  (when (= node.kind BV_NODE_LOOSE_SKIP)
+    (var [n : (Ptr LooseSkipDistinctNode)] (cast (Ptr LooseSkipDistinctNode) node))
+    (return (and (bv-table p n.tm) (bv-index p n.tm n.im)
+                 (mvcc_plan_loose p n.col-ci n.col-aff n.col0-desc n.lossless))))
+  (when (= node.kind BV_NODE_FILTER)
+    (var [n : (Ptr FilterNode)] (cast (Ptr FilterNode) node))
+    (var [sc : EvalScope] (init node.cols node.ncols null 0 node.preserves-rowid null 0))
+    (var [c : BvExprCtx] (init E (addr sc) -1 null 0 #f null 0 null 0))
+    (return (and (bv-compile-node p n.child E range d) (bv-expressions p (addr c) n.preds n.n-preds BV_PRED)
+                 (mvcc_plan_filter p))))
+  (when (= node.kind BV_NODE_REMAP_COLS)
+    (var [n : (Ptr RemapColsNode)] (cast (Ptr RemapColsNode) node))
+    (return (and (bv-compile-node p n.child E range d)
+                 (mvcc_plan_remap p n.col-map (cast u64 node.ncols) node.preserves-rowid))))
+  (when (= node.kind BV_NODE_OUTPUT)
+    (var [n : (Ptr OutputNode)] (cast (Ptr OutputNode) node))
+    (return (and (bv-compile-node p n.child E range d) (bv-output p n E))))
+  (when (= node.kind BV_NODE_UNION_ALL)
+    (var [n : (Ptr UnionAllNode)] (cast (Ptr UnionAllNode) node))
+    (unless (bv-compile-node p n.cur-child E range d) (return #f))
+    (var [count : u64] 1)
+    (for ((var [cur : (Ptr SelectCore)] n.rest) cur (set! cur (next-core cur)))
+      (var [branch : (Ptr VolcanoNode)] (volcano-open-union-branch E cur))
+      (when (or (not branch) (!= E.err SQLITE_OK) (!= branch.ncols node.ncols))
+        (set! E.err SQLITE_OK)
+        (set! (at E.errmsg 0) 0)
+        (return #f))
+      (unless (bv-compile-node p branch E range d) (return #f))
+      (inc! count))
+    (return (mvcc_plan_union p node.ncols count #f)))
+  (when (= node.kind BV_NODE_NLJ)
+    (var [n : (Ptr NestedLoopJoinNode)] (cast (Ptr NestedLoopJoinNode) node))
+    (return (and (bv-compile-node p n.left E range d) (bv-compile-node p n.right E range d) (bv-nested p n E))))
+  (when (or (= node.kind BV_NODE_PK_INLJ) (= node.kind BV_NODE_IDX_INLJ))
+    (var [n : (Ptr IndexNestedLoopJoinNode)] (cast (Ptr IndexNestedLoopJoinNode) node))
+    (return (and (bv-compile-node p n.outer E range d) (bv-lookup p n E))))
+  (when (= node.kind BV_NODE_HASH_JOIN)
+    (var [n : (Ptr HashJoinNode)] (cast (Ptr HashJoinNode) node))
+    (return (and (bv-compile-node p n.left E range d) (bv-compile-node p n.right E range d) (bv-hash p n E))))
+  (when (= node.kind BV_NODE_CONST_ROWS)
+    (var [n : (Ptr MaterializeNode)] (cast (Ptr MaterializeNode) node))
+    (for ((var [r : u64] 0) (< r n.rs.nrows) (inc! r))
+      (var [vs : (Ptr Val)] (field (at n.rs.rows r) vals))
+      (for ((var [i : i32] 0) (< i n.rs.ncols) (inc! i))
+        (var [v : (Ptr Val)] (addr (at vs i)))
+        (when (!= v.subtype SUBTYPE_NONE) (return #f))
+        (unless (mvcc_plan_value p v.type v.i v.f (val-bytes-ptr v) v.len) (return #f))))
+    (return (mvcc_plan_values p n.rs.ncols n.rs.nrows)))
+  (when (= node.kind BV_NODE_AGG)
+    (var [n : (Ptr AggNode)] (cast (Ptr AggNode) node))
+    (return (and (bv-compile-node p n.child E range d) (bv-agg p n E))))
+  (return #f))
+
+(define-fn (bv-try-compile-plan [root : (Ptr VolcanoNode)] [E : (Ptr ExecEnv)]
+                               [range : (Ptr (Ptr Expr))]) -> (Ptr SqlStream)
+  (var [p : (Ptr SqlPlan)] (mvcc_plan_new))
+  (unless (bv-compile-node p root E range 0)
+    (mvcc_plan_discard p)
+    (return null))
+  (var [ok : bool] #f)
+  (var [plan : (Ptr SqlStream)] (mvcc_plan_finish p root.ncols (addr ok)))
+  (unless ok (mvcc_bv_plan_free plan) (return null))
+  (return plan))

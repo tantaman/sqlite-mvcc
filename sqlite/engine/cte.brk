@@ -1,0 +1,397 @@
+;; CTEs, recursive queues and compound queries.
+
+;; The checked priority queue calls the legacy evaluator only for
+;; computed keys. Positional ORDER BY terms read the row in place.
+(export-c (mvcc_cte_collation_cb [sc : (Ptr EvalScope)] [e : (Ptr Expr)]) -> u8
+  (return (expr-collation e sc)))
+
+(export-c (mvcc_cte_priority_cb [E : (Ptr ExecEnv)] [sc : (Ptr EvalScope)] [e : (Ptr Expr)]
+                                [row : (Ptr Row)] [first : bool] [out : (Ptr Val)]) -> bool
+  (when first (set! sc.scope-id (alloc-scope-id)))
+  (set! sc.row row.vals)
+  (set! (deref out) (eval-expr E e sc))
+  (set! sc.row null)
+  (return (= E.err SQLITE_OK)))
+
+(define-fn (cte-enqueue [E : (Ptr ExecEnv)] [queue : (Ptr SqlRecursion)] [q : (Ptr SelectStmt)]
+                         [rs : (Ptr ResultSet)] [src : (Ptr ResultSet)] [seed : bool]
+                         [outer : (Ptr EvalScope)]) -> i32
+  (var [sc : EvalScope] (init rs.cols rs.ncols null 0 #f outer 0))
+  (var [rows : SqlResultRows] (rs-detach src))
+  (var [rc : i32] (mvcc_cte_enqueue queue (addr rows) q.order-by q.n-order-by
+                                    src.cols (cast u64 src.ncols) seed E (addr sc)))
+  (when (< rc 0) (abort))
+  (return rc))
+
+(define-fn (cte-prepare-projection [E : (Ptr ExecEnv)] [rec : (Ptr SelectCore)]
+                            [outer : (Ptr EvalScope)] [self : (Ptr ResultSet)]
+                            [p : (Ptr CteProjection)]) -> bool
+  (when (!= rec.n-items self.ncols) (return #f))
+  (var [ncols : i32] 0)
+  (for ((var [i : i32] 0) (< i rec.n-from) (inc! i))
+    (var [fi : (Ptr FromItem)] (addr (at rec.from i)))
+    (var [src : (Ptr ResultSet)] (cte-lookup E.ctes fi.table-name))
+    (when (or (not src) (!= (= i 0) (= src self))) (return #f))
+    (when i (set! p.cross src))
+    (add! ncols src.ncols))
+  (mvcc_columns_init (addr p.columns) (cast u64 ncols))
+  (var [cols : (Ptr ColDesc)] p.columns.ptr)
+  (for ((var [i : i32] 0) (< i rec.n-from) (inc! i))
+    (var [fi : (Ptr FromItem)] (addr (at rec.from i)))
+    (var [label : (Ptr u8)] (if fi.alias fi.alias fi.table-name))
+    (var [src : (Ptr ResultSet)] (if i p.cross self))
+    (mvcc_columns_cte (if i (+ cols self.ncols) cols) src.cols (cast u64 src.ncols) label (strlen label)))
+  (when (or (not (exists-cte-expr-ok rec.where-expr cols ncols null outer))
+            (and rec.where-expr
+                 (not (collect-conjuncts-fixed rec.where-expr p.predicates 32 (addr p.n-preds)))))
+    (return #f))
+  (for ((var [i : i32] 0) (< i rec.n-items) (inc! i))
+    (var [e : (Ptr Expr)] (field (at rec.items i) expr))
+    (when (or (field (at rec.items i) is-star)
+              (not e)
+              (not (exists-cte-expr-ok e cols ncols null outer)))
+      (return #f)))
+  (set! p.scope (make EvalScope cols ncols null 0 #f outer (alloc-scope-id)))
+  (return #t))
+
+;; The checked generation loop lends a single row or assembled pair for
+;; this callback. A rejected candidate leaves the destination unchanged.
+(export-c (mvcc_cte_project_cb [E : (Ptr ExecEnv)] [rec : (Ptr SelectCore)]
+                              [p : (Ptr CteProjection)] [left : (Ptr Row)]
+                              [pair : (Ptr Val)] [n : u64] [checks : u64] [out : (Ptr Row)]) -> i32
+  (while checks
+    (when (env-check-interrupt E) (return -1))
+    (dec! checks))
+  (set! p.scope.row (if n pair left.vals))
+  (var [keep : i32] 1)
+  (for ((var [k : i32] 0) (and keep (< k p.n-preds)) (inc! k))
+    (set! keep (eval-where-truthy E (at p.predicates k) (addr p.scope))))
+  (when (and keep (= E.err SQLITE_OK))
+    (for ((var [k : u64] 0) (< k out.width) (inc! k))
+      (set! (at out.vals k) (eval-expr E (field (at rec.items k) expr) (addr p.scope)))))
+  (set! p.scope.row null)
+  (return (if (= E.err SQLITE_OK) keep -1)))
+
+;; Evaluates recursive CTE `cd` into `out` with SQLite's algorithm. The initial selects
+;; (the members before `first_rec`) fill a queue. Each row taken from the queue becomes a
+;; row of the CTE and then the only row of the CTE table for one run of the recursive
+;; selects, whose rows join the queue (several rows per step when that gives the same
+;; result). With UNION a row equal to one queued before is dropped. ORDER BY makes the
+;; queue a priority queue. LIMIT stops once that many rows are
+;; in the CTE; OFFSET drops the first rows from the CTE but still recurses on them. With
+;; `budget >= 0` evaluation also stops at `budget` rows, setting `*incomplete` if more
+;; would follow.
+(define-fn (cte-eval-recursive [E : (Ptr ExecEnv)] [cd : (Ptr CteDef)]
+                            [plan : (Ptr SqlCtePlan)] [outer : (Ptr EvalScope)]
+                            [out : (Ptr ResultSet)] [budget : i64] [incomplete : (Ptr bool)]) -> i32
+  (var [q : (Ptr SelectStmt)] cd.query)
+  (when (not plan.valid)
+    (mvcc_exec_error E SQLITE_ERROR "circular reference: %s" cd.name)
+    (return SQLITE_ERROR))
+  (var [first-rec : (Ptr SelectCore)] (addr (at q.core plan.first)))
+  (var [saved-hoist : bool] E.allow-hoist)
+  (set! E.allow-hoist #f)
+  (var [rc : i32] SQLITE_OK)
+  (var [init : ResultSet])
+  (rs-init (addr init))
+  (var [work : ResultSet])
+  (rs-init (addr work))
+  (var [projection : CteProjection] (init 0))
+  (var [pair : SqlCtePair] (init null 0))
+  (var [queue : (Ptr SqlRecursion)] null)
+  (var [ncols : i32] 0)
+  ;; Initial selects
+  (for ((var [c : (Ptr SelectCore)] q.core) (!= c first-rec) (set! c (next-core c)))
+    (var [part : ResultSet])
+    (rs-init (addr part))
+    (when (!= (exec-select-core E c outer null 0 null null (addr part) null) SQLITE_OK)
+      (rs-free (addr part))
+      (set! rc SQLITE_ERROR)
+      (goto done))
+    (when (= c q.core)
+      (set! init part)
+      (continue))
+    (when (!= part.ncols init.ncols)
+      (rs-free (addr part))
+      (mvcc_exec_error E SQLITE_ERROR
+        "SELECTs to the left and right of UNION do not have the same number of result columns")
+      (set! rc SQLITE_ERROR)
+      (goto done))
+    (rs-append (addr init) (addr part) 0 #f)
+    (rs-free (addr part)))
+  (set! ncols init.ncols)
+  (when (and (> cd.n-cols 0) (!= cd.n-cols ncols))
+    (mvcc_exec_error E SQLITE_ERROR "table %s has %d values for %d columns" cd.name ncols cd.n-cols)
+    (set! rc SQLITE_ERROR)
+    (goto done))
+  (rs-set-cols out ncols)
+  (rs-set-cols (addr work) ncols)
+  (unless (and (mvcc_cte_columns cd out.cols init.cols (cast u64 ncols))
+               (mvcc_cte_columns cd work.cols init.cols (cast u64 ncols)))
+    (abort))
+  ;; LIMIT / OFFSET / ORDER BY of the CTE
+  (var [lim : i64] -1)
+  (var [off : i64] 0)
+  (when q.limit-expr
+    (var [lv : Val] (eval-expr E q.limit-expr outer))
+    (set! lim (if (= lv.type SQLITE_NULL) -1 (val-to-i64 (addr lv))))
+    (val-free (addr lv))
+    (when (< lim 0) (set! lim -1)))
+  (when q.offset-expr
+    (var [ov : Val] (eval-expr E q.offset-expr outer))
+    (when (!= ov.type SQLITE_NULL) (set! off (val-to-i64 (addr ov))))
+    (val-free (addr ov))
+    (when (< off 0) (set! off 0)))
+  (when (!= E.err SQLITE_OK)
+    (set! rc SQLITE_ERROR)
+    (goto done))
+  (var [base : u64] (+ (+ (sizeof Row) 16) (* (cast u64 ncols) (sizeof Val))))
+  (set! queue (mvcc_recursion_new init.cols (cast u64 ncols) init.nrows plan.dedup base lim off budget))
+  (set! rc (cte-enqueue E queue q out (addr init) #t outer))
+  (when (!= rc SQLITE_OK) (goto done))
+  (when (> (mvcc_recursion_bytes queue) MVCC_CTE_MEMORY_LIMIT) (goto too-big))
+  (mvcc_cte_step (addr E.db.udfs) q plan)
+  (var [batch : bool] plan.batch)
+  (var [direct : bool] (and plan.direct (cte-prepare-projection E first-rec outer out (addr projection))))
+  ;; A row-local projection cannot observe earlier generations. When every
+  ;; row is retained, the result itself is the FIFO. Transfer the seed rows
+  ;; once and visit each generation in order, with the usual interrupt and
+  ;; memory checks between generations.
+  (var [seed : SqlResultRows] (init null 0 0))
+  (var [cross : (Ptr ResultSet)] projection.cross)
+  (when (and direct cross) (mvcc_cte_pair_init (addr pair) projection.columns.len))
+  (when (and direct plan.fifo (or (not cross) cross.nrows) (mvcc_recursion_fifo queue (addr seed)))
+    (set! rc (mvcc_cte_project queue (addr seed) null 0 (if cross cross.rows null)
+                               (if cross cross.nrows 0) pair.ptr pair.len #t MVCC_CTE_MEMORY_LIMIT
+                               E first-rec (addr projection)))
+    (rs-attach out (addr seed))
+    (when (= rc SQLITE_NOMEM) (goto too-big))
+    (goto done))
+  (while (> (mvcc_recursion_len queue) 0)
+    (when (env-check-interrupt E)
+      (set! rc SQLITE_ERROR)
+      (goto done))
+    (var [next : SqlResultRows] (rs-detach (addr work)))
+    (var [action : i32] (mvcc_recursion_next queue (addr next) batch))
+    (rs-attach (addr work) (addr next))
+    (when (< action 0) (abort))
+    (when (= action 0) (break))
+    (when (= action 3)
+      (when incomplete (set! (deref incomplete) #t))
+      (break))
+    (var [limit-reached : bool] (= action 2))
+    (when (not limit-reached)
+      ;; The taken rows are the CTE table for the recursive selects.
+      (var [acc : ResultSet] (deref out))
+      (set! (deref out) work)
+      (when direct
+        (set! rc (mvcc_cte_project queue (addr seed) out.rows out.nrows
+                                   (if cross cross.rows null) (if cross cross.nrows 0)
+                                   pair.ptr pair.len #f MVCC_CTE_MEMORY_LIMIT E first-rec (addr projection))))
+      (for ((var [c : (Ptr SelectCore)] (if direct null first-rec)) (and c (= rc SQLITE_OK))
+             (set! c (next-core c)))
+        (var [delta : ResultSet])
+        (rs-init (addr delta))
+        (if (!= (exec-select-core E c outer null 0 null null (addr delta) null) SQLITE_OK)
+          (set! rc SQLITE_ERROR)
+          (if (!= delta.ncols ncols)
+            (block
+              (mvcc_exec_error E SQLITE_ERROR
+                "SELECTs to the left and right of UNION do not have the same number of result columns")
+              (set! rc SQLITE_ERROR))
+            (set! rc (cte-enqueue E queue q (addr acc) (addr delta) #f outer))))
+        (rs-free (addr delta)))
+      (set! work (deref out))
+      (set! (deref out) acc)
+      (when (!= rc SQLITE_OK) (goto done)))
+    (var [rows : SqlResultRows] (rs-detach (addr work)))
+    (var [result : SqlResultRows] (rs-detach out))
+    (unless (mvcc_recursion_finish queue (addr rows) (addr result)) (abort))
+    (rs-attach out (addr result))
+    (rs-attach (addr work) (addr rows))
+    (when limit-reached (break))
+    (when (> (mvcc_recursion_bytes queue) MVCC_CTE_MEMORY_LIMIT) (goto too-big)))
+  (goto done)
+  (label too-big
+    (mvcc_exec_error E SQLITE_NOMEM "out of memory: recursive CTE %s is over %lld MiB" cd.name
+      (cast i64 (shr MVCC_CTE_MEMORY_LIMIT 20))))
+  (set! rc SQLITE_NOMEM)
+  (label done (set! E.allow-hoist saved-hoist))
+  (mvcc_columns_drop (addr projection.columns))
+  (mvcc_cte_pair_drop (addr pair))
+  (rs-free (addr init))
+  (rs-free (addr work))
+  (when queue (mvcc_recursion_free queue))
+  (return rc))
+
+(define-fn (cte-env-free [env : (Ptr CteEnv)]) -> Unit
+  (when env.scope (mvcc_cte_scope_free env.scope))
+  (set! env.scope null))
+
+;; Materializes the CTEs of `s` in order into `env`, chained to and replacing E->ctes; the
+;; caller restores E->ctes and calls cte_env_free. The recursive CTE `lazy_name` stops at
+;; `budget` rows (`budget >= 0`), setting `*incomplete` if it had more.
+(define-fn (cte-env-build [E : (Ptr ExecEnv)] [s : (Ptr SelectStmt)]
+                          [outer : (Ptr EvalScope)] [env : (Ptr CteEnv)]
+                          [lazy-name : (Ptr u8)] [budget : i64] [incomplete : (Ptr bool)]) -> i32
+  (memset env 0 (size-of (deref env)))
+  (set! env.parent (cast (Ptr CteEnv) E.ctes))
+  (when (<= s.n-ctes 0) (return SQLITE_OK))
+  (var [saved-esl : i32] E.early-stop-limit)
+  (set! E.early-stop-limit 0)
+  (set! env.scope (mvcc_cte_scope s.ctes s.n-ctes))
+  (set! E.ctes env)
+  (var [rc : i32] SQLITE_OK)
+  (for ((var [i : u64] 0) (and (< i s.n-ctes) (= rc SQLITE_OK)) (inc! i))
+    (var [cd : (Ptr CteDef)] (addr (at s.ctes i)))
+    (var [plan : SqlCtePlan] (init 0))
+    (var [rec : bool] (and s.recursive (mvcc_cte_plan cd (addr plan))))
+    (var [out : (Ptr ResultSet)] (mvcc_cte_begin env.scope rec))
+    (unless out (abort))
+    (if rec
+      (block
+        (var [lazy : bool] (and lazy-name (ci-eq lazy-name cd.name)))
+        (set! rc (cte-eval-recursive E cd (addr plan) outer out (if lazy budget -1) incomplete)))
+      (block
+        (set! rc (exec-select-stmt E cd.query outer out))
+        (when (and (= rc SQLITE_OK) (not (mvcc_cte_rename cd out.cols (cast u64 out.ncols))))
+          (mvcc_exec_error E SQLITE_ERROR "table %s has %d values for %d columns" cd.name out.ncols
+            cd.n-cols)
+          (set! rc SQLITE_ERROR))))
+    (var [cols : SqlResultColumns] (rs-detach-cols out))
+    (var [rows : SqlResultRows] (rs-detach out))
+    (unless (mvcc_cte_publish env.scope (addr cols) (addr rows)) (abort)))
+  (set! E.early-stop-limit saved-esl)
+  (when (!= rc SQLITE_OK) (return (if E.err E.err SQLITE_ERROR)))
+  (return SQLITE_OK))
+
+;; Evaluate LIMIT and OFFSET only after the plan proves that a prefix
+;; of the recursive table is sufficient for this query.
+(define-fn (cte-lazy-target [E : (Ptr ExecEnv)] [s : (Ptr SelectStmt)]
+                            [outer : (Ptr EvalScope)] [out-lim : (Ptr i64)]
+                            [out-budget : (Ptr i64)]) -> (Ptr u8)
+  (unless (mvcc_cte_lazy (addr E.db.udfs) s) (return null))
+  (var [lv : Val] (eval-expr E s.limit-expr outer))
+  (var [lim : i64] (if (= lv.type SQLITE_NULL) -1 (val-to-i64 (addr lv))))
+  (val-free (addr lv))
+  (var [off : i64] 0)
+  (when s.offset-expr
+    (var [ov : Val] (eval-expr E s.offset-expr outer))
+    (when (!= ov.type SQLITE_NULL) (set! off (val-to-i64 (addr ov))))
+    (val-free (addr ov)))
+  (when (or (!= E.err SQLITE_OK) (< lim 0)) (return null))
+  (set! (deref out-lim) lim)
+  (set! (deref out-budget) (mvcc_cte_budget lim off))
+  (return (field (at s.ctes (- s.n-ctes 1)) name)))
+
+;; Compound operators, ORDER BY and LIMIT of `s`, with its CTEs already in E->ctes.
+(define-fn (exec-select-body [E : (Ptr ExecEnv)] [s : (Ptr SelectStmt)]
+                            [outer : (Ptr EvalScope)] [out : (Ptr ResultSet)]) -> i32
+  ;; Execute core (or compound chain)
+  (var [limit-applied : bool] #f)
+  (var [is-compound : bool] (and s.core (!= (next-core s.core) null)))
+  (if (not is-compound)
+    (when (!= (exec-select-core E s.core outer s.order-by s.n-order-by s.limit-expr s.offset-expr
+                  out (addr limit-applied)) SQLITE_OK)
+      (goto body-fail))
+    (block
+      (when (!= (exec-select-core E s.core outer null 0 null null out null) SQLITE_OK)
+        (goto body-fail))
+      (var [merged : bool] #f)
+      (for ((var [cur : (Ptr SelectCore)] s.core) (next-core cur) (set! cur (next-core cur)))
+        (set! merged #f)
+        (var [rhs : ResultSet])
+        (rs-init (addr rhs))
+        (when (!= (exec-select-core E (next-core cur) outer null 0 null null (addr rhs) null)
+                  SQLITE_OK)
+          (rs-free (addr rhs))
+          (goto body-fail))
+        (when (!= rhs.ncols out.ncols)
+          (mvcc_exec_error E SQLITE_ERROR
+            "SELECTs to the left and right of compound operator do not have the same number of result columns")
+          (rs-free (addr rhs))
+          (goto body-fail))
+        (if (or (= cur.next-op COMP_UNION_ALL) (= cur.next-op COMP_UNION))
+          (block
+            (rs-append out (addr rhs) 0 #t)
+            (when (= cur.next-op COMP_UNION) (rs-dedup out null #t)))
+          (when (or (= cur.next-op COMP_INTERSECT) (= cur.next-op COMP_EXCEPT))
+            (var [left : SqlResultRows] (rs-detach out))
+            (var [right : SqlResultRows] (rs-detach (addr rhs)))
+            (var [rc : i32]
+              (mvcc_results_filter (addr left) (addr right) out.cols (cast u64 out.ncols)
+                (= cur.next-op COMP_INTERSECT)))
+            (when (< rc 0) (abort))
+            (set! merged (= rc 1))
+            (rs-attach out (addr left))
+            (rs-attach (addr rhs) (addr right))))
+        (rs-free (addr rhs)))
+      ;; Merged rows already satisfy an ascending positional prefix.
+      (for ((var [i : i32] 0) (and merged (< i s.n-order-by)) (inc! i))
+        (var [o : (Ptr OrderItem)] (addr (at s.order-by i)))
+        (set! merged
+          (and (< i out.ncols)
+               (not o.desc)
+               (!= o.nulls-order 2)
+               (= o.expr.kind EXPR_LIT)
+               (= o.expr.lit.type SQLITE_INTEGER)
+               (= o.expr.lit.i (+ i 1)))))
+      (when (and (not merged) (> s.n-order-by 0) (> out.nrows 0))
+        (var [sorter : (Ptr SqlOrder)] (order-projection s.order-by s.n-order-by out outer))
+        (var [cosid : u64] (alloc-scope-id))
+        (for ((var [r : u64] 0) (< r out.nrows) (inc! r))
+          (order-projected-row E sorter s.order-by s.n-order-by out
+                               (field (at out.rows r) vals) outer cosid)
+          (when (!= E.err SQLITE_OK)
+            (mvcc_order_free sorter)
+            (goto body-fail)))
+        (order-rows sorter out))))
+  ;; Apply LIMIT / OFFSET (consults Bedrock `mvcc_rewrite_collapse_limit` for limit normalization!)
+  (when (and s.limit-expr (not limit-applied))
+    (var [lv : Val] (eval-expr E s.limit-expr outer))
+    (var [lim : i64] (if (= lv.type SQLITE_NULL) -1 (val-to-i64 (addr lv))))
+    (val-free (addr lv))
+    (var [off : i64] 0)
+    (when s.offset-expr
+      (var [ov : Val] (eval-expr E s.offset-expr outer))
+      (when (!= ov.type SQLITE_NULL) (set! off (val-to-i64 (addr ov))))
+      (val-free (addr ov))
+      (when (< off 0) (set! off 0)))
+    (when (!= E.err SQLITE_OK) (goto body-fail))
+    (var [start : u64] (if (> (cast u64 off) out.nrows) out.nrows (cast u64 off)))
+    (var [keep : u64] (- out.nrows start))
+    (when (>= lim 0)
+      (var [collapsed : u64] 0)
+      (var [non-empty : i32]
+        (mvcc_rewrite_collapse_limit (cast u64 keep) (cast u64 lim) (addr collapsed)))
+      (set! keep (if non-empty (cast u64 collapsed) 0)))
+    (rs-limit out start keep))
+  (return SQLITE_OK)
+  (label body-fail (rs-free out))
+  (return (if E.err E.err SQLITE_ERROR)))
+
+(define-fn (exec-select-stmt [E : (Ptr ExecEnv)] [s : (Ptr SelectStmt)]
+                            [outer : (Ptr EvalScope)] [out : (Ptr ResultSet)]) -> i32
+  (rs-init out)
+  (when (and (not outer) E.trigger-scope) (set! outer E.trigger-scope))
+  (when (= s.n-ctes 0) (return (exec-select-body E s outer out)))
+  ;; With an early-stopped CTE (`cte_lazy_target`), retry with 4x the rows until the
+  ;; query returns its LIMIT or the CTE ends.
+  (var [prev-ctes : (Ptr CteEnv)] E.ctes)
+  (var [lim : i64] -1)
+  (var [budget : i64] -1)
+  (var [lazy : (Ptr u8)] (cte-lazy-target E s outer (addr lim) (addr budget)))
+  (when (!= E.err SQLITE_OK) (return E.err))
+  (while #t
+    (var [env : CteEnv])
+    (var [incomplete : bool] #f)
+    (var [rc : i32] (cte-env-build E s outer (addr env) lazy budget (addr incomplete)))
+    (when (= rc SQLITE_OK) (set! rc (exec-select-body E s outer out)))
+    (set! E.ctes prev-ctes)
+    (cte-env-free (addr env))
+    (when (!= rc SQLITE_OK)
+      (rs-free out)
+      (return rc))
+    (set! budget (mvcc_cte_retry budget lim out.nrows incomplete))
+    (when (< budget 0) (return SQLITE_OK))
+    (rs-free out)))

@@ -1,0 +1,428 @@
+;; Join costing, order selection and access paths.
+
+;; Marshal column descriptors once per side. The checked matcher consumes
+;; the names and returns a pointer-free layout shared by both executors.
+(define-fn (join-add-columns [s : (Ptr SqlJoinNames)] [cols : (Ptr ColDesc)] [n : i32]
+                             [right : bool] [ignore-hidden : bool]) -> Unit
+  (for ((var [i : i32] 0) (< i n) (inc! i))
+    (var [c : (Ptr ColDesc)] (addr (at cols i)))
+    (var [name : (Ptr u8)] (if (and ignore-hidden c.is-hidden-rowid) null c.col))
+    (mvcc_join_column s right (if name name (addr g_empty_byte)) (if name (strlen name) 0)
+      (!= name null) (if c.tbl c.tbl (addr g_empty_byte)) (if c.tbl (strlen c.tbl) 0)
+      (!= c.tbl null) c.affinity c.collation)))
+
+(define-fn (join-match-columns [left : (Ptr ColDesc)] [nl : i32] [right : (Ptr ColDesc)] [nr : i32]
+                               [natural : bool] [using-cols : (Ptr (Ptr u8))] [n-using : i32]
+                               [bounded : bool] [ignore-hidden : bool] [pk : i32]
+                               [out : (Ptr SqlJoinLayout)]) -> Unit
+  (when (and (not natural) (= n-using 0))
+    (memset out 0 (sizeof SqlJoinLayout))
+    (set! out.missing -1)
+    (set! out.pk-match -1)
+    (return))
+  (var [s : (Ptr SqlJoinNames)] (mvcc_join_names))
+  (join-add-columns s left nl #f ignore-hidden)
+  (join-add-columns s right nr #t ignore-hidden)
+  (unless natural
+    (for ((var [u : i32] 0) (< u n-using) (inc! u))
+      (mvcc_join_using s (at using-cols u) (strlen (at using-cols u)))))
+  (mvcc_join_layout s natural bounded pk out))
+
+(define-fn (join-skips-col [skip : u64] [i : i32]) -> bool
+  (return (and (>= i 0) (< i 64) (!= (bitand skip (shl (u64 1) i)) 0))))
+
+;; Resolve source references once, before execution moves any derived
+;; ResultSet out of its slot. Equalities retain both operand masks.
+(define-fn (join-predicate-facts [E : (Ptr ExecEnv)] [all : (Ptr (Ptr Expr))] [n : i32]
+                                 [srcs : (Ptr SrcInfo)] [nf : i32] [outer : (Ptr EvalScope)]
+                                 [facts : (Ptr SqlJoinPredicate)]) -> Unit
+  (when (> n 0)
+    (mvcc_source_predicates E outer srcs (cast u64 nf) all (cast u64 n) #f facts)
+    (for ((var [i : i32] 0) (< i n) (inc! i))
+      (var [e : (Ptr Expr)] (at all i))
+      (var [f : (Ptr SqlJoinPredicate)] (addr (at facts i)))
+      (when (and e (= e.kind EXPR_BIN) (= e.op TOK_EQ))
+        (attribute-index-func-mask E e.a srcs nf (addr f.lhs))
+        (attribute-index-func-mask E e.b srcs nf (addr f.rhs))
+        (bitor! f.mask (bitor f.lhs f.rhs)))
+      (attribute-index-func-mask E e srcs nf (addr f.mask)))))
+
+(define-fn (collect-join-conjuncts-fixed [c : (Ptr SelectCore)] [out : (Ptr (Ptr Expr))]
+                                        [cap : i32] [n : (Ptr i32)]) -> bool
+  (unless (collect-conjuncts-fixed c.where-expr out cap n) (return #f))
+  (for ((var [i : i32] 1) (< i c.n-from) (inc! i))
+    (unless (collect-conjuncts-fixed (field (at c.from i) on-expr) out cap n) (return #f)))
+  (return #t))
+
+;; The checked pass assigns each pushed expression its exact target and
+;; slot inside one flat `SqlJoinPushes` owner (or collects unpushed items into `rem`).
+(define-fn (join-bind-pushes [facts : (Ptr SqlJoinPredicate)] [all : (Ptr (Ptr Expr))] [n : i32]
+                             [nf : i32] [allowed : u64] [nullable : u64]
+                             [out : (Ptr SqlJoinPushes)] [rem : (Ptr SqlExprVec)]) -> i32
+  (var [dummy-rem : SqlExprVec] (init 0))
+  (return
+    (cast i32
+      (mvcc_join_pushes_bind facts all (cast u64 n) (cast u64 nf) allowed nullable
+        out (if rem rem (addr dummy-rem)) (!= rem null)))))
+
+(define-fn (join-split-where [E : (Ptr ExecEnv)] [all : (Ptr (Ptr Expr))] [n : i32]
+                             [srcs : (Ptr SrcInfo)] [nf : i32] [outer : (Ptr EvalScope)]
+                             [from : (Ptr FromItem)] [tables : (Ptr (Ptr TableMeta))]
+                             [out : (Ptr SqlJoinPushes)] [rem : (Ptr SqlExprVec)]) -> i32
+  (when (= n 0)
+    (join-bind-pushes null null 0 nf 0 0 out null)
+    (return 0))
+  (var [local : (Array SqlJoinPredicate 32)])
+  (var [heap : SqlJoinFactsVec] (init 0))
+  (var [facts : (Ptr SqlJoinPredicate)] local)
+  (when (> n 32)
+    (mvcc_join_facts_resize (addr heap) (cast u64 n))
+    (set! facts heap.ptr))
+  (join-predicate-facts E all n srcs nf outer facts)
+  (var [allowed : u64] 0)
+  (var [nullable : u64] 0)
+  (for ((var [i : i32] 0) (and (< i nf) (< i 64)) (inc! i))
+    (when (at tables i) (bitor! allowed (shl (u64 1) i)))
+    (when (and (> i 0) (= (field (at from i) join-kind) JOIN_LEFT))
+      (bitor! nullable (shl (u64 1) i))))
+  (var [k : i32] (join-bind-pushes facts all n nf allowed nullable out rem))
+  (when heap.ptr (mvcc_join_facts_drop (addr heap)))
+  (return k))
+
+;; Bind the selected keys and residual expressions without repeating AST
+;; walks. A fixed-capacity pipeline can decline before writing any slots.
+(define-fn (join-bind-step [facts : (Ptr SqlJoinPredicate)] [all : (Ptr (Ptr Expr))] [n : i32]
+                           [joined : u64] [key-sources : u64] [cand : i32] [driver : i32]
+                           [on : bool] [right : (Ptr (Ptr Expr))]
+                           [el : (Ptr (Ptr Expr))] [er : (Ptr (Ptr Expr))] [swapped : (Ptr bool)]
+                           [res : (Ptr (Ptr Expr))] [cap : i32] [out : (Ptr SqlJoinTerms)]) -> bool
+  (unless (and (mvcc_join_step facts (cast u64 n) joined key-sources cand driver
+                               on (!= right null) out)
+               (<= out.residual cap))
+    (return #f))
+  (for ((var [i : i32] 0) (< i out.count) (inc! i))
+    (var [e : (Ptr Expr)] (at all (at out.keys i)))
+    (set! (at swapped i) (at out.swapped i))
+    (set! (at el i) (if (at swapped i) e.b e.a))
+    (set! (at er i) (if (at swapped i) e.a e.b)))
+  (when (or (> out.residual 0) (> out.pushed 0))
+    (for ((var [i : i32] 0) (< i n) (inc! i))
+      (var [p : (Ptr SqlJoinPredicate)] (addr (at facts i)))
+      (when (>= p.slot 0)
+        (if (>= p.target 0)
+          (set! (at right p.slot) (at all i))
+          (set! (at res p.slot) (at all i))))))
+  (return #t))
+
+;; Convert a join key value to an exact int64 PK lookup key under SQLite affinity rules
+(define-fn (val-to-exact-pk-key [v : (Ptr Val)] [aff-other : u8] [out-key : (Ptr i64)]) -> i32
+  (return (mvcc_exact_pk v.type v.i v.f (val-bytes-ptr v) v.len aff-other out-key)))
+
+(define-fn (join-index-bounds [E : (Ptr ExecEnv)] [lo : (Ptr IdxKeyBuf)] [hi : (Ptr IdxKeyBuf)]
+                              [v : (Ptr Val)] [left : u8] [right : u8] [coll : u8] [desc : bool]) -> bool
+  (when (and (= v.type SQLITE_TEXT) (= v.subtype SUBTYPE_ENUM))
+    (idx-key-encode-val lo v coll desc)
+    (idx-key-append hi lo lo.len)
+    (idx-key-append-ff9 hi)
+    (return #t))
+  (when (mvcc_join_bounds lo hi v.type v.i v.f (val-bytes-ptr v) v.len left right coll desc)
+    (return #t))
+  (mvcc_exec_error E SQLITE_TOOBIG "index key too large")
+  (return #f))
+
+(define-fn (compute-equi-key-plan [el : (Ptr Expr)] [lsc : (Ptr EvalScope)] [er : (Ptr Expr)]
+                            [rsc : (Ptr EvalScope)] [swapped : bool]
+                            [plan : (Ptr EquiKeyPlan)]) -> Unit
+  (var [aff-l : u8] (cmp-expr-affinity el lsc))
+  (var [aff-r : u8] (cmp-expr-affinity er rsc))
+  (set! plan.coll
+    (if swapped (cmp-collation-scopes er rsc el lsc) (cmp-collation-scopes el lsc er rsc)))
+  (set! plan.norm-l (mvcc_compare_affinity aff-l aff-r))
+  (set! plan.norm-r (mvcc_compare_affinity aff-r aff-l)))
+
+;; The checked hash table owns normalized keys and its probe cursor.
+;; Evaluate all build expressions even after a NULL, as they can call UDFs.
+;; A probe can stop as soon as it finds a NULL.
+(define-fn (jht-exprs [E : (Ptr ExecEnv)] [ht : (Ptr SqlHashJoin)]
+                      [exprs : (Ptr (Ptr Expr))] [n : i32] [sc : (Ptr EvalScope)]
+                      [build : bool]) -> bool
+  (mvcc_hash_begin ht build)
+  (var [valid : bool] #t)
+  (for ((var [k : i32] 0) (< k n) (inc! k))
+    (var [v : Val] (eval-expr-raw E (at exprs k) sc))
+    (when (or (!= E.err SQLITE_OK)
+              (not (mvcc_hash_key ht v.type v.i v.f (val-bytes-ptr (addr v)) v.len)))
+      (set! valid #f))
+    (val-free (addr v))
+    (when (or (!= E.err SQLITE_OK) (and (not build) (not valid))) (break)))
+  (return valid))
+
+(define-fn (jht-columns [ht : (Ptr SqlHashJoin)] [row : (Ptr Val)] [pairs : (Ptr SqlJoinPair)]
+                        [n : i32] [build : bool]) -> bool
+  (mvcc_hash_begin ht build)
+  (for ((var [i : i32] 0) (< i n) (inc! i))
+    (var [pair : (Ptr SqlJoinPair)] (addr (at pairs i)))
+    (var [v : (Ptr Val)] (addr (at row (if build pair.right pair.left))))
+    (when (not (mvcc_hash_key ht v.type v.i v.f (val-bytes-ptr v) v.len)) (return #f)))
+  (return #t))
+
+(define-fn (jht-build [E : (Ptr ExecEnv)] [rs : (Ptr ResultSet)] [outer : (Ptr EvalScope)]
+                      [key-exprs : (Ptr (Ptr Expr))] [plans : (Ptr EquiKeyPlan)]
+                      [is-left-side : bool] [n-equi : i32]) -> (Ptr SqlHashJoin)
+  (var [ht : (Ptr SqlHashJoin)]
+    (mvcc_hash_join_new plans (cast u64 n-equi) is-left-side rs.nrows))
+  (var [bsid : u64] (alloc-scope-id))
+  (for ((var [idx : u64] rs.nrows) (> idx 0) (dec! idx))
+    (var [r : u64] (- idx 1))
+    (var [sc : EvalScope]
+      (init rs.cols rs.ncols (field (at rs.rows r) vals) (field (at rs.rows r) rowid)
+        (field (at rs.rows r) has-rowid) outer bsid))
+    (when (jht-exprs E ht key-exprs n-equi (addr sc) #t)
+      (mvcc_hash_store ht r))
+    (when (!= E.err SQLITE_OK)
+      (mvcc_hash_free ht)
+      (return null)))
+  (return ht))
+
+(define-callback (stream-hash-probe-on-row [vctx : (Ptr u8)] [key : i64] [val-ptr : (Ptr u8)]
+                            [val-len : u64]) -> Unit
+  (var [ctx : (Ptr StreamHashProbeCtx)] (cast (Ptr StreamHashProbeCtx) vctx))
+  (when (!= ctx.err SQLITE_OK) (return))
+  (var [rp : (Ptr u8)] (if (and (> val-len 0) val-ptr) val-ptr (addr g_empty_byte)))
+  (var [rvals : (Array Val 65)])
+  (var [drc : i32] (decode-table-row-fast ctx.tm key rp val-len ctx.key-col-mask #t rvals))
+  (when (!= drc SQLITE_OK)
+    (set! ctx.err drc)
+    (mvcc_exec_error ctx.E drc "corrupt record")
+    (return))
+  (var [rnc : i32] (+ ctx.tm.ncols (if ctx.add-hidden-rowid 1 0)))
+  (when ctx.add-hidden-rowid
+    (set! (at rvals ctx.tm.ncols) (val-int key)))
+  (var [rsc : EvalScope]
+    (init ctx.right-cols rnc rvals key (not ctx.tm.without-rowid) ctx.outer ctx.right-sid))
+  (when (> ctx.n-pushed-cand 0)
+    (var [keep : i32] 1)
+    (for ((var [pi : i32] 0) (and (< pi ctx.n-pushed-cand) keep) (inc! pi))
+      (set! keep (eval-where-truthy ctx.E (at ctx.pushed-cand pi) (addr rsc)))
+      (when (!= ctx.E.err SQLITE_OK)
+        (set! ctx.err ctx.E.err)
+        (return)))
+    (when (not keep) (return)))
+  (when (not (jht-exprs ctx.E ctx.ht ctx.equi-r ctx.n-equi (addr rsc) #f))
+    (when (!= ctx.E.err SQLITE_OK) (set! ctx.err ctx.E.err))
+    (return))
+  (var [decoded-full : bool] (= (bitand ctx.full-col-mask (bitnot ctx.key-col-mask)) 0))
+  (var [lnc : i32] ctx.left-rs.ncols)
+  (var [total-nc : i32] (+ lnc rnc))
+  (var [br : i64])
+  (while (>= (set! br (mvcc_hash_next ctx.ht)) 0)
+    (when (not decoded-full)
+      (set! drc (decode-table-row-fast ctx.tm key rp val-len ctx.full-col-mask #t rvals))
+      (when (!= drc SQLITE_OK)
+        (set! ctx.err drc)
+        (mvcc_exec_error ctx.E drc "corrupt record")
+        (return))
+      (set! decoded-full #t))
+    (for ((var [j : i32] 0) (< j lnc) (inc! j))
+      (set! (at ctx.comb-buf j) (at (field (at ctx.left-rs.rows br) vals) j)))
+    (for ((var [j : i32] 0) (< j rnc) (inc! j))
+      (set! (at ctx.comb-buf (+ lnc j)) (at rvals j)))
+    (var [jsc : EvalScope] (init ctx.out.cols total-nc ctx.comb-buf 0 #f ctx.outer ctx.comb-sid))
+    (var [ok : i32] 1)
+    (for ((var [ri : i32] 0) (and (< ri ctx.n-step-res) ok) (inc! ri))
+      (set! ok (eval-where-truthy ctx.E (at ctx.step-res ri) (addr jsc)))
+      (when (!= ctx.E.err SQLITE_OK)
+        (set! ctx.err ctx.E.err)
+        (return)))
+    (when ok
+      (rs-push-left-vals ctx.out ctx.left-rs (cast u64 br) rvals rnc))))
+
+(define-callback (inlj-probe-on-row [vctx : (Ptr u8)] [key : i64] [val-ptr : (Ptr u8)]
+                            [val-len : u64]) -> Unit
+  (var [ctx : (Ptr InljProbeCtx)] (cast (Ptr InljProbeCtx) vctx))
+  (when (!= ctx.err SQLITE_OK) (return))
+  (var [rp : (Ptr u8)] (if (and (> val-len 0) val-ptr) val-ptr (addr g_empty_byte)))
+  (var [rvals : (Array Val 65)])
+  (var [need-two-phase : bool]
+    (and (> ctx.n-pushed-cand 0) (!= (bitand ctx.full-col-mask (bitnot ctx.check-col-mask)) 0)))
+  (var [first-mask : u64] (if need-two-phase ctx.check-col-mask ctx.full-col-mask))
+  (var [drc : i32] (decode-table-row-fast ctx.tm key rp val-len first-mask #t rvals))
+  (when (!= drc SQLITE_OK)
+    (set! ctx.err drc)
+    (mvcc_exec_error ctx.E drc "corrupt record")
+    (return))
+  (var [rnc : i32] (+ ctx.tm.ncols (if ctx.add-hidden-rowid 1 0)))
+  (when ctx.add-hidden-rowid
+    (set! (at rvals ctx.tm.ncols) (val-int key)))
+  (when (> ctx.n-pushed-cand 0)
+    (var [rsc : EvalScope]
+      (init ctx.right-cols rnc rvals key (not ctx.tm.without-rowid) ctx.outer ctx.right-sid))
+    (var [keep : i32] 1)
+    (for ((var [pi : i32] 0) (and (< pi ctx.n-pushed-cand) keep) (inc! pi))
+      (set! keep (eval-where-truthy ctx.E (at ctx.pushed-cand pi) (addr rsc)))
+      (when (!= ctx.E.err SQLITE_OK)
+        (set! ctx.err ctx.E.err)
+        (return)))
+    (when (not keep) (return)))
+  (when need-two-phase
+    (set! drc (decode-table-row-fast ctx.tm key rp val-len ctx.full-col-mask #t rvals))
+    (when (!= drc SQLITE_OK)
+      (set! ctx.err drc)
+      (mvcc_exec_error ctx.E drc "corrupt record")
+      (return)))
+  (var [lnc : i32] ctx.left-rs.ncols)
+  (var [total-nc : i32] (+ lnc rnc))
+  (when (and (= ctx.n-equi 1) (= ctx.n-step-res 0))
+    ;; Ultra-fast path: single driving equi-join already verified by sound index seek!
+    (when (and (>= ctx.drv-r-ci 0) (= (field (at rvals ctx.drv-r-ci) type) SQLITE_NULL))
+      ;; Ultra-fast path: single driving equi-join already verified by sound index seek!
+      (return))
+    (rs-push-left-vals ctx.out ctx.left-rs ctx.lr rvals rnc)
+    (return))
+  (var [lrow : (Ptr Val)] (field (at ctx.left-rs.rows ctx.lr) vals))
+  (for ((var [j : i32] 0) (< j lnc) (inc! j)) (set! (at ctx.comb-buf j) (at lrow j)))
+  (for ((var [j : i32] 0) (< j rnc) (inc! j))
+    (set! (at ctx.comb-buf (+ lnc j)) (at rvals j)))
+  (var [jsc : EvalScope] (init ctx.out.cols total-nc ctx.comb-buf 0 #f ctx.outer ctx.comb-sid))
+  (var [ok : i32] 1)
+  (for ((var [k : i32] 0) (and (< k ctx.n-equi) ok) (inc! k))
+    (when (= k ctx.drv-ei) (continue))
+    (var [va : Val] (eval-expr-raw ctx.E (at ctx.equi-l k) (addr jsc)))
+    (var [vb : Val] (eval-expr-raw ctx.E (at ctx.equi-r k) (addr jsc)))
+    (when (or (!= ctx.E.err SQLITE_OK)
+              (= va.type SQLITE_NULL)
+              (= vb.type SQLITE_NULL)
+              (!=
+                  (if (and ctx.equi-swapped (at ctx.equi-swapped k))
+                      (cmp-with-expr-affinity (addr vb) (at ctx.equi-r k) (addr va)
+                        (at ctx.equi-l k)
+                        (addr jsc))
+                      (cmp-with-expr-affinity (addr va) (at ctx.equi-l k) (addr vb)
+                        (at ctx.equi-r k)
+                        (addr jsc)))
+                  0))
+      (set! ok 0))
+    (val-free (addr va))
+    (val-free (addr vb))
+    (when (!= ctx.E.err SQLITE_OK)
+      (set! ctx.err ctx.E.err)
+      (return)))
+  (for ((var [ri : i32] 0) (and (< ri ctx.n-step-res) ok) (inc! ri))
+    (set! ok (eval-where-truthy ctx.E (at ctx.step-res ri) (addr jsc)))
+    (when (!= ctx.E.err SQLITE_OK)
+      (set! ctx.err ctx.E.err)
+      (return)))
+  (when ok
+    (rs-push-left-vals ctx.out ctx.left-rs ctx.lr rvals rnc)))
+
+;; Bind a checked lookup decision to its catalog index. Cost planning
+;; requests statistics for every matching key. A direct lookup only
+;; needs statistics for keys with a compatible affinity and collation.
+(define-fn (find-join-index [E : (Ptr ExecEnv)] [fi : (Ptr FromItem)] [tm : (Ptr TableMeta)]
+                            [sinfo : (Ptr SrcInfo)] [nf : i32] [outer : (Ptr EvalScope)]
+                            [el : (Ptr Expr)] [er : (Ptr Expr)] [right-first : bool]
+                            [cost : bool] [choice : (Ptr SqlJoinLookup)]) -> i32
+  (set! choice.fanout -1.0)
+  (when (or (not E) (not E.cat) (not tm) (not tm.owner) fi.not-indexed (not el) (not er))
+    (return -1))
+  (var [none : SqlCollations] (init 0))
+  (var [label : (Ptr u8)] (if fi.alias fi.alias tm.name))
+  (unless (mvcc_source_lookup outer (if g_active_coll_db (addr g_active_coll_db.coll-names) (addr none))
+             sinfo (cast u64 nf) tm.owner (addr label) el er right-first choice)
+    (return -1))
+  (var [ctx : IndexBinding] (index-binding E tm fi.alias outer null 0))
+  (var [name : (Ptr u8)] fi.indexed-by)
+  (return (mvcc_index_join (addr ctx) E.cat.indexes tm.owner (!= name null)
+            (if name name (addr g_empty_byte)) (if name (strlen name) 0) cost choice)))
+
+(export-c (mvcc_join_key [cat : (Ptr JoinCatalog)] [predicate : i32] [dst : i32]
+                         [swapped : bool] [out : (Ptr SqlJoinKey)]) -> Unit
+  (var [tm : (Ptr TableMeta)] (at cat.tables dst))
+  (unless tm (return))
+  (var [p : (Ptr Expr)] (at cat.terms predicate))
+  (var [fi : (Ptr FromItem)] (addr (at cat.from dst)))
+  (var [right : (Ptr Expr)] (if swapped p.a p.b))
+  (if (is-pk-col-expr right tm fi.alias)
+      (set! out.pk #t)
+      (set! out.slot
+        (find-join-index cat.env fi tm cat.sources cat.n cat.outer (if swapped p.b p.a)
+                         right swapped #t (addr out.lookup)))))
+
+(define-fn (join-plan-index [E : (Ptr ExecEnv)] [step : (Ptr SqlJoinPlanStep)]) -> (Ptr IndexMeta)
+  (return (if (>= step.index-slot 0) (mvcc_schema_index_at E.cat.indexes step.index-slot) null)))
+
+;; Gather statistics and index bindings once for both execution and EXPLAIN.
+(define-fn (plan-multi-join [E : (Ptr ExecEnv)] [from : (Ptr FromItem)] [nf : i32]
+                            [src-tm : (Ptr (Ptr TableMeta))] [sinfo : (Ptr SrcInfo)]
+                            [src-rs : (Ptr ResultSet)] [outer : (Ptr EvalScope)]
+                            [all-conj : (Ptr (Ptr Expr))] [facts : (Ptr SqlJoinPredicate)]
+                            [n-conj : i32] [pushed : (Ptr (Ptr (Ptr Expr)))]
+                            [n-pushed : (Ptr i32)] [record-ssi : bool]
+                            [plan : (Ptr JoinPlan)]) -> Unit
+  (set! plan.any-empty #f)
+  (set! plan.key-sources 0)
+  (when (or (<= nf 0) (> nf 64))
+    (mvcc_exec_error E SQLITE_INTERNAL "invalid join dimensions")
+    (return))
+  (for ((var [i : i32] 0) (< i nf) (inc! i))
+    (when (at src-tm i) (bitor! plan.key-sources (shl (u64 1) i)))
+    (var [rc : i32]
+      (estimate-join-input E (addr (at from i)) (at src-tm i)
+        (if src-rs (addr (at src-rs i)) null) outer (at pushed i) (at n-pushed i)
+        record-ssi (addr (at plan.sources i))))
+    (when (<= rc 0)
+      (set! plan.any-empty (= rc 0))
+      (return)))
+  (var [cat : JoinCatalog] (init E from src-tm sinfo nf outer all-conj))
+  (unless (mvcc_join_cost (addr cat) plan.sources (cast u64 nf) facts (cast u64 n-conj) plan.steps)
+    (mvcc_exec_error E SQLITE_INTERNAL "invalid join graph")))
+
+;; 0 proves an empty input, -1 propagates the first evaluation error.
+;; EXPLAIN estimates a derived source without executing the subquery.
+(define-fn (estimate-join-input [E : (Ptr ExecEnv)] [fi : (Ptr FromItem)] [tm : (Ptr TableMeta)]
+                               [rs : (Ptr ResultSet)] [outer : (Ptr EvalScope)]
+                               [pushed : (Ptr (Ptr Expr))] [n-pushed : i32]
+                               [record-ssi : bool] [source : (Ptr SqlJoinSource)]) -> i32
+  (unless tm
+    (set! source.stream #f)
+    (unless rs
+      (set! source.rows 100)
+      (set! source.filtered (if (> n-pushed 0) 25 100))
+      (set! source.scan-cost 100.0)
+      (return 1))
+    (when (and (> n-pushed 0) (> rs.nrows 0))
+      (var [fsid : u64] (alloc-scope-id))
+      (var [w : u64] 0)
+      (for ((var [r : u64] 0) (< r rs.nrows) (inc! r))
+        (var [row : (Ptr Row)] (addr (at rs.rows r)))
+        (var [sc : EvalScope] (init rs.cols rs.ncols row.vals row.rowid row.has-rowid outer fsid))
+        (var [ok : i32] 1)
+        (for ((var [p : i32] 0) (and (< p n-pushed) ok) (inc! p))
+          (set! ok (eval-where-truthy E (at pushed p) (addr sc)))
+          (when (!= E.err SQLITE_OK) (break)))
+        (when (!= E.err SQLITE_OK) (break))
+        (when ok
+          (rs-swap rs w r)
+          (inc! w)))
+      (rs-limit rs 0 w))
+    (when (!= E.err SQLITE_OK) (return -1))
+    (set! source.rows (cast i64 rs.nrows))
+    (set! source.filtered source.rows)
+    (set! source.scan-cost (cast f64 source.rows))
+    (return (if (= source.rows 0) 0 1)))
+  (var [trows : i64] (est-table-rows E tm))
+  (when (= trows 0)
+    (when (and record-ssi E.tx)
+      (if tm.without-rowid
+          (when (>= tm.clustered-idx-id 0)
+            (mvcc_tx_idx_count_tracked E.tx (cast u32 tm.clustered-idx-id)))
+          (mvcc_tx_table_count_tracked E.tx (cast u32 tm.table-id))))
+    (return 0))
+  (var [ctx : IndexBinding] (index-binding E tm fi.alias outer pushed n-pushed))
+  (var [req : SqlBaseRequest] (base-request tm fi.indexed-by fi.not-indexed #f 0))
+  (set! req.rows trows)
+  (set! req.estimate #t)
+  (var [target : BaseTarget] (init (with source source) (with record record-ssi)))
+  (when (!= (open-base-scan (addr ctx) (addr target) (addr req) fi.indexed-by) SQLITE_OK)
+    (return -1))
+  (return (if target.used 1 0)))

@@ -1,0 +1,226 @@
+;; Integrity checks and catalog diagnostics.
+
+(export-c (mvcc_v_ic_error [r : (Ptr IcReport)] [fmt : (Ptr u8)] [ap : (Ptr u8)]) -> Unit
+  (when (>= r.n-errors r.max-errors) (return))
+  (var [msg : (Array u8 512)])
+  (os_vsnprintf msg (size-of msg) fmt ap)
+  (var [buf : (Array u8 640)])
+  (if (and r.db_label (not r.label-done))
+    (block
+      (snprintf buf (size-of buf) "*** in database %s ***\n%s" r.db_label msg)
+      (set! r.label-done #t))
+    (snprintf buf (size-of buf) "%s" msg))
+  (var [row : Row] (rs-new-row 1))
+  (set! (at row.vals 0) (val-text buf))
+  (rs-push-owned-row-id r.out (addr row) r.n-errors #f)
+  (inc! r.n-errors))
+
+;; Format the current batch of diagnostics while names remain borrowed
+;; from the same snapshot used by the checker.
+(define-fn (ic-issues [rep : (Ptr IcReport)] [tm : (Ptr TableMeta)]
+                      [idxs : (Ptr SqlIndexes)] [s : (Ptr SqlIntegrity)]) -> Unit
+  (var [issue : SqlIntegrityIssue])
+  (for ((var [i : u64] 0) (and (< rep.n-errors rep.max-errors) (mvcc_integrity_issue s i (addr issue))) (inc! i))
+    (var [name : (Ptr u8)] null)
+    (when (and (>= issue.code 3) (<= issue.code 7))
+      (var [im : (Ptr IndexMeta)] (mvcc_schema_index_at idxs issue.slot))
+      (unless im (continue))
+      (set! name im.name.ptr))
+    (switch issue.code
+      (arm (1) (mvcc_integrity_error rep "invalid schema of table %s" tm.name) (break))
+      (arm (2) (mvcc_integrity_error rep "tree of table %s is corrupt" tm.name) (break))
+      (arm (3) (mvcc_integrity_error rep "invalid columns of index %s" name) (break))
+      (arm (4) (mvcc_integrity_error rep "tree of index %s is corrupt" name) (break))
+      (arm (5) (mvcc_integrity_error rep "non-unique entry in index %s" name) (break))
+      (arm (6) (mvcc_integrity_error rep "row %lld missing from index %s" issue.id name) (break))
+      (arm (7) (mvcc_integrity_error rep "wrong # of entries in index %s" name) (break))
+      (arm (8) (mvcc_integrity_error rep "wrong # of rows in table %s" tm.name) (break))
+      (arm (9)
+        (when (< (cast u32 issue.slot) (cast u32 tm.ncols))
+          (mvcc_integrity_error rep "NULL value in %s.%s" tm.name (field (field (at tm.cols issue.slot) name) ptr)))
+        (break))
+      (arm (10) (mvcc_integrity_error rep "malformed record for row %lld of table %s" issue.id tm.name) (break)))))
+
+(export-c (mvcc_check_report [E : (Ptr ExecEnv)] [rep : (Ptr IcReport)]
+                             [name : (Ptr u8)] [error : bool]) -> Unit
+  (if error
+    (block
+      (mvcc_integrity_error rep "error evaluating CHECK constraint in %s" name)
+      (set! E.err SQLITE_OK))
+    (mvcc_integrity_error rep "CHECK constraint failed in %s" name)))
+
+;; CHECK evaluation may itself run SQL. The row view is independent of
+;; the transaction and remains valid until the cursor resumes.
+(define-fn (ic-eval-checks [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [rep : (Ptr IcReport)]
+                           [cols : (Ptr ColDesc)] [view : (Ptr SqlWriteView)]) -> Unit
+  (var [row : (Array Val 64)])
+  (load-write-view view row)
+  (var [sc : EvalScope] (init cols tm.ncols row view.id (not tm.without-rowid) null 0))
+  (mvcc_integrity_checks tm.owner E (addr sc) rep tm.name))
+
+(define-fn (ic-check-table [db : (Ptr sqlite3)] [tx : (Ptr TxState)]
+                           [cat : (Ptr CatalogSnap)] [tm : (Ptr TableMeta)] [full : bool]
+                           [rep : (Ptr IcReport)]) -> Unit
+  (mvcc_io_clear_page_err)
+  (var [idxs : (Ptr SqlIndexes)] (mvcc_table_indexes cat.indexes tm.owner))
+  (var [s : (Ptr SqlIntegrity)]
+    (mvcc_integrity_new tx (cast u32 tm.table-id) tm.owner idxs (addr db.coll-names) full))
+  (var [status : i32] (mvcc_integrity_status s))
+  (ic-issues rep tm idxs s)
+  (when (< status 0)
+    (set! rep.rc (missing-collation db (field (field (at tm.cols (- -1 status)) custom-name) ptr))))
+  (var [env : ExecEnv]
+    (init (with db db) (with cat cat) (with tx tx) (with exec-id (alloc-scope-id))))
+  (var [cols : (Array ColDesc 64)])
+  (var [meta : (Ptr BvTableMeta)] null)
+  (var [walk : (Ptr SqlWriteWalk)] null)
+  (var [view : SqlWriteView] (init 0))
+  (when (or status (>= rep.n-errors rep.max-errors)) (goto done))
+  (set! meta (bind-write-table tm))
+  (unless meta (mvcc_integrity_error rep "invalid schema of table %s" tm.name) (goto done))
+  (when tm.owner.checks.len (borrow-table-cols cols tm null))
+  (var [packed : i32] 0)
+  (when (and full (not db.progress-cb))
+    (set! packed (mvcc_integrity_packed s tx meta (cast (Ptr u8) (addr db.interrupted)))))
+  (when (!= (mvcc_io_take_page_err) 0)
+    (mvcc_integrity_error rep "error reading table %s" tm.name)
+    (goto done))
+  (when (= packed (- SQLITE_INTERRUPT)) (set! rep.rc SQLITE_INTERRUPT) (goto done))
+  (unless packed
+    (set! walk (mvcc_write_walk tx meta (mvcc_integrity_mask s)))
+    (set! meta null)
+    (for ((var [i : u64] 0) (< rep.n-errors rep.max-errors) (inc! i))
+      (when (and (= (bitand i 255) 0) (env-check-interrupt (addr env)))
+        (set! rep.rc SQLITE_INTERRUPT)
+        (goto done))
+      (var [step : i32] (mvcc_write_walk_next walk (addr view)))
+      (when (= step 0) (break))
+      (when (and (< step 0) (!= step (- SQLITE_CORRUPT)))
+        (mvcc_io_clear_page_err)
+        (mvcc_integrity_error rep "error reading table %s" tm.name)
+        (goto done))
+      (when (mvcc_integrity_record s (addr view)) (ic-issues rep tm idxs s))
+      (when (< step 0) (continue))
+      (when tm.owner.checks.len (ic-eval-checks (addr env) tm rep cols (addr view)))
+      (when (and full (mvcc_integrity_probe s tx (addr view))) (ic-issues rep tm idxs s))))
+  (when (and full (< rep.n-errors rep.max-errors))
+    (mvcc_integrity_counts s)
+    (ic-issues rep tm idxs s))
+  (label done
+    (when walk (mvcc_write_walk_free walk (addr view))))
+  (when meta (mvcc_write_table_free meta))
+  (mvcc_integrity_free s)
+  (mvcc_schema_indexes_free idxs)
+  (exec-env-cleanup (addr env)))
+
+;; Retain the committed catalog and a read-only root from the same publication.
+;; If writers keep racing the optimistic open, serialize only snapshot capture.
+;; A large integrity scan never holds the publication or DDL mutex.
+(define-fn (ic-open-snapshot [sdb : (Ptr SharedDb)] [cat : (Ptr (Ptr CatalogSnap))]
+                            [stripe : (Ptr u8)]) -> (Ptr TxState)
+  (for ((var [attempt : i32] 0) (< attempt 8) (inc! attempt))
+    (var [locked : bool] (>= attempt 3))
+    (when locked
+      (if sdb.is-object
+        (shared-db-obj-lane-lock sdb)
+        (pthread_mutex_lock (addr sdb.commit-exec-mu))))
+    (when sdb.is-cow (shared-db-sync-cow-if-needed sdb))
+    (var [seq : u64] (atomic-load (addr sdb.publish-seq) acquire))
+    (var [tx : (Ptr TxState)] null)
+    (when (not (bitand seq 1))
+      (set! tx (engine-tx-begin sdb 1 stripe))
+      (when (not tx)
+        (when locked
+          (if sdb.is-object
+            (shared-db-obj-lane-unlock sdb)
+            (pthread_mutex_unlock (addr sdb.commit-exec-mu))))
+        (return null))
+      (pthread_mutex_lock (addr sdb.ddl-mu))
+      (when (and (= seq (atomic-load (addr sdb.publish-seq) acquire))
+                 (or (not sdb.is-cow)
+                     (= (mvcc_engine_schema_epoch sdb.engine)
+                        (atomic-load (addr sdb.last-schema-epoch) acquire))))
+        (set! (deref cat) sdb.current-cat)
+        (catalog-snap-retain (deref cat)))
+      (pthread_mutex_unlock (addr sdb.ddl-mu)))
+    (when locked
+      (if sdb.is-object
+        (shared-db-obj-lane-unlock sdb)
+        (pthread_mutex_unlock (addr sdb.commit-exec-mu))))
+    (when (deref cat) (return tx))
+    (when tx (engine-tx-free sdb tx (deref stripe))))
+  (return null))
+
+(define-fn (ic-check-db [db : (Ptr sqlite3)] [label : (Ptr u8)] [sdb : (Ptr SharedDb)]
+                        [only-table : (Ptr u8)] [full : bool] [rep : (Ptr IcReport)]) -> Unit
+  (when (or (not sdb) (not sdb.engine) rep.rc) (return))
+  (set! rep.db_label label)
+  (set! rep.label-done #f)
+  (var [cat : (Ptr CatalogSnap)] null)
+  (var [stripe : u8] 0)
+  (var [tx : (Ptr TxState)] (ic-open-snapshot sdb (addr cat) (addr stripe)))
+  (when (not tx)
+    (set! rep.rc (take-tx-begin-err null))
+    (return))
+  (for ((var [t : i32] 0) (and (< t cat.cap-tables) (not rep.rc) (< rep.n-errors rep.max-errors))
+         (inc! t))
+    (var [tm : (Ptr TableMeta)] (at cat.tables t))
+    (when (or (not tm) (and only-table (not (ci-eq tm.name only-table)))) (continue))
+    (ic-check-table db tx cat tm full rep))
+  (engine-tx-free sdb tx stripe)
+  (catalog-snap-release cat))
+
+(define-fn (exec-integrity-check [db : (Ptr sqlite3)] [st : (Ptr Stmt)] [full : bool]
+                            [out : (Ptr ResultSet)]) -> i32
+  (rs-set-cols out 1)
+  (rs-col-name out 0 (if full "integrity_check" "quick_check"))
+  (var [rep : IcReport])
+  (memset (addr rep) 0 (size-of rep))
+  (set! rep.out out)
+  (set! rep.max-errors 100)
+  (var [only-table : (Ptr u8)] null)
+  (when (and st.pragma-arg (at st.pragma-arg 0))
+    (var [end : (Ptr u8)] null)
+    (var [n : i64] (strtoll st.pragma-arg (addr end) 10))
+    (if (and end (= (deref end) 0))
+      (when (> n 0) (set! rep.max-errors (if (> n INT32_MAX) INT32_MAX (cast i32 n))))
+      (set! only-table st.pragma-arg)))
+  (when only-table
+    (var [r : i32] (db-resolve-table db st.schema-name only-table null null null null))
+    (when (< r 0)
+      (mvcc_db_error db SQLITE_ERROR "unknown database %s" st.schema-name)
+      (return SQLITE_ERROR))
+    (when (= r 0)
+      (mvcc_db_error db SQLITE_ERROR "no such table: %s" only-table)
+      (return SQLITE_ERROR)))
+  (if st.schema-name
+    (block
+      (var [adb : (Ptr AttachedDb)] null)
+      (var [sdb : (Ptr SharedDb)] null)
+      (var [cat : (Ptr CatalogSnap)] null)
+      (var [r : i32]
+        (db-resolve-schema-target db st.schema-name #f #f (addr adb) (addr sdb) (addr cat)))
+      (when (< r 0)
+        (mvcc_db_error db SQLITE_ERROR "unknown database %s" st.schema-name)
+        (return SQLITE_ERROR))
+      (when (> r 0)
+        (var [is-main : bool] (ci-eq st.schema-name "main"))
+        (ic-check-db db (if is-main null st.schema-name) sdb only-table full (addr rep))))
+    (block
+      (var [msdb : (Ptr SharedDb)] (if db.main-sdb db.main-sdb db.sdb))
+      (ic-check-db db null msdb only-table full (addr rep))
+      (for ((var [i : i32] 0) (and (< i db.n-attached) (< rep.n-errors rep.max-errors)) (inc! i))
+        (var [a : (Ptr AttachedDb)] (addr (at db.attached i)))
+        (when (not a.alias) (continue))
+        (ic-check-db db a.alias a.sdb only-table full (addr rep)))
+      (when (and db.temp-db (< rep.n-errors rep.max-errors))
+        (ic-check-db db "temp" db.temp-db.sdb only-table full (addr rep)))))
+  (when (= rep.rc SQLITE_ERROR) (return rep.rc))
+  (when (!= rep.rc SQLITE_OK)
+    (mvcc_db_error db rep.rc "%s" (if (= rep.rc SQLITE_BUSY) "database is busy" "interrupted"))
+    (return rep.rc))
+  (when (= rep.n-errors 0)
+    (var [row : Row] (rs-new-row 1))
+    (set! (at row.vals 0) (val-text "ok"))
+    (rs-push-owned-row-id out (addr row) 0 #f))
+  (return SQLITE_OK))

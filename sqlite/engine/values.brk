@@ -1,0 +1,132 @@
+;; SQL values and conversion helpers.
+
+(define-fn (xmalloc [n : u64]) -> (Ptr u8)
+  (var [p : (Ptr u8)] (malloc (if n n 1)))
+  (when (not p) (abort))
+  (return p))
+
+(define-fn (xcalloc [cnt : u64] [sz : u64]) -> (Ptr u8)
+  (var [p : (Ptr u8)] (calloc (if cnt cnt 1) (if sz sz 1)))
+  (when (not p) (abort))
+  (return p))
+
+(define-fn (xrealloc [ptr : (Ptr u8)] [sz : u64]) -> (Ptr u8)
+  (var [p : (Ptr u8)] (realloc ptr (if sz sz 1)))
+  (when (not p) (abort))
+  (return p))
+
+(define-fn (xcalloc-aligned [align : u64] [sz : u64]) -> (Ptr u8)
+  (var [p : (Ptr u8)] null)
+  (var [n : u64] (if sz sz align))
+  (when (or (!= (posix-memalign (addr p) align n) 0) (not p)) (abort))
+  (memset p 0 n)
+  (return p))
+
+(define-fn (xstrdup [s : (Ptr u8)]) -> (Ptr u8)
+  (when (not s) (return null))
+  (var [n : u64] (strlen s))
+  (var [r : (Ptr u8)] (cast (Ptr u8) (xmalloc (+ n 1))))
+  (memcpy r s (+ n 1))
+  (return r))
+
+(define-fn (xstrndup [s : (Ptr u8)] [n : u64]) -> (Ptr u8)
+  (when (not s) (return null))
+  (var [r : (Ptr u8)] (cast (Ptr u8) (xmalloc (+ n 1))))
+  (when (> n 0) (memcpy r s n))
+  (set! (at r n) 0)
+  (return r))
+
+(define-fn (ci-eq [a : (Ptr u8)] [b : (Ptr u8)]) -> i32
+  (when (or (not a) (not b)) (return (= a b)))
+  (return (= (strcasecmp a b) 0)))
+
+(define-fn (ci-eqn [a : (Ptr u8)] [alen : u64] [b : (Ptr u8)]) -> i32
+  (var [blen : u64] (strlen b))
+  (when (!= alen blen) (return 0))
+  (for ((var [i : u64] 0) (< i alen) (inc! i))
+    (when (!= (tolower (cast i32 (cast u8 (at a i)))) (tolower (cast i32 (cast u8 (at b i)))))
+      (return 0)))
+  (return 1))
+
+(define-fn (utf8-next [s : (Ptr u8)] [n : u64] [i : u64]) -> u64
+  (when (>= (at s (post-inc! i)) #xC0)
+    (while (and (< i n) (= (bitand (at s i) #xC0) #x80)) (inc! i)))
+  (return i))
+
+(define-fn (bbuf-init [b : (Ptr Bytes)]) -> Unit
+  (memset b 0 (size-of (deref b))))
+
+(define-fn (bbuf-puts [b : (Ptr Bytes)] [s : (Ptr u8)]) -> Unit
+  (when s (bbuf-append b s (strlen s))))
+
+(define-fn (val-null) -> Val
+  (var [v : Val] (init (with type SQLITE_NULL)))
+  (return v))
+
+(define-fn (val-int [x : i64]) -> Val
+  (var [v : Val] (init (with type SQLITE_INTEGER) (with i x)))
+  (return v))
+
+(define-fn (val-real [d : f64]) -> Val
+  (when (f-nan? d) (return (val-null)))
+  (var [v : Val] (init (with type SQLITE_FLOAT) (with f d)))
+  (return v))
+
+(define-fn (val-copy-bytes [tag : i32] [subtype : u8] [s : (Ptr u8)] [n : u64]) -> Val
+  (var [v : Val] (val-null))
+  (when (or s (= n 0))
+    (mvcc_value_copy tag subtype (if s s (addr g_empty_byte)) n (addr v)))
+  (return v))
+
+(define-fn (val-text-len [s : (Ptr u8)] [n : u64]) -> Val
+  (return (val-copy-bytes SQLITE_TEXT 0 s n)))
+
+(define-fn (val-text [s : (Ptr u8)]) -> Val
+  (return (if s (val-text-len s (strlen s)) (val-null))))
+
+(define-fn (val-blob [p : (Ptr u8)] [n : u64]) -> Val
+  (return (val-copy-bytes SQLITE_BLOB 0 p n)))
+
+(define-fn (val-borrow-ref [v : (Ptr Val)]) -> Val
+  (when (not v) (return (val-null)))
+  (var [r : Val] (deref v))
+  (if (or (= r.type SQLITE_TEXT) (= r.type SQLITE_BLOB))
+    (set! r.borrowed #t)
+    (set! r.borrowed #f))
+  (return r))
+
+(define-fn (val-own [v : Val]) -> Val
+  (when v.borrowed
+    (when (or (= v.type SQLITE_TEXT) (= v.type SQLITE_BLOB))
+      (var [r : Val] (val-copy-bytes v.type v.subtype v.s v.len))
+      (set! r.i v.i)
+      (return r))
+    (set! v.borrowed #f))
+  (return v))
+
+(define-fn (val-clone [v : (Ptr Val)]) -> Val
+  (return (val-own (val-borrow-ref v))))
+
+;; Only owners can be passed to the checked destructor. Borrowed storage
+;; belongs to the pinned row, parameter, or literal behind this handle.
+(define-fn (val-free [v : (Ptr Val)]) -> Unit
+  (when v
+    (if (and (not v.borrowed) v.s)
+        (mvcc_value_clear v)
+        (set! (deref v) (val-null)))))
+
+;; See decimal.rkt for the shared numeric grammar and rounding rules.
+(define-fn (format-f64-sqlite [d : f64] [buf : (Ptr u8)] [cap : u64]) -> u64
+  (return (cast u64 (mvcc_format_f64_sqlite d (cast (Ptr u8) buf) cap))))
+
+;; Signed decimal text with a terminator. Callers supply at least 21 bytes.
+(define-fn (fmt-i64 [buf : (Ptr u8)] [v : i64]) -> i32
+  (return (cast i32 (sqlite_format_i64 v (cast (Ptr u8) buf) 21))))
+
+(define-fn (val-to-text-val [v : (Ptr Val)]) -> Val
+  (when (and v (!= v.subtype SUBTYPE_NONE))
+    (var [rv : Val] (val-null))
+    (when (rich-val-format-text v (addr rv)) (return rv)))
+  (var [out : Val] (val-null))
+  (mvcc_eval_cast AFF_TEXT v (addr out))
+  (return out))

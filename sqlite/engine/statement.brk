@@ -1,0 +1,389 @@
+;; Prepared statement metadata and lifecycle.
+
+(define-fn (stmt-clear-text-cache [p : (Ptr sqlite3_stmt)]) -> Unit
+  (when (or (not p) (not p.text-cache-dirty)) (return))
+  (when p.held-row
+    (mvcc_stream_release p.held-row)
+    (set! p.held-row null))
+  (mvcc_column_cache_clear (addr p.column-cache))
+  (set! p.text-cache-dirty #f))
+
+(define-fn (stmt-free-text-cache [p : (Ptr sqlite3_stmt)]) -> Unit
+  (stmt-clear-text-cache p)
+  (mvcc_column_cache_drop (addr p.column-cache)))
+
+(define-fn (stmt-free-col-meta [p : (Ptr sqlite3_stmt)]) -> Unit
+  (when (not p) (return))
+  (mvcc_stmt_meta_drop (addr p.col-meta))
+  (set! p.col-meta-ready #f))
+
+(define-fn (stmt-cursor-close [p : (Ptr sqlite3_stmt)]) -> Unit
+  (when (not p) (return))
+  (volcano-plan-close (addr p.volcano)))
+
+(define-fn (stmt-reset-results [p : (Ptr sqlite3_stmt)]) -> Unit
+  (when p.literal-row (return))
+  (when p.point
+    ;; A point read borrows its single row from p.point until the next hit
+    ;; or stmt-drop-point. Clearing nrows requires no FFI call or allocation.
+    (set! p.rs.rows null)
+    (set! p.rs.nrows 0)
+    (set! p.rs.cap-rows 0)
+    (return))
+  (when (and p.volcano.exhausted p.volcano.bound-lo) (return))
+  ;; A completed range scan can keep its verified plan, schema and buffers
+  ;; until the next bind within this transaction. Early reset always closes.
+  (stmt-cursor-close p)
+  (rs-free (addr p.rs)))
+
+(define-fn (stmt-drop-point [p : (Ptr sqlite3_stmt)]) -> Unit
+  (when (not p.point) (return))
+  (rs-free (addr p.rs))
+  (mvcc_point_drop (addr p.point))
+  (set! p.point-table null)
+  (catalog-snap-release p.point-cat)
+  (set! p.point-cat null))
+
+;; Materialize any open streaming SELECT cursor that borrows `db.tx` into owned rows in `s.rs`
+;; and detach its Volcano cursor BEFORE `COMMIT`, `ROLLBACK`, `ROLLBACK TO`, or mutating DML/DDL.
+;; Prevents UAF on `db.tx`, silent truncation across COMMIT/ROLLBACK, and overlay/row mixing!
+(define-fn (db-materialize-borrowed-cursors [db : (Ptr sqlite3)]) -> Unit
+  (when (not db) (return))
+  (var [saved-err : i32] db.errcode)
+  (var [saved-ext : i32] db.extended-errcode)
+  (var [saved-off : i32] db.error-offset)
+  (var [saved-msg : (Array u8 512)])
+  (memcpy saved-msg db.errmsg (size-of saved-msg))
+  (for ((var [s : (Ptr sqlite3_stmt)] db.stmts-head) (!= s null) (set! s s.next-stmt))
+    (when (or (not s.volcano.tx) s.volcano.owns-tx) (continue))
+    (when (not s.volcano.active)
+      (stmt-cursor-close s)
+      (continue))
+    (var [nc : i32] s.rs.ncols)
+    (var [had-cur : bool] (and (!= s.current-values null) (> s.rs.nrows (u64 0))))
+    (var [tmp-rs : ResultSet])
+    (rs-init (addr tmp-rs))
+    (set! tmp-rs.ncols nc)
+    (when had-cur
+      (rs-push-clone (addr tmp-rs) (addr s.rs) 0 #t)
+      ;; The SQL caller has not stepped. Preserve previously returned
+      ;; column addresses while the cursor drains into the owned result.
+      (set! s.held-row (mvcc_stream_hold s.volcano.bv-plan))
+      (set! s.text-cache-dirty #t))
+    (while s.volcano.active
+      (var [src : i32] (volcano-plan-step s (u64 0) #f))
+      (if (= src SQLITE_ROW)
+        (when (> s.rs.nrows (u64 0))
+          (rs-push-clone (addr tmp-rs) (addr s.rs) 0 #t))
+        (block
+          (when (and (!= src SQLITE_DONE) (= s.last-step-rc SQLITE_OK))
+            (set! s.last-step-rc (db-return-rc db src)))
+          (break))))
+    (stmt-cursor-close s)
+    (rs-release-rows (addr s.rs))
+    (var [owner : SqlResultRows] (rs-detach (addr tmp-rs)))
+    (rs-attach (addr s.rs) (addr owner))
+    (when (> s.rs.nrows s.stream-peak-rows)
+      (set! s.stream-peak-rows s.rs.nrows))
+    (set! s.cur-row 0)
+    (if (and had-cur (> s.rs.nrows (u64 0)))
+      (set! s.current-values (field (at s.rs.rows 0) vals))
+      (set! s.current-values null)))
+  (set! db.errcode saved-err)
+  (set! db.extended-errcode saved-ext)
+  (set! db.error-offset saved-off)
+  (memcpy db.errmsg saved-msg (size-of saved-msg)))
+
+(define-fn (db-close-borrowed-cursors [db : (Ptr sqlite3)]) -> Unit
+  (db-materialize-borrowed-cursors db))
+
+(define-fn (db-has-busy-stmt [db : (Ptr sqlite3)] [exclude : (Ptr sqlite3_stmt)]) -> bool
+  (when (not db) (return #f))
+  (for ((var [s : (Ptr sqlite3_stmt)] db.stmts-head) (!= s null) (set! s s.next-stmt))
+    (when (= s exclude) (continue))
+    (when (or s.current-values s.volcano.active) (return #t)))
+  (return #f))
+
+(define-fn (db-maybe-clear-interrupt [db : (Ptr sqlite3)] [exclude : (Ptr sqlite3_stmt)]) -> Unit
+  (when (and db (not (db-has-busy-stmt db exclude)))
+    (atomic-store! (addr db.interrupted) 0 release)))
+
+;; Lazy Column Origin Metadata Resolver (`decltype`, `database`, `table`, `origin`)
+(define-fn (stmt-col-meta-push [out : (Ptr SqlStmtMeta)]
+                            [name : (Ptr u8)] [decl-type : (Ptr u8)]
+                            [db_name : (Ptr u8)] [table-name : (Ptr u8)]
+                            [origin-name : (Ptr u8)]) -> Unit
+  (mvcc_stmt_meta_push out
+    (if name name (addr g_empty_byte)) (if name (strlen name) 0) (!= name null)
+    (if decl-type decl-type (addr g_empty_byte)) (if decl-type (strlen decl-type) 0) (!= decl-type null)
+    (if db_name db_name (addr g_empty_byte)) (if db_name (strlen db_name) 0) (!= db_name null)
+    (if table-name table-name (addr g_empty_byte)) (if table-name (strlen table-name) 0) (!= table-name null)
+    (if origin-name origin-name (addr g_empty_byte)) (if origin-name (strlen origin-name) 0) (!= origin-name null)))
+
+(define-fn (resolve-select-col-meta [db : (Ptr sqlite3)] [s : (Ptr SelectStmt)]
+                            [out : (Ptr SqlStmtMeta)] [depth : i32]) -> Unit
+  (when (or (not s) (not s.core) (> depth 16)) (return))
+  (var [c : (Ptr SelectCore)] s.core)
+  (when c.is-values
+    (var [nc : i32] (if (and (> c.n-val-rows 0) c.val-rows) (cast i32 (field (at c.val-rows 0) len)) 0))
+    (for ((var [i : i32] 0) (< i nc) (inc! i))
+      (var [buf : (Array u8 32)])
+      (snprintf buf (size-of buf) "column%d" (+ i 1))
+      (stmt-col-meta-push out buf null null null null))
+    (return))
+  (var [srcs : (Array MetaSrc 32)])
+  (var [n-srcs : i32] (if (< c.n-from 32) c.n-from 32))
+  (memset srcs 0 (size-of srcs))
+  (for ((var [f : i32] 0) (< f n-srcs) (inc! f))
+    (var [fi : (Ptr FromItem)] (addr (at c.from f)))
+    (set! (field (at srcs f) alias) (if fi.alias fi.alias fi.table-name))
+    (when (and (not fi.subq) fi.table-name)
+      (if (or (ci-eq fi.table-name "sqlite_master")
+              (ci-eq fi.table-name "sqlite_schema")
+              (ci-eq fi.table-name "sqlite_temp_master")
+              (ci-eq fi.table-name "sqlite_temp_schema"))
+        (set! (field (at srcs f) is-master) #t)
+        (when db
+          (var [adb : (Ptr AttachedDb)] null)
+          (var [tm : (Ptr TableMeta)] null)
+          (var [vm : (Ptr SqlDefinition)] null)
+          (var [tr : i32]
+            (db-resolve-table-or-view db fi.schema-name fi.table-name (addr adb) null null
+              (addr tm)
+              (addr vm)))
+          (if (and (= tr 1) tm)
+            (block
+              (set! (field (at srcs f) tm) tm)
+              (set! (field (at srcs f) db_name)
+                (if adb (if adb.is-temp "temp" adb.alias) "main")))
+            (when (and (= tr 2) vm)
+              (set! (field (at srcs f) vm) vm)
+              (set! (field (at srcs f) db_name)
+                (if adb (if adb.is-temp "temp" adb.alias) "main"))))))))
+  (for ((var [i : i32] 0) (< i c.n-items) (inc! i))
+    (var [it : (Ptr SelectItem)] (addr (at c.items i)))
+    (when it.is-star
+      (for ((var [f : i32] 0) (< f n-srcs) (inc! f))
+        (var [fi : (Ptr FromItem)] (addr (at c.from f)))
+        (when (and it.star-tbl
+                   (or (not (field (at srcs f) alias))
+                       (not (ci-eq (field (at srcs f) alias) it.star-tbl))))
+          (continue))
+        (if fi.subq
+          (resolve-select-col-meta db fi.subq out (+ depth 1))
+          (if (field (at srcs f) is-master)
+            (block
+              (static [mcols : (Array (Ptr u8) 5)] (init "type" "name" "tbl_name" "rootpage" "sql"))
+              (static [mtypes : (Array (Ptr u8) 5)] (init "TEXT" "TEXT" "TEXT" "INTEGER" "TEXT"))
+              (for ((var [k : i32] 0) (< k 5) (inc! k))
+                (stmt-col-meta-push out (at mcols k) (at mtypes k) "main"
+                  "sqlite_master"
+                  (at mcols k))))
+            (if (field (at srcs f) tm)
+              (block
+                (var [tm : (Ptr TableMeta)] (field (at srcs f) tm))
+                (for ((var [k : i32] 0) (< k tm.ncols) (inc! k))
+                  (stmt-col-meta-push out (field (field (at tm.cols k) name) ptr)
+                    (field (field (at tm.cols k) type-name) ptr)
+                    (field (at srcs f) db_name)
+                    tm.name
+                    (field (field (at tm.cols k) name) ptr))))
+              (when (field (at srcs f) vm)
+                (var [vm : (Ptr SqlDefinition)] (field (at srcs f) vm))
+                (var [start-n : u64] out.len)
+                (when (and vm.body-sql.ptr (< depth 16))
+                  (var [vsel : (Ptr SelectStmt)]
+                    (parse-select-from-sql db vm.body-sql.ptr (strlen vm.body-sql.ptr) null 0))
+                  (when vsel
+                    (resolve-select-col-meta db vsel out (+ depth 1)))
+                  (select-stmt-free vsel))
+                (var [added : u64] (- out.len start-n))
+                (when (> vm.columns.len 0)
+                  (if (= added vm.columns.len)
+                    (for ((var [k : u64] 0) (< k vm.columns.len) (inc! k))
+                      (var [cn : (Ptr u8)] (field (at vm.columns.ptr k) ptr))
+                      (mvcc_stmt_meta_set_name out (+ start-n k)
+                        (if cn cn (addr g_empty_byte)) (if cn (strlen cn) 0) (!= cn null)))
+                    (when (= added 0)
+                      (for ((var [k : u64] 0) (< k vm.columns.len) (inc! k))
+                        (stmt-col-meta-push out (field (at vm.columns.ptr k) ptr) null null null
+                          null))))))))))
+      (continue))
+    (var [out-name : (Ptr u8)] null)
+    (if it.alias
+      (set! out-name it.alias)
+      (if (and it.expr (= it.expr.kind EXPR_COL) it.expr.col)
+        (set! out-name it.expr.col)
+        (if (and it.expr it.expr.raw-sql)
+          (set! out-name it.expr.raw-sql)
+          (set! out-name "column"))))
+    (var [decl : (Ptr u8)] null)
+    (var [dbn : (Ptr u8)] null)
+    (var [tbln : (Ptr u8)] null)
+    (var [orign : (Ptr u8)] null)
+    (when (and it.expr (= it.expr.kind EXPR_COL) it.expr.col)
+      (for ((var [f : i32] 0) (< f n-srcs) (inc! f))
+        (when (and it.expr.tbl
+                   (or (not (field (at srcs f) alias))
+                       (not (ci-eq (field (at srcs f) alias) it.expr.tbl))))
+          (continue))
+        (when (field (at srcs f) tm)
+          (var [ci : i32] (table-find-col (field (at srcs f) tm) it.expr.col))
+          (when (>= ci 0)
+            (set! decl (field (field (at (field (field (at srcs f) tm) cols) ci) type-name) ptr))
+            (set! dbn (field (at srcs f) db_name))
+            (set! tbln (field (field (at srcs f) tm) name))
+            (set! orign (field (field (at (field (field (at srcs f) tm) cols) ci) name) ptr))
+            (break)))))
+    (stmt-col-meta-push out out-name decl dbn tbln orign)))
+
+(define-fn (stmt-ensure-col-meta [p : (Ptr sqlite3_stmt)]) -> Unit
+  (when (or (not p) p.col-meta-ready (not p.ast)) (return))
+  (set! p.col-meta-ready #t)
+  (var [st : (Ptr Stmt)] p.ast)
+  (if (and (= st.kind STMT_SELECT) st.select)
+    (resolve-select-col-meta p.db st.select (addr p.col-meta) 0)
+    (if (= st.kind STMT_EXPLAIN)
+      (block
+        (static [cn : (Array (Ptr u8) 8)] (init "addr" "opcode" "p1" "p2" "p3" "p4" "p5" "comment"))
+        (for ((var [i : i32] 0) (< i 8) (inc! i))
+          (stmt-col-meta-push (addr p.col-meta) (at cn i) null null null null)))
+      (if (= st.kind STMT_EXPLAIN_QP)
+        (block
+          (static [cn : (Array (Ptr u8) 4)] (init "id" "parent" "notused" "detail"))
+          (for ((var [i : i32] 0) (< i 4) (inc! i))
+            (stmt-col-meta-push (addr p.col-meta) (at cn i) null null null null)))
+        (if (and (= st.kind STMT_PRAGMA) st.pragma-name)
+          (block
+            (var [has-arg : bool] (and st.pragma-arg (at st.pragma-arg 0)))
+            (if (ci-eq st.pragma-name "table_info")
+              (block
+                (static [cn : (Array (Ptr u8) 6)]
+                  (init "cid" "name" "type" "notnull" "dflt_value" "pk"))
+                (for ((var [i : i32] 0) (< i 6) (inc! i))
+                  (stmt-col-meta-push (addr p.col-meta) (at cn i) null null null null)))
+              (if (ci-eq st.pragma-name "table_xinfo")
+                (block
+                  (static [cn : (Array (Ptr u8) 7)]
+                    (init "cid" "name" "type" "notnull" "dflt_value" "pk" "hidden"))
+                  (for ((var [i : i32] 0) (< i 7) (inc! i))
+                    (stmt-col-meta-push (addr p.col-meta) (at cn i) null null null null)))
+                (if (ci-eq st.pragma-name "database_list")
+                  (block
+                    (static [cn : (Array (Ptr u8) 3)] (init "seq" "name" "file"))
+                    (for ((var [i : i32] 0) (< i 3) (inc! i))
+                      (stmt-col-meta-push (addr p.col-meta) (at cn i) null null null null)))
+                  (if (ci-eq st.pragma-name "index_list")
+                    (block
+                      (static [cn : (Array (Ptr u8) 5)]
+                        (init "seq" "name" "unique" "origin" "partial"))
+                      (for ((var [i : i32] 0) (< i 5) (inc! i))
+                        (stmt-col-meta-push (addr p.col-meta) (at cn i) null null null null)))
+                    (if (ci-eq st.pragma-name "foreign_key_list")
+                      (block
+                        (static [cn : (Array (Ptr u8) 8)]
+                          (init "id" "seq" "table" "from" "to" "on_update" "on_delete" "match"))
+                        (for ((var [i : i32] 0) (< i 8) (inc! i))
+                          (stmt-col-meta-push (addr p.col-meta) (at cn i) null null null null)))
+                      (if (ci-eq st.pragma-name "wal_checkpoint")
+                        (block
+                          (static [cn : (Array (Ptr u8) 3)] (init "busy" "log" "checkpointed"))
+                          (for ((var [i : i32] 0) (< i 3) (inc! i))
+                            (stmt-col-meta-push (addr p.col-meta) (at cn i) null null null null)))
+                        (if (ci-eq st.pragma-name "mvcc_stats")
+                          (block
+                            (static [cn : (Array (Ptr u8) 3)]
+                              (init "commits" "conflicts" "commit_seq"))
+                            (for ((var [i : i32] 0) (< i 3) (inc! i))
+                              (stmt-col-meta-push (addr p.col-meta) (at cn i) null null null null)))
+                          (if (ci-eq st.pragma-name "page_cache_stats")
+                            (block
+                              (static [cn : (Array (Ptr u8) 8)]
+                                (init "hits" "misses" "evictions" "resident" "capacity"
+                                  "pages_written"
+                                  "pages_recycled"
+                                  "fsyncs"))
+                              (for ((var [i : i32] 0) (< i 8) (inc! i))
+                                (stmt-col-meta-push (addr p.col-meta) (at cn i) null null null null)))
+                            (if (ci-eq st.pragma-name "journal_mode")
+                              (stmt-col-meta-push (addr p.col-meta) "journal_mode" null null null null)
+                              (if (ci-eq st.pragma-name "busy_timeout")
+                                (stmt-col-meta-push (addr p.col-meta) "timeout" null null null null)
+                                (if (ci-eq st.pragma-name "sync_remote")
+                                  (block
+                                    (static [cn : (Array (Ptr u8) 2)] (init "updated" "commit_seq"))
+                                    (for ((var [i : i32] 0) (< i 2) (inc! i))
+                                      (stmt-col-meta-push (addr p.col-meta) (at cn i) null null null null)))
+                                  (if (ci-eq st.pragma-name "branches")
+                                    (block
+                                      (static [cn : (Array (Ptr u8) 5)]
+                                        (init "name" "parent" "parent_is_snapshot" "fork_txid" "created_at_ms"))
+                                      (for ((var [i : i32] 0) (< i 5) (inc! i))
+                                        (stmt-col-meta-push (addr p.col-meta) (at cn i) null null null null)))
+                                    (if (ci-eq st.pragma-name "snapshots")
+                                      (block
+                                        (static [cn : (Array (Ptr u8) 4)]
+                                          (init "name" "source_branch" "txid" "created_at_ms"))
+                                        (for ((var [i : i32] 0) (< i 4) (inc! i))
+                                          (stmt-col-meta-push (addr p.col-meta) (at cn i) null null null null)))
+                                      (when (and (not has-arg)
+                                                 (or (ci-eq st.pragma-name "cache_size")
+                                                     (ci-eq st.pragma-name "synchronous")
+                                                     (ci-eq st.pragma-name "fullfsync")
+                                                     (ci-eq st.pragma-name "foreign_keys")
+                                                     (ci-eq st.pragma-name "user_version")
+                                                     (ci-eq st.pragma-name "page_size")
+                                                     (ci-eq st.pragma-name "encoding")
+                                                     (ci-eq st.pragma-name "sync_ms")
+                                                     (ci-eq st.pragma-name "max_stale_ms")))
+                                        (stmt-col-meta-push (addr p.col-meta) st.pragma-name
+                                          null null null null))))))))))))))))
+          (when (and (or (= st.kind STMT_INSERT) (= st.kind STMT_UPDATE) (= st.kind STMT_DELETE))
+                     (> st.n-returning 0)
+                     p.db
+                     st.table-name)
+            (var [adb : (Ptr AttachedDb)] null)
+            (var [tm : (Ptr TableMeta)] null)
+            (var [dbn : (Ptr u8)] "main")
+            (when (and
+                       (>
+                         (db-resolve-table p.db st.schema-name st.table-name (addr adb) null null
+                           (addr tm))
+                         0)
+                       tm)
+              (when adb (set! dbn (if adb.is-temp "temp" adb.alias))))
+            (for ((var [i : i32] 0) (< i st.n-returning) (inc! i))
+              (var [it : (Ptr SelectItem)] (addr (at st.returning-items i)))
+              (if it.is-star
+                (when (and tm (or (not it.star-tbl) (ci-eq it.star-tbl tm.name)))
+                  (for ((var [k : i32] 0) (< k tm.ncols) (inc! k))
+                    (stmt-col-meta-push (addr p.col-meta)
+                      (field (field (at tm.cols k) name) ptr)
+                      (field (field (at tm.cols k) type-name) ptr)
+                      dbn
+                      tm.name
+                      (field (field (at tm.cols k) name) ptr))))
+                (block
+                  (var [nm : (Ptr u8)]
+                    (if it.alias
+                        it.alias
+                        (if (and it.expr (= it.expr.kind EXPR_COL) it.expr.col)
+                            it.expr.col
+                            (if (and it.expr it.expr.raw-sql) it.expr.raw-sql "column"))))
+                  (var [decl : (Ptr u8)] null)
+                  (var [tbn : (Ptr u8)] null)
+                  (var [orn : (Ptr u8)] null)
+                  (var [r-dbn : (Ptr u8)] null)
+                  (when (and tm it.expr (= it.expr.kind EXPR_COL) it.expr.col)
+                    (var [ci : i32] (table-find-col tm it.expr.col))
+                    (when (>= ci 0)
+                      (set! decl (field (field (at tm.cols ci) type-name) ptr))
+                      (set! tbn tm.name)
+                      (set! orn (field (field (at tm.cols ci) name) ptr))
+                      (set! r-dbn dbn)))
+                  (stmt-col-meta-push (addr p.col-meta) nm decl r-dbn tbn orn))))))))))
+
+;; Library Lifecycle, Version, Memory Allocator & SQLite Formatting
+(export-c (sqlite3_initialize) -> i32
+  ;; Library Lifecycle, Version, Memory Allocator & SQLite Formatting
+  (return SQLITE_OK))

@@ -1,0 +1,1739 @@
+;; Schema snapshots, indexes and shared engine ownership.
+
+(define-fn (commit-exec-lock [sdb : (Ptr SharedDb)]) -> Unit
+  (if sdb.is-object
+    (shared-db-obj-lane-lock sdb)
+    (pthread_mutex_lock (addr sdb.commit-exec-mu)))
+  (atomic-fetch-add! (addr sdb.publish-seq) (u64 1) seq-cst))
+
+(define-fn (ddl-exec-lock [sdb : (Ptr SharedDb)]) -> Unit
+  (commit-exec-lock sdb)
+  (atomic-store! (addr sdb.publishing-ddl) #t release))
+
+(define-fn (commit-exec-unlock [sdb : (Ptr SharedDb)]) -> Unit
+  (atomic-store! (addr sdb.publishing-ddl) #f release)
+  (atomic-fetch-add! (addr sdb.publish-seq) (u64 1) seq-cst)
+  (if sdb.is-object
+    (shared-db-obj-lane-unlock sdb)
+    (pthread_mutex_unlock (addr sdb.commit-exec-mu))))
+
+;; Compute SQLite 3 column affinity from declared type string (Rule 3.1)
+(define-fn (compute-affinity [type-name : (Ptr u8)]) -> u8
+  (return (if type-name (mvcc_column_affinity type-name (strlen type-name)) AFF_BLOB)))
+
+;; apply_column_affinity, but where the result is `*v` unchanged and owned, moves it out
+;; (leaving `*v` NULL) instead of copying it.
+(define-fn (apply-column-affinity-take [v : (Ptr Val)] [aff : u8]) -> Val
+  (var [unchanged : bool]
+    (or (= v.type SQLITE_NULL)
+        (= v.type SQLITE_BLOB)
+        (= aff AFF_BLOB)
+        (and (= aff AFF_TEXT) (= v.type SQLITE_TEXT))))
+  (when (and unchanged (not v.borrowed) (not v.not-nul-terminated))
+    (var [out : Val] (deref v))
+    (set! (deref v) (val-null))
+    (return out))
+  (return (apply-column-affinity v aff)))
+
+(define-fn (apply-column-affinity [v : (Ptr Val)] [aff : u8]) -> Val
+  (when (or (= v.type SQLITE_NULL) (= v.type SQLITE_BLOB) (= aff AFF_BLOB))
+    (return (val-clone v)))
+  (when (= aff AFF_TEXT)
+    (return (if (= v.type SQLITE_TEXT) (val-clone v) (val-to-text-val v))))
+  (var [cell : BvCell])
+  (mvcc_numeric_affinity v.type v.i v.f (val-bytes-ptr v) v.len aff (addr cell))
+  (when (= cell.tag SQLITE_INTEGER) (return (val-int cell.ival)))
+  (when (= cell.tag SQLITE_FLOAT) (return (val-real cell.fval)))
+  (return (val-clone v)))
+
+(define-fn (table-meta-free [tm : (Ptr TableMeta)]) -> Unit
+  (when (not tm) (return))
+  (mvcc_table_schema_free tm.owner)
+  (free tm))
+
+(define-fn (table-meta-retain [tm : (Ptr TableMeta)]) -> Unit
+  (when (not tm) (return))
+  (atomic-fetch-add! (addr tm.refcount) 1 relaxed))
+
+(define-fn (table-meta-release [tm : (Ptr TableMeta)]) -> Unit
+  (when (not tm) (return))
+  (when (= (atomic-fetch-sub! (addr tm.refcount) 1 acq-rel) 1) (table-meta-free tm)))
+
+(define-fn (enum-type-id-hash [lower-name : (Ptr u8)]) -> u32
+  (when (not lower-name) (return (u32 1)))
+  (var [h : u32] (u32 2166136261))
+  (var [p : (Ptr u8)] lower-name)
+  (while (deref p)
+    (set! h (bitxor h (cast u32 (deref p))))
+    (set! h (* h (u32 16777619)))
+    (inc! p))
+  (return (if (= h 0) (u32 1) h)))
+
+(define-fn (enum-meta-free [em : (Ptr EnumMeta)]) -> Unit
+  (when (not em) (return))
+  (free em.name)
+  (free em.lower-name)
+  (free em.sql)
+  (for ((var [i : i32] 0) (< i em.n-labels) (inc! i)) (free (at em.labels i)))
+  (free em.labels)
+  (free em))
+
+(define-fn (enum-meta-retain [em : (Ptr EnumMeta)]) -> Unit
+  (when (not em) (return))
+  (atomic-fetch-add! (addr em.refcount) 1 relaxed))
+
+(define-fn (enum-meta-release [em : (Ptr EnumMeta)]) -> Unit
+  (when (not em) (return))
+  (when (= (atomic-fetch-sub! (addr em.refcount) 1 acq-rel) 1) (enum-meta-free em)))
+
+(define-fn (enum-meta-find-label [em : (Ptr EnumMeta)] [s : (Ptr u8)] [len : u64]) -> i32
+  (when (or (not em) (not s)) (return -1))
+  (for ((var [i : i32] 0) (< i em.n-labels) (inc! i))
+    (var [lbl : (Ptr u8)] (at em.labels i))
+    (when (and lbl (= (strlen lbl) len) (= (memcmp lbl s len) 0))
+      (return i)))
+  (return -1))
+
+(define-fn (enum-meta-format-sql [name : (Ptr u8)] [labels : (Ptr (Ptr u8))] [n-labels : i32]) -> (Ptr u8)
+  (var [bb : Bytes])
+  (bbuf-init (addr bb))
+  (bbuf-puts (addr bb) "CREATE TYPE ")
+  (bbuf-puts (addr bb) (if name name ""))
+  (bbuf-puts (addr bb) " AS ENUM (")
+  (for ((var [i : i32] 0) (< i n-labels) (inc! i))
+    (when (> i 0) (bbuf-puts (addr bb) ", "))
+    (bbuf-push (addr bb) 39)
+    (var [s : (Ptr u8)] (if (at labels i) (at labels i) ""))
+    (while (deref s)
+      (when (= (deref s) 39) (bbuf-push (addr bb) 39))
+      (bbuf-push (addr bb) (deref s))
+      (inc! s))
+    (bbuf-push (addr bb) 39))
+  (bbuf-push (addr bb) #\))
+  (var [res : (Ptr u8)] (xstrdup (if bb.ptr bb.ptr "")))
+  (bbuf-free (addr bb))
+  (return res))
+
+(define-fn (enum-meta-new [name : (Ptr u8)] [labels : (Ptr (Ptr u8))] [n-labels : i32]) -> (Ptr EnumMeta)
+  (var [em : (Ptr EnumMeta)] (cast (Ptr EnumMeta) (xcalloc 1 (sizeof EnumMeta))))
+  (atomic-init! (addr em.refcount) 1)
+  (set! em.name (xstrdup name))
+  (var [lo : (Ptr u8)] (xstrdup name))
+  (var [lp : (Ptr u8)] lo)
+  (while (deref lp)
+    (set! (deref lp) (cast u8 (tolower (cast i32 (deref lp)))))
+    (inc! lp))
+  (set! em.lower-name lo)
+  (set! em.type-id (enum-type-id-hash em.lower-name))
+  (set! em.n-labels n-labels)
+  (when (> n-labels 0)
+    (set! em.labels (cast (Ptr (Ptr u8)) (xcalloc (cast u64 n-labels) (sizeof (Ptr u8)))))
+    (for ((var [i : i32] 0) (< i n-labels) (inc! i))
+      (set! (at em.labels i) (xstrdup (if (at labels i) (at labels i) "")))))
+  (set! em.sql (enum-meta-format-sql em.name em.labels em.n-labels))
+  (return em))
+
+(define-fn (parse-enum-schema-sql [sql : (Ptr u8)] [errbuf : (Ptr u8)] [errcap : u64]) -> (Ptr EnumMeta)
+  (when (not sql) (return null))
+  (var [prep : SqlPrepared] (init 0))
+  (var [st : (Ptr Stmt)]
+    (parse-stmt-from-sql null sql (strlen sql) 0 #f errbuf errcap (addr prep)))
+  (when (or (not st) (!= st.kind STMT_CREATE_TYPE) (not st.table-name) (= st.n-col-names 0))
+    (stmt-free st)
+    (return null))
+  (var [em : (Ptr EnumMeta)] (enum-meta-new st.table-name st.col-names (cast i32 st.n-col-names)))
+  (stmt-free st)
+  (return em))
+(define-fn (catalog-snap-new-empty) -> (Ptr CatalogSnap)
+  (var [c : (Ptr CatalogSnap)] (cast (Ptr CatalogSnap) (xcalloc 1 (sizeof CatalogSnap))))
+  (atomic-init! (addr c.refcount) 1)
+  (set! c.indexes (mvcc_schema_indexes_new))
+  (set! c.triggers (mvcc_definitions_new))
+  (set! c.views (mvcc_definitions_new))
+  (return c))
+
+(define-fn (catalog-snap-retain [c : (Ptr CatalogSnap)]) -> Unit
+  (when (not c) (return))
+  (atomic-fetch-add! (addr c.refcount) 1 relaxed))
+
+(define-fn (catalog-snap-release [c : (Ptr CatalogSnap)]) -> Unit
+  (when (not c) (return))
+  (when (= (atomic-fetch-sub! (addr c.refcount) 1 acq-rel) 1)
+    (for ((var [i : i32] 0) (< i c.cap-tables) (inc! i))
+      (table-meta-release (at c.tables i)))
+    (mvcc_expr_vec_drop (addr c.tables-vec))
+    (set! c.tables null)
+    (mvcc_schema_indexes_free c.indexes)
+    (mvcc_definitions_free c.triggers)
+    (mvcc_definitions_free c.views)
+    (for ((var [i : i32] 0) (< i c.n-enums) (inc! i))
+      (enum-meta-release (at c.enums i)))
+    (mvcc_expr_vec_drop (addr c.enums-vec))
+    (set! c.enums null)
+    (free c)))
+
+(define-fn (catalog-snap-clone [src : (Ptr CatalogSnap)] [min-cap-tables : i32]) -> (Ptr CatalogSnap)
+  (var [dst : (Ptr CatalogSnap)] (catalog-snap-new-empty))
+  (var [cap-t : i32] (if src src.cap-tables 0))
+  (when (> min-cap-tables cap-t) (set! cap-t min-cap-tables))
+  (when (> cap-t 0)
+    (mvcc_ptr_vec_ensure (addr dst.tables-vec) (cast u64 cap-t))
+    (set! dst.tables (cast (Ptr (Ptr TableMeta)) dst.tables-vec.items))
+    (set! dst.cap-tables cap-t)
+    (when src
+      (for ((var [i : i32] 0) (< i src.cap-tables) (inc! i))
+        (when (at src.tables i)
+          (table-meta-retain (at src.tables i))
+          (set! (at dst.tables i) (at src.tables i))))))
+  (when src
+    (mvcc_schema_indexes_copy dst.indexes src.indexes)
+    (mvcc_definitions_copy dst.triggers src.triggers)
+    (mvcc_definitions_copy dst.views src.views)
+    (when (> src.n-enums 0)
+      (mvcc_ptr_vec_ensure (addr dst.enums-vec) (cast u64 src.n-enums))
+      (set! dst.enums (cast (Ptr (Ptr EnumMeta)) dst.enums-vec.items))
+      (set! dst.cap-enums src.n-enums)
+      (set! dst.n-enums src.n-enums)
+      (for ((var [i : i32] 0) (< i src.n-enums) (inc! i))
+        (enum-meta-retain (at src.enums i))
+        (set! (at dst.enums i) (at src.enums i)))))
+  (return dst))
+
+;; Mutates an UNPUBLISHED (exclusively owned) CatalogSnap
+(define-fn (catalog-snap-set-table [cat : (Ptr CatalogSnap)] [tid : i32]
+                            [tm-owned : (Ptr TableMeta)]) -> Unit
+  (when (or (not cat) (< tid 0))
+    (table-meta-release tm-owned)
+    (return))
+  (when (>= tid cat.cap-tables)
+    (var [new-cap : i32] (if cat.cap-tables (* cat.cap-tables 2) 16))
+    (while (<= new-cap tid) (mul! new-cap 2))
+    (mvcc_ptr_vec_ensure (addr cat.tables-vec) (cast u64 new-cap))
+    (set! cat.tables (cast (Ptr (Ptr TableMeta)) cat.tables-vec.items))
+    (set! cat.cap-tables new-cap))
+  (when (and tm-owned tm-owned.without-rowid (< tm-owned.clustered-idx-id 0) cat.indexes)
+    (set! tm-owned.clustered-idx-id (mvcc_table_clustered_idx cat.indexes tm-owned.owner)))
+  (when (at cat.tables tid) (table-meta-release (at cat.tables tid)))
+  (set! (at cat.tables tid) tm-owned))
+
+(define-fn (catalog-find-index [cat : (Ptr CatalogSnap)] [name : (Ptr u8)]) -> (Ptr IndexMeta)
+  (when (or (not cat) (not name)) (return null))
+  (return (mvcc_schema_index_at cat.indexes (mvcc_schema_index_find cat.indexes name (strlen name)))))
+
+(define-fn (catalog-table-has-index [cat : (Ptr CatalogSnap)] [tm : (Ptr TableMeta)]
+                                    [name : (Ptr u8)]) -> bool
+  (return (and cat tm name (mvcc_schema_has_index cat.indexes tm.owner name (strlen name)))))
+
+(define-fn (catalog-find-trigger [cat : (Ptr CatalogSnap)] [name : (Ptr u8)]) -> (Ptr SqlDefinition)
+  (when (or (not cat) (not name)) (return null))
+  (return (mvcc_definition_at cat.triggers (mvcc_definition_find cat.triggers name (strlen name)))))
+
+(define-fn (catalog-find-view [cat : (Ptr CatalogSnap)] [name : (Ptr u8)]) -> (Ptr SqlDefinition)
+  (when (or (not cat) (not name)) (return null))
+  (return (mvcc_definition_at cat.views (mvcc_definition_find cat.views name (strlen name)))))
+
+(define-fn (catalog-snap-add-enum [cat : (Ptr CatalogSnap)] [em-owned : (Ptr EnumMeta)]) -> Unit
+  (for ((var [i : i32] 0) (< i cat.n-enums) (inc! i))
+    (when (ci-eq (field (at cat.enums i) name) em-owned.name)
+      (enum-meta-release (at cat.enums i))
+      (set! (at cat.enums i) em-owned)
+      (return)))
+  (when (>= cat.n-enums cat.cap-enums)
+    (var [nc : i32] (if cat.cap-enums (* cat.cap-enums 2) 4))
+    (mvcc_ptr_vec_ensure (addr cat.enums-vec) (cast u64 nc))
+    (set! cat.enums (cast (Ptr (Ptr EnumMeta)) cat.enums-vec.items))
+    (set! cat.cap-enums nc))
+  (set! (at cat.enums (post-inc! cat.n-enums)) em-owned))
+
+(define-fn (catalog-snap-drop-enum [cat : (Ptr CatalogSnap)] [name : (Ptr u8)]) -> i32
+  (for ((var [i : i32] 0) (< i cat.n-enums) (inc! i))
+    (when (ci-eq (field (at cat.enums i) name) name)
+      (enum-meta-release (at cat.enums i))
+      (memmove (addr (at cat.enums i)) (addr (at cat.enums (+ i 1)))
+        (* (cast u64 (- (- cat.n-enums i) 1)) (sizeof (Ptr EnumMeta))))
+      (dec! cat.n-enums)
+      (return 1)))
+  (return 0))
+
+(define-fn (catalog-find-enum [cat : (Ptr CatalogSnap)] [name : (Ptr u8)]) -> (Ptr EnumMeta)
+  (when (or (not cat) (not name)) (return null))
+  (for ((var [i : i32] 0) (< i cat.n-enums) (inc! i))
+    (when (and (at cat.enums i) (ci-eq (field (at cat.enums i) name) name))
+      (return (at cat.enums i))))
+  (return null))
+
+(define-fn (catalog-find-enum-by-id [cat : (Ptr CatalogSnap)] [type-id : u32]) -> (Ptr EnumMeta)
+  (when (or (not cat) (= type-id 0)) (return null))
+  (for ((var [i : i32] 0) (< i cat.n-enums) (inc! i))
+    (when (and (at cat.enums i) (= (field (at cat.enums i) type-id) type-id))
+      (return (at cat.enums i))))
+  (return null))
+
+(define-fn (table-meta-bind-enums [tm : (Ptr TableMeta)] [cat : (Ptr CatalogSnap)]
+                                  [errbuf : (Ptr u8)] [errcap : u64]) -> i32
+  (when (not tm) (return SQLITE_OK))
+  (for ((var [i : i32] 0) (< i tm.ncols) (inc! i))
+    (var [cm : (Ptr ColMeta)] (addr (at tm.cols i)))
+    (var [cname : (Ptr u8)] (if cm.name.ptr cm.name.ptr ""))
+    (var [tname : (Ptr u8)] (if cm.type-name.ptr cm.type-name.ptr ""))
+    (when (and (= cm.rich-type RICH_NONE) (at tname 0))
+      (var [em : (Ptr EnumMeta)] (if cat (catalog-find-enum cat tname) null))
+      (when em
+        (mvcc_table_set_col_enum tm.owner (cast u64 i) RICH_ENUM cm.elem-rich-type
+          STRICT_ENUM AFF_TEXT em.type-id em.name (strlen em.name))
+        (set! tm.has-rich-cols #t)
+        (when (and cm.has-default (not cm.default-expr) (!= cm.default-val.type SQLITE_NULL))
+          (var [co : Val] (val-null))
+          (var [crc : i32] (coerce-rich-col-val cat cm (addr cm.default-val) (addr co) errbuf errcap))
+          (when (!= crc SQLITE_OK) (return crc))
+          (mvcc_table_set_col_default tm.owner (cast u64 i) (addr co))
+          (val-free (addr co)))))
+    (when (and (= cm.rich-type RICH_ARRAY) (= cm.elem-rich-type ELEM_CUSTOM) (at tname 0))
+      (var [tlen : u64] (strlen tname))
+      (var [found-enum : bool] #f)
+      (when (and (>= tlen 3) (= (at tname (- tlen 2)) #\[) (= (at tname (- tlen 1)) #\]))
+        (var [bname : (Ptr u8)] null)
+        (mvcc_cstring_copy tname (- tlen 2) (addr bname))
+        (var [em : (Ptr EnumMeta)] (if (and cat bname) (catalog-find-enum cat bname) null))
+        (mvcc_cstring_drop (addr bname))
+        (when em
+          (mvcc_table_set_col_enum tm.owner (cast u64 i) cm.rich-type RICH_ENUM
+            cm.strict-type cm.affinity em.type-id em.name (strlen em.name))
+          (set! found-enum #t)))
+      (when (not found-enum)
+        (if tm.is-strict
+          (block
+            (when (and errbuf (> errcap 0))
+              (snprintf errbuf errcap "unknown datatype for %s.%s: \"%s\""
+                (if tm.name tm.name "") cname tname))
+            (return SQLITE_ERROR))
+          (mvcc_table_set_col_enum tm.owner (cast u64 i) cm.rich-type ELEM_ANY
+            cm.strict-type cm.affinity 0 null 0))))
+    (when (and (= cm.rich-type RICH_ARRAY) cm.has-default (not cm.default-expr)
+               (!= cm.default-val.type SQLITE_NULL))
+      (var [co : Val] (val-null))
+      (var [crc : i32] (coerce-rich-col-val cat cm (addr cm.default-val) (addr co) errbuf errcap))
+      (when (!= crc SQLITE_OK) (return crc))
+      (mvcc_table_set_col_default tm.owner (cast u64 i) (addr co))
+      (val-free (addr co)))
+    (when (and tm.is-strict (= cm.strict-type STRICT_CUSTOM))
+      (when (and errbuf (> errcap 0))
+        (snprintf errbuf errcap "unknown datatype for %s.%s: \"%s\""
+          (if tm.name tm.name "") cname tname))
+      (return SQLITE_ERROR)))
+  (return SQLITE_OK))
+
+(define-fn (parse-table-schema-sql-cat [table-id : i32] [sql : (Ptr u8)] [cat : (Ptr CatalogSnap)]
+                                       [errbuf : (Ptr u8)] [errcap : u64]) -> (Ptr TableMeta)
+  (var [tm : (Ptr TableMeta)] (parse-table-schema-sql table-id sql errbuf errcap))
+  (when (not tm) (return null))
+  (when (!= (table-meta-bind-enums tm cat errbuf errcap) SQLITE_OK)
+    (table-meta-release tm)
+    (return null))
+  (return tm))
+
+(define-fn (catalog-find-table [cat : (Ptr CatalogSnap)] [name : (Ptr u8)]) -> (Ptr TableMeta)
+  (when (or (not cat) (not name)) (return null))
+  (for ((var [i : i32] 0) (< i cat.cap-tables) (inc! i))
+    (when (and (at cat.tables i) (ci-eq (field (at cat.tables i) name) name))
+      (return (at cat.tables i))))
+  (return null))
+
+(define-fn (table-find-col [tm : (Ptr TableMeta)] [name : (Ptr u8)]) -> i32
+  (when (or (not tm) (not name)) (return -1))
+  (return (mvcc_table_column tm.owner name (strlen name))))
+
+(define-fn (parse-index-schema-sql-new [sql : (Ptr u8)] [errbuf : (Ptr u8)] [errcap : u64]) -> (Ptr IndexMeta)
+  (var [im : (Ptr IndexMeta)] (mvcc_schema_index_parse sql (if sql (strlen sql) 0) errbuf (if errbuf errcap 0)))
+  (when (= im.ncols 0)
+    (mvcc_schema_index_free im)
+    (return null))
+  (return im))
+
+;; Only expose the current buffer to native code for the duration of a
+;; storage call. All construction, growth and prefix copies are checked.
+(define-fn (idx-key-init [kb : (Ptr IdxKeyBuf)]) -> Unit
+  (memset kb 0 (size-of (deref kb))))
+
+(define-fn (idx-key-reset [kb : (Ptr IdxKeyBuf)]) -> Unit
+  (idx-key-truncate kb 0))
+
+(define-fn (idx-key-push [kb : (Ptr IdxKeyBuf)] [b : u8]) -> Unit
+  (when (not (mvcc_index_key_push kb b)) (abort)))
+
+(define-fn (idx-key-encode-val [kb : (Ptr IdxKeyBuf)] [v : (Ptr Val)] [coll : u8]
+                               [desc : bool]) -> Unit
+  (var [empty : Val] (val-null))
+  (when (not v) (set! v (addr empty)))
+  (when (and (= v.type SQLITE_TEXT) (= v.subtype SUBTYPE_ENUM))
+    (var [start : u64] kb.len)
+    (idx-key-push kb #x21)
+    (var [u : u64] (cast u64 v.i))
+    (idx-key-push kb (cast u8 (shr u 56)))
+    (idx-key-push kb (cast u8 (shr u 48)))
+    (idx-key-push kb (cast u8 (shr u 40)))
+    (idx-key-push kb (cast u8 (shr u 32)))
+    (idx-key-push kb (cast u8 (shr u 24)))
+    (idx-key-push kb (cast u8 (shr u 16)))
+    (idx-key-push kb (cast u8 (shr u 8)))
+    (idx-key-push kb (cast u8 u))
+    (when desc
+      (var [p : (Ptr u8)] (idx-key-ptr kb))
+      (for ((var [i : u64] start) (< i kb.len) (inc! i))
+        (bitxor! (at p i) #xFF)))
+    (return))
+  (when (not (mvcc_index_key_value kb v.type v.i v.f (val-bytes-ptr v) v.len coll desc)) (abort)))
+
+(define-fn (idx-key-append-rowid [kb : (Ptr IdxKeyBuf)] [rowid : i64]) -> Unit
+  (when (not (mvcc_index_key_rowid kb rowid)) (abort)))
+
+(define-fn (idx-key-append-ff9 [kb : (Ptr IdxKeyBuf)]) -> Unit
+  (when (not (mvcc_index_key_ff9 kb)) (abort)))
+
+(define-fn (idx-key-append [kb : (Ptr IdxKeyBuf)] [src : (Ptr IdxKeyBuf)] [len : u64]) -> Unit
+  (when (not (mvcc_index_key_append kb src len)) (abort)))
+
+(define-fn (idx-key-ptr [kb : (Ptr IdxKeyBuf)]) -> (Ptr u8)
+  (when (= kb.len 0) (return (addr g_empty_byte)))
+  (return (if kb.spill.len kb.spill.ptr kb.local)))
+
+;; Stack views passed only as Bedrock Ref Bytes. The callee cannot mutate,
+;; drop or retain either bound. SSI makes its own copy when recording a read.
+(define-fn (idx-bound-ref [data : (Ptr u8)] [len : u64]) -> Bytes
+  (return (make Bytes (cast (Ptr u8) data) len len)))
+
+(define-fn (mvcc-engine-idx-scan-rows-fast [eng : (Ptr DbEngine)] [iid : u32] [tid : u32]
+                            [lo : (Ptr u8)] [nl : u64] [hi : (Ptr u8)] [nh : u64]
+                            [ctx : (Ptr u8)]) -> i32
+  (var [l : Bytes] (idx-bound-ref lo nl))
+  (var [h : Bytes] (idx-bound-ref hi nh))
+  (return (mvcc_engine_idx_scan_rows_ref eng iid tid (addr l) (addr h) ctx)))
+
+(define-fn (mvcc-tx-idx-scan-rows [tx : (Ptr TxState)] [iid : u32] [tid : u32]
+                            [lo : (Ptr u8)] [nl : u64] [hi : (Ptr u8)] [nh : u64]
+                            [ctx : (Ptr u8)]) -> i32
+  (var [l : Bytes] (idx-bound-ref lo nl))
+  (var [h : Bytes] (idx-bound-ref hi nh))
+  (return (mvcc_tx_idx_scan_rows_ref tx iid tid (addr l) (addr h) 0 ctx)))
+
+(define-fn (index-col-is-lossless [tm : (Ptr TableMeta)] [im : (Ptr IndexMeta)] [k : i32]) -> bool
+  (return (and tm tm.owner im (mvcc_schema_lossless tm.owner im k))))
+
+(define-fn (index-covers-mask [tm : (Ptr TableMeta)] [im : (Ptr IndexMeta)]
+                             [needed-mask : u64]) -> bool
+  (return (and tm tm.owner im (mvcc_schema_covers tm.owner im needed-mask))))
+
+;; Decode one column starting at kptr[pos]. Returns 1 on success, 0 on malformed/truncated key.
+;; If borrow_slices==true, zero-copy borrows ASC unescaped TEXT/BLOB; sets *out_any_owned=true if
+;; any owned allocation occurred (DESC or escaped NUL TEXT/BLOB) so caller frees non-borrowed Vals.
+(define-fn (decode-idx-col-at [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [rowid : i64] [ci : i32]
+                            [kptr : (Ptr u8)] [klen : u64] [pos : u64] [desc : bool]
+                            [borrow-slices : bool] [out-val : (Ptr Val)]
+                            [out-next-pos : (Ptr u64)] [out-any-owned : (Ptr bool)]) -> i32
+  (when (or (< ci 0) (>= ci tm.ncols) (>= pos klen)) (return 0))
+  (var [tag0 : u8] (if desc (cast u8 (bitxor (at kptr pos) (u32 #xFF))) (at kptr pos)))
+  (when (= tag0 #x21)
+    (when (> (+ pos 9) klen) (return 0))
+    (var [meta : u64] 0)
+    (for ((var [bi : u64] 0) (< bi 8) (inc! bi))
+      (var [b : u8] (at kptr (+ (+ pos 1) bi)))
+      (when desc (set! b (cast u8 (bitxor b (u32 #xFF)))))
+      (set! meta (bitor (shl meta 8) (cast u64 b))))
+    (var [etid : u32] (cast u32 (shr meta 32)))
+    (var [eord : u32] (cast u32 (bitand meta (u64 #xFFFFFFFF))))
+    (var [em : (Ptr EnumMeta)] (if (and E E.cat) (catalog-find-enum-by-id E.cat etid) null))
+    (when (or (not em) (>= (cast i32 eord) em.n-labels)) (return 0))
+    (var [lbl : (Ptr u8)] (at em.labels eord))
+    (set! (deref out-val) (val-enum etid eord lbl (strlen lbl)))
+    (when out-any-owned (set! (deref out-any-owned) #t))
+    (when out-next-pos (set! (deref out-next-pos) (+ pos 9)))
+    (return 1))
+  (var [cell : BvCell])
+  (var [owned : Bytes] (init null 0 0))
+  (var [next : u64] (mvcc_idx_decode kptr klen pos desc (field (at tm.cols ci) affinity)
+                       (addr owned) (addr cell)))
+  (when (= next 0)
+    (bbuf-free (addr owned))
+    (return 0))
+  (when out-next-pos (set! (deref out-next-pos) next))
+  ;; Numeric keys conflate INT64_MIN with the same REAL. Fetch its storage class.
+  (when (and (= cell.tag SQLITE_INTEGER) (= cell.ival INT64_MIN))
+    (set! E.index-row-lookup #t)
+    (if tm.without-rowid
+      (block
+        (when (or (< rowid 0) (> (cast u64 rowid) klen)) (return 0))
+        (var [pko : u64] (cast u64 rowid))
+        (when (!= (fetch-single-col-by-pk E tm (+ kptr pko) (- klen pko) ci out-val) SQLITE_OK)
+          (return 0)))
+      (when (!= (fetch-single-col-by-rowid E tm rowid ci out-val) SQLITE_OK)
+        (return 0)))
+    (when (and out-any-owned out-val.s) (set! (deref out-any-owned) #t))
+    (return 1))
+  (if owned.ptr
+    (block
+      ;; The decoded, NUL-terminated allocation now belongs to the Val.
+      (var [v : Val] (init (with type cell.tag) (with s owned.ptr) (with len cell.len)))
+      (set! (deref out-val) v)
+      (when (and borrow-slices out-any-owned) (set! (deref out-any-owned) #t)))
+    (block
+      (set! (deref out-val) (decoded-val (addr cell) kptr borrow-slices))
+      (when (and (= out-val.type SQLITE_INTEGER) (= (field (at tm.cols ci) rich-type) RICH_BOOL))
+        (set! out-val.subtype SUBTYPE_BOOL))))
+  (return 1))
+
+(define-fn (free-row-owned-vals [vals : (Ptr Val)] [ncols : i32]) -> Unit
+  (for ((var [i : i32] 0) (< i ncols) (inc! i))
+    (when (and (not (field (at vals i) borrowed)) (field (at vals i) s))
+      (val-free (addr (at vals i))))))
+
+(define-fn (decode-idx-key-to-row [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [im : (Ptr IndexMeta)] [rowid : i64]
+                            [kptr : (Ptr u8)] [klen : u64] [col-mask : u64]
+                            [borrow-slices : bool] [out : (Ptr Val)]
+                            [out-any-owned : (Ptr bool)]) -> i32
+  (when out-any-owned (set! (deref out-any-owned) #f))
+  (var [ncols : i32] tm.ncols)
+  (var [pk-col : i32] tm.int-pk-col)
+  (var [rem-mask : u64]
+    (if (< ncols 64) (bitand col-mask (- (shl (u64 1) ncols) (u64 1))) col-mask))
+  (for ((var [i : i32] 0) (< i ncols) (inc! i)) (set! (at out i) (val-null)))
+  (when (and (>= pk-col 0) (< pk-col ncols))
+    (set! (at out pk-col) (val-int rowid))
+    (when (< pk-col 64) (bitand! rem-mask (bitnot (shl (u64 1) pk-col)))))
+  (when (= rem-mask 0) (return SQLITE_OK))
+  (var [pos : u64] 0)
+  (for ((var [k : i32] 0) (and (< k im.ncols) (!= rem-mask 0)) (inc! k))
+    (var [ci : i32] (at im.col-idxs k))
+    (var [desc : bool] (at im.desc k))
+    (if (and (>= ci 0) (< ci 64) (bitand rem-mask (shl (u64 1) ci)))
+      (block
+        (var [next-pos : u64] 0)
+        (when (not
+                (decode-idx-col-at E tm rowid ci kptr klen pos desc
+                  borrow-slices
+                  (addr (at out ci))
+                  (addr next-pos)
+                  out-any-owned))
+          (free-row-owned-vals out ncols)
+          (return SQLITE_CORRUPT))
+        (set! pos next-pos)
+        (bitand! rem-mask (bitnot (shl (u64 1) ci))))
+      (block
+        (var [clen : u64] (idx-key-col-len-at kptr klen pos desc))
+        (when (= clen 0)
+          (free-row-owned-vals out ncols)
+          (return SQLITE_CORRUPT))
+        (add! pos clen))))
+  (when (and (!= rem-mask 0) tm.without-rowid (not im.is-clustered-pk) tm.owner
+             (>= rowid 0) (<= (cast u64 rowid) klen))
+    (var [ppos : u64] (cast u64 rowid))
+    (var [npk : i32] tm.owner.layout.n-pk-cols)
+    (for ((var [k : i32] 0) (and (< k npk) (< k 16) (!= rem-mask 0)) (inc! k))
+      (var [ci : i32] (at tm.owner.layout.pk-cols k))
+      (var [desc : bool] (!= (at tm.owner.layout.pk-desc k) 0))
+      (if (and (>= ci 0) (< ci 64) (bitand rem-mask (shl (u64 1) ci)))
+        (block
+          (var [next-pos : u64] 0)
+          (when (not
+                  (decode-idx-col-at E tm rowid ci kptr klen ppos desc
+                    borrow-slices
+                    (addr (at out ci))
+                    (addr next-pos)
+                    out-any-owned))
+            (free-row-owned-vals out ncols)
+            (return SQLITE_CORRUPT))
+          (set! ppos next-pos)
+          (bitand! rem-mask (bitnot (shl (u64 1) ci))))
+        (block
+          (var [clen : u64] (idx-key-col-len-at kptr klen ppos desc))
+          (when (= clen 0)
+            (free-row-owned-vals out ncols)
+            (return SQLITE_CORRUPT))
+          (add! ppos clen)))))
+  (when (!= rem-mask 0)
+    (free-row-owned-vals out ncols)
+    (return SQLITE_CORRUPT))
+  (return SQLITE_OK))
+
+(define-fn (encode-row-index-key [im : (Ptr IndexMeta)] [row : (Ptr Val)]
+                            [append-rowid : bool] [rowid : i64] [out : (Ptr IdxKeyBuf)]
+                            [out-has-null : (Ptr bool)]) -> Unit
+  (idx-key-reset out)
+  (var [has-null : bool] #f)
+  (for ((var [k : i32] 0) (< k im.ncols) (inc! k))
+    (var [ci : i32] (at im.col-idxs k))
+    (var [v : (Ptr Val)] (addr (at row ci)))
+    (when (= v.type SQLITE_NULL) (set! has-null #t))
+    (idx-key-encode-val out v (at im.colls k) (at im.desc k)))
+  (when append-rowid (idx-key-append-rowid out rowid))
+  (when out-has-null (set! (deref out-has-null) has-null)))
+
+;; The checked plan snapshots column ordinals, collations and sort order.
+(define-fn (indexes-has-non-btree [idxs : (Ptr SqlIndexes)]) -> bool
+  (when (not idxs) (return #f))
+  (var [n : i32] (mvcc_schema_index_count idxs))
+  (for ((var [i : i32] 0) (< i n) (inc! i))
+    (var [im : (Ptr IndexMeta)] (mvcc_schema_index_at idxs i))
+    (when (and im (!= im.index-kind IDX_KIND_BTREE)) (return #t)))
+  (return #f))
+
+(define-fn (bind-row-indexes [idxs : (Ptr SqlIndexes)] [n : i32]
+                            [targets : (Ptr SqlWriteTargets)]) -> (Ptr SqlWriteIndexes)
+  (when (<= n 0) (return null))
+  (var [plan : (Ptr SqlWriteIndexes)] (mvcc_indexes_new (cast u64 n)))
+  (unless (and (mvcc_indexes_bind_schema plan idxs)
+               (or (not targets) (mvcc_indexes_targets plan targets)))
+    (mvcc_indexes_free plan)
+    (return null))
+  (return plan))
+
+(define-fn (write-view-borrow-vals [view : (Ptr SqlWriteView)] [out : (Ptr Val)]) -> Unit
+  (var [w : u64] (if (> view.width 64) 64 view.width))
+  (var [slab : (Ptr u8)] (if view.slab.ptr view.slab.ptr (addr g_empty_byte)))
+  (for ((var [i : u64] 0) (< i w) (inc! i))
+    (var [wc : (Ptr WriteCell)] (addr (at view.cells i)))
+    (var [c : (Ptr BvCell)] (addr wc.value))
+    (var [v : Val] (val-null))
+    (set! v.type c.tag)
+    (set! v.subtype (if (!= wc.subtype 0) wc.subtype c.subtype))
+    (set! v.i c.ival)
+    (set! v.f c.fval)
+    (when (or (= c.tag SQLITE_TEXT) (= c.tag SQLITE_BLOB))
+      (set! v.borrowed #t)
+      (set! v.s (+ slab c.off))
+      (set! v.len c.len))
+    (set! (at out i) v)))
+
+(define-fn (delete-row-from-indexes [tx : (Ptr TxState)] [tm : (Ptr TableMeta)]
+                                    [idxs : (Ptr SqlIndexes)]
+                                    [n : i32] [view : (Ptr SqlWriteView)]) -> i32
+  (when (= n 0) (return 0))
+  (var [plan : (Ptr SqlWriteIndexes)] (bind-row-indexes idxs n null))
+  (unless plan (return -1))
+  (when (and tm tm.without-rowid)
+    (var [meta : (Ptr BvTableMeta)] (bind-write-table tm))
+    (unless (and meta (mvcc_indexes_table plan meta))
+      (mvcc_indexes_free plan)
+      (return -1)))
+  (var [rc : i32] (if (mvcc_indexes_view plan view #t #f) (mvcc_indexes_apply plan tx #t) -1))
+  (mvcc_indexes_free plan)
+  (when (!= rc 0) (return rc))
+  (when (indexes-has-non-btree idxs)
+    (var [vals : (Array Val 64)])
+    (write-view-borrow-vals view vals)
+    (for ((var [i : i32] 0) (< i n) (inc! i))
+      (var [im : (Ptr IndexMeta)] (mvcc_schema_index_at idxs i))
+      (when (or (not im) (= im.index-kind IDX_KIND_BTREE)) (continue))
+      (var [drc : i32]
+        (if (= im.index-kind IDX_KIND_FTS)
+            (fts-delete-row-from-index tx im vals view.id)
+            (vec-delete-row-from-index tx im view.id)))
+      (when (!= drc 0) (return -1))))
+  (return 0))
+
+(define-fn (current-thread-snap-stripe) -> u8
+  (when (not tl_snap_stripe_init)
+    (var [idx : u32] (atomic-fetch-add! (addr g_next_snap_stripe) 1 relaxed))
+    (set! tl_snap_stripe (bitand idx (- ACTIVE_SNAP_STRIPES 1)))
+    (set! tl_snap_stripe_init #t))
+  (return (cast u8 tl_snap_stripe)))
+
+(define-fn (shared-db-snap-inc [sdb : (Ptr SharedDb)] [out-stripe : (Ptr u8)]) -> Unit
+  (var [s : u8] (current-thread-snap-stripe))
+  (when out-stripe (set! (deref out-stripe) s))
+  (atomic-fetch-add! (addr (field (at sdb.active-snap-stripes s) count)) 1 relaxed))
+
+(define-fn (shared-db-snap-dec [sdb : (Ptr SharedDb)] [stripe : u8]) -> Unit
+  (atomic-fetch-sub!
+    (addr (field (at sdb.active-snap-stripes (bitand stripe (- ACTIVE_SNAP_STRIPES 1))) count))
+    1
+    relaxed))
+
+(define-fn (shared-db-active-snapshots [sdb : (Ptr SharedDb)]) -> u64
+  (var [sum : i64] 0)
+  (for ((var [i : i32] 0) (< i ACTIVE_SNAP_STRIPES) (inc! i))
+    (add! sum (atomic-load (addr (field (at sdb.active-snap-stripes i) count)) relaxed)))
+  (return (if (> sum 0) (cast u64 sum) 0)))
+
+(define-fn (page-err-to-rc [perr : i32]) -> i32
+  (when (= perr 1) (return SQLITE_CORRUPT))
+  (when (= perr 3) (return SQLITE_BUSY))
+  (return SQLITE_IOERR_READ))
+
+(define-fn (page-err-to-msg [perr : i32]) -> (Ptr u8)
+  (when (= perr 1) (return "database disk image is malformed"))
+  (when (= perr 3) (return "database is busy (reader table full)"))
+  (return "disk I/O error"))
+
+(define-fn (take-tx-begin-err [out-msg : (Ptr (Ptr u8))]) -> i32
+  (var [perr : i32] (mvcc_io_take_page_err))
+  (when (= perr 0) (set! perr 3))
+  (when out-msg (set! (deref out-msg) (page-err-to-msg perr)))
+  (return (page-err-to-rc perr)))
+
+;; Wait-free Bedrock transaction open/close tracking active_snapshots on cache-line stripes.
+;; Returns NULL if `.shm` reader pinning failed (never returns an unpinned CoW transaction).
+(define-fn (engine-tx-begin [sdb : (Ptr SharedDb)] [read-only : i32] [out-stripe : (Ptr u8)]) -> (Ptr TxState)
+  (var [tx : (Ptr TxState)] (mvcc_tx_begin sdb.engine read-only))
+  (when (or (not tx) (= (mvcc_tx_pin_ok tx) 0))
+    (when tx (mvcc_tx_free tx))
+    (return null))
+  (shared-db-snap-inc sdb out-stripe)
+  (return tx))
+
+(define-fn (engine-tx-free [sdb : (Ptr SharedDb)] [tx : (Ptr TxState)] [stripe : u8]) -> Unit
+  (when (not tx) (return))
+  (mvcc_tx_free tx)
+  (shared-db-snap-dec sdb stripe))
+
+(define-fn (scan-cb-init [b : (Ptr ScanCbBase)]
+                         [fn : (Callback ((Ptr u8) i64 (Ptr u8) u64) Unit)]) -> Unit
+  (set! b.on-row fn)
+  (set! b.stop 0))
+
+(define-callback (scan-collector-on-row [ctx : (Ptr u8)] [key : i64] [val-ptr : (Ptr u8)]
+                            [val-len : u64]) -> Unit
+  (var [sc : (Ptr ScanCollector)] (cast (Ptr ScanCollector) ctx))
+  (mvcc_scan_collector_push (addr sc.inner) key
+    (if (and (> val-len 0) val-ptr) val-ptr (addr g_empty_byte)) val-len))
+
+(define-fn (scan-collector-init [sc : (Ptr ScanCollector)]) -> Unit
+  (memset sc 0 (size-of (deref sc)))
+  (scan-cb-init (addr sc.base) scan-collector-on-row))
+
+(export-c (mvcc_scan_emit_cb [ctx : (Ptr u8)] [key : i64] [val-ptr : (Ptr u8)]
+                            [val-len : u64]) -> Unit
+  (var [base : (Ptr ScanCbBase)] (cast (Ptr ScanCbBase) ctx))
+  (invoke base.on-row ctx key val-ptr (cast u64 val-len)))
+
+;; Same as `mvcc_scan_emit_cb`, but returns non-zero when `on_row` asked the scan to stop.
+(export-c (mvcc_scan_emit_cb_stop [ctx : (Ptr u8)] [key : i64] [val-ptr : (Ptr u8)]
+                            [val-len : u64]) -> i32
+  (var [base : (Ptr ScanCbBase)] (cast (Ptr ScanCbBase) ctx))
+  (invoke base.on-row ctx key val-ptr (cast u64 val-len))
+  (return base.stop))
+
+(define-fn (scan-collector-free [sc : (Ptr ScanCollector)]) -> Unit
+  (mvcc_scan_collector_drop (addr sc.inner)))
+
+(define-fn (canonicalize-db-path [path : (Ptr u8)] [out : (Ptr (Ptr u8))]) -> Unit
+  (set! (deref out) null)
+  (when (or (not path) (not (at path 0)) (= (strcmp path ":memory:") 0)) (return))
+  (var [resolved : (Array u8 PATH_MAX)])
+  (when (os_realpath path resolved)
+    (mvcc_cstring_copy resolved (strlen resolved) out)
+    (return))
+  ;; File may not exist yet: canonicalize parent directory + basename
+  (var [plen : u64] (strlen path))
+  (var [copy1 : (Ptr u8)] null)
+  (var [copy2 : (Ptr u8)] null)
+  (mvcc_cstring_copy path plen (addr copy1))
+  (mvcc_cstring_copy path plen (addr copy2))
+  (var [dir : (Ptr u8)] (os_dirname copy1))
+  (var [base : (Ptr u8)] (os_basename copy2))
+  (if (os_realpath dir resolved)
+    (mvcc_cstring_join2 resolved (strlen resolved) base (strlen base) (u8 47) out)
+    (mvcc_cstring_copy path plen out))
+  (mvcc_cstring_drop (addr copy1))
+  (mvcc_cstring_drop (addr copy2)))
+
+(define-fn (is-object-uri [path : (Ptr u8)]) -> bool
+  (when (or (not path) (not (at path 0))) (return #f))
+  (return (or (= (strncmp path "s3://" 5) 0)
+              (= (strncmp path "mem://" 6) 0))))
+
+(define-callback (db-obj-blocking-wait-hook [req-id : u64] [ctx : (Ptr u8)]) -> i64
+  ctx
+  (return (sqlite_obj_wait_blocking req-id)))
+
+(define-callback (db-fiber-tls-save [slots4 : (Ptr u64)]) -> Unit
+  (set! (at slots4 0) (cast u64 g_active_coll_db))
+  (set! (at slots4 1) (cast u64 g_bv_plan_arena))
+  (set! (at slots4 2) (cast u64 (cast i64 (sqlite_io_peek_page_err))))
+  (set! (at slots4 3) (u64 0)))
+
+(define-callback (db-fiber-tls-restore [slots4 : (Ptr u64)]) -> Unit
+  (set! g_active_coll_db (cast (Ptr sqlite3) (at slots4 0)))
+  (set! g_bv_plan_arena (cast (Ptr BvArena) (at slots4 1)))
+  (sqlite_io_restore_page_err (cast i32 (cast i64 (at slots4 2)))))
+
+(define-fn (ensure-object-runtime-hooks) -> Unit
+  (when (= (atomic-load (addr g_obj_hooks_init) acquire) 0)
+    (bedrock_set_wait_hook db-obj-blocking-wait-hook null)
+    (bedrock_fiber_set_tls_hooks db-fiber-tls-save db-fiber-tls-restore)
+    (atomic-store! (addr g_obj_hooks_init) 1 release)))
+
+(define-fn (default-cow-cache-sets) -> u64
+  (var [cache-sets : u64] (u64 1024))
+  (var [env-cs : (Ptr u8)] (getenv "MVCC_CACHE_SETS"))
+  (when (and env-cs (at env-cs 0))
+    (var [parsed : i64] (strtoll env-cs null 10))
+    (when (and (>= parsed 4) (<= parsed 65536)) (set! cache-sets (cast u64 parsed))))
+  (return cache-sets))
+
+(define-fn (shared-db-acquire-ex [filename : (Ptr u8)] [flags : i32] [shared-mem : bool]
+                            [out : (Ptr (Ptr SharedDb))]) -> i32
+  (var [is-obj : bool] (is-object-uri filename))
+  (var [is-mem : i32]
+    (if is-obj
+      0
+      (or (not filename)
+          (not (at filename 0))
+          (= (strcmp filename ":memory:") 0)
+          (bitand flags SQLITE_OPEN_MEMORY))))
+  (var [want-ro : bool] (!= (bitand flags SQLITE_OPEN_READONLY) 0))
+  (var [canon : (Ptr u8)] null)
+  (if is-obj
+    (mvcc_cstring_copy filename (strlen filename) (addr canon))
+    (when (not is-mem)
+      (canonicalize-db-path filename (addr canon))))
+  (var [reg-key : (Ptr u8)] null)
+  (if is-obj
+    (when (= (bitand flags SQLITE_OPEN_PRIVATECACHE) 0)
+      (set! reg-key canon))
+    (if canon
+      (set! reg-key canon)
+      (when (and is-mem shared-mem filename (at filename 0))
+        (mvcc_cstring_join2 "\u0001mem:" (u64 5) filename (strlen filename) (u8 0) (addr reg-key)))))
+  (when is-obj (ensure-object-runtime-hooks))
+  (pthread_mutex_lock (addr (deref (os_registry_mutex))))
+  (when reg-key
+    (var [ro-match : (Ptr SharedDb)] null)
+    (for ((var [cur : (Ptr SharedDb)] g_registry_head) cur (set! cur cur.next))
+      (when (and cur.registry-key (= (strcmp cur.registry-key reg-key) 0))
+        (if (not cur.is-readonly)
+          (block
+            (inc! cur.refcount)
+            (pthread_mutex_unlock (addr (deref (os_registry_mutex))))
+            (when (!= reg-key canon) (mvcc_cstring_drop (addr reg-key)))
+            (mvcc_cstring_drop (addr canon))
+            (set! (deref out) cur)
+            (return SQLITE_OK))
+          (when (and want-ro (not ro-match))
+            (set! ro-match cur)))))
+    (when ro-match
+      (inc! ro-match.refcount)
+      (pthread_mutex_unlock (addr (deref (os_registry_mutex))))
+      (when (!= reg-key canon) (mvcc_cstring_drop (addr reg-key)))
+      (mvcc_cstring_drop (addr canon))
+      (set! (deref out) ro-match)
+      (return SQLITE_OK)))
+  (var [sdb : (Ptr SharedDb)] (cast (Ptr SharedDb) (xcalloc-aligned 64 (sizeof SharedDb))))
+  (set! sdb.canon-path canon)
+  (set! sdb.registry-key reg-key)
+  (set! sdb.refcount 1)
+  (pthread_mutex_init (addr sdb.ddl-mu) null)
+  (pthread_mutex_init (addr sdb.commit-q-mu) null)
+  (pthread_mutex_init (addr sdb.commit-exec-mu) null)
+  (pthread_mutex_init (addr sdb.obj-flush-mu) null)
+  (pthread_mutex_init (addr sdb.obj-policy-mu) null)
+  (atomic-init! (addr sdb.publish-seq) 0)
+  (for ((var [i : i32] 0) (< i ACTIVE_SNAP_STRIPES) (inc! i))
+    (atomic-init! (addr (field (at sdb.active-snap-stripes i) count)) 0))
+  (set! sdb.current-cat (catalog-snap-new-empty))
+  (atomic-init! (addr sdb.catalog-gen) 1)
+  (atomic-init! (addr sdb.publishing-ddl) #f)
+  (atomic-init! (addr sdb.last-schema-epoch) 0)
+  (atomic-init! (addr sdb.last-commit-seq) 0)
+  (atomic-init! (addr sdb.cow-checkpoints) 0)
+  (atomic-init! (addr sdb.cow-ckpt-written-base) 0)
+  (atomic-init! (addr sdb.obj-linger-ms) (u64 0))
+  (atomic-init! (addr sdb.obj-flush-ms) (u64 0))
+  (atomic-init! (addr sdb.obj-flush-max-commits) (u64 0))
+  (atomic-init! (addr sdb.obj-dirty-commits) (u64 0))
+  (set! sdb.obj-flusher null)
+  (atomic-init! (addr sdb.obj-sync-ms) (u64 0))
+  (atomic-init! (addr sdb.obj-max-stale-ms) DB_SYNC_STALE_DISABLED)
+  (atomic-init! (addr sdb.obj-last-sync-ms) (if is-obj (sqlite_obj_mono_ms) (u64 0)))
+  (set! sdb.obj-syncer null)
+  (set! sdb.obj-commit-cb null)
+  (set! sdb.obj-commit-cb-arg null)
+  (set! sdb.obj-sync-cb null)
+  (set! sdb.obj-sync-cb-arg null)
+  (if is-mem
+    (block
+      (set! sdb.is-cow #f)
+      (set! sdb.is-object #f)
+      (set! sdb.is-readonly #f)
+      (set! sdb.engine (mvcc_engine_new)))
+    (block
+      (var [cache-sets : u64] (default-cow-cache-sets))
+      (var [perr : i32] 0)
+      (if is-obj
+        (set! sdb.engine
+          (mvcc_engine_open_object_uri (cast (Ptr u8) canon) (cast u64 (strlen canon)) cache-sets
+            (addr perr)))
+        (set! sdb.engine
+          (mvcc_engine_open_cow_ex (cast (Ptr u8) canon) (cast u64 (strlen canon)) cache-sets
+            (if want-ro 1 0)
+            (addr perr))))
+      (when (!= perr 0)
+        (mvcc_engine_free sdb.engine)
+        (bedrock_epoch_reclaim)
+        (bedrock_epoch_reclaim)
+        (catalog-snap-release sdb.current-cat)
+        (pthread_mutex_destroy (addr sdb.obj-policy-mu))
+        (pthread_mutex_destroy (addr sdb.obj-flush-mu))
+        (pthread_mutex_destroy (addr sdb.commit-exec-mu))
+        (pthread_mutex_destroy (addr sdb.commit-q-mu))
+        (pthread_mutex_destroy (addr sdb.ddl-mu))
+        (when (and sdb.registry-key (!= sdb.registry-key sdb.canon-path))
+          (mvcc_cstring_drop (addr sdb.registry-key)))
+        (mvcc_cstring_drop (addr sdb.canon-path))
+        (free sdb)
+        (pthread_mutex_unlock (addr (deref (os_registry_mutex))))
+        (return (if (= perr -2) SQLITE_CORRUPT (if (= perr -3) SQLITE_NOTADB SQLITE_CANTOPEN))))
+      (set! sdb.is-cow #t)
+      (set! sdb.is-object is-obj)
+      (set! sdb.is-readonly (or (!= (mvcc_engine_is_cow_readonly sdb.engine) 0)
+                                (and (not is-obj) want-ro)))
+      (rebuild-catalog-from-cow-engine-locked sdb)
+      (mvcc_engine_reset_stats sdb.engine)
+      (when is-obj
+        (var [uri-linger : u32] 0)
+        (var [uri-flush : u32] 0)
+        (var [uri-max : u32] 0)
+        (sqlite_obj_parse_uri_policy (cast (Ptr u8) canon) (cast u64 (strlen canon))
+          (addr uri-linger) (addr uri-flush) (addr uri-max))
+        (when (or (> uri-linger 0) (> uri-flush 0) (> uri-max 0))
+          (shared-db-set-commit-policy sdb uri-linger uri-flush uri-max))
+        (var [uri-sync : u32] 0)
+        (var [uri-stale : u32] (cast u32 DB_SYNC_STALE_DISABLED))
+        (sqlite_obj_parse_uri_sync_policy (cast (Ptr u8) canon) (cast u64 (strlen canon))
+          (addr uri-sync) (addr uri-stale))
+        (when (or (> uri-sync (u32 0)) (!= (cast u64 uri-stale) DB_SYNC_STALE_DISABLED))
+          (shared-db-set-sync-policy sdb uri-sync uri-stale)))))
+  (when reg-key
+    (set! sdb.next g_registry_head)
+    (set! g_registry_head sdb))
+  (pthread_mutex_unlock (addr (deref (os_registry_mutex))))
+  (set! (deref out) sdb)
+  (return SQLITE_OK))
+
+;; Open an independent SharedDb backed by a custom async `db_object_store_ops` vtable
+;; with optional branch/snapshot target (`ref-kind` = 0 branch / 1 snapshot).
+(define-fn (shared-db-open-object-custom-ex [prefix : (Ptr u8)]
+                                            [ops : (Ptr u8)]
+                                            [ops-ctx : (Ptr u8)]
+                                            [take-ownership : i32]
+                                            [cache-dir : (Ptr u8)]
+                                            [cache-mb : u64]
+                                            [chunk-pages : u64]
+                                            [ref-kind : i32]
+                                            [ref-name : (Ptr u8)]
+                                            [out : (Ptr (Ptr SharedDb))]) -> i32
+  (ensure-object-runtime-hooks)
+  (var [plen : u64] (if prefix (strlen prefix) (u64 0)))
+  (var [cdlen : u64] (if cache-dir (strlen cache-dir) (u64 0)))
+  (var [obj-h : i64]
+    (sqlite_obj_open_custom prefix plen ops ops-ctx take-ownership cache-dir cdlen cache-mb chunk-pages))
+  (when (<= obj-h 0) (return SQLITE_CANTOPEN))
+  (when (or (!= ref-kind 0) (and ref-name (!= (at ref-name 0) 0)))
+    (var [rlen : u64] (if ref-name (strlen ref-name) (u64 0)))
+    (when (!= (sqlite_obj_set_ref_info obj-h ref-kind (if ref-name ref-name "") rlen) 0)
+      (sqlite_obj_close obj-h)
+      (return SQLITE_CANTOPEN)))
+  (var [cache-sets : u64] (default-cow-cache-sets))
+  (var [perr : i32] 0)
+  (var [eng : (Ptr DbEngine)] (mvcc_engine_open_object_handle obj-h cache-sets (addr perr)))
+  (when (!= perr 0)
+    (mvcc_engine_free eng)
+    (bedrock_epoch_reclaim)
+    (bedrock_epoch_reclaim)
+    (return (if (= perr -2) SQLITE_CORRUPT SQLITE_CANTOPEN)))
+  (var [sdb : (Ptr SharedDb)] (cast (Ptr SharedDb) (xcalloc-aligned 64 (sizeof SharedDb))))
+  (var [cp : (Ptr u8)] (if prefix prefix "object://"))
+  (mvcc_cstring_copy cp (strlen cp) (addr sdb.canon-path))
+  (set! sdb.registry-key null)
+  (set! sdb.refcount 1)
+  (pthread_mutex_init (addr sdb.ddl-mu) null)
+  (pthread_mutex_init (addr sdb.commit-q-mu) null)
+  (pthread_mutex_init (addr sdb.commit-exec-mu) null)
+  (pthread_mutex_init (addr sdb.obj-flush-mu) null)
+  (pthread_mutex_init (addr sdb.obj-policy-mu) null)
+  (atomic-init! (addr sdb.publish-seq) 0)
+  (for ((var [i : i32] 0) (< i ACTIVE_SNAP_STRIPES) (inc! i))
+    (atomic-init! (addr (field (at sdb.active-snap-stripes i) count)) 0))
+  (set! sdb.current-cat (catalog-snap-new-empty))
+  (atomic-init! (addr sdb.catalog-gen) 1)
+  (atomic-init! (addr sdb.publishing-ddl) #f)
+  (atomic-init! (addr sdb.last-schema-epoch) 0)
+  (atomic-init! (addr sdb.last-commit-seq) 0)
+  (atomic-init! (addr sdb.cow-checkpoints) 0)
+  (atomic-init! (addr sdb.cow-ckpt-written-base) 0)
+  (atomic-init! (addr sdb.obj-linger-ms) (u64 0))
+  (atomic-init! (addr sdb.obj-flush-ms) (u64 0))
+  (atomic-init! (addr sdb.obj-flush-max-commits) (u64 0))
+  (atomic-init! (addr sdb.obj-dirty-commits) (u64 0))
+  (set! sdb.obj-flusher null)
+  (atomic-init! (addr sdb.obj-sync-ms) (u64 0))
+  (atomic-init! (addr sdb.obj-max-stale-ms) DB_SYNC_STALE_DISABLED)
+  (atomic-init! (addr sdb.obj-last-sync-ms) (sqlite_obj_mono_ms))
+  (set! sdb.obj-syncer null)
+  (set! sdb.obj-commit-cb null)
+  (set! sdb.obj-commit-cb-arg null)
+  (set! sdb.obj-sync-cb null)
+  (set! sdb.obj-sync-cb-arg null)
+  (set! sdb.is-cow #t)
+  (set! sdb.is-object #t)
+  (set! sdb.is-readonly (!= (mvcc_engine_is_cow_readonly eng) 0))
+  (set! sdb.engine eng)
+  (rebuild-catalog-from-cow-engine-locked sdb)
+  (mvcc_engine_reset_stats sdb.engine)
+  (set! (deref out) sdb)
+  (return SQLITE_OK))
+
+(define-fn (shared-db-open-object-custom [prefix : (Ptr u8)]
+                                         [ops : (Ptr u8)]
+                                         [ops-ctx : (Ptr u8)]
+                                         [take-ownership : i32]
+                                         [cache-dir : (Ptr u8)]
+                                         [cache-mb : u64]
+                                         [chunk-pages : u64]
+                                         [out : (Ptr (Ptr SharedDb))]) -> i32
+  (return (shared-db-open-object-custom-ex prefix ops ops-ctx take-ownership cache-dir cache-mb chunk-pages 0 null out)))
+
+(define-fn (shared-db-acquire [filename : (Ptr u8)] [flags : i32]
+                            [out : (Ptr (Ptr SharedDb))]) -> i32
+  (return (shared-db-acquire-ex filename flags #f out)))
+
+(define-fn (shared-db-retain [sdb : (Ptr SharedDb)]) -> Unit
+  (when (not sdb) (return))
+  (pthread_mutex_lock (addr (deref (os_registry_mutex))))
+  (inc! sdb.refcount)
+  (pthread_mutex_unlock (addr (deref (os_registry_mutex)))))
+
+(define-fn (shared-db-release [sdb : (Ptr SharedDb)]) -> Unit
+  (when (not sdb) (return))
+  (pthread_mutex_lock (addr (deref (os_registry_mutex))))
+  (dec! sdb.refcount)
+  (when (> sdb.refcount 0)
+    (pthread_mutex_unlock (addr (deref (os_registry_mutex))))
+    (return))
+  (when sdb.registry-key
+    (var [pp : (Ptr (Ptr SharedDb))] (addr g_registry_head))
+    (while (deref pp)
+      (when (= (deref pp) sdb)
+        (set! (deref pp) sdb.next)
+        (break))
+      (set! pp (addr (field (deref pp) next)))))
+  (pthread_mutex_unlock (addr (deref (os_registry_mutex))))
+  ;; Clean close for object-storage engines: stop background syncer & flusher and flush 100% of
+  ;; remaining dirty RAM commits to S3 before freeing `sdb.engine`!
+  (when sdb.is-object
+    (pthread_mutex_lock (addr sdb.obj-policy-mu))
+    (var [sy : (Ptr u8)] sdb.obj-syncer)
+    (set! sdb.obj-syncer null)
+    (var [fl : (Ptr u8)] sdb.obj-flusher)
+    (set! sdb.obj-flusher null)
+    (pthread_mutex_unlock (addr sdb.obj-policy-mu))
+    (when sy (sqlite_obj_flusher_stop sy))
+    (when fl (sqlite_obj_flusher_stop fl))
+    (shared-db-flush-object sdb #t))
+  (catalog-snap-release sdb.current-cat)
+  (when sdb.engine (mvcc_engine_free sdb.engine))
+  (bedrock_epoch_reclaim)
+  (bedrock_epoch_reclaim)
+  (pthread_mutex_destroy (addr sdb.obj-policy-mu))
+  (pthread_mutex_destroy (addr sdb.obj-flush-mu))
+  (pthread_mutex_destroy (addr sdb.commit-exec-mu))
+  (pthread_mutex_destroy (addr sdb.commit-q-mu))
+  (pthread_mutex_destroy (addr sdb.ddl-mu))
+  (when (and sdb.registry-key (!= sdb.registry-key sdb.canon-path))
+    (mvcc_cstring_drop (addr sdb.registry-key)))
+  (mvcc_cstring_drop (addr sdb.canon-path))
+  (free sdb))
+
+;; Invoke registered `on_commit` (`is-remote == #f`) or `on_remote_sync` (`is-remote == #t`)
+;; notification callback outside all internal locks. Zero-overhead no-op if unregistered.
+(define-fn (shared-db-fire-head-notify [sdb : (Ptr SharedDb)] [is-remote : bool]) -> Unit
+  (when (or (not sdb) (not sdb.is-object) (not sdb.engine)) (return))
+  (pthread_mutex_lock (addr sdb.obj-policy-mu))
+  (var [cb : (Callback ((Ptr u8) u64 (Ptr u8) u64 (Ptr u8) u64) Unit)]
+    (if is-remote sdb.obj-sync-cb sdb.obj-commit-cb))
+  (var [arg : (Ptr u8)] (if is-remote sdb.obj-sync-cb-arg sdb.obj-commit-cb-arg))
+  (pthread_mutex_unlock (addr sdb.obj-policy-mu))
+  (when (not cb) (return))
+  (var [txid : u64] 0)
+  (var [etag : (Array u8 257)])
+  (var [elen : u64] 0)
+  (var [head : (Array u8 4096)])
+  (var [hlen : u64] 0)
+  (when (= (mvcc_engine_head_snapshot sdb.engine (addr txid) etag (u64 256) (addr elen)
+             head (u64 4096) (addr hlen))
+           0)
+    (return))
+  (var [copy-elen : u64] (if (< elen (u64 256)) elen (u64 256)))
+  (set! (at etag copy-elen) 0)
+  (invoke cb arg txid etag copy-elen head hlen))
+
+(define-fn (shared-db-note-local-publish [sdb : (Ptr SharedDb)]) -> Unit
+  (when (or (not sdb) (not sdb.is-object)) (return))
+  (atomic-store! (addr sdb.obj-last-sync-ms) (sqlite_obj_mono_ms) release)
+  (shared-db-fire-head-notify sdb #f))
+
+;; Finalize a successful remote sync/ingest: update staleness clock, advance `publish_seq`,
+;; rebuild SQL catalog on schema change, and invoke `on_remote_sync` if root advanced.
+(define-fn (shared-db-finish-remote-sync [sdb : (Ptr SharedDb)] [changed : i32]) -> Unit
+  (when (or (not sdb) (not sdb.engine)) (return))
+  (when sdb.is-object
+    (atomic-store! (addr sdb.obj-last-sync-ms) (sqlite_obj_mono_ms) release))
+  (var [cur-se : u64] (mvcc_engine_schema_epoch sdb.engine))
+  (var [last-se : u64] (atomic-load (addr sdb.last-schema-epoch) acquire))
+  (var [cur-cseq : u64] (mvcc_engine_commit_seq sdb.engine))
+  (var [last-cseq : u64] (atomic-load (addr sdb.last-commit-seq) acquire))
+  (when (or (!= changed 0) (!= cur-cseq last-cseq) (!= cur-se last-se))
+    (when (!= cur-cseq last-cseq)
+      (atomic-store! (addr sdb.last-commit-seq) cur-cseq release))
+    (atomic-fetch-add! (addr sdb.publish-seq) (u64 2) seq-cst)
+    (when (!= cur-se last-se)
+      (pthread_mutex_lock (addr sdb.ddl-mu))
+      (var [cur-se2 : u64] (mvcc_engine_schema_epoch sdb.engine))
+      (var [last-se2 : u64] (atomic-load (addr sdb.last-schema-epoch) acquire))
+      (when (!= cur-se2 last-se2) (rebuild-catalog-from-cow-engine-locked sdb))
+      (pthread_mutex_unlock (addr sdb.ddl-mu))))
+  (when (and sdb.is-object (!= changed 0))
+    (shared-db-fire-head-notify sdb #t)))
+
+;; Fiber-safe remote sync: issues conditional `GET meta/head` (`If-None-Match` -> 304) without
+;; holding OS locks across I/O. Safe to invoke from host threads, bg syncer, and async fibers.
+(define-fn (shared-db-sync-object-remote [sdb : (Ptr SharedDb)] [out-updated : (Ptr i32)]) -> i32
+  (when out-updated (set! (deref out-updated) 0))
+  (when (or (not sdb) (not sdb.engine)) (return SQLITE_MISUSE))
+  (when (not sdb.is-object)
+    (var [changed : i32] (mvcc_engine_sync_cow sdb.engine))
+    (shared-db-finish-remote-sync sdb changed)
+    (when out-updated (set! (deref out-updated) (if (!= changed 0) 1 0)))
+    (return SQLITE_OK))
+  (var [rc : i32] (mvcc_engine_sync_remote_ex sdb.engine))
+  (when (= rc -2) (return SQLITE_CORRUPT))
+  (when (< rc 0) (return SQLITE_IOERR_READ))
+  (shared-db-finish-remote-sync sdb rc)
+  (when out-updated (set! (deref out-updated) (if (!= rc 0) 1 0)))
+  (return SQLITE_OK))
+
+;; Lazy staleness check invoked once at top-level statement / BEGIN entry for object-backed DBs.
+;; Fast path when disabled (`DB_SYNC_STALE_DISABLED`) is a single atomic load (~1 ns).
+(define-fn (shared-db-sync-object-if-stale [sdb : (Ptr SharedDb)]) -> i32
+  (when (or (not sdb) (not sdb.is-object) (not sdb.engine)) (return SQLITE_OK))
+  (var [max-stale : u64] (atomic-load (addr sdb.obj-max-stale-ms) acquire))
+  (when (= max-stale DB_SYNC_STALE_DISABLED) (return SQLITE_OK))
+  (when (> max-stale (u64 0))
+    (var [now : u64] (sqlite_obj_mono_ms))
+    (var [last : u64] (atomic-load (addr sdb.obj-last-sync-ms) acquire))
+    (when (and (>= now last) (< (- now last) max-stale)) (return SQLITE_OK)))
+  (return (shared-db-sync-object-remote sdb null)))
+
+(define-callback (shared-db-bg-sync-cb [ctx : (Ptr u8)]) -> Unit
+  (var [sdb : (Ptr SharedDb)] (cast (Ptr SharedDb) ctx))
+  (when (and sdb sdb.is-object sdb.engine)
+    (shared-db-sync-object-remote sdb null)))
+
+(define-fn (shared-db-set-sync-policy [sdb : (Ptr SharedDb)]
+                                      [sync-ms : u32]
+                                      [max-stale-ms : u32]) -> i32
+  (when (not sdb) (return SQLITE_MISUSE))
+  (when (not sdb.is-object) (return SQLITE_OK))
+  (var [cl-sync : u32] (if (> sync-ms (u32 3600000)) (u32 3600000) sync-ms))
+  (var [cl-stale : u64]
+    (if (= (cast u64 max-stale-ms) DB_SYNC_STALE_DISABLED)
+        DB_SYNC_STALE_DISABLED
+        (if (> max-stale-ms (u32 3600000)) (u64 3600000) (cast u64 max-stale-ms))))
+  (pthread_mutex_lock (addr sdb.obj-policy-mu))
+  (atomic-store! (addr sdb.obj-max-stale-ms) cl-stale release)
+  (atomic-store! (addr sdb.obj-sync-ms) (cast u64 cl-sync) release)
+  (if (> cl-sync (u32 0))
+    (block
+      (if (= sdb.obj-syncer null)
+        (set! sdb.obj-syncer
+          (sqlite_obj_flusher_start shared-db-bg-sync-cb (cast (Ptr u8) sdb) cl-sync))
+        (sqlite_obj_flusher_set_interval sdb.obj-syncer cl-sync))
+      (pthread_mutex_unlock (addr sdb.obj-policy-mu))
+      (return SQLITE_OK))
+    (block
+      (var [sy : (Ptr u8)] sdb.obj-syncer)
+      (set! sdb.obj-syncer null)
+      (pthread_mutex_unlock (addr sdb.obj-policy-mu))
+      (when sy (sqlite_obj_flusher_stop sy))
+      (return SQLITE_OK))))
+
+(define-fn (shared-db-notify-etag [sdb : (Ptr SharedDb)] [etag : (Ptr u8)] [etag-len : u64]
+                                  [out-updated : (Ptr i32)]) -> i32
+  (when out-updated (set! (deref out-updated) 0))
+  (when (or (not sdb) (not sdb.engine)) (return SQLITE_MISUSE))
+  (when (not sdb.is-object) (return SQLITE_OK))
+  (when (and etag (> etag-len (u64 0))
+             (!= (mvcc_engine_etag_matches sdb.engine etag etag-len) 0))
+    (atomic-store! (addr sdb.obj-last-sync-ms) (sqlite_obj_mono_ms) release)
+    (return SQLITE_OK))
+  (return (shared-db-sync-object-remote sdb out-updated)))
+
+(define-fn (shared-db-apply-remote-head [sdb : (Ptr SharedDb)]
+                                        [head : (Ptr u8)] [head-len : u64]
+                                        [etag : (Ptr u8)] [etag-len : u64]
+                                        [out-updated : (Ptr i32)]) -> i32
+  (when out-updated (set! (deref out-updated) 0))
+  (when (or (not sdb) (not sdb.engine)) (return SQLITE_MISUSE))
+  (when (not sdb.is-object) (return SQLITE_OK))
+  (when (or (not head) (!= head-len (u64 4096))) (return SQLITE_CORRUPT))
+  (var [rc : i32]
+    (mvcc_engine_apply_remote_head sdb.engine head head-len
+      (if etag etag (addr g_empty_byte))
+      (if etag etag-len (u64 0))))
+  (when (= rc -2) (return SQLITE_CORRUPT))
+  (when (< rc 0) (return SQLITE_IOERR_READ))
+  (shared-db-finish-remote-sync sdb rc)
+  (when out-updated (set! (deref out-updated) (if (!= rc 0) 1 0)))
+  (return SQLITE_OK))
+
+;; Fiber-aware object flush serialization lock (never holds an OS mutex across async S3 I/O).
+(define-fn (shared-db-obj-flush-lock [sdb : (Ptr SharedDb)]) -> Unit
+  (when (or (not sdb) (not sdb.is-object)) (return))
+  (pthread_mutex_lock (addr sdb.commit-q-mu))
+  (while sdb.obj-flush-active
+    (var [w : ObjLaneWaiter])
+    (set! w.wait-tok (sqlite_obj_barrier_create))
+    (if (!= w.wait-tok (u64 0))
+      (block
+        (set! w.next sdb.obj-flush-waiters)
+        (set! sdb.obj-flush-waiters (addr w))
+        (pthread_mutex_unlock (addr sdb.commit-q-mu))
+        (bedrock_fiber_park w.wait-tok)
+        (sqlite_obj_barrier_release w.wait-tok))
+      (block
+        (pthread_mutex_unlock (addr sdb.commit-q-mu))
+        (var [ts : OsTimespec])
+        (set! ts.tv-sec 0)
+        (set! ts.tv-nsec (i64 200000))
+        (os_nanosleep (addr ts) null)))
+    (pthread_mutex_lock (addr sdb.commit-q-mu)))
+  (set! sdb.obj-flush-active #t)
+  (pthread_mutex_unlock (addr sdb.commit-q-mu)))
+
+(define-fn (shared-db-obj-flush-unlock [sdb : (Ptr SharedDb)]) -> Unit
+  (when (or (not sdb) (not sdb.is-object)) (return))
+  (pthread_mutex_lock (addr sdb.commit-q-mu))
+  (set! sdb.obj-flush-active #f)
+  (var [w : (Ptr ObjLaneWaiter)] sdb.obj-flush-waiters)
+  (set! sdb.obj-flush-waiters null)
+  (pthread_mutex_unlock (addr sdb.commit-q-mu))
+  (while (!= w null)
+    (var [nxt : (Ptr ObjLaneWaiter)] w.next)
+    (var [tok : u64] w.wait-tok)
+    (set! w.next null)
+    (sqlite_obj_barrier_complete tok (i64 0))
+    (set! w nxt)))
+
+;; Flush dirty in-RAM commits (from Tier 3 deferred flush mode) to S3 / object storage.
+;; Serialized by `shared-db-obj-flush-lock`; never holds an OS mutex across S3 I/O, and only
+;; swaps `eng.root-ptr` to the dehydrated root if no newer RAM commits arrived mid-PUT.
+;; Pass `holds-lane = #t` when the caller already owns the exclusive object commit lane.
+(define-fn (shared-db-flush-object-ex [sdb : (Ptr SharedDb)] [drain-all : bool]
+                                      [holds-lane : bool]) -> i32
+  (when (or (not sdb) (not sdb.engine) (not sdb.is-object)) (return SQLITE_OK))
+  (shared-db-obj-flush-lock sdb)
+  (var [rc : i32] SQLITE_OK)
+  (var [any-flushed : bool] #f)
+  (var [pass : i32] 0)
+  (while (< pass 64)
+    (inc! pass)
+    (var [dirty-before : u64] (atomic-load (addr sdb.obj-dirty-commits) acquire))
+    (var [cseq : u64] (mvcc_engine_commit_seq sdb.engine))
+    (var [ftx : u64] (mvcc_engine_cow_flushed_txid sdb.engine))
+    (when (<= cseq ftx)
+      (when (> dirty-before (u64 0))
+        (atomic-fetch-sub! (addr sdb.obj-dirty-commits) dirty-before acq-rel))
+      (break))
+    (var [st : i32] 0)
+    (var [snap-ver : u64] 0)
+    (var [staged : (Ptr ObjFlushStaged)]
+      (mvcc_engine_flush_object_stage sdb.engine (addr st) (addr snap-ver)))
+    (if (= st 1)
+      (block
+        (set! any-flushed #t)
+        (pthread_mutex_lock (addr sdb.commit-q-mu))
+        (if (and (or holds-lane (not sdb.commit-leader-active))
+                 (= (mvcc_engine_commit_seq sdb.engine) snap-ver))
+          (mvcc_engine_flush_object_install sdb.engine staged)
+          (mvcc_engine_flush_object_drop staged))
+        (pthread_mutex_unlock (addr sdb.commit-q-mu))
+        (when (> dirty-before (u64 0))
+          (atomic-fetch-sub! (addr sdb.obj-dirty-commits) dirty-before acq-rel))
+        (when (not drain-all) (break)))
+      (block
+        (mvcc_engine_flush_object_drop staged)
+        (if (= st 0)
+          (block
+            (when (> dirty-before (u64 0))
+              (atomic-fetch-sub! (addr sdb.obj-dirty-commits) dirty-before acq-rel))
+            (break))
+          (if (= st -2)
+            (block
+              ;; Check if a local durable commit leader won the meta/head CAS and is advancing
+              ;; `flushed_txid` (e.g. during a live Tier-3 -> Tier-1/2 policy transition).
+              ;; If another caller holding the lane is waiting for `obj-flush-lock`, stop waiting
+              ;; immediately so we release the flush lock without delaying it.
+              (var [ftx2 : u64] (mvcc_engine_cow_flushed_txid sdb.engine))
+              (var [waits : i32] 0)
+              (while (and (not holds-lane) (= ftx2 ftx) (< waits 2500))
+                (pthread_mutex_lock (addr sdb.commit-q-mu))
+                (var [leader-busy : bool]
+                  (and sdb.commit-leader-active (= sdb.obj-flush-waiters null)))
+                (pthread_mutex_unlock (addr sdb.commit-q-mu))
+                (when (not leader-busy) (break))
+                (if (!= (bedrock_fiber_in_fiber) 0)
+                  (block
+                    (var [ttok : u64] (sqlite_obj_timer_create (u64 1)))
+                    (when (!= ttok (u64 0))
+                      (bedrock_fiber_park ttok)
+                      (sqlite_obj_barrier_release ttok)))
+                  (block
+                    (var [ts : OsTimespec])
+                    (set! ts.tv-sec 0)
+                    (set! ts.tv-nsec (i64 200000))
+                    (os_nanosleep (addr ts) null)))
+                (set! ftx2 (mvcc_engine_cow_flushed_txid sdb.engine))
+                (inc! waits))
+              (if (> ftx2 ftx)
+                (continue)
+                (block
+                  (set! rc SQLITE_BUSY_SNAPSHOT)
+                  (break))))
+            (block
+              (set! rc SQLITE_IOERR_WRITE)
+              (break)))))))
+  (shared-db-obj-flush-unlock sdb)
+  (when any-flushed (shared-db-note-local-publish sdb))
+  (return rc))
+
+(define-fn (shared-db-flush-object [sdb : (Ptr SharedDb)] [drain-all : bool]) -> i32
+  (return (shared-db-flush-object-ex sdb drain-all #f)))
+
+(define-callback (shared-db-bg-flush-cb [ctx : (Ptr u8)]) -> Unit
+  (var [sdb : (Ptr SharedDb)] (cast (Ptr SharedDb) ctx))
+  (when (and sdb sdb.is-object)
+    (shared-db-flush-object sdb #f)))
+
+(define-fn (shared-db-wake-flusher [sdb : (Ptr SharedDb)]) -> Unit
+  (when (or (not sdb) (not sdb.is-object)) (return))
+  (pthread_mutex_lock (addr sdb.obj-policy-mu))
+  (when sdb.obj-flusher
+    (sqlite_obj_flusher_wake sdb.obj-flusher))
+  (pthread_mutex_unlock (addr sdb.obj-policy-mu)))
+
+(define-fn (shared-db-set-commit-policy [sdb : (Ptr SharedDb)]
+                                        [linger-ms : u32]
+                                        [flush-ms : u32]
+                                        [flush-max-commits : u32]) -> i32
+  (when (not sdb) (return SQLITE_MISUSE))
+  (when (not sdb.is-object) (return SQLITE_OK))
+  (var [cl-linger : u32] (if (> linger-ms (u32 60000)) (u32 60000) linger-ms))
+  (var [cl-flush : u32] (if (> flush-ms (u32 3600000)) (u32 3600000) flush-ms))
+  (var [cl-max : u32] (if (> flush-max-commits (u32 1000000)) (u32 1000000) flush-max-commits))
+  (when (and (> cl-flush (u32 0)) (= cl-max (u32 0)))
+    (set! cl-max (u32 256)))
+  (pthread_mutex_lock (addr sdb.obj-policy-mu))
+  (atomic-store! (addr sdb.obj-linger-ms) (cast u64 cl-linger) release)
+  (atomic-store! (addr sdb.obj-flush-max-commits) (cast u64 cl-max) release)
+  (if (> cl-flush (u32 0))
+    (block
+      (atomic-store! (addr sdb.obj-flush-ms) (cast u64 cl-flush) release)
+      (if (= sdb.obj-flusher null)
+        (set! sdb.obj-flusher
+          (sqlite_obj_flusher_start shared-db-bg-flush-cb (cast (Ptr u8) sdb) cl-flush))
+        (sqlite_obj_flusher_set_interval sdb.obj-flusher cl-flush))
+      (pthread_mutex_unlock (addr sdb.obj-policy-mu))
+      (return SQLITE_OK))
+    (block
+      ;; Transitioning to durable mode (`flush_ms == 0`): detach background flusher under lock,
+      ;; stop it, then take the exclusive object commit lane so zero Tier-3 or Tier-1/2 commits
+      ;; race with the final drain before flipping `obj-flush-ms = 0`.
+      (var [prev-flush-ms : u64] (atomic-load (addr sdb.obj-flush-ms) acquire))
+      (var [fl : (Ptr u8)] sdb.obj-flusher)
+      (set! sdb.obj-flusher null)
+      (pthread_mutex_unlock (addr sdb.obj-policy-mu))
+      (when fl (sqlite_obj_flusher_stop fl))
+      (shared-db-obj-lane-lock sdb)
+      (var [frc1 : i32] (shared-db-flush-object-ex sdb #t #t))
+      (when (= frc1 SQLITE_OK)
+        (atomic-store! (addr sdb.obj-flush-ms) (u64 0) release))
+      (shared-db-obj-lane-unlock sdb)
+      (when (and (!= frc1 SQLITE_OK) (> prev-flush-ms (u64 0)))
+        (pthread_mutex_lock (addr sdb.obj-policy-mu))
+        (when (and (= sdb.obj-flusher null)
+                   (> (atomic-load (addr sdb.obj-flush-ms) acquire) (u64 0)))
+          (set! sdb.obj-flusher
+            (sqlite_obj_flusher_start shared-db-bg-flush-cb (cast (Ptr u8) sdb)
+              (cast u32 prev-flush-ms))))
+        (pthread_mutex_unlock (addr sdb.obj-policy-mu)))
+      (return frc1))))
+
+;; Wake all admin/DDL/GC/policy callers parked on `sdb.obj-lane-waiters` (caller holds `commit-q-mu`).
+(define-fn (shared-db-wake-obj-lane-waiters-locked [sdb : (Ptr SharedDb)]) -> Unit
+  (var [w : (Ptr ObjLaneWaiter)] sdb.obj-lane-waiters)
+  (set! sdb.obj-lane-waiters null)
+  (while (!= w null)
+    (var [nxt : (Ptr ObjLaneWaiter)] w.next)
+    (var [tok : u64] w.wait-tok)
+    (set! w.next null)
+    (sqlite_obj_barrier_complete tok (i64 0))
+    (set! w nxt)))
+
+;; Execute the object-storage group-commit leader drain loop.
+;; Precondition: caller holds `sdb.commit-q-mu` with `sdb.commit-leader-active == #t`
+;; and `sdb.commit-q-head != null`.
+;; Postcondition: `sdb.commit-q-head == null`, `sdb.commit-leader-active == #f`,
+;; `sdb.obj-lane-waiters` woken, and `sdb.commit-q-mu` unlocked.
+(define-fn (shared-db-run-object-commit-leader [sdb : (Ptr SharedDb)]
+                                               [self-req : (Ptr CommitReq)]) -> Unit
+  (while #t
+    ;; Optional durable linger window (Tier 2): yield cooperatively so other fibers/threads
+    ;; can enqueue into `commit-q` before we issue the single S3 PUT+CAS for the whole batch!
+    (var [flush-ms0 : u64] (atomic-load (addr sdb.obj-flush-ms) acquire))
+    (var [linger-ms : u64] (atomic-load (addr sdb.obj-linger-ms) acquire))
+    (when (and (= flush-ms0 (u64 0))
+               (> linger-ms (u64 0))
+               sdb.commit-q-head
+               (= sdb.commit-q-head.next null))
+      (pthread_mutex_unlock (addr sdb.commit-q-mu))
+      (var [ttok : u64] (sqlite_obj_timer_create linger-ms))
+      (when (!= ttok (u64 0))
+        (bedrock_fiber_park ttok)
+        (sqlite_obj_barrier_release ttok))
+      (pthread_mutex_lock (addr sdb.commit-q-mu)))
+    (var [batch-head : (Ptr CommitReq)] sdb.commit-q-head)
+    (set! sdb.commit-q-head null)
+    (set! sdb.commit-q-tail null)
+    (pthread_mutex_unlock (addr sdb.commit-q-mu))
+    (var [flush-ms : u64] (atomic-load (addr sdb.obj-flush-ms) acquire))
+    (var [batch-new-ver : u64] 0)
+    (var [io-err-rc : i32] SQLITE_OK)
+    (set! (deref (os_error_ptr)) 0)
+    (if (> flush-ms (u64 0))
+      (block
+        ;; Tier 3: Opt-in single-writer deferred flush mode (full paged SSI in RAM, 0 S3 PUTs).
+        (mvcc_io_clear_page_err)
+        (var [dbatch : (Ptr CommitBatch)] (mvcc_batch_begin_object_deferred sdb.engine))
+        (var [dirty-added : u64] 0)
+        (for ((var [r : (Ptr CommitReq)] batch-head) (!= r null) (set! r r.next))
+          (var [arc : i32] (mvcc_batch_try_apply sdb.engine dbatch r.tx))
+          (set! r.status
+            (if (= arc 0) SQLITE_OK
+                (if (= arc 3) SQLITE_CORRUPT
+                    (if (= arc 2) SQLITE_IOERR_READ SQLITE_BUSY_SNAPSHOT))))
+          (when (and (= arc 0)
+                     (or (> (mvcc_tx_write_count r.tx) (u64 0))
+                         (> (mvcc_tx_idx_write_count r.tx) (u64 0))
+                         (> (mvcc_tx_trunc_count r.tx) (u64 0))))
+            (inc! dirty-added)))
+        (var [dprc : i64] (mvcc_batch_publish_deferred sdb.engine dbatch (addr batch-new-ver)))
+        (if (< dprc 0)
+          (block
+            (var [perr : i32] (mvcc_io_take_page_err))
+            (set! io-err-rc
+              (if (= perr 1) SQLITE_CORRUPT
+                  (if (= (deref (os_error_ptr)) ENOSPC) SQLITE_FULL SQLITE_IOERR_WRITE))))
+          (when (> dirty-added (u64 0))
+            (var [prev-d : u64] (atomic-fetch-add! (addr sdb.obj-dirty-commits) dirty-added acq-rel))
+            (var [max-d : u64] (atomic-load (addr sdb.obj-flush-max-commits) acquire))
+            (when (and (> max-d (u64 0)) (>= (+ prev-d dirty-added) max-d))
+              (shared-db-wake-flusher sdb))))
+        (mvcc_io_clear_page_err))
+      (block
+        ;; Tier 1 + Tier 2: Durable inline-delta / packed-segment group commit with HTTP 412 retry.
+        (var [before-ftx : u64] (mvcc_engine_cow_flushed_txid sdb.engine))
+        (var [attempt : i32] 0)
+        (while (< attempt 16)
+          (inc! attempt)
+          ;; Re-evaluate every tx cleanly on each 412 attempt so an earlier batch-local
+          ;; conflict never stays sticky after the remote winner supersedes it.
+          (for ((var [ri : (Ptr CommitReq)] batch-head) (!= ri null) (set! ri ri.next))
+            (set! ri.status SQLITE_OK))
+          (mvcc_io_clear_page_err)
+          (var [batch : (Ptr CommitBatch)] (mvcc_batch_begin_cow sdb.engine))
+          (for ((var [r : (Ptr CommitReq)] batch-head) (!= r null) (set! r r.next))
+            (var [arc : i32] (mvcc_batch_try_apply sdb.engine batch r.tx))
+            (set! r.status
+              (if (= arc 0) SQLITE_OK
+                  (if (= arc 3) SQLITE_CORRUPT
+                      (if (= arc 2) SQLITE_IOERR_READ SQLITE_BUSY_SNAPSHOT)))))
+          (var [prc : i64] (mvcc_batch_publish_cow_ex sdb.engine batch (addr batch-new-ver)))
+          (when (>= prc 0)
+            (mvcc_io_clear_page_err)
+            (set! io-err-rc SQLITE_OK)
+            (when (> (mvcc_engine_cow_flushed_txid sdb.engine) before-ftx)
+              (shared-db-note-local-publish sdb))
+            (break))
+          (if (= prc -2)
+            (block
+              (mvcc_io_clear_page_err)
+              ;; HTTP 412 CasConflict: pull winner's remote manifest & re-run per-tx SSI!
+              (var [src : i32] (mvcc_engine_sync_remote_ex sdb.engine))
+              (when (< src 0)
+                (set! io-err-rc (if (= src -2) SQLITE_CORRUPT SQLITE_IOERR_READ))
+                (break))
+              (shared-db-finish-remote-sync sdb src)
+              (set! before-ftx (mvcc_engine_cow_flushed_txid sdb.engine))
+              (when (>= attempt 16)
+                (for ((var [rf : (Ptr CommitReq)] batch-head) (!= rf null) (set! rf rf.next))
+                  (when (= rf.status SQLITE_OK)
+                    (set! rf.status SQLITE_BUSY_SNAPSHOT)))
+                (break)))
+            (block
+              (var [perr : i32] (mvcc_io_take_page_err))
+              (mvcc_io_clear_page_err)
+              (set! io-err-rc
+                (if (= perr 1) SQLITE_CORRUPT
+                    (if (= (deref (os_error_ptr)) ENOSPC) SQLITE_FULL SQLITE_IOERR_WRITE)))
+              (break))))))
+    (var [cur-se : u64] (mvcc_engine_schema_epoch sdb.engine))
+    (when (!= cur-se (atomic-load (addr sdb.last-schema-epoch) acquire))
+      (shared-db-sync-cow-if-needed sdb))
+    ;; Wake every follower in `batch-head` (save `next` and `tok` BEFORE completing barrier!).
+    (var [rw : (Ptr CommitReq)] batch-head)
+    (while (!= rw null)
+      (var [nxt : (Ptr CommitReq)] rw.next)
+      (var [tok : u64] rw.wait-tok)
+      (when (and (!= io-err-rc SQLITE_OK) (= rw.status SQLITE_OK))
+        (set! rw.status io-err-rc))
+      (set! rw.new-ver batch-new-ver)
+      (set! rw.done #t)
+      (when (!= rw self-req)
+        (sqlite_obj_barrier_complete tok (i64 0)))
+      (set! rw nxt))
+    ;; Drain any writers that arrived while we were committing / uploading to S3!
+    (pthread_mutex_lock (addr sdb.commit-q-mu))
+    (when (= sdb.commit-q-head null)
+      (set! sdb.commit-leader-active #f)
+      (shared-db-wake-obj-lane-waiters-locked sdb)
+      (pthread_mutex_unlock (addr sdb.commit-q-mu))
+      (break))))
+
+;; Exclusively acquire the object-storage commit lane (`commit-leader-active = #t`).
+;; Serializes GC, VACUUM, DDL, and policy transitions against `shared-db-commit-tx-object`
+;; without holding an OS mutex across async S3 I/O!
+(define-fn (shared-db-obj-lane-lock [sdb : (Ptr SharedDb)]) -> Unit
+  (when (or (not sdb) (not sdb.is-object)) (return))
+  (pthread_mutex_lock (addr sdb.commit-q-mu))
+  (while sdb.commit-leader-active
+    (var [w : ObjLaneWaiter])
+    (set! w.wait-tok (sqlite_obj_barrier_create))
+    (if (!= w.wait-tok (u64 0))
+      (block
+        (set! w.next sdb.obj-lane-waiters)
+        (set! sdb.obj-lane-waiters (addr w))
+        (pthread_mutex_unlock (addr sdb.commit-q-mu))
+        (bedrock_fiber_park w.wait-tok)
+        (sqlite_obj_barrier_release w.wait-tok))
+      (block
+        (pthread_mutex_unlock (addr sdb.commit-q-mu))
+        (var [ts : OsTimespec])
+        (set! ts.tv-sec 0)
+        (set! ts.tv-nsec (i64 200000))
+        (os_nanosleep (addr ts) null)))
+    (pthread_mutex_lock (addr sdb.commit-q-mu)))
+  (set! sdb.commit-leader-active #t)
+  (pthread_mutex_unlock (addr sdb.commit-q-mu)))
+
+;; Release the exclusive object-storage commit lane. If any writers enqueued into `commit-q`
+;; while we held the lane, drain them as group-commit leader before clearing the lane!
+(define-fn (shared-db-obj-lane-unlock [sdb : (Ptr SharedDb)]) -> Unit
+  (when (or (not sdb) (not sdb.is-object)) (return))
+  (pthread_mutex_lock (addr sdb.commit-q-mu))
+  (if (!= sdb.commit-q-head null)
+    (shared-db-run-object-commit-leader sdb null)
+    (block
+      (set! sdb.commit-leader-active #f)
+      (shared-db-wake-obj-lane-waiters-locked sdb)
+      (pthread_mutex_unlock (addr sdb.commit-q-mu)))))
+
+;; Fiber-aware object-storage group commit:
+;;   - Tier 1: Inline `meta/head` delta (1 CAS PUT, 0 segment PUTs for small commits/batches <= 1960 B).
+;;   - Tier 2: Cooperative MPSC leader/follower coalescing (works across BOTH OS threads AND
+;;             cooperative `db_worker` fibers via `bedrock_fiber_park` + barrier req_id, NEVER holding
+;;             an OS mutex across I/O or `pthread_cond_wait` inside a fiber!) + optional `linger_ms`
+;;             + HTTP 412 (`CasConflict`) batch reload & per-tx SSI retry.
+;;   - Tier 3: Opt-in single-writer deferred RAM commit when `obj-flush-ms > 0` (0 S3 PUTs on COMMIT;
+;;             flushed periodically, at `obj-flush-max-commits`, on `db_engine_flush`, or on close).
+(define-fn (shared-db-commit-tx-object [sdb : (Ptr SharedDb)] [tx : (Ptr TxState)]
+                                       [out-ver : (Ptr u64)]) -> i32
+  (var [req : CommitReq])
+  (memset (addr req) 0 (size-of req))
+  (set! req.tx tx)
+  (set! req.status SQLITE_OK)
+  (set! req.done #f)
+  (set! req.wait-tok (sqlite_obj_barrier_create))
+  (when (= req.wait-tok (u64 0)) (return SQLITE_NOMEM))
+  (pthread_mutex_lock (addr sdb.commit-q-mu))
+  (if sdb.commit-q-tail
+    (block
+      (set! sdb.commit-q-tail.next (addr req))
+      (set! sdb.commit-q-tail (addr req)))
+    (block
+      (set! sdb.commit-q-head (addr req))
+      (set! sdb.commit-q-tail (addr req))))
+  (when sdb.commit-leader-active
+    (pthread_mutex_unlock (addr sdb.commit-q-mu))
+    ;; Park cooperatively if in a fiber (`DB_WAIT_IO`), or block on condvar if on an OS thread!
+    (bedrock_fiber_park req.wait-tok)
+    (sqlite_obj_barrier_release req.wait-tok)
+    (var [frc : i32] req.status)
+    (when out-ver (set! (deref out-ver) req.new-ver))
+    (return frc))
+  ;; Elected as group-commit leader: drain arriving batches until queue empties.
+  (set! sdb.commit-leader-active #t)
+  (shared-db-run-object-commit-leader sdb (addr req))
+  ;; Release leader's own unused barrier token (both completer + owner refs -> 0).
+  (sqlite_obj_barrier_complete req.wait-tok (i64 0))
+  (sqlite_obj_barrier_release req.wait-tok)
+  (var [lrc : i32] req.status)
+  (when out-ver (set! (deref out-ver) req.new-ver))
+  (return lrc))
+
+(define-fn (shared-db-commit-tx [sdb : (Ptr SharedDb)] [tx : (Ptr TxState)]
+                            [out-ver : (Ptr u64)]) -> i32
+  (when (or (not sdb) (not tx)) (return SQLITE_MISUSE))
+  (when (!= (sqlite_obj_has_misses) 0) (return SQLITE_IOERR_READ))
+  ;; Fast path: non-stale explicit read-only commits take ZERO locks and ZERO fsyncs!
+  (when (and (mvcc_tx_is_read_only tx) (not (mvcc_tx_is_stale sdb.engine tx)))
+    (when out-ver (set! (deref out-ver) (mvcc_tx_snap_ver tx)))
+    (return SQLITE_OK))
+  (when sdb.is-object
+    (return (shared-db-commit-tx-object sdb tx out-ver)))
+  (var [req : CommitReq])
+  (memset (addr req) 0 (size-of req))
+  (set! req.tx tx)
+  (set! req.status SQLITE_OK)
+  (set! req.done #f)
+  (pthread_mutex_init (addr req.wait-mu) null)
+  (pthread_cond_init (addr req.wait-cv) null)
+  ;; Enqueue onto FIFO MPSC queue (held for nanoseconds, NEVER across fsync!)
+  (pthread_mutex_lock (addr sdb.commit-q-mu))
+  (if sdb.commit-q-tail
+    (block
+      (set! sdb.commit-q-tail.next (addr req))
+      (set! sdb.commit-q-tail (addr req)))
+    (block
+      (set! sdb.commit-q-head (addr req))
+      (set! sdb.commit-q-tail (addr req))))
+  (when sdb.commit-leader-active
+    (pthread_mutex_unlock (addr sdb.commit-q-mu))
+    (pthread_mutex_lock (addr req.wait-mu))
+    (while (not req.done) (pthread_cond_wait (addr req.wait-cv) (addr req.wait-mu)))
+    (pthread_mutex_unlock (addr req.wait-mu))
+    (var [rc : i32] req.status)
+    (when out-ver (set! (deref out-ver) req.new-ver))
+    (pthread_cond_destroy (addr req.wait-cv))
+    (pthread_mutex_destroy (addr req.wait-mu))
+    (return rc))
+  ;; Elected as group-commit leader: drain arriving batches until queue empties.
+  (set! sdb.commit-leader-active #t)
+  (while #t
+    (var [batch-head : (Ptr CommitReq)] sdb.commit-q-head)
+    (set! sdb.commit-q-head null)
+    (set! sdb.commit-q-tail null)
+    (pthread_mutex_unlock (addr sdb.commit-q-mu))
+    ;; Execute entire coalesced batch under commit_exec_mu (NEVER blocks readers!)
+    (commit-exec-lock sdb)
+    (var [batch-new-ver : u64] 0)
+    (var [io-err-rc : i32] SQLITE_OK)
+    (set! (deref (os_error_ptr)) 0)
+    (mvcc_io_clear_page_err)
+    (if (and sdb.is-cow (= batch-head.next null))
+      (block
+        ;; Direct single-tx Path B CoW commit fast path (zero CommitBatch alloc & clean DiskIO unwind!)
+        (var [crc : i32] (mvcc_engine_commit_cow sdb.engine batch-head.tx (addr batch-new-ver)))
+        (if (= crc 0)
+          (set! batch-head.status SQLITE_OK)
+          (if (= crc 1)
+            (set! batch-head.status SQLITE_BUSY_SNAPSHOT)
+            (block
+              (var [perr : i32] (mvcc_io_take_page_err))
+              (set! batch-head.status SQLITE_OK)
+              (set! io-err-rc
+                (if (= perr 1) SQLITE_CORRUPT
+                    (if (= (deref (os_error_ptr)) ENOSPC) SQLITE_FULL SQLITE_IOERR_WRITE)))))))
+      (block
+        (var [batch : (Ptr CommitBatch)]
+          (if sdb.is-cow (mvcc_batch_begin_cow sdb.engine) (mvcc_batch_begin_mem sdb.engine)))
+        (for ((var [r : (Ptr CommitReq)] batch-head) (!= r null) (set! r r.next))
+          (var [arc : i32] (mvcc_batch_try_apply sdb.engine batch r.tx))
+          (set! r.status
+            (if (= arc 0) SQLITE_OK
+                (if (= arc 3) SQLITE_CORRUPT
+                    (if (= arc 2) SQLITE_IOERR_READ SQLITE_BUSY_SNAPSHOT)))))
+        (if sdb.is-cow
+          (block
+            (var [prc : i64] (mvcc_batch_publish_cow sdb.engine batch (addr batch-new-ver)))
+            (when (< prc 0)
+              (var [perr : i32] (mvcc_io_take_page_err))
+              (set! io-err-rc
+                (if (= perr 1) SQLITE_CORRUPT
+                    (if (= (deref (os_error_ptr)) ENOSPC) SQLITE_FULL SQLITE_IOERR_WRITE))))
+            (mvcc_io_clear_page_err))
+          (mvcc_batch_publish sdb.engine batch (addr batch-new-ver)))))
+    (commit-exec-unlock sdb)
+    (when sdb.is-cow
+      (var [cur-se : u64] (mvcc_engine_schema_epoch sdb.engine))
+      (when (!= cur-se (atomic-load (addr sdb.last-schema-epoch) acquire))
+        (shared-db-sync-cow-if-needed sdb)))
+    ;; Wake all followers in batch_head (read r->next BEFORE unlocking r->wait_mu!)
+    (var [r : (Ptr CommitReq)] batch-head)
+    (while (!= r null)
+      (var [next : (Ptr CommitReq)] r.next)
+      (when (and (!= io-err-rc SQLITE_OK) (= r.status SQLITE_OK)) (set! r.status io-err-rc))
+      (set! r.new-ver batch-new-ver)
+      (if (!= r (addr req))
+        (block
+          (pthread_mutex_lock (addr r.wait-mu))
+          (set! r.done #t)
+          (pthread_cond_signal (addr r.wait-cv))
+          (pthread_mutex_unlock (addr r.wait-mu)))
+        (set! r.done #t))
+      (set! r next))
+    ;; Drain any writers that arrived while we were committing / fsyncing!
+    (pthread_mutex_lock (addr sdb.commit-q-mu))
+    (when (= sdb.commit-q-head null)
+      (set! sdb.commit-leader-active #f)
+      (pthread_mutex_unlock (addr sdb.commit-q-mu))
+      (break)))
+  (var [rc : i32] req.status)
+  (when out-ver (set! (deref out-ver) req.new-ver))
+  (pthread_cond_destroy (addr req.wait-cv))
+  (pthread_mutex_destroy (addr req.wait-mu))
+  (return rc))
+
+(define-fn (shared-db-checkpoint [sdb : (Ptr SharedDb)] [out-frames-written : (Ptr u64)]) -> i32
+  (when out-frames-written (set! (deref out-frames-written) 0))
+  (when (or (not sdb) (not sdb.engine)) (return SQLITE_MISUSE))
+  (when (not sdb.is-cow) (return SQLITE_OK))
+  (when sdb.is-object
+    (var [frc : i32] (shared-db-flush-object sdb #t))
+    (when (= frc SQLITE_OK)
+      (atomic-fetch-add! (addr sdb.cow-checkpoints) (u64 1) release))
+    (return frc))
+  ;; CoW page store continuously persists & recycles retired pages on every commit; under
+  ;; synchronous=NORMAL the newest commits are not yet fsynced: make them durable.
+  (pthread_mutex_lock (addr sdb.commit-exec-mu))
+  (mvcc_engine_sync_cow sdb.engine)
+  (when (!= (mvcc_engine_checkpoint_cow sdb.engine) 0)
+    (pthread_mutex_unlock (addr sdb.commit-exec-mu))
+    (return SQLITE_IOERR))
+  (var [hits : u64] 0)
+  (var [misses : u64] 0)
+  (var [evict : u64] 0)
+  (var [res : u64] 0)
+  (var [cap : u64] 0)
+  (var [written : u64] 0)
+  (var [recycled : u64] 0)
+  (var [fsyncs : u64] 0)
+  (mvcc_engine_cow_stats sdb.engine (addr hits) (addr misses) (addr evict) (addr res) (addr cap)
+    (addr written)
+    (addr recycled)
+    (addr fsyncs))
+  (var [base : u64] (atomic-load (addr sdb.cow-ckpt-written-base) acquire))
+  (var [delta : u64] (if (> written base) (- written base) 0))
+  (atomic-store! (addr sdb.cow-ckpt-written-base) written release)
+  (atomic-fetch-add! (addr sdb.cow-checkpoints) (u64 1) release)
+  (pthread_mutex_unlock (addr sdb.commit-exec-mu))
+  (when out-frames-written (set! (deref out-frames-written) delta))
+  (return SQLITE_OK))

@@ -1,0 +1,393 @@
+;; Base scans share a checked plan. The adapter supplies execution state
+;; and binds the selected path while its keys and predicate IDs are live.
+
+(define-fn (in-list-plan-free [p : (Ptr InListPlan)]) -> Unit
+  (when p (mvcc_probe_drop p)))
+
+(export-c (mvcc_probe_info [ctx : (Ptr IndexBinding)] [e : (Ptr Expr)]
+                           [facts : (Ptr SqlProbeFacts)]) -> u64
+  (when (or (not ctx.env) (not ctx.env.exec-cache)) (return UINT64_MAX))
+  (return (mvcc_cache_in_probe_info ctx.env.exec-cache (cast u64 e) facts)))
+
+(export-c (mvcc_probe_import [ctx : (Ptr IndexBinding)] [e : (Ptr Expr)]
+                             [probes : (Ptr SqlProbes)] [aff : u8]) -> bool
+  (when (or (not ctx.env) (not ctx.env.exec-cache)) (return #f))
+  (return (mvcc_cache_in_probe_import ctx.env.exec-cache (cast u64 e) probes aff)))
+
+(define-fn (or-union-plan-free [p : (Ptr OrUnionPlan)]) -> Unit
+  (when p (mvcc_or_drop p)))
+
+(define-fn (base-request [tm : (Ptr TableMeta)] [name : (Ptr u8)] [disabled : bool]
+                         [projected : bool] [mask : u64]) -> SqlBaseRequest
+  (var [req : SqlBaseRequest]
+    (init -1 mask 0 (cast u32 tm.table-id) (!= name null) disabled projected #f #f #f))
+  (return req))
+
+(define-fn (open-base-scan [ctx : (Ptr IndexBinding)] [target : (Ptr BaseTarget)]
+                           [req : (Ptr SqlBaseRequest)] [name : (Ptr u8)]) -> i32
+  (var [E : (Ptr ExecEnv)] ctx.env)
+  (unless (and ctx.tm.owner E.cat)
+    (mvcc_exec_error E SQLITE_ERROR "missing table schema")
+    (return E.err))
+  (unless (or (mvcc_base_plan ctx target (addr ctx.input) ctx.tm.owner E.cat.indexes req
+                              (if name name (addr g_empty_byte)) (if name (strlen name) 0))
+              (!= E.err SQLITE_OK))
+    (mvcc_exec_error E SQLITE_TOOBIG "index key too large"))
+  (return E.err))
+
+(export-c (mvcc_base_emit [ctx : (Ptr IndexBinding)] [target : (Ptr BaseTarget)]
+                          [path : (Ptr SqlBasePlan)] [ids : (Ptr i32)] [total : u64]) -> Unit
+  (var [E : (Ptr ExecEnv)] ctx.env)
+  (unless (= E.err SQLITE_OK) (return))
+  (var [n : i32] (cast i32 total))
+  (var [im : (Ptr IndexMeta)]
+    (if (>= path.idx.slot 0) (mvcc_schema_index_at E.cat.indexes path.idx.slot) null))
+  (when target.id
+    (explain-base-scan ctx target path im)
+    (return))
+  (when target.probe-est
+    (when target.probe-empty (set! (deref target.probe-empty) (= path.mode SCAN_MODE_EMPTY)))
+    (when target.probe-point (set! (deref target.probe-point) path.pk.is-point))
+    (var [est : i64] -1)
+    (when (and (>= path.idx.slot 0) (>= path.idx.cost.rows 0))
+      (set! est path.idx.cost.rows))
+    (when (and (or path.pk.has-lo path.pk.has-hi) (>= path.pk.est-rows 0)
+               (or (< est 0) (< path.pk.est-rows est)))
+      (set! est path.pk.est-rows))
+    (set! (deref target.probe-est) est)
+    (return))
+  (when (and E.tx (= path.mode SCAN_MODE_EMPTY) (or (not target.source) target.record))
+    (mvcc_track_base E.tx path))
+  (when target.source
+    (set! (deref target.source) path.source)
+    (set! target.used (!= path.mode SCAN_MODE_EMPTY))
+    (return))
+  (when target.node
+    (volcano-base-node ctx target path im ids n)
+    (return))
+  (when target.pipe
+    (pipeline-scan ctx target path im ids n)
+    (return))
+  (when target.aggregate
+    (aggregate-base-scan ctx target path im ids n)
+    (return))
+  (when target.direct
+    (direct-base-scan ctx target.direct path im ids n)
+    (return))
+  (materialize-base-scan target.filter path im ids n))
+
+(export-c (mvcc_read_continue [E : (Ptr ExecEnv)]) -> bool
+  (return (= E.err SQLITE_OK)))
+
+(define-fn (read-base-scan [E : (Ptr ExecEnv)] [path : (Ptr SqlBasePlan)] [keys : bool]
+                           [cb : (Ptr ScanCbBase)]) -> i32
+  (when (and (not E.tx) (or (= path.mode SCAN_MODE_IN_LIST) (= path.mode SCAN_MODE_OR_UNION)))
+    (set! E.index-row-lookup #t))
+  (var [failed : i32]
+    (if E.tx (mvcc_read_base_tx E.tx path keys E cb)
+             (mvcc_read_base E.db.sdb.engine path keys E cb)))
+  (when (and (!= failed 0) (= E.err SQLITE_OK))
+    (mvcc_exec_error E SQLITE_ERROR
+      (if (= failed SCAN_MODE_PK_POINT) "table lookup error"
+          (if (= failed SCAN_MODE_SEC_IDX) "index scan error" "table scan error"))))
+  (return E.err))
+
+(define-callback (stream-filter-on-idx-key [vctx : (Ptr u8)] [key : i64] [val-ptr : (Ptr u8)]
+                            [val-len : u64]) -> Unit
+  (var [ctx : (Ptr StreamFilterCtx)] (cast (Ptr StreamFilterCtx) vctx))
+  (when (!= ctx.err SQLITE_OK) (return))
+  (var [rp : (Ptr u8)] (if (and (> val-len 0) val-ptr) val-ptr (addr g_empty_byte)))
+  (when (> ctx.n-res 0)
+    (var [tmp : (Array Val 65)])
+    (var [any-owned : bool] #f)
+    (var [drc : i32]
+      (decode-idx-key-to-row ctx.E ctx.tm ctx.im key rp val-len ctx.where-mask #t tmp (addr any-owned)))
+    (when (!= drc SQLITE_OK)
+      (set! ctx.err drc)
+      (mvcc_exec_error ctx.E drc "corrupt index key")
+      (return))
+    (when ctx.add-hidden-rowid
+      (set! (at tmp ctx.tm.ncols) (val-int key)))
+    (var [sc : EvalScope]
+      (init ctx.out.cols ctx.out.ncols tmp key (not ctx.tm.without-rowid) ctx.outer ctx.scope-id))
+    (var [keep : i32] 1)
+    (for ((var [i : i32] 0) (and (< i ctx.n-res) keep) (inc! i))
+      (set! keep (eval-where-truthy ctx.E (at ctx.res-preds (at ctx.ids i)) (addr sc)))
+      (when (!= ctx.E.err SQLITE_OK)
+        (set! ctx.err ctx.E.err)
+        (when any-owned (free-row-owned-vals tmp ctx.tm.ncols))
+        (return)))
+    (when any-owned (free-row-owned-vals tmp ctx.tm.ncols))
+    (when (not keep) (return)))
+  (var [vals : (Ptr Val)] (rs-alloc-row ctx.out key (not ctx.tm.without-rowid)))
+  (var [drc : i32] (decode-idx-key-to-row ctx.E ctx.tm ctx.im key rp val-len ctx.col-mask #f vals null))
+  (when (!= drc SQLITE_OK)
+    (rs-pop-row ctx.out)
+    (set! ctx.err drc)
+    (mvcc_exec_error ctx.E drc "corrupt index key")
+    (return))
+  (when ctx.add-hidden-rowid
+    (set! (at vals ctx.tm.ncols) (val-int key))))
+
+(define-callback (stream-filter-on-row [vctx : (Ptr u8)] [key : i64] [val-ptr : (Ptr u8)]
+                            [val-len : u64]) -> Unit
+  (var [ctx : (Ptr StreamFilterCtx)] (cast (Ptr StreamFilterCtx) vctx))
+  (when (!= ctx.err SQLITE_OK) (return))
+  (var [rp : (Ptr u8)] (if (and (> val-len 0) val-ptr) val-ptr (addr g_empty_byte)))
+  (when (> ctx.n-res 0)
+    (var [tmp : (Array Val 65)])
+    (var [drc : i32] (decode-table-row-fast ctx.tm key rp val-len ctx.where-mask #t tmp))
+    (when (!= drc SQLITE_OK)
+      (set! ctx.err drc)
+      (mvcc_exec_error ctx.E drc "corrupt record")
+      (return))
+    (when ctx.add-hidden-rowid
+      (set! (at tmp ctx.tm.ncols) (val-int key)))
+    (var [sc : EvalScope]
+      (init ctx.out.cols ctx.out.ncols tmp key (not ctx.tm.without-rowid) ctx.outer ctx.scope-id))
+    (var [keep : i32] 1)
+    (for ((var [i : i32] 0) (and (< i ctx.n-res) keep) (inc! i))
+      (set! keep (eval-where-truthy ctx.E (at ctx.res-preds (at ctx.ids i)) (addr sc)))
+      (when (!= ctx.E.err SQLITE_OK)
+        (set! ctx.err ctx.E.err)
+        (return)))
+    (when (not keep) (return)))
+  (var [vals : (Ptr Val)] (rs-alloc-row ctx.out key (not ctx.tm.without-rowid)))
+  (var [drc : i32] (decode-table-row-fast ctx.tm key rp val-len ctx.col-mask #f vals))
+  (when (!= drc SQLITE_OK)
+    (rs-pop-row ctx.out)
+    (set! ctx.err drc)
+    (mvcc_exec_error ctx.E drc "corrupt record")
+    (return))
+  (when ctx.add-hidden-rowid
+    (set! (at vals ctx.tm.ncols) (val-int key))))
+
+(define-fn (materialize-base-scan [ctx : (Ptr StreamFilterCtx)] [path : (Ptr SqlBasePlan)]
+                                  [im : (Ptr IndexMeta)] [ids : (Ptr i32)] [n-res : i32]) -> Unit
+  (when (= path.mode SCAN_MODE_EMPTY) (return))
+  (var [E : (Ptr ExecEnv)] ctx.E)
+  (var [tm : (Ptr TableMeta)] ctx.tm)
+  (var [out : (Ptr ResultSet)] ctx.out)
+  (var [out-nc : i32] out.ncols)
+  (set! ctx.im im)
+  (set! ctx.ids ids)
+  (set! ctx.n-res n-res)
+  (set! ctx.where-mask path.where-mask)
+  (set! ctx.scope-id (alloc-scope-id))
+  ;; A point read has an owned record. A streaming scan must release
+  ;; its storage borrow before an unhoisted subquery re-enters the engine.
+  (when (or (not path.blocked) (= path.mode SCAN_MODE_PK_POINT))
+    (if path.covering (scan-cb-init (addr ctx.base) stream-filter-on-idx-key)
+                       (scan-cb-init (addr ctx.base) stream-filter-on-row))
+    (read-base-scan E path path.covering (addr ctx.base))
+    (return))
+  (var [col : ScanCollector])
+  (scan-collector-init (addr col))
+  (when (!= (read-base-scan E path #f (addr col.base)) SQLITE_OK)
+    (scan-collector-free (addr col))
+    (return))
+  (for ((var [r : u64] 0) (< r col.inner.count) (inc! r))
+    (var [srow : (Ptr ScanRow)] (addr (at col.inner.rows r)))
+    (var [vals : (Ptr Val)] (rs-alloc-row out srow.key (not tm.without-rowid)))
+    (var [rval : (Ptr u8)]
+      (if (and (> srow.len 0) col.inner.data.ptr)
+          (+ col.inner.data.ptr srow.off)
+          (addr g_empty_byte)))
+    (var [drc : i32]
+      (decode-table-row-fast tm srow.key rval srow.len
+        (if (> n-res 0) (bitnot (u64 0)) ctx.col-mask)
+        #f
+        vals))
+    (when (!= drc SQLITE_OK)
+      (rs-pop-row out)
+      (scan-collector-free (addr col))
+      (mvcc_exec_error E drc "corrupt record")
+      (return))
+    (when ctx.add-hidden-rowid
+      (set! (at vals tm.ncols) (val-int srow.key)))
+    (var [sc : EvalScope]
+      (init out.cols out.ncols vals srow.key (not tm.without-rowid) ctx.outer
+        ctx.scope-id))
+    (var [keep : i32] 1)
+    (for ((var [i : i32] 0) (and (< i n-res) keep) (inc! i))
+      (set! keep (eval-where-truthy E (at ctx.res-preds (at ctx.ids i)) (addr sc)))
+      (when (!= E.err SQLITE_OK) (break)))
+    (when (!= E.err SQLITE_OK)
+      (rs-pop-row out)
+      (scan-collector-free (addr col))
+      (return))
+    (unless keep
+      (rs-pop-row out)))
+  (scan-collector-free (addr col)))
+
+(define-fn (scan-base-table-ex [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [alias : (Ptr u8)]
+                            [outer : (Ptr EvalScope)] [pushed-preds : (Ptr (Ptr Expr))]
+                            [n-pushed : i32] [col-mask : u64] [not-indexed : bool]
+                            [indexed-by : (Ptr u8)] [add-hidden-rowid : bool]
+                            [out : (Ptr ResultSet)]) -> i32
+  (rs-init out)
+  (var [has-hr : bool] (and add-hidden-rowid (not tm.without-rowid)))
+  (var [out-nc : i32] (+ tm.ncols (if has-hr 1 0)))
+  (rs-set-cols out out-nc)
+  (var [lbl : (Ptr u8)] (if alias alias tm.name))
+  (rs-table-cols out 0 tm lbl has-hr)
+  (when (and (> n-pushed 0) E.allow-hoist)
+    (var [msc : EvalScope] (init out.cols out.ncols null 0 (not tm.without-rowid) outer 0))
+    (for ((var [i : i32] 0) (and (< i n-pushed) (= E.err SQLITE_OK)) (inc! i))
+      (pre-hoist-where-expr E (at pushed-preds i) (addr msc)))
+    (when (!= E.err SQLITE_OK) (return E.err)))
+  ;; Cost-Based Hybrid / Vector / FTS Search Pushdown (Pre-Filter vs Index-Driven Switch)
+  (when (and (not not-indexed) (> n-pushed 0))
+    (var [fts-im : (Ptr IndexMeta)] null)
+    (var [fts-q : (Ptr Expr)] null)
+    (var [fts-lim : (Ptr Expr)] null)
+    (var [fts-ci : i32] -1)
+    (for ((var [fi : i32] 0) (< fi n-pushed) (inc! fi))
+      (when (is-fts-match-pred E tm (at pushed-preds fi) (addr fts-im) (addr fts-q) (addr fts-lim))
+        (when (or (not indexed-by) (ci-eq fts-im.name.ptr indexed-by))
+          (set! fts-ci fi)
+          (break))))
+    (var [vec-im : (Ptr IndexMeta)] null)
+    (var [vec-q : (Ptr Expr)] null)
+    (var [vec-k : (Ptr Expr)] null)
+    (var [vec-np : (Ptr Expr)] null)
+    (var [vec-ci : i32] -1)
+    (when (< fts-ci 0)
+      (for ((var [vi : i32] 0) (< vi n-pushed) (inc! vi))
+        (when (is-vec-match-pred E tm (at pushed-preds vi) (addr vec-im) (addr vec-q) (addr vec-k) (addr vec-np))
+          (when (or (not indexed-by) (ci-eq vec-im.name.ptr indexed-by))
+            (set! vec-ci vi)
+            (break)))))
+    (var [h-fts-im : (Ptr IndexMeta)] null)
+    (var [h-fts-q : (Ptr Expr)] null)
+    (var [h-fts-lim : (Ptr Expr)] null)
+    (var [h-vec-im : (Ptr IndexMeta)] null)
+    (var [h-vec-q : (Ptr Expr)] null)
+    (var [h-vec-k : (Ptr Expr)] null)
+    (var [h-vec-np : (Ptr Expr)] null)
+    (var [hyb-ci : i32] -1)
+    (when (and (< fts-ci 0) (< vec-ci 0) (not indexed-by))
+      (for ((var [hi : i32] 0) (< hi n-pushed) (inc! hi))
+        (when (is-hybrid-or-pred E tm (at pushed-preds hi)
+                (addr h-fts-im) (addr h-fts-q) (addr h-fts-lim)
+                (addr h-vec-im) (addr h-vec-q) (addr h-vec-k) (addr h-vec-np))
+          (set! hyb-ci hi)
+          (break))))
+    (when (or (>= fts-ci 0) (>= vec-ci 0) (>= hyb-ci 0))
+      ;; Probe checked relational planner for PK point / empty-range / selective pre-filter.
+      (var [rel-est : i64] -1)
+      (var [rel-point : bool] #f)
+      (var [rel-empty : bool] #f)
+      (var [force-search-idx : bool]
+        (and indexed-by
+             (or (and (>= fts-ci 0) fts-im (ci-eq fts-im.name.ptr indexed-by))
+                 (and (>= vec-ci 0) vec-im (ci-eq vec-im.name.ptr indexed-by)))))
+      (when (and (> n-pushed 1) (not force-search-idx))
+        (var [pctx : IndexBinding] (index-binding E tm alias outer pushed-preds n-pushed))
+        (var [ptarget : BaseTarget]
+          (init (with probe-est (addr rel-est)) (with probe-point (addr rel-point))
+                (with probe-empty (addr rel-empty))))
+        (var [preq : SqlBaseRequest] (base-request tm indexed-by not-indexed #t col-mask))
+        (var [prc : i32] (open-base-scan (addr pctx) (addr ptarget) (addr preq) indexed-by))
+        (when (!= prc SQLITE_OK) (return prc)))
+      (when rel-empty (return SQLITE_OK))
+      (when (not rel-point)
+        (when (>= fts-ci 0)
+          (return
+            (scan-base-table-fts E tm alias outer pushed-preds n-pushed fts-ci fts-im fts-q fts-lim
+              col-mask has-hr out)))
+        (var [use-prefilter : bool]
+          (and (> n-pushed 1) (not force-search-idx)
+               (>= rel-est 0) (<= rel-est VEC_PREFILTER_CUTOFF)))
+        (when use-prefilter
+          (if (>= vec-ci 0)
+            (return
+              (scan-base-table-search-prefilter E tm alias outer pushed-preds n-pushed vec-ci
+                null null null vec-im vec-q vec-k vec-np col-mask not-indexed indexed-by has-hr out))
+            (return
+              (scan-base-table-search-prefilter E tm alias outer pushed-preds n-pushed hyb-ci
+                h-fts-im h-fts-q h-fts-lim h-vec-im h-vec-q h-vec-k h-vec-np col-mask not-indexed indexed-by has-hr out))))
+        (if (>= vec-ci 0)
+          (return
+            (scan-base-table-vec E tm alias outer pushed-preds n-pushed vec-ci vec-im vec-q vec-k vec-np
+              col-mask has-hr out))
+          (return
+            (scan-base-table-hybrid-or E tm alias outer pushed-preds n-pushed hyb-ci
+              h-fts-im h-fts-q h-fts-lim h-vec-im h-vec-q h-vec-k h-vec-np col-mask has-hr out))))))
+  (var [ctx : IndexBinding] (index-binding E tm alias outer pushed-preds n-pushed))
+  (var [filter : StreamFilterCtx]
+    (init (with E E) (with tm tm) (with outer outer) (with out out)
+          (with res-preds pushed-preds) (with col-mask col-mask) (with add-hidden-rowid has-hr)))
+  (var [target : BaseTarget] (init (with filter (addr filter))))
+  (var [req : SqlBaseRequest] (base-request tm indexed-by not-indexed #t col-mask))
+  (return (open-base-scan (addr ctx) (addr target) (addr req) indexed-by)))
+
+(define-fn (scan-base-table [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [alias : (Ptr u8)]
+                            [outer : (Ptr EvalScope)] [pushed-preds : (Ptr (Ptr Expr))]
+                            [n-pushed : i32] [col-mask : u64] [not-indexed : bool]
+                            [indexed-by : (Ptr u8)] [out : (Ptr ResultSet)]) -> i32
+  (return
+    (scan-base-table-ex E tm alias outer pushed-preds n-pushed col-mask not-indexed indexed-by #f
+      out)))
+
+(define-fn (materialize-sqlite-master-ex [cat : (Ptr CatalogSnap)] [alias : (Ptr u8)]
+                            [add-hidden-rowid : bool] [out : (Ptr ResultSet)]) -> Unit
+  (rs-init out)
+  (var [nc : i32] (if add-hidden-rowid 6 5))
+  (rs-set-cols out nc)
+  (var [names : (Array (Ptr u8) 5)] (init "type" "name" "tbl_name" "rootpage" "sql"))
+  (var [affs : (Array u8 5)] (init AFF_TEXT AFF_TEXT AFF_TEXT AFF_INTEGER AFF_TEXT))
+  (var [lbl : (Ptr u8)] (if alias alias "sqlite_master"))
+  (for ((var [i : i32] 0) (< i 5) (inc! i))
+    (rs-set-col out i lbl (at names i) (at affs i) COLL_BINARY #f #f))
+  (when add-hidden-rowid
+    (rs-set-col out 5 lbl null AFF_INTEGER COLL_BINARY #f #t))
+  (when (not cat) (return))
+  (for ((var [i : i32] 0) (< i cat.cap-tables) (inc! i))
+    (var [tm : (Ptr TableMeta)] (at cat.tables i))
+    (when (not tm) (continue))
+    (var [row : Row] (rs-new-row nc))
+    (set! (at row.vals 0) (val-text "table"))
+    (set! (at row.vals 1) (val-text tm.name))
+    (set! (at row.vals 2) (val-text tm.name))
+    (set! (at row.vals 3) (val-int (+ tm.table-id 2)))
+    (set! (at row.vals 4) (val-text tm.sql))
+    (when add-hidden-rowid (set! (at row.vals 5) (val-int (+ i 1))))
+    (rs-push-owned-row-id out (addr row) (+ i 1) #t))
+  (for ((var [i : i32] 0) (< i (mvcc_schema_index_count cat.indexes)) (inc! i))
+    (var [im : (Ptr IndexMeta)] (mvcc_schema_index_at cat.indexes i))
+    (when (or (not im) im.is-autoindex) (continue))
+    (var [row : Row] (rs-new-row nc))
+    (set! (at row.vals 0) (val-text "index"))
+    (set! (at row.vals 1) (val-text im.name.ptr))
+    (set! (at row.vals 2) (val-text im.tbl-name.ptr))
+    (set! (at row.vals 3) (val-int (+ 100 i)))
+    (set! (at row.vals 4) (val-text im.sql.ptr))
+    (when add-hidden-rowid (set! (at row.vals 5) (val-int (+ 100 i))))
+    (rs-push-owned-row-id out (addr row) (+ 100 i) #t))
+  (for ((var [i : i32] 0) (< i (mvcc_definitions_count cat.triggers)) (inc! i))
+    (var [tr : (Ptr SqlDefinition)] (mvcc_definition_at cat.triggers i))
+    (when (not tr) (continue))
+    (var [row : Row] (rs-new-row nc))
+    (set! (at row.vals 0) (val-text "trigger"))
+    (set! (at row.vals 1) (val-text tr.name.ptr))
+    (set! (at row.vals 2) (val-text tr.tbl-name.ptr))
+    (set! (at row.vals 3) (val-int 0))
+    (set! (at row.vals 4) (val-text tr.sql.ptr))
+    (when add-hidden-rowid (set! (at row.vals 5) (val-int (+ 1000 i))))
+    (rs-push-owned-row-id out (addr row) (+ 1000 i) #t))
+  (for ((var [i : i32] 0) (< i (mvcc_definitions_count cat.views)) (inc! i))
+    (var [vm : (Ptr SqlDefinition)] (mvcc_definition_at cat.views i))
+    (when (not vm) (continue))
+    (var [row : Row] (rs-new-row nc))
+    (set! (at row.vals 0) (val-text "view"))
+    (set! (at row.vals 1) (val-text vm.name.ptr))
+    (set! (at row.vals 2) (val-text vm.name.ptr))
+    (set! (at row.vals 3) (val-int 0))
+    (set! (at row.vals 4) (val-text vm.sql.ptr))
+    (when add-hidden-rowid (set! (at row.vals 5) (val-int (+ 2000 i))))
+    (rs-push-owned-row-id out (addr row) (+ 2000 i) #t)))
+
+(define-fn (materialize-sqlite-master [cat : (Ptr CatalogSnap)] [alias : (Ptr u8)]
+                            [out : (Ptr ResultSet)]) -> Unit
+  (materialize-sqlite-master-ex cat alias #f out))

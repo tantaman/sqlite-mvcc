@@ -1,0 +1,244 @@
+;; Statement preparation and parameter binding.
+
+;; Resolve a real table in the connection's catalogs. The checked resolver
+;; handles aliases, subqueries and CTE shadowing before calling us.
+(export-c (mvcc_implicit_rowid_missing [db : (Ptr sqlite3)]
+           [schema : (Ptr u8)] [ns : u64] [name : (Ptr u8)] [nt : u64]
+           [col : (Ptr u8)] [nc : u64]) -> bool
+  (when (or (not db) (not nt) (not nc)) (return #f))
+  (var [tm : (Ptr TableMeta)] null)
+  (if (and ns (not (ci-eq schema "main")))
+    (block
+      (var [adb : (Ptr AttachedDb)] (db-find-attached db schema))
+      (when adb (set! tm (catalog-find-table (attached-get-catalog adb) name))))
+    (block
+      (when (and (not ns) db.temp-db)
+        (set! tm (catalog-find-table (attached-get-catalog db.temp-db) name)))
+      (unless tm (set! tm (catalog-find-table (db-get-catalog db) name)))))
+  (return (and tm tm.without-rowid (< (table-find-col tm col) 0))))
+
+;; Keep the callback ABI and lookup of the live temporary catalog here.
+(export-c (mvcc_authorizer_call [db : (Ptr sqlite3)] [action : i32]
+                                [a : (Ptr (Ptr u8))] [b : (Ptr (Ptr u8))]
+                                [schema : (Ptr (Ptr u8))]) -> i32
+  (return (invoke db.auth-cb db.auth-arg action (deref a) (deref b) (deref schema) null)))
+
+(export-c (mvcc_temp_view [db : (Ptr sqlite3)] [name : (Ptr (Ptr u8))]) -> bool
+  (return (and db.temp-db (catalog-find-view (attached-get-catalog db.temp-db) (deref name)))))
+
+(export-c (sqlite3_prepare_v3 [db : (Ptr sqlite3)] [zSql : (Ptr u8)] [nByte : i32]
+                            [prepFlags : u32] [ppStmt : (Ptr (Ptr sqlite3_stmt))]
+                            [pzTail : (Ptr (Ptr u8))]) -> i32
+  (when (or (not db) (not ppStmt)) (return SQLITE_MISUSE))
+  (set! (deref ppStmt) null)
+  (when (not db.sdb) (return SQLITE_MISUSE))
+  (when (not zSql)
+    (when pzTail (set! (deref pzTail) null))
+    (return SQLITE_OK))
+  (var [len : u64] (if (< nByte 0) (strlen zSql) (cast u64 nByte)))
+  (db-clear-error db)
+  (var [perr : (Array u8 256)])
+  (set! (at perr 0) 0)
+  (var [parsed : SqlPrepared] (init 0))
+  (var [ast : (Ptr Stmt)]
+    (parse-stmt-from-sql db zSql len 0 #t perr (size-of perr) (addr parsed)))
+  (when (and (!= parsed.eof 0) (= (at perr 0) 0))
+    (when pzTail (set! (deref pzTail) (+ zSql len)))
+    (return SQLITE_OK))
+  (when (or (!= (at perr 0) 0) (and (not ast) (not parsed.literals)))
+    (mvcc_db_error db SQLITE_ERROR "%s" (if (at perr 0) perr "syntax error"))
+    (set! db.error-offset parsed.error-offset)
+    (stmt-free ast)
+    (mvcc_clear_literals (addr parsed.literals))
+    (return SQLITE_ERROR))
+  (when db.auth-cb
+    (var [name : (Ptr u8)] (if db.main-db-name db.main-db-name "main"))
+    (var [arc : i32] (mvcc_authorize db (addr parsed) name (strlen name)))
+    (when (= arc SQLITE_DENY)
+      (mvcc_db_error db SQLITE_AUTH "not authorized")
+      (stmt-free ast)
+      (mvcc_clear_literals (addr parsed.literals))
+      (return SQLITE_AUTH)))
+  (when pzTail (set! (deref pzTail) (+ zSql parsed.next)))
+  (var [ps : (Ptr sqlite3_stmt)] (cast (Ptr sqlite3_stmt) (xcalloc 1 (sizeof sqlite3_stmt))))
+  (set! ps.db db)
+  (set! ps.ast ast)
+  (set! ps.prep-flags prepFlags)
+  (set! ps.info parsed.info)
+  (if parsed.literals
+    (block
+      (set! ps.literal-row parsed.literals)
+      (set! ps.rs.ncols (cast i32 parsed.literals.row.width))
+      (set! ps.rs.rows (addr parsed.literals.row))
+      (set! ps.rs.nrows 1)
+      (set! ps.rs.borrowed-rows #t))
+    (block
+      (when parsed.info.cache-write
+        (set! ps.write-plan (xcalloc 1 (sizeof WritePlan))))
+      (when (> ast.n-params 0)
+        (mvcc_parameters_init (addr ps.parameters) (cast u64 ast.n-params)))))
+  (set! ps.next-stmt db.stmts-head)
+  (when db.stmts-head (set! db.stmts-head.prev-stmt ps))
+  (set! db.stmts-head ps)
+  (set! (deref ppStmt) ps)
+  (return SQLITE_OK))
+
+(export-c (sqlite3_prepare_v2 [db : (Ptr sqlite3)] [zSql : (Ptr u8)] [nByte : i32]
+                            [ppStmt : (Ptr (Ptr sqlite3_stmt))] [pzTail : (Ptr (Ptr u8))]) -> i32
+  (return (sqlite3_prepare_v3 db zSql nByte 0 ppStmt pzTail)))
+
+(export-c (sqlite3_prepare [db : (Ptr sqlite3)] [zSql : (Ptr u8)] [nByte : i32]
+                           [ppStmt : (Ptr (Ptr sqlite3_stmt))] [pzTail : (Ptr (Ptr u8))]) -> i32
+  (return (sqlite3_prepare_v3 db zSql nByte 0 ppStmt pzTail)))
+
+(export-c (sqlite3_bind_parameter_count [pStmt : (Ptr sqlite3_stmt)]) -> i32
+  (return (if pStmt (cast i32 pStmt.parameters.count) 0)))
+
+(export-c (sqlite3_bind_parameter_index [pStmt : (Ptr sqlite3_stmt)] [zName : (Ptr u8)]) -> i32
+  (when (or (not pStmt) (not zName) (not pStmt.ast)) (return 0))
+  (return (mvcc_parameter_index pStmt.ast zName (strlen zName))))
+
+(export-c (sqlite3_bind_parameter_name [pStmt : (Ptr sqlite3_stmt)] [idx : i32]) -> (Ptr u8)
+  (when (or (not pStmt) (not pStmt.ast) (< idx 1) (> idx pStmt.ast.n-params)) (return null))
+  (return (at pStmt.ast.param-names (- idx 1))))
+
+(export-c (sqlite3_clear_bindings [pStmt : (Ptr sqlite3_stmt)]) -> i32
+  (when (or (not pStmt) pStmt.stepping) (return SQLITE_MISUSE))
+  (mvcc_parameters_clear (addr pStmt.parameters))
+  (return SQLITE_OK))
+
+(define-fn (stmt-max-len [p : (Ptr sqlite3_stmt)]) -> u64
+  (return (if (and p p.db) (cast u64 (at p.db.limits SQLITE_LIMIT_LENGTH)) MVCC_MAX_LENGTH)))
+
+(define-fn (bind-range-error [p : (Ptr sqlite3_stmt)]) -> i32
+  (when p.db (mvcc_db_error p.db SQLITE_RANGE "column index out of range"))
+  (return SQLITE_RANGE))
+
+(define-fn (bind-size-error [p : (Ptr sqlite3_stmt)]) -> i32
+  (when p.db (mvcc_db_error p.db SQLITE_TOOBIG "string or blob too big"))
+  (return SQLITE_TOOBIG))
+
+;; Scalar slots hold POD values only; byte buffers stay owned by SqlParameters.
+(define-fn (bind-scalar-at [p : (Ptr sqlite3_stmt)] [idx : i32] [v : Val]) -> i32 #:inline always
+  (when (or (not p) p.stepping p.executed) (return SQLITE_MISUSE))
+  (var [slot : u64] (- (cast u64 idx) 1))
+  (when (or (< idx 1) (>= slot p.parameters.count)) (return (bind-range-error p)))
+  (set! (at p.parameters.slots slot) v)
+  (return SQLITE_OK))
+
+;; The caller lends the input for this call only. Rebinding a running
+;; statement could invalidate the parameters held by its active cursor.
+(define-fn (bind-val-at [p : (Ptr sqlite3_stmt)] [idx : i32] [v : Val]) -> i32
+  (when (or (not p) p.stepping p.executed) (return SQLITE_MISUSE))
+  (when (> v.len (stmt-max-len p))
+    (var [empty : Val] (val-null))
+    (unless (mvcc_parameter_set (addr p.parameters) idx (addr empty) (addr g_empty_byte))
+      (return (bind-range-error p)))
+    (return (bind-size-error p)))
+  (unless (mvcc_parameter_set (addr p.parameters) idx (addr v) (addr g_empty_byte))
+    (return (bind-range-error p)))
+  (return SQLITE_OK))
+
+(export-c (sqlite3_bind_null [pStmt : (Ptr sqlite3_stmt)] [idx : i32]) -> i32
+  (return (bind-scalar-at pStmt idx (val-null))))
+
+(export-c (sqlite3_bind_int [pStmt : (Ptr sqlite3_stmt)] [idx : i32] [val : i32]) -> i32
+  (return (bind-scalar-at pStmt idx (val-int (cast i64 val)))))
+
+(export-c (sqlite3_bind_int64 [pStmt : (Ptr sqlite3_stmt)] [idx : i32] [val : i64]) -> i32
+  (return (bind-scalar-at pStmt idx (val-int val))))
+
+(export-c (sqlite3_bind_double [pStmt : (Ptr sqlite3_stmt)] [idx : i32] [val : f64]) -> i32
+  (return (bind-scalar-at pStmt idx (val-real val))))
+
+(define-fn (bind-bytes [p : (Ptr sqlite3_stmt)] [idx : i32] [tag : i32] [data : (Ptr u8)] [n : u64]
+                       [destroy : (Callback ((Ptr u8)) Unit)]) -> i32
+  (unless data (return (sqlite3_bind_null p idx)))
+  (var [v : Val] (init (with type tag) (with borrowed #t) (with not-nul-terminated #t)
+                       (with s data) (with len n)))
+  (var [rc : i32] (bind-val-at p idx v))
+  (when (and destroy (!= destroy SQLITE_TRANSIENT)) (destroy data))
+  (return rc))
+
+(export-c (sqlite3_bind_text64 [pStmt : (Ptr sqlite3_stmt)] [idx : i32] [val : (Ptr u8)]
+                              [nBytes : u64] [destructor : (Callback ((Ptr u8)) Unit)]
+                              [encoding : u8]) -> i32
+  encoding
+  (return (bind-bytes pStmt idx SQLITE_TEXT val nBytes destructor)))
+
+(export-c (sqlite3_bind_text [pStmt : (Ptr sqlite3_stmt)] [idx : i32] [val : (Ptr u8)]
+                            [nBytes : i32] [destructor : (Callback ((Ptr u8)) Unit)]) -> i32
+  (var [n : u64] (if (and val (< nBytes 0)) (strlen val) (cast u64 nBytes)))
+  (return (bind-bytes pStmt idx SQLITE_TEXT val n destructor)))
+
+(export-c (sqlite3_bind_blob64 [pStmt : (Ptr sqlite3_stmt)] [idx : i32] [val : (Ptr u8)]
+                              [nBytes : u64] [destructor : (Callback ((Ptr u8)) Unit)]) -> i32
+  (return (bind-bytes pStmt idx SQLITE_BLOB val nBytes destructor)))
+
+(export-c (sqlite3_bind_blob [pStmt : (Ptr sqlite3_stmt)] [idx : i32] [val : (Ptr u8)]
+                            [nBytes : i32] [destructor : (Callback ((Ptr u8)) Unit)]) -> i32
+  (when (and val (< nBytes 0))
+    (when (and destructor (!= destructor SQLITE_TRANSIENT)) (destructor val))
+    (return SQLITE_MISUSE))
+  (return (bind-bytes pStmt idx SQLITE_BLOB val (cast u64 nBytes) destructor)))
+
+(export-c (sqlite3_bind_bool [pStmt : (Ptr sqlite3_stmt)] [idx : i32] [val : i32]) -> i32
+  (return (bind-scalar-at pStmt idx (val-bool (!= val 0)))))
+
+(export-c (sqlite3_bind_uuid [pStmt : (Ptr sqlite3_stmt)] [idx : i32] [uuid16 : (Ptr u8)]) -> i32
+  (when (not uuid16) (return (bind-scalar-at pStmt idx (val-null))))
+  (var [v : Val] (init (with type SQLITE_BLOB) (with subtype SUBTYPE_UUID)
+                       (with borrowed #t) (with not-nul-terminated #t)
+                       (with s uuid16) (with len 16)))
+  (return (bind-val-at pStmt idx v)))
+
+(export-c (sqlite3_bind_json [pStmt : (Ptr sqlite3_stmt)] [idx : i32] [json : (Ptr u8)]
+                            [nBytes : i32]) -> i32
+  (when (not json) (return (bind-scalar-at pStmt idx (val-null))))
+  (var [n : u64] (if (< nBytes 0) (cast u64 (strlen json)) (cast u64 nBytes)))
+  (when (> n (stmt-max-len pStmt))
+    (when (and pStmt pStmt.db)
+      (mvcc_db_error pStmt.db SQLITE_TOOBIG "string or blob too big"))
+    (return SQLITE_TOOBIG))
+  (when (= (mvcc_json_valid json n) 0)
+    (when (and pStmt pStmt.db)
+      (mvcc_db_error pStmt.db SQLITE_ERROR "malformed JSON"))
+    (return SQLITE_ERROR))
+  (var [v : Val] (init (with type SQLITE_TEXT) (with subtype SUBTYPE_JSON)
+                       (with borrowed #t) (with not-nul-terminated #t)
+                       (with s json) (with len n)))
+  (return (bind-val-at pStmt idx v)))
+
+(export-c (sqlite3_bind_array_json [pStmt : (Ptr sqlite3_stmt)] [idx : i32] [json : (Ptr u8)]
+                                   [nBytes : i32]) -> i32
+  (when (not json) (return (bind-scalar-at pStmt idx (val-null))))
+  (var [n : u64] (if (< nBytes 0) (cast u64 (strlen json)) (cast u64 nBytes)))
+  (when (> n (stmt-max-len pStmt))
+    (when (and pStmt pStmt.db)
+      (mvcc_db_error pStmt.db SQLITE_TOOBIG "string or blob too big"))
+    (return SQLITE_TOOBIG))
+  (var [av : Val] (val-null))
+  (var [ebuf : (Array u8 128)] (init 0))
+  (var [rc : i32]
+    (array-parse-json-text null ELEM_ANY 0 json n (addr av) ebuf (size-of ebuf)))
+  (when (!= rc SQLITE_OK)
+    (when (and pStmt pStmt.db)
+      (mvcc_db_error pStmt.db SQLITE_ERROR "%s" (if (at ebuf 0) ebuf "invalid JSON array")))
+    (return SQLITE_ERROR))
+  (var [brc : i32] (bind-val-at pStmt idx av))
+  (val-free (addr av))
+  (return brc))
+
+(export-c (sqlite3_bind_zeroblob64 [pStmt : (Ptr sqlite3_stmt)] [idx : i32] [n : u64]) -> i32
+  (when (or (not pStmt) pStmt.stepping pStmt.executed) (return SQLITE_MISUSE))
+  (when (> n (stmt-max-len pStmt)) (return (bind-size-error pStmt)))
+  (unless (mvcc_parameter_zeros (addr pStmt.parameters) idx n (addr g_empty_byte))
+    (return (bind-range-error pStmt)))
+  (return SQLITE_OK))
+
+(export-c (sqlite3_bind_zeroblob [pStmt : (Ptr sqlite3_stmt)] [idx : i32] [n : i32]) -> i32
+  (return (sqlite3_bind_zeroblob64 pStmt idx (if (> n 0) (cast u64 n) (u64 0)))))
+
+(export-c (sqlite3_bind_value [pStmt : (Ptr sqlite3_stmt)] [idx : i32]
+                             [pVal : (Ptr sqlite3_value)]) -> i32
+  (return (bind-val-at pStmt idx (if pVal pVal.val (val-null)))))

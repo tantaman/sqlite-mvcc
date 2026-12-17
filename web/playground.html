@@ -1,0 +1,1166 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>kvist(3) — Full-Screen CLI</title>
+  <meta name="description" content="Interactive freestanding wasm32 Kvist CLI running in your browser against local OPFS persistence and live Cloudflare R2 databases (5 GiB RO and live RW ETag CAS)." />
+  <meta name="theme-color" content="#0e0f0e" />
+  <link rel="canonical" href="https://kvistdb.org/playground" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Kvist" />
+  <meta property="og:title" content="Kvist — Interactive WebAssembly &amp; Cloudflare R2 CLI" />
+  <meta property="og:description" content="Run live SQL in your browser with freestanding wasm32 Kvist against local OPFS storage, a 5 GiB Cloudflare R2 database, or a multi-writer R2 CAS sandbox." />
+  <meta property="og:url" content="https://kvistdb.org/playground" />
+  <meta property="og:image" content="https://kvistdb.org/og-cli.png" />
+  <meta property="og:image:type" content="image/png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="Kvist interactive WebAssembly terminal querying a 5 GiB Cloudflare R2 database over HTTPS Range GETs." />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Kvist — Interactive WebAssembly &amp; Cloudflare R2 CLI" />
+  <meta name="twitter:description" content="Run live SQL in your browser with freestanding wasm32 Kvist against local OPFS storage, a 5 GiB Cloudflare R2 database, or a multi-writer R2 CAS sandbox." />
+  <meta name="twitter:image" content="https://kvistdb.org/og-cli.png" />
+  <meta name="twitter:image:alt" content="Kvist interactive WebAssembly terminal querying a 5 GiB Cloudflare R2 database over HTTPS Range GETs." />
+  <style>
+    :root {
+      color-scheme: dark;
+      --term-bg: #0e0f0e;
+      --term-bar: #151615;
+      --term-surface: #171917;
+      --term-active: #232623;
+      --term-rule: #252725;
+      --term-rule-strong: #343834;
+      --term-ink: #e4e5e1;
+      --term-muted: #868984;
+      --term-dim: #5d605b;
+      --dot-ok: #46b877;
+      --dot-warn: #cc9a3e;
+      --dot-err: #d96464;
+      --mono: ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: var(--term-bg);
+      color: var(--term-ink);
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      -webkit-font-smoothing: antialiased;
+      overflow: hidden;
+    }
+
+    .app {
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+    }
+
+    /* Top bar: back link + live status on left, source switcher on right */
+    .cli-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 9px 14px;
+      background: var(--term-bar);
+      border-bottom: 1px solid var(--term-rule);
+      font-size: 12px;
+    }
+
+    .cli-bar-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      color: var(--term-muted);
+    }
+
+    .back-link {
+      color: var(--term-muted);
+      text-decoration: none;
+      padding-right: 10px;
+      border-right: 1px solid var(--term-rule);
+    }
+
+    .back-link:hover {
+      color: var(--term-ink);
+      text-decoration: underline;
+      text-underline-offset: 3px;
+    }
+
+    .live-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--dot-warn);
+      flex-shrink: 0;
+    }
+
+    .live-dot.ready { background: var(--dot-ok); }
+    .live-dot.err { background: var(--dot-err); }
+
+    .cli-sources {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+
+    .cli-src {
+      appearance: none;
+      background: transparent;
+      color: var(--term-muted);
+      border: 1px solid transparent;
+      border-radius: 3px;
+      padding: 3px 9px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      cursor: pointer;
+    }
+
+    .cli-src:hover:not(:disabled) {
+      color: var(--term-ink);
+    }
+
+    .cli-src.active {
+      color: #ffffff;
+      background: var(--term-active);
+      border-color: var(--term-rule-strong);
+    }
+
+    .cli-src:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+
+    /* Subbar: example SQL chips on left, command actions on right */
+    .cli-subbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 7px 14px;
+      background: var(--term-bg);
+      border-bottom: 1px solid var(--term-rule);
+      font-size: 11.5px;
+    }
+
+    .cli-chips {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .cli-chip {
+      appearance: none;
+      background: var(--term-surface);
+      color: #cfd1cd;
+      border: 1px solid #2b2e2b;
+      border-radius: 3px;
+      padding: 2px 8px;
+      font-family: var(--mono);
+      font-size: 11px;
+      cursor: pointer;
+    }
+
+    .cli-chip:hover:not(:disabled) {
+      background: var(--term-active);
+      color: #ffffff;
+      border-color: #414541;
+    }
+
+    .cli-chip:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+
+    .cli-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 11px;
+      flex-wrap: wrap;
+    }
+
+    .cli-actions .sep {
+      width: 1px;
+      height: 12px;
+      background: var(--term-rule);
+    }
+
+    .cli-text-btn {
+      appearance: none;
+      border: none;
+      background: transparent;
+      padding: 0;
+      color: var(--term-muted);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      cursor: pointer;
+    }
+
+    .cli-text-btn:hover:not(:disabled) {
+      color: var(--term-ink);
+    }
+
+    .cli-text-btn.danger:hover:not(:disabled) {
+      color: var(--dot-err);
+    }
+
+    .cli-text-btn:disabled {
+      opacity: 0.35;
+      cursor: not-allowed;
+    }
+
+    /* Terminal output & prompt */
+    .terminal {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px 16px 20px;
+      font-size: 13px;
+      line-height: 1.54;
+      cursor: text;
+    }
+
+    .line {
+      white-space: pre-wrap;
+      word-break: break-word;
+      margin: 0;
+    }
+
+    .line.system { color: var(--term-muted); }
+    .line.system .hi { color: var(--term-ink); }
+    .line.system .ok { color: #8fd1a8; }
+    .line.system code {
+      color: var(--term-ink);
+      background: var(--term-surface);
+      padding: 0 4px;
+      border-radius: 2px;
+    }
+    .line.cmd { color: #ffffff; margin-top: 6px; }
+    .line.cmd .prompt-tag { color: var(--term-muted); user-select: none; }
+    .line.stdout { color: #d6d8d4; }
+    .line.stderr { color: #e28080; }
+    .line.timing { color: var(--term-dim); font-size: 11px; margin-bottom: 4px; }
+
+    .input-row {
+      display: flex;
+      align-items: baseline;
+      margin-top: 6px;
+    }
+
+    .prompt-label {
+      color: var(--term-muted);
+      white-space: pre;
+      user-select: none;
+      flex-shrink: 0;
+    }
+
+    #cli-input {
+      flex: 1;
+      min-width: 0;
+      background: transparent;
+      border: none;
+      outline: none;
+      color: #ffffff;
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.54;
+      padding: 0;
+      margin: 0;
+      caret-color: #ffffff;
+    }
+
+    #cli-input::placeholder {
+      color: var(--term-dim);
+    }
+
+    .ac-hint {
+      margin-top: 3px;
+      padding-left: 13ch;
+      font-size: 11px;
+      color: var(--term-dim);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      user-select: none;
+    }
+
+    .ac-hint strong {
+      color: var(--term-muted);
+      font-weight: 600;
+    }
+
+    /* Footer status bar */
+    footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 7px 14px;
+      background: var(--term-bar);
+      border-top: 1px solid var(--term-rule);
+      font-size: 11.5px;
+      color: var(--term-muted);
+    }
+
+    footer strong {
+      color: var(--term-ink);
+      font-weight: 500;
+    }
+
+    footer .keys {
+      color: var(--term-dim);
+    }
+
+    footer .keys kbd {
+      color: var(--term-muted);
+      font-family: var(--mono);
+    }
+
+    @media (max-width: 640px) {
+      footer .keys {
+        display: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="cli-bar">
+      <div class="cli-bar-left">
+        <a class="back-link" href="./" title="Back to kvist(3) manual">&larr; kvist(3)</a>
+        <a class="back-link" href="./agents.html" title="Open Agentic Search &amp; Branching Studio">agents&#8599;</a>
+        <a class="back-link" href="./codedb.html" title="Open CodeDB &amp; Z3 Proof Studio">codedb&#8599;</a>
+        <a class="back-link" href="https://github.com/tantaman/lang-maker/" target="_blank" rel="noopener noreferrer" title="Source repository on GitHub">github&#8599;</a>
+        <span id="status-dot" class="live-dot" aria-hidden="true"></span>
+        <span id="version-label">wasm32</span>
+      </div>
+
+      <div class="cli-sources" role="tablist" aria-label="Database source">
+        <button type="button" class="cli-src active" data-source="local" role="tab" aria-selected="true" disabled>local (opfs)</button>
+        <button type="button" class="cli-src" data-source="r2-5g" role="tab" aria-selected="false" disabled>r2 5g (ro)</button>
+        <button type="button" class="cli-src" data-source="r2-rw" role="tab" aria-selected="false" disabled>r2 live (rw cas)</button>
+        <button type="button" class="cli-src" data-source="r2-demo" role="tab" aria-selected="false" disabled>r2 demo (ro)</button>
+      </div>
+    </header>
+
+    <div class="cli-subbar">
+      <div id="chips" class="cli-chips" aria-label="Example SQL queries"></div>
+
+      <div class="cli-actions">
+        <button type="button" class="cli-text-btn" data-cmd=".tables" disabled>.tables</button>
+        <button type="button" class="cli-text-btn" data-cmd=".schema" disabled>.schema</button>
+        <button type="button" class="cli-text-btn" data-cmd=".stats" disabled>.stats</button>
+        <button type="button" class="cli-text-btn" id="btn-checkpoint" data-cmd=".checkpoint" disabled>.checkpoint</button>
+        <button type="button" class="cli-text-btn" id="btn-sync" data-cmd=".sync" style="display:none" disabled>.sync</button>
+        <button type="button" class="cli-text-btn" id="btn-mode" title="Cycle output mode: box / list / csv" disabled>mode:box</button>
+        <span class="sep" aria-hidden="true"></span>
+        <button type="button" class="cli-text-btn" id="btn-restart" title="Destroy WASM instance and reopen from persisted storage" disabled>restart</button>
+        <button type="button" class="cli-text-btn" id="btn-reload" title="Reload browser tab to verify persistence" disabled>reload</button>
+        <button type="button" class="cli-text-btn" id="btn-download" title="Download the persisted CoW .db binary file" disabled>download</button>
+        <button type="button" class="cli-text-btn" id="btn-clear" disabled>clear</button>
+        <button type="button" class="cli-text-btn danger" id="btn-reset" title="Delete persisted DB file and start fresh" disabled>reset</button>
+      </div>
+    </div>
+
+    <main id="terminal" class="terminal" aria-label="Kvist interactive terminal">
+      <div id="output"></div>
+      <div class="input-row">
+        <span id="prompt-label" class="prompt-label">kvist&gt; </span>
+        <input id="cli-input" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="SQL or .help (Tab to autocomplete)..." disabled />
+      </div>
+      <div id="ac-hint" class="ac-hint"></div>
+    </main>
+
+    <footer>
+      <div id="status-line">loading sqlite_mvcc.wasm...</div>
+      <div class="keys">
+        <kbd>Enter</kbd> run &middot; <kbd>Tab</kbd> autocomplete &middot; <kbd>&uarr;/&darr;</kbd> history &middot; <kbd>Ctrl+C</kbd> cancel &middot; <kbd>Ctrl+L</kbd> clear &middot; <kbd>.help</kbd>
+      </div>
+    </footer>
+  </div>
+
+  <script type="module">
+    const HISTORY_KEY = "lang-maker-sqlite-mvcc-history-v1";
+    const MAX_HISTORY = 200;
+    const MODES = ["box", "list", "csv"];
+    const LOCAL_DB_PATH = "/demo.db";
+    const URL_PARAMS = new URLSearchParams(window.location.search);
+    const R2_RW_URI =
+      URL_PARAMS.get("r2_rw") ||
+      "s3://sqlite-mvcc-r2-proxy.tantaman.workers.dev/rw?rw=1";
+    const R2_5G_URI =
+      URL_PARAMS.get("r2") ||
+      "s3://pub-7c3b7e7967da444b8134e8008fb63e8b.r2.dev/issues5g";
+    const R2_DEMO_URI = "s3://pub-7c3b7e7967da444b8134e8008fb63e8b.r2.dev/demo";
+    const TAB_TAG = `tab-${Math.random().toString(36).slice(2, 6)}`;
+
+    function resolveInitialSource() {
+      const raw = (URL_PARAMS.get("source") || "").trim().toLowerCase();
+      if (raw === "r2-5g" || raw === "5g" || raw === "5gb" || raw === "big5g" || raw === "issues5g" || raw === "issues") return "r2-5g";
+      if (raw === "r2-demo" || raw === "demo" || raw === "ro") return "r2-demo";
+      if (raw === "r2-rw" || raw === "rw" || raw === "cas") return "r2-rw";
+      return "local";
+    }
+
+    function sourceToDbPath(src) {
+      if (src === "r2-rw") return R2_RW_URI;
+      if (src === "r2-5g") return R2_5G_URI;
+      if (src === "r2-demo") return R2_DEMO_URI;
+      return LOCAL_DB_PATH;
+    }
+
+    function syncSourceToUrl(src) {
+      try {
+        const u = new URL(window.location.href);
+        if (!src || src === "local") u.searchParams.delete("source");
+        else u.searchParams.set("source", src);
+        window.history.replaceState(null, "", u.toString());
+      } catch {}
+    }
+
+    const CHIPS_BY_SOURCE = {
+      local: [
+        {
+          label: "seed demo",
+          run: true,
+          shortLabel: "-- Seed notes table, index, and 3 rows",
+          sql: [
+            "CREATE TABLE IF NOT EXISTS notes (",
+            "  id INTEGER PRIMARY KEY,",
+            "  title TEXT NOT NULL,",
+            "  tags TEXT DEFAULT '[]',",
+            "  created_at TEXT DEFAULT (datetime('now'))",
+            ");",
+            "CREATE INDEX IF NOT EXISTS idx_notes_title ON notes(title);",
+            "INSERT OR REPLACE INTO notes (id, title, tags) VALUES",
+            "  (1, 'Compiled from #lang bedrock', '[\"wasm32\",\"z3-proven\"]'),",
+            "  (2, 'Persisted via CoW 4 KiB pages', '[\"opfs\",\"mvcc\"]'),",
+            "  (3, 'Reload the tab - rows survive!', '[\"durable\",\"cli\"]');",
+            "SELECT id, title, json_extract(tags, '$[0]') AS tag, created_at FROM notes ORDER BY id;",
+          ].join("\n"),
+        },
+        {
+          label: "recursive cte",
+          run: true,
+          sql: "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n < 8) SELECT n, n*n AS sq FROM seq;",
+        },
+        {
+          label: "explain",
+          run: true,
+          sql: "EXPLAIN QUERY PLAN SELECT id, title FROM notes WHERE title LIKE 'Persisted%';",
+        },
+        {
+          label: "code FTS",
+          run: true,
+          shortLabel: "-- Code-aware FTS (camelCase / snake_case / ::)",
+          sql: [
+            "CREATE TABLE IF NOT EXISTS code_idx (id INTEGER PRIMARY KEY, path TEXT, src TEXT);",
+            "CREATE INDEX IF NOT EXISTS idx_code ON code_idx USING fts(path, src) WITH (tokenizer='code');",
+            "INSERT OR REPLACE INTO code_idx VALUES",
+            "  (1, 'sqlite/engine/vec.brk', 'define-fn parseHTTPRequest_v2 kbtree_scan_range std::vec::Vec'),",
+            "  (2, 'src/net/http_router.rs', 'async fn dispatchHTTP2Stream() { verifyJWT_token(); }');",
+            "SELECT id, path, fts_highlight(src, 'http', '[', ']', 'code') AS hit FROM code_idx WHERE fts_match('idx_code', 'http OR jwt');",
+          ].join("\n"),
+        },
+        {
+          label: "branch + merge",
+          run: true,
+          shortLabel: "-- SQL branching, AS OF diff & 3-way MERGE",
+          sql: [
+            "CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, title TEXT NOT NULL, tags TEXT DEFAULT '[]', created_at TEXT DEFAULT (datetime('now')));",
+            "INSERT OR IGNORE INTO notes (id, title, tags) VALUES (1, 'Compiled from #lang bedrock', '[\"wasm32\"]');",
+            "CREATE SNAPSHOT IF NOT EXISTS v0;",
+            "CREATE BRANCH IF NOT EXISTS agent_a;",
+            "USE BRANCH agent_a;",
+            "INSERT OR REPLACE INTO notes (id, title, tags) VALUES (10, 'Agent A Patch', '[\"branch\",\"merge\"]');",
+            "USE BRANCH main;",
+            "SELECT * FROM branch_diff('main', 'agent_a');",
+            "SELECT * FROM branch_merge_preview('agent_a');",
+            "MERGE BRANCH agent_a;",
+            "SELECT name, parent, is_current FROM db_branches();",
+          ].join("\n"),
+        },
+      ],
+      "r2-5g": [
+        {
+          label: "top repos",
+          run: true,
+          sql: "SELECT id, slug, open_issues, total_issues, total_comments FROM projects ORDER BY total_issues DESC LIMIT 10;",
+        },
+        {
+          label: "llvm open",
+          run: true,
+          sql: "SELECT number, state, title, created_at FROM issues WHERE project_id = (SELECT id FROM projects WHERE slug = 'llvm/llvm-project') AND state = 'open' ORDER BY created_at DESC LIMIT 10;",
+        },
+        {
+          label: "code FTS",
+          run: true,
+          sql: "SELECT i.id, (SELECT slug FROM projects WHERE id = i.project_id) AS repo, i.number, ROUND(fts_bm25('idx_issues_fts', 'segfault'), 2) AS bm25, i.title FROM issues i WHERE fts_match('idx_issues_fts', 'segfault', 10) ORDER BY bm25 DESC LIMIT 10;",
+        },
+        {
+          label: "llvm thread",
+          run: true,
+          sql: "SELECT (SELECT login FROM users WHERE id = c.author_id) AS author, c.created_at, c.body FROM (SELECT author_id, created_at, body FROM comments WHERE issue_id = (SELECT id FROM issues WHERE project_id = (SELECT id FROM projects WHERE slug = 'llvm/llvm-project') AND number = 80195) ORDER BY created_at ASC LIMIT 10) c;",
+        },
+        {
+          label: "newest",
+          run: true,
+          sql: "SELECT t.id, (SELECT slug FROM projects WHERE id = t.project_id) AS repo, t.number, t.state, t.title, t.created_at FROM (SELECT id, project_id, number, state, title, created_at FROM issues ORDER BY created_at DESC LIMIT 8) t;",
+        },
+      ],
+      "r2-rw": [
+        {
+          label: "+1 click",
+          run: false,
+          sql: `UPDATE counters SET value = value + 1, updated_by = '${TAB_TAG}', updated_at = datetime('now') WHERE name = 'global_clicks';`,
+        },
+        {
+          label: "alice -> bob",
+          run: false,
+          sql: "BEGIN; UPDATE accounts SET balance = balance - 10 WHERE name = 'Alice'; UPDATE accounts SET balance = balance + 10 WHERE name = 'Bob'; COMMIT;",
+        },
+        {
+          label: "charlie -> dave",
+          run: false,
+          sql: "BEGIN; UPDATE accounts SET balance = balance - 10 WHERE name = 'Charlie'; UPDATE accounts SET balance = balance + 10 WHERE name = 'Dave'; COMMIT;",
+        },
+        {
+          label: "guestbook",
+          run: false,
+          sql: `INSERT INTO guestbook (author, message) VALUES ('${TAB_TAG}', 'Hello from ${TAB_TAG}!');`,
+        },
+        {
+          label: "select state",
+          run: true,
+          sql: "SELECT * FROM accounts ORDER BY id; SELECT * FROM counters ORDER BY name; SELECT id, author, message, created_at FROM guestbook ORDER BY id DESC LIMIT 8;",
+        },
+      ],
+      "r2-demo": [
+        {
+          label: "projects",
+          run: true,
+          sql: "SELECT id, slug, language, stars FROM projects ORDER BY stars DESC;",
+        },
+        {
+          label: "telemetry join",
+          run: true,
+          sql: "SELECT p.slug, r.name, p.stars, COUNT(t.id) AS samples FROM projects p JOIN regions r ON r.code = p.region JOIN telemetry t ON t.project_id = p.id GROUP BY p.id ORDER BY p.stars DESC;",
+        },
+      ],
+    };
+
+    const $dot = document.getElementById("status-dot");
+    const $ver = document.getElementById("version-label");
+    const $chips = document.getElementById("chips");
+    const $btnCheckpoint = document.getElementById("btn-checkpoint");
+    const $btnSync = document.getElementById("btn-sync");
+    const $btnMode = document.getElementById("btn-mode");
+    const $btnRestart = document.getElementById("btn-restart");
+    const $btnReload = document.getElementById("btn-reload");
+    const $btnDownload = document.getElementById("btn-download");
+    const $btnClear = document.getElementById("btn-clear");
+    const $btnReset = document.getElementById("btn-reset");
+    const $term = document.getElementById("terminal");
+    const $out = document.getElementById("output");
+    const $prompt = document.getElementById("prompt-label");
+    const $input = document.getElementById("cli-input");
+    const $acHint = document.getElementById("ac-hint");
+    const $statusLine = document.getElementById("status-line");
+
+    const worker = new Worker("./worker.js", { type: "module" });
+    let nextMsgId = 1;
+    const pending = new Map();
+    let busy = true;
+    let currentSource = resolveInitialSource();
+    let currentMode = "box";
+    let lastStatus = null;
+    let acCycleIdx = 0;
+    let acLastPrefix = null;
+
+    let history = [];
+    try {
+      const saved = JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]");
+      if (Array.isArray(saved)) history = saved.slice(-MAX_HISTORY);
+    } catch {}
+    let histIdx = history.length;
+    let draftLine = "";
+
+    function escHtml(s) {
+      return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    }
+
+    function fmtBytes(n) {
+      if (!Number.isFinite(n) || n < 0) return "0 B";
+      if (n < 1024) return `${n} B`;
+      if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+      return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+    }
+
+    function rpc(type, payload = {}) {
+      const id = nextMsgId++;
+      return new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+        worker.postMessage({ id, type, ...payload });
+      });
+    }
+
+    function scrollBottom() {
+      $term.scrollTop = $term.scrollHeight;
+    }
+
+    function appendLine(cls, text) {
+      const div = document.createElement("div");
+      div.className = `line ${cls}`;
+      div.textContent = text;
+      $out.appendChild(div);
+      scrollBottom();
+    }
+
+    function appendSystemHtml(html) {
+      const div = document.createElement("div");
+      div.className = "line system";
+      div.innerHTML = html;
+      $out.appendChild(div);
+      scrollBottom();
+    }
+
+    function appendCmd(promptText, cmdText) {
+      const div = document.createElement("div");
+      div.className = "line cmd";
+      const sp = document.createElement("span");
+      sp.className = "prompt-tag";
+      sp.textContent = promptText;
+      div.appendChild(sp);
+      div.appendChild(document.createTextNode(cmdText));
+      $out.appendChild(div);
+      scrollBottom();
+    }
+
+    function renderChunks(chunks) {
+      if (!chunks || chunks.length === 0) return;
+      let curStream = chunks[0].stream;
+      let buf = "";
+      const flush = () => {
+        if (!buf) return;
+        const trimmed = buf.endsWith("\n") ? buf.slice(0, -1) : buf;
+        appendLine(curStream === 1 ? "stdout" : "stderr", trimmed);
+        buf = "";
+      };
+      for (const c of chunks) {
+        if (c.stream !== curStream) {
+          flush();
+          curStream = c.stream;
+        }
+        buf += c.text;
+      }
+      flush();
+    }
+
+    function formatTiming(res) {
+      let s = `${res.elapsedMs.toFixed(2)} ms`;
+      const q = res.r2Query;
+      if (q && (q.gets > 0 || q.cacheHits > 0 || q.casPuts > 0 || q.casConflicts > 0 || q.segPuts > 0)) {
+        const parts = [];
+        if (q.casPuts > 0) parts.push(`${q.casPuts} CAS PUT`);
+        if (q.segPuts > 0) parts.push(`${q.segPuts} seg PUT`);
+        if (q.casConflicts > 0) parts.push(`${q.casConflicts} 412 retry`);
+        if (q.gets > 0) parts.push(`${q.gets} R2 GET`);
+        if (q.bytes > 0) parts.push(`${fmtBytes(q.bytes)}`);
+        if (q.cacheHits > 0) parts.push(`${q.cacheHits} cache hit`);
+        s += ` · ${parts.join(" · ")}`;
+      }
+      const lim = res.r2Limit;
+      if (lim) {
+        if (lim.clampedFrom !== null && lim.clampedFrom !== undefined && lim.clampedFrom !== "expr") {
+          s += ` · LIMIT ${lim.clampedFrom} → ${lim.maxRows}`;
+        } else if (lim.truncated) {
+          s += ` · capped at ${lim.maxRows} rows`;
+        } else if (lim.clampedFrom === "expr") {
+          s += ` · max ${lim.maxRows} rows`;
+        }
+      }
+      return `(${s})`;
+    }
+
+    function syncSourceButtons() {
+      document.querySelectorAll(".cli-src").forEach((btn) => {
+        const on = btn.dataset.source === currentSource;
+        btn.classList.toggle("active", on);
+        btn.setAttribute("aria-selected", String(on));
+      });
+    }
+
+    function renderChips() {
+      const list = CHIPS_BY_SOURCE[currentSource] || [];
+      $chips.innerHTML = "";
+      for (const item of list) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "cli-chip";
+        btn.textContent = item.label;
+        btn.disabled = busy;
+        btn.addEventListener("click", () => {
+          if (busy) return;
+          if (item.run) {
+            runQuick(item.sql, item.shortLabel || item.sql);
+          } else {
+            $input.value = item.sql;
+            acLastPrefix = null;
+            acCycleIdx = 0;
+            $input.focus();
+            $input.setSelectionRange($input.value.length, $input.value.length);
+            refreshAcHint();
+          }
+        });
+        $chips.appendChild(btn);
+      }
+    }
+
+    function getMatchingSnippets(val) {
+      const list = CHIPS_BY_SOURCE[currentSource] || [];
+      const q = String(val || "").trim().toLowerCase();
+      if (!q) return list;
+      const starts = list.filter((item) => item.sql.toLowerCase().startsWith(q));
+      if (starts.length > 0) return starts;
+      return list.filter(
+        (item) => item.sql.toLowerCase().includes(q) || item.label.toLowerCase().includes(q)
+      );
+    }
+
+    function refreshAcHint() {
+      const matches = getMatchingSnippets($input.value);
+      if (matches.length === 0 || ($input.value && matches[0].sql === $input.value)) {
+        $acHint.innerHTML = "";
+        return;
+      }
+      const next = matches[acCycleIdx % matches.length];
+      const preview = next.sql.replace(/\s+/g, " ").slice(0, 96);
+      $acHint.innerHTML = `<strong>Tab</strong> ${escHtml(preview)}`;
+    }
+
+    function updateStatus(st) {
+      if (!st) return;
+      lastStatus = st;
+      const isRemote = Boolean(st.isRemote || /^s3:\/\//i.test(st.dbPath || ""));
+      const isWritableRemote = Boolean(st.isWritableRemote || /\brw=1\b/i.test(st.dbPath || ""));
+
+      if (st.version) $ver.textContent = `kvist ${st.version} · wasm32`;
+
+      const peers = st.peers || 1;
+      const roleNote =
+        !isRemote && peers > 1
+          ? ` (${st.role === "follower" ? "shared" : "leader"} · ${peers} tabs)`
+          : "";
+      const shortDb = isRemote
+        ? st.dbPath.replace(/^s3:\/\/[^/]+\//i, "r2://").replace(/\?.*$/, "")
+        : st.dbPath;
+
+      if (isRemote && st.r2Stats) {
+        const capNote = st.r2MaxRows ? ` · limit <strong>${st.r2MaxRows}</strong>` : "";
+        if (isWritableRemote) {
+          $statusLine.innerHTML =
+            `<strong>${escHtml(shortDb)}</strong> · seq <strong>${st.stats.commitSeq}</strong> · ` +
+            `CAS PUT <strong>${st.r2Stats.casPuts || 0}</strong> · 412 retry <strong>${st.r2Stats.casConflicts || 0}</strong> · ` +
+            `fetched ${fmtBytes(st.r2Stats.httpBytes)}${capNote} · wasm ${(st.wasmBytes / (1024 * 1024)).toFixed(1)} MiB`;
+        } else {
+          $statusLine.innerHTML =
+            `<strong>${escHtml(shortDb)}</strong> · seq <strong>${st.stats.commitSeq}</strong> · ` +
+            `GET <strong>${st.r2Stats.httpGets}</strong> · cache hit <strong>${st.r2Stats.cacheHits}</strong> · ` +
+            `fetched ${fmtBytes(st.r2Stats.httpBytes)}${capNote} · wasm ${(st.wasmBytes / (1024 * 1024)).toFixed(1)} MiB`;
+        }
+      } else {
+        $statusLine.innerHTML =
+          `<strong>${escHtml(st.storage)}${escHtml(roleNote)}</strong> · ${escHtml(shortDb)} (${fmtBytes(st.dbBytes)}) · ` +
+          `seq <strong>${st.stats.commitSeq}</strong> · commits <strong>${st.stats.commits}</strong> · ` +
+          `fsyncs <strong>${st.stats.fsyncs}</strong> · wasm ${(st.wasmBytes / (1024 * 1024)).toFixed(1)} MiB`;
+      }
+
+      currentMode = st.mode || currentMode;
+      $btnMode.textContent = `mode:${currentMode}`;
+      $prompt.textContent = st.inContinuation ? "  ...> " : "kvist> ";
+
+      if (isRemote) {
+        currentSource = isWritableRemote ? "r2-rw" : (st.dbPath === R2_DEMO_URI ? "r2-demo" : "r2-5g");
+      } else {
+        currentSource = "local";
+      }
+      syncSourceButtons();
+      syncSourceToUrl(currentSource);
+      renderChips();
+
+      $btnSync.style.display = isRemote ? "" : "none";
+      $btnCheckpoint.style.display = isRemote ? "none" : "";
+      if (!busy) {
+        $btnDownload.disabled = isRemote;
+        $btnReset.disabled = isRemote;
+      }
+      refreshAcHint();
+    }
+
+    function setBusy(v) {
+      busy = v;
+      $input.disabled = v;
+      document.querySelectorAll(".cli-src, .cli-chip, .cli-text-btn").forEach((b) => {
+        b.disabled = v;
+      });
+      if (!v && lastStatus && (lastStatus.isRemote || /^s3:\/\//i.test(lastStatus.dbPath || ""))) {
+        $btnDownload.disabled = true;
+        $btnReset.disabled = true;
+      }
+      if (!v) $input.focus();
+    }
+
+    function pushHistory(line) {
+      const t = line.trim();
+      if (!t) return;
+      if (history[history.length - 1] !== line) {
+        history.push(line);
+        if (history.length > MAX_HISTORY) history = history.slice(-MAX_HISTORY);
+        try { localStorage.setItem(HISTORY_KEY, JSON.stringify(history)); } catch {}
+      }
+      histIdx = history.length;
+    }
+
+    async function runLine(line) {
+      const promptShown = $prompt.textContent;
+      appendCmd(promptShown, line);
+      pushHistory(line);
+      setBusy(true);
+      try {
+        const res = await rpc("evalLine", { line });
+        renderChunks(res.chunks);
+        if (res.evalStatus === 0 && line.trim() && !line.trim().startsWith(".")) {
+          appendLine("timing", formatTiming(res));
+        } else if (res.evalStatus === 2) {
+          appendLine("system", "Session stays open in browser; use restart or reset in toolbar.");
+        }
+        updateStatus(res.status);
+      } catch (e) {
+        appendLine("stderr", `Error: ${e.message}`);
+      } finally {
+        setBusy(false);
+      }
+    }
+
+    async function runQuick(cmd, label) {
+      if (busy) return;
+      appendCmd("kvist> ", label || cmd);
+      setBusy(true);
+      try {
+        const res = await rpc("exec", { input: cmd });
+        renderChunks(res.chunks);
+        if (!cmd.trim().startsWith(".")) {
+          appendLine("timing", formatTiming(res));
+        }
+        updateStatus(res.status);
+      } catch (e) {
+        appendLine("stderr", `Error: ${e.message}`);
+      } finally {
+        setBusy(false);
+      }
+    }
+
+    async function switchSource(val) {
+      if (busy) return;
+      const target = sourceToDbPath(val);
+      if (val === currentSource && lastStatus && lastStatus.dbPath === target) return;
+
+      setBusy(true);
+      currentSource = val;
+      syncSourceButtons();
+      appendSystemHtml(`opening <span class="hi">${escHtml(target)}</span>...`);
+      try {
+        const res = await rpc("exec", { input: `.open ${target}` });
+        renderChunks(res.chunks);
+        updateStatus(res.status);
+        const openedOk = res.status && res.status.dbPath === target;
+        if (!openedOk) {
+          if (res.status && (res.status.protocolVersion || 1) < 2) {
+            appendLine(
+              "stderr",
+              "Another open tab is running an older leader worker without R2 support. Reload other open tabs and retry."
+            );
+          }
+          return;
+        }
+        if (val === "r2-rw") {
+          appendSystemHtml(
+            `<span class="ok">connected</span> as <span class="hi">${escHtml(TAB_TAG)}</span> using optimistic ETag CAS (<code>If-Match</code>) + SSI. Click a chip above or press <strong>Tab</strong> to autocomplete a write.`
+          );
+          const view = await rpc("exec", { input: "SELECT * FROM accounts ORDER BY id; SELECT * FROM counters ORDER BY name;" });
+          renderChunks(view.chunks);
+          updateStatus(view.status);
+        } else if (val === "r2-5g") {
+          appendSystemHtml(
+            `<span class="ok">mounted</span> 5.5 GiB unpartitioned OSS issue tracker (117K repos · 410K issues · 357K comments · code FTS) via HTTPS Range GETs (0 credentials, max 50 rows/query).`
+          );
+        } else if (val === "r2-demo") {
+          const t = await rpc("exec", { input: ".tables" });
+          const tables = t.chunks.map((c) => c.text).join("").trim();
+          updateStatus(t.status);
+          if (tables) {
+            appendSystemHtml(`<span class="ok">mounted</span> tables: <span class="hi">${escHtml(tables)}</span>`);
+          }
+        }
+      } catch (e) {
+        appendLine("stderr", `Switch failed: ${e.message}`);
+      } finally {
+        setBusy(false);
+      }
+    }
+
+    worker.onmessage = (ev) => {
+      const msg = ev.data;
+      if (msg && msg.type === "event") {
+        if (msg.event === "statusUpdate") {
+          if (msg.status) updateStatus(msg.status);
+          else if (msg.partialStatus && lastStatus) updateStatus({ ...lastStatus, ...msg.partialStatus });
+        } else if (msg.event === "promoted") {
+          if (msg.status) updateStatus(msg.status);
+          appendSystemHtml(`<span class="ok">[failover]</span> promoted to shared ${escHtml(msg.status?.storage || "OPFS")} leader.`);
+        } else if (msg.event === "failover") {
+          if (msg.status) updateStatus(msg.status);
+          appendSystemHtml(`[failover] reconnected to active ${escHtml(msg.status?.storage || "OPFS")} leader.`);
+        } else if (msg.event === "error") {
+          appendLine("stderr", `Failover error: ${msg.error || "unknown"}`);
+        }
+        return;
+      }
+      const { id, ok, error, ...rest } = msg;
+      const entry = pending.get(id);
+      if (!entry) return;
+      pending.delete(id);
+      if (ok) entry.resolve(rest);
+      else entry.reject(new Error(error || "Worker error"));
+    };
+
+    window.addEventListener("pagehide", () => {
+      try { worker.postMessage({ type: "bye" }); } catch {}
+    });
+
+    worker.onerror = (err) => {
+      $dot.className = "live-dot err";
+      appendLine("stderr", `Worker error: ${err.message || err}`);
+    };
+
+    document.querySelectorAll(".cli-src").forEach((btn) => {
+      btn.addEventListener("click", () => switchSource(btn.dataset.source));
+    });
+
+    document.querySelectorAll("button[data-cmd]").forEach((btn) => {
+      btn.addEventListener("click", () => runQuick(btn.dataset.cmd));
+    });
+
+    $btnMode.addEventListener("click", () => {
+      const next = MODES[(MODES.indexOf(currentMode) + 1) % MODES.length];
+      runQuick(`.mode ${next}`);
+    });
+
+    $btnClear.addEventListener("click", () => {
+      $out.innerHTML = "";
+      $input.focus();
+    });
+
+    $btnRestart.addEventListener("click", async () => {
+      if (busy) return;
+      setBusy(true);
+      appendSystemHtml(`[restart] destroying wasm instance and reopening from persisted storage...`);
+      try {
+        const res = await rpc("restart");
+        renderChunks(res.chunks);
+        updateStatus(res.status);
+        appendSystemHtml(
+          `<span class="ok">[reopened]</span> mounted <span class="hi">${escHtml(res.status.dbPath)}</span> ` +
+          `(${fmtBytes(res.status.dbBytes)}) via ${escHtml(res.status.storage)}.`
+        );
+      } catch (e) {
+        appendLine("stderr", `Restart failed: ${e.message}`);
+      } finally {
+        setBusy(false);
+      }
+    });
+
+    $btnReload.addEventListener("click", () => {
+      window.location.reload();
+    });
+
+    $btnDownload.addEventListener("click", async () => {
+      if (busy) return;
+      setBusy(true);
+      try {
+        const res = await rpc("exportDb");
+        const blob = new Blob([res.bytes], { type: "application/octet-stream" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = res.filename || "demo.db";
+        a.click();
+        URL.revokeObjectURL(url);
+        appendLine("system", `downloaded ${res.filename} (${fmtBytes(res.bytes.byteLength)}).`);
+      } catch (e) {
+        appendLine("stderr", `Download failed: ${e.message}`);
+      } finally {
+        setBusy(false);
+      }
+    });
+
+    $btnReset.addEventListener("click", async () => {
+      if (busy) return;
+      setBusy(true);
+      try {
+        const res = await rpc("resetDb");
+        renderChunks(res.chunks);
+        updateStatus(res.status);
+        appendSystemHtml(`[reset] cleared local persisted file and opened fresh <span class="hi">${escHtml(res.status.dbPath)}</span>.`);
+      } catch (e) {
+        appendLine("stderr", `Reset failed: ${e.message}`);
+      } finally {
+        setBusy(false);
+      }
+    });
+
+    $input.addEventListener("input", () => {
+      acLastPrefix = null;
+      acCycleIdx = 0;
+      refreshAcHint();
+    });
+
+    $input.addEventListener("keydown", async (e) => {
+      if (busy) return;
+      if (e.key === "Tab") {
+        const prefix = acLastPrefix !== null ? acLastPrefix : $input.value;
+        const matches = getMatchingSnippets(prefix);
+        if (matches.length > 0) {
+          e.preventDefault();
+          if (acLastPrefix === null) {
+            acLastPrefix = $input.value;
+            acCycleIdx = 0;
+          }
+          const picked = matches[acCycleIdx % matches.length];
+          acCycleIdx = (acCycleIdx + 1) % matches.length;
+          $input.value = picked.sql.replace(/\n/g, " ");
+          $input.setSelectionRange($input.value.length, $input.value.length);
+          refreshAcHint();
+        }
+        return;
+      }
+      if (e.key === "Enter") {
+        e.preventDefault();
+        const line = $input.value;
+        $input.value = "";
+        draftLine = "";
+        acLastPrefix = null;
+        acCycleIdx = 0;
+        refreshAcHint();
+        await runLine(line);
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (histIdx === history.length) draftLine = $input.value;
+        if (histIdx > 0) {
+          histIdx--;
+          $input.value = history[histIdx];
+        }
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (histIdx < history.length) {
+          histIdx++;
+          $input.value = histIdx === history.length ? draftLine : history[histIdx];
+        }
+      } else if (e.ctrlKey && e.key.toLowerCase() === "c") {
+        e.preventDefault();
+        appendCmd($prompt.textContent, `${$input.value}^C`);
+        $input.value = "";
+        const res = await rpc("resetBuffer");
+        updateStatus(res.status);
+      } else if (e.ctrlKey && e.key.toLowerCase() === "l") {
+        e.preventDefault();
+        $out.innerHTML = "";
+      }
+    });
+
+    $input.addEventListener("paste", async (e) => {
+      const text = e.clipboardData?.getData("text");
+      if (!text || !text.includes("\n")) return;
+      e.preventDefault();
+      const lines = ($input.value + text).replace(/\r\n/g, "\n").split("\n");
+      $input.value = "";
+      for (const ln of lines) {
+        await runLine(ln);
+      }
+    });
+
+    $term.addEventListener("click", () => {
+      const sel = window.getSelection();
+      if (sel && sel.toString().length > 0) return;
+      if (!busy) $input.focus();
+    });
+
+    // Boot
+    (async () => {
+      syncSourceButtons();
+      renderChips();
+      try {
+        const initDbPath = sourceToDbPath(currentSource);
+        const res = await rpc("init", {
+          wasmUrl: "./sqlite_mvcc.wasm",
+          dbPath: initDbPath,
+          mode: "box",
+        });
+        updateStatus(res.status);
+        renderChunks(res.chunks);
+        const roleDesc =
+          !res.status.isRemote && res.status.role === "follower"
+            ? ` (shared via leader tab, ${res.status.peers || 2} tabs)`
+            : "";
+        appendSystemHtml(
+          `kvist <span class="hi">${escHtml(res.status.version)}</span> (freestanding wasm32, ${fmtBytes(res.wasmModuleBytes)}) ` +
+          `mounted <span class="hi">${escHtml(res.status.dbPath)}</span> (${fmtBytes(res.status.dbBytes)}) ` +
+          `via <span class="ok">${escHtml(res.status.storage)}</span>${escHtml(roleDesc)}.`
+        );
+
+        if (currentSource === "r2-rw") {
+          appendSystemHtml(
+            `<span class="ok">connected</span> as <span class="hi">${escHtml(TAB_TAG)}</span> using optimistic ETag CAS (<code>If-Match</code>) + SSI.`
+          );
+          const view = await rpc("exec", { input: "SELECT * FROM accounts ORDER BY id; SELECT * FROM counters ORDER BY name;" });
+          renderChunks(view.chunks);
+          updateStatus(view.status);
+        } else if (currentSource === "r2-5g") {
+          appendSystemHtml(
+            `<span class="ok">mounted</span> 5.5 GiB unpartitioned OSS issue tracker (117K repos · 410K issues · 357K comments · code FTS) via HTTPS Range GETs (0 credentials, max 50 rows/query).`
+          );
+        } else if (currentSource === "r2-demo") {
+          const t = await rpc("exec", { input: ".tables" });
+          const tables = t.chunks.map((c) => c.text).join("").trim();
+          updateStatus(t.status);
+          if (tables) appendSystemHtml(`<span class="ok">mounted</span> tables: <span class="hi">${escHtml(tables)}</span>`);
+        } else {
+          const t = await rpc("exec", { input: ".tables" });
+          const existingTables = t.chunks.map((c) => c.text).join("").trim();
+          if (existingTables) {
+            appendSystemHtml(`<span class="ok">recovered</span> existing tables: <span class="hi">${escHtml(existingTables)}</span>`);
+          } else {
+            appendSystemHtml(`click <span class="hi">seed demo</span> above, switch to <span class="hi">r2 5g</span>, or enter SQL.`);
+          }
+          updateStatus(t.status);
+        }
+        $dot.className = "live-dot ready";
+        setBusy(false);
+      } catch (e) {
+        $dot.className = "live-dot err";
+        appendLine("stderr", `Boot failed: ${e.message}`);
+      }
+    })();
+  </script>
+</body>
+</html>

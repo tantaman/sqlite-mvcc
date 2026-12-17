@@ -1,0 +1,7 @@
+(set-logic QF_BV)
+(declare-const n (_ BitVec 64)) (declare-const off (_ BitVec 64))
+(assert (bvuge n #x0000000000000008))
+(assert (bvule (bvadd off #x0000000000000002) n))
+(assert (not (and (bvult #x0000000000000000 n) (bvult #x0000000000000001 n) (bvult off n)
+  (bvugt (bvadd off #x0000000000000001) off) (bvult (bvadd off #x0000000000000001) n))))
+(check-sat) (get-model)

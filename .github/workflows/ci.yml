@@ -1,0 +1,458 @@
+name: CI (Linux x86_64, Linux ARM64, macOS ARM64)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            platform: linux
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            platform: linux
+          - name: macos-arm64
+            os: macos-15
+            platform: macos
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install toolchain (Linux)
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            clang \
+            lld \
+            libsqlite3-dev \
+            sqlite3 \
+            racket \
+            python3-venv
+          CLANG_VER=$(clang -dumpversion | cut -d. -f1)
+          sudo apt-get install -y "libclang-rt-${CLANG_VER}-dev"
+          python3 -m venv /tmp/z3-venv
+          /tmp/z3-venv/bin/pip install --quiet z3-solver
+          echo "/tmp/z3-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Install toolchain (macOS)
+        if: matrix.platform == 'macos'
+        run: |
+          brew install minimal-racket z3
+          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+          sudo /usr/sbin/DevToolsSecurity -enable || true
+          sudo dscl . -append /Groups/_developer GroupMembership "$USER" || true
+          # Probe whether `leaks --atExit` works non-interactively on this runner;
+          # on headless macOS VMs where `leaks` blocks on authorization/SIP, avoid
+          # hanging for the full job timeout (ASan/TSan/UBSan still run in full).
+          python3 - <<'PY'
+          import os, subprocess
+          with open("/tmp/leaks_probe.c", "w") as f:
+              f.write("#include <stdlib.h>\nint main(void){void *p=malloc(16);free(p);return 0;}\n")
+          subprocess.check_call(["clang", "-O0", "/tmp/leaks_probe.c", "-o", "/tmp/leaks_probe"])
+          ok = False
+          try:
+              r = subprocess.run(
+                  ["/usr/bin/leaks", "--atExit", "--", "/tmp/leaks_probe"],
+                  capture_output=True, text=True, timeout=15
+              )
+              ok = (r.returncode == 0 and "0 leaks" in (r.stdout + r.stderr))
+              print("leaks probe rc=", r.returncode, "ok=", ok)
+          except subprocess.TimeoutExpired:
+              print("leaks probe timed out after 15s; disabling macOS leaks --atExit for this job")
+              subprocess.run(["pkill", "-9", "-x", "leaks_probe"], check=False)
+          except Exception as e:
+              print("leaks probe failed:", e)
+          if not ok:
+              env_path = os.environ.get("GITHUB_ENV")
+              if env_path:
+                  with open(env_path, "a") as ef:
+                      ef.write("BEDROCK_SKIP_MACOS_LEAKS=1\n")
+          PY
+          rm -f /tmp/leaks_probe.c /tmp/leaks_probe
+
+      - name: Ensure Rust toolchain (cargo / rustc)
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Verify toolchain versions
+        run: |
+          uname -a
+          rustc --version
+          cargo --version
+          clang --version
+          racket --version
+          z3 --version
+          sqlite3 --version
+
+      - name: Build and test Rust compiler (bedrockc)
+        run: |
+          cargo build --release --manifest-path compiler/Cargo.toml
+          cargo test --manifest-path compiler/Cargo.toml
+
+      - name: Audit safety invariants (0 bedrock/unsafe in core modules)
+        run: |
+          if grep -nE 'bedrock/unsafe|\((unsafe|import-c)([[:space:]]|$)' \
+            sqlite/bytes.rkt \
+            sqlite/ext-api.rkt \
+            sqlite/ext-values.rkt \
+            sqlite/ext-result.rkt \
+            sqlite/ext-date.rkt \
+            sqlite/ext-format.rkt \
+            sqlite/ext-json.rkt \
+            sqlite/ext-json-path.rkt \
+            sqlite/ext-json-string.rkt \
+            sqlite/ext-json-tree.rkt \
+            sqlite/ext-syntax.rkt \
+            sqlite/format.rkt \
+            sqlite/cow-format.rkt \
+            sqlite/branch-format.rkt \
+            sqlite/repl-format.rkt \
+            sqlite/btree.rkt \
+            sqlite/kbtree.rkt \
+            sqlite/cow-pager.rkt \
+            sqlite/mvcc.rkt \
+            sqlite/fts.rkt \
+            sqlite/vec.rkt \
+            sqlite/vec-ivf.rkt \
+            sqlite/branch.rkt \
+            sqlite/funcs.rkt \
+            sqlite/ext-jsonb.rkt \
+            sqlite/vm.rkt \
+            sqlite/s3-crypto.rkt \
+            sqlite/s3-http.rkt \
+            sqlite/s3-cache.rkt \
+            sqlite/sql-lexer-safe.rkt \
+            sqlite/sql-parser-ast.rkt \
+            sqlite/sql-parser.rkt \
+            sqlite/sql-parser-ddl.rkt \
+            sqlite/value.rkt \
+            sqlite/key-codec.rkt \
+            sqlite/log-index.rkt \
+            sqlite/volcano-expr.rkt \
+            sqlite/volcano.rkt \
+            sqlite/aggregate.rkt \
+            sqlite/aggregate-scan.rkt \
+            sqlite/sql-buffer.rkt \
+            sqlite/sql-compile.rkt \
+            sqlite/sql-plan-pipeline.rkt \
+            sqlite/sql-plan-graph.rkt \
+            sqlite/sql-plan-join.rkt \
+            sqlite/sql-plan-steps.rkt \
+            sqlite/sql-plan-select.rkt \
+            sqlite/sql-plan-order.rkt \
+            sqlite/sql-plan-expr.rkt \
+            sqlite/sql-plan-source.rkt \
+            sqlite/sql-plan-predicate.rkt \
+            sqlite/sql-plan-terms.rkt \
+            sqlite/sql-plan-index.rkt \
+            sqlite/sql-plan-probe.rkt \
+            sqlite/sql-plan-or.rkt \
+            sqlite/sql-plan-base.rkt \
+            sqlite/sql-plan-scan.rkt \
+            sqlite/sql-plan-ordered.rkt \
+            sqlite/sql-read-scan.rkt \
+            sqlite/sql-plan-columns.rkt \
+            sqlite/sql-stream.rkt \
+            sqlite/sql-plan.rkt \
+            sqlite/sql-plan-meta.rkt \
+            sqlite/sql-join.rkt \
+            sqlite/sql-hash-join.rkt \
+            sqlite/sql-rename.rkt \
+            sqlite/sql-scalar.rkt \
+            sqlite/sql-in.rkt \
+            sqlite/sql-stats.rkt \
+            sqlite/sql-backup.rkt \
+            sqlite/sql-point.rkt \
+            sqlite/sql-parameters.rkt \
+            sqlite/sql-builtin.rkt \
+            sqlite/sql-prepare.rkt \
+            sqlite/sql-eval.rkt \
+            sqlite/sql-tree.rkt \
+            sqlite/sql-collation.rkt \
+            sqlite/sql-alter.rkt \
+            sqlite/sql-reopen.rkt \
+            sqlite/sql-ddl.rkt \
+            sqlite/sql-schema.rkt \
+            sqlite/sql-index.rkt \
+            sqlite/sql-bind.rkt \
+            sqlite/sql-catalog.rkt \
+            sqlite/sql-table.rkt \
+            sqlite/sql-resolve.rkt \
+            sqlite/sql-syntax.rkt \
+            sqlite/sql-write-scan.rkt \
+            sqlite/sql-write-ddl.rkt \
+            sqlite/sql-write-update.rkt \
+            sqlite/sql-write-insert.rkt \
+            sqlite/sql-write-select.rkt \
+            sqlite/sql-write-values.rkt \
+            sqlite/sql-write-candidate.rkt \
+            sqlite/sql-write-unique.rkt \
+            sqlite/sql-write-fk.rkt \
+            sqlite/sql-integrity.rkt \
+            sqlite/sql-integrity-packed.rkt \
+            sqlite/sql-write-trigger.rkt \
+            sqlite/sql-write-plan.rkt \
+            sqlite/sql-write-returning.rkt \
+            sqlite/sql-write-index.rkt \
+            sqlite/sql-write-target.rkt \
+            sqlite/sql-write-cascade.rkt \
+            sqlite/sql-write-rows.rkt \
+            sqlite/sql-write-check.rkt \
+            sqlite/sql-write-batch.rkt \
+            sqlite/sql-write-rowid.rkt \
+            sqlite/sql-write-bulk.rkt \
+            sqlite/sql-write-int.rkt \
+            sqlite/sql-write-record.rkt \
+            sqlite/sql-key-buffer.rkt \
+            sqlite/sql-range.rkt \
+            sqlite/sql-order.rkt \
+            sqlite/sql-queue.rkt \
+            sqlite/sql-cte.rkt \
+            sqlite/sql-cell.rkt \
+            sqlite/sql-cte-plan.rkt \
+            sqlite/sql-exec-cache.rkt \
+            sqlite/sql-scope.rkt \
+            sqlite/sql-repl-codec.rkt \
+            sqlite/sql-join-scratch.rkt \
+            sqlite/sql-value-cache.rkt \
+            sqlite/sql-results.rkt \
+            sqlite/sql-result-columns.rkt \
+            sqlite/sql-rows.rkt \
+            sqlite/sql-sets.rkt \
+            sqlite/sql-text.rkt \
+            sqlite/sql-uri.rkt \
+            sqlite/sql-aggregate.rkt \
+            sqlite/sql-aggregate-scan.rkt \
+            sqlite/sql-aggregate-groups.rkt \
+            sqlite/sql-aggregate-plan.rkt \
+            sqlite/sql-aggregate-product.rkt \
+            sqlite/sql-aggregate-window.rkt \
+            sqlite/sql-aggregate-callbacks.rkt \
+            sqlite/sql-aggregate-expressions.rkt \
+            sqlite/sql-functions.rkt \
+            sqlite/sql-window.rkt \
+            daemon/baton.rkt \
+            daemon/http.rkt \
+            daemon/json.rkt \
+            daemon/bridge.rkt
+          then
+            exit 1
+          else
+            test "$?" -eq 1
+          fi
+          if grep -n "(unsafe " sqlite/page-cache.rkt; then exit 1; else test "$?" -eq 1; fi
+
+      - name: Z3 formal verification profile (--rlimit 500000)
+        run: |
+          ./bin/lang-maker profile sqlite/core_bridge.rkt --rlimit 500000 | tee /tmp/z3_profile.txt
+          grep -q "trapped: 0" /tmp/z3_profile.txt
+          ./bin/lang-maker profile daemon/bridge.rkt --rlimit 500000 | tee /tmp/z3_daemon_profile.txt
+          grep -q "trapped: 0" /tmp/z3_daemon_profile.txt
+
+      - name: Build native library, CLI, daemon, tests, fuzzers, SLT, ASan, TSan & UBSan
+        run: |
+          make all test-production test-integrity test-alter-types test-multiprocess test-crash-torture test-power-loss test-native-sim test-branching test-replication test-daemon-server test-sql-ext fuzz-concurrent slt asan tsan ubsan
+
+      - name: Run Racket end-to-end verification suite
+        run: |
+          if [ "${{ matrix.platform }}" = "linux" ]; then
+            # Disable ASLR for TSan child processes on Linux kernel 6.8+ (mmap_rnd_bits=32)
+            setarch "$(uname -m)" -R racket -S . tests/run-all.rkt
+          else
+            racket -S . tests/run-all.rkt
+          fi
+
+      - name: Run checked SQL kernels and integrity tests
+        run: |
+          ASAN_OPTIONS="halt_on_error=1" ./build/test_safe_sql_asan
+          ASAN_OPTIONS="halt_on_error=1" ./build/test_safe_writes_asan
+          ASAN_OPTIONS="halt_on_error=1" ./build/test_safe_aggregate_asan
+          ./build/test_integrity
+
+      - name: Run production acceptance & core correctness suites (ASan & TSan)
+        run: |
+          ASAN_OPTIONS="halt_on_error=1" ./build/test_production_asan
+          ASAN_OPTIONS="halt_on_error=1" ./build/test_alter_and_types_asan
+          ASAN_OPTIONS="halt_on_error=1" ./build/test_correctness_fixes_asan
+          ASAN_OPTIONS="halt_on_error=1" ./build/test_read_paths_asan
+          ASAN_OPTIONS="halt_on_error=1" ./build/test_write_paths_asan
+          ASAN_OPTIONS="halt_on_error=1" ./build/test_integrity_asan
+          ASAN_OPTIONS="halt_on_error=1" ./build/test_volcano_asan
+          if [ "${{ matrix.platform }}" = "linux" ]; then
+            setarch "$(uname -m)" -R env TSAN_OPTIONS="halt_on_error=1" ./build/test_correctness_fixes_tsan
+            setarch "$(uname -m)" -R env TSAN_OPTIONS="halt_on_error=1" ./build/test_alter_and_types_tsan
+          else
+            TSAN_OPTIONS="halt_on_error=1" ./build/test_correctness_fixes_tsan
+            TSAN_OPTIONS="halt_on_error=1" ./build/test_alter_and_types_tsan
+          fi
+
+      - name: Run deterministic power-loss & native scheduling suites
+        run: |
+          ./build/test_power_loss
+          ./build/test_native_sim
+
+      - name: Run object-storage, branching & logical replication suites (ASan & TSan)
+        run: |
+          ASAN_OPTIONS="halt_on_error=1" ./build/test_s3_backend_asan
+          ASAN_OPTIONS="halt_on_error=1" ./build/test_branching_asan
+          ASAN_OPTIONS="halt_on_error=1" ./build/test_replication_asan
+          if [ "${{ matrix.platform }}" = "linux" ]; then
+            setarch "$(uname -m)" -R env TSAN_OPTIONS="halt_on_error=1" ./build/test_s3_backend_tsan
+            setarch "$(uname -m)" -R env TSAN_OPTIONS="halt_on_error=1" ./build/test_branching_tsan
+            setarch "$(uname -m)" -R env TSAN_OPTIONS="halt_on_error=1" ./build/test_replication_tsan
+          else
+            TSAN_OPTIONS="halt_on_error=1" ./build/test_s3_backend_tsan
+            TSAN_OPTIONS="halt_on_error=1" ./build/test_branching_tsan
+            TSAN_OPTIONS="halt_on_error=1" ./build/test_replication_tsan
+          fi
+
+      - name: Run remote daemon E2E, branching & concurrency suite (ASan, TSan & UBSan)
+        run: |
+          ASAN_OPTIONS="halt_on_error=1" ./build/test_daemon_server_asan
+          ./build/test_daemon_server_ubsan
+          if [ "${{ matrix.platform }}" = "linux" ]; then
+            setarch "$(uname -m)" -R env TSAN_OPTIONS="halt_on_error=1" ./build/test_daemon_server_tsan
+          else
+            TSAN_OPTIONS="halt_on_error=1" ./build/test_daemon_server_tsan
+          fi
+
+      - name: Run multi-process fork/SIGKILL & tiny-cache suite
+        run: |
+          ./build/test_multiprocess
+
+      - name: Run crash & torn-page torture suite (Release & ASan)
+        run: |
+          ./build/test_crash_torture
+          ASAN_OPTIONS="halt_on_error=1:detect_leaks=0" ./build/test_crash_torture_asan
+
+      - name: Run SQL extensions differential suite
+        run: |
+          ./build/test_sql_ext
+
+      - name: Run sqllogictest smoke suite (slt_mvcc)
+        run: |
+          cat <<'EOF' > /tmp/ci_smoke.test
+          statement ok
+          CREATE TABLE t1(a INTEGER PRIMARY KEY, b TEXT, c INTEGER);
+
+          statement ok
+          INSERT INTO t1 VALUES (1, 'alpha', 10), (2, 'beta', 20), (3, 'gamma', 30);
+
+          query IT rowsort
+          SELECT a, b FROM t1 WHERE c >= 20;
+          ----
+          2
+          beta
+          3
+          gamma
+
+          query I nosort
+          SELECT SUM(c) FROM t1;
+          ----
+          60
+
+          statement error
+          INSERT INTO t1 VALUES (1, 'dup', 99);
+          EOF
+          ./build/slt_mvcc /tmp/ci_smoke.test
+          rm -f /tmp/ci_smoke.test
+
+      - name: Run concurrency stress suite (ASan & TSan)
+        run: |
+          ASAN_OPTIONS="halt_on_error=1" ./build/bench_mvcc_asan --test --quick
+          if [ "${{ matrix.platform }}" = "linux" ]; then
+            setarch "$(uname -m)" -R env TSAN_OPTIONS="halt_on_error=1" ./build/bench_mvcc_tsan --test --quick
+          else
+            TSAN_OPTIONS="halt_on_error=1" ./build/bench_mvcc_tsan --test --quick
+          fi
+
+      - name: Run differential, concurrent, object-storage & UBSan fuzzers
+        run: |
+          ASAN_OPTIONS="halt_on_error=1:detect_leaks=0" \
+            ./build/fuzz_diff_asan --parser-iters 2000 --diff-rounds 10 --queries-per-round 50
+          ASAN_OPTIONS="halt_on_error=1:detect_leaks=0" \
+            ./build/fuzz_diff_asan --only-diff --object-store --diff-rounds 5 --queries-per-round 30
+          ./build/fuzz_concurrent --quick
+          ASAN_OPTIONS="halt_on_error=1:detect_leaks=0" ./build/fuzz_concurrent_asan --quick --single-proc
+          ASAN_OPTIONS="halt_on_error=1:detect_leaks=0" ./build/fuzz_object_asan --quick
+          ASAN_OPTIONS="halt_on_error=1:detect_leaks=0" ./build/fuzz_libfuzzer_asan --iters 8000
+          ASAN_OPTIONS="halt_on_error=1" ./build/fuzz_daemon_proto_asan --iters 15000
+          ./build/test_correctness_fixes_ubsan
+          ./build/test_alter_and_types_ubsan
+          ./build/test_s3_backend_ubsan
+          ./build/test_branching_ubsan
+          ./build/test_replication_ubsan
+          ./build/fuzz_object_ubsan --quick
+          ./build/fuzz_libfuzzer_ubsan --iters 8000
+          ./build/fuzz_daemon_proto_ubsan --iters 15000
+          if [ "${{ matrix.platform }}" = "linux" ]; then
+            setarch "$(uname -m)" -R env TSAN_OPTIONS="halt_on_error=1" ./build/fuzz_concurrent_tsan --quick --single-proc
+            setarch "$(uname -m)" -R env TSAN_OPTIONS="halt_on_error=1" ./build/fuzz_object_tsan --quick
+          else
+            TSAN_OPTIONS="halt_on_error=1" ./build/fuzz_concurrent_tsan --quick --single-proc
+            TSAN_OPTIONS="halt_on_error=1" ./build/fuzz_object_tsan --quick
+          fi
+
+      - name: Run coverage-guided libFuzzer (Linux, ASan + UBSan)
+        if: matrix.platform == 'linux'
+        run: |
+          make fuzz-libfuzzer fuzz-daemon-libfuzzer
+          ASAN_OPTIONS="halt_on_error=1:detect_leaks=0" \
+            ./build/fuzz_libfuzzer -max_total_time=20 -max_len=8192 -print_final_stats=1
+          ASAN_OPTIONS="halt_on_error=1" \
+            ./build/fuzz_daemon_proto -max_total_time=15 -max_len=8192 -print_final_stats=1
+
+      - name: Build & test freestanding wasm32 SQLite + branching (Linux)
+        if: matrix.platform == 'linux'
+        run: |
+          make wasm test-wasm-sqlite
+
+      - name: Check epoch cache cleanup on shared library unload (LSan)
+        if: matrix.platform == 'linux'
+        run: |
+          ASAN_OPTIONS="halt_on_error=1:detect_leaks=1" \
+            ./build/fuzz_diff_asan --only-diff --reference ./build/libsqlite_mvcc.so \
+            --diff-rounds 2 --queries-per-round 20
+
+      - name: Run macOS heap leak check (leaks --atExit)
+        if: matrix.platform == 'macos'
+        run: |
+          make bench
+          if [ "${BEDROCK_SKIP_MACOS_LEAKS:-0}" = "1" ]; then
+            echo "Skipping leaks --atExit (probe indicated headless macOS runner blocks leaks attach); running release binaries directly."
+            ./build/bench_mvcc --test --quick
+            ./build/test_production
+            ./build/test_alter_and_types
+            ./build/test_branching
+            ./build/test_daemon_server
+            ./build/test_replication --single-proc
+            ./build/test_multiprocess --single-proc
+          else
+            leaks --atExit -- ./build/bench_mvcc --test --quick
+            leaks --atExit -- ./build/test_production
+            leaks --atExit -- ./build/test_alter_and_types
+            leaks --atExit -- ./build/test_branching
+            leaks --atExit -- ./build/test_daemon_server
+            leaks --atExit -- ./build/test_replication --single-proc
+            leaks --atExit -- ./build/test_multiprocess --single-proc
+          fi

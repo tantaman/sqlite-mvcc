@@ -1,0 +1,1382 @@
+;; Insertion and constraints.
+
+(define-fn (bind-write-reader [tm : (Ptr TableMeta)]) -> (Ptr SqlWriteReader)
+  (var [table : (Ptr BvTableMeta)] (bind-write-table tm))
+  (return (if table (mvcc_write_reader table) null)))
+
+;; On success all values borrow the view until its next refresh.
+(define-fn (fetch-write-row [tx : (Ptr TxState)] [reader : (Ptr SqlWriteReader)] [rid : i64]
+                            [view : (Ptr SqlWriteView)] [out : (Ptr Val)]) -> i32
+  (unless reader (return -11))
+  (var [rc : i32] (mvcc_write_fetch reader tx rid view))
+  (when (and (= rc 1) out) (load-write-view view out))
+  (return rc))
+
+(define-fn (fetch-write-row-pk [tx : (Ptr TxState)] [reader : (Ptr SqlWriteReader)] [pk : (Ptr Bytes)]
+                               [view : (Ptr SqlWriteView)] [out : (Ptr Val)]) -> i32
+  (unless (and reader pk) (return -11))
+  (var [rc : i32] (mvcc_write_fetch_pk reader tx pk view))
+  (when (and (= rc 1) out) (load-write-view view out))
+  (return rc))
+
+(define-fn (bytes-eq-view [a : (Ptr Bytes)] [b : (Ptr Bytes)]) -> bool
+  (when (or (not a) (not b)) (return #f))
+  (when (!= a.len b.len) (return #f))
+  (when (= a.len 0) (return #t))
+  (return (= (memcmp a.ptr b.ptr a.len) 0)))
+
+(define-fn (write-row-present [tx : (Ptr TxState)] [tm : (Ptr TableMeta)]
+                              [rid : i64] [pk : (Ptr Bytes)]) -> i32
+  (if tm.without-rowid
+      (return (if (and (>= tm.clustered-idx-id 0) pk (> pk.len 0))
+                  (mvcc_write_present_pk tx (cast u32 tm.clustered-idx-id) pk)
+                  -1))
+      (return (mvcc_write_present tx (cast u32 tm.table-id) rid))))
+
+(define-fn (delete-table-row-key [tx : (Ptr TxState)] [tm : (Ptr TableMeta)]
+                                 [rid : i64] [pk : (Ptr Bytes)]) -> i32
+  (if tm.without-rowid
+      (return (if (and (>= tm.clustered-idx-id 0) pk (> pk.len 0))
+                  (mvcc_tx_idx_delete tx (cast u32 tm.clustered-idx-id) pk.ptr pk.len)
+                  -1))
+      (return (mvcc_tx_delete tx (cast u32 tm.table-id) rid))))
+
+(define-fn (resolve-write-targets [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)]
+                                  [names : (Ptr (Ptr u8))] [n : i32] [insert : bool]
+                                  [t : (Ptr SqlWriteTargets)]) -> bool
+  (when (or (> (cast u32 n) 64) (> (cast u32 tm.ncols) 64))
+    (when E (mvcc_exec_error E SQLITE_ERROR (if insert "too many columns" "too many SET clauses")))
+    (return #f))
+  (var [rejected : i32] -1)
+  (var [rc : i32] (mvcc_bind_names t tm.owner names (cast u64 n) insert (addr rejected)))
+  (when (= rc 0) (return #t))
+  ;; Binding an optional fast path reports errors only on fallback.
+  (when (not E) (return #f))
+  (if (= rc 1)
+    (if insert
+      (mvcc_exec_error E SQLITE_ERROR "table %s has no column named %s" tm.name (at names t.count))
+      (mvcc_exec_error E SQLITE_ERROR "no such column: %s" (at names t.count)))
+    (if (= rc 2)
+      (mvcc_exec_error E SQLITE_ERROR
+        (if insert "cannot INSERT into generated column \"%s\"" "cannot UPDATE generated column \"%s\"")
+        (field (field (at tm.cols rejected) name) ptr))
+      (mvcc_exec_error E SQLITE_CORRUPT "invalid column metadata")))
+  (return #f))
+
+(define-fn (write-missing-collation [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [ci : i32]) -> i32
+  (if (< (cast u32 ci) (cast u32 tm.ncols))
+    (mvcc_exec_error E SQLITE_ERROR "no such collation sequence: %s" (field (field (at tm.cols ci) custom-name) ptr))
+    (mvcc_exec_error E SQLITE_CORRUPT "invalid column metadata"))
+  (return E.err))
+
+(define-fn (bind-write-indexes [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [idxs : (Ptr SqlIndexes)]
+                               [n : i32] [targets : (Ptr SqlWriteTargets)] [read-old : bool]) -> (Ptr SqlWriteIndexes)
+  (var [plan : (Ptr SqlWriteIndexes)]
+    (if (and (= n 0) read-old) (mvcc_indexes_new 0) (bind-row-indexes idxs n targets)))
+  (when (and plan tm.owner.has-custom)
+    (var [ci : i32] (mvcc_indexes_collations plan tm.owner (addr E.db.coll-names) read-old))
+    (when (>= ci 0)
+      (write-missing-collation E tm ci)
+      (mvcc_indexes_free plan)
+      (return null)))
+  (when (and plan (or read-old tm.without-rowid))
+    ;; Transfer table metadata (defaults and WITHOUT ROWID PK metadata) once per plan.
+    (var [meta : (Ptr BvTableMeta)] (bind-write-table tm))
+    (unless (and meta (mvcc_indexes_table plan meta))
+      (mvcc_indexes_free plan)
+      (return null)))
+  (return plan))
+
+(define-fn (put-row-status [E : (Ptr ExecEnv)] [rc : i32]) -> i32
+  (when (= rc 0) (return SQLITE_OK))
+  (when (= rc -1)
+    (mvcc_exec_error E SQLITE_ERROR "record encode failed")
+    (return SQLITE_ERROR))
+  (var [code : i32] (if (mvcc_tx_is_read_only E.tx) SQLITE_READONLY SQLITE_FULL))
+  (mvcc_exec_error E code
+    (if (= code SQLITE_READONLY) "attempt to write a readonly database" "transaction write failed"))
+  (return code))
+
+(define-fn (put-table-row [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)]
+                          [view : (Ptr SqlWriteView)]) -> i32
+  (when (!= view.width (cast u64 tm.ncols)) (return SQLITE_CORRUPT))
+  (var [rc : i32]
+    (if tm.without-rowid
+        (if (>= tm.clustered-idx-id 0)
+            (mvcc_write_view_clustered E.tx (cast u32 tm.clustered-idx-id) view)
+            -1)
+        (mvcc_write_view E.tx (cast u32 tm.table-id) view)))
+  (when (= rc (- SQLITE_TOOBIG)) (return SQLITE_TOOBIG))
+  (when (= rc (- SQLITE_CORRUPT)) (return SQLITE_CORRUPT))
+  (return (put-row-status E rc)))
+
+;; Direct Val[] encoder used by extended ALTER TABLE and ENUM rewriters in schema.brk.
+(define-fn (put-table-row-vals-pk [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [rowid : i64]
+                                  [pk-opt : (Ptr Bytes)] [row : (Ptr Val)]) -> i32
+  (var [n : i32] tm.ncols)
+  (when (> (cast u32 n) 64) (return SQLITE_ERROR))
+  (var [tags : (Array i32 64)])
+  (var [ivals : (Array i64 64)])
+  (var [fvals : (Array f64 64)])
+  (var [offs : (Array u64 64)])
+  (var [lens : (Array u64 64)])
+  (var [blen : u64] 0)
+  (var [data : (Ptr u8)] (addr g_empty_byte))
+  (for ((var [i : i32] 0) (< i n) (inc! i))
+    (var [vt : i32] (field (at row i) type))
+    (var [vs : i32] (cast i32 (field (at row i) subtype)))
+    (set! (at tags i) (bitor vt (shl vs 8)))
+    (set! (at ivals i) (field (at row i) i))
+    (set! (at fvals i) (field (at row i) f))
+    (var [len : u64]
+      (if (or (= vt SQLITE_TEXT) (= vt SQLITE_BLOB)) (field (at row i) len) 0))
+    (set! (at offs i) blen)
+    (set! (at lens i) len)
+    (when len
+      (when (> len (- SIZE_MAX blen)) (return SQLITE_TOOBIG))
+      (set! data (if blen null (field (at row i) s)))
+      (add! blen len)))
+  (var [scratch : (Array u8 512)])
+  (var [heap : (Ptr u8)] null)
+  (when (not data)
+    (var [buf : (Ptr u8)] (if (> blen (size-of scratch)) (set! heap (xmalloc blen)) scratch))
+    (for ((var [i : i32] 0) (< i n) (inc! i))
+      (when (at lens i) (memcpy (+ buf (at offs i)) (field (at row i) s) (at lens i))))
+    (set! data buf))
+  (var [rc : i32] 0)
+  (if tm.without-rowid
+      (block
+        (var [cid : i32] (if (>= tm.clustered-idx-id 0)
+                             tm.clustered-idx-id
+                             (mvcc_tx_table_clustered_idx E.tx (cast u32 tm.table-id))))
+        (if (< cid 0)
+            (set! rc -1)
+            (if (and pk-opt (> pk-opt.len 0))
+                (set! rc
+                  (mvcc_tx_put_kcols E.tx (cast u32 cid) pk-opt.ptr pk-opt.len
+                    tags ivals fvals data blen offs lens (cast u64 n)))
+                (block
+                  (var [pk-buf : Bytes] (init 0))
+                  (if (mvcc_encode_cols_pk tm.owner tags ivals fvals data blen offs lens (cast u64 n)
+                        (addr pk-buf))
+                      (set! rc
+                        (mvcc_tx_put_kcols E.tx (cast u32 cid)
+                          (if (> pk-buf.len 0) pk-buf.ptr (addr g_empty_byte)) pk-buf.len
+                          tags ivals fvals data blen offs lens (cast u64 n)))
+                      (set! rc -1))
+                  (bbuf-free (addr pk-buf))))))
+      (set! rc
+        (mvcc_tx_put_cols E.tx (cast u32 tm.table-id) rowid tags ivals fvals data blen offs lens
+          (cast u64 n))))
+  (when heap (free heap))
+  (return (put-row-status E rc)))
+
+(define-fn (put-table-row-vals [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [rowid : i64]
+                               [row : (Ptr Val)]) -> i32
+  (return (put-table-row-vals-pk E tm rowid null row)))
+
+;; SQLite STRICT table datatype validation (NULL always allowed; ANY accepts any storage class).
+(define-fn (strict-val-ok [st : u8] [v : (Ptr Val)]) -> bool
+  (when (or (not v) (= v.type SQLITE_NULL) (= st STRICT_NONE) (= st STRICT_ANY)) (return #t))
+  (switch st
+    (arm (STRICT_INT STRICT_INTEGER)
+      (return (= v.type SQLITE_INTEGER)))
+    (arm (STRICT_REAL)
+      (return (= v.type SQLITE_FLOAT)))
+    (arm (STRICT_TEXT)
+      (return (= v.type SQLITE_TEXT)))
+    (arm (STRICT_BLOB)
+      (return (= v.type SQLITE_BLOB)))
+    (arm (STRICT_BOOL)
+      (return (and (= v.type SQLITE_INTEGER) (= v.subtype SUBTYPE_BOOL))))
+    (arm (STRICT_UUID)
+      (return (and (= v.type SQLITE_BLOB) (= v.subtype SUBTYPE_UUID) (= v.len 16))))
+    (arm (STRICT_JSON)
+      (return (and (= v.type SQLITE_TEXT) (= v.subtype SUBTYPE_JSON))))
+    (arm (STRICT_JSONB)
+      (return (and (= v.type SQLITE_BLOB) (= v.subtype SUBTYPE_JSONB))))
+    (arm (STRICT_ENUM)
+      (return (and (= v.type SQLITE_TEXT) (= v.subtype SUBTYPE_ENUM))))
+    (arm (STRICT_ARRAY)
+      (return (and (= v.type SQLITE_BLOB) (= v.subtype SUBTYPE_ARRAY))))
+    (arm (else)
+      (return #t))))
+(define-fn (strict-val-type-name [vtype : i32]) -> (Ptr u8)
+  (switch vtype
+    (arm (SQLITE_INTEGER)
+      (return "INT"))
+    (arm (SQLITE_FLOAT)
+      (return "REAL"))
+    (arm (SQLITE_TEXT)
+      (return "TEXT"))
+    (arm (SQLITE_BLOB)
+      (return "BLOB"))
+    (arm (else)
+      (return "NULL"))))
+
+(define-fn (strict-col-type-name [st : u8]) -> (Ptr u8)
+  (switch st
+    (arm (STRICT_INT)
+      (return "INT"))
+    (arm (STRICT_INTEGER)
+      (return "INTEGER"))
+    (arm (STRICT_REAL)
+      (return "REAL"))
+    (arm (STRICT_TEXT)
+      (return "TEXT"))
+    (arm (STRICT_BLOB)
+      (return "BLOB"))
+    (arm (STRICT_BOOL)
+      (return "BOOLEAN"))
+    (arm (STRICT_UUID)
+      (return "UUID"))
+    (arm (STRICT_JSON)
+      (return "JSON"))
+    (arm (STRICT_JSONB)
+      (return "JSONB"))
+    (arm (STRICT_ENUM)
+      (return "ENUM"))
+    (arm (STRICT_ARRAY)
+      (return "ARRAY"))
+    (arm (else)
+      (return "ANY"))))
+
+;; The checked validator returns the first violation in schema order.
+(define-fn (check-row-columns [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)]
+                               [view : (Ptr SqlWriteView)] [mode : i32]) -> i32
+  (var [i : u64] 0)
+  (var [rc : i32] (mvcc_write_view_check tm.owner view mode (addr i)))
+  (when (= rc SQLITE_CONSTRAINT_DATATYPE)
+    (mvcc_exec_error E rc "cannot store %s value in %s column %s.%s"
+      (strict-val-type-name (field (field (at view.cells i) value) tag))
+      (strict-col-type-name (field (at tm.cols i) strict-type))
+      tm.name (field (field (at tm.cols i) name) ptr)))
+  (when (= rc SQLITE_CONSTRAINT_NOTNULL)
+    (mvcc_exec_error E rc "NOT NULL constraint failed: %s.%s" tm.name (field (field (at tm.cols i) name) ptr)))
+  (return rc))
+
+;; Row-level rich coercion & STRICT validator used by extended ALTER TABLE in schema.brk.
+(define-fn (check-strict-row [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [row : (Ptr Val)]) -> i32
+  (when (or (not tm) (and (not tm.is-strict) (not tm.has-rich-cols))) (return SQLITE_OK))
+  (for ((var [i : i32] 0) (< i tm.ncols) (inc! i))
+    (var [cm : (Ptr ColMeta)] (addr (at tm.cols i)))
+    (when (!= cm.rich-type RICH_NONE)
+      (var [ebuf : (Array u8 160)])
+      (set! (at ebuf 0) 0)
+      (var [coerced : Val] (val-null))
+      (var [crc : i32] (coerce-rich-col-val E.cat cm (addr (at row i)) (addr coerced) ebuf (size-of ebuf)))
+      (when (!= crc SQLITE_OK)
+        (val-free (addr coerced))
+        (mvcc_exec_error E SQLITE_CONSTRAINT_DATATYPE "%s"
+          (if (at ebuf 0) ebuf "datatype mismatch"))
+        (return SQLITE_CONSTRAINT_DATATYPE))
+      (val-free (addr (at row i)))
+      (set! (at row i) coerced))
+    (when tm.is-strict
+      (var [st : u8] cm.strict-type)
+      (when (not (strict-val-ok st (addr (at row i))))
+        (mvcc_exec_error E SQLITE_CONSTRAINT_DATATYPE "cannot store %s value in %s column %s.%s"
+          (strict-val-type-name (field (at row i) type))
+          (strict-col-type-name st)
+          tm.name
+          cm.name.ptr)
+        (return SQLITE_CONSTRAINT_DATATYPE))))
+  (return SQLITE_OK))
+
+;; Evaluate a column's DEFAULT (constant or dynamic expression AST) with column affinity applied.
+;; Keeps shared TableMeta AST nodes strictly immutable across concurrent threads.
+(define-fn (eval-col-default [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [i : i32]) -> Val
+  (var [cm : (Ptr ColMeta)] (addr (at tm.cols i)))
+  (when (or (not cm) (not cm.has-default)) (return (val-null)))
+  (when (not cm.default-expr) (return (val-clone (addr cm.default-val))))
+  (var [saved-eid : u64] E.exec-id)
+  (set! E.exec-id 0)
+  (var [sc : EvalScope] (init null 0 null 0 #f null 0))
+  (var [raw : Val] (eval-expr E cm.default-expr (addr sc)))
+  (set! E.exec-id saved-eid)
+  (when (!= E.err SQLITE_OK)
+    (val-free (addr raw))
+    (return (val-null)))
+  (when (!= cm.rich-type RICH_NONE)
+    (var [ebuf : (Array u8 160)])
+    (set! (at ebuf 0) 0)
+    (var [rco : Val] (val-null))
+    (var [crc : i32] (coerce-rich-col-val E.cat cm (addr raw) (addr rco) ebuf (size-of ebuf)))
+    (val-free (addr raw))
+    (when (!= crc SQLITE_OK)
+      (mvcc_exec_error E SQLITE_CONSTRAINT_DATATYPE "%s"
+        (if (at ebuf 0) ebuf "invalid default value"))
+      (return (val-null)))
+    (return rco))
+  (var [conv : Val] (apply-column-affinity-take (addr raw) cm.affinity))
+  (val-free (addr raw))
+  (return conv))
+
+;; Evaluate all generated columns in topological dependency order (used by ALTER COLUMN TYPE).
+(define-fn (eval-generated-cols [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [row : (Ptr Val)]
+                                [rowid : i64] [has-rowid : bool]) -> i32
+  (when (or (not tm) (not tm.has-generated) (<= tm.owner.layout.n-gen-cols 0)) (return SQLITE_OK))
+  (var [cdesc : (Array ColDesc 64)])
+  (borrow-table-cols cdesc tm null)
+  (var [saved-eid : u64] E.exec-id)
+  (set! E.exec-id 0)
+  (var [sc : EvalScope] (init cdesc tm.ncols row rowid has-rowid null 0))
+  (var [rc : i32] SQLITE_OK)
+  (for ((var [k : i32] 0) (< k tm.owner.layout.n-gen-cols) (inc! k))
+    (var [ci : i32] (at tm.owner.layout.gen-order k))
+    (var [cm : (Ptr ColMeta)] (addr (at tm.cols ci)))
+    (when (not cm.gen-expr) (continue))
+    (var [raw : Val] (eval-expr E cm.gen-expr (addr sc)))
+    (when (!= E.err SQLITE_OK)
+      (val-free (addr raw))
+      (set! rc E.err)
+      (break))
+    (var [conv : Val] (val-null))
+    (if (!= cm.rich-type RICH_NONE)
+      (block
+        (var [ebuf : (Array u8 160)])
+        (set! (at ebuf 0) 0)
+        (var [crc : i32] (coerce-rich-col-val E.cat cm (addr raw) (addr conv) ebuf (size-of ebuf)))
+        (val-free (addr raw))
+        (when (!= crc SQLITE_OK)
+          (val-free (addr conv))
+          (mvcc_exec_error E SQLITE_CONSTRAINT_DATATYPE "%s"
+            (if (at ebuf 0) ebuf "invalid generated value"))
+          (set! rc SQLITE_CONSTRAINT_DATATYPE)
+          (break)))
+      (block
+        (set! conv (apply-column-affinity-take (addr raw) cm.affinity))
+        (val-free (addr raw))))
+    (val-free (addr (at row ci)))
+    (set! (at row ci) conv)
+    (when (and tm.is-strict (not (strict-val-ok cm.strict-type (addr (at row ci)))))
+      (mvcc_exec_error E SQLITE_CONSTRAINT_DATATYPE "cannot store %s value in %s column %s.%s"
+        (strict-val-type-name (field (at row ci) type))
+        (strict-col-type-name cm.strict-type)
+        tm.name
+        cm.name.ptr)
+      (set! rc SQLITE_CONSTRAINT_DATATYPE)
+      (break)))
+  (set! E.exec-id saved-eid)
+  (return rc))
+;; Delete an existing conflicting row during `CONFLICT_REPLACE`, enforcing BEFORE/AFTER DELETE
+;; triggers and parent FK actions (CASCADE/SET NULL/SET DEFAULT/RESTRICT/NO ACTION).
+;; Returns SQLITE_OK, 1000 (skip replace due to BEFORE DELETE RAISE(IGNORE)), or error code.
+(define-fn (replace-delete-existing-row [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)]
+                            [idxs : (Ptr SqlIndexes)] [n-idxs : i32] [rid : i64]
+                            [victim-pk : (Ptr Bytes)]
+                            [replacement : (Ptr SqlWriteView)] [out-existed : (Ptr bool)]) -> i32
+  (var [reader : (Ptr SqlWriteReader)] (bind-write-reader tm))
+  (var [view : SqlWriteView] (init 0))
+  (var [rc : i32]
+    (delete-replacement E tm idxs n-idxs rid victim-pk replacement out-existed reader (addr view)))
+  (when reader (mvcc_write_reader_free reader (addr view)))
+  (return rc))
+
+(define-fn (delete-replacement [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)]
+                            [idxs : (Ptr SqlIndexes)] [n-idxs : i32] [rid : i64]
+                            [victim-pk : (Ptr Bytes)]
+                            [replacement : (Ptr SqlWriteView)] [out-existed : (Ptr bool)]
+                            [reader : (Ptr SqlWriteReader)] [view : (Ptr SqlWriteView)]) -> i32
+  (when out-existed (set! (deref out-existed) #f))
+  (var [need-fk-parent : bool] (and E.db E.db.foreign-keys-enabled (fk-has-child-refs E.cat tm)))
+  (var [has-del-trigs : bool] (table-has-triggers E tm TRIG_DELETE))
+  (var [old-row : (Array Val 64)] (init 0))
+  (var [grc : i32]
+    (if tm.without-rowid
+        (fetch-write-row-pk E.tx reader victim-pk view old-row)
+        (fetch-write-row E.tx reader rid view old-row)))
+  (when (= grc 0) (return SQLITE_OK))
+  (when (< grc 0)
+    (mvcc_exec_error E (- grc)
+      (if (= grc -1) "replace row lookup failed" "replace row decode failed"))
+    (return (- grc)))
+  (when out-existed (set! (deref out-existed) #t))
+  (when has-del-trigs
+    (var [bd-rc : i32] (fire-triggers E tm TRIG_BEFORE TRIG_DELETE 0 old-row rid null 0))
+    (when (= bd-rc MVCC_RAISE_IGNORE)
+      (return 1000))
+    (when (!= bd-rc SQLITE_OK)
+      (return bd-rc))
+    ;; Re-fetch row after BEFORE DELETE trigger in case the trigger modified or deleted it
+    (set! grc
+      (if tm.without-rowid
+          (fetch-write-row-pk E.tx reader victim-pk view old-row)
+          (fetch-write-row E.tx reader rid view old-row)))
+    (when (= grc 0) (return SQLITE_OK))
+    (when (< grc 0)
+      (mvcc_exec_error E (- grc) "replace row re-decode failed")
+      (return (- grc))))
+  (when (> n-idxs 0)
+    (when (!= (delete-row-from-indexes E.tx tm idxs n-idxs view) 0)
+      (var [code : i32] (if (mvcc_tx_is_read_only E.tx) SQLITE_READONLY SQLITE_FULL))
+      (mvcc_exec_error E code "replace index delete failed")
+      (return code)))
+  (when (!= (delete-table-row-key E.tx tm rid (addr view.pk)) 0)
+    (var [code : i32] (if (mvcc_tx_is_read_only E.tx) SQLITE_READONLY SQLITE_FULL))
+    (mvcc_exec_error E code "replace delete failed")
+    (return code))
+  (repl-tag-delete E tm old-row)
+  (when need-fk-parent
+    (var [fkrc : i32] (fk-parent-actions E tm null 1 view replacement null 0 #t))
+    (when (!= fkrc SQLITE_OK)
+      (return fkrc)))
+  (when has-del-trigs
+    (var [ad-rc : i32] (fire-triggers E tm TRIG_AFTER TRIG_DELETE 0 old-row rid null 0))
+    (when (and (!= ad-rc SQLITE_OK) (!= ad-rc MVCC_RAISE_IGNORE))
+      (return ad-rc)))
+  (return SQLITE_OK))
+
+;; O(log N) MVCC-index-backed constraint checking & OR IGNORE / OR REPLACE resolution!
+;; Returns SQLITE_OK, SQLITE_CONSTRAINT, or 1000 (= skip due to OR IGNORE).
+;; Sets `*out_replaced_other = true` if OR REPLACE deleted another row's rowid.
+(define-fn (check-and-resolve-constraints-indexed [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)]
+                            [idxs : (Ptr SqlIndexes)] [n-idxs : i32]
+                            [indexes : (Ptr SqlWriteIndexes)] [view : (Ptr SqlWriteView)]
+                            [cmode : i32] [check-ipk : bool]
+                            [out-replaced-other : (Ptr bool)]) -> i32
+  (when out-replaced-other (set! (deref out-replaced-other) #f))
+  (var [rowid : i64] view.id)
+  (var [crc : i32] (check-row-columns E tm view cmode))
+  (when (!= crc SQLITE_OK) (return crc))
+  (var [need-replace-hooks : bool]
+    (and (= cmode CONFLICT_REPLACE)
+         (or (and E.db E.db.foreign-keys-enabled (fk-has-child-refs E.cat tm))
+             (table-has-triggers E tm TRIG_DELETE)
+             (indexes-has-non-btree idxs)
+             (and E.db E.db.sdb E.db.sdb.engine (!= (mvcc_engine_repl_active E.db.sdb.engine) 0)))))
+  (when (and (= cmode CONFLICT_REPLACE) (not need-replace-hooks))
+    (when (and (= n-idxs 0) (not tm.without-rowid))
+      ;; An unconditional put suffices unless UPDATE needs to count a victim.
+      (when (and check-ipk out-replaced-other)
+        (set! (deref out-replaced-other) (= (mvcc_write_present E.tx (cast u32 tm.table-id) rowid) 1)))
+      (return SQLITE_OK))
+    (when (and tm.without-rowid (not indexes))
+      (when (and check-ipk out-replaced-other)
+        (set! (deref out-replaced-other) (= (write-row-present E.tx tm 0 (addr view.pk)) 1)))
+      (return SQLITE_OK))
+    (var [reuse : i64] 0)
+    (var [rc : i32] (mvcc_indexes_replace indexes E.tx rowid check-ipk #f (addr reuse) (cast (Ptr u8) (addr E.db.interrupted))))
+    (when (= rc -9) (return (write-scan-error E rc)))
+    (when (< rc 0)
+      (mvcc_exec_error E (- rc) (if (or (= rc -8) (= rc -13))
+                                    "replace delete failed" "replace conflicting row lookup failed"))
+      (return (- rc)))
+    (when (and (= rc 1) out-replaced-other) (set! (deref out-replaced-other) #t))
+    (return SQLITE_OK))
+  (when check-ipk
+    (if need-replace-hooks
+      (block
+        (var [drc : i32] (replace-delete-existing-row E tm idxs n-idxs rowid (addr view.pk) view out-replaced-other))
+        (when (!= drc SQLITE_OK) (return drc)))
+      (when (= (write-row-present E.tx tm rowid (addr view.pk)) 1)
+        (when (= cmode CONFLICT_IGNORE) (return 1000))
+        (if tm.without-rowid
+          (block
+            (var [pcols : (Array u8 512)])
+            (mvcc_unique_pk_columns tm.owner pcols (size-of pcols))
+            (mvcc_exec_error E SQLITE_CONSTRAINT_PRIMARYKEY "UNIQUE constraint failed: %s" pcols)
+            (return SQLITE_CONSTRAINT_PRIMARYKEY))
+          (block
+            (var [ecode : i32]
+              (if (>= tm.int-pk-col 0) SQLITE_CONSTRAINT_PRIMARYKEY SQLITE_CONSTRAINT_ROWID))
+            (mvcc_exec_error E ecode "UNIQUE constraint failed: %s.%s" tm.name
+              (if (>= tm.int-pk-col 0) (field (field (at tm.cols tm.int-pk-col) name) ptr) "rowid"))
+            (return ecode))))))
+  ;; REPLACE hooks may change later candidates. Resume only after all
+  ;; side effects of the previous conflict have completed.
+  (var [from : u64] 0)
+  (var [hit-pk : Bytes] (init 0))
+  (while (< from (cast u64 n-idxs))
+    (var [crid : i64] 0)
+    (var [i : i32] (mvcc_indexes_next_pk indexes E.tx from (addr crid) (addr hit-pk)
+                                         (cast (Ptr u8) (addr E.db.interrupted))))
+    (when (= i -1)
+      (bbuf-free (addr hit-pk))
+      (return SQLITE_OK))
+    (when (< i -2)
+      (bbuf-free (addr hit-pk))
+      (return (write-scan-error E i)))
+    (when (or (< i 0) (>= i n-idxs))
+      (bbuf-free (addr hit-pk))
+      (mvcc_exec_error E SQLITE_ERROR "index uniqueness lookup failed")
+      (return SQLITE_ERROR))
+    (set! from (cast u64 (+ i 1)))
+    (when (= cmode CONFLICT_IGNORE)
+      (bbuf-free (addr hit-pk))
+      (return 1000))
+    (when (!= cmode CONFLICT_REPLACE)
+      (bbuf-free (addr hit-pk))
+      (var [im : (Ptr IndexMeta)] (mvcc_schema_index_at idxs i))
+      (var [ecode : i32]
+        (if im.is-pk-autoindex SQLITE_CONSTRAINT_PRIMARYKEY SQLITE_CONSTRAINT_UNIQUE))
+      (var [ucols : (Array u8 512)])
+      (mvcc_unique_columns im tm.owner ucols (size-of ucols))
+      (mvcc_exec_error E ecode "UNIQUE constraint failed: %s" ucols)
+      (return ecode))
+    (var [drc : i32] (replace-delete-existing-row E tm idxs n-idxs crid (addr hit-pk) view null))
+    (when (!= drc SQLITE_OK)
+      (bbuf-free (addr hit-pk))
+      (return drc))
+    (when out-replaced-other (set! (deref out-replaced-other) #t)))
+  (bbuf-free (addr hit-pk))
+  (return SQLITE_OK))
+
+;; Maintain non-BTREE (FTS / VEC) indexes on a row write or delete.
+(define-fn (insert-non-btree-indexes [E : (Ptr ExecEnv)] [idxs : (Ptr SqlIndexes)]
+                                     [view : (Ptr SqlWriteView)]) -> i32
+  (when (not (indexes-has-non-btree idxs)) (return SQLITE_OK))
+  (var [row : (Array Val 64)])
+  (load-write-view view row)
+  (var [n : i32] (mvcc_schema_index_count idxs))
+  (for ((var [k : i32] 0) (< k n) (inc! k))
+    (var [im : (Ptr IndexMeta)] (mvcc_schema_index_at idxs k))
+    (when (or (not im) (= im.index-kind IDX_KIND_BTREE)) (continue))
+    (var [irc : i32]
+      (if (= im.index-kind IDX_KIND_FTS)
+          (fts-insert-row-into-index E.tx im row view.id)
+          (vec-insert-row-into-index E.tx im row view.id)))
+    (when (= irc -2)
+      (mvcc_exec_error E SQLITE_CONSTRAINT "vector dimension or format mismatch")
+      (return SQLITE_CONSTRAINT))
+    (when (!= irc 0)
+      (var [code : i32] (if (mvcc_tx_is_read_only E.tx) SQLITE_READONLY SQLITE_FULL))
+      (mvcc_exec_error E code
+        (if (= code SQLITE_READONLY) "attempt to write a readonly database" "transaction write failed"))
+      (return code)))
+  (return SQLITE_OK))
+
+(define-fn (delete-non-btree-indexes [E : (Ptr ExecEnv)] [idxs : (Ptr SqlIndexes)]
+                                     [row : (Ptr Val)] [rid : i64]) -> i32
+  (when (not (indexes-has-non-btree idxs)) (return SQLITE_OK))
+  (var [n : i32] (mvcc_schema_index_count idxs))
+  (for ((var [k : i32] 0) (< k n) (inc! k))
+    (var [im : (Ptr IndexMeta)] (mvcc_schema_index_at idxs k))
+    (when (or (not im) (= im.index-kind IDX_KIND_BTREE)) (continue))
+    (var [drc : i32]
+      (if (= im.index-kind IDX_KIND_FTS)
+          (fts-delete-row-from-index E.tx im row rid)
+          (vec-delete-row-from-index E.tx im rid)))
+    (when (!= drc 0)
+      (var [code : i32] (if (mvcc_tx_is_read_only E.tx) SQLITE_READONLY SQLITE_FULL))
+      (mvcc_exec_error E code "index delete failed")
+      (return code)))
+  (return SQLITE_OK))
+
+;; UPSERT and FK actions replace one row under ABORT conflict handling.
+;; The source row was materialized before BEFORE UPDATE triggers fired.
+(define-fn (replace-table-row [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)]
+                               [idxs : (Ptr SqlIndexes)] [n : i32]
+                               [indexes : (Ptr SqlWriteIndexes)]
+                               [old : (Ptr SqlWriteView)] [view : (Ptr SqlWriteView)]
+                               [cascade : bool]) -> i32
+  (var [old-id : i64] old.id)
+  (var [new-id : i64] view.id)
+  (var [has-nb : bool] (indexes-has-non-btree idxs))
+  (when indexes
+    (when (or (not (mvcc_indexes_view indexes old #t #f)) (!= (mvcc_indexes_apply indexes E.tx #t) 0))
+      (mvcc_exec_error E SQLITE_FULL (if cascade "index delete failed" "upsert index delete failed"))
+      (return SQLITE_FULL))
+    (unless (mvcc_indexes_view indexes view #f #f) (return SQLITE_CORRUPT)))
+  (var [old-vals : (Array Val 64)])
+  (var [new-vals : (Array Val 64)])
+  (var [repl-on : bool]
+    (and E.db E.db.sdb E.db.sdb.engine (!= (mvcc_engine_repl_active E.db.sdb.engine) 0)))
+  (when (or repl-on has-nb)
+    (load-write-view old old-vals)
+    (load-write-view view new-vals))
+  (when has-nb
+    (var [dnb : i32] (delete-non-btree-indexes E idxs old-vals old-id))
+    (when (!= dnb SQLITE_OK) (return dnb)))
+  (var [key-changed : bool]
+    (if tm.without-rowid
+        (not (bytes-eq-view (addr old.pk) (addr view.pk)))
+        (!= new-id old-id)))
+  (var [rc : i32]
+    (check-and-resolve-constraints-indexed E tm idxs n indexes view
+      CONFLICT_ABORT key-changed null))
+  (when (!= rc SQLITE_OK) (return rc))
+  (when key-changed
+    (when (!= (delete-table-row-key E.tx tm old-id (addr old.pk)) 0)
+      (when cascade (mvcc_exec_error E SQLITE_FULL "cascade row delete failed"))
+      (return SQLITE_FULL))
+    (when (and repl-on (not tm.without-rowid)) (repl-tag-delete E tm old-vals)))
+  (set! rc (put-table-row E tm view))
+  (when (!= rc SQLITE_OK) (return rc))
+  (when repl-on
+    (if (not key-changed)
+      (repl-tag-update E tm old-vals new-vals)
+      (when tm.without-rowid
+        (repl-tag-pk-move E tm old-vals))))
+  (when (and indexes (!= (mvcc_indexes_apply indexes E.tx #f) 0))
+    (when cascade (mvcc_exec_error E SQLITE_FULL "cascade index insert failed"))
+    (return SQLITE_FULL))
+  (when has-nb
+    (set! rc (insert-non-btree-indexes E idxs view))
+    (when (!= rc SQLITE_OK) (return rc)))
+  (return SQLITE_OK))
+
+;; Schema expressions are shared by concurrent connections. A zero
+;; scope and execution id suppress column and constant cache writes.
+(export-c (mvcc_check_scalar [E : (Ptr ExecEnv)] [sc : (Ptr EvalScope)]
+                             [expr : (Ptr Expr)] [out : (Ptr Val)]) -> i32
+  (var [saved : u64] E.exec-id)
+  (set! E.exec-id 0)
+  (set! (deref out) (eval-expr E expr sc))
+  (set! E.exec-id saved)
+  (return E.err))
+
+;; VALUES, SET and private CHECK trees own their execution caches. Return
+;; an owned result even when the evaluator borrowed a literal or column.
+(export-c (mvcc_write_expression [E : (Ptr ExecEnv)] [sc : (Ptr EvalScope)]
+                                 [expr : (Ptr Expr)] [out : (Ptr Val)]) -> i32
+  (set! (deref out) (eval-expr E expr sc))
+  (return E.err))
+
+(define-fn (eval-table-checks [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)]
+                              [row : (Ptr Val)] [rowid : i64] [cmode : i32]) -> i32
+  (when (= tm.owner.checks.len 0) (return SQLITE_OK))
+  (var [cdesc : (Array ColDesc 64)])
+  (borrow-table-cols cdesc tm null)
+  (var [sc : EvalScope] (init cdesc tm.ncols row rowid (not tm.without-rowid) null 0))
+  (var [rc : i32] (mvcc_table_checks tm.owner cmode E (addr sc)))
+  (when (and (= rc SQLITE_CONSTRAINT_CHECK) (= E.err SQLITE_OK))
+    (mvcc_exec_error E rc "CHECK constraint failed: %s" tm.name))
+  (return rc))
+
+(define-fn (fk-is-deferred [db : (Ptr sqlite3)] [fk : (Ptr ForeignKeyDef)]) -> bool
+  (return (and (!= db null)
+               (!= db.tx null)
+               (or db.defer-foreign-keys (and (!= fk null) fk.initially-deferred)))))
+
+(define-fn (fk-resolve-parent-cols [E : (Ptr ExecEnv)] [ctm : (Ptr TableMeta)]
+                                  [fk : (Ptr ForeignKeyDef)] [out-ptm : (Ptr (Ptr TableMeta))]
+                                  [target : (Ptr SqlFkTarget)]) -> i32
+  (var [ptm : (Ptr TableMeta)] (catalog-find-table E.cat fk.parent-table.ptr))
+  (when (not ptm)
+    (mvcc_exec_error E SQLITE_ERROR "no such table: %s" fk.parent-table.ptr)
+    (return SQLITE_ERROR))
+  (set! (deref out-ptm) ptm)
+  (var [rc : i32]
+    (mvcc_fk_target target E.cat.indexes ptm.owner fk (cast u64 ctm.ncols) (addr E.db.coll-names)))
+  (when (< rc 0) (return (write-missing-collation E ptm (- -1 rc))))
+  (when (= rc SQLITE_ERROR)
+    (mvcc_exec_error E SQLITE_ERROR "foreign key mismatch - \"%s\" referencing \"%s\"" ctm.name ptm.name))
+  (return rc))
+
+;; Bind the decoder with the same affinities, collations and ALTER
+;; defaults as the streaming SELECT path.
+(define-fn (bind-write-table [tm : (Ptr TableMeta)]) -> (Ptr BvTableMeta)
+  (when (or (<= tm.ncols 0) (> tm.ncols 64)) (return null))
+  (var [meta : (Ptr BvTableMeta)] (mvcc_write_table_new (cast u32 tm.table-id) tm.int-pk-col))
+  (unless (mvcc_write_bind_table meta tm.owner)
+    (mvcc_write_table_free meta)
+    (return null))
+  (when (and tm.without-rowid (>= tm.clustered-idx-id 0))
+    (mvcc_write_bind_clustered meta tm.clustered-idx-id))
+  (return meta))
+
+(define-fn (write-scan-error [E : (Ptr ExecEnv)] [status : i32]) -> i32
+  (when (!= (dml-check-page-error E) SQLITE_OK) (return E.err))
+  (when (>= status 0) (return SQLITE_OK))
+  (switch status
+    (arm (-11) (mvcc_exec_error E SQLITE_CORRUPT "corrupt record") (break))
+    (arm (-9) (mvcc_exec_error E SQLITE_INTERRUPT "interrupted") (break))
+    (arm (else) (mvcc_exec_error E SQLITE_ERROR "table scan error")))
+  (return E.err))
+
+;; Restrict the lookup to the pinned catalog. The checked caller owns
+;; the decoder and supplies its own transaction for the actual probe.
+(export-c (mvcc_fk_lookup [E : (Ptr ExecEnv)] [child : (Ptr TableMeta)] [fk : (Ptr ForeignKeyDef)]
+                          [target : (Ptr SqlFkTarget)] [meta : (Ptr BvTableMeta)] [needed : bool]) -> i32
+  (var [ptm : (Ptr TableMeta)] null)
+  (var [rc : i32] (fk-resolve-parent-cols E child fk (addr ptm) target))
+  (when (!= rc SQLITE_OK) (return rc))
+  (return (if (mvcc_fk_bind_parent meta ptm.owner (cast u32 ptm.table-id) target needed)
+              SQLITE_OK SQLITE_CORRUPT)))
+
+(define-fn (fk-child-status [E : (Ptr ExecEnv)] [rc : i32] [deferred : bool]) -> i32
+  (when deferred (set! E.db.has-deferred-fk #t))
+  (when (< rc 0) (return (write-scan-error E rc)))
+  (when (= rc SQLITE_CONSTRAINT_FOREIGNKEY)
+    (mvcc_exec_error E rc "FOREIGN KEY constraint failed"))
+  (return rc))
+
+(define-fn (fk-check-child-row [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)]
+                               [view : (Ptr SqlWriteView)] [refresh : bool]) -> i32
+  (when (or (not E.db) (not E.db.foreign-keys-enabled) (not tm) (not tm.owner.fks.len))
+    (return SQLITE_OK))
+  (var [deferred : bool] #f)
+  (var [rc : i32]
+    (mvcc_fk_check E.tx tm.owner (cast u32 tm.table-id) view refresh (!= E.db.tx null)
+                   E.db.defer-foreign-keys (addr deferred) E tm (cast (Ptr u8) (addr E.db.interrupted))))
+  (return (fk-child-status E rc deferred)))
+
+;; Collect matching children before triggers can change the table.
+(define-fn (snapshot-child-rows [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)]
+                                [plan : (Ptr SqlCascade)] [fk : (Ptr ForeignKeyDef)]
+                                [rows : (Ptr SqlWriteRows)] [view : (Ptr SqlWriteView)]
+                                [count : (Ptr u64)]) -> i32
+  (set! (deref count) 0)
+  (var [meta : (Ptr BvTableMeta)] (bind-write-table tm))
+  (unless meta (return SQLITE_CORRUPT))
+  (var [flag : (Ptr u8)] (cast (Ptr u8) (addr E.db.interrupted)))
+  (var [n : i64] (mvcc_cascade_scan plan E.tx meta fk.child-cols (cast u64 fk.n-cols) rows flag))
+  (mvcc_write_table_free meta)
+  (var [rc : i32] (write-scan-error E (if (< n 0) (cast i32 n) 0)))
+  (when (!= rc SQLITE_OK) (return rc))
+  (unless (mvcc_write_rows_seal rows view) (return SQLITE_CORRUPT))
+  (set! (deref count) (cast u64 n))
+  (return SQLITE_OK))
+
+;; Verify ALL deferred foreign key constraints across `cat` + `tx` (called at COMMIT time).
+(define-fn (db-verify-deferred-fks-one [db : (Ptr sqlite3)] [sdb : (Ptr SharedDb)]
+                            [cat : (Ptr CatalogSnap)] [tx : (Ptr TxState)]) -> i32
+  (when (or (not db) (not sdb) (not cat) (not tx)) (return SQLITE_OK))
+  (var [prev-sdb : (Ptr SharedDb)] db.sdb)
+  (set! db.sdb sdb)
+  (var [E : ExecEnv])
+  (memset (addr E) 0 (size-of E))
+  (set! E.db db)
+  (set! E.cat cat)
+  (set! E.tx tx)
+  (set! E.exec-id (alloc-scope-id))
+  (var [rc : i32] SQLITE_OK)
+  (for ((var [t : i32] 0) (and (= rc SQLITE_OK) (< t cat.cap-tables)) (inc! t))
+    (var [tm : (Ptr TableMeta)] (at cat.tables t))
+    (when (or (not tm) (<= tm.owner.layout.n-fks 0)) (continue))
+    ;; Parent probes can use the transaction while the pinned child scan
+    ;; is paused. Keep only the current decoded row, including its payloads.
+    (var [meta : (Ptr BvTableMeta)] (bind-write-table tm))
+    (unless meta (set! rc SQLITE_CORRUPT) (break))
+    (var [walk : (Ptr SqlWriteWalk)] (mvcc_write_walk tx meta UINT64_MAX))
+    (var [view : SqlWriteView] (init 0))
+    (var [finished : bool] #f)
+    (while (and (= rc SQLITE_OK) (not finished))
+      (when (env-check-interrupt (addr E))
+        (set! rc SQLITE_INTERRUPT)
+        (break))
+      (var [step : i32]
+        (mvcc_fk_verify tx tm.owner walk (addr view) (addr finished) (addr E) tm
+                        (cast (Ptr u8) (addr db.interrupted))))
+      (set! rc (if (and finished (= step 0))
+                   (write-scan-error (addr E) 0)
+                   (fk-child-status (addr E) step #f))))
+    (mvcc_write_walk_free walk (addr view)))
+  (when (!= rc SQLITE_OK)
+    (mvcc_db_error db rc "%s" (if (at E.errmsg 0) E.errmsg "FOREIGN KEY constraint failed")))
+  (exec-env-cleanup (addr E))
+  (set! db.sdb prev-sdb)
+  (return rc))
+
+(define-fn (db-verify-deferred-fks [db : (Ptr sqlite3)]) -> i32
+  (when (or (not db) (not db.foreign-keys-enabled) (not db.has-deferred-fk)) (return SQLITE_OK))
+  (var [msdb : (Ptr SharedDb)] (if db.main-sdb db.main-sdb db.sdb))
+  (var [rc : i32] (db-verify-deferred-fks-one db msdb (db-get-catalog db) db.tx))
+  (when (!= rc SQLITE_OK) (return rc))
+  (when (and db.temp-db db.temp-db.tx)
+    (set! rc (db-verify-deferred-fks-one db db.temp-db.sdb (attached-get-catalog db.temp-db)
+               db.temp-db.tx))
+    (when (!= rc SQLITE_OK) (return rc)))
+  (for ((var [i : i32] 0) (< i db.n-attached) (inc! i))
+    (var [adb : (Ptr AttachedDb)] (addr (at db.attached i)))
+    (when adb.tx
+      (set! rc (db-verify-deferred-fks-one db adb.sdb (attached-get-catalog adb) adb.tx))
+      (when (!= rc SQLITE_OK) (return rc))))
+  (return SQLITE_OK))
+
+(define-fn (fk-has-child-refs [cat : (Ptr CatalogSnap)] [ptm : (Ptr TableMeta)]) -> bool
+  (when (or (not cat) (not ptm)) (return #f))
+  (for ((var [t : i32] 0) (< t cat.cap-tables) (inc! t))
+    (var [ctm : (Ptr TableMeta)] (at cat.tables t))
+    (when (and ctm ctm.owner.fks.len (mvcc_fk_references ctm.owner ptm.owner)) (return #t)))
+  (return #f))
+
+(define-fn (fk-apply-child-update-row [E : (Ptr ExecEnv)] [ctm : (Ptr TableMeta)]
+                            [old : (Ptr SqlWriteView)] [view : (Ptr SqlWriteView)]
+                            [c-old-row : (Ptr Val)] [c-new-row : (Ptr Val)]
+                            [updated-col-mask : u64] [depth : i32]
+                            [out-ignored : (Ptr bool)]) -> i32
+  (var [c-rowid : i64] old.id)
+  (var [new-c-rowid : i64] view.id)
+  (when out-ignored (set! (deref out-ignored) #f))
+  ;; Fire BEFORE UPDATE triggers on child table
+  (var [bu-rc : i32]
+    (fire-triggers E ctm TRIG_BEFORE TRIG_UPDATE updated-col-mask c-old-row c-rowid c-new-row
+      new-c-rowid))
+  (when (= bu-rc MVCC_RAISE_IGNORE)
+    (when out-ignored (set! (deref out-ignored) #t))
+    (return SQLITE_OK))
+  (when (!= bu-rc SQLITE_OK) (return bu-rc))
+  ;; Re-verify child row still exists (a BEFORE UPDATE trigger may have deleted it)
+  (when (= (write-row-present E.tx ctm c-rowid (addr old.pk)) 0)
+    (return SQLITE_OK))
+  (var [nn-rc : i32] (check-row-columns E ctm view CONFLICT_ABORT))
+  (when (!= nn-rc SQLITE_OK) (return nn-rc))
+  (var [chk-rc : i32] (eval-table-checks E ctm c-new-row new-c-rowid CONFLICT_ABORT))
+  (when (!= chk-rc SQLITE_OK) (return chk-rc))
+  (var [cidxs : (Ptr SqlIndexes)] (mvcc_table_indexes E.cat.indexes ctm.owner))
+  (var [ncidxs : i32] (mvcc_schema_index_count cidxs))
+  (var [indexes : (Ptr SqlWriteIndexes)] (bind-write-indexes E ctm cidxs ncidxs null #f))
+  (var [wrc : i32]
+    (if (and ncidxs (not indexes)) (if E.err E.err SQLITE_CORRUPT)
+        (replace-table-row E ctm cidxs ncidxs indexes old view #t)))
+  (mvcc_schema_indexes_free cidxs)
+  (when indexes (mvcc_indexes_free indexes))
+  (when (!= wrc SQLITE_OK) (return wrc))
+  (var [fkrc : i32] (fk-parent-actions E ctm null 1 old view null (+ depth 1) #f))
+  (when (!= fkrc SQLITE_OK) (return fkrc))
+  (set! fkrc (fk-check-child-row E ctm view #t))
+  (when (!= fkrc SQLITE_OK) (return fkrc))
+  ;; Fire AFTER UPDATE triggers on child table
+  (var [au-rc : i32]
+    (fire-triggers E ctm TRIG_AFTER TRIG_UPDATE updated-col-mask c-old-row c-rowid c-new-row
+      new-c-rowid))
+  (when (and (!= au-rc SQLITE_OK) (!= au-rc MVCC_RAISE_IGNORE)) (return au-rc))
+  (return SQLITE_OK))
+
+(define-fn (fk-child-row-still-matches [E : (Ptr ExecEnv)] [ctm : (Ptr TableMeta)]
+                                        [fk : (Ptr ForeignKeyDef)] [id : i64]
+                                        [child-pk : (Ptr Bytes)]
+                                        [plan : (Ptr SqlCascade)] [parent : u64]) -> bool
+  (var [meta : (Ptr BvTableMeta)] (bind-write-table ctm))
+  (unless meta (return #t))
+  (var [still : bool]
+    (if ctm.without-rowid
+        (mvcc_cascade_still_pk plan E.tx meta fk.child-cols (cast u64 fk.n-cols) child-pk parent)
+        (mvcc_cascade_still plan E.tx meta fk.child-cols (cast u64 fk.n-cols) id parent)))
+  (mvcc_write_table_free meta)
+  (return still))
+
+(define-fn (fk-delete-child [E : (Ptr ExecEnv)] [ctm : (Ptr TableMeta)]
+                            [fk : (Ptr ForeignKeyDef)] [row : (Ptr Val)] [view : (Ptr SqlWriteView)]
+                            [depth : i32] [plan : (Ptr SqlCascade)] [parent : u64]) -> i32
+  (var [id : i64] view.id)
+  (var [rc : i32] (fire-triggers E ctm TRIG_BEFORE TRIG_DELETE 0 row id null 0))
+  (when (= rc MVCC_RAISE_IGNORE)
+    (unless (fk-child-row-still-matches E ctm fk id (addr view.pk) plan parent) (return SQLITE_OK))
+    (mvcc_exec_error E SQLITE_CONSTRAINT_FOREIGNKEY "FOREIGN KEY constraint failed")
+    (return SQLITE_CONSTRAINT_FOREIGNKEY))
+  (when (!= rc SQLITE_OK) (return rc))
+  (when (= (write-row-present E.tx ctm id (addr view.pk)) 0) (return SQLITE_OK))
+  (var [idxs : (Ptr SqlIndexes)] (mvcc_table_indexes E.cat.indexes ctm.owner))
+  (var [drc : i32] (delete-row-from-indexes E.tx ctm idxs (mvcc_schema_index_count idxs) view))
+  (mvcc_schema_indexes_free idxs)
+  (when (!= drc 0)
+    (mvcc_exec_error E SQLITE_FULL "cascade index delete failed")
+    (return SQLITE_FULL))
+  (when (!= (delete-table-row-key E.tx ctm id (addr view.pk)) 0)
+    (mvcc_exec_error E SQLITE_FULL "cascade delete failed")
+    (return SQLITE_FULL))
+  (repl-tag-delete E ctm row)
+  (set! rc (fk-parent-actions E ctm null 1 view null null (+ depth 1) #t))
+  (when (!= rc SQLITE_OK) (return rc))
+  (set! rc (fire-triggers E ctm TRIG_AFTER TRIG_DELETE 0 row id null 0))
+  (return (if (= rc MVCC_RAISE_IGNORE) SQLITE_OK rc)))
+
+;; Apply one action after key matching completes. Trigger callbacks may
+;; recursively change either table, so both rows here are snapshots.
+(define-fn (fk-child-action [E : (Ptr ExecEnv)] [ptm : (Ptr TableMeta)] [ctm : (Ptr TableMeta)]
+                             [fk : (Ptr ForeignKeyDef)] [target : (Ptr SqlFkTarget)]
+                             [index : u64] [next : (Ptr SqlWriteView)]
+                             [c-row : (Ptr Val)] [child : (Ptr SqlWriteView)] [depth : i32]
+                             [deleting : bool] [plan : (Ptr SqlCascade)] [parent : u64]
+                             [candidate : (Ptr SqlCandidate)] [out : (Ptr SqlWriteView)] [mask : u64]) -> i32
+  (var [c-rowid : i64] child.id)
+  (var [action : i32] (if deleting fk.on-delete fk.on-update))
+  (when deleting
+    ;; An earlier cascade may already have deleted this child.
+    (when (= (write-row-present E.tx ctm c-rowid (addr child.pk)) 0) (return SQLITE_OK))
+    (when (= action FK_CASCADE)
+      (return (fk-delete-child E ctm fk c-row child depth plan parent))))
+  (when candidate
+    (unless (mvcc_candidate_child candidate out child action) (return SQLITE_CORRUPT))
+    (when (and (= action FK_CASCADE) (not (mvcc_cascade_values candidate out target next)))
+      (return SQLITE_CORRUPT))
+    (var [new-c : (Array Val 64)])
+    (var [allocated : bool] #f)
+    (var [rc : i32] (finish-candidate E ctm candidate null null null 0 out new-c (addr allocated)))
+    (when (!= rc SQLITE_OK) (return rc))
+    (var [ignored : bool] #f)
+    (set! rc (fk-apply-child-update-row E ctm child out c-row new-c mask depth (addr ignored)))
+    (when (!= rc SQLITE_OK) (return rc))
+    (when (or (not ignored) (not (fk-child-row-still-matches E ctm fk c-rowid (addr child.pk) plan parent)))
+      (return SQLITE_OK)))
+  (when (= action FK_NO_ACTION)
+    (unless deleting
+      (var [found : i32]
+        (mvcc_cascade_recheck plan index E.tx ptm.owner (cast u32 ptm.table-id) target
+                              (cast (Ptr u8) (addr E.db.interrupted))))
+      (when (< found 0) (return (write-scan-error E found)))
+      (when (= found 1) (return SQLITE_OK)))
+    (when (fk-is-deferred E.db fk)
+      (set! E.db.has-deferred-fk #t)
+      (return SQLITE_OK)))
+  (mvcc_exec_error E SQLITE_CONSTRAINT_FOREIGNKEY "FOREIGN KEY constraint failed")
+  (return SQLITE_CONSTRAINT_FOREIGNKEY))
+
+;; The same matcher handles DELETE, REPLACE, a single UPDATE and all rows
+;; of a key swap. Each matching child is retained exactly once.
+(define-fn (fk-parent-actions [E : (Ptr ExecEnv)] [ptm : (Ptr TableMeta)]
+                             [source : (Ptr Row)] [nr : u64]
+                             [old : (Ptr SqlWriteView)] [next : (Ptr SqlWriteView)]
+                             [rows : (Ptr SqlWriteRows)] [depth : i32] [deleting : bool]) -> i32
+  (when (or (not E.db) (not E.db.foreign-keys-enabled) (not ptm)) (return SQLITE_OK))
+  (when (> depth 32)
+    (mvcc_exec_error E SQLITE_ERROR "too many levels of foreign key cascade")
+    (return SQLITE_ERROR))
+  (for ((var [t : i32] 0) (< t E.cat.cap-tables) (inc! t))
+    (var [ctm : (Ptr TableMeta)] (at E.cat.tables t))
+    (when (or (not ctm) (<= ctm.owner.layout.n-fks 0)) (continue))
+    (for ((var [fi : i32] 0) (< fi ctm.owner.layout.n-fks) (inc! fi))
+      (var [fk : (Ptr ForeignKeyDef)] (addr (at ctm.owner.fks.ptr fi)))
+      (when (!= (strcmp fk.parent-lower.ptr ptm.lower-name) 0) (continue))
+      (var [resolved : (Ptr TableMeta)] null)
+      (var [target : SqlFkTarget])
+      (var [rc : i32] (fk-resolve-parent-cols E ctm fk (addr resolved) (addr target)))
+      (when (!= rc SQLITE_OK) (return rc))
+      (var [plan : (Ptr SqlCascade)] (mvcc_cascade_new target.aff target.coll target.width nr))
+      ;; NO ACTION on REPLACE can reuse a key. For any other delete
+      ;; action the checked comparator sees an empty replacement slice.
+      (var [n-next : u64] (if (and next (or (not deleting) (= fk.on-delete FK_NO_ACTION))) 1 0))
+      (var [staged : bool]
+        (if rows
+            (mvcc_cascade_batch plan (addr target) source nr rows next)
+            (if old
+                (mvcc_cascade_views plan (addr target) old next n-next)
+                (mvcc_cascade_result plan (addr target) source next n-next))))
+      (var [count : i64] (mvcc_cascade_count plan))
+      (when (or (< count 0) (not staged))
+        (mvcc_cascade_free plan)
+        (return SQLITE_CORRUPT))
+      (when (= count 0)
+        (mvcc_cascade_free plan)
+        (continue))
+      (var [children : (Ptr SqlWriteRows)] (mvcc_write_rows_new (cast u64 ctm.ncols) 0))
+      (var [child-view : SqlWriteView] (init 0))
+      (var [child : (Array Val 64)])
+      (var [n : u64] 0)
+      (set! rc (snapshot-child-rows E ctm plan fk children (addr child-view) (addr n)))
+      ;; Bind the child SET list once and reuse its owned candidate across
+      ;; rows. Each recursive action borrows the old and new snapshots.
+      (var [action : i32] (if deleting fk.on-delete fk.on-update))
+      (var [candidate : (Ptr SqlCandidate)] null)
+      (var [updated : SqlWriteView] (init 0))
+      (var [updates : SqlWriteTargets] (init 0))
+      (when (and (= rc SQLITE_OK) n
+                 (or (= action FK_SET_NULL) (= action FK_SET_DEFAULT)
+                     (and (not deleting) (= action FK_CASCADE))))
+        (var [bound : i32] (mvcc_bind_targets (addr updates) ctm.owner fk.child-cols target.width #f))
+        (if (= bound 0)
+          (set! candidate (mvcc_candidate_new ctm.owner (addr updates) (cast u32 ctm.table-id) CONFLICT_ABORT -1))
+          (if (= bound 2)
+            (block
+              (var [ci : i32] (at fk.child-cols updates.count))
+              (mvcc_exec_error E SQLITE_ERROR "cannot UPDATE generated column \"%s\""
+                (field (field (at ctm.cols ci) name) ptr))
+              (set! rc SQLITE_ERROR))
+            (set! rc SQLITE_CORRUPT))))
+      (for ((var [i : u64] 0) (and (= rc SQLITE_OK) (< i n)) (inc! i))
+        (var [p : u64] (cast u64 (mvcc_cascade_match plan i)))
+        (when (or (>= p nr) (and rows (= action FK_CASCADE) (not (mvcc_write_rows_get rows p next)))
+                  (not (mvcc_write_rows_get children i (addr child-view))))
+          (set! rc SQLITE_CORRUPT)
+          (break))
+        (when (or candidate (= action FK_CASCADE)) (load-write-view (addr child-view) child))
+        (set! rc
+          (fk-child-action E ptm ctm fk (addr target) i
+            next child (addr child-view) depth deleting plan p
+            candidate (addr updated) updates.mask)))
+      (when candidate (mvcc_candidate_free candidate (addr updated)))
+      (mvcc_write_rows_free children (addr child-view))
+      (mvcc_cascade_free plan)
+      (when (!= rc SQLITE_OK) (return rc))))
+  (return SQLITE_OK))
+
+;; Evaluate an UPSERT target WHERE predicate against a candidate conflicting row.
+(define-fn (upsert-target-where-ok [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)]
+                            [uc : (Ptr UpsertClause)] [conflict-rowid : i64]
+                            [conflict-pk : (Ptr Bytes)]
+                            [reader : (Ptr SqlWriteReader)] [view : (Ptr SqlWriteView)]) -> i32
+  (when (not uc.target-where) (return 1))
+  (var [existing : (Array Val 64)])
+  (var [frc : i32]
+    (if tm.without-rowid
+        (fetch-write-row-pk E.tx reader conflict-pk view existing)
+        (fetch-write-row E.tx reader conflict-rowid view existing)))
+  (when (!= frc 1) (return -1))
+  (var [cdesc : (Array ColDesc 64)])
+  (borrow-table-cols cdesc tm null)
+  (var [sc : EvalScope] (init cdesc tm.ncols existing conflict-rowid (not tm.without-rowid) null (alloc-scope-id)))
+  (var [wv : Val] (eval-expr E uc.target-where (addr sc)))
+  (var [ok : i32] (if (!= E.err SQLITE_OK) -1 (if (val-truthy (addr wv)) 1 0)))
+  (val-free (addr wv))
+  (return ok))
+
+;; Probe ALL PK / UNIQUE conflicts for `row` and pick the first matching UpsertClause
+;; (checking both conflict target columns and `uc.target-where`).
+;; Returns 1 if an UpsertClause matched, 0 if no UpsertClause matched, <0 on error.
+(define-fn (find-matching-upsert-conflict [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)]
+                            [indexes : (Ptr SqlWriteIndexes)] [rowid : i64]
+                            [proposed-pk : (Ptr Bytes)]
+                            [check-ipk : bool] [st : (Ptr Stmt)]
+                            [reader : (Ptr SqlWriteReader)] [view : (Ptr SqlWriteView)]
+                            [out-conflict-rowid : (Ptr i64)]
+                            [out-conflict-pk : (Ptr Bytes)]
+                            [out-uc : (Ptr (Ptr UpsertClause))]) -> i32
+  (var [hits : (Ptr SqlWriteConflicts)] (mvcc_conflicts_new))
+  (var [rc : i32] (probe-upsert-conflicts E tm indexes rowid proposed-pk check-ipk st reader view
+                                         out-conflict-rowid out-conflict-pk out-uc hits))
+  (mvcc_conflicts_free hits)
+  (return rc))
+
+(define-fn (probe-upsert-conflicts [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)]
+                            [indexes : (Ptr SqlWriteIndexes)] [rowid : i64]
+                            [proposed-pk : (Ptr Bytes)]
+                            [check-ipk : bool] [st : (Ptr Stmt)]
+                            [reader : (Ptr SqlWriteReader)] [view : (Ptr SqlWriteView)]
+                            [out-conflict-rowid : (Ptr i64)]
+                            [out-conflict-pk : (Ptr Bytes)]
+                            [out-uc : (Ptr (Ptr UpsertClause))]
+                            [hits : (Ptr SqlWriteConflicts)]) -> i32
+  (set! (deref out-uc) null)
+  (if tm.without-rowid
+      (when (and check-ipk
+                 (or (< tm.clustered-idx-id 0)
+                     (not (mvcc_conflict_clustered_pk hits E.tx (cast u32 tm.clustered-idx-id)
+                                                      proposed-pk tm.owner))))
+        (return -1))
+      (when (and check-ipk
+                 (not (mvcc_conflict_primary hits E.tx (cast u32 tm.table-id) rowid tm.int-pk-col)))
+        (return -1)))
+  (when indexes
+    (var [rc : i32] (mvcc_indexes_conflicts indexes E.tx hits (cast (Ptr u8) (addr E.db.interrupted))))
+    (when (< rc 0)
+      (when (!= rc -2) (write-scan-error E rc))
+      (return -1)))
+  (var [which : u64] 0)
+  (var [cursor : u64] 0)
+  (var [rid : i64] 0)
+  (while (mvcc_upsert_next_pk hits tm.owner st.upserts st.n-upserts (addr which) (addr cursor)
+                              (addr rid) out-conflict-pk)
+    (var [uc : (Ptr UpsertClause)] (addr (at st.upserts which)))
+    (var [wok : i32] (upsert-target-where-ok E tm uc rid out-conflict-pk reader view))
+    (when (< wok 0) (return -1))
+    (when (= wok 1)
+      (set! (deref out-conflict-rowid) rid)
+      (set! (deref out-uc) uc)
+      (return 1)))
+  (return 0))
+
+(export-c (mvcc_returning_type [sc : (Ptr EvalScope)] [expr : (Ptr Expr)] [out : (Ptr ColDesc)]) -> Unit
+  ;; Metadata reads the tree without installing per-execution bindings.
+  (var [meta : EvalScope] (deref sc))
+  (set! meta.scope-id 0)
+  (set! out.affinity (expr-affinity expr (addr meta)))
+  (set! out.collation (expr-collation expr (addr meta))))
+
+(define-fn (free-returning-projs [ret : (Ptr ReturningProjection)]) -> Unit
+  (when ret.map
+    (mvcc_projection_free ret.map)
+    (mvcc_columns_drop (addr ret.columns))
+    (memset ret 0 (sizeof ReturningProjection))))
+
+(define-fn (init-returning-rs [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [st : (Ptr Stmt)]
+                             [out : (Ptr ResultSet)] [ret : (Ptr ReturningProjection)]) -> i32
+  (memset ret 0 (sizeof ReturningProjection))
+  (when (or (not out) (= st.n-returning 0)) (return SQLITE_OK))
+  (var [input : ResultSet] (init 0))
+  (rs-set-cols (addr input) tm.ncols)
+  (rs-table-cols (addr input) 0 tm tm.name #f)
+  (set! ret.columns (rs-detach-cols (addr input)))
+  (set! ret.scope.cols ret.columns.ptr)
+  (set! ret.scope.ncols tm.ncols)
+  (set! ret.scope.has-rowid (not tm.without-rowid))
+  (set! ret.map (mvcc_projection ret.columns.len st.n-returning ret.scope.has-rowid))
+  (var [cols : SqlResultColumns] (rs-detach-cols out))
+  (var [bad : u64] 0)
+  (set! ret.count
+    (mvcc_returning_bind ret.map ret.columns.ptr ret.columns.len st.returning-items st.n-returning
+                         (addr cols) (addr bad) (addr ret.scope)))
+  (rs-attach-cols out (addr cols))
+  (when (< ret.count 0)
+    (switch ret.count
+      (arm (-1) (mvcc_exec_error E SQLITE_ERROR "no such table: %s"
+                  (field (at st.returning-items bad) star-tbl)) (break))
+      (arm (-2) (mvcc_exec_error E SQLITE_TOOBIG "too many columns in result set") (break))
+      (arm (else) (mvcc_exec_error E SQLITE_INTERNAL "invalid projection slot")))
+    (free-returning-projs ret)
+    (return E.err))
+  (set! ret.scope.scope-id (alloc-scope-id))
+  (return SQLITE_OK))
+
+(define-fn (emit-returning-row [E : (Ptr ExecEnv)] [st : (Ptr Stmt)] [ret : (Ptr ReturningProjection)]
+                              [row-vals : (Ptr Val)] [rowid : i64] [out : (Ptr ResultSet)]) -> i32
+  (var [sc : EvalScope] ret.scope)
+  (set! sc.row row-vals)
+  (set! sc.rowid rowid)
+  (set! sc.has-rowid ret.scope.has-rowid)
+  (var [row : Row] (init 0))
+  (var [rc : i32]
+    (mvcc_returning_row ret.map row-vals ret.columns.len st.returning-items st.n-returning rowid
+                        (addr row) E (addr sc)))
+  (when (< rc 0) (return (write-scan-error E rc)))
+  (when (= rc SQLITE_OK) (rs-push-owned-row out (addr row)))
+  (return rc))
+
+(define-fn (temp-triggers [E : (Ptr ExecEnv)]) -> (Ptr SqlDefinitions)
+  (when (and E.db E.db.temp-db)
+    (var [cat : (Ptr CatalogSnap)] (attached-get-catalog E.db.temp-db))
+    (when (and cat (!= cat E.cat)) (return cat.triggers)))
+  (return null))
+
+(define-fn (table-has-triggers [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [ev : i32]) -> i32
+  (when (or (not E) (not tm)) (return 0))
+  (when (and E.cat (mvcc_table_has_trigger tm.owner E.cat.triggers ev)) (return 1))
+  (var [temp : (Ptr SqlDefinitions)] (temp-triggers E))
+  (return (if (and temp (mvcc_table_has_trigger tm.owner temp ev)) 1 0)))
+
+(define-fn (fire-triggers [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [timing : i32]
+                          [ev : i32] [updated-col-mask : u64] [old-row : (Ptr Val)]
+                          [old-rowid : i64] [new-row : (Ptr Val)] [new-rowid : i64]) -> i32
+  (when (or (not E)
+            (not tm)
+            (and E.db (not E.db.triggers-enabled))
+            (not (table-has-triggers E tm ev)))
+    (return SQLITE_OK))
+  (var [matched : (Ptr SqlDefinitions)] (mvcc_definitions_new))
+  (when E.cat
+    (mvcc_table_triggers matched tm.owner E.cat.triggers timing ev updated-col-mask))
+  (var [temp : (Ptr SqlDefinitions)] (temp-triggers E))
+  (when temp (mvcc_table_triggers matched tm.owner temp timing ev updated-col-mask))
+  (var [n-matched : i32] (mvcc_definitions_count matched))
+  (when (= n-matched 0)
+    (mvcc_definitions_free matched)
+    (return SQLITE_OK))
+  (when (>= E.trigger-depth 32)
+    (mvcc_definitions_free matched)
+    (mvcc_exec_error E SQLITE_ERROR "too many levels of trigger recursion")
+    (return SQLITE_ERROR))
+  (var [old-cols : (Array ColDesc 64)])
+  (var [new-cols : (Array ColDesc 64)])
+  (borrow-table-cols old-cols tm (cast (Ptr u8) "OLD"))
+  (borrow-table-cols new-cols tm (cast (Ptr u8) "NEW"))
+  (var [old-sc : EvalScope] (init old-cols tm.ncols old-row old-rowid (not tm.without-rowid) null 0))
+  (var [new-sc : EvalScope]
+    (init new-cols tm.ncols new-row new-rowid (not tm.without-rowid) (if old-row (addr old-sc) null) 0))
+  (var [trig-sc : (Ptr EvalScope)] (if new-row (addr new-sc) (addr old-sc)))
+  ;; The checked runner consumes the matched definitions. Nested writes
+  ;; must preserve the enclosing statement's last_insert_rowid().
+  (var [saved-lir : i64] (if E.db E.db.last-insert-rowid 0))
+  (var [rc : i32] (mvcc_run_triggers matched E trig-sc))
+  (when E.db (set! E.db.last-insert-rowid saved-lir))
+  (return rc))
+
+(export-c (mvcc_trigger_syntax [E : (Ptr ExecEnv)] [tr : (Ptr SqlDefinition)] [condition : bool]
+                               [message : (Ptr u8)] [n : u64]) -> i32
+  (if condition
+    (mvcc_exec_error E SQLITE_ERROR "invalid WHEN expression in trigger %s" tr.name.ptr)
+    (mvcc_exec_error E SQLITE_ERROR "trigger %s syntax error: %s" tr.name.ptr
+                     (if (and n (at message 0)) message "syntax error")))
+  (return SQLITE_ERROR))
+
+(export-c (mvcc_trigger_when [E : (Ptr ExecEnv)] [scope : (Ptr EvalScope)]
+                             [expr : (Ptr Expr)] [pass : (Ptr bool)]) -> i32
+  (set! (deref pass) (!= (eval-where-truthy E expr scope) 0))
+  (when (= E.err MVCC_RAISE_IGNORE)
+    (set! E.err SQLITE_OK)
+    (set! (at E.errmsg 0) 0)
+    (return MVCC_RAISE_IGNORE))
+  (return E.err))
+
+(export-c (mvcc_trigger_statement [E : (Ptr ExecEnv)] [trig-sc : (Ptr EvalScope)]
+                                  [bst : (Ptr Stmt)]) -> i32
+  (var [subE : ExecEnv])
+  (memset (addr subE) 0 (size-of subE))
+  (set! subE.db E.db)
+  (set! subE.cat E.cat)
+  (set! subE.tx E.tx)
+  (set! subE.exec-id (alloc-scope-id))
+  (set! subE.trigger-scope trig-sc)
+  (set! subE.trigger-depth (+ E.trigger-depth 1))
+  (var [sub-rc : i32] SQLITE_OK)
+  (var [dummy-chg : i32] 0)
+  (var [dummy-rs : ResultSet])
+  (rs-init (addr dummy-rs))
+  (if (and (= bst.kind STMT_SELECT) bst.select)
+    (set! sub-rc (exec-select-stmt (addr subE) bst.select trig-sc (addr dummy-rs)))
+    (when (or (= bst.kind STMT_INSERT) (= bst.kind STMT_UPDATE) (= bst.kind STMT_DELETE))
+      (var [t-adb : (Ptr AttachedDb)] null)
+      (var [t-sdb : (Ptr SharedDb)] E.db.sdb)
+      (var [t-cat : (Ptr CatalogSnap)] E.cat)
+      (var [t-tm : (Ptr TableMeta)] null)
+      (when (or bst.schema-name E.db.temp-db (> E.db.n-attached 0))
+        (var [t-vm : (Ptr SqlDefinition)] null)
+        (var [rr : i32]
+          (db-resolve-table-or-view E.db bst.schema-name bst.table-name (addr t-adb)
+            (addr t-sdb)
+            (addr t-cat)
+            (addr t-tm)
+            (addr t-vm)))
+        (if (= rr 2)
+          (block
+            (mvcc_exec_error (addr subE) SQLITE_ERROR "cannot modify %s because it is a view"
+              t-vm.name.ptr)
+            (set! sub-rc SQLITE_ERROR))
+          (when (<= rr 0)
+            (mvcc_exec_error (addr subE) SQLITE_ERROR "no such table: %s" bst.table-name)
+            (set! sub-rc SQLITE_ERROR))))
+      (when (= sub-rc SQLITE_OK)
+        (var [prev-sdb : (Ptr SharedDb)] E.db.sdb)
+        (var [root-E : (Ptr ExecEnv)] (if E.trig-root-env E.trig-root-env E))
+        (set! subE.trig-root-env root-E)
+        (when (!= t-sdb prev-sdb)
+          (set! E.db.sdb t-sdb)
+          (set! subE.cat t-cat)
+          (if E.db.tx
+            (set! subE.tx (db-get-tx-for-adb E.db t-adb))
+            (block
+              ;; In autocommit mode, hold cross-DB trigger transactions on `root-E` so they
+              ;; roll back on statement error/retry and commit atomically with the outer DML!
+              (var [found-tx : (Ptr TxState)] null)
+              (for ((var [ti : i32] 0) (< ti root-E.n-trig-txs) (inc! ti))
+                (when (= (at root-E.trig-sdbs ti) t-sdb)
+                  (set! found-tx (at root-E.trig-txs ti))
+                  (break)))
+              (if found-tx
+                (set! subE.tx found-tx)
+                (if (< root-E.n-trig-txs 12)
+                  (block
+                    (var [t-stripe : u8] 0)
+                    (var [new-tx : (Ptr TxState)]
+                      (begin-catalog-tx E.db t-sdb t-adb 0 (addr t-stripe) (addr subE.cat)))
+                    (when new-tx
+                      (var [idx : i32] (post-inc! root-E.n-trig-txs))
+                      (set! (at root-E.trig-sdbs idx) t-sdb)
+                      (set! (at root-E.trig-txs idx) new-tx)
+                      (set! (at root-E.trig-stripes idx) t-stripe)
+                      (set! subE.tx new-tx)))
+                  (block
+                    (mvcc_exec_error (addr subE) SQLITE_ERROR "too many cross-DB triggers")
+                    (set! sub-rc SQLITE_ERROR))))))
+          (when (and (= sub-rc SQLITE_OK) (not subE.tx))
+            (var [emsg : (Ptr u8)] null)
+            (set! sub-rc (take-tx-begin-err (addr emsg)))
+            (mvcc_exec_error (addr subE) sub-rc "%s" emsg)))
+        (when (= sub-rc SQLITE_OK)
+          (set! sub-rc (exec-write (addr subE) bst (addr dummy-chg) (addr dummy-rs))))
+        (set! E.db.sdb prev-sdb))))
+  (rs-free (addr dummy-rs))
+  (var [sub-rb : bool] subE.raise-rollback)
+  (var [sub-err : i32] subE.err)
+  (var [sub-msg : (Array u8 256)])
+  (memcpy sub-msg subE.errmsg (size-of sub-msg))
+  (exec-env-cleanup (addr subE))
+  (when (or (= sub-rc MVCC_RAISE_IGNORE) (= sub-err MVCC_RAISE_IGNORE))
+    (return MVCC_RAISE_IGNORE))
+  (when (or (!= sub-rc SQLITE_OK) (!= sub-err SQLITE_OK))
+    (var [code : i32] (if (!= sub-rc SQLITE_OK) sub-rc sub-err))
+    (when sub-rb (set! E.raise-rollback #t))
+    (mvcc_exec_error E code "%s" (if (at sub-msg 0) sub-msg "trigger execution failed"))
+    (return code))
+  (return SQLITE_OK))
+
+(define-fn (rowid-status [E : (Ptr ExecEnv)] [rc : i32]) -> i32
+  (switch rc
+    (arm (SQLITE_OK) (break))
+    (arm (SQLITE_FULL) (mvcc_exec_error E rc "database or disk is full") (break))
+    (arm (SQLITE_MISMATCH) (mvcc_exec_error E rc "datatype mismatch") (break))
+    (arm (SQLITE_CORRUPT) (mvcc_exec_error E rc "corrupt record") (break))
+    (arm (SQLITE_READONLY) (mvcc_exec_error E rc "attempt to write a readonly database") (break))
+    (arm (else) (mvcc_exec_error E rc "rowid allocation failed")))
+  (return rc))
+
+(define-fn (insert-sequence [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)]) -> i32
+  (var [stm : (Ptr TableMeta)]
+    (if (table-has-autoincrement tm) (catalog-find-table E.cat "sqlite_sequence") null))
+  (return (if (and stm (>= stm.ncols 2)) stm.table-id -1)))
+
+(define-fn (insert-primary-index [idxs : (Ptr SqlIndexes)] [n : i32]) -> bool
+  (when (!= n 1) (return #f))
+  (var [idx : (Ptr IndexMeta)] (mvcc_schema_index_at idxs 0))
+  (return (and idx.is-unique idx.is-pk-autoindex)))
+
+;; Propagate the last successful id even if a later candidate failed. The
+;; caller's changes counter is published only for a successful statement.
+(define-fn (insert-result [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)]
+                          [idxs : (Ptr SqlIndexes)] [n : i32] [r : (Ptr SqlInsertResult)]
+                          [rc : i32] [changes : (Ptr i32)]) -> i32
+  (when (and (> r.changes 0) (not tm.without-rowid)) (set! E.db.last-insert-rowid r.last-id))
+  (when (!= (dml-check-page-error E) SQLITE_OK) (return E.err))
+  (when (= rc 0) (set! (deref changes) (cast i32 r.changes)) (return SQLITE_OK))
+  (var [code : i32] (- rc))
+  (when (= r.stage 1) (return (rowid-status E code)))
+  (when (= r.stage 2)
+    (mvcc_exec_error E code (if (or (= code SQLITE_READONLY) (= code SQLITE_FULL))
+                              "replace delete failed" "replace conflicting row lookup failed"))
+    (return code))
+  (switch code
+    (arm (SQLITE_CONSTRAINT_DATATYPE)
+      (mvcc_exec_error E code "cannot store %s value in %s column %s.%s"
+        (strict-val-type-name r.tag) (strict-col-type-name (field (at tm.cols r.column) strict-type))
+        tm.name (field (field (at tm.cols r.column) name) ptr))
+      (break))
+    (arm (SQLITE_CONSTRAINT_NOTNULL)
+      (mvcc_exec_error E code "NOT NULL constraint failed: %s.%s" tm.name
+        (field (field (at tm.cols r.column) name) ptr))
+      (break))
+    (arm (SQLITE_CONSTRAINT_PRIMARYKEY SQLITE_CONSTRAINT_ROWID)
+      (if tm.without-rowid
+          (block
+            (var [pcols : (Array u8 512)])
+            (mvcc_unique_pk_columns tm.owner pcols (size-of pcols))
+            (mvcc_exec_error E SQLITE_CONSTRAINT_PRIMARYKEY "UNIQUE constraint failed: %s" pcols))
+          (mvcc_exec_error E code "UNIQUE constraint failed: %s.%s" tm.name
+            (if (>= tm.int-pk-col 0) (field (field (at tm.cols tm.int-pk-col) name) ptr) "rowid")))
+      (break))
+    (arm (SQLITE_CONSTRAINT_UNIQUE)
+      (when (or (< r.slot 0) (>= r.slot n)) (return (write-scan-error E -11)))
+      (var [im : (Ptr IndexMeta)] (mvcc_schema_index_at idxs r.slot))
+      (when im.is-pk-autoindex (set! code SQLITE_CONSTRAINT_PRIMARYKEY))
+      (var [ucols : (Array u8 512)])
+      (mvcc_unique_columns im tm.owner ucols (size-of ucols))
+      (mvcc_exec_error E code "UNIQUE constraint failed: %s" ucols)
+      (break))
+    (arm (SQLITE_READONLY) (mvcc_exec_error E code "attempt to write a readonly database") (break))
+    (arm (SQLITE_FULL)
+      (mvcc_exec_error E code (if (= r.stage 3) "table truncate failed" "transaction write failed"))
+      (break))
+    (arm (SQLITE_CORRUPT) (mvcc_exec_error E code "record decode failed") (break))
+    (arm (SQLITE_INTERRUPT) (mvcc_exec_error E code "interrupted") (break))
+    (arm (else) (mvcc_exec_error E code "insert failed")))
+  (return E.err))
+
+;; The 1000 result from an IGNORE constraint means no row was written.
+(define-fn (write-insert-row [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)]
+                            [idxs : (Ptr SqlIndexes)] [n-idxs : i32]
+                            [indexes : (Ptr SqlWriteIndexes)] [conflict : i32]
+                            [view : (Ptr SqlWriteView)] [rowid-was-allocated : bool]) -> i32
+  ;; The general INSERT executor already staged its keys for UPSERT.
+  (var [rc : i32]
+    (check-and-resolve-constraints-indexed E tm idxs n-idxs indexes view conflict
+      (not rowid-was-allocated) null))
+  (when (!= rc SQLITE_OK) (return rc))
+  (set! rc (put-table-row E tm view))
+  (when (!= rc SQLITE_OK) (return rc))
+  (when (and indexes (!= (mvcc_indexes_apply indexes E.tx #f) 0))
+    (var [code : i32] (if (mvcc_tx_is_read_only E.tx) SQLITE_READONLY SQLITE_FULL))
+    (mvcc_exec_error E code
+      (if (= code SQLITE_READONLY)
+          "attempt to write a readonly database"
+          "transaction write failed"))
+    (return code))
+  (return (insert-non-btree-indexes E idxs view)))
+
+(define-fn (exec-insert-values [E : (Ptr ExecEnv)] [st : (Ptr Stmt)] [changes : (Ptr i32)]) -> i32
+  (var [p : (Ptr WritePlan)] E.write-plan)
+  (var [s : (Ptr SqlInsertValues)] p.bound-insert)
+  (var [result : SqlInsertResult])
+  (var [rc : i32]
+    (mvcc_insert_exec s st E.params (cast u64 E.n-params) E.db.sdb.engine E.tx (addr result)
+                      (cast (Ptr u8) (addr E.db.interrupted))))
+  (return (insert-result E p.tm p.idxs p.n-idxs (addr result) rc changes)))

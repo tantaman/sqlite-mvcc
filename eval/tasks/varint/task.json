@@ -1,0 +1,26 @@
+{
+  "id": "varint",
+  "title": "LEB128 varint encoding and decoding",
+  "difficulty": "medium",
+  "tags": ["bytes", "parsing", "error-handling", "bounds"],
+  "api": [
+    {"name": "varint_encode", "ret": "i64",
+     "params": [{"name": "vals", "type": "in:u64", "len": "n"}, {"name": "n", "type": "u64"},
+                {"name": "out", "type": "out:u8", "len": "cap"}, {"name": "cap", "type": "u64"}],
+     "doc": "Encodes vals[0..n) as consecutive unsigned LEB128 varints into out[0..cap).\nReturns the number of bytes written, or -1 if they do not fit in cap bytes."},
+    {"name": "varint_decode", "ret": "i64",
+     "params": [{"name": "in", "type": "in:u8", "len": "len"}, {"name": "len", "type": "u64"},
+                {"name": "out", "type": "out:u64", "len": "cap"}, {"name": "cap", "type": "u64"}],
+     "doc": "Decodes consecutive unsigned LEB128 varints from in[0..len) into out[0..cap).\nReturns the number of values decoded, or -1 (input ends inside a value), -2 (a value is\nlonger than 10 bytes or does not fit in 64 bits) or -3 (more than cap values)."}
+  ],
+  "followup_api": [
+    {"name": "zigzag_encode", "ret": "i64",
+     "params": [{"name": "vals", "type": "in:i64", "len": "n"}, {"name": "n", "type": "u64"},
+                {"name": "out", "type": "out:u8", "len": "cap"}, {"name": "cap", "type": "u64"}],
+     "doc": "Like varint_encode, for signed values mapped through ZigZag: (v << 1) ^ (v >> 63)."},
+    {"name": "zigzag_decode", "ret": "i64",
+     "params": [{"name": "in", "type": "in:u8", "len": "len"}, {"name": "len", "type": "u64"},
+                {"name": "out", "type": "out:i64", "len": "cap"}, {"name": "cap", "type": "u64"}],
+     "doc": "Like varint_decode (same return values), mapping each value back from ZigZag:\n(u >> 1) ^ -(u & 1)."}
+  ]
+}

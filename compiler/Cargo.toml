@@ -1,0 +1,13 @@
+[package]
+name = "bedrockc"
+version = "0.1.0"
+edition = "2021"
+description = "Fast native compiler for #lang bedrock and #lang bedrock/abi"
+
+[[bin]]
+name = "bedrockc"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

@@ -1,0 +1,513 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>kvist(3) — Concurrent-Writer MVCC &amp; Branching SQLite Engine</title>
+  <meta name="description" content="Man-page reference for Kvist: concurrent-writer MVCC/SSI SQLite-compatible C library over local NVMe and S3/R2 object storage, with SQL branching, 3-way merge, hybrid search, logical CDC, HTTP daemon, and freestanding WebAssembly." />
+  <meta name="theme-color" content="#fdfdfc" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#0f100f" media="(prefers-color-scheme: dark)" />
+  <link rel="canonical" href="https://kvistdb.org/" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Kvist" />
+  <meta property="og:title" content="kvist(3) — Concurrent-Writer MVCC &amp; Branching SQLite Engine" />
+  <meta property="og:description" content="Concurrent-writer MVCC/SSI SQLite-compatible engine for local NVMe, S3/R2 object storage, zero-copy SQL branching, hybrid search, HTTP serving, and WebAssembly." />
+  <meta property="og:url" content="https://kvistdb.org/" />
+  <meta property="og:image" content="https://kvistdb.org/og.png" />
+  <meta property="og:image:type" content="image/png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="KVIST(3) manual card: concurrent-writer MVCC/SSI SQLite-compatible engine with branching, S3/R2 object storage, HTTP serving, and WebAssembly." />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="kvist(3) — Concurrent-Writer MVCC &amp; Branching SQLite Engine" />
+  <meta name="twitter:description" content="Concurrent-writer MVCC/SSI SQLite-compatible engine for local NVMe, S3/R2 object storage, zero-copy SQL branching, hybrid search, HTTP serving, and WebAssembly." />
+  <meta name="twitter:image" content="https://kvistdb.org/og.png" />
+  <meta name="twitter:image:alt" content="KVIST(3) manual card: concurrent-writer MVCC/SSI SQLite-compatible engine with branching, S3/R2 object storage, HTTP serving, and WebAssembly." />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+
+  <div id="top" class="page">
+    <header class="man-banner">
+      <span>KVIST(3)</span>
+      <span class="mid">Library Functions Manual</span>
+      <span>KVIST(3)</span>
+    </header>
+
+    <aside class="sidenav" aria-label="Page navigation">
+      <nav class="toc">
+        <div class="toc-group toc-sections">
+          <div class="toc-label">contents</div>
+          <ul class="toc-list">
+            <li><a href="#name" class="is-active" aria-current="location">name</a></li>
+            <li><a href="#synopsis">synopsis</a></li>
+            <li><a href="#problem">problem</a></li>
+            <li><a href="#design">how it works</a></li>
+            <li><a href="#try">try it</a></li>
+            <li><a href="#usage">usage</a></li>
+            <li><a href="#benchmarks">benchmarks</a></li>
+            <li><a href="#verification">verification</a></li>
+            <li><a href="#caveats">caveats</a></li>
+            <li><a href="#see-also">see also</a></li>
+          </ul>
+        </div>
+        <div class="toc-group toc-links">
+          <div class="toc-label">links</div>
+          <ul class="toc-list">
+            <li><a href="./agents.html">agents<span class="toc-arrow" aria-hidden="true">&#8599;</span></a></li>
+            <li><a href="./codedb.html">codedb<span class="toc-arrow" aria-hidden="true">&#8599;</span></a></li>
+            <li><a href="./playground.html">cli<span class="toc-arrow" aria-hidden="true">&#8599;</span></a></li>
+            <li><a href="https://github.com/tantaman/lang-maker/" target="_blank" rel="noopener noreferrer">github<span class="toc-arrow" aria-hidden="true">&#8599;</span></a></li>
+          </ul>
+        </div>
+      </nav>
+    </aside>
+
+    <main class="man">
+
+    <!-- NAME -->
+    <section id="name" class="man-section">
+      <h2>NAME</h2>
+      <div class="man-body">
+        <p class="name-line">
+          <strong>kvist</strong> &mdash; concurrent-writer MVCC/SSI, branchable SQLite-compatible database engine for local disk, S3/R2 object storage, HTTP serving, and freestanding WebAssembly
+        </p>
+      </div>
+    </section>
+
+    <!-- SYNOPSIS -->
+    <section id="synopsis" class="man-section">
+      <h2>SYNOPSIS</h2>
+      <div class="man-body">
+        <div class="code-block">
+          <button type="button" class="copy-btn" data-copy-block>copy</button>
+          <pre><code data-lang="synopsis">#include "mvcc_sqlite.h"        /* sqlite3_* drop-in ABI + db_* async MVCC API */
+
+cc -O2 -Iinclude app.c build/libsqlite_mvcc.a -lpthread -lm -o app
+
+./bin/sqlite-mvcc  &lt;file.db | s3://bucket/prefix&gt; [sql]
+./bin/sqlite-mvccd --s3 s3://bucket/prefix --listen 127.0.0.1:8080</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- A. THE PROBLEM -->
+    <section id="problem" class="man-section">
+      <h2>THE PROBLEM</h2>
+      <div class="man-body">
+        <p>
+          SQLite is the standard embedded SQL engine, but its storage model assumes a single local writer on a POSIX filesystem. Three structural limits show up as soon as workloads become write-heavy, multi-node, or cloud-backed:
+        </p>
+        <ul class="man-list">
+          <li>
+            <strong>Single-writer serialization.</strong> Even in WAL mode, only one write transaction can execute at a time across threads or processes. Disjoint updates contend on a global write lock, return <code>SQLITE_BUSY</code>, and heavy write bursts starve concurrent readers.
+          </li>
+          <li>
+            <strong>Local-disk coupling.</strong> Advisory file locks tie a writable SQLite database to one machine. Sharing a writable database across machines or running directly over S3/R2 normally requires a centralized primary server, external WAL shipping, or switching to a client-server RDBMS.
+          </li>
+          <li>
+            <strong>No native branching, diff, or typed CDC.</strong> Creating isolated database branches, inspecting structural diffs between versions, or replicating typed DDL and row mutations across heterogeneous storage backends (NVMe &harr; S3) requires ad-hoc external tooling.
+          </li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- B. HOW IT WORKS -->
+    <section id="design" class="man-section">
+      <h2>HOW IT WORKS</h2>
+      <div class="man-body">
+        <p>
+          <strong>Kvist</strong> preserves the SQLite C API (~150 <code>sqlite3_*</code> functions, result codes, and SQL semantics) while replacing the pager, B+Tree, and concurrency control from the ground up.
+        </p>
+
+        <h3>1. Copy-on-Write B+Trees &amp; wait-free reads</h3>
+        <p>
+          Tables and secondary indexes are stored as immutable 4 KiB copy-on-write B+Trees (<code>btree.rkt</code>, <code>kbtree.rkt</code>) with CRC32 page checksums and dual alternating metadata headers. Every transaction begins with a wait-free atomic load of <code>(Shared DbRoot)</code> guarded by 128-byte cache-line-isolated epoch reclamation. Read-only queries take zero locks and never block behind writers; <code>BEGIN READONLY</code> skips read-set tracking completely.
+        </p>
+
+        <h3>2. Optimistic concurrent writers &amp; SSI</h3>
+        <p>
+          <code>BEGIN</code>, <code>BEGIN IMMEDIATE</code>, and <code>BEGIN CONCURRENT</code> all acquire a snapshot without blocking other writers. Each read-write transaction executes in parallel against its snapshot, buffers a private write set, and records per-key and per-range read dependencies. At <code>COMMIT</code>, a lock-free MPSC group-commit leader validates Serializable Snapshot Isolation (SSI) and publishes one new CoW root with one <code>fsync</code>. Disjoint writes commit together; overlapping writes or write skew fail cleanly with <code>SQLITE_BUSY_SNAPSHOT</code> (517), leaving the caller to <code>ROLLBACK</code> and retry on a fresh snapshot. Cross-process coordination uses a 24 KiB <code>-shm</code> sidecar (<code>MVCCSHM3</code>).
+        </p>
+
+        <h3>3. Direct S3 / R2 object storage (no coordinator)</h3>
+        <p>
+          An object-backed database consists of a 4 KiB CRC32 manifest at <code>&lt;prefix&gt;/meta/head</code> and immutable packed CoW segments at <code>&lt;prefix&gt;/seg/&lt;id&gt;.cow</code>. Multiple processes or machines commit concurrently using optimistic HTTP ETag compare-and-swap (<code>If-Match</code>; <code>If-None-Match: *</code> on creation):
+        </p>
+        <dl class="man-dl">
+          <dt>Tier 1 &mdash; inline delta commits (default for small commits)</dt>
+          <dd>Up to 1,960 bytes of versioned row/index changes accumulate inside <code>meta/head</code> itself: <strong>1 conditional PUT, 0 segment PUTs</strong>, durable when <code>COMMIT</code> returns.</dd>
+          <dt>Tier 2 &mdash; group-commit segment packing (linger_ms)</dt>
+          <dd>When the delta fills or <code>linger_ms</code> batches concurrent writers, dirty pages fold into one immutable <code>.cow</code> segment PUT + one <code>meta/head</code> CAS PUT. On HTTP 412 (<code>DB_OBJ_CAS_CONFLICT</code>), orphan segments are deleted, the winning head is fetched, SSI re-validates, and disjoint commits auto-retry (up to 16 attempts).</dd>
+          <dt>Tier 3 &mdash; deferred flush (flush_ms &gt; 0, single-writer only)</dt>
+          <dd>Opt-in mode for dedicated single-writer nodes that validates and publishes in RAM immediately, flushing segments periodically or at <code>flush_max_commits</code>.</dd>
+          <dt>Read path &amp; freshness</dt>
+          <dd>Reads resolve through a 4-way Clock EBR RAM page cache &rarr; optional Tier-2 immutable local disk cache (<code>cache_dir</code>) &rarr; single-flight coalescer with sibling/sequential prefetch &rarr; aligned 64 KiB Range GETs. On async workers (<code>db_worker_create_async</code>), cold page misses park the fiber with <code>DB_WAIT_IO</code> so other queries run on the same OS thread. Freshness is controlled via <code>PRAGMA sync_remote</code>, <code>max_stale_ms</code>, background <code>sync_ms</code> (HTTP 304), or zero-GET pushed manifests (<code>db_engine_apply_remote_head</code>).</dd>
+        </dl>
+
+        <h3>4. Zero-copy branches, snapshots &amp; structural diff</h3>
+        <p>
+          Object-storage refs live in a CRC32-verified registry at <code>meta/registry</code> (no <code>ListObjectsV2</code> required), with branch heads at <code>meta/heads/&lt;uid&gt;</code> and immutable snapshots at <code>meta/snaps/&lt;uid&gt;</code>. Creating a branch or snapshot copies zero data pages. <code>db_engine_diff()</code> walks two CoW roots and prunes unchanged <code>(pid, txid)</code> subtrees in O(1), reading only mutated pages. <code>db_engine_sweep_objects()</code> performs two-phase grace-TTL garbage collection across all live branches and snapshots.
+        </p>
+
+        <h3>5. Storage-agnostic logical replication &amp; CDC</h3>
+        <p>
+          Replication slots, schema history, and CRC32-verified transaction batches are stored in hidden CoW B+Trees (<code>__mvcc_repl_*</code>) inside <code>DbRoot</code>, committed atomically with user transactions and gated by a zero-overhead flag when no slots exist. Consumers decode typed C structs (<code>db_repl_ddl_event</code>, <code>db_repl_row_event</code>) offline without parsing SQL, or call <code>db_repl_apply()</code> to replicate idempotently across NVMe, S3/R2, and <code>:memory:</code>.
+        </p>
+
+        <h3>6. Static verification (#lang bedrock + Z3)</h3>
+        <p>
+          The library is compiled from two typed layers in <a href="https://github.com/tantaman/lang-maker/" target="_blank" rel="noopener noreferrer"><code>lang-maker</code></a>. The storage core (<code>mvcc.rkt</code>, <code>btree.rkt</code>, <code>kbtree.rkt</code>, <code>cow-pager.rkt</code>, <code>branch.rkt</code>, <code>format.rkt</code>, <code>crc32.rkt</code>), SQL lexer/parser, S3 SigV4/HTTP/cache modules, and <code>sqlite-mvccd</code> HTTP/JSON/baton parsers are written in <code>#lang bedrock</code> with zero <code>unsafe</code> blocks; affine ownership, effects, and array/arithmetic bounds are proved by Z3 <code>QF_BV</code> before LLVM codegen. Query planning, execution, replication, and the C entry points live in <code>#lang bedrock/abi</code> with unsafe pointer ops audited in <code>build/sqlite_engine.audit</code>. Thin C11 adapters handle POSIX I/O, <code>kqueue</code>/<code>epoll</code>, sockets, and dynamic <code>dlopen(libcurl)</code> HTTPS/HTTP2.
+        </p>
+      </div>
+    </section>
+
+    <!-- INTERACTIVE CLI -->
+    <section id="try" class="man-section">
+      <h2>TRY IT (WASM32 + CLOUDFLARE R2)</h2>
+      <div class="man-body">
+        <p>
+          The engine compiles freestanding to <code>wasm32</code> (742 KiB Brotli, zero libc). The terminal below runs <code>sqlite_mvcc.wasm</code> in a Web Worker against local browser OPFS storage, a read-only <strong>5.5 GiB</strong> unpartitioned OSS issue tracker on Cloudflare R2 (117K repos, 410K issues, 357K comments, code-aware FTS) over HTTPS Range GETs, or a live multi-writer R2 sandbox using optimistic <code>If-Match</code> ETag CAS.
+          For an interactive workbench dedicated to <strong>code-aware FTS, IVF-SQ8 hybrid search, multi-agent SQL branching, <code>AS OF</code> time-travel, and 3-way <code>MERGE BRANCH</code></strong>, open the <a href="./agents.html">Agentic Search &amp; Branching Studio&#8599;</a>.
+        </p>
+
+        <div class="cli-box" id="playground">
+          <div class="cli-bar">
+            <div class="cli-bar-left">
+              <span id="pg-dot" class="live-dot" aria-hidden="true"></span>
+              <span id="pg-ver">wasm32</span>
+            </div>
+            <div class="cli-sources" role="tablist" aria-label="Database source">
+              <button type="button" class="cli-src active" data-source="local" role="tab" aria-selected="true" disabled>local (opfs)</button>
+              <button type="button" class="cli-src" data-source="r2-5g" role="tab" aria-selected="false" disabled>r2 5g (ro)</button>
+              <button type="button" class="cli-src" data-source="r2-rw" role="tab" aria-selected="false" disabled>r2 live (rw cas)</button>
+              <button type="button" class="cli-src" data-source="r2-demo" role="tab" aria-selected="false" disabled>r2 demo (ro)</button>
+            </div>
+          </div>
+
+          <div class="cli-subbar">
+            <div class="cli-chips" id="pg-chips" aria-label="Example queries"></div>
+            <a id="pg-fullscreen-link" class="cli-full-link" href="./playground.html">full-screen cli &#8599;</a>
+          </div>
+
+          <div id="pg-terminal" class="cli-body" aria-label="Interactive Kvist shell">
+            <div id="pg-output"></div>
+            <div class="cli-input-row">
+              <span id="pg-prompt" class="cli-prompt">kvist&gt; </span>
+              <input id="pg-input" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="SQL or .help (Tab to autocomplete)..." disabled />
+            </div>
+            <div id="pg-ac-hint" class="cli-ac"></div>
+          </div>
+
+          <div class="cli-foot">
+            <div id="pg-status-line">loading sqlite_mvcc.wasm...</div>
+            <div class="cli-foot-btns">
+              <button type="button" class="cli-text-btn" id="pg-btn-sync" data-pg-cmd=".sync" style="display:none" disabled>.sync</button>
+              <button type="button" class="cli-text-btn" id="pg-btn-tables" data-pg-cmd=".tables" disabled>.tables</button>
+              <button type="button" class="cli-text-btn" id="pg-btn-schema" data-pg-cmd=".schema" disabled>.schema</button>
+              <button type="button" class="cli-text-btn" id="pg-btn-clear" disabled>clear</button>
+              <button type="button" class="cli-text-btn" id="pg-btn-reset" disabled>reset</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- C. USAGE -->
+    <section id="usage" class="man-section">
+      <h2>USAGE</h2>
+      <div class="man-body">
+        <h3>Build &amp; CLI</h3>
+        <div class="code-block">
+          <button type="button" class="copy-btn" data-copy-block>copy</button>
+          <pre><code data-lang="sh">make all                      # build libsqlite_mvcc.{a,dylib,so}, sqlite-mvcc, sqlite-mvccd
+make pgo PGO_LTO=full         # optimized build: Full LTO + IR-level PGO + native CPU
+make wasm                     # freestanding build/wasm/sqlite_mvcc.wasm (742 KiB brotli)
+
+# Local file or direct S3 / R2 URI (uses AWS_* env vars by default)
+./bin/sqlite-mvcc app.db "CREATE TABLE kv (k TEXT PRIMARY KEY, v INTEGER);"
+./bin/sqlite-mvcc "s3://my-bucket/prod?cache_dir=/tmp/mvcc-cache&amp;max_stale_ms=100"
+
+# Migrate an existing stock SQLite database (Format 5 on-disk layout is incompatible)
+sqlite3 old.db .dump | ./bin/sqlite-mvcc new.db</code></pre>
+        </div>
+
+        <h3>Drop-in C API (sqlite3_*) &amp; conflict handling</h3>
+        <p>
+          Opening the same path twice in one process shares an engine so connections run concurrent transactions. On an SSI conflict, <code>COMMIT</code> returns <code>SQLITE_BUSY_SNAPSHOT</code> (517); roll back and retry the transaction on a fresh snapshot. Autocommit statements retry automatically when <code>sqlite3_busy_timeout</code> or <code>sqlite3_busy_handler</code> is set. Tested native drivers: C, Rust, Go (<code>database/sql</code>), Python, and Node.js (N-API).
+        </p>
+        <div class="code-block">
+          <button type="button" class="copy-btn" data-copy-block>copy</button>
+          <pre><code data-lang="c">#include "mvcc_sqlite.h"
+
+sqlite3 *a, *b;
+sqlite3_open("app.db", &amp;a);
+sqlite3_open("app.db", &amp;b);
+
+sqlite3_exec(a, "BEGIN", NULL, NULL, NULL);
+sqlite3_exec(b, "BEGIN", NULL, NULL, NULL);          /* both snapshot; neither blocks */
+sqlite3_exec(a, "UPDATE acct SET bal = bal + 10 WHERE id = 1", NULL, NULL, NULL);
+sqlite3_exec(b, "UPDATE acct SET bal = bal + 20 WHERE id = 1", NULL, NULL, NULL);
+
+sqlite3_exec(a, "COMMIT", NULL, NULL, NULL);         /* SQLITE_OK (0) */
+int rc = sqlite3_exec(b, "COMMIT", NULL, NULL, NULL);/* SQLITE_BUSY_SNAPSHOT (517) */
+if (rc == SQLITE_BUSY_SNAPSHOT) {
+    sqlite3_exec(b, "ROLLBACK", NULL, NULL, NULL);
+    /* rerun B's transaction against the new snapshot */
+}</code></pre>
+        </div>
+
+        <h3>Concurrency-first C API (db_* &amp; async fibers)</h3>
+        <p>
+          Makes the shared engine, per-thread worker, explicit conflict code (<code>DB_CONFLICT</code>, auto-rolled back), and async object-storage I/O (<code>DB_WAIT_IO</code>) explicit.
+        </p>
+        <div class="code-block">
+          <button type="button" class="copy-btn" data-copy-block>copy</button>
+          <pre><code data-lang="c">db_engine *eng;
+db_engine_open("s3://bucket/prod?cache_dir=/tmp/cache&amp;linger_ms=5", 0, &amp;eng);
+
+db_worker *w = db_worker_create_async(/* yield_quantum */ 16, /* stack */ 0);
+db_conn *c;
+db_conn_open(eng, w, &amp;c);
+
+for (;;) {
+    db_begin(c, DB_READ_WRITE);
+    db_exec(c, "UPDATE rows SET n = n + 1 WHERE id = 7", NULL);
+    int rc = db_commit(c);
+    if (rc == DB_OK || rc != DB_CONFLICT) break;
+}
+
+/* Multiplex cold S3 reads on one thread without blocking */
+if (db_step(stmt) == DB_WAIT_IO) {
+    db_worker_poll(w, /* timeout_ms */ 50);
+    while ((stmt = db_worker_next_ready(w)) != NULL) { /* resume fiber */ }
+}</code></pre>
+        </div>
+
+        <h3>S3 / R2 URI parameters</h3>
+        <div class="table-wrap">
+          <table class="man-table">
+            <thead>
+              <tr>
+                <th>parameter</th>
+                <th>default</th>
+                <th>purpose</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>endpoint</code>, <code>path_style</code></td>
+                <td>AWS / auto</td>
+                <td class="desc">Custom S3 endpoint (R2, MinIO, GCS) and path- vs virtual-hosted URL style.</td>
+              </tr>
+              <tr>
+                <td><code>cache_dir</code>, <code>cache_mb</code></td>
+                <td>off / 64</td>
+                <td class="desc">Tier-2 immutable local disk cache directory and MiB limit.</td>
+              </tr>
+              <tr>
+                <td><code>chunk_pages</code></td>
+                <td>16 (64 KiB)</td>
+                <td class="desc">Aligned 4 KiB pages fetched per Range GET (max 256).</td>
+              </tr>
+              <tr>
+                <td><code>linger_ms</code></td>
+                <td>0</td>
+                <td class="desc">Durable group-commit batching window in milliseconds (e.g. 5&ndash;20 ms).</td>
+              </tr>
+              <tr>
+                <td><code>flush_ms</code>, <code>flush_max_commits</code></td>
+                <td>0 / 256</td>
+                <td class="desc">Opt-in single-writer deferred RAM flush interval and dirty-commit threshold.</td>
+              </tr>
+              <tr>
+                <td><code>sync_ms</code>, <code>max_stale_ms</code></td>
+                <td>0 / off</td>
+                <td class="desc">Background conditional-GET (304) polling interval; lazy staleness bound on reads.</td>
+              </tr>
+              <tr>
+                <td><code>branch</code>, <code>snapshot</code></td>
+                <td>main</td>
+                <td class="desc">Target a persistent branch or read-only immutable snapshot directly in the URI.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>Branches, diff &amp; logical replication</h3>
+        <div class="code-block">
+          <button type="button" class="copy-btn" data-copy-block>copy</button>
+          <pre><code data-lang="c">/* Persistent branching, O(changed-pages) diff, and grace-TTL GC */
+db_engine_branch_create(eng, "staging", DB_REF_BRANCH, "main");
+db_engine_snapshot_create(eng, "v1", "main");
+db_engine_diff(eng, DB_REF_BRANCH, "main", DB_REF_BRANCH, "staging",
+               DB_DIFF_DEFAULT, on_diff_cb, ctx, &amp;diff_stats);
+db_engine_branch_promote(eng, "staging", "main", DB_PROMOTE_FAST_FORWARD);
+db_engine_sweep_objects(eng, /* grace_ttl_ms */ 900000, &amp;sweep_stats);
+
+/* Logical CDC / cross-storage replication (NVMe &lt;-&gt; S3 &lt;-&gt; :memory:) */
+db_repl_slot_create(src_eng, "s3-mirror", NULL, &amp;slot_info);
+db_repl_read(src_eng, after_lsn, NULL, &amp;batch);
+const uint8_t *buf = db_repl_batch_data(batch, &amp;len);
+db_repl_decode(buf, len, &amp;callbacks, ctx);          /* offline typed DDL + row decoder */
+db_repl_apply(dst_eng, buf, len, NULL, &amp;applied);   /* atomic idempotent apply */
+db_repl_slot_advance(src_eng, "s3-mirror", applied);</code></pre>
+        </div>
+
+        <h3>Remote HTTP daemon (sqlite-mvccd)</h3>
+        <p>
+          Thread-per-core <code>kqueue</code>/<code>epoll</code> HTTP/1.1 server supporting multi-DB local or S3/R2 hosting, branching routes (<code>/v1/dbs/{db}/branches</code>, <code>/snapshots</code>, <code>/diff</code>, <code>/sweep</code>), lossless tagged JSON values, and piggybacked interactive transactions using rotating HMAC-SHA256 batons (no WebSockets).
+        </p>
+        <div class="code-block">
+          <button type="button" class="copy-btn" data-copy-block>copy</button>
+          <pre><code data-lang="sh">./bin/sqlite-mvccd --s3 "s3://my-bucket/prod" --cache-dir /tmp/cache \
+                   --linger-ms 5 --listen 127.0.0.1:8080 --auth-token "$TOKEN"
+
+# Turn 1: BEGIN + SELECT -&gt; returns rotating `baton`
+curl -s http://127.0.0.1:8080/v1/dbs/app/pipeline?branch=main \
+  -H "Authorization: Bearer $TOKEN" -d '{
+  "requests": [
+    { "type": "begin", "mode": "read_write" },
+    { "type": "execute", "stmt": { "sql": "SELECT bal FROM acct WHERE id = 1" }}
+  ]
+}'
+
+# Turn 2: UPDATE + COMMIT using `baton` (HTTP 409 CONFLICT on SSI abort)
+curl -s http://127.0.0.1:8080/v1/dbs/app/pipeline \
+  -H "Authorization: Bearer $TOKEN" -d '{
+  "baton": "&lt;baton-from-turn-1&gt;",
+  "requests": [
+    { "type": "execute", "stmt": { "sql": "UPDATE acct SET bal = bal + 10 WHERE id = 1" }},
+    { "type": "commit" }
+  ]
+}'</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- BENCHMARKS -->
+    <section id="benchmarks" class="man-section">
+      <h2>BENCHMARKS</h2>
+      <div class="man-body">
+        <p>
+          Measured on Apple M5 Pro (15 cores, 24 GiB) against Homebrew SQLite 3.54.1 (<code>-O2</code>, WAL) vs <strong>Kvist</strong> (<code>make pgo PGO_LTO=full</code>). Values are 5-run medians (3-run at sizes 25 and 250) in alternating order, verified with matching upstream <code>--verify</code> hashes.
+        </p>
+
+        <h3>Concurrency (benchmarks/bakeoff.c, synchronous=NORMAL)</h3>
+        <div class="table-wrap">
+          <table class="man-table">
+            <thead>
+              <tr>
+                <th>test</th>
+                <th>workload</th>
+                <th class="num">sqlite 3.54</th>
+                <th class="num">kvist</th>
+                <th class="num">ratio</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td>600a</td><td>1T point lookups</td><td class="num">1,304,324 /s</td><td class="num">8,217,562 /s</td><td class="num">6.30&times;</td></tr>
+              <tr><td>600c</td><td>4T point lookups</td><td class="num">1,266,018 /s</td><td class="num">7,620,970 /s</td><td class="num">6.02&times;</td></tr>
+              <tr><td>610c</td><td>4T 100-row range scans</td><td class="num">588,316 /s</td><td class="num">2,147,440 /s</td><td class="num">3.65&times;</td></tr>
+              <tr><td>620</td><td>4 readers + 1 writer (reads)</td><td class="num">318,303 /s</td><td class="num">12,152,910 /s</td><td class="num">38.18&times;</td></tr>
+              <tr><td>620</td><td>4 readers + 1 writer (commits)</td><td class="num">41,301 /s</td><td class="num">133,234 /s</td><td class="num">3.23&times;</td></tr>
+              <tr><td>630c</td><td>8T disjoint writers</td><td class="num">120,664 /s</td><td class="num">197,044 /s</td><td class="num">1.63&times;</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>Single-threaded (upstream speedtest1.c, lower is faster)</h3>
+        <div class="table-wrap">
+          <table class="man-table">
+            <thead>
+              <tr>
+                <th>size</th>
+                <th>testset</th>
+                <th class="num">sqlite 3.54</th>
+                <th class="num">kvist</th>
+                <th class="num">speedup</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td>25</td><td>main (30 tests)</td><td class="num">259 ms</td><td class="num">196 ms</td><td class="num">1.32&times;</td></tr>
+              <tr><td>100</td><td>main (30 tests)</td><td class="num">1,555 ms</td><td class="num">917 ms</td><td class="num">1.70&times;</td></tr>
+              <tr><td>100</td><td>cte (4 tests)</td><td class="num">617 ms</td><td class="num">282 ms</td><td class="num">2.19&times;</td></tr>
+              <tr><td>100</td><td>fp (6 tests)</td><td class="num">941 ms</td><td class="num">400 ms</td><td class="num">2.35&times;</td></tr>
+              <tr><td>100</td><td>parsenumber (4 tests)</td><td class="num">31 ms</td><td class="num">12 ms</td><td class="num">2.58&times;</td></tr>
+              <tr><td>250</td><td>main (30 tests)</td><td class="num">6,347 ms</td><td class="num">3,464 ms</td><td class="num">1.83&times;</td></tr>
+              <tr><td>250</td><td>cte (4 tests)</td><td class="num">2,353 ms</td><td class="num">1,041 ms</td><td class="num">2.26&times;</td></tr>
+              <tr><td>250</td><td>fp (6 tests)</td><td class="num">2,986 ms</td><td class="num">1,538 ms</td><td class="num">1.94&times;</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p class="note">
+          At size 100, <strong>Kvist</strong> won 41/44 timed workloads and tied 3. Stock SQLite led on a few individual tests at sizes 25 and 250: 4-way join at size 250 (572 ms vs 967 ms), indexed deletes at size 25 (8 ms vs 15 ms), and fp indexed range queries at size 250 (489 ms vs 498 ms). Reproduce with:
+        </p>
+        <div class="code-block">
+          <button type="button" class="copy-btn" data-copy-block>copy</button>
+          <pre><code data-lang="sh">make pgo PGO_LTO=full SQLITE_PREFIX="$(brew --prefix sqlite)"
+python3 benchmarks/compare.py --verify -n 5</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- VERIFICATION -->
+    <section id="verification" class="man-section">
+      <h2>VERIFICATION</h2>
+      <div class="man-body">
+        <dl class="man-dl">
+          <dt>29,650 sqllogictest checks</dt>
+          <dd>Exact match with stock SQLite pass count (2 skips), plus identical checksums on all 32 in-memory <code>bakeoff.c</code> workloads.</dd>
+          <dt>2,000,000 deterministic concurrency schedules</dt>
+          <dd>Native scheduler (<code>tests/test_native_sim.c</code>) tested 10M transaction attempts (6.10M commits, 3.10M SSI conflicts, 800K rollbacks) for real-time strict serializability, plus 100,000 Racket model schedules.</dd>
+          <dt>30,000 differential fuzz workloads</dt>
+          <dd>All 7,522,215 writes and savepoints matched SQLite 3.51.0 and 3.54.1 with identical final table contents.</dd>
+          <dt>2,000 power-loss crash trials &amp; sanitizers</dt>
+          <dd>1,000 <code>NORMAL</code> + 1,000 <code>FULL</code> crash trials plus exhaustive mid-checkpoint torn-header sweeps; 0 TSan data races, 0 ASan errors, and 0 leaked bytes across multi-threaded stress suites.</dd>
+        </dl>
+      </div>
+    </section>
+
+    <!-- CAVEATS -->
+    <section id="caveats" class="man-section">
+      <h2>CAVEATS</h2>
+      <div class="man-body">
+        <p>
+          Status is <strong>early / beta</strong>. Check these differences before adopting:
+        </p>
+        <ul class="man-list">
+          <li><strong>Incompatible file format (Format 5).</strong> Opening a stock SQLite <code>.db</code> file fails safely with <code>SQLITE_NOTADB</code> (26) without modifying it. Dump and replay SQL to migrate.</li>
+          <li><strong>No custom virtual tables yet.</strong> <code>FTS3/4/5</code>, <code>R*Tree</code>, and <code>sqlite3_create_module</code> are not implemented; native full-text BM25 and vector search are built in via <code>CREATE INDEX ... USING fts(...)</code>, <code>USING vec_flat(...)</code>, and <code>USING vec_ivf(...)</code>.</li>
+          <li><strong>SQL &amp; planner limits.</strong> Tables are capped at 64 columns; no <code>INSTEAD OF</code> triggers on views; <code>ANALYZE</code> is a no-op (no <code>sqlite_stat1</code>; the planner estimates index ranges directly).</li>
+          <li><strong>C API omissions.</strong> No UTF-16 entry points, incremental blob I/O (<code>sqlite3_blob_*</code>), custom VFS registration (<code>sqlite3_vfs_*</code>), or <code>sqlite3_serialize</code> / <code>sqlite3_deserialize</code>.</li>
+          <li><strong>Threading mode.</strong> <code>sqlite3_threadsafe()</code> returns <code>2</code> (multi-thread): use separate <code>sqlite3*</code> handles per thread; do not share one connection concurrently across threads without external locking.</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- SEE ALSO -->
+    <section id="see-also" class="man-section">
+      <h2>SEE ALSO</h2>
+      <div class="man-body">
+        <p class="name-line">
+          <a href="https://github.com/tantaman/lang-maker/" target="_blank" rel="noopener noreferrer">github.com/tantaman/lang-maker</a> (source repository),
+          <a href="./agents.html">agents.html</a> (branching CLI DAG),
+          <a href="./playground.html">playground.html</a> (full-screen WASM CLI),
+          <a href="./playground.html?source=r2-5g">5.5 GiB R2 OSS issue tracker</a>,
+          <a href="./playground.html?source=r2-rw">live R2 RW CAS sandbox</a>
+        </p>
+      </div>
+    </section>
+
+    <footer class="man-banner foot">
+      <span>MIT License</span>
+      <span class="mid">kvistdb.org</span>
+      <span>KVIST(3)</span>
+    </footer>
+    </main>
+  </div>
+
+  <script type="module" src="./site.js"></script>
+</body>
+</html>

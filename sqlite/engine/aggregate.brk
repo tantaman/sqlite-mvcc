@@ -1,0 +1,1507 @@
+;; Streaming and indexed aggregates, counts and skip scans.
+
+(define-fn (expr-agg-id [e : (Ptr Expr)]) -> u32
+  (return (if (and e (= e.kind EXPR_FUNC) e.col) e.facts.aggregate-id 0)))
+
+(define-fn (expr-agg-id-db [db : (Ptr sqlite3)] [e : (Ptr Expr)]) -> u32
+  (return (if (and db db.udfs.len e) (mvcc_aggregate_id (addr db.udfs) e) (expr-agg-id e))))
+
+(define-fn (select-core-has-custom-agg [db : (Ptr sqlite3)] [c : (Ptr SelectCore)]
+                                        [order-by : (Ptr OrderItem)] [n-order-by : i32]) -> bool
+  (return (and db db.udfs.len c
+               (mvcc_custom_aggregates (addr db.udfs) c order-by (cast u64 n-order-by)))))
+
+;; Borrowed bindings never outlive this statement and its projection.
+(export-c (mvcc_binding_write_cb [slot : (Ptr (Ptr Expr))] [e : (Ptr Expr)]) -> Unit
+  (set! (deref slot) e))
+
+(define-fn (collect-agg-nodes-fixed [e : (Ptr Expr)] [out : (Ptr (Ptr Expr))] [max-n : i32]
+                                   [n : (Ptr i32)]) -> i32
+  (return (or (not e) (and (>= max-n 0) (mvcc_collect_fixed e out (cast u64 max-n) n)))))
+
+(define-fn (expr-has-non-agg-inner-col [e : (Ptr Expr)] [tm : (Ptr TableMeta)]
+                                         [alias : (Ptr u8)]) -> bool
+  (var [label : (Ptr u8)] (if alias alias tm.name))
+  (return (and e (mvcc_bare_aggregate_column e tm.owner (addr label)))))
+
+(define-fn (agg-single-group [specs : (Ptr SqlAggSpec)] [n : i32]) -> (Ptr SqlAggregates)
+  (var [s : (Ptr SqlAggregates)] (mvcc_aggs_new specs (cast u64 n)))
+  (mvcc_aggs_group s 0)
+  (return s))
+
+(define-fn (agg-add [s : (Ptr SqlAggregates)] [group : u64] [col : i32] [mult : i64]
+                    [v : (Ptr Val)] [sep : (Ptr Val)]) -> bool
+  (var [empty : Val] (val-null))
+  (when (not v) (set! v (addr empty)))
+  (when (not sep)
+    (return (mvcc_aggs_step s group (cast u64 col) mult
+              v.type v.subtype v.i v.f (val-bytes-ptr v) v.len 0 0 0.0 (addr g_empty_byte) 0)))
+  (return (mvcc_aggs_step s group (cast u64 col) mult
+            v.type v.subtype v.i v.f (val-bytes-ptr v) v.len
+            sep.type sep.i sep.f (val-bytes-ptr sep) sep.len)))
+
+;; Consume the result once. Owned Vec u8 storage uses the same allocator
+;; as Val and carries its terminator outside the reported length.
+(define-fn (take-sql-result [v : (Ptr SqlAggResult)]) -> Val
+  (return (make Val v.tag #f v.subtype #f v.i v.f v.data.ptr v.data.len)))
+
+(define-fn (agg-results [nodes : (Ptr (Ptr Expr))] [n : i32]) -> AggResults
+  (return (make AggResults nodes (rs-new-row n))))
+
+(define-fn (finalize-aggs [E : (Ptr ExecEnv)] [s : (Ptr SqlAggregates)] [group : u64]
+                          [custom : (Ptr SqlUserGroups)] [row : (Ptr Row)]) -> Unit
+  (unless (mvcc_aggs_row s group row E custom) (abort)))
+
+;; SUM/AVG/TOTAL immediately parse a text argument as a number. For
+;; supported floating printf conversions, retain the rounded numeric value.
+;; DISTINCT still needs the original text. Only inspect already bound
+;; operands so falling back cannot repeat a side effect.
+(define-fn (eval-agg-arg [E : (Ptr ExecEnv)] [s : (Ptr SqlAggregates)] [col : i32]
+                         [arg : (Ptr Expr)] [sc : (Ptr EvalScope)]) -> Val
+  (when (and (= arg.kind EXPR_FUNC)
+             (= arg.list-len 2)
+             (mvcc_aggs_numeric s (cast u64 col))
+             (not E.agg-results)
+             (not E.win-results)
+             (= E.err SQLITE_OK))
+    (var [fmt : (Ptr Val)] (bound-leaf E (at arg.list 0) sc))
+    (var [num : (Ptr Val)] (bound-leaf E (at arg.list 1) sc))
+    (when (and fmt
+               (= fmt.type SQLITE_TEXT)
+               num
+               (or (= num.type SQLITE_INTEGER) (= num.type SQLITE_FLOAT))
+               (not (db-find-udf E.db arg.col 2 #f)))
+      (var [d : f64] (if (= num.type SQLITE_INTEGER) (cast f64 num.i) num.f))
+      (var [result : Val] (val-null))
+      (when (mvcc_eval_printf_numeric arg.facts.extension-id (cast (Ptr u8) fmt.s) fmt.len d (addr result))
+        (return result))))
+  (return (eval-expr-raw E arg sc)))
+
+;; Both the callback target and group state live in the checked owner.
+(export-c (mvcc_udf_call_cb [call : (Ptr UserCall)] [udf : (Ptr UserFunc)]
+                            [state : (Ptr SqlUserState)]) -> Unit
+  (call-user call.env udf state call.args call.argc (!= call.out null) call.out))
+
+(define-fn (visit-user-group [E : (Ptr ExecEnv)] [custom : (Ptr SqlUserGroups)] [group : u64]
+                             [index : u64] [args : (Ptr Val)] [argc : i32] [out : (Ptr Val)]) -> Unit
+  (var [call : UserCall] (init E args argc out))
+  (unless (mvcc_user_call custom group index (addr call)) (abort)))
+
+(export-c (mvcc_agg_finalize_cb [E : (Ptr ExecEnv)] [custom : (Ptr SqlUserGroups)] [group : u64]
+                                [idx : u64] [user : bool] [out : (Ptr Val)]) -> Unit
+  (if user
+      (visit-user-group E custom group idx null 0 out)
+      (mvcc_exec_error E SQLITE_ERROR "integer overflow")))
+
+(define-fn (rs-dedup [rs : (Ptr ResultSet)] [sorter : (Ptr SqlOrder)] [keep-last : bool]) -> Unit
+  (when (<= rs.nrows 1) (return))
+  (var [owner : SqlResultRows] (rs-detach rs))
+  (var [ok : bool]
+    (if sorter
+      (mvcc_results_ordered_distinct (addr owner) rs.cols (cast u64 rs.ncols) sorter)
+      (mvcc_results_distinct (addr owner) rs.cols (cast u64 rs.ncols) keep-last)))
+  (when (not ok) (abort))
+  (rs-attach rs (addr owner)))
+
+;; Pre-apply comparison affinity once. Only homogeneous numeric comparisons
+;; bypass the evaluator. NULLs, defaults and mixed storage use the full path.
+(define-fn (stream-agg-plan-range [ctx : (Ptr StreamAggCtx)] [alias : (Ptr u8)]) -> Unit
+  (set! ctx.filter.tag 0)
+  (when (!= ctx.n-res 1) (return))
+  (var [p : (Ptr Expr)] (at ctx.res-preds (at ctx.ids 0)))
+  (var [ci : i32])
+  (when (or (!= p.kind EXPR_BETWEEN)
+            p.negated
+            (not (expr-is-inner-col p.a ctx.tm alias (addr ci)))
+            (and (!= p.b.kind EXPR_LIT) (!= p.b.kind EXPR_PARAM))
+            (and (!= p.c.kind EXPR_LIT) (!= p.c.kind EXPR_PARAM)))
+    (return))
+  (var [aff : u8] (field (at ctx.tm.cols ci) affinity))
+  (when (and (!= aff AFF_INTEGER) (!= aff AFF_REAL) (!= aff AFF_NUMERIC)) (return))
+  (var [coll : u8] (column-collation ctx.tm ci))
+  (var [lo : Val] (val-null))
+  (var [hi : Val] (val-null))
+  (var [prepared : bool]
+    (and (> (prepare-index-bound ctx.E ctx.tm alias ctx.outer ci coll p.b #t (addr lo)) 0)
+         (> (prepare-index-bound ctx.E ctx.tm alias ctx.outer ci coll p.c #t (addr hi)) 0)))
+  (when prepared
+    (mvcc_agg_filter (addr ctx.filter) ci aff lo.type lo.i lo.f hi.type hi.i hi.f))
+  (val-free (addr lo))
+  (val-free (addr hi)))
+
+;; Table and covering-index rows use identical aggregate argument logic.
+(define-fn (agg-step-row [ctx : (Ptr StreamAggCtx)] [key : i64] [rvals : (Ptr Val)]) -> Unit
+  (var [asc : EvalScope]
+    (init ctx.cols ctx.tm.ncols rvals key (not ctx.tm.without-rowid) ctx.outer ctx.scope-id))
+  (for ((var [a : i32] 0) (< a ctx.n-aggs) (inc! a))
+    (var [dc : i32] (at ctx.direct-col a))
+    (if (= dc -2)
+      (agg-add ctx.accs 0 a 1 null null)
+      (if (>= dc 0)
+        (agg-add ctx.accs 0 a 1 (addr (at rvals dc)) null)
+        (if (<= dc -3)
+          (block
+            (var [len : Val] (sql-length-value (addr (at rvals (- -3 dc)))))
+            (agg-add ctx.accs 0 a 1 (addr len) null))
+          (block
+            (var [an : (Ptr Expr)] (at ctx.agg-nodes a))
+            (var [v0 : Val]
+              (if (>= an.list-len 1)
+                  (eval-agg-arg ctx.E ctx.accs a (at an.list 0) (addr asc))
+                  (val-null)))
+            (var [v1 : Val]
+              (if (>= an.list-len 2) (eval-expr-raw ctx.E (at an.list 1) (addr asc)) (val-null)))
+            (if (= ctx.E.err SQLITE_OK)
+              (agg-add ctx.accs 0 a 1 (addr v0) (if (>= an.list-len 2) (addr v1) null))
+              (set! ctx.err ctx.E.err))
+            (val-free (addr v0))
+            (val-free (addr v1))
+            (when (!= ctx.err SQLITE_OK) (return))))))))
+
+(define-fn (stream-agg-eval-idx-key [ctx : (Ptr StreamAggCtx)] [key : i64]
+                            [val-ptr : (Ptr u8)] [val-len : u64]) -> Unit
+  (when (!= ctx.err SQLITE_OK) (return))
+  (when (and ctx.n-aggs (= (bitand (mvcc_aggs_count ctx.accs) 63) 0) (env-check-interrupt ctx.E))
+    (set! ctx.err SQLITE_INTERRUPT)
+    (return))
+  (var [rvals : (Array Val 64)])
+  (var [any-owned : bool] #f)
+  (var [rp : (Ptr u8)] (if (and (> val-len 0) val-ptr) val-ptr (addr g_empty_byte)))
+  (when (and (= ctx.n-res 0) (stream-bind-direct ctx #t))
+    (var [rc : i32] (mvcc_aggs_key ctx.accs key rp val-len))
+    (when (< rc 0)
+      (set! ctx.err SQLITE_CORRUPT)
+      (mvcc_exec_error ctx.E SQLITE_CORRUPT "corrupt index key"))
+    (when (<= rc 0) (return)))
+  (var [need-mask : u64] (bitor ctx.where-mask ctx.agg-mask))
+  (when (!= need-mask 0)
+    (var [drc : i32]
+      (decode-idx-key-to-row ctx.E ctx.tm ctx.im key rp val-len need-mask #t rvals (addr any-owned)))
+    (when (!= drc SQLITE_OK)
+      (set! ctx.err drc)
+      (mvcc_exec_error ctx.E drc "corrupt index key")
+      (return)))
+  (when (> ctx.n-res 0)
+    (var [sc : EvalScope]
+      (init ctx.cols ctx.tm.ncols rvals key (not ctx.tm.without-rowid) ctx.outer ctx.scope-id))
+    (var [keep : i32] 1)
+    (for ((var [i : i32] 0) (and (< i ctx.n-res) keep) (inc! i))
+      (set! keep (eval-where-truthy ctx.E (at ctx.res-preds (at ctx.ids i)) (addr sc)))
+      (when (!= ctx.E.err SQLITE_OK)
+        (set! ctx.err ctx.E.err)
+        (when any-owned (free-row-owned-vals rvals ctx.tm.ncols))
+        (return)))
+    (when (not keep)
+      (when any-owned (free-row-owned-vals rvals ctx.tm.ncols))
+      (return)))
+  (agg-step-row ctx key rvals)
+  (when any-owned (free-row-owned-vals rvals ctx.tm.ncols)))
+
+(export-c (mvcc_agg_key_cb [arg : (Ptr u8)] [key : i64] [val : (Ptr u8)] [len : u64]) -> i32
+  (var [ctx : (Ptr StreamAggCtx)] (cast (Ptr StreamAggCtx) arg))
+  (stream-agg-eval-idx-key ctx key val (cast u64 len))
+  (return ctx.err))
+
+;; Resolve names and bound parameters in the current SQL scope. The
+;; checked planner verifies all terms can share one ordered reduction.
+(define-fn (agg-arithmetic-term [ctx : (Ptr StreamAggCtx)] [an : (Ptr Expr)]
+                                 [term : (Ptr SqlAggTerm)]) -> Unit
+  (when (or (!= an.list-len 1) (!= (field (at an.list 0) kind) EXPR_BIN) (= ctx.tm.ncols 0))
+    (return))
+  (var [e : (Ptr Expr)] (at an.list 0))
+  (when (>= (+ ctx.E.eval-depth e.height) MVCC_MAX_EXPR_DEPTH) (return))
+  (var [first : bool] (= e.b.kind EXPR_COL))
+  (var [col : i32])
+  (when (not (expr-is-inner-col (if first e.b e.a) ctx.tm (field (at ctx.cols 0) tbl) (addr col)))
+    (return))
+  (when (and ctx.tm (>= col 0) (< col ctx.tm.ncols) (!= (field (at ctx.tm.cols col) rich-type) RICH_NONE))
+    (return))
+  (var [v : (Ptr Val)] (bound-leaf ctx.E (if first e.a e.b) null))
+  (when v (set! (deref term) (make SqlAggTerm col e.op first v.type v.i v.f))))
+
+(define-fn (agg-reduction [ctx : (Ptr StreamAggCtx)]) -> (Ptr ScanAggregate)
+  (var [terms : (Array SqlAggTerm 32)])
+  (var [n : i32] (if (or ctx.n-res ctx.E.db.progress-cb (> ctx.n-aggs 32)) 0 ctx.n-aggs))
+  (for ((var [a : i32] 0) (< a n) (inc! a))
+    (var [ci : i32] (at ctx.direct-col a))
+    (when (and ctx.tm (>= ci 0) (< ci ctx.tm.ncols) (!= (field (at ctx.tm.cols ci) rich-type) RICH_NONE))
+      (set! n 0)
+      (break))
+    (set! (at terms a) (make SqlAggTerm ci 0 #f 0 0 0.0))
+    (when (= ci -1) (agg-arithmetic-term ctx (at ctx.agg-nodes a) (addr (at terms a)))))
+  (return (mvcc_aggs_reduction ctx.accs terms (cast u64 n) ctx.tm.ncols)))
+
+(define-fn (agg-scan-error [E : (Ptr ExecEnv)] [rc : i32]) -> Unit
+  (mvcc_exec_error E rc "%s"
+    (if (= rc SQLITE_CORRUPT)
+        "corrupt record"
+        (if (= rc SQLITE_INTERRUPT) "interrupted" "aggregate scan error"))))
+
+(define-fn (finish-agg-scan [ctx : (Ptr StreamAggCtx)] [agg : (Ptr ScanAggregate)]
+                            [rows : i64]) -> bool
+  (when (< rows 0)
+    (set! ctx.err (cast i32 (- rows)))
+    (agg-scan-error ctx.E ctx.err))
+  (return (mvcc_reduction_finish ctx.accs agg rows)))
+
+(define-fn (stream-direct-inputs [ctx : (Ptr StreamAggCtx)] [index : bool]) -> bool
+  (return (and (not ctx.E.db.progress-cb)
+               (mvcc_aggs_direct_safe ctx.specs ctx.direct-col (cast u64 ctx.n-aggs) ctx.tm.ncols)
+               (stream-bind-direct ctx index))))
+
+(define-fn (scan-agg-index [ctx : (Ptr StreamAggCtx)] [plan : (Ptr SqlBasePlan)]) -> Unit
+  (var [E : (Ptr ExecEnv)] ctx.E)
+  (var [im : (Ptr IndexMeta)] ctx.im)
+  (var [agg : (Ptr ScanAggregate)] (agg-reduction ctx))
+  (var [col : i32] (mvcc_reduction_column agg))
+  (var [lossless : u32] 0)
+  (when (>= col 0)
+    (for ((var [j : i32] 0) (< j im.ncols) (inc! j))
+      (when (and (= (at im.col-idxs j) col) (index-col-is-lossless ctx.tm im j))
+        (bitor! lossless (shl (u32 1) j))
+        (break)))
+    (mvcc_reduction_index agg im.col-idxs im.desc (cast u64 im.ncols) ctx.tm.int-pk-col
+                          lossless (field (at ctx.tm.cols col) affinity)))
+  (var [lo : Bytes] (idx-bound-ref (idx-key-ptr (addr plan.lo)) plan.lo.len))
+  (var [hi : Bytes] (idx-bound-ref (idx-key-ptr (addr plan.hi)) plan.hi.len))
+  (var [iid : u32] (cast u32 im.engine-idx-id))
+  (var [interrupt : (Ptr u8)] (cast (Ptr u8) (addr E.db.interrupted)))
+  (when (and (= ctx.n-res 0) (< (mvcc_reduction_column agg) 0) (stream-direct-inputs ctx #t))
+    (var [rc : i32]
+      (if E.tx
+          (mvcc_tx_agg_keys E.tx iid (addr lo) (addr hi) ctx.accs interrupt)
+          (mvcc_engine_agg_keys E.db.sdb.engine iid (addr lo) (addr hi) ctx.accs interrupt)))
+    (when (<= rc 0)
+      (mvcc_reduction_free agg)
+      (when (< rc 0)
+        (set! ctx.err (- rc))
+        (if (= ctx.err SQLITE_CORRUPT)
+            (mvcc_exec_error E SQLITE_CORRUPT "corrupt index key")
+            (agg-scan-error E ctx.err)))
+      (return)))
+  ;; On an ambiguous direct input the checked attempt has reset the
+  ;; accumulators. The evaluator looks up only those affected rowids.
+  (var [rows : i64]
+    (if E.tx
+        (mvcc_tx_idx_scan_blocks E.tx iid (addr lo) (addr hi) agg (cast (Ptr u8) ctx) interrupt)
+        (mvcc_engine_idx_scan_blocks E.db.sdb.engine iid (addr lo) (addr hi) agg
+                                     (cast (Ptr u8) ctx) interrupt)))
+  ;; A key with ambiguous storage class requires the complete table value.
+  (when (not (finish-agg-scan ctx agg rows))
+    (set! E.index-row-lookup #t)
+    (scan-agg-rows ctx (addr plan.lo) (addr plan.hi))))
+
+(define-fn (scan-agg-table [ctx : (Ptr StreamAggCtx)] [lo : i64] [hi : i64]) -> Unit
+  (var [E : (Ptr ExecEnv)] ctx.E)
+  (var [tid : u32] (cast u32 ctx.tm.table-id))
+  (var [agg : (Ptr ScanAggregate)] (agg-reduction ctx))
+  (var [col : i32] (mvcc_reduction_column agg))
+  (if (and (not ctx.tm.without-rowid)
+           (mvcc_reduction_table agg ctx.tm.int-pk-col (and (>= col 0) (field (at ctx.tm.cols col) has-default))))
+    (block
+      (var [interrupt : (Ptr u8)] (cast (Ptr u8) (addr E.db.interrupted)))
+      (var [rows : i64]
+        (if E.tx
+            (mvcc_tx_agg_table E.tx tid lo hi agg interrupt)
+            (mvcc_engine_agg_table E.db.sdb.engine tid lo hi agg interrupt)))
+      (finish-agg-scan ctx agg rows))
+    (block
+      (mvcc_reduction_free agg)
+      (when (and (or (= ctx.n-res 0) ctx.filter.tag) (stream-direct-inputs ctx #f))
+        (var [interrupt : (Ptr u8)] (cast (Ptr u8) (addr E.db.interrupted)))
+        (var [direct : i32]
+          (if E.tx
+              (mvcc_tx_agg_records E.tx tid lo hi ctx.accs (addr ctx.filter) interrupt)
+              (mvcc_engine_agg_records E.db.sdb.engine tid lo hi ctx.accs (addr ctx.filter) interrupt)))
+        (when (<= direct 0)
+          (set! ctx.err (- direct))
+          (when ctx.err (agg-scan-error E ctx.err))
+          (return)))
+      (var [rc : i32] 0)
+      (if ctx.tm.without-rowid
+        (block
+          (var [cid : i32] ctx.tm.clustered-idx-id)
+          (when (and (< cid 0) E.tx) (set! cid (mvcc_tx_table_clustered_idx E.tx tid)))
+          (when (and (< cid 0) E.db E.db.sdb E.db.sdb.engine)
+            (set! cid (mvcc_engine_table_clustered_idx E.db.sdb.engine tid)))
+          (set! rc
+            (if (< cid 0)
+                -1
+                (if E.tx
+                    (mvcc_tx_idx_scan_all_vals E.tx (cast u32 cid) (cast (Ptr u8) ctx))
+                    (mvcc_engine_idx_scan_all_vals_fast E.db.sdb.engine (cast u32 cid) (cast (Ptr u8) ctx))))))
+        (set! rc
+          (if E.tx
+              (mvcc_tx_scan_range E.tx tid lo hi (cast (Ptr u8) ctx))
+              (mvcc_engine_scan_range_fast E.db.sdb.engine tid lo hi (cast (Ptr u8) ctx)))))
+      (when (!= rc 0)
+        (mvcc_exec_error E SQLITE_ERROR "table scan error")
+        (set! ctx.err SQLITE_ERROR)))))
+
+;; Bind direct arguments only when a row reaches this path. Shared-column
+;; reductions and empty scans do not need a record projection.
+(define-fn (stream-bind-direct [ctx : (Ptr StreamAggCtx)] [index : bool]) -> bool
+  (when (and index ctx.tm.without-rowid)
+    (for ((var [a : i32] 0) (< a ctx.n-aggs) (inc! a))
+      (var [dc : i32] (at ctx.direct-col a))
+      (var [ci : i32] (if (>= dc 0) dc (if (<= dc -3) (- -3 dc) -1)))
+      (when (>= ci 0)
+        (var [found : bool] #f)
+        (for ((var [j : i32] 0) (< j ctx.im.ncols) (inc! j))
+          (when (= (at ctx.im.col-idxs j) ci)
+            (set! found #t)
+            (break)))
+        (when (not found) (return #f)))))
+  (when ctx.input-state (return (> ctx.input-state 0)))
+  (when (not (mvcc_aggs_direct ctx.accs ctx.direct-col (cast u64 ctx.n-aggs)
+                               ctx.tm.ncols ctx.tm.int-pk-col))
+    (set! ctx.input-state -1)
+    (return #f))
+  (mvcc_aggregate_bind ctx.accs ctx.tm.owner)
+  (when index
+    (var [affs : (Array u8 16)])
+    (for ((var [j : i32] 0) (< j ctx.im.ncols) (inc! j))
+      (var [ci : i32] (at ctx.im.col-idxs j))
+      (set! (at affs j)
+        (if (and (>= ci 0) (< ci ctx.tm.ncols)) (field (at ctx.tm.cols ci) affinity) AFF_NONE)))
+    (when (not (mvcc_aggs_index ctx.accs ctx.im.col-idxs affs ctx.im.desc (cast u64 ctx.im.ncols)))
+      (set! ctx.input-state -1)
+      (return #f)))
+  (set! ctx.input-state 1)
+  (return #t))
+
+(define-callback (stream-agg-on-row [vctx : (Ptr u8)] [key : i64] [val-ptr : (Ptr u8)]
+                            [val-len : u64]) -> Unit
+  (var [ctx : (Ptr StreamAggCtx)] (cast (Ptr StreamAggCtx) vctx))
+  (when (!= ctx.err SQLITE_OK) (return))
+  (when (and (> ctx.n-aggs 0)
+             (= (bitand (mvcc_aggs_count ctx.accs) 63) 0)
+             (env-check-interrupt ctx.E))
+    (set! ctx.err SQLITE_INTERRUPT)
+    (return))
+  (var [rvals : (Array Val 64)])
+  (var [rp : (Ptr u8)] (if (and (> val-len 0) val-ptr) val-ptr (addr g_empty_byte)))
+  (var [passed : bool] (= ctx.n-res 0))
+  (when ctx.filter.tag
+    (var [m : i32] (mvcc_agg_match (addr ctx.filter) key ctx.tm.int-pk-col rp val-len))
+    (when (< m 0) (return))
+    (set! passed (> m 0)))
+  (when (not passed)
+    (var [drc : i32] (decode-table-row-fast ctx.tm key rp val-len ctx.where-mask #t rvals))
+    (when (!= drc SQLITE_OK)
+      (set! ctx.err drc)
+      (mvcc_exec_error ctx.E drc "corrupt record")
+      (return))
+    (var [sc : EvalScope]
+      (init ctx.cols ctx.tm.ncols rvals key (not ctx.tm.without-rowid) ctx.outer ctx.scope-id))
+    (for ((var [i : i32] 0) (< i ctx.n-res) (inc! i))
+      (var [keep : i32] (eval-where-truthy ctx.E (at ctx.res-preds (at ctx.ids i)) (addr sc)))
+      (when (!= ctx.E.err SQLITE_OK)
+        (set! ctx.err ctx.E.err)
+        (return))
+      (when (not keep) (return))))
+  (when (stream-bind-direct ctx #f)
+    (when (not (mvcc_aggs_record ctx.accs key rp val-len))
+      (set! ctx.err SQLITE_CORRUPT)
+      (mvcc_exec_error ctx.E SQLITE_CORRUPT "corrupt record"))
+    (return))
+  (when (if passed (!= ctx.agg-mask 0) (!= (bitand ctx.agg-mask (bitnot ctx.where-mask)) 0))
+    (var [drc : i32] (decode-table-row-fast ctx.tm key rp val-len ctx.agg-mask #t rvals))
+    (when (!= drc SQLITE_OK)
+      (set! ctx.err drc)
+      (mvcc_exec_error ctx.E drc "corrupt record")
+      (return)))
+  (agg-step-row ctx key rvals))
+
+;; A plain projection can take the entire binding row. Computed expressions
+;; borrow it through the evaluator until the result row is complete.
+(define-fn (emit-single-agg-result-row [E : (Ptr ExecEnv)] [c : (Ptr SelectCore)]
+                            [ncols : i32] [col-descs : (Ptr ColDesc)]
+                            [outer : (Ptr EvalScope)] [entries : (Ptr AggResults)]
+                            [out : (Ptr ResultSet)]) -> Unit
+  (var [gsc : EvalScope] (init col-descs ncols null 0 #f outer 0))
+  (projection-item-schema out c.items c.n-items (addr gsc))
+  (var [direct : bool] (= entries.row.width (cast u64 c.n-items)))
+  (for ((var [p : i32] 0) (and direct (< p c.n-items)) (inc! p))
+    (set! direct (= (at entries.nodes p) (field (at c.items p) expr))))
+  (when direct
+    (rs-push-owned-row out (addr entries.row))
+    (return))
+  (var [prev : (Ptr AggResults)] E.agg-results)
+  (set! E.agg-results entries)
+  (var [row : Row] (rs-new-row c.n-items))
+  (for ((var [p : i32] 0) (and (< p c.n-items) (= E.err SQLITE_OK)) (inc! p))
+    (set! (at row.vals p) (eval-expr E (field (at c.items p) expr) (addr gsc))))
+  (set! E.agg-results prev)
+  (if (= E.err SQLITE_OK)
+      (rs-push-owned-row out (addr row))
+      (block (mvcc_result_row_drop (addr row)) (rs-free out))))
+
+;; Bind SQL terms in their evaluation scope. The checked planner takes
+;; the two owned bounds and decides whether this index improves the plan.
+(define-fn (plan-one-minmax-on-index [E : (Ptr ExecEnv)] [im : (Ptr IndexMeta)]
+                            [preds : (Ptr (Ptr Expr))] [n-preds : i32] [tm : (Ptr TableMeta)]
+                            [alias : (Ptr u8)] [outer : (Ptr EvalScope)] [target-ci : i32]
+                            [target-coll : u8] [want-max : bool] [slot : i32]
+                            [items : (Ptr SqlExtrema)] [a : i32]) -> i32
+  (when (or (not im) (< im.engine-idx-id 0) (<= im.ncols 0)) (return 0))
+  (var [target-k : i32] -1)
+  (for ((var [k : i32] 0) (< k im.ncols) (inc! k))
+    (when (= (at im.col-idxs k) target-ci)
+      (set! target-k k)
+      (break)))
+  (when (or (< target-k 0) (!= (at im.colls target-k) target-coll)) (return 0))
+  (when (> n-preds 64) (return 0))
+  (var [lo : Bytes] (init null 0 0))
+  (var [hi : Bytes] (init null 0 0))
+  (var [info : SqlRangeInfo])
+  (var [rc : i32] (bind-index-bounds E im preds n-preds tm alias outer #f target-k want-max
+                     (addr lo) (addr hi) (addr info)))
+  (when (<= rc 0) (return rc))
+  (var [index : SqlExtremeInfo]
+    (init (cast u32 im.engine-idx-id) slot target-ci target-k (field (at tm.cols target-ci) affinity)
+          (index-col-is-lossless tm im target-k) info.last info.empty))
+  (return (mvcc_extrema_index items (cast u64 a) (addr index) im.desc (cast u64 im.ncols)
+                              (addr lo) (addr hi))))
+
+(define-fn (stream-agg-specs [nodes : (Ptr (Ptr Expr))] [n : i32]
+                              [specs : (Ptr SqlAggSpec)]) -> i32
+  (when (or (<= n 0) (> n 32)) (return -1))
+  (for ((var [i : i32] 0) (< i n) (inc! i))
+    (var [node : (Ptr Expr)] (at nodes i))
+    (set! (at specs i) (make SqlAggSpec (expr-agg-id node) COLL_BINARY node.distinct)))
+  (return (mvcc_aggs_class specs (cast u64 n))))
+
+;; All aggregates must admit a bounded MIN/MAX or COUNT probe.
+(define-fn (plan-fast-minmax-aggs [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)]
+                            [fi : (Ptr FromItem)] [outer : (Ptr EvalScope)]
+                            [agg-buf : (Ptr (Ptr Expr))] [n-aggs : i32]
+                            [conj-buf : (Ptr (Ptr Expr))] [n-conj : i32]
+                            [pkr : (Ptr PkRange)] [items : (Ptr SqlExtrema)]) -> i32
+  (when (or (not E) (not tm) (not fi) (<= n-aggs 0) (> n-aggs 32)) (return 0))
+  (var [lbl : (Ptr u8)] (if fi.alias fi.alias tm.name))
+  (for ((var [a : i32] 0) (< a n-aggs) (inc! a))
+    (var [aid : u32] (expr-agg-id (at agg-buf a)))
+    (when (= aid AGG_ID_COUNT_STAR)
+      (if (or (= n-conj 0) pkr.all-covered)
+        (mvcc_extrema_table items #t pkr.empty-range #f
+          (if pkr.is-point pkr.point-key pkr.lo) (if pkr.is-point pkr.point-key pkr.hi))
+        (block
+          (when (or pkr.is-point fi.not-indexed) (return 0))
+          (var [cp : IdxPlan])
+          (idx-plan-init (addr cp))
+          (analyze-index-preds E conj-buf n-conj tm fi.alias outer fi.not-indexed fi.indexed-by
+                               #t (addr cp))
+          (var [ok : bool] (and (= E.err SQLITE_OK)
+                                (or cp.empty-range (and cp.use-index cp.all-conj-covered cp.index))))
+          (when ok
+            (if cp.empty-range
+              (mvcc_extrema_table items #t #t #f 0 0)
+              (mvcc_extrema_count items (cast u32 cp.index.engine-idx-id)
+                                  (idx-key-ptr (addr cp.lo)) cp.lo.len
+                                  (idx-key-ptr (addr cp.hi)) cp.hi.len)))
+          (idx-plan-free (addr cp))
+          (when (not ok) (return 0))))
+      (continue))
+    ;; MIN(col) or MAX(col)
+    (var [an : (Ptr Expr)] (at agg-buf a))
+    (when (or (!= an.list-len 1) (not (at an.list 0)) (!= (field (at an.list 0) kind) EXPR_COL))
+      (return 0))
+    (var [ce : (Ptr Expr)] (at an.list 0))
+    (when (and ce.tbl (not (ci-eq ce.tbl lbl))) (return 0))
+    (var [is-pk-col : bool] #f)
+    (var [ci : i32] -1)
+    (var [coll : u8] COLL_BINARY)
+    (set! ci (table-find-col tm ce.col))
+    (if (>= ci 0)
+      (block
+        (set! is-pk-col (and (>= tm.int-pk-col 0) (= ci tm.int-pk-col)))
+        (set! coll (column-collation tm ci)))
+      (if (and (not tm.without-rowid)
+               (or (ci-eq ce.col "rowid") (ci-eq ce.col "_rowid_") (ci-eq ce.col "oid")))
+        (block
+          (set! is-pk-col #t)
+          (set! ci tm.int-pk-col)
+          (set! coll COLL_BINARY))
+        (return 0)))
+    (var [want-max : bool] (= aid AGG_ID_MAX))
+    (when (and is-pk-col (not fi.indexed-by) (= coll COLL_BINARY) (or (= n-conj 0) pkr.all-covered))
+      (mvcc_extrema_table items #f pkr.empty-range want-max
+        (if pkr.is-point pkr.point-key pkr.lo) (if pkr.is-point pkr.point-key pkr.hi))
+      (continue))
+    (when (or fi.not-indexed (< ci 0) (not E.cat)) (return 0))
+    (var [found-idx : bool] #f)
+    (for ((var [ii : i32] 0) (< ii (mvcc_schema_index_count E.cat.indexes)) (inc! ii))
+      (var [im : (Ptr IndexMeta)] (mvcc_schema_index_at E.cat.indexes ii))
+      (when (or (not im) (!= im.index-kind IDX_KIND_BTREE) (< im.engine-idx-id 0) (<= im.ncols 0)) (continue))
+      (when (!= (strcmp im.tbl-lower.ptr tm.lower-name) 0) (continue))
+      (when (and fi.indexed-by (not (ci-eq im.name.ptr fi.indexed-by))) (continue))
+      (var [r : i32]
+        (plan-one-minmax-on-index E im conj-buf n-conj tm fi.alias outer ci coll want-max ii items a))
+      (when (< r 0) (return 0))
+      (when (> r 0) (set! found-idx #t))
+      (when (= r 2) (break)))
+    (when (not found-idx) (return 0))
+    (when (field (at tm.cols ci) has-default)
+      (var [v : (Ptr Val)] (addr (field (at tm.cols ci) default-val)))
+      (mvcc_extrema_default items (cast u64 a) v.type v.subtype v.i v.f (val-bytes-ptr v) v.len)))
+  (return 1))
+
+(define-fn (extrema-error [E : (Ptr ExecEnv)] [rc : i32]) -> Unit
+  (switch rc
+    (arm (-1) (mvcc_exec_error E SQLITE_ERROR "index range edge error") (break))
+    (arm (-2) (mvcc_exec_error E SQLITE_CORRUPT "corrupt index key") (break))
+    (arm (-3) (mvcc_exec_error E SQLITE_ERROR "table range edge error") (break))
+    (arm (-4) (mvcc_exec_error E SQLITE_ERROR "range count error") (break))
+    (arm (-11) (mvcc_exec_error E SQLITE_CORRUPT "table lookup error") (break))
+    (arm (else) (mvcc_exec_error E SQLITE_ERROR "table lookup error"))))
+
+(define-fn (skip-candidate [tm : (Ptr TableMeta)] [im : (Ptr IndexMeta)] [slot : i32]
+                           [ndv : u64] [total : u64] [empty : bool]) -> SqlSkipIndex
+  (var [ci : i32] (at im.col-idxs 0))
+  (return (make SqlSkipIndex slot (cast u32 im.engine-idx-id) ci im.ncols ndv total
+                (field (at tm.cols ci) affinity) (at im.desc 0) (index-col-is-lossless tm im 0) empty)))
+
+;; Bind suffix predicates only for eligible index candidates. The checked
+;; scan owns the winning bounds and can execute directly from this plan.
+(define-fn (plan-composite-prefix-skip-agg [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)]
+                            [fi : (Ptr FromItem)] [outer : (Ptr EvalScope)]
+                            [specs : (Ptr SqlAggSpec)] [direct-col : (Ptr i32)]
+                            [n-aggs : i32] [conj-buf : (Ptr (Ptr Expr))] [n-conj : i32]
+                            [best-est-rows : i64] [out : (Ptr SqlSkipIndex)]) -> (Ptr SqlSkip)
+  (when (or (not E) (not E.cat) (not tm) (not fi) fi.not-indexed
+            (<= n-conj 0) (> n-conj 64) (<= n-aggs 0))
+    (return null))
+  (var [need-c0 : i32] (mvcc_prefix_column specs direct-col (cast u64 n-aggs)))
+  (when (< need-c0 -1) (return null))
+  (var [s : (Ptr SqlSkip)] null)
+  (for ((var [ii : i32] 0) (< ii (mvcc_schema_index_count E.cat.indexes)) (inc! ii))
+    (var [im : (Ptr IndexMeta)] (mvcc_schema_index_at E.cat.indexes ii))
+    (when (or (not im) (!= im.index-kind IDX_KIND_BTREE) (< im.engine-idx-id 0) (< im.ncols 2)) (continue))
+    (when (!= (strcmp im.tbl-lower.ptr tm.lower-name) 0) (continue))
+    (when (and fi.indexed-by (not (ci-eq im.name.ptr fi.indexed-by))) (continue))
+    (var [c0 : i32] (at im.col-idxs 0))
+    (var [c1 : i32] (at im.col-idxs 1))
+    (when (or (< c0 0) (< c1 0) (= c0 c1)) (continue))
+    (when (and (>= need-c0 0) (!= c0 need-c0)) (continue))
+    (when (and (>= need-c0 0) (!= (column-collation tm c0) (at im.colls 0)))
+      (continue))
+    (var [st : IdxSampleStats])
+    (when (or (not (get-index-sample-stats E im (addr st)))
+              (not (mvcc_stats_skip (addr st) #t best-est-rows)))
+      (continue))
+    (var [c1-lo : Bytes] (init null 0 0))
+    (var [c1-hi : Bytes] (init null 0 0))
+    (var [info : SqlRangeInfo])
+    (var [rc : i32] (bind-index-bounds E im conj-buf n-conj tm fi.alias outer #t -1 #f
+                        (addr c1-lo) (addr c1-hi) (addr info)))
+    (when (< rc 0)
+      (when s (mvcc_skip_free s))
+      (return null))
+    (when (= rc 0) (continue))
+    (when (not s) (set! s (skip-init tm im c0 #t (>= need-c0 0))))
+    (var [candidate : SqlSkipIndex] (skip-candidate tm im ii st.est-ndv st.total-rows info.empty))
+    (mvcc_skip_index s (addr candidate) (addr c1-lo) (addr c1-hi)))
+  (when s (mvcc_skip_best s out))
+  (return s))
+
+(define-fn (plan-loose-index-skip-scan [E : (Ptr ExecEnv)] [c : (Ptr SelectCore)]
+                            [order-by : (Ptr OrderItem)] [n-order-by : i32]
+                            [out : (Ptr LooseSkipPlan)]) -> i32
+  (when (or (not c) c.is-values (!= c.n-from 1) (!= c.where-expr null) (!= c.having-expr null))
+    (return 0))
+  (when (or (<= c.n-items 0) (> c.n-items 16) (> n-order-by 1)) (return 0))
+  (var [is-dist : bool] (and c.distinct (= c.n-group-by 0) (= c.n-items 1)))
+  (var [is-grp : bool] (and (not c.distinct) (= c.n-group-by 1)))
+  (when (and (not is-dist) (not is-grp)) (return 0))
+  (var [fi : (Ptr FromItem)] (addr (at c.from 0)))
+  (when (or (!= fi.subq null)
+            (not fi.table-name)
+            fi.is-tvf
+            (!= fi.as-of-kind 0)
+            (and (not E.single-db-bound) (!= fi.schema-name null))
+            fi.not-indexed)
+    (return 0))
+  (when (and (not E.single-db-bound) E.db (or E.db.temp-db (> E.db.n-attached 0))) (return 0))
+  (when (or (ci-eq fi.table-name "sqlite_master") (ci-eq fi.table-name "sqlite_schema"))
+    (return 0))
+  (when (!= (cte-lookup E.ctes fi.table-name) null) (return 0))
+  (var [tm : (Ptr TableMeta)] (catalog-find-table E.cat fi.table-name))
+  (when (or (not tm) (<= tm.ncols 0) (> tm.ncols 64) (not E.cat)) (return 0))
+  (when (and fi.indexed-by (not (catalog-table-has-index E.cat tm fi.indexed-by))) (return 0))
+  (var [lbl : (Ptr u8)] (if fi.alias fi.alias tm.name))
+  (var [col-ci : i32] -1)
+  (var [projection : SqlLooseProjection] (init))
+  (if is-dist
+    (block
+      (when (or (field (at c.items 0) is-star) (not (field (at c.items 0) expr)))
+        (return 0))
+      (var [e0 : (Ptr Expr)] (field (at c.items 0) expr))
+      (when (or (!= e0.kind EXPR_COL) (not e0.col)) (return 0))
+      (when (and e0.tbl (not (ci-eq e0.tbl lbl))) (return 0))
+      (set! col-ci (table-find-col tm e0.col))
+      (when (or (< col-ci 0) (= col-ci tm.int-pk-col)) (return 0))
+      (when (not (mvcc_loose_item (addr projection) #t 0 #f #f)) (return 0)))
+    (block
+      (var [ge : (Ptr Expr)] (at c.group-by 0))
+      (when (not ge) (return 0))
+      (when (and (= ge.kind EXPR_LIT) (= ge.lit.type SQLITE_INTEGER))
+        (when (or (< ge.lit.i 1) (> ge.lit.i c.n-items)) (return 0))
+        (when (field (at c.items (- ge.lit.i 1)) is-star) (return 0))
+        (set! ge (field (at c.items (- ge.lit.i 1)) expr)))
+      (when (or (not ge) (!= ge.kind EXPR_COL) (not ge.col)) (return 0))
+      (when (not ge.tbl)
+        ;; Check if an output alias shadows or defines the GROUP BY name
+        (for ((var [p : i32] 0) (< p c.n-items) (inc! p))
+          (when (and (field (at c.items p) alias) (ci-eq (field (at c.items p) alias) ge.col))
+            (when (or (field (at c.items p) is-star)
+                      (not (field (at c.items p) expr))
+                      (!= (field (field (at c.items p) expr) kind) EXPR_COL))
+              (return 0))
+            (set! ge (field (at c.items p) expr))
+            (break))))
+      (when (and ge.tbl (not (ci-eq ge.tbl lbl))) (return 0))
+      (set! col-ci (table-find-col tm ge.col))
+      (when (or (< col-ci 0) (= col-ci tm.int-pk-col)) (return 0))
+      (for ((var [i : i32] 0) (< i c.n-items) (inc! i))
+        (when (or (field (at c.items i) is-star) (not (field (at c.items i) expr)))
+          (return 0))
+        (var [e : (Ptr Expr)] (field (at c.items i) expr))
+        (var [column : bool] (and (= e.kind EXPR_COL) e.col (or (not e.tbl) (ci-eq e.tbl lbl))
+                                  (= (table-find-col tm e.col) col-ci)))
+        (when (not (mvcc_loose_item (addr projection) column (expr-agg-id e)
+                                    e.distinct (= e.kind EXPR_LIT)))
+          (return 0)))))
+  (when (!= (column-collation tm col-ci) COLL_BINARY) (return 0))
+  (var [want-desc : bool] #f)
+  (when (= n-order-by 1)
+    (when (or (not (field (at order-by 0) expr)) (!= (field (at order-by 0) nulls-order) 0))
+      (return 0))
+    (var [oe : (Ptr Expr)] (field (at order-by 0) expr))
+    (if (and (= oe.kind EXPR_LIT) (= oe.lit.type SQLITE_INTEGER))
+      (when (not (mvcc_loose_column (addr projection) oe.lit.i)) (return 0))
+      (block
+        (when (= oe.kind EXPR_COLLATE)
+          (when (!= oe.collation COLL_BINARY) (return 0))
+          (set! oe oe.a))
+        (when (or (not oe) (!= oe.kind EXPR_COL) (not oe.col)) (return 0))
+        (if (not oe.tbl)
+          (block
+            (var [alias-hit : bool] #f)
+            (for ((var [p : i32] 0) (< p c.n-items) (inc! p))
+              (var [nm : (Ptr u8)]
+                (if (field (at c.items p) alias)
+                    (field (at c.items p) alias)
+                    (if
+                        (and (field (at c.items p) expr)
+                             (= (field (field (at c.items p) expr) kind) EXPR_COL))
+                        (field (field (at c.items p) expr) col)
+                        null)))
+              (when (and nm (ci-eq nm oe.col))
+                (when (not (mvcc_loose_column (addr projection) (+ p 1))) (return 0))
+                (set! alias-hit #t)
+                (break)))
+            (when (and (not alias-hit) (!= (table-find-col tm oe.col) col-ci)) (return 0)))
+          (when (or (not (ci-eq oe.tbl lbl)) (!= (table-find-col tm oe.col) col-ci))
+            (return 0)))))
+    (set! want-desc (field (at order-by 0) desc)))
+  (var [best : SqlSkipIndex] (init (with slot -1)))
+  (for ((var [ii : i32] 0) (< ii (mvcc_schema_index_count E.cat.indexes)) (inc! ii))
+    (var [im : (Ptr IndexMeta)] (mvcc_schema_index_at E.cat.indexes ii))
+    (when (or (not im) (!= im.index-kind IDX_KIND_BTREE) (< im.engine-idx-id 0) (< im.ncols 1)) (continue))
+    (when (!= (strcmp im.tbl-lower.ptr tm.lower-name) 0) (continue))
+    (when (and fi.indexed-by (not (ci-eq im.name.ptr fi.indexed-by))) (continue))
+    (when (or (!= (at im.col-idxs 0) col-ci) (!= (at im.colls 0) COLL_BINARY)) (continue))
+    (var [st : IdxSampleStats])
+    (when (not (get-index-sample-stats E im (addr st))) (continue))
+    (var [candidate : SqlSkipIndex] (skip-candidate tm im ii st.est-ndv st.total-rows #f))
+    (mvcc_loose_index (addr best) (addr candidate) (= n-order-by 1) want-desc))
+  (when (< best.slot 0) (return 0))
+  (set! out.tm tm)
+  (set! out.index (mvcc_schema_index_at E.cat.indexes best.slot))
+  (set! out.col-ci col-ci)
+  (set! out.projection projection)
+  (set! out.reverse-output (and (= n-order-by 1) (!= want-desc best.desc)))
+  (set! out.est-ndv best.ndv)
+  (set! out.est-total best.total)
+  (return 1))
+
+;; The checked scan owns its keys, bounds, count and projected values.
+(define-fn (skip-init [tm : (Ptr TableMeta)] [im : (Ptr IndexMeta)] [ci : i32]
+                     [need-count : bool] [need-value : bool]) -> (Ptr SqlSkip)
+  (var [column : SqlColumn] (init (cast u32 tm.table-id) tm.ncols tm.int-pk-col ci))
+  (var [spec : SqlSkipSpec]
+    (init column (cast u32 im.engine-idx-id) (at im.desc 0) (index-col-is-lossless tm im 0)
+          (field (at tm.cols ci) affinity) need-count need-value))
+  (var [s : (Ptr SqlSkip)] (mvcc_skip_new (addr spec)))
+  (when (and need-value (field (at tm.cols ci) has-default))
+    (var [v : (Ptr Val)] (addr (field (at tm.cols ci) default-val)))
+    (mvcc_skip_default s v.type v.subtype v.i v.f (val-bytes-ptr v) v.len))
+  (return s))
+
+(define-fn (skip-error [E : (Ptr ExecEnv)] [rc : i32] [composite : bool]) -> Unit
+  (switch rc
+    (arm (-2) (mvcc_exec_error E SQLITE_CORRUPT "corrupt index key") (break))
+    (arm (-3) (mvcc_exec_error E SQLITE_CORRUPT "non-monotonic skip key") (break))
+    (arm (-4) (mvcc_exec_error E SQLITE_ERROR "index range count error") (break))
+    (arm (-5) (mvcc_exec_error E SQLITE_ERROR "table lookup error") (break))
+    (arm (-11) (mvcc_exec_error E SQLITE_CORRUPT "table lookup error") (break))
+    (arm (else)
+      (mvcc_exec_error E SQLITE_ERROR (if composite "composite skip-scan error" "index skip-scan error")))))
+
+;; Returns 1 if handled (check E->err; rows already sorted if ORDER BY matched, LIMIT still applied by caller), 0 to fall back.
+(define-fn (try-exec-loose-index-skip-scan [E : (Ptr ExecEnv)] [c : (Ptr SelectCore)]
+                            [order-by : (Ptr OrderItem)] [n-order-by : i32]
+                            [out : (Ptr ResultSet)]) -> i32
+  (when (and E.db (> E.db.udfs.len 0) (select-core-has-custom-agg E.db c order-by n-order-by))
+    (return 0))
+  (var [sp : LooseSkipPlan])
+  (when (not (plan-loose-index-skip-scan E c order-by n-order-by (addr sp))) (return 0))
+  (var [ncols : i32] sp.projection.width)
+  (var [s : (Ptr SqlSkip)]
+    (skip-init sp.tm sp.index sp.col-ci (!= sp.projection.counts 0) (!= sp.projection.columns 0)))
+  (rs-set-cols out ncols)
+  (for ((var [i : i32] 0) (< i ncols) (inc! i))
+    (var [it : (Ptr SelectItem)] (addr (at c.items i)))
+    (rs-col-name out i (projection-item-name it))
+    (when (= it.expr.kind EXPR_LIT)
+      (var [v : (Ptr Val)] (addr it.expr.lit))
+      (when (not (mvcc_skip_literal s (cast u64 i) v.type v.subtype v.i v.f (val-bytes-ptr v) v.len))
+        (abort)))
+    (if (mvcc_loose_column (addr sp.projection) (+ i 1))
+      (block
+        (set! (field (at out.cols i) affinity) (field (at sp.tm.cols sp.col-ci) affinity))
+        (set! (field (at out.cols i) collation) (column-collation sp.tm sp.col-ci)))
+      (block
+        (set! (field (at out.cols i) affinity) AFF_NONE)
+        (set! (field (at out.cols i) collation) COLL_BINARY))))
+  ;; The autocommit caller validates publish_seq/commit_seq after multi-probe reads.
+  (when (not E.tx) (set! E.index-row-lookup #t))
+  (var [rc : i32] (if E.tx (mvcc_tx_loose E.tx s) (mvcc_engine_loose E.db.sdb.engine s)))
+  (when (!= rc 0)
+    (skip-error E rc #f)
+    (mvcc_skip_free s)
+    (rs-free out)
+    (return 1))
+  (var [owner : SqlResultRows] (rs-detach out))
+  (unless (mvcc_skip_rows s (addr sp.projection) sp.reverse-output (addr owner)) (abort))
+  (rs-attach out (addr owner))
+  (mvcc_skip_free s)
+  (return 1))
+
+;; Check if a single-table SELECT is an ungrouped COUNT(*)-only aggregate eligible for O(1)/O(log N) count
+(define-fn (is-pure-count-star-select [c : (Ptr SelectCore)] [tm : (Ptr TableMeta)]
+                            [fi : (Ptr FromItem)] [agg-buf : (Ptr (Ptr Expr))]
+                            [out-n-aggs : (Ptr i32)]) -> bool
+  (when (or (not c) (not tm) (not fi)) (return #f))
+  (when (or (!= c.n-from 1) (!= c.n-group-by 0) c.distinct (!= c.having-expr null))
+    (return #f))
+  (when (or (<= c.n-items 0) (> c.n-items 32)) (return #f))
+  (when (expr-has-subquery c.where-expr) (return #f))
+  (var [n-aggs : i32] 0)
+  (for ((var [i : i32] 0) (< i c.n-items) (inc! i))
+    (when (or (field (at c.items i) is-star) (not (field (at c.items i) expr))) (return #f))
+    (when (expr-has-subquery (field (at c.items i) expr)) (return #f))
+    (when (expr-has-non-agg-inner-col (field (at c.items i) expr) tm fi.alias) (return #f))
+    (when (not (collect-agg-nodes-fixed (field (at c.items i) expr) agg-buf 32 (addr n-aggs)))
+      (return #f)))
+  (var [specs : (Array SqlAggSpec 32)])
+  (when (!= (stream-agg-specs agg-buf n-aggs specs) 1) (return #f))
+  (when out-n-aggs (set! (deref out-n-aggs) n-aggs))
+  (return #t))
+
+(define-fn (agg-simple-bound [v : (Ptr Expr)]) -> bool
+  (when (or (= v.kind EXPR_PARAM) (= v.kind EXPR_LIT)) (return #t))
+  (return
+    (and (= v.kind EXPR_BIN)
+         (= v.op TOK_CONCAT)
+         (or (= v.a.kind EXPR_PARAM) (= v.a.kind EXPR_LIT))
+         (or (= v.b.kind EXPR_PARAM) (= v.b.kind EXPR_LIT)))))
+
+(define-fn (remember-range-agg [c : (Ptr SelectCore)] [ctx : (Ptr StreamAggCtx)]) -> Unit
+  (var [E : (Ptr ExecEnv)] ctx.E)
+  (var [p : (Ptr Expr)] c.where-expr)
+  (var [ci : i32])
+  (when (or (not E.allow-hoist)
+            ctx.outer
+            E.ctes
+            E.db.tx-cat
+            E.db.progress-cb
+            (!= E.cat E.db.cached-cat)
+            ctx.n-res
+            (!= c.n-items ctx.n-aggs)
+            (not p)
+            (!= p.kind EXPR_BETWEEN)
+            p.negated
+            (not (expr-is-inner-col p.a ctx.tm (field (at c.from 0) alias) (addr ci)))
+            (!= ci (at ctx.im.col-idxs 0))
+            (> (at ctx.im.colls 0) COLL_RTRIM)
+            (not (agg-simple-bound p.b))
+            (not (agg-simple-bound p.c)))
+    (return))
+  (when (not (mvcc_aggs_direct_safe ctx.specs ctx.direct-col (cast u64 ctx.n-aggs) ctx.tm.ncols))
+    (return))
+  (for ((var [i : i32] 0) (< i ctx.n-aggs) (inc! i))
+    (when (!= (field (at c.items i) expr) (at ctx.agg-nodes i)) (return)))
+  (var [slot : i32] 0)
+  (while (and (< slot (mvcc_schema_index_count E.cat.indexes)) (!= (mvcc_schema_index_at E.cat.indexes slot) ctx.im)) (inc! slot))
+  (when (= slot (mvcc_schema_index_count E.cat.indexes)) (return))
+  (when c.range-agg (mvcc_range_agg_free c.range-agg))
+  (set! (field (cast (Ptr SelectCore) c) range-agg)
+    (mvcc_range_agg_new E.db.cached-gen ctx.tm.table-id slot ctx.tm.ncols ctx.tm.int-pk-col
+                        ctx.specs ctx.direct-col (cast u64 ctx.n-aggs))))
+
+(define-fn (remember-pk-range-agg [c : (Ptr SelectCore)] [ctx : (Ptr StreamAggCtx)]) -> Unit
+  (var [E : (Ptr ExecEnv)] ctx.E)
+  (var [p : (Ptr Expr)] c.where-expr)
+  (var [ci : i32])
+  (when (or (not E.allow-hoist)
+            ctx.outer
+            E.ctes
+            E.db.tx-cat
+            E.db.progress-cb
+            (!= E.cat E.db.cached-cat)
+            ctx.n-res
+            (!= c.n-items ctx.n-aggs)
+            (< ctx.tm.int-pk-col 0)
+            ctx.tm.without-rowid
+            (not p)
+            (!= p.kind EXPR_BETWEEN)
+            p.negated
+            (not (expr-is-inner-col p.a ctx.tm (field (at c.from 0) alias) (addr ci)))
+            (!= ci ctx.tm.int-pk-col)
+            (not (agg-simple-bound p.b))
+            (not (agg-simple-bound p.c)))
+    (return))
+  (when (not (mvcc_aggs_direct_safe ctx.specs ctx.direct-col (cast u64 ctx.n-aggs) ctx.tm.ncols))
+    (return))
+  (for ((var [i : i32] 0) (< i ctx.n-aggs) (inc! i))
+    (when (!= (field (at c.items i) expr) (at ctx.agg-nodes i)) (return)))
+  (when c.range-agg (mvcc_range_agg_free c.range-agg))
+  (set! (field (cast (Ptr SelectCore) c) range-agg)
+    (mvcc_range_agg_new E.db.cached-gen ctx.tm.table-id -2 ctx.tm.ncols ctx.tm.int-pk-col
+                        ctx.specs ctx.direct-col (cast u64 ctx.n-aggs))))
+
+(define-fn (scan-direct-range [E : (Ptr ExecEnv)] [iid : u32] [tid : u32]
+                               [lo : (Ptr Bytes)] [hi : (Ptr Bytes)]
+                               [accs : (Ptr SqlAggregates)]) -> i32
+  (var [interrupt : (Ptr u8)] (cast (Ptr u8) (addr E.db.interrupted)))
+  (var [rc : i32]
+    (- (if E.tx
+           (mvcc_tx_agg_range E.tx iid tid lo hi accs interrupt)
+           (mvcc_engine_agg_range E.db.sdb.engine iid tid lo hi accs interrupt))))
+  (when rc (agg-scan-error E rc))
+  (return rc))
+
+(define-fn (scan-agg-rows [ctx : (Ptr StreamAggCtx)] [lo : (Ptr IdxKeyBuf)]
+                          [hi : (Ptr IdxKeyBuf)]) -> Unit
+  (var [E : (Ptr ExecEnv)] ctx.E)
+  (var [iid : u32] (cast u32 ctx.im.engine-idx-id))
+  (var [tid : u32] (cast u32 ctx.tm.table-id))
+  (var [l : Bytes] (idx-bound-ref (idx-key-ptr lo) lo.len))
+  (var [h : Bytes] (idx-bound-ref (idx-key-ptr hi) hi.len))
+  (when (and (= ctx.n-res 0) (stream-direct-inputs ctx #f))
+    (set! ctx.err (scan-direct-range E iid tid (addr l) (addr h) ctx.accs))
+    (return))
+  (var [rc : i32] 0)
+  (if ctx.tm.without-rowid
+    (block
+      (var [cid : i32] ctx.tm.clustered-idx-id)
+      (when (and (< cid 0) E.tx) (set! cid (mvcc_tx_table_clustered_idx E.tx tid)))
+      (when (and (< cid 0) E.db E.db.sdb E.db.sdb.engine)
+        (set! cid (mvcc_engine_table_clustered_idx E.db.sdb.engine tid)))
+      (if (< cid 0)
+        (set! rc -1)
+        (if (or ctx.im.is-clustered-pk (= iid (cast u32 cid)))
+          (set! rc (if E.tx
+                       (mvcc_tx_idx_scan_kv_vals E.tx (cast u32 cid) (addr l) (addr h) (cast (Ptr u8) ctx))
+                       (mvcc_engine_idx_scan_kv_vals_fast E.db.sdb.engine (cast u32 cid) (addr l) (addr h) (cast (Ptr u8) ctx))))
+          (set! rc (if E.tx
+                       (mvcc_tx_idx_scan_clustered_rows_ref E.tx iid (cast u32 cid) (addr l) (addr h) (cast (Ptr u8) ctx))
+                       (mvcc_engine_idx_scan_clustered_rows_ref E.db.sdb.engine iid (cast u32 cid) (addr l) (addr h) (cast (Ptr u8) ctx)))))))
+    (set! rc
+      (if E.tx
+          (mvcc_tx_idx_scan_rows_ref E.tx iid tid (addr l) (addr h) #f (cast (Ptr u8) ctx))
+          (mvcc_engine_idx_scan_rows_ref E.db.sdb.engine iid tid (addr l) (addr h) (cast (Ptr u8) ctx)))))
+  (when rc
+    (set! ctx.err SQLITE_ERROR)
+    (mvcc_exec_error E SQLITE_ERROR "index scan error")))
+
+(define-fn (rebind-range-agg [E : (Ptr ExecEnv)] [c : (Ptr SelectCore)]
+                            [tm : (Ptr TableMeta)] [out : (Ptr ResultSet)]) -> i32
+  (var [r : (Ptr RangeAggPlan)] c.range-agg)
+  (when (or (not E.allow-hoist)
+            E.ctes
+            E.db.tx-cat
+            E.db.progress-cb
+            (!= E.cat E.db.cached-cat))
+    (return 0))
+  (var [slot : i32]
+    (mvcc_range_agg_slot r E.db.cached-gen tm.table-id (mvcc_schema_index_count E.cat.indexes) (cast u64 c.n-items)))
+  (when (= slot -1) (return 0))
+  (when E.db.udfs.len
+    (var [custom-length : bool] (db-find-udf E.db "length" 1 #f))
+    (for ((var [i : i32] 0) (< i c.n-items) (inc! i))
+      (var [id : u32] (expr-agg-id-db E.db (field (at c.items i) expr)))
+      (when (not (mvcc_range_agg_match r (cast u64 i) id custom-length)) (return 0))))
+  (var [p : (Ptr Expr)] c.where-expr)
+  (var [interrupt : (Ptr u8)] (cast (Ptr u8) (addr E.db.interrupted)))
+  (var [row : Row] (rs-new-row c.n-items))
+  (var [rc : i32] 0)
+  (if (= slot -2)
+    (block
+      (var [lo-v : (Ptr Val)] (bound-leaf E p.b null))
+      (var [hi-v : (Ptr Val)] (bound-leaf E p.c null))
+      (unless (and lo-v hi-v (= lo-v.type SQLITE_INTEGER) (= hi-v.type SQLITE_INTEGER))
+        (mvcc_result_row_drop (addr row))
+        (return 0))
+      (set! rc
+        (- (if E.tx
+               (mvcc_range_agg_pk_tx r E.tx tm.owner (cast u32 tm.table-id) lo-v.i hi-v.i
+                                     (addr row) E interrupt)
+               (mvcc_range_agg_pk_engine r E.db.sdb.engine tm.owner (cast u32 tm.table-id) lo-v.i hi-v.i
+                                         (addr row) E interrupt)))))
+    (block
+      (var [im : (Ptr IndexMeta)] (mvcc_schema_index_at E.cat.indexes slot))
+      (var [lo-v : (Ptr Val)] (bound-leaf E p.b null))
+      (var [hi-v : (Ptr Val)] (bound-leaf E p.c null))
+      (var [fast-vals : bool] #f)
+      (when (and lo-v hi-v (= im.ncols 1) (= lo-v.type hi-v.type))
+        (var [c0 : i32] (at im.col-idxs 0))
+        (when (and (>= c0 0) (< c0 tm.ncols))
+          (var [aff : u8] (field (at tm.cols c0) affinity))
+          (var [tg : i32] lo-v.type)
+          (set! fast-vals
+            (or (and (= tg SQLITE_INTEGER)
+                     (or (= aff AFF_INTEGER) (= aff AFF_NUMERIC) (= aff AFF_BLOB)))
+                (and (= tg SQLITE_TEXT) (or (= aff AFF_TEXT) (= aff AFF_BLOB)))
+                (and (= tg SQLITE_BLOB) (= aff AFF_BLOB))))))
+      (if fast-vals
+        (set! rc
+          (- (if E.tx
+                 (mvcc_range_agg_vals_tx r E.tx tm.owner (cast u32 im.engine-idx-id)
+                                         (cast u32 tm.table-id) lo-v hi-v (at im.colls 0) (at im.desc 0)
+                                         (addr row) E interrupt)
+                 (mvcc_range_agg_vals_engine r E.db.sdb.engine tm.owner (cast u32 im.engine-idx-id)
+                                             (cast u32 tm.table-id) lo-v hi-v (at im.colls 0) (at im.desc 0)
+                                             (addr row) E interrupt))))
+        (block
+          (var [lo : Bytes] (init null 0 0))
+          (var [hi : Bytes] (init null 0 0))
+          (var [info : SqlRangeInfo])
+          (var [bound : i32]
+            (bind-index-bounds E im (addr p) 1 tm (field (at c.from 0) alias) null #f -1 #f
+                               (addr lo) (addr hi) (addr info)))
+          (when (or (!= bound 1) info.empty (not info.complete))
+            (bbuf-free (addr lo))
+            (bbuf-free (addr hi))
+            (mvcc_result_row_drop (addr row))
+            (return (!= E.err SQLITE_OK)))
+          (set! rc
+            (- (if E.tx
+                   (mvcc_range_agg_run_tx r E.tx tm.owner (cast u32 im.engine-idx-id)
+                                          (cast u32 tm.table-id) (addr lo) (addr hi)
+                                          (addr row) E interrupt)
+                   (mvcc_range_agg_run_engine r E.db.sdb.engine tm.owner (cast u32 im.engine-idx-id)
+                                              (cast u32 tm.table-id) (addr lo) (addr hi)
+                                              (addr row) E interrupt))))
+          (bbuf-free (addr lo))
+          (bbuf-free (addr hi))))))
+  (when (and (!= rc 0) (= E.err SQLITE_OK)) (agg-scan-error E rc))
+  (when (!= E.err SQLITE_OK)
+    (mvcc_result_row_drop (addr row))
+    (return 1))
+  (rs-set-cols out c.n-items)
+  (for ((var [i : i32] 0) (< i c.n-items) (inc! i))
+    (var [it : (Ptr SelectItem)] (addr (at c.items i)))
+    (var [label : (Ptr u8)] (if it.alias it.alias it.expr.raw-sql))
+    (rs-set-col out i null (if label label "column") AFF_NONE COLL_BINARY #f #f))
+  (rs-push-owned-row out (addr row))
+  (return 1))
+
+;; Returns 1 if handled (check E->err), 0 to fall back to general exec_select_core
+(define-fn (try-exec-streaming-agg [E : (Ptr ExecEnv)] [c : (Ptr SelectCore)]
+                            [outer : (Ptr EvalScope)] [n-order-by : i32]
+                            [out : (Ptr ResultSet)]) -> i32
+  (when (and E.db (> E.db.udfs.len 0) (select-core-has-custom-agg E.db c null 0)) (return 0))
+  (when (or (!= c.n-from 1)
+            (!= c.n-group-by 0)
+            c.distinct
+            (!= c.having-expr null)
+            (!= n-order-by 0))
+    (return 0))
+  (when (or (<= c.n-items 0) (> c.n-items 32)) (return 0))
+  (var [fi : (Ptr FromItem)] (addr (at c.from 0)))
+  (when (or (!= fi.subq null)
+            (not fi.table-name)
+            (and (not E.single-db-bound) (!= fi.schema-name null)))
+    (return 0))
+  (when (and (not E.single-db-bound) E.db (or E.db.temp-db (> E.db.n-attached 0))) (return 0))
+  (when (or (ci-eq fi.table-name "sqlite_master") (ci-eq fi.table-name "sqlite_schema"))
+    (return 0))
+  (when (!= (cte-lookup E.ctes fi.table-name) null) (return 0))
+  (var [tm : (Ptr TableMeta)] (catalog-find-table E.cat fi.table-name))
+  (when (or (not tm) (> tm.ncols 64)) (return 0))
+  (when (and (not E.single-db-bound) c.range-agg (not outer) (rebind-range-agg E c tm out)) (return 1))
+  (when (and fi.indexed-by (not (catalog-table-has-index E.cat tm fi.indexed-by))) (return 0))
+  ;; Stack-allocated ColDesc metadata pointing directly into TableMeta (ZERO strdup!)
+  (var [lbl : (Ptr u8)] (if fi.alias fi.alias tm.name))
+  (var [col-descs : (Array ColDesc 64)])
+  (borrow-table-cols col-descs tm lbl)
+  ;; Pre-hoist uncorrelated subqueries in WHERE so streaming agg + IN multi-seek apply!
+  (when (and c.where-expr E.allow-hoist)
+    (var [hsc : EvalScope] (init col-descs tm.ncols null 0 (not tm.without-rowid) outer 0))
+    (pre-hoist-where-expr E c.where-expr (addr hsc))
+    (when (!= E.err SQLITE_OK) (return 1)))
+  (when (expr-has-unhoisted-subquery E c.where-expr) (return 0))
+  (var [agg-buf : (Array (Ptr Expr) 32)])
+  (var [n-aggs : i32] 0)
+  (for ((var [i : i32] 0) (< i c.n-items) (inc! i))
+    (when (or (field (at c.items i) is-star) (not (field (at c.items i) expr))) (return 0))
+    (when (expr-has-subquery (field (at c.items i) expr)) (return 0))
+    (when (expr-has-non-agg-inner-col (field (at c.items i) expr) tm fi.alias) (return 0))
+    (when (not (collect-agg-nodes-fixed (field (at c.items i) expr) agg-buf 32 (addr n-aggs)))
+      (return 0)))
+  (var [specs : (Array SqlAggSpec 32)])
+  (var [agg-class : i32] (stream-agg-specs agg-buf n-aggs specs))
+  (when (< agg-class 0) (return 0))
+  (var [all-count-star : bool] (= agg-class 1))
+  (var [all-minmax-or-cnt : bool] (> agg-class 0))
+  (var [conj-buf : (Array (Ptr Expr) 32)])
+  (var [n-conj : i32] 0)
+  (when (and c.where-expr (not (collect-conjuncts-fixed c.where-expr conj-buf 32 (addr n-conj))))
+    (return 0))
+  (when (and all-minmax-or-cnt (not all-count-star))
+    (var [pkr : PkRange])
+    (if (> n-conj 0)
+        (analyze-pk-preds E conj-buf n-conj tm fi.alias outer (addr pkr) null)
+        (mvcc_pk_begin (addr pkr) #t))
+    (var [mm-items : (Ptr SqlExtrema)]
+      (mvcc_extrema_new (cast u32 tm.table-id) tm.ncols tm.int-pk-col (= n-conj 0)))
+    (var [mm-ok : i32]
+      (plan-fast-minmax-aggs E tm fi outer agg-buf n-aggs conj-buf n-conj (addr pkr) mm-items))
+    (when (!= E.err SQLITE_OK)
+      (mvcc_extrema_free mm-items)
+      (return 1))
+    (when mm-ok
+      ;; Pin one atomic MVCC read snapshot across multi-aggregate (or non-covering index+table)
+      ;; fast paths in autocommit mode so concurrent writes never tear COUNT/MIN/MAX!
+      (var [snap-tx : (Ptr TxState)] null)
+      (var [snap-stripe : u8] 0)
+      (var [snap-cat : (Ptr CatalogSnap)] null)
+      (var [prev-pinned : (Ptr CatalogSnap)] null)
+      (when (and (not E.tx) (mvcc_extrema_snapshot mm-items))
+        (set! snap-tx
+          (begin-catalog-tx E.db E.db.sdb null 1 (addr snap-stripe) (addr snap-cat)))
+        (when (not snap-tx)
+          (var [emsg : (Ptr u8)] null)
+          (var [erc : i32] (take-tx-begin-err (addr emsg)))
+          (mvcc_exec_error E erc "%s" emsg)
+          (mvcc_extrema_free mm-items)
+          (return 1))
+        (when (!= snap-cat E.cat)
+          ;; Concurrent DDL changed catalog before snapshot pinned: bail out cleanly so outer
+          ;; optimistic validation retries on a freshly paired catalog+snapshot!
+          (engine-tx-free E.db.sdb snap-tx snap-stripe)
+          (set! E.index-row-lookup #t)
+          (mvcc_extrema_free mm-items)
+          (return 0))
+        (set! prev-pinned E.db.pinned-cat)
+        (catalog-snap-retain snap-cat)
+        (set! E.db.pinned-cat snap-cat)
+        (set! E.tx snap-tx))
+      (var [rc : i32] (if E.tx (mvcc_tx_extrema E.tx mm-items)
+                               (mvcc_engine_extrema E.db.sdb.engine mm-items)))
+      (when (< rc 0) (extrema-error E rc))
+      (when (> rc 0) (set! E.index-row-lookup #t))
+      (when snap-tx
+        (set! E.tx null)
+        (set! E.db.pinned-cat prev-pinned)
+        (catalog-snap-release snap-cat)
+        (engine-tx-free E.db.sdb snap-tx snap-stripe))
+      (when (= E.err SQLITE_OK)
+        (var [entries : AggResults] (agg-results agg-buf n-aggs))
+        (unless (mvcc_extrema_row mm-items (addr entries.row)) (abort))
+        (emit-single-agg-result-row E c tm.ncols col-descs outer (addr entries) out)
+        (mvcc_result_row_drop (addr entries.row)))
+      (mvcc_extrema_free mm-items)
+      (return 1))
+    (mvcc_extrema_free mm-items))
+  (var [agg-mask : u64] 0)
+  (block
+    (var [need-all : bool] #f)
+    (for ((var [a : i32] 0) (and (< a n-aggs) (not need-all)) (inc! a))
+      (for ((var [k : i32] 0) (and (< k (field (at agg-buf a) list-len)) (not need-all)) (inc! k))
+        (collect-single-table-col-mask-ex E (at (field (at agg-buf a) list) k) tm fi.alias
+          (addr agg-mask)
+          (addr need-all))))
+    (when need-all (set! agg-mask (bitnot (u64 0)))))
+  (var [q : IndexBinding] (index-binding E tm fi.alias outer conj-buf n-conj))
+  (var [req : SqlBaseRequest] (base-request tm fi.indexed-by fi.not-indexed #t agg-mask))
+  (set! req.count all-count-star)
+  (var [sctx : StreamAggCtx]
+    (init (with E E) (with tm tm) (with cols col-descs) (with outer outer)
+          (with res-preds conj-buf) (with agg-mask agg-mask)
+          (with agg-nodes agg-buf) (with specs specs) (with n-aggs n-aggs)))
+  (var [target : BaseTarget] (init (with aggregate (addr sctx)) (with core c) (with out out)))
+  (open-base-scan (addr q) (addr target) (addr req) fi.indexed-by)
+  (return 1))
+
+(define-fn (aggregate-base-scan [q : (Ptr IndexBinding)] [target : (Ptr BaseTarget)]
+                                [path : (Ptr SqlBasePlan)] [im : (Ptr IndexMeta)]
+                                [ids : (Ptr i32)] [n-res : i32]) -> Unit
+  (var [sctx : (Ptr StreamAggCtx)] target.aggregate)
+  (var [E : (Ptr ExecEnv)] q.env)
+  (var [tm : (Ptr TableMeta)] q.tm)
+  (var [outer : (Ptr EvalScope)] q.outer)
+  (var [lbl : (Ptr u8)] q.input.label)
+  (var [c : (Ptr SelectCore)] target.core)
+  (var [fi : (Ptr FromItem)] (addr (at c.from 0)))
+  (var [out : (Ptr ResultSet)] target.out)
+  (var [col-descs : (Ptr ColDesc)] sctx.cols)
+  (var [agg-buf : (Ptr (Ptr Expr))] sctx.agg-nodes)
+  (var [n-aggs : i32] sctx.n-aggs)
+  (var [specs : (Ptr SqlAggSpec)] sctx.specs)
+  (var [mode : i32] path.mode)
+  (when (= mode SCAN_MODE_COUNT)
+    (var [fast-cnt : i64]
+      (if E.tx (mvcc_base_count_tx E.tx path) (mvcc_base_count E.db.sdb.engine path)))
+    (when (< fast-cnt 0)
+      (mvcc_exec_error E SQLITE_ERROR "%s"
+        (if path.count.full "table count error"
+            (if path.count.primary "table range count error" "index range count error")))
+      (return))
+    (var [entries : AggResults] (agg-results agg-buf n-aggs))
+    (mvcc_aggs_count_row (addr entries.row) fast-cnt)
+    (emit-single-agg-result-row E c tm.ncols col-descs outer (addr entries) out)
+    (mvcc_result_row_drop (addr entries.row))
+    (return))
+  (var [agg-empty : bool] (= mode SCAN_MODE_EMPTY))
+  (var [conj-buf : (Ptr (Ptr Expr))] q.input.terms)
+  (var [n-conj : i32] (cast i32 q.input.count))
+  (var [direct-col : (Array i32 32)])
+  (var [meta-sc : EvalScope] (init col-descs tm.ncols null 0 (not tm.without-rowid) outer 0))
+  (for ((var [a : i32] 0) (< a n-aggs) (inc! a))
+    (var [coll : u8] COLL_BINARY)
+    (if (field (at agg-buf a) star)
+      (set! (at direct-col a) -2)
+      (if (and (= (field (at agg-buf a) list-len) 1)
+               (= (field (at (field (at agg-buf a) list) 0) kind) EXPR_COL))
+        (block
+          (var [ce : (Ptr Expr)] (at (field (at agg-buf a) list) 0))
+          (var [ci : i32] -1)
+          (when (or (not ce.tbl) (ci-eq ce.tbl lbl)) (set! ci (table-find-col tm ce.col)))
+          (if (and (>= ci 0) (< ci 64))
+            (block
+              (set! (at direct-col a) ci)
+              (set! coll (column-collation tm ci)))
+            (block
+              (set! (at direct-col a) -1)
+              (set! coll (expr-collation ce (addr meta-sc))))))
+        (block
+          (set! (at direct-col a) -1)
+          (when (>= (field (at agg-buf a) list-len) 1)
+            (set! coll (expr-collation (at (field (at agg-buf a) list) 0) (addr meta-sc))))
+          (when (= (field (at agg-buf a) list-len) 1)
+            (var [e : (Ptr Expr)] (at (field (at agg-buf a) list) 0))
+            (var [ci : i32])
+            (when (and (= e.kind EXPR_FUNC)
+                       (= e.list-len 1)
+                       (ci-eq e.col "length")
+                       (expr-is-inner-col (at e.list 0) tm fi.alias (addr ci))
+                       (not (db-find-udf E.db e.col 1 #f)))
+              (set! (at direct-col a) (- -3 ci)))))))
+    (set! (field (at specs a) coll) coll))
+  (scan-cb-init (addr sctx.base) stream-agg-on-row)
+  (set! sctx.im im)
+  (set! sctx.ids ids)
+  (set! sctx.n-res n-res)
+  (set! sctx.where-mask path.where-mask)
+  (set! sctx.scope-id (alloc-scope-id))
+  (set! sctx.direct-col direct-col)
+  (set! sctx.accs (agg-single-group specs n-aggs))
+  (stream-agg-plan-range sctx fi.alias)
+  ;; A counted prefix scan can reduce the work on a wide interval.
+  (var [used-comp-skip : bool] #f)
+  (when (and (not agg-empty)
+             (> n-conj 0)
+             (not fi.not-indexed)
+             (or (= mode SCAN_MODE_FULL)
+                 (and (= mode SCAN_MODE_PK_RANGE) (>= path.pk.est-rows 256))
+                 (and (= mode SCAN_MODE_SEC_IDX) (>= path.idx.cost.rows 256))))
+    (var [best-est : i64]
+      (if (= mode SCAN_MODE_FULL)
+          path.pk.table-rows
+          (if (= mode SCAN_MODE_PK_RANGE) path.pk.est-rows path.idx.cost.rows)))
+    (var [best : SqlSkipIndex])
+    (var [s : (Ptr SqlSkip)]
+      (plan-composite-prefix-skip-agg E tm fi outer specs direct-col n-aggs conj-buf n-conj
+                                      best-est (addr best)))
+    (when s
+      (set! used-comp-skip #t)
+      (when (not E.tx) (set! E.index-row-lookup #t))
+      (when (not best.empty)
+        (var [rc : i32] (if E.tx
+                            (mvcc_tx_counted E.tx s sctx.accs)
+                            (mvcc_engine_counted E.db.sdb.engine s sctx.accs)))
+        (when (!= rc 0)
+          (if (= rc -6)
+              (block
+                (mvcc_aggs_reset sctx.accs)
+                (set! used-comp-skip #f))
+              (skip-error E rc #t))))
+      (mvcc_skip_free s))
+    (when (and (!= E.err SQLITE_OK) (= sctx.err SQLITE_OK)) (set! sctx.err E.err)))
+  (when (and (not agg-empty) (not used-comp-skip))
+    (switch mode
+      (arm (SCAN_MODE_PK_POINT SCAN_MODE_IN_LIST SCAN_MODE_OR_UNION)
+        (var [rc : i32] (read-base-scan E path #f (addr sctx.base)))
+        (when (!= rc SQLITE_OK) (set! sctx.err rc))
+        (break))
+      (arm (SCAN_MODE_SEC_IDX)
+        (if path.covering
+          (scan-agg-index sctx path)
+          (block
+            (remember-range-agg c sctx)
+            (scan-agg-rows sctx (addr path.lo) (addr path.hi))))
+        (break))
+      (arm (else)
+        (when (and (= mode SCAN_MODE_PK_RANGE) (not sctx.im))
+          (remember-pk-range-agg c sctx))
+        (scan-agg-table sctx path.pk.lo path.pk.hi))))
+  (when (!= sctx.err SQLITE_OK)
+    (mvcc_aggs_free sctx.accs)
+    (return))
+  (var [entries : AggResults] (agg-results agg-buf n-aggs))
+  (finalize-aggs E sctx.accs 0 null (addr entries.row))
+  (mvcc_aggs_free sctx.accs)
+  (when (= E.err SQLITE_OK)
+    (emit-single-agg-result-row E c tm.ncols col-descs outer (addr entries) out))
+  (mvcc_result_row_drop (addr entries.row)))
+
+;; A materialized right input can supply the same sequence of format
+;; strings for every left row. Bind it once per execution. The ordinary
+;; product loop remains valid if planning fails or a value needs text.
+(define-fn (plan-aggregate-formats [ctx : (Ptr CrossAggCtx)]) -> Unit
+  (var [E : (Ptr ExecEnv)] ctx.E)
+  (when (or (!= ctx.c.n-items 1)
+            E.agg-results E.win-results E.db.progress-cb (!= E.err SQLITE_OK)
+            (> ctx.cte.nrows (/ MVCC_MAX_LENGTH (sizeof u32))))
+    (return))
+  (var [agg : (Ptr Expr)] (field (at ctx.c.items 0) expr))
+  (when (or agg.star (!= agg.list-len 1)) (return))
+  (var [arg : (Ptr Expr)] (at agg.list 0))
+  (when (or (!= arg.kind EXPR_FUNC) (!= arg.list-len 2)
+            (>= (+ E.eval-depth arg.height) MVCC_MAX_EXPR_DEPTH))
+    (return))
+  (when (or (= arg.facts.extension-id 0)
+            (and (not (ci-eq arg.col "printf")) (not (ci-eq arg.col "format"))))
+    (return))
+  (var [num : (Ptr Expr)] (at arg.list 1))
+  (when (or (!= num.kind EXPR_COL)
+            (<= (resolve-col-expr-fast num (addr ctx.scope) null null null) 0)
+            num.bind-depth (< num.bind-col-idx 0) (>= num.bind-col-idx ctx.tm.ncols))
+    (return))
+  (var [fmt : (Ptr Expr)] (at arg.list 0))
+  (var [fixed : (Ptr Val)] (bound-leaf E fmt null))
+  (when (and (not fixed)
+             (or (!= fmt.kind EXPR_COL)
+                 (<= (resolve-col-expr-fast fmt (addr ctx.scope) null null null) 0)
+                 fmt.bind-depth (< fmt.bind-col-idx ctx.tm.ncols)
+                 (>= fmt.bind-col-idx ctx.scope.ncols)))
+    (return))
+  (for ((var [r : u64] 0) (< r ctx.cte.nrows) (inc! r))
+    (var [v : (Ptr Val)]
+      (if fixed fixed (+ (field (at ctx.cte.rows r) vals) (- fmt.bind-col-idx ctx.tm.ncols))))
+    (when (or (!= v.type SQLITE_TEXT) (not v.s)
+              (not (mvcc_aggs_format ctx.accs v.s v.len (if fixed ctx.cte.nrows 1))))
+      (return))
+    (when fixed (break)))
+  (set! ctx.fmt-column num.bind-col-idx))
+
+;; Resolve the expression tree once. The checked owner assigns a slot to
+;; each referenced CTE column, including columns used by several terms.
+(define-fn (bind-aggregate-product [ctx : (Ptr CrossAggCtx)] [p : (Ptr SqlProduct)]) -> bool
+  (var [direct : (Array i32 32)])
+  (for ((var [i : i32] 0) (< i ctx.c.n-items) (inc! i))
+    (var [agg : (Ptr Expr)] (field (at ctx.c.items i) expr))
+    (when agg.star
+      (set! (at direct i) -2)
+      (continue))
+    (when (!= agg.list-len 1) (return #f))
+    (var [arg : (Ptr Expr)] (at agg.list 0))
+    (when (>= (+ ctx.E.eval-depth arg.height) MVCC_MAX_EXPR_DEPTH) (return #f))
+    (var [length : bool] (and (= arg.kind EXPR_FUNC) (= arg.list-len 1)
+                              (ci-eq arg.col "length")))
+    (when length (set! arg (at arg.list 0)))
+    (when (or (!= arg.kind EXPR_COL)
+              (<= (resolve-col-expr-fast arg (addr ctx.scope) null null null) 0)
+              arg.bind-depth (< arg.bind-col-idx 0) (>= arg.bind-col-idx ctx.scope.ncols))
+      (return #f))
+    (set! (at direct i) (if length (- -3 arg.bind-col-idx) arg.bind-col-idx)))
+  (var [mask : u64]
+    (mvcc_product_bind p ctx.accs ctx.cte.ncols direct (cast u64 ctx.c.n-items)))
+  (when (= mask UINT64_MAX) (return #f))
+  (mvcc_aggregate_bind ctx.accs ctx.tm.owner)
+  (when mask
+    (for ((var [r : u64] 0) (< r ctx.cte.nrows) (inc! r))
+      (for ((var [i : i32] 0) (< i ctx.cte.ncols) (inc! i))
+        (when (bitand mask (shl (u64 1) i))
+          (var [v : (Ptr Val)] (+ (field (at ctx.cte.rows r) vals) i))
+          (mvcc_product_value p v.type v.subtype v.i v.f (val-bytes-ptr v) v.len)))))
+  (return #t))
+
+(define-fn (scan-aggregate-product [ctx : (Ptr CrossAggCtx)]) -> bool
+  (var [E : (Ptr ExecEnv)] ctx.E)
+  (when (or E.agg-results E.win-results E.db.progress-cb (!= E.err SQLITE_OK)) (return #f))
+  (var [table : SqlColumn] (init (cast u32 ctx.tm.table-id) ctx.tm.ncols
+                                 ctx.tm.int-pk-col ctx.fmt-column))
+  (var [p : (Ptr SqlProduct)] (mvcc_product_new (addr table) ctx.cte.nrows))
+  (var [rc : i32] 1)
+  (when (or (>= ctx.fmt-column 0) (bind-aggregate-product ctx p))
+    (var [interrupt : (Ptr u8)] (cast (Ptr u8) (addr E.db.interrupted)))
+    (set! rc
+      (if E.tx
+          (mvcc_tx_agg_product E.tx p ctx.accs interrupt)
+          (mvcc_engine_agg_product E.db.sdb.engine p ctx.accs interrupt))))
+  (mvcc_product_free p)
+  (when (< rc 0) (agg-scan-error E (- rc)))
+  (return (<= rc 0)))
+
+(define-callback (cross-agg-on-row [vctx : (Ptr u8)] [key : i64] [data : (Ptr u8)]
+                            [len : u64]) -> Unit
+  (var [ctx : (Ptr CrossAggCtx)] vctx)
+  (var [E : (Ptr ExecEnv)] ctx.E)
+  (when (!= E.err SQLITE_OK) (return))
+  (var [row : (Array Val 64)])
+  (var [mask : u64] (if (>= ctx.fmt-column 0) (shl (u64 1) ctx.fmt-column) (bitnot (u64 0))))
+  (var [rc : i32]
+    (decode-table-row-fast ctx.tm key (if data data (addr g_empty_byte)) len mask #t row))
+  (when (!= rc SQLITE_OK)
+    (mvcc_exec_error E rc "corrupt record")
+    (return))
+  (var [start : u64] 0)
+  (when (>= ctx.fmt-column 0)
+    (var [v : (Ptr Val)] (addr (at row ctx.fmt-column)))
+    (when (or (= v.type SQLITE_INTEGER) (= v.type SQLITE_FLOAT))
+      (var [d : f64] (if (= v.type SQLITE_INTEGER) (cast f64 v.i) v.f))
+      (set! start (mvcc_aggs_formats ctx.accs d ctx.steps (cast (Ptr u8) (addr E.db.interrupted))))
+      (when (= start UINT64_MAX)
+        (mvcc_exec_error E SQLITE_INTERRUPT "interrupted")
+        (return))
+      (add! ctx.steps start)
+      (when (= start ctx.cte.nrows) (return))))
+  (var [sc : EvalScope] ctx.scope)
+  (set! sc.row row)
+  (for ((var [r : u64] start) (< r ctx.cte.nrows) (inc! r))
+    (when (and (= (bitand (post-inc! ctx.steps) 63) 0) (env-check-interrupt E)) (return))
+    (unless (mvcc_cte_borrow row (cast u64 sc.ncols) (cast u64 ctx.tm.ncols)
+                             (addr (at ctx.cte.rows r))) (abort))
+    (for ((var [a : i32] 0) (< a ctx.c.n-items) (inc! a))
+      (var [agg : (Ptr Expr)] (field (at ctx.c.items a) expr))
+      (when agg.star
+        (agg-add ctx.accs 0 a 1 null null)
+        (continue))
+      (var [v : Val] (eval-agg-arg E ctx.accs a (at agg.list 0) (addr sc)))
+      (when (= E.err SQLITE_OK) (agg-add ctx.accs 0 a 1 (addr v) null))
+      (val-free (addr v))
+      (when (!= E.err SQLITE_OK) (return)))))
+
+;; Pinned record slices stay inside the callback. Keep user functions,
+;; subqueries, nested aggregates and windows on the materializing path.
+(define-fn (cross-agg-arg-ok [db : (Ptr sqlite3)] [e : (Ptr Expr)]) -> bool
+  (when (not e) (return #t))
+  (when (or e.subq e.win e.n-whens (= e.kind EXPR_RAISE)) (return #f))
+  (when (and (= e.kind EXPR_FUNC) (or (expr-agg-id-db db e) (db-find-udf db e.col e.list-len #f)))
+    (return #f))
+  (when (or (not (cross-agg-arg-ok db e.a))
+            (not (cross-agg-arg-ok db e.b))
+            (not (cross-agg-arg-ok db e.c)))
+    (return #f))
+  (for ((var [i : i32] 0) (< i e.list-len) (inc! i))
+    (when (not (cross-agg-arg-ok db (at e.list i))) (return #f)))
+  (return #t))
+
+(define-fn (try-exec-cte-product-agg [E : (Ptr ExecEnv)] [c : (Ptr SelectCore)]
+                            [outer : (Ptr EvalScope)] [n-order-by : i32]
+                            [out : (Ptr ResultSet)]) -> bool
+  (when (or (not E.ctes)
+            (!= c.n-from 2)
+            (< c.n-items 1)
+            (> c.n-items 32)
+            c.where-expr
+            c.distinct
+            c.n-group-by
+            c.having-expr
+            n-order-by
+            E.db.temp-db
+            E.db.n-attached
+            (select-core-needs-join-rowids c null 0))
+    (return #f))
+  (var [left : (Ptr FromItem)] (addr (at c.from 0)))
+  (var [right : (Ptr FromItem)] (addr (at c.from 1)))
+  (unless (and (mvcc_cte_input left) (mvcc_cte_input right)) (return #f))
+  (when (cte-lookup E.ctes left.table-name) (return #f))
+  (var [cte : (Ptr ResultSet)] (cte-lookup E.ctes right.table-name))
+  (var [tm : (Ptr TableMeta)] (catalog-find-table E.cat left.table-name))
+  (when (or (not cte) (not tm) (> (+ tm.ncols cte.ncols) 64)) (return #f))
+  (var [cols : (Array ColDesc 64)])
+  (for ((var [i : i32] 0) (< i tm.ncols) (inc! i))
+    (set! (at cols i)
+      (make ColDesc (if left.alias left.alias tm.name) (field (field (at tm.cols i) name) ptr)
+        (field (at tm.cols i) affinity)
+        (column-collation tm i)
+        (field (at tm.cols i) is-int-pk)
+        #f)))
+  (for ((var [i : i32] 0) (< i cte.ncols) (inc! i))
+    (set! (at cols (+ tm.ncols i)) (at cte.cols i))
+    (set! (field (at cols (+ tm.ncols i)) tbl) (if right.alias right.alias right.table-name)))
+  (var [sc : EvalScope] (init cols (+ tm.ncols cte.ncols) null 0 #f outer (alloc-scope-id)))
+  (var [specs : (Array SqlAggSpec 32)])
+  (for ((var [i : i32] 0) (< i c.n-items) (inc! i))
+    (var [agg : (Ptr Expr)] (field (at c.items i) expr))
+    (var [id : u32] (expr-agg-id-db E.db agg))
+    (when (or (not id) (> id AGG_ID_MAX) agg.distinct agg.win) (return #f))
+    (var [arg : (Ptr Expr)] (if agg.star null (at agg.list 0)))
+    (when (or (not (cross-agg-arg-ok E.db arg))
+              (not (exists-cte-expr-ok arg cols sc.ncols null outer)))
+      (return #f))
+    (set! (at specs i)
+      (make SqlAggSpec id (if arg (expr-collation arg (addr sc)) COLL_BINARY) #f)))
+  (var [ctx : CrossAggCtx]
+    (init (with E E) (with c c) (with tm tm) (with cte cte) (with scope sc)
+      (with accs (agg-single-group specs c.n-items)) (with fmt-column -1)))
+  (scan-cb-init (addr ctx.base) cross-agg-on-row)
+  (when cte.nrows
+    (plan-aggregate-formats (addr ctx))
+    (unless (scan-aggregate-product (addr ctx))
+      (var [rc : i32] 0)
+      (if tm.without-rowid
+        (block
+          (var [cid : i32] tm.clustered-idx-id)
+          (when (and (< cid 0) E.tx) (set! cid (mvcc_tx_table_clustered_idx E.tx (cast u32 tm.table-id))))
+          (when (and (< cid 0) E.db E.db.sdb E.db.sdb.engine)
+            (set! cid (mvcc_engine_table_clustered_idx E.db.sdb.engine (cast u32 tm.table-id))))
+          (set! rc
+            (if (< cid 0)
+                -1
+                (if E.tx
+                    (mvcc_tx_idx_scan_all_vals E.tx (cast u32 cid) (cast (Ptr u8) (addr ctx)))
+                    (mvcc_engine_idx_scan_all_vals_fast E.db.sdb.engine (cast u32 cid) (cast (Ptr u8) (addr ctx)))))))
+        (set! rc
+          (if E.tx
+              (mvcc_tx_scan_range E.tx (cast u32 tm.table-id) INT64_MIN INT64_MAX
+                (cast (Ptr u8) (addr ctx)))
+              (mvcc_engine_scan_range_fast E.db.sdb.engine (cast u32 tm.table-id) INT64_MIN INT64_MAX
+                (cast (Ptr u8) (addr ctx))))))
+      (when (and rc (= E.err SQLITE_OK)) (mvcc_exec_error E SQLITE_ERROR "table scan error"))))
+  (when (= E.err SQLITE_OK)
+    (var [row : Row] (rs-new-row c.n-items))
+    (finalize-aggs E ctx.accs 0 null (addr row))
+    (if (= E.err SQLITE_OK)
+        (block
+          (projection-item-schema out c.items c.n-items (addr sc))
+          (rs-push-owned-row out (addr row)))
+        (mvcc_result_row_drop (addr row))))
+  (mvcc_aggs_free ctx.accs)
+  (return #t))

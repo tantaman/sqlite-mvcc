@@ -1,0 +1,13 @@
+{
+  "id": "tlv",
+  "title": "Binary record container parser",
+  "difficulty": "medium",
+  "tags": ["parsing", "binary-format", "bounds", "error-handling", "overflow"],
+  "api": [
+    {"name": "tlv_parse", "ret": "i64",
+     "params": [{"name": "buf", "type": "in:u8", "len": "len"}, {"name": "len", "type": "u64"},
+                {"name": "recs", "type": "out:u32", "len": "cap"}, {"name": "cap", "type": "u64"}],
+     "doc": "Parses an LM record container. For record k, writes its type, the offset of its value\nwithin buf and the value's length to recs[3k], recs[3k+1] and recs[3k+2].\nReturns the number of records, or a negative error code (see TASK.md)."}
+  ],
+  "followup_api": []
+}

@@ -1,0 +1,5 @@
+ok: ret=0 bytes=64 first=(4,40) pins=1 unpins=1
+tx too small: ret=-1 bytes=32 pins=2 unpins=2
+short request: ret=-1 pins=2 unpins=2
+bad magic: ret=-1 pins=2 unpins=2
+pin fails: ret=-2 pins=2 unpins=2

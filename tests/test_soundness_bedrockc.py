@@ -1,0 +1,1273 @@
+#!/usr/bin/env python3
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BEDROCKC = os.environ.get("BEDROCKC_BIN", os.path.join(ROOT, "compiler/target/release/bedrockc"))
+
+passed = 0
+failed = 0
+failures = []
+
+def record(label, ok, detail=""):
+    global passed, failed
+    if ok:
+        passed += 1
+        print(f"  [PASS] {label}")
+    else:
+        failed += 1
+        msg = f"  [FAIL] {label}" + (f" ({detail})" if detail else "")
+        print(msg)
+        failures.append((label, detail))
+
+def run_cmd(cmd, env=None):
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=ROOT)
+    return p.returncode, p.stdout, p.stderr
+
+def check_error(tmp, fname, src, label, build=False, extra_args=None, expect_substrings=None):
+    p = os.path.join(tmp, fname)
+    with open(p, "w") as f:
+        f.write(src)
+    args = [BEDROCKC, "build" if build else "check", p, "--no-cache"]
+    if build:
+        args += ["-o", os.path.join(tmp, fname + ".o")]
+    if extra_args:
+        args += extra_args
+    rc, out, err = run_cmd(args)
+    combined = (out + "\n" + err).strip()
+    if rc == 0:
+        record(label, False, "UNEXPECTEDLY SUCCEEDED!")
+    else:
+        # We check primarily that it rejected the program; also print error snippet if substrings didn't match
+        if expect_substrings:
+            missing = [s for s in expect_substrings if s.lower() not in combined.lower()]
+            if missing:
+                record(label, False, f"wrong error (missing {missing}): {combined.splitlines()[0][:180]}")
+                return
+        record(label, True)
+
+def check_ok(tmp, fname, src, label, build=False, extra_args=None):
+    p = os.path.join(tmp, fname)
+    with open(p, "w") as f:
+        f.write(src)
+    out_o = os.path.join(tmp, fname + ".o")
+    args = [BEDROCKC, "build" if build else "check", p, "--no-cache"]
+    if build:
+        args += ["-o", out_o]
+    if extra_args:
+        args += extra_args
+    rc, out, err = run_cmd(args)
+    combined = (out + "\n" + err).strip()
+    record(label, rc == 0, combined[:300] if rc != 0 else "")
+    return rc == 0, out_o, combined
+
+tmp = tempfile.mkdtemp(prefix="bedrockc-soundness-")
+try:
+    print("\n=== 1. SMT & Obligation Soundness ===")
+
+    check_error(tmp, "neg_immut_let_mut_param.rkt", """#lang bedrock
+(define-fn (clobber! [x : (Mut u64)]) -> Unit (set! x 99))
+(define-fn (bad [s : (Ref (Slice u8 n))] [n : u64]) -> u8
+  #:requires (> n 1)
+  (let ([i : u64 0])
+    (clobber! i)
+    (slice-ref s i)))
+""", "1a.1 rejects passing immutable `let` integer as (Mut u64)", expect_substrings=["immutable"])
+
+    check_error(tmp, "neg_immut_param_mut.rkt", """#lang bedrock
+(define-fn (clobber! [x : (Mut u64)]) -> Unit (set! x 99))
+(define-fn (bad [i : u64]) -> u64
+  (clobber! i)
+  i)
+""", "1a.2 rejects passing immutable integer param as (Mut u64)", expect_substrings=["immutable"])
+
+    check_error(tmp, "neg_immut_let_lam_mut.rkt", """#lang bedrock
+(define-fn (run [f : (Fn () -> Unit)]) -> Unit (f))
+(define-fn (clobber! [x : (Mut u64)]) -> Unit (set! x 99))
+(define-fn (bad) -> u64
+  (let ([i : u64 0])
+    (run (lambda () (clobber! i)))
+    i))
+""", "1a.3 rejects mutably capturing immutable `let` integer in closure", expect_substrings=["immutable"])
+
+    check_ok(tmp, "pos_var_mut_param.rkt", """#lang bedrock
+(define-fn (inc! [x : (Mut u64)]) -> Unit (set! x (+ x 1)))
+(define-fn (run [f : (Fn () -> Unit)]) -> Unit (f))
+(define-fn (ok) -> u64
+  (var [i : u64 0])
+  (inc! i)
+  (run (lambda () (inc! i)))
+  i)
+""", "1a.4 accepts Mut borrow & mutable capture of `(var [i : u64 0])`")
+
+    check_error(tmp, "neg_signed_shr_lshr.rkt", """#lang bedrock
+(define-fn (bad [x : i64]) -> i64
+  #:requires (= x -2)
+  #:ensures (= result 9223372036854775807)
+  (shr x 1))
+""", "1b.1 Z3 refutes logical-shift claim on signed `(shr -2 1)`", expect_substrings=["postcondition"])
+
+    check_ok(tmp, "pos_signed_shr_ashr.rkt", """#lang bedrock
+(define-fn (ok [x : i64]) -> i64
+  #:requires (= x -2)
+  #:ensures (= result -1)
+  (shr x 1))
+""", "1b.2 Z3 proves arithmetic shift `(= (shr -2 1) -1)` on i64")
+
+    check_error(tmp, "neg_signed_slice_len.rkt", """#lang bedrock
+(define-fn (bad [s : (Ref (Slice u8 n))] [n : i64]) -> u8
+  #:requires (> n 0)
+  (slice-ref s 0))
+""", "1c.1 elaborate rejects signed slice length `(Slice u8 n)` with `n : i64`", expect_substrings=["unsigned"])
+
+    check_error(tmp, "neg_neg_lit_slice_len.rkt", """#lang bedrock
+(define-fn (bad [s : (Ref (Slice u8 -1))]) -> u64 0)
+""", "1c.2 elaborate rejects negative literal slice length `(Slice u8 -1)`", expect_substrings=["negative"])
+
+    check_error(tmp, "neg_u8_slice_len_256.rkt", """#lang bedrock
+(define-fn (bad [s : (Ref (Slice u8 n))] [n : u8]) -> u8
+  (let-view ([lo hi (split-at s 256)])
+    0))
+""", "1c.3 Z3 refutes `split-at` at 256 on narrow `(Slice u8 n)` (`n : u8`)", expect_substrings=["split-at"])
+
+    check_error(tmp, "neg_i8_sub_slice_neg.rkt", """#lang bedrock
+(define-fn (bad [s : (Ref (Slice u8 10))] [k : i8]) -> u8
+  #:requires (< k 0)
+  (let-view ([sub (sub-slice s k 1)])
+    (slice-ref sub 0)))
+""", "1c.4 Z3 refutes negative `i8` start offset in `sub-slice`", expect_substrings=["sub-slice"])
+
+    check_error(tmp, "neg_i8_split_at_neg.rkt", """#lang bedrock
+(define-fn (bad [s : (Ref (Slice u8 10))] [k : i8]) -> u8
+  #:requires (< k 0)
+  (let-view ([lo hi (split-at s k)])
+    0))
+""", "1c.5 Z3 refutes negative `i8` cut offset in `split-at`", expect_substrings=["split-at"])
+
+    check_ok(tmp, "pos_u8_index_256.rkt", """#lang bedrock
+(define-fn (ok [a : (Ref (Array u8 256))] [i : u8]) -> u8
+  (array-ref a i))
+""", "1c.6 proves narrow `u8` index into `(Array u8 256)` in bounds")
+
+    check_error(tmp, "neg_break_ensures.rkt", """#lang bedrock
+(define-fn (bad [n : u64]) -> u64
+  #:ensures (= result 42)
+  (loop ([i : u64 0])
+    (if (< i n)
+        (break 7)
+        42)))
+""", "1d.1 Z3 refutes `break` value violating function `#:ensures`", expect_substrings=["postcondition"])
+
+    check_error(tmp, "neg_perform_ensures.rkt", """#lang bedrock
+(define-effect (GetVal) -> u64 #:call)
+(define-fn (bad) -> u64
+  #:effects (GetVal)
+  #:ensures (= result 42)
+  (perform GetVal))
+""", "1d.2 Z3 refutes tail `#:call` `perform` violating `#:ensures`", expect_substrings=["postcondition"])
+
+    check_error(tmp, "neg_closure_slice_len.rkt", """#lang bedrock
+(define-fn (bad [s : (Ref (Slice u8 2))]
+                [f : (Fn ([xs : (Ref (Slice u8 10))]) -> u8)]) -> u8
+  (f s))
+""", "1e.1 Z3 refutes closure call with mismatched slice length (2 vs 10)", expect_substrings=["slice"])
+
+    check_error(tmp, "neg_if_in_slice_len.rkt", """#lang bedrock
+(define-fn (bad #:region (r) [a : (Arena r)] [c : bool]) -> (In r (Slice u8 10))
+  (if c
+      (arena-alloc-slice a 10 (trunc u8 0))
+      (arena-alloc-slice a 2 (trunc u8 0))))
+""", "1e.2 Z3 refutes `(In r (Slice u8 2))` returned where `(In r (Slice u8 10))` expected", expect_substrings=["slice"])
+
+    check_error(tmp, "neg_let_view_shadow_len.rkt", """#lang bedrock
+(define-fn (bad [s : (Ref (Slice u8 n))] [n : u64]) -> u8
+  #:requires (> n 0)
+  (let ([arr : (Array u64 2) (array-make 99 99)])
+    (let-view ([n (slice-at arr 0)])
+      (slice-ref s (deref n)))))
+""", "1e.3 let-view shadowing length variable `n` does not leak stale equality", expect_substrings=["slice-ref"])
+
+    check_error(tmp, "neg_slice_match_length.rkt", """#lang bedrock
+(require bedrock/std/bytes-sugar)
+(define-fn (bad [s : (Ref (Slice u8 n))] [n : u64] [m : u64]) -> i64
+  (slice-match-ci s m ["abc" 1] [else 0]))
+""", "slice-match-ci cannot authorize reads using an unrelated length", expect_substrings=["slice-ref"])
+
+    check_ok(tmp, "pos_slice_match.rkt", """#lang bedrock
+(require bedrock/std/bytes-sugar)
+(define-fn (ok [s : (Ref (Slice u8 n))] [n : u64]) -> i64
+  (slice-match-ci s n ["" 0] [("abc" "x") 1] [else (slice-match s n ["Y" 2] [else 3])]))
+""", "slice match alternatives use the borrowed slice length")
+
+    callback = """#lang bedrock
+(define-fn (apply-it [s : (Ref (Slice u8 k))] [k : u64]
+                     [f : (Fn ([t : (Ref (Slice u8 n))] [n : u64]) -> u64)]) -> u64
+  (f s k))
+(define-fn (readit [s : (Ref (Slice u8 len))] [len : u64]) -> u64
+  (if (> len 0) (zext u64 (slice-ref s 0)) 0))
+"""
+    check_ok(tmp, "pos_eta_slice.rkt", callback + """
+(export-c (call [s : (Ref (Slice u8 k))] [k : u64] [n : i32]) -> u64
+  (apply-it s k readit))
+""", "named callback length shadows a signed caller variable", build=True)
+
+    check_ok(tmp, "pos_callback_shadow.rkt", callback + """
+(define-fn (shadow [n : i32] [s : (Ref (Slice u8 k))] [k : u64]
+                   [f : (Fn ([t : (Ref (Slice u8 n))] [n : u64]) -> u64)]) -> u64
+  (f s k))
+(export-c (call [s : (Ref (Slice u8 k))] [k : u64]) -> u64
+  (shadow -1 s k readit))
+""", "nested Fn length shadows a same-named formal", build=True)
+
+    check_ok(tmp, "pos_callback_capture.rkt", callback + """
+(define-fn (both [s : (Ref (Slice u8 k))] [k : u64]
+                 [f : (Fn ([t : (Ref (Slice u8 k))] [n : u64]) -> u64)]) -> u64
+  (f s 0))
+(export-c (call [s : (Ref (Slice u8 n))] [n : u64]) -> u64
+  (both s n (lambda (t m) (readit t n))))
+""", "a callback binder cannot capture an outer length substituted at the call", build=True)
+
+    check_error(tmp, "neg_eta_slice.rkt", callback + """
+(define-fn (fixed [s : (Ref (Slice u8 10))] [len : u64]) -> u64
+  (zext u64 (slice-ref s 9)))
+(define-fn (call [s : (Ref (Slice u8 k))] [k : u64] [n : u64]) -> u64
+  #:requires (= n 10)
+  (apply-it s k fixed))
+""", "caller facts cannot prove a named callback's fixed slice length", expect_substrings=["slice length"])
+
+    check_error(tmp, "neg_callback_slice.rkt", callback + """
+(define-fn (call [s : (Ref (Slice u8 k))] [k : u64] [n : u64]) -> u64
+  #:requires (= n 10)
+  (apply-it s k (lambda ([t : (Ref (Slice u8 10))] [n : u64]) (zext u64 (slice-ref t 9)))))
+""", "caller facts cannot prove a shadowed lambda length", expect_substrings=["slice length"])
+
+    check_error(tmp, "neg_callback_param.rkt", callback + """
+(define-fn (call [s : (Ref (Slice u8 k))] [k : u64]) -> u64
+  (apply-it s k (lambda ([t : (Ref (Slice u8 n))] [n : u32]) (zext u64 n))))
+""", "callback length parameter must have the expected width", expect_substrings=["type mismatch"])
+
+    check_error(tmp, "neg_return_lambda.rkt", """#lang bedrock
+(define-fn (run [f : (Fn () -> bool)]) -> bool (f))
+(define-fn (bad) -> bool (run (lambda () (return #t))))
+""", "reject invalid control flow in explicit callback", expect_substrings=["closure"])
+
+    check_ok(tmp, "pos_return_view.rkt", """#lang bedrock
+(require bedrock/std/vec)
+(define-struct State [xs : (Vec u64)])
+(define-fn (found [s : (Ref State)]) -> bool
+  (with-view ([xs s -> xs])
+    (let-view ([(items n) (vec-slice xs)])
+      (when (> n 0) (return #t))))
+  #f)
+""", "allow non-CPS early return inside define-view body")
+
+    check_error(tmp, "neg_return_loaned_view.rkt", """#lang bedrock
+(require bedrock/std/vec)
+(define-fn (bad [xs : (Vec u64)]) -> (Vec u64)
+  (let-view ([(items n) (vec-slice xs)])
+    (when (> n 0) (return xs)))
+  xs)
+""", "reject returning loaned resource from inside define-view", expect_substrings=["borrowed"])
+
+    check_error(tmp, "neg_return_local_view.rkt", """#lang bedrock
+(define-struct State [x : u64])
+(define-fn (bad [s : (Ref State)]
+                [cb : (Fn ((Ref State) (Fn ((Ref u64)) -> bool)) -> bool)]) -> bool
+  (let-view ([x (cb s)])
+    (return #t)))
+""", "reject invalid control flow in local closure view continuation", expect_substrings=["closure"])
+
+    check_error(tmp, "neg_return_handler.rkt", """#lang bedrock
+(define-effect (Ask) -> bool #:call)
+(define-fn (bad) -> bool (handle (perform Ask) [(Ask) (return #f)]))
+""", "reject invalid control flow in call effect handler", expect_substrings=["closure"])
+
+    check_error(tmp, "neg_return_loop.rkt", """#lang bedrock
+(define-effect (Ask) -> bool #:call)
+(define-fn (bad) -> bool
+  (loop ([i : u64 0])
+    (handle (perform Ask) [(Ask) (recur (+ i 1))])))
+""", "reject invalid control flow in call handler targeting an enclosing loop", expect_substrings=["recur outside loop"])
+
+    check_error(tmp, "neg_return_test.rkt", """#lang bedrock
+(define-test bad (return 123))
+""", "reject invalid control flow in non-boolean, non-unit test return", expect_substrings=["in define-test"])
+
+    check_ok(tmp, "pos_return_scope.rkt", """#lang bedrock
+(define-effect (Cancel) #:abort)
+(define-effect (Ask) -> bool #:call)
+(define-fn (run [f : (Fn () -> bool)]) -> bool (f))
+(define-fn (ok) -> bool
+  (ignore (run (lambda () (loop ([i : u64 0]) (if (= i 0) (recur 1) #t)))))
+  (when (handle (perform Ask) [(Ask) #f]) (return #f))
+  (handle (perform Cancel) [(Cancel) (return #t)]))
+(define-test early (return #t))
+""", "callbacks have local loops and preserve outer and abort handler returns", build=True)
+
+    check_ok(tmp, "pos_abort_callback.rkt", """#lang bedrock
+(define-effect Missing #:abort)
+(define-fn (visit [f : (Fn ([n : u64]) -> u64)]) -> u64 (f 0))
+(define-fn (use) -> u64
+  (handle (visit (lambda (n) (perform Missing))) [(Missing) 0]))
+""", "an aborting callback still satisfies a concrete result type", build=True)
+
+    check_error(tmp, "neg_extarg_copy.rkt", """#lang bedrock
+(require sqlite/ext-abi)
+(define-fn (copy [s : (Ref (Slice ExtArg n))] [n : u64]) -> ExtArg
+  #:requires (> n 0)
+  (slice-ref s 0))
+""", "extension inputs cannot escape their borrowed slice", expect_substrings=["cannot copy resource"])
+
+    check_error(tmp, "neg_extarg_resize.rkt", """#lang bedrock
+(require sqlite/ext-abi)
+(define-fn (bad [a : (Mut ExtArg)]) -> Unit
+  (set-field! a len 100))
+""", "extension inputs cannot be resized by their callers", expect_substrings=["foreign #:drop"])
+
+    check_error(tmp, "neg_generic_sizeof_req.rkt", """#lang bedrock
+(define-fn (only-small #:forall (T) [x : (Ref T)]) -> u64
+  #:requires (< (sizeof T) 8)
+  0)
+(define-fn (bad [x : (Ref u64)]) -> u64
+  (only-small x))
+""", "1f.1 Z3 refutes generic callee `#:requires (< (sizeof T) 8)` when T = u64", expect_substrings=["precondition"])
+
+    check_ok(tmp, "pos_generic_sizeof_req.rkt", """#lang bedrock
+(define-fn (only-word #:forall (T) [x : (Ref T)]) -> u64
+  #:requires (= (sizeof T) 8)
+  #:ensures (= result 8)
+  8)
+(define-fn (ok [x : (Ref u64)]) -> u64
+  #:ensures (= result 8)
+  (only-word x))
+""", "1f.2 Z3 proves generic callee `#:requires`/`#:ensures` with `(sizeof T)` when T = u64")
+
+    print("\n=== 2. Deferred sizeof & --unknown=trap ===")
+
+    wasm_args = ["--target", "wasm32-unknown-unknown"]
+
+    check_error(tmp, "neg_sizeof_export_wasm.rkt", """#lang bedrock
+(export-c (bad_ptr_sz) -> u64
+  (assert (= (sizeof (Ptr u8)) 8))
+  0)
+""", "2.1 deferred sizeof in export-c refuted on wasm32 (ptr-size = 4)", build=True, extra_args=wasm_args, expect_substrings=["assert"])
+
+    ptr_size = """#lang bedrock
+(define-fn (read_5 [p : (Ref (Slice u8 n))] [n : u64]) -> u8
+  #:requires (= n (sizeof (Ptr u8)))
+  (slice-ref p 5))
+"""
+    check_error(tmp, "neg_sizeof_check_wasm.rkt", ptr_size,
+                "2.1a check validates deferred slice loads on wasm32",
+                extra_args=["--target", "wasm32"], expect_substrings=["slice-ref"])
+    check_ok(tmp, "pos_sizeof_check_wasm.rkt", ptr_size,
+             "2.1b check validates deferred slice loads on wasm64", extra_args=["--target", "wasm64"])
+
+    check_error(tmp, "neg_sizeof_actor_wasm.rkt", """#lang bedrock
+(define-actor BadActor
+  [x : u64]
+  (on (Check) -> u64
+    (assert (= (sizeof (Ptr u8)) 8))
+    x))
+(export-c (trigger) -> u64
+  (let ([a (actor-spawn BadActor 0)])
+    (actor-send! a Check)
+    0))
+""", "2.2 deferred sizeof in actor handler refuted on wasm32 (ptr-size = 4)", build=True, extra_args=wasm_args, expect_substrings=["assert"])
+
+    check_error(tmp, "neg_sizeof_unref_fn_wasm.rkt", """#lang bedrock
+(define-fn (unreferenced_helper) -> u64
+  (assert (= (sizeof (Ptr u8)) 8))
+  0)
+(export-c (ok_root) -> u64 1)
+""", "2.3 deferred sizeof in unreferenced library define-fn refuted on wasm32", build=True, extra_args=wasm_args, expect_substrings=["assert"])
+
+    check_ok(tmp, "pos_sizeof_export_64.rkt", """#lang bedrock
+(export-c (ok_ptr_sz) -> u64
+  (assert (= (sizeof (Ptr u8)) 8))
+  8)
+""", "2.4 deferred sizeof in export-c verified on 64-bit native", build=True)
+
+    # --unknown=trap test with native execution!
+    unk_src = """#lang bedrock
+(define-fn (require_prod [x : u64] [y : u64]) -> u64
+  #:requires (= (* x (+ y 1)) 97)
+  x)
+
+(export-c (trap_bounds [a : u64] [b : u64]) -> u64
+  (let ([arr : (Array u64 4) (array-make 10 20 30 40)])
+    (array-ref arr (rem (* a (+ b 3)) 7))))
+
+(export-c (trap_subslice [a : u64] [b : u64]) -> u64
+  (let ([arr : (Array u64 4) (array-make 10 20 30 40)])
+    (let-view ([s (array-slice arr)])
+      (let-view ([sub (sub-slice s (rem (* a (+ b 3)) 7) 1)])
+        (slice-ref sub 0)))))
+
+(export-c (trap_contract [x : u64] [y : u64]) -> u64
+  (require_prod x y))
+"""
+    unk_p = os.path.join(tmp, "unk_trap_mod.rkt")
+    unk_o = os.path.join(tmp, "unk_trap_mod.o")
+    unk_ll = os.path.join(tmp, "unk_trap_mod.ll")
+    with open(unk_p, "w") as f:
+        f.write(unk_src)
+    proof_cache_tmp = os.path.join(tmp, "proof-cache")
+    env_pc = dict(os.environ)
+    env_pc["BEDROCK_PROOF_CACHE_DIR"] = proof_cache_tmp
+    rc, out, err = run_cmd([BEDROCKC, "build", unk_p, "-o", unk_o, "--emit-ll", unk_ll, "--unknown=trap", "--rlimit", "1"], env=env_pc)
+    ll_txt = open(unk_ll).read() if os.path.exists(unk_ll) else ""
+    no_ub = not re.search(r"getelementptr inbounds|\bnoalias\b|\breadonly\b", ll_txt)
+    record("2.5 --unknown=trap builds with trapped obligations and disables ub-attrs",
+           rc == 0 and os.path.exists(unk_o) and no_ub,
+           f"rc={rc} no_ub={no_ub} err={(out+err)[:200]}")
+
+    prc, prof, perr = run_cmd(
+        [BEDROCKC, "profile", unk_p, "--unknown=trap", "--rlimit", "1"], env=env_pc)
+    record("2.5 profile reports the actual solver budget and nonzero traps",
+           prc == 0 and "rlimit: 1)" in prof and re.search(r"trapped: [1-9]", prof)
+           and "Proof cache hit rate:" in prof, (prof + perr)[-300:])
+
+    if rc == 0 and os.path.exists(unk_o):
+        unk_drv_c = os.path.join(tmp, "unk_driver.c")
+        unk_drv = os.path.join(tmp, "unk_driver")
+        with open(unk_drv_c, "w") as f:
+            f.write("""
+#include <stdint.h>
+#include <string.h>
+#include <stdio.h>
+extern uint64_t trap_bounds(uint64_t a, uint64_t b);
+extern uint64_t trap_subslice(uint64_t a, uint64_t b);
+extern uint64_t trap_contract(uint64_t x, uint64_t y);
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    if (strcmp(argv[1], "ok") == 0) {
+        return trap_bounds(1, 0) == 40 ? 0 : 10;
+    }
+    if (strcmp(argv[1], "oob_arr") == 0) { (void)trap_bounds(2, 0); return 0; }
+    if (strcmp(argv[1], "oob_sub") == 0) { (void)trap_subslice(2, 0); return 0; }
+    if (strcmp(argv[1], "contract") == 0) { (void)trap_contract(97, 0); return 0; }
+    return 3;
+}
+""")
+        crc, cout, cerr = run_cmd(["clang", "-O2", unk_drv_c, unk_o, "-o", unk_drv])
+        if crc == 0:
+            r_ok, _, _ = run_cmd([unk_drv, "ok"])
+            record("2.6 --unknown=trap bounds check allows valid in-bounds index", r_ok == 0, f"rc={r_ok}")
+            r_arr, _, _ = run_cmd([unk_drv, "oob_arr"])
+            record("2.7 --unknown=trap traps at runtime on OOB array-ref", r_arr != 0, f"rc={r_arr}")
+            r_sub, _, _ = run_cmd([unk_drv, "oob_sub"])
+            record("2.8 --unknown=trap traps at runtime on OOB sub-slice", r_sub != 0, f"rc={r_sub}")
+            r_con, _, _ = run_cmd([unk_drv, "contract"])
+            record("2.9 --unknown=trap fails closed on uncheckable precondition", r_con != 0, f"rc={r_con}")
+        else:
+            record("2.6-2.9 --unknown=trap native driver compile", False, cerr[:200])
+
+    # Cache-poisoning check: same file + same proof cache under --unknown=error MUST FAIL
+    rc2, out2, err2 = run_cmd([BEDROCKC, "build", unk_p, "-o", os.path.join(tmp, "unk_strict.o"), "--unknown=error", "--rlimit", "1"], env=env_pc)
+    record("2.10 strict --unknown=error rejects module after --unknown=trap build (no cache poison)",
+           rc2 != 0, "UNEXPECTEDLY ACCEPTED!" if rc2 == 0 else "")
+
+    print("\n=== 3. Ownership, Generics, Encapsulation & Effects ===")
+
+    check_error(tmp, "neg_generic_dup.rkt", """#lang bedrock
+(define-struct Pair #:forall (A B) #:layout c [a : A] [b : B])
+(define-fn (dup #:forall (T) [x : T]) -> (Pair T T)
+  (Pair x x))
+""", "3a.1 ownership rejects duplicating generic `T`", expect_substrings=["use after move"])
+
+    check_error(tmp, "neg_generic_copy_ref.rkt", """#lang bedrock
+(define-fn (copy-ref #:forall (T) [x : (Ref T)]) -> T x)
+""", "3a.2 ownership rejects copying generic `T` out of `(Ref T)`", expect_substrings=["cannot move resource"])
+
+    check_error(tmp, "neg_option_fn.rkt", """#lang bedrock
+(require bedrock/std/option)
+(define-fn (bad [f : (Fn () -> u64)]) -> (Option (Fn () -> u64))
+  (Some f))
+""", "3b.1 elaborate rejects `(Option (Fn () -> u64))`", expect_substrings=["second-class"])
+
+    check_error(tmp, "neg_box_simd_mask.rkt", """#lang bedrock
+(define-fn (bad [m : (Simd bool 4)]) -> (Box (Simd bool 4))
+  (box-new m))
+""", "3b.2 elaborate rejects `(Box (Simd bool 4))`", expect_substrings=["SIMD mask"])
+
+    check_error(tmp, "neg_atomic_ptr_in_escape.rkt", """#lang bedrock
+(require bedrock/unsafe)
+(define-fn (bad) -> u64
+  (let ([ap (with-arena (a)
+              (unsafe (atomic-ptr-new (null-ptr (In a u64)))))])
+    0))
+""", "3c.1 ownership rejects `(AtomicPtr (In a u64))` escaping `with-arena`", expect_substrings=["arena region `a` escapes"])
+
+    check_error(tmp, "neg_let_lam_uaf.rkt", """#lang bedrock
+(define-fn (drop-b [b : (Box u64)]) -> Unit (void))
+(define-fn (bad) -> u64
+  (let ([b (box-new (zext u64 42))])
+    (let ([f (lambda () (let-view ([v (box-deref b)]) (deref v)))])
+      (drop-b b)
+      (f))))
+""", "3d.1 ownership rejects calling `let`-bound closure after moving captured Box", expect_substrings=["use after move"])
+
+    check_error(tmp, "neg_let_lam_uaf_shadow.rkt", """#lang bedrock
+(define-fn (drop-b [b : (Box u64)]) -> Unit (void))
+(define-fn (bad) -> u64
+  (let ([b (box-new (zext u64 42))])
+    (let ([f (lambda () (let-view ([v (box-deref b)]) (deref v)))])
+      (drop-b b)
+      (let ([b : u64 0])
+        (f)))))
+""", "3d.2 ownership rejects `let`-bound closure UAF even when outer var is shadowed", expect_substrings=["use after move"])
+
+    check_error(tmp, "neg_let_lam_overlap_mut.rkt", """#lang bedrock
+(define-fn (call2 [f : (Fn () -> Unit)] [g : (Fn () -> Unit)]) -> Unit (f) (g))
+(define-fn (bad) -> u64
+  (var [x : u64 0])
+  (let ([f (lambda () (set! x (+ x 1)))])
+    (call2 f f)
+    x))
+""", "3d.3 ownership rejects passing same mutably-capturing `let` closure twice", expect_substrings=["shared-borrowed"])
+
+    check_error(tmp, "neg_arg_order_uaf.rkt", """#lang bedrock
+(define-fn (consume [b : (Box u64)]) -> u64 (box-unbox b))
+(define-fn (read2 [b : (Ref (Box u64))] [k : u64]) -> u64
+  (let-view ([v (box-deref b)]) (+ (deref v) k)))
+(define-fn (bad) -> u64
+  (let ([b (box-new (zext u64 10))])
+    (read2 b (consume b))))
+""", "3e.1 ownership rejects `(read2 b (consume b))` argument evaluation-order UAF", expect_substrings=["shared-borrowed"])
+
+    check_error(tmp, "neg_view_idx_uaf.rkt", """#lang bedrock
+(define-fn (consume-arr [a : (Box (Array u64 4))]) -> u64
+  (let-view ([v (box-deref a)]) (array-ref v 0)))
+(define-fn (drop-box [a : (Box (Array u64 4))]) -> u64 0)
+(define-fn (bad) -> u64
+  (let ([arr : (Array (Box u64) 2) (array-make (box-new (zext u64 1)) (box-new (zext u64 2)))])
+    (let ([dummy (box-new (zext u64 0))])
+      (let-view ([e (slice-at arr (begin (let ([_ : (Array (Box u64) 2) arr]) 0)))])
+        0))))
+""", "3e.2 ownership rejects moving target array inside `slice-at` index expression", expect_substrings=["shared-borrowed"])
+
+    check_error(tmp, "neg_simd_store_ref_capture.rkt", """#lang bedrock
+(define-fn (run [f : (Fn () -> Unit)]) -> Unit (f))
+(define-fn (bad [s : (Ref (Slice u8 16))]) -> Unit
+  (let ([v (simd-splat (Simd u8 16) (trunc u8 7))])
+    (run (lambda () (simd-store! s 0 v)))))
+""", "3e.3 ownership rejects closure capturing Ref slice with `simd-store!`", expect_substrings=["shared Ref"])
+
+    check_error(tmp, "neg_defer_early_return_uaf.rkt", """#lang bedrock
+(define-fn (drop-b [b : (Box u64)]) -> Unit (void))
+(define-fn (use-b [b : (Ref (Box u64))]) -> u64
+  (let-view ([v (box-deref b)]) (deref v)))
+(define-fn (bad [c : bool]) -> u64
+  (let ([b (box-new (zext u64 5))])
+    (defer (ignore (use-b b))
+      (begin
+        (when c
+          (drop-b b)
+          (return 0))
+        1))))
+""", "3f.1 ownership rejects `defer` cleanup reading resource moved before early `return`", expect_substrings=["use after move"])
+
+    check_error(tmp, "neg_defer_cleanup_move_abort_uaf.rkt", """#lang bedrock
+(define-effect (Boom) -> Never #:abort)
+(define-fn (drop-b [b : (Box u64)]) -> Unit (void))
+(define-fn (use-b [b : (Ref (Box u64))]) -> u64
+  (let-view ([v (box-deref b)]) (deref v)))
+(define-fn (bad) -> u64
+  (let ([b (box-new (zext u64 5))])
+    (handle
+      (defer (drop-b b)
+        (perform Boom))
+      [(Boom) (use-b b)])))
+""", "3f.2 ownership rejects `handle` abort clause reading resource moved by inner `defer` cleanup", expect_substrings=["use after move"])
+
+    check_error(tmp, "neg_foreign_drop_mutate.rkt", """#lang bedrock
+(require bedrock/std/vec)
+(define-fn (bad) -> u64
+  (let ([v (vec-new #:types (u64))])
+    (set-field! v len 999)
+    (vec-len v)))
+""", "3g.1 elaborate rejects `set-field!` on foreign `#:drop` struct `Vec`", expect_substrings=["foreign #:drop struct"])
+
+    check_error(tmp, "neg_boxed_forge.rkt", """#lang bedrock
+(require bedrock/std/vec)
+(define-fn (bad [s : (Ref (Vec u8))]) -> (BoxedSlice u8)
+  (BoxedSlice (field s ptr) 99))
+""", "reject construction of a boxed slice from borrowed storage", expect_substrings=["foreign #:drop struct"])
+
+    check_error(tmp, "neg_boxed_resize.rkt", """#lang bedrock
+(require bedrock/std/vec)
+(define-fn (bad [s : (Mut (BoxedSlice u8))]) -> Unit
+  (set-field! s len 99))
+""", "reject length changes to a boxed slice", expect_substrings=["foreign #:drop struct"])
+
+    check_error(tmp, "neg_boxed_moved_vec.rkt", """#lang bedrock
+(require bedrock/std/vec)
+(define-fn (bad) -> u64
+  (let* ([v (vec-new #:types (u8))] [s (vec-into-boxed-slice v)])
+    (vec-len v)))
+""", "reject a borrow after conversion moves the vector", expect_substrings=["use after move"])
+
+    check_error(tmp, "neg_boxed_moved_slice.rkt", """#lang bedrock
+(require bedrock/std/vec)
+(define-fn (discard [s : (BoxedSlice u8)]) -> Unit (void))
+(define-fn (bad [s : (BoxedSlice u8)]) -> u64
+  (discard s)
+  (boxed-slice-len s))
+""", "reject a borrow after transferring a boxed slice", expect_substrings=["use after move"])
+
+    boxed = os.path.join(ROOT, "tests", "fixtures", "boxed-slice")
+    with open(os.path.join(boxed, "drop.rkt")) as src:
+        ok, obj, _ = check_ok(tmp, "boxed-slice.rkt", src.read(), "nested boxed slices compile", build=True)
+    if ok:
+        exe = os.path.join(tmp, "boxed-slice")
+        rc, _, err = run_cmd(["clang", "-O2", os.path.join(boxed, "drop.c"), obj, "-o", exe])
+        record("boxed slice drop driver links", rc == 0, err[:200])
+        if rc == 0:
+            rc, _, err = run_cmd([exe])
+            record("boxed slices drop each initialized element once", rc == 0, err[:200])
+
+    check_error(tmp, "neg_optional_forge.rkt", """#lang bedrock
+(require bedrock/std/optional-box)
+(define-fn (bad [s : (Ref (OptionalBox u8))]) -> (OptionalBox u8)
+  (OptionalBox (field s ptr)))
+""", "reject an optional box forged from a borrowed address", expect_substrings=["foreign #:drop struct"])
+
+    check_error(tmp, "neg_optional_mutate.rkt", """#lang bedrock
+(require bedrock/std/optional-box)
+(define-fn (bad [a : (Mut (OptionalBox u8))] [b : (Ref (OptionalBox u8))]) -> Unit
+  (set-field! a ptr (field b ptr)))
+""", "reject replacing the address of an optional box", expect_substrings=["foreign #:drop struct"])
+
+    check_error(tmp, "neg_optional_moved.rkt", """#lang bedrock
+(require bedrock/std/optional-box)
+(define-fn (discard [s : (OptionalBox u8)]) -> Unit (void))
+(define-fn (bad [s : (OptionalBox u8)]) -> bool
+  (discard s)
+  (box-empty? s))
+""", "reject using a transferred optional box", expect_substrings=["use after move"])
+
+    optional = os.path.join(ROOT, "tests", "fixtures", "optional-box")
+    with open(os.path.join(optional, "drop.rkt")) as src:
+        ok, obj, _ = check_ok(tmp, "optional-box.rkt", src.read(), "recursive optional boxes compile", build=True)
+    if ok:
+        exe = os.path.join(tmp, "optional-box")
+        rc, _, err = run_cmd(["clang", "-O2", os.path.join(optional, "drop.c"), obj, "-o", exe])
+        record("optional box drop driver links", rc == 0, err[:200])
+        if rc == 0:
+            rc, _, err = run_cmd([exe])
+            record("recursive chains drop every child once", rc == 0, err[:200])
+
+    check_error(tmp, "neg_cstring_forge.rkt", """#lang bedrock
+(require bedrock/std/cstring)
+(define-fn (bad [s : (Ref CString)]) -> CString
+  (CString (field s ptr)))
+""", "reject a forged C string owner", expect_substrings=["foreign #:drop struct"])
+
+    check_error(tmp, "neg_cstring_mutate.rkt", """#lang bedrock
+(require bedrock/std/cstring)
+(define-fn (bad [s : (Mut CString)]) -> Unit
+  (let-view ([(xs n) (cstring-view s)])
+    (when (> n 0) (slice-set! xs 0 1))))
+""", "reject mutable access through a C string view", expect_substrings=["shared Ref"])
+
+    check_error(tmp, "neg_cstring_moved.rkt", """#lang bedrock
+(require bedrock/std/cstring)
+(define-fn (discard [s : CString]) -> Unit (void))
+(define-fn (bad [s : CString]) -> u64
+  (discard s)
+  (cstring-len s))
+""", "reject a borrow after transferring a C string", expect_substrings=["use after move"])
+
+    cstring = os.path.join(ROOT, "tests", "fixtures", "cstring")
+    with open(os.path.join(cstring, "drop.rkt")) as src:
+        ok, obj, _ = check_ok(tmp, "cstring.rkt", src.read(), "C string owners compile", build=True)
+    if ok:
+        exe = os.path.join(tmp, "cstring")
+        rc, _, err = run_cmd(["clang", "-O2", os.path.join(cstring, "drop.c"), obj, "-o", exe])
+        record("C string drop driver links", rc == 0, err[:200])
+        if rc == 0:
+            rc, _, err = run_cmd([exe])
+            record("nullable C strings clone, replace and drop", rc == 0, err[:200])
+
+    check_error(tmp, "neg_foreign_drop_construct.rkt", """#lang bedrock
+(require bedrock/std/sync)
+(define-fn (bad) -> Unit
+  (let ([tok (MutexLockToken 0)])
+    (void)))
+""", "3g.2 elaborate rejects constructing foreign `#:drop` struct `MutexLockToken`", expect_substrings=["foreign #:drop struct"])
+
+    check_error(tmp, "neg_raw_atomic_ptr_safe.rkt", """#lang bedrock
+(define-fn (bad [ap : (Ref (AtomicPtr u64))]) -> (Ptr u64)
+  (atomic-ptr-load ap))
+""", "3g.3 elaborate rejects `atomic-ptr-load` on raw `(AtomicPtr u64)` outside `unsafe`", expect_substrings=["unsafe"])
+
+    check_error(tmp, "neg_raw_epoch_retire_safe.rkt", """#lang bedrock
+(define-fn (bad [p : (Ptr u64)]) -> Unit
+  (epoch-retire p))
+""", "3g.4 elaborate rejects `epoch-retire` on raw `(Ptr u64)` outside `unsafe`", expect_substrings=["unsafe"])
+
+    with open(os.path.join(tmp, "priv_lib.rkt"), "w") as f:
+        f.write("#lang bedrock\n(provide pub-fn)\n(define-fn (secret-fn) -> u64 7)\n(define-fn (pub-fn) -> u64 (secret-fn))\n")
+    check_error(tmp, "neg_unprovided_import.rkt", """#lang bedrock
+(require "priv_lib.rkt")
+(define-fn (bad) -> u64 (secret-fn))
+""", "3g.5 elaborate rejects calling non-provided function from required module", expect_substrings=["unknown function `secret-fn`"])
+
+    check_error(tmp, "neg_epoch_begin_cb.rkt", """#lang bedrock
+(define-fn (run [f : (Fn () -> u64)]) -> u64 (f))
+(define-fn (bad [cb : (Fn () -> u64)]) -> u64
+  (with-epoch
+    (run (begin (void) cb))))
+""", "3h.1 ownership rejects `(with-epoch (run (begin (void) cb)))` closure smuggling", expect_substrings=["second-class"])
+
+    check_error(tmp, "neg_epoch_if_cb.rkt", """#lang bedrock
+(define-fn (run [f : (Fn () -> u64)]) -> u64 (f))
+(define-fn (bad [c : bool] [cb : (Fn () -> u64)]) -> u64
+  (with-epoch
+    (run (if c cb cb))))
+""", "3h.2 ownership rejects `(with-epoch (run (if c cb cb)))` closure smuggling", expect_substrings=["second-class"])
+
+    check_error(tmp, "neg_epoch_let_alias_cb.rkt", """#lang bedrock
+(define-fn (bad [cb : (Fn () -> u64)]) -> u64
+  (with-epoch
+    (let ([g cb])
+      (g))))
+""", "3h.3 effects rejects `(with-epoch (let ([g cb]) (g)))` aliased outer closure", expect_substrings=["with-epoch"])
+
+    # Resources borrowed as call arguments or view roots have no named
+    # binding. Count actual drops on success, argument abort, callee abort
+    # and early return, including a mix of moved and borrowed arguments.
+    drop_ok, drop_o, _ = check_ok(tmp, "borrowed_temporaries.rkt", """#lang bedrock
+(require bedrock/unsafe)
+(define-effect Abort #:abort)
+(define-struct Token #:layout c #:drop release [counter : (Ptr i64)])
+(define-fn (release [t : (Mut Token)]) -> Unit
+  (unsafe (let ([p (field t counter)]) (ptr-write! p (+ (ptr-read p) 1)))))
+(define-struct Pair #:layout c [t : Token] [v : i64])
+(define-fn (read [t : (Ref Token)] [x : i64]) -> i64
+  #:effects (Abort)
+  (if (> x 0) (perform Abort) x))
+(export-c (temporary [p : (Ptr i64)] [x : i64]) -> i64
+  (handle (read (Token p) (if (< x 0) (perform Abort) x))
+          [(Abort) -1]))
+(export-c (field_temp [p : (Ptr i64)] [x : i64]) -> i64
+  (field (Pair (Token p) x) v))
+(export-c (view_temp [p : (Ptr i64)] [x : i64]) -> i64
+  (handle
+    (let-view ([v (field (Pair (Token p) x) v)])
+      (if (> (deref v) 0) (perform Abort) (deref v)))
+    [(Abort) -1]))
+(define-fn (borrow-box [b : (Ref (Box Token))]) -> Unit (void))
+(export-c (boxed_temp [p : (Ptr i64)]) -> Unit
+  (borrow-box (box-new (Token p))))
+(define-struct Log #:layout c [tok : (Shared Token)])
+(export-c (field_borrow [p : (Ptr i64)]) -> i64
+  (let ([log (Log (share (Token p)))])
+    (let-view ([t (shared-deref (field log tok))])
+      (unsafe (ptr-read (field t counter))))))
+(export-c (nested_temp [p : (Ptr i64)]) -> i64
+  (let-view ([h (field (Log (share (Token p))) tok)])
+    (let-view ([t (shared-deref h)])
+      (unsafe (ptr-read (field t counter))))))
+(define-fn (both [a : (Ref Token)] [b : Token] [c : (Ref Token)] [x : i64]) -> i64
+  #:effects (Abort)
+  (if (> x 0) (perform Abort) x))
+(export-c (mixed_args [p : (Ptr i64)] [x : i64]) -> i64
+  (handle
+    (both (Token p) (Token p) (Token p) (if (< x 0) (perform Abort) x))
+    [(Abort) -1]))
+(export-c (view_return [p : (Ptr i64)]) -> i64
+  (let-view ([v (field (Pair (Token p) 17) v)])
+    (return (deref v))))
+""", "3i.1 borrowed temporary examples compile", build=True)
+    if drop_ok:
+        driver = os.path.join(tmp, "check_drops.c")
+        binary = os.path.join(tmp, "check_drops")
+        with open(driver, "w") as f:
+            f.write("""#include <stdint.h>
+extern int64_t temporary(int64_t *, int64_t);
+extern int64_t field_temp(int64_t *, int64_t);
+extern int64_t view_temp(int64_t *, int64_t);
+extern int64_t mixed_args(int64_t *, int64_t);
+extern void boxed_temp(int64_t *);
+extern int64_t field_borrow(int64_t *);
+extern int64_t nested_temp(int64_t *);
+extern int64_t view_return(int64_t *);
+
+int main(void) {
+    for (int i = -1; i <= 1; ++i) {
+        int64_t n = 0;
+        if (temporary(&n, i) != (i ? -1 : 0) || n != 1) return 1;
+        if (field_temp(&n, i) != i || n != 2) return 2;
+        if (view_temp(&n, i) != (i ? -1 : 0) || n != 3) return 3;
+        if (mixed_args(&n, i) != (i ? -1 : 0) || n != 6) return 4;
+    }
+    int64_t n = 0;
+    boxed_temp(&n);
+    if (n != 1) return 5;
+    if (field_borrow(&n) != 1 || n != 2) return 6;
+    if (nested_temp(&n) != 2 || n != 3) return 7;
+    if (view_return(&n) != 17 || n != 4) return 8;
+    return 0;
+}
+""")
+        rc, _, err = run_cmd(["clang", "-O2", driver, drop_o, "-o", binary])
+        record("3i.2 borrowed temporary driver links", rc == 0, err[:200])
+        if rc == 0:
+            rc, _, err = run_cmd([binary])
+            record("3i.3 borrowed temporaries drop once at scope exit", rc == 0, f"rc={rc} {err[:200]}")
+
+    check_ok(tmp, "parameter_names.rkt", """#lang bedrock
+(export-c (take_entry [entry : i32]) -> i32 entry)
+(define-struct Pair #:layout c [a : i32] [b : i32])
+(define-fn (pair [__sret : i32] [entry : i32]) -> Pair (Pair __sret entry))
+(export-c (pair_field [n : i32]) -> i32 (field (pair n 1) a))
+""", "3j.1 parameters cannot collide with LLVM block labels or hidden arguments", build=True)
+
+    print("\n=== 4. Partial Ops, define-const & Backed LLVM UB Attributes ===")
+
+    check_error(tmp, "neg_const_add_ovf.rkt", "#lang bedrock\n(define-const X : u8 (+! (trunc u8 255) (trunc u8 1)))\n",
+                "4a.1 define-const rejects u8 `+!` overflow", expect_substrings=["overflowed"])
+    check_error(tmp, "neg_const_sub_ovf.rkt", "#lang bedrock\n(define-const X : u8 (-! (trunc u8 0) (trunc u8 1)))\n",
+                "4a.2 define-const rejects u8 `-!` underflow", expect_substrings=["overflowed"])
+    check_error(tmp, "neg_const_div_min.rkt", "#lang bedrock\n(define-const X : i8 (/ (trunc i8 -128) (trunc i8 -1)))\n",
+                "4a.3 define-const rejects i8 `MIN / -1`", expect_substrings=["MIN / -1"])
+    check_error(tmp, "neg_arena_slice_resource.rkt", """#lang bedrock
+(define-fn (bad) -> u64
+  (with-arena (a)
+    (let ([s (arena-alloc-slice a 4 (box-new (zext u64 1)))])
+      0)))
+""", "4a.4 ownership rejects `arena-alloc-slice` with non-copyable resource element", expect_substrings=["non-copyable resource"])
+
+    check_error(tmp, "neg_try_alloc.rkt", """#lang bedrock
+(require bedrock/unsafe)
+(export-c (f [n : u64]) -> (Ptr u8) (ptr-try-alloc u8 n))
+""", "4a.5 raw fallible allocation requires unsafe", expect_substrings=["unsafe"])
+
+    fallible_vec_src = """(export-c (test_try_vec [n : u64]) -> u64
+  (match (vec-try-zeroed-i64 n)
+    [(VecNone) 1]
+    [(VecSome v)
+     (let-view ([(s len) (vec-slice v)])
+       (if (or (!= len n) (and (> len 0) (!= (slice-ref s (- len 1)) 0)))
+           2
+           0))]))
+(export-c (test_try_cap [n : u64]) -> u64
+  (match (vec-try-with-cap #:types (u8) n)
+    [(VecNone) 1]
+    [(VecSome v) (if (and (= (vec-len v) 0) (= (vec-cap v) n)) 0 2)]))
+"""
+
+    # 4b. Native runtime traps
+    rt_ok, rt_o, _ = check_ok(tmp, "rt_traps.rkt", """#lang bedrock
+(require bedrock/std/vec)
+""" + fallible_vec_src + """(export-c (vec_capacity [n : u64]) -> u64
+  (let ([v (vec-with-cap #:types (u64) n)])
+    (vec-cap v)))
+(export-c (vec_grow [n : u64]) -> u64
+  (let ([v (vec-with-cap #:types (u64) 1)])
+    (vec-push! v 7)
+    (vec-ensure-cap! v n)
+    (vec-cap v)))
+(export-c (vec_reserve [n : u64]) -> u64
+  (let ([v (vec-with-cap #:types (u8) 1)])
+    (vec-push! v 7)
+    (vec-reserve! v n)
+    (vec-cap v)))
+(export-c (cast_i64 [x : f64]) -> i64 (f64->i64 x))
+(export-c (cast_u64 [x : f64]) -> u64 (f64->u64 x))
+(export-c (arena_init_sum [n : u64] [v : u64]) -> u64
+  (with-arena (a)
+    (let ([s (arena-alloc-slice a n v)])
+      (let-view ([sl (in-deref s)])
+        (if (> n 0)
+            (+ (slice-ref sl 0) (slice-ref sl (- n 1)))
+            0)))))
+""", "4b.0 rt_traps.rkt builds natively", build=True)
+
+    if rt_ok:
+        drv_c = os.path.join(tmp, "rt_driver.c")
+        drv_bin = os.path.join(tmp, "rt_driver")
+        with open(drv_c, "w") as f:
+            f.write("""#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+extern int64_t cast_i64(double x);
+extern uint64_t cast_u64(double x);
+extern uint64_t arena_init_sum(uint64_t n, uint64_t v);
+extern uint64_t test_try_vec(uint64_t n);
+extern uint64_t test_try_cap(uint64_t n);
+extern uint64_t vec_capacity(uint64_t n);
+extern uint64_t vec_grow(uint64_t n);
+extern uint64_t vec_reserve(uint64_t n);
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    if (strcmp(argv[1], "ok") == 0) {
+        if (cast_i64(-9223372036854775808.0) != INT64_MIN) return 10;
+        if (cast_u64(-0.5) != 0) return 11;
+        if (cast_u64(42.9) != 42) return 12;
+        if (arena_init_sum(5, 42) != 84) return 13;
+        if (test_try_vec(0) || test_try_vec(17) || test_try_cap(0) || test_try_cap(5)) return 15;
+        if (test_try_vec(INT64_MAX / 8 + 1) != 1 || test_try_vec(UINT64_MAX) != 1) return 16;
+        if (test_try_cap(UINT64_MAX) != 1) return 17;
+        if (vec_capacity(0) || vec_capacity(3) != 3 || vec_grow(5) != 5 || vec_reserve(5) != 6) return 14;
+        return 0;
+    }
+    if (strcmp(argv[1], "i64_nan") == 0) { (void)cast_i64(NAN); return 0; }
+    if (strcmp(argv[1], "i64_hi") == 0) { (void)cast_i64(9223372036854775808.0); return 0; }
+    if (strcmp(argv[1], "u64_neg") == 0) { (void)cast_u64(-1.0); return 0; }
+    if (strcmp(argv[1], "u64_hi") == 0) { (void)cast_u64(18446744073709551616.0); return 0; }
+    if (strcmp(argv[1], "alloc_ovf") == 0) { (void)vec_capacity(UINT64_MAX/8 + 1); return 0; }
+    if (strcmp(argv[1], "reserve_ovf") == 0) { (void)vec_reserve(UINT64_MAX); return 0; }
+    if (strcmp(argv[1], "realloc_ovf") == 0) { (void)vec_grow(UINT64_MAX/8 + 1); return 0; }
+    if (strcmp(argv[1], "arena_ovf") == 0) { (void)arena_init_sum(0x2000000000000000ULL, 0); return 0; }
+    return 3;
+}
+""")
+        crc, _, cerr = run_cmd(["clang", "-O2", drv_c, rt_o, "-o", drv_bin])
+        record("4b.1 native trap driver compiles", crc == 0, cerr[:200])
+        if crc == 0:
+            r_ok, _, _ = run_cmd([drv_bin, "ok"])
+            record("4b.2 native valid f64->i64/u64 + arena-alloc-slice init pass", r_ok == 0, f"rc={r_ok}")
+            for mode in ["i64_nan", "i64_hi", "u64_neg", "u64_hi", "arena_ovf", "alloc_ovf", "realloc_ovf", "reserve_ovf"]:
+                rm, _, _ = run_cmd([drv_bin, mode])
+                record(f"4b.3 native {mode} traps cleanly (non-zero status)", rm != 0, f"rc={rm}")
+
+    wasm_vec_ll = os.path.join(tmp, "wasm_vec.ll")
+    wasm_vec_h = os.path.join(tmp, "wasm_vec.h")
+    wasm_vec_ok, _, _ = check_ok(tmp, "wasm_vec.rkt", """#lang bedrock
+(require bedrock/std/vec)
+""" + fallible_vec_src + """(export-c (byte_count [v : (Ref (Vec u8))]) -> u64 (vec-len v))
+(export-c (byte_capacity [n : u64]) -> u64
+  (let ([v (vec-with-cap #:types (u8) n)]) (vec-cap v)))
+(export-c (word_capacity [n : u64]) -> u64
+  (let ([v (vec-with-cap #:types (u64) n)]) (vec-cap v)))
+""", "4b.4 wasm32 vector capacities compile", build=True,
+        extra_args=wasm_args + ["--external-runtime", "--whole-program", "--emit-ll", wasm_vec_ll, "--emit-h", wasm_vec_h])
+    if wasm_vec_ok:
+        with open(wasm_vec_h) as f:
+            record("4b.5 generic Vec data erases to one pointer",
+                   re.search(r"void\s*\*\s*ptr;", f.read()) is not None)
+        with open(wasm_vec_ll) as f:
+            wasm_ir = f.read()
+        record("4b.5a fallible allocations remain nullable under optimization",
+               re.search(r"declare (?:noalias )?ptr @bedrock_try_alloc\(i64, i64, i64\)", wasm_ir) is not None)
+        for stride in (1, 8):
+            limit = (2**31 - 1) // stride
+            record(f"4b.6 wasm32 bounds {stride}-byte elements before allocation",
+                   re.search(rf"icmp ule i64 [^,]+, {limit}\b", wasm_ir) is not None)
+
+    # 4c. LLVM UB attributes
+    ub_ll = os.path.join(tmp, "ub_mut_from_ref.ll")
+    ub_ok, _, _ = check_ok(tmp, "ub_mut_from_ref.rkt", """#lang bedrock
+(require bedrock/unsafe bedrock/std/sync)
+
+(define-fn (inner_mut [x : (Ref u64)]) -> u64
+  #:inline never
+  (unsafe
+    (let ([m (mut-from-ref x)])
+      (ptr-write! m 99)
+      (deref x))))
+
+(define-fn (caller_mut [x : (Ref u64)]) -> u64
+  #:inline never
+  (inner_mut x))
+
+(define-fn (mutex_touch [mu : (Ref (Mutex u64))]) -> u64
+  #:inline never
+  (mutex-with-lock mu (lambda ([v : (Mut u64)]) (set! v (+ v 1)) v)))
+
+(export-c (run_ub [v : u64]) -> u64
+  (let ([mu (mutex-new v)])
+    (+ (caller_mut v) (mutex_touch mu))))
+""", "4c.0 mut-from-ref & Mutex module compiles", build=True, extra_args=["--emit-ll", ub_ll])
+
+    if ub_ok and os.path.exists(ub_ll):
+        ll_str = open(ub_ll).read()
+        def fn_hdr(pat):
+            m = re.search(rf"^define [^\n]*@[^\s(]*{pat}[^\n]*", ll_str, re.M)
+            return m.group(0) if m else None
+        for name, desc in [
+            ("inner_mut", "4c.1 inner_mut (uses mut-from-ref) omits readonly and noalias on Ref param"),
+            ("caller_mut", "4c.2 caller_mut (transitively calls mut-from-ref) omits readonly and noalias on Ref param"),
+            ("mutex_touch", "4c.3 mutex_touch (Ref (Mutex u64) contains raw Ptr) omits readonly and noalias"),
+        ]:
+            h = fn_hdr(name)
+            ok = bool(h) and not re.search(r"\breadonly\b", h) and not re.search(r"\bnoalias\b", h)
+            record(desc, ok, h or f"missing {name}")
+
+    if shutil.which(os.environ.get("RACKET", "racket")):
+        print("\n=== 5. Imported Bedrock macros ===")
+        # The consumer has no local macros or Racket requires. Recompiling
+        # after changing only the provider must invalidate the cached expansion.
+        provider = os.path.join(tmp, "provider.rkt")
+        macro_src = """#lang bedrock
+(require (for-syntax racket/base))
+(provide answer)
+(define-syntax (answer stx) #'42)
+"""
+        consumer = """#lang bedrock
+(require (only-in "provider.rkt" answer))
+(export-c (value) -> i64 (answer))
+"""
+        with open(provider, "w") as f:
+            f.write(macro_src)
+        check_ok(tmp, "consumer.rkt", consumer, "5a.1 expand imported kernel syntax", build=True)
+        with open(provider, "w") as f:
+            f.write(macro_src.replace("42", "#t"))
+        check_error(tmp, "consumer.rkt", consumer, "5a.2 invalidate expansion on provider change",
+                    expect_substrings=["i64", "bool"])
+
+    print("\n=== 6. Compiler Migration Soundness Regressions ===")
+
+    # 6a. Generic transmute / Type::Var wildcard must be rejected
+    check_error(tmp, "neg_generic_transmute.rkt", """#lang bedrock
+(define-fn (bad #:forall (A B) [x : A]) -> B x)
+(export-c (run [x : u64]) -> bool (bad #:types (u64 bool) x))
+""", "6a.1 rejects generic transmute A -> B", expect_substrings=["type mismatch"])
+
+    # 6b. Passing integer literal where bool expected must be rejected
+    check_error(tmp, "neg_int_as_bool.rkt", """#lang bedrock
+(define-fn (f [b : bool]) -> u64 (if b 1 0))
+(export-c (run) -> u64 (f 1))
+""", "6b.1 rejects integer literal passed as bool", expect_substrings=["bool"])
+
+    # 6c. Non-exhaustive match must be rejected
+    check_error(tmp, "neg_nonexhaustive_match.rkt", """#lang bedrock
+(define-union Color (Red) (Green) (Blue))
+(define-fn (bad [c : Color]) -> u64
+  (match c
+    [(Red) 1]
+    [(Green) 2]))
+""", "6c.1 rejects non-exhaustive match missing Blue", expect_substrings=["Blue"])
+
+    # 6d. Nested Opt<Opt<Box<u64>>> resource move-twice must be rejected
+    check_error(tmp, "neg_nested_box_copy.rkt", """#lang bedrock
+(define-union Opt #:forall (T) (None) (Some [v : T]))
+(define-fn (consume [x : (Opt (Opt (Box u64)))]) -> u64 0)
+(define-fn (bad [x : (Opt (Opt (Box u64)))]) -> u64
+  (let ([a (consume x)])
+    (+ a (consume x))))
+""", "6d.1 rejects use-after-move of nested Opt<Opt<Box<u64>>>", expect_substrings=["move"])
+
+    # 6e. Out-of-range u8 literal 256 in #:requires must NOT wrap to 0 and create vacuous proof
+    check_error(tmp, "neg_u8_lit_overflow.rkt", """#lang bedrock
+(define-fn (bad [s : (Ref (Slice u8 n))] [n : u8] [i : u8]) -> u8
+  #:requires (< n 256)
+  (slice-ref s i))
+""", "6e.1 rejects vacuous proof from out-of-range u8 literal 256 in #:requires", expect_substrings=["refuted"])
+
+    # 6f. Safe atomic-ptr-load on (AtomicPtr (Shared T)) rejected outside unsafe
+    check_error(tmp, "neg_safe_atomic_ptr_shared.rkt", """#lang bedrock
+(define-fn (bad [p : (Ref (AtomicPtr (Shared u64)))]) -> u64
+  (let ([raw (atomic-ptr-load p)])
+    0))
+""", "6f.1 rejects safe atomic-ptr-load on (AtomicPtr (Shared T))", expect_substrings=["unsafe"])
+
+    # 6g. #:send without bedrock/unsafe rejected
+    check_error(tmp, "neg_send_without_unsafe.rkt", """#lang bedrock
+(define-struct Holder #:send [x : u64])
+(export-c (run) -> u64 0)
+""", "6g.1 rejects #:send without importing bedrock/unsafe", expect_substrings=["unsafe"])
+
+    # 6h. #:no-suspend subtyping & violation rejected
+    check_error(tmp, "neg_nosuspend_subtyping.rkt", """#lang bedrock
+(define-fn (takes-ns [f : (Fn #:no-suspend ([x : u64]) -> u64)]) -> u64 (f 1))
+(define-fn (forward [f : (Fn ([x : u64]) -> u64)]) -> u64 (takes-ns f))
+""", "6h.1 rejects passing ordinary Fn where (Fn #:no-suspend ...) is required")
+
+    check_error(tmp, "neg_nosuspend_body_suspend.rkt", """#lang bedrock
+(define-fn (takes-ns [f : (Fn #:no-suspend ([x : u64]) -> u64)]) -> u64 (f 1))
+(define-fn (bad) -> u64 #:effects (Suspend)
+  (takes-ns (lambda ([x : u64]) (perform Suspend) x)))
+""", "6h.2 rejects Suspend inside #:no-suspend lambda")
+
+    # 6i. with-epoch closure smuggling & transitive Suspend rejected
+    check_error(tmp, "neg_epoch_smuggle.rkt", """#lang bedrock
+(define-fn (bad [f : (Fn () -> u64)]) -> u64
+  (with-epoch (f)))
+""", "6i.1 rejects opaque Fn call inside with-epoch")
+
+    # 6j. COI proof cache poisoning guard
+    cache_dir = os.path.join(tmp, "coi_cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    coi_env = os.environ.copy()
+    coi_env["BEDROCK_PROOF_CACHE_DIR"] = cache_dir
+    coi_p1 = os.path.join(tmp, "coi_vacuous.rkt")
+    with open(coi_p1, "w") as f:
+        f.write("""#lang bedrock
+(define-fn (vacuous [s : (Ref (Slice u8 n))] [n : u64] [i : u64] [k : u64]) -> u8
+  #:requires (= k 0)
+  #:requires (= k 1)
+  (slice-ref s i))
+""")
+    rc1, _, _ = run_cmd([BEDROCKC, "check", coi_p1], env=coi_env)
+    record("6j.1 vacuous contradictory-premise function checks under fresh proof cache", rc1 == 0)
+    coi_p2 = os.path.join(tmp, "coi_sound.rkt")
+    with open(coi_p2, "w") as f:
+        f.write("""#lang bedrock
+(define-fn (not_vacuous [s : (Ref (Slice u8 n))] [n : u64] [i : u64]) -> u8
+  (slice-ref s i))
+""")
+    rc2, _, _ = run_cmd([BEDROCKC, "check", coi_p2], env=coi_env)
+    record("6j.2 unprovable slice-ref is NOT falsely cached from contradictory premise", rc2 != 0)
+
+    # 6k. Cross-module spec_key isolation (two modules with identical private fn name)
+    mod_a = os.path.join(tmp, "spec_mod_a.rkt")
+    mod_b = os.path.join(tmp, "spec_mod_b.rkt")
+    with open(mod_a, "w") as f:
+        f.write("""#lang bedrock
+(provide call-a)
+(define-fn (helper [x : u64]) -> u64 (+ x 10))
+(define-fn (call-a [x : u64]) -> u64 (helper x))
+""")
+    with open(mod_b, "w") as f:
+        f.write("""#lang bedrock
+(provide call-b)
+(define-fn (helper [x : u64]) -> u64 (+ x 200))
+(define-fn (call-b [x : u64]) -> u64 (helper x))
+""")
+    spec_main = os.path.join(tmp, "spec_collision_main.rkt")
+    with open(spec_main, "w") as f:
+        f.write("""#lang bedrock
+(require "spec_mod_a.rkt" "spec_mod_b.rkt")
+(export-c (sum_ab [x : u64]) -> u64 (+ (call-a x) (call-b x)))
+""")
+    rc_sc, out_sc, err_sc = run_cmd([BEDROCKC, "interp", spec_main, "--fn", "sum_ab", "--arg", "5", "--no-cache"])
+    record("6k.1 cross-module private fn names do not collide (15 + 205 = 220)",
+           rc_sc == 0 and out_sc.strip() == "220", f"rc={rc_sc} out={out_sc!r} err={err_sc!r}")
+
+    # 6l. Packed struct field #:align rejected
+    check_error(tmp, "neg_packed_field_align.rkt", """#lang bedrock
+(define-struct BadPacked #:layout packed [a : u8] [b : u64 #:align 16])
+""", "6l.1 rejects #:align on field of packed struct", expect_substrings=["packed"])
+
+    # 6m. Invalid atomic memory orderings rejected
+    check_error(tmp, "neg_atomic_load_release.rkt", """#lang bedrock
+(define-fn (bad [a : (Ref AtomicU64)]) -> u64 (atomic-load a #:order release))
+""", "6m.1 rejects #:order release on atomic-load", expect_substrings=["release"])
+    check_error(tmp, "neg_atomic_store_acquire.rkt", """#lang bedrock
+(define-fn (bad [a : (Ref AtomicU64)]) -> Unit (atomic-store! a 1 #:order acquire))
+""", "6m.2 rejects #:order acquire on atomic-store!", expect_substrings=["acquire"])
+    check_error(tmp, "neg_atomic_unknown_order.rkt", """#lang bedrock
+(define-fn (bad [a : (Ref AtomicU64)]) -> u64 (atomic-load a #:order bogus))
+""", "6m.3 rejects unknown atomic #:order", expect_substrings=["bogus"])
+
+    # 6n. Unknown CPU feature in #:target rejected
+    check_error(tmp, "neg_unknown_target_feat.rkt", """#lang bedrock
+(define-fn (bad [x : u64]) -> u64 #:target bogus_isa x)
+""", "6n.1 rejects unknown CPU feature in #:target", expect_substrings=["unknown CPU feature"])
+
+    # 6o. Abort-carrying for-index inside ScopedSlot (var + for-index + perform)
+    fi_ok, _, _ = check_ok(tmp, "pos_for_index_abort_scoped.rkt", """#lang bedrock
+(define-effect (Bail [v : i64]) #:abort)
+(define-fn (inner [n : u64] [lim : i64]) -> i64
+  #:effects (Bail)
+  (var [sum : i64 0])
+  (for-index ([i n])
+    (set! sum (+ sum (zext i64 i)))
+    (when (> sum lim) (perform Bail sum)))
+  sum)
+(export-c (run_fi [n : u64] [lim : i64]) -> i64
+  (handle (inner n lim) [(Bail v) (+ v 1000)]))
+""", "6o.1 abort-carrying for-index inside ScopedSlot builds cleanly", build=True)
+    if fi_ok:
+        rc_fi, out_fi, err_fi = run_cmd([BEDROCKC, "interp", os.path.join(tmp, "pos_for_index_abort_scoped.rkt"),
+                                         "--fn", "run_fi", "--arg", "10", "--arg", "5", "--no-cache"])
+        record("6o.2 abort-carrying for-index returns exact aborted value (0+1+2+3=6 -> 1006)",
+               rc_fi == 0 and out_fi.strip() == "1006", f"rc={rc_fi} out={out_fi!r} err={err_fi!r}")
+
+    # 6p. LocalStatic pointer identity in #lang bedrock/abi
+    abi_ll = os.path.join(tmp, "abi_static.ll")
+    abi_ok, _, _ = check_ok(tmp, "abi_local_static.rkt", """#lang bedrock/abi
+(require bedrock/unsafe)
+(export-c (same_static_ptr) -> i64
+  (static [buf : (Array i64 2)] (init 10 20))
+  (var [p1 : (Ptr i64)] (addr (at buf 0)))
+  (var [p2 : (Ptr i64)] (addr (at buf 0)))
+  (if (= p1 p2) (return 1) (return 0)))
+""", "6p.1 #lang bedrock/abi function-local static pointer identity builds", build=True, extra_args=["--emit-ll", abi_ll])
+    if abi_ok and os.path.exists(abi_ll):
+        abi_ir = open(abi_ll).read()
+        record("6p.2 #lang bedrock/abi function-local static emits single non-unnamed_addr global",
+               "@.bedrock.lstat.same_static_ptr.0 = private constant [2 x i64]" in abi_ir
+               and "@.bedrock.lstat.same_static_ptr.1" not in abi_ir,
+               abi_ir[:400])
+
+    # 6q. Owned resource loop bindings (Shared scalar, aggregate resource, swap, break, abort)
+    loop_res_path = os.path.join(tmp, "pos_loop_owned_res.rkt")
+    loop_res_ok, _, _ = check_ok(tmp, "pos_loop_owned_res.rkt", """#lang bedrock
+(define-union OptS (NoneS) (SomeS [v : (Shared u64)]))
+(define-effect (AbortLoop) #:abort)
+
+(export-c (test_loop_res) -> u64
+  (let ([root : (Shared u64) (share 10)]
+        [other : (Shared u64) (share 20)])
+    ;; 1. Shared scalar binding: recur with fresh clone drops old cur, normal exit drops final cur.
+    (loop ([cur : (Shared u64) (shared-clone root)] [n : u64 0])
+      (when (< n 4)
+        (let ([nxt (shared-clone other)])
+          (recur nxt (+ n 1)))))
+    (let ([rc1 (+ (shared-ref-count root) (shared-ref-count other))])
+      ;; 2. Shared scalar binding: moving cur on recur & returning cur on exit transfers without double-drop.
+      (let ([ret : (Shared u64)
+             (loop ([cur : (Shared u64) (shared-clone root)] [n : u64 0])
+               (if (< n 3)
+                   (recur cur (+ n 1))
+                   cur))])
+        (let ([rc2 (shared-ref-count root)]
+              [vret (shared-deref ret)])
+          ;; 3. Break drops still-live owned loop binding.
+          (let ([brk : u64
+                 (loop ([cur : (Shared u64) (shared-clone other)] [n : u64 0])
+                   (if (= n 2)
+                       (break (shared-deref cur))
+                       (recur (shared-clone root) (+ n 1))))])
+            ;; 4. Aggregate resource binding + parallel swap `(recur b a)`.
+            (let ([sw : u64
+                   (loop ([a : OptS (SomeS (shared-clone root))]
+                          [b : OptS (SomeS (shared-clone other))]
+                          [n : u64 0])
+                     (if (< n 3)
+                         (recur b a (+ n 1))
+                         (match a
+                           [(NoneS) 0]
+                           [(SomeS s) (shared-deref s)])))])
+              ;; 5. Abort effect inside loop drops owned loop bindings.
+              (let ([ab : u64
+                     (handle
+                       (loop ([cur : (Shared u64) (shared-clone root)]
+                              [agg : OptS (SomeS (shared-clone other))]
+                              [n : u64 0])
+                         (if (= n 2)
+                             (perform AbortLoop)
+                             (recur (shared-clone other) (SomeS (shared-clone root)) (+ n 1))))
+                       [(AbortLoop) 7])])
+                ;; rc1=2 (1+1), rc2=2 (root+ret), final counts: root=2 (root+ret), other=1
+                (if (and (= rc1 2) (= rc2 2) (= vret 10) (= brk 10) (= sw 20) (= ab 7)
+                         (= (shared-ref-count root) 2) (= (shared-ref-count other) 1))
+                    1
+                    0)))))))))
+""", "6q.1 owned resource loop bindings compile cleanly", build=True)
+    if loop_res_ok:
+        rc_lr, out_lr, err_lr = run_cmd([BEDROCKC, "interp", loop_res_path,
+                                         "--fn", "test_loop_res", "--no-cache"])
+        record("6q.2 owned resource loop bindings drop accurately on recur/exit/break/swap/abort",
+               rc_lr == 0 and out_lr.strip() == "1", f"rc={rc_lr} out={out_lr!r} err={err_lr!r}")
+
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+
+print(f"\nSoundness Suite Summary (bedrockc): {passed} passed, {failed} failed")
+if failures:
+    print("\nFAILURES:")
+    for lbl, det in failures:
+        print(f"  - {lbl}: {det}")
+sys.exit(0 if failed == 0 else 1)

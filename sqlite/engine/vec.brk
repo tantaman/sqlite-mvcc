@@ -1,0 +1,1456 @@
+;; Native CoW Vector Search (`vec_flat`) DML maintenance, 2-stage exact reranking,
+;; indexed vector & hybrid OR-union scan pushdown, per-query result cache, and SQL
+;; scalar functions (`vec_f32`, `vec_to_json`, `vec_dims`, `vec_norm`, `vec_normalize`,
+;; `vec_f16`, `vec_from_f16`, `vec_sq8`, `vec_from_sq8`, `vec_bit`, `vec_dot`,
+;; `vec_distance_cosine`, `vec_distance_l2`, `vec_distance_dot`, `vec_distance_hamming`,
+;; `vec_distance_sq8`, `vec_distance_bit`, `vec_match`, `vec_rank`, `vec_distance`).
+
+;; Extract raw packed LE `f32` bytes from a `Val` (accepts `SQLITE_BLOB` zero-copy or
+;; `SQLITE_TEXT` JSON array `"[0.1, ...]"`).
+;; Returns: 0 if NULL, 1 if valid f32 extracted, -1 if invalid type/format/length.
+(define-fn (vec-extract-f32-from-val [v : (Ptr Val)]
+                                     [out-ptr : (Ptr (Ptr u8))]
+                                     [out-len : (Ptr u64)]
+                                     [out-owned : (Ptr bool)]) -> i32
+  (set! (deref out-ptr) null)
+  (set! (deref out-len) 0)
+  (set! (deref out-owned) #f)
+  (when (or (not v) (= v.type SQLITE_NULL)) (return 0))
+  (when (= v.type SQLITE_BLOB)
+    (when (or (not v.s) (= v.len 0) (!= (bitand v.len 3) 0)) (return -1))
+    (set! (deref out-ptr) v.s)
+    (set! (deref out-len) v.len)
+    (set! (deref out-owned) #f)
+    (return 1))
+  (when (= v.type SQLITE_TEXT)
+    (when (or (not v.s) (= v.len 0)) (return -1))
+    (var [cap : u64] (if (> v.len 64) v.len 64))
+    (var [buf : (Ptr u8)] (cast (Ptr u8) (xmalloc cap)))
+    (var [olen : u64] 0)
+    (var [rc : i32] (mvcc_vec_parse_json v.s v.len buf cap (addr olen)))
+    (when (= rc -2)
+      (free buf)
+      (set! buf (cast (Ptr u8) (xmalloc (+ olen 1))))
+      (set! rc (mvcc_vec_parse_json v.s v.len buf olen (addr olen))))
+    (when (or (!= rc 0) (= olen 0) (!= (bitand olen 3) 0))
+      (free buf)
+      (return -1))
+    (set! (deref out-ptr) buf)
+    (set! (deref out-len) olen)
+    (set! (deref out-owned) #t)
+    (return 1))
+  (return -1))
+
+(define-fn (vec-ivf-builder-add-row [b : (Ptr IvfBuilder)] [im : (Ptr IndexMeta)]
+                                    [row : (Ptr Val)] [rowid : i64]) -> i32
+  (var [ci : i32] (at im.col-idxs 0))
+  (when (< ci 0) (return 0))
+  (var [vp : (Ptr u8)] null)
+  (var [vlen : u64] 0)
+  (var [owned : bool] #f)
+  (var [ex : i32] (vec-extract-f32-from-val (addr (at row ci)) (addr vp) (addr vlen) (addr owned)))
+  (when (= ex 0) (return 0)) ;; NULL vector -> skip cleanly
+  (when (< ex 0) (return -2))
+  (var [rc : i32] (mvcc_vec_ivf_builder_add b rowid vp vlen))
+  (when owned (free vp))
+  (return rc))
+
+(define-fn (vec-insert-row-into-index [tx : (Ptr TxState)] [im : (Ptr IndexMeta)]
+                                      [row : (Ptr Val)] [rowid : i64]) -> i32
+  (var [ci : i32] (at im.col-idxs 0))
+  (when (< ci 0) (return 0))
+  (var [vp : (Ptr u8)] null)
+  (var [vlen : u64] 0)
+  (var [owned : bool] #f)
+  (var [ex : i32] (vec-extract-f32-from-val (addr (at row ci)) (addr vp) (addr vlen) (addr owned)))
+  (when (= ex 0) (return 0)) ;; NULL vector -> skip cleanly
+  (when (< ex 0) (return -2))
+  (var [rc : i32]
+    (if (= im.index-kind IDX_KIND_VEC_IVF)
+        (mvcc_vec_tx_insert_ivf tx (cast u32 im.engine-idx-id) rowid vp vlen im.vec-dims im.vec-quant)
+        (mvcc_vec_tx_insert_flat tx (cast u32 im.engine-idx-id) rowid vp vlen im.vec-dims im.vec-quant)))
+  (when owned (free vp))
+  (return rc))
+
+(define-fn (vec-delete-row-from-index [tx : (Ptr TxState)] [im : (Ptr IndexMeta)]
+                                      [rowid : i64]) -> i32
+  (if (= im.index-kind IDX_KIND_VEC_IVF)
+      (return (mvcc_vec_tx_delete_ivf tx (cast u32 im.engine-idx-id) rowid))
+      (return (mvcc_vec_tx_delete_flat tx (cast u32 im.engine-idx-id) rowid))))
+
+(define-fn (vec-cache-free [E : (Ptr ExecEnv)]) -> Unit
+  (when (not E) (return))
+  (for ((var [i : i32] 0) (< i E.n-vec-cache) (inc! i))
+    (var [ce : (Ptr VecCacheEntry)] (addr (at E.vec-cache i)))
+    (free ce.query)
+    (free ce.hits)
+    (free ce.by-rowid))
+  (free E.vec-cache)
+  (set! E.vec-cache null)
+  (set! E.n-vec-cache 0)
+  (set! E.cap-vec-cache 0))
+
+;; Find vector index by name (optional `schema.index_name`) across `E.cat`, `temp`, and `ATTACH`ed DBs.
+(define-fn (vec-find-index-in-cat [cat : (Ptr CatalogSnap)] [name : (Ptr u8)]
+                                  [out-tm : (Ptr (Ptr TableMeta))]) -> (Ptr IndexMeta)
+  (when (or (not cat) (not name)) (return null))
+  (var [ni : i32] (mvcc_schema_index_count cat.indexes))
+  (for ((var [i : i32] 0) (< i ni) (inc! i))
+    (var [im : (Ptr IndexMeta)] (mvcc_schema_index_at cat.indexes i))
+    (when (and im
+               (or (= im.index-kind IDX_KIND_VEC_FLAT) (= im.index-kind IDX_KIND_VEC_IVF))
+               (>= im.engine-idx-id 0)
+               im.name.ptr
+               (ci-eq im.name.ptr name))
+      (when out-tm (set! (deref out-tm) (catalog-find-table cat im.tbl-name.ptr)))
+      (return im)))
+  (return null))
+
+(define-fn (vec-find-index-ex [E : (Ptr ExecEnv)] [raw-name : (Ptr u8)]
+                              [out-tm : (Ptr (Ptr TableMeta))]
+                              [out-sdb : (Ptr (Ptr SharedDb))]
+                              [out-tx : (Ptr (Ptr TxState))]) -> (Ptr IndexMeta)
+  (when out-tm (set! (deref out-tm) null))
+  (when out-sdb (set! (deref out-sdb) (if (and E E.db) E.db.sdb null)))
+  (when out-tx (set! (deref out-tx) (if E E.tx null)))
+  (when (or (not E) (not raw-name)) (return null))
+  (var [dot : (Ptr u8)] (strchr raw-name 46))
+  (when (and dot E.db)
+    (var [slen : u64] (cast u64 (- dot raw-name)))
+    (var [sname : (Ptr u8)] (xstrndup raw-name slen))
+    (var [iname : (Ptr u8)] (+ dot 1))
+    (var [adb : (Ptr AttachedDb)] null)
+    (var [tsdb : (Ptr SharedDb)] null)
+    (var [tcat : (Ptr CatalogSnap)] null)
+    (var [rr : i32] (db-resolve-schema-target E.db sname #f #f (addr adb) (addr tsdb) (addr tcat)))
+    (free sname)
+    (when (and (> rr 0) tcat)
+      (var [im : (Ptr IndexMeta)] (vec-find-index-in-cat tcat iname out-tm))
+      (when im
+        (when out-sdb (set! (deref out-sdb) tsdb))
+        (when out-tx
+          (set! (deref out-tx)
+            (if adb (db-get-tx-for-adb E.db adb) (if E.db.tx E.db.tx (if E.main-tx E.main-tx E.tx)))))
+        (return im)))
+    (return null))
+  (var [im0 : (Ptr IndexMeta)] (vec-find-index-in-cat E.cat raw-name out-tm))
+  (when im0 (return im0))
+  (when E.db
+    (when E.db.temp-db
+      (var [tcat : (Ptr CatalogSnap)] (attached-get-catalog E.db.temp-db))
+      (var [im1 : (Ptr IndexMeta)] (vec-find-index-in-cat tcat raw-name out-tm))
+      (when im1
+        (when out-sdb (set! (deref out-sdb) E.db.temp-db.sdb))
+        (when out-tx (set! (deref out-tx) (db-get-tx-for-adb E.db E.db.temp-db)))
+        (return im1)))
+    (for ((var [ai : i32] 0) (< ai E.db.n-attached) (inc! ai))
+      (var [adb : (Ptr AttachedDb)] (addr (at E.db.attached ai)))
+      (when (not adb.sdb) (continue))
+      (var [acat : (Ptr CatalogSnap)] (attached-get-catalog adb))
+      (var [im2 : (Ptr IndexMeta)] (vec-find-index-in-cat acat raw-name out-tm))
+      (when im2
+        (when out-sdb (set! (deref out-sdb) adb.sdb))
+        (when out-tx (set! (deref out-tx) (db-get-tx-for-adb E.db adb)))
+        (return im2))))
+  (return null))
+
+(define-fn (vec-find-index [E : (Ptr ExecEnv)] [name : (Ptr u8)]
+                           [out-tm : (Ptr (Ptr TableMeta))]) -> (Ptr IndexMeta)
+  (return (vec-find-index-ex E name out-tm null null)))
+
+;; In-place heapsort of `VecCacheHit[0..n)` ascending by `rowid` for O(log K) lookup.
+(define-fn (vec-hits-sift-by-rowid [arr : (Ptr VecCacheHit)] [start : u64] [end : u64]) -> Unit
+  (var [root : u64] start)
+  (while (< (+ (* root 2) 1) end)
+    (var [left : u64] (+ (* root 2) 1))
+    (var [right : u64] (+ left 1))
+    (var [best : u64] root)
+    (when (> (field (at arr left) rowid) (field (at arr best) rowid))
+      (set! best left))
+    (when (and (< right end) (> (field (at arr right) rowid) (field (at arr best) rowid)))
+      (set! best right))
+    (when (= best root) (break))
+    (var [tmp : VecCacheHit] (at arr root))
+    (set! (at arr root) (at arr best))
+    (set! (at arr best) tmp)
+    (set! root best)))
+
+(define-fn (vec-hits-sort-by-rowid [arr : (Ptr VecCacheHit)] [n : u64]) -> Unit
+  (when (<= n 1) (return))
+  (var [i : u64] (shr n 1))
+  (while (> i 0)
+    (dec! i)
+    (vec-hits-sift-by-rowid arr i n))
+  (var [end : u64] n)
+  (while (> end 1)
+    (dec! end)
+    (var [tmp : VecCacheHit] (at arr 0))
+    (set! (at arr 0) (at arr end))
+    (set! (at arr end) tmp)
+    (vec-hits-sift-by-rowid arr 0 end)))
+
+;; In-place heapsort of `VecCacheHit[0..n)` ascending by `(dist ASC, rowid ASC)` after rerank.
+(define-fn (vec-hit-after [a : (Ptr VecCacheHit)] [b : (Ptr VecCacheHit)]) -> bool
+  (return (or (> a.dist b.dist) (and (= a.dist b.dist) (> a.rowid b.rowid)))))
+
+(define-fn (vec-hits-sift-by-dist [arr : (Ptr VecCacheHit)] [start : u64] [end : u64]) -> Unit
+  (var [root : u64] start)
+  (while (< (+ (* root 2) 1) end)
+    (var [left : u64] (+ (* root 2) 1))
+    (var [right : u64] (+ left 1))
+    (var [best : u64] root)
+    (when (vec-hit-after (addr (at arr left)) (addr (at arr best)))
+      (set! best left))
+    (when (and (< right end) (vec-hit-after (addr (at arr right)) (addr (at arr best))))
+      (set! best right))
+    (when (= best root) (break))
+    (var [tmp : VecCacheHit] (at arr root))
+    (set! (at arr root) (at arr best))
+    (set! (at arr best) tmp)
+    (set! root best)))
+
+(define-fn (vec-hits-sort-by-dist [arr : (Ptr VecCacheHit)] [n : u64]) -> Unit
+  (when (<= n 1) (return))
+  (var [i : u64] (shr n 1))
+  (while (> i 0)
+    (dec! i)
+    (vec-hits-sift-by-dist arr i n))
+  (var [end : u64] n)
+  (while (> end 1)
+    (dec! end)
+    (var [tmp : VecCacheHit] (at arr 0))
+    (set! (at arr 0) (at arr end))
+    (set! (at arr end) tmp)
+    (vec-hits-sift-by-dist arr 0 end)))
+
+(define-fn (vec-cache-lookup-rowid [ce : (Ptr VecCacheEntry)] [rowid : i64]) -> (Ptr VecCacheHit)
+  (when (or (not ce) (= ce.n-hits 0) (not ce.by-rowid)) (return null))
+  (var [lo : u64] 0)
+  (var [hi : u64] ce.n-hits)
+  (while (< lo hi)
+    (var [mid : u64] (+ lo (shr (- hi lo) 1)))
+    (var [mr : i64] (field (at ce.by-rowid mid) rowid))
+    (if (= mr rowid)
+      (return (addr (at ce.by-rowid mid)))
+      (if (< mr rowid)
+        (set! lo (+ mid 1))
+        (set! hi mid))))
+  (return null))
+
+(define-fn (vec-cache-find-any-k [E : (Ptr ExecEnv)] [sdb : (Ptr SharedDb)]
+                                 [index-id : i32] [q-ptr : (Ptr u8)] [q-len : u64]) -> (Ptr VecCacheEntry)
+  (when (not E) (return null))
+  (for ((var [i : i32] 0) (< i E.n-vec-cache) (inc! i))
+    (var [ce : (Ptr VecCacheEntry)] (addr (at E.vec-cache i)))
+    (when (and (= ce.sdb sdb)
+               (= ce.index-id index-id)
+               (= ce.query-len q-len)
+               (or (= q-len 0) (= (memcmp ce.query q-ptr q-len) 0)))
+      (return ce)))
+  (return null))
+
+;; Fetch exact `f32` distance between `q-ptr` and `rowid`'s indexed column in `tm`.
+;; Returns 1 if computed, 0 if row/column absent or NULL, -1 on I/O error.
+(define-fn (vec-exact-row-dist [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [im : (Ptr IndexMeta)]
+                               [rowid : i64] [q-ptr : (Ptr u8)] [q-len : u64]
+                               [col-mask : u64] [out-dist : (Ptr f64)]) -> i32
+  (var [sbuf : (Array u8 1024)])
+  (var [rlen : u64] 0)
+  (var [rc : i32]
+    (if E.tx
+        (mvcc_tx_get E.tx (cast u32 tm.table-id) rowid sbuf (size-of sbuf) (addr rlen))
+        (mvcc_engine_get_fast E.db.sdb.engine (cast u32 tm.table-id) rowid sbuf (size-of sbuf) (addr rlen))))
+  (var [hbuf : (Ptr u8)] null)
+  (var [rp : (Ptr u8)] sbuf)
+  (while (= rc -2)
+    (free hbuf)
+    (set! hbuf (cast (Ptr u8) (xmalloc (+ rlen 1))))
+    (set! rc
+      (if E.tx
+          (mvcc_tx_get E.tx (cast u32 tm.table-id) rowid hbuf rlen (addr rlen))
+          (mvcc_engine_get_fast E.db.sdb.engine (cast u32 tm.table-id) rowid hbuf rlen (addr rlen))))
+    (set! rp hbuf))
+  (when (volcano-check-page-err E)
+    (free hbuf)
+    (return -1))
+  (when (!= rc 1)
+    (free hbuf)
+    (return 0))
+  (var [vals : (Array Val 64)])
+  (var [drc : i32] (decode-table-row-fast tm rowid rp rlen col-mask #t vals))
+  (when (!= drc SQLITE_OK)
+    (free hbuf)
+    (mvcc_exec_error E drc "corrupt record")
+    (return -1))
+  (var [ci : i32] (at im.col-idxs 0))
+  (var [ok : i32] 0)
+  (when (and (>= ci 0) (< ci 64))
+    (var [vp : (Ptr u8)] null)
+    (var [vlen : u64] 0)
+    (var [owned : bool] #f)
+    (var [ex : i32] (vec-extract-f32-from-val (addr (at vals ci)) (addr vp) (addr vlen) (addr owned)))
+    (when (and (= ex 1) (= vlen q-len))
+      (set! (deref out-dist) (mvcc_vec_distance q-ptr q-len vp vlen im.vec-metric))
+      (set! ok 1))
+    (when owned (free vp)))
+  (free hbuf)
+  (return ok))
+
+;; Store (or update) a `VecCacheEntry` on `E` from pre-sorted `hits[0..kept)` (transfers ownership of `hits`).
+(define-fn (vec-cache-put [E : (Ptr ExecEnv)] [sdb : (Ptr SharedDb)]
+                          [index-id : i32] [eff-np : u32] [k : u64]
+                          [q-ptr : (Ptr u8)] [q-len : u64]
+                          [hits : (Ptr VecCacheHit)] [kept : u64]) -> (Ptr VecCacheEntry)
+  (for ((var [i : u64] 0) (< i kept) (inc! i))
+    (set! (field (at hits i) rank) (cast i64 (+ i 1))))
+  (var [by-rid : (Ptr VecCacheHit)] null)
+  (when (> kept 0)
+    (set! by-rid (cast (Ptr VecCacheHit) (xmalloc (* kept (sizeof VecCacheHit)))))
+    (memcpy by-rid hits (* kept (sizeof VecCacheHit)))
+    (vec-hits-sort-by-rowid by-rid kept))
+  ;; Update existing slot if same cache key already exists
+  (for ((var [i : i32] 0) (< i E.n-vec-cache) (inc! i))
+    (var [ce : (Ptr VecCacheEntry)] (addr (at E.vec-cache i)))
+    (when (and (= ce.sdb sdb)
+               (= ce.index-id index-id)
+               (= ce.nprobe eff-np)
+               (= ce.k k)
+               (= ce.query-len q-len)
+               (or (= q-len 0) (= (memcmp ce.query q-ptr q-len) 0)))
+      (free ce.hits)
+      (free ce.by-rowid)
+      (set! ce.hits hits)
+      (set! ce.by-rowid by-rid)
+      (set! ce.n-hits kept)
+      (return ce)))
+  (when (>= E.n-vec-cache E.cap-vec-cache)
+    (var [ncap : i32] (if (> E.cap-vec-cache 0) (* E.cap-vec-cache 2) 4))
+    (set! E.vec-cache
+      (cast (Ptr VecCacheEntry) (xrealloc E.vec-cache (* (cast u64 ncap) (sizeof VecCacheEntry)))))
+    (set! E.cap-vec-cache ncap))
+  (var [slot : (Ptr VecCacheEntry)] (addr (at E.vec-cache (post-inc! E.n-vec-cache))))
+  (set! slot.sdb sdb)
+  (set! slot.index-id index-id)
+  (set! slot.nprobe eff-np)
+  (set! slot.k k)
+  (set! slot.query-len q-len)
+  (set! slot.query (cast (Ptr u8) (xmalloc (if (> q-len 0) q-len 1))))
+  (when (> q-len 0) (memcpy slot.query q-ptr q-len))
+  (set! slot.hits hits)
+  (set! slot.by-rowid by-rid)
+  (set! slot.n-hits kept)
+  (return slot))
+
+;; Run raw `vec_flat` / `vec_ivf` search with parallel Stage-2 exact `f32` reranking.
+;; Returns owned `VecCacheHit[0..*out-n)` sorted ascending by `(dist, rowid)`, or null on error/empty.
+(define-fn (vec-search-raw [E : (Ptr ExecEnv)] [im : (Ptr IndexMeta)] [tm : (Ptr TableMeta)]
+                           [q-ptr : (Ptr u8)] [q-len : u64]
+                           [k : u64] [eff-np : u32] [out-n : (Ptr u64)]) -> (Ptr VecCacheHit)
+  (set! (deref out-n) 0)
+  (var [expect-bytes : u64] (* (cast u64 im.vec-dims) 4))
+  (when (!= q-len expect-bytes)
+    (mvcc_exec_error E SQLITE_ERROR "vector query dimension mismatch: expected %u dims, got %llu"
+      im.vec-dims (shr q-len 2))
+    (return null))
+  (when (= k 0) (return null))
+  (var [do-rerank : bool]
+    (and (!= tm null)
+         (or (= im.vec-quant VEC_QUANT_SQ8) (= im.vec-quant VEC_QUANT_BIT))))
+  (var [cand-k : u64] k)
+  (when (and do-rerank (> k 0))
+    (var [mult : u64] (if (= im.vec-quant VEC_QUANT_BIT) 16 4))
+    (var [ov : u64] (* k mult))
+    (when (< ov 32) (set! ov 32))
+    (when (> ov 100000) (set! ov 100000))
+    (set! cand-k ov))
+  (var [qp : (Ptr u8)] (if (and q-ptr (> q-len 0)) q-ptr (addr g_empty_byte)))
+  (var [h : (Ptr VecSearchHandle)]
+    (if (= im.index-kind IDX_KIND_VEC_IVF)
+        (if E.tx
+            (mvcc_vec_search_ivf_tx E.tx (cast u32 im.engine-idx-id) qp q-len
+              im.vec-dims im.vec-metric im.vec-quant cand-k eff-np)
+            (mvcc_vec_search_ivf_engine E.db.sdb.engine (cast u32 im.engine-idx-id) qp q-len
+              im.vec-dims im.vec-metric im.vec-quant cand-k eff-np))
+        (if E.tx
+            (mvcc_vec_search_flat_tx E.tx (cast u32 im.engine-idx-id) qp q-len
+              im.vec-dims im.vec-metric im.vec-quant cand-k)
+            (mvcc_vec_search_flat_engine E.db.sdb.engine (cast u32 im.engine-idx-id) qp q-len
+              im.vec-dims im.vec-metric im.vec-quant cand-k))))
+  (when (volcano-check-page-err E)
+    (mvcc_vec_handle_free h)
+    (return null))
+  (var [raw-n : u64] (mvcc_vec_handle_hit_count h))
+  (var [hits : (Ptr VecCacheHit)]
+    (if (> raw-n 0) (cast (Ptr VecCacheHit) (xmalloc (* raw-n (sizeof VecCacheHit)))) null))
+  ;; Parallel S3/R2 Stage-2 prefetch: issue concurrent Range GETs for all rerank candidates!
+  (var [cand-rids : (Ptr i64)] null)
+  (when (and do-rerank tm (> raw-n 1))
+    (set! cand-rids (cast (Ptr i64) (xmalloc (* raw-n (sizeof i64)))))
+    (for ((var [i : u64] 0) (< i raw-n) (inc! i))
+      (set! (at cand-rids i) (mvcc_vec_handle_hit_rowid h i)))
+    (if E.tx
+        (mvcc_tx_prefetch_rowids E.tx (cast u32 tm.table-id) cand-rids raw-n)
+        (mvcc_engine_prefetch_rowids E.db.sdb.engine (cast u32 tm.table-id) cand-rids raw-n)))
+  (var [kept : u64] 0)
+  (var [col-mask : u64] 0)
+  (when (and do-rerank tm)
+    (var [ci : i32] (at im.col-idxs 0))
+    (when (and (>= ci 0) (< ci 64))
+      (set! col-mask (shl (u64 1) ci))))
+  (for ((var [i : u64] 0) (< i raw-n) (inc! i))
+    (var [rid : i64] (mvcc_vec_handle_hit_rowid h i))
+    (var [dist : f64] (mvcc_vec_handle_hit_dist h i))
+    (when (and do-rerank tm)
+      (var [edist : f64] dist)
+      (var [rrc : i32] (vec-exact-row-dist E tm im rid qp q-len col-mask (addr edist)))
+      (when (< rrc 0)
+        (free cand-rids)
+        (free hits)
+        (mvcc_vec_handle_free h)
+        (return null))
+      (when (= rrc 1) (set! dist edist))
+      ;; Pass 2 prefetch after row 0 warms cold internal table B-tree nodes!
+      (when (and (= i 0) cand-rids (> raw-n 1))
+        (if E.tx
+            (mvcc_tx_prefetch_rowids E.tx (cast u32 tm.table-id) (+ cand-rids 1) (- raw-n 1))
+            (mvcc_engine_prefetch_rowids E.db.sdb.engine (cast u32 tm.table-id) (+ cand-rids 1) (- raw-n 1)))))
+    (set! (field (at hits kept) rowid) rid)
+    (set! (field (at hits kept) dist) dist)
+    (set! (field (at hits kept) rank) 0)
+    (inc! kept))
+  (free cand-rids)
+  (mvcc_vec_handle_free h)
+  (when (and do-rerank (> kept 1))
+    (vec-hits-sort-by-dist hits kept))
+  (when (> kept k) (set! kept k))
+  (set! (deref out-n) kept)
+  (return hits))
+
+;; Execute `vec_flat` or `vec_ivf` search once per `(sdb, index_id, nprobe, k, query_bytes)`,
+;; perform parallel-prefetched 2-stage exact `f32` reranking for quantized (`sq8` / `bit`) indexes,
+;; and cache results on `E`.
+(define-fn (vec-run-and-cache [E : (Ptr ExecEnv)] [im : (Ptr IndexMeta)]
+                              [tm : (Ptr TableMeta)]
+                              [q-ptr : (Ptr u8)] [q-len : u64]
+                              [k : u64] [req-nprobe : u32]) -> (Ptr VecCacheEntry)
+  (var [cur-sdb : (Ptr SharedDb)] (if (and E E.db) E.db.sdb null))
+  (var [eff-np : u32]
+    (if (= im.index-kind IDX_KIND_VEC_IVF)
+        (if (> req-nprobe 0) req-nprobe im.vec-nprobe)
+        0))
+  (for ((var [i : i32] 0) (< i E.n-vec-cache) (inc! i))
+    (var [ce : (Ptr VecCacheEntry)] (addr (at E.vec-cache i)))
+    (when (and (= ce.sdb cur-sdb)
+               (= ce.index-id im.engine-idx-id)
+               (= ce.nprobe eff-np)
+               (= ce.k k)
+               (= ce.query-len q-len)
+               (or (= q-len 0) (= (memcmp ce.query q-ptr q-len) 0)))
+      (return ce)))
+  (var [kept : u64] 0)
+  (var [hits : (Ptr VecCacheHit)] (vec-search-raw E im tm q-ptr q-len k eff-np (addr kept)))
+  (when (!= E.err SQLITE_OK)
+    (free hits)
+    (return null))
+  (return (vec-cache-put E cur-sdb im.engine-idx-id eff-np k q-ptr q-len hits kept)))
+
+(define-fn (vec-run-and-cache-target [E : (Ptr ExecEnv)] [tsdb : (Ptr SharedDb)]
+                                     [ttx : (Ptr TxState)] [im : (Ptr IndexMeta)]
+                                     [tm : (Ptr TableMeta)]
+                                     [q-ptr : (Ptr u8)] [q-len : u64]
+                                     [k : u64] [req-nprobe : u32]) -> (Ptr VecCacheEntry)
+  (var [prev-sdb : (Ptr SharedDb)] E.db.sdb)
+  (var [prev-tx : (Ptr TxState)] E.tx)
+  (when tsdb (set! E.db.sdb tsdb))
+  (set! E.tx ttx)
+  (var [ce : (Ptr VecCacheEntry)] (vec-run-and-cache E im tm q-ptr q-len k req-nprobe))
+  (set! E.db.sdb prev-sdb)
+  (set! E.tx prev-tx)
+  (return ce))
+
+;; Detect `vec_match('<idx>', query_expr, k_expr [, nprobe_expr])` referencing a vector index on `tm`.
+(define-fn (is-vec-match-pred [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [e : (Ptr Expr)]
+                              [out-im : (Ptr (Ptr IndexMeta))]
+                              [out-q-expr : (Ptr (Ptr Expr))]
+                              [out-k-expr : (Ptr (Ptr Expr))]
+                              [out-np-expr : (Ptr (Ptr Expr))]) -> bool
+  (when (or (not E) (not tm) (not e) (!= e.kind EXPR_FUNC) (not e.col)) (return #f))
+  (when (or (not (ci-eq e.col "vec_match")) (and (!= e.list-len 3) (!= e.list-len 4))) (return #f))
+  (var [a0 : (Ptr Expr)] (at e.list 0))
+  (when (or (not a0) (!= a0.kind EXPR_LIT) (!= a0.lit.type SQLITE_TEXT) (not a0.lit.s))
+    (return #f))
+  (var [im : (Ptr IndexMeta)] (vec-find-index E a0.lit.s null))
+  (when (or (not im) (not im.tbl-lower.ptr) (!= (strcmp im.tbl-lower.ptr tm.lower-name) 0)) (return #f))
+  (var [a1 : (Ptr Expr)] (at e.list 1))
+  (var [a2 : (Ptr Expr)] (at e.list 2))
+  (var [a3 : (Ptr Expr)] (if (= e.list-len 4) (at e.list 3) null))
+  (when (or (not a1) (not a2) a1.facts.subquery a2.facts.subquery) (return #f))
+  ;; Reject explicit 4-arg `(idx, rowid_int_lit, q, k)` form when a1 is an integer literal
+  (when (and (= e.list-len 4) (= a1.kind EXPR_LIT) (= a1.lit.type SQLITE_INTEGER)) (return #f))
+  (when (and a3 a3.facts.subquery) (return #f))
+  (var [qmask : u64] 0)
+  (var [need-all : bool] #f)
+  (collect-single-table-col-mask-ex E a1 tm null (addr qmask) (addr need-all))
+  (when (or (!= qmask 0) need-all) (return #f))
+  (collect-single-table-col-mask-ex E a2 tm null (addr qmask) (addr need-all))
+  (when (or (!= qmask 0) need-all) (return #f))
+  (when a3
+    (collect-single-table-col-mask-ex E a3 tm null (addr qmask) (addr need-all))
+    (when (or (!= qmask 0) need-all) (return #f)))
+  (when out-im (set! (deref out-im) im))
+  (when out-q-expr (set! (deref out-q-expr) a1))
+  (when out-k-expr (set! (deref out-k-expr) a2))
+  (when out-np-expr (set! (deref out-np-expr) a3))
+  (return #t))
+
+;; Detect `(fts_match(...) OR vec_match(...))` (in either order) on the same table `tm`.
+(define-fn (is-hybrid-or-pred [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [e : (Ptr Expr)]
+                              [out-fts-im : (Ptr (Ptr IndexMeta))] [out-fts-q : (Ptr (Ptr Expr))]
+                              [out-fts-lim : (Ptr (Ptr Expr))]
+                              [out-vec-im : (Ptr (Ptr IndexMeta))] [out-vec-q : (Ptr (Ptr Expr))]
+                              [out-vec-k : (Ptr (Ptr Expr))] [out-vec-np : (Ptr (Ptr Expr))]) -> bool
+  (when (or (not E) (not tm) (not e) (!= e.kind EXPR_BIN) (!= e.op TOK_OR)) (return #f))
+  (when (and (is-fts-match-pred E tm e.a out-fts-im out-fts-q out-fts-lim)
+             (is-vec-match-pred E tm e.b out-vec-im out-vec-q out-vec-k out-vec-np))
+    (return #t))
+  (when (and (is-vec-match-pred E tm e.a out-vec-im out-vec-q out-vec-k out-vec-np)
+             (is-fts-match-pred E tm e.b out-fts-im out-fts-q out-fts-lim))
+    (return #t))
+  (return #f))
+
+;; Shared point-lookup scan over a precomputed list of candidate `rids[0..n-rids)`.
+(define-fn (scan-base-table-rowids [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [alias : (Ptr u8)]
+                                   [outer : (Ptr EvalScope)] [pushed-preds : (Ptr (Ptr Expr))]
+                                   [n-pushed : i32] [skip-pred-idx : i32]
+                                   [rids : (Ptr i64)] [n-rids : u64]
+                                   [col-mask : u64] [has-hr : bool]
+                                   [out : (Ptr ResultSet)]) -> i32
+  (when (= n-rids 0) (return SQLITE_OK))
+  (var [res-stack : (Array (Ptr Expr) 64)])
+  (var [res-preds : (Ptr (Ptr Expr))]
+    (if (<= n-pushed 64)
+        res-stack
+        (cast (Ptr (Ptr Expr)) (xmalloc (* (cast u64 n-pushed) (sizeof (Ptr Expr)))))))
+  (var [n-res : i32] 0)
+  (for ((var [i : i32] 0) (< i n-pushed) (inc! i))
+    (when (!= i skip-pred-idx)
+      (set! (at res-preds (post-inc! n-res)) (at pushed-preds i))))
+  (var [wmask : u64] 0)
+  (when (> n-res 0)
+    (var [need-all : bool] #f)
+    (for ((var [i : i32] 0) (and (< i n-res) (not need-all)) (inc! i))
+      (collect-single-table-col-mask-ex E (at res-preds i) tm alias (addr wmask) (addr need-all)))
+    (when need-all (set! wmask (bitnot (u64 0)))))
+  (var [out-nc : i32] (+ tm.ncols (if has-hr 1 0)))
+  ;; Index-only rowid fast path: when no residual predicates and no non-rowid table columns
+  ;; are needed, emit candidate rowids directly without faulting base-table rows/overflow pages.
+  (var [ipk-mask : u64]
+    (if (and (>= tm.int-pk-col 0) (< tm.int-pk-col 64)) (shl (u64 1) tm.int-pk-col) (u64 0)))
+  (when (and (= n-res 0) (not tm.without-rowid) (= (bitand col-mask (bitnot ipk-mask)) (u64 0)))
+    (for ((var [hi : u64] 0) (< hi n-rids) (inc! hi))
+      (var [rid : i64] (at rids hi))
+      (var [row : Row] (rs-new-row out-nc))
+      (when (and (!= ipk-mask (u64 0)) (!= (bitand col-mask ipk-mask) (u64 0)))
+        (set! (at row.vals tm.int-pk-col) (val-int rid)))
+      (when has-hr (set! (at row.vals tm.ncols) (val-int rid)))
+      (rs-push-owned-row-id out (addr row) rid #t))
+    (when (> n-pushed 64) (free res-preds))
+    (return SQLITE_OK))
+  ;; Parallel S3/R2 prefetch for all candidate rowids before point-fetching base rows.
+  (when (> n-rids 1)
+    (if E.tx
+        (mvcc_tx_prefetch_rowids E.tx (cast u32 tm.table-id) rids n-rids)
+        (mvcc_engine_prefetch_rowids E.db.sdb.engine (cast u32 tm.table-id) rids n-rids)))
+  (var [scan-sid : u64] (alloc-scope-id))
+  (var [sbuf : (Array u8 1024)])
+  (var [hbuf : (Ptr u8)] null)
+  (var [hcap : u64] 0)
+  (for ((var [hi : u64] 0) (and (< hi n-rids) (= E.err SQLITE_OK)) (inc! hi))
+    (var [rid : i64] (at rids hi))
+    (var [rlen : u64] 0)
+    (var [rp : (Ptr u8)] sbuf)
+    (var [rc : i32]
+      (if E.tx
+          (mvcc_tx_get E.tx (cast u32 tm.table-id) rid sbuf (size-of sbuf) (addr rlen))
+          (mvcc_engine_get_fast E.db.sdb.engine (cast u32 tm.table-id) rid sbuf (size-of sbuf) (addr rlen))))
+    (while (= rc -2)
+      (when (< hcap (+ rlen 1))
+        (free hbuf)
+        (set! hcap (+ rlen 1))
+        (set! hbuf (cast (Ptr u8) (xmalloc hcap))))
+      (set! rc
+        (if E.tx
+            (mvcc_tx_get E.tx (cast u32 tm.table-id) rid hbuf hcap (addr rlen))
+            (mvcc_engine_get_fast E.db.sdb.engine (cast u32 tm.table-id) rid hbuf hcap (addr rlen))))
+      (set! rp hbuf))
+    (when (volcano-check-page-err E) (break))
+    (when (!= rc 1) (continue))
+    (var [keep : i32] 1)
+    (when (> n-res 0)
+      (var [tmp : (Array Val 65)])
+      (var [drc : i32] (decode-table-row-fast tm rid rp rlen wmask #t tmp))
+      (when (!= drc SQLITE_OK)
+        (mvcc_exec_error E drc "corrupt record")
+        (break))
+      (when has-hr (set! (at tmp tm.ncols) (val-int rid)))
+      (var [sc : EvalScope]
+        (init out.cols out.ncols tmp rid (not tm.without-rowid) outer scan-sid))
+      (for ((var [i : i32] 0) (and (< i n-res) keep) (inc! i))
+        (set! keep (eval-where-truthy E (at res-preds i) (addr sc)))
+        (when (!= E.err SQLITE_OK) (break))))
+    (when (and (= E.err SQLITE_OK) keep)
+      (var [row : Row] (rs-new-row out-nc))
+      (var [drc : i32] (decode-table-row-fast tm rid rp rlen col-mask #f row.vals))
+      (when (!= drc SQLITE_OK)
+        (mvcc_result_row_drop (addr row))
+        (mvcc_exec_error E drc "corrupt record")
+        (break))
+      (when has-hr (set! (at row.vals tm.ncols) (val-int rid)))
+      (rs-push-owned-row-id out (addr row) rid (not tm.without-rowid))))
+  (free hbuf)
+  (when (> n-pushed 64) (free res-preds))
+  (return E.err))
+
+;; Indexed vector base-table scan:
+;; - When `n-pushed == 1` (no residual filters): direct top-K index scan.
+;; - When `n-pushed > 1` (post-filtering present): adaptive over-fetch (4x -> 16x -> exhaustive,
+;;   widening `nprobe` for IVF) until `k` filtered rows survive, then caches those exact top-K hits!
+(define-fn (scan-base-table-vec [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [alias : (Ptr u8)]
+                                [outer : (Ptr EvalScope)] [pushed-preds : (Ptr (Ptr Expr))]
+                                [n-pushed : i32] [vec-pred-idx : i32]
+                                [im : (Ptr IndexMeta)] [q-expr : (Ptr Expr)] [k-expr : (Ptr Expr)]
+                                [np-expr : (Ptr Expr)]
+                                [col-mask : u64] [has-hr : bool]
+                                [out : (Ptr ResultSet)]) -> i32
+  (var [empty-sc : EvalScope] (init null 0 null 0 #f outer 0))
+  (var [qv : Val] (eval-expr E q-expr (addr empty-sc)))
+  (when (!= E.err SQLITE_OK) (val-free (addr qv)) (return E.err))
+  (var [kv : Val] (eval-expr E k-expr (addr empty-sc)))
+  (when (!= E.err SQLITE_OK) (val-free (addr qv)) (val-free (addr kv)) (return E.err))
+  (var [req-np : u32] 0)
+  (when np-expr
+    (var [npv : Val] (eval-expr E np-expr (addr empty-sc)))
+    (when (!= E.err SQLITE_OK)
+      (val-free (addr qv)) (val-free (addr kv)) (val-free (addr npv)) (return E.err))
+    (when (!= npv.type SQLITE_NULL)
+      (var [npi : i64] (val-to-i64 (addr npv)))
+      (when (> npi 0) (set! req-np (cast u32 npi))))
+    (val-free (addr npv)))
+  (when (or (= qv.type SQLITE_NULL) (= kv.type SQLITE_NULL))
+    (val-free (addr qv))
+    (val-free (addr kv))
+    (return SQLITE_OK))
+  (var [ki : i64] (val-to-i64 (addr kv)))
+  (val-free (addr kv))
+  (when (<= ki 0)
+    (val-free (addr qv))
+    (return SQLITE_OK))
+  (var [k-u64 : u64] (cast u64 ki))
+  (var [qp : (Ptr u8)] null)
+  (var [qlen : u64] 0)
+  (var [qowned : bool] #f)
+  (var [ex : i32] (vec-extract-f32-from-val (addr qv) (addr qp) (addr qlen) (addr qowned)))
+  (when (<= ex 0)
+    (val-free (addr qv))
+    (when (< ex 0) (mvcc_exec_error E SQLITE_ERROR "invalid vector query value"))
+    (return E.err))
+  ;; Fast path: no residual WHERE predicates -> direct top-K lookup!
+  (when (<= n-pushed 1)
+    (var [ce : (Ptr VecCacheEntry)] (vec-run-and-cache E im tm qp qlen k-u64 req-np))
+    (when qowned (free qp))
+    (val-free (addr qv))
+    (when (or (!= E.err SQLITE_OK) (not ce)) (return E.err))
+    (when (= ce.n-hits 0) (return SQLITE_OK))
+    (var [n-hits : u64] ce.n-hits)
+    (var [rids : (Ptr i64)] (cast (Ptr i64) (xmalloc (* n-hits (sizeof i64)))))
+    (for ((var [hi : u64] 0) (< hi n-hits) (inc! hi))
+      (set! (at rids hi) (field (at ce.hits hi) rowid)))
+    (var [rc : i32]
+      (scan-base-table-rowids E tm alias outer pushed-preds n-pushed vec-pred-idx rids n-hits
+        col-mask has-hr out))
+    (free rids)
+    (return rc))
+
+  ;; Adaptive over-fetch post-filtering path (`n-pushed > 1`)
+  (var [cur-sdb : (Ptr SharedDb)] (if (and E E.db) E.db.sdb null))
+  (var [eff-np : u32]
+    (if (= im.index-kind IDX_KIND_VEC_IVF)
+        (if (> req-np 0) req-np im.vec-nprobe)
+        0))
+  (var [res-stack : (Array (Ptr Expr) 64)])
+  (var [res-preds : (Ptr (Ptr Expr))]
+    (if (<= n-pushed 64)
+        res-stack
+        (cast (Ptr (Ptr Expr)) (xmalloc (* (cast u64 n-pushed) (sizeof (Ptr Expr)))))))
+  (var [n-res : i32] 0)
+  (for ((var [i : i32] 0) (< i n-pushed) (inc! i))
+    (when (!= i vec-pred-idx)
+      (set! (at res-preds (post-inc! n-res)) (at pushed-preds i))))
+  (var [wmask : u64] 0)
+  (var [need-all : bool] #f)
+  (for ((var [i : i32] 0) (and (< i n-res) (not need-all)) (inc! i))
+    (collect-single-table-col-mask-ex E (at res-preds i) tm alias (addr wmask) (addr need-all)))
+  (when need-all (set! wmask (bitnot (u64 0))))
+  (var [scan-sid : u64] (alloc-scope-id))
+  (var [sbuf : (Array u8 1024)])
+  (var [hbuf : (Ptr u8)] null)
+  (var [hcap : u64] 0)
+  (var [surv : (Ptr VecCacheHit)] (cast (Ptr VecCacheHit) (xmalloc (* k-u64 (sizeof VecCacheHit)))))
+  (var [n-surv : u64] 0)
+  (var [fetch-k : u64] (* k-u64 4))
+  (when (< fetch-k 32) (set! fetch-k 32))
+  (when (> fetch-k 4096) (set! fetch-k 4096))
+  (var [fetch-np : u32] eff-np)
+  (for ((var [round : i32] 0) (and (< round 4) (= E.err SQLITE_OK)) (inc! round))
+    (var [raw-n : u64] 0)
+    (var [raw-hits : (Ptr VecCacheHit)]
+      (vec-search-raw E im tm qp qlen fetch-k fetch-np (addr raw-n)))
+    (when (!= E.err SQLITE_OK) (free raw-hits) (break))
+    (set! n-surv 0)
+    (for ((var [hi : u64] 0) (and (< hi raw-n) (< n-surv k-u64) (= E.err SQLITE_OK)) (inc! hi))
+      (var [rid : i64] (field (at raw-hits hi) rowid))
+      (var [rlen : u64] 0)
+      (var [rp : (Ptr u8)] sbuf)
+      (var [rc : i32]
+        (if E.tx
+            (mvcc_tx_get E.tx (cast u32 tm.table-id) rid sbuf (size-of sbuf) (addr rlen))
+            (mvcc_engine_get_fast E.db.sdb.engine (cast u32 tm.table-id) rid sbuf (size-of sbuf) (addr rlen))))
+      (while (= rc -2)
+        (when (< hcap (+ rlen 1))
+          (free hbuf)
+          (set! hcap (+ rlen 1))
+          (set! hbuf (cast (Ptr u8) (xmalloc hcap))))
+        (set! rc
+          (if E.tx
+              (mvcc_tx_get E.tx (cast u32 tm.table-id) rid hbuf hcap (addr rlen))
+              (mvcc_engine_get_fast E.db.sdb.engine (cast u32 tm.table-id) rid hbuf hcap (addr rlen))))
+        (set! rp hbuf))
+      (when (volcano-check-page-err E) (break))
+      (when (!= rc 1) (continue))
+      (var [tmp : (Array Val 65)])
+      (var [drc : i32] (decode-table-row-fast tm rid rp rlen wmask #t tmp))
+      (when (!= drc SQLITE_OK) (mvcc_exec_error E drc "corrupt record") (break))
+      (when has-hr (set! (at tmp tm.ncols) (val-int rid)))
+      (var [sc : EvalScope] (init out.cols out.ncols tmp rid (not tm.without-rowid) outer scan-sid))
+      (var [keep : i32] 1)
+      (for ((var [pi : i32] 0) (and (< pi n-res) keep) (inc! pi))
+        (set! keep (eval-where-truthy E (at res-preds pi) (addr sc)))
+        (when (!= E.err SQLITE_OK) (break)))
+      (when (and (= E.err SQLITE_OK) keep)
+        (set! (at surv (post-inc! n-surv)) (at raw-hits hi))))
+    (free raw-hits)
+    (when (!= E.err SQLITE_OK) (break))
+    (var [exhausted : bool]
+      (and (< raw-n fetch-k)
+           (or (!= im.index-kind IDX_KIND_VEC_IVF) (>= fetch-np 4096))))
+    (when (or (>= n-surv k-u64) exhausted) (break))
+    (if (= round 0)
+      (block
+        (set! fetch-k (if (< fetch-k 16384) (* fetch-k 5) 65536))
+        (when (= im.index-kind IDX_KIND_VEC_IVF)
+          (set! fetch-np (if (= fetch-np 0) 16 (if (< fetch-np 2048) (* fetch-np 2) 4096)))))
+      (if (= round 1)
+        (block
+          (set! fetch-k (if (< fetch-k 16384) (* fetch-k 5) 65536))
+          (when (= im.index-kind IDX_KIND_VEC_IVF)
+            (set! fetch-np (if (= fetch-np 0) 32 (if (< fetch-np 1024) (* fetch-np 2) 4096)))))
+        (block
+          (set! fetch-k (if (< fetch-k 65536) 65536 (* fetch-k 4)))
+          (when (= im.index-kind IDX_KIND_VEC_IVF)
+            (set! fetch-np 4096))))))
+  (free hbuf)
+  (when (> n-pushed 64) (free res-preds))
+  (when (!= E.err SQLITE_OK)
+    (free surv)
+    (when qowned (free qp))
+    (val-free (addr qv))
+    (return E.err))
+  ;; Register exact surviving top-K hits in `E.vec-cache` (takes ownership of `surv`)
+  (var [ce : (Ptr VecCacheEntry)]
+    (vec-cache-put E cur-sdb im.engine-idx-id eff-np k-u64 qp qlen surv n-surv))
+  (when qowned (free qp))
+  (val-free (addr qv))
+  (when (= ce.n-hits 0) (return SQLITE_OK))
+  (var [rids : (Ptr i64)] (cast (Ptr i64) (xmalloc (* ce.n-hits (sizeof i64)))))
+  (for ((var [hi : u64] 0) (< hi ce.n-hits) (inc! hi))
+    (set! (at rids hi) (field (at ce.hits hi) rowid)))
+  ;; Residual preds already evaluated -> pass `n-pushed = 0` so we just decode requested columns!
+  (var [rc : i32]
+    (scan-base-table-rowids E tm alias outer null 0 -1 rids ce.n-hits col-mask has-hr out))
+  (free rids)
+  (return rc))
+
+;; Cost-based relational PRE-FILTER for `vec_match` or `HYBRID (fts_match OR vec_match)`:
+;; When a relational B-tree index or bounded PK range narrows candidates to <= VEC_PREFILTER_CUTOFF (2048),
+;; materialize the filtered rows FIRST via `scan-base-table-ex`, score EXACT `f32` vector distances over
+;; ONLY those rows (100% recall!), cache the exact filtered top-K in `E.vec-cache`, and emit survivors!
+(define-fn (scan-base-table-search-prefilter [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [alias : (Ptr u8)]
+                                             [outer : (Ptr EvalScope)] [pushed-preds : (Ptr (Ptr Expr))]
+                                             [n-pushed : i32] [search-pred-idx : i32]
+                                             [fts-im : (Ptr IndexMeta)] [fts-q : (Ptr Expr)]
+                                             [fts-lim : (Ptr Expr)]
+                                             [vec-im : (Ptr IndexMeta)] [vec-q : (Ptr Expr)]
+                                             [vec-k : (Ptr Expr)] [vec-np : (Ptr Expr)]
+                                             [col-mask : u64] [not-indexed : bool]
+                                             [indexed-by : (Ptr u8)] [has-hr : bool]
+                                             [out : (Ptr ResultSet)]) -> i32
+  (var [empty-sc : EvalScope] (init null 0 null 0 #f outer 0))
+  ;; 1. Evaluate vector query, k, and optional nprobe
+  (var [vqv : Val] (eval-expr E vec-q (addr empty-sc)))
+  (when (!= E.err SQLITE_OK) (val-free (addr vqv)) (return E.err))
+  (var [vkv : Val] (eval-expr E vec-k (addr empty-sc)))
+  (when (!= E.err SQLITE_OK) (val-free (addr vqv)) (val-free (addr vkv)) (return E.err))
+  (var [req-np : u32] 0)
+  (when vec-np
+    (var [npv : Val] (eval-expr E vec-np (addr empty-sc)))
+    (when (!= E.err SQLITE_OK)
+      (val-free (addr vqv)) (val-free (addr vkv)) (val-free (addr npv)) (return E.err))
+    (when (!= npv.type SQLITE_NULL)
+      (var [npi : i64] (val-to-i64 (addr npv)))
+      (when (> npi 0) (set! req-np (cast u32 npi))))
+    (val-free (addr npv)))
+  (var [vec-active : bool] (and (!= vqv.type SQLITE_NULL) (!= vkv.type SQLITE_NULL)))
+  (var [k-u64 : u64] 0)
+  (var [qp : (Ptr u8)] null)
+  (var [qlen : u64] 0)
+  (var [qowned : bool] #f)
+  (when vec-active
+    (var [ki : i64] (val-to-i64 (addr vkv)))
+    (if (<= ki 0)
+      (set! vec-active #f)
+      (block
+        (set! k-u64 (cast u64 ki))
+        (var [ex : i32] (vec-extract-f32-from-val (addr vqv) (addr qp) (addr qlen) (addr qowned)))
+        (if (<= ex 0)
+          (block
+            (when (< ex 0) (mvcc_exec_error E SQLITE_ERROR "invalid vector query value"))
+            (set! vec-active #f))
+          (when (!= qlen (* (cast u64 vec-im.vec-dims) 4))
+            (mvcc_exec_error E SQLITE_ERROR "vector query dimension mismatch: expected %u dims, got %llu"
+              vec-im.vec-dims (shr qlen 2))
+            (set! vec-active #f))))))
+  (val-free (addr vkv))
+  (when (!= E.err SQLITE_OK)
+    (when qowned (free qp))
+    (val-free (addr vqv))
+    (return E.err))
+  ;; Optional FTS branch (when hybrid OR-union pre-filter)
+  (var [fce : (Ptr FtsCacheEntry)] null)
+  (when (and fts-im fts-q)
+    (var [fqv : Val] (eval-expr E fts-q (addr empty-sc)))
+    (when (!= E.err SQLITE_OK)
+      (val-free (addr fqv)) (when qowned (free qp)) (val-free (addr vqv)) (return E.err))
+    (var [flim : u64] 0)
+    (var [fts-skip : bool] #f)
+    (when fts-lim
+      (var [flv : Val] (eval-expr E fts-lim (addr empty-sc)))
+      (when (!= E.err SQLITE_OK)
+        (val-free (addr fqv)) (val-free (addr flv)) (when qowned (free qp)) (val-free (addr vqv)) (return E.err))
+      (when (!= flv.type SQLITE_NULL)
+        (var [fli : i64] (val-to-i64 (addr flv)))
+        (if (<= fli 0) (set! fts-skip #t) (set! flim (cast u64 fli))))
+      (val-free (addr flv)))
+    (when (and (!= fqv.type SQLITE_NULL) (not fts-skip))
+      (var [fqtv : Val]
+        (if (= fqv.type SQLITE_TEXT) (val-borrow-ref (addr fqv)) (val-to-text-val (addr fqv))))
+      (set! fce (fts-run-and-cache E fts-im tm (if fqtv.s fqtv.s "") fqtv.len 1.2 0.75 flim #f))
+      (val-free (addr fqtv)))
+    (val-free (addr fqv))
+    (when (!= E.err SQLITE_OK)
+      (when qowned (free qp)) (val-free (addr vqv)) (return E.err)))
+  (when (and (not vec-active) (or (not fce) (= fce.n-hits 0)))
+    (when qowned (free qp))
+    (val-free (addr vqv))
+    (return SQLITE_OK))
+  ;; 2. Collect relational predicates (excluding `search-pred-idx`) and materialize filtered rows!
+  (var [rel-stack : (Array (Ptr Expr) 64)])
+  (var [rel-preds : (Ptr (Ptr Expr))]
+    (if (<= n-pushed 64)
+        rel-stack
+        (cast (Ptr (Ptr Expr)) (xmalloc (* (cast u64 n-pushed) (sizeof (Ptr Expr)))))))
+  (var [n-rel : i32] 0)
+  (for ((var [i : i32] 0) (< i n-pushed) (inc! i))
+    (when (!= i search-pred-idx)
+      (set! (at rel-preds (post-inc! n-rel)) (at pushed-preds i))))
+  (var [vci : i32] (at vec-im.col-idxs 0))
+  (var [rel-mask : u64] col-mask)
+  (when (and (>= vci 0) (< vci 64))
+    (bitor! rel-mask (shl (u64 1) vci)))
+  (var [rel-rs : ResultSet])
+  (var [rrc : i32]
+    (scan-base-table-ex E tm alias outer rel-preds n-rel rel-mask not-indexed indexed-by has-hr (addr rel-rs)))
+  (when (> n-pushed 64) (free rel-preds))
+  (when (!= rrc SQLITE_OK)
+    (rs-free (addr rel-rs))
+    (when qowned (free qp))
+    (val-free (addr vqv))
+    (return rrc))
+  ;; 3. Score exact `f32` vector distances across ONLY the `rel-rs` rows (100% recall!)
+  (var [vce : (Ptr VecCacheEntry)] null)
+  (when (and vec-active (> rel-rs.nrows 0) (>= vci 0) (< vci tm.ncols))
+    (var [scored : (Ptr VecCacheHit)]
+      (cast (Ptr VecCacheHit) (xmalloc (* rel-rs.nrows (sizeof VecCacheHit)))))
+    (var [ns : u64] 0)
+    (for ((var [r : u64] 0) (< r rel-rs.nrows) (inc! r))
+      (var [row : (Ptr Val)] (field (at rel-rs.rows r) vals))
+      (var [vp : (Ptr u8)] null)
+      (var [vlen : u64] 0)
+      (var [vown : bool] #f)
+      (var [ex : i32] (vec-extract-f32-from-val (addr (at row vci)) (addr vp) (addr vlen) (addr vown)))
+      (when (and (= ex 1) (= vlen qlen))
+        (var [d : f64] (mvcc_vec_distance qp qlen vp vlen vec-im.vec-metric))
+        (set! (field (at scored ns) rowid) (field (at rel-rs.rows r) rowid))
+        (set! (field (at scored ns) dist) d)
+        (set! (field (at scored ns) rank) 0)
+        (inc! ns))
+      (when vown (free vp)))
+    (when (> ns 1) (vec-hits-sort-by-dist scored ns))
+    (var [kept : u64] (if (> ns k-u64) k-u64 ns))
+    (var [cur-sdb : (Ptr SharedDb)] (if (and E E.db) E.db.sdb null))
+    (var [eff-np : u32]
+      (if (= vec-im.index-kind IDX_KIND_VEC_IVF)
+          (if (> req-np 0) req-np vec-im.vec-nprobe)
+          0))
+    (set! vce (vec-cache-put E cur-sdb vec-im.engine-idx-id eff-np k-u64 qp qlen scored kept)))
+  (when qowned (free qp))
+  (val-free (addr vqv))
+  ;; 4. Transfer matching rows from `rel-rs` into `out` (zero Val deep-copy!)
+  (for ((var [r : u64] 0) (< r rel-rs.nrows) (inc! r))
+    (var [rid : i64] (field (at rel-rs.rows r) rowid))
+    (var [in-vec : bool] (and (!= vce null) (!= (vec-cache-lookup-rowid vce rid) null)))
+    (var [in-fts : bool] (and (!= fce null) (!= (fts-cache-lookup-rowid fce rid) null)))
+    (when (or in-vec in-fts)
+      (var [src : (Ptr Val)] (field (at rel-rs.rows r) vals))
+      (var [dst : (Ptr Val)] (rs-alloc-row out rid (field (at rel-rs.rows r) has-rowid)))
+      (for ((var [c : i32] 0) (< c out.ncols) (inc! c))
+        (set! (at dst c) (at src c))
+        (set! (at src c) (val-null)))))
+  (rs-free (addr rel-rs))
+  (return SQLITE_OK))
+
+;; Indexed Hybrid OR-Union base-table scan (`fts_match(...) OR vec_match(...)`):
+;; executes both indexes once (populating both caches for `hybrid_rrf` / `fts_rank` / `vec_rank`),
+;; deduplicates `fts_hits U vec_hits`, and point-fetches ONLY those rowids from `tm`!
+(define-fn (scan-base-table-hybrid-or [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [alias : (Ptr u8)]
+                                      [outer : (Ptr EvalScope)] [pushed-preds : (Ptr (Ptr Expr))]
+                                      [n-pushed : i32] [or-pred-idx : i32]
+                                      [fts-im : (Ptr IndexMeta)] [fts-q : (Ptr Expr)]
+                                      [fts-lim : (Ptr Expr)]
+                                      [vec-im : (Ptr IndexMeta)] [vec-q : (Ptr Expr)] [vec-k : (Ptr Expr)]
+                                      [vec-np : (Ptr Expr)]
+                                      [col-mask : u64] [has-hr : bool]
+                                      [out : (Ptr ResultSet)]) -> i32
+  (var [empty-sc : EvalScope] (init null 0 null 0 #f outer 0))
+  ;; 1. Run FTS branch
+  (var [fce : (Ptr FtsCacheEntry)] null)
+  (var [fqv : Val] (eval-expr E fts-q (addr empty-sc)))
+  (when (!= E.err SQLITE_OK) (val-free (addr fqv)) (return E.err))
+  (var [flim : u64] 0)
+  (var [fts-skip : bool] #f)
+  (when fts-lim
+    (var [flv : Val] (eval-expr E fts-lim (addr empty-sc)))
+    (when (!= E.err SQLITE_OK) (val-free (addr fqv)) (val-free (addr flv)) (return E.err))
+    (when (!= flv.type SQLITE_NULL)
+      (var [fli : i64] (val-to-i64 (addr flv)))
+      (if (<= fli 0) (set! fts-skip #t) (set! flim (cast u64 fli))))
+    (val-free (addr flv)))
+  (when (and (!= fqv.type SQLITE_NULL) (not fts-skip))
+    (var [fqtv : Val]
+      (if (= fqv.type SQLITE_TEXT) (val-borrow-ref (addr fqv)) (val-to-text-val (addr fqv))))
+    (set! fce (fts-run-and-cache E fts-im tm (if fqtv.s fqtv.s "") fqtv.len 1.2 0.75 flim #f))
+    (val-free (addr fqtv)))
+  (val-free (addr fqv))
+  (when (!= E.err SQLITE_OK) (return E.err))
+  ;; 2. Run Vector branch
+  (var [vce : (Ptr VecCacheEntry)] null)
+  (var [vqv : Val] (eval-expr E vec-q (addr empty-sc)))
+  (when (!= E.err SQLITE_OK) (val-free (addr vqv)) (return E.err))
+  (var [vkv : Val] (eval-expr E vec-k (addr empty-sc)))
+  (when (!= E.err SQLITE_OK) (val-free (addr vqv)) (val-free (addr vkv)) (return E.err))
+  (var [req-np : u32] 0)
+  (when vec-np
+    (var [npv : Val] (eval-expr E vec-np (addr empty-sc)))
+    (when (!= E.err SQLITE_OK)
+      (val-free (addr vqv)) (val-free (addr vkv)) (val-free (addr npv)) (return E.err))
+    (when (!= npv.type SQLITE_NULL)
+      (var [npi : i64] (val-to-i64 (addr npv)))
+      (when (> npi 0) (set! req-np (cast u32 npi))))
+    (val-free (addr npv)))
+  (when (and (!= vqv.type SQLITE_NULL) (!= vkv.type SQLITE_NULL))
+    (var [ki : i64] (val-to-i64 (addr vkv)))
+    (when (> ki 0)
+      (var [qp : (Ptr u8)] null)
+      (var [qlen : u64] 0)
+      (var [qowned : bool] #f)
+      (var [ex : i32] (vec-extract-f32-from-val (addr vqv) (addr qp) (addr qlen) (addr qowned)))
+      (if (<= ex 0)
+        (when (< ex 0) (mvcc_exec_error E SQLITE_ERROR "invalid vector query value"))
+        (set! vce (vec-run-and-cache E vec-im tm qp qlen (cast u64 ki) req-np)))
+      (when qowned (free qp))))
+  (val-free (addr vqv))
+  (val-free (addr vkv))
+  (when (!= E.err SQLITE_OK) (return E.err))
+  ;; 3. Build deduplicated union of FTS rowids + Vector rowids
+  (var [nf : u64] (if fce fce.n-hits 0))
+  (var [nv : u64] (if vce vce.n-hits 0))
+  (var [max-u : u64] (+ nf nv))
+  (when (= max-u 0) (return SQLITE_OK))
+  (var [rids : (Ptr i64)] (cast (Ptr i64) (xmalloc (* max-u (sizeof i64)))))
+  (var [nr : u64] 0)
+  (for ((var [i : u64] 0) (< i nf) (inc! i))
+    (set! (at rids (post-inc! nr)) (field (at fce.hits i) rowid)))
+  (for ((var [i : u64] 0) (< i nv) (inc! i))
+    (var [rid : i64] (field (at vce.hits i) rowid))
+    (when (or (not fce) (not (fts-cache-lookup-rowid fce rid)))
+      (set! (at rids (post-inc! nr)) rid)))
+  (var [rc : i32]
+    (scan-base-table-rowids E tm alias outer pushed-preds n-pushed or-pred-idx rids nr
+      col-mask has-hr out))
+  (free rids)
+  (return rc))
+
+;; Helper: parse optional metric name arg (`'cosine'`=0, `'l2'`=1, `'dot'`=2, `'hamming'`=3).
+(define-fn (vec-parse-metric-arg [v : (Ptr Val)] [def-m : u8]) -> u8
+  (when (or (not v) (= v.type SQLITE_NULL)) (return def-m))
+  (when (and (= v.type SQLITE_TEXT) v.s)
+    (when (ci-eq v.s "cosine") (return VEC_METRIC_COSINE))
+    (when (or (ci-eq v.s "l2") (ci-eq v.s "euclidean")) (return VEC_METRIC_L2))
+    (when (or (ci-eq v.s "dot") (ci-eq v.s "ip")) (return VEC_METRIC_DOT))
+    (when (ci-eq v.s "hamming") (return VEC_METRIC_HAMMING)))
+  (return def-m))
+
+;; Evaluate built-in Vector SQL scalar functions.
+;; Returns `#t` if `fn-name` was handled (setting `*out-val` or `E.err`), `#f` otherwise.
+(define-fn (try-eval-vec-func [E : (Ptr ExecEnv)] [fn-name : (Ptr u8)]
+                              [args : (Ptr Val)] [argc : i32] [sc : (Ptr EvalScope)]
+                              [out-val : (Ptr Val)]) -> bool
+  (when (not fn-name) (return #f))
+
+  ;; 1. `vec_f32(x)` -> packed LE f32 BLOB
+  (when (ci-eq fn-name "vec_f32")
+    (when (!= argc 1)
+      (mvcc_exec_error E SQLITE_ERROR "vec_f32() requires 1 argument")
+      (return #t))
+    (var [vp : (Ptr u8)] null)
+    (var [vlen : u64] 0)
+    (var [owned : bool] #f)
+    (var [ex : i32] (vec-extract-f32-from-val (addr (at args 0)) (addr vp) (addr vlen) (addr owned)))
+    (when (= ex 0) (set! (deref out-val) (val-null)) (return #t))
+    (when (< ex 0)
+      (mvcc_exec_error E SQLITE_ERROR "invalid vector literal for vec_f32()")
+      (return #t))
+    (set! (deref out-val) (val-blob vp vlen))
+    (when owned (free vp))
+    (return #t))
+
+  ;; 2. `vec_to_json(v)` -> JSON array TEXT
+  (when (ci-eq fn-name "vec_to_json")
+    (when (!= argc 1)
+      (mvcc_exec_error E SQLITE_ERROR "vec_to_json() requires 1 argument")
+      (return #t))
+    (var [vp : (Ptr u8)] null)
+    (var [vlen : u64] 0)
+    (var [owned : bool] #f)
+    (var [ex : i32] (vec-extract-f32-from-val (addr (at args 0)) (addr vp) (addr vlen) (addr owned)))
+    (when (= ex 0) (set! (deref out-val) (val-null)) (return #t))
+    (when (< ex 0)
+      (mvcc_exec_error E SQLITE_ERROR "invalid vector for vec_to_json()")
+      (return #t))
+    (var [sbuf : (Array u8 512)])
+    (var [olen : u64] 0)
+    (var [rc : i32] (mvcc_vec_format_json vp vlen sbuf (size-of sbuf) (addr olen)))
+    (if (= rc -2)
+      (block
+        (var [hb : (Ptr u8)] (cast (Ptr u8) (xmalloc (+ olen 1))))
+        (mvcc_vec_format_json vp vlen hb olen (addr olen))
+        (set! (deref out-val) (val-text-len hb olen))
+        (free hb))
+      (if (= rc 0)
+        (set! (deref out-val) (val-text-len sbuf olen))
+        (mvcc_exec_error E SQLITE_ERROR "invalid vector for vec_to_json()")))
+    (when owned (free vp))
+    (return #t))
+
+  ;; 3. `vec_dims(v)` -> dimension count (INTEGER)
+  (when (ci-eq fn-name "vec_dims")
+    (when (!= argc 1)
+      (mvcc_exec_error E SQLITE_ERROR "vec_dims() requires 1 argument")
+      (return #t))
+    (var [vp : (Ptr u8)] null)
+    (var [vlen : u64] 0)
+    (var [owned : bool] #f)
+    (var [ex : i32] (vec-extract-f32-from-val (addr (at args 0)) (addr vp) (addr vlen) (addr owned)))
+    (when (= ex 0) (set! (deref out-val) (val-null)) (return #t))
+    (when (< ex 0)
+      (mvcc_exec_error E SQLITE_ERROR "invalid vector for vec_dims()")
+      (return #t))
+    (set! (deref out-val) (val-int (mvcc_vec_dims vlen)))
+    (when owned (free vp))
+    (return #t))
+
+  ;; 4. `vec_norm(v)` -> L2 norm (REAL)
+  (when (ci-eq fn-name "vec_norm")
+    (when (!= argc 1)
+      (mvcc_exec_error E SQLITE_ERROR "vec_norm() requires 1 argument")
+      (return #t))
+    (var [vp : (Ptr u8)] null)
+    (var [vlen : u64] 0)
+    (var [owned : bool] #f)
+    (var [ex : i32] (vec-extract-f32-from-val (addr (at args 0)) (addr vp) (addr vlen) (addr owned)))
+    (when (= ex 0) (set! (deref out-val) (val-null)) (return #t))
+    (when (< ex 0)
+      (mvcc_exec_error E SQLITE_ERROR "invalid vector for vec_norm()")
+      (return #t))
+    (set! (deref out-val) (val-real (mvcc_vec_norm vp vlen)))
+    (when owned (free vp))
+    (return #t))
+
+  ;; 5. `vec_normalize(v)` -> L2-normalized f32 BLOB
+  (when (ci-eq fn-name "vec_normalize")
+    (when (!= argc 1)
+      (mvcc_exec_error E SQLITE_ERROR "vec_normalize() requires 1 argument")
+      (return #t))
+    (var [vp : (Ptr u8)] null)
+    (var [vlen : u64] 0)
+    (var [owned : bool] #f)
+    (var [ex : i32] (vec-extract-f32-from-val (addr (at args 0)) (addr vp) (addr vlen) (addr owned)))
+    (when (= ex 0) (set! (deref out-val) (val-null)) (return #t))
+    (when (< ex 0)
+      (mvcc_exec_error E SQLITE_ERROR "invalid vector for vec_normalize()")
+      (return #t))
+    (var [out-buf : (Ptr u8)] (cast (Ptr u8) (xmalloc vlen)))
+    (var [olen : u64] 0)
+    (mvcc_vec_normalize vp vlen out-buf vlen (addr olen))
+    (set! (deref out-val) (val-blob out-buf olen))
+    (free out-buf)
+    (when owned (free vp))
+    (return #t))
+
+  ;; 6. Quantization encoders: `vec_f16(v)`, `vec_sq8(v)`, `vec_bit(v)`
+  (when (or (ci-eq fn-name "vec_f16") (ci-eq fn-name "vec_sq8") (ci-eq fn-name "vec_bit"))
+    (when (!= argc 1)
+      (mvcc_exec_error E SQLITE_ERROR "%s() requires 1 argument" fn-name)
+      (return #t))
+    (var [vp : (Ptr u8)] null)
+    (var [vlen : u64] 0)
+    (var [owned : bool] #f)
+    (var [ex : i32] (vec-extract-f32-from-val (addr (at args 0)) (addr vp) (addr vlen) (addr owned)))
+    (when (= ex 0) (set! (deref out-val) (val-null)) (return #t))
+    (when (< ex 0)
+      (mvcc_exec_error E SQLITE_ERROR "invalid vector for %s()" fn-name)
+      (return #t))
+    (var [q : u8]
+      (if (ci-eq fn-name "vec_f16") VEC_QUANT_F16
+          (if (ci-eq fn-name "vec_sq8") VEC_QUANT_SQ8 VEC_QUANT_BIT)))
+    (var [cap : u64] (+ vlen 64))
+    (var [buf : (Ptr u8)] (cast (Ptr u8) (xmalloc cap)))
+    (var [olen : u64] 0)
+    (var [rc : i32] (mvcc_vec_encode_quant vp vlen q buf cap (addr olen)))
+    (when (= rc -2)
+      (free buf)
+      (set! buf (cast (Ptr u8) (xmalloc (+ olen 1))))
+      (set! rc (mvcc_vec_encode_quant vp vlen q buf olen (addr olen))))
+    (if (= rc 0)
+      (set! (deref out-val) (val-blob buf olen))
+      (mvcc_exec_error E SQLITE_ERROR "vector quantization failed"))
+    (free buf)
+    (when owned (free vp))
+    (return #t))
+
+  ;; 7. Quantization decoders: `vec_from_f16(b)`, `vec_from_sq8(b)`
+  (when (or (ci-eq fn-name "vec_from_f16") (ci-eq fn-name "vec_from_sq8"))
+    (when (!= argc 1)
+      (mvcc_exec_error E SQLITE_ERROR "%s() requires 1 argument" fn-name)
+      (return #t))
+    (var [a0 : (Ptr Val)] (addr (at args 0)))
+    (when (= a0.type SQLITE_NULL) (set! (deref out-val) (val-null)) (return #t))
+    (when (or (!= a0.type SQLITE_BLOB) (not a0.s) (= a0.len 0))
+      (mvcc_exec_error E SQLITE_ERROR "invalid quantized blob for %s()" fn-name)
+      (return #t))
+    (var [q : u8] (if (ci-eq fn-name "vec_from_f16") VEC_QUANT_F16 VEC_QUANT_SQ8))
+    (var [cap : u64] (* a0.len 4))
+    (var [buf : (Ptr u8)] (cast (Ptr u8) (xmalloc (if (> cap 16) cap 16))))
+    (var [olen : u64] 0)
+    (var [rc : i32] (mvcc_vec_decode_quant a0.s a0.len q buf (if (> cap 16) cap 16) (addr olen)))
+    (when (= rc -2)
+      (free buf)
+      (set! buf (cast (Ptr u8) (xmalloc (+ olen 1))))
+      (set! rc (mvcc_vec_decode_quant a0.s a0.len q buf olen (addr olen))))
+    (if (= rc 0)
+      (set! (deref out-val) (val-blob buf olen))
+      (mvcc_exec_error E SQLITE_ERROR "invalid quantized blob for %s()" fn-name))
+    (free buf)
+    (return #t))
+
+  ;; 8. Pairwise `f32` functions: `vec_dot`, `vec_distance_cosine`, `vec_distance_l2`, `vec_distance_dot`
+  (when (or (ci-eq fn-name "vec_dot")
+            (ci-eq fn-name "vec_distance_cosine")
+            (ci-eq fn-name "vec_distance_l2")
+            (ci-eq fn-name "vec_distance_dot"))
+    (when (!= argc 2)
+      (mvcc_exec_error E SQLITE_ERROR "%s() requires 2 arguments" fn-name)
+      (return #t))
+    (var [ap : (Ptr u8)] null) (var [alen : u64] 0) (var [aown : bool] #f)
+    (var [bp : (Ptr u8)] null) (var [blen : u64] 0) (var [bown : bool] #f)
+    (var [ea : i32] (vec-extract-f32-from-val (addr (at args 0)) (addr ap) (addr alen) (addr aown)))
+    (var [eb : i32] (vec-extract-f32-from-val (addr (at args 1)) (addr bp) (addr blen) (addr bown)))
+    (when (or (= ea 0) (= eb 0))
+      (when aown (free ap))
+      (when bown (free bp))
+      (set! (deref out-val) (val-null))
+      (return #t))
+    (when (or (< ea 0) (< eb 0))
+      (when aown (free ap))
+      (when bown (free bp))
+      (mvcc_exec_error E SQLITE_ERROR "invalid vector argument for %s()" fn-name)
+      (return #t))
+    (when (!= alen blen)
+      (when aown (free ap))
+      (when bown (free bp))
+      (mvcc_exec_error E SQLITE_ERROR "vector dimension mismatch in %s(): %llu vs %llu"
+        fn-name (shr alen 2) (shr blen 2))
+      (return #t))
+    (var [d : f64]
+      (if (ci-eq fn-name "vec_dot")
+          (mvcc_vec_dot ap alen bp blen)
+          (mvcc_vec_distance ap alen bp blen
+            (if (ci-eq fn-name "vec_distance_l2") VEC_METRIC_L2
+                (if (ci-eq fn-name "vec_distance_dot") VEC_METRIC_DOT VEC_METRIC_COSINE)))))
+    (when aown (free ap))
+    (when bown (free bp))
+    (set! (deref out-val) (val-real d))
+    (return #t))
+
+  ;; 9. `vec_distance_hamming(a, b)` -> exact bit Hamming distance across raw BLOBs
+  (when (ci-eq fn-name "vec_distance_hamming")
+    (when (!= argc 2)
+      (mvcc_exec_error E SQLITE_ERROR "vec_distance_hamming() requires 2 arguments")
+      (return #t))
+    (var [a0 : (Ptr Val)] (addr (at args 0)))
+    (var [a1 : (Ptr Val)] (addr (at args 1)))
+    (when (or (= a0.type SQLITE_NULL) (= a1.type SQLITE_NULL))
+      (set! (deref out-val) (val-null))
+      (return #t))
+    (when (or (!= a0.type SQLITE_BLOB) (!= a1.type SQLITE_BLOB) (!= a0.len a1.len))
+      (mvcc_exec_error E SQLITE_ERROR "vec_distance_hamming() requires equal-length BLOBs")
+      (return #t))
+    (var [pa : (Ptr u8)] (if (and a0.s (> a0.len 0)) a0.s (addr g_empty_byte)))
+    (var [pb : (Ptr u8)] (if (and a1.s (> a1.len 0)) a1.s (addr g_empty_byte)))
+    (set! (deref out-val)
+      (val-int (cast i64 (mvcc_vec_distance pa a0.len pb a1.len VEC_METRIC_HAMMING))))
+    (return #t))
+
+  ;; 10. Quantized distance functions: `vec_distance_sq8(a, b [, metric])` / `vec_distance_bit(a, b [, metric])`
+  (when (or (ci-eq fn-name "vec_distance_sq8") (ci-eq fn-name "vec_distance_bit"))
+    (when (or (< argc 2) (> argc 3))
+      (mvcc_exec_error E SQLITE_ERROR "%s() requires 2 or 3 arguments" fn-name)
+      (return #t))
+    (var [a0 : (Ptr Val)] (addr (at args 0)))
+    (var [a1 : (Ptr Val)] (addr (at args 1)))
+    (when (or (= a0.type SQLITE_NULL) (= a1.type SQLITE_NULL))
+      (set! (deref out-val) (val-null))
+      (return #t))
+    (when (or (!= a0.type SQLITE_BLOB) (!= a1.type SQLITE_BLOB) (not a0.s) (not a1.s)
+              (<= a0.len 16) (!= a0.len a1.len))
+      (mvcc_exec_error E SQLITE_ERROR "%s() requires matching quantized vector BLOBs" fn-name)
+      (return #t))
+    (var [m : u8]
+      (if (= argc 3) (vec-parse-metric-arg (addr (at args 2)) VEC_METRIC_COSINE) VEC_METRIC_COSINE))
+    (var [q : u8] (if (ci-eq fn-name "vec_distance_sq8") VEC_QUANT_SQ8 VEC_QUANT_BIT))
+    (set! (deref out-val) (val-real (mvcc_vec_distance_quant a0.s a0.len a1.s a1.len m q)))
+    (return #t))
+
+  ;; 11. `vec_match(index_name, query_vec, k [, nprobe])` or `vec_match(index_name, rowid, query_vec, k [, nprobe])`
+  (when (ci-eq fn-name "vec_match")
+    (when (or (< argc 3) (> argc 5))
+      (mvcc_exec_error E SQLITE_ERROR "vec_match() requires 3 to 5 arguments")
+      (return #t))
+    (var [has-explicit-rid : bool]
+      (or (= argc 5) (and (= argc 4) (= (field (at args 1) type) SQLITE_INTEGER))))
+    (var [a-idx : (Ptr Val)] (addr (at args 0)))
+    (var [a-q : (Ptr Val)] (addr (at args (if has-explicit-rid 2 1))))
+    (var [a-k : (Ptr Val)] (addr (at args (if has-explicit-rid 3 2))))
+    (var [np-idx : i32] (if has-explicit-rid 4 3))
+    (var [req-np : u32] 0)
+    (when (and (< np-idx argc) (!= (field (at args np-idx) type) SQLITE_NULL))
+      (var [npi : i64] (val-to-i64 (addr (at args np-idx))))
+      (when (> npi 0) (set! req-np (cast u32 npi))))
+    (when (or (= a-idx.type SQLITE_NULL) (= a-q.type SQLITE_NULL) (= a-k.type SQLITE_NULL))
+      (set! (deref out-val) (val-null))
+      (return #t))
+    (var [ki : i64] (val-to-i64 a-k))
+    (when (<= ki 0)
+      (set! (deref out-val) (val-int 0))
+      (return #t))
+    (var [rid : i64] 0)
+    (if has-explicit-rid
+      (block
+        (when (= (field (at args 1) type) SQLITE_NULL)
+          (set! (deref out-val) (val-int 0))
+          (return #t))
+        (set! rid (val-to-i64 (addr (at args 1)))))
+      (when (not (fts-scope-rowid sc (addr rid)))
+        (set! (deref out-val) (val-int 0))
+        (return #t)))
+    (var [itv : Val]
+      (if (= a-idx.type SQLITE_TEXT) (val-borrow-ref a-idx) (val-to-text-val a-idx)))
+    (var [tm : (Ptr TableMeta)] null)
+    (var [tsdb : (Ptr SharedDb)] null)
+    (var [ttx : (Ptr TxState)] null)
+    (var [im : (Ptr IndexMeta)]
+      (vec-find-index-ex E (if itv.s itv.s "") (addr tm) (addr tsdb) (addr ttx)))
+    (when (not im)
+      (mvcc_exec_error E SQLITE_ERROR "no such vector index: %s" (if itv.s itv.s ""))
+      (val-free (addr itv))
+      (return #t))
+    (val-free (addr itv))
+    (var [qp : (Ptr u8)] null) (var [qlen : u64] 0) (var [qown : bool] #f)
+    (var [ex : i32] (vec-extract-f32-from-val a-q (addr qp) (addr qlen) (addr qown)))
+    (when (<= ex 0)
+      (when (< ex 0) (mvcc_exec_error E SQLITE_ERROR "invalid vector query for vec_match()"))
+      (return #t))
+    (var [ce : (Ptr VecCacheEntry)]
+      (vec-run-and-cache-target E tsdb ttx im tm qp qlen (cast u64 ki) req-np))
+    (when qown (free qp))
+    (when (!= E.err SQLITE_OK) (return #t))
+    (var [hit : (Ptr VecCacheHit)] (vec-cache-lookup-rowid ce rid))
+    (set! (deref out-val) (val-int (if hit 1 0)))
+    (return #t))
+
+  ;; 12. `vec_rank(index_name, query_vec, k [, nprobe])` -> 1-based ordinal rank or NULL
+  (when (ci-eq fn-name "vec_rank")
+    (when (and (!= argc 3) (!= argc 4))
+      (mvcc_exec_error E SQLITE_ERROR "vec_rank() requires 3 or 4 arguments")
+      (return #t))
+    (var [a-idx : (Ptr Val)] (addr (at args 0)))
+    (var [a-q : (Ptr Val)] (addr (at args 1)))
+    (var [a-k : (Ptr Val)] (addr (at args 2)))
+    (var [req-np : u32] 0)
+    (when (and (= argc 4) (!= (field (at args 3) type) SQLITE_NULL))
+      (var [npi : i64] (val-to-i64 (addr (at args 3))))
+      (when (> npi 0) (set! req-np (cast u32 npi))))
+    (when (or (= a-idx.type SQLITE_NULL) (= a-q.type SQLITE_NULL) (= a-k.type SQLITE_NULL))
+      (set! (deref out-val) (val-null))
+      (return #t))
+    (var [ki : i64] (val-to-i64 a-k))
+    (when (<= ki 0)
+      (set! (deref out-val) (val-null))
+      (return #t))
+    (var [itv : Val]
+      (if (= a-idx.type SQLITE_TEXT) (val-borrow-ref a-idx) (val-to-text-val a-idx)))
+    (var [tm : (Ptr TableMeta)] null)
+    (var [tsdb : (Ptr SharedDb)] null)
+    (var [ttx : (Ptr TxState)] null)
+    (var [im : (Ptr IndexMeta)]
+      (vec-find-index-ex E (if itv.s itv.s "") (addr tm) (addr tsdb) (addr ttx)))
+    (when (not im)
+      (mvcc_exec_error E SQLITE_ERROR "no such vector index: %s" (if itv.s itv.s ""))
+      (val-free (addr itv))
+      (return #t))
+    (val-free (addr itv))
+    (var [qp : (Ptr u8)] null) (var [qlen : u64] 0) (var [qown : bool] #f)
+    (var [ex : i32] (vec-extract-f32-from-val a-q (addr qp) (addr qlen) (addr qown)))
+    (when (<= ex 0)
+      (when (< ex 0) (mvcc_exec_error E SQLITE_ERROR "invalid vector query for vec_rank()"))
+      (return #t))
+    (var [ce : (Ptr VecCacheEntry)]
+      (vec-run-and-cache-target E tsdb ttx im tm qp qlen (cast u64 ki) req-np))
+    (when qown (free qp))
+    (when (!= E.err SQLITE_OK) (return #t))
+    (var [rid : i64] 0)
+    (if (fts-scope-rowid sc (addr rid))
+      (block
+        (var [hit : (Ptr VecCacheHit)] (vec-cache-lookup-rowid ce rid))
+        (set! (deref out-val) (if hit (val-int hit.rank) (val-null))))
+      (set! (deref out-val) (val-null)))
+    (return #t))
+
+  ;; 13. `vec_distance(index_name, query_vec [, k [, nprobe]])` -> distance for current row
+  (when (ci-eq fn-name "vec_distance")
+    (when (or (< argc 2) (> argc 4))
+      (mvcc_exec_error E SQLITE_ERROR "vec_distance() requires 2 to 4 arguments")
+      (return #t))
+    (var [a-idx : (Ptr Val)] (addr (at args 0)))
+    (var [a-q : (Ptr Val)] (addr (at args 1)))
+    (when (or (= a-idx.type SQLITE_NULL) (= a-q.type SQLITE_NULL))
+      (set! (deref out-val) (val-null))
+      (return #t))
+    (var [itv : Val]
+      (if (= a-idx.type SQLITE_TEXT) (val-borrow-ref a-idx) (val-to-text-val a-idx)))
+    (var [tm : (Ptr TableMeta)] null)
+    (var [tsdb : (Ptr SharedDb)] null)
+    (var [ttx : (Ptr TxState)] null)
+    (var [im : (Ptr IndexMeta)]
+      (vec-find-index-ex E (if itv.s itv.s "") (addr tm) (addr tsdb) (addr ttx)))
+    (when (not im)
+      (mvcc_exec_error E SQLITE_ERROR "no such vector index: %s" (if itv.s itv.s ""))
+      (val-free (addr itv))
+      (return #t))
+    (val-free (addr itv))
+    (var [qp : (Ptr u8)] null) (var [qlen : u64] 0) (var [qown : bool] #f)
+    (var [ex : i32] (vec-extract-f32-from-val a-q (addr qp) (addr qlen) (addr qown)))
+    (when (<= ex 0)
+      (when (< ex 0) (mvcc_exec_error E SQLITE_ERROR "invalid vector query for vec_distance()"))
+      (return #t))
+    (var [rid : i64] 0)
+    (when (not (fts-scope-rowid sc (addr rid)))
+      (when qown (free qp))
+      (set! (deref out-val) (val-null))
+      (return #t))
+    (if (>= argc 3)
+      (block
+        (when (= (field (at args 2) type) SQLITE_NULL)
+          (when qown (free qp))
+          (set! (deref out-val) (val-null))
+          (return #t))
+        (var [ki : i64] (val-to-i64 (addr (at args 2))))
+        (when (<= ki 0)
+          (when qown (free qp))
+          (set! (deref out-val) (val-null))
+          (return #t))
+        (var [req-np : u32] 0)
+        (when (and (= argc 4) (!= (field (at args 3) type) SQLITE_NULL))
+          (var [npi : i64] (val-to-i64 (addr (at args 3))))
+          (when (> npi 0) (set! req-np (cast u32 npi))))
+        (var [ce : (Ptr VecCacheEntry)]
+          (vec-run-and-cache-target E tsdb ttx im tm qp qlen (cast u64 ki) req-np))
+        (when qown (free qp))
+        (when (!= E.err SQLITE_OK) (return #t))
+        (var [hit : (Ptr VecCacheHit)] (vec-cache-lookup-rowid ce rid))
+        (set! (deref out-val) (if hit (val-real hit.dist) (val-null)))
+        (return #t))
+      ;; 2-arg form: check any cached top-K entry first, else compute exact row distance directly!
+      (block
+        (var [ce : (Ptr VecCacheEntry)]
+          (vec-cache-find-any-k E (if tsdb tsdb E.db.sdb) im.engine-idx-id qp qlen))
+        (when ce
+          (var [hit : (Ptr VecCacheHit)] (vec-cache-lookup-rowid ce rid))
+          (when hit
+            (when qown (free qp))
+            (set! (deref out-val) (val-real hit.dist))
+            (return #t)))
+        (when (!= qlen (* (cast u64 im.vec-dims) 4))
+          (when qown (free qp))
+          (mvcc_exec_error E SQLITE_ERROR "vector query dimension mismatch: expected %u dims, got %llu"
+            im.vec-dims (shr qlen 2))
+          (return #t))
+        (if (not tm)
+          (set! (deref out-val) (val-null))
+          (block
+            (var [prev-sdb : (Ptr SharedDb)] E.db.sdb)
+            (var [prev-tx : (Ptr TxState)] E.tx)
+            (when tsdb (set! E.db.sdb tsdb))
+            (set! E.tx ttx)
+            (var [ci : i32] (at im.col-idxs 0))
+            (var [cmask : u64] (if (and (>= ci 0) (< ci 64)) (shl (u64 1) ci) 0))
+            (var [edist : f64] 0.0)
+            (var [rrc : i32] (vec-exact-row-dist E tm im rid qp qlen cmask (addr edist)))
+            (set! E.db.sdb prev-sdb)
+            (set! E.tx prev-tx)
+            (if (= rrc 1)
+              (set! (deref out-val) (val-real edist))
+              (set! (deref out-val) (val-null)))))
+        (when qown (free qp))
+        (return #t))))
+
+  (return #f))

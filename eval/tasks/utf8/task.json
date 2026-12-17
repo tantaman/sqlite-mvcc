@@ -1,0 +1,17 @@
+{
+  "id": "utf8",
+  "title": "UTF-8 validation",
+  "difficulty": "medium",
+  "tags": ["text", "parsing", "bounds", "throughput"],
+  "api": [
+    {"name": "utf8_validate", "ret": "i64",
+     "params": [{"name": "s", "type": "in:u8", "len": "len"}, {"name": "len", "type": "u64"}],
+     "doc": "If s[0..len) is valid UTF-8, returns the number of code points. Otherwise returns\n-(1 + i), where i is the byte offset at which the first ill-formed sequence starts."}
+  ],
+  "followup_api": [
+    {"name": "utf8_to_utf16", "ret": "i64",
+     "params": [{"name": "s", "type": "in:u8", "len": "len"}, {"name": "len", "type": "u64"},
+                {"name": "out", "type": "out:u16", "len": "cap"}, {"name": "cap", "type": "u64"}],
+     "doc": "Transcodes UTF-8 to UTF-16 code units. Returns the number of units written, -1 if the\ninput is not valid UTF-8 (checked first), or -2 if the output does not fit in cap units."}
+  ]
+}

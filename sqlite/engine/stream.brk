@@ -1,0 +1,284 @@
+;; Plan lifetimes, rebinding and streaming results.
+
+(define-fn (volcano-range-filter [p : (Ptr Expr)] [range : (Ptr Expr)] [seen : (Ptr bool)]) -> bool
+  (when (not p) (return #t))
+  (when (= p range)
+    (set! (deref seen) #t)
+    (return #t))
+  (when (!= p.kind EXPR_BIN) (return #f))
+  (when (= p.op TOK_AND)
+    (return (and (volcano-range-filter p.a range seen) (volcano-range-filter p.b range seen))))
+  (return (and (= p.op TOK_EQ) (= p.a.kind EXPR_COL) (= p.b.kind EXPR_COL))))
+
+;; Check the source of the candidate selected during compilation. Reject
+;; additional predicates folded into the plan with an old binding, even
+;; if they left no executable filter. Bedrock checks the compiled shape.
+(define-fn (volcano-note-range [stmt : (Ptr sqlite3_stmt)] [p : (Ptr Expr)] [s : (Ptr SelectStmt)]) -> Unit
+  (var [vp : (Ptr VolcanoPlan)] (addr stmt.volcano))
+  (var [db : (Ptr sqlite3)] stmt.db)
+  (when (or (not p) vp.owns-tx db.tx-cat s.limit-expr s.offset-expr s.n-order-by (next-core s.core))
+    (return))
+  (var [seen : bool] #f)
+  (when (not (volcano-range-filter s.core.where-expr p (addr seen))) (return))
+  (for ((var [i : i32] 0) (< i s.core.n-from) (inc! i))
+    (var [fi : (Ptr FromItem)] (addr (at s.core.from i)))
+    (when (or fi.subq fi.tvf-expr (not (volcano-range-filter fi.on-expr p (addr seen)))) (return)))
+  (when (not seen) (return))
+  (var [lo : (Ptr Expr)])
+  (var [hi : (Ptr Expr)])
+  (if (and (= p.kind EXPR_BETWEEN) (not p.negated))
+    (block
+      (set! lo p.b)
+      (set! hi p.c))
+    (if (and (= p.kind EXPR_BIN) (= p.op TOK_EQ))
+      (set! lo (set! hi (if (= p.a.kind EXPR_COL) p.b p.a)))
+      (return)))
+  (unless (and lo hi (= lo.kind EXPR_PARAM) (= hi.kind EXPR_PARAM)
+               (mvcc_stream_range vp.bv-plan vp.tx lo.param-idx hi.param-idx (cast i32 stmt.parameters.count)))
+    (return))
+  (set! vp.bound-lo lo.param-idx)
+  (set! vp.bound-hi hi.param-idx)
+  (set! vp.cursor-epoch db.cursor-epoch))
+
+;; A cached cursor holds a reference to its original, clean transaction
+;; snapshot. Transaction teardown closes it even when idle. A write or a
+;; savepoint operation invalidates it even if write counts return to zero.
+(define-fn (volcano-rebind-range [vp : (Ptr VolcanoPlan)] [db : (Ptr sqlite3)]
+                            [bindings : (Ptr Val)]) -> i32
+  (when (or (!= db.tx vp.tx)
+            (!= db.cursor-epoch vp.cursor-epoch)
+            db.tx-cat
+            db.temp-db
+            db.n-attached
+            (!= (db-get-catalog db) vp.cat)
+            (not bindings))
+    (return 0))
+  ;; Both slot numbers were checked against this statement's immutable
+  ;; parameter count when the range was recorded.
+  (var [lo : (Ptr Val)] (addr (at bindings (- vp.bound-lo 1))))
+  (var [hi : (Ptr Val)] (addr (at bindings (- vp.bound-hi 1))))
+  (var [rc : i32]
+    (mvcc_stream_rebind vp.bv-plan vp.tx lo.type lo.i lo.f (val-bytes-ptr lo) lo.len
+                        hi.type hi.i hi.f (val-bytes-ptr hi) hi.len))
+  (when (< rc 0) (return 0))
+  (when (> rc 0)
+    (mvcc_db_error db rc "%s" (sqlite3_errstr rc))
+    (return -1))
+  (set! vp.active #t)
+  (set! vp.exhausted #f)
+  (set! vp.live-buffered-rows 0)
+  (return 1))
+
+(define-fn (volcano-plan-close [vp : (Ptr VolcanoPlan)]) -> Unit
+  (when (or (not vp) (and (not vp.bv-plan) (not vp.cat) (not vp.owns-tx))) (return))
+  (when vp.bv-plan
+    (mvcc_bv_plan_free vp.bv-plan)
+    (set! vp.bv-plan null))
+  (when (and vp.owns-tx vp.tx vp.sdb) (engine-tx-free vp.sdb vp.tx vp.tx-stripe))
+  (when vp.cat (catalog-snap-release vp.cat))
+  (memset vp 0 (size-of (deref vp))))
+
+;; The arena and evaluation environment live only during compilation.
+;; A declined plan leaves the statement's schema untouched.
+(define-fn (volcano-compile-stream [stmt : (Ptr sqlite3_stmt)] [s : (Ptr SelectStmt)]
+                                   [E : (Ptr ExecEnv)] [route : (Ptr SqlPlanRoute)]
+                                   [limits : (Ptr SqlPlanLimits)]) -> i32
+  (var [arena : BvArena])
+  (bv-arena-init (addr arena))
+  (var [prev : (Ptr BvArena)] g_bv_plan_arena)
+  (set! g_bv_plan_arena (addr arena))
+  (var [root : (Ptr VolcanoNode)] null)
+  (var [rc : i32]
+    (if (next-core s.core)
+        (volcano-build-union-all E s limits (addr root))
+        (volcano-build-select-core E s.core s.order-by s.n-order-by s.limit-expr s.offset-expr
+                                   route limits (addr root))))
+  (when (or (volcano-check-page-err E) (< rc 0) (!= E.err SQLITE_OK)) (set! rc -1))
+  (when (> rc 0)
+    (var [range : (Ptr Expr)] null)
+    (var [stream : (Ptr SqlStream)] (if root (bv-try-compile-plan root E (addr range)) null))
+    (if stream
+      (block
+        (var [rs : (Ptr ResultSet)] (addr stmt.rs))
+        (rs-free rs)
+        (rs-set-cols rs root.ncols)
+        (for ((var [i : i32] 0) (< i root.ncols) (inc! i))
+          (var [src : (Ptr ColDesc)] (addr (at root.cols i)))
+          (rs-set-col rs i src.tbl src.col src.affinity src.collation
+            src.is-rowid-col src.is-hidden-rowid))
+        (set! stmt.volcano.bv-plan stream)
+        (volcano-note-range stmt range s))
+      (set! rc 0)))
+  (set! g_bv_plan_arena prev)
+  (bv-arena-free (addr arena))
+  (return rc))
+
+;; Attempt to compile and open a pull-based Volcano streaming plan for `st`.
+;; Returns:
+;;   1  = plan opened cleanly (`vp->active == true`, `out_rs_schema` has output columns),
+;;   0  = not eligible (caller falls back to `execute_stmt_ex`; `vp` closed, `out_rs_schema` untouched),
+;;  -1  = error already recorded on `db` (`vp` closed).
+(define-fn (volcano-try-open-select [p : (Ptr sqlite3_stmt)]) -> i32 #:inline never
+  (var [db : (Ptr sqlite3)] p.db)
+  (var [st : (Ptr Stmt)] p.ast)
+  (var [vp : (Ptr VolcanoPlan)] (addr p.volcano))
+  (var [out-rs-schema : (Ptr ResultSet)] (addr p.rs))
+  (when (or (not db.sdb) (not st.select)) (return 0))
+  (when vp.active (volcano-plan-close vp))
+  (when (and vp.exhausted vp.bound-lo)
+    (var [rc : i32] (volcano-rebind-range vp db p.parameters.slots))
+    (when (> rc 0) (return 1))
+    (volcano-plan-close vp)
+    (rs-free out-rs-schema)
+    (when (< rc 0) (return -1)))
+  (var [s : (Ptr SelectStmt)] st.select)
+  (var [c : (Ptr SelectCore)] s.core)
+  (when (or (not c) (!= s.n-ctes 0)) (return 0))
+  (when (or db.temp-db (> db.n-attached 0)) (return 0))
+  ;; Ultra-fast O(1) bailout for literal LIMIT 0
+  (when (and s.limit-expr
+             (= s.limit-expr.kind EXPR_LIT)
+             (= s.limit-expr.lit.type SQLITE_INTEGER)
+             (= s.limit-expr.lit.i 0))
+    (return 0))
+  (var [is-compound : bool] (!= (next-core c) null))
+  (var [route : SqlPlanRoute] (init 0))
+  (unless (volcano-select-route db c s.order-by s.n-order-by (!= s.limit-expr null)
+                                 (!= s.offset-expr null) is-compound (addr route))
+    (when route.ungrouped (set! p.ungrouped-agg #t))
+    (return 0))
+  (when (and db.sdb.is-cow (not db.tx)) (shared-db-sync-cow-if-needed db.sdb))
+  (var [sdb : (Ptr SharedDb)] (if db.main-sdb db.main-sdb db.sdb))
+  (var [cat : (Ptr CatalogSnap)] (db-get-catalog db))
+  ;; Keep point lookups and loose index scans on their specialized paths.
+  (when (and (not is-compound) (= c.n-from 1))
+    (var [fi : (Ptr FromItem)] (addr (at c.from 0)))
+    (var [tm : (Ptr TableMeta)] (volcano-base-table cat null fi #f #f))
+    (when (or (not tm) tm.has-rich-cols) (return 0))
+    (when route.probe-loose
+      (var [probe-E : ExecEnv] (init (with db db) (with cat cat) (with tx db.tx)))
+      (var [lsp : LooseSkipPlan])
+      (when (plan-loose-index-skip-scan (addr probe-E) c s.order-by s.n-order-by (addr lsp))
+        (return 0)))
+    (when (and route.probe-point (= c.where-expr.kind EXPR_BIN) (= c.where-expr.op TOK_EQ))
+      (var [col-e : (Ptr Expr)] null)
+      (if (and c.where-expr.a (= c.where-expr.a.kind EXPR_COL))
+        (set! col-e c.where-expr.a)
+        (when (and c.where-expr.b (= c.where-expr.b.kind EXPR_COL))
+          (set! col-e c.where-expr.b)))
+      (when (and col-e col-e.col)
+        (var [ci : i32] (table-find-col tm col-e.col))
+        (when (and (>= ci 0)
+                   (or (= ci tm.int-pk-col)
+                       (field (at tm.cols ci) is-unique)
+                       (and (= tm.owner.layout.n-pk-cols 1) (= (at tm.owner.layout.pk-cols 0) ci))))
+          (return 0))
+        (when (and (< ci 0)
+                   (or (ci-eq col-e.col "rowid")
+                       (ci-eq col-e.col "_rowid_")
+                       (ci-eq col-e.col "oid")))
+          (return 0)))))
+  ;; Pin MVCC snapshot & retain immutable catalog snapshot for this Volcano execution
+  (memset vp 0 (size-of (deref vp)))
+  (set! vp.sdb sdb)
+  (if db.tx
+    (block
+      (set! vp.tx db.tx)
+      (set! vp.owns-tx #f))
+    (block
+      (var [paired-cat : (Ptr CatalogSnap)] null)
+      (set! vp.tx (begin-catalog-tx db sdb null 1 (addr vp.tx-stripe) (addr paired-cat)))
+      (when (not vp.tx)
+        (var [emsg : (Ptr u8)] null)
+        (var [erc : i32] (take-tx-begin-err (addr emsg)))
+        (mvcc_db_error db erc "%s" emsg)
+        (return -1))
+      (when (!= paired-cat cat)
+        (engine-tx-free sdb vp.tx vp.tx-stripe)
+        (set! vp.tx null)
+        (return 0))
+      (set! cat paired-cat)
+      (set! vp.owns-tx #t)))
+  (catalog-snap-retain (cast (Ptr CatalogSnap) cat))
+  (set! vp.cat (cast (Ptr CatalogSnap) cat))
+  (var [E : ExecEnv]
+    (init (with db db) (with cat vp.cat) (with tx vp.tx) (with params p.parameters.slots)
+          (with n-params (cast i32 p.parameters.count)) (with exec-id (alloc-scope-id)) (with allow-hoist #t)))
+  (var [prev-coll-db : (Ptr sqlite3)] g_active_coll_db)
+  (set! g_active_coll_db db)
+  (mvcc_io_clear_page_err)
+  (var [limits : SqlPlanLimits])
+  (var [rc : i32] (volcano-eval-limit-offset (addr E) s (addr limits)))
+  (when (volcano-check-page-err (addr E)) (set! rc -1))
+  (when (> rc 0)
+    (set! rc (volcano-compile-stream p s (addr E) (addr route) (addr limits))))
+  (set! g_active_coll_db prev-coll-db)
+  (exec-env-cleanup (addr E))
+  (when (<= rc 0)
+    (volcano-plan-close vp)
+    (when (< rc 0)
+      (var [erc : i32] (if E.err E.err SQLITE_ERROR))
+      (mvcc_db_error db erc "%s" (if (at E.errmsg 0) E.errmsg (sqlite3_errstr erc))))
+    (return rc))
+  (set! vp.active #t)
+  (return 1))
+
+;; Pull one row from an active `VolcanoPlan` into `rs` (cleared to hold at most 1 row).
+;; Returns:
+;;   SQLITE_ROW       = 1 row placed at `rs->rows[0]`,
+;;   SQLITE_DONE      = stream exhausted (`vp` closed),
+;;   DB_YIELD         = cooperative scan budget exhausted (only when `has_budget == true`; `vp` stays open),
+;;   SQLITE_INTERRUPT / error code = failed (`vp` closed, error recorded on `db`).
+(define-fn (volcano-plan-step [p : (Ptr sqlite3_stmt)] [scan-budget : u64]
+                            [has-budget : bool]) -> i32
+  (var [vp : (Ptr VolcanoPlan)] (addr p.volcano))
+  (var [rs : (Ptr ResultSet)] (addr p.rs))
+  (var [db : (Ptr sqlite3)] p.db)
+  (when (unlikely (or (not vp.active) vp.exhausted (not vp.bv-plan)))
+    (rs-clear-rows rs)
+    (volcano-plan-close vp)
+    (return SQLITE_DONE))
+  (var [int-ptr : (Ptr u8)] (cast (Ptr u8) (addr db.interrupted)))
+  (var [step : BvStepOut])
+  ;; A new write or savepoint operation can occur between sqlite3_step()
+  ;; calls. Only the original clean transaction may reuse earlier probes.
+  (var [memo-ok : bool]
+    (and vp.bound-lo (= db.cursor-epoch vp.cursor-epoch) (= vp.tx db.tx) (not db.tx-cat)))
+  (var [brc : i32]
+    (mvcc_bv_plan_step vp.bv-plan vp.tx int-ptr scan-budget (if has-budget 1 0) memo-ok
+      (addr g_empty_byte) (addr step)))
+  (add! p.status-fullscan-step (cast i32 step.fullscan-steps))
+  (add! p.status-sort (cast i32 step.sort-count))
+  (set! vp.live-buffered-rows step.live-buf-rows)
+  (when (> step.peak-buf-rows p.stream-peak-rows)
+    (set! p.stream-peak-rows step.peak-buf-rows))
+  (when (likely (= brc 0))
+    (set! vp.row.vals step.values-ptr)
+    (set! vp.row.width (cast u64 rs.ncols))
+    (set! vp.row.rowid step.rowid)
+    (set! vp.row.has-rowid (!= step.has-rowid 0))
+    (set! rs.rows (addr vp.row))
+    (set! rs.nrows 1)
+    (set! rs.cap-rows 1)
+    (set! rs.borrowed-rows #t)
+    (return SQLITE_ROW))
+  (rs-clear-rows rs)
+  (when (and (= brc 2) has-budget) (return DB_YIELD))
+  (when (= brc 1)
+    (set! vp.exhausted #t)
+    (set! vp.active #f)
+    (when (or (not vp.bound-lo) (!= vp.cursor-epoch db.cursor-epoch))
+      (volcano-plan-close vp))
+    (return SQLITE_DONE))
+  (var [erc : i32] (mvcc_stream_error step.err-code (mvcc_io_take_page_err)))
+  (var [emsg : (Ptr u8)] "query execution error")
+  (switch erc
+    (arm (SQLITE_INTERRUPT) (set! emsg "interrupted") (break))
+    (arm (SQLITE_BUSY) (set! emsg (page-err-to-msg 3)) (break))
+    (arm (SQLITE_CORRUPT) (set! emsg (page-err-to-msg 1)) (break))
+    (arm (SQLITE_IOERR_READ) (set! emsg (page-err-to-msg 2)) (break))
+    (arm (SQLITE_TOOBIG) (set! emsg "string or blob too big") (break))
+    (arm (else) (when (= step.err-code 20) (set! emsg "integer overflow"))))
+  (volcano-plan-close vp)
+  (mvcc_db_error db erc "%s" emsg)
+  (return erc))

@@ -1,0 +1,831 @@
+;; Full-Text Search (FTS / BM25) DML maintenance, indexed scan pushdown,
+;; per-query result cache, and SQL scalar functions (`fts_match`, `fts_bm25`,
+;; `fts_rank`, `fts_snippet`, `fts_highlight`, `fts_tokens`, `hybrid_rrf`, `hybrid_linear`).
+
+(define-fn (fts-build-doc-from-row [im : (Ptr IndexMeta)] [row : (Ptr Val)]) -> (Ptr FtsDocBuilder)
+  (var [b : (Ptr FtsDocBuilder)] (mvcc_fts_doc_new im.fts-stemmer))
+  (for ((var [k : i32] 0) (< k im.ncols) (inc! k))
+    (var [ci : i32] (at im.col-idxs k))
+    (when (< ci 0) (continue))
+    (var [v : (Ptr Val)] (addr (at row ci)))
+    (if (= v.type SQLITE_TEXT)
+      (when (and v.s (> v.len 0))
+        (mvcc_fts_doc_add_col b (cast u8 k) v.s v.len))
+      (when (or (= v.type SQLITE_INTEGER) (= v.type SQLITE_FLOAT))
+        (var [tv : Val] (val-to-text-val v))
+        (when (and tv.s (> tv.len 0))
+          (mvcc_fts_doc_add_col b (cast u8 k) tv.s tv.len))
+        (val-free (addr tv)))))
+  (return b))
+
+(define-fn (fts-insert-row-into-index [tx : (Ptr TxState)] [im : (Ptr IndexMeta)]
+                                      [row : (Ptr Val)] [rowid : i64]) -> i32
+  (var [b : (Ptr FtsDocBuilder)] (fts-build-doc-from-row im row))
+  (return (mvcc_fts_doc_tx_insert tx (cast u32 im.engine-idx-id) rowid b)))
+
+(define-fn (fts-delete-row-from-index [tx : (Ptr TxState)] [im : (Ptr IndexMeta)]
+                                      [row : (Ptr Val)] [rowid : i64]) -> i32
+  (var [b : (Ptr FtsDocBuilder)] (fts-build-doc-from-row im row))
+  (return (mvcc_fts_doc_tx_delete tx (cast u32 im.engine-idx-id) rowid b)))
+
+(define-fn (fts-build-add-row [build : (Ptr IndexBuild)] [im : (Ptr IndexMeta)]
+                              [row : (Ptr Val)] [rowid : i64]) -> i32
+  (var [b : (Ptr FtsDocBuilder)] (fts-build-doc-from-row im row))
+  (return (mvcc_fts_doc_build_add build rowid b)))
+
+(define-fn (fts-cache-free [E : (Ptr ExecEnv)]) -> Unit
+  (when (not E) (return))
+  (for ((var [i : i32] 0) (< i E.n-fts-cache) (inc! i))
+    (var [ce : (Ptr FtsCacheEntry)] (addr (at E.fts-cache i)))
+    (free ce.query)
+    (free ce.hits)
+    (free ce.by-rowid))
+  (free E.fts-cache)
+  (set! E.fts-cache null)
+  (set! E.n-fts-cache 0)
+  (set! E.cap-fts-cache 0))
+
+;; Find FTS index by name (optional `schema.index_name`) across `E.cat`, `temp`, and `ATTACH`ed DBs.
+(define-fn (fts-find-index-in-cat [cat : (Ptr CatalogSnap)] [name : (Ptr u8)]
+                                  [out-tm : (Ptr (Ptr TableMeta))]) -> (Ptr IndexMeta)
+  (when (or (not cat) (not name)) (return null))
+  (var [ni : i32] (mvcc_schema_index_count cat.indexes))
+  (for ((var [i : i32] 0) (< i ni) (inc! i))
+    (var [im : (Ptr IndexMeta)] (mvcc_schema_index_at cat.indexes i))
+    (when (and im
+               (= im.index-kind IDX_KIND_FTS)
+               (>= im.engine-idx-id 0)
+               im.name.ptr
+               (ci-eq im.name.ptr name))
+      (when out-tm (set! (deref out-tm) (catalog-find-table cat im.tbl-name.ptr)))
+      (return im)))
+  (return null))
+
+(define-fn (fts-find-index-ex [E : (Ptr ExecEnv)] [raw-name : (Ptr u8)]
+                              [out-tm : (Ptr (Ptr TableMeta))]
+                              [out-sdb : (Ptr (Ptr SharedDb))]
+                              [out-tx : (Ptr (Ptr TxState))]) -> (Ptr IndexMeta)
+  (when out-tm (set! (deref out-tm) null))
+  (when out-sdb (set! (deref out-sdb) (if (and E E.db) E.db.sdb null)))
+  (when out-tx (set! (deref out-tx) (if E E.tx null)))
+  (when (or (not E) (not raw-name)) (return null))
+  ;; Check optional `schema.index_name` qualification
+  (var [dot : (Ptr u8)] (strchr raw-name 46))
+  (when (and dot E.db)
+    (var [slen : u64] (cast u64 (- dot raw-name)))
+    (var [sname : (Ptr u8)] (xstrndup raw-name slen))
+    (var [iname : (Ptr u8)] (+ dot 1))
+    (var [adb : (Ptr AttachedDb)] null)
+    (var [tsdb : (Ptr SharedDb)] null)
+    (var [tcat : (Ptr CatalogSnap)] null)
+    (var [rr : i32] (db-resolve-schema-target E.db sname #f #f (addr adb) (addr tsdb) (addr tcat)))
+    (free sname)
+    (when (and (> rr 0) tcat)
+      (var [im : (Ptr IndexMeta)] (fts-find-index-in-cat tcat iname out-tm))
+      (when im
+        (when out-sdb (set! (deref out-sdb) tsdb))
+        (when out-tx
+          (set! (deref out-tx)
+            (if adb (db-get-tx-for-adb E.db adb) (if E.db.tx E.db.tx (if E.main-tx E.main-tx E.tx)))))
+        (return im)))
+    (return null))
+  ;; 1. Current catalog (`E.cat`, which may already be swapped to an attached DB during scan)
+  (var [im0 : (Ptr IndexMeta)] (fts-find-index-in-cat E.cat raw-name out-tm))
+  (when im0 (return im0))
+  ;; 2. Fallback: temp DB and attached DBs (for projection of `fts_bm25` after attached scan)
+  (when E.db
+    (when E.db.temp-db
+      (var [tcat : (Ptr CatalogSnap)] (attached-get-catalog E.db.temp-db))
+      (var [im1 : (Ptr IndexMeta)] (fts-find-index-in-cat tcat raw-name out-tm))
+      (when im1
+        (when out-sdb (set! (deref out-sdb) E.db.temp-db.sdb))
+        (when out-tx (set! (deref out-tx) (db-get-tx-for-adb E.db E.db.temp-db)))
+        (return im1)))
+    (for ((var [ai : i32] 0) (< ai E.db.n-attached) (inc! ai))
+      (var [adb : (Ptr AttachedDb)] (addr (at E.db.attached ai)))
+      (when (not adb.sdb) (continue))
+      (var [acat : (Ptr CatalogSnap)] (attached-get-catalog adb))
+      (var [im2 : (Ptr IndexMeta)] (fts-find-index-in-cat acat raw-name out-tm))
+      (when im2
+        (when out-sdb (set! (deref out-sdb) adb.sdb))
+        (when out-tx (set! (deref out-tx) (db-get-tx-for-adb E.db adb)))
+        (return im2))))
+  (return null))
+
+(define-fn (fts-find-index [E : (Ptr ExecEnv)] [name : (Ptr u8)]
+                           [out-tm : (Ptr (Ptr TableMeta))]) -> (Ptr IndexMeta)
+  (return (fts-find-index-ex E name out-tm null null)))
+
+;; Run `fts-run-and-cache` against a specific `(sdb, tx)` target (supporting ATTACHed DBs).
+(define-fn (fts-run-and-cache-target [E : (Ptr ExecEnv)] [tsdb : (Ptr SharedDb)]
+                                     [ttx : (Ptr TxState)] [im : (Ptr IndexMeta)]
+                                     [tm : (Ptr TableMeta)]
+                                     [q-str : (Ptr u8)] [q-len : u64]
+                                     [k1 : f64] [b : f64]
+                                     [req-limit : u64] [reuse-limited : bool]) -> (Ptr FtsCacheEntry)
+  (var [prev-sdb : (Ptr SharedDb)] E.db.sdb)
+  (var [prev-tx : (Ptr TxState)] E.tx)
+  (when tsdb (set! E.db.sdb tsdb))
+  (set! E.tx ttx)
+  (var [ce : (Ptr FtsCacheEntry)]
+    (fts-run-and-cache E im tm q-str q-len k1 b req-limit reuse-limited))
+  (set! E.db.sdb prev-sdb)
+  (set! E.tx prev-tx)
+  (return ce))
+
+;; In-place heapsort of `FtsCacheHit[0..n)` ascending by `rowid` for O(log H) binary search.
+(define-fn (fts-hits-sift-by-rowid [arr : (Ptr FtsCacheHit)] [start : u64] [end : u64]) -> Unit
+  (var [root : u64] start)
+  (while (< (+ (* root 2) 1) end)
+    (var [left : u64] (+ (* root 2) 1))
+    (var [right : u64] (+ left 1))
+    (var [best : u64] root)
+    (when (> (field (at arr left) rowid) (field (at arr best) rowid))
+      (set! best left))
+    (when (and (< right end) (> (field (at arr right) rowid) (field (at arr best) rowid)))
+      (set! best right))
+    (when (= best root) (break))
+    (var [tmp : FtsCacheHit] (at arr root))
+    (set! (at arr root) (at arr best))
+    (set! (at arr best) tmp)
+    (set! root best)))
+
+(define-fn (fts-hits-sort-by-rowid [arr : (Ptr FtsCacheHit)] [n : u64]) -> Unit
+  (when (<= n 1) (return))
+  (var [i : u64] (shr n 1))
+  (while (> i 0)
+    (dec! i)
+    (fts-hits-sift-by-rowid arr i n))
+  (var [end : u64] n)
+  (while (> end 1)
+    (dec! end)
+    (var [tmp : FtsCacheHit] (at arr 0))
+    (set! (at arr 0) (at arr end))
+    (set! (at arr end) tmp)
+    (fts-hits-sift-by-rowid arr 0 end)))
+
+(define-fn (fts-cache-lookup-rowid [ce : (Ptr FtsCacheEntry)] [rowid : i64]) -> (Ptr FtsCacheHit)
+  (when (or (not ce) (= ce.n-hits 0) (not ce.by-rowid)) (return null))
+  (var [lo : u64] 0)
+  (var [hi : u64] ce.n-hits)
+  (while (< lo hi)
+    (var [mid : u64] (+ lo (shr (- hi lo) 1)))
+    (var [mr : i64] (field (at ce.by-rowid mid) rowid))
+    (if (= mr rowid)
+      (return (addr (at ce.by-rowid mid)))
+      (if (< mr rowid)
+        (set! lo (+ mid 1))
+        (set! hi mid))))
+  (return null))
+
+;; Verify all phrases on one candidate row fetched by `rowid`.
+(define-fn (fts-verify-row-phrases [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)]
+                                   [im : (Ptr IndexMeta)] [h : (Ptr FtsSearchHandle)]
+                                   [n-phrases : u64] [rowid : i64]
+                                   [col-mask : u64]) -> i32
+  (var [sbuf : (Array u8 512)])
+  (var [rlen : u64] 0)
+  (var [rc : i32]
+    (if E.tx
+        (mvcc_tx_get E.tx (cast u32 tm.table-id) rowid sbuf (size-of sbuf) (addr rlen))
+        (mvcc_engine_get_fast E.db.sdb.engine (cast u32 tm.table-id) rowid sbuf (size-of sbuf) (addr rlen))))
+  (var [hbuf : (Ptr u8)] null)
+  (var [rp : (Ptr u8)] sbuf)
+  (while (= rc -2)
+    (free hbuf)
+    (set! hbuf (cast (Ptr u8) (xmalloc (+ rlen 1))))
+    (set! rc
+      (if E.tx
+          (mvcc_tx_get E.tx (cast u32 tm.table-id) rowid hbuf rlen (addr rlen))
+          (mvcc_engine_get_fast E.db.sdb.engine (cast u32 tm.table-id) rowid hbuf rlen (addr rlen))))
+    (set! rp hbuf))
+  (when (volcano-check-page-err E)
+    (free hbuf)
+    (return -1))
+  (when (!= rc 1)
+    (free hbuf)
+    (return 0))
+  (var [vals : (Array Val 64)])
+  (var [drc : i32] (decode-table-row-fast tm rowid rp rlen col-mask #t vals))
+  (when (!= drc SQLITE_OK)
+    (free hbuf)
+    (mvcc_exec_error E drc "corrupt record")
+    (return -1))
+  (var [all-ok : i32] 1)
+  (for ((var [pi : u64] 0) (and (< pi n-phrases) all-ok) (inc! pi))
+    (var [cf : i32] (mvcc_fts_handle_phrase_col_filter h pi))
+    (var [pmatch : i32] 0)
+    (if (and (>= cf 0) (< cf im.ncols))
+      (block
+        (var [ci : i32] (at im.col-idxs cf))
+        (when (>= ci 0)
+          (var [v : (Ptr Val)] (addr (at vals ci)))
+          (when (and (= v.type SQLITE_TEXT) v.s (> v.len 0))
+            (set! pmatch (mvcc_fts_handle_verify_phrase h pi v.s v.len im.fts-stemmer)))))
+      (when (= cf -1)
+        (for ((var [k : i32] 0) (and (< k im.ncols) (not pmatch)) (inc! k))
+          (var [ci : i32] (at im.col-idxs k))
+          (when (< ci 0) (continue))
+          (var [v : (Ptr Val)] (addr (at vals ci)))
+          (when (and (= v.type SQLITE_TEXT) v.s (> v.len 0))
+            (set! pmatch (mvcc_fts_handle_verify_phrase h pi v.s v.len im.fts-stemmer))))))
+    (when (not pmatch) (set! all-ok 0)))
+  (free hbuf)
+  (return all-ok))
+
+;; Execute FTS search once per `(sdb, index_id, query, k1, b, limit)` and cache hits on `E`.
+;; When `req-limit > 0`, passes `req-limit` to Bedrock Block-Max WAND (`0x03`) for exact top-K skipping.
+;; Scoring functions (`fts_bm25` / `fts_rank`) pass `reuse-limited = #t` so they reuse a WAND top-K cache.
+(define-fn (fts-run-and-cache [E : (Ptr ExecEnv)] [im : (Ptr IndexMeta)]
+                              [tm : (Ptr TableMeta)]
+                              [q-str : (Ptr u8)] [q-len : u64]
+                              [k1 : f64] [b : f64]
+                              [req-limit : u64] [reuse-limited : bool]) -> (Ptr FtsCacheEntry)
+  (var [cur-sdb : (Ptr SharedDb)] (if (and E E.db) E.db.sdb null))
+  (for ((var [i : i32] 0) (< i E.n-fts-cache) (inc! i))
+    (var [ce : (Ptr FtsCacheEntry)] (addr (at E.fts-cache i)))
+    (when (and (= ce.sdb cur-sdb)
+               (= ce.index-id im.engine-idx-id)
+               (= ce.k1 k1)
+               (= ce.b b)
+               (or (= ce.limit req-limit) (and reuse-limited (= req-limit 0)))
+               (= (strlen ce.query) q-len)
+               (or (= q-len 0) (= (memcmp ce.query q-str q-len) 0)))
+      (return ce)))
+  ;; Pack column names NUL-separated for Bedrock `fts-unpack-col-names`
+  (var [cbb : Bytes])
+  (bbuf-init (addr cbb))
+  (for ((var [k : i32] 0) (< k im.ncols) (inc! k))
+    (var [cn : (Ptr u8)] (if (< (cast u64 k) im.cols.len) (field (at im.cols.ptr k) ptr) null))
+    (when cn (bbuf-append (addr cbb) cn (strlen cn)))
+    (bbuf-push (addr cbb) 0))
+  (var [qp : (Ptr u8)] (if (and q-str (> q-len 0)) q-str (addr g_empty_byte)))
+  (var [cp : (Ptr u8)] (if (and cbb.ptr (> cbb.len 0)) cbb.ptr (addr g_empty_byte)))
+  (var [h : (Ptr FtsSearchHandle)]
+    (if E.tx
+        (mvcc_fts_search_tx E.tx (cast u32 im.engine-idx-id) qp q-len cp cbb.len
+          im.fts-stemmer k1 b im.fts-n-weights im.fts-weights 16 req-limit)
+        (mvcc_fts_search_engine E.db.sdb.engine (cast u32 im.engine-idx-id) qp q-len cp cbb.len
+          im.fts-stemmer k1 b im.fts-n-weights im.fts-weights 16 req-limit)))
+  (bbuf-free (addr cbb))
+  (when (volcano-check-page-err E)
+    (mvcc_fts_handle_free h)
+    (return null))
+  (var [raw-n : u64] (mvcc_fts_handle_hit_count h))
+  (var [n-phrases : u64] (mvcc_fts_handle_phrase_count h))
+  (var [blk-scan : u64] (mvcc_fts_handle_blocks_scanned h))
+  (var [blk-skip : u64] (mvcc_fts_handle_blocks_skipped h))
+  (var [hits : (Ptr FtsCacheHit)]
+    (if (> raw-n 0) (cast (Ptr FtsCacheHit) (xmalloc (* raw-n (sizeof FtsCacheHit)))) null))
+  (var [kept : u64] 0)
+  (var [col-mask : u64] 0)
+  (when (and (> n-phrases 0) tm)
+    (for ((var [k : i32] 0) (< k im.ncols) (inc! k))
+      (var [ci : i32] (at im.col-idxs k))
+      (when (and (>= ci 0) (< ci 64))
+        (bitor! col-mask (shl (u64 1) ci)))))
+  (for ((var [i : u64] 0) (< i raw-n) (inc! i))
+    (var [rid : i64] (mvcc_fts_handle_hit_rowid h i))
+    (var [sc : f64] (mvcc_fts_handle_hit_score h i))
+    (var [keep : i32] 1)
+    (when (and (> n-phrases 0) tm)
+      (set! keep (fts-verify-row-phrases E tm im h n-phrases rid col-mask))
+      (when (< keep 0)
+        (free hits)
+        (mvcc_fts_handle_free h)
+        (return null)))
+    (when keep
+      (set! (field (at hits kept) rowid) rid)
+      (set! (field (at hits kept) score) sc)
+      (set! (field (at hits kept) rank) (cast i64 (+ kept 1)))
+      (inc! kept)
+      (when (and (> req-limit 0) (> n-phrases 0) (>= kept req-limit)) (break))))
+  (mvcc_fts_handle_free h)
+  (var [by-rid : (Ptr FtsCacheHit)] null)
+  (when (> kept 0)
+    (set! by-rid (cast (Ptr FtsCacheHit) (xmalloc (* kept (sizeof FtsCacheHit)))))
+    (memcpy by-rid hits (* kept (sizeof FtsCacheHit)))
+    (fts-hits-sort-by-rowid by-rid kept))
+  (when (>= E.n-fts-cache E.cap-fts-cache)
+    (var [ncap : i32] (if (> E.cap-fts-cache 0) (* E.cap-fts-cache 2) 4))
+    (set! E.fts-cache
+      (cast (Ptr FtsCacheEntry) (xrealloc E.fts-cache (* (cast u64 ncap) (sizeof FtsCacheEntry)))))
+    (set! E.cap-fts-cache ncap))
+  (var [slot : (Ptr FtsCacheEntry)] (addr (at E.fts-cache (post-inc! E.n-fts-cache))))
+  (set! slot.sdb cur-sdb)
+  (set! slot.index-id im.engine-idx-id)
+  (set! slot.query (xstrndup (if q-str q-str "") q-len))
+  (set! slot.k1 k1)
+  (set! slot.b b)
+  (set! slot.limit req-limit)
+  (set! slot.blocks-scanned blk-scan)
+  (set! slot.blocks-skipped blk-skip)
+  (set! slot.hits hits)
+  (set! slot.by-rowid by-rid)
+  (set! slot.n-hits kept)
+  (return slot))
+
+;; Detect whether `e` is `fts_match('<idx>', query_expr [, limit_expr])` (including desugared
+;; `idx MATCH query`) referencing an `IDX_KIND_FTS` index on table `tm`.
+(define-fn (is-fts-match-pred [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [e : (Ptr Expr)]
+                              [out-im : (Ptr (Ptr IndexMeta))]
+                              [out-q-expr : (Ptr (Ptr Expr))]
+                              [out-lim-expr : (Ptr (Ptr Expr))]) -> bool
+  (when (or (not E) (not tm) (not e) (!= e.kind EXPR_FUNC) (not e.col)) (return #f))
+  (when (or (not (ci-eq e.col "fts_match")) (and (!= e.list-len 2) (!= e.list-len 3))) (return #f))
+  (var [a0 : (Ptr Expr)] (at e.list 0))
+  (when (or (not a0) (!= a0.kind EXPR_LIT) (!= a0.lit.type SQLITE_TEXT) (not a0.lit.s))
+    (return #f))
+  (var [im : (Ptr IndexMeta)] (fts-find-index E a0.lit.s null))
+  (when (or (not im) (not im.tbl-lower.ptr) (!= (strcmp im.tbl-lower.ptr tm.lower-name) 0)) (return #f))
+  (var [a1 : (Ptr Expr)] (at e.list 1))
+  (when (or (not a1) a1.facts.subquery) (return #f))
+  ;; Reject legacy explicit-rowid form `fts_match(idx, 42, 'query')`
+  (when (and (= e.list-len 3) (= a1.kind EXPR_LIT) (= a1.lit.type SQLITE_INTEGER))
+    (return #f))
+  (var [a2 : (Ptr Expr)] (if (= e.list-len 3) (at e.list 2) null))
+  (when a2
+    (when a2.facts.subquery (return #f))
+    (when (and (= a2.kind EXPR_LIT) (= a2.lit.type SQLITE_TEXT)) (return #f)))
+  ;; Query and limit expressions must not reference columns of `tm` (must be constant/param/outer expr)
+  (var [qmask : u64] 0)
+  (var [need-all : bool] #f)
+  (collect-single-table-col-mask-ex E a1 tm null (addr qmask) (addr need-all))
+  (when (or (!= qmask 0) need-all) (return #f))
+  (when a2
+    (collect-single-table-col-mask-ex E a2 tm null (addr qmask) (addr need-all))
+    (when (or (!= qmask 0) need-all) (return #f)))
+  (when out-im (set! (deref out-im) im))
+  (when out-q-expr (set! (deref out-q-expr) a1))
+  (when out-lim-expr (set! (deref out-lim-expr) a2))
+  (return #t))
+
+;; Indexed FTS base-table scan: fetches ONLY matching FTS rowids from `tm` via point lookups
+;; (zero full table scan!), applies any remaining residual predicates, and populates `out`.
+(define-fn (scan-base-table-fts [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [alias : (Ptr u8)]
+                                [outer : (Ptr EvalScope)] [pushed-preds : (Ptr (Ptr Expr))]
+                                [n-pushed : i32] [fts-pred-idx : i32]
+                                [im : (Ptr IndexMeta)] [q-expr : (Ptr Expr)] [lim-expr : (Ptr Expr)]
+                                [col-mask : u64] [has-hr : bool]
+                                [out : (Ptr ResultSet)]) -> i32
+  (var [empty-sc : EvalScope] (init null 0 null 0 #f outer 0))
+  (var [qv : Val] (eval-expr E q-expr (addr empty-sc)))
+  (when (!= E.err SQLITE_OK)
+    (val-free (addr qv))
+    (return E.err))
+  (when (= qv.type SQLITE_NULL)
+    (val-free (addr qv))
+    (return SQLITE_OK))
+  (var [req-lim : u64] 0)
+  (when lim-expr
+    (var [lv : Val] (eval-expr E lim-expr (addr empty-sc)))
+    (when (!= E.err SQLITE_OK)
+      (val-free (addr qv))
+      (val-free (addr lv))
+      (return E.err))
+    (when (!= lv.type SQLITE_NULL)
+      (var [li : i64] (val-to-i64 (addr lv)))
+      (when (<= li 0)
+        (val-free (addr qv))
+        (val-free (addr lv))
+        (return SQLITE_OK))
+      (set! req-lim (cast u64 li)))
+    (val-free (addr lv)))
+  (var [qtv : Val]
+    (if (= qv.type SQLITE_TEXT) (val-borrow-ref (addr qv)) (val-to-text-val (addr qv))))
+  (var [ce : (Ptr FtsCacheEntry)]
+    (fts-run-and-cache E im tm (if qtv.s qtv.s "") qtv.len 1.2 0.75 req-lim #f))
+  (val-free (addr qtv))
+  (val-free (addr qv))
+  (when (or (!= E.err SQLITE_OK) (not ce)) (return E.err))
+  (when (= ce.n-hits 0) (return SQLITE_OK))
+  ;; Collect residual predicates (all pushed preds except `fts-pred-idx`)
+  (var [res-stack : (Array (Ptr Expr) 64)])
+  (var [res-preds : (Ptr (Ptr Expr))]
+    (if (<= n-pushed 64)
+        res-stack
+        (cast (Ptr (Ptr Expr)) (xmalloc (* (cast u64 n-pushed) (sizeof (Ptr Expr)))))))
+  (var [n-res : i32] 0)
+  (for ((var [i : i32] 0) (< i n-pushed) (inc! i))
+    (when (!= i fts-pred-idx)
+      (set! (at res-preds (post-inc! n-res)) (at pushed-preds i))))
+  (var [wmask : u64] 0)
+  (when (> n-res 0)
+    (var [need-all : bool] #f)
+    (for ((var [i : i32] 0) (and (< i n-res) (not need-all)) (inc! i))
+      (collect-single-table-col-mask-ex E (at res-preds i) tm alias (addr wmask) (addr need-all)))
+    (when need-all (set! wmask (bitnot (u64 0)))))
+  (var [out-nc : i32] (+ tm.ncols (if has-hr 1 0)))
+  (var [scan-sid : u64] (alloc-scope-id))
+  (var [sbuf : (Array u8 512)])
+  (var [hbuf : (Ptr u8)] null)
+  (var [hcap : u64] 0)
+  ;; Snapshot hit array pointers before loop (residual subqueries could grow `E.fts-cache`)
+  (var [n-hits : u64] ce.n-hits)
+  (var [rids : (Ptr i64)] (cast (Ptr i64) (xmalloc (* n-hits (sizeof i64)))))
+  (for ((var [hi : u64] 0) (< hi n-hits) (inc! hi))
+    (set! (at rids hi) (field (at ce.hits hi) rowid)))
+  ;; Index-only rowid fast path: when no residual predicates and no non-rowid table columns
+  ;; are needed, emit candidate rowids directly without faulting base-table rows/overflow pages.
+  (var [ipk-mask : u64]
+    (if (and (>= tm.int-pk-col 0) (< tm.int-pk-col 64)) (shl (u64 1) tm.int-pk-col) (u64 0)))
+  (when (and (= n-res 0) (not tm.without-rowid) (= (bitand col-mask (bitnot ipk-mask)) (u64 0)))
+    (for ((var [hi : u64] 0) (< hi n-hits) (inc! hi))
+      (var [rid : i64] (at rids hi))
+      (var [row : Row] (rs-new-row out-nc))
+      (when (and (!= ipk-mask (u64 0)) (!= (bitand col-mask ipk-mask) (u64 0)))
+        (set! (at row.vals tm.int-pk-col) (val-int rid)))
+      (when has-hr (set! (at row.vals tm.ncols) (val-int rid)))
+      (rs-push-owned-row-id out (addr row) rid #t))
+    (free rids)
+    (when (> n-pushed 64) (free res-preds))
+    (return SQLITE_OK))
+  ;; Parallel S3/R2 prefetch for all candidate rowids before point-fetching base rows.
+  (when (> n-hits 1)
+    (if E.tx
+        (mvcc_tx_prefetch_rowids E.tx (cast u32 tm.table-id) rids n-hits)
+        (mvcc_engine_prefetch_rowids E.db.sdb.engine (cast u32 tm.table-id) rids n-hits)))
+  (for ((var [hi : u64] 0) (and (< hi n-hits) (= E.err SQLITE_OK)) (inc! hi))
+    (var [rid : i64] (at rids hi))
+    (var [rlen : u64] 0)
+    (var [rp : (Ptr u8)] sbuf)
+    (var [rc : i32]
+      (if E.tx
+          (mvcc_tx_get E.tx (cast u32 tm.table-id) rid sbuf (size-of sbuf) (addr rlen))
+          (mvcc_engine_get_fast E.db.sdb.engine (cast u32 tm.table-id) rid sbuf (size-of sbuf) (addr rlen))))
+    (while (= rc -2)
+      (when (< hcap (+ rlen 1))
+        (free hbuf)
+        (set! hcap (+ rlen 1))
+        (set! hbuf (cast (Ptr u8) (xmalloc hcap))))
+      (set! rc
+        (if E.tx
+            (mvcc_tx_get E.tx (cast u32 tm.table-id) rid hbuf hcap (addr rlen))
+            (mvcc_engine_get_fast E.db.sdb.engine (cast u32 tm.table-id) rid hbuf hcap (addr rlen))))
+      (set! rp hbuf))
+    (when (volcano-check-page-err E) (break))
+    (when (!= rc 1) (continue))
+    (var [keep : i32] 1)
+    (when (> n-res 0)
+      (var [tmp : (Array Val 65)])
+      (var [drc : i32] (decode-table-row-fast tm rid rp rlen wmask #t tmp))
+      (when (!= drc SQLITE_OK)
+        (mvcc_exec_error E drc "corrupt record")
+        (break))
+      (when has-hr (set! (at tmp tm.ncols) (val-int rid)))
+      (var [sc : EvalScope]
+        (init out.cols out.ncols tmp rid (not tm.without-rowid) outer scan-sid))
+      (for ((var [i : i32] 0) (and (< i n-res) keep) (inc! i))
+        (set! keep (eval-where-truthy E (at res-preds i) (addr sc)))
+        (when (!= E.err SQLITE_OK) (break))))
+    (when (and (= E.err SQLITE_OK) keep)
+      (var [row : Row] (rs-new-row out-nc))
+      (var [drc : i32] (decode-table-row-fast tm rid rp rlen col-mask #f row.vals))
+      (when (!= drc SQLITE_OK)
+        (mvcc_result_row_drop (addr row))
+        (mvcc_exec_error E drc "corrupt record")
+        (break))
+      (when has-hr (set! (at row.vals tm.ncols) (val-int rid)))
+      (rs-push-owned-row-id out (addr row) rid (not tm.without-rowid))))
+  (free rids)
+  (free hbuf)
+  (when (> n-pushed 64) (free res-preds))
+  (return E.err))
+
+;; Helper: parse optional stemmer/tokenizer name arg (`'porter'` -> 1, `'code'` -> 2, `'none'` -> 0).
+(define-fn (fts-parse-stemmer-arg [v : (Ptr Val)] [def-stem : u8]) -> u8
+  (when (or (not v) (= v.type SQLITE_NULL)) (return def-stem))
+  (when (= v.type SQLITE_INTEGER)
+    (return (if (= v.i 2) FTS_STEM_CODE (if (!= v.i 0) FTS_STEM_PORTER FTS_STEM_NONE))))
+  (when (and (= v.type SQLITE_TEXT) v.s)
+    (when (or (ci-eq v.s "none") (ci-eq v.s "unicode61") (ci-eq v.s "ascii") (ci-eq v.s "raw"))
+      (return FTS_STEM_NONE))
+    (when (ci-eq v.s "code")
+      (return FTS_STEM_CODE))
+    (when (ci-eq v.s "porter")
+      (return FTS_STEM_PORTER)))
+  (return def-stem))
+
+;; Resolve the table rowid for the current `EvalScope`, walking `sc.parent` so
+;; `ORDER BY fts_bm25(...)` (whose outer `osc` wraps the base-table `sc` with `has-rowid=#f`)
+;; and `WITHOUT ROWID` base tables both find the exact rowid.
+(define-fn (fts-scope-rowid [sc : (Ptr EvalScope)] [out-rid : (Ptr i64)]) -> bool
+  (var [cur : (Ptr EvalScope)] sc)
+  (while cur
+    (when cur.has-rowid
+      (set! (deref out-rid) cur.rowid)
+      (return #t))
+    (set! cur cur.parent))
+  (set! cur sc)
+  (while cur
+    (when (and cur.row (> cur.ncols 0))
+      (set! (deref out-rid) cur.rowid)
+      (return #t))
+    (set! cur cur.parent))
+  (return #f))
+
+;; Evaluate built-in FTS & hybrid SQL scalar functions.
+;; Returns `#t` if `fn-name` was handled (setting `*out-val` or `E.err`), `#f` otherwise.
+(define-fn (try-eval-fts-func [E : (Ptr ExecEnv)] [fn-name : (Ptr u8)]
+                              [args : (Ptr Val)] [argc : i32] [sc : (Ptr EvalScope)]
+                              [out-val : (Ptr Val)]) -> bool
+  (when (not fn-name) (return #f))
+  ;; 1. `fts_match(index_name, query)`, `fts_match(index_name, query, limit)` (WAND top-K),
+  ;;    or `fts_match(index_name, rowid, query)` (explicit rowid check).
+  (when (ci-eq fn-name "fts_match")
+    (when (and (!= argc 2) (!= argc 3))
+      (mvcc_exec_error E SQLITE_ERROR "fts_match() requires 2 or 3 arguments")
+      (return #t))
+    (var [a-idx : (Ptr Val)] (addr (at args 0)))
+    (var [is-limit-form : bool]
+      (and (= argc 3)
+           (= (field (at args 1) type) SQLITE_TEXT)
+           (or (= (field (at args 2) type) SQLITE_INTEGER) (= (field (at args 2) type) SQLITE_FLOAT))))
+    (var [a-q : (Ptr Val)] (addr (at args (if (or (= argc 2) is-limit-form) 1 2))))
+    (when (or (= a-idx.type SQLITE_NULL) (= a-q.type SQLITE_NULL))
+      (set! (deref out-val) (val-null))
+      (return #t))
+    (var [req-lim : u64] 0)
+    (var [rid : i64] 0)
+    (if (and (= argc 3) (not is-limit-form))
+      (block
+        (when (= (field (at args 1) type) SQLITE_NULL)
+          (set! (deref out-val) (val-int 0))
+          (return #t))
+        (set! rid (val-to-i64 (addr (at args 1)))))
+      (block
+        (when is-limit-form
+          (var [li : i64] (val-to-i64 (addr (at args 2))))
+          (when (<= li 0)
+            (set! (deref out-val) (val-int 0))
+            (return #t))
+          (set! req-lim (cast u64 li)))
+        (when (not (fts-scope-rowid sc (addr rid)))
+          (set! (deref out-val) (val-int 0))
+          (return #t))))
+    (var [itv : Val]
+      (if (= a-idx.type SQLITE_TEXT) (val-borrow-ref a-idx) (val-to-text-val a-idx)))
+    (var [tm : (Ptr TableMeta)] null)
+    (var [tsdb : (Ptr SharedDb)] null)
+    (var [ttx : (Ptr TxState)] null)
+    (var [im : (Ptr IndexMeta)]
+      (fts-find-index-ex E (if itv.s itv.s "") (addr tm) (addr tsdb) (addr ttx)))
+    (when (not im)
+      (mvcc_exec_error E SQLITE_ERROR "no such FTS index: %s" (if itv.s itv.s ""))
+      (val-free (addr itv))
+      (return #t))
+    (val-free (addr itv))
+    (var [qtv : Val]
+      (if (= a-q.type SQLITE_TEXT) (val-borrow-ref a-q) (val-to-text-val a-q)))
+    (var [ce : (Ptr FtsCacheEntry)]
+      (fts-run-and-cache-target E tsdb ttx im tm (if qtv.s qtv.s "") qtv.len 1.2 0.75 req-lim #f))
+    (val-free (addr qtv))
+    (when (!= E.err SQLITE_OK) (return #t))
+    (var [hit : (Ptr FtsCacheHit)] (fts-cache-lookup-rowid ce rid))
+    (set! (deref out-val) (val-int (if hit 1 0)))
+    (return #t))
+
+  ;; 2. `fts_bm25(index_name, query [, k1 [, b]])`
+  (when (ci-eq fn-name "fts_bm25")
+    (when (or (< argc 2) (> argc 4))
+      (mvcc_exec_error E SQLITE_ERROR "fts_bm25() requires 2 to 4 arguments")
+      (return #t))
+    (var [a-idx : (Ptr Val)] (addr (at args 0)))
+    (var [a-q : (Ptr Val)] (addr (at args 1)))
+    (when (or (= a-idx.type SQLITE_NULL) (= a-q.type SQLITE_NULL))
+      (set! (deref out-val) (val-null))
+      (return #t))
+    (var [k1 : f64] (if (and (>= argc 3) (!= (field (at args 2) type) SQLITE_NULL))
+                         (val-to-f64 (addr (at args 2))) 1.2))
+    (var [b : f64] (if (and (>= argc 4) (!= (field (at args 3) type) SQLITE_NULL))
+                        (val-to-f64 (addr (at args 3))) 0.75))
+    (var [itv : Val]
+      (if (= a-idx.type SQLITE_TEXT) (val-borrow-ref a-idx) (val-to-text-val a-idx)))
+    (var [tm : (Ptr TableMeta)] null)
+    (var [tsdb : (Ptr SharedDb)] null)
+    (var [ttx : (Ptr TxState)] null)
+    (var [im : (Ptr IndexMeta)]
+      (fts-find-index-ex E (if itv.s itv.s "") (addr tm) (addr tsdb) (addr ttx)))
+    (when (not im)
+      (mvcc_exec_error E SQLITE_ERROR "no such FTS index: %s" (if itv.s itv.s ""))
+      (val-free (addr itv))
+      (return #t))
+    (val-free (addr itv))
+    (var [qtv : Val]
+      (if (= a-q.type SQLITE_TEXT) (val-borrow-ref a-q) (val-to-text-val a-q)))
+    (var [ce : (Ptr FtsCacheEntry)]
+      (fts-run-and-cache-target E tsdb ttx im tm (if qtv.s qtv.s "") qtv.len k1 b 0 #t))
+    (val-free (addr qtv))
+    (when (!= E.err SQLITE_OK) (return #t))
+    (var [rid : i64] 0)
+    (if (fts-scope-rowid sc (addr rid))
+      (block
+        (var [hit : (Ptr FtsCacheHit)] (fts-cache-lookup-rowid ce rid))
+        (set! (deref out-val) (val-real (if hit hit.score 0.0))))
+      (set! (deref out-val) (val-real 0.0)))
+    (return #t))
+
+  ;; 3. `fts_rank(index_name, query)` -> 1-based ordinal rank or NULL
+  (when (ci-eq fn-name "fts_rank")
+    (when (!= argc 2)
+      (mvcc_exec_error E SQLITE_ERROR "fts_rank() requires 2 arguments")
+      (return #t))
+    (var [a-idx : (Ptr Val)] (addr (at args 0)))
+    (var [a-q : (Ptr Val)] (addr (at args 1)))
+    (when (or (= a-idx.type SQLITE_NULL) (= a-q.type SQLITE_NULL))
+      (set! (deref out-val) (val-null))
+      (return #t))
+    (var [itv : Val]
+      (if (= a-idx.type SQLITE_TEXT) (val-borrow-ref a-idx) (val-to-text-val a-idx)))
+    (var [tm : (Ptr TableMeta)] null)
+    (var [tsdb : (Ptr SharedDb)] null)
+    (var [ttx : (Ptr TxState)] null)
+    (var [im : (Ptr IndexMeta)]
+      (fts-find-index-ex E (if itv.s itv.s "") (addr tm) (addr tsdb) (addr ttx)))
+    (when (not im)
+      (mvcc_exec_error E SQLITE_ERROR "no such FTS index: %s" (if itv.s itv.s ""))
+      (val-free (addr itv))
+      (return #t))
+    (val-free (addr itv))
+    (var [qtv : Val]
+      (if (= a-q.type SQLITE_TEXT) (val-borrow-ref a-q) (val-to-text-val a-q)))
+    (var [ce : (Ptr FtsCacheEntry)]
+      (fts-run-and-cache-target E tsdb ttx im tm (if qtv.s qtv.s "") qtv.len 1.2 0.75 0 #t))
+    (val-free (addr qtv))
+    (when (!= E.err SQLITE_OK) (return #t))
+    (var [rid : i64] 0)
+    (if (fts-scope-rowid sc (addr rid))
+      (block
+        (var [hit : (Ptr FtsCacheHit)] (fts-cache-lookup-rowid ce rid))
+        (set! (deref out-val) (if hit (val-int hit.rank) (val-null))))
+      (set! (deref out-val) (val-null)))
+    (return #t))
+
+  ;; 4. `fts_tokens(text [, stemmer])`
+  (when (ci-eq fn-name "fts_tokens")
+    (when (or (< argc 1) (> argc 2))
+      (mvcc_exec_error E SQLITE_ERROR "fts_tokens() requires 1 or 2 arguments")
+      (return #t))
+    (when (= (field (at args 0) type) SQLITE_NULL)
+      (set! (deref out-val) (val-null))
+      (return #t))
+    (var [tv : Val]
+      (if (= (field (at args 0) type) SQLITE_TEXT)
+          (val-borrow-ref (addr (at args 0)))
+          (val-to-text-val (addr (at args 0)))))
+    (var [stem : u8]
+      (if (= argc 2) (fts-parse-stemmer-arg (addr (at args 1)) FTS_STEM_PORTER) FTS_STEM_PORTER))
+    (var [sbuf : (Array u8 256)])
+    (var [olen : u64] 0)
+    (var [tp : (Ptr u8)] (if (and tv.s (> tv.len 0)) tv.s (addr g_empty_byte)))
+    (var [rc : i32] (mvcc_fts_tokens tp tv.len stem sbuf (size-of sbuf) (addr olen)))
+    (if (= rc -2)
+      (block
+        (var [hb : (Ptr u8)] (cast (Ptr u8) (xmalloc (+ olen 1))))
+        (mvcc_fts_tokens tp tv.len stem hb olen (addr olen))
+        (set! (deref out-val) (val-text-len hb olen))
+        (free hb))
+      (set! (deref out-val) (val-text-len sbuf olen)))
+    (val-free (addr tv))
+    (return #t))
+
+  ;; 5. `fts_highlight(text, query [, open [, close [, stemmer]]])`
+  (when (ci-eq fn-name "fts_highlight")
+    (when (or (< argc 2) (> argc 5))
+      (mvcc_exec_error E SQLITE_ERROR "fts_highlight() requires 2 to 5 arguments")
+      (return #t))
+    (when (or (= (field (at args 0) type) SQLITE_NULL) (= (field (at args 1) type) SQLITE_NULL))
+      (set! (deref out-val) (val-null))
+      (return #t))
+    (var [tv : Val]
+      (if (= (field (at args 0) type) SQLITE_TEXT)
+          (val-borrow-ref (addr (at args 0))) (val-to-text-val (addr (at args 0)))))
+    (var [qv : Val]
+      (if (= (field (at args 1) type) SQLITE_TEXT)
+          (val-borrow-ref (addr (at args 1))) (val-to-text-val (addr (at args 1)))))
+    (var [ov : Val]
+      (if (and (>= argc 3) (!= (field (at args 2) type) SQLITE_NULL))
+          (if (= (field (at args 2) type) SQLITE_TEXT)
+              (val-borrow-ref (addr (at args 2))) (val-to-text-val (addr (at args 2))))
+          (val-text "<b>")))
+    (var [cv : Val]
+      (if (and (>= argc 4) (!= (field (at args 3) type) SQLITE_NULL))
+          (if (= (field (at args 3) type) SQLITE_TEXT)
+              (val-borrow-ref (addr (at args 3))) (val-to-text-val (addr (at args 3))))
+          (val-text "</b>")))
+    (var [stem : u8]
+      (if (>= argc 5) (fts-parse-stemmer-arg (addr (at args 4)) FTS_STEM_PORTER) FTS_STEM_PORTER))
+    (var [sbuf : (Array u8 512)])
+    (var [olen : u64] 0)
+    (var [tp : (Ptr u8)] (if (and tv.s (> tv.len 0)) tv.s (addr g_empty_byte)))
+    (var [qp : (Ptr u8)] (if (and qv.s (> qv.len 0)) qv.s (addr g_empty_byte)))
+    (var [op : (Ptr u8)] (if (and ov.s (> ov.len 0)) ov.s (addr g_empty_byte)))
+    (var [cp : (Ptr u8)] (if (and cv.s (> cv.len 0)) cv.s (addr g_empty_byte)))
+    (var [rc : i32]
+      (mvcc_fts_highlight tp tv.len qp qv.len stem op ov.len cp cv.len sbuf (size-of sbuf) (addr olen)))
+    (if (= rc -2)
+      (block
+        (var [hb : (Ptr u8)] (cast (Ptr u8) (xmalloc (+ olen 1))))
+        (mvcc_fts_highlight tp tv.len qp qv.len stem op ov.len cp cv.len hb olen (addr olen))
+        (set! (deref out-val) (val-text-len hb olen))
+        (free hb))
+      (set! (deref out-val) (val-text-len sbuf olen)))
+    (val-free (addr tv))
+    (val-free (addr qv))
+    (val-free (addr ov))
+    (val-free (addr cv))
+    (return #t))
+
+  ;; 6. `fts_snippet(text, query [, open [, close [, ellipsis [, max_tokens [, stemmer]]]]])`
+  (when (ci-eq fn-name "fts_snippet")
+    (when (or (< argc 2) (> argc 7))
+      (mvcc_exec_error E SQLITE_ERROR "fts_snippet() requires 2 to 7 arguments")
+      (return #t))
+    (when (or (= (field (at args 0) type) SQLITE_NULL) (= (field (at args 1) type) SQLITE_NULL))
+      (set! (deref out-val) (val-null))
+      (return #t))
+    (var [tv : Val]
+      (if (= (field (at args 0) type) SQLITE_TEXT)
+          (val-borrow-ref (addr (at args 0))) (val-to-text-val (addr (at args 0)))))
+    (var [qv : Val]
+      (if (= (field (at args 1) type) SQLITE_TEXT)
+          (val-borrow-ref (addr (at args 1))) (val-to-text-val (addr (at args 1)))))
+    (var [ov : Val]
+      (if (and (>= argc 3) (!= (field (at args 2) type) SQLITE_NULL))
+          (if (= (field (at args 2) type) SQLITE_TEXT)
+              (val-borrow-ref (addr (at args 2))) (val-to-text-val (addr (at args 2))))
+          (val-text "<b>")))
+    (var [cv : Val]
+      (if (and (>= argc 4) (!= (field (at args 3) type) SQLITE_NULL))
+          (if (= (field (at args 3) type) SQLITE_TEXT)
+              (val-borrow-ref (addr (at args 3))) (val-to-text-val (addr (at args 3))))
+          (val-text "</b>")))
+    (var [ev : Val]
+      (if (and (>= argc 5) (!= (field (at args 4) type) SQLITE_NULL))
+          (if (= (field (at args 4) type) SQLITE_TEXT)
+              (val-borrow-ref (addr (at args 4))) (val-to-text-val (addr (at args 4))))
+          (val-text "...")))
+    (var [max-toks : u64] 16)
+    (when (and (>= argc 6) (!= (field (at args 5) type) SQLITE_NULL))
+      (var [mt : i64] (val-to-i64 (addr (at args 5))))
+      (when (> mt 0) (set! max-toks (cast u64 mt))))
+    (var [stem : u8]
+      (if (>= argc 7) (fts-parse-stemmer-arg (addr (at args 6)) FTS_STEM_PORTER) FTS_STEM_PORTER))
+    (var [sbuf : (Array u8 512)])
+    (var [olen : u64] 0)
+    (var [tp : (Ptr u8)] (if (and tv.s (> tv.len 0)) tv.s (addr g_empty_byte)))
+    (var [qp : (Ptr u8)] (if (and qv.s (> qv.len 0)) qv.s (addr g_empty_byte)))
+    (var [op : (Ptr u8)] (if (and ov.s (> ov.len 0)) ov.s (addr g_empty_byte)))
+    (var [cp : (Ptr u8)] (if (and cv.s (> cv.len 0)) cv.s (addr g_empty_byte)))
+    (var [ep : (Ptr u8)] (if (and ev.s (> ev.len 0)) ev.s (addr g_empty_byte)))
+    (var [rc : i32]
+      (mvcc_fts_snippet tp tv.len qp qv.len stem op ov.len cp cv.len ep ev.len max-toks
+        sbuf (size-of sbuf) (addr olen)))
+    (if (= rc -2)
+      (block
+        (var [hb : (Ptr u8)] (cast (Ptr u8) (xmalloc (+ olen 1))))
+        (mvcc_fts_snippet tp tv.len qp qv.len stem op ov.len cp cv.len ep ev.len max-toks
+          hb olen (addr olen))
+        (set! (deref out-val) (val-text-len hb olen))
+        (free hb))
+      (set! (deref out-val) (val-text-len sbuf olen)))
+    (val-free (addr tv))
+    (val-free (addr qv))
+    (val-free (addr ov))
+    (val-free (addr cv))
+    (val-free (addr ev))
+    (return #t))
+
+  ;; 7. `hybrid_rrf(rank_a, rank_b [, k])` -> Reciprocal Rank Fusion score
+  (when (ci-eq fn-name "hybrid_rrf")
+    (when (or (< argc 2) (> argc 3))
+      (mvcc_exec_error E SQLITE_ERROR "hybrid_rrf() requires 2 or 3 arguments")
+      (return #t))
+    (var [k : f64] (if (and (= argc 3) (!= (field (at args 2) type) SQLITE_NULL))
+                        (val-to-f64 (addr (at args 2))) 60.0))
+    (when (<= k 0.0) (set! k 60.0))
+    (var [sum : f64] 0.0)
+    (when (!= (field (at args 0) type) SQLITE_NULL)
+      (var [ra : f64] (val-to-f64 (addr (at args 0))))
+      (when (> ra 0.0) (add! sum (/ 1.0 (+ k ra)))))
+    (when (!= (field (at args 1) type) SQLITE_NULL)
+      (var [rb : f64] (val-to-f64 (addr (at args 1))))
+      (when (> rb 0.0) (add! sum (/ 1.0 (+ k rb)))))
+    (set! (deref out-val) (val-real sum))
+    (return #t))
+
+  ;; 8. `hybrid_linear(score_a, score_b [, alpha])`
+  (when (ci-eq fn-name "hybrid_linear")
+    (when (or (< argc 2) (> argc 3))
+      (mvcc_exec_error E SQLITE_ERROR "hybrid_linear() requires 2 or 3 arguments")
+      (return #t))
+    (var [alpha : f64] (if (and (= argc 3) (!= (field (at args 2) type) SQLITE_NULL))
+                            (val-to-f64 (addr (at args 2))) 0.5))
+    (var [sa : f64] (if (!= (field (at args 0) type) SQLITE_NULL)
+                         (val-to-f64 (addr (at args 0))) 0.0))
+    (var [sb : f64] (if (!= (field (at args 1) type) SQLITE_NULL)
+                         (val-to-f64 (addr (at args 1))) 0.0))
+    (set! (deref out-val) (val-real (+ (* alpha sa) (* (- 1.0 alpha) sb))))
+    (return #t))
+
+  (return #f))

@@ -1,0 +1,214 @@
+;; Ordered projections, semijoins and direct table scans.
+
+;; Copy owned metadata for a table or a previously materialized source.
+(define-fn (fill-src-col-descs-ex [tm : (Ptr TableMeta)] [rs : (Ptr ResultSet)] [fi : (Ptr FromItem)]
+                                  [dst : (Ptr ResultSet)] [start : i32] [out-n : (Ptr i32)]
+                                  [add-hidden-rowid : bool]) -> Unit
+  (if tm
+    (block
+      (var [hidden : bool] (and add-hidden-rowid (not tm.without-rowid)))
+      (rs-table-cols dst start tm (if fi.alias fi.alias tm.name) hidden)
+      (set! (deref out-n) (+ tm.ncols (if hidden 1 0))))
+    (block
+      (rs-copy-cols dst start rs 0)
+      (set! (deref out-n) rs.ncols))))
+
+(define-fn (bind-scan-order [tm : (Ptr TableMeta)] [label : (Ptr u8)] [sources : (Ptr SrcInfo)]
+                             [previous : i32] [projs : (Ptr ProjCol)] [width : i32]
+                             [order : (Ptr OrderItem)] [n : i32] [direct : bool]
+                             [out : (Ptr SqlScanOrder)]) -> bool
+  (when (or (not tm) (not tm.owner) (not projs) (<= width 0) (< n 0)
+            (and (> n 0) (not order)) (and (> previous 0) (not sources)))
+    (return #f))
+  (var [empty : OrderItem] (init))
+  (var [none : SqlCollations] (init 0))
+  (var [no-src : SrcInfo] (init))
+  (return (mvcc_scan_order (if sources sources (addr no-src)) (if (> previous 0) (cast u64 previous) 0)
+            tm.owner (addr label)
+            (if g_active_coll_db (addr g_active_coll_db.coll-names) (addr none))
+            projs (cast u64 width) (if order order (addr empty)) (cast u64 n) direct previous out)))
+
+(define-fn (projection-mask [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [alias : (Ptr u8)]
+                             [projs : (Ptr ProjCol)] [n : i32]) -> u64
+  (when (<= n 0) (return 0))
+  (unless (and projs tm tm.owner) (return UINT64_MAX))
+  (var [label : (Ptr u8)] (if alias alias tm.name))
+  (return (mvcc_projection_mask E tm.owner (addr label) projs (cast u64 n))))
+
+(define-callback (ordered-proj-on-row [vctx : (Ptr u8)] [key : i64] [val-ptr : (Ptr u8)]
+                            [val-len : u64]) -> Unit
+  (var [ctx : (Ptr OrderedProjCtx)] (cast (Ptr OrderedProjCtx) vctx))
+  (when (!= ctx.err SQLITE_OK) (return))
+  (when (and (= (bitand ctx.out.nrows 63) 0) (env-check-interrupt ctx.E))
+    (set! ctx.err SQLITE_INTERRUPT)
+    (return))
+  (var [rp : (Ptr u8)] (if (and (> val-len 0) val-ptr) val-ptr (addr g_empty_byte)))
+  (var [tmp : (Array Val 64)])
+  (var [any-owned : bool] #f)
+  (var [drc : i32]
+    (if ctx.im
+      (decode-idx-key-to-row ctx.E ctx.tm ctx.im key rp val-len ctx.col-mask #t tmp (addr any-owned))
+      (decode-table-row-fast ctx.tm key rp val-len ctx.col-mask #t tmp)))
+  (when (!= drc SQLITE_OK)
+    (set! ctx.err drc)
+    (mvcc_exec_error ctx.E drc (if ctx.im "corrupt index key" "corrupt record"))
+    (return))
+  (var [sc : EvalScope] (init ctx.col-descs ctx.tm.ncols tmp key (not ctx.tm.without-rowid) ctx.outer ctx.scope-id))
+  (var [vals : (Ptr Val)] (rs-alloc-row ctx.out key (not ctx.tm.without-rowid)))
+  (for ((var [p : i32] 0) (< p ctx.n-projs) (inc! p))
+    (var [dc : i32] (at ctx.direct-col p))
+    (if (>= dc 0)
+      (set! (at vals p) (val-clone (addr (at tmp dc))))
+      (if (= dc -2)
+        (set! (at vals p) (val-int key))
+        (block
+          (set! (at vals p) (eval-expr ctx.E (field (at ctx.projs p) expr) (addr sc)))
+          (when (!= ctx.E.err SQLITE_OK)
+            (set! ctx.err ctx.E.err)
+            (rs-pop-row ctx.out)
+            (when any-owned (free-row-owned-vals tmp ctx.tm.ncols))
+            (return))))))
+  (when any-owned (free-row-owned-vals tmp ctx.tm.ncols)))
+
+(define-fn (open-ordered-scan [ctx : (Ptr IndexBinding)] [target : (Ptr OrderedTarget)]
+                              [keys : (Ptr SqlScanOrder)] [req : (Ptr SqlOrderRequest)]
+                              [name : (Ptr u8)]) -> i32
+  (var [rc : i32]
+    (mvcc_ordered ctx target (addr ctx.input) ctx.tm.owner ctx.env.cat.indexes keys req
+                  (if name name (addr g_empty_byte)) (if name (strlen name) 0)))
+  (when (and (< rc 0) (= ctx.env.err SQLITE_OK))
+    (mvcc_exec_error ctx.env SQLITE_TOOBIG "index key too large"))
+  (return rc))
+
+;; Bind a projection once and lend it to the selected consumer. A
+;; streaming plan uses arena storage. Other bindings expire on return.
+(define-fn (plan-ordered-offset-scan [E : (Ptr ExecEnv)] [c : (Ptr SelectCore)]
+                            [outer : (Ptr EvalScope)] [order-by : (Ptr OrderItem)]
+                            [n-order-by : i32] [limit-expr : (Ptr Expr)] [offset-expr : (Ptr Expr)]
+                            [limits : (Ptr SqlPlanLimits)] [target : (Ptr OrderedTarget)]) -> i32
+  (unless (and c E.cat (mvcc_ordered_candidate c n-order-by (addr limit-expr) (addr offset-expr)))
+    (return 0))
+  (when (and E.db (or (and (not E.single-db-bound) (or E.db.temp-db (> E.db.n-attached 0)))
+                      (and (> E.db.udfs.len 0) (select-core-has-custom-agg E.db c order-by n-order-by))))
+    (return 0))
+  (var [fi : (Ptr FromItem)] (addr (at c.from 0)))
+  (var [tm : (Ptr TableMeta)] (volcano-base-table E.cat E.ctes fi #t E.single-db-bound))
+  (unless (and tm tm.owner) (return 0))
+  (var [cols : (Array ColDesc 64)])
+  (borrow-table-cols cols tm fi.alias)
+  (var [meta : EvalScope] (init cols tm.ncols null 0 (not tm.without-rowid) outer 0))
+  (var [arena : (Ptr BvArena)] (if target.node g_bv_plan_arena null))
+  (var [p : BoundProjection])
+  (when (<= (bind-projection E c.items c.n-items (addr meta) arena #t #f (addr p)) 0) (return 0))
+  (var [keys : SqlScanOrder])
+  (var [terms : (Array (Ptr Expr) 32)])
+  (var [n : i32] 0)
+  (var [rc : i32] 0)
+  (when (and (bind-scan-order tm (if fi.alias fi.alias tm.name) null -1 p.cols p.count
+                             order-by n-order-by #t (addr keys))
+             (collect-conjuncts-fixed c.where-expr terms 32 (addr n)))
+    (var [ctx : IndexBinding] (index-binding E tm fi.alias outer terms n))
+    (var [req : SqlOrderRequest]
+      (init (projection-mask null tm fi.alias p.cols p.count)
+            (if limits limits.limit UINT64_MAX) (if limits limits.offset 0)
+            #t (not (or target.node target.explain)) target.explain
+            (!= limit-expr null) (!= fi.indexed-by null) fi.not-indexed))
+    (set! target.projection (addr p))
+    (set! target.cols cols)
+    (set! target.limit-expr limit-expr)
+    (set! target.offset-expr offset-expr)
+    (set! rc (open-ordered-scan (addr ctx) target (addr keys) (addr req) fi.indexed-by))
+    (set! target.projection null)
+    (set! target.cols null))
+  (unless arena (release-projection (addr p)))
+  (return rc))
+
+(export-c (mvcc_ordered_limits [ctx : (Ptr IndexBinding)] [target : (Ptr OrderedTarget)]
+                               [lim : (Ptr i64)] [off : (Ptr i64)]) -> bool
+  (unless (= ctx.env.err SQLITE_OK) (return #f))
+  (when target.limit-expr
+    (var [lv : Val] (eval-expr-raw ctx.env target.limit-expr ctx.outer))
+    (unless (= lv.type SQLITE_NULL) (set! (deref lim) (val-to-i64 (addr lv))))
+    (val-free (addr lv))
+    (when target.offset-expr
+      (var [ov : Val] (eval-expr-raw ctx.env target.offset-expr ctx.outer))
+      (unless (= ov.type SQLITE_NULL) (set! (deref off) (val-to-i64 (addr ov))))
+      (val-free (addr ov))))
+  (return (= ctx.env.err SQLITE_OK)))
+
+(export-c (mvcc_ordered_emit [ctx : (Ptr IndexBinding)] [target : (Ptr OrderedTarget)]
+                             [path : (Ptr SqlOrderedPlan)] [low : (Ptr IdxKeyBuf)] [high : (Ptr IdxKeyBuf)]
+                             [ids : (Ptr i32)] [n : u64]) -> i32
+  (var [im : (Ptr IndexMeta)] null)
+  (when (>= path.slot 0)
+    (set! im (mvcc_schema_index_at ctx.env.cat.indexes path.slot))
+    (unless im (return 0)))
+  (if target.explain
+    (explain-ordered-scan target ctx.tm im path)
+    (if target.node
+      (volcano-ordered-node ctx target path im low high ids n)
+      (materialize-ordered-scan ctx target path im low high)))
+  (return 1))
+
+(define-fn (try-exec-ordered-offset-scan [E : (Ptr ExecEnv)] [c : (Ptr SelectCore)]
+                            [outer : (Ptr EvalScope)] [order-by : (Ptr OrderItem)]
+                            [n-order-by : i32] [limit-expr : (Ptr Expr)]
+                            [offset-expr : (Ptr Expr)] [out : (Ptr ResultSet)]
+                            [out-limit-applied : (Ptr bool)]) -> i32
+  (var [target : OrderedTarget] (init (with out out) (with applied out-limit-applied)))
+  (var [rc : i32]
+    (plan-ordered-offset-scan E c outer order-by n-order-by limit-expr offset-expr null (addr target)))
+  (return (if (and (= rc 0) (= E.err SQLITE_OK)) 0 1)))
+
+(define-fn (materialize-ordered-scan [ctx : (Ptr IndexBinding)] [target : (Ptr OrderedTarget)]
+                                    [path : (Ptr SqlOrderedPlan)] [im : (Ptr IndexMeta)]
+                                    [low : (Ptr IdxKeyBuf)] [high : (Ptr IdxKeyBuf)]) -> Unit
+  (var [E : (Ptr ExecEnv)] ctx.env)
+  (var [tm : (Ptr TableMeta)] ctx.tm)
+  (var [projection : (Ptr BoundProjection)] target.projection)
+  (var [out : (Ptr ResultSet)] target.out)
+  (projection-result-cols out projection)
+  (when (or (= path.limit 0) path.empty)
+    (when target.applied (set! (deref target.applied) #t))
+    (return))
+  (var [pctx : OrderedProjCtx])
+  (scan-cb-init (addr pctx.base) ordered-proj-on-row)
+  (set! pctx.E E)
+  (set! pctx.tm tm)
+  (set! pctx.im (if path.covering im null))
+  (set! pctx.col-descs target.cols)
+  (set! pctx.outer ctx.outer)
+  (set! pctx.projs projection.cols)
+  (set! pctx.n-projs projection.count)
+  (set! pctx.direct-col projection.direct)
+  (set! pctx.col-mask path.mask)
+  (set! pctx.scope-id (alloc-scope-id))
+  (set! pctx.out out)
+  (set! pctx.err SQLITE_OK)
+  (var [tid : u32] (cast u32 tm.table-id))
+  (var [idx : u32] (if im (cast u32 im.engine-idx-id) 0))
+  (var [emitted : i64]
+    (if E.tx
+      (mvcc_read_ordered_tx E.tx tid idx path low high (cast (Ptr u8) (addr pctx)))
+      (mvcc_read_ordered E.db.sdb.engine tid idx path low high (cast (Ptr u8) (addr pctx)))))
+  (when (< emitted 0)
+    (rs-free out)
+    (mvcc_exec_error E SQLITE_ERROR "ordered offset scan error")
+    (return))
+  (when (!= pctx.err SQLITE_OK)
+    (rs-free out)
+    (return))
+  (when target.applied (set! (deref target.applied) #t)))
+
+;; Read one numeric column without materializing a row. Return its storage
+;; class, zero for a value requiring general evaluation, or -1 on corruption.
+(define-fn (decode-single-num-col-fast [tm : (Ptr TableMeta)] [rowid : i64] [rec : (Ptr u8)]
+                            [rlen : u64] [target-col : i32] [out-i : (Ptr i64)]
+                            [out-f : (Ptr f64)]) -> i32
+  (when (= target-col tm.int-pk-col)
+    (set! (deref out-i) rowid)
+    (return 1))
+  (when (not rec) (return -1))
+  (var [tmp : f64] 0.0)
+  (var [tag : i32] (mvcc_decode_numeric rec rlen target-col out-i (if out-f out-f (addr tmp))))
+  (return (if (and (= tag SQLITE_FLOAT) (not out-f)) 0 tag)))

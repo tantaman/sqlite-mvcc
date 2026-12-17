@@ -1,0 +1,251 @@
+;; SQL callback values, user functions and results.
+
+(export-c (sqlite3_create_function [db : (Ptr sqlite3)] [zFunctionName : (Ptr u8)]
+                            [nArg : i32] [eTextRep : i32] [pApp : (Ptr u8)]
+                            [xFunc : (Callback ((Ptr sqlite3_context) i32 (Ptr (Ptr sqlite3_value))) Unit)]
+                            [xStep : (Callback ((Ptr sqlite3_context) i32 (Ptr (Ptr sqlite3_value))) Unit)]
+                            [xFinal : (Callback ((Ptr sqlite3_context)) Unit)]) -> i32
+  (return (sqlite3_create_function_v2 db zFunctionName nArg eTextRep pApp xFunc xStep xFinal null)))
+
+(export-c (sqlite3_value_type [pVal : (Ptr sqlite3_value)]) -> i32
+  (return (if pVal pVal.val.type SQLITE_NULL)))
+
+(export-c (sqlite3_value_numeric_type [pVal : (Ptr sqlite3_value)]) -> i32
+  (when (not pVal) (return SQLITE_NULL))
+  (when (!= pVal.val.type SQLITE_TEXT) (return pVal.val.type))
+  (var [iv : i64] 0)
+  (when (mvcc_text_is_strict_int pVal.val.s pVal.val.len (addr iv)) (return SQLITE_INTEGER))
+  (var [dv : f64] 0.0)
+  (when (mvcc_text_is_strict_real pVal.val.s pVal.val.len (addr dv)) (return SQLITE_FLOAT))
+  (return SQLITE_TEXT))
+
+(export-c (sqlite3_value_int [pVal : (Ptr sqlite3_value)]) -> i32
+  (return (if pVal (cast i32 (val-to-i64 (addr pVal.val))) 0)))
+
+(export-c (sqlite3_value_int64 [pVal : (Ptr sqlite3_value)]) -> i64
+  (return (if pVal (val-to-i64 (addr pVal.val)) 0)))
+
+(export-c (sqlite3_value_double [pVal : (Ptr sqlite3_value)]) -> f64
+  (return (if pVal (val-to-f64 (addr pVal.val)) 0.0)))
+
+(export-c (sqlite3_value_text [pVal : (Ptr sqlite3_value)]) -> (Ptr u8)
+  (when (or (not pVal) (= pVal.val.type SQLITE_NULL)) (return null))
+  (when (and (or (= pVal.val.type SQLITE_TEXT) (= pVal.val.type SQLITE_BLOB))
+             (not pVal.val.not-nul-terminated)
+             (not (val-is-binary-rich (addr pVal.val))))
+    (return (if pVal.val.s (cast (Ptr u8) pVal.val.s) (cast (Ptr u8) ""))))
+  (when (not pVal.text.ptr)
+    (if (!= pVal.val.subtype SUBTYPE_NONE)
+      (block
+        (var [rv : Val] (val-null))
+        (if (rich-val-format-text (addr pVal.val) (addr rv))
+          (block
+            (mvcc_value_text_copy (if rv.s rv.s (addr g_empty_byte)) rv.len (addr pVal.text))
+            (val-free (addr rv)))
+          (mvcc_value_format (addr pVal.val) (addr pVal.text))))
+      (mvcc_value_format (addr pVal.val) (addr pVal.text))))
+  (return pVal.text.ptr))
+
+(export-c (sqlite3_value_blob [pVal : (Ptr sqlite3_value)]) -> (Ptr u8)
+  (when (or (not pVal) (= pVal.val.type SQLITE_NULL)) (return null))
+  (when (or (= pVal.val.type SQLITE_BLOB) (= pVal.val.type SQLITE_TEXT))
+    (return (if pVal.val.s (cast (Ptr u8) pVal.val.s) (cast (Ptr u8) ""))))
+  (return (sqlite3_value_text pVal)))
+
+(export-c (sqlite3_value_bytes [pVal : (Ptr sqlite3_value)]) -> i32
+  (when (or (not pVal) (= pVal.val.type SQLITE_NULL)) (return 0))
+  (when (and (val-is-binary-rich (addr pVal.val)) pVal.text.ptr)
+    (return (cast i32 pVal.text.len)))
+  (when (or (= pVal.val.type SQLITE_TEXT) (= pVal.val.type SQLITE_BLOB))
+    (return (cast i32 pVal.val.len)))
+  (sqlite3_value_text pVal)
+  (return (cast i32 pVal.text.len)))
+
+(export-c (sqlite3_value_subtype [pVal : (Ptr sqlite3_value)]) -> u32
+  (return (if pVal (cast u32 pVal.val.subtype) (u32 0))))
+
+(export-c (sqlite3_value_dup [pVal : (Ptr sqlite3_value)]) -> (Ptr sqlite3_value)
+  (when (not pVal) (return null))
+  (return (mvcc_value_dup (addr pVal.val))))
+
+(export-c (sqlite3_value_free [pVal : (Ptr sqlite3_value)]) -> Unit
+  (when (not pVal) (return))
+  (if pVal.owned-struct
+      (mvcc_value_drop pVal)
+      (block
+        (set! pVal.val (val-null))
+        (mvcc_value_text_drop (addr pVal.text)))))
+
+(export-c (sqlite3_result_null [pCtx : (Ptr sqlite3_context)]) -> Unit
+  (when pCtx (mvcc_user_result pCtx.state SQLITE_NULL 0 0 0.0 (addr g_empty_byte) 0)))
+
+(export-c (sqlite3_result_int [pCtx : (Ptr sqlite3_context)] [val : i32]) -> Unit
+  (sqlite3_result_int64 pCtx (cast i64 val)))
+
+(export-c (sqlite3_result_int64 [pCtx : (Ptr sqlite3_context)] [val : i64]) -> Unit
+  (when pCtx (mvcc_user_result pCtx.state SQLITE_INTEGER 0 val 0.0 (addr g_empty_byte) 0)))
+
+(export-c (sqlite3_result_double [pCtx : (Ptr sqlite3_context)] [val : f64]) -> Unit
+  (when pCtx (mvcc_user_result pCtx.state SQLITE_FLOAT 0 0 val (addr g_empty_byte) 0)))
+
+(define-fn (user-length-limit [ctx : (Ptr sqlite3_context)]) -> u64
+  (return (if (and ctx.db (> (at ctx.db.limits SQLITE_LIMIT_LENGTH) 0))
+              (cast u64 (at ctx.db.limits SQLITE_LIMIT_LENGTH))
+              MVCC_MAX_LENGTH)))
+
+;; The callback can reclaim its input as soon as the checked result owns
+;; the copy. A zero-length BLOB keeps its storage class for a null input.
+(define-fn (user-result-bytes [ctx : (Ptr sqlite3_context)] [tag : i32] [p : (Ptr u8)]
+                              [n : u64] [xDel : (Callback ((Ptr u8)) Unit)]) -> Unit
+  (var [large : bool] #f)
+  (when ctx
+    (set! large (and (or p (= tag SQLITE_BLOB)) (> n (user-length-limit ctx))))
+    (if (or large (and (not p) (or (= tag SQLITE_TEXT) (> n 0))))
+        (sqlite3_result_null ctx)
+        (mvcc_user_result ctx.state tag 0 0 0.0 (if p p (addr g_empty_byte)) n)))
+  (when (and p xDel (!= xDel SQLITE_STATIC) (!= xDel SQLITE_TRANSIENT)) (xDel p))
+  (when large (sqlite3_result_error_toobig ctx)))
+
+(export-c (sqlite3_result_text64 [pCtx : (Ptr sqlite3_context)] [z : (Ptr u8)] [n : u64]
+                            [xDel : (Callback ((Ptr u8)) Unit)] [encoding : u8]) -> Unit
+  encoding
+  (user-result-bytes pCtx SQLITE_TEXT z n xDel))
+
+(export-c (sqlite3_result_text [pCtx : (Ptr sqlite3_context)] [z : (Ptr u8)] [n : i32]
+                            [xDel : (Callback ((Ptr u8)) Unit)]) -> Unit
+  (var [len : u64] (if (not z) (u64 0) (if (< n 0) (cast u64 (strlen z)) (cast u64 n))))
+  (user-result-bytes pCtx SQLITE_TEXT z len xDel))
+
+(export-c (sqlite3_result_blob64 [pCtx : (Ptr sqlite3_context)] [p : (Ptr u8)] [n : u64]
+                            [xDel : (Callback ((Ptr u8)) Unit)]) -> Unit
+  (user-result-bytes pCtx SQLITE_BLOB p n xDel))
+
+(export-c (sqlite3_result_blob [pCtx : (Ptr sqlite3_context)] [p : (Ptr u8)] [n : i32]
+                            [xDel : (Callback ((Ptr u8)) Unit)]) -> Unit
+  (when (< n 0)
+    (when (and xDel (!= xDel SQLITE_STATIC) (!= xDel SQLITE_TRANSIENT) p) (xDel p))
+    (when pCtx (sqlite3_result_error_code pCtx SQLITE_MISUSE))
+    (return))
+  (user-result-bytes pCtx SQLITE_BLOB p (cast u64 n) xDel))
+
+(export-c (sqlite3_result_zeroblob [pCtx : (Ptr sqlite3_context)] [n : i32]) -> Unit
+  (when (not pCtx) (return))
+  (if (and (> n 0) (> (cast u64 n) (user-length-limit pCtx)))
+      (block (sqlite3_result_null pCtx) (sqlite3_result_error_toobig pCtx))
+      (mvcc_user_zeros pCtx.state n)))
+
+(export-c (sqlite3_result_value [pCtx : (Ptr sqlite3_context)] [pVal : (Ptr sqlite3_value)]) -> Unit
+  (when (not pCtx) (return))
+  (if pVal
+      (mvcc_user_result pCtx.state pVal.val.type pVal.val.subtype pVal.val.i pVal.val.f
+                        (val-bytes-ptr (addr pVal.val)) pVal.val.len)
+      (sqlite3_result_null pCtx)))
+
+(export-c (sqlite3_result_subtype [pCtx : (Ptr sqlite3_context)] [subtype : u32]) -> Unit
+  (when pCtx (mvcc_user_subtype pCtx.state subtype)))
+
+(export-c (sqlite3_result_error [pCtx : (Ptr sqlite3_context)] [z : (Ptr u8)] [n : i32]) -> Unit
+  (when (not pCtx) (return))
+  (set! pCtx.errcode SQLITE_ERROR)
+  (if (not z)
+    (snprintf pCtx.errmsg (size-of pCtx.errmsg) "user function error")
+    (if (< n 0)
+      (snprintf pCtx.errmsg (size-of pCtx.errmsg) "%s" z)
+      (block
+        (var [copy : u64]
+          (if (< (cast u64 n) (- (size-of pCtx.errmsg) 1)) (cast u64 n) (- (size-of pCtx.errmsg) 1)))
+        (memcpy pCtx.errmsg z copy)
+        (set! (at pCtx.errmsg copy) 0)))))
+
+(export-c (sqlite3_result_error_code [pCtx : (Ptr sqlite3_context)] [code : i32]) -> Unit
+  (when (not pCtx) (return))
+  (set! pCtx.errcode code)
+  (when (not (at pCtx.errmsg 0))
+    (snprintf pCtx.errmsg (size-of pCtx.errmsg) "%s" (sqlite3_errstr code))))
+
+(export-c (sqlite3_result_error_nomem [pCtx : (Ptr sqlite3_context)]) -> Unit
+  (when (not pCtx) (return))
+  (set! pCtx.errcode SQLITE_NOMEM)
+  (snprintf pCtx.errmsg (size-of pCtx.errmsg) "out of memory"))
+
+(export-c (sqlite3_result_error_toobig [pCtx : (Ptr sqlite3_context)]) -> Unit
+  (when (not pCtx) (return))
+  (set! pCtx.errcode SQLITE_TOOBIG)
+  (snprintf pCtx.errmsg (size-of pCtx.errmsg) "string or blob too big"))
+
+(export-c (sqlite3_user_data [pCtx : (Ptr sqlite3_context)]) -> (Ptr u8)
+  (return (if pCtx pCtx.user-data null)))
+
+(export-c (sqlite3_context_db_handle [pCtx : (Ptr sqlite3_context)]) -> (Ptr sqlite3)
+  (return (if pCtx pCtx.db null)))
+
+(export-c (sqlite3_aggregate_context [pCtx : (Ptr sqlite3_context)] [nBytes : i32]) -> (Ptr u8)
+  (when (not pCtx) (return null))
+  (when (and (not pCtx.state.buffer) (> nBytes 0))
+    (mvcc_user_buffer pCtx.state nBytes))
+  (return pCtx.state.buffer))
+
+(export-c (mvcc_udf_release_cb [v : (Ptr NativeAux)]) -> Unit
+  (when (and v.data v.destroy) (invoke v.destroy v.data)))
+
+(export-c (sqlite3_get_auxdata [pCtx : (Ptr sqlite3_context)] [N : i32]) -> (Ptr u8)
+  (return (if pCtx (mvcc_user_aux_get pCtx.state N) null)))
+
+(export-c (sqlite3_set_auxdata [pCtx : (Ptr sqlite3_context)] [N : i32] [pAux : (Ptr u8)]
+                            [xDelete : (Callback ((Ptr u8)) Unit)]) -> Unit
+  (var [v : NativeAux] (init pAux xDelete))
+  (if pCtx (mvcc_user_aux_set pCtx.state N (addr v)) (mvcc_udf_release_cb (addr v))))
+
+;; The C argument handles borrow SQL values only during xFunc or xStep.
+;; Numeric-to-text conversions are cached on those temporary handles.
+(define-fn (call-user-args [udf : (Ptr UserFunc)] [ctx : (Ptr sqlite3_context)]
+                           [args : (Ptr Val)] [argc : i32] [scalar : bool]) -> Unit
+  (var [s-vals : (Array sqlite3_value 8)])
+  (var [s-ptrs : (Array (Ptr sqlite3_value) 8)])
+  (var [spill : SqlScratchU64] (init 0))
+  (var [uvals : (Ptr sqlite3_value)] s-vals)
+  (var [uptrs : (Ptr (Ptr sqlite3_value))] s-ptrs)
+  (when (> argc 8)
+    (var [v-sz : u64] (* (cast u64 argc) (sizeof sqlite3_value)))
+    (var [v-al : u64] (bitand (+ v-sz (u64 7)) (bitnot (u64 7))))
+    (var [p-sz : u64] (* (cast u64 argc) (sizeof (Ptr sqlite3_value))))
+    (mvcc_scratch_u64_zero (addr spill) (+ v-al p-sz))
+    (var [base : (Ptr u8)] (cast (Ptr u8) spill.ptr))
+    (set! uvals (cast (Ptr sqlite3_value) base))
+    (set! uptrs (cast (Ptr (Ptr sqlite3_value)) (addr (at base v-al)))))
+  (for ((var [i : i32] 0) (< i argc) (inc! i))
+    (memset (addr (at uvals i)) 0 (sizeof sqlite3_value))
+    (set! (field (at uvals i) val) (val-borrow-ref (addr (at args i))))
+    (set! (at uptrs i) (addr (at uvals i))))
+  (if scalar
+      (invoke udf.xFunc ctx argc uptrs)
+      (invoke udf.xStep ctx argc uptrs))
+  (for ((var [i : i32] 0) (< i argc) (inc! i))
+    (mvcc_value_text_drop (addr (field (at uvals i) text))))
+  (when spill.ptr
+    (mvcc_scratch_u64_drop (addr spill))))
+
+;; A scalar call owns one state. An aggregate lends its group's state for
+;; each step and finalizer. In both cases the C context itself is transient.
+(define-fn (call-user [E : (Ptr ExecEnv)] [udf : (Ptr UserFunc)] [state : (Ptr SqlUserState)]
+                      [args : (Ptr Val)] [argc : i32] [final : bool] [out : (Ptr Val)]) -> Unit
+  (var [ctx : sqlite3_context]
+    (init (with db E.db) (with user-data udf.user-data) (with state state)))
+  (if final
+      (block
+        (sqlite3_result_null (addr ctx))
+        (invoke udf.xFinal (addr ctx)))
+      (call-user-args udf (addr ctx) args argc (!= out null)))
+  (if (!= ctx.errcode SQLITE_OK)
+      (mvcc_exec_error E ctx.errcode "%s"
+        (if (at ctx.errmsg 0) ctx.errmsg (sqlite3_errstr ctx.errcode)))
+      (when out (mvcc_user_take state out))))
+
+(define-fn (call-user-scalar [E : (Ptr ExecEnv)] [udf : (Ptr UserFunc)]
+                             [args : (Ptr Val)] [argc : i32]) -> Val
+  (var [state : SqlUserState] (init (with result (val-null))))
+  (var [out : Val] (val-null))
+  (call-user E udf (addr state) args argc #f (addr out))
+  (mvcc_function_leave (addr E.db.udfs))
+  (mvcc_user_reset (addr state))
+  (return out))

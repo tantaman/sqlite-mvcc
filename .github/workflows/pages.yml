@@ -1,0 +1,95 @@
+name: Deploy Browser Demo (GitHub Pages)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      BEDROCK_PROOF_CACHE_DIR: ${{ github.workspace }}/.bedrock-proof-cache-ci
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang \
+            lld \
+            binaryen \
+            racket \
+            python3-venv
+          python3 -m venv /tmp/z3-venv
+          /tmp/z3-venv/bin/pip install --quiet z3-solver
+          echo "/tmp/z3-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Ensure Rust toolchain (cargo / rustc)
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Verify toolchain versions
+        run: |
+          rustc --version
+          cargo --version
+          clang --version
+          wasm-ld --version
+          wasm-opt --version
+          racket --version
+          z3 --version
+          node --version
+
+      - name: Cache Bedrock Z3 proof obligations
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.BEDROCK_PROOF_CACHE_DIR }}
+          key: bedrock-proof-cache-${{ hashFiles('compiler/**/*.rs', 'bedrock/**/*.rkt', 'sqlite/**/*.rkt') }}
+          restore-keys: |
+            bedrock-proof-cache-
+
+      - name: Build and verify wasm32 MVCC SQLite CLI
+        run: |
+          make wasm
+          make test-wasm-sqlite
+          ls -lh build/wasm/sqlite_mvcc.wasm
+
+      - name: Stage GitHub Pages site
+        run: |
+          make pages-site
+          ls -la build/site
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

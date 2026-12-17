@@ -1,0 +1,352 @@
+/*
+ * daemon/main.c — Standalone Remote MVCC SQLite Server Daemon (`sqlite-mvccd`).
+ *
+ * Hosts local-disk or S3/R2-backed MVCC SQLite databases over HTTP/1.1 with:
+ *   - Protocol-agnostic session core + thread-per-core async fiber workers
+ *   - Unified Hrana-style piggybacked interactive transactions via signed batons
+ *   - Lossless tagged JSON value encoding (exact 64-bit ints + base64 blobs)
+ *   - Multi-DB & persistent branch/snapshot/diff/sweep routing
+ *   - MVCC guardrails (idle-txn TTL, stmt timeout, max_snapshot_lag, auth scopes)
+ */
+
+#define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
+
+#include "core.h"
+#include "http_server.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int g_sig_pipe[2] = { -1, -1 };
+
+static void on_term_signal(int sig) {
+    (void)sig;
+    if (g_sig_pipe[1] >= 0) {
+        uint8_t b = 1;
+        ssize_t r = write(g_sig_pipe[1], &b, 1);
+        (void)r;
+    }
+}
+
+static void print_usage(FILE *fp, const char *prog) {
+    fprintf(fp,
+        "Usage: %s [options] [db-path-or-s3-uri]\n\n"
+        "Storage Modes (pick one):\n"
+        "  --db <path|s3://...|mem://...>  Serve a single DB (alias: 'default' + basename)\n"
+        "  --data-dir <dir>                Serve multiple local MVCC SQLite DBs (<dir>/<db>.db)\n"
+        "  --s3 <s3://bucket/prefix[?q]>   Serve multiple object-backed DBs with full branching\n"
+        "  --no-auto-create                Do not auto-create missing DBs in --data-dir mode\n\n"
+        "Object Storage Options:\n"
+        "  --cache-dir <dir>               Tier-2 local disk cache directory for S3 segments\n"
+        "  --cache-mb <N>                  Disk cache cap in MiB (default: 64)\n"
+        "  --linger-ms <N>                 Durable group-commit batching window in ms (default: 0)\n"
+        "  --flush-ms <N>                  Single-writer deferred flush interval in ms (default: 0)\n"
+        "  --flush-max-commits <N>         Dirty commit count threshold for deferred flush\n"
+        "  --sync-ms <N>                   Background conditional-GET poll interval in ms (default: 0)\n"
+        "  --max-stale-ms <N|off>          Lazy freshness bound before reads/BEGIN (default: off)\n\n"
+        "Network & Concurrency:\n"
+        "  --listen <host:port>            TCP listen address (default: 127.0.0.1:8080; '' for unix-only)\n"
+        "  --unix <path>                   Optional Unix domain socket path\n"
+        "  --workers <N>                   Reactor + db_worker threads (default: CPU count)\n\n"
+        "MVCC Guardrails & Limits:\n"
+        "  --idle-tx-ms <N>                Auto-rollback idle interactive txns after N ms (default: 30000)\n"
+        "  --stmt-timeout-ms <N>           Interrupt runaway statements after N ms (default: 30000)\n"
+        "  --max-snapshot-lag <N>          Abort txns older than N commits (default: 0 = unlimited)\n"
+        "  --max-conns <N>                 Max concurrent client connections (default: 1024)\n"
+        "  --max-sessions <N>              Max concurrent interactive sessions (default: 1024)\n"
+        "  --max-open-engines <N>          Max cached open DB/branch handles (default: 64)\n"
+        "  --engine-idle-ms <N>            Close idle DB/branch handles after N ms (default: 300000)\n"
+        "  --max-body-bytes <N>            Max HTTP request body bytes (default: 16777216)\n"
+        "  --max-rows <N>                  Max rows returned per statement (default: 100000)\n"
+        "  --max-response-bytes <N>        Max response JSON bytes (default: 33554432)\n"
+        "  --checkpoint-interval-ms <N>    Periodic local checkpoint interval in ms (default: 0)\n"
+        "  --sweep-interval-ms <N>         Periodic S3 branch-safe GC sweep interval in ms (default: 0)\n\n"
+        "Auth & Routing:\n"
+        "  --auth-token <tok>              Bearer token for RW/Admin (or env MVCC_AUTH_TOKEN)\n"
+        "  --ro-token <tok>                Bearer token for read-only access (or env MVCC_RO_TOKEN)\n"
+        "  --admin-token <tok>             Separate admin bearer token (or env MVCC_ADMIN_TOKEN)\n"
+        "  --baton-secret <str>            HMAC secret for session batons (or env MVCC_BATON_SECRET)\n"
+        "  --base-url <url>                Optional sticky-routing URL hint returned with batons\n"
+        "  -q, --quiet                     Suppress startup banner\n"
+        "  -h, --help                      Show this help\n",
+        prog);
+}
+
+static bool parse_u64_arg(const char *s, uint64_t *out) {
+    if (!s || !*s) return false;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno != 0 || !end || *end != '\0') return false;
+    *out = (uint64_t)v;
+    return true;
+}
+
+static void derive_baton_secret(const char *s, uint8_t out[32], size_t *out_len) {
+    size_t len = strlen(s);
+    memset(out, 0, 32);
+    if (len <= 32) {
+        memcpy(out, s, len);
+        *out_len = len > 0 ? len : 0;
+    } else {
+        /* Fold longer secret deterministically into 32 bytes */
+        for (size_t i = 0; i < len; i++) {
+            out[i % 32] ^= (uint8_t)s[i];
+        }
+        *out_len = 32;
+    }
+}
+
+int main(int argc, char **argv) {
+    DaemonConfig cfg;
+    daemon_config_init_defaults(&cfg);
+
+    /* Read optional secrets from environment first (CLI flags override) */
+    const char *env_tok = getenv("MVCC_AUTH_TOKEN");
+    if (env_tok && *env_tok) snprintf(cfg.auth_token, sizeof(cfg.auth_token), "%s", env_tok);
+    const char *env_ro = getenv("MVCC_RO_TOKEN");
+    if (env_ro && *env_ro) snprintf(cfg.ro_token, sizeof(cfg.ro_token), "%s", env_ro);
+    const char *env_adm = getenv("MVCC_ADMIN_TOKEN");
+    if (env_adm && *env_adm) snprintf(cfg.admin_token, sizeof(cfg.admin_token), "%s", env_adm);
+    const char *env_sec = getenv("MVCC_BATON_SECRET");
+    if (env_sec && *env_sec) derive_baton_secret(env_sec, cfg.baton_secret, &cfg.baton_secret_len);
+
+    int storage_specified = 0;
+
+    for (int i = 1; i < argc; i++) {
+        const char *arg = argv[i];
+        if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
+            print_usage(stdout, argv[0]);
+            return 0;
+        } else if (strcmp(arg, "--version") == 0) {
+            printf("sqlite-mvccd (%s)\n", sqlite3_libversion());
+            return 0;
+        } else if (strcmp(arg, "-q") == 0 || strcmp(arg, "--quiet") == 0) {
+            cfg.quiet = true;
+        } else if (strcmp(arg, "--no-auto-create") == 0) {
+            cfg.auto_create_dbs = false;
+        } else if (strcmp(arg, "--db") == 0 && i + 1 < argc) {
+            cfg.storage_mode = DAEMON_STORAGE_SINGLE_DB;
+            snprintf(cfg.single_db_uri, sizeof(cfg.single_db_uri), "%s", argv[++i]);
+            storage_specified++;
+        } else if (strcmp(arg, "--data-dir") == 0 && i + 1 < argc) {
+            cfg.storage_mode = DAEMON_STORAGE_DATA_DIR;
+            snprintf(cfg.data_dir, sizeof(cfg.data_dir), "%s", argv[++i]);
+            storage_specified++;
+        } else if (strcmp(arg, "--s3") == 0 && i + 1 < argc) {
+            cfg.storage_mode = DAEMON_STORAGE_S3_PREFIX;
+            snprintf(cfg.s3_base_uri, sizeof(cfg.s3_base_uri), "%s", argv[++i]);
+            storage_specified++;
+        } else if (strcmp(arg, "--listen") == 0 && i + 1 < argc) {
+            snprintf(cfg.listen_addr, sizeof(cfg.listen_addr), "%s", argv[++i]);
+        } else if (strcmp(arg, "--unix") == 0 && i + 1 < argc) {
+            snprintf(cfg.unix_path, sizeof(cfg.unix_path), "%s", argv[++i]);
+        } else if (strcmp(arg, "--workers") == 0 && i + 1 < argc) {
+            uint64_t v = 0;
+            if (!parse_u64_arg(argv[++i], &v) || v == 0 || v > 64) {
+                fprintf(stderr, "Error: --workers must be 1..64\n");
+                return 2;
+            }
+            cfg.num_workers = (uint32_t)v;
+        } else if (strcmp(arg, "--cache-dir") == 0 && i + 1 < argc) {
+            snprintf(cfg.cache_dir, sizeof(cfg.cache_dir), "%s", argv[++i]);
+        } else if (strcmp(arg, "--cache-mb") == 0 && i + 1 < argc) {
+            if (!parse_u64_arg(argv[++i], &cfg.cache_mb)) {
+                fprintf(stderr, "Error: invalid --cache-mb\n");
+                return 2;
+            }
+        } else if (strcmp(arg, "--linger-ms") == 0 && i + 1 < argc) {
+            uint64_t v = 0;
+            if (!parse_u64_arg(argv[++i], &v)) { fprintf(stderr, "Error: invalid --linger-ms\n"); return 2; }
+            cfg.linger_ms = (uint32_t)v;
+        } else if (strcmp(arg, "--flush-ms") == 0 && i + 1 < argc) {
+            uint64_t v = 0;
+            if (!parse_u64_arg(argv[++i], &v)) { fprintf(stderr, "Error: invalid --flush-ms\n"); return 2; }
+            cfg.flush_ms = (uint32_t)v;
+        } else if (strcmp(arg, "--flush-max-commits") == 0 && i + 1 < argc) {
+            uint64_t v = 0;
+            if (!parse_u64_arg(argv[++i], &v)) { fprintf(stderr, "Error: invalid --flush-max-commits\n"); return 2; }
+            cfg.flush_max_commits = (uint32_t)v;
+        } else if (strcmp(arg, "--sync-ms") == 0 && i + 1 < argc) {
+            uint64_t v = 0;
+            if (!parse_u64_arg(argv[++i], &v)) { fprintf(stderr, "Error: invalid --sync-ms\n"); return 2; }
+            cfg.sync_ms = (uint32_t)v;
+        } else if (strcmp(arg, "--max-stale-ms") == 0 && i + 1 < argc) {
+            const char *val = argv[++i];
+            if (strcmp(val, "off") == 0) {
+                cfg.max_stale_ms = DB_SYNC_STALE_DISABLED;
+            } else {
+                uint64_t v = 0;
+                if (!parse_u64_arg(val, &v)) { fprintf(stderr, "Error: invalid --max-stale-ms\n"); return 2; }
+                cfg.max_stale_ms = (uint32_t)v;
+            }
+        } else if (strcmp(arg, "--idle-tx-ms") == 0 && i + 1 < argc) {
+            if (!parse_u64_arg(argv[++i], &cfg.idle_tx_ms)) { fprintf(stderr, "Error: invalid --idle-tx-ms\n"); return 2; }
+        } else if (strcmp(arg, "--stmt-timeout-ms") == 0 && i + 1 < argc) {
+            if (!parse_u64_arg(argv[++i], &cfg.stmt_timeout_ms)) { fprintf(stderr, "Error: invalid --stmt-timeout-ms\n"); return 2; }
+        } else if (strcmp(arg, "--max-snapshot-lag") == 0 && i + 1 < argc) {
+            if (!parse_u64_arg(argv[++i], &cfg.max_snapshot_lag)) { fprintf(stderr, "Error: invalid --max-snapshot-lag\n"); return 2; }
+        } else if (strcmp(arg, "--max-conns") == 0 && i + 1 < argc) {
+            uint64_t v = 0;
+            if (!parse_u64_arg(argv[++i], &v)) { fprintf(stderr, "Error: invalid --max-conns\n"); return 2; }
+            cfg.max_conns = (uint32_t)v;
+        } else if (strcmp(arg, "--max-sessions") == 0 && i + 1 < argc) {
+            uint64_t v = 0;
+            if (!parse_u64_arg(argv[++i], &v)) { fprintf(stderr, "Error: invalid --max-sessions\n"); return 2; }
+            cfg.max_sessions = (uint32_t)v;
+        } else if (strcmp(arg, "--max-open-engines") == 0 && i + 1 < argc) {
+            uint64_t v = 0;
+            if (!parse_u64_arg(argv[++i], &v)) { fprintf(stderr, "Error: invalid --max-open-engines\n"); return 2; }
+            cfg.max_open_engines = (uint32_t)v;
+        } else if (strcmp(arg, "--engine-idle-ms") == 0 && i + 1 < argc) {
+            if (!parse_u64_arg(argv[++i], &cfg.engine_idle_ms)) { fprintf(stderr, "Error: invalid --engine-idle-ms\n"); return 2; }
+        } else if (strcmp(arg, "--max-body-bytes") == 0 && i + 1 < argc) {
+            if (!parse_u64_arg(argv[++i], &cfg.max_body_bytes)) { fprintf(stderr, "Error: invalid --max-body-bytes\n"); return 2; }
+        } else if (strcmp(arg, "--max-rows") == 0 && i + 1 < argc) {
+            if (!parse_u64_arg(argv[++i], &cfg.max_rows_per_stmt)) { fprintf(stderr, "Error: invalid --max-rows\n"); return 2; }
+        } else if (strcmp(arg, "--max-response-bytes") == 0 && i + 1 < argc) {
+            if (!parse_u64_arg(argv[++i], &cfg.max_response_bytes)) { fprintf(stderr, "Error: invalid --max-response-bytes\n"); return 2; }
+        } else if (strcmp(arg, "--checkpoint-interval-ms") == 0 && i + 1 < argc) {
+            if (!parse_u64_arg(argv[++i], &cfg.checkpoint_interval_ms)) { fprintf(stderr, "Error: invalid --checkpoint-interval-ms\n"); return 2; }
+        } else if (strcmp(arg, "--sweep-interval-ms") == 0 && i + 1 < argc) {
+            if (!parse_u64_arg(argv[++i], &cfg.sweep_interval_ms)) { fprintf(stderr, "Error: invalid --sweep-interval-ms\n"); return 2; }
+        } else if (strcmp(arg, "--auth-token") == 0 && i + 1 < argc) {
+            snprintf(cfg.auth_token, sizeof(cfg.auth_token), "%s", argv[++i]);
+        } else if (strcmp(arg, "--ro-token") == 0 && i + 1 < argc) {
+            snprintf(cfg.ro_token, sizeof(cfg.ro_token), "%s", argv[++i]);
+        } else if (strcmp(arg, "--admin-token") == 0 && i + 1 < argc) {
+            snprintf(cfg.admin_token, sizeof(cfg.admin_token), "%s", argv[++i]);
+        } else if (strcmp(arg, "--baton-secret") == 0 && i + 1 < argc) {
+            derive_baton_secret(argv[++i], cfg.baton_secret, &cfg.baton_secret_len);
+        } else if (strcmp(arg, "--base-url") == 0 && i + 1 < argc) {
+            snprintf(cfg.base_url, sizeof(cfg.base_url), "%s", argv[++i]);
+        } else if (arg[0] != '-') {
+            cfg.storage_mode = DAEMON_STORAGE_SINGLE_DB;
+            snprintf(cfg.single_db_uri, sizeof(cfg.single_db_uri), "%s", arg);
+            storage_specified++;
+        } else {
+            fprintf(stderr, "Error: unknown or incomplete option '%s'\n", arg);
+            print_usage(stderr, argv[0]);
+            return 2;
+        }
+    }
+
+    if (storage_specified > 1) {
+        fprintf(stderr, "Error: specify only one of --db, --data-dir, or --s3\n");
+        return 2;
+    }
+    if (storage_specified == 0) {
+        cfg.storage_mode = DAEMON_STORAGE_SINGLE_DB;
+        snprintf(cfg.single_db_uri, sizeof(cfg.single_db_uri), ":memory:");
+    }
+    if (cfg.storage_mode == DAEMON_STORAGE_DATA_DIR) {
+        struct stat st;
+        if (stat(cfg.data_dir, &st) != 0) {
+            if (mkdir(cfg.data_dir, 0755) != 0) {
+                fprintf(stderr, "Error: cannot create --data-dir '%s': %s\n",
+                        cfg.data_dir, strerror(errno));
+                return 1;
+            }
+        } else if (!S_ISDIR(st.st_mode)) {
+            fprintf(stderr, "Error: --data-dir '%s' is not a directory\n", cfg.data_dir);
+            return 1;
+        }
+    }
+    if (cfg.storage_mode == DAEMON_STORAGE_S3_PREFIX) {
+        if (strncmp(cfg.s3_base_uri, "s3://", 5) != 0 &&
+            strncmp(cfg.s3_base_uri, "mem://", 6) != 0) {
+            fprintf(stderr, "Error: --s3 must start with s3:// or mem://\n");
+            return 2;
+        }
+    }
+
+    if (pipe(g_sig_pipe) != 0) {
+        perror("pipe");
+        return 1;
+    }
+    fcntl(g_sig_pipe[0], F_SETFL, fcntl(g_sig_pipe[0], F_GETFL, 0) | O_NONBLOCK);
+    fcntl(g_sig_pipe[1], F_SETFL, fcntl(g_sig_pipe[1], F_GETFL, 0) | O_NONBLOCK);
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_term_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
+
+    DaemonCore *core = daemon_core_create(&cfg);
+    if (!core) {
+        fprintf(stderr, "Error: failed to initialize daemon core\n");
+        return 1;
+    }
+
+    char err_buf[256] = {0};
+    DaemonHttpServer *srv = daemon_http_server_create(core, err_buf, sizeof(err_buf));
+    if (!srv) {
+        fprintf(stderr, "Error: %s\n", err_buf[0] ? err_buf : "failed to start HTTP server");
+        daemon_core_destroy(core);
+        return 1;
+    }
+    if (daemon_http_server_start(srv) != 0) {
+        fprintf(stderr, "Error: failed to spawn server threads\n");
+        daemon_http_server_destroy(srv);
+        daemon_core_destroy(core);
+        return 1;
+    }
+
+    if (!cfg.quiet) {
+        uint16_t port = daemon_http_server_bound_port(srv);
+        bool auth_on = (cfg.auth_token[0] || cfg.ro_token[0] || cfg.admin_token[0]);
+        fprintf(stderr, "sqlite-mvccd listening");
+        if (cfg.listen_addr[0]) {
+            fprintf(stderr, " on http://%s (port %u)", cfg.listen_addr, (unsigned)port);
+        }
+        if (cfg.unix_path[0]) {
+            fprintf(stderr, " unix:%s", cfg.unix_path);
+        }
+        fprintf(stderr, " | workers=%u | mode=", cfg.num_workers);
+        if (cfg.storage_mode == DAEMON_STORAGE_SINGLE_DB) {
+            fprintf(stderr, "db(%s, alias=%s)", cfg.single_db_uri,
+                    cfg.single_db_alias[0] ? cfg.single_db_alias : "default");
+        } else if (cfg.storage_mode == DAEMON_STORAGE_DATA_DIR) {
+            fprintf(stderr, "data-dir(%s)", cfg.data_dir);
+        } else {
+            fprintf(stderr, "s3(%s)", cfg.s3_base_uri);
+        }
+        fprintf(stderr, " | auth=%s | idle_tx=%" PRIu64 "ms | stmt_timeout=%" PRIu64 "ms\n",
+                auth_on ? "bearer" : "open-dev", cfg.idle_tx_ms, cfg.stmt_timeout_ms);
+        fflush(stderr);
+    }
+
+    /* Block main thread until SIGINT/SIGTERM arrives via self-pipe */
+    struct pollfd pfd;
+    pfd.fd = g_sig_pipe[0];
+    pfd.events = POLLIN;
+    while (poll(&pfd, 1, -1) < 0 && errno == EINTR) {}
+
+    if (!cfg.quiet) {
+        fprintf(stderr, "sqlite-mvccd shutting down gracefully (draining & flushing)...\n");
+        fflush(stderr);
+    }
+
+    daemon_http_server_stop(srv);
+    daemon_http_server_destroy(srv);
+    daemon_core_destroy(core);
+    close(g_sig_pipe[0]);
+    close(g_sig_pipe[1]);
+    return 0;
+}

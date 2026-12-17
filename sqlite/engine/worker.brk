@@ -1,0 +1,1115 @@
+;; Worker scheduling and the db_* interface.
+
+;; Section 12: Concurrency-First MVCC C API (`db_engine` / `db_worker` / `db_conn`)
+(define-fn (sqlite-rc-to-db-rc [rc : i32]) -> i32
+  (when (= rc SQLITE_BUSY_SNAPSHOT) (return DB_CONFLICT))
+  (return rc))
+
+(define-fn (worker-unlink-stmt [st : (Ptr db_stmt)]) -> Unit
+  (when (or (not st) (not st.in-worker-queue)) (return))
+  (var [w : (Ptr db_worker)] st.queued-on)
+  (when w
+    (if st.q-prev
+      (set! st.q-prev.q-next st.q-next)
+      (set! w.q-head st.q-next))
+    (if st.q-next
+      (set! st.q-next.q-prev st.q-prev)
+      (set! w.q-tail st.q-prev))
+    (when (> w.ready-count 0) (dec! w.ready-count)))
+  (set! st.in-worker-queue #f)
+  (set! st.queued-on null)
+  (set! st.q-prev null)
+  (set! st.q-next null))
+
+(define-fn (worker-enqueue-stmt [w : (Ptr db_worker)] [st : (Ptr db_stmt)]) -> Unit
+  (when (or (not w) (not st)) (return))
+  (when st.in-worker-queue (worker-unlink-stmt st))
+  (set! st.q-prev w.q-tail)
+  (set! st.q-next null)
+  (if w.q-tail
+    (set! w.q-tail.q-next st)
+    (set! w.q-head st))
+  (set! w.q-tail st)
+  (set! st.in-worker-queue #t)
+  (set! st.queued-on w)
+  (inc! w.ready-count))
+
+(define-callback (stmt-fiber-entry [arg : (Ptr u8)]) -> Unit
+  (var [st : (Ptr db_stmt)] (cast (Ptr db_stmt) arg))
+  (when (or (not st) (not st.ps)) (return))
+  (set! st.fiber-rc (stmt-step-ex st.ps st.fiber-budget st.fiber-has-budget)))
+
+(define-fn (worker-acquire-fiber [w : (Ptr db_worker)] [st : (Ptr db_stmt)]) -> (Ptr u8)
+  (var [stack-sz : u64] (if (and w (> w.fiber-stack-bytes 0)) w.fiber-stack-bytes (u64 262144)))
+  (when (and w (> w.fiber-pool-len 0))
+    (dec! w.fiber-pool-len)
+    (var [f : (Ptr u8)] (at w.fiber-pool w.fiber-pool-len))
+    (set! (at w.fiber-pool w.fiber-pool-len) null)
+    (bedrock_fiber_reset f stmt-fiber-entry (cast (Ptr u8) st))
+    (return f))
+  (return (bedrock_fiber_create stmt-fiber-entry (cast (Ptr u8) st) stack-sz)))
+
+(define-fn (worker-release-fiber [w : (Ptr db_worker)] [f : (Ptr u8)]) -> Unit
+  (when (not f) (return))
+  (when (and w (< w.fiber-pool-len 64))
+    (set! (at w.fiber-pool (post-inc! w.fiber-pool-len)) f)
+    (return))
+  (bedrock_fiber_destroy f))
+
+;; Invoked from s3_store.c completion thread (or inline if already ready) outside s3_store locks.
+(define-callback (db-worker-io-wake-cb [ctx : (Ptr u8)] [req-id : u64] [status : i64]) -> Unit
+  req-id
+  (var [st : (Ptr db_stmt)] (cast (Ptr db_stmt) ctx))
+  (when (or (not st) (not st.wait-worker)) (return))
+  (var [w : (Ptr db_worker)] st.wait-worker)
+  (pthread_mutex_lock (addr w.wake-mu))
+  (set! st.wake-status status)
+  (set! st.wait-done #t)
+  (when (not st.in-wake-list)
+    (set! st.wake-next null)
+    (if w.wake-tail
+      (set! w.wake-tail.wake-next st)
+      (set! w.wake-head st))
+    (set! w.wake-tail st)
+    (set! st.in-wake-list #t))
+  (pthread_cond_signal (addr w.wake-cv))
+  (var [wcb : (Callback ((Ptr u8)) Unit)] w.wake-cb)
+  (var [wctx : (Ptr u8)] w.wake-cb-ctx)
+  (pthread_mutex_unlock (addr w.wake-mu))
+  (when wcb (wcb wctx)))
+
+(define-fn (worker-drain-wakes [w : (Ptr db_worker)]) -> Unit
+  (when (not w) (return))
+  (pthread_mutex_lock (addr w.wake-mu))
+  (var [list : (Ptr db_stmt)] w.wake-head)
+  (set! w.wake-head null)
+  (set! w.wake-tail null)
+  (var [cur : (Ptr db_stmt)] list)
+  (while cur
+    (set! cur.in-wake-list #f)
+    (set! cur cur.wake-next))
+  (pthread_mutex_unlock (addr w.wake-mu))
+  (set! cur list)
+  (while cur
+    (var [nxt : (Ptr db_stmt)] cur.wake-next)
+    (set! cur.wake-next null)
+    (when cur.waiting-io
+      (set! cur.waiting-io #f)
+      (set! cur.wait-req-id 0)
+      (when (> w.wait-count 0) (dec! w.wait-count))
+      (worker-enqueue-stmt w cur))
+    (set! cur nxt)))
+
+;; Advance one other ready fiber on `w` (preserving its completion result for its next `db_step`)
+;; so canceling/draining a follower fiber on a single-threaded worker never deadlocks on a leader
+;; or lane-holding fiber queued on the same worker.
+(define-fn (worker-pump-other-fiber [w : (Ptr db_worker)] [skip : (Ptr db_stmt)]) -> bool
+  (when (not w) (return #f))
+  (var [cur : (Ptr db_stmt)] w.q-head)
+  (while cur
+    (when (and (!= cur skip) cur.fiber-active cur.fiber)
+      (worker-unlink-stmt cur)
+      (var [wait-tok : u64] 0)
+      (var [parked : i32] (bedrock_fiber_resume cur.fiber cur.wake-status (addr wait-tok)))
+      (if (!= parked 0)
+        (block
+          (set! cur.waiting-io #t)
+          (set! cur.wait-req-id wait-tok)
+          (set! cur.wait-worker w)
+          (pthread_mutex_lock (addr w.wake-mu))
+          (set! cur.wait-done #f)
+          (set! cur.in-wake-list #f)
+          (set! cur.wake-next null)
+          (pthread_mutex_unlock (addr w.wake-mu))
+          (inc! w.wait-count)
+          (inc! w.io-waits)
+          (sqlite_obj_register_waiter wait-tok db-worker-io-wake-cb (cast (Ptr u8) cur)))
+        (block
+          (worker-release-fiber w cur.fiber)
+          (set! cur.fiber null)
+          (set! cur.fiber-active #f)
+          (set! cur.wait-worker null)
+          (set! cur.fiber-rc-pending #t)
+          (worker-enqueue-stmt w cur)))
+      (return #t))
+    (set! cur cur.q-next))
+  (return #f))
+
+;; Safely drain any parked fiber to completion before reset/finalize so zero Bedrock RAII locals
+;; leak on the fiber stack and zero in-flight completion callbacks can UAF `st`.
+(define-fn (stmt-cancel-parked-fiber [st : (Ptr db_stmt)]) -> Unit
+  (when (not st) (return))
+  (var [w : (Ptr db_worker)] st.wait-worker)
+  (when (and st.waiting-io w)
+    (while st.waiting-io
+      (worker-drain-wakes w)
+      (when (not st.waiting-io) (break))
+      (when (not (worker-pump-other-fiber w st))
+        (pthread_mutex_lock (addr w.wake-mu))
+        (when (and (not st.wait-done) (= w.wake-head null))
+          (sqlite_cond_timedwait_ms (addr w.wake-cv) (addr w.wake-mu) 10))
+        (pthread_mutex_unlock (addr w.wake-mu))))
+    (worker-unlink-stmt st))
+  (when (and st.fiber-active st.fiber)
+    (var [rval : i64] st.wake-status)
+    (var [wtok : u64] 0)
+    (while (!= (bedrock_fiber_resume st.fiber rval (addr wtok)) 0)
+      (if w
+        (block
+          (set! st.waiting-io #t)
+          (set! st.wait-req-id wtok)
+          (set! st.wait-worker w)
+          (pthread_mutex_lock (addr w.wake-mu))
+          (set! st.wait-done #f)
+          (set! st.in-wake-list #f)
+          (set! st.wake-next null)
+          (pthread_mutex_unlock (addr w.wake-mu))
+          (inc! w.wait-count)
+          (inc! w.io-waits)
+          (sqlite_obj_register_waiter wtok db-worker-io-wake-cb (cast (Ptr u8) st))
+          (while st.waiting-io
+            (worker-drain-wakes w)
+            (when (not st.waiting-io) (break))
+            (when (not (worker-pump-other-fiber w st))
+              (pthread_mutex_lock (addr w.wake-mu))
+              (when (and (not st.wait-done) (= w.wake-head null))
+                (sqlite_cond_timedwait_ms (addr w.wake-cv) (addr w.wake-mu) 10))
+              (pthread_mutex_unlock (addr w.wake-mu))))
+          (worker-unlink-stmt st)
+          (set! rval st.wake-status))
+        (set! rval (sqlite_obj_wait_blocking wtok))))
+    (worker-release-fiber w st.fiber)
+    (set! st.fiber null)
+    (set! st.fiber-active #f))
+  (when st.fiber
+    (worker-release-fiber w st.fiber)
+    (set! st.fiber null))
+  (set! st.fiber-rc-pending #f)
+  (set! st.wait-worker null))
+
+;; --- Shared Engine Lifecycle ---
+(export-c (db_engine_open [path : (Ptr u8)] [flags : i32]
+                          [out-engine : (Ptr (Ptr db_engine))]) -> i32
+  (when (not out-engine) (return DB_MISUSE))
+  (set! (deref out-engine) null)
+  (var [use-flags : i32] (if (= flags 0) (bitor SQLITE_OPEN_READWRITE SQLITE_OPEN_CREATE) flags))
+  (var [sdb : (Ptr SharedDb)] null)
+  (var [rc : i32] (shared-db-acquire path use-flags (addr sdb)))
+  (when (!= rc SQLITE_OK) (return (sqlite-rc-to-db-rc rc)))
+  (var [eng : (Ptr db_engine)] (cast (Ptr db_engine) (xcalloc 1 (sizeof db_engine))))
+  (set! eng.sdb sdb)
+  (set! eng.open-flags
+    (if sdb.is-readonly
+        (bitor (bitand use-flags (bitnot (bitor SQLITE_OPEN_READWRITE SQLITE_OPEN_CREATE)))
+               SQLITE_OPEN_READONLY)
+        use-flags))
+  (set! (deref out-engine) eng)
+  (return DB_OK))
+
+(export-c (db_engine_close [engine : (Ptr db_engine)]) -> i32
+  (when (not engine) (return DB_OK))
+  (shared-db-release engine.sdb)
+  (free engine)
+  (return DB_OK))
+
+(export-c (db_engine_open_object_ex [prefix : (Ptr u8)] [ops : (Ptr u8)] [ops-ctx : (Ptr u8)]
+                                    [take-ownership : i32] [cache-dir : (Ptr u8)]
+                                    [cache-mb : u64] [chunk-pages : u64]
+                                    [ref-kind : i32] [ref-name : (Ptr u8)]
+                                    [flags : i32]
+                                    [out-engine : (Ptr (Ptr db_engine))]) -> i32
+  (when (or (not out-engine) (not ops)) (return DB_MISUSE))
+  (set! (deref out-engine) null)
+  (var [use-flags : i32]
+    (if (= ref-kind 1)
+        SQLITE_OPEN_READONLY
+        (if (= flags 0) (bitor SQLITE_OPEN_READWRITE SQLITE_OPEN_CREATE) flags)))
+  (var [sdb : (Ptr SharedDb)] null)
+  (var [rc : i32]
+    (shared-db-open-object-custom-ex prefix ops ops-ctx take-ownership cache-dir cache-mb chunk-pages
+      ref-kind ref-name (addr sdb)))
+  (when (!= rc SQLITE_OK) (return (sqlite-rc-to-db-rc rc)))
+  (var [eng : (Ptr db_engine)] (cast (Ptr db_engine) (xcalloc 1 (sizeof db_engine))))
+  (set! eng.sdb sdb)
+  (set! eng.open-flags
+    (if sdb.is-readonly
+        (bitor (bitand use-flags (bitnot (bitor SQLITE_OPEN_READWRITE SQLITE_OPEN_CREATE)))
+               SQLITE_OPEN_READONLY)
+        use-flags))
+  (set! (deref out-engine) eng)
+  (return DB_OK))
+
+(export-c (db_engine_open_object [prefix : (Ptr u8)] [ops : (Ptr u8)] [ops-ctx : (Ptr u8)]
+                                 [take-ownership : i32] [cache-dir : (Ptr u8)]
+                                 [cache-mb : u64] [chunk-pages : u64] [flags : i32]
+                                 [out-engine : (Ptr (Ptr db_engine))]) -> i32
+  (return (db_engine_open_object_ex prefix ops ops-ctx take-ownership cache-dir cache-mb chunk-pages
+            0 null flags out-engine)))
+
+(export-c (db_engine_sync_remote [engine : (Ptr db_engine)] [out-updated : (Ptr i32)]) -> i32
+  (when (or (not engine) (not engine.sdb) (not engine.sdb.engine)) (return DB_MISUSE))
+  (var [rc : i32] (shared-db-sync-object-remote engine.sdb out-updated))
+  (return (sqlite-rc-to-db-rc rc)))
+
+(export-c (db_engine_set_sync_policy [engine : (Ptr db_engine)]
+                                     [sync-ms : u32]
+                                     [max-stale-ms : u32]) -> i32
+  (when (or (not engine) (not engine.sdb)) (return DB_MISUSE))
+  (return (sqlite-rc-to-db-rc (shared-db-set-sync-policy engine.sdb sync-ms max-stale-ms))))
+
+(export-c (db_engine_head_etag [engine : (Ptr db_engine)]
+                               [out-etag : (Ptr u8)]
+                               [ecap : u64]
+                               [out-etag-len : (Ptr u64)]) -> i32
+  (when out-etag-len (set! (deref out-etag-len) (u64 0)))
+  (when (and out-etag (> ecap (u64 0))) (set! (at out-etag 0) 0))
+  (when (or (not engine) (not engine.sdb) (not engine.sdb.engine)) (return DB_MISUSE))
+  (when (not engine.sdb.is-object) (return DB_ERROR))
+  (var [txid : u64] 0)
+  (var [elen : u64] 0)
+  (var [hlen : u64] 0)
+  (var [copy-cap : u64] (if (and out-etag (> ecap (u64 1))) (- ecap (u64 1)) (u64 0)))
+  (var [ok : i32]
+    (mvcc_engine_head_snapshot engine.sdb.engine (addr txid)
+      (if (> copy-cap (u64 0)) out-etag (addr g_empty_byte)) copy-cap (addr elen)
+      (addr g_empty_byte) (u64 0) (addr hlen)))
+  (when (= ok 0) (return DB_ERROR))
+  (when (and out-etag (> ecap (u64 0)))
+    (var [nul-pos : u64] (if (< elen copy-cap) elen copy-cap))
+    (set! (at out-etag nul-pos) 0))
+  (when out-etag-len (set! (deref out-etag-len) elen))
+  (return DB_OK))
+
+(export-c (db_engine_notify_etag [engine : (Ptr db_engine)]
+                                 [remote-etag : (Ptr u8)]
+                                 [etag-len : u64]
+                                 [out-updated : (Ptr i32)]) -> i32
+  (when (or (not engine) (not engine.sdb)) (return DB_MISUSE))
+  (var [eff-len : u64] (if (and remote-etag (= etag-len (u64 0))) (strlen remote-etag) etag-len))
+  (var [rc : i32] (shared-db-notify-etag engine.sdb remote-etag eff-len out-updated))
+  (return (sqlite-rc-to-db-rc rc)))
+
+(export-c (db_engine_apply_remote_head [engine : (Ptr db_engine)]
+                                       [head-bytes : (Ptr u8)]
+                                       [head-len : u64]
+                                       [etag : (Ptr u8)]
+                                       [etag-len : u64]
+                                       [out-updated : (Ptr i32)]) -> i32
+  (when (or (not engine) (not engine.sdb)) (return DB_MISUSE))
+  (var [eff-elen : u64] (if (and etag (= etag-len (u64 0))) (strlen etag) etag-len))
+  (var [rc : i32]
+    (shared-db-apply-remote-head engine.sdb head-bytes head-len etag eff-elen out-updated))
+  (return (sqlite-rc-to-db-rc rc)))
+
+(export-c (db_engine_set_commit_notify [engine : (Ptr db_engine)]
+                                       [cb : (Callback ((Ptr u8) u64 (Ptr u8) u64 (Ptr u8) u64) Unit)]
+                                       [user-data : (Ptr u8)]) -> i32
+  (when (or (not engine) (not engine.sdb)) (return DB_MISUSE))
+  (pthread_mutex_lock (addr engine.sdb.obj-policy-mu))
+  (set! engine.sdb.obj-commit-cb cb)
+  (set! engine.sdb.obj-commit-cb-arg user-data)
+  (pthread_mutex_unlock (addr engine.sdb.obj-policy-mu))
+  (return DB_OK))
+
+(export-c (db_engine_set_remote_sync_notify [engine : (Ptr db_engine)]
+                                            [cb : (Callback ((Ptr u8) u64 (Ptr u8) u64 (Ptr u8) u64) Unit)]
+                                            [user-data : (Ptr u8)]) -> i32
+  (when (or (not engine) (not engine.sdb)) (return DB_MISUSE))
+  (pthread_mutex_lock (addr engine.sdb.obj-policy-mu))
+  (set! engine.sdb.obj-sync-cb cb)
+  (set! engine.sdb.obj-sync-cb-arg user-data)
+  (pthread_mutex_unlock (addr engine.sdb.obj-policy-mu))
+  (return DB_OK))
+
+(export-c (db_engine_gc_objects [engine : (Ptr db_engine)] [compact : i32]
+                                [min-keep-txid : u64]) -> i64
+  (when (or (not engine) (not engine.sdb) (not engine.sdb.engine)) (return -1))
+  (var [sdb : (Ptr SharedDb)] engine.sdb)
+  (commit-exec-lock sdb)
+  (when sdb.is-object
+    (shared-db-flush-object-ex sdb #t #t)
+    (shared-db-obj-flush-lock sdb))
+  (var [before-ftx : u64] (if sdb.is-object (mvcc_engine_cow_flushed_txid sdb.engine) (u64 0)))
+  (var [active-snaps : u64] (shared-db-active-snapshots sdb))
+  (var [deleted : i64] (mvcc_engine_gc_objects sdb.engine compact min-keep-txid active-snaps))
+  (var [after-ftx : u64] (if sdb.is-object (mvcc_engine_cow_flushed_txid sdb.engine) (u64 0)))
+  (when sdb.is-object (shared-db-obj-flush-unlock sdb))
+  (commit-exec-unlock sdb)
+  (when sdb.is-object
+    (shared-db-finish-remote-sync sdb 0)
+    (when (and (>= deleted 0) (> after-ftx before-ftx))
+      (shared-db-note-local-publish sdb)))
+  (return deleted))
+
+(export-c (db_engine_set_commit_policy [engine : (Ptr db_engine)]
+                                       [linger-ms : u32]
+                                       [flush-ms : u32]
+                                       [flush-max-commits : u32]) -> i32
+  (when (or (not engine) (not engine.sdb)) (return DB_MISUSE))
+  (return (sqlite-rc-to-db-rc
+            (shared-db-set-commit-policy engine.sdb linger-ms flush-ms flush-max-commits))))
+
+(export-c (db_engine_flush [engine : (Ptr db_engine)]) -> i32
+  (when (or (not engine) (not engine.sdb)) (return DB_MISUSE))
+  (return (sqlite-rc-to-db-rc (shared-db-flush-object engine.sdb #t))))
+
+(export-c (db_engine_obj_stats [engine : (Ptr db_engine)] [out-stats : (Ptr db_obj_stats)]) -> i32
+  (when (or (not engine) (not engine.sdb) (not engine.sdb.engine) (not out-stats))
+    (return DB_MISUSE))
+  (memset out-stats 0 (size-of (deref out-stats)))
+  (var [ok : i32]
+    (mvcc_engine_obj_stats engine.sdb.engine
+      (addr out-stats.gets) (addr out-stats.puts)
+      (addr out-stats.cas-puts) (addr out-stats.cas-conflicts)
+      (addr out-stats.deletes) (addr out-stats.disk-cache-hits)
+      (addr out-stats.ring-cache-hits) (addr out-stats.coalesced-hits)
+      (addr out-stats.prefetches) (addr out-stats.bytes-read)
+      (addr out-stats.bytes-written) (addr out-stats.peak-in-flight)))
+  (return (if (!= ok 0) DB_OK DB_ERROR)))
+
+(export-c (db_engine_evict_cache [engine : (Ptr db_engine)]) -> u64
+  (when (or (not engine) (not engine.sdb) (not engine.sdb.engine) (not engine.sdb.is-cow))
+    (return (u64 0)))
+  (return (mvcc_engine_cow_evict_all engine.sdb.engine)))
+
+(export-c (db_engine_checkpoint [engine : (Ptr db_engine)] [out-frames-written : (Ptr u64)]) -> i32
+  (when (or (not engine) (not engine.sdb)) (return DB_MISUSE))
+  (return (sqlite-rc-to-db-rc (shared-db-checkpoint engine.sdb out-frames-written))))
+
+(export-c (db_engine_set_max_snapshot_lag [engine : (Ptr db_engine)] [max-lag : u64]) -> i32
+  (when (or (not engine) (not engine.sdb) (not engine.sdb.engine)) (return DB_MISUSE))
+  (mvcc_engine_set_max_snapshot_lag engine.sdb.engine max-lag)
+  (return DB_OK))
+
+(export-c (db_engine_stats [engine : (Ptr db_engine)] [out-stats : (Ptr db_stats)]) -> i32
+  (when (or (not engine) (not engine.sdb) (not engine.sdb.engine) (not out-stats))
+    (return DB_MISUSE))
+  (var [sdb : (Ptr SharedDb)] engine.sdb)
+  (memset out-stats 0 (size-of (deref out-stats)))
+  (mvcc_engine_full_stats sdb.engine (addr out-stats.commits) (addr out-stats.group-commits)
+    (addr out-stats.conflicts)
+    (addr out-stats.commit-seq)
+    (addr out-stats.active-snapshots)
+    (addr out-stats.max-snapshot-lag))
+  (add! out-stats.active-snapshots (shared-db-active-snapshots sdb))
+  (when sdb.is-cow
+    (var [hits : u64] 0)
+    (var [misses : u64] 0)
+    (var [evict : u64] 0)
+    (var [res : u64] 0)
+    (var [cap : u64] 0)
+    (var [written : u64] 0)
+    (var [recycled : u64] 0)
+    (var [fsyncs : u64] 0)
+    (mvcc_engine_cow_stats sdb.engine (addr hits) (addr misses) (addr evict) (addr res) (addr cap)
+      (addr written)
+      (addr recycled)
+      (addr fsyncs))
+    (set! out-stats.fsyncs fsyncs)
+    (set! out-stats.checkpoints (atomic-load (addr sdb.cow-checkpoints) acquire))
+    (var [base : u64] (atomic-load (addr sdb.cow-ckpt-written-base) acquire))
+    (set! out-stats.wal-bytes (if (> written base) (* (- written base) (u64 4096)) (u64 0))))
+  (bedrock_epoch_stats (addr out-stats.epoch-retired) (addr out-stats.epoch-reclaimed))
+  (return DB_OK))
+
+(export-c (db_engine_reclaim_epoch) -> Unit
+  (bedrock_epoch_reclaim))
+
+;; --- Object-Storage Persistent Branching, Snapshots, Diff & Sweep ---
+
+(define-fn (branch-rc-to-db-rc [rc : i32]) -> i32
+  (when (= rc 0)  (return DB_OK))
+  (when (= rc -2) (return DB_CONFLICT))
+  (when (= rc -3) (return DB_NOTFOUND))
+  (when (= rc -4) (return DB_CONSTRAINT))
+  (when (= rc -5) (return DB_MISUSE))
+  (when (= rc -6) (return DB_CORRUPT))
+  (return DB_ERROR))
+
+(export-c (db_engine_branch_create [engine : (Ptr db_engine)]
+                                   [new-name : (Ptr u8)]
+                                   [src-ref-kind : i32]
+                                   [src-name : (Ptr u8)]) -> i32
+  (when (or (not engine) (not engine.sdb) (not engine.sdb.engine) (not new-name)) (return DB_MISUSE))
+  (when (not engine.sdb.is-object) (return DB_ERROR))
+  (when (not engine.sdb.is-readonly)
+    (var [frc : i32] (shared-db-flush-object engine.sdb #t))
+    (when (!= frc SQLITE_OK) (return (sqlite-rc-to-db-rc frc))))
+  (var [nlen : u64] (strlen new-name))
+  (var [slen : u64] (if src-name (strlen src-name) (u64 0)))
+  (var [rc : i32]
+    (mvcc_branch_create engine.sdb.engine new-name nlen src-ref-kind
+      (if src-name src-name (addr g_empty_byte)) slen))
+  (return (branch-rc-to-db-rc rc)))
+
+(export-c (db_engine_branch_delete [engine : (Ptr db_engine)]
+                                   [name : (Ptr u8)]) -> i32
+  (when (or (not engine) (not engine.sdb) (not engine.sdb.engine) (not name)) (return DB_MISUSE))
+  (when (not engine.sdb.is-object) (return DB_ERROR))
+  (var [rc : i32] (mvcc_branch_delete engine.sdb.engine name (strlen name)))
+  (return (branch-rc-to-db-rc rc)))
+
+(export-c (db_engine_branch_list [engine : (Ptr db_engine)]
+                                 [cb : (Callback ((Ptr u8) (Ptr db_branch_info)) i32)]
+                                 [user-data : (Ptr u8)]) -> i32
+  (when (or (not engine) (not engine.sdb) (not engine.sdb.engine)) (return DB_MISUSE))
+  (when (not engine.sdb.is-object) (return DB_ERROR))
+  (var [rc : i32] 0)
+  (var [reg : (Ptr BranchRegistry)] (mvcc_registry_load engine.sdb.engine (addr rc)))
+  (when (!= rc 0)
+    (mvcc_registry_free reg)
+    (return (branch-rc-to-db-rc rc)))
+  (var [stop : i32] 0)
+  (when cb
+    (var [info0 : db_branch_info] (init "main" "" 0 (u64 0) (u64 0)))
+    (set! stop (cb user-data (addr info0))))
+  (var [nb : u64] (mvcc_registry_branch_count reg))
+  (var [nbuf : (Array u8 160)] (init 0))
+  (var [pbuf : (Array u8 160)] (init 0))
+  (for ((var [i : u64] (u64 0)) (and (= stop 0) (< i nb)) (inc! i))
+    (var [pis : i32] 0)
+    (var [ftx : u64] (u64 0))
+    (var [cms : u64] (u64 0))
+    (when (!= (mvcc_registry_branch_get reg i nbuf (u64 160) pbuf (u64 160)
+                (addr pis) (addr ftx) (addr cms)) 0)
+      (when cb
+        (var [info : db_branch_info] (init nbuf pbuf pis ftx cms))
+        (set! stop (cb user-data (addr info))))))
+  (mvcc_registry_free reg)
+  (return DB_OK))
+
+(export-c (db_engine_branch_reset [engine : (Ptr db_engine)]
+                                  [target-branch : (Ptr u8)]
+                                  [src-ref-kind : i32]
+                                  [src-name : (Ptr u8)]) -> i32
+  (when (or (not engine) (not engine.sdb) (not engine.sdb.engine)) (return DB_MISUSE))
+  (when (not engine.sdb.is-object) (return DB_ERROR))
+  (var [sdb : (Ptr SharedDb)] engine.sdb)
+  (commit-exec-lock sdb)
+  (when (not sdb.is-readonly)
+    (shared-db-flush-object-ex sdb #t #t)
+    (shared-db-obj-flush-lock sdb))
+  (var [tlen : u64] (if target-branch (strlen target-branch) (u64 0)))
+  (var [slen : u64] (if src-name (strlen src-name) (u64 0)))
+  (var [rc : i32]
+    (mvcc_branch_reset sdb.engine
+      (if target-branch target-branch (addr g_empty_byte)) tlen
+      src-ref-kind
+      (if src-name src-name (addr g_empty_byte)) slen))
+  (when (not sdb.is-readonly) (shared-db-obj-flush-unlock sdb))
+  (commit-exec-unlock sdb)
+  (when (= rc 0)
+    (shared-db-finish-remote-sync sdb 1))
+  (return (branch-rc-to-db-rc rc)))
+
+(export-c (db_engine_branch_promote [engine : (Ptr db_engine)]
+                                    [src-branch : (Ptr u8)]
+                                    [target-branch : (Ptr u8)]
+                                    [flags : i32]) -> i32
+  (when (or (not engine) (not engine.sdb) (not engine.sdb.engine) (not src-branch)) (return DB_MISUSE))
+  (when (not engine.sdb.is-object) (return DB_ERROR))
+  (var [sdb : (Ptr SharedDb)] engine.sdb)
+  (commit-exec-lock sdb)
+  (when (not sdb.is-readonly)
+    (shared-db-flush-object-ex sdb #t #t)
+    (shared-db-obj-flush-lock sdb))
+  (var [slen : u64] (strlen src-branch))
+  (var [tlen : u64] (if target-branch (strlen target-branch) (u64 0)))
+  (var [rc : i32]
+    (mvcc_branch_promote sdb.engine
+      src-branch slen
+      (if target-branch target-branch (addr g_empty_byte)) tlen
+      (bitand flags 1)))
+  (when (not sdb.is-readonly) (shared-db-obj-flush-unlock sdb))
+  (commit-exec-unlock sdb)
+  (when (= rc 0)
+    (shared-db-finish-remote-sync sdb 1))
+  (return (branch-rc-to-db-rc rc)))
+
+(export-c (db_engine_snapshot_create [engine : (Ptr db_engine)]
+                                     [snap-name : (Ptr u8)]
+                                     [src-branch : (Ptr u8)]) -> i32
+  (when (or (not engine) (not engine.sdb) (not engine.sdb.engine) (not snap-name)) (return DB_MISUSE))
+  (when (not engine.sdb.is-object) (return DB_ERROR))
+  (when (not engine.sdb.is-readonly)
+    (var [frc : i32] (shared-db-flush-object engine.sdb #t))
+    (when (!= frc SQLITE_OK) (return (sqlite-rc-to-db-rc frc))))
+  (var [nlen : u64] (strlen snap-name))
+  (var [slen : u64] (if src-branch (strlen src-branch) (u64 0)))
+  (var [rc : i32]
+    (mvcc_snapshot_create engine.sdb.engine snap-name nlen
+      (if src-branch src-branch (addr g_empty_byte)) slen))
+  (return (branch-rc-to-db-rc rc)))
+
+(export-c (db_engine_snapshot_delete [engine : (Ptr db_engine)]
+                                     [snap-name : (Ptr u8)]) -> i32
+  (when (or (not engine) (not engine.sdb) (not engine.sdb.engine) (not snap-name)) (return DB_MISUSE))
+  (when (not engine.sdb.is-object) (return DB_ERROR))
+  (var [rc : i32] (mvcc_snapshot_delete engine.sdb.engine snap-name (strlen snap-name)))
+  (return (branch-rc-to-db-rc rc)))
+
+(export-c (db_engine_snapshot_list [engine : (Ptr db_engine)]
+                                   [cb : (Callback ((Ptr u8) (Ptr db_snapshot_info)) i32)]
+                                   [user-data : (Ptr u8)]) -> i32
+  (when (or (not engine) (not engine.sdb) (not engine.sdb.engine)) (return DB_MISUSE))
+  (when (not engine.sdb.is-object) (return DB_ERROR))
+  (var [rc : i32] 0)
+  (var [reg : (Ptr BranchRegistry)] (mvcc_registry_load engine.sdb.engine (addr rc)))
+  (when (!= rc 0)
+    (mvcc_registry_free reg)
+    (return (branch-rc-to-db-rc rc)))
+  (var [stop : i32] 0)
+  (var [ns : u64] (mvcc_registry_snap_count reg))
+  (var [nbuf : (Array u8 160)] (init 0))
+  (var [sbuf : (Array u8 160)] (init 0))
+  (for ((var [i : u64] (u64 0)) (and (= stop 0) (< i ns)) (inc! i))
+    (var [tx : u64] (u64 0))
+    (var [cms : u64] (u64 0))
+    (when (!= (mvcc_registry_snap_get reg i nbuf (u64 160) sbuf (u64 160)
+                (addr tx) (addr cms)) 0)
+      (when cb
+        (var [info : db_snapshot_info] (init nbuf sbuf tx cms))
+        (set! stop (cb user-data (addr info))))))
+  (mvcc_registry_free reg)
+  (return DB_OK))
+
+(export-c (db_engine_diff [engine : (Ptr db_engine)]
+                          [a-ref-kind : i32] [a-name : (Ptr u8)]
+                          [b-ref-kind : i32] [b-name : (Ptr u8)]
+                          [flags : i32]
+                          [cb : (Callback ((Ptr u8) (Ptr db_diff_entry)) i32)]
+                          [user-data : (Ptr u8)]
+                          [out-stats : (Ptr db_diff_stats)]) -> i32
+  (when out-stats (memset out-stats 0 (size-of (deref out-stats))))
+  (when (or (not engine) (not engine.sdb) (not engine.sdb.engine)) (return DB_MISUSE))
+  (when (not engine.sdb.is-object) (return DB_ERROR))
+  (when (not engine.sdb.is-readonly)
+    (var [frc : i32] (shared-db-flush-object engine.sdb #t))
+    (when (!= frc SQLITE_OK) (return (sqlite-rc-to-db-rc frc))))
+  (var [alen : u64] (if a-name (strlen a-name) (u64 0)))
+  (var [blen : u64] (if b-name (strlen b-name) (u64 0)))
+  (var [res : (Ptr DiffResult)]
+    (mvcc_diff_run engine.sdb.engine
+      a-ref-kind (if a-name a-name (addr g_empty_byte)) alen
+      b-ref-kind (if b-name b-name (addr g_empty_byte)) blen
+      (bitand flags 1)))
+  (var [rc : i32] (mvcc_diff_rc res))
+  (when (!= rc 0)
+    (mvcc_diff_free res)
+    (return (branch-rc-to-db-rc rc)))
+  (var [cnt : u64] (u64 0))
+  (var [pruned : u64] (u64 0))
+  (var [loaded : u64] (u64 0))
+  (mvcc_diff_stats res (addr cnt) (addr pruned) (addr loaded))
+  (when out-stats
+    (set! out-stats.entry-count cnt)
+    (set! out-stats.subtrees-pruned pruned)
+    (set! out-stats.pages-loaded loaded))
+  (when cb
+    (var [nbuf : (Array u8 256)] (init 0))
+    (var [obuf-sc : SqlScratchU64] (init 0))
+    (var [nbuf-sc : SqlScratchU64] (init 0))
+    (var [stop : i32] 0)
+    (for ((var [i : u64] (u64 0)) (and (= stop 0) (< i cnt)) (inc! i))
+      (var [knd : i32] 0)
+      (var [tid : u32] (u32 0))
+      (var [rid : i64] 0)
+      (var [olen : u64] (u64 0))
+      (var [nlen : u64] (u64 0))
+      (when (!= (mvcc_diff_entry_meta res i (addr knd) (addr tid) (addr rid)
+                  nbuf (u64 256) (addr olen) (addr nlen)) 0)
+        (when (> olen (* obuf-sc.len (u64 8)))
+          (mvcc_scratch_u64_grow (addr obuf-sc) olen))
+        (when (> nlen (* nbuf-sc.len (u64 8)))
+          (mvcc_scratch_u64_grow (addr nbuf-sc) nlen))
+        (var [obuf : (Ptr u8)] (cast (Ptr u8) obuf-sc.ptr))
+        (var [nbuf-b : (Ptr u8)] (cast (Ptr u8) nbuf-sc.ptr))
+        (when (> olen (u64 0))
+          (mvcc_diff_entry_copy_bytes res i 0 obuf olen))
+        (when (> nlen (u64 0))
+          (mvcc_diff_entry_copy_bytes res i 1 nbuf-b nlen))
+        (var [ent : db_diff_entry]
+          (init knd tid rid nbuf
+                (if (> olen (u64 0)) obuf null) olen
+                (if (> nlen (u64 0)) nbuf-b null) nlen))
+        (set! stop (cb user-data (addr ent)))))
+    (mvcc_scratch_u64_drop (addr obuf-sc))
+    (mvcc_scratch_u64_drop (addr nbuf-sc)))
+  (mvcc_diff_free res)
+  (return DB_OK))
+
+(export-c (db_engine_sweep_objects [engine : (Ptr db_engine)]
+                                   [grace-ttl-ms : i64]
+                                   [out-stats : (Ptr db_sweep_stats)]) -> i32
+  (when out-stats (memset out-stats 0 (size-of (deref out-stats))))
+  (when (or (not engine) (not engine.sdb) (not engine.sdb.engine)) (return DB_MISUSE))
+  (when (not engine.sdb.is-object) (return DB_ERROR))
+  (var [bs : u64] (u64 0))
+  (var [ss : u64] (u64 0))
+  (var [lv : u64] (u64 0))
+  (var [sd : u64] (u64 0))
+  (var [hd : u64] (u64 0))
+  (var [kg : u64] (u64 0))
+  (var [dl : u64] (u64 0))
+  (var [rc : i32]
+    (mvcc_sweep_objects engine.sdb.engine grace-ttl-ms
+      (addr bs) (addr ss) (addr lv) (addr sd) (addr hd) (addr kg) (addr dl)))
+  (when out-stats
+    (set! out-stats.branches-scanned bs)
+    (set! out-stats.snapshots-scanned ss)
+    (set! out-stats.live-segs lv)
+    (set! out-stats.segs-deleted sd)
+    (set! out-stats.heads-deleted hd)
+    (set! out-stats.segs-kept-grace kg)
+    (set! out-stats.segs-dropped-live dl))
+  (return (branch-rc-to-db-rc rc)))
+
+;; --- Host-Driven Cooperative Per-Thread Worker ---
+(define-fn (worker-init-common [w : (Ptr db_worker)] [yield-quantum : u32]
+                               [async-io : bool] [fiber-stack-bytes : u64]) -> Unit
+  (set! w.yield-quantum (if (= yield-quantum 0) 16 yield-quantum))
+  (set! w.async-io async-io)
+  (set! w.fiber-stack-bytes
+    (if (= fiber-stack-bytes 0) (u64 262144)
+        (if (< fiber-stack-bytes (u64 65536)) (u64 65536) fiber-stack-bytes)))
+  (pthread_mutex_init (addr w.wake-mu) null)
+  (pthread_cond_init (addr w.wake-cv) null))
+
+(export-c (db_worker_create [yield-quantum : u32]) -> (Ptr db_worker)
+  (var [w : (Ptr db_worker)] (cast (Ptr db_worker) (xcalloc 1 (sizeof db_worker))))
+  (worker-init-common w yield-quantum #f (u64 262144))
+  (return w))
+
+(export-c (db_worker_create_async [yield-quantum : u32] [fiber-stack-bytes : u64]) -> (Ptr db_worker)
+  (ensure-object-runtime-hooks)
+  (var [w : (Ptr db_worker)] (cast (Ptr db_worker) (xcalloc 1 (sizeof db_worker))))
+  (worker-init-common w yield-quantum #t fiber-stack-bytes)
+  (return w))
+
+(export-c (db_worker_set_wake_cb [worker : (Ptr db_worker)]
+                                 [cb : (Callback ((Ptr u8)) Unit)]
+                                 [user-data : (Ptr u8)]) -> Unit
+  (when (not worker) (return))
+  (pthread_mutex_lock (addr worker.wake-mu))
+  (set! worker.wake-cb cb)
+  (set! worker.wake-cb-ctx user-data)
+  (pthread_mutex_unlock (addr worker.wake-mu)))
+
+(export-c (db_worker_destroy [worker : (Ptr db_worker)]) -> Unit
+  (when (not worker) (return))
+  (while #t
+    (worker-drain-wakes worker)
+    (when (= worker.wait-count (u64 0)) (break))
+    (when (not (worker-pump-other-fiber worker null))
+      (pthread_mutex_lock (addr worker.wake-mu))
+      (when (= worker.wake-head null)
+        (sqlite_cond_timedwait_ms (addr worker.wake-cv) (addr worker.wake-mu) 10))
+      (pthread_mutex_unlock (addr worker.wake-mu))))
+  (while worker.q-head
+    (var [qst : (Ptr db_stmt)] worker.q-head)
+    (worker-unlink-stmt qst)
+    (when (= qst.wait-worker worker) (set! qst.wait-worker null)))
+  (for ((var [i : u32] 0) (< i worker.fiber-pool-len) (inc! i))
+    (when (at worker.fiber-pool i)
+      (bedrock_fiber_destroy (at worker.fiber-pool i))))
+  (pthread_cond_destroy (addr worker.wake-cv))
+  (pthread_mutex_destroy (addr worker.wake-mu))
+  (free worker))
+
+(export-c (db_worker_tick [worker : (Ptr db_worker)]) -> i32
+  (when (not worker) (return 0))
+  (when (not worker.q-head) (worker-drain-wakes worker))
+  (when (not worker.q-head) (return 0))
+  (var [st : (Ptr db_stmt)] worker.q-head)
+  (worker-unlink-stmt st)
+  (set! st.steps-since-yield 0)
+  (inc! worker.ticks-executed)
+  (return 1))
+
+(export-c (db_worker_run [worker : (Ptr db_worker)] [max-ticks : u32]) -> i32
+  (when (not worker) (return 0))
+  (var [ran : i32] 0)
+  (while (or (= max-ticks 0) (< (cast u32 ran) max-ticks))
+    (when (not (db_worker_tick worker)) (break))
+    (inc! ran))
+  (return ran))
+
+(export-c (db_worker_yield_count [worker : (Ptr db_worker)]) -> u64
+  (return (if worker worker.yield-count 0)))
+
+(export-c (db_worker_poll [worker : (Ptr db_worker)] [timeout-ms : i32]) -> i32
+  (when (not worker) (return 0))
+  (worker-drain-wakes worker)
+  (when (and (= worker.ready-count 0) (> worker.wait-count 0) (!= timeout-ms 0))
+    (pthread_mutex_lock (addr worker.wake-mu))
+    (when (= worker.wake-head null)
+      (sqlite_cond_timedwait_ms (addr worker.wake-cv) (addr worker.wake-mu) timeout-ms))
+    (pthread_mutex_unlock (addr worker.wake-mu))
+    (worker-drain-wakes worker))
+  (return (cast i32 worker.ready-count)))
+
+(export-c (db_worker_next_ready [worker : (Ptr db_worker)]) -> (Ptr db_stmt)
+  (when (not worker) (return null))
+  (when (not worker.q-head) (worker-drain-wakes worker))
+  (when (not worker.q-head) (return null))
+  (var [st : (Ptr db_stmt)] worker.q-head)
+  (worker-unlink-stmt st)
+  (set! st.steps-since-yield 0)
+  (inc! worker.ticks-executed)
+  (return st))
+
+(export-c (db_worker_wait_count [worker : (Ptr db_worker)]) -> u64
+  (return (if worker worker.wait-count (u64 0))))
+
+(export-c (db_worker_ready_count [worker : (Ptr db_worker)]) -> u64
+  (return (if worker worker.ready-count (u64 0))))
+
+(export-c (db_worker_io_wait_count [worker : (Ptr db_worker)]) -> u64
+  (return (if worker worker.io-waits (u64 0))))
+
+(define-callback (db-worker-vdbe-yield-hook [ctx : (Ptr u8)]) -> Unit
+  (var [yc : (Ptr VdbeYieldCtx)] (cast (Ptr VdbeYieldCtx) ctx))
+  (when (not yc) (return))
+  (inc! yc.yields)
+  (when yc.worker (inc! yc.worker.yield-count)))
+
+(export-c (db_worker_run_yield_vdbe [worker : (Ptr db_worker)] [iterations : u64]
+                            [out-yields : (Ptr u64)]) -> i64
+  (var [ctx : VdbeYieldCtx] (init worker 0))
+  (bedrock_set_yield_hook db-worker-vdbe-yield-hook (addr ctx))
+  (var [sum : i64] (mvcc_vdbe_yield_sum_1_to_n iterations))
+  (bedrock_set_yield_hook null null)
+  (when out-yields (set! (deref out-yields) ctx.yields))
+  (return sum))
+
+;; --- Connection & Explicit Transaction Lifecycle ---
+(export-c (db_conn_open [engine : (Ptr db_engine)] [worker : (Ptr db_worker)]
+                        [out-conn : (Ptr (Ptr db_conn))]) -> i32
+  (when (or (not engine) (not engine.sdb) (not out-conn)) (return DB_MISUSE))
+  (set! (deref out-conn) null)
+  (shared-db-retain engine.sdb)
+  (var [db : (Ptr sqlite3)] (cast (Ptr sqlite3) (xcalloc 1 (sizeof sqlite3))))
+  (set! db.sdb engine.sdb)
+  (set! db.main-sdb engine.sdb)
+  (set! db.open-flags engine.open-flags)
+  (db-init-defaults db)
+  (db-clear-error db)
+  (var [conn : (Ptr db_conn)] (cast (Ptr db_conn) (xcalloc 1 (sizeof db_conn))))
+  (set! conn.db db)
+  (set! conn.engine engine)
+  (set! conn.worker worker)
+  (set! (deref out-conn) conn)
+  (return DB_OK))
+
+(export-c (db_conn_close [conn : (Ptr db_conn)]) -> i32
+  (when (not conn) (return DB_OK))
+  (var [rc : i32] (sqlite3_close conn.db))
+  (when (!= rc SQLITE_OK) (return (sqlite-rc-to-db-rc rc)))
+  (free conn)
+  (return DB_OK))
+
+(export-c (db_begin [conn : (Ptr db_conn)] [mode : i32]) -> i32
+  (when (or (not conn) (not conn.db)) (return DB_MISUSE))
+  (var [db : (Ptr sqlite3)] conn.db)
+  (when db.tx
+    (mvcc_db_error db SQLITE_ERROR "cannot start a transaction within a transaction")
+    (return DB_ERROR))
+  (var [ro : i32] (if (or (= mode DB_READ_ONLY) (bitand db.open-flags SQLITE_OPEN_READONLY)) 1 0))
+  (when (and (= mode DB_READ_WRITE) (bitand db.open-flags SQLITE_OPEN_READONLY))
+    (mvcc_db_error db SQLITE_READONLY "attempt to start write transaction on readonly database")
+    (return DB_READONLY))
+  (when db.sdb.is-object
+    (var [syrc : i32] (shared-db-sync-object-if-stale db.sdb))
+    (when (!= syrc SQLITE_OK)
+      (mvcc_db_error db syrc "%s" (sqlite3_errstr syrc))
+      (return (sqlite-rc-to-db-rc syrc))))
+  (when db.sdb.is-cow (shared-db-sync-cow-if-needed db.sdb))
+  (set! db.tx (begin-catalog-tx db db.sdb null ro (addr db.tx-stripe) null))
+  (when (not db.tx)
+    (var [emsg : (Ptr u8)] null)
+    (var [erc : i32] (take-tx-begin-err (addr emsg)))
+    (mvcc_db_error db erc "%s" emsg)
+    (return (sqlite-rc-to-db-rc erc)))
+  (var [arc : i32] (db-begin-attached-txs db ro))
+  (when (!= arc SQLITE_OK)
+    (engine-tx-free db.sdb db.tx db.tx-stripe)
+    (set! db.tx null)
+    (db-clear-tx-cat db)
+    (mvcc_db_error db arc "%s" (sqlite3_errstr arc))
+    (return (sqlite-rc-to-db-rc arc)))
+  (db-clear-error db)
+  (return DB_OK))
+
+(export-c (db_commit [conn : (Ptr db_conn)]) -> i32
+  (when (or (not conn) (not conn.db)) (return DB_MISUSE))
+  (var [db : (Ptr sqlite3)] conn.db)
+  (when (not db.tx)
+    (mvcc_db_error db SQLITE_ERROR "cannot commit - no transaction is active")
+    (return DB_ERROR))
+  (var [msdb : (Ptr SharedDb)] (if db.main-sdb db.main-sdb db.sdb))
+  (var [fkrc : i32] (db-verify-deferred-fks db))
+  (when (!= fkrc SQLITE_OK)
+    (db-abort-main-tx db msdb)
+    (return (sqlite-rc-to-db-rc fkrc)))
+  (db-materialize-borrowed-cursors db)
+  (var [rc : i32] (db-commit-all-txs db msdb))
+  (db-close-borrowed-cursors db)
+  ;; Concurrency-first API cleans up tx automatically even on DB_CONFLICT!
+  (engine-tx-free msdb db.tx db.tx-stripe)
+  (set! db.tx null)
+  (db-clear-tx-cat db)
+  (db-abort-attached-txs db)
+  (db-clear-savepoints db)
+  (set! db.has-deferred-fk #f)
+  (set! db.defer-foreign-keys #f)
+  (when (= rc SQLITE_BUSY_SNAPSHOT)
+    (mvcc_db_error db SQLITE_BUSY_SNAPSHOT "database snapshot conflict (SSI)")
+    (return DB_CONFLICT))
+  (when (!= rc SQLITE_OK)
+    (mvcc_db_error db rc "pager commit I/O error")
+    (return (sqlite-rc-to-db-rc rc)))
+  (db-clear-error db)
+  (return DB_OK))
+
+(export-c (db_rollback [conn : (Ptr db_conn)]) -> i32
+  (when (or (not conn) (not conn.db)) (return DB_MISUSE))
+  (var [db : (Ptr sqlite3)] conn.db)
+  (when (not db.tx)
+    (db-clear-error db)
+    ;; Safe no-op after DB_CONFLICT or when no tx is active
+    (return DB_OK))
+  (db-abort-main-tx db db.sdb)
+  (db-clear-error db)
+  (return DB_OK))
+
+(export-c (db_exec [conn : (Ptr db_conn)] [sql : (Ptr u8)] [errmsg : (Ptr (Ptr u8))]) -> i32
+  (when errmsg (set! (deref errmsg) null))
+  (when (or (not conn) (not conn.db) (not sql)) (return DB_MISUSE))
+  (var [rc : i32] (sqlite3_exec conn.db sql null null errmsg))
+  (return (sqlite-rc-to-db-rc rc)))
+
+(export-c (db_errmsg [conn : (Ptr db_conn)]) -> (Ptr u8)
+  (return (sqlite3_errmsg (if conn conn.db null))))
+
+(export-c (db_errcode [conn : (Ptr db_conn)]) -> i32
+  (when (or (not conn) (not conn.db)) (return DB_NOMEM))
+  (return (sqlite-rc-to-db-rc conn.db.errcode)))
+
+(export-c (db_last_insert_rowid [conn : (Ptr db_conn)]) -> i64
+  (return (sqlite3_last_insert_rowid (if conn conn.db null))))
+
+(export-c (db_changes [conn : (Ptr db_conn)]) -> i32
+  (return (sqlite3_changes (if conn conn.db null))))
+
+;; --- Prepared Statements (Cooperative `DB_YIELD` & Blocking Convenience) ---
+(export-c (db_prepare [conn : (Ptr db_conn)] [sql : (Ptr u8)] [n-bytes : i32]
+                      [out-stmt : (Ptr (Ptr db_stmt))] [pz-tail : (Ptr (Ptr u8))]) -> i32
+  (when (or (not conn) (not conn.db) (not out-stmt)) (return DB_MISUSE))
+  (set! (deref out-stmt) null)
+  (var [ps : (Ptr sqlite3_stmt)] null)
+  (var [rc : i32] (sqlite3_prepare_v2 conn.db sql n-bytes (addr ps) pz-tail))
+  (when (!= rc SQLITE_OK) (return (sqlite-rc-to-db-rc rc)))
+  (when (not ps) (return DB_OK))
+  (var [st : (Ptr db_stmt)] (cast (Ptr db_stmt) (xcalloc 1 (sizeof db_stmt))))
+  (set! st.ps ps)
+  (set! st.conn conn)
+  (set! (deref out-stmt) st)
+  (return DB_OK))
+
+(export-c (db_bind_null [stmt : (Ptr db_stmt)] [idx : i32]) -> i32
+  (when (or (not stmt) (not stmt.ps)) (return DB_MISUSE))
+  (return (sqlite-rc-to-db-rc (sqlite3_bind_null stmt.ps idx))))
+
+(export-c (db_bind_int64 [stmt : (Ptr db_stmt)] [idx : i32] [val : i64]) -> i32
+  (when (or (not stmt) (not stmt.ps)) (return DB_MISUSE))
+  (return (sqlite-rc-to-db-rc (sqlite3_bind_int64 stmt.ps idx val))))
+
+(export-c (db_bind_double [stmt : (Ptr db_stmt)] [idx : i32] [val : f64]) -> i32
+  (when (or (not stmt) (not stmt.ps)) (return DB_MISUSE))
+  (return (sqlite-rc-to-db-rc (sqlite3_bind_double stmt.ps idx val))))
+
+(export-c (db_bind_text [stmt : (Ptr db_stmt)] [idx : i32] [val : (Ptr u8)] [n-bytes : i32]) -> i32
+  (when (or (not stmt) (not stmt.ps)) (return DB_MISUSE))
+  (return (sqlite-rc-to-db-rc (sqlite3_bind_text stmt.ps idx val n-bytes SQLITE_TRANSIENT))))
+
+(export-c (db_bind_blob [stmt : (Ptr db_stmt)] [idx : i32] [val : (Ptr u8)] [n-bytes : i32]) -> i32
+  (when (or (not stmt) (not stmt.ps)) (return DB_MISUSE))
+  (return (sqlite-rc-to-db-rc (sqlite3_bind_blob stmt.ps idx val n-bytes SQLITE_TRANSIENT))))
+
+(export-c (db_bind_bool [stmt : (Ptr db_stmt)] [idx : i32] [val : i32]) -> i32
+  (when (or (not stmt) (not stmt.ps)) (return DB_MISUSE))
+  (return (sqlite-rc-to-db-rc (sqlite3_bind_bool stmt.ps idx val))))
+
+(export-c (db_bind_uuid [stmt : (Ptr db_stmt)] [idx : i32] [uuid16 : (Ptr u8)]) -> i32
+  (when (or (not stmt) (not stmt.ps)) (return DB_MISUSE))
+  (return (sqlite-rc-to-db-rc (sqlite3_bind_uuid stmt.ps idx uuid16))))
+
+(export-c (db_bind_json [stmt : (Ptr db_stmt)] [idx : i32] [json : (Ptr u8)] [n-bytes : i32]) -> i32
+  (when (or (not stmt) (not stmt.ps)) (return DB_MISUSE))
+  (return (sqlite-rc-to-db-rc (sqlite3_bind_json stmt.ps idx json n-bytes))))
+
+(export-c (db_bind_array_json [stmt : (Ptr db_stmt)] [idx : i32] [json : (Ptr u8)] [n-bytes : i32]) -> i32
+  (when (or (not stmt) (not stmt.ps)) (return DB_MISUSE))
+  (return (sqlite-rc-to-db-rc (sqlite3_bind_array_json stmt.ps idx json n-bytes))))
+
+(export-c (db_step [stmt : (Ptr db_stmt)]) -> i32
+  (when (or (not stmt) (not stmt.ps) (not stmt.conn)) (return DB_MISUSE))
+  (var [w : (Ptr db_worker)] stmt.conn.worker)
+  (when stmt.waiting-io
+    (when stmt.wait-worker (worker-drain-wakes stmt.wait-worker))
+    (when stmt.waiting-io (return DB_WAIT_IO)))
+  (worker-unlink-stmt stmt)
+  (when stmt.fiber-rc-pending
+    (set! stmt.fiber-rc-pending #f)
+    (var [prc : i32] stmt.fiber-rc)
+    (when (= prc DB_YIELD)
+      (set! stmt.steps-since-yield 0)
+      (set! stmt.yield-resuming #f)
+      (when w
+        (inc! w.yield-count)
+        (worker-enqueue-stmt w stmt))
+      (return DB_YIELD))
+    (when (= prc SQLITE_ROW)
+      (inc! stmt.steps-since-yield)
+      (return DB_ROW))
+    (return (sqlite-rc-to-db-rc prc)))
+  (var [has-budget : bool] (and w (> w.yield-quantum 0)))
+  (var [rc : i32] SQLITE_OK)
+  (if (not stmt.fiber-active)
+    (block
+      (when (and has-budget stmt.ps.executed stmt.ps.current-values (not stmt.yield-resuming))
+        (var [has-more : bool] (or stmt.ps.volcano.active (< (+ stmt.ps.cur-row 1) stmt.ps.rs.nrows)))
+        (when (and (>= stmt.steps-since-yield w.yield-quantum) has-more)
+          (set! stmt.steps-since-yield 0)
+          (set! stmt.yield-resuming #t)
+          (set! stmt.ps.current-values null)
+          (inc! w.yield-count)
+          (worker-enqueue-stmt w stmt)
+          (return DB_YIELD)))
+      (when stmt.yield-resuming
+        (set! stmt.yield-resuming #f)
+        (when (< stmt.ps.cur-row stmt.ps.rs.nrows)
+          (set! stmt.ps.current-values (field (at stmt.ps.rs.rows stmt.ps.cur-row) vals))))
+      (var [is-obj : bool]
+        (and stmt.conn.engine stmt.conn.engine.sdb stmt.conn.engine.sdb.is-object))
+      (var [use-fiber : bool] (and w (or w.async-io is-obj)))
+      (if (not use-fiber)
+        (set! rc (stmt-step-ex stmt.ps (if has-budget (cast u64 w.yield-quantum) (u64 0)) has-budget))
+        (block
+          (set! stmt.fiber-budget (if has-budget (cast u64 w.yield-quantum) (u64 0)))
+          (set! stmt.fiber-has-budget has-budget)
+          (set! stmt.fiber-rc 0)
+          (set! stmt.wake-status 0)
+          (set! stmt.fiber (worker-acquire-fiber w stmt))
+          (if (not stmt.fiber)
+            (set! rc (stmt-step-ex stmt.ps stmt.fiber-budget has-budget))
+            (set! stmt.fiber-active #t)))))
+    (block))
+  (when stmt.fiber-active
+    (var [wait-tok : u64] 0)
+    (var [parked : i32] (bedrock_fiber_resume stmt.fiber stmt.wake-status (addr wait-tok)))
+    (when (!= parked 0)
+      (set! stmt.waiting-io #t)
+      (set! stmt.wait-req-id wait-tok)
+      (set! stmt.wait-worker w)
+      (pthread_mutex_lock (addr w.wake-mu))
+      (set! stmt.wait-done #f)
+      (set! stmt.in-wake-list #f)
+      (set! stmt.wake-next null)
+      (pthread_mutex_unlock (addr w.wake-mu))
+      (inc! w.wait-count)
+      (inc! w.io-waits)
+      (sqlite_obj_register_waiter wait-tok db-worker-io-wake-cb (cast (Ptr u8) stmt))
+      (return DB_WAIT_IO))
+    (worker-release-fiber w stmt.fiber)
+    (set! stmt.fiber null)
+    (set! stmt.fiber-active #f)
+    (set! stmt.wait-worker null)
+    (set! rc stmt.fiber-rc))
+  (when (= rc DB_YIELD)
+    (set! stmt.steps-since-yield 0)
+    (set! stmt.yield-resuming #f)
+    (when w
+      (inc! w.yield-count)
+      (worker-enqueue-stmt w stmt))
+    (return DB_YIELD))
+  (when (= rc SQLITE_ROW)
+    (inc! stmt.steps-since-yield)
+    (return DB_ROW))
+  (return (sqlite-rc-to-db-rc rc)))
+
+(export-c (db_step_blocking [stmt : (Ptr db_stmt)]) -> i32
+  (when (or (not stmt) (not stmt.ps) (not stmt.conn)) (return DB_MISUSE))
+  (var [rc : i32] DB_YIELD)
+  (while (or (= rc DB_YIELD) (= rc DB_WAIT_IO))
+    (when (and (= rc DB_WAIT_IO) stmt.conn.worker)
+      (db_worker_poll stmt.conn.worker 50))
+    (set! rc (db_step stmt)))
+  (return rc))
+
+(export-c (db_reset [stmt : (Ptr db_stmt)]) -> i32
+  (when (or (not stmt) (not stmt.ps)) (return DB_MISUSE))
+  (stmt-cancel-parked-fiber stmt)
+  (worker-unlink-stmt stmt)
+  (set! stmt.steps-since-yield 0)
+  (set! stmt.yield-resuming #f)
+  (return (sqlite-rc-to-db-rc (sqlite3_reset stmt.ps))))
+
+(export-c (db_finalize [stmt : (Ptr db_stmt)]) -> i32
+  (when (not stmt) (return DB_OK))
+  (stmt-cancel-parked-fiber stmt)
+  (worker-unlink-stmt stmt)
+  (sqlite3_finalize stmt.ps)
+  (free stmt)
+  (return DB_OK))
+
+;; --- Column Accessors ---
+(export-c (db_column_count [stmt : (Ptr db_stmt)]) -> i32
+  (return (if stmt (sqlite3_column_count stmt.ps) 0)))
+
+(export-c (db_column_name [stmt : (Ptr db_stmt)] [col : i32]) -> (Ptr u8)
+  (return (if stmt (sqlite3_column_name stmt.ps col) null)))
+
+(export-c (db_column_type [stmt : (Ptr db_stmt)] [col : i32]) -> i32
+  (return (if stmt (sqlite3_column_type stmt.ps col) SQLITE_NULL)))
+
+(export-c (db_column_subtype [stmt : (Ptr db_stmt)] [col : i32]) -> u32
+  (return (if stmt (sqlite3_column_subtype stmt.ps col) (u32 0))))
+
+(export-c (db_column_bool [stmt : (Ptr db_stmt)] [col : i32]) -> i32
+  (when (or (not stmt) (not stmt.ps)) (return 0))
+  (var [v : (Ptr Val)] (stmt-cur-val stmt.ps col))
+  (when (not v) (return 0))
+  (return (if (val-truthy v) 1 0)))
+
+(export-c (db_column_uuid [stmt : (Ptr db_stmt)] [col : i32] [out16 : (Ptr u8)]) -> i32
+  (when (or (not stmt) (not stmt.ps) (not out16)) (return 0))
+  (var [v : (Ptr Val)] (stmt-cur-val stmt.ps col))
+  (when (not v) (return 0))
+  (return (if (val-extract-uuid v out16) 1 0)))
+
+(export-c (db_column_int64 [stmt : (Ptr db_stmt)] [col : i32]) -> i64
+  (return (if stmt (sqlite3_column_int64 stmt.ps col) 0)))
+
+(export-c (db_column_double [stmt : (Ptr db_stmt)] [col : i32]) -> f64
+  (return (if stmt (sqlite3_column_double stmt.ps col) 0.0)))
+
+(export-c (db_column_text [stmt : (Ptr db_stmt)] [col : i32]) -> (Ptr u8)
+  (return (if stmt (cast (Ptr u8) (sqlite3_column_text stmt.ps col)) null)))
+
+(export-c (db_column_blob [stmt : (Ptr db_stmt)] [col : i32]) -> (Ptr u8)
+  (return (if stmt (sqlite3_column_blob stmt.ps col) null)))
+
+(export-c (db_column_bytes [stmt : (Ptr db_stmt)] [col : i32]) -> i32
+  (return (if stmt (sqlite3_column_bytes stmt.ps col) 0)))
+
+(export-c (db_column_text_span [stmt : (Ptr db_stmt)] [col : i32] [out-ptr : (Ptr (Ptr u8))]
+                            [out-len : (Ptr u64)]) -> i32
+  (when (not stmt)
+    (when out-ptr (set! (deref out-ptr) null))
+    (when out-len (set! (deref out-len) 0))
+    (return 0))
+  (return (sqlite3_column_text_span stmt.ps col out-ptr out-len)))
+
+(export-c (db_conn_sqlite3 [conn : (Ptr db_conn)]) -> (Ptr sqlite3)
+  (return (if conn conn.db null)))

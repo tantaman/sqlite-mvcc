@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+ensure_bedrockc() {
+  BEDROCKC="$REPO_ROOT/compiler/target/release/bedrockc"
+  local need_build=0
+  if [ ! -x "$BEDROCKC" ]; then
+    need_build=1
+  elif [ "$REPO_ROOT/compiler/Cargo.toml" -nt "$BEDROCKC" ]; then
+    need_build=1
+  elif [ -n "$(find "$REPO_ROOT/compiler/src" -name '*.rs' -newer "$BEDROCKC" -print -quit 2>/dev/null)" ]; then
+    need_build=1
+  fi
+  if [ "$need_build" -eq 1 ]; then
+    cargo build --release --manifest-path "$REPO_ROOT/compiler/Cargo.toml" >&2
+  fi
+}
+
+case "${1:-}" in
+  test)
+    shift
+    ensure_bedrockc
+    RACKET="${RACKET:-/opt/homebrew/bin/racket}"
+    if ! command -v "$RACKET" >/dev/null 2>&1; then
+      RACKET="$(command -v racket)"
+    fi
+    exec "$RACKET" -S "$REPO_ROOT" -t "$REPO_ROOT/bedrock/test-runner.rkt" -- "$@"
+    ;;
+  build|check|audit|profile|emit-runtime|emit-artifact|interp|target-info|""|-h|--help|help)
+    ensure_bedrockc
+    exec "$BEDROCKC" "$@"
+    ;;
+  *)
+    ensure_bedrockc
+    exec "$BEDROCKC" "$@"
+    ;;
+esac

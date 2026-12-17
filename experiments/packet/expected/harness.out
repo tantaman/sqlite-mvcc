@@ -1,0 +1,6 @@
+ok off=2 -> 0x1234 (b[1]=1)
+ok off=6 -> 0xabcd
+off=7 (oob) -> -2
+off=UINT64_MAX -> -2
+len=7 -> -2
+bad magic -> -1

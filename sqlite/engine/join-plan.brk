@@ -1,0 +1,531 @@
+;; Streaming join planning.
+
+;; Choose the output bindings after the join has restored FROM order.
+(define-fn (volcano-project-join [E : (Ptr ExecEnv)] [c : (Ptr SelectCore)] [cur : (Ptr VolcanoNode)]
+                                 [order-by : (Ptr OrderItem)] [n-order-by : i32]
+                                 [limit : u64] [offset : u64] [out : (Ptr (Ptr VolcanoNode))]) -> i32
+  (var [projs : (Ptr ProjCol)] null)
+  (var [n : i32] 0)
+  (var [direct : (Ptr i32)] null)
+  (var [rc : i32]
+    (volcano-expand-projs E c cur.cols cur.ncols (addr projs) (addr n) (addr direct)))
+  (when (> rc 0)
+    (set! (deref out)
+      (volcano-output-new cur projs n direct c.distinct order-by n-order-by limit offset)))
+  (return rc))
+
+;; Validate and resolve all `nf` FROM sources for a multi-table join.
+;; Returns: 1 = all resolved, 0 = not eligible / missing table/index (bail to execute_stmt_ex),
+;;         -1 = error (`E->err` set).
+(define-fn (volcano-resolve-join-sources [E : (Ptr ExecEnv)] [c : (Ptr SelectCore)]
+                            [nf : i32] [src-tm : (Ptr (Ptr TableMeta))]
+                            [src-rs : (Ptr ResultSet)] [sinfo : (Ptr SrcInfo)]) -> i32
+  ;; Pass 1: validate base table & index names before executing any subqueries
+  (for ((var [i : i32] 0) (< i nf) (inc! i))
+    (var [fi : (Ptr FromItem)] (addr (at c.from i)))
+    (when (or (!= fi.schema-name null) fi.is-tvf (!= fi.as-of-kind 0)) (return 0))
+    (when (not fi.subq)
+      (var [tm : (Ptr TableMeta)] (volcano-base-table E.cat E.ctes fi #t E.single-db-bound))
+      (unless tm (return 0))
+      (set! (at src-tm i) tm)
+      (set! (field (at sinfo i) alias) (if fi.alias fi.alias tm.name))
+      (set! (field (at sinfo i) tm) tm.owner)))
+  ;; Pass 2: materialize any derived subqueries in FROM
+  (for ((var [i : i32] 0) (< i nf) (inc! i))
+    (var [fi : (Ptr FromItem)] (addr (at c.from i)))
+    (when fi.subq
+      (var [saved-esl : i32] E.early-stop-limit)
+      (set! E.early-stop-limit 0)
+      (var [sq-rc : i32] (exec-select-stmt E fi.subq null (addr (at src-rs i))))
+      (set! E.early-stop-limit saved-esl)
+      (when (or (!= sq-rc SQLITE_OK) (!= E.err SQLITE_OK))
+        (return -1))
+      (when fi.alias (rs-qualify (addr (at src-rs i)) fi.alias #f))
+      (set! (at sinfo i) (result-source (addr (at src-rs i)) fi.alias))))
+  (return 1))
+
+;; These bindings last for a single attempt at building a streaming plan.
+;; A scan copies any predicates it retains into the plan arena.
+(define-fn (volcano-join-child [ctx : (Ptr JoinStream)] [i : i32]
+                               [preds : (Ptr (Ptr Expr))] [n : i32]
+                               [out : (Ptr (Ptr VolcanoNode))]) -> i32
+  (var [tm : (Ptr TableMeta)] (at ctx.cat.tables i))
+  (unless tm
+    ;; The materialization node now owns the derived columns. Later ON
+    ;; terms that refer to this source must bind against the joined row.
+    (set! (deref out) (volcano-materialize-from-rs (addr (at ctx.rows i)) #f))
+    (set! (field (at ctx.cat.sources i) cols) null)
+    (set! (field (at ctx.cat.sources i) width) 0)
+    (return 1))
+  (var [fi : (Ptr FromItem)] (addr (at ctx.cat.from i)))
+  (return
+    (if (= (volcano-build-base-scan-node ctx.cat.env tm fi.alias preds n (at ctx.masks i)
+                                         fi.not-indexed fi.indexed-by 0 null out) SQLITE_OK)
+        1 -1)))
+
+(export-c (mvcc_join_projection [ctx : (Ptr JoinStream)] [merged : bool]) -> i32
+  (var [cols : (Ptr ColDesc)] null)
+  (var [nc : i32] 0)
+  (unless (volcano-build-canonical-join-cols ctx.cat.n ctx.cat.from ctx.cat.tables ctx.cat.sources merged
+                                            (addr cols) (addr nc))
+    (return 0))
+  (return (volcano-expand-projs ctx.cat.env ctx.core cols nc (addr ctx.projs) (addr ctx.n-projs) null)))
+
+(define-fn (volcano-join-exprs [ctx : (Ptr JoinStream)] [ids : (Ptr i32)] [n : u64]
+                               [dest : (Ptr (Ptr Expr))]) -> Unit
+  (for ((var [k : u64] 0) (< k n) (inc! k))
+    (set! (at dest k) (at ctx.cat.terms (at ids k)))))
+
+(export-c (mvcc_join_order [ctx : (Ptr JoinStream)] [i : i32] [ids : (Ptr i32)] [n : u64]) -> i32
+  (var [cat : (Ptr JoinCatalog)] ctx.cat)
+  (volcano-join-exprs ctx ids n ctx.scratch)
+  (return (volcano-check-join-order-by-table cat.env cat.n cat.from cat.tables cat.sources
+            ctx.projs ctx.n-projs ctx.order ctx.n-order i ctx.scratch (cast i32 n)
+            (addr ctx.keys))))
+
+(export-c (mvcc_join_scan [ctx : (Ptr JoinStream)] [i : i32] [ordered : bool]
+                          [ids : (Ptr i32)] [n : u64]) -> i32
+  (volcano-join-exprs ctx ids n ctx.scratch)
+  (unless ordered
+    (return (volcano-join-child ctx i ctx.scratch (cast i32 n) (addr ctx.cur))))
+  (var [rc : i32]
+    (volcano-try-build-table-order-scan-resolved ctx.cat.env (addr (at ctx.cat.from i))
+      (at ctx.cat.tables i) ctx.scratch (cast i32 n)
+      (addr ctx.keys) (at ctx.masks i)
+      ctx.limits.active ctx.limits.offset #f null (addr ctx.cur)))
+  (return (if (and (= rc 1) (not ctx.cur)) 0 rc)))
+
+(export-c (mvcc_join_projected [ctx : (Ptr JoinStream)]) -> bool
+  (return (volcano-order-by-uses-only-projected ctx.order ctx.n-order ctx.projs ctx.n-projs)))
+
+;; Hoist against the complete input schema before filtering or removing
+;; USING columns. AND terms are visited left to right by the hoister.
+(define-fn (volcano-hoist-join [ctx : (Ptr JoinStream)]) -> i32
+  (var [cat : (Ptr JoinCatalog)] ctx.cat)
+  (var [E : (Ptr ExecEnv)] cat.env)
+  (unless E.allow-hoist (return 1))
+  (var [needed : bool] (expr-has-subquery ctx.core.where-expr))
+  (for ((var [i : i32] 1) (and (< i cat.n) (not needed)) (inc! i))
+    (set! needed (expr-has-subquery (field (at cat.from i) on-expr))))
+  (unless needed (return 1))
+  (var [scope : EvalScope] (init))
+  (unless (volcano-build-canonical-join-cols cat.n cat.from cat.tables cat.sources #f
+                                            (addr scope.cols) (addr scope.ncols))
+    (return 0))
+  (pre-hoist-where-expr E ctx.core.where-expr (addr scope))
+  (for ((var [i : i32] 1) (and (< i cat.n) (= E.err SQLITE_OK)) (inc! i))
+    (pre-hoist-where-expr E (field (at cat.from i) on-expr) (addr scope)))
+  (return (if (= E.err SQLITE_OK) 1 -1)))
+
+(define-fn (volcano-join-masks [ctx : (Ptr JoinStream)] [merged : bool]) -> Unit
+  (var [c : (Ptr SelectCore)] ctx.core)
+  (var [cat : (Ptr JoinCatalog)] ctx.cat)
+  (var [all : bool] merged)
+  (for ((var [i : i32] 0) (and (< i c.n-items) (not all)) (inc! i))
+    (var [it : (Ptr SelectItem)] (addr (at c.items i)))
+    (if it.is-star (set! all #t)
+      (collect-multi-table-col-mask-ex cat.env it.expr cat.sources cat.n ctx.masks (addr all))))
+  (collect-multi-table-col-mask-ex cat.env c.where-expr cat.sources cat.n ctx.masks (addr all))
+  (for ((var [i : i32] 1) (and (< i cat.n) (not all)) (inc! i))
+    (collect-multi-table-col-mask-ex cat.env (field (at cat.from i) on-expr) cat.sources cat.n
+                                     ctx.masks (addr all)))
+  (for ((var [i : i32] 0) (and (< i ctx.n-order) (not all)) (inc! i))
+    (collect-multi-table-col-mask-ex cat.env (field (at ctx.order i) expr) cat.sources cat.n
+                                     ctx.masks (addr all)))
+  (when all
+    (for ((var [i : i32] 0) (< i cat.n) (inc! i)) (set! (at ctx.masks i) UINT64_MAX))))
+
+(define-fn (volcano-empty-join [ctx : (Ptr JoinStream)] [out : (Ptr (Ptr VolcanoNode))]) -> i32
+  (var [cat : (Ptr JoinCatalog)] ctx.cat)
+  (var [cols : (Ptr ColDesc)] null)
+  (var [nc : i32] 0)
+  (unless (volcano-build-canonical-join-cols cat.n cat.from cat.tables cat.sources #f (addr cols) (addr nc))
+    (return 0))
+  (var [direct : (Ptr i32)] null)
+  (var [rc : i32] (volcano-expand-projs cat.env ctx.core cols nc (addr ctx.projs)
+                                       (addr ctx.n-projs) (addr direct)))
+  (when (> rc 0)
+    (set! (deref out)
+      (volcano-output-new (volcano-empty-scan-new cols nc #f) ctx.projs ctx.n-projs direct
+                          #f null 0 UINT64_MAX 0)))
+  (return rc))
+
+(export-c (mvcc_join_facts [ctx : (Ptr JoinStream)] [first : u64] [scope : u64]
+                           [out : (Ptr SqlJoinPredicate)] [n : u64]) -> Unit
+  (when (> n 0)
+    (join-predicate-facts ctx.cat.env (addr (at ctx.cat.terms first)) (cast i32 n)
+                          ctx.cat.sources (cast i32 scope) null out)))
+
+(export-c (mvcc_join_estimate_input [ctx : (Ptr JoinStream)] [i : i32] [ids : (Ptr i32)]
+                                    [n : u64] [out : (Ptr SqlJoinSource)]) -> i32
+  (volcano-join-exprs ctx ids n ctx.scratch)
+  (return (estimate-join-input ctx.cat.env (addr (at ctx.cat.from i)) (at ctx.cat.tables i)
+            (addr (at ctx.rows i)) null ctx.scratch (cast i32 n) #t out)))
+
+;; USING and NATURAL have no equality AST. Their column references
+;; borrow labels from the same plan and catalog as the scan nodes.
+(export-c (mvcc_join_merge [ctx : (Ptr JoinStream)] [i : i32] [layout : (Ptr SqlJoinLayout)]) -> Unit
+  (var [fi : (Ptr FromItem)] (addr (at ctx.cat.from i)))
+  (var [tm : (Ptr TableMeta)] (at ctx.cat.tables i))
+  (var [right : (Ptr ColDesc)] (volcano-cols-from-table tm fi.alias))
+  (join-match-columns ctx.cur.cols ctx.cur.ncols right tm.ncols fi.natural fi.using-cols fi.n-using
+                      #f #f (if fi.indexed-by -1 tm.int-pk-col) layout)
+  (unless (and layout.fast (> layout.count 0) (<= layout.count 16)) (return))
+  (var [n : u64] (cast u64 layout.count))
+  (set! ctx.left-keys (cast (Ptr Expr) (bv-arena-calloc g_bv_plan_arena n (sizeof Expr))))
+  (set! ctx.right-keys (cast (Ptr Expr) (bv-arena-calloc g_bv_plan_arena n (sizeof Expr))))
+  (for ((var [k : i32] 0) (< k layout.count) (inc! k))
+    (var [lc : i32] (field (at layout.pairs k) left))
+    (var [rc : i32] (field (at layout.pairs k) right))
+    (set! (at ctx.left-cols k) lc)
+    (var [el : (Ptr Expr)] (addr (at ctx.left-keys k)))
+    (set! el.kind EXPR_COL)
+    (set! el.tbl (field (at ctx.cur.cols lc) tbl))
+    (set! el.col (field (at ctx.cur.cols lc) col))
+    (var [er : (Ptr Expr)] (addr (at ctx.right-keys k)))
+    (set! er.kind EXPR_COL)
+    (set! er.tbl (if fi.alias fi.alias tm.name))
+    (set! er.col (field (field (at tm.cols rc) name) ptr))))
+
+(export-c (mvcc_join_primary [ctx : (Ptr JoinStream)] [i : i32] [key : i32] [swap : bool]) -> bool
+  (var [p : (Ptr Expr)] (at ctx.cat.terms key))
+  (return (is-pk-col-expr (if swap p.a p.b) (at ctx.cat.tables i) (field (at ctx.cat.from i) alias))))
+
+(export-c (mvcc_join_index [ctx : (Ptr JoinStream)] [i : i32] [key : i32] [swap : bool]
+                           [merged : bool] [out : (Ptr SqlJoinLookup)]) -> i32
+  (var [cat : (Ptr JoinCatalog)] ctx.cat)
+  (var [fi : (Ptr FromItem)] (addr (at cat.from i)))
+  (var [tm : (Ptr TableMeta)] (at cat.tables i))
+  (unless merged
+    (var [p : (Ptr Expr)] (at cat.terms key))
+    (return (find-join-index cat.env fi tm cat.sources (+ i 1) null
+                            (if swap p.b p.a) (if swap p.a p.b) swap #f out)))
+  ;; A merged label must still identify an unmodified base column.
+  (var [el : (Ptr Expr)] (addr (at ctx.left-keys key)))
+  (var [left : (Ptr ColDesc)] (addr (at ctx.cur.cols (at ctx.left-cols key))))
+  (var [src : i32] (if el.tbl (mvcc_source_owner cat.sources (cast u64 i) el) -1))
+  (var [ltm : (Ptr TableMeta)] (if (>= src 0) (at cat.tables src) null))
+  (var [ci : i32] (if ltm (table-find-col ltm el.col) -1))
+  (when (or (< ci 0) (!= (field (at ltm.cols ci) affinity) left.affinity)
+            (!= (column-collation ltm ci) left.collation))
+    (return -1))
+  (return (find-join-index cat.env fi tm cat.sources i null el (addr (at ctx.right-keys key)) #f #f out)))
+
+(export-c (mvcc_join_rows [ctx : (Ptr JoinStream)] [i : i32]) -> i64
+  (return (est-table-rows ctx.cat.env (at ctx.cat.tables i))))
+
+;; Constructors retain syntax references but copy the pointer lists.
+;; Return the actual output width, including any nested-loop omissions.
+(export-c (mvcc_join_combine [ctx : (Ptr JoinStream)] [op : (Ptr SqlJoinOperator)]
+                             [push : (Ptr i32)] [np : u64] [ids : (Ptr i32)] [nr : u64]) -> i32
+  (var [i : i32] op.source)
+  (var [fi : (Ptr FromItem)] (addr (at ctx.cat.from i)))
+  (var [E : (Ptr ExecEnv)] ctx.cat.env)
+  (var [terms : (Ptr SqlJoinTerms)] (addr op.terms))
+  (var [el : (Array (Ptr Expr) 16)])
+  (var [er : (Array (Ptr Expr) 16)])
+  (for ((var [k : i32] 0) (< k terms.count) (inc! k))
+    (var [key : i32] (at terms.keys k))
+    (if op.merged
+        (block
+          (set! (at el k) (addr (at ctx.left-keys key)))
+          (set! (at er k) (addr (at ctx.right-keys key))))
+        (block
+          (var [p : (Ptr Expr)] (at ctx.cat.terms key))
+          (set! (at el k) (if (at terms.swapped k) p.b p.a))
+          (set! (at er k) (if (at terms.swapped k) p.a p.b)))))
+  (var [res : (Ptr (Ptr Expr))] (addr (at ctx.scratch np)))
+  (volcano-join-exprs ctx push np ctx.scratch)
+  (volcano-join-exprs ctx ids nr res)
+  (if (or (= op.method JM_PK_INLJ) (= op.method JM_IDX_INLJ))
+      (block
+        (var [im : (Ptr IndexMeta)] (if (>= op.slot 0) (mvcc_schema_index_at E.cat.indexes op.slot) null))
+        (set! ctx.cur
+          (volcano-inlj-new ctx.cur op.kind (= op.method JM_PK_INLJ) (at ctx.cat.tables i)
+            fi.alias im op.column (at ctx.masks i) ctx.scratch (cast i32 np)
+            el er terms.swapped terms.count terms.driver res (cast i32 nr))))
+      (block
+        (var [right : (Ptr VolcanoNode)] null)
+        (when (< (volcano-join-child ctx i ctx.scratch (cast i32 np) (addr right)) 0) (return -1))
+        (set! ctx.cur
+          (if (= op.method JM_HASH)
+              (volcano-hash-join-new ctx.cur right op.kind op.build-right el er
+                                     terms.swapped terms.count res (cast i32 nr))
+              (volcano-nlj-new E ctx.cur right op.kind (and op.original fi.natural)
+                               (if op.original fi.using-cols null) (if op.original fi.n-using 0)
+                               (if op.original fi.on-expr null) res (cast i32 nr))))))
+  (return (if ctx.cur ctx.cur.ncols -1)))
+
+(export-c (mvcc_join_remap [ctx : (Ptr JoinStream)] [columns : (Ptr i32)] [n : u64]) -> Unit
+  (var [bytes : u64] (* n (sizeof i32)))
+  (var [map : (Ptr i32)] (cast (Ptr i32) (bv-arena-alloc g_bv_plan_arena bytes)))
+  (when (> n 0) (memcpy map columns bytes))
+  (set! ctx.cur (volcano-remap-cols-new ctx.cur map (cast i32 n))))
+
+(export-c (mvcc_join_filter [ctx : (Ptr JoinStream)] [ids : (Ptr i32)] [n : u64]) -> Unit
+  (volcano-join-exprs ctx ids n ctx.scratch)
+  (set! ctx.cur (volcano-filter-new ctx.cur ctx.scratch (cast i32 n))))
+
+;; Resolve sources once, then let the checked planner choose the driving
+;; scan. Outer joins keep ON predicates separate from post-join filters.
+(define-fn (volcano-bind-join [ctx : (Ptr JoinStream)] [shape : (Ptr SqlJoinShape)]
+                              [inputs : (Ptr SqlJoinInput)] [terms-vec : (Ptr SqlExprVec)]
+                              [out : (Ptr (Ptr VolcanoNode))]) -> i32
+  (var [cat : (Ptr JoinCatalog)] ctx.cat)
+  (var [c : (Ptr SelectCore)] ctx.core)
+  (var [E : (Ptr ExecEnv)] cat.env)
+  (var [nf : i32] cat.n)
+  (var [rc : i32] (volcano-resolve-join-sources E c nf cat.tables ctx.rows cat.sources))
+  (when (<= rc 0) (return rc))
+  (set! rc (volcano-hoist-join ctx))
+  (when (<= rc 0) (return rc))
+  (volcano-join-masks ctx shape.merged)
+  (collect-conjuncts c.where-expr terms-vec)
+  (var [np : i32] (cast i32 terms-vec.len))
+  (for ((var [i : i32] 0) (< i nf) (inc! i))
+    (var [tm : (Ptr TableMeta)] (at cat.tables i))
+    (set! (field (at inputs i) width) (if tm tm.ncols (field (at ctx.rows i) ncols)))
+    (when (> i 0)
+      (var [first : i32] (cast i32 terms-vec.len))
+      (collect-conjuncts (field (at c.from i) on-expr) terms-vec)
+      (when shape.outer (set! (field (at inputs i) on-count) (- (cast i32 terms-vec.len) first)))))
+  (var [n : i32] (cast i32 terms-vec.len))
+  (set! cat.terms terms-vec.items)
+  (unless shape.outer (set! np n))
+  (set! ctx.scratch
+    (cast (Ptr (Ptr Expr)) (bv-arena-calloc g_bv_plan_arena (cast u64 n) (sizeof (Ptr Expr)))))
+  (set! rc (mvcc_join_stream ctx cat shape ctx.limits inputs (cast u64 nf) (cast u64 np) (cast u64 n)))
+  (when (<= rc 0) (return rc))
+  (when (= rc 3) (return (volcano-empty-join ctx out)))
+  (return (volcano-project-join E c ctx.cur ctx.order (if (= rc 2) 0 ctx.n-order)
+                                ctx.limits.limit ctx.limits.offset out)))
+
+(define-fn (volcano-build-join [E : (Ptr ExecEnv)] [c : (Ptr SelectCore)]
+                              [order-by : (Ptr OrderItem)] [n-order-by : i32] [outer : bool]
+                              [limits : (Ptr SqlPlanLimits)] [out : (Ptr (Ptr VolcanoNode))]) -> i32
+  (set! (deref out) null)
+  (var [nf : i32] c.n-from)
+  (when (or (< nf 2) (> nf 64)) (return 0))
+  (var [inputs : (Array SqlJoinInput 64)])
+  (for ((var [i : i32] 0) (< i nf) (inc! i))
+    (var [fi : (Ptr FromItem)] (addr (at c.from i)))
+    (var [input : SqlJoinInput]
+      (init fi.join-kind (= fi.subq null) (or fi.natural (> fi.n-using 0)) fi.not-indexed 0 0))
+    (set! (at inputs i) input))
+  (var [shape : SqlJoinShape])
+  (unless (mvcc_join_shape inputs (cast u64 nf) outer (> n-order-by 0) c.distinct limits.topk
+                           (addr shape))
+    (return 0))
+  (var [a : (Ptr BvArena)] g_bv_plan_arena)
+  (var [tables : (Ptr (Ptr TableMeta))]
+    (cast (Ptr (Ptr TableMeta)) (bv-arena-calloc a (cast u64 nf) (sizeof (Ptr TableMeta)))))
+  (var [sources : (Ptr SrcInfo)] (cast (Ptr SrcInfo) (bv-arena-calloc a (cast u64 nf) (sizeof SrcInfo))))
+  (var [rows : (Ptr ResultSet)] (cast (Ptr ResultSet) (bv-arena-calloc a (cast u64 nf) (sizeof ResultSet))))
+  (var [cat : JoinCatalog] (init 0))
+  (set! cat.env E)
+  (set! cat.from c.from)
+  (set! cat.tables tables)
+  (set! cat.sources sources)
+  (set! cat.n nf)
+  (var [ctx : JoinStream]
+    (init (with cat (addr cat)) (with core c) (with rows rows)
+          (with order order-by) (with n-order n-order-by) (with limits limits)))
+  (var [terms-vec : SqlExprVec] (init 0))
+  (var [rc : i32] (volcano-bind-join (addr ctx) (addr shape) inputs (addr terms-vec) out))
+  (for ((var [i : i32] 0) (< i nf) (inc! i))
+    (rs-free (addr (at rows i))))
+  (mvcc_expr_vec_drop (addr terms-vec))
+  (return rc))
+
+;; The SELECT planner borrows syntax through this adapter while binding
+;; an aggregate child or the first branch of a UNION ALL.
+(export-c (mvcc_select_term [ctx : (Ptr SelectBuild)] [ordering : bool] [slot : i32]
+                            [out : (Ptr SqlSelectTerm)]) -> Unit
+  (var [e : (Ptr Expr)]
+    (if ordering (field (at ctx.order slot) expr) (at ctx.core.group-by slot)))
+  (set! out.missing (= e null))
+  (set! out.nested (volcano-expr-has-agg-or-window e))
+  (set! out.position (if (and e (= e.kind EXPR_LIT) (= e.lit.type SQLITE_INTEGER)) e.lit.i 0)))
+
+(export-c (mvcc_group_loose [ctx : (Ptr SelectBuild)]) -> bool
+  (var [lsp : LooseSkipPlan])
+  (return (!= (plan-loose-index-skip-scan ctx.env ctx.core ctx.order ctx.n-order (addr lsp)) 0)))
+
+(export-c (mvcc_group_scope [ctx : (Ptr SelectBuild)]) -> i32
+  (var [E : (Ptr ExecEnv)] ctx.env)
+  (var [c : (Ptr SelectCore)] ctx.core)
+  (var [fi : (Ptr FromItem)] (addr (at c.from 0)))
+  (var [tm : (Ptr TableMeta)] (volcano-base-table E.cat E.ctes fi #t E.single-db-bound))
+  (unless tm (return 0))
+  (set! ctx.tm tm)
+  (when (and c.where-expr E.allow-hoist)
+    (var [cols : (Ptr ColDesc)] (volcano-cols-from-table tm fi.alias))
+    (var [sc : EvalScope] (init cols tm.ncols null 0 (not tm.without-rowid) null 0))
+    (pre-hoist-where-expr E c.where-expr (addr sc))
+    (when (!= E.err SQLITE_OK) (return -1)))
+  (return 1))
+
+(export-c (mvcc_group_mask [ctx : (Ptr SelectBuild)] [group : bool] [i : i32]) -> u64
+  (var [c : (Ptr SelectCore)] ctx.core)
+  (when (and (not group) (field (at c.items i) is-star)) (return UINT64_MAX))
+  (var [e : (Ptr Expr)]
+    (if group (if (< i 0) c.having-expr (at c.group-by i)) (field (at c.items i) expr)))
+  (var [mask : u64] 0)
+  (var [all : bool] #f)
+  (collect-single-table-col-mask-ex ctx.env e ctx.tm (field (at c.from 0) alias) (addr mask) (addr all))
+  (return (if all UINT64_MAX mask)))
+
+(export-c (mvcc_group_scan [ctx : (Ptr SelectBuild)] [mask : u64]) -> i32
+  (var [fi : (Ptr FromItem)] (addr (at ctx.core.from 0)))
+  (var [terms : SqlExprVec] (init 0))
+  (collect-conjuncts ctx.core.where-expr (addr terms))
+  (var [rc : i32]
+    (volcano-build-base-scan-node ctx.env ctx.tm fi.alias terms.items (cast i32 terms.len)
+                                   mask fi.not-indexed fi.indexed-by
+                                   0 null (addr ctx.child)))
+  (mvcc_expr_vec_drop (addr terms))
+  (return (if (and (= rc SQLITE_OK) ctx.child) 1 -1)))
+
+(export-c (mvcc_group_join [ctx : (Ptr SelectBuild)] [outer : bool]) -> i32
+  (var [c : (Ptr SelectCore)] ctx.core)
+  (var [star : SelectItem] (init (with is-star #t)))
+  (var [sub : SelectCore]
+    (init (with items (addr star)) (with n-items 1) (with from c.from)
+          (with n-from c.n-from) (with where-expr c.where-expr)))
+  (var [limits : SqlPlanLimits] (init UINT64_MAX 0 #f #f))
+  (var [rc : i32] (volcano-build-join ctx.env (addr sub) null 0 outer (addr limits) (addr ctx.child)))
+  (when (<= rc 0) (return rc))
+  ;; An identity projection would obscure the table qualifiers needed
+  ;; for binding aggregate arguments against the original inputs.
+  (when (= ctx.child.kind BV_NODE_OUTPUT)
+    (var [out : (Ptr OutputNode)] (cast (Ptr OutputNode) ctx.child))
+    (when (and (= out.n-projs out.child.ncols) out.direct-col)
+      (for ((var [i : i32] 0) (< i out.n-projs) (inc! i))
+        (when (!= (at out.direct-col i) i) (return 1)))
+      (set! ctx.child out.child)))
+  (return 1))
+
+(export-c (mvcc_group_project [ctx : (Ptr SelectBuild)]) -> i32
+  (var [child : (Ptr VolcanoNode)] ctx.child)
+  (var [sc : EvalScope] (init child.cols child.ncols null 0 child.preserves-rowid null 0))
+  (set! ctx.scope sc)
+  (var [rc : i32]
+    (volcano-expand-projs-ex ctx.env ctx.core sc.cols sc.ncols sc.has-rowid
+                             (addr ctx.projs) (addr ctx.width) null))
+  (when (<= rc 0) (return rc))
+  (unless (volcano-order-by-uses-only-projected ctx.order ctx.n-order ctx.projs ctx.width) (return 0))
+  (return ctx.width))
+
+(export-c (mvcc_group_collect [ctx : (Ptr SelectBuild)] [i : i32]) -> i32
+  (var [e : (Ptr Expr)] (if (< i 0) ctx.core.having-expr (field (at ctx.projs i) expr)))
+  (return (if (collect-agg-nodes-fixed e ctx.nodes 64 (addr ctx.count)) ctx.count -1)))
+
+(export-c (mvcc_group_call [ctx : (Ptr SelectBuild)] [i : i32] [out : (Ptr SqlGroupCall)]) -> Unit
+  (var [e : (Ptr Expr)] (at ctx.nodes i))
+  (unless e (return))
+  (var [arg : (Ptr Expr)] (if (= e.list-len 1) (at e.list 0) null))
+  (set! out.id (expr-agg-id-db ctx.env.db e))
+  (set! out.args e.list-len)
+  (set! out.distinct e.distinct)
+  (set! out.present (!= arg null))
+  (set! out.nested (volcano-expr-has-agg-or-window arg))
+  (set! out.coll (if arg (expr-collation arg (addr ctx.scope)) COLL_BINARY)))
+
+(export-c (mvcc_group_bind [ctx : (Ptr SelectBuild)] [g : i32] [slot : i32]) -> i32
+  (var [e : (Ptr Expr)]
+    (if (>= slot 0) (field (at ctx.projs slot) expr) (at ctx.core.group-by g)))
+  (when (or (not e) (volcano-expr-has-agg-or-window e)) (return -1))
+  (set! (at ctx.groups g) e)
+  (return (if (>= slot 0) (field (at ctx.projs slot) collation) (expr-collation e (addr ctx.scope)))))
+
+(export-c (mvcc_group_match [ctx : (Ptr SelectBuild)] [order : i32] [slot : i32] [g : i32]) -> bool
+  (var [e : (Ptr Expr)]
+    (if (>= slot 0) (field (at ctx.projs slot) expr) (field (at ctx.order order) expr)))
+  (return (volcano-expr-struct-eq e (at ctx.groups g))))
+
+(define-fn (volcano-build-agg-select-core [E : (Ptr ExecEnv)] [c : (Ptr SelectCore)]
+                            [order-by : (Ptr OrderItem)] [n-order-by : i32]
+                            [route : (Ptr SqlPlanRoute)] [limits : (Ptr SqlPlanLimits)]
+                            [out-node : (Ptr (Ptr VolcanoNode))]) -> i32
+  (var [ctx : SelectBuild]
+    (init (with env E) (with core c) (with order order-by) (with n-order n-order-by)))
+  (var [layout : SqlGroupLayout])
+  (var [rc : i32]
+    (mvcc_plan_groups (addr ctx) route limits (= c.n-from 1) c.n-items c.n-group-by n-order-by
+                      c.distinct (volcano-expr-has-agg-or-window c.where-expr) (addr layout)))
+  (when (<= rc 0) (return rc))
+  (var [cur : (Ptr VolcanoNode)]
+    (volcano-agg-new ctx.child ctx.groups layout.groups c.n-group-by ctx.nodes layout.kinds
+                     layout.colls layout.count c.having-expr ctx.projs ctx.width))
+  (set! (deref out-node)
+    (volcano-output-new cur null 0 null c.distinct order-by n-order-by limits.limit limits.offset))
+  (return 1))
+
+;; A branch reaches this dispatcher only after the common admission pass.
+(define-fn (volcano-build-select-core [E : (Ptr ExecEnv)] [c : (Ptr SelectCore)]
+                            [order-by : (Ptr OrderItem)] [n-order-by : i32]
+                            [limit-expr : (Ptr Expr)] [offset-expr : (Ptr Expr)]
+                            [route : (Ptr SqlPlanRoute)] [limits : (Ptr SqlPlanLimits)]
+                            [out : (Ptr (Ptr VolcanoNode))]) -> i32
+  (set! (deref out) null)
+  (when (select-core-needs-join-rowids c order-by n-order-by) (return 0))
+  (when route.aggregate
+    (return (volcano-build-agg-select-core E c order-by n-order-by route limits out)))
+  (when (= c.n-from 1)
+    (return (volcano-build-single-table E c order-by n-order-by limit-expr offset-expr limits out)))
+  (return (volcano-build-join E c order-by n-order-by route.outer limits out)))
+
+(export-c (mvcc_union_start [ctx : (Ptr SelectBuild)]) -> i32
+  (set! ctx.child (volcano-open-union-branch ctx.env ctx.core))
+  (return (if ctx.child ctx.child.ncols -1)))
+
+(export-c (mvcc_union_next [ctx : (Ptr SelectBuild)] [out : (Ptr SqlUnionBranch)]) -> bool
+  (var [c : (Ptr SelectCore)] (next-core ctx.core))
+  (unless c (return #f))
+  (set! ctx.core c)
+  (set! out.values c.is-values)
+  (set! out.width (if (and c.is-values (> c.n-val-rows 0) c.val-rows) (cast i32 (field (at c.val-rows 0) len)) 0))
+  (set! out.items c.n-items)
+  (set! out.sources c.n-from)
+  (return #t))
+
+(export-c (mvcc_union_star [ctx : (Ptr SelectBuild)] [item : i32]) -> bool
+  (return (field (at ctx.core.items item) is-star)))
+
+(export-c (mvcc_union_source [ctx : (Ptr SelectBuild)] [item : i32] [src : i32]
+                             [out : (Ptr SqlUnionInput)]) -> Unit
+  (var [fi : (Ptr FromItem)] (addr (at ctx.core.from src)))
+  (var [name : (Ptr u8)] (field (at ctx.core.items item) star-tbl))
+  (set! out.base (and (not fi.subq) (!= fi.table-name null) (not fi.is-tvf) (= fi.as-of-kind 0)))
+  (set! out.merged (or fi.natural (> fi.n-using 0)))
+  (unless out.base (return))
+  (set! out.matches (or (not name) (ci-eq name (if fi.alias fi.alias fi.table-name))))
+  (when out.matches
+    (set! out.schema (volcano-schema-table fi.table-name))
+    (set! out.cte (!= (cte-lookup ctx.env.ctes fi.table-name) null))))
+
+(export-c (mvcc_union_width [ctx : (Ptr SelectBuild)] [src : i32]) -> i32
+  (var [E : (Ptr ExecEnv)] ctx.env)
+  (var [fi : (Ptr FromItem)] (addr (at ctx.core.from src)))
+  (var [tm : (Ptr TableMeta)] null)
+  (if (or fi.schema-name (and E.db (or E.db.temp-db (> E.db.n-attached 0))))
+      (when (<= (db-resolve-table E.db fi.schema-name fi.table-name null null null (addr tm)) 0)
+        (return -1))
+      (set! tm (catalog-find-table E.cat fi.table-name)))
+  (return (if tm tm.ncols -1)))
+
+(define-fn (volcano-build-union-all [E : (Ptr ExecEnv)] [s : (Ptr SelectStmt)]
+                                   [limits : (Ptr SqlPlanLimits)] [out : (Ptr (Ptr VolcanoNode))]) -> i32
+  (set! (deref out) null)
+  (var [ctx : SelectBuild]
+    (init (with env E) (with core s.core) (with order s.order-by) (with n-order s.n-order-by)))
+  (var [rc : i32] (mvcc_plan_compound (addr ctx) limits s.n-order-by))
+  (when (= rc -2)
+    (mvcc_exec_error E SQLITE_ERROR
+      "SELECTs to the left and right of UNION ALL do not have the same number of result columns")
+    (return -1))
+  (when (<= rc 0) (return rc))
+  (var [un : (Ptr VolcanoNode)] (volcano-union-all-new ctx.child (next-core s.core)))
+  (set! (deref out)
+    (volcano-output-new un null 0 null #f s.order-by s.n-order-by limits.limit limits.offset))
+  (return 1))

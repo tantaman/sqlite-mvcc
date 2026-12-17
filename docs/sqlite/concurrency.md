@@ -1,0 +1,82 @@
+# Concurrency & Transactions
+
+Unlike stock SQLite's single-writer lock, MVCC SQLite executes readers and writers concurrently against immutable copy-on-write snapshots and validates serializability at commit time.
+
+## Snapshot reads and commit-time SSI validation
+
+`BEGIN`, `BEGIN DEFERRED`, `BEGIN IMMEDIATE`, `BEGIN EXCLUSIVE`, and `BEGIN CONCURRENT` all acquire a copy-on-write snapshot immediately without taking an exclusive write lock.
+
+Each read-write transaction records the keys, index lookups, and key ranges it reads and writes. At `COMMIT`, the coordinator validates the transaction against every commit published since its snapshot to detect:
+
+- **Write-write conflicts** on overlapping rows
+- **Stale reads & write skew** (Serializable Snapshot Isolation / SSI)
+- **Phantom reads** across scanned ranges
+- **Schema conflicts** (creating/dropping an index or altering a table invalidates pending writes to that table; each transaction retains its snapshot's catalog until commit or rollback)
+
+Disjoint updates against the same original snapshot commit without blocking each other. If validation fails, `COMMIT` returns **`SQLITE_BUSY_SNAPSHOT`** (extended code `517`, or `DB_CONFLICT` = `103` in the `db_*` API) and none of the transaction's writes become visible.
+
+## Handling a conflict
+
+From [`sqlite/examples/concurrent_writers.c`](../../sqlite/examples/concurrent_writers.c):
+
+```c
+sqlite3_exec(a, "BEGIN", ...);
+sqlite3_exec(b, "BEGIN", ...);                    /* both get a snapshot; nobody blocks */
+sqlite3_exec(a, "UPDATE acct SET bal = bal + 10 WHERE id = 1", ...);
+sqlite3_exec(b, "UPDATE acct SET bal = bal + 20 WHERE id = 1", ...);
+
+sqlite3_exec(a, "COMMIT", ...);                   /* SQLITE_OK (0) */
+int rc = sqlite3_exec(b, "COMMIT", ...);          /* SQLITE_BUSY_SNAPSHOT (517) */
+sqlite3_exec(b, "ROLLBACK", ...);                 /* then retry B on a fresh snapshot */
+```
+
+Rules for callers:
+
+1. **In `sqlite3_*`, roll back and retry the whole transaction.** A failed `COMMIT` leaves the transaction open; call `ROLLBACK`, then restart from `BEGIN` on a fresh snapshot. Do not retry only `COMMIT`.
+2. **In `db_*`, `DB_CONFLICT` already rolls back.** After `db_commit()` returns `DB_CONFLICT`, the aborted transaction is cleaned up automatically (`db_rollback()` is a safe no-op returning `DB_OK`); loop and call `db_begin()` again.
+3. **Autocommit statements retry via busy handlers.** A bare `UPDATE`/`INSERT`/`DELETE` outside `BEGIN` invokes your registered `sqlite3_busy_handler` (or `sqlite3_busy_timeout`) on conflict and re-executes on a fresh snapshot while the handler returns non-zero. Without a busy handler, it returns `SQLITE_BUSY_SNAPSHOT` immediately.
+4. **Check extended result codes.** `SQLITE_BUSY_SNAPSHOT` (`517`) is returned directly from `sqlite3_exec` and `sqlite3_step` even without calling `sqlite3_extended_result_codes(db, 1)`. If existing code checks `rc == SQLITE_BUSY`, check `(rc & 0xff) == SQLITE_BUSY` as well.
+
+## Read-only transactions
+
+`BEGIN READONLY` (or `db_begin(conn, DB_READ_ONLY)`) pins an immutable snapshot and skips read-set tracking and commit validation completely. Writes inside it fail with `SQLITE_READONLY` (`DB_READONLY`).
+
+Autocommit `SELECT` statements also execute wait-free against an epoch-pinned `(Shared DbRoot)` with zero global locks.
+
+## Group commit and inline logical deltas
+
+Write commits coalesce through a lock-free MPSC queue. A group-commit leader validates queued transactions sequentially against the advancing root and publishes a single copy-on-write root:
+
+- **`PRAGMA synchronous=FULL` / `EXTRA`:** Every group commit syncs to disk (`fsync` / `F_FULLFSYNC`) before returning success to any waiting writer in the batch.
+- **`PRAGMA synchronous=NORMAL` (default):** Returns once published to the checksummed metadata without per-commit `fsync`. The pager syncs periodically (every 256 written pages) and on close, keeping the last durable recovery point intact across power loss.
+
+For small `NORMAL` commits, the checksummed metadata slot can store up to **1,960 bytes** of versioned row and index deltas inline. The in-memory root reflects those writes immediately, while other processes and newly opened connections replay the inline delta against the referenced tree root on load. This defers serializing modified B+Tree paths and recycling old pages until the delta buffer fills, DDL or `TRUNCATE` runs, or a transaction writes 16 or more table/index entries. The metadata also preserves the delta needed by the durable recovery point.
+
+## Multi-process access
+
+Separate OS processes can open the same local database file concurrently. Readers, writers, SSI conflict checks, and page-recycling horizons coordinate through the 24 KiB `MVCCSHM3` `-shm` sidecar file.
+
+See [`tests/test_multiprocess.c`](../../tests/test_multiprocess.c) (4 readers + 2 writers across processes, cross-process write skew aborted with `SQLITE_BUSY_SNAPSHOT`, and clean recovery after `SIGKILL` of an active reader).
+
+## Cooperative stepping and async fibers
+
+When using the `db_*` API, each OS thread owns a `db_worker*` that can multiplex many `db_conn*` handles without blocking the thread:
+
+- **Cooperative CPU yielding (`DB_YIELD`):** `db_worker_create(yield_quantum)` causes `db_step(stmt)` to yield after `yield_quantum` rows/VM steps (default 16), enqueueing the statement on the worker and returning `DB_YIELD` (`102`). Drive queued statements with `db_worker_tick(w)` or `db_worker_run(w, max_ticks)`.
+- **Async object-storage fibers (`DB_WAIT_IO`):** `db_worker_create_async(yield_quantum, fiber_stack_bytes)` (`0` = default 256 KiB stack per concurrent fiber) parks a statement's fiber on a cold S3/object-storage page miss and returns `DB_WAIT_IO` (`104`) so other queries proceed on the same thread. Wait for completions with `db_worker_poll(w, timeout_ms)`, integrate with an external `kqueue`/`epoll` loop via `db_worker_set_wake_cb(w, cb, user_data)`, and pop woken statements via `db_worker_next_ready(w)`.
+
+Queue depths are available via `db_worker_wait_count`, `db_worker_ready_count`, `db_worker_io_wait_count`, and `db_worker_yield_count`. Use `db_step_blocking(stmt)` to drive yields and I/O waits transparently when multiplexing is not needed.
+
+## Snapshot lag and introspection
+
+Long-running transactions pin old copy-on-write snapshots and delay page reclamation. Guard against runaway readers with:
+
+```c
+db_engine_set_max_snapshot_lag(engine, 1000);   /* abort txns > 1000 commits behind */
+```
+
+Inspect runtime counters via:
+
+- `sqlite3_mvcc_stats(db, &commits, &conflicts, &commit_seq)` or `PRAGMA mvcc_stats`
+- `db_engine_stats(engine, &stats)` (adds `group_commits`, `active_snapshots`, `fsyncs`, `checkpoints`, `wal_bytes`, `epoch_retired`, `epoch_reclaimed`, `max_snapshot_lag`)
+- `PRAGMA page_cache_stats` (hits, misses, evictions, resident pages, capacity, pages written/recycled, fsyncs)

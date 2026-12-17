@@ -1,0 +1,131 @@
+#!/usr/bin/env node
+// Minimal zero-dependency static server for the wasm32 MVCC SQLite browser demo.
+// Serves `sqlite_mvcc.wasm` with Brotli / gzip content negotiation.
+// Usage: node web/serve.mjs [port]   (or `make web`)
+
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import zlib from "node:zlib";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, "..");
+const wasmFile = path.join(repoRoot, "build", "wasm", "sqlite_mvcc.wasm");
+const host = process.env.HOST || "127.0.0.1";
+const port = Number(process.argv[2] || process.env.PORT || 8080);
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".wasm": "application/wasm",
+  ".json": "application/json; charset=utf-8",
+  ".txt": "text/plain; charset=utf-8",
+  ".md": "text/markdown; charset=utf-8",
+  ".png": "image/png",
+};
+
+const ROUTES = {
+  "/": path.join(__dirname, "index.html"),
+  "/index.html": path.join(__dirname, "index.html"),
+  "/playground": path.join(__dirname, "playground.html"),
+  "/playground.html": path.join(__dirname, "playground.html"),
+  "/agents": path.join(__dirname, "agents.html"),
+  "/agents.html": path.join(__dirname, "agents.html"),
+  "/agents.js": path.join(__dirname, "agents.js"),
+  "/agents-worker.js": path.join(__dirname, "agents-worker.js"),
+  "/codedb": path.join(__dirname, "codedb.html"),
+  "/codedb.html": path.join(__dirname, "codedb.html"),
+  "/codedb.js": path.join(__dirname, "codedb.js"),
+  "/codedb-seed.json": path.join(__dirname, "codedb-seed.json"),
+  "/styles.css": path.join(__dirname, "styles.css"),
+  "/site.js": path.join(__dirname, "site.js"),
+  "/worker.js": path.join(__dirname, "worker.js"),
+  "/og.png": path.join(__dirname, "og.png"),
+  "/og-cli.png": path.join(__dirname, "og-cli.png"),
+  "/og-agents.png": path.join(__dirname, "og-agents.png"),
+  "/sqlite_mvcc.wasm": wasmFile,
+};
+
+if (!fs.existsSync(wasmFile)) {
+  console.error(`Missing ${wasmFile}. Run \`make wasm\` first.`);
+  process.exit(1);
+}
+
+// Cache pre-compressed wasm payloads (re-computed if a file's mtime/size changes).
+const wasmCaches = new Map();
+function getWasmCache(file) {
+  const st = fs.statSync(file);
+  const prev = wasmCaches.get(file);
+  if (prev && prev.mtimeMs === st.mtimeMs && prev.raw.length === st.size) {
+    return prev;
+  }
+  const raw = fs.readFileSync(file);
+  const br = zlib.brotliCompressSync(raw, {
+    params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 },
+  });
+  const gz = zlib.gzipSync(raw, { level: 9 });
+  const entry = { mtimeMs: st.mtimeMs, raw, br, gz };
+  wasmCaches.set(file, entry);
+  return entry;
+}
+
+const initial = getWasmCache(wasmFile);
+
+const server = http.createServer((req, res) => {
+  const urlPath = (req.url || "/").split("?")[0];
+  const filePath = ROUTES[urlPath];
+  if (!filePath || !fs.existsSync(filePath)) {
+    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("Not found\n");
+    return;
+  }
+
+  if (filePath === wasmFile) {
+    const cache = getWasmCache(filePath);
+    const ae = String(req.headers["accept-encoding"] || "");
+    const headers = {
+      "Content-Type": "application/wasm",
+      "Cache-Control": "no-store",
+      "Vary": "Accept-Encoding",
+    };
+    if (/\bbr\b/i.test(ae)) {
+      headers["Content-Encoding"] = "br";
+      headers["Content-Length"] = String(cache.br.length);
+      res.writeHead(200, headers);
+      res.end(cache.br);
+    } else if (/\bgzip\b/i.test(ae)) {
+      headers["Content-Encoding"] = "gzip";
+      headers["Content-Length"] = String(cache.gz.length);
+      res.writeHead(200, headers);
+      res.end(cache.gz);
+    } else {
+      headers["Content-Length"] = String(cache.raw.length);
+      res.writeHead(200, headers);
+      res.end(cache.raw);
+    }
+    return;
+  }
+
+  const ext = path.extname(filePath);
+  res.writeHead(200, {
+    "Content-Type": MIME[ext] || "application/octet-stream",
+    "Cache-Control": "no-store",
+  });
+  fs.createReadStream(filePath).pipe(res);
+});
+
+server.listen(port, host, () => {
+  console.log(`Kvist product site:       http://${host}:${port}/`);
+  console.log(`Full-screen WASM CLI:     http://${host}:${port}/playground.html`);
+  console.log(`Branching CLI Graph:      http://${host}:${port}/agents.html`);
+  console.log(`CodeDB Proof Studio:      http://${host}:${port}/codedb.html`);
+  console.log(
+    `Serving ${path.relative(repoRoot, wasmFile)}: ` +
+    `${(initial.raw.length / 1024).toFixed(1)} KiB raw | ` +
+    `${(initial.gz.length / 1024).toFixed(1)} KiB gzip | ` +
+    `${(initial.br.length / 1024).toFixed(1)} KiB brotli`
+  );
+});

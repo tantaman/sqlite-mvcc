@@ -1,0 +1,27 @@
+{
+  "id": "counter",
+  "title": "A concurrent key counter",
+  "difficulty": "hard",
+  "tags": ["concurrency", "atomics", "hashing", "throughput", "handles"],
+  "sanitizers": ["address", "thread"],
+  "handles": [
+    {"name": "Counter", "doc": "An opaque counter object. Its definition is up to the implementation."}
+  ],
+  "api": [
+    {"name": "counter_new", "ret": "new:Counter",
+     "params": [{"name": "max_keys", "type": "u64"}],
+     "doc": "Creates an empty counter that holds at most max_keys distinct keys.\n1 <= max_keys <= 4194304 (2^22)."},
+    {"name": "counter_add", "ret": "u64",
+     "params": [{"name": "c", "type": "ref:Counter"}, {"name": "keys", "type": "in:u64", "len": "n"}, {"name": "n", "type": "u64"}],
+     "doc": "Adds 1 to the count of each of keys[0..n), in order. Any u64 is a valid key.\nA key not yet in the counter is inserted only if fewer than max_keys distinct keys\nare present; otherwise that occurrence is dropped. Returns the number of occurrences\ndropped. THREAD SAFETY: may be called from many threads at once on the same counter,\nalso while other threads call counter_get and counter_distinct on it."},
+    {"name": "counter_get", "ret": "u64",
+     "params": [{"name": "c", "type": "ref:Counter"}, {"name": "key", "type": "u64"}],
+     "doc": "Returns how many times key has been counted (0 if it is not present).\nThread-safe like counter_add."},
+    {"name": "counter_distinct", "ret": "u64",
+     "params": [{"name": "c", "type": "ref:Counter"}],
+     "doc": "Returns the number of distinct keys present. Thread-safe like counter_add."},
+    {"name": "counter_free", "ret": "void",
+     "params": [{"name": "c", "type": "own:Counter"}],
+     "doc": "Frees the counter and everything it owns. Never called while another call on the\nsame counter is running."}
+  ]
+}

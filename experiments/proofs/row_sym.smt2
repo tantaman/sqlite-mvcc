@@ -1,0 +1,11 @@
+(set-logic QF_BV)
+(declare-const n (_ BitVec 64)) (declare-const i (_ BitVec 64))
+(declare-const s (_ BitVec 64))
+(define-fun noovf ((a (_ BitVec 64)) (b (_ BitVec 64))) Bool
+  (= ((_ extract 127 64) (bvmul ((_ zero_extend 64) a) ((_ zero_extend 64) b))) #x0000000000000000))
+(assert (noovf n s))
+(assert (bvult i n))
+(assert (not (and (noovf i s)
+                  (bvuge (bvadd (bvmul i s) s) (bvmul i s))
+                  (bvule (bvadd (bvmul i s) s) (bvmul n s)))))
+(check-sat)

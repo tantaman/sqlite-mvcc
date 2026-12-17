@@ -1,0 +1,16 @@
+{
+  "id": "distinct",
+  "title": "Counting distinct 64-bit values",
+  "difficulty": "medium",
+  "tags": ["hashing", "allocation", "throughput", "memory"],
+  "api": [
+    {"name": "count_distinct", "ret": "u64",
+     "params": [{"name": "vals", "type": "in:u64", "len": "n"}, {"name": "n", "type": "u64"}],
+     "doc": "Returns the number of distinct values in vals[0..n)."}
+  ],
+  "followup_api": [
+    {"name": "mode_u64", "ret": "u64",
+     "params": [{"name": "vals", "type": "in:u64", "len": "n"}, {"name": "n", "type": "u64"}],
+     "doc": "Returns the value that occurs most often in vals[0..n). If several values tie, returns\nthe smallest of them. Returns 0 if n is 0."}
+  ]
+}

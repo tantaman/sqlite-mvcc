@@ -1,0 +1,159 @@
+;; The checked statement owner retains every child and cached value.
+(define-fn (expr-free [e : (Ptr Expr)]) -> Unit
+  (mvcc_clear_expression (addr e)))
+
+(define-fn (select-stmt-free [s : (Ptr SelectStmt)]) -> Unit
+  (mvcc_clear_select (addr s)))
+
+(define-fn (stmt-free [s : (Ptr Stmt)]) -> Unit
+  (mvcc_clear_statement (addr s)))
+
+;; Compound arms form one contiguous slice. The last operation is COMP_NONE.
+(define-fn (next-core [c : (Ptr SelectCore)]) -> (Ptr SelectCore)
+  (return (if (or (not c) (= c.next-op COMP_NONE)) null (+ c 1))))
+
+;; Minimal token cursor over the 0-unsafe Bedrock SQL lexer (`sql-lexer-safe.rkt`),
+;; used by extended ALTER TABLE SQL rewriters in `schema.brk`.
+(define-fn (token-free [t : (Ptr Token)]) -> Unit
+  (when t
+    (bbuf-free (addr t.text-buf))
+    (set! t.text null)
+    (set! t.start null)
+    (set! t.len 0)
+    (set! t.kind TOK_EOF)))
+
+(define-fn (parser-lex-next [lex : (Ptr Lexer)] [tok : (Ptr Token)]) -> Unit
+  (var [soff : u64] 0)
+  (var [tlen : u64] 0)
+  (var [kind : i32] TOK_EOF)
+  (mvcc_lex_next_safe lex.src lex.len (addr lex.pos) (addr kind) (addr soff) (addr tlen) (addr tok.text-buf))
+  (set! tok.kind kind)
+  (set! tok.start (if lex.src (+ lex.src soff) null))
+  (set! tok.len tlen)
+  (set! tok.text (if tok.text-buf.ptr tok.text-buf.ptr "")))
+
+(define-fn (parser-init [P : (Ptr Parser)] [sql : (Ptr u8)] [len : u64]) -> Unit
+  (memset P 0 (size-of (deref P)))
+  (set! P.lex.src sql)
+  (set! P.lex.len len)
+  (set! P.lex.pos 0)
+  (parser-lex-next (addr P.lex) (addr P.cur)))
+
+(define-fn (parser-destroy [P : (Ptr Parser)]) -> Unit
+  (token-free (addr P.cur))
+  (when P.has-peek (token-free (addr P.peek))))
+
+(define-fn (p-advance [P : (Ptr Parser)]) -> Unit
+  (token-free (addr P.cur))
+  (if P.has-peek
+    (block
+      (set! P.cur P.peek)
+      (set! P.has-peek #f)
+      (memset (addr P.peek) 0 (size-of P.peek)))
+    (parser-lex-next (addr P.lex) (addr P.cur))))
+
+(define-fn (p-peek [P : (Ptr Parser)]) -> (Ptr Token)
+  (when (not P.has-peek)
+    (parser-lex-next (addr P.lex) (addr P.peek))
+    (set! P.has-peek #t))
+  (return (addr P.peek)))
+
+(define-fn (p-match [P : (Ptr Parser)] [k : i32]) -> i32
+  (when (= P.cur.kind k)
+    (p-advance P)
+    (return 1))
+  (return 0))
+
+(define-fn (skip-balanced-parens [P : (Ptr Parser)]) -> Unit
+  (when (!= P.cur.kind TOK_LPAREN) (return))
+  (var [depth : i32] 0)
+  (while (!= P.cur.kind TOK_EOF)
+    (if (= P.cur.kind TOK_LPAREN)
+      (inc! depth)
+      (when (= P.cur.kind TOK_RPAREN)
+        (dec! depth)
+        (p-advance P)
+        (when (<= depth 0) (return))
+        (continue)))
+    (p-advance P)))
+
+(define-fn (tok-is-ident-like [k : i32]) -> i32
+  (when (= k TOK_IDENT) (return 1))
+  (switch k
+    (arm (TOK_KEY TOK_REPLACE TOK_IGNORE TOK_ABORT TOK_PLAN TOK_QUERY TOK_PRAGMA TOK_OFFSET
+           TOK_FIRST TOK_LAST TOK_NULLS TOK_COLUMN TOK_DEFERRED TOK_IMMEDIATE TOK_EXCLUSIVE
+           TOK_CONCURRENT TOK_READONLY TOK_SAVEPOINT TOK_RELEASE TOK_EXPLAIN TOK_LIKE TOK_GLOB
+           TOK_END TOK_INDEXED TOK_CONFLICT TOK_DO TOK_NOTHING TOK_RETURNING TOK_OVER
+           TOK_PARTITION TOK_ROWS TOK_RANGE TOK_GROUPS TOK_UNBOUNDED TOK_PRECEDING
+           TOK_FOLLOWING TOK_CURRENT TOK_ROW TOK_TRIGGER TOK_BEFORE TOK_AFTER TOK_FOR
+           TOK_EACH TOK_OF TOK_RAISE TOK_FAIL TOK_TEMP TOK_ATTACH TOK_DETACH TOK_DATABASE
+           TOK_RENAME TOK_VIEW)
+      (return 1))
+    (arm (else)
+      (return 0))))
+
+(define-fn (db-get-ast-arena [db : (Ptr sqlite3)]) -> (Ptr SqlAstArena)
+  (when (not db.ast-arena)
+    (set! db.ast-arena (bedrock_sql_arena_new)))
+  (return db.ast-arena))
+
+;; Only the connection owns the reusable arena. Each result is independent
+;; of both the input bytes and the next call into the parser.
+(define-fn (parse-stmt-from-sql [db : (Ptr sqlite3)] [sql : (Ptr u8)] [len : u64] [start : u64]
+                                [public : bool] [err : (Ptr u8)] [cap : u64]
+                                [out : (Ptr SqlPrepared)]) -> (Ptr Stmt)
+  (var [arena : (Ptr SqlAstArena)] (if db (db-get-ast-arena db) (bedrock_sql_arena_new)))
+  (mvcc_prepare_statement arena sql len start public db err cap out)
+  (when (not db) (bedrock_sql_arena_free arena))
+  (return out.statement))
+
+(define-fn (parse-select-from-sql [db : (Ptr sqlite3)] [sql : (Ptr u8)] [len : u64]
+                                  [err : (Ptr u8)] [cap : u64]) -> (Ptr SelectStmt)
+  (unless db (return null))
+  (var [sel : (Ptr SelectStmt)] null)
+  (mvcc_prepare_select (db-get-ast-arena db) sql len err cap (addr sel))
+  (return sel))
+
+(define-fn (parse-table-schema-sql [table-id : i32] [sql : (Ptr u8)] [errbuf : (Ptr u8)]
+                                   [errcap : u64]) -> (Ptr TableMeta)
+  (var [owner : (Ptr SqlTable)] null)
+  (mvcc_prepare_table sql (if sql (strlen sql) 0) errbuf errcap (addr owner))
+  (when (not owner) (return null))
+  (var [ts : (Ptr AstTableSchema)] (addr owner.layout))
+  (var [tm : (Ptr TableMeta)] (cast (Ptr TableMeta) (xcalloc 1 (sizeof TableMeta))))
+  (atomic-init! (addr tm.refcount) 1)
+  (set! tm.table-id table-id)
+  (set! tm.owner owner)
+  (set! tm.name owner.name.ptr)
+  (set! tm.lower-name owner.lower-name.ptr)
+  (set! tm.sql owner.sql.ptr)
+  (set! tm.ncols ts.ncols)
+  (set! tm.cols owner.cols.ptr)
+  (set! tm.int-pk-col ts.int-pk-col)
+  (set! tm.clustered-idx-id -1)
+  (set! tm.without-rowid (!= ts.without-rowid 0))
+  (set! tm.is-strict (!= ts.is-strict 0))
+  (set! tm.has-rich-cols owner.has-rich-cols)
+  (set! tm.has-generated (!= ts.has-generated 0))
+  (set! tm.has-default-expr (!= ts.has-default-expr 0))
+  (set! tm.n-stored-or-plain ts.n-stored-or-plain)
+  (when tm.has-rich-cols
+    (for ((var [i : i32] 0) (< i tm.ncols) (inc! i))
+      (var [cm : (Ptr ColMeta)] (addr (at tm.cols i)))
+      (when (and cm.has-default (not cm.default-expr) (!= cm.rich-type RICH_NONE)
+                 (!= cm.default-val.type SQLITE_NULL))
+        (var [conv : Val] (val-null))
+        (var [derr : (Array u8 128)] (init 0))
+        (when (= (coerce-rich-col-val null cm (addr cm.default-val) (addr conv) derr (size-of derr)) SQLITE_OK)
+          (mvcc_table_set_col_default owner (cast u64 i) (addr conv)))
+        (val-free (addr conv)))))
+  (return tm))
+
+(define-fn (parse-definition [sql : (Ptr u8)] [errbuf : (Ptr u8)] [errcap : u64]
+                             [view : bool]) -> (Ptr SqlDefinition)
+  (var [d : (Ptr SqlDefinition)]
+    (mvcc_parse_definition sql (if sql (strlen sql) 0) view errbuf (if errbuf errcap 0)))
+  (when (= d.name.len 0)
+    (mvcc_definition_free d)
+    (return null))
+  (return d))

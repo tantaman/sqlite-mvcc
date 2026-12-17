@@ -1,0 +1,782 @@
+;; Record decoding, index construction and access path selection.
+
+;; BvCell offsets refer to the record/key borrowed by the caller. No Val
+;; is allocated until the checked decoder has accepted the whole prefix.
+(define-fn (decoded-val [cell : (Ptr BvCell)] [base : (Ptr u8)] [borrow : bool]) -> Val
+  (when (= cell.tag SQLITE_INTEGER)
+    (var [v : Val] (val-int cell.ival))
+    (set! v.subtype cell.subtype)
+    (return v))
+  (when (= cell.tag SQLITE_FLOAT) (return (val-real cell.fval)))
+  (unless (or (= cell.tag SQLITE_TEXT) (= cell.tag SQLITE_BLOB)) (return (val-null)))
+  (var [p : (Ptr u8)] (+ base cell.off))
+  (when borrow
+    (var [v : Val] (init (with type cell.tag) (with subtype cell.subtype) (with borrowed #t)
+                         (with i (if (and (= cell.tag SQLITE_TEXT) (= cell.subtype SUBTYPE_ENUM)) cell.ival 0))
+                         (with s p) (with len cell.len)))
+    (return v))
+  (var [v : Val] (if (= cell.tag SQLITE_TEXT) (val-text-len p cell.len) (val-blob p cell.len)))
+  (set! v.subtype cell.subtype)
+  (when (and (= cell.tag SQLITE_TEXT) (= cell.subtype SUBTYPE_ENUM))
+    (set! v.i cell.ival))
+  (return v))
+
+(define-fn (decode-table-record [tm : (Ptr TableMeta)] [rowid : i64] [rec : (Ptr u8)]
+                            [rlen : u64] [col-mask : u64] [borrow-slices : bool]
+                            [out : (Ptr Val)] [info : (Ptr RecordInfo)]) -> i32
+  (var [n : i32] tm.ncols)
+  (when (or (< n 0) (> n 64)) (return SQLITE_CORRUPT))
+  (var [cells : (Array BvCell 64)])
+  (var [unused : RecordInfo] (init (with edit-col -1)))
+  (var [end : i32]
+    (mvcc_decode_record (if rec rec (addr g_empty_byte)) (if rec rlen 0)
+      rowid tm.int-pk-col col-mask cells (cast u64 n) (if info info (addr unused))))
+  (when (< end 0) (return SQLITE_CORRUPT))
+  (for ((var [c : i32] 0) (< c n) (inc! c))
+    (if (or (< c end) (= c tm.int-pk-col))
+      (set! (at out c) (decoded-val (addr (at cells c)) rec borrow-slices))
+      ;; Only a requested, physically missing field can have an ALTER default.
+      (if (and (bitand col-mask (shl (u64 1) c)) (field (at tm.cols c) has-default))
+        (block
+          (var [dv : (Ptr Val)] (addr (field (at tm.cols c) default-val)))
+          (set! (at out c) (if borrow-slices (val-borrow-ref dv) (val-clone dv))))
+        (set! (at out c) (val-null)))))
+  (return SQLITE_OK))
+
+(define-fn (decode-table-row-fast [tm : (Ptr TableMeta)] [rowid : i64] [rec : (Ptr u8)]
+                            [rlen : u64] [col-mask : u64] [borrow-slices : bool]
+                            [out : (Ptr Val)]) -> i32
+  (return (decode-table-record tm rowid rec rlen col-mask borrow-slices out null)))
+
+(define-callback (index-pop-non-btree-on-row [vctx : (Ptr u8)] [key : i64]
+                                             [val-ptr : (Ptr u8)] [val-len : u64]) -> Unit
+  (var [ctx : (Ptr IndexPopCtx)] (cast (Ptr IndexPopCtx) vctx))
+  (when (!= ctx.err SQLITE_OK) (return))
+  (var [row : (Array Val 64)])
+  (var [rp : (Ptr u8)] (if (and (> val-len 0) val-ptr) val-ptr (addr g_empty_byte)))
+  (set! ctx.err (decode-table-row-fast ctx.tm key rp val-len ctx.col-mask #t row))
+  (when (!= ctx.err SQLITE_OK) (return))
+  (var [im : (Ptr IndexMeta)] ctx.im)
+  (when (= im.index-kind IDX_KIND_FTS)
+    (if ctx.build
+      (when (!= (fts-build-add-row ctx.build im row key) 0)
+        (set! ctx.err SQLITE_TOOBIG))
+      (when (!= (fts-insert-row-into-index ctx.tx im row key) 0)
+        (set! ctx.err SQLITE_ERROR)))
+    (return))
+  (when (= im.index-kind IDX_KIND_VEC_FLAT)
+    (var [vrc : i32] (vec-insert-row-into-index ctx.tx im row key))
+    (when (= vrc -2) (set! ctx.err SQLITE_CONSTRAINT))
+    (when (and (!= vrc 0) (!= vrc -2)) (set! ctx.err SQLITE_ERROR))
+    (return))
+  (when (= im.index-kind IDX_KIND_VEC_IVF)
+    (var [vrc : i32] (vec-ivf-builder-add-row ctx.ivf-builder im row key))
+    (when (= vrc -2) (set! ctx.err SQLITE_CONSTRAINT))
+    (when (and (!= vrc 0) (!= vrc -2)) (set! ctx.err SQLITE_ERROR))))
+
+(define-fn (stage-populated-non-btree-index [eng : (Ptr DbEngine)] [tx : (Ptr TxState)]
+                                            [tm : (Ptr TableMeta)] [im : (Ptr IndexMeta)]) -> i32
+  (var [name : (Ptr u8)] (if im.lower-name.ptr im.lower-name.ptr (addr g_empty_byte)))
+  (var [nlen : u64] (if (> im.lower-name.len 0) (- im.lower-name.len 1) 0))
+  (var [sql : (Ptr u8)] (if im.sql.ptr im.sql.ptr (addr g_empty_byte)))
+  (var [slen : u64] (if (> im.sql.len 0) (- im.sql.len 1) 0))
+  (var [tid : u32] (cast u32 tm.table-id))
+  (var [ctx : IndexPopCtx] (init 0))
+  (scan-cb-init (addr ctx.base) index-pop-non-btree-on-row)
+  (set! ctx.tx tx)
+  (set! ctx.tm tm)
+  (set! ctx.im im)
+  (for ((var [k : i32] 0) (< k im.ncols) (inc! k))
+    (when (and (>= (at im.col-idxs k) 0) (< (at im.col-idxs k) 64))
+      (bitor! ctx.col-mask (shl (u64 1) (at im.col-idxs k)))))
+  (var [truncated : bool] #f)
+  (var [ntrunc : u64] (mvcc_tx_trunc_count tx))
+  (for ((var [i : u64] 0) (< i ntrunc) (inc! i))
+    (when (= (mvcc_tx_get_trunc_tid tx i) tm.table-id)
+      (set! truncated #t)
+      (break)))
+  (if (or truncated (= im.index-kind IDX_KIND_VEC_FLAT) (= im.index-kind IDX_KIND_VEC_IVF))
+    (block
+      (set! im.engine-idx-id (mvcc_tx_stage_create_index eng tx tid name nlen sql slen))
+      (when (< im.engine-idx-id 0) (return SQLITE_ERROR))
+      (when (= im.index-kind IDX_KIND_VEC_IVF)
+        (set! ctx.ivf-builder
+          (mvcc_vec_ivf_builder_new im.vec-dims im.vec-lists im.vec-metric im.vec-quant))))
+    (block
+      (var [estimate : i64] (mvcc_tx_table_count_loose tx tid))
+      (set! ctx.build (mvcc_index_build_new (if (> estimate 0) (cast u64 estimate) 0)))))
+  (var [src : i32] (mvcc_tx_scan_range tx tid INT64_MIN INT64_MAX (cast (Ptr u8) (addr ctx))))
+  (when (and (= ctx.err SQLITE_OK) (!= src 0)) (set! ctx.err SQLITE_ERROR))
+  (when ctx.ivf-builder
+    (if (= ctx.err SQLITE_OK)
+      (when (!= (mvcc_vec_ivf_builder_finish_tx tx (cast u32 im.engine-idx-id) ctx.ivf-builder) 0)
+        (set! ctx.err SQLITE_ERROR))
+      (mvcc_vec_ivf_builder_free ctx.ivf-builder))
+    (set! ctx.ivf-builder null))
+  (when ctx.build
+    (when (= ctx.err SQLITE_OK)
+      (set! im.engine-idx-id (mvcc_tx_stage_built_index eng tx tid name nlen sql slen ctx.build))
+      (when (< im.engine-idx-id 0) (set! ctx.err SQLITE_ERROR)))
+    (mvcc_index_build_free ctx.build))
+  (when (and (= ctx.err SQLITE_OK) (= im.index-kind IDX_KIND_FTS) (>= im.engine-idx-id 0))
+    (var [fts-docs : u64] 0)
+    (var [fts-blks : u64] 0)
+    (var [fts-dirty : u64] 0)
+    (mvcc_fts_stats_tx tx (cast u32 im.engine-idx-id) (addr fts-docs) (addr fts-blks) (addr fts-dirty))
+    (when (>= fts-docs 128)
+      (when (< (mvcc_fts_optimize_tx tx (cast u32 im.engine-idx-id)) 0)
+        (set! ctx.err SQLITE_BUSY_SNAPSHOT))))
+  (return ctx.err))
+
+(define-fn (stage-populated-index [db : (Ptr sqlite3)] [eng : (Ptr DbEngine)] [tx : (Ptr TxState)]
+                                  [tm : (Ptr TableMeta)] [im : (Ptr IndexMeta)]) -> i32
+  (when (!= im.index-kind IDX_KIND_BTREE)
+    (return (stage-populated-non-btree-index eng tx tm im)))
+  (return (mvcc_schema_populate eng tx (cast u32 tm.table-id) tm.owner im (addr db.coll-names)
+            (cast (Ptr u8) (addr db.interrupted)))))
+
+;; Rebuild from one retained root under ddl-mu or during exclusive open.
+;; Only table defaults and generated expressions need the engine binder.
+(define-fn (rebuild-catalog-from-cow-engine-locked [sdb : (Ptr SharedDb)]) -> Unit
+  (when (or (not sdb) (not sdb.engine)) (return))
+  (var [se : u64] (mvcc_engine_schema_epoch sdb.engine))
+  (var [reader : (Ptr SqlReopen)] (mvcc_reopen sdb.engine))
+  (var [cat : (Ptr CatalogSnap)] (catalog-snap-new-empty))
+  (while #t
+    (var [esql : Bytes] (init 0))
+    (unless (mvcc_reopen_enum reader (addr esql)) (break))
+    (var [em : (Ptr EnumMeta)] (parse-enum-schema-sql esql.ptr null 0))
+    (bbuf-free (addr esql))
+    (when em (catalog-snap-add-enum cat em)))
+  (while #t
+    (var [sql : Bytes] (init 0))
+    (var [tid : i32] (mvcc_reopen_table reader cat.triggers cat.views (addr sql)))
+    (when (< tid 0) (break))
+    (var [tm : (Ptr TableMeta)] (parse-table-schema-sql tid sql.ptr null 0))
+    (bbuf-free (addr sql))
+    (unless tm (continue))
+    (catalog-snap-set-table cat tid tm)
+    (mvcc_reopen_autos reader sdb.engine (cast u32 tid) tm.owner cat.indexes)
+    (when (and tm.without-rowid (< tm.clustered-idx-id 0))
+      (set! tm.clustered-idx-id (mvcc_table_clustered_idx cat.indexes tm.owner))))
+  (when (> cat.n-enums 0)
+    (for ((var [t : i32] 0) (< t cat.cap-tables) (inc! t))
+      (when (at cat.tables t)
+        (table-meta-bind-enums (at cat.tables t) cat null 0))))
+  (while #t
+    (var [tid : i32] -1)
+    (var [im : (Ptr IndexMeta)] (mvcc_reopen_index reader (addr tid)))
+    (when (< im.engine-idx-id 0)
+      (mvcc_schema_index_free im)
+      (break))
+    (var [tm : (Ptr TableMeta)]
+      (if (and (>= tid 0) (< tid cat.cap-tables)) (at cat.tables tid) null))
+    (unless tm (set! tm (catalog-find-table cat im.tbl-name.ptr)))
+    (when (or (not tm) (!= (mvcc_schema_index_bind im tm.owner null 0) SQLITE_OK))
+      (mvcc_schema_index_free im)
+      (continue))
+    (mvcc_schema_index_put cat.indexes im))
+  (mvcc_reopen_free reader)
+  (var [old-cat : (Ptr CatalogSnap)] sdb.current-cat)
+  (set! sdb.current-cat cat)
+  ;; begin_catalog_tx checks the epoch and then the generation. Seeing the
+  ;; new epoch must rule out accepting the previous cached generation.
+  (atomic-fetch-add! (addr sdb.catalog-gen) 1 release)
+  (atomic-store! (addr sdb.last-schema-epoch) se release)
+  (catalog-snap-release old-cat))
+
+;; Wait-free cross-process sync (~2 ns atomic load when unchanged).
+(define-fn (shared-db-sync-cow-if-needed [sdb : (Ptr SharedDb)]) -> Unit
+  (when (or (not sdb) (not sdb.is-cow) (not sdb.engine)) (return))
+  (var [changed : i32] (mvcc_engine_sync_cow sdb.engine))
+  (var [cur-cseq : u64] (mvcc_engine_commit_seq sdb.engine))
+  (var [last-cseq : u64] (atomic-load (addr sdb.last-commit-seq) acquire))
+  (var [cur-se : u64] (mvcc_engine_schema_epoch sdb.engine))
+  (var [last-se : u64] (atomic-load (addr sdb.last-schema-epoch) acquire))
+  (when (or changed (!= cur-cseq last-cseq) (!= cur-se last-se))
+    (when (!= cur-cseq last-cseq)
+      (atomic-store! (addr sdb.last-commit-seq) cur-cseq release))
+    ;; Advance publish_seq by 2 (preserves parity!) to invalidate prepared plans & NDV caches
+    (atomic-fetch-add! (addr sdb.publish-seq) (u64 2) seq-cst)
+    (when (!= cur-se last-se)
+      (pthread_mutex_lock (addr sdb.ddl-mu))
+      (var [cur-se2 : u64] (mvcc_engine_schema_epoch sdb.engine))
+      (var [last-se2 : u64] (atomic-load (addr sdb.last-schema-epoch) acquire))
+      (when (!= cur-se2 last-se2) (rebuild-catalog-from-cow-engine-locked sdb))
+      (pthread_mutex_unlock (addr sdb.ddl-mu)))))
+
+(define-fn (val-hash-canonical [v : (Ptr Val)] [coll : u8]) -> u64
+  (when (and (= v.type SQLITE_BLOB) (= v.subtype SUBTYPE_ARRAY))
+    (return (array-hash-canonical v coll)))
+  (return (mvcc_sql_val_hash v.type v.i v.f (val-bytes-ptr v) v.len coll)))
+
+(define-fn (hoist-has-scalar [E : (Ptr ExecEnv)] [e : (Ptr Expr)]) -> bool
+  (return (and E E.exec-cache e (mvcc_cache_scalar_has E.exec-cache (cast u64 e)))))
+
+(define-fn (hoist-borrow-scalar [E : (Ptr ExecEnv)] [e : (Ptr Expr)] [out : (Ptr Val)]) -> bool
+  (return (and E E.exec-cache e (mvcc_cache_scalar_borrow E.exec-cache (cast u64 e) out))))
+
+(define-fn (hoist-has-in-set [E : (Ptr ExecEnv)] [e : (Ptr Expr)]) -> bool
+  (return (and E E.exec-cache e (mvcc_cache_in_has E.exec-cache (cast u64 e)))))
+
+(define-fn (hoist-find-exists [E : (Ptr ExecEnv)] [e : (Ptr Expr)]) -> i32
+  (when (or (not E) (not E.exec-cache) (not e)) (return -1))
+  (return (mvcc_cache_exists_find E.exec-cache (cast u64 e))))
+
+;; Hoisted subqueries are keyed by the address of the prepared expression.
+(export-c (mvcc_plan_hoisted [E : (Ptr ExecEnv)] [e : (Ptr Expr)]) -> bool
+  (when (= e.kind EXPR_SUBQ) (return (hoist-has-scalar E e)))
+  (when (= e.kind EXPR_EXISTS) (return (>= (hoist-find-exists E e) 0)))
+  (return (and (= e.kind EXPR_IN_SUBQ) (hoist-has-in-set E e))))
+
+(export-c (mvcc_plan_outer [outer : (Ptr EvalScope)] [e : (Ptr Expr)]) -> bool
+  (return (and outer (> (resolve-col-in-scope-raw outer e.tbl e.col null null null null null) 0))))
+
+(define-fn (expr-has-unhoisted-subquery [E : (Ptr ExecEnv)] [e : (Ptr Expr)]) -> bool
+  (return (and e (mvcc_unhoisted E e))))
+
+(define-fn (collect-single-table-col-mask-ex [E : (Ptr ExecEnv)] [e : (Ptr Expr)]
+                            [tm : (Ptr TableMeta)] [alias : (Ptr u8)] [mask : (Ptr u64)]
+                            [need-all : (Ptr bool)]) -> Unit
+  (when (or (not e) (deref need-all)) (return))
+  (unless (and tm tm.owner) (set! (deref need-all) #t) (return))
+  (var [label : (Ptr u8)] (if alias alias tm.name))
+  (unless (mvcc_expression_mask E tm.owner (addr label) e mask)
+    (set! (deref need-all) #t)))
+
+(define-fn (collect-single-table-col-mask [e : (Ptr Expr)] [tm : (Ptr TableMeta)]
+                            [alias : (Ptr u8)] [mask : (Ptr u64)] [need-all : (Ptr bool)]) -> Unit
+  (collect-single-table-col-mask-ex null e tm alias mask need-all))
+
+;; Split top-level AND conjuncts into checked SqlExprVec (borrowed pointers into AST)
+(define-fn (collect-conjuncts [e : (Ptr Expr)] [out : (Ptr SqlExprVec)]) -> Unit
+  (when (not e) (return))
+  (when (and (= e.kind EXPR_BIN) (= e.op TOK_AND))
+    (collect-conjuncts e.a out)
+    (collect-conjuncts e.b out)
+    (return))
+  (mvcc_expr_vec_push out e))
+
+(define-fn (collect-conjuncts-fixed [e : (Ptr Expr)] [out : (Ptr (Ptr Expr))] [max-n : i32]
+                            [n : (Ptr i32)]) -> i32
+  (when (not e) (return 1))
+  (when (and (= e.kind EXPR_BIN) (= e.op TOK_AND))
+    (return
+      (and (collect-conjuncts-fixed e.a out max-n n) (collect-conjuncts-fixed e.b out max-n n))))
+  (when (>= (deref n) max-n) (return 0))
+  (set! (at out (post-inc! (deref n))) e)
+  (return 1))
+
+(export-c (mvcc_plan_visible [outer : (Ptr EvalScope)] [e : (Ptr Expr)]) -> bool
+  (return (and outer (has-col-in-scope outer e.tbl e.col))))
+
+(export-c (mvcc_plan_outer_type [outer : (Ptr EvalScope)] [e : (Ptr Expr)] [out : (Ptr SqlOperand)]) -> Unit
+  (when (and outer (> (resolve-col-in-scope-raw outer e.tbl e.col null (addr out.affinity)
+                        (addr out.collation) null null) 0))
+    (set! out.strength 1)))
+
+(define-fn (result-source [rs : (Ptr ResultSet)] [alias : (Ptr u8)]) -> SrcInfo
+  (var [src : SrcInfo] (init rs.cols (cast u64 rs.ncols) null alias))
+  (return src))
+
+;; Attribute FTS / Vector index predicates (`fts_match`, `vec_match`, etc.) to their indexed table
+;; source so multi-table pushdown routes them to `scan-base-table-ex`.
+(define-fn (attribute-index-func-mask [E : (Ptr ExecEnv)] [e : (Ptr Expr)]
+                                      [srcs : (Ptr SrcInfo)] [n-srcs : i32]
+                                      [mask : (Ptr u64)]) -> Unit
+  (when (not e) (return))
+  (when (and (= e.kind EXPR_FUNC) e.col (> e.list-len 0))
+    (when (or (ci-eq e.col "fts_match")
+              (ci-eq e.col "fts_bm25")
+              (ci-eq e.col "fts_rank")
+              (ci-eq e.col "vec_match")
+              (ci-eq e.col "vec_rank")
+              (ci-eq e.col "vec_distance"))
+      (var [a0 : (Ptr Expr)] (at e.list 0))
+      (when (and a0 (= a0.kind EXPR_LIT) (= a0.lit.type SQLITE_TEXT) a0.lit.s)
+        (var [im : (Ptr IndexMeta)] (fts-find-index E a0.lit.s null))
+        (when (not im) (set! im (vec-find-index E a0.lit.s null)))
+        (when (and im im.tbl-lower.ptr)
+          (for ((var [si : i32] 0) (and (< si n-srcs) (< si 64)) (inc! si))
+            (var [stm : (Ptr SqlTable)] (field (at srcs si) tm))
+            (when (and stm stm.lower-name.ptr (= (strcmp stm.lower-name.ptr im.tbl-lower.ptr) 0))
+              (bitor! (deref mask) (shl (u64 1) si))))))))
+  (attribute-index-func-mask E e.a srcs n-srcs mask)
+  (attribute-index-func-mask E e.b srcs n-srcs mask)
+  (attribute-index-func-mask E e.c srcs n-srcs mask)
+  (for ((var [i : i32] 0) (< i e.list-len) (inc! i))
+    (attribute-index-func-mask E (at e.list i) srcs n-srcs mask))
+  (for ((var [i : i32] 0) (< i e.n-whens) (inc! i))
+    (attribute-index-func-mask E (at e.whens i) srcs n-srcs mask)
+    (attribute-index-func-mask E (at e.thens i) srcs n-srcs mask))
+  (when e.win
+    (for ((var [i : i32] 0) (< i e.win.n-partition-by) (inc! i))
+      (attribute-index-func-mask E (at e.win.partition-by i) srcs n-srcs mask))
+    (for ((var [i : i32] 0) (< i e.win.n-order-by) (inc! i))
+      (attribute-index-func-mask E (field (at e.win.order-by i) expr) srcs n-srcs mask))
+    (attribute-index-func-mask E e.win.start-expr srcs n-srcs mask)
+    (attribute-index-func-mask E e.win.end-expr srcs n-srcs mask)))
+
+(define-fn (collect-multi-table-col-mask-ex [E : (Ptr ExecEnv)] [e : (Ptr Expr)]
+                            [srcs : (Ptr SrcInfo)] [n-srcs : i32] [masks : (Ptr u64)]
+                            [fallback-all : (Ptr bool)]) -> Unit
+  (when (or (not e) (deref fallback-all)) (return))
+  (unless (mvcc_source_mask E srcs (cast u64 n-srcs) e masks)
+    (set! (deref fallback-all) #t)))
+
+(define-fn (est-table-rows [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)]) -> i64
+  (when (or (not E) (not E.db) (not E.db.sdb) (not E.db.sdb.engine) (not tm)) (return 0))
+  (var [tid : u32] (cast u32 tm.table-id))
+  (when tm.without-rowid
+    (var [cid : i32] tm.clustered-idx-id)
+    (when (and (< cid 0) E.tx)
+      (set! cid (mvcc_tx_table_clustered_idx E.tx tid)))
+    (when (< cid 0) (return 0))
+    (when E.tx
+      (var [rows : i64] (mvcc_tx_idx_count_plan E.tx (cast u32 cid)))
+      (return (if (< rows 0) 0 rows)))
+    (var [seq : u64] (atomic-load (addr E.db.sdb.publish-seq) acquire))
+    (return (mvcc_stats_clustered_table E.db.stats E.db.sdb.engine (cast u64 E.db.sdb)
+              (atomic-load (addr E.db.sdb.catalog-gen) relaxed) seq (cast u32 cid))))
+  (when E.tx
+    (var [rows : i64] (mvcc_tx_table_count_loose E.tx tid))
+    (return (if (< rows 0) 0 rows)))
+  (var [seq : u64] (atomic-load (addr E.db.sdb.publish-seq) acquire))
+  (return (mvcc_stats_table E.db.stats E.db.sdb.engine (cast u64 E.db.sdb)
+            (atomic-load (addr E.db.sdb.catalog-gen) relaxed) seq tid)))
+
+(define-fn (est-pk-range-rows [E : (Ptr ExecEnv)] [tid : u32] [lo : i64] [hi : i64]) -> i64
+  (when (or (> lo hi) (not E) (not E.db) (not E.db.sdb) (not E.db.sdb.engine)) (return 0))
+  (var [c : i64]
+    (if E.tx
+        (mvcc_tx_table_range_count_est E.tx tid lo hi)
+        (mvcc_engine_table_range_count_fast E.db.sdb.engine tid lo hi)))
+  (return (if (< c 0) 0 c)))
+
+(define-fn (est-idx-range-rows [E : (Ptr ExecEnv)] [iid : u32] [lo : (Ptr u8)] [lolen : u64]
+                            [hi : (Ptr u8)] [hilen : u64]) -> i64
+  (when (or (not E) (not E.db) (not E.db.sdb) (not E.db.sdb.engine)) (return 0))
+  (var [lp : (Ptr u8)] (if (and (> lolen 0) lo) lo (addr g_empty_byte)))
+  (var [hp : (Ptr u8)] (if (and (> hilen 0) hi) hi (addr g_empty_byte)))
+  (var [c : i64]
+    (if E.tx
+        (mvcc_tx_idx_range_count_est E.tx iid lp (cast u64 lolen) hp (cast u64 hilen))
+        (mvcc_engine_idx_range_count_fast E.db.sdb.engine iid lp (cast u64 lolen) hp
+          (cast u64 hilen))))
+  (return (if (< c 0) 0 c)))
+
+(define-fn (get-index-sample-stats [E : (Ptr ExecEnv)] [idx : (Ptr IndexMeta)]
+                                   [out : (Ptr IdxSampleStats)]) -> bool
+  (when (or (not E) (not E.db) (not E.db.sdb) (not E.db.sdb.engine)
+            (not idx) (< idx.engine-idx-id 0))
+    (return #f))
+  (var [iid : u32] (cast u32 idx.engine-idx-id))
+  (var [source : u64] (cast u64 E.db.sdb))
+  (var [gen : u64] (atomic-load (addr E.db.sdb.catalog-gen) relaxed))
+  (return (if E.tx
+    (mvcc_stats_tx_index E.db.stats E.tx source gen iid (at idx.desc 0) out)
+    (mvcc_stats_index E.db.stats E.db.sdb.engine source gen
+      (atomic-load (addr E.db.sdb.publish-seq) acquire) iid (at idx.desc 0) out))))
+
+(define-fn (est-index-eq-fanout [E : (Ptr ExecEnv)] [idx : (Ptr IndexMeta)]) -> f64
+  (when (or (not idx) (< idx.engine-idx-id 0)) (return 100.0))
+  (when (and idx.is-unique (= idx.ncols 1)) (return 1.0))
+  (var [st : IdxSampleStats])
+  (return (if (get-index-sample-stats E idx (addr st)) (mvcc_stats_fanout (addr st)) 10.0)))
+
+;; Helper: fetch one column from base table by rowid (O(log N), 100% lossless for any affinity/collation).
+(define-fn (fetch-single-col-by-rowid [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)]
+                            [rowid : i64] [ci : i32] [out-val : (Ptr Val)]) -> i32
+  (var [spec : SqlColumn] (init (cast u32 tm.table-id) tm.ncols tm.int-pk-col ci))
+  (var [v : SqlAggResult] (init))
+  (var [rc : i32] (if E.tx
+                     (mvcc_tx_column E.tx (addr spec) rowid (addr v))
+                     (mvcc_engine_column E.db.sdb.engine (addr spec) rowid (addr v))))
+  (when (< rc 0) (return (- rc)))
+  (if (and (= rc 2) (field (at tm.cols ci) has-default))
+      (set! (deref out-val) (val-clone (addr (field (at tm.cols ci) default-val))))
+      (set! (deref out-val) (take-sql-result (addr v))))
+  (return SQLITE_OK))
+
+(define-fn (fetch-single-col-by-pk [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)]
+                            [pk-ptr : (Ptr u8)] [pk-len : u64] [ci : i32] [out-val : (Ptr Val)]) -> i32
+  (var [cid : i32] tm.clustered-idx-id)
+  (when (and (< cid 0) E.tx) (set! cid (mvcc_tx_table_clustered_idx E.tx (cast u32 tm.table-id))))
+  (when (and (< cid 0) E.db E.db.sdb E.db.sdb.engine)
+    (set! cid (mvcc_engine_table_clustered_idx E.db.sdb.engine (cast u32 tm.table-id))))
+  (when (< cid 0) (return SQLITE_ERROR))
+  (var [spec : SqlColumn] (init (cast u32 tm.table-id) tm.ncols -1 ci))
+  (var [v : SqlAggResult] (init))
+  (var [rc : i32] (if E.tx
+                     (mvcc_tx_kcolumn E.tx (addr spec) (cast u32 cid) pk-ptr pk-len (addr v))
+                     (mvcc_engine_kcolumn E.db.sdb.engine (addr spec) (cast u32 cid) pk-ptr pk-len (addr v))))
+  (when (< rc 0) (return (- rc)))
+  (if (and (= rc 2) (field (at tm.cols ci) has-default))
+      (set! (deref out-val) (val-clone (addr (field (at tm.cols ci) default-val))))
+      (set! (deref out-val) (take-sql-result (addr v))))
+  (return SQLITE_OK))
+
+(define-fn (index-binding [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [alias : (Ptr u8)]
+                          [outer : (Ptr EvalScope)] [preds : (Ptr (Ptr Expr))] [n : i32]) -> IndexBinding
+  (var [ctx : IndexBinding] (init (with env E) (with tm tm) (with outer outer)))
+  (when (and preds (> n 0))
+    (set! ctx.input.terms preds)
+    (set! ctx.input.count (cast u64 n)))
+  (when (and E E.params (> E.n-params 0))
+    (set! ctx.input.params E.params)
+    (set! ctx.input.nparams (cast u64 E.n-params)))
+  (set! ctx.input.label (if alias alias (if tm tm.name null)))
+  (when g_active_coll_db (set! ctx.input.registry (addr g_active_coll_db.coll-names)))
+  (return ctx))
+
+(define-fn (is-pk-col-expr [e : (Ptr Expr)] [tm : (Ptr TableMeta)] [alias : (Ptr u8)]) -> i32
+  (unless (and e tm tm.owner) (return 0))
+  (var [label : (Ptr u8)] (if alias alias tm.name))
+  (return (mvcc_primary_column tm.owner (addr label) e)))
+
+(define-fn (expr-is-inner-col [e : (Ptr Expr)] [tm : (Ptr TableMeta)] [alias : (Ptr u8)]
+                              [out-ci : (Ptr i32)]) -> i32
+  (unless (and e tm tm.owner) (return 0))
+  (var [label : (Ptr u8)] (if alias alias tm.name))
+  (var [ci : i32] (mvcc_inner_column tm.owner (addr label) e))
+  (when (< ci 0) (return 0))
+  (when out-ci (set! (deref out-ci) ci))
+  (return 1))
+
+(define-fn (eval-const-int-bound [E : (Ptr ExecEnv)] [e : (Ptr Expr)] [tm : (Ptr TableMeta)]
+                            [alias : (Ptr u8)] [outer : (Ptr EvalScope)] [out : (Ptr i64)]) -> i32
+  (unless (and e tm tm.owner) (return 0))
+  (var [ctx : IndexBinding] (index-binding E tm alias outer null 0))
+  (return (mvcc_integer_bound (addr ctx) (addr ctx.input) tm.owner e out)))
+
+(export-c (mvcc_index_hoisted [ctx : (Ptr IndexBinding)] [e : (Ptr Expr)]) -> bool
+  (return (mvcc_plan_hoisted ctx.env e)))
+
+(export-c (mvcc_index_outer [ctx : (Ptr IndexBinding)] [e : (Ptr Expr)] [out : (Ptr SqlOperand)]) -> Unit
+  (mvcc_plan_outer_type ctx.outer e out))
+
+;; Only hoisted scalar values and outer bindings live outside the typed
+;; predicate view. No expression cache is changed by these lookups.
+(export-c (mvcc_primary_integer [ctx : (Ptr IndexBinding)] [e : (Ptr Expr)] [out : (Ptr i64)]) -> bool
+  (when (= e.kind EXPR_SUBQ)
+    (var [hv : Val] (val-null))
+    (unless (and (hoist-borrow-scalar ctx.env e (addr hv)) (= hv.type SQLITE_INTEGER)) (return #f))
+    (set! (deref out) hv.i)
+    (return #t))
+  (var [v : Val] (val-null))
+  (var [ok : bool]
+    (and ctx.outer (> (resolve-col-in-scope-raw ctx.outer e.tbl e.col (addr v) null null null null) 0)
+         (= v.type SQLITE_INTEGER)))
+  (when ok (set! (deref out) v.i))
+  (val-free (addr v))
+  (return ok))
+
+(export-c (mvcc_table_rows [ctx : (Ptr IndexBinding)]) -> i64
+  (return (est-table-rows ctx.env ctx.tm)))
+
+(export-c (mvcc_primary_rows [ctx : (Ptr IndexBinding)] [lo : i64] [hi : i64]) -> i64
+  (return (est-pk-range-rows ctx.env (cast u32 ctx.tm.table-id) lo hi)))
+
+(define-fn (bind-primary [ctx : (Ptr IndexBinding)] [n : i32] [rows : i64] [check : bool]
+                          [out : (Ptr PkRange)] [covered : (Ptr bool)]) -> Unit
+  (var [empty : bool] #f)
+  (unless (and ctx.tm ctx.tm.owner)
+    (mvcc_pk_begin out #f)
+    (when (and covered (> n 0)) (memset covered 0 (cast u64 n)))
+    (return))
+  (mvcc_index_primary ctx (addr ctx.input) ctx.tm.owner n rows check out
+                      (if covered covered (addr empty)) (if (and covered (> n 0)) (cast u64 n) 0)))
+
+(define-fn (checked-sub-i64 [a : i64] [b : i64] [out : (Ptr i64)]) -> bool
+  (when (and (< b 0) (> a (+ INT64_MAX b))) (return #f))
+  (when (and (> b 0) (< a (+ INT64_MIN b))) (return #f))
+  (set! (deref out) (- a b))
+  (return #t))
+
+(define-fn (flip-cmp-op [op : i32]) -> i32
+  (when (= op TOK_LT) (return TOK_GT))
+  (when (= op TOK_LE) (return TOK_GE))
+  (when (= op TOK_GT) (return TOK_LT))
+  (when (= op TOK_GE) (return TOK_LE))
+  (return op))
+
+;; Match affine integer expression around PK/rowid:
+;;   pk + K, K + pk  -> *out_k = K,  *out_neg = #f  (e == pk + K)
+;;   pk - K          -> *out_k = -K, *out_neg = #f  (e == pk + (-K))
+;;   K - pk          -> *out_k = K,  *out_neg = #t  (e == K - pk)
+(define-fn (match-affine-pk-expr [E : (Ptr ExecEnv)] [e : (Ptr Expr)]
+                                 [tm : (Ptr TableMeta)] [alias : (Ptr u8)]
+                                 [outer : (Ptr EvalScope)]
+                                 [out-k : (Ptr i64)] [out-neg : (Ptr bool)]) -> bool
+  (when (or (not e) (!= e.kind EXPR_BIN)) (return #f))
+  (var [k : i64] 0)
+  (when (= e.op TOK_PLUS)
+    (when (and (is-pk-col-expr e.a tm alias) (eval-const-int-bound E e.b tm alias outer (addr k)))
+      (set! (deref out-k) k)
+      (set! (deref out-neg) #f)
+      (return #t))
+    (when (and (is-pk-col-expr e.b tm alias) (eval-const-int-bound E e.a tm alias outer (addr k)))
+      (set! (deref out-k) k)
+      (set! (deref out-neg) #f)
+      (return #t))
+    (return #f))
+  (when (= e.op TOK_MINUS)
+    (when (and (is-pk-col-expr e.a tm alias) (eval-const-int-bound E e.b tm alias outer (addr k)))
+      (when (= k INT64_MIN) (return #f))
+      (set! (deref out-k) (- k))
+      (set! (deref out-neg) #f)
+      (return #t))
+    (when (and (is-pk-col-expr e.b tm alias) (eval-const-int-bound E e.a tm alias outer (addr k)))
+      (set! (deref out-k) k)
+      (set! (deref out-neg) #t)
+      (return #t)))
+  (return #f))
+
+;; Match affine integer expression around an inner column `target_ci` (no COLLATE override).
+(define-fn (match-affine-inner-col [E : (Ptr ExecEnv)] [e : (Ptr Expr)]
+                                   [tm : (Ptr TableMeta)] [alias : (Ptr u8)]
+                                   [outer : (Ptr EvalScope)] [target-ci : i32]
+                                   [out-k : (Ptr i64)] [out-neg : (Ptr bool)]) -> bool
+  (when (or (not e) (!= e.kind EXPR_BIN)) (return #f))
+  (var [ci : i32] -1)
+  (var [k : i64] 0)
+  (when (= e.op TOK_PLUS)
+    (when (and (expr-is-inner-col e.a tm alias (addr ci))
+               (= ci target-ci)
+               (eval-const-int-bound E e.b tm alias outer (addr k)))
+      (set! (deref out-k) k)
+      (set! (deref out-neg) #f)
+      (return #t))
+    (when (and (expr-is-inner-col e.b tm alias (addr ci))
+               (= ci target-ci)
+               (eval-const-int-bound E e.a tm alias outer (addr k)))
+      (set! (deref out-k) k)
+      (set! (deref out-neg) #f)
+      (return #t))
+    (return #f))
+  (when (= e.op TOK_MINUS)
+    (when (and (expr-is-inner-col e.a tm alias (addr ci))
+               (= ci target-ci)
+               (eval-const-int-bound E e.b tm alias outer (addr k)))
+      (when (= k INT64_MIN) (return #f))
+      (set! (deref out-k) (- k))
+      (set! (deref out-neg) #f)
+      (return #t))
+    (when (and (expr-is-inner-col e.b tm alias (addr ci))
+               (= ci target-ci)
+               (eval-const-int-bound E e.a tm alias outer (addr k)))
+      (set! (deref out-k) k)
+      (set! (deref out-neg) #t)
+      (return #t)))
+  (return #f))
+
+;; Evaluate an outer-const expression as an exact integer bound in `(INT64_MIN, INT64_MAX)`.
+;; Returns: 1 = usable i64 in *out, -1 = NULL (empty range), 0 = unusable.
+(define-fn (eval-affine-rhs-int [E : (Ptr ExecEnv)] [e : (Ptr Expr)]
+                                [tm : (Ptr TableMeta)] [alias : (Ptr u8)]
+                                [outer : (Ptr EvalScope)] [out : (Ptr i64)]) -> i32
+  (var [k : i64] 0)
+  (when (eval-const-int-bound E e tm alias outer (addr k))
+    (when (and (> k INT64_MIN) (< k INT64_MAX))
+      (set! (deref out) k)
+      (return 1))
+    (return 0))
+  (when (not (expr-is-const-for-table E e tm alias outer)) (return 0))
+  (var [v : Val] (eval-expr E e outer))
+  (when (!= E.err SQLITE_OK)
+    (val-free (addr v))
+    (return 0))
+  (when (= v.type SQLITE_NULL) (return -1))
+  (var [rc : i32] 0)
+  (when (and (= v.type SQLITE_INTEGER) (> v.i INT64_MIN) (< v.i INT64_MAX))
+    (set! (deref out) v.i)
+    (set! rc 1))
+  (val-free (addr v))
+  (return rc))
+
+(define-fn (apply-pk-cmp-bound [out : (Ptr PkRange)] [op : i32] [k : i64]) -> bool
+  (if (= op TOK_EQ)
+    (block
+      (when (and out.is-point (!= out.point-key k)) (set! out.empty-range #t))
+      (set! out.is-point #t)
+      (set! out.point-key k)
+      (return #t))
+    (if (= op TOK_GE)
+      (block
+        (when (or (not out.has-lo) (> k out.lo))
+          (set! out.lo k)
+          (set! out.has-lo #t))
+        (return #t))
+      (if (= op TOK_GT)
+        (block
+          (if (= k INT64_MAX)
+            (set! out.empty-range #t)
+            (when (or (not out.has-lo) (> (+ k 1) out.lo))
+              (set! out.lo (+ k 1))
+              (set! out.has-lo #t)))
+          (return #t))
+        (if (= op TOK_LE)
+          (block
+            (when (or (not out.has-hi) (< k out.hi))
+              (set! out.hi k)
+              (set! out.has-hi #t))
+            (return #t))
+          (when (= op TOK_LT)
+            (if (= k INT64_MIN)
+              (set! out.empty-range #t)
+              (when (or (not out.has-hi) (< (- k 1) out.hi))
+                (set! out.hi (- k 1))
+                (set! out.has-hi #t)))
+            (return #t))))))
+  (return #f))
+
+(define-fn (analyze-pk-preds [E : (Ptr ExecEnv)] [preds : (Ptr (Ptr Expr))] [n-preds : i32]
+                            [tm : (Ptr TableMeta)] [alias : (Ptr u8)]
+                            [outer : (Ptr EvalScope)] [out : (Ptr PkRange)]
+                            [covered : (Ptr bool)]) -> Unit
+  (var [ctx : IndexBinding] (index-binding E tm alias outer preds n-preds))
+  (bind-primary (addr ctx) n-preds -1 #t out covered))
+
+(define-fn (idx-plan-init [p : (Ptr IdxPlan)]) -> Unit
+  (set! p.use-index #f)
+  (set! p.empty-range #f)
+  (set! p.all-conj-covered #f)
+  (set! p.is-covering #f)
+  (set! p.eq-count 0)
+  (set! p.has-range #f)
+  (set! p.index null)
+  (idx-key-init (addr p.lo))
+  (idx-key-init (addr p.hi))
+  (set! p.est-rows 0)
+  (set! p.table-rows 0))
+
+(define-fn (idx-plan-free [p : (Ptr IdxPlan)]) -> Unit
+  (idx-key-free (addr p.lo))
+  (idx-key-free (addr p.hi)))
+
+(define-fn (expr-is-const-for-table [E : (Ptr ExecEnv)] [e : (Ptr Expr)]
+                                    [tm : (Ptr TableMeta)] [alias : (Ptr u8)]
+                                    [outer : (Ptr EvalScope)]) -> bool
+  (unless (and e tm tm.owner) (return #f))
+  (var [label : (Ptr u8)] (if alias alias tm.name))
+  (return (mvcc_scan_constant E outer tm.owner (addr label) e)))
+
+;; Aggregate callers consume a Val directly.
+(define-fn (prepare-index-bound [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [alias : (Ptr u8)]
+                            [outer : (Ptr EvalScope)] [ci : i32] [idx-coll : u8]
+                            [bound-expr : (Ptr Expr)] [col-is-lhs : bool]
+                            [out-val : (Ptr Val)]) -> i32
+  (unless (and bound-expr tm tm.owner) (return 0))
+  (var [ctx : IndexBinding] (index-binding E tm alias outer null 0))
+  (var [aff : i32] (mvcc_constant_affinity (addr ctx) (addr ctx.input) tm.owner bound-expr
+                                          ci idx-coll col-is-lhs))
+  (when (< aff 0) (return 0))
+  (var [v : Val] (eval-expr E bound-expr outer))
+  (when (!= E.err SQLITE_OK)
+    (val-free (addr v))
+    (return 0))
+  (when (= v.type SQLITE_NULL) (return -1))
+  (if (!= (field (at tm.cols ci) rich-type) RICH_NONE)
+    (block
+      (var [rco : Val] (val-null))
+      (var [crc : i32] (coerce-rich-col-val E.cat (addr (at tm.cols ci)) (addr v) (addr rco) null 0))
+      (val-free (addr v))
+      (when (!= crc SQLITE_OK)
+        (val-free (addr rco))
+        (return 0))
+      (set! v rco))
+    (when (and (> aff 0) (cmp-aff-needs-conv (addr v) (cast u8 aff)))
+      (var [conv : Val] (apply-column-affinity (addr v) (cast u8 aff)))
+      (val-free (addr v))
+      (set! v conv)))
+  (set! (deref out-val) v)
+  (return 1))
+
+(export-c (mvcc_bound_value [ctx : (Ptr IndexBinding)] [e : (Ptr Expr)]
+                            [aff : u8] [slab : (Ptr Bytes)] [out : (Ptr BvCell)]) -> i32
+  (var [v : Val] (eval-expr-raw ctx.env e ctx.outer))
+  (when (!= ctx.env.err SQLITE_OK)
+    (val-free (addr v))
+    (return -2))
+  (when (>= aff 128)
+    (when (= v.type SQLITE_NULL) (return -1))
+    (var [ci : i32] (cast i32 (- aff 128)))
+    (when (or (not ctx.tm) (< ci 0) (>= ci ctx.tm.ncols))
+      (val-free (addr v))
+      (return 0))
+    (var [rco : Val] (val-null))
+    (var [crc : i32] (coerce-rich-col-val ctx.env.cat (addr (at ctx.tm.cols ci)) (addr v) (addr rco) null 0))
+    (val-free (addr v))
+    (when (!= crc SQLITE_OK)
+      (val-free (addr rco))
+      (return 0))
+    (var [rc : i32] (mvcc_bound_cell (addr rco) 0 slab out))
+    (val-free (addr rco))
+    (return rc))
+  (var [rc : i32] (mvcc_bound_cell (addr v) aff slab out))
+  (val-free (addr v))
+  (return rc))
+
+(define-fn (bind-index-bounds [E : (Ptr ExecEnv)] [im : (Ptr IndexMeta)]
+                              [preds : (Ptr (Ptr Expr))] [n : i32] [tm : (Ptr TableMeta)]
+                              [alias : (Ptr u8)] [outer : (Ptr EvalScope)]
+                              [skip : bool] [target : i32] [want-max : bool]
+                              [low : (Ptr Bytes)] [high : (Ptr Bytes)] [info : (Ptr SqlRangeInfo)]) -> i32
+  (unless (and tm tm.owner) (return 0))
+  (var [ctx : IndexBinding] (index-binding E tm alias outer preds n))
+  (return (mvcc_index_interval (addr ctx) (addr ctx.input) tm.owner im n skip target want-max low high info)))
+
+(export-c (mvcc_index_sample [ctx : (Ptr IndexBinding)] [im : (Ptr IndexMeta)]
+                             [out : (Ptr IdxSampleStats)]) -> bool
+  (return (get-index-sample-stats ctx.env im out)))
+
+(export-c (mvcc_index_rows [ctx : (Ptr IndexBinding)] [id : i32]
+                           [lo : (Ptr Bytes)] [hi : (Ptr Bytes)]) -> i64
+  (return (est-idx-range-rows ctx.env (cast u32 id) lo.ptr lo.len hi.ptr hi.len)))
+
+;; Translate the winning slot back to a borrowed catalog entry. The
+;; encoded keys already reside in the caller's buffers.
+(define-fn (set-index-choice [cat : (Ptr CatalogSnap)] [out : (Ptr IdxPlan)]
+                             [choice : (Ptr SqlIndexChoice)]) -> Unit
+  (when (< choice.slot 0) (return))
+  (set! out.use-index #t)
+  (set! out.empty-range choice.empty)
+  (set! out.all-conj-covered choice.cost.complete)
+  (set! out.is-covering choice.cost.covering)
+  (set! out.eq-count choice.cost.equal)
+  (set! out.has-range choice.cost.ranged)
+  (set! out.index (mvcc_schema_index_at cat.indexes choice.slot))
+  (set! out.est-rows choice.cost.rows))
+
+(define-fn (analyze-index-preds-ex [E : (Ptr ExecEnv)] [preds : (Ptr (Ptr Expr))]
+                            [n-preds : i32] [tm : (Ptr TableMeta)] [alias : (Ptr u8)]
+                            [outer : (Ptr EvalScope)] [not-indexed : bool]
+                            [indexed-by : (Ptr u8)] [allow-wide-index : bool]
+                            [has-cov-mask : bool] [cov-mask : u64] [skip-est : bool]
+                            [out : (Ptr IdxPlan)]) -> Unit
+  (idx-plan-init out)
+  (when (or (not E) (not E.cat) (not tm)) (return))
+  (var [tbl-rows : i64] (if skip-est 0 (est-table-rows E tm)))
+  (set! out.table-rows tbl-rows)
+  (when (or (<= n-preds 0) not-indexed (not tm.owner)) (return))
+  (var [ctx : IndexBinding] (index-binding E tm alias outer preds n-preds))
+  (var [q : SqlIndexSearch] (init n-preds tbl-rows cov-mask allow-wide-index
+                                   (!= indexed-by null) has-cov-mask skip-est))
+  (var [choice : SqlIndexChoice])
+  (unless (mvcc_index_choice (addr ctx) (addr ctx.input) E.cat.indexes tm.owner (addr q)
+            (if indexed-by indexed-by (addr g_empty_byte)) (if indexed-by (strlen indexed-by) 0)
+            (addr choice) (addr out.lo) (addr out.hi))
+    (when (= E.err SQLITE_OK) (mvcc_exec_error E SQLITE_TOOBIG "index key too large"))
+    (return))
+  (set-index-choice E.cat out (addr choice)))
+
+(define-fn (analyze-index-preds [E : (Ptr ExecEnv)] [preds : (Ptr (Ptr Expr))]
+                            [n-preds : i32] [tm : (Ptr TableMeta)] [alias : (Ptr u8)]
+                            [outer : (Ptr EvalScope)] [not-indexed : bool]
+                            [indexed-by : (Ptr u8)] [allow-wide-index : bool]
+                            [out : (Ptr IdxPlan)]) -> Unit
+  (analyze-index-preds-ex E preds n-preds tm alias outer not-indexed indexed-by allow-wide-index
+    #f
+    0
+    #f
+    out))

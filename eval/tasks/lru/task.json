@@ -1,0 +1,32 @@
+{
+  "id": "lru",
+  "title": "An LRU cache of byte strings",
+  "difficulty": "hard",
+  "tags": ["memory", "ownership", "allocation", "data-structures", "handles"],
+  "handles": [
+    {"name": "Lru", "doc": "An opaque cache object. Its definition is up to the implementation."}
+  ],
+  "api": [
+    {"name": "lru_new", "ret": "new:Lru",
+     "params": [{"name": "capacity", "type": "u64"}],
+     "doc": "Creates an empty cache that holds at most `capacity` bytes of values (1 <= capacity <= 2^32)."},
+    {"name": "lru_put", "ret": "i64",
+     "params": [{"name": "c", "type": "mut:Lru"}, {"name": "key", "type": "u64"}, {"name": "val", "type": "in:u8", "len": "len"}, {"name": "len", "type": "u64"}],
+     "doc": "Stores a copy of val[0..len) under key, replacing any value it had, and makes key the\nmost recently used entry. Then evicts least recently used entries until the values\ntotal at most `capacity` bytes. Returns the number of entries evicted (a replaced value\ndoes not count). If len > capacity, returns -1 and changes nothing."},
+    {"name": "lru_get", "ret": "i64",
+     "params": [{"name": "c", "type": "mut:Lru"}, {"name": "key", "type": "u64"}, {"name": "out", "type": "out:u8", "len": "cap"}, {"name": "cap", "type": "u64"}],
+     "doc": "If key is present: copies the first min(cap, length) bytes of its value to out, makes\nkey the most recently used entry, and returns the value's full length. Otherwise\nreturns -1 and writes nothing."},
+    {"name": "lru_remove", "ret": "bool",
+     "params": [{"name": "c", "type": "mut:Lru"}, {"name": "key", "type": "u64"}],
+     "doc": "Removes key and its value. Returns true if it was present."},
+    {"name": "lru_count", "ret": "u64",
+     "params": [{"name": "c", "type": "ref:Lru"}],
+     "doc": "Returns the number of entries."},
+    {"name": "lru_bytes", "ret": "u64",
+     "params": [{"name": "c", "type": "ref:Lru"}],
+     "doc": "Returns the total length of all stored values."},
+    {"name": "lru_free", "ret": "void",
+     "params": [{"name": "c", "type": "own:Lru"}],
+     "doc": "Frees the cache and every value in it."}
+  ]
+}

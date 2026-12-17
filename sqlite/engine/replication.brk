@@ -1,0 +1,2253 @@
+;; Storage-Agnostic Logical Replication & Structured CDC Engine.
+;;
+;; Works identically across NVMe (POSIX CoW), S3/R2/`mem://` object storage,
+;; `:memory:`, and WASM by storing replication metadata, slots, schema history,
+;; and chunked CRC32-verified transaction logs in hidden `TableSlot` B+Trees
+;; (`__mvcc_repl_*`) inside `DbRoot`.
+
+;; ============================================================================
+;; Local Helper Structs
+;; ============================================================================
+
+(define-struct ReplSnapRowCtx #:layout c
+  [base      : ScanCbBase]
+  [body      : (Ptr Bytes)]
+  [table-id  : u32]
+  [table-ep  : u64]
+  [budget    : u64]
+  [n-emitted : u64]
+  [last-rid  : i64])
+
+(define-struct ReplReadCtx #:layout c
+  [base           : ScanCbBase]
+  [txs-body       : (Ptr Bytes)]
+  [cur-tx         : Bytes]
+  [max-bytes      : u64]
+  [tx-count       : u64]
+  [first-lsn      : u64]
+  [last-lsn       : u64]
+  [in-tx          : bool]
+  [cur-lsn        : u64]
+  [cur-total      : u16]
+  [cur-next       : u16]
+  [check-has-more : bool]
+  [has-more       : i32]
+  [err            : i32])
+
+;; ============================================================================
+;; Big-Endian, Internal Name & Key Helpers
+;; ============================================================================
+
+(define-fn (repl-same-storage-value [a : (Ptr Val)] [b : (Ptr Val)]) -> bool
+  (return (mvcc_repl_same_storage_val a b)))
+
+(define-fn (repl-is-internal-cstr [s : (Ptr u8)]) -> bool
+  (when (not s) (return #f))
+  (return (= (strncmp s "__mvcc_" 7) 0)))
+
+(define-fn (repl-log-key [lsn : u64] [chunk-idx : u64]) -> i64
+  (return (mvcc_repl_log_key lsn chunk-idx)))
+
+(define-fn (repl-log-key-lsn [k : i64]) -> u64
+  (return (mvcc_repl_log_key_lsn k)))
+
+(define-fn (repl-log-key-chunk [k : i64]) -> u64
+  (return (mvcc_repl_log_key_chunk k)))
+
+(define-fn (repl-read-be16 [p : (Ptr u8)] [off : u64]) -> u16
+  (return (cast u16 (bitor (shl (cast u32 (at p off)) 8) (cast u32 (at p (+ off 1)))))))
+
+(define-fn (repl-read-be32 [p : (Ptr u8)] [off : u64]) -> u32
+  (return
+    (bitor
+      (bitor (shl (cast u32 (at p off)) 24) (shl (cast u32 (at p (+ off 1))) 16))
+      (bitor (shl (cast u32 (at p (+ off 2))) 8) (cast u32 (at p (+ off 3)))))))
+
+(define-fn (repl-read-be64 [p : (Ptr u8)] [off : u64]) -> u64
+  (var [hi : u64] (cast u64 (repl-read-be32 p off)))
+  (var [lo : u64] (cast u64 (repl-read-be32 p (+ off 4))))
+  (return (bitor (shl hi 32) lo)))
+
+(define-fn (repl-bb-append-rec [out : (Ptr Bytes)] [rec-type : u8] [body : (Ptr u8)]
+                               [blen : u64]) -> Unit
+  (mvcc_repl_append_rec out rec-type (if body body (addr g_empty_byte)) blen))
+
+(define-fn (repl-bb-append-begin [out : (Ptr Bytes)] [lsn : u64] [origin : u64]
+                                 [flags : u32]) -> Unit
+  (mvcc_repl_append_begin out lsn origin flags))
+
+(define-fn (repl-bb-append-commit [out : (Ptr Bytes)] [lsn : u64]) -> Unit
+  (mvcc_repl_append_commit out lsn))
+
+(define-fn (repl-bb-append-row [out : (Ptr Bytes)] [op : u8] [tid : u32] [ep : u64]
+                               [rowid : i64] [old-pk : (Ptr u8)] [pk-len : u64]
+                               [aft : (Ptr u8)] [aft-len : u64]) -> Unit
+  (mvcc_repl_append_row out op tid ep rowid
+    (if old-pk old-pk (addr g_empty_byte)) pk-len
+    (if aft aft (addr g_empty_byte)) aft-len))
+
+(define-fn (repl-bb-wrap-batch [db-id : (Ptr u8)] [flags : u16] [first-lsn : u64]
+                               [last-lsn : u64] [body : (Ptr u8)] [blen : u64]
+                               [out : (Ptr Bytes)]) -> Unit
+  (mvcc_repl_batch_wrap
+    (if db-id db-id (addr g_empty_byte)) (if db-id (u64 16) (u64 0))
+    flags first-lsn last-lsn
+    (if body body (addr g_empty_byte)) blen
+    out))
+
+(define-fn (repl-encode-vals-record [vals : (Ptr Val)] [nvals : i32] [out : (Ptr Bytes)]) -> Unit
+  (when (and vals (> nvals 0))
+    (mvcc_repl_encode_cells_record vals (cast u64 nvals) out)))
+
+;; ============================================================================
+;; DML Capture Hooks (called from `insert.brk` & `update.brk`)
+;; ============================================================================
+
+(define-fn (repl-env-active [E : (Ptr ExecEnv)]) -> bool
+  (return
+    (and (!= E null)
+         (!= E.db null)
+         (!= E.db.sdb null)
+         (!= E.db.sdb.engine null)
+         (!= (mvcc_engine_repl_active E.db.sdb.engine) 0))))
+
+(define-fn (repl-table-needs-old-pk [tm : (Ptr TableMeta)]) -> bool
+  (return (and (!= tm null) (> tm.owner.layout.n-pk-cols 0) (< tm.int-pk-col 0))))
+
+(define-fn (repl-encode-old-pk [tm : (Ptr TableMeta)] [row : (Ptr Val)]
+                               [out : (Ptr Bytes)]) -> Unit
+  (var [npk : i32] (if tm tm.owner.layout.n-pk-cols 0))
+  (when (or (not tm) (<= npk 0) (> npk 16)) (return))
+  (var [pvals : (Array Val 16)])
+  (for ((var [k : i32] 0) (< k npk) (inc! k))
+    (var [ci : i32] (at tm.owner.layout.pk-cols k))
+    (set! (at pvals k) (if (and (>= ci 0) (< ci tm.ncols)) (at row ci) (val-null))))
+  (repl-encode-vals-record pvals npk out))
+
+(define-fn (repl-row-pk-changed [tm : (Ptr TableMeta)] [old-row : (Ptr Val)]
+                                [new-row : (Ptr Val)]) -> bool
+  (when (or (not tm) (not old-row) (not new-row)) (return #f))
+  (var [npk : i32] tm.owner.layout.n-pk-cols)
+  (for ((var [k : i32] 0) (< k npk) (inc! k))
+    (var [ci : i32] (at tm.owner.layout.pk-cols k))
+    (when (and (>= ci 0) (< ci tm.ncols))
+      (when (not (repl-same-storage-value (addr (at old-row ci)) (addr (at new-row ci))))
+        (return #t))))
+  (return #f))
+
+(define-fn (repl-tag-update [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)]
+                            [old-row : (Ptr Val)] [new-row : (Ptr Val)]) -> Unit
+  (when (or (not (repl-env-active E)) (not E.tx)) (return))
+  (if (and (repl-table-needs-old-pk tm) (repl-row-pk-changed tm old-row new-row))
+    (block
+      (var [pk : Bytes])
+      (bbuf-init (addr pk))
+      (repl-encode-old-pk tm old-row (addr pk))
+      (if tm.without-rowid
+        (mvcc_tx_idx_tag_last_write E.tx (cast u32 tm.table-id) (cast u8 DB_REPL_OP_UPDATE)
+          (if (> pk.len 0) pk.ptr (addr g_empty_byte)) pk.len)
+        (mvcc_tx_tag_last_write E.tx (cast u8 DB_REPL_OP_UPDATE)
+          (if (> pk.len 0) pk.ptr (addr g_empty_byte)) pk.len))
+      (bbuf-free (addr pk)))
+    (if tm.without-rowid
+      (mvcc_tx_idx_tag_last_write E.tx (cast u32 tm.table-id) (cast u8 DB_REPL_OP_UPDATE)
+        (addr g_empty_byte) 0)
+      (mvcc_tx_tag_last_write E.tx (cast u8 DB_REPL_OP_UPDATE) (addr g_empty_byte) 0))))
+
+(define-fn (repl-tag-delete [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)]
+                            [old-row : (Ptr Val)]) -> Unit
+  (when (or (not (repl-env-active E)) (not E.tx)) (return))
+  (if (and (repl-table-needs-old-pk tm) (!= old-row null))
+    (block
+      (var [pk : Bytes])
+      (bbuf-init (addr pk))
+      (repl-encode-old-pk tm old-row (addr pk))
+      (if tm.without-rowid
+        (mvcc_tx_idx_tag_last_write E.tx (cast u32 tm.table-id) (cast u8 DB_REPL_OP_DELETE)
+          (if (> pk.len 0) pk.ptr (addr g_empty_byte)) pk.len)
+        (mvcc_tx_tag_last_write E.tx (cast u8 DB_REPL_OP_DELETE)
+          (if (> pk.len 0) pk.ptr (addr g_empty_byte)) pk.len))
+      (bbuf-free (addr pk)))
+    (if tm.without-rowid
+      (mvcc_tx_idx_tag_last_write E.tx (cast u32 tm.table-id) (cast u8 DB_REPL_OP_DELETE)
+        (addr g_empty_byte) 0)
+      (mvcc_tx_tag_last_write E.tx (cast u8 DB_REPL_OP_DELETE) (addr g_empty_byte) 0))))
+
+(define-fn (repl-tag-pk-move [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)]
+                             [old-row : (Ptr Val)]) -> Unit
+  (when (or (not (repl-env-active E)) (not E.tx) (not tm) (not tm.without-rowid)) (return))
+  (var [pk : Bytes])
+  (bbuf-init (addr pk))
+  (repl-encode-old-pk tm old-row (addr pk))
+  (mvcc_tx_idx_tag_pk_move E.tx (cast u32 tm.table-id)
+    (if (> pk.len 0) pk.ptr (addr g_empty_byte)) pk.len)
+  (bbuf-free (addr pk)))
+
+;; ============================================================================
+;; Structured TableSchema & DDL Binary Encoders (delegated to `sql-repl-codec.rkt`)
+;; ============================================================================
+
+(define-fn (repl-encode-table-schema [tm : (Ptr TableMeta)] [table-epoch : u64]
+                                     [out : (Ptr Bytes)]) -> Unit
+  (when (and tm tm.owner)
+    (mvcc_repl_encode_table_schema tm.owner (cast u32 tm.table-id) table-epoch out)))
+
+(define-fn (repl-encode-ddl-create-table [tm : (Ptr TableMeta)] [table-epoch : u64]
+                                         [out-schema : (Ptr Bytes)]
+                                         [out-ev : (Ptr Bytes)]) -> Unit
+  (when (and tm tm.owner)
+    (mvcc_repl_encode_ddl_create_table tm.owner (cast u32 tm.table-id) table-epoch out-schema out-ev)))
+
+(define-fn (repl-stage-ddl-create-table [tx : (Ptr TxState)] [tm : (Ptr TableMeta)]) -> Unit
+  (var [sbuf : Bytes])
+  (var [ev : Bytes])
+  (bbuf-init (addr sbuf))
+  (bbuf-init (addr ev))
+  (repl-encode-ddl-create-table tm (u64 0) (addr sbuf) (addr ev))
+  (mvcc_tx_stage_repl_ddl tx (cast u8 DB_REPL_DDL_CREATE_TABLE) (cast u32 tm.table-id) (u32 0)
+    (if (> sbuf.len 0) sbuf.ptr (addr g_empty_byte)) sbuf.len
+    (if (> ev.len 0) ev.ptr (addr g_empty_byte)) ev.len)
+  (bbuf-free (addr sbuf))
+  (bbuf-free (addr ev)))
+
+(define-fn (repl-stage-ddl-drop-table [tx : (Ptr TxState)] [tid : i32] [name : (Ptr u8)]) -> Unit
+  (var [ev : Bytes])
+  (bbuf-init (addr ev))
+  (mvcc_repl_encode_ddl_drop_table (cast u32 tid)
+    (if name name (addr g_empty_byte)) (if name (strlen name) (u64 0)) (addr ev))
+  (mvcc_tx_stage_repl_ddl tx (cast u8 DB_REPL_DDL_DROP_TABLE) (cast u32 tid) (u32 0)
+    (addr g_empty_byte) 0 (if (> ev.len 0) ev.ptr (addr g_empty_byte)) ev.len)
+  (bbuf-free (addr ev)))
+
+(define-fn (repl-stage-ddl-add-col [tx : (Ptr TxState)] [ntm : (Ptr TableMeta)]
+                                   [col-idx : i32]) -> Unit
+  (var [sbuf : Bytes])
+  (var [ev : Bytes])
+  (bbuf-init (addr sbuf))
+  (bbuf-init (addr ev))
+  (when (and ntm ntm.owner)
+    (mvcc_repl_encode_ddl_add_col ntm.owner (cast u32 ntm.table-id) (cast u16 col-idx)
+      (addr sbuf) (addr ev)))
+  (mvcc_tx_stage_repl_ddl tx (cast u8 DB_REPL_DDL_ALTER_ADD_COLUMN) (cast u32 ntm.table-id) (u32 0)
+    (if (> sbuf.len 0) sbuf.ptr (addr g_empty_byte)) sbuf.len
+    (if (> ev.len 0) ev.ptr (addr g_empty_byte)) ev.len)
+  (bbuf-free (addr sbuf))
+  (bbuf-free (addr ev)))
+
+(define-fn (repl-stage-ddl-rename-col [tx : (Ptr TxState)] [ntm : (Ptr TableMeta)]
+                                      [col-idx : i32] [old-col : (Ptr u8)]
+                                      [new-col : (Ptr u8)]) -> Unit
+  (var [sbuf : Bytes])
+  (var [ev : Bytes])
+  (bbuf-init (addr sbuf))
+  (bbuf-init (addr ev))
+  (when (and ntm ntm.owner)
+    (mvcc_repl_encode_ddl_rename_col ntm.owner (cast u32 ntm.table-id) (cast u16 col-idx)
+      (if old-col old-col (addr g_empty_byte)) (if old-col (strlen old-col) (u64 0))
+      (if new-col new-col (addr g_empty_byte)) (if new-col (strlen new-col) (u64 0))
+      (addr sbuf) (addr ev)))
+  (mvcc_tx_stage_repl_ddl tx (cast u8 DB_REPL_DDL_ALTER_RENAME_COLUMN) (cast u32 ntm.table-id)
+    (u32 0) (if (> sbuf.len 0) sbuf.ptr (addr g_empty_byte)) sbuf.len
+    (if (> ev.len 0) ev.ptr (addr g_empty_byte)) ev.len)
+  (bbuf-free (addr sbuf))
+  (bbuf-free (addr ev)))
+
+(define-fn (repl-stage-ddl-rename-table [tx : (Ptr TxState)] [old-tid : i32] [new-tid : i32]
+                                        [old-name : (Ptr u8)] [ntm : (Ptr TableMeta)]) -> Unit
+  (var [sbuf : Bytes])
+  (var [ev : Bytes])
+  (bbuf-init (addr sbuf))
+  (bbuf-init (addr ev))
+  (when (and ntm ntm.owner)
+    (mvcc_repl_encode_ddl_rename_table (cast u32 old-tid) (cast u32 new-tid)
+      (if old-name old-name (addr g_empty_byte)) (if old-name (strlen old-name) (u64 0))
+      ntm.owner (addr sbuf) (addr ev)))
+  (mvcc_tx_stage_repl_ddl tx (cast u8 DB_REPL_DDL_ALTER_RENAME_TABLE) (cast u32 new-tid)
+    (cast u32 old-tid) (if (> sbuf.len 0) sbuf.ptr (addr g_empty_byte)) sbuf.len
+    (if (> ev.len 0) ev.ptr (addr g_empty_byte)) ev.len)
+  (bbuf-free (addr sbuf))
+  (bbuf-free (addr ev)))
+
+(define-fn (repl-stage-ddl-alter-table [tx : (Ptr TxState)] [ntm : (Ptr TableMeta)]
+                                       [alter-sql : (Ptr u8)]) -> Unit
+  (var [sbuf : Bytes])
+  (var [ev : Bytes])
+  (bbuf-init (addr sbuf))
+  (bbuf-init (addr ev))
+  (when (and ntm ntm.owner)
+    (mvcc_repl_encode_ddl_alter_table ntm.owner (cast u32 ntm.table-id)
+      (if alter-sql alter-sql (addr g_empty_byte))
+      (if alter-sql (strlen alter-sql) (u64 0))
+      (addr sbuf) (addr ev)))
+  (mvcc_tx_stage_repl_ddl tx (cast u8 DB_REPL_DDL_ALTER_TABLE) (cast u32 ntm.table-id)
+    (u32 0)
+    (if (> sbuf.len 0) sbuf.ptr (addr g_empty_byte)) sbuf.len
+    (if (> ev.len 0) ev.ptr (addr g_empty_byte)) ev.len)
+  (bbuf-free (addr sbuf))
+  (bbuf-free (addr ev)))
+
+(define-fn (repl-encode-ddl-create-index [tm : (Ptr TableMeta)] [table-epoch : u64]
+                                         [im : (Ptr IndexMeta)] [ev : (Ptr Bytes)]) -> Unit
+  (when im
+    (mvcc_repl_encode_ddl_create_index (cast u32 (if tm tm.table-id 0)) table-epoch im ev)))
+
+(define-fn (repl-stage-ddl-create-index [tx : (Ptr TxState)] [tm : (Ptr TableMeta)]
+                                        [im : (Ptr IndexMeta)]) -> Unit
+  (var [ev : Bytes])
+  (bbuf-init (addr ev))
+  (repl-encode-ddl-create-index tm (u64 0) im (addr ev))
+  (mvcc_tx_stage_repl_ddl tx (cast u8 DB_REPL_DDL_CREATE_INDEX) (cast u32 tm.table-id) (u32 0)
+    (addr g_empty_byte) 0 (if (> ev.len 0) ev.ptr (addr g_empty_byte)) ev.len)
+  (bbuf-free (addr ev)))
+
+(define-fn (repl-stage-ddl-drop-index [tx : (Ptr TxState)] [parent-tid : i32]
+                                      [idx-name : (Ptr u8)] [tbl-name : (Ptr u8)]) -> Unit
+  (var [ev : Bytes])
+  (bbuf-init (addr ev))
+  (mvcc_repl_encode_ddl_drop_index
+    (if idx-name idx-name (addr g_empty_byte)) (if idx-name (strlen idx-name) (u64 0))
+    (if tbl-name tbl-name (addr g_empty_byte)) (if tbl-name (strlen tbl-name) (u64 0))
+    (addr ev))
+  (mvcc_tx_stage_repl_ddl tx (cast u8 DB_REPL_DDL_DROP_INDEX) (cast u32 parent-tid) (u32 0)
+    (addr g_empty_byte) 0 (if (> ev.len 0) ev.ptr (addr g_empty_byte)) ev.len)
+  (bbuf-free (addr ev)))
+
+(define-fn (repl-encode-ddl-create-view [vm : (Ptr SqlDefinition)] [ev : (Ptr Bytes)]) -> Unit
+  (when vm (mvcc_repl_encode_ddl_create_view vm ev)))
+
+(define-fn (repl-stage-ddl-create-view [tx : (Ptr TxState)] [vm : (Ptr SqlDefinition)]) -> Unit
+  (var [ev : Bytes])
+  (bbuf-init (addr ev))
+  (repl-encode-ddl-create-view vm (addr ev))
+  (mvcc_tx_stage_repl_ddl tx (cast u8 DB_REPL_DDL_CREATE_VIEW) (u32 0) (u32 0)
+    (addr g_empty_byte) 0 (if (> ev.len 0) ev.ptr (addr g_empty_byte)) ev.len)
+  (bbuf-free (addr ev)))
+
+(define-fn (repl-stage-ddl-drop-view [tx : (Ptr TxState)] [view-name : (Ptr u8)]) -> Unit
+  (var [ev : Bytes])
+  (bbuf-init (addr ev))
+  (mvcc_repl_encode_ddl_drop_view
+    (if view-name view-name (addr g_empty_byte)) (if view-name (strlen view-name) (u64 0))
+    (addr ev))
+  (mvcc_tx_stage_repl_ddl tx (cast u8 DB_REPL_DDL_DROP_VIEW) (u32 0) (u32 0)
+    (addr g_empty_byte) 0 (if (> ev.len 0) ev.ptr (addr g_empty_byte)) ev.len)
+  (bbuf-free (addr ev)))
+
+(define-fn (repl-encode-ddl-create-type [em : (Ptr EnumMeta)] [ev : (Ptr Bytes)]) -> Unit
+  (when em
+    (mvcc_repl_encode_ddl_type (cast u8 DB_REPL_DDL_CREATE_TYPE)
+      (if em.name em.name (addr g_empty_byte)) (if em.name (strlen em.name) (u64 0))
+      (if em.sql em.sql (addr g_empty_byte)) (if em.sql (strlen em.sql) (u64 0))
+      ev)))
+
+(define-fn (repl-stage-ddl-create-type [tx : (Ptr TxState)] [em : (Ptr EnumMeta)]) -> Unit
+  (var [ev : Bytes])
+  (bbuf-init (addr ev))
+  (repl-encode-ddl-create-type em (addr ev))
+  (mvcc_tx_stage_repl_ddl tx (cast u8 DB_REPL_DDL_CREATE_TYPE) (u32 0) (u32 0)
+    (addr g_empty_byte) 0 (if (> ev.len 0) ev.ptr (addr g_empty_byte)) ev.len)
+  (bbuf-free (addr ev)))
+
+(define-fn (repl-stage-ddl-drop-type [tx : (Ptr TxState)] [type-name : (Ptr u8)]
+                                     [drop-sql : (Ptr u8)]) -> Unit
+  (var [ev : Bytes])
+  (bbuf-init (addr ev))
+  (mvcc_repl_encode_ddl_type (cast u8 DB_REPL_DDL_DROP_TYPE)
+    (if type-name type-name (addr g_empty_byte)) (if type-name (strlen type-name) (u64 0))
+    (if drop-sql drop-sql (addr g_empty_byte)) (if drop-sql (strlen drop-sql) (u64 0))
+    (addr ev))
+  (mvcc_tx_stage_repl_ddl tx (cast u8 DB_REPL_DDL_DROP_TYPE) (u32 0) (u32 0)
+    (addr g_empty_byte) 0 (if (> ev.len 0) ev.ptr (addr g_empty_byte)) ev.len)
+  (bbuf-free (addr ev)))
+
+(define-fn (repl-stage-ddl-alter-type [tx : (Ptr TxState)] [type-name : (Ptr u8)]
+                                      [alter-sql : (Ptr u8)]) -> Unit
+  (var [ev : Bytes])
+  (bbuf-init (addr ev))
+  (mvcc_repl_encode_ddl_type (cast u8 DB_REPL_DDL_ALTER_TYPE)
+    (if type-name type-name (addr g_empty_byte)) (if type-name (strlen type-name) (u64 0))
+    (if alter-sql alter-sql (addr g_empty_byte)) (if alter-sql (strlen alter-sql) (u64 0))
+    (addr ev))
+  (mvcc_tx_stage_repl_ddl tx (cast u8 DB_REPL_DDL_ALTER_TYPE) (u32 0) (u32 0)
+    (addr g_empty_byte) 0 (if (> ev.len 0) ev.ptr (addr g_empty_byte)) ev.len)
+  (bbuf-free (addr ev)))
+
+(define-fn (repl-encode-ddl-create-trigger [tr : (Ptr SqlDefinition)] [ev : (Ptr Bytes)]) -> Unit
+  (when tr (mvcc_repl_encode_ddl_create_trigger tr ev)))
+
+(define-fn (repl-stage-ddl-create-trigger [tx : (Ptr TxState)] [tr : (Ptr SqlDefinition)]) -> Unit
+  (var [ev : Bytes])
+  (bbuf-init (addr ev))
+  (repl-encode-ddl-create-trigger tr (addr ev))
+  (mvcc_tx_stage_repl_ddl tx (cast u8 DB_REPL_DDL_CREATE_TRIGGER) (u32 0) (u32 0)
+    (addr g_empty_byte) 0 (if (> ev.len 0) ev.ptr (addr g_empty_byte)) ev.len)
+  (bbuf-free (addr ev)))
+
+(define-fn (repl-stage-ddl-drop-trigger [tx : (Ptr TxState)] [trig-name : (Ptr u8)]
+                                        [tbl-name : (Ptr u8)]) -> Unit
+  (var [ev : Bytes])
+  (bbuf-init (addr ev))
+  (mvcc_repl_encode_ddl_drop_trigger
+    (if trig-name trig-name (addr g_empty_byte)) (if trig-name (strlen trig-name) (u64 0))
+    (if tbl-name tbl-name (addr g_empty_byte)) (if tbl-name (strlen tbl-name) (u64 0))
+    (addr ev))
+  (mvcc_tx_stage_repl_ddl tx (cast u8 DB_REPL_DDL_DROP_TRIGGER) (u32 0) (u32 0)
+    (addr g_empty_byte) 0 (if (> ev.len 0) ev.ptr (addr g_empty_byte)) ev.len)
+  (bbuf-free (addr ev)))
+
+;; ============================================================================
+;; C-ABI View Projections over Checked `sql-repl-codec.rkt` Owners
+;; ============================================================================
+
+(define-fn (repl-schema-fill-abi [s : (Ptr SqlReplSchema)] [out : (Ptr db_repl_table_schema)]) -> Unit
+  (memset out 0 (size-of (deref out)))
+  (set! out.table-id s.table-id)
+  (set! out.table-epoch s.table-epoch)
+  (set! out.table-name s.table-name)
+  (set! out.sql s.sql)
+  (set! out.without-rowid s.without-rowid)
+  (set! out.is-strict s.is-strict)
+  (set! out.int-pk-col s.int-pk-col)
+  (set! out.ncols (cast u32 s.cols-len))
+  (set! out.cols (if (> s.cols-len 0) s.cols-ptr null)))
+
+(define-fn (repl-ddl-fill-abi [src : (Ptr SqlReplDdlEvent)] [cache : (Ptr SqlReplSchemaCache)]
+                              [sch-buf : (Ptr db_repl_table_schema)]
+                              [out : (Ptr db_repl_ddl_event)]) -> Unit
+  (memset out 0 (size-of (deref out)))
+  (set! out.kind src.kind)
+  (set! out.table-id src.table-id)
+  (set! out.old-table-epoch src.old-table-epoch)
+  (set! out.new-table-epoch src.new-table-epoch)
+  (set! out.old-table-id src.old-table-id)
+  (set! out.object-name src.object-name)
+  (set! out.old-name src.old-name)
+  (set! out.new-name src.new-name)
+  (set! out.table-name src.table-name)
+  (set! out.sql src.sql)
+  (set! out.select-sql src.select-sql)
+  (set! out.col-index src.col-index)
+  (set! out.is-unique src.is-unique)
+  (set! out.timing src.timing)
+  (set! out.event src.event)
+  (set! out.n-index-cols (cast u32 src.index-cols-len))
+  (set! out.index-cols (if (> src.index-cols-len 0) src.index-cols-ptr null))
+  (when src.has-schema
+    (var [ps : (Ptr SqlReplSchema)] (mvcc_repl_cache_find cache src.schema-epoch))
+    (when ps
+      (repl-schema-fill-abi ps sch-buf)
+      (set! out.schema sch-buf))))
+
+;; ============================================================================
+;; Internal Table Helpers (`__mvcc_repl_meta`, `_slots`, `_schemas`, `_log`)
+;; ============================================================================
+
+(define-fn (repl-sync-for-read [sdb : (Ptr SharedDb)]) -> i32
+  (when (not sdb) (return DB_MISUSE))
+  (when sdb.is-object (return (sqlite-rc-to-db-rc (shared-db-sync-object-if-stale sdb))))
+  (when sdb.is-cow (shared-db-sync-cow-if-needed sdb))
+  (return DB_OK))
+
+(define-callback (repl-scan-list-on-row [vctx : (Ptr u8)] [key : i64] [val : (Ptr u8)]
+                                        [vlen : u64]) -> Unit
+  (var [sl : (Ptr ReplScanList)] (cast (Ptr ReplScanList) vctx))
+  (when sl.base.stop (return))
+  (when (not (mvcc_repl_scan_push (addr sl.list) key
+               (if (and (> vlen 0) val) val (addr g_empty_byte)) vlen))
+    (set! sl.base.stop 1)))
+
+(define-fn (repl-scan-list-init [sl : (Ptr ReplScanList)]) -> Unit
+  (memset sl 0 (size-of (deref sl)))
+  (scan-cb-init (addr sl.base) repl-scan-list-on-row)
+  (mvcc_repl_scan_init (addr sl.list) (u64 0) (u64 0)))
+
+(define-fn (repl-scan-list-free [sl : (Ptr ReplScanList)]) -> Unit
+  (mvcc_repl_scan_drop (addr sl.list)))
+
+(define-fn (repl-fnv1a-63 [p : (Ptr u8)] [n : u64]) -> i64
+  (return (mvcc_repl_fnv1a_63 (if p p (addr g_empty_byte)) n)))
+
+(define-fn (repl-encode-slot-val [confirmed : u64] [snapshot : u64] [flags : u32]
+                                 [name : (Ptr u8)] [out : (Ptr Bytes)]) -> Unit
+  (mvcc_repl_slot_encode confirmed snapshot flags
+    (if name name (addr g_empty_byte)) (if name (strlen name) (u64 0)) out))
+
+(define-fn (repl-decode-slot-val [buf : (Ptr u8)] [len : u64]
+                                 [out-confirmed : (Ptr u64)] [out-snapshot : (Ptr u64)]
+                                 [out-flags : (Ptr u32)] [out-name : (Ptr (Ptr u8))]
+                                 [out-nlen : (Ptr u64)]) -> bool
+  (when (not buf) (return #f))
+  (var [c : u64] 0)
+  (var [s : u64] 0)
+  (var [f : u32] 0)
+  (var [noff : u64] 0)
+  (var [nlen : u64] 0)
+  (when (not (mvcc_repl_slot_decode buf len (addr c) (addr s) (addr f) (addr noff) (addr nlen)))
+    (return #f))
+  (when out-confirmed (set! (deref out-confirmed) c))
+  (when out-snapshot (set! (deref out-snapshot) s))
+  (when out-flags (set! (deref out-flags) f))
+  (when out-name (set! (deref out-name) (+ buf noff)))
+  (when out-nlen (set! (deref out-nlen) nlen))
+  (return #t))
+
+(define-fn (repl-find-slot-in-tx [tx : (Ptr TxState)] [slots-tid : u32] [name : (Ptr u8)]
+                                 [out-key : (Ptr i64)] [out-confirmed : (Ptr u64)]
+                                 [out-snapshot : (Ptr u64)] [out-flags : (Ptr u32)]) -> bool
+  (var [nlen : u64] (strlen name))
+  (var [sl : ReplScanList])
+  (repl-scan-list-init (addr sl))
+  (mvcc_tx_scan_range tx slots-tid (i64 0) INT64_MAX (cast (Ptr u8) (addr sl)))
+  (var [found : bool] #f)
+  (for ((var [i : u64] 0) (< i sl.list.rows-len) (inc! i))
+    (var [row : (Ptr SqlReplRawRow)] (addr (at sl.list.rows-ptr i)))
+    (var [c : u64] 0)
+    (var [s : u64] 0)
+    (var [f : u32] 0)
+    (var [np : (Ptr u8)] null)
+    (var [nl : u64] 0)
+    (when (and (repl-decode-slot-val row.data.ptr row.data.len
+                 (addr c) (addr s) (addr f) (addr np) (addr nl))
+               (= nl nlen)
+               (or (= nl 0) (= (memcmp np name nl) 0)))
+      (when out-key (set! (deref out-key) row.key))
+      (when out-confirmed (set! (deref out-confirmed) c))
+      (when out-snapshot (set! (deref out-snapshot) s))
+      (when out-flags (set! (deref out-flags) f))
+      (set! found #t)
+      (break)))
+  (repl-scan-list-free (addr sl))
+  (return found))
+
+(define-fn (repl-read-db-id-tx [tx : (Ptr TxState)] [meta-tid : u32] [out-id : (Ptr u8)]) -> bool
+  (var [sbuf : Bytes])
+  (bbuf-init (addr sbuf))
+  (var [grc : i32] (mvcc_tx_get_bytes tx meta-tid (i64 1) (addr sbuf)))
+  (var [ok : bool] #f)
+  (when (and (= grc 1) (>= sbuf.len (u64 16)))
+    (memcpy out-id sbuf.ptr 16)
+    (set! ok #t))
+  (bbuf-free (addr sbuf))
+  (return ok))
+
+;; Ensure `__mvcc_repl_{meta,slots,schemas,log}` exist inside `tx`, initialize `db_id`,
+;; and seed `__mvcc_repl_schemas` with every active user table's current schema epoch.
+(define-fn (repl-ensure-tables-on-tx [sdb : (Ptr SharedDb)] [tx : (Ptr TxState)]
+                                     [cat : (Ptr CatalogSnap)]
+                                     [out-meta : (Ptr u32)] [out-slots : (Ptr u32)]
+                                     [out-schemas : (Ptr u32)] [out-log : (Ptr u32)]
+                                     [out-db-id : (Ptr u8)]
+                                     [out-created-ddl : (Ptr bool)]) -> i32
+  (when out-created-ddl (set! (deref out-created-ddl) #f))
+  (var [prev-supp : i32] (mvcc_tx_set_repl_suppress tx 1))
+  (var [mt : i32] (mvcc_tx_find_table tx "__mvcc_repl_meta" (u64 16)))
+  (when (< mt 0)
+    (set! mt (mvcc_tx_stage_create_table sdb.engine tx "__mvcc_repl_meta" (u64 16)
+               (addr g_empty_byte) 0))
+    (when (< mt 0)
+      (mvcc_tx_set_repl_suppress tx prev-supp)
+      (return DB_ERROR))
+    (when out-created-ddl (set! (deref out-created-ddl) #t)))
+  (var [st : i32] (mvcc_tx_find_table tx "__mvcc_repl_slots" (u64 17)))
+  (when (< st 0)
+    (set! st (mvcc_tx_stage_create_table sdb.engine tx "__mvcc_repl_slots" (u64 17)
+               (addr g_empty_byte) 0))
+    (when (< st 0)
+      (mvcc_tx_set_repl_suppress tx prev-supp)
+      (return DB_ERROR))
+    (when out-created-ddl (set! (deref out-created-ddl) #t)))
+  (var [sct : i32] (mvcc_tx_find_table tx "__mvcc_repl_schemas" (u64 19)))
+  (when (< sct 0)
+    (set! sct (mvcc_tx_stage_create_table sdb.engine tx "__mvcc_repl_schemas" (u64 19)
+                (addr g_empty_byte) 0))
+    (when (< sct 0)
+      (mvcc_tx_set_repl_suppress tx prev-supp)
+      (return DB_ERROR))
+    (when out-created-ddl (set! (deref out-created-ddl) #t)))
+  (var [lt : i32] (mvcc_tx_find_table tx "__mvcc_repl_log" (u64 15)))
+  (when (< lt 0)
+    (set! lt (mvcc_tx_stage_create_table sdb.engine tx "__mvcc_repl_log" (u64 15)
+               (addr g_empty_byte) 0))
+    (when (< lt 0)
+      (mvcc_tx_set_repl_suppress tx prev-supp)
+      (return DB_ERROR))
+    (when out-created-ddl (set! (deref out-created-ddl) #t)))
+  ;; Ensure random 16-byte db_id exists at key 1 of `__mvcc_repl_meta`
+  (var [idbuf : (Array u8 16)] (init 0))
+  (when (not (repl-read-db-id-tx tx (cast u32 mt) idbuf))
+    (var [r0 : u64] (mvcc_random_u64))
+    (var [r1 : u64] (mvcc_random_u64))
+    (when (and (= r0 0) (= r1 0)) (set! r0 (u64 1)))
+    (for ((var [bi : i32] 0) (< bi 8) (inc! bi))
+      (set! (at idbuf bi) (cast u8 (shr r0 (cast u64 (* (- 7 bi) 8)))))
+      (set! (at idbuf (+ bi 8)) (cast u8 (shr r1 (cast u64 (* (- 7 bi) 8))))))
+    (var [prc : i32] (mvcc_tx_put tx (cast u32 mt) (i64 1) idbuf (u64 16)))
+    (when (!= prc 0)
+      (mvcc_tx_set_repl_suppress tx prev-supp)
+      (return DB_ERROR)))
+  (when out-db-id (memcpy out-db-id idbuf 16))
+  ;; Seed `__mvcc_repl_schemas` with every active user table's current schema epoch
+  (when cat
+    (for ((var [t : i32] 0) (< t cat.cap-tables) (inc! t))
+      (var [tm : (Ptr TableMeta)] (at cat.tables t))
+      (when (or (not tm) (repl-is-internal-cstr tm.lower-name)) (continue))
+      (var [ep : u64] (mvcc_tx_table_epoch tx (cast u32 tm.table-id)))
+      (when (= ep 0) (continue))
+      (var [probe : (Array u8 16)])
+      (var [plen : u64] 0)
+      (var [exists : i32] (mvcc_tx_get tx (cast u32 sct) (cast i64 ep) probe (size-of probe) (addr plen)))
+      (when (= exists 0)
+        (var [ent : Bytes])
+        (bbuf-init (addr ent))
+        (var [z8 : (Array u8 8)] (init 0))
+        (bbuf-append (addr ent) z8 8)  ;; retired_lsn = 0 (active)
+        (repl-encode-table-schema tm ep (addr ent))
+        (mvcc_tx_put tx (cast u32 sct) (cast i64 ep) ent.ptr ent.len)
+        (bbuf-free (addr ent)))))
+  (mvcc_tx_set_repl_suppress tx prev-supp)
+  (when out-meta (set! (deref out-meta) (cast u32 mt)))
+  (when out-slots (set! (deref out-slots) (cast u32 st)))
+  (when out-schemas (set! (deref out-schemas) (cast u32 sct)))
+  (when out-log (set! (deref out-log) (cast u32 lt)))
+  (return DB_OK))
+
+;; Commit a suppressed replication admin transaction while caller holds `ddl-exec-lock sdb`.
+;; Returns 0 on success, 1 on conflict (caller should sync & retry), < 0 on I/O error.
+(define-fn (repl-commit-locked-tx [sdb : (Ptr SharedDb)] [tx : (Ptr TxState)]
+                                  [sync-schema-epoch : bool] [out-ver : (Ptr u64)]) -> i32
+  (var [nv : u64] 0)
+  (var [dirty-before : u64] 0)
+  (when sdb.is-object
+    (shared-db-obj-flush-lock sdb)
+    (set! dirty-before (atomic-load (addr sdb.obj-dirty-commits) acquire)))
+  (set! (deref (os_error_ptr)) 0)
+  (mvcc_io_clear_page_err)
+  (var [crc : i32] (mvcc_engine_commit_cow sdb.engine tx (addr nv)))
+  (var [perr : i32] (if (< crc 0) (mvcc_io_take_page_err) 0))
+  (mvcc_io_clear_page_err)
+  (when sdb.is-object
+    (when (and (= crc 0) (> dirty-before (u64 0)))
+      (atomic-fetch-sub! (addr sdb.obj-dirty-commits) dirty-before acq-rel))
+    (shared-db-obj-flush-unlock sdb))
+  (when (= crc 0)
+    (when (and sync-schema-epoch sdb.is-cow)
+      (atomic-store! (addr sdb.last-schema-epoch) (mvcc_engine_schema_epoch sdb.engine) release))
+    (when out-ver (set! (deref out-ver) nv))
+    (return 0))
+  (when (> crc 0) (return 1))
+  (when (= perr 1) (return -2))
+  (return -1))
+
+;; ============================================================================
+;; Publisher Slot Management & Log Pruning C-ABI
+;; ============================================================================
+
+(export-c (db_repl_durable_lsn [engine : (Ptr db_engine)] [flags : u32]) -> u64
+  (when (or (not engine) (not engine.sdb) (not engine.sdb.engine)) (return (u64 0)))
+  (repl-sync-for-read engine.sdb)
+  (var [strict : i32] (if (bitand flags (u32 DB_REPL_READ_STRICT_SYNCED)) 1 0))
+  (return (mvcc_engine_durable_lsn engine.sdb.engine strict)))
+
+(export-c (db_repl_db_id [engine : (Ptr db_engine)] [out-db-id : (Ptr u8)]) -> i32
+  (when (or (not engine) (not engine.sdb) (not engine.sdb.engine) (not out-db-id))
+    (return DB_MISUSE))
+  (var [sdb : (Ptr SharedDb)] engine.sdb)
+  (var [syrc : i32] (repl-sync-for-read sdb))
+  (when (!= syrc DB_OK) (return syrc))
+  (var [stripe : u8] 0)
+  (var [tx : (Ptr TxState)] (engine-tx-begin sdb 1 (addr stripe)))
+  (when (not tx) (return (sqlite-rc-to-db-rc (take-tx-begin-err null))))
+  (var [mt : i32] (mvcc_tx_find_table tx "__mvcc_repl_meta" (u64 16)))
+  (var [rc : i32] DB_NOTFOUND)
+  (when (and (>= mt 0) (repl-read-db-id-tx tx (cast u32 mt) out-db-id))
+    (set! rc DB_OK))
+  (engine-tx-free sdb tx stripe)
+  (return rc))
+
+(export-c (db_repl_slot_create [engine : (Ptr db_engine)] [name : (Ptr u8)]
+                               [opts : (Ptr db_repl_slot_opts)]
+                               [out-info : (Ptr db_repl_slot_info)]) -> i32
+  (when (or (not engine) (not engine.sdb) (not engine.sdb.engine) (not name) (= (at name 0) 0))
+    (return DB_MISUSE))
+  (var [sdb : (Ptr SharedDb)] engine.sdb)
+  (when (or sdb.is-readonly (!= (bitand engine.open-flags SQLITE_OPEN_READONLY) 0))
+    (return DB_READONLY))
+  (var [sflags : u32] (if opts opts.flags (u32 DB_REPL_SLOT_INCLUDE_ALL_DDL)))
+  (ddl-exec-lock sdb)
+  (when sdb.is-object
+    (var [flrc : i32] (shared-db-flush-object-ex sdb #t #t))
+    (when (!= flrc SQLITE_OK)
+      (commit-exec-unlock sdb)
+      (return (sqlite-rc-to-db-rc flrc)))
+    (var [syrc : i32] (shared-db-sync-object-remote sdb null))
+    (when (!= syrc SQLITE_OK)
+      (commit-exec-unlock sdb)
+      (return (sqlite-rc-to-db-rc syrc))))
+  (when (and sdb.is-cow (not sdb.is-object)) (shared-db-sync-cow-if-needed sdb))
+  (var [rc : i32] DB_OK)
+  (var [published : bool] #f)
+  (var [res-info : db_repl_slot_info])
+  (memset (addr res-info) 0 (size-of res-info))
+  (for ((var [attempt : i32] 0) (< attempt 4) (inc! attempt))
+    (var [stripe : u8] 0)
+    (var [tx : (Ptr TxState)] (engine-tx-begin sdb 0 (addr stripe)))
+    (when (not tx)
+      (set! rc (sqlite-rc-to-db-rc (take-tx-begin-err null)))
+      (break))
+    (mvcc_tx_set_repl_suppress tx 1)
+    (var [mt : u32] 0)
+    (var [st : u32] 0)
+    (var [sct : u32] 0)
+    (var [lt : u32] 0)
+    (var [created-ddl : bool] #f)
+    (var [erc : i32]
+      (repl-ensure-tables-on-tx sdb tx sdb.current-cat (addr mt) (addr st) (addr sct) (addr lt)
+        res-info.db-id (addr created-ddl)))
+    (when (!= erc DB_OK)
+      (engine-tx-free sdb tx stripe)
+      (set! rc erc)
+      (break))
+    (when (repl-find-slot-in-tx tx st name null null null null)
+      (engine-tx-free sdb tx stripe)
+      (set! rc DB_CONSTRAINT)
+      (break))
+    ;; Pick collision-free slot key
+    (var [skey : i64] (repl-fnv1a-63 name (strlen name)))
+    (var [pbuf : (Array u8 16)])
+    (var [plen : u64] 0)
+    (while (!= (mvcc_tx_get tx st skey pbuf (size-of pbuf) (addr plen)) 0)
+      (inc! skey)
+      (when (<= skey 0) (set! skey (i64 1))))
+    (var [base-lsn : u64] (mvcc_tx_snap_ver tx))
+    (var [snap-lsn : u64] (+ base-lsn (u64 1)))
+    (var [sval : Bytes])
+    (bbuf-init (addr sval))
+    (repl-encode-slot-val base-lsn snap-lsn sflags name (addr sval))
+    (var [prc : i32] (mvcc_tx_put tx st skey sval.ptr sval.len))
+    (bbuf-free (addr sval))
+    (when (!= prc 0)
+      (engine-tx-free sdb tx stripe)
+      (set! rc DB_ERROR)
+      (break))
+    (var [nv : u64] 0)
+    (var [crc : i32] (repl-commit-locked-tx sdb tx created-ddl (addr nv)))
+    (engine-tx-free sdb tx stripe)
+    (when (= crc 0)
+      (set! res-info.snapshot-lsn snap-lsn)
+      (set! res-info.confirmed-lsn base-lsn)
+      (set! res-info.flags sflags)
+      (set! published #t)
+      (set! rc DB_OK)
+      (break))
+    (if (= crc 1)
+      (block
+        (set! rc DB_CONFLICT)
+        (if sdb.is-object
+          (shared-db-sync-object-remote sdb null)
+          (when sdb.is-cow (shared-db-sync-cow-if-needed sdb))))
+      (block
+        (set! rc (if (= crc -2) DB_CORRUPT DB_ERROR))
+        (break))))
+  (commit-exec-unlock sdb)
+  (when (and sdb.is-object published (= rc DB_OK))
+    (shared-db-note-local-publish sdb))
+  (when (and (= rc DB_OK) out-info)
+    (set! (deref out-info) res-info))
+  (return rc))
+
+(export-c (db_repl_slot_get [engine : (Ptr db_engine)] [name : (Ptr u8)]
+                            [out-info : (Ptr db_repl_slot_info)]) -> i32
+  (when (or (not engine) (not engine.sdb) (not engine.sdb.engine) (not name) (not out-info))
+    (return DB_MISUSE))
+  (var [sdb : (Ptr SharedDb)] engine.sdb)
+  (var [syrc : i32] (repl-sync-for-read sdb))
+  (when (!= syrc DB_OK) (return syrc))
+  (var [stripe : u8] 0)
+  (var [tx : (Ptr TxState)] (engine-tx-begin sdb 1 (addr stripe)))
+  (when (not tx) (return (sqlite-rc-to-db-rc (take-tx-begin-err null))))
+  (var [st : i32] (mvcc_tx_find_table tx "__mvcc_repl_slots" (u64 17)))
+  (var [mt : i32] (mvcc_tx_find_table tx "__mvcc_repl_meta" (u64 16)))
+  (var [rc : i32] DB_NOTFOUND)
+  (when (>= st 0)
+    (var [clsn : u64] 0)
+    (var [slsn : u64] 0)
+    (var [flg : u32] 0)
+    (when (repl-find-slot-in-tx tx (cast u32 st) name null (addr clsn) (addr slsn) (addr flg))
+      (memset out-info 0 (size-of (deref out-info)))
+      (when (>= mt 0) (repl-read-db-id-tx tx (cast u32 mt) out-info.db-id))
+      (set! out-info.confirmed-lsn clsn)
+      (set! out-info.snapshot-lsn slsn)
+      (set! out-info.flags flg)
+      (set! rc DB_OK)))
+  (engine-tx-free sdb tx stripe)
+  (return rc))
+
+(export-c (db_repl_slot_drop [engine : (Ptr db_engine)] [name : (Ptr u8)]) -> i32
+  (when (or (not engine) (not engine.sdb) (not engine.sdb.engine) (not name) (= (at name 0) 0))
+    (return DB_MISUSE))
+  (var [sdb : (Ptr SharedDb)] engine.sdb)
+  (when (or sdb.is-readonly (!= (bitand engine.open-flags SQLITE_OPEN_READONLY) 0))
+    (return DB_READONLY))
+  (ddl-exec-lock sdb)
+  (when sdb.is-object
+    (var [flrc : i32] (shared-db-flush-object-ex sdb #t #t))
+    (when (!= flrc SQLITE_OK)
+      (commit-exec-unlock sdb)
+      (return (sqlite-rc-to-db-rc flrc)))
+    (var [syrc : i32] (shared-db-sync-object-remote sdb null))
+    (when (!= syrc SQLITE_OK)
+      (commit-exec-unlock sdb)
+      (return (sqlite-rc-to-db-rc syrc))))
+  (when (and sdb.is-cow (not sdb.is-object)) (shared-db-sync-cow-if-needed sdb))
+  (var [rc : i32] DB_OK)
+  (var [published : bool] #f)
+  (for ((var [attempt : i32] 0) (< attempt 4) (inc! attempt))
+    (var [stripe : u8] 0)
+    (var [tx : (Ptr TxState)] (engine-tx-begin sdb 0 (addr stripe)))
+    (when (not tx)
+      (set! rc (sqlite-rc-to-db-rc (take-tx-begin-err null)))
+      (break))
+    (mvcc_tx_set_repl_suppress tx 1)
+    (var [st : i32] (mvcc_tx_find_table tx "__mvcc_repl_slots" (u64 17)))
+    (var [skey : i64] 0)
+    (when (or (< st 0) (not (repl-find-slot-in-tx tx (cast u32 st) name (addr skey) null null null)))
+      (engine-tx-free sdb tx stripe)
+      (set! rc DB_NOTFOUND)
+      (break))
+    (when (!= (mvcc_tx_delete tx (cast u32 st) skey) 0)
+      (engine-tx-free sdb tx stripe)
+      (set! rc DB_ERROR)
+      (break))
+    (var [nv : u64] 0)
+    (var [crc : i32] (repl-commit-locked-tx sdb tx #f (addr nv)))
+    (engine-tx-free sdb tx stripe)
+    (when (= crc 0)
+      (set! published #t)
+      (set! rc DB_OK)
+      (break))
+    (if (= crc 1)
+      (block
+        (set! rc DB_CONFLICT)
+        (if sdb.is-object
+          (shared-db-sync-object-remote sdb null)
+          (when sdb.is-cow (shared-db-sync-cow-if-needed sdb))))
+      (block
+        (set! rc (if (= crc -2) DB_CORRUPT DB_ERROR))
+        (break))))
+  (commit-exec-unlock sdb)
+  (when (and sdb.is-object published (= rc DB_OK))
+    (shared-db-note-local-publish sdb))
+  (return rc))
+
+(export-c (db_repl_slot_advance [engine : (Ptr db_engine)] [name : (Ptr u8)]
+                                [confirmed-lsn : u64]) -> i32
+  (when (or (not engine) (not engine.sdb) (not engine.sdb.engine) (not name) (= (at name 0) 0))
+    (return DB_MISUSE))
+  (var [sdb : (Ptr SharedDb)] engine.sdb)
+  (when (or sdb.is-readonly (!= (bitand engine.open-flags SQLITE_OPEN_READONLY) 0))
+    (return DB_READONLY))
+  (ddl-exec-lock sdb)
+  (when sdb.is-object
+    (var [flrc : i32] (shared-db-flush-object-ex sdb #t #t))
+    (when (!= flrc SQLITE_OK)
+      (commit-exec-unlock sdb)
+      (return (sqlite-rc-to-db-rc flrc)))
+    (var [syrc : i32] (shared-db-sync-object-remote sdb null))
+    (when (!= syrc SQLITE_OK)
+      (commit-exec-unlock sdb)
+      (return (sqlite-rc-to-db-rc syrc))))
+  (when (and sdb.is-cow (not sdb.is-object)) (shared-db-sync-cow-if-needed sdb))
+  (var [rc : i32] DB_OK)
+  (var [published : bool] #f)
+  (for ((var [attempt : i32] 0) (< attempt 4) (inc! attempt))
+    (var [stripe : u8] 0)
+    (var [tx : (Ptr TxState)] (engine-tx-begin sdb 0 (addr stripe)))
+    (when (not tx)
+      (set! rc (sqlite-rc-to-db-rc (take-tx-begin-err null)))
+      (break))
+    (mvcc_tx_set_repl_suppress tx 1)
+    (var [st : i32] (mvcc_tx_find_table tx "__mvcc_repl_slots" (u64 17)))
+    (var [skey : i64] 0)
+    (var [old-clsn : u64] 0)
+    (var [slsn : u64] 0)
+    (var [sflg : u32] 0)
+    (when (or (< st 0)
+              (not (repl-find-slot-in-tx tx (cast u32 st) name (addr skey)
+                     (addr old-clsn) (addr slsn) (addr sflg))))
+      (engine-tx-free sdb tx stripe)
+      (set! rc DB_NOTFOUND)
+      (break))
+    (when (<= confirmed-lsn old-clsn)
+      (engine-tx-free sdb tx stripe)
+      (set! rc DB_OK)
+      (break))
+    (var [sval : Bytes])
+    (bbuf-init (addr sval))
+    (repl-encode-slot-val confirmed-lsn slsn sflg name (addr sval))
+    (var [prc : i32] (mvcc_tx_put tx (cast u32 st) skey sval.ptr sval.len))
+    (bbuf-free (addr sval))
+    (when (!= prc 0)
+      (engine-tx-free sdb tx stripe)
+      (set! rc DB_ERROR)
+      (break))
+    (var [nv : u64] 0)
+    (var [crc : i32] (repl-commit-locked-tx sdb tx #f (addr nv)))
+    (engine-tx-free sdb tx stripe)
+    (when (= crc 0)
+      (set! published #t)
+      (set! rc DB_OK)
+      (break))
+    (if (= crc 1)
+      (block
+        (set! rc DB_CONFLICT)
+        (if sdb.is-object
+          (shared-db-sync-object-remote sdb null)
+          (when sdb.is-cow (shared-db-sync-cow-if-needed sdb))))
+      (block
+        (set! rc (if (= crc -2) DB_CORRUPT DB_ERROR))
+        (break))))
+  (commit-exec-unlock sdb)
+  (when (and sdb.is-object published (= rc DB_OK))
+    (shared-db-note-local-publish sdb))
+  (return rc))
+
+(export-c (db_repl_prune [engine : (Ptr db_engine)] [out-deleted : (Ptr u64)]) -> i32
+  (when out-deleted (set! (deref out-deleted) 0))
+  (when (or (not engine) (not engine.sdb) (not engine.sdb.engine)) (return DB_MISUSE))
+  (var [sdb : (Ptr SharedDb)] engine.sdb)
+  (when (or sdb.is-readonly (!= (bitand engine.open-flags SQLITE_OPEN_READONLY) 0))
+    (return DB_READONLY))
+  (ddl-exec-lock sdb)
+  (when sdb.is-object
+    (var [flrc : i32] (shared-db-flush-object-ex sdb #t #t))
+    (when (!= flrc SQLITE_OK)
+      (commit-exec-unlock sdb)
+      (return (sqlite-rc-to-db-rc flrc)))
+    (var [syrc : i32] (shared-db-sync-object-remote sdb null))
+    (when (!= syrc SQLITE_OK)
+      (commit-exec-unlock sdb)
+      (return (sqlite-rc-to-db-rc syrc))))
+  (when (and sdb.is-cow (not sdb.is-object)) (shared-db-sync-cow-if-needed sdb))
+  (var [rc : i32] DB_OK)
+  (var [deleted : u64] 0)
+  (var [published : bool] #f)
+  (for ((var [attempt : i32] 0) (< attempt 4) (inc! attempt))
+    (var [stripe : u8] 0)
+    (var [tx : (Ptr TxState)] (engine-tx-begin sdb 0 (addr stripe)))
+    (when (not tx)
+      (set! rc (sqlite-rc-to-db-rc (take-tx-begin-err null)))
+      (break))
+    (mvcc_tx_set_repl_suppress tx 1)
+    (var [st : i32] (mvcc_tx_find_table tx "__mvcc_repl_slots" (u64 17)))
+    (var [lt : i32] (mvcc_tx_find_table tx "__mvcc_repl_log" (u64 15)))
+    (var [sct : i32] (mvcc_tx_find_table tx "__mvcc_repl_schemas" (u64 19)))
+    (when (and (< lt 0) (< sct 0))
+      (engine-tx-free sdb tx stripe)
+      (set! rc DB_OK)
+      (break))
+    ;; Compute `prune_lsn = min(confirmed_lsn)` across all slots (or `snap_ver` if 0 slots)
+    (var [prune-lsn : u64] (mvcc_tx_snap_ver tx))
+    (when (>= st 0)
+      (var [slots : ReplScanList])
+      (repl-scan-list-init (addr slots))
+      (mvcc_tx_scan_range tx (cast u32 st) (i64 0) INT64_MAX (cast (Ptr u8) (addr slots)))
+      (when (> slots.list.rows-len 0)
+        (var [has-min : bool] #f)
+        (var [min-lsn : u64] (u64 0))
+        (for ((var [i : u64] 0) (< i slots.list.rows-len) (inc! i))
+          (var [srow : (Ptr SqlReplRawRow)] (addr (at slots.list.rows-ptr i)))
+          (var [clsn : u64] 0)
+          (when (repl-decode-slot-val srow.data.ptr srow.data.len
+                  (addr clsn) null null null null)
+            (when (or (not has-min) (< clsn min-lsn))
+              (set! min-lsn clsn)
+              (set! has-min #t))))
+        (when has-min (set! prune-lsn min-lsn)))
+      (repl-scan-list-free (addr slots)))
+    (var [ndel : u64] 0)
+    (when (and (>= lt 0) (> prune-lsn 0))
+      (var [logs : ReplScanList])
+      (repl-scan-list-init (addr logs))
+      (mvcc_tx_scan_range tx (cast u32 lt) (i64 0) (repl-log-key prune-lsn (u64 #xFFFF))
+        (cast (Ptr u8) (addr logs)))
+      (for ((var [i : u64] 0) (< i logs.list.rows-len) (inc! i))
+        (when (= (mvcc_tx_delete tx (cast u32 lt) (field (at logs.list.rows-ptr i) key)) 0)
+          (inc! ndel)))
+      (repl-scan-list-free (addr logs)))
+    (when (and (>= sct 0) (> prune-lsn 0))
+      (var [schs : ReplScanList])
+      (repl-scan-list-init (addr schs))
+      (mvcc_tx_scan_range tx (cast u32 sct) (i64 0) INT64_MAX (cast (Ptr u8) (addr schs)))
+      (for ((var [i : u64] 0) (< i schs.list.rows-len) (inc! i))
+        (var [rrow : (Ptr SqlReplRawRow)] (addr (at schs.list.rows-ptr i)))
+        (when (>= rrow.data.len (u64 8))
+          (var [ret-lsn : u64] (repl-read-be64 rrow.data.ptr 0))
+          (when (and (> ret-lsn 0) (<= ret-lsn prune-lsn))
+            (when (= (mvcc_tx_delete tx (cast u32 sct) rrow.key) 0)
+              (inc! ndel)))))
+      (repl-scan-list-free (addr schs)))
+    (when (= ndel 0)
+      (engine-tx-free sdb tx stripe)
+      (set! deleted 0)
+      (set! rc DB_OK)
+      (break))
+    (var [nv : u64] 0)
+    (var [crc : i32] (repl-commit-locked-tx sdb tx #f (addr nv)))
+    (engine-tx-free sdb tx stripe)
+    (when (= crc 0)
+      (set! deleted ndel)
+      (set! published #t)
+      (set! rc DB_OK)
+      (break))
+    (if (= crc 1)
+      (block
+        (set! rc DB_CONFLICT)
+        (if sdb.is-object
+          (shared-db-sync-object-remote sdb null)
+          (when sdb.is-cow (shared-db-sync-cow-if-needed sdb))))
+      (block
+        (set! rc (if (= crc -2) DB_CORRUPT DB_ERROR))
+        (break))))
+  (commit-exec-unlock sdb)
+  (when (and sdb.is-object published (= rc DB_OK))
+    (shared-db-note-local-publish sdb))
+  (when out-deleted (set! (deref out-deleted) deleted))
+  (return rc))
+
+;; ============================================================================
+;; Consistent Wait-Free MVCC Snapshot Backfill (`db_repl_snapshot_*`)
+;; ============================================================================
+
+(export-c (db_repl_snapshot_open [engine : (Ptr db_engine)] [slot-name : (Ptr u8)]
+                                 [out-snap : (Ptr (Ptr db_repl_snapshot))]) -> i32
+  (when (or (not engine) (not engine.sdb) (not engine.sdb.engine) (not out-snap))
+    (return DB_MISUSE))
+  (set! (deref out-snap) null)
+  (var [sdb : (Ptr SharedDb)] engine.sdb)
+  (var [syrc : i32] (repl-sync-for-read sdb))
+  (when (!= syrc DB_OK) (return syrc))
+  (var [cat : (Ptr CatalogSnap)] null)
+  (var [stripe : u8] 0)
+  (var [tx : (Ptr TxState)] (ic-open-snapshot sdb (addr cat) (addr stripe)))
+  (when (or (not tx) (not cat))
+    (when tx (engine-tx-free sdb tx stripe))
+    (when cat (catalog-snap-release cat))
+    (return (sqlite-rc-to-db-rc (take-tx-begin-err null))))
+  (var [sflags : u32] (u32 DB_REPL_SLOT_INCLUDE_ALL_DDL))
+  (when (and slot-name (!= (at slot-name 0) 0))
+    (var [st : i32] (mvcc_tx_find_table tx "__mvcc_repl_slots" (u64 17)))
+    (when (or (< st 0)
+              (not (repl-find-slot-in-tx tx (cast u32 st) slot-name null null null (addr sflags))))
+      (engine-tx-free sdb tx stripe)
+      (catalog-snap-release cat)
+      (return DB_NOTFOUND)))
+  (var [snap : (Ptr db_repl_snapshot)]
+    (cast (Ptr db_repl_snapshot) (xcalloc 1 (sizeof db_repl_snapshot))))
+  (set! snap.sdb sdb)
+  (set! snap.tx tx)
+  (set! snap.tx-stripe stripe)
+  (set! snap.cat cat)
+  (set! snap.snapshot-lsn (mvcc_tx_snap_ver tx))
+  (set! snap.flags sflags)
+  (var [mt : i32] (mvcc_tx_find_table tx "__mvcc_repl_meta" (u64 16)))
+  (when (>= mt 0) (repl-read-db-id-tx tx (cast u32 mt) snap.db-id))
+  ;; Count and pre-encode every active user table schema at this snapshot
+  (var [nt : i32] 0)
+  (for ((var [t : i32] 0) (< t cat.cap-tables) (inc! t))
+    (var [tm : (Ptr TableMeta)] (at cat.tables t))
+    (when (and tm (not (repl-is-internal-cstr tm.lower-name))) (inc! nt)))
+  (when (> nt 0)
+    (mvcc_scratch_u64_zero (addr snap.tables-buf) (* (cast u64 nt) (sizeof ReplSnapTable)))
+    (set! snap.tables (cast (Ptr ReplSnapTable) snap.tables-buf.ptr))
+    (for ((var [t : i32] 0) (< t cat.cap-tables) (inc! t))
+      (var [tm : (Ptr TableMeta)] (at cat.tables t))
+      (when (or (not tm) (repl-is-internal-cstr tm.lower-name)) (continue))
+      (var [ep : u64] (mvcc_tx_table_epoch tx (cast u32 tm.table-id)))
+      (when (= ep 0) (set! ep (+ (cast u64 tm.table-id) (u64 1))))
+      (var [stbl : (Ptr ReplSnapTable)] (addr (at snap.tables (post-inc! snap.n-tables))))
+      (set! stbl.table-id (cast u32 tm.table-id))
+      (set! stbl.table-epoch ep)
+      (bbuf-init (addr stbl.schema-buf))
+      (bbuf-init (addr stbl.ddl-buf))
+      (repl-encode-ddl-create-table tm ep (addr stbl.schema-buf) (addr stbl.ddl-buf))
+      (set! stbl.ddl-emitted #f)
+      (set! stbl.has-cursor #f)
+      (set! stbl.next-rowid INT64_MIN)
+      (set! stbl.without-rowid tm.without-rowid)
+      (set! stbl.clustered-idx
+        (if tm.without-rowid
+            (if (>= tm.clustered-idx-id 0)
+                tm.clustered-idx-id
+                (mvcc_tx_table_clustered_idx tx (cast u32 tm.table-id)))
+            -1))
+      (set! stbl.next-offset (u64 0))
+      (set! stbl.done #f)))
+  (set! (deref out-snap) snap)
+  (return DB_OK))
+
+(export-c (db_repl_snapshot_lsn [snap : (Ptr db_repl_snapshot)]) -> u64
+  (return (if snap snap.snapshot-lsn (u64 0))))
+
+(define-callback (repl-snap-on-row [vctx : (Ptr u8)] [rowid : i64] [val : (Ptr u8)]
+                                   [vlen : u64]) -> Unit
+  (var [c : (Ptr ReplSnapRowCtx)] (cast (Ptr ReplSnapRowCtx) vctx))
+  (when c.base.stop (return))
+  (when (and (> c.n-emitted 0) (>= (+ (+ c.body.len vlen) (u64 32)) c.budget))
+    (set! c.base.stop 1)
+    (return))
+  (repl-bb-append-row c.body (cast u8 DB_REPL_OP_INSERT) c.table-id c.table-ep rowid
+    null 0 (if (> vlen 0) val (addr g_empty_byte)) vlen)
+  (set! c.last-rid rowid)
+  (inc! c.n-emitted)
+  (when (>= c.body.len c.budget)
+    (set! c.base.stop 1)))
+
+(export-c (db_repl_snapshot_next_batch [snap : (Ptr db_repl_snapshot)] [max-bytes : u64]
+                                       [out-batch : (Ptr (Ptr db_repl_batch))]) -> i32
+  (when (or (not snap) (not out-batch)) (return DB_MISUSE))
+  (set! (deref out-batch) null)
+  (when snap.finished (return DB_OK))
+  (var [budget : u64] (if (> max-bytes (u64 0)) max-bytes (u64 262144)))
+  ;; Build relation header & tx body separately so every batch is 100% self-describing
+  (var [rels : Bytes])
+  (var [txb : Bytes])
+  (bbuf-init (addr rels))
+  (bbuf-init (addr txb))
+  (repl-bb-append-begin (addr txb) snap.snapshot-lsn (u64 0) (u32 DB_REPL_BATCH_SNAPSHOT))
+  ;; Emit tables & row chunks up to `budget`
+  (while (< snap.cur-table snap.n-tables)
+    (var [tbl : (Ptr ReplSnapTable)] (addr (at snap.tables snap.cur-table)))
+    (when tbl.done
+      (inc! snap.cur-table)
+      (continue))
+    (repl-bb-append-rec (addr rels) (cast u8 REPL_REC_RELATION)
+      tbl.schema-buf.ptr tbl.schema-buf.len)
+    (when (not tbl.ddl-emitted)
+      (repl-bb-append-rec (addr txb) (cast u8 REPL_REC_DDL) tbl.ddl-buf.ptr tbl.ddl-buf.len)
+      (set! tbl.ddl-emitted #t))
+    (var [rcb : ReplSnapRowCtx])
+    (memset (addr rcb) 0 (size-of rcb))
+    (scan-cb-init (addr rcb.base) repl-snap-on-row)
+    (set! rcb.body (addr txb))
+    (set! rcb.table-id tbl.table-id)
+    (set! rcb.table-ep tbl.table-epoch)
+    (set! rcb.budget budget)
+    (if tbl.without-rowid
+      (block
+        (when (< tbl.clustered-idx 0)
+          (bbuf-free (addr rels))
+          (bbuf-free (addr txb))
+          (return DB_ERROR))
+        (var [hit-end : bool] #f)
+        (while (= rcb.base.stop 0)
+          (var [prev-em : u64] rcb.n-emitted)
+          (var [got : i64]
+            (mvcc_tx_idx_scan_all_kv_offset snap.tx (cast u32 tbl.clustered-idx)
+              tbl.next-offset (u64 128) 0 (cast (Ptr u8) (addr rcb))))
+          (when (< got 0)
+            (bbuf-free (addr rels))
+            (bbuf-free (addr txb))
+            (return DB_ERROR))
+          (set! tbl.next-offset (+ tbl.next-offset (- rcb.n-emitted prev-em)))
+          (when (and (= rcb.base.stop 0) (< (cast u64 got) (u64 128)))
+            (set! hit-end #t)
+            (break)))
+        (if (and (= rcb.base.stop 0) hit-end)
+          (block
+            (set! tbl.done #t)
+            (inc! snap.cur-table))
+          (break)))
+      (block
+        (var [cerr : i32] 0)
+        (var [cur : (Ptr TxTableCursor)]
+          (mvcc_tx_table_cursor_open snap.tx tbl.table-id tbl.next-rowid INT64_MAX (u64 0) 0
+            (addr cerr)))
+        (when (or (!= cerr 0) (not cur))
+          (when cur (mvcc_tx_table_cursor_free cur))
+          (bbuf-free (addr rels))
+          (bbuf-free (addr txb))
+          (return DB_ERROR))
+        (while (and (= rcb.base.stop 0) (!= (mvcc_tx_table_cursor_valid cur) 0))
+          (var [got : i64] (mvcc_tx_table_cursor_next cur (u64 128) (cast (Ptr u8) (addr rcb))))
+          (when (<= got 0) (break)))
+        (var [more-in-table : bool] (!= (mvcc_tx_table_cursor_valid cur) 0))
+        (mvcc_tx_table_cursor_free cur)
+        (if (and (= rcb.base.stop 0) (not more-in-table))
+          (block
+            (set! tbl.done #t)
+            (inc! snap.cur-table))
+          (block
+            (when (> rcb.n-emitted 0)
+              (if (= rcb.last-rid INT64_MAX)
+                (block (set! tbl.done #t) (inc! snap.cur-table))
+                (set! tbl.next-rowid (+ rcb.last-rid 1))))
+            (break)))))
+    (when (>= (+ rels.len txb.len) budget) (break)))
+  ;; When all tables are done, append secondary indexes, views, and triggers
+  (when (and (>= snap.cur-table snap.n-tables) (not snap.extra-emitted))
+    (when (or (= txb.len (u64 25)) (< (+ rels.len txb.len) budget))
+      (var [cat : (Ptr CatalogSnap)] snap.cat)
+      (when (and cat (!= (bitand snap.flags (u32 DB_REPL_SLOT_INCLUDE_INDEXES)) 0))
+        (var [ni : i32] (mvcc_schema_index_count cat.indexes))
+        (for ((var [i : i32] 0) (< i ni) (inc! i))
+          (var [im : (Ptr IndexMeta)] (mvcc_schema_index_at cat.indexes i))
+          (when (or (not im) im.is-autoindex (not im.sql.ptr)) (continue))
+          (var [tm : (Ptr TableMeta)] (catalog-find-table cat im.tbl-name.ptr))
+          (var [ep : u64] (if tm (mvcc_tx_table_epoch snap.tx (cast u32 tm.table-id)) (u64 0)))
+          (var [ev : Bytes])
+          (bbuf-init (addr ev))
+          (repl-encode-ddl-create-index tm ep im (addr ev))
+          (repl-bb-append-rec (addr txb) (cast u8 REPL_REC_DDL) ev.ptr ev.len)
+          (bbuf-free (addr ev))))
+      (when (and cat (!= (bitand snap.flags (u32 DB_REPL_SLOT_INCLUDE_VIEWS)) 0))
+        (var [nv : i32] (mvcc_definitions_count cat.views))
+        (for ((var [i : i32] 0) (< i nv) (inc! i))
+          (var [vm : (Ptr SqlDefinition)] (mvcc_definition_at cat.views i))
+          (when (or (not vm) (not vm.sql.ptr)) (continue))
+          (var [ev : Bytes])
+          (bbuf-init (addr ev))
+          (repl-encode-ddl-create-view vm (addr ev))
+          (repl-bb-append-rec (addr txb) (cast u8 REPL_REC_DDL) ev.ptr ev.len)
+          (bbuf-free (addr ev))))
+      (when (and cat (!= (bitand snap.flags (u32 DB_REPL_SLOT_INCLUDE_TRIGGERS)) 0))
+        (var [ntr : i32] (mvcc_definitions_count cat.triggers))
+        (for ((var [i : i32] 0) (< i ntr) (inc! i))
+          (var [tr : (Ptr SqlDefinition)] (mvcc_definition_at cat.triggers i))
+          (when (or (not tr) (not tr.sql.ptr)) (continue))
+          (var [ev : Bytes])
+          (bbuf-init (addr ev))
+          (repl-encode-ddl-create-trigger tr (addr ev))
+          (repl-bb-append-rec (addr txb) (cast u8 REPL_REC_DDL) ev.ptr ev.len)
+          (bbuf-free (addr ev))))
+      (set! snap.extra-emitted #t)
+      (set! snap.finished #t)))
+  (repl-bb-append-commit (addr txb) snap.snapshot-lsn)
+  (var [full : Bytes])
+  (bbuf-init (addr full))
+  (when (> rels.len 0) (bbuf-append (addr full) rels.ptr rels.len))
+  (bbuf-append (addr full) txb.ptr txb.len)
+  (bbuf-free (addr rels))
+  (bbuf-free (addr txb))
+  (var [bflags : u16] (cast u16 DB_REPL_BATCH_SNAPSHOT))
+  (when snap.finished (bitor! bflags (cast u16 DB_REPL_BATCH_SNAPSHOT_DONE)))
+  (var [framed : Bytes])
+  (bbuf-init (addr framed))
+  (repl-bb-wrap-batch snap.db-id bflags snap.snapshot-lsn snap.snapshot-lsn
+    full.ptr full.len (addr framed))
+  (bbuf-free (addr full))
+  (set! (deref out-batch)
+    (mvcc_repl_batch_make (addr framed) snap.snapshot-lsn snap.snapshot-lsn bflags
+      (if snap.finished 0 1)))
+  (return DB_OK))
+
+(export-c (db_repl_snapshot_close [snap : (Ptr db_repl_snapshot)]) -> Unit
+  (when (not snap) (return))
+  (for ((var [i : i32] 0) (< i snap.n-tables) (inc! i))
+    (bbuf-free (addr (field (at snap.tables i) schema-buf)))
+    (bbuf-free (addr (field (at snap.tables i) ddl-buf))))
+  (mvcc_scratch_u64_drop (addr snap.tables-buf))
+  (set! snap.tables null)
+  (when (and snap.sdb snap.tx) (engine-tx-free snap.sdb snap.tx snap.tx-stripe))
+  (when snap.cat (catalog-snap-release snap.cat))
+  (free snap))
+
+;; ============================================================================
+;; Incremental Self-Describing Batch Reader (`db_repl_read`)
+;; ============================================================================
+
+(define-callback (repl-read-on-chunk [vctx : (Ptr u8)] [key : i64] [val : (Ptr u8)]
+                                     [vlen : u64]) -> Unit
+  (var [c : (Ptr ReplReadCtx)] (cast (Ptr ReplReadCtx) vctx))
+  (when (or c.base.stop (!= c.err DB_OK)) (return))
+  (when c.check-has-more
+    (set! c.has-more 1)
+    (set! c.base.stop 1)
+    (return))
+  (var [tot : u16] 0)
+  (var [cidx : u16] 0)
+  (var [poff : u64] 0)
+  (var [plen : u64] 0)
+  (when (!= (mvcc_repl_chunk_parse (if (> vlen 0) val (addr g_empty_byte)) vlen
+              (addr tot) (addr cidx) (addr poff) (addr plen))
+            0)
+    (set! c.err DB_CORRUPT)
+    (set! c.base.stop 1)
+    (return))
+  (var [lsn : u64] (repl-log-key-lsn key))
+  (var [kch : u64] (repl-log-key-chunk key))
+  (when (or (= tot 0) (!= kch (cast u64 cidx)))
+    (set! c.err DB_CORRUPT)
+    (set! c.base.stop 1)
+    (return))
+  (if (not c.in-tx)
+    (block
+      (when (!= cidx 0)
+        (set! c.err DB_CORRUPT)
+        (set! c.base.stop 1)
+        (return))
+      (set! c.in-tx #t)
+      (set! c.cur-lsn lsn)
+      (set! c.cur-total tot)
+      (set! c.cur-next 0)
+      (set! c.cur-tx.len 0))
+    (when (or (!= lsn c.cur-lsn) (!= tot c.cur-total) (!= cidx c.cur-next))
+      (set! c.err DB_CORRUPT)
+      (set! c.base.stop 1)
+      (return)))
+  (when (> plen 0) (bbuf-append (addr c.cur-tx) (+ val poff) plen))
+  (inc! c.cur-next)
+  (when (= c.cur-next c.cur-total)
+    (set! c.in-tx #f)
+    (when (and (> c.tx-count 0) (> (+ c.txs-body.len c.cur-tx.len) c.max-bytes))
+      (set! c.has-more 1)
+      (set! c.base.stop 1)
+      (return))
+    (when (> c.cur-tx.len 0) (bbuf-append c.txs-body c.cur-tx.ptr c.cur-tx.len))
+    (when (= c.tx-count 0) (set! c.first-lsn lsn))
+    (set! c.last-lsn lsn)
+    (inc! c.tx-count)
+    (set! c.cur-tx.len 0)
+    (when (>= c.txs-body.len c.max-bytes)
+      (set! c.check-has-more #t))))
+
+(export-c (db_repl_read [engine : (Ptr db_engine)] [after-lsn : u64]
+                        [opts : (Ptr db_repl_read_opts)]
+                        [out-batch : (Ptr (Ptr db_repl_batch))]) -> i32
+  (when (or (not engine) (not engine.sdb) (not engine.sdb.engine) (not out-batch))
+    (return DB_MISUSE))
+  (set! (deref out-batch) null)
+  (var [sdb : (Ptr SharedDb)] engine.sdb)
+  (var [syrc : i32] (repl-sync-for-read sdb))
+  (when (!= syrc DB_OK) (return syrc))
+  (var [strict : i32]
+    (if (and opts (!= (bitand opts.flags (u32 DB_REPL_READ_STRICT_SYNCED)) 0)) 1 0))
+  (var [max-bytes : u64] (if (and opts (> opts.max-bytes (u64 0))) opts.max-bytes (u64 1048576)))
+  (var [dur-lsn : u64] (mvcc_engine_durable_lsn sdb.engine strict))
+  (when (<= dur-lsn after-lsn) (return DB_OK))
+  (var [stripe : u8] 0)
+  (var [tx : (Ptr TxState)] (engine-tx-begin sdb 1 (addr stripe)))
+  (when (not tx) (return (sqlite-rc-to-db-rc (take-tx-begin-err null))))
+  (var [snap-lsn : u64] (mvcc_tx_snap_ver tx))
+  (var [eff-max : u64] (if (< snap-lsn dur-lsn) snap-lsn dur-lsn))
+  (when (<= eff-max after-lsn)
+    (engine-tx-free sdb tx stripe)
+    (return DB_OK))
+  (var [lt : i32] (mvcc_tx_find_table tx "__mvcc_repl_log" (u64 15)))
+  (var [sct : i32] (mvcc_tx_find_table tx "__mvcc_repl_schemas" (u64 19)))
+  (var [mt : i32] (mvcc_tx_find_table tx "__mvcc_repl_meta" (u64 16)))
+  (when (or (< lt 0) (< sct 0))
+    (engine-tx-free sdb tx stripe)
+    (return DB_OK))
+  (var [db-id : (Array u8 16)] (init 0))
+  (when (>= mt 0) (repl-read-db-id-tx tx (cast u32 mt) db-id))
+  (var [txs-body : Bytes])
+  (bbuf-init (addr txs-body))
+  (var [rctx : ReplReadCtx])
+  (memset (addr rctx) 0 (size-of rctx))
+  (scan-cb-init (addr rctx.base) repl-read-on-chunk)
+  (set! rctx.txs-body (addr txs-body))
+  (bbuf-init (addr rctx.cur-tx))
+  (set! rctx.max-bytes max-bytes)
+  (set! rctx.err DB_OK)
+  (var [lo-key : i64] (repl-log-key (+ after-lsn (u64 1)) (u64 0)))
+  (var [hi-key : i64] (repl-log-key eff-max (u64 #xFFFF)))
+  (var [cerr : i32] 0)
+  (var [cur : (Ptr TxTableCursor)]
+    (mvcc_tx_table_cursor_open tx (cast u32 lt) lo-key hi-key (u64 0) 0 (addr cerr)))
+  (when (or (!= cerr 0) (not cur))
+    (when cur (mvcc_tx_table_cursor_free cur))
+    (bbuf-free (addr rctx.cur-tx))
+    (bbuf-free (addr txs-body))
+    (engine-tx-free sdb tx stripe)
+    (return DB_ERROR))
+  (while (and (= rctx.base.stop 0) (= rctx.err DB_OK) (!= (mvcc_tx_table_cursor_valid cur) 0))
+    (var [got : i64] (mvcc_tx_table_cursor_next cur (u64 64) (cast (Ptr u8) (addr rctx))))
+    (when (<= got 0) (break)))
+  (mvcc_tx_table_cursor_free cur)
+  (bbuf-free (addr rctx.cur-tx))
+  (when (or (!= rctx.err DB_OK) rctx.in-tx)
+    (var [erc : i32] (if (!= rctx.err DB_OK) rctx.err DB_CORRUPT))
+    (bbuf-free (addr txs-body))
+    (engine-tx-free sdb tx stripe)
+    (return erc))
+  (when (= rctx.tx-count 0)
+    (bbuf-free (addr txs-body))
+    (engine-tx-free sdb tx stripe)
+    (return DB_OK))
+  ;; Collect every referenced `table_epoch` and prepend `REPL_REC_RELATION` descriptors
+  (var [eps : SqlU64Vec] (init 0))
+  (var [crc : i32]
+    (mvcc_repl_collect_epochs
+      (if (> txs-body.len 0) txs-body.ptr (addr g_empty_byte)) txs-body.len (addr eps)))
+  (when (!= crc 0)
+    (mvcc_repl_u64_vec_drop (addr eps))
+    (bbuf-free (addr txs-body))
+    (engine-tx-free sdb tx stripe)
+    (return DB_CORRUPT))
+  (var [full : Bytes])
+  (bbuf-init (addr full))
+  (var [sbuf : Bytes])
+  (bbuf-init (addr sbuf))
+  (for ((var [i : u64] 0) (< i eps.len) (inc! i))
+    (var [grc : i32] (mvcc_tx_get_bytes tx (cast u32 sct) (cast i64 (at eps.ptr i)) (addr sbuf)))
+    (when (and (= grc 1) (> sbuf.len (u64 8)))
+      (repl-bb-append-rec (addr full) (cast u8 REPL_REC_RELATION)
+        (+ sbuf.ptr 8) (- sbuf.len (u64 8)))))
+  (bbuf-free (addr sbuf))
+  (mvcc_repl_u64_vec_drop (addr eps))
+  (engine-tx-free sdb tx stripe)
+  (bbuf-append (addr full) txs-body.ptr txs-body.len)
+  (bbuf-free (addr txs-body))
+  (var [framed : Bytes])
+  (bbuf-init (addr framed))
+  (repl-bb-wrap-batch db-id (cast u16 0) rctx.first-lsn rctx.last-lsn full.ptr full.len
+    (addr framed))
+  (bbuf-free (addr full))
+  (set! (deref out-batch)
+    (mvcc_repl_batch_make (addr framed) rctx.first-lsn rctx.last-lsn (cast u16 0) rctx.has-more))
+  (return DB_OK))
+
+(export-c (db_repl_batch_free [batch : (Ptr db_repl_batch)]) -> Unit
+  (when batch (mvcc_repl_batch_free batch)))
+
+(export-c (db_repl_batch_data [batch : (Ptr db_repl_batch)] [out-len : (Ptr u64)]) -> (Ptr u8)
+  (when out-len (set! (deref out-len) (if batch batch.data.len (u64 0))))
+  (return (if batch batch.data.ptr null)))
+
+(export-c (db_repl_batch_first_lsn [batch : (Ptr db_repl_batch)]) -> u64
+  (return (if batch batch.first-lsn (u64 0))))
+
+(export-c (db_repl_batch_last_lsn [batch : (Ptr db_repl_batch)]) -> u64
+  (return (if batch batch.last-lsn (u64 0))))
+
+(export-c (db_repl_batch_flags [batch : (Ptr db_repl_batch)]) -> u16
+  (return (if batch batch.flags (cast u16 0))))
+
+(export-c (db_repl_batch_has_more [batch : (Ptr db_repl_batch)]) -> i32
+  (return (if batch batch.has-more 0)))
+
+;; ============================================================================
+;; 100% Offline Structured Decoder (`db_repl_decode`)
+;; ============================================================================
+
+(export-c (db_repl_decode [data : (Ptr u8)] [len : u64] [cbs : (Ptr db_repl_callbacks)]
+                          [user-data : (Ptr u8)]) -> i32
+  (when (or (not data) (not cbs)) (return DB_MISUSE))
+  (var [ver : u16] 0)
+  (var [bflags : u16] 0)
+  (var [id-hi : u64] 0)
+  (var [id-lo : u64] 0)
+  (var [first-lsn : u64] 0)
+  (var [last-lsn : u64] 0)
+  (var [boff : u64] 0)
+  (var [blen : u64] 0)
+  (when (!= (mvcc_repl_batch_verify data len (addr ver) (addr bflags) (addr id-hi) (addr id-lo)
+              (addr first-lsn) (addr last-lsn) (addr boff) (addr blen))
+            0)
+    (return DB_CORRUPT))
+  (var [db-id : (Ptr u8)] (+ data 8))
+  (var [cache : (Ptr SqlReplSchemaCache)] (mvcc_repl_cache_new))
+  (var [end : u64] (+ boff blen))
+  (var [pos : u64] boff)
+  (var [rc : i32] DB_OK)
+  (while (and (< pos end) (= rc DB_OK))
+    (when (< (- end pos) (u64 5))
+      (set! rc DB_CORRUPT)
+      (break))
+    (var [rtype : u8] (at data pos))
+    (var [rlen : u64] (cast u64 (repl-read-be32 data (+ pos 1))))
+    (var [b : (Ptr u8)] (+ data (+ pos 5)))
+    (when (< (- end (+ pos 5)) rlen)
+      (set! rc DB_CORRUPT)
+      (break))
+    (set! pos (+ (+ pos 5) rlen))
+    (switch rtype
+      (arm (REPL_REC_RELATION)
+        (block
+          (when (not (mvcc_repl_cache_parse_put cache b rlen))
+            (set! rc DB_CORRUPT))
+          (break)))
+      (arm (REPL_REC_BEGIN)
+        (block
+          (when (< rlen (u64 20))
+            (set! rc DB_CORRUPT)
+            (break))
+          (var [lsn : u64] (repl-read-be64 b 0))
+          (var [orig : u64] (repl-read-be64 b 8))
+          (var [txf : u32] (repl-read-be32 b 16))
+          (when cbs.on-begin
+            (set! rc (invoke cbs.on-begin user-data db-id lsn orig txf)))
+          (break)))
+      (arm (REPL_REC_COMMIT)
+        (block
+          (when (< rlen (u64 8))
+            (set! rc DB_CORRUPT)
+            (break))
+          (var [lsn : u64] (repl-read-be64 b 0))
+          (when cbs.on-commit
+            (set! rc (invoke cbs.on-commit user-data lsn)))
+          (break)))
+      (arm (REPL_REC_TRUNCATE)
+        (block
+          (when (< rlen (u64 14))
+            (set! rc DB_CORRUPT)
+            (break))
+          (var [tid : u32] (repl-read-be32 b 0))
+          (var [ep : u64] (repl-read-be64 b 4))
+          (var [nlen : u64] (cast u64 (repl-read-be16 b 12)))
+          (when (< (- rlen (u64 14)) nlen)
+            (set! rc DB_CORRUPT)
+            (break))
+          (var [ps : (Ptr SqlReplSchema)] (mvcc_repl_cache_find cache ep))
+          (when cbs.on-truncate
+            (if ps
+              (block
+                (var [abi-sch : db_repl_table_schema])
+                (repl-schema-fill-abi ps (addr abi-sch))
+                (set! rc (invoke cbs.on-truncate user-data (addr abi-sch))))
+              (block
+                (var [fb-name : Bytes])
+                (bbuf-init (addr fb-name))
+                (when (> nlen 0) (bbuf-append (addr fb-name) (+ b 14) nlen))
+                (var [fb : db_repl_table_schema])
+                (memset (addr fb) 0 (size-of fb))
+                (set! fb.table-id tid)
+                (set! fb.table-epoch ep)
+                (set! fb.int-pk-col -1)
+                (set! fb.table-name (if (> nlen 0) fb-name.ptr ""))
+                (set! rc (invoke cbs.on-truncate user-data (addr fb)))
+                (bbuf-free (addr fb-name)))))
+          (break)))
+      (arm (REPL_REC_DDL)
+        (block
+          (var [dev : SqlReplDdlEvent] (init 0))
+          (if (not (mvcc_repl_parse_ddl b rlen cache (addr dev)))
+            (set! rc DB_CORRUPT)
+            (block
+              (when cbs.on-ddl
+                (var [abi-ev : db_repl_ddl_event])
+                (var [abi-sch : db_repl_table_schema])
+                (repl-ddl-fill-abi (addr dev) cache (addr abi-sch) (addr abi-ev))
+                (set! rc (invoke cbs.on-ddl user-data (addr abi-ev))))
+              (mvcc_repl_ddl_drop (addr dev))))
+          (break)))
+      (arm (REPL_REC_ROW)
+        (block
+          (var [frame : SqlReplRowFrame] (init 0))
+          (when (not (mvcc_repl_parse_row_frame b rlen (addr frame)))
+            (set! rc DB_CORRUPT)
+            (break))
+          (when (not cbs.on-row) (break))
+          (var [dec : SqlReplDecodedRow] (init 0))
+          (when (not (mvcc_repl_decode_row_event b rlen (addr frame) cache (addr dec)))
+            (set! rc DB_CORRUPT)
+            (break))
+          (var [ps : (Ptr SqlReplSchema)] (mvcc_repl_cache_find cache frame.table-epoch))
+          (var [abi-sch : db_repl_table_schema])
+          (if ps
+            (repl-schema-fill-abi ps (addr abi-sch))
+            (block
+              (memset (addr abi-sch) 0 (size-of abi-sch))
+              (set! abi-sch.table-id frame.table-id)
+              (set! abi-sch.table-epoch frame.table-epoch)
+              (set! abi-sch.int-pk-col -1)))
+          (var [rev : db_repl_row_event])
+          (set! rev.op frame.op)
+          (set! rev.rowid frame.rowid)
+          (set! rev.schema (addr abi-sch))
+          (set! rev.ncols (cast u32 dec.cols-len))
+          (set! rev.cols (if (> dec.cols-len 0) dec.cols-ptr null))
+          (set! rev.n-old-pk (cast u32 dec.old-pk-len))
+          (set! rev.old-pk (if (> dec.old-pk-len 0) dec.old-pk-ptr null))
+          (set! rc (invoke cbs.on-row user-data (addr rev)))
+          (mvcc_repl_decoded_row_drop (addr dec))
+          (break)))
+      (arm (else)
+        (set! rc DB_CORRUPT)
+        (break))))
+  (mvcc_repl_cache_free cache)
+  (return rc))
+
+;; ============================================================================
+;; Atomic Idempotent Applier (`db_repl_apply`, `db_repl_applied_lsn`)
+;; ============================================================================
+
+;; Scan `__mvcc_repl_meta` keys >= 100 for subscriber progress matching `source-db-id[0..15]`.
+(define-fn (repl-find-progress-tx [tx : (Ptr TxState)] [meta-tid : u32] [source-db-id : (Ptr u8)]
+                                  [out-key : (Ptr i64)] [out-lsn : (Ptr u64)]) -> bool
+  (var [sl : ReplScanList])
+  (repl-scan-list-init (addr sl))
+  (mvcc_tx_scan_range tx meta-tid (i64 100) INT64_MAX (cast (Ptr u8) (addr sl)))
+  (var [found : bool] #f)
+  (for ((var [i : u64] 0) (< i sl.list.rows-len) (inc! i))
+    (var [row : (Ptr SqlReplRawRow)] (addr (at sl.list.rows-ptr i)))
+    (when (and (>= row.data.len (u64 32))
+               (= (memcmp row.data.ptr source-db-id 16) 0))
+      (when out-key (set! (deref out-key) row.key))
+      (when out-lsn (set! (deref out-lsn) (repl-read-be64 row.data.ptr 16)))
+      (set! found #t)
+      (break)))
+  (repl-scan-list-free (addr sl))
+  (return found))
+
+(define-fn (repl-write-progress-tx [tx : (Ptr TxState)] [meta-tid : u32] [source-db-id : (Ptr u8)]
+                                   [lsn : u64] [origin : u64]) -> i32
+  (var [pkey : i64] 0)
+  (when (not (repl-find-progress-tx tx meta-tid source-db-id (addr pkey) null))
+    (set! pkey (+ (i64 100) (rem (repl-fnv1a-63 source-db-id 16) (i64 1000000000))))
+    (var [probe : (Array u8 16)])
+    (var [plen : u64] 0)
+    (while (!= (mvcc_tx_get tx meta-tid pkey probe (size-of probe) (addr plen)) 0)
+      (inc! pkey)
+      (when (< pkey (i64 100)) (set! pkey (i64 100)))))
+  (var [buf : Bytes])
+  (bbuf-init (addr buf))
+  (mvcc_repl_progress_encode source-db-id (u64 16) lsn origin (addr buf))
+  (var [prev-supp : i32] (mvcc_tx_set_repl_suppress tx 1))
+  (var [prc : i32] (mvcc_tx_put tx meta-tid pkey buf.ptr (u64 32)))
+  (mvcc_tx_set_repl_suppress tx prev-supp)
+  (bbuf-free (addr buf))
+  (return (if (= prc 0) DB_OK DB_ERROR)))
+
+;; Encode a `WITHOUT ROWID` table's clustered PK `kbtree` key from decoded replication values.
+;; When `by-pk-order` is #t, `vals[0..npk-1]` are in PK column order (`old_pk`);
+;; when #f, `vals[0..ncols-1]` are in table column order (`cols` / after-image).
+(define-fn (repl-encode-clustered-pk [tm : (Ptr TableMeta)] [vals : (Ptr db_repl_val)]
+                                     [nvals : u64] [by-pk-order : bool]
+                                     [out-key : (Ptr IdxKeyBuf)]) -> bool
+  (when (or (not tm) (not tm.owner) (not vals) (not out-key)) (return #f))
+  (var [npk : i32] tm.owner.layout.n-pk-cols)
+  (when (or (<= npk 0) (> npk 16)) (return #f))
+  (idx-key-reset out-key)
+  (for ((var [k : i32] 0) (< k npk) (inc! k))
+    (var [ci : i32] (at tm.owner.layout.pk-cols k))
+    (when (or (< ci 0) (>= ci tm.ncols)) (return #f))
+    (var [src : i32] (if by-pk-order k ci))
+    (when (or (< src 0) (>= (cast u64 src) nvals)) (return #f))
+    (var [rv : (Ptr db_repl_val)] (addr (at vals src)))
+    (when (= rv.type SQLITE_NULL) (return #f))
+    (var [v : Val] (init 0))
+    (set! v.type rv.type)
+    (set! v.borrowed #t)
+    (set! v.subtype rv.subtype)
+    (set! v.not-nul-terminated #f)
+    (set! v.i rv.i)
+    (set! v.f rv.f)
+    (set! v.s rv.data)
+    (set! v.len rv.len)
+    (var [coll : u8]
+      (if (!= (at tm.owner.layout.pk-has-explicit-coll k) 0)
+          (at tm.owner.layout.pk-colls k)
+          (field (at tm.cols ci) collation)))
+    (var [desc : bool] (!= (at tm.owner.layout.pk-desc k) 0))
+    (idx-key-encode-val out-key (addr v) coll desc))
+  (return (> out-key.len (u64 0))))
+
+;; Apply one structured DDL event inside an open subscriber transaction `tx`.
+(define-fn (repl-apply-one-ddl [sub-db : (Ptr sqlite3)] [sdb : (Ptr SharedDb)]
+                               [tx : (Ptr TxState)] [cur-cat-slot : (Ptr (Ptr CatalogSnap))]
+                               [ev : (Ptr db_repl_ddl_event)] [out-did-ddl : (Ptr bool)]) -> i32
+  (var [cur-cat : (Ptr CatalogSnap)] (deref cur-cat-slot))
+  (var [next-cat : (Ptr CatalogSnap)] null)
+  (var [rc : i32] SQLITE_OK)
+  (switch ev.kind
+    (arm (DB_REPL_DDL_CREATE_TABLE DB_REPL_DDL_CREATE_INDEX DB_REPL_DDL_CREATE_VIEW
+          DB_REPL_DDL_CREATE_TRIGGER)
+      (block
+        (when (not ev.sql) (return DB_CORRUPT))
+        (var [eof : i32] 0)
+        (var [parsed : SqlPrepared] (init 0))
+        (var [errbuf : (Array u8 256)] (init 0))
+        (var [st : (Ptr Stmt)]
+          (parse-stmt-from-sql sub-db ev.sql (strlen ev.sql) 0 #f
+            errbuf (size-of errbuf) (addr parsed)))
+        (when (or (!= (at errbuf 0) 0) (not st))
+          (stmt-free st)
+          (return DB_CORRUPT))
+        (var [want-kind : i32]
+          (if (= ev.kind (cast u8 DB_REPL_DDL_CREATE_TABLE)) STMT_CREATE_TABLE
+              (if (= ev.kind (cast u8 DB_REPL_DDL_CREATE_INDEX)) STMT_CREATE_INDEX
+                  (if (= ev.kind (cast u8 DB_REPL_DDL_CREATE_VIEW)) STMT_CREATE_VIEW
+                      STMT_CREATE_TRIGGER))))
+        (when (or (!= st.kind want-kind)
+                  (and (= ev.kind (cast u8 DB_REPL_DDL_CREATE_TABLE))
+                       (or (not st.table-name) (repl-is-internal-cstr st.table-name)))
+                  (and (= ev.kind (cast u8 DB_REPL_DDL_CREATE_INDEX))
+                       (or (not st.table-name) (repl-is-internal-cstr st.table-name))))
+          (stmt-free st)
+          (return DB_CORRUPT))
+        ;; Make CREATE DDL idempotent (handles snapshot retries and `sqlite_sequence`)
+        (set! st.if-not-exists #t)
+        (set! rc (exec-ddl-on-tx sub-db sdb null tx cur-cat st (addr next-cat)))
+        (stmt-free st)
+        (break)))
+    (arm (DB_REPL_DDL_DROP_TABLE)
+      (block
+        (when (or (not ev.object-name) (= (at ev.object-name 0) 0)
+                  (repl-is-internal-cstr ev.object-name))
+          (return DB_CORRUPT))
+        (var [st : Stmt])
+        (memset (addr st) 0 (size-of st))
+        (set! st.kind STMT_DROP_TABLE)
+        (set! st.if-exists #t)
+        (set! st.table-name ev.object-name)
+        (set! rc (exec-ddl-on-tx sub-db sdb null tx cur-cat (addr st) (addr next-cat)))
+        (break)))
+    (arm (DB_REPL_DDL_DROP_INDEX)
+      (block
+        (when (or (not ev.object-name) (= (at ev.object-name 0) 0)) (return DB_CORRUPT))
+        (var [st : Stmt])
+        (memset (addr st) 0 (size-of st))
+        (set! st.kind STMT_DROP_INDEX)
+        (set! st.if-exists #t)
+        (set! st.index-name ev.object-name)
+        (set! rc (exec-ddl-on-tx sub-db sdb null tx cur-cat (addr st) (addr next-cat)))
+        (break)))
+    (arm (DB_REPL_DDL_DROP_VIEW)
+      (block
+        (when (or (not ev.object-name) (= (at ev.object-name 0) 0)) (return DB_CORRUPT))
+        (var [st : Stmt])
+        (memset (addr st) 0 (size-of st))
+        (set! st.kind STMT_DROP_VIEW)
+        (set! st.if-exists #t)
+        (set! st.table-name ev.object-name)
+        (set! rc (exec-ddl-on-tx sub-db sdb null tx cur-cat (addr st) (addr next-cat)))
+        (break)))
+    (arm (DB_REPL_DDL_DROP_TRIGGER)
+      (block
+        (when (or (not ev.object-name) (= (at ev.object-name 0) 0)) (return DB_CORRUPT))
+        (var [st : Stmt])
+        (memset (addr st) 0 (size-of st))
+        (set! st.kind STMT_DROP_TRIGGER)
+        (set! st.if-exists #t)
+        (set! st.index-name ev.object-name)
+        (set! rc (exec-ddl-on-tx sub-db sdb null tx cur-cat (addr st) (addr next-cat)))
+        (break)))
+    (arm (DB_REPL_DDL_ALTER_ADD_COLUMN)
+      (block
+        (when (or (not ev.table-name) (= (at ev.table-name 0) 0)
+                  (repl-is-internal-cstr ev.table-name)
+                  (not ev.sql))
+          (return DB_CORRUPT))
+        (var [col-sql : (Ptr u8)] null)
+        (when (not (mvcc_repl_extract_last_col_def ev.sql (strlen ev.sql) (addr col-sql)))
+          (mvcc_repl_cstring_drop (addr col-sql))
+          (return DB_CORRUPT))
+        (var [st : Stmt])
+        (memset (addr st) 0 (size-of st))
+        (set! st.kind STMT_ALTER_ADD_COL)
+        (set! st.table-name ev.table-name)
+        (set! st.alter-col-sql col-sql)
+        (set! rc (exec-ddl-on-tx sub-db sdb null tx cur-cat (addr st) (addr next-cat)))
+        (mvcc_repl_cstring_drop (addr col-sql))
+        (break)))
+    (arm (DB_REPL_DDL_ALTER_RENAME_COLUMN)
+      (block
+        (when (or (not ev.table-name) (= (at ev.table-name 0) 0)
+                  (repl-is-internal-cstr ev.table-name)
+                  (not ev.old-name) (= (at ev.old-name 0) 0)
+                  (not ev.new-name) (= (at ev.new-name 0) 0))
+          (return DB_CORRUPT))
+        (var [st : Stmt])
+        (memset (addr st) 0 (size-of st))
+        (set! st.kind STMT_ALTER_RENAME_COL)
+        (set! st.table-name ev.table-name)
+        (set! st.alter-old-col ev.old-name)
+        (set! st.alter-new-col ev.new-name)
+        (set! rc (exec-ddl-on-tx sub-db sdb null tx cur-cat (addr st) (addr next-cat)))
+        (break)))
+    (arm (DB_REPL_DDL_ALTER_RENAME_TABLE)
+      (block
+        (when (or (not ev.old-name) (= (at ev.old-name 0) 0)
+                  (repl-is-internal-cstr ev.old-name)
+                  (not ev.new-name) (= (at ev.new-name 0) 0)
+                  (repl-is-internal-cstr ev.new-name))
+          (return DB_CORRUPT))
+        (var [st : Stmt])
+        (memset (addr st) 0 (size-of st))
+        (set! st.kind STMT_ALTER_RENAME_TABLE)
+        (set! st.table-name ev.old-name)
+        (set! st.rename-to ev.new-name)
+        (set! rc (exec-ddl-on-tx sub-db sdb null tx cur-cat (addr st) (addr next-cat)))
+        (break)))
+    (arm (DB_REPL_DDL_ALTER_TABLE)
+      (block
+        (when (or (not ev.sql) (= (at ev.sql 0) 0)
+                  (not ev.table-name) (= (at ev.table-name 0) 0)
+                  (repl-is-internal-cstr ev.table-name))
+          (return DB_CORRUPT))
+        (var [parsed : SqlPrepared] (init 0))
+        (var [errbuf : (Array u8 256)] (init 0))
+        (var [st : (Ptr Stmt)]
+          (parse-stmt-from-sql sub-db ev.sql (strlen ev.sql) 0 #f
+            errbuf (size-of errbuf) (addr parsed)))
+        (when (or (!= (at errbuf 0) 0) (not st))
+          (stmt-free st)
+          (return DB_CORRUPT))
+        (when (and (!= st.kind STMT_ALTER_DROP_COL)
+                   (!= st.kind STMT_ALTER_COL)
+                   (!= st.kind STMT_ALTER_ADD_CONSTRAINT)
+                   (!= st.kind STMT_ALTER_DROP_CONSTRAINT)
+                   (!= st.kind STMT_ALTER_TABLE_OPT))
+          (stmt-free st)
+          (return DB_CORRUPT))
+        (set! rc (exec-ddl-on-tx sub-db sdb null tx cur-cat st (addr next-cat)))
+        (stmt-free st)
+        (break)))
+    (arm (DB_REPL_DDL_CREATE_TYPE DB_REPL_DDL_DROP_TYPE DB_REPL_DDL_ALTER_TYPE)
+      (block
+        (when (or (not ev.sql) (= (at ev.sql 0) 0)) (return DB_CORRUPT))
+        (var [parsed : SqlPrepared] (init 0))
+        (var [errbuf : (Array u8 256)] (init 0))
+        (var [st : (Ptr Stmt)]
+          (parse-stmt-from-sql sub-db ev.sql (strlen ev.sql) 0 #f
+            errbuf (size-of errbuf) (addr parsed)))
+        (when (or (!= (at errbuf 0) 0) (not st))
+          (stmt-free st)
+          (return DB_CORRUPT))
+        (when (= ev.kind (cast u8 DB_REPL_DDL_CREATE_TYPE))
+          (when (!= st.kind STMT_CREATE_TYPE) (stmt-free st) (return DB_CORRUPT))
+          (set! st.if-not-exists #t))
+        (when (= ev.kind (cast u8 DB_REPL_DDL_DROP_TYPE))
+          (when (!= st.kind STMT_DROP_TYPE) (stmt-free st) (return DB_CORRUPT))
+          (set! st.if-exists #t))
+        (when (= ev.kind (cast u8 DB_REPL_DDL_ALTER_TYPE))
+          (when (!= st.kind STMT_ALTER_TYPE) (stmt-free st) (return DB_CORRUPT)))
+        (set! rc (exec-ddl-on-tx sub-db sdb null tx cur-cat st (addr next-cat)))
+        (stmt-free st)
+        (break)))
+    (arm (else)
+      (return DB_CORRUPT)))
+  (when (and (= rc SQLITE_OK) next-cat)
+    (catalog-snap-release cur-cat)
+    (set! (deref cur-cat-slot) next-cat)
+    (when out-did-ddl (set! (deref out-did-ddl) #t)))
+  (return (sqlite-rc-to-db-rc rc)))
+
+(export-c (db_repl_applied_lsn [engine : (Ptr db_engine)] [source-db-id : (Ptr u8)]
+                               [out-lsn : (Ptr u64)]) -> i32
+  (when out-lsn (set! (deref out-lsn) 0))
+  (when (or (not engine) (not engine.sdb) (not engine.sdb.engine) (not source-db-id) (not out-lsn))
+    (return DB_MISUSE))
+  (var [sdb : (Ptr SharedDb)] engine.sdb)
+  (var [syrc : i32] (repl-sync-for-read sdb))
+  (when (!= syrc DB_OK) (return syrc))
+  (var [stripe : u8] 0)
+  (var [tx : (Ptr TxState)] (engine-tx-begin sdb 1 (addr stripe)))
+  (when (not tx) (return (sqlite-rc-to-db-rc (take-tx-begin-err null))))
+  (var [mt : i32] (mvcc_tx_find_table tx "__mvcc_repl_meta" (u64 16)))
+  (var [lsn : u64] 0)
+  (when (>= mt 0)
+    (repl-find-progress-tx tx (cast u32 mt) source-db-id null (addr lsn)))
+  (engine-tx-free sdb tx stripe)
+  (set! (deref out-lsn) lsn)
+  (return DB_OK))
+
+(export-c (db_repl_apply [engine : (Ptr db_engine)] [data : (Ptr u8)] [len : u64]
+                         [opts : (Ptr db_repl_apply_opts)] [out-applied-lsn : (Ptr u64)]) -> i32
+  (when out-applied-lsn (set! (deref out-applied-lsn) 0))
+  (when (or (not engine) (not engine.sdb) (not engine.sdb.engine) (not data)) (return DB_MISUSE))
+  (var [sdb : (Ptr SharedDb)] engine.sdb)
+  (when (or sdb.is-readonly (!= (bitand engine.open-flags SQLITE_OPEN_READONLY) 0))
+    (return DB_READONLY))
+  (var [ver : u16] 0)
+  (var [bflags : u16] 0)
+  (var [id-hi : u64] 0)
+  (var [id-lo : u64] 0)
+  (var [first-lsn : u64] 0)
+  (var [last-lsn : u64] 0)
+  (var [boff : u64] 0)
+  (var [blen : u64] 0)
+  (when (!= (mvcc_repl_batch_verify data len (addr ver) (addr bflags) (addr id-hi) (addr id-lo)
+              (addr first-lsn) (addr last-lsn) (addr boff) (addr blen))
+            0)
+    (return DB_CORRUPT))
+  (var [src-id : (Ptr u8)] (+ data 8))
+  (var [skip-ddl : bool] (and (!= opts null) (!= (bitand opts.flags (u32 DB_REPL_APPLY_SKIP_DDL)) 0)))
+  (var [allow-cascade : bool]
+    (and (!= opts null) (!= (bitand opts.flags (u32 DB_REPL_APPLY_ALLOW_CASCADE)) 0)))
+  (var [override-origin : u64] (if opts opts.origin-id (u64 0)))
+  (var [is-snapshot : bool] (!= (bitand bflags (cast u16 DB_REPL_BATCH_SNAPSHOT)) 0))
+  (var [is-snap-done : bool] (!= (bitand bflags (cast u16 DB_REPL_BATCH_SNAPSHOT_DONE)) 0))
+  (var [syrc : i32] (repl-sync-for-read sdb))
+  (when (!= syrc DB_OK) (return syrc))
+  ;; Fast idempotency check
+  (var [cur-applied : u64] 0)
+  (var [aprc : i32] (db_repl_applied_lsn engine src-id (addr cur-applied)))
+  (when (!= aprc DB_OK) (return aprc))
+  (when (and (> last-lsn 0) (<= last-lsn cur-applied))
+    (when out-applied-lsn (set! (deref out-applied-lsn) cur-applied))
+    (return DB_OK))
+  ;; Lightweight stack `sqlite3` context (triggers & FKs strictly disabled so subscriber
+  ;; never double-fires triggers or FK cascades!)
+  (var [sub-db : sqlite3])
+  (memset (addr sub-db) 0 (size-of sub-db))
+  (db-init-defaults (addr sub-db))
+  (set! sub-db.sdb sdb)
+  (set! sub-db.main-sdb sdb)
+  (set! sub-db.open-flags engine.open-flags)
+  (set! sub-db.triggers-enabled #f)
+  (set! sub-db.foreign-keys-enabled #f)
+  (var [cache : (Ptr SqlReplSchemaCache)] (mvcc_repl_cache_new))
+  (var [tx : (Ptr TxState)] null)
+  (var [tx-stripe : u8] 0)
+  (var [cur-cat : (Ptr CatalogSnap)] null)
+  (var [meta-tid : i32] -1)
+  (var [skip-tx : bool] #f)
+  (var [tx-has-ddl : bool] #f)
+  (var [tx-created-meta : bool] #f)
+  (var [tx-lsn : u64] 0)
+  (var [tx-eff-origin : u64] 0)
+  (var [end : u64] (+ boff blen))
+  (var [pos : u64] boff)
+  (var [rc : i32] DB_OK)
+  (while (and (< pos end) (= rc DB_OK))
+    (when (< (- end pos) (u64 5))
+      (set! rc DB_CORRUPT)
+      (break))
+    (var [rtype : u8] (at data pos))
+    (var [rlen : u64] (cast u64 (repl-read-be32 data (+ pos 1))))
+    (var [b : (Ptr u8)] (+ data (+ pos 5)))
+    (when (< (- end (+ pos 5)) rlen)
+      (set! rc DB_CORRUPT)
+      (break))
+    (set! pos (+ (+ pos 5) rlen))
+    (switch rtype
+      (arm (REPL_REC_RELATION)
+        (block
+          (when (not (mvcc_repl_cache_parse_put cache b rlen))
+            (set! rc DB_CORRUPT))
+          (break)))
+      (arm (REPL_REC_BEGIN)
+        (block
+          (when (or (< rlen (u64 20)) (!= tx null))
+            (set! rc DB_CORRUPT)
+            (break))
+          (set! tx-lsn (repl-read-be64 b 0))
+          (var [orig : u64] (repl-read-be64 b 8))
+          (set! tx-eff-origin (if (!= override-origin 0) override-origin orig))
+          (if (and (not is-snapshot) (<= tx-lsn cur-applied))
+            (set! skip-tx #t)
+            (block
+              (set! skip-tx #f)
+              (set! tx-has-ddl #f)
+              (set! tx-created-meta #f)
+              (var [snap-cat : (Ptr CatalogSnap)] null)
+              (set! tx (begin-catalog-tx (addr sub-db) sdb null 0 (addr tx-stripe) (addr snap-cat)))
+              (when (or (not tx) (not snap-cat))
+                (when tx (engine-tx-free sdb tx tx-stripe) (set! tx null))
+                (set! rc (sqlite-rc-to-db-rc (take-tx-begin-err null)))
+                (break))
+              (catalog-snap-retain snap-cat)
+              (set! cur-cat snap-cat)
+              (mvcc_tx_set_repl_suppress tx (if allow-cascade 0 1))
+              (mvcc_tx_set_repl_origin tx tx-eff-origin)
+              (set! meta-tid (mvcc_tx_find_table tx "__mvcc_repl_meta" (u64 16)))
+              (when (< meta-tid 0)
+                (var [psupp : i32] (mvcc_tx_set_repl_suppress tx 1))
+                (set! meta-tid (mvcc_tx_stage_create_table sdb.engine tx "__mvcc_repl_meta"
+                                 (u64 16) (addr g_empty_byte) 0))
+                (mvcc_tx_set_repl_suppress tx psupp)
+                (if (< meta-tid 0)
+                  (set! rc DB_ERROR)
+                  (set! tx-created-meta #t)))))
+          (break)))
+      (arm (REPL_REC_DDL)
+        (block
+          (var [dev : SqlReplDdlEvent] (init 0))
+          (if (not (mvcc_repl_parse_ddl b rlen cache (addr dev)))
+            (set! rc DB_CORRUPT)
+            (block
+              (when (and (not skip-tx) (not skip-ddl))
+                (if (not tx)
+                  (set! rc DB_CORRUPT)
+                  (block
+                    (var [abi-ev : db_repl_ddl_event])
+                    (var [abi-sch : db_repl_table_schema])
+                    (repl-ddl-fill-abi (addr dev) cache (addr abi-sch) (addr abi-ev))
+                    (set! rc (repl-apply-one-ddl (addr sub-db) sdb tx (addr cur-cat)
+                               (addr abi-ev) (addr tx-has-ddl))))))
+              (mvcc_repl_ddl_drop (addr dev))))
+          (break)))
+      (arm (REPL_REC_TRUNCATE)
+        (block
+          (when (< rlen (u64 14))
+            (set! rc DB_CORRUPT)
+            (break))
+          (when skip-tx (break))
+          (when (not tx) (set! rc DB_CORRUPT) (break))
+          (var [ep : u64] (repl-read-be64 b 4))
+          (var [nlen : u64] (cast u64 (repl-read-be16 b 12)))
+          (when (< (- rlen (u64 14)) nlen) (set! rc DB_CORRUPT) (break))
+          (var [ps : (Ptr SqlReplSchema)] (mvcc_repl_cache_find cache ep))
+          (var [fb-name : Bytes])
+          (bbuf-init (addr fb-name))
+          (var [tname : (Ptr u8)] null)
+          (if ps
+            (set! tname ps.table-name)
+            (block
+              (when (> nlen 0) (bbuf-append (addr fb-name) (+ b 14) nlen))
+              (set! tname (if (> nlen 0) fb-name.ptr ""))))
+          (when (or (not tname) (repl-is-internal-cstr tname))
+            (bbuf-free (addr fb-name))
+            (set! rc DB_CORRUPT)
+            (break))
+          (var [sub-tm : (Ptr TableMeta)] (catalog-find-table cur-cat tname))
+          (bbuf-free (addr fb-name))
+          (when (not sub-tm)
+            (set! rc DB_ERROR)
+            (break))
+          (when (!= (mvcc_tx_truncate_table tx (cast u32 sub-tm.table-id)) 0)
+            (set! rc DB_ERROR))
+          (break)))
+      (arm (REPL_REC_ROW)
+        (block
+          (var [frame : SqlReplRowFrame] (init 0))
+          (when (not (mvcc_repl_parse_row_frame b rlen (addr frame)))
+            (set! rc DB_CORRUPT)
+            (break))
+          (when skip-tx (break))
+          (when (not tx) (set! rc DB_CORRUPT) (break))
+          (var [op : u8] frame.op)
+          (var [rowid : i64] frame.rowid)
+          (var [pk-ptr : (Ptr u8)]
+            (if (and frame.has-old-pk (> frame.pk-len 0)) (+ b frame.pk-off) (addr g_empty_byte)))
+          (var [pk-len : u64] frame.pk-len)
+          (var [aft-ptr : (Ptr u8)]
+            (if (and frame.has-after (> frame.aft-len 0)) (+ b frame.aft-off) (addr g_empty_byte)))
+          (var [aft-len : u64] frame.aft-len)
+          (var [ps : (Ptr SqlReplSchema)] (mvcc_repl_cache_find cache frame.table-epoch))
+          (when (or (not ps) (not ps.table-name)
+                    (repl-is-internal-cstr ps.table-name))
+            (set! rc DB_CORRUPT)
+            (break))
+          (when (and (!= op (cast u8 DB_REPL_OP_DELETE))
+                     (or (not frame.has-after)
+                         (not (mvcc_repl_validate_raw_record aft-ptr aft-len))))
+            (set! rc DB_CORRUPT)
+            (break))
+          (var [sub-tm : (Ptr TableMeta)] (catalog-find-table cur-cat ps.table-name))
+          (when (not sub-tm)
+            (set! rc DB_ERROR)
+            (break))
+          (var [sub-idxs : (Ptr SqlIndexes)] (mvcc_table_indexes cur-cat.indexes sub-tm.owner))
+          (var [n-sub-idxs : i32] (mvcc_schema_index_count sub-idxs))
+          (var [has-nb : bool] (indexes-has-non-btree sub-idxs))
+          (var [env : ExecEnv] (init (with db (addr sub-db)) (with cat cur-cat) (with tx tx)))
+          (var [indexes : (Ptr SqlWriteIndexes)] null)
+          (var [reader : (Ptr SqlWriteReader)] null)
+          (var [view : SqlWriteView] (init 0))
+          (if sub-tm.without-rowid
+            (block
+              (var [cid : i32]
+                (if (>= sub-tm.clustered-idx-id 0)
+                    sub-tm.clustered-idx-id
+                    (mvcc_tx_table_clustered_idx tx (cast u32 sub-tm.table-id))))
+              (var [dec : SqlReplDecodedRow] (init 0))
+              (var [old-pk-k : IdxKeyBuf])
+              (var [new-pk-k : IdxKeyBuf])
+              (idx-key-init (addr old-pk-k))
+              (idx-key-init (addr new-pk-k))
+              (if (< cid 0)
+                (set! rc DB_ERROR)
+                (if (not (mvcc_repl_decode_row_event b rlen (addr frame) cache (addr dec)))
+                  (set! rc DB_CORRUPT)
+                  (block
+                    (when (> n-sub-idxs 0)
+                      (set! indexes (bind-write-indexes (addr env) sub-tm sub-idxs n-sub-idxs null #f))
+                      (set! reader (bind-write-reader sub-tm))
+                      (when (or (not indexes) (not reader))
+                        (set! rc DB_ERROR)))
+                    (when (= rc DB_OK)
+                      (if (= op (cast u8 DB_REPL_OP_DELETE))
+                        (if (or (not frame.has-old-pk)
+                                (= dec.old-pk-len (u64 0))
+                                (not (repl-encode-clustered-pk sub-tm dec.old-pk-ptr dec.old-pk-len #t (addr old-pk-k))))
+                          (set! rc DB_CORRUPT)
+                          (block
+                            (var [opk-b : Bytes] (idx-bound-ref (idx-key-ptr (addr old-pk-k)) old-pk-k.len))
+                            (when (> n-sub-idxs 0)
+                              (var [frc : i32] (fetch-write-row-pk tx reader (addr opk-b) (addr view) null))
+                              (if (< frc 0)
+                                (set! rc (if (= frc -11) DB_CORRUPT DB_ERROR))
+                                (when (= frc 1)
+                                  (when (or (not (mvcc_indexes_view indexes (addr view) #t #t))
+                                            (!= (mvcc_indexes_apply indexes tx #t) 0))
+                                    (set! rc DB_ERROR)))))
+                            (when (and (= rc DB_OK)
+                                       (!= (mvcc_tx_idx_delete_repl tx (cast u32 sub-tm.table-id) (cast u32 cid)
+                                             opk-b.ptr opk-b.len pk-ptr pk-len) 0))
+                              (set! rc DB_ERROR))))
+                        (if (or (= dec.cols-len (u64 0))
+                                (not (repl-encode-clustered-pk sub-tm dec.cols-ptr dec.cols-len #f (addr new-pk-k))))
+                          (set! rc DB_CORRUPT)
+                          (block
+                            (var [npk-b : Bytes] (idx-bound-ref (idx-key-ptr (addr new-pk-k)) new-pk-k.len))
+                            (var [eff-op : u8] op)
+                            (var [eff-pk-ptr : (Ptr u8)] pk-ptr)
+                            (var [eff-pk-len : u64] pk-len)
+                            ;; If UPDATE carried an `old-pk` different from `new-pk`, remove the old clustered row first.
+                            (when (and frame.has-old-pk (> dec.old-pk-len (u64 0)))
+                              (if (not (repl-encode-clustered-pk sub-tm dec.old-pk-ptr dec.old-pk-len #t (addr old-pk-k)))
+                                (set! rc DB_CORRUPT)
+                                (block
+                                  (var [opk-b : Bytes] (idx-bound-ref (idx-key-ptr (addr old-pk-k)) old-pk-k.len))
+                                  (when (not (bytes-eq-view (addr opk-b) (addr npk-b)))
+                                    (when (> n-sub-idxs 0)
+                                      (var [frc : i32] (fetch-write-row-pk tx reader (addr opk-b) (addr view) null))
+                                      (if (< frc 0)
+                                        (set! rc (if (= frc -11) DB_CORRUPT DB_ERROR))
+                                        (when (= frc 1)
+                                          (when (or (not (mvcc_indexes_view indexes (addr view) #t #t))
+                                                    (!= (mvcc_indexes_apply indexes tx #t) 0))
+                                            (set! rc DB_ERROR)))))
+                                    (when (and (= rc DB_OK)
+                                               (!= (mvcc_tx_idx_delete_repl tx (cast u32 sub-tm.table-id) (cast u32 cid)
+                                                     opk-b.ptr opk-b.len pk-ptr pk-len) 0))
+                                      (set! rc DB_ERROR))
+                                    (set! eff-op (cast u8 DB_REPL_OP_INSERT))
+                                    (set! eff-pk-ptr (addr g_empty_byte))
+                                    (set! eff-pk-len (u64 0))))))
+                            ;; Remove any pre-existing secondary index entries at `new-pk` before overwriting.
+                            (when (and (= rc DB_OK) (> n-sub-idxs 0))
+                              (var [frc : i32] (fetch-write-row-pk tx reader (addr npk-b) (addr view) null))
+                              (if (< frc 0)
+                                (set! rc (if (= frc -11) DB_CORRUPT DB_ERROR))
+                                (when (= frc 1)
+                                  (when (or (not (mvcc_indexes_view indexes (addr view) #t #t))
+                                            (!= (mvcc_indexes_apply indexes tx #t) 0))
+                                    (set! rc DB_ERROR)))))
+                            (when (and (= rc DB_OK)
+                                       (!= (mvcc_tx_idx_put_val_repl tx (cast u32 sub-tm.table-id) (cast u32 cid)
+                                             npk-b.ptr npk-b.len aft-ptr aft-len eff-op eff-pk-ptr eff-pk-len) 0))
+                              (set! rc DB_ERROR))
+                            (when (and (= rc DB_OK) (> n-sub-idxs 0))
+                              (var [frc : i32] (fetch-write-row-pk tx reader (addr npk-b) (addr view) null))
+                              (when (or (!= frc 1)
+                                        (not (mvcc_indexes_view indexes (addr view) #f #t))
+                                        (!= (mvcc_indexes_apply indexes tx #f) 0))
+                                (set! rc DB_ERROR))))))))))
+              (mvcc_repl_decoded_row_drop (addr dec))
+              (idx-key-free (addr old-pk-k))
+              (idx-key-free (addr new-pk-k)))
+            (block
+              (when (> n-sub-idxs 0)
+                (set! indexes (bind-write-indexes (addr env) sub-tm sub-idxs n-sub-idxs null #f))
+                (set! reader (bind-write-reader sub-tm))
+                (when (or (not indexes) (not reader))
+                  (when reader (mvcc_write_reader_free reader (addr view)))
+                  (when indexes (mvcc_indexes_free indexes))
+                  (mvcc_schema_indexes_free sub-idxs)
+                  (set! rc DB_ERROR)
+                  (break))
+                ;; Always remove pre-existing subscriber index entries at `(sub_tid, rowid)` first
+                (var [frc : i32] (fetch-write-row tx reader rowid (addr view) null))
+                (when (< frc 0)
+                  (mvcc_write_reader_free reader (addr view))
+                  (mvcc_indexes_free indexes)
+                  (mvcc_schema_indexes_free sub-idxs)
+                  (set! rc (if (= frc -11) DB_CORRUPT DB_ERROR))
+                  (break))
+                (when (= frc 1)
+                  (when (or (not (mvcc_indexes_view indexes (addr view) #t #t))
+                            (!= (mvcc_indexes_apply indexes tx #t) 0))
+                    (mvcc_write_reader_free reader (addr view))
+                    (mvcc_indexes_free indexes)
+                    (mvcc_schema_indexes_free sub-idxs)
+                    (set! rc DB_ERROR)
+                    (break))
+                  (when has-nb
+                    (var [old-vals : (Array Val 64)])
+                    (load-write-view (addr view) old-vals)
+                    (when (!= (delete-non-btree-indexes (addr env) sub-idxs old-vals rowid) SQLITE_OK)
+                      (mvcc_write_reader_free reader (addr view))
+                      (mvcc_indexes_free indexes)
+                      (mvcc_schema_indexes_free sub-idxs)
+                      (set! rc DB_ERROR)
+                      (break)))))
+              (if (= op (cast u8 DB_REPL_OP_DELETE))
+                (when (!= (mvcc_tx_delete_repl tx (cast u32 sub-tm.table-id) rowid pk-ptr pk-len) 0)
+                  (set! rc DB_ERROR))
+                (block
+                  (when (!= (mvcc_tx_put_repl tx (cast u32 sub-tm.table-id) rowid aft-ptr aft-len
+                              op pk-ptr pk-len)
+                            0)
+                    (set! rc DB_ERROR))
+                  (when (and (= rc DB_OK) (> n-sub-idxs 0))
+                    (var [frc : i32] (fetch-write-row tx reader rowid (addr view) null))
+                    (when (or (!= frc 1)
+                              (not (mvcc_indexes_view indexes (addr view) #f #t))
+                              (!= (mvcc_indexes_apply indexes tx #f) 0))
+                      (set! rc DB_ERROR))
+                    (when (and (= rc DB_OK) has-nb
+                               (!= (insert-non-btree-indexes (addr env) sub-idxs (addr view)) SQLITE_OK))
+                      (set! rc DB_ERROR)))
+                  (when (and (= rc DB_OK) (>= rowid 0))
+                    (mvcc_engine_sync_rowid sdb.engine (+ (cast u64 rowid) (u64 1))))))))
+          (when reader (mvcc_write_reader_free reader (addr view)))
+          (when indexes (mvcc_indexes_free indexes))
+          (mvcc_schema_indexes_free sub-idxs)
+          (when (!= rc DB_OK) (break))
+          (break)))
+      (arm (REPL_REC_COMMIT)
+        (block
+          (when (< rlen (u64 8))
+            (set! rc DB_CORRUPT)
+            (break))
+          (when skip-tx
+            (set! skip-tx #f)
+            (break))
+          (when (not tx) (set! rc DB_CORRUPT) (break))
+          (var [commit-lsn : u64] (repl-read-be64 b 0))
+          (var [record-progress : bool] (or (not is-snapshot) is-snap-done))
+          (when (and record-progress (>= meta-tid 0))
+            (set! rc (repl-write-progress-tx tx (cast u32 meta-tid) src-id commit-lsn tx-eff-origin))
+            (when (!= rc DB_OK) (break)))
+          ;; Commit atomically (with catalog publication if DDL or first-time meta creation)
+          (var [crc : i32] SQLITE_OK)
+          (if tx-has-ddl
+            (block
+              (var [pub-cat : (Ptr CatalogSnap)] cur-cat)
+              (set! cur-cat null)
+              (set! crc (db-commit-one-tx (addr sub-db) sdb tx (addr pub-cat)))
+              (when pub-cat (catalog-snap-release pub-cat)))
+            (if tx-created-meta
+              (block
+                (ddl-exec-lock sdb)
+                (var [nv : u64] 0)
+                (var [lrc : i32] (repl-commit-locked-tx sdb tx #t (addr nv)))
+                (commit-exec-unlock sdb)
+                (when (and sdb.is-object (= lrc 0)) (shared-db-note-local-publish sdb))
+                (set! crc (if (= lrc 0) SQLITE_OK
+                              (if (= lrc 1) SQLITE_BUSY_SNAPSHOT
+                                  (if (= lrc -2) SQLITE_CORRUPT SQLITE_IOERR_WRITE)))))
+              (block
+                (var [nv : u64] 0)
+                (set! crc (shared-db-commit-tx sdb tx (addr nv))))))
+          (engine-tx-free sdb tx tx-stripe)
+          (set! tx null)
+          (when cur-cat
+            (catalog-snap-release cur-cat)
+            (set! cur-cat null))
+          (if (= crc SQLITE_OK)
+            (when record-progress (set! cur-applied commit-lsn))
+            (set! rc (sqlite-rc-to-db-rc crc)))
+          (break)))
+      (arm (else)
+        (set! rc DB_CORRUPT)
+        (break))))
+  ;; Clean up any open tx on error/truncation
+  (when tx
+    (when (= rc DB_OK) (set! rc DB_CORRUPT))
+    (engine-tx-free sdb tx tx-stripe)
+    (set! tx null))
+  (when cur-cat (catalog-snap-release cur-cat))
+  (mvcc_repl_cache_free cache)
+  (when sub-db.cached-cat (catalog-snap-release sub-db.cached-cat))
+  (when sub-db.tx-cat (catalog-snap-release sub-db.tx-cat))
+  (when sub-db.ast-arena (bedrock_sql_arena_free sub-db.ast-arena))
+  (when sub-db.stats (mvcc_stats_free sub-db.stats))
+  (pthread_mutex_destroy (addr sub-db.mutex.mu))
+  (when (and (= rc DB_OK) out-applied-lsn)
+    (set! (deref out-applied-lsn) cur-applied))
+  (return rc))

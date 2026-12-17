@@ -1,0 +1,26 @@
+{
+  "id": "base64",
+  "title": "Strict Base64 encoding and decoding",
+  "difficulty": "medium",
+  "tags": ["bytes", "parsing", "tables", "throughput"],
+  "api": [
+    {"name": "base64_encode", "ret": "i64",
+     "params": [{"name": "in", "type": "in:u8", "len": "len"}, {"name": "len", "type": "u64"},
+                {"name": "out", "type": "out:u8", "len": "cap"}, {"name": "cap", "type": "u64"}],
+     "doc": "Encodes in[0..len) as padded standard Base64 (RFC 4648 section 4) into out[0..cap).\nReturns the number of bytes written, or -1 if they do not fit."},
+    {"name": "base64_decode", "ret": "i64",
+     "params": [{"name": "in", "type": "in:u8", "len": "len"}, {"name": "len", "type": "u64"},
+                {"name": "out", "type": "out:u8", "len": "cap"}, {"name": "cap", "type": "u64"}],
+     "doc": "Decodes strict padded standard Base64. Returns the number of bytes written, -1 if the\ninput is not strictly valid (checked first), or -2 if the result does not fit in cap."}
+  ],
+  "followup_api": [
+    {"name": "base64url_encode", "ret": "i64",
+     "params": [{"name": "in", "type": "in:u8", "len": "len"}, {"name": "len", "type": "u64"},
+                {"name": "out", "type": "out:u8", "len": "cap"}, {"name": "cap", "type": "u64"}],
+     "doc": "Like base64_encode, with the URL-safe alphabet ('-' and '_' for 62 and 63) and no padding."},
+    {"name": "base64url_decode", "ret": "i64",
+     "params": [{"name": "in", "type": "in:u8", "len": "len"}, {"name": "len", "type": "u64"},
+                {"name": "out", "type": "out:u8", "len": "cap"}, {"name": "cap", "type": "u64"}],
+     "doc": "Decodes strict unpadded URL-safe Base64; same return values as base64_decode."}
+  ]
+}

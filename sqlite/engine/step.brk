@@ -1,0 +1,611 @@
+;; Point reads, stepping, reset and column access.
+
+;; Resolve the single table validated by mvcc_point_candidate in the
+;; connection's current snapshot. Keep it pinned until the plan is dropped.
+(define-fn (stmt-plan-point [p : (Ptr sqlite3_stmt)] [c : (Ptr SelectCore)]
+                            [cat : (Ptr CatalogSnap)]) -> bool
+  (var [tm : (Ptr TableMeta)] (catalog-find-table cat (field (at c.from 0) table-name)))
+  (unless (and tm tm.owner) (return #f))
+  (var [cols : SqlResultColumns] (init))
+  (unless (mvcc_point_plan (addr p.point) c tm.owner (cast u32 tm.table-id) cat.indexes
+                           p.parameters.count (addr cols))
+    (return #f))
+  (catalog-snap-retain cat)
+  (set! p.point-cat cat)
+  (set! p.point-table tm.owner)
+  (rs-attach-cols (addr p.rs) (addr cols))
+  (set! p.rs.borrowed-rows #t)
+  (return #t))
+
+;; Returns 1 on success, 0 to replan normally and -1 with a database error.
+(define-fn (stmt-try-point [p : (Ptr sqlite3_stmt)]) -> i32 #:inline never
+  (var [db : (Ptr sqlite3)] p.db)
+  (var [s : (Ptr SelectStmt)] p.ast.select)
+  (when (or (not db.sdb) p.volcano.bound-lo (not s) (not p.parameters.count)) (return 0))
+  (when (and (not p.point) (not (mvcc_point_candidate s))) (return 0))
+  (when (or db.tx-cat db.temp-db db.n-attached db.progress-cb) (goto fallback))
+  (when (and db.sdb.is-cow (not db.tx)) (shared-db-sync-cow-if-needed db.sdb))
+  (var [cat : (Ptr CatalogSnap)] (db-get-catalog db))
+  (when (and p.point (!= p.point-cat cat)) (stmt-drop-point p))
+  (when (and (not p.point) (not (stmt-plan-point p s.core cat))) (return 0))
+  (db-clear-error db)
+  (var [out : PointOut] (init null 0 #f))
+  (var [rc : i32]
+    (if db.tx
+        (mvcc_point_tx p.point db.tx p.point-table p.parameters.slots p.parameters.count
+                       (addr g_empty_byte) (addr out))
+        (mvcc_point_engine p.point db.sdb.engine p.point-table p.parameters.slots p.parameters.count
+                           (addr g_empty_byte) (addr out))))
+  (when (< rc 0) (goto fallback))
+  (when (and (not db.tx)
+             (or (!= (atomic-load (addr db.sdb.catalog-gen) acquire) db.cached-gen)
+                 (and db.sdb.is-cow
+                      (!= (mvcc_engine_schema_epoch db.sdb.engine)
+                          (atomic-load (addr db.sdb.last-schema-epoch) acquire)))))
+    ;; If DDL raced the epoch read, resolve names and indexes again.
+    (goto fallback))
+  (when (!= rc SQLITE_OK)
+    (mvcc_db_error db rc "%s" (sqlite3_errstr rc))
+    (return -1))
+  (if out.hit
+    (block
+      (set! p.point-row.vals out.values-ptr)
+      (set! p.point-row.width (cast u64 p.rs.ncols))
+      (set! p.point-row.rowid out.rowid)
+      (set! p.point-row.has-rowid (= p.point-table.layout.without-rowid 0))
+      (set! p.rs.rows (addr p.point-row))
+      (set! p.rs.nrows 1)
+      (set! p.rs.cap-rows 1)
+      (set! p.rs.borrowed-rows #t))
+    (block
+      (set! p.rs.rows null)
+      (set! p.rs.nrows 0)
+      (set! p.rs.cap-rows 0)
+      (set! p.rs.borrowed-rows #t)))
+  (return 1)
+  (label fallback (stmt-drop-point p))
+  (return 0))
+
+;; First and subsequent pulls have identical cursor and error semantics.
+(define-fn (stmt-step-stream [p : (Ptr sqlite3_stmt)] [scan-budget : u64] [has-budget : bool]) -> i32
+  (var [rc : i32] (volcano-plan-step p scan-budget has-budget))
+  (set! p.cur-row 0)
+  (set! p.current-values (if (= rc SQLITE_ROW) p.rs.rows.vals null))
+  (when (or (= rc SQLITE_ROW) (= rc DB_YIELD) (= rc SQLITE_DONE)) (return rc))
+  (when (= rc SQLITE_INTERRUPT) (db-maybe-clear-interrupt p.db p))
+  (set! p.last-step-rc (db-return-rc p.db rc))
+  (return p.last-step-rc))
+
+(define-fn (stmt-step-ex [p : (Ptr sqlite3_stmt)] [budget : u64] [bounded : bool]) -> i32
+  (when (or (not p) p.stepping) (return SQLITE_MISUSE))
+  (set! p.stepping #t)
+  (var [rc : i32] (stmt-pull p budget bounded))
+  (set! p.stepping #f)
+  (return rc))
+
+(define-fn (stmt-pull [pStmt : (Ptr sqlite3_stmt)] [scan-budget : u64] [has-budget : bool]) -> i32
+  (when (or (not pStmt) (not pStmt.db) (and (not pStmt.ast) (not pStmt.literal-row)))
+    (return SQLITE_MISUSE))
+  (var [db : (Ptr sqlite3)] pStmt.db)
+  (stmt-clear-text-cache pStmt)
+  (inc! pStmt.status-vm-step)
+  (if (not pStmt.executed)
+    (block
+      (stmt-reset-results pStmt)
+      (set! pStmt.last-step-rc SQLITE_OK)
+      (inc! pStmt.status-run)
+      (set! pStmt.stream-peak-rows 0)
+      (when db.trace-v1-cb
+        (invoke db.trace-v1-cb db.trace-v1-arg (sqlite3_sql pStmt)))
+      (when (and db.trace-v2-cb (bitand db.trace-v2-mask SQLITE_TRACE_STMT))
+        (invoke db.trace-v2-cb SQLITE_TRACE_STMT db.trace-v2-ctx pStmt
+          (sqlite3_sql pStmt)))
+      (when (or (atomic-load (addr db.interrupted) acquire)
+                (and pStmt.literal-row (db-progress-cancelled db)))
+        (mvcc_db_error db SQLITE_INTERRUPT "interrupted")
+        (set! pStmt.executed #t)
+        (set! pStmt.current-values null)
+        (set! pStmt.cur-row pStmt.rs.nrows)
+        (db-maybe-clear-interrupt db pStmt)
+        (var [r : i32] (db-return-rc db SQLITE_INTERRUPT))
+        (set! pStmt.last-step-rc r)
+        (return r))
+      (when pStmt.literal-row
+        (db-clear-error db)
+        (set! pStmt.executed #t)
+        (set! pStmt.current-values pStmt.rs.rows.vals)
+        (set! pStmt.cur-row 0)
+        (set! pStmt.stream-peak-rows 1)
+        (return SQLITE_ROW))
+      (mvcc_io_clear_page_err)
+      (when (and (not db.tx)
+                 (not (and (= pStmt.ast.kind STMT_PRAGMA)
+                           pStmt.ast.pragma-name
+                           (or (ci-eq pStmt.ast.pragma-name "sync_remote")
+                               (ci-eq pStmt.ast.pragma-name "sync_ms")
+                               (ci-eq pStmt.ast.pragma-name "max_stale_ms")
+                               (ci-eq pStmt.ast.pragma-name "branches")
+                               (ci-eq pStmt.ast.pragma-name "snapshots")))))
+        (var [syrc : i32] SQLITE_OK)
+        (when db.sdb.is-object
+          (set! syrc (shared-db-sync-object-if-stale db.sdb)))
+        (for ((var [ai : i32] 0) (< ai db.n-attached) (inc! ai))
+          (var [asdb : (Ptr SharedDb)] (field (at db.attached ai) sdb))
+          (when (and asdb asdb.is-object)
+            (var [arc : i32] (shared-db-sync-object-if-stale asdb))
+            (when (and (= syrc SQLITE_OK) (!= arc SQLITE_OK))
+              (set! syrc arc))))
+        (when (!= syrc SQLITE_OK)
+          (mvcc_db_error db syrc "%s" (sqlite3_errstr syrc))
+          (set! pStmt.executed #t)
+          (set! pStmt.current-values null)
+          (var [r : i32] (db-return-rc db syrc))
+          (set! pStmt.last-step-rc r)
+          (return r)))
+      (var [try-plan : bool] (and (= pStmt.ast.kind STMT_SELECT) (not pStmt.ungrouped-agg)))
+      (var [point : i32] (if try-plan (stmt-try-point pStmt) 0))
+      (var [stream-rc : i32]
+        (if (and try-plan (not point)) (volcano-try-open-select pStmt) 0))
+      (when (< stream-rc 0)
+        (mvcc_io_take_page_err)
+        (set! pStmt.executed #t)
+        (set! pStmt.current-values null)
+        (var [r : i32] (db-return-rc db db.extended-errcode))
+        (set! pStmt.last-step-rc r)
+        (return r))
+      (var [open-perr : i32] (if try-plan (mvcc_io_take_page_err) 0))
+      (when (!= open-perr 0)
+        (stmt-cursor-close pStmt)
+        (rs-clear-rows (addr pStmt.rs))
+        (var [erc : i32] (page-err-to-rc open-perr))
+        (mvcc_db_error db erc "%s" (page-err-to-msg open-perr))
+        (set! pStmt.executed #t)
+        (set! pStmt.current-values null)
+        (var [r : i32] (db-return-rc db erc))
+        (set! pStmt.last-step-rc r)
+        (return r))
+      (set! pStmt.status-engine (if (= stream-rc 1) 2 0))
+      (when (= stream-rc 1)
+        (set! pStmt.executed #t)
+        (set! pStmt.cur-row 0)
+        (set! pStmt.current-values null)
+        (return (stmt-step-stream pStmt scan-budget has-budget)))
+      ;; The error slot is clear either from entry or from taking open-perr.
+      (var [rc : i32]
+        (if point
+            (if (> point 0) SQLITE_OK db.extended-errcode)
+            (execute-stmt-ex pStmt)))
+      (var [exec-perr : i32] (if point 0 (mvcc_io_take_page_err)))
+      (when (and (= rc SQLITE_OK) (!= exec-perr 0))
+        (set! rc (page-err-to-rc exec-perr))
+        (mvcc_db_error db rc "%s" (page-err-to-msg exec-perr))
+        (rs-clear-rows (addr pStmt.rs)))
+      (set! pStmt.executed #t)
+      (set! pStmt.cur-row 0)
+      (set! pStmt.current-values null)
+      (when (!= rc SQLITE_OK)
+        (when (= rc SQLITE_INTERRUPT) (db-maybe-clear-interrupt db pStmt))
+        (var [r : i32] (db-return-rc db rc))
+        (set! pStmt.last-step-rc r)
+        (return r))
+      (when (> pStmt.rs.nrows pStmt.stream-peak-rows)
+        (set! pStmt.stream-peak-rows pStmt.rs.nrows)))
+    (block
+      (when (atomic-load (addr db.interrupted) acquire)
+        (stmt-cursor-close pStmt)
+        (when (not pStmt.literal-row) (rs-clear-rows (addr pStmt.rs)))
+        (set! pStmt.cur-row pStmt.rs.nrows)
+        (set! pStmt.current-values null)
+        (mvcc_db_error db SQLITE_INTERRUPT "interrupted")
+        (db-maybe-clear-interrupt db pStmt)
+        (var [r : i32] (db-return-rc db SQLITE_INTERRUPT))
+        (set! pStmt.last-step-rc r)
+        (return r))
+      (when pStmt.volcano.active
+        (return (stmt-step-stream pStmt scan-budget has-budget)))
+      (when pStmt.current-values (inc! pStmt.cur-row))))
+  (when (< pStmt.cur-row pStmt.rs.nrows)
+    (set! pStmt.current-values (field (at pStmt.rs.rows pStmt.cur-row) vals))
+    (return SQLITE_ROW))
+  (set! pStmt.current-values null)
+  (return SQLITE_DONE))
+
+(export-c (sqlite3_step [pStmt : (Ptr sqlite3_stmt)]) -> i32 #:inline always
+  (return (stmt-step-ex pStmt 0 #f)))
+
+(export-c (sqlite3_reset [pStmt : (Ptr sqlite3_stmt)]) -> i32
+  (when (or (not pStmt) pStmt.stepping) (return SQLITE_MISUSE))
+  (var [rc : i32] pStmt.last-step-rc)
+  (set! pStmt.last-step-rc SQLITE_OK)
+  (set! pStmt.current-values null)
+  (stmt-clear-text-cache pStmt)
+  (stmt-reset-results pStmt)
+  (set! pStmt.executed #f)
+  (set! pStmt.cur-row 0)
+  (when pStmt.db (db-maybe-clear-interrupt pStmt.db pStmt))
+  (return rc))
+
+(export-c (sqlite3_finalize [pStmt : (Ptr sqlite3_stmt)]) -> i32
+  (when (not pStmt) (return SQLITE_OK))
+  (when pStmt.stepping (return SQLITE_MISUSE))
+  (stmt-cursor-close pStmt)
+  (var [owner-db : (Ptr sqlite3)] pStmt.db)
+  (when owner-db
+    (if pStmt.prev-stmt
+      (set! pStmt.prev-stmt.next-stmt pStmt.next-stmt)
+      (when (= owner-db.stmts-head pStmt) (set! owner-db.stmts-head pStmt.next-stmt)))
+    (when pStmt.next-stmt (set! pStmt.next-stmt.prev-stmt pStmt.prev-stmt))
+    (db-maybe-clear-interrupt owner-db pStmt))
+  (stmt-free-text-cache pStmt)
+  (stmt-free-col-meta pStmt)
+  (stmt-drop-point pStmt)
+  (rs-free (addr pStmt.rs))
+  (when pStmt.cached-pipe (mvcc_pipeline_free pStmt.cached-pipe))
+  (when pStmt.write-plan
+    (write-plan-clear pStmt.write-plan)
+    (free pStmt.write-plan))
+  (when pStmt.parameters.count (mvcc_parameters_init (addr pStmt.parameters) 0))
+  (if pStmt.literal-row (mvcc_clear_literals (addr pStmt.literal-row)) (stmt-free pStmt.ast))
+  (free pStmt)
+  (when (and owner-db owner-db.zombie-close (= owner-db.stmts-head null))
+    (db-destroy-now owner-db))
+  (return SQLITE_OK))
+
+(export-c (sqlite3_sql [pStmt : (Ptr sqlite3_stmt)]) -> (Ptr u8)
+  (when (not pStmt) (return null))
+  (when pStmt.literal-row (return pStmt.literal-row.raw-sql))
+  (return (if pStmt.ast pStmt.ast.raw-sql null)))
+
+(export-c (sqlite3_expanded_sql [pStmt : (Ptr sqlite3_stmt)]) -> (Ptr u8)
+  (var [sql : (Ptr u8)] (sqlite3_sql pStmt))
+  (when (not sql) (return null))
+  (var [out : Bytes] (init 0))
+  (unless (mvcc_expanded_sql sql (strlen sql) pStmt.parameters.slots pStmt.parameters.count
+                             (stmt-max-len pStmt) (addr out))
+    (bbuf-free (addr out))
+    (return null))
+  (return out.ptr))
+
+(export-c (sqlite3_stmt_readonly [pStmt : (Ptr sqlite3_stmt)]) -> i32
+  (return (if (or (not pStmt) pStmt.info.read-only) 1 0)))
+
+(export-c (sqlite3_stmt_isexplain [pStmt : (Ptr sqlite3_stmt)]) -> i32
+  (return (if pStmt pStmt.info.explain 0)))
+
+(export-c (sqlite3_stmt_busy [pStmt : (Ptr sqlite3_stmt)]) -> i32
+  (when (not pStmt) (return 0))
+  (return (if (or pStmt.current-values pStmt.volcano.active) 1 0)))
+
+(export-c (sqlite3_stmt_status [pStmt : (Ptr sqlite3_stmt)] [op : i32] [resetFlg : i32]) -> i32
+  (when (not pStmt) (return 0))
+  (var [val : i32] 0)
+  (switch op
+    (arm (SQLITE_STMTSTATUS_FULLSCAN_STEP)
+      (set! val pStmt.status-fullscan-step)
+      (when resetFlg (set! pStmt.status-fullscan-step 0))
+      (break))
+    (arm (SQLITE_STMTSTATUS_SORT)
+      (set! val pStmt.status-sort)
+      (when resetFlg (set! pStmt.status-sort 0))
+      (break))
+    (arm (SQLITE_STMTSTATUS_AUTOINDEX)
+      (set! val pStmt.status-autoindex)
+      (when resetFlg (set! pStmt.status-autoindex 0))
+      (break))
+    (arm (SQLITE_STMTSTATUS_VM_STEP)
+      (set! val pStmt.status-vm-step)
+      (when resetFlg (set! pStmt.status-vm-step 0))
+      (break))
+    (arm (SQLITE_STMTSTATUS_RUN)
+      (set! val pStmt.status-run)
+      (when resetFlg (set! pStmt.status-run 0))
+      (break))
+    (arm (SQLITE_STMTSTATUS_MEMUSED)
+      (set! val (cast i32 (+ (sizeof sqlite3_stmt) (* pStmt.rs.cap-rows (sizeof Row)))))
+      (break))
+    (arm (SQLITE_STMTSTATUS_STREAM_ROWS)
+      (block
+        (var [live : u64] pStmt.rs.nrows)
+        (when (and pStmt.volcano.active (> pStmt.volcano.live-buffered-rows live))
+          (set! live pStmt.volcano.live-buffered-rows))
+        (set! val (cast i32 live))
+        (break)))
+    (arm (SQLITE_STMTSTATUS_STREAM_PEAK)
+      (set! val (cast i32 pStmt.stream-peak-rows))
+      (when resetFlg (set! pStmt.stream-peak-rows 0))
+      (break))
+    (arm (SQLITE_STMTSTATUS_ENGINE)
+      (set! val pStmt.status-engine)
+      (break))
+    (arm (else)
+      (set! val 0)
+      (break)))
+  (return val))
+
+(export-c (sqlite3_db_handle [pStmt : (Ptr sqlite3_stmt)]) -> (Ptr sqlite3)
+  (return (if pStmt pStmt.db null)))
+
+(export-c (sqlite3_next_stmt [pDb : (Ptr sqlite3)] [pStmt : (Ptr sqlite3_stmt)]) -> (Ptr sqlite3_stmt)
+  (when (not pDb) (return null))
+  (when (not pStmt) (return pDb.stmts-head))
+  (return pStmt.next-stmt))
+
+;; Column Count, Names, Origin Metadata & Value Accessors
+(define-fn (estimate-select-stmt-ncols [db : (Ptr sqlite3)] [s : (Ptr SelectStmt)]
+                            [outer-ctes : (Ptr CteDef)] [n-outer-ctes : i32] [depth : i32]) -> i32
+  (when (or (not s) (not s.core) (> depth 32)) (return 0))
+  (var [c : (Ptr SelectCore)] s.core)
+  (when c.is-values
+    (return (if (and (> c.n-val-rows 0) c.val-rows) (cast i32 (field (at c.val-rows 0) len)) 0)))
+  (var [total : i32] 0)
+  (var [cat : (Ptr CatalogSnap)] (if db (db-get-catalog db) null))
+  (for ((var [i : i32] 0) (< i c.n-items) (inc! i))
+    (var [it : (Ptr SelectItem)] (addr (at c.items i)))
+    (when (not it.is-star)
+      (inc! total)
+      (continue))
+    (for ((var [f : i32] 0) (< f c.n-from) (inc! f))
+      (var [fi : (Ptr FromItem)] (addr (at c.from f)))
+      (var [lbl : (Ptr u8)] (if fi.alias fi.alias (if fi.tvf-expr "unnest" fi.table-name)))
+      (when (and it.star-tbl (or (not lbl) (not (ci-eq lbl it.star-tbl)))) (continue))
+      (var [fn : i32] 0)
+      (if fi.subq
+        (set! fn (estimate-select-stmt-ncols db fi.subq s.ctes s.n-ctes (+ depth 1)))
+        (if fi.tvf-expr
+          (set! fn 1)
+          (when fi.table-name
+          (var [cte : (Ptr CteDef)] null)
+          (for ((var [k : i32] (- s.n-ctes 1)) (>= k 0) (dec! k))
+            (when (ci-eq (field (at s.ctes k) name) fi.table-name)
+              (set! cte (addr (at s.ctes k)))
+              (break)))
+          (when (and (not cte) outer-ctes)
+            (for ((var [k : i32] (- n-outer-ctes 1)) (>= k 0) (dec! k))
+              (when (ci-eq (field (at outer-ctes k) name) fi.table-name)
+                (set! cte (addr (at outer-ctes k)))
+                (break))))
+          (if cte
+            (set! fn
+              (if (> cte.n-cols 0)
+                  cte.n-cols
+                  (estimate-select-stmt-ncols db cte.query outer-ctes n-outer-ctes (+ depth 1))))
+            (if fi.is-tvf
+              (set! fn (tvf-estimated-ncols fi.table-name))
+            (if (or (ci-eq fi.table-name "sqlite_master")
+                    (ci-eq fi.table-name "sqlite_schema")
+                    (ci-eq fi.table-name "sqlite_temp_master")
+                    (ci-eq fi.table-name "sqlite_temp_schema"))
+              (set! fn 5)
+              (if db
+                (block
+                  (var [tm : (Ptr TableMeta)] null)
+                  (var [vm : (Ptr SqlDefinition)] null)
+                  (var [tr : i32]
+                    (db-resolve-table-or-view db fi.schema-name fi.table-name null null null
+                      (addr tm)
+                      (addr vm)))
+                  (if (and (= tr 1) tm)
+                    (set! fn tm.ncols)
+                    (when (and (= tr 2) vm)
+                      (if (> (cast i32 vm.columns.len) 0)
+                        (set! fn (cast i32 vm.columns.len))
+                        (when (and vm.body-sql.ptr (< depth 16))
+                          (var [vsel : (Ptr SelectStmt)]
+                            (parse-select-from-sql db vm.body-sql.ptr (strlen vm.body-sql.ptr) null 0))
+                          (when vsel
+                            (set! fn (estimate-select-stmt-ncols db vsel null 0 (+ depth 1))))
+                          (select-stmt-free vsel))))))
+                (when cat
+                  (var [tm : (Ptr TableMeta)] (catalog-find-table cat fi.table-name))
+                  (if tm
+                    (set! fn tm.ncols)
+                    (block
+                      (var [vm : (Ptr SqlDefinition)] (catalog-find-view cat fi.table-name))
+                      (when (and vm (> (cast i32 vm.columns.len) 0)) (set! fn (cast i32 vm.columns.len)))))))))))))
+      (when (and (> f 0) (not it.star-tbl) (> fi.n-using 0) (>= fn fi.n-using))
+        (sub! fn fi.n-using))
+      (add! total fn)))
+  (return total))
+
+(export-c (sqlite3_column_count [pStmt : (Ptr sqlite3_stmt)]) -> i32
+  (when (not pStmt) (return 0))
+  (when (> pStmt.rs.ncols 0) (return pStmt.rs.ncols))
+  (when (not pStmt.ast) (return 0))
+  (var [st : (Ptr Stmt)] pStmt.ast)
+  (when (and (= st.kind STMT_SELECT) st.select)
+    (return (estimate-select-stmt-ncols pStmt.db st.select null 0 0)))
+  (when (= st.kind STMT_EXPLAIN_QP) (return 4))
+  (when (= st.kind STMT_EXPLAIN) (return 8))
+  (when (= st.kind STMT_MERGE_BRANCH) (return 7))
+  (when (and (or (= st.kind STMT_INSERT) (= st.kind STMT_UPDATE) (= st.kind STMT_DELETE))
+             (> st.n-returning 0))
+    (var [tm : (Ptr TableMeta)] null)
+    (when (and pStmt.db st.table-name)
+      (db-resolve-table pStmt.db st.schema-name st.table-name null null null (addr tm)))
+    (var [total : i32] 0)
+    (for ((var [i : i32] 0) (< i st.n-returning) (inc! i))
+      (if (field (at st.returning-items i) is-star)
+        (when (and tm
+                   (or (not (field (at st.returning-items i) star-tbl))
+                       (ci-eq (field (at st.returning-items i) star-tbl) tm.name)))
+          (add! total tm.ncols))
+        (inc! total)))
+    (return total))
+  (when (and (= st.kind STMT_PRAGMA) st.pragma-name)
+    (stmt-ensure-col-meta pStmt)
+    (return (cast i32 pStmt.col-meta.len)))
+  (return 0))
+
+(export-c (sqlite3_data_count [pStmt : (Ptr sqlite3_stmt)]) -> i32
+  (when (or (not pStmt) (not pStmt.current-values)) (return 0))
+  (return pStmt.rs.ncols))
+
+(export-c (sqlite3_column_name [pStmt : (Ptr sqlite3_stmt)] [iCol : i32]) -> (Ptr u8)
+  (when (or (not pStmt) (< iCol 0)) (return null))
+  (when pStmt.literal-row
+    (when (>= iCol pStmt.rs.ncols) (return null))
+    (var [row : (Ptr SqlLiterals)] pStmt.literal-row)
+    (var [off : u64] (mvcc_literal_offset row (cast u64 iCol)))
+    (return (if (< off row.size) (+ row.names off) null)))
+  (when (< iCol pStmt.rs.ncols) (return (field (at pStmt.rs.cols iCol) col)))
+  (stmt-ensure-col-meta pStmt)
+  (when (< (cast u64 iCol) pStmt.col-meta.len) (return (field (at pStmt.col-meta.ptr iCol) name)))
+  (return null))
+
+(export-c (sqlite3_column_decltype [pStmt : (Ptr sqlite3_stmt)] [iCol : i32]) -> (Ptr u8)
+  (when (or (not pStmt) (< iCol 0)) (return null))
+  (stmt-ensure-col-meta pStmt)
+  (when (< (cast u64 iCol) pStmt.col-meta.len) (return (field (at pStmt.col-meta.ptr iCol) decl-type)))
+  (return null))
+
+(export-c (sqlite3_column_database_name [pStmt : (Ptr sqlite3_stmt)] [iCol : i32]) -> (Ptr u8)
+  (when (or (not pStmt) (< iCol 0)) (return null))
+  (stmt-ensure-col-meta pStmt)
+  (when (< (cast u64 iCol) pStmt.col-meta.len) (return (field (at pStmt.col-meta.ptr iCol) db_name)))
+  (return null))
+
+(export-c (sqlite3_column_table_name [pStmt : (Ptr sqlite3_stmt)] [iCol : i32]) -> (Ptr u8)
+  (when (or (not pStmt) (< iCol 0)) (return null))
+  (stmt-ensure-col-meta pStmt)
+  (when (< (cast u64 iCol) pStmt.col-meta.len) (return (field (at pStmt.col-meta.ptr iCol) table-name)))
+  (return null))
+
+(export-c (sqlite3_column_origin_name [pStmt : (Ptr sqlite3_stmt)] [iCol : i32]) -> (Ptr u8)
+  (when (or (not pStmt) (< iCol 0)) (return null))
+  (stmt-ensure-col-meta pStmt)
+  (when (< (cast u64 iCol) pStmt.col-meta.len) (return (field (at pStmt.col-meta.ptr iCol) origin-name)))
+  (return null))
+
+(define-fn (stmt-cur-val [pStmt : (Ptr sqlite3_stmt)] [iCol : i32]) -> (Ptr Val) #:inline always
+  (when (or (not pStmt) (not pStmt.current-values) (< iCol 0) (>= iCol pStmt.rs.ncols))
+    (return null))
+  (return (addr (at pStmt.current-values iCol))))
+
+(define-fn (stmt-terminate-text [p : (Ptr sqlite3_stmt)] [col : i32]) -> bool
+  (return (and p.volcano.bv-plan (mvcc_stream_text p.volcano.bv-plan (cast u64 col)))))
+
+(export-c (sqlite3_column_value [pStmt : (Ptr sqlite3_stmt)] [iCol : i32]) -> (Ptr sqlite3_value)
+  (var [v : (Ptr Val)] (stmt-cur-val pStmt iCol))
+  (when (not v) (return null))
+  (when (and v.not-nul-terminated (not (stmt-terminate-text pStmt iCol))) (return null))
+  (set! pStmt.text-cache-dirty #t)
+  (return (mvcc_column_cache_value (addr pStmt.column-cache) (cast u64 pStmt.rs.ncols)
+                                   (cast u64 iCol) v)))
+
+;; A typical caller switches on the type and immediately reads the same
+;; column. With LTO these accessors share the bounds checks and row lookup.
+(export-c (sqlite3_column_type [pStmt : (Ptr sqlite3_stmt)] [iCol : i32]) -> i32 #:inline always
+  (var [v : (Ptr Val)] (stmt-cur-val pStmt iCol))
+  (return (if v v.type SQLITE_NULL)))
+
+(export-c (sqlite3_column_subtype [pStmt : (Ptr sqlite3_stmt)] [iCol : i32]) -> u32 #:inline always
+  (var [v : (Ptr Val)] (stmt-cur-val pStmt iCol))
+  (return (if v (cast u32 v.subtype) (u32 0))))
+
+(define-fn (val-is-binary-rich [v : (Ptr Val)]) -> bool #:inline always
+  (return (and (!= v null)
+               (= v.type SQLITE_BLOB)
+               (or (= v.subtype SUBTYPE_UUID)
+                   (= v.subtype SUBTYPE_JSONB)
+                   (= v.subtype SUBTYPE_ARRAY)))))
+
+(export-c (sqlite3_column_int [pStmt : (Ptr sqlite3_stmt)] [iCol : i32]) -> i32 #:inline always
+  (var [v : (Ptr Val)] (stmt-cur-val pStmt iCol))
+  (when (not v) (return 0))
+  (when (= v.type SQLITE_INTEGER) (return (cast i32 v.i)))
+  (return (cast i32 (val-to-i64 v))))
+
+(export-c (sqlite3_column_int64 [pStmt : (Ptr sqlite3_stmt)] [iCol : i32]) -> i64 #:inline always
+  (var [v : (Ptr Val)] (stmt-cur-val pStmt iCol))
+  (when (not v) (return 0))
+  (when (= v.type SQLITE_INTEGER) (return v.i))
+  (return (val-to-i64 v)))
+
+(export-c (sqlite3_column_double [pStmt : (Ptr sqlite3_stmt)] [iCol : i32]) -> f64 #:inline always
+  (var [v : (Ptr Val)] (stmt-cur-val pStmt iCol))
+  (when (not v) (return 0.0))
+  (when (= v.type SQLITE_FLOAT) (return v.f))
+  (return (val-to-f64 v)))
+
+(export-c (sqlite3_column_text [pStmt : (Ptr sqlite3_stmt)] [iCol : i32]) -> (Ptr u8) #:inline always
+  (var [v : (Ptr Val)] (stmt-cur-val pStmt iCol))
+  (when (or (not v) (= v.type SQLITE_NULL)) (return null))
+  (when (and (or (= v.type SQLITE_TEXT) (= v.type SQLITE_BLOB)) (not (val-is-binary-rich v)))
+    (when (and v.not-nul-terminated (not (stmt-terminate-text pStmt iCol))) (return null))
+    (return (if v.s (cast (Ptr u8) v.s) (cast (Ptr u8) ""))))
+  (return (field (stmt-format-column pStmt iCol v) ptr)))
+
+(define-fn (stmt-format-column [pStmt : (Ptr sqlite3_stmt)] [iCol : i32] [v : (Ptr Val)]) -> SqlTextView
+  #:inline never
+  (var [view : SqlTextView] (init null 0))
+  (when (!= v.subtype SUBTYPE_NONE)
+    (set! view.ptr
+      (mvcc_column_cache_peek_text (addr pStmt.column-cache) (cast u64 iCol) (addr view.len)))
+    (when view.ptr (return view))
+    (var [rv : Val] (val-null))
+    (when (rich-val-format-text v (addr rv))
+      (set! view.ptr
+        (mvcc_column_cache_store_text (addr pStmt.column-cache) (cast u64 pStmt.rs.ncols)
+          (cast u64 iCol) (if rv.s rv.s (addr g_empty_byte)) rv.len (addr view.len)))
+      (val-free (addr rv))
+      (set! pStmt.text-cache-dirty #t)
+      (return view)))
+  (set! view.ptr (mvcc_column_cache_text (addr pStmt.column-cache) (cast u64 pStmt.rs.ncols)
+                                        (cast u64 iCol) v (addr view.len)))
+  (set! pStmt.text-cache-dirty #t)
+  (return view))
+
+(export-c (sqlite3_column_text_span [pStmt : (Ptr sqlite3_stmt)] [iCol : i32]
+                            [out-ptr : (Ptr (Ptr u8))] [out-len : (Ptr u64)]) -> i32
+  (var [v : (Ptr Val)] (stmt-cur-val pStmt iCol))
+  (when (or (not v) (= v.type SQLITE_NULL))
+    (when out-ptr (set! (deref out-ptr) null))
+    (when out-len (set! (deref out-len) 0))
+    (return 0))
+  (when (and (or (= v.type SQLITE_TEXT) (= v.type SQLITE_BLOB)) (not (val-is-binary-rich v)))
+    (when out-ptr (set! (deref out-ptr) (if v.s (cast (Ptr u8) v.s) "")))
+    (when out-len (set! (deref out-len) v.len))
+    (return 1))
+  (var [view : SqlTextView] (stmt-format-column pStmt iCol v))
+  (when out-ptr (set! (deref out-ptr) view.ptr))
+  (when out-len (set! (deref out-len) view.len))
+  (return (if view.ptr 1 0)))
+
+(export-c (sqlite3_column_blob [pStmt : (Ptr sqlite3_stmt)] [iCol : i32]) -> (Ptr u8)
+  (var [v : (Ptr Val)] (stmt-cur-val pStmt iCol))
+  (when (or (not v) (= v.type SQLITE_NULL)) (return null))
+  (when (or (= v.type SQLITE_BLOB) (= v.type SQLITE_TEXT)) (return v.s))
+  (return (sqlite3_column_text pStmt iCol)))
+
+(export-c (sqlite3_column_bytes [pStmt : (Ptr sqlite3_stmt)] [iCol : i32]) -> i32 #:inline always
+  (var [v : (Ptr Val)] (stmt-cur-val pStmt iCol))
+  (when (or (not v) (= v.type SQLITE_NULL)) (return 0))
+  (when (val-is-binary-rich v)
+    (var [clen : u64] 0)
+    (when (mvcc_column_cache_peek_text (addr pStmt.column-cache) (cast u64 iCol) (addr clen))
+      (return (cast i32 clen))))
+  (when (or (= v.type SQLITE_TEXT) (= v.type SQLITE_BLOB)) (return (cast i32 v.len)))
+  (return (cast i32 (field (stmt-format-column pStmt iCol v) len))))
+
+;; Custom Scalar & Aggregate User-Defined Functions (`sqlite3_create_function_v2`)
+(export-c (sqlite3_create_function_v2 [db : (Ptr sqlite3)] [zFunctionName : (Ptr u8)]
+                            [nArg : i32] [eTextRep : i32] [pApp : (Ptr u8)]
+                            [xFunc : (Callback ((Ptr sqlite3_context) i32 (Ptr (Ptr sqlite3_value))) Unit)]
+                            [xStep : (Callback ((Ptr sqlite3_context) i32 (Ptr (Ptr sqlite3_value))) Unit)]
+                            [xFinal : (Callback ((Ptr sqlite3_context)) Unit)]
+                            [xDestroy : (Callback ((Ptr u8)) Unit)]) -> i32
+  (when (or (not db) (not zFunctionName))
+    (when xDestroy (xDestroy pApp))
+    (return SQLITE_MISUSE))
+  (var [incoming : UserDefinition] (init (init pApp xFunc xStep xFinal) xDestroy))
+  (var [retired : UserDefinition] (init (with xDestroy null)))
+  (var [rc : i32] (mvcc_function_edit (addr db.udfs) zFunctionName (strlen zFunctionName)
+                    nArg eTextRep (addr incoming) (addr retired)))
+  (when (= rc SQLITE_BUSY)
+    (mvcc_db_error db rc "unable to delete/modify user-function due to active statements"))
+  (when (and (= rc SQLITE_MISUSE) (at zFunctionName 0) (>= nArg -1) (<= nArg 127))
+    (mvcc_db_error db rc "invalid function callback combination"))
+  ;; Neither destructor runs while the registry is being edited.
+  (mvcc_function_release_cb (addr retired))
+  (mvcc_function_release_cb (addr incoming))
+  (return rc))
