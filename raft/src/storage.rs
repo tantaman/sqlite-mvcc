@@ -97,7 +97,10 @@ struct StoreInner {
     meta: MetaFile,
     logs: BTreeMap<u64, Entry>,
     fault_marker: Option<PathBuf>,
-    purge_wait: std::time::Duration,
+    /// Deferred logical purge watermark when `purge(log_id)` arrives before `snapshot.json`
+    /// has durably landed on disk. Never blocks `RaftCore` and never drops WAL entries
+    /// until `snapshot.json` covers `>= pending_purge.index`.
+    pending_purge: Option<LogId>,
 }
 
 impl StoreInner {
@@ -148,14 +151,6 @@ pub(crate) struct DurableLogStore {
 
 impl DurableLogStore {
     pub fn open(dir: PathBuf, fault_marker: Option<PathBuf>) -> Result<(Self, VolumeLock, bool)> {
-        Self::open_with_purge_wait(dir, fault_marker, std::time::Duration::from_millis(0))
-    }
-
-    pub fn open_with_purge_wait(
-        dir: PathBuf,
-        fault_marker: Option<PathBuf>,
-        purge_wait: std::time::Duration,
-    ) -> Result<(Self, VolumeLock, bool)> {
         fs::create_dir_all(&dir)?;
         let lock = VolumeLock::acquire(&dir)?;
 
@@ -252,7 +247,7 @@ impl DurableLogStore {
             meta,
             logs,
             fault_marker,
-            purge_wait,
+            pending_purge: None,
         };
         Ok((
             Self {
@@ -261,6 +256,55 @@ impl DurableLogStore {
             lock,
             has_existing,
         ))
+    }
+
+    pub fn last_purged_index(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap()
+            .meta
+            .last_purged
+            .map(|l| l.index)
+            .unwrap_or(0)
+    }
+
+    pub fn entries_in_range(&self, start_incl: u64, end_incl: u64) -> Vec<Entry> {
+        let st = self.inner.lock().unwrap();
+        st.logs
+            .range(start_incl..=end_incl)
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
+
+    /// Physically advance `meta.json` (`last_purged`) and compact `raft.wal` if a deferred
+    /// logical purge is pending and `snapshot.json` on disk now durably covers it.
+    pub fn flush_deferred_purge(&self) -> Result<bool> {
+        let mut st = self.inner.lock().unwrap();
+        let Some(target) = st.pending_purge else {
+            return Ok(false);
+        };
+        if !Self::snapshot_covers(&st.dir, target.index) {
+            return Ok(false);
+        }
+        st.meta.last_purged = Some(target);
+        st.persist_meta()?;
+        let remaining = st.logs.split_off(&(target.index + 1));
+        st.logs = remaining;
+        st.rewrite_wal()?;
+        st.pending_purge = None;
+        Ok(true)
+    }
+
+    fn snapshot_covers(dir: &Path, index: u64) -> bool {
+        #[derive(Deserialize)]
+        struct SnapHeader {
+            last_applied: Option<LogId>,
+        }
+        fs::read(dir.join("snapshot.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<SnapHeader>(&b).ok())
+            .and_then(|h| h.last_applied)
+            .is_some_and(|l| l.index >= index)
     }
 
     #[allow(dead_code)]
@@ -389,42 +433,23 @@ impl RaftLogStorage<TypeConfig> for DurableLogStore {
     }
 
     async fn purge(&mut self, log_id: LogId) -> Result<(), StorageError<NodeId>> {
-        // OpenRaft 0.9.26 may dispatch Command::PurgeLog concurrently with the SM worker's
-        // InstallFullSnapshot. Wait until durable snapshot.json on disk covers >= log_id.index
-        // before advancing meta.json `last_purged` or dropping WAL entries; fail closed otherwise.
-        let (snap_path, max_wait) = {
-            let st = self.inner.lock().unwrap();
-            (st.dir.join("snapshot.json"), st.purge_wait)
-        };
-        #[derive(Deserialize)]
-        struct SnapHeader {
-            last_applied: Option<LogId>,
-        }
-        let deadline = tokio::time::Instant::now() + max_wait;
-        loop {
-            let ready = fs::read(&snap_path)
-                .ok()
-                .and_then(|b| serde_json::from_slice::<SnapHeader>(&b).ok())
-                .and_then(|h| h.last_applied)
-                .is_some_and(|l| l.index >= log_id.index);
-            if ready {
-                break;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(store_io_err(
-                    ErrorSubject::Snapshot(None),
-                    ErrorVerb::Read,
-                    format!(
-                        "refusing to purge through {}: no durable snapshot.json covering index",
-                        log_id.index
-                    ),
-                ));
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-
+        // Non-blocking deferred physical GC:
+        // OpenRaft dispatches Command::PurgeLog (RaftCore) concurrently with InstallFullSnapshot
+        // (SM worker). If durable snapshot.json does not yet cover `log_id.index`, record
+        // `pending_purge` and return Ok(()) WITHOUT blocking RaftCore and WITHOUT dropping WAL
+        // entries. Physical meta.json + WAL compaction executes only after snapshot.json lands.
         let mut st = self.inner.lock().unwrap();
+        if !Self::snapshot_covers(&st.dir, log_id.index) {
+            if st
+                .pending_purge
+                .is_none_or(|prev| log_id.index > prev.index)
+            {
+                st.pending_purge = Some(log_id);
+            }
+            return Ok(());
+        }
         st.meta.last_purged = Some(log_id);
+        st.pending_purge = None;
         // Persist last_purged in meta.json BEFORE rewriting raft.wal so a crash
         // between the two leaves extra old entries (ignored on open) rather than a log hole.
         st.persist_meta()
@@ -573,39 +598,70 @@ mod tests {
             assert_eq!(got[1].log_id.index, 1);
         }
 
-        // 8. purge() must fail closed unless a durable snapshot.json covers >= log_id.index.
+        // 8. Deferred physical GC: purge() without a durable snapshot.json covering log_id.index
+        // must NOT advance meta.json or drop WAL entries (non-blocking), and must physically compact
+        // only after snapshot.json durably lands.
         {
             let _ = fs::remove_file(dir.join("snapshot.json"));
             let (mut store, _lock, _) = DurableLogStore::open(dir.clone(), None).unwrap();
             let target = LogId::new(CommittedLeaderId::new(2, 1), 1);
-            // Missing snapshot.json -> rejected
-            assert!(store.purge(target).await.is_err());
+            // Missing snapshot.json -> deferred (non-blocking), WAL & meta untouched
+            store.purge(target).await.unwrap();
             assert_eq!(store.get_log_state().await.unwrap().last_purged_log_id, None);
             assert_eq!(store.try_get_log_entries(0..=5).await.unwrap().len(), 2);
+            assert!(!store.flush_deferred_purge().unwrap());
 
-            // Stale snapshot.json (covers only 0 < 1) -> rejected
+            // Stale snapshot.json (covers only 0 < 1) -> still deferred, WAL untouched
             let stale_snap = serde_json::json!({
                 "last_applied": LogId::new(CommittedLeaderId::new(2, 1), 0),
                 "last_membership": openraft::StoredMembership::<NodeId, openraft::BasicNode>::default(),
                 "history": []
             });
             atomic_write(&dir.join("snapshot.json"), &serde_json::to_vec(&stale_snap).unwrap()).unwrap();
-            assert!(store.purge(target).await.is_err());
+            assert!(!store.flush_deferred_purge().unwrap());
             assert_eq!(store.get_log_state().await.unwrap().last_purged_log_id, None);
 
-            // Durable snapshot.json covering 1 -> purge succeeds
+            // Durable snapshot.json covering 1 -> flush_deferred_purge compacts meta + WAL!
             let good_snap = serde_json::json!({
                 "last_applied": target,
                 "last_membership": openraft::StoredMembership::<NodeId, openraft::BasicNode>::default(),
                 "history": []
             });
             atomic_write(&dir.join("snapshot.json"), &serde_json::to_vec(&good_snap).unwrap()).unwrap();
-            store.purge(target).await.unwrap();
+            assert!(store.flush_deferred_purge().unwrap());
             assert_eq!(store.get_log_state().await.unwrap().last_purged_log_id, Some(target));
             assert_eq!(store.try_get_log_entries(0..=5).await.unwrap().len(), 0);
         }
 
         let _ = LeaderId::new(1, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_deferred_purge_survives_aborted_install_and_restart() {
+        let n: u64 = rand::random();
+        let dir = std::env::temp_dir().join(format!("mvcc-defer-abort-{n:016x}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        let target = LogId::new(CommittedLeaderId::new(2, 1), 1);
+        {
+            let mut f = OpenOptions::new().create(true).append(true).open(dir.join("raft.wal")).unwrap();
+            writeln!(f, "{}", serde_json::to_string(&entry(0, 2)).unwrap()).unwrap();
+            writeln!(f, "{}", serde_json::to_string(&entry(1, 2)).unwrap()).unwrap();
+            f.sync_all().unwrap();
+            let (mut store, _lock, _) = DurableLogStore::open(dir.clone(), None).unwrap();
+            // Purge arrives while slow/aborted install_snapshot never writes snapshot.json:
+            // returns immediately (zero blocking of RaftCore), WAL remains 100% intact.
+            let t0 = std::time::Instant::now();
+            store.purge(target).await.unwrap();
+            assert!(t0.elapsed() < std::time::Duration::from_millis(50));
+            assert_eq!(store.get_log_state().await.unwrap().last_purged_log_id, None);
+            assert_eq!(store.try_get_log_entries(0..=5).await.unwrap().len(), 2);
+        }
+        // Crash & restart after aborted install -> WAL entries 0..=1 are still intact!
+        let (mut reopened, _lock, _) = DurableLogStore::open(dir.clone(), None).unwrap();
+        assert_eq!(reopened.get_log_state().await.unwrap().last_purged_log_id, None);
+        assert_eq!(reopened.try_get_log_entries(0..=5).await.unwrap().len(), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 }

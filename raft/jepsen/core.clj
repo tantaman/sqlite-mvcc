@@ -61,10 +61,23 @@
 (defn member [action] (req (leader) (str "membership?id=4&action=" action) ""))
 (def executed (atom []))
 (def faults (reify nem/Nemesis
-  (setup! [this _] (leader) this) (teardown! [_ _])
+  (setup! [this _]
+    ;; Gate normal fault start on actual leader + learner 4 readiness (up to 15s)
+    ;; so all 9 fault phases reliably execute rather than racing startup discovery.
+    (leader)
+    (let [ready (loop [i 0]
+                  (let [s (req "4" "status" "")]
+                    (if (and s (>= (parse-long (second (str/split s #" "))) 1))
+                      true
+                      (when (< i 300) (Thread/sleep 50) (recur (inc i))))))]
+      (assert ready "learner 4 did not become ready within 15s"))
+    this)
+  (teardown! [_ _])
   (invoke! [_ _ op]
     (let [result (case (:f op)
       :promote-isolated (do (fault "4" "cut=1")
+                            ;; Advance leader applied index strictly past isolated learner 4
+                            (req (leader) "op" "{\"ID\":\"iso-advance\",\"Ops\":[{\"F\":\"write\",\"K\":99,\"V\":1}]}")
                             (try (assert (nil? (member "promote"))) :refused (finally (fault "4" "cut=0"))))
       :config-crash (let [n (leader) p (get @procs n) marker (str "data-" n "/crash-config")]
                       (spit marker "armed")

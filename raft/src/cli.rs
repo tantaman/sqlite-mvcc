@@ -231,8 +231,37 @@ async fn run_async() -> Result<()> {
         }
     }
 
+    let native_bucket = if std::env::var("RAFT_NATIVE_MVCC").as_deref() == Ok("1") {
+        match &bucket_client.target {
+            crate::bucket::StoreTarget::Tcp(addr) => Some((
+                crate::native_mvcc::FixtureEndpoint::Tcp(addr.clone()),
+                format!("native-{}", sha256_hex(cluster.as_bytes())[..12].to_string()),
+            )),
+            crate::bucket::StoreTarget::UnixSocket(p) => Some((
+                crate::native_mvcc::FixtureEndpoint::Unix(p.clone()),
+                format!("native-{}", sha256_hex(cluster.as_bytes())[..12].to_string()),
+            )),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     let node = Arc::new(
-        start_node(&dir, None, &identity, id, 999, net.clone(), page, faults, compact).await?,
+        start_node(
+            &dir,
+            None,
+            &identity,
+            id,
+            999,
+            net.clone(),
+            page,
+            faults,
+            compact,
+            native_bucket,
+            None,
+        )
+        .await?,
     );
 
     if let Some(enroll) = &roster_obj {
@@ -481,6 +510,7 @@ async fn handle_http(
             let role = match state {
                 ServerState::Leader => "Leader",
                 ServerState::Candidate => "Candidate",
+                ServerState::Shutdown => "Shutdown",
                 _ => "Follower",
             };
             ("200 OK", format!("{role} {}", node.applied_index()))

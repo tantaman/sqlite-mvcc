@@ -10,6 +10,7 @@ pub mod cli;
 pub mod enroll;
 pub(crate) mod fsm;
 pub mod identity;
+pub mod native_mvcc;
 pub(crate) mod sqlite_ffi;
 pub(crate) mod storage;
 pub(crate) mod transport;
@@ -18,8 +19,9 @@ pub mod types;
 pub use identity::{Invitation, endpoint_ip, provision};
 pub use types::{Command, NodeId, Op, SqlValue};
 
-use crate::fsm::StateMachine;
+use crate::fsm::{NativeSmConfig, StateMachine};
 use crate::identity::{nonce_hex, set_private_dir};
+use crate::native_mvcc::{FixtureEndpoint, NativeMvccEngine};
 use crate::storage::{DurableLogStore, VolumeLock, atomic_create, atomic_write};
 use crate::transport::{ClusterNetworkFactory, NetworkState, Roster, TransportKind};
 use crate::types::{Raft, sha256_bytes, sha256_hex};
@@ -145,6 +147,25 @@ pub struct Node {
 impl Node {
     /// Start or reopen a cluster member asynchronously.
     pub async fn open(cfg: Config) -> Result<Self> {
+        Self::open_with_native(cfg, None, None).await
+    }
+
+    /// Start or reopen a cluster member backed by upstream's native object-store MVCC-root
+    /// checkpoints (tiny ~250B Raft snapshot descriptors, legacy history snapshot path disabled).
+    pub async fn open_native(
+        cfg: Config,
+        endpoint: FixtureEndpoint,
+        prefix: String,
+        compact_every: Option<u64>,
+    ) -> Result<Self> {
+        Self::open_with_native(cfg, Some((endpoint, prefix)), compact_every).await
+    }
+
+    async fn open_with_native(
+        cfg: Config,
+        native_bucket: Option<(FixtureEndpoint, String)>,
+        compact_every: Option<u64>,
+    ) -> Result<Self> {
         ensure!((1..=999).contains(&cfg.id), "invalid node ID");
         let count_str = fs::read_to_string(cfg.keys.join("count"))
             .context("read keys/count")?;
@@ -255,9 +276,29 @@ impl Node {
             net,
             0,
             false,
-            false,
+            compact_every.is_some(),
+            native_bucket,
+            compact_every,
         )
         .await
+    }
+
+    pub fn native_metrics(&self) -> Option<crate::native_mvcc::PeerStoreMetricsSnapshot> {
+        self.sm.native_metrics()
+    }
+
+    pub fn native_dedup_stats(&self) -> Option<(u64, u64)> {
+        self.sm.native_dedup_stats()
+    }
+
+    /// Trigger an explicit Raft snapshot on this node (useful for tests & checkpoint control).
+    pub async fn trigger_snapshot(&self) -> Result<()> {
+        self.raft
+            .trigger()
+            .snapshot()
+            .await
+            .map_err(|e| anyhow::anyhow!("trigger snapshot failed: {e}"))?;
+        Ok(())
     }
 
     /// Routing hint only — not a linearizable read barrier.
@@ -291,10 +332,18 @@ impl Node {
     }
 
     /// Execute a validated, deterministic command through Raft consensus.
-    /// Reads are logged for linearizability. Retry with the same `Command.id` on ambiguous errors.
+    /// In native MVCC mode, pure reads use OpenRaft's ReadIndex + applied barrier
+    /// (`ensure_linearizable`) without growing the WAL or `_raft_dedup`.
     pub async fn apply(&self, cmd: Command) -> Result<String> {
         ensure!(!self.closed.load(Ordering::Relaxed), "cluster handle closed");
         cmd.validate().map_err(|e| anyhow::anyhow!(e))?;
+        if self.sm.is_native() && NativeMvccEngine::is_pure_read_cmd(&cmd) {
+            self.raft
+                .ensure_linearizable()
+                .await
+                .map_err(|e| anyhow::anyhow!("read barrier failed: {e}"))?;
+            return self.sm.eval_pure_read(&cmd);
+        }
         let resp = self
             .raft
             .client_write(cmd)
@@ -415,17 +464,15 @@ pub(crate) async fn start_node(
     page: u32,
     faults: bool,
     compact: bool,
+    native_bucket: Option<(FixtureEndpoint, String)>,
+    compact_every: Option<u64>,
 ) -> Result<Node> {
     let fault_marker = if faults {
         Some(dir.join("crash-config"))
     } else {
         None
     };
-    let (store, lock, mut has) = DurableLogStore::open_with_purge_wait(
-        dir.to_path_buf(),
-        fault_marker,
-        Duration::from_secs(2),
-    )?;
+    let (store, lock, mut has) = DurableLogStore::open(dir.to_path_buf(), fault_marker)?;
 
     // Learner identity marker so a newly opened learner that restarts before receiving
     // its first RPC reopens cleanly while erased voter disks still fail closed.
@@ -454,19 +501,30 @@ pub(crate) async fn start_node(
         }
     }
 
-    let sm = StateMachine::new(dir.to_path_buf(), page)?;
+    let sm = if let Some((ep, prefix)) = native_bucket {
+        StateMachine::new_native(
+            dir.to_path_buf(),
+            NativeSmConfig {
+                own_id: id,
+                prefix,
+                endpoint: ep,
+                cache_dir: dir.join("mvcc-cache"),
+                log_store: store.clone(),
+            },
+        )?
+    } else {
+        StateMachine::new(dir.to_path_buf(), page)?
+    };
 
+    let snap_threshold = compact_every.unwrap_or(if compact { 25 } else { 5000 });
     let mut rcfg = RaftConfig {
         cluster_name: "mvcc-raft".into(),
         heartbeat_interval: 120,
         election_timeout_min: 300,
         election_timeout_max: 550,
-        snapshot_policy: if compact {
-            openraft::SnapshotPolicy::LogsSinceLast(3)
-        } else {
-            openraft::SnapshotPolicy::LogsSinceLast(5000)
-        },
-        max_in_snapshot_log_to_keep: if compact { 1 } else { 1000 },
+        install_snapshot_timeout: 15_000,
+        snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(snap_threshold),
+        max_in_snapshot_log_to_keep: if compact || compact_every.is_some() { 5 } else { 1000 },
         ..Default::default()
     };
     rcfg.enable_heartbeat = true;
