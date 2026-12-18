@@ -1,14 +1,11 @@
-;; Scan planning and binding.
-
-(define-fn (volcano-schema-table [name : (Ptr u8)]) -> bool
-  (return (or (ci-eq name "sqlite_master") (ci-eq name "sqlite_schema")
-              (ci-eq name "sqlite_temp_master") (ci-eq name "sqlite_temp_schema"))))
+;; Scan planning and thin callbacks for `sqlite/sql-volcano-compile.rkt`.
 
 (define-fn (volcano-base-table [cat : (Ptr CatalogSnap)] [ctes : (Ptr CteEnv)]
                                [fi : (Ptr FromItem)] [check-index : bool]
                                [allow-schema : bool]) -> (Ptr TableMeta)
   (when (or fi.subq fi.is-tvf (!= fi.as-of-kind 0) (and (not allow-schema) fi.schema-name) (not fi.table-name)
-            (volcano-schema-table fi.table-name)
+            (ci-eq fi.table-name "sqlite_master") (ci-eq fi.table-name "sqlite_schema")
+            (ci-eq fi.table-name "sqlite_temp_master") (ci-eq fi.table-name "sqlite_temp_schema")
             (cte-lookup ctes fi.table-name))
     (return null))
   (var [tm : (Ptr TableMeta)] (catalog-find-table cat fi.table-name))
@@ -17,308 +14,194 @@
     (return null))
   (return tm))
 
-;; DISTINCT can sort only by expressions bound to its projected row.
-(define-fn (volcano-order-by-uses-only-projected [order-by : (Ptr OrderItem)]
-                            [n-order-by : i32] [projs : (Ptr ProjCol)] [n-projs : i32]) -> bool
-  (when (<= n-order-by 0) (return #t))
-  (when (or (not order-by) (not projs) (<= n-projs 0)) (return #f))
-  (return (mvcc_projected_order order-by (cast u64 n-order-by) projs (cast u64 n-projs))))
-
-;; The plan arena keeps the bound syntax handles and copies the keys.
 (define-fn (volcano-ordered-node [ctx : (Ptr IndexBinding)] [target : (Ptr OrderedTarget)]
-                                [path : (Ptr SqlOrderedPlan)] [im : (Ptr IndexMeta)]
-                                [low : (Ptr IdxKeyBuf)] [high : (Ptr IdxKeyBuf)]
-                                [ids : (Ptr i32)] [n : u64]) -> Unit
+                                 [path : (Ptr SqlOrderedPlan)] [im : (Ptr IndexMeta)]
+                                 [low : (Ptr IdxKeyBuf)] [high : (Ptr IdxKeyBuf)]
+                                 [ids : (Ptr i32)] [n : u64]) -> bool
+  (var [s : (Ptr StreamPlan)] target.stream)
   (var [tm : (Ptr TableMeta)] ctx.tm)
-  (var [alias : (Ptr u8)] ctx.input.label)
-  (var [cur : (Ptr VolcanoNode)] null)
-  (if path.empty
-    (set! cur (volcano-empty-scan-new (volcano-cols-from-table tm alias) tm.ncols #t))
-    (if im
-      (set! cur (volcano-idx-scan-new tm alias im (idx-key-ptr low) low.len (idx-key-ptr high) high.len
-                                       path.offset path.reverse path.covering path.mask))
-      (set! cur (volcano-table-scan-new tm alias path.lo path.hi path.offset path.reverse path.mask))))
-  (when (> n 0)
-    (set! cur (volcano-filter-ids-new cur ctx.input.terms ids (cast i32 n))))
-  (when target.projection
-    (var [p : (Ptr BoundProjection)] target.projection)
-    (set! cur (volcano-output-new cur p.cols p.count p.direct #f null 0
-                                  (if path.empty UINT64_MAX path.limit) 0)))
+  (unless (and tm tm.owner) (set! s.declined #t) (return #f))
+  (var [env : SqlBindEnv] (stream-bind-env ctx.env))
+  (var [lbl : (Ptr u8)] (if ctx.input.label ctx.input.label tm.name))
+  (var [p : (Ptr BoundProjection)] target.projection)
+  (unless (mvcc_vp_emit_ordered s.plan (addr env) tm.owner tm.table-id tm.has-rich-cols
+            lbl (strlen lbl) tm.clustered-idx-id im path low high ctx.input.terms ctx.input.count ids n
+            (!= p null) (if p p.cols null) (if p (cast u64 p.count) (u64 0))
+            (if (and p p.direct) p.direct null) (if (and p p.direct) (cast u64 p.count) (u64 0)))
+    (set! s.declined #t) (return #f))
   (when target.applied (set! (deref target.applied) (> path.offset 0)))
-  (set! (deref target.node) cur))
-
-(define-fn (volcano-try-build-table-order-scan-resolved [E : (Ptr ExecEnv)]
-                            [fi : (Ptr FromItem)] [tm : (Ptr TableMeta)]
-                            [all-conj : (Ptr (Ptr Expr))] [n-conj : i32]
-                            [keys : (Ptr SqlScanOrder)] [col-mask : u64]
-                            [has-limit : bool] [user-offset : u64] [allow-skip-offset : bool]
-                            [out-used-skip-offset : (Ptr bool)]
-                            [out-node : (Ptr (Ptr VolcanoNode))]) -> i32
-  (set! (deref out-node) null)
-  (when out-used-skip-offset (set! (deref out-used-skip-offset) #f))
-  (unless (and tm tm.owner E.cat) (return 0))
-  (var [ctx : IndexBinding] (index-binding E tm fi.alias null all-conj n-conj))
-  (var [target : OrderedTarget] (init (with node out-node) (with applied out-used-skip-offset)))
-  (var [req : SqlOrderRequest]
-    (init col-mask UINT64_MAX (if allow-skip-offset user-offset 0) #f #f #f
-          has-limit (!= fi.indexed-by null) fi.not-indexed))
-  (return (open-ordered-scan (addr ctx) (addr target) keys (addr req) fi.indexed-by)))
-
-(define-fn (volcano-try-build-table-order-scan [E : (Ptr ExecEnv)] [fi : (Ptr FromItem)]
-                            [tm : (Ptr TableMeta)] [all-conj : (Ptr (Ptr Expr))]
-                            [n-conj : i32] [projs : (Ptr ProjCol)] [n-projs : i32]
-                            [order-by : (Ptr OrderItem)] [n-order-by : i32] [col-mask : u64]
-                            [has-limit : bool] [user-offset : u64] [allow-skip-offset : bool]
-                            [out-used-skip-offset : (Ptr bool)]
-                            [out-node : (Ptr (Ptr VolcanoNode))]) -> i32
-  (set! (deref out-node) null)
-  (when out-used-skip-offset (set! (deref out-used-skip-offset) #f))
-  (when (or (not tm) (not order-by) (<= n-order-by 0) (> n-order-by 16)) (return 0))
-  (var [lbl : (Ptr u8)] (if fi.alias fi.alias tm.name))
-  (var [keys : SqlScanOrder])
-  (unless (bind-scan-order tm lbl null -1 projs n-projs order-by n-order-by #f (addr keys))
-    (return 0))
-  (return
-    (volcano-try-build-table-order-scan-resolved E fi tm all-conj n-conj (addr keys) col-mask
-      has-limit user-offset allow-skip-offset out-used-skip-offset out-node)))
-
-;; Verify one driving table can supply the entire requested order.
-(define-fn (volcano-check-join-order-by-table [E : (Ptr ExecEnv)] [nf : i32]
-                            [from : (Ptr FromItem)] [src-tm : (Ptr (Ptr TableMeta))]
-                            [sinfo : (Ptr SrcInfo)] [projs : (Ptr ProjCol)] [n-projs : i32]
-                            [order-by : (Ptr OrderItem)] [n-order-by : i32] [tbl-idx : i32]
-                            [pushed-tbl : (Ptr (Ptr Expr))] [n-pushed-tbl : i32]
-                            [keys : (Ptr SqlScanOrder)]) -> i32
-  (when (or (not E) (< tbl-idx 0) (>= tbl-idx nf)) (return 0))
-  (var [tm : (Ptr TableMeta)] (at src-tm tbl-idx))
-  (var [fi : (Ptr FromItem)] (addr (at from tbl-idx)))
-  (unless (bind-scan-order tm (field (at sinfo tbl-idx) alias) sinfo tbl-idx
-                           projs n-projs order-by n-order-by #f keys)
-    (return 0))
-  (unless (and E.cat tm.owner) (return 0))
-  (var [ctx : IndexBinding] (index-binding E tm fi.alias null pushed-tbl n-pushed-tbl))
-  (var [name : (Ptr u8)] fi.indexed-by)
-  (return (mvcc_scan_join (addr ctx) (addr ctx.input) E.cat.indexes tm.owner keys n-pushed-tbl fi.not-indexed
-            (!= name null) (if name name (addr g_empty_byte)) (if name (strlen name) 0))))
-
-(define-fn (volcano-fill-src-col-descs [tm : (Ptr TableMeta)] [si : (Ptr SrcInfo)]
-                            [dst : (Ptr ColDesc)] [out-n : (Ptr i32)]) -> Unit
-  (var [a : (Ptr BvArena)] g_bv_plan_arena)
-  (if tm
-    (block
-      (borrow-table-cols dst tm si.alias)
-      (set! (deref out-n) tm.ncols))
-    (block
-      (for ((var [k : u64] 0) (< k si.width) (inc! k))
-        (var [c : (Ptr ColDesc)] (addr (at si.cols k)))
-        (set! (at dst k) (deref c))
-        (when c.tbl (set! (field (at dst k) tbl) (bv-arena-strdup a c.tbl)))
-        (when c.col (set! (field (at dst k) col) (bv-arena-strdup a c.col))))
-      (set! (deref out-n) (cast i32 si.width)))))
-
-;; Build canonical output ColDesc array for an `nf`-table join (respecting NATURAL/USING column dedup).
-;; Descriptors are arena-allocated. The checked matcher owns its scratch names.
-;; Returns 1 on success, 0 if a USING column cannot be resolved cleanly (caller falls back).
-(define-fn (volcano-build-canonical-join-cols [nf : i32] [from : (Ptr FromItem)]
-                            [tables : (Ptr (Ptr TableMeta))] [sinfo : (Ptr SrcInfo)] [handle-nat-using : bool]
-                            [out-cols : (Ptr (Ptr ColDesc))] [out-ncols : (Ptr i32)]) -> i32
-  (set! (deref out-cols) null)
-  (set! (deref out-ncols) 0)
-  (var [a : (Ptr BvArena)] g_bv_plan_arena)
-  (var [max-cols : i32] 0)
-  (for ((var [i : i32] 0) (< i nf) (inc! i))
-    (add! max-cols
-      (if (at tables i) (field (at tables i) ncols) (cast i32 (field (at sinfo i) width)))))
-  (var [cols : (Ptr ColDesc)]
-    (cast (Ptr ColDesc)
-      (bv-arena-calloc a (cast u64 (if (> max-cols 0) max-cols 1)) (sizeof ColDesc))))
-  (var [cur-nc : i32] 0)
-  (for ((var [i : i32] 0) (< i nf) (inc! i))
-    (var [rnc : i32]
-      (if (at tables i) (field (at tables i) ncols) (cast i32 (field (at sinfo i) width))))
-    (when (<= rnc 0) (continue))
-    (when (or (not handle-nat-using)
-              (= i 0)
-              (and (not (field (at from i) natural)) (= (field (at from i) n-using) 0)))
-      (var [added : i32] 0)
-      (volcano-fill-src-col-descs (at tables i) (addr (at sinfo i)) (addr (at cols cur-nc))
-        (addr added))
-      (add! cur-nc added)
-      (continue))
-    (var [rcols : (Ptr ColDesc)]
-      (cast (Ptr ColDesc) (bv-arena-calloc a (cast u64 rnc) (sizeof ColDesc))))
-    (var [added : i32] 0)
-    (volcano-fill-src-col-descs (at tables i) (addr (at sinfo i)) rcols (addr added))
-    (var [fi : (Ptr FromItem)] (addr (at from i)))
-    (var [layout : SqlJoinLayout])
-    (join-match-columns cols cur-nc rcols added fi.natural fi.using-cols fi.n-using
-      #f #f -1 (addr layout))
-    (when (>= layout.missing 0) (return 0))
-    (for ((var [rc : i32] 0) (< rc added) (inc! rc))
-      (unless (join-skips-col layout.skip rc)
-        (set! (at cols (post-inc! cur-nc)) (at rcols rc)))))
-  (set! (deref out-cols) cols)
-  (set! (deref out-ncols) cur-nc)
-  (return 1))
-
-;; Build a single-table scan (+ optional residual FilterNode) using full cost-based
-;; access path selection: PK point / PK range / Secondary Index (covering or non-covering) /
-;; IN-list multi-seek / Disjunctive OR-union / Full scan.
-;; Returns SQLITE_OK on success, or error code (`E->err` set).
-(define-fn (volcano-build-base-scan-node [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)]
-                            [alias : (Ptr u8)] [pushed-preds : (Ptr (Ptr Expr))]
-                            [n-pushed : i32] [base-col-mask : u64] [not-indexed : bool]
-                            [indexed-by : (Ptr u8)] [try-skip-offset : u64]
-                            [out-used-skip-offset : (Ptr bool)]
-                            [out-node : (Ptr (Ptr VolcanoNode))]) -> i32
-  (set! (deref out-node) null)
-  (when out-used-skip-offset (set! (deref out-used-skip-offset) #f))
-  (when (and (> n-pushed 0) E.allow-hoist)
-    (var [mcols : (Array ColDesc 64)])
-    (borrow-table-cols mcols tm alias)
-    (var [hsc : EvalScope] (init mcols tm.ncols null 0 (not tm.without-rowid) null 0))
-    (for ((var [i : i32] 0) (and (< i n-pushed) (= E.err SQLITE_OK)) (inc! i))
-      (pre-hoist-where-expr E (at pushed-preds i) (addr hsc)))
-    (when (!= E.err SQLITE_OK) (return E.err)))
-  (var [ctx : IndexBinding] (index-binding E tm alias null pushed-preds n-pushed))
-  (var [req : SqlBaseRequest] (base-request tm indexed-by not-indexed #t base-col-mask))
-  (set! req.offset try-skip-offset)
-  (var [target : BaseTarget] (init (with node out-node) (with applied out-used-skip-offset)))
-  (return (open-base-scan (addr ctx) (addr target) (addr req) indexed-by)))
+  (return #t))
 
 (define-fn (volcano-base-node [ctx : (Ptr IndexBinding)] [target : (Ptr BaseTarget)]
                               [path : (Ptr SqlBasePlan)] [im : (Ptr IndexMeta)]
                               [ids : (Ptr i32)] [n : i32]) -> Unit
+  (var [s : (Ptr StreamPlan)] target.stream)
+  (var [E : (Ptr ExecEnv)] ctx.env)
   (var [tm : (Ptr TableMeta)] ctx.tm)
-  (var [alias : (Ptr u8)] ctx.input.label)
-  (var [scan : (Ptr VolcanoNode)] null)
-  (switch path.mode
-    (arm (SCAN_MODE_EMPTY)
-      (set! scan (volcano-empty-scan-new (volcano-cols-from-table tm alias) tm.ncols #t))
-      (break))
-    (arm (SCAN_MODE_PK_POINT)
-      (set! scan (volcano-pk-point-scan-new tm alias path.pk.point-key path.mask))
-      (break))
-    (arm (SCAN_MODE_SEC_IDX)
-      (set! scan (volcano-idx-scan-new tm alias im (idx-key-ptr (addr path.lo)) path.lo.len
-                                       (idx-key-ptr (addr path.hi)) path.hi.len
-                                       path.offset #f path.covering path.mask))
-      (when (and (= n 0) (= ctx.input.count 1))
-        (set! (field (cast (Ptr IdxScanNode) scan) range-pred) (at ctx.input.terms 0)))
-      (break))
-    (arm (SCAN_MODE_IN_LIST)
-      (set! scan (volcano-in-list-scan-new tm alias (addr path.inp) path.mask))
-      (break))
-    (arm (SCAN_MODE_OR_UNION)
-      (set! scan (volcano-or-union-scan-new tm alias (addr path.orp) path.mask))
-      (break))
-    (arm (else)
-      (set! scan (volcano-table-scan-new tm alias path.pk.lo path.pk.hi path.offset #f path.mask))))
-  (when (> n 0) (set! scan (volcano-filter-ids-new scan ctx.input.terms ids n)))
-  (when target.applied (set! (deref target.applied) (> path.offset 0)))
-  (set! (deref target.node) scan))
+  (unless (and tm tm.owner) (set! s.declined #t) (return))
+  (var [env : SqlBindEnv] (stream-bind-env E))
+  (var [lbl : (Ptr u8)] (if ctx.input.label ctx.input.label tm.name))
+  (var [is-range : bool] #f)
+  (unless (mvcc_vp_emit_base s.plan (addr env) tm.owner tm.table-id tm.has-rich-cols
+            lbl (strlen lbl) (if E.cat E.cat.indexes null) im path
+            ctx.input.terms ctx.input.count ids (cast u64 n) (addr is-range))
+    (set! s.declined #t) (return))
+  (when is-range (set! s.range (at ctx.input.terms 0)))
+  (when target.applied (set! (deref target.applied) (> path.offset 0))))
 
-;; Build a streaming Volcano tree for a single-table `SelectCore`.
-;; Returns: 1 = built, 0 = not eligible, -1 = error (`E->err` set).
-(define-fn (volcano-build-single-table [E : (Ptr ExecEnv)] [c : (Ptr SelectCore)]
-                            [order-by : (Ptr OrderItem)] [n-order-by : i32]
-                            [limit-expr : (Ptr Expr)] [offset-expr : (Ptr Expr)]
-                            [limits : (Ptr SqlPlanLimits)]
-                            [out-node : (Ptr (Ptr VolcanoNode))]) -> i32
-  (set! (deref out-node) null)
-  (var [fi : (Ptr FromItem)] (addr (at c.from 0)))
-  (var [tm : (Ptr TableMeta)] (volcano-base-table E.cat E.ctes fi #t E.single-db-bound))
-  (unless tm (return 0))
-  ;; Fast path for low-cardinality indexed SELECT DISTINCT col [ORDER BY col] [LIMIT K]
-  (when c.distinct
-    (var [lsp : LooseSkipPlan])
-    (when (plan-loose-index-skip-scan E c order-by n-order-by (addr lsp))
-      (when (not limits.active)
-        ;; Preserve ~10 us loose index skip-scan in execute_stmt_ex (e.g. planner_bakeoff P13)!
-        (return 0))
-      (when (and (not lsp.reverse-output) (= lsp.projection.width 1)
-                 (mvcc_loose_column (addr lsp.projection) 1))
-        (var [skip : (Ptr VolcanoNode)] (volcano-loose-skip-distinct-new c (addr lsp)))
-        (set! (deref out-node)
-          (volcano-output-new skip null 0 null #f null 0 limits.limit limits.offset))
-        (return 1))))
-  ;; Fully covered direct plans can jump to OFFSET before projection.
-  (when (and (> n-order-by 0) (not c.distinct))
-    (var [target : OrderedTarget] (init (with node out-node)))
-    (var [rc : i32]
-      (plan-ordered-offset-scan E c null order-by n-order-by limit-expr offset-expr limits (addr target)))
-    (when (!= E.err SQLITE_OK) (return -1))
-    (when (!= rc 0) (return rc)))
-  ;; Expand projections, pre-hoist WHERE, and collect conjuncts
-  (var [tcols : (Ptr ColDesc)] (volcano-cols-from-table tm fi.alias))
-  (var [projs : (Ptr ProjCol)] null)
-  (var [n-projs : i32] 0)
-  (var [star-dc : (Ptr i32)] null)
-  (var [prc : i32]
-    (volcano-expand-projs-ex E c tcols tm.ncols (not tm.without-rowid) (addr projs)
-      (addr n-projs)
-      (addr star-dc)))
-  (when (<= prc 0)
-    (return prc))
-  (when (and c.where-expr E.allow-hoist)
-    (var [hsc : EvalScope] (init tcols tm.ncols null 0 (not tm.without-rowid) null 0))
-    (pre-hoist-where-expr E c.where-expr (addr hsc))
-    (when (!= E.err SQLITE_OK)
-      (return -1)))
-  (var [all-conj : SqlExprVec] (init 0))
-  (when c.where-expr
-    (collect-conjuncts c.where-expr (addr all-conj)))
-  (var [n-conj : i32] (cast i32 all-conj.len))
-  (var [proj-mask : u64] (projection-mask E tm fi.alias projs n-projs))
-  ;; Leave residual filtering below the projection.
-  (when (> n-order-by 0)
-    (var [ord-used-skip : bool] #f)
-    (var [ord-node : (Ptr VolcanoNode)] null)
-    (var [orc : i32]
-      (volcano-try-build-table-order-scan E fi tm all-conj.items n-conj projs n-projs order-by
-        n-order-by
-        proj-mask
-        limits.active
-        limits.offset
-        (not c.distinct)
-        (addr ord-used-skip)
-        (addr ord-node)))
-    (when (< orc 0)
-      (mvcc_expr_vec_drop (addr all-conj))
-      (return -1))
-    (when (and (= orc 1) (!= ord-node null))
-      (mvcc_expr_vec_drop (addr all-conj))
-      (set! (deref out-node)
-        (volcano-output-new ord-node projs n-projs star-dc c.distinct null 0 limits.limit
-                            (if ord-used-skip 0 limits.offset)))
-      (return 1))
-    ;; Unindexed ORDER BY: eligible ONLY for bounded TopK (`K >= 0 && offset + K <= 65536`),
-    ;; and for DISTINCT only if ORDER BY references projected output columns!
-    (when (or (not limits.topk)
-              (and c.distinct
-                   (not (volcano-order-by-uses-only-projected order-by n-order-by projs n-projs))))
-      (mvcc_expr_vec_drop (addr all-conj))
-      (return 0)))
-  ;; Path B: Unordered single-table scan OR input scan for bounded TopK
-  (var [base-mask : u64] proj-mask)
-  (var [need-all : bool] (= proj-mask UINT64_MAX))
-  (for ((var [oi : i32] 0) (and (< oi n-order-by) (not need-all)) (inc! oi))
-    (collect-single-table-col-mask-ex E (field (at order-by oi) expr) tm fi.alias (addr base-mask)
-      (addr need-all)))
-  (when need-all (set! base-mask (bitnot (u64 0))))
-  (var [try-off : u64] (if (and (= n-order-by 0) limits.active (not c.distinct)) limits.offset (u64 0)))
-  (var [used-skip-off : bool] #f)
-  (var [cur : (Ptr VolcanoNode)] null)
-  (var [brc : i32]
-    (volcano-build-base-scan-node E tm fi.alias all-conj.items n-conj base-mask fi.not-indexed
-      fi.indexed-by
-      try-off
-      (addr used-skip-off)
-      (addr cur)))
-  (mvcc_expr_vec_drop (addr all-conj))
-  (when (or (!= brc SQLITE_OK) (not cur))
+;; ============================================================================
+;; Thin callbacks for `sqlite/sql-volcano-compile.rkt` (`mvcc_vp_compile_stream`)
+;; ============================================================================
+
+(export-c (mvcc_vp_cb_check_page_err [E : (Ptr ExecEnv)]) -> bool
+  (return (volcano-check-page-err E)))
+
+(export-c (mvcc_vp_cb_clear_err [E : (Ptr ExecEnv)]) -> Unit
+  (set! E.err SQLITE_OK) (set! (at E.errmsg 0) 0))
+
+(export-c (mvcc_vp_cb_resolve_table [E : (Ptr ExecEnv)] [fi : (Ptr FromItem)]
+                                    [check-idx : bool] [allow-sc : bool]
+                                    [out-tok : (Ptr u64)] [out-tbl : (Ptr (Ptr SqlTable))]
+                                    [out-tid : (Ptr i32)] [out-rich : (Ptr bool)]
+                                    [out-wor : (Ptr bool)] [out-nc : (Ptr i32)]) -> bool
+  (var [tm : (Ptr TableMeta)] (volcano-base-table E.cat E.ctes fi check-idx allow-sc))
+  (unless (and tm tm.owner) (return #f))
+  (set! (deref out-tok) (cast u64 tm))
+  (set! (deref out-tbl) tm.owner)
+  (set! (deref out-tid) tm.table-id)
+  (set! (deref out-rich) tm.has-rich-cols)
+  (set! (deref out-wor) tm.without-rowid)
+  (set! (deref out-nc) tm.ncols)
+  (return #t))
+
+(export-c (mvcc_vp_cb_try_loose_skip [E : (Ptr ExecEnv)] [c : (Ptr SelectCore)]
+                                     [ord : (Ptr OrderItem)] [on : i32]
+                                     [limits : (Ptr SqlPlanLimits)] [probe-only : bool]
+                                     [out-tbl : (Ptr (Ptr SqlTable))] [out-tid : (Ptr i32)]
+                                     [out-rich : (Ptr bool)] [out-im : (Ptr (Ptr IndexMeta))]
+                                     [out-ci : (Ptr i32)]) -> i32
+  (var [lsp : LooseSkipPlan])
+  (unless (plan-loose-index-skip-scan E c ord on (addr lsp)) (return 0))
+  (when (or probe-only (not limits.active)) (return 1))
+  (when (and (not lsp.reverse-output) (= lsp.projection.width 1)
+             (mvcc_loose_column (addr lsp.projection) 1) lsp.tm lsp.tm.owner lsp.index)
+    (set! (deref out-tbl) lsp.tm.owner)
+    (set! (deref out-tid) lsp.tm.table-id)
+    (set! (deref out-rich) lsp.tm.has-rich-cols)
+    (set! (deref out-im) lsp.index)
+    (set! (deref out-ci) lsp.col-ci)
+    (return 2))
+  (return 0))
+
+(export-c (mvcc_vp_cb_try_ordered_offset [E : (Ptr ExecEnv)] [plan : (Ptr SqlPlan)]
+                                         [c : (Ptr SelectCore)] [ord : (Ptr OrderItem)] [on : i32]
+                                         [lim : (Ptr Expr)] [off : (Ptr Expr)]
+                                         [limits : (Ptr SqlPlanLimits)] [out-decl : (Ptr bool)]) -> i32
+  (var [sb : StreamPlan] (init plan null #f))
+  (var [target : OrderedTarget] (init (with stream (addr sb))))
+  (var [rc : i32] (plan-ordered-offset-scan E c null ord on lim off limits (addr target)))
+  (set! (deref out-decl) sb.declined)
+  (return rc))
+
+(export-c (mvcc_vp_cb_open_ordered [E : (Ptr ExecEnv)] [plan : (Ptr SqlPlan)]
+                                   [tm-tok : u64] [fi : (Ptr FromItem)]
+                                   [terms : (Ptr (Ptr Expr))] [nt : i32]
+                                   [keys : (Ptr SqlScanOrder)] [col-mask : u64]
+                                   [has-lim : bool] [offset : u64] [allow-skip : bool]
+                                   [out-skip : (Ptr bool)] [out-decl : (Ptr bool)]) -> i32
+  (var [tm : (Ptr TableMeta)] (cast (Ptr TableMeta) tm-tok))
+  (set! (deref out-skip) #f)
+  (unless (and tm tm.owner E.cat) (return 0))
+  (var [sb : StreamPlan] (init plan null #f))
+  (var [ctx : IndexBinding] (index-binding E tm fi.alias null terms nt))
+  (var [target : OrderedTarget] (init (with stream (addr sb)) (with applied out-skip)))
+  (var [req : SqlOrderRequest]
+    (init col-mask UINT64_MAX (if allow-skip offset 0) #f #f #f has-lim (!= fi.indexed-by null) fi.not-indexed))
+  (var [rc : i32] (open-ordered-scan (addr ctx) (addr target) keys (addr req) fi.indexed-by))
+  (set! (deref out-decl) sb.declined)
+  (return rc))
+
+(export-c (mvcc_vp_cb_open_base [E : (Ptr ExecEnv)] [plan : (Ptr SqlPlan)]
+                                [tm-tok : u64] [fi : (Ptr FromItem)]
+                                [terms : (Ptr (Ptr Expr))] [nt : i32]
+                                [mask : u64] [try-off : u64]
+                                [out-skip : (Ptr bool)] [out-decl : (Ptr bool)]
+                                [out-rng : (Ptr u64)]) -> i32
+  (var [tm : (Ptr TableMeta)] (cast (Ptr TableMeta) tm-tok))
+  (set! (deref out-skip) #f)
+  (when (and (> nt 0) E.allow-hoist)
+    (var [mcols : (Array ColDesc 64)])
+    (borrow-table-cols mcols tm fi.alias)
+    (var [hsc : EvalScope] (init mcols tm.ncols null 0 (not tm.without-rowid) null 0))
+    (for ((var [i : i32] 0) (and (< i nt) (= E.err SQLITE_OK)) (inc! i))
+      (pre-hoist-where-expr E (at terms i) (addr hsc)))
+    (when (!= E.err SQLITE_OK) (return E.err)))
+  (var [sb : StreamPlan] (init plan null #f))
+  (var [ctx : IndexBinding] (index-binding E tm fi.alias null terms nt))
+  (var [req : SqlBaseRequest] (base-request tm fi.indexed-by fi.not-indexed #t mask))
+  (set! req.offset try-off)
+  (var [target : BaseTarget] (init (with stream (addr sb)) (with applied out-skip)))
+  (var [rc : i32] (open-base-scan (addr ctx) (addr target) (addr req) fi.indexed-by))
+  (set! (deref out-decl) sb.declined)
+  (set! (deref out-rng) (cast u64 sb.range))
+  (return rc))
+
+(export-c (mvcc_vp_cb_exec_subq [E : (Ptr ExecEnv)] [subq : (Ptr SelectStmt)]
+                                [core : (Ptr SelectCore)] [alias : (Ptr u8)]
+                                [out-cols : (Ptr SqlResultColumns)]
+                                [out-rows : (Ptr SqlResultRows)]) -> i32
+  (var [rs : ResultSet]) (rs-init (addr rs))
+  (var [rc : i32] SQLITE_OK)
+  (if subq
+    (block
+      (var [saved-esl : i32] E.early-stop-limit)
+      (set! E.early-stop-limit 0)
+      (set! rc (exec-select-stmt E subq null (addr rs)))
+      (set! E.early-stop-limit saved-esl)
+      (when (and (= rc SQLITE_OK) (= E.err SQLITE_OK) alias) (rs-qualify (addr rs) alias #f)))
+    (set! rc (exec-select-core E core null null 0 null null (addr rs) null)))
+  (when (or (!= rc SQLITE_OK) (!= E.err SQLITE_OK))
+    (rs-free (addr rs))
     (return -1))
-  (set! (deref out-node)
-    (volcano-output-new cur projs n-projs star-dc c.distinct order-by n-order-by limits.limit
-                        (if used-skip-off 0 limits.offset)))
-  (return 1))
+  (sel-detach-rs-into (addr rs) out-cols out-rows)
+  (return SQLITE_OK))
+
+(export-c (mvcc_vp_cb_estimate_join_input [E : (Ptr ExecEnv)] [fi : (Ptr FromItem)] [tm-tok : u64]
+                                          [rcols : (Ptr SqlResultColumns)] [rrows : (Ptr SqlResultRows)]
+                                          [terms : (Ptr (Ptr Expr))] [nt : i32]
+                                          [out : (Ptr SqlJoinSource)]) -> i32
+  (var [tm : (Ptr TableMeta)] (cast (Ptr TableMeta) tm-tok))
+  (var [rs : ResultSet])
+  (if tm (rs-init (addr rs)) (rs-view-borrowed (addr rs) rcols rrows))
+  (return (estimate-join-input E fi tm (if tm null (addr rs)) null terms nt #t out)))
+
+(export-c (mvcc_vp_cb_est_table_rows [E : (Ptr ExecEnv)] [tm-tok : u64]) -> i64
+  (return (est-table-rows E (cast (Ptr TableMeta) tm-tok))))
+
+(export-c (mvcc_vp_cb_compound_width [E : (Ptr ExecEnv)] [s : (Ptr SelectStmt)]
+                                     [branch : u64] [src : u64]) -> i32
+  (var [fi : (Ptr FromItem)] (addr (at (field (at s.core branch) from) src)))
+  (when (cte-lookup E.ctes fi.table-name) (return -1))
+  (var [tm : (Ptr TableMeta)] null)
+  (if (or fi.schema-name (and E.db (or E.db.temp-db (> E.db.n-attached 0))))
+      (when (<= (db-resolve-table E.db fi.schema-name fi.table-name null null null (addr tm)) 0)
+        (return -1))
+      (set! tm (catalog-find-table E.cat fi.table-name)))
+  (return (if tm tm.ncols -1)))
+
+(export-c (mvcc_vp_cb_join_scan_order [E : (Ptr ExecEnv)] [fi : (Ptr FromItem)] [tm-tok : u64]
+                                      [terms : (Ptr (Ptr Expr))] [nt : i32]
+                                      [keys : (Ptr SqlScanOrder)]) -> i32
+  (var [tm : (Ptr TableMeta)] (cast (Ptr TableMeta) tm-tok))
+  (unless (and E E.cat tm tm.owner) (return 0))
+  (var [ctx : IndexBinding] (index-binding E tm fi.alias null terms nt))
+  (var [name : (Ptr u8)] fi.indexed-by)
+  (return (mvcc_scan_join (addr ctx) (addr ctx.input) E.cat.indexes tm.owner keys nt fi.not-indexed
+            (!= name null) (if name name (addr g_empty_byte)) (if name (strlen name) 0))))
+
+(export-c (mvcc_vp_cb_join_find_index [E : (Ptr ExecEnv)] [fi : (Ptr FromItem)] [tm-tok : u64]
+                                      [sinfo : (Ptr SrcInfo)] [nf : i32]
+                                      [el : (Ptr Expr)] [er : (Ptr Expr)]
+                                      [right-first : bool] [cost : bool]
+                                      [out : (Ptr SqlJoinLookup)]) -> i32
+  (return (find-join-index E fi (cast (Ptr TableMeta) tm-tok) sinfo nf null el er right-first cost out)))

@@ -1835,60 +1835,62 @@
 (define-fn (kbnode-get-rec-paged [root : (Ref (Shared KBNode))] [key : (Ref Bytes)]
                                  [allow-load : bool]) -> KOptEntry
   #:effects (LoadKBNode)
-  (with-view ([bn root -> shared-deref])
-    (match bn
-      [(KBLeaf lf)
-       (let ([idx (kleaf-lookup-exact lf key)])
-         (if (>= idx 0)
-             (let ([pos (zext u64 idx)])
-               (KSomeEntry (kleaf-get-rowid lf pos) (kleaf-clone-val lf pos)))
-             (KNoEntry)))]
-      [(KBInternal in)
-       (let ([n (clamp16 (field in count))])
-         (if (= n 0)
-             (KNoEntry)
-             (let ([cidx (kinternal-find-child-n in n key)])
-               (with-view ([slot in -> children array-slice (slice-at cidx)])
-                 (match slot
-                   [(KBChildNone) (KNoEntry)]
-                   [(KBChildNode ch) (kbnode-get-rec-paged ch key #t)]
-                   [(KBChildDisk pid txid _mv)
-                    (if (> pid 0)
-                        (let ([loaded (perform LoadKBNode pid txid)])
-                          (kbnode-get-rec-paged loaded key #f))
-                        (KNoEntry))])))))]
-      [(KBOnDisk pid txid _cnt _mv)
-       (if (and allow-load (> pid 0))
-           (let ([loaded (perform LoadKBNode pid txid)])
-             (kbnode-get-rec-paged loaded key #f))
-           (KNoEntry))])))
+  (loop ([cur : (Ref (Shared KBNode)) root] [can-load : bool allow-load])
+    (with-view ([bn cur -> shared-deref])
+      (match bn
+        [(KBLeaf lf)
+         (let ([idx (kleaf-lookup-exact lf key)])
+           (if (>= idx 0)
+               (let ([pos (zext u64 idx)])
+                 (KSomeEntry (kleaf-get-rowid lf pos) (kleaf-clone-val lf pos)))
+               (KNoEntry)))]
+        [(KBInternal in)
+         (let ([n (clamp16 (field in count))])
+           (if (= n 0)
+               (KNoEntry)
+               (let ([cidx (kinternal-find-child-n in n key)])
+                 (with-view ([slot in -> children array-slice (slice-at cidx)])
+                   (match slot
+                     [(KBChildNone) (KNoEntry)]
+                     [(KBChildNode ch) (recur ch #t)]
+                     [(KBChildDisk pid txid _mv)
+                      (if (> pid 0)
+                          (let ([loaded (perform LoadKBNode pid txid)])
+                            (kbnode-get-rec-paged loaded key #f))
+                          (KNoEntry))])))))]
+        [(KBOnDisk pid txid _cnt _mv)
+         (if (and can-load (> pid 0))
+             (let ([loaded (perform LoadKBNode pid txid)])
+               (kbnode-get-rec-paged loaded key #f))
+             (KNoEntry))]))))
 
 (define-fn (kbnode-has-key-rec-paged [root : (Ref (Shared KBNode))] [key : (Ref Bytes)]
                                      [allow-load : bool]) -> bool
   #:effects (LoadKBNode)
-  (with-view ([bn root -> shared-deref])
-    (match bn
-      [(KBLeaf lf)
-       (>= (kleaf-lookup-exact lf key) 0)]
-      [(KBInternal in)
-       (let ([n (clamp16 (field in count))])
-         (if (= n 0)
-             #f
-             (let ([cidx (kinternal-find-child-n in n key)])
-               (with-view ([slot in -> children array-slice (slice-at cidx)])
-                 (match slot
-                   [(KBChildNone) #f]
-                   [(KBChildNode ch) (kbnode-has-key-rec-paged ch key #t)]
-                   [(KBChildDisk pid txid _mv)
-                    (if (> pid 0)
-                        (let ([loaded (perform LoadKBNode pid txid)])
-                          (kbnode-has-key-rec-paged loaded key #f))
-                        #f)])))))]
-      [(KBOnDisk pid txid _cnt _mv)
-       (if (and allow-load (> pid 0))
-           (let ([loaded (perform LoadKBNode pid txid)])
-             (kbnode-has-key-rec-paged loaded key #f))
-           #f)])))
+  (loop ([cur : (Ref (Shared KBNode)) root] [can-load : bool allow-load])
+    (with-view ([bn cur -> shared-deref])
+      (match bn
+        [(KBLeaf lf)
+         (>= (kleaf-lookup-exact lf key) 0)]
+        [(KBInternal in)
+         (let ([n (clamp16 (field in count))])
+           (if (= n 0)
+               #f
+               (let ([cidx (kinternal-find-child-n in n key)])
+                 (with-view ([slot in -> children array-slice (slice-at cidx)])
+                   (match slot
+                     [(KBChildNone) #f]
+                     [(KBChildNode ch) (recur ch #t)]
+                     [(KBChildDisk pid txid _mv)
+                      (if (> pid 0)
+                          (let ([loaded (perform LoadKBNode pid txid)])
+                            (kbnode-has-key-rec-paged loaded key #f))
+                          #f)])))))]
+        [(KBOnDisk pid txid _cnt _mv)
+         (if (and can-load (> pid 0))
+             (let ([loaded (perform LoadKBNode pid txid)])
+               (kbnode-has-key-rec-paged loaded key #f))
+             #f)]))))
 
 (define-fn (kbtree-has-key-paged? [root : (Ref (Shared KBNode))] [key : (Ref Bytes)]) -> bool
   #:effects (LoadKBNode)

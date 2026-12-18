@@ -336,7 +336,8 @@ impl<'a> OblGen<'a> {
             | (Type::Box(aelem), Type::Box(eelem))
             | (Type::Shared(aelem), Type::Shared(eelem))
             | (Type::Ptr(aelem), Type::Ptr(eelem))
-            | (Type::AtomicPtr(aelem), Type::AtomicPtr(eelem)) => {
+            | (Type::AtomicPtr(aelem), Type::AtomicPtr(eelem))
+            | (Type::MaybeUninit(aelem), Type::MaybeUninit(eelem)) => {
                 self.emit_type_slice_agreement(ctx, aelem, eelem, reason, loc, subst, &empty_t, ef);
             }
             (Type::Fn(aps, aret, _), Type::Fn(eps, eret, _)) if aps.len() == eps.len() => {
@@ -818,40 +819,95 @@ impl<'a> OblGen<'a> {
         res_ix: Option<&Ix>,
         ctx: &OblCtx,
     ) -> (Vec<(String, u32, bool)>, Vec<Ip>) {
-        let ExprKind::Call {
-            callee: Callee::TopLevel(cref),
-            type_args,
-            ghost_args,
-            args,
-        } = &call_expr.kind
-        else {
-            return (Vec::new(), Vec::new());
-        };
-        let Some((_, decl)) = self.env.lookup_fn(cref) else {
-            return (Vec::new(), Vec::new());
-        };
-        if decl.ensures().is_empty() {
-            return (Vec::new(), Vec::new());
-        }
-        let tenv = Self::build_fn_tenv(&decl, type_args);
-        let (mut subst, ex, mut ef) = self.build_call_subst(&decl, ghost_args, args, ctx);
-        if let Some(rix) = res_ix {
-            subst.insert("result".into(), rix.clone());
-        }
-        let mut res_set = HashSet::new();
-        res_set.insert("result".to_string());
-        for ens in decl.ensures() {
-            if res_ix.is_some() || !ens.mentions_any(&res_set) {
-                let ens_t = if tenv.is_empty() {
-                    ens.clone()
-                } else {
-                    ens.subst_types(&tenv)
+        match &call_expr.kind {
+            ExprKind::Call {
+                callee: Callee::TopLevel(cref),
+                type_args,
+                ghost_args,
+                args,
+            } => {
+                let Some((_, decl)) = self.env.lookup_fn(cref) else {
+                    return (Vec::new(), Vec::new());
                 };
-                let ens_f = self.fold_const_ip_sizeof(&ens_t.subst_ix(&subst));
-                ef.push(ens_f);
+                if decl.ensures().is_empty() {
+                    return (Vec::new(), Vec::new());
+                }
+                let tenv = Self::build_fn_tenv(&decl, type_args);
+                let (mut subst, ex, mut ef) = self.build_call_subst(&decl, ghost_args, args, ctx);
+                if let Some(rix) = res_ix {
+                    subst.insert("result".into(), rix.clone());
+                }
+                let mut res_set = HashSet::new();
+                res_set.insert("result".to_string());
+                for ens in decl.ensures() {
+                    if res_ix.is_some() || !ens.mentions_any(&res_set) {
+                        let ens_t = if tenv.is_empty() {
+                            ens.clone()
+                        } else {
+                            ens.subst_types(&tenv)
+                        };
+                        let ens_f = self.fold_const_ip_sizeof(&ens_t.subst_ix(&subst));
+                        ef.push(ens_f);
+                    }
+                }
+                (ex, ef)
             }
+            ExprKind::TailCall {
+                callee: cref,
+                type_args,
+                args,
+            } => {
+                let Some((_, decl)) = self.env.lookup_fn(cref) else {
+                    return (Vec::new(), Vec::new());
+                };
+                if decl.ensures().is_empty() {
+                    return (Vec::new(), Vec::new());
+                }
+                let tenv = Self::build_fn_tenv(&decl, type_args);
+                let (mut subst, ex, mut ef) = self.build_call_subst(&decl, &[], args, ctx);
+                if let Some(rix) = res_ix {
+                    subst.insert("result".into(), rix.clone());
+                }
+                let mut res_set = HashSet::new();
+                res_set.insert("result".to_string());
+                for ens in decl.ensures() {
+                    if res_ix.is_some() || !ens.mentions_any(&res_set) {
+                        let ens_t = if tenv.is_empty() {
+                            ens.clone()
+                        } else {
+                            ens.subst_types(&tenv)
+                        };
+                        let ens_f = self.fold_const_ip_sizeof(&ens_t.subst_ix(&subst));
+                        ef.push(ens_f);
+                    }
+                }
+                (ex, ef)
+            }
+            ExprKind::Dispatch { table, args, .. } => {
+                let Some((_, dt)) = self.env.lookup_dispatch_table(table) else {
+                    return (Vec::new(), Vec::new());
+                };
+                if dt.ensures.is_empty() {
+                    return (Vec::new(), Vec::new());
+                }
+                let dt_params = dt.params.clone();
+                let dt_ensures = dt.ensures.clone();
+                let (mut subst, ex, mut ef) = self.build_params_subst(&[], &dt_params, &[], args, ctx);
+                if let Some(rix) = res_ix {
+                    subst.insert("result".into(), rix.clone());
+                }
+                let mut res_set = HashSet::new();
+                res_set.insert("result".to_string());
+                for ens in &dt_ensures {
+                    if res_ix.is_some() || !ens.mentions_any(&res_set) {
+                        let ens_f = self.fold_const_ip_sizeof(&ens.subst_ix(&subst));
+                        ef.push(ens_f);
+                    }
+                }
+                (ex, ef)
+            }
+            _ => (Vec::new(), Vec::new()),
         }
-        (ex, ef)
     }
 
     fn expr_to_ix_or_fresh(
@@ -931,7 +987,9 @@ impl<'a> OblGen<'a> {
                 (vix, self_ex, pfacts)
             }
 
-            ExprKind::Call { callee: Callee::TopLevel(_), .. } => {
+            ExprKind::Call { callee: Callee::TopLevel(_), .. }
+            | ExprKind::TailCall { .. }
+            | ExprKind::Dispatch { .. } => {
                 let (vix, mut self_ex) = alloc_res(self, &ty, target_ix);
                 let (cex, cef) = self.call_ensures_facts(e, if ty.is_int() { Some(&vix) } else { None }, ctx);
                 self_ex.extend(cex);
@@ -1315,7 +1373,15 @@ impl<'a> OblGen<'a> {
             | ExprKind::Float(_)
             | ExprKind::Bool(_)
             | ExprKind::Unit
-            | ExprKind::SizeOf(_) => {
+            | ExprKind::SizeOf(_)
+            | ExprKind::StructMakeNamed { .. }
+            | ExprKind::StaticRef { .. }
+            | ExprKind::TlsGet { .. }
+            | ExprKind::CfnRef { .. } => {
+                self.check_tail_ensures(e, ctx, check_ensures);
+            }
+            ExprKind::TlsSet { val, .. } => {
+                self.walk_expr(val, ctx, &[]);
                 self.check_tail_ensures(e, ctx, check_ensures);
             }
 
@@ -1514,13 +1580,104 @@ impl<'a> OblGen<'a> {
                             ExprKind::Assert(pred) => {
                                 c = c.add_facts(vec![pred.clone()]);
                             }
-                            ExprKind::Call { .. } => {
+                            ExprKind::Call { .. }
+                            | ExprKind::TailCall { .. }
+                            | ExprKind::Dispatch { .. } => {
                                 c = self.add_call_ensures_fact(cur, None, &Type::Unit, &c);
                             }
                             _ => {}
                         }
                     }
                 }
+            }
+
+            ExprKind::TailCall { callee, type_args, args } => {
+                for a in args {
+                    self.walk_expr(a, ctx, &[]);
+                }
+                if let Some((cref, decl)) = self.env.lookup_fn(callee) {
+                    let tenv = Self::build_fn_tenv(&decl, type_args);
+                    let (subst, _ex, ef) = self.build_call_subst(&decl, &[], args, ctx);
+                    for req in decl.requires() {
+                        let req_t = if tenv.is_empty() {
+                            req.clone()
+                        } else {
+                            req.subst_types(&tenv)
+                        };
+                        let req_f = self.fold_const_ip_sizeof(&req_t.subst_ix(&subst));
+                        self.emit_obl(
+                            ctx,
+                            req_f,
+                            format!("precondition (#:requires) of `{}`", cref.name),
+                            loc,
+                            ef.clone(),
+                        );
+                    }
+                    for (p, a) in decl.params().iter().zip(args.iter()) {
+                        self.emit_type_slice_agreement(
+                            ctx,
+                            a.ty_ref(),
+                            &p.ty,
+                            &format!("slice length agreement for parameter `{}` of `{}`", p.name, cref.name),
+                            &a.loc,
+                            &subst,
+                            &tenv,
+                            &ef,
+                        );
+                    }
+                }
+                self.check_tail_ensures(e, ctx, check_ensures);
+            }
+
+            ExprKind::Dispatch {
+                table,
+                index,
+                args,
+                tail,
+            } => {
+                self.walk_expr(index, ctx, &[]);
+                for a in args {
+                    self.walk_expr(a, ctx, &[]);
+                }
+                if let Some((_, dt)) = self.env.lookup_dispatch_table(table) {
+                    let dt_name = dt.name.clone();
+                    let dt_len = dt.entries.len();
+                    let dt_params = dt.params.clone();
+                    let dt_requires = dt.requires.clone();
+                    let kw = if *tail { "tail-dispatch" } else { "dispatch" };
+                    self.emit_index_bounds(
+                        ctx,
+                        index,
+                        Ix::Lit(dt_len as i128, 64),
+                        &format!("`{}` index in bounds for `{}` (len={})", kw, dt_name, dt_len),
+                        loc,
+                    );
+                    let (subst, _ex, ef) = self.build_params_subst(&[], &dt_params, &[], args, ctx);
+                    let empty_t = HashMap::new();
+                    for req in &dt_requires {
+                        let req_f = self.fold_const_ip_sizeof(&req.subst_ix(&subst));
+                        self.emit_obl(
+                            ctx,
+                            req_f,
+                            format!("precondition (#:requires) of dispatch table `{}`", dt_name),
+                            loc,
+                            ef.clone(),
+                        );
+                    }
+                    for (p, a) in dt_params.iter().zip(args.iter()) {
+                        self.emit_type_slice_agreement(
+                            ctx,
+                            a.ty_ref(),
+                            &p.ty,
+                            &format!("slice length agreement for parameter `{}` of `{}`", p.name, dt_name),
+                            &a.loc,
+                            &subst,
+                            &empty_t,
+                            &ef,
+                        );
+                    }
+                }
+                self.check_tail_ensures(e, ctx, check_ensures);
             }
 
             ExprKind::Call { callee, type_args, ghost_args, args } => {
@@ -1913,6 +2070,82 @@ impl<'a> OblGen<'a> {
                 }
             }
 
+            ExprKind::Switch { target, arms, default } => {
+                self.walk_expr(target, ctx, &[]);
+                let empty_s = HashMap::new();
+                let empty_t = HashMap::new();
+                let tgt_ix = self.expr_to_ix(target, &ctx.immut_vars);
+                let (tw, ts) = match *target.ty_ref() {
+                    Type::Int(w, s) => (w, s),
+                    _ => (64, true),
+                };
+                let mut all_keys: Vec<i128> = Vec::new();
+                for arm in arms {
+                    let mut arm_ks: Vec<i128> = Vec::with_capacity(arm.keys.len());
+                    for k in &arm.keys {
+                        if let SwitchKey::Lit(v) = k {
+                            arm_ks.push(*v);
+                            all_keys.push(*v);
+                        }
+                    }
+                    let actx = if let Some(ref tix) = tgt_ix {
+                        if arm_ks.len() == 1 {
+                            ctx.add_facts(vec![Ip::Cmp(
+                                IxCmpOp::Eq,
+                                tix.clone(),
+                                Ix::Lit(arm_ks[0], tw),
+                                ts,
+                            )])
+                        } else if !arm_ks.is_empty() && arm_ks.len() <= 32 {
+                            let disj: Vec<Ip> = arm_ks
+                                .iter()
+                                .map(|&v| Ip::Cmp(IxCmpOp::Eq, tix.clone(), Ix::Lit(v, tw), ts))
+                                .collect();
+                            ctx.add_facts(vec![Ip::Or(disj)])
+                        } else {
+                            ctx.clone()
+                        }
+                    } else {
+                        ctx.clone()
+                    };
+                    self.walk_expr(&arm.body, &actx, check_ensures);
+                    self.emit_type_slice_agreement(
+                        &actx,
+                        arm.body.ty_ref(),
+                        e.ty_ref(),
+                        "slice length agreement in `switch` arm",
+                        &arm.body.loc,
+                        &empty_s,
+                        &empty_t,
+                        &[],
+                    );
+                }
+                let dctx = if let Some(ref tix) = tgt_ix {
+                    if !all_keys.is_empty() && all_keys.len() <= 64 {
+                        let ne_facts: Vec<Ip> = all_keys
+                            .iter()
+                            .map(|&v| Ip::Cmp(IxCmpOp::Ne, tix.clone(), Ix::Lit(v, tw), ts))
+                            .collect();
+                        ctx.add_facts(ne_facts)
+                    } else {
+                        ctx.clone()
+                    }
+                } else {
+                    ctx.clone()
+                };
+                self.walk_expr(default, &dctx, check_ensures);
+                self.emit_type_slice_agreement(
+                    &dctx,
+                    default.ty_ref(),
+                    e.ty_ref(),
+                    "slice length agreement in `switch` default arm",
+                    &default.loc,
+                    &empty_s,
+                    &empty_t,
+                    &[],
+                );
+            }
+
             ExprKind::LetView { names, view, body, .. } => {
                 match view {
                     ViewExpr::Field(t, _)
@@ -1920,7 +2153,9 @@ impl<'a> OblGen<'a> {
                     | ViewExpr::BoxDeref(t)
                     | ViewExpr::SharedDeref(t)
                     | ViewExpr::InDeref(t)
+                    | ViewExpr::MaybeUninitDeref(t)
                     | ViewExpr::Alias(t) => self.walk_expr(t, ctx, &[]),
+                    ViewExpr::StaticRef(_) => {}
                     ViewExpr::SliceAt(t, idx) => {
                         self.walk_expr(t, ctx, &[]);
                         self.walk_expr(idx, ctx, &[]);
@@ -2219,7 +2454,7 @@ impl<'a> OblGen<'a> {
                     let mut efacts = Vec::new();
                     for b in bindings {
                         let bty = b.ty_ann.clone().unwrap_or_else(|| b.init.ty_ref().clone());
-                        if bty.is_int() {
+                        if b.mode == Mode::Owned && bty.is_int() {
                             let (bix, _, ef) = self.expr_to_ix_or_fresh(&b.init, ctx, None, 0);
                             subst.insert(b.name.clone(), bix);
                             efacts.extend(ef);
@@ -2246,8 +2481,12 @@ impl<'a> OblGen<'a> {
                 for b in bindings {
                     let bty = b.ty_ann.clone().unwrap_or_else(|| b.init.ty_ref().clone());
                     c.var_tys.insert(b.name.clone(), bty.clone());
-                    if let Type::Int(w, s) = bty {
-                        c = c.bind_immut_int(&b.name, w, s, None);
+                    if b.mode == Mode::Owned {
+                        if let Type::Int(w, s) = bty {
+                            c = c.bind_immut_int(&b.name, w, s, None);
+                        } else {
+                            c.immut_vars.remove(&b.name);
+                        }
                     } else {
                         c.immut_vars.remove(&b.name);
                     }
@@ -2298,7 +2537,7 @@ impl<'a> OblGen<'a> {
                         let mut efacts = Vec::new();
                         for (b, a) in li.bindings.iter().zip(args.iter()) {
                             let bty = b.ty_ann.clone().unwrap_or_else(|| b.init.ty_ref().clone());
-                            if bty.is_int() {
+                            if b.mode == Mode::Owned && bty.is_int() {
                                 let (aix, _, ef) = self.expr_to_ix_or_fresh(a, ctx, None, 0);
                                 subst.insert(b.name.clone(), aix);
                                 efacts.extend(ef);

@@ -416,6 +416,11 @@ impl SExprWriter {
                 self.write_type(elem);
                 self.out.push(')');
             }
+            Type::MaybeUninit(elem) => {
+                self.out.push_str("#s(t-maybe-uninit ");
+                self.write_type(elem);
+                self.out.push(')');
+            }
             Type::Actor(r) => {
                 self.out.push_str("#s(t-actor ");
                 self.write_kref(r);
@@ -428,6 +433,13 @@ impl SExprWriter {
                 self.write_type(ret);
                 self.out.push(' ');
                 self.write_bool(*no_suspend);
+                self.out.push(')');
+            }
+            Type::CFn(params, ret) => {
+                self.out.push_str("#s(t-cfn ");
+                self.write_list(params, Self::write_type);
+                self.out.push(' ');
+                self.write_type(ret);
                 self.out.push(')');
             }
         }
@@ -552,6 +564,7 @@ impl SExprWriter {
             StructLayoutKind::C => self.out.push_str("c"),
             StructLayoutKind::Packed => self.out.push_str("packed"),
             StructLayoutKind::Opaque => self.out.push_str("opaque"),
+            StructLayoutKind::Union => self.out.push_str("union"),
         }
         self.out.push(' ');
         match &d.drop_fn {
@@ -612,6 +625,38 @@ impl SExprWriter {
         self.write_type(&d.ty);
         self.out.push(' ');
         self.write_expr(&d.init);
+        self.out.push(' ');
+        self.write_loc(&d.loc);
+        self.out.push(')');
+    }
+
+    /// `(struct d-global (name scope type init loc) #:prefab)`
+    fn write_d_global(&mut self, d: &DGlobal) {
+        self.out.push_str("#s(d-global ");
+        self.write_sym(&d.name);
+        self.out.push(' ');
+        match d.scope {
+            GlobalScope::Static => self.out.push_str("static"),
+            GlobalScope::ThreadLocal => self.out.push_str("thread-local"),
+        }
+        self.out.push(' ');
+        self.write_type(&d.ty);
+        self.out.push(' ');
+        match &d.init {
+            Some(ie) => self.write_expr(ie),
+            None => self.out.push_str("#f"),
+        }
+        self.out.push(' ');
+        self.write_loc(&d.loc);
+        self.out.push(')');
+    }
+
+    /// `(struct d-dispatch-table (name entries loc) #:prefab)`
+    fn write_d_dispatch_table(&mut self, d: &DDispatchTable) {
+        self.out.push_str("#s(d-dispatch-table ");
+        self.write_sym(&d.name);
+        self.out.push(' ');
+        self.write_list(&d.entries, Self::write_kref);
         self.out.push(' ');
         self.write_loc(&d.loc);
         self.out.push(')');
@@ -734,6 +779,10 @@ impl SExprWriter {
         self.write_opt_type(b.ty_ann.as_ref());
         self.out.push(' ');
         self.write_expr(&b.init);
+        if b.mode != Mode::Owned {
+            self.out.push(' ');
+            self.write_mode(b.mode);
+        }
         self.out.push(')');
     }
 
@@ -789,6 +838,16 @@ impl SExprWriter {
                 self.write_expr(target);
                 self.out.push(')');
             }
+            ViewExpr::MaybeUninitDeref(target) => {
+                self.out.push_str("#s(v-maybe-uninit-deref ");
+                self.write_expr(target);
+                self.out.push(')');
+            }
+            ViewExpr::StaticRef(gref) => {
+                self.out.push_str("#s(v-static-ref ");
+                self.write_kref(gref);
+                self.out.push(')');
+            }
             ViewExpr::Alias(target) => {
                 self.out.push_str("#s(v-alias ");
                 self.write_expr(target);
@@ -814,6 +873,20 @@ impl SExprWriter {
         self.write_expr(&arm.body);
         self.out.push(' ');
         self.write_list(&arm.drops, Self::write_drop);
+        self.out.push(' ');
+        self.write_loc(&arm.loc);
+        self.out.push(')');
+    }
+
+    /// `(struct k-switch-arm (keys body loc) #:prefab)`
+    fn write_switch_arm(&mut self, arm: &SwitchArm) {
+        self.out.push_str("#s(k-switch-arm ");
+        self.write_list(&arm.keys, |w, k| match k {
+            SwitchKey::Lit(v) => w.write_i128(*v),
+            SwitchKey::Const(r) => w.write_kref(r),
+        });
+        self.out.push(' ');
+        self.write_expr(&arm.body);
         self.out.push(' ');
         self.write_loc(&arm.loc);
         self.out.push(')');
@@ -935,6 +1008,36 @@ impl SExprWriter {
                 self.write_list(args, Self::write_expr);
                 self.write_expr_tail(e);
             }
+            ExprKind::TailCall {
+                callee,
+                type_args,
+                args,
+            } => {
+                // Racket has proper tail calls natively; emit as standard e-call for the model.
+                self.out.push_str("#s(e-call ");
+                self.write_kref(callee);
+                self.out.push(' ');
+                self.write_list(type_args, Self::write_type);
+                self.out.push_str(" () ");
+                self.write_list(args, Self::write_expr);
+                self.write_expr_tail(e);
+            }
+            ExprKind::Dispatch {
+                table,
+                index,
+                args,
+                tail,
+            } => {
+                self.out.push_str("#s(e-dispatch ");
+                self.write_kref(table);
+                self.out.push(' ');
+                self.write_expr(index);
+                self.out.push(' ');
+                self.write_list(args, Self::write_expr);
+                self.out.push(' ');
+                self.write_bool(*tail);
+                self.write_expr_tail(e);
+            }
             ExprKind::Prim {
                 op,
                 type_arg,
@@ -974,14 +1077,27 @@ impl SExprWriter {
                 struct_ref,
                 type_args,
                 field_exprs,
+                union_field,
             } => {
-                self.out.push_str("#s(e-struct-make ");
-                self.write_kref(struct_ref);
-                self.out.push(' ');
-                self.write_list(type_args, Self::write_type);
-                self.out.push(' ');
-                self.write_list(field_exprs, Self::write_expr);
-                self.write_expr_tail(e);
+                if let Some(uf) = union_field {
+                    self.out.push_str("#s(e-cunion-make ");
+                    self.write_kref(struct_ref);
+                    self.out.push(' ');
+                    self.write_list(type_args, Self::write_type);
+                    self.out.push(' ');
+                    self.write_sym(uf);
+                    self.out.push(' ');
+                    self.write_expr(&field_exprs[0]);
+                    self.write_expr_tail(e);
+                } else {
+                    self.out.push_str("#s(e-struct-make ");
+                    self.write_kref(struct_ref);
+                    self.out.push(' ');
+                    self.write_list(type_args, Self::write_type);
+                    self.out.push(' ');
+                    self.write_list(field_exprs, Self::write_expr);
+                    self.write_expr_tail(e);
+                }
             }
             ExprKind::Field { target, field_name } => {
                 self.out.push_str("#s(e-field ");
@@ -1077,6 +1193,19 @@ impl SExprWriter {
                 self.write_mode(*target_mode);
                 self.out.push(' ');
                 self.write_list(arms, Self::write_match_arm);
+                self.write_expr_tail(e);
+            }
+            ExprKind::Switch {
+                target,
+                arms,
+                default,
+            } => {
+                self.out.push_str("#s(e-switch ");
+                self.write_expr(target);
+                self.out.push(' ');
+                self.write_list(arms, Self::write_switch_arm);
+                self.out.push(' ');
+                self.write_expr(default);
                 self.write_expr_tail(e);
             }
             ExprKind::LetView {
@@ -1257,6 +1386,31 @@ impl SExprWriter {
                 self.out.push_str(" ()");
                 self.write_expr_tail(e);
             }
+            ExprKind::StructMakeNamed { .. } => {
+                unreachable!("StructMakeNamed must be desugared in elaborate")
+            }
+            ExprKind::StaticRef { global_ref } => {
+                self.out.push_str("#s(e-static-ref ");
+                self.write_kref(global_ref);
+                self.write_expr_tail(e);
+            }
+            ExprKind::TlsGet { global_ref } => {
+                self.out.push_str("#s(e-tls-get ");
+                self.write_kref(global_ref);
+                self.write_expr_tail(e);
+            }
+            ExprKind::TlsSet { global_ref, val } => {
+                self.out.push_str("#s(e-tls-set ");
+                self.write_kref(global_ref);
+                self.out.push(' ');
+                self.write_expr(val);
+                self.write_expr_tail(e);
+            }
+            ExprKind::CfnRef { callee } => {
+                self.out.push_str("#s(e-cfn-ref ");
+                self.write_kref(callee);
+                self.write_expr_tail(e);
+            }
         }
     }
 
@@ -1352,6 +1506,10 @@ impl SExprWriter {
         self.write_list(&art.effects, Self::write_d_effect);
         self.out.push(' ');
         self.write_list(&art.consts, Self::write_d_const);
+        self.out.push(' ');
+        self.write_list(&art.globals, Self::write_d_global);
+        self.out.push(' ');
+        self.write_list(&art.dispatch_tables, Self::write_d_dispatch_table);
         self.out.push(' ');
         self.write_list(&art.fns, Self::write_d_fn);
         self.out.push(' ');
@@ -1546,6 +1704,8 @@ mod tests {
             unions: Vec::new(),
             effects: Vec::new(),
             consts: Vec::new(),
+            globals: Vec::new(),
+            dispatch_tables: Vec::new(),
             fns: Vec::new(),
             exports_c: Vec::new(),
             imports_c: Vec::new(),
@@ -1916,8 +2076,10 @@ mod tests {
                 name: "x".into(),
                 ty: Type::Var("T".into()),
                 align: Some(8),
+                inline: false,
             }],
             send: true,
+            static_zero: false,
             align: Some(16),
             loc: loc.clone(),
         });
@@ -1936,6 +2098,7 @@ mod tests {
                         name: "v".into(),
                         ty: Type::Var("T".into()),
                         align: None,
+                        inline: false,
                     }],
                 },
             ],
@@ -1969,6 +2132,7 @@ mod tests {
                     ExprKind::Let {
                         bindings: vec![LetBinding {
                             name: "y".into(),
+                            mode: Mode::Owned,
                             ty_ann: Some(Type::I64),
                             init: int_e(1),
                         }],
@@ -2048,6 +2212,7 @@ mod tests {
                         struct_ref: KRef::local("Point"),
                         type_args: vec![Type::I64],
                         field_exprs: vec![int_e(3)],
+                        union_field: None,
                     },
                     Some(Type::Struct(KRef::local("Point"), vec![Type::I64])),
                     loc.clone(),
@@ -2179,6 +2344,7 @@ mod tests {
                         label: Some("outer".into()),
                         bindings: vec![LetBinding {
                             name: "k".into(),
+                            mode: Mode::Owned,
                             ty_ann: None,
                             init: int_e(0),
                         }],
@@ -2312,6 +2478,7 @@ mod tests {
                 inline: Some(InlineAttr::Always),
                 cold: true,
                 target: vec!["avx2".into()],
+                cc: CallConv::Default,
             },
         });
 
@@ -2329,6 +2496,7 @@ mod tests {
                 inline: Some(InlineAttr::Never),
                 cold: false,
                 target: Vec::new(),
+                cc: CallConv::Default,
             },
         });
 
@@ -2357,6 +2525,7 @@ mod tests {
                 name: "n".into(),
                 ty: Type::I64,
                 align: None,
+                inline: false,
             }],
             handlers: vec![DActorOn {
                 msg_name: "get".into(),

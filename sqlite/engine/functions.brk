@@ -77,16 +77,25 @@
         (mvcc_value_text_drop (addr pVal.text)))))
 
 (export-c (sqlite3_result_null [pCtx : (Ptr sqlite3_context)]) -> Unit
-  (when pCtx (mvcc_user_result pCtx.state SQLITE_NULL 0 0 0.0 (addr g_empty_byte) 0)))
+  (when (not pCtx) (return))
+  (if (not pCtx.state.result.s)
+      (set! pCtx.state.result (val-null))
+      (mvcc_user_result pCtx.state SQLITE_NULL 0 0 0.0 (addr g_empty_byte) 0)))
 
 (export-c (sqlite3_result_int [pCtx : (Ptr sqlite3_context)] [val : i32]) -> Unit
   (sqlite3_result_int64 pCtx (cast i64 val)))
 
 (export-c (sqlite3_result_int64 [pCtx : (Ptr sqlite3_context)] [val : i64]) -> Unit
-  (when pCtx (mvcc_user_result pCtx.state SQLITE_INTEGER 0 val 0.0 (addr g_empty_byte) 0)))
+  (when (not pCtx) (return))
+  (if (not pCtx.state.result.s)
+      (set! pCtx.state.result (val-int val))
+      (mvcc_user_result pCtx.state SQLITE_INTEGER 0 val 0.0 (addr g_empty_byte) 0)))
 
 (export-c (sqlite3_result_double [pCtx : (Ptr sqlite3_context)] [val : f64]) -> Unit
-  (when pCtx (mvcc_user_result pCtx.state SQLITE_FLOAT 0 0 val (addr g_empty_byte) 0)))
+  (when (not pCtx) (return))
+  (if (not pCtx.state.result.s)
+      (set! pCtx.state.result (val-real val))
+      (mvcc_user_result pCtx.state SQLITE_FLOAT 0 0 val (addr g_empty_byte) 0)))
 
 (define-fn (user-length-limit [ctx : (Ptr sqlite3_context)]) -> u64
   (return (if (and ctx.db (> (at ctx.db.limits SQLITE_LIMIT_LENGTH) 0))
@@ -200,6 +209,11 @@
 ;; Numeric-to-text conversions are cached on those temporary handles.
 (define-fn (call-user-args [udf : (Ptr UserFunc)] [ctx : (Ptr sqlite3_context)]
                            [args : (Ptr Val)] [argc : i32] [scalar : bool]) -> Unit
+  (when (= argc 0)
+    (if scalar
+        (invoke udf.xFunc ctx 0 null)
+        (invoke udf.xStep ctx 0 null))
+    (return))
   (var [s-vals : (Array sqlite3_value 8)])
   (var [s-ptrs : (Array (Ptr sqlite3_value) 8)])
   (var [spill : SqlScratchU64] (init 0))
@@ -229,8 +243,12 @@
 ;; each step and finalizer. In both cases the C context itself is transient.
 (define-fn (call-user [E : (Ptr ExecEnv)] [udf : (Ptr UserFunc)] [state : (Ptr SqlUserState)]
                       [args : (Ptr Val)] [argc : i32] [final : bool] [out : (Ptr Val)]) -> Unit
-  (var [ctx : sqlite3_context]
-    (init (with db E.db) (with user-data udf.user-data) (with state state)))
+  (var [ctx : sqlite3_context])
+  (set! ctx.db E.db)
+  (set! ctx.user-data udf.user-data)
+  (set! ctx.state state)
+  (set! ctx.errcode SQLITE_OK)
+  (set! (at ctx.errmsg 0) 0)
   (if final
       (block
         (sqlite3_result_null (addr ctx))
@@ -239,13 +257,20 @@
   (if (!= ctx.errcode SQLITE_OK)
       (mvcc_exec_error E ctx.errcode "%s"
         (if (at ctx.errmsg 0) ctx.errmsg (sqlite3_errstr ctx.errcode)))
-      (when out (mvcc_user_take state out))))
+      (when out
+        (if (not state.result.s)
+            (block (set! (deref out) state.result) (set! state.result (val-null)))
+            (mvcc_user_take state out)))))
 
 (define-fn (call-user-scalar [E : (Ptr ExecEnv)] [udf : (Ptr UserFunc)]
                              [args : (Ptr Val)] [argc : i32]) -> Val
-  (var [state : SqlUserState] (init (with result (val-null))))
+  (var [state : SqlUserState])
+  (set! state.buffer null) (set! state.len 0)
+  (set! state.result (val-null))
+  (set! state.aux null) (set! state.count 0) (set! state.capacity 0)
   (var [out : Val] (val-null))
   (call-user E udf (addr state) args argc #f (addr out))
   (mvcc_function_leave (addr E.db.udfs))
-  (mvcc_user_reset (addr state))
+  (when (or (!= state.buffer null) (!= state.aux null) (!= state.result.s null))
+    (mvcc_user_reset (addr state)))
   (return out))

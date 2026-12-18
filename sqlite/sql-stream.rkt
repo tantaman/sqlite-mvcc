@@ -116,35 +116,42 @@
 ;; Only the driving range may depend on the previous bindings. Validate
 ;; the executable tree, including fused filters and projections. A join
 ;; must be driven directly by an outer column and have no other predicates.
-(define-fn (with-range-index! [node : (Mut BvNode)]
-                              [visit : (Fn ([scan : (Mut BvIdxScanState)]) -> bool)]) -> bool
+(define-fn (with-range-scan! [node : (Mut BvNode)]
+                             [visit-idx : (Fn ([scan : (Mut BvIdxScanState)]) -> bool)]
+                             [visit-tbl : (Fn ([scan : (Mut BvTableScanState)]) -> bool)]) -> bool
   (match node
     [(NIdxScan b)
      (let-view #:mut ([n (box-deref b)])
        (and (= (field n skip-offset) 0) (not (field n has-filter))
             (not (field n has-expr-proj))
             (with-view ([cs n -> proj-cols]) (direct-columns? cs))
-            (visit n)))]
+            (visit-idx n)))]
+    [(NTableScan b)
+     (let-view #:mut ([n (box-deref b)])
+       (and (= (field n skip-offset) 0) (not (field n has-filter))
+            (not (field n has-expr-proj)) (not (field n scan-desc))
+            (with-view ([cs n -> proj-cols]) (direct-columns? cs))
+            (visit-tbl n)))]
     [(NRemapCols b)
      (let-view #:mut ([n (box-deref b)])
        (and (with-view ([cs n -> col-map]) (direct-columns? cs))
-            (with-view #:mut ([ch n -> child box-deref]) (with-range-index! ch visit))))]
+            (with-view #:mut ([ch n -> child box-deref]) (with-range-scan! ch visit-idx visit-tbl))))]
     [(NProject b)
      (let-view #:mut ([n (box-deref b)])
        (and (with-view ([cs n -> direct-col]) (direct-columns? cs))
-            (with-view #:mut ([ch n -> child box-deref]) (with-range-index! ch visit))))]
+            (with-view #:mut ([ch n -> child box-deref]) (with-range-scan! ch visit-idx visit-tbl))))]
     [(NPkInlj b)
      (let-view #:mut ([n (box-deref b)])
        (and (>= (field n drv-col) 0)
             (with-view ([p n -> pushed-inner] [e n -> extra-preds])
               (and (= (vec-len p) 0) (= (vec-len e) 0)))
-            (with-view #:mut ([ch n -> outer box-deref]) (with-range-index! ch visit))))]
+            (with-view #:mut ([ch n -> outer box-deref]) (with-range-scan! ch visit-idx visit-tbl))))]
     [(NIdxInlj b)
      (let-view #:mut ([n (box-deref b)])
        (and (>= (field n drv-col) 0)
             (with-view ([p n -> pushed-inner] [e n -> extra-preds])
               (and (= (vec-len p) 0) (= (vec-len e) 0)))
-            (with-view #:mut ([ch n -> outer box-deref]) (with-range-index! ch visit))))]
+            (with-view #:mut ([ch n -> outer box-deref]) (with-range-scan! ch visit-idx visit-tbl))))]
     [_ #f]))
 
 (define-fn (range-column [scan : (Ref BvIdxScanState)]) -> i32
@@ -160,7 +167,9 @@
                                    [tx : (Ref TxState)] [lo : i32] [hi : i32] [n : i32]) -> bool
   (and (>= lo 1) (<= lo n) (>= hi 1) (<= hi n) (sql-stream-clean? tx)
        (with-view #:mut ([root s -> plan root])
-         (with-range-index! root (lambda ([scan : (Mut BvIdxScanState)]) (>= (range-column scan) 0))))))
+         (with-range-scan! root
+           (lambda ([scan : (Mut BvIdxScanState)]) (>= (range-column scan) 0))
+           (lambda ([_scan : (Mut BvTableScanState)]) #t)))))
 
 (define-fn (apply-bound! [v : BvCell] [aff : u8] [slab : (Ref Bytes)] [tmp : (Mut Bytes)]) -> BvCell
   (if (bv-aff-needs-conv? v aff)
@@ -190,6 +199,16 @@
         (bv-key-append-ff9! h))
       #t)))
 
+;; Primary-key ranges accept exact integer bounds only; non-integers or
+;; inverted bounds decline so the statement replans through SQLite's full
+;; type-coercion rules.
+(define-fn (encode-pk-range! [scan : (Mut BvTableScanState)]
+                             [lt : i32] [li : i64] [ht : i32] [hi : i64]) -> bool
+  (when (or (!= lt 1) (!= ht 1) (> li hi)) (return #f))
+  (set-field! scan pk-lo li)
+  (set-field! scan pk-hi hi)
+  #t)
+
 ;; A completed cursor can reuse its text buffer for the two new inputs.
 ;; -1 asks the statement to replan, positive values are SQLite errors.
 (define-fn (sql-stream-rebind! #:forall (T) [s : (Mut (SqlStream T))] [tx : (Mut TxState)]
@@ -201,8 +220,9 @@
     (let* ([low (sql-copy-cell! slab lt li lf ls nl)]
            [high (sql-copy-cell! slab ht hi hf hs nh)]
            [ok (with-view #:mut ([root plan -> root])
-                 (with-range-index! root
-                   (lambda ([scan : (Mut BvIdxScanState)]) (encode-range! scan low high slab))))])
+                 (with-range-scan! root
+                   (lambda ([scan : (Mut BvIdxScanState)]) (encode-range! scan low high slab))
+                   (lambda ([scan : (Mut BvTableScanState)]) (encode-pk-range! scan lt li ht hi))))])
       (if ok (bv-plan-rewind-index! plan tx) -1))))
 
 ;; The cursor and the page latch may report the same failure differently.

@@ -24,12 +24,12 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use crate::kernel::ast::{
-    cpu_features_to_llvm_string_for_target, InlineAttr, CPU_FEATURE_TABLE,
+    cpu_features_to_llvm_string_for_target, CallConv, InlineAttr, CPU_FEATURE_TABLE,
 };
 use crate::kernel::core_ir::{
     core_expr_size_at_most, needed_runtime_symbols, walk_core_expr, CExtAttr, CoreAtom,
-    CoreAtomicOrder, CoreAtomicRmwOp, CoreBinOp, CoreExpr, CoreFn, CoreImport, CoreProg,
-    CoreStorageScope, CoreTableData, CoreType, CoreUnOp, MemoryAttr,
+    CoreAtomicOrder, CoreAtomicRmwOp, CoreBinOp, CoreDispatchTable, CoreExpr, CoreFn, CoreImport,
+    CoreProg, CoreStorageScope, CoreTableData, CoreType, CoreUnOp, MemoryAttr,
 };
 use crate::sexpr::Loc;
 use crate::sha256::{sha256_hex, Sha256};
@@ -85,7 +85,7 @@ pub fn emit_core_prog_llvm(
     tgt: &BuildTarget,
     opts: &LlvmEmitOptions,
 ) -> Result<EmittedKernelProgram, String> {
-    let tables = ProgramNameTables::build(prog);
+    let tables = ProgramNameTables::build(prog, opts);
     let needed_runtime_syms = needed_runtime_symbols(prog);
 
     // Preserve a single identity for mutable global / TLS / named static storage
@@ -675,7 +675,9 @@ fn core_expr_loc(e: &CoreExpr) -> Option<&Loc> {
         | CoreExpr::AtomicXchg { loc, .. }
         | CoreExpr::AtomicCas { loc, .. }
         | CoreExpr::Call { loc, .. }
-        | CoreExpr::CallC { loc, .. } => Some(loc),
+        | CoreExpr::Dispatch { loc, .. }
+        | CoreExpr::CallC { loc, .. }
+        | CoreExpr::CallIndirect { loc, .. } => Some(loc),
     }
 }
 
@@ -686,12 +688,44 @@ fn core_expr_loc(e: &CoreExpr) -> Option<&Loc> {
 struct ProgramNameTables<'a> {
     fn_idx_by_name: HashMap<&'a str, usize>,
     imp_idx_by_name: HashMap<&'a str, usize>,
+    dt_by_name: HashMap<&'a str, &'a CoreDispatchTable>,
     fn_llvm_names: HashMap<&'a str, String>,
     fastcc_fns: HashSet<&'a str>,
+    c_abi_fns: HashSet<&'a str>,
+    allow_preserve_none: bool,
 }
 
 impl<'a> ProgramNameTables<'a> {
-    fn build(prog: &'a CoreProg) -> Self {
+    fn cc_prefix_for_cc(&self, cc: CallConv, tgt: &BuildTarget) -> &'static str {
+        let is_wasm = tgt.wasm || tgt.triple.starts_with("wasm");
+        match cc {
+            CallConv::PreserveNone
+                if self.allow_preserve_none && !is_wasm && (tgt.is_arm64() || tgt.is_x86()) =>
+            {
+                "preserve_nonecc "
+            }
+            _ => "fastcc ",
+        }
+    }
+
+    fn fn_cc_prefix(&self, f: &CoreFn, tgt: &BuildTarget) -> &'static str {
+        if !self.fastcc_fns.contains(f.name.as_str()) {
+            ""
+        } else {
+            self.cc_prefix_for_cc(f.attrs.cc, tgt)
+        }
+    }
+
+    fn build(prog: &'a CoreProg, opts: &LlvmEmitOptions) -> Self {
+        // Under ASan (`--sanitize=address|address-undefined|fuzzer`), LLVM's fake-stack
+        // instrumentation emits 32B stack realignment + conditional dynamic allocas, causing
+        // AArch64 to assign callee-saved `x19` as the frame base pointer; Apple LLVM's AArch64
+        // `preserve_nonecc` lowering does not preserve `x19` across non-tail calls. Fall back
+        // to `fastcc` (still preserving `musttail` O(1)-stack dispatch) when ASan is active.
+        let allow_preserve_none = !matches!(
+            opts.sanitize.as_deref(),
+            Some("address" | "address-undefined" | "fuzzer")
+        );
         let mut fn_idx_by_name: HashMap<&'a str, usize> = HashMap::with_capacity(prog.fns.len());
         for (i, f) in prog.fns.iter().enumerate() {
             fn_idx_by_name.insert(f.name.as_str(), i);
@@ -701,6 +735,12 @@ impl<'a> ProgramNameTables<'a> {
             HashMap::with_capacity(prog.imports.len());
         for (i, im) in prog.imports.iter().enumerate() {
             imp_idx_by_name.entry(im.name.as_str()).or_insert(i);
+        }
+
+        let mut dt_by_name: HashMap<&'a str, &'a CoreDispatchTable> =
+            HashMap::with_capacity(prog.dispatch_tables.len());
+        for dt in &prog.dispatch_tables {
+            dt_by_name.insert(dt.name.as_str(), dt);
         }
 
         // Functions whose address is taken via `CoreAtom::FnPtr` MUST retain the C calling
@@ -717,9 +757,12 @@ impl<'a> ProgramNameTables<'a> {
         }
 
         let mut fastcc_fns: HashSet<&'a str> = HashSet::with_capacity(prog.fns.len());
+        let mut c_abi_fns: HashSet<&'a str> = HashSet::new();
         for f in &prog.fns {
             if !f.export && !addr_taken.contains(f.name.as_str()) {
                 fastcc_fns.insert(f.name.as_str());
+            } else {
+                c_abi_fns.insert(f.name.as_str());
             }
         }
 
@@ -776,8 +819,11 @@ impl<'a> ProgramNameTables<'a> {
         Self {
             fn_idx_by_name,
             imp_idx_by_name,
+            dt_by_name,
             fn_llvm_names,
             fastcc_fns,
+            c_abi_fns,
+            allow_preserve_none,
         }
     }
 }
@@ -958,6 +1004,15 @@ fn collect_expr_refs(e: &CoreExpr, tables: &ProgramNameTables<'_>) -> (HashSet<u
                 fn_refs.insert(idx);
             }
         }
+        CoreExpr::Dispatch { table, .. } => {
+            if let Some(dt) = tables.dt_by_name.get(table.as_str()) {
+                for entry in &dt.entries {
+                    if let Some(&idx) = tables.fn_idx_by_name.get(entry.as_str()) {
+                        fn_refs.insert(idx);
+                    }
+                }
+            }
+        }
         CoreExpr::CallC { fn_name, .. } => {
             if let Some(&idx) = tables.imp_idx_by_name.get(fn_name.as_str()) {
                 imp_refs.insert(idx);
@@ -1024,6 +1079,7 @@ struct StorageKey {
 struct UnitResources {
     tables: HashMap<TableKey, String>,
     storage: HashMap<StorageKey, String>,
+    dispatch_tables: HashMap<String, String>,
     global_defs: Vec<String>,
 
     // ONE sequential metadata counter shared across BOTH `!range` AND DWARF metadata!
@@ -1049,6 +1105,7 @@ impl UnitResources {
         let mut res = Self {
             tables: HashMap::new(),
             storage: HashMap::new(),
+            dispatch_tables: HashMap::new(),
             global_defs: Vec::new(),
             md_counter: 0,
             md_defs: Vec::new(),
@@ -1122,7 +1179,7 @@ impl UnitResources {
                     if let Some(loc) = core_expr_loc(e) {
                         if loc.line > 0 {
                             res.get_di_loc(sid, loc.line, loc.col);
-                        } else if matches!(e, CoreExpr::Call { .. }) {
+                        } else if matches!(e, CoreExpr::Call { .. } | CoreExpr::Dispatch { .. }) {
                             // LLVM requires inlinable calls inside debug-annotated functions
                             // to carry a `!dbg` location; `line: 0` is DWARF artificial loc.
                             res.get_di_loc(sid, 0, 0);
@@ -1130,6 +1187,44 @@ impl UnitResources {
                     }
                 }
                 match e {
+                    CoreExpr::Dispatch { table, .. } => {
+                        if !res.dispatch_tables.contains_key(table) {
+                            if let Some(dt) = tables.dt_by_name.get(table.as_str()) {
+                                let gname = format!(
+                                    "@__br_dt_{}_{}",
+                                    res.dispatch_tables.len(),
+                                    sanitize_ident(&dt.name)
+                                );
+                                let mut elems = Vec::with_capacity(dt.entries.len());
+                                for entry in &dt.entries {
+                                    if let Some(ln) = tables.fn_llvm_names.get(entry.as_str()) {
+                                        elems.push(format!("ptr {}", llvm_global_ref(ln)));
+                                    } else {
+                                        scan_err = Some(format!(
+                                            "llvm-emit: unknown dispatch table `{}` entry `{}`",
+                                            dt.name, entry
+                                        ));
+                                        break;
+                                    }
+                                }
+                                if scan_err.is_none() {
+                                    res.global_defs.push(format!(
+                                        "{} = private unnamed_addr constant [{} x ptr] [{}], align {}",
+                                        gname,
+                                        elems.len(),
+                                        elems.join(", "),
+                                        tgt.pointer_size
+                                    ));
+                                    res.dispatch_tables.insert(table.clone(), gname);
+                                }
+                            } else {
+                                scan_err = Some(format!(
+                                    "llvm-emit: unknown dispatch table `{}`",
+                                    table
+                                ));
+                            }
+                        }
+                    }
                     CoreExpr::TableRef { ty, data, .. } => {
                         if let Err(err) = res.intern_table(*ty, data, tgt.pointer_size) {
                             scan_err = Some(err);
@@ -1886,12 +1981,14 @@ impl<'a> FnEmitter<'a> {
                 let merge_lbl = self.fresh_label("sw.merge");
 
                 let mut arm_str = String::new();
-                for (i, ((cval, _), lbl)) in cases.iter().zip(case_lbls.iter()).enumerate() {
-                    if i > 0 {
-                        arm_str.push(' ');
+                for ((cvals, _), lbl) in cases.iter().zip(case_lbls.iter()) {
+                    for cval in cvals {
+                        if !arm_str.is_empty() {
+                            arm_str.push(' ');
+                        }
+                        let fv = format_llvm_int(*ty, *cval)?;
+                        let _ = write!(arm_str, "{} {}, label %{}", lt, fv, lbl);
                     }
-                    let fv = format_llvm_int(*ty, *cval)?;
-                    let _ = write!(arm_str, "{} {}, label %{}", lt, fv, lbl);
                 }
                 self.emit_term(
                     format!("switch {} {}, label %{} [ {} ]", lt, vstr, def_lbl, arm_str),
@@ -2909,6 +3006,7 @@ impl<'a> FnEmitter<'a> {
                 fn_name,
                 args,
                 ret_types,
+                musttail,
                 loc,
             } => {
                 let &target_idx = self
@@ -2951,7 +3049,8 @@ impl<'a> FnEmitter<'a> {
                     avals.push(av);
                 }
 
-                let use_c_ext = target_fn.export && target_uses_c_small_int_ext(self.tgt);
+                let use_c_ext = self.tables.c_abi_fns.contains(target_fn.name.as_str())
+                    && target_uses_c_small_int_ext(self.tgt);
                 let mut arg_str = String::new();
                 for (i, ((_, pt), av)) in target_fn.params.iter().zip(avals.iter()).enumerate() {
                     if i > 0 {
@@ -2966,12 +3065,49 @@ impl<'a> FnEmitter<'a> {
                 }
 
                 let gref = llvm_global_ref(&self.tables.fn_llvm_names[fn_name.as_str()]);
-                let cc_prefix = if self.tables.fastcc_fns.contains(fn_name.as_str()) {
-                    "fastcc "
-                } else {
-                    ""
-                };
+                let cc_prefix = self.tables.fn_cc_prefix(target_fn, self.tgt);
                 let norm_ret = normalize_res_tys(ret_types);
+                if *musttail {
+                    self.emit_exit_lifetimes(0, loc);
+                    let tail_kw = if self.is_wasm { "tail call" } else { "musttail call" };
+                    match norm_ret.len() {
+                        0 => {
+                            self.emit_call_inst(
+                                format!(
+                                    "{} {}void {}({}){}",
+                                    tail_kw, cc_prefix, gref, arg_str, call_attrs
+                                ),
+                                loc,
+                            );
+                            self.emit_term("ret void".to_string(), Some(loc));
+                        }
+                        1 => {
+                            let r = self.fresh_reg("tcall");
+                            let rt_str = norm_ret[0].llvm_name();
+                            self.emit_call_inst(
+                                format!(
+                                    "{} = {} {}{} {}({}){}",
+                                    r, tail_kw, cc_prefix, rt_str, gref, arg_str, call_attrs
+                                ),
+                                loc,
+                            );
+                            self.emit_term(format!("ret {} {}", rt_str, r), Some(loc));
+                        }
+                        _ => {
+                            let r = self.fresh_reg("tcall");
+                            let rt_str = llvm_ret_ty(&norm_ret);
+                            self.emit_call_inst(
+                                format!(
+                                    "{} = {} {}{} {}({}){}",
+                                    r, tail_kw, cc_prefix, rt_str, gref, arg_str, call_attrs
+                                ),
+                                loc,
+                            );
+                            self.emit_term(format!("ret {} {}", rt_str, r), Some(loc));
+                        }
+                    }
+                    return Ok(Vec::new());
+                }
                 match norm_ret.len() {
                     0 => {
                         self.emit_call_inst(
@@ -3005,6 +3141,154 @@ impl<'a> FnEmitter<'a> {
                                 "{} = call {}{} {}({}){}",
                                 raw, cc_prefix, rt_str, gref, arg_str, call_attrs
                             ),
+                            loc,
+                        );
+                        let mut exts = Vec::with_capacity(n);
+                        for idx in 0..n {
+                            let ex = self.fresh_reg("ext");
+                            self.emit(
+                                format!("{} = extractvalue {} {}, {}", ex, rt_str, raw, idx),
+                                Some(loc),
+                            );
+                            exts.push(ex);
+                        }
+                        Ok(exts)
+                    }
+                }
+            }
+
+            CoreExpr::Dispatch {
+                table,
+                idx,
+                args,
+                ret_types,
+                musttail,
+                loc,
+            } => {
+                let dt = *self.tables.dt_by_name.get(table.as_str()).ok_or_else(|| {
+                    format!(
+                        "llvm-emit: dispatch to unknown table `{}` in `{}`",
+                        table, self.cur_fn.name
+                    )
+                })?;
+                let gname = self
+                    .unit
+                    .dispatch_tables
+                    .get(table.as_str())
+                    .ok_or_else(|| {
+                        format!(
+                            "llvm-emit: missing global for dispatch table `{}` in `{}`",
+                            table, self.cur_fn.name
+                        )
+                    })?
+                    .clone();
+                let Some(idx_v) = self.emit_scalar(idx)? else {
+                    return Ok(Vec::new());
+                };
+                let mut avals = Vec::with_capacity(args.len());
+                for a in args {
+                    let Some(av) = self.emit_scalar(a)? else {
+                        return Ok(Vec::new());
+                    };
+                    avals.push(av);
+                }
+                let gep_idx = if self.is_wasm {
+                    let t = self.fresh_reg("dtidx");
+                    self.emit(format!("{} = trunc i64 {} to i32", t, idx_v), Some(loc));
+                    format!("i32 {}", t)
+                } else {
+                    format!("i64 {}", idx_v)
+                };
+                let gep = self.fresh_reg("dtp");
+                let inbounds = if self.opts.ub_attrs { "inbounds " } else { "" };
+                self.emit(
+                    format!(
+                        "{} = getelementptr {}[{} x ptr], ptr {}, i64 0, {}",
+                        gep,
+                        inbounds,
+                        dt.entries.len(),
+                        gname,
+                        gep_idx
+                    ),
+                    Some(loc),
+                );
+                let fp = self.fresh_reg("dtfn");
+                self.emit(
+                    format!(
+                        "{} = load ptr, ptr {}, align {}",
+                        fp, gep, self.tgt.pointer_size
+                    ),
+                    Some(loc),
+                );
+                let mut arg_str = String::new();
+                for (i, (pt, av)) in dt.param_types.iter().zip(avals.iter()).enumerate() {
+                    if i > 0 {
+                        arg_str.push_str(", ");
+                    }
+                    let _ = write!(arg_str, "{} {}", pt.llvm_name(), av);
+                }
+                let cc_prefix = self.tables.cc_prefix_for_cc(dt.cc, self.tgt);
+                let norm_ret = normalize_res_tys(ret_types);
+                if *musttail {
+                    self.emit_exit_lifetimes(0, loc);
+                    let tail_kw = if self.is_wasm { "tail call" } else { "musttail call" };
+                    match norm_ret.len() {
+                        0 => {
+                            self.emit_call_inst(
+                                format!("{} {}void {}({})", tail_kw, cc_prefix, fp, arg_str),
+                                loc,
+                            );
+                            self.emit_term("ret void".to_string(), Some(loc));
+                        }
+                        1 => {
+                            let r = self.fresh_reg("tdisp");
+                            let rt_str = norm_ret[0].llvm_name();
+                            self.emit_call_inst(
+                                format!(
+                                    "{} = {} {}{} {}({})",
+                                    r, tail_kw, cc_prefix, rt_str, fp, arg_str
+                                ),
+                                loc,
+                            );
+                            self.emit_term(format!("ret {} {}", rt_str, r), Some(loc));
+                        }
+                        _ => {
+                            let r = self.fresh_reg("tdisp");
+                            let rt_str = llvm_ret_ty(&norm_ret);
+                            self.emit_call_inst(
+                                format!(
+                                    "{} = {} {}{} {}({})",
+                                    r, tail_kw, cc_prefix, rt_str, fp, arg_str
+                                ),
+                                loc,
+                            );
+                            self.emit_term(format!("ret {} {}", rt_str, r), Some(loc));
+                        }
+                    }
+                    return Ok(Vec::new());
+                }
+                match norm_ret.len() {
+                    0 => {
+                        self.emit_call_inst(
+                            format!("call {}void {}({})", cc_prefix, fp, arg_str),
+                            loc,
+                        );
+                        Ok(Vec::new())
+                    }
+                    1 => {
+                        let r = self.fresh_reg("disp");
+                        let rt_str = norm_ret[0].llvm_name();
+                        self.emit_call_inst(
+                            format!("{} = call {}{} {}({})", r, cc_prefix, rt_str, fp, arg_str),
+                            loc,
+                        );
+                        Ok(vec![r])
+                    }
+                    n => {
+                        let raw = self.fresh_reg("disp");
+                        let rt_str = llvm_ret_ty(&norm_ret);
+                        self.emit_call_inst(
+                            format!("{} = call {}{} {}({})", raw, cc_prefix, rt_str, fp, arg_str),
                             loc,
                         );
                         let mut exts = Vec::with_capacity(n);
@@ -3088,6 +3372,63 @@ impl<'a> FnEmitter<'a> {
                             ret_ext,
                             ret_type.llvm_name(),
                             gref,
+                            arg_str
+                        ),
+                        Some(loc),
+                    );
+                    Ok(vec![r])
+                }
+            }
+
+            CoreExpr::CallIndirect {
+                callee,
+                args,
+                arg_types,
+                param_ext,
+                ret_type,
+                ret_ext,
+                loc,
+            } => {
+                let Some(fp_val) = self.emit_scalar(callee)? else {
+                    return Ok(Vec::new());
+                };
+                let mut avals = Vec::with_capacity(args.len());
+                for a in args {
+                    let Some(av) = self.emit_scalar(a)? else {
+                        return Ok(Vec::new());
+                    };
+                    avals.push(av);
+                }
+                let use_c_ext = target_uses_c_small_int_ext(self.tgt);
+                let mut arg_str = String::new();
+                for (i, (pt, av)) in arg_types.iter().zip(avals.iter()).enumerate() {
+                    if i > 0 {
+                        arg_str.push_str(", ");
+                    }
+                    let ext_s = if use_c_ext {
+                        c_ext_param_suffix(param_ext.get(i).copied().flatten())
+                    } else {
+                        ""
+                    };
+                    let _ = write!(arg_str, "{}{} {}", pt.llvm_name(), ext_s, av);
+                }
+                if *ret_type == CoreType::Void {
+                    self.emit(format!("call void {}({})", fp_val, arg_str), Some(loc));
+                    Ok(Vec::new())
+                } else {
+                    let r = self.fresh_reg("icall");
+                    let ret_ext_s = if use_c_ext {
+                        c_ext_ret_prefix(*ret_ext)
+                    } else {
+                        ""
+                    };
+                    self.emit(
+                        format!(
+                            "{} = call {}{} {}({})",
+                            r,
+                            ret_ext_s,
+                            ret_type.llvm_name(),
+                            fp_val,
                             arg_str
                         ),
                         Some(loc),
@@ -3726,9 +4067,10 @@ fn format_param_attrs(
     pty: CoreType,
     ub_attrs: bool,
     use_c_ext: bool,
+    is_c_abi: bool,
 ) -> String {
     let mut attrs: Vec<String> = Vec::new();
-    if f.export && use_c_ext {
+    if is_c_abi && use_c_ext {
         match f.attrs.c_param_ext.get(&idx).copied() {
             Some(CExtAttr::ZeroExt) => attrs.push("zeroext".to_string()),
             Some(CExtAttr::SignExt) => attrs.push("signext".to_string()),
@@ -3757,7 +4099,7 @@ fn format_param_attrs(
                 attrs.push(format!("dereferenceable({})", sz));
             }
         }
-        if !f.export {
+        if !is_c_abi {
             attrs.push("noundef".to_string());
         }
     }
@@ -3789,11 +4131,12 @@ fn emit_single_fn(
     let agg_ret_ty = llvm_ret_ty(&ret_tys);
 
     let use_c_ext = target_uses_c_small_int_ext(tgt);
+    let is_c_abi = tables.c_abi_fns.contains(f.name.as_str());
     let mut param_sig_strs: Vec<String> = Vec::with_capacity(f.params.len());
     let mut init_env: HashMap<String, String> = HashMap::with_capacity(f.params.len() * 2 + 8);
     for (idx, (pname, pty)) in f.params.iter().enumerate() {
         let preg = format!("%p.{}.{}", sanitize_ident(pname), idx);
-        let pattrs = format_param_attrs(f, idx, pname, *pty, opts.ub_attrs, use_c_ext);
+        let pattrs = format_param_attrs(f, idx, pname, *pty, opts.ub_attrs, use_c_ext, is_c_abi);
         param_sig_strs.push(format!("{}{} {}", pty.llvm_name(), pattrs, preg));
         init_env.insert(pname.clone(), preg);
     }
@@ -3903,14 +4246,10 @@ fn emit_single_fn(
     } else {
         raw_linkage
     };
-    let cc_prefix = if tables.fastcc_fns.contains(f.name.as_str()) {
-        "fastcc "
-    } else {
-        ""
-    };
+    let cc_prefix = tables.fn_cc_prefix(f, tgt);
     // Multi-value returns (aborting functions) carry `poison` in the unused value
     // slot on the abort path, so `noundef` applies only to single-value returns.
-    let ret_attr_prefix = if f.export {
+    let ret_attr_prefix = if is_c_abi {
         if use_c_ext && ret_tys.len() == 1 {
             c_ext_ret_prefix(f.attrs.c_ret_ext)
         } else {
@@ -4156,17 +4495,19 @@ fn format_import_decl(
 fn format_extern_fn_decl(
     ef: &CoreFn,
     tables: &ProgramNameTables<'_>,
+    tgt: &BuildTarget,
     is_wasm: bool,
     ub_attrs: bool,
     use_c_ext: bool,
 ) -> String {
+    let is_c_abi = tables.c_abi_fns.contains(ef.name.as_str());
     let mut ptys: Vec<String> = Vec::with_capacity(ef.params.len());
     for (idx, (pn, pt)) in ef.params.iter().enumerate() {
-        let pattrs = format_param_attrs(ef, idx, pn, *pt, ub_attrs, use_c_ext);
+        let pattrs = format_param_attrs(ef, idx, pn, *pt, ub_attrs, use_c_ext, is_c_abi);
         ptys.push(format!("{}{}", pt.llvm_name(), pattrs));
     }
     let norm_ret = normalize_res_tys(&ef.ret_types);
-    let ret_prefix = if ef.export {
+    let ret_prefix = if is_c_abi {
         if use_c_ext && norm_ret.len() == 1 {
             c_ext_ret_prefix(ef.attrs.c_ret_ext)
         } else {
@@ -4182,11 +4523,7 @@ fn format_extern_fn_decl(
     } else {
         ""
     };
-    let ef_cc = if tables.fastcc_fns.contains(ef.name.as_str()) {
-        "fastcc "
-    } else {
-        ""
-    };
+    let ef_cc = tables.fn_cc_prefix(ef, tgt);
     let ef_fn_attrs = if ub_attrs {
         match ef.attrs.memory {
             Some(mem) => format!("nounwind {}", memory_attr_to_llvm(mem)),
@@ -4384,8 +4721,14 @@ fn emit_llvm_unit(
 
     // Cross-CGU internal Bedrock function declarations.
     for &ef_idx in extern_fn_decls {
-        let decl =
-            format_extern_fn_decl(&prog.fns[ef_idx], tables, is_wasm, opts.ub_attrs, use_c_ext);
+        let decl = format_extern_fn_decl(
+            &prog.fns[ef_idx],
+            tables,
+            tgt,
+            is_wasm,
+            opts.ub_attrs,
+            use_c_ext,
+        );
         ir.push_str(&decl);
         ir.push('\n');
     }
@@ -4508,6 +4851,7 @@ mod tests {
     fn test_fastcc_and_fnptr_disables_fastcc() {
         let loc = test_loc("a.rkt", 10, 1);
         let prog = CoreProg {
+            dispatch_tables: vec![],
             imports: vec![],
             fns: vec![
                 CoreFn {
@@ -4543,6 +4887,7 @@ mod tests {
                             fn_name: "helper-fast".into(),
                             args: vec![CoreExpr::Atom(CoreAtom::Var("x".into(), CoreType::I64))],
                             ret_types: vec![CoreType::I64],
+                            musttail: false,
                             loc: loc.clone(),
                         }),
                         body: Box::new(CoreExpr::Atom(CoreAtom::FnPtr("cb-fn".into()))),
@@ -4568,6 +4913,7 @@ mod tests {
     fn test_multi_value_return_scalar_phis_and_debug_range_no_collision() {
         let loc = test_loc("src/mod.rkt", 42, 3);
         let prog = CoreProg {
+            dispatch_tables: vec![],
             imports: vec![],
             fns: vec![CoreFn {
                 name: "maybe_load".into(),
@@ -4660,6 +5006,7 @@ mod tests {
         attrs.memory = Some(MemoryAttr::ArgMemRead);
 
         let prog = CoreProg {
+            dispatch_tables: vec![],
             imports: vec![CoreImport {
                 name: "bedrock_alloc".into(),
                 params: vec![("sz".into(), CoreType::I64), ("al".into(), CoreType::I64)],
@@ -4746,7 +5093,7 @@ mod tests {
                                             CoreType::I64,
                                         ))),
                                         cases: vec![(
-                                            0,
+                                            vec![0],
                                             CoreExpr::Let {
                                                 name: "m".into(),
                                                 ty: CoreType::Ptr,
@@ -4837,6 +5184,7 @@ mod tests {
         crc_attrs.target_features.push("arm-crc32".into());
 
         let prog = CoreProg {
+            dispatch_tables: vec![],
             imports: vec![],
             fns: vec![
                 CoreFn {
@@ -4869,6 +5217,7 @@ mod tests {
                                 CoreExpr::Atom(CoreAtom::Var("w".into(), CoreType::I64)),
                             ],
                             ret_types: vec![CoreType::I64],
+                            musttail: false,
                             loc: loc.clone(),
                         }),
                         rhs: Box::new(CoreExpr::BinOp {
@@ -4912,6 +5261,7 @@ mod tests {
         inline_attrs.inline = Some(InlineAttr::Always);
 
         let prog = CoreProg {
+            dispatch_tables: vec![],
             imports: vec![],
             fns: vec![
                 CoreFn {
@@ -4966,6 +5316,7 @@ mod tests {
                                 loc: loc_b.clone(),
                             }],
                             ret_types: vec![CoreType::I64],
+                            musttail: false,
                             loc: loc_b.clone(),
                         }),
                         loc: loc_b.clone(),
@@ -5024,6 +5375,7 @@ mod tests {
     fn test_nested_labeled_loops_scoped_slots_hoisted_allocas_and_clang_verify() {
         let loc = test_loc("loop_test.rkt", 20, 1);
         let prog = CoreProg {
+            dispatch_tables: vec![],
             imports: vec![],
             fns: vec![CoreFn {
                 name: "nested_loop".into(),
@@ -5212,6 +5564,7 @@ mod tests {
     fn test_simd_atomics_storage_tables_clmul_and_clang_verify() {
         let loc = test_loc("all_ops.rkt", 5, 1);
         let prog = CoreProg {
+            dispatch_tables: vec![],
             imports: vec![CoreImport {
                 name: "bedrock_alloc".into(),
                 params: vec![("sz".into(), CoreType::I64), ("al".into(), CoreType::I64)],
@@ -5600,6 +5953,7 @@ mod tests {
             });
         }
         let prog = CoreProg {
+            dispatch_tables: vec![],
             imports: vec![],
             fns,
         };
@@ -5677,6 +6031,7 @@ mod tests {
         }
 
         let prog = CoreProg {
+            dispatch_tables: vec![],
             imports: vec![],
             fns: vec![
                 CoreFn {
@@ -5769,6 +6124,7 @@ mod tests {
                                     CoreExpr::Atom(CoreAtom::Var("v".into(), CoreType::I64)),
                                 ],
                                 ret_types: vec![CoreType::I1, CoreType::I64],
+                                musttail: false,
                                 // Intentionally test synthetic Loc::unknown() on a Call under -g!
                                 loc: Loc::unknown(),
                             }),
@@ -5828,6 +6184,7 @@ mod tests {
         // called exclusively from exported entry_a in mod_a must co-locate into
         // mod_a's CGU with internal linkage, even when max_fns_per_cgu == 1.
         let prog = CoreProg {
+            dispatch_tables: vec![],
             imports: vec![],
             fns: vec![
                 CoreFn {
@@ -5854,6 +6211,7 @@ mod tests {
                         fn_name: "view_lambda__h111111111111".into(),
                         args: vec![CoreExpr::Atom(CoreAtom::Var("x".into(), CoreType::I64))],
                         ret_types: vec![CoreType::I64],
+                        musttail: false,
                         loc: loc_c.clone(),
                     },
                     loc: loc_c,
@@ -5868,6 +6226,7 @@ mod tests {
                         fn_name: "with_slice__h222222222222".into(),
                         args: vec![CoreExpr::Atom(CoreAtom::Var("x".into(), CoreType::I64))],
                         ret_types: vec![CoreType::I64],
+                        musttail: false,
                         loc: loc_a.clone(),
                     },
                     loc: loc_a.clone(),
@@ -5882,6 +6241,7 @@ mod tests {
                         fn_name: "local_helper".into(),
                         args: vec![CoreExpr::Atom(CoreAtom::Var("x".into(), CoreType::I64))],
                         ret_types: vec![CoreType::I64],
+                        musttail: false,
                         loc: loc_a.clone(),
                     },
                     loc: loc_a.clone(),
@@ -5925,6 +6285,7 @@ mod tests {
         let mut imp_param_ext = BTreeMap::new();
         imp_param_ext.insert(0, CExtAttr::ZeroExt);
         let prog = CoreProg {
+            dispatch_tables: vec![],
             imports: vec![CoreImport {
                 name: "c_helper".into(),
                 params: vec![("b".into(), CoreType::I1)],

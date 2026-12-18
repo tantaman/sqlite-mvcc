@@ -214,7 +214,7 @@
                            SQLITE_TEXT 0 0.0 bb lb coll)))
       (begin
         (use-view [(bb lb) (sql-cell-bytes b)])
-        (let ([c (bv-apply-numeric (BvCell (field b tag) 0 0 0 (field b i) (field b f) 0 lb)
+        (let ([c (bv-apply-numeric (BvCell (field b tag) 0 0 0 (bv-num-of (field b tag) (field b i) (field b f)) 0 lb)
                                    norm-b bb lb)])
           (cond
             [(= (field c tag) SQLITE_INTEGER)
@@ -245,7 +245,7 @@
                            (field b tag) (field b i) (field b f) bb lb coll)))
       (begin
         (use-view [(ba la) (sql-cell-bytes a)])
-        (let ([c (bv-apply-numeric (BvCell (field a tag) 0 0 0 (field a i) (field a f) 0 la)
+        (let ([c (bv-apply-numeric (BvCell (field a tag) 0 0 0 (bv-num-of (field a tag) (field a i) (field a f)) 0 la)
                                    norm-a ba la)])
           (cond
             [(= (field c tag) SQLITE_INTEGER)

@@ -1,14 +1,11 @@
 ;; Registry, cache and per-thread execution state.
 
-(global [g_shared_cache_enabled : i32] 0)
-
-(global [g_uri_enabled : i32] 0)
-
 (global [g_obj_hooks_init : i32] 0)
 
 (thread-local [g_active_coll_db : (Ptr sqlite3)] null)
 
 (global [g_empty_byte : u8] 0)
+(global [g_empty_enums_storage : (Array u64 3)] (init 0))
 
 (global [g_registry_head : (Ptr SharedDb)] null)
 
@@ -19,11 +16,3 @@
 (thread-local [tl_snap_stripe_init : bool] #f)
 
 (thread-local [tl_scope_id_gen : u64] 1)
-
-(thread-local [g_bv_plan_arena : (Ptr BvArena)] null)
-
-(static [g_compile_options : (Array (Ptr u8) 7)]
-  (init "ENABLE_COLUMN_METADATA" "ENABLE_JSON1" "ENABLE_MATH_FUNCTIONS" "MAX_ATTACHED=10"
-    "OMIT_LOAD_EXTENSION"
-    "THREADSAFE=2"
-    null))

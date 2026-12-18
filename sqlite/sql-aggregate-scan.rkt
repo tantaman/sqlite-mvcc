@@ -12,7 +12,7 @@
          (only-in "sql-aggregate-plan.rkt" SqlAggFilter sql-agg-match)
          (only-in "sql-rows.rkt" SqlCollate)
          (only-in "funcs.rkt" AGG_COUNT_STAR) (only-in "sql-range.rkt" PkRange))
-(provide SqlColumn sql-engine-column! sql-tx-column! sql-engine-kcolumn! sql-tx-kcolumn! sql-engine-point! sql-tx-point!
+(provide SqlColumn sql-engine-column! sql-engine-column-nonobj! sql-tx-column! sql-engine-kcolumn! sql-engine-kcolumn-nonobj! sql-tx-kcolumn! sql-engine-point! sql-tx-point!
          sql-engine-records! sql-tx-records! sql-engine-range! sql-tx-range!
          sql-engine-keys! sql-tx-keys!
          SqlCountPlan sql-count-plan! sql-count-index! sql-engine-count sql-tx-count
@@ -77,6 +77,20 @@
           (field r code) 0)
       [(TableNotFound) -1])))
 
+(define-fn (sql-engine-column-nonobj! [eng : (Ref DbEngine)] [spec : SqlColumn]
+                                      [rowid : i64] [out : (Mut SqlAggResult)]) -> i32
+  (mut-set! out (null-result))
+  (when (= (field spec column) (field spec pk))
+    (set-field! out tag 1)
+    (set-field! out i rowid)
+    (return 1))
+  (let ([r (ColumnRead -11)])
+    (handle
+      (if (handle (db-engine-get-span-nonobj eng (field spec table-id) rowid)
+            [(EmitValSpan buf off len) (set-field! r code (column-span! spec rowid out buf off len))])
+          (field r code) 0)
+      [(TableNotFound) -1])))
+
 (define-fn (sql-tx-column! [tx : (Mut TxState)] [spec : SqlColumn]
                            [rowid : i64] [out : (Mut SqlAggResult)]) -> i32
   (mut-set! out (null-result))
@@ -98,6 +112,17 @@
   (let ([r (ColumnRead -11)] [key (bytes-from-slice pk n)])
     (handle
       (if (handle (db-engine-idx-get-span-fast eng cid key)
+            [(KEmitValSpan buf off len) (set-field! r code (column-span! spec 0 out buf off len))])
+          (field r code) 0)
+      [(TableNotFound) -1])))
+
+(define-fn (sql-engine-kcolumn-nonobj! [eng : (Ref DbEngine)] [spec : SqlColumn] [cid : u32]
+                                       [pk : (Ref (Slice u8 n))] [n : u64]
+                                       [out : (Mut SqlAggResult)]) -> i32
+  (mut-set! out (null-result))
+  (let ([r (ColumnRead -11)] [key (bytes-from-slice pk n)])
+    (handle
+      (if (handle (db-engine-idx-get-span-nonobj eng cid key)
             [(KEmitValSpan buf off len) (set-field! r code (column-span! spec 0 out buf off len))])
           (field r code) 0)
       [(TableNotFound) -1])))

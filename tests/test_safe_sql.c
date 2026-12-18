@@ -3493,32 +3493,29 @@ static void checked_stmt_meta_scan_and_exists_plans(void) {
     mvcc_scan_collector_drop(&sc);
     CHECK(sc.rows.len == 0 && sc.data.data.len == 0);
 
-    /* 3. Heap-stable EXISTS fast plans inside SqlExecCache */
+    /* 3. Heap-stable EXISTS fast plans inside SqlExecCache (pointer-free Shared plans) */
     SqlExecCache *ec = mvcc_exec_cache_new();
     CHECK(ec != NULL);
-    uint8_t dummy_exprs[40] = {0};
-    uint8_t dummy_sig = 0;
-    CHECK(mvcc_cache_exists_plan_find(ec, &dummy_exprs[0], &dummy_sig) == NULL);
-    SqlExistsPlan *p0 = mvcc_cache_exists_plan_push(ec, &dummy_exprs[0], &dummy_sig);
-    CHECK(p0 != NULL && p0->expr == &dummy_exprs[0] && p0->outer_cols_sig == &dummy_sig && p0->tried_fast);
-    p0->scope_id = 777;
+    CHECK(mvcc_cache_exists_plan_find(ec, 1000, 42) == NULL);
+    const SqlExistsPlan *p0 = mvcc_cache_exists_plan_push_cte(ec, 1000, 42, 777, NULL, 0, NULL, 0);
+    CHECK(p0 != NULL && p0->expr_key == 1000 && p0->outer_cols_sig == 42 && p0->tried_fast);
+    CHECK(p0->scope_id == 777);
     /* Force many Vec growths and verify p0 remains heap-stable (no nested-EXISTS UAF!) */
     for (uint64_t k = 1; k <= 32; ++k) {
-        SqlExistsPlan *pk = mvcc_cache_exists_plan_push(ec, &dummy_exprs[k], &dummy_sig);
-        CHECK(pk != NULL && pk->expr == &dummy_exprs[k]);
+        const SqlExistsPlan *pk = mvcc_cache_exists_plan_push_cte(ec, 1000 + k, 42, k, NULL, 0, NULL, 0);
+        CHECK(pk != NULL && pk->expr_key == 1000 + k);
     }
-    CHECK(mvcc_cache_exists_plan_find(ec, &dummy_exprs[0], &dummy_sig) == p0);
+    CHECK(mvcc_cache_exists_plan_find(ec, 1000, 42) == p0);
     CHECK(p0->scope_id == 777);
-    /* Newest-first shadowing for recursive CTE scopes */
-    SqlExistsPlan *p0_newer = mvcc_cache_exists_plan_push(ec, &dummy_exprs[0], &dummy_sig);
-    CHECK(p0_newer != p0 && mvcc_cache_exists_plan_find(ec, &dummy_exprs[0], &dummy_sig) == p0_newer);
-    /* Attach owned CTE columns and verify automatic drop on cache free */
+    /* Newest-first shadowing for recursive CTE scopes + owned CTE columns */
     SqlResultColumns src_cols = {0};
     mvcc_columns_init(&src_cols, 1);
     mvcc_column_set((SqlResultColumn *)src_cols.values.ptr, 1, 0,
                     LITERAL("cte"), true, LITERAL("x"), true, INTEGER_AFF, BINARY, false, false);
-    CHECK(mvcc_cache_exists_plan_cte_cols(p0_newer, (const SqlResultColumn *)src_cols.values.ptr,
-                                          1, LITERAL("alias_cte")));
+    const SqlExistsPlan *p0_newer = mvcc_cache_exists_plan_push_cte(
+        ec, 1000, 42, 888, (SqlResultColumn *)src_cols.values.ptr, 1,
+        (uint8_t *)"alias_cte", sizeof("alias_cte") - 1);
+    CHECK(p0_newer != NULL && p0_newer != p0 && mvcc_cache_exists_plan_find(ec, 1000, 42) == p0_newer);
     CHECK(p0_newer->cols.values.len == 1);
     const SqlResultColumn *pc = (const SqlResultColumn *)p0_newer->cols.values.ptr;
     CHECK(strcmp((const char *)pc[0].table.ptr, "alias_cte") == 0 &&

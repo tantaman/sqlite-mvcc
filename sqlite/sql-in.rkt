@@ -51,7 +51,7 @@
 
 (define-fn (sql-probes-add! [p : (Mut SqlProbes)] [tag : i32] [i : i64] [f : f64]
                             [data : (Ref (Slice u8 n))] [n : u64] [aff : u8]) -> Unit
-  (let ([pk (field p pk)] [c (BvCell tag 0 0 0 i f 0 n)])
+  (let ([pk (field p pk)] [c (BvCell tag 0 0 0 (bv-num-of tag i f) 0 n)])
     (with-view #:mut ([keys p -> keys])
       (cond
         [pk

@@ -4,14 +4,21 @@
 ;; Only owned cells can be moved or dropped. The ABI may also lend a cell
 ;; by reference, including bytes without a trailing terminator.
 (require bedrock/std/vec)
-(provide SqlResultCell sql-cell-clone sql-null-cell sql-cell-bytes sql-result-buffer sql-result-copy sql-result-zeros)
+(provide ValNum val-num-of SqlResultCell sql-cell-clone sql-null-cell sql-cell-bytes sql-result-buffer sql-result-copy sql-result-zeros)
+
+(define-struct ValNum #:layout union
+  [i : i64]
+  [f : f64])
+
+(define-fn (val-num-of [tag : i32] [i : i64] [f : f64]) -> ValNum #:inline always
+  (if (= tag 2) (ValNum #:f f) (ValNum #:i i)))
 
 (define-struct SqlResultCell #:layout c
   [tag : i32] [borrowed : bool] [subtype : u8] [raw : bool]
-  [i : i64] [f : f64] [data : (BoxedSlice u8)])
+  [num : ValNum #:inline] [data : (BoxedSlice u8)])
 
 (define-fn (sql-null-cell) -> SqlResultCell #:inline always
-  (SqlResultCell 5 #f 0 #f 0 0.0 (vec-into-boxed-slice (vec-new #:types (u8)))))
+  (SqlResultCell 5 #f 0 #f (ValNum #:i 0) (vec-into-boxed-slice (vec-new #:types (u8)))))
 
 (define-view (sql-cell-bytes [v : (Ref SqlResultCell)])
   -> ([s : (Ref (Slice u8 n))] [n : u64])
@@ -24,7 +31,7 @@
   (let ([size (vec-len buf)])
     (vec-push! buf 0)
     (vec-truncate! buf size)
-    (SqlResultCell tag #f subtype #f 0 0.0 (vec-into-boxed-slice buf))))
+    (SqlResultCell tag #f subtype #f (ValNum #:i 0) (vec-into-boxed-slice buf))))
 
 (define-fn (sql-result-copy [tag : i32] [subtype : u8] [s : (Ref (Slice u8 n))] [n : u64])
   -> SqlResultCell
@@ -39,10 +46,10 @@
           (let ([res (sql-result-copy tag (field v subtype) s n)])
             (set-field! res i (field v i))
             res))
-        (SqlResultCell tag #f (field v subtype) #f (field v i) (field v f)
+        (SqlResultCell tag #f (field v subtype) #f (field v num)
                        (vec-into-boxed-slice (vec-new #:types (u8)))))))
 
 (define-fn (sql-result-zeros [n : u64]) -> SqlResultCell
   (let ([v (vec-repeat-u8 (+ n 1) 0)])
     (vec-truncate! v n)
-    (SqlResultCell 4 #f 0 #f 0 0.0 (vec-into-boxed-slice v))))
+    (SqlResultCell 4 #f 0 #f (ValNum #:i 0) (vec-into-boxed-slice v))))

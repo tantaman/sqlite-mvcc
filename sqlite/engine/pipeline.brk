@@ -1,211 +1,18 @@
-;; Pipelined index joins. Only a live execution borrows catalog or AST
-;; pointers. Saved plans refer to sources, predicates and columns by slot.
+;; Pipelined index joins. Execution runs in `sqlite/sql-exec-scans.rkt`;
+;; this adapter only binds live catalog/AST slices and saves cached plans.
 
-(define-fn (pipeline-primary [ctx : (Ptr PipeJoinCtx)] [sk : i32] [key : i64]) -> Unit
-  (var [E : (Ptr ExecEnv)] ctx.E)
-  (var [id : u32] (cast u32 (field (at ctx.plan.steps sk) table-id)))
-  (var [record : (Ptr Bytes)] (addr (at ctx.records sk)))
-  (var [rc : i32] (if E.tx (mvcc_tx_agg_point E.tx id key record)
-                           (mvcc_engine_agg_point E.db.sdb.engine id key record)))
-  (when (< rc 0)
-    (set! ctx.err SQLITE_ERROR)
-    (mvcc_exec_error E SQLITE_ERROR "table lookup error"))
-  (when (= rc 1) (pipe-inlj-on-row (addr (at ctx.cbs sk)) key record.ptr record.len)))
-
-(define-fn (pipeline-index [ctx : (Ptr PipeJoinCtx)] [sk : i32] [index : i32]
-                          [lo : (Ptr IdxKeyBuf)] [hi : (Ptr IdxKeyBuf)]) -> Unit
-  (var [E : (Ptr ExecEnv)] ctx.E)
-  (var [id : u32] (cast u32 (field (at ctx.plan.steps sk) table-id)))
-  (var [ctm : (Ptr TableMeta)] (at ctx.tables sk))
-  (var [cb : (Ptr u8)] (cast (Ptr u8) (addr (at ctx.cbs sk))))
-  (var [rc : i32] 0)
-  (if (and ctm ctm.without-rowid)
-    (block
-      (var [cid : i32] ctm.clustered-idx-id)
-      (when (and (< cid 0) E.tx) (set! cid (mvcc_tx_table_clustered_idx E.tx id)))
-      (when (and (< cid 0) E.db E.db.sdb E.db.sdb.engine)
-        (set! cid (mvcc_engine_table_clustered_idx E.db.sdb.engine id)))
-      (if (< cid 0)
-        (set! rc -1)
-        (block
-          (var [l : Bytes] (init (idx-key-ptr lo) lo.len lo.len))
-          (var [h : Bytes] (init (idx-key-ptr hi) hi.len hi.len))
-          (if (= index cid)
-            (set! rc (if E.tx
-                         (mvcc_tx_idx_scan_kv_vals E.tx (cast u32 cid) (addr l) (addr h) cb)
-                         (mvcc_engine_idx_scan_kv_vals_fast E.db.sdb.engine (cast u32 cid) (addr l) (addr h) cb)))
-            (set! rc (if E.tx
-                         (mvcc_tx_idx_scan_clustered_rows_ref E.tx (cast u32 index) (cast u32 cid) (addr l) (addr h) cb)
-                         (mvcc_engine_idx_scan_clustered_rows_ref E.db.sdb.engine (cast u32 index) (cast u32 cid) (addr l) (addr h) cb)))))))
-    (set! rc
-      (if E.tx
-          (mvcc-tx-idx-scan-rows E.tx (cast u32 index) id (idx-key-ptr lo) lo.len
-                                 (idx-key-ptr hi) hi.len cb)
-          (mvcc-engine-idx-scan-rows-fast E.db.sdb.engine (cast u32 index) id
-                                         (idx-key-ptr lo) lo.len (idx-key-ptr hi) hi.len cb))))
-  (when (!= rc 0)
-    (set! ctx.err SQLITE_ERROR)
-    (mvcc_exec_error E SQLITE_ERROR "index scan error")))
-
-(define-fn (pipeline-equality [ctx : (Ptr PipeJoinCtx)] [sk : i32] [v : (Ptr Val)]) -> Unit
-  (var [st : (Ptr SqlPipelineStep)] (addr (at ctx.plan.steps sk)))
-  (var [ctm : (Ptr TableMeta)] (at ctx.tables sk))
-  (var [lo : IdxKeyBuf])
-  (var [hi : IdxKeyBuf])
-  (idx-key-init (addr lo))
-  (idx-key-init (addr hi))
-  (var [coerced : Val] (val-null))
-  (if (and ctm (>= st.column 0) (< st.column ctm.ncols)
-           (!= (field (at ctm.cols st.column) rich-type) RICH_NONE))
-    (block
-      (var [crc : i32] (coerce-rich-col-val ctx.E.cat (addr (at ctm.cols st.column)) v (addr coerced) null 0))
-      (when (= crc SQLITE_OK)
-        (if (join-index-bounds ctx.E (addr lo) (addr hi) (addr coerced) AFF_BLOB AFF_BLOB st.coll st.desc)
-          (pipeline-index ctx sk st.index-id (addr lo) (addr hi))
-          (set! ctx.err ctx.E.err))))
-    (if (join-index-bounds ctx.E (addr lo) (addr hi) v st.left-aff st.right-aff st.coll st.desc)
-      (pipeline-index ctx sk st.index-id (addr lo) (addr hi))
-      (set! ctx.err ctx.E.err)))
-  (val-free (addr coerced))
-  (idx-key-free (addr lo))
-  (idx-key-free (addr hi)))
-
-(define-fn (pipeline-driver [ctx : (Ptr PipeJoinCtx)] [st : (Ptr SqlPipelineStep)]) -> (Ptr Expr)
-  (var [eq : (Ptr Expr)] (at ctx.preds (at st.terms.keys 0)))
-  (return (if (at st.terms.swapped 0) eq.b eq.a)))
-
-(define-fn (pipe-inlj-probe-step [ctx : (Ptr PipeJoinCtx)] [sk : i32]) -> Unit
-  (when (!= ctx.err SQLITE_OK) (return))
-  (var [st : (Ptr SqlPipelineStep)] (addr (at ctx.plan.steps sk)))
-  (var [tmp : Val] (val-null))
-  (var [v : (Ptr Val)] (addr tmp))
-  (if (>= st.direct 0)
-    (set! v (addr (at ctx.cur-row st.direct)))
-    (block
-      (var [sc : EvalScope]
-        (init ctx.all-cols ctx.plan.width ctx.cur-row 0 #f ctx.outer (at ctx.comb-sid sk)))
-      (set! tmp (eval-expr-raw ctx.E (pipeline-driver ctx st) (addr sc)))
-      (when (!= ctx.E.err SQLITE_OK) (set! ctx.err ctx.E.err))))
-  (when (and (= ctx.err SQLITE_OK) (!= v.type SQLITE_NULL))
-    (if (= st.method JM_PK_INLJ)
-      (block
-        (var [key : i64] 0)
-        (when (val-to-exact-pk-key v st.left-aff (addr key)) (pipeline-primary ctx sk key)))
-      (pipeline-equality ctx sk v)))
-  (val-free (addr tmp)))
-
-;; The driving equality is enforced by the lookup. Evaluate remaining
-;; keys in their original comparison order to preserve SQLite collation.
-(define-fn (pipeline-matches [ctx : (Ptr PipeJoinCtx)] [sk : i32]) -> bool
-  (var [st : (Ptr SqlPipelineStep)] (addr (at ctx.plan.steps sk)))
-  (var [sc : EvalScope]
-    (init ctx.all-cols ctx.plan.width ctx.cur-row 0 #f ctx.outer (at ctx.comb-sid sk)))
-  (for ((var [i : i32] 1) (< i st.terms.count) (inc! i))
-    (var [eq : (Ptr Expr)] (at ctx.preds (at st.terms.keys i)))
-    (var [swap : bool] (at st.terms.swapped i))
-    (var [a : Val] (eval-expr-raw ctx.E (if swap eq.b eq.a) (addr sc)))
-    (var [b : Val] (eval-expr-raw ctx.E (if swap eq.a eq.b) (addr sc)))
-    (var [ok : bool]
-      (and (= ctx.E.err SQLITE_OK) (!= a.type SQLITE_NULL) (!= b.type SQLITE_NULL)
-           (= (cmp-with-expr-affinity (if swap (addr b) (addr a)) eq.a
-                                      (if swap (addr a) (addr b)) eq.b (addr sc)) 0)))
-    (val-free (addr a))
-    (val-free (addr b))
-    (unless ok (return #f)))
-  (for ((var [i : i32] 0) (< i st.terms.residual) (inc! i))
-    (var [p : i32] (at ctx.plan.residual (+ st.res-start i)))
-    (unless (and (eval-where-truthy ctx.E (at ctx.preds p) (addr sc)) (= ctx.E.err SQLITE_OK))
-      (return #f)))
-  (return #t))
-
-(define-callback (pipe-inlj-on-row [vctx : (Ptr u8)] [key : i64] [val-ptr : (Ptr u8)]
-                                   [val-len : u64]) -> Unit
-  (var [cb : (Ptr PipeStepCb)] (cast (Ptr PipeStepCb) vctx))
-  (var [ctx : (Ptr PipeJoinCtx)] cb.pctx)
-  (when (!= ctx.err SQLITE_OK) (return))
-  (var [sk : i32] cb.sk)
-  (var [st : (Ptr SqlPipelineStep)] (addr (at ctx.plan.steps sk)))
-  (var [slot : (Ptr Val)] (addr (at ctx.cur-row st.offset)))
-  (when (!= st.mask 0)
-    (var [data : (Ptr u8)] (if (and (> val-len 0) val-ptr) val-ptr (addr g_empty_byte)))
-    (var [rc : i32] (decode-table-row-fast (at ctx.tables sk) key data val-len st.mask #t slot))
-    (when (!= rc SQLITE_OK)
-      (set! ctx.err rc)
-      (mvcc_exec_error ctx.E rc "corrupt record")
-      (return)))
-  (when (and (> sk 0) (= st.method JM_IDX_INLJ)
-             (= (field (at slot st.column) type) SQLITE_NULL))
-    (return))
-  (var [n : i32] (if (= sk 0) ctx.n-first st.pushed))
-  (when (> n 0)
-    (var [sc : EvalScope]
-      (init (addr (at ctx.all-cols st.offset)) st.width slot key
-        (not (field (at ctx.tables sk) without-rowid)) ctx.outer (at ctx.step-sid sk)))
-    (for ((var [i : i32] 0) (< i n) (inc! i))
-      (var [e : (Ptr Expr)] (if (= sk 0) (at ctx.first (at ctx.first-ids i))
-                               (at ctx.preds (at ctx.plan.pushed (+ st.push-start i)))))
-      (unless (and (eval-where-truthy ctx.E e (addr sc)) (= ctx.E.err SQLITE_OK))
-        (set! ctx.err ctx.E.err)
-        (return))))
-  (when (and (> sk 0) (or (> st.terms.count 1) (> st.terms.residual 0))
-             (not (pipeline-matches ctx sk)))
-    (set! ctx.err ctx.E.err)
-    (return))
-  (when (< (+ sk 1) ctx.plan.count)
-    (pipe-inlj-probe-step ctx (+ sk 1))
-    (return))
-  (var [vals : (Ptr Val)] (rs-alloc-row ctx.out 0 #f))
-  (var [sc : EvalScope] (init ctx.all-cols ctx.plan.width ctx.cur-row 0 #f ctx.outer ctx.leaf-sid))
-  (for ((var [i : i32] 0) (< i ctx.plan.items) (inc! i))
-    (var [col : i32] (at ctx.plan.columns i))
-    (if (>= col 0)
-      (set! (at vals i) (val-clone (addr (at ctx.cur-row col))))
-      (block
-        (set! (at vals i) (eval-expr ctx.E (field (at ctx.items i) expr) (addr sc)))
-        (when (!= ctx.E.err SQLITE_OK)
-          (rs-pop-row ctx.out)
-          (set! ctx.err ctx.E.err)
-          (return))))))
-
-;; The checked scheduler consumes its scratch copy. Declining a pipeline
-;; leaves the materializing planner's predicate state unchanged.
-(define-fn (pipeline-plan [E : (Ptr ExecEnv)] [plan : (Ptr SqlPipeline)] [c : (Ptr SelectCore)]
-                          [tables : (Ptr (Ptr TableMeta))] [join : (Ptr JoinPlan)]
-                          [initial : (Ptr SqlJoinPredicate)] [np : i32] [masks : (Ptr u64)]) -> bool
-  (var [n : i32] c.n-from)
-  (when (or (< n 2) (> n 16) (<= np 0) (> np 128)) (return #f))
-  (var [srcs : (Array SqlPipelineSource 16)])
-  (var [order : (Array SqlPipelineLookup 16)])
-  (for ((var [i : i32] 0) (< i n) (inc! i))
-    (var [tm : (Ptr TableMeta)] (at tables i))
-    (unless tm (return #f))
-    (var [src : SqlPipelineSource] (init tm.table-id tm.ncols (at masks i)))
-    (var [st : (Ptr SqlJoinPlanStep)] (addr (at join.steps i)))
-    (var [im : (Ptr IndexMeta)] (join-plan-index E st))
-    (var [look : SqlPipelineLookup]
-      (init st.tbl-idx st.method st.eq-conj-idx (if im im.engine-idx-id -1)
-            st.inlj-r-ci (if im (at im.colls 0) 0) (and im (at im.desc 0))))
-    (set! (at srcs i) src)
-    (set! (at order i) look))
-  (var [facts : (Array SqlJoinPredicate 128)])
-  (memcpy facts initial (* (cast u64 np) (sizeof SqlJoinPredicate)))
-  (return (mvcc_pipeline srcs order (cast u64 n) facts (cast u64 np) c.n-items
-                         (field (at join.steps 0) est-rows) plan)))
-
-;; An execution borrows its descriptors from the live catalog and uses
-;; fresh scope IDs. A cache hit never follows pointers from a prior run.
 (define-fn (pipeline-context [ctx : (Ptr PipeJoinCtx)] [plan : (Ptr SqlPipeline)]
                              [E : (Ptr ExecEnv)] [c : (Ptr SelectCore)] [outer : (Ptr EvalScope)]
                              [tables : (Ptr (Ptr TableMeta))] [preds : (Ptr (Ptr Expr))]
-                             [out : (Ptr ResultSet)]) -> bool
+                             [n-preds : i32] [out : (Ptr ResultSet)]) -> bool
   (set! ctx.E E)
   (set! ctx.plan plan)
   (set! ctx.outer outer)
   (set! ctx.items c.items)
+  (set! ctx.n-items c.n-items)
   (set! ctx.preds preds)
-  (set! ctx.n-first 0)
+  (set! ctx.n-preds n-preds)
   (set! ctx.out out)
-  (set! ctx.err SQLITE_OK)
   (for ((var [i : i32] 0) (< i plan.count) (inc! i))
     (var [step : (Ptr SqlPipelineStep)] (addr (at plan.steps i)))
     (var [tm : (Ptr TableMeta)] null)
@@ -213,85 +20,25 @@
       (set! tm (at tables step.source))
       (when (and (>= step.table-id 0) (< step.table-id E.cat.cap-tables))
         (set! tm (at E.cat.tables step.table-id))))
-    (when (or (not tm) (!= tm.table-id step.table-id) (!= tm.ncols step.width)) (return #f))
+    (when (or (not tm) (not tm.owner) (!= tm.table-id step.table-id) (!= tm.ncols step.width)) (return #f))
     (set! (at ctx.tables i) tm)
-    (borrow-table-cols (addr (at ctx.all-cols step.offset)) tm (field (at c.from step.source) alias))
-    (var [cb : (Ptr PipeStepCb)] (addr (at ctx.cbs i)))
-    (scan-cb-init (addr cb.base) pipe-inlj-on-row)
-    (set! cb.pctx ctx)
-    (set! cb.sk i))
+    (set! (at ctx.table-owners i) tm.owner)
+    (borrow-table-cols (addr (at ctx.all-cols step.offset)) tm (field (at c.from step.source) alias)))
   (return #t))
-
-(define-fn (pipeline-bind-column [plan : (Ptr SqlPipeline)] [srcs : (Ptr SrcInfo)]
-                                 [driver : bool] [slot : i32] [e : (Ptr Expr)]
-                                 [left : u8] [right : u8]) -> bool
-  (return (mvcc_source_pipeline plan srcs (cast u64 plan.count) driver (cast u64 slot)
-            (addr e) left right)))
-
-(define-fn (pipeline-bind [ctx : (Ptr PipeJoinCtx)] [srcs : (Ptr SrcInfo)]) -> bool
-  (var [plan : (Ptr SqlPipeline)] ctx.plan)
-  (var [sc : EvalScope] (init ctx.all-cols plan.width null 0 #f ctx.outer 0))
-  (for ((var [sk : i32] 1) (< sk plan.count) (inc! sk))
-    (var [step : (Ptr SqlPipelineStep)] (addr (at plan.steps sk)))
-    (var [e : (Ptr Expr)] (pipeline-driver ctx step))
-    (var [aff : u8] AFF_NONE)
-    (when (= step.method JM_IDX_INLJ)
-      (set! aff (cmp-column-affinity (field (at ctx.all-cols (+ step.offset step.column)) affinity))))
-    (unless (pipeline-bind-column plan srcs #t sk e (cmp-expr-affinity e (addr sc)) aff)
-      (return #f)))
-  (for ((var [i : i32] 0) (< i plan.items) (inc! i))
-    (unless (pipeline-bind-column plan srcs #f i (field (at ctx.items i) expr) AFF_NONE AFF_NONE)
-      (return #f)))
-  (return #t))
-
-(define-fn (pipeline-start [ctx : (Ptr PipeJoinCtx)]) -> Unit
-  (var [plan : (Ptr SqlPipeline)] ctx.plan)
-  (for ((var [i : i32] 0) (< i plan.count) (inc! i))
-    (var [st : (Ptr SqlPipelineStep)] (addr (at plan.steps i)))
-    (set! (at ctx.step-sid i) (if (> st.pushed 0) (alloc-scope-id) 0))
-    (set! (at ctx.comb-sid i)
-      (if (and (> i 0) (or (< st.direct 0) (> st.terms.count 1) (> st.terms.residual 0)))
-          (alloc-scope-id) 0)))
-  (memset ctx.records 0 (* (cast u64 plan.count) (sizeof Bytes)))
-  (set! ctx.leaf-sid (if plan.leaf-scope (alloc-scope-id) 0))
-  (var [sc : EvalScope] (init ctx.all-cols plan.width null 0 #f ctx.outer 0))
-  (projection-item-schema ctx.out ctx.items plan.items (addr sc)))
-
-;; Each active lookup needs its own record until all deeper probes return.
-(define-fn (pipeline-stop [ctx : (Ptr PipeJoinCtx)]) -> Unit
-  (for ((var [i : i32] 0) (< i ctx.plan.count) (inc! i))
-    (bbuf-free (addr (at ctx.records i)))))
 
 ;; Only the top-level SELECT may install a plan in its statement. A
 ;; nested SELECT can share E even when it has no correlated variables.
 (define-fn (pipeline-remember [ctx : (Ptr PipeJoinCtx)] [c : (Ptr SelectCore)]
                               [q : (Ptr IndexBinding)] [path : (Ptr SqlBasePlan)]
-                              [im : (Ptr IndexMeta)]) -> Unit
+                              [im : (Ptr IndexMeta)] [n-first : i32]) -> Unit
   (var [E : (Ptr ExecEnv)] ctx.E)
-  (when (or (!= ctx.err SQLITE_OK) (!= E.err SQLITE_OK) (not E.stmt-cache-slot)
+  (when (or (!= E.err SQLITE_OK) (not E.stmt-cache-slot)
             (!= c E.stmt-cache-root) E.tx ctx.outer (!= E.cat E.db.cached-cat)
-            (!= q.input.count 1) (not im))
+            (!= q.input.count 1) (not im) (not q.tm) (not q.tm.owner) (not (at q.input.terms 0)))
     (return))
-  (var [p : (Ptr Expr)] (at q.input.terms 0))
-  (unless (and p (= p.kind EXPR_BIN) (= p.op TOK_EQ)) (return))
-  (var [col : i32] -1)
-  (var [left : bool] #f)
-  (unless (and (expr-is-inner-col p.a q.tm q.input.label (addr col)) (= col (at im.col-idxs 0)))
-    (unless (and (expr-is-inner-col p.b q.tm q.input.label (addr col)) (= col (at im.col-idxs 0)))
-      (return))
-    (set! left #t))
-  (var [rhs : (Ptr Expr)] (if left p.a p.b))
-  (when (or (not rhs) (< col 0) (>= col q.tm.ncols)) (return))
-  (var [unique : bool] (and im.is-unique (= im.ncols 1)))
-  (var [estimate : i64] 0)
-  (var [stats : IdxSampleStats])
-  (when (and (not unique) (get-index-sample-stats E im (addr stats)))
-    (set! estimate (mvcc_stats_estimate (addr stats) path.pk.table-rows 1 1)))
-  (var [k : SqlPipelineCache]
-    (init E.db.cached-gen E.stmt-cache-sequence estimate path.idx.cost.equal ctx.n-first path.idx.cost.ranged
-          path.idx.cost.complete unique im.engine-idx-id col (at im.colls 0) (at im.desc 0)
-          left (cmp-expr-affinity rhs null) (cmp-column-affinity (field (at q.tm.cols col) affinity))))
-  (when (mvcc_pipeline_cache ctx.plan (addr k))
+  (var [lbl : (Ptr u8)] (if q.input.label q.input.label q.tm.name))
+  (when (mvcc_sx_pipeline_remember E ctx.plan q.tm.owner (addr lbl) im (at q.input.terms 0) path
+                                   n-first E.db.cached-gen E.stmt-cache-sequence)
     (var [saved : (Ptr SqlPipeline)] (mvcc_pipeline_save ctx.plan))
     (when (deref E.stmt-cache-slot) (mvcc_pipeline_free (deref E.stmt-cache-slot)))
     (set! (deref E.stmt-cache-slot) saved)))
@@ -300,16 +47,19 @@
                            [path : (Ptr SqlBasePlan)] [im : (Ptr IndexMeta)]
                            [ids : (Ptr i32)] [n : i32]) -> Unit
   (var [ctx : (Ptr PipeJoinCtx)] target.pipe)
-  (pipeline-start ctx)
-  (set! ctx.first q.input.terms)
-  (set! ctx.first-ids ids)
-  (set! ctx.n-first n)
-  (var [cb : (Ptr ScanCbBase)] (addr (field (at ctx.cbs 0) base)))
-  (read-base-scan q.env path #f cb)
-  (when (= path.mode SCAN_MODE_SEC_IDX)
-    (pipeline-remember ctx target.core q path im))
-  (pipeline-stop ctx)
-  (when (or (!= ctx.err SQLITE_OK) (!= q.env.err SQLITE_OK)) (rs-free ctx.out)))
+  (var [E : (Ptr ExecEnv)] ctx.E)
+  (var [sc : EvalScope] (init ctx.all-cols ctx.plan.width null 0 #f ctx.outer 0))
+  (projection-item-schema ctx.out ctx.items ctx.plan.items (addr sc))
+  (var [out-rows : SqlResultRows] (rs-detach ctx.out))
+  (var [rc : i32]
+    (mvcc_xs_exec_pipeline_scan E ctx.outer ctx.all-cols E.db.sdb.engine E.tx
+      (if E.cat E.cat.enums null) ctx.table-owners ctx.plan path
+      ctx.preds (cast u64 ctx.n-preds) q.input.terms (cast u64 q.input.count)
+      ids (cast u64 n) ctx.items (cast u64 ctx.n-items) (addr out-rows)))
+  (rs-attach ctx.out (addr out-rows))
+  (when (and (= rc SQLITE_OK) (= E.err SQLITE_OK) (= path.mode SCAN_MODE_SEC_IDX))
+    (pipeline-remember ctx target.core q path im n))
+  (when (or (!= rc SQLITE_OK) (!= E.err SQLITE_OK)) (rs-free ctx.out)))
 
 (define-fn (try-exec-pipelined-inlj [E : (Ptr ExecEnv)] [c : (Ptr SelectCore)]
                              [outer : (Ptr EvalScope)] [tables : (Ptr (Ptr TableMeta))]
@@ -318,21 +68,20 @@
                              [masks : (Ptr u64)] [n-order-by : i32]
                              [limit-expr : (Ptr Expr)] [offset-expr : (Ptr Expr)]
                              [out : (Ptr ResultSet)]) -> i32
-  (when (or c.distinct (!= c.n-group-by 0) c.having-expr (!= n-order-by 0)
-            limit-expr offset-expr (!= E.early-stop-limit 0)
-            (and E.tx (not (mvcc_pipeline_clean E.tx)))
-            (and E.db (> E.db.udfs.len 0) (select-core-has-custom-agg E.db c null 0)))
-    (return 0))
+  (when (or (< c.n-from 2) (> c.n-from 16) (<= np 0) (> np 128) (not E.cat)) (return 0))
+  (var [tids : (Array i32 16)])
+  (for ((var [i : i32] 0) (< i c.n-from) (inc! i))
+    (var [tm : (Ptr TableMeta)] (at tables i))
+    (unless tm (return 0))
+    (set! (at tids i) tm.table-id))
   (var [plan : SqlPipeline])
-  (unless (pipeline-plan E (addr plan) c tables join initial np masks) (return 0))
-  (for ((var [i : i32] 0) (< i plan.items) (inc! i))
-    (var [it : (Ptr SelectItem)] (addr (at c.items i)))
-    (when (or it.is-star (not it.expr) (expr-has-subquery it.expr)
-              (volcano-expr-has-agg-or-window it.expr))
-      (return 0)))
+  (unless (mvcc_sx_pipeline_prepare (addr E.db.udfs) E.tx outer c srcs (cast u64 c.n-from) tids
+                                    join.steps E.cat.indexes masks preds initial (cast u64 np)
+                                    n-order-by (!= limit-expr null) (!= offset-expr null)
+                                    E.early-stop-limit (addr plan))
+    (return 0))
   (var [ctx : PipeJoinCtx])
-  (unless (and (pipeline-context (addr ctx) (addr plan) E c outer tables preds out)
-               (pipeline-bind (addr ctx) srcs))
+  (unless (pipeline-context (addr ctx) (addr plan) E c outer tables preds np out)
     (return 0))
   (var [first : (Ptr SqlPipelineStep)] (addr (at plan.steps 0)))
   (var [fi : (Ptr FromItem)] (addr (at c.from first.source)))
@@ -356,14 +105,17 @@
   (var [ctx : PipeJoinCtx])
   (unless (and (collect-join-conjuncts-fixed c preds 128 (addr np))
                (= np plan.predicates)
-               (pipeline-context (addr ctx) plan E c null null preds out))
+               (pipeline-context (addr ctx) plan E c null null preds np out))
     (return -1))
   (var [eq : (Ptr Expr)] (at preds (at plan.pushed 0)))
   (unless (and eq (= eq.kind EXPR_BIN) (= eq.op TOK_EQ)) (return -1))
-  (pipeline-start (addr ctx))
-  (var [v : Val] (eval-expr-raw E (if plan.rhs-left eq.a eq.b) null))
-  (when (and (= E.err SQLITE_OK) (!= v.type SQLITE_NULL)) (pipeline-equality (addr ctx) 0 (addr v)))
-  (val-free (addr v))
-  (pipeline-stop (addr ctx))
+  (var [sc : EvalScope] (init ctx.all-cols plan.width null 0 #f null 0))
+  (projection-item-schema out c.items plan.items (addr sc))
+  (var [out-rows : SqlResultRows] (rs-detach out))
+  (var [rc : i32]
+    (mvcc_xs_exec_cached_pipeline E ctx.all-cols E.db.sdb.engine E.tx
+      (if E.cat E.cat.enums null) ctx.table-owners plan
+      preds (cast u64 np) c.items (cast u64 c.n-items) (addr out-rows)))
+  (rs-attach out (addr out-rows))
   (when (!= E.err SQLITE_OK) (return E.err))
-  (return ctx.err))
+  (return rc))

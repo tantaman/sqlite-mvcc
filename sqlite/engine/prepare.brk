@@ -74,7 +74,7 @@
       (set! ps.rs.borrowed-rows #t))
     (block
       (when parsed.info.cache-write
-        (set! ps.write-plan (xcalloc 1 (sizeof WritePlan))))
+        (set! ps.write-plan (mvcc_write_plan_new)))
       (when (> ast.n-params 0)
         (mvcc_parameters_init (addr ps.parameters) (cast u64 ast.n-params)))))
   (set! ps.next-stmt db.stmts-head)
@@ -192,17 +192,23 @@
                        (with s uuid16) (with len 16)))
   (return (bind-val-at pStmt idx v)))
 
+(define-fn (bind-json-len [pStmt : (Ptr sqlite3_stmt)] [json : (Ptr u8)]
+                          [nBytes : i32] [out-n : (Ptr u64)]) -> i32
+  (var [n : u64] (if (< nBytes 0) (cast u64 (strlen json)) (cast u64 nBytes)))
+  (when (> n (stmt-max-len pStmt))
+    (when (and pStmt pStmt.db) (mvcc_db_error pStmt.db SQLITE_TOOBIG "string or blob too big"))
+    (return SQLITE_TOOBIG))
+  (set! (deref out-n) n)
+  (return SQLITE_OK))
+
 (export-c (sqlite3_bind_json [pStmt : (Ptr sqlite3_stmt)] [idx : i32] [json : (Ptr u8)]
                             [nBytes : i32]) -> i32
   (when (not json) (return (bind-scalar-at pStmt idx (val-null))))
-  (var [n : u64] (if (< nBytes 0) (cast u64 (strlen json)) (cast u64 nBytes)))
-  (when (> n (stmt-max-len pStmt))
-    (when (and pStmt pStmt.db)
-      (mvcc_db_error pStmt.db SQLITE_TOOBIG "string or blob too big"))
-    (return SQLITE_TOOBIG))
+  (var [n : u64] 0)
+  (var [lrc : i32] (bind-json-len pStmt json nBytes (addr n)))
+  (when (!= lrc SQLITE_OK) (return lrc))
   (when (= (mvcc_json_valid json n) 0)
-    (when (and pStmt pStmt.db)
-      (mvcc_db_error pStmt.db SQLITE_ERROR "malformed JSON"))
+    (when (and pStmt pStmt.db) (mvcc_db_error pStmt.db SQLITE_ERROR "malformed JSON"))
     (return SQLITE_ERROR))
   (var [v : Val] (init (with type SQLITE_TEXT) (with subtype SUBTYPE_JSON)
                        (with borrowed #t) (with not-nul-terminated #t)
@@ -212,16 +218,12 @@
 (export-c (sqlite3_bind_array_json [pStmt : (Ptr sqlite3_stmt)] [idx : i32] [json : (Ptr u8)]
                                    [nBytes : i32]) -> i32
   (when (not json) (return (bind-scalar-at pStmt idx (val-null))))
-  (var [n : u64] (if (< nBytes 0) (cast u64 (strlen json)) (cast u64 nBytes)))
-  (when (> n (stmt-max-len pStmt))
-    (when (and pStmt pStmt.db)
-      (mvcc_db_error pStmt.db SQLITE_TOOBIG "string or blob too big"))
-    (return SQLITE_TOOBIG))
+  (var [n : u64] 0)
+  (var [lrc : i32] (bind-json-len pStmt json nBytes (addr n)))
+  (when (!= lrc SQLITE_OK) (return lrc))
   (var [av : Val] (val-null))
   (var [ebuf : (Array u8 128)] (init 0))
-  (var [rc : i32]
-    (array-parse-json-text null ELEM_ANY 0 json n (addr av) ebuf (size-of ebuf)))
-  (when (!= rc SQLITE_OK)
+  (when (!= (array-parse-json-text null ELEM_ANY 0 json n (addr av) ebuf (size-of ebuf)) SQLITE_OK)
     (when (and pStmt pStmt.db)
       (mvcc_db_error pStmt.db SQLITE_ERROR "%s" (if (at ebuf 0) ebuf "invalid JSON array")))
     (return SQLITE_ERROR))

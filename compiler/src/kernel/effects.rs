@@ -154,7 +154,14 @@ fn check_expr_effects(
         | ExprKind::Bool(_)
         | ExprKind::Unit
         | ExprKind::Assert(_)
-        | ExprKind::SizeOf(_) => Ok(()),
+        | ExprKind::SizeOf(_)
+        | ExprKind::StructMakeNamed { .. }
+        | ExprKind::StaticRef { .. }
+        | ExprKind::TlsGet { .. }
+        | ExprKind::CfnRef { .. } => Ok(()),
+        ExprKind::TlsSet { val, .. } => {
+            check_expr_effects(val, avail, in_epoch, epoch_safe_lams, env, ctx_kind, ctx_name, call_acc)
+        }
 
         ExprKind::Let { bindings, kind, body, .. } => {
             let mut sl = epoch_safe_lams.clone();
@@ -195,6 +202,67 @@ fn check_expr_effects(
         ExprKind::Begin(es) => {
             for ex in es {
                 check_expr_effects(ex, avail, in_epoch, epoch_safe_lams, env, ctx_kind, ctx_name, call_acc)?;
+            }
+            Ok(())
+        }
+
+        ExprKind::TailCall { callee, args, .. } => {
+            for a in args {
+                check_expr_effects(a, avail, in_epoch, epoch_safe_lams, env, ctx_kind, ctx_name, call_acc)?;
+            }
+            if let Some((cref, decl)) = env.lookup_fn(callee) {
+                call_acc.insert(cref.clone());
+                for eff in decl.effects() {
+                    if in_epoch && effect_is_any_suspend(eff) {
+                        return Err(format!(
+                            "bedrock [effects]: {}: cannot tail-call suspending function `{}` (`{}`) inside `with-epoch`",
+                            loc, cref.name, eff.name
+                        ));
+                    }
+                    if !effect_set_has(avail, eff) {
+                        return Err(unhandled_effect_err(
+                            env,
+                            loc,
+                            eff,
+                            ctx_kind,
+                            ctx_name,
+                            Some((&cref, &decl)),
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        ExprKind::Dispatch {
+            table, index, args, ..
+        } => {
+            check_expr_effects(index, avail, in_epoch, epoch_safe_lams, env, ctx_kind, ctx_name, call_acc)?;
+            for a in args {
+                check_expr_effects(a, avail, in_epoch, epoch_safe_lams, env, ctx_kind, ctx_name, call_acc)?;
+            }
+            if let Some((_, dt)) = env.lookup_dispatch_table(table) {
+                for entry in &dt.entries {
+                    call_acc.insert(entry.clone());
+                }
+                for eff in &dt.effects {
+                    if in_epoch && effect_is_any_suspend(eff) {
+                        return Err(format!(
+                            "bedrock [effects]: {}: cannot dispatch suspending table `{}` (`{}`) inside `with-epoch`",
+                            loc, dt.name, eff.name
+                        ));
+                    }
+                    if !effect_set_has(avail, eff) {
+                        return Err(unhandled_effect_err(
+                            env,
+                            loc,
+                            eff,
+                            ctx_kind,
+                            ctx_name,
+                            None,
+                        ));
+                    }
+                }
             }
             Ok(())
         }
@@ -336,6 +404,14 @@ fn check_expr_effects(
             Ok(())
         }
 
+        ExprKind::Switch { target, arms, default } => {
+            check_expr_effects(target, avail, in_epoch, epoch_safe_lams, env, ctx_kind, ctx_name, call_acc)?;
+            for arm in arms {
+                check_expr_effects(&arm.body, avail, in_epoch, epoch_safe_lams, env, ctx_kind, ctx_name, call_acc)?;
+            }
+            check_expr_effects(default, avail, in_epoch, epoch_safe_lams, env, ctx_kind, ctx_name, call_acc)
+        }
+
         ExprKind::LetView { names, view, body, .. } => {
             match view {
                 ViewExpr::Field(t, _)
@@ -343,9 +419,11 @@ fn check_expr_effects(
                 | ViewExpr::BoxDeref(t)
                 | ViewExpr::SharedDeref(t)
                 | ViewExpr::InDeref(t)
+                | ViewExpr::MaybeUninitDeref(t)
                 | ViewExpr::Alias(t) => {
                     check_expr_effects(t, avail, in_epoch, epoch_safe_lams, env, ctx_kind, ctx_name, call_acc)?;
                 }
+                ViewExpr::StaticRef(_) => {}
                 ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
                     check_expr_effects(t, avail, in_epoch, epoch_safe_lams, env, ctx_kind, ctx_name, call_acc)?;
                     check_expr_effects(i, avail, in_epoch, epoch_safe_lams, env, ctx_kind, ctx_name, call_acc)?;
@@ -577,6 +655,7 @@ fn collect_direct_view_calls(e: &Expr, env: &CheckEnv, out: &mut HashSet<KRef>) 
         | ExprKind::ArrayMake(es)
         | ExprKind::Prim { args: es, .. }
         | ExprKind::Call { args: es, .. }
+        | ExprKind::TailCall { args: es, .. }
         | ExprKind::Recur { args: es, .. }
         | ExprKind::StructMake { field_exprs: es, .. }
         | ExprKind::UnionMake { field_exprs: es, .. }
@@ -615,6 +694,19 @@ fn collect_direct_view_calls(e: &Expr, env: &CheckEnv, out: &mut HashSet<KRef>) 
                 collect_direct_view_calls(&a.body, env, out);
             }
         }
+        ExprKind::Switch { target, arms, default } => {
+            collect_direct_view_calls(target, env, out);
+            for a in arms {
+                collect_direct_view_calls(&a.body, env, out);
+            }
+            collect_direct_view_calls(default, env, out);
+        }
+        ExprKind::Dispatch { index, args, .. } => {
+            collect_direct_view_calls(index, env, out);
+            for a in args {
+                collect_direct_view_calls(a, env, out);
+            }
+        }
         ExprKind::LetView { view, body, .. } => {
             match view {
                 ViewExpr::Field(t, _)
@@ -622,7 +714,9 @@ fn collect_direct_view_calls(e: &Expr, env: &CheckEnv, out: &mut HashSet<KRef>) 
                 | ViewExpr::BoxDeref(t)
                 | ViewExpr::SharedDeref(t)
                 | ViewExpr::InDeref(t)
+                | ViewExpr::MaybeUninitDeref(t)
                 | ViewExpr::Alias(t) => collect_direct_view_calls(t, env, out),
+                ViewExpr::StaticRef(_) => {}
                 ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
                     collect_direct_view_calls(t, env, out);
                     collect_direct_view_calls(i, env, out);

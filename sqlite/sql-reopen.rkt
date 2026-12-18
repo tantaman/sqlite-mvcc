@@ -5,8 +5,9 @@
 ;; disambiguation may open a separate pinned page reader, at this version.
 (require bedrock/std/vec bedrock/std/bytes-sugar "bytes.rkt" "mvcc.rkt"
          (only-in "btree.rkt" OptBytes NoBytes SomeBytes)
-         "sql-catalog.rkt" "sql-index.rkt" "sql-table.rkt" "sql-bind.rkt")
-(provide SqlReopen sql-reopen sql-reopen-enum! sql-reopen-table! sql-reopen-index! sql-reopen-autos!)
+         "sql-catalog.rkt" "sql-index.rkt" "sql-table.rkt" "sql-bind.rkt" "sql-enums.rkt")
+(provide SqlReopen sql-reopen sql-reopen-enum! sql-reopen-enums!
+         sql-reopen-table! sql-reopen-index! sql-reopen-autos!)
 
 (define-struct SqlReopen #:layout c
   [root : (Shared DbRoot)] [enum-i : u32] [table : u32] [tables : u32] [index : u32] [indexes : u32])
@@ -55,6 +56,18 @@
       (set-field! r enum-i (+ i 1))
       (if (with-view ([root r -> root]) (load-enum! root i out))
           #t (recur (+ i 1))))))
+
+(define-fn (sql-reopen-enums! [r : (Mut SqlReopen)] [enums : (Mut SqlEnums)]) -> Unit
+  (loop ()
+    (var [esql : Bytes (bytes-empty)])
+    (when (sql-reopen-enum! r esql)
+      (let ([n (bytes-len esql)])
+        (when (> n 1)
+          (let-view ([(s m) (bytes-slice esql)])
+            (let ([take (min (- n 1) m)])
+              (let-view ([sub (sub-slice s 0 take)])
+                (ignore (sql-enums-parse-and-put! enums sub take)))))))
+      (recur))))
 
 (define-fn (load-table! [root : (Ref (Shared DbRoot))] [i : u32]
                          [triggers : (Mut SqlDefinitions)] [views : (Mut SqlDefinitions)]

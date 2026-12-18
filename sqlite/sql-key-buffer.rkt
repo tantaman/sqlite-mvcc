@@ -6,7 +6,7 @@
 (require "bytes.rkt" "key-codec.rkt")
 
 (provide SqlIndexKey index-key-release! index-key-truncate! index-key-value!
-         index-key-rowid! index-key-ff9! index-key-push! index-key-append!
+         index-key-enum! index-key-rowid! index-key-ff9! index-key-push! index-key-append!
          index-key-copy-span! index-key-append-prefix! index-key-compare index-key-bytes)
 
 (define-struct SqlIndexKey #:layout c
@@ -88,6 +88,15 @@
   (index-key-write! s
     (lambda ([dst : (Mut (Slice u8 cap))] [cap : u64])
       (key-write-value! tag i f data n coll desc dst cap))))
+
+(define-fn (index-key-enum! [s : (Mut SqlIndexKey)] [v : i64] [desc : bool]) -> bool
+  (index-key-write! s
+    (lambda ([dst : (Mut (Slice u8 cap))] [cap : u64])
+      (when (>= cap 9)
+        (let ([u (zext u64 v)])
+          (slice-set! dst 0 (if desc (bitxor (trunc u8 #x21) (trunc u8 #xFF)) (trunc u8 #x21)))
+          (store-be! u64 dst 1 (if desc (bitnot u) u))))
+      (zext u64 9))))
 
 (define-fn (index-key-rowid! [s : (Mut SqlIndexKey)] [id : i64]) -> bool
   (index-key-write! s

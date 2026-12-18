@@ -383,8 +383,10 @@ pub enum Type {
     In(String, Box<Type>),
     AtomicU64,
     AtomicPtr(Box<Type>),
+    MaybeUninit(Box<Type>),
     Actor(KRef),
     Fn(Vec<KParam>, Box<Type>, bool), // params, ret, no_suspend
+    CFn(Vec<Type>, Box<Type>),        // nullable C-ABI function pointer: (CFn (T1 ...) -> R)
 }
 
 impl Type {
@@ -425,6 +427,7 @@ impl Type {
             Type::Struct(_, _)
                 | Type::Union(_, _)
                 | Type::Array(_, _)
+                | Type::MaybeUninit(_)
                 | Type::AtomicU64
                 | Type::AtomicPtr(_)
         )
@@ -480,6 +483,7 @@ impl Type {
             Type::Shared(e) => Type::Shared(Box::new(e.subst_types(tenv))),
             Type::In(reg, e) => Type::In(reg.clone(), Box::new(e.subst_types(tenv))),
             Type::AtomicPtr(e) => Type::AtomicPtr(Box::new(e.subst_types(tenv))),
+            Type::MaybeUninit(e) => Type::MaybeUninit(Box::new(e.subst_types(tenv))),
             Type::Fn(ps, ret, no_susp) => Type::Fn(
                 ps.iter()
                     .map(|p| KParam {
@@ -490,6 +494,10 @@ impl Type {
                     .collect(),
                 Box::new(ret.subst_types(tenv)),
                 *no_susp,
+            ),
+            Type::CFn(ps, ret) => Type::CFn(
+                ps.iter().map(|p| p.subst_types(tenv)).collect(),
+                Box::new(ret.subst_types(tenv)),
             ),
             _ => self.clone(),
         }
@@ -506,7 +514,8 @@ impl Type {
             | Type::Box(e)
             | Type::Shared(e)
             | Type::In(_, e)
-            | Type::AtomicPtr(e) => e.collect_ix_names(out),
+            | Type::AtomicPtr(e)
+            | Type::MaybeUninit(e) => e.collect_ix_names(out),
             Type::Struct(_, args) | Type::Union(_, args) => {
                 for a in args {
                     a.collect_ix_names(out);
@@ -516,6 +525,12 @@ impl Type {
                 for p in ps {
                     out.insert(p.name.clone());
                     p.ty.collect_ix_names(out);
+                }
+                ret.collect_ix_names(out);
+            }
+            Type::CFn(ps, ret) => {
+                for p in ps {
+                    p.collect_ix_names(out);
                 }
                 ret.collect_ix_names(out);
             }
@@ -543,6 +558,7 @@ impl Type {
             Type::Shared(e) => Type::Shared(Box::new(e.subst_ix(env))),
             Type::In(r, e) => Type::In(r.clone(), Box::new(e.subst_ix(env))),
             Type::AtomicPtr(e) => Type::AtomicPtr(Box::new(e.subst_ix(env))),
+            Type::MaybeUninit(e) => Type::MaybeUninit(Box::new(e.subst_ix(env))),
             Type::Fn(ps, ret, no_susp) => {
                 // Bound parameters shadow the caller's substitutions. Also
                 // freshen a binder if it would capture a substituted length.
@@ -579,6 +595,10 @@ impl Type {
                 }
                 Type::Fn(params, Box::new(ret.subst_ix(&scoped)), *no_susp)
             }
+            Type::CFn(ps, ret) => Type::CFn(
+                ps.iter().map(|p| p.subst_ix(env)).collect(),
+                Box::new(ret.subst_ix(env)),
+            ),
             _ => self.clone(),
         }
     }
@@ -607,6 +627,7 @@ impl Type {
             Type::Box(e) => Type::Box(Box::new(e.subst_regions(renv))),
             Type::Shared(e) => Type::Shared(Box::new(e.subst_regions(renv))),
             Type::AtomicPtr(e) => Type::AtomicPtr(Box::new(e.subst_regions(renv))),
+            Type::MaybeUninit(e) => Type::MaybeUninit(Box::new(e.subst_regions(renv))),
             Type::Fn(ps, ret, no_susp) => Type::Fn(
                 ps.iter()
                     .map(|p| KParam {
@@ -617,6 +638,10 @@ impl Type {
                     .collect(),
                 Box::new(ret.subst_regions(renv)),
                 *no_susp,
+            ),
+            Type::CFn(ps, ret) => Type::CFn(
+                ps.iter().map(|p| p.subst_regions(renv)).collect(),
+                Box::new(ret.subst_regions(renv)),
             ),
             _ => self.clone(),
         }
@@ -631,13 +656,15 @@ impl Type {
             | Type::Ptr(e)
             | Type::Box(e)
             | Type::Shared(e)
-            | Type::AtomicPtr(e) => e.mentions_region(reg),
+            | Type::AtomicPtr(e)
+            | Type::MaybeUninit(e) => e.mentions_region(reg),
             Type::Struct(_, args) | Type::Union(_, args) => {
                 args.iter().any(|a| a.mentions_region(reg))
             }
             Type::Fn(ps, ret, _) => {
                 ps.iter().any(|p| p.ty.mentions_region(reg)) || ret.mentions_region(reg)
             }
+            Type::CFn(ps, ret) => ps.iter().any(|p| p.mentions_region(reg)) || ret.mentions_region(reg),
             _ => false,
         }
     }
@@ -673,6 +700,7 @@ impl fmt::Display for Type {
             Type::In(r, e) => write!(f, "(In {} {})", r, e),
             Type::AtomicU64 => write!(f, "AtomicU64"),
             Type::AtomicPtr(e) => write!(f, "(AtomicPtr {})", e),
+            Type::MaybeUninit(e) => write!(f, "(MaybeUninit {})", e),
             Type::Actor(r) => write!(f, "(Actor {})", r.name),
             Type::Fn(ps, ret, no_susp) => {
                 write!(f, "(Fn{} (", if *no_susp { " #:no-suspend" } else { "" })?;
@@ -681,6 +709,16 @@ impl fmt::Display for Type {
                         write!(f, " ")?;
                     }
                     write!(f, "[{} : {:?} {}]", p.name, p.mode, p.ty)?;
+                }
+                write!(f, ") -> {})", ret)
+            }
+            Type::CFn(ps, ret) => {
+                write!(f, "(CFn (")?;
+                for (i, p) in ps.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, " ")?;
+                    }
+                    write!(f, "{}", p)?;
                 }
                 write!(f, ") -> {})", ret)
             }
@@ -706,6 +744,7 @@ pub struct KField {
     pub name: String,
     pub ty: Type,
     pub align: Option<usize>,
+    pub inline: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -719,6 +758,7 @@ pub enum StructLayoutKind {
     C,
     Packed,
     Opaque,
+    Union,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -728,11 +768,19 @@ pub enum EffectKind {
     Resumable,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CallConv {
+    #[default]
+    Default,
+    PreserveNone,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FnAttrs {
     pub inline: Option<InlineAttr>,
     pub cold: bool,
     pub target: Vec<String>,
+    pub cc: CallConv,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -753,6 +801,7 @@ pub struct DStruct {
     pub drop_fn: Option<KRef>,
     pub fields: Vec<KField>,
     pub send: bool,
+    pub static_zero: bool,
     pub align: Option<usize>,
     pub loc: Loc,
 }
@@ -780,6 +829,37 @@ pub struct DConst {
     pub name: String,
     pub ty: Type,
     pub init: Expr,
+    pub loc: Loc,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GlobalScope {
+    Static,
+    ThreadLocal,
+}
+
+#[derive(Clone, Debug)]
+pub struct DGlobal {
+    pub name: String,
+    pub scope: GlobalScope,
+    pub ty: Type,
+    pub init: Option<Expr>,
+    pub loc: Loc,
+}
+
+#[derive(Clone, Debug)]
+pub struct DDispatchTable {
+    pub name: String,
+    pub cc: CallConv,
+    pub cc_explicit: bool,
+    pub entries: Vec<KRef>,
+    /// Populated & verified during elaboration against all entries.
+    pub params: Vec<KParam>,
+    pub ret_ty: Type,
+    pub requires: Vec<Ip>,
+    pub ensures: Vec<Ip>,
+    pub effects: Vec<KRef>,
+    pub target: Vec<String>,
     pub loc: Loc,
 }
 
@@ -893,6 +973,7 @@ pub enum LetKind {
 #[derive(Clone, Debug)]
 pub struct LetBinding {
     pub name: String,
+    pub mode: Mode,
     pub ty_ann: Option<Type>,
     pub init: Expr,
 }
@@ -909,6 +990,19 @@ pub struct MatchArm {
 }
 
 #[derive(Clone, Debug)]
+pub enum SwitchKey {
+    Lit(i128),
+    Const(KRef),
+}
+
+#[derive(Clone, Debug)]
+pub struct SwitchArm {
+    pub keys: Vec<SwitchKey>,
+    pub body: Expr,
+    pub loc: Loc,
+}
+
+#[derive(Clone, Debug)]
 pub enum ViewExpr {
     Field(Box<Expr>, String),
     SliceAt(Box<Expr>, Box<Expr>),
@@ -918,6 +1012,8 @@ pub enum ViewExpr {
     BoxDeref(Box<Expr>),
     SharedDeref(Box<Expr>),
     InDeref(Box<Expr>),
+    MaybeUninitDeref(Box<Expr>),
+    StaticRef(KRef),
     /// Internal specialized-only borrowed alias created when inlining `define-view`s.
     Alias(Box<Expr>),
 }
@@ -982,6 +1078,20 @@ pub enum ExprKind {
         ghost_args: Vec<Ix>,
         args: Vec<Expr>,
     },
+    TailCall {
+        callee: KRef,
+        type_args: Vec<Type>,
+        args: Vec<Expr>,
+    },
+    Dispatch {
+        table: KRef,
+        index: Box<Expr>,
+        args: Vec<Expr>,
+        tail: bool,
+    },
+    CfnRef {
+        callee: KRef,
+    },
     Prim {
         op: String,
         type_arg: Option<Type>,
@@ -997,6 +1107,16 @@ pub enum ExprKind {
         struct_ref: KRef,
         type_args: Vec<Type>,
         field_exprs: Vec<Expr>,
+        union_field: Option<String>,
+    },
+    /// Parse-only named-field / zero-rest struct initializer (`(S #:a e1 #:b e2 [#:..])`).
+    /// Desugared by `elaborate.rs` into canonical positional `StructMake` (plus source-order
+    /// `Let` temporaries if non-trivial arguments are supplied out of declaration order).
+    StructMakeNamed {
+        struct_ref: KRef,
+        type_args: Vec<Type>,
+        named_fields: Vec<(String, Expr)>,
+        zero_rest: bool,
     },
     Field {
         target: Box<Expr>,
@@ -1041,6 +1161,11 @@ pub enum ExprKind {
         target: Box<Expr>,
         target_mode: Mode,
         arms: Vec<MatchArm>,
+    },
+    Switch {
+        target: Box<Expr>,
+        arms: Vec<SwitchArm>,
+        default: Box<Expr>,
     },
     LetView {
         is_mut: bool,
@@ -1128,6 +1253,16 @@ pub enum ExprKind {
     },
     /// Compile-time sizeof expression (folded in elaborate or deferred for generic/target-dep)
     SizeOf(Type),
+    StaticRef {
+        global_ref: KRef,
+    },
+    TlsGet {
+        global_ref: KRef,
+    },
+    TlsSet {
+        global_ref: KRef,
+        val: Box<Expr>,
+    },
 }
 
 // ============================================================================
@@ -1326,6 +1461,8 @@ pub struct ModuleArtifact {
     pub unions: Vec<DUnion>,
     pub effects: Vec<DEffect>,
     pub consts: Vec<DConst>,
+    pub globals: Vec<DGlobal>,
+    pub dispatch_tables: Vec<DDispatchTable>,
     pub fns: Vec<DFn>,
     pub exports_c: Vec<DExportC>,
     pub imports_c: Vec<DImportC>,

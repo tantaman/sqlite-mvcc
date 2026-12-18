@@ -11,10 +11,21 @@
     (return null))
   (return path))
 
-(define-fn (db-alloc-err-handle [flags : i32] [rc : i32] [msg : (Ptr u8)]) -> (Ptr sqlite3)
+(define-fn (db-alloc-handle [sdb : (Ptr SharedDb)] [flags : i32]) -> (Ptr sqlite3)
   (var [db : (Ptr sqlite3)] (cast (Ptr sqlite3) (xcalloc 1 (sizeof sqlite3))))
-  (set! db.open-flags flags)
+  (set! db.sdb sdb)
+  (set! db.main-sdb sdb)
+  (set! db.open-flags
+    (if (and sdb sdb.is-readonly)
+        (bitor (bitand flags (bitnot (bitor SQLITE_OPEN_READWRITE SQLITE_OPEN_CREATE)))
+               SQLITE_OPEN_READONLY)
+        flags))
   (db-init-defaults db)
+  (db-clear-error db)
+  (return db))
+
+(define-fn (db-alloc-err-handle [flags : i32] [rc : i32] [msg : (Ptr u8)]) -> (Ptr sqlite3)
+  (var [db : (Ptr sqlite3)] (db-alloc-handle null flags))
   (mvcc_db_error db rc "%s" (if msg msg "unable to open database file"))
   (return db))
 
@@ -34,7 +45,7 @@
   (var [uri-decoded : (Ptr u8)] null)
   (var [eff-path : (Ptr u8)] filename)
   (var [uri-enabled : bool]
-    (or (!= (bitand flags SQLITE_OPEN_URI) 0) (!= (atomic-load (addr g_uri_enabled) acquire) 0)))
+    (or (!= (bitand flags SQLITE_OPEN_URI) 0) (!= (mvcc_lib_uri_enabled) 0)))
   (when (and uri-enabled filename (= (strncmp filename "file:" 5) 0))
     (var [uerr : i32] SQLITE_OK)
     (set! uri-decoded (parse-sqlite-uri filename (addr eff-flags) (addr uerr) (addr uri-buf)))
@@ -51,7 +62,7 @@
              (!= (bitand eff-flags SQLITE_OPEN_MEMORY) 0))))
   (var [shared-cache : bool]
     (or (!= (bitand eff-flags SQLITE_OPEN_SHAREDCACHE) 0)
-        (and (!= (atomic-load (addr g_shared_cache_enabled) acquire) 0)
+        (and (!= (mvcc_lib_shared_cache_enabled) 0)
              (= (bitand eff-flags SQLITE_OPEN_PRIVATECACHE) 0))))
   (when (and (not is-mem) (not is-obj) (= (bitand eff-flags SQLITE_OPEN_CREATE) 0))
     ;; Honor missing SQLITE_OPEN_CREATE (and SQLITE_OPEN_READONLY): never create nonexistent files!
@@ -66,17 +77,7 @@
   (when (!= rc SQLITE_OK)
     (set! (deref ppDb) (db-alloc-err-handle eff-flags rc (open-err-msg rc)))
     (return rc))
-  (var [db : (Ptr sqlite3)] (cast (Ptr sqlite3) (xcalloc 1 (sizeof sqlite3))))
-  (set! db.sdb sdb)
-  (set! db.main-sdb sdb)
-  (set! db.open-flags
-    (if sdb.is-readonly
-        (bitor (bitand eff-flags (bitnot (bitor SQLITE_OPEN_READWRITE SQLITE_OPEN_CREATE)))
-               SQLITE_OPEN_READONLY)
-        eff-flags))
-  (db-init-defaults db)
-  (db-clear-error db)
-  (set! (deref ppDb) db)
+  (set! (deref ppDb) (db-alloc-handle sdb eff-flags))
   (return SQLITE_OK))
 
 (export-c (sqlite3_open [filename : (Ptr u8)] [ppDb : (Ptr (Ptr sqlite3))]) -> i32
@@ -108,9 +109,9 @@
   (when db.cached-cat
     (catalog-snap-release db.cached-cat)
     (set! db.cached-cat null))
-  (db-clear-savepoints db)
-  (mvcc_scratch_u64_drop (addr db.savepoints-buf))
-  (set! db.savepoints null)
+  (when db.savepoints
+    (mvcc_sp_free db.savepoints)
+    (set! db.savepoints null))
   (mvcc_cstring_drop (addr db.main-db-name))
   (when db.ast-arena
     (bedrock_sql_arena_free db.ast-arena)
@@ -137,13 +138,7 @@
   (return SQLITE_OK))
 
 (define-fn (schema-txn-state [tx : (Ptr TxState)]) -> i32
-  (when (not tx) (return SQLITE_TXN_NONE))
-  (when (or (> (mvcc_tx_write_count tx) 0)
-            (> (mvcc_tx_idx_write_count tx) 0)
-            (> (mvcc_tx_trunc_count tx) 0)
-            (> (mvcc_tx_ddl_savepoint tx) 0))
-    (return SQLITE_TXN_WRITE))
-  (return SQLITE_TXN_READ))
+  (return (mvcc_cp_txn_state tx)))
 
 (export-c (sqlite3_txn_state [db : (Ptr sqlite3)] [zSchema : (Ptr u8)]) -> i32
   (when (not db) (return -1))
@@ -333,28 +328,27 @@
     (mvcc_db_error db SQLITE_ERROR "no such table: %s" zTableName)
     (return SQLITE_ERROR))
   (when (not zColumnName) (return SQLITE_OK))
-  (var [ci : i32] (table-find-col tm zColumnName))
-  (when (< ci 0)
-    (when (or (ci-eq zColumnName "rowid") (ci-eq zColumnName "_rowid_") (ci-eq zColumnName "oid"))
-      (when pzDataType (set! (deref pzDataType) "INTEGER"))
-      (when pzCollSeq (set! (deref pzCollSeq) "BINARY"))
-      (when pNotNull (set! (deref pNotNull) 0))
-      (when pPrimaryKey (set! (deref pPrimaryKey) 1))
-      (when pAutoinc (set! (deref pAutoinc) 0))
-      (return SQLITE_OK))
+  (var [nn : i32] 0) (var [pk : i32] 0) (var [ai : i32] 0) (var [coll : u8] COLL_BINARY)
+  (var [ci : i32] (mvcc_cp_table_col_meta tm.owner zColumnName (strlen zColumnName)
+                    (addr nn) (addr pk) (addr ai) (addr coll)))
+  (when (= ci -1)
     (mvcc_db_error db SQLITE_ERROR "no such table column: %s.%s" zTableName zColumnName)
     (return SQLITE_ERROR))
-  (var [cm : (Ptr ColMeta)] (addr (at tm.cols ci)))
-  (when pzDataType
-    (set! (deref pzDataType) (if (and cm.type-name.ptr (at cm.type-name.ptr 0)) cm.type-name.ptr null)))
-  (when pzCollSeq
-    (set! (deref pzCollSeq)
-      (if cm.custom-name.ptr cm.custom-name.ptr
-          (if (= cm.collation COLL_NOCASE) "NOCASE"
-              (if (= cm.collation COLL_RTRIM) "RTRIM" "BINARY")))))
-  (when pNotNull (set! (deref pNotNull) (if cm.not-null 1 0)))
-  (when pPrimaryKey (set! (deref pPrimaryKey) (if cm.is-pk 1 0)))
-  (when pAutoinc (set! (deref pAutoinc) (if cm.autoincrement 1 0)))
+  (if (= ci -2)
+    (block
+      (when pzDataType (set! (deref pzDataType) "INTEGER"))
+      (when pzCollSeq (set! (deref pzCollSeq) "BINARY")))
+    (block
+      (var [cm : (Ptr ColMeta)] (addr (at tm.cols ci)))
+      (when pzDataType
+        (set! (deref pzDataType) (if (and cm.type-name.ptr (at cm.type-name.ptr 0)) cm.type-name.ptr null)))
+      (when pzCollSeq
+        (set! (deref pzCollSeq)
+          (if cm.custom-name.ptr cm.custom-name.ptr
+              (if (= coll COLL_NOCASE) "NOCASE" (if (= coll COLL_RTRIM) "RTRIM" "BINARY")))))))
+  (when pNotNull (set! (deref pNotNull) nn))
+  (when pPrimaryKey (set! (deref pPrimaryKey) pk))
+  (when pAutoinc (set! (deref pAutoinc) ai))
   (return SQLITE_OK))
 
 (export-c (sqlite3_get_autocommit [db : (Ptr sqlite3)]) -> i32
@@ -382,104 +376,36 @@
   (return null))
 
 (export-c (sqlite3_limit [db : (Ptr sqlite3)] [id : i32] [newVal : i32]) -> i32
-  (when (or (not db) (< id 0) (>= id 12)) (return -1))
-  (var [old : i32] (at db.limits id))
-  (when (>= newVal 0)
-    (if (and (= id SQLITE_LIMIT_LENGTH) (> (cast u64 newVal) MVCC_MAX_LENGTH))
-      (set! newVal (cast i32 MVCC_MAX_LENGTH))
-      (when (and (= id SQLITE_LIMIT_ATTACHED) (> newVal 10)) (set! newVal 10)))
-    (set! (at db.limits id) newVal))
-  (return old))
+  (when (not db) (return -1))
+  (return (mvcc_cp_set_limit db.limits (u64 12) id newVal (cast i32 MVCC_MAX_LENGTH))))
+
+(define-fn (db-cfg-bool [slot : (Ptr bool)] [ap : (Ptr u8)]) -> Unit
+  (var [v : i32] (os_arg_i32 ap))
+  (var [pOut : (Ptr i32)] (cast (Ptr i32) (os_arg_ptr ap)))
+  (when (>= v 0) (set! (deref slot) (!= v 0)))
+  (when pOut (set! (deref pOut) (if (deref slot) 1 0))))
 
 (export-c (mvcc_v_sqlite3_db_config [db : (Ptr sqlite3)] [op : i32] [ap : (Ptr u8)]) -> i32
   (when (not db) (return SQLITE_MISUSE))
-  (var [rc : i32] SQLITE_OK)
   (switch op
     (arm (SQLITE_DBCONFIG_MAINDBNAME)
-      (block
-        (var [nm : (Ptr u8)] (os_arg_ptr ap))
-        (if (and nm (at nm 0))
-            (mvcc_cstring_copy nm (strlen nm) (addr db.main-db-name))
-            (mvcc_cstring_drop (addr db.main-db-name)))
-        (break)))
+      (var [nm : (Ptr u8)] (os_arg_ptr ap))
+      (if (and nm (at nm 0)) (mvcc_cstring_copy nm (strlen nm) (addr db.main-db-name))
+          (mvcc_cstring_drop (addr db.main-db-name)))
+      (return SQLITE_OK))
     (arm (SQLITE_DBCONFIG_LOOKASIDE)
-      (block
-        (os_arg_ptr ap)
-        (os_arg_i32 ap)
-        (os_arg_i32 ap)
-        (break)))
-    (arm (SQLITE_DBCONFIG_ENABLE_FKEY)
-      (block
-        (var [v : i32] (os_arg_i32 ap))
-        (var [pOut : (Ptr i32)] (cast (Ptr i32) (os_arg_ptr ap)))
-        (when (>= v 0) (set! db.foreign-keys-enabled (!= v 0)))
-        (when pOut (set! (deref pOut) (if db.foreign-keys-enabled 1 0)))
-        (break)))
-    (arm (SQLITE_DBCONFIG_ENABLE_TRIGGER)
-      (block
-        (var [v : i32] (os_arg_i32 ap))
-        (var [pOut : (Ptr i32)] (cast (Ptr i32) (os_arg_ptr ap)))
-        (when (>= v 0) (set! db.triggers-enabled (!= v 0)))
-        (when pOut (set! (deref pOut) (if db.triggers-enabled 1 0)))
-        (break)))
-    (arm (SQLITE_DBCONFIG_DEFENSIVE SQLITE_DBCONFIG_WRITABLE_SCHEMA SQLITE_DBCONFIG_DQS_DDL
-           SQLITE_DBCONFIG_DQS_DML
-           SQLITE_DBCONFIG_TRUSTED_SCHEMA
-           SQLITE_DBCONFIG_ENABLE_QPSG
-           SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE
-           SQLITE_DBCONFIG_TRIGGER_EQP
-           SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION
-           SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER
-           SQLITE_DBCONFIG_RESET_DATABASE)
-      (block
-        (var [bit : u32] 0)
-        (switch op
-          (arm (SQLITE_DBCONFIG_DEFENSIVE)
-            (set! bit DBCFG_BIT_DEFENSIVE)
-            (break))
-          (arm (SQLITE_DBCONFIG_WRITABLE_SCHEMA)
-            (set! bit DBCFG_BIT_WRITABLE_SCHEMA)
-            (break))
-          (arm (SQLITE_DBCONFIG_DQS_DDL)
-            (set! bit DBCFG_BIT_DQS_DDL)
-            (break))
-          (arm (SQLITE_DBCONFIG_DQS_DML)
-            (set! bit DBCFG_BIT_DQS_DML)
-            (break))
-          (arm (SQLITE_DBCONFIG_TRUSTED_SCHEMA)
-            (set! bit DBCFG_BIT_TRUSTED_SCHEMA)
-            (break))
-          (arm (SQLITE_DBCONFIG_ENABLE_QPSG)
-            (set! bit DBCFG_BIT_ENABLE_QPSG)
-            (break))
-          (arm (SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE)
-            (set! bit DBCFG_BIT_NO_CKPT_ON_CLOSE)
-            (break))
-          (arm (SQLITE_DBCONFIG_TRIGGER_EQP)
-            (set! bit DBCFG_BIT_TRIGGER_EQP)
-            (break))
-          (arm (SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION)
-            (set! bit DBCFG_BIT_ENABLE_LOAD_EXT)
-            (break))
-          (arm (SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER)
-            (set! bit DBCFG_BIT_ENABLE_FTS3_TOK)
-            (break))
-          (arm (SQLITE_DBCONFIG_RESET_DATABASE)
-            (set! bit DBCFG_BIT_RESET_DATABASE)
-            (break))
-          (arm (else)
-            (break)))
-        (var [v : i32] (os_arg_i32 ap))
-        (var [pOut : (Ptr i32)] (cast (Ptr i32) (os_arg_ptr ap)))
-        (if (= v 0)
-          (bitand! db.dbcfg-flags (bitnot bit))
-          (when (> v 0) (bitor! db.dbcfg-flags bit)))
-        (when pOut (set! (deref pOut) (if (bitand db.dbcfg-flags bit) 1 0)))
-        (break)))
+      (os_arg_ptr ap) (os_arg_i32 ap) (os_arg_i32 ap)
+      (return SQLITE_OK))
+    (arm (SQLITE_DBCONFIG_ENABLE_FKEY) (db-cfg-bool (addr db.foreign-keys-enabled) ap) (return SQLITE_OK))
+    (arm (SQLITE_DBCONFIG_ENABLE_TRIGGER) (db-cfg-bool (addr db.triggers-enabled) ap) (return SQLITE_OK))
     (arm (else)
-      (set! rc SQLITE_ERROR)
-      (break)))
-  (return rc))
+      (var [bit : u32] (mvcc_lib_dbcfg_bit op))
+      (when (= bit 0) (return SQLITE_ERROR))
+      (var [v : i32] (os_arg_i32 ap))
+      (var [pOut : (Ptr i32)] (cast (Ptr i32) (os_arg_ptr ap)))
+      (if (= v 0) (bitand! db.dbcfg-flags (bitnot bit)) (when (> v 0) (bitor! db.dbcfg-flags bit)))
+      (when pOut (set! (deref pOut) (if (bitand db.dbcfg-flags bit) 1 0)))
+      (return SQLITE_OK))))
 
 (export-c (sqlite3_wal_checkpoint_v2 [db : (Ptr sqlite3)] [zDb : (Ptr u8)] [eMode : i32]
                             [pnLog : (Ptr i32)] [pnCkpt : (Ptr i32)]) -> i32
@@ -487,17 +413,10 @@
   (when pnLog (set! (deref pnLog) 0))
   (when pnCkpt (set! (deref pnCkpt) 0))
   (when (not db) (return SQLITE_MISUSE))
+  (when (and zDb (ci-eq zDb "temp")) (return SQLITE_OK))
   (var [target : (Ptr SharedDb)] null)
-  (if (or (not zDb) (ci-eq zDb "main"))
-    (set! target (if db.main-sdb db.main-sdb db.sdb))
-    (if (ci-eq zDb "temp")
-      (return SQLITE_OK)
-      (block
-        (var [a : (Ptr AttachedDb)] (db-find-attached db zDb))
-        (when (not a)
-          (mvcc_db_error db SQLITE_ERROR "unknown database: %s" zDb)
-          (return SQLITE_ERROR))
-        (set! target a.sdb))))
+  (var [rrc : i32] (db-resolve-schema-sdb-err db zDb (addr target)))
+  (when (!= rrc SQLITE_OK) (return rrc))
   (var [frames : u64] 0)
   (var [rc : i32] (shared-db-checkpoint target (addr frames)))
   (when (!= rc SQLITE_OK)
@@ -553,18 +472,30 @@
   (var [a : (Ptr AttachedDb)] (db-find-attached db zSchema))
   (return (if a a.sdb null)))
 
-(export-c (sqlite3_mvcc_sync_remote [db : (Ptr sqlite3)] [zSchema : (Ptr u8)]
-                                    [out-updated : (Ptr i32)]) -> i32
-  (when out-updated (set! (deref out-updated) 0))
+(define-fn (db-resolve-schema-sdb-err [db : (Ptr sqlite3)] [zSchema : (Ptr u8)]
+                                      [out-sdb : (Ptr (Ptr SharedDb))]) -> i32
   (when (not db) (return SQLITE_MISUSE))
   (var [sdb : (Ptr SharedDb)] (db-resolve-schema-sdb db zSchema))
   (when (or (not sdb) (not sdb.engine))
     (mvcc_db_error db SQLITE_ERROR "unknown database: %s" (if zSchema zSchema "main"))
     (return SQLITE_ERROR))
-  (var [rc : i32] (shared-db-sync-object-remote sdb out-updated))
-  (when (!= rc SQLITE_OK)
-    (mvcc_db_error db rc "%s" (sqlite3_errstr rc)))
+  (set! (deref out-sdb) sdb)
+  (return SQLITE_OK))
+
+(define-fn (opt-etag-len [etag : (Ptr u8)] [etag-len : i32]) -> u64
+  (return (if (not etag) (u64 0) (if (< etag-len 0) (strlen etag) (cast u64 etag-len)))))
+
+(define-fn (db-finish-mvcc-rc [db : (Ptr sqlite3)] [rc : i32]) -> i32
+  (when (!= rc SQLITE_OK) (mvcc_db_error db rc "%s" (sqlite3_errstr rc)))
   (return rc))
+
+(export-c (sqlite3_mvcc_sync_remote [db : (Ptr sqlite3)] [zSchema : (Ptr u8)]
+                                    [out-updated : (Ptr i32)]) -> i32
+  (when out-updated (set! (deref out-updated) 0))
+  (var [sdb : (Ptr SharedDb)] null)
+  (var [rrc : i32] (db-resolve-schema-sdb-err db zSchema (addr sdb)))
+  (when (!= rrc SQLITE_OK) (return rrc))
+  (return (db-finish-mvcc-rc db (shared-db-sync-object-remote sdb out-updated))))
 
 (export-c (sqlite3_mvcc_head_etag [db : (Ptr sqlite3)] [zSchema : (Ptr u8)]
                                   [out-etag : (Ptr u8)] [ecap : i32]
@@ -574,18 +505,10 @@
   (when (not db) (return SQLITE_MISUSE))
   (var [sdb : (Ptr SharedDb)] (db-resolve-schema-sdb db zSchema))
   (when (or (not sdb) (not sdb.engine)) (return SQLITE_ERROR))
-  (var [txid : u64] 0)
   (var [elen : u64] 0)
-  (var [hlen : u64] 0)
-  (var [cap : u64] (if (> ecap 0) (cast u64 (- ecap 1)) (u64 0)))
-  (var [ok : i32]
-    (mvcc_engine_head_snapshot sdb.engine (addr txid)
-      (if (and out-etag (> cap (u64 0))) out-etag (addr g_empty_byte))
-      cap (addr elen) (addr g_empty_byte) (u64 0) (addr hlen)))
-  (when (= ok 0) (return SQLITE_OK))
-  (var [cp : u64] (if (< elen cap) elen cap))
-  (when (and out-etag (> ecap 0)) (set! (at out-etag cp) 0))
-  (when out-len (set! (deref out-len) (cast i32 elen)))
+  (when (!= (mvcc_br_engine_head_snapshot sdb.engine null out-etag
+              (if (> ecap 0) (cast u64 ecap) (u64 0)) (addr elen) null (u64 0) null) 0)
+    (when out-len (set! (deref out-len) (cast i32 elen))))
   (return SQLITE_OK))
 
 (export-c (sqlite3_mvcc_set_head_etag [db : (Ptr sqlite3)] [zSchema : (Ptr u8)]
@@ -593,13 +516,8 @@
   (when (not db) (return SQLITE_MISUSE))
   (var [sdb : (Ptr SharedDb)] (db-resolve-schema-sdb db zSchema))
   (when (or (not sdb) (not sdb.engine)) (return SQLITE_ERROR))
-  (var [elen : u64]
-    (if (not etag) (u64 0)
-        (if (< etag-len 0) (strlen etag) (cast u64 etag-len))))
   (var [ok : i32]
-    (mvcc_engine_set_head_etag sdb.engine
-      (if etag etag (addr g_empty_byte))
-      elen))
+    (mvcc_engine_set_head_etag sdb.engine (if etag etag (addr g_empty_byte)) (opt-etag-len etag etag-len)))
   (return (if (!= ok 0) SQLITE_OK SQLITE_ERROR)))
 
 (export-c (sqlite3_mvcc_head_snapshot [db : (Ptr sqlite3)] [zSchema : (Ptr u8)]
@@ -613,21 +531,11 @@
   (when (not db) (return SQLITE_MISUSE))
   (var [sdb : (Ptr SharedDb)] (db-resolve-schema-sdb db zSchema))
   (when (or (not sdb) (not sdb.engine)) (return SQLITE_ERROR))
-  (var [txid : u64] 0)
-  (var [elen : u64] 0)
-  (var [hlen : u64] 0)
-  (var [ec : u64] (if (> ecap 0) (cast u64 (- ecap 1)) (u64 0)))
-  (var [hc : u64] (if (> hcap 0) (cast u64 hcap) (u64 0)))
-  (var [ok : i32]
-    (mvcc_engine_head_snapshot sdb.engine (addr txid)
-      (if (and out-etag (> ec (u64 0))) out-etag (addr g_empty_byte))
-      ec (addr elen)
-      (if (and out-head (> hc (u64 0))) out-head (addr g_empty_byte))
-      hc (addr hlen)))
-  (when (= ok 0) (return SQLITE_ERROR))
-  (var [cp : u64] (if (< elen ec) elen ec))
-  (when (and out-etag (> ecap 0)) (set! (at out-etag cp) 0))
-  (when out-txid (set! (deref out-txid) txid))
+  (var [elen : u64] 0) (var [hlen : u64] 0)
+  (when (= (mvcc_br_engine_head_snapshot sdb.engine out-txid
+             out-etag (if (> ecap 0) (cast u64 ecap) (u64 0)) (addr elen)
+             out-head (if (> hcap 0) (cast u64 hcap) (u64 0)) (addr hlen)) 0)
+    (return SQLITE_ERROR))
   (when out-hlen (set! (deref out-hlen) (cast i32 hlen)))
   (when out-elen (set! (deref out-elen) (cast i32 elen)))
   (return SQLITE_OK))
@@ -637,58 +545,28 @@
                                           [etag : (Ptr u8)] [etag-len : i32]
                                           [out-updated : (Ptr i32)]) -> i32
   (when out-updated (set! (deref out-updated) 0))
-  (when (not db) (return SQLITE_MISUSE))
-  (when (or (not head-bytes) (<= head-len 0)) (return SQLITE_MISUSE))
-  (var [sdb : (Ptr SharedDb)] (db-resolve-schema-sdb db zSchema))
-  (when (or (not sdb) (not sdb.engine))
-    (mvcc_db_error db SQLITE_ERROR "unknown database: %s" (if zSchema zSchema "main"))
-    (return SQLITE_ERROR))
-  (var [elen : u64]
-    (if (not etag) (u64 0)
-        (if (< etag-len 0) (strlen etag) (cast u64 etag-len))))
-  (var [rc : i32]
-    (shared-db-apply-remote-head sdb head-bytes (cast u64 head-len) etag elen out-updated))
-  (when (!= rc SQLITE_OK)
-    (mvcc_db_error db rc "%s" (sqlite3_errstr rc)))
-  (return rc))
+  (when (or (not db) (not head-bytes) (<= head-len 0)) (return SQLITE_MISUSE))
+  (var [sdb : (Ptr SharedDb)] null)
+  (var [rrc : i32] (db-resolve-schema-sdb-err db zSchema (addr sdb)))
+  (when (!= rrc SQLITE_OK) (return rrc))
+  (return (db-finish-mvcc-rc db
+            (shared-db-apply-remote-head sdb head-bytes (cast u64 head-len)
+              etag (opt-etag-len etag etag-len) out-updated))))
 
 (export-c (sqlite3_mvcc_notify_etag [db : (Ptr sqlite3)] [zSchema : (Ptr u8)]
                                     [etag : (Ptr u8)] [etag-len : i32]
                                     [out-updated : (Ptr i32)]) -> i32
   (when out-updated (set! (deref out-updated) 0))
-  (when (not db) (return SQLITE_MISUSE))
-  (var [sdb : (Ptr SharedDb)] (db-resolve-schema-sdb db zSchema))
-  (when (or (not sdb) (not sdb.engine))
-    (mvcc_db_error db SQLITE_ERROR "unknown database: %s" (if zSchema zSchema "main"))
-    (return SQLITE_ERROR))
-  (var [elen : u64]
-    (if (not etag) (u64 0)
-        (if (< etag-len 0) (strlen etag) (cast u64 etag-len))))
-  (var [rc : i32] (shared-db-notify-etag sdb etag elen out-updated))
-  (when (!= rc SQLITE_OK)
-    (mvcc_db_error db rc "%s" (sqlite3_errstr rc)))
-  (return rc))
+  (var [sdb : (Ptr SharedDb)] null)
+  (var [rrc : i32] (db-resolve-schema-sdb-err db zSchema (addr sdb)))
+  (when (!= rrc SQLITE_OK) (return rrc))
+  (return (db-finish-mvcc-rc db
+            (shared-db-notify-etag sdb etag (opt-etag-len etag etag-len) out-updated))))
 
 (export-c (sqlite3_mvcc_gc_objects [db : (Ptr sqlite3)] [zSchema : (Ptr u8)]
                                    [compact : i32] [min-keep-txid : u64]) -> i64
   (when (not db) (return (i64 -1)))
-  (var [sdb : (Ptr SharedDb)] (db-resolve-schema-sdb db zSchema))
-  (when (or (not sdb) (not sdb.engine)) (return (i64 -1)))
-  (commit-exec-lock sdb)
-  (when sdb.is-object
-    (shared-db-flush-object-ex sdb #t #t)
-    (shared-db-obj-flush-lock sdb))
-  (var [before-ftx : u64] (if sdb.is-object (mvcc_engine_cow_flushed_txid sdb.engine) (u64 0)))
-  (var [active-snaps : u64] (shared-db-active-snapshots sdb))
-  (var [deleted : i64] (mvcc_engine_gc_objects sdb.engine compact min-keep-txid active-snaps))
-  (var [after-ftx : u64] (if sdb.is-object (mvcc_engine_cow_flushed_txid sdb.engine) (u64 0)))
-  (when sdb.is-object (shared-db-obj-flush-unlock sdb))
-  (commit-exec-unlock sdb)
-  (when sdb.is-object
-    (shared-db-finish-remote-sync sdb 0)
-    (when (and (>= deleted 0) (> after-ftx before-ftx))
-      (shared-db-note-local-publish sdb)))
-  (return deleted))
+  (return (shared-db-gc-objects (db-resolve-schema-sdb db zSchema) compact min-keep-txid)))
 
 (export-c (sqlite3_mvcc_sweep_objects [db : (Ptr sqlite3)] [zSchema : (Ptr u8)]
                                       [grace-ttl-ms : i64] [out-deleted : (Ptr u64)]) -> i32
@@ -696,15 +574,7 @@
   (when (not db) (return SQLITE_MISUSE))
   (var [sdb : (Ptr SharedDb)] (db-resolve-schema-sdb db zSchema))
   (when (or (not sdb) (not sdb.engine) (not sdb.is-object)) (return SQLITE_ERROR))
-  (var [bs : u64] (u64 0))
-  (var [ss : u64] (u64 0))
-  (var [lv : u64] (u64 0))
   (var [sd : u64] (u64 0))
-  (var [hd : u64] (u64 0))
-  (var [kg : u64] (u64 0))
-  (var [dl : u64] (u64 0))
-  (var [rc : i32]
-    (mvcc_sweep_objects sdb.engine grace-ttl-ms
-      (addr bs) (addr ss) (addr lv) (addr sd) (addr hd) (addr kg) (addr dl)))
+  (var [rc : i32] (mvcc_br_engine_sweep_deleted sdb.engine grace-ttl-ms (addr sd)))
   (when out-deleted (set! (deref out-deleted) sd))
   (return (if (= rc 0) SQLITE_OK SQLITE_ERROR)))

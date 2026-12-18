@@ -7,7 +7,7 @@
          (only-in "sql-results.rkt" SqlResultCell sql-null-cell sql-number-cell sql-result-buffer)
          (only-in "sql-cell.rkt" sql-cell-clone)
          (only-in "sql-eval.rkt" sql-cast)
-         (only-in "volcano-expr.rkt" BvCell bv-apply-numeric))
+         (only-in "volcano-expr.rkt" BvCell bv-num-of bv-apply-numeric))
 (provide SqlTable SqlCheck SqlField SqlForeignKey sql-table sql-table-column sql-field-dynamic-default?
          sql-table-has-trigger? sql-table-triggers!
          sql-table-set-col-enum! sql-table-set-col-default!)
@@ -51,14 +51,14 @@
            (= t SQLITE_NULL) (and (= t SQLITE_FLOAT) (f-nan? f)))
        (sql-null-cell)]
       [(and (= aff AFF_TEXT) (or (= t SQLITE_INTEGER) (= t SQLITE_FLOAT)))
-       (sql-cast AFF_TEXT (sql-number-cell (BvCell t 0 sub 0 i f 0 0)))]
+       (sql-cast AFF_TEXT (sql-number-cell (BvCell t 0 sub 0 (bv-num-of t i f) 0 0)))]
       [else
        (let ([b (bytes-empty)])
          (when (or (= t SQLITE_TEXT) (= t SQLITE_BLOB))
            (with-view ([slab a -> slab])
              (span-append-to-bytes! b sql n slab (field c const-span))))
          (let ([v (let-view ([(s m) (bytes-slice b)])
-                    (let ([cell (BvCell t 0 sub 0 i f 0 m)])
+                    (let ([cell (BvCell t 0 sub 0 (bv-num-of t i f) 0 m)])
                       (if (or (= t SQLITE_BLOB) (= aff AFF_BLOB) (= aff AFF_TEXT))
                           cell (bv-apply-numeric cell aff s m))))])
            (if (or (= (field v tag) SQLITE_BLOB) (= (field v tag) SQLITE_TEXT))

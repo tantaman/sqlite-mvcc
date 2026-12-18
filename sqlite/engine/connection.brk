@@ -31,11 +31,6 @@
   (mvcc_db_error db SQLITE_ERROR "no such collation sequence: %s" (if name name ""))
   (return SQLITE_ERROR))
 
-(define-fn (db-find-collation-id [db : (Ptr sqlite3)] [name : (Ptr u8)]) -> i32
-  (when (or (not db) (not name)) (return -1))
-  (var [id : u8] (mvcc_find_collation (addr db.coll-names) name (strlen name)))
-  (return (if (= id 255) -1 (cast i32 id))))
-
 ;; The catalog may be shared by connections with different callback slots.
 (define-fn (column-collation [tm : (Ptr TableMeta)] [ci : i32]) -> u8
   (var [coll : u8] (field (at tm.cols ci) collation))
@@ -55,18 +50,7 @@
   (set! db.wal-autocheckpoint 1000)
   (set! db.error-offset -1)
   (atomic-init! (addr db.interrupted) 0)
-  (set! (at db.limits SQLITE_LIMIT_LENGTH) (cast i32 MVCC_MAX_LENGTH))
-  (set! (at db.limits SQLITE_LIMIT_SQL_LENGTH) 10000000)
-  (set! (at db.limits SQLITE_LIMIT_COLUMN) 2000)
-  (set! (at db.limits SQLITE_LIMIT_EXPR_DEPTH) 1000)
-  (set! (at db.limits SQLITE_LIMIT_COMPOUND_SELECT) 500)
-  (set! (at db.limits SQLITE_LIMIT_VDBE_OP) 250000000)
-  (set! (at db.limits SQLITE_LIMIT_FUNCTION_ARG) 127)
-  (set! (at db.limits SQLITE_LIMIT_ATTACHED) 10)
-  (set! (at db.limits SQLITE_LIMIT_LIKE_PATTERN_LENGTH) 50000)
-  (set! (at db.limits SQLITE_LIMIT_VARIABLE_NUMBER) 32766)
-  (set! (at db.limits SQLITE_LIMIT_TRIGGER_DEPTH) 100)
-  (set! (at db.limits SQLITE_LIMIT_WORKER_THREADS) 0))
+  (mvcc_cp_init_limits db.limits (u64 12) (cast i32 MVCC_MAX_LENGTH)))
 
 (define-fn (db-return-rc [db : (Ptr sqlite3)] [rc : i32]) -> i32
   (when (or (= rc SQLITE_OK) (= rc SQLITE_ROW) (= rc SQLITE_DONE)) (return rc))
@@ -77,14 +61,7 @@
 (define-callback (default-busy-timeout-cb [arg : (Ptr u8)] [count : i32]) -> i32
   (var [db : (Ptr sqlite3)] (cast (Ptr sqlite3) arg))
   (when (or (not db) (<= db.busy-timeout-ms 0)) (return 0))
-  (static [delays-ms : (Array i32 12)] (init 1 2 5 10 15 20 25 25 25 50 50 100))
-  (var [total-ms : i32] 0)
-  (for ((var [i : i32] 0) (< i count) (inc! i))
-    (add! total-ms (at delays-ms (if (< i 12) i 11)))
-    (when (>= total-ms db.busy-timeout-ms) (return 0)))
-  (var [delay : i32] (at delays-ms (if (< count 12) count 11)))
-  (when (> (+ total-ms delay) db.busy-timeout-ms)
-    (set! delay (- db.busy-timeout-ms total-ms)))
+  (var [delay : i32] (mvcc_cp_busy_delay_ms count db.busy-timeout-ms))
   (when (<= delay 0) (return 0))
   (var [ts : OsTimespec])
   (set! ts.tv-sec (/ delay 1000))
@@ -105,69 +82,55 @@
   (mvcc_functions_close (addr db.udfs) (addr retired))
   (mvcc_functions_drop (addr retired)))
 
-(define-fn (db-find-udf [db : (Ptr sqlite3)] [name : (Ptr u8)] [argc : i32] [want-agg : bool]) -> bool
-  (return (and db db.udfs.len name
-               (mvcc_function_has (addr db.udfs) name (strlen name) argc want-agg))))
-
 (define-fn (db-enter-udf [db : (Ptr sqlite3)] [name : (Ptr u8)] [argc : i32]
                          [want-agg : bool] [out : (Ptr UserFunc)]) -> bool
   (return (and db db.udfs.len name
                (mvcc_function_enter (addr db.udfs) name (strlen name) argc want-agg out))))
 
-;; Lock-free catalog fetch for main DB: single atomic acquire load on steady state (zero shared writes!).
-(define-fn (db-get-catalog [db : (Ptr sqlite3)]) -> (Ptr CatalogSnap)
-  ;; BEGIN pins cached_cat for the lifetime of the matching engine
-  ;; snapshot. Private DDL shadows it until ROLLBACK TO or transaction end.
-  (when db.tx
-    ;; BEGIN pins cached_cat for the lifetime of the matching engine
-    ;; snapshot. Private DDL shadows it until ROLLBACK TO or transaction end.
-    (return (if db.tx-cat db.tx-cat db.cached-cat)))
-  (when db.pinned-cat (return db.pinned-cat))
-  (var [sdb : (Ptr SharedDb)] (if db.main-sdb db.main-sdb db.sdb))
+(define-fn (cat-slot-refresh [sdb : (Ptr SharedDb)]
+                             [cached-cat : (Ptr (Ptr CatalogSnap))]
+                             [cached-gen : (Ptr u64)]) -> (Ptr CatalogSnap)
   (var [gen : u64] (atomic-load (addr sdb.catalog-gen) acquire))
-  (when (and db.cached-cat (= db.cached-gen gen)) (return db.cached-cat))
+  (when (and (deref cached-cat) (= (deref cached-gen) gen)) (return (deref cached-cat)))
   (pthread_mutex_lock (addr sdb.ddl-mu))
   (var [snap : (Ptr CatalogSnap)] sdb.current-cat)
   (catalog-snap-retain snap)
   (var [latest : u64] (atomic-load (addr sdb.catalog-gen) relaxed))
   (pthread_mutex_unlock (addr sdb.ddl-mu))
-  (when db.cached-cat (catalog-snap-release db.cached-cat))
-  (set! db.cached-cat snap)
-  (set! db.cached-gen latest)
+  (when (deref cached-cat) (catalog-snap-release (deref cached-cat)))
+  (set! (deref cached-cat) snap)
+  (set! (deref cached-gen) latest)
   (return snap))
 
-(define-fn (db-set-tx-cat [db : (Ptr sqlite3)] [new-cat : (Ptr CatalogSnap)]) -> Unit
-  (when (not db)
+;; Lock-free catalog fetch for main DB: single atomic acquire load on steady state.
+(define-fn (db-get-catalog [db : (Ptr sqlite3)]) -> (Ptr CatalogSnap)
+  (when db.tx (return (if db.tx-cat db.tx-cat db.cached-cat)))
+  (when db.pinned-cat (return db.pinned-cat))
+  (var [sdb : (Ptr SharedDb)] (if db.main-sdb db.main-sdb db.sdb))
+  (return (cat-slot-refresh sdb (addr db.cached-cat) (addr db.cached-gen))))
+
+(define-fn (tx-cat-swap [db : (Ptr sqlite3)] [slot : (Ptr (Ptr CatalogSnap))]
+                        [new-cat : (Ptr CatalogSnap)]) -> Unit
+  (when (not slot)
     (when new-cat (catalog-snap-release new-cat))
     (return))
-  (when db.tx-cat (catalog-snap-release db.tx-cat))
-  (set! db.tx-cat new-cat)
-  (mvcc_stats_reset db.stats))
+  (when (or (deref slot) new-cat)
+    (when (deref slot) (catalog-snap-release (deref slot)))
+    (set! (deref slot) new-cat)
+    (when db (mvcc_stats_reset db.stats))))
+
+(define-fn (db-set-tx-cat [db : (Ptr sqlite3)] [new-cat : (Ptr CatalogSnap)]) -> Unit
+  (tx-cat-swap db (if db (addr db.tx-cat) null) new-cat))
 
 (define-fn (db-clear-tx-cat [db : (Ptr sqlite3)]) -> Unit
-  (when (not db) (return))
-  (when db.tx-cat
-    (catalog-snap-release db.tx-cat)
-    (set! db.tx-cat null)
-    (mvcc_stats_reset db.stats)))
+  (when db (tx-cat-swap db (addr db.tx-cat) null)))
 
 (define-fn (adb-set-tx-cat [db : (Ptr sqlite3)] [adb : (Ptr AttachedDb)]
                            [new-cat : (Ptr CatalogSnap)]) -> Unit
-  (when (not adb)
-    (when new-cat (catalog-snap-release new-cat))
-    (return))
-  (when adb.tx-cat (catalog-snap-release adb.tx-cat))
-  (set! adb.tx-cat new-cat)
-  (when db
-    (mvcc_stats_reset db.stats)))
+  (tx-cat-swap db (if adb (addr adb.tx-cat) null) new-cat))
 
 (define-fn (adb-clear-tx-cat [db : (Ptr sqlite3)] [adb : (Ptr AttachedDb)]) -> Unit
-  (when (not adb) (return))
-  (when adb.tx-cat
-    (catalog-snap-release adb.tx-cat)
-    (set! adb.tx-cat null)
-    (when db
-      (mvcc_stats_reset db.stats))))
+  (when adb (tx-cat-swap db (addr adb.tx-cat) null)))
 
 (export-c (mvcc_v_db_set_error [db : (Ptr sqlite3)] [code : i32] [fmt : (Ptr u8)]
                             [ap : (Ptr u8)]) -> Unit
@@ -181,73 +144,44 @@
 
 (define-fn (db-clear-error [db : (Ptr sqlite3)]) -> Unit
   (when (not db) (return))
+  (when (and (= db.errcode SQLITE_OK) (= db.extended-errcode SQLITE_OK) (= db.error-offset -1))
+    (return))
   (set! db.errcode SQLITE_OK)
   (set! db.extended-errcode SQLITE_OK)
   (set! db.error-offset -1)
   (strcpy db.errmsg "not an error"))
 
 (define-fn (open-err-msg [rc : i32]) -> (Ptr u8)
-  (when (= rc SQLITE_NOTADB)
-    (return "SQLite file format is not supported (API-compatible only; dump SQL with sqlite3 and import into a new database)"))
-  (when (= rc SQLITE_CORRUPT)
-    (return "database disk image is malformed"))
-  (return "unable to open database file"))
+  (return (mvcc_lib_open_err_msg rc)))
 
-(define-fn (savepoint-free [sp : (Ptr Savepoint)]) -> Unit
-  (mvcc_cstring_drop (addr sp.name))
-  (when sp.saved-tx-cat (catalog-snap-release sp.saved-tx-cat))
-  (when sp.saved-temp-tx-cat (catalog-snap-release sp.saved-temp-tx-cat))
-  (for ((var [i : i32] 0) (< i 10) (inc! i))
-    (when (at sp.saved-att-tx-cat i)
-      (catalog-snap-release (at sp.saved-att-tx-cat i))))
-  (memset sp 0 (size-of (deref sp))))
+(export-c (mvcc_sp_release_cat [tok : u64]) -> Unit
+  (when (!= tok (u64 0)) (catalog-snap-release (cast (Ptr CatalogSnap) tok))))
 
 (define-fn (db-clear-savepoints [db : (Ptr sqlite3)]) -> Unit
-  (for ((var [i : i32] 0) (< i db.n-savepoints) (inc! i))
-    (savepoint-free (addr (at db.savepoints i))))
-  (set! db.n-savepoints 0))
+  (when (and db db.savepoints) (mvcc_sp_pop_from db.savepoints 0)))
 
 (define-fn (attached-get-catalog [adb : (Ptr AttachedDb)]) -> (Ptr CatalogSnap)
   (when (or (not adb) (not adb.sdb)) (return null))
   (when adb.tx
     (when adb.tx-cat (return adb.tx-cat))
     (when adb.cached-cat (return adb.cached-cat)))
-  (var [sdb : (Ptr SharedDb)] adb.sdb)
-  (when (and sdb.is-cow (not adb.tx)) (shared-db-sync-cow-if-needed sdb))
-  (var [gen : u64] (atomic-load (addr sdb.catalog-gen) acquire))
-  (when (and adb.cached-cat (= adb.cached-gen gen)) (return adb.cached-cat))
-  (pthread_mutex_lock (addr sdb.ddl-mu))
-  (var [snap : (Ptr CatalogSnap)] sdb.current-cat)
-  (catalog-snap-retain snap)
-  (var [latest : u64] (atomic-load (addr sdb.catalog-gen) relaxed))
-  (pthread_mutex_unlock (addr sdb.ddl-mu))
-  (when adb.cached-cat (catalog-snap-release adb.cached-cat))
-  (set! adb.cached-cat snap)
-  (set! adb.cached-gen latest)
-  (return snap))
+  (when (and adb.sdb.is-cow (not adb.tx)) (shared-db-sync-cow-if-needed adb.sdb))
+  (return (cat-slot-refresh adb.sdb (addr adb.cached-cat) (addr adb.cached-gen))))
 
 ;; Pair the immutable catalog with the root when opening a transaction.
-;; Check the generation after acquiring the root as a concurrent DDL can
-;; otherwise make a prepared write omit a new index or use a recycled slot.
-;; DML-only commits don't change this generation and never block BEGIN.
 (define-fn (begin-catalog-tx [db : (Ptr sqlite3)] [sdb : (Ptr SharedDb)]
                             [adb : (Ptr AttachedDb)] [ro : i32] [stripe : (Ptr u8)]
                             [out : (Ptr (Ptr CatalogSnap))]) -> (Ptr TxState)
   (for ((var [attempt : i32] 0) #t (inc! attempt))
     (var [locked : bool] (> attempt 0))
     (when locked
-      (if sdb.is-object
-        (shared-db-obj-lane-lock sdb)
-        (pthread_mutex_lock (addr sdb.commit-exec-mu)))
+      (sdb-lane-lock sdb)
       (when sdb.is-cow (shared-db-sync-cow-if-needed sdb)))
     (var [cat : (Ptr CatalogSnap)] (if adb (attached-get-catalog adb) (db-get-catalog db)))
     (var [gen : u64] (if adb adb.cached-gen db.cached-gen))
     (var [tx : (Ptr TxState)] (engine-tx-begin sdb ro stripe))
     (when (not tx)
-      (when locked
-        (if sdb.is-object
-          (shared-db-obj-lane-unlock sdb)
-          (pthread_mutex_unlock (addr sdb.commit-exec-mu))))
+      (when locked (sdb-lane-unlock sdb))
       (return null))
     (var [ok : bool]
       (and (not (atomic-load (addr sdb.publishing-ddl) acquire))
@@ -255,10 +189,7 @@
                (= (mvcc_engine_schema_epoch sdb.engine)
                   (atomic-load (addr sdb.last-schema-epoch) acquire)))
            (= gen (atomic-load (addr sdb.catalog-gen) acquire))))
-    (when locked
-      (if sdb.is-object
-        (shared-db-obj-lane-unlock sdb)
-        (pthread_mutex_unlock (addr sdb.commit-exec-mu))))
+    (when locked (sdb-lane-unlock sdb))
     (when ok
       (when out (set! (deref out) cat))
       (return tx))
@@ -321,122 +252,39 @@
   (when out-cat (set! (deref out-cat) (attached-get-catalog a)))
   (return 1))
 
-;; Returns 1 if table found, 0 if not found, -1 if unknown schema
-(define-fn (db-resolve-table [db : (Ptr sqlite3)] [schema : (Ptr u8)] [tbl-name : (Ptr u8)]
-                            [out-adb : (Ptr (Ptr AttachedDb))]
-                            [out-sdb : (Ptr (Ptr SharedDb))]
-                            [out-cat : (Ptr (Ptr CatalogSnap))]
-                            [out-tm : (Ptr (Ptr TableMeta))]) -> i32
-  (when out-adb (set! (deref out-adb) null))
-  (when out-sdb (set! (deref out-sdb) null))
-  (when out-cat (set! (deref out-cat) null))
-  (when out-tm (set! (deref out-tm) null))
-  (when (or (not db) (not tbl-name)) (return 0))
-  (when schema
-    (var [adb : (Ptr AttachedDb)] null)
-    (var [sdb : (Ptr SharedDb)] null)
-    (var [cat : (Ptr CatalogSnap)] null)
-    (var [r : i32] (db-resolve-schema-target db schema #f #f (addr adb) (addr sdb) (addr cat)))
-    (when (<= r 0) (return r))
-    (var [tm : (Ptr TableMeta)] (catalog-find-table cat tbl-name))
-    (when (not tm) (return 0))
+;; Probe one schema's catalog for table (and optionally view).
+;; Returns 1 if table, 2 if view, 0 if not found.
+(define-fn (db-probe-cat [adb : (Ptr AttachedDb)] [sdb : (Ptr SharedDb)]
+                         [cat : (Ptr CatalogSnap)] [name : (Ptr u8)] [want-views : bool]
+                         [out-adb : (Ptr (Ptr AttachedDb))] [out-sdb : (Ptr (Ptr SharedDb))]
+                         [out-cat : (Ptr (Ptr CatalogSnap))] [out-tm : (Ptr (Ptr TableMeta))]
+                         [out-vm : (Ptr (Ptr SqlDefinition))]) -> i32
+  (var [tm : (Ptr TableMeta)] (catalog-find-table cat name))
+  (when tm
     (when out-adb (set! (deref out-adb) adb))
     (when out-sdb (set! (deref out-sdb) sdb))
     (when out-cat (set! (deref out-cat) cat))
     (when out-tm (set! (deref out-tm) tm))
     (return 1))
-  (when db.temp-db
-    (var [tcat : (Ptr CatalogSnap)] (attached-get-catalog db.temp-db))
-    (var [tm : (Ptr TableMeta)] (catalog-find-table tcat tbl-name))
-    (when tm
-      (when out-adb (set! (deref out-adb) db.temp-db))
-      (when out-sdb (set! (deref out-sdb) db.temp-db.sdb))
-      (when out-cat (set! (deref out-cat) tcat))
-      (when out-tm (set! (deref out-tm) tm))
-      (return 1)))
-  (block
-    (var [msdb : (Ptr SharedDb)] (if db.main-sdb db.main-sdb db.sdb))
-    (var [mcat : (Ptr CatalogSnap)] (db-get-catalog db))
-    (var [tm : (Ptr TableMeta)] (catalog-find-table mcat tbl-name))
-    (when tm
-      (when out-adb (set! (deref out-adb) null))
-      (when out-sdb (set! (deref out-sdb) msdb))
-      (when out-cat (set! (deref out-cat) mcat))
-      (when out-tm (set! (deref out-tm) tm))
-      (return 1)))
-  (for ((var [i : i32] 0) (< i db.n-attached) (inc! i))
-    (var [acat : (Ptr CatalogSnap)] (attached-get-catalog (addr (at db.attached i))))
-    (var [tm : (Ptr TableMeta)] (catalog-find-table acat tbl-name))
-    (when tm
-      (when out-adb (set! (deref out-adb) (addr (at db.attached i))))
-      (when out-sdb (set! (deref out-sdb) (field (at db.attached i) sdb)))
-      (when out-cat (set! (deref out-cat) acat))
-      (when out-tm (set! (deref out-tm) tm))
-      (return 1)))
-  (return 0))
-
-;; Returns 1 if view found, 0 if not found, -1 if unknown schema
-(define-fn (db-resolve-view [db : (Ptr sqlite3)] [schema : (Ptr u8)] [view-name : (Ptr u8)]
-                            [out-adb : (Ptr (Ptr AttachedDb))]
-                            [out-sdb : (Ptr (Ptr SharedDb))]
-                            [out-cat : (Ptr (Ptr CatalogSnap))]
-                            [out-vm : (Ptr (Ptr SqlDefinition))]) -> i32
-  (when out-adb (set! (deref out-adb) null))
-  (when out-sdb (set! (deref out-sdb) null))
-  (when out-cat (set! (deref out-cat) null))
-  (when out-vm (set! (deref out-vm) null))
-  (when (or (not db) (not view-name)) (return 0))
-  (when schema
-    (var [adb : (Ptr AttachedDb)] null)
-    (var [sdb : (Ptr SharedDb)] null)
-    (var [cat : (Ptr CatalogSnap)] null)
-    (var [r : i32] (db-resolve-schema-target db schema #f #f (addr adb) (addr sdb) (addr cat)))
-    (when (<= r 0) (return r))
-    (var [vm : (Ptr SqlDefinition)] (catalog-find-view cat view-name))
-    (when (not vm) (return 0))
-    (when out-adb (set! (deref out-adb) adb))
-    (when out-sdb (set! (deref out-sdb) sdb))
-    (when out-cat (set! (deref out-cat) cat))
-    (when out-vm (set! (deref out-vm) vm))
-    (return 1))
-  (when db.temp-db
-    (var [tcat : (Ptr CatalogSnap)] (attached-get-catalog db.temp-db))
-    (var [vm : (Ptr SqlDefinition)] (catalog-find-view tcat view-name))
+  (when want-views
+    (var [vm : (Ptr SqlDefinition)] (catalog-find-view cat name))
     (when vm
-      (when out-adb (set! (deref out-adb) db.temp-db))
-      (when out-sdb (set! (deref out-sdb) db.temp-db.sdb))
-      (when out-cat (set! (deref out-cat) tcat))
+      (when out-adb (set! (deref out-adb) adb))
+      (when out-sdb (set! (deref out-sdb) sdb))
+      (when out-cat (set! (deref out-cat) cat))
       (when out-vm (set! (deref out-vm) vm))
-      (return 1)))
-  (block
-    (var [msdb : (Ptr SharedDb)] (if db.main-sdb db.main-sdb db.sdb))
-    (var [mcat : (Ptr CatalogSnap)] (db-get-catalog db))
-    (var [vm : (Ptr SqlDefinition)] (catalog-find-view mcat view-name))
-    (when vm
-      (when out-adb (set! (deref out-adb) null))
-      (when out-sdb (set! (deref out-sdb) msdb))
-      (when out-cat (set! (deref out-cat) mcat))
-      (when out-vm (set! (deref out-vm) vm))
-      (return 1)))
-  (for ((var [i : i32] 0) (< i db.n-attached) (inc! i))
-    (var [acat : (Ptr CatalogSnap)] (attached-get-catalog (addr (at db.attached i))))
-    (var [vm : (Ptr SqlDefinition)] (catalog-find-view acat view-name))
-    (when vm
-      (when out-adb (set! (deref out-adb) (addr (at db.attached i))))
-      (when out-sdb (set! (deref out-sdb) (field (at db.attached i) sdb)))
-      (when out-cat (set! (deref out-cat) acat))
-      (when out-vm (set! (deref out-vm) vm))
-      (return 1)))
+      (return 2)))
   (return 0))
 
 ;; Unified SQLite namespace resolution (temp -> main -> attached, or explicit schema).
-;; Returns 1 if table found, 2 if view found, 0 if neither found, -1 if unknown schema.
-(define-fn (db-resolve-table-or-view [db : (Ptr sqlite3)] [schema : (Ptr u8)] [name : (Ptr u8)]
-                            [out-adb : (Ptr (Ptr AttachedDb))]
-                            [out-sdb : (Ptr (Ptr SharedDb))]
-                            [out-cat : (Ptr (Ptr CatalogSnap))]
-                            [out-tm : (Ptr (Ptr TableMeta))]
-                            [out-vm : (Ptr (Ptr SqlDefinition))]) -> i32
+;; Returns 1 if table found, 2 if view found, 0 if not found, -1 if unknown schema.
+(define-fn (db-resolve-object [db : (Ptr sqlite3)] [schema : (Ptr u8)] [name : (Ptr u8)]
+                              [want-views : bool]
+                              [out-adb : (Ptr (Ptr AttachedDb))]
+                              [out-sdb : (Ptr (Ptr SharedDb))]
+                              [out-cat : (Ptr (Ptr CatalogSnap))]
+                              [out-tm : (Ptr (Ptr TableMeta))]
+                              [out-vm : (Ptr (Ptr SqlDefinition))]) -> i32
   (when out-adb (set! (deref out-adb) null))
   (when out-sdb (set! (deref out-sdb) null))
   (when out-cat (set! (deref out-cat) null))
@@ -449,71 +297,40 @@
     (var [cat : (Ptr CatalogSnap)] null)
     (var [r : i32] (db-resolve-schema-target db schema #f #f (addr adb) (addr sdb) (addr cat)))
     (when (<= r 0) (return r))
-    (var [tm : (Ptr TableMeta)] (catalog-find-table cat name))
-    (when tm
-      (when out-adb (set! (deref out-adb) adb))
-      (when out-sdb (set! (deref out-sdb) sdb))
-      (when out-cat (set! (deref out-cat) cat))
-      (when out-tm (set! (deref out-tm) tm))
-      (return 1))
-    (var [vm : (Ptr SqlDefinition)] (catalog-find-view cat name))
-    (when vm
-      (when out-adb (set! (deref out-adb) adb))
-      (when out-sdb (set! (deref out-sdb) sdb))
-      (when out-cat (set! (deref out-cat) cat))
-      (when out-vm (set! (deref out-vm) vm))
-      (return 2))
-    (return 0))
+    (return (db-probe-cat adb sdb cat name want-views out-adb out-sdb out-cat out-tm out-vm)))
   (when db.temp-db
-    (var [tcat : (Ptr CatalogSnap)] (attached-get-catalog db.temp-db))
-    (var [tm : (Ptr TableMeta)] (catalog-find-table tcat name))
-    (when tm
-      (when out-adb (set! (deref out-adb) db.temp-db))
-      (when out-sdb (set! (deref out-sdb) db.temp-db.sdb))
-      (when out-cat (set! (deref out-cat) tcat))
-      (when out-tm (set! (deref out-tm) tm))
-      (return 1))
-    (var [vm : (Ptr SqlDefinition)] (catalog-find-view tcat name))
-    (when vm
-      (when out-adb (set! (deref out-adb) db.temp-db))
-      (when out-sdb (set! (deref out-sdb) db.temp-db.sdb))
-      (when out-cat (set! (deref out-cat) tcat))
-      (when out-vm (set! (deref out-vm) vm))
-      (return 2)))
+    (var [r : i32]
+      (db-probe-cat db.temp-db db.temp-db.sdb (attached-get-catalog db.temp-db) name want-views
+        out-adb out-sdb out-cat out-tm out-vm))
+    (when (> r 0) (return r)))
   (block
     (var [msdb : (Ptr SharedDb)] (if db.main-sdb db.main-sdb db.sdb))
-    (var [mcat : (Ptr CatalogSnap)] (db-get-catalog db))
-    (var [tm : (Ptr TableMeta)] (catalog-find-table mcat name))
-    (when tm
-      (when out-adb (set! (deref out-adb) null))
-      (when out-sdb (set! (deref out-sdb) msdb))
-      (when out-cat (set! (deref out-cat) mcat))
-      (when out-tm (set! (deref out-tm) tm))
-      (return 1))
-    (var [vm : (Ptr SqlDefinition)] (catalog-find-view mcat name))
-    (when vm
-      (when out-adb (set! (deref out-adb) null))
-      (when out-sdb (set! (deref out-sdb) msdb))
-      (when out-cat (set! (deref out-cat) mcat))
-      (when out-vm (set! (deref out-vm) vm))
-      (return 2)))
+    (var [r : i32]
+      (db-probe-cat null msdb (db-get-catalog db) name want-views
+        out-adb out-sdb out-cat out-tm out-vm))
+    (when (> r 0) (return r)))
   (for ((var [i : i32] 0) (< i db.n-attached) (inc! i))
-    (var [acat : (Ptr CatalogSnap)] (attached-get-catalog (addr (at db.attached i))))
-    (var [tm : (Ptr TableMeta)] (catalog-find-table acat name))
-    (when tm
-      (when out-adb (set! (deref out-adb) (addr (at db.attached i))))
-      (when out-sdb (set! (deref out-sdb) (field (at db.attached i) sdb)))
-      (when out-cat (set! (deref out-cat) acat))
-      (when out-tm (set! (deref out-tm) tm))
-      (return 1))
-    (var [vm : (Ptr SqlDefinition)] (catalog-find-view acat name))
-    (when vm
-      (when out-adb (set! (deref out-adb) (addr (at db.attached i))))
-      (when out-sdb (set! (deref out-sdb) (field (at db.attached i) sdb)))
-      (when out-cat (set! (deref out-cat) acat))
-      (when out-vm (set! (deref out-vm) vm))
-      (return 2)))
+    (var [a : (Ptr AttachedDb)] (addr (at db.attached i)))
+    (var [r : i32]
+      (db-probe-cat a a.sdb (attached-get-catalog a) name want-views
+        out-adb out-sdb out-cat out-tm out-vm))
+    (when (> r 0) (return r)))
   (return 0))
+
+(define-fn (db-resolve-table [db : (Ptr sqlite3)] [schema : (Ptr u8)] [tbl-name : (Ptr u8)]
+                            [out-adb : (Ptr (Ptr AttachedDb))]
+                            [out-sdb : (Ptr (Ptr SharedDb))]
+                            [out-cat : (Ptr (Ptr CatalogSnap))]
+                            [out-tm : (Ptr (Ptr TableMeta))]) -> i32
+  (return (db-resolve-object db schema tbl-name #f out-adb out-sdb out-cat out-tm null)))
+
+(define-fn (db-resolve-table-or-view [db : (Ptr sqlite3)] [schema : (Ptr u8)] [name : (Ptr u8)]
+                            [out-adb : (Ptr (Ptr AttachedDb))]
+                            [out-sdb : (Ptr (Ptr SharedDb))]
+                            [out-cat : (Ptr (Ptr CatalogSnap))]
+                            [out-tm : (Ptr (Ptr TableMeta))]
+                            [out-vm : (Ptr (Ptr SqlDefinition))]) -> i32
+  (return (db-resolve-object db schema name #t out-adb out-sdb out-cat out-tm out-vm)))
 
 (define-fn (db-get-tx-for-adb [db : (Ptr sqlite3)] [adb : (Ptr AttachedDb)]) -> (Ptr TxState)
   (when (not adb) (return db.tx))
@@ -539,25 +356,6 @@
         (db-abort-attached-txs db)
         (return erc))))
   (return SQLITE_OK))
-
-(define-fn (db-commit-attached-txs [db : (Ptr sqlite3)]) -> i32
-  (var [rc : i32] SQLITE_OK)
-  (when (and db.temp-db db.temp-db.tx)
-    (var [trc : i32]
-      (db-commit-one-tx db db.temp-db.sdb db.temp-db.tx (addr db.temp-db.tx-cat)))
-    (engine-tx-free db.temp-db.sdb db.temp-db.tx db.temp-db.tx-stripe)
-    (set! db.temp-db.tx null)
-    (adb-clear-tx-cat db db.temp-db)
-    (when (and (!= trc SQLITE_OK) (= rc SQLITE_OK)) (set! rc trc)))
-  (for ((var [i : i32] 0) (< i db.n-attached) (inc! i))
-    (var [adb : (Ptr AttachedDb)] (addr (at db.attached i)))
-    (when adb.tx
-      (var [arc : i32] (db-commit-one-tx db adb.sdb adb.tx (addr adb.tx-cat)))
-      (engine-tx-free adb.sdb adb.tx adb.tx-stripe)
-      (set! adb.tx null)
-      (adb-clear-tx-cat db adb)
-      (when (and (!= arc SQLITE_OK) (= rc SQLITE_OK)) (set! rc arc))))
-  (return rc))
 
 (define-fn (db-abort-attached-txs [db : (Ptr sqlite3)]) -> Unit
   (when db.temp-db

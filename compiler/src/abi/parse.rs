@@ -155,6 +155,7 @@ pub struct StructField {
 pub struct StructLayout {
     pub name: String,
     pub opaque: bool,
+    pub is_union: bool,
     pub size: usize,
     pub align: usize,
     pub fields: Vec<StructField>,
@@ -869,7 +870,8 @@ fn assign_unit_ids(unique_paths: &[PathBuf], entry_dir: &Path) -> HashMap<PathBu
 #[allow(dead_code)]
 struct RawRecord {
     opaque: bool,
-    fields: Vec<(String, SExpr)>,
+    is_union: bool,
+    fields: Vec<(String, SExpr, bool)>,
     loc: Loc,
 }
 
@@ -921,21 +923,25 @@ impl ModuleCtx {
                     name.to_string(),
                     RawRecord {
                         opaque: true,
+                        is_union: false,
                         fields: Vec::new(),
                         loc: loc.clone(),
                     },
                 );
             }
             "define-struct" => {
-                if xs.len() < 4
-                    || xs[2].as_kw() != Some("layout")
-                    || xs[3].as_sym() != Some("c")
-                {
+                let layout_sym = if xs.len() >= 4 && xs[2].as_kw() == Some("layout") {
+                    xs[3].as_sym()
+                } else {
+                    None
+                };
+                if !matches!(layout_sym, Some("c") | Some("union")) {
                     return Err(format!(
-                        "{}: expected (define-struct Name #:layout c [f : T] ...)",
+                        "{}: expected (define-struct Name #:layout c|union [f : T] ...)",
                         loc
                     ));
                 }
+                let is_union = layout_sym == Some("union");
                 let name = xs[1]
                     .as_sym()
                     .ok_or_else(|| format!("{}: struct name must be identifier", loc))?;
@@ -947,18 +953,20 @@ impl ModuleCtx {
                     let fl = f
                         .as_list()
                         .ok_or_else(|| format!("{}: expected [field : Type]", f.loc))?;
-                    if fl.len() != 3 || fl[1].as_sym() != Some(":") {
-                        return Err(format!("{}: expected [field : Type]", f.loc));
+                    let is_inline = fl.len() == 4 && fl[3].as_kw() == Some("inline");
+                    if (fl.len() != 3 && !is_inline) || fl[1].as_sym() != Some(":") {
+                        return Err(format!("{}: expected [field : Type] or [field : Type #:inline]", f.loc));
                     }
                     let fname = fl[0]
                         .as_sym()
                         .ok_or_else(|| format!("{}: field name must be identifier", f.loc))?;
-                    fields.push((fname.to_string(), fl[2].clone()));
+                    fields.push((fname.to_string(), fl[2].clone(), is_inline));
                 }
                 self.raw_records.insert(
                     name.to_string(),
                     RawRecord {
                         opaque: false,
+                        is_union,
                         fields,
                         loc: loc.clone(),
                     },
@@ -1358,6 +1366,7 @@ impl ModuleCtx {
                 StructLayout {
                     name: name.to_string(),
                     opaque: true,
+                    is_union: false,
                     size: 0,
                     align: 1,
                     fields: Vec::new(),
@@ -1366,34 +1375,62 @@ impl ModuleCtx {
             visiting.remove(name);
             return Ok(());
         }
+        let is_union = raw.is_union;
         let raw_fields = raw.fields.clone();
         let mut parsed_fields = Vec::with_capacity(raw_fields.len());
-        for (fname, fty_expr) in raw_fields {
+        for (fname, fty_expr, is_inline) in raw_fields {
             let fty = self.parse_type(&fty_expr)?;
             self.ensure_type_laid_out(&fty, visiting)?;
-            parsed_fields.push((fname, fty));
+            parsed_fields.push((fname, fty, is_inline));
         }
 
         let mut off = 0usize;
+        let mut max_sz = 0usize;
         let mut max_al = 1usize;
         let mut fields = Vec::with_capacity(parsed_fields.len());
-        for (fname, fty) in parsed_fields {
+        for (fname, fty, is_inline) in parsed_fields {
             let (fsz, fal) = type_layout_with(&self.structs, &fty, self.pointer_size);
-            let foff = align_up(off, fal.max(1));
-            off = foff + fsz;
+            let foff = if is_union {
+                max_sz = max_sz.max(fsz);
+                0
+            } else {
+                let fo = align_up(off, fal.max(1));
+                off = fo + fsz;
+                fo
+            };
             max_al = max_al.max(fal);
+            let sub_fields = if is_inline {
+                if let AbiType::Struct(ref sub_name) = fty {
+                    self.structs
+                        .get(sub_name)
+                        .map(|sl| sl.fields.clone())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
             fields.push(StructField {
                 name: fname,
                 ty: fty,
                 offset: foff,
             });
+            for sf in sub_fields {
+                fields.push(StructField {
+                    name: sf.name,
+                    ty: sf.ty,
+                    offset: foff + sf.offset,
+                });
+            }
         }
-        let total_size = align_up(off, max_al);
+        let total_size = align_up(if is_union { max_sz } else { off }, max_al);
         self.structs.insert(
             name.to_string(),
             StructLayout {
                 name: name.to_string(),
                 opaque: false,
+                is_union,
                 size: total_size,
                 align: max_al,
                 fields,

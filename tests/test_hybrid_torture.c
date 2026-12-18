@@ -602,25 +602,42 @@ static void test_suite2_complex_sql_and_schema(void) {
           "trigger-populated FTS + vector mirror indexes row 5");
     sqlite3_finalize(st);
 
-    /* 2f. WITHOUT ROWID table with FTS + vec_flat + vec_ivf */
-    EXEC_OK(db, "CREATE TABLE kv (k TEXT PRIMARY KEY, body TEXT, emb BLOB) WITHOUT ROWID;");
+    /* 2f. Clustered WITHOUT ROWID rejects FTS/vector indexes; non-IPK TEXT PRIMARY KEY supports FTS + vec_ivf */
+    EXEC_OK(db, "CREATE TABLE kv_wr (k TEXT PRIMARY KEY, body TEXT, emb BLOB) WITHOUT ROWID;");
+    {
+        char *err = NULL;
+        int rc = sqlite3_exec(db, "CREATE INDEX kv_wr_fts ON kv_wr USING fts(body);", NULL, NULL, &err);
+        CHECK(rc != SQLITE_OK && err &&
+              strstr(err, "FTS/vector indexes are not supported on WITHOUT ROWID tables") != NULL,
+              "WITHOUT ROWID rejects FTS index");
+        sqlite3_free(err);
+        err = NULL;
+        rc = sqlite3_exec(db,
+            "CREATE INDEX kv_wr_vec ON kv_wr USING vec_ivf(emb) WITH (dims=4, metric='cosine', quant='sq8', lists=2, nprobe=2);",
+            NULL, NULL, &err);
+        CHECK(rc != SQLITE_OK && err &&
+              strstr(err, "FTS/vector indexes are not supported on WITHOUT ROWID tables") != NULL,
+              "WITHOUT ROWID rejects vector index");
+        sqlite3_free(err);
+    }
+    EXEC_OK(db, "CREATE TABLE kv (k TEXT PRIMARY KEY, body TEXT, emb BLOB);");
     EXEC_OK(db, "INSERT INTO kv VALUES ('a', 'snapshot mvcc', vec_f32('[1,0,0,0]')), "
                 "('b', 'vector search', vec_f32('[0,1,0,0]'));");
     EXEC_OK(db, "CREATE INDEX kv_fts ON kv USING fts(body);");
     EXEC_OK(db, "CREATE INDEX kv_vec ON kv USING vec_ivf(emb) WITH (dims=4, metric='cosine', quant='sq8', lists=2, nprobe=2);");
     CHECK(sqlite3_prepare_v2(db,
         "SELECT k FROM kv WHERE kv_fts MATCH 'snapshot' OR vec_match('kv_vec', vec_f32('[0,1,0,0]'), 1) ORDER BY k;",
-        -1, &st, NULL) == SQLITE_OK, "prep without-rowid hybrid");
+        -1, &st, NULL) == SQLITE_OK, "prep text-pk hybrid");
     int kvn = 0;
     while (sqlite3_step(st) == SQLITE_ROW) kvn++;
     sqlite3_finalize(st);
-    CHECK(kvn == 2, "WITHOUT ROWID FTS + IVF hybrid query returns both rows");
+    CHECK(kvn == 2, "TEXT PRIMARY KEY FTS + IVF hybrid query returns both rows");
     EXEC_OK(db, "UPDATE kv SET body = 'updated kv text', emb = vec_f32('[0,0,1,0]') WHERE k = 'a';");
     EXEC_OK(db, "DELETE FROM kv WHERE k = 'b';");
     CHECK(sqlite3_prepare_v2(db,
         "SELECT k FROM kv WHERE kv_fts MATCH 'updated' AND vec_match('kv_vec', vec_f32('[0,0,1,0]'), 1);",
-        -1, &st, NULL) == SQLITE_OK, "prep without-rowid post-dml");
-    CHECK(sqlite3_step(st) == SQLITE_ROW, "WITHOUT ROWID UPDATE/DELETE maintains FTS + IVF cleanly");
+        -1, &st, NULL) == SQLITE_OK, "prep text-pk post-dml");
+    CHECK(sqlite3_step(st) == SQLITE_ROW, "TEXT PRIMARY KEY UPDATE/DELETE maintains FTS + IVF cleanly");
     sqlite3_finalize(st);
 
     /* 2g. ALTER TABLE RENAME COLUMN & RENAME TABLE on indexed FTS + IVF table */

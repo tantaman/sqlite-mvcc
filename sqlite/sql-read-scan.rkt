@@ -13,8 +13,8 @@
          (only-in "sql-sets.rkt" sql-rowids-new sql-rowids-insert!
                   sql-unique-keys-new sql-duplicate-key!))
 
-(provide sql-read-ordered sql-read-ordered-tx!
-         ReadContinue sql-read-base sql-read-base-tx! sql-track-base!
+(provide sql-read-ordered sql-read-ordered-obj sql-read-ordered-tx!
+         ReadContinue sql-read-base sql-read-base-obj sql-read-base-tx! sql-track-base!
          sql-base-count sql-base-count-tx!)
 
 (define-fn (sql-read-ordered [eng : (Ref DbEngine)] [table : u32] [idx : u32]
@@ -54,6 +54,44 @@
               [(KEmitKvSpan _kb _ko _kl vbuf voff vlen) (perform EmitKvSpan 0 vbuf voff vlen)])]
            [desc (db-engine-idx-scan-rows-offset-desc-span-fast eng idx table lo hi off lim)]
            [else (db-engine-idx-scan-rows-offset-span-fast eng idx table lo hi off lim)]))])))
+
+(define-fn (sql-read-ordered-obj [eng : (Ref DbEngine)] [table : u32] [idx : u32]
+                                 [path : (Ref SqlOrderedPlan)]
+                                 [low : (Ref SqlIndexKey)] [high : (Ref SqlIndexKey)]) -> u64
+  #:effects (TableNotFound EmitKvSpan KEmitKeySpan)
+  (let ([off (field path offset)] [lim (field path limit)] [desc (field path reverse)]
+        [cid (field path clustered-idx)] [is-cpk (field path is-clustered-pk)])
+    (cond
+      [(or (field path empty) (= lim 0)) 0]
+      [(< (field path slot) 0)
+       (if (>= cid 0)
+           (handle
+             (if desc
+                 (db-engine-idx-scan-all-kv-offset-desc-span-obj eng (zext u32 cid) off lim)
+                 (db-engine-idx-scan-all-kv-offset-span-obj eng (zext u32 cid) off lim))
+             [(KEmitKvSpan _kb _ko _kl vbuf voff vlen) (perform EmitKvSpan 0 vbuf voff vlen)])
+           (let ([lo (field path lo)] [hi (field path hi)])
+             (if desc
+                 (db-engine-table-scan-range-offset-desc-span-obj eng table lo hi off lim)
+                 (db-engine-table-scan-range-offset-span-obj eng table lo hi off lim))))]
+      [else
+       (let ([lo (index-key-bytes low)] [hi (index-key-bytes high)])
+         (cond
+           [is-cpk
+            (handle
+              (if desc
+                  (db-engine-idx-scan-kv-offset-desc-span-obj eng idx lo hi off lim)
+                  (db-engine-idx-scan-kv-offset-span-obj eng idx lo hi off lim))
+              [(KEmitKvSpan _kb _ko _kl vbuf voff vlen) (perform EmitKvSpan 0 vbuf voff vlen)])]
+           [(field path covering) (db-engine-idx-scan-keys-offset-span-obj eng idx lo hi off lim desc)]
+           [(>= cid 0)
+            (handle
+              (if desc
+                  (db-engine-idx-scan-clustered-rows-offset-desc-span-obj eng idx (zext u32 cid) lo hi off lim)
+                  (db-engine-idx-scan-clustered-rows-offset-span-obj eng idx (zext u32 cid) lo hi off lim))
+              [(KEmitKvSpan _kb _ko _kl vbuf voff vlen) (perform EmitKvSpan 0 vbuf voff vlen)])]
+           [desc (db-engine-idx-scan-rows-offset-desc-span-obj eng idx table lo hi off lim)]
+           [else (db-engine-idx-scan-rows-offset-span-obj eng idx table lo hi off lim)]))])))
 
 (define-fn (sql-read-ordered-tx! [tx : (Mut TxState)] [table : u32] [idx : u32]
                                   [path : (Ref SqlOrderedPlan)]
@@ -246,6 +284,69 @@
      (if (= idx cid)
          (tx-idx-scan-kv-span tx cid lo hi)
          (tx-idx-scan-clustered-rows-span tx idx cid lo hi))]))
+
+(define-fn (read-paths-obj [eng : (Ref DbEngine)] [plan : (Ref SqlBasePlan)]
+                           [keys : bool] [mode : (Mut i32)]) -> bool
+  #:effects (TableNotFound EmitKvSpan KEmitKeySpan ReadContinue)
+  (let ([record (bytes-empty)] [table (field plan table)])
+    (handle (visit-base plan keys)
+      [(ReadKeys idx lo hi)
+       (mut-set! mode SCAN_MODE_SEC_IDX)
+       (ignore (db-engine-idx-scan-keys-offset-span-obj eng idx lo hi 0 #xffffffffffffffff #f))]
+      [(ReadPoint id)
+       (mut-set! mode SCAN_MODE_PK_POINT)
+       (when (handle (db-engine-get-span-fast eng table id)
+               [(EmitValSpan data off len) (copy-record! record data off len)])
+         (perform EmitKvSpan id record 0 (bytes-len record)))]
+      [(ReadRange lo hi)
+       (mut-set! mode SCAN_MODE_PK_RANGE)
+       (db-engine-scan-range-span-obj eng table lo hi)]
+      [(ReadInterval idx lo hi)
+       (mut-set! mode SCAN_MODE_SEC_IDX)
+       (db-engine-idx-scan-rows-span-obj eng idx table lo hi)])))
+
+(define-fn (read-clustered-paths-obj [eng : (Ref DbEngine)] [plan : (Ref SqlBasePlan)]
+                                     [cid : u32] [keys : bool] [mode : (Mut i32)]) -> bool
+  #:effects (TableNotFound KEmitKvSpan KEmitKeySpan ReadContinue)
+  (handle (visit-base plan keys)
+    [(ReadKeys idx lo hi)
+     (mut-set! mode SCAN_MODE_SEC_IDX)
+     (ignore (db-engine-idx-scan-keys-offset-span-obj eng idx lo hi 0 #xffffffffffffffff #f))]
+    [(ReadPoint _id) (void)]
+    [(ReadRange _lo _hi)
+     (mut-set! mode SCAN_MODE_FULL)
+     (db-engine-idx-scan-all-kv-span-obj eng cid)]
+    [(ReadInterval idx lo hi)
+     (mut-set! mode SCAN_MODE_SEC_IDX)
+     (if (= idx cid)
+         (db-engine-idx-scan-kv-span-obj eng cid lo hi)
+         (db-engine-idx-scan-clustered-rows-span-obj eng idx cid lo hi))]))
+
+(define-fn (sql-read-base-obj [eng : (Ref DbEngine)] [plan : (Ref SqlBasePlan)]
+                              [keys : bool] [mode : (Mut i32)]) -> bool
+  #:effects (TableNotFound EmitKvSpan KEmitKeySpan ReadContinue)
+  (let ([cid (field plan clustered-idx)])
+    (cond
+      [(and (>= cid 0) (= (field plan mode) SCAN_MODE_OR_UNION))
+       (let ([seen (sql-unique-keys-new)])
+         (handle (read-clustered-paths-obj eng plan (zext u32 cid) #f mode)
+           [(KEmitKvSpan kbuf koff klen vbuf voff vlen)
+            (let-view ([(ks kn) (bytes-slice kbuf)])
+              (when (and (<= koff kn) (<= klen (- kn koff)))
+                (let-view ([kp (sub-slice ks koff klen)])
+                  (unless (sql-duplicate-key! seen 0 kp klen)
+                    (perform EmitKvSpan 0 vbuf voff vlen)))))]))]
+      [(>= cid 0)
+       (handle (read-clustered-paths-obj eng plan (zext u32 cid) keys mode)
+         [(KEmitKvSpan _kb _ko _kl vbuf voff vlen)
+          (perform EmitKvSpan 0 vbuf voff vlen)])]
+      [(!= (field plan mode) SCAN_MODE_OR_UNION)
+       (read-paths-obj eng plan keys mode)]
+      [else
+       (let ([seen (sql-rowids-new)])
+         (handle (read-paths-obj eng plan #f mode)
+           [(EmitKvSpan key buf off len)
+            (when (sql-rowids-insert! seen key) (perform EmitKvSpan key buf off len))]))])))
 
 ;; An OR may reach the same row through several keys. Suppress repeats
 ;; only at emission. All reads still register with the transaction.

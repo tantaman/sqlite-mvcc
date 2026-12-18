@@ -504,8 +504,9 @@
              [sub (trunc u8 (bitand (shr raw-tg 8) #xFF))]
              [off (slice-ref offs i)] [len (slice-ref lens i)]
              [size (if (and (<= off blen) (<= len (- blen off))) len 0)])
-        (array-set! cells i (BvCell tg 0 sub 0 (slice-ref ivals i)
-                                   (slice-ref fvals i) 0 size)))
+        (array-set! cells i (BvCell tg 0 sub 0
+                                    (bv-num-of tg (slice-ref ivals i) (slice-ref fvals i))
+                                    0 size)))
       (recur (+! i 1)))))
 
 (define-fn (record-encode! [cells : (Mut (Array BvCell 64))] [n : u64] [sz : WriteSize]

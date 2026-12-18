@@ -1,932 +1,236 @@
 ;; Query plan descriptions and EXPLAIN.
 
-(export-c (mvcc_v_qp_add_row [out : (Ptr ResultSet)] [id : i32] [parent : i32]
-                            [fmt : (Ptr u8)] [ap : (Ptr u8)]) -> Unit
-  (var [buf : (Array u8 256)])
-  (os_vsnprintf buf (size-of buf) fmt ap)
-  (var [row : Row] (rs-new-row 4))
-  (set! (at row.vals 0) (val-int id))
-  (set! (at row.vals 1) (val-int parent))
-  (set! (at row.vals 2) (val-int 0))
-  (set! (at row.vals 3) (val-text buf))
-  (rs-push-owned-row-id out (addr row) id #f))
+(define-fn (qp-resolve-table [E : (Ptr ExecEnv)] [fi : (Ptr FromItem)]) -> (Ptr TableMeta)
+  (when (or (not fi) (not fi.table-name)) (return null))
+  (var [tm : (Ptr TableMeta)] null)
+  (if (and E.db (or fi.schema-name E.db.temp-db (> E.db.n-attached 0)))
+    (block
+      (var [vm : (Ptr SqlDefinition)] null)
+      (when (= (db-resolve-table-or-view E.db fi.schema-name fi.table-name null null null
+                 (addr tm) (addr vm)) 2)
+        (set! tm null)))
+    (set! tm (catalog-find-table E.cat fi.table-name)))
+  (return tm))
 
-(define-fn (qp-describe-single-table-ex [E : (Ptr ExecEnv)] [out : (Ptr ResultSet)]
-                            [id : (Ptr i32)] [parent : i32] [tm : (Ptr TableMeta)]
-                            [fi : (Ptr FromItem)] [conj : (Ptr (Ptr Expr))] [n-conj : i32]
-                            [has-cov-mask : bool] [cov-mask : u64]) -> Unit
-  (when (not tm)
-    (mvcc_add_plan_row out (post-inc! (deref id)) parent "SCAN %s"
-      (if (and fi fi.table-name) fi.table-name "?"))
-    (return))
-  (var [alias : (Ptr u8)] (if fi fi.alias null))
-  (var [not-indexed : bool] (if fi fi.not-indexed #f))
+(export-c (mvcc_qp_clear_err [E : (Ptr ExecEnv)]) -> Unit
+  (set! E.err SQLITE_OK))
+
+(export-c (mvcc_qp_resolve_table [E : (Ptr ExecEnv)] [fi : (Ptr FromItem)] [is-dml : bool]
+                                 [dml-name : (Ptr u8)] [out-owner : (Ptr (Ptr SqlTable))]) -> (Ptr TableMeta)
+  (var [tm : (Ptr TableMeta)]
+    (if is-dml (catalog-find-table E.cat dml-name) (qp-resolve-table E fi)))
+  (set! (deref out-owner) (if tm tm.owner null))
+  (return tm))
+
+(export-c (mvcc_qp_init_binding [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [alias : (Ptr u8)]
+                                [out : (Ptr IndexBinding)]) -> Unit
+  (set! (deref out) (index-binding E tm alias null null 0)))
+
+(export-c (mvcc_qp_open_base_scan [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [fi : (Ptr FromItem)]
+                                  [conj : (Ptr (Ptr Expr))] [n-conj : i32]
+                                  [parent : i32] [has-cov : bool] [cov-mask : u64] [for-count : bool]
+                                  [id : (Ptr i32)] [rows : (Ptr SqlResultRows)]) -> bool
+  (var [tmp-rs : ResultSet])
+  (rs-init (addr tmp-rs))
+  (rs-attach (addr tmp-rs) rows)
   (var [indexed-by : (Ptr u8)] (if fi fi.indexed-by null))
-  (when (and (not not-indexed) (> n-conj 0))
-    (var [fts-im : (Ptr IndexMeta)] null)
-    (var [fts-lim : (Ptr Expr)] null)
-    (var [fts-found : bool] #f)
-    (for ((var [fc : i32] 0) (< fc n-conj) (inc! fc))
-      (when (is-fts-match-pred E tm (at conj fc) (addr fts-im) null (addr fts-lim))
-        (when (or (not indexed-by) (ci-eq fts-im.name.ptr indexed-by))
-          (set! fts-found #t)
-          (break))))
-    (var [vec-im : (Ptr IndexMeta)] null)
-    (var [vec-found : bool] #f)
-    (when (not fts-found)
-      (for ((var [vc : i32] 0) (< vc n-conj) (inc! vc))
-        (when (is-vec-match-pred E tm (at conj vc) (addr vec-im) null null null)
-          (when (or (not indexed-by) (ci-eq vec-im.name.ptr indexed-by))
-            (set! vec-found #t)
-            (break)))))
-    (var [h-fts-im : (Ptr IndexMeta)] null)
-    (var [h-vec-im : (Ptr IndexMeta)] null)
-    (var [hyb-found : bool] #f)
-    (when (and (not fts-found) (not vec-found) (not indexed-by))
-      (for ((var [hc : i32] 0) (< hc n-conj) (inc! hc))
-        (when (is-hybrid-or-pred E tm (at conj hc) (addr h-fts-im) null null (addr h-vec-im) null null null)
-          (set! hyb-found #t)
-          (break))))
-    (when (or fts-found vec-found hyb-found)
-      (var [pkr : PkRange])
-      (analyze-pk-preds E conj n-conj tm alias null (addr pkr) null)
-      (when (and (not pkr.empty-range) (not pkr.is-point))
-        (when fts-found
-          (if fts-lim
-            (mvcc_add_plan_row out (post-inc! (deref id)) parent
-              "SEARCH %s USING FTS WAND INDEX %s" tm.name fts-im.name.ptr)
-            (mvcc_add_plan_row out (post-inc! (deref id)) parent
-              "SEARCH %s USING FTS INDEX %s" tm.name fts-im.name.ptr))
-          (return))
-        (var [force-search-idx : bool]
-          (and indexed-by vec-found vec-im (ci-eq vec-im.name.ptr indexed-by)))
-        (when (and (> n-conj 1) (not force-search-idx))
-          (var [rel-idxp : IdxPlan])
-          (idx-plan-init (addr rel-idxp))
-          (analyze-index-preds-ex E conj n-conj tm alias null not-indexed indexed-by #f #f
-            cov-mask #f (addr rel-idxp))
-          (var [pf-idx-name : (Ptr u8)] null)
-          (var [pf-est : i64] -1)
-          (var [pf-tot : i64] 0)
-          (var [pf-pk : bool] #f)
-          (when (and (= E.err SQLITE_OK) (not rel-idxp.empty-range))
-            (if (and rel-idxp.index (>= rel-idxp.est-rows 0) (<= rel-idxp.est-rows VEC_PREFILTER_CUTOFF))
-              (block
-                (set! pf-idx-name rel-idxp.index.name.ptr)
-                (set! pf-est (cast i64 rel-idxp.est-rows))
-                (set! pf-tot (cast i64 rel-idxp.table-rows)))
-              (when (and (or pkr.has-lo pkr.has-hi) (>= pkr.est-rows 0) (<= pkr.est-rows VEC_PREFILTER_CUTOFF))
-                (set! pf-pk #t)
-                (set! pf-est (cast i64 pkr.est-rows))
-                (set! pf-tot (cast i64 pkr.table-rows)))))
-          (idx-plan-free (addr rel-idxp))
-          (when pf-idx-name
-            (if vec-found
-              (mvcc_add_plan_row out (post-inc! (deref id)) parent
-                "SEARCH %s USING INDEX %s (est_rows=%lld/%lld) + VECTOR PREFILTER %s"
-                tm.name pf-idx-name pf-est pf-tot vec-im.name.ptr)
-              (mvcc_add_plan_row out (post-inc! (deref id)) parent
-                "SEARCH %s USING INDEX %s (est_rows=%lld/%lld) + HYBRID PREFILTER (%s OR %s)"
-                tm.name pf-idx-name pf-est pf-tot h-fts-im.name.ptr h-vec-im.name.ptr))
-            (return))
-          (when pf-pk
-            (if vec-found
-              (mvcc_add_plan_row out (post-inc! (deref id)) parent
-                "SEARCH %s USING INTEGER PRIMARY KEY (est_rows=%lld/%lld) + VECTOR PREFILTER %s"
-                tm.name pf-est pf-tot vec-im.name.ptr)
-              (mvcc_add_plan_row out (post-inc! (deref id)) parent
-                "SEARCH %s USING INTEGER PRIMARY KEY (est_rows=%lld/%lld) + HYBRID PREFILTER (%s OR %s)"
-                tm.name pf-est pf-tot h-fts-im.name.ptr h-vec-im.name.ptr))
-            (return)))
-        (if vec-found
-          (mvcc_add_plan_row out (post-inc! (deref id)) parent
-            (if (= vec-im.index-kind IDX_KIND_VEC_IVF)
-                "SEARCH %s USING VECTOR IVF INDEX %s"
-                "SEARCH %s USING VECTOR INDEX %s")
-            tm.name vec-im.name.ptr)
-          (mvcc_add_plan_row out (post-inc! (deref id)) parent
-            "SEARCH %s USING HYBRID INDEX (%s OR %s)"
-            tm.name h-fts-im.name.ptr h-vec-im.name.ptr))
-        (return))))
-  (var [ctx : IndexBinding] (index-binding E tm alias null conj n-conj))
-  (var [req : SqlBaseRequest] (base-request tm indexed-by not-indexed has-cov-mask cov-mask))
+  (var [ctx : IndexBinding] (index-binding E tm (if fi fi.alias null) null conj n-conj))
+  (var [req : SqlBaseRequest] (base-request tm indexed-by (if fi fi.not-indexed #f) has-cov cov-mask))
   (set! req.explain #t)
-  (var [target : BaseTarget] (init (with out out) (with id id) (with parent parent)))
-  (open-base-scan (addr ctx) (addr target) (addr req) indexed-by))
+  (set! req.count for-count)
+  (var [target : BaseTarget] (init (with out (addr tmp-rs)) (with id id) (with parent parent)))
+  (open-base-scan (addr ctx) (addr target) (addr req) indexed-by)
+  (set! (deref rows) (rs-detach (addr tmp-rs)))
+  (return target.used))
 
 (define-fn (explain-base-scan [ctx : (Ptr IndexBinding)] [target : (Ptr BaseTarget)]
                               [scan : (Ptr SqlBasePlan)] [index : (Ptr IndexMeta)]) -> Unit
-  (var [E : (Ptr ExecEnv)] ctx.env)
-  (var [tm : (Ptr TableMeta)] ctx.tm)
-  (var [out : (Ptr ResultSet)] target.out)
-  (var [id : (Ptr i32)] target.id)
-  (var [parent : i32] target.parent)
-  (var [mode : i32] scan.mode)
-  (when (= mode SCAN_MODE_COUNT)
-    (when scan.count.full
-      (mvcc_add_plan_row out (post-inc! (deref id)) parent
-        "SCAN %s COVERING COUNT (O(1), est_rows=%lld)" tm.name scan.pk.table-rows))
-    (when scan.count.primary
-      (mvcc_add_plan_row out (post-inc! (deref id)) parent
-        "SEARCH %s USING INTEGER PRIMARY KEY COVERING COUNT (O(log N), est_rows=%lld/%lld)"
-        tm.name scan.pk.est-rows scan.pk.table-rows))
-    (when scan.count.secondary
-      (if (and index index.is-clustered-pk)
-          (mvcc_add_plan_row out (post-inc! (deref id)) parent
-            "SEARCH %s USING PRIMARY KEY COVERING COUNT (O(log N), est_rows=%lld/%lld)"
-            tm.name scan.idx.cost.rows scan.pk.table-rows)
-          (mvcc_add_plan_row out (post-inc! (deref id)) parent
-            "SEARCH %s USING INDEX %s COVERING COUNT (O(log N), est_rows=%lld/%lld)"
-            tm.name index.name.ptr scan.idx.cost.rows scan.pk.table-rows)))
-    (set! target.used (or scan.count.full scan.count.primary scan.count.secondary))
-    (return))
-  (var [inp : (Ptr InListPlan)] (addr scan.inp))
-  (var [orp : (Ptr OrUnionPlan)] (addr scan.orp))
-  (var [probe-im : (Ptr IndexMeta)] (if (>= inp.slot 0) (mvcc_schema_index_at E.cat.indexes inp.slot) null))
-  (if (= mode SCAN_MODE_PK_POINT)
-    (mvcc_add_plan_row out (post-inc! (deref id)) parent
-      "SEARCH %s USING INTEGER PRIMARY KEY (rowid=?) (est_rows=%lld/%lld)"
-      tm.name
-      scan.pk.est-rows
-      scan.pk.table-rows)
-    (if (= mode SCAN_MODE_IN_LIST)
-      (if inp.cost.pk
-        (mvcc_add_plan_row out (post-inc! (deref id)) parent
-          "SEARCH %s USING INTEGER PRIMARY KEY (IN-LIST, n=%d, est_rows=%lld/%lld)"
-          tm.name
-          inp.cost.keys
-          inp.cost.rows
-          inp.table-rows)
-        (if (and probe-im probe-im.is-clustered-pk)
-            (mvcc_add_plan_row out (post-inc! (deref id)) parent
-              "SEARCH %s USING PRIMARY KEY (IN-LIST, n=%d, est_rows=%lld/%lld)"
-              tm.name
-              inp.cost.keys
-              inp.cost.rows
-              inp.table-rows)
-            (mvcc_add_plan_row out (post-inc! (deref id)) parent
-              "SEARCH %s USING INDEX %s (IN-LIST, n=%d, est_rows=%lld/%lld)"
-              tm.name
-              probe-im.name.ptr
-              inp.cost.keys
-              inp.cost.rows
-              inp.table-rows)))
-      (if (= mode SCAN_MODE_OR_UNION)
-        (block
-          (var [or-id : i32] (post-inc! (deref id)))
-          (mvcc_add_plan_row out or-id parent
-            "MULTI-INDEX OR ON %s (%d branches, est_rows=%lld/%lld)"
-            tm.name
-            orp.n-branches
-            orp.total-est
-            orp.table-rows)
-          (var [path : SqlOrInfo])
-          (for ((var [i : u64] 0) (mvcc_or_info orp i (addr path)) (inc! i))
-            (var [im : (Ptr IndexMeta)]
-              (if (>= path.slot 0) (mvcc_schema_index_at E.cat.indexes path.slot) null))
-            (var [rid : i32] (post-inc! (deref id)))
-            (switch path.mode
-              (arm (SCAN_MODE_PK_POINT)
-                (mvcc_add_plan_row out rid or-id
-                  "SEARCH %s USING INTEGER PRIMARY KEY (rowid=?) (est_rows=%lld)" tm.name path.rows)
-                (break))
-              (arm (SCAN_MODE_PK_RANGE)
-                (mvcc_add_plan_row out rid or-id
-                  "SEARCH %s USING INTEGER PRIMARY KEY (range, est_rows=%lld)" tm.name path.rows)
-                (break))
-              (arm (SCAN_MODE_SEC_IDX)
-                (if (and im im.is-clustered-pk)
-                    (mvcc_add_plan_row out rid or-id
-                      "SEARCH %s USING PRIMARY KEY (est_rows=%lld)" tm.name path.rows)
-                    (mvcc_add_plan_row out rid or-id
-                      "SEARCH %s USING INDEX %s (est_rows=%lld)" tm.name im.name.ptr path.rows))
-                (break))
-              (arm (SCAN_MODE_IN_LIST)
-                (if (and im im.is-clustered-pk)
-                    (mvcc_add_plan_row out rid or-id
-                      "SEARCH %s USING PRIMARY KEY (IN-LIST, n=%d)" tm.name path.keys)
-                    (if im
-                      (mvcc_add_plan_row out rid or-id
-                        "SEARCH %s USING INDEX %s (IN-LIST, n=%d)" tm.name im.name.ptr path.keys)
-                      (mvcc_add_plan_row out rid or-id
-                        "SEARCH %s USING INTEGER PRIMARY KEY (IN-LIST, n=%d)" tm.name path.keys)))
-                (break)))))
-        (if (and (= mode SCAN_MODE_SEC_IDX) index)
-          (if index.is-clustered-pk
-            (mvcc_add_plan_row out (post-inc! (deref id)) parent
-              "SEARCH %s USING PRIMARY KEY (est_rows=%lld/%lld)"
-              tm.name
-              scan.idx.cost.rows
-              scan.pk.table-rows)
-            (if scan.idx.cost.covering
-              (mvcc_add_plan_row out (post-inc! (deref id)) parent
-                "SEARCH %s USING INDEX %s (COVERING, est_rows=%lld/%lld)"
-                tm.name
-                index.name.ptr
-                scan.idx.cost.rows
-                scan.pk.table-rows)
-              (mvcc_add_plan_row out (post-inc! (deref id)) parent
-                "SEARCH %s USING INDEX %s (est_rows=%lld/%lld)"
-                tm.name
-                index.name.ptr
-                scan.idx.cost.rows
-                scan.pk.table-rows)))
-          (if (= mode SCAN_MODE_PK_RANGE)
-            (mvcc_add_plan_row out (post-inc! (deref id)) parent
-              "SEARCH %s USING INTEGER PRIMARY KEY (rowid>? AND rowid<?) (est_rows=%lld/%lld)"
-              tm.name
-              scan.pk.est-rows
-              scan.pk.table-rows)
-            (if (= mode SCAN_MODE_EMPTY)
-              (if index
-                (if index.is-clustered-pk
-                  (mvcc_add_plan_row out (post-inc! (deref id)) parent
-                    "SEARCH %s USING PRIMARY KEY (est_rows=0/%lld)"
-                    tm.name
-                    scan.pk.table-rows)
-                  (mvcc_add_plan_row out (post-inc! (deref id)) parent
-                    "SEARCH %s USING INDEX %s (est_rows=0/%lld)"
-                    tm.name
-                    index.name.ptr
-                    scan.pk.table-rows))
-                (if (and inp.probes (not inp.cost.pk) probe-im)
-                  (if probe-im.is-clustered-pk
-                    (mvcc_add_plan_row out (post-inc! (deref id)) parent
-                      "SEARCH %s USING PRIMARY KEY (IN-LIST, est_rows=0/%lld)"
-                      tm.name
-                      inp.table-rows)
-                    (mvcc_add_plan_row out (post-inc! (deref id)) parent
-                      "SEARCH %s USING INDEX %s (IN-LIST, est_rows=0/%lld)"
-                      tm.name
-                      probe-im.name.ptr
-                      inp.table-rows))
-                  (mvcc_add_plan_row out (post-inc! (deref id)) parent
-                    "SEARCH %s (EMPTY, est_rows=0/%lld)"
-                    tm.name
-                    scan.pk.table-rows)))
-              (mvcc_add_plan_row out (post-inc! (deref id)) parent "SCAN %s (est_rows=%lld)"
-                tm.name
-                scan.pk.table-rows))))))))
-
-(define-fn (qp-describe-single-table [E : (Ptr ExecEnv)] [out : (Ptr ResultSet)]
-                            [id : (Ptr i32)] [parent : i32] [tm : (Ptr TableMeta)]
-                            [fi : (Ptr FromItem)] [conj : (Ptr (Ptr Expr))] [n-conj : i32]) -> Unit
-  (qp-describe-single-table-ex E out id parent tm fi conj n-conj #f 0))
+  index
+  (var [rows : SqlResultRows] (rs-detach target.out))
+  (var [used : bool]
+    (mvcc_explain_base_scan (addr rows) target.id target.parent ctx.tm.owner ctx.env.cat.indexes scan))
+  (rs-attach target.out (addr rows))
+  (when (= scan.mode SCAN_MODE_COUNT) (set! target.used used)))
 
 (define-fn (explain-ordered-scan [target : (Ptr OrderedTarget)] [tm : (Ptr TableMeta)]
-                                 [im : (Ptr IndexMeta)] [path : (Ptr SqlOrderedPlan)]) -> Unit
-  (var [jump : bool] (or target.limit-expr target.offset-expr))
-  (var [desc : (Ptr u8)] (if path.reverse (if jump ", DESC" "DESC, ") ""))
-  (var [cover : (Ptr u8)] (if path.covering (if jump ", COVERING" "COVERING, ") ""))
-  (if im
-    (if im.is-clustered-pk
-      (mvcc_add_plan_row target.out target.id 0
-        (if jump
-            "SEARCH %s USING PRIMARY KEY OFFSET JUMP (O(log N)%s, est_rows=%lld/%lld)"
-            "SEARCH %s USING PRIMARY KEY (%sest_rows=%lld/%lld)")
-        tm.name desc path.estimate path.rows)
-      (mvcc_add_plan_row target.out target.id 0
-        (if jump
-            "SEARCH %s USING INDEX %s OFFSET JUMP (O(log N)%s%s, est_rows=%lld/%lld)"
-            "SEARCH %s USING INDEX %s (%s%sest_rows=%lld/%lld)")
-        tm.name im.name.ptr desc cover path.estimate path.rows))
-    (mvcc_add_plan_row target.out target.id 0
-      (if jump
-          (if tm.without-rowid
-              "SCAN %s USING PRIMARY KEY OFFSET JUMP (O(log N)%s, est_rows=%lld/%lld)"
-              "SEARCH %s USING INTEGER PRIMARY KEY OFFSET JUMP (O(log N)%s, est_rows=%lld/%lld)")
-          (if tm.without-rowid
-              "SCAN %s (%sest_rows=%lld/%lld)"
-              "SEARCH %s USING INTEGER PRIMARY KEY (%sest_rows=%lld/%lld)"))
-      tm.name desc path.estimate path.rows)))
+                                 [indexes : (Ptr SqlIndexes)] [path : (Ptr SqlOrderedPlan)]) -> Unit
+  (var [rows : SqlResultRows] (rs-detach target.out))
+  (mvcc_explain_ordered_scan (addr rows) target.id tm.owner indexes path
+    (or (!= target.limit-expr null) (!= target.offset-expr null)))
+  (rs-attach target.out (addr rows)))
+
+(export-c (mvcc_qp_bind_idx_bounds [E : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [fi : (Ptr FromItem)]
+                                   [conj-buf : (Ptr (Ptr Expr))] [n-conj : i32]
+                                   [im : (Ptr IndexMeta)] [skip-c0 : bool] [target-k : i32] [want-max : bool]
+                                   [lo : (Ptr Bytes)] [hi : (Ptr Bytes)]
+                                   [out-last : (Ptr bool)] [out-empty : (Ptr bool)]
+                                   [out-complete : (Ptr bool)]) -> i32
+  (var [info : SqlRangeInfo])
+  (var [r : i32]
+    (bind-index-bounds E im conj-buf n-conj tm (if fi fi.alias null) null
+                       skip-c0 target-k want-max lo hi (addr info)))
+  (set! (deref out-last) info.last)
+  (set! (deref out-empty) info.empty)
+  (set! (deref out-complete) info.complete)
+  (when (!= E.err SQLITE_OK) (return -1))
+  (return r))
+
+(export-c (mvcc_qp_try_ordered [E : (Ptr ExecEnv)] [sel : (Ptr SelectStmt)] [c : (Ptr SelectCore)]
+                               [id : (Ptr i32)] [rows : (Ptr SqlResultRows)]) -> bool
+  (var [tmp-rs : ResultSet])
+  (rs-init (addr tmp-rs))
+  (rs-attach (addr tmp-rs) rows)
+  (var [target : OrderedTarget] (init (with out (addr tmp-rs)) (with explain #t) (with id (deref id))))
+  (var [hit : bool]
+    (> (plan-ordered-offset-scan E c null sel.order-by sel.n-order-by
+                                 sel.limit-expr sel.offset-expr null (addr target)) 0))
+  (set! (deref rows) (rs-detach (addr tmp-rs)))
+  (return hit))
+
+(export-c (mvcc_qp_try_dp_join [E : (Ptr ExecEnv)] [c : (Ptr SelectCore)]
+                               [id : (Ptr i32)] [rows : (Ptr SqlResultRows)]) -> bool
+  (var [nf : i32] c.n-from)
+  (var [src-tm : (Array (Ptr TableMeta) 64)])
+  (var [src-owners : (Array (Ptr SqlTable) 64)])
+  (var [sinfo : (Array SrcInfo 64)])
+  (memset src-tm 0 (size-of src-tm))
+  (memset src-owners 0 (size-of src-owners))
+  (memset sinfo 0 (size-of sinfo))
+  (for ((var [i : i32] 0) (< i nf) (inc! i))
+    (var [fi : (Ptr FromItem)] (addr (at c.from i)))
+    (var [tm : (Ptr TableMeta)] (qp-resolve-table E fi))
+    (when (not tm) (return #f))
+    (set! (at src-tm i) tm)
+    (set! (at src-owners i) tm.owner)
+    (set! (field (at sinfo i) alias) (if fi.alias fi.alias tm.name))
+    (set! (field (at sinfo i) tm) tm.owner))
+  (var [all-conj : SqlExprVec] (init 0))
+  (when c.where-expr (collect-conjuncts c.where-expr (addr all-conj)))
+  (for ((var [i : i32] 1) (< i nf) (inc! i))
+    (when (field (at c.from i) on-expr) (collect-conjuncts (field (at c.from i) on-expr) (addr all-conj))))
+  (var [n-conj : i32] (cast i32 all-conj.len))
+  (var [facts-vec : SqlJoinFactsVec] (init 0))
+  (mvcc_join_facts_resize (addr facts-vec) (cast u64 (if (> n-conj 0) n-conj 1)))
+  (var [pushes : SqlJoinPushes] (init 0))
+  (join-predicate-facts E all-conj.items n-conj sinfo nf null facts-vec.ptr)
+  (join-bind-pushes facts-vec.ptr all-conj.items n-conj nf UINT64_MAX 0 (addr pushes) null)
+  (var [jplan : JoinPlan])
+  (plan-multi-join E c.from nf src-tm sinfo null null all-conj.items facts-vec.ptr n-conj
+    pushes.ptrs-ptr pushes.counts-ptr #f (addr jplan))
+  (mvcc_explain_dp_emit E c E.cat.indexes src-tm src-owners (cast u64 nf)
+    jplan.any-empty jplan.steps pushes.ptrs-ptr pushes.counts-ptr id rows)
+  (mvcc_join_pushes_drop (addr pushes))
+  (mvcc_expr_vec_drop (addr all-conj))
+  (mvcc_join_facts_drop (addr facts-vec))
+  (return #t))
 
 (define-fn (exec-explain-qp [E : (Ptr ExecEnv)] [inner : (Ptr Stmt)] [out : (Ptr ResultSet)]) -> i32
   (rs-init out)
-  (rs-set-cols out 4)
-  (rs-col-name out 0 "id")
-  (rs-col-name out 1 "parent")
-  (rs-col-name out 2 "notused")
-  (rs-col-name out 3 "detail")
-  (var [id : i32] 2)
+  (pragma-set-cols out 16)
   (when (not inner) (return SQLITE_OK))
-  (if (and (= inner.kind STMT_SELECT) inner.select inner.select.core)
-    (block
-      (var [sel : (Ptr SelectStmt)] inner.select)
-      (var [c : (Ptr SelectCore)] sel.core)
-      ;; Pre-hoist uncorrelated subqueries in single-table WHERE so EXPLAIN matches execution (e.g. P11)
-      (when (and (not (next-core c))
-                 (= c.n-from 1)
-                 (field (at c.from 0) table-name)
-                 c.where-expr
-                 E.allow-hoist)
-        (var [fi : (Ptr FromItem)] (addr (at c.from 0)))
-        (var [tm : (Ptr TableMeta)] null)
-        (when (not (and E.db (or E.db.temp-db (> E.db.n-attached 0) fi.schema-name)))
-          (set! tm (catalog-find-table E.cat fi.table-name)))
-        (when (and tm (<= tm.ncols 64))
-          (var [lbl : (Ptr u8)] (if fi.alias fi.alias tm.name))
-          (var [mcols : (Array ColDesc 64)])
-          (for ((var [k : i32] 0) (< k tm.ncols) (inc! k))
-            (set! (field (at mcols k) tbl) (cast (Ptr u8) lbl))
-            (set! (field (at mcols k) col) (field (field (at tm.cols k) name) ptr))
-            (set! (field (at mcols k) affinity) (field (at tm.cols k) affinity))
-            (set! (field (at mcols k) collation) (column-collation tm k))
-            (set! (field (at mcols k) is-rowid-col) (field (at tm.cols k) is-int-pk))
-            (set! (field (at mcols k) is-hidden-rowid) #f))
-          (var [hsc : EvalScope] (init mcols tm.ncols null 0 (not tm.without-rowid) null 0))
-          (pre-hoist-where-expr E c.where-expr (addr hsc))
-          (set! E.err SQLITE_OK)))
-      ;; Check single-table O(1)/O(log N) COUNT(*), O(log N) MIN/MAX, and O(D log N) composite skip-scan
-      (when (and (not (next-core c))
-                 (= c.n-from 1)
-                 (field (at c.from 0) table-name)
-                 (= sel.n-order-by 0)
-                 (= c.n-group-by 0)
-                 (not c.distinct)
-                 (= c.having-expr null)
-                 (> c.n-items 0)
-                 (<= c.n-items 32))
-        (var [fi : (Ptr FromItem)] (addr (at c.from 0)))
-        (var [tm : (Ptr TableMeta)] null)
-        (when (not (and E.db (or E.db.temp-db (> E.db.n-attached 0) fi.schema-name)))
-          (set! tm (catalog-find-table E.cat fi.table-name)))
-        (var [agg-buf : (Array (Ptr Expr) 32)])
-        (var [n-aggs : i32] 0)
-        (if (and tm (is-pure-count-star-select c tm fi agg-buf (addr n-aggs)))
-          (block
-            (var [conj-buf : (Array (Ptr Expr) 32)])
-            (var [n-conj : i32] 0)
-            (when (or (not c.where-expr)
-                      (collect-conjuncts-fixed c.where-expr conj-buf 32 (addr n-conj)))
-              (var [q : IndexBinding] (index-binding E tm fi.alias null conj-buf n-conj))
-              (var [req : SqlBaseRequest] (base-request tm fi.indexed-by fi.not-indexed #f 0))
-              (set! req.explain #t)
-              (set! req.count #t)
-              (var [target : BaseTarget] (init (with out out) (with id (addr id))))
-              (open-base-scan (addr q) (addr target) (addr req) fi.indexed-by)
-              (when target.used (return SQLITE_OK))))
-          (when (and tm (<= tm.ncols 64) (not (expr-has-unhoisted-subquery E c.where-expr)))
-            (var [ok-aggs : bool] #t)
-            (set! n-aggs 0)
-            (for ((var [i : i32] 0) (and (< i c.n-items) ok-aggs) (inc! i))
-              (when (or (field (at c.items i) is-star)
-                        (not (field (at c.items i) expr))
-                        (expr-has-subquery (field (at c.items i) expr))
-                        (expr-has-non-agg-inner-col (field (at c.items i) expr) tm fi.alias)
-                        (not
-                          (collect-agg-nodes-fixed (field (at c.items i) expr) agg-buf 32
-                            (addr n-aggs))))
-                (set! ok-aggs #f)))
-            (var [conj-buf : (Array (Ptr Expr) 32)])
-            (var [n-conj : i32] 0)
-            (when (and ok-aggs
-                       (> n-aggs 0)
-                       (or (not c.where-expr)
-                           (collect-conjuncts-fixed c.where-expr conj-buf 32 (addr n-conj))))
-              (var [pkr : PkRange])
-              (analyze-pk-preds E conj-buf n-conj tm fi.alias null (addr pkr) null)
-              (var [specs : (Array SqlAggSpec 32)])
-              (var [agg-class : i32] (stream-agg-specs agg-buf n-aggs specs))
-              ;; 1) O(log N) MIN/MAX fast path
-              (var [mm-items : (Ptr SqlExtrema)]
-                (mvcc_extrema_new (cast u32 tm.table-id) tm.ncols tm.int-pk-col (= n-conj 0)))
-              (var [mm-ok : i32]
-                (and (= agg-class 2)
-                     (plan-fast-minmax-aggs E tm fi null agg-buf n-aggs conj-buf n-conj
-                                             (addr pkr) mm-items)))
-              (set! E.err SQLITE_OK)
-              (when mm-ok
-                (for ((var [a : i32] 0) (< a n-aggs) (inc! a))
-                  (var [info : SqlExtremeInfo])
-                  (when (not (mvcc_extrema_info mm-items (cast u64 a) (addr info))) (continue))
-                  (if (< info.slot 0)
-                    (mvcc_add_plan_row out (post-inc! id) 0
-                      "SEARCH %s USING INTEGER PRIMARY KEY (O(log N) MIN/MAX)"
-                      tm.name)
-                    (when (< info.slot (mvcc_schema_index_count E.cat.indexes))
-                      (var [mim : (Ptr IndexMeta)] (mvcc_schema_index_at E.cat.indexes info.slot))
-                      (if mim.is-clustered-pk
-                        (mvcc_add_plan_row out (post-inc! id) 0
-                          "SEARCH %s USING PRIMARY KEY (O(log N) MIN/MAX)"
-                          tm.name)
-                        (mvcc_add_plan_row out (post-inc! id) 0
-                          "SEARCH %s USING %sINDEX %s (O(log N) MIN/MAX)"
-                          tm.name
-                          (if info.lossless "COVERING " "")
-                          mim.name.ptr))))))
-              (mvcc_extrema_free mm-items)
-              (when mm-ok (return SQLITE_OK))
-              ;; 2) O(D log N) Composite Prefix Skip-Scan (e.g. P05)
-              (when (and (> n-conj 0) (not pkr.empty-range) (not pkr.is-point) (not fi.not-indexed))
-                (var [agg-mask : u64] 0)
-                (var [need-all : bool] #f)
-                (var [lbl : (Ptr u8)] (if fi.alias fi.alias tm.name))
-                (var [direct-col : (Array i32 32)])
-                (for ((var [a : i32] 0) (< a n-aggs) (inc! a))
-                  (for ((var [k : i32] 0)
-                         (and (< k (field (at agg-buf a) list-len)) (not need-all))
-                         (inc! k))
-                    (collect-single-table-col-mask-ex E (at (field (at agg-buf a) list) k) tm
-                      fi.alias
-                      (addr agg-mask)
-                      (addr need-all)))
-                  (if (field (at agg-buf a) star)
-                    (set! (at direct-col a) -2)
-                    (if (and (= (field (at agg-buf a) list-len) 1)
-                             (= (field (at (field (at agg-buf a) list) 0) kind) EXPR_COL)
-                             (or (not (field (at (field (at agg-buf a) list) 0) tbl))
-                                 (ci-eq (field (at (field (at agg-buf a) list) 0) tbl) lbl)))
-                      (set! (at direct-col a)
-                        (table-find-col tm (field (at (field (at agg-buf a) list) 0) col)))
-                      (set! (at direct-col a) -1))))
-                (when need-all (set! agg-mask (bitnot (u64 0))))
-                (var [idxp : IdxPlan])
-                (idx-plan-init (addr idxp))
-                (analyze-index-preds-ex E conj-buf n-conj tm fi.alias null fi.not-indexed
-                  fi.indexed-by
-                  #f
-                  #t
-                  agg-mask
-                  #f
-                  (addr idxp))
-                (set! E.err SQLITE_OK)
-                (var [best-est : i64] pkr.table-rows)
-                (when (or pkr.has-lo pkr.has-hi) (set! best-est pkr.est-rows))
-                (when (and idxp.use-index (< idxp.est-rows best-est))
-                  (set! best-est idxp.est-rows))
-                (idx-plan-free (addr idxp))
-                (when (>= best-est 256)
-                  (var [best : SqlSkipIndex])
-                  (var [scan : (Ptr SqlSkip)]
-                    (plan-composite-prefix-skip-agg E tm fi null specs direct-col n-aggs
-                                                    conj-buf n-conj best-est (addr best)))
-                  (when scan
-                    (mvcc_add_plan_row out (post-inc! id) 0
-                      "SCAN %s USING COVERING INDEX %s (O(D log N) LOOSE SKIP-SCAN, est_ndv=%llu/%llu)"
-                      tm.name
-                      (field (field (mvcc_schema_index_at E.cat.indexes best.slot) name) ptr)
-                      best.ndv best.total)
-                    (mvcc_skip_free scan)
-                    (return SQLITE_OK))))))))
-      ;; Check single-table O(D log N) Loose Index Skip-Scan for DISTINCT & GROUP BY COUNT(*) (P13)
-      (when (and (not (next-core c)) (= c.n-from 1))
-        (var [sp : LooseSkipPlan])
-        (when (plan-loose-index-skip-scan E c sel.order-by sel.n-order-by (addr sp))
-          (mvcc_add_plan_row out (post-inc! id) 0
-            "SCAN %s USING COVERING INDEX %s (O(D log N) LOOSE SKIP-SCAN, est_ndv=%llu/%llu)"
-            sp.tm.name
-            sp.index.name.ptr
-            (cast u64 sp.est-ndv)
-            (cast u64 sp.est-total))
-          (return SQLITE_OK)))
-      (when (and (not (next-core c)) (= c.n-from 1))
-        (var [target : OrderedTarget] (init (with out out) (with explain #t) (with id id)))
-        (when (> (plan-ordered-offset-scan E c null sel.order-by sel.n-order-by
-                                          sel.limit-expr sel.offset-expr null (addr target)) 0)
-          (return SQLITE_OK)))
-      ;; Multi-table INNER/CROSS join: run exact same Selinger DP Join Optimizer!
-      (var [nf : i32] c.n-from)
-      (var [use-dp-qp : bool] (and (>= nf 2) (<= nf 64)))
-      (for ((var [i : i32] 1) (and (< i nf) use-dp-qp) (inc! i))
-        (when (or (= (field (at c.from i) join-kind) JOIN_LEFT)
-                  (field (at c.from i) natural)
-                  (> (field (at c.from i) n-using) 0))
-          (set! use-dp-qp #f)))
-      (when use-dp-qp
-        (var [src-tm : (Array (Ptr TableMeta) 64)])
-        (var [sinfo : (Array SrcInfo 64)])
-        (memset src-tm 0 (size-of src-tm))
-        (memset sinfo 0 (size-of sinfo))
-        (var [all-known : bool] #t)
-        (for ((var [i : i32] 0) (< i nf) (inc! i))
-          (var [fi : (Ptr FromItem)] (addr (at c.from i)))
-          (when (or fi.subq
-                    (not fi.table-name)
-                    (ci-eq fi.table-name "sqlite_master")
-                    (ci-eq fi.table-name "sqlite_schema"))
-            (set! all-known #f)
-            (break))
-          (var [tm : (Ptr TableMeta)] null)
-          (if (and E.db (or fi.schema-name E.db.temp-db (> E.db.n-attached 0)))
-            (block
-              (var [vm : (Ptr SqlDefinition)] null)
-              (when (= (db-resolve-table-or-view E.db fi.schema-name fi.table-name null null null
-                         (addr tm)
-                         (addr vm))
-                       2)
-                (set! tm null)))
-            (set! tm (catalog-find-table E.cat fi.table-name)))
-          (when (not tm)
-            (set! all-known #f)
-            (break))
-          (set! (at src-tm i) tm)
-          (set! (field (at sinfo i) alias) (if fi.alias fi.alias tm.name))
-          (set! (field (at sinfo i) tm) tm.owner))
-        (when all-known
-          (var [all-conj : SqlExprVec] (init 0))
-          (when c.where-expr
-            (collect-conjuncts c.where-expr (addr all-conj)))
-          (for ((var [i : i32] 1) (< i nf) (inc! i))
-            (when (field (at c.from i) on-expr)
-              (collect-conjuncts (field (at c.from i) on-expr) (addr all-conj))))
-          (var [n-conj : i32] (cast i32 all-conj.len))
-          (var [facts-vec : SqlJoinFactsVec] (init 0))
-          (mvcc_join_facts_resize (addr facts-vec) (cast u64 (if (> n-conj 0) n-conj 1)))
-          (var [pushes : SqlJoinPushes] (init 0))
-          (join-predicate-facts E all-conj.items n-conj sinfo nf null facts-vec.ptr)
-          (join-bind-pushes facts-vec.ptr all-conj.items n-conj nf UINT64_MAX 0 (addr pushes) null)
-          (var [jplan : JoinPlan])
-          (plan-multi-join E c.from nf src-tm sinfo null null all-conj.items facts-vec.ptr n-conj
-            pushes.ptrs-ptr
-            pushes.counts-ptr
-            #f
-            (addr jplan))
-          (if jplan.any-empty
-            (mvcc_add_plan_row out (post-inc! id) 0 "EMPTY JOIN (0 rows proven in O(log N))")
-            (for ((var [k : i32] 0) (< k nf) (inc! k))
-              (var [st : (Ptr SqlJoinPlanStep)] (addr (at jplan.steps k)))
-              (var [ti : i32] st.tbl-idx)
-              (var [tm : (Ptr TableMeta)] (at src-tm ti))
-              (if (= k 0)
-                (qp-describe-single-table E out (addr id) 0 tm (addr (at c.from ti))
-                  (at pushes.ptrs-ptr ti)
-                  (at pushes.counts-ptr ti))
-                (if (= st.method JM_PK_INLJ)
-                  (mvcc_add_plan_row out (post-inc! id) 0
-                    "SEARCH %s USING INTEGER PRIMARY KEY (rowid=?) (INLJ, est_rows=%.0f)"
-                    tm.name
-                    st.est-rows)
-                  (if (= st.method JM_IDX_INLJ)
-                    (block
-                      (var [cname : (Ptr u8)]
-                        (if (and (>= st.inlj-r-ci 0) (< st.inlj-r-ci tm.ncols))
-                            (field (field (at tm.cols st.inlj-r-ci) name) ptr)
-                            "?"))
-                      (mvcc_add_plan_row out (post-inc! id) 0
-                        "SEARCH %s USING INDEX %s (%s=?) (INLJ, est_rows=%.0f)"
-                        tm.name
-                        (field (field (join-plan-index E st) name) ptr)
-                        cname
-                        st.est-rows))
-                    (if (= st.method JM_HASH)
-                      (mvcc_add_plan_row out (post-inc! id) 0 "HASH JOIN %s (est_rows=%.0f)"
-                        tm.name
-                        st.est-rows)
-                      (mvcc_add_plan_row out (post-inc! id) 0
-                        "SCAN %s (NESTED LOOP, est_rows=%.0f)"
-                        tm.name
-                        st.est-rows)))))))
-          (mvcc_join_pushes_drop (addr pushes))
-          (mvcc_expr_vec_drop (addr all-conj))
-          (mvcc_join_facts_drop (addr facts-vec))
-          (when (> c.n-group-by 0)
-            (mvcc_add_plan_row out (post-inc! id) 0 "USE TEMP B-TREE FOR GROUP BY"))
-          (when c.distinct
-            (mvcc_add_plan_row out (post-inc! id) 0 "USE TEMP B-TREE FOR DISTINCT"))
-          (when (> sel.n-order-by 0)
-            (mvcc_add_plan_row out (post-inc! id) 0 "USE TEMP B-TREE FOR ORDER BY"))
-          (when (next-core c) (mvcc_add_plan_row out (post-inc! id) 0 "COMPOUND QUERY"))
-          (return SQLITE_OK)))
-      (var [conj : SqlExprVec] (init 0))
-      (when c.where-expr
-        (collect-conjuncts c.where-expr (addr conj)))
-      (var [n-conj : i32] (cast i32 conj.len))
-      (for ((var [i : i32] 0) (< i c.n-from) (inc! i))
-        (var [fi : (Ptr FromItem)] (addr (at c.from i)))
-        (when (not fi.table-name)
-          (mvcc_add_plan_row out (post-inc! id) 0 "SCAN SUBQUERY %d" (+ i 1))
-          (continue))
-        (var [tm : (Ptr TableMeta)] null)
-        (if (and E.db (or fi.schema-name E.db.temp-db (> E.db.n-attached 0)))
-          (block
-            (var [vm : (Ptr SqlDefinition)] null)
-            (when (= (db-resolve-table-or-view E.db fi.schema-name fi.table-name null null null
-                       (addr tm)
-                       (addr vm))
-                     2)
-              (set! tm null)))
-          (set! tm (catalog-find-table E.cat fi.table-name)))
-        (var [has-cov : bool] #f)
-        (var [cov-mask : u64] 0)
-        (when (and (= c.n-from 1) tm (<= tm.ncols 64) (not c.having-expr) (= c.n-group-by 0))
-          (var [need-all : bool] #f)
-          (for ((var [j : i32] 0) (and (< j c.n-items) (not need-all)) (inc! j))
-            (if (field (at c.items j) is-star)
-              (set! need-all #t)
-              (collect-single-table-col-mask-ex E (field (at c.items j) expr) tm fi.alias
-                (addr cov-mask)
-                (addr need-all))))
-          (for ((var [j : i32] 0) (and (< j sel.n-order-by) (not need-all)) (inc! j))
-            (collect-single-table-col-mask-ex E (field (at sel.order-by j) expr) tm fi.alias
-              (addr cov-mask)
-              (addr need-all)))
-          (when need-all (set! cov-mask (bitnot (u64 0))))
-          (set! has-cov #t))
-        (qp-describe-single-table-ex E out (addr id) 0 tm fi conj.items n-conj has-cov cov-mask))
-      (mvcc_expr_vec_drop (addr conj))
-      (when (> c.n-group-by 0)
-        (mvcc_add_plan_row out (post-inc! id) 0 "USE TEMP B-TREE FOR GROUP BY"))
-      (when c.distinct
-        (mvcc_add_plan_row out (post-inc! id) 0 "USE TEMP B-TREE FOR DISTINCT"))
-      (when (> sel.n-order-by 0)
-        (mvcc_add_plan_row out (post-inc! id) 0 "USE TEMP B-TREE FOR ORDER BY"))
-      (when (next-core c) (mvcc_add_plan_row out (post-inc! id) 0 "COMPOUND QUERY")))
-    (if (or (= inner.kind STMT_UPDATE) (= inner.kind STMT_DELETE))
-      (block
-        (var [tm : (Ptr TableMeta)] (catalog-find-table E.cat inner.table-name))
-        (var [conj : SqlExprVec] (init 0))
-        (when inner.where-expr
-          (collect-conjuncts inner.where-expr (addr conj)))
-        (qp-describe-single-table E out (addr id) 0 tm null conj.items (cast i32 conj.len))
-        (mvcc_expr_vec_drop (addr conj)))
-      (mvcc_add_plan_row out (post-inc! id) 0 "EXECUTE STATEMENT")))
+  (var [stm : (Ptr TableMeta)] null)
+  (var [sfi : (Ptr FromItem)] null)
+  (when (and (= inner.kind STMT_SELECT) inner.select inner.select.core (= inner.select.core.n-from 1))
+    (set! sfi (addr (at inner.select.core.from 0)))
+    (set! stm (qp-resolve-table E sfi)))
+  (var [has-multi : bool] (and (!= E.db null) (or (!= E.db.temp-db null) (> E.db.n-attached 0))))
+  (var [rows : SqlResultRows] (rs-detach out))
+  (mvcc_explain_qp_stmt E inner E.allow-hoist has-multi E.single-db-bound
+    stm sfi (if stm stm.owner null) (if stm (cast u32 stm.table-id) 0)
+    (if E.cat E.cat.indexes null) (ae-colls) (addr rows))
+  (rs-attach out (addr rows))
   (return SQLITE_OK))
-
-(define-fn (explain-add-op [out : (Ptr ResultSet)] [addr : i32] [op : (Ptr u8)] [p1 : i32]
-                           [p2 : i32] [p3 : i32] [p4 : (Ptr u8)] [comment : (Ptr u8)]) -> Unit
-  (var [row : Row] (rs-new-row 8))
-  (set! (at row.vals 0) (val-int addr))
-  (set! (at row.vals 1) (val-text op))
-  (set! (at row.vals 2) (val-int p1))
-  (set! (at row.vals 3) (val-int p2))
-  (set! (at row.vals 4) (val-int p3))
-  (set! (at row.vals 5) (val-text (if p4 p4 "")))
-  (set! (at row.vals 6) (val-int 0))
-  (set! (at row.vals 7) (val-text (if comment comment "")))
-  (rs-push-owned-row-id out (addr row) addr #f))
 
 (define-fn (exec-explain [E : (Ptr ExecEnv)] [inner : (Ptr Stmt)] [out : (Ptr ResultSet)]) -> i32
-  (rs-init out)
-  (rs-set-cols out 8)
-  (var [cn : (Array (Ptr u8) 8)] (init "addr" "opcode" "p1" "p2" "p3" "p4" "p5" "comment"))
-  (for ((var [i : i32] 0) (< i 8) (inc! i))
-    (rs-col-name out i (at cn i)))
-  (var [a : i32] 0)
-  (explain-add-op out (post-inc! a) "Init" 0 1 0 "" "Start MVCC Bedrock VM")
-  (if (and inner (= inner.kind STMT_SELECT) inner.select inner.select.core)
-    (block
-      (var [c : (Ptr SelectCore)] inner.select.core)
-      (for ((var [i : i32] 0) (< i c.n-from) (inc! i))
-        (explain-add-op out (post-inc! a) "OpenRead" i 0 0
-          (if (field (at c.from i) table-name)
-              (field (at c.from i) table-name)
-              (if (field (at c.from i) tvf-expr) "unnest" "subquery"))
-          "CoW B+Tree snapshot cursor")
-        (explain-add-op out (post-inc! a) "Rewind" i 0 0 "" "TrackRange SSI scan"))
-      (when c.where-expr
-        (explain-add-op out (post-inc! a) "Filter" 0 0 0 "" "Bedrock rewrite filter"))
-      (when (> c.n-group-by 0)
-        (explain-add-op out (post-inc! a) "AggStep" 0 0 0 "" "Bedrock db/func aggregate"))
-      (explain-add-op out (post-inc! a) "ResultRow" 1 c.n-items 0 "" "Emit row")
-      (for ((var [i : i32] (- c.n-from 1)) (>= i 0) (dec! i))
-        (explain-add-op out (post-inc! a) "Next" i 2 0 "" "Advance cursor")))
-    (if (and inner (= inner.kind STMT_INSERT))
-      (block
-        (explain-add-op out (post-inc! a) "OpenWrite" 0 0 0 inner.table-name
-          "Private MVCC write-set")
-        (explain-add-op out (post-inc! a) "MakeRecord" 1 inner.n-col-names 0 ""
-          "Z3-proven SQLite binary record")
-        (explain-add-op out (post-inc! a) "Insert" 0 0 0 inner.table-name "CoW B+Tree + WAL"))
-      (if (and inner (= inner.kind STMT_UPDATE))
-        (block
-          (explain-add-op out (post-inc! a) "OpenWrite" 0 0 0 inner.table-name
-            "Private MVCC write-set")
-          (explain-add-op out (post-inc! a) "Update" 0 0 0 inner.table-name "SSI tracked update"))
-        (when (and inner (= inner.kind STMT_DELETE))
-          (explain-add-op out (post-inc! a) "OpenWrite" 0 0 0 inner.table-name
-            "Private MVCC write-set")
-          (explain-add-op out (post-inc! a) "Delete" 0 0 0 inner.table-name "SSI tracked delete")))))
-  (explain-add-op out (post-inc! a) "Halt" 0 0 0 "" "Commit/Done")
   E
+  (rs-init out)
+  (pragma-set-cols out 15)
+  (var [rows : SqlResultRows] (rs-detach out))
+  (mvcc_explain_vm_stmt inner (addr rows))
+  (rs-attach out (addr rows))
   (return SQLITE_OK))
 
-;; A staged DDL already requires exclusive publication of its exact base
-;; version. Install the matching catalog before allowing another publisher
-;; to change the root. Data-only commits can still use group commit.
+;; Multi-DB atomic commit callbacks & wrappers (`sqlite/sql-stmt-exec.rkt`).
+(define-struct MultiCommitCtx #:layout c
+  [db : (Ptr sqlite3)] [sdbs : (Ptr (Ptr SharedDb))]
+  [txs : (Ptr (Ptr TxState))] [tx-cats : (Ptr (Ptr (Ptr CatalogSnap)))])
+
+(export-c (mvcc_st_cb_commit_slot [ctx : (Ptr MultiCommitCtx)] [i : u64]
+                                  [out-sdb : (Ptr u64)] [out-eng : (Ptr (Ptr DbEngine))]
+                                  [out-tx : (Ptr (Ptr TxState))] [out-has-ddl : (Ptr bool)]
+                                  [out-is-cow : (Ptr bool)] [out-is-obj : (Ptr bool)]
+                                  [out-flush-ms : (Ptr u64)]) -> bool
+  (var [sdb : (Ptr SharedDb)] (at ctx.sdbs i))
+  (var [tx : (Ptr TxState)] (at ctx.txs i))
+  (when (or (not sdb) (not tx)) (return #f))
+  (var [tcs : (Ptr (Ptr CatalogSnap))] (if ctx.tx-cats (at ctx.tx-cats i) null))
+  (set! (deref out-sdb) (cast u64 sdb))
+  (set! (deref out-eng) sdb.engine)
+  (set! (deref out-tx) tx)
+  (set! (deref out-has-ddl) (and (!= tcs null) (!= (deref tcs) null)))
+  (set! (deref out-is-cow) sdb.is-cow)
+  (set! (deref out-is-obj) sdb.is-object)
+  (set! (deref out-flush-ms) (if sdb.is-object (atomic-load (addr sdb.obj-flush-ms) acquire) (u64 0)))
+  (return #t))
+
+(export-c (mvcc_st_cb_commit_order_less [ctx : (Ptr MultiCommitCtx)] [i : u64] [j : u64]) -> bool
+  (var [a : (Ptr SharedDb)] (at ctx.sdbs i))
+  (var [b : (Ptr SharedDb)] (at ctx.sdbs j))
+  (when (= a b) (return #f))
+  (if (and a.canon-path b.canon-path)
+    (block (var [c : i32] (strcmp a.canon-path b.canon-path)) (when (!= c 0) (return (< c 0))))
+    (when (or a.canon-path b.canon-path) (return (= a.canon-path null))))
+  (return (< (cast u64 a) (cast u64 b))))
+
+(export-c (mvcc_st_cb_commit_op [ctx : (Ptr MultiCommitCtx)] [op : i32] [idx : u64]
+                                [arg : u64] [out-u64 : (Ptr u64)]) -> i32
+  (when (= op 0) (return (if (!= (sqlite_obj_has_misses) 0) 1 0)))
+  (when (= op 1) (set! (deref (os_error_ptr)) 0) (mvcc_io_clear_page_err) (return 0))
+  (when (= op 2)
+    (var [perr : i32] (mvcc_io_take_page_err))
+    (set! (deref out-u64) (if (= (deref (os_error_ptr)) ENOSPC) (u64 1) (u64 0)))
+    (return perr))
+  (var [sdb : (Ptr SharedDb)] (at ctx.sdbs idx))
+  (switch op
+    (arm (3) (commit-exec-lock sdb) (return 0))
+    (arm (4) (ddl-exec-lock sdb) (return 0))
+    (arm (5) (commit-exec-unlock sdb) (return 0))
+    (arm (6) (shared-db-obj-flush-lock sdb)
+             (set! (deref out-u64) (atomic-load (addr sdb.obj-dirty-commits) acquire)) (return 0))
+    (arm (7) (shared-db-obj-flush-unlock sdb) (return 0))
+    (arm (8) (when (> arg 0) (atomic-fetch-sub! (addr sdb.obj-dirty-commits) arg acq-rel)) (return 0))
+    (arm (9) (var [pd : u64] (atomic-fetch-add! (addr sdb.obj-dirty-commits) (u64 1) acq-rel))
+             (var [md : u64] (atomic-load (addr sdb.obj-flush-max-commits) acquire))
+             (when (and (> md 0) (>= (+ pd 1) md)) (shared-db-wake-flusher sdb)) (return 0))
+    (arm (10) (var [ver : u64] 0) (return (shared-db-commit-tx sdb (at ctx.txs idx) (addr ver))))
+    (arm (11) (var [tcs : (Ptr (Ptr CatalogSnap))] (if ctx.tx-cats (at ctx.tx-cats idx) null))
+              (when (and tcs (deref tcs))
+                (var [cat : (Ptr CatalogSnap)] (deref tcs))
+                (set! (deref tcs) null)
+                (shared-db-publish-catalog sdb cat)
+                (mvcc_stats_reset ctx.db.stats)) (return 0))
+    (arm (12) (shared-db-note-local-publish sdb) (return 0))
+    (arm (13) (set! (deref out-u64) (atomic-load (addr sdb.obj-dirty-commits) acquire)) (return 0))
+    (arm (else) (return 0))))
+
 (define-fn (db-commit-ddl-locked [db : (Ptr sqlite3)] [sdb : (Ptr SharedDb)]
                                  [tx : (Ptr TxState)]
                                  [tx-cat-slot : (Ptr (Ptr CatalogSnap))]) -> i32
-  (when (!= (sqlite_obj_has_misses) 0) (return SQLITE_IOERR_READ))
-  (var [ver : u64] 0)
-  (var [dirty-before : u64] 0)
-  (when sdb.is-object
-    (shared-db-obj-flush-lock sdb)
-    (set! dirty-before (atomic-load (addr sdb.obj-dirty-commits) acquire)))
-  (set! (deref (os_error_ptr)) 0)
-  (mvcc_io_clear_page_err)
-  (var [status : i32] (mvcc_engine_commit_cow sdb.engine tx (addr ver)))
-  (var [perr : i32] (if (< status 0) (mvcc_io_take_page_err) 0))
-  (mvcc_io_clear_page_err)
-  (when sdb.is-object
-    (when (and (= status 0) (> dirty-before (u64 0)))
-      (atomic-fetch-sub! (addr sdb.obj-dirty-commits) dirty-before acq-rel))
-    (shared-db-obj-flush-unlock sdb))
-  (var [rc : i32]
-    (if (= status 0)
-        SQLITE_OK
-        (if (> status 0)
-            SQLITE_BUSY_SNAPSHOT
-            (if (= perr 1)
-                SQLITE_CORRUPT
-                (if (= (deref (os_error_ptr)) ENOSPC) SQLITE_FULL SQLITE_IOERR_WRITE)))))
-  (when (= rc SQLITE_OK)
-    (var [cat : (Ptr CatalogSnap)] (deref tx-cat-slot))
-    (set! (deref tx-cat-slot) null)
-    (shared-db-publish-catalog sdb cat)
-    (mvcc_stats_reset db.stats))
-  (return rc))
+  (var [ctx : MultiCommitCtx] (init db (addr sdb) (addr tx) (addr tx-cat-slot)))
+  (return (mvcc_commit_ddl_locked (cast (Ptr u8) (addr ctx)))))
 
 (define-fn (db-commit-one-tx [db : (Ptr sqlite3)] [sdb : (Ptr SharedDb)]
                              [tx : (Ptr TxState)]
                              [tx-cat-slot : (Ptr (Ptr CatalogSnap))]) -> i32
-  (when (!= (sqlite_obj_has_misses) 0) (return SQLITE_IOERR_READ))
-  (var [ver : u64] 0)
-  (when (or (not tx-cat-slot) (not (deref tx-cat-slot)))
-    (return (shared-db-commit-tx sdb tx (addr ver))))
-  (ddl-exec-lock sdb)
-  (var [rc : i32] (db-commit-ddl-locked db sdb tx tx-cat-slot))
-  (commit-exec-unlock sdb)
-  (when (and sdb.is-object (= rc SQLITE_OK))
-    (shared-db-note-local-publish sdb))
-  (return rc))
+  (var [ctx : MultiCommitCtx] (init db (addr sdb) (addr tx) (addr tx-cat-slot)))
+  (return (mvcc_commit_one_tx (cast (Ptr u8) (addr ctx))
+            (and (!= tx-cat-slot null) (!= (deref tx-cat-slot) null)) sdb.is-object)))
 
-(define-fn (db-commit-main-tx [db : (Ptr sqlite3)] [sdb : (Ptr SharedDb)]) -> i32
-  (return (db-commit-one-tx db sdb db.tx (addr db.tx-cat))))
-
-;; Total lock order across SharedDbs: deterministic across both threads AND OS processes
-;; (in-memory DBs before file-backed DBs, canonicalized paths lexicographically, tie-break by ptr).
-(define-fn (sdb-lock-order-less [a : (Ptr SharedDb)] [b : (Ptr SharedDb)]) -> bool
-  (when (= a b) (return #f))
-  (if (and a.canon-path b.canon-path)
-    (block
-      (var [c : i32] (strcmp a.canon-path b.canon-path))
-      (when (!= c 0) (return (< c 0))))
-    (when (or a.canon-path b.canon-path)
-      (return (= a.canon-path null))))
-  (return (< (cast u64 a) (cast u64 b))))
-
-;; Atomic all-or-nothing multi-DB commit:
-;;   1. Sorts unique DBs by global lock order (deadlock-free across threads & processes).
-;;   2. Acquires exclusive commit/DDL locks (+ obj-flush locks) on all DBs.
-;;   3. Phase 1: Opens CommitBatch and validates SSI (`mvcc_batch_try_apply`) for EVERY DB.
-;;      If ANY DB conflicts or errors, frees all batches & unlocks — ZERO DBs are published!
-;;   4. Phase 2: Publishes every validated batch + staged CatalogSnap, unlocks, notifies S3 hooks.
 (define-fn (db-commit-multi-atomic [db : (Ptr sqlite3)] [sdbs : (Ptr (Ptr SharedDb))]
                                    [txs : (Ptr (Ptr TxState))]
                                    [tx-cats : (Ptr (Ptr (Ptr CatalogSnap)))] [n : i32]) -> i32
-  (var [order : (Array i32 16)])
-  (var [m : i32] 0)
-  (for ((var [i : i32] 0) (and (< i n) (< m 16)) (inc! i))
-    (when (or (not (at sdbs i)) (not (at txs i))) (continue))
-    (var [dup : bool] #f)
-    (for ((var [j : i32] 0) (< j m) (inc! j))
-      (when (= (at sdbs (at order j)) (at sdbs i))
-        (set! dup #t)
-        (break)))
-    (when (not dup)
-      (set! (at order (post-inc! m)) i)))
-  (when (= m 0) (return SQLITE_OK))
-  (when (= m 1)
-    (var [i0 : i32] (at order 0))
-    (return (db-commit-one-tx db (at sdbs i0) (at txs i0) (at tx-cats i0))))
-  ;; Insertion sort `order[0..m-1]` by `sdb-lock-order-less`
-  (for ((var [i : i32] 1) (< i m) (inc! i))
-    (var [key : i32] (at order i))
-    (var [j : i32] (- i 1))
-    (while (and (>= j 0) (sdb-lock-order-less (at sdbs key) (at sdbs (at order j))))
-      (set! (at order (+ j 1)) (at order j))
-      (dec! j))
-    (set! (at order (+ j 1)) key))
-  ;; Lock all DBs in sorted order: commit/DDL locks first, then object flush locks
-  (for ((var [k : i32] 0) (< k m) (inc! k))
-    (var [idx : i32] (at order k))
-    (var [sdb : (Ptr SharedDb)] (at sdbs idx))
-    (var [tcs : (Ptr (Ptr CatalogSnap))] (at tx-cats idx))
-    (if (and tcs (deref tcs))
-      (ddl-exec-lock sdb)
-      (commit-exec-lock sdb)))
-  (for ((var [k : i32] 0) (< k m) (inc! k))
-    (var [sdb : (Ptr SharedDb)] (at sdbs (at order k)))
-    (when sdb.is-object (shared-db-obj-flush-lock sdb)))
-  ;; Phase 1: Validate every DB before publishing any of them
-  (var [batches : (Array (Ptr CommitBatch) 16)])
-  (var [is-def : (Array bool 16)])
-  (var [dirty-before : (Array u64 16)])
-  (var [opened : i32] 0)
-  (var [rc : i32] SQLITE_OK)
-  (for ((var [k : i32] 0) (< k m) (inc! k))
-    (set! (at batches k) null)
-    (set! (at is-def k) #f)
-    (set! (at dirty-before k) (u64 0)))
-  (for ((var [k : i32] 0) (< k m) (inc! k))
-    (var [idx : i32] (at order k))
-    (var [sdb : (Ptr SharedDb)] (at sdbs idx))
-    (var [tx : (Ptr TxState)] (at txs idx))
-    (var [tcs : (Ptr (Ptr CatalogSnap))] (at tx-cats idx))
-    (var [has-ddl : bool] (and (!= tcs null) (!= (deref tcs) null)))
-    (var [flush-ms : u64]
-      (if sdb.is-object (atomic-load (addr sdb.obj-flush-ms) acquire) (u64 0)))
-    (mvcc_io_clear_page_err)
-    (if (and sdb.is-object (not has-ddl) (> flush-ms (u64 0)))
-      (block
-        (set! (at is-def k) #t)
-        (set! (at batches k) (mvcc_batch_begin_object_deferred sdb.engine)))
-      (if sdb.is-cow
-        (block
-          (when sdb.is-object
-            (set! (at dirty-before k) (atomic-load (addr sdb.obj-dirty-commits) acquire)))
-          (set! (at batches k) (mvcc_batch_begin_cow sdb.engine)))
-        (set! (at batches k) (mvcc_batch_begin_mem sdb.engine))))
-    (inc! opened)
-    (var [arc : i32] (mvcc_batch_try_apply sdb.engine (at batches k) tx))
-    (when (!= arc 0)
-      (set! rc
-        (if (= arc 3) SQLITE_CORRUPT (if (= arc 2) SQLITE_IOERR_READ SQLITE_BUSY_SNAPSHOT)))
-      (break)))
-  (when (!= rc SQLITE_OK)
-    (for ((var [k : i32] 0) (< k opened) (inc! k))
-      (when (at batches k) (mvcc_batch_free (at batches k))))
-    (for ((var [k : i32] (- m 1)) (>= k 0) (dec! k))
-      (var [sdb : (Ptr SharedDb)] (at sdbs (at order k)))
-      (when sdb.is-object (shared-db-obj-flush-unlock sdb)))
-    (for ((var [k : i32] (- m 1)) (>= k 0) (dec! k))
-      (commit-exec-unlock (at sdbs (at order k))))
-    (return rc))
-  ;; Phase 2: Publish every validated batch and install any staged catalogs
-  (var [notify-obj : (Array bool 16)])
-  (for ((var [k : i32] 0) (< k m) (inc! k)) (set! (at notify-obj k) #f))
-  (for ((var [k : i32] 0) (< k m) (inc! k))
-    (var [idx : i32] (at order k))
-    (var [sdb : (Ptr SharedDb)] (at sdbs idx))
-    (var [tx : (Ptr TxState)] (at txs idx))
-    (var [tcs : (Ptr (Ptr CatalogSnap))] (at tx-cats idx))
-    (var [ver : u64] 0)
-    (var [pub-rc : i32] SQLITE_OK)
-    (set! (deref (os_error_ptr)) 0)
-    (mvcc_io_clear_page_err)
-    (if (at is-def k)
-      (block
-        (var [dprc : i64] (mvcc_batch_publish_deferred sdb.engine (at batches k) (addr ver)))
-        (if (< dprc 0)
-          (block
-            (var [perr : i32] (mvcc_io_take_page_err))
-            (set! pub-rc
-              (if (= perr 1) SQLITE_CORRUPT
-                  (if (= (deref (os_error_ptr)) ENOSPC) SQLITE_FULL SQLITE_IOERR_WRITE))))
-          (when (or (> (mvcc_tx_write_count tx) (u64 0))
-                    (> (mvcc_tx_idx_write_count tx) (u64 0))
-                    (> (mvcc_tx_trunc_count tx) (u64 0)))
-            (var [prev-d : u64] (atomic-fetch-add! (addr sdb.obj-dirty-commits) (u64 1) acq-rel))
-            (var [max-d : u64] (atomic-load (addr sdb.obj-flush-max-commits) acquire))
-            (when (and (> max-d (u64 0)) (>= (+ prev-d (u64 1)) max-d))
-              (shared-db-wake-flusher sdb)))))
-      (if sdb.is-cow
-        (block
-          (var [before-ftx : u64]
-            (if sdb.is-object (mvcc_engine_cow_flushed_txid sdb.engine) (u64 0)))
-          (var [prc : i64] (mvcc_batch_publish_cow_ex sdb.engine (at batches k) (addr ver)))
-          (if (< prc 0)
-            (block
-              (var [perr : i32] (mvcc_io_take_page_err))
-              (set! pub-rc
-                (if (= prc -2) SQLITE_BUSY_SNAPSHOT
-                    (if (= perr 1) SQLITE_CORRUPT
-                        (if (= (deref (os_error_ptr)) ENOSPC) SQLITE_FULL SQLITE_IOERR_WRITE)))))
-            (when sdb.is-object
-              (when (> (at dirty-before k) (u64 0))
-                (atomic-fetch-sub! (addr sdb.obj-dirty-commits) (at dirty-before k) acq-rel))
-              (when (> (mvcc_engine_cow_flushed_txid sdb.engine) before-ftx)
-                (set! (at notify-obj k) #t)))))
-        (mvcc_batch_publish sdb.engine (at batches k) (addr ver))))
-    (mvcc_io_clear_page_err)
-    (if (= pub-rc SQLITE_OK)
-      (when (and tcs (deref tcs))
-        (var [cat : (Ptr CatalogSnap)] (deref tcs))
-        (set! (deref tcs) null)
-        (shared-db-publish-catalog sdb cat)
-        (mvcc_stats_reset db.stats))
-      (when (= rc SQLITE_OK) (set! rc pub-rc))))
-  (for ((var [k : i32] (- m 1)) (>= k 0) (dec! k))
-    (var [sdb : (Ptr SharedDb)] (at sdbs (at order k)))
-    (when sdb.is-object (shared-db-obj-flush-unlock sdb)))
-  (for ((var [k : i32] (- m 1)) (>= k 0) (dec! k))
-    (commit-exec-unlock (at sdbs (at order k))))
-  (for ((var [k : i32] 0) (< k m) (inc! k))
-    (when (at notify-obj k)
-      (shared-db-note-local-publish (at sdbs (at order k)))))
-  (return rc))
-
-;; Collect main + any dirty or stale temp/attached transactions and commit them atomically.
-(define-fn (db-tx-needs-commit [sdb : (Ptr SharedDb)] [tx : (Ptr TxState)]
-                               [tx-cat : (Ptr CatalogSnap)]) -> bool
-  (when (or (not sdb) (not tx)) (return #f))
-  (when tx-cat (return #t))
-  (when (or (> (mvcc_tx_write_count tx) (u64 0))
-            (> (mvcc_tx_idx_write_count tx) (u64 0))
-            (> (mvcc_tx_trunc_count tx) (u64 0))
-            (mvcc_tx_is_stale sdb.engine tx))
-    (return #t))
-  (return #f))
+  (var [ctx : MultiCommitCtx] (init db sdbs txs tx-cats))
+  (return (mvcc_commit_multi_atomic (cast (Ptr u8) (addr ctx)) (cast u64 (if (> n 0) n 0)))))
 
 (define-fn (db-commit-all-txs [db : (Ptr sqlite3)] [msdb : (Ptr SharedDb)]) -> i32
   (var [sdbs : (Array (Ptr SharedDb) 16)])
@@ -934,21 +238,12 @@
   (var [tcats : (Array (Ptr (Ptr CatalogSnap)) 16)])
   (var [n : i32] 0)
   (when (and msdb db.tx)
-    (set! (at sdbs n) msdb)
-    (set! (at txs n) db.tx)
-    (set! (at tcats n) (addr db.tx-cat))
-    (inc! n))
-  (when (and db.temp-db db.temp-db.tx
-             (db-tx-needs-commit db.temp-db.sdb db.temp-db.tx db.temp-db.tx-cat))
-    (set! (at sdbs n) db.temp-db.sdb)
-    (set! (at txs n) db.temp-db.tx)
-    (set! (at tcats n) (addr db.temp-db.tx-cat))
-    (inc! n))
+    (set! (at sdbs n) msdb) (set! (at txs n) db.tx) (set! (at tcats n) (addr db.tx-cat)) (inc! n))
+  (when (and db.temp-db db.temp-db.tx db.temp-db.sdb
+             (mvcc_tx_needs_commit db.temp-db.sdb.engine db.temp-db.tx (!= db.temp-db.tx-cat null)))
+    (set! (at sdbs n) db.temp-db.sdb) (set! (at txs n) db.temp-db.tx) (set! (at tcats n) (addr db.temp-db.tx-cat)) (inc! n))
   (for ((var [i : i32] 0) (and (< i db.n-attached) (< n 16)) (inc! i))
     (var [adb : (Ptr AttachedDb)] (addr (at db.attached i)))
-    (when (and adb.tx (db-tx-needs-commit adb.sdb adb.tx adb.tx-cat))
-      (set! (at sdbs n) adb.sdb)
-      (set! (at txs n) adb.tx)
-      (set! (at tcats n) (addr adb.tx-cat))
-      (inc! n)))
+    (when (and adb.sdb adb.tx (mvcc_tx_needs_commit adb.sdb.engine adb.tx (!= adb.tx-cat null)))
+      (set! (at sdbs n) adb.sdb) (set! (at txs n) adb.tx) (set! (at tcats n) (addr adb.tx-cat)) (inc! n)))
   (return (db-commit-multi-atomic db sdbs txs tcats n)))

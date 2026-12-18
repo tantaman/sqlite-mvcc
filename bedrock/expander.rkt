@@ -38,6 +38,10 @@
          define-union
          define-effect
          define-const
+         define-enum
+         define-static
+         define-thread-local
+         define-dispatch-table
          define-fn
          define-view
          export-c
@@ -137,6 +141,58 @@
 (define-syntax (define-union stx)  (record-decl! 'define-union stx)  #'(rkt:begin))
 (define-syntax (define-effect stx) (record-decl! 'define-effect stx) #'(rkt:begin))
 (define-syntax (define-const stx)  (record-decl! 'define-const stx)  #'(rkt:begin))
+(define-syntax (define-enum stx)
+  (define lst (syntax->list stx))
+  (unless (and lst (>= (length lst) 4))
+    (raise-syntax-error 'define-enum "expected (define-enum [Name] : IntType item ...)" stx))
+  (define-values (ty-stx item-stxs)
+    (cond
+      [(and (identifier? (cadr lst)) (eq? (syntax-e (cadr lst)) ':))
+       (values (caddr lst) (cdddr lst))]
+      [(and (>= (length lst) 5)
+            (identifier? (cadr lst))
+            (identifier? (caddr lst))
+            (eq? (syntax-e (caddr lst)) ':))
+       (values (cadddr lst) (cddddr lst))]
+      [else
+       (raise-syntax-error 'define-enum "expected (define-enum [Name] : IntType item ...)" stx)]))
+  (when (null? item-stxs)
+    (raise-syntax-error 'define-enum "define-enum requires at least one enumerator" stx))
+  (define seen (make-hasheq))
+  (define next-val 0)
+  (define decls
+    (for/list ([item (in-list item-stxs)])
+      (define-values (id-stx val)
+        (cond
+          [(identifier? item)
+           (values item next-val)]
+          [(syntax->list item)
+           => (lambda (pl)
+                (unless (and (= (length pl) 2) (identifier? (car pl)))
+                  (raise-syntax-error 'define-enum "entry must be NAME or [NAME int-literal]" stx item))
+                (define vd (syntax->datum (cadr pl)))
+                (define n
+                  (cond
+                    [(exact-integer? vd) vd]
+                    [(and (list? vd) (= (length vd) 2) (eq? (car vd) '-) (exact-integer? (cadr vd)))
+                     (- (cadr vd))]
+                    [else
+                     (raise-syntax-error 'define-enum "explicit enum value must be an integer literal" stx (cadr pl))]))
+                (values (car pl) n))]
+          [else
+           (raise-syntax-error 'define-enum "invalid define-enum entry" stx item)]))
+      (define sym (syntax-e id-stx))
+      (when (hash-has-key? seen sym)
+        (raise-syntax-error 'define-enum (format "duplicate define-enum member `~a`" sym) stx id-stx))
+      (hash-set! seen sym #t)
+      (set! next-val (+ val 1))
+      (define val-stx (datum->syntax item val item))
+      (define colon-stx (datum->syntax stx ': stx))
+      (datum->syntax stx `(,#'define-const ,id-stx ,colon-stx ,ty-stx ,val-stx) item)))
+  (datum->syntax stx `(,#'rkt:begin ,@decls) stx))
+(define-syntax (define-dispatch-table stx) (record-decl! 'define-dispatch-table stx) #'(rkt:begin))
+(define-syntax (define-static stx)         (record-decl! 'define-static stx)         #'(rkt:begin))
+(define-syntax (define-thread-local stx)   (record-decl! 'define-thread-local stx)   #'(rkt:begin))
 (define-syntax (define-fn stx)     (record-decl! 'define-fn stx)     #'(rkt:begin))
 (define-syntax (define-view stx)   (record-decl! 'define-view stx)   #'(rkt:begin))
 (define-syntax (export-c stx)      (record-decl! 'export-c stx)      #'(rkt:begin))
@@ -235,7 +291,7 @@
       [(head part ...)
        (identifier? #'head)
        (or (for/or ([k (in-list (list #'define-struct #'define-union #'define-effect
-                                      #'define-const #'define-fn #'export-c #'import-c #'define-actor
+                                      #'define-const #'define-dispatch-table #'define-fn #'export-c #'import-c #'define-actor
                                       #'define-test #'bedrock-require #'bedrock-provide))])
              (free-identifier=? #'head k))
            (and (free-identifier=? #'head #'rkt:begin)

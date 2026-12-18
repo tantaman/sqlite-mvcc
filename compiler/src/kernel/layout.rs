@@ -107,6 +107,7 @@ impl<'a> LayoutEnv<'a> {
             Type::F64 => Ok((8, 8)),
             Type::Unit | Type::Never => Ok((0, 1)),
             Type::Ptr(_)
+            | Type::CFn(_, _)
             | Type::Box(_)
             | Type::Shared(_)
             | Type::Arena(_)
@@ -137,6 +138,7 @@ impl<'a> LayoutEnv<'a> {
                 let info = self.union_layout(r, targs)?;
                 Ok((info.size, info.align))
             }
+            Type::MaybeUninit(elem) => self.type_layout(elem),
             Type::Var(n) => Err(format!("cannot compute layout of uninstantiated type var {}", n)),
         }
     }
@@ -179,6 +181,29 @@ impl<'a> LayoutEnv<'a> {
             .cloned()
             .zip(targs.iter().cloned())
             .collect();
+        if decl.layout == StructLayoutKind::Union {
+            let mut max_sz = 0usize;
+            let mut max_al = 1usize;
+            let mut field_offsets = HashMap::new();
+            let mut field_types = HashMap::new();
+            for f in &decl.fields {
+                let fty = f.ty.subst_types(&tenv);
+                let (fsz, fal) = self.type_layout(&fty)?;
+                let eff_al = fal.max(f.align.unwrap_or(1));
+                max_sz = max_sz.max(fsz);
+                max_al = max_al.max(eff_al);
+                field_offsets.insert(f.name.clone(), 0);
+                field_types.insert(f.name.clone(), fty);
+            }
+            let total_al = max_al.max(decl.align.unwrap_or(1));
+            let total_sz = align_up(max_sz, total_al);
+            return Ok(StructLayoutInfo {
+                size: total_sz,
+                align: total_al,
+                field_offsets,
+                field_types,
+            });
+        }
         let packed = decl.layout == StructLayoutKind::Packed;
         let mut off = 0usize;
         let mut max_al = 1usize;
@@ -198,7 +223,18 @@ impl<'a> LayoutEnv<'a> {
                 max_al = max_al.max(eff_al);
             }
             field_offsets.insert(f.name.clone(), foff);
-            field_types.insert(f.name.clone(), fty);
+            field_types.insert(f.name.clone(), fty.clone());
+            if f.inline {
+                if let Type::Struct(ref sub_r, ref sub_targs) = fty {
+                    let sub_info = self.struct_layout(sub_r, sub_targs)?;
+                    for (sfn, sfoff) in sub_info.field_offsets {
+                        field_offsets.entry(sfn.clone()).or_insert(foff + sfoff);
+                        if let Some(sfty) = sub_info.field_types.get(&sfn) {
+                            field_types.entry(sfn).or_insert_with(|| sfty.clone());
+                        }
+                    }
+                }
+            }
         }
         let total_al = if packed {
             1
@@ -352,7 +388,7 @@ impl<'a> LayoutEnv<'a> {
             | Type::AtomicU64
             | Type::AtomicPtr(_)
             | Type::Var(_) => true,
-            Type::Array(e, _) => self.is_resource_rec(e, seen),
+            Type::Array(e, _) | Type::MaybeUninit(e) => self.is_resource_rec(e, seen),
             Type::Struct(r, targs) => {
                 let key = (r.clone(), targs.clone());
                 if !seen.insert(key.clone()) {
@@ -407,6 +443,76 @@ impl<'a> LayoutEnv<'a> {
         }
     }
 
+    /// True if dropping a value of `ty` requires executing a destructor.
+    /// Identical to `is_resource` except `MaybeUninit<T>` never runs `T`'s destructor.
+    pub fn needs_drop(&self, ty: &Type) -> bool {
+        let mut seen = HashSet::new();
+        self.needs_drop_rec(ty, &mut seen)
+    }
+
+    fn needs_drop_rec(&self, ty: &Type, seen: &mut HashSet<(KRef, Vec<Type>)>) -> bool {
+        match ty {
+            Type::MaybeUninit(_) => false,
+            Type::Box(_)
+            | Type::Shared(_)
+            | Type::AtomicU64
+            | Type::AtomicPtr(_)
+            | Type::Var(_) => true,
+            Type::Array(e, _) => self.needs_drop_rec(e, seen),
+            Type::Struct(r, targs) => {
+                let key = (r.clone(), targs.clone());
+                if !seen.insert(key.clone()) {
+                    return false;
+                }
+                let res = match self.resolve_struct(r) {
+                    Ok(d) => {
+                        if d.drop_fn.is_some() {
+                            true
+                        } else {
+                            let tenv: HashMap<String, Type> = d
+                                .forall
+                                .iter()
+                                .cloned()
+                                .zip(targs.iter().cloned())
+                                .collect();
+                            d.fields
+                                .iter()
+                                .any(|f| self.needs_drop_rec(&f.ty.subst_types(&tenv), seen))
+                        }
+                    }
+                    Err(_) => false,
+                };
+                seen.remove(&key);
+                res
+            }
+            Type::Union(r, targs) => {
+                let key = (r.clone(), targs.clone());
+                if !seen.insert(key.clone()) {
+                    return false;
+                }
+                let res = match self.resolve_union(r) {
+                    Ok(d) => {
+                        let tenv: HashMap<String, Type> = d
+                            .forall
+                            .iter()
+                            .cloned()
+                            .zip(targs.iter().cloned())
+                            .collect();
+                        d.variants.iter().any(|v| {
+                            v.fields
+                                .iter()
+                                .any(|f| self.needs_drop_rec(&f.ty.subst_types(&tenv), seen))
+                        })
+                    }
+                    Err(_) => false,
+                };
+                seen.remove(&key);
+                res
+            }
+            _ => false,
+        }
+    }
+
     #[allow(dead_code)]
     pub fn is_freeze(&self, ty: &Type) -> bool {
         let mut seen = HashSet::new();
@@ -420,9 +526,12 @@ impl<'a> LayoutEnv<'a> {
             | Type::F64
             | Type::Unit
             | Type::Never
+            | Type::CFn(_, _)
             | Type::Simd(_, _) => true,
             // Raw Ptr can be written through (`ptr-write!`), so it is NOT freeze.
-            Type::Array(e, _) | Type::Slice(e, _) | Type::Box(e) => self.is_freeze_rec(e, seen),
+            Type::Array(e, _) | Type::Slice(e, _) | Type::Box(e) | Type::MaybeUninit(e) => {
+                self.is_freeze_rec(e, seen)
+            }
             Type::Struct(r, targs) => {
                 let key = (r.clone(), targs.clone());
                 if !seen.insert(key.clone()) {
@@ -489,9 +598,12 @@ impl<'a> LayoutEnv<'a> {
             | Type::F64
             | Type::Unit
             | Type::AtomicU64
+            | Type::CFn(_, _)
             | Type::Actor(_) => true,
             Type::Simd(e, _) => **e != Type::Bool,
-            Type::Box(e) | Type::Shared(e) | Type::Array(e, _) => self.is_sendable_rec(e, seen),
+            Type::Box(e) | Type::Shared(e) | Type::Array(e, _) | Type::MaybeUninit(e) => {
+                self.is_sendable_rec(e, seen)
+            }
             Type::AtomicPtr(e) => match e.as_ref() {
                 Type::Shared(inner) => self.is_sendable_rec(inner, seen),
                 _ => false,
@@ -569,7 +681,8 @@ impl<'a> LayoutEnv<'a> {
             | Type::Ptr(e)
             | Type::Box(e)
             | Type::Shared(e)
-            | Type::AtomicPtr(e) => self.type_contains_second_class_rec(e, false, seen),
+            | Type::AtomicPtr(e)
+            | Type::MaybeUninit(e) => self.type_contains_second_class_rec(e, false, seen),
             Type::In(_, e) => {
                 if allow_in_slice {
                     if let Type::Slice(se, _) = e.as_ref() {
@@ -662,7 +775,8 @@ impl<'a> LayoutEnv<'a> {
             | Type::Box(e)
             | Type::Shared(e)
             | Type::In(_, e)
-            | Type::AtomicPtr(e) => self.type_contains_simd_mask_rec(e, seen),
+            | Type::AtomicPtr(e)
+            | Type::MaybeUninit(e) => self.type_contains_simd_mask_rec(e, seen),
             Type::Struct(r, targs) => {
                 if targs
                     .iter()
@@ -739,7 +853,8 @@ impl<'a> LayoutEnv<'a> {
             | Type::Box(e)
             | Type::Shared(e)
             | Type::In(_, e)
-            | Type::AtomicPtr(e) => self.type_contains_simd_rec(e, seen),
+            | Type::AtomicPtr(e)
+            | Type::MaybeUninit(e) => self.type_contains_simd_rec(e, seen),
             Type::Struct(r, targs) => {
                 if targs.iter().any(|a| self.type_contains_simd_rec(a, seen)) {
                     return true;

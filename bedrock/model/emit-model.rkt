@@ -28,7 +28,7 @@
 ;; local-fn-modes  : (hash/c symbol? (listof symbol?))
 ;; local-drop-fns  : (hash/c symbol? (listof symbol?)) ; fn-name -> struct names it drops
 (struct emit-ctx
-  (mod-path ctx-stx local-ids-hash local-effects local-fn-modes local-drop-fns))
+  (mod-path ctx-stx local-ids-hash local-effects local-fn-modes local-drop-fns local-structs))
 
 ;; Lexical environment while emitting an expression:
 ;;   vars     : (hash/c symbol? identifier?)       ; local var -> fresh Racket id
@@ -47,11 +47,11 @@
            (hash-set (lex-env-var-tys lenv) sym ty)
            (lex-env-loops lenv)))
 
-(define (lex-push-loop lenv lbl tok-id)
+(define (lex-push-loop lenv lbl tok-id [bmodes '()])
   (lex-env (lex-env-vars lenv)
            (lex-env-mut-vars lenv)
            (lex-env-var-tys lenv)
-           (cons (cons lbl tok-id) (lex-env-loops lenv))))
+           (cons (list lbl tok-id bmodes) (lex-env-loops lenv))))
 
 (define (lex-clear-loops lenv)
   (lex-env (lex-env-vars lenv)
@@ -59,12 +59,20 @@
            (lex-env-var-tys lenv)
            '()))
 
-(define (lex-find-loop-tok lenv lbl)
+(define (lex-find-loop-entry lenv lbl)
   (define ls (lex-env-loops lenv))
   (cond
     [(null? ls) #f]
-    [lbl (let ([p (assq lbl ls)]) (and p (cdr p)))]
-    [else (cdar ls)]))
+    [lbl (assq lbl ls)]
+    [else (car ls)]))
+
+(define (lex-find-loop-tok lenv lbl)
+  (define e (lex-find-loop-entry lenv lbl))
+  (and e (cadr e)))
+
+(define (lex-find-loop-modes lenv lbl)
+  (define e (lex-find-loop-entry lenv lbl))
+  (if e (caddr e) '()))
 
 (define (top-id ectx sym)
   (define h (emit-ctx-local-ids-hash ectx))
@@ -103,6 +111,8 @@
   (define mod-path (k-module-artifact-mod-path artifact))
   (define effects (k-module-artifact-effects artifact))
   (define consts (k-module-artifact-consts artifact))
+  (define globals (k-module-artifact-globals artifact))
+  (define dispatch-tables (k-module-artifact-dispatch-tables artifact))
   (define structs (k-module-artifact-structs artifact))
   (define unions (k-module-artifact-unions artifact))
   (define imports-c (k-module-artifact-imports-c artifact))
@@ -132,6 +142,15 @@
   (for ([ec (in-list exports-c)])
     (hash-set! local-fn-modes (d-export-c-name ec)
                (map k-param-mode (d-export-c-params ec))))
+  (for ([dt (in-list dispatch-tables)])
+    (define entries (d-dispatch-table-entries dt))
+    (when (pair? entries)
+      (define e0 (car entries))
+      (when (or (not (k-ref-mod-path e0))
+                (equal? (k-ref-mod-path e0) mod-path))
+        (define m0 (hash-ref local-fn-modes (k-ref-name e0) #f))
+        (when m0
+          (hash-set! local-fn-modes (d-dispatch-table-name dt) m0)))))
 
   (define local-drop-fns (make-hasheq))
   (for ([s (in-list structs)])
@@ -142,16 +161,22 @@
       (hash-set! local-drop-fns fn-nm
                  (cons (d-struct-name s) (hash-ref local-drop-fns fn-nm '())))))
 
+  (define local-structs
+    (for/hasheq ([s (in-list structs)])
+      (values (d-struct-name s) s)))
+
   (define ectx
-    (emit-ctx mod-path ctx-stx local-ids-hash local-effects local-fn-modes local-drop-fns))
+    (emit-ctx mod-path ctx-stx local-ids-hash local-effects local-fn-modes local-drop-fns local-structs))
 
   (append
    (map (lambda (eff) (emit-effect-decl eff ectx)) effects)
    (append-map (lambda (s) (emit-struct-decl s ectx)) structs)
    (append-map (lambda (u) (emit-union-decl u ectx)) unions)
    (map (lambda (c) (emit-const-decl c ectx)) consts)
+   (map (lambda (g) (emit-global-decl g ectx)) globals)
    (map (lambda (ic) (emit-import-c-decl ic ectx)) imports-c)
    (map (lambda (f) (emit-fn-decl f ectx)) fns)
+   (map (lambda (dt) (emit-dispatch-table-decl dt ectx)) dispatch-tables)
    (map (lambda (ec) (emit-export-c-decl ec ectx)) exports-c)
    (map (lambda (a) (emit-actor-decl a ectx)) actors)
    (if (null? tests)
@@ -164,8 +189,28 @@
 
 (define (emit-const-decl c ectx)
   (define cid (top-id ectx (d-const-name c)))
-  (define init-stx (emit-expr (d-const-init c) (hasheq) ectx))
+  (define init-stx (emit-expr (d-const-init c) empty-lex-env ectx))
   #`(define #,cid #,init-stx))
+
+(define (emit-global-decl g ectx)
+  (define gid (top-id ectx (d-global-name g)))
+  (define init-stx (emit-expr (d-global-init g) empty-lex-env ectx))
+  (if (eq? (d-global-scope g) 'thread-local)
+      #`(define #,gid (make-thread-cell #,init-stx #f))
+      #`(define #,gid #,init-stx)))
+
+(define (emit-dispatch-table-decl dt ectx)
+  (define dtid (top-id ectx (d-dispatch-table-name dt)))
+  (define entry-stxs
+    (for/list ([eref (in-list (d-dispatch-table-entries dt))])
+      (if (local-ref? eref ectx)
+          (top-id ectx (k-ref-name eref))
+          #`(lambda args
+              (apply br:call-imported
+                     #,(quote-datum (k-ref-mod-path eref))
+                     #,(quote-datum (k-ref-name eref))
+                     args)))))
+  #`(define #,dtid (vector #,@entry-stxs)))
 
 (define (emit-effect-decl eff ectx)
   (define ename (d-effect-name eff))
@@ -179,34 +224,54 @@
 (define (emit-struct-decl s ectx)
   (define sname (d-struct-name s))
   (define sid (top-id ectx sname))
-  (define fnames (map k-field-name (d-struct-fields s)))
-  (define fids (map fresh-id fnames))
-  (define fmap-id (fresh-id (string->symbol (format "~a-fmap" sname))))
-  (define fmap-pairs
-    (append-map (lambda (fn i) (list (quote-datum fn) (quote-datum i)))
-                fnames
-                (range (length fnames))))
-  (define drop-ref (d-struct-drop-fn s))
-  (define drop-stx
-    (cond
-      [(not drop-ref) #'#f]
-      [(local-ref? drop-ref ectx)
-       (define v-id (fresh-id 'drop-val))
-       #`(lambda (#,v-id) (#,(top-id ectx (k-ref-name drop-ref)) #,v-id))]
-      [else
-       (define v-id (fresh-id 'drop-val))
-       #`(lambda (#,v-id)
-           (br:call-imported #,(quote-datum (k-ref-mod-path drop-ref))
-                             #,(quote-datum (k-ref-name drop-ref))
-                             #,v-id))]))
-  (list
-   #`(define #,fmap-id (hasheq #,@fmap-pairs))
-   #`(define (#,sid #,@fids)
-       (br:make-struct #,(quote-datum sname)
-                       #,(quote-datum fnames)
-                       (vector #,@fids)
-                       #,drop-stx
-                       #,fmap-id))))
+  (cond
+    [(eq? (d-struct-layout s) 'union)
+     (define fspecs
+       (for/list ([f (in-list (d-struct-fields s))])
+         (list (k-field-name f) (type->cunion-spec (k-field-type f)))))
+     (define fspec-id (fresh-id (string->symbol (format "~a-uspec" sname))))
+     (define f-id (fresh-id 'ufield))
+     (define v-id (fresh-id 'uval))
+     (list
+      #`(define #,fspec-id (make-immutable-hasheq '#,(datum->syntax #f fspecs)))
+      #`(define (#,sid #,f-id #,v-id)
+          (br:make-cunion #,(quote-datum sname) #,fspec-id #,f-id #,v-id)))]
+    [else
+     (define fnames (map k-field-name (d-struct-fields s)))
+     (define fids (map fresh-id fnames))
+     (define fmap-id (fresh-id (string->symbol (format "~a-fmap" sname))))
+     (define fmap-pairs
+       (append-map (lambda (fn i) (list (quote-datum fn) (quote-datum i)))
+                   fnames
+                   (range (length fnames))))
+     (define drop-ref (d-struct-drop-fn s))
+     (define drop-stx
+       (cond
+         [(not drop-ref) #'#f]
+         [(local-ref? drop-ref ectx)
+          (define v-id (fresh-id 'drop-val))
+          #`(lambda (#,v-id) (#,(top-id ectx (k-ref-name drop-ref)) #,v-id))]
+         [else
+          (define v-id (fresh-id 'drop-val))
+          #`(lambda (#,v-id)
+              (br:call-imported #,(quote-datum (k-ref-mod-path drop-ref))
+                                #,(quote-datum (k-ref-name drop-ref))
+                                #,v-id))]))
+     (list
+      #`(define #,fmap-id (hasheq #,@fmap-pairs))
+      #`(define (#,sid #,@fids)
+          (br:make-struct #,(quote-datum sname)
+                          #,(quote-datum fnames)
+                          (vector #,@fids)
+                          #,drop-stx
+                          #,fmap-id)))]))
+
+(define (type->cunion-spec ty)
+  (match ty
+    [(t-int w s?) (list 'int w s?)]
+    [(t-f64) '(f64)]
+    [(t-array elem len) (list 'array (type->cunion-spec elem) len)]
+    [_ '(int 64 #f)]))
 
 (define (emit-union-decl u ectx)
   (define uname (d-union-name u))
@@ -265,11 +330,15 @@
       [(e-if c t f _ _) (walk f (walk t (walk c h)))]
       [(e-begin es _ _) (for/fold ([m h]) ([ex (in-list es)]) (walk ex m))]
       [(e-call _ _ _ args _ _) (for/fold ([m h]) ([a (in-list args)]) (walk a m))]
+      [(e-dispatch _ idx args _ _ _)
+       (for/fold ([m (walk idx h)]) ([a (in-list args)]) (walk a m))]
       [(e-prim _ _ args _ _) (for/fold ([m h]) ([a (in-list args)]) (walk a m))]
       [(e-lambda _ body _ _ _) (walk body h)]
       [(e-struct-make _ _ fs _ _) (for/fold ([m h]) ([f (in-list fs)]) (walk f m))]
+      [(e-cunion-make _ _ _ v _ _) (walk v h)]
       [(e-field t _ _ _) (walk t h)]
       [(e-set-field t _ v _ _ _) (walk v (walk t h))]
+      [(e-tls-set _ v _ _) (walk v h)]
       [(e-array-make es _ _) (for/fold ([m h]) ([ex (in-list es)]) (walk ex m))]
       [(e-array-repeat v _ _ _) (walk v h)]
       [(e-array-ref t i _ _) (walk i (walk t h))]
@@ -281,6 +350,12 @@
        (define h1 (walk target h))
        (for/fold ([m h1]) ([arm (in-list arms)])
          (walk (k-match-arm-body arm) (add-drops (k-match-arm-drops arm) m)))]
+      [(e-switch target arms default _ _)
+       (define h1 (walk target h))
+       (define h2
+         (for/fold ([m h1]) ([arm (in-list arms)])
+           (walk (k-switch-arm-body arm) m)))
+       (walk default h2)]
       [(e-let-view _ _ view body _ _)
        (define h1 (walk-view view h))
        (walk body h1)]
@@ -316,6 +391,7 @@
       [(v-box-deref t) (walk t h)]
       [(v-shared-deref t) (walk t h)]
       [(v-in-deref t) (walk t h)]
+      [(v-maybe-uninit-deref t) (walk t h)]
       [_ h]))
   (walk e acc))
 
@@ -342,11 +418,14 @@
            [else (or (walk (car xs) #f) (loop (cdr xs)))]))]
       [(e-call _ _ _ args _ _)
        (for/or ([a (in-list args)]) (walk a #t))]
+      [(e-dispatch _ idx args _ _ _)
+       (or (walk idx #f)
+           (for/or ([a (in-list args)]) (walk a #t)))]
       [(e-prim op _ args _ _)
        (cond
-         [(memq op '(box-new box-unbox share epoch-retire arena-alloc mut-set! ptr-write! atomic-ptr-new))
+         [(memq op '(box-new box-unbox share epoch-retire arena-alloc mut-set! ptr-write! atomic-ptr-new maybe-uninit-new))
           (for/or ([a (in-list args)]) (walk a #t))]
-         [(memq op '(atomic-ptr-store! atomic-ptr-swap! atomic-shared-swap! atomic-ptr-cas!))
+         [(memq op '(atomic-ptr-store! atomic-ptr-swap! atomic-shared-swap! atomic-ptr-cas! maybe-uninit-write!))
           (for/or ([a (in-list args)] [i (in-naturals)]) (walk a (> i 0)))]
          [else
           (for/or ([a (in-list args)]) (walk a #f))])]
@@ -354,8 +433,10 @@
        (and (not (member sym (map k-param-name params)))
             (walk body #t))]
       [(e-struct-make _ _ fs _ _) (for/or ([f (in-list fs)]) (walk f #t))]
+      [(e-cunion-make _ _ _ v _ _) (walk v #t)]
       [(e-field t _ _ _) (walk t #f)]
       [(e-set-field t _ v _ _ _) (or (walk t #f) (walk v #t))]
+      [(e-tls-set _ v _ _) (walk v #t)]
       [(e-array-make es _ _) (for/or ([ex (in-list es)]) (walk ex #t))]
       [(e-array-repeat v _ _ _) (walk v #t)]
       [(e-array-ref t i _ _) (or (walk t #f) (walk i #f))]
@@ -368,6 +449,11 @@
            (for/or ([arm (in-list arms)])
              (and (not (member sym (k-match-arm-vars arm)))
                   (walk (k-match-arm-body arm) in-consume?))))]
+      [(e-switch target arms default _ _)
+       (or (walk target #f)
+           (for/or ([arm (in-list arms)])
+             (walk (k-switch-arm-body arm) in-consume?))
+           (walk default in-consume?))]
       [(e-let-view _ names view body _ _)
        (and (not (member sym names))
             (walk body in-consume?))]
@@ -685,6 +771,37 @@
     [(e-unit _ _)
      #'(void)]
 
+    [(e-static-ref gref _ _)
+     (if (local-ref? gref ectx)
+         (top-id ectx (k-ref-name gref))
+         #`(br:get-imported #,(quote-datum (k-ref-mod-path gref))
+                            #,(quote-datum (k-ref-name gref))))]
+
+    [(e-tls-get gref _ _)
+     (define cell-stx
+       (if (local-ref? gref ectx)
+           (top-id ectx (k-ref-name gref))
+           #`(br:get-imported #,(quote-datum (k-ref-mod-path gref))
+                              #,(quote-datum (k-ref-name gref)))))
+     #`(br:copy-if-plain (thread-cell-ref #,cell-stx))]
+
+    [(e-tls-set gref val _ _)
+     (define cell-stx
+       (if (local-ref? gref ectx)
+           (top-id ectx (k-ref-name gref))
+           #`(br:get-imported #,(quote-datum (k-ref-mod-path gref))
+                              #,(quote-datum (k-ref-name gref)))))
+     #`(thread-cell-set! #,cell-stx (br:copy-if-plain (br:read-val #,(emit-expr val lenv ectx))))]
+
+    [(e-cfn-ref cref _ _)
+     (if (local-ref? cref ectx)
+         (top-id ectx (k-ref-name cref))
+         #`(lambda args
+             (apply br:call-imported
+                    #,(quote-datum (k-ref-mod-path cref))
+                    #,(quote-datum (k-ref-name cref))
+                    args)))]
+
     ;; A typed literal table with one read cannot escape or be mutated.
     ;; As in Core IR, share its storage across calls. Keep the normal model
     ;; bounds check, including when the index comes from a mutable variable.
@@ -718,6 +835,26 @@
     [(e-call callee _ _ args _ _)
      (emit-call callee args lenv ectx)]
 
+    [(e-dispatch tref idx args _ _ _)
+     (define idx-stx (emit-expr idx lenv ectx))
+     (define modes
+       (if (local-ref? tref ectx)
+           (or (hash-ref (emit-ctx-local-fn-modes ectx) (k-ref-name tref) #f)
+               (make-list (length args) 'unknown))
+           (make-list (length args) 'unknown)))
+     (define arg-stxs
+       (for/list ([a (in-list args)]
+                  [m (in-list modes)])
+         (emit-arg a m lenv ectx)))
+     (define tbl-stx
+       (if (local-ref? tref ectx)
+           (top-id ectx (k-ref-name tref))
+           #`(br:get-imported #,(quote-datum (k-ref-mod-path tref))
+                              #,(quote-datum (k-ref-name tref)))))
+     (define idx-id (fresh-id 'didx))
+     #`(let ([#,idx-id #,idx-stx])
+         ((vector-ref #,tbl-stx #,idx-id) #,@arg-stxs))]
+
     [(e-prim op type-arg args ty _)
      (emit-prim op type-arg args ty lenv ectx)]
 
@@ -731,6 +868,15 @@
          #`(br:call-imported #,(quote-datum (k-ref-mod-path sref))
                              #,(quote-datum (k-ref-name sref))
                              #,@arg-stxs))]
+
+    [(e-cunion-make sref _ fname val-expr _ _)
+     (define v-stx (emit-arg val-expr 'owned lenv ectx))
+     (if (local-ref? sref ectx)
+         #`(#,(top-id ectx (k-ref-name sref)) #,(quote-datum fname) #,v-stx)
+         #`(br:call-imported #,(quote-datum (k-ref-mod-path sref))
+                             #,(quote-datum (k-ref-name sref))
+                             #,(quote-datum fname)
+                             #,v-stx))]
 
     [(e-field target field-name _ _)
      #`(br:field-ref #,(emit-expr target lenv ectx) #,(quote-datum field-name))]
@@ -778,6 +924,9 @@
     [(e-match target target-mode arms _ _)
      (emit-match target target-mode arms lenv ectx)]
 
+    [(e-switch target arms default _ _)
+     (emit-switch target arms default lenv ectx)]
+
     [(e-let-view mut? names view body _ _)
      (emit-let-view mut? names view body lenv ectx)]
 
@@ -808,18 +957,25 @@
 
     [(e-loop label bindings _ body _ _)
      (define tok-id (fresh-id (or label 'loop-tok)))
-     (define-values (init-clauses loop-params inner-env)
-       (for/fold ([iclauses '()] [lparams '()] [env lenv])
+     (define-values (init-clauses loop-params loop-modes inner-env)
+       (for/fold ([iclauses '()] [lparams '()] [lmodes '()] [env lenv])
                  ([b (in-list bindings)])
          (define bname (car b))
          (define bty (or (cadr b) (expr-ty (caddr b))))
          (define init-e (caddr b))
+         (define bmode (if (= (length b) 4) (cadddr b) 'owned))
          (define tmp-id (fresh-id (string->symbol (format "~a-init" bname))))
          (define lid (fresh-id bname))
-         (values (cons #`[#,tmp-id (br:copy-if-plain (br:read-val #,(emit-expr init-e env ectx)))] iclauses)
+         (define init-stx
+           (case bmode
+             [(ref) (emit-arg init-e 'ref lenv ectx)]
+             [(mut) (emit-arg init-e 'mut lenv ectx)]
+             [else  #`(br:copy-if-plain (br:read-val #,(emit-expr init-e lenv ectx)))]))
+         (values (cons #`[#,tmp-id #,init-stx] iclauses)
                  (cons lid lparams)
-                 (lex-bind env bname lid #:mut? #f #:ty bty))))
-     (define body-env (lex-push-loop inner-env label tok-id))
+                 (cons bmode lmodes)
+                 (lex-bind env bname lid #:mut? (eq? bmode 'mut) #:ty bty))))
+     (define body-env (lex-push-loop inner-env label tok-id (reverse loop-modes)))
      (define init-ids (map (lambda (c) (car (syntax->list c))) (reverse init-clauses)))
      #`(let* (#,@(reverse init-clauses))
          (br:run-loop (list #,@init-ids)
@@ -830,7 +986,15 @@
      (define tok-id (lex-find-loop-tok lenv label))
      (unless tok-id
        (error 'emit-model "recur/continue outside of loop (label: ~v)" label))
-     (define arg-stxs (map (lambda (a) (emit-expr a lenv ectx)) args))
+     (define bmodes (lex-find-loop-modes lenv label))
+     (define arg-stxs
+       (for/list ([a (in-list args)]
+                  [idx (in-naturals)])
+         (define m (if (< idx (length bmodes)) (list-ref bmodes idx) 'owned))
+         (case m
+           [(ref) (emit-arg a 'ref lenv ectx)]
+           [(mut) (emit-arg a 'mut lenv ectx)]
+           [else  (emit-expr a lenv ectx)])))
      #`(br:do-continue #,tok-id (list #,@arg-stxs))]
 
     [(e-perform eff-ref args ty _)
@@ -1358,9 +1522,15 @@
      #`(br:swap! #,(emit-arg (list-ref args 0) 'mut lenv ectx)
                  #,(emit-arg (list-ref args 1) 'mut lenv ectx))]
 
-    ;; --- Unsafe Pointers ---
+    ;; --- Unsafe Pointers & C Function Pointers ---
     [(null-ptr) #'(br:null-ptr)]
     [(ptr-null?) #`(br:ptr-null? #,(ea 0))]
+    [(cfn-null) #'#f]
+    [(cfn-null?) #`(br:cfn-null? #,(ea 0))]
+    [(cfn-call)
+     #`(br:cfn-call #,(ea 0)
+                    #,@(for/list ([a (in-list (cdr args))])
+                         #`(br:read-val #,(emit-expr a lenv ectx))))]
     [(ptr-add) #`(br:ptr-add #,(ea 0) #,(ea 1))]
     [(ptr-read ptr-atomic-load) #`(br:ptr-read #,(ea 0))]
     [(ptr-write!) #`(br:ptr-write! #,(ea 0) #,(ea 1))]
@@ -1380,7 +1550,26 @@
      (if (eq? op 'ptr-try-alloc)
          #`(br:ptr-try-alloc #,(ea 0) #,(ptr-stride ty) #,zval)
          #`(br:ptr-alloc #,(ea 0) #,zval))]
-    [(ptr-alloc-uninit) #`(br:ptr-alloc-uninit #,(ea 0))]
+    [(ptr-alloc-uninit)
+     (define ety (match ty [(t-ptr e) e] [_ type-arg]))
+     (define (uninit-elem-stx t)
+       (match t
+         [(t-maybe-uninit _) #'(br:maybe-uninit-uninit)]
+         [(t-struct sref _)
+          (define sd (and (local-ref? sref ectx)
+                          (hash-ref (emit-ctx-local-structs ectx) (k-ref-name sref) #f)))
+          (if (and sd (not (memq (d-struct-layout sd) '(union opaque))))
+              (let ([fvals (map (lambda (f) (uninit-elem-stx (k-field-type f)))
+                                (d-struct-fields sd))])
+                #`(#,(top-id ectx (k-ref-name sref)) #,@fvals))
+              #'#f)]
+         [(t-array elem len)
+          #`(br:make-array #,(quote-datum len) (lambda () #,(uninit-elem-stx elem)))]
+         [_ #'#f]))
+     (define init-stx (uninit-elem-stx ety))
+     (if (equal? (syntax->datum init-stx) #f)
+         #`(br:ptr-alloc-uninit #,(ea 0))
+         #`(br:ptr-alloc-uninit #,(ea 0) (lambda () #,init-stx)))]
     [(ptr-copy!) #`(br:ptr-copy! #,(ea 0) #,(ea 1) #,(ea 2))]
     [(ptr-realloc!) #`(br:ptr-realloc! #,(ea 0) #,(ea 1) #,(ea 2))]
     [(ptr-free!) #`(br:ptr-free! #,(ea 0))]
@@ -1394,6 +1583,16 @@
     ;; --- Heap Box ---
     [(box-new) #`(br:box-new #,(ea 0))]
     [(box-unbox) #`(br:box-unbox #,(ea 0))]
+
+    ;; --- MaybeUninit ---
+    [(maybe-uninit-uninit) #'(br:maybe-uninit-uninit)]
+    [(maybe-uninit-new) #`(br:maybe-uninit-new #,(ea 0))]
+    [(maybe-uninit-write!)
+     #`(br:maybe-uninit-write! #,(emit-arg (list-ref args 0) 'mut lenv ectx) #,(ea 1))]
+    [(maybe-uninit-take!)
+     #`(br:maybe-uninit-take! #,(emit-arg (list-ref args 0) 'mut lenv ectx))]
+    [(maybe-uninit-drop-in-place!)
+     #`(br:maybe-uninit-drop-in-place! #,(emit-arg (list-ref args 0) 'mut lenv ectx))]
 
     ;; --- Shared + Epochs ---
     [(share) #`(br:share #,(ea 0))]
@@ -1424,7 +1623,24 @@
     [(atomic-ptr-swap! atomic-shared-swap!) #`(br:atomic-ptr-swap! #,(ea 0) #,(ea 1))]
 
     [else
-     (error 'emit-model "unsupported primitive op: ~a" op)]))
+     (define (model-sizeof-64 t)
+       (match t
+         [(t-int w _) (quotient w 8)]
+         [(t-bool) 1]
+         [(t-f64) 8]
+         [(t-unit) 0]
+         [(t-never) 0]
+         [(or (t-ptr _) (t-cfn _ _) (t-box _) (t-shared _) (t-arena _) (t-in _ _)
+              (t-atomic-u64) (t-atomic-ptr _) (t-actor _) (t-slice _ _)) 8]
+         [(t-maybe-uninit e) (model-sizeof-64 e)]
+         [(t-array e n) (* n (model-sizeof-64 e))]
+         [(t-simd e l) (* l (model-sizeof-64 e))]
+         [_ 8]))
+     (if (and (prefab-struct-key op)
+              (eq? (vector-ref (struct->vector op) 0) 'struct:abi-op)
+              (eq? (vector-ref (struct->vector op) 1) 'sizeof))
+         (quote-datum (model-sizeof-64 (vector-ref (struct->vector op) 2)))
+         (error 'emit-model "unsupported primitive op: ~a" op))]))
 
 ;; ============================================================================
 ;; Pattern Matching on Tagged Unions
@@ -1504,6 +1720,19 @@
            [#,vals-id (br:union-values #,u-id)])
       (cond #,@all-clauses)))
 
+(define (emit-switch target arms default lenv ectx)
+  (define v-id (fresh-id 'sw-val))
+  (define clauses
+    (for/list ([arm (in-list arms)])
+      (define ks (k-switch-arm-keys arm))
+      (define body-stx (emit-expr (k-switch-arm-body arm) lenv ectx))
+      #`[#,(datum->syntax #f ks) #,body-stx]))
+  (define def-stx (emit-expr default lenv ectx))
+  #`(let ([#,v-id (br:read-val #,(emit-expr target lenv ectx))])
+      (case #,v-id
+        #,@clauses
+        [else #,def-stx])))
+
 ;; ============================================================================
 ;; Scoped Views (let-view / let-view #:mut)
 ;; ============================================================================
@@ -1560,6 +1789,16 @@
          [(v-in-deref target)
           (values #`(br:in-deref #,(emit-expr target lenv ectx) #,(quote-datum mut?))
                   mut?)]
+         [(v-maybe-uninit-deref target)
+          (values #`(br:maybe-uninit-deref #,(emit-arg target (if mut? 'mut 'ref) lenv ectx)
+                                           #,(quote-datum mut?))
+                  mut?)]
+         [(v-static-ref gref)
+          (values (if (local-ref? gref ectx)
+                      (top-id ectx (k-ref-name gref))
+                      #`(br:get-imported #,(quote-datum (k-ref-mod-path gref))
+                                         #,(quote-datum (k-ref-name gref))))
+                  #f)]
          [_ (error 'emit-model "unsupported view form: ~v" view)]))
      (define body-env (lex-bind lenv vname vid #:mut? is-mut-cell?))
      #`(let ([#,vid #,view-stx])

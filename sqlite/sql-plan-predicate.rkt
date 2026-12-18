@@ -12,7 +12,7 @@
          (only-in "sql-plan-source.rkt" SqlOperand SourceOuterType)
          (only-in "sql-parser-ddl.rkt" compute-affinity-span)
          (only-in "sql-lexer-safe.rkt" TOK_MINUS)
-         (only-in "volcano-expr.rkt" BvCell bv-apply-numeric bv-tag-needs-conv?
+         (only-in "volcano-expr.rkt" BvCell BvNum bv-apply-numeric bv-tag-needs-conv?
                   bv-cell-text bv-aff-is-num?))
 
 (provide SqlPredicates PredicateId PrimaryInteger BoundValue SqlBoundColumn
@@ -212,10 +212,10 @@
         (mut-set! out
           (cond
             [(not (bv-tag-needs-conv? tag aff))
-             (let ([c (sql-copy-cell! slab tag i f s n)])
-               (BvCell (field c tag) (field c slab-id) sub 0
-                       (if (and (= tag SQLITE_TEXT) (= sub 69)) i (field c ival))
-                       (field c fval) (field c off) (field c len)))]
+              (let ([c (sql-copy-cell! slab tag i f s n)])
+                (BvCell (field c tag) (field c slab-id) sub 0
+                        (if (and (= tag SQLITE_TEXT) (= sub 69)) (BvNum #:ival i) (field c num))
+                        (field c off) (field c len)))]
             [(= aff AFF_TEXT)
              (let* ([off (bytes-len slab)] [len (if (= tag SQLITE_INTEGER)
                                                     (bytes-append-i64-text-nul! slab i)

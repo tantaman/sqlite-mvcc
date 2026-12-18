@@ -26,18 +26,27 @@
 (define-fn (sql-substr-span! [s : (Ref (Slice u8 n))] [n : u64] [text : bool]
                              [start : i64] [len : i64] [has-len : bool]
                              [out-len : (Mut u64)]) -> u64
+  #:inline always
   #:ensures (<= result n)
   (let* ([units (if (and text (< start 0)) (slice-utf8-count s n 0 n) n)]
          [first (zext u64 (sqlite-substr-first (sext i64 units) start len has-len))]
          [count (zext u64 (sqlite-substr-count (sext i64 units) start len has-len))]
          [off (if text (slice-utf8-skip s n 0 n first) (min first n))]
-         [size (if text (- (slice-utf8-skip s n off n count) off) (min count (- n off)))])
+         [size (if text
+                   (if (and (= count 1) (< off n))
+                       (let ([b (slice-ref s off)])
+                         (if (= b 0)
+                             0
+                             (if (< b 128) 1 (- (slice-utf8-skip s n off n 1) off))))
+                       (- (slice-utf8-skip s n off n count) off))
+                   (min count (- n off)))])
     (mut-set! out-len size)
     off))
 
 ;; Used by the bound-expression fast paths for SELECT and UPDATE.
 ;; On overflow or a zero divisor the general evaluator decides REAL vs NULL.
 (define-fn (sql-integer-op! [op : i32] [a : i64] [b : i64] [out : (Mut i64)]) -> bool
+  #:inline always
   (cond
     [(= op TOK_PLUS)
      (let ([r (+ a b)])

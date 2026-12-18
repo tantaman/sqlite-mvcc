@@ -3,10 +3,8 @@
 (define-const SQLITE_OK 0)
 (define-const SQLITE_ERROR 1)
 (define-const SQLITE_INTERNAL 2)
-(define-const SQLITE_PERM 3)
 (define-const SQLITE_ABORT 4)
 (define-const SQLITE_BUSY 5)
-(define-const SQLITE_LOCKED 6)
 (define-const SQLITE_NOMEM 7)
 (define-const SQLITE_READONLY 8)
 (define-const SQLITE_INTERRUPT 9)
@@ -15,39 +13,18 @@
 (define-const SQLITE_NOTFOUND 12)
 (define-const SQLITE_FULL 13)
 (define-const SQLITE_CANTOPEN 14)
-(define-const SQLITE_PROTOCOL 15)
-(define-const SQLITE_EMPTY 16)
-(define-const SQLITE_SCHEMA 17)
 (define-const SQLITE_TOOBIG 18)
 (define-const SQLITE_CONSTRAINT 19)
-(define-const SQLITE_MISMATCH 20)
 (define-const SQLITE_MISUSE 21)
-(define-const SQLITE_NOLFS 22)
 (define-const SQLITE_AUTH 23)
-(define-const SQLITE_FORMAT 24)
 (define-const SQLITE_RANGE 25)
 (define-const SQLITE_NOTADB 26)
-(define-const SQLITE_NOTICE 27)
-(define-const SQLITE_WARNING 28)
 (define-const SQLITE_ROW 100)
 (define-const SQLITE_DONE 101)
 (define-const SQLITE_IOERR_READ (bitor SQLITE_IOERR (shl 1 8)))
-(define-const SQLITE_IOERR_SHORT_READ (bitor SQLITE_IOERR (shl 2 8)))
 (define-const SQLITE_IOERR_WRITE (bitor SQLITE_IOERR (shl 3 8)))
-(define-const SQLITE_IOERR_FSYNC (bitor SQLITE_IOERR (shl 4 8)))
-(define-const SQLITE_BUSY_RECOVERY (bitor SQLITE_BUSY (shl 1 8)))
 (define-const SQLITE_BUSY_SNAPSHOT (bitor SQLITE_BUSY (shl 2 8)))
-(define-const SQLITE_READONLY_RECOVERY (bitor SQLITE_READONLY (shl 1 8)))
-(define-const SQLITE_ABORT_ROLLBACK (bitor SQLITE_ABORT (shl 2 8)))
 (define-const SQLITE_CONSTRAINT_CHECK (bitor SQLITE_CONSTRAINT (shl 1 8)))
-(define-const SQLITE_CONSTRAINT_COMMITHOOK (bitor SQLITE_CONSTRAINT (shl 2 8)))
-(define-const SQLITE_CONSTRAINT_FOREIGNKEY (bitor SQLITE_CONSTRAINT (shl 3 8)))
-(define-const SQLITE_CONSTRAINT_NOTNULL (bitor SQLITE_CONSTRAINT (shl 5 8)))
-(define-const SQLITE_CONSTRAINT_PRIMARYKEY (bitor SQLITE_CONSTRAINT (shl 6 8)))
-(define-const SQLITE_CONSTRAINT_TRIGGER (bitor SQLITE_CONSTRAINT (shl 7 8)))
-(define-const SQLITE_CONSTRAINT_UNIQUE (bitor SQLITE_CONSTRAINT (shl 8 8)))
-(define-const SQLITE_CONSTRAINT_ROWID (bitor SQLITE_CONSTRAINT (shl 10 8)))
-(define-const SQLITE_CONSTRAINT_DATATYPE (bitor SQLITE_CONSTRAINT (shl 12 8)))
 (define-const SQLITE_INTEGER 1)
 (define-const SQLITE_FLOAT 2)
 (define-const SQLITE_TEXT 3)
@@ -60,7 +37,6 @@
 (define-const SQLITE_OPEN_MEMORY #x00000080)
 (define-const SQLITE_OPEN_SHAREDCACHE #x00020000)
 (define-const SQLITE_OPEN_PRIVATECACHE #x00040000)
-(define-const SQLITE_UTF8 1)
 (define-const SQLITE_CHECKPOINT_PASSIVE 0)
 (define-const SQLITE_STMTSTATUS_FULLSCAN_STEP 1)
 (define-const SQLITE_STMTSTATUS_SORT 2)
@@ -72,63 +48,19 @@
 (define-const SQLITE_STMTSTATUS_STREAM_PEAK 101)
 (define-const SQLITE_STMTSTATUS_ENGINE 102)
 (define-const SQLITE_LIMIT_LENGTH 0)
-(define-const SQLITE_LIMIT_SQL_LENGTH 1)
-(define-const SQLITE_LIMIT_COLUMN 2)
-(define-const SQLITE_LIMIT_EXPR_DEPTH 3)
-(define-const SQLITE_LIMIT_COMPOUND_SELECT 4)
-(define-const SQLITE_LIMIT_VDBE_OP 5)
-(define-const SQLITE_LIMIT_FUNCTION_ARG 6)
-(define-const SQLITE_LIMIT_ATTACHED 7)
-(define-const SQLITE_LIMIT_LIKE_PATTERN_LENGTH 8)
-(define-const SQLITE_LIMIT_VARIABLE_NUMBER 9)
-(define-const SQLITE_LIMIT_TRIGGER_DEPTH 10)
-(define-const SQLITE_LIMIT_WORKER_THREADS 11)
 (define-const SQLITE_DBCONFIG_MAINDBNAME 1000)
 (define-const SQLITE_DBCONFIG_LOOKASIDE 1001)
 (define-const SQLITE_DBCONFIG_ENABLE_FKEY 1002)
 (define-const SQLITE_DBCONFIG_ENABLE_TRIGGER 1003)
-(define-const SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER 1004)
 (define-const IDX_KIND_BTREE 0)
 (define-const IDX_KIND_FTS 1)
 (define-const IDX_KIND_VEC_FLAT 2)
 (define-const IDX_KIND_VEC_IVF 3)
-(define-const FTS_STEM_NONE 0)
-(define-const FTS_STEM_PORTER 1)
-(define-const FTS_STEM_CODE 2)
-(define-const VEC_METRIC_COSINE 0)
-(define-const VEC_METRIC_L2 1)
-(define-const VEC_METRIC_DOT 2)
-(define-const VEC_METRIC_HAMMING 3)
-(define-const VEC_QUANT_F32 0)
-(define-const VEC_QUANT_F16 1)
-(define-const VEC_QUANT_SQ8 2)
-(define-const VEC_QUANT_BIT 3)
-(define-const VEC_PREFILTER_CUTOFF 2048)
-(define-const SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION 1005)
-(define-const SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE 1006)
-(define-const SQLITE_DBCONFIG_ENABLE_QPSG 1007)
-(define-const SQLITE_DBCONFIG_TRIGGER_EQP 1008)
-(define-const SQLITE_DBCONFIG_RESET_DATABASE 1009)
-(define-const SQLITE_DBCONFIG_DEFENSIVE 1010)
-(define-const SQLITE_DBCONFIG_WRITABLE_SCHEMA 1011)
-(define-const SQLITE_DBCONFIG_DQS_DDL 1014)
-(define-const SQLITE_DBCONFIG_DQS_DML 1015)
-(define-const SQLITE_DBCONFIG_TRUSTED_SCHEMA 1017)
 (define-const SQLITE_TXN_NONE 0)
-(define-const SQLITE_TXN_READ 1)
 (define-const SQLITE_TXN_WRITE 2)
 (define-const SQLITE_TRACE_STMT #x01)
 (define-const SQLITE_TRACE_CLOSE #x08)
 (define-const SQLITE_DENY 1)
-(define-const SQLITE_DELETE 9)
-(define-const SQLITE_INSERT 18)
-(define-const SQLITE_UPDATE 23)
-(define-const SQLITE_CONFIG_SINGLETHREAD 1)
-(define-const SQLITE_CONFIG_MULTITHREAD 2)
-(define-const SQLITE_CONFIG_SERIALIZED 3)
-(define-const SQLITE_CONFIG_MEMSTATUS 9)
-(define-const SQLITE_CONFIG_LOG 16)
-(define-const SQLITE_CONFIG_URI 17)
 (define-const SQLITE_FCNTL_LOCKSTATE 1)
 (define-const SQLITE_FCNTL_SIZE_HINT 5)
 (define-const SQLITE_FCNTL_CHUNK_SIZE 6)
@@ -138,19 +70,12 @@
 (define-const SQLITE_TRANSIENT (cast (Ptr u8) -1))
 (define-const DB_OK 0)
 (define-const DB_ERROR 1)
-(define-const DB_ABORT 4)
 (define-const DB_NOMEM 7)
 (define-const DB_READONLY 8)
 (define-const DB_CORRUPT 11)
-(define-const DB_NOTFOUND 12)
-(define-const DB_CANTOPEN 14)
-(define-const DB_CONSTRAINT 19)
 (define-const DB_MISUSE 21)
-(define-const DB_NOTADB 26)
-(define-const DB_ROW 100)
 (define-const DB_YIELD 102)
 (define-const DB_CONFLICT 103)
-(define-const DB_WAIT_IO 104)
 (define-const DB_READ_ONLY 0)
 (define-const DB_READ_WRITE 1)
 (define-const DB_SYNC_STALE_DISABLED (u64 #xffffffff))
@@ -162,36 +87,10 @@
 (define-const AFF_BLOB 0)
 (define-const AFF_TEXT 1)
 (define-const AFF_NUMERIC 2)
-(define-const AFF_INTEGER 3)
 (define-const AFF_REAL 4)
 (define-const AFF_NONE 5)
-(define-const STRICT_NONE 0)
-(define-const STRICT_INT 1)
-(define-const STRICT_INTEGER 2)
-(define-const STRICT_REAL 3)
-(define-const STRICT_TEXT 4)
-(define-const STRICT_BLOB 5)
-(define-const STRICT_ANY 6)
-(define-const STRICT_BOOL 7)
-(define-const STRICT_UUID 8)
-(define-const STRICT_JSON 9)
-(define-const STRICT_JSONB 10)
-(define-const STRICT_ENUM 11)
-(define-const STRICT_ARRAY 12)
-(define-const STRICT_CUSTOM 13)
 (define-const RICH_NONE 0)
-(define-const RICH_BOOL 1)
-(define-const RICH_UUID 2)
-(define-const RICH_JSON 3)
-(define-const RICH_JSONB 4)
-(define-const RICH_ENUM 5)
-(define-const RICH_ARRAY 6)
 (define-const ELEM_ANY 0)
-(define-const ELEM_INT 10)
-(define-const ELEM_REAL 11)
-(define-const ELEM_TEXT 12)
-(define-const ELEM_BLOB 13)
-(define-const ELEM_CUSTOM 14)
 (define-const SUBTYPE_NONE (u8 0))
 (define-const SUBTYPE_BOOL (u8 66))   ;; 'B'
 (define-const SUBTYPE_UUID (u8 85))   ;; 'U'
@@ -199,442 +98,69 @@
 (define-const SUBTYPE_JSONB (u8 98))  ;; 'b'
 (define-const SUBTYPE_ENUM (u8 69))   ;; 'E'
 (define-const SUBTYPE_ARRAY (u8 65))  ;; 'A'
-(define-const GEN_NONE 0)
-(define-const GEN_VIRTUAL 1)
-(define-const GEN_STORED 2)
 (define-const ACTIVE_SNAP_STRIPES 16)
 (define-const MVCC_MAX_CUSTOM_COLLS 64)
-(define-const DBCFG_BIT_DEFENSIVE (shl (u32 1) 0))
-(define-const DBCFG_BIT_WRITABLE_SCHEMA (shl (u32 1) 1))
 (define-const DBCFG_BIT_DQS_DDL (shl (u32 1) 2))
 (define-const DBCFG_BIT_DQS_DML (shl (u32 1) 3))
 (define-const DBCFG_BIT_TRUSTED_SCHEMA (shl (u32 1) 4))
-(define-const DBCFG_BIT_ENABLE_QPSG (shl (u32 1) 5))
-(define-const DBCFG_BIT_NO_CKPT_ON_CLOSE (shl (u32 1) 6))
-(define-const DBCFG_BIT_TRIGGER_EQP (shl (u32 1) 7))
 (define-const DBCFG_BIT_ENABLE_LOAD_EXT (shl (u32 1) 8))
-(define-const DBCFG_BIT_ENABLE_FTS3_TOK (shl (u32 1) 9))
-(define-const DBCFG_BIT_RESET_DATABASE (shl (u32 1) 10))
-(define-const MVCC_MAX_EXPR_DEPTH 1000)
 (define-const MVCC_MAX_VIEW_DEPTH 32)
 (define-const MVCC_RAISE_IGNORE 1001)
-(define-const AGG_ID_COUNT 1)
-(define-const AGG_ID_COUNT_STAR 2)
-(define-const AGG_ID_SUM 3)
-(define-const AGG_ID_TOTAL 4)
-(define-const AGG_ID_AVG 5)
-(define-const AGG_ID_MIN 6)
-(define-const AGG_ID_MAX 7)
-(define-const AGG_ID_GROUP_CONCAT 8)
-(define-const AGG_ID_CUSTOM 9)
-(define-const AGG_ID_ARRAY_AGG 21)
-(define-const MVCC_CTE_MEMORY_LIMIT (shl (cast i64 1) 30))
-(define-const INT32_MAX 2147483647)
-(define-const INT32_MIN -2147483648)
-(define-const INT_MAX 2147483647)
-(define-const INT64_MAX (i64 9223372036854775807))
-(define-const INT64_MIN (i64 -9223372036854775808))
 (define-const UINT64_MAX (u64 #xffffffffffffffff))
-(define-const UINT32_MAX (u32 #xffffffff))
 (define-const SIZE_MAX UINT64_MAX)
 (define-const ENOSPC 28)
 (define-const F_OK 0)
 
-(define-enum FkAction
-  [FK_NO_ACTION 0]
-  FK_RESTRICT
-  FK_CASCADE
-  FK_SET_NULL
-  FK_SET_DEFAULT)
+;; AST / Planner tag constants (must match `sqlite/sql-parser-ast.rkt`, `sql-range.rkt`, `sql-join.rkt`)
+(define-const TOK_EQ 15)
+(define-const TOK_AND 94)
 
-(define-enum TrigTiming
-  [TRIG_BEFORE 0]
-  [TRIG_AFTER 1])
+(define-const EXPR_LIT 0)
+(define-const EXPR_PARAM 1)
+(define-const EXPR_COL 2)
+(define-const EXPR_BIN 4)
+(define-const EXPR_IN_SUBQ 9)
+(define-const EXPR_WINDOW 15)
+(define-const EXPR_EXISTS 17)
+(define-const EXPR_SUBQ 18)
+(define-const EXPR_COLLATE 19)
 
-(define-enum TrigEvent
-  [TRIG_INSERT 0]
-  [TRIG_UPDATE 1]
-  [TRIG_DELETE 2])
-
-(define-enum TokKind
-  [TOK_EOF 0]
-  TOK_ERROR
-  TOK_SEMI
-  TOK_COMMA
-  TOK_DOT
-  TOK_LPAREN
-  TOK_RPAREN
-  TOK_PLUS
-  TOK_MINUS
-  TOK_STAR
-  TOK_SLASH
-  TOK_PERCENT
-  TOK_CONCAT
-  TOK_ARROW
-  TOK_ARROW2
-  TOK_EQ
-  TOK_NE
-  TOK_LT
-  TOK_LE
-  TOK_GT
-  TOK_GE
-  TOK_BITAND
-  TOK_BITOR
-  TOK_BITNOT
-  TOK_LSHIFT
-  TOK_RSHIFT
-  TOK_INT
-  TOK_FLOAT
-  TOK_STRING
-  TOK_BLOB
-  TOK_IDENT
-  TOK_PARAM
-  TOK_SELECT
-  TOK_FROM
-  TOK_WHERE
-  TOK_AS
-  TOK_DISTINCT
-  TOK_ALL
-  TOK_JOIN
-  TOK_INNER
-  TOK_LEFT
-  TOK_OUTER
-  TOK_CROSS
-  TOK_NATURAL
-  TOK_ON
-  TOK_USING
-  TOK_GROUP
-  TOK_BY
-  TOK_HAVING
-  TOK_ORDER
-  TOK_ASC
-  TOK_DESC
-  TOK_NULLS
-  TOK_FIRST
-  TOK_LAST
-  TOK_LIMIT
-  TOK_OFFSET
-  TOK_UNION
-  TOK_INTERSECT
-  TOK_EXCEPT
-  TOK_WITH
-  TOK_RECURSIVE
-  TOK_INSERT
-  TOK_INTO
-  TOK_VALUES
-  TOK_DEFAULT
-  TOK_OR
-  TOK_REPLACE
-  TOK_IGNORE
-  TOK_ABORT
-  TOK_UPDATE
-  TOK_SET
-  TOK_DELETE
-  TOK_CREATE
-  TOK_TABLE
-  TOK_DROP
-  TOK_ALTER
-  TOK_ADD
-  TOK_COLUMN
-  TOK_INDEX
-  TOK_INDEXED
-  TOK_IF
-  TOK_NOT
-  TOK_EXISTS
-  TOK_PRIMARY
-  TOK_KEY
-  TOK_AUTOINCREMENT
-  TOK_UNIQUE
-  TOK_NULL
-  TOK_CHECK
-  TOK_FOREIGN
-  TOK_REFERENCES
-  TOK_CONSTRAINT
-  TOK_COLLATE
-  TOK_AND
-  TOK_IS
-  TOK_ISNULL
-  TOK_NOTNULL
-  TOK_IN
-  TOK_BETWEEN
-  TOK_LIKE
-  TOK_GLOB
-  TOK_ESCAPE
-  TOK_CASE
-  TOK_WHEN
-  TOK_THEN
-  TOK_ELSE
-  TOK_END
-  TOK_CAST
-  TOK_TRUE
-  TOK_FALSE
-  TOK_BEGIN
-  TOK_COMMIT
-  TOK_ROLLBACK
-  TOK_TRANSACTION
-  TOK_DEFERRED
-  TOK_IMMEDIATE
-  TOK_EXCLUSIVE
-  TOK_CONCURRENT
-  TOK_READONLY
-  TOK_SAVEPOINT
-  TOK_RELEASE
-  TOK_TO
-  TOK_EXPLAIN
-  TOK_QUERY
-  TOK_PLAN
-  TOK_PRAGMA
-  TOK_VACUUM
-  TOK_CONFLICT
-  TOK_DO
-  TOK_NOTHING
-  TOK_RETURNING
-  TOK_OVER
-  TOK_PARTITION
-  TOK_ROWS
-  TOK_RANGE
-  TOK_GROUPS
-  TOK_UNBOUNDED
-  TOK_PRECEDING
-  TOK_FOLLOWING
-  TOK_CURRENT
-  TOK_ROW
-  TOK_TRIGGER
-  TOK_BEFORE
-  TOK_AFTER
-  TOK_FOR
-  TOK_EACH
-  TOK_OF
-  TOK_RAISE
-  TOK_FAIL
-  TOK_TEMP
-  TOK_ATTACH
-  TOK_DETACH
-  TOK_DATABASE
-  TOK_RENAME
-  TOK_VIEW
-  TOK_AT_GT
-  TOK_AMP2
-  TOK_ARRAY_BRACKETS
-  TOK_RBRACKET)
-
-(define-enum ExprKind
-  EXPR_LIT
-  EXPR_PARAM
-  EXPR_COL
-  EXPR_UNARY
-  EXPR_BIN
-  EXPR_IS_NULL
-  EXPR_IS
-  EXPR_BETWEEN
-  EXPR_IN_LIST
-  EXPR_IN_SUBQ
-  EXPR_LIKE
-  EXPR_GLOB
-  EXPR_CASE
-  EXPR_CAST
-  EXPR_FUNC
-  EXPR_WINDOW
-  EXPR_RAISE
-  EXPR_EXISTS
-  EXPR_SUBQ
-  EXPR_COLLATE)
-
-(define-enum WinFrameMode
-  [WIN_FRAME_NONE 0]
-  WIN_FRAME_ROWS
-  WIN_FRAME_RANGE
-  WIN_FRAME_GROUPS)
-
-(define-enum WinBoundKind
-  [WIN_BOUND_UNBOUNDED_PRECEDING 0]
-  WIN_BOUND_PRECEDING
-  WIN_BOUND_CURRENT_ROW
-  WIN_BOUND_FOLLOWING
-  WIN_BOUND_UNBOUNDED_FOLLOWING)
-
-(define-enum JoinKind
-  [JOIN_NONE 0]
-  JOIN_INNER
-  JOIN_LEFT
-  JOIN_CROSS)
-
-(define-enum CompoundOp
-  [COMP_NONE 0]
-  COMP_UNION
-  COMP_UNION_ALL
-  COMP_INTERSECT
-  COMP_EXCEPT)
-
-(define-enum ConflictMode
-  [CONFLICT_ABORT 0]
-  CONFLICT_IGNORE
-  CONFLICT_REPLACE)
-
-(define-const AS_OF_NONE 0)
-(define-const AS_OF_BRANCH 1)
+(define-const JOIN_LEFT 2)
+(define-const COMP_NONE 0)
+(define-const CONFLICT_ABORT 0)
 (define-const AS_OF_SNAPSHOT 2)
-(define-const MERGE_CONFLICT_ABORT 0)
-(define-const MERGE_CONFLICT_OURS 1)
-(define-const MERGE_CONFLICT_THEIRS 2)
 
-(define-enum StmtKind
-  STMT_SELECT
-  STMT_CREATE_TABLE
-  STMT_DROP_TABLE
-  STMT_CREATE_INDEX
-  STMT_DROP_INDEX
-  STMT_CREATE_TRIGGER
-  STMT_DROP_TRIGGER
-  STMT_CREATE_VIEW
-  STMT_DROP_VIEW
-  STMT_ALTER_ADD_COL
-  STMT_ALTER_RENAME_TABLE
-  STMT_ALTER_RENAME_COL
-  STMT_ATTACH
-  STMT_DETACH
-  STMT_INSERT
-  STMT_UPDATE
-  STMT_DELETE
-  STMT_BEGIN
-  STMT_COMMIT
-  STMT_ROLLBACK
-  STMT_SAVEPOINT
-  STMT_RELEASE
-  STMT_ROLLBACK_TO
-  STMT_PRAGMA
-  STMT_VACUUM
-  STMT_ANALYZE
-  STMT_EXPLAIN
-  STMT_EXPLAIN_QP
-  STMT_CREATE_BRANCH
-  STMT_DROP_BRANCH
-  STMT_USE_BRANCH
-  STMT_RESET_BRANCH
-  STMT_PROMOTE_BRANCH
-  STMT_MERGE_BRANCH
-  STMT_CREATE_SNAPSHOT
-  STMT_DROP_SNAPSHOT
-  STMT_ALTER_DROP_COL
-  STMT_ALTER_COL
-  STMT_ALTER_ADD_CONSTRAINT
-  STMT_ALTER_DROP_CONSTRAINT
-  STMT_ALTER_TABLE_OPT
-  STMT_CREATE_TYPE
-  STMT_DROP_TYPE
-  STMT_ALTER_TYPE)
+(define-const STMT_SELECT 0)
+(define-const STMT_ATTACH 12)
+(define-const STMT_DETACH 13)
+(define-const STMT_INSERT 14)
+(define-const STMT_UPDATE 15)
+(define-const STMT_DELETE 16)
+(define-const STMT_PRAGMA 23)
+(define-const STMT_EXPLAIN 26)
+(define-const STMT_EXPLAIN_QP 27)
+(define-const STMT_CREATE_BRANCH 28)
+(define-const STMT_MERGE_BRANCH 33)
+(define-const STMT_DROP_SNAPSHOT 35)
 
-(define-const ALTER_COL_SET_TYPE 1)
-(define-const ALTER_COL_SET_DEFAULT 2)
-(define-const ALTER_COL_DROP_DEFAULT 3)
-(define-const ALTER_COL_SET_NOT_NULL 4)
-(define-const ALTER_COL_DROP_NOT_NULL 5)
-(define-const ALTER_OPT_SET_STRICT 6)
-(define-const ALTER_OPT_DROP_STRICT 7)
-(define-const ALTER_DROP_PRIMARY_KEY 8)
+(define-const SCAN_MODE_EMPTY 0)
+(define-const SCAN_MODE_SEC_IDX 3)
+(define-const SCAN_MODE_FULL 6)
+(define-const SCAN_MODE_COUNT 7)
 
-(define-const ALTER_TYPE_ADD_VALUE 1)
-(define-const ALTER_TYPE_RENAME_VALUE 2)
+(define-const JM_IDX_INLJ 2)
 
-(define-enum SingleScanMode
-  [SCAN_MODE_EMPTY 0]
-  SCAN_MODE_PK_POINT
-  SCAN_MODE_PK_RANGE
-  SCAN_MODE_SEC_IDX
-  SCAN_MODE_IN_LIST
-  SCAN_MODE_OR_UNION
-  SCAN_MODE_FULL
-  SCAN_MODE_COUNT)
-
-(define-enum enum12607
-  [BV_OP_ADD 20]
-  [BV_OP_SUB 21]
-  [BV_OP_MUL 22]
-  [BV_OP_DIV 23]
-  [BV_OP_REM 24])
-
-(define-enum JoinMethod
-  [JM_SCAN 0]
-  JM_PK_INLJ
-  JM_IDX_INLJ
-  JM_HASH
-  JM_NESTED_LOOP)
-
-(define-enum BvNodeTag
-  [BV_NODE_EMPTY 0]
-  [BV_NODE_PK_POINT 1]
-  [BV_NODE_TABLE_SCAN 2]
-  [BV_NODE_IDX_SCAN 3]
-  [BV_NODE_IN_LIST_SCAN 4]
-  [BV_NODE_OR_UNION 5]
-  [BV_NODE_LOOSE_SKIP 6]
-  [BV_NODE_FILTER 7]
-  [BV_NODE_REMAP_COLS 8]
-  [BV_NODE_OUTPUT 9]
-  [BV_NODE_UNION_ALL 13]
-  [BV_NODE_NLJ 14]
-  [BV_NODE_PK_INLJ 15]
-  [BV_NODE_IDX_INLJ 16]
-  [BV_NODE_HASH_JOIN 17]
-  [BV_NODE_CONST_ROWS 18]
-  [BV_NODE_AGG 19])
-
-(define-enum BvCleanupKind
-  [BV_CLN_IN_LIST 1]
-  [BV_CLN_OR_UNION 2]
-  [BV_CLN_RS 3])
 ;; Logical Replication & CDC Constants (match `sqlite/repl-format.rkt` & `include/mvcc_sqlite.h`)
-(define-const REPL_BATCH_MAGIC #x4C4D5242)
-(define-const REPL_TX_MAGIC #x4C4D5254)
-(define-const REPL_FORMAT_VER 1)
-(define-const REPL_BATCH_HDR_SIZE 44)
-(define-const DB_REPL_BATCH_SNAPSHOT #x0001)
-(define-const DB_REPL_BATCH_SNAPSHOT_DONE #x0002)
-
-(define-const REPL_REC_RELATION 1)
-(define-const REPL_REC_BEGIN 2)
-(define-const REPL_REC_COMMIT 3)
-(define-const REPL_REC_ROW 4)
-(define-const REPL_REC_TRUNCATE 5)
-(define-const REPL_REC_DDL 6)
-
-(define-const DB_REPL_OP_INSERT 1)
-(define-const DB_REPL_OP_UPDATE 2)
-(define-const DB_REPL_OP_DELETE 3)
-
-(define-const REPL_ROW_FLAG_HAS_OLD_PK 1)
-(define-const REPL_ROW_FLAG_HAS_AFTER 2)
 
 (define-const DB_REPL_DDL_CREATE_TABLE 1)
-(define-const DB_REPL_DDL_DROP_TABLE 2)
-(define-const DB_REPL_DDL_ALTER_ADD_COLUMN 3)
-(define-const DB_REPL_DDL_ALTER_RENAME_COLUMN 4)
-(define-const DB_REPL_DDL_ALTER_RENAME_TABLE 5)
 (define-const DB_REPL_DDL_CREATE_INDEX 6)
-(define-const DB_REPL_DDL_DROP_INDEX 7)
 (define-const DB_REPL_DDL_CREATE_VIEW 8)
-(define-const DB_REPL_DDL_DROP_VIEW 9)
 (define-const DB_REPL_DDL_CREATE_TRIGGER 10)
-(define-const DB_REPL_DDL_DROP_TRIGGER 11)
 (define-const DB_REPL_DDL_ALTER_TABLE 12)
 (define-const DB_REPL_DDL_CREATE_TYPE 13)
 (define-const DB_REPL_DDL_DROP_TYPE 14)
 (define-const DB_REPL_DDL_ALTER_TYPE 15)
 
-(define-const REPL_SCHEMA_FLAG_WITHOUT_ROWID 1)
-(define-const REPL_SCHEMA_FLAG_STRICT 2)
-
-(define-const REPL_COL_FLAG_NOT_NULL 1)
-(define-const REPL_COL_FLAG_IS_PK 2)
-(define-const REPL_COL_FLAG_IS_INT_PK 4)
-(define-const REPL_COL_FLAG_AUTOINC 8)
-(define-const REPL_COL_FLAG_UNIQUE 16)
-(define-const REPL_COL_FLAG_HAS_DEFAULT 32)
-(define-const REPL_COL_FLAG_HAS_DEFAULT_VAL 64)
-
-(define-const DB_REPL_SLOT_INCLUDE_INDEXES #x0001)
-(define-const DB_REPL_SLOT_INCLUDE_VIEWS #x0002)
-(define-const DB_REPL_SLOT_INCLUDE_TRIGGERS #x0004)
 (define-const DB_REPL_SLOT_INCLUDE_ALL_DDL #x0007)
 
 (define-const DB_REPL_READ_STRICT_SYNCED #x0001)

@@ -1424,27 +1424,35 @@
 
 (define-fn (bnode-get-loaded [bn : (Ref BNode)] [key : i64]) -> OptBytes
   #:effects (LoadBNode)
-  (match bn
-    [(BLeaf lf)
-     (let* ([n   (clamp64 (field lf count))]
-            [pos (leaf-count-lt lf key)])
-       (if (and (< pos n) (= (leaf-key-at lf pos) key))
-           (SomeBytes (leaf-val-copy lf pos))
-           (NoBytes)))]
-    [(BInternal in)
-     (let ([n (clamp32 (field in count))])
-       (if (= n 0)
-           (NoBytes)
-           (let ([cidx (internal-find-child in key)])
-             (with-view ([slot in -> (field children) array-slice (slice-at cidx)])
-               (match slot
-                 [(BChildNone) (NoBytes)]
-                 [(BChildNode ch) (bnode-get-rec ch key)]
-                 [(BChildDisk pid txid _mv)
-                  (let ([loaded (perform LoadBNode pid txid)])
-                    (with-view ([lbn (shared-deref loaded)])
-                      (bnode-get-loaded lbn key)))])))))]
-    [(BOnDisk _p _t _c _m) (NoBytes)]))
+  (loop ([cur : (Ref BNode) bn])
+    (match cur
+      [(BLeaf lf)
+       (let* ([n   (clamp64 (field lf count))]
+              [pos (leaf-count-lt lf key)])
+         (if (and (< pos n) (= (leaf-key-at lf pos) key))
+             (SomeBytes (leaf-val-copy lf pos))
+             (NoBytes)))]
+      [(BInternal in)
+       (let ([n (clamp32 (field in count))])
+         (if (= n 0)
+             (NoBytes)
+             (let ([cidx (internal-find-child in key)])
+               (with-view ([slot in -> (field children) array-slice (slice-at cidx)])
+                 (match slot
+                   [(BChildNone) (NoBytes)]
+                   [(BChildNode ch)
+                    (with-view ([cbn (shared-deref ch)])
+                      (match cbn
+                        [(BOnDisk pid txid _cnt _mv)
+                         (let ([loaded (perform LoadBNode pid txid)])
+                           (with-view ([lbn (shared-deref loaded)])
+                             (bnode-get-loaded lbn key)))]
+                        [_ (recur cbn)]))]
+                   [(BChildDisk pid txid _mv)
+                    (let ([loaded (perform LoadBNode pid txid)])
+                      (with-view ([lbn (shared-deref loaded)])
+                        (bnode-get-loaded lbn key)))])))))]
+      [(BOnDisk _p _t _c _m) (NoBytes)])))
 
 (define-fn (bnode-get-rec [root : (Ref (Shared BNode))] [key : i64]) -> OptBytes
   #:effects (LoadBNode)
@@ -1458,25 +1466,33 @@
 
 (define-fn (bnode-has-key-loaded? [bn : (Ref BNode)] [key : i64]) -> bool
   #:effects (LoadBNode)
-  (match bn
-    [(BLeaf lf)
-     (let* ([n   (clamp64 (field lf count))]
-            [pos (leaf-count-lt lf key)])
-       (and (< pos n) (= (leaf-key-at lf pos) key)))]
-    [(BInternal in)
-     (let ([n (clamp32 (field in count))])
-       (if (= n 0)
-           #f
-           (let ([cidx (internal-find-child in key)])
-             (with-view ([slot in -> (field children) array-slice (slice-at cidx)])
-               (match slot
-                 [(BChildNone) #f]
-                 [(BChildNode ch) (btree-has-key-paged? ch key)]
-                 [(BChildDisk pid txid _mv)
-                  (let ([loaded (perform LoadBNode pid txid)])
-                    (with-view ([lbn (shared-deref loaded)])
-                      (bnode-has-key-loaded? lbn key)))])))))]
-    [(BOnDisk _p _t _c _m) #f]))
+  (loop ([cur : (Ref BNode) bn])
+    (match cur
+      [(BLeaf lf)
+       (let* ([n   (clamp64 (field lf count))]
+              [pos (leaf-count-lt lf key)])
+         (and (< pos n) (= (leaf-key-at lf pos) key)))]
+      [(BInternal in)
+       (let ([n (clamp32 (field in count))])
+         (if (= n 0)
+             #f
+             (let ([cidx (internal-find-child in key)])
+               (with-view ([slot in -> (field children) array-slice (slice-at cidx)])
+                 (match slot
+                   [(BChildNone) #f]
+                   [(BChildNode ch)
+                    (with-view ([cbn (shared-deref ch)])
+                      (match cbn
+                        [(BOnDisk pid txid _cnt _mv)
+                         (let ([loaded (perform LoadBNode pid txid)])
+                           (with-view ([lbn (shared-deref loaded)])
+                             (bnode-has-key-loaded? lbn key)))]
+                        [_ (recur cbn)]))]
+                   [(BChildDisk pid txid _mv)
+                    (let ([loaded (perform LoadBNode pid txid)])
+                      (with-view ([lbn (shared-deref loaded)])
+                        (bnode-has-key-loaded? lbn key)))])))))]
+      [(BOnDisk _p _t _c _m) #f])))
 
 (define-fn (btree-has-key-paged? [root : (Ref (Shared BNode))] [key : i64]) -> bool
   #:effects (LoadBNode)
@@ -1519,35 +1535,43 @@
 
 (define-fn (bnode-get-span-loaded [bn : (Ref BNode)] [key : i64]) -> bool
   #:effects (EmitValSpan LoadBNode)
-  (match bn
-    [(BLeaf lf)
-     (let* ([n   (clamp64 (field lf count))]
-            [pos (leaf-count-lt lf key)])
-       (if (and (< pos n) (= (leaf-key-at lf pos) key))
-           (let ([off (leaf-get-off lf pos)]
-                 [len (leaf-get-len lf pos)])
-             (with-view ([p (field lf payload)])
-               (let* ([plen     (bytes-len p)]
-                      [safe-off (if (<= off plen) off plen)]
-                      [avail    (- plen safe-off)]
-                      [safe-len (if (<= len avail) len avail)])
-                 (perform EmitValSpan p safe-off safe-len)))
-             #t)
-           #f))]
-    [(BInternal in)
-     (let ([n (clamp32 (field in count))])
-       (if (= n 0)
-           #f
-           (let ([cidx (internal-find-child in key)])
-             (with-view ([slot in -> (field children) array-slice (slice-at cidx)])
-               (match slot
-                 [(BChildNone) #f]
-                 [(BChildNode ch) (bnode-get-span-rec ch key)]
-                 [(BChildDisk pid txid _mv)
-                  (let ([loaded (perform LoadBNode pid txid)])
-                    (with-view ([lbn (shared-deref loaded)])
-                      (bnode-get-span-loaded lbn key)))])))))]
-    [(BOnDisk _p _t _c _m) #f]))
+  (loop ([cur : (Ref BNode) bn])
+    (match cur
+      [(BLeaf lf)
+       (let* ([n   (clamp64 (field lf count))]
+              [pos (leaf-count-lt lf key)])
+         (if (and (< pos n) (= (leaf-key-at lf pos) key))
+             (let ([off (leaf-get-off lf pos)]
+                   [len (leaf-get-len lf pos)])
+               (with-view ([p (field lf payload)])
+                 (let* ([plen     (bytes-len p)]
+                        [safe-off (if (<= off plen) off plen)]
+                        [avail    (- plen safe-off)]
+                        [safe-len (if (<= len avail) len avail)])
+                   (perform EmitValSpan p safe-off safe-len)))
+               #t)
+             #f))]
+      [(BInternal in)
+       (let ([n (clamp32 (field in count))])
+         (if (= n 0)
+             #f
+             (let ([cidx (internal-find-child in key)])
+               (with-view ([slot in -> (field children) array-slice (slice-at cidx)])
+                 (match slot
+                   [(BChildNone) #f]
+                   [(BChildNode ch)
+                    (with-view ([cbn (shared-deref ch)])
+                      (match cbn
+                        [(BOnDisk pid txid _cnt _mv)
+                         (let ([loaded (perform LoadBNode pid txid)])
+                           (with-view ([lbn (shared-deref loaded)])
+                             (bnode-get-span-loaded lbn key)))]
+                        [_ (recur cbn)]))]
+                   [(BChildDisk pid txid _mv)
+                    (let ([loaded (perform LoadBNode pid txid)])
+                      (with-view ([lbn (shared-deref loaded)])
+                        (bnode-get-span-loaded lbn key)))])))))]
+      [(BOnDisk _p _t _c _m) #f])))
 
 ;; Zero-copy span lookup helper: borrows `(lf.payload, off, len)` directly with 0 heap allocations.
 (define-fn (bnode-get-span-rec [root : (Ref (Shared BNode))] [key : i64]) -> bool
@@ -1595,34 +1619,35 @@
 
 (define-fn (bnode-get-span-step [bn : (Ref BNode)] [key : i64]) -> BSpanStep
   #:effects (EmitValSpan LoadBNode)
-  (match bn
-    [(BLeaf lf)
-     (let* ([n   (clamp64 (field lf count))]
-            [pos (leaf-count-lt lf key)])
-       (if (and (< pos n) (= (leaf-key-at lf pos) key))
-           (let ([off (leaf-get-off lf pos)]
-                 [len (leaf-get-len lf pos)])
-             (with-view ([p (field lf payload)])
-               (let* ([plen     (bytes-len p)]
-                      [safe-off (if (<= off plen) off plen)]
-                      [avail    (- plen safe-off)]
-                      [safe-len (if (<= len avail) len avail)])
-                 (perform EmitValSpan p safe-off safe-len)))
-             (BSpanStep 1 0 0))
-           (BSpanStep 0 0 0)))]
-    [(BInternal in)
-     (let ([n (clamp32 (field in count))])
-       (if (= n 0)
-           (BSpanStep 0 0 0)
-           (let ([cidx (internal-find-child in key)])
-             (with-view ([slot in -> (field children) array-slice (slice-at cidx)])
-               (match slot
-                 [(BChildNone) (BSpanStep 0 0 0)]
-                 [(BChildDisk pid txid _mv) (BSpanStep 2 pid txid)]
-                 [(BChildNode ch)
-                  (with-view ([cbn (shared-deref ch)])
-                    (bnode-get-span-step cbn key))])))))]
-    [(BOnDisk pid txid _c _m) (BSpanStep 2 pid txid)]))
+  (loop ([cur : (Ref BNode) bn])
+    (match cur
+      [(BLeaf lf)
+       (let* ([n   (clamp64 (field lf count))]
+              [pos (leaf-count-lt lf key)])
+         (if (and (< pos n) (= (leaf-key-at lf pos) key))
+             (let ([off (leaf-get-off lf pos)]
+                   [len (leaf-get-len lf pos)])
+               (with-view ([p (field lf payload)])
+                 (let* ([plen     (bytes-len p)]
+                        [safe-off (if (<= off plen) off plen)]
+                        [avail    (- plen safe-off)]
+                        [safe-len (if (<= len avail) len avail)])
+                   (perform EmitValSpan p safe-off safe-len)))
+               (BSpanStep 1 0 0))
+             (BSpanStep 0 0 0)))]
+      [(BInternal in)
+       (let ([n (clamp32 (field in count))])
+         (if (= n 0)
+             (BSpanStep 0 0 0)
+             (let ([cidx (internal-find-child in key)])
+               (with-view ([slot in -> (field children) array-slice (slice-at cidx)])
+                 (match slot
+                   [(BChildNone) (BSpanStep 0 0 0)]
+                   [(BChildDisk pid txid _mv) (BSpanStep 2 pid txid)]
+                   [(BChildNode ch)
+                    (with-view ([cbn (shared-deref ch)])
+                      (recur cbn))])))))]
+      [(BOnDisk pid txid _c _m) (BSpanStep 2 pid txid)])))
 
 ;; Zero-refcount, zero-copy iterative EBR point lookup through `NodeCache BNode`.
 ;; Hot path performs ZERO `shared-clone`, ZERO `rc_inc`/`rc_dec`, and ZERO heap allocations!
