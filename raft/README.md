@@ -1,0 +1,54 @@
+# Bedrock-Verified Raft Write-Back Object Tier (`raft/`)
+
+Zero-unsafe, Z3-verified `#lang bedrock` Raft write-back tier sitting underneath `sqlite-mvcc`'s pluggable [`db_object_store_ops`](../include/mvcc_sqlite.h) vtable (`db_engine_open_object_ex`) and above S3/R2-compatible object storage.
+
+## Design Philosophy
+
+Rather than putting Raft *above* SQL (replaying raw SQL text and storing a custom JSON log in S3), this puts Raft **underneath `db_object_store_ops`**:
+
+```text
+Clients (full SQL, concurrent MVCC/SSI, RANDOM(), CURRENT_TIMESTAMP, branches, FTS, vectors)
+   │
+   ▼
+Leader: libsqlite_mvcc  ──(db_object_store_ops)──▶  Bedrock Raft Write-Back Tier (local NVMe quorum)
+                                                        │                │
+                                     (followers apply   │                │ (4-phase cadence flush:
+                                      meta/head + cache │                │  seg/*.cow, meta/snaps/*,
+                                      seg/*.cow locally)▼                ▼  meta/heads/*, meta/head,
+                                                  Hot Followers          │  meta/registry, DELETEs)
+                                                                         ▼
+                                                                S3 / R2 (100% native sqlite-mvcc format)
+                                                                         ▲
+                                                                         │ (direct Range GETs)
+                                                             Unmodified sqlite-mvcc / WASM readers
+```
+
+### Properties
+- **100% native `sqlite-mvcc` format in S3:** Writes immutable `seg/<16-hex>.cow` segments, `meta/head`, `meta/heads/<uid>`, `meta/snaps/<uid>`, and `meta/registry`. Any unmodified external `sqlite-mvcc` process (CLI, `sqlite-mvccd`, or browser WASM) can open `s3://bucket/prefix` directly with zero log replay.
+- **Full `sqlite-mvcc` capabilities preserved:** Concurrent multi-threaded MVCC/SSI writers on the leader, nondeterministic SQL (`RANDOM()`, `CURRENT_TIMESTAMP`), persistent branches, named snapshots, and two-phase GC sweeps (`db_engine_sweep_objects`) all work unmodified.
+- **Local-disk quorum durability + bucket-offline resilience:** Hot commits `fsync` to a Raft voter majority's local disks (`vote.meta` + `raft.wal`) without waiting on S3. Writes continue succeeding during S3 outages and survive leader crashes before the next S3 flush (RPO = 0 as long as a voter quorum survives).
+- **Strict 4-phase S3 flush & HTTP 412 fencing:** Flushes immutable segments/snapshots first (`If-None-Match: *`), then branch heads, then `meta/head` & `meta/registry` (`If-Match: <s3_etag>`), and only then queued `DELETE`s. On `412`, verifies live Raft quorum leadership and inspects `LMCM` `txid` / `LMRG` `gen` so stale partitioned leaders can never roll back S3.
+- **Bounded WAL & zero-replay compaction:** Once S3 acknowledges a flush and `OP_S3_CHECKPOINT` commits, clean immutable segments are evicted from RAM and `raft.wal` is compacted (persisting `vote.meta` first for snapshot-before-purge crash safety). Lagging followers catch up via lightweight `MSG_INSTALL_S3_SNAP` metadata and read older segments directly from S3 on demand.
+- **Zero-unsafe `#lang bedrock` kernel:** All Raft consensus, WAL/vote/RPC binary codecs, CRC32 framing, manifest fencing inspectors, and write-back object tier state machine code have **0 unsafe blocks** under `build/raft_core.audit`.
+
+## Files
+- [`types.rkt`](types.rkt) — Protocol constants, log/action/flush structs, and Z3-verified key classifier (`seg/*.cow`, `meta/head`, `meta/heads/*`, `meta/snaps/*`, `meta/registry`).
+- [`codec.rkt`](codec.rkt) — CRC32-protected binary codecs for `vote.meta` (`LRVT`), `raft.wal` (`LRWL`, crash torn-tail truncation + mid-WAL fail-closed corruption check), peer TCP RPC frames (`LRPC`), incremental `RpcFramer`, and `LMCM`/`LMRG` fencing inspectors.
+- [`consensus.rkt`](consensus.rkt) — Pure, deterministic Raft state machine with randomized elections, leader §5.4.2 no-op, fast log conflict backtracking, quorum commit, S3-snapshot compaction, and an in-module 3-node deterministic simulation test.
+- [`tier.rkt`](tier.rkt) — SwissTable-backed write-back object tier separating cluster `hot_etag` from upstream `s3_etag`, building 4-phase S3 flush plans, and evicting clean immutable segments on `OP_S3_CHECKPOINT`.
+- [`bridge.rkt`](bridge.rkt) — Zero-unsafe C-ABI export bridge compiled via `--external-runtime --whole-program` into `build/raft_core.{o,h,audit}`.
+- [`raft_store.h`](raft_store.h), [`runtime.c`](runtime.c), [`s3_http_client.c`](s3_http_client.c) — Thin C11 POSIX runtime (`flock`, `fsync` + atomic rename, `kqueue`/`epoll` peer TCP transport, async callback dispatcher, follower `db_engine_apply_remote_head` notifier, 4-phase S3 cadence flusher, and HTTP/1.1 AWS SigV4 client reusing `libsqlite_mvcc.a`'s Bedrock S3 crypto/HTTP symbols).
+
+## Build & Verify
+```sh
+# 1. Z3-verify & run pure Bedrock unit/simulation tests
+./compiler/target/release/bedrockc test raft/types.rkt --mode native --checked
+./compiler/target/release/bedrockc test raft/codec.rkt --mode native --checked
+./compiler/target/release/bedrockc test raft/consensus.rkt --mode native --checked
+./compiler/target/release/bedrockc test raft/tier.rkt --mode native --checked
+
+# 2. Build library + end-to-end C test suite (default, ASan, and TSan)
+make test-raft && ./build/test_raft_store
+make test-raft-asan && ./build/test_raft_store_asan
+make test-raft-tsan && ./build/test_raft_store_tsan
+```

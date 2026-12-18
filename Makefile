@@ -81,6 +81,15 @@ DAEMON_CORE_OBJ   := $(BUILD_DIR)/daemon_core.o
 DAEMON_HTTP_OBJ   := $(BUILD_DIR)/daemon_http_server.o
 DAEMON_LIB        := $(BUILD_DIR)/libsqlite_mvccd.a
 
+# Raft Write-Back `db_object_store_ops` Tier (`raft/`)
+RAFT_BEDROCK_SRCS := raft/types.rkt raft/codec.rkt raft/consensus.rkt raft/tier.rkt raft/bridge.rkt
+RAFT_CORE_OBJ     := $(BUILD_DIR)/raft_core.o
+RAFT_CORE_HDR     := $(BUILD_DIR)/raft_core.h
+RAFT_CORE_AUDIT   := $(BUILD_DIR)/raft_core.audit
+RAFT_RUNTIME_OBJ  := $(BUILD_DIR)/raft_runtime.o
+RAFT_S3_HTTP_OBJ  := $(BUILD_DIR)/raft_s3_http.o
+RAFT_LIB          := $(BUILD_DIR)/libmvcc_raft.a
+
 ifeq ($(UNAME_S),Darwin)
   SHARED_LIB     := $(BUILD_DIR)/libsqlite_mvcc.dylib
   SHARED_LDFLAGS := -dynamiclib -install_name @rpath/libsqlite_mvcc.dylib
@@ -426,6 +435,50 @@ daemon: $(DAEMON_BIN)
 
 test-daemon-server: $(DAEMON_LIB) $(STATIC_LIB) tests/test_daemon_server.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) tests/test_daemon_server.c $(DAEMON_LIB) $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_daemon_server
+
+# Bedrock-Verified Raft Write-Back `db_object_store_ops` Tier
+$(RAFT_CORE_OBJ): $(RAFT_BEDROCK_SRCS) sqlite/bytes.rkt sqlite/crc32.rkt | $(BUILD_DIR)
+	./bin/lang-maker build raft/bridge.rkt \
+		-o $@ --external-runtime --whole-program \
+		--emit-h $(RAFT_CORE_HDR) --audit $(RAFT_CORE_AUDIT) \
+		$(BEDROCK_LTO_FLAG) $(BEDROCK_CPU_FLAG) $(BEDROCK_PGO_FLAG) \
+		$(BEDROCK_CORE_FLAGS)
+
+$(RAFT_CORE_HDR) $(RAFT_CORE_AUDIT): $(RAFT_CORE_OBJ)
+	@test -f $@ || rm -f $(RAFT_CORE_OBJ)
+
+$(RAFT_RUNTIME_OBJ): raft/runtime.c raft/raft_store.h daemon/poller.h include/mvcc_sqlite.h $(RAFT_CORE_HDR) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -I$(BUILD_DIR) -c raft/runtime.c -o $@
+
+$(RAFT_S3_HTTP_OBJ): raft/s3_http_client.c raft/raft_store.h include/mvcc_sqlite.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -c raft/s3_http_client.c -o $@
+
+$(RAFT_LIB): $(RAFT_CORE_OBJ) $(RAFT_RUNTIME_OBJ) $(RAFT_S3_HTTP_OBJ)
+	@rm -f $@
+	$(AR) rcs $@ $^
+
+raft: $(RAFT_LIB)
+
+test-raft: $(RAFT_LIB) $(STATIC_LIB) tests/test_raft_store.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_raft_store.c $(RAFT_LIB) $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_raft_store
+
+$(TSAN_DIR)/raft_core.o: $(RAFT_BEDROCK_SRCS) | $(TSAN_DIR)
+	./bin/lang-maker build raft/bridge.rkt \
+		-o $@ --external-runtime --whole-program --sanitize=thread $(BEDROCK_CORE_FLAGS)
+
+$(BUILD_DIR)/test_raft_store_tsan: $(TSAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(TSAN_STATIC_LIB) raft/runtime.c raft/s3_http_client.c raft/raft_store.h tests/test_raft_store.c | $(BUILD_DIR)
+	$(CC) $(TSAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_raft_store.c raft/runtime.c raft/s3_http_client.c $(TSAN_DIR)/raft_core.o $(TSAN_STATIC_LIB) $(LDFLAGS) -o $@
+
+$(ASAN_DIR)/raft_core.o: $(RAFT_BEDROCK_SRCS) | $(ASAN_DIR)
+	./bin/lang-maker build raft/bridge.rkt \
+		-o $@ --external-runtime --whole-program --sanitize=address $(BEDROCK_CORE_FLAGS)
+
+$(BUILD_DIR)/test_raft_store_asan: $(ASAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(ASAN_STATIC_LIB) raft/runtime.c raft/s3_http_client.c raft/raft_store.h tests/test_raft_store.c | $(BUILD_DIR)
+	$(CC) $(ASAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_raft_store.c raft/runtime.c raft/s3_http_client.c $(ASAN_DIR)/raft_core.o $(ASAN_STATIC_LIB) $(LDFLAGS) -o $@
+
+.PHONY: raft test-raft test-raft-asan test-raft-tsan
+test-raft-asan: $(BUILD_DIR)/test_raft_store_asan
+test-raft-tsan: $(BUILD_DIR)/test_raft_store_tsan
 
 # Head-to-head SQLite bake-off & official sqllogictest runners
 # Baseline SQLite for the head-to-head benchmarks. Defaults to the system

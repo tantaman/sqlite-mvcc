@@ -1,0 +1,1121 @@
+#lang bedrock
+
+;; Zero-unsafe, Z3-verified Raft Consensus State Machine (`raft/consensus.rkt`).
+;;
+;; Pure deterministic event-driven kernel:
+;;   - Driven by `raft-tick!`, `raft-step-rpc!`, `raft-propose!`, `raft-compact!`,
+;;     and recovery hooks (`raft-load-vote!`, `raft-replay-wal!`).
+;;   - Emits all side effects (RPC sends, atomic `vote.meta` writes, WAL appends,
+;;     truncations, compactions, commit notifications, S3 snapshot installs) into
+;;     an outbound `actions` queue (`RaftAction`), cleanly decoupled from POSIX I/O.
+;;   - Because S3 holds the native `sqlite-mvcc` CoW database up through `compact-index`,
+;;     `MSG_INSTALL_S3_SNAP` transfers zero database bytes — only the checkpoint
+;;     watermark and mutable meta ETag map.
+
+(require bedrock/std/vec
+         "../sqlite/bytes.rkt"
+         "types.rkt"
+         "codec.rkt")
+
+(provide
+  RaftNode
+  raft-node-new
+  raft-node-role
+  raft-node-term
+  raft-node-voted-for
+  raft-node-leader-id
+  raft-node-self-id
+  raft-node-commit-index
+  raft-node-last-applied
+  raft-node-compact-index
+  raft-node-compact-term
+  raft-node-last-log-index
+  raft-node-last-log-term
+  raft-node-log-len
+  raft-node-set-last-applied!
+  raft-node-set-last-checkpoint!
+  raft-node-load-vote!
+  raft-node-load-checkpoint!
+  raft-node-replay-wal!
+  raft-node-tick!
+  raft-node-propose!
+  raft-node-propose-noop!
+  raft-node-step-rpc!
+  raft-node-compact!
+  raft-node-get-entry-clone
+  raft-node-encode-remaining-wal
+  raft-node-action-count
+  raft-node-drain-actions!)
+
+(define-const MAX_APPEND_ENTRIES_PER_RPC : u64 64)
+(define-const MAX_APPEND_BYTES_PER_RPC   : u64 8388608) ;; 8 MiB per AppendEntries batch
+
+(define-struct RaftNode
+  [self-id              : u64]
+  [peer-ids             : (Vec u64)]
+  [role                 : u8]
+  [current-term         : u64]
+  [voted-for            : u64]
+  [leader-id            : u64]
+  [compact-index        : u64]
+  [compact-term         : u64]
+  [log                  : (Vec RaftLogEntry)]
+  [commit-index         : u64]
+  [last-applied         : u64]
+  [last-checkpoint      : CheckpointPayload]
+  [heartbeat-ms         : u64]
+  [election-min-ms      : u64]
+  [election-max-ms      : u64]
+  [last-contact-ms      : u64]
+  [election-deadline-ms : u64]
+  [last-heartbeat-ms    : u64]
+  [rng-state            : u64]
+  [votes-granted        : (Vec u8)]
+  [next-index           : (Vec u64)]
+  [match-index          : (Vec u64)]
+  [actions              : (Vec RaftAction)])
+
+;; ============================================================================
+;; Deterministic PRNG (SplitMix64) & Peer/Log Helpers
+;; ============================================================================
+
+(define-fn (next-rand-u64! [n : (Mut RaftNode)]) -> u64
+  (let* ([s (+ (field n rng-state) #x9e3779b97f4a7c15)]
+         [z0 (bitxor s (shr s 30))]
+         [z1 (* z0 #xbf58476d1ce4e5b9)]
+         [z2 (bitxor z1 (shr z1 27))]
+         [z3 (* z2 #x94d049bb133111eb)]
+         [out (bitxor z3 (shr z3 31))])
+    (set-field! n rng-state s)
+    out))
+
+(define-fn (reset-election-timer! [n : (Mut RaftNode)] [now-ms : u64]) -> Unit
+  (let* ([lo (field n election-min-ms)]
+         [hi (field n election-max-ms)]
+         [span (if (> hi lo) (- hi lo) 1)]
+         [r (next-rand-u64! n)]
+         [jitter (rem r span)]
+         [timeout (+ lo jitter)])
+    (set-field! n last-contact-ms now-ms)
+    (set-field! n election-deadline-ms (+ now-ms timeout))))
+
+(define-fn (quorum-size [n : (Ref RaftNode)]) -> u64
+  (let ([cnt (let-view ([ps (field n peer-ids)]) (vec-len ps))])
+    (+ (/ cnt 2) 1)))
+
+(define-fn (find-peer-slot [n : (Ref RaftNode)] [peer-id : u64]) -> i64
+  (let-view ([ps (field n peer-ids)])
+    (let-view ([(s len) (vec-slice ps)])
+      (loop ([i : u64 0]) #:invariant (<= i len)
+        (if (< i len)
+            (if (= (slice-ref s i) peer-id)
+                (zext i64 i)
+                (recur (+! i 1)))
+            -1)))))
+
+(define-fn (raft-node-last-log-index [n : (Ref RaftNode)]) -> u64
+  (let ([len (let-view ([lg (field n log)]) (vec-len lg))])
+    (+ (field n compact-index) len)))
+
+(define-fn (raft-node-last-log-term [n : (Ref RaftNode)]) -> u64
+  (let-view ([lg (field n log)])
+    (let-view ([(s len) (vec-slice lg)])
+      (if (= len 0)
+          (field n compact-term)
+          (let-view ([last (slice-at s (- len 1))])
+            (field last term))))))
+
+(define-fn (raft-node-log-len [n : (Ref RaftNode)]) -> u64
+  (let-view ([lg (field n log)])
+    (vec-len lg)))
+
+(define-fn (log-term-at [n : (Ref RaftNode)] [idx : u64]) -> u64
+  (let ([cidx (field n compact-index)])
+    (cond
+      [(= idx 0) 0]
+      [(= idx cidx) (field n compact-term)]
+      [(< idx cidx) 0]
+      [else
+       (let ([off (- idx (+ cidx 1))])
+         (let-view ([lg (field n log)])
+           (let-view ([(s len) (vec-slice lg)])
+             (if (< off len)
+                 (let-view ([e (slice-at s off)])
+                   (field e term))
+                 0))))])))
+
+(define-fn (raft-node-get-entry-clone [n : (Ref RaftNode)] [idx : u64]
+                                      [out-found : (Mut u8)]) -> RaftLogEntry
+  (let ([cidx (field n compact-index)])
+    (if (<= idx cidx)
+        (begin
+          (mut-set! out-found (trunc u8 0))
+          (raft-entry-noop 0 0 0))
+        (let ([off (- idx (+ cidx 1))])
+          (let-view ([lg (field n log)])
+            (let-view ([(s len) (vec-slice lg)])
+              (if (< off len)
+                  (begin
+                    (mut-set! out-found (trunc u8 1))
+                    (let-view ([e (slice-at s off)])
+                      (raft-entry-clone e)))
+                  (begin
+                    (mut-set! out-found (trunc u8 0))
+                    (raft-entry-noop 0 0 0)))))))))
+
+(define-fn (emit-action! [n : (Mut RaftNode)] [act : RaftAction]) -> Unit
+  (let-view #:mut ([acts (field n actions)])
+    (vec-push! acts act)))
+
+(define-fn (emit-persist-vote! [n : (Mut RaftNode)]) -> Unit
+  (let* ([st (VoteDiskState (field n current-term)
+                            (field n voted-for)
+                            (field n compact-index)
+                            (field n compact-term))]
+         [buf (encode-vote-state st)])
+    (emit-action! n (raft-action-persist-vote (field n current-term)
+                                              (field n voted-for)
+                                              buf))))
+
+;; ============================================================================
+;; Construction & Accessors
+;; ============================================================================
+
+(define-fn (raft-node-new [self-id : u64]
+                          [peer-ids-in : (Ref (Slice u64 np))] [np : u64]
+                          [heartbeat-ms : u64]
+                          [election-min-ms : u64]
+                          [election-max-ms : u64]
+                          [seed : u64]
+                          [now-ms : u64]) -> RaftNode
+  (let ([pids  (vec-with-cap #:types (u64) np)]
+        [votes (vec-with-cap #:types (u8) np)]
+        [nexts (vec-with-cap #:types (u64) np)]
+        [matchs (vec-with-cap #:types (u64) np)])
+    (loop ([i : u64 0]) #:invariant (<= i np)
+      (when (< i np)
+        (vec-push! pids (slice-ref peer-ids-in i))
+        (vec-push! votes (trunc u8 0))
+        (vec-push! nexts 1)
+        (vec-push! matchs 0)
+        (recur (+! i 1))))
+    (let* ([hb (if (> heartbeat-ms 0) heartbeat-ms 50)]
+           [emin (if (> election-min-ms hb) election-min-ms (* hb 3))]
+           [emax (if (> election-max-ms emin) election-max-ms (* emin 2))]
+           [mix (bitxor (* self-id #x517cc1b727220a95) seed)])
+      (var [node : RaftNode
+             (RaftNode self-id pids ROLE_FOLLOWER 0 0 0 0 0
+                       (vec-new #:types (RaftLogEntry))
+                       0 0 (checkpoint-payload-new 0 0)
+                       hb emin emax now-ms (+ now-ms emin) now-ms mix
+                       votes nexts matchs
+                       (vec-new #:types (RaftAction)))])
+      (reset-election-timer! node now-ms)
+      node)))
+
+(define-fn (raft-node-role [n : (Ref RaftNode)]) -> u8 (field n role))
+(define-fn (raft-node-term [n : (Ref RaftNode)]) -> u64 (field n current-term))
+(define-fn (raft-node-voted-for [n : (Ref RaftNode)]) -> u64 (field n voted-for))
+(define-fn (raft-node-leader-id [n : (Ref RaftNode)]) -> u64 (field n leader-id))
+(define-fn (raft-node-self-id [n : (Ref RaftNode)]) -> u64 (field n self-id))
+(define-fn (raft-node-commit-index [n : (Ref RaftNode)]) -> u64 (field n commit-index))
+(define-fn (raft-node-last-applied [n : (Ref RaftNode)]) -> u64 (field n last-applied))
+(define-fn (raft-node-compact-index [n : (Ref RaftNode)]) -> u64 (field n compact-index))
+(define-fn (raft-node-compact-term [n : (Ref RaftNode)]) -> u64 (field n compact-term))
+
+(define-fn (raft-node-set-last-applied! [n : (Mut RaftNode)] [idx : u64]) -> Unit
+  (when (> idx (field n last-applied))
+    (set-field! n last-applied idx)))
+
+(define-fn (raft-node-set-last-checkpoint! [n : (Mut RaftNode)]
+                                           [cp : CheckpointPayload]) -> Unit
+  (set-field! n last-checkpoint cp))
+
+(define-fn (raft-node-action-count [n : (Ref RaftNode)]) -> u64
+  (let-view ([acts (field n actions)])
+    (vec-len acts)))
+
+(define-fn (raft-node-drain-actions! [n : (Mut RaftNode)]) -> (Vec RaftAction)
+  (replace-field! n actions (vec-new #:types (RaftAction))))
+
+;; ============================================================================
+;; Recovery from Disk (`vote.meta` + `raft.wal`)
+;; ============================================================================
+
+(define-fn (raft-node-load-vote! [n : (Mut RaftNode)] [st : (Ref VoteDiskState)]) -> Unit
+  (set-field! n current-term (field st current-term))
+  (set-field! n voted-for (field st voted-for))
+  (set-field! n compact-index (field st compact-index))
+  (set-field! n compact-term (field st compact-term))
+  (when (< (field n commit-index) (field st compact-index))
+    (set-field! n commit-index (field st compact-index)))
+  (when (< (field n last-applied) (field st compact-index))
+    (set-field! n last-applied (field st compact-index))))
+
+;; Restore durable `checkpoint.meta` on startup (must be >= vote.meta's compact-index).
+(define-fn (raft-node-load-checkpoint! [n : (Mut RaftNode)] [cp : (Ref CheckpointPayload)]) -> bool
+  (let ([fidx  (field cp flushed-index)]
+        [fterm (field cp flushed-term)]
+        [cidx  (field n compact-index)])
+    (when (< fidx cidx)
+      (return #f))
+    (set-field! n last-checkpoint (checkpoint-payload-clone cp))
+    (when (> fidx cidx)
+      (drop-log-prefix! n fidx fterm)
+      (when (< (field n commit-index) fidx)
+        (set-field! n commit-index fidx))
+      (when (< (field n last-applied) fidx)
+        (set-field! n last-applied fidx)))
+    #t))
+
+;; Drop entries <= new-cidx from in-memory log, preserving suffix > new-cidx.
+(define-fn (drop-log-prefix! [n : (Mut RaftNode)] [new-cidx : u64] [new-cterm : u64]) -> Unit
+  (let ([old-cidx (field n compact-index)])
+    (when (> new-cidx old-cidx)
+      (let ([keep (vec-new #:types (RaftLogEntry))])
+        (let-view ([lg (field n log)])
+          (let-view ([(s len) (vec-slice lg)])
+            (loop ([i : u64 0]) #:invariant (<= i len)
+              (when (< i len)
+                (let-view ([e (slice-at s i)])
+                  (when (> (field e index) new-cidx)
+                    (vec-push! keep (raft-entry-clone e))))
+                (recur (+! i 1))))))
+        (set-field! n log keep)
+        (set-field! n compact-index new-cidx)
+        (set-field! n compact-term new-cterm)))))
+
+;; Replay scanned WAL records into an empty (post-`load-vote!`) RaftNode.
+;; Returns `#t` on valid monotonic log, `#f` if WAL contains an impossible gap.
+(define-fn (raft-node-replay-wal! [n : (Mut RaftNode)] [scan : (Ref WalScanResult)]) -> bool
+  (let-view ([recs (field scan records)])
+    (let-view ([(s cnt) (vec-slice recs)])
+      (loop ([i : u64 0]) #:invariant (<= i cnt)
+        (if (< i cnt)
+            (let ([step-ok
+                    (let-view ([rec (slice-at s i)])
+                      (match rec
+                        [(WalEntry ent)
+                         (let ([eidx (field ent index)]
+                               [cidx (field n compact-index)]
+                               [last (raft-node-last-log-index n)])
+                           (cond
+                             [(<= eidx cidx) #t]
+                             [(<= eidx last)
+                              ;; Overwrite overlapping suffix (possible if crash happened after truncate)
+                              (let ([keep-len (- eidx (+ cidx 1))])
+                                (let-view #:mut ([lg (field n log)])
+                                  (vec-truncate! lg keep-len)
+                                  (vec-push! lg (raft-entry-clone ent))))
+                              #t]
+                             [(= eidx (+ last 1))
+                              (let-view #:mut ([lg (field n log)])
+                                (vec-push! lg (raft-entry-clone ent)))
+                              #t]
+                             [else #f]))]
+                        [(WalTruncate keep-through)
+                         (let ([cidx (field n compact-index)])
+                           (when (>= keep-through cidx)
+                             (let ([keep-len (- keep-through cidx)])
+                               (let-view #:mut ([lg (field n log)])
+                                 (when (< keep-len (vec-len lg))
+                                   (vec-truncate! lg keep-len)))))
+                           #t)]
+                        [(WalCompact new-cidx new-cterm)
+                         (when (> new-cidx (field n compact-index))
+                           (drop-log-prefix! n new-cidx new-cterm)
+                           (when (< (field n commit-index) new-cidx)
+                             (set-field! n commit-index new-cidx))
+                           (when (< (field n last-applied) new-cidx)
+                             (set-field! n last-applied new-cidx)))
+                         #t]))])
+              (if step-ok
+                  (recur (+! i 1))
+                  #f))
+            #t)))))
+
+;; Re-encode all currently retained log entries (after compaction) for atomic `raft.wal` rewrite.
+(define-fn (raft-node-encode-remaining-wal [n : (Ref RaftNode)]) -> Bytes
+  (let ([out (bytes-with-cap 4096)])
+    (let-view ([lg (field n log)])
+      (let-view ([(s len) (vec-slice lg)])
+        (loop ([i : u64 0]) #:invariant (<= i len)
+          (when (< i len)
+            (let-view ([e (slice-at s i)])
+              (let ([f (encode-wal-entry e)])
+                (bytes-append! out f)))
+            (recur (+! i 1))))))
+    out))
+
+;; ============================================================================
+;; Term Transitions, Elections & Replication Helpers
+;; ============================================================================
+
+(define-fn (step-down! [n : (Mut RaftNode)] [new-term : u64] [now-ms : u64]) -> Unit
+  (set-field! n current-term new-term)
+  (set-field! n voted-for 0)
+  (set-field! n role ROLE_FOLLOWER)
+  (set-field! n leader-id 0)
+  (reset-election-timer! n now-ms)
+  (emit-persist-vote! n))
+
+(define-fn (send-replication-to-slot! [n : (Mut RaftNode)] [slot : u64]) -> Unit
+  (let ([peer-id (let-view ([ps (field n peer-ids)])
+                   (let-view ([(s len) (vec-slice ps)])
+                     (if (< slot len) (slice-ref s slot) 0)))])
+    (when (or (= peer-id 0) (= peer-id (field n self-id)))
+      (return (void)))
+    (let ([ni (let-view ([ns (field n next-index)])
+                (let-view ([(s len) (vec-slice ns)])
+                  (if (< slot len) (slice-ref s slot) 1)))]
+          [cidx (field n compact-index)])
+      (if (<= ni cidx)
+          ;; Follower is behind our S3 compaction watermark -> send lightweight S3 snapshot!
+          (let* ([cp (checkpoint-payload-clone (field n last-checkpoint))]
+                 [msg (MsgInstallS3Snap (field n current-term)
+                                        (field n self-id)
+                                        cidx
+                                        (field n compact-term)
+                                        cp)]
+                 [frame (encode-install-s3-snap msg)])
+            (emit-action! n (raft-action-send peer-id frame)))
+          ;; Normal AppendEntries batch from `ni`
+          (let* ([prev-idx (- ni 1)]
+                 [prev-term (log-term-at n prev-idx)]
+                 [ents (vec-new #:types (RaftLogEntry))]
+                 [start-off (- ni (+ cidx 1))])
+            (let-view ([lg (field n log)])
+              (let-view ([(s len) (vec-slice lg)])
+                (when (< start-off len)
+                  (loop ([i : u64 start-off] [cnt : u64 0] [bytes-acc : u64 0])
+                        #:invariant (<= i len)
+                    (when (and (< i len) (< cnt MAX_APPEND_ENTRIES_PER_RPC))
+                      (let-view ([e (slice-at s i)])
+                        (let ([esz (+ 64 (+ (bytes-len (field e key))
+                                            (bytes-len (field e data))))])
+                          (when (or (= cnt 0) (<= (+ bytes-acc esz) MAX_APPEND_BYTES_PER_RPC))
+                            (vec-push! ents (raft-entry-clone e))
+                            (recur (+! i 1) (+! cnt 1) (+ bytes-acc esz))))))))))
+            (let* ([msg (MsgAppendEntries (field n current-term)
+                                          (field n self-id)
+                                          prev-idx
+                                          prev-term
+                                          (field n commit-index)
+                                          ents)]
+                   [frame (encode-append-entries msg)])
+              (emit-action! n (raft-action-send peer-id frame))))))))
+
+(define-fn (broadcast-replication! [n : (Mut RaftNode)] [now-ms : u64]) -> Unit
+  (set-field! n last-heartbeat-ms now-ms)
+  (let ([np (let-view ([ps (field n peer-ids)]) (vec-len ps))])
+    (loop ([i : u64 0]) #:invariant (<= i np)
+      (when (< i np)
+        (send-replication-to-slot! n i)
+        (recur (+! i 1))))))
+
+(define-fn (try-advance-leader-commit! [n : (Mut RaftNode)]) -> Unit
+  (when (!= (field n role) ROLE_LEADER)
+    (return (void)))
+  (let* ([old-commit (field n commit-index)]
+         [last-idx (raft-node-last-log-index n)]
+         [cur-term (field n current-term)]
+         [q (quorum-size n)])
+    (when (<= last-idx old-commit)
+      (return (void)))
+    ;; Scan downwards from last-idx to find highest N in current-term with >= quorum matches
+    (var [new-commit : u64 old-commit])
+    (loop scan ([cand : u64 last-idx]) #:invariant (<= cand last-idx)
+      (when (> cand old-commit)
+        (if (= (log-term-at n cand) cur-term)
+            (let ([matches : u64
+                    (let-view ([ms (field n match-index)])
+                      (let-view ([(s len) (vec-slice ms)])
+                        (loop ([i : u64 0] [cnt : u64 0]) #:invariant (and (<= i len) (<= cnt i))
+                          (if (< i len)
+                              (recur (+! i 1) (if (>= (slice-ref s i) cand) (+! cnt 1) cnt))
+                              cnt))))])
+              (if (>= matches q)
+                  (set! new-commit cand)
+                  (recur scan (- cand 1))))
+            (recur scan (- cand 1)))))
+    (let ([nc new-commit])
+      (when (> nc old-commit)
+        (set-field! n commit-index nc)
+        (emit-action! n (raft-action-commit nc))))))
+
+(define-fn (become-leader! [n : (Mut RaftNode)] [now-ms : u64]) -> Unit
+  (set-field! n role ROLE_LEADER)
+  (set-field! n leader-id (field n self-id))
+  (set-field! n last-heartbeat-ms now-ms)
+  (let ([last-idx (raft-node-last-log-index n)]
+        [self-id (field n self-id)]
+        [np (let-view ([ps (field n peer-ids)]) (vec-len ps))])
+    (loop ([i : u64 0]) #:invariant (<= i np)
+      (when (< i np)
+        (let ([pid (let-view ([ps (field n peer-ids)])
+                     (let-view ([(s len) (vec-slice ps)])
+                       (if (< i len) (slice-ref s i) 0)))])
+          (let-view #:mut ([ns (field n next-index)])
+            (ignore (vec-set! ns i (+ last-idx 1))))
+          (let-view #:mut ([ms (field n match-index)])
+            (ignore (vec-set! ms i (if (= pid self-id) last-idx 0)))))
+        (recur (+! i 1))))
+    ;; Append leader no-op in current term (§5.4.2) so prior-term entries can commit
+    (ignore (raft-node-propose-noop! n 0 now-ms))))
+
+(define-fn (start-election! [n : (Mut RaftNode)] [now-ms : u64]) -> Unit
+  (let ([new-term (+ (field n current-term) 1)]
+        [self-id (field n self-id)])
+    (set-field! n current-term new-term)
+    (set-field! n voted-for self-id)
+    (set-field! n role ROLE_CANDIDATE)
+    (set-field! n leader-id 0)
+    (reset-election-timer! n now-ms)
+    (let ([np (let-view ([ps (field n peer-ids)]) (vec-len ps))])
+      (loop ([i : u64 0]) #:invariant (<= i np)
+        (when (< i np)
+          (let ([pid (let-view ([ps (field n peer-ids)])
+                       (let-view ([(s len) (vec-slice ps)])
+                         (if (< i len) (slice-ref s i) 0)))])
+            (let-view #:mut ([vs (field n votes-granted)])
+              (ignore (vec-set! vs i (if (= pid self-id) (trunc u8 1) (trunc u8 0))))))
+          (recur (+! i 1)))))
+    (emit-persist-vote! n)
+    (if (<= (quorum-size n) 1)
+        (become-leader! n now-ms)
+        (let* ([last-idx (raft-node-last-log-index n)]
+               [last-trm (raft-node-last-log-term n)]
+               [rv (MsgRequestVote new-term self-id last-idx last-trm)]
+               [np (let-view ([ps (field n peer-ids)]) (vec-len ps))])
+          (loop ([i : u64 0]) #:invariant (<= i np)
+            (when (< i np)
+              (let ([pid (let-view ([ps (field n peer-ids)])
+                           (let-view ([(s len) (vec-slice ps)])
+                             (if (< i len) (slice-ref s i) 0)))])
+                (when (and (!= pid 0) (!= pid self-id))
+                  (emit-action! n (raft-action-send pid (encode-request-vote rv)))))
+              (recur (+! i 1))))))))
+
+;; ============================================================================
+;; Public Event Entry Points
+;; ============================================================================
+
+;; Periodic timer tick (call every ~10-25ms from runtime loop).
+(define-fn (raft-node-tick! [n : (Mut RaftNode)] [now-ms : u64]) -> Unit
+  (let ([role (field n role)])
+    (if (= role ROLE_LEADER)
+        (when (and (>= now-ms (field n last-heartbeat-ms))
+                   (>= (- now-ms (field n last-heartbeat-ms)) (field n heartbeat-ms)))
+          (broadcast-replication! n now-ms))
+        (when (>= now-ms (field n election-deadline-ms))
+          (start-election! n now-ms)))))
+
+;; Append a proposal on the leader. Returns assigned Raft log index (> 0), or 0 if not leader.
+(define-fn (raft-node-propose! [n : (Mut RaftNode)]
+                               [op : u8] [flags : u8] [req-id : u64]
+                               [key : Bytes] [expected-etag : Bytes]
+                               [base-s3-etag : Bytes] [data : Bytes]
+                               [now-ms : u64]) -> u64
+  (when (!= (field n role) ROLE_LEADER)
+    (return 0))
+  (let* ([idx (+ (raft-node-last-log-index n) 1)]
+         [term (field n current-term)]
+         [ent (raft-entry-new idx term op flags req-id key expected-etag base-s3-etag data)]
+         [wal-frame (encode-wal-entry ent)])
+    (let-view #:mut ([lg (field n log)])
+      (vec-push! lg ent))
+    (let ([slot (find-peer-slot n (field n self-id))])
+      (when (>= slot 0)
+        (let ([uslot (sext u64 slot)])
+          (let-view #:mut ([ms (field n match-index)])
+            (ignore (vec-set! ms uslot idx)))
+          (let-view #:mut ([ns (field n next-index)])
+            (ignore (vec-set! ns uslot (+ idx 1)))))))
+    (emit-action! n (raft-action-persist-append idx idx wal-frame))
+    (try-advance-leader-commit! n)
+    (broadcast-replication! n now-ms)
+    idx))
+
+(define-fn (raft-node-propose-noop! [n : (Mut RaftNode)] [req-id : u64] [now-ms : u64]) -> u64
+  (raft-node-propose! n OP_NOOP (trunc u8 0) req-id
+                      (bytes-empty) (bytes-empty) (bytes-empty) (bytes-empty)
+                      now-ms))
+
+;; ============================================================================
+;; Inbound RPC Handlers
+;; ============================================================================
+
+(define-fn (handle-request-vote! [n : (Mut RaftNode)] [m : (Ref MsgRequestVote)] [now-ms : u64]) -> Unit
+  (let ([mterm (field m term)]
+        [cid   (field m candidate-id)])
+    (when (> mterm (field n current-term))
+      (step-down! n mterm now-ms))
+    (let* ([cur-term (field n current-term)]
+           [vf (field n voted-for)]
+           [my-last-idx (raft-node-last-log-index n)]
+           [my-last-trm (raft-node-last-log-term n)]
+           [up-to-date (or (> (field m last-log-term) my-last-trm)
+                           (and (= (field m last-log-term) my-last-trm)
+                                (>= (field m last-log-index) my-last-idx)))]
+           [grant (and (= mterm cur-term)
+                       (or (= vf 0) (= vf cid))
+                       up-to-date)])
+      (when grant
+        (set-field! n voted-for cid)
+        (reset-election-timer! n now-ms)
+        (emit-persist-vote! n))
+      (let ([resp (MsgRequestVoteResp cur-term (field n self-id)
+                                      (if grant (trunc u8 1) (trunc u8 0)))])
+        (emit-action! n (raft-action-send cid (encode-request-vote-resp resp)))))))
+
+(define-fn (handle-request-vote-resp! [n : (Mut RaftNode)] [m : (Ref MsgRequestVoteResp)] [now-ms : u64]) -> Unit
+  (let ([mterm (field m term)])
+    (when (> mterm (field n current-term))
+      (step-down! n mterm now-ms)
+      (return (void)))
+    (when (or (!= (field n role) ROLE_CANDIDATE)
+              (!= mterm (field n current-term)))
+      (return (void)))
+    (when (= (field m vote-granted) 1)
+      (let ([slot (find-peer-slot n (field m from-id))])
+        (when (>= slot 0)
+          (let ([uslot (sext u64 slot)])
+            (let-view #:mut ([vs (field n votes-granted)])
+              (ignore (vec-set! vs uslot (trunc u8 1)))))
+          (let ([granted : u64
+                  (let-view ([vs (field n votes-granted)])
+                    (let-view ([(s len) (vec-slice vs)])
+                      (loop ([i : u64 0] [cnt : u64 0]) #:invariant (and (<= i len) (<= cnt i))
+                        (if (< i len)
+                            (recur (+! i 1) (if (= (slice-ref s i) 1) (+! cnt 1) cnt))
+                            cnt))))])
+            (when (>= granted (quorum-size n))
+              (become-leader! n now-ms))))))))
+
+(define-fn (handle-append-entries! [n : (Mut RaftNode)] [m : (Ref MsgAppendEntries)] [now-ms : u64]) -> Unit
+  (let ([mterm (field m term)]
+        [lid   (field m leader-id)])
+    (when (< mterm (field n current-term))
+      (let ([resp (MsgAppendEntriesResp (field n current-term) (field n self-id) (trunc u8 0) 0 0 0)])
+        (emit-action! n (raft-action-send lid (encode-append-entries-resp resp)))
+        (return (void))))
+    (when (> mterm (field n current-term))
+      (step-down! n mterm now-ms))
+    (when (!= (field n role) ROLE_FOLLOWER)
+      (set-field! n role ROLE_FOLLOWER))
+    (set-field! n leader-id lid)
+    (reset-election-timer! n now-ms)
+
+    (let ([prev-idx (field m prev-log-index)]
+          [prev-trm (field m prev-log-term)]
+          [cidx     (field n compact-index)]
+          [last-idx (raft-node-last-log-index n)])
+      ;; Case 1: prev-idx > our last-log-index -> ask leader to jump back to last-idx + 1
+      (when (> prev-idx last-idx)
+        (let ([resp (MsgAppendEntriesResp (field n current-term) (field n self-id)
+                                          (trunc u8 0) 0 (+ last-idx 1) 0)])
+          (emit-action! n (raft-action-send lid (encode-append-entries-resp resp)))
+          (return (void))))
+
+      ;; Case 2: prev-idx >= compact-index -> verify matching term
+      (when (and (>= prev-idx cidx) (> prev-idx 0))
+        (let ([my-term (log-term-at n prev-idx)])
+          (when (!= my-term prev-trm)
+            ;; Fast backtracking: locate first index of `my-term` in our retained log
+            (let ([first-of-term : u64
+                    (let-view ([lg (field n log)])
+                      (let-view ([(s len) (vec-slice lg)])
+                        (loop ([i : u64 0]) #:invariant (<= i len)
+                          (if (< i len)
+                              (let-view ([e (slice-at s i)])
+                                (if (= (field e term) my-term)
+                                    (field e index)
+                                    (recur (+! i 1))))
+                              (+ cidx 1)))))])
+              (let ([resp (MsgAppendEntriesResp (field n current-term) (field n self-id)
+                                                (trunc u8 0) 0 first-of-term my-term)])
+                (emit-action! n (raft-action-send lid (encode-append-entries-resp resp)))
+                (return (void)))))))
+
+      ;; Case 3: prev matches (or prev < cidx where overlapping prefix <= cidx is already committed).
+      ;; Apply incoming entries, truncating on any term conflict.
+      (let ([wal-batch (bytes-with-cap 256)]
+            [nents (let-view ([in-ents (field m entries)]) (vec-len in-ents))])
+        (var [first-app : u64 0])
+        (var [last-app  : u64 0])
+        (let-view ([in-ents (field m entries)])
+          (let-view ([(es cnt) (vec-slice in-ents)])
+            (loop ([i : u64 0]) #:invariant (<= i cnt)
+              (when (< i cnt)
+                (let-view ([e (slice-at es i)])
+                  (let ([eidx (field e index)]
+                        [etrm (field e term)]
+                        [cur-cidx (field n compact-index)]
+                        [cur-last (raft-node-last-log-index n)])
+                    (cond
+                      [(<= eidx cur-cidx) (void)]
+                      [(<= eidx cur-last)
+                       (when (!= (log-term-at n eidx) etrm)
+                         ;; Conflict at eidx -> truncate suffix >= eidx and append e
+                         (let ([keep-through (- eidx 1)]
+                               [keep-len (- eidx (+ cur-cidx 1))])
+                           (let-view #:mut ([lg (field n log)])
+                             (vec-truncate! lg keep-len))
+                           (emit-action! n (raft-action-persist-truncate
+                                             keep-through
+                                             (encode-wal-truncate keep-through)))
+                           (let ([frame (encode-wal-entry e)])
+                             (bytes-append! wal-batch frame))
+                           (let-view #:mut ([lg (field n log)])
+                             (vec-push! lg (raft-entry-clone e)))
+                           (when (= first-app 0) (set! first-app eidx))
+                           (set! last-app eidx)))]
+                      [(= eidx (+ cur-last 1))
+                       (let ([frame (encode-wal-entry e)])
+                         (bytes-append! wal-batch frame))
+                       (let-view #:mut ([lg (field n log)])
+                         (vec-push! lg (raft-entry-clone e)))
+                       (when (= first-app 0) (set! first-app eidx))
+                       (set! last-app eidx)]
+                      [else (void)])))
+                (recur (+! i 1))))))
+        (let ([fa first-app]
+              [la last-app])
+          (when (> fa 0)
+            (emit-action! n (raft-action-persist-append fa la wal-batch))))
+
+        ;; Raft Figure 2 Receiver Rule 5:
+        ;; Only advance commit-index up to min(leader-commit, prev-log-index + len(entries))
+        ;; (clamped by new-last), NEVER committing unverified trailing entries from old terms!
+        (let* ([new-last (raft-node-last-log-index n)]
+               [last-verified (+ prev-idx nents)]
+               [lcom (field m leader-commit)]
+               [target (min lcom (min last-verified new-last))])
+          (when (> target (field n commit-index))
+            (set-field! n commit-index target)
+            (emit-action! n (raft-action-commit target)))
+          (let ([resp (MsgAppendEntriesResp (field n current-term) (field n self-id)
+                                            (trunc u8 1) (min last-verified new-last) 0 0)])
+            (emit-action! n (raft-action-send lid (encode-append-entries-resp resp)))))))))
+
+(define-fn (handle-append-entries-resp! [n : (Mut RaftNode)]
+                                        [m : (Ref MsgAppendEntriesResp)]
+                                        [now-ms : u64]) -> Unit
+  (let ([mterm (field m term)])
+    (when (> mterm (field n current-term))
+      (step-down! n mterm now-ms)
+      (return (void)))
+    (when (or (!= (field n role) ROLE_LEADER)
+              (!= mterm (field n current-term)))
+      (return (void)))
+    (let ([slot (find-peer-slot n (field m from-id))])
+      (when (< slot 0)
+        (return (void)))
+      (let ([uslot (sext u64 slot)])
+        (if (= (field m success) 1)
+            (let ([mi (field m match-index)])
+              (let-view #:mut ([ms (field n match-index)])
+                (let ([cur (let-view ([(s len) (vec-slice ms)])
+                             (if (< uslot len) (slice-ref s uslot) 0))])
+                  (when (> mi cur)
+                    (ignore (vec-set! ms uslot mi)))))
+              (let-view #:mut ([ns (field n next-index)])
+                (let ([cur (let-view ([(s len) (vec-slice ns)])
+                             (if (< uslot len) (slice-ref s uslot) 1))])
+                  (when (> (+ mi 1) cur)
+                    (ignore (vec-set! ns uslot (+ mi 1))))))
+              (let ([old-com (field n commit-index)])
+                (try-advance-leader-commit! n)
+                (if (> (field n commit-index) old-com)
+                    ;; Immediately broadcast updated commit index to followers
+                    (broadcast-replication! n now-ms)
+                    ;; If follower still lags behind our tail, send next batch right away
+                    (when (< mi (raft-node-last-log-index n))
+                      (send-replication-to-slot! n uslot)))))
+            ;; Rejection -> fast backtrack next-index and retry immediately
+            (let* ([cterm (field m conflict-term)]
+                   [cidx  (field m conflict-index)]
+                   [new-ni : u64
+                     (if (= cterm 0)
+                         (if (> cidx 0) cidx 1)
+                         ;; Find last entry in leader's log with term == cterm
+                         (let ([found : u64
+                                 (let-view ([lg (field n log)])
+                                   (let-view ([(s len) (vec-slice lg)])
+                                     (loop ([i : u64 len]) #:invariant (<= i len)
+                                       (if (> i 0)
+                                           (let ([prev (- i 1)])
+                                             (let-view ([e (slice-at s prev)])
+                                               (if (= (field e term) cterm)
+                                                   (field e index)
+                                                   (recur prev))))
+                                           0))))])
+                           (if (> found 0)
+                               (+ found 1)
+                               (if (> cidx 0) cidx 1))))])
+              (let-view #:mut ([ns (field n next-index)])
+                (ignore (vec-set! ns uslot new-ni)))
+              (send-replication-to-slot! n uslot)))))))
+
+(define-fn (handle-install-s3-snap! [n : (Mut RaftNode)]
+                                    [m : (Ref MsgInstallS3Snap)]
+                                    [now-ms : u64]) -> Unit
+  (let ([mterm (field m term)]
+        [lid   (field m leader-id)])
+    (when (< mterm (field n current-term))
+      (let ([resp (MsgInstallS3SnapResp (field n current-term) (field n self-id) (trunc u8 0) 0)])
+        (emit-action! n (raft-action-send lid (encode-install-s3-snap-resp resp)))
+        (return (void))))
+    (when (> mterm (field n current-term))
+      (step-down! n mterm now-ms))
+    (set-field! n role ROLE_FOLLOWER)
+    (set-field! n leader-id lid)
+    (reset-election-timer! n now-ms)
+
+    (let ([sidx  (field m snap-index)]
+          [sterm (field m snap-term)])
+      (when (or (<= sidx (field n compact-index))
+                (<= sidx (field n commit-index)))
+        (let ([resp (MsgInstallS3SnapResp (field n current-term) (field n self-id)
+                                          (trunc u8 1) (field n commit-index))])
+          (emit-action! n (raft-action-send lid (encode-install-s3-snap-resp resp)))
+          (return (void))))
+      ;; Keep suffix strictly > sidx only if our log matches (sidx, sterm); else clear log
+      (let ([matches (and (<= sidx (raft-node-last-log-index n))
+                          (= (log-term-at n sidx) sterm))])
+        (if matches
+            (drop-log-prefix! n sidx sterm)
+            (begin
+              (set-field! n log (vec-new #:types (RaftLogEntry)))
+              (set-field! n compact-index sidx)
+              (set-field! n compact-term sterm))))
+      (when (< (field n commit-index) sidx)
+        (set-field! n commit-index sidx))
+      (when (< (field n last-applied) sidx)
+        (set-field! n last-applied sidx))
+      (let ([cp-copy (checkpoint-payload-clone (field m checkpoint))]
+            [cp-file (encode-checkpoint-file (field m checkpoint))]
+            [cp-bytes (encode-checkpoint-payload (field m checkpoint))])
+        (set-field! n last-checkpoint cp-copy)
+        ;; Strict crash-safe persistence order: checkpoint.meta -> vote.meta -> compact raft.wal
+        (emit-action! n (raft-action-persist-checkpoint sidx sterm cp-file))
+        (emit-persist-vote! n)
+        (emit-action! n (raft-action-persist-compact sidx sterm))
+        (emit-action! n (raft-action-snap-installed sidx sterm cp-bytes)))
+      (let ([resp (MsgInstallS3SnapResp (field n current-term) (field n self-id)
+                                        (trunc u8 1) sidx)])
+        (emit-action! n (raft-action-send lid (encode-install-s3-snap-resp resp)))))))
+
+(define-fn (handle-install-s3-snap-resp! [n : (Mut RaftNode)]
+                                         [m : (Ref MsgInstallS3SnapResp)]
+                                         [now-ms : u64]) -> Unit
+  (let ([mterm (field m term)])
+    (when (> mterm (field n current-term))
+      (step-down! n mterm now-ms)
+      (return (void)))
+    (when (or (!= (field n role) ROLE_LEADER)
+              (!= mterm (field n current-term)))
+      (return (void)))
+    (let ([slot (find-peer-slot n (field m from-id))])
+      (when (< slot 0)
+        (return (void)))
+      (let ([uslot (sext u64 slot)])
+        (when (= (field m success) 1)
+          (let ([si (field m snap-index)])
+            (let-view #:mut ([ms (field n match-index)])
+              (let ([cur (let-view ([(s len) (vec-slice ms)])
+                           (if (< uslot len) (slice-ref s uslot) 0))])
+                (when (> si cur)
+                  (ignore (vec-set! ms uslot si)))))
+            (let-view #:mut ([ns (field n next-index)])
+              (let ([cur (let-view ([(s len) (vec-slice ns)])
+                           (if (< uslot len) (slice-ref s uslot) 1))])
+                (when (> (+ si 1) cur)
+                  (ignore (vec-set! ns uslot (+ si 1))))))
+            (when (< si (raft-node-last-log-index n))
+              (send-replication-to-slot! n uslot))))))))
+
+;; Dispatch one decoded RPC envelope (msg_type + payload) into the state machine.
+;; Returns `#t` if decoded cleanly, `#f` on malformed payload.
+(define-fn (raft-node-step-rpc! [n : (Mut RaftNode)]
+                                [msg-type : u8]
+                                [payload : (Ref (Slice u8 plen))] [plen : u64]
+                                [now-ms : u64]) -> bool
+  (handle
+    (cond
+      [(= msg-type MSG_REQUEST_VOTE)
+       (let ([m (decode-request-vote payload plen)])
+         (handle-request-vote! n m now-ms)
+         #t)]
+      [(= msg-type MSG_REQUEST_VOTE_RESP)
+       (let ([m (decode-request-vote-resp payload plen)])
+         (handle-request-vote-resp! n m now-ms)
+         #t)]
+      [(= msg-type MSG_APPEND_ENTRIES)
+       (let ([m (decode-append-entries payload plen)])
+         (handle-append-entries! n m now-ms)
+         #t)]
+      [(= msg-type MSG_APPEND_ENTRIES_RESP)
+       (let ([m (decode-append-entries-resp payload plen)])
+         (handle-append-entries-resp! n m now-ms)
+         #t)]
+      [(= msg-type MSG_INSTALL_S3_SNAP)
+       (let ([m (decode-install-s3-snap payload plen)])
+         (handle-install-s3-snap! n m now-ms)
+         #t)]
+      [(= msg-type MSG_INSTALL_S3_SNAP_RESP)
+       (let ([m (decode-install-s3-snap-resp payload plen)])
+         (handle-install-s3-snap-resp! n m now-ms)
+         #t)]
+      [else #f])
+    [(BadFrame) #f]))
+
+;; Compact Raft log through `snap-index` once S3 has durably persisted all objects <= snap-index.
+;; Strict crash-safe persistence order:
+;;   1. `ACT_PERSIST_CHECKPOINT` (atomic `checkpoint.meta`)
+;;   2. `ACT_PERSIST_VOTE`       (atomic `vote.meta` with new `compact-index`)
+;;   3. `ACT_PERSIST_COMPACT`    (atomic rewrite of `raft.wal` keeping only entries > snap-index)
+(define-fn (raft-node-compact! [n : (Mut RaftNode)]
+                               [snap-index : u64]
+                               [cp : CheckpointPayload]) -> bool
+  (when (or (<= snap-index (field n compact-index))
+            (> snap-index (field n commit-index))
+            (> snap-index (field n last-applied)))
+    (return #f))
+  (let ([sterm (log-term-at n snap-index)])
+    (when (= sterm 0)
+      (return #f))
+    (drop-log-prefix! n snap-index sterm)
+    (let ([cp-file (encode-checkpoint-file cp)])
+      (set-field! n last-checkpoint cp)
+      (emit-action! n (raft-action-persist-checkpoint snap-index sterm cp-file))
+      (emit-persist-vote! n)
+      (emit-action! n (raft-action-persist-compact snap-index sterm)))
+    #t))
+
+;; ============================================================================
+;; Deterministic Multi-Node Simulation Tests (`bedrockc test raft/consensus.rkt`)
+;; ============================================================================
+
+(define-fn (sim-deliver-all! [nodes : (Mut (Vec RaftNode))]
+                             [blocked-id : u64]
+                             [now-ms : u64]) -> Unit
+  (loop round ([step : u64 0]) #:invariant (<= step 16)
+    (when (< step 16)
+      (let ([outbound (vec-new #:types (RaftAction))])
+        (let-view #:mut ([(ns nn) (vec-mut-slice nodes)])
+          (loop ([i : u64 0]) #:invariant (<= i nn)
+            (when (< i nn)
+              (let-view #:mut ([nd (slice-at ns i)])
+                (let ([self-id (raft-node-self-id nd)]
+                      [acts (raft-node-drain-actions! nd)])
+                  (let-view ([(as na) (vec-slice acts)])
+                    (loop ([j : u64 0]) #:invariant (<= j na)
+                      (when (< j na)
+                        (let-view ([a (slice-at as j)])
+                          (when (and (= (field a kind) ACT_SEND_RPC)
+                                     (!= self-id blocked-id)
+                                     (!= (field a target-id) blocked-id))
+                            (vec-push! outbound
+                              (raft-action-send (field a target-id)
+                                                (bytes-clone (field a payload))))))
+                        (recur (+! j 1)))))))
+              (recur (+! i 1)))))
+        (let ([nout (vec-len outbound)])
+          (when (> nout 0)
+            (let-view ([(os on) (vec-slice outbound)])
+              (loop ([k : u64 0]) #:invariant (<= k on)
+                (when (< k on)
+                  (let-view ([msg (slice-at os k)])
+                    (let ([tid (field msg target-id)])
+                      (let-view ([(fb flen) (bytes-slice (field msg payload))])
+                        (let ([ok-env (handle
+                                        (let ([env (decode-rpc-frame fb flen)])
+                                          (let-view #:mut ([(ns nn) (vec-mut-slice nodes)])
+                                            (loop ([m : u64 0]) #:invariant (<= m nn)
+                                              (when (< m nn)
+                                                (let-view #:mut ([nd (slice-at ns m)])
+                                                  (when (= (raft-node-self-id nd) tid)
+                                                    (let-view ([(ps pn) (bytes-slice (field env payload))])
+                                                      (ignore (raft-node-step-rpc! nd (field env msg-type) ps pn now-ms)))))
+                                                (recur (+! m 1)))))
+                                          #t)
+                                        [(BadFrame) #f])])
+                          (ignore ok-env)))))
+                  (recur (+! k 1)))))
+            (recur round (+! step 1))))))))
+
+(define-fn (sim-find-leader [nodes : (Ref (Vec RaftNode))]) -> u64
+  (let-view ([(ns nn) (vec-slice nodes)])
+    (loop ([i : u64 0] [found : u64 0] [cnt : u64 0]) #:invariant (and (<= i nn) (<= cnt i))
+      (if (< i nn)
+          (let-view ([nd (slice-at ns i)])
+            (if (= (raft-node-role nd) ROLE_LEADER)
+                (recur (+! i 1) (raft-node-self-id nd) (+! cnt 1))
+                (recur (+! i 1) found cnt)))
+          (if (= cnt 1) found 0)))))
+
+(define-test test-raft-3node-election-commit-partition-compact
+  (let ([peers : (Array u64 3) (array-make 1 2 3)]
+        [nodes (vec-with-cap #:types (RaftNode) 3)])
+    (let ([pv (vec-with-cap #:types (u64) 3)])
+      (vec-push! pv 1)
+      (vec-push! pv 2)
+      (vec-push! pv 3)
+      (let-view ([(ps pn) (vec-slice pv)])
+        (vec-push! nodes (raft-node-new 1 ps pn 50 150 300 101 0))
+        (vec-push! nodes (raft-node-new 2 ps pn 50 220 400 202 0))
+        (vec-push! nodes (raft-node-new 3 ps pn 50 280 480 303 0))))
+
+    ;; 1. Tick until one leader is elected
+    (loop ([t : u64 0]) #:invariant (<= t 1025)
+      (when (and (< t 1000) (= (sim-find-leader nodes) 0))
+        (let-view #:mut ([(ns nn) (vec-mut-slice nodes)])
+          (loop ([i : u64 0]) #:invariant (<= i nn)
+            (when (< i nn)
+              (let-view #:mut ([nd (slice-at ns i)])
+                (raft-node-tick! nd t))
+              (recur (+! i 1)))))
+        (sim-deliver-all! nodes 0 t)
+        (recur (+! t 25))))
+
+    (let ([leader1 (sim-find-leader nodes)])
+      (if (= leader1 0)
+          #f
+          (begin
+            ;; 2. Propose 2 entries on leader1 and replicate
+            (let-view #:mut ([(ns nn) (vec-mut-slice nodes)])
+              (loop ([i : u64 0]) #:invariant (<= i nn)
+                (when (< i nn)
+                  (let-view #:mut ([nd (slice-at ns i)])
+                    (when (= (raft-node-self-id nd) leader1)
+                      (let ([k1 (bytes-from-u8 (trunc u8 65))]
+                            [d1 (bytes-from-u8 (trunc u8 11))]
+                            [k2 (bytes-from-u8 (trunc u8 66))]
+                            [d2 (bytes-from-u8 (trunc u8 22))])
+                        (ignore (raft-node-propose! nd OP_PUT_OBJ (trunc u8 1) 1 k1 (bytes-empty) (bytes-empty) d1 1050))
+                        (ignore (raft-node-propose! nd OP_PUT_OBJ (trunc u8 1) 2 k2 (bytes-empty) (bytes-empty) d2 1050)))))
+                  (recur (+! i 1)))))
+            (sim-deliver-all! nodes 0 1050)
+            ;; Verify all 3 nodes committed through index 3 (noop=1 + 2 puts)
+            (let ([all-com : bool
+                    (let-view ([(ns nn) (vec-slice nodes)])
+                      (loop ([i : u64 0] [ok : bool #t]) #:invariant (<= i nn)
+                        (if (< i nn)
+                            (let-view ([nd (slice-at ns i)])
+                              (recur (+! i 1) (and ok (>= (raft-node-commit-index nd) 3))))
+                            ok)))])
+              (if (not all-com)
+                  #f
+                  (begin
+                    ;; 3. Partition leader1 -> remaining 2 nodes must elect a NEW leader!
+                    (loop ([t : u64 1100]) #:invariant (<= t 2650)
+                      (when (< t 2600)
+                        (let-view #:mut ([(ns nn) (vec-mut-slice nodes)])
+                          (loop ([i : u64 0]) #:invariant (<= i nn)
+                            (when (< i nn)
+                              (let-view #:mut ([nd (slice-at ns i)])
+                                (raft-node-tick! nd t))
+                              (recur (+! i 1)))))
+                        (sim-deliver-all! nodes leader1 t)
+                        (recur (+! t 50))))
+                    ;; Find new leader among nodes != leader1
+                    (let ([leader2 : u64
+                            (let-view ([(ns nn) (vec-slice nodes)])
+                              (loop ([i : u64 0] [f : u64 0]) #:invariant (<= i nn)
+                                (if (< i nn)
+                                    (let-view ([nd (slice-at ns i)])
+                                      (if (and (= (raft-node-role nd) ROLE_LEADER)
+                                               (!= (raft-node-self-id nd) leader1))
+                                          (recur (+! i 1) (raft-node-self-id nd))
+                                          (recur (+! i 1) f)))
+                                    f)))])
+                      (if (= leader2 0)
+                          #f
+                          (begin
+                            ;; 4. Propose on leader2 while leader1 is partitioned, then compact leader2
+                            (let-view #:mut ([(ns nn) (vec-mut-slice nodes)])
+                              (loop ([i : u64 0]) #:invariant (<= i nn)
+                                (when (< i nn)
+                                  (let-view #:mut ([nd (slice-at ns i)])
+                                    (when (= (raft-node-self-id nd) leader2)
+                                      (ignore (raft-node-propose! nd OP_PUT_OBJ (trunc u8 1) 3
+                                                                  (bytes-from-u8 (trunc u8 67))
+                                                                  (bytes-empty) (bytes-empty)
+                                                                  (bytes-from-u8 (trunc u8 33)) 2650))))
+                                  (recur (+! i 1)))))
+                            (sim-deliver-all! nodes leader1 2650)
+                            ;; Compact leader2 at commit-index (so leader1 MUST catch up via MSG_INSTALL_S3_SNAP!)
+                            (var [snap-target : u64 0])
+                            (let-view #:mut ([(ns nn) (vec-mut-slice nodes)])
+                              (loop ([i : u64 0]) #:invariant (<= i nn)
+                                (when (< i nn)
+                                  (let-view #:mut ([nd (slice-at ns i)])
+                                    (when (= (raft-node-self-id nd) leader2)
+                                      (let ([ci (raft-node-commit-index nd)])
+                                        (raft-node-set-last-applied! nd ci)
+                                        (let ([cp (checkpoint-payload-new ci (raft-node-term nd))])
+                                          (ignore (raft-node-compact! nd ci cp)))
+                                        (set! snap-target ci))))
+                                  (recur (+! i 1)))))
+                            ;; 5. Heal partition! leader1 must step down and install S3 snapshot!
+                            (loop ([t : u64 2700]) #:invariant (<= t 3150)
+                              (when (< t 3100)
+                                (let-view #:mut ([(ns nn) (vec-mut-slice nodes)])
+                                  (loop ([i : u64 0]) #:invariant (<= i nn)
+                                    (when (< i nn)
+                                      (let-view #:mut ([nd (slice-at ns i)])
+                                        (raft-node-tick! nd t))
+                                      (recur (+! i 1)))))
+                                (sim-deliver-all! nodes 0 t)
+                                (recur (+! t 50))))
+                            (let ([target snap-target])
+                              (let-view ([(ns nn) (vec-slice nodes)])
+                                (loop ([i : u64 0] [ok : bool #t]) #:invariant (<= i nn)
+                                  (if (< i nn)
+                                      (let-view ([nd (slice-at ns i)])
+                                        (let ([is-l1 (= (raft-node-self-id nd) leader1)])
+                                          (recur (+! i 1)
+                                                 (and ok
+                                                      (>= (raft-node-commit-index nd) target)
+                                                      (if is-l1
+                                                          (and (= (raft-node-role nd) ROLE_FOLLOWER)
+                                                               (= (raft-node-compact-index nd) target))
+                                                          #t)))))
+                                      ok)))))))))))))))
+
+;; Regression test for Raft Figure 2 Rule 5:
+;; A follower with uncommitted conflicting entries at indices 1..2 (term 1) receives a
+;; delayed/empty AppendEntries(term=2, prev_log_index=0, entries=[], leader_commit=2).
+;; It MUST NOT advance commit_index past `prev_log_index + len(entries)` = 0!
+(define-test test-raft-reordered-ae-no-premature-commit
+  (let ([pv (vec-with-cap #:types (u64) 3)])
+    (vec-push! pv 1)
+    (vec-push! pv 2)
+    (vec-push! pv 3)
+    (var [fol : RaftNode
+           (let-view ([(ps pn) (vec-slice pv)])
+             (raft-node-new 2 ps pn 50 150 300 42 0))])
+    ;; Seed follower with two UNCOMMITTED entries (indices 1, 2, term 1)
+    (let ([ents1 (vec-new #:types (RaftLogEntry))])
+      (vec-push! ents1 (raft-entry-noop 1 1 1))
+      (vec-push! ents1 (raft-entry-noop 2 1 2))
+      (let ([ae1 (MsgAppendEntries 1 1 0 0 0 ents1)])
+        (handle-append-entries! fol ae1 100)))
+    (let ([c1 (raft-node-commit-index fol)]
+          [l1 (raft-node-last-log-index fol)])
+      ;; Now deliver delayed heartbeat from term-2 leader claiming leader_commit=2,
+      ;; but only verifying up through prev_log_index=0 with 0 entries!
+      (let ([ae2 (MsgAppendEntries 2 3 0 0 2 (vec-new #:types (RaftLogEntry)))])
+        (handle-append-entries! fol ae2 150))
+      (let ([c2 (raft-node-commit-index fol)])
+        ;; Now deliver valid AppendEntries verifying entry 1 in term 2 -> commit advances to 1 (not 2!)
+        (let ([ents3 (vec-new #:types (RaftLogEntry))])
+          (vec-push! ents3 (raft-entry-noop 1 2 10))
+          (let ([ae3 (MsgAppendEntries 2 3 0 0 2 ents3)])
+            (handle-append-entries! fol ae3 200)))
+        (let ([c3 (raft-node-commit-index fol)])
+          (and (= c1 0)
+               (= l1 2)
+               (= c2 0)
+               (= c3 1)))))))
