@@ -49,6 +49,7 @@
   tier-lookup
   tier-has-key?
   tier-cache-cold-meta!
+  tier-cache-cold-meta-checked!
   tier-build-flush-plan
   tier-build-checkpoint-payload)
 
@@ -85,7 +86,8 @@
 (define-struct FlushPlan
   [target-index : u64]
   [target-term  : u64]
-  [items        : (Vec FlushItem)])
+  [items        : (Vec FlushItem)]
+  [base-metas   : (Vec MetaEtagPair)])
 
 ;; ============================================================================
 ;; ETag Helpers
@@ -197,6 +199,7 @@
       (TierLookup LOOKUP_MISS (bytes-empty) (bytes-empty)))))
 
 ;; Populate the body of a `TSTATE_META_ONLY` entry after fetching its bytes from S3.
+;; Legacy unchecked helper kept for internal tests.
 (define-fn (tier-cache-cold-meta! [t : (Mut TierState)]
                                   [key : (Ref Bytes)]
                                   [data : (Ref Bytes)]) -> bool
@@ -210,6 +213,42 @@
               #t)
             #f))
       #f)))
+
+;; TOCTOU-safe cold-meta cache population:
+;;   - If key is still TSTATE_META_ONLY: verify fetched `s3-etag` matches tracked `v.s3-etag`
+;;     before caching & returning LOOKUP_HIT with `(v.hot-etag, data)`. On ETag mismatch
+;;     (S3 moved ahead while GET was in flight), return LOOKUP_MISS without poisoning cache.
+;;   - If key already moved to TSTATE_PRESENT concurrently: return fresh `(v.hot-etag, v.data)`.
+;;   - If key was deleted concurrently: return LOOKUP_DELETED.
+(define-fn (tier-cache-cold-meta-checked! [t : (Mut TierState)]
+                                          [key : (Ref Bytes)]
+                                          [s3-etag : (Ref Bytes)]
+                                          [data : (Ref Bytes)]) -> TierLookup
+  (let-view #:mut ([m (field t objects)])
+    (hashmap-with-mut #:types (Bytes TierObj TierLookup) m key bytes-hash64 bytes-eq
+      (lambda ([v : (Mut TierObj)])
+        (let ([st (field v state)])
+          (cond
+            [(= st TSTATE_PRESENT)
+             (TierLookup LOOKUP_HIT
+                         (bytes-clone (field v hot-etag))
+                         (bytes-clone (field v data)))]
+            [(= st TSTATE_DELETED)
+             (TierLookup LOOKUP_DELETED (bytes-empty) (bytes-empty))]
+            [else
+             ;; TSTATE_META_ONLY: verify S3 ETag matches before trusting fetched bytes!
+             (let ([etag-ok (and (> (bytes-len s3-etag) 0)
+                                 (> (bytes-len (field v s3-etag)) 0)
+                                 (tier-etag-eq-normalized (field v s3-etag) s3-etag))])
+               (if etag-ok
+                   (begin
+                     (set-field! v data (bytes-clone data))
+                     (set-field! v state TSTATE_PRESENT)
+                     (TierLookup LOOKUP_HIT
+                                 (bytes-clone (field v hot-etag))
+                                 (bytes-clone data)))
+                   (TierLookup LOOKUP_MISS (bytes-empty) (bytes-empty))))])))
+      (TierLookup LOOKUP_MISS (bytes-empty) (bytes-empty)))))
 
 ;; ============================================================================
 ;; Applying Checkpoint & S3 Snapshot Install
@@ -472,19 +511,35 @@
 ;;   Phase 2: Branch manifests (`meta/heads/*`) via CAS PUT
 ;;   Phase 3: Main manifest (`meta/head`) & `meta/registry` via CAS PUT
 ;;   Phase 4: Tombstone `DELETE`s (only after all manifests stop referencing them)
+;;
+;; Also snapshots clean mutable meta descriptors (`base-metas`) AT `target-idx` so
+;; `tier-build-checkpoint-payload` never leaks post-`target-idx` hot_etags if concurrent
+;; writes land while the S3 upload is in flight!
 (define-fn (tier-build-flush-plan [t : (Ref TierState)]) -> FlushPlan
   (let ([p1 (vec-new #:types (FlushItem))]
         [p2 (vec-new #:types (FlushItem))]
         [p3 (vec-new #:types (FlushItem))]
         [p4 (vec-new #:types (FlushItem))]
+        [base-metas (vec-new #:types (MetaEtagPair))]
         [target-idx (field t last-applied)]
         [target-trm (field t last-applied-term)])
     (let-view ([m (field t objects)])
       (hashmap-for-each m
         (lambda ([k : (Ref Bytes)] [v : (Ref TierObj)])
-          (when (and (= (field v dirty) 1) (<= (field v mod-index) target-idx))
-            (let ([st (field v state)]
-                  [kk (field v key-kind)])
+          (let ([st (field v state)]
+                [kk (field v key-kind)])
+            ;; Snapshot clean, live S3-backed mutable meta keys at target-idx
+            (when (and (key-is-mutable-meta? kk)
+                       (!= st TSTATE_DELETED)
+                       (= (field v dirty) 0)
+                       (= (field v s3-exists) 1)
+                       (<= (field v mod-index) target-idx))
+              (vec-push! base-metas
+                (MetaEtagPair (bytes-clone k)
+                              (bytes-clone (field v hot-etag))
+                              (bytes-clone (field v s3-etag))
+                              (trunc u8 1))))
+            (when (and (= (field v dirty) 1) (<= (field v mod-index) target-idx))
               (cond
                 [(and (= st TSTATE_DELETED) (= (field v s3-exists) 1))
                  (vec-push! p4 (FlushItem (trunc u8 4) FLUSH_ACT_DELETE kk (trunc u8 1)
@@ -528,13 +583,11 @@
       (append-flush-vec! all p2)
       (append-flush-vec! all p3)
       (append-flush-vec! all p4)
-      (FlushPlan target-idx target-trm all))))
+      (FlushPlan target-idx target-trm all base-metas))))
 
-;; Snapshot all currently tracked mutable meta keys (plus any updated S3 ETags) into
-;; a `CheckpointPayload` ready for `OP_S3_CHECKPOINT` or `MSG_INSTALL_S3_SNAP`.
-(define-fn (tier-build-checkpoint-payload [t : (Ref TierState)]
-                                          [flushed-index : u64]
-                                          [flushed-term : u64]
+;; Build a `CheckpointPayload` strictly from `plan` (as of `plan.target-index`) +
+;; `updated` S3 ETags from this flush — NEVER touching post-flush live `TierState`!
+(define-fn (tier-build-checkpoint-payload [plan : (Ref FlushPlan)]
                                           [updated : (Ref (Vec MetaEtagPair))]) -> CheckpointPayload
   (let ([out (vec-new #:types (MetaEtagPair))])
     ;; First copy all explicitly updated meta pairs from this flush
@@ -544,29 +597,27 @@
           (let-view ([u (slice-at us i)])
             (vec-push! out (meta-etag-pair-clone u)))
           (recur (+! i 1)))))
-    ;; Also carry forward any clean mutable meta keys already known in TierState not in `updated`
-    (let-view ([m (field t objects)])
-      (hashmap-for-each m
-        (lambda ([k : (Ref Bytes)] [v : (Ref TierObj)])
-          (when (and (key-is-mutable-meta? (field v key-kind))
-                     (!= (field v state) TSTATE_DELETED)
-                     (= (field v s3-exists) 1))
-            (let ([already : bool
-                    (let-view ([(us un) (vec-slice updated)])
-                      (loop ([j : u64 0]) #:invariant (<= j un)
-                        (if (< j un)
-                            (let-view ([u (slice-at us j)])
-                              (if (bytes-eq k (field u key))
-                                  #t
-                                  (recur (+! j 1))))
-                            #f)))])
-              (unless already
-                (vec-push! out (MetaEtagPair (bytes-clone k)
-                                             (bytes-clone (field v hot-etag))
-                                             (bytes-clone (field v s3-etag))
-                                             (trunc u8 1))))))
-          (void))))
-    (CheckpointPayload flushed-index flushed-term out)))
+    ;; Carry forward clean mutable meta keys snapshotted in `plan.base-metas` at `target-index`
+    (let-view ([bm (field plan base-metas)])
+      (let-view ([(bs bn) (vec-slice bm)])
+        (loop ([i : u64 0]) #:invariant (<= i bn)
+          (when (< i bn)
+            (let-view ([p (slice-at bs i)])
+              (let ([already : bool
+                      (let-view ([(us un) (vec-slice updated)])
+                        (loop ([j : u64 0]) #:invariant (<= j un)
+                          (if (< j un)
+                              (let-view ([u (slice-at us j)])
+                                (if (bytes-eq (field p key) (field u key))
+                                    #t
+                                    (recur (+! j 1))))
+                              #f)))])
+                (unless already
+                  (vec-push! out (meta-etag-pair-clone p)))))
+            (recur (+! i 1))))))
+    (CheckpointPayload (field plan target-index)
+                       (field plan target-term)
+                       out)))
 
 ;; ============================================================================
 ;; Unit Tests (`bedrockc test raft/tier.rkt`)
@@ -627,7 +678,7 @@
                                          (bytes-clone (field r4 new-etag))
                                          (bytes-from-u8 (trunc u8 90))
                                          (trunc u8 1)))
-            (let* ([cp (tier-build-checkpoint-payload ts 6 1 upd)]
+            (let* ([cp (tier-build-checkpoint-payload plan upd)]
                    [cp-bytes (encode-checkpoint-payload cp)]
                    [e5 (raft-entry-new 7 1 OP_S3_CHECKPOINT (trunc u8 0) 7 (bytes-empty) (bytes-empty) (bytes-empty) cp-bytes)]
                    [r5 (tier-apply-entry! ts e5)]
@@ -645,3 +696,67 @@
                    (= (field lu-seg kind) LOOKUP_MISS)   ;; immutable segment evicted after S3 flush!
                    (= (field lu-head kind) LOOKUP_HIT)   ;; mutable meta/head retained cleanly!
                    (= (tier-dirty-count ts) 0)))))))))
+
+;; Regression test for Bug #1: concurrent mutation to a clean branch head while an S3 flush
+;; is in flight MUST NOT leak the post-target_idx hot_etag into the target_idx checkpoint!
+(define-test test-tier-concurrent-branch-write-checkpoint-no-skew
+  (var [leader : TierState (tier-state-new)])
+  (var [follower : TierState (tier-state-new)])
+  (let* ([khead-arr : (Array u8 16) (array-make 109 101 116 97 47 104 101 97 100 0 0 0 0 0 0 0)]   ;; "meta/head"
+         [kbr-arr   : (Array u8 16) (array-make 109 101 116 97 47 104 101 97 100 115 47 97 0 0 0 0)] ;; "meta/heads/a"
+         [khead (test-mk-bytes khead-arr 9)]
+         [kbr   (test-mk-bytes kbr-arr 12)]
+         [d1    (bytes-from-u8 (trunc u8 1))]
+         [d2    (bytes-from-u8 (trunc u8 2))]
+         [d3    (bytes-from-u8 (trunc u8 3))])
+    ;; Index 1: create meta/heads/a -> flush & checkpoint at index 1 (s3_exists=1, clean)
+    (let* ([e1 (raft-entry-new 1 1 OP_CAS_OBJ (trunc u8 0) 1 (bytes-clone kbr) (bytes-empty) (bytes-empty) (bytes-clone d1))]
+           [r1 (tier-apply-entry! leader e1)]
+           [plan1 (tier-build-flush-plan leader)]
+           [upd1 (vec-new #:types (MetaEtagPair))])
+      (vec-push! upd1 (MetaEtagPair (bytes-clone kbr) (bytes-clone (field r1 new-etag)) (bytes-from-u8 (trunc u8 66)) (trunc u8 1)))
+      (let* ([cp1 (tier-build-checkpoint-payload plan1 upd1)]
+             [e2 (raft-entry-new 2 1 OP_S3_CHECKPOINT (trunc u8 0) 2 (bytes-empty) (bytes-empty) (bytes-empty) (encode-checkpoint-payload cp1))]
+             [_r2 (tier-apply-entry! leader e2)]
+             ;; Index 3: mutate meta/head, build FlushPlan at target_idx = 3 (meta/heads/a is clean at r-1-1)
+             [e3 (raft-entry-new 3 1 OP_CAS_OBJ (trunc u8 0) 3 (bytes-clone khead) (bytes-empty) (bytes-empty) (bytes-clone d2))]
+             [r3 (tier-apply-entry! leader e3)]
+             [plan2 (tier-build-flush-plan leader)]
+             ;; Index 4 (WHILE flush2 IS IN FLIGHT!): CAS meta/heads/a from r-1-1 -> r-1-4!
+             [e4 (raft-entry-new 4 1 OP_CAS_OBJ (trunc u8 0) 4 (bytes-clone kbr) (bytes-clone (field r1 new-etag)) (bytes-empty) (bytes-clone d3))]
+             [r4 (tier-apply-entry! leader e4)]
+             ;; Flush2 finishes and builds CheckpointPayload for target_idx = 3
+             [upd2 (vec-new #:types (MetaEtagPair))])
+        (vec-push! upd2 (MetaEtagPair (bytes-clone khead) (bytes-clone (field r3 new-etag)) (bytes-from-u8 (trunc u8 67)) (trunc u8 1)))
+        (let ([cp2 (tier-build-checkpoint-payload plan2 upd2)])
+          ;; Lagging follower installs S3 snapshot at snap_index = 3, then replays index 4!
+          (tier-install-s3-snapshot! follower 3 1 cp2)
+          (let ([rf4 (tier-apply-entry! follower e4)])
+            (and (= (field r4 status) OBJ_OK)
+                 (= (field rf4 status) OBJ_OK)
+                 (bytes-eq (field r4 new-etag) (field rf4 new-etag)))))))))
+
+;; Regression test for Bug #2: TOCTOU S3 ETag verification on TSTATE_META_ONLY cold fetch.
+(define-test test-tier-cold-meta-etag-check
+  (var [ts : TierState (tier-state-new)])
+  (let* ([khead-arr : (Array u8 16) (array-make 109 101 116 97 47 104 101 97 100 0 0 0 0 0 0 0)]
+         [khead (test-mk-bytes khead-arr 9)]
+         [cp (checkpoint-payload-new 5 1)])
+    (let-view #:mut ([ms (field cp metas)])
+      (vec-push! ms (MetaEtagPair (bytes-clone khead)
+                                  (bytes-from-u8 (trunc u8 104)) ;; hot="h"
+                                  (bytes-from-u8 (trunc u8 83))  ;; s3="S"
+                                  (trunc u8 1))))
+    (tier-install-s3-snapshot! ts 5 1 cp)
+    ;; 1. Mismatched S3 ETag ("X") MUST be rejected (LOOKUP_MISS) without poisoning TSTATE_META_ONLY!
+    (let* ([bad-lu (tier-cache-cold-meta-checked! ts khead (bytes-from-u8 (trunc u8 88)) (bytes-from-u8 (trunc u8 9)))]
+           ;; 2. Matching S3 ETag ("S") caches body & returns LOOKUP_HIT with hot-etag "h"
+           [ok-lu  (tier-cache-cold-meta-checked! ts khead (bytes-from-u8 (trunc u8 83)) (bytes-from-u8 (trunc u8 7)))]
+           ;; 3. Once TSTATE_PRESENT, another late cold fetch returns the live cached body (7), not stale (99)
+           [late-lu (tier-cache-cold-meta-checked! ts khead (bytes-from-u8 (trunc u8 88)) (bytes-from-u8 (trunc u8 99)))])
+      (and (= (field bad-lu kind) LOOKUP_MISS)
+           (= (field ok-lu kind) LOOKUP_HIT)
+           (= (bytes-get (field ok-lu hot-etag) 0) 104)
+           (= (bytes-get (field ok-lu data) 0) 7)
+           (= (field late-lu kind) LOOKUP_HIT)
+           (= (bytes-get (field late-lu data) 0) 7)))))

@@ -33,6 +33,8 @@
   MSG_APPEND_ENTRIES_RESP
   MSG_INSTALL_S3_SNAP
   MSG_INSTALL_S3_SNAP_RESP
+  MSG_PRE_VOTE
+  MSG_PRE_VOTE_RESP
   ;; WAL record kinds
   WAL_REC_ENTRY
   WAL_REC_TRUNCATE
@@ -74,6 +76,7 @@
   ACT_PERSIST_COMPACT
   ACT_COMMIT_ADVANCED
   ACT_S3_SNAP_INSTALLED
+  ACT_READ_INDEX_READY
   ;; Data structures
   MetaEtagPair
   meta-etag-pair-clone
@@ -91,6 +94,7 @@
   raft-action-persist-compact
   raft-action-commit
   raft-action-snap-installed
+  raft-action-read-ready
   RaftApplyResult
   FlushItem
   flush-item-clone
@@ -122,6 +126,8 @@
 (define-const MSG_APPEND_ENTRIES_RESP  : u8 4)
 (define-const MSG_INSTALL_S3_SNAP      : u8 5)
 (define-const MSG_INSTALL_S3_SNAP_RESP : u8 6)
+(define-const MSG_PRE_VOTE             : u8 7)
+(define-const MSG_PRE_VOTE_RESP        : u8 8)
 
 (define-const WAL_REC_ENTRY    : u8 1)
 (define-const WAL_REC_TRUNCATE : u8 2)
@@ -173,6 +179,7 @@
 (define-const ACT_COMMIT_ADVANCED   : u8 6)
 (define-const ACT_S3_SNAP_INSTALLED : u8 7)
 (define-const ACT_PERSIST_CHECKPOINT : u8 8)
+(define-const ACT_READ_INDEX_READY   : u8 9)
 
 ;; ============================================================================
 ;; Data Structures
@@ -285,6 +292,9 @@
 
 (define-fn (raft-action-snap-installed [sidx : u64] [sterm : u64] [cp-bytes : Bytes]) -> RaftAction
   (RaftAction ACT_S3_SNAP_INSTALLED 0 sidx sterm cp-bytes))
+
+(define-fn (raft-action-read-ready [req-id : u64] [read-index : u64]) -> RaftAction
+  (RaftAction ACT_READ_INDEX_READY 0 req-id read-index (bytes-empty)))
 
 ;; Result of applying a single committed Raft entry to TierState.
 (define-struct RaftApplyResult

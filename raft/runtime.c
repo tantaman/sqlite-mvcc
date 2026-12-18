@@ -69,6 +69,7 @@
 #define R_ACT_COMMIT_ADVANCED    6u
 #define R_ACT_S3_SNAP_INSTALLED  7u
 #define R_ACT_PERSIST_CHECKPOINT 8u
+#define R_ACT_READ_INDEX_READY   9u
 
 #define R_LOOKUP_MISS      0u
 #define R_LOOKUP_HIT       1u
@@ -124,7 +125,11 @@ static int sync_parent_dir(const char *dir) {
     int dfd = open(dir, O_RDONLY);
     if (dfd < 0) return -1;
     int rc = fsync(dfd);
+    int saved = errno;
     close(dfd);
+    if (rc != 0 && (saved == EINVAL || saved == EROFS || saved == EBADF)) {
+        return 0; /* Filesystem does not support directory fsync */
+    }
     return rc;
 }
 
@@ -166,7 +171,9 @@ static int atomic_write_file(const char *dir, const char *final_path,
         unlink(tmp_path);
         return -1;
     }
-    (void)sync_parent_dir(dir);
+    if (sync_parent_dir(dir) != 0) {
+        return -1;
+    }
     return 0;
 }
 
@@ -291,6 +298,17 @@ typedef struct PendingProp {
     struct PendingProp *next;
 } PendingProp;
 
+typedef struct PendingRead {
+    uint64_t            req_id;
+    uint64_t            read_index;
+    uint64_t            deadline_ms;
+    int                 quorum_confirmed;
+    int                 done;
+    int                 status;
+    pthread_cond_t     *cv;
+    struct PendingRead *next;
+} PendingRead;
+
 typedef struct DoneCallback {
     db_obj_complete_cb   cb;
     void                *cb_ctx;
@@ -301,17 +319,20 @@ typedef struct DoneCallback {
 } DoneCallback;
 
 typedef struct PeerOut {
-    uint64_t node_id;
-    char     host[256];
-    uint16_t port;
-    int      fd;
-    int      connecting;
-    uint32_t ev_mask;
-    uint8_t *buf;
-    size_t   len;
-    size_t   cap;
-    size_t   off;
-    uint64_t last_try_ms;
+    uint64_t                node_id;
+    char                    host[256];
+    uint16_t                port;
+    struct sockaddr_storage addr;
+    socklen_t               addr_len;
+    int                     addr_valid;
+    int                     fd;
+    int                     connecting;
+    uint32_t                ev_mask;
+    uint8_t                *buf;
+    size_t                  len;
+    size_t                  cap;
+    size_t                  off;
+    uint64_t                last_try_ms;
 } PeerOut;
 
 typedef struct InboundConn {
@@ -351,6 +372,8 @@ struct RaftNodeHandle {
     uint64_t        next_req_id;
     PendingProp    *pending_head;
     PendingProp    *pending_tail;
+    PendingRead    *read_head;
+    PendingRead    *read_tail;
 
     /* Stats counters guarded by `mu` */
     uint64_t        s3_flush_ok;
@@ -384,10 +407,13 @@ struct RaftNodeHandle {
     DoneCallback   *cb_tail;
 
     /* Follower attached engine head-notification mailbox -> notify_thread */
+    pthread_mutex_t notify_exec_mu; /* guards attached_engine lifetime across callbacks & detach */
     pthread_mutex_t notify_mu;
     pthread_cond_t  notify_cv;
     db_engine      *attached_engine;
+    int             has_attached;
     int             has_pending_head;
+    int             has_pending_sync;
     uint8_t         pending_head_bytes[4096];
     char            pending_head_etag[256];
     uint64_t        pending_head_etag_len;
@@ -470,7 +496,7 @@ static void enqueue_head_notify(RaftNodeHandle *n,
                                 const char *etag, uint64_t etag_len) {
     if (!head_bytes || head_len != 4096) return;
     pthread_mutex_lock(&n->notify_mu);
-    if (n->attached_engine != NULL) {
+    if (n->has_attached) {
         memcpy(n->pending_head_bytes, head_bytes, 4096);
         uint64_t take = etag_len > 255 ? 255 : etag_len;
         if (etag && take > 0) memcpy(n->pending_head_etag, etag, (size_t)take);
@@ -480,6 +506,75 @@ static void enqueue_head_notify(RaftNodeHandle *n,
         pthread_cond_signal(&n->notify_cv);
     }
     pthread_mutex_unlock(&n->notify_mu);
+}
+
+static void enqueue_sync_notify(RaftNodeHandle *n) {
+    pthread_mutex_lock(&n->notify_mu);
+    if (n->has_attached) {
+        n->has_pending_sync = 1;
+        pthread_cond_signal(&n->notify_cv);
+    }
+    pthread_mutex_unlock(&n->notify_mu);
+}
+
+static void fail_all_reads_locked(RaftNodeHandle *n, int status) {
+    PendingRead *r = n->read_head;
+    n->read_head = NULL;
+    n->read_tail = NULL;
+    while (r) {
+        PendingRead *next = r->next;
+        r->status = status;
+        r->done = 1;
+        if (r->cv) pthread_cond_broadcast(r->cv);
+        r = next;
+    }
+}
+
+static void fail_timed_out_reads_locked(RaftNodeHandle *n, uint64_t now) {
+    PendingRead **pp = &n->read_head;
+    PendingRead *prev = NULL;
+    while (*pp) {
+        PendingRead *cur = *pp;
+        if (now >= cur->deadline_ms) {
+            *pp = cur->next;
+            if (n->read_tail == cur) n->read_tail = prev;
+            cur->status = DB_OBJ_ERR;
+            cur->done = 1;
+            if (cur->cv) pthread_cond_broadcast(cur->cv);
+        } else {
+            prev = cur;
+            pp = &cur->next;
+        }
+    }
+}
+
+static void mark_read_confirmed_locked(RaftNodeHandle *n, uint64_t req_id, uint64_t read_index) {
+    for (PendingRead *r = n->read_head; r != NULL; r = r->next) {
+        if (r->req_id == req_id) {
+            r->quorum_confirmed = 1;
+            r->read_index = read_index;
+            return;
+        }
+    }
+}
+
+static void resolve_ready_reads_locked(RaftNodeHandle *n) {
+    uint64_t applied = raft_br_node_last_applied(n->raft);
+    PendingRead **pp = &n->read_head;
+    PendingRead *prev = NULL;
+    while (*pp) {
+        PendingRead *cur = *pp;
+        if (cur->quorum_confirmed && applied >= cur->read_index) {
+            *pp = cur->next;
+            if (n->read_tail == cur) n->read_tail = prev;
+            cur->status = DB_OBJ_OK;
+            cur->done = 1;
+            if (cur->cv) pthread_cond_broadcast(cur->cv);
+        } else {
+            prev = cur;
+            pp = &cur->next;
+        }
+    }
 }
 
 static void fail_all_pending_locked(RaftNodeHandle *n, int status) {
@@ -569,6 +664,7 @@ static void trigger_disk_fault_locked(RaftNodeHandle *n) {
     atomic_store_explicit(&n->disk_faulted, 1, memory_order_release);
     atomic_store_explicit(&n->stopping, 1, memory_order_release);
     fail_all_pending_locked(n, DB_OBJ_ERR);
+    fail_all_reads_locked(n, DB_OBJ_ERR);
     wake_io_thread(n);
 }
 
@@ -656,6 +752,11 @@ static void execute_actions_and_apply_locked(RaftNodeHandle *n) {
                 uint64_t sterm = raft_br_actions_arg1(acts, i);
                 (void)raft_br_tier_install_s3_snap(n->tier, sidx, sterm,
                                                    safe_ptr(pbuf, plen), plen);
+                enqueue_sync_notify(n);
+            } else if (kind == R_ACT_READ_INDEX_READY) {
+                uint64_t rid = raft_br_actions_arg0(acts, i);
+                uint64_t ridx = raft_br_actions_arg1(acts, i);
+                mark_read_confirmed_locked(n, rid, ridx);
             } else if (kind == R_ACT_COMMIT_ADVANCED) {
                 need_apply = 1;
             } else if (kind == R_ACT_SEND_RPC) {
@@ -674,8 +775,9 @@ static void execute_actions_and_apply_locked(RaftNodeHandle *n) {
             return;
         }
 
-        if (raft_br_node_role(n->raft) != R_ROLE_LEADER && n->pending_head != NULL) {
-            fail_all_pending_locked(n, DB_OBJ_ERR);
+        if (raft_br_node_role(n->raft) != R_ROLE_LEADER) {
+            if (n->pending_head != NULL) fail_all_pending_locked(n, DB_OBJ_ERR);
+            if (n->read_head != NULL) fail_all_reads_locked(n, DB_OBJ_ERR);
         }
 
         if (need_apply || raft_br_node_commit_index(n->raft) > raft_br_node_last_applied(n->raft)) {
@@ -735,10 +837,92 @@ static void execute_actions_and_apply_locked(RaftNodeHandle *n) {
                     pthread_mutex_unlock(&n->flush_mu);
                 }
             }
-        } else if (nacts == 0) {
-            break;
+            resolve_ready_reads_locked(n);
+        } else {
+            resolve_ready_reads_locked(n);
+            if (nacts == 0) break;
         }
     }
+}
+
+/* Raft §8 zero-WAL ReadIndex waiter (confirms leadership via quorum heartbeat, waits
+ * until local TierState has applied through `read_index`, writing 0 bytes to raft.wal). */
+static int read_index_sync(RaftNodeHandle *n, uint32_t timeout_ms) {
+    pthread_cond_t cv;
+    pthread_cond_init(&cv, NULL);
+
+    PendingRead rd;
+    memset(&rd, 0, sizeof(rd));
+    rd.cv = &cv;
+
+    pthread_mutex_lock(&n->mu);
+    if (atomic_load_explicit(&n->stopping, memory_order_acquire) != 0 ||
+        atomic_load_explicit(&n->disk_faulted, memory_order_acquire) != 0 ||
+        raft_br_node_role(n->raft) != R_ROLE_LEADER) {
+        pthread_mutex_unlock(&n->mu);
+        pthread_cond_destroy(&cv);
+        return DB_OBJ_ERR;
+    }
+
+    uint64_t now = mono_ms();
+    rd.req_id = ++n->next_req_id;
+    rd.deadline_ms = now + (timeout_ms > 0 ? timeout_ms : n->propose_timeout_ms);
+
+    if (n->read_tail) n->read_tail->next = &rd;
+    else n->read_head = &rd;
+    n->read_tail = &rd;
+
+    if (!raft_br_node_read_index(n->raft, rd.req_id, now)) {
+        PendingRead **pp = &n->read_head;
+        PendingRead *prev = NULL;
+        while (*pp) {
+            if (*pp == &rd) {
+                *pp = rd.next;
+                if (n->read_tail == &rd) n->read_tail = prev;
+                break;
+            }
+            prev = *pp;
+            pp = &(*pp)->next;
+        }
+        pthread_mutex_unlock(&n->mu);
+        pthread_cond_destroy(&cv);
+        return DB_OBJ_ERR;
+    }
+
+    execute_actions_and_apply_locked(n);
+
+    while (!rd.done) {
+        if (atomic_load_explicit(&n->stopping, memory_order_acquire) != 0 ||
+            atomic_load_explicit(&n->disk_faulted, memory_order_acquire) != 0) {
+            PendingRead **pp = &n->read_head;
+            PendingRead *prev = NULL;
+            while (*pp) {
+                if (*pp == &rd) {
+                    *pp = rd.next;
+                    if (n->read_tail == &rd) n->read_tail = prev;
+                    break;
+                }
+                prev = *pp;
+                pp = &(*pp)->next;
+            }
+            rd.status = DB_OBJ_ERR;
+            rd.done = 1;
+            break;
+        }
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 15000000L; /* 15ms poll step */
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+        pthread_cond_timedwait(&cv, &n->mu, &ts);
+        fail_timed_out_reads_locked(n, mono_ms());
+    }
+    int st = rd.status;
+    pthread_mutex_unlock(&n->mu);
+    pthread_cond_destroy(&cv);
+    return st;
 }
 
 /* =========================================================================
@@ -846,8 +1030,6 @@ static int run_one_s3_flush(RaftNodeHandle *n) {
     pthread_mutex_unlock(&n->mu);
 
     uint64_t nitems = raft_br_flush_plan_len(plan);
-    uint64_t target_idx = raft_br_flush_plan_target_index(plan);
-    uint64_t target_term = raft_br_flush_plan_target_term(plan);
 
     if (nitems == 0) {
         raft_br_flush_plan_free(plan);
@@ -1025,10 +1207,9 @@ static int run_one_s3_flush(RaftNodeHandle *n) {
     int result = -1;
     if (!failed) {
         /* Phase 5: Commit OP_S3_CHECKPOINT into Raft so all nodes update s3_etags,
-         * evict clean immutable segments, and compact raft.wal <= target_idx! */
-        pthread_mutex_lock(&n->mu);
-        BytesBox *cp_box = raft_br_tier_encode_checkpoint(n->tier, target_idx, target_term, cpb);
-        pthread_mutex_unlock(&n->mu);
+         * evict clean immutable segments, and compact raft.wal <= target_idx!
+         * Built strictly from `plan` (as of `target_idx`), never post-flush live TierState. */
+        BytesBox *cp_box = raft_br_tier_encode_checkpoint(plan, cpb);
 
         uint64_t clen = raft_br_bytes_len(cp_box);
         uint8_t *cbuf = clen > 0 ? (uint8_t *)malloc((size_t)clen) : NULL;
@@ -1078,16 +1259,43 @@ typedef struct MetaOnlyRelay {
 static void meta_only_relay_cb(void *cb_ctx, int status,
                                const uint8_t *data, uint64_t len,
                                const char *etag, uint64_t etag_len) {
-    (void)etag;
-    (void)etag_len;
     MetaOnlyRelay *r = (MetaOnlyRelay *)cb_ctx;
     if (status == DB_OBJ_OK && data && len > 0) {
         pthread_mutex_lock(&r->node->mu);
-        (void)raft_br_tier_cache_cold_meta(r->node->tier,
-                                           (const uint8_t *)r->key, r->klen,
-                                           data, len);
+        TierLookup *lu = raft_br_tier_cache_cold_meta_checked(
+            r->node->tier,
+            (const uint8_t *)r->key, r->klen,
+            safe_ptr((const uint8_t *)etag, etag_len), etag_len,
+            data, len);
         pthread_mutex_unlock(&r->node->mu);
-        r->cb(r->cb_ctx, DB_OBJ_OK, data, len, r->hot_etag, r->hot_etag_len);
+
+        uint8_t lkind = raft_br_lookup_kind(lu);
+        if (lkind == R_LOOKUP_HIT) {
+            char ret_etag[256];
+            uint64_t relen = raft_br_lookup_etag_len(lu);
+            if (relen > 255) relen = 255;
+            if (relen > 0) raft_br_lookup_copy_etag(lu, (uint8_t *)ret_etag, relen);
+            ret_etag[relen] = '\0';
+
+            uint64_t rdlen = raft_br_lookup_data_len(lu);
+            uint8_t *rbuf = rdlen > 0 ? (uint8_t *)malloc((size_t)rdlen) : NULL;
+            if (rdlen > 0 && !rbuf) {
+                raft_br_lookup_free(lu);
+                r->cb(r->cb_ctx, DB_OBJ_ERR, NULL, 0, NULL, 0);
+            } else {
+                if (rdlen > 0) raft_br_lookup_copy_data(lu, rbuf, rdlen);
+                raft_br_lookup_free(lu);
+                r->cb(r->cb_ctx, DB_OBJ_OK, rbuf, rdlen, relen > 0 ? ret_etag : NULL, relen);
+                free(rbuf);
+            }
+        } else if (lkind == R_LOOKUP_DELETED) {
+            raft_br_lookup_free(lu);
+            r->cb(r->cb_ctx, DB_OBJ_NOT_FOUND, NULL, 0, NULL, 0);
+        } else {
+            /* S3 ETag drifted while cold GET was in flight -> fail cleanly so caller retries */
+            raft_br_lookup_free(lu);
+            r->cb(r->cb_ctx, DB_OBJ_ERR, NULL, 0, NULL, 0);
+        }
     } else {
         r->cb(r->cb_ctx, status, NULL, 0, NULL, 0);
     }
@@ -1268,10 +1476,12 @@ static int submit_write_proposal(RaftNodeHandle *n, uint8_t op, uint8_t flags,
     uint64_t base_s3_elen = 0;
     base_s3_etag[0] = '\0';
 
-    /* If modifying a pre-existing cold S3 key (not yet tracked in TierState) with an explicit
-     * If-Match ETag, probe S3 once outside `n->mu` to seed `base_s3_etag`.
-     * Steady-state hot keys and create-only segments NEVER touch S3 on the write path! */
-    if (op == R_OP_CAS_OBJ && exp_etag && elen > 0) {
+    /* If modifying a cold S3 key (not yet tracked in TierState) with an explicit If-Match
+     * ETag OR a create-only CAS on a mutable meta key (cold-bucket bootstrap protection),
+     * probe S3 once outside `n->mu` to seed `base_s3_exists`/`base_s3_etag`.
+     * Steady-state hot keys and create-only immutable segments NEVER touch S3 on write! */
+    if (op == R_OP_CAS_OBJ &&
+        ((exp_etag && elen > 0) || raft_br_key_is_mutable_meta((const uint8_t *)key, klen))) {
         pthread_mutex_lock(&n->mu);
         int has = raft_br_tier_has_key(n->tier, (const uint8_t *)key, klen);
         pthread_mutex_unlock(&n->mu);
@@ -1402,28 +1612,68 @@ static int set_nonblock_nodelay(int fd) {
     return 0;
 }
 
-static int bind_listen_socket(const char *host, uint16_t port) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    set_nonblock_nodelay(fd);
+static int resolve_host_port(const char *host, uint16_t port,
+                             struct sockaddr_storage *out_addr, socklen_t *out_len) {
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_ADDRCONFIG;
 
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    if (!host || !host[0] || strcmp(host, "0.0.0.0") == 0) {
-        addr.sin_addr.s_addr = INADDR_ANY;
-    } else if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
-        close(fd);
+    struct addrinfo *res = NULL;
+    if (getaddrinfo((host && host[0]) ? host : "127.0.0.1", port_str, &hints, &res) != 0 || !res) {
+        hints.ai_flags = 0;
+        if (getaddrinfo((host && host[0]) ? host : "127.0.0.1", port_str, &hints, &res) != 0 || !res) {
+            return -1;
+        }
+    }
+    int ok = -1;
+    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        if (ai->ai_addrlen <= sizeof(*out_addr)) {
+            memset(out_addr, 0, sizeof(*out_addr));
+            memcpy(out_addr, ai->ai_addr, ai->ai_addrlen);
+            *out_len = (socklen_t)ai->ai_addrlen;
+            ok = 0;
+            break;
+        }
+    }
+    freeaddrinfo(res);
+    return ok;
+}
+
+static int bind_listen_socket(const char *host, uint16_t port) {
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+
+    const char *bind_host = (!host || !host[0] || strcmp(host, "0.0.0.0") == 0) ? NULL : host;
+    if (!bind_host) hints.ai_family = AF_INET;
+
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(bind_host, port_str, &hints, &res) != 0 || !res) {
         return -1;
     }
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
-        listen(fd, 32) != 0) {
+
+    int fd = -1;
+    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) continue;
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        set_nonblock_nodelay(fd);
+        if (bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && listen(fd, 32) == 0) {
+            break;
+        }
         close(fd);
-        return -1;
+        fd = -1;
     }
+    freeaddrinfo(res);
     return fd;
 }
 
@@ -1444,19 +1694,16 @@ static void peer_try_connect(RaftNodeHandle *n, PeerOut *p, uint64_t now) {
     if (now < p->last_try_ms + 30) return;
     p->last_try_ms = now;
 
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (!p->addr_valid) {
+        if (resolve_host_port(p->host, p->port, &p->addr, &p->addr_len) != 0) return;
+        p->addr_valid = 1;
+    }
+
+    int fd = socket(p->addr.ss_family, SOCK_STREAM, 0);
     if (fd < 0) return;
     set_nonblock_nodelay(fd);
 
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(p->port);
-    if (inet_pton(AF_INET, p->host, &addr.sin_addr) != 1) {
-        close(fd);
-        return;
-    }
-    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    int rc = connect(fd, (struct sockaddr *)&p->addr, p->addr_len);
     if (rc < 0 && errno != EINPROGRESS) {
         close(fd);
         return;
@@ -1674,6 +1921,7 @@ static void *io_thread_main(void *arg) {
             pthread_mutex_lock(&n->mu);
             raft_br_node_tick(n->raft, now);
             fail_timed_out_pending_locked(n, now);
+            fail_timed_out_reads_locked(n, now);
             execute_actions_and_apply_locked(n);
             pthread_mutex_unlock(&n->mu);
         }
@@ -1719,26 +1967,41 @@ static void *notify_thread_main(void *arg) {
         uint8_t hbytes[4096];
         char etag[256];
         uint64_t elen = 0;
-        db_engine *eng = NULL;
+        int do_head = 0;
+        int do_sync = 0;
 
         pthread_mutex_lock(&n->notify_mu);
-        while (!n->has_pending_head &&
+        while (!n->has_pending_head && !n->has_pending_sync &&
                atomic_load_explicit(&n->stopping, memory_order_acquire) == 0) {
             pthread_cond_wait(&n->notify_cv, &n->notify_mu);
         }
         int stop = atomic_load_explicit(&n->stopping, memory_order_acquire);
-        if (n->has_pending_head && n->attached_engine != NULL) {
+        if (n->has_pending_sync) {
+            do_sync = 1;
+            n->has_pending_sync = 0;
+        }
+        if (n->has_pending_head) {
             memcpy(hbytes, n->pending_head_bytes, 4096);
             elen = n->pending_head_etag_len;
             memcpy(etag, n->pending_head_etag, (size_t)elen + 1);
-            eng = n->attached_engine;
+            do_head = 1;
             n->has_pending_head = 0;
         }
         pthread_mutex_unlock(&n->notify_mu);
 
-        if (eng) {
-            int updated = 0;
-            (void)db_engine_apply_remote_head(eng, hbytes, 4096, etag, elen, &updated);
+        if (do_sync || do_head) {
+            pthread_mutex_lock(&n->notify_exec_mu);
+            db_engine *eng = n->attached_engine;
+            if (eng) {
+                int updated = 0;
+                if (do_sync) {
+                    (void)db_engine_sync_remote(eng, &updated);
+                }
+                if (do_head) {
+                    (void)db_engine_apply_remote_head(eng, hbytes, 4096, etag, elen, &updated);
+                }
+            }
+            pthread_mutex_unlock(&n->notify_exec_mu);
         }
         if (stop) break;
     }
@@ -1855,6 +2118,12 @@ int raft_node_start(const RaftNodeConfig *cfg, RaftNodeHandle **out) {
                  cfg->peers[i].host ? cfg->peers[i].host : "127.0.0.1");
         n->peers[i].port = cfg->peers[i].port;
         n->peers[i].fd = -1;
+        if (n->peers[i].port > 0 && cfg->peers[i].node_id != cfg->self_id) {
+            if (resolve_host_port(n->peers[i].host, n->peers[i].port,
+                                  &n->peers[i].addr, &n->peers[i].addr_len) == 0) {
+                n->peers[i].addr_valid = 1;
+            }
+        }
         peer_ids[i] = cfg->peers[i].node_id;
         if (cfg->peers[i].node_id == cfg->self_id) {
             snprintf(n->listen_host, sizeof(n->listen_host), "%s", n->peers[i].host);
@@ -1947,6 +2216,7 @@ int raft_node_start(const RaftNodeConfig *cfg, RaftNodeHandle **out) {
     pthread_mutex_init(&n->send_mu, NULL);
     pthread_mutex_init(&n->cb_mu, NULL);
     pthread_cond_init(&n->cb_cv, NULL);
+    pthread_mutex_init(&n->notify_exec_mu, NULL);
     pthread_mutex_init(&n->notify_mu, NULL);
     pthread_cond_init(&n->notify_cv, NULL);
     pthread_mutex_init(&n->flush_mu, NULL);
@@ -1989,6 +2259,7 @@ fail_threads:
     pthread_mutex_destroy(&n->send_mu);
     pthread_mutex_destroy(&n->cb_mu);
     pthread_cond_destroy(&n->cb_cv);
+    pthread_mutex_destroy(&n->notify_exec_mu);
     pthread_mutex_destroy(&n->notify_mu);
     pthread_cond_destroy(&n->notify_cv);
     pthread_mutex_destroy(&n->flush_mu);
@@ -2023,10 +2294,13 @@ void raft_node_stop(RaftNodeHandle *n) {
 
         wake_io_thread(n);
 
-        pthread_mutex_lock(&n->notify_mu);
+        pthread_mutex_lock(&n->notify_exec_mu);
         n->attached_engine = NULL;
+        pthread_mutex_lock(&n->notify_mu);
+        n->has_attached = 0;
         pthread_cond_broadcast(&n->notify_cv);
         pthread_mutex_unlock(&n->notify_mu);
+        pthread_mutex_unlock(&n->notify_exec_mu);
 
         /* Join flush & io first so no more callbacks are enqueued, then fail leftovers, then join cb */
         pthread_join(n->flush_thread, NULL);
@@ -2035,6 +2309,7 @@ void raft_node_stop(RaftNodeHandle *n) {
 
         pthread_mutex_lock(&n->mu);
         fail_all_pending_locked(n, DB_OBJ_ERR);
+        fail_all_reads_locked(n, DB_OBJ_ERR);
         pthread_mutex_unlock(&n->mu);
 
         pthread_mutex_lock(&n->cb_mu);
@@ -2077,6 +2352,7 @@ void raft_node_stop(RaftNodeHandle *n) {
     pthread_mutex_destroy(&n->send_mu);
     pthread_mutex_destroy(&n->cb_mu);
     pthread_cond_destroy(&n->cb_cv);
+    pthread_mutex_destroy(&n->notify_exec_mu);
     pthread_mutex_destroy(&n->notify_mu);
     pthread_cond_destroy(&n->notify_cv);
     pthread_mutex_destroy(&n->flush_mu);
@@ -2094,9 +2370,12 @@ void raft_node_object_store_ops(RaftNodeHandle *n,
 
 void raft_node_attach_engine(RaftNodeHandle *n, db_engine *eng) {
     if (!n) return;
-    pthread_mutex_lock(&n->notify_mu);
+    pthread_mutex_lock(&n->notify_exec_mu);
     n->attached_engine = eng;
+    pthread_mutex_lock(&n->notify_mu);
+    n->has_attached = (eng != NULL) ? 1 : 0;
     pthread_mutex_unlock(&n->notify_mu);
+    pthread_mutex_unlock(&n->notify_exec_mu);
 }
 
 int raft_node_flush_s3(RaftNodeHandle *n) {
@@ -2106,7 +2385,7 @@ int raft_node_flush_s3(RaftNodeHandle *n) {
 
 int raft_node_read_barrier(RaftNodeHandle *n, uint32_t timeout_ms) {
     if (!n || atomic_load_explicit(&n->disk_faulted, memory_order_acquire) != 0) return -1;
-    int st = propose_sync(n, R_OP_NOOP, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, timeout_ms);
+    int st = read_index_sync(n, timeout_ms);
     return st == DB_OBJ_OK ? 0 : -1;
 }
 

@@ -146,6 +146,10 @@
                                      [req_id : u64] [now_ms : u64]) -> u64
   (raft-node-propose-noop! n req_id now_ms))
 
+(export-c (raft_br_node_read_index [n : (Mut RaftNode)]
+                                   [req_id : u64] [now_ms : u64]) -> i32
+  (if (raft-node-read-index! n req_id now_ms) 1 0))
+
 (export-c (raft_br_node_step_rpc [n : (Mut RaftNode)]
                                  [msg_type : u8]
                                  [payload : (Ref (Slice u8 plen))] [plen : u64]
@@ -416,6 +420,19 @@
         [bd (slice-to-bytes data dlen)])
     (if (tier-cache-cold-meta! t bk bd) 1 0)))
 
+(export-c (raft_br_tier_cache_cold_meta_checked [t : (Mut TierState)]
+                                                [key : (Ref (Slice u8 klen))] [klen : u64]
+                                                [s3_etag : (Ref (Slice u8 selen))] [selen : u64]
+                                                [data : (Ref (Slice u8 dlen))] [dlen : u64]) -> (Box TierLookup)
+  (let ([bk (slice-to-bytes key klen)]
+        [bs (slice-to-bytes s3_etag selen)]
+        [bd (slice-to-bytes data dlen)])
+    (box-new (tier-cache-cold-meta-checked! t bk bs bd))))
+
+(export-c (raft_br_key_is_mutable_meta [key : (Ref (Slice u8 klen))] [klen : u64]) -> i32
+  (let ([bk (slice-to-bytes key klen)])
+    (if (key-is-mutable-meta? (classify-object-key bk)) 1 0)))
+
 (export-c (raft_br_tier_install_s3_snap [t : (Mut TierState)]
                                         [snap_index : u64] [snap_term : u64]
                                         [cp_buf : (Ref (Slice u8 clen))] [clen : u64]) -> i32
@@ -524,11 +541,10 @@
                                 (slice-to-bytes s3_etag slen)
                                 exists))))
 
-(export-c (raft_br_tier_encode_checkpoint [t : (Ref TierState)]
-                                          [flushed_index : u64] [flushed_term : u64]
+(export-c (raft_br_tier_encode_checkpoint [plan : (Ref FlushPlan)]
                                           [builder : (Ref CheckpointBuilder)]) -> (Box BytesBox)
   (let-view ([ms (field builder metas)])
-    (let* ([cp (tier-build-checkpoint-payload t flushed_index flushed_term ms)]
+    (let* ([cp (tier-build-checkpoint-payload plan ms)]
            [enc (encode-checkpoint-payload cp)])
       (box-new (BytesBox enc)))))
 

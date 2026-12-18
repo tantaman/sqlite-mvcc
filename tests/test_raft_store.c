@@ -1559,6 +1559,173 @@ cleanup:
     rm_rf(root);
 }
 
+/* =========================================================================
+ * Test 7: Cold-Bucket Create-Only CAS Conflict + Zero-WAL ReadIndex +
+ *         Race-Free Follower Attach/Detach
+ * ========================================================================= */
+
+typedef struct CasWait {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    int             done;
+    int             status;
+} CasWait;
+
+static void cas_wait_cb(void *ctx, int status,
+                        const uint8_t *data, uint64_t len,
+                        const char *etag, uint64_t etag_len) {
+    (void)data; (void)len; (void)etag; (void)etag_len;
+    CasWait *w = (CasWait *)ctx;
+    pthread_mutex_lock(&w->mu);
+    w->status = status;
+    w->done = 1;
+    pthread_cond_signal(&w->cv);
+    pthread_mutex_unlock(&w->mu);
+}
+
+static void test_7_cold_bootstrap_cas_and_zero_wal_read_index(void) {
+    printf("[TEST 7] Cold-bucket create-only CAS protection + zero-WAL ReadIndex + race-free engine detach...\n");
+
+    char root[256];
+    snprintf(root, sizeof(root), "/tmp/mvcc_raft_t7_%d", (int)getpid());
+    rm_rf(root);
+
+    LoopbackS3 s3;
+    int s3_started = 0;
+    RaftNodeHandle *nodes[3] = { NULL, NULL, NULL };
+    db_engine *eng = NULL;
+    db_engine *feng = NULL;
+    sqlite3 *ext_db = NULL;
+
+    REQUIRE(loopback_s3_start(&s3) == 0, "start loopback s3");
+    s3_started = 1;
+
+    char s3_uri[512];
+    snprintf(s3_uri, sizeof(s3_uri),
+             "s3://mvcc/t7cold?endpoint=http://127.0.0.1:%u&access_key=ak&secret_key=sk&path_style=1",
+             (unsigned)s3.port);
+
+    /* 1. Seed a pre-existing native sqlite-mvcc database directly into S3 (before Raft exists!) */
+    REQUIRE(sqlite3_open_v2(s3_uri, &ext_db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL) == SQLITE_OK,
+            "seed pre-existing S3 db");
+    REQUIRE(sqlite3_exec(ext_db, "CREATE TABLE legacy(id INTEGER PRIMARY KEY, v TEXT);"
+                                 "INSERT INTO legacy VALUES(1, 'from-s3');",
+                         NULL, NULL, NULL) == SQLITE_OK, "insert seed row");
+    sqlite3_close(ext_db);
+    ext_db = NULL;
+
+    /* 2. Start a brand-new 3-node Raft cluster over that already-populated S3 bucket */
+    RaftPeerAddr peers[3];
+    for (int i = 0; i < 3; i++) {
+        peers[i].node_id = (uint64_t)(i + 1);
+        peers[i].host = "localhost"; /* Also exercises DNS resolution via getaddrinfo! */
+        peers[i].port = pick_ephemeral_port();
+        REQUIRE(peers[i].port > 0, "pick port");
+    }
+    for (int i = 0; i < 3; i++) {
+        char ndir[320];
+        snprintf(ndir, sizeof(ndir), "%s/n%d", root, i + 1);
+        RaftNodeConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.self_id = (uint64_t)(i + 1);
+        cfg.peers = peers;
+        cfg.n_peers = 3;
+        cfg.data_dir = ndir;
+        cfg.prefix = "t7cold";
+        cfg.backing_s3_uri = s3_uri;
+        cfg.flush_interval_ms = 0;
+        cfg.heartbeat_ms = 30;
+        cfg.election_min_ms = 120;
+        cfg.election_max_ms = 240;
+        cfg.rng_seed = (uint64_t)(7100 + i * 73);
+        REQUIRE(raft_node_start(&cfg, &nodes[i]) == 0, "start node %d", i + 1);
+    }
+
+    int li = wait_for_leader(nodes, 3, -1, 4000);
+    REQUIRE(li >= 0, "elect leader");
+    int fi = (li + 1) % 3;
+
+    /* 3. Create-only put_cas on pre-existing cold S3 `t7cold/meta/head` MUST return DB_OBJ_CAS_CONFLICT! */
+    const db_object_store_ops *rops = NULL;
+    void *rctx = NULL;
+    raft_node_object_store_ops(nodes[li], &rops, &rctx);
+    {
+        uint8_t dummy[4096];
+        memset(dummy, 0xAB, sizeof(dummy));
+        CasWait cw;
+        memset(&cw, 0, sizeof(cw));
+        pthread_mutex_init(&cw.mu, NULL);
+        pthread_cond_init(&cw.cv, NULL);
+        REQUIRE(rops->put_cas_async(rctx, "t7cold/meta/head", NULL, 0, dummy, sizeof(dummy),
+                                    cas_wait_cb, &cw) == DB_OBJ_OK, "submit create-only cas");
+        pthread_mutex_lock(&cw.mu);
+        while (!cw.done) pthread_cond_wait(&cw.cv, &cw.mu);
+        int st = cw.status;
+        pthread_mutex_unlock(&cw.mu);
+        pthread_cond_destroy(&cw.cv);
+        pthread_mutex_destroy(&cw.mu);
+        REQUIRE(st == DB_OBJ_CAS_CONFLICT,
+                "expected DB_OBJ_CAS_CONFLICT on cold-bucket create-only meta/head, got %d", st);
+    }
+
+    /* 4. Open existing DB over Raft, attach follower engine, write row 2, verify detach is race-free */
+    REQUIRE(db_engine_open_object("t7cold", rops, rctx, 0, NULL, 0, 16, 0, &eng) == DB_OK, "open leader eng");
+    const db_object_store_ops *fops = NULL;
+    void *fctx = NULL;
+    raft_node_object_store_ops(nodes[fi], &fops, &fctx);
+    REQUIRE(db_engine_open_object("t7cold", fops, fctx, 0, NULL, 0, 16, 0, &feng) == DB_OK, "open follower eng");
+    raft_node_attach_engine(nodes[fi], feng);
+
+    db_conn *c = NULL;
+    REQUIRE(db_conn_open(eng, NULL, &c) == DB_OK, "conn leader");
+    int64_t cnt = 0;
+    REQUIRE(query_i64(c, "SELECT COUNT(*) FROM legacy", &cnt) == DB_OK && cnt == 1, "see pre-existing row");
+    REQUIRE(db_exec(c, "INSERT INTO legacy VALUES(2, 'via-raft')", NULL) == DB_OK, "insert row 2");
+    db_conn_close(c);
+    c = NULL;
+
+    /* Detach follower engine immediately while notification may be running, then close cleanly */
+    raft_node_attach_engine(nodes[fi], NULL);
+    db_engine_close(feng);
+    feng = NULL;
+
+    /* 5. Verify Raft §8 zero-WAL ReadIndex: 10 linearizable barriers grow WAL & log by EXACTLY 0! */
+    RaftNodeStats before, after;
+    raft_node_get_stats(nodes[li], &before);
+    for (int i = 0; i < 10; i++) {
+        REQUIRE(raft_node_read_barrier(nodes[li], 1000) == 0, "read_barrier %d", i);
+    }
+    raft_node_get_stats(nodes[li], &after);
+    REQUIRE(after.last_log_index == before.last_log_index && after.wal_bytes == before.wal_bytes,
+            "ReadIndex must not write WAL! log %" PRIu64 "->%" PRIu64 " wal %" PRIu64 "->%" PRIu64,
+            before.last_log_index, after.last_log_index, before.wal_bytes, after.wal_bytes);
+
+    /* 6. Flush to S3 and verify unmodified reader sees both pre-existing + Raft rows */
+    REQUIRE(raft_node_flush_s3(nodes[li]) == 0, "flush to S3");
+    REQUIRE(sqlite3_open_v2(s3_uri, &ext_db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK, "open ext_db");
+    int64_t final_cnt = 0;
+    REQUIRE(sqlite3_query_i64(ext_db, "SELECT COUNT(*) FROM legacy", &final_cnt) == SQLITE_OK && final_cnt == 2,
+            "expected 2 rows in S3, got %" PRId64, final_cnt);
+    sqlite3_close(ext_db);
+    ext_db = NULL;
+
+    printf("  [PASS] Test 7 (cold-bucket CAS protected, 10 zero-WAL ReadIndex barriers, DNS peers & race-free detach verified)\n");
+    g_passed++;
+    goto cleanup;
+
+fail:
+    g_failed++;
+cleanup:
+    if (ext_db) sqlite3_close(ext_db);
+    if (feng) db_engine_close(feng);
+    if (eng) db_engine_close(eng);
+    for (int i = 0; i < 3; i++) {
+        if (nodes[i]) raft_node_stop(nodes[i]);
+    }
+    if (s3_started) loopback_s3_stop(&s3);
+    rm_rf(root);
+}
+
 int main(void) {
     printf("=== Bedrock-Verified Raft Write-Back Object Tier E2E Suite ===\n");
     test_1_cluster_sql_concurrent_and_native_s3_read();
@@ -1567,6 +1734,7 @@ int main(void) {
     test_4_branching_snapshots_and_sweep();
     test_5_adopt_existing_s3_and_wal_crash_safety();
     test_6_post_compaction_full_cluster_restart_and_linearizable_read();
+    test_7_cold_bootstrap_cas_and_zero_wal_read_index();
     printf("=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
