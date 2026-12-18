@@ -29,6 +29,10 @@
          OP_COMMIT
          OP_ROLLBACK
          OP_CLOSE
+         CONSISTENCY_DEFAULT
+         CONSISTENCY_EVENTUAL
+         CONSISTENCY_SESSION
+         CONSISTENCY_STRONG
          DaemonArg
          DaemonOp
          ParsedPipeline
@@ -55,6 +59,11 @@
 (define-const OP_ROLLBACK : i32 4)
 (define-const OP_CLOSE    : i32 5)
 
+(define-const CONSISTENCY_DEFAULT  : i32 0)
+(define-const CONSISTENCY_EVENTUAL : i32 1)
+(define-const CONSISTENCY_SESSION  : i32 2)
+(define-const CONSISTENCY_STRONG   : i32 3)
+
 (define-const MAX_PIPELINE_OPS  : u64 256)
 (define-const MAX_PIPELINE_ARGS : u64 8192)
 
@@ -78,15 +87,18 @@
   [sql       : Bytes])
 
 (define-struct ParsedPipeline #:layout c
-  [ok        : i32]
-  [has-baton : i32]
-  [has-ref   : i32]
-  [ref-kind  : i32]   ;; 0 = branch, 1 = snapshot
-  [baton     : Bytes]
-  [ref-name  : Bytes]
-  [ops       : (Vec DaemonOp)]
-  [args      : (Vec DaemonArg)]
-  [err-msg   : Bytes])
+  [ok             : i32]
+  [has-baton      : i32]
+  [has-ref        : i32]
+  [ref-kind       : i32]   ;; 0 = branch, 1 = snapshot
+  [consistency    : i32]   ;; 0=default, 1=eventual, 2=session, 3=strong
+  [pad            : i32]
+  [min-raft-index : u64]
+  [baton          : Bytes]
+  [ref-name       : Bytes]
+  [ops            : (Vec DaemonOp)]
+  [args           : (Vec DaemonArg)]
+  [err-msg        : Bytes])
 
 (define-struct ParsedAdminReq #:layout c
   [ok           : i32]
@@ -344,10 +356,26 @@
             (bytes-clear! outr)
             (bytes-append! outr ss)))))
     (when (and (!= got-b 0) (!= got-s 0))
-      (perform ParseErr))))
+      (perform ParseErr)))
+  ;; Optional Raft consistency & session read-your-writes bookmark
+  (let ([cid (json-obj-get nodes src root-id (bytes-lit #"consistency"))])
+    (when (!= cid 0)
+      (unless (= (field (json-node nodes cid) tag) (jt-null))
+        (let ([cs (json-node-string-bytes nodes src cid)])
+          (cond
+            [(bytes-eq cs (bytes-lit #"eventual")) (set-field! res consistency CONSISTENCY_EVENTUAL)]
+            [(bytes-eq cs (bytes-lit #"session"))  (set-field! res consistency CONSISTENCY_SESSION)]
+            [(bytes-eq cs (bytes-lit #"strong"))   (set-field! res consistency CONSISTENCY_STRONG)]
+            [else (perform ParseErr)])))))
+  (let ([mid (json-obj-get nodes src root-id (bytes-lit #"min_raft_index"))])
+    (when (!= mid 0)
+      (unless (= (field (json-node nodes mid) tag) (jt-null))
+        (let ([mv (json-node-i64 nodes src mid)])
+          (when (< mv 0) (perform ParseErr))
+          (set-field! res min-raft-index (sext u64 mv)))))))
 
 (define-fn (pipeline-empty-err [msg : Bytes]) -> ParsedPipeline
-  (ParsedPipeline 0 0 0 0 (bytes-empty) (bytes-empty)
+  (ParsedPipeline 0 0 0 0 0 0 0 (bytes-empty) (bytes-empty)
                   (vec-new #:types (DaemonOp))
                   (vec-new #:types (DaemonArg))
                   msg))
@@ -389,7 +417,7 @@
         (when (!= (field (json-node nodes root) tag) (jt-object))
           (return (pipeline-empty-err (bytes-lit #"request body must be a JSON object"))))
         (var [res : ParsedPipeline
-                   (ParsedPipeline 1 0 0 0 (bytes-empty) (bytes-empty)
+                   (ParsedPipeline 1 0 0 0 0 0 0 (bytes-empty) (bytes-empty)
                                    (vec-new #:types (DaemonOp))
                                    (vec-new #:types (DaemonArg))
                                    (bytes-empty))])
@@ -467,7 +495,7 @@
         (when (!= (field (json-node nodes root) tag) (jt-object))
           (return (pipeline-empty-err (bytes-lit #"request body must be a JSON object"))))
         (var [res : ParsedPipeline
-                   (ParsedPipeline 1 0 0 0 (bytes-empty) (bytes-empty)
+                   (ParsedPipeline 1 0 0 0 0 0 0 (bytes-empty) (bytes-empty)
                                    (vec-new #:types (DaemonOp))
                                    (vec-new #:types (DaemonArg))
                                    (bytes-empty))])

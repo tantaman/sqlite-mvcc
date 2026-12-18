@@ -367,6 +367,7 @@ struct RaftNodeHandle {
 
     /* Core Raft + Write-Back Tier state guarded by `mu` */
     pthread_mutex_t mu;
+    pthread_cond_t  applied_cv;
     RaftNode       *raft;
     TierState      *tier;
     uint64_t        next_req_id;
@@ -406,17 +407,23 @@ struct RaftNodeHandle {
     DoneCallback   *cb_head;
     DoneCallback   *cb_tail;
 
-    /* Follower attached engine head-notification mailbox -> notify_thread */
-    pthread_mutex_t notify_exec_mu; /* guards attached_engine lifetime across callbacks & detach */
-    pthread_mutex_t notify_mu;
-    pthread_cond_t  notify_cv;
-    db_engine      *attached_engine;
-    int             has_attached;
-    int             has_pending_head;
-    int             has_pending_sync;
-    uint8_t         pending_head_bytes[4096];
-    char            pending_head_etag[256];
-    uint64_t        pending_head_etag_len;
+    /* Follower attached engine & multi-DB head-notification mailbox -> notify_thread */
+    pthread_mutex_t     notify_exec_mu; /* guards attached_engine & callbacks across detach */
+    pthread_mutex_t     notify_mu;
+    pthread_cond_t      notify_cv;
+    db_engine          *attached_engine;
+    raft_head_notify_fn on_head_cb;
+    raft_snap_notify_fn on_snap_cb;
+    void               *notify_cb_ctx;
+    int                 has_attached;
+    int                 has_pending_sync;
+    struct PendingHeadNote {
+        char                    key[512];
+        uint8_t                 bytes[4096];
+        char                    etag[256];
+        uint64_t                etag_len;
+        struct PendingHeadNote *next;
+    } *head_note_head, *head_note_tail;
 
     /* Background cadence S3 flusher coordination */
     pthread_mutex_t flush_mu;
@@ -492,18 +499,39 @@ static void enqueue_send_rpc(RaftNodeHandle *n, uint64_t target_id,
 }
 
 static void enqueue_head_notify(RaftNodeHandle *n,
+                                const char *key, uint64_t klen,
                                 const uint8_t *head_bytes, uint64_t head_len,
                                 const char *etag, uint64_t etag_len) {
     if (!head_bytes || head_len != 4096) return;
     pthread_mutex_lock(&n->notify_mu);
     if (n->has_attached) {
-        memcpy(n->pending_head_bytes, head_bytes, 4096);
-        uint64_t take = etag_len > 255 ? 255 : etag_len;
-        if (etag && take > 0) memcpy(n->pending_head_etag, etag, (size_t)take);
-        n->pending_head_etag[take] = '\0';
-        n->pending_head_etag_len = take;
-        n->has_pending_head = 1;
-        pthread_cond_signal(&n->notify_cv);
+        size_t kt = (key && klen > 0) ? (klen < 511 ? (size_t)klen : 511) : 0;
+        /* Coalesce in-place if the same key already has a queued update */
+        struct PendingHeadNote *slot = NULL;
+        for (struct PendingHeadNote *p = n->head_note_head; p; p = p->next) {
+            if (strlen(p->key) == kt && (kt == 0 || memcmp(p->key, key, kt) == 0)) {
+                slot = p;
+                break;
+            }
+        }
+        if (!slot) {
+            slot = (struct PendingHeadNote *)calloc(1, sizeof(*slot));
+            if (slot) {
+                if (kt > 0) memcpy(slot->key, key, kt);
+                slot->key[kt] = '\0';
+                if (n->head_note_tail) n->head_note_tail->next = slot;
+                else n->head_note_head = slot;
+                n->head_note_tail = slot;
+            }
+        }
+        if (slot) {
+            memcpy(slot->bytes, head_bytes, 4096);
+            uint64_t take = etag_len > 255 ? 255 : etag_len;
+            if (etag && take > 0) memcpy(slot->etag, etag, (size_t)take);
+            slot->etag[take] = '\0';
+            slot->etag_len = take;
+            pthread_cond_signal(&n->notify_cv);
+        }
     }
     pthread_mutex_unlock(&n->notify_mu);
 }
@@ -665,6 +693,7 @@ static void trigger_disk_fault_locked(RaftNodeHandle *n) {
     atomic_store_explicit(&n->stopping, 1, memory_order_release);
     fail_all_pending_locked(n, DB_OBJ_ERR);
     fail_all_reads_locked(n, DB_OBJ_ERR);
+    pthread_cond_broadcast(&n->applied_cv);
     wake_io_thread(n);
 }
 
@@ -752,6 +781,7 @@ static void execute_actions_and_apply_locked(RaftNodeHandle *n) {
                 uint64_t sterm = raft_br_actions_arg1(acts, i);
                 (void)raft_br_tier_install_s3_snap(n->tier, sidx, sterm,
                                                    safe_ptr(pbuf, plen), plen);
+                pthread_cond_broadcast(&n->applied_cv);
                 enqueue_sync_notify(n);
             } else if (kind == R_ACT_READ_INDEX_READY) {
                 uint64_t rid = raft_br_actions_arg0(acts, i);
@@ -813,7 +843,7 @@ static void execute_actions_and_apply_locked(RaftNodeHandle *n) {
                             raft_br_lookup_data_len(lu) == 4096) {
                             uint8_t hbytes[4096];
                             raft_br_lookup_copy_data(lu, hbytes, 4096);
-                            enqueue_head_notify(n, hbytes, 4096, etag, elen);
+                            enqueue_head_notify(n, (const char *)kbuf, klen, hbytes, 4096, etag, elen);
                         }
                         raft_br_lookup_free(lu);
                     }
@@ -824,6 +854,9 @@ static void execute_actions_and_apply_locked(RaftNodeHandle *n) {
                 }
             }
             raft_br_apply_batch_free(ab);
+            if (nab > 0) {
+                pthread_cond_broadcast(&n->applied_cv);
+            }
 
             if (trigger_early_flush && n->flush_interval_ms > 0 &&
                 raft_br_node_role(n->raft) == R_ROLE_LEADER) {
@@ -1964,14 +1997,11 @@ static void *cb_thread_main(void *arg) {
 static void *notify_thread_main(void *arg) {
     RaftNodeHandle *n = (RaftNodeHandle *)arg;
     for (;;) {
-        uint8_t hbytes[4096];
-        char etag[256];
-        uint64_t elen = 0;
-        int do_head = 0;
         int do_sync = 0;
+        struct PendingHeadNote *notes = NULL;
 
         pthread_mutex_lock(&n->notify_mu);
-        while (!n->has_pending_head && !n->has_pending_sync &&
+        while (!n->head_note_head && !n->has_pending_sync &&
                atomic_load_explicit(&n->stopping, memory_order_acquire) == 0) {
             pthread_cond_wait(&n->notify_cv, &n->notify_mu);
         }
@@ -1980,28 +2010,40 @@ static void *notify_thread_main(void *arg) {
             do_sync = 1;
             n->has_pending_sync = 0;
         }
-        if (n->has_pending_head) {
-            memcpy(hbytes, n->pending_head_bytes, 4096);
-            elen = n->pending_head_etag_len;
-            memcpy(etag, n->pending_head_etag, (size_t)elen + 1);
-            do_head = 1;
-            n->has_pending_head = 0;
-        }
+        notes = n->head_note_head;
+        n->head_note_head = NULL;
+        n->head_note_tail = NULL;
         pthread_mutex_unlock(&n->notify_mu);
 
-        if (do_sync || do_head) {
+        if (do_sync || notes) {
             pthread_mutex_lock(&n->notify_exec_mu);
             db_engine *eng = n->attached_engine;
-            if (eng) {
-                int updated = 0;
-                if (do_sync) {
+            raft_head_notify_fn hcb = n->on_head_cb;
+            raft_snap_notify_fn scb = n->on_snap_cb;
+            void *cb_ctx = n->notify_cb_ctx;
+            if (do_sync) {
+                if (eng) {
+                    int updated = 0;
                     (void)db_engine_sync_remote(eng, &updated);
                 }
-                if (do_head) {
-                    (void)db_engine_apply_remote_head(eng, hbytes, 4096, etag, elen, &updated);
+                if (scb) scb(cb_ctx);
+            }
+            for (struct PendingHeadNote *p = notes; p; p = p->next) {
+                if (eng) {
+                    int updated = 0;
+                    (void)db_engine_apply_remote_head(eng, p->bytes, 4096,
+                                                      p->etag, p->etag_len, &updated);
+                }
+                if (hcb) {
+                    hcb(cb_ctx, p->key, p->bytes, 4096, p->etag, p->etag_len);
                 }
             }
             pthread_mutex_unlock(&n->notify_exec_mu);
+        }
+        while (notes) {
+            struct PendingHeadNote *next = notes->next;
+            free(notes);
+            notes = next;
         }
         if (stop) break;
     }
@@ -2213,6 +2255,7 @@ int raft_node_start(const RaftNodeConfig *cfg, RaftNodeHandle **out) {
     }
 
     pthread_mutex_init(&n->mu, NULL);
+    pthread_cond_init(&n->applied_cv, NULL);
     pthread_mutex_init(&n->send_mu, NULL);
     pthread_mutex_init(&n->cb_mu, NULL);
     pthread_cond_init(&n->cb_cv, NULL);
@@ -2256,6 +2299,7 @@ int raft_node_start(const RaftNodeConfig *cfg, RaftNodeHandle **out) {
 
 fail_threads:
     pthread_mutex_destroy(&n->mu);
+    pthread_cond_destroy(&n->applied_cv);
     pthread_mutex_destroy(&n->send_mu);
     pthread_mutex_destroy(&n->cb_mu);
     pthread_cond_destroy(&n->cb_cv);
@@ -2296,11 +2340,19 @@ void raft_node_stop(RaftNodeHandle *n) {
 
         pthread_mutex_lock(&n->notify_exec_mu);
         n->attached_engine = NULL;
+        n->on_head_cb = NULL;
+        n->on_snap_cb = NULL;
+        n->notify_cb_ctx = NULL;
         pthread_mutex_lock(&n->notify_mu);
         n->has_attached = 0;
         pthread_cond_broadcast(&n->notify_cv);
         pthread_mutex_unlock(&n->notify_mu);
         pthread_mutex_unlock(&n->notify_exec_mu);
+
+        /* Wake any wait_applied callers before joining */
+        pthread_mutex_lock(&n->mu);
+        pthread_cond_broadcast(&n->applied_cv);
+        pthread_mutex_unlock(&n->mu);
 
         /* Join flush & io first so no more callbacks are enqueued, then fail leftovers, then join cb */
         pthread_join(n->flush_thread, NULL);
@@ -2348,7 +2400,15 @@ void raft_node_stop(RaftNodeHandle *n) {
         n->backing_ops->destroy(n->backing_ctx);
     }
 
+    struct PendingHeadNote *hn = n->head_note_head;
+    while (hn) {
+        struct PendingHeadNote *next = hn->next;
+        free(hn);
+        hn = next;
+    }
+
     pthread_mutex_destroy(&n->mu);
+    pthread_cond_destroy(&n->applied_cv);
     pthread_mutex_destroy(&n->send_mu);
     pthread_mutex_destroy(&n->cb_mu);
     pthread_cond_destroy(&n->cb_cv);
@@ -2373,9 +2433,55 @@ void raft_node_attach_engine(RaftNodeHandle *n, db_engine *eng) {
     pthread_mutex_lock(&n->notify_exec_mu);
     n->attached_engine = eng;
     pthread_mutex_lock(&n->notify_mu);
-    n->has_attached = (eng != NULL) ? 1 : 0;
+    n->has_attached = (n->attached_engine != NULL || n->on_head_cb != NULL || n->on_snap_cb != NULL) ? 1 : 0;
     pthread_mutex_unlock(&n->notify_mu);
     pthread_mutex_unlock(&n->notify_exec_mu);
+}
+
+void raft_node_set_notify_callbacks(RaftNodeHandle *n,
+                                    raft_head_notify_fn on_head,
+                                    raft_snap_notify_fn on_snap,
+                                    void *ctx) {
+    if (!n) return;
+    pthread_mutex_lock(&n->notify_exec_mu);
+    n->on_head_cb = on_head;
+    n->on_snap_cb = on_snap;
+    n->notify_cb_ctx = ctx;
+    pthread_mutex_lock(&n->notify_mu);
+    n->has_attached = (n->attached_engine != NULL || n->on_head_cb != NULL || n->on_snap_cb != NULL) ? 1 : 0;
+    pthread_mutex_unlock(&n->notify_mu);
+    pthread_mutex_unlock(&n->notify_exec_mu);
+}
+
+int raft_node_wait_applied(RaftNodeHandle *n, uint64_t min_index, uint32_t timeout_ms) {
+    if (!n) return -1;
+    if (min_index == 0) return 0;
+    uint64_t deadline = mono_ms() + (timeout_ms > 0 ? timeout_ms : 1500);
+    pthread_mutex_lock(&n->mu);
+    while (raft_br_node_last_applied(n->raft) < min_index) {
+        if (atomic_load_explicit(&n->stopping, memory_order_acquire) != 0 ||
+            atomic_load_explicit(&n->disk_faulted, memory_order_acquire) != 0) {
+            pthread_mutex_unlock(&n->mu);
+            return -1;
+        }
+        uint64_t now = mono_ms();
+        if (now >= deadline) {
+            pthread_mutex_unlock(&n->mu);
+            return -1;
+        }
+        uint64_t rem = deadline - now;
+        uint64_t step = rem < 25 ? rem : 25;
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += (long)(step * 1000000ULL);
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += ts.tv_nsec / 1000000000L;
+            ts.tv_nsec %= 1000000000L;
+        }
+        pthread_cond_timedwait(&n->applied_cv, &n->mu, &ts);
+    }
+    pthread_mutex_unlock(&n->mu);
+    return 0;
 }
 
 int raft_node_flush_s3(RaftNodeHandle *n) {
@@ -2424,6 +2530,14 @@ uint64_t raft_node_term(RaftNodeHandle *n) {
     uint64_t t = raft_br_node_term(n->raft);
     pthread_mutex_unlock(&n->mu);
     return t;
+}
+
+uint64_t raft_node_last_applied(RaftNodeHandle *n) {
+    if (!n) return 0;
+    pthread_mutex_lock(&n->mu);
+    uint64_t la = raft_br_node_last_applied(n->raft);
+    pthread_mutex_unlock(&n->mu);
+    return la;
 }
 
 void raft_node_get_stats(RaftNodeHandle *n, RaftNodeStats *out) {

@@ -18,6 +18,7 @@
 
 #include "../include/mvcc_sqlite.h"
 #include "../build/daemon_proto.h"
+#include "../raft/raft_store.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -42,6 +43,7 @@ extern "C" {
 #define DAEMON_ROUTE_READYZ             11
 #define DAEMON_ROUTE_METRICS            12
 #define DAEMON_ROUTE_DBS_LIST           13
+#define DAEMON_ROUTE_CLUSTER            14
 #define DAEMON_ROUTE_DB_PIPELINE        20
 #define DAEMON_ROUTE_DB_EXECUTE         21
 #define DAEMON_ROUTE_DB_STATS           22
@@ -76,6 +78,17 @@ extern "C" {
 #define DAEMON_OP_CLOSE     5
 
 #define DAEMON_BATON_FLAG_READONLY 1
+
+#define DAEMON_CONSISTENCY_DEFAULT  0
+#define DAEMON_CONSISTENCY_EVENTUAL 1
+#define DAEMON_CONSISTENCY_SESSION  2
+#define DAEMON_CONSISTENCY_STRONG   3
+
+#define DAEMON_ROUTING_DEFAULT      0
+#define DAEMON_ROUTING_FORWARD      1
+#define DAEMON_ROUTING_REJECT       2
+
+#define DAEMON_MAX_RAFT_PEERS       16
 
 /* =========================================================================
  * Auth Roles & Storage Modes
@@ -122,6 +135,13 @@ bool daemon_buf_append_tagged_val(DaemonBuf *b, int kind, int64_t ival, double f
  * Daemon Configuration
  * ========================================================================= */
 
+typedef struct DaemonRaftPeer {
+    uint64_t node_id;
+    char     raft_host[256];
+    uint16_t raft_port;
+    char     http_url[256];
+} DaemonRaftPeer;
+
 typedef struct DaemonConfig {
     DaemonStorageMode storage_mode;
     char     single_db_uri[1024];
@@ -164,6 +184,22 @@ typedef struct DaemonConfig {
     size_t   baton_secret_len;
     char     base_url[256];         /* Optional sticky-routing hint */
     bool     quiet;
+
+    /* Raft multi-node write-back cluster configuration */
+    bool           raft_enabled;
+    uint64_t       raft_id;
+    char           raft_dir[512];
+    DaemonRaftPeer raft_peers[DAEMON_MAX_RAFT_PEERS];
+    size_t         raft_peer_count;
+    uint32_t       raft_flush_ms;
+    uint32_t       raft_heartbeat_ms;
+    uint32_t       raft_election_min_ms;
+    uint32_t       raft_election_max_ms;
+    bool           raft_no_forward;
+    /* Optional programmatic backing store override (primarily for tests) */
+    const db_object_store_ops *raft_backing_ops;
+    void                      *raft_backing_ctx;
+    int                        raft_take_backing_ownership;
 } DaemonConfig;
 
 void daemon_config_init_defaults(DaemonConfig *cfg);
@@ -186,6 +222,9 @@ typedef struct DaemonMetrics {
     _Atomic uint64_t engines_evicted;
     _Atomic uint64_t bytes_in;
     _Atomic uint64_t bytes_out;
+    _Atomic uint64_t raft_forwarded_total;
+    _Atomic uint64_t raft_not_leader_total;
+    _Atomic uint64_t raft_ryw_waits_total;
 } DaemonMetrics;
 
 /* =========================================================================
@@ -197,13 +236,18 @@ typedef struct EngineEntry {
     int         ref_kind;          /* DB_REF_BRANCH (0) or DB_REF_SNAPSHOT (1) */
     char        ref_name[129];     /* "main" or branch/snapshot name */
     char        resolved_uri[1536];
+    char        raft_prefix[512];
+    char        raft_head_key[576];
     db_engine  *engine;
     bool        is_object;
+    bool        is_raft;
     bool        is_readonly;
     bool        closing;
     uint64_t    refcount;          /* active references (tasks + sessions) */
     uint64_t    active_sessions;   /* open interactive sessions pinned to this engine */
     uint64_t    last_used_ms;
+    _Atomic uint64_t last_synced_raft_index;
+    _Atomic uint64_t last_synced_term;
     struct EngineEntry *next;
 } EngineEntry;
 
@@ -244,6 +288,13 @@ struct PipelineTask {
     bool              readonly_enforced;
     bool              has_baton;
     BatonInfo         baton_info;
+    int               consistency;
+    uint64_t          min_raft_index;
+    bool              follower_speculative_ro;
+    bool              explicit_ro_begin;
+    bool              strong_barrier_verified;
+    bool              needs_leader_forward;
+    bool              lost_leadership;
 
     /* Ownership & completion routing */
     uint16_t          target_worker_id;
@@ -281,8 +332,9 @@ struct PipelineTask {
     /* Outgoing response payload */
     int               http_status;
     DaemonBuf         resp_json;
-    char              out_baton[64];
+    char              out_baton[80];
     bool              has_out_baton;
+    uint64_t          out_raft_index;
 
     /* Intrusive linked list for active_tasks on DaemonWorker */
     PipelineTask     *next_active;
@@ -337,6 +389,10 @@ struct DaemonCore {
 
     DaemonWorker       *workers;
     uint32_t            num_workers;
+
+    /* Optional Raft write-back tier (non-NULL when cfg.raft_enabled) */
+    RaftNodeHandle     *raft;
+    char                raft_base_prefix[512];
 };
 
 uint64_t daemon_now_ms(void);
@@ -421,6 +477,16 @@ int daemon_handle_diff(DaemonCore *core, const char *db_name,
                        int to_kind, const char *to_name,
                        int include_add_drop, DaemonBuf *out);
 int daemon_handle_metrics_prometheus(DaemonCore *core, DaemonBuf *out);
+int daemon_handle_cluster_info(DaemonCore *core, DaemonBuf *out);
+
+/* Raft cluster topology & routing helpers */
+const char *daemon_raft_role_str(const DaemonCore *core);
+bool        daemon_raft_peer_url(const DaemonCore *core, uint64_t node_id,
+                                 char *out, size_t cap);
+bool        daemon_raft_leader_url(const DaemonCore *core, char *out, size_t cap);
+bool        daemon_raft_self_url(const DaemonCore *core, char *out, size_t cap);
+void        daemon_format_not_leader_json(const DaemonCore *core, DaemonBuf *out,
+                                          const char *message);
 
 #ifdef __cplusplus
 }

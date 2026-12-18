@@ -106,6 +106,22 @@ void raft_node_object_store_ops(RaftNodeHandle *node,
  * Pass `eng = NULL` to detach before closing the engine. */
 void raft_node_attach_engine(RaftNodeHandle *node, db_engine *eng);
 
+/* Multi-DB head & S3-snapshot notification callbacks (for `sqlite-mvccd` hosting multiple
+ * DBs/branches on one Raft group). Passing NULL callbacks drains any in-flight invocation
+ * before returning so teardown is race-free. */
+typedef void (*raft_head_notify_fn)(void *ctx, const char *key,
+                                    const uint8_t *head_bytes, uint64_t head_len,
+                                    const char *etag, uint64_t etag_len);
+typedef void (*raft_snap_notify_fn)(void *ctx);
+void raft_node_set_notify_callbacks(RaftNodeHandle *node,
+                                    raft_head_notify_fn on_head,
+                                    raft_snap_notify_fn on_snap,
+                                    void *ctx);
+
+/* Wait until local `last_applied >= min_index` (for follower read-your-writes sessions).
+ * Returns 0 once caught up, -1 on timeout, shutdown, or disk fault. */
+int raft_node_wait_applied(RaftNodeHandle *node, uint64_t min_index, uint32_t timeout_ms);
+
 /* Synchronously execute one 4-phase S3 flush + OP_S3_CHECKPOINT compaction pass on the leader.
  * Returns 0 on success (including when nothing is dirty), -1 if not leader or S3 error/fenced. */
 int raft_node_flush_s3(RaftNodeHandle *node);
@@ -124,6 +140,7 @@ int      raft_node_is_leader(RaftNodeHandle *node);
 int      raft_node_is_healthy(RaftNodeHandle *node);
 uint64_t raft_node_leader_id(RaftNodeHandle *node);
 uint64_t raft_node_term(RaftNodeHandle *node);
+uint64_t raft_node_last_applied(RaftNodeHandle *node);
 void     raft_node_get_stats(RaftNodeHandle *node, RaftNodeStats *out);
 
 /* Fault-injection helper for testing network partitions and stale-leader fencing.
