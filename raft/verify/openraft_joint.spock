@@ -1,0 +1,134 @@
+// OpenRaft 0.9.26 2-phase joint consensus membership model:
+//   C_old = {1,2,3} -> C_joint = [{1,2,3}, {1,2,3,4}] -> C_new = {1,2,3,4}
+// Models crash right after durable C_joint persistence (exit 86 in storage.rs)
+// and LearnerOnly 403 promotion guard (cli.rs::handle_membership).
+
+const REQUIRE_BOTH_QUORUMS: Bool;
+const CHECK_LEARNER_ONLY: Bool;
+
+type Phase = | Old3 | Joint34 | New4
+
+struct State {
+    term: 1..=3,
+    phase: Phase,
+    committed: Phase,
+    leader_alive: Bool,
+    n4_learner_only: Bool,
+    crashed_after_joint: Bool,
+    split_brain: Bool,
+    paired_promoted: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            term: 1,
+            phase: Old3,
+            committed: Old3,
+            leader_alive: true,
+            n4_learner_only: false,
+            crashed_after_joint: false,
+            split_brain: false,
+            paired_promoted: false,
+        }
+    }
+
+    action mark_learner_only(self) -> State {
+        require self.phase == Old3 && !self.n4_learner_only;
+        Self { ..self, n4_learner_only: true }
+    }
+
+    // Phase 1: Leader appends C_joint = [{1,2,3}, {1,2,3,4}] to raft.wal.
+    action enter_joint(self) -> State {
+        require self.leader_alive && self.phase == Old3 && self.committed == Old3;
+        if CHECK_LEARNER_ONLY && self.n4_learner_only {
+            self
+        } else {
+            Self {
+                ..self,
+                phase: Joint34,
+                paired_promoted: self.paired_promoted || self.n4_learner_only,
+            }
+        }
+    }
+
+    // Jepsen config-crash failpoint: exit 86 right after persisting C_joint.
+    action crash_after_joint_sync(self) -> State {
+        require self.leader_alive && self.phase == Joint34 && self.committed == Old3 && self.term < 3;
+        Self { ..self, leader_alive: false, crashed_after_joint: true }
+    }
+
+    // Election during Joint34:
+    // - If REQUIRE_BOTH_QUORUMS is true, any leader in Joint34 needs a majority of C_old AND C_new
+    //   (no split brain). If previous leader crashed before replicating C_joint, new leader
+    //   starts in Old3 and truncates uncommitted C_joint.
+    // - If REQUIRE_BOTH_QUORUMS is false, a C_new-only quorum can elect a second leader.
+    action elect(self) -> State {
+        require self.term < 3 && (!self.leader_alive || !REQUIRE_BOTH_QUORUMS);
+        let split = !REQUIRE_BOTH_QUORUMS && self.phase == Joint34;
+        let next_phase = if self.crashed_after_joint { self.committed } else { self.phase };
+        Self {
+            ..self,
+            term: self.term + 1,
+            phase: next_phase,
+            leader_alive: true,
+            crashed_after_joint: false,
+            split_brain: self.split_brain || split,
+        }
+    }
+
+    // Commit C_joint (requires majority of C_old AND majority of C_new).
+    action commit_joint(self) -> State {
+        require self.leader_alive && self.phase == Joint34 && self.committed == Old3;
+        Self { ..self, committed: Joint34 }
+    }
+
+    // Phase 2: Once C_joint is committed, leader appends and commits C_new = {1,2,3,4}.
+    action enter_new(self) -> State {
+        require self.leader_alive && self.phase == Joint34 && self.committed == Joint34;
+        Self { ..self, phase: New4 }
+    }
+
+    action commit_new(self) -> State {
+        require self.leader_alive && self.phase == New4 && self.committed == Joint34;
+        Self { ..self, committed: New4 }
+    }
+
+    action next(self) -> State {
+        any {
+            self.mark_learner_only(),
+            self.enter_joint(),
+            self.crash_after_joint_sync(),
+            self.elect(),
+            self.commit_joint(),
+            self.enter_new(),
+            self.commit_new(),
+            self,
+        }
+    }
+
+    fn no_split_brain(self) -> Bool { !self.split_brain }
+    fn paired_never_promoted(self) -> Bool { !self.paired_promoted }
+}
+
+model openraft_joint_safe {
+    const REQUIRE_BOTH_QUORUMS = true;
+    const CHECK_LEARNER_ONLY = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::no_split_brain, State::paired_never_promoted];
+}
+
+// Negative control 1: skipping joint quorum intersection allows split brain.
+model single_quorum_during_joint_mutant {
+    ..openraft_joint_safe;
+    const REQUIRE_BOTH_QUORUMS = false;
+    expect = invariant(State::no_split_brain);
+}
+
+// Negative control 2: skipping LearnerOnly check promotes paired learner.
+model joint_paired_voter_mutant {
+    ..openraft_joint_safe;
+    const CHECK_LEARNER_ONLY = false;
+    expect = invariant(State::paired_never_promoted);
+}

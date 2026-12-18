@@ -1,0 +1,198 @@
+// Spock model of native upstream object-store MVCC-root checkpoints,
+// monotonic term fencing, WAL purge safety, read-only follower overlay,
+// and snapshot-safe GC pin lifetime.
+// Sources:
+//   raft/src/native_mvcc.rs (publish_checkpoint, check_and_advance_fence,
+//                            open_follower_from_snapshot, delete_snapshot_and_sweep)
+//   raft/src/fsm.rs (StateMachine::build_snapshot, install_snapshot)
+
+const GATE_PURGE_ON_PIN: Bool;
+const ENFORCE_TERM_FENCE: Bool;
+const KEEP_ACTIVE_PIN_ON_GC: Bool;
+const READONLY_FOLLOWER_OVERLAY: Bool;
+const EXACT_META_ROOT_BINDING: Bool;
+
+struct State {
+    term: 1..=3,
+    committed: 0..=3,
+    wal_min: 0..=3,
+    // Set of pinned immutable MVCC checkpoint indices in object store
+    pinned: Set<1..=3>,
+    active_ckpt: 0..=3,
+    fence_term: 0..=3,
+    // Safety violation flags
+    purged_uncovered: Bool,
+    active_pin_deleted: Bool,
+    stale_leader_published: Bool,
+    follower_wrote_shared: Bool,
+    meta_root_desync: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            term: 1,
+            committed: 0,
+            wal_min: 0,
+            pinned: {},
+            active_ckpt: 0,
+            fence_term: 0,
+            purged_uncovered: false,
+            active_pin_deleted: false,
+            stale_leader_published: false,
+            follower_wrote_shared: false,
+            meta_root_desync: false,
+        }
+    }
+
+    action commit_next(self) -> State {
+        require self.committed < 3;
+        Self { ..self, committed: self.committed + 1 }
+    }
+
+    action elect_next_term(self) -> State {
+        require self.term < 3;
+        Self { ..self, term: self.term + 1 }
+    }
+
+    // Current leader flushes MVCC + pins immutable snapshot + advances fence.
+    action leader_publish(self) -> State {
+        require self.committed > self.active_ckpt;
+        let idx = self.committed;
+        Self {
+            ..self,
+            pinned: self.pinned | {idx},
+            active_ckpt: idx,
+            fence_term: if self.term > self.fence_term { self.term } else { self.fence_term },
+        }
+    }
+
+    // Stale lower-term leader retries publish after a higher-term leader fenced it.
+    action stale_leader_retry(self) -> State {
+        require self.fence_term >= 2 && self.committed > 0;
+        if ENFORCE_TERM_FENCE {
+            self
+        } else {
+            Self { ..self, stale_leader_published: true }
+        }
+    }
+
+    // Follower applies WAL suffix locally (must never write to shared storage).
+    action follower_apply_suffix(self) -> State {
+        require self.committed > 0;
+        if READONLY_FOLLOWER_OVERLAY {
+            self
+        } else {
+            Self { ..self, follower_wrote_shared: true }
+        }
+    }
+
+    // Raft WAL purge up to `idx`.
+    action purge_wal(self, idx: 1..=3) -> State {
+        require idx <= self.committed && idx > self.wal_min;
+        require !GATE_PURGE_ON_PIN || (idx in self.pinned);
+        let uncovered = !(idx in self.pinned);
+        Self {
+            ..self,
+            wal_min: idx,
+            purged_uncovered: self.purged_uncovered || uncovered,
+        }
+    }
+
+    // GC unpins and sweeps a checkpoint `idx`.
+    action gc_checkpoint(self, idx: 1..=3) -> State {
+        require idx in self.pinned;
+        require !KEEP_ACTIVE_PIN_ON_GC || idx < self.active_ckpt;
+        let bad = idx == self.active_ckpt;
+        Self {
+            ..self,
+            pinned: self.pinned - {idx},
+            active_pin_deleted: self.active_pin_deleted || bad,
+        }
+    }
+
+    // Attempt to install a newer root under an older OpenRaft SnapshotMeta across membership change.
+    action install_mismatched_root(self) -> State {
+        require self.active_ckpt >= 2;
+        if EXACT_META_ROOT_BINDING {
+            self
+        } else {
+            Self { ..self, meta_root_desync: true }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.commit_next(),
+            self.elect_next_term(),
+            self.leader_publish(),
+            self.stale_leader_retry(),
+            self.follower_apply_suffix(),
+            self.install_mismatched_root(),
+            any i: 1..=3 { self.purge_wal(i) },
+            any i: 1..=3 { self.gc_checkpoint(i) },
+            self,
+        }
+    }
+
+    fn purge_covered_by_pin(self) -> Bool { !self.purged_uncovered }
+    fn active_pin_preserved(self) -> Bool { !self.active_pin_deleted }
+    fn stale_leader_fenced(self) -> Bool { !self.stale_leader_published }
+    fn no_follower_shared_write(self) -> Bool { !self.follower_wrote_shared }
+    fn exact_meta_binding(self) -> Bool { !self.meta_root_desync }
+}
+
+model native_checkpoint_safe {
+    const GATE_PURGE_ON_PIN = true;
+    const ENFORCE_TERM_FENCE = true;
+    const KEEP_ACTIVE_PIN_ON_GC = true;
+    const READONLY_FOLLOWER_OVERLAY = true;
+    const EXACT_META_ROOT_BINDING = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::purge_covered_by_pin,
+        State::active_pin_preserved,
+        State::stale_leader_fenced,
+        State::no_follower_shared_write,
+        State::exact_meta_binding,
+    ];
+}
+
+model purge_before_pin_mutant {
+    ..native_checkpoint_safe;
+    const GATE_PURGE_ON_PIN = false;
+    expect = invariant(State::purge_covered_by_pin);
+}
+
+model stale_fence_bypass_mutant {
+    ..native_checkpoint_safe;
+    const ENFORCE_TERM_FENCE = false;
+    expect = invariant(State::stale_leader_fenced);
+}
+
+model gc_active_pin_mutant {
+    ..native_checkpoint_safe;
+    const KEEP_ACTIVE_PIN_ON_GC = false;
+    expect = invariant(State::active_pin_preserved);
+}
+
+model follower_shared_write_mutant {
+    ..native_checkpoint_safe;
+    const READONLY_FOLLOWER_OVERLAY = false;
+    expect = invariant(State::no_follower_shared_write);
+}
+
+// Negative control: reclaiming the last checkpoint needed for simultaneous cold restart
+// violates active_pin_preserved.
+model reclaim_restart_required_pin_mutant {
+    ..native_checkpoint_safe;
+    const KEEP_ACTIVE_PIN_ON_GC = false;
+    expect = invariant(State::active_pin_preserved);
+}
+
+model mismatched_meta_root_mutant {
+    ..native_checkpoint_safe;
+    const EXACT_META_ROOT_BINDING = false;
+    expect = invariant(State::exact_meta_binding);
+}

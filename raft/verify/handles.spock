@@ -1,0 +1,196 @@
+// node.go Open, Join, Apply, Close + fsm.go replay, restricted to one
+// volume, two possible owners, one retryable append, one learner. The
+// durable bit abstracts a committed quorum entry, not a local Bolt append.
+const LOCK: Bool;
+const PRIVATE: Bool;
+const REPLAY: Bool;
+
+type Handle =
+    | First
+    | Second
+
+struct State {
+    opened: Set<Handle>,
+    ready: Set<Handle>,
+    projection: Set<Handle>,
+    pending: Set<Handle>,
+    committed: Bool,
+    ack: Bool,
+    stale: Bool,
+    joined: Bool,
+    reopened: Bool,
+    closed: Set<Handle>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            opened: {},
+            ready: {},
+            projection: {},
+            pending: {},
+            committed: false,
+            ack: false,
+            stale: false,
+            joined: false,
+            reopened: false,
+            closed: {},
+        }
+    }
+
+    action open(self, h: Handle) -> State {
+        require !(h in self.closed) && !(h in self.opened) && (!LOCK || self.opened.len() == 0);
+        Self {
+            ..self,
+            opened: self.opened | {h},
+            reopened: self.closed.len() > 0 && self.ack,
+        }
+    }
+
+    action catch_up(self, h: Handle) -> State {
+        require h in self.opened && !(h in self.ready);
+        Self {
+            ..self,
+            ready: self.ready | {h},
+            projection:
+                if REPLAY && self.committed { self.projection | {h} } else { self.projection },
+        }
+    }
+
+    action join(self, h: Handle) -> State {
+        require h in self.ready;
+        Self {
+            ..self,
+            joined: true,
+        }
+    }
+
+    action submit(self, h: Handle) -> State {
+        require h in self.ready;
+        Self {
+            ..self,
+            pending: self.pending | {h},
+        }
+    }
+
+    action commit(self, h: Handle) -> State {
+        require h in self.pending;
+        Self {
+            ..self,
+            committed: true,
+        }
+    }
+
+    action apply(self, h: Handle) -> State {
+        require h in self.pending && self.committed;
+        Self {
+            ..self,
+            projection: self.projection | {h},
+            ack: true,
+            pending: self.pending - {h},
+        }
+    }
+
+    action read(self, h: Handle) -> State {
+        require h in self.ready;
+        Self {
+            ..self,
+            stale: self.stale || (self.ack && !(h in self.projection)),
+        }
+    }
+
+    action raw_sql(self, h: Handle) -> State {
+        require !PRIVATE && h in self.ready;
+        Self {
+            ..self,
+            projection: self.projection | {h},
+        }
+    }
+
+    action close(self, h: Handle) -> State {
+        require h in self.opened;
+        Self {
+            ..self,
+            opened: self.opened - {h},
+            ready: self.ready - {h},
+            projection: self.projection - {h},
+            pending: self.pending - {h},
+            closed: self.closed | {h},
+        }
+    }
+
+    action next(self) -> State {
+        any h: Handle {
+            self.open(h),
+            self.catch_up(h),
+            self.join(h),
+            self.submit(h),
+            self.commit(h),
+            self.apply(h),
+            self.read(h),
+            self.raw_sql(h),
+            self.close(h),
+            self,
+        }
+    }
+
+    fn exclusive(self) -> Bool {
+        self.opened.len() <= 1
+    }
+
+    fn no_bypass(self) -> Bool {
+        self.committed || self.projection.len() == 0
+    }
+
+    fn visible(self) -> Bool {
+        !self.stale
+    }
+
+    fn recovered(self) -> Bool {
+        self.joined
+        && self.reopened
+        && self.ack
+        && self.ready.len() == 1
+        && self.projection.len() == 1
+    }
+
+    fn recovery() -> Temporal {
+        possibly(State::recovered)
+    }
+}
+
+model handles {
+    const LOCK = true;
+    const PRIVATE = true;
+    const REPLAY = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::exclusive,
+        State::no_bypass,
+        State::visible,
+    ];
+}
+
+model reopen {
+    ..handles;
+    properties = [State::recovery];
+}
+
+model concurrent_owner {
+    ..handles;
+    const LOCK = false;
+    expect = invariant(State::exclusive);
+}
+
+model exposed_sql {
+    ..handles;
+    const PRIVATE = false;
+    expect = invariant(State::no_bypass);
+}
+
+model skip_replay {
+    ..handles;
+    const REPLAY = false;
+    expect = invariant(State::visible);
+}

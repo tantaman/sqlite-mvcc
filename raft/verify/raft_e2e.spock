@@ -1,0 +1,325 @@
+// End-to-end 3-voter Raft consensus + FSM + deduplication + logged-read +
+// disposable projection replay model.
+// Sources:
+//   raft/main.go:354-379 (/op -> r.Apply -> FSM.Apply -> HTTP response)
+//   raft/fsm.go:70-165 (reset, apply, seen[ID] dedup, collision, SQL reg)
+//   hashicorp/raft v1.7.3 raft.go (elections, AppendEntries, commitment §5.4.2)
+
+const LOCAL_READ_SHORTCUT: Bool;
+const ACK_BEFORE_QUORUM: Bool;
+const CURRENT_TERM_COMMIT_RULE: Bool;
+const ENABLE_DEDUP: Bool;
+
+type Node = | N1 | N2 | N3
+type Role = | Follower | Leader
+// Commands: W1 (write 1, id=1), W2 (write 2, id=2), R (logged read, id=3)
+type Cmd = | W1 | W2 | Rd
+struct Entry { term: 1..=3, cmd: Cmd }
+
+struct NodeState {
+    term: 1..=3,
+    role: Role,
+    voted_for: Option<Node>,
+    log: Seq<Entry>,
+    commit_idx: 0..=3,
+    // Disposable in-memory SQL projection rebuilt on restart from committed log.
+    applied_idx: 0..=3,
+    reg: 0..=2,
+    seen_w1: Bool,
+    w1_apply_count: 0..=2,
+}
+
+struct State {
+    nodes: Map<Node, NodeState>,
+    // Track every leader elected per term for Election Safety.
+    leaders_in_term: Map<1..=3, Set<Node>>,
+    // Client-visible durability & linearizability trackers.
+    w1_acked: Bool,
+    w2_acked: Bool,
+    stale_read: Bool,
+    ack_lost: Bool,
+    double_apply: Bool,
+    // Client retry / collision flags
+    w1_submitted: Bool,
+    w1_retried: Bool,
+    w2_submitted: Bool,
+    rd_submitted: Bool,
+    rd_after_w2: Bool,
+}
+
+fn empty_node() -> NodeState {
+    NodeState {
+        term: 1,
+        role: Follower,
+        voted_for: None,
+        log: [],
+        commit_idx: 0,
+        applied_idx: 0,
+        reg: 0,
+        seen_w1: false,
+        w1_apply_count: 0,
+    }
+}
+
+fn last_term(log: Seq<Entry>) -> Int {
+    if log.len() == 0 { 0 } else { log[log.len() - 1].term }
+}
+
+fn up_to_date(cand: Seq<Entry>, voter: Seq<Entry>) -> Bool {
+    let ct = last_term(cand);
+    let vt = last_term(voter);
+    ct > vt || (ct == vt && cand.len() >= voter.len())
+}
+
+fn log_has_cmd(log: Seq<Entry>, c: Cmd) -> Bool {
+    (log.len() >= 1 && log[0].cmd == c)
+        || (log.len() >= 2 && log[1].cmd == c)
+        || (log.len() >= 3 && log[2].cmd == c)
+}
+
+fn replicated_count(nodes: Map<Node, NodeState>, idx: Int, term: Int) -> Int {
+    let c1 = if nodes[N1].log.len() >= idx && nodes[N1].log[idx - 1].term == term { 1 } else { 0 };
+    let c2 = if nodes[N2].log.len() >= idx && nodes[N2].log[idx - 1].term == term { 1 } else { 0 };
+    let c3 = if nodes[N3].log.len() >= idx && nodes[N3].log[idx - 1].term == term { 1 } else { 0 };
+    c1 + c2 + c3
+}
+
+impl State {
+    action init() -> State {
+        State {
+            nodes: { N1 -> empty_node(), N2 -> empty_node(), N3 -> empty_node() },
+            leaders_in_term: { 1 -> {}, 2 -> {}, 3 -> {} },
+            w1_acked: false,
+            w2_acked: false,
+            stale_read: false,
+            ack_lost: false,
+            double_apply: false,
+            w1_submitted: false,
+            w1_retried: false,
+            w2_submitted: false,
+            rd_submitted: false,
+            rd_after_w2: false,
+        }
+    }
+
+    // Atomic quorum election: candidate `c` and one peer `v` (majority = 2 of 3)
+    // move to term `t` and durably vote for `c` (atomic voteStore semantics).
+    // Note: an old leader in a lower term may STILL think it is Leader (partition!).
+    action elect(self, c: Node, v: Node, t: 1..=3) -> State {
+        require c != v;
+        let cn = self.nodes[c];
+        let vn = self.nodes[v];
+        require t > cn.term && t > vn.term;
+        require up_to_date(cn.log, vn.log);
+        let new_cn = NodeState { ..cn, term: t, role: Leader, voted_for: Some(c) };
+        let new_vn = NodeState { ..vn, term: t, role: Follower, voted_for: Some(c) };
+        let lost = (self.w1_acked && !log_has_cmd(cn.log, W1))
+            || (self.w2_acked && !log_has_cmd(cn.log, W2));
+        Self {
+            ..self,
+            nodes: self.nodes.update(c, new_cn).update(v, new_vn),
+            leaders_in_term: self.leaders_in_term.update(t, self.leaders_in_term[t] | {c}),
+            ack_lost: self.ack_lost || lost,
+        }
+    }
+
+    // Leader appends a client command (W1, retry W1, W2, or logged Rd) to its Bolt log.
+    action client_append(self, l: Node, cmd: Cmd) -> State {
+        let ln = self.nodes[l];
+        require ln.role == Leader && ln.log.len() < 3;
+        require (cmd == W1 && (!self.w1_submitted || !self.w1_retried))
+            || (cmd == W2 && self.w1_acked && !self.w2_submitted)
+            || (cmd == Rd && self.w1_acked && !self.rd_submitted);
+        let entry = Entry { term: ln.term, cmd: cmd };
+        let new_ln = NodeState { ..ln, log: ln.log.push(entry) };
+        let is_retry = cmd == W1 && self.w1_submitted;
+        Self {
+            ..self,
+            nodes: self.nodes.update(l, new_ln),
+            w1_submitted: self.w1_submitted || cmd == W1,
+            w1_retried: self.w1_retried || is_retry,
+            w2_submitted: self.w2_submitted || cmd == W2,
+            rd_submitted: self.rd_submitted || cmd == Rd,
+            rd_after_w2: self.rd_after_w2 || (cmd == Rd && self.w2_acked),
+            // Mutant: ACK immediately after local append (before quorum replication).
+            w1_acked: self.w1_acked || (ACK_BEFORE_QUORUM && cmd == W1),
+            w2_acked: self.w2_acked || (ACK_BEFORE_QUORUM && cmd == W2),
+        }
+    }
+
+    // Leader replicates its next matching log entry to follower `f` (AppendEntries).
+    // If `f` has a conflicting suffix from a lower term, `f` truncates it and adopts `l`'s prefix.
+    action replicate(self, l: Node, f: Node) -> State {
+        require l != f;
+        let ln = self.nodes[l];
+        let fn_ = self.nodes[f];
+        require ln.role == Leader && ln.term >= fn_.term;
+        require ln.log.len() > 0;
+        // Require either extending or fixing a conflict, or advancing commit_idx.
+        let need_sync = fn_.log != ln.log || fn_.term < ln.term || fn_.commit_idx < ln.commit_idx;
+        require need_sync;
+        let new_commit = if ln.commit_idx > fn_.commit_idx { ln.commit_idx } else { fn_.commit_idx };
+        let capped_commit = if new_commit > ln.log.len() { ln.log.len() } else { new_commit };
+        let new_fn = NodeState {
+            ..fn_,
+            term: ln.term,
+            role: Follower,
+            voted_for: if ln.term > fn_.term { None } else { fn_.voted_for },
+            log: ln.log,
+            commit_idx: capped_commit,
+        };
+        Self { ..self, nodes: self.nodes.update(f, new_fn) }
+    }
+
+    // Leader advances commit_idx to `idx` when replicated on a majority (>= 2).
+    // Raft §5.4.2: only commit entries from leader's CURRENT term (unless mutant disables).
+    action advance_commit(self, l: Node, idx: 1..=3) -> State {
+        let ln = self.nodes[l];
+        require ln.role == Leader && idx > ln.commit_idx && idx <= ln.log.len();
+        let entry_term = ln.log[idx - 1].term;
+        require !CURRENT_TERM_COMMIT_RULE || entry_term == ln.term;
+        require replicated_count(self.nodes, idx, entry_term) >= 2;
+        let new_ln = NodeState { ..ln, commit_idx: idx };
+        Self { ..self, nodes: self.nodes.update(l, new_ln) }
+    }
+
+    // FSM.Apply: execute next committed log entry on node `n` (raft/fsm.go:106-165).
+    // On leader, completing FSM.Apply sends the HTTP ACK to the client (raft/main.go:373-378).
+    action fsm_apply(self, n: Node) -> State {
+        let ns = self.nodes[n];
+        require ns.applied_idx < ns.commit_idx && ns.applied_idx < ns.log.len();
+        let entry = ns.log[ns.applied_idx];
+        let next_idx = ns.applied_idx + 1;
+        let is_dup_w1 = entry.cmd == W1 && ns.seen_w1;
+        let new_reg = if entry.cmd == W1 && (!ENABLE_DEDUP || !is_dup_w1) {
+            1
+        } else if entry.cmd == W2 {
+            2
+        } else {
+            ns.reg
+        };
+        let new_w1_count = if entry.cmd == W1 && (!ENABLE_DEDUP || !is_dup_w1) {
+            if ns.w1_apply_count < 2 { ns.w1_apply_count + 1 } else { 2 }
+        } else {
+            ns.w1_apply_count
+        };
+        let new_ns = NodeState {
+            ..ns,
+            applied_idx: next_idx,
+            reg: new_reg,
+            seen_w1: ns.seen_w1 || entry.cmd == W1,
+            w1_apply_count: new_w1_count,
+        };
+        // Real-time linearizability: if Rd was invoked after W2 was ACKed,
+        // applying Rd must observe reg == 2; if after W1 was ACKed, reg >= 1.
+        let read_stale = entry.cmd == Rd && ((self.rd_after_w2 && new_reg < 2) || (!self.rd_after_w2 && new_reg < 1));
+        let ack_w1 = ns.role == Leader && entry.cmd == W1;
+        let ack_w2 = ns.role == Leader && entry.cmd == W2;
+        Self {
+            ..self,
+            nodes: self.nodes.update(n, new_ns),
+            w1_acked: self.w1_acked || ack_w1,
+            w2_acked: self.w2_acked || ack_w2,
+            stale_read: self.stale_read || read_stale,
+            double_apply: self.double_apply || new_w1_count > 1,
+        }
+    }
+
+    // Mutant-only: stale leader serves an unlogged local read from its SQL projection.
+    action local_read_shortcut(self, l: Node) -> State {
+        let ln = self.nodes[l];
+        require LOCAL_READ_SHORTCUT && ln.role == Leader;
+        let read_stale = (self.w2_acked && ln.reg < 2) || (self.w1_acked && ln.reg < 1);
+        Self { ..self, stale_read: self.stale_read || read_stale }
+    }
+
+    // Crash & restart: loses volatile role and disposable in-memory SQL projection
+    // (applied_idx=0, reg=0, seen_w1=false), preserves durable Bolt term/vote/log.
+    // On restart, FSM replays committed log entries via fsm_apply.
+    action crash_and_restart(self, n: Node) -> State {
+        let ns = self.nodes[n];
+        require ns.role == Leader || ns.applied_idx > 0;
+        let restarted = NodeState {
+            ..ns,
+            role: Follower,
+            applied_idx: 0,
+            reg: 0,
+            seen_w1: false,
+            w1_apply_count: 0,
+        };
+        Self { ..self, nodes: self.nodes.update(n, restarted) }
+    }
+
+    action next(self) -> State {
+        any {
+            any c: Node { any v: Node { any t: 1..=3 { self.elect(c, v, t) } } },
+            any l: Node { any cmd: Cmd { self.client_append(l, cmd) } },
+            any l: Node { any f: Node { self.replicate(l, f) } },
+            any l: Node { any idx: 1..=3 { self.advance_commit(l, idx) } },
+            any n: Node { self.fsm_apply(n) },
+            any l: Node { self.local_read_shortcut(l) },
+            any n: Node { self.crash_and_restart(n) },
+            self,
+        }
+    }
+
+    fn election_safety(self) -> Bool {
+        self.leaders_in_term[1].len() <= 1
+            && self.leaders_in_term[2].len() <= 1
+            && self.leaders_in_term[3].len() <= 1
+    }
+
+    fn ack_preserved(self) -> Bool { !self.ack_lost }
+    fn linearizable_reads(self) -> Bool { !self.stale_read }
+    fn dedup_safe(self) -> Bool { !self.double_apply }
+    fn log_matching(self) -> Bool {
+        let l1 = self.nodes[N1].log;
+        let l2 = self.nodes[N2].log;
+        let l3 = self.nodes[N3].log;
+        let m12_0 = l1.len() < 1 || l2.len() < 1 || l1[0].term != l2[0].term || l1[0] == l2[0];
+        let m12_1 = l1.len() < 2 || l2.len() < 2 || l1[1].term != l2[1].term || (l1[1] == l2[1] && l1[0] == l2[0]);
+        let m13_0 = l1.len() < 1 || l3.len() < 1 || l1[0].term != l3[0].term || l1[0] == l3[0];
+        let m13_1 = l1.len() < 2 || l3.len() < 2 || l1[1].term != l3[1].term || (l1[1] == l3[1] && l1[0] == l3[0]);
+        let m23_0 = l2.len() < 1 || l3.len() < 1 || l2[0].term != l3[0].term || l2[0] == l3[0];
+        let m23_1 = l2.len() < 2 || l3.len() < 2 || l2[1].term != l3[1].term || (l2[1] == l3[1] && l2[0] == l3[0]);
+        m12_0 && m12_1 && m13_0 && m13_1 && m23_0 && m23_1
+    }
+}
+
+model raft_e2e_safe {
+    const LOCAL_READ_SHORTCUT = false;
+    const ACK_BEFORE_QUORUM = false;
+    const CURRENT_TERM_COMMIT_RULE = true;
+    const ENABLE_DEDUP = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::election_safety,
+        State::log_matching,
+        State::ack_preserved,
+        State::linearizable_reads,
+        State::dedup_safe,
+    ];
+}
+
+// Negative control 1: unlogged local read from a partitioned/stale leader
+// returns a value older than an ACKed write.
+model local_read_mutant {
+    ..raft_e2e_safe;
+    const LOCAL_READ_SHORTCUT = true;
+    expect = invariant(State::linearizable_reads);
+}
+
+// Negative control 2: Tier-3 RAM-only ACK before quorum replication loses ACKed write.
+model ram_ack_mutant {
+    ..raft_e2e_safe;
+    const ACK_BEFORE_QUORUM = true;
+    expect = invariant(State::ack_preserved);
+}
+
+// Negative control 3: disabling dedup causes a retried command ID to apply twice.
+model no_dedup_mutant {
+    ..raft_e2e_safe;
+    const ENABLE_DEDUP = false;
+    expect = invariant(State::dedup_safe);
+}

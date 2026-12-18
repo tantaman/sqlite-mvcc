@@ -1,0 +1,32 @@
+[package]
+name = "mvcc-raft"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "mvcc_raft"
+path = "src/lib.rs"
+
+[[bin]]
+name = "raft-node"
+path = "src/bin/raft_node.rs"
+
+[[bin]]
+name = "raft-bucket"
+path = "src/bin/raft_bucket.rs"
+
+[dependencies]
+anyhow = "1"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+hex = "0.4"
+iroh = "=1.6.0"
+libc = "0.2"
+openraft = { version = "0.9", features = ["serde", "storage-v2"] }
+rand = "0.8"
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = "0.26"

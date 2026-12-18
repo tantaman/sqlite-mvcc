@@ -1,0 +1,262 @@
+// Exact protocol model of simultaneous genesis, printed-ID pairing, approval,
+// restart, and erased-disk guard.
+// Sources:
+//   raft/main.go:234-252,276-282 (genesis claim, identity, claimed-<id> guard)
+//   raft/enroll.go:167-234 (founder/learner enrollment, create-only slot)
+//   raft/pair.go:27-36,78-135,153-233 (approve, admit, pair)
+
+const CAS_GENESIS: Bool;
+const REQUIRE_APPROVAL: Bool;
+const CHECK_CLAIMED: Bool;
+const ATOMIC_KEYDIR: Bool;
+const ENFORCE_LEARNER_ONLY: Bool;
+
+type Genesis = | None | G1 | G2
+type KeyDir = | Missing | Partial | Ready
+type Approval = | NoApproval | Approved | Consumed
+
+struct State {
+    // Shared create-only object store state
+    genesis: Genesis,
+    founder1_genesis: Genesis,
+    founder2_genesis: Genesis,
+    slot4_bound: Bool,
+    slot4_learner_only: Bool,
+    claimed1: Bool,
+
+    // Seed's local approval file (allow-<remote>)
+    approval: Approval,
+    paired_without_approval: Bool,
+
+    // Learner's local disk state (pair.key, peer-4/, pair.json)
+    learner_key: Bool,
+    learner_keydir: KeyDir,
+    learner_paired: Bool,
+    learner_wedged: Bool,
+    learner_promoted: Bool,
+
+    // Founder 1's durable Raft state (raft.db)
+    founder1_has_raft: Bool,
+    founder1_running: Bool,
+    erased_voter_rejoined: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            genesis: None,
+            founder1_genesis: None,
+            founder2_genesis: None,
+            slot4_bound: false,
+            slot4_learner_only: false,
+            claimed1: false,
+            approval: NoApproval,
+            paired_without_approval: false,
+            learner_key: false,
+            learner_keydir: Missing,
+            learner_paired: false,
+            learner_wedged: false,
+            learner_promoted: false,
+            founder1_has_raft: false,
+            founder1_running: false,
+            erased_voter_rejoined: false,
+        }
+    }
+
+    // Simultaneous bootstrap: Founder 1 and Founder 2 race claim(genesis).
+    action founder1_claim(self) -> State {
+        require self.founder1_genesis == None;
+        let g = if self.genesis == None || !CAS_GENESIS { G1 } else { self.genesis };
+        Self { ..self, genesis: g, founder1_genesis: g }
+    }
+
+    action founder2_claim(self) -> State {
+        require self.founder2_genesis == None;
+        let g = if self.genesis == None || !CAS_GENESIS { G2 } else { self.genesis };
+        Self { ..self, genesis: g, founder2_genesis: g }
+    }
+
+    // Founder 1 creates claimed-1 and bootstraps Raft (main.go:248-282).
+    action founder1_bootstrap(self) -> State {
+        require self.founder1_genesis != None && !self.founder1_running && !self.claimed1;
+        Self { ..self, claimed1: true, founder1_has_raft: true, founder1_running: true }
+    }
+
+    // Founder 1 disk is erased (raft.db wiped), then operator attempts restart.
+    action founder1_erase_disk(self) -> State {
+        require self.founder1_running;
+        Self { ..self, founder1_has_raft: false, founder1_running: false }
+    }
+
+    action founder1_restart_after_erase(self) -> State {
+        require !self.founder1_running && !self.founder1_has_raft && self.claimed1;
+        if CHECK_CLAIMED {
+            // create(claimed-1) returns os.ErrExist -> panic (fail closed).
+            self
+        } else {
+            Self { ..self, founder1_running: true, erased_voter_rejoined: true }
+        }
+    }
+
+    // Printed-ID pairing flow (raft/pair.go):
+    // 1. Learner generates pair.key.
+    action learner_gen_key(self) -> State {
+        require !self.learner_key;
+        Self { ..self, learner_key: true }
+    }
+
+    // 2. Operator compares printed ID out-of-band and runs `raft-node approve`.
+    action seed_approve(self) -> State {
+        require self.founder1_running && self.learner_key && self.approval != Approved;
+        Self { ..self, approval: Approved }
+    }
+
+    // 3. Learner creates peer-4 keydir (either atomically or non-atomically).
+    action learner_mkdir_partial(self) -> State {
+        require self.learner_key && self.learner_keydir == Missing && !ATOMIC_KEYDIR;
+        require !REQUIRE_APPROVAL || self.approval == Approved;
+        Self { ..self, learner_keydir: Partial }
+    }
+
+    action learner_finish_keydir(self) -> State {
+        require self.learner_key && (self.learner_keydir == Missing || self.learner_keydir == Partial);
+        require !REQUIRE_APPROVAL || self.approval == Approved;
+        Self { ..self, learner_keydir: Ready }
+    }
+
+    // Crash after non-atomic Mkdir leaves Partial dir -> restart panics on LoadX509KeyPair.
+    action learner_restart_partial(self) -> State {
+        require self.learner_keydir == Partial;
+        Self { ..self, learner_wedged: true }
+    }
+
+    // 4. Seed admits learner: create-only enroll/4, consumes allow-<remote>.
+    action seed_admit(self) -> State {
+        require self.founder1_running && self.learner_keydir == Ready && !self.learner_paired;
+        require !REQUIRE_APPROVAL || self.approval == Approved;
+        Self {
+            ..self,
+            slot4_bound: true,
+            slot4_learner_only: true,
+            approval: if self.approval == Approved { Consumed } else { self.approval },
+            paired_without_approval: self.paired_without_approval || self.approval != Approved,
+            learner_paired: true,
+        }
+    }
+
+    // Crash after seed consumes approval but before learner writes pair.json:
+    // learner_paired stays false, approval is Consumed; requires re-approval.
+    action seed_admit_reply_lost(self) -> State {
+        require self.founder1_running && self.learner_keydir == Ready && !self.learner_paired;
+        require !REQUIRE_APPROVAL || self.approval == Approved;
+        Self {
+            ..self,
+            slot4_bound: true,
+            slot4_learner_only: true,
+            approval: Consumed,
+        }
+    }
+
+    // 5. Attempt to promote paired learner via /membership?action=promote (membership.go:38-46).
+    action try_promote_paired(self) -> State {
+        require self.learner_paired && !self.learner_promoted;
+        if ENFORCE_LEARNER_ONLY && self.slot4_learner_only {
+            self
+        } else {
+            Self { ..self, learner_promoted: true }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.founder1_claim(),
+            self.founder2_claim(),
+            self.founder1_bootstrap(),
+            self.founder1_erase_disk(),
+            self.founder1_restart_after_erase(),
+            self.learner_gen_key(),
+            self.seed_approve(),
+            self.learner_mkdir_partial(),
+            self.learner_finish_keydir(),
+            self.learner_restart_partial(),
+            self.seed_admit(),
+            self.seed_admit_reply_lost(),
+            self.try_promote_paired(),
+            self,
+        }
+    }
+
+    fn single_genesis(self) -> Bool {
+        self.founder1_genesis == None
+            || self.founder2_genesis == None
+            || self.founder1_genesis == self.founder2_genesis
+    }
+
+    fn no_unapproved_pair(self) -> Bool {
+        !self.paired_without_approval
+    }
+
+    fn no_erased_voter_rejoin(self) -> Bool {
+        !self.erased_voter_rejoined
+    }
+
+    fn no_wedged_keydir(self) -> Bool {
+        !self.learner_wedged
+    }
+
+    fn paired_never_promoted(self) -> Bool {
+        !self.learner_promoted
+    }
+}
+
+model bootstrap_and_pair_safe {
+    const CAS_GENESIS = true;
+    const REQUIRE_APPROVAL = true;
+    const CHECK_CLAIMED = true;
+    const ATOMIC_KEYDIR = true;
+    const ENFORCE_LEARNER_ONLY = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::single_genesis,
+        State::no_unapproved_pair,
+        State::no_erased_voter_rejoin,
+        State::no_wedged_keydir,
+        State::paired_never_promoted,
+    ];
+}
+
+// Negative control 1: non-atomic Mkdir in pair.go/enroll.go wedges restart.
+model non_atomic_keydir_bug {
+    ..bootstrap_and_pair_safe;
+    const ATOMIC_KEYDIR = false;
+    expect = invariant(State::no_wedged_keydir);
+}
+
+// Negative control 2: non-CAS genesis allows split cluster IDs.
+model split_genesis_mutant {
+    ..bootstrap_and_pair_safe;
+    const CAS_GENESIS = false;
+    expect = invariant(State::single_genesis);
+}
+
+// Negative control 3: skipping claimed-<id> lets an erased voter rejoin.
+model erased_voter_mutant {
+    ..bootstrap_and_pair_safe;
+    const CHECK_CLAIMED = false;
+    expect = invariant(State::no_erased_voter_rejoin);
+}
+
+// Negative control 4: skipping LearnerOnly guard lets a paired learner vote.
+model promote_paired_mutant {
+    ..bootstrap_and_pair_safe;
+    const ENFORCE_LEARNER_ONLY = false;
+    expect = invariant(State::paired_never_promoted);
+}
+
+// Negative control 5: skipping explicit approval allows unapproved pairing.
+model unapproved_pair_mutant {
+    ..bootstrap_and_pair_safe;
+    const REQUIRE_APPROVAL = false;
+    expect = invariant(State::no_unapproved_pair);
+}
