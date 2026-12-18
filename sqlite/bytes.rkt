@@ -47,6 +47,8 @@
          bytes-ltrim
          bytes-rtrim
          bytes-instr
+         slice-instr
+         slice-utf8-pos
          bytes-utf8-instr
          bytes-utf8-len
          bytes-utf8-substr

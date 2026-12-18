@@ -124,6 +124,8 @@ pub fn check_module_with_store(
         unions: own_m.unions,
         effects: own_m.effects,
         consts: own_m.consts,
+        globals: own_m.globals,
+        dispatch_tables: own_m.dispatch_tables,
         fns: own_m.fns,
         exports_c: own_m.exports_c,
         imports_c: own_m.imports_c,

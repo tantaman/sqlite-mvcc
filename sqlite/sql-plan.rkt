@@ -4,23 +4,41 @@
 ;; visits its tree in postorder. Completed children, compiled expressions,
 ;; metadata, probe keys and literal storage are all owned by this builder.
 ;; An unsupported operator drops the entire partial tree in one step.
-(require bedrock/std/vec
+(require bedrock/std/vec bedrock/std/cstring
          "bytes.rkt" "btree.rkt" "mvcc.rkt" "volcano-expr.rkt" "volcano.rkt"
          (only-in "sql-plan-columns.rkt" SqlJoinPair)
+         (only-in "sql-plan-expr.rkt" SqlProjected)
+         (only-in "sql-cell.rkt" SqlResultCell sql-cell-bytes)
+         (only-in "sql-results.rkt" SqlResultColumn SqlResultRows)
+         (only-in "sql-result-columns.rkt" SqlResultColumns sql-columns-init!
+                  sql-columns-table! sql-columns-copy! sql-column-set!)
+         (only-in "sql-table.rkt" SqlTable)
+         (only-in "sql-collation.rkt" SqlCollations)
          "sql-plan-meta.rkt" (only-in "sql-parser-ast.rkt" EXPR_COL) "sql-compile.rkt" "sql-in.rkt" "sql-rows.rkt"
          (only-in "sql-sets.rkt" sql-unique-keys-new))
 
 (provide SqlPlan sql-plan-new sql-plan-resolve! sql-plan-expr! sql-plan-retry! sql-plan-order-col!
          sql-plan-table! sql-plan-clustered! sql-plan-index! sql-plan-empty! sql-plan-point!
          sql-plan-scan! sql-plan-seek! sql-plan-probes! sql-plan-loose!
-         sql-plan-values! sql-plan-value!
+         sql-plan-values! sql-plan-value! sql-plan-values-rows!
          sql-plan-filter! sql-plan-remap! sql-plan-output!
          SqlPlanFacts SqlPlanRoute SqlPlanLimits sql-plan-route! sql-plan-limits!
          sql-plan-union! sql-plan-finish! sql-plan-order!
          SqlHashRule sql-plan-nested! sql-plan-lookup! sql-plan-hash!
-         sql-plan-aggregate!)
+         sql-plan-aggregate!
+         sql-plan-checkpoint sql-plan-rollback!
+         sql-plan-node-width sql-plan-node-preserves-rowid? sql-plan-node-cols
+         sql-plan-set-top-schema! sql-plan-set-top-table-schema!
+         sql-plan-set-right-table-schema! sql-plan-set-top-proj-schema!
+         sql-plan-set-top-single-col-schema! sql-plan-set-top-cols-copy!
+         sql-plan-take-top-schema!)
 
-(define-struct SqlPlanNode #:layout c [node : BvNode] [width : u32] [depth : u32])
+(define-fn (empty-plan-cols) -> SqlResultColumns #:inline always
+  (SqlResultColumns (vec-into-boxed-slice (vec-new #:types (SqlResultColumn)))))
+
+(define-struct SqlPlanNode #:layout c
+  [node : BvNode] [width : u32] [depth : u32]
+  [cols : SqlResultColumns] [preserves-rowid : bool])
 (define-struct SqlPrograms #:layout c
   [code : (Vec BvExprProg)] [mask : u64] [rowid : bool] [second : bool])
 
@@ -29,7 +47,8 @@
   [compiler : SqlCompiler] [preds : SqlPrograms] [outputs : SqlPrograms]
   [left : SqlPrograms] [right : SqlPrograms]
   [table : BvTableMeta] [index : BvIdxMeta] [unique : bool]
-  [values : SqlKeys] [order : (Vec OrderRule)])
+  [values : SqlKeys] [order : (Vec OrderRule)]
+  [right-cols : SqlResultColumns] [empty-cols : SqlResultColumns])
 
 (define-fn (programs) -> SqlPrograms #:inline always
   (SqlPrograms (vec-new #:types (BvExprProg)) 0 #f #f))
@@ -38,7 +57,7 @@
   (SqlPlan (vec-new #:types (SqlPlanNode)) 1 (sql-compiler-new)
            (programs) (programs) (programs) (programs)
            (bv-table-meta-empty) (bv-idx-meta-empty) #f (sql-keys-new 0)
-           (vec-new #:types (OrderRule))))
+           (vec-new #:types (OrderRule)) (empty-plan-cols) (empty-plan-cols)))
 
 (define-fn (add-program! [group : (Mut SqlPrograms)] [c : (Mut SqlCompiler)]) -> Unit
   (set-field! group mask (bitor (field group mask) (field c columns)))
@@ -106,19 +125,198 @@
 (define-fn (child-count [p : (Ref SqlPlan)]) -> u64 #:inline always
   (with-view ([s p -> stack]) (vec-len s)))
 
-(define-fn (push-node! [p : (Mut SqlPlan)] [node : BvNode] [width : u32] [depth : u32]) -> bool
+(define-fn (push-node-schema! [p : (Mut SqlPlan)] [node : BvNode] [width : u32] [depth : u32]
+                              [cols : SqlResultColumns] [preserves-rowid : bool]) -> bool
   (when (or (> depth 64) (> width #x7fffffff)) (return #f))
-  (with-view #:mut ([s p -> stack]) (vec-push! s (SqlPlanNode node width depth)))
+  (with-view #:mut ([s p -> stack])
+    (vec-push! s (SqlPlanNode node width depth cols preserves-rowid)))
   #t)
+
+(define-fn (push-node! [p : (Mut SqlPlan)] [node : BvNode] [width : u32] [depth : u32]) -> bool
+  (push-node-schema! p node width depth (empty-plan-cols) #f))
 
 (define-fn (pop-node! [p : (Mut SqlPlan)]) -> SqlPlanNode
   (with-view #:mut ([s p -> stack])
     (match (vec-pop! s)
       [(VecSome ch) ch]
-      [(VecNone) (SqlPlanNode (NEmpty (BvEmptyState 0)) 0 65)])))
+      [(VecNone) (SqlPlanNode (NEmpty (BvEmptyState 0)) 0 65 (empty-plan-cols) #f)])))
 
 (define-fn (take-node! [ch : (Mut SqlPlanNode)]) -> BvNode #:inline always
   (replace-field! ch node (NEmpty (BvEmptyState 0))))
+
+(define-fn (take-cols! [ch : (Mut SqlPlanNode)]) -> SqlResultColumns #:inline always
+  (replace-field! ch cols (empty-plan-cols)))
+
+(define-fn (sql-plan-checkpoint [p : (Ref SqlPlan)]) -> u64
+  (with-view ([s p -> stack]) (vec-len s)))
+
+(define-fn (sql-plan-rollback! [p : (Mut SqlPlan)] [cp : u64]) -> Unit
+  (with-view #:mut ([s p -> stack])
+    (when (< cp (vec-len s)) (vec-truncate! s cp)))
+  (set-field! p compiler (sql-compiler-new))
+  (set-field! p preds (programs))
+  (set-field! p outputs (programs))
+  (set-field! p left (programs))
+  (set-field! p right (programs))
+  (set-field! p table (bv-table-meta-empty))
+  (set-field! p index (bv-idx-meta-empty))
+  (set-field! p unique #f)
+  (set-field! p values (sql-keys-new 0))
+  (set-field! p order (vec-new #:types (OrderRule)))
+  (set-field! p right-cols (empty-plan-cols)))
+
+(define-fn (sql-plan-node-width [p : (Ref SqlPlan)] [back : u64]) -> i32
+  (with-view ([s p -> stack])
+    (let-view ([(ns len) (vec-slice s)])
+      (if (< back len)
+          (let-view ([nd (slice-at ns (- (- len 1) back))]) (trunc i32 (field nd width)))
+          -1))))
+
+(define-fn (sql-plan-node-preserves-rowid? [p : (Ref SqlPlan)] [back : u64]) -> bool
+  (with-view ([s p -> stack])
+    (let-view ([(ns len) (vec-slice s)])
+      (if (< back len)
+          (let-view ([nd (slice-at ns (- (- len 1) back))]) (field nd preserves-rowid))
+          #f))))
+
+(define-view (sql-plan-node-cols [p : (Ref SqlPlan)] [back : u64])
+  -> ([cols : (Ref (Slice SqlResultColumn n))] [n : u64])
+  (with-view ([st p -> stack])
+    (let-view ([(ns len) (vec-slice st)])
+      (if (< back len)
+          (let-view ([nd (slice-at ns (- (- len 1) back))])
+            (with-view ([vs nd -> cols values])
+              (let-view ([(cs cn) (boxed-slice-view vs)])
+                (yield cs cn))))
+          (with-view ([es p -> empty-cols values])
+            (let-view ([(cs cn) (boxed-slice-view es)])
+              (yield cs cn)))))))
+
+(define-fn (sql-plan-set-top-schema! [p : (Mut SqlPlan)] [cols : SqlResultColumns]
+                                     [preserves-rowid : bool]) -> Unit
+  (with-view #:mut ([s p -> stack])
+    (let-view #:mut ([(ns len) (vec-mut-slice s)])
+      (when (> len 0)
+        (let-view #:mut ([nd (slice-at ns (- len 1))])
+          (set-field! nd cols cols)
+          (set-field! nd preserves-rowid preserves-rowid))))))
+
+(define-fn (build-table-cols [tm : (Ref SqlTable)] [label : (Ref (Slice u8 len))] [len : u64]
+                             [r : (Ref SqlCollations)]) -> SqlResultColumns
+  (let ([nc (zext u64 (field (field tm layout) ncols))]
+        [out (empty-plan-cols)])
+    (sql-columns-init! out nc)
+    (with-view #:mut ([vs out -> values])
+      (let-view #:mut ([(cs cn) (boxed-slice-mut-view vs)])
+        (ignore (sql-columns-table! cs cn 0 tm label len #f r))))
+    out))
+
+(define-fn (sql-plan-set-top-table-schema! [p : (Mut SqlPlan)] [tm : (Ref SqlTable)]
+                                           [label : (Ref (Slice u8 len))] [len : u64]
+                                           [r : (Ref SqlCollations)] [preserves-rowid : bool]) -> bool
+  (let ([cols (build-table-cols tm label len r)])
+    (sql-plan-set-top-schema! p cols preserves-rowid)
+    #t))
+
+(define-fn (sql-plan-set-right-table-schema! [p : (Mut SqlPlan)] [tm : (Ref SqlTable)]
+                                             [label : (Ref (Slice u8 len))] [len : u64]
+                                             [r : (Ref SqlCollations)]) -> bool
+  (set-field! p right-cols (build-table-cols tm label len r))
+  #t)
+
+(define-fn (sql-plan-set-top-proj-schema! [p : (Mut SqlPlan)]
+                                          [projs : (Ref (Slice SqlProjected n))] [n : u64]
+                                          [preserves-rowid : bool]) -> Unit
+  (let ([out (empty-plan-cols)]
+        [nil : (Array u8 1) (array-make 0)])
+    (sql-columns-init! out n)
+    (with-view #:mut ([vs out -> values])
+      (let-view #:mut ([(cs cn) (boxed-slice-mut-view vs)])
+        (let-view ([es (array-slice nil)])
+          (let-view ([e0 (sub-slice es 0 0)])
+            (for-index ([i n])
+              (let-view ([pr (slice-at projs i)])
+                (with-view ([nm pr -> name])
+                  (let-view ([(ns nl) (cstring-view nm)])
+                    (ignore (sql-column-set! cs cn i e0 0 #f ns nl (not (cstring-null? nm))
+                                             (field pr affinity) (field pr collation) #f #f))))))))))
+    (sql-plan-set-top-schema! p out preserves-rowid)))
+
+(define-fn (sql-plan-set-top-single-col-schema! [p : (Mut SqlPlan)]
+                                                [name : (Ref (Slice u8 n))] [n : u64]
+                                                [aff : u8] [coll : u8]
+                                                [preserves-rowid : bool]) -> Unit
+  (let ([out (empty-plan-cols)]
+        [nil : (Array u8 1) (array-make 0)])
+    (sql-columns-init! out 1)
+    (with-view #:mut ([vs out -> values])
+      (let-view #:mut ([(cs cn) (boxed-slice-mut-view vs)])
+        (let-view ([es (array-slice nil)])
+          (let-view ([e0 (sub-slice es 0 0)])
+            (ignore (sql-column-set! cs cn 0 e0 0 #f name n #t aff coll #f #f))))))
+    (sql-plan-set-top-schema! p out preserves-rowid)))
+
+(define-fn (sql-plan-set-top-cols-copy! [p : (Mut SqlPlan)]
+                                        [src : (Ref (Slice SqlResultColumn n))] [n : u64]
+                                        [preserves-rowid : bool]) -> Unit
+  (let ([out (empty-plan-cols)])
+    (sql-columns-init! out n)
+    (with-view #:mut ([vs out -> values])
+      (let-view #:mut ([(cs cn) (boxed-slice-mut-view vs)])
+        (ignore (sql-columns-copy! cs cn 0 src n 0))))
+    (sql-plan-set-top-schema! p out preserves-rowid)))
+
+(define-fn (sql-plan-take-top-schema! [p : (Mut SqlPlan)] [out : (Mut SqlResultColumns)]) -> bool
+  (with-view #:mut ([s p -> stack])
+    (let-view #:mut ([(ns len) (vec-mut-slice s)])
+      (if (> len 0)
+          (let-view #:mut ([nd (slice-at ns (- len 1))])
+            (mut-set! out (take-cols! nd))
+            #t)
+          #f))))
+
+(define-fn (concat-plan-cols [left : (Ref SqlResultColumns)] [right : (Ref SqlResultColumns)]
+                             [skip : u64] [clear-rowid : bool]) -> SqlResultColumns
+  (with-view ([lv left -> values] [rv right -> values])
+    (let-view ([(ls nl) (boxed-slice-view lv)] [(rs nr) (boxed-slice-view rv)])
+      (when (and (= nl 0) (= nr 0)) (return (empty-plan-cols)))
+      (var [rk : u64 nr])
+      (when (!= skip 0)
+        (let ([one : u64 1])
+          (for-index ([i (min nr 64)])
+            (when (!= (bitand skip (shl one i)) 0)
+              (when (> rk 0) (set! rk (- rk 1)))))))
+      (let ([tot (+ nl rk)] [out (empty-plan-cols)])
+        (sql-columns-init! out tot)
+        (with-view #:mut ([ov out -> values])
+          (let-view #:mut ([(dst dn) (boxed-slice-mut-view ov)])
+            (ignore (sql-columns-copy! dst dn 0 ls nl 0))
+            (ignore (sql-columns-copy! dst dn nl rs nr skip))
+            (when clear-rowid
+              (for-index ([i dn])
+                (let-view #:mut ([c (slice-at dst i)])
+                  (set-field! c rowid #f))))))
+        out))))
+
+(define-fn (remap-plan-cols [src : (Ref SqlResultColumns)]
+                            [cols : (Ref (Slice i32 n))] [n : u64]) -> SqlResultColumns
+  (with-view ([sv src -> values])
+    (let-view ([(ss sn) (boxed-slice-view sv)])
+      (when (= sn 0) (return (empty-plan-cols)))
+      (let ([out (empty-plan-cols)])
+        (sql-columns-init! out n)
+        (with-view #:mut ([ov out -> values])
+          (let-view #:mut ([(dst dn) (boxed-slice-mut-view ov)])
+            (for-index ([i (min n dn)])
+              (let ([idx (slice-ref cols i)])
+                (when (and (>= idx 0) (< (zext u64 idx) sn))
+                  (let-view ([c (slice-at ss (zext u64 idx))])
+                    (with-view ([tbl c -> table] [nm c -> name])
+                      (let-view #:mut ([d (slice-at dst i)])
+                        (mut-set! d (SqlResultColumn (cstring-clone tbl) (cstring-clone nm)
+                                                     (field c affinity) (field c collation)
+                                                     (field c rowid) (field c hidden)))))))))))
+        out))))
 
 (define-fn (sql-plan-table! [p : (Mut SqlPlan)] [id : i32] [pk : i32]) -> bool
   (when (or (< id 0) (< pk -1) (>= pk 64)) (return #f))
@@ -235,6 +433,32 @@
            [slab (replace-field! vs slab (bytes-empty))])
       (push-node! p (NConstRows (box-new (BvConstRowsState width rows 0 cells slab))) width 0))))
 
+(define-fn (sql-plan-values-rows! [p : (Mut SqlPlan)] [rows : (Ref SqlResultRows)]
+                                  [cols : (Ref (Slice SqlResultColumn nc))] [nc : u64]
+                                  [preserves-rowid : bool]) -> bool
+  (when (> nc #x7fffffff) (return #f))
+  (with-view ([rs rows -> rows])
+    (let-view ([(rxs nr) (vec-slice rs)])
+      (for-index ([r nr])
+        (let-view ([row (slice-at rxs r)])
+          (with-view ([vs row -> values])
+            (let-view ([(cells n) (boxed-slice-view vs)])
+              (when (< n nc)
+                (set-field! p values (sql-keys-new 0))
+                (return #f))
+              (for-index ([i nc])
+                (let-view ([v (slice-at cells i)])
+                  (when (!= (field v subtype) 0)
+                    (set-field! p values (sql-keys-new 0))
+                    (return #f))
+                  (let-view ([(bs bl) (sql-cell-bytes v)])
+                    (unless (sql-plan-value! p (field v tag) (field v i) (field v f) bs bl)
+                      (set-field! p values (sql-keys-new 0))
+                      (return #f)))))))))
+      (unless (sql-plan-values! p (trunc i32 nc) nr) (return #f))
+      (sql-plan-set-top-cols-copy! p cols nc preserves-rowid)
+      #t)))
+
 ;; Wait until a scan has its final projection before checking index
 ;; coverage or widening the filter mask. Reading the integer primary key
 ;; is free. If decoding the filter already walks the whole needed record
@@ -313,12 +537,13 @@
 
 (define-fn (sql-plan-filter! [p : (Mut SqlPlan)]) -> bool
   (let* ([ch (pop-node! p)] [w (field ch width)] [d (field ch depth)]
+         [pr (field ch preserves-rowid)] [sc (take-cols! ch)]
          [preds (replace-field! p preds (programs))])
     (when (or (> d 64) (= (program-count preds) 0)) (return #f))
     (if (with-view #:mut ([node ch -> node]) (fuse-filter! node preds))
-        (push-node! p (take-node! ch) w d)
-        (push-node! p (NFilter (box-new (BvFilterState (box-new (seal! ch)) (take-code! preds))))
-                    w (+ d 1)))))
+        (push-node-schema! p (take-node! ch) w d sc pr)
+        (push-node-schema! p (NFilter (box-new (BvFilterState (box-new (seal! ch)) (take-code! preds))))
+                           w (+ d 1) sc pr))))
 
 ;; Direct column numbers are nonnegative. -2 is the child rowid and
 ;; -1 consumes the next compiled output expression.
@@ -428,52 +653,76 @@
              (and direct (map-branches! s cols n preserve m out)))]
           [_ #f]))))
 
+(define-fn (compose-remap-map [inner : (Ref (Vec i32))]
+                              [cols : (Ref (Slice i32 n))] [n : u64]) -> (Vec i32)
+  (let ([v (vec-with-cap #:types (i32) n)])
+    (let-view ([(imap im) (vec-slice inner)])
+      (for-index ([i n])
+        (let ([c (slice-ref cols i)])
+          (if (and (>= c 0) (< (zext u64 c) im))
+              (vec-push! v (slice-ref imap (zext u64 c)))
+              (vec-push! v c)))))
+    v))
+
 (define-fn (sql-plan-project! [p : (Mut SqlPlan)] [cols : (Ref (Slice i32 n))] [n : u64]
                              [preserve : bool] [remap : bool]) -> bool
   (let* ([ch (pop-node! p)] [w (field ch width)] [d (field ch depth)]
+         [sc (if remap (with-view ([c ch -> cols]) (remap-plan-cols c cols n)) (empty-plan-cols))]
          [out (replace-field! p outputs (programs))]
          [m (mapping cols n w preserve out)] [width (trunc u32 n)])
     (when (or (> d 64) (not (field m ok))) (return #f))
     (cond
       [(and (not remap) (> n 0)
             (with-view #:mut ([node ch -> node]) (fuse-project! node cols n preserve m out)))
-       (push-node! p (take-node! ch) width d)]
+       (push-node-schema! p (take-node! ch) width d sc preserve)]
       [(= (field m expressions) 0)
-       (push-node! p
-         (NRemapCols (box-new
-           (BvRemapColsState (box-new (seal! ch)) (column-map cols n) (bv-rowbuf-new (zext u64 w)))))
-         width (+ d 1))]
+       (let ([fused-remap
+              (with-view #:mut ([node ch -> node])
+                (match node
+                  [(NRemapCols b)
+                   (let-view #:mut ([r (box-deref b)])
+                     (let ([composed (with-view ([im r -> col-map])
+                                       (compose-remap-map im cols n))])
+                       (set-field! r col-map composed)
+                       #t))]
+                  [_ #f]))])
+         (if fused-remap
+             (push-node-schema! p (take-node! ch) width d sc preserve)
+             (push-node-schema! p
+               (NRemapCols (box-new
+                 (BvRemapColsState (box-new (seal! ch)) (column-map cols n) (bv-rowbuf-new (zext u64 w)))))
+               width (+ d 1) sc preserve)))]
       [else
-       (push-node! p
+       (push-node-schema! p
          (NProject (box-new
            (BvProjectState (box-new (seal! ch)) width (column-map cols n)
                            (project-code! cols n out) preserve (bv-rowbuf-new (zext u64 w)))))
-         width (+ d 1))])))
+         width (+ d 1) sc preserve)])))
 
 (define-fn (sql-plan-remap! [p : (Mut SqlPlan)] [cols : (Ref (Slice i32 n))] [n : u64]
                            [preserve : bool]) -> bool
   (sql-plan-project! p cols n preserve #t))
 
 (define-fn (sql-plan-limit! [p : (Mut SqlPlan)] [limit : u64] [offset : u64]) -> bool
-  (let ([ch (pop-node! p)])
-    (push-node! p (NLimitOffset (box-new
-                   (BvLimitOffsetState (box-new (seal! ch)) offset offset limit limit)))
-                (field ch width) (+ (field ch depth) 1))))
+  (let* ([ch (pop-node! p)] [sc (take-cols! ch)] [pr (field ch preserves-rowid)])
+    (push-node-schema! p (NLimitOffset (box-new
+                           (BvLimitOffsetState (box-new (seal! ch)) offset offset limit limit)))
+                       (field ch width) (+ (field ch depth) 1) sc pr)))
 
 (define-fn (sql-plan-distinct! [p : (Mut SqlPlan)] [colls : (Ref (Slice u8 n))] [n : u64]) -> bool
-  (let* ([ch (pop-node! p)] [w (field ch width)])
+  (let* ([ch (pop-node! p)] [w (field ch width)] [sc (take-cols! ch)])
     (when (!= n (zext u64 w)) (return #f))
     (let ([cs (vec-with-cap #:types (u8) n)])
       (for-index ([i n])
         (let ([c (slice-ref colls i)])
           (when (>= c 3) (return #f))
           (vec-push! cs c)))
-      (push-node! p
+      (push-node-schema! p
         (NDistinct (box-new
           (BvDistinctState (box-new (seal! ch)) w cs (vec-new #:types (BvCell)) (bytes-empty)
                            (vec-new #:types (u64)) (vec-new #:types (i64))
                            (vec-new #:types (i64)) 0 0 (array-repeat 0 32))))
-        w (+ (field ch depth) 1)))))
+        w (+ (field ch depth) 1) sc #f))))
 
 (define-fn (branch-without-rowid? [node : (Ref BvNode)]) -> bool
   (match node
@@ -491,29 +740,221 @@
 (define-fn (sql-plan-union! [p : (Mut SqlPlan)] [width : i32] [count : u64] [or-scan : bool]) -> bool
   (when (or (< width 0) (> count (child-count p)) (and (not or-scan) (= count 0))) (return #f))
   (let ([w (zext u32 width)] [branches (vec-with-cap #:types (BvNode) count)])
-    (var ([depth : u32 0] [without : bool #f])
-      (for-index ([_i count])
-        (let ([ch (pop-node! p)])
-          (when (!= w (field ch width)) (return #f))
-          (set! depth (max depth (field ch depth)))
-          (when or-scan
-            (when (with-view ([nd ch -> node]) (branch-without-rowid? nd))
-              (set! without #t)))
-          (vec-push! branches (if or-scan (take-node! ch) (seal! ch)))))
-      (for-index ([i (shr count 1)])
-        (ignore (vec-swap! branches i (- (- count 1) i))))
-      (when (and or-scan without)
-        (let-view ([(xs n) (vec-mut-slice branches)])
-          (for-index ([i n])
-            (let-view #:mut ([br (slice-at xs i)])
-              (mark-branch-need-pk! br)))))
-      (push-node! p
-        (if or-scan
-            (NOrUnionScan (box-new
-              (BvOrUnionState w #f without branches 0 (vec-new #:types (i64)) (vec-new #:types (u8)) 0 0
-                              (sql-unique-keys-new))))
-            (NUnionAll (box-new (BvUnionAllState w branches 0))))
-        w (+ depth 1)))))
+    (var [depth : u32 0])
+    (var [without : bool #f])
+    (var [first-cols : SqlResultColumns (empty-plan-cols)])
+    (var [first-pr : bool #f])
+    (for-index ([i count])
+      (let ([ch (pop-node! p)])
+        (when (!= w (field ch width)) (return #f))
+        (set! depth (max depth (field ch depth)))
+        (when or-scan
+          (when (with-view ([nd ch -> node]) (branch-without-rowid? nd))
+            (set! without #t)))
+        (when (= (+ i 1) count)
+          (set! first-cols (take-cols! ch))
+          (set! first-pr (field ch preserves-rowid)))
+        (vec-push! branches (if or-scan (take-node! ch) (seal! ch)))))
+    (for-index ([i (shr count 1)])
+      (ignore (vec-swap! branches i (- (- count 1) i))))
+    (when (and or-scan without)
+      (let-view ([(xs n) (vec-mut-slice branches)])
+        (for-index ([i n])
+          (let-view #:mut ([br (slice-at xs i)])
+            (mark-branch-need-pk! br)))))
+    (push-node-schema! p
+      (if or-scan
+          (NOrUnionScan (box-new
+            (BvOrUnionState w #f without branches 0 (vec-new #:types (i64)) (vec-new #:types (u8)) 0 0
+                            (sql-unique-keys-new))))
+          (NUnionAll (box-new (BvUnionAllState w branches 0))))
+      w (+ depth 1) first-cols (and or-scan first-pr))))
+
+(define-fn (low-bits-mask [w : u64]) -> u64 #:inline always
+  (let ([one : u64 1])
+    (if (>= w 64) #xffffffffffffffff (- (shl one w) 1))))
+
+(define-fn (prog-col-mask [prog : (Ref BvExprProg)] [src : u8]) -> u64
+  (with-view ([ops prog -> ops])
+    (let-view ([(xs n) (vec-slice ops)])
+      (let ([one : u64 1])
+        (loop ([i : u64 0] [mask : u64 0]) #:invariant (<= i n)
+          (if (< i n)
+              (let* ([ins (slice-ref xs i)]
+                     [op  (field ins op)]
+                     [col : i32
+                          (cond
+                            [(and (= src 0) (= op (BVOP_COL1))) (field ins imm)]
+                            [(and (= src 1) (= op (BVOP_COL2))) (field ins imm)]
+                            [(and (= src 0) (or (= op (BVOP_COL1_CMP_LIT)) (= op (BVOP_COL1_LIKE_LIT)))) (zext i32 (field ins c8))]
+                            [(and (= src 0) (or (= op (BVOP_COL1_MOD_EQ_LIT)) (= op (BVOP_COL1_MOD_LIT)))) (zext i32 (field ins a8))]
+                            [else -1])])
+                (cond
+                  [(< col 0) (recur (+! i 1) mask)]
+                  [(>= col 64) #xffffffffffffffff]
+                  [else (recur (+! i 1) (bitor mask (shl one (zext u64 col))))]))
+              mask))))))
+
+(define-fn (progs-col-mask [progs : (Ref (Vec BvExprProg))] [src : u8]) -> u64
+  (let ([n (vec-len progs)])
+    (loop ([i : u64 0] [mask : u64 0]) #:invariant (<= i n)
+      (if (< i n)
+          (let ([m (vec-with-ref #:types (BvExprProg u64) progs i
+                     (lambda ([p : (Ref BvExprProg)]) (prog-col-mask p src))
+                     0)])
+            (recur (+! i 1) (bitor mask m)))
+          mask))))
+
+(define-fn (i32-cols-mask [cols : (Ref (Vec i32))]) -> u64
+  (let-view ([(xs n) (vec-slice cols)])
+    (let ([one : u64 1])
+      (loop ([i : u64 0] [mask : u64 0]) #:invariant (<= i n)
+        (if (< i n)
+            (let ([c (slice-ref xs i)])
+              (cond
+                [(< c 0) (recur (+! i 1) mask)]
+                [(>= c 64) #xffffffffffffffff]
+                [else (recur (+! i 1) (bitor mask (shl one (zext u64 c))))]))
+            mask)))))
+
+(define-fn (u32-cols-mask [cols : (Ref (Vec u32))]) -> u64
+  (let-view ([(xs n) (vec-slice cols)])
+    (let ([one : u64 1])
+      (loop ([i : u64 0] [mask : u64 0]) #:invariant (<= i n)
+        (if (< i n)
+            (let ([c (zext u64 (slice-ref xs i))])
+              (if (>= c 64)
+                  #xffffffffffffffff
+                  (recur (+! i 1) (bitor mask (shl one c)))))
+            mask)))))
+
+;; Top-down dead-column pruning: propagates exact 64-bit live masks through
+;; projections, filters, limits, and joins so intermediate join rows never
+;; copy unused cells or TEXT/BLOB slabs, and scans decode only live columns.
+(define-fn (prune-live-cols! [node : (Mut BvNode)] [live : u64]) -> Unit
+  (let ([all : u64 #xffffffffffffffff]
+        [one : u64 1])
+    (match node
+      [(NTableScan b)
+       (let-view #:mut ([s (box-deref b)])
+         (when (and (not (field s has-proj)) (!= live all))
+           (set-field! s col-mask (bitand (field s col-mask) (bitor live (field s filter-mask))))))]
+      [(NIdxScan b)
+       (let-view #:mut ([s (box-deref b)])
+         (when (and (not (field s has-proj)) (!= live all))
+           (set-field! s col-mask (bitand (field s col-mask) (bitor live (field s filter-mask))))))]
+      [(NRemapCols b)
+       (let-view #:mut ([r (box-deref b)])
+         (let ([need (with-view ([cm r -> col-map]) (i32-cols-mask cm))])
+           (with-view #:mut ([ch r -> child box-deref])
+             (prune-live-cols! ch need))))]
+      [(NProject b)
+       (let-view #:mut ([pr (box-deref b)])
+         (let ([need (bitor (with-view ([dc pr -> direct-col]) (i32-cols-mask dc))
+                            (with-view ([ps pr -> projs]) (progs-col-mask ps 0)))])
+           (with-view #:mut ([ch pr -> child box-deref])
+             (prune-live-cols! ch need))))]
+      [(NFilter b)
+       (let-view #:mut ([f (box-deref b)])
+         (let ([need (if (= live all) all
+                         (bitor live (with-view ([ps f -> preds]) (progs-col-mask ps 0))))])
+           (with-view #:mut ([ch f -> child box-deref])
+             (prune-live-cols! ch need))))]
+      [(NLimitOffset b)
+       (let-view #:mut ([lo (box-deref b)])
+         (with-view #:mut ([ch lo -> child box-deref])
+           (prune-live-cols! ch live)))]
+      [(NPkInlj b)
+       (let-view #:mut ([j (box-deref b)])
+         (let ([lw (zext u64 (field j lnc))]
+               [rw (zext u64 (field j rnc))])
+           (if (and (!= live all) (< lw 64) (<= (+ lw rw) 64))
+               (let* ([kl (bitand live (low-bits-mask lw))]
+                      [kr (bitand (shr live lw) (low-bits-mask rw))]
+                      [dc (field j drv-col)]
+                      [dcm (if (and (>= dc 0) (< dc 64)) (shl one (zext u64 dc)) 0)]
+                      [nl (bitor kl (bitor dcm
+                            (bitor (with-view ([dp j -> drv-prog]) (prog-col-mask dp 0))
+                                   (with-view ([ep j -> extra-preds]) (progs-col-mask ep 0)))))]
+                      [nr (bitor kr
+                            (bitor (with-view ([pi j -> pushed-inner]) (progs-col-mask pi 0))
+                                   (with-view ([ep j -> extra-preds]) (progs-col-mask ep 1))))])
+                 (set-field! j keep-left kl)
+                 (set-field! j keep-right kr)
+                 (set-field! j col-mask (bitand (field j col-mask) nr))
+                 (with-view #:mut ([o j -> outer box-deref])
+                   (prune-live-cols! o nl)))
+               (with-view #:mut ([o j -> outer box-deref])
+                 (prune-live-cols! o all)))))]
+      [(NIdxInlj b)
+       (let-view #:mut ([j (box-deref b)])
+         (let ([lw (zext u64 (field j lnc))]
+               [rw (zext u64 (field j rnc))])
+           (if (and (!= live all) (< lw 64) (<= (+ lw rw) 64))
+               (let* ([kl (bitand live (low-bits-mask lw))]
+                      [kr (bitand (shr live lw) (low-bits-mask rw))]
+                      [dc (field j drv-col)]
+                      [dcm (if (and (>= dc 0) (< dc 64)) (shl one (zext u64 dc)) 0)]
+                      [rc (field j drv-r-ci)]
+                      [rcm (if (and (>= rc 0) (< rc 64)) (shl one (zext u64 rc)) 0)]
+                      [nl (bitor kl (bitor dcm
+                            (bitor (with-view ([dp j -> drv-prog]) (prog-col-mask dp 0))
+                                   (with-view ([ep j -> extra-preds]) (progs-col-mask ep 0)))))]
+                      [nr (bitor kr (bitor rcm
+                            (bitor (with-view ([pi j -> pushed-inner]) (progs-col-mask pi 0))
+                                   (with-view ([ep j -> extra-preds]) (progs-col-mask ep 1)))))])
+                 (set-field! j keep-left kl)
+                 (set-field! j keep-right kr)
+                 (set-field! j col-mask (bitand (field j col-mask) nr))
+                 (with-view #:mut ([o j -> outer box-deref])
+                   (prune-live-cols! o nl)))
+               (with-view #:mut ([o j -> outer box-deref])
+                 (prune-live-cols! o all)))))]
+      [(NHashJoin b)
+       (let-view #:mut ([j (box-deref b)])
+         (let ([lw (zext u64 (field j lnc))]
+               [rw (zext u64 (field j rnc))]
+               [bir (field j build-is-right)])
+           (if (and (!= live all) (< lw 64) (<= (+ lw rw) 64))
+               (let* ([kl (bitand live (low-bits-mask lw))]
+                      [kr (bitand (shr live lw) (low-bits-mask rw))]
+                      [kb-base (if bir kr kl)]
+                      [kp-base (if bir kl kr)]
+                      [kb (bitor kb-base
+                            (bitor (with-view ([bp j -> equi-build-progs]) (progs-col-mask bp 0))
+                                   (with-view ([sr j -> step-res]) (progs-col-mask sr (if bir 1 0)))))]
+                      [kp (bitor kp-base
+                            (bitor (with-view ([pp j -> equi-probe-progs]) (progs-col-mask pp 0))
+                                   (with-view ([sr j -> step-res]) (progs-col-mask sr (if bir 0 1)))))])
+                 (set-field! j keep-left kl)
+                 (set-field! j keep-right kr)
+                 (set-field! j keep-build kb)
+                 (with-view #:mut ([l j -> left box-deref] [r j -> right box-deref])
+                   (prune-live-cols! l (if bir kp kb))
+                   (prune-live-cols! r (if bir kb kp))))
+               (with-view #:mut ([l j -> left box-deref] [r j -> right box-deref])
+                 (prune-live-cols! l all)
+                 (prune-live-cols! r all)))))]
+      [(NNlj b)
+       (let-view #:mut ([j (box-deref b)])
+         (let ([lw (zext u64 (field j lnc))]
+               [rw (zext u64 (field j rnc))])
+           (if (and (!= live all) (= (field j skip-right-mask) 0) (< lw 64) (<= (+ lw rw) 64))
+               (let* ([kl (bitand live (low-bits-mask lw))]
+                      [kr (bitand (shr live lw) (low-bits-mask rw))]
+                      [nl (bitor kl (bitor (with-view ([ml j -> match-l]) (u32-cols-mask ml))
+                                           (with-view ([ps j -> preds]) (progs-col-mask ps 0))))]
+                      [nr (bitor kr (bitor (with-view ([mr j -> match-r]) (u32-cols-mask mr))
+                                           (with-view ([ps j -> preds]) (progs-col-mask ps 1))))])
+                 (set-field! j keep-left kl)
+                 (set-field! j keep-right kr)
+                 (with-view #:mut ([l j -> left box-deref] [r j -> right box-deref])
+                   (prune-live-cols! l nl)
+                   (prune-live-cols! r nr)))
+               (with-view #:mut ([l j -> left box-deref] [r j -> right box-deref])
+                 (prune-live-cols! l all)
+                 (prune-live-cols! r all)))))]
+      [_ (void)])))
 
 (define-fn (sql-plan-finish! [p : (Mut SqlPlan)] [width : i32] [ok : (Mut bool)]) -> BvPlan
   (mut-set! ok #f)
@@ -528,7 +969,11 @@
              (with-view ([g p -> outputs]) (= (program-count g) 0))
              (with-view ([g p -> left]) (= (program-count g) 0))
              (with-view ([g p -> right]) (= (program-count g) 0)))
-        (begin (mut-set! ok #t) (bv-new-plan (seal! ch) (field ch width)))
+        (begin
+          (mut-set! ok #t)
+          (let ([root (seal! ch)])
+            (prune-live-cols! root #xffffffffffffffff)
+            (bv-new-plan root (field ch width))))
         (bv-new-plan (NEmpty (BvEmptyState 0)) 0))))
 
 ;; A single direct key can bypass the expression VM for Top-K, hash
@@ -593,7 +1038,7 @@
 
 (define-fn (sql-plan-top! [p : (Mut SqlPlan)] [cols : (Ref (Slice i32 n))] [n : u64]
                          [preserve : bool] [keys-on-child : bool] [limit : u64] [offset : u64]) -> bool
-  (let* ([ch (pop-node! p)] [w (field ch width)]
+  (let* ([ch (pop-node! p)] [w (field ch width)] [sc (if (= n 0) (take-cols! ch) (empty-plan-cols))]
          [keys (replace-field! p left (programs))] [out (replace-field! p outputs (programs))]
          [rules (replace-field! p order (vec-new #:types (OrderRule)))]
          [k (vec-len rules)] [map (mapping cols n w preserve out)] [has (> n 0)])
@@ -613,7 +1058,7 @@
                         (vec-push! ns (trunc u8 (field r nulls)))
                         (vec-push! cs (field r coll))))
                     (if (> m 0) (slice-ref xs 0) (OrderRule #f 0 0)))])
-      (push-node! p
+      (push-node-schema! p
         (NTopK (box-new
           (BvTopKState (box-new (seal! ch)) has width (column-map cols n)
                        (project-code! cols n out) preserve (trunc u32 k) keys-on-child
@@ -621,7 +1066,7 @@
                        progs ds ns cs offset limit cap
                        (vec-with-cap #:types (BvTopKEntry) (min cap 64)) 0 0 0 #f
                        (bv-rowbuf-new (zext u64 w)) (bv-rowbuf-new n) (bv-rowbuf-new k))))
-        width (+ (field ch depth) 1)))))
+        width (+ (field ch depth) 1) sc preserve))))
 
 ;; Plan the output of a scan, join, aggregate or UNION ALL. DISTINCT
 ;; compares projected rows, so both sorting and slicing follow it. Other
@@ -668,14 +1113,16 @@
             (vec-push! mr r)
             (vec-push! mc c)
             (set! skip (bitor skip (shl one (zext u64 r))))))
-        (let ([w (- (+ lw rw) (trunc u32 (popcnt skip)))])
-          (push-node! p
+        (let ([w (- (+ lw rw) (trunc u32 (popcnt skip)))]
+              [sc (with-view ([lc left -> cols] [rc right -> cols])
+                    (concat-plan-cols lc rc skip #t))])
+          (push-node-schema! p
             (NNlj (box-new
               (BvNljState (box-new (seal! left)) (box-new (seal! right)) kind lw rw w
-                          ml mr mc skip (take-code! preds)
+                          ml mr mc skip #xffffffffffffffff #xffffffffffffffff (take-code! preds)
                           (bv-rowbuf-new (zext u64 lw)) (bv-rowbuf-new (zext u64 rw))
                           #f #f #f #f)))
-            w depth))))))
+            w depth sc #f))))))
 
 (define-fn (pop-program! [g : (Mut SqlPrograms)]) -> BvExprProg
   (with-view #:mut ([v g -> code])
@@ -687,26 +1134,28 @@
                             [mask : u64] [aff-l : u8] [aff-r : u8]) -> bool
   (let* ([ch (pop-node! p)] [lw (field ch width)]
          [tm (table! p)] [im (index! p)] [rw (field tm ncols)]
+         [rc (replace-field! p right-cols (empty-plan-cols))]
          [key (replace-field! p left (programs))] [inner (replace-field! p right (programs))]
          [extras (replace-field! p preds (programs))])
     (when (or (> (field ch depth) 63) (not (valid-table? tm)) (!= pk (= (field im ncols) 0))
               (!= (program-count key) 1) (and (not pk) (>= (zext u32 ci) rw))) (return #f))
     (let* ([driver (pop-program! key)] [col (bv-prog-single-col1 driver)]
+           [sc (with-view ([lc ch -> cols]) (concat-plan-cols lc rc 0 #f))]
            [outer (box-new (seal! ch))] [pi (take-code! inner)] [ep (take-code! extras)]
            [lr (bv-rowbuf-new (zext u64 lw))] [rr (bv-rowbuf-new (zext u64 rw))]
            [unique (field p unique)])
-      (push-node! p
+      (push-node-schema! p
         (if pk
             (NPkInlj (box-new
-              (BvPkInljState outer kind tm mask lw rw driver col aff-l pi ep lr rr #f (NoNode) #f)))
+              (BvPkInljState outer kind tm mask #xffffffffffffffff #xffffffffffffffff lw rw driver col aff-l pi ep lr rr #f (NoNode) #f)))
             (let* ([one : u64 1]
                    [need (if (and (>= ci 0) (< ci 64)) (bitor mask (shl one (zext u64 ci))) mask)]
                    [cov (covered? im need)])
               (NIdxInlj (box-new
-                (BvIdxInljState outer kind tm im ci cov unique #f 0 need lw rw
+                (BvIdxInljState outer kind tm im ci cov unique #f 0 need #xffffffffffffffff #xffffffffffffffff lw rw
                                 driver col aff-l aff-r pi ep #f #f (tx-index-cursor-empty)
                                 (bytes-empty) (bytes-empty) lr rr #f #f #f)))))
-        (+ lw rw) (+ (field ch depth) 1)))))
+        (+ lw rw) (+ (field ch depth) 1) sc #f))))
 
 (define-struct SqlHashRule #:layout c
   [norm-l : u8] [norm-r : u8] [aff-l : u8] [aff-r : u8] [coll : u8])
@@ -725,6 +1174,7 @@
     (let* ([nb (vec-with-cap #:types (u8) n)] [np (vec-with-cap #:types (u8) n)]
            [al (vec-with-cap #:types (u8) n)] [ar (vec-with-cap #:types (u8) n)]
            [coll (vec-with-cap #:types (u8) n)] [first (slice-ref rules 0)]
+           [sc (with-view ([lc left -> cols] [rc right -> cols]) (concat-plan-cols lc rc 0 #f))]
            [build (if build-right (take-code! rhs) (take-code! lhs))]
            [probe (if build-right (take-code! lhs) (take-code! rhs))]
            [fast (if (= n 1) (direct-key probe 0) -1)]
@@ -738,9 +1188,10 @@
           (vec-push! al (field r aff-l))
           (vec-push! ar (field r aff-r))
           (vec-push! coll (field r coll))))
-      (push-node! p
+      (push-node-schema! p
         (NHashJoin (box-new
           (BvHashJoinState (box-new (seal! left)) (box-new (seal! right)) kind build-right lw rw
+                           #xffffffffffffffff #xffffffffffffffff #xffffffffffffffff
                            (trunc u32 n) fast norm (field first aff-l) (field first aff-r)
                            (field first coll) build probe nb np al ar coll (take-code! preds)
                            (vec-new #:types (BvCell)) (bytes-empty) 0
@@ -749,7 +1200,7 @@
                            (bytes-empty) 0 #f #f
                            (bv-rowbuf-new pw) (bv-rowbuf-new bw) (bv-rowbuf-new n)
                            #f #f 0 -1 #f #f)))
-        (+ lw rw) depth))))
+        (+ lw rw) depth sc #f))))
 
 (define-fn (sql-plan-aggregate! [p : (Mut SqlPlan)]
                                [group : (Ref (Slice u8 ng))] [ng : u64]

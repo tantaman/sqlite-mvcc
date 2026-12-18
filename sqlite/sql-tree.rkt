@@ -7,6 +7,7 @@
          bedrock/std/cstring bedrock/std/optional-box bedrock/std/vec
          "sql-parser-ast.rkt" (only-in bedrock/std/bytes-sugar bytes-lit)
          (only-in "bytes.rkt" bytes-empty bytes-from-slice bytes-slice)
+         (only-in "sql-cell.rkt" ValNum val-num-of)
          (only-in "sql-results.rkt" SqlResultCell SqlResultRow sql-result-copy)
          (only-in "sql-aggregate-plan.rkt" RangeAggPlan))
 (provide SqlExpr SqlItem SqlTerm SqlWindow SqlFrom SqlCore SqlCte SqlSelect SqlUpsert SqlStatement
@@ -119,7 +120,7 @@
       (let-view ([(s size) (source-range a sql n sp)]) (cstring-copy s size))))
 
 (define-fn (cell [tag : i32] [i : i64] [f : f64]) -> SqlResultCell
-  (SqlResultCell tag #f 0 #f i f (vec-into-boxed-slice (vec-new #:types (u8)))))
+  (SqlResultCell tag #f 0 #f (val-num-of tag i f) (vec-into-boxed-slice (vec-new #:types (u8)))))
 
 ;; Synthetic SELECT terms have no parser arena. Give them the same
 ;; owning shape and cache defaults as expressions copied from the AST.
@@ -151,7 +152,7 @@
     (cond
       [(!= (field e kind) EXPR_LIT) (cell SQLITE_NULL 0 0.0)]
       [(= t SQLITE_INTEGER)
-       (SqlResultCell t #f sub #f (field e ival) 0.0 (vec-into-boxed-slice (vec-new #:types (u8))))]
+       (SqlResultCell t #f sub #f (ValNum #:i (field e ival)) (vec-into-boxed-slice (vec-new #:types (u8))))]
       [(= t SQLITE_FLOAT) (cell t 0 (field e fval))]
       [(or (= t SQLITE_TEXT) (= t SQLITE_BLOB))
        (let-view ([(s len) (source-range a sql n (field e lit-span))])

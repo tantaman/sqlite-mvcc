@@ -18,7 +18,8 @@
 (require bedrock/unsafe
          bedrock/std/vec
          bedrock/std/optional-box
-         (only-in bedrock/std/cstring CString cstring-null cstring-null?)
+         (only-in bedrock/std/bytes-sugar bytes-lit)
+         (only-in bedrock/std/cstring CString cstring-null cstring-null? cstring-view cstring-copy cstring-clone)
          "bytes.rkt"
          "storage-io.rkt"
          "sql-text.rkt"
@@ -58,6 +59,19 @@
          "branch.rkt"
          "repl-format.rkt"
          "sql-repl-codec.rkt"
+         "sql-repl-decode.rkt"
+         "sql-repl-engine.rkt"
+         "sql-enums.rkt"
+         "sql-branch-merge.rkt"
+         "sql-search-engine.rkt"
+         "sql-search-sql.rkt"
+         "sql-agg-exec.rkt"
+         "sql-dml-engine.rkt"
+         "sql-cte-exec.rkt"
+         "sql-select-exec.rkt"
+         "sql-stmt-exec.rkt"
+         "sql-savepoints.rkt"
+         "sql-worker.rkt"
          "volcano-expr.rkt"
          "volcano.rkt"
          "sql-plan-pipeline.rkt"
@@ -80,6 +94,10 @@
          "sql-plan-columns.rkt"
          "sql-stream.rkt"
          "sql-plan.rkt"
+         "sql-plan-bind.rkt"
+         "sql-volcano-plan.rkt"
+         "sql-volcano-compile.rkt"
+         "sql-exec-scans.rkt"
          "sql-plan-meta.rkt"
          "funcs.rkt"
          "rewrite.rkt"
@@ -90,11 +108,14 @@
          "sql-builtin.rkt"
          "sql-prepare.rkt"
          "sql-eval.rkt"
+         "sql-expr-eval.rkt"
          "sql-tree.rkt"
+         (only-in "sql-parser-ast.rkt" ExprFacts EXPR_COL)
          "sql-collation.rkt"
          "sql-alter.rkt"
          "sql-reopen.rkt"
          "sql-ddl.rkt"
+         "sql-ddl-engine.rkt"
          "sql-schema.rkt"
          "sql-index.rkt"
          "sql-bind.rkt"
@@ -134,9 +155,11 @@
          "sql-cte.rkt"
          "sql-cte-plan.rkt"
          "sql-exec-cache.rkt"
+         "sql-exists.rkt"
          "sql-join-scratch.rkt"
          "sql-scope.rkt"
          "sql-value-cache.rkt"
+         "sql-cell.rkt"
          "sql-results.rkt"
          "sql-result-columns.rkt"
          "sql-rows.rkt"
@@ -146,16 +169,49 @@
          "sql-buffer.rkt"
          "sql-join.rkt"
          "sql-hash-join.rkt"
-         (only-in "sql-lexer-safe.rkt" sql-complete? sql-hex-val sql-lookup-keyword
+         (only-in "sql-lexer-safe.rkt" TOK_AND sql-complete? sql-hex-val sql-lookup-keyword
                                        safe-tok-empty sql-safe-lex-next!)
          "sql-uri.rkt"
+         "sql-library.rkt"
+         "sql-pragma.rkt"
+         "sql-explain.rkt"
+         "sql-alter-rewrite.rkt"
+         (only-in "sql-rich-types.rkt"
+                  RichEnumLookup RichEnumFindByName RichEnumGetInfo
+                  rich-uuid-parse! rich-uuid-format! rich-uuid-v4! rich-uuid-v7!
+                  rich-val-extract-uuid! rich-parse-bool! rich-type-name-is-rich?
+                  rich-val-is-array? rich-array-read-count rich-array-pack!
+                  rich-array-decode-one! rich-array-get-1based!
+                  rich-array-compare rich-val-cmp-fast rich-array-hash-canonical
+                  rich-val-format-text! rich-json-parse-array-raw!
+                  rich-array-concat! rich-array-contains! rich-array-overlap!
+                  rich-array-parse-json-text! rich-coerce-col-val!
+                  rich-cast-pure! rich-cast! rich-eval-builtin!)
+         "sql-branch-api.rkt"
+         (only-in "sql-vec-funcs.rkt"
+                  VecCacheHit
+                  vec-hits-sort-by-rowid!
+                  vec-hits-sort-by-dist!
+                  vec-hits-lookup-rowid
+                  vec-eval-pure-func!)
+         (only-in "sql-fts-funcs.rkt"
+                  fts-eval-pure-func!)
+         (only-in "sql-branch-helpers.rkt"
+                  BrJsonBuf BrOursIndex
+                  br-rc-to-code br-rc-to-msg br-diff-kind-name br-tvf-estimated-ncols
+                  br-json-new br-json-push-field! br-json-finish!
+                  br-ours-new br-ours-add-item! br-ours-probe
+                  br-ours-row-convergent? br-ours-classify-item!)
          "sql-sets.rkt"
+         "sql-scan-exec.rkt"
+         "sql-control-plane.rkt"
          "sql-scalar.rkt"
          (only-in "sql-parser-ast.rkt"
                   SqlAstArena AstSpan AstExpr AstSelectItem AstOrderItem AstWindowSpec
                   AstFromItem AstRowSpan AstSelectCore AstCteDef AstSelectStmt AstUpsert
                   AstStmt AstColDef AstFkDef AstTableSchema AstIndexSchema
-                  AstTriggerSchema AstViewSchema sql-ast-arena-new span-sql)
+                  AstTriggerSchema AstViewSchema sql-ast-arena-new span-sql
+                  ast-table-schema-empty)
          (only-in "sql-parser.rkt"
                   sql-parse-stmt! sql-parse-select! sql-parse-expr!)
          (only-in "sql-parser-ddl.rkt"
@@ -219,23 +275,6 @@
                     -1)))])
     (when (< rc 0) (perform InvalidScanSpan))
     (!= rc 0)))
-
-(import-c (mvcc_agg_key_cb [ctx : (Ptr u8)] [rowid : i64]
-                            [key : (Ref (Slice u8 len))] [len : u64]) -> i32)
-
-(define-fn (emit-idx-block [ctx : (Ptr u8)] [a : (Mut ScanAggregate)] [scratch : (Mut Bytes)]
-                           [lf : (Ref KLeafNode)] [start : u64] [end : u64]) -> Unit
-  #:effects (ScanStop IndexCorrupt IndexInterrupt SqlAggInterrupt)
-  (handle
-    (index-aggregate-block! a scratch lf start end)
-    [(KEmitKeySpan buf off len rowid)
-     (let ([rc (bytes-with-slice #:types (i32) buf
-                 (lambda ([p : (Ref (Slice u8 n))] [n : u64])
-                   (if (and (<= off n) (<= len (- n off)))
-                       (let-view ([k (sub-slice p off len)]) (mvcc_agg_key_cb ctx rowid k len))
-                       -1)))])
-       (when (< rc 0) (perform IndexCorrupt))
-       (when (!= rc 0) (perform ScanStop)))]))
 
 ;; The ABI holds one opaque owner per aggregate query. Group and column
 ;; numbers survive vector growth and every step borrows its inputs.
@@ -1406,10 +1445,10 @@
        (mut-set! out_len 0)
        -1])))
 
-(export-c (mvcc_engine_get_bytes [eng : (Ref DbEngine)]
-                                 [table_id : u32]
-                                 [key : i64]
-                                 [out : (Mut Bytes)]) -> i32
+(define-fn (bridge-engine-get-bytes [eng : (Ref DbEngine)]
+                                    [table_id : u32]
+                                    [key : i64]
+                                    [out : (Mut Bytes)]) -> i32
   (bytes-clear! out)
   (handle
     (let ([found
@@ -1423,11 +1462,17 @@
       (if found 1 0))
     [(TableNotFound) -1]))
 
+(export-c (mvcc_engine_get_bytes [eng : (Ref DbEngine)]
+                                 [table_id : u32]
+                                 [key : i64]
+                                 [out : (Mut Bytes)]) -> i32
+  (bridge-engine-get-bytes eng table_id key out))
+
 (define-struct PointOut #:layout c
   [values_ptr : (Ptr Val)] [rowid : i64] [hit : bool])
 
 (define-fn (bridge-null-val) -> Val #:inline always
-  (Val 5 #f 0 #f 0 0.0 (unsafe (null-ptr u8)) 0))
+  (Val 5 #f 0 #f (ValNum #:i 0) (unsafe (null-ptr u8)) 0))
 
 (define-fn (bridge-publish-val! [dst : (Mut Val)] [tag : i32] [subtype : u8]
                                 [i : i64] [f : f64]
@@ -1436,7 +1481,7 @@
   #:inline always
   (let ([bytes? (or (= tag 3) (= tag 4))])
     (mut-set! dst
-      (Val tag bytes? subtype #f i f
+      (Val tag bytes? subtype #f (val-num-of tag i f)
            (cond [(and bytes? (> n 0)) (unsafe (slice-as-ptr s))]
                  [bytes? empty]
                  [else (unsafe (null-ptr u8))])
@@ -1545,23 +1590,6 @@
        (mut-set! out_len 0)
        -1])))
 
-(export-c (mvcc_engine_table_scan_range_offset_fast [eng : (Ref DbEngine)]
-                                                    [table_id : u32]
-                                                    [lo : i64]
-                                                    [hi : i64]
-                                                    [offset : u64]
-                                                    [limit : u64]
-                                                    [cb_ctx : (Ptr u8)]) -> i64
-  (handle
-    (let ([cnt
-           (handle
-             (db-engine-table-scan-range-offset-span-fast eng table_id lo hi offset limit)
-             [(EmitKvSpan k buf off len)
-              (ignore (emit-scan-span cb_ctx k buf off len #f))])])
-      (zext i64 cnt))
-    [(InvalidScanSpan) -1]
-    [(TableNotFound) -1]))
-
 (export-c (mvcc_engine_table_scan_range_offset_desc_fast [eng : (Ref DbEngine)]
                                                          [table_id : u32]
                                                          [lo : i64]
@@ -1658,10 +1686,10 @@
   (let ([rc (bridge-get-source tx table_id key out_buf cap out_len)])
     (if (= rc 2) 1 rc)))
 
-(export-c (mvcc_tx_get_bytes [tx : (Mut TxState)]
-                             [table_id : u32]
-                             [key : i64]
-                             [out : (Mut Bytes)]) -> i32
+(define-fn (bridge-tx-get-bytes [tx : (Mut TxState)]
+                                [table_id : u32]
+                                [key : i64]
+                                [out : (Mut Bytes)]) -> i32
   (bytes-clear! out)
   (handle
     (let ([source
@@ -1674,6 +1702,12 @@
                 (bytes-append-slice! out sub len))])])
       (if (> source 0) 1 0))
     [(TableNotFound) -1]))
+
+(export-c (mvcc_tx_get_bytes [tx : (Mut TxState)]
+                             [table_id : u32]
+                             [key : i64]
+                             [out : (Mut Bytes)]) -> i32
+  (bridge-tx-get-bytes tx table_id key out))
 
 ;; As mvcc_tx_get, but return 2 for a row already in this transaction's log.
 (export-c (mvcc_tx_get_for_update [tx : (Mut TxState)]
@@ -1768,24 +1802,6 @@
   (let ([lob (bytes-from-slice lo lolen)]
         [hib (bytes-from-slice hi hilen)])
     (tx-idx-range-count tx index_id lob hib)))
-
-;; SSI-tracked O(log N + limit) offset-jumping primary-key range scan (-1 on TableNotFound).
-(export-c (mvcc_tx_table_scan_range_offset [tx : (Mut TxState)]
-                                           [table_id : u32]
-                                           [lo : i64]
-                                           [hi : i64]
-                                           [offset : u64]
-                                           [limit : u64]
-                                           [cb_ctx : (Ptr u8)]) -> i64
-  (handle
-    (let ([cnt
-           (handle
-             (tx-table-scan-range-offset-span tx table_id lo hi offset limit)
-             [(EmitKvSpan k buf off len)
-              (ignore (emit-scan-span cb_ctx k buf off len #f))])])
-      (zext i64 cnt))
-    [(InvalidScanSpan) -1]
-    [(TableNotFound) -1]))
 
 ;; SSI-tracked O(log N + limit) DESCENDING offset-jumping primary-key range scan (-1 on TableNotFound).
 (export-c (mvcc_tx_table_scan_range_offset_desc [tx : (Mut TxState)]
@@ -2135,25 +2151,6 @@
                                    [index_id : u32]) -> i32
   (if (db-engine-index-clear! eng index_id) 0 -1))
 
-(export-c (mvcc_engine_idx_scan_range_fast [eng : (Ref DbEngine)]
-                                           [index_id : u32]
-                                           [lo : (Ref (Slice u8 lolen))]
-                                           [lolen : u64]
-                                           [hi : (Ref (Slice u8 hilen))]
-                                           [hilen : u64]
-                                           [cb_ctx : (Ptr u8)]) -> i32
-  (let ([lob (bytes-from-slice lo lolen)]
-        [hib (bytes-from-slice hi hilen)])
-    (handle
-      (begin
-        (handle
-          (db-engine-idx-scan-range-span-fast eng index_id lob hib)
-          [(KEmitKeySpan kbuf koff klen rowid)
-           (ignore (emit-scan-span cb_ctx rowid kbuf koff klen #f))])
-        0)
-      [(InvalidScanSpan) -1]
-      [(TableNotFound) -1])))
-
 ;; The caller owns these immutable bounds for the duration of the scan.
 (export-c (mvcc_engine_idx_scan_rows_ref [eng : (Ref DbEngine)]
                                          [index_id : u32]
@@ -2216,28 +2213,6 @@
         [hib (bytes-from-slice hi hilen)])
     (db-engine-idx-range-count-fast eng index_id lob hib)))
 
-(export-c (mvcc_engine_idx_scan_rows_offset_fast [eng : (Ref DbEngine)]
-                                                 [index_id : u32]
-                                                 [table_id : u32]
-                                                 [lo : (Ref (Slice u8 lolen))]
-                                                 [lolen : u64]
-                                                 [hi : (Ref (Slice u8 hilen))]
-                                                 [hilen : u64]
-                                                 [offset : u64]
-                                                 [limit : u64]
-                                                 [cb_ctx : (Ptr u8)]) -> i64
-  (let ([lob (bytes-from-slice lo lolen)]
-        [hib (bytes-from-slice hi hilen)])
-    (handle
-      (let ([cnt
-             (handle
-               (db-engine-idx-scan-rows-offset-span-fast eng index_id table_id lob hib offset limit)
-               [(EmitKvSpan k buf off len)
-                (ignore (emit-scan-span cb_ctx k buf off len #f))])])
-        (zext i64 cnt))
-      [(InvalidScanSpan) -1]
-      [(TableNotFound) -1])))
-
 (export-c (mvcc_engine_idx_scan_rows_offset_desc_fast [eng : (Ref DbEngine)]
                                                       [index_id : u32]
                                                       [table_id : u32]
@@ -2290,64 +2265,6 @@
         (field a rows))
       [(SqlAggInterrupt) (sqlite-interrupted? interrupt)]
       [(TableNotFound) -1])))
-
-;; Return the number of matching keys or a negated SQLite error code.
-(export-c (mvcc_engine_idx_scan_blocks [eng : (Ref DbEngine)] [index_id : u32]
-                                       [lo : (Ref Bytes)] [hi : (Ref Bytes)]
-                                       [a : (Mut ScanAggregate)] [cb_ctx : (Ptr u8)]
-                                       [interrupt : (Ptr u8)]) -> i64
-  (let ([scratch (bytes-empty)])
-    (handle
-      (zext i64
-        (handle
-          (db-engine-idx-scan-blocks-fast eng index_id lo hi)
-          [(KEmitKeyBlock lf start end) (emit-idx-block cb_ctx a scratch lf start end)]))
-      [(SqlAggInterrupt) (sqlite-interrupted? interrupt)]
-      [(TableNotFound) -1]
-      [(IndexInterrupt) -9]
-      [(IndexCorrupt) -11]
-      [(ScanStop) 0])))
-
-(export-c (mvcc_tx_idx_scan_blocks [tx : (Mut TxState)] [index_id : u32]
-                                   [lo : (Ref Bytes)] [hi : (Ref Bytes)]
-                                   [a : (Mut ScanAggregate)] [cb_ctx : (Ptr u8)]
-                                   [interrupt : (Ptr u8)]) -> i64
-  (let ([scratch (bytes-empty)])
-    (handle
-      (zext i64
-        (handle
-          (tx-idx-scan-blocks tx index_id lo hi)
-          [(KEmitKeyBlock lf start end) (emit-idx-block cb_ctx a scratch lf start end)]))
-      [(SqlAggInterrupt) (sqlite-interrupted? interrupt)]
-      [(TableNotFound) -1]
-      [(IndexInterrupt) -9]
-      [(IndexCorrupt) -11]
-      [(ScanStop) 0])))
-
-;; Wait-free covering index-only key scan (ASC when desc=0, DESC when desc!=0, ZERO base-row fetches!).
-;; Emits `(rowid, key_ptr, key_len)` via `mvcc_scan_emit_cb`.
-(export-c (mvcc_engine_idx_scan_keys_offset_fast [eng : (Ref DbEngine)]
-                                                 [index_id : u32]
-                                                 [lo : (Ref (Slice u8 lolen))]
-                                                 [lolen : u64]
-                                                 [hi : (Ref (Slice u8 hilen))]
-                                                 [hilen : u64]
-                                                 [offset : u64]
-                                                 [limit : u64]
-                                                 [desc : i32]
-                                                 [cb_ctx : (Ptr u8)]) -> i64
-  (let ([lob (bytes-from-slice lo lolen)]
-        [hib (bytes-from-slice hi hilen)])
-    (handle
-      (let ([cnt
-             (handle
-               (db-engine-idx-scan-keys-offset-span-fast eng index_id lob hib offset limit (!= desc 0))
-               [(KEmitKeySpan kbuf koff klen rowid)
-                (when (emit-scan-span cb_ctx rowid kbuf koff klen #t) (perform ScanStop))])])
-        (zext i64 cnt))
-      [(InvalidScanSpan) -1]
-      [(TableNotFound) -1]
-      [(ScanStop) 0])))
 
 (export-c (mvcc_engine_idx_edge [eng : (Ref DbEngine)] [index-id : u32]
                           [lo : (Ref (Slice u8 lolen))] [lolen : u64]
@@ -2792,28 +2709,6 @@
     [(InvalidScanSpan) -1]
     [(TableNotFound) -1]))
 
-(export-c (mvcc_tx_idx_scan_rows_offset [tx : (Mut TxState)]
-                                        [index_id : u32]
-                                        [table_id : u32]
-                                        [lo : (Ref (Slice u8 lolen))]
-                                        [lolen : u64]
-                                        [hi : (Ref (Slice u8 hilen))]
-                                        [hilen : u64]
-                                        [offset : u64]
-                                        [limit : u64]
-                                        [cb_ctx : (Ptr u8)]) -> i64
-  (let ([lob (bytes-from-slice lo lolen)]
-        [hib (bytes-from-slice hi hilen)])
-    (handle
-      (let ([cnt
-             (handle
-               (tx-idx-scan-rows-offset-span tx index_id table_id lob hib offset limit)
-               [(EmitKvSpan k buf off len)
-                (ignore (emit-scan-span cb_ctx k buf off len #f))])])
-        (zext i64 cnt))
-      [(InvalidScanSpan) -1]
-      [(TableNotFound) -1])))
-
 (export-c (mvcc_tx_idx_scan_rows_offset_desc [tx : (Mut TxState)]
                                              [index_id : u32]
                                              [table_id : u32]
@@ -2832,29 +2727,6 @@
                (tx-idx-scan-rows-offset-desc-span tx index_id table_id lob hib offset limit)
                [(EmitKvSpan k buf off len)
                 (ignore (emit-scan-span cb_ctx k buf off len #f))])])
-        (zext i64 cnt))
-      [(InvalidScanSpan) -1]
-      [(TableNotFound) -1])))
-
-;; SSI-tracked covering index-only key scan (ASC when desc=0, DESC when desc!=0, ZERO base-row fetches!).
-(export-c (mvcc_tx_idx_scan_keys_offset [tx : (Mut TxState)]
-                                        [index_id : u32]
-                                        [lo : (Ref (Slice u8 lolen))]
-                                        [lolen : u64]
-                                        [hi : (Ref (Slice u8 hilen))]
-                                        [hilen : u64]
-                                        [offset : u64]
-                                        [limit : u64]
-                                        [desc : i32]
-                                        [cb_ctx : (Ptr u8)]) -> i64
-  (let ([lob (bytes-from-slice lo lolen)]
-        [hib (bytes-from-slice hi hilen)])
-    (handle
-      (let ([cnt
-             (handle
-               (tx-idx-scan-keys-offset-span tx index_id lob hib offset limit (!= desc 0))
-               [(KEmitKeySpan kbuf koff klen rowid)
-                (ignore (emit-scan-span cb_ctx rowid kbuf koff klen #f))])])
         (zext i64 cnt))
       [(InvalidScanSpan) -1]
       [(TableNotFound) -1])))
@@ -3828,12 +3700,12 @@
 (export-c (mvcc_numeric_affinity [t : i32] [i : i64] [f : f64]
                                  [s : (Ref (Slice u8 n))] [n : u64]
                                  [aff : u8] [out : (Mut BvCell)]) -> Unit
-  (mut-set! out (bv-apply-numeric (BvCell t 0 0 0 i f 0 n) aff s n)))
+  (mut-set! out (bv-apply-numeric (BvCell t 0 0 0 (bv-num-of t i f) 0 n) aff s n)))
 
 (export-c (mvcc_exact_pk [t : i32] [i : i64] [f : f64]
                          [s : (Ref (Slice u8 n))] [n : u64]
                          [aff : u8] [out : (Mut i64)]) -> i32
-  (let* ([c (BvCell t 0 0 0 i f 0 n)]
+  (let* ([c (BvCell t 0 0 0 (bv-num-of t i f) 0 n)]
          [result (bv-value-to-exact-pk c aff s n)])
     (if (field result ok)
         (begin (mut-set! out (field result val)) 1)
@@ -3971,47 +3843,61 @@
                            [out : (Mut SqlJoinShape)]) -> bool
   (sql-join-shape! inputs n outer ordered distinct topk out))
 
-(import-c (mvcc_join_projection [ctx : (Ptr u8)] [merged : bool]) -> i32)
-(import-c (mvcc_join_order [ctx : (Ptr u8)] [source : i32]
-                           [ids : (Ref (Slice i32 n))] [n : u64]) -> i32)
-(import-c (mvcc_join_scan [ctx : (Ptr u8)] [source : i32] [ordered : bool]
-                          [ids : (Ref (Slice i32 n))] [n : u64]) -> i32)
-(import-c (mvcc_join_projected [ctx : (Ptr u8)]) -> bool)
-(import-c (mvcc_join_facts [ctx : (Ptr u8)] [first : u64] [scope : u64]
-                           [facts : (Mut (Slice SqlJoinPredicate n))] [n : u64]) -> Unit)
-(import-c (mvcc_join_estimate_input [ctx : (Ptr u8)] [src : i32]
-                                    [ids : (Ref (Slice i32 n))] [n : u64]
-                                    [out : (Mut SqlJoinSource)]) -> i32)
-(import-c (mvcc_join_merge [ctx : (Ptr u8)] [src : i32] [out : (Mut SqlJoinLayout)]) -> Unit)
-(import-c (mvcc_join_primary [ctx : (Ptr u8)] [src : i32] [key : i32] [swapped : bool]) -> bool)
-(import-c (mvcc_join_index [ctx : (Ptr u8)] [src : i32] [key : i32] [swapped : bool] [merged : bool]
-                           [lookup : (Mut SqlJoinLookup)]) -> i32)
-(import-c (mvcc_join_rows [ctx : (Ptr u8)] [src : i32]) -> i64)
-(import-c (mvcc_join_combine [ctx : (Ptr u8)] [op : (Ref SqlJoinOperator)]
-                             [push : (Ref (Slice i32 n))] [n : u64]
-                             [residual : (Ref (Slice i32 m))] [m : u64]) -> i32)
-(import-c (mvcc_join_remap [ctx : (Ptr u8)] [columns : (Ref (Slice i32 n))] [n : u64]) -> Unit)
-(import-c (mvcc_join_filter [ctx : (Ptr u8)] [ids : (Ref (Slice i32 n))] [n : u64]) -> Unit)
+(define-fn (bridge-opt-expr-ptr [ob : (Ref (OptionalBox SqlExpr))]) -> (Ptr u8)
+  (let-view ([(xs n) (optional-box-view ob)])
+    (if (> n 0)
+        (let-view ([e (slice-at xs 0)])
+          (unsafe (ptr-cast u8 (ref-as-ptr e))))
+        (unsafe (null-ptr u8)))))
 
-(export-c (mvcc_join_stream [ctx : (Ptr u8)] [cat : (Ptr u8)] [shape : (Ref SqlJoinShape)]
-                            [limits : (Ref SqlPlanLimits)]
-                            [inputs : (Ref (Slice SqlJoinInput nt))] [nt : u64]
-                            [np : u64] [m : u64]) -> i32
-  (handle (sql-join-stream! shape limits inputs nt np m)
-    [(JoinKey predicate dst swapped key) (mvcc_join_key cat predicate dst swapped key)]
-    [(JoinProjection merged) (mvcc_join_projection ctx merged)]
-    [(JoinOrder source ids n) (mvcc_join_order ctx source ids n)]
-    [(JoinScan source ordered ids n) (mvcc_join_scan ctx source ordered ids n)]
-    [(JoinProjected) (mvcc_join_projected ctx)]
-    [(JoinFacts first scope facts n) (mvcc_join_facts ctx first scope facts n)]
-    [(JoinEstimate src ids n out) (mvcc_join_estimate_input ctx src ids n out)]
-    [(JoinMerge src out) (mvcc_join_merge ctx src out)]
-    [(JoinPrimary src key swapped) (mvcc_join_primary ctx src key swapped)]
-    [(JoinIndex src key swapped merged lookup) (mvcc_join_index ctx src key swapped merged lookup)]
-    [(JoinRows src) (mvcc_join_rows ctx src)]
-    [(JoinCombine op push n residual nr) (mvcc_join_combine ctx op push n residual nr)]
-    [(JoinRemap columns n) (mvcc_join_remap ctx columns n)]
-    [(JoinFilter ids n) (mvcc_join_filter ctx ids n)]))
+(define-fn (bridge-gather-terms [terms : (Ref (Slice (OptionalBox SqlExpr) nt))] [nt : u64]
+                                [ids : (Ref (Slice i32 k))] [k : u64]) -> (Vec NativeExprBinding)
+  (var [v : (Vec NativeExprBinding) (vec-with-cap #:types (NativeExprBinding) k)])
+  (for-index ([i k])
+    (let ([id (slice-ref ids i)])
+      (if (and (>= id 0) (< (zext u64 id) nt))
+          (let-view ([t (slice-at terms (zext u64 id))])
+            (vec-push! v (NativeExprBinding (bridge-opt-expr-ptr t))))
+          (vec-push! v (NativeExprBinding (unsafe (null-ptr u8)))))))
+  v)
+
+(define-fn (bridge-gather-equi [op : (Ref SqlJoinOperator)]
+                               [terms : (Ref (Slice (OptionalBox SqlExpr) nt))] [nt : u64]
+                               [lkeys : (Ptr SqlExpr)] [rkeys : (Ptr SqlExpr)]
+                               [out-el : (Mut (Vec NativeExprBinding))]
+                               [out-er : (Mut (Vec NativeExprBinding))]) -> u64
+  (let* ([ts (field op terms)]
+         [cnt (field ts count)]
+         [ne (if (> cnt 0) (min (zext u64 cnt) 16) 0)])
+    (for-index ([k ne])
+      (let ([kid (array-ref (field ts keys) k)])
+        (if (field op merged)
+            (begin
+              (let ([lp (if (and (>= kid 0) (not (unsafe (ptr-null? lkeys))))
+                            (unsafe (ptr-cast u8 (ptr-add lkeys (zext u64 kid))))
+                            (unsafe (null-ptr u8)))]
+                    [rp (if (and (>= kid 0) (not (unsafe (ptr-null? rkeys))))
+                            (unsafe (ptr-cast u8 (ptr-add rkeys (zext u64 kid))))
+                            (unsafe (null-ptr u8)))])
+                (vec-push! out-el (NativeExprBinding lp))
+                (vec-push! out-er (NativeExprBinding rp))))
+            (if (and (>= kid 0) (< (zext u64 kid) nt))
+                (let-view ([pb (slice-at terms (zext u64 kid))])
+                  (let-view ([(ps pn) (optional-box-view pb)])
+                    (if (> pn 0)
+                        (let-view ([p (slice-at ps 0)])
+                          (let ([sw (array-ref (field ts swapped) k)]
+                                [ap (with-view ([ea p -> a]) (bridge-opt-expr-ptr ea))]
+                                [bp (with-view ([eb p -> b]) (bridge-opt-expr-ptr eb))])
+                            (vec-push! out-el (NativeExprBinding (if sw bp ap)))
+                            (vec-push! out-er (NativeExprBinding (if sw ap bp)))))
+                        (begin
+                          (vec-push! out-el (NativeExprBinding (unsafe (null-ptr u8))))
+                          (vec-push! out-er (NativeExprBinding (unsafe (null-ptr u8))))))))
+                (begin
+                  (vec-push! out-el (NativeExprBinding (unsafe (null-ptr u8))))
+                  (vec-push! out-er (NativeExprBinding (unsafe (null-ptr u8)))))))))
+    ne))
 
 (export-c (mvcc_join_estimate [out : (Mut SqlJoinSource)] [rows : i64] [filters : i32]
                               [access : (Ref SqlJoinAccess)]) -> bool
@@ -4537,12 +4423,12 @@
 ;; for the expression callback. A stream lends them until its next step.
 (define-struct Val #:layout c
   [type : i32] [borrowed : bool] [subtype : u8] [not-nul-terminated : bool]
-  [i : i64] [f : f64] [s : (Ptr u8)] [len : u64])
+  [num : ValNum #:inline] [s : (Ptr u8)] [len : u64])
 
 (define-fn (borrow-result-cell [v : (Ref SqlResultCell)]) -> Val
   (let-view ([(data n) (sql-cell-bytes v)])
     (Val (field v tag) (or (= (field v tag) 3) (= (field v tag) 4))
-         (field v subtype) (field v raw) (field v i) (field v f) (unsafe (slice-as-ptr data)) n)))
+         (field v subtype) (field v raw) (field v num) (unsafe (slice-as-ptr data)) n)))
 
 ;; These descriptors borrow their values from the active input. Only
 ;; the conversion buffer belongs to the handle. sqlite3_value_dup has
@@ -4551,7 +4437,7 @@
   [value : Val] [text : SqlValueText] [owned : bool])
 
 (define-fn (empty-native-value) -> NativeValue
-  (NativeValue (Val 5 #f 0 #f 0 0.0 (unsafe (null-ptr u8)) 0) (sql-empty-text) #f))
+  (NativeValue (Val 5 #f 0 #f (ValNum #:i 0) (unsafe (null-ptr u8)) 0) (sql-empty-text) #f))
 
 (define-fn (borrow-native-value [cell : (Ref SqlResultCell)]) -> NativeValue
   (NativeValue (borrow-result-cell cell) (sql-empty-text) #f))
@@ -4618,7 +4504,7 @@
         (lambda () (unsafe (null-ptr u8)))))))
 
 (export-c (mvcc_cte_pair_init [out : (Mut (BoxedSlice Val))] [n : u64]) -> Unit
-  (mut-set! out (sql-cte-pair #:types (Val) n (lambda () (Val 5 #f 0 #f 0 0.0 (unsafe (null-ptr u8)) 0)))))
+  (mut-set! out (sql-cte-pair #:types (Val) n (lambda () (Val 5 #f 0 #f (ValNum #:i 0) (unsafe (null-ptr u8)) 0)))))
 
 (export-c (mvcc_cte_pair_drop [out : (Mut (BoxedSlice Val))]) -> Unit
   (mut-set! out (vec-into-boxed-slice (vec-new #:types (Val)))))
@@ -4868,49 +4754,45 @@
   (sql-hoist-exists-put! c key exists?))
 
 (export-c (mvcc_cache_exists_plan_find [c : (Ref (SqlExecCache NativeExprBinding))]
-                                       [expr-key : (Ptr u8)]
-                                       [outer-sig : (Ptr u8)]) -> (Ptr (SqlExistsPlan NativeExprBinding))
-  (let ([ek (NativeExprBinding expr-key)]
-        [os (NativeExprBinding outer-sig)])
-    (let ([idx (sql-exists-plan-find-idx c ek os same-binding?)])
-      (if (< idx 0)
-          (unsafe (null-ptr (SqlExistsPlan NativeExprBinding)))
-          (unsafe
-            (use-view [plans c -> exists-plans])
-            (use-view [(xs n) (vec-slice plans)])
-            (let ([ui (zext u64 idx)])
-              (if (< ui n)
-                  (begin
-                    (use-view [bx (slice-at xs ui)])
-                    (use-view [p (box-deref bx)])
-                    (ref-as-ptr p))
-                  (null-ptr (SqlExistsPlan NativeExprBinding)))))))))
+                                       [expr-key : u64]
+                                       [outer-sig : u64]) -> (Ptr SqlExistsPlan)
+  (let ([idx (sql-exists-plan-find-idx c expr-key outer-sig)])
+    (if (< idx 0)
+        (unsafe (null-ptr SqlExistsPlan))
+        (unsafe
+          (use-view [plans c -> exists-plans])
+          (use-view [(xs n) (vec-slice plans)])
+          (let ([ui (zext u64 idx)])
+            (if (< ui n)
+                (begin
+                  (use-view [sh (slice-at xs ui)])
+                  (use-view [p (shared-deref sh)])
+                  (ref-as-ptr p))
+                (null-ptr SqlExistsPlan)))))))
 
-(export-c (mvcc_cache_exists_plan_push [c : (Mut (SqlExecCache NativeExprBinding))]
-                                       [expr-key : (Ptr u8)]
-                                       [outer-sig : (Ptr u8)]) -> (Ptr (SqlExistsPlan NativeExprBinding))
-  (let ([idx (sql-exists-plan-push! c (NativeExprBinding expr-key) (NativeExprBinding outer-sig)
-                                    null-native-binding)])
-    (unsafe
-      (use-view [plans c -> exists-plans])
-      (use-view [(xs n) (vec-slice plans)])
-      (if (< idx n)
-          (begin
-            (use-view [bx (slice-at xs idx)])
-            (use-view [p (box-deref bx)])
-            (ref-as-ptr p))
-          (null-ptr (SqlExistsPlan NativeExprBinding))))))
-
-(export-c (mvcc_cache_exists_plan_table_cols [p : (Mut (SqlExistsPlan NativeExprBinding))]
-                                             [tbl : (Ref SqlTable)]
-                                             [label : (Ref (Slice u8 len))] [len : u64]
-                                             [colls : (Ref SqlCollations)]) -> bool
-  (sql-exists-plan-set-table-cols! p tbl label len colls))
-
-(export-c (mvcc_cache_exists_plan_cte_cols [p : (Mut (SqlExistsPlan NativeExprBinding))]
-                                           [src : (Ref (Slice SqlResultColumn n))] [n : u64]
-                                           [label : (Ref (Slice u8 len))] [len : u64]) -> bool
-  (sql-exists-plan-set-cte-cols! p src n label len))
+(export-c (mvcc_cache_exists_plan_push_cte [c : (Mut (SqlExecCache NativeExprBinding))]
+                                           [expr-key : u64] [outer-sig : u64]
+                                           [scope-id : u64]
+                                           [src : (Ptr SqlResultColumn)] [n : u64]
+                                           [label : (Ptr u8)] [len : u64]) -> (Ptr SqlExistsPlan)
+  (var [np : SqlExistsPlan (empty-exists-plan expr-key outer-sig)])
+  (set-field! np scope-id scope-id)
+  (when (and (> n 0) (not (unsafe (ptr-null? src))))
+    (let ([emp-c (vec-new #:types (SqlResultColumn))]
+          [emp-b (vec-new #:types (u8))])
+      (let-view ([(cs cn) (raw-or-empty-slice #:types (SqlResultColumn) src n emp-c)]
+                 [(ls ln) (raw-or-empty-slice #:types (u8) label len emp-b)])
+        (ignore (sql-exists-plan-set-cte-cols! np cs cn ls ln)))))
+  (sql-exists-plan-put! c (share np))
+  (unsafe
+    (use-view [plans c -> exists-plans])
+    (use-view [(xs n2) (vec-slice plans)])
+    (if (> n2 0)
+        (begin
+          (use-view [sh (slice-at xs (- n2 1))])
+          (use-view [p (shared-deref sh)])
+          (ref-as-ptr p))
+        (null-ptr SqlExistsPlan))))
 
 (export-c (mvcc_cache_scalar_index_ready [c : (Mut (SqlExecCache NativeExprBinding))]
                                          [pred-key : u64] [tm-key : u64] [key-expr : u64]
@@ -5274,32 +5156,6 @@
                            [id : i32] [choice : (Ref OrUnionPlan)] [width : i32] [mask : u64]) -> bool
   (sql-compile-or! plan tm indexes id choice width mask))
 
-(export-c (mvcc_read_base [eng : (Ref DbEngine)] [plan : (Ref SqlBasePlan)] [keys : bool]
-                          [env : (Ptr u8)] [ctx : (Ptr u8)]) -> i32
-  (var [mode : i32 SCAN_MODE_PK_RANGE])
-  (let ([stop (!= (field plan mode) SCAN_MODE_OR_UNION)])
-    (handle
-      (if (handle (sql-read-base eng plan keys mode)
-            [(ReadContinue) (mvcc_read_continue env)]
-            [(EmitKvSpan k buf off len) (when (emit-scan-span ctx k buf off len stop) (perform ScanStop))]
-            [(KEmitKeySpan buf off len k) (when (emit-scan-span ctx k buf off len #t) (perform ScanStop))])
-          0 mode)
-      [(InvalidScanSpan) mode]
-      [(TableNotFound) mode]
-      [(ScanStop) 0])))
-
-(export-c (mvcc_read_base_tx [tx : (Mut TxState)] [plan : (Ref SqlBasePlan)] [keys : bool]
-                             [env : (Ptr u8)] [ctx : (Ptr u8)]) -> i32
-  (var [mode : i32 SCAN_MODE_PK_RANGE])
-  (handle
-    (if (handle (sql-read-base-tx! tx plan keys mode)
-          [(ReadContinue) (mvcc_read_continue env)]
-          [(EmitKvSpan k buf off len) (ignore (emit-scan-span ctx k buf off len #f))]
-          [(KEmitKeySpan buf off len k) (ignore (emit-scan-span ctx k buf off len #f))])
-        0 mode)
-    [(InvalidScanSpan) mode]
-    [(TableNotFound) mode]))
-
 (export-c (mvcc_track_base [tx : (Mut TxState)] [plan : (Ref SqlBasePlan)]) -> Unit
   (sql-track-base! tx plan))
 
@@ -5343,6 +5199,9 @@
 (export-c (mvcc_index_key_value [s : (Mut SqlIndexKey)] [tag : i32] [i : i64] [f : f64]
                                 [data : (Ref (Slice u8 n))] [n : u64] [coll : u8] [desc : bool]) -> bool
   (index-key-value! s tag i f data n coll desc))
+
+(export-c (mvcc_index_key_enum [s : (Mut SqlIndexKey)] [v : i64] [desc : bool]) -> bool
+  (index-key-enum! s v desc))
 
 (export-c (mvcc_index_key_rowid [s : (Mut SqlIndexKey)] [id : i64]) -> bool
   (index-key-rowid! s id))
@@ -5688,27 +5547,6 @@
 (import-c (mvcc_write_expression [env : (Ptr u8)] [scope : (Ptr u8)]
                                  [expr : (Mut SqlExpr)] [out : (Mut SqlResultCell)]) -> i32)
 
-(import-c (mvcc_returning_type [scope : (Ptr u8)] [expr : (Ref SqlExpr)]
-                                [out : (Mut SqlResultColumn)]) -> Unit)
-
-(export-c (mvcc_returning_bind [map : (Mut SqlProjection)]
-                               [cols : (Ref (Slice SqlResultColumn width))] [width : u64]
-                               [items : (Ref (Slice SqlItem count))] [count : u64]
-                               [out : (Mut SqlResultColumns)] [bad : (Mut u64)]
-                               [scope : (Ptr u8)]) -> i32
-  (handle
-    (sql-returning-bind! map cols width items count out bad)
-    [(ReturningType expr dst) (mvcc_returning_type scope expr dst)]))
-
-(export-c (mvcc_returning_row [map : (Ref SqlProjection)]
-                              [values : (Ref (Slice SqlResultCell width))] [width : u64]
-                              [items : (Mut (Slice SqlItem count))] [count : u64]
-                              [id : i64] [row : (Mut SqlResultRow)]
-                              [env : (Ptr u8)] [scope : (Ptr u8)]) -> i32
-  (handle
-    (sql-returning-row! map values width items count id row)
-    [(WriteExpression expr dst) (mvcc_write_expression env scope expr dst)]))
-
 (export-c (mvcc_table_checks [table : (Ref SqlTable)] [mode : i32]
                              [env : (Ptr u8)] [scope : (Ptr u8)]) -> i32
   (handle
@@ -5717,16 +5555,22 @@
     [(WriteExpression expr out) (mvcc_write_expression env scope expr out)]
     [(CheckViolation error) #f]))
 
-(import-c (mvcc_check_report [env : (Ptr u8)] [report : (Ptr u8)]
-                              [name : (Ptr u8)] [error : bool]) -> Unit)
+(import-c (mvcc_ic_eval_checks [env : (Ptr u8)] [tm : (Ptr u8)] [cols : (Ptr u8)]
+                               [view : (Ref SqlWriteView)] [errs : (Mut SqlIcErrors)]) -> Unit)
+(import-c (mvcc_ic_check_interrupt [env : (Ptr u8)]) -> bool)
 
-(export-c (mvcc_integrity_checks [table : (Ref SqlTable)] [env : (Ptr u8)] [scope : (Ptr u8)]
-                                 [report : (Ptr u8)] [name : (Ptr u8)]) -> Unit
+(export-c (mvcc_integrity_eval_checks [table : (Ref SqlTable)] [env : (Ptr u8)] [scope : (Ptr u8)]
+                                      [errs : (Mut SqlIcErrors)]) -> bool
+  (var [had-err : bool #f])
   (ignore (handle
     (sql-table-checks! table 0)
     [(CheckScalar expr out) (mvcc_check_scalar env scope expr out)]
     [(WriteExpression expr out) (mvcc_write_expression env scope expr out)]
-    [(CheckViolation error) (mvcc_check_report env report name error) #t])))
+    [(CheckViolation error)
+     (when error (set! had-err #t))
+     (with-view #:mut ([ev errs -> items]) (vec-push! ev error))
+     #t]))
+  had-err)
 
 (export-c (mvcc_write_view_check [table : (Ref SqlTable)] [view : (Ref SqlWriteView)]
                                  [mode : i32] [col : (Mut u64)]) -> i32
@@ -5801,48 +5645,140 @@
 (export-c (mvcc_write_present_pk [tx : (Mut TxState)] [cid : u32] [pk : (Ref Bytes)]) -> i32
   (sql-write-present-pk tx cid pk))
 
-;; Backup callbacks borrow catalog entries and SQL text only for the
-;; duration of each call. The source transaction owns a separate snapshot.
-(import-c (mvcc_backup_ddl [ctx : (Ptr u8)] [sql : (Ref (Slice u8 n))] [n : u64]
-                            [sequence? : bool]) -> i32)
+;; Backup session & callbacks (`sqlite/sql-backup.rkt`).
+(import-c (mvcc_bk_ddl [dest-db : u64] [dest-sdb : u64] [dest-adb : u64]
+                       [sql : (Ref (Slice u8 n))] [n : u64] [seq? : bool]) -> i32)
+(import-c (mvcc_bk_begin_dest [dest-db : u64] [dest-adb : u64] [plan : (Mut SqlBackup)]
+                              [err : (Ptr u8)] [ecap : u64]) -> i32)
+(import-c (mvcc_bk_copy_targets [dest-db : u64] [dest-sdb : u64] [dest-adb : u64]
+                                [out-eng : (Mut (Ptr DbEngine))] [out-tx : (Mut (Ptr TxState))]
+                                [out-cat : (Mut u64)] [err : (Ptr u8)] [ecap : u64]) -> i32)
+(import-c (mvcc_bk_take_page_err [err : (Ptr u8)] [ecap : u64]) -> i32)
+(import-c (mvcc_bk_dest_errmsg [dest-db : u64] [err : (Ptr u8)] [ecap : u64]) -> Unit)
+(import-c (mvcc_bk_commit_dest [dest-db : u64] [dest-sdb : u64] [dest-adb : u64]
+                               [src-sdb : u64] [src-user-ver : i32]) -> i32)
+(import-c (mvcc_bk_finish [dest-db : u64] [dest-tx-active : bool]
+                          [src-sdb : u64] [src-tx : u64] [src-stripe : u8] [src-cat : u64]
+                          [rc : i32] [err : (Ptr u8)] [elen : u64]) -> Unit)
 (import-c (mvcc_backup_bind [source : (Ptr u8)] [dest : (Ptr u8)] [tid : u32]
                              [batch : (Mut SqlWriteBatch)]) -> i32)
 
-(export-c (mvcc_backup_new) -> (Box SqlBackup)
-  (box-new (sql-backup-new)))
-
-(export-c (mvcc_backup_free [p : (Box SqlBackup)]) -> Unit
-  (void))
+(define-fn (bk-copy-cstr-to-bytes! [buf : (Ref (Slice u8 cap))] [cap : u64] [out : (Mut Bytes)]) -> Unit
+  (let ([len (loop ([i : u64 0]) #:invariant (<= i cap)
+               (if (and (< i cap) (!= (slice-ref buf i) 0)) (recur (+! i 1)) i))])
+    (bytes-clear! out)
+    (when (and (> len 0) (<= len cap))
+      (let-view ([sub (sub-slice buf 0 len)])
+        (bytes-append-slice! out sub len)))))
 
 (export-c (mvcc_backup_table [p : (Mut SqlBackup)] [tx : (Mut TxState)] [tid : u32]
                               [sql : (Ref (Slice u8 n))] [n : u64] [sequence? : bool]) -> bool
   (sql-backup-table! p tx tid sql n sequence?))
 
-(export-c (mvcc_backup_create [p : (Mut SqlBackup)] [sql : (Ref (Slice u8 n))] [n : u64]) -> Unit
-  (sql-backup-create! p sql n))
+(export-c (mvcc_backup_add_indexes [p : (Mut SqlBackup)] [indexes : (Ref SqlIndexes)]) -> Unit
+  (sql-backup-add-indexes! p indexes))
 
-(export-c (mvcc_backup_add [p : (Mut SqlBackup)] [sql : (Ref (Slice u8 n))] [n : u64]) -> Unit
-  (sql-backup-add! p sql n))
+(export-c (mvcc_backup_add_defs [p : (Mut SqlBackup)] [defs : (Ref SqlDefinitions)]) -> Unit
+  (sql-backup-add-defs! p defs))
+
+(export-c (mvcc_backup_drop_views [p : (Mut SqlBackup)] [views : (Ref SqlDefinitions)]) -> Unit
+  (sql-backup-drop-views! p views))
+
+(export-c (mvcc_backup_add_enums [p : (Mut SqlBackup)] [enums : (Ref SqlEnums)]) -> Unit
+  (sql-backup-add-enums! p enums))
+
+(export-c (mvcc_backup_drop_enums [p : (Mut SqlBackup)] [enums : (Ref SqlEnums)]) -> Unit
+  (sql-backup-drop-enums! p enums))
 
 (export-c (mvcc_backup_drop [p : (Mut SqlBackup)] [s : (Ref (Slice u8 n))] [n : u64]
                              [kind : i32]) -> Unit
   (sql-backup-drop! p s n kind))
 
-(export-c (mvcc_backup_stage [p : (Mut SqlBackup)] [ctx : (Ptr u8)] [finish? : bool]) -> i32
-  (handle
-    (sql-backup-stage! p finish?)
-    [(BackupDdl stmt seq?)
-     (let-view ([(sql n) (bytes-slice stmt)]) (mvcc_backup_ddl ctx sql n seq?))]))
+(export-c (mvcc_backup_session_new [dest_db : u64] [dest_sdb : u64] [dest_adb : u64]
+                                   [src_sdb : u64] [src_tx : u64] [src_cat : u64]
+                                   [src_stripe : u8] [src_user_ver : i32]) -> (Box SqlBackupSession)
+  (box-new (sql-backup-session-new dest_db dest_sdb dest_adb
+                                   src_sdb src_tx src_cat src_stripe src_user_ver)))
 
-(export-c (mvcc_backup_copy [p : (Mut SqlBackup)] [src : (Mut TxState)] [eng : (Ref DbEngine)]
-                             [dest : (Mut TxState)] [budget : (Mut i32)]
-                             [src-cat : (Ptr u8)] [dest-cat : (Ptr u8)]) -> i32
-  (sql-backup-copy! p src eng dest budget
-    (lambda ([tid : u32] [batch : (Mut SqlWriteBatch)])
-      (mvcc_backup_bind src-cat dest-cat tid batch))))
+(export-c (mvcc_backup_session_plan [s : (Mut SqlBackupSession)]) -> (Ptr SqlBackup)
+  (with-view #:mut ([pl s -> plan]) (unsafe (mut-as-ptr pl))))
 
-(export-c (mvcc_backup_pages [p : (Ref SqlBackup)] [remaining? : bool]) -> i32
-  (sql-backup-pages p remaining?))
+(export-c (mvcc_backup_session_set_err [s : (Mut SqlBackupSession)] [rc : i32]) -> Unit
+  (set-field! s last-err rc))
+
+(export-c (mvcc_backup_session_remaining [s : (Ref SqlBackupSession)]) -> i32
+  (sql-backup-session-remaining s))
+
+(export-c (mvcc_backup_session_pagecount [s : (Ref SqlBackupSession)]) -> i32
+  (sql-backup-session-pagecount s))
+
+(export-c (mvcc_backup_session_step [s : (Mut SqlBackupSession)] [nPage : i32]) -> i32
+  (let ([ddb (field s dest-db)] [dsdb (field s dest-sdb)] [dadb (field s dest-adb)]
+        [ssdb (field s src-sdb)] [stx (field s src-tx)] [scat (field s src-cat)]
+        [suver (field s src-user-ver)])
+    (handle
+      (sql-backup-session-step! s nPage)
+      [(BackupDdl stmt seq?)
+       (let-view ([(sql n) (bytes-slice stmt)]) (mvcc_bk_ddl ddb dsdb dadb sql n seq?))]
+      [(BackupBeginDest pl eb)
+       (var [ebuf : (Array u8 256) (array-repeat (trunc u8 0) 256)])
+       (let ([rc (let-view #:mut ([es (array-slice ebuf)])
+                   (mvcc_bk_begin_dest ddb dadb pl (unsafe (slice-as-ptr es)) 256))])
+         (when (!= rc 0)
+           (let-view ([es (array-slice ebuf)]) (bk-copy-cstr-to-bytes! es 256 eb)))
+         rc)]
+      [(BackupCopyRows pl budget eb)
+       (var [ebuf : (Array u8 256) (array-repeat (trunc u8 0) 256)])
+       (var [deng-p : (Ptr DbEngine) (unsafe (null-ptr DbEngine))])
+       (var [dtx-p  : (Ptr TxState)  (unsafe (null-ptr TxState))])
+       (var [dcat-u : u64 0])
+       (let ([trc (let-view #:mut ([es (array-slice ebuf)])
+                    (mvcc_bk_copy_targets ddb dsdb dadb deng-p dtx-p dcat-u
+                                          (unsafe (slice-as-ptr es)) 256))])
+         (if (!= trc 0)
+             (begin
+               (let-view ([es (array-slice ebuf)]) (bk-copy-cstr-to-bytes! es 256 eb))
+               trc)
+             (unsafe
+               (let ([stx-p (int-to-ptr TxState stx)]
+                     [scat-p (int-to-ptr u8 scat)]
+                     [dcat-p (int-to-ptr u8 dcat-u)])
+                 (if (or (ptr-null? stx-p) (ptr-null? deng-p) (ptr-null? dtx-p))
+                     1
+                     (let ([stx-sl (slice-from-raw-parts stx-p 1)]
+                           [dtx-sl (slice-from-raw-parts dtx-p 1)]
+                           [deng-sl (slice-from-raw-parts deng-p 1)])
+                       (let ([rc (let-view #:mut ([stx-r (slice-at stx-sl 0)]
+                                                  [dtx-r (slice-at dtx-sl 0)])
+                                   (let-view ([deng-r (slice-at deng-sl 0)])
+                                     (sql-backup-copy! pl stx-r deng-r dtx-r budget
+                                       (lambda ([tid : u32] [batch : (Mut SqlWriteBatch)])
+                                         (mvcc_backup_bind scat-p dcat-p tid batch)))))])
+                         (let ([prc (let-view #:mut ([es (array-slice ebuf)])
+                                      (mvcc_bk_take_page_err (unsafe (slice-as-ptr es)) 256))])
+                           (cond
+                             [(!= prc 0)
+                              (let-view ([es (array-slice ebuf)]) (bk-copy-cstr-to-bytes! es 256 eb))
+                              prc]
+                             [(!= rc 0) rc]
+                             [else 0])))))))))]
+      [(BackupDestErrmsg eb)
+       (var [ebuf : (Array u8 256) (array-repeat (trunc u8 0) 256)])
+       (let-view #:mut ([es (array-slice ebuf)])
+         (mvcc_bk_dest_errmsg ddb (unsafe (slice-as-ptr es)) 256))
+       (let-view ([es (array-slice ebuf)]) (bk-copy-cstr-to-bytes! es 256 eb))]
+      [(BackupCommitDest)
+       (mvcc_bk_commit_dest ddb dsdb dadb ssdb suver)])))
+
+(export-c (mvcc_backup_session_finish [s : (Box SqlBackupSession)]) -> i32
+  (let-view ([sr (box-deref s)])
+    (let ([rc (field sr last-err)])
+      (with-view ([eb sr -> errmsg])
+        (let-view ([(es el) (bytes-slice eb)])
+          (mvcc_bk_finish (field sr dest-db) (field sr dest-tx-active)
+                          (field sr src-sdb) (field sr src-tx) (field sr src-stripe) (field sr src-cat)
+                          rc (if (> el 0) (unsafe (slice-as-ptr es)) (unsafe (null-ptr u8))) el)))
+      rc)))
 
 (export-c (mvcc_ddl_batch_save [tx : (Ref TxState)] [old-id : i32] [new-id : i32]) -> (Box SqlWriteBatch)
   (box-new (sql-batch-save tx old-id new-id)))
@@ -6114,13 +6050,6 @@
                               [data : (Ref (Slice u8 n))] [n : u64]) -> bool
   (sql-update-value! s plan targets tag i f data n))
 
-(export-c (mvcc_update_assign [s : (Mut SqlUpdate)] [plan : (Ref SqlWriteIndexes)]
-                              [targets : (Ref SqlWriteTargets)]
-                              [exprs : (Mut (Slice (OptionalBox SqlExpr) count))]
-                              [count : u64] [env : (Ptr u8)] [scope : (Ptr u8)]) -> i32
-  (handle (sql-update-assign! s plan targets exprs count)
-    [(WriteExpression expr out) (mvcc_write_expression env scope expr out)]))
-
 (export-c (mvcc_update_free [s : (Box SqlUpdate)] [view : (Mut SqlWriteView)]) -> i64
   (let ([state (box-unbox s)])
     (sql-write-view-clear! view)
@@ -6357,6 +6286,9 @@
   (box-new (sql-reopen eng)))
 (export-c (mvcc_reopen_enum [r : (Mut SqlReopen)] [out : (Mut Bytes)]) -> bool
   (sql-reopen-enum! r out))
+
+(export-c (mvcc_reopen_enums [r : (Mut SqlReopen)] [enums : (Mut SqlEnums)]) -> Unit
+  (sql-reopen-enums! r enums))
 (export-c (mvcc_reopen_table [r : (Mut SqlReopen)] [triggers : (Mut SqlDefinitions)]
                              [views : (Mut SqlDefinitions)] [out : (Mut Bytes)]) -> i32
   (sql-reopen-table! r triggers views out))
@@ -6610,7 +6542,7 @@
 ;; Runs Bedrock's cooperative yielding `SqlYieldVdbe` (`#:effects (Suspend)` with
 ;; `#:yield-interval 16`), invoking `bedrock_suspend_yield()` (and any thread-local
 ;; yield hook installed via `bedrock_set_yield_hook`) every 16 VM opcodes!
-(export-c (mvcc_vdbe_yield_sum_1_to_n [n : u64]) -> i64
+(define-fn (vdbe-yield-sum-1-to-n [n : u64]) -> i64
   (if (= n 0)
       0
       (let ([prog (array-make
@@ -6635,6 +6567,9 @@
               [(VmErr) (set-field! out val -1)])
             [(Suspend) (void)]))
         (field out val))))
+
+(export-c (mvcc_vdbe_yield_sum_1_to_n [n : u64]) -> i64
+  (vdbe-yield-sum-1-to-n n))
 
 ;; ============================================================================
 ;; 8. Bedrock Native Volcano Pull-Based Streaming Engine (`sqlite/volcano.rkt`)
@@ -6780,29 +6715,6 @@
     [(OrderedLimits limit offset) (mvcc_ordered_limits ctx target limit offset)]
     [(OrderedEmit path low high ids count) (mvcc_ordered_emit ctx target path low high ids count)]))
 
-(export-c (mvcc_read_ordered [eng : (Ref DbEngine)] [table : u32] [idx : u32]
-                             [path : (Ref SqlOrderedPlan)] [low : (Ref SqlIndexKey)]
-                             [high : (Ref SqlIndexKey)] [ctx : (Ptr u8)]) -> i64
-  (handle
-    (zext i64
-      (handle (sql-read-ordered eng table idx path low high)
-        [(EmitKvSpan k buf off len) (ignore (emit-scan-span ctx k buf off len #f))]
-        [(KEmitKeySpan buf off len k) (when (emit-scan-span ctx k buf off len #t) (perform ScanStop))]))
-    [(InvalidScanSpan) -1]
-    [(TableNotFound) -1]
-    [(ScanStop) 0]))
-
-(export-c (mvcc_read_ordered_tx [tx : (Mut TxState)] [table : u32] [idx : u32]
-                                [path : (Ref SqlOrderedPlan)] [low : (Ref SqlIndexKey)]
-                                [high : (Ref SqlIndexKey)] [ctx : (Ptr u8)]) -> i64
-  (handle
-    (zext i64
-      (handle (sql-read-ordered-tx! tx table idx path low high)
-        [(EmitKvSpan k buf off len) (ignore (emit-scan-span ctx k buf off len #f))]
-        [(KEmitKeySpan buf off len k) (ignore (emit-scan-span ctx k buf off len #f))]))
-    [(InvalidScanSpan) -1]
-    [(TableNotFound) -1]))
-
 (export-c (mvcc_index_direction [ids : (Ref (Slice i32 n))] [dirs : (Ref (Slice bool n))]
                                 [colls : (Ref (Slice u8 n))] [n : u64]
                                 [cols : (Ref (Slice i32 m))] [desc : (Ref (Slice bool m))]
@@ -6832,52 +6744,1353 @@
 (export-c (mvcc_plan_limits [lim : i64] [off : i64] [out : (Mut SqlPlanLimits)]) -> bool
   (sql-plan-limits! lim off out))
 
-;; A SelectBuild borrows the parsed SELECT and its compilation arena.
-;; Branch and group indices passed back to it are scoped to this call.
-(import-c (mvcc_select_term [ctx : (Ptr u8)] [ordering : bool] [slot : i32]
-                            [out : (Mut SqlSelectTerm)]) -> Unit)
-(import-c (mvcc_union_start [ctx : (Ptr u8)]) -> i32)
-(import-c (mvcc_union_next [ctx : (Ptr u8)] [out : (Mut SqlUnionBranch)]) -> bool)
-(import-c (mvcc_union_star [ctx : (Ptr u8)] [item : i32]) -> bool)
-(import-c (mvcc_union_source [ctx : (Ptr u8)] [item : i32] [src : i32]
-                             [out : (Mut SqlUnionInput)]) -> Unit)
-(import-c (mvcc_union_width [ctx : (Ptr u8)] [src : i32]) -> i32)
+;; ============================================================================
+;; Volcano Planner, Bound Projection & Stream Compiler (`sql-volcano-compile.rkt`)
+;; ============================================================================
 
-(export-c (mvcc_plan_compound [ctx : (Ptr u8)] [limits : (Ref SqlPlanLimits)] [orders : i32]) -> i32
-  (handle (sql-plan-compound limits orders)
-    [(SelectTerm ordering index out) (mvcc_select_term ctx ordering index out)]
-    [(UnionStart) (mvcc_union_start ctx)]
-    [(UnionNext out) (mvcc_union_next ctx out)]
-    [(UnionStar item) (mvcc_union_star ctx item)]
-    [(UnionSource item src out) (mvcc_union_source ctx item src out)]
-    [(UnionWidth src) (mvcc_union_width ctx src)]))
+(export-c (mvcc_vp_select_route [udfs : (Ref (SqlFunctions NativeDefinition))]
+                                [cores_p : (Ptr SqlCore)] [ncores : u64] [c : (Ref SqlCore)]
+                                [order_p : (Ptr SqlTerm)] [on : u64]
+                                [limited : bool] [offset : bool] [compound : bool]
+                                [out : (Mut SqlPlanRoute)]) -> bool
+  (let ([emp-t (vec-new #:types (SqlTerm))]
+        [emp-c (vec-new #:types (SqlCore))])
+    (let-view ([(os oln) (raw-or-empty-slice #:types (SqlTerm) order_p on emp-t)]
+               [(cxs cn) (raw-or-empty-slice #:types (SqlCore) cores_p ncores emp-c)])
+      (sql-volcano-select-route! udfs cxs cn c os oln limited offset compound out))))
 
-(import-c (mvcc_group_loose [ctx : (Ptr u8)]) -> bool)
-(import-c (mvcc_group_scope [ctx : (Ptr u8)]) -> i32)
-(import-c (mvcc_group_mask [ctx : (Ptr u8)] [group : bool] [slot : i32]) -> u64)
-(import-c (mvcc_group_scan [ctx : (Ptr u8)] [mask : u64]) -> i32)
-(import-c (mvcc_group_join [ctx : (Ptr u8)] [outer : bool]) -> i32)
-(import-c (mvcc_group_project [ctx : (Ptr u8)]) -> i32)
-(import-c (mvcc_group_collect [ctx : (Ptr u8)] [slot : i32]) -> i32)
-(import-c (mvcc_group_call [ctx : (Ptr u8)] [slot : i32] [out : (Mut SqlGroupCall)]) -> Unit)
-(import-c (mvcc_group_bind [ctx : (Ptr u8)] [group : i32] [projection : i32]) -> i32)
-(import-c (mvcc_group_match [ctx : (Ptr u8)] [order : i32] [projection : i32] [group : i32]) -> bool)
+(export-c (mvcc_vp_point_probe [c : (Ref SqlCore)] [tm : (Ref SqlTable)]) -> bool
+  (sql-volcano-point-probe? c tm))
 
-(export-c (mvcc_plan_groups [ctx : (Ptr u8)] [route : (Ref SqlPlanRoute)] [limits : (Ref SqlPlanLimits)]
-                            [single : bool] [items : i32] [groups : i32] [orders : i32]
-                            [distinct : bool] [invalid-where : bool] [layout : (Mut SqlGroupLayout)]) -> i32
-  (handle (sql-plan-groups! route limits single items groups orders distinct invalid-where layout)
-    [(SelectTerm ordering index out) (mvcc_select_term ctx ordering index out)]
-    [(GroupLoose) (mvcc_group_loose ctx)]
-    [(GroupScope) (mvcc_group_scope ctx)]
-    [(GroupMask group slot) (mvcc_group_mask ctx group slot)]
-    [(GroupScan mask) (mvcc_group_scan ctx mask)]
-    [(GroupJoin outer) (mvcc_group_join ctx outer)]
-    [(GroupProject) (mvcc_group_project ctx)]
-    [(GroupCollect slot) (mvcc_group_collect ctx slot)]
-    [(GroupCall slot call) (mvcc_group_call ctx slot call)]
-    [(GroupBind group slot) (mvcc_group_bind ctx group slot)]
-    [(GroupMatch order slot group) (mvcc_group_match ctx order slot group)]))
+(export-c (mvcc_vp_emit_base [plan : (Mut SqlPlan)] [env : (Ref SqlBindEnv)]
+                             [tm : (Ref SqlTable)] [tid : i32] [has_rich : bool]
+                             [label_p : (Ptr u8)] [ll : u64]
+                             [indexes_p : (Ptr SqlIndexes)] [im_p : (Ptr SqlIndex)]
+                             [path : (Ref SqlBasePlan)]
+                             [terms_p : (Ptr (OptionalBox SqlExpr))] [nt : u64]
+                             [ids_p : (Ptr i32)] [nid : u64]
+                             [out_is_range : (Mut bool)]) -> bool
+  (let ([emp-u (vec-new #:types (u8))]
+        [emp-e (vec-new #:types ((OptionalBox SqlExpr)))]
+        [emp-i (vec-new #:types (i32))]
+        [emp-p (vec-new #:types (SqlResultCell))]
+        [def-ix (sql-schema-indexes-new)]
+        [def-im (sql-index-empty)]
+        [def-c (sql-collations)]
+        [def-e (sql-enums-new)]
+        [udfs (field env udfs)]
+        [has-ix (not (unsafe (ptr-null? indexes_p)))]
+        [has-im (not (unsafe (ptr-null? im_p)))]
+        [has-enums (not (unsafe (ptr-null? (field env enums))))])
+    (let-view ([(lbl ln) (raw-or-empty-slice #:types (u8) label_p ll emp-u)]
+               [ixs (raw-or-default-ref #:types (SqlIndexes) indexes_p def-ix)]
+               [im (raw-or-default-ref #:types (SqlIndex) im_p def-im)]
+               [(ts m-t) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) terms_p nt emp-e)]
+               [(is m-i) (raw-or-empty-slice #:types (i32) ids_p nid emp-i)]
+               [(pars m-par) (raw-or-empty-slice #:types (SqlResultCell) (field env params) (field env nparams) emp-p)]
+               [colls (raw-or-default-ref #:types (SqlCollations) (field env colls) def-c)]
+               [enums (raw-or-default-ref #:types (SqlEnums) (field env enums) def-e)])
+      (handle
+        (sql-volcano-emit-base-node! plan tm tid has_rich lbl ln ixs has-ix im has-im path
+                                     ts m-t is m-i pars m-par colls enums has-enums out_is_range)
+        [(PlanHasUdf name n argc) (bind-env-has-udf udfs name n argc)]))))
+
+(export-c (mvcc_vp_emit_ordered [plan : (Mut SqlPlan)] [env : (Ref SqlBindEnv)]
+                                [tm : (Ref SqlTable)] [tid : i32] [has_rich : bool]
+                                [label_p : (Ptr u8)] [ll : u64]
+                                [clustered_idx : i32]
+                                [im_p : (Ptr SqlIndex)]
+                                [path : (Ref SqlOrderedPlan)]
+                                [low : (Ref SqlIndexKey)] [high : (Ref SqlIndexKey)]
+                                [terms_p : (Ptr (OptionalBox SqlExpr))] [nt : u64]
+                                [ids_p : (Ptr i32)] [nid : u64]
+                                [has_proj : bool]
+                                [projs_p : (Ptr SqlProjected)] [npr : u64]
+                                [direct_p : (Ptr i32)] [ndir : u64]) -> bool
+  (let ([emp-u (vec-new #:types (u8))]
+        [emp-e (vec-new #:types ((OptionalBox SqlExpr)))]
+        [emp-i (vec-new #:types (i32))]
+        [emp-pr (vec-new #:types (SqlProjected))]
+        [emp-p (vec-new #:types (SqlResultCell))]
+        [def-im (sql-index-empty)]
+        [def-c (sql-collations)]
+        [def-e (sql-enums-new)]
+        [udfs (field env udfs)]
+        [has-im (not (unsafe (ptr-null? im_p)))]
+        [has-enums (not (unsafe (ptr-null? (field env enums))))])
+    (let-view ([(lbl ln) (raw-or-empty-slice #:types (u8) label_p ll emp-u)]
+               [im (raw-or-default-ref #:types (SqlIndex) im_p def-im)]
+               [(ts m-t) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) terms_p nt emp-e)]
+               [(is m-i) (raw-or-empty-slice #:types (i32) ids_p nid emp-i)]
+               [(prs m-pr) (raw-or-empty-slice #:types (SqlProjected) projs_p npr emp-pr)]
+               [(dirs m-d) (raw-or-empty-slice #:types (i32) direct_p ndir emp-i)]
+               [(pars m-par) (raw-or-empty-slice #:types (SqlResultCell) (field env params) (field env nparams) emp-p)]
+               [colls (raw-or-default-ref #:types (SqlCollations) (field env colls) def-c)]
+               [enums (raw-or-default-ref #:types (SqlEnums) (field env enums) def-e)])
+      (handle
+        (sql-volcano-emit-ordered-node! plan tm tid has_rich clustered_idx lbl ln im has-im path low high
+                                        ts m-t is m-i has_proj prs m-pr dirs m-d
+                                        pars m-par colls enums has-enums)
+        [(PlanHasUdf name n argc) (bind-env-has-udf udfs name n argc)]))))
+
+;; Checked projection owner (layout-identical `RawProjCol` <-> `ProjCol` / `SqlProjected`)
+(define-struct RawProjCol #:layout c
+  [expr : (Ptr SqlExpr)]
+  [name : (Ptr u8)]
+  [affinity : u8]
+  [collation : u8])
+
+(define-struct SqlBoundProj #:layout c
+  [cols : (Vec RawProjCol)]
+  [stars : (Vec SqlExpr)]
+  [direct : (Vec i32)]
+  [fallback : CString])
+
+(define-struct RawPlanSource #:layout c
+  [cols : (Ptr SqlResultColumn)]
+  [width : u64]
+  [schema : (Ptr SqlTable)]
+  [alias : (Ptr u8)])
+
+(define-fn (bridge-cstr-ptr [c : (Ref CString)]) -> (Ptr u8)
+  (if (cstring-null? c)
+      (unsafe (null-ptr u8))
+      (let-view ([(s _n) (cstring-view c)]) (unsafe (slice-as-ptr s)))))
+
+(define-fn (bridge-make-col-expr [tbl : CString] [col : CString]) -> SqlExpr
+  (SqlExpr
+    (vec-into-boxed-slice (vec-new #:types ((OptionalBox SqlExpr))))
+    (vec-into-boxed-slice (vec-new #:types ((OptionalBox SqlExpr))))
+    (vec-into-boxed-slice (vec-new #:types ((OptionalBox SqlExpr))))
+    EXPR_COL #f (sql-null-cell) 0 tbl col 0 #f #f #f 0 0
+    (box-empty #:types (SqlExpr)) (box-empty #:types (SqlExpr)) (box-empty #:types (SqlExpr))
+    (box-empty #:types (SqlSelect)) (box-empty #:types (SqlWindow))
+    (cstring-null) (ExprFacts 0 #f #f #f 0 0 0) 0 0 0 0 0 0 0 0 (sql-null-cell)))
+
+(define-fn (bridge-empty-cols) -> SqlResultColumns #:inline always
+  (SqlResultColumns (vec-into-boxed-slice (vec-new #:types (SqlResultColumn)))))
+
+(define-fn (bridge-empty-rows) -> SqlResultRows #:inline always
+  (SqlResultRows (vec-new #:types (SqlResultRow))))
+
+(define-fn (bridge-bind-projection! [env : (Ptr u8)] [outer : (Ptr u8)]
+                                    [sc_cols : (Ptr SqlResultColumn)] [nsc : u64] [has_rowid : bool]
+                                    [items_p : (Ptr SqlItem)] [ni : u64]
+                                    [require_expr : bool] [direct : bool] [diagnose : bool]
+                                    [out_cols : (Mut (Ptr SqlProjected))] [out_n : (Mut i32)]
+                                    [out_dir : (Mut (Ptr i32))]
+                                    [out_handle : (Mut (OptionalBox SqlBoundProj))]) -> i32
+  (let ([emp-c (vec-new #:types (SqlResultColumn))]
+        [emp-i (vec-new #:types (SqlItem))])
+    (var [n : i32 (trunc i32 ni)])
+    (var [explicit : i32 0])
+    (var [has-m : bool #f])
+    (var [bad-item : i32 -1])
+    (var [m : SqlProjection (sql-projection 0 0 #f)])
+    (let-view ([(cs cn) (raw-or-empty-slice #:types (SqlResultColumn) sc_cols nsc emp-c)]
+               [(is in) (raw-or-empty-slice #:types (SqlItem) items_p ni emp-i)])
+      (let ([prc (sql-volcano-projection-plan! cs cn has_rowid is in require_expr direct
+                                               n explicit has-m bad-item m)])
+        (when (= prc 0) (return 0))
+        (when (< prc 0)
+          (unless diagnose (return 0))
+          (if (= prc -1)
+              (begin
+                (var [msg : Bytes (bytes-lit "no such table: ")])
+                (let ([bi-raw bad-item])
+                  (when (>= bi-raw 0)
+                    (let ([bi-u (zext u64 bi-raw)])
+                      (when (< bi-u in)
+                        (let-view ([bi (slice-at is bi-u)])
+                          (with-view ([st bi -> star-tbl])
+                            (unless (cstring-null? st)
+                              (let-view ([(ss sn) (cstring-view st)]) (bytes-append-slice! msg ss sn)))))))))
+                (let-view ([(ms mn) (bytes-slice msg)]) (mvcc_sel_cb_set_error env 1 (ddl-slice-ptr ms mn) mn)))
+              (let ([msg (bytes-lit "too many columns in result set")])
+                (let-view ([(ms mn) (bytes-slice msg)]) (mvcc_sel_cb_set_error env 18 (ddl-slice-ptr ms mn) mn))))
+          (return -1))
+        (let* ([nu (if (> n 0) (zext u64 n) 0)]
+               [n-stars (if (> n explicit) (zext u64 (- n explicit)) 0)])
+          (var [slots : (Vec SqlProjectionSlot) (vec-with-cap #:types (SqlProjectionSlot) nu)])
+          (var [stars : (Vec SqlExpr) (vec-with-cap #:types (SqlExpr) n-stars)])
+          (var [dir-v : (Vec i32) (vec-with-cap #:types (i32) (if direct nu 0))])
+          (for-index ([i nu])
+            (var [slot : SqlProjectionSlot (SqlProjectionSlot (trunc i32 i) -1 -1)])
+            (when (and has-m (not (sql-projection-slot! m i slot)))
+              (let ([msg (bytes-lit "invalid projection slot")])
+                (let-view ([(ms mn) (bytes-slice msg)]) (mvcc_sel_cb_set_error env 11 (ddl-slice-ptr ms mn) mn)))
+              (return -1))
+            (vec-push! slots slot)
+            (when direct (vec-push! dir-v (field slot direct)))
+            (when (>= (field slot source) 0)
+              (let ([si (zext u64 (field slot source))])
+                (if (< si cn)
+                    (let-view ([src (slice-at cs si)])
+                      (with-view ([st src -> table] [sn src -> name])
+                        (let ([tbl-c (cstring-clone st)]
+                              [col-c (if (cstring-null? sn)
+                                         (let ([eb (bytes-lit "")])
+                                           (let-view ([(es en) (bytes-slice eb)]) (cstring-copy es en)))
+                                         (cstring-clone sn))])
+                          (vec-push! stars (bridge-make-col-expr tbl-c col-c)))))
+                    (vec-push! stars (bridge-make-col-expr (cstring-null) (cstring-null)))))))
+          (let ([fb (let ([cb (bytes-lit "column")]) (let-view ([(bs bn) (bytes-slice cb)]) (cstring-copy bs bn)))])
+            (var [cols : (Vec RawProjCol) (vec-with-cap #:types (RawProjCol) nu)])
+            (var [star-i : u64 0])
+            (let-view ([(sls sln) (vec-slice slots)] [(sts stn) (vec-slice stars)])
+              (for-index ([i sln])
+                (let ([slot (slice-ref sls i)])
+                  (if (>= (field slot source) 0)
+                      (let ([si (zext u64 (field slot source))]
+                            [st-idx star-i])
+                        (if (and (< si cn) (< st-idx stn))
+                            (let-view ([src (slice-at cs si)] [ce (slice-at sts st-idx)])
+                              (let ([cep (unsafe (ref-as-ptr ce))]
+                                    [nmp (with-view ([cc ce -> col]) (bridge-cstr-ptr cc))])
+                                (vec-push! cols (RawProjCol cep nmp (field src affinity) (field src collation)))))
+                            (vec-push! cols (RawProjCol (unsafe (null-ptr SqlExpr)) (bridge-cstr-ptr fb) 0 0)))
+                        (set! star-i (+ star-i 1)))
+                      (let ([ii (if (>= (field slot item) 0) (zext u64 (field slot item)) in)])
+                        (if (< ii in)
+                            (let-view ([it (slice-at is ii)])
+                              (with-view ([ex it -> expr] [al it -> alias])
+                                (let-view ([(es en) (optional-box-view ex)])
+                                  (let* ([ep (if (> en 0) (unsafe (slice-as-ptr es)) (unsafe (null-ptr SqlExpr)))]
+                                         [nmp (cond
+                                                [(not (cstring-null? al)) (bridge-cstr-ptr al)]
+                                                [(and (> en 0)
+                                                      (let-view ([e0 (slice-at es 0)])
+                                                        (and (= (field e0 kind) EXPR_COL)
+                                                             (with-view ([ec e0 -> col]) (not (cstring-null? ec))))))
+                                                 (let-view ([e0 (slice-at es 0)]) (with-view ([ec e0 -> col]) (bridge-cstr-ptr ec)))]
+                                                [(and (> en 0)
+                                                      (let-view ([e0 (slice-at es 0)])
+                                                        (with-view ([rs e0 -> raw-sql]) (not (cstring-null? rs)))))
+                                                 (let-view ([e0 (slice-at es 0)]) (with-view ([rs e0 -> raw-sql]) (bridge-cstr-ptr rs)))]
+                                                [else (bridge-cstr-ptr fb)])])
+                                    (var [aff : u8 0])
+                                    (var [coll : u8 0])
+                                    (when (> en 0)
+                                      (let-view ([e0 (slice-at es 0)])
+                                        (mvcc_sel_expr_meta outer
+                                          #t (if (> cn 0) (unsafe (slice-as-ptr cs)) (unsafe (null-ptr SqlResultColumn)))
+                                          (trunc i32 cn) has_rowid
+                                          #f (unsafe (null-ptr SqlResultColumn)) 0 #f
+                                          e0 aff coll)))
+                                    (vec-push! cols (RawProjCol ep nmp aff coll))))))
+                            (vec-push! cols (RawProjCol (unsafe (null-ptr SqlExpr)) (bridge-cstr-ptr fb) 0 0))))))))
+            (let ([cp (let-view ([(xs xn) (vec-slice cols)])
+                        (if (> xn 0) (unsafe (ptr-cast SqlProjected (slice-as-ptr xs))) (unsafe (null-ptr SqlProjected))))]
+                  [dp (let-view ([(xs xn) (vec-slice dir-v)])
+                        (if (and direct (> xn 0)) (unsafe (slice-as-ptr xs)) (unsafe (null-ptr i32))))])
+              (mut-set! out_cols cp)
+              (mut-set! out_n n)
+              (mut-set! out_dir dp)
+              (mut-set! out_handle (box-present (SqlBoundProj cols stars dir-v fb)))
+              1)))))))
+
+(export-c (mvcc_vp_bind_projection [env : (Ptr u8)] [outer : (Ptr u8)]
+                                   [sc_cols : (Ptr SqlResultColumn)] [nsc : u64] [has_rowid : bool]
+                                   [items_p : (Ptr SqlItem)] [ni : u64]
+                                   [require_expr : bool] [direct : bool] [diagnose : bool]
+                                   [out_cols : (Mut (Ptr SqlProjected))] [out_n : (Mut i32)]
+                                   [out_dir : (Mut (Ptr i32))]
+                                   [out_handle : (Mut (OptionalBox SqlBoundProj))]) -> i32
+  (bridge-bind-projection! env outer sc_cols nsc has_rowid items_p ni require_expr direct diagnose
+                           out_cols out_n out_dir out_handle))
+
+(export-c (mvcc_vp_bound_proj_free [h : (Mut (OptionalBox SqlBoundProj))]) -> Unit
+  (mut-set! h (box-empty #:types (SqlBoundProj))))
+
+;; Thin callbacks from `sqlite/engine/scans.brk` for `mvcc_vp_compile_stream`
+(import-c (mvcc_vp_cb_check_page_err [env : (Ptr u8)]) -> bool)
+(import-c (mvcc_vp_cb_clear_err [env : (Ptr u8)]) -> Unit)
+(import-c (mvcc_vp_cb_resolve_table [env : (Ptr u8)] [fi : (Ref SqlFrom)]
+                                    [check_idx : bool] [allow_sc : bool]
+                                    [out_tok : (Mut u64)] [out_tbl : (Mut (Ptr SqlTable))]
+                                    [out_tid : (Mut i32)] [out_rich : (Mut bool)]
+                                    [out_wor : (Mut bool)] [out_nc : (Mut i32)]) -> bool)
+(import-c (mvcc_vp_cb_try_loose_skip [env : (Ptr u8)] [c : (Ref SqlCore)]
+                                     [ord : (Ptr SqlTerm)] [on : i32]
+                                     [limits : (Ref SqlPlanLimits)] [probe_only : bool]
+                                     [out_tbl : (Mut (Ptr SqlTable))] [out_tid : (Mut i32)]
+                                     [out_rich : (Mut bool)] [out_im : (Mut (Ptr SqlIndex))]
+                                     [out_ci : (Mut i32)]) -> i32)
+(import-c (mvcc_vp_cb_try_ordered_offset [env : (Ptr u8)] [plan : (Mut SqlPlan)]
+                                         [c : (Ref SqlCore)] [ord : (Ptr SqlTerm)] [on : i32]
+                                         [lim : (Ptr SqlExpr)] [off : (Ptr SqlExpr)]
+                                         [limits : (Ref SqlPlanLimits)] [out_decl : (Mut bool)]) -> i32)
+(import-c (mvcc_vp_cb_open_ordered [env : (Ptr u8)] [plan : (Mut SqlPlan)]
+                                   [tm_tok : u64] [fi : (Ref SqlFrom)]
+                                   [terms : (Ptr (OptionalBox SqlExpr))] [nt : i32]
+                                   [keys : (Ref SqlScanOrder)] [col_mask : u64]
+                                   [has_lim : bool] [offset : u64] [allow_skip : bool]
+                                   [out_skip : (Mut bool)] [out_decl : (Mut bool)]) -> i32)
+(import-c (mvcc_vp_cb_open_base [env : (Ptr u8)] [plan : (Mut SqlPlan)]
+                                [tm_tok : u64] [fi : (Ref SqlFrom)]
+                                [terms : (Ptr (OptionalBox SqlExpr))] [nt : i32]
+                                [mask : u64] [try_off : u64]
+                                [out_skip : (Mut bool)] [out_decl : (Mut bool)]
+                                [out_rng : (Mut u64)]) -> i32)
+(import-c (mvcc_vp_cb_exec_subq [env : (Ptr u8)] [subq : (Ptr SqlSelect)]
+                                [core : (Ptr SqlCore)] [alias : (Ptr u8)]
+                                [out_cols : (Mut SqlResultColumns)]
+                                [out_rows : (Mut SqlResultRows)]) -> i32)
+(import-c (mvcc_vp_cb_estimate_join_input [env : (Ptr u8)] [fi : (Ref SqlFrom)] [tm_tok : u64]
+                                          [rcols : (Ptr SqlResultColumns)] [rrows : (Ptr SqlResultRows)]
+                                          [terms : (Ptr (OptionalBox SqlExpr))] [nt : i32]
+                                          [out : (Mut SqlJoinSource)]) -> i32)
+(import-c (mvcc_vp_cb_est_table_rows [env : (Ptr u8)] [tm_tok : u64]) -> i64)
+(import-c (mvcc_vp_cb_compound_width [env : (Ptr u8)] [s : (Ref SqlSelect)]
+                                     [branch : u64] [src : u64]) -> i32)
+(import-c (mvcc_vp_cb_join_scan_order [env : (Ptr u8)] [fi : (Ref SqlFrom)] [tm_tok : u64]
+                                      [terms : (Ptr (OptionalBox SqlExpr))] [nt : i32]
+                                      [keys : (Ref SqlScanOrder)]) -> i32)
+(import-c (mvcc_vp_cb_join_find_index [env : (Ptr u8)] [fi : (Ref SqlFrom)] [tm_tok : u64]
+                                      [sinfo : (Ptr RawPlanSource)] [nf : i32]
+                                      [el : (Ref SqlExpr)] [er : (Ref SqlExpr)]
+                                      [right_first : bool] [cost : bool]
+                                      [out : (Mut SqlJoinLookup)]) -> i32)
+
+(define-fn (bridge-vc-lookup-tbl [toks : (Ref (Vec u64))] [ptrs : (Ref (Vec (Ptr SqlTable)))]
+                                 [tok : u64]) -> (Ptr SqlTable)
+  (let-view ([(ts tn) (vec-slice toks)] [(ps pn) (vec-slice ptrs)])
+    (let ([lim (min tn pn)])
+      (for-index ([i lim])
+        (when (= (slice-ref ts i) tok) (return (slice-ref ps i))))))
+  (unsafe (null-ptr SqlTable)))
+
+(define-fn (bridge-vc-tbl-label [tbl : (Ref SqlTable)] [fi : (Ref SqlFrom)]) -> CString
+  (with-view ([al fi -> alias])
+    (if (not (cstring-null? al))
+        (cstring-clone al)
+        (with-view ([nm tbl -> name])
+          (let-view ([(bs bcap) (bytes-slice nm)])
+            (var [blen : u64 0])
+            (loop ([i : u64 0]) #:invariant (<= i bcap)
+              (when (and (< i bcap) (!= (slice-ref bs i) 0))
+                (set! blen (+ i 1))
+                (recur (+! i 1))))
+            (let ([take (min blen bcap)])
+              (let-view ([sub (sub-slice bs 0 take)]) (cstring-copy sub take))))))))
+
+(define-fn (bridge-vc-proj-view [projs : (Ref (Vec (OptionalBox SqlBoundProj)))] [tok : u64]
+                                [out_cols : (Mut (Ptr SqlProjected))] [out_n : (Mut u64)]
+                                [out_dir : (Mut (Ptr i32))] [out_nd : (Mut u64)]) -> Unit
+  (mut-set! out_cols (unsafe (null-ptr SqlProjected)))
+  (mut-set! out_n 0)
+  (mut-set! out_dir (unsafe (null-ptr i32)))
+  (mut-set! out_nd 0)
+  (when (> tok 0)
+    (let ([idx (- tok 1)])
+      (let-view ([(ps pn) (vec-slice projs)])
+        (when (< idx pn)
+          (let-view ([pb (slice-at ps idx)])
+            (let-view ([(bs bn) (optional-box-view pb)])
+              (when (> bn 0)
+                (let-view ([bp (slice-at bs 0)])
+                  (with-view ([cv bp -> cols] [dv bp -> direct])
+                    (let-view ([(cs cn) (vec-slice cv)] [(ds dn) (vec-slice dv)])
+                      (when (> cn 0) (mut-set! out_cols (unsafe (ptr-cast SqlProjected (slice-as-ptr cs)))))
+                      (mut-set! out_n cn)
+                      (when (> dn 0) (mut-set! out_dir (unsafe (slice-as-ptr ds))))
+                      (mut-set! out_nd dn))))))))))))
+
+(define-fn (bridge-vc-join-child! [env : (Ptr u8)] [plan : (Mut SqlPlan)]
+                                  [c : (Ref SqlCore)] [src : i32]
+                                  [terms : (Ref (Slice (OptionalBox SqlExpr) nt))] [nt : u64]
+                                  [ids : (Ref (Slice i32 np))] [np : u64]
+                                  [j-tmtoks : (Ref (Slice u64 nf))]
+                                  [j-masks : (Ref (Slice u64 nf))]
+                                  [j-sources : (Mut (Slice RawPlanSource nf))] [nf : u64]
+                                  [j-subq-cols : (Ref (Vec SqlResultColumns))]
+                                  [j-subq-rows : (Mut (Vec SqlResultRows))]
+                                  [out-decl : (Mut bool)] [out-rng : (Mut u64)]) -> i32
+  (let ([si (if (>= src 0) (zext u64 src) nf)])
+    (when (>= si nf) (return 0))
+    (let ([tm-tok (slice-ref j-tmtoks si)])
+      (if (= tm-tok 0)
+          (begin
+            (var [ok : bool #f])
+            (let-view ([(cs cn) (vec-slice j-subq-cols)])
+              (let-view #:mut ([(rs rn) (vec-mut-slice j-subq-rows)])
+                (when (and (< si cn) (< si rn))
+                  (let-view ([sc (slice-at cs si)])
+                    (let-view #:mut ([sr (slice-at rs si)])
+                      (with-view ([cv sc -> values])
+                        (let-view ([(cds cdn) (boxed-slice-view cv)])
+                          (set! ok (sql-plan-values-rows! plan sr cds cdn #f)))))))))
+            (let ([cur (slice-ref j-sources si)])
+              (slice-set! j-sources si
+                (RawPlanSource (unsafe (null-ptr SqlResultColumn)) 0 (field cur schema) (field cur alias))))
+            (if ok 1 0))
+          (with-view ([fr c -> from])
+            (let-view ([(fs fn) (boxed-slice-view fr)])
+              (if (< si fn)
+                  (let-view ([fi (slice-at fs si)])
+                    (let ([gv (bridge-gather-terms terms nt ids np)])
+                      (var [usk : bool #f])
+                      (var [decl : bool #f])
+                      (var [rng : u64 0])
+                      (let ([brc (let-view ([(gvs gvn) (vec-slice gv)])
+                                   (mvcc_vp_cb_open_base env plan tm-tok fi
+                                     (if (> gvn 0) (unsafe (ptr-cast (OptionalBox SqlExpr) (slice-as-ptr gvs)))
+                                                   (unsafe (null-ptr (OptionalBox SqlExpr))))
+                                     (trunc i32 gvn) (slice-ref j-masks si) 0 usk decl rng))])
+                        (when (!= rng 0) (mut-set! out-rng rng))
+                        (when decl (mut-set! out-decl #t))
+                        (cond [(!= brc 0) -1] [decl 0] [else 1]))))
+                  0)))))))
+
+(define-fn (bridge-vc-join-run-stream! [env : (Ptr u8)] [plan : (Mut SqlPlan)]
+                                       [bind-env : (Ref SqlBindEnv)] [indexes : (Ref SqlIndexes)]
+                                       [c : (Ref SqlCore)]
+                                       [shape : (Ref SqlJoinShape)]
+                                       [inputs : (Ref (Slice SqlJoinInput nf))] [nf : u64]
+                                       [np : u64] [total-n : u64]
+                                       [ords : (Ref (Slice SqlTerm on))] [on : u64]
+                                       [limits : (Ref SqlPlanLimits)]
+                                       [terms-v : (Ref (Vec NativeExprBinding))]
+                                       [j-tmtoks : (Ref (Slice u64 nf))]
+                                       [j-tbls : (Ref (Slice (Ptr SqlTable) nf))]
+                                       [j-tids : (Ref (Slice i32 nf))]
+                                       [j-masks : (Ref (Slice u64 nf))]
+                                       [j-sources : (Mut (Slice RawPlanSource nf))]
+                                       [j-subq-cols : (Ref (Vec SqlResultColumns))]
+                                       [j-subq-rows : (Mut (Vec SqlResultRows))]
+                                       [out-decl : (Mut bool)] [out-rng : (Mut u64)]) -> i32
+  (let ([emp-e (vec-new #:types ((OptionalBox SqlExpr)))]
+        [emp-pr (vec-new #:types (SqlProjected))]
+        [emp-p (vec-new #:types (SqlResultCell))]
+        [def-c (sql-collations)]
+        [def-e (sql-enums-new)]
+        [udfs (field bind-env udfs)]
+        [has-enums (not (unsafe (ptr-null? (field bind-env enums))))])
+    (var [j-proj-cols : SqlResultColumns (bridge-empty-cols)])
+    (var [j-proj : (OptionalBox SqlBoundProj) (box-empty #:types (SqlBoundProj))])
+    (var [j-proj-p : (Ptr SqlProjected) (unsafe (null-ptr SqlProjected))])
+    (var [j-proj-n : i32 0])
+    (var [j-merge-cols : SqlResultColumns (bridge-empty-cols)])
+    (var [j-lkeys : (Vec SqlExpr) (vec-new #:types (SqlExpr))])
+    (var [j-rkeys : (Vec SqlExpr) (vec-new #:types (SqlExpr))])
+    (var [j-lcols : (Array i32 16) (array-repeat (trunc i32 0) 16)])
+    (var [j-keys : SqlScanOrder (SqlScanOrder (array-repeat 0 16) (array-repeat #f 16) (array-repeat (trunc u8 0) 16) 0 #f)])
+    (let ([tp (let-view ([(tvs tvn) (vec-slice terms-v)])
+                (if (> tvn 0) (unsafe (ptr-cast (OptionalBox SqlExpr) (slice-as-ptr tvs)))
+                              (unsafe (null-ptr (OptionalBox SqlExpr)))))])
+      (let-view ([(ts m-t) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) tp total-n emp-e)]
+                 [(pars m-par) (raw-or-empty-slice #:types (SqlResultCell) (field bind-env params) (field bind-env nparams) emp-p)]
+                 [colls (raw-or-default-ref #:types (SqlCollations) (field bind-env colls) def-c)]
+                 [enums (raw-or-default-ref #:types (SqlEnums) (field bind-env enums) def-e)])
+        (handle (sql-join-stream! shape limits inputs nf np total-n)
+          [(JoinKey predicate dst swapped key)
+           (let ([di (if (>= dst 0) (zext u64 dst) nf)]
+                 [pi (if (>= predicate 0) (zext u64 predicate) m-t)])
+             (when (and (< di nf) (< pi m-t))
+               (let ([tm-tok (slice-ref j-tmtoks di)]
+                     [tbl-p (slice-ref j-tbls di)])
+                 (when (and (!= tm-tok 0) (not (unsafe (ptr-null? tbl-p))))
+                   (with-view ([fr c -> from])
+                     (let-view ([(fs fn) (boxed-slice-view fr)])
+                       (when (< di fn)
+                         (let-view ([fi (slice-at fs di)] [pb (slice-at ts pi)])
+                           (let-view ([(ps pn) (optional-box-view pb)])
+                             (when (> pn 0)
+                               (let-view ([p (slice-at ps 0)])
+                                 (with-view ([ea p -> a] [eb p -> b])
+                                   (let-view ([(as an) (optional-box-view ea)] [(bs bn) (optional-box-view eb)])
+                                     (when (and (> an 0) (> bn 0))
+                                       (let-view ([a0 (slice-at as 0)] [b0 (slice-at bs 0)])
+                                         (unsafe
+                                           (let ([ts2 (slice-from-raw-parts tbl-p 1)])
+                                             (let-view ([tm (slice-at ts2 0)])
+                                               (let ([lbl (bridge-vc-tbl-label tm fi)])
+                                                 (if (if swapped (sql-primary-column? tm lbl a0) (sql-primary-column? tm lbl b0))
+                                                     (set-field! key pk #t)
+                                                     (with-view #:mut ([lk key -> lookup])
+                                                       (set-field! key slot
+                                                         (if swapped
+                                                             (mvcc_vp_cb_join_find_index env fi tm-tok
+                                                               (slice-as-ptr j-sources) (trunc i32 nf)
+                                                               b0 a0 #t #t lk)
+                                                             (mvcc_vp_cb_join_find_index env fi tm-tok
+                                                               (slice-as-ptr j-sources) (trunc i32 nf)
+                                                               a0 b0 #f #t lk))))))))))))))))))))))))]
+          [(JoinProjection merged)
+           (set! j-proj (box-empty #:types (SqlBoundProj)))
+           (set! j-proj-p (unsafe (null-ptr SqlProjected)))
+           (set! j-proj-n 0)
+           (sql-columns-drop! j-proj-cols)
+           (var [nc : i32 0])
+           (let ([ok (unsafe
+                       (let ([srcs (slice-from-raw-parts (ptr-cast SqlPlanSource (slice-as-ptr j-sources)) nf)])
+                         (sql-volcano-build-canonical-join-cols! c srcs nf merged colls j-proj-cols nc)))])
+             (if (not ok)
+                 0
+                 (begin
+                   (var [dummy-dir : (Ptr i32) (unsafe (null-ptr i32))])
+                   (let ([brc (with-view ([cv j-proj-cols -> values] [its c -> items])
+                                (let-view ([(cds cdn) (boxed-slice-view cv)] [(is in) (boxed-slice-view its)])
+                                  (bridge-bind-projection! env (unsafe (null-ptr u8))
+                                    (if (> cdn 0) (unsafe (slice-as-ptr cds)) (unsafe (null-ptr SqlResultColumn))) cdn #f
+                                    (if (> in 0) (unsafe (slice-as-ptr is)) (unsafe (null-ptr SqlItem))) in
+                                    #t #f #t j-proj-p j-proj-n dummy-dir j-proj)))])
+                     (cond [(<= brc 0) brc] [(<= j-proj-n 0) (set! j-proj (box-empty #:types (SqlBoundProj))) 0] [else 1])))))]
+          [(JoinOrder src ids n)
+           (let ([si (if (>= src 0) (zext u64 src) nf)])
+             (if (>= si nf)
+                 0
+                 (let ([tm-tok (slice-ref j-tmtoks si)]
+                       [tbl-p (slice-ref j-tbls si)])
+                   (if (or (= tm-tok 0) (unsafe (ptr-null? tbl-p)) (<= j-proj-n 0) (unsafe (ptr-null? j-proj-p)))
+                       0
+                       (with-view ([fr c -> from])
+                         (let-view ([(fs fn) (boxed-slice-view fr)])
+                           (if (< si fn)
+                               (let-view ([fi (slice-at fs si)])
+                                 (let ([ord-ok
+                                        (let-view ([(prs m-pr) (raw-or-empty-slice #:types (SqlProjected) j-proj-p (zext u64 j-proj-n) emp-pr)])
+                                          (unsafe
+                                            (let ([ts2 (slice-from-raw-parts tbl-p 1)]
+                                                  [srcs (slice-from-raw-parts (ptr-cast SqlPlanSource (slice-as-ptr j-sources)) nf)])
+                                              (let-view ([tm (slice-at ts2 0)])
+                                                (let ([lbl (bridge-vc-tbl-label tm fi)])
+                                                  (handle (sql-scan-order! tm lbl colls prs m-pr ords on #f src j-keys)
+                                                    [(ScanShadow s0 e0) (sql-source-shadows? srcs nf s0 e0)]))))))])
+                                   (if (not ord-ok)
+                                       0
+                                       (let ([gv (bridge-gather-terms ts m-t ids n)])
+                                         (let-view ([(gvs gvn) (vec-slice gv)])
+                                           (mvcc_vp_cb_join_scan_order env fi tm-tok
+                                             (if (> gvn 0) (unsafe (ptr-cast (OptionalBox SqlExpr) (slice-as-ptr gvs)))
+                                                           (unsafe (null-ptr (OptionalBox SqlExpr))))
+                                             (trunc i32 gvn) j-keys))))))
+                               0)))))))]
+          [(JoinScan src ordered ids n)
+           (if (not ordered)
+               (bridge-vc-join-child! env plan c src ts m-t ids n j-tmtoks j-masks j-sources nf
+                                      j-subq-cols j-subq-rows out-decl out-rng)
+               (let ([si (if (>= src 0) (zext u64 src) nf)])
+                 (if (>= si nf)
+                     0
+                     (let ([tm-tok (slice-ref j-tmtoks si)]
+                           [cp (sql-plan-checkpoint plan)]
+                           [saved-r (deref out-rng)])
+                       (with-view ([fr c -> from])
+                         (let-view ([(fs fn) (boxed-slice-view fr)])
+                           (if (< si fn)
+                               (let-view ([fi (slice-at fs si)])
+                                 (let ([gv (bridge-gather-terms ts m-t ids n)])
+                                   (var [usk : bool #f])
+                                   (var [decl : bool #f])
+                                   (let ([rc (let-view ([(gvs gvn) (vec-slice gv)])
+                                               (mvcc_vp_cb_open_ordered env plan tm-tok fi
+                                                 (if (> gvn 0) (unsafe (ptr-cast (OptionalBox SqlExpr) (slice-as-ptr gvs)))
+                                                               (unsafe (null-ptr (OptionalBox SqlExpr))))
+                                                 (trunc i32 gvn) j-keys (slice-ref j-masks si)
+                                                 (field limits active) (field limits offset) #f usk decl))])
+                                     (cond
+                                       [(< rc 0) -1]
+                                       [decl (sql-plan-rollback! plan cp) (mut-set! out-rng saved-r) 0]
+                                       [else rc]))))
+                               0)))))))]
+          [(JoinProjected)
+           (if (or (= on 0) (<= j-proj-n 0) (unsafe (ptr-null? j-proj-p)))
+               (= on 0)
+               (let-view ([(prs m-pr) (raw-or-empty-slice #:types (SqlProjected) j-proj-p (zext u64 j-proj-n) emp-pr)])
+                 (sql-projected-order? ords on prs m-pr)))]
+          [(JoinFacts first scope facts n)
+           (when (and (> n 0) (<= first m-t) (<= n (- m-t first)))
+             (let ([sn (min scope nf)])
+               (let-view ([tsub (sub-slice ts first n)])
+                 (unsafe
+                   (let ([srcs (slice-from-raw-parts (ptr-cast SqlPlanSource (slice-as-ptr j-sources)) sn)])
+                     (handle (sql-source-predicates! srcs sn tsub n #f facts)
+                       [(PlanHoisted ch) (mvcc_plan_hoisted env ch)]
+                       [(PlanOuter ch) (mvcc_plan_visible (null-ptr u8) ch)]))))))]
+          [(JoinEstimate src ids n out)
+           (let ([si (if (>= src 0) (zext u64 src) nf)])
+             (if (>= si nf)
+                 0
+                 (let ([tm-tok (slice-ref j-tmtoks si)]
+                       [gv (bridge-gather-terms ts m-t ids n)])
+                   (with-view ([fr c -> from])
+                     (let-view ([(fs fn) (boxed-slice-view fr)])
+                       (if (< si fn)
+                           (let-view ([fi (slice-at fs si)] [(gvs gvn) (vec-slice gv)])
+                             (let ([gp (if (> gvn 0) (unsafe (ptr-cast (OptionalBox SqlExpr) (slice-as-ptr gvs)))
+                                                     (unsafe (null-ptr (OptionalBox SqlExpr))))])
+                               (if (!= tm-tok 0)
+                                   (mvcc_vp_cb_estimate_join_input env fi tm-tok
+                                     (unsafe (null-ptr SqlResultColumns)) (unsafe (null-ptr SqlResultRows))
+                                     gp (trunc i32 gvn) out)
+                                   (let-view ([(cs cn) (vec-slice j-subq-cols)] [(rs rn) (vec-slice j-subq-rows)])
+                                     (if (and (< si cn) (< si rn))
+                                         (let-view ([sc (slice-at cs si)] [sr (slice-at rs si)])
+                                           (mvcc_vp_cb_estimate_join_input env fi 0
+                                             (unsafe (ref-as-ptr sc)) (unsafe (ref-as-ptr sr))
+                                             gp (trunc i32 gvn) out))
+                                         0)))))
+                           0))))))]
+          [(JoinMerge src out)
+           (let ([si (if (>= src 0) (zext u64 src) nf)])
+             (when (< si nf)
+               (let ([tbl-p (slice-ref j-tbls si)])
+                 (when (not (unsafe (ptr-null? tbl-p)))
+                   (with-view ([fr c -> from])
+                     (let-view ([(fs fn) (boxed-slice-view fr)])
+                       (when (< si fn)
+                         (let-view ([fi (slice-at fs si)])
+                           (sql-columns-drop! j-merge-cols)
+                           (let-view ([(pcs pcn) (sql-plan-node-cols plan 0)])
+                             (sql-columns-init! j-merge-cols pcn)
+                             (with-view #:mut ([ov j-merge-cols -> values])
+                               (let-view #:mut ([(ds dn) (boxed-slice-mut-view ov)])
+                                 (ignore (sql-columns-copy! ds dn 0 pcs pcn 0)))))
+                           (var [rcols : SqlResultColumns (bridge-empty-cols)])
+                           (var [pk-col : i32 -1])
+                           (unsafe
+                             (let ([ts2 (slice-from-raw-parts tbl-p 1)])
+                               (let-view ([tm (slice-at ts2 0)])
+                                 (with-view ([al fi -> alias] [ib fi -> indexed-by])
+                                   (sql-vc-build-table-cols! tm al colls rcols)
+                                   (when (cstring-null? ib) (set! pk-col (field (field tm layout) int-pk-col)))))))
+                           (with-view ([lv j-merge-cols -> values] [rv rcols -> values] [uc fi -> using-cols])
+                             (let-view ([(ls ln) (boxed-slice-view lv)] [(rs rn) (boxed-slice-view rv)]
+                                        [(us un) (boxed-slice-view uc)])
+                               (sql-se-join-match-cols! ls ln rs rn (field fi natural) us un #f #f pk-col out)))
+                           (when (and (field out fast) (> (field out count) 0) (<= (field out count) 16))
+                             (vec-clear! j-lkeys)
+                             (vec-clear! j-rkeys)
+                             (let ([cnt (min (zext u64 (field out count)) 16)])
+                               (for-index ([k cnt])
+                                 (let* ([pr (array-ref (field out pairs) k)]
+                                        [lc (field pr left)]
+                                        [rc (field pr right)])
+                                   (array-set! j-lcols k lc)
+                                   (with-view ([lv j-merge-cols -> values])
+                                     (let-view ([(ls ln) (boxed-slice-view lv)])
+                                       (let ([lcu (if (>= lc 0) (zext u64 lc) ln)])
+                                         (if (< lcu ln)
+                                             (let-view ([lcol (slice-at ls lcu)])
+                                               (with-view ([lt lcol -> table] [lnm lcol -> name])
+                                                 (vec-push! j-lkeys (bridge-make-col-expr (cstring-clone lt) (cstring-clone lnm)))))
+                                             (vec-push! j-lkeys (bridge-make-col-expr (cstring-null) (cstring-null)))))))
+                                   (with-view ([rv rcols -> values])
+                                     (let-view ([(rs rn) (boxed-slice-view rv)])
+                                       (let ([rcu (if (>= rc 0) (zext u64 rc) rn)])
+                                         (if (< rcu rn)
+                                             (let-view ([rcol (slice-at rs rcu)])
+                                               (with-view ([rt rcol -> table] [rnm rcol -> name])
+                                                 (vec-push! j-rkeys (bridge-make-col-expr (cstring-clone rt) (cstring-clone rnm)))))
+                                             (vec-push! j-rkeys (bridge-make-col-expr (cstring-null) (cstring-null)))))))))))))))))))]
+          [(JoinPrimary src key swapped)
+           (let ([si (if (>= src 0) (zext u64 src) nf)]
+                 [ki (if (>= key 0) (zext u64 key) m-t)])
+             (if (and (< si nf) (< ki m-t))
+                 (let ([tbl-p (slice-ref j-tbls si)])
+                   (if (unsafe (ptr-null? tbl-p))
+                       #f
+                       (with-view ([fr c -> from])
+                         (let-view ([(fs fn) (boxed-slice-view fr)])
+                           (if (< si fn)
+                               (let-view ([fi (slice-at fs si)] [pb (slice-at ts ki)])
+                                 (let-view ([(ps pn) (optional-box-view pb)])
+                                   (if (> pn 0)
+                                       (let-view ([p (slice-at ps 0)])
+                                         (unsafe
+                                           (let ([ts2 (slice-from-raw-parts tbl-p 1)])
+                                             (let-view ([tm (slice-at ts2 0)])
+                                               (let ([lbl (bridge-vc-tbl-label tm fi)])
+                                                 (if swapped
+                                                     (with-view ([ea p -> a])
+                                                       (let-view ([(as an) (optional-box-view ea)])
+                                                         (and (> an 0) (let-view ([a0 (slice-at as 0)]) (sql-primary-column? tm lbl a0)))))
+                                                     (with-view ([eb p -> b])
+                                                       (let-view ([(bs bn) (optional-box-view eb)])
+                                                         (and (> bn 0) (let-view ([b0 (slice-at bs 0)]) (sql-primary-column? tm lbl b0)))))))))))
+                                       #f)))
+                               #f)))))
+                 #f))]
+          [(JoinIndex src key swap merged lookup)
+           (let ([si (if (>= src 0) (zext u64 src) nf)])
+             (if (>= si nf)
+                 -1
+                 (let ([tm-tok (slice-ref j-tmtoks si)])
+                   (with-view ([fr c -> from])
+                     (let-view ([(fs fn) (boxed-slice-view fr)])
+                       (if (or (= tm-tok 0) (>= si fn))
+                           -1
+                           (let-view ([fi (slice-at fs si)])
+                             (if (not merged)
+                                 (let ([ki (if (>= key 0) (zext u64 key) m-t)])
+                                   (if (< ki m-t)
+                                       (let-view ([pb (slice-at ts ki)])
+                                         (let-view ([(ps pn) (optional-box-view pb)])
+                                           (if (> pn 0)
+                                               (let-view ([p (slice-at ps 0)])
+                                                 (with-view ([ea p -> a] [eb p -> b])
+                                                   (let-view ([(as an) (optional-box-view ea)] [(bs bn) (optional-box-view eb)])
+                                                     (if (and (> an 0) (> bn 0))
+                                                         (let-view ([a0 (slice-at as 0)] [b0 (slice-at bs 0)])
+                                                           (if swap
+                                                               (mvcc_vp_cb_join_find_index env fi tm-tok
+                                                                 (unsafe (slice-as-ptr j-sources)) (+ src 1)
+                                                                 b0 a0 #t #f lookup)
+                                                               (mvcc_vp_cb_join_find_index env fi tm-tok
+                                                                 (unsafe (slice-as-ptr j-sources)) (+ src 1)
+                                                                 a0 b0 #f #f lookup)))
+                                                         -1))))
+                                               -1)))
+                                       -1))
+                                 (let ([ki (if (>= key 0) (zext u64 key) 16)])
+                                   (let-view ([(lks lkn) (vec-slice j-lkeys)] [(rks rkn) (vec-slice j-rkeys)])
+                                     (if (and (< ki lkn) (< ki rkn) (< ki 16))
+                                         (let-view ([el (slice-at lks ki)] [er (slice-at rks ki)])
+                                           (let ([lc (array-ref j-lcols ki)])
+                                             (var [ok-base : bool #f])
+                                             (with-view ([lv j-merge-cols -> values])
+                                               (let-view ([(ls ln) (boxed-slice-view lv)])
+                                                 (let ([lcu (if (>= lc 0) (zext u64 lc) ln)])
+                                                   (when (< lcu ln)
+                                                     (let-view ([lcol (slice-at ls lcu)])
+                                                       (let ([owner
+                                                              (if (with-view ([et el -> tbl]) (cstring-null? et))
+                                                                  -1
+                                                                  (unsafe
+                                                                    (let ([srcs (slice-from-raw-parts (ptr-cast SqlPlanSource (slice-as-ptr j-sources)) si)])
+                                                                      (sql-source-owner srcs si el))))])
+                                                         (when (and (>= owner 0) (< (zext u64 owner) nf))
+                                                           (let ([ltp (slice-ref j-tbls (zext u64 owner))])
+                                                             (unless (unsafe (ptr-null? ltp))
+                                                               (unsafe
+                                                                 (let ([lts (slice-from-raw-parts ltp 1)])
+                                                                   (let-view ([ltm (slice-at lts 0)])
+                                                                     (let ([ci (with-view ([ec el -> col])
+                                                                                 (if (cstring-null? ec) -1
+                                                                                     (let-view ([(ecs ecn) (cstring-view ec)])
+                                                                                       (sql-table-column ltm ecs ecn))))])
+                                                                       (when (>= ci 0)
+                                                                         (let ([laff (with-view ([tcs ltm -> cols])
+                                                                                       (vec-with-ref tcs (zext u64 ci) (lambda (f) (field f affinity)) 0))]
+                                                                               [lcoll (sql-column-collation colls ltm ci)])
+                                                                           (when (and (= laff (field lcol affinity))
+                                                                                      (= lcoll (field lcol collation)))
+                                                                             (set! ok-base #t)))))))))))))))))
+                                             (if ok-base
+                                                 (mvcc_vp_cb_join_find_index env fi tm-tok
+                                                   (unsafe (slice-as-ptr j-sources)) src el er #f #f lookup)
+                                                 -1)))
+                                         -1)))))))))))]
+          [(JoinRows src)
+           (let ([si (if (>= src 0) (zext u64 src) nf)])
+             (if (< si nf) (mvcc_vp_cb_est_table_rows env (slice-ref j-tmtoks si)) 0))]
+          [(JoinCombine op push n residual nr)
+           (let ([rc (unsafe
+                       (let ([srcs (slice-from-raw-parts (ptr-cast SqlPlanSource (slice-as-ptr j-sources)) nf)])
+                         (handle
+                           (sql-volcano-join-combine! plan c srcs nf j-tids j-masks indexes op push n residual nr)
+                           [(VJoinChild p2 src ps2 np2)
+                            (bridge-vc-join-child! env p2 c src ts m-t ps2 np2 j-tmtoks j-masks j-sources nf
+                                                   j-subq-cols j-subq-rows out-decl out-rng)]
+                           [(VJoinUsingErr s2 n2)
+                            (var [msg : Bytes (bytes-lit "cannot join using column ")])
+                            (bytes-append-slice! msg s2 n2)
+                            (let-view ([(ms mn) (bytes-slice msg)]) (mvcc_sel_cb_set_error env 1 (ddl-slice-ptr ms mn) mn))]
+                           [(VJoinBindLookup p2 op2 tid tm cid lbl ll im has-im mask ps2 np2 rs2 nr2)
+                            (var [el-v : (Vec NativeExprBinding) (vec-with-cap #:types (NativeExprBinding) 16)])
+                            (var [er-v : (Vec NativeExprBinding) (vec-with-cap #:types (NativeExprBinding) 16)])
+                            (let ([lkp (let-view ([(xs xn) (vec-slice j-lkeys)]) (if (> xn 0) (slice-as-ptr xs) (null-ptr SqlExpr)))]
+                                  [rkp (let-view ([(xs xn) (vec-slice j-rkeys)]) (if (> xn 0) (slice-as-ptr xs) (null-ptr SqlExpr)))])
+                              (let ([ne (min (bridge-gather-equi op2 ts m-t lkp rkp el-v er-v) 16)]
+                                    [pv (bridge-gather-terms ts m-t ps2 np2)]
+                                    [rv (bridge-gather-terms ts m-t rs2 nr2)])
+                                (let-view ([(els eln) (vec-slice el-v)] [(ers ern) (vec-slice er-v)]
+                                           [(pvs pvn) (vec-slice pv)] [(rvs rvn) (vec-slice rv)]
+                                           [sws (array-slice (field (field op2 terms) swapped))])
+                                  (let ([el-p (if (> eln 0) (ptr-cast (OptionalBox SqlExpr) (slice-as-ptr els)) (null-ptr (OptionalBox SqlExpr)))]
+                                        [er-p (if (> ern 0) (ptr-cast (OptionalBox SqlExpr) (slice-as-ptr ers)) (null-ptr (OptionalBox SqlExpr)))]
+                                        [pv-p (if (> pvn 0) (ptr-cast (OptionalBox SqlExpr) (slice-as-ptr pvs)) (null-ptr (OptionalBox SqlExpr)))]
+                                        [rv-p (if (> rvn 0) (ptr-cast (OptionalBox SqlExpr) (slice-as-ptr rvs)) (null-ptr (OptionalBox SqlExpr)))])
+                                    (let-view ([(pis mpi) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) pv-p pvn emp-e)]
+                                               [(els2 mel) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) el-p ne emp-e)]
+                                               [(ers2 mer) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) er-p ne emp-e)]
+                                               [(res2 mre) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) rv-p rvn emp-e)]
+                                               [sw-sub (sub-slice sws 0 ne)])
+                                      (if (and (= mel ne) (= mer ne))
+                                          (handle
+                                            (sql-plan-bind-lookup! p2 (trunc u8 (field op2 kind))
+                                              (= (field op2 method) PK_LOOKUP) tid tm cid lbl ll im has-im
+                                              (field op2 column) mask pis mpi els2 ers2 sw-sub ne
+                                              (field (field op2 terms) driver) res2 mre pars m-par colls enums has-enums)
+                                            [(PlanHasUdf name n2 argc) (bind-env-has-udf udfs name n2 argc)])
+                                          #f))))))]
+                           [(VJoinBindHash p2 op2 rs2 nr2)
+                            (var [el-v : (Vec NativeExprBinding) (vec-with-cap #:types (NativeExprBinding) 16)])
+                            (var [er-v : (Vec NativeExprBinding) (vec-with-cap #:types (NativeExprBinding) 16)])
+                            (let ([lkp (let-view ([(xs xn) (vec-slice j-lkeys)]) (if (> xn 0) (slice-as-ptr xs) (null-ptr SqlExpr)))]
+                                  [rkp (let-view ([(xs xn) (vec-slice j-rkeys)]) (if (> xn 0) (slice-as-ptr xs) (null-ptr SqlExpr)))])
+                              (let ([ne (min (bridge-gather-equi op2 ts m-t lkp rkp el-v er-v) 16)]
+                                    [rv (bridge-gather-terms ts m-t rs2 nr2)])
+                                (let-view ([(els eln) (vec-slice el-v)] [(ers ern) (vec-slice er-v)]
+                                           [(rvs rvn) (vec-slice rv)]
+                                           [sws (array-slice (field (field op2 terms) swapped))])
+                                  (let ([el-p (if (> eln 0) (ptr-cast (OptionalBox SqlExpr) (slice-as-ptr els)) (null-ptr (OptionalBox SqlExpr)))]
+                                        [er-p (if (> ern 0) (ptr-cast (OptionalBox SqlExpr) (slice-as-ptr ers)) (null-ptr (OptionalBox SqlExpr)))]
+                                        [rv-p (if (> rvn 0) (ptr-cast (OptionalBox SqlExpr) (slice-as-ptr rvs)) (null-ptr (OptionalBox SqlExpr)))])
+                                    (let-view ([(els2 mel) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) el-p ne emp-e)]
+                                               [(ers2 mer) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) er-p ne emp-e)]
+                                               [(res2 mre) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) rv-p rvn emp-e)]
+                                               [sw-sub (sub-slice sws 0 ne)])
+                                      (if (and (= mel ne) (= mer ne))
+                                          (handle
+                                            (sql-plan-bind-hash! p2 (field op2 kind) (field op2 build-right)
+                                              els2 ers2 sw-sub ne res2 mre pars m-par colls enums has-enums)
+                                            [(PlanHasUdf name n2 argc) (bind-env-has-udf udfs name n2 argc)])
+                                          #f))))))]
+                           [(VJoinBindNested p2 op2 pairs np2 rs2 nr2)
+                            (let ([rv (bridge-gather-terms ts m-t rs2 nr2)]
+                                  [si (zext u64 (field op2 source))]
+                                  [empty-ob (box-empty #:types (SqlExpr))])
+                              (let-view ([(rvs rvn) (vec-slice rv)])
+                                (let ([rv-p (if (> rvn 0) (ptr-cast (OptionalBox SqlExpr) (slice-as-ptr rvs)) (null-ptr (OptionalBox SqlExpr)))])
+                                  (let-view ([(res2 mre) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) rv-p rvn emp-e)])
+                                    (with-view ([fr c -> from])
+                                      (let-view ([(fs fn) (boxed-slice-view fr)])
+                                        (if (and (field op2 original) (< si fn))
+                                            (let-view ([fi (slice-at fs si)])
+                                              (with-view ([oe fi -> on-expr])
+                                                (handle
+                                                  (sql-plan-bind-nested! p2 (trunc u8 (field op2 kind))
+                                                    pairs np2 oe res2 mre pars m-par colls enums has-enums)
+                                                  [(PlanHasUdf name n2 argc) (bind-env-has-udf udfs name n2 argc)])))
+                                            (handle
+                                              (sql-plan-bind-nested! p2 (trunc u8 (field op2 kind))
+                                                pairs np2 empty-ob res2 mre pars m-par colls enums has-enums)
+                                              [(PlanHasUdf name n2 argc) (bind-env-has-udf udfs name n2 argc)]))))))))])))])
+             (when (= rc -2) (mut-set! out-decl #t))
+             rc)]
+          [(JoinRemap columns n)
+           (unless (deref out-decl)
+             (unless (sql-volcano-join-remap! plan columns n)
+               (mut-set! out-decl #t)))]
+          [(JoinFilter ids n)
+           (unless (deref out-decl)
+             (when (> n 0)
+               (let ([fv (bridge-gather-terms ts m-t ids n)]
+                     [emp-i (vec-new #:types (i32))])
+                 (let-view ([(fvs fvn) (vec-slice fv)] [(eis ein) (vec-slice emp-i)])
+                   (let ([fv-p (if (> fvn 0) (unsafe (ptr-cast (OptionalBox SqlExpr) (slice-as-ptr fvs)))
+                                             (unsafe (null-ptr (OptionalBox SqlExpr))))])
+                     (let-view ([(fs2 mf) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) fv-p fvn emp-e)])
+                       (unless (handle
+                                 (sql-plan-bind-filter! plan fs2 mf eis ein #f pars m-par colls enums has-enums)
+                                 [(PlanHasUdf name n2 argc) (bind-env-has-udf udfs name n2 argc)])
+                         (mut-set! out-decl #t))))))))])))))
+
+(define-fn (bridge-vc-group-finish! [plan : (Mut SqlPlan)]
+                                    [udfs : (Ref (SqlFunctions NativeDefinition))]
+                                    [bind-env : (Ref SqlBindEnv)]
+                                    [c : (Ref SqlCore)]
+                                    [ords : (Ref (Slice SqlTerm on))] [on : u64]
+                                    [limits : (Ref SqlPlanLimits)]
+                                    [prs : (Ref (Slice SqlProjected m-pr))] [m-pr : u64]
+                                    [positions : (Ref (Slice i64 ng))] [ng : u64]) -> i32
+  (let ([emp-e (vec-new #:types ((OptionalBox SqlExpr)))]
+        [emp-i (vec-new #:types (i32))]
+        [emp-pr (vec-new #:types (SqlProjected))]
+        [emp-p (vec-new #:types (SqlResultCell))]
+        [def-c (sql-collations)]
+        [def-e (sql-enums-new)]
+        [udf-p (field bind-env udfs)]
+        [has-enums (not (unsafe (ptr-null? (field bind-env enums))))])
+    (when (or (= m-pr 0) (> ng 64)) (return 0))
+    (var [agg-slots : (Array NativeExprBinding 64) (array-repeat (NativeExprBinding (unsafe (null-ptr u8))) 64)])
+    (var [agg-cnt : i32 0])
+    (var [collect-ok : bool #t])
+    (for-index ([i m-pr])
+      (when collect-ok
+        (let-view ([pr (slice-at prs i)])
+          (with-view ([ex pr -> expr])
+            (let-view ([(es en) (optional-box-view ex)])
+              (when (> en 0)
+                (let-view ([e0 (slice-at es 0)])
+                  (let-view #:mut ([as (array-slice agg-slots)])
+                    (unless (handle (sql-collect-fixed! e0)
+                              [(RecordAggregate ch) (sql-bind-fixed! as 64 agg-cnt (native-binding ch) same-binding?)])
+                      (set! collect-ok #f))))))))))
+    (when collect-ok
+      (with-view ([hx c -> having-expr])
+        (let-view ([(es en) (optional-box-view hx)])
+          (when (> en 0)
+            (let-view ([e0 (slice-at es 0)])
+              (let-view #:mut ([as (array-slice agg-slots)])
+                (unless (handle (sql-collect-fixed! e0)
+                          [(RecordAggregate ch) (sql-bind-fixed! as 64 agg-cnt (native-binding ch) same-binding?)])
+                  (set! collect-ok #f))))))))
+    (unless collect-ok (return 0))
+    (let ([na (if (> agg-cnt 0) (min (zext u64 agg-cnt) 64) 0)])
+      (var [grp-slots : (Array i32 64) (array-repeat (trunc i32 -1) 64)])
+      (var [kinds : (Array u8 64) (array-repeat (trunc u8 0) 64)])
+      (var [acoll : (Array u8 64) (array-repeat (trunc u8 0) 64)])
+      (var [gcoll : (Array u8 64) (array-repeat (trunc u8 0) 64)])
+      (let ([agg-p (let-view ([as (array-slice agg-slots)])
+                     (if (> na 0) (unsafe (ptr-cast (OptionalBox SqlExpr) (slice-as-ptr as)))
+                                  (unsafe (null-ptr (OptionalBox SqlExpr)))))])
+        (let-view ([(ans m-an) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) agg-p na emp-e)]
+                   [(pars m-par) (raw-or-empty-slice #:types (SqlResultCell) (field bind-env params) (field bind-env nparams) emp-p)]
+                   [colls (raw-or-default-ref #:types (SqlCollations) (field bind-env colls) def-c)]
+                   [enums (raw-or-default-ref #:types (SqlEnums) (field bind-env enums) def-e)])
+          (let ([rc2 (let-view #:mut ([gs (array-slice grp-slots)]
+                                      [ks (array-slice kinds)]
+                                      [cs (array-slice acoll)]
+                                      [gcs (array-slice gcoll)])
+                       (let-view #:mut ([gsub (sub-slice gs 0 ng)])
+                         (handle
+                           (sql-volcano-group-finish! plan udfs c ords on limits prs m-pr
+                             positions ng ans m-an gsub pars m-par colls enums has-enums ks cs gcs)
+                           [(PlanHasUdf name n argc) (bind-env-has-udf udf-p name n argc)])))])
+            (when (<= rc2 0) (return rc2))
+            (var [grp-ptrs : (Array NativeExprBinding 64) (array-repeat (NativeExprBinding (unsafe (null-ptr u8))) 64)])
+            (for-index ([g ng])
+              (let* ([sl (array-ref grp-slots g)]
+                     [slu (if (>= sl 0) (zext u64 sl) m-pr)])
+                (if (< slu m-pr)
+                    (let-view ([pr (slice-at prs slu)])
+                      (array-set! grp-ptrs g (NativeExprBinding (with-view ([ex pr -> expr]) (bridge-opt-expr-ptr ex)))))
+                    (with-view ([gb c -> group-by])
+                      (let-view ([(gbs gbn) (boxed-slice-view gb)])
+                        (when (< g gbn)
+                          (let-view ([gbi (slice-at gbs g)]) (array-set! grp-ptrs g (NativeExprBinding (bridge-opt-expr-ptr gbi))))))))))
+            (let ([gp (let-view ([gps (array-slice grp-ptrs)])
+                        (if (> ng 0) (unsafe (ptr-cast (OptionalBox SqlExpr) (slice-as-ptr gps)))
+                                     (unsafe (null-ptr (OptionalBox SqlExpr)))))])
+              (let-view ([(ges m-ge) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) gp ng emp-e)]
+                         [ks-all (array-slice kinds)] [ac-all (array-slice acoll)] [gc-all (array-slice gcoll)]
+                         [(eis ein) (vec-slice emp-i)] [(eps epn) (vec-slice emp-pr)])
+                (when (or (> m-an 64) (> m-ge 64)) (return 0))
+                (let-view ([ks-sub (sub-slice ks-all 0 m-an)]
+                           [ac-sub (sub-slice ac-all 0 m-an)]
+                           [gc-sub (sub-slice gc-all 0 m-ge)])
+                  (let ([ok (with-view ([hx c -> having-expr])
+                              (handle
+                                (and (sql-plan-bind-agg! plan ges gc-sub m-ge ans ks-sub ac-sub m-an
+                                                         hx prs m-pr pars m-par colls enums has-enums)
+                                     (sql-plan-bind-output! plan eps epn eis ein (field c distinct)
+                                                            ords on (field limits limit) (field limits offset)
+                                                            pars m-par colls enums has-enums))
+                                [(PlanHasUdf name n argc) (bind-env-has-udf udf-p name n argc)]))])
+                    (if ok 1 0)))))))))))
+
+(export-c (mvcc_vp_compile_stream [env : (Ptr u8)] [bind_env : (Ref SqlBindEnv)]
+                                  [udfs : (Ref (SqlFunctions NativeDefinition))]
+                                  [indexes_p : (Ptr SqlIndexes)]
+                                  [s : (Ref SqlSelect)] [route : (Ref SqlPlanRoute)]
+                                  [single_db_bound : bool] [allow_hoist : bool]
+                                  [can_note : bool] [tx_p : (Ptr TxState)] [n_params : i32]
+                                  [out_cols : (Mut SqlResultColumns)]
+                                  [out_stream : (Mut (OptionalBox (SqlStream Val)))]
+                                  [out_lo : (Mut i32)] [out_hi : (Mut i32)]
+                                  [out_noted : (Mut bool)]) -> i32
+  (mut-set! out_noted #f)
+  (let ([emp-p (vec-new #:types (SqlResultCell))]
+        [emp-pr (vec-new #:types (SqlProjected))]
+        [emp-i (vec-new #:types (i32))]
+        [def-e (bridge-dummy-expr)]
+        [def-c (sql-collations)]
+        [def-en (sql-enums-new)]
+        [def-ix (sql-schema-indexes-new)]
+        [udf-p (field bind_env udfs)]
+        [has-enums (not (unsafe (ptr-null? (field bind_env enums))))]
+        [nil-u8 (unsafe (null-ptr u8))]
+        [nil-oe (unsafe (null-ptr (OptionalBox SqlExpr)))])
+    (var [plan : SqlPlan (sql-plan-new)])
+    (var [projs : (Vec (OptionalBox SqlBoundProj)) (vec-new #:types ((OptionalBox SqlBoundProj)))])
+    (var [terms : (Vec NativeExprBinding) (vec-new #:types (NativeExprBinding))])
+    (var [tbl-toks : (Vec u64) (vec-new #:types (u64))])
+    (var [tbl-ptrs : (Vec (Ptr SqlTable)) (vec-new #:types ((Ptr SqlTable)))])
+    (var [j-tmtoks : (Array u64 64) (array-repeat (zext u64 0) 64)])
+    (var [j-tbls : (Array (Ptr SqlTable) 64) (array-repeat (unsafe (null-ptr SqlTable)) 64)])
+    (var [j-tids : (Array i32 64) (array-repeat (trunc i32 0) 64)])
+    (var [j-masks : (Array u64 64) (array-repeat (zext u64 0) 64)])
+    (var [j-sources : (Array RawPlanSource 64)
+          (array-repeat (RawPlanSource (unsafe (null-ptr SqlResultColumn)) 0 (unsafe (null-ptr SqlTable)) (unsafe (null-ptr u8))) 64)])
+    (var [j-subq-cols : (Vec SqlResultColumns) (vec-new #:types (SqlResultColumns))])
+    (var [j-subq-rows : (Vec SqlResultRows) (vec-new #:types (SqlResultRows))])
+    (var [range-tok : u64 0])
+    (let-view ([(pars m-par) (raw-or-empty-slice #:types (SqlResultCell) (field bind_env params) (field bind_env nparams) emp-p)]
+               [colls (raw-or-default-ref #:types (SqlCollations) (field bind_env colls) def-c)]
+               [enums (raw-or-default-ref #:types (SqlEnums) (field bind_env enums) def-en)]
+               [indexes (raw-or-default-ref #:types (SqlIndexes) indexes_p def-ix)])
+      (let ([rc
+             (handle
+               (sql-vc-compile-stream! udfs plan s route def-e pars m-par colls enums has-enums
+                                       single_db_bound allow_hoist range-tok)
+               [(PlanHasUdf name n argc) (bind-env-has-udf udf-p name n argc)]
+               [(VCompoundSrcWidth br src) (mvcc_vp_cb_compound_width env s br src)]
+               [(VcSetError code msg n) (mvcc_sel_cb_set_error env code (ddl-slice-ptr msg n) n)]
+               [(VcCheckPageErr) (mvcc_vp_cb_check_page_err env)]
+               [(VcClearErr) (mvcc_vp_cb_clear_err env)]
+               [(VcGetErr) (mvcc_sel_cb_get_err env)]
+               [(VcEvalOuterExpr e ov)
+                (mvcc_sel_eval_expr env nil-u8 nil-oe 0 (unsafe (null-ptr SqlResultRow))
+                  nil-oe (unsafe (null-ptr SqlResultRow))
+                  #f (unsafe (null-ptr SqlResultColumn)) 0 (unsafe (null-ptr SqlResultCell)) 0 #f 0
+                  #f (unsafe (null-ptr SqlResultColumn)) 0 (unsafe (null-ptr SqlResultCell)) 0 #f 0
+                  e #f ov)]
+               [(VcResolveTable fi ci as otok otid orich owor onc)
+                (var [tp : (Ptr SqlTable) (unsafe (null-ptr SqlTable))])
+                (let ([ok (mvcc_vp_cb_resolve_table env fi ci as otok tp otid orich owor onc)])
+                  (when ok
+                    (vec-push! tbl-toks (deref otok))
+                    (vec-push! tbl-ptrs tp))
+                  ok)]
+               [(VcBuildTableCols tok fi oc)
+                (let ([tp (bridge-vc-lookup-tbl tbl-toks tbl-ptrs tok)])
+                  (unless (unsafe (ptr-null? tp))
+                    (unsafe
+                      (let ([ts2 (slice-from-raw-parts tp 1)])
+                        (let-view ([tm (slice-at ts2 0)])
+                          (with-view ([al fi -> alias])
+                            (sql-vc-build-table-cols! tm al colls oc)))))))]
+               [(VcBindProj c cols hr dir otok on)
+                (var [bp : (OptionalBox SqlBoundProj) (box-empty #:types (SqlBoundProj))])
+                (var [cp : (Ptr SqlProjected) (unsafe (null-ptr SqlProjected))])
+                (var [dp : (Ptr i32) (unsafe (null-ptr i32))])
+                (var [pn : i32 0])
+                (let ([brc (with-view ([cv cols -> values] [its c -> items])
+                             (let-view ([(cds cdn) (boxed-slice-view cv)] [(is in) (boxed-slice-view its)])
+                               (bridge-bind-projection! env nil-u8
+                                 (if (> cdn 0) (unsafe (slice-as-ptr cds)) (unsafe (null-ptr SqlResultColumn))) cdn hr
+                                 (if (> in 0) (unsafe (slice-as-ptr is)) (unsafe (null-ptr SqlItem))) in
+                                 #t dir #t cp pn dp bp)))])
+                  (cond
+                    [(<= brc 0) brc]
+                    [(<= pn 0) 0]
+                    [else
+                     (let ([slot (+ (vec-len projs) 1)])
+                       (vec-push! projs bp)
+                       (mut-set! otok slot)
+                       (mut-set! on pn)
+                       1)]))]
+               [(VcFreeProj tok)
+                (when (> tok 0)
+                  (let ([idx (- tok 1)])
+                    (let-view #:mut ([(ps pn) (vec-mut-slice projs)])
+                      (when (< idx pn) (slice-set! ps idx (box-empty #:types (SqlBoundProj)))))))]
+               [(VcProjMask tok fi ptok)
+                (let ([tp (bridge-vc-lookup-tbl tbl-toks tbl-ptrs tok)])
+                  (var [pp : (Ptr SqlProjected) (unsafe (null-ptr SqlProjected))])
+                  (var [pn : u64 0])
+                  (var [dp : (Ptr i32) (unsafe (null-ptr i32))])
+                  (var [dn : u64 0])
+                  (bridge-vc-proj-view projs ptok pp pn dp dn)
+                  (cond
+                    [(= pn 0) 0]
+                    [(or (unsafe (ptr-null? tp)) (unsafe (ptr-null? pp))) #xffffffffffffffff]
+                    [else
+                     (let-view ([(prs m-pr) (raw-or-empty-slice #:types (SqlProjected) pp pn emp-pr)])
+                       (unsafe
+                         (let ([ts2 (slice-from-raw-parts tp 1)])
+                           (let-view ([tm (slice-at ts2 0)])
+                             (let ([lbl (bridge-vc-tbl-label tm fi)])
+                               (handle (sql-projection-mask tm lbl prs m-pr)
+                                 [(PlanHoisted ch) (mvcc_plan_hoisted env ch)]))))))]))]
+               [(VcExprMask tok fi e mask)
+                (let ([tp (bridge-vc-lookup-tbl tbl-toks tbl-ptrs tok)])
+                  (if (unsafe (ptr-null? tp))
+                      #f
+                      (unsafe
+                        (let ([ts2 (slice-from-raw-parts tp 1)])
+                          (let-view ([tm (slice-at ts2 0)])
+                            (let ([lbl (bridge-vc-tbl-label tm fi)])
+                              (handle (sql-expression-mask! tm lbl e mask)
+                                [(PlanHoisted ch) (mvcc_plan_hoisted env ch)])))))))]
+               [(VcProjOrderOk ord on ptok)
+                (if (= on 0)
+                    #t
+                    (begin
+                      (var [pp : (Ptr SqlProjected) (unsafe (null-ptr SqlProjected))])
+                      (var [pn : u64 0])
+                      (var [dp : (Ptr i32) (unsafe (null-ptr i32))])
+                      (var [dn : u64 0])
+                      (bridge-vc-proj-view projs ptok pp pn dp dn)
+                      (if (or (= pn 0) (unsafe (ptr-null? pp)))
+                          #f
+                          (let-view ([(prs m-pr) (raw-or-empty-slice #:types (SqlProjected) pp pn emp-pr)])
+                            (sql-projected-order? ord on prs m-pr)))))]
+               [(VcBindOutput p2 ptok dist ord on lim off)
+                (var [pp : (Ptr SqlProjected) (unsafe (null-ptr SqlProjected))])
+                (var [pn : u64 0])
+                (var [dp : (Ptr i32) (unsafe (null-ptr i32))])
+                (var [dn : u64 0])
+                (bridge-vc-proj-view projs ptok pp pn dp dn)
+                (let-view ([(prs m-pr) (raw-or-empty-slice #:types (SqlProjected) pp pn emp-pr)]
+                           [(drs m-dr) (raw-or-empty-slice #:types (i32) dp dn emp-i)])
+                  (handle
+                    (sql-plan-bind-output! p2 prs m-pr drs m-dr dist ord on lim off pars m-par colls enums has-enums)
+                    [(PlanHasUdf name n argc) (bind-env-has-udf udf-p name n argc)]))]
+               [(VcPreHoist e cols hr) (bridge-pre-hoist-where-cols! env nil-u8 e cols hr)]
+               [(VcTryLooseSkip p2 c ord on lims)
+                (var [tp : (Ptr SqlTable) (unsafe (null-ptr SqlTable))])
+                (var [tid : i32 0])
+                (var [rich : bool #f])
+                (var [imp : (Ptr SqlIndex) (unsafe (null-ptr SqlIndex))])
+                (var [ci : i32 0])
+                (let ([r (mvcc_vp_cb_try_loose_skip env c
+                           (if (> on 0) (unsafe (slice-as-ptr ord)) (unsafe (null-ptr SqlTerm)))
+                           (trunc i32 on) lims #f tp tid rich imp ci)])
+                  (if (!= r 2)
+                      r
+                      (if (or (unsafe (ptr-null? tp)) (unsafe (ptr-null? imp)))
+                          1
+                          (let ([ok (unsafe
+                                      (let ([ts2 (slice-from-raw-parts tp 1)] [ims (slice-from-raw-parts imp 1)])
+                                        (let-view ([tm (slice-at ts2 0)] [im (slice-at ims 0)])
+                                          (let ([cid (if (!= (field (field tm layout) without-rowid) 0)
+                                                         (sql-table-clustered-idx indexes tm)
+                                                         -1)])
+                                            (handle
+                                              (sql-volcano-emit-loose-skip! p2 tm tid rich cid im ci c lims pars m-par colls enums has-enums)
+                                              [(PlanHasUdf name n argc) (bind-env-has-udf udf-p name n argc)])))))])
+                            (if ok 2 1)))))]
+               [(VcTryOrderedOffset p2 c ord on hl le ho oe lims odecl)
+                (mvcc_vp_cb_try_ordered_offset env p2 c
+                  (if (> on 0) (unsafe (slice-as-ptr ord)) (unsafe (null-ptr SqlTerm))) (trunc i32 on)
+                  (if hl (unsafe (ref-as-ptr le)) (unsafe (null-ptr SqlExpr)))
+                  (if ho (unsafe (ref-as-ptr oe)) (unsafe (null-ptr SqlExpr)))
+                  lims odecl)]
+               [(VcTermReset) (vec-clear! terms)]
+               [(VcTermPush e) (vec-push! terms (native-binding e)) (vec-len terms)]
+               [(VcTrySingleOrderScan p2 tok fi ptok ord on cmask hlim off askip ousk odecl)
+                (mut-set! ousk #f)
+                (let ([tp (bridge-vc-lookup-tbl tbl-toks tbl-ptrs tok)])
+                  (var [pp : (Ptr SqlProjected) (unsafe (null-ptr SqlProjected))])
+                  (var [pn : u64 0])
+                  (var [dp : (Ptr i32) (unsafe (null-ptr i32))])
+                  (var [dn : u64 0])
+                  (bridge-vc-proj-view projs ptok pp pn dp dn)
+                  (if (or (unsafe (ptr-null? tp)) (= pn 0) (unsafe (ptr-null? pp)) (= on 0) (> on 16))
+                      0
+                      (begin
+                        (var [keys : SqlScanOrder (SqlScanOrder (array-repeat 0 16) (array-repeat #f 16) (array-repeat (trunc u8 0) 16) 0 #f)])
+                        (let ([bok (let-view ([(prs m-pr) (raw-or-empty-slice #:types (SqlProjected) pp pn emp-pr)])
+                                     (unsafe
+                                       (let ([ts2 (slice-from-raw-parts tp 1)])
+                                         (let-view ([tm (slice-at ts2 0)])
+                                           (let ([lbl (bridge-vc-tbl-label tm fi)])
+                                             (handle (sql-scan-order! tm lbl colls prs m-pr ord on #f -1 keys)
+                                               [(ScanShadow _s _e) #f]))))))])
+                          (if (not bok)
+                              0
+                              (let-view ([(tvs tvn) (vec-slice terms)])
+                                (mvcc_vp_cb_open_ordered env p2 tok fi
+                                  (if (> tvn 0) (unsafe (ptr-cast (OptionalBox SqlExpr) (slice-as-ptr tvs)))
+                                                (unsafe (null-ptr (OptionalBox SqlExpr))))
+                                  (trunc i32 tvn) keys cmask hlim off askip ousk odecl)))))))]
+               [(VcOpenBaseScan p2 tok fi nt bmask toff ousk odecl orng)
+                (let-view ([(tvs tvn) (vec-slice terms)])
+                  (let ([take (min nt tvn)])
+                    (mvcc_vp_cb_open_base env p2 tok fi
+                      (if (> take 0) (unsafe (ptr-cast (OptionalBox SqlExpr) (slice-as-ptr tvs)))
+                                     (unsafe (null-ptr (OptionalBox SqlExpr))))
+                      (trunc i32 take) bmask toff ousk odecl orng)))]
+               [(VcExecSubq subq hal al oc orw)
+                (mvcc_vp_cb_exec_subq env (unsafe (ref-as-ptr subq)) (unsafe (null-ptr SqlCore))
+                  (if hal (bridge-cstr-ptr al) nil-u8) oc orw)]
+               [(VcMaterializeCore p2 core)
+                (var [mc : SqlResultColumns (bridge-empty-cols)])
+                (var [mr : SqlResultRows (bridge-empty-rows)])
+                (let ([erc (mvcc_vp_cb_exec_subq env (unsafe (null-ptr SqlSelect)) (unsafe (ref-as-ptr core)) nil-u8 mc mr)])
+                  (if (!= erc 0)
+                      -1
+                      (let ([ok (with-view ([cv mc -> values])
+                                  (let-view ([(cds cdn) (boxed-slice-view cv)])
+                                    (sql-plan-values-rows! p2 mr cds cdn #f)))])
+                        (if ok 1 0))))]
+               [(VcJoinReset nf)
+                (vec-clear! j-subq-cols)
+                (vec-clear! j-subq-rows)
+                (for-index ([i (min nf 64)])
+                  (array-set! j-tmtoks i 0)
+                  (array-set! j-tbls i (unsafe (null-ptr SqlTable)))
+                  (array-set! j-tids i 0)
+                  (array-set! j-masks i 0)
+                  (array-set! j-sources i (RawPlanSource (unsafe (null-ptr SqlResultColumn)) 0 (unsafe (null-ptr SqlTable)) nil-u8))
+                  (vec-push! j-subq-cols (bridge-empty-cols))
+                  (vec-push! j-subq-rows (bridge-empty-rows)))]
+               [(VcJoinSetBase i tok tid fi)
+                (when (< i 64)
+                  (let ([tp (bridge-vc-lookup-tbl tbl-toks tbl-ptrs tok)])
+                    (array-set! j-tmtoks i tok)
+                    (array-set! j-tbls i tp)
+                    (array-set! j-tids i tid)
+                    (let ([al-p (with-view ([al fi -> alias])
+                                  (if (not (cstring-null? al))
+                                      (bridge-cstr-ptr al)
+                                      (if (unsafe (ptr-null? tp)) nil-u8
+                                          (unsafe (let ([ts2 (slice-from-raw-parts tp 1)])
+                                                    (let-view ([tm (slice-at ts2 0)])
+                                                      (with-view ([nm tm -> name])
+                                                        (let-view ([(bs bn) (bytes-slice nm)])
+                                                          (if (> bn 0) (slice-as-ptr bs) (null-ptr u8))))))))))])
+                      (array-set! j-sources i (RawPlanSource (unsafe (null-ptr SqlResultColumn)) 0 tp al-p)))))]
+               [(VcJoinSetSubq i fi sc sr)
+                (when (< i 64)
+                  (let-view #:mut ([(cs cn) (vec-mut-slice j-subq-cols)] [(rs rn) (vec-mut-slice j-subq-rows)])
+                    (when (and (< i cn) (< i rn))
+                      (let ([sc-moved (replace-field! sc values (vec-into-boxed-slice (vec-new #:types (SqlResultColumn))))]
+                            [sr-moved (replace-field! sr rows (vec-new #:types (SqlResultRow)))])
+                        (slice-set! cs i (SqlResultColumns sc-moved))
+                        (slice-set! rs i (SqlResultRows sr-moved)))))
+                  (let-view ([(cs cn) (vec-slice j-subq-cols)])
+                    (when (< i cn)
+                      (let-view ([sc2 (slice-at cs i)])
+                        (with-view ([cv sc2 -> values] [al fi -> alias])
+                          (let-view ([(cds cdn) (boxed-slice-view cv)])
+                            (array-set! j-sources i
+                              (RawPlanSource (if (> cdn 0) (unsafe (slice-as-ptr cds)) (unsafe (null-ptr SqlResultColumn)))
+                                             cdn (unsafe (null-ptr SqlTable)) (bridge-cstr-ptr al)))))))))]
+               [(VcJoinBuildCols c nf merged oc onc)
+                (let ([nf2 (min nf 64)])
+                  (let-view ([js (array-slice j-sources)])
+                    (unsafe
+                      (let ([srcs (slice-from-raw-parts (ptr-cast SqlPlanSource (slice-as-ptr js)) nf2)])
+                        (sql-volcano-build-canonical-join-cols! c srcs nf2 merged colls oc onc)))))]
+               [(VcJoinMasks c ord on nf merged)
+                (let ([nf2 (min nf 64)])
+                  (for-index ([i nf2]) (array-set! j-masks i 0))
+                  (var [all : bool merged])
+                  (let-view ([js (array-slice j-sources)])
+                    (let-view #:mut ([ms-all (array-slice j-masks)])
+                      (let-view #:mut ([ms (sub-slice ms-all 0 nf2)])
+                        (unsafe
+                          (let ([srcs (slice-from-raw-parts (ptr-cast SqlPlanSource (slice-as-ptr js)) nf2)])
+                            (with-view ([its c -> items])
+                              (let-view ([(ixs ni) (boxed-slice-view its)])
+                                (for-index ([i ni])
+                                  (when (not all)
+                                    (let-view ([it (slice-at ixs i)])
+                                      (if (field it is-star)
+                                          (set! all #t)
+                                          (with-view ([ex it -> expr])
+                                            (let-view ([(es en) (optional-box-view ex)])
+                                              (when (> en 0)
+                                                (let-view ([e0 (slice-at es 0)])
+                                                  (unless (handle (sql-source-mask! srcs nf2 e0 ms)
+                                                            [(PlanHoisted ch) (mvcc_plan_hoisted env ch)])
+                                                    (set! all #t))))))))))))
+                            (when (not all)
+                              (with-view ([we c -> where-expr])
+                                (let-view ([(es en) (optional-box-view we)])
+                                  (when (> en 0)
+                                    (let-view ([e0 (slice-at es 0)])
+                                      (unless (handle (sql-source-mask! srcs nf2 e0 ms)
+                                                [(PlanHoisted ch) (mvcc_plan_hoisted env ch)])
+                                        (set! all #t)))))))
+                            (with-view ([fr c -> from])
+                              (let-view ([(fs fn) (boxed-slice-view fr)])
+                                (for-index ([i fn])
+                                  (when (and (> i 0) (not all))
+                                    (let-view ([fi (slice-at fs i)])
+                                      (with-view ([oe fi -> on-expr])
+                                        (let-view ([(es en) (optional-box-view oe)])
+                                          (when (> en 0)
+                                            (let-view ([e0 (slice-at es 0)])
+                                              (unless (handle (sql-source-mask! srcs nf2 e0 ms)
+                                                        [(PlanHoisted ch) (mvcc_plan_hoisted env ch)])
+                                                (set! all #t)))))))))))
+                            (for-index ([i on])
+                              (when (not all)
+                                (let-view ([oi (slice-at ord i)])
+                                  (with-view ([ex oi -> expr])
+                                    (let-view ([(es en) (optional-box-view ex)])
+                                      (when (> en 0)
+                                        (let-view ([e0 (slice-at es 0)])
+                                          (unless (handle (sql-source-mask! srcs nf2 e0 ms)
+                                                    [(PlanHoisted ch) (mvcc_plan_hoisted env ch)])
+                                            (set! all #t))))))))))))))
+                  (when all (for-index ([i nf2]) (array-set! j-masks i #xffffffffffffffff))))]
+               [(VcJoinRunStream p2 c shape inputs nf np tn ord on lims odecl orng)
+                (let ([nf2 (min nf 64)])
+                  (let-view ([tma (array-slice j-tmtoks)] [tba (array-slice j-tbls)]
+                             [tia (array-slice j-tids)] [mka (array-slice j-masks)])
+                    (let-view ([tms (sub-slice tma 0 nf2)] [tbs (sub-slice tba 0 nf2)]
+                               [tis (sub-slice tia 0 nf2)] [mks (sub-slice mka 0 nf2)]
+                               [ins (sub-slice inputs 0 nf2)])
+                      (let-view #:mut ([jsa (array-slice j-sources)])
+                        (let-view #:mut ([jss (sub-slice jsa 0 nf2)])
+                          (bridge-vc-join-run-stream! env p2 bind_env indexes c shape ins nf2 np tn ord on lims
+                            terms tms tbs tis mks jss j-subq-cols j-subq-rows odecl orng))))))]
+               [(VcJoinEmpty p2 c nf oc onc)
+                (let ([nf2 (min nf 64)])
+                  (let-view ([js (array-slice j-sources)])
+                    (unsafe
+                      (let ([srcs (slice-from-raw-parts (ptr-cast SqlPlanSource (slice-as-ptr js)) nf2)])
+                        (sql-volcano-empty-join! p2 c srcs nf2 colls oc onc)))))]
+               [(VcProjectJoin p2 c ord on lim off)
+                (var [bp : (OptionalBox SqlBoundProj) (box-empty #:types (SqlBoundProj))])
+                (var [pp : (Ptr SqlProjected) (unsafe (null-ptr SqlProjected))])
+                (var [pn : i32 0])
+                (var [dp : (Ptr i32) (unsafe (null-ptr i32))])
+                (let ([brc (let-view ([(cds cdn) (sql-plan-node-cols p2 0)])
+                             (with-view ([its c -> items])
+                               (let-view ([(is in) (boxed-slice-view its)])
+                                 (bridge-bind-projection! env nil-u8
+                                   (if (> cdn 0) (unsafe (slice-as-ptr cds)) (unsafe (null-ptr SqlResultColumn))) cdn #f
+                                   (if (> in 0) (unsafe (slice-as-ptr is)) (unsafe (null-ptr SqlItem))) in
+                                   #t #t #t pp pn dp bp))))])
+                  (cond
+                    [(<= brc 0) brc]
+                    [(<= pn 0) 0]
+                    [else
+                     (let ([nu (zext u64 pn)])
+                       (let-view ([(prs m-pr) (raw-or-empty-slice #:types (SqlProjected) pp nu emp-pr)]
+                                  [(drs m-dr) (raw-or-empty-slice #:types (i32) dp nu emp-i)])
+                         (let ([ok (handle
+                                     (sql-plan-bind-output! p2 prs m-pr drs m-dr (field c distinct) ord on lim off pars m-par colls enums has-enums)
+                                     [(PlanHasUdf name n argc) (bind-env-has-udf udf-p name n argc)])])
+                           (if ok 1 0))))]))]
+               [(VcJoinCleanup)
+                (vec-clear! j-subq-cols)
+                (vec-clear! j-subq-rows)]
+               [(VcGroupLoose c ord on)
+                (var [tp : (Ptr SqlTable) (unsafe (null-ptr SqlTable))])
+                (var [tid : i32 0]) (var [rich : bool #f])
+                (var [imp : (Ptr SqlIndex) (unsafe (null-ptr SqlIndex))]) (var [ci : i32 0])
+                (let ([unlim (SqlPlanLimits #xffffffffffffffff 0 #f #f)])
+                  (!= (mvcc_vp_cb_try_loose_skip env c
+                        (if (> on 0) (unsafe (slice-as-ptr ord)) (unsafe (null-ptr SqlTerm)))
+                        (trunc i32 on) unlim #t tp tid rich imp ci)
+                      0))]
+               [(VcGroupFinish p2 c ord on lims ptok pos ng)
+                (var [pp : (Ptr SqlProjected) (unsafe (null-ptr SqlProjected))])
+                (var [pn : u64 0])
+                (var [dp : (Ptr i32) (unsafe (null-ptr i32))])
+                (var [dn : u64 0])
+                (bridge-vc-proj-view projs ptok pp pn dp dn)
+                (if (or (= pn 0) (unsafe (ptr-null? pp)))
+                    0
+                    (let-view ([(prs m-pr) (raw-or-empty-slice #:types (SqlProjected) pp pn emp-pr)])
+                      (bridge-vc-group-finish! p2 udfs bind_env c ord on lims prs m-pr pos ng)))])])
+        (when (<= rc 0) (return rc))
+        (let ([width (sql-plan-node-width plan 0)])
+          (var [cols : SqlResultColumns (bridge-empty-cols)])
+          (when (or (< width 0) (not (sql-plan-take-top-schema! plan cols)))
+            (return 0))
+          (var [ok : bool #f])
+          (var [st : (SqlStream Val) (sql-stream-new #:types (Val) (sql-plan-finish! plan width ok))])
+          (unless ok (return 0))
+          (when (and can_note (!= range-tok 0) (not (unsafe (ptr-null? tx_p))))
+            (unsafe
+              (let ([txs (slice-from-raw-parts tx_p 1)]
+                    [res (slice-from-raw-parts (int-to-ptr SqlExpr range-tok) 1)])
+                (let-view ([tx (slice-at txs 0)] [re (slice-at res 0)])
+                  (when (sql-volcano-note-range! st tx s re n_params out_lo out_hi)
+                    (mut-set! out_noted #t))))))
+          (mut-set! out_cols cols)
+          (mut-set! out_stream (box-present st))
+          1)))))
 
 (export-c (mvcc_stream_error [step : i32] [page : i32]) -> i32
   (sql-stream-error step page))
@@ -6908,6 +8121,263 @@
 (export-c (mvcc_plan_finish [input : (Box SqlPlan)] [width : i32] [ok : (Mut bool)]) -> (Box (SqlStream Val))
   (let-view #:mut ([p (box-deref input)])
     (box-new (sql-stream-new #:types (Val) (sql-plan-finish! p width ok)))))
+
+;; ============================================================================
+;; Direct Streaming Plan Schema & Expression Binders (`sql-plan-bind.rkt`)
+;; ============================================================================
+
+(define-struct SqlBindEnv #:layout c
+  [udfs : (Ptr (SqlFunctions NativeDefinition))]
+  [colls : (Ptr SqlCollations)]
+  [enums : (Ptr SqlEnums)]
+  [params : (Ptr SqlResultCell)]
+  [nparams : u64])
+
+(define-view (raw-or-empty-slice #:forall (T) [p : (Ptr T)] [n : u64] [empty : (Ref (Vec T))])
+  -> ([xs : (Ref (Slice T m))] [m : u64])
+  (if (or (= n 0) (unsafe (ptr-null? p)))
+      (let-view ([(es en) (vec-slice empty)])
+        (yield es en))
+      (unsafe
+        (let ([s (slice-from-raw-parts p n)])
+          (yield s n)))))
+
+(define-view (raw-or-default-ref #:forall (T) [p : (Ptr T)] [def : (Ref T)]) -> ([x : (Ref T)])
+  (if (unsafe (ptr-null? p))
+      (yield def)
+      (unsafe
+        (let ([s (slice-from-raw-parts p 1)])
+          (let-view ([v (slice-at s 0)])
+            (yield v))))))
+
+(define-fn (bind-env-has-udf [udfs : (Ptr (SqlFunctions NativeDefinition))]
+                             [name : (Ref (Slice u8 n))] [n : u64] [argc : i32]) -> bool
+  (if (unsafe (ptr-null? udfs))
+      #f
+      (unsafe
+        (let ([s (slice-from-raw-parts udfs 1)])
+          (let-view ([r (slice-at s 0)])
+            (sql-function? r name n argc #f))))))
+
+(export-c (mvcc_plan_checkpoint [p : (Ref SqlPlan)]) -> u64
+  (sql-plan-checkpoint p))
+
+(export-c (mvcc_plan_rollback [p : (Mut SqlPlan)] [cp : u64]) -> Unit
+  (sql-plan-rollback! p cp))
+
+(export-c (mvcc_plan_top_width [p : (Ref SqlPlan)] [back : u64]) -> i32
+  (sql-plan-node-width p back))
+
+(export-c (mvcc_plan_top_cols [p : (Ref SqlPlan)] [back : u64]
+                              [out_ncols : (Mut i32)] [out_has_rowid : (Mut bool)]) -> (Ptr SqlResultColumn)
+  (mut-set! out_has_rowid (sql-plan-node-preserves-rowid? p back))
+  (let-view ([(cs cn) (sql-plan-node-cols p back)])
+    (mut-set! out_ncols (trunc i32 cn))
+    (if (> cn 0) (unsafe (slice-as-ptr cs)) (unsafe (null-ptr SqlResultColumn)))))
+
+(export-c (mvcc_plan_copy_top_cols [p : (Ref SqlPlan)] [back : u64]
+                                   [out : (Mut SqlResultColumns)]
+                                   [out_has_rowid : (Mut bool)]) -> i32
+  (mut-set! out_has_rowid (sql-plan-node-preserves-rowid? p back))
+  (let-view ([(cs cn) (sql-plan-node-cols p back)])
+    (sql-columns-init! out cn)
+    (with-view #:mut ([ov out -> values])
+      (let-view #:mut ([(ds dn) (boxed-slice-mut-view ov)])
+        (ignore (sql-columns-copy! ds dn 0 cs cn 0))))
+    (trunc i32 cn)))
+
+(export-c (mvcc_plan_take_cols [p : (Mut SqlPlan)] [out : (Mut SqlResultColumns)]) -> bool
+  (sql-plan-take-top-schema! p out))
+
+(export-c (mvcc_plan_set_table_cols [p : (Mut SqlPlan)] [tm : (Ref SqlTable)]
+                                    [label : (Ref (Slice u8 len))] [len : u64]
+                                    [r : (Ptr SqlCollations)] [preserves_rowid : bool]) -> bool
+  (let ([def-colls (sql-collations)])
+    (let-view ([colls (raw-or-default-ref #:types (SqlCollations) r def-colls)])
+      (sql-plan-set-top-table-schema! p tm label len colls preserves_rowid))))
+
+(export-c (mvcc_plan_set_single_col [p : (Mut SqlPlan)]
+                                    [name : (Ref (Slice u8 n))] [n : u64]
+                                    [aff : u8] [coll : u8] [preserves_rowid : bool]) -> Unit
+  (sql-plan-set-top-single-col-schema! p name n aff coll preserves_rowid))
+
+(export-c (mvcc_plan_set_cols_copy [p : (Mut SqlPlan)]
+                                   [src : (Ptr SqlResultColumn)] [n : u64]
+                                   [preserves_rowid : bool]) -> Unit
+  (let ([emp (vec-new #:types (SqlResultColumn))])
+    (let-view ([(xs m) (raw-or-empty-slice #:types (SqlResultColumn) src n emp)])
+      (sql-plan-set-top-cols-copy! p xs m preserves_rowid))))
+
+(export-c (mvcc_plan_values_rows [p : (Mut SqlPlan)] [rows : (Ref SqlResultRows)]
+                                 [cols : (Ptr SqlResultColumn)] [nc : u64]
+                                 [preserves_rowid : bool]) -> bool
+  (let ([emp (vec-new #:types (SqlResultColumn))])
+    (let-view ([(xs m) (raw-or-empty-slice #:types (SqlResultColumn) cols nc emp)])
+      (if (!= m nc) #f (sql-plan-values-rows! p rows xs m preserves_rowid)))))
+
+(export-c (mvcc_plan_bind_filter [p : (Mut SqlPlan)] [env : (Ref SqlBindEnv)]
+                                 [all_preds : (Ptr (OptionalBox SqlExpr))] [np : u64]
+                                 [ids : (Ptr i32)] [nid : u64] [use_ids : bool]) -> bool
+  (let ([emp-e (vec-new #:types ((OptionalBox SqlExpr)))]
+        [emp-i (vec-new #:types (i32))]
+        [emp-p (vec-new #:types (SqlResultCell))]
+        [def-c (sql-collations)]
+        [def-e (sql-enums-new)]
+        [udfs (field env udfs)]
+        [has-enums (not (unsafe (ptr-null? (field env enums))))])
+    (let-view ([(ps m-p) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) all_preds np emp-e)]
+               [(is m-i) (raw-or-empty-slice #:types (i32) ids nid emp-i)]
+               [(pars m-par) (raw-or-empty-slice #:types (SqlResultCell) (field env params) (field env nparams) emp-p)]
+               [colls (raw-or-default-ref #:types (SqlCollations) (field env colls) def-c)]
+               [enums (raw-or-default-ref #:types (SqlEnums) (field env enums) def-e)])
+      (if (or (!= m-p np) (and use_ids (!= m-i nid)))
+          #f
+          (handle
+            (sql-plan-bind-filter! p ps m-p is m-i use_ids pars m-par colls enums has-enums)
+            [(PlanHasUdf name n argc) (bind-env-has-udf udfs name n argc)])))))
+
+(export-c (mvcc_plan_bind_output [p : (Mut SqlPlan)] [env : (Ref SqlBindEnv)]
+                                 [projs : (Ptr SqlProjected)] [npr : u64]
+                                 [direct : (Ptr i32)] [ndir : u64]
+                                 [distinct : bool]
+                                 [orders : (Ptr SqlTerm)] [no : u64]
+                                 [limit : u64] [offset : u64]) -> bool
+  (let ([emp-pr (vec-new #:types (SqlProjected))]
+        [emp-i (vec-new #:types (i32))]
+        [emp-o (vec-new #:types (SqlTerm))]
+        [emp-p (vec-new #:types (SqlResultCell))]
+        [def-c (sql-collations)]
+        [def-e (sql-enums-new)]
+        [udfs (field env udfs)]
+        [has-enums (not (unsafe (ptr-null? (field env enums))))])
+    (let-view ([(prs m-pr) (raw-or-empty-slice #:types (SqlProjected) projs npr emp-pr)]
+               [(dirs m-d) (raw-or-empty-slice #:types (i32) direct ndir emp-i)]
+               [(ords m-o) (raw-or-empty-slice #:types (SqlTerm) orders no emp-o)]
+               [(pars m-par) (raw-or-empty-slice #:types (SqlResultCell) (field env params) (field env nparams) emp-p)]
+               [colls (raw-or-default-ref #:types (SqlCollations) (field env colls) def-c)]
+               [enums (raw-or-default-ref #:types (SqlEnums) (field env enums) def-e)])
+      (if (or (!= m-pr npr) (!= m-d ndir) (!= m-o no))
+          #f
+          (handle
+            (sql-plan-bind-output! p prs m-pr dirs m-d distinct ords m-o limit offset pars m-par colls enums has-enums)
+            [(PlanHasUdf name n argc) (bind-env-has-udf udfs name n argc)])))))
+
+(export-c (mvcc_plan_bind_nested [p : (Mut SqlPlan)] [env : (Ref SqlBindEnv)]
+                                 [join_kind : u8]
+                                 [pairs : (Ptr SqlJoinPair)] [npairs : u64]
+                                 [on_expr : (Ref (OptionalBox SqlExpr))]
+                                 [step_res : (Ptr (OptionalBox SqlExpr))] [nr : u64]) -> bool
+  (let ([emp-pa (vec-new #:types (SqlJoinPair))]
+        [emp-e (vec-new #:types ((OptionalBox SqlExpr)))]
+        [emp-p (vec-new #:types (SqlResultCell))]
+        [def-c (sql-collations)]
+        [def-e (sql-enums-new)]
+        [udfs (field env udfs)]
+        [has-enums (not (unsafe (ptr-null? (field env enums))))])
+    (let-view ([(pas m-pa) (raw-or-empty-slice #:types (SqlJoinPair) pairs npairs emp-pa)]
+               [(res m-r) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) step_res nr emp-e)]
+               [(pars m-par) (raw-or-empty-slice #:types (SqlResultCell) (field env params) (field env nparams) emp-p)]
+               [colls (raw-or-default-ref #:types (SqlCollations) (field env colls) def-c)]
+               [enums (raw-or-default-ref #:types (SqlEnums) (field env enums) def-e)])
+      (if (or (!= m-pa npairs) (!= m-r nr))
+          #f
+          (handle
+            (sql-plan-bind-nested! p join_kind pas m-pa on_expr res m-r pars m-par colls enums has-enums)
+            [(PlanHasUdf name n argc) (bind-env-has-udf udfs name n argc)])))))
+
+(export-c (mvcc_plan_bind_lookup [p : (Mut SqlPlan)] [env : (Ref SqlBindEnv)]
+                                 [join_kind : u8] [is_pk : bool]
+                                 [table_id : i32] [tm : (Ref SqlTable)]
+                                 [alias : (Ref (Slice u8 al))] [al : u64]
+                                 [im_ptr : (Ptr SqlIndex)]
+                                 [drv_r_ci : i32] [col_mask : u64]
+                                 [pushed_inner : (Ptr (OptionalBox SqlExpr))] [npi : u64]
+                                 [equi_l : (Ptr (OptionalBox SqlExpr))]
+                                 [equi_r : (Ptr (OptionalBox SqlExpr))]
+                                 [equi_swapped : (Ptr bool)] [ne : u64]
+                                 [drv_ei : i32]
+                                 [step_res : (Ptr (OptionalBox SqlExpr))] [nr : u64]) -> bool
+  (let ([emp-e (vec-new #:types ((OptionalBox SqlExpr)))]
+        [emp-b (vec-new #:types (bool))]
+        [emp-p (vec-new #:types (SqlResultCell))]
+        [def-im (sql-index-empty)]
+        [def-c (sql-collations)]
+        [def-e (sql-enums-new)]
+        [udfs (field env udfs)]
+        [has-im (not (unsafe (ptr-null? im_ptr)))]
+        [has-enums (not (unsafe (ptr-null? (field env enums))))])
+    (let-view ([im (raw-or-default-ref #:types (SqlIndex) im_ptr def-im)]
+               [(pis m-pi) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) pushed_inner npi emp-e)]
+               [(els m-el) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) equi_l ne emp-e)]
+               [(ers m-er) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) equi_r ne emp-e)]
+               [(sws m-sw) (raw-or-empty-slice #:types (bool) equi_swapped ne emp-b)]
+               [(res m-r) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) step_res nr emp-e)]
+               [(pars m-par) (raw-or-empty-slice #:types (SqlResultCell) (field env params) (field env nparams) emp-p)]
+               [colls (raw-or-default-ref #:types (SqlCollations) (field env colls) def-c)]
+               [enums (raw-or-default-ref #:types (SqlEnums) (field env enums) def-e)])
+      (if (or (!= m-pi npi) (!= m-el ne) (!= m-er ne) (!= m-sw ne) (!= m-r nr))
+          #f
+          (handle
+            (sql-plan-bind-lookup! p join_kind is_pk table_id tm -1 alias al im has-im drv_r_ci col_mask
+                                   pis m-pi els ers sws m-el drv_ei res m-r pars m-par colls enums has-enums)
+            [(PlanHasUdf name n argc) (bind-env-has-udf udfs name n argc)])))))
+
+(export-c (mvcc_plan_bind_hash [p : (Mut SqlPlan)] [env : (Ref SqlBindEnv)]
+                               [join_kind : i32] [build_right : bool]
+                               [equi_l : (Ptr (OptionalBox SqlExpr))]
+                               [equi_r : (Ptr (OptionalBox SqlExpr))]
+                               [equi_swapped : (Ptr bool)] [ne : u64]
+                               [step_res : (Ptr (OptionalBox SqlExpr))] [nr : u64]) -> bool
+  (let ([emp-e (vec-new #:types ((OptionalBox SqlExpr)))]
+        [emp-b (vec-new #:types (bool))]
+        [emp-p (vec-new #:types (SqlResultCell))]
+        [def-c (sql-collations)]
+        [def-e (sql-enums-new)]
+        [udfs (field env udfs)]
+        [has-enums (not (unsafe (ptr-null? (field env enums))))])
+    (let-view ([(els m-el) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) equi_l ne emp-e)]
+               [(ers m-er) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) equi_r ne emp-e)]
+               [(sws m-sw) (raw-or-empty-slice #:types (bool) equi_swapped ne emp-b)]
+               [(res m-r) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) step_res nr emp-e)]
+               [(pars m-par) (raw-or-empty-slice #:types (SqlResultCell) (field env params) (field env nparams) emp-p)]
+               [colls (raw-or-default-ref #:types (SqlCollations) (field env colls) def-c)]
+               [enums (raw-or-default-ref #:types (SqlEnums) (field env enums) def-e)])
+      (if (or (!= m-el ne) (!= m-er ne) (!= m-sw ne) (!= m-r nr))
+          #f
+          (handle
+            (sql-plan-bind-hash! p join_kind build_right els ers sws m-el res m-r pars m-par colls enums has-enums)
+            [(PlanHasUdf name n argc) (bind-env-has-udf udfs name n argc)])))))
+
+(export-c (mvcc_plan_bind_agg [p : (Mut SqlPlan)] [env : (Ref SqlBindEnv)]
+                              [grp_exprs : (Ptr (OptionalBox SqlExpr))]
+                              [grp_colls : (Ptr u8)] [ng : u64]
+                              [agg_nodes : (Ptr (OptionalBox SqlExpr))]
+                              [agg_kinds : (Ptr u8)]
+                              [agg_colls : (Ptr u8)] [na : u64]
+                              [having_expr : (Ref (OptionalBox SqlExpr))]
+                              [projs : (Ptr SqlProjected)] [npr : u64]) -> bool
+  (let ([emp-e (vec-new #:types ((OptionalBox SqlExpr)))]
+        [emp-u (vec-new #:types (u8))]
+        [emp-pr (vec-new #:types (SqlProjected))]
+        [emp-p (vec-new #:types (SqlResultCell))]
+        [def-c (sql-collations)]
+        [def-e (sql-enums-new)]
+        [udfs (field env udfs)]
+        [has-enums (not (unsafe (ptr-null? (field env enums))))])
+    (let-view ([(ges m-ge) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) grp_exprs ng emp-e)]
+               [(gcs m-gc) (raw-or-empty-slice #:types (u8) grp_colls ng emp-u)]
+               [(ans m-an) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) agg_nodes na emp-e)]
+               [(aks m-ak) (raw-or-empty-slice #:types (u8) agg_kinds na emp-u)]
+               [(acs m-ac) (raw-or-empty-slice #:types (u8) agg_colls na emp-u)]
+               [(prs m-pr) (raw-or-empty-slice #:types (SqlProjected) projs npr emp-pr)]
+               [(pars m-par) (raw-or-empty-slice #:types (SqlResultCell) (field env params) (field env nparams) emp-p)]
+               [colls (raw-or-default-ref #:types (SqlCollations) (field env colls) def-c)]
+               [enums (raw-or-default-ref #:types (SqlEnums) (field env enums) def-e)])
+      (if (or (!= m-ge ng) (!= m-gc ng) (!= m-an na) (!= m-ak na) (!= m-ac na) (!= m-pr npr))
+          #f
+          (handle
+            (sql-plan-bind-agg! p ges gcs m-ge ans aks acs m-an having_expr prs m-pr pars m-par colls enums has-enums)
+            [(PlanHasUdf name n argc) (bind-env-has-udf udfs name n argc)])))))
 
 (export-c (mvcc_stream_range [s : (Mut (SqlStream Val))] [tx : (Ref TxState)]
                              [lo : i32] [hi : i32] [n : i32]) -> bool
@@ -6942,7 +8412,7 @@
     (let ([err (sql-stream-publish! s
                  (lambda ([c : BvCell] [part : (Ref (Slice u8 k))] [k : u64] [raw : bool])
                    (let ([tag (field c tag)])
-                     (Val tag #t 0 raw (field c ival) (field c fval)
+                     (Val tag #t 0 raw (val-num-of tag (field c ival) (field c fval))
                           (cond [(> k 0) (unsafe (slice-as-ptr part))]
                                 [(or (= tag 3) (= tag 4)) empty]
                                 [else (unsafe (null-ptr u8))])
@@ -8771,3 +10241,7821 @@
           (vec-push! v (slice-ref rids i))
           (recur (+ i 1))))
       (tx-prefetch-rowids! tx table_id v))))
+
+;; ============================================================================
+;; Library Configuration, Metadata, Strings & Formatting (sql-library.rkt)
+;; ============================================================================
+
+(export-c (sqlite3_shutdown) -> i32
+  (sql-lib-shutdown))
+
+(export-c (mvcc_v_sqlite3_config [op : i32] [ap : (Ptr u8)]) -> i32
+  (sql-lib-config op ap))
+
+(export-c (sqlite3_libversion_number) -> i32
+  (sql-lib-version-number))
+
+(export-c (sqlite3_threadsafe) -> i32
+  (sql-lib-threadsafe))
+
+(export-c (sqlite3_sleep [ms : i32]) -> i32
+  (sql-lib-sleep ms))
+
+(export-c (sqlite3_enable_shared_cache [enable : i32]) -> i32
+  (sql-lib-enable-shared-cache enable))
+
+(export-c (mvcc_lib_version) -> (Ptr u8)
+  (sql-lib-version))
+
+(export-c (mvcc_lib_sourceid) -> (Ptr u8)
+  (sql-lib-sourceid))
+
+(export-c (mvcc_lib_compileoption_get [n : i32]) -> (Ptr u8)
+  (sql-lib-compileoption-get n))
+
+(export-c (mvcc_lib_compileoption_used [zOptName : (Ptr u8)]) -> i32
+  (sql-lib-compileoption-used zOptName))
+
+(export-c (mvcc_lib_stricmp [a : (Ptr u8)] [b : (Ptr u8)]) -> i32
+  (sql-lib-stricmp a b))
+
+(export-c (mvcc_lib_strnicmp [a : (Ptr u8)] [b : (Ptr u8)] [n : i32]) -> i32
+  (sql-lib-strnicmp a b n))
+
+(export-c (mvcc_lib_complete [sql : (Ptr u8)]) -> i32
+  (sql-lib-complete sql))
+
+(export-c (mvcc_v_sqlite3_vmprintf [zFmt : (Ptr u8)] [ap : (Ptr u8)]) -> (Ptr u8)
+  (sql-lib-vmprintf zFmt ap))
+
+(export-c (mvcc_v_sqlite3_vsnprintf [n : i32] [zBuf : (Ptr u8)] [zFmt : (Ptr u8)]
+                                    [ap : (Ptr u8)] [backup : (Ptr u8)]) -> (Ptr u8)
+  (sql-lib-vsnprintf n zBuf zFmt ap backup))
+
+(export-c (mvcc_lib_uri_enabled) -> i32
+  (sql-lib-uri-enabled))
+
+(export-c (mvcc_lib_shared_cache_enabled) -> i32
+  (sql-lib-shared-cache-enabled))
+
+;; ============================================================================
+;; First-Class Rich Types: BOOLEAN, UUID, JSON/JSONB, ARRAY (sql-rich-types.rkt)
+;; ============================================================================
+
+(export-c (mvcc_rich_uuid_parse [s : (Ref (Slice u8 len))] [len : u64]
+                                [out16 : (Mut (Slice u8 cap))] [cap : u64]) -> i32
+  (if (or (= len 0) (< cap 16)
+          (unsafe (ptr-null? (slice-as-ptr s)))
+          (unsafe (ptr-null? (slice-as-ptr out16))))
+      0
+      (if (rich-uuid-parse! s len out16 cap) 1 0)))
+
+(export-c (mvcc_rich_uuid_format [raw16 : (Ref (Slice u8 rlen))] [rlen : u64]
+                                 [out37 : (Mut (Slice u8 cap))] [cap : u64]) -> Unit
+  (when (and (>= rlen 16) (>= cap 36)
+             (not (unsafe (ptr-null? (slice-as-ptr raw16))))
+             (not (unsafe (ptr-null? (slice-as-ptr out37)))))
+    (rich-uuid-format! raw16 rlen out37 cap)))
+
+(export-c (mvcc_rich_uuid_v4 [out16 : (Mut (Slice u8 cap))] [cap : u64]) -> Unit
+  (when (and (>= cap 16) (not (unsafe (ptr-null? (slice-as-ptr out16)))))
+    (rich-uuid-v4! out16 cap)))
+
+(export-c (mvcc_rich_uuid_v7 [out16 : (Mut (Slice u8 cap))] [cap : u64]) -> Unit
+  (when (and (>= cap 16) (not (unsafe (ptr-null? (slice-as-ptr out16)))))
+    (rich-uuid-v7! out16 cap)))
+
+(export-c (mvcc_rich_val_extract_uuid [v : (Ref SqlResultCell)]
+                                      [out16 : (Mut (Slice u8 cap))] [cap : u64]) -> i32
+  (if (or (< cap 16) (unsafe (ptr-null? (slice-as-ptr out16))))
+      0
+      (if (rich-val-extract-uuid! v out16 cap) 1 0)))
+
+(export-c (mvcc_rich_parse_bool [s : (Ref (Slice u8 len))] [len : u64]
+                                [out : (Mut bool)]) -> i32
+  (if (or (= len 0) (unsafe (ptr-null? (slice-as-ptr s))))
+      0
+      (if (rich-parse-bool! s len out) 1 0)))
+
+(export-c (mvcc_rich_type_name_is_rich [s : (Ref (Slice u8 n))] [n : u64]) -> i32
+  (if (or (= n 0) (unsafe (ptr-null? (slice-as-ptr s))))
+      0
+      (if (rich-type-name-is-rich? s n) 1 0)))
+
+(export-c (mvcc_rich_val_is_array [v : (Ref SqlResultCell)]) -> i32
+  (if (rich-val-is-array? v) 1 0))
+
+(export-c (mvcc_rich_array_read_count [v : (Ref SqlResultCell)]) -> i64
+  (rich-array-read-count v))
+
+(export-c (mvcc_rich_array_pack [elem_kind : u8]
+                                [vals : (Ref (Slice SqlResultCell n))] [n : u64]
+                                [out : (Mut SqlResultCell)]) -> Unit
+  (if (or (= n 0) (unsafe (ptr-null? (slice-as-ptr vals))))
+      (let ([nil : (Array SqlResultCell 1) (array-make (sql-null-cell))])
+        (let-view ([all (array-slice nil)] [empty (sub-slice all 0 0)])
+          (rich-array-pack! elem_kind empty 0 out)))
+      (rich-array-pack! elem_kind vals n out)))
+
+(export-c (mvcc_rich_array_decode_one [buf : (Ref (Slice u8 blen))] [blen : u64]
+                                      [pos_io : (Mut u64)] [out : (Mut SqlResultCell)]) -> i32
+  (if (or (= blen 0) (unsafe (ptr-null? (slice-as-ptr buf))))
+      0
+      (if (rich-array-decode-one! buf blen pos_io out) 1 0)))
+
+(export-c (mvcc_rich_array_get_1based [v : (Ref SqlResultCell)] [idx1 : i64]
+                                      [out : (Mut SqlResultCell)]) -> i32
+  (if (rich-array-get-1based! v idx1 out) 1 0))
+
+(export-c (mvcc_rich_array_compare [a : (Ref SqlResultCell)] [b : (Ref SqlResultCell)]
+                                   [coll : u8]) -> i32
+  (handle
+    (rich-array-compare a b coll)
+    [(SqlCollateSlices xa na xb nb cl) (mvcc_custom_collate xa na xb nb cl)]))
+
+(export-c (mvcc_rich_val_cmp_fast [a : (Ref SqlResultCell)] [b : (Ref SqlResultCell)]
+                                  [coll : u8]) -> i32
+  (handle
+    (rich-val-cmp-fast a b coll)
+    [(SqlCollateSlices xa na xb nb cl) (mvcc_custom_collate xa na xb nb cl)]))
+
+(export-c (mvcc_rich_array_hash_canonical [v : (Ref SqlResultCell)] [coll : u8]) -> u64
+  (rich-array-hash-canonical v coll))
+
+(export-c (mvcc_rich_val_format_text [v : (Ref SqlResultCell)]
+                                     [out : (Mut SqlResultCell)]) -> i32
+  (if (rich-val-format-text! v out) 1 0))
+
+(export-c (mvcc_rich_json_parse_array_raw [s : (Ref (Slice u8 len))] [len : u64]
+                                          [out : (Mut SqlResultCell)]
+                                          [err : (Mut (Slice u8 ecap))] [ecap : u64]) -> i32
+  (let ([dummy-s : (Array u8 1) (array-make 0)]
+        [dummy-e : (Array u8 1) (array-make 0)]
+        [seff (if (unsafe (ptr-null? (slice-as-ptr s))) 0 len)]
+        [eeff (if (unsafe (ptr-null? (slice-as-ptr err))) 0 ecap)])
+    (if (= seff 0)
+        (let-view ([ds (array-slice dummy-s)] [es (sub-slice ds 0 0)])
+          (if (= eeff 0)
+              (let-view #:mut ([de (array-slice dummy-e)] [ee (sub-slice de 0 0)])
+                (rich-json-parse-array-raw! es 0 out ee 0))
+              (rich-json-parse-array-raw! es 0 out err eeff)))
+        (if (= eeff 0)
+            (let-view #:mut ([de (array-slice dummy-e)] [ee (sub-slice de 0 0)])
+              (rich-json-parse-array-raw! s seff out ee 0))
+            (rich-json-parse-array-raw! s seff out err eeff)))))
+
+(export-c (mvcc_rich_array_concat [a : (Ref SqlResultCell)] [b : (Ref SqlResultCell)]
+                                  [out : (Mut SqlResultCell)]
+                                  [err : (Mut (Slice u8 ecap))] [ecap : u64]) -> i32
+  (if (or (= ecap 0) (unsafe (ptr-null? (slice-as-ptr err))))
+      (let ([de : (Array u8 1) (array-make 0)])
+        (let-view #:mut ([da (array-slice de)] [ee (sub-slice da 0 0)])
+          (rich-array-concat! a b out ee 0)))
+      (rich-array-concat! a b out err ecap)))
+
+(export-c (mvcc_rich_array_contains [enums : (Ref SqlEnums)]
+                                    [a : (Ref SqlResultCell)] [b : (Ref SqlResultCell)]
+                                    [out : (Mut SqlResultCell)]
+                                    [err : (Mut (Slice u8 ecap))] [ecap : u64]) -> i32
+  (handle
+    (if (or (= ecap 0) (unsafe (ptr-null? (slice-as-ptr err))))
+        (let ([de : (Array u8 1) (array-make 0)])
+          (let-view #:mut ([da (array-slice de)] [ee (sub-slice da 0 0)])
+            (rich-array-contains! a b out ee 0)))
+        (rich-array-contains! a b out err ecap))
+    [(SqlCollateSlices xa na xb nb cl) (mvcc_custom_collate xa na xb nb cl)]
+    [(RichEnumLookup tid lbl ln) (sql-enums-rich-lookup enums tid lbl ln)]))
+
+(export-c (mvcc_rich_array_overlap [enums : (Ref SqlEnums)]
+                                   [a : (Ref SqlResultCell)] [b : (Ref SqlResultCell)]
+                                   [out : (Mut SqlResultCell)]
+                                   [err : (Mut (Slice u8 ecap))] [ecap : u64]) -> i32
+  (handle
+    (if (or (= ecap 0) (unsafe (ptr-null? (slice-as-ptr err))))
+        (let ([de : (Array u8 1) (array-make 0)])
+          (let-view #:mut ([da (array-slice de)] [ee (sub-slice da 0 0)])
+            (rich-array-overlap! a b out ee 0)))
+        (rich-array-overlap! a b out err ecap))
+    [(SqlCollateSlices xa na xb nb cl) (mvcc_custom_collate xa na xb nb cl)]
+    [(RichEnumLookup tid lbl ln) (sql-enums-rich-lookup enums tid lbl ln)]))
+
+(export-c (mvcc_rich_cast_pure [tname : (Ref (Slice u8 tlen))] [tlen : u64]
+                               [a : (Ref SqlResultCell)] [out : (Mut SqlResultCell)]
+                               [err : (Mut (Slice u8 ecap))] [ecap : u64]) -> i32
+  (if (or (= tlen 0) (unsafe (ptr-null? (slice-as-ptr tname))))
+      0
+      (if (or (= ecap 0) (unsafe (ptr-null? (slice-as-ptr err))))
+          (let ([de : (Array u8 1) (array-make 0)])
+            (let-view #:mut ([da (array-slice de)] [ee (sub-slice da 0 0)])
+              (rich-cast-pure! tname tlen a out ee 0)))
+          (rich-cast-pure! tname tlen a out err ecap))))
+
+(export-c (mvcc_rich_eval_builtin [enums : (Ref SqlEnums)]
+                                  [fn_name : (Ref (Slice u8 fn_len))] [fn_len : u64]
+                                  [args : (Ref (Slice SqlResultCell argc))] [argc : u64]
+                                  [out : (Mut SqlResultCell)]
+                                  [err : (Mut (Slice u8 ecap))] [ecap : u64]) -> i32
+  (if (or (= fn_len 0) (unsafe (ptr-null? (slice-as-ptr fn_name))))
+      0
+      (let ([nil-a : (Array SqlResultCell 1) (array-make (sql-null-cell))]
+            [nil-e : (Array u8 1) (array-make 0)]
+            [aeff (if (unsafe (ptr-null? (slice-as-ptr args))) 0 argc)]
+            [eeff (if (unsafe (ptr-null? (slice-as-ptr err))) 0 ecap)])
+        (handle
+          (if (= aeff 0)
+              (let-view ([aa (array-slice nil-a)] [ea (sub-slice aa 0 0)])
+                (if (= eeff 0)
+                    (let-view #:mut ([da (array-slice nil-e)] [ee (sub-slice da 0 0)])
+                      (rich-eval-builtin! fn_name fn_len ea 0 out ee 0))
+                    (rich-eval-builtin! fn_name fn_len ea 0 out err eeff)))
+              (if (= eeff 0)
+                  (let-view #:mut ([da (array-slice nil-e)] [ee (sub-slice da 0 0)])
+                    (rich-eval-builtin! fn_name fn_len args aeff out ee 0))
+                  (rich-eval-builtin! fn_name fn_len args aeff out err eeff)))
+          [(SqlCollateSlices xa na xb nb cl) (mvcc_custom_collate xa na xb nb cl)]
+          [(RichEnumLookup tid lbl ln) (sql-enums-rich-lookup enums tid lbl ln)]
+          [(RichEnumFindByName nm nl) (sql-enums-rich-find-by-name enums nm nl)]
+          [(RichEnumGetInfo tid idx ob) (sql-enums-rich-get-info enums tid idx ob)]))))
+
+(export-c (mvcc_rich_array_parse_json_text [enums : (Ref SqlEnums)] [elem_kind : u8] [enum_tid : u32]
+                                           [s : (Ref (Slice u8 slen))] [slen : u64]
+                                           [out : (Mut SqlResultCell)]
+                                           [err : (Mut (Slice u8 ecap))] [ecap : u64]) -> i32
+  (let ([dummy-s : (Array u8 1) (array-make 0)]
+        [dummy-e : (Array u8 1) (array-make 0)]
+        [seff (if (unsafe (ptr-null? (slice-as-ptr s))) 0 slen)]
+        [eeff (if (unsafe (ptr-null? (slice-as-ptr err))) 0 ecap)])
+    (handle
+      (if (= seff 0)
+          (let-view ([ds (array-slice dummy-s)] [es (sub-slice ds 0 0)])
+            (if (= eeff 0)
+                (let-view #:mut ([de (array-slice dummy-e)] [ee (sub-slice de 0 0)])
+                  (rich-array-parse-json-text! elem_kind enum_tid es 0 out ee 0))
+                (rich-array-parse-json-text! elem_kind enum_tid es 0 out err eeff)))
+          (if (= eeff 0)
+              (let-view #:mut ([de (array-slice dummy-e)] [ee (sub-slice de 0 0)])
+                (rich-array-parse-json-text! elem_kind enum_tid s seff out ee 0))
+              (rich-array-parse-json-text! elem_kind enum_tid s seff out err eeff)))
+      [(RichEnumLookup tid lbl ln) (sql-enums-rich-lookup enums tid lbl ln)]
+      [(RichEnumFindByName nm nl) (sql-enums-rich-find-by-name enums nm nl)]
+      [(RichEnumGetInfo tid idx ob) (sql-enums-rich-get-info enums tid idx ob)])))
+
+(export-c (mvcc_rich_coerce_col_val [enums : (Ref SqlEnums)] [rt : u8] [elem_rt : u8] [enum_tid : u32]
+                                    [cname : (Ref (Slice u8 clen))] [clen : u64]
+                                    [ename : (Ref (Slice u8 elen))] [elen : u64]
+                                    [v : (Ref SqlResultCell)] [out : (Mut SqlResultCell)]
+                                    [err : (Mut (Slice u8 ecap))] [ecap : u64]) -> i32
+  (let ([dummy-e : (Array u8 1) (array-make 0)]
+        [eeff (if (unsafe (ptr-null? (slice-as-ptr err))) 0 ecap)])
+    (handle
+      (if (= eeff 0)
+          (let-view #:mut ([de (array-slice dummy-e)] [ee (sub-slice de 0 0)])
+            (rich-coerce-col-val! rt elem_rt enum_tid cname clen ename elen v out ee 0))
+          (rich-coerce-col-val! rt elem_rt enum_tid cname clen ename elen v out err eeff))
+      [(RichEnumLookup tid lbl ln) (sql-enums-rich-lookup enums tid lbl ln)]
+      [(RichEnumFindByName nm nl) (sql-enums-rich-find-by-name enums nm nl)]
+      [(RichEnumGetInfo tid idx ob) (sql-enums-rich-get-info enums tid idx ob)])))
+
+(export-c (mvcc_rich_cast [enums : (Ref SqlEnums)]
+                          [tname : (Ref (Slice u8 tlen))] [tlen : u64]
+                          [a : (Ref SqlResultCell)] [out : (Mut SqlResultCell)]
+                          [err : (Mut (Slice u8 ecap))] [ecap : u64]) -> i32
+  (if (or (= tlen 0) (unsafe (ptr-null? (slice-as-ptr tname))))
+      0
+      (let ([dummy-e : (Array u8 1) (array-make 0)]
+            [eeff (if (unsafe (ptr-null? (slice-as-ptr err))) 0 ecap)])
+        (handle
+          (if (= eeff 0)
+              (let-view #:mut ([de (array-slice dummy-e)] [ee (sub-slice de 0 0)])
+                (rich-cast! tname tlen a out ee 0))
+              (rich-cast! tname tlen a out err eeff))
+          [(RichEnumLookup tid lbl ln) (sql-enums-rich-lookup enums tid lbl ln)]
+          [(RichEnumFindByName nm nl) (sql-enums-rich-find-by-name enums nm nl)]
+          [(RichEnumGetInfo tid idx ob) (sql-enums-rich-get-info enums tid idx ob)]))))
+
+;; ============================================================================
+;; Pure Vector Scalar Functions & Cache-Hit Sort/Lookup (sql-vec-funcs.rkt)
+;; ============================================================================
+
+(export-c (mvcc_vec_hits_sort_by_rowid [arr : (Mut (Slice VecCacheHit n))] [n : u64]) -> Unit
+  (when (and (> n 1) (not (unsafe (ptr-null? (slice-as-ptr arr)))))
+    (vec-hits-sort-by-rowid! arr n)))
+
+(export-c (mvcc_vec_hits_sort_by_dist [arr : (Mut (Slice VecCacheHit n))] [n : u64]) -> Unit
+  (when (and (> n 1) (not (unsafe (ptr-null? (slice-as-ptr arr)))))
+    (vec-hits-sort-by-dist! arr n)))
+
+(export-c (mvcc_vec_hits_lookup_rowid [arr : (Ref (Slice VecCacheHit n))] [n : u64]
+                                      [rowid : i64]) -> i64
+  (if (or (= n 0) (unsafe (ptr-null? (slice-as-ptr arr))))
+      -1
+      (vec-hits-lookup-rowid arr n rowid)))
+
+(export-c (mvcc_vec_eval_pure_func [fn_name : (Ref (Slice u8 fn_len))] [fn_len : u64]
+                                   [args : (Ref (Slice SqlResultCell argc))] [argc : u64]
+                                   [out : (Mut SqlResultCell)]
+                                   [err : (Mut (Slice u8 ecap))] [ecap : u64]) -> i32
+  (if (or (= fn_len 0) (unsafe (ptr-null? (slice-as-ptr fn_name))))
+      0
+      (let ([nil-a : (Array SqlResultCell 1) (array-make (sql-null-cell))]
+            [nil-e : (Array u8 1) (array-make 0)]
+            [aeff (if (unsafe (ptr-null? (slice-as-ptr args))) 0 argc)]
+            [eeff (if (unsafe (ptr-null? (slice-as-ptr err))) 0 ecap)])
+        (if (= aeff 0)
+            (let-view ([aa (array-slice nil-a)] [ea (sub-slice aa 0 0)])
+              (if (= eeff 0)
+                  (let-view #:mut ([da (array-slice nil-e)] [ee (sub-slice da 0 0)])
+                    (vec-eval-pure-func! fn_name fn_len ea 0 out ee 0))
+                  (vec-eval-pure-func! fn_name fn_len ea 0 out err eeff)))
+            (if (= eeff 0)
+                (let-view #:mut ([da (array-slice nil-e)] [ee (sub-slice da 0 0)])
+                  (vec-eval-pure-func! fn_name fn_len args aeff out ee 0))
+                (vec-eval-pure-func! fn_name fn_len args aeff out err eeff))))))
+
+;; ============================================================================
+;; Pure FTS & Hybrid Scalar Functions (sql-fts-funcs.rkt)
+;; ============================================================================
+
+(export-c (mvcc_fts_eval_pure_func [fn_name : (Ref (Slice u8 fn_len))] [fn_len : u64]
+                                   [args : (Ref (Slice SqlResultCell argc))] [argc : u64]
+                                   [out : (Mut SqlResultCell)]
+                                   [err : (Mut (Slice u8 ecap))] [ecap : u64]) -> i32
+  (if (or (= fn_len 0) (unsafe (ptr-null? (slice-as-ptr fn_name))))
+      0
+      (let ([nil-a : (Array SqlResultCell 1) (array-make (sql-null-cell))]
+            [nil-e : (Array u8 1) (array-make 0)]
+            [aeff (if (unsafe (ptr-null? (slice-as-ptr args))) 0 argc)]
+            [eeff (if (unsafe (ptr-null? (slice-as-ptr err))) 0 ecap)])
+        (if (= aeff 0)
+            (let-view ([aa (array-slice nil-a)] [ea (sub-slice aa 0 0)])
+              (if (= eeff 0)
+                  (let-view #:mut ([da (array-slice nil-e)] [ee (sub-slice da 0 0)])
+                    (fts-eval-pure-func! fn_name fn_len ea 0 out ee 0))
+                  (fts-eval-pure-func! fn_name fn_len ea 0 out err eeff)))
+            (if (= eeff 0)
+                (let-view #:mut ([da (array-slice nil-e)] [ee (sub-slice da 0 0)])
+                  (fts-eval-pure-func! fn_name fn_len args aeff out ee 0))
+                (fts-eval-pure-func! fn_name fn_len args aeff out err eeff))))))
+
+;; ============================================================================
+;; Branch Diff JSON, 3-Way Merge Index & Conflict Classification (sql-branch-helpers.rkt)
+;; ============================================================================
+
+(export-c (mvcc_br_rc_to_code [rc : i32]) -> i32
+  (br-rc-to-code rc))
+
+(export-c (mvcc_br_rc_to_msg [rc : i32]) -> (Ptr u8)
+  (br-rc-to-msg rc))
+
+(export-c (mvcc_br_diff_kind_name [kind : i32]) -> (Ptr u8)
+  (br-diff-kind-name kind))
+
+(export-c (mvcc_br_tvf_estimated_ncols [name : (Ref (Slice u8 n))] [n : u64]) -> i32
+  (if (or (= n 0) (unsafe (ptr-null? (slice-as-ptr name))))
+      0
+      (br-tvf-estimated-ncols name n)))
+
+(export-c (mvcc_br_json_new) -> (Box BrJsonBuf)
+  (box-new (br-json-new)))
+
+(export-c (mvcc_br_json_push_field [jb : (Mut BrJsonBuf)]
+                                   [col_name : (Ref (Slice u8 cn))] [cn : u64]
+                                   [v : (Ref SqlResultCell)] [first_col : i32]) -> Unit
+  (let ([ceff (if (unsafe (ptr-null? (slice-as-ptr col_name))) 0 cn)])
+    (if (= ceff 0)
+        (let ([d : (Array u8 1) (array-make 0)])
+          (let-view ([da (array-slice d)] [es (sub-slice da 0 0)])
+            (br-json-push-field! jb es 0 v (!= first_col 0))))
+        (br-json-push-field! jb col_name ceff v (!= first_col 0)))))
+
+(export-c (mvcc_br_json_finish [jb : (Box BrJsonBuf)] [out : (Mut SqlResultCell)]) -> Unit
+  (let ([unboxed (box-unbox jb)])
+    (br-json-finish! unboxed out)))
+
+(export-c (mvcc_br_ours_new [n_ours : u64]) -> (Box BrOursIndex)
+  (box-new (br-ours-new n_ours)))
+
+(export-c (mvcc_br_ours_add_item [ht : (Mut BrOursIndex)]
+                                 [kind : i32] [rowid : i64]
+                                 [name : (Ref (Slice u8 nlen))] [nlen : u64]
+                                 [new_buf : (Ref (Slice u8 new_len))] [new_len : u64]
+                                 [ext_idx : u64]) -> Unit
+  (let ([d : (Array u8 1) (array-make 0)]
+        [neff (if (unsafe (ptr-null? (slice-as-ptr name))) 0 nlen)]
+        [veff (if (unsafe (ptr-null? (slice-as-ptr new_buf))) 0 new_len)])
+    (let-view ([da (array-slice d)] [es (sub-slice da 0 0)])
+      (if (= neff 0)
+          (if (= veff 0)
+              (br-ours-add-item! ht kind rowid es 0 es 0 es 0 ext_idx)
+              (br-ours-add-item! ht kind rowid es 0 new_buf veff es 0 ext_idx))
+          (if (= veff 0)
+              (br-ours-add-item! ht kind rowid name neff es 0 es 0 ext_idx)
+              (br-ours-add-item! ht kind rowid name neff new_buf veff es 0 ext_idx))))))
+
+(export-c (mvcc_br_ours_probe [ht : (Ref BrOursIndex)]
+                              [name : (Ref (Slice u8 nlen))] [nlen : u64]
+                              [rowid : i64] [is_ddl : i32]) -> i64
+  (let ([d : (Array u8 1) (array-make 0)])
+    (let-view ([da (array-slice d)] [es (sub-slice da 0 0)])
+      (if (or (= nlen 0) (unsafe (ptr-null? (slice-as-ptr name))))
+          (br-ours-probe ht es 0 rowid es 0 (!= is_ddl 0))
+          (br-ours-probe ht name nlen rowid es 0 (!= is_ddl 0))))))
+
+(export-c (mvcc_br_ours_free [ht : (Box BrOursIndex)]) -> Unit
+  (void))
+
+(export-c (mvcc_br_ours_row_convergent [okind : i32] [obuf : (Ref (Slice u8 olen))] [olen : u64]
+                                       [tkind : i32] [tbuf : (Ref (Slice u8 tlen))] [tlen : u64]) -> i32
+  (let ([d : (Array u8 1) (array-make 0)]
+        [oeff (if (unsafe (ptr-null? (slice-as-ptr obuf))) 0 olen)]
+        [teff (if (unsafe (ptr-null? (slice-as-ptr tbuf))) 0 tlen)])
+    (let ([ok (if (= oeff 0)
+                  (let-view ([da (array-slice d)] [es (sub-slice da 0 0)])
+                    (if (= teff 0)
+                        (br-ours-row-convergent? okind es 0 tkind es 0)
+                        (br-ours-row-convergent? okind es 0 tkind tbuf teff)))
+                  (if (= teff 0)
+                      (let-view ([da (array-slice d)] [es (sub-slice da 0 0)])
+                        (br-ours-row-convergent? okind obuf oeff tkind es 0))
+                      (br-ours-row-convergent? okind obuf oeff tkind tbuf teff)))])
+      (if ok 1 0))))
+
+(export-c (mvcc_br_ours_classify_item [ht : (Ref BrOursIndex)]
+                                      [tkind : i32] [trowid : i64]
+                                      [tname : (Ref (Slice u8 tnlen))] [tnlen : u64]
+                                      [tnew : (Ref (Slice u8 tnew_len))] [tnew_len : u64]
+                                      [policy : i32]
+                                      [src : (Ref (Slice u8 slen))] [slen : u64]
+                                      [tgt : (Ref (Slice u8 dlen))] [dlen : u64]
+                                      [out_action : (Mut i32)] [out_conflict : (Mut bool)]
+                                      [err : (Mut (Slice u8 ecap))] [ecap : u64]) -> i32
+  (let ([nb (if (or (= tnlen 0) (unsafe (ptr-null? (slice-as-ptr tname))))
+                (bytes-empty) (bytes-from-slice tname tnlen))]
+        [vb (if (or (= tnew_len 0) (unsafe (ptr-null? (slice-as-ptr tnew))))
+                (bytes-empty) (bytes-from-slice tnew tnew_len))]
+        [sb (if (or (= slen 0) (unsafe (ptr-null? (slice-as-ptr src))))
+                (bytes-empty) (bytes-from-slice src slen))]
+        [db (if (or (= dlen 0) (unsafe (ptr-null? (slice-as-ptr tgt))))
+                (bytes-empty) (bytes-from-slice tgt dlen))]
+        [nil-e : (Array u8 1) (array-make 0)]
+        [eeff (if (unsafe (ptr-null? (slice-as-ptr err))) 0 ecap)])
+    (let-view ([(ns nn) (bytes-slice nb)]
+               [(vs vn) (bytes-slice vb)]
+               [(ss sn) (bytes-slice sb)]
+               [(ds dn) (bytes-slice db)])
+      (let-view ([epk (sub-slice ns 0 0)])
+        (if (= eeff 0)
+            (let-view #:mut ([de (array-slice nil-e)] [ee (sub-slice de 0 0)])
+              (br-ours-classify-item! ht tkind trowid ns nn vs vn epk 0 policy ss sn ds dn
+                                      out_action out_conflict ee 0))
+            (br-ours-classify-item! ht tkind trowid ns nn vs vn epk 0 policy ss sn ds dn
+                                    out_action out_conflict err eeff))))))
+
+;; ============================================================================
+;; Extended ALTER TABLE SQL Rewriters & Enum Helpers (`sqlite/sql-alter-rewrite.rkt`)
+;; ============================================================================
+
+(export-c (mvcc_alter_rewrite_drop_col [sql : (Ref (Slice u8 slen))] [slen : u64]
+                                       [col : (Ref (Slice u8 clen))] [clen : u64]
+                                       [out : (Mut Bytes)]) -> bool
+  (sql-alter-rewrite-drop-col! sql slen col clen out))
+
+(export-c (mvcc_alter_rewrite_col [sql : (Ref (Slice u8 slen))] [slen : u64]
+                                  [col : (Ref (Slice u8 clen))] [clen : u64]
+                                  [subkind : i32]
+                                  [payload : (Ref (Slice u8 plen))] [plen : u64]
+                                  [has_payload : bool] [wrap_default_parens : bool]
+                                  [out : (Mut Bytes)]) -> bool
+  (sql-alter-rewrite-col! sql slen col clen subkind payload plen has_payload wrap_default_parens out))
+
+(export-c (mvcc_alter_rewrite_add_constraint [sql : (Ref (Slice u8 slen))] [slen : u64]
+                                             [con : (Ref (Slice u8 clen))] [clen : u64]
+                                             [has_con : bool]
+                                             [out : (Mut Bytes)]) -> bool
+  (sql-alter-rewrite-add-constraint! sql slen con clen has_con out))
+
+(export-c (mvcc_alter_rewrite_drop_constraint [sql : (Ref (Slice u8 slen))] [slen : u64]
+                                              [cname : (Ref (Slice u8 clen))] [clen : u64]
+                                              [has_cname : bool] [is_drop_pk : bool]
+                                              [out : (Mut Bytes)]) -> bool
+  (sql-alter-rewrite-drop-constraint! sql slen cname clen has_cname is_drop_pk out))
+
+(export-c (mvcc_alter_rewrite_table_opt [sql : (Ref (Slice u8 slen))] [slen : u64]
+                                        [set_strict : bool] [has_without_rowid : bool]
+                                        [out : (Mut Bytes)]) -> bool
+  (sql-alter-rewrite-table-opt! sql slen set_strict has_without_rowid out))
+
+(export-c (mvcc_sql_contains_ident [sql : (Ref (Slice u8 slen))] [slen : u64]
+                                   [ident : (Ref (Slice u8 ilen))] [ilen : u64]) -> bool
+  (sql-contains-ident? sql slen ident ilen))
+
+(export-c (mvcc_enum_type_id_hash [s : (Ref (Slice u8 n))] [n : u64]) -> u32
+  (sql-enum-type-id-hash s n))
+
+(export-c (mvcc_enum_append_quoted [out : (Mut Bytes)] [s : (Ref (Slice u8 n))] [n : u64]) -> Unit
+  (sql-enum-append-quoted! out s n))
+
+;; ============================================================================
+;; Error Strings, DbConfig Bits & PRAGMA Helpers (`sql-library.rkt`, `sql-pragma.rkt`)
+;; ============================================================================
+
+(export-c (mvcc_lib_errstr [rc : i32]) -> (Ptr u8)
+  (sql-lib-errstr rc))
+
+(export-c (mvcc_lib_open_err_msg [rc : i32]) -> (Ptr u8)
+  (sql-lib-open-err-msg rc))
+
+(export-c (mvcc_lib_dbcfg_bit [op : i32]) -> u32
+  (sql-lib-dbcfg-bit op))
+
+(export-c (mvcc_lib_fk_action_str [a : i32]) -> (Ptr u8)
+  (sql-lib-fk-action-str a))
+
+(export-c (mvcc_lib_exec [db : (Ptr u8)] [sql : (Ptr u8)]
+                         [cb : (CFn ((Ptr u8) i32 (Ptr (Ptr u8)) (Ptr (Ptr u8))) -> i32)]
+                         [arg : (Ptr u8)] [errmsg : (Ptr (Ptr u8))]) -> i32
+  (sql-lib-exec db sql cb arg errmsg))
+
+(export-c (mvcc_stmt_init_fixed_meta [kind : i32]
+                                     [pname : (Ref (Slice u8 pn))] [pn : u64]
+                                     [has_pname : bool] [has_arg : bool]
+                                     [meta : (Mut SqlStmtMeta)]) -> Unit
+  (sql-stmt-init-fixed-meta! kind pname pn has_pname has_arg meta))
+
+(export-c (mvcc_pragma_set_cols [shape : i32] [cols : (Mut SqlResultColumns)]) -> Unit
+  (sql-pragma-set-cols! shape cols))
+
+(export-c (mvcc_pragma_parse_bool [s : (Ref (Slice u8 n))] [n : u64]) -> i32
+  (sql-pragma-parse-bool s n))
+
+(export-c (mvcc_pragma_parse_sync [s : (Ref (Slice u8 n))] [n : u64]) -> i32
+  (sql-pragma-parse-sync s n))
+
+(export-c (mvcc_pragma_parse_cache_sets [s : (Ref (Slice u8 n))] [n : u64]) -> u64
+  (sql-pragma-parse-cache-sets s n))
+
+(export-c (mvcc_pragma_parse_sync_ms [s : (Ref (Slice u8 n))] [n : u64]) -> u32
+  (sql-pragma-parse-sync-ms s n))
+
+(export-c (mvcc_pragma_parse_max_stale [s : (Ref (Slice u8 n))] [n : u64]) -> u32
+  (sql-pragma-parse-max-stale s n))
+
+(export-c (mvcc_pragma_find_index_slot [indexes : (Ref SqlIndexes)]
+                                       [name : (Ref (Slice u8 n))] [n : u64]
+                                       [kind_mask : u32] [need_engine_id : bool]) -> i32
+  (sql-pragma-find-index-slot indexes name n kind_mask need_engine_id))
+
+(export-c (mvcc_pragma_emit_table_info [tbl : (Ref SqlTable)] [is_xinfo : bool]
+                                       [rows : (Mut SqlResultRows)]) -> Unit
+  (sql-pragma-emit-table-info! tbl is_xinfo rows))
+
+(export-c (mvcc_pragma_emit_view_info [vcols : (Ref SqlResultColumns)] [is_xinfo : bool]
+                                      [rows : (Mut SqlResultRows)]) -> Unit
+  (sql-pragma-emit-view-info! vcols is_xinfo rows))
+
+(export-c (mvcc_pragma_push_db_entry [rows : (Mut SqlResultRows)] [seq : i64]
+                                     [name : (Ref (Slice u8 nl))] [nl : u64]
+                                     [file : (Ref (Slice u8 fl))] [fl : u64]) -> Unit
+  (sql-pragma-push-db-entry! rows seq name nl file fl))
+
+(export-c (mvcc_pragma_exec_search_info_tx [is_vec : bool] [indexes : (Ref SqlIndexes)]
+                                           [name : (Ref (Slice u8 n))] [n : u64]
+                                           [tx : (Mut TxState)]
+                                           [cols : (Mut SqlResultColumns)]
+                                           [rows : (Mut SqlResultRows)]) -> Unit
+  (sql-pragma-exec-search-info-tx! is_vec indexes name n tx cols rows))
+
+(export-c (mvcc_pragma_exec_search_info_eng [is_vec : bool] [indexes : (Ref SqlIndexes)]
+                                            [name : (Ref (Slice u8 n))] [n : u64]
+                                            [eng : (Ref DbEngine)]
+                                            [cols : (Mut SqlResultColumns)]
+                                            [rows : (Mut SqlResultRows)]) -> Unit
+  (sql-pragma-exec-search-info-eng! is_vec indexes name n eng cols rows))
+
+(import-c mvcc_pragma_cb_set_error ((Ptr u8) i32 (Ptr u8) u64) -> Unit)
+(import-c mvcc_pragma_cb_db_int_op ((Ptr u8) (Ptr u8) i32 bool i64 (Mut i64) (Mut i64)) -> i32)
+(import-c mvcc_pragma_cb_db_list ((Ptr u8) i32 (Mut i64) (Mut Bytes) (Mut Bytes)) -> bool)
+(import-c mvcc_pragma_cb_table_info ((Ptr u8) (Ptr u8) (Ptr u8) (Mut (Ptr SqlTable))
+                                     (Mut SqlResultColumns) (Mut bool)) -> i32)
+(import-c mvcc_pragma_cb_index_list ((Ptr u8) (Ptr u8) (Ptr u8)
+                                     (Mut (Ptr SqlTable)) (Mut (Ptr SqlIndexes))) -> bool)
+(import-c mvcc_pragma_cb_fk_list ((Ptr u8) (Ptr u8) (Ptr u8)
+                                  (Mut (Ptr SqlTable)) (Mut (Ptr u8))) -> bool)
+(import-c mvcc_pragma_cb_find_parent_tbl ((Ptr u8) (Ptr u8)) -> (Ptr SqlTable))
+(import-c mvcc_pragma_cb_search_info ((Ptr u8) (Ptr u8) (Mut (Ptr SqlIndexes))
+                                      (Mut (Ptr TxState)) (Mut (Ptr DbEngine))) -> bool)
+(import-c mvcc_pragma_cb_special ((Ptr u8) (Ptr u8) i32
+                                  (Mut SqlResultColumns) (Mut SqlResultRows)) -> i32)
+
+(export-c (mvcc_pragma_exec_all [db : (Ptr u8)] [st : (Ptr u8)]
+                                [pname_p : (Ptr u8)] [pn : u64]
+                                [parg_p : (Ptr u8)] [an : u64] [has_arg : bool]
+                                [schema_p : (Ptr u8)] [sn : u64]
+                                [main_eng : (Ref DbEngine)] [main_is_cow : bool] [is_readonly : bool]
+                                [target_eng : (Ref DbEngine)] [has_target : bool] [target_is_cow : bool]
+                                [cols : (Mut SqlResultColumns)]
+                                [rows : (Mut SqlResultRows)]) -> i32
+  (let ([emp-u8 (vec-new #:types (u8))])
+    (let-view ([(pns pnn) (raw-or-empty-slice #:types (u8) pname_p pn emp-u8)]
+               [(pas pan) (raw-or-empty-slice #:types (u8) parg_p an emp-u8)]
+               [(scs scn) (raw-or-empty-slice #:types (u8) schema_p sn emp-u8)])
+      (handle
+        (sql-pragma-exec-all! pns pnn pas pan has_arg scs scn
+                              #t main_eng main_is_cow is_readonly
+                              target_eng has_target target_is_cow cols rows)
+        [(PragmaSetErr code msg mlen)
+         (mvcc_pragma_cb_set_error db code (ddl-slice-ptr msg mlen) mlen)]
+        [(PragmaDbIntOp op is-set val oa ob)
+         (mvcc_pragma_cb_db_int_op db schema_p op is-set val oa ob)]
+        [(PragmaDbList idx oseq onm ofl)
+         (mvcc_pragma_cb_db_list db idx oseq onm ofl)]
+        [(PragmaTableInfo is-x rws)
+         (var [tm-p : (Ptr SqlTable) (unsafe (null-ptr SqlTable))])
+         (var [vcols : SqlResultColumns (SqlResultColumns (vec-into-boxed-slice (vec-new #:types (SqlResultColumn))))])
+         (var [is-v : bool #f])
+         (let ([rc (mvcc_pragma_cb_table_info db schema_p parg_p tm-p vcols is-v)])
+           (when (= rc 0)
+             (if is-v
+                 (sql-pragma-emit-view-info! vcols is-x rws)
+                 (unless (unsafe (ptr-null? tm-p))
+                   (unsafe
+                     (let ([ts (slice-from-raw-parts tm-p 1)])
+                       (let-view ([tm (slice-at ts 0)])
+                         (sql-pragma-emit-table-info! tm is-x rws)))))))
+           rc)]
+        [(PragmaIndexList rws)
+         (var [tm-p : (Ptr SqlTable) (unsafe (null-ptr SqlTable))])
+         (var [ix-p : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+         (when (and (mvcc_pragma_cb_index_list db schema_p parg_p tm-p ix-p)
+                    (not (unsafe (ptr-null? tm-p)))
+                    (not (unsafe (ptr-null? ix-p))))
+           (unsafe
+             (let ([ts (slice-from-raw-parts tm-p 1)] [is (slice-from-raw-parts ix-p 1)])
+               (let-view ([tm (slice-at ts 0)] [ix (slice-at is 0)])
+                 (sql-pragma-emit-index-list! tm ix rws)))))]
+        [(PragmaFkList rws)
+         (var [tm-p : (Ptr SqlTable) (unsafe (null-ptr SqlTable))])
+         (var [cat-p : (Ptr u8) (unsafe (null-ptr u8))])
+         (when (and (mvcc_pragma_cb_fk_list db schema_p parg_p tm-p cat-p)
+                    (not (unsafe (ptr-null? tm-p))))
+           (unsafe
+             (let ([ts (slice-from-raw-parts tm-p 1)])
+               (let-view ([tm (slice-at ts 0)])
+                 (var [ridx : i32 0])
+                 (let ([nfks (field (field tm layout) n-fks)])
+                   (when (> nfks 0)
+                     (with-view ([fks tm -> fks])
+                       (let-view ([(fs fn) (vec-slice fks)])
+                         (let ([lim (min (zext u64 nfks) fn)])
+                           (for-index ([fi lim])
+                             (let-view ([fk (slice-at fs fi)])
+                               (let ([ptm-p : (Ptr SqlTable)
+                                       (if (ptr-null? cat-p)
+                                           (null-ptr SqlTable)
+                                           (with-view ([pt fk -> parent-table])
+                                             (let-view ([(ps pn2) (bytes-slice pt)])
+                                               (mvcc_pragma_cb_find_parent_tbl cat-p (ddl-slice-ptr ps pn2)))))])
+                                 (if (ptr-null? ptm-p)
+                                     (sql-pragma-emit-fk-one! tm (trunc i32 fi) tm #f ridx rws)
+                                     (let ([ps2 (slice-from-raw-parts ptm-p 1)])
+                                       (let-view ([ptm (slice-at ps2 0)])
+                                         (sql-pragma-emit-fk-one! tm (trunc i32 fi) ptm #t ridx rws))))))))))))))))]
+        [(PragmaSearchInfo is-v cls rws)
+         (var [ix-p : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+         (var [tx-p : (Ptr TxState) (unsafe (null-ptr TxState))])
+         (var [eg-p : (Ptr DbEngine) (unsafe (null-ptr DbEngine))])
+         (if (and (mvcc_pragma_cb_search_info db schema_p ix-p tx-p eg-p)
+                  (not (unsafe (ptr-null? ix-p))))
+             (unsafe
+               (let ([is (slice-from-raw-parts ix-p 1)])
+                 (let-view ([ix (slice-at is 0)])
+                   (cond
+                     [(not (ptr-null? tx-p))
+                      (let ([ts (slice-from-raw-parts tx-p 1)])
+                        (let-view #:mut ([tx (slice-at ts 0)])
+                          (sql-pragma-exec-search-info-tx! is-v ix pas pan tx cls rws)))]
+                     [(not (ptr-null? eg-p))
+                      (let ([es (slice-from-raw-parts eg-p 1)])
+                        (let-view ([eg (slice-at es 0)])
+                          (sql-pragma-exec-search-info-eng! is-v ix pas pan eg cls rws)))]
+                     [else (sql-pragma-set-cols! (if is-v PRAGMA_SHAPE_VEC_INFO PRAGMA_SHAPE_FTS_INFO) cls)]))))
+             (sql-pragma-set-cols! (if is-v PRAGMA_SHAPE_VEC_INFO PRAGMA_SHAPE_FTS_INFO) cls))]
+        [(PragmaSpecial kind cls rws)
+         (mvcc_pragma_cb_special db st kind cls rws)]))))
+
+(export-c (mvcc_pragma_exec_engine [pname : (Ref (Slice u8 pn))] [pn : u64]
+                                   [parg : (Ref (Slice u8 an))] [an : u64] [has_arg : bool]
+                                   [main_eng : (Ref DbEngine)] [main_is_cow : bool] [is_readonly : bool]
+                                   [target_eng : (Ref DbEngine)] [has_target : bool] [target_is_cow : bool]
+                                   [cols : (Mut SqlResultColumns)]
+                                   [rows : (Mut SqlResultRows)]) -> i32
+  (sql-pragma-exec-engine! pname pn parg an has_arg
+                           main_eng main_is_cow is_readonly
+                           target_eng has_target target_is_cow cols rows))
+
+(export-c (mvcc_pragma_emit_index_list [tbl : (Ref SqlTable)] [indexes : (Ref SqlIndexes)]
+                                       [rows : (Mut SqlResultRows)]) -> Unit
+  (sql-pragma-emit-index-list! tbl indexes rows))
+
+(export-c (mvcc_pragma_emit_fk_one [tm : (Ref SqlTable)] [fi : i32]
+                                   [ptm : (Ref SqlTable)] [has_ptm : bool]
+                                   [ridx : (Mut i32)] [rows : (Mut SqlResultRows)]) -> Unit
+  (sql-pragma-emit-fk-one! tm fi ptm has_ptm ridx rows))
+
+(export-c (mvcc_pragma_emit_fts_info [im : (Ref SqlIndex)]
+                                     [ndocs : u64] [nblks : u64] [ndirty : u64]
+                                     [rows : (Mut SqlResultRows)]) -> Unit
+  (sql-pragma-emit-fts-info! im ndocs nblks ndirty rows))
+
+(export-c (mvcc_pragma_emit_vec_info [im : (Ref SqlIndex)]
+                                     [ncent : u32] [nclus : u64] [ndelt : u64]
+                                     [rows : (Mut SqlResultRows)]) -> Unit
+  (sql-pragma-emit-vec-info! im ncent nclus ndelt rows))
+
+(export-c (mvcc_pragma_push_ints_2 [rows : (Mut SqlResultRows)] [a : i64] [b : i64]) -> Unit
+  (sql-pragma-push-ints-2! rows a b))
+
+(export-c (mvcc_pragma_push_ints_3 [rows : (Mut SqlResultRows)] [a : i64] [b : i64] [c : i64]) -> Unit
+  (sql-pragma-push-ints-3! rows a b c))
+
+(export-c (mvcc_pragma_push_ints_5 [rows : (Mut SqlResultRows)]
+                                   [a : i64] [b : i64] [c : i64] [d : i64] [e : i64]
+                                   [rid : i64]) -> Unit
+  (sql-pragma-push-ints-5! rows a b c d e rid))
+
+(export-c (mvcc_pragma_push_ints_8 [rows : (Mut SqlResultRows)]
+                                   [a : i64] [b : i64] [c : i64] [d : i64]
+                                   [e : i64] [f : i64] [g : i64] [h : i64]) -> Unit
+  (sql-pragma-push-ints-8! rows a b c d e f g h))
+
+;; ============================================================================
+;; Offline Replication Decoder, Chunk Reassembler & Batch Accessors
+;; (`sqlite/sql-repl-decode.rkt` — dogfoods nullable `(CFn ...)`)
+;; ============================================================================
+
+(export-c (mvcc_repl_decode [data : (Ptr u8)] [len : u64]
+                            [cbs : (Ptr u8)] [user_data : (Ptr u8)]) -> i32
+  (sql-repl-decode data len cbs user_data))
+
+(export-c (mvcc_repl_ddl_fill_abi [src : (Ref SqlReplDdlEvent)]
+                                  [cache : (Ref SqlReplSchemaCache)]
+                                  [sch_buf : (Mut ReplAbiTableSchema)]
+                                  [out : (Mut ReplAbiDdlEvent)]) -> Unit
+  (sql-repl-ddl-fill-abi! src cache sch_buf out))
+
+(export-c (mvcc_repl_reassembler_init [c : (Mut SqlReplChunkReassembler)]
+                                      [max_bytes : u64]) -> Unit
+  (sql-repl-reassembler-init! c max_bytes))
+
+(export-c (mvcc_repl_reassembler_drop [c : (Mut SqlReplChunkReassembler)]) -> Unit
+  (sql-repl-reassembler-drop! c))
+
+(export-c (mvcc_repl_read_on_chunk [c : (Mut SqlReplChunkReassembler)]
+                                   [txs_body : (Mut Bytes)]
+                                   [key : i64]
+                                   [val : (Ref (Slice u8 vlen))] [vlen : u64]) -> bool
+  (sql-repl-read-on-chunk! c txs_body key val vlen))
+
+(export-c (mvcc_repl_find_slot [sl : (Ref SqlReplScanList)]
+                               [name : (Ref (Slice u8 nlen))] [nlen : u64]
+                               [out_key : (Mut i64)]
+                               [out_confirmed : (Mut u64)]
+                               [out_snapshot : (Mut u64)]
+                               [out_flags : (Mut u32)]) -> bool
+  (sql-repl-find-slot sl name nlen out_key out_confirmed out_snapshot out_flags))
+
+(export-c (mvcc_repl_find_progress [sl : (Ref SqlReplScanList)]
+                                   [src_id : (Ref (Slice u8 id_len))] [id_len : u64]
+                                   [out_key : (Mut i64)]
+                                   [out_lsn : (Mut u64)]) -> bool
+  (sql-repl-find-progress sl src_id id_len out_key out_lsn))
+
+(export-c (mvcc_repl_scan_min_confirmed [sl : (Ref SqlReplScanList)]
+                                        [fallback : u64]) -> u64
+  (sql-repl-scan-min-confirmed sl fallback))
+
+(export-c (mvcc_repl_batch_data [b : (Ref SqlReplBatch)] [out_len : (Mut u64)]) -> (Ptr u8)
+  (with-view ([d b -> data])
+    (let-view ([(s n) (bytes-slice d)])
+      (mut-set! out_len n)
+      (unsafe (slice-as-ptr s)))))
+
+(export-c (mvcc_repl_batch_first_lsn [b : (Ref SqlReplBatch)]) -> u64
+  (field b first-lsn))
+
+(export-c (mvcc_repl_batch_last_lsn [b : (Ref SqlReplBatch)]) -> u64
+  (field b last-lsn))
+
+(export-c (mvcc_repl_batch_flags [b : (Ref SqlReplBatch)]) -> u16
+  (field b flags))
+
+(export-c (mvcc_repl_batch_has_more [b : (Ref SqlReplBatch)]) -> i32
+  (field b has-more))
+
+;; ============================================================================
+;; EXPLAIN Plan Formatters & Integrity Issue Formatter (`sqlite/sql-explain.rkt`)
+;; ============================================================================
+
+(export-c (mvcc_explain_base_scan [rows : (Mut SqlResultRows)] [id : (Mut i32)] [parent : i32]
+                                  [tm : (Ref SqlTable)] [indexes : (Ref SqlIndexes)]
+                                  [scan : (Ref SqlBasePlan)]) -> bool
+  (sql-explain-base-scan! rows id parent tm indexes scan))
+
+(export-c (mvcc_explain_ordered_scan [rows : (Mut SqlResultRows)] [id : i32]
+                                     [tm : (Ref SqlTable)] [indexes : (Ref SqlIndexes)]
+                                     [path : (Ref SqlOrderedPlan)] [jump : bool]) -> Unit
+  (sql-explain-ordered-scan! rows id tm indexes path jump))
+
+(export-c (mvcc_integrity_check_table
+            [tx : (Mut TxState)] [tid : u32] [tm : (Ref SqlTable)]
+            [all_idxs : (Ref SqlIndexes)] [collations : (Ref SqlCollations)]
+            [full : bool] [has_progress : bool] [flag : (Ptr u8)]
+            [env : (Ptr u8)] [tm_raw : (Ptr u8)] [cols_raw : (Ptr u8)]
+            [rows : (Mut SqlResultRows)] [n_errors : (Mut i32)] [max_errors : i32]
+            [db_label : (Ref (Slice u8 dl))] [dl : u64] [has_label : bool]
+            [label_done : (Mut bool)]) -> i32
+  (handle
+    (sql-integrity-check-table! tx tid tm all_idxs collations full has_progress
+                                rows n_errors max_errors db_label dl has_label label_done)
+    [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]
+    [(WriteInterrupted) (if has_progress (mvcc_ic_check_interrupt env) (sqlite-interrupted? flag))]
+    [(IcCheckRow view errs) (mvcc_ic_eval_checks env tm_raw cols_raw view errs)]))
+
+(import-c (mvcc_ic_cb_resolve [db : (Ptr u8)] [schema : (Ptr u8)] [tbl : (Ptr u8)]) -> i32)
+(import-c (mvcc_ic_cb_open_db [db : (Ptr u8)] [mode : i32] [schema : (Ptr u8)] [slot : i32]
+                              [out_sdb : (Mut (Ptr u8))] [out_tx : (Mut (Ptr u8))]
+                              [out_cat : (Mut (Ptr u8))] [out_stripe : (Mut u8)]
+                              [out_cap : (Mut i32)] [out_lbl : (Mut (Ptr u8))]
+                              [out_rc : (Mut i32)]) -> i32)
+(import-c (mvcc_ic_cb_table_run [db : (Ptr u8)] [tx : (Ptr u8)] [cat : (Ptr u8)]
+                                [t : i32] [only_tbl : (Ptr u8)] [full : bool]
+                                [rows : (Mut SqlResultRows)] [n_errors : (Mut i32)] [max_errors : i32]
+                                [lbl : (Ptr u8)] [lbl_len : u64] [has_lbl : bool]
+                                [label_done : (Mut bool)]) -> i32)
+(import-c (mvcc_ic_cb_close_db [sdb : (Ptr u8)] [tx : (Ptr u8)] [cat : (Ptr u8)] [stripe : u8]) -> Unit)
+
+(export-c (mvcc_integrity_exec [db : (Ptr u8)] [st : (Ref SqlStatement)] [full : bool] [n_slots : i32]
+                               [out_cols : (Mut SqlResultColumns)]
+                               [out_rows : (Mut SqlResultRows)]) -> i32
+  (handle
+    (sql-integrity-exec! st full n_slots out_cols out_rows)
+    [(IcSetDbError code msg n) (mvcc_ddl_cb_set_error db code (ddl-slice-ptr msg n) n)]
+    [(IcResolveTable has-sc sc tbl)
+     (mvcc_ic_cb_resolve db (if has-sc (cstr-raw-ptr sc) (unsafe (null-ptr u8))) (cstr-raw-ptr tbl))]
+    [(IcCheckOneDb mode sc slot has-only only-tbl is-full rows nerrs max-errs out-rc)
+     (var [sdb : (Ptr u8) (unsafe (null-ptr u8))])
+     (var [tx : (Ptr u8) (unsafe (null-ptr u8))])
+     (var [cat : (Ptr u8) (unsafe (null-ptr u8))])
+     (var [stripe : u8 0])
+     (var [cap : i32 0])
+     (var [lbl-p : (Ptr u8) (unsafe (null-ptr u8))])
+     (let ([op-r (mvcc_ic_cb_open_db db mode (if (= mode 0) (cstr-raw-ptr sc) (unsafe (null-ptr u8)))
+                                    slot sdb tx cat stripe cap lbl-p out-rc)])
+       (if (<= op-r 0)
+           op-r
+           (begin
+             (var [lbl-b : Bytes (bytes-empty)])
+             (let ([has-lbl (not (unsafe (ptr-null? lbl-p)))])
+               (when has-lbl (copy-cstr-ptr-to-bytes! lbl-p lbl-b))
+               (var [lbl-done : bool #f])
+               (let ([only-p (if has-only (cstr-raw-ptr only-tbl) (unsafe (null-ptr u8)))]
+                     [capu (if (> cap 0) (zext u64 cap) 0)])
+                 (let-view ([(ls ln) (bytes-slice lbl-b)])
+                   (let ([lptr (if (> ln 0) (unsafe (slice-as-ptr ls)) (unsafe (null-ptr u8)))])
+                     (for-index ([ti capu])
+                       (when (and (= out-rc 0) (< nerrs max-errs))
+                         (let ([trc (mvcc_ic_cb_table_run db tx cat (trunc i32 ti) only-p is-full
+                                                          rows nerrs max-errs lptr ln has-lbl lbl-done)])
+                           (when (!= trc 0) (mut-set! out-rc trc)))))))))
+             (mvcc_ic_cb_close_db sdb tx cat stripe)
+             1)))]))
+
+;; ============================================================================
+;; Branch / Snapshot / Diff / Sweep C-ABI Dispatchers (`sqlite/sql-branch-api.rkt`)
+;; ============================================================================
+
+(export-c (mvcc_br_rc_to_db_rc [rc : i32]) -> i32
+  (br-rc-to-db-rc rc))
+
+(export-c (mvcc_br_engine_branch_list [eng : (Ref DbEngine)]
+                                      [cb : (CFn ((Ptr u8) (Ptr BrAbiBranchInfo)) -> i32)]
+                                      [user_data : (Ptr u8)]) -> i32
+  (br-engine-branch-list! eng cb user_data))
+
+(export-c (mvcc_br_engine_snapshot_list [eng : (Ref DbEngine)]
+                                        [cb : (CFn ((Ptr u8) (Ptr BrAbiSnapshotInfo)) -> i32)]
+                                        [user_data : (Ptr u8)]) -> i32
+  (br-engine-snapshot-list! eng cb user_data))
+
+(export-c (mvcc_br_engine_diff [eng : (Ref DbEngine)]
+                               [a_kind : i32] [a_name : (Ref (Slice u8 alen))] [alen : u64]
+                               [b_kind : i32] [b_name : (Ref (Slice u8 blen))] [blen : u64]
+                               [flags : i32]
+                               [cb : (CFn ((Ptr u8) (Ptr BrAbiDiffEntry)) -> i32)]
+                               [user_data : (Ptr u8)]
+                               [out_stats : (Ptr u8)]) -> i32
+  (br-engine-diff! eng a_kind a_name alen b_kind b_name blen flags cb user_data out_stats))
+
+(export-c (mvcc_br_engine_sweep [eng : (Ref DbEngine)]
+                                [grace_ttl_ms : i64]
+                                [out_stats : (Ptr u8)]) -> i32
+  (br-engine-sweep! eng grace_ttl_ms out_stats))
+
+(export-c (mvcc_br_engine_sweep_deleted [eng : (Ref DbEngine)]
+                                        [grace_ttl_ms : i64]
+                                        [out_deleted : (Mut u64)]) -> i32
+  (let ([st (db-engine-sweep-objects! eng grace_ttl_ms)])
+    (mut-set! out_deleted (field st segs-deleted))
+    (if (= (field st rc) 0) 0 1)))
+
+(export-c (mvcc_br_engine_stats [eng : (Ref DbEngine)] [is_cow : bool]
+                                [extra_snaps : u64] [cow_ckpts : u64] [cow_base : u64]
+                                [out_stats : (Ptr u8)]) -> i32
+  (br-engine-stats! eng is_cow extra_snaps cow_ckpts cow_base out_stats))
+
+(export-c (mvcc_br_engine_obj_stats [eng : (Ref DbEngine)] [out_stats : (Ptr u8)]) -> i32
+  (br-engine-obj-stats! eng out_stats))
+
+(export-c (mvcc_br_engine_head_snapshot [eng : (Ref DbEngine)]
+                                        [out_txid : (Ptr u64)]
+                                        [out_etag : (Ptr u8)] [ecap : u64]
+                                        [out_elen : (Ptr u64)]
+                                        [out_head : (Ptr u8)] [hcap : u64]
+                                        [out_hlen : (Ptr u64)]) -> i32
+  (br-engine-head-snapshot-cstr! eng out_txid out_etag ecap out_elen out_head hcap out_hlen))
+
+(export-c (mvcc_br_pragma_emit_branches [eng : (Ref DbEngine)]
+                                        [rows : (Mut SqlResultRows)]) -> i32
+  (br-pragma-emit-branches! eng rows))
+
+(export-c (mvcc_br_pragma_emit_snapshots [eng : (Ref DbEngine)]
+                                         [rows : (Mut SqlResultRows)]) -> i32
+  (br-pragma-emit-snapshots! eng rows))
+
+(export-c (mvcc_br_tvf_emit_branches [eng : (Ref DbEngine)]
+                                     [add_hidden_rowid : bool]
+                                     [rows : (Mut SqlResultRows)]) -> Unit
+  (br-tvf-emit-branches! eng add_hidden_rowid rows))
+
+(export-c (mvcc_br_tvf_emit_snapshots [eng : (Ref DbEngine)]
+                                      [add_hidden_rowid : bool]
+                                      [rows : (Mut SqlResultRows)]) -> Unit
+  (br-tvf-emit-snapshots! eng add_hidden_rowid rows))
+
+;; ============================================================================
+;; Logical Replication Engine (`sqlite/sql-repl-engine.rkt`)
+;; ============================================================================
+
+(export-c (mvcc_repl_eng_tag_update [tx : (Mut TxState)] [tm : (Ref SqlTable)] [tid : u32]
+                                    [old_row : (Ref (Slice SqlResultCell nc))]
+                                    [new_row : (Ref (Slice SqlResultCell nc))]
+                                    [nc : u64]) -> Unit
+  (sql-repl-tag-update! tx tm tid old_row new_row nc))
+
+(export-c (mvcc_repl_eng_tag_delete [tx : (Mut TxState)] [tm : (Ref SqlTable)] [tid : u32]
+                                    [old_row : (Ref (Slice SqlResultCell nc))]
+                                    [nc : u64] [has_old : bool]) -> Unit
+  (sql-repl-tag-delete! tx tm tid old_row nc has_old))
+
+(export-c (mvcc_repl_eng_tag_pk_move [tx : (Mut TxState)] [tm : (Ref SqlTable)] [tid : u32]
+                                     [old_row : (Ref (Slice SqlResultCell nc))]
+                                     [nc : u64]) -> Unit
+  (sql-repl-tag-pk-move! tx tm tid old_row nc))
+
+(export-c (mvcc_repl_eng_stage_create_table [tx : (Mut TxState)] [tm : (Ref SqlTable)]
+                                            [tid : u32]) -> Unit
+  (sql-repl-stage-ddl-create-table! tx tm tid))
+
+(export-c (mvcc_repl_eng_stage_drop_table [tx : (Mut TxState)] [tid : u32]
+                                          [name : (Ref (Slice u8 nl))] [nl : u64]) -> Unit
+  (sql-repl-stage-ddl-drop-table! tx tid name nl))
+
+(export-c (mvcc_repl_eng_stage_add_col [tx : (Mut TxState)] [ntm : (Ref SqlTable)]
+                                       [tid : u32] [col_idx : u16]) -> Unit
+  (sql-repl-stage-ddl-add-col! tx ntm tid col_idx))
+
+(export-c (mvcc_repl_eng_stage_rename_col [tx : (Mut TxState)] [ntm : (Ref SqlTable)]
+                                          [tid : u32] [col_idx : u16]
+                                          [old_c : (Ref (Slice u8 ol))] [ol : u64]
+                                          [new_c : (Ref (Slice u8 nl))] [nl : u64]) -> Unit
+  (sql-repl-stage-ddl-rename-col! tx ntm tid col_idx old_c ol new_c nl))
+
+(export-c (mvcc_repl_eng_stage_rename_table [tx : (Mut TxState)]
+                                            [old_tid : u32] [new_tid : u32]
+                                            [old_n : (Ref (Slice u8 ol))] [ol : u64]
+                                            [ntm : (Ref SqlTable)]) -> Unit
+  (sql-repl-stage-ddl-rename-table! tx old_tid new_tid old_n ol ntm))
+
+(export-c (mvcc_repl_eng_stage_alter_table [tx : (Mut TxState)] [ntm : (Ref SqlTable)]
+                                           [tid : u32]
+                                           [asql : (Ref (Slice u8 al))] [al : u64]) -> Unit
+  (sql-repl-stage-ddl-alter-table! tx ntm tid asql al))
+
+(export-c (mvcc_repl_eng_stage_create_index [tx : (Mut TxState)] [tid : u32]
+                                            [im : (Ref SqlIndex)]) -> Unit
+  (sql-repl-stage-ddl-create-index! tx tid im))
+
+(export-c (mvcc_repl_eng_stage_drop_index [tx : (Mut TxState)] [parent_tid : u32]
+                                          [iname : (Ref (Slice u8 il))] [il : u64]
+                                          [tname : (Ref (Slice u8 tl))] [tl : u64]) -> Unit
+  (sql-repl-stage-ddl-drop-index! tx parent_tid iname il tname tl))
+
+(export-c (mvcc_repl_eng_stage_create_view [tx : (Mut TxState)] [vm : (Ref SqlDefinition)]) -> Unit
+  (sql-repl-stage-ddl-create-view! tx vm))
+
+(export-c (mvcc_repl_eng_stage_drop_view [tx : (Mut TxState)]
+                                         [vname : (Ref (Slice u8 vl))] [vl : u64]) -> Unit
+  (sql-repl-stage-ddl-drop-view! tx vname vl))
+
+(export-c (mvcc_repl_eng_stage_create_trigger [tx : (Mut TxState)] [tr : (Ref SqlDefinition)]) -> Unit
+  (sql-repl-stage-ddl-create-trigger! tx tr))
+
+(export-c (mvcc_repl_eng_stage_drop_trigger [tx : (Mut TxState)]
+                                            [tname : (Ref (Slice u8 tl))] [tl : u64]
+                                            [tbl : (Ref (Slice u8 bl))] [bl : u64]) -> Unit
+  (sql-repl-stage-ddl-drop-trigger! tx tname tl tbl bl))
+
+(export-c (mvcc_repl_eng_stage_type [tx : (Mut TxState)] [kind : u8]
+                                    [name : (Ref (Slice u8 nl))] [nl : u64]
+                                    [sql : (Ref (Slice u8 sl))] [sl : u64]) -> Unit
+  (sql-repl-stage-ddl-type! tx kind name nl sql sl))
+
+(export-c (mvcc_repl_eng_read_db_id [tx : (Mut TxState)]
+                                    [out_id : (Mut (Slice u8 n))] [n : u64]) -> i32
+  (sql-repl-read-db-id-tx! tx out_id n))
+
+(export-c (mvcc_repl_eng_ensure_tables [eng : (Ref DbEngine)] [tx : (Mut TxState)]
+                                       [out_id : (Mut (Slice u8 n))] [n : u64]
+                                       [out_created_ddl : (Mut bool)]) -> i32
+  (sql-repl-ensure-tables-tx! eng tx out_id n out_created_ddl))
+
+(export-c (mvcc_repl_eng_seed_schema [tx : (Mut TxState)] [tm : (Ref SqlTable)] [tid : u32]) -> Unit
+  (sql-repl-seed-schema-tx! tx tm tid))
+
+(export-c (mvcc_repl_eng_slot_create [tx : (Mut TxState)]
+                                     [name : (Ref (Slice u8 nl))] [nl : u64]
+                                     [sflags : u32]
+                                     [out_info : (Mut ReplSlotInfo)]) -> i32
+  (sql-repl-slot-create-tx! tx name nl sflags out_info))
+
+(export-c (mvcc_repl_eng_slot_get [tx : (Mut TxState)]
+                                  [name : (Ref (Slice u8 nl))] [nl : u64]
+                                  [out_info : (Mut ReplSlotInfo)]) -> i32
+  (sql-repl-slot-get-tx! tx name nl out_info))
+
+(export-c (mvcc_repl_eng_slot_drop [tx : (Mut TxState)]
+                                   [name : (Ref (Slice u8 nl))] [nl : u64]) -> i32
+  (sql-repl-slot-drop-tx! tx name nl))
+
+(export-c (mvcc_repl_eng_slot_advance [tx : (Mut TxState)]
+                                      [name : (Ref (Slice u8 nl))] [nl : u64]
+                                      [confirmed_lsn : u64]
+                                      [out_changed : (Mut bool)]) -> i32
+  (sql-repl-slot-advance-tx! tx name nl confirmed_lsn out_changed))
+
+(export-c (mvcc_repl_eng_prune [tx : (Mut TxState)] [out_ndel : (Mut u64)]) -> i32
+  (sql-repl-prune-tx! tx out_ndel))
+
+(export-c (mvcc_repl_eng_applied_lsn [tx : (Mut TxState)]
+                                     [src_id : (Ref (Slice u8 sl))] [sl : u64]
+                                     [out_lsn : (Mut u64)]) -> i32
+  (sql-repl-applied-lsn-tx! tx src_id sl out_lsn))
+
+(export-c (mvcc_repl_eng_write_progress [tx : (Mut TxState)] [meta_tid : u32]
+                                        [src_id : (Ref (Slice u8 sl))] [sl : u64]
+                                        [lsn : u64] [origin : u64]) -> i32
+  (sql-repl-write-progress-tx! tx meta_tid src_id sl lsn origin))
+
+(export-c (mvcc_repl_eng_snap_new [tx : (Mut TxState)]
+                                  [slot_name : (Ref (Slice u8 nl))] [nl : u64]
+                                  [has_slot : bool]
+                                  [out_rc : (Mut i32)]) -> (Box SqlReplSnapPlan)
+  (box-new (sql-repl-snap-new! tx slot_name nl has_slot out_rc)))
+
+(export-c (mvcc_repl_eng_snap_free [plan : (Box SqlReplSnapPlan)]) -> Unit
+  (ignore plan))
+
+(export-c (mvcc_repl_eng_snap_add_table [plan : (Mut SqlReplSnapPlan)]
+                                        [tx : (Ref TxState)]
+                                        [tm : (Ref SqlTable)] [tid : u32]) -> Unit
+  (sql-repl-snap-add-table! plan tx tm tid))
+
+(export-c (mvcc_repl_eng_snap_lsn [plan : (Ref SqlReplSnapPlan)]) -> u64
+  (sql-repl-snap-lsn plan))
+
+(export-c (mvcc_repl_eng_snap_next_batch [plan : (Mut SqlReplSnapPlan)]
+                                         [tx : (Mut TxState)]
+                                         [indexes : (Ref SqlIndexes)]
+                                         [views : (Ref SqlDefinitions)]
+                                         [triggers : (Ref SqlDefinitions)]
+                                         [has_cat : bool]
+                                         [max_bytes : u64]
+                                         [out_has : (Mut bool)]
+                                         [out_rc : (Mut i32)]) -> (Box SqlReplBatch)
+  (box-new (sql-repl-snap-next-batch! plan tx indexes views triggers has_cat max_bytes out_has out_rc)))
+
+(export-c (mvcc_repl_eng_read_tx [tx : (Mut TxState)] [after_lsn : u64]
+                                 [dur_lsn : u64] [max_bytes : u64]
+                                 [out_has : (Mut bool)]
+                                 [out_rc : (Mut i32)]) -> (Box SqlReplBatch)
+  (box-new (sql-repl-read-tx! tx after_lsn dur_lsn max_bytes out_has out_rc)))
+
+(import-c (mvcc_repl_cb_read_applied [ctx : (Ptr u8)] [src_id : (Ref (Slice u8 16))]
+                                     [out_applied : (Mut u64)]) -> i32)
+(import-c (mvcc_repl_cb_begin_tx [ctx : (Ptr u8)] [allow_cascade : bool] [eff_origin : u64]
+                                 [out_meta_tid : (Mut i32)] [out_created_meta : (Mut bool)]) -> i32)
+(import-c (mvcc_repl_cb_apply_ddl [ctx : (Ptr u8)] [kind : u8]
+                                  [sql : (Ref (Slice u8 sl))] [sl : u64]
+                                  [arg1 : (Ref (Slice u8 a1l))] [a1l : u64]
+                                  [arg2 : (Ref (Slice u8 a2l))] [a2l : u64]) -> i32)
+(import-c (mvcc_repl_cb_truncate [ctx : (Ptr u8)] [tname : (Ref (Slice u8 tl))] [tl : u64]) -> i32)
+(import-c (mvcc_repl_cb_apply_row [ctx : (Ptr u8)] [tname : (Ref (Slice u8 tl))] [tl : u64]
+                                  [op : u8] [rowid : i64]
+                                  [pk : (Ref (Slice u8 pl))] [pl : u64]
+                                  [aft : (Ref (Slice u8 al))] [al : u64]
+                                  [rec : (Ref (Slice u8 rlen))] [rlen : u64]
+                                  [frame : (Ref SqlReplRowFrame)]
+                                  [cache : (Ref SqlReplSchemaCache)]) -> i32)
+(import-c (mvcc_repl_cb_commit_tx [ctx : (Ptr u8)] [record_progress : bool] [meta_tid : i32]
+                                  [src_id : (Ref (Slice u8 16))]
+                                  [commit_lsn : u64] [eff_origin : u64] [created_meta : bool]) -> i32)
+(import-c (mvcc_repl_cb_abort_tx [ctx : (Ptr u8)]) -> Unit)
+
+(export-c (mvcc_repl_eng_tx_init_apply [eng : (Ref DbEngine)] [tx : (Mut TxState)]
+                                       [allow_cascade : bool] [eff_origin : u64]
+                                       [out_meta_tid : (Mut i32)]
+                                       [out_created_meta : (Mut bool)]) -> i32
+  (sql-repl-tx-init-apply! eng tx allow_cascade eff_origin out_meta_tid out_created_meta))
+
+(export-c (mvcc_repl_eng_apply_row [eng : (Ref DbEngine)] [tx : (Mut TxState)]
+                                   [tbl : (Ref SqlTable)] [tid : u32]
+                                   [all_idxs : (Ref SqlIndexes)]
+                                   [op : u8] [rowid : i64]
+                                   [pk : (Ref (Slice u8 pl))] [pl : u64]
+                                   [aft : (Ref (Slice u8 al))] [al : u64]
+                                   [rec : (Ref (Slice u8 rlen))] [rlen : u64]
+                                   [frame : (Ref SqlReplRowFrame)]
+                                   [cache : (Ref SqlReplSchemaCache)]) -> i32
+  (sql-repl-apply-row! eng tx tbl tid all_idxs op rowid pk pl aft al rec rlen frame cache))
+
+(export-c (mvcc_repl_eng_apply_batch [ctx : (Ptr u8)]
+                                     [data : (Ref (Slice u8 dlen))] [dlen : u64]
+                                     [skip_ddl : bool] [allow_cascade : bool]
+                                     [override_origin : u64]
+                                     [out_applied_lsn : (Mut u64)]) -> i32
+  (handle
+    (sql-repl-apply-batch! data dlen skip_ddl allow_cascade override_origin out_applied_lsn)
+    [(ReplReadApplied src-id out-app)
+     (mvcc_repl_cb_read_applied ctx src-id out-app)]
+    [(ReplBeginTx allow-c eff-o out-mt out-cm)
+     (mvcc_repl_cb_begin_tx ctx allow-c eff-o out-mt out-cm)]
+    [(ReplApplyDdl kind sql sl arg1 a1l arg2 a2l)
+     (mvcc_repl_cb_apply_ddl ctx kind sql sl arg1 a1l arg2 a2l)]
+    [(ReplTruncateTable tname tl)
+     (mvcc_repl_cb_truncate ctx tname tl)]
+    [(ReplApplyRow tname tl op rowid pk pl aft al rec rlen frame cache)
+     (mvcc_repl_cb_apply_row ctx tname tl op rowid pk pl aft al rec rlen frame cache)]
+    [(ReplCommitTx rec-prog mt src-id clsn eff-o cm)
+     (mvcc_repl_cb_commit_tx ctx rec-prog mt src-id clsn eff-o cm)]
+    [(ReplAbortTx)
+     (mvcc_repl_cb_abort_tx ctx)]))
+
+;; ============================================================================
+;; ENUM Type Catalog, Table Binding & DDL Engine (`sqlite/sql-enums.rkt`)
+;; ============================================================================
+
+(export-c (mvcc_enums_new) -> (Box SqlEnums)
+  (box-new (sql-enums-new)))
+
+(export-c (mvcc_enums_free [e : (Box SqlEnums)]) -> Unit
+  (ignore e))
+
+(export-c (mvcc_enums_copy [dst : (Mut SqlEnums)] [src : (Ref SqlEnums)]) -> Unit
+  (sql-enums-copy! dst src))
+
+(export-c (mvcc_enums_count [e : (Ref SqlEnums)]) -> i32
+  (sql-enums-count e))
+
+(export-c (mvcc_enums_find_id [e : (Ref SqlEnums)]
+                              [s : (Ref (Slice u8 n))] [n : u64]) -> u32
+  (sql-enums-find-id e s n))
+
+(export-c (mvcc_enums_copy_name_by_id [e : (Ref SqlEnums)] [tid : u32]
+                                      [out : (Mut (Slice u8 cap))] [cap : u64]) -> bool
+  (sql-enums-copy-name-by-id! e tid out cap))
+
+(export-c (mvcc_enums_drop [e : (Mut SqlEnums)]
+                           [s : (Ref (Slice u8 n))] [n : u64]) -> i32
+  (sql-enums-drop! e s n))
+
+(export-c (mvcc_enums_cmp_enum_text [e : (Ref SqlEnums)]
+                                    [a : (Ref SqlResultCell)]
+                                    [b : (Ref SqlResultCell)]) -> i32
+  (sql-enums-cmp-enum-text e a b))
+
+(export-c (mvcc_enums_decode_idx_key [e : (Ref SqlEnums)]
+                                     [kptr : (Ref (Slice u8 klen))] [klen : u64]
+                                     [pos : u64] [desc : bool]
+                                     [out_val : (Mut SqlResultCell)]) -> i32
+  (sql-enums-decode-idx-key! e kptr klen pos desc out_val))
+
+(export-c (mvcc_table_bind_enums [tm : (Mut SqlTable)] [enums : (Ref SqlEnums)]
+                                 [has_enums : bool]
+                                 [err : (Mut (Slice u8 cap))] [cap : u64]) -> i32
+  (if (or (= cap 0) (unsafe (ptr-null? (slice-as-ptr err))))
+      (let ([de : (Array u8 1) (array-make 0)])
+        (let-view #:mut ([da (array-slice de)] [ee (sub-slice da 0 0)])
+          (sql-table-bind-enums! tm enums has_enums ee 0)))
+      (sql-table-bind-enums! tm enums has_enums err cap)))
+
+(export-c (mvcc_enum_create_from_sql [eng : (Ref DbEngine)] [tx : (Mut TxState)]
+                                     [cur_enums : (Ref SqlEnums)]
+                                     [new_enums : (Mut SqlEnums)]
+                                     [raw_sql : (Ref (Slice u8 slen))] [slen : u64]
+                                     [repl_active : bool]
+                                     [out_changed : (Mut bool)]
+                                     [err : (Mut (Slice u8 cap))] [cap : u64]) -> i32
+  (sql-enum-create-from-sql-tx! eng tx cur_enums new_enums raw_sql slen repl_active out_changed err cap))
+
+(export-c (mvcc_enum_drop_stage [tx : (Mut TxState)] [enums : (Ref SqlEnums)]
+                                [tid : u32]) -> i32
+  (sql-enum-drop-stage-tx! tx enums tid))
+
+(export-c (mvcc_enum_alter_tx [tx : (Mut TxState)]
+                              [cur_enums : (Ref SqlEnums)]
+                              [new_enums : (Mut SqlEnums)]
+                              [tname : (Ref (Slice u8 tlen))] [tlen : u64]
+                              [subkind : i32] [if_not_exists : bool]
+                              [enum_before : bool] [enum_after : bool]
+                              [old_lbl : (Ref (Slice u8 olen))] [olen : u64] [has_old : bool]
+                              [new_lbl : (Ref (Slice u8 nlen))] [nlen : u64] [has_new : bool]
+                              [out_changed : (Mut bool)]
+                              [out_need_rewrite : (Mut bool)]
+                              [out_tid : (Mut u32)]
+                              [err : (Mut (Slice u8 cap))] [cap : u64]) -> i32
+  (sql-enum-alter-tx! tx cur_enums new_enums tname tlen subkind if_not_exists
+                      enum_before enum_after old_lbl olen has_old new_lbl nlen has_new
+                      out_changed out_need_rewrite out_tid err cap))
+
+(export-c (mvcc_table_rewrite_enum_defaults [tm : (Mut SqlTable)] [new_enums : (Ref SqlEnums)]
+                                            [tid : u32] [col_mask : u64]
+                                            [ren_old : (Ref (Slice u8 ol))] [ol : u64]
+                                            [ren_new : (Ref (Slice u8 nl))] [nl : u64]
+                                            [has_ren : bool]) -> Unit
+  (sql-table-rewrite-enum-defaults! tm new_enums tid col_mask ren_old ol ren_new nl has_ren))
+
+(export-c (mvcc_enum_rewrite_cell [new_enums : (Ref SqlEnums)] [tid : u32]
+                                  [is_drop : bool]
+                                  [ren_old : (Ref (Slice u8 ol))] [ol : u64]
+                                  [ren_new : (Ref (Slice u8 nl))] [nl : u64]
+                                  [has_ren : bool]
+                                  [v : (Mut SqlResultCell)]) -> Unit
+  (sql-enum-rewrite-cell! new_enums tid is_drop ren_old ol ren_new nl has_ren v))
+
+;; ============================================================================
+;; Branch TVFs, AS OF & Full SQL Branch / 3-Way Merge Execution (sql-branch-merge.rkt)
+;; ============================================================================
+
+(import-c (mvcc_br_eval_arg [env : (Ptr u8)] [fi : (Ptr u8)] [idx : u64]
+                            [out : (Mut Bytes)] [out_null : (Mut bool)]) -> i32)
+(import-c (mvcc_br_exec_sql [db : (Ptr u8)] [sql : (Ptr u8)]) -> i32)
+(import-c (mvcc_br_commit_lock [db : (Ptr u8)] [lock? : bool]) -> Unit)
+(import-c (mvcc_br_reload_catalog [db : (Ptr u8)]) -> Unit)
+(import-c (mvcc_br_get_errmsg [db : (Ptr u8)] [out : (Mut Bytes)]) -> Unit)
+(import-c (mvcc_br_lookup_table [db : (Ptr u8)] [tname : (Ptr u8)]
+                                [out_tid : (Mut u32)]
+                                [out_tm : (Mut (Ptr SqlTable))]
+                                [out_idxs : (Mut (Ptr SqlIndexes))]
+                                [out_tx : (Mut (Ptr TxState))]
+                                [out_colls : (Mut (Ptr SqlCollations))]
+                                [out_intr : (Mut (Ptr u8))]) -> bool)
+
+(export-c (mvcc_br_materialize_tvf [eng : (Ref DbEngine)]
+                                   [env : (Ptr u8)] [fi : (Ptr u8)]
+                                   [name : (Ref (Slice u8 nlen))] [nlen : u64]
+                                   [lbl : (Ref (Slice u8 llen))] [llen : u64]
+                                   [n_args : u64] [add_hidden_rowid : bool]
+                                   [cols : (Mut SqlResultColumns)]
+                                   [rows : (Mut SqlResultRows)]
+                                   [err : (Mut (Slice u8 ecap))] [ecap : u64]) -> i32
+  (handle
+    (br-materialize-tvf! eng name nlen lbl llen n_args add_hidden_rowid cols rows err ecap)
+    [(BrEvalArgText idx out out-null)
+     (mvcc_br_eval_arg env fi idx out out-null)]))
+
+(export-c (mvcc_br_materialize_as_of [eng : (Ref DbEngine)] [rkind : i32]
+                                     [rname : (Ref (Slice u8 rlen))] [rlen : u64]
+                                     [tname : (Ref (Slice u8 tlen))] [tlen : u64]
+                                     [alias : (Ref (Slice u8 alen))] [alen : u64]
+                                     [add_hidden_rowid : bool]
+                                     [cols : (Mut SqlResultColumns)]
+                                     [rows : (Mut SqlResultRows)]
+                                     [err : (Mut (Slice u8 ecap))] [ecap : u64]) -> i32
+  (br-materialize-as-of! eng rkind rname rlen tname tlen alias alen
+                         add_hidden_rowid cols rows err ecap))
+
+(export-c (mvcc_br_exec_stmt [eng : (Ref DbEngine)] [db : (Ptr u8)]
+                             [is_ro : bool] [has_tx : bool] [kind : i32]
+                             [tname : (Ref (Slice u8 tn))] [tn : u64]
+                             [rname : (Ref (Slice u8 rn))] [rn : u64]
+                             [if_not_exists : bool] [if_exists : bool]
+                             [src_is_snap : bool] [force? : bool]
+                             [expires_sec : i64] [conflict : i32]
+                             [cols : (Mut SqlResultColumns)]
+                             [rows : (Mut SqlResultRows)]
+                             [err : (Mut (Slice u8 ecap))] [ecap : u64]) -> i32
+  (let ([def-colls (sql-collations)])
+    (handle
+      (br-exec-stmt! eng is_ro has_tx kind tname tn rname rn
+                     if_not_exists if_exists src_is_snap force? expires_sec conflict
+                     cols rows err ecap)
+      [(BrExecSql sq sn)
+       (if (> sn 0) (mvcc_br_exec_sql db (unsafe (slice-as-ptr sq))) 0)]
+      [(BrCommitLock lock?)
+       (mvcc_br_commit_lock db lock?)]
+      [(BrReloadCatalog)
+       (mvcc_br_reload_catalog db)]
+      [(BrWallMs)
+       (sqlite_obj_wall_ms)]
+      [(BrGetDbErrmsg eb)
+       (mvcc_br_get_errmsg db eb)]
+      [(BrApplyRowOp op out-existed ebuf ec)
+       (var [tid : u32 0])
+       (var [tm-p : (Ptr SqlTable) (unsafe (null-ptr SqlTable))])
+       (var [idxs-p : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [tx-p : (Ptr TxState) (unsafe (null-ptr TxState))])
+       (var [colls-p : (Ptr SqlCollations) (unsafe (null-ptr SqlCollations))])
+       (var [intr-p : (Ptr u8) (unsafe (null-ptr u8))])
+       (let ([found (with-view ([tnb op -> table-name])
+                      (let-view ([(ts tl) (bytes-slice tnb)])
+                        (if (> tl 0)
+                            (mvcc_br_lookup_table db (unsafe (slice-as-ptr ts))
+                                                  tid tm-p idxs-p tx-p colls-p intr-p)
+                            #f)))])
+         (if (not found)
+             -99
+             (unsafe
+               (if (or (ptr-null? tm-p) (ptr-null? idxs-p) (ptr-null? tx-p))
+                   1
+                   (let ([tx-sl (slice-from-raw-parts tx-p 1)]
+                         [tm-sl (slice-from-raw-parts tm-p 1)]
+                         [idxs-sl (slice-from-raw-parts idxs-p 1)])
+                     (let-view ([tm-r (slice-at tm-sl 0)]
+                                [idxs-r (slice-at idxs-sl 0)]
+                                [colls-r (raw-or-default-ref #:types (SqlCollations) colls-p def-colls)])
+                       (let-view #:mut ([tx-r (slice-at tx-sl 0)])
+                         (handle
+                           (br-apply-row-with-table! eng op tid tm-r idxs-r tx-r colls-r
+                                                     out-existed ebuf ec)
+                           [(WriteInterrupted) (sqlite-interrupted? intr-p)]
+                           [(SqlCollate a ao an b bo bn cl) (custom-collate a ao an b bo bn cl)]))))))))])))
+
+;; ============================================================================
+;; Unified FTS, Vector & Hybrid Search Execution Engine (sql-search-engine.rkt)
+;; ============================================================================
+
+(export-c (mvcc_se_cache_new) -> (Box SqlSearchCache)
+  (box-new (sql-search-cache-new)))
+
+(export-c (mvcc_se_cache_free [c : (Box SqlSearchCache)]) -> Unit
+  (ignore c))
+
+(export-c (mvcc_se_cat_find_index [indexes : (Ref SqlIndexes)]
+                                  [name : (Ref (Slice u8 nlen))] [nlen : u64]
+                                  [is_vec : bool]) -> i32
+  (sql-search-cat-find-index indexes name nlen is_vec))
+
+(export-c (mvcc_se_fts_row_tx_op [tx : (Mut TxState)] [im : (Ref SqlIndex)]
+                                 [row : (Ref (Slice SqlResultCell nc))] [nc : u64]
+                                 [rowid : i64] [is_del : bool]) -> i32
+  (sql-fts-row-tx-op! tx im row nc rowid is_del))
+
+(export-c (mvcc_se_fts_row_build_add [build : (Mut IndexBuild)] [im : (Ref SqlIndex)]
+                                     [row : (Ref (Slice SqlResultCell nc))] [nc : u64]
+                                     [rowid : i64]) -> i32
+  (sql-fts-row-build-add! build im row nc rowid))
+
+(export-c (mvcc_se_vec_extract_f32 [v : (Ref SqlResultCell)] [out : (Mut Bytes)]) -> i32
+  (sql-vec-extract-f32-bytes! v out))
+
+(export-c (mvcc_se_vec_row_tx_insert [tx : (Mut TxState)] [im : (Ref SqlIndex)]
+                                     [row : (Ref (Slice SqlResultCell nc))] [nc : u64]
+                                     [rowid : i64]) -> i32
+  (sql-vec-row-tx-insert! tx im row nc rowid))
+
+(export-c (mvcc_se_vec_row_tx_delete [tx : (Mut TxState)] [im : (Ref SqlIndex)]
+                                     [rowid : i64]) -> i32
+  (sql-vec-row-tx-delete! tx im rowid))
+
+(export-c (mvcc_se_vec_row_ivf_add [b : (Mut IvfBuilder)] [im : (Ref SqlIndex)]
+                                   [row : (Ref (Slice SqlResultCell nc))] [nc : u64]
+                                   [rowid : i64]) -> i32
+  (sql-vec-row-ivf-add! b im row nc rowid))
+
+(export-c (mvcc_se_fts_run_tx [cache : (Mut SqlSearchCache)] [sdb_tag : u64]
+                              [tx : (Mut TxState)] [im : (Ref SqlIndex)]
+                              [tm : (Ref SqlTable)] [has_tm : bool] [tid : u32]
+                              [q : (Ref (Slice u8 qlen))] [qlen : u64]
+                              [k1 : f64] [b : f64]
+                              [req_limit : u64] [reuse_limited : bool]
+                              [out_slot : (Mut i64)]
+                              [err : (Mut (Slice u8 ecap))] [ecap : u64]) -> i32
+  (sql-fts-run-and-cache-tx! cache sdb_tag tx im tm has_tm tid q qlen k1 b
+                             req_limit reuse_limited out_slot err ecap))
+
+(export-c (mvcc_se_fts_run_eng [cache : (Mut SqlSearchCache)] [sdb_tag : u64]
+                               [eng : (Ref DbEngine)] [im : (Ref SqlIndex)]
+                               [tm : (Ref SqlTable)] [has_tm : bool] [tid : u32]
+                               [q : (Ref (Slice u8 qlen))] [qlen : u64]
+                               [k1 : f64] [b : f64]
+                               [req_limit : u64] [reuse_limited : bool]
+                               [out_slot : (Mut i64)]
+                               [err : (Mut (Slice u8 ecap))] [ecap : u64]) -> i32
+  (sql-fts-run-and-cache-eng! cache sdb_tag eng im tm has_tm tid q qlen k1 b
+                              req_limit reuse_limited out_slot err ecap))
+
+(export-c (mvcc_se_fts_lookup [cache : (Ref SqlSearchCache)] [slot : i64] [rowid : i64]
+                              [out_score : (Mut f64)] [out_rank : (Mut i64)]) -> bool
+  (sql-fts-slot-lookup cache slot rowid out_score out_rank))
+
+(export-c (mvcc_se_fts_rids [cache : (Ref SqlSearchCache)] [slot : i64]) -> (Box SqlRowidList)
+  (box-new (sql-fts-slot-rids cache slot)))
+
+(export-c (mvcc_se_vec_search_raw_tx [tx : (Mut TxState)] [im : (Ref SqlIndex)]
+                                     [tm : (Ref SqlTable)] [has_tm : bool] [tid : u32]
+                                     [q : (Ref (Slice u8 qlen))] [qlen : u64]
+                                     [k : u64] [eff_np : u32]
+                                     [out_rc : (Mut i32)]
+                                     [err : (Mut (Slice u8 ecap))] [ecap : u64]) -> (Box SqlVecHitList)
+  (box-new (sql-vec-search-raw-tx! tx im tm has_tm tid q qlen k eff_np out_rc err ecap)))
+
+(export-c (mvcc_se_vec_search_raw_eng [eng : (Ref DbEngine)] [im : (Ref SqlIndex)]
+                                      [tm : (Ref SqlTable)] [has_tm : bool] [tid : u32]
+                                      [q : (Ref (Slice u8 qlen))] [qlen : u64]
+                                      [k : u64] [eff_np : u32]
+                                      [out_rc : (Mut i32)]
+                                      [err : (Mut (Slice u8 ecap))] [ecap : u64]) -> (Box SqlVecHitList)
+  (box-new (sql-vec-search-raw-eng! eng im tm has_tm tid q qlen k eff_np out_rc err ecap)))
+
+(export-c (mvcc_se_vec_run_tx [cache : (Mut SqlSearchCache)] [sdb_tag : u64]
+                              [tx : (Mut TxState)] [im : (Ref SqlIndex)]
+                              [tm : (Ref SqlTable)] [has_tm : bool] [tid : u32]
+                              [q : (Ref (Slice u8 qlen))] [qlen : u64]
+                              [k : u64] [req_np : u32]
+                              [out_slot : (Mut i64)]
+                              [err : (Mut (Slice u8 ecap))] [ecap : u64]) -> i32
+  (sql-vec-run-and-cache-tx! cache sdb_tag tx im tm has_tm tid q qlen k req_np out_slot err ecap))
+
+(export-c (mvcc_se_vec_run_eng [cache : (Mut SqlSearchCache)] [sdb_tag : u64]
+                               [eng : (Ref DbEngine)] [im : (Ref SqlIndex)]
+                               [tm : (Ref SqlTable)] [has_tm : bool] [tid : u32]
+                               [q : (Ref (Slice u8 qlen))] [qlen : u64]
+                               [k : u64] [req_np : u32]
+                               [out_slot : (Mut i64)]
+                               [err : (Mut (Slice u8 ecap))] [ecap : u64]) -> i32
+  (sql-vec-run-and-cache-eng! cache sdb_tag eng im tm has_tm tid q qlen k req_np out_slot err ecap))
+
+(export-c (mvcc_se_vec_lookup [cache : (Ref SqlSearchCache)] [slot : i64] [rowid : i64]
+                              [out_dist : (Mut f64)] [out_rank : (Mut i64)]) -> bool
+  (sql-vec-slot-lookup cache slot rowid out_dist out_rank))
+
+(export-c (mvcc_se_vec_rids [cache : (Ref SqlSearchCache)] [slot : i64]) -> (Box SqlRowidList)
+  (box-new (sql-vec-slot-rids cache slot)))
+
+(export-c (mvcc_se_vec_find_any_k [cache : (Ref SqlSearchCache)] [sdb_tag : u64]
+                                  [idx_id : i32] [q : (Ref (Slice u8 qlen))] [qlen : u64]
+                                  [rowid : i64] [out_dist : (Mut f64)]) -> bool
+  (sql-vec-find-any-k-lookup cache sdb_tag idx_id q qlen rowid out_dist))
+
+(export-c (mvcc_se_vec_exact_dist_tx [tx : (Mut TxState)] [tm : (Ref SqlTable)]
+                                     [im : (Ref SqlIndex)] [tid : u32] [rowid : i64]
+                                     [q : (Ref (Slice u8 qlen))] [qlen : u64]
+                                     [out_dist : (Mut f64)]
+                                     [err : (Mut (Slice u8 ecap))] [ecap : u64]) -> i32
+  (sql-vec-exact-row-dist-tx! tx tm im tid rowid q qlen out_dist err ecap))
+
+(export-c (mvcc_se_vec_exact_dist_eng [eng : (Ref DbEngine)] [tm : (Ref SqlTable)]
+                                      [im : (Ref SqlIndex)] [tid : u32] [rowid : i64]
+                                      [q : (Ref (Slice u8 qlen))] [qlen : u64]
+                                      [out_dist : (Mut f64)]
+                                      [err : (Mut (Slice u8 ecap))] [ecap : u64]) -> i32
+  (sql-vec-exact-row-dist-eng! eng tm im tid rowid q qlen out_dist err ecap))
+
+(export-c (mvcc_se_hitlist_new [cap : u64]) -> (Box SqlVecHitList)
+  (box-new (sql-vec-hitlist-new cap)))
+
+(export-c (mvcc_se_hitlist_free [hl : (Box SqlVecHitList)]) -> Unit
+  (ignore hl))
+
+(export-c (mvcc_se_hitlist_clear [hl : (Mut SqlVecHitList)]) -> Unit
+  (with-view #:mut ([hs hl -> hits]) (vec-clear! hs)))
+
+(export-c (mvcc_se_hitlist_len [hl : (Ref SqlVecHitList)]) -> u64
+  (with-view ([hs hl -> hits]) (vec-len hs)))
+
+(export-c (mvcc_se_hitlist_get [hl : (Ref SqlVecHitList)] [idx : u64]
+                               [out_rid : (Mut i64)] [out_dist : (Mut f64)]) -> bool
+  (with-view ([hs hl -> hits])
+    (let-view ([(xs n) (vec-slice hs)])
+      (if (< idx n)
+          (let ([h (slice-ref xs idx)])
+            (mut-set! out_rid (field h rowid))
+            (mut-set! out_dist (field h dist))
+            #t)
+          #f))))
+
+(export-c (mvcc_se_hitlist_push [hl : (Mut SqlVecHitList)] [rowid : i64] [dist : f64]) -> Unit
+  (with-view #:mut ([hs hl -> hits])
+    (vec-push! hs (VecCacheHit rowid dist 0))))
+
+(export-c (mvcc_se_cache_put_hitlist [cache : (Mut SqlSearchCache)] [sdb_tag : u64]
+                                     [idx_id : i32] [eff_np : u32] [k : u64]
+                                     [q : (Ref (Slice u8 qlen))] [qlen : u64]
+                                     [hl : (Box SqlVecHitList)]) -> i64
+  (var [unboxed : SqlVecHitList (box-unbox hl)])
+  (let ([hs (replace-field! unboxed hits (vec-new #:types (VecCacheHit)))])
+    (sql-vec-cache-put-hits! cache sdb_tag idx_id eff_np k q qlen hs)))
+
+(export-c (mvcc_se_prefilter_score [cache : (Mut SqlSearchCache)] [sdb_tag : u64]
+                                   [im : (Ref SqlIndex)]
+                                   [q : (Ref (Slice u8 qlen))] [qlen : u64]
+                                   [k : u64] [req_np : u32]
+                                   [vec_active : bool] [fts_slot : i64]
+                                   [rel_rows : (Mut SqlResultRows)]
+                                   [out_rows : (Mut SqlResultRows)]) -> Unit
+  (sql-vec-prefilter-score-and-transfer! cache sdb_tag im q qlen k req_np vec_active fts_slot rel_rows out_rows))
+
+(export-c (mvcc_se_hybrid_union_rids [cache : (Ref SqlSearchCache)]
+                                     [fts_slot : i64] [vec_slot : i64]) -> (Box SqlRowidList)
+  (box-new (sql-search-hybrid-union-rids cache fts_slot vec_slot)))
+
+(export-c (mvcc_se_ridlist_free [rl : (Box SqlRowidList)]) -> Unit
+  (ignore rl))
+
+(export-c (mvcc_se_ridlist_data [rl : (Ref SqlRowidList)] [out_len : (Mut u64)]) -> (Ptr i64)
+  (with-view ([rs rl -> rids])
+    (let-view ([(s n) (vec-slice rs)])
+      (mut-set! out_len n)
+      (if (> n 0) (unsafe (slice-as-ptr s)) (unsafe (null-ptr i64))))))
+
+;; ============================================================================
+;; 0-Unsafe Savepoint Stack & Multi-DB DML Marks (`sqlite/sql-savepoints.rkt`)
+;; ============================================================================
+
+(import-c (mvcc_sp_release_cat [tok : u64]) -> Unit)
+
+(export-c (mvcc_sp_new) -> (Box SqlSavepoints)
+  (box-new (sql-savepoints-new)))
+
+(export-c (mvcc_sp_free [sp : (Box SqlSavepoints)]) -> Unit
+  (var [s : SqlSavepoints (box-unbox sp)])
+  (handle
+    (sql-savepoints-pop-from! s 0)
+    [(SpReleaseCat tok) (mvcc_sp_release_cat tok)]))
+
+(export-c (mvcc_sp_len [sp : (Ref SqlSavepoints)]) -> i32
+  (sql-savepoints-len sp))
+
+(export-c (mvcc_sp_push [sp : (Mut SqlSavepoints)]
+                        [name : (Ref (Slice u8 n))] [n : u64]
+                        [implicit_tx : bool]) -> Unit
+  (sql-savepoints-push! sp name n implicit_tx))
+
+(export-c (mvcc_sp_mark [sp : (Mut SqlSavepoints)] [slot : i32]
+                        [tx : (Ref TxState)] [cat_tok : u64]) -> Unit
+  (sql-savepoints-mark! sp slot tx cat_tok))
+
+(export-c (mvcc_sp_find [sp : (Ref SqlSavepoints)]
+                        [name : (Ref (Slice u8 n))] [n : u64]) -> i32
+  (sql-savepoints-find sp name n))
+
+(export-c (mvcc_sp_is_implicit [sp : (Ref SqlSavepoints)] [idx : i32]) -> bool
+  (sql-savepoints-is-implicit? sp idx))
+
+(export-c (mvcc_sp_pop_from [sp : (Mut SqlSavepoints)] [from_idx : i32]) -> Unit
+  (handle
+    (sql-savepoints-pop-from! sp from_idx)
+    [(SpReleaseCat tok) (mvcc_sp_release_cat tok)]))
+
+(export-c (mvcc_sp_rollback_slot [sp : (Ref SqlSavepoints)] [idx : i32] [slot : i32]
+                                 [eng : (Ref DbEngine)] [tx : (Mut TxState)]) -> u64
+  (sql-savepoints-rollback-slot! sp idx slot eng tx))
+
+(export-c (mvcc_stmt_marks_new) -> (Box SqlStmtMarks)
+  (box-new (sql-stmt-marks-new)))
+
+(export-c (mvcc_stmt_marks_free [sm : (Box SqlStmtMarks)]) -> Unit
+  (ignore sm))
+
+(export-c (mvcc_stmt_marks_clear [sm : (Mut SqlStmtMarks)]) -> Unit
+  (sql-stmt-marks-clear! sm))
+
+(export-c (mvcc_stmt_marks_capture [sm : (Mut SqlStmtMarks)] [slot : i32]
+                                   [tx : (Ref TxState)]) -> Unit
+  (sql-stmt-marks-capture! sm slot tx))
+
+(export-c (mvcc_stmt_marks_rollback [sm : (Ref SqlStmtMarks)] [slot : i32]
+                                    [tx : (Mut TxState)]) -> Unit
+  (sql-stmt-marks-rollback! sm slot tx))
+
+;; ============================================================================
+;; Cooperative Per-Thread Worker & Async Fiber Scheduler (`sqlite/sql-worker.rkt`)
+;; ============================================================================
+
+(export-c (mvcc_worker_create [yield_quantum : u32]) -> (Ptr u8)
+  (unsafe (ptr-cast u8 (sql-worker-create yield_quantum))))
+
+(export-c (mvcc_worker_create_async [yield_quantum : u32] [fiber_stack_bytes : u64]) -> (Ptr u8)
+  (unsafe (ptr-cast u8 (sql-worker-create-async yield_quantum fiber_stack_bytes))))
+
+(export-c (mvcc_worker_set_wake_cb [worker : (Ptr u8)]
+                                   [cb : (CFn ((Ptr u8)) -> Unit)]
+                                   [user_data : (Ptr u8)]) -> Unit
+  (sql-worker-set-wake-cb! (unsafe (ptr-cast SqlWorker worker)) cb user_data))
+
+(export-c (mvcc_worker_destroy [worker : (Ptr u8)]) -> Unit
+  (sql-worker-destroy! (unsafe (ptr-cast SqlWorker worker))))
+
+(export-c (mvcc_worker_tick [worker : (Ptr u8)]) -> i32
+  (sql-worker-tick! (unsafe (ptr-cast SqlWorker worker))))
+
+(export-c (mvcc_worker_run [worker : (Ptr u8)] [max_ticks : u32]) -> i32
+  (sql-worker-run! (unsafe (ptr-cast SqlWorker worker)) max_ticks))
+
+(export-c (mvcc_worker_yield_count [worker : (Ptr u8)]) -> u64
+  (sql-worker-yield-count (unsafe (ptr-cast SqlWorker worker))))
+
+(export-c (mvcc_worker_poll [worker : (Ptr u8)] [timeout_ms : i32]) -> i32
+  (sql-worker-poll! (unsafe (ptr-cast SqlWorker worker)) timeout_ms))
+
+(export-c (mvcc_worker_next_ready [worker : (Ptr u8)]) -> (Ptr u8)
+  (unsafe (ptr-cast u8 (sql-worker-next-ready! (unsafe (ptr-cast SqlWorker worker))))))
+
+(export-c (mvcc_worker_wait_count [worker : (Ptr u8)]) -> u64
+  (sql-worker-wait-count (unsafe (ptr-cast SqlWorker worker))))
+
+(export-c (mvcc_worker_ready_count [worker : (Ptr u8)]) -> u64
+  (sql-worker-ready-count (unsafe (ptr-cast SqlWorker worker))))
+
+(export-c (mvcc_worker_io_wait_count [worker : (Ptr u8)]) -> u64
+  (sql-worker-io-wait-count (unsafe (ptr-cast SqlWorker worker))))
+
+(export-c (mvcc_worker_run_yield_vdbe [worker : (Ptr u8)] [iterations : u64]
+                                      [out_yields : (Ptr u64)]) -> i64
+  (sql-worker-run-yield-vdbe! (unsafe (ptr-cast SqlWorker worker)) iterations out_yields vdbe-yield-sum-1-to-n))
+
+(export-c (mvcc_wstmt_new [ps : (Ptr u8)] [worker : (Ptr u8)]
+                          [is_object : bool]) -> (Ptr u8)
+  (unsafe (ptr-cast u8 (sql-wstmt-new ps (unsafe (ptr-cast SqlWorker worker)) is_object))))
+
+(export-c (mvcc_wstmt_bind_null [stmt : (Ptr u8)] [idx : i32]) -> i32
+  (sql-wstmt-bind-null (unsafe (ptr-cast SqlWorkerStmt stmt)) idx))
+
+(export-c (mvcc_wstmt_bind_int64 [stmt : (Ptr u8)] [idx : i32] [val : i64]) -> i32
+  (sql-wstmt-bind-int64 (unsafe (ptr-cast SqlWorkerStmt stmt)) idx val))
+
+(export-c (mvcc_wstmt_bind_double [stmt : (Ptr u8)] [idx : i32] [val : f64]) -> i32
+  (sql-wstmt-bind-double (unsafe (ptr-cast SqlWorkerStmt stmt)) idx val))
+
+(export-c (mvcc_wstmt_bind_text [stmt : (Ptr u8)] [idx : i32]
+                                [val : (Ptr u8)] [n_bytes : i32]) -> i32
+  (sql-wstmt-bind-text (unsafe (ptr-cast SqlWorkerStmt stmt)) idx val n_bytes))
+
+(export-c (mvcc_wstmt_bind_blob [stmt : (Ptr u8)] [idx : i32]
+                                [val : (Ptr u8)] [n_bytes : i32]) -> i32
+  (sql-wstmt-bind-blob (unsafe (ptr-cast SqlWorkerStmt stmt)) idx val n_bytes))
+
+(export-c (mvcc_wstmt_bind_bool [stmt : (Ptr u8)] [idx : i32] [val : i32]) -> i32
+  (sql-wstmt-bind-bool (unsafe (ptr-cast SqlWorkerStmt stmt)) idx val))
+
+(export-c (mvcc_wstmt_bind_uuid [stmt : (Ptr u8)] [idx : i32] [uuid16 : (Ptr u8)]) -> i32
+  (sql-wstmt-bind-uuid (unsafe (ptr-cast SqlWorkerStmt stmt)) idx uuid16))
+
+(export-c (mvcc_wstmt_bind_json [stmt : (Ptr u8)] [idx : i32]
+                                [json : (Ptr u8)] [n_bytes : i32]) -> i32
+  (sql-wstmt-bind-json (unsafe (ptr-cast SqlWorkerStmt stmt)) idx json n_bytes))
+
+(export-c (mvcc_wstmt_bind_array_json [stmt : (Ptr u8)] [idx : i32]
+                                      [json : (Ptr u8)] [n_bytes : i32]) -> i32
+  (sql-wstmt-bind-array-json (unsafe (ptr-cast SqlWorkerStmt stmt)) idx json n_bytes))
+
+(export-c (mvcc_wstmt_step [stmt : (Ptr u8)]) -> i32
+  (sql-wstmt-step! (unsafe (ptr-cast SqlWorkerStmt stmt))))
+
+(export-c (mvcc_wstmt_step_blocking [stmt : (Ptr u8)]) -> i32
+  (sql-wstmt-step-blocking! (unsafe (ptr-cast SqlWorkerStmt stmt))))
+
+(export-c (mvcc_wstmt_reset [stmt : (Ptr u8)]) -> i32
+  (sql-wstmt-reset! (unsafe (ptr-cast SqlWorkerStmt stmt))))
+
+(export-c (mvcc_wstmt_finalize [stmt : (Ptr u8)]) -> i32
+  (sql-wstmt-finalize! (unsafe (ptr-cast SqlWorkerStmt stmt))))
+
+(export-c (mvcc_wstmt_column_count [stmt : (Ptr u8)]) -> i32
+  (sql-wstmt-column-count (unsafe (ptr-cast SqlWorkerStmt stmt))))
+
+(export-c (mvcc_wstmt_column_name [stmt : (Ptr u8)] [col : i32]) -> (Ptr u8)
+  (sql-wstmt-column-name (unsafe (ptr-cast SqlWorkerStmt stmt)) col))
+
+(export-c (mvcc_wstmt_column_type [stmt : (Ptr u8)] [col : i32]) -> i32
+  (sql-wstmt-column-type (unsafe (ptr-cast SqlWorkerStmt stmt)) col))
+
+(export-c (mvcc_wstmt_column_subtype [stmt : (Ptr u8)] [col : i32]) -> u32
+  (sql-wstmt-column-subtype (unsafe (ptr-cast SqlWorkerStmt stmt)) col))
+
+(export-c (mvcc_wstmt_column_bool [stmt : (Ptr u8)] [col : i32]) -> i32
+  (sql-wstmt-column-bool (unsafe (ptr-cast SqlWorkerStmt stmt)) col))
+
+(export-c (mvcc_wstmt_column_uuid [stmt : (Ptr u8)] [col : i32] [out16 : (Ptr u8)]) -> i32
+  (sql-wstmt-column-uuid (unsafe (ptr-cast SqlWorkerStmt stmt)) col out16))
+
+(export-c (mvcc_wstmt_column_int64 [stmt : (Ptr u8)] [col : i32]) -> i64
+  (sql-wstmt-column-int64 (unsafe (ptr-cast SqlWorkerStmt stmt)) col))
+
+(export-c (mvcc_wstmt_column_double [stmt : (Ptr u8)] [col : i32]) -> f64
+  (sql-wstmt-column-double (unsafe (ptr-cast SqlWorkerStmt stmt)) col))
+
+(export-c (mvcc_wstmt_column_text [stmt : (Ptr u8)] [col : i32]) -> (Ptr u8)
+  (sql-wstmt-column-text (unsafe (ptr-cast SqlWorkerStmt stmt)) col))
+
+(export-c (mvcc_wstmt_column_blob [stmt : (Ptr u8)] [col : i32]) -> (Ptr u8)
+  (sql-wstmt-column-blob (unsafe (ptr-cast SqlWorkerStmt stmt)) col))
+
+(export-c (mvcc_wstmt_column_bytes [stmt : (Ptr u8)] [col : i32]) -> i32
+  (sql-wstmt-column-bytes (unsafe (ptr-cast SqlWorkerStmt stmt)) col))
+
+(export-c (mvcc_wstmt_column_text_span [stmt : (Ptr u8)] [col : i32]
+                                       [out_ptr : (Ptr (Ptr u8))] [out_len : (Ptr u64)]) -> i32
+  (sql-wstmt-column-text-span (unsafe (ptr-cast SqlWorkerStmt stmt)) col out_ptr out_len))
+
+;; ============================================================================
+;; Expression Equivalence, sqlite_master Materialization & Column Origin Meta
+;; ============================================================================
+
+(export-c (mvcc_expr_same_group_ref [a : (Ptr SqlExpr)] [b : (Ptr SqlExpr)]) -> bool
+  (unsafe
+    (when (or (ptr-null? a) (ptr-null? b)) (return #f))
+    (when (= (ptr-to-int a) (ptr-to-int b)) (return #t))
+    (let ([sa (slice-from-raw-parts a 1)] [sb (slice-from-raw-parts b 1)])
+      (let-view ([ea (slice-at sa 0)] [eb (slice-at sb 0)])
+        (sql-expr-same-group-ref? ea eb)))))
+
+(export-c (mvcc_expr_struct_eq [a : (Ptr SqlExpr)] [b : (Ptr SqlExpr)]) -> bool
+  (unsafe
+    (when (or (ptr-null? a) (ptr-null? b)) (return #f))
+    (when (= (ptr-to-int a) (ptr-to-int b)) (return #t))
+    (let ([sa (slice-from-raw-parts a 1)] [sb (slice-from-raw-parts b 1)])
+      (let-view ([ea (slice-at sa 0)] [eb (slice-at sb 0)])
+        (sql-expr-struct-eq? ea eb)))))
+
+(export-c (mvcc_master_init_cols [cols : (Mut SqlResultColumns)]
+                                 [alias : (Ref (Slice u8 al))] [al : u64] [has_alias : bool]
+                                 [add_hidden_rowid : bool]) -> Unit
+  (sql-master-init-cols! cols alias al has_alias add_hidden_rowid))
+
+(export-c (mvcc_master_push_table [rows : (Mut SqlResultRows)]
+                                  [tm : (Ref SqlTable)] [table_id : i32] [slot_idx : i32]
+                                  [add_hidden_rowid : bool]) -> Unit
+  (sql-master-push-table! rows tm table_id slot_idx add_hidden_rowid))
+
+(export-c (mvcc_master_push_schema_objs [rows : (Mut SqlResultRows)]
+                                        [indexes : (Ref SqlIndexes)]
+                                        [triggers : (Ref SqlDefinitions)]
+                                        [views : (Ref SqlDefinitions)]
+                                        [add_hidden_rowid : bool]) -> Unit
+  (sql-master-push-schema-objs! rows indexes triggers views add_hidden_rowid))
+
+(import-c (mvcc_meta_resolve_obj [db : (Ptr u8)]
+                                 [schema : (Ptr u8)] [name : (Ptr u8)]
+                                 [want_views : bool]
+                                 [out_kind : (Mut i32)]
+                                 [out_db : (Mut (Ptr u8))]) -> u64)
+
+(define-fn (cstr-raw-ptr [s : (Ref CString)]) -> (Ptr u8) #:inline always
+  (if (cstring-null? s)
+      (unsafe (null-ptr u8))
+      (let-view ([(xs _n) (cstring-view s)]) (unsafe (slice-as-ptr xs)))))
+
+(define-fn (copy-cstr-ptr-to-bytes! [p : (Ptr u8)] [dst : (Mut Bytes)]) -> Unit
+  (bytes-clear! dst)
+  (unsafe
+    (when (ptr-null? p) (return))
+    (loop ([i : u64 0])
+      (when (< i 256)
+        (let ([b (ptr-read (ptr-add p i))])
+          (when (!= b 0)
+            (bytes-push! dst b)
+            (recur (+! i 1))))))))
+
+(export-c (mvcc_stmt_resolve_col_meta [db : (Ptr u8)] [st : (Ref SqlStatement)]
+                                      [out : (Mut SqlStmtMeta)]) -> Unit
+  (handle
+    (sql-stmt-resolve-col-meta! st out)
+    [(MetaResolve schema name want-views out-kind out-db)
+     (var [dbp : (Ptr u8) (unsafe (null-ptr u8))])
+     (let ([tok (mvcc_meta_resolve_obj db (cstr-raw-ptr schema) (cstr-raw-ptr name)
+                                       want-views out-kind dbp)])
+       (copy-cstr-ptr-to-bytes! dbp out-db)
+       tok)]
+    [(MetaPushTableStar tok dbn meta)
+     (unsafe
+       (let ([p (int-to-ptr SqlTable tok)])
+         (when (not (ptr-null? p))
+           (let ([s (slice-from-raw-parts p 1)])
+             (let-view ([tm (slice-at s 0)])
+               (sql-meta-push-table-star! tm dbn meta))))))]
+    [(MetaLookupTableCol tok col dbn out-name meta)
+     (unsafe
+       (let ([p (int-to-ptr SqlTable tok)])
+         (if (ptr-null? p)
+             #f
+             (let ([s (slice-from-raw-parts p 1)])
+               (let-view ([tm (slice-at s 0)])
+                 (sql-meta-push-table-col! tm col dbn out-name meta))))))]
+    [(MetaExpandView tok out-sql out-cols)
+     (unsafe
+       (let ([p (int-to-ptr SqlDefinition tok)])
+         (when (not (ptr-null? p))
+           (let ([s (slice-from-raw-parts p 1)])
+             (let-view ([vm (slice-at s 0)])
+               (with-view ([bsql vm -> body-sql] [vcols vm -> columns])
+                 (let-view ([(bs bn) (bytes-slice bsql)])
+                   (when (> bn 1)
+                     (let-view ([bs0 (sub-slice bs 0 (- bn 1))])
+                       (bytes-append-slice! out-sql bs0 (- bn 1)))))
+                 (let-view ([(cs cn) (vec-slice vcols)])
+                   (for-index ([k cn])
+                     (let-view ([cb (slice-at cs k)])
+                       (let-view ([(cbs cbn) (bytes-slice cb)])
+                         (if (> cbn 0)
+                             (let-view ([cbs0 (sub-slice cbs 0 (- cbn 1))])
+                               (vec-push! out-cols (cstring-copy cbs0 (- cbn 1))))
+                             (vec-push! out-cols (cstring-null)))))))))))))]))
+
+
+;; ============================================================================
+;; Wave 5: AST Correlation Walkers & 0-Unsafe AST Expression Evaluator
+;; ============================================================================
+
+(export-c (mvcc_expr_only_refs_table [e : (Ptr SqlExpr)] [tm : (Ref SqlTable)]
+                                     [lbl : (Ref CString)] [single_from : bool]) -> bool
+  (unsafe
+    (when (ptr-null? e) (return #t))
+    (let ([s (slice-from-raw-parts e 1)])
+      (let-view ([ex (slice-at s 0)])
+        (sql-expr-only-refs-table? ex tm lbl single_from)))))
+
+(import-c (mvcc_corr_resolve_from [env : (Ptr u8)] [name : (Ptr u8)]) -> u64)
+(import-c (mvcc_hoist_get_cache [env : (Ptr u8)] [out_allow : (Mut bool)]
+                                [out_colls : (Mut (Ptr SqlCollations))])
+          -> (Ptr (SqlExecCache NativeExprBinding)))
+(import-c (mvcc_hoist_exec_subq [env : (Ptr u8)] [sc : (Ptr u8)] [subq : (Ref SqlSelect)] [esl : i32]
+                                [out_cols : (Mut SqlResultColumns)]
+                                [out_rows : (Mut SqlResultRows)]) -> i32)
+
+(define-fn (bridge-corr-has-col [tok : u64] [col : (Ref CString)]) -> bool
+  (unsafe
+    (let ([p (int-to-ptr SqlTable tok)])
+      (if (or (ptr-null? p) (cstring-null? col))
+          #f
+          (let ([ts (slice-from-raw-parts p 1)])
+            (let-view ([tm (slice-at ts 0)] [(cs cn) (cstring-view col)])
+              (>= (sql-table-column tm cs cn) 0)))))))
+
+(define-fn (bridge-select-is-correlated? [env : (Ptr u8)] [sq : (Ref SqlSelect)]) -> bool
+  (handle
+    (sql-select-is-correlated? sq)
+    [(CorrResolveFrom name) (mvcc_corr_resolve_from env (cstr-raw-ptr name))]
+    [(CorrTableHasCol tok col) (bridge-corr-has-col tok col)]))
+
+(define-fn (bridge-set-subq-aff! [e : (Ref SqlExpr)] [aff : u8]) -> Unit
+  (unsafe
+    (let ([es (slice-from-raw-parts (ref-as-ptr e) 1)])
+      (let-view #:mut ([me (slice-at es 0)])
+        (set-field! me subq-affinity aff)))))
+
+(define-fn (bridge-cache-scalar-has [cp : (Ptr (SqlExecCache NativeExprBinding))] [key : u64]) -> bool
+  (if (unsafe (ptr-null? cp)) #f
+      (unsafe (let ([cs (slice-from-raw-parts cp 1)])
+                (let-view ([c (slice-at cs 0)]) (sql-hoist-scalar-has? c key))))))
+
+(define-fn (bridge-cache-scalar-put! [cp : (Ptr (SqlExecCache NativeExprBinding))]
+                                     [key : u64] [cell : (Ref SqlResultCell)]) -> Unit
+  (when (not (unsafe (ptr-null? cp)))
+    (unsafe (let ([cs (slice-from-raw-parts cp 1)])
+              (let-view #:mut ([c (slice-at cs 0)])
+                (sql-hoist-scalar-put! c key (sql-cell-clone cell)))))))
+
+(define-fn (bridge-cache-in-has [cp : (Ptr (SqlExecCache NativeExprBinding))] [key : u64]) -> bool
+  (if (unsafe (ptr-null? cp)) #f
+      (unsafe (let ([cs (slice-from-raw-parts cp 1)])
+                (let-view ([c (slice-at cs 0)]) (sql-hoist-in-has? c key))))))
+
+(define-fn (bridge-cache-in-put-rows! [cp : (Ptr (SqlExecCache NativeExprBinding))]
+                                      [key : u64] [aff : u8] [coll : u8] [cs : i32]
+                                      [aff-b : u8] [eff-coll : u8] [rows : (Ref SqlResultRows)]) -> Unit
+  (when (not (unsafe (ptr-null? cp)))
+    (unsafe (let ([csl (slice-from-raw-parts cp 1)])
+              (let-view #:mut ([c (slice-at csl 0)])
+                (handle (sql-hoist-in-from-rows! c key aff coll cs aff-b eff-coll rows)
+                  [(SqlCollate a ao an b bo bn cl) (custom-collate a ao an b bo bn cl)]))))))
+
+(define-fn (bridge-cache-exists-find [cp : (Ptr (SqlExecCache NativeExprBinding))] [key : u64]) -> i32
+  (if (unsafe (ptr-null? cp)) -1
+      (unsafe (let ([cs (slice-from-raw-parts cp 1)])
+                (let-view ([c (slice-at cs 0)]) (sql-hoist-exists-find c key))))))
+
+(define-fn (bridge-cache-exists-put! [cp : (Ptr (SqlExecCache NativeExprBinding))]
+                                     [key : u64] [has : bool]) -> Unit
+  (when (not (unsafe (ptr-null? cp)))
+    (unsafe (let ([cs (slice-from-raw-parts cp 1)])
+              (let-view #:mut ([c (slice-at cs 0)]) (sql-hoist-exists-put! c key has))))))
+
+(define-fn (bridge-hoist-eval-scalar! [env : (Ptr u8)]
+                                      [cp : (Ptr (SqlExecCache NativeExprBinding))]
+                                      [allow : bool] [e : (Ref SqlExpr)]) -> bool
+  (let ([null-sc (unsafe (null-ptr u8))])
+    (handle
+      (sql-hoist-eval-scalar! allow e)
+      [(HoistExprKey xe) (unsafe (ptr-to-int (ref-as-ptr xe)))]
+      [(HoistExecSubq sq esl oc orw) (mvcc_hoist_exec_subq env null-sc sq esl oc orw)]
+      [(HoistSetSubqAff xe aff) (bridge-set-subq-aff! xe aff)]
+      [(HoistSetError code msg n)
+       (mvcc_ev_error env code (if (> n 0) (unsafe (slice-as-ptr msg)) (unsafe (null-ptr u8))) n #f)]
+      [(HoistScalarHas k) (bridge-cache-scalar-has cp k)]
+      [(HoistScalarPut k cell) (bridge-cache-scalar-put! cp k cell)]
+      [(CorrResolveFrom name) (mvcc_corr_resolve_from env (cstr-raw-ptr name))]
+      [(CorrTableHasCol tok col) (bridge-corr-has-col tok col)])))
+
+(define-fn (bridge-hoist-eval-in-set! [env : (Ptr u8)]
+                                      [cp : (Ptr (SqlExecCache NativeExprBinding))]
+                                      [allow : bool] [e : (Ref SqlExpr)]
+                                      [aff : u8] [coll : u8] [cs : i32]) -> bool
+  (let ([null-sc (unsafe (null-ptr u8))])
+    (handle
+      (sql-hoist-eval-in-set! allow e aff coll cs)
+      [(HoistExprKey xe) (unsafe (ptr-to-int (ref-as-ptr xe)))]
+      [(HoistExecSubq sq esl oc orw) (mvcc_hoist_exec_subq env null-sc sq esl oc orw)]
+      [(HoistSetError code msg n)
+       (mvcc_ev_error env code (if (> n 0) (unsafe (slice-as-ptr msg)) (unsafe (null-ptr u8))) n #f)]
+      [(HoistInHas k) (bridge-cache-in-has cp k)]
+      [(HoistInPutRows k a cl cstr ab ecl rs) (bridge-cache-in-put-rows! cp k a cl cstr ab ecl rs)]
+      [(CorrResolveFrom name) (mvcc_corr_resolve_from env (cstr-raw-ptr name))]
+      [(CorrTableHasCol tok col) (bridge-corr-has-col tok col)])))
+
+(define-fn (bridge-hoist-eval-exists! [env : (Ptr u8)]
+                                      [cp : (Ptr (SqlExecCache NativeExprBinding))]
+                                      [allow : bool] [e : (Ref SqlExpr)]) -> i32
+  (let ([null-sc (unsafe (null-ptr u8))])
+    (handle
+      (sql-hoist-eval-exists! allow e)
+      [(HoistExprKey xe) (unsafe (ptr-to-int (ref-as-ptr xe)))]
+      [(HoistExecSubq sq esl oc orw) (mvcc_hoist_exec_subq env null-sc sq esl oc orw)]
+      [(HoistSetError code msg n)
+       (mvcc_ev_error env code (if (> n 0) (unsafe (slice-as-ptr msg)) (unsafe (null-ptr u8))) n #f)]
+      [(HoistExistsFind k) (bridge-cache-exists-find cp k)]
+      [(HoistExistsPut k has) (bridge-cache-exists-put! cp k has)]
+      [(CorrResolveFrom name) (mvcc_corr_resolve_from env (cstr-raw-ptr name))]
+      [(CorrTableHasCol tok col) (bridge-corr-has-col tok col)])))
+
+(define-fn (bridge-pre-hoist-where-cols! [env : (Ptr u8)] [outer_sc : (Ptr u8)]
+                                         [where : (Ref SqlExpr)]
+                                         [cols : (Ref SqlResultColumns)]
+                                         [has_rowid : bool]) -> i32
+  (var [allow : bool #f])
+  (var [colls_p : (Ptr SqlCollations) (unsafe (null-ptr SqlCollations))])
+  (let ([cp (mvcc_hoist_get_cache env allow colls_p)]
+        [null-sc (unsafe (null-ptr u8))]
+        [def-cl (sql-collations)])
+    (when (and allow (not (unsafe (ptr-null? cp))))
+      (unsafe
+        (let-view ([colls (raw-or-default-ref #:types (SqlCollations) colls_p def-cl)])
+          (handle
+            (sql-pre-hoist-where! #t colls #t where)
+            [(HoistExprKey xe) (ptr-to-int (ref-as-ptr xe))]
+            [(HoistExecSubq sq esl oc orw) (mvcc_hoist_exec_subq env null-sc sq esl oc orw)]
+            [(HoistSetSubqAff xe aff) (bridge-set-subq-aff! xe aff)]
+            [(HoistSetError code msg n)
+             (mvcc_ev_error env code (if (> n 0) (slice-as-ptr msg) (null-ptr u8)) n #f)]
+            [(HoistGetErr) (mvcc_sel_cb_get_err env)]
+            [(HoistScalarHas k) (bridge-cache-scalar-has cp k)]
+            [(HoistScalarPut k cell) (bridge-cache-scalar-put! cp k cell)]
+            [(HoistInHas k) (bridge-cache-in-has cp k)]
+            [(HoistInPutRows k a cl cstr ab ecl rs) (bridge-cache-in-put-rows! cp k a cl cstr ab ecl rs)]
+            [(HoistExistsFind k) (bridge-cache-exists-find cp k)]
+            [(HoistExistsPut k has) (bridge-cache-exists-put! cp k has)]
+            [(CorrResolveFrom name) (mvcc_corr_resolve_from env (cstr-raw-ptr name))]
+            [(CorrTableHasCol tok col) (bridge-corr-has-col tok col)]
+            [(ScopeColBind ce out-aff out-coll)
+             (let ([hit (let-view ([(cs cn) (boxed-slice-view (field cols values))])
+                          (sql-scope-find-col cs cn has_rowid (field ce tbl) (field ce col)))])
+               (cond
+                 [(> (field hit status) 0)
+                  (mut-set! out-aff (field hit affinity))
+                  (mut-set! out-coll (field hit collation))
+                  #t]
+                 [(< (field hit status) 0) #f]
+                 [(not (ptr-null? outer_sc))
+                  (mvcc_scope_bind_col outer_sc ce out-aff out-coll)]
+                 [else #f]))]))))
+    (mvcc_sel_cb_get_err env)))
+
+(export-c (mvcc_pre_hoist_where [env : (Ptr u8)] [meta_sc : (Ptr u8)]
+                                [cp : (Ptr (SqlExecCache NativeExprBinding))]
+                                [colls_p : (Ptr SqlCollations)]
+                                [e : (Ref SqlExpr)]) -> Unit
+  (let ([null-sc (unsafe (null-ptr u8))]
+        [def-cl (sql-collations)]
+        [has-sc (not (unsafe (ptr-null? meta_sc)))])
+    (let-view ([colls (raw-or-default-ref #:types (SqlCollations) colls_p def-cl)])
+      (handle
+        (sql-pre-hoist-where! #t colls has-sc e)
+        [(HoistExprKey xe) (unsafe (ptr-to-int (ref-as-ptr xe)))]
+        [(HoistExecSubq sq esl oc orw) (mvcc_hoist_exec_subq env null-sc sq esl oc orw)]
+        [(HoistSetSubqAff xe aff) (bridge-set-subq-aff! xe aff)]
+        [(HoistSetError code msg n)
+         (mvcc_ev_error env code (if (> n 0) (unsafe (slice-as-ptr msg)) (unsafe (null-ptr u8))) n #f)]
+        [(HoistGetErr) (mvcc_sel_cb_get_err env)]
+        [(HoistScalarHas k) (bridge-cache-scalar-has cp k)]
+        [(HoistScalarPut k cell) (bridge-cache-scalar-put! cp k cell)]
+        [(HoistInHas k) (bridge-cache-in-has cp k)]
+        [(HoistInPutRows k a cl cstr ab ecl rs) (bridge-cache-in-put-rows! cp k a cl cstr ab ecl rs)]
+        [(HoistExistsFind k) (bridge-cache-exists-find cp k)]
+        [(HoistExistsPut k has) (bridge-cache-exists-put! cp k has)]
+        [(CorrResolveFrom name) (mvcc_corr_resolve_from env (cstr-raw-ptr name))]
+        [(CorrTableHasCol tok col) (bridge-corr-has-col tok col)]
+        [(ScopeColBind ce out-aff out-coll) (mvcc_scope_bind_col meta_sc ce out-aff out-coll)]))))
+
+(import-c (mvcc_ev_col [sc : (Ptr u8)] [e : (Ref SqlExpr)] [out : (Mut SqlResultCell)]) -> i32)
+(import-c (mvcc_ev_agg_win [env : (Ptr u8)] [e : (Ref SqlExpr)] [out : (Mut SqlResultCell)]) -> bool)
+(import-c (mvcc_ev_cb_subq_depth [env : (Ptr u8)] [depth : i32]) -> i32)
+(import-c (mvcc_ev_subq_lhs [env : (Ptr u8)] [sc : (Ptr u8)] [e : (Ref SqlExpr)]
+                            [out_cell : (Mut SqlResultCell)] [out_aff : (Mut u8)]
+                            [out_coll : (Mut u8)] [out_cs : (Mut i32)]) -> i32)
+(import-c (mvcc_ev_exists_fast [env : (Ptr u8)] [sc : (Ptr u8)] [e : (Ref SqlExpr)]
+                               [out_found : (Mut i32)]) -> i32)
+(import-c (mvcc_ev_special [env : (Ptr u8)] [sc : (Ptr u8)] [e : (Ref SqlExpr)]
+                           [args : (Ptr SqlResultCell)] [argc : u64]
+                           [depth : i32] [out : (Mut SqlResultCell)]) -> i32)
+(import-c (mvcc_ev_special2 [env : (Ptr u8)] [sc : (Ptr u8)] [e : (Ref SqlExpr)]
+                            [a0 : (Ref SqlResultCell)] [a1 : (Ref SqlResultCell)]
+                            [depth : i32] [out : (Mut SqlResultCell)]) -> i32)
+(import-c (mvcc_ev_error [env : (Ptr u8)] [code : i32] [msg : (Ptr u8)] [n : u64]
+                         [rollback : bool]) -> Unit)
+
+(define-fn (bridge-eval-subq! [env : (Ptr u8)] [sc : (Ptr u8)] [e : (Ref SqlExpr)]
+                              [depth : i32] [out : (Mut SqlResultCell)]) -> bool
+  (let ([saved-depth (mvcc_ev_cb_subq_depth env depth)])
+    (let ([ok
+           (handle
+             (sql-eval-subq! e out)
+             [(SelSetError code msg n)
+              (mvcc_ev_error env code (if (> n 0) (unsafe (slice-as-ptr msg)) (unsafe (null-ptr u8))) n #f)]
+             [(EvSubqEvalLhs xe olhs oaff ocoll ocs)
+              (mvcc_ev_subq_lhs env sc xe olhs oaff ocoll ocs)]
+             [(EvSubqInCache xe aff coll cs lhs oans)
+              (var [allow : bool #f])
+              (var [colls_p : (Ptr SqlCollations) (unsafe (null-ptr SqlCollations))])
+              (let ([cp (mvcc_hoist_get_cache env allow colls_p)]
+                    [key (unsafe (ptr-to-int (ref-as-ptr xe)))])
+                (if (unsafe (ptr-null? cp))
+                    0
+                    (begin
+                      (var [ret : i32 0])
+                      (when (and allow (not (bridge-cache-in-has cp key)))
+                        (ignore (bridge-hoist-eval-in-set! env cp #t xe aff coll cs))
+                        (let ([err (mvcc_sel_cb_get_err env)])
+                          (when (!= err 0) (set! ret (- 0 err)))))
+                      (if (= ret 0)
+                          (unsafe
+                            (let ([csl (slice-from-raw-parts cp 1)])
+                              (let-view #:mut ([cache (slice-at csl 0)])
+                                (if (handle (sql-hoist-in-test! cache key aff coll cs (field xe negated) lhs oans)
+                                      [(SqlCollate a ao an b bo bn cl) (custom-collate a ao an b bo bn cl)])
+                                    1 0))))
+                          ret))))]
+             [(EvSubqExecSelect xe es ocols orows)
+              (let-view ([(sqs sn) (optional-box-view (field xe subq))])
+                (if (> sn 0)
+                    (let-view ([sq (slice-at sqs 0)])
+                      (mvcc_hoist_exec_subq env sc sq es ocols orows))
+                    1))]
+             [(EvSubqExistsProbe xe ohas)
+              (var [allow : bool #f])
+              (var [colls_p : (Ptr SqlCollations) (unsafe (null-ptr SqlCollations))])
+              (let ([cp (mvcc_hoist_get_cache env allow colls_p)]
+                    [key (unsafe (ptr-to-int (ref-as-ptr xe)))])
+                (let ([he (bridge-cache-exists-find cp key)])
+                  (if (>= he 0)
+                      (begin (mut-set! ohas he) 1)
+                      (begin
+                        (var [ff : i32 0])
+                        (let ([fr (mvcc_ev_exists_fast env sc xe ff)])
+                          (cond
+                            [(> fr 0)
+                             (let ([err (mvcc_sel_cb_get_err env)])
+                               (if (!= err 0) (- 0 err) (begin (mut-set! ohas ff) 1)))]
+                            [(and (= fr 0) allow (not (unsafe (ptr-null? cp))))
+                             (let ([he2 (bridge-hoist-eval-exists! env cp #t xe)]
+                                   [err (mvcc_sel_cb_get_err env)])
+                               (cond
+                                 [(!= err 0) (- 0 err)]
+                                 [(>= he2 0) (mut-set! ohas he2) 1]
+                                 [else 0]))]
+                            [else 0]))))))]
+             [(EvSubqScalarHoist xe oval)
+              (var [allow : bool #f])
+              (var [colls_p : (Ptr SqlCollations) (unsafe (null-ptr SqlCollations))])
+              (let ([cp (mvcc_hoist_get_cache env allow colls_p)]
+                    [key (unsafe (ptr-to-int (ref-as-ptr xe)))])
+                (if (unsafe (ptr-null? cp))
+                    0
+                    (let ([hit1 (unsafe
+                                  (let ([csl (slice-from-raw-parts cp 1)])
+                                    (let-view ([cache (slice-at csl 0)])
+                                      (handle
+                                        (let-view ([v (sql-hoist-scalar-at cache key)])
+                                          (mut-set! oval (sql-cell-clone v))
+                                          #t)
+                                        [(CacheMiss) #f]))))])
+                      (if hit1
+                          1
+                          (if allow
+                              (let ([ok-h (bridge-hoist-eval-scalar! env cp #t xe)])
+                                (if ok-h
+                                    (unsafe
+                                      (let ([csl (slice-from-raw-parts cp 1)])
+                                        (let-view ([cache (slice-at csl 0)])
+                                          (if (handle
+                                                (let-view ([v (sql-hoist-scalar-at cache key)])
+                                                  (mut-set! oval (sql-cell-clone v))
+                                                  #t)
+                                                [(CacheMiss) #f])
+                                              1 0))))
+                                    (let ([err (mvcc_sel_cb_get_err env)])
+                                      (if (!= err 0) (- 0 err) 0))))
+                              0)))))]
+             [(EvSubqSetAff xe aff) (bridge-set-subq-aff! xe aff)]
+             [(EvSubqScalarEarlyStop xe)
+              (let-view ([(sqs sn) (optional-box-view (field xe subq))])
+                (and (> sn 0) (let-view ([sq (slice-at sqs 0)]) (field (field sq facts) early-stop))))]
+             [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)])])
+      (ignore (mvcc_ev_cb_subq_depth env saved-depth))
+      ok)))
+
+(define-fn (bridge-benv-udf-mask [benv : (Ref SqlBindEnv)]) -> u64 #:inline always
+  (let ([up (field benv udfs)])
+    (if (unsafe (ptr-null? up))
+        0
+        (unsafe
+          (let ([s (slice-from-raw-parts up 1)])
+            (let-view ([u (slice-at s 0)])
+              (sql-functions-builtin-mask u)))))))
+
+(define-fn (bridge-eval-expr-ast-impl! [env : (Ptr u8)] [sc : (Ptr u8)] [e : (Ref SqlExpr)]
+                                       [benv : (Ref SqlBindEnv)]
+                                       [row0_p : (Ptr SqlResultCell)] [row0_n : u64]
+                                       [row1_p : (Ptr SqlResultCell)] [row1_n : u64]
+                                       [scope_id : u64] [cols_key : u64]
+                                       [rowid0 : i64] [has_rowid0 : bool]
+                                       [rowid1 : i64] [has_rowid1 : bool]
+                                       [has_agg_win : bool] [try_pure : bool]
+                                       [max_len : u64] [depth : i32]
+                                       [out : (Mut SqlResultCell)]) -> bool
+  #:inline always
+  (let ([emp-p (vec-new #:types (SqlResultCell))]
+        [udf-mask (bridge-benv-udf-mask benv)])
+    (let-view ([(row0 n0) (raw-or-empty-slice #:types (SqlResultCell) row0_p row0_n emp-p)]
+               [(row1 n1) (raw-or-empty-slice #:types (SqlResultCell) row1_p row1_n emp-p)]
+               [(pars m-par) (raw-or-empty-slice #:types (SqlResultCell) (field benv params) (field benv nparams) emp-p)])
+      ;; Zero-effect pure fast path (no `handle`, no collation/enum defaults).
+      (when (and try_pure (not has_agg_win))
+        (let ([pctx (SqlEvalCtx scope_id cols_key rowid0 rowid1 max_len udf-mask
+                                has_rowid0 has_rowid1 #f #f #t)])
+          (when (sql-eval-pure-expr! e row0 n0 row1 n1 pars m-par pctx depth out)
+            (return #t))))
+      (let ([def-c (sql-collations)]
+            [def-e (sql-enums-new)]
+            [has-enums-ptr (not (unsafe (ptr-null? (field benv enums))))])
+        (let-view ([colls (raw-or-default-ref #:types (SqlCollations) (field benv colls) def-c)]
+                   [enums (raw-or-default-ref #:types (SqlEnums) (field benv enums) def-e)])
+          (let ([ctx (SqlEvalCtx scope_id cols_key rowid0 rowid1 max_len udf-mask
+                                 has_rowid0 has_rowid1
+                                 (and has-enums-ptr (> (sql-enums-count enums) 0))
+                                 has_agg_win #t)])
+            (handle
+              (sql-eval-expr! e row0 n0 row1 n1 pars m-par colls enums ctx depth out)
+              [(ScopeColBind ce out-aff out-coll) (mvcc_scope_bind_col sc ce out-aff out-coll)]
+              [(SqlCollateSlices xa na xb nb cl) (mvcc_custom_collate xa na xb nb cl)]
+              [(ExtClockMillis) (sqlite_os_unix_millis)]
+              [(ExtLocalOffset sec) (sqlite_os_local_offset_seconds sec)]
+              [(EvalResolveCol ce cout) (mvcc_ev_col sc ce cout)]
+              [(EvalAggOrWin ce cout) (mvcc_ev_agg_win env ce cout)]
+              [(EvalSubq ce d cout) (bridge-eval-subq! env sc ce d cout)]
+              [(EvalCallSpecial ce args argc d cout)
+               (mvcc_ev_special env sc ce
+                                (if (> argc 0) (unsafe (slice-as-ptr args)) (unsafe (null-ptr SqlResultCell)))
+                                argc d cout)]
+              [(EvalCallSpecial2 ce a0 a1 d cout)
+               (mvcc_ev_special2 env sc ce a0 a1 d cout)]
+              [(EvalSetError code msg mn rb)
+               (mvcc_ev_error env code
+                              (if (> mn 0) (unsafe (slice-as-ptr msg)) (unsafe (null-ptr u8)))
+                              mn rb)])))))))
+
+(export-c (mvcc_eval_expr_ast [env : (Ptr u8)] [sc : (Ptr u8)] [e : (Ref SqlExpr)]
+                              [benv : (Ref SqlBindEnv)]
+                              [row0_p : (Ptr SqlResultCell)] [row0_n : u64]
+                              [row1_p : (Ptr SqlResultCell)] [row1_n : u64]
+                              [scope_id : u64] [cols_key : u64]
+                              [rowid0 : i64] [has_rowid0 : bool]
+                              [rowid1 : i64] [has_rowid1 : bool]
+                              [has_agg_win : bool] [max_len : u64] [depth : i32]
+                              [out : (Mut SqlResultCell)]) -> bool
+  (bridge-eval-expr-ast-impl! env sc e benv row0_p row0_n row1_p row1_n
+                              scope_id cols_key rowid0 has_rowid0 rowid1 has_rowid1
+                              has_agg_win #t max_len depth out))
+
+(export-c (mvcc_eval_expr_ast_full [env : (Ptr u8)] [sc : (Ptr u8)] [e : (Ref SqlExpr)]
+                                   [benv : (Ref SqlBindEnv)]
+                                   [row0_p : (Ptr SqlResultCell)] [row0_n : u64]
+                                   [row1_p : (Ptr SqlResultCell)] [row1_n : u64]
+                                   [scope_id : u64] [cols_key : u64]
+                                   [rowid0 : i64] [has_rowid0 : bool]
+                                   [rowid1 : i64] [has_rowid1 : bool]
+                                   [has_agg_win : bool] [max_len : u64] [depth : i32]
+                                   [out : (Mut SqlResultCell)]) -> bool
+  (bridge-eval-expr-ast-impl! env sc e benv row0_p row0_n row1_p row1_n
+                              scope_id cols_key rowid0 has_rowid0 rowid1 has_rowid1
+                              has_agg_win #f max_len depth out))
+
+(export-c (mvcc_eval_where_truthy [env : (Ptr u8)] [sc : (Ptr u8)] [e : (Ref SqlExpr)]
+                                  [benv : (Ref SqlBindEnv)]
+                                  [row0_p : (Ptr SqlResultCell)] [row0_n : u64]
+                                  [row1_p : (Ptr SqlResultCell)] [row1_n : u64]
+                                  [scope_id : u64] [cols_key : u64]
+                                  [rowid0 : i64] [has_rowid0 : bool]
+                                  [rowid1 : i64] [has_rowid1 : bool]
+                                  [has_agg_win : bool] [max_len : u64] [depth : i32]) -> i32
+  (let ([emp-p (vec-new #:types (SqlResultCell))]
+        [udf-mask (bridge-benv-udf-mask benv)])
+    (let-view ([(row0 n0) (raw-or-empty-slice #:types (SqlResultCell) row0_p row0_n emp-p)]
+               [(row1 n1) (raw-or-empty-slice #:types (SqlResultCell) row1_p row1_n emp-p)]
+               [(pars m-par) (raw-or-empty-slice #:types (SqlResultCell) (field benv params) (field benv nparams) emp-p)])
+      ;; Zero-effect pure fast path (no `handle`, no collation/enum defaults).
+      (when (not has_agg_win)
+        (let ([pctx (SqlEvalCtx scope_id cols_key rowid0 rowid1 max_len udf-mask
+                                has_rowid0 has_rowid1 #f #f #t)])
+          (let ([pr (sql-eval-pure-where! e row0 n0 row1 n1 pars m-par pctx depth)])
+            (when (>= pr 0) (return pr)))))
+      (let ([def-c (sql-collations)]
+            [def-e (sql-enums-new)]
+            [has-enums-ptr (not (unsafe (ptr-null? (field benv enums))))])
+        (let-view ([colls (raw-or-default-ref #:types (SqlCollations) (field benv colls) def-c)]
+                   [enums (raw-or-default-ref #:types (SqlEnums) (field benv enums) def-e)])
+          (let ([ctx (SqlEvalCtx scope_id cols_key rowid0 rowid1 max_len udf-mask
+                                 has_rowid0 has_rowid1
+                                 (and has-enums-ptr (> (sql-enums-count enums) 0))
+                                 has_agg_win #t)])
+            (handle
+              (sql-eval-where-truthy! e row0 n0 row1 n1 pars m-par colls enums ctx depth)
+              [(ScopeColBind ce out-aff out-coll) (mvcc_scope_bind_col sc ce out-aff out-coll)]
+              [(SqlCollateSlices xa na xb nb cl) (mvcc_custom_collate xa na xb nb cl)]
+              [(ExtClockMillis) (sqlite_os_unix_millis)]
+              [(ExtLocalOffset sec) (sqlite_os_local_offset_seconds sec)]
+              [(EvalResolveCol ce cout) (mvcc_ev_col sc ce cout)]
+              [(EvalAggOrWin ce cout) (mvcc_ev_agg_win env ce cout)]
+              [(EvalSubq ce d cout) (bridge-eval-subq! env sc ce d cout)]
+              [(EvalCallSpecial ce args argc d cout)
+               (mvcc_ev_special env sc ce
+                                (if (> argc 0) (unsafe (slice-as-ptr args)) (unsafe (null-ptr SqlResultCell)))
+                                argc d cout)]
+              [(EvalCallSpecial2 ce a0 a1 d cout)
+               (mvcc_ev_special2 env sc ce a0 a1 d cout)]
+              [(EvalSetError code msg mn rb)
+               (mvcc_ev_error env code
+                              (if (> mn 0) (unsafe (slice-as-ptr msg)) (unsafe (null-ptr u8)))
+                              mn rb)])))))))
+
+;; ============================================================================
+;; Wave 5 Step 3: EXISTS Fast Path, Bitmap Semijoin, and EXPLAIN Orchestration
+;; ============================================================================
+
+(define-fn (empty-sql-table) -> SqlTable
+  (SqlTable (bytes-empty) (bytes-empty) (bytes-empty)
+            (vec-new #:types (SqlField)) (vec-new #:types (SqlCheck)) (vec-new #:types (SqlForeignKey))
+            (ast-table-schema-empty) #f #f))
+
+(define-fn (ex-storage-get-row! [tx-p : (Ptr TxState)] [eng : (Ref DbEngine)]
+                                [tid : u32] [rid : i64] [out : (Mut Bytes)]) -> i32
+  (bytes-clear! out)
+  (if (not (unsafe (ptr-null? tx-p)))
+      (unsafe
+        (let ([ts (slice-from-raw-parts tx-p 1)])
+          (let-view #:mut ([tx (slice-at ts 0)])
+            (handle
+              (let ([src (handle (tx-get-span-source tx tid rid)
+                           [(EmitValSpan buf off len)
+                            (use-view [(s n) (bytes-slice buf)])
+                            (when (and (> len 0) (<= off n) (<= len (- n off)))
+                              (use-view [sub (sub-slice s off len)])
+                              (bytes-append-slice! out sub len))])])
+                (if (> src 0) 1 0))
+              [(TableNotFound) -1]))))
+      (handle
+        (let ([found (handle (db-engine-get-span-fast eng tid rid)
+                       [(EmitValSpan buf off len)
+                        (use-view [(s n) (bytes-slice buf)])
+                        (when (and (> len 0) (<= off n) (<= len (- n off)))
+                          (use-view [sub (sub-slice s off len)])
+                          (bytes-append-slice! out sub len))])])
+          (if found 1 0))
+        [(TableNotFound) -1])))
+
+(define-fn (ex-storage-idx-first! [tx-p : (Ptr TxState)] [eng : (Ref DbEngine)]
+                                  [iid : u32] [lo : (Ref Bytes)] [hi : (Ref Bytes)]
+                                  [out-rid : (Mut i64)]) -> i32
+  (if (not (unsafe (ptr-null? tx-p)))
+      (unsafe
+        (let ([ts (slice-from-raw-parts tx-p 1)])
+          (let-view #:mut ([tx (slice-at ts 0)])
+            (handle
+              (match (tx-idx-first-in-range tx iid lo hi)
+                [(KNoEntry) 0]
+                [(KSomeEntry rid _k) (mut-set! out-rid rid) 1])
+              [(TableNotFound) -1]))))
+      (handle
+        (match (db-engine-idx-first-in-range-fast eng iid lo hi)
+          [(KNoEntry) 0]
+          [(KSomeEntry rid _k) (mut-set! out-rid rid) 1])
+        [(TableNotFound) -1])))
+
+(define-fn (ex-storage-idx-keys-batch! [tx-p : (Ptr TxState)] [eng : (Ref DbEngine)]
+                                       [iid : u32] [lo : (Ref Bytes)] [hi : (Ref Bytes)]
+                                       [off : u64] [lim : u64] [out-rids : (Mut (Vec i64))]) -> i64
+  (if (not (unsafe (ptr-null? tx-p)))
+      (unsafe
+        (let ([ts (slice-from-raw-parts tx-p 1)])
+          (let-view #:mut ([tx (slice-at ts 0)])
+            (handle
+              (let ([cnt (handle (tx-idx-scan-keys-offset-span tx iid lo hi off lim #f)
+                           [(KEmitKeySpan _kb _ko _kl rowid) (vec-push! out-rids rowid)])])
+                (zext i64 cnt))
+              [(InvalidScanSpan) -1]
+              [(TableNotFound) -1]))))
+      (handle
+        (let ([cnt (handle (db-engine-idx-scan-keys-offset-span-fast eng iid lo hi off lim #f)
+                     [(KEmitKeySpan _kb _ko _kl rowid) (vec-push! out-rids rowid)])])
+          (zext i64 cnt))
+        [(InvalidScanSpan) -1]
+        [(TableNotFound) -1])))
+
+(define-fn (ex-push-span-row! [k : i64] [buf : (Ref Bytes)] [off : u64] [len : u64]
+                              [out-rids : (Mut (Vec i64))] [out-vals : (Mut (Vec Bytes))]) -> Unit
+  (vec-push! out-rids k)
+  (var [b : Bytes (bytes-empty)])
+  (use-view [(s n) (bytes-slice buf)])
+  (when (and (> len 0) (<= off n) (<= len (- n off)))
+    (use-view [sub (sub-slice s off len)])
+    (bytes-append-slice! b sub len))
+  (vec-push! out-vals b))
+
+(define-fn (ex-storage-idx-scan-rows-offset! [tx-p : (Ptr TxState)] [eng : (Ref DbEngine)]
+                                             [without : bool]
+                                             [iid : u32] [tid : u32] [lo : (Ref Bytes)] [hi : (Ref Bytes)]
+                                             [off : u64] [lim : u64]
+                                             [out-rids : (Mut (Vec i64))] [out-vals : (Mut (Vec Bytes))]) -> i64
+  (if (not (unsafe (ptr-null? tx-p)))
+      (unsafe
+        (let ([ts (slice-from-raw-parts tx-p 1)])
+          (let-view #:mut ([tx (slice-at ts 0)])
+            (if without
+                (let ([cid (tx-table-clustered-idx tx tid)])
+                  (if (< cid 0)
+                      -1
+                      (let ([cid-u (zext u32 cid)])
+                        (handle
+                          (let ([cnt (if (= iid cid-u)
+                                         (handle (tx-idx-scan-kv-offset-span tx cid-u lo hi off lim)
+                                           [(KEmitKvSpan _kb _ko _kl buf bo bl)
+                                            (ex-push-span-row! 0 buf bo bl out-rids out-vals)])
+                                         (handle (tx-idx-scan-clustered-rows-offset-span tx iid cid-u lo hi off lim)
+                                           [(KEmitKvSpan _kb _ko _kl buf bo bl)
+                                            (ex-push-span-row! 0 buf bo bl out-rids out-vals)]))])
+                            (zext i64 cnt))
+                          [(TableNotFound) -1]))))
+                (handle
+                  (let ([cnt (handle (tx-idx-scan-rows-offset-span tx iid tid lo hi off lim)
+                               [(EmitKvSpan k buf bo bl) (ex-push-span-row! k buf bo bl out-rids out-vals)])])
+                    (zext i64 cnt))
+                  [(InvalidScanSpan) -1]
+                  [(TableNotFound) -1])))))
+      (if without
+          (let ([cid (db-engine-table-clustered-idx eng tid)])
+            (if (< cid 0)
+                -1
+                (let ([cid-u (zext u32 cid)])
+                  (handle
+                    (let ([cnt (if (= iid cid-u)
+                                   (handle (db-engine-idx-scan-kv-offset-span-fast eng cid-u lo hi off lim)
+                                     [(KEmitKvSpan _kb _ko _kl buf bo bl)
+                                      (ex-push-span-row! 0 buf bo bl out-rids out-vals)])
+                                   (handle (db-engine-idx-scan-clustered-rows-offset-span-fast eng iid cid-u lo hi off lim)
+                                     [(KEmitKvSpan _kb _ko _kl buf bo bl)
+                                      (ex-push-span-row! 0 buf bo bl out-rids out-vals)]))])
+                      (zext i64 cnt))
+                    [(TableNotFound) -1]))))
+          (handle
+            (let ([cnt (handle (db-engine-idx-scan-rows-offset-span-fast eng iid tid lo hi off lim)
+                         [(EmitKvSpan k buf bo bl) (ex-push-span-row! k buf bo bl out-rids out-vals)])])
+              (zext i64 cnt))
+            [(InvalidScanSpan) -1]
+            [(TableNotFound) -1]))))
+
+(define-fn (ex-storage-table-scan-offset! [tx-p : (Ptr TxState)] [eng : (Ref DbEngine)]
+                                          [without : bool]
+                                          [tid : u32] [lo : i64] [hi : i64] [off : u64] [lim : u64]
+                                          [out-rids : (Mut (Vec i64))] [out-vals : (Mut (Vec Bytes))]) -> i64
+  (if (not (unsafe (ptr-null? tx-p)))
+      (unsafe
+        (let ([ts (slice-from-raw-parts tx-p 1)])
+          (let-view #:mut ([tx (slice-at ts 0)])
+            (if without
+                (let ([cid (tx-table-clustered-idx tx tid)])
+                  (if (< cid 0)
+                      -1
+                      (handle
+                        (let ([cnt (handle (tx-idx-scan-all-kv-offset-span tx (zext u32 cid) off lim)
+                                     [(KEmitKvSpan _kb _ko _kl buf bo bl)
+                                      (ex-push-span-row! 0 buf bo bl out-rids out-vals)])])
+                          (zext i64 cnt))
+                        [(TableNotFound) -1])))
+                (handle
+                  (let ([cnt (handle (tx-table-scan-range-offset-span tx tid lo hi off lim)
+                               [(EmitKvSpan k buf bo bl) (ex-push-span-row! k buf bo bl out-rids out-vals)])])
+                    (zext i64 cnt))
+                  [(InvalidScanSpan) -1]
+                  [(TableNotFound) -1])))))
+      (if without
+          (let ([cid (db-engine-table-clustered-idx eng tid)])
+            (if (< cid 0)
+                -1
+                (handle
+                  (let ([cnt (handle (db-engine-idx-scan-all-kv-offset-span-fast eng (zext u32 cid) off lim)
+                               [(KEmitKvSpan _kb _ko _kl buf bo bl)
+                                (ex-push-span-row! 0 buf bo bl out-rids out-vals)])])
+                    (zext i64 cnt))
+                  [(TableNotFound) -1])))
+          (handle
+            (let ([cnt (handle (db-engine-table-scan-range-offset-span-fast eng tid lo hi off lim)
+                         [(EmitKvSpan k buf bo bl) (ex-push-span-row! k buf bo bl out-rids out-vals)])])
+              (zext i64 cnt))
+            [(InvalidScanSpan) -1]
+            [(TableNotFound) -1]))))
+
+(import-c (mvcc_ex_alloc_scope_id) -> u64)
+(import-c (mvcc_ex_outer_has_col [outer : (Ptr u8)] [tbl : (Ptr u8)] [col : (Ptr u8)]) -> bool)
+(import-c (mvcc_ex_index_fanout [env : (Ptr u8)] [slot : i32]) -> f64)
+(import-c (mvcc_ex_init_proj_cols [c : (Ptr u8)] [scope_cols : (Ref SqlResultColumns)]
+                                  [has_rowid : bool] [out_cols : (Mut SqlResultColumns)]) -> Unit)
+
+(define-fn (bridge-eval-outer-expr [env : (Ptr u8)] [outer : (Ptr u8)] [e : (Ref SqlExpr)]
+                                   [out : (Mut SqlResultCell)]) -> bool
+  (mvcc_xs_eval_expr env outer (unsafe (null-ptr u8)) 0 0 e 0 #f
+                     (unsafe (null-ptr SqlResultCell)) 0 #f out))
+
+(define-fn (bridge-eval-row-expr [env : (Ptr u8)] [outer : (Ptr u8)] [e : (Ref SqlExpr)]
+                                 [rid : i64] [hr : bool] [row : (Ref (Slice SqlResultCell nc))] [nc : u64]
+                                 [cols : (Ref SqlResultColumns)] [sid : u64]
+                                 [wo : bool] [out : (Mut SqlResultCell)]) -> bool
+  (let-view ([(cs cn) (boxed-slice-view (field cols values))])
+    (let ([cp (if (> cn 0) (unsafe (ptr-cast u8 (slice-as-ptr cs))) (unsafe (null-ptr u8)))]
+          [rp (if (> nc 0) (unsafe (slice-as-ptr row)) (unsafe (null-ptr SqlResultCell)))]
+          [op (if wo outer (unsafe (null-ptr u8)))])
+      (mvcc_xs_eval_expr env op cp 0 (trunc i32 cn) e rid hr rp sid #f out))))
+
+(define-fn (bridge-eval-row-where [env : (Ptr u8)] [outer : (Ptr u8)] [e : (Ref SqlExpr)]
+                                  [rid : i64] [hr : bool] [row : (Ref (Slice SqlResultCell nc))] [nc : u64]
+                                  [cols : (Ref SqlResultColumns)] [sid : u64] [wo : bool]) -> i32
+  (let-view ([(cs cn) (boxed-slice-view (field cols values))])
+    (let ([cp (if (> cn 0) (unsafe (ptr-cast u8 (slice-as-ptr cs))) (unsafe (null-ptr u8)))]
+          [rp (if (> nc 0) (unsafe (slice-as-ptr row)) (unsafe (null-ptr SqlResultCell)))]
+          [op (if wo outer (unsafe (null-ptr u8)))])
+      (mvcc_xs_eval_where env op cp 0 (trunc i32 cn) e rid hr rp sid))))
+
+(define-struct RawSqlPredicates #:layout c
+  [terms : (Ptr (Ptr SqlExpr))] [count : u64]
+  [params : (Ptr SqlResultCell)] [nparams : u64]
+  [label : (Ptr u8)] [registry : (Ptr SqlCollations)])
+
+(define-fn (bridge-collect-conj-32! [e : (Ref SqlExpr)]
+                                    [out : (Mut (Slice (Ptr SqlExpr) 32))]
+                                    [n : (Mut u64)]) -> bool
+  (if (and (= (field e kind) EXPR_BIN) (= (field e op) TOK_AND))
+      (let ([ok-a (let-view ([(as an) (optional-box-view (field e a))])
+                    (or (= an 0) (let-view ([ea (slice-at as 0)]) (bridge-collect-conj-32! ea out n))))])
+        (and ok-a
+             (let-view ([(bs bn) (optional-box-view (field e b))])
+               (or (= bn 0) (let-view ([eb (slice-at bs 0)]) (bridge-collect-conj-32! eb out n))))))
+      (let ([cur n])
+        (if (>= cur 32)
+            #f
+            (begin
+              (slice-set! out cur (unsafe (ref-as-ptr e)))
+              (mut-set! n (+ cur 1))
+              #t)))))
+
+(define-fn (bridge-ex-analyze-pk-idx! [env : (Ptr u8)] [idx_ctx : (Ptr u8)]
+                                      [pred_in : (Ref SqlPredicates)]
+                                      [tm : (Ref SqlTable)] [all_idxs : (Ref SqlIndexes)]
+                                      [not_indexed : bool] [indexed_by : (Ref CString)]
+                                      [where : (Ref SqlExpr)] [skip_idx : i32] [want_idx : bool]
+                                      [out_pk : (Mut PkRange)] [out_cov_mask : (Mut u32)]
+                                      [out_use_sec : (Mut bool)] [out_all_cov : (Mut bool)]
+                                      [out_idx_empty : (Mut bool)] [out_idx_id : (Mut u32)]
+                                      [out_lo : (Mut Bytes)] [out_hi : (Mut Bytes)]) -> i32
+  (var [all_c : (Array (Ptr SqlExpr) 32) (array-repeat (unsafe (null-ptr SqlExpr)) 32)])
+  (var [n_all : u64 0])
+  (unless (let-view #:mut ([as (array-slice all_c)]) (bridge-collect-conj-32! where as n_all))
+    (return -1))
+  (var [preds : (Array (Ptr SqlExpr) 32) (array-repeat (unsafe (null-ptr SqlExpr)) 32)])
+  (var [orig : (Array i32 32) (array-repeat (trunc i32 0) 32)])
+  (var [np : u64 0])
+  (let ([nal (min n_all 32)])
+    (let-view ([as (array-slice all_c)])
+      (let-view #:mut ([ps (array-slice preds)] [os (array-slice orig)])
+        (for-index ([i nal])
+          (when (!= (trunc i32 i) skip_idx)
+            (let ([cur np])
+              (when (< cur 32)
+                (slice-set! os cur (trunc i32 i))
+                (slice-set! ps cur (slice-ref as i))
+                (set! np (+ cur 1)))))))))
+  (var [cov : (Array bool 32) (array-repeat #f 32)])
+  (let ([npu (min np 32)]
+        [npi (trunc i32 (min np 32))])
+    (var [raw_p : RawSqlPredicates
+          (unsafe
+            (let ([in_s (slice-from-raw-parts (ptr-cast RawSqlPredicates (ref-as-ptr pred_in)) 1)])
+              (let-view ([inp (slice-at in_s 0)] [ps (array-slice preds)])
+                (RawSqlPredicates (slice-as-ptr ps) npu
+                                  (field inp params) (field inp nparams)
+                                  (field inp label) (field inp registry)))))])
+    (unsafe
+      (let ([psl (slice-from-raw-parts (ptr-cast SqlPredicates (ref-as-ptr raw_p)) 1)])
+        (let-view ([pview (slice-at psl 0)])
+          (let-view #:mut ([cs (array-slice cov)])
+            (let-view #:mut ([csub (sub-slice cs 0 npu)])
+              (handle (sql-index-primary! pview tm (box-empty #:types (SqlExpr)) npi -1 #t out_pk csub npu)
+                [(PredicateId pred) pred]
+                [(PrimaryInteger expr value) (mvcc_primary_integer idx_ctx expr value)]
+                [(PrimaryRows lo hi) (mvcc_primary_rows idx_ctx lo hi)]
+                [(TableRows) (mvcc_table_rows idx_ctx)]))))))
+    (var [cm : u32 0])
+    (let-view ([cs (array-slice cov)] [os (array-slice orig)])
+      (for-index ([i npu])
+        (when (slice-ref cs i)
+          (let ([oi (slice-ref os i)])
+            (when (and (>= oi 0) (< oi 32))
+              (set! cm (bitor cm (shl (trunc u32 1) (trunc u32 (bitand oi 31))))))))))
+    (mut-set! out_cov_mask cm)
+    (mut-set! out_use_sec #f)
+    (mut-set! out_all_cov #f)
+    (mut-set! out_idx_empty #f)
+    (mut-set! out_idx_id 0)
+    (when (and want_idx (not (field out_pk empty-range)) (not (field out_pk is-point))
+               (> npu 0) (not not_indexed))
+      (let ([tbl-rows (mvcc_table_rows idx_ctx)]
+            [has-ib (not (cstring-null? indexed_by))])
+        (var [choice : SqlIndexChoice
+              (SqlIndexChoice -1 #f (SqlIndexCost 0 0 0 #f #f #f #f #f))])
+        (var [lo_k : SqlIndexKey (SqlIndexKey (array-repeat (trunc u8 0) 256) (bytes-empty) 0)])
+        (var [hi_k : SqlIndexKey (SqlIndexKey (array-repeat (trunc u8 0) 256) (bytes-empty) 0)])
+        (let* ([q (SqlIndexSearch npi tbl-rows 0 #f has-ib #f #f)]
+               [ok-ch
+               (unsafe
+                 (let ([psl (slice-from-raw-parts (ptr-cast SqlPredicates (ref-as-ptr raw_p)) 1)])
+                   (let-view ([pview (slice-at psl 0)])
+                     (if has-ib
+                         (let-view ([(ibs ibn) (cstring-view indexed_by)])
+                           (handle (sql-index-choice! pview all_idxs tm (box-empty #:types (SqlExpr))
+                                                      q ibs ibn choice lo_k hi_k)
+                             [(PredicateId pred) pred]
+                             [(PlanHoisted child) (mvcc_index_hoisted idx_ctx child)]
+                             [(SourceOuterType child operand) (mvcc_index_outer idx_ctx child operand)]
+                             [(BoundValue child aff slab cell) (mvcc_bound_value idx_ctx child aff slab cell)]
+                             [(ReadIndexSample im stats) (mvcc_index_sample idx_ctx im stats)]
+                             [(IndexRows id lo hi) (mvcc_index_rows idx_ctx id lo hi)]))
+                         (let ([emp (bytes-empty)])
+                           (let-view ([(es _en) (bytes-slice emp)])
+                             (let-view ([es0 (sub-slice es 0 0)])
+                               (handle (sql-index-choice! pview all_idxs tm (box-empty #:types (SqlExpr))
+                                                          q es0 0 choice lo_k hi_k)
+                                 [(PredicateId pred) pred]
+                                 [(PlanHoisted child) (mvcc_index_hoisted idx_ctx child)]
+                                 [(SourceOuterType child operand) (mvcc_index_outer idx_ctx child operand)]
+                                 [(BoundValue child aff slab cell) (mvcc_bound_value idx_ctx child aff slab cell)]
+                                 [(ReadIndexSample im stats) (mvcc_index_sample idx_ctx im stats)]
+                                 [(IndexRows id lo hi) (mvcc_index_rows idx_ctx id lo hi)]))))))))])
+          (when (and (not ok-ch) (= (mvcc_sel_cb_get_err env) 0))
+            (let ([msg (bytes-lit "index key too large")])
+              (let-view ([(ms mn) (bytes-slice msg)])
+                (mvcc_ev_error env 18 (unsafe (slice-as-ptr ms)) mn #f))))
+          (when (!= (mvcc_sel_cb_get_err env) 0) (return 1))
+          (let ([slot (field choice slot)])
+            (when (>= slot 0)
+              (when (field choice empty)
+                (mut-set! out_idx_empty #t)
+                (return 0))
+              (let-view ([(es en) (vec-slice (field all_idxs entries))])
+                (let ([su (zext u64 slot)])
+                  (when (< su en)
+                    (let-view ([sh (slice-at es su)] [im (shared-deref sh)])
+                      (when (sql-prefer-secondary? out_pk (field (field choice cost) rows) has-ib)
+                        (mut-set! out_use_sec #t)
+                        (mut-set! out_all_cov (field (field choice cost) complete))
+                        (mut-set! out_idx_id (trunc u32 (field im engine-idx-id)))
+                        (let ([lb (index-key-bytes lo_k)] [hb (index-key-bytes hi_k)])
+                          (let-view ([(ls ln) (bytes-slice lb)] [(hs hn) (bytes-slice hb)])
+                            (when (> ln 0) (bytes-append-slice! out_lo ls ln))
+                            (when (> hn 0) (bytes-append-slice! out_hi hs hn))))))))))))))
+    0))
+
+(export-c (mvcc_exec_exists_fast
+            [env : (Ptr u8)] [outer_sc : (Ptr u8)] [idx_ctx : (Ptr u8)] [pred_in : (Ref SqlPredicates)]
+            [benv : (Ref SqlBindEnv)] [eval_depth : i32]
+            [tx_p : (Ptr TxState)] [eng : (Ref DbEngine)]
+            [cache : (Mut (SqlExecCache NativeExprBinding))]
+            [expr_key : u64] [outer_sig : u64] [outer_scope_id : u64]
+            [exists_expr : (Ref SqlExpr)]
+            [is_cte : bool] [cr_cols_p : (Ptr SqlResultColumn)] [cr_nc : u64] [cr_rows_p : (Ptr SqlResultRows)]
+            [has_tm : bool] [tm_p : (Ptr SqlTable)] [tid : u32]
+            [all_idxs_p : (Ptr SqlIndexes)] [colls_p : (Ptr SqlCollations)] [enums_p : (Ptr SqlEnums)]
+            [ocols_p : (Ptr SqlResultColumn)] [onc : u64] [orow_p : (Ptr SqlResultCell)] [orl : u64]
+            [orowid : i64] [ohas_rowid : bool]
+            [has_outer : bool] [allow_hoist : bool]
+            [out_found : (Mut i32)]) -> i32
+  (let ([emp-cc (vec-new #:types (SqlResultColumn))]
+        [emp-rr (SqlResultRows (vec-new #:types (SqlResultRow)))]
+        [emp-tm (empty-sql-table)]
+        [emp-ix (sql-schema-indexes-new)]
+        [emp-cl (sql-collations)]
+        [emp-en (sql-enums-new)]
+        [emp-oc (vec-new #:types (SqlResultColumn))]
+        [emp-or (vec-new #:types (SqlResultCell))]
+        [udf-mask (bridge-benv-udf-mask benv)]
+        [fi-not-idx : bool
+         (let-view ([(sqs sn) (optional-box-view (field exists_expr subq))])
+           (and (> sn 0)
+                (let-view ([sq (slice-at sqs 0)] [(cs cn) (boxed-slice-view (field sq cores))])
+                  (and (> cn 0)
+                       (let-view ([c0 (slice-at cs 0)] [(fs fn) (boxed-slice-view (field c0 from))])
+                         (and (> fn 0) (let-view ([f0 (slice-at fs 0)]) (field f0 not-indexed))))))))]
+        [fi-idx-by : CString
+         (let-view ([(sqs sn) (optional-box-view (field exists_expr subq))])
+           (if (> sn 0)
+               (let-view ([sq (slice-at sqs 0)] [(cs cn) (boxed-slice-view (field sq cores))])
+                 (if (> cn 0)
+                     (let-view ([c0 (slice-at cs 0)] [(fs fn) (boxed-slice-view (field c0 from))])
+                       (if (> fn 0)
+                           (let-view ([f0 (slice-at fs 0)])
+                             (if (cstring-null? (field f0 indexed-by))
+                                 (cstring-null)
+                                 (let-view ([(s n) (cstring-view (field f0 indexed-by))])
+                                   (cstring-copy s n))))
+                           (cstring-null)))
+                     (cstring-null)))
+               (cstring-null)))])
+    (let-view ([(cr-cols m-cr-nc) (raw-or-empty-slice #:types (SqlResultColumn) cr_cols_p cr_nc emp-cc)]
+               [cr-rows (raw-or-default-ref #:types (SqlResultRows) cr_rows_p emp-rr)]
+               [tm (raw-or-default-ref #:types (SqlTable) tm_p emp-tm)]
+               [all-idxs (raw-or-default-ref #:types (SqlIndexes) all_idxs_p emp-ix)]
+               [colls (raw-or-default-ref #:types (SqlCollations) colls_p emp-cl)]
+               [enums (raw-or-default-ref #:types (SqlEnums) enums_p emp-en)]
+               [(ocols m-onc) (raw-or-empty-slice #:types (SqlResultColumn) ocols_p onc emp-oc)]
+               [(orow m-orl) (raw-or-empty-slice #:types (SqlResultCell) orow_p orl emp-or)]
+               [(pars m-par) (raw-or-empty-slice #:types (SqlResultCell) (field benv params) (field benv nparams) emp-or)]
+               [(empty-r1 empty-n1) (vec-slice emp-or)])
+      (handle
+        (sql-exec-exists-fast! cache expr_key outer_sig outer_scope_id exists_expr
+                               is_cte cr-cols m-cr-nc cr-rows
+                               has_tm tm tid all-idxs colls enums
+                               ocols m-onc orow m-orl has_outer allow_hoist out_found)
+        [(ScopeColBind ce out-aff out-coll) (mvcc_scope_bind_col outer_sc ce out-aff out-coll)]
+        [(PlanHoisted child) (mvcc_plan_hoisted env child)]
+        [(PlanOuter child) (mvcc_plan_outer outer_sc child)]
+        [(ExAllocScopeId) (mvcc_ex_alloc_scope_id)]
+        [(ExSelectCorrelated sq) (bridge-select-is-correlated? env sq)]
+        [(ExOuterHasCol tbl col) (mvcc_ex_outer_has_col outer_sc (cstr-raw-ptr tbl) (cstr-raw-ptr col))]
+        [(ExPreHoist we cols hr) (bridge-pre-hoist-where-cols! env outer_sc we cols hr)]
+        [(ExIndexFanout slot) (mvcc_ex_index_fanout env slot)]
+        [(ExConstIntBound e _ii out)
+         (if has_tm
+             (handle (sql-integer-bound! pred_in tm e out)
+               [(PrimaryInteger expr value) (mvcc_primary_integer idx_ctx expr value)])
+             #f)]
+        [(ExEvalOuterExpr e out) (bridge-eval-outer-expr env outer_sc e out)]
+        [(ExEvalRowWhere e rid hr row nc cols sid wo)
+         (let ([ckey (with-view ([cv cols -> values])
+                       (let-view ([(cs cn) (boxed-slice-view cv)])
+                         (if (> cn 0) (unsafe (ptr-to-int (slice-as-ptr cs))) 0)))])
+           (let ([pr (if (!= sid 0)
+                         (if wo
+                             (let ([pctx (SqlEvalCtx sid ckey rid orowid 100000000 udf-mask hr ohas_rowid #f #f #t)])
+                               (sql-eval-pure-where! e row nc orow m-orl pars m-par pctx eval_depth))
+                             (let ([pctx (SqlEvalCtx sid ckey rid 0 100000000 udf-mask hr #f #f #f #t)])
+                               (sql-eval-pure-where! e row nc empty-r1 empty-n1 pars m-par pctx eval_depth)))
+                         -2)])
+             (if (>= pr 0)
+                 pr
+                 (bridge-eval-row-where env outer_sc e rid hr row nc cols sid wo))))]
+        [(ExAnalyzePkIdx we skip _io wi opk ocov osec oac oie oiid olo ohi)
+         (bridge-ex-analyze-pk-idx! env idx_ctx pred_in tm all-idxs fi-not-idx fi-idx-by
+                                    we skip wi opk ocov osec oac oie oiid olo ohi)]
+        [(ExSetError code msg mn)
+         (mvcc_ev_error env code
+                        (if (> mn 0) (unsafe (slice-as-ptr msg)) (unsafe (null-ptr u8)))
+                        mn #f)]
+        [(ExGetRow t r out) (ex-storage-get-row! tx_p eng t r out)]
+        [(ExIdxFirst iid lo hi orid) (ex-storage-idx-first! tx_p eng iid lo hi orid)]
+        [(ExIdxKeysBatch iid lo hi off lim orids)
+         (ex-storage-idx-keys-batch! tx_p eng iid lo hi off lim orids)]
+        [(ExIdxScanRowsOffset iid t lo hi off lim orids ovals)
+         (ex-storage-idx-scan-rows-offset! tx_p eng (and has_tm (!= (field (field tm layout) without-rowid) 0))
+                                           iid t lo hi off lim orids ovals)]
+        [(ExTableScanOffset t lo hi off lim orids ovals)
+         (ex-storage-table-scan-offset! tx_p eng (and has_tm (!= (field (field tm layout) without-rowid) 0))
+                                        t lo hi off lim orids ovals)]))))
+
+(export-c (mvcc_try_exec_exists_semijoin
+            [env : (Ptr u8)] [c_raw : (Ptr u8)]
+            [oidx_ctx : (Ptr u8)] [opred_in : (Ref SqlPredicates)]
+            [iidx_ctx : (Ptr u8)] [ipred_in : (Ref SqlPredicates)]
+            [eng : (Ref DbEngine)] [c : (Ref SqlCore)]
+            [otm : (Ref SqlTable)] [otid : u32]
+            [itm : (Ref SqlTable)] [itid : u32]
+            [all_idxs : (Ref SqlIndexes)] [colls_p : (Ptr SqlCollations)]
+            [ex_idx : i32] [n_conj : u64]
+            [out_cols : (Mut SqlResultColumns)] [out_rows : (Mut SqlResultRows)]) -> i32
+  (let ([emp-cl (sql-collations)]
+        [null-sc (unsafe (null-ptr u8))]
+        [ofi-not-idx : bool
+         (let-view ([(fs fn) (boxed-slice-view (field c from))])
+           (and (> fn 0) (let-view ([f0 (slice-at fs 0)]) (field f0 not-indexed))))]
+        [ofi-idx-by : CString
+         (let-view ([(fs fn) (boxed-slice-view (field c from))])
+           (if (> fn 0)
+               (let-view ([f0 (slice-at fs 0)])
+                 (if (cstring-null? (field f0 indexed-by))
+                     (cstring-null)
+                     (let-view ([(s n) (cstring-view (field f0 indexed-by))])
+                       (cstring-copy s n))))
+               (cstring-null)))])
+    (let-view ([colls (raw-or-default-ref #:types (SqlCollations) colls_p emp-cl)])
+      (handle
+        (sql-try-exec-exists-semijoin! eng c otm otid itm itid all_idxs colls ex_idx n_conj out_cols out_rows)
+        [(PlanHoisted child) (mvcc_plan_hoisted env child)]
+        [(ExAllocScopeId) (mvcc_ex_alloc_scope_id)]
+        [(ExIndexFanout slot) (mvcc_ex_index_fanout env slot)]
+        [(ExConstIntBound e _ii out)
+         (handle (sql-integer-bound! ipred_in itm e out)
+           [(PrimaryInteger expr value) (mvcc_primary_integer iidx_ctx expr value)])]
+        [(ExEvalRowExpr e rid hr row nc cols sid wo out)
+         (bridge-eval-row-expr env null-sc e rid hr row nc cols sid wo out)]
+        [(ExEvalRowWhere e rid hr row nc cols sid wo)
+         (bridge-eval-row-where env null-sc e rid hr row nc cols sid wo)]
+        [(ExAnalyzePkIdx we skip _io wi opk ocov osec oac oie oiid olo ohi)
+         (bridge-ex-analyze-pk-idx! env oidx_ctx opred_in otm all_idxs ofi-not-idx ofi-idx-by
+                                    we skip wi opk ocov osec oac oie oiid olo ohi)]
+        [(ExInitProjCols scols hr ocols) (mvcc_ex_init_proj_cols c_raw scols hr ocols)]
+        [(ExSetError code msg mn)
+         (mvcc_ev_error env code
+                        (if (> mn 0) (unsafe (slice-as-ptr msg)) (unsafe (null-ptr u8)))
+                        mn #f)]))))
+
+;; EXPLAIN & EXPLAIN QUERY PLAN orchestration (`sqlite/sql-explain.rkt`)
+(define-struct RawIndexBinding #:layout c
+  [env : (Ptr u8)] [tm : (Ptr u8)] [outer : (Ptr u8)] [input : RawSqlPredicates])
+
+(import-c (mvcc_qp_clear_err [env : (Ptr u8)]) -> Unit)
+(import-c (mvcc_qp_resolve_table [env : (Ptr u8)] [fi : (Ptr u8)] [is_dml : bool]
+                                 [dml_name : (Ptr u8)] [out_owner : (Mut (Ptr SqlTable))]) -> (Ptr u8))
+(import-c (mvcc_qp_init_binding [env : (Ptr u8)] [tm : (Ptr u8)] [alias : (Ptr u8)]
+                                [out : (Mut RawIndexBinding)]) -> Unit)
+(import-c (mvcc_qp_open_base_scan [env : (Ptr u8)] [tm : (Ptr u8)] [fi : (Ptr u8)]
+                                  [conj : (Ptr u8)] [n_conj : i32]
+                                  [parent : i32] [has_cov : bool] [cov_mask : u64] [for_count : bool]
+                                  [id : (Mut i32)] [rows : (Mut SqlResultRows)]) -> bool)
+(import-c (mvcc_qp_bind_idx_bounds [env : (Ptr u8)] [tm : (Ptr u8)] [fi : (Ptr u8)]
+                                   [conj_buf : (Ptr u8)] [n_conj : i32]
+                                   [im : (Ref SqlIndex)] [skip_c0 : bool] [target_k : i32] [want_max : bool]
+                                   [lo : (Mut Bytes)] [hi : (Mut Bytes)]
+                                   [out_last : (Mut bool)] [out_empty : (Mut bool)]
+                                   [out_complete : (Mut bool)]) -> i32)
+(import-c (mvcc_qp_try_ordered [env : (Ptr u8)] [sel : (Ref SqlSelect)] [c : (Ref SqlCore)]
+                               [id : (Mut i32)] [rows : (Mut SqlResultRows)]) -> bool)
+(import-c (mvcc_qp_try_dp_join [env : (Ptr u8)] [c : (Ref SqlCore)]
+                               [id : (Mut i32)] [rows : (Mut SqlResultRows)]) -> bool)
+
+(define-fn (qp-empty-binding) -> RawIndexBinding
+  (RawIndexBinding (unsafe (null-ptr u8)) (unsafe (null-ptr u8)) (unsafe (null-ptr u8))
+                   (RawSqlPredicates (unsafe (null-ptr (Ptr (Ptr SqlExpr)))) 0
+                                     (unsafe (null-ptr SqlResultCell)) 0
+                                     (unsafe (null-ptr u8)) (unsafe (null-ptr SqlCollations)))))
+
+(define-fn (qp-collect-conj-vec! [e : (Ref SqlExpr)] [out : (Mut (Vec (Ptr SqlExpr)))]) -> Unit
+  (if (and (= (field e kind) EXPR_BIN) (= (field e op) TOK_AND))
+      (begin
+        (let-view ([(as an) (optional-box-view (field e a))])
+          (when (> an 0) (let-view ([ea (slice-at as 0)]) (qp-collect-conj-vec! ea out))))
+        (let-view ([(bs bn) (optional-box-view (field e b))])
+          (when (> bn 0) (let-view ([eb (slice-at bs 0)]) (qp-collect-conj-vec! eb out)))))
+      (vec-push! out (unsafe (ref-as-ptr e)))))
+
+(define-fn (qp-analyze-pk! [bind : (Mut RawIndexBinding)] [tm : (Ref SqlTable)]
+                           [conj_p : (Ptr (Ptr SqlExpr))] [n_conj : i32]
+                           [out_pk : (Mut PkRange)]) -> Unit
+  (let ([nc (if (and (> n_conj 0) (not (unsafe (ptr-null? conj_p)))) (zext u64 n_conj) 0)])
+    (set-field! (field bind input) terms conj_p)
+    (set-field! (field bind input) count nc)
+    (var [cov0 : (Array bool 1) (array-repeat #f 1)])
+    (unsafe
+      (let ([ctx-p (ptr-cast u8 (mut-as-ptr bind))]
+            [psl (slice-from-raw-parts (ptr-cast SqlPredicates (ref-as-ptr (field bind input))) 1)])
+        (let-view ([pview (slice-at psl 0)])
+          (let-view #:mut ([cs (array-slice cov0)])
+            (let-view #:mut ([c0 (sub-slice cs 0 0)])
+              (handle (sql-index-primary! pview tm (box-empty #:types (SqlExpr))
+                                          (trunc i32 nc) -1 #t out_pk c0 0)
+                [(PredicateId pred) pred]
+                [(PrimaryInteger expr value) (mvcc_primary_integer ctx-p expr value)]
+                [(PrimaryRows lo hi) (mvcc_primary_rows ctx-p lo hi)]
+                [(TableRows) (mvcc_table_rows ctx-p)]))))))))
+
+(define-fn (qp-choose-index! [env : (Ptr u8)] [bind : (Mut RawIndexBinding)]
+                             [all_idxs : (Ref SqlIndexes)] [tm : (Ref SqlTable)]
+                             [conj_p : (Ptr (Ptr SqlExpr))] [n_conj : i32]
+                             [not_indexed : bool] [indexed_by : (Ref CString)]
+                             [allow_wide : bool] [has_cov : bool] [cov_mask : u64]
+                             [out_choice : (Mut SqlIndexChoice)]
+                             [out_lo : (Mut SqlIndexKey)] [out_hi : (Mut SqlIndexKey)]
+                             [out_tbl_rows : (Mut i64)]) -> Unit
+  (let ([ctx-p (unsafe (ptr-cast u8 (mut-as-ptr bind)))]
+        [trows (mvcc_table_rows (unsafe (ptr-cast u8 (mut-as-ptr bind))))])
+    (mut-set! out_tbl_rows trows)
+    (mut-set! out_choice (SqlIndexChoice -1 #f (SqlIndexCost 0 0 0 #f #f #f #f #f)))
+    (when (or (<= n_conj 0) not_indexed (unsafe (ptr-null? conj_p))) (return))
+    (set-field! (field bind input) terms conj_p)
+    (set-field! (field bind input) count (zext u64 n_conj))
+    (let* ([has-ib (not (cstring-null? indexed_by))]
+           [q (SqlIndexSearch n_conj trows cov_mask allow_wide has-ib has_cov #f)]
+           [ok
+            (unsafe
+              (let ([psl (slice-from-raw-parts (ptr-cast SqlPredicates (ref-as-ptr (field bind input))) 1)])
+                (let-view ([pview (slice-at psl 0)])
+                  (if has-ib
+                      (let-view ([(ibs ibn) (cstring-view indexed_by)])
+                        (handle (sql-index-choice! pview all_idxs tm (box-empty #:types (SqlExpr))
+                                                   q ibs ibn out_choice out_lo out_hi)
+                          [(PredicateId pred) pred]
+                          [(PlanHoisted child) (mvcc_index_hoisted ctx-p child)]
+                          [(SourceOuterType child operand) (mvcc_index_outer ctx-p child operand)]
+                          [(BoundValue child aff slab cell) (mvcc_bound_value ctx-p child aff slab cell)]
+                          [(ReadIndexSample im stats) (mvcc_index_sample ctx-p im stats)]
+                          [(IndexRows id lo hi) (mvcc_index_rows ctx-p id lo hi)]))
+                      (let ([emp (bytes-empty)])
+                        (let-view ([(es _en) (bytes-slice emp)])
+                          (let-view ([es0 (sub-slice es 0 0)])
+                            (handle (sql-index-choice! pview all_idxs tm (box-empty #:types (SqlExpr))
+                                                       q es0 0 out_choice out_lo out_hi)
+                              [(PredicateId pred) pred]
+                              [(PlanHoisted child) (mvcc_index_hoisted ctx-p child)]
+                              [(SourceOuterType child operand) (mvcc_index_outer ctx-p child operand)]
+                              [(BoundValue child aff slab cell) (mvcc_bound_value ctx-p child aff slab cell)]
+                              [(ReadIndexSample im stats) (mvcc_index_sample ctx-p im stats)]
+                              [(IndexRows id lo hi) (mvcc_index_rows ctx-p id lo hi)]))))))))])
+      (when (and (not ok) (= (mvcc_sel_cb_get_err env) 0))
+        (let ([msg (bytes-lit "index key too large")])
+          (let-view ([(ms mn) (bytes-slice msg)])
+            (mvcc_ev_error env 18 (unsafe (slice-as-ptr ms)) mn #f)))))))
+
+(define-fn (qp-copy-table-name-bytes! [src : (Ref Bytes)] [dst : (Mut Bytes)]) -> Unit
+  (let ([nl (ddl-cstr-len-b src)])
+    (let-view ([(bs bn) (bytes-slice src)])
+      (let ([tk (min nl bn)])
+        (when (> tk 0)
+          (let-view ([sub (sub-slice bs 0 tk)])
+            (bytes-append-slice! dst sub tk)))))))
+
+(define-fn (bridge-explain-single-table! [env : (Ptr u8)] [tm_raw : (Ptr u8)] [fi_raw : (Ptr u8)]
+                                         [all_idxs : (Ref SqlIndexes)]
+                                         [conj_p : (Ptr (Ptr SqlExpr))] [n_conj : i32]
+                                         [rows : (Mut SqlResultRows)] [id : (Mut i32)] [parent : i32]
+                                         [tm_p : (Ptr SqlTable)] [fb-cs : (Ref CString)]
+                                         [alias-cs : (Ref CString)] [ib-cs : (Ref CString)]
+                                         [not_indexed : bool] [has_cov : bool] [cov_mask : u64]) -> Unit
+  (let ([emp-tm (empty-sql-table)]
+        [has-tm (not (unsafe (ptr-null? tm_p)))])
+    (let-view ([tm (raw-or-default-ref #:types (SqlTable) tm_p emp-tm)])
+      (handle
+        (sql-explain-single-table! rows id parent has-tm tm fb-cs ib-cs not_indexed n_conj has_cov cov_mask)
+        [(QpDetectSearchAt pi oinfo)
+         (if (or (< pi 0) (>= pi n_conj) (unsafe (ptr-null? conj_p)))
+             #f
+             (unsafe
+               (let ([ps (slice-from-raw-parts conj_p (zext u64 n_conj))])
+                 (let ([ep (slice-ref ps (zext u64 pi))])
+                   (if (ptr-null? ep)
+                       #f
+                       (let ([es (slice-from-raw-parts ep 1)])
+                         (let-view ([e (slice-at es 0)])
+                           (handle
+                             (sql-search-detect-pred! tm e oinfo)
+                             [(PlanHoisted child) (mvcc_plan_hoisted env child)]
+                             [(SearchLookupIndex nm n is-vec tlo) (ss-bridge-lookup-index env nm n is-vec tlo)]))))))))]
+        [(SearchIndexMetaName im-tok onm)
+         (bytes-clear! onm)
+         (when (!= im-tok 0)
+           (unsafe
+             (let ([imp (int-to-ptr SqlIndex im-tok)])
+               (let ([s (slice-from-raw-parts imp 1)])
+                 (let-view ([im (slice-at s 0)])
+                   (with-view ([nm im -> name])
+                     (qp-copy-table-name-bytes! nm onm)))))))]
+        [(SearchVecInfo im-tok okind onp odims ocol0 oeid)
+         (when (!= im-tok 0)
+           (unsafe
+             (let ([imp (int-to-ptr SqlIndex im-tok)])
+               (let ([s (slice-from-raw-parts imp 1)])
+                 (let-view ([im (slice-at s 0)])
+                   (mut-set! okind (field im index-kind))
+                   (mut-set! onp (field im vec-nprobe))
+                   (mut-set! odims (field im vec-dims))
+                   (mut-set! ocol0 (array-ref (field im col-idxs) 0))
+                   (mut-set! oeid (field im engine-idx-id)))))))]
+        [(QpProbeSearchRel wpf cm ope opp opk opest optot opnm)
+         (bytes-clear! opnm)
+         (var [bind : RawIndexBinding (qp-empty-binding)])
+         (mvcc_qp_init_binding env tm_raw (cstr-raw-ptr alias-cs) bind)
+         (var [pkr : PkRange (sql-pk-new #f)])
+         (qp-analyze-pk! bind tm conj_p n_conj pkr)
+         (mut-set! ope (field pkr empty-range))
+         (mut-set! opp (field pkr is-point))
+         (when (and has-tm (not (field pkr empty-range)) (not (field pkr is-point)) wpf)
+           (var [ch : SqlIndexChoice (SqlIndexChoice -1 #f (SqlIndexCost 0 0 0 #f #f #f #f #f))])
+           (var [lok : SqlIndexKey (SqlIndexKey (array-repeat (trunc u8 0) 256) (bytes-empty) 0)])
+           (var [hik : SqlIndexKey (SqlIndexKey (array-repeat (trunc u8 0) 256) (bytes-empty) 0)])
+           (var [trows : i64 0])
+           (qp-choose-index! env bind all_idxs tm conj_p n_conj #f ib-cs #f #f cm ch lok hik trows)
+           (when (and (= (mvcc_sel_cb_get_err env) 0) (not (and (>= (field ch slot) 0) (field ch empty))))
+             (let ([slot (field ch slot)]
+                   [erows (field (field ch cost) rows)])
+               (if (and (>= slot 0) (>= erows 0) (<= erows 256))
+                   (let-view ([(es en) (vec-slice (field all_idxs entries))])
+                     (let ([su (zext u64 slot)])
+                       (when (< su en)
+                         (let-view ([sh (slice-at es su)] [im (shared-deref sh)])
+                           (with-view ([nm im -> name]) (qp-copy-table-name-bytes! nm opnm))
+                           (mut-set! opk 1)
+                           (mut-set! opest erows)
+                           (mut-set! optot trows)))))
+                   (when (and (or (field pkr has-lo) (field pkr has-hi))
+                              (>= (field pkr est-rows) 0) (<= (field pkr est-rows) 256))
+                     (mut-set! opk 2)
+                     (mut-set! opest (field pkr est-rows))
+                     (mut-set! optot (field pkr table-rows)))))))]
+        [(QpOpenBaseScan p hc cm fcnt oid orows)
+         (mvcc_qp_open_base_scan env tm_raw fi_raw (unsafe (ptr-cast u8 conj_p)) n_conj p hc cm fcnt oid orows)]))))
+
+(export-c (mvcc_explain_vm_stmt [inner_p : (Ptr SqlStatement)] [rows : (Mut SqlResultRows)]) -> Unit
+  (if (unsafe (ptr-null? inner_p))
+      (let ([nil : (Array u8 1) (array-make 0)])
+        (let-view ([es (array-slice nil)])
+          (let-view ([e0 (sub-slice es 0 0)])
+            (sql-explain-dml-ops! rows 0 e0 0 0))))
+      (unsafe
+        (let ([s (slice-from-raw-parts inner_p 1)])
+          (let-view ([st (slice-at s 0)])
+            (sql-explain-vm-stmt! #t st rows))))))
+
+(export-c (mvcc_explain_dp_emit [env : (Ptr u8)] [c : (Ref SqlCore)] [all_idxs : (Ref SqlIndexes)]
+                                [src_tm_p : (Ptr (Ptr u8))] [src_own_p : (Ptr (Ptr SqlTable))] [nf : u64]
+                                [any_empty : bool] [steps_p : (Ptr SqlJoinPlanStep)]
+                                [ptrs_p : (Ptr (Ptr (Ptr SqlExpr)))] [cnts_p : (Ptr i32)]
+                                [id : (Mut i32)] [rows : (Mut SqlResultRows)]) -> Unit
+  (if any_empty
+      (let ([emp (bytes-empty)])
+        (let-view ([(es _en) (bytes-slice emp)])
+          (let-view ([e0 (sub-slice es 0 0)])
+            (sql-explain-emit-note! rows id 0 2 0 e0 0))))
+      (when (and (> nf 0) (not (unsafe (ptr-null? steps_p)))
+                 (not (unsafe (ptr-null? src_tm_p))) (not (unsafe (ptr-null? src_own_p))))
+        (unsafe
+          (let ([sts (slice-from-raw-parts steps_p nf)]
+                [tms (slice-from-raw-parts src_tm_p nf)]
+                [owns (slice-from-raw-parts src_own_p nf)]
+                [ptrs (slice-from-raw-parts ptrs_p nf)]
+                [cnts (slice-from-raw-parts cnts_p nf)])
+            (with-view ([fs c -> from])
+              (let-view ([(fxs fn) (boxed-slice-view fs)])
+                (for-index ([k nf])
+                  (let-view ([stp (slice-at sts k)])
+                    (let ([ti-i (field stp tbl-idx)])
+                      (when (and (>= ti-i 0) (< (zext u64 ti-i) nf))
+                        (let ([ti (zext u64 ti-i)])
+                          (let ([tm-raw (slice-ref tms ti)]
+                                [tm-own (slice-ref owns ti)])
+                            (if (= k 0)
+                                (when (< ti fn)
+                                  (let-view ([fi (slice-at fxs ti)])
+                                    (bridge-explain-single-table!
+                                      env tm-raw (ptr-cast u8 (ref-as-ptr fi)) all_idxs
+                                      (slice-ref ptrs ti) (slice-ref cnts ti)
+                                      rows id 0 tm-own (field fi table-name) (field fi alias)
+                                      (field fi indexed-by) (field fi not-indexed) #f 0)))
+                                (when (not (ptr-null? tm-own))
+                                  (let ([os (slice-from-raw-parts tm-own 1)])
+                                    (let-view ([tm (slice-at os 0)])
+                                      (sql-explain-join-step! rows id tm all_idxs stp))))))))))))))))))
+
+(export-c (mvcc_explain_qp_stmt [env : (Ptr u8)] [inner_p : (Ptr SqlStatement)]
+                                [allow_hoist : bool] [has_multi_db : bool] [single_db_bound : bool]
+                                [single_tm_raw : (Ptr u8)] [single_fi_raw : (Ptr u8)]
+                                [single_tm_p : (Ptr SqlTable)] [single_tid : u32]
+                                [indexes_p : (Ptr SqlIndexes)] [colls_p : (Ptr SqlCollations)]
+                                [rows : (Mut SqlResultRows)]) -> Unit
+  (when (unsafe (ptr-null? inner_p)) (return))
+  (let ([emp-tm (empty-sql-table)]
+        [emp-ix (sql-schema-indexes-new)]
+        [emp-cl (sql-collations)]
+        [has-stm (not (unsafe (ptr-null? single_tm_p)))]
+        [null-u8 (unsafe (null-ptr u8))])
+    (var [agg-buf : (Array NativeExprBinding 32) (array-repeat (null-native-binding) 32)])
+    (var [conj-buf : (Array NativeExprBinding 32) (array-repeat (null-native-binding) 32)])
+    (var [na-cnt : i32 0])
+    (var [nc-cnt : i32 0])
+    (unsafe
+      (let ([s (slice-from-raw-parts inner_p 1)])
+        (let-view ([st (slice-at s 0)]
+                   [stm (raw-or-default-ref #:types (SqlTable) single_tm_p emp-tm)]
+                   [idxs (raw-or-default-ref #:types (SqlIndexes) indexes_p emp-ix)]
+                   [colls (raw-or-default-ref #:types (SqlCollations) colls_p emp-cl)])
+          (handle
+            (sql-explain-qp-stmt! #t st allow_hoist has_multi_db single_db_bound
+                                  has-stm stm single_tid idxs colls rows)
+            [(PlanHoisted child) (mvcc_plan_hoisted env child)]
+            [(RecordAggregate ch)
+             (let-view #:mut ([as (array-slice agg-buf)])
+               (sql-bind-fixed! as 32 na-cnt (native-binding ch) same-binding?))]
+            [(AggRecordConjunct ch)
+             (let ([idx nc-cnt])
+               (if (and (>= idx 0) (< idx 32))
+                   (begin
+                     (array-set! conj-buf (zext u64 idx) (native-binding ch))
+                     (set! nc-cnt (+ idx 1))
+                     #t)
+                   #f))]
+            [(AggIndexStats im st-out) (mvcc_ae_cb_index_stats env im st-out)]
+            [(AggBindIndexBounds im sc0 tk wmax lo hi ol oe oc)
+             (let-view ([cs (array-slice conj-buf)])
+               (mvcc_qp_bind_idx_bounds env single_tm_raw single_fi_raw
+                                        (ptr-cast u8 (slice-as-ptr cs)) nc-cnt
+                                        im sc0 tk wmax lo hi ol oe oc))]
+            [(QpPreHoist we fi)
+             (when (and has-stm (not has_multi_db) (cstring-null? (field fi schema-name))
+                        (<= (field (field stm layout) ncols) 64))
+               (var [mcols : SqlResultColumns
+                     (SqlResultColumns (vec-into-boxed-slice (vec-new #:types (SqlResultColumn))))])
+               (let ([nc (with-view ([f stm -> cols]) (vec-len f))])
+                 (sql-columns-init! mcols nc)
+                 (with-view #:mut ([vs mcols -> values])
+                   (let-view #:mut ([(cs m) (boxed-slice-mut-view vs)])
+                     (if (not (cstring-null? (field fi alias)))
+                         (let-view ([(as an) (cstring-view (field fi alias))])
+                           (ignore (sql-columns-table! cs m 0 stm as an #f colls)))
+                         (with-view ([tn stm -> name])
+                           (let ([nl (ddl-cstr-len-b tn)])
+                             (let-view ([(ns nn) (bytes-slice tn)])
+                               (let ([tk (min nl nn)])
+                                 (let-view ([sub (sub-slice ns 0 tk)])
+                                   (ignore (sql-columns-table! cs m 0 stm sub tk #f colls)))))))))))
+               (ignore (bridge-pre-hoist-where-cols! env null-u8 we mcols
+                                                     (= (field (field stm layout) without-rowid) 0)))
+               (mvcc_qp_clear_err env))]
+            [(QpOpenBaseScan p hc cm fcnt oid orows)
+             (let-view ([cs (array-slice conj-buf)])
+               (mvcc_qp_open_base_scan env single_tm_raw single_fi_raw
+                                       (ptr-cast u8 (slice-as-ptr cs)) nc-cnt
+                                       p hc cm fcnt oid orows))]
+            [(QpTryMinmaxOrBestEst acls na nc amask oid orows ohit obest)
+             (mut-set! ohit #f)
+             (mut-set! obest 0)
+             (when (and has-stm (not (ptr-null? single_fi_raw)))
+               (let ([fs-raw (slice-from-raw-parts (ptr-cast SqlFrom single_fi_raw) 1)])
+                 (let-view ([fi (slice-at fs-raw 0)]
+                            [as (array-slice agg-buf)]
+                            [cs (array-slice conj-buf)])
+                   (let ([cp (ptr-cast (Ptr (Ptr SqlExpr)) (slice-as-ptr cs))])
+                     (var [bind : RawIndexBinding (qp-empty-binding)])
+                     (mvcc_qp_init_binding env single_tm_raw (cstr-raw-ptr (field fi alias)) bind)
+                     (var [pkr : PkRange (sql-pk-new #f)])
+                     (qp-analyze-pk! bind stm cp nc pkr)
+                     (when (= acls 2)
+                       (var [mm : SqlExtrema
+                             (sql-extrema-new single_tid (field (field stm layout) ncols)
+                                              (field (field stm layout) int-pk-col) (= nc 0))])
+                       (let ([lbl : CString
+                              (if (not (cstring-null? (field fi alias)))
+                                  (cstring-clone (field fi alias))
+                                  (let ([b (bytes-empty)])
+                                    (with-view ([tn stm -> name]) (qp-copy-table-name-bytes! tn b))
+                                    (let-view ([(bs bn) (bytes-slice b)])
+                                      (if (> bn 0) (cstring-copy bs bn) (cstring-null)))))]
+                             [na-u (if (> na 0) (min (zext u64 na) 32) 0)])
+                         (let ([ap (ptr-cast (OptionalBox SqlExpr) (slice-as-ptr as))]
+                               [emp-an (vec-new #:types ((OptionalBox SqlExpr)))])
+                           (let-view ([(an-s mna) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) ap na-u emp-an)])
+                             (let ([mm-ok
+                                    (handle
+                                      (sql-agg-plan-fast-minmax! stm fi lbl idxs colls an-s mna nc pkr mm)
+                                      [(AggBindIndexBounds im sc0 tk wmax lo hi ol oe oc)
+                                       (mvcc_qp_bind_idx_bounds env single_tm_raw single_fi_raw
+                                                                (ptr-cast u8 cp) nc im sc0 tk wmax lo hi ol oe oc)]
+                                      [(AggAnalyzeCountIdx oe oiid olo ohi)
+                                       (var [c2 : SqlIndexChoice (SqlIndexChoice -1 #f (SqlIndexCost 0 0 0 #f #f #f #f #f))])
+                                       (var [l2 : SqlIndexKey (SqlIndexKey (array-repeat (trunc u8 0) 256) (bytes-empty) 0)])
+                                       (var [h2 : SqlIndexKey (SqlIndexKey (array-repeat (trunc u8 0) 256) (bytes-empty) 0)])
+                                       (var [tr2 : i64 0])
+                                       (qp-choose-index! env bind idxs stm cp nc (field fi not-indexed)
+                                                         (field fi indexed-by) #t #f 0 c2 l2 h2 tr2)
+                                       (let ([err (mvcc_sel_cb_get_err env)]
+                                             [s2 (field c2 slot)])
+                                         (if (!= err 0)
+                                             -1
+                                             (if (and (>= s2 0)
+                                                      (or (field c2 empty) (field (field c2 cost) complete)))
+                                                 (begin
+                                                   (mut-set! oe (field c2 empty))
+                                                   (when (not (field c2 empty))
+                                                     (let-view ([(es en) (vec-slice (field idxs entries))])
+                                                       (let ([su (zext u64 s2)])
+                                                         (when (< su en)
+                                                           (let-view ([sh (slice-at es su)] [im (shared-deref sh)])
+                                                             (mut-set! oiid (trunc u32 (field im engine-idx-id)))
+                                                             (let ([lb (index-key-bytes l2)] [hb (index-key-bytes h2)])
+                                                               (let-view ([(ls ln) (bytes-slice lb)] [(hs hn) (bytes-slice hb)])
+                                                                 (when (> ln 0) (bytes-append-slice! olo ls ln))
+                                                                 (when (> hn 0) (bytes-append-slice! ohi hs hn)))))))))
+                                                   1)
+                                                 0)))])])
+                               (mvcc_qp_clear_err env)
+                               (when (!= mm-ok 0)
+                                 (sql-explain-extrema! orows oid stm idxs mm na)
+                                 (mut-set! ohit #t)))))))
+                     (when (and (not ohit) (> nc 0) (not (field pkr empty-range))
+                                (not (field pkr is-point)) (not (field fi not-indexed)))
+                       (var [ch : SqlIndexChoice (SqlIndexChoice -1 #f (SqlIndexCost 0 0 0 #f #f #f #f #f))])
+                       (var [lok : SqlIndexKey (SqlIndexKey (array-repeat (trunc u8 0) 256) (bytes-empty) 0)])
+                       (var [hik : SqlIndexKey (SqlIndexKey (array-repeat (trunc u8 0) 256) (bytes-empty) 0)])
+                       (var [trows : i64 0])
+                       (qp-choose-index! env bind idxs stm cp nc (field fi not-indexed)
+                                         (field fi indexed-by) #f #t amask ch lok hik trows)
+                       (mvcc_qp_clear_err env)
+                       (let* ([best0 (if (or (field pkr has-lo) (field pkr has-hi))
+                                         (field pkr est-rows) (field pkr table-rows))]
+                              [best (if (and (>= (field ch slot) 0) (< (field (field ch cost) rows) best0))
+                                        (field (field ch cost) rows) best0)])
+                         (mut-set! obest best)))))))]
+            [(QpTryOrderedExplain sel c oid orows) (mvcc_qp_try_ordered env sel c oid orows)]
+            [(QpRunDpJoin c oid orows) (mvcc_qp_try_dp_join env c oid orows)]
+            [(QpDescribeSingle fidx is_dml hc cm oid orows)
+             (var [conj : (Vec (Ptr SqlExpr)) (vec-new #:types ((Ptr SqlExpr)))])
+             (var [tm-own : (Ptr SqlTable) (null-ptr SqlTable)])
+             (if is_dml
+                 (begin
+                   (let-view ([(ws wn) (optional-box-view (field st where-expr))])
+                     (when (> wn 0) (let-view ([we (slice-at ws 0)]) (qp-collect-conj-vec! we conj))))
+                   (let ([tm-raw (mvcc_qp_resolve_table env null-u8 #t (cstr-raw-ptr (field st table-name)) tm-own)]
+                         [emp-cs (cstring-null)])
+                     (let-view ([(cs cn) (vec-slice conj)])
+                       (bridge-explain-single-table!
+                         env tm-raw null-u8 idxs
+                         (if (> cn 0) (slice-as-ptr cs) (null-ptr (Ptr (Ptr SqlExpr)))) (trunc i32 cn)
+                         orows oid 0 tm-own emp-cs emp-cs emp-cs #f #f 0))))
+                 (let-view ([(ss sn) (optional-box-view (field st select))])
+                   (when (> sn 0)
+                     (let-view ([sel (slice-at ss 0)] [(cs cn) (boxed-slice-view (field sel cores))])
+                       (when (> cn 0)
+                         (let-view ([c0 (slice-at cs 0)] [(fs fn) (boxed-slice-view (field c0 from))])
+                           (when (and (>= fidx 0) (< (zext u64 fidx) fn))
+                             (let-view ([fi (slice-at fs (zext u64 fidx))])
+                               (let-view ([(ws wn) (optional-box-view (field c0 where-expr))])
+                                 (when (> wn 0) (let-view ([we (slice-at ws 0)]) (qp-collect-conj-vec! we conj))))
+                               (let ([fi-raw (ptr-cast u8 (ref-as-ptr fi))]
+                                     [tm-raw (mvcc_qp_resolve_table env (ptr-cast u8 (ref-as-ptr fi)) #f null-u8 tm-own)])
+                                 (let-view ([(cjs cjn) (vec-slice conj)])
+                                   (bridge-explain-single-table!
+                                     env tm-raw fi-raw idxs
+                                     (if (> cjn 0) (slice-as-ptr cjs) (null-ptr (Ptr (Ptr SqlExpr)))) (trunc i32 cjn)
+                                     orows oid 0 tm-own (field fi table-name) (field fi alias)
+                                     (field fi indexed-by) (field fi not-indexed) hc cm)))))))))))]))))))
+
+;; ============================================================================
+;; Wave 5 Step 4: Transactional DDL & Extended ALTER TABLE Engine
+;; (`sqlite/sql-ddl-engine.rkt`)
+;; ============================================================================
+
+(import-c (mvcc_ddl_cb_set_error [db : (Ptr u8)] [code : i32] [msg : (Ptr u8)] [n : u64]) -> Unit)
+(import-c (mvcc_ddl_cb_missing_coll [db : (Ptr u8)] [name : (Ptr u8)] [n : u64]) -> i32)
+(import-c (mvcc_ddl_cb_cat_ptrs [cat : u64]
+                                [out_idxs : (Mut (Ptr SqlIndexes))]
+                                [out_trigs : (Mut (Ptr SqlDefinitions))]
+                                [out_views : (Mut (Ptr SqlDefinitions))]
+                                [out_enums : (Mut (Ptr SqlEnums))]) -> Unit)
+(import-c (mvcc_ddl_cb_tm_owner [tm : u64]) -> (Ptr SqlTable))
+(import-c (mvcc_ddl_cb_cat_clone [src : u64] [min_cap : i32]) -> u64)
+(import-c (mvcc_ddl_cb_cat_release [cat : u64]) -> Unit)
+(import-c (mvcc_ddl_cb_cat_find_table [cat : u64] [name : (Ptr u8)] [n : u64] [out_tid : (Mut i32)]) -> u64)
+(import-c (mvcc_ddl_cb_cat_find_view [cat : u64] [name : (Ptr u8)] [n : u64] [out_name : (Mut Bytes)]) -> u64)
+(import-c (mvcc_ddl_cb_cat_table_count [cat : u64]) -> i32)
+(import-c (mvcc_ddl_cb_cat_table_at [cat : u64] [tid : i32]) -> u64)
+(import-c (mvcc_ddl_cb_cat_set_table [cat : u64] [tid : i32] [tm : u64]) -> Unit)
+(import-c (mvcc_ddl_cb_parse_table [cat : u64] [tid : i32] [sql : (Ptr u8)] [n : u64]
+                                   [out_err : (Mut Bytes)]) -> u64)
+(import-c (mvcc_ddl_cb_release_table [tm : u64]) -> Unit)
+(import-c (mvcc_ddl_cb_set_table_id [tm : u64] [tid : i32]) -> Unit)
+(import-c (mvcc_ddl_cb_temp_find [db : (Ptr u8)] [name : (Ptr u8)] [n : u64] [is_view : bool]) -> bool)
+(import-c (mvcc_ddl_cb_eval_checks [db : (Ptr u8)] [sdb : (Ptr u8)] [tx : (Ptr u8)]
+                                   [cat : u64] [tm : u64] [rid : i64] [row : (Ptr SqlResultCell)]) -> i32)
+(import-c (mvcc_ddl_cb_check_fk [db : (Ptr u8)] [sdb : (Ptr u8)] [tx : (Ptr u8)]
+                                [cat : u64] [tm : u64] [view : (Ref SqlWriteView)]) -> i32)
+(import-c (mvcc_ddl_cb_eval_using [db : (Ptr u8)] [sdb : (Ptr u8)] [tx : (Ptr u8)]
+                                  [cat : u64] [tm : u64] [rid : i64] [row : (Ptr SqlResultCell)]
+                                  [expr : (Ref SqlExpr)] [sid : u64] [out : (Mut SqlResultCell)]) -> i32)
+(import-c (mvcc_ddl_cb_eval_gen [db : (Ptr u8)] [sdb : (Ptr u8)] [tx : (Ptr u8)]
+                                [cat : u64] [tm : u64] [rid : i64] [row : (Ptr SqlResultCell)]) -> i32)
+(import-c (mvcc_ddl_cb_stage_pop_index [db : (Ptr u8)] [eng : (Ptr u8)] [tx : (Ptr u8)]
+                                       [tm : u64] [im : (Mut SqlIndex)]) -> i32)
+(import-c (mvcc_ddl_cb_backfill_virtual [db : (Ptr u8)] [eng : (Ptr u8)] [tx : (Ptr u8)]
+                                        [cur_cat : u64] [old_tm : u64] [new_tm : u64]) -> i32)
+(import-c (mvcc_ddl_cb_check_view_foreign [db : (Ptr u8)] [vm : (Ref SqlDefinition)]
+                                          [own_sc : (Ptr u8)]) -> i32)
+(import-c (mvcc_ddl_cb_set_deferred_fk [db : (Ptr u8)]) -> Unit)
+(import-c (mvcc_ddl_cb_page_err [db : (Ptr u8)] [perr : i32]) -> i32)
+(import-c (mvcc_ddl_cb_alloc_scope_id) -> u64)
+
+(define-fn (ddl-slice-ptr [s : (Ref (Slice u8 n))] [n : u64]) -> (Ptr u8) #:inline always
+  (if (> n 0) (unsafe (slice-as-ptr s)) (unsafe (null-ptr u8))))
+
+(define-fn (ddl-cstr-len-b [b : (Ref Bytes)]) -> u64
+  (let-view ([(s n) (bytes-slice b)])
+    (loop ([i : u64 0]) #:invariant (<= i n)
+      (if (and (< i n) (!= (slice-ref s i) 0)) (recur (+! i 1)) i))))
+
+(define-fn (ddl-report-missing-coll [db : (Ptr u8)] [tm : (Ref SqlTable)] [ci : i32]) -> i32
+  (when (< ci 0) (return 1))
+  (let ([u (zext u64 ci)])
+    (with-view ([tcols tm -> cols])
+      (let-view ([(cs cn) (vec-slice tcols)])
+        (if (< u cn)
+            (let-view ([cm (slice-at cs u)])
+              (with-view ([cname cm -> custom-name])
+                (let ([cl (ddl-cstr-len-b cname)])
+                  (let-view ([(s sn) (bytes-slice cname)])
+                    (let ([tk (min cl sn)])
+                      (mvcc_ddl_cb_missing_coll db (if (> tk 0) (unsafe (slice-as-ptr s)) (unsafe (null-ptr u8))) tk))))))
+            1)))))
+
+(define-fn (ddl-err-b! [db : (Ptr u8)] [code : i32] [b : (Ref Bytes)]) -> Unit
+  (let ([cl (ddl-cstr-len-b b)])
+    (let-view ([(s n) (bytes-slice b)])
+      (let ([tk (min cl n)])
+        (mvcc_ddl_cb_set_error db code (if (> tk 0) (unsafe (slice-as-ptr s)) (unsafe (null-ptr u8))) tk)))))
+
+(define-fn (ddl-err-sl! [db : (Ptr u8)] [code : i32] [s : (Ref (Slice u8 n))] [n : u64]) -> Unit
+  (mvcc_ddl_cb_set_error db code (ddl-slice-ptr s n) n))
+
+(define-fn (ddl-err-cstr-buf! [db : (Ptr u8)] [code : i32] [ebuf : (Ref (Slice u8 n))] [n : u64]
+                              [fb : (Ref (Slice u8 fn))] [fn : u64]) -> Unit
+  (var [el : u64 0])
+  (loop ([i : u64 0]) #:invariant (<= i n)
+    (when (< i n)
+      (if (!= (slice-ref ebuf i) 0)
+          (begin (set! el (+! i 1)) (recur (+! i 1)))
+          (void))))
+  (let ([k (min el n)])
+    (if (> k 0)
+        (let-view ([sub (sub-slice ebuf 0 k)])
+          (mvcc_ddl_cb_set_error db code (ddl-slice-ptr sub k) k))
+        (mvcc_ddl_cb_set_error db code (ddl-slice-ptr fb fn) fn))))
+
+(define-fn (ddl-bridge-drop-table-fk! [db : (Ptr u8)] [tx : (Mut TxState)] [cur-cat : u64]
+                                      [existing-tok : u64] [existing-tid : u32]
+                                      [fk-enabled : bool] [explicit-tx : bool]
+                                      [defer-fks : bool] [flag : (Ptr u8)]) -> i32
+  (when (not fk-enabled) (return 0))
+  (let ([ep (mvcc_ddl_cb_tm_owner existing-tok)]
+        [nt (mvcc_ddl_cb_cat_table_count cur-cat)])
+    (when (unsafe (ptr-null? ep)) (return 0))
+    (unsafe
+      (let ([es (slice-from-raw-parts ep 1)])
+        (let-view ([etm (slice-at es 0)])
+          (var [rc : i32 0])
+          (var [t : i32 0])
+          (loop ()
+            (when (and (= rc 0) (< t nt))
+              (let ([ctok (mvcc_ddl_cb_cat_table_at cur-cat t)])
+                (when (and (!= ctok 0) (!= (zext u32 t) existing-tid))
+                  (let ([cp (mvcc_ddl_cb_tm_owner ctok)])
+                    (when (not (ptr-null? cp))
+                      (let ([cs (slice-from-raw-parts cp 1)])
+                        (let-view ([ctm (slice-at cs 0)])
+                          (when (> (field (field ctm layout) n-fks) 0)
+                            (var [deferred : bool #f])
+                            (set! rc
+                              (handle (sql-schema-check-drop! tx (zext u32 t) ctm etm explicit-tx defer-fks deferred)
+                                [(WriteInterrupted) (sqlite-interrupted? flag)]))
+                            (when deferred (mvcc_ddl_cb_set_deferred_fk db))
+                            (when (!= rc 0)
+                              (let ([perr (sqlite_io_take_page_err)])
+                                (if (!= perr 0)
+                                    (set! rc (mvcc_ddl_cb_page_err db perr))
+                                    (let ([msg (cond
+                                                 [(= rc 787) (bytes-lit "FOREIGN KEY constraint failed")]
+                                                 [(= rc 11)  (bytes-lit "corrupt record")]
+                                                 [(= rc 9)   (bytes-lit "interrupted")]
+                                                 [else       (bytes-lit "table scan error")])])
+                                      (ddl-err-b! db rc msg))))))))))))
+              (set! t (+ t 1))
+              (recur)))
+          rc)))))
+
+(define-fn (ddl-bridge-create-index! [db : (Ptr u8)] [eng-p : (Ptr u8)] [tx-p : (Ptr u8)]
+                                     [tx : (Mut TxState)] [new-cat : u64] [tm : u64] [tid : u32]
+                                     [rs : (Ref (Slice u8 rn))] [rn : u64] [repl : bool]) -> i32
+  (var [ix : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+  (var [tr : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+  (var [vw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+  (var [en : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+  (mvcc_ddl_cb_cat_ptrs new-cat ix tr vw en)
+  (let ([tp (mvcc_ddl_cb_tm_owner tm)])
+    (when (or (unsafe (ptr-null? tp)) (unsafe (ptr-null? ix))) (return 1))
+    (unsafe
+      (let ([ts (slice-from-raw-parts tp 1)] [is (slice-from-raw-parts ix 1)])
+        (let-view ([t (slice-at ts 0)])
+          (let-view #:mut ([idxs (slice-at is 0)])
+            (var [ebuf : (Array u8 256) (array-repeat (trunc u8 0) 256)])
+            (var [im : SqlIndex (let-view #:mut ([es (array-slice ebuf)]) (sql-index-parse rs rn es 256))])
+            (when (= (field im ncols) 0)
+              (let ([fb (bytes-lit "invalid CREATE INDEX")])
+                (let-view ([es (array-slice ebuf)] [(fs fn) (bytes-slice fb)])
+                  (ddl-err-cstr-buf! db 1 es 256 fs fn)))
+              (return 1))
+            (var [mcol : (Array u8 128) (array-repeat (trunc u8 0) 128)])
+            (unless (let-view #:mut ([ms (array-slice mcol)]) (sql-index-bind! im t ms 128))
+              (var [msg : Bytes (bytes-empty)])
+              (let ([pfx (bytes-lit "no such column: ")])
+                (let-view ([(ps pn) (bytes-slice pfx)]) (bytes-append-slice! msg ps pn)))
+              (loop ([k : u64 0]) #:invariant (<= k 128)
+                (when (< k 128)
+                  (let ([ch (array-ref mcol k)])
+                    (when (!= ch 0) (bytes-push! msg ch) (recur (+! k 1))))))
+              (ddl-err-b! db 1 msg)
+              (return 1))
+            (when (and (!= (field (field t layout) without-rowid) 0) (!= (field im index-kind) 0))
+              (let ([m (bytes-lit "FTS/vector indexes are not supported on WITHOUT ROWID tables")])
+                (ddl-err-b! db 1 m))
+              (return 1))
+            (let ([prc (mvcc_ddl_cb_stage_pop_index db eng-p tx-p tm im)])
+              (when (< prc 0) (return (ddl-report-missing-coll db t (- -1 prc))))
+              (when (!= prc 0)
+                (if (= (bitand prc #xFF) 19)
+                    (if (or (= (field im index-kind) 2) (= (field im index-kind) 3))
+                        (let ([m (bytes-lit "vector dimension or format mismatch")])
+                          (ddl-err-b! db 19 m))
+                        (begin
+                          (var [ucols : (Array u8 512) (array-repeat (trunc u8 0) 512)])
+                          (let-view #:mut ([us (array-slice ucols)]) (sql-unique-columns! im t us 512))
+                          (var [msg : Bytes (bytes-empty)])
+                          (let ([pfx (bytes-lit "UNIQUE constraint failed: ")])
+                            (let-view ([(ps pn) (bytes-slice pfx)]) (bytes-append-slice! msg ps pn)))
+                          (loop ([k : u64 0]) #:invariant (<= k 512)
+                            (when (< k 512)
+                              (let ([ch (array-ref ucols k)])
+                                (when (!= ch 0) (bytes-push! msg ch) (recur (+! k 1))))))
+                          (ddl-err-b! db 2067 msg)))
+                    (begin
+                      (var [msg : Bytes (bytes-empty)])
+                      (let ([pfx (bytes-lit "failed to populate index ")])
+                        (let-view ([(ps pn) (bytes-slice pfx)]) (bytes-append-slice! msg ps pn)))
+                      (with-view ([inm im -> name])
+                        (let ([il (ddl-cstr-len-b inm)])
+                          (let-view ([(is2 in2) (bytes-slice inm)])
+                            (let ([tk (min il in2)])
+                              (when (> tk 0)
+                                (let-view ([sub (sub-slice is2 0 tk)])
+                                  (bytes-append-slice! msg sub tk)))))))
+                      (ddl-err-b! db prc msg)))
+                (return prc))
+              (when repl (sql-repl-stage-ddl-create-index! tx tid im))
+              (sql-index-put! idxs im)
+              0)))))))
+
+(define-fn (ddl-bridge-put-def! [db : (Ptr u8)] [eng : (Ref DbEngine)] [tx : (Mut TxState)]
+                                [own-sc : (Ptr u8)] [new-cat : u64] [is-view : bool]
+                                [check-foreign : bool] [rs : (Ref (Slice u8 rn))] [rn : u64]
+                                [repl : bool]) -> i32
+  (var [ix : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+  (var [tr : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+  (var [vw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+  (var [en : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+  (mvcc_ddl_cb_cat_ptrs new-cat ix tr vw en)
+  (let ([dp (if is-view vw tr)])
+    (when (unsafe (ptr-null? dp)) (return 1))
+    (unsafe
+      (let ([ds (slice-from-raw-parts dp 1)])
+        (let-view #:mut ([defs (slice-at ds 0)])
+          (var [ebuf : (Array u8 256) (array-repeat (trunc u8 0) 256)])
+          (var [def : SqlDefinition
+                 (let-view #:mut ([es (array-slice ebuf)])
+                   (sql-parse-definition rs rn is-view es 256))])
+          (when (= (with-view ([nm def -> name]) (bytes-len nm)) 0)
+            (let ([fb (if is-view (bytes-lit "invalid CREATE VIEW") (bytes-lit "invalid CREATE TRIGGER"))])
+              (let-view ([es (array-slice ebuf)] [(fs fn) (bytes-slice fb)])
+                (ddl-err-cstr-buf! db 1 es 256 fs fn)))
+            (return 1))
+          (when (and is-view check-foreign)
+            (let ([frc (mvcc_ddl_cb_check_view_foreign db def own-sc)])
+              (when (!= frc 0) (return frc))))
+          (var [dname : Bytes (bytes-empty)])
+          (with-view ([nm def -> name])
+            (let ([nl (ddl-cstr-len-b nm)])
+              (let-view ([(ns nb) (bytes-slice nm)])
+                (let ([tk (min nl nb)])
+                  (when (> tk 0) (let-view ([sub (sub-slice ns 0 tk)]) (bytes-append-slice! dname sub tk)))))))
+          (let ([rc (sql-ddl-put-definition! eng tx defs def)])
+            (when (!= rc 0)
+              (ddl-err-b! db rc (if is-view (bytes-lit "failed to stage CREATE VIEW")
+                                            (bytes-lit "failed to stage CREATE TRIGGER")))
+              (return rc))
+            (when repl
+              (let ([slot (let-view ([(ns nn) (bytes-slice dname)]) (sql-definition-find defs ns nn))])
+                (when (>= slot 0)
+                  (with-view ([ents defs -> entries])
+                    (let-view ([(exs enx) (vec-slice ents)])
+                      (let ([su (zext u64 slot)])
+                        (when (< su enx)
+                          (let-view ([sh (slice-at exs su)] [stored (shared-deref sh)])
+                            (if is-view
+                                (sql-repl-stage-ddl-create-view! tx stored)
+                                (sql-repl-stage-ddl-create-trigger! tx stored))))))))))
+            0))))))
+
+(export-c (mvcc_ddl_stage_schema_change
+            [db : (Ptr u8)] [sdb : (Ptr u8)]
+            [eng : (Ref DbEngine)] [tx0 : (Mut TxState)]
+            [colls : (Ref SqlCollations)] [flag : (Ptr u8)]
+            [own_sc : (Ptr u8)] [is_temp_target : bool] [repl_on : bool]
+            [fk_enabled : bool] [explicit_tx : bool] [defer_fks : bool]
+            [cur_cat : u64] [st : (Ref SqlStatement)]
+            [out_new_cat : (Mut u64)]) -> i32
+  (let ([eng-p (unsafe (ptr-cast u8 (ref-as-ptr eng)))])
+    (handle
+      (sql-ddl-stage-schema-change! eng tx0 cur_cat st is_temp_target repl_on out_new_cat)
+      [(DdlSetError code msg n) (ddl-err-sl! db code msg n)]
+      [(DdlCatClone src mc) (mvcc_ddl_cb_cat_clone src mc)]
+      [(DdlCatRelease c) (mvcc_ddl_cb_cat_release c)]
+      [(DdlCatFindTable c nm n otid) (mvcc_ddl_cb_cat_find_table c (ddl-slice-ptr nm n) n otid)]
+      [(DdlCatFindView c nm n onm) (mvcc_ddl_cb_cat_find_view c (ddl-slice-ptr nm n) n onm)]
+      [(DdlCatFindViewSlot c nm n)
+       (var [ix : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [tr : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [vw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [en : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (mvcc_ddl_cb_cat_ptrs c ix tr vw en)
+       (if (unsafe (ptr-null? vw))
+           -1
+           (unsafe
+             (let ([s (slice-from-raw-parts vw 1)])
+               (let-view ([v (slice-at s 0)])
+                 (sql-definition-find v nm n)))))]
+      [(DdlCatFindIndex c nm n)
+       (var [ix : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [tr : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [vw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [en : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (mvcc_ddl_cb_cat_ptrs c ix tr vw en)
+       (if (unsafe (ptr-null? ix))
+           -1
+           (unsafe
+             (let ([s (slice-from-raw-parts ix 1)])
+               (let-view ([v (slice-at s 0)])
+                 (sql-index-find v nm n)))))]
+      [(DdlCatFindTrigger c nm n)
+       (var [ix : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [tr : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [vw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [en : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (mvcc_ddl_cb_cat_ptrs c ix tr vw en)
+       (if (unsafe (ptr-null? tr))
+           -1
+           (unsafe
+             (let ([s (slice-from-raw-parts tr 1)])
+               (let-view ([v (slice-at s 0)])
+                 (sql-definition-find v nm n)))))]
+      [(DdlCatTableCount c) (mvcc_ddl_cb_cat_table_count c)]
+      [(DdlCatTableAt c tid) (mvcc_ddl_cb_cat_table_at c tid)]
+      [(DdlCatSetTable c tid tm) (mvcc_ddl_cb_cat_set_table c tid tm)]
+      [(DdlParseTable c tid sq n oerr) (mvcc_ddl_cb_parse_table c tid (ddl-slice-ptr sq n) n oerr)]
+      [(DdlReleaseTable tm) (mvcc_ddl_cb_release_table tm)]
+      [(DdlTempFindTable nm n) (mvcc_ddl_cb_temp_find db (ddl-slice-ptr nm n) n #f)]
+      [(DdlTempFindView nm n) (mvcc_ddl_cb_temp_find db (ddl-slice-ptr nm n) n #t)]
+      [(DdlTmInfo tm out)
+       (let ([p (mvcc_ddl_cb_tm_owner tm)])
+         (when (not (unsafe (ptr-null? p)))
+           (unsafe
+             (let ([s (slice-from-raw-parts p 1)])
+               (let-view ([t (slice-at s 0)]) (sql-ddl-tm-info! t out))))))]
+      [(DdlTmFindCol tm nm n)
+       (let ([p (mvcc_ddl_cb_tm_owner tm)])
+         (if (unsafe (ptr-null? p))
+             -1
+             (unsafe
+               (let ([s (slice-from-raw-parts p 1)])
+                 (let-view ([t (slice-at s 0)]) (sql-table-column t nm n))))))]
+      [(DdlTmColMeta tm ci og opk onm)
+       (bytes-clear! onm)
+       (let ([p (mvcc_ddl_cb_tm_owner tm)])
+         (when (and (>= ci 0) (not (unsafe (ptr-null? p))))
+           (unsafe
+             (let ([s (slice-from-raw-parts p 1)])
+               (let-view ([t (slice-at s 0)])
+                 (with-view ([cols t -> cols])
+                   (let-view ([(cs cn) (vec-slice cols)])
+                     (let ([u (zext u64 ci)])
+                       (when (< u cn)
+                         (let-view ([cm (slice-at cs u)])
+                           (mut-set! og (field cm gen-kind))
+                           (mut-set! opk (field cm is-pk))
+                           (with-view ([cnm cm -> name])
+                             (let ([cl (ddl-cstr-len-b cnm)])
+                               (let-view ([(bs bn) (bytes-slice cnm)])
+                                 (let ([tk (min cl bn)])
+                                   (when (> tk 0)
+                                     (let-view ([sub (sub-slice bs 0 tk)])
+                                       (bytes-append-slice! onm sub tk)))))))))))))))))]
+      [(DdlTmColUniqDiff t1 t2)
+       (let ([p1 (mvcc_ddl_cb_tm_owner t1)] [p2 (mvcc_ddl_cb_tm_owner t2)])
+         (if (or (unsafe (ptr-null? p1)) (unsafe (ptr-null? p2)))
+             #f
+             (unsafe
+               (let ([s1 (slice-from-raw-parts p1 1)] [s2 (slice-from-raw-parts p2 1)])
+                 (let-view ([r1 (slice-at s1 0)] [r2 (slice-at s2 0)])
+                   (sql-ddl-cols-uniq-diff? r1 r2))))))]
+      [(DdlBackfillVirtualCol tx c ot nt)
+       (mvcc_ddl_cb_backfill_virtual db (unsafe (ptr-cast u8 (ref-as-ptr eng)))
+                                     (unsafe (ptr-cast u8 (mut-as-ptr tx))) c ot nt)]
+      [(DdlBridgeCreateTable tx cat tm repl out-tid)
+       (var [ix : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [tr : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [vw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [en : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (mvcc_ddl_cb_cat_ptrs cat ix tr vw en)
+       (let ([tp (mvcc_ddl_cb_tm_owner tm)])
+         (if (or (unsafe (ptr-null? tp)) (unsafe (ptr-null? ix)))
+             (begin (mvcc_ddl_cb_release_table tm) 1)
+             (unsafe
+               (let ([ts (slice-from-raw-parts tp 1)] [is (slice-from-raw-parts ix 1)])
+                 (let-view ([t (slice-at ts 0)])
+                   (let-view #:mut ([idxs (slice-at is 0)])
+                     (let ([tid (sql-ddl-create! eng tx t idxs)])
+                       (if (< tid 0)
+                           (let ([erc : i32 (if (= tid -2) 1 13)])
+                             (var [msg : Bytes (bytes-empty)])
+                             (let ([p1 (bytes-lit "failed to create table ")]
+                                   [p2 (bytes-lit " or its indexes")])
+                               (let-view ([(s1 n1) (bytes-slice p1)] [(s2 n2) (bytes-slice p2)])
+                                 (bytes-append-slice! msg s1 n1)
+                                 (with-view ([tn t -> name])
+                                   (let ([tl (ddl-cstr-len-b tn)])
+                                     (let-view ([(ts2 tn2) (bytes-slice tn)])
+                                       (let ([tk (min tl tn2)])
+                                         (when (> tk 0)
+                                           (let-view ([sub (sub-slice ts2 0 tk)])
+                                             (bytes-append-slice! msg sub tk)))))))
+                                 (bytes-append-slice! msg s2 n2)))
+                             (ddl-err-b! db erc msg)
+                             (mvcc_ddl_cb_release_table tm)
+                             erc)
+                           (begin
+                             (mvcc_ddl_cb_set_table_id tm tid)
+                             (mvcc_ddl_cb_cat_set_table cat tid tm)
+                             (mut-set! out-tid tid)
+                             (when repl (sql-repl-stage-ddl-create-table! tx t (zext u32 tid)))
+                             0)))))))))]
+      [(DdlBridgeUpdateTable tx tid tm)
+       (let ([tp (mvcc_ddl_cb_tm_owner tm)])
+         (if (unsafe (ptr-null? tp))
+             #f
+             (unsafe
+               (let ([ts (slice-from-raw-parts tp 1)])
+                 (let-view ([t (slice-at ts 0)])
+                   (sql-ddl-update! tx tid t))))))]
+      [(DdlBridgeDropTable tx cat tm tid seq-tid repl)
+       (var [ix : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [tr : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [vw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [en : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (mvcc_ddl_cb_cat_ptrs cat ix tr vw en)
+       (let ([tp (mvcc_ddl_cb_tm_owner tm)])
+         (if (or (unsafe (ptr-null? tp)) (unsafe (ptr-null? ix)) (unsafe (ptr-null? tr)))
+             #f
+             (unsafe
+               (let ([ts (slice-from-raw-parts tp 1)]
+                     [is (slice-from-raw-parts ix 1)]
+                     [trs (slice-from-raw-parts tr 1)])
+                 (let-view ([t (slice-at ts 0)])
+                   (let-view #:mut ([idxs (slice-at is 0)] [trigs (slice-at trs 0)])
+                     (let ([prev-supp (tx-set-repl-suppress! tx #t)])
+                       (let ([ok (sql-ddl-drop! tx t idxs trigs seq-tid)])
+                         (ignore (tx-set-repl-suppress! tx prev-supp))
+                         (when ok
+                           (mvcc_ddl_cb_cat_set_table cat (trunc i32 tid) 0)
+                           (when repl
+                             (with-view ([tn t -> name])
+                               (let ([tl (ddl-cstr-len-b tn)])
+                                 (let-view ([(ts2 tn2) (bytes-slice tn)])
+                                   (let ([tk (min tl tn2)])
+                                     (let-view ([sub (sub-slice ts2 0 tk)])
+                                       (sql-repl-stage-ddl-drop-table! tx tid sub tk))))))))
+                         ok))))))))]
+      [(DdlBridgeDropTableFk tx cur-cat tm tid)
+       (ddl-bridge-drop-table-fk! db tx cur-cat tm tid fk_enabled explicit_tx defer_fks flag)]
+      [(DdlBridgeMissingColl tm start)
+       (let ([tp (mvcc_ddl_cb_tm_owner tm)])
+         (if (unsafe (ptr-null? tp))
+             0
+             (unsafe
+               (let ([ts (slice-from-raw-parts tp 1)])
+                 (let-view ([t (slice-at ts 0)])
+                   (let ([m (sql-missing-collation colls t start)])
+                     (if (>= m 0) (ddl-report-missing-coll db t m) 0)))))))]
+      [(DdlBridgeAddCheck tx tm ntm tid why)
+       (let ([p1 (mvcc_ddl_cb_tm_owner tm)] [p2 (mvcc_ddl_cb_tm_owner ntm)])
+         (if (or (unsafe (ptr-null? p1)) (unsafe (ptr-null? p2)))
+             -1
+             (unsafe
+               (let ([s1 (slice-from-raw-parts p1 1)] [s2 (slice-from-raw-parts p2 1)])
+                 (let-view ([t1 (slice-at s1 0)] [t2 (slice-at s2 0)])
+                   (sql-add-check! tx tid t1 t2 why))))))]
+      [(DdlBridgeAddSource tm cs cn out)
+       (let ([tp (mvcc_ddl_cb_tm_owner tm)])
+         (if (unsafe (ptr-null? tp))
+             #f
+             (unsafe
+               (let ([ts (slice-from-raw-parts tp 1)])
+                 (let-view ([t (slice-at ts 0)])
+                   (sql-add-source! t cs cn out))))))]
+      [(DdlBridgeSchemaCopy tx old-tid new-tid ntm new-cat)
+       (var [ix : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [tr : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [vw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [en : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (mvcc_ddl_cb_cat_ptrs new-cat ix tr vw en)
+       (let ([tp (mvcc_ddl_cb_tm_owner ntm)])
+         (if (or (unsafe (ptr-null? tp)) (unsafe (ptr-null? ix)))
+             1
+             (unsafe
+               (let ([ts (slice-from-raw-parts tp 1)] [is (slice-from-raw-parts ix 1)])
+                 (let-view ([t (slice-at ts 0)] [idxs (slice-at is 0)])
+                   (let ([prev-supp (tx-set-repl-suppress! tx #t)])
+                     (let ([rc (sql-schema-copy! eng tx old-tid new-tid t idxs)])
+                       (ignore (tx-set-repl-suppress! tx prev-supp))
+                       rc)))))))]
+      [(DdlBridgeAlterDeps tx old-tm ntm tid col src-cat dst-cat ocs ocn nns nnn)
+       (var [six : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [str : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [svw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [sen : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (var [dix : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [dtr : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [dvw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [den : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (mvcc_ddl_cb_cat_ptrs src-cat six str svw sen)
+       (mvcc_ddl_cb_cat_ptrs dst-cat dix dtr dvw den)
+       (let ([op (mvcc_ddl_cb_tm_owner old-tm)] [np (mvcc_ddl_cb_tm_owner ntm)])
+         (if (or (unsafe (ptr-null? op)) (unsafe (ptr-null? np))
+                 (unsafe (ptr-null? six)) (unsafe (ptr-null? str))
+                 (unsafe (ptr-null? dix)) (unsafe (ptr-null? dtr)))
+             1
+             (unsafe
+               (let ([os (slice-from-raw-parts op 1)] [ns (slice-from-raw-parts np 1)]
+                     [sis (slice-from-raw-parts six 1)] [sts (slice-from-raw-parts str 1)]
+                     [dis (slice-from-raw-parts dix 1)] [dts (slice-from-raw-parts dtr 1)])
+                 (let-view ([ot (slice-at os 0)] [nt (slice-at ns 0)]
+                            [sidxs (slice-at sis 0)] [strigs (slice-at sts 0)])
+                   (let-view #:mut ([didxs (slice-at dis 0)] [dtrigs (slice-at dts 0)])
+                     (var [ebuf : (Array u8 256) (array-repeat (trunc u8 0) 256)])
+                     (let ([rc (let-view #:mut ([es (array-slice ebuf)])
+                                 (handle
+                                   (sql-alter-dependencies! eng tx ot nt tid col sidxs strigs didxs dtrigs colls es 256)
+                                   [(WriteInterrupted) (sqlite-interrupted? flag)]
+                                   [(SqlCollate a ao an b bo bn cl) (custom-collate a ao an b bo bn cl)]))])
+                       (cond
+                         [(< rc 0) (ddl-report-missing-coll db nt (- -1 rc))]
+                         [(!= rc 0)
+                          (let ([fb (bytes-lit "failed to rebuild dependencies during RENAME")])
+                            (let-view ([es (array-slice ebuf)] [(fs fn) (bytes-slice fb)])
+                              (ddl-err-cstr-buf! db rc es 256 fs fn)))
+                          rc]
+                         [else
+                          (let ([tx-p (ptr-cast u8 (mut-as-ptr tx))])
+                            (handle
+                              (sql-ddl-rename-non-btree-indexes! tx sidxs didxs ot ntm nt col ocs ocn nns nnn)
+                              [(DdlSetError code msg mn) (ddl-err-sl! db code msg mn)]
+                              [(DdlStagePopIndex ttok im) (mvcc_ddl_cb_stage_pop_index db eng-p tx-p ttok im)]))]))))))))]
+      [(DdlBridgeCreateIndex tx new-cat tm tid rs rn repl)
+       (let ([tx-p (unsafe (ptr-cast u8 (mut-as-ptr tx)))])
+         (ddl-bridge-create-index! db eng-p tx-p tx new-cat tm tid rs rn repl))]
+      [(DdlBridgeDropIndex tx cur-cat new-cat slot repl)
+       (var [six : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [str : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [svw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [sen : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (var [dix : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [dtr : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [dvw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [den : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (mvcc_ddl_cb_cat_ptrs cur-cat six str svw sen)
+       (mvcc_ddl_cb_cat_ptrs new-cat dix dtr dvw den)
+       (if (or (< slot 0) (unsafe (ptr-null? six)) (unsafe (ptr-null? dix)))
+           1
+           (unsafe
+             (let ([ss (slice-from-raw-parts six 1)] [ds (slice-from-raw-parts dix 1)])
+               (let-view ([sidxs (slice-at ss 0)])
+                 (let-view #:mut ([didxs (slice-at ds 0)])
+                   (with-view ([ies sidxs -> entries])
+                     (let-view ([(ixs nix) (vec-slice ies)])
+                       (let ([su (zext u64 slot)])
+                         (if (>= su nix)
+                             1
+                             (let-view ([sh (slice-at ixs su)] [im (shared-deref sh)])
+                               (if (field im is-autoindex)
+                                   (begin
+                                     (ddl-err-b! db 1 (bytes-lit "index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped"))
+                                     1)
+                                   (if (not (sql-ddl-drop-index! tx didxs im))
+                                       (begin
+                                         (ddl-err-b! db 13 (bytes-lit "failed to stage DROP INDEX"))
+                                         13)
+                                       (begin
+                                         (when repl
+                                           (with-view ([inm im -> name] [tnm im -> tbl-name])
+                                             (let ([il (ddl-cstr-len-b inm)] [tl (ddl-cstr-len-b tnm)])
+                                               (let-view ([(is2 ibn) (bytes-slice inm)] [(ts2 tbn) (bytes-slice tnm)])
+                                                 (let ([itk (min il ibn)] [ttk (min tl tbn)])
+                                                   (var [ptid : i32 0])
+                                                   (let ([ptm (mvcc_ddl_cb_cat_find_table cur-cat
+                                                                (if (> ttk 0) (slice-as-ptr ts2) (null-ptr u8)) ttk ptid)])
+                                                     (let-view ([isub (sub-slice is2 0 itk)] [tsub (sub-slice ts2 0 ttk)])
+                                                       (sql-repl-stage-ddl-drop-index! tx
+                                                         (if (!= ptm 0) (zext u32 ptid) 0) isub itk tsub ttk))))))))
+                                         0)))))))))))))]
+      [(DdlBridgePutDef tx new-cat is-view check-foreign rs rn repl)
+       (ddl-bridge-put-def! db eng tx own_sc new-cat is-view check-foreign rs rn repl)]
+      [(DdlBridgeDropDef tx cur-cat new-cat is-view slot repl)
+       (var [six : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [str : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [svw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [sen : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (var [dix : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [dtr : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [dvw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [den : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (mvcc_ddl_cb_cat_ptrs cur-cat six str svw sen)
+       (mvcc_ddl_cb_cat_ptrs new-cat dix dtr dvw den)
+       (let ([sp (if is-view svw str)] [dp (if is-view dvw dtr)])
+         (if (or (< slot 0) (unsafe (ptr-null? sp)) (unsafe (ptr-null? dp)))
+             1
+             (unsafe
+               (let ([ss (slice-from-raw-parts sp 1)] [ds (slice-from-raw-parts dp 1)])
+                 (let-view ([sdefs (slice-at ss 0)])
+                   (let-view #:mut ([ddefs (slice-at ds 0)])
+                     (with-view ([ents sdefs -> entries])
+                       (let-view ([(exs enx) (vec-slice ents)])
+                         (let ([su (zext u64 slot)])
+                           (if (>= su enx)
+                               1
+                               (let-view ([sh (slice-at exs su)] [ex (shared-deref sh)])
+                                 (if (not (sql-ddl-drop-definition! tx ddefs ex))
+                                     (begin
+                                       (ddl-err-b! db 13 (if is-view (bytes-lit "failed to stage DROP VIEW")
+                                                                     (bytes-lit "failed to stage DROP TRIGGER")))
+                                       13)
+                                     (begin
+                                       (when repl
+                                         (with-view ([nm ex -> name] [tnm ex -> tbl-name])
+                                           (let ([nl (ddl-cstr-len-b nm)] [tl (ddl-cstr-len-b tnm)])
+                                             (let-view ([(ns nb) (bytes-slice nm)] [(ts tb) (bytes-slice tnm)])
+                                               (let ([ntk (min nl nb)] [ttk (min tl tb)])
+                                                 (let-view ([nsub (sub-slice ns 0 ntk)] [tsub (sub-slice ts 0 ttk)])
+                                                   (if is-view
+                                                       (sql-repl-stage-ddl-drop-view! tx nsub ntk)
+                                                       (sql-repl-stage-ddl-drop-trigger! tx nsub ntk tsub ttk))))))))
+                                       0)))))))))))))]
+      [(DdlBridgeValidateRows tx cat tm tid nnci do-strict do-checks do-fks)
+       (var [ix : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [tr : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [vw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [en : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (mvcc_ddl_cb_cat_ptrs cat ix tr vw en)
+       (let ([tp (mvcc_ddl_cb_tm_owner tm)] [emp-en (sql-enums-new)])
+         (if (unsafe (ptr-null? tp))
+             0
+             (unsafe
+               (let ([ts (slice-from-raw-parts tp 1)] [tx-p (ptr-cast u8 (mut-as-ptr tx))])
+                 (let-view ([t (slice-at ts 0)]
+                            [enums (raw-or-default-ref #:types (SqlEnums) en emp-en)])
+                   (handle
+                     (sql-ddl-validate-table-rows! tx tid cat tm t enums nnci do-strict do-checks do-fks fk_enabled)
+                     [(DdlSetError code msg mn) (ddl-err-sl! db code msg mn)]
+                     [(DdlEvalChecks c ttok rid row nc)
+                      (mvcc_ddl_cb_eval_checks db sdb tx-p c ttok rid
+                        (if (> nc 0) (slice-as-ptr row) (null-ptr SqlResultCell)))]
+                     [(DdlCheckFkView c ttok v) (mvcc_ddl_cb_check_fk db sdb tx-p c ttok v)]))))))]
+      [(DdlBridgeDropCollectIndexes tx cur-cat new-cat tm has-dc dc dcl out-sqls)
+       (var [six : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [str : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [svw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [sen : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (var [dix : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [dtr : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [dvw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [den : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (mvcc_ddl_cb_cat_ptrs cur-cat six str svw sen)
+       (mvcc_ddl_cb_cat_ptrs new-cat dix dtr dvw den)
+       (let ([tp (mvcc_ddl_cb_tm_owner tm)])
+         (if (or (unsafe (ptr-null? tp)) (unsafe (ptr-null? six)) (unsafe (ptr-null? dix)))
+             1
+             (unsafe
+               (let ([ts (slice-from-raw-parts tp 1)] [ss (slice-from-raw-parts six 1)] [ds (slice-from-raw-parts dix 1)])
+                 (let-view ([t (slice-at ts 0)] [sidxs (slice-at ss 0)])
+                   (let-view #:mut ([didxs (slice-at ds 0)])
+                     (sql-ddl-drop-collect-indexes! tx sidxs didxs t has-dc dc dcl out-sqls)))))))]
+      [(DdlBridgeRebuildIndexes tx new-cat ntm tid idx-sqls)
+       (var [ix : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [tr : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [vw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [en : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (mvcc_ddl_cb_cat_ptrs new-cat ix tr vw en)
+       (let ([tp (mvcc_ddl_cb_tm_owner ntm)])
+         (if (or (unsafe (ptr-null? tp)) (unsafe (ptr-null? ix)))
+             1
+             (unsafe
+               (let ([ts (slice-from-raw-parts tp 1)] [is (slice-from-raw-parts ix 1)]
+                     [tx-p (ptr-cast u8 (mut-as-ptr tx))])
+                 (let-view ([t (slice-at ts 0)])
+                   (let-view #:mut ([idxs (slice-at is 0)])
+                     (handle
+                       (sql-ddl-rebuild-indexes! eng tx tid ntm t idxs colls idx-sqls)
+                       [(WriteInterrupted) (sqlite-interrupted? flag)]
+                       [(SqlCollate a ao an b bo bn cl) (custom-collate a ao an b bo bn cl)]
+                       [(DdlSetError code msg mn) (ddl-err-sl! db code msg mn)]
+                       [(DdlMissingCollation nm nn) (mvcc_ddl_cb_missing_coll db (ddl-slice-ptr nm nn) nn)]
+                       [(DdlStagePopIndex ttok im) (mvcc_ddl_cb_stage_pop_index db eng-p tx-p ttok im)])))))))]
+      [(DdlBridgeRebuildAutoindexes tx new-cat ntm tid)
+       (var [ix : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [tr : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [vw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [en : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (mvcc_ddl_cb_cat_ptrs new-cat ix tr vw en)
+       (let ([tp (mvcc_ddl_cb_tm_owner ntm)])
+         (if (or (unsafe (ptr-null? tp)) (unsafe (ptr-null? ix)))
+             1
+             (unsafe
+               (let ([ts (slice-from-raw-parts tp 1)] [is (slice-from-raw-parts ix 1)])
+                 (let-view ([t (slice-at ts 0)])
+                   (let-view #:mut ([idxs (slice-at is 0)])
+                     (let ([rc (handle (sql-ddl-rebuild-autoindexes! eng tx tid t idxs colls)
+                                 [(WriteInterrupted) (sqlite-interrupted? flag)]
+                                 [(SqlCollate a ao an b bo bn cl) (custom-collate a ao an b bo bn cl)])])
+                       (cond
+                         [(< rc 0) (ddl-report-missing-coll db t (- -1 rc))]
+                         [(!= rc 0)
+                          (var [msg : Bytes (bytes-empty)])
+                          (let ([pfx (if (= rc 1555)
+                                         (bytes-lit "PRIMARY KEY constraint failed: ")
+                                         (bytes-lit "UNIQUE constraint failed: "))])
+                            (let-view ([(ps pn) (bytes-slice pfx)]) (bytes-append-slice! msg ps pn)))
+                          (with-view ([tn t -> name])
+                            (let ([tl (ddl-cstr-len-b tn)])
+                              (let-view ([(ts2 tn2) (bytes-slice tn)])
+                                (let ([tk (min tl tn2)])
+                                  (when (> tk 0)
+                                    (let-view ([sub (sub-slice ts2 0 tk)]) (bytes-append-slice! msg sub tk)))))))
+                          (ddl-err-b! db rc msg)
+                          rc]
+                         [else 0]))))))))]
+      [(DdlBridgeRekeyIntPk tx old-tm new-tm tid)
+       (let ([p1 (mvcc_ddl_cb_tm_owner old-tm)] [p2 (mvcc_ddl_cb_tm_owner new-tm)])
+         (if (or (unsafe (ptr-null? p1)) (unsafe (ptr-null? p2)))
+             1
+             (unsafe
+               (let ([s1 (slice-from-raw-parts p1 1)] [s2 (slice-from-raw-parts p2 1)])
+                 (let-view ([t1 (slice-at s1 0)] [t2 (slice-at s2 0)])
+                   (handle (sql-ddl-rekey-rows-for-int-pk! eng tx tid t1 t2)
+                     [(DdlSetError code msg mn) (ddl-err-sl! db code msg mn)]))))))]
+      [(DdlBridgeMatIntPk tx old-tm tid)
+       (let ([p1 (mvcc_ddl_cb_tm_owner old-tm)])
+         (if (unsafe (ptr-null? p1))
+             1
+             (unsafe
+               (let ([s1 (slice-from-raw-parts p1 1)])
+                 (let-view ([t1 (slice-at s1 0)])
+                   (handle (sql-ddl-materialize-int-pk-rows! tx tid t1)
+                     [(DdlSetError code msg mn) (ddl-err-sl! db code msg mn)]))))))]
+      [(DdlBridgeRewriteDropCol tx old-tm tid drop-ci)
+       (let ([p1 (mvcc_ddl_cb_tm_owner old-tm)])
+         (if (unsafe (ptr-null? p1))
+             1
+             (unsafe
+               (let ([s1 (slice-from-raw-parts p1 1)])
+                 (let-view ([t1 (slice-at s1 0)])
+                   (handle (sql-ddl-rewrite-drop-col-rows! tx tid t1 drop-ci)
+                     [(DdlSetError code msg mn) (ddl-err-sl! db code msg mn)]))))))]
+      [(DdlBridgeRewriteAlterCol tx cur-cat new-cat old-tm new-tm tid ci using-slot)
+       (var [six : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [str : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [svw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [sen : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (var [dix : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [dtr : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [dvw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [den : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (mvcc_ddl_cb_cat_ptrs cur-cat six str svw sen)
+       (mvcc_ddl_cb_cat_ptrs new-cat dix dtr dvw den)
+       (let ([p1 (mvcc_ddl_cb_tm_owner old-tm)] [p2 (mvcc_ddl_cb_tm_owner new-tm)]
+             [emp-e1 (sql-enums-new)] [emp-e2 (sql-enums-new)]
+             [usid (if (not (box-empty? using-slot)) (mvcc_ddl_cb_alloc_scope_id) 0)])
+         (if (or (unsafe (ptr-null? p1)) (unsafe (ptr-null? p2)))
+             1
+             (unsafe
+               (let ([s1 (slice-from-raw-parts p1 1)] [s2 (slice-from-raw-parts p2 1)]
+                     [tx-p (ptr-cast u8 (mut-as-ptr tx))])
+                 (let-view ([t1 (slice-at s1 0)] [t2 (slice-at s2 0)]
+                            [ce (raw-or-default-ref #:types (SqlEnums) sen emp-e1)]
+                            [ne (raw-or-default-ref #:types (SqlEnums) den emp-e2)])
+                   (handle
+                     (sql-ddl-rewrite-alter-col-rows! eng tx tid new-cat old-tm new-tm t1 t2 ce ne ci using-slot usid fk_enabled)
+                     [(DdlSetError code msg mn) (ddl-err-sl! db code msg mn)]
+                     [(DdlEvalUsing c ttok rid row nc expr sid out)
+                      (mvcc_ddl_cb_eval_using db sdb tx-p c ttok rid
+                        (if (> nc 0) (slice-as-ptr row) (null-ptr SqlResultCell)) expr sid out)]
+                     [(DdlEvalGenCols c ttok rid row nc)
+                      (mvcc_ddl_cb_eval_gen db sdb tx-p c ttok rid
+                        (if (> nc 0) (slice-as-ptr row) (null-ptr SqlResultCell)))]
+                     [(DdlEvalChecks c ttok rid row nc)
+                      (mvcc_ddl_cb_eval_checks db sdb tx-p c ttok rid
+                        (if (> nc 0) (slice-as-ptr row) (null-ptr SqlResultCell)))]
+                     [(DdlCheckFkView c ttok v) (mvcc_ddl_cb_check_fk db sdb tx-p c ttok v)]))))))]
+      [(DdlBridgeCheckDropColLocal cur-cat tm drop-ci cs cn is-casc)
+       (var [ix : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [tr : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [vw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [en : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (mvcc_ddl_cb_cat_ptrs cur-cat ix tr vw en)
+       (let ([tp (mvcc_ddl_cb_tm_owner tm)])
+         (if (or (unsafe (ptr-null? tp)) (unsafe (ptr-null? ix)) (unsafe (ptr-null? tr)))
+             1
+             (unsafe
+               (let ([ts (slice-from-raw-parts tp 1)] [is (slice-from-raw-parts ix 1)] [trs (slice-from-raw-parts tr 1)])
+                 (let-view ([t (slice-at ts 0)] [idxs (slice-at is 0)] [trigs (slice-at trs 0)])
+                   (handle (sql-ddl-check-drop-col-local! t drop-ci cs cn idxs trigs is-casc)
+                     [(DdlSetError code msg mn) (ddl-err-sl! db code msg mn)]))))))]
+      [(DdlBridgeCheckDropColParentFk tm ctm cs cn)
+       (let ([p1 (mvcc_ddl_cb_tm_owner tm)] [p2 (mvcc_ddl_cb_tm_owner ctm)])
+         (if (or (unsafe (ptr-null? p1)) (unsafe (ptr-null? p2)))
+             0
+             (unsafe
+               (let ([s1 (slice-from-raw-parts p1 1)] [s2 (slice-from-raw-parts p2 1)])
+                 (let-view ([t1 (slice-at s1 0)] [t2 (slice-at s2 0)])
+                   (handle (sql-ddl-check-drop-col-parent-fk! t1 t2 cs cn)
+                     [(DdlSetError code msg mn) (ddl-err-sl! db code msg mn)]))))))]
+      [(DdlBridgeCheckDropColChecks ntm cs cn)
+       (let ([p1 (mvcc_ddl_cb_tm_owner ntm)])
+         (if (unsafe (ptr-null? p1))
+             0
+             (unsafe
+               (let ([s1 (slice-from-raw-parts p1 1)])
+                 (let-view ([t1 (slice-at s1 0)])
+                   (handle (sql-ddl-check-drop-col-surviving-checks! t1 cs cn)
+                     [(DdlSetError code msg mn) (ddl-err-sl! db code msg mn)]))))))]
+      [(DdlBridgeDropCascadeTrigs tx cur-cat new-cat tm cs cn)
+       (var [six : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [str : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [svw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [sen : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (var [dix : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [dtr : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [dvw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [den : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (mvcc_ddl_cb_cat_ptrs cur-cat six str svw sen)
+       (mvcc_ddl_cb_cat_ptrs new-cat dix dtr dvw den)
+       (let ([tp (mvcc_ddl_cb_tm_owner tm)])
+         (when (and (not (unsafe (ptr-null? tp))) (not (unsafe (ptr-null? str))) (not (unsafe (ptr-null? dtr))))
+           (unsafe
+             (let ([ts (slice-from-raw-parts tp 1)] [ss (slice-from-raw-parts str 1)] [ds (slice-from-raw-parts dtr 1)])
+               (let-view ([t (slice-at ts 0)] [strigs (slice-at ss 0)])
+                 (let-view #:mut ([dtrigs (slice-at ds 0)])
+                   (sql-ddl-drop-cascade-triggers! tx strigs dtrigs t cs cn)))))))]
+      [(DdlBridgeEnumCreate tx cur-cat new-cat rs rn repl out-changed)
+       (var [six : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [str : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [svw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [sen : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (var [dix : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [dtr : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [dvw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [den : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (mvcc_ddl_cb_cat_ptrs cur-cat six str svw sen)
+       (mvcc_ddl_cb_cat_ptrs new-cat dix dtr dvw den)
+       (let ([emp-e (sql-enums-new)])
+         (if (unsafe (ptr-null? den))
+             1
+             (unsafe
+               (let ([ds (slice-from-raw-parts den 1)])
+                 (let-view ([ce (raw-or-default-ref #:types (SqlEnums) sen emp-e)])
+                   (let-view #:mut ([ne (slice-at ds 0)])
+                     (var [ebuf : (Array u8 256) (array-repeat (trunc u8 0) 256)])
+                     (let ([rc (let-view #:mut ([es (array-slice ebuf)])
+                                 (sql-enum-create-from-sql-tx! eng tx ce ne rs rn repl out-changed es 256))])
+                       (when (!= rc 0)
+                         (let ([fb (bytes-lit "failed to create enum type")])
+                           (let-view ([es (array-slice ebuf)] [(fs fn) (bytes-slice fb)])
+                             (ddl-err-cstr-buf! db rc es 256 fs fn))))
+                       rc)))))))]
+      [(DdlBridgeEnumFind cat nm n out-name)
+       (var [ix : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [tr : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [vw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [en : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (mvcc_ddl_cb_cat_ptrs cat ix tr vw en)
+       (bytes-clear! out-name)
+       (if (unsafe (ptr-null? en))
+           0
+           (unsafe
+             (let ([es (slice-from-raw-parts en 1)])
+               (let-view ([enums (slice-at es 0)])
+                 (let ([tid (sql-enums-find-id enums nm n)])
+                   (when (!= tid 0)
+                     (var [nbuf : (Array u8 256) (array-repeat (trunc u8 0) 256)])
+                     (let-view #:mut ([ns (array-slice nbuf)])
+                       (ignore (sql-enums-copy-name-by-id! enums tid ns 256)))
+                     (loop ([k : u64 0]) #:invariant (<= k 256)
+                       (when (< k 256)
+                         (let ([ch (array-ref nbuf k)])
+                           (when (!= ch 0) (bytes-push! out-name ch) (recur (+! k 1)))))))
+                   tid)))))]
+      [(DdlBridgeEnumDropDep tm etid out-col)
+       (bytes-clear! out-col)
+       (let ([tp (mvcc_ddl_cb_tm_owner tm)])
+         (if (unsafe (ptr-null? tp))
+             -1
+             (unsafe
+               (let ([ts (slice-from-raw-parts tp 1)])
+                 (let-view ([t (slice-at ts 0)])
+                   (let ([ci (sql-ddl-enum-drop-has-dep t etid)])
+                     (when (>= ci 0)
+                       (with-view ([tcols t -> cols])
+                         (let-view ([(cs cn) (vec-slice tcols)])
+                           (let ([u (zext u64 ci)])
+                             (when (< u cn)
+                               (let-view ([cm (slice-at cs u)])
+                                 (with-view ([cnm cm -> name])
+                                   (let ([cl (ddl-cstr-len-b cnm)])
+                                     (let-view ([(bs bn) (bytes-slice cnm)])
+                                       (let ([tk (min cl bn)])
+                                         (when (> tk 0)
+                                           (let-view ([sub (sub-slice bs 0 tk)])
+                                             (bytes-append-slice! out-col sub tk)))))))))))))
+                     ci))))))]
+      [(DdlBridgeEnumDropCat new-cat nm n)
+       (var [ix : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [tr : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [vw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [en : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (mvcc_ddl_cb_cat_ptrs new-cat ix tr vw en)
+       (when (not (unsafe (ptr-null? en)))
+         (unsafe
+           (let ([es (slice-from-raw-parts en 1)])
+             (let-view #:mut ([enums (slice-at es 0)])
+               (ignore (sql-enums-drop! enums nm n))))))]
+      [(DdlBridgeEnumDropStage tx cur-cat etid)
+       (var [ix : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [tr : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [vw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [en : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (mvcc_ddl_cb_cat_ptrs cur-cat ix tr vw en)
+       (if (unsafe (ptr-null? en))
+           1
+           (unsafe
+             (let ([es (slice-from-raw-parts en 1)])
+               (let-view ([enums (slice-at es 0)])
+                 (sql-enum-drop-stage-tx! tx enums etid)))))]
+      [(DdlBridgeEnumAlter tx cur-cat new-cat est out-changed out-rewrite out-etid)
+       (var [six : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [str : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [svw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [sen : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (var [dix : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [dtr : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [dvw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [den : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (mvcc_ddl_cb_cat_ptrs cur-cat six str svw sen)
+       (mvcc_ddl_cb_cat_ptrs new-cat dix dtr dvw den)
+       (let ([emp-e (sql-enums-new)])
+         (if (unsafe (ptr-null? den))
+             1
+             (unsafe
+               (let ([ds (slice-from-raw-parts den 1)])
+                 (let-view ([ce (raw-or-default-ref #:types (SqlEnums) sen emp-e)])
+                   (let-view #:mut ([ne (slice-at ds 0)])
+                     (let ([tnb (if (cstring-null? (field est table-name)) (bytes-empty)
+                                    (let-view ([(s n) (cstring-view (field est table-name))]) (bytes-from-slice s n)))]
+                           [olb (if (cstring-null? (field est alter-old-col)) (bytes-empty)
+                                    (let-view ([(s n) (cstring-view (field est alter-old-col))]) (bytes-from-slice s n)))]
+                           [nlb (if (cstring-null? (field est alter-new-col)) (bytes-empty)
+                                    (let-view ([(s n) (cstring-view (field est alter-new-col))]) (bytes-from-slice s n)))])
+                       (var [ebuf : (Array u8 256) (array-repeat (trunc u8 0) 256)])
+                       (let ([rc (let-view ([(ts tn) (bytes-slice tnb)] [(os on) (bytes-slice olb)] [(ns nn) (bytes-slice nlb)])
+                                   (let-view #:mut ([es (array-slice ebuf)])
+                                     (sql-enum-alter-tx! tx ce ne ts tn (field est alter-subkind)
+                                                         (field est if-not-exists) (field est enum-before) (field est enum-after)
+                                                         os on (not (cstring-null? (field est alter-old-col)))
+                                                         ns nn (not (cstring-null? (field est alter-new-col)))
+                                                         out-changed out-rewrite out-etid es 256)))])
+                         (when (!= rc 0)
+                           (let ([fb (bytes-lit "failed to alter enum type")])
+                             (let-view ([es (array-slice ebuf)] [(fs fn) (bytes-slice fb)])
+                               (ddl-err-cstr-buf! db rc es 256 fs fn))))
+                         rc))))))))]
+      [(DdlBridgeEnumColMask tm etid out-arr-mask)
+       (let ([tp (mvcc_ddl_cb_tm_owner tm)])
+         (if (unsafe (ptr-null? tp))
+             (begin (mut-set! out-arr-mask 0) 0)
+             (unsafe
+               (let ([ts (slice-from-raw-parts tp 1)])
+                 (let-view ([t (slice-at ts 0)])
+                   (mut-set! out-arr-mask (sql-ddl-table-enum-arr-mask t etid))
+                   (sql-ddl-table-enum-col-mask t etid))))))]
+      [(DdlBridgeEnumRewriteDefaults work-tm new-cat etid col-mask ro rn has-ren)
+       (var [ix : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [tr : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [vw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [en : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (mvcc_ddl_cb_cat_ptrs new-cat ix tr vw en)
+       (let ([tp (mvcc_ddl_cb_tm_owner work-tm)] [emp-e (sql-enums-new)])
+         (when (not (unsafe (ptr-null? tp)))
+           (unsafe
+             (let ([ts (slice-from-raw-parts tp 1)])
+               (let-view ([ne (raw-or-default-ref #:types (SqlEnums) en emp-e)])
+                 (let-view #:mut ([t (slice-at ts 0)])
+                   (let ([rol (ddl-cstr-len-b ro)] [rnl (ddl-cstr-len-b rn)])
+                     (let-view ([(ros ron) (bytes-slice ro)] [(rns rnn) (bytes-slice rn)])
+                       (let ([rotk (min rol ron)] [rntk (min rnl rnn)])
+                         (let-view ([rosub (sub-slice ros 0 rotk)] [rnsub (sub-slice rns 0 rntk)])
+                           (sql-table-rewrite-enum-defaults! t ne etid col-mask rosub rotk rnsub rntk has-ren)))))))))))]
+      [(DdlBridgeEnumRewriteRows tx old-tm work-tm new-cat tid etid col-mask is-drop ro rn has-ren)
+       (var [ix : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+       (var [tr : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [vw : (Ptr SqlDefinitions) (unsafe (null-ptr SqlDefinitions))])
+       (var [en : (Ptr SqlEnums) (unsafe (null-ptr SqlEnums))])
+       (mvcc_ddl_cb_cat_ptrs new-cat ix tr vw en)
+       (let ([tp (mvcc_ddl_cb_tm_owner old-tm)]
+             [wp (mvcc_ddl_cb_tm_owner work-tm)]
+             [emp-e (sql-enums-new)])
+         (if (or (unsafe (ptr-null? tp)) (unsafe (ptr-null? wp)))
+             1
+             (unsafe
+               (let ([ts (slice-from-raw-parts tp 1)] [ws (slice-from-raw-parts wp 1)])
+                 (let-view ([t1 (slice-at ts 0)] [t2 (slice-at ws 0)]
+                            [ne (raw-or-default-ref #:types (SqlEnums) en emp-e)])
+                   (handle (sql-ddl-rewrite-enum-rows! tx tid t1 t2 ne etid col-mask is-drop ro rn has-ren)
+                     [(DdlSetError code msg mn) (ddl-err-sl! db code msg mn)]))))))]
+      [(DdlBridgeReplStage tx kind tm tid i2 s1 s2)
+       (let ([l1 (ddl-cstr-len-b s1)] [l2 (ddl-cstr-len-b s2)])
+         (let-view ([(p1 n1) (bytes-slice s1)] [(p2 n2) (bytes-slice s2)])
+           (let ([k1 (min l1 n1)] [k2 (min l2 n2)])
+             (let-view ([sub1 (sub-slice p1 0 k1)] [sub2 (sub-slice p2 0 k2)])
+               (cond
+                 [(= kind 5) (sql-repl-stage-ddl-type! tx (REPL_DDL_DROP_TYPE) sub1 k1 sub2 k2)]
+                 [(= kind 6) (sql-repl-stage-ddl-type! tx (REPL_DDL_ALTER_TYPE) sub1 k1 sub2 k2)]
+                 [else
+                  (let ([tp (mvcc_ddl_cb_tm_owner tm)])
+                    (when (not (unsafe (ptr-null? tp)))
+                      (unsafe
+                        (let ([ts (slice-from-raw-parts tp 1)])
+                          (let-view ([t (slice-at ts 0)])
+                            (cond
+                              [(= kind 1) (sql-repl-stage-ddl-add-col! tx t tid (trunc u16 i2))]
+                              [(= kind 2) (sql-repl-stage-ddl-rename-col! tx t tid (trunc u16 i2) sub1 k1 sub2 k2)]
+                              [(= kind 3) (sql-repl-stage-ddl-rename-table! tx (zext u32 i2) tid sub1 k1 t)]
+                              [(= kind 4) (sql-repl-stage-ddl-alter-table! tx t tid sub1 k1)]))))))])))))])))
+
+;; ============================================================================
+;; Wave 6 Step 1: SQL Search Predicates, Scans & Scalar Functions
+;; (`sqlite/sql-search-sql.rkt`)
+;; ============================================================================
+
+(import-c (mvcc_ss_cb_set_error [env : (Ptr u8)] [code : i32] [msg : (Ptr u8)] [n : u64]) -> Unit)
+(import-c (mvcc_ss_cb_check_page_err [env : (Ptr u8)]) -> bool)
+(import-c (mvcc_ss_cb_find_index [env : (Ptr u8)] [name : (Ptr u8)] [n : u64] [is_vec : bool]
+                                 [out_tm_p : (Mut (Ptr SqlTable))] [out_tid : (Mut u32)]
+                                 [out_sdb_tag : (Mut u64)] [out_eng_p : (Mut (Ptr DbEngine))]
+                                 [out_tx_p : (Mut (Ptr TxState))]) -> (Ptr SqlIndex))
+(import-c (mvcc_ss_cb_eval_expr [env : (Ptr u8)] [outer : (Ptr u8)]
+                                [expr : (Ref SqlExpr)] [out : (Mut SqlResultCell)]) -> i32)
+(import-c (mvcc_ss_cb_eval_where [env : (Ptr u8)] [outer : (Ptr u8)] [out_rs : (Ptr u8)]
+                                 [without_rowid : bool] [scan_sid : u64]
+                                 [pred : (Ptr SqlExpr)] [row : (Ptr SqlResultCell)]
+                                 [rid : i64] [out_keep : (Mut bool)]) -> i32)
+(import-c (mvcc_ss_cb_probe_rel [ctx : (Ptr u8)] [out_est : (Mut i64)]
+                                [out_point : (Mut bool)] [out_empty : (Mut bool)]) -> i32)
+(import-c (mvcc_ss_cb_prefilter_scan [ctx : (Ptr u8)] [skip_idx : i32] [rel_mask : u64]
+                                     [out_rows : (Mut SqlResultRows)]) -> i32)
+
+(define-fn (ss-bridge-lookup-index [env : (Ptr u8)] [nm : (Ref (Slice u8 n))] [n : u64]
+                                   [is-vec : bool] [out-tbl-lo : (Mut Bytes)]) -> u64
+  (bytes-clear! out-tbl-lo)
+  (var [tmp : (Ptr SqlTable) (unsafe (null-ptr SqlTable))])
+  (var [tid : u32 0])
+  (var [sdb : u64 0])
+  (var [engp : (Ptr DbEngine) (unsafe (null-ptr DbEngine))])
+  (var [txp : (Ptr TxState) (unsafe (null-ptr TxState))])
+  (let ([imp (mvcc_ss_cb_find_index env (ddl-slice-ptr nm n) n is-vec tmp tid sdb engp txp)])
+    (when (unsafe (ptr-null? imp)) (return 0))
+    (unsafe
+      (let ([s (slice-from-raw-parts imp 1)])
+        (let-view ([im (slice-at s 0)])
+          (with-view ([tlo im -> tbl-lower])
+            (let ([tl (ddl-cstr-len-b tlo)])
+              (let-view ([(bs bn) (bytes-slice tlo)])
+                (let ([tk (min tl bn)])
+                  (when (> tk 0)
+                    (let-view ([sub (sub-slice bs 0 tk)])
+                      (bytes-append-slice! out-tbl-lo sub tk))))))))))
+    (unsafe (ptr-to-int imp))))
+
+(define-fn (ss-bridge-get-row! [eng : (Ref DbEngine)] [tx-p : (Ptr TxState)]
+                               [tid : u32] [rid : i64] [buf : (Mut (Vec u8))]) -> i32
+  (vec-clear! buf)
+  (if (not (unsafe (ptr-null? tx-p)))
+      (unsafe
+        (let ([ts (slice-from-raw-parts tx-p 1)])
+          (let-view #:mut ([tx (slice-at ts 0)])
+            (handle
+              (let ([src (handle
+                           (tx-get-span-source tx tid rid)
+                           [(EmitValSpan b off len)
+                            (use-view [(s n) (bytes-slice b)])
+                            (when (and (> len 0) (<= off n) (<= len (- n off)))
+                              (use-view [sub (sub-slice s off len)])
+                              (vec-append-slice-u8! buf sub len))])])
+                (if (> src 0) 1 0))
+              [(TableNotFound) -1]))))
+      (handle
+        (let ([found (handle
+                       (db-engine-get-span-fast eng tid rid)
+                       [(EmitValSpan b off len)
+                        (use-view [(s n) (bytes-slice b)])
+                        (when (and (> len 0) (<= off n) (<= len (- n off)))
+                          (use-view [sub (sub-slice s off len)])
+                          (vec-append-slice-u8! buf sub len))])])
+          (if found 1 0))
+        [(TableNotFound) -1])))
+
+(define-fn (ss-bridge-copy-err! [msg : (Ref Bytes)] [err : (Mut (Slice u8 ecap))] [ecap : u64]) -> Unit
+  (when (= ecap 0) (return))
+  (let-view ([(ms mn) (bytes-slice msg)])
+    (let ([k (min mn (- ecap 1))])
+      (for-index ([i k]) (slice-set! err i (slice-ref ms i)))
+      (slice-set! err k (trunc u8 0)))))
+
+(define-fn (ss-bridge-append-u64! [dst : (Mut Bytes)] [v : u64]) -> Unit
+  (var [tmp : (Array u8 24) (array-repeat (trunc u8 0) 24)])
+  (if (= v 0)
+      (bytes-push! dst 48)
+      (let ([n (loop ([len : u64 0] [x : u64 v]) #:invariant (<= len 24)
+                 (if (and (> x 0) (< len 24))
+                     (let ([d (rem x 10)])
+                       (array-set! tmp len (trunc u8 (+! 48 d)))
+                       (recur (+! len 1) (/ x 10)))
+                     len))])
+        (let ([n0 (min n 24)])
+          (loop ([i : u64 n0]) #:invariant (<= i 24)
+            (when (> i 0)
+              (let ([p (- i 1)])
+                (bytes-push! dst (array-ref tmp p))
+                (recur p))))))))
+
+(define-fn (ss-bridge-func-run-fts! [env : (Ptr u8)] [cache : (Mut SqlSearchCache)]
+                                    [iname : (Ref (Slice u8 inl))] [inl : u64]
+                                    [q : (Ref (Slice u8 qlen))] [qlen : u64]
+                                    [k1 : f64] [b : f64] [req-lim : u64] [reuse-lim : bool]
+                                    [out-slot : (Mut i64)]
+                                    [err : (Mut (Slice u8 ecap))] [ecap : u64]) -> i32
+  (var [tmp : (Ptr SqlTable) (unsafe (null-ptr SqlTable))])
+  (var [tid : u32 0])
+  (var [sdb : u64 0])
+  (var [engp : (Ptr DbEngine) (unsafe (null-ptr DbEngine))])
+  (var [txp : (Ptr TxState) (unsafe (null-ptr TxState))])
+  (let ([imp (mvcc_ss_cb_find_index env (ddl-slice-ptr iname inl) inl #f tmp tid sdb engp txp)])
+    (when (unsafe (ptr-null? imp)) (return -3))
+    (let ([emp-tm (empty-sql-table)]
+          [has-tm (not (unsafe (ptr-null? tmp)))])
+      (unsafe
+        (let ([is (slice-from-raw-parts imp 1)])
+          (let-view ([im (slice-at is 0)]
+                     [tm (raw-or-default-ref #:types (SqlTable) tmp emp-tm)])
+            (if (not (ptr-null? txp))
+                (let ([ts (slice-from-raw-parts txp 1)])
+                  (let-view #:mut ([tx (slice-at ts 0)])
+                    (sql-fts-run-and-cache-tx! cache sdb tx im tm has-tm tid q qlen k1 b
+                      req-lim reuse-lim out-slot err ecap)))
+                (if (not (ptr-null? engp))
+                    (let ([es (slice-from-raw-parts engp 1)])
+                      (let-view ([eng (slice-at es 0)])
+                        (sql-fts-run-and-cache-eng! cache sdb eng im tm has-tm tid q qlen k1 b
+                          req-lim reuse-lim out-slot err ecap)))
+                    1))))))))
+
+(define-fn (ss-bridge-func-run-vec! [env : (Ptr u8)] [cache : (Mut SqlSearchCache)]
+                                    [iname : (Ref (Slice u8 inl))] [inl : u64]
+                                    [q-valid : bool] [q : (Ref (Slice u8 qlen))] [qlen : u64]
+                                    [have-k : bool] [k : u64] [req-np : u32] [rid : i64]
+                                    [out-slot : (Mut i64)]
+                                    [out-exact-hit : (Mut bool)] [out-exact-dist : (Mut f64)]
+                                    [err : (Mut (Slice u8 ecap))] [ecap : u64]) -> i32
+  (mut-set! out-exact-hit #f)
+  (var [tmp : (Ptr SqlTable) (unsafe (null-ptr SqlTable))])
+  (var [tid : u32 0])
+  (var [sdb : u64 0])
+  (var [engp : (Ptr DbEngine) (unsafe (null-ptr DbEngine))])
+  (var [txp : (Ptr TxState) (unsafe (null-ptr TxState))])
+  (let ([imp (mvcc_ss_cb_find_index env (ddl-slice-ptr iname inl) inl #t tmp tid sdb engp txp)])
+    (when (unsafe (ptr-null? imp)) (return -3))
+    (when (not q-valid) (return 0))
+    (let ([emp-tm (empty-sql-table)]
+          [has-tm (not (unsafe (ptr-null? tmp)))])
+      (unsafe
+        (let ([is (slice-from-raw-parts imp 1)])
+          (let-view ([im (slice-at is 0)]
+                     [tm (raw-or-default-ref #:types (SqlTable) tmp emp-tm)])
+            (if have-k
+                (if (not (ptr-null? txp))
+                    (let ([ts (slice-from-raw-parts txp 1)])
+                      (let-view #:mut ([tx (slice-at ts 0)])
+                        (sql-vec-run-and-cache-tx! cache sdb tx im tm has-tm tid q qlen k req-np out-slot err ecap)))
+                    (if (not (ptr-null? engp))
+                        (let ([es (slice-from-raw-parts engp 1)])
+                          (let-view ([eng (slice-at es 0)])
+                            (sql-vec-run-and-cache-eng! cache sdb eng im tm has-tm tid q qlen k req-np out-slot err ecap)))
+                        1))
+                (begin
+                  (var [cdist : f64 0.0])
+                  (when (sql-vec-find-any-k-lookup cache sdb (field im engine-idx-id) q qlen rid cdist)
+                    (mut-set! out-exact-hit #t)
+                    (mut-set! out-exact-dist cdist)
+                    (return 0))
+                  (let ([dims (field im vec-dims)])
+                    (when (!= qlen (*! (zext u64 dims) 4))
+                      (var [msg : Bytes (bytes-empty)])
+                      (let ([p1 (bytes-lit "vector query dimension mismatch: expected ")]
+                            [p2 (bytes-lit " dims, got ")])
+                        (let-view ([(s1 n1) (bytes-slice p1)] [(s2 n2) (bytes-slice p2)])
+                          (bytes-append-slice! msg s1 n1)
+                          (ss-bridge-append-u64! msg (zext u64 dims))
+                          (bytes-append-slice! msg s2 n2)
+                          (ss-bridge-append-u64! msg (shr qlen 2))))
+                      (ss-bridge-copy-err! msg err ecap)
+                      (return 1)))
+                  (when (not has-tm) (return 0))
+                  (var [edist : f64 0.0])
+                  (let ([rrc (if (not (ptr-null? txp))
+                                 (let ([ts (slice-from-raw-parts txp 1)])
+                                   (let-view #:mut ([tx (slice-at ts 0)])
+                                     (sql-vec-exact-row-dist-tx! tx tm im tid rid q qlen edist err ecap)))
+                                 (if (not (ptr-null? engp))
+                                     (let ([es (slice-from-raw-parts engp 1)])
+                                       (let-view ([eng (slice-at es 0)])
+                                         (sql-vec-exact-row-dist-eng! eng tm im tid rid q qlen edist err ecap)))
+                                     0))])
+                    (when (= rrc -2) (return -2))
+                    (when (> rrc 1) (return rrc))
+                    (when (= rrc 1)
+                      (mut-set! out-exact-hit #t)
+                      (mut-set! out-exact-dist edist))
+                    0)))))))))
+
+(export-c (mvcc_ss_detect_pred [env : (Ptr u8)] [tm : (Ref SqlTable)]
+                               [e : (Ref SqlExpr)] [out : (Mut SqlSearchPredInfo)]) -> bool
+  (handle
+    (sql-search-detect-pred! tm e out)
+    [(PlanHoisted child) (mvcc_plan_hoisted env child)]
+    [(SearchLookupIndex nm n is-vec tlo) (ss-bridge-lookup-index env nm n is-vec tlo)]))
+
+(export-c (mvcc_ss_try_scan_table
+            [env : (Ptr u8)] [outer : (Ptr u8)] [out_rs : (Ptr u8)] [ctx : (Ptr u8)]
+            [cache0 : (Mut SqlSearchCache)] [sdb_tag : u64]
+            [eng : (Ref DbEngine)] [tx_p : (Ptr TxState)]
+            [tm : (Ref SqlTable)] [tid : u32] [alias : (Ref CString)]
+            [preds : (Ptr (Ptr SqlExpr))] [n_pushed : i32]
+            [col_mask : u64] [not_indexed : bool]
+            [idx_by : (Ref (Slice u8 ibl))] [ibl : u64] [has_idx_by : bool]
+            [has_hr : bool] [scan_sid : u64]
+            [out_rows0 : (Mut SqlResultRows)] [out_handled : (Mut bool)]) -> i32
+  (let ([without-rid (!= (field (field tm layout) without-rowid) 0)])
+    (handle
+      (sql-search-try-scan-table! cache0 sdb_tag tm tid n_pushed col_mask not_indexed
+        has_idx_by idx_by ibl has_hr out_rows0 out_handled)
+      [(SearchSetError code msg n) (mvcc_ss_cb_set_error env code (ddl-slice-ptr msg n) n)]
+      [(SearchCheckPageErr) (mvcc_ss_cb_check_page_err env)]
+      [(SearchProbeRelPlan oest opt oemp) (mvcc_ss_cb_probe_rel ctx oest opt oemp)]
+      [(SearchRunPrefilterScan skip-i rmask orows) (mvcc_ss_cb_prefilter_scan ctx skip-i rmask orows)]
+      [(SearchGetRow rtid rid buf) (ss-bridge-get-row! eng tx_p rtid rid buf)]
+      [(SearchPrefetchRowids rtid rids nr)
+       (when (> nr 0)
+         (let ([v (vec-with-cap #:types (i64) nr)])
+           (for-index ([i nr])
+             (vec-push! v (slice-ref rids i)))
+           (if (not (unsafe (ptr-null? tx_p)))
+               (unsafe
+                 (let ([ts (slice-from-raw-parts tx_p 1)])
+                   (let-view ([tx (slice-at ts 0)])
+                     (tx-prefetch-rowids! tx rtid v))))
+               (db-engine-prefetch-rowids! eng rtid v))))]
+      [(SearchIndexMetaName im-tok onm)
+       (bytes-clear! onm)
+       (when (!= im-tok 0)
+         (unsafe
+           (let ([imp (int-to-ptr SqlIndex im-tok)])
+             (let ([s (slice-from-raw-parts imp 1)])
+               (let-view ([im (slice-at s 0)])
+                 (with-view ([nm im -> name])
+                   (let ([nl (ddl-cstr-len-b nm)])
+                     (let-view ([(bs bn) (bytes-slice nm)])
+                       (let ([tk (min nl bn)])
+                         (when (> tk 0)
+                           (let-view ([sub (sub-slice bs 0 tk)])
+                             (bytes-append-slice! onm sub tk))))))))))))]
+      [(SearchVecInfo im-tok okind onp odims ocol0 oeid)
+       (when (!= im-tok 0)
+         (unsafe
+           (let ([imp (int-to-ptr SqlIndex im-tok)])
+             (let ([s (slice-from-raw-parts imp 1)])
+               (let-view ([im (slice-at s 0)])
+                 (mut-set! okind (field im index-kind))
+                 (mut-set! onp (field im vec-nprobe))
+                 (mut-set! odims (field im vec-dims))
+                 (mut-set! ocol0 (array-ref (field im col-idxs) 0))
+                 (mut-set! oeid (field im engine-idx-id)))))))]
+      [(SearchDetectPredAt pi oinfo)
+       (if (or (< pi 0) (>= pi n_pushed) (unsafe (ptr-null? preds)))
+           #f
+           (unsafe
+             (let ([ps (slice-from-raw-parts preds (zext u64 n_pushed))])
+               (let ([ep (slice-ref ps (zext u64 pi))])
+                 (if (ptr-null? ep)
+                     #f
+                     (let ([es (slice-from-raw-parts ep 1)])
+                       (let-view ([e (slice-at es 0)])
+                         (handle
+                           (sql-search-detect-pred! tm e oinfo)
+                           [(PlanHoisted child) (mvcc_plan_hoisted env child)]
+                           [(SearchLookupIndex nm n is-vec tlo) (ss-bridge-lookup-index env nm n is-vec tlo)]))))))))]
+      [(SearchEvalPredArgAt pi pinfo which oval)
+       (if (or (< pi 0) (>= pi n_pushed) (unsafe (ptr-null? preds)))
+           0
+           (unsafe
+             (let ([ps (slice-from-raw-parts preds (zext u64 n_pushed))])
+               (let ([ep (slice-ref ps (zext u64 pi))])
+                 (if (ptr-null? ep)
+                     0
+                     (let ([es (slice-from-raw-parts ep 1)])
+                       (let-view ([e (slice-at es 0)])
+                         (handle
+                           (sql-search-eval-pred-arg! e pinfo which oval)
+                           [(SearchEvalExpr ex ov) (mvcc_ss_cb_eval_expr env outer ex ov)]))))))))]
+      [(SearchPredMaskAt pi mask)
+       (if (or (< pi 0) (>= pi n_pushed) (unsafe (ptr-null? preds)))
+           #t
+           (unsafe
+             (let ([ps (slice-from-raw-parts preds (zext u64 n_pushed))])
+               (let ([ep (slice-ref ps (zext u64 pi))])
+                 (if (ptr-null? ep)
+                     #t
+                     (let ([es (slice-from-raw-parts ep 1)])
+                       (let-view ([e (slice-at es 0)])
+                         (handle
+                           (sql-expression-mask! tm alias e mask)
+                           [(PlanHoisted child) (mvcc_plan_hoisted env child)]))))))))]
+      [(SearchEvalWhere pi row nc rid okeep)
+       (if (or (< pi 0) (>= pi n_pushed) (unsafe (ptr-null? preds)))
+           (begin (mut-set! okeep #t) 0)
+           (unsafe
+             (let ([ps (slice-from-raw-parts preds (zext u64 n_pushed))])
+               (let ([ep (slice-ref ps (zext u64 pi))])
+                 (if (ptr-null? ep)
+                     (begin (mut-set! okeep #t) 0)
+                     (mvcc_ss_cb_eval_where env outer out_rs without-rid scan_sid ep
+                       (if (> nc 0) (slice-as-ptr row) (null-ptr SqlResultCell)) rid okeep))))))]
+      [(SearchRunFts cache im-tok q ql k1 b rlim reuse oslot err ecap)
+       (if (= im-tok 0)
+           1
+           (unsafe
+             (let ([imp (int-to-ptr SqlIndex im-tok)])
+               (let ([is (slice-from-raw-parts imp 1)])
+                 (let-view ([im (slice-at is 0)])
+                   (if (not (ptr-null? tx_p))
+                       (let ([ts (slice-from-raw-parts tx_p 1)])
+                         (let-view #:mut ([tx (slice-at ts 0)])
+                           (sql-fts-run-and-cache-tx! cache sdb_tag tx im tm #t tid q ql k1 b rlim reuse oslot err ecap)))
+                       (sql-fts-run-and-cache-eng! cache sdb_tag eng im tm #t tid q ql k1 b rlim reuse oslot err ecap)))))))]
+      [(SearchRunVec cache im-tok q ql k rnp oslot err ecap)
+       (if (= im-tok 0)
+           1
+           (unsafe
+             (let ([imp (int-to-ptr SqlIndex im-tok)])
+               (let ([is (slice-from-raw-parts imp 1)])
+                 (let-view ([im (slice-at is 0)])
+                   (if (not (ptr-null? tx_p))
+                       (let ([ts (slice-from-raw-parts tx_p 1)])
+                         (let-view #:mut ([tx (slice-at ts 0)])
+                           (sql-vec-run-and-cache-tx! cache sdb_tag tx im tm #t tid q ql k rnp oslot err ecap)))
+                       (sql-vec-run-and-cache-eng! cache sdb_tag eng im tm #t tid q ql k rnp oslot err ecap)))))))]
+      [(SearchRunVecRaw im-tok q ql k enp orc err ecap)
+       (if (= im-tok 0)
+           (begin (mut-set! orc 1) (sql-vec-hitlist-new 0))
+           (unsafe
+             (let ([imp (int-to-ptr SqlIndex im-tok)])
+               (let ([is (slice-from-raw-parts imp 1)])
+                 (let-view ([im (slice-at is 0)])
+                   (if (not (ptr-null? tx_p))
+                       (let ([ts (slice-from-raw-parts tx_p 1)])
+                         (let-view #:mut ([tx (slice-at ts 0)])
+                           (sql-vec-search-raw-tx! tx im tm #t tid q ql k enp orc err ecap)))
+                       (sql-vec-search-raw-eng! eng im tm #t tid q ql k enp orc err ecap)))))))]
+      [(SearchPrefilterScore cache im-tok q ql k rnp vact fslot rrows orows)
+       (when (!= im-tok 0)
+         (unsafe
+           (let ([imp (int-to-ptr SqlIndex im-tok)])
+             (let ([is (slice-from-raw-parts imp 1)])
+               (let-view ([im (slice-at is 0)])
+                 (sql-vec-prefilter-score-and-transfer! cache sdb_tag im q ql k rnp vact fslot rrows orows))))))])))
+
+(export-c (mvcc_ss_eval_func [env : (Ptr u8)] [cache0 : (Mut SqlSearchCache)]
+                             [fn_name : (Ref (Slice u8 fn_len))] [fn_len : u64]
+                             [args : (Ref (Slice SqlResultCell argc))] [argc : u64]
+                             [has_scope_rid : bool] [scope_rid : i64]
+                             [out : (Mut SqlResultCell)]) -> bool
+  (handle
+    (sql-search-eval-func! cache0 fn_name fn_len args argc has_scope_rid scope_rid out)
+    [(SearchSetError code msg n) (mvcc_ss_cb_set_error env code (ddl-slice-ptr msg n) n)]
+    [(SearchCheckPageErr) (mvcc_ss_cb_check_page_err env)]
+    [(SearchFuncRunFts cache iname inl q ql k1 b rlim reuse oslot err ecap)
+     (ss-bridge-func-run-fts! env cache iname inl q ql k1 b rlim reuse oslot err ecap)]
+    [(SearchFuncRunVec cache iname inl qv q ql have-k k rnp rid oslot ohit odist err ecap)
+     (ss-bridge-func-run-vec! env cache iname inl qv q ql have-k k rnp rid oslot ohit odist err ecap)]))
+
+;; ============================================================================
+;; Wave 6 Step 2: Streaming Aggregates, Skip-Scans, Range-Agg & Direct Planner
+;; (`sqlite/sql-agg-exec.rkt`)
+;; ============================================================================
+
+(import-c (mvcc_ae_cb_set_error [env : (Ptr u8)] [code : i32] [msg : (Ptr u8)] [n : u64]) -> Unit)
+(import-c (mvcc_ae_cb_index_stats [env : (Ptr u8)] [im : (Ref SqlIndex)] [out : (Mut IdxSampleStats)]) -> bool)
+(import-c (mvcc_ae_cb_bind_index_bounds [ctx : (Ptr u8)] [im : (Ref SqlIndex)]
+                                        [skip_c0 : bool] [target_k : i32] [want_max : bool]
+                                        [lo : (Mut Bytes)] [hi : (Mut Bytes)]
+                                        [out_last : (Mut bool)] [out_empty : (Mut bool)]
+                                        [out_complete : (Mut bool)]) -> i32)
+(import-c (mvcc_ae_cb_analyze_count_idx [ctx : (Ptr u8)] [out_empty : (Mut bool)]
+                                        [out_iid : (Mut u32)]
+                                        [out_lo : (Mut Bytes)] [out_hi : (Mut Bytes)]) -> i32)
+(import-c (mvcc_ae_cb_prepare_bound [ctx : (Ptr u8)] [ci : i32] [coll : u8]
+                                    [expr : (Ref SqlExpr)] [out : (Mut SqlResultCell)]) -> i32)
+(import-c (mvcc_ae_cb_bound_leaf [env : (Ptr u8)] [expr : (Ref SqlExpr)] [out : (Mut SqlResultCell)]) -> bool)
+(import-c (mvcc_ae_cb_outer_has_col [outer : (Ptr u8)] [has_tbl : bool]
+                                    [tbl : (Ptr u8)] [tl : u64]
+                                    [col : (Ptr u8)] [cl : u64]) -> bool)
+(import-c (mvcc_ae_cb_resolve_col_fast [scope : (Ptr u8)] [e : (Ref SqlExpr)]
+                                       [out_depth : (Mut i32)] [out_col : (Mut i32)]) -> i32)
+(import-c (mvcc_ae_cb_detect_search [env : (Ptr u8)] [tm : (Ptr u8)] [e : (Ref SqlExpr)]) -> bool)
+
+(define-fn (ae-bridge-run-skip! [eng : (Ref DbEngine)] [tx-p : (Ptr TxState)]
+                                [s : (Mut SqlSkip)]) -> i32
+  (if (not (unsafe (ptr-null? tx-p)))
+      (unsafe
+        (let ([ts (slice-from-raw-parts tx-p 1)])
+          (let-view #:mut ([tx (slice-at ts 0)])
+            (handle (sql-tx-skip! tx s #f)
+              [(AggregatePrefix v count) (void)]))))
+      (handle (sql-engine-skip! eng s #f)
+        [(AggregatePrefix v count) (void)])))
+
+(define-fn (ae-bridge-run-counted-skip! [eng : (Ref DbEngine)] [tx-p : (Ptr TxState)]
+                                        [s : (Mut SqlSkip)] [accs : (Mut SqlAggregates)]) -> i32
+  (if (not (unsafe (ptr-null? tx-p)))
+      (unsafe
+        (let ([ts (slice-from-raw-parts tx-p 1)])
+          (let-view #:mut ([tx (slice-at ts 0)])
+            (handle (sql-tx-skip! tx s #t)
+              [(AggregatePrefix v count) (sum-prefix! accs v count)]))))
+      (handle (sql-engine-skip! eng s #t)
+        [(AggregatePrefix v count) (sum-prefix! accs v count)])))
+
+(define-fn (ae-bridge-run-records! [eng : (Ref DbEngine)] [tx-p : (Ptr TxState)]
+                                   [tid : u32] [lo : i64] [hi : i64]
+                                   [accs : (Mut SqlAggregates)] [filter : (Ref SqlAggFilter)]
+                                   [interrupt : (Ptr u8)]) -> i32
+  (if (not (unsafe (ptr-null? tx-p)))
+      (unsafe
+        (let ([ts (slice-from-raw-parts tx-p 1)])
+          (let-view #:mut ([tx (slice-at ts 0)])
+            (handle (sql-tx-records! tx tid lo hi accs filter)
+              [(SqlAggInterrupt) (sqlite-interrupted? interrupt)]
+              [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]))))
+      (handle (sql-engine-records! eng tid lo hi accs filter)
+        [(SqlAggInterrupt) (sqlite-interrupted? interrupt)]
+        [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)])))
+
+(define-fn (ae-bridge-run-range! [eng : (Ref DbEngine)] [tx-p : (Ptr TxState)]
+                                 [iid : u32] [tid : u32] [lo : (Ref Bytes)] [hi : (Ref Bytes)]
+                                 [accs : (Mut SqlAggregates)] [interrupt : (Ptr u8)]) -> i32
+  (if (not (unsafe (ptr-null? tx-p)))
+      (unsafe
+        (let ([ts (slice-from-raw-parts tx-p 1)])
+          (let-view #:mut ([tx (slice-at ts 0)])
+            (handle (sql-tx-range! tx iid tid lo hi accs)
+              [(SqlAggInterrupt) (sqlite-interrupted? interrupt)]
+              [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]))))
+      (handle (sql-engine-range! eng iid tid lo hi accs)
+        [(SqlAggInterrupt) (sqlite-interrupted? interrupt)]
+        [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)])))
+
+(define-fn (ae-bridge-run-keys! [eng : (Ref DbEngine)] [tx-p : (Ptr TxState)]
+                                [iid : u32] [lo : (Ref Bytes)] [hi : (Ref Bytes)]
+                                [accs : (Mut SqlAggregates)] [interrupt : (Ptr u8)]) -> i32
+  (if (not (unsafe (ptr-null? tx-p)))
+      (unsafe
+        (let ([ts (slice-from-raw-parts tx-p 1)])
+          (let-view #:mut ([tx (slice-at ts 0)])
+            (handle (sql-tx-keys! tx iid lo hi accs)
+              [(SqlAggInterrupt) (sqlite-interrupted? interrupt)]
+              [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]))))
+      (handle (sql-engine-keys! eng iid lo hi accs)
+        [(SqlAggInterrupt) (sqlite-interrupted? interrupt)]
+        [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)])))
+
+(define-fn (ae-bridge-run-table-reduction! [eng : (Ref DbEngine)] [tx-p : (Ptr TxState)]
+                                           [tid : u32] [lo : i64] [hi : i64]
+                                           [a : (Mut ScanAggregate)] [interrupt : (Ptr u8)]) -> i64
+  (let ([scratch (bytes-empty)])
+    (if (not (unsafe (ptr-null? tx-p)))
+        (unsafe
+          (let ([ts (slice-from-raw-parts tx-p 1)])
+            (let-view #:mut ([tx (slice-at ts 0)])
+              (handle
+                (begin
+                  (handle (tx-scan-range-span tx tid lo hi)
+                    [(EmitKvSpan k buf off len) (table-aggregate-row! a scratch k buf off len)])
+                  (field a rows))
+                [(SqlAggInterrupt) (sqlite-interrupted? interrupt)]
+                [(TableNotFound) -1]))))
+        (handle
+          (begin
+            (handle (db-engine-scan-range-span-fast eng tid lo hi)
+              [(EmitKvSpan k buf off len)
+               (table-aggregate-row! a scratch k buf off len)
+               (when (< (field a rows) 0) (perform ScanStop))])
+            (field a rows))
+          [(SqlAggInterrupt) (sqlite-interrupted? interrupt)]
+          [(TableNotFound) -1]
+          [(ScanStop) (field a rows)]))))
+
+(define-fn (ae-bridge-run-product! [eng : (Ref DbEngine)] [tx-p : (Ptr TxState)]
+                                   [p : (Mut SqlProduct)] [accs : (Mut SqlAggregates)]
+                                   [interrupt : (Ptr u8)]) -> i32
+  (if (not (unsafe (ptr-null? tx-p)))
+      (unsafe
+        (let ([ts (slice-from-raw-parts tx-p 1)])
+          (let-view #:mut ([tx (slice-at ts 0)])
+            (handle (sql-tx-product! tx p accs)
+              [(SqlAggInterrupt) (sqlite-interrupted? interrupt)]
+              [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]))))
+      (handle (sql-engine-product! eng p accs)
+        [(SqlAggInterrupt) (sqlite-interrupted? interrupt)]
+        [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)])))
+
+(define-fn (ae-bridge-skip-err! [env : (Ptr u8)] [rc : i32]) -> Unit
+  (let ([code : i32 (if (or (= rc -2) (= rc -3) (= rc -11)) 11 1)]
+        [msg  (cond
+                [(= rc -2)  (bytes-lit "corrupt index key")]
+                [(= rc -3)  (bytes-lit "non-monotonic skip key")]
+                [(= rc -4)  (bytes-lit "index range count error")]
+                [(= rc -5)  (bytes-lit "table lookup error")]
+                [(= rc -11) (bytes-lit "table lookup error")]
+                [else       (bytes-lit "composite skip-scan error")])])
+    (let-view ([(s n) (bytes-slice msg)])
+      (mvcc_ae_cb_set_error env code (ddl-slice-ptr s n) n))))
+
+(export-c (mvcc_ae_plan_loose_skip [env : (Ptr u8)] [c : (Ref SqlCore)]
+                                   [ob_p : (Ptr SqlTerm)] [nob : u64]
+                                   [tm : (Ref SqlTable)] [lbl : (Ref CString)]
+                                   [indexes : (Ref SqlIndexes)] [colls_p : (Ptr SqlCollations)]
+                                   [out : (Mut SqlLoosePlanOut)]) -> bool
+  (let ([emp-ob (vec-new #:types (SqlTerm))]
+        [emp-cl (sql-collations)])
+    (let-view ([(ob mnob) (raw-or-empty-slice #:types (SqlTerm) ob_p nob emp-ob)]
+               [colls (raw-or-default-ref #:types (SqlCollations) colls_p emp-cl)])
+      (handle
+        (sql-agg-plan-loose-skip! c ob mnob tm lbl indexes colls out)
+        [(AggIndexStats im st) (mvcc_ae_cb_index_stats env im st)]))))
+
+(export-c (mvcc_ae_exec_loose_skip [env : (Ptr u8)] [eng : (Ref DbEngine)] [tx_p : (Ptr TxState)]
+                                   [c : (Ref SqlCore)] [tm : (Ref SqlTable)] [tid : u32]
+                                   [im : (Ref SqlIndex)] [colls_p : (Ptr SqlCollations)]
+                                   [plan : (Ref SqlLoosePlanOut)]
+                                   [out_cols : (Mut SqlResultColumns)]
+                                   [out_rows : (Mut SqlResultRows)]) -> i32
+  (let ([emp-cl (sql-collations)])
+    (let-view ([colls (raw-or-default-ref #:types (SqlCollations) colls_p emp-cl)])
+      (handle
+        (sql-agg-exec-loose-skip! c tm tid im colls plan out_cols out_rows)
+        [(AggSetError code msg n) (mvcc_ae_cb_set_error env code (ddl-slice-ptr msg n) n)]
+        [(AggRunSkip s) (ae-bridge-run-skip! eng tx_p s)]))))
+
+(export-c (mvcc_ae_plan_fast_minmax [ctx : (Ptr u8)] [tm : (Ref SqlTable)] [fi : (Ref SqlFrom)]
+                                    [lbl : (Ref CString)] [indexes : (Ref SqlIndexes)]
+                                    [colls_p : (Ptr SqlCollations)]
+                                    [agg_nodes_p : (Ptr (OptionalBox SqlExpr))] [na : u64]
+                                    [n_conj : i32] [pkr : (Ref PkRange)]
+                                    [items : (Mut SqlExtrema)]) -> i32
+  (let ([emp-cl (sql-collations)]
+        [emp-an (vec-new #:types ((OptionalBox SqlExpr)))])
+    (let-view ([colls (raw-or-default-ref #:types (SqlCollations) colls_p emp-cl)]
+               [(an mna) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) agg_nodes_p na emp-an)])
+      (handle
+        (sql-agg-plan-fast-minmax! tm fi lbl indexes colls an mna n_conj pkr items)
+        [(AggBindIndexBounds im sc0 tk wmax lo hi ol oe oc)
+         (mvcc_ae_cb_bind_index_bounds ctx im sc0 tk wmax lo hi ol oe oc)]
+        [(AggAnalyzeCountIdx oe oiid olo ohi)
+         (mvcc_ae_cb_analyze_count_idx ctx oe oiid olo ohi)]))))
+
+(export-c (mvcc_ae_explain_composite_prefix_skip [env : (Ptr u8)] [ctx : (Ptr u8)]
+                                                 [tm : (Ref SqlTable)] [tid : u32]
+                                                 [fi : (Ref SqlFrom)]
+                                                 [indexes : (Ref SqlIndexes)]
+                                                 [colls_p : (Ptr SqlCollations)]
+                                                 [specs_p : (Ptr SqlAggSpec)]
+                                                 [direct_p : (Ptr i32)] [na : u64]
+                                                 [n_conj : i32] [best_est : i64]
+                                                 [out_best : (Mut SqlSkipIndex)]) -> bool
+  (let ([emp-cl (sql-collations)]
+        [emp-sp (vec-new #:types (SqlAggSpec))]
+        [emp-dc (vec-new #:types (i32))])
+    (let-view ([colls (raw-or-default-ref #:types (SqlCollations) colls_p emp-cl)]
+               [(sp mns) (raw-or-empty-slice #:types (SqlAggSpec) specs_p na emp-sp)]
+               [(dc mnd) (raw-or-empty-slice #:types (i32) direct_p na emp-dc)])
+      (let ([k (min mns mnd)])
+        (let-view ([sp2 (sub-slice sp 0 k)] [dc2 (sub-slice dc 0 k)])
+          (let ([s-opt (handle
+                         (sql-agg-plan-composite-prefix-skip! tm tid fi indexes colls sp2 dc2 k
+                                                              n_conj best_est out_best)
+                         [(AggIndexStats im st) (mvcc_ae_cb_index_stats env im st)]
+                         [(AggBindIndexBounds im sc0 tk wmax lo hi ol oe oc)
+                          (mvcc_ae_cb_bind_index_bounds ctx im sc0 tk wmax lo hi ol oe oc)])])
+            (not (box-empty? s-opt))))))))
+
+(export-c (mvcc_ae_run_composite_prefix_skip [env : (Ptr u8)] [ctx : (Ptr u8)]
+                                             [eng : (Ref DbEngine)] [tx_p : (Ptr TxState)]
+                                             [tm : (Ref SqlTable)] [tid : u32]
+                                             [fi : (Ref SqlFrom)]
+                                             [indexes : (Ref SqlIndexes)]
+                                             [colls_p : (Ptr SqlCollations)]
+                                             [specs_p : (Ptr SqlAggSpec)]
+                                             [direct_p : (Ptr i32)] [na : u64]
+                                             [n_conj : i32] [best_est : i64]
+                                             [accs : (Mut SqlAggregates)]
+                                             [out_set_lookup : (Mut bool)]) -> i32
+  (mut-set! out_set_lookup #f)
+  (let ([emp-cl (sql-collations)]
+        [emp-sp (vec-new #:types (SqlAggSpec))]
+        [emp-dc (vec-new #:types (i32))])
+    (let-view ([colls (raw-or-default-ref #:types (SqlCollations) colls_p emp-cl)]
+               [(sp mns) (raw-or-empty-slice #:types (SqlAggSpec) specs_p na emp-sp)]
+               [(dc mnd) (raw-or-empty-slice #:types (i32) direct_p na emp-dc)])
+      (let ([k (min mns mnd)])
+        (let-view ([sp2 (sub-slice sp 0 k)] [dc2 (sub-slice dc 0 k)])
+          (var [best : SqlSkipIndex (SqlSkipIndex -1 0 0 0 0 0 0 #f #f #f)])
+          (var [s-opt : (OptionalBox SqlSkip)
+                 (handle
+                   (sql-agg-plan-composite-prefix-skip! tm tid fi indexes colls sp2 dc2 k
+                                                        n_conj best_est best)
+                   [(AggIndexStats im st) (mvcc_ae_cb_index_stats env im st)]
+                   [(AggBindIndexBounds im sc0 tk wmax lo hi ol oe oc)
+                    (mvcc_ae_cb_bind_index_bounds ctx im sc0 tk wmax lo hi ol oe oc)])])
+          (when (box-empty? s-opt) (return 0))
+          (when (unsafe (ptr-null? tx_p)) (mut-set! out_set_lookup #t))
+          (when (field best empty) (return 1))
+          (var [rc : i32 0])
+          (let-view #:mut ([(ss sn) (optional-box-mut-view s-opt)])
+            (when (> sn 0)
+              (let-view #:mut ([s (slice-at ss 0)])
+                (set! rc (ae-bridge-run-counted-skip! eng tx_p s accs)))))
+          (when (= rc 0) (return 1))
+          (when (= rc -6)
+            (sql-aggs-reset! accs)
+            (return 0))
+          (ae-bridge-skip-err! env rc)
+          1)))))
+
+(export-c (mvcc_ae_is_pure_count_star [c : (Ref SqlCore)] [tm : (Ref SqlTable)]
+                                      [lbl : (Ref CString)]) -> i32
+  (sql-agg-is-pure-count-star? c tm lbl))
+
+(export-c (mvcc_ae_remember_range [c : (Mut SqlCore)] [tm : (Ref SqlTable)] [tid : i32]
+                                  [lbl : (Ref CString)] [cached_gen : u64]
+                                  [slot : i32] [idx_col0 : i32] [idx_coll0 : u8]
+                                  [specs_p : (Ptr SqlAggSpec)] [direct_p : (Ptr i32)]
+                                  [na : u64] [all_items_direct : bool]) -> Unit
+  (let ([emp-sp (vec-new #:types (SqlAggSpec))]
+        [emp-dc (vec-new #:types (i32))])
+    (let-view ([(sp mns) (raw-or-empty-slice #:types (SqlAggSpec) specs_p na emp-sp)]
+               [(dc mnd) (raw-or-empty-slice #:types (i32) direct_p na emp-dc)])
+      (let ([k (min mns mnd)])
+        (let-view ([sp2 (sub-slice sp 0 k)] [dc2 (sub-slice dc 0 k)])
+          (sql-agg-remember-range! c tm tid lbl cached_gen slot idx_col0 idx_coll0
+                                   sp2 dc2 k all_items_direct))))))
+
+(export-c (mvcc_ae_rebind_range [env : (Ptr u8)] [ctx : (Ptr u8)]
+                                [udfs : (Ref (SqlFunctions NativeDefinition))]
+                                [eng : (Ref DbEngine)] [tx_p : (Ptr TxState)] [interrupt : (Ptr u8)]
+                                [c : (Mut SqlCore)] [tm : (Ref SqlTable)] [tid : i32]
+                                [indexes : (Ref SqlIndexes)] [cached_gen : u64]
+                                [out_cols : (Mut SqlResultColumns)]
+                                [out_rows : (Mut SqlResultRows)]
+                                [out_err : (Mut i32)]) -> i32
+  (let ([has-udfs (with-view ([es udfs -> entries]) (> (vec-len es) 0))]
+        [len-b (bytes-lit "length")])
+    (handle
+      (sql-agg-rebind-range! c tm tid indexes cached_gen has-udfs out_cols out_rows out_err)
+      [(AggSetError code msg n) (mvcc_ae_cb_set_error env code (ddl-slice-ptr msg n) n)]
+      [(AggBoundLeaf ex ov) (mvcc_ae_cb_bound_leaf env ex ov)]
+      [(AggBindIndexBounds im sc0 tk wmax lo hi ol oe oc)
+       (mvcc_ae_cb_bind_index_bounds ctx im sc0 tk wmax lo hi ol oe oc)]
+      [(AggCheckUdfMatch e oid ocl)
+       (mut-set! oid (sql-aggregate-id udfs e))
+       (mut-set! ocl (let-view ([(ls ln) (bytes-slice len-b)]) (sql-function? udfs ls ln 1 #f)))]
+      [(AggRunRecords rtid lo hi accs flt)
+       (ae-bridge-run-records! eng tx_p rtid lo hi accs flt interrupt)]
+      [(AggRunRange iid rtid lo hi accs)
+       (ae-bridge-run-range! eng tx_p iid rtid lo hi accs interrupt)]
+      [(SqlFinalize idx user? v)
+       (mvcc_agg_finalize_cb env (unsafe (null-ptr u8)) 0 idx user? v)])))
+
+(export-c (mvcc_ae_plan_between_filter [ctx : (Ptr u8)] [tm : (Ref SqlTable)]
+                                       [lbl : (Ref CString)] [colls_p : (Ptr SqlCollations)]
+                                       [p : (Ref SqlExpr)] [out : (Mut SqlAggFilter)]) -> Unit
+  (let ([emp-cl (sql-collations)])
+    (let-view ([colls (raw-or-default-ref #:types (SqlCollations) colls_p emp-cl)])
+      (handle
+        (sql-agg-plan-between-filter! tm lbl colls p out)
+        [(AggPrepareBound ci coll ex ov) (mvcc_ae_cb_prepare_bound ctx ci coll ex ov)]))))
+
+(export-c (mvcc_ae_cross_arg_ok [udfs : (Ref (SqlFunctions NativeDefinition))]
+                                [e : (Ref SqlExpr)]) -> bool
+  (let ([has-udfs (with-view ([es udfs -> entries]) (> (vec-len es) 0))])
+    (handle
+      (sql-agg-cross-arg-ok? e has-udfs)
+      [(AggHasUdf nm n argc is-agg) (sql-function? udfs nm n argc is-agg)])))
+
+(export-c (mvcc_ae_exists_cte_expr_ok [outer : (Ptr u8)] [e : (Ref SqlExpr)]
+                                      [cols_p : (Ptr SqlResultColumn)] [nc : u64]
+                                      [has_outer : bool]) -> bool
+  (let ([emp-c (vec-new #:types (SqlResultColumn))])
+    (let-view ([(cols mnc) (raw-or-empty-slice #:types (SqlResultColumn) cols_p nc emp-c)])
+      (handle
+        (sql-agg-exists-cte-expr-ok? e cols mnc has_outer)
+        [(AggOuterHasCol ht tbl tl col cl)
+         (mvcc_ae_cb_outer_has_col outer ht (ddl-slice-ptr tbl tl) tl (ddl-slice-ptr col cl) cl)]))))
+
+(export-c (mvcc_ae_plan_formats [env : (Ptr u8)] [scope : (Ptr u8)]
+                                [c : (Ref SqlCore)] [tm : (Ref SqlTable)]
+                                [cte_rows : (Ref SqlResultRows)]
+                                [scope_ncols : i32] [eval_depth : i32]
+                                [accs : (Mut SqlAggregates)]) -> i32
+  (handle
+    (sql-agg-plan-formats! c tm cte_rows scope_ncols eval_depth accs)
+    [(AggResolveColFast e od oc) (mvcc_ae_cb_resolve_col_fast scope e od oc)]
+    [(AggBoundLeaf ex ov) (mvcc_ae_cb_bound_leaf env ex ov)]))
+
+(export-c (mvcc_ae_scan_product [env : (Ptr u8)] [scope : (Ptr u8)]
+                                [eng : (Ref DbEngine)] [tx_p : (Ptr TxState)] [interrupt : (Ptr u8)]
+                                [c : (Ref SqlCore)] [tm : (Ref SqlTable)] [tid : u32]
+                                [cte_rows : (Ref SqlResultRows)] [cte_ncols : i32]
+                                [scope_ncols : i32] [eval_depth : i32] [fmt_col : i32]
+                                [accs0 : (Mut SqlAggregates)]) -> bool
+  (handle
+    (sql-agg-scan-product! c tm tid cte_rows cte_ncols scope_ncols eval_depth fmt_col accs0)
+    [(AggSetError code msg n) (mvcc_ae_cb_set_error env code (ddl-slice-ptr msg n) n)]
+    [(AggResolveColFast e od oc) (mvcc_ae_cb_resolve_col_fast scope e od oc)]
+    [(AggRunProduct p accs) (ae-bridge-run-product! eng tx_p p accs interrupt)]))
+
+(export-c (mvcc_ae_scalar_local_key [e : (Ref SqlExpr)] [tm : (Ref SqlTable)]
+                                    [lbl : (Ref CString)]) -> bool
+  (sql-direct-scalar-local-key? e tm lbl))
+
+(export-c (mvcc_ae_plan_direct_single [env : (Ptr u8)] [tm_p : (Ptr u8)]
+                                      [c : (Ref SqlCore)] [tm : (Ref SqlTable)]
+                                      [lbl : (Ref CString)]
+                                      [conj_p : (Ptr (OptionalBox SqlExpr))] [nc : u64]
+                                      [out : (Mut SqlDirectPlanOut)]) -> bool
+  (let ([emp-cj (vec-new #:types ((OptionalBox SqlExpr)))])
+    (let-view ([(conj mnc) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) conj_p nc emp-cj)])
+      (handle
+        (sql-direct-plan-single-table! c tm lbl conj mnc out)
+        [(PlanHoisted child) (mvcc_plan_hoisted env child)]
+        [(AggDetectSearch ex) (mvcc_ae_cb_detect_search env tm_p ex)]))))
+
+(export-c (mvcc_ae_extrema_error [env : (Ptr u8)] [rc : i32]) -> Unit
+  (handle
+    (sql-agg-extrema-error! rc)
+    [(AggSetError code msg n) (mvcc_ae_cb_set_error env code (ddl-slice-ptr msg n) n)]))
+
+(export-c (mvcc_ae_loose_eligible [c : (Ref SqlCore)] [n_order_by : i32]
+                                  [single_db_bound : bool] [has_temp_or_att : bool]) -> bool
+  (sql-agg-loose-eligible? c n_order_by single_db_bound has_temp_or_att))
+
+(export-c (mvcc_ae_streaming_eligible [udfs : (Ref (SqlFunctions NativeDefinition))]
+                                      [c : (Ref SqlCore)] [n_order_by : i32]
+                                      [single_db_bound : bool] [has_temp_or_att : bool]) -> bool
+  (sql-agg-streaming-eligible? udfs c n_order_by single_db_bound has_temp_or_att))
+
+(export-c (mvcc_ae_streaming_analyze [env : (Ptr u8)] [c : (Ref SqlCore)]
+                                     [tm : (Ref SqlTable)] [lbl : (Ref CString)]
+                                     [agg_buf : (Mut (Slice NativeExprBinding 32))]
+                                     [specs : (Mut (Slice SqlAggSpec 32))]
+                                     [conj_buf : (Mut (Slice NativeExprBinding 32))]
+                                     [out_na : (Mut i32)] [out_nc : (Mut i32)]
+                                     [out_cls : (Mut i32)] [out_mask : (Mut u64)]) -> bool
+  (var [na-cnt : i32 0])
+  (var [nc-cnt : i32 0])
+  (handle
+    (sql-agg-streaming-analyze! c tm lbl specs out_na out_nc out_cls out_mask)
+    [(PlanHoisted child) (mvcc_plan_hoisted env child)]
+    [(RecordAggregate ch)
+     (sql-bind-fixed! agg_buf 32 na-cnt (native-binding ch) same-binding?)]
+    [(AggRecordConjunct ch)
+     (let ([idx nc-cnt])
+       (if (and (>= idx 0) (< idx 32))
+           (begin
+             (slice-set! conj_buf (zext u64 idx) (native-binding ch))
+             (set! nc-cnt (+ idx 1))
+             #t)
+           #f))]))
+
+(export-c (mvcc_ae_exec_base_scan [env : (Ptr u8)] [bctx : (Ptr u8)]
+                                  [outer : (Ptr u8)] [cols_p : (Ptr u8)]
+                                  [benv : (Ref SqlBindEnv)]
+                                  [meta_sc : (Ptr u8)]
+                                  [eng : (Ref DbEngine)] [tx_p : (Ptr TxState)] [interrupt : (Ptr u8)]
+                                  [udfs : (Ref (SqlFunctions NativeDefinition))]
+                                  [enums_p : (Ptr SqlEnums)]
+                                  [c : (Mut SqlCore)]
+                                  [tm : (Ref SqlTable)] [tid : u32] [lbl : (Ref CString)]
+                                  [indexes : (Ref SqlIndexes)] [im_p : (Ptr SqlIndex)]
+                                  [colls_p : (Ptr SqlCollations)]
+                                  [path : (Ref SqlBasePlan)]
+                                  [agg_mask : u64] [scope_id : u64] [has_agg_or_win : bool]
+                                  [conj_p : (Ptr (OptionalBox SqlExpr))] [nconj : u64]
+                                  [ids_p : (Ptr i32)] [nres : u64]
+                                  [agg_nodes_p : (Ptr (OptionalBox SqlExpr))]
+                                  [specs_p : (Ptr SqlAggSpec)]
+                                  [direct_p : (Ptr i32)] [na : u64]
+                                  [all_direct_items : bool]
+                                  [can_remember : bool] [cached_gen : u64]
+                                  [has_progress : bool] [eval_depth : i32]
+                                  [out_set_lookup : (Mut bool)]
+                                  [out_row : (Mut SqlResultRow)]) -> i32
+  (let ([emp-im (sql-index-empty)]
+        [emp-cl (sql-collations)]
+        [def-e  (sql-enums-new)]
+        [emp-e (vec-new #:types ((OptionalBox SqlExpr)))]
+        [emp-i (vec-new #:types (i32))]
+        [emp-c (vec-new #:types (SqlResultCell))]
+        [has-im (not (unsafe (ptr-null? im_p)))]
+        [has-tx (not (unsafe (ptr-null? tx_p)))]
+        [has-outer (not (unsafe (ptr-null? outer)))]
+        [ckey (if (unsafe (ptr-null? cols_p)) 0 (unsafe (ptr-to-int cols_p)))]
+        [udf-mask (sql-functions-builtin-mask udfs)])
+    (let-view ([im (raw-or-default-ref #:types (SqlIndex) im_p emp-im)]
+               [colls (raw-or-default-ref #:types (SqlCollations) colls_p emp-cl)]
+               [enums (raw-or-default-ref #:types (SqlEnums) enums_p def-e)]
+               [(cj mcj) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) conj_p nconj emp-e)]
+               [(ids mid) (raw-or-empty-slice #:types (i32) ids_p nres emp-i)]
+               [(an mna) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) agg_nodes_p na emp-e)]
+               [(pars m-par) (raw-or-empty-slice #:types (SqlResultCell) (field benv params) (field benv nparams) emp-c)]
+               [(empty-r1 empty-n1) (vec-slice emp-c)])
+      (let ([ok-ptrs (and (not (unsafe (ptr-null? specs_p))) (not (unsafe (ptr-null? direct_p))) (> mna 0))])
+        (if (not ok-ptrs)
+            0
+            (unsafe
+              (let ([sp-sl (slice-from-raw-parts specs_p mna)]
+                    [dc-sl (slice-from-raw-parts direct_p mna)])
+                (handle
+                  (sql-agg-exec-base-scan! udfs c tm tid lbl indexes im has-im colls path
+                                           cj mcj ids mid an sp-sl dc-sl mna
+                                           all_direct_items can_remember cached_gen
+                                           has-tx has_progress eval_depth out_set_lookup out_row)
+                  [(AggSetError code msg n) (mvcc_ae_cb_set_error env code (ddl-slice-ptr msg n) n)]
+                  [(AggIndexStats im2 st) (mvcc_ae_cb_index_stats env im2 st)]
+                  [(AggBindIndexBounds im2 sc0 tk wmax lo hi ol oe oc)
+                   (mvcc_ae_cb_bind_index_bounds bctx im2 sc0 tk wmax lo hi ol oe oc)]
+                  [(AggPrepareBound ci coll ex ov) (mvcc_ae_cb_prepare_bound bctx ci coll ex ov)]
+                  [(AggBoundLeaf ex ov) (mvcc_ae_cb_bound_leaf env ex ov)]
+                  [(AggIdxScanBlocks iid blo bhi a accs2)
+                   (let ([dc-ro (slice-from-raw-parts direct_p mna)]
+                         [cid-nonobj (if (and (not has-tx) (!= (field (field tm layout) without-rowid) 0))
+                                         (db-engine-table-clustered-idx eng tid) -1)])
+                     (handle
+                       (cond
+                         [has-tx
+                          (handle
+                            (let ([ts (slice-from-raw-parts tx_p 1)])
+                              (let-view #:mut ([tx (slice-at ts 0)])
+                                (sql-exec-agg-idx-blocks-tx! tx iid blo bhi a udfs enums tm tid im has-im accs2
+                                                             (field path where-mask) agg_mask cj mcj ids mid an dc-ro mna
+                                                             scope_id has_agg_or_win)))
+                            [(CpLookupColumn spec rid ov) (cp-bridge-lookup-col! tx_p eng spec rid ov)]
+                            [(CpLookupKColumn spec ktid pk n ov) (cp-bridge-lookup-kcol! tx_p eng spec ktid pk n ov)])]
+                         [(db-engine-is-object? eng)
+                          (handle
+                            (sql-exec-agg-idx-blocks-obj! eng iid blo bhi a udfs enums tm tid im has-im accs2
+                                                          (field path where-mask) agg_mask cj mcj ids mid an dc-ro mna
+                                                          scope_id has_agg_or_win)
+                            [(CpLookupColumn spec rid ov) (sql-engine-column! eng spec rid ov)]
+                            [(CpLookupKColumn spec _ktid pk n ov)
+                             (if (< cid-nonobj 0) -1 (sql-engine-kcolumn! eng spec (zext u32 cid-nonobj) pk n ov))])]
+                         [else
+                          (handle
+                            (sql-exec-agg-idx-blocks! eng iid blo bhi a udfs enums tm tid im has-im accs2
+                                                      (field path where-mask) agg_mask cj mcj ids mid an dc-ro mna
+                                                      scope_id has_agg_or_win)
+                            [(CpLookupColumn spec rid ov) (sql-engine-column-nonobj! eng spec rid ov)]
+                            [(CpLookupKColumn spec _ktid pk n ov) (cp-bridge-lookup-kcol-nonobj! eng spec cid-nonobj pk n ov)])])
+                       [(XsMarkIdxRowLookup) (mvcc_xs_mark_idx_row_lookup env)]
+                       [(XsEvalExpr co nc e rid hr row nr sid raw ov)
+                        (if (and (= co 0) (not has_agg_or_win) (not has-outer) (!= sid 0) (!= ckey 0)
+                                 (let ([pctx (SqlEvalCtx sid ckey rid 0 100000000 udf-mask hr #f #f #f #t)])
+                                   (sql-eval-pure-expr! e row nr empty-r1 empty-n1 pars m-par pctx eval_depth ov)))
+                            #t
+                            (mvcc_xs_eval_expr env outer cols_p co nc e rid hr (xs-row-ptr row nr) sid raw ov))]
+                       [(XsEvalWhere co nc e rid hr row nr sid)
+                        (let ([pr (if (and (= co 0) (not has_agg_or_win) (not has-outer) (!= sid 0) (!= ckey 0))
+                                      (let ([pctx (SqlEvalCtx sid ckey rid 0 100000000 udf-mask hr #f #f #f #t)])
+                                        (sql-eval-pure-where! e row nr empty-r1 empty-n1 pars m-par pctx eval_depth))
+                                      -2)])
+                          (if (>= pr 0)
+                              pr
+                              (mvcc_xs_eval_where env outer cols_p co nc e rid hr (xs-row-ptr row nr) sid)))]
+                       [(XsBoundLeaf co nc e rid hr row nr sid ov)
+                        (mvcc_xs_bound_leaf env outer cols_p co nc e rid hr (xs-row-ptr row nr) sid ov)]
+                       [(XsCheckInterrupt) (mvcc_ic_check_interrupt env)]
+                       [(XsSetError code msg n) (mvcc_ae_cb_set_error env code (ddl-slice-ptr msg n) n)]
+                       [(SqlCollate a2 ao an2 b2 bo bn2 coll) (custom-collate a2 ao an2 b2 bo bn2 coll)]
+                       [(SqlAggInterrupt) (sqlite-interrupted? interrupt)]))]
+                  [(AggRunCountedSkip s accs2) (ae-bridge-run-counted-skip! eng tx_p s accs2)]
+                  [(AggRunRecords rtid lo hi accs2 flt)
+                   (ae-bridge-run-records! eng tx_p rtid lo hi accs2 flt interrupt)]
+                  [(AggRunRange iid rtid blo bhi accs2)
+                   (ae-bridge-run-range! eng tx_p iid rtid blo bhi accs2 interrupt)]
+                  [(AggRunKeys iid blo bhi accs2)
+                   (ae-bridge-run-keys! eng tx_p iid blo bhi accs2 interrupt)]
+                  [(AggRunTableReduction rtid rlo rhi a)
+                   (ae-bridge-run-table-reduction! eng tx_p rtid rlo rhi a interrupt)]
+                  [(AggBaseCount p2)
+                   (if has-tx
+                       (let ([ts (slice-from-raw-parts tx_p 1)])
+                         (let-view #:mut ([tx (slice-at ts 0)])
+                           (sql-base-count-tx! tx p2)))
+                       (sql-base-count eng p2))]
+                  [(AggBaseFallback mode accs2 flt dc2 nd2)
+                   (let ([k (min mna nd2)])
+                     (let-view ([an-sub (sub-slice an 0 k)] [dc-sub (sub-slice dc2 0 k)])
+                       (handle
+                         (cond
+                           [has-tx
+                            (let ([ts (slice-from-raw-parts tx_p 1)])
+                              (let-view #:mut ([tx (slice-at ts 0)])
+                                (sql-exec-agg-base-fallback-tx! tx mode udfs tm tid im path accs2 flt agg_mask
+                                                                cj mcj ids mid pars m-par has-outer an-sub dc-sub k scope_id has_agg_or_win)))]
+                           [(db-engine-is-object? eng)
+                            (sql-exec-agg-base-fallback-obj! eng mode udfs tm tid im path accs2 flt agg_mask
+                                                             cj mcj ids mid pars m-par has-outer an-sub dc-sub k scope_id has_agg_or_win)]
+                           [else
+                            (sql-exec-agg-base-fallback! eng mode udfs tm tid im path accs2 flt agg_mask
+                                                         cj mcj ids mid pars m-par has-outer an-sub dc-sub k scope_id has_agg_or_win)])
+                         [(XsMarkIdxRowLookup) (mvcc_xs_mark_idx_row_lookup env)]
+                         [(XsEvalExpr co nc e rid hr row nr sid raw ov)
+                          (if (and (= co 0) (not has_agg_or_win) (not has-outer) (!= sid 0) (!= ckey 0)
+                                   (let ([pctx (SqlEvalCtx sid ckey rid 0 100000000 udf-mask hr #f #f #f #t)])
+                                     (sql-eval-pure-expr! e row nr empty-r1 empty-n1 pars m-par pctx eval_depth ov)))
+                              #t
+                              (mvcc_xs_eval_expr env outer cols_p co nc e rid hr (xs-row-ptr row nr) sid raw ov))]
+                         [(XsEvalWhere co nc e rid hr row nr sid)
+                          (let ([pr (if (and (= co 0) (not has_agg_or_win) (not has-outer) (!= sid 0) (!= ckey 0))
+                                        (let ([pctx (SqlEvalCtx sid ckey rid 0 100000000 udf-mask hr #f #f #f #t)])
+                                          (sql-eval-pure-where! e row nr empty-r1 empty-n1 pars m-par pctx eval_depth))
+                                        -2)])
+                            (if (>= pr 0)
+                                pr
+                                (mvcc_xs_eval_where env outer cols_p co nc e rid hr (xs-row-ptr row nr) sid)))]
+                         [(XsBoundLeaf co nc e rid hr row nr sid ov)
+                          (mvcc_xs_bound_leaf env outer cols_p co nc e rid hr (xs-row-ptr row nr) sid ov)]
+                         [(XsCheckInterrupt) (mvcc_ic_check_interrupt env)]
+                         [(XsSetError code msg n) (mvcc_ae_cb_set_error env code (ddl-slice-ptr msg n) n)]
+                         [(SqlCollate a2 ao an2 b2 bo bn2 coll) (custom-collate a2 ao an2 b2 bo bn2 coll)]
+                         [(ReadContinue) (mvcc_read_continue env)])))]
+                  [(ScopeColBind ch a co) (mvcc_scope_bind_col meta_sc ch a co)]
+                  [(SqlFinalize idx user? v)
+                   (mvcc_agg_finalize_cb env (unsafe (null-ptr u8)) 0 idx user? v)]))))))))
+
+(export-c (mvcc_ae_cte_product_eligible [c : (Ref SqlCore)] [n_order_by : i32]
+                                        [has_temp_or_att : bool]) -> bool
+  (sql-agg-cte-product-eligible? c n_order_by has_temp_or_att))
+
+(export-c (mvcc_ae_cte_product_exec [env : (Ptr u8)]
+                                    [scope : (Ptr u8)] [outer : (Ptr u8)] [scope_id : u64]
+                                    [eng : (Ref DbEngine)] [tx_p : (Ptr TxState)] [interrupt : (Ptr u8)]
+                                    [udfs : (Ref (SqlFunctions NativeDefinition))]
+                                    [colls_p : (Ptr SqlCollations)]
+                                    [c : (Ref SqlCore)] [tm : (Ref SqlTable)] [tid : u32]
+                                    [cte_rows : (Ref SqlResultRows)] [cte_ncols : i32]
+                                    [cols_p : (Ptr SqlResultColumn)] [nc : u64]
+                                    [has_progress : bool] [has_agg_or_win_res : bool] [eval_depth : i32]
+                                    [out_row : (Mut SqlResultRow)]
+                                    [out_err : (Mut i32)]) -> i32
+  (let ([emp-cl (sql-collations)]
+        [emp-c (vec-new #:types (SqlResultColumn))]
+        [has-outer (not (unsafe (ptr-null? outer)))]
+        [cols-raw (unsafe (ptr-cast u8 cols_p))])
+    (let-view ([colls (raw-or-default-ref #:types (SqlCollations) colls_p emp-cl)]
+               [(cols mnc) (raw-or-empty-slice #:types (SqlResultColumn) cols_p nc emp-c)])
+      (handle
+        (sql-agg-cte-product-exec! udfs colls c tm tid cte_rows cte_ncols cols mnc
+                                   has-outer has_progress has_agg_or_win_res eval_depth out_row out_err)
+        [(AggSetError code msg n) (mvcc_ae_cb_set_error env code (ddl-slice-ptr msg n) n)]
+        [(AggHasUdf nm n argc is-agg) (sql-function? udfs nm n argc is-agg)]
+        [(AggOuterHasCol ht tbl tl col cl)
+         (mvcc_ae_cb_outer_has_col outer ht (ddl-slice-ptr tbl tl) tl (ddl-slice-ptr col cl) cl)]
+        [(AggResolveColFast e od oc) (mvcc_ae_cb_resolve_col_fast scope e od oc)]
+        [(AggBoundLeaf ex ov) (mvcc_ae_cb_bound_leaf env ex ov)]
+        [(AggRunProduct p accs2) (ae-bridge-run-product! eng tx_p p accs2 interrupt)]
+        [(AggCteFallback accs2 fmt-col)
+         (handle
+           (if (unsafe (ptr-null? tx_p))
+               (sql-exec-agg-cte-fallback! eng tid udfs c tm cte_rows cte_ncols accs2 fmt-col
+                                           scope_id has_agg_or_win_res)
+               (unsafe
+                 (let ([ts (slice-from-raw-parts tx_p 1)])
+                   (let-view #:mut ([tx (slice-at ts 0)])
+                     (sql-exec-agg-cte-fallback-tx! tx tid udfs c tm cte_rows cte_ncols accs2 fmt-col
+                                                    scope_id has_agg_or_win_res)))))
+           [(XsEvalExpr co nc2 e rid hr row nr sid raw ov)
+            (mvcc_xs_eval_expr env outer cols-raw co nc2 e rid hr (xs-row-ptr row nr) sid raw ov)]
+           [(XsBoundLeaf co nc2 e rid hr row nr sid ov)
+            (mvcc_xs_bound_leaf env outer cols-raw co nc2 e rid hr (xs-row-ptr row nr) sid ov)]
+           [(XsCheckInterrupt) (mvcc_ic_check_interrupt env)]
+           [(XsSetError code msg n) (mvcc_ae_cb_set_error env code (ddl-slice-ptr msg n) n)]
+           [(SqlCollate a2 ao an2 b2 bo bn2 coll) (custom-collate a2 ao an2 b2 bo bn2 coll)]
+           [(SqlAggInterrupt) (sqlite-interrupted? interrupt)])]
+        [(ScopeColBind ch a co) (mvcc_scope_bind_col scope ch a co)]
+        [(SqlFinalize idx user? v)
+         (mvcc_agg_finalize_cb env (unsafe (null-ptr u8)) 0 idx user? v)]))))
+
+;; ============================================================================
+;; Wave 6 Step 3: SQL DML Engine (INSERT / UPDATE / DELETE / FK / UPSERT)
+;; (`sqlite/sql-dml-engine.rkt`)
+;; ============================================================================
+
+(import-c (mvcc_dml_cb_set_error [env : (Ptr u8)] [code : i32] [msg : (Ptr u8)] [n : u64]) -> Unit)
+(import-c (mvcc_dml_cb_check_page_err [env : (Ptr u8)]) -> i32)
+(import-c (mvcc_dml_cb_check_interrupt [env : (Ptr u8)]) -> bool)
+(import-c (mvcc_dml_cb_alloc_scope_id) -> u64)
+(import-c (mvcc_dml_cb_has_triggers [env : (Ptr u8)] [tm_p : (Ptr u8)] [ev : i32]) -> bool)
+(import-c (mvcc_dml_cb_fk_has_child_refs [env : (Ptr u8)] [tm_p : (Ptr u8)]) -> bool)
+(import-c (mvcc_dml_cb_set_has_deferred_fk [env : (Ptr u8)]) -> Unit)
+(import-c (mvcc_dml_cb_set_last_insert_rowid [env : (Ptr u8)] [rid : i64]) -> Unit)
+(import-c (mvcc_dml_cb_update_hook [env : (Ptr u8)] [tm_p : (Ptr u8)] [op : i32] [rid : i64]) -> Unit)
+(import-c (mvcc_dml_cb_repl_tag [env : (Ptr u8)] [tm_p : (Ptr u8)] [mode : i32]
+                                [has_ov : bool] [ov : (Ref SqlWriteView)]
+                                [has_or : bool] [orow : (Ref SqlResultRow)]
+                                [has_nv : bool] [nv : (Ref SqlWriteView)]) -> Unit)
+(import-c (mvcc_dml_cb_non_btree_insert [env : (Ptr u8)] [idxs : (Ref SqlIndexes)]
+                                        [view : (Ref SqlWriteView)]) -> i32)
+(import-c (mvcc_dml_cb_non_btree_delete [env : (Ptr u8)] [idxs : (Ref SqlIndexes)]
+                                        [has_v : bool] [view : (Ref SqlWriteView)]
+                                        [has_r : bool] [row : (Ref SqlResultRow)]) -> i32)
+(import-c (mvcc_dml_cb_coerce_rich_col [env : (Ptr u8)] [tm_p : (Ptr u8)] [ci : i32]
+                                       [in_v : (Ref SqlResultCell)] [out_v : (Mut SqlResultCell)]
+                                       [ebuf : (Mut Bytes)]) -> i32)
+(import-c (mvcc_dml_cb_eval_default_expr [env : (Ptr u8)] [expr : (Ref SqlExpr)]
+                                         [out_v : (Mut SqlResultCell)]) -> i32)
+(import-c (mvcc_dml_cb_eval_gen_expr [env : (Ptr u8)] [tm_p : (Ptr u8)] [expr : (Ref SqlExpr)]
+                                     [view : (Ref SqlWriteView)] [has_rid : bool]
+                                     [out_v : (Mut SqlResultCell)]) -> i32)
+(import-c (mvcc_dml_cb_eval_gen_expr_cells [env : (Ptr u8)] [tm_p : (Ptr u8)] [expr : (Ref SqlExpr)]
+                                           [row : (Ptr SqlResultCell)] [nc : u64]
+                                           [rid : i64] [has_rid : bool]
+                                           [out_v : (Mut SqlResultCell)]) -> i32)
+(import-c (mvcc_dml_cb_eval_table_checks [env : (Ptr u8)] [tm_p : (Ptr u8)]
+                                         [view : (Ref SqlWriteView)] [cmode : i32]) -> i32)
+(import-c (mvcc_dml_cb_cat_retain [cat_tok : u64]) -> Unit)
+(import-c (mvcc_dml_cb_fire_triggers [env : (Ptr u8)] [tm_p : (Ptr u8)]
+                                     [timing : i32] [ev : i32] [mask : u64]
+                                     [has_ov : bool] [ov : (Ref SqlWriteView)]
+                                     [has_or : bool] [orow : (Ref SqlResultRow)] [orid : i64]
+                                     [has_nv : bool] [nv : (Ref SqlWriteView)] [nrid : i64]) -> i32)
+(import-c (mvcc_dml_cb_upsert_target_where [env : (Ptr u8)] [tm_p : (Ptr u8)]
+                                           [expr : (Ref SqlExpr)] [view : (Ref SqlWriteView)]) -> i32)
+(import-c (mvcc_dml_cb_upsert_update_where [env : (Ptr u8)] [tm_p : (Ptr u8)]
+                                           [expr : (Ref SqlExpr)]
+                                           [existing : (Ref SqlWriteView)] [excluded : (Ref SqlWriteView)]
+                                           [ups_sid : u64]) -> i32)
+(import-c (mvcc_dml_cb_upsert_assign [env : (Ptr u8)] [tm_p : (Ptr u8)] [st_p : (Ptr u8)]
+                                     [s : (Mut SqlCandidate)] [uc_idx : u64]
+                                     [existing : (Ref SqlWriteView)] [excluded : (Ref SqlWriteView)]
+                                     [ups_sid : u64]) -> i32)
+(import-c (mvcc_dml_cb_update_assign [env : (Ptr u8)] [st_p : (Ptr u8)] [s : (Mut SqlCandidate)]
+                                     [old : (Ref SqlResultRow)] [cols : (Ptr SqlResultColumn)]
+                                     [nc : u64] [has_rowid : bool] [scope_id : u64]) -> i32)
+(import-c (mvcc_dml_cb_scan_table [env : (Ptr u8)] [tm_p : (Ptr u8)] [where_p : (Ptr SqlExpr)]
+                                  [del_mask : u64]
+                                  [out_cols : (Mut SqlResultColumns)]
+                                  [out_rows : (Mut SqlResultRows)]) -> i32)
+(import-c (mvcc_dml_cb_exec_select [env : (Ptr u8)] [st_p : (Ptr u8)]
+                                   [out_cols : (Mut SqlResultColumns)]
+                                   [out_rows : (Mut SqlResultRows)]) -> i32)
+(import-c (mvcc_dml_cb_stage_values [env : (Ptr u8)] [st_p : (Ptr u8)]
+                                    [rows : (Mut SqlWriteRows)] [view : (Mut SqlWriteView)]
+                                    [actual : (Mut u64)]) -> i32)
+(import-c (mvcc_dml_cb_next_child_fk [env : (Ptr u8)] [ptm_p : (Ptr u8)]
+                                     [t_cur : (Mut i32)] [fk_cur : (Mut i32)]
+                                     [out_ptm_owner : (Mut (Ptr SqlTable))] [out_ptid : (Mut u32)]
+                                     [out_ctm_p : (Mut (Ptr u8))] [out_ctm_owner : (Mut (Ptr SqlTable))]
+                                     [out_ctid : (Mut u32)] [out_fk_idx : (Mut u64)]
+                                     [out_cat_idxs : (Mut (Ptr SqlIndexes))] [out_colls : (Mut (Ptr SqlCollations))]
+                                     [out_in_tx : (Mut bool)] [out_defer_all : (Mut bool)]
+                                     [out_repl_active : (Mut bool)]) -> bool)
+
+(define-fn (dml-tok-ptr [tok : u64]) -> (Ptr u8)
+  (unsafe (int-to-ptr u8 tok)))
+
+(define-fn (dml-bridge-fk-parent-actions! [env : (Ptr u8)] [eng : (Ref DbEngine)]
+                                          [flag : (Ptr u8)] [tx0 : (Mut TxState)]
+                                          [ptm-tok : u64]
+                                          [source : (Ref (Slice SqlResultRow src-len))] [src-len : u64]
+                                          [nr : u64]
+                                          [has-old : bool] [old : (Ref SqlWriteView)]
+                                          [has-next : bool] [next : (Ref SqlWriteView)]
+                                          [has-rows : bool] [rows : (Ref SqlWriteRows)]
+                                          [depth : i32] [deleting : bool]) -> i32
+  (when (> depth 32)
+    (let ([msg (bytes-lit "too many levels of foreign key cascade")])
+      (let-view ([(ms mn) (bytes-slice msg)])
+        (mvcc_dml_cb_set_error env 1 (ddl-slice-ptr ms mn) mn)))
+    (return 1))
+  (var [t-cur : i32 0])
+  (var [fk-cur : i32 0])
+  (let ([emp-tm (empty-sql-table)]
+        [emp-ix (sql-schema-indexes-new)]
+        [emp-cl (sql-collations)])
+    (loop ()
+      (var [ptm-op : (Ptr SqlTable) (unsafe (null-ptr SqlTable))])
+      (var [ptid : u32 0])
+      (var [ctm-p : (Ptr u8) (unsafe (null-ptr u8))])
+      (var [ctm-op : (Ptr SqlTable) (unsafe (null-ptr SqlTable))])
+      (var [ctid : u32 0])
+      (var [fk-idx : u64 0])
+      (var [cat-ix-p : (Ptr SqlIndexes) (unsafe (null-ptr SqlIndexes))])
+      (var [colls-p : (Ptr SqlCollations) (unsafe (null-ptr SqlCollations))])
+      (var [in-tx : bool #f])
+      (var [defer-all : bool #f])
+      (var [repl-active : bool #f])
+      (unless (mvcc_dml_cb_next_child_fk env (dml-tok-ptr ptm-tok) t-cur fk-cur
+                                         ptm-op ptid ctm-p ctm-op ctid fk-idx
+                                         cat-ix-p colls-p in-tx defer-all repl-active)
+        (return 0))
+      (let ([rc : i32
+              (let-view ([ptm (raw-or-default-ref #:types (SqlTable) ptm-op emp-tm)]
+                         [ctm (raw-or-default-ref #:types (SqlTable) ctm-op emp-tm)]
+                         [cat-ix (raw-or-default-ref #:types (SqlIndexes) cat-ix-p emp-ix)]
+                         [colls (raw-or-default-ref #:types (SqlCollations) colls-p emp-cl)])
+                (handle
+                  (sql-dml-fk-exec-one-fk! eng tx0 ptm ptid ctm (unsafe (ptr-to-int ctm-p)) ctid
+                                           fk-idx cat-ix colls source src-len nr
+                                           has-old old has-next next has-rows rows
+                                           depth deleting in-tx defer-all repl-active)
+                  [(DmlSetError code msg n) (mvcc_dml_cb_set_error env code (ddl-slice-ptr msg n) n)]
+                  [(DmlCheckPageErr) (mvcc_dml_cb_check_page_err env)]
+                  [(DmlHasTriggers tok ev) (mvcc_dml_cb_has_triggers env (dml-tok-ptr tok) ev)]
+                  [(DmlFkHasChildRefs tok) (mvcc_dml_cb_fk_has_child_refs env (dml-tok-ptr tok))]
+                  [(DmlSetHasDeferredFk) (mvcc_dml_cb_set_has_deferred_fk env)]
+                  [(DmlSetLastInsertRowid rid) (mvcc_dml_cb_set_last_insert_rowid env rid)]
+                  [(DmlCoerceRichCol tok ci iv ov eb)
+                   (mvcc_dml_cb_coerce_rich_col env (dml-tok-ptr tok) ci iv ov eb)]
+                  [(DmlEvalDefaultExpr tx ex ov) (mvcc_dml_cb_eval_default_expr env ex ov)]
+                  [(DmlEvalGenExpr tx tok ex vw hrid ov)
+                   (mvcc_dml_cb_eval_gen_expr env (dml-tok-ptr tok) ex vw hrid ov)]
+                  [(DmlEvalTableChecks tx tok vw cm)
+                   (mvcc_dml_cb_eval_table_checks env (dml-tok-ptr tok) vw cm)]
+                  [(DmlFireTriggers tx tok tmng ev msk hov ov hor orw orid hnv nv nrid)
+                   (mvcc_dml_cb_fire_triggers env (dml-tok-ptr tok) tmng ev msk hov ov hor orw orid hnv nv nrid)]
+                  [(DmlNonBtreeInsert tx ixs vw) (mvcc_dml_cb_non_btree_insert env ixs vw)]
+                  [(DmlNonBtreeDelete tx ixs hv vw hr rw) (mvcc_dml_cb_non_btree_delete env ixs hv vw hr rw)]
+                  [(DmlReplTag tok mode hov ov hor orw hnv nv)
+                   (mvcc_dml_cb_repl_tag env (dml-tok-ptr tok) mode hov ov hor orw hnv nv)]
+                  [(DmlFkLookup ctok fk tgt prnt need)
+                   (mvcc_fk_lookup env (dml-tok-ptr ctok) fk tgt prnt need)]
+                  [(DmlFkParentActions tx ptok s2 sl2 nr2 ho2 o2 hn2 n2 hr2 r2 dep2 del2)
+                   (dml-bridge-fk-parent-actions! env eng flag tx ptok s2 sl2 nr2 ho2 o2 hn2 n2 hr2 r2 dep2 del2)]
+                  [(WriteInterrupted) (sqlite-interrupted? flag)]
+                  [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]))])
+        (if (= rc 0) (recur) rc)))))
+
+(define-fn (dml-bridge-find-seq-tid [cat-tok : u64]) -> i32
+  (when (= cat-tok 0) (return -1))
+  (var [tid : i32 -1])
+  (let ([nm (bytes-lit "sqlite_sequence")])
+    (let-view ([(ns nn) (bytes-slice nm)])
+      (let ([tok (mvcc_ddl_cb_cat_find_table cat-tok (ddl-slice-ptr ns nn) nn tid)])
+        (when (= tok 0) (return -1))
+        (let ([tp (mvcc_ddl_cb_tm_owner tok)])
+          (if (unsafe (ptr-null? tp))
+              -1
+              (unsafe
+                (let ([ts (slice-from-raw-parts tp 1)])
+                  (let-view ([tm (slice-at ts 0)])
+                    (if (>= (field (field tm layout) ncols) 2) tid -1))))))))))
+
+(export-c (mvcc_write_plan_new) -> (Box SqlWritePlan)
+  (box-new (sql-write-plan-new)))
+
+(export-c (mvcc_write_plan_free [p : (Box SqlWritePlan)]) -> Unit
+  (var [wp : SqlWritePlan (box-unbox p)])
+  (handle
+    (sql-write-plan-clear! wp)
+    [(DmlCatRelease tok) (mvcc_ddl_cb_cat_release tok)]))
+
+(export-c (mvcc_dml_eval_generated_cols [env : (Ptr u8)] [tx0 : (Mut TxState)]
+                                        [tm : (Ref SqlTable)] [tm_p : (Ptr u8)]
+                                        [row_p : (Ptr SqlResultCell)] [nc : u64]
+                                        [rowid : i64] [has_rowid : bool]) -> i32
+  (when (or (= nc 0) (unsafe (ptr-null? row_p))) (return 0))
+  (unsafe
+    (let ([rs (slice-from-raw-parts row_p nc)])
+      (handle
+        (sql-dml-eval-generated-cols! tx0 tm (ptr-to-int tm_p) rs nc rowid has_rowid)
+        [(DmlSetError code msg n) (mvcc_dml_cb_set_error env code (ddl-slice-ptr msg n) n)]
+        [(DmlCoerceRichCol tok ci iv ov eb)
+         (mvcc_dml_cb_coerce_rich_col env (dml-tok-ptr tok) ci iv ov eb)]
+        [(DmlEvalGenExprCells tx tok ex rws rnc rid hrid ov)
+         (mvcc_dml_cb_eval_gen_expr_cells env (dml-tok-ptr tok) ex
+           (if (> rnc 0) (slice-as-ptr rws) (null-ptr SqlResultCell)) rnc rid hrid ov)]))))
+
+(export-c (mvcc_dml_fk_check_child_row [env : (Ptr u8)] [tx : (Mut TxState)]
+                                       [tm : (Ref SqlTable)] [tm_p : (Ptr u8)] [tid : u32]
+                                       [view : (Ref SqlWriteView)] [refresh : bool]
+                                       [in_tx : bool] [defer_all : bool] [flag : (Ptr u8)]) -> i32
+  (handle
+    (sql-dml-fk-check-child-row! tx tm (unsafe (ptr-to-int tm_p)) tid view refresh in_tx defer_all)
+    [(DmlSetError code msg n) (mvcc_dml_cb_set_error env code (ddl-slice-ptr msg n) n)]
+    [(DmlCheckPageErr) (mvcc_dml_cb_check_page_err env)]
+    [(DmlSetHasDeferredFk) (mvcc_dml_cb_set_has_deferred_fk env)]
+    [(DmlFkLookup ctok fk tgt prnt need) (mvcc_fk_lookup env (dml-tok-ptr ctok) fk tgt prnt need)]
+    [(WriteInterrupted) (sqlite-interrupted? flag)]
+    [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]))
+
+(export-c (mvcc_dml_fk_verify_table [env : (Ptr u8)] [tx : (Mut TxState)]
+                                    [tm : (Ref SqlTable)] [tm_p : (Ptr u8)] [tid : u32]
+                                    [flag : (Ptr u8)]) -> i32
+  (handle
+    (sql-dml-fk-verify-table! tx tm (unsafe (ptr-to-int tm_p)) tid)
+    [(DmlSetError code msg n) (mvcc_dml_cb_set_error env code (ddl-slice-ptr msg n) n)]
+    [(DmlCheckPageErr) (mvcc_dml_cb_check_page_err env)]
+    [(DmlCheckInterrupt) (mvcc_dml_cb_check_interrupt env)]
+    [(DmlSetHasDeferredFk) (mvcc_dml_cb_set_has_deferred_fk env)]
+    [(DmlFkLookup ctok fk tgt prnt need) (mvcc_fk_lookup env (dml-tok-ptr ctok) fk tgt prnt need)]
+    [(WriteInterrupted) (sqlite-interrupted? flag)]
+    [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]))
+
+(export-c (mvcc_dml_backfill_virtual [env : (Ptr u8)] [eng : (Ref DbEngine)] [tx0 : (Mut TxState)]
+                                     [old_tm : (Ref SqlTable)] [old_tid : u32]
+                                     [new_tm : (Ref SqlTable)] [new_tm_p : (Ptr u8)] [new_tid : u32]) -> i32
+  (handle
+    (sql-dml-backfill-virtual-col! eng tx0 old_tm old_tid new_tm (unsafe (ptr-to-int new_tm_p)) new_tid)
+    [(DmlSetError code msg n) (mvcc_dml_cb_set_error env code (ddl-slice-ptr msg n) n)]
+    [(DmlCheckPageErr) (mvcc_dml_cb_check_page_err env)]
+    [(DmlCheckInterrupt) (mvcc_dml_cb_check_interrupt env)]
+    [(DmlCoerceRichCol tok ci iv ov eb)
+     (mvcc_dml_cb_coerce_rich_col env (dml-tok-ptr tok) ci iv ov eb)]
+    [(DmlEvalDefaultExpr tx ex ov) (mvcc_dml_cb_eval_default_expr env ex ov)]
+    [(DmlEvalGenExpr tx tok ex vw hrid ov)
+     (mvcc_dml_cb_eval_gen_expr env (dml-tok-ptr tok) ex vw hrid ov)]
+    [(DmlEvalTableChecks tx tok vw cm)
+     (mvcc_dml_cb_eval_table_checks env (dml-tok-ptr tok) vw cm)]
+    [(DmlSetLastInsertRowid rid) (mvcc_dml_cb_set_last_insert_rowid env rid)]))
+
+(export-c (mvcc_dml_try_prepared_write [env : (Ptr u8)] [p : (Mut SqlWritePlan)] [cur_cat_tok : u64]
+                                       [has_tm : bool] [tm_p : (Ptr SqlTable)] [tm_raw : (Ptr u8)] [tid : u32]
+                                       [all_idxs : (Ref SqlIndexes)] [colls_p : (Ptr SqlCollations)]
+                                       [eng : (Ref DbEngine)] [tx0 : (Mut TxState)]
+                                       [st : (Ref SqlStatement)]
+                                       [params_p : (Ptr SqlResultCell)] [np : u64]
+                                       [has_update_cb : bool] [has_temp_db : bool]
+                                       [has_progress_cb : bool] [repl_active : bool]
+                                       [flag : (Ptr u8)]
+                                       [out_changes : (Mut i32)] [out_used : (Mut bool)]
+                                       [out_lid : (Mut i64)] [out_set_lid : (Mut bool)]) -> i32
+  (mut-set! out_lid 0)
+  (mut-set! out_set_lid #f)
+  (let ([emp-tm (empty-sql-table)]
+        [emp-cl (sql-collations)]
+        [emp-p  (vec-new #:types (SqlResultCell))]
+        [null-sc (unsafe (null-ptr u8))]
+        [dm (tx-write-count tx0)]
+        [im (tx-idx-write-count tx0)]
+        [tm-m (tx-trunc-count tx0)])
+    (let-view ([tm (raw-or-default-ref #:types (SqlTable) tm_p emp-tm)]
+               [colls (raw-or-default-ref #:types (SqlCollations) colls_p emp-cl)]
+               [(ps mnp) (raw-or-empty-slice #:types (SqlResultCell) params_p np emp-p)])
+      (let ([rc
+             (handle
+               (sql-dml-try-prepared-write! p cur_cat_tok has_tm tm (unsafe (ptr-to-int tm_raw)) tid
+                                            all_idxs colls eng tx0 st ps mnp
+                                            has_update_cb has_temp_db has_progress_cb repl_active
+                                            out_changes out_used)
+               [(DmlSetError code msg n) (mvcc_dml_cb_set_error env code (ddl-slice-ptr msg n) n)]
+               [(DmlCheckPageErr) (mvcc_dml_cb_check_page_err env)]
+               [(DmlAllocScopeId) (mvcc_dml_cb_alloc_scope_id)]
+               [(DmlCatRetain tok) (mvcc_dml_cb_cat_retain tok)]
+               [(DmlCatRelease tok) (mvcc_ddl_cb_cat_release tok)]
+               [(DmlHasTriggers tok ev) (mvcc_dml_cb_has_triggers env (dml-tok-ptr tok) ev)]
+               [(DmlFkHasChildRefs tok) (mvcc_dml_cb_fk_has_child_refs env (dml-tok-ptr tok))]
+               [(DmlFindSeqTid) (dml-bridge-find-seq-tid cur_cat_tok)]
+               [(DmlSetLastInsertRowid rid) (mut-set! out_lid rid) (mut-set! out_set_lid #t)]
+               [(DmlEvalRowExpr ex cols row nc rid hr sid out)
+                (bridge-eval-row-expr env null-sc ex rid hr row nc cols sid #f out)]
+               [(DmlGetErr) (mvcc_sel_cb_get_err env)]
+               [(WriteInterrupted) (sqlite-interrupted? flag)]
+               [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)])])
+        (when (and (deref out_used) (!= rc 0))
+          (tx-rollback-to-with-trunc! tx0 dm im tm-m))
+        rc))))
+
+(export-c (mvcc_dml_exec_write [env : (Ptr u8)] [st_p : (Ptr u8)] [cat_tok : u64]
+                               [eng : (Ref DbEngine)] [tx0 : (Mut TxState)]
+                               [st : (Ref SqlStatement)]
+                               [tm : (Ref SqlTable)] [tm_p : (Ptr u8)] [tid : u32]
+                               [all_idxs : (Ref SqlIndexes)] [colls_p : (Ptr SqlCollations)]
+                               [params_p : (Ptr SqlResultCell)] [np : u64]
+                               [has_out : bool] [has_trig_scope : bool] [has_multi_db : bool]
+                               [has_update_cb : bool] [has_progress_cb : bool]
+                               [fk_enabled : bool] [in_tx : bool] [defer_all : bool]
+                               [repl_active : bool] [flag : (Ptr u8)]
+                               [out_changes : (Mut i32)]
+                               [out_cols : (Mut SqlResultColumns)]
+                               [out_rows : (Mut SqlResultRows)]) -> i32
+  (let ([emp-cl (sql-collations)]
+        [emp-p  (vec-new #:types (SqlResultCell))]
+        [null-sc (unsafe (null-ptr u8))])
+    (let-view ([colls (raw-or-default-ref #:types (SqlCollations) colls_p emp-cl)]
+               [(ps mnp) (raw-or-empty-slice #:types (SqlResultCell) params_p np emp-p)])
+      (handle
+        (sql-dml-exec-write! eng tx0 st tm (unsafe (ptr-to-int tm_p)) tid all_idxs colls
+                             has_out has_trig_scope has_multi_db has_update_cb has_progress_cb
+                             fk_enabled in_tx defer_all repl_active
+                             out_changes out_cols out_rows)
+        [(DmlSetError code msg n) (mvcc_dml_cb_set_error env code (ddl-slice-ptr msg n) n)]
+        [(DmlCheckPageErr) (mvcc_dml_cb_check_page_err env)]
+        [(DmlAllocScopeId) (mvcc_dml_cb_alloc_scope_id)]
+        [(DmlHasTriggers tok ev) (mvcc_dml_cb_has_triggers env (dml-tok-ptr tok) ev)]
+        [(DmlFkHasChildRefs tok) (mvcc_dml_cb_fk_has_child_refs env (dml-tok-ptr tok))]
+        [(DmlSetHasDeferredFk) (mvcc_dml_cb_set_has_deferred_fk env)]
+        [(DmlSetLastInsertRowid rid) (mvcc_dml_cb_set_last_insert_rowid env rid)]
+        [(DmlUpdateHook tok op rid) (mvcc_dml_cb_update_hook env (dml-tok-ptr tok) op rid)]
+        [(DmlCoerceRichCol tok ci iv ov eb)
+         (mvcc_dml_cb_coerce_rich_col env (dml-tok-ptr tok) ci iv ov eb)]
+        [(DmlEvalDefaultExpr tx ex ov) (mvcc_dml_cb_eval_default_expr env ex ov)]
+        [(DmlEvalGenExpr tx tok ex vw hrid ov)
+         (mvcc_dml_cb_eval_gen_expr env (dml-tok-ptr tok) ex vw hrid ov)]
+        [(DmlEvalTableChecks tx tok vw cm)
+         (mvcc_dml_cb_eval_table_checks env (dml-tok-ptr tok) vw cm)]
+        [(DmlFireTriggers tx tok tmng ev msk hov ov hor orw orid hnv nv nrid)
+         (mvcc_dml_cb_fire_triggers env (dml-tok-ptr tok) tmng ev msk hov ov hor orw orid hnv nv nrid)]
+        [(DmlNonBtreeInsert tx ixs vw) (mvcc_dml_cb_non_btree_insert env ixs vw)]
+        [(DmlNonBtreeDelete tx ixs hv vw hr rw) (mvcc_dml_cb_non_btree_delete env ixs hv vw hr rw)]
+        [(DmlReplTag tok mode hov ov hor orw hnv nv)
+         (mvcc_dml_cb_repl_tag env (dml-tok-ptr tok) mode hov ov hor orw hnv nv)]
+        [(DmlFkLookup ctok fk tgt prnt need)
+         (mvcc_fk_lookup env (dml-tok-ptr ctok) fk tgt prnt need)]
+        [(DmlFkParentActions tx ptok s2 sl2 nr2 ho2 o2 hn2 n2 hr2 r2 dep2 del2)
+         (dml-bridge-fk-parent-actions! env eng flag tx ptok s2 sl2 nr2 ho2 o2 hn2 n2 hr2 r2 dep2 del2)]
+        [(DmlUpsertTargetWhere tx tok ex vw)
+         (mvcc_dml_cb_upsert_target_where env (dml-tok-ptr tok) ex vw)]
+        [(DmlUpsertUpdateWhere tx tok ex exv exc sid)
+         (mvcc_dml_cb_upsert_update_where env (dml-tok-ptr tok) ex exv exc sid)]
+        [(DmlUpsertAssign tx tok cand uci exv exc sid)
+         (mvcc_dml_cb_upsert_assign env (dml-tok-ptr tok) st_p cand uci exv exc sid)]
+        [(DmlUpdateAssign tx cand old cols nc hrid sid)
+         (mvcc_dml_cb_update_assign env st_p cand old
+           (if (> nc 0) (unsafe (slice-as-ptr cols)) (unsafe (null-ptr SqlResultColumn))) nc hrid sid)]
+        [(DmlScanTable tx dmask oc orw)
+         (let ([wp (let-view ([(ws wn) (optional-box-view (field st where-expr))])
+                     (if (> wn 0) (let-view ([w (slice-at ws 0)]) (unsafe (ref-as-ptr w)))
+                         (unsafe (null-ptr SqlExpr))))])
+           (mvcc_dml_cb_scan_table env tm_p wp dmask oc orw))]
+        [(DmlExecSelect tx oc orw) (mvcc_dml_cb_exec_select env st_p oc orw)]
+        [(DmlStageValues tx rws vw act) (mvcc_dml_cb_stage_values env st_p rws vw act)]
+        [(DmlEvalRowExpr ex cols row nc rid hr sid out)
+         (bridge-eval-row-expr env null-sc ex rid hr row nc cols sid #f out)]
+        [(DmlFindSeqTid) (dml-bridge-find-seq-tid cat_tok)]
+        [(DmlTryInsertSelectSrc tx src-name src-alias dst dst-tok dst-tid dst-idxs tgts seq-tid ochg olid oslid)
+         (if (cstring-null? src-name)
+             0
+             (begin
+               (var [src-tid : i32 -1])
+               (let ([src-tok (let-view ([(sn sl) (cstring-view src-name)])
+                                (mvcc_ddl_cb_cat_find_table cat_tok (ddl-slice-ptr sn sl) sl src-tid))])
+                 (if (or (= src-tok 0) (= src-tok dst-tok) (< src-tid 0))
+                     0
+                     (let ([stp (mvcc_ddl_cb_tm_owner src-tok)])
+                       (if (unsafe (ptr-null? stp))
+                           0
+                           (unsafe
+                             (let ([ss (slice-from-raw-parts stp 1)])
+                               (let-view ([src (slice-at ss 0)])
+                                 (if (or (> (field (field src layout) ncols) 64)
+                                         (> (field (field dst layout) ncols) 64))
+                                     0
+                                     (let ([lbl : CString
+                                            (if (not (cstring-null? src-alias))
+                                                (cstring-clone src-alias)
+                                                (let-view ([(sn sl) (cstring-view src-name)])
+                                                  (cstring-copy sn sl)))])
+                                       (handle
+                                         (sql-dml-try-insert-select! eng tx st dst dst-tid dst-idxs colls
+                                                                     src (trunc u32 src-tid) lbl tgts
+                                                                     ps mnp seq-tid ochg olid oslid)
+                                         [(DmlSetError code msg n)
+                                          (mvcc_dml_cb_set_error env code (ddl-slice-ptr msg n) n)]
+                                         [(DmlCheckPageErr) (mvcc_dml_cb_check_page_err env)]
+                                         [(DmlAllocScopeId) (mvcc_dml_cb_alloc_scope_id)]
+                                         [(DmlEvalRowWhere ex cols row nc rid hr sid)
+                                          (bridge-eval-row-where env null-sc ex rid hr row nc cols sid #f)]
+                                         [(DmlGetErr) (mvcc_sel_cb_get_err env)]
+                                         [(WriteInterrupted) (sqlite-interrupted? flag)]
+                                         [(SqlCollate a ao an b bo bn coll)
+                                          (custom-collate a ao an b bo bn coll)]))))))))))))]
+        [(DmlGetErr) (mvcc_sel_cb_get_err env)]
+        [(WriteInterrupted) (sqlite-interrupted? flag)]
+        [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]))))
+
+;; ============================================================================
+;; CTE, Recursive Queue & Compound SELECT Bridge (`sqlite/sql-cte-exec.rkt`)
+;; ============================================================================
+
+(import-c mvcc_cte_cb_set_error ((Ptr u8) i32 (Ptr u8) u64) -> Unit)
+(import-c mvcc_cte_cb_check_interrupt ((Ptr u8)) -> bool)
+(import-c mvcc_cte_cb_set_allow_hoist ((Ptr u8) bool) -> bool)
+(import-c mvcc_cte_cb_set_early_stop ((Ptr u8) i32) -> i32)
+(import-c mvcc_cte_cb_exec_core ((Ptr u8) (Ptr u8) (Ref SqlCore) (Ptr SqlTerm) i32
+                                 (Ptr SqlExpr) (Ptr SqlExpr)
+                                 (Mut SqlResultColumns) (Mut SqlResultRows) (Mut bool)) -> i32)
+(import-c mvcc_cte_cb_scope_push ((Ptr u8) (Ptr SqlCte) u64) -> (Ptr u8))
+(import-c mvcc_cte_cb_scope_pop ((Ptr u8) (Ptr u8)) -> Unit)
+(import-c mvcc_cte_cb_scope_begin ((Ptr u8) bool) -> bool)
+(import-c mvcc_cte_cb_scope_set_view ((Ptr u8) (Ptr SqlResultColumn) u64 (Ptr SqlResultRow) u64) -> Unit)
+(import-c mvcc_cte_cb_scope_clear_view ((Ptr u8)) -> Unit)
+(import-c mvcc_cte_cb_scope_publish ((Ptr u8) (Mut SqlResultColumns) (Mut SqlResultRows)) -> bool)
+(import-c mvcc_cte_cb_prepare_direct ((Ptr u8) (Ptr u8) (Ptr u8) (Ref SqlCore)
+                                      (Mut (Ptr u8)) (Mut bool) (Mut bool)) -> bool)
+(import-c mvcc_cte_cb_direct_info ((Ptr u8) (Ptr u8)
+                                   (Mut (Ptr SqlResultRow)) (Mut u64)
+                                   (Mut (Ptr Val)) (Mut u64) (Mut (Ptr u8))
+                                   (Mut u64) (Mut u64)
+                                   (Mut (Ptr (OptionalBox SqlExpr))) (Mut u64)
+                                   (Mut (Ptr SqlResultCell)) (Mut u64)
+                                   (Mut bool) (Mut i32)
+                                   (Mut (Ptr u8)) (Mut bool)) -> Unit)
+(import-c mvcc_cte_cb_drop_direct ((Ptr u8)) -> Unit)
+(import-c mvcc_cte_cb_enqueue ((Ptr u8) (Ptr u8) (Ptr SqlResultColumn) u64
+                               (Mut SqlRecursion) (Mut SqlResultRows) (Ptr SqlTerm) u64
+                               (Ptr SqlResultColumn) u64 bool) -> i32)
+
+(define-fn (cte-project-pure-slice! [rec : (Ref SqlCore)]
+                                    [row0 : (Ref (Slice SqlResultCell n0))] [n0 : u64]
+                                    [empty-r1 : (Ref (Slice SqlResultCell en1))] [en1 : u64]
+                                    [pars : (Ref (Slice SqlResultCell npar))] [npar : u64]
+                                    [pctx : (Ref SqlEvalCtx)] [depth : i32]
+                                    [preds : (Ref (Slice (OptionalBox SqlExpr) np))] [np : u64]
+                                    [out : (Mut SqlResultRow)]) -> i32
+  (for-index ([k np])
+    (let-view ([pb (slice-at preds k)])
+      (let-view ([(ps pn) (optional-box-view pb)])
+        (when (> pn 0)
+          (let-view ([pe (slice-at ps 0)])
+            (let ([pr (sql-eval-pure-where! pe row0 n0 empty-r1 en1 pars npar pctx depth)])
+              (when (= pr 0) (return 0))
+              (when (< pr 0) (return -2))))))))
+  (with-view ([its rec -> items])
+    (let-view ([(is in-n) (boxed-slice-view its)])
+      (with-view #:mut ([ov out -> values])
+        (let-view #:mut ([(os on) (boxed-slice-mut-view ov)])
+          (when (< in-n on) (return -2))
+          (for-index ([k on])
+            (let-view ([it (slice-at is k)])
+              (let-view ([(es en) (optional-box-view (field it expr))])
+                (if (= en 0)
+                    (begin
+                      (for-index ([j k]) (slice-set! os j (sql-null-cell)))
+                      (return -2))
+                    (let-view ([e (slice-at es 0)])
+                      (let ([ok (let-view #:mut ([dst (slice-at os k)])
+                                  (sql-eval-pure-expr! e row0 n0 empty-r1 en1 pars npar pctx depth dst))])
+                        (unless ok
+                          (for-index ([j (+ k 1)]) (slice-set! os j (sql-null-cell)))
+                          (return -2))))))))))))
+  1)
+
+(define-fn (cte-project-fast! [env : (Ptr u8)] [rec : (Ref SqlCore)] [proj-p : (Ptr u8)]
+                              [row : (Ref SqlResultRow)] [merged : (Ref (Slice Val m))] [m : u64]
+                              [checks : u64] [out : (Mut SqlResultRow)]
+                              [can-pure : bool] [sid : u64] [ckey : u64] [udf-mask : u64] [depth : i32]
+                              [int-p : (Ptr u8)] [has-prog : bool]
+                              [preds : (Ref (Slice (OptionalBox SqlExpr) np))] [np : u64]
+                              [pars : (Ref (Slice SqlResultCell npar))] [npar : u64]
+                              [empty-r1 : (Ref (Slice SqlResultCell en1))] [en1 : u64]) -> i32
+  (when (and can-pure (!= sid 0) (!= ckey 0))
+    (when (> checks 0)
+      (if has-prog
+          (for-index ([_c checks])
+            (when (mvcc_cte_cb_check_interrupt env) (return -1)))
+          (when (and (not (unsafe (ptr-null? int-p))) (sqlite-interrupted? int-p))
+            (return (mvcc_cte_project_cb env (unsafe (ptr-cast u8 (ref-as-ptr rec))) proj-p row merged m checks out)))))
+    (let ([pctx (SqlEvalCtx sid ckey 0 0 100000000 udf-mask #f #f #f #f #t)])
+      (if (= m 0)
+          (let ([r (with-view ([rv row -> values])
+                     (let-view ([(rs rn) (boxed-slice-view rv)])
+                       (cte-project-pure-slice! rec rs rn empty-r1 en1 pars npar pctx depth preds np out)))])
+            (when (>= r 0) (return r)))
+          (let ([r (unsafe
+                     (let ([cs (slice-from-raw-parts (ptr-cast SqlResultCell (slice-as-ptr merged)) m)])
+                       (cte-project-pure-slice! rec cs m empty-r1 en1 pars npar pctx depth preds np out)))])
+            (when (>= r 0) (return r))))))
+  (mvcc_cte_project_cb env (unsafe (ptr-cast u8 (ref-as-ptr rec))) proj-p row merged m checks out))
+
+(define-fn (cte-bridge-run! [env : (Ptr u8)] [outer : (Ptr u8)]
+                            [udfs : (Ref (SqlFunctions NativeDefinition))]
+                            [s : (Mut SqlSelect)] [is-stmt : bool]
+                            [scope-p : (Ptr u8)] [lazy-p : (Ptr u8)] [lazy-len : u64] [budget : i64]
+                            [row-sz : u64] [val-sz : u64]
+                            [out-cols : (Mut SqlResultColumns)]
+                            [out-rows : (Mut SqlResultRows)]
+                            [out-inc : (Mut bool)]) -> i32
+  (let* ([emp-u8 (vec-new #:types (u8))]
+         [has-lazy (and (not (unsafe (ptr-null? lazy-p))) (> lazy-len 0))]
+         [lazy-cs (if has-lazy
+                      (let-view ([(ls ln) (raw-or-empty-slice #:types (u8) lazy-p lazy-len emp-u8)])
+                        (cstring-copy ls ln))
+                      (cstring-null))])
+    (handle
+      (if is-stmt
+          (sql-cte-exec-stmt! udfs s row-sz val-sz out-cols out-rows)
+          (sql-cte-build-scope! udfs (unsafe (ptr-to-int scope-p)) s has-lazy lazy-cs
+                                budget row-sz val-sz out-inc))
+      [(CteSetError code msg n) (mvcc_cte_cb_set_error env code (ddl-slice-ptr msg n) n)]
+      [(CteCheckInterrupt) (mvcc_cte_cb_check_interrupt env)]
+      [(CteSetAllowHoist allow) (mvcc_cte_cb_set_allow_hoist env allow)]
+      [(CteSetEarlyStop val) (mvcc_cte_cb_set_early_stop env val)]
+      [(CteEvalLimitOffset q want-off olim ooff)
+       (mut-set! olim -1)
+       (mut-set! ooff 0)
+       (let ([def-e (bridge-dummy-expr)]
+             [nil-e (unsafe (null-ptr (OptionalBox SqlExpr)))])
+         (with-view ([lb q -> limit-expr] [ob q -> offset-expr])
+           (let-view ([(ls ln) (optional-box-view lb)]
+                      [(os on2) (optional-box-view ob)])
+             (let ([lp (if (> ln 0) (unsafe (slice-as-ptr ls)) (unsafe (null-ptr SqlExpr)))]
+                   [op (if (> on2 0) (unsafe (slice-as-ptr os)) (unsafe (null-ptr SqlExpr)))])
+               (let-view ([le (raw-or-default-ref #:types (SqlExpr) lp def-e)]
+                          [oe (raw-or-default-ref #:types (SqlExpr) op def-e)])
+                 (handle
+                   (sql-sel-eval-limit-offset! #t (> ln 0) le want-off (> on2 0) oe olim ooff)
+                   [(SelEvalExpr c hc chr hr rw rn rid rhr sid pc hpc pchr hpr prw prn prid prhr psid am ar hw wr e raw ov)
+                    (bridge-sel-eval-expr! env outer nil-e nil-e c hc chr hr rw rn rid rhr sid pc hpc pchr hpr prw prn prid prhr psid am ar hw wr e raw ov)]))))))]
+      [(CteExecCore c hord ord on lim off ocols orows ola)
+       (let ([ord-p (if (and hord (> on 0)) (unsafe (slice-as-ptr ord)) (unsafe (null-ptr SqlTerm)))]
+             [ord-n (if hord (trunc i32 on) 0)]
+             [lim-p (let-view ([(ls ln) (optional-box-view lim)])
+                      (if (> ln 0) (unsafe (slice-as-ptr ls)) (unsafe (null-ptr SqlExpr))))]
+             [off-p (let-view ([(os on2) (optional-box-view off)])
+                      (if (> on2 0) (unsafe (slice-as-ptr os)) (unsafe (null-ptr SqlExpr))))])
+         (mvcc_cte_cb_exec_core env outer c ord-p ord-n lim-p off-p ocols orows ola))]
+      [(CteSortCompound ord on ocols orows)
+       (let ([nil-e (unsafe (null-ptr (OptionalBox SqlExpr)))])
+         (handle
+           (sql-sel-sort-compound! ord on ocols orows)
+           [(SelAllocScopeId) (mvcc_ex_alloc_scope_id)]
+           [(SelEvalExpr c hc chr hr rw rn rid rhr sid pc hpc pchr hpr prw prn prid prhr psid am ar hw wr e raw ov)
+            (bridge-sel-eval-expr! env outer nil-e nil-e c hc chr hr rw rn rid rhr sid pc hpc pchr hpr prw prn prid prhr psid am ar hw wr e raw ov)]
+           [(SelExprMeta c hc chr pc hpc pchr e oa oc)
+            (bridge-sel-expr-meta! outer c hc chr pc hpc pchr e oa oc)]
+           [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]))]
+      [(CteScopePush defs dn)
+       (let ([p (mvcc_cte_cb_scope_push env
+                  (if (> dn 0) (unsafe (slice-as-ptr defs)) (unsafe (null-ptr SqlCte))) dn)])
+         (unsafe (ptr-to-int p)))]
+      [(CteScopePop tok) (mvcc_cte_cb_scope_pop env (dml-tok-ptr tok))]
+      [(CteScopeBegin tok rec) (mvcc_cte_cb_scope_begin (dml-tok-ptr tok) rec)]
+      [(CteScopeSetView tok cls rws)
+       (with-view ([cv cls -> values] [rv rws -> rows])
+         (let-view ([(cs cn) (boxed-slice-view cv)] [(rs rn) (vec-slice rv)])
+           (mvcc_cte_cb_scope_set_view (dml-tok-ptr tok)
+             (if (> cn 0) (unsafe (slice-as-ptr cs)) (unsafe (null-ptr SqlResultColumn))) cn
+             (if (> rn 0) (unsafe (slice-as-ptr rs)) (unsafe (null-ptr SqlResultRow))) rn)))]
+      [(CteScopeClearView tok) (mvcc_cte_cb_scope_clear_view (dml-tok-ptr tok))]
+      [(CteScopePublish tok cls rws) (mvcc_cte_cb_scope_publish (dml-tok-ptr tok) cls rws)]
+      [(CtePrepareDirect tok rec optok ohc ocne)
+       (var [pp : (Ptr u8) (unsafe (null-ptr u8))])
+       (let ([ok (mvcc_cte_cb_prepare_direct env outer (dml-tok-ptr tok) rec pp ohc ocne)])
+         (mut-set! optok (unsafe (ptr-to-int pp)))
+         ok)]
+      [(CteRunDirect ptok rec queue fifo seed input)
+       (var [cr-p : (Ptr SqlResultRow) (unsafe (null-ptr SqlResultRow))])
+       (var [cr-n : u64 0])
+       (var [pr-p : (Ptr Val) (unsafe (null-ptr Val))])
+       (var [pr-n : u64 0])
+       (var [proj-p : (Ptr u8) (unsafe (null-ptr u8))])
+       (var [sid : u64 0])
+       (var [ckey : u64 0])
+       (var [preds-p : (Ptr (OptionalBox SqlExpr)) (unsafe (null-ptr (OptionalBox SqlExpr)))])
+       (var [npreds : u64 0])
+       (var [pars-p : (Ptr SqlResultCell) (unsafe (null-ptr SqlResultCell))])
+       (var [npars : u64 0])
+       (var [can-pure : bool #f])
+       (var [depth : i32 0])
+       (var [int-p : (Ptr u8) (unsafe (null-ptr u8))])
+       (var [has-prog : bool #f])
+       (mvcc_cte_cb_direct_info env (dml-tok-ptr ptok) cr-p cr-n pr-p pr-n proj-p
+                                sid ckey preds-p npreds pars-p npars can-pure depth int-p has-prog)
+       (let ([emp-r (vec-new #:types (SqlResultRow))]
+             [emp-v (vec-new #:types (Val))]
+             [emp-e (vec-new #:types ((OptionalBox SqlExpr)))]
+             [emp-c (vec-new #:types (SqlResultCell))]
+             [udf-mask (sql-functions-builtin-mask udfs)])
+         (with-view ([in-v input -> rows])
+           (let-view ([(is in-n) (vec-slice in-v)]
+                      [(crs crn) (raw-or-empty-slice #:types (SqlResultRow) cr-p cr-n emp-r)]
+                      [(preds np) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) preds-p npreds emp-e)]
+                      [(pars npar) (raw-or-empty-slice #:types (SqlResultCell) pars-p npars emp-c)]
+                      [(empty-r1 en1) (vec-slice emp-c)])
+             (if (or (= pr-n 0) (unsafe (ptr-null? pr-p)))
+                 (let-view #:mut ([(prs prn) (vec-mut-slice emp-v)])
+                   (handle
+                     (sql-recursion-project! queue seed is in-n crs crn prs prn
+                                             fifo 1073741824 borrow-result-cell
+                       (lambda ([row : (Ref SqlResultRow)] [merged : (Ref (Slice Val m))] [m : u64]
+                                [checks : u64] [out : (Mut SqlResultRow)])
+                         (cte-project-fast! env rec proj-p row merged m checks out
+                                            can-pure sid ckey udf-mask depth int-p has-prog
+                                            preds np pars npar empty-r1 en1)))
+                     [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]))
+                 (unsafe
+                   (let ([pn pr-n])
+                     (let ([prs (slice-from-raw-parts pr-p pn)])
+                       (handle
+                         (sql-recursion-project! queue seed is in-n crs crn prs pn
+                                                 fifo 1073741824 borrow-result-cell
+                           (lambda ([row : (Ref SqlResultRow)] [merged : (Ref (Slice Val m))] [m : u64]
+                                    [checks : u64] [out : (Mut SqlResultRow)])
+                             (cte-project-fast! env rec proj-p row merged m checks out
+                                                can-pure sid ckey udf-mask depth int-p has-prog
+                                                preds np pars npar empty-r1 en1)))
+                         [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]))))))))]
+      [(CteDropDirect ptok) (mvcc_cte_cb_drop_direct (dml-tok-ptr ptok))]
+      [(CteEnqueueScope cls queue rws terms tn scols wn seed)
+       (with-view ([cv cls -> values])
+         (let-view ([(cs cn) (boxed-slice-view cv)])
+           (mvcc_cte_cb_enqueue env outer
+             (if (> cn 0) (unsafe (slice-as-ptr cs)) (unsafe (null-ptr SqlResultColumn))) cn
+             queue rws
+             (if (> tn 0) (unsafe (slice-as-ptr terms)) (unsafe (null-ptr SqlTerm))) tn
+             (if (> wn 0) (unsafe (slice-as-ptr scols)) (unsafe (null-ptr SqlResultColumn))) wn seed)))]
+      [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)])))
+
+(export-c (mvcc_cte_exec_stmt [env : (Ptr u8)] [outer : (Ptr u8)]
+                              [udfs : (Ref (SqlFunctions NativeDefinition))]
+                              [s : (Mut SqlSelect)]
+                              [row_sz : u64] [val_sz : u64]
+                              [out_cols : (Mut SqlResultColumns)]
+                              [out_rows : (Mut SqlResultRows)]) -> i32
+  (var [dummy-inc : bool #f])
+  (cte-bridge-run! env outer udfs s #t (unsafe (null-ptr u8)) (unsafe (null-ptr u8)) 0 -1
+                   row_sz val_sz out_cols out_rows dummy-inc))
+
+(export-c (mvcc_cte_apply_limit [env : (Ptr u8)] [outer : (Ptr u8)]
+                                [s : (Ref SqlSelect)]
+                                [out_rows : (Mut SqlResultRows)]) -> i32
+  (var [lim : i64 -1])
+  (var [off : i64 0])
+  (let ([def-e (bridge-dummy-expr)]
+        [nil-e (unsafe (null-ptr (OptionalBox SqlExpr)))])
+    (let ([erc
+           (with-view ([lb s -> limit-expr] [ob s -> offset-expr])
+             (let-view ([(ls ln) (optional-box-view lb)]
+                        [(os on2) (optional-box-view ob)])
+               (let ([lp (if (> ln 0) (unsafe (slice-as-ptr ls)) (unsafe (null-ptr SqlExpr)))]
+                     [op (if (> on2 0) (unsafe (slice-as-ptr os)) (unsafe (null-ptr SqlExpr)))])
+                 (let-view ([le (raw-or-default-ref #:types (SqlExpr) lp def-e)]
+                            [oe (raw-or-default-ref #:types (SqlExpr) op def-e)])
+                   (handle
+                     (sql-sel-eval-limit-offset! #t (> ln 0) le (> on2 0) (> on2 0) oe lim off)
+                     [(SelEvalExpr c hc chr hr rw rn rid rhr sid pc hpc pchr hpr prw prn prid prhr psid am ar hw wr e raw ov)
+                      (bridge-sel-eval-expr! env outer nil-e nil-e c hc chr hr rw rn rid rhr sid pc hpc pchr hpr prw prn prid prhr psid am ar hw wr e raw ov)])))))])
+      (when (!= erc 0) (return erc))
+      (when (< off 0) (set! off 0))
+      (let* ([nrows (with-view ([rs out_rows -> rows]) (vec-len rs))]
+             [uoff (zext u64 off)]
+             [start (if (> uoff nrows) nrows uoff)]
+             [avail (- nrows start)]
+             [keep (if (>= lim 0) (min avail (zext u64 lim)) avail)])
+        (ignore (sql-results-limit! out_rows start keep)))
+      0)))
+
+(export-c (mvcc_cte_env_build [env : (Ptr u8)] [outer : (Ptr u8)]
+                              [udfs : (Ref (SqlFunctions NativeDefinition))]
+                              [s : (Mut SqlSelect)] [scope_p : (Ptr u8)]
+                              [lazy_p : (Ptr u8)] [lazy_len : u64] [budget : i64]
+                              [row_sz : u64] [val_sz : u64]
+                              [out_inc : (Mut bool)]) -> i32
+  (var [dc : SqlResultColumns (SqlResultColumns (vec-into-boxed-slice (vec-new #:types (SqlResultColumn))))])
+  (var [dr : SqlResultRows (SqlResultRows (vec-new #:types (SqlResultRow)))])
+  (cte-bridge-run! env outer udfs s #f scope_p lazy_p lazy_len budget row_sz val_sz dc dr out_inc))
+
+;; ============================================================================
+;; SELECT Core Execution Bridge (`sqlite/sql-select-exec.rkt`)
+;; ============================================================================
+
+(import-c mvcc_sel_cb_set_error ((Ptr u8) i32 (Ptr u8) u64) -> Unit)
+(import-c mvcc_sel_cb_check_interrupt ((Ptr u8)) -> bool)
+(import-c mvcc_sel_cb_get_err ((Ptr u8)) -> i32)
+(import-c mvcc_sel_cb_ctx_slice ((Ptr u8) i32 (Mut (Ptr (OptionalBox SqlExpr))) (Mut u64)) -> i32)
+(import-c mvcc_sel_eval_expr ((Ptr u8) (Ptr u8)
+                              (Ptr (OptionalBox SqlExpr)) i32 (Ptr SqlResultRow)
+                              (Ptr (OptionalBox SqlExpr)) (Ptr SqlResultRow)
+                              bool (Ptr SqlResultColumn) i32 (Ptr SqlResultCell) i64 bool u64
+                              bool (Ptr SqlResultColumn) i32 (Ptr SqlResultCell) i64 bool u64
+                              (Ref SqlExpr) bool (Mut SqlResultCell)) -> i32)
+(import-c mvcc_sel_eval_where ((Ptr u8) (Ptr u8)
+                               (Ptr (OptionalBox SqlExpr)) i32 (Ptr SqlResultRow)
+                               bool (Ptr SqlResultColumn) i32 (Ptr SqlResultCell) i64 bool u64
+                               (Ref SqlExpr)) -> i32)
+(import-c mvcc_sel_expr_meta ((Ptr u8)
+                              bool (Ptr SqlResultColumn) i32 bool
+                              bool (Ptr SqlResultColumn) i32 bool
+                              (Ref SqlExpr) (Mut u8) (Mut u8)) -> Unit)
+(import-c mvcc_sel_udf_call ((Ptr u8) (Ref NativeTarget) (Mut (SqlUserState NativeAux))
+                             (Ptr SqlResultCell) i32 bool (Mut SqlResultCell)) -> Unit)
+(import-c mvcc_sel_cb_seq_take_right ((Ptr u8) u64 (Mut SqlResultColumns) (Mut SqlResultRows)) -> Unit)
+(import-c mvcc_sel_cb_seq_eval_tvf ((Ptr u8) u64 (Ref SqlResultRows) (Ref SqlResultColumns) (Ref SqlFrom) (Mut SqlResultRow)) -> i32)
+(import-c mvcc_sel_cb_seq_bind_equi ((Ptr u8) (Ref SqlResultColumns) (Ref SqlResultColumns) (Ref SqlFrom) (Ptr EquiKeyPlan) (Mut u64)) -> i32)
+(import-c mvcc_sel_cb_dp_prep_step ((Ptr u8) u64 u64 (Ref SqlResultColumns) u64
+                                    (Mut i32) (Mut i32) (Mut u32) (Mut bool) (Mut i32) (Mut f64)
+                                    (Mut SqlJoinSource) (Mut SqlJoinTerms) (Mut u8) (Mut u8) (Mut u8) (Mut bool)
+                                    (Ptr EquiKeyPlan) (Mut SqlResultColumns)) -> i32)
+(import-c mvcc_sel_cb_dp_pk_match_row ((Ptr u8) u64 i64 (Ptr u8) u64 (Ref SqlResultColumns) (Ref SqlResultRows) (Ref SqlResultColumns) (Mut SqlResultRows)) -> i32)
+(import-c mvcc_sel_cb_dp_idx_scan_one ((Ptr u8) u64 (Ref Bytes) (Ref Bytes) (Ref SqlResultColumns) (Ref SqlResultRows) (Ref SqlResultColumns) (Mut SqlResultRows)) -> i32)
+(import-c mvcc_sel_cb_dp_stream_hash ((Ptr u8) (Mut SqlHashJoin) (Ref SqlResultColumns) (Ref SqlResultRows) (Ref SqlResultColumns) (Mut SqlResultRows)) -> i32)
+(import-c mvcc_sel_cb_dp_scan_cand ((Ptr u8) i32 (Mut SqlResultColumns) (Mut SqlResultRows)) -> i32)
+(import-c mvcc_sel_cb_dp_end_step ((Ptr u8)) -> Unit)
+(import-c mvcc_sel_cb_bind_post_proj ((Ptr u8) (Ref SqlResultColumns) (Mut SqlResultColumns)
+                                      (Mut (Ptr SqlProjected)) (Mut u64)
+                                      (Mut (Ptr (OptionalBox SqlExpr))) (Mut u64)
+                                      (Mut (Ptr (OptionalBox SqlExpr))) (Mut u64)) -> i32)
+(import-c mvcc_sel_cb_view_has_cycle ((Ptr u8) (Ptr u8) u64) -> bool)
+(import-c mvcc_sel_cb_view_exec_body ((Ptr u8) bool (Mut SqlResultColumns) (Mut SqlResultRows)) -> i32)
+(import-c mvcc_sel_cb_core_fast_path ((Ptr u8) bool (Mut i32)) -> i32)
+(import-c mvcc_sel_cb_core_init_srcs ((Ptr u8) i32) -> Unit)
+(import-c mvcc_sel_cb_core_load_src ((Ptr u8) u64 i32 bool (Mut bool)) -> i32)
+(import-c mvcc_sel_cb_core_empty_schema ((Ptr u8) (Mut SqlResultColumns)) -> Unit)
+(import-c mvcc_sel_cb_core_dp_setup ((Ptr u8) (Mut SqlResultColumns) (Mut SqlResultRows)
+                                     (Mut SqlResultColumns) (Mut SqlResultRows) (Mut i32) (Mut u64)) -> i32)
+(import-c mvcc_sel_cb_core_dp_finish ((Ptr u8) i32 (Mut u64)) -> Unit)
+(import-c mvcc_sel_cb_core_seq_setup ((Ptr u8) (Mut SqlResultColumns) (Mut SqlResultRows)
+                                      (Mut bool) (Mut u64)) -> i32)
+(import-c mvcc_sel_cb_core_seq_finish ((Ptr u8)) -> Unit)
+(import-c mvcc_sel_cb_core_push_where ((Ptr u8)) -> u64)
+(import-c mvcc_sel_cb_core_cleanup ((Ptr u8) i32 i32) -> Unit)
+
+(define-fn (bridge-dummy-expr) -> SqlExpr
+  (SqlExpr
+    (vec-into-boxed-slice (vec-new #:types ((OptionalBox SqlExpr))))
+    (vec-into-boxed-slice (vec-new #:types ((OptionalBox SqlExpr))))
+    (vec-into-boxed-slice (vec-new #:types ((OptionalBox SqlExpr))))
+    0 #f (sql-null-cell) 0 (cstring-null) (cstring-null) 0 #f #f #f 0 0
+    (box-empty #:types (SqlExpr)) (box-empty #:types (SqlExpr)) (box-empty #:types (SqlExpr))
+    (box-empty #:types (SqlSelect)) (box-empty #:types (SqlWindow))
+    (cstring-null) (ExprFacts 0 #f #f #f 0 0 0) 0 0 0 0 0 0 0 0 (sql-null-cell)))
+
+(define-fn (bridge-sel-eval-expr! [env : (Ptr u8)] [outer : (Ptr u8)]
+                                  [agg-nodes : (Ptr (OptionalBox SqlExpr))]
+                                  [win-nodes : (Ptr (OptionalBox SqlExpr))]
+                                  [cols : (Ref SqlResultColumns)] [has-cols : bool] [col-hr : bool]
+                                  [has-row : bool] [row : (Ref (Slice SqlResultCell nr))] [nr : u64]
+                                  [rid : i64] [rhr : bool] [sid : u64]
+                                  [pcols : (Ref SqlResultColumns)] [has-pcols : bool] [pcol-hr : bool]
+                                  [has-prow : bool] [prow : (Ref (Slice SqlResultCell pnr))] [pnr : u64]
+                                  [prid : i64] [prhr : bool] [psid : u64]
+                                  [agg-mode : i32] [agg-row : (Ref SqlResultRow)]
+                                  [has-win : bool] [win-row : (Ref SqlResultRow)]
+                                  [e : (Ref SqlExpr)] [raw : bool] [out : (Mut SqlResultCell)]) -> i32
+  (with-view ([cv cols -> values] [pv pcols -> values])
+    (let-view ([(cs cn) (boxed-slice-view cv)] [(ps pn) (boxed-slice-view pv)])
+      (mvcc_sel_eval_expr env outer
+        agg-nodes agg-mode (if (= agg-mode 2) (unsafe (ref-as-ptr agg-row)) (unsafe (null-ptr SqlResultRow)))
+        (if has-win win-nodes (unsafe (null-ptr (OptionalBox SqlExpr))))
+        (if has-win (unsafe (ref-as-ptr win-row)) (unsafe (null-ptr SqlResultRow)))
+        has-cols
+        (if (and has-cols (> cn 0)) (unsafe (slice-as-ptr cs)) (unsafe (null-ptr SqlResultColumn)))
+        (if has-cols (trunc i32 cn) 0)
+        (if (and has-row (> nr 0)) (unsafe (slice-as-ptr row)) (unsafe (null-ptr SqlResultCell)))
+        rid (if has-row rhr col-hr) sid
+        has-pcols
+        (if (and has-pcols (> pn 0)) (unsafe (slice-as-ptr ps)) (unsafe (null-ptr SqlResultColumn)))
+        (if has-pcols (trunc i32 pn) 0)
+        (if (and has-prow (> pnr 0)) (unsafe (slice-as-ptr prow)) (unsafe (null-ptr SqlResultCell)))
+        prid (if has-prow prhr pcol-hr) psid
+        e raw out))))
+
+(define-fn (bridge-sel-eval-where! [env : (Ptr u8)] [outer : (Ptr u8)]
+                                   [agg-nodes : (Ptr (OptionalBox SqlExpr))]
+                                   [cols : (Ref SqlResultColumns)] [has-cols : bool] [col-hr : bool]
+                                   [has-row : bool] [row : (Ref (Slice SqlResultCell nr))] [nr : u64]
+                                   [rid : i64] [rhr : bool] [sid : u64]
+                                   [agg-mode : i32] [agg-row : (Ref SqlResultRow)]
+                                   [e : (Ref SqlExpr)]) -> i32
+  (with-view ([cv cols -> values])
+    (let-view ([(cs cn) (boxed-slice-view cv)])
+      (mvcc_sel_eval_where env outer
+        agg-nodes agg-mode (if (= agg-mode 2) (unsafe (ref-as-ptr agg-row)) (unsafe (null-ptr SqlResultRow)))
+        has-cols
+        (if (and has-cols (> cn 0)) (unsafe (slice-as-ptr cs)) (unsafe (null-ptr SqlResultColumn)))
+        (if has-cols (trunc i32 cn) 0)
+        (if (and has-row (> nr 0)) (unsafe (slice-as-ptr row)) (unsafe (null-ptr SqlResultCell)))
+        rid (if has-row rhr col-hr) sid e))))
+
+(define-fn (bridge-sel-expr-meta! [outer : (Ptr u8)]
+                                  [cols : (Ref SqlResultColumns)] [has-cols : bool] [col-hr : bool]
+                                  [pcols : (Ref SqlResultColumns)] [has-pcols : bool] [pcol-hr : bool]
+                                  [e : (Ref SqlExpr)] [out-aff : (Mut u8)] [out-coll : (Mut u8)]) -> Unit
+  (with-view ([cv cols -> values] [pv pcols -> values])
+    (let-view ([(cs cn) (boxed-slice-view cv)] [(ps pn) (boxed-slice-view pv)])
+      (mvcc_sel_expr_meta outer
+        has-cols
+        (if (and has-cols (> cn 0)) (unsafe (slice-as-ptr cs)) (unsafe (null-ptr SqlResultColumn)))
+        (if has-cols (trunc i32 cn) 0) col-hr
+        has-pcols
+        (if (and has-pcols (> pn 0)) (unsafe (slice-as-ptr ps)) (unsafe (null-ptr SqlResultColumn)))
+        (if has-pcols (trunc i32 pn) 0) pcol-hr
+        e out-aff out-coll))))
+
+(define-fn (bridge-sel-bound-leaf! [env : (Ptr u8)] [outer : (Ptr u8)]
+                                   [cols : (Ref SqlResultColumns)] [has-cols : bool] [col-hr : bool]
+                                   [row : (Ref (Slice SqlResultCell nr))] [nr : u64]
+                                   [rid : i64] [rhr : bool] [sid : u64]
+                                   [e : (Ref SqlExpr)] [out : (Mut SqlResultCell)]) -> bool
+  (with-view ([cv cols -> values])
+    (let-view ([(cs cn) (boxed-slice-view cv)])
+      (mvcc_xs_bound_leaf env outer
+        (if (and has-cols (> cn 0)) (unsafe (ptr-cast u8 (slice-as-ptr cs))) (unsafe (null-ptr u8)))
+        0 (if has-cols (trunc i32 cn) 0)
+        e rid (or rhr col-hr)
+        (if (> nr 0) (unsafe (slice-as-ptr row)) (unsafe (null-ptr SqlResultCell)))
+        sid out))))
+
+(export-c (mvcc_sel_exec_view [env : (Ptr u8)] [ctx : (Ptr u8)] [vm : (Ref SqlDefinition)]
+                              [has_alias : bool] [alias_p : (Ptr u8)] [alias_n : u64]
+                              [limit_zero : bool] [view_depth : i32]
+                              [out_cols : (Mut SqlResultColumns)]
+                              [out_rows : (Mut SqlResultRows)]) -> i32
+  (let ([emp (vec-new #:types (u8))])
+    (let-view ([(as an) (raw-or-empty-slice #:types (u8) alias_p alias_n emp)])
+      (handle
+        (sql-sel-exec-view! vm has_alias as an limit_zero view_depth out_cols out_rows)
+        [(SelSetError code msg n) (mvcc_sel_cb_set_error env code (ddl-slice-ptr msg n) n)]
+        [(SelViewHasCycle vn vlen) (mvcc_sel_cb_view_has_cycle ctx (ddl-slice-ptr vn vlen) vlen)]
+        [(SelViewExecBody lz oc orw) (mvcc_sel_cb_view_exec_body ctx lz oc orw)]))))
+
+(define-fn (bridge-expr-ptr-has-subq? [p : (Ptr SqlExpr)]) -> bool
+  (if (unsafe (ptr-null? p))
+      #f
+      (unsafe
+        (let ([s (slice-from-raw-parts p 1)])
+          (let-view ([e (slice-at s 0)])
+            (field (field e facts) subquery))))))
+
+(define-fn (bridge-sel-eval-expr-fast! [env : (Ptr u8)] [outer : (Ptr u8)]
+                                       [benv : (Ref SqlBindEnv)] [outer-has-aw : bool] [eval-depth : i32]
+                                       [agg-nodes : (Ptr (OptionalBox SqlExpr))]
+                                       [win-nodes : (Ptr (OptionalBox SqlExpr))]
+                                       [cols : (Ref SqlResultColumns)] [has-cols : bool] [col-hr : bool]
+                                       [has-row : bool] [row : (Ref (Slice SqlResultCell nr))] [nr : u64]
+                                       [rid : i64] [rhr : bool] [sid : u64]
+                                       [pcols : (Ref SqlResultColumns)] [has-pcols : bool] [pcol-hr : bool]
+                                       [has-prow : bool] [prow : (Ref (Slice SqlResultCell pnr))] [pnr : u64]
+                                       [prid : i64] [prhr : bool] [psid : u64]
+                                       [agg-mode : i32] [agg-row : (Ref SqlResultRow)]
+                                       [has-win : bool] [win-row : (Ref SqlResultRow)]
+                                       [e : (Ref SqlExpr)] [raw : bool] [out : (Mut SqlResultCell)]) -> i32
+  (when (and (= agg-mode 0) (not has-win) (not outer-has-aw)
+             has-cols has-row (!= sid 0) (not has-pcols) (unsafe (ptr-null? outer)))
+    (let ([ckey (with-view ([cv cols -> values])
+                  (let-view ([(cs cn) (boxed-slice-view cv)])
+                    (if (> cn 0) (unsafe (ptr-to-int (slice-as-ptr cs))) 0)))])
+      ;; Fast depth-0 bound column/literal shortcut (hot in GROUP BY / aggregate projection).
+      (let ([k (field e kind)])
+        (when (and (= k EXPR_COL)
+                   (= (field e bind-scope-id) sid)
+                   (= (field e bind-cols-key) ckey)
+                   (= (field e bind-depth) 0))
+          (let ([cidx (sext i32 (field e bind-col-idx))])
+            (if (>= cidx 0)
+                (when (< (zext u64 cidx) nr)
+                  (let-view ([cv (slice-at row (zext u64 cidx))])
+                    (let ([t (field cv tag)])
+                      (if (or (= t 1) (= t 2) (= t 5))
+                          (mut-set! out (SqlResultCell t #f (field cv subtype) #f (field cv num)
+                                                       (vec-into-boxed-slice (vec-new #:types (u8)))))
+                          (mut-set! out (sql-cell-clone cv)))))
+                  (return 0))
+                (begin
+                  (mut-set! out (if rhr
+                                    (SqlResultCell 1 #f 0 #f (ValNum #:i rid)
+                                                   (vec-into-boxed-slice (vec-new #:types (u8))))
+                                    (sql-null-cell)))
+                  (return 0)))))
+        (when (= k EXPR_LIT)
+          (with-view ([lit e -> lit])
+            (let ([t (field lit tag)])
+              (if (or (= t 1) (= t 2) (= t 5))
+                  (mut-set! out (SqlResultCell t #f (field lit subtype) #f (field lit num)
+                                               (vec-into-boxed-slice (vec-new #:types (u8)))))
+                  (mut-set! out (sql-cell-clone lit)))))
+          (return 0)))
+      (let ([emp-p (vec-new #:types (SqlResultCell))]
+            [udf-mask (bridge-benv-udf-mask benv)])
+        (let-view ([(pars m-par) (raw-or-empty-slice #:types (SqlResultCell) (field benv params) (field benv nparams) emp-p)]
+                   [(empty-r1 empty-n1) (vec-slice emp-p)])
+          (let ([pctx (SqlEvalCtx sid ckey rid 0 100000000 udf-mask rhr #f #f #f #t)])
+            (when (sql-eval-pure-expr! e row nr empty-r1 empty-n1 pars m-par pctx eval-depth out)
+              (return 0)))))))
+  (bridge-sel-eval-expr! env outer agg-nodes win-nodes
+    cols has-cols col-hr has-row row nr rid rhr sid
+    pcols has-pcols pcol-hr has-prow prow pnr prid prhr psid
+    agg-mode agg-row has-win win-row e raw out))
+
+(define-fn (bridge-sel-eval-where-fast! [env : (Ptr u8)] [outer : (Ptr u8)]
+                                        [benv : (Ref SqlBindEnv)] [outer-has-aw : bool] [eval-depth : i32]
+                                        [agg-nodes : (Ptr (OptionalBox SqlExpr))]
+                                        [cols : (Ref SqlResultColumns)] [has-cols : bool] [col-hr : bool]
+                                        [has-row : bool] [row : (Ref (Slice SqlResultCell nr))] [nr : u64]
+                                        [rid : i64] [rhr : bool] [sid : u64]
+                                        [agg-mode : i32] [agg-row : (Ref SqlResultRow)]
+                                        [e : (Ref SqlExpr)]) -> i32
+  (when (and (= agg-mode 0) (not outer-has-aw)
+             has-cols has-row (!= sid 0) (unsafe (ptr-null? outer)))
+    (let ([ckey (with-view ([cv cols -> values])
+                  (let-view ([(cs cn) (boxed-slice-view cv)])
+                    (if (> cn 0) (unsafe (ptr-to-int (slice-as-ptr cs))) 0)))]
+          [emp-p (vec-new #:types (SqlResultCell))]
+          [udf-mask (bridge-benv-udf-mask benv)])
+      (let-view ([(pars m-par) (raw-or-empty-slice #:types (SqlResultCell) (field benv params) (field benv nparams) emp-p)]
+                 [(empty-r1 empty-n1) (vec-slice emp-p)])
+        (let ([pctx (SqlEvalCtx sid ckey rid 0 100000000 udf-mask rhr #f #f #f #t)])
+          (let ([pr (sql-eval-pure-where! e row nr empty-r1 empty-n1 pars m-par pctx eval-depth)])
+            (when (>= pr 0) (return pr)))))))
+  (bridge-sel-eval-where! env outer agg-nodes
+    cols has-cols col-hr has-row row nr rid rhr sid agg-mode agg-row e))
+
+(export-c (mvcc_sel_exec_core [env : (Ptr u8)] [outer : (Ptr u8)] [ctx : (Ptr u8)]
+                              [benv : (Ref SqlBindEnv)] [eval_depth : i32]
+                              [eng_p : (Ptr DbEngine)] [tx_p : (Ptr TxState)]
+                              [udfs_p : (Ptr (SqlFunctions NativeDefinition))]
+                              [colls_p : (Ptr SqlCollations)]
+                              [outer_has_aw : bool]
+                              [c : (Ref SqlCore)]
+                              [order_p : (Ptr SqlTerm)] [on : u64]
+                              [lim_p : (Ptr SqlExpr)] [off_p : (Ptr SqlExpr)]
+                              [has_out_lim_app : bool]
+                              [early_stop_limit : i32]
+                              [has_attached_env : bool]
+                              [jcols : (Mut SqlResultColumns)]
+                              [jrows : (Mut SqlResultRows)]
+                              [out_j_borrowed : (Mut bool)]
+                              [ocols : (Mut SqlResultColumns)]
+                              [orows : (Mut SqlResultRows)]
+                              [out_lim_app : (Mut bool)]) -> i32
+  (let ([emp-t (vec-new #:types (SqlTerm))]
+        [emp-e (vec-new #:types ((OptionalBox SqlExpr)))]
+        [emp-pr (vec-new #:types (SqlProjected))]
+        [def-e (bridge-dummy-expr)]
+        [def-c (sql-collations)]
+        [nil-e (unsafe (null-ptr (OptionalBox SqlExpr)))]
+        [has-lim (not (unsafe (ptr-null? lim_p)))]
+        [has-off (not (unsafe (ptr-null? off_p)))]
+        [lim-sq (bridge-expr-ptr-has-subq? lim_p)]
+        [off-sq (bridge-expr-ptr-has-subq? off_p)])
+    (let-view ([(obs obn) (raw-or-empty-slice #:types (SqlTerm) order_p on emp-t)]
+               [lim-e (raw-or-default-ref #:types (SqlExpr) lim_p def-e)]
+               [off-e (raw-or-default-ref #:types (SqlExpr) off_p def-e)]
+               [colls (raw-or-default-ref #:types (SqlCollations) colls_p def-c)])
+      (unsafe
+        (let ([us-r (slice-from-raw-parts udfs_p 1)])
+          (let-view ([udfs-r (slice-at us-r 0)])
+            (handle
+              (sql-sel-exec-core! udfs-r c obs obn has-lim lim-e lim-sq has-off off-e off-sq
+                                  early_stop_limit has_attached_env
+                                  jcols jrows out_j_borrowed ocols orows out_lim_app)
+              [(SelSetError code msg n) (mvcc_sel_cb_set_error env code (ddl-slice-ptr msg n) n)]
+              [(SelCheckInterrupt) (mvcc_sel_cb_check_interrupt env)]
+              [(SelAllocScopeId) (mvcc_ex_alloc_scope_id)]
+              [(SelEvalExpr c2 hc chr hr rw rn rid rhr sid pc hpc pchr hpr prw prn prid prhr psid am ar hw wr e raw ov)
+               (bridge-sel-eval-expr-fast! env outer benv outer_has_aw eval_depth nil-e nil-e c2 hc chr hr rw rn rid rhr sid pc hpc pchr hpr prw prn prid prhr psid am ar hw wr e raw ov)]
+              [(SelEvalWhere c2 hc chr hr rw rn rid rhr sid am ar e)
+               (bridge-sel-eval-where-fast! env outer benv outer_has_aw eval_depth nil-e c2 hc chr hr rw rn rid rhr sid am ar e)]
+              [(SelExprMeta c2 hc chr pc hpc pchr e oa oc2)
+               (bridge-sel-expr-meta! outer c2 hc chr pc hpc pchr e oa oc2)]
+              [(SelSeqTakeRight i ocols2 orows2) (mvcc_sel_cb_seq_take_right ctx i ocols2 orows2)]
+              [(SelSeqEvalTvf lr jr jc fi elems) (mvcc_sel_cb_seq_eval_tvf ctx lr jr jc fi elems)]
+              [(SelSeqEvalResOn lr rr jsid jr rr2 fc)
+               (var [ep : (Ptr (OptionalBox SqlExpr)) (null-ptr (OptionalBox SqlExpr))])
+               (var [en : u64 0])
+               (ignore (mvcc_sel_cb_ctx_slice ctx 2 ep en))
+               (let-view ([(es el) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) ep en emp-e)])
+                 (handle
+                   (sql-sel-eval-pair-where-list! jr lr rr2 rr fc jsid es el)
+                   [(SelEvalWhere c2 hc chr hr rw rn rid rhr sid am ar e)
+                    (bridge-sel-eval-where-fast! env outer benv outer_has_aw eval_depth nil-e c2 hc chr hr rw rn rid rhr sid am ar e)]))]
+              [(SelSeqBindEquiOn jc rc fi plans nres)
+               (mvcc_sel_cb_seq_bind_equi ctx jc rc fi (slice-as-ptr plans) nres)]
+              [(SelSeqEvalHashKeys side bld r sid cols rows ht)
+               (var [ep : (Ptr (OptionalBox SqlExpr)) (null-ptr (OptionalBox SqlExpr))])
+               (var [en : u64 0])
+               (ignore (mvcc_sel_cb_ctx_slice ctx (if (or (= side 0) (= side 3)) 1 0) ep en))
+               (let-view ([(es el) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) ep en emp-e)])
+                 (handle
+                   (sql-sel-eval-hash-keys! cols rows r sid es el bld ht)
+                   [(SelEvalExpr c2 hc chr hr rw rn rid rhr sid2 pc hpc pchr hpr prw prn prid prhr psid am ar hw wr e raw ov)
+                    (bridge-sel-eval-expr-fast! env outer benv outer_has_aw eval_depth nil-e nil-e c2 hc chr hr rw rn rid rhr sid2 pc hpc pchr hpr prw prn prid prhr psid am ar hw wr e raw ov)]
+                   [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]))]
+              [(SelDpPrepStep sk jm jc jnr oc ornc otid oib opm ofan osrc otms oal oar oic oid opls oncols)
+               (mvcc_sel_cb_dp_prep_step ctx sk jm jc jnr oc ornc otid oib opm ofan osrc otms
+                                         oal oar oic oid (slice-as-ptr opls) oncols)]
+              [(SelDpEvalDriveKey lr lsid jc jr cell)
+               (var [ep : (Ptr (OptionalBox SqlExpr)) (null-ptr (OptionalBox SqlExpr))])
+               (var [en : u64 0])
+               (let ([dei (mvcc_sel_cb_ctx_slice ctx 0 ep en)])
+                 (if (and (>= dei 0) (< (zext u64 dei) en))
+                     (let-view ([(es el) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) ep en emp-e)])
+                       (let ([du (zext u64 dei)])
+                         (if (< du el)
+                             (let-view ([eb (slice-at es du)])
+                               (let-view ([(exs exn) (optional-box-view eb)])
+                                 (if (> exn 0)
+                                     (let-view ([de (slice-at exs 0)])
+                                       (handle
+                                         (sql-sel-eval-drive-key! jc jr lr lsid de cell)
+                                         [(SelEvalExpr c2 hc chr hr rw rn rid rhr sid2 pc hpc pchr hpr prw prn prid prhr psid am ar hw wr e raw ov)
+                                          (bridge-sel-eval-expr-fast! env outer benv outer_has_aw eval_depth nil-e nil-e c2 hc chr hr rw rn rid rhr sid2 pc hpc pchr hpr prw prn prid prhr psid am ar hw wr e raw ov)]))
+                                     0)))
+                             0)))
+                     0))]
+              [(SelDpGetRow tid pk out)
+               (if (not (ptr-null? tx_p))
+                   (let ([ts (slice-from-raw-parts tx_p 1)])
+                     (let-view #:mut ([tx (slice-at ts 0)])
+                       (bridge-tx-get-bytes tx tid pk out)))
+                   (if (not (ptr-null? eng_p))
+                       (let ([es (slice-from-raw-parts eng_p 1)])
+                         (let-view ([eng (slice-at es 0)])
+                           (bridge-engine-get-bytes eng tid pk out)))
+                       -1))]
+              [(SelDpPkMatchRow lr pk rs rn jc jr nc nr)
+               (mvcc_sel_cb_dp_pk_match_row ctx lr pk (ddl-slice-ptr rs rn) rn jc jr nc nr)]
+              [(SelDpIdxScanOne lr lo hi jc jr nc nr)
+               (mvcc_sel_cb_dp_idx_scan_one ctx lr lo hi jc jr nc nr)]
+              [(SelDpStreamHashScan ht jc jr nc nr)
+               (mvcc_sel_cb_dp_stream_hash ctx ht jc jr nc nr)]
+              [(SelDpScanCand cand ocols2 orows2) (mvcc_sel_cb_dp_scan_cand ctx cand ocols2 orows2)]
+              [(SelDpEvalResPair lr rr jsid jr rrs nc)
+               (var [ep : (Ptr (OptionalBox SqlExpr)) (null-ptr (OptionalBox SqlExpr))])
+               (var [en : u64 0])
+               (ignore (mvcc_sel_cb_ctx_slice ctx 3 ep en))
+               (let-view ([(es el) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) ep en emp-e)])
+                 (handle
+                   (sql-sel-eval-pair-where-list! jr lr rrs rr nc jsid es el)
+                   [(SelEvalWhere c2 hc chr hr rw rn rid rhr sid am ar e)
+                    (bridge-sel-eval-where-fast! env outer benv outer_has_aw eval_depth nil-e c2 hc chr hr rw rn rid rhr sid am ar e)]))]
+              [(SelDpEmptySchema ocols2) (mvcc_sel_cb_core_empty_schema ctx ocols2)]
+              [(SelDpEndStep) (mvcc_sel_cb_dp_end_step ctx)]
+              [(SelEvalRemWhere r sid jc jr)
+               (var [ep : (Ptr (OptionalBox SqlExpr)) (null-ptr (OptionalBox SqlExpr))])
+               (var [en : u64 0])
+               (ignore (mvcc_sel_cb_ctx_slice ctx 4 ep en))
+               (let-view ([(es el) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) ep en emp-e)])
+                 (handle
+                   (sql-sel-eval-where-list! jc jr r sid es el)
+                   [(SelEvalWhere c2 hc chr hr rw rn rid rhr sid2 am ar e)
+                    (bridge-sel-eval-where-fast! env outer benv outer_has_aw eval_depth nil-e c2 hc chr hr rw rn rid rhr sid2 am ar e)]))]
+              [(SelRunPostBound jc jr oc orw ola shr lz rlim)
+               (var [pr-p : (Ptr SqlProjected) (null-ptr SqlProjected)])
+               (var [np : u64 0])
+               (var [ag-p : (Ptr (OptionalBox SqlExpr)) (null-ptr (OptionalBox SqlExpr))])
+               (var [na : u64 0])
+               (var [wn-p : (Ptr (OptionalBox SqlExpr)) (null-ptr (OptionalBox SqlExpr))])
+               (var [nw : u64 0])
+               (let ([brc (mvcc_sel_cb_bind_post_proj ctx jc oc pr-p np ag-p na wn-p nw)])
+                 (if (!= brc 0)
+                     brc
+                     (let-view ([(prs np2) (raw-or-empty-slice #:types (SqlProjected) pr-p np emp-pr)]
+                                [(ags na2) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) ag-p na emp-e)]
+                                [(wns nw2) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) wn-p nw emp-e)])
+                       (let ([us-m (slice-from-raw-parts udfs_p 1)])
+                         (let-view #:mut ([udfs-m (slice-at us-m 0)])
+                           (handle
+                             (sql-sel-exec-post-bound! #:types (NativeAux NativeTarget NativeDefinition)
+                               udfs-m
+                               (lambda ([v : (Ref NativeDefinition)]) (field v target))
+                               (lambda ([f : (Ref NativeTarget)] [st : (Mut (SqlUserState NativeAux))]
+                                        [args : (Ref (Vec SqlResultCell))] [is-final : bool] [out : (Mut SqlResultCell)])
+                                 (let-view ([(as an) (vec-slice args)])
+                                   (mvcc_sel_udf_call env f st
+                                     (if (> an 0) (slice-as-ptr as) (null-ptr SqlResultCell))
+                                     (trunc i32 an) is-final out)))
+                               colls c obs obn has-lim lim-e has-off off-e
+                               lz rlim has_out_lim_app early_stop_limit shr outer_has_aw
+                               prs np2 ags na2 wns nw2 jc jr oc orw ola)
+                             [(SelSetError code msg n) (mvcc_sel_cb_set_error env code (ddl-slice-ptr msg n) n)]
+                             [(SelCheckInterrupt) (mvcc_sel_cb_check_interrupt env)]
+                             [(SelAllocScopeId) (mvcc_ex_alloc_scope_id)]
+                             [(SelGetErr) (mvcc_sel_cb_get_err env)]
+                             [(SelEvalExpr c2 hc chr hr rw rn rid rhr sid2 pc hpc pchr hpr prw prn prid prhr psid am ar hw wr e raw ov)
+                              (bridge-sel-eval-expr-fast! env outer benv outer_has_aw eval_depth ag-p wn-p c2 hc chr hr rw rn rid rhr sid2 pc hpc pchr hpr prw prn prid prhr psid am ar hw wr e raw ov)]
+                             [(SelEvalWhere c2 hc chr hr rw rn rid rhr sid2 am ar e)
+                              (bridge-sel-eval-where-fast! env outer benv outer_has_aw eval_depth ag-p c2 hc chr hr rw rn rid rhr sid2 am ar e)]
+                             [(SelBoundLeaf c2 hc chr rw rn rid rhr sid2 e ov)
+                              (bridge-sel-bound-leaf! env outer c2 hc chr rw rn rid rhr sid2 e ov)]
+                             [(SelExprMeta c2 hc chr pc hpc pchr e oa oc2)
+                              (bridge-sel-expr-meta! outer c2 hc chr pc hpc pchr e oa oc2)]
+                             [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]))))))]
+              [(SelCoreFastPath am oe) (mvcc_sel_cb_core_fast_path ctx am oe)]
+              [(SelCoreInitSrcs nf) (mvcc_sel_cb_core_init_srcs ctx nf)]
+              [(SelCoreLoadSrc i sk lz osh) (mvcc_sel_cb_core_load_src ctx i sk lz osh)]
+              [(SelCoreEmptySchema jc) (mvcc_sel_cb_core_empty_schema ctx jc)]
+              [(SelCoreDpSetup jc jr oc orw ofi orl) (mvcc_sel_cb_core_dp_setup ctx jc jr oc orw ofi orl)]
+              [(SelCoreDpFinish drc orl) (mvcc_sel_cb_core_dp_finish ctx drc orl)]
+              [(SelCoreSeqSetup jc jr ob orl) (mvcc_sel_cb_core_seq_setup ctx jc jr ob orl)]
+              [(SelCoreSeqFinish) (mvcc_sel_cb_core_seq_finish ctx)]
+              [(SelCorePushWhere) (mvcc_sel_cb_core_push_where ctx)]
+              [(SelCoreCleanup m ns) (mvcc_sel_cb_core_cleanup ctx m ns)]
+              [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)])))))))
+
+;; ============================================================================
+;; Statement, Transaction & Multi-DB Atomic Commit Bridge (`sqlite/sql-stmt-exec.rkt`)
+;; ============================================================================
+
+(import-c mvcc_st_cb_commit_slot ((Ptr u8) u64 (Mut u64) (Mut (Ptr DbEngine)) (Mut (Ptr TxState))
+                                  (Mut bool) (Mut bool) (Mut bool) (Mut u64)) -> bool)
+(import-c mvcc_st_cb_commit_order_less ((Ptr u8) u64 u64) -> bool)
+(import-c mvcc_st_cb_commit_op ((Ptr u8) i32 u64 u64 (Mut u64)) -> i32)
+(import-c mvcc_st_cb_db_err ((Ptr u8) i32 (Ptr u8) u64) -> Unit)
+(import-c mvcc_st_cb_tx_op ((Ptr u8) i32 i32) -> i32)
+(import-c mvcc_st_cb_sp_op ((Ptr u8) i32 i32 bool (Ptr u8) u64) -> i32)
+(import-c mvcc_st_cb_simple ((Ptr u8) i32 i32 (Ptr u8) (Mut bool)) -> i32)
+(import-c mvcc_st_cb_read_op ((Ptr u8) i32 i32 i32 bool bool bool bool u64 u64 u64 (Ptr u8)
+                              (Mut u64) (Mut u64) (Mut u64) (Mut bool) (Mut bool)) -> i32)
+(import-c mvcc_st_cb_dml_op ((Ptr u8) i32 i32 bool (Ptr SqlStmtMarks)
+                             (Mut i32) (Mut i32) (Mut bool) (Mut (Ptr u8)) (Mut u64)) -> i32)
+(import-c mvcc_st_cb_ddl_resolve ((Ptr u8) i32 (Ptr u8) bool bool (Mut bool)) -> i32)
+(import-c mvcc_st_cb_ddl_op ((Ptr u8) i32 u64 (Mut u64) (Mut bool) (Mut bool) (Mut bool) (Mut bool)) -> i32)
+(import-c mvcc_st_cb_est_table_cols ((Ptr u8) (Ptr u8) (Ptr u8) i32) -> i32)
+(import-c mvcc_st_cb_pull_op ((Ptr u8) i32 i32 u64 bool) -> i32)
+
+(define-fn (st-bridge-commit-ddl-cow [ctx : (Ptr u8)] [idx : u64]
+                                     [out-perr : (Mut i32)] [out-enospc : (Mut bool)]) -> i32
+  (var [saddr : u64 0])
+  (var [eng-p : (Ptr DbEngine) (unsafe (null-ptr DbEngine))])
+  (var [tx-p : (Ptr TxState) (unsafe (null-ptr TxState))])
+  (var [hddl : bool #f])
+  (var [icow : bool #f])
+  (var [iobj : bool #f])
+  (var [fms : u64 0])
+  (var [du : u64 0])
+  (unless (mvcc_st_cb_commit_slot ctx idx saddr eng-p tx-p hddl icow iobj fms) (return -1))
+  (var [dirty-before : u64 0])
+  (when iobj (ignore (mvcc_st_cb_commit_op ctx 6 idx 0 dirty-before)))
+  (ignore (mvcc_st_cb_commit_op ctx 1 idx 0 du))
+  (let ([status : i32
+         (if (or (unsafe (ptr-null? eng-p)) (unsafe (ptr-null? tx-p)))
+             -1
+             (unsafe
+               (let ([es (slice-from-raw-parts eng-p 1)]
+                     [ts (slice-from-raw-parts tx-p 1)])
+                 (let-view ([eng (slice-at es 0)]
+                            [tx  (slice-at ts 0)])
+                   (handle
+                     (begin (ignore (db-engine-commit-cow eng tx)) 0)
+                     [(Conflict) 1]
+                     [(DiskIO) -1])))))])
+    (var [perr : i32 0])
+    (var [enospc-u : u64 0])
+    (when (< status 0)
+      (set! perr (mvcc_st_cb_commit_op ctx 2 idx 0 enospc-u)))
+    (ignore (mvcc_st_cb_commit_op ctx 1 idx 0 du))
+    (when iobj
+      (when (and (= status 0) (> dirty-before 0))
+        (ignore (mvcc_st_cb_commit_op ctx 8 idx dirty-before du)))
+      (ignore (mvcc_st_cb_commit_op ctx 7 idx 0 du)))
+    (mut-set! out-perr perr)
+    (mut-set! out-enospc (!= enospc-u 0))
+    status))
+
+(define-fn (st-bridge-batch-begin-apply [ctx : (Ptr u8)] [idx : u64] [has-ddl : bool]
+                                        [batches : (Mut (Vec (OptionalBox CommitBatch)))]
+                                        [out-is-def : (Mut bool)] [out-dirty : (Mut u64)]) -> i32
+  (var [saddr : u64 0])
+  (var [eng-p : (Ptr DbEngine) (unsafe (null-ptr DbEngine))])
+  (var [tx-p : (Ptr TxState) (unsafe (null-ptr TxState))])
+  (var [hddl : bool #f])
+  (var [icow : bool #f])
+  (var [iobj : bool #f])
+  (var [fms : u64 0])
+  (unless (mvcc_st_cb_commit_slot ctx idx saddr eng-p tx-p hddl icow iobj fms) (return 1))
+  (when (or (unsafe (ptr-null? eng-p)) (unsafe (ptr-null? tx-p))) (return 1))
+  (let ([use-def (and iobj (not has-ddl) (> fms 0))])
+    (mut-set! out-is-def use-def)
+    (when (and (not use-def) icow iobj)
+      (ignore (mvcc_st_cb_commit_op ctx 13 idx 0 out-dirty)))
+    (unsafe
+      (let ([es (slice-from-raw-parts eng-p 1)]
+            [ts (slice-from-raw-parts tx-p 1)])
+        (let-view ([eng (slice-at es 0)]
+                   [tx  (slice-at ts 0)])
+          (var [b : CommitBatch
+                (cond [use-def (db-batch-begin-object-deferred eng)]
+                      [icow    (db-batch-begin-cow eng)]
+                      [else    (db-batch-begin-mem eng)])])
+          (let ([arc (db-batch-try-apply-status! eng b tx)])
+            (vec-push! batches (box-present b))
+            arc))))))
+
+(define-fn (st-bridge-batch-publish [ctx : (Ptr u8)] [idx : u64] [is-def : bool]
+                                    [dirty-before : u64]
+                                    [batch : (Mut (OptionalBox CommitBatch))]
+                                    [out-notify : (Mut bool)]) -> i32
+  (var [saddr : u64 0])
+  (var [eng-p : (Ptr DbEngine) (unsafe (null-ptr DbEngine))])
+  (var [tx-p : (Ptr TxState) (unsafe (null-ptr TxState))])
+  (var [hddl : bool #f])
+  (var [icow : bool #f])
+  (var [iobj : bool #f])
+  (var [fms : u64 0])
+  (var [du : u64 0])
+  (unless (mvcc_st_cb_commit_slot ctx idx saddr eng-p tx-p hddl icow iobj fms) (return 778))
+  (when (or (unsafe (ptr-null? eng-p)) (unsafe (ptr-null? tx-p))) (return 778))
+  (ignore (mvcc_st_cb_commit_op ctx 1 idx 0 du))
+  (let-view #:mut ([(bs bn) (optional-box-mut-view batch)])
+    (when (= bn 0) (return 778))
+    (let-view #:mut ([b (slice-at bs 0)])
+      (unsafe
+        (let ([es (slice-from-raw-parts eng-p 1)]
+              [ts (slice-from-raw-parts tx-p 1)])
+          (let-view ([eng (slice-at es 0)]
+                     [tx  (slice-at ts 0)])
+            (cond
+              [is-def
+               (let ([dprc : i64 (handle
+                             (begin (ignore (db-batch-publish-deferred-mut! eng b)) 0)
+                             [(DiskIO) -1])])
+                 (if (< dprc 0)
+                     (begin
+                       (var [en-u : u64 0])
+                       (let ([perr (mvcc_st_cb_commit_op ctx 2 idx 0 en-u)])
+                         (if (= perr 1) 11 (if (!= en-u 0) 13 778))))
+                     (begin
+                       (when (or (> (tx-write-count tx) 0)
+                                 (> (tx-idx-write-count tx) 0)
+                                 (> (tx-trunc-count tx) 0))
+                         (ignore (mvcc_st_cb_commit_op ctx 9 idx 0 du)))
+                       0)))]
+              [icow
+               (let* ([before-ftx (if iobj (db-engine-cow-flushed-txid eng) 0)]
+                      [prc : i64 (handle
+                             (begin (ignore (db-batch-publish-cow-cas-mut! eng b)) 0)
+                             [(CasConflict) -2]
+                             [(DiskIO) -1])])
+                 (if (< prc 0)
+                     (begin
+                       (var [en-u : u64 0])
+                       (let ([perr (mvcc_st_cb_commit_op ctx 2 idx 0 en-u)])
+                         (cond [(= prc -2) 517]
+                               [(= perr 1) 11]
+                               [(!= en-u 0) 13]
+                               [else 778])))
+                     (begin
+                       (when iobj
+                         (when (> dirty-before 0)
+                           (ignore (mvcc_st_cb_commit_op ctx 8 idx dirty-before du)))
+                         (when (> (db-engine-cow-flushed-txid eng) before-ftx)
+                           (mut-set! out-notify #t)))
+                       0)))]
+              [else
+               (ignore (db-batch-publish-mut! eng b))
+               0])))))))
+
+(export-c (mvcc_tx_needs_commit [eng : (Ref DbEngine)] [tx : (Ref TxState)]
+                                [has_tx_cat : bool]) -> bool
+  (sql-tx-needs-commit? eng tx has_tx_cat))
+
+(export-c (mvcc_commit_ddl_locked [ctx : (Ptr u8)]) -> i32
+  (var [du : u64 0])
+  (handle
+    (sql-commit-ddl-locked! 0)
+    [(CommitHasObjMiss) (!= (mvcc_st_cb_commit_op ctx 0 0 0 du) 0)]
+    [(CommitDdlCowOnce idx perr en) (st-bridge-commit-ddl-cow ctx idx perr en)]
+    [(CommitDdlPublish idx) (ignore (mvcc_st_cb_commit_op ctx 11 idx 0 du))]))
+
+(export-c (mvcc_commit_one_tx [ctx : (Ptr u8)] [has_ddl : bool] [is_obj : bool]) -> i32
+  (var [du : u64 0])
+  (handle
+    (sql-commit-one-tx! 0 has_ddl is_obj)
+    [(CommitHasObjMiss) (!= (mvcc_st_cb_commit_op ctx 0 0 0 du) 0)]
+    [(CommitSingleFast idx) (mvcc_st_cb_commit_op ctx 10 idx 0 du)]
+    [(CommitLockSlot idx hd lk) (ignore (mvcc_st_cb_commit_op ctx (if lk (if hd 4 3) 5) idx 0 du))]
+    [(CommitDdlCowOnce idx perr en) (st-bridge-commit-ddl-cow ctx idx perr en)]
+    [(CommitDdlPublish idx) (ignore (mvcc_st_cb_commit_op ctx 11 idx 0 du))]
+    [(CommitNotifyObj idx) (ignore (mvcc_st_cb_commit_op ctx 12 idx 0 du))]))
+
+(export-c (mvcc_commit_multi_atomic [ctx : (Ptr u8)] [n : u64]) -> i32
+  (var [du : u64 0])
+  (handle
+    (sql-commit-multi-atomic! n)
+    [(CommitHasObjMiss) (!= (mvcc_st_cb_commit_op ctx 0 0 0 du) 0)]
+    [(CommitIoTakeErr clr op oe)
+     (if clr
+         (ignore (mvcc_st_cb_commit_op ctx 1 0 0 du))
+         (begin
+           (var [eu : u64 0])
+           (mut-set! op (mvcc_st_cb_commit_op ctx 2 0 0 eu))
+           (mut-set! oe (!= eu 0))))]
+    [(CommitSlotInfo i os oh oo)
+     (var [ep : (Ptr DbEngine) (unsafe (null-ptr DbEngine))])
+     (var [tp : (Ptr TxState) (unsafe (null-ptr TxState))])
+     (var [ic : bool #f])
+     (var [fm : u64 0])
+     (mvcc_st_cb_commit_slot ctx i os ep tp oh ic oo fm)]
+    [(CommitOrderLess i j) (mvcc_st_cb_commit_order_less ctx i j)]
+    [(CommitLockSlot idx hd lk) (ignore (mvcc_st_cb_commit_op ctx (if lk (if hd 4 3) 5) idx 0 du))]
+    [(CommitObjLockSlot idx lk) (ignore (mvcc_st_cb_commit_op ctx (if lk 6 7) idx 0 du))]
+    [(CommitSingleFast idx) (mvcc_st_cb_commit_op ctx 10 idx 0 du)]
+    [(CommitDdlCowOnce idx perr en) (st-bridge-commit-ddl-cow ctx idx perr en)]
+    [(CommitDdlPublish idx) (ignore (mvcc_st_cb_commit_op ctx 11 idx 0 du))]
+    [(CommitBatchBeginApply idx hd bts oid od)
+     (st-bridge-batch-begin-apply ctx idx hd bts oid od)]
+    [(CommitBatchPublish idx id db b on)
+     (st-bridge-batch-publish ctx idx id db b on)]
+    [(CommitNotifyObj idx) (ignore (mvcc_st_cb_commit_op ctx 12 idx 0 du))]))
+
+(export-c (mvcc_tx_exec_stmt [db : (Ptr u8)] [st : (Ref SqlStatement)]
+                             [has_tx : bool] [db_readonly : bool]) -> i32
+  (handle
+    (sql-tx-exec! st has_tx db_readonly)
+    [(StmtSetDbError code msg n) (mvcc_st_cb_db_err db code (ddl-slice-ptr msg n) n)]
+    [(StmtTxBegin ro) (mvcc_st_cb_tx_op db 8 ro)]
+    [(StmtTxOp op) (mvcc_st_cb_tx_op db op 0)]
+    [(StmtTxSpPush s n started) (ignore (mvcc_st_cb_sp_op db 0 0 started (ddl-slice-ptr s n) n))]
+    [(StmtTxSpFind s n) (mvcc_st_cb_sp_op db 1 0 #f (ddl-slice-ptr s n) n)]
+    [(StmtTxSpIsImplicit idx) (!= (mvcc_st_cb_sp_op db 2 idx #f (unsafe (null-ptr u8)) 0) 0)]
+    [(StmtTxSpPopFrom idx) (ignore (mvcc_st_cb_sp_op db 3 idx #f (unsafe (null-ptr u8)) 0))]
+    [(StmtTxSpRollbackAll idx) (ignore (mvcc_st_cb_sp_op db 4 idx #f (unsafe (null-ptr u8)) 0))]))
+
+(export-c (mvcc_stmt_exec_inner [db : (Ptr u8)] [ctx : (Ptr u8)] [st : (Ref SqlStatement)]
+                                [has_sdb : bool] [is_cow : bool] [has_tx : bool]
+                                [db_readonly : bool] [has_multi_db : bool]
+                                [has_cached_pipe : bool] [has_progress : bool]
+                                [has_colls : bool] [has_udfs : bool]
+                                [has_busy_cb : bool]) -> i32
+  (var [du1 : u64 0]) (var [du2 : u64 0]) (var [du3 : u64 0])
+  (var [db1 : bool #f]) (var [db2 : bool #f])
+  (var [di1 : i32 0]) (var [di2 : i32 0])
+  (var [dvp : (Ptr u8) (unsafe (null-ptr u8))]) (var [dvl : u64 0])
+  (handle
+    (sql-stmt-exec! st has_sdb is_cow has_tx db_readonly has_multi_db
+                    has_cached_pipe has_progress has_colls has_udfs has_busy_cb)
+    [(StmtSetDbError code msg n) (mvcc_st_cb_db_err db code (ddl-slice-ptr msg n) n)]
+    [(StmtCheckInterrupt) (!= (mvcc_st_cb_tx_op db 9 0) 0)]
+    [(StmtSyncCow) (mvcc_st_cb_tx_op db 10 0)]
+    [(StmtTxBegin ro) (mvcc_st_cb_tx_op db 8 ro)]
+    [(StmtTxOp op) (mvcc_st_cb_tx_op db op 0)]
+    [(StmtTxSpPush s n started) (ignore (mvcc_st_cb_sp_op db 0 0 started (ddl-slice-ptr s n) n))]
+    [(StmtTxSpFind s n) (mvcc_st_cb_sp_op db 1 0 #f (ddl-slice-ptr s n) n)]
+    [(StmtTxSpIsImplicit idx) (!= (mvcc_st_cb_sp_op db 2 idx #f (unsafe (null-ptr u8)) 0) 0)]
+    [(StmtTxSpPopFrom idx) (ignore (mvcc_st_cb_sp_op db 3 idx #f (unsafe (null-ptr u8)) 0))]
+    [(StmtTxSpRollbackAll idx) (ignore (mvcc_st_cb_sp_op db 4 idx #f (unsafe (null-ptr u8)) 0))]
+    [(StmtExecDelegate k) (mvcc_st_cb_simple ctx 0 k (unsafe (null-ptr u8)) db1)]
+    [(StmtAnalyzeHas what nm) (!= (mvcc_st_cb_simple ctx 1 what (field nm ptr) db1) 0)]
+    [(StmtInvokeBusy att) (!= (mvcc_st_cb_tx_op db 11 att) 0)]
+    [(StmtVacuumOnce oen) (mvcc_st_cb_simple ctx 2 0 (unsafe (null-ptr u8)) oen)]
+    [(StmtReadPipeCheck nf ni op oc og)
+     (!= (mvcc_st_cb_read_op ctx 0 nf ni #f #f #f #f 0 0 0 (unsafe (null-ptr u8)) op oc og db1 db2) 0)]
+    [(StmtReadPipeRun p0 c0 g0 ov)
+     (mvcc_st_cb_read_op ctx 1 0 0 #f #f #f #f p0 c0 g0 (unsafe (null-ptr u8)) du1 du2 du3 ov db2)]
+    [(StmtReadInitState cv vn op oc og oiv odr)
+     (ignore (mvcc_st_cb_read_op ctx 2 0 0 cv #f #f #f 0 0 0 (field vn ptr) op oc og oiv odr))]
+    [(StmtReadBeginPin wa)
+     (mvcc_st_cb_read_op ctx 3 0 0 wa #f #f #f 0 0 0 (unsafe (null-ptr u8)) du1 du2 du3 db1 db2)]
+    [(StmtReadExecRun k up ah as cp ps oil)
+     (mvcc_st_cb_read_op ctx 4 k 0 up ah as cp ps 0 0 (unsafe (null-ptr u8)) du1 du2 du3 oil db2)]
+    [(StmtReadPostSeq fc p0 c0 g0)
+     (!= (mvcc_st_cb_read_op ctx 5 0 0 fc #f #f #f p0 c0 g0 (unsafe (null-ptr u8)) du1 du2 du3 db1 db2) 0)]
+    [(StmtReadRetryPin as)
+     (mvcc_st_cb_read_op ctx 6 0 0 as #f #f #f 0 0 0 (unsafe (null-ptr u8)) du1 du2 du3 db1 db2)]
+    [(StmtReadFinish rc)
+     (ignore (mvcc_st_cb_read_op ctx 7 rc 0 #f #f #f #f 0 0 0 (unsafe (null-ptr u8)) du1 du2 du3 db1 db2))]
+    [(StmtDmlResolveTarget oit ovn)
+     (var [vp : (Ptr u8) (unsafe (null-ptr u8))])
+     (var [vl : u64 0])
+     (let ([tr (mvcc_st_cb_dml_op ctx 0 0 #f (unsafe (null-ptr SqlStmtMarks)) di1 di2 oit vp vl)])
+       (when (and (= tr 2) (not (unsafe (ptr-null? vp))) (> vl 0))
+         (let ([n vl])
+           (unsafe
+             (let ([s (slice-from-raw-parts vp n)])
+               (bytes-append-slice! ovn s n)))))
+       tr)]
+    [(StmtDmlBeginAuto)
+     (mvcc_st_cb_dml_op ctx 1 0 #f (unsafe (null-ptr SqlStmtMarks)) di1 di2 db1 dvp dvl)]
+    [(StmtDmlBeginExplicit m)
+     (mvcc_st_cb_dml_op ctx 2 0 #f (unsafe (mut-as-ptr m)) di1 di2 db1 dvp dvl)]
+    [(StmtDmlRunBody ac och orb ont)
+     (mvcc_st_cb_dml_op ctx 3 0 ac (unsafe (null-ptr SqlStmtMarks)) och ont orb dvp dvl)]
+    [(StmtDmlCheckIoErr rc)
+     (mvcc_st_cb_dml_op ctx 4 rc #f (unsafe (null-ptr SqlStmtMarks)) di1 di2 db1 dvp dvl)]
+    [(StmtDmlCommitAuto nt)
+     (mvcc_st_cb_dml_op ctx 5 nt #f (unsafe (null-ptr SqlStmtMarks)) di1 di2 db1 dvp dvl)]
+    [(StmtDmlRetryCleanup)
+     (ignore (mvcc_st_cb_dml_op ctx 6 0 #f (unsafe (null-ptr SqlStmtMarks)) di1 di2 db1 dvp dvl))]
+    [(StmtDmlFreeAutoTxs)
+     (ignore (mvcc_st_cb_dml_op ctx 7 0 #f (unsafe (null-ptr SqlStmtMarks)) di1 di2 db1 dvp dvl))]
+    [(StmtDmlRollbackMarks m)
+     (ignore (mvcc_st_cb_dml_op ctx 8 0 #f (unsafe (ref-as-ptr m)) di1 di2 db1 dvp dvl))]
+    [(StmtDmlSetErrFromEnv rc)
+     (ignore (mvcc_st_cb_dml_op ctx 9 rc #f (unsafe (null-ptr SqlStmtMarks)) di1 di2 db1 dvp dvl))]
+    [(StmtDmlFinish ch rc fbe)
+     (set! di1 rc)
+     (ignore (mvcc_st_cb_dml_op ctx 10 ch fbe (unsafe (null-ptr SqlStmtMarks)) di1 di2 db1 dvp dvl))]))
+
+(export-c (mvcc_ddl_exec_staged [db : (Ptr u8)] [ctx : (Ptr u8)]
+                                [has_db_tx : bool] [db_tx_ro : bool]) -> i32
+  (handle
+    (sql-ddl-exec-staged! has_db_tx db_tx_ro)
+    [(StmtSetDbError code msg n) (mvcc_st_cb_db_err db code (ddl-slice-ptr msg n) n)]
+    [(DdlOp op au ou b1 b2 b3 b4) (mvcc_st_cb_ddl_op ctx op au ou b1 b2 b3 b4)]))
+
+(export-c (mvcc_ddl_exec_on_sdb [db : (Ptr u8)] [ctx : (Ptr u8)]
+                                [has_db_tx : bool] [db_readonly : bool] [db_tx_ro : bool]
+                                [target_is_temp : bool] [is_obj : bool] [is_cow : bool]
+                                [target_tx_ro : bool]) -> i32
+  (handle
+    (sql-ddl-exec-on-sdb! has_db_tx db_readonly db_tx_ro target_is_temp is_obj is_cow target_tx_ro)
+    [(StmtSetDbError code msg n) (mvcc_st_cb_db_err db code (ddl-slice-ptr msg n) n)]
+    [(DdlOp op au ou b1 b2 b3 b4) (mvcc_st_cb_ddl_op ctx op au ou b1 b2 b3 b4)]))
+
+(export-c (mvcc_ddl_exec [db : (Ptr u8)] [ctx : (Ptr u8)] [st : (Ref SqlStatement)]
+                         [has_db_tx : bool] [db_readonly : bool] [db_tx_ro : bool]) -> i32
+  (handle
+    (sql-ddl-exec! st has_db_tx db_readonly db_tx_ro)
+    [(StmtSetDbError code msg n) (mvcc_st_cb_db_err db code (ddl-slice-ptr msg n) n)]
+    [(DdlResolve m nm it ct ohs) (mvcc_st_cb_ddl_resolve ctx m (field nm ptr) it ct ohs)]
+    [(DdlOp op au ou b1 b2 b3 b4) (mvcc_st_cb_ddl_op ctx op au ou b1 b2 b3 b4)]))
+
+(export-c (mvcc_est_select_ncols [db : (Ptr u8)] [s : (Ref SqlSelect)]
+                                 [outer_ctes_p : (Ptr SqlCte)] [n_outer : u64]
+                                 [depth : i32]) -> i32
+  (let ([emp (vec-new #:types (SqlCte))])
+    (let-view ([(oc on) (raw-or-empty-slice #:types (SqlCte) outer_ctes_p n_outer emp)])
+      (handle
+        (sql-estimate-select-ncols s oc on depth)
+        [(EstTableCols sc tb d)
+         (mvcc_st_cb_est_table_cols db (field sc ptr) (field tb ptr) d)]))))
+
+(export-c (mvcc_stmt_pull [ps : (Ptr u8)] [kind : i32] [has_lit : bool] [executed : bool]
+                          [has_tx : bool] [ungrouped_agg : bool]
+                          [pragma_p : (Ptr u8)] [pragma_n : u64]
+                          [scan_budget : u64] [has_budget : bool]) -> i32
+  (let ([emp (vec-new #:types (u8))])
+    (let-view ([(psl pln) (raw-or-empty-slice #:types (u8) pragma_p pragma_n emp)])
+      (handle
+        (sql-stmt-pull! kind has_lit executed has_tx ungrouped_agg psl pln scan_budget has_budget)
+        [(PullOp op ai au ab) (mvcc_st_cb_pull_op ps op ai au ab)]))))
+
+;; ============================================================================
+;; Scan, Join-Prep, Pipeline, Semijoin, Direct & Base Helpers (`sql-scan-exec.rkt`)
+;; ============================================================================
+
+(export-c (mvcc_sx_collect_join_conjuncts [c : (Ref SqlCore)]
+                                          [out : (Mut (Slice NativeExprBinding cap))] [cap : u64]
+                                          [out_n : (Mut i32)]) -> bool
+  (handle (sql-se-collect-join-conjuncts! c)
+    [(RecordConjunct e)
+     (let ([cur (deref out_n)])
+       (if (and (>= cur 0) (< (zext u64 cur) cap))
+           (begin
+             (slice-set! out (zext u64 cur) (native-binding e))
+             (mut-set! out_n (+ cur 1))
+             #t)
+           #f))]))
+
+(export-c (mvcc_sx_join_predicate_facts [env : (Ptr u8)] [outer : (Ptr u8)]
+                                        [srcs : (Ref (Slice SqlPlanSource nf))] [nf : u64]
+                                        [indexes_p : (Ptr SqlIndexes)]
+                                        [terms_p : (Ptr (OptionalBox SqlExpr))] [nt : u64]
+                                        [facts : (Mut (Slice SqlJoinPredicate nt))]) -> Unit
+  (let ([emp-e (vec-new #:types ((OptionalBox SqlExpr)))]
+        [def-ix (sql-schema-indexes-new)]
+        [has-ix (not (unsafe (ptr-null? indexes_p)))])
+    (let-view ([(ts m-t) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) terms_p nt emp-e)]
+               [ixs (raw-or-default-ref #:types (SqlIndexes) indexes_p def-ix)])
+      (when (= m-t nt)
+        (handle (sql-se-join-predicate-facts! srcs nf ixs has-ix ts nt facts)
+          [(PlanHoisted child) (mvcc_plan_hoisted env child)]
+          [(PlanOuter child) (mvcc_plan_visible outer child)])))))
+
+(export-c (mvcc_sx_join_split_where [env : (Ptr u8)] [outer : (Ptr u8)]
+                                    [srcs : (Ref (Slice SqlPlanSource nf))] [nf : u64]
+                                    [from_p : (Ptr SqlFrom)]
+                                    [indexes_p : (Ptr SqlIndexes)]
+                                    [all_p : (Ptr NativeExprBinding)] [nt : u64]
+                                    [out : (Mut (SqlJoinPushes NativeExprBinding NativeExprListPtr))]
+                                    [rem_p : (Ptr (SqlExprVec NativeExprBinding))]) -> i32
+  (var [def-rem : (SqlExprVec NativeExprBinding) (sql-expr-vec-new #:types (NativeExprBinding))])
+  (let ([emp-e (vec-new #:types ((OptionalBox SqlExpr)))]
+        [emp-b (vec-new #:types (NativeExprBinding))]
+        [emp-f (vec-new #:types (SqlFrom))]
+        [def-ix (sql-schema-indexes-new)]
+        [has-ix (not (unsafe (ptr-null? indexes_p)))]
+        [has-rem (not (unsafe (ptr-null? rem_p)))]
+        [terms-p (if (or (= nt 0) (unsafe (ptr-null? all_p)))
+                     (unsafe (null-ptr (OptionalBox SqlExpr)))
+                     (unsafe (ptr-cast (OptionalBox SqlExpr) all_p)))])
+    (let-view ([(ts m-t) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) terms-p nt emp-e)]
+               [(as m-a) (raw-or-empty-slice #:types (NativeExprBinding) all_p nt emp-b)]
+               [(fs m-f) (raw-or-empty-slice #:types (SqlFrom) from_p nf emp-f)]
+               [ixs (raw-or-default-ref #:types (SqlIndexes) indexes_p def-ix)])
+      (let* ([eff-n (if (and (= m-t m-a) (= m-f nf)) m-t 0)]
+             [n-rem
+              (if (= m-f nf)
+                  (let-view ([tsub (sub-slice ts 0 eff-n)] [asub (sub-slice as 0 eff-n)])
+                    (if has-rem
+                        (unsafe
+                          (let ([rs (slice-from-raw-parts rem_p 1)])
+                            (let-view #:mut ([rem-r (slice-at rs 0)])
+                              (handle
+                                (sql-se-join-split-where! srcs nf fs ixs has-ix tsub asub eff-n
+                                                          out rem-r #t
+                                                          clone-native-binding null-native-binding null-native-list-ptr)
+                                [(PlanHoisted child) (mvcc_plan_hoisted env child)]
+                                [(PlanOuter child) (mvcc_plan_visible outer child)]))))
+                        (handle
+                          (sql-se-join-split-where! srcs nf fs ixs has-ix tsub asub eff-n
+                                                    out def-rem #f
+                                                    clone-native-binding null-native-binding null-native-list-ptr)
+                          [(PlanHoisted child) (mvcc_plan_hoisted env child)]
+                          [(PlanOuter child) (mvcc_plan_visible outer child)])))
+                  0)])
+        (use-view [(es en) (vec-slice (field out exprs))]
+                  [(os on) (vec-slice (field out offsets))]
+                  [(cs cn) (vec-slice (field out counts))])
+        (use-view #:mut [(ps pn) (vec-mut-slice (field out ptrs))])
+        (let ([m (min (min on cn) pn)])
+          (for-index ([i m])
+            (let ([off (slice-ref os i)] [ci (slice-ref cs i)])
+              (if (and (> ci 0) (<= off en) (<= (zext u64 ci) (- en off)))
+                  (begin
+                    (use-view [sub (sub-slice es off (zext u64 ci))])
+                    (slice-set! ps i (NativeExprListPtr (unsafe (slice-as-ptr sub)))))
+                  (slice-set! ps i (NativeExprListPtr (unsafe (null-ptr NativeExprBinding))))))))
+        (trunc i32 n-rem)))))
+
+(export-c (mvcc_sx_join_match_cols [left_p : (Ptr SqlResultColumn)] [nl : u64]
+                                   [right_p : (Ptr SqlResultColumn)] [nr : u64]
+                                   [natural : bool] [using_p : (Ptr CString)] [nu : u64]
+                                   [bounded : bool] [ignore_hidden : bool] [pk : i32]
+                                   [out : (Mut SqlJoinLayout)]) -> Unit
+  (let ([emp-c (vec-new #:types (SqlResultColumn))]
+        [emp-u (vec-new #:types (CString))])
+    (let-view ([(ls m-l) (raw-or-empty-slice #:types (SqlResultColumn) left_p nl emp-c)]
+               [(rs m-r) (raw-or-empty-slice #:types (SqlResultColumn) right_p nr emp-c)]
+               [(us m-u) (raw-or-empty-slice #:types (CString) using_p nu emp-u)])
+      (sql-se-join-match-cols! ls m-l rs m-r natural us m-u bounded ignore_hidden pk out))))
+
+(export-c (mvcc_sx_join_bind_step [facts : (Mut (Slice SqlJoinPredicate nt))]
+                                  [all_p : (Ptr (OptionalBox SqlExpr))] [nt : u64]
+                                  [joined : u64] [key_sources : u64]
+                                  [cand : i32] [driver : i32] [on : bool]
+                                  [right_p : (Ptr NativeExprBinding)]
+                                  [el_p : (Ptr NativeExprBinding)] [er_p : (Ptr NativeExprBinding)]
+                                  [swapped_p : (Ptr bool)]
+                                  [res_p : (Ptr NativeExprBinding)] [cap : i32]
+                                  [out : (Mut SqlJoinTerms)]) -> bool
+  (let ([has-right (not (unsafe (ptr-null? right_p)))])
+    (unless (and (sql-join-step! facts nt joined key_sources cand driver on has-right out)
+                 (<= (field out residual) cap))
+      (return #f))
+    (let ([emp-e (vec-new #:types ((OptionalBox SqlExpr)))]
+          [cnt (if (> (field out count) 0) (min (zext u64 (field out count)) 16) 0)])
+      (let-view ([(ts m-t) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) all_p nt emp-e)])
+        (for-index ([i cnt])
+          (let ([kid (array-ref (field out keys) i)]
+                [sw (array-ref (field out swapped) i)])
+            (unless (unsafe (ptr-null? swapped_p))
+              (unsafe (ptr-write! (ptr-add swapped_p i) sw)))
+            (when (and (>= kid 0) (< (zext u64 kid) m-t))
+              (let-view ([eb (slice-at ts (zext u64 kid))])
+                (let-view ([(es en) (optional-box-view eb)])
+                  (when (> en 0)
+                    (let-view ([e (slice-at es 0)])
+                      (let ([ap (with-view ([ea e -> a]) (bridge-opt-expr-ptr ea))]
+                            [bp (with-view ([eb2 e -> b]) (bridge-opt-expr-ptr eb2))])
+                        (unless (unsafe (ptr-null? el_p))
+                          (unsafe (ptr-write! (ptr-add el_p i) (NativeExprBinding (if sw bp ap)))))
+                        (unless (unsafe (ptr-null? er_p))
+                          (unsafe (ptr-write! (ptr-add er_p i) (NativeExprBinding (if sw ap bp)))))))))))))
+        (when (or (> (field out residual) 0) (> (field out pushed) 0))
+          (for-index ([i m-t])
+            (when (< i nt)
+              (let ([p (slice-ref facts i)])
+                (when (>= (field p slot) 0)
+                  (let ([sl (zext u64 (field p slot))]
+                        [ep (let-view ([ti (slice-at ts i)]) (bridge-opt-expr-ptr ti))])
+                    (if (>= (field p target) 0)
+                        (when has-right
+                          (unsafe (ptr-write! (ptr-add right_p sl) (NativeExprBinding ep))))
+                        (unless (unsafe (ptr-null? res_p))
+                          (unsafe (ptr-write! (ptr-add res_p sl) (NativeExprBinding ep)))))))))))))
+    #t))
+
+(export-c (mvcc_sx_join_index_bounds [lo : (Mut SqlIndexKey)] [hi : (Mut SqlIndexKey)]
+                                     [v : (Ref SqlResultCell)]
+                                     [left : u8] [right : u8] [coll : u8] [desc : bool]) -> bool
+  (sql-se-join-index-bounds! lo hi v left right coll desc))
+
+(export-c (mvcc_sx_find_join_index [ctx : (Ptr u8)] [outer : (Ptr u8)]
+                                   [colls_p : (Ptr SqlCollations)] [indexes : (Ref SqlIndexes)]
+                                   [srcs : (Ref (Slice SqlPlanSource nf))] [nf : u64]
+                                   [tm : (Ref SqlTable)] [label : (Ref CString)]
+                                   [not_indexed : bool]
+                                   [idx_name_p : (Ptr u8)] [inl : u64]
+                                   [el : (Ref SqlExpr)] [er : (Ref SqlExpr)]
+                                   [right_first : bool] [cost : bool]
+                                   [choice : (Mut SqlJoinLookup)]) -> i32
+  (let ([def-c (sql-collations)]
+        [emp-u (vec-new #:types (u8))]
+        [forced (not (unsafe (ptr-null? idx_name_p)))])
+    (let-view ([colls (raw-or-default-ref #:types (SqlCollations) colls_p def-c)]
+               [(nm nl) (raw-or-empty-slice #:types (u8) idx_name_p inl emp-u)])
+      (handle
+        (sql-se-find-join-index! colls indexes srcs nf tm label not_indexed forced nm nl
+                                 el er right_first cost choice)
+        [(SourceOuterType child operand) (mvcc_plan_outer_type outer child operand)]
+        [(ReadIndexSample im stats) (mvcc_index_sample ctx im stats)]))))
+
+(export-c (mvcc_sx_equi_key_plan [colls_p : (Ptr SqlCollations)]
+                                 [el : (Ref SqlExpr)] [lsc : (Ptr u8)]
+                                 [er : (Ref SqlExpr)] [rsc : (Ptr u8)]
+                                 [swapped : bool] [out : (Mut SeEquiKeyPlan)]) -> Unit
+  (let ([def-c (sql-collations)]
+        [has-l (not (unsafe (ptr-null? lsc)))]
+        [has-r (not (unsafe (ptr-null? rsc)))])
+    (let-view ([colls (raw-or-default-ref #:types (SqlCollations) colls_p def-c)])
+      (var [sl : i32 0]) (var [sr : i32 0])
+      (let ([al (sql-cmp-column-affinity
+                  (handle (sql-expr-affinity el has-l)
+                    [(ScopeColBind ch a c) (mvcc_scope_bind_col lsc ch a c)]))]
+            [ar (sql-cmp-column-affinity
+                  (handle (sql-expr-affinity er has-r)
+                    [(ScopeColBind ch a c) (mvcc_scope_bind_col rsc ch a c)]))]
+            [cl (handle (sql-expr-collation-strength colls el has-l sl)
+                  [(ScopeColBind ch a c) (mvcc_scope_bind_col lsc ch a c)])]
+            [cr (handle (sql-expr-collation-strength colls er has-r sr)
+                  [(ScopeColBind ch a c) (mvcc_scope_bind_col rsc ch a c)])])
+        (sql-se-compute-equi-key-plan! al ar cl sl cr sr swapped out)))))
+
+(export-c (mvcc_sx_pipeline_prepare [udfs : (Ref (SqlFunctions NativeDefinition))]
+                                    [tx_p : (Ptr TxState)] [outer : (Ptr u8)]
+                                    [c : (Ref SqlCore)]
+                                    [srcs : (Ref (Slice SqlPlanSource nf))] [nf : u64]
+                                    [tids : (Ref (Slice i32 nf))]
+                                    [steps : (Ref (Slice SqlJoinPlanStep nf))]
+                                    [indexes : (Ref SqlIndexes)]
+                                    [masks : (Ref (Slice u64 nf))]
+                                    [preds_p : (Ptr (OptionalBox SqlExpr))]
+                                    [initial : (Ref (Slice SqlJoinPredicate np))] [np : u64]
+                                    [n_order_by : i32] [has_lim : bool] [has_off : bool]
+                                    [early_stop : i32] [plan : (Mut SqlPipeline)]) -> bool
+  (let ([emp-e (vec-new #:types ((OptionalBox SqlExpr)))]
+        [tx-clean (if (unsafe (ptr-null? tx_p))
+                      #t
+                      (unsafe
+                        (let ([ts (slice-from-raw-parts tx_p 1)])
+                          (let-view ([tx (slice-at ts 0)])
+                            (and (field tx read-only) (sql-stream-clean? tx))))))]
+        [has-outer (not (unsafe (ptr-null? outer)))])
+    (let-view ([(ps m-p) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) preds_p np emp-e)])
+      (when (!= m-p np) (return #f))
+      (handle
+        (sql-se-pipeline-prepare! udfs tx-clean c srcs nf tids steps indexes masks
+                                  ps initial np n_order_by has_lim has_off early_stop has-outer plan)
+        [(ScopeColBind ch a co) (mvcc_scope_bind_col outer ch a co)]))))
+
+(export-c (mvcc_sx_pipeline_remember [env : (Ptr u8)] [plan : (Mut SqlPipeline)]
+                                     [tm : (Ref SqlTable)] [label : (Ref CString)]
+                                     [im : (Ref SqlIndex)] [pred : (Ref SqlExpr)]
+                                     [path : (Ref SqlBasePlan)]
+                                     [n_first : i32] [cat_gen : u64] [seq : u64]) -> bool
+  (handle
+    (sql-se-pipeline-remember! plan tm label im pred path n_first cat_gen seq)
+    [(SeIdxStats im2 st) (mvcc_ae_cb_index_stats env im2 st)]))
+
+(export-c (mvcc_sx_pipeline_coerce_bounds [enums_p : (Ptr SqlEnums)] [tm_p : (Ptr SqlTable)]
+                                          [col : i32] [left_aff : u8] [right_aff : u8]
+                                          [coll : u8] [desc : bool]
+                                          [v : (Ref SqlResultCell)]
+                                          [lo : (Mut SqlIndexKey)] [hi : (Mut SqlIndexKey)]) -> i32
+  (let ([def-e (sql-enums-new)]
+        [has-tm (not (unsafe (ptr-null? tm_p)))])
+    (let-view ([enums (raw-or-default-ref #:types (SqlEnums) enums_p def-e)])
+      (if has-tm
+          (unsafe
+            (let ([ts (slice-from-raw-parts tm_p 1)])
+              (let-view ([tm (slice-at ts 0)])
+                (handle
+                  (sql-se-pipeline-coerce-bounds! tm #t col left_aff right_aff coll desc v lo hi)
+                  [(RichEnumLookup tid lbl ln) (sql-enums-rich-lookup enums tid lbl ln)]
+                  [(RichEnumFindByName nm nl) (sql-enums-rich-find-by-name enums nm nl)]
+                  [(RichEnumGetInfo tid idx ob) (sql-enums-rich-get-info enums tid idx ob)]))))
+          (if (sql-se-join-index-bounds! lo hi v left_aff right_aff coll desc) 1 -1)))))
+
+(export-c (mvcc_sx_exists_semijoin_check [udfs : (Ref (SqlFunctions NativeDefinition))]
+                                         [c : (Ref SqlCore)] [n_order_by : i32]
+                                         [has_lim : bool] [has_off : bool] [early_stop : i32]
+                                         [out : (Mut SeExistsCheckOut)]) -> bool
+  (sql-se-exists-semijoin-check! udfs c n_order_by has_lim has_off early_stop out))
+
+(export-c (mvcc_sx_direct_single_eligible [udfs : (Ref (SqlFunctions NativeDefinition))]
+                                          [c : (Ref SqlCore)] [n_order_by : i32]
+                                          [has_lim : bool] [has_off : bool] [early_stop : i32]
+                                          [single_db_bound : bool] [has_temp_or_att : bool]) -> bool
+  (sql-se-direct-single-eligible? udfs c n_order_by has_lim has_off early_stop
+                                  single_db_bound has_temp_or_att))
+
+(export-c (mvcc_sx_scalar_index_probe [env : (Ptr u8)] [outer : (Ptr u8)] [sc : (Ptr u8)]
+                                      [cache : (Mut (SqlExecCache NativeExprBinding))]
+                                      [colls_p : (Ptr SqlCollations)]
+                                      [tm : (Ref SqlTable)] [label : (Ref CString)]
+                                      [pred : (Ref SqlExpr)]
+                                      [pred_key : u64] [tm_key : u64] [a_key : u64] [b_key : u64]
+                                      [direct_cols : (Ref (Slice i32 ni))] [ni : u64]
+                                      [pkr : (Mut PkRange)]
+                                      [out_build_side : (Mut i32)]
+                                      [out_interrupted : (Mut bool)]) -> i32
+  (let ([def-c (sql-collations)])
+    (let-view ([colls (raw-or-default-ref #:types (SqlCollations) colls_p def-c)])
+      (handle
+        (sql-se-scalar-index-probe! cache colls tm label pred pred_key tm_key a_key b_key
+                                    direct_cols ni pkr out_build_side out_interrupted)
+        [(PlanHoisted child) (mvcc_plan_hoisted env child)]
+        [(PlanOuter child) (mvcc_plan_visible outer child)]
+        [(ScopeColBind ch a c) (mvcc_scope_bind_col sc ch a c)]
+        [(SeEvalExpr e out-v) (bridge-eval-outer-expr env sc e out-v)]
+        [(SeCheckInterrupt) (mvcc_ic_check_interrupt env)]))))
+
+(export-c (mvcc_sx_base_probe_est [path : (Ref SqlBasePlan)]
+                                  [out_empty : (Mut bool)] [out_point : (Mut bool)]) -> i64
+  (sql-se-base-probe-est! path out_empty out_point))
+
+(export-c (mvcc_sx_read_base_err [env : (Ptr u8)] [failed : i32]) -> Unit
+  (handle
+    (sql-se-read-base-err-msg failed)
+    [(SeReadError code msg n) (mvcc_ae_cb_set_error env code (ddl-slice-ptr msg n) n)]))
+
+;; ============================================================================
+;; Wave 7 Step 4: Control-Plane Helpers, Decoders & Index Population
+;; (`sqlite/sql-control-plane.rkt`)
+;; ============================================================================
+
+(define-fn (cp-bridge-lookup-col! [tx-p : (Ptr TxState)] [eng : (Ref DbEngine)]
+                                  [spec : SqlColumn] [rowid : i64]
+                                  [out : (Mut SqlAggResult)]) -> i32
+  (if (not (unsafe (ptr-null? tx-p)))
+      (unsafe
+        (let ([ts (slice-from-raw-parts tx-p 1)])
+          (let-view #:mut ([tx (slice-at ts 0)])
+            (sql-tx-column! tx spec rowid out))))
+      (sql-engine-column! eng spec rowid out)))
+
+(define-fn (cp-bridge-lookup-kcol! [tx_p : (Ptr TxState)] [eng : (Ref DbEngine)]
+                                   [spec : SqlColumn] [tid : u32]
+                                   [pk : (Ref (Slice u8 n))] [n : u64]
+                                   [out : (Mut SqlAggResult)]) -> i32
+  (if (not (unsafe (ptr-null? tx_p)))
+      (unsafe
+        (let ([ts (slice-from-raw-parts tx_p 1)])
+          (let-view #:mut ([tx (slice-at ts 0)])
+            (let ([cid (tx-table-clustered-idx tx tid)])
+              (if (< cid 0) -1 (sql-tx-kcolumn! tx spec (zext u32 cid) pk n out))))))
+      (let ([cid (db-engine-table-clustered-idx eng tid)])
+        (if (< cid 0) -1 (sql-engine-kcolumn! eng spec (zext u32 cid) pk n out)))))
+
+(define-fn (cp-bridge-lookup-kcol-nonobj! [eng : (Ref DbEngine)]
+                                          [spec : SqlColumn] [cid : i32]
+                                          [pk : (Ref (Slice u8 n))] [n : u64]
+                                          [out : (Mut SqlAggResult)]) -> i32
+  (if (< cid 0) -1 (sql-engine-kcolumn-nonobj! eng spec (zext u32 cid) pk n out)))
+
+(export-c (mvcc_cp_apply_column_affinity [v : (Ref SqlResultCell)] [aff : u8]
+                                         [out : (Mut SqlResultCell)]) -> Unit
+  (mut-set! out (sql-cp-apply-column-affinity v aff)))
+
+(export-c (mvcc_cp_stage_non_btree_index [eng : (Ref DbEngine)] [tx : (Mut TxState)]
+                                         [tid : u32] [tm : (Ref SqlTable)]
+                                         [im : (Mut SqlIndex)]) -> i32
+  (sql-cp-stage-non-btree-index! eng tx tid tm im))
+
+(export-c (mvcc_cp_fetch_col_by_rowid [tx_p : (Ptr TxState)] [eng : (Ref DbEngine)]
+                                      [tm : (Ref SqlTable)] [tid : u32]
+                                      [rowid : i64] [ci : i32]
+                                      [out_val : (Mut SqlResultCell)]) -> i32
+  (handle
+    (sql-cp-fetch-col-by-rowid! tm tid rowid ci out_val)
+    [(CpLookupColumn spec rid out) (cp-bridge-lookup-col! tx_p eng spec rid out)]))
+
+(export-c (mvcc_cp_decode_idx_key [tx_p : (Ptr TxState)] [eng : (Ref DbEngine)]
+                                  [enums : (Ref SqlEnums)] [tm : (Ref SqlTable)] [tid : u32]
+                                  [im : (Ref SqlIndex)] [rowid : i64]
+                                  [kptr : (Ref (Slice u8 klen))] [klen : u64]
+                                  [col_mask : u64] [borrow_slices : bool]
+                                  [out : (Mut (Slice SqlResultCell nc))] [nc : u64]
+                                  [bcells : (Mut (Slice BvCell 64))]
+                                  [out_bmask : (Mut u64)]
+                                  [out_any_owned : (Mut bool)]
+                                  [out_row_lookup : (Mut bool)]) -> i32
+  (handle
+    (sql-cp-decode-idx-key! enums tm tid im rowid kptr klen col_mask borrow_slices
+                            out nc bcells 64 out_bmask out_any_owned out_row_lookup)
+    [(CpLookupColumn spec rid out-r) (cp-bridge-lookup-col! tx_p eng spec rid out-r)]
+    [(CpLookupKColumn spec ktid pk n out-r) (cp-bridge-lookup-kcol! tx_p eng spec ktid pk n out-r)]))
+
+(export-c (mvcc_cp_indexes_has_non_btree [idxs : (Ref SqlIndexes)]) -> bool
+  (sql-cp-indexes-has-non-btree? idxs))
+
+(export-c (mvcc_cp_prepare_index_bound [ctx : (Ptr u8)] [env : (Ptr u8)] [outer : (Ptr u8)]
+                                       [p : (Ref SqlPredicates)] [enums : (Ref SqlEnums)]
+                                       [tm : (Ref SqlTable)] [ci : i32] [idx_coll : u8]
+                                       [bound_expr : (Ref SqlExpr)] [col_is_lhs : bool]
+                                       [out_val : (Mut SqlResultCell)]) -> i32
+  (handle
+    (sql-cp-prepare-index-bound! p enums tm ci idx_coll bound_expr col_is_lhs out_val)
+    [(PlanHoisted child) (mvcc_index_hoisted ctx child)]
+    [(SourceOuterType child operand) (mvcc_index_outer ctx child operand)]
+    [(CpEvalBoundExpr e _raw ov)
+     (if (bridge-eval-outer-expr env outer e ov) 0 1)]))
+
+(export-c (mvcc_cp_bound_value [env : (Ptr u8)] [outer : (Ptr u8)]
+                               [enums : (Ref SqlEnums)] [tm_p : (Ptr SqlTable)]
+                               [e : (Ref SqlExpr)] [aff : u8] [slab : (Mut Bytes)]
+                               [out : (Mut BvCell)]) -> i32
+  (let ([emp-tm (empty-sql-table)]
+        [has-tm (not (unsafe (ptr-null? tm_p)))])
+    (let-view ([tm (raw-or-default-ref #:types (SqlTable) tm_p emp-tm)])
+      (handle
+        (sql-cp-bound-value! enums has-tm tm e aff slab out)
+        [(CpEvalBoundExpr ex _raw ov)
+         (if (bridge-eval-outer-expr env outer ex ov) 0 1)]))))
+
+(export-c (mvcc_cp_init_limits [limits : (Mut (Slice i32 n))] [n : u64] [max_len : i32]) -> Unit
+  (sql-cp-init-limits! limits n max_len))
+
+(export-c (mvcc_cp_set_limit [limits : (Mut (Slice i32 n))] [n : u64]
+                             [id : i32] [new_val : i32] [max_len : i32]) -> i32
+  (sql-cp-set-limit! limits n id new_val max_len))
+
+(export-c (mvcc_cp_busy_delay_ms [count : i32] [timeout_ms : i32]) -> i32
+  (sql-cp-busy-delay-ms count timeout_ms))
+
+(export-c (mvcc_cp_clamp_commit_policy [linger_ms : u32] [flush_ms : u32] [max_commits : u32]
+                                       [out_linger : (Mut u32)] [out_flush : (Mut u32)]
+                                       [out_max : (Mut u32)]) -> Unit
+  (sql-cp-clamp-commit-policy! linger_ms flush_ms max_commits out_linger out_flush out_max))
+
+(export-c (mvcc_cp_clamp_sync_policy [sync_ms : u32] [max_stale_ms : u32]
+                                     [out_sync : (Mut u32)] [out_stale : (Mut u64)]) -> Unit
+  (sql-cp-clamp-sync-policy! sync_ms max_stale_ms out_sync out_stale))
+
+(export-c (mvcc_cp_txn_state [tx_p : (Ptr TxState)]) -> i32
+  (if (unsafe (ptr-null? tx_p))
+      0
+      (unsafe
+        (let ([ts (slice-from-raw-parts tx_p 1)])
+          (let-view ([tx (slice-at ts 0)])
+            (sql-cp-txn-state tx))))))
+
+(export-c (mvcc_cp_table_col_meta [tm : (Ref SqlTable)]
+                                  [col_name : (Ref (Slice u8 cn))] [cn : u64]
+                                  [out_nn : (Mut i32)] [out_pk : (Mut i32)]
+                                  [out_ai : (Mut i32)] [out_coll : (Mut u8)]) -> i32
+  (sql-cp-table-col-meta! tm col_name cn out_nn out_pk out_ai out_coll))
+
+(export-c (mvcc_cp_non_btree_insert [tx : (Mut TxState)] [idxs : (Ref SqlIndexes)]
+                                    [view : (Ref SqlWriteView)]) -> i32
+  (sql-cp-non-btree-insert! tx idxs view))
+
+(export-c (mvcc_cp_non_btree_delete_view [tx : (Mut TxState)] [idxs : (Ref SqlIndexes)]
+                                         [view : (Ref SqlWriteView)]) -> i32
+  (sql-cp-non-btree-delete-view! tx idxs view))
+
+(export-c (mvcc_cp_non_btree_delete_cells [tx : (Mut TxState)] [idxs : (Ref SqlIndexes)]
+                                          [row : (Ref (Slice SqlResultCell nc))] [nc : u64]
+                                          [rid : i64]) -> i32
+  (sql-cp-non-btree-delete-cells! tx idxs row nc rid))
+
+(import-c (mvcc_cp_cb_flush_op [sdb : (Ptr u8)] [holds_lane : bool] [op : i32] [arg : u64]) -> u64)
+(import-c (mvcc_cp_cb_req_reset [head : (Ptr u8)] [status : i32]) -> Unit)
+(import-c (mvcc_cp_cb_req_next [cur : (Ptr u8)] [out_tx : (Mut (Ptr TxState))]) -> (Ptr u8))
+(import-c (mvcc_cp_cb_req_set_status [cur : (Ptr u8)] [status : i32]) -> Unit)
+(import-c (mvcc_cp_cb_commit_side [sdb : (Ptr u8)] [op : i32] [arg : u64]) -> i32)
+(import-c (mvcc_repl_cb_admin_op [ctx : (Ptr u8)] [op : i32] [flag : bool]
+                                 [out_b : (Mut bool)] [out_b2 : (Mut bool)]) -> i32)
+
+(export-c (mvcc_cp_flush_object [sdb : (Ptr u8)] [eng : (Ref DbEngine)]
+                                [drain_all : bool] [holds_lane : bool]
+                                [out_any : (Mut bool)]) -> i32
+  (handle
+    (sql-cp-flush-object! eng drain_all holds_lane out_any)
+    [(CpFlushOp op arg) (mvcc_cp_cb_flush_op sdb holds_lane op arg)]))
+
+(define-fn (cp-bridge-apply-batch! [eng : (Ref DbEngine)] [head : (Ptr u8)]
+                                   [batch : (Mut CommitBatch)] [is-deferred : bool]) -> u64
+  (var [dirty-added : u64 0])
+  (var [cur : (Ptr u8) head])
+  (loop ()
+    (when (not (unsafe (ptr-null? cur)))
+      (var [tx-p : (Ptr TxState) (unsafe (null-ptr TxState))])
+      (let ([nxt (mvcc_cp_cb_req_next cur tx-p)])
+        (when (not (unsafe (ptr-null? tx-p)))
+          (unsafe
+            (let ([ts (slice-from-raw-parts tx-p 1)])
+              (let-view ([tx (slice-at ts 0)])
+                (let* ([arc (db-batch-try-apply-status! eng batch tx)]
+                       [st : i32 (cond [(= arc 0) 0] [(= arc 3) 11] [(= arc 2) 266] [else 517])])
+                  (mvcc_cp_cb_req_set_status cur st)
+                  (when (and is-deferred (= arc 0)
+                             (or (> (tx-write-count tx) 0)
+                                 (> (tx-idx-write-count tx) 0)
+                                 (> (tx-trunc-count tx) 0)))
+                    (set! dirty-added (+ dirty-added 1))))))))
+        (set! cur nxt)
+        (recur))))
+  dirty-added)
+
+(define-fn (cp-bridge-single-cow! [eng : (Ref DbEngine)] [head : (Ptr u8)]
+                                  [out-ver : (Mut u64)]) -> i32
+  (var [tx-p : (Ptr TxState) (unsafe (null-ptr TxState))])
+  (ignore (mvcc_cp_cb_req_next head tx-p))
+  (if (unsafe (ptr-null? tx-p))
+      -1
+      (unsafe
+        (let ([ts (slice-from-raw-parts tx-p 1)])
+          (let-view ([tx (slice-at ts 0)])
+            (var [crc : i32 0])
+            (handle
+              (let ([nv (db-engine-commit-cow eng tx)])
+                (mut-set! out-ver nv))
+              [(Conflict) (set! crc 1)]
+              [(DiskIO) (set! crc -1)])
+            (mvcc_cp_cb_req_set_status head (if (= crc 1) 517 0))
+            crc)))))
+
+(export-c (mvcc_cp_object_commit_batch [sdb : (Ptr u8)] [head : (Ptr u8)] [eng : (Ref DbEngine)]
+                                       [flush_ms : u64] [out_ver : (Mut u64)]
+                                       [out_io_err : (Mut i32)]) -> Unit
+  (handle
+    (sql-cp-object-commit-batch! eng flush_ms out_ver out_io_err)
+    [(CpBatchOp e op batch arg _ov)
+     (if (= op 0)
+         (begin (mvcc_cp_cb_req_reset head arg) 0)
+         (cp-bridge-apply-batch! e head batch (= arg 1)))]
+    [(CpCommitSideOp _e op arg _ov) (mvcc_cp_cb_commit_side sdb op arg)]))
+
+(export-c (mvcc_cp_local_commit_batch [sdb : (Ptr u8)] [head : (Ptr u8)] [eng : (Mut DbEngine)]
+                                      [is_cow : bool] [single_tx : bool]
+                                      [out_ver : (Mut u64)] [out_io_err : (Mut i32)]) -> Unit
+  (handle
+    (sql-cp-local-commit-batch! eng is_cow single_tx out_ver out_io_err)
+    [(CpBatchOp e op batch arg _ov)
+     (if (= op 0)
+         (begin (mvcc_cp_cb_req_reset head arg) 0)
+         (cp-bridge-apply-batch! e head batch (= arg 1)))]
+    [(CpCommitSideOp e op arg ov)
+     (if (= op 5)
+         (cp-bridge-single-cow! e head ov)
+         (mvcc_cp_cb_commit_side sdb op arg))]))
+
+(export-c (mvcc_cp_checkpoint_cow [eng : (Ref DbEngine)] [written_base : u64]
+                                  [out_written : (Mut u64)] [out_delta : (Mut u64)]) -> i32
+  (sql-cp-checkpoint-cow! eng written_base out_written out_delta))
+
+(export-c (mvcc_repl_validate_parsed_ddl [kind : u8] [st : (Mut SqlStatement)]) -> bool
+  (sql-repl-validate-parsed-ddl! kind st))
+
+(export-c (mvcc_repl_build_synthetic_ddl [kind : u8]
+                                         [sql : (Ref (Slice u8 sl))] [sl : u64]
+                                         [arg1 : (Ref (Slice u8 a1l))] [a1l : u64]
+                                         [arg2 : (Ref (Slice u8 a2l))] [a2l : u64]
+                                         [out : (Mut (OptionalBox SqlStatement))]) -> bool
+  (var [st : SqlStatement
+           (SqlStatement
+             (vec-into-boxed-slice (vec-new #:types (CString)))
+             (vec-into-boxed-slice (vec-new #:types (CString)))
+             (vec-into-boxed-slice (vec-new #:types ((BoxedSlice (OptionalBox SqlExpr)))))
+             (vec-into-boxed-slice (vec-new #:types (SqlUpsert)))
+             (vec-into-boxed-slice (vec-new #:types (CString)))
+             (vec-into-boxed-slice (vec-new #:types ((OptionalBox SqlExpr))))
+             (vec-into-boxed-slice (vec-new #:types (SqlItem)))
+             0 (cstring-null) (box-empty #:types (SqlSelect))
+             (cstring-null) #f (cstring-null) (cstring-null) (cstring-null)
+             (box-empty #:types (SqlExpr)) (cstring-null)
+             #f #f #f #f #f #f
+             0 (box-empty #:types (SqlExpr))
+             (cstring-null) (cstring-null) (cstring-null) 0 #f
+             (box-empty #:types (SqlSelect)) (box-empty #:types (SqlExpr))
+             (box-empty #:types (SqlSelect)) #f
+             (cstring-null) (cstring-null) (cstring-null)
+             (box-empty #:types (SqlStatement)) #f #f 0)])
+  (let ([ok (sql-repl-build-synthetic-ddl! kind sql sl arg1 a1l arg2 a2l st)])
+    (if ok
+        (begin (mut-set! out (box-present st)) #t)
+        (begin (mut-set! out (box-empty #:types (SqlStatement))) #f))))
+
+(export-c (mvcc_repl_run_admin_tx [ctx : (Ptr u8)] [out_published : (Mut bool)]) -> i32
+  (handle
+    (sql-repl-run-admin-tx! out_published)
+    [(ReplAdminOp op flag ob1 ob2) (mvcc_repl_cb_admin_op ctx op flag ob1 ob2)]))
+
+;; ============================================================================
+;; Wave 8 Step 1: Pure-Bedrock Scan Executors (`sqlite/sql-exec-scans.rkt`)
+;; ============================================================================
+
+(import-c (mvcc_xs_eval_expr [env : (Ptr u8)] [outer : (Ptr u8)]
+                             [cols : (Ptr u8)] [col_off : i32] [ncols : i32]
+                             [e : (Ref SqlExpr)] [rowid : i64] [has_rowid : bool]
+                             [row : (Ptr SqlResultCell)] [scope_id : u64] [raw : bool]
+                             [out : (Mut SqlResultCell)]) -> bool)
+(import-c (mvcc_xs_eval_where [env : (Ptr u8)] [outer : (Ptr u8)]
+                              [cols : (Ptr u8)] [col_off : i32] [ncols : i32]
+                              [e : (Ref SqlExpr)] [rowid : i64] [has_rowid : bool]
+                              [row : (Ptr SqlResultCell)] [scope_id : u64]) -> i32)
+(import-c (mvcc_xs_cmp_expr_aff [outer : (Ptr u8)]
+                                [cols : (Ptr u8)] [col_off : i32] [ncols : i32]
+                                [a : (Ref SqlResultCell)] [ea : (Ref SqlExpr)]
+                                [b : (Ref SqlResultCell)] [eb : (Ref SqlExpr)]
+                                [row : (Ptr SqlResultCell)] [scope_id : u64]) -> i32)
+(import-c (mvcc_xs_mark_idx_row_lookup [env : (Ptr u8)]) -> Unit)
+(import-c (mvcc_xs_bound_leaf [env : (Ptr u8)] [outer : (Ptr u8)]
+                              [cols : (Ptr u8)] [col_off : i32] [ncols : i32]
+                              [e : (Ref SqlExpr)] [rowid : i64] [has_rowid : bool]
+                              [row : (Ptr SqlResultCell)] [scope_id : u64]
+                              [out : (Mut SqlResultCell)]) -> bool)
+
+(define-fn (xs-row-ptr [row : (Ref (Slice SqlResultCell n))] [n : u64]) -> (Ptr SqlResultCell)
+  (if (> n 0) (unsafe (slice-as-ptr row)) (unsafe (null-ptr SqlResultCell))))
+
+(define-fn (xs-bridge-get-point! [tx-p : (Ptr TxState)] [eng : (Ref DbEngine)]
+                                 [tid : u32] [key : i64] [out : (Mut Bytes)]) -> i32
+  (if (unsafe (ptr-null? tx-p))
+      (begin
+        (var [res : i32 0])
+        (handle
+          (set! res
+            (if (handle (db-engine-get-span-fast eng tid key)
+                  [(EmitValSpan data off len)
+                   (bytes-clear! out)
+                   (let-view ([(ds dn) (bytes-slice data)])
+                     (when (and (<= off dn) (<= len (- dn off)))
+                       (let-view ([sub (sub-slice ds off len)])
+                         (bytes-append-slice! out sub len))))])
+                1 0))
+          [(TableNotFound) (set! res -1)])
+        res)
+      (unsafe
+        (let ([ts (slice-from-raw-parts tx-p 1)])
+          (let-view #:mut ([tx (slice-at ts 0)])
+            (var [res : i32 0])
+            (handle
+              (set! res
+                (if (handle (tx-get-span tx tid key)
+                      [(EmitValSpan data off len)
+                       (bytes-clear! out)
+                       (let-view ([(ds dn) (bytes-slice data)])
+                         (when (and (<= off dn) (<= len (- dn off)))
+                           (let-view ([sub (sub-slice ds off len)])
+                             (bytes-append-slice! out sub len))))])
+                    1 0))
+              [(TableNotFound) (set! res -1)])
+            res)))))
+
+(define-fn (xs-bridge-idx-collect! [tx-p : (Ptr TxState)] [eng : (Ref DbEngine)]
+                                   [iid : u32] [tid : u32] [has-rowid : bool] [cid : i32]
+                                   [lo : (Ref Bytes)] [hi : (Ref Bytes)]
+                                   [keys : (Mut (Vec i64))] [vals : (Mut (Vec Bytes))]) -> i32
+  (if (unsafe (ptr-null? tx-p))
+      (begin
+        (var [ok : bool #t])
+        (if (not has-rowid)
+            (if (< cid 0)
+                (set! ok #f)
+                (let ([cid-u (zext u32 cid)])
+                  (handle
+                    (if (= iid cid-u)
+                        (handle
+                          (db-engine-idx-scan-kv-span-obj eng cid-u lo hi)
+                          [(KEmitKvSpan _kb _ko _kl buf off len)
+                           (let ([copy (bytes-empty)])
+                             (let-view ([(bs bn) (bytes-slice buf)])
+                               (when (and (<= off bn) (<= len (- bn off)))
+                                 (let-view ([sub (sub-slice bs off len)])
+                                   (bytes-append-slice! copy sub len))))
+                             (vec-push! keys 0)
+                             (vec-push! vals copy))])
+                        (handle
+                          (db-engine-idx-scan-clustered-rows-span-obj eng iid cid-u lo hi)
+                          [(KEmitKvSpan _kb _ko _kl buf off len)
+                           (let ([copy (bytes-empty)])
+                             (let-view ([(bs bn) (bytes-slice buf)])
+                               (when (and (<= off bn) (<= len (- bn off)))
+                                 (let-view ([sub (sub-slice bs off len)])
+                                   (bytes-append-slice! copy sub len))))
+                             (vec-push! keys 0)
+                             (vec-push! vals copy))]))
+                    [(TableNotFound) (set! ok #f)])))
+            (handle
+              (handle
+                (db-engine-idx-scan-rows-span-obj eng iid tid lo hi)
+                [(EmitKvSpan k buf off len)
+                 (let ([copy (bytes-empty)])
+                   (let-view ([(bs bn) (bytes-slice buf)])
+                     (when (and (<= off bn) (<= len (- bn off)))
+                       (let-view ([sub (sub-slice bs off len)])
+                         (bytes-append-slice! copy sub len))))
+                   (vec-push! keys k)
+                   (vec-push! vals copy))])
+              [(TableNotFound) (set! ok #f)]))
+        (if ok 0 -1))
+      (unsafe
+        (let ([ts (slice-from-raw-parts tx-p 1)])
+          (let-view #:mut ([tx (slice-at ts 0)])
+            (var [ok : bool #t])
+            (if (not has-rowid)
+                (if (< cid 0)
+                    (set! ok #f)
+                    (let ([cid-u (zext u32 cid)])
+                      (handle
+                        (if (= iid cid-u)
+                            (handle
+                              (tx-idx-scan-kv-span tx cid-u lo hi)
+                              [(KEmitKvSpan _kb _ko _kl buf off len)
+                               (let ([copy (bytes-empty)])
+                                 (let-view ([(bs bn) (bytes-slice buf)])
+                                   (when (and (<= off bn) (<= len (- bn off)))
+                                     (let-view ([sub (sub-slice bs off len)])
+                                       (bytes-append-slice! copy sub len))))
+                                 (vec-push! keys 0)
+                                 (vec-push! vals copy))])
+                            (handle
+                              (tx-idx-scan-clustered-rows-span tx iid cid-u lo hi)
+                              [(KEmitKvSpan _kb _ko _kl buf off len)
+                               (let ([copy (bytes-empty)])
+                                 (let-view ([(bs bn) (bytes-slice buf)])
+                                   (when (and (<= off bn) (<= len (- bn off)))
+                                     (let-view ([sub (sub-slice bs off len)])
+                                       (bytes-append-slice! copy sub len))))
+                                 (vec-push! keys 0)
+                                 (vec-push! vals copy))]))
+                        [(TableNotFound) (set! ok #f)])))
+                (handle
+                  (handle
+                    (tx-idx-scan-rows-span tx iid tid lo hi #f)
+                    [(EmitKvSpan k buf off len)
+                     (let ([copy (bytes-empty)])
+                       (let-view ([(bs bn) (bytes-slice buf)])
+                         (when (and (<= off bn) (<= len (- bn off)))
+                           (let-view ([sub (sub-slice bs off len)])
+                             (bytes-append-slice! copy sub len))))
+                       (vec-push! keys k)
+                       (vec-push! vals copy))])
+                  [(TableNotFound) (set! ok #f)]))
+            (if ok 0 -1))))))
+
+(define-fn (xs-bridge-init-pipe-steps! [tx-p : (Ptr TxState)] [eng : (Ref DbEngine)]
+                                       [tables-p : (Ptr (Ptr SqlTable))] [plan : (Ref SqlPipeline)]
+                                       [step-hr : (Mut (Slice bool 16))]
+                                       [step-cids : (Mut (Slice i32 16))]) -> Unit
+  (let ([n-steps (min (if (> (field plan count) 0) (zext u64 (field plan count)) 0) 16)])
+    (when (and (> n-steps 0) (not (unsafe (ptr-null? tables-p))))
+      (for-index ([i n-steps])
+        (let ([wor : bool
+               (unsafe
+                 (let* ([tps (slice-from-raw-parts tables-p n-steps)]
+                        [tp (slice-ref tps i)])
+                   (if (ptr-null? tp)
+                       #f
+                       (let ([ts (slice-from-raw-parts tp 1)])
+                         (let-view ([tm (slice-at ts 0)])
+                           (!= (field (field tm layout) without-rowid) 0))))))])
+          (slice-set! step-hr i (not wor))
+          (when wor
+            (let* ([st (with-view ([sts plan -> steps]) (array-ref sts i))]
+                   [tid (trunc u32 (field st table-id))]
+                   [cid (if (unsafe (ptr-null? tx-p))
+                            (db-engine-table-clustered-idx eng tid)
+                            (unsafe
+                              (let ([ts (slice-from-raw-parts tx-p 1)])
+                                (let-view #:mut ([tx (slice-at ts 0)])
+                                  (tx-table-clustered-idx tx tid)))))])
+              (slice-set! step-cids i cid))))))))
+
+(define-fn (xs-bridge-pipe-decode-step! [tables-p : (Ptr (Ptr SqlTable))] [n-steps : u64]
+                                        [sk : i32] [key : i64]
+                                        [raw : (Ref (Slice u8 rlen))] [rlen : u64]
+                                        [mask : u64]
+                                        [out : (Mut (Slice SqlResultCell w))] [w : u64]) -> bool
+  (when (or (< sk 0) (>= (zext u64 sk) n-steps) (unsafe (ptr-null? tables-p))) (return #f))
+  (unsafe
+    (let* ([tps (slice-from-raw-parts tables-p n-steps)]
+           [tp (slice-ref tps (zext u64 sk))])
+      (if (ptr-null? tp)
+          #f
+          (let ([ts (slice-from-raw-parts tp 1)])
+            (let-view ([tm (slice-at ts 0)])
+              (xs-decode-table-row-into! tm key raw rlen mask out w)))))))
+
+(define-fn (xs-bridge-pipe-coerce-bounds! [enums-p : (Ptr SqlEnums)]
+                                          [tables-p : (Ptr (Ptr SqlTable))] [n-steps : u64]
+                                          [sk : i32] [col : i32]
+                                          [laff : u8] [raff : u8] [coll : u8] [desc : bool]
+                                          [v : (Ref SqlResultCell)]
+                                          [lo : (Mut SqlIndexKey)] [hi : (Mut SqlIndexKey)]) -> i32
+  (let ([def-e (sql-enums-new)]
+        [tp (if (or (< sk 0) (>= (zext u64 sk) n-steps) (unsafe (ptr-null? tables-p)))
+                (unsafe (null-ptr SqlTable))
+                (unsafe
+                  (let ([tps (slice-from-raw-parts tables-p n-steps)])
+                    (slice-ref tps (zext u64 sk)))))])
+    (let-view ([enums (raw-or-default-ref #:types (SqlEnums) enums-p def-e)])
+      (if (unsafe (ptr-null? tp))
+          (if (sql-se-join-index-bounds! lo hi v laff raff coll desc) 1 -1)
+          (unsafe
+            (let ([ts (slice-from-raw-parts tp 1)])
+              (let-view ([tm (slice-at ts 0)])
+                (handle
+                  (sql-se-pipeline-coerce-bounds! tm #t col laff raff coll desc v lo hi)
+                  [(RichEnumLookup tid lbl ln) (sql-enums-rich-lookup enums tid lbl ln)]
+                  [(RichEnumFindByName nm nl) (sql-enums-rich-find-by-name enums nm nl)]
+                  [(RichEnumGetInfo tid idx ob) (sql-enums-rich-get-info enums tid idx ob)]))))))))
+
+(define-view (raw-or-default-mut #:forall (T) [p : (Ptr T)] [def : (Mut T)]) -> ([x : (Mut T)])
+  (if (unsafe (ptr-null? p))
+      (yield def)
+      (unsafe
+        (let ([s (slice-from-raw-parts p 1)])
+          (let-view #:mut ([v (slice-at s 0)])
+            (yield v))))))
+
+(export-c (mvcc_xs_exec_ordered_scan [env : (Ptr u8)] [outer : (Ptr u8)] [cols_p : (Ptr u8)]
+                                     [eng : (Ref DbEngine)] [tx_p : (Ptr TxState)]
+                                     [enums_p : (Ptr SqlEnums)] [tm : (Ref SqlTable)] [tid : u32]
+                                     [im_p : (Ptr SqlIndex)] [iid : u32]
+                                     [path : (Ref SqlOrderedPlan)]
+                                     [low : (Ref SqlIndexKey)] [high : (Ref SqlIndexKey)]
+                                     [projs_p : (Ptr SqlProjected)] [direct_p : (Ptr i32)] [np : u64]
+                                     [scope_id : u64] [out : (Mut SqlResultRows)]) -> i32
+  (let ([def-e (sql-enums-new)]
+        [def-im (sql-index-empty)]
+        [emp-pr (vec-new #:types (SqlProjected))]
+        [emp-dc (vec-new #:types (i32))]
+        [has-im (not (unsafe (ptr-null? im_p)))])
+    (let-view ([enums (raw-or-default-ref #:types (SqlEnums) enums_p def-e)]
+               [im (raw-or-default-ref #:types (SqlIndex) im_p def-im)]
+               [(prs npr) (raw-or-empty-slice #:types (SqlProjected) projs_p np emp-pr)]
+               [(dcs ndc) (raw-or-empty-slice #:types (i32) direct_p np emp-dc)])
+      (when (or (!= npr np) (!= ndc np)) (return 1))
+      (let ([has-tx (not (unsafe (ptr-null? tx_p)))]
+            [cid-nonobj (if (and (unsafe (ptr-null? tx_p)) (!= (field (field tm layout) without-rowid) 0))
+                            (db-engine-table-clustered-idx eng tid) -1)])
+      (handle
+        (cond
+          [has-tx
+           (handle
+             (unsafe
+               (let ([ts (slice-from-raw-parts tx_p 1)])
+                 (let-view #:mut ([tx (slice-at ts 0)])
+                   (sql-exec-ordered-scan-tx! tx enums tm tid im has-im iid path low high prs dcs np scope_id out))))
+             [(CpLookupColumn spec rid ov) (cp-bridge-lookup-col! tx_p eng spec rid ov)]
+             [(CpLookupKColumn spec ktid pk n ov) (cp-bridge-lookup-kcol! tx_p eng spec ktid pk n ov)])]
+          [(db-engine-is-object? eng)
+           (handle
+             (sql-exec-ordered-scan-obj! eng enums tm tid im has-im iid path low high prs dcs np scope_id out)
+             [(CpLookupColumn spec rid ov) (sql-engine-column! eng spec rid ov)]
+             [(CpLookupKColumn spec _ktid pk n ov)
+              (if (< cid-nonobj 0) -1 (sql-engine-kcolumn! eng spec (zext u32 cid-nonobj) pk n ov))])]
+          [else
+           (handle
+             (sql-exec-ordered-scan! eng enums tm tid im has-im iid path low high prs dcs np scope_id out)
+             [(CpLookupColumn spec rid ov) (sql-engine-column-nonobj! eng spec rid ov)]
+             [(CpLookupKColumn spec _ktid pk n ov) (cp-bridge-lookup-kcol-nonobj! eng spec cid-nonobj pk n ov)])])
+        [(XsMarkIdxRowLookup) (mvcc_xs_mark_idx_row_lookup env)]
+        [(XsEvalExpr co nc e rid hr row nr sid raw ov)
+         (mvcc_xs_eval_expr env outer cols_p co nc e rid hr (xs-row-ptr row nr) sid raw ov)]
+        [(XsCheckInterrupt) (mvcc_ic_check_interrupt env)]
+        [(XsSetError code msg n) (mvcc_ae_cb_set_error env code (ddl-slice-ptr msg n) n)])))))
+
+(export-c (mvcc_xs_exec_direct_scan [env : (Ptr u8)] [outer : (Ptr u8)]
+                                    [cols_p : (Ptr u8)] [probe_sc : (Ptr u8)]
+                                    [eng : (Ref DbEngine)] [tx_p : (Ptr TxState)]
+                                    [enums_p : (Ptr SqlEnums)] [colls_p : (Ptr SqlCollations)]
+                                    [tm : (Ref SqlTable)] [tid : u32] [label : (Ref CString)]
+                                    [im_p : (Ptr SqlIndex)] [path : (Mut SqlBasePlan)]
+                                    [cache_p : (Ptr (SqlExecCache NativeExprBinding))]
+                                    [allow_scalar_idx : bool]
+                                    [tm_key : u64] [pred_key : u64] [a_key : u64] [b_key : u64]
+                                    [preds_p : (Ptr (OptionalBox SqlExpr))] [np : u64]
+                                    [ids_p : (Ptr i32)] [n_res : u64]
+                                    [items_p : (Ptr SqlItem)] [direct_p : (Ptr i32)] [ni : u64]
+                                    [proj_mask : u64] [init_sid : u64] [row_limit : u64]
+                                    [out : (Mut SqlResultRows)]) -> i32
+  (let ([def-e (sql-enums-new)]
+        [def-c (sql-collations)]
+        [def-im (sql-index-empty)]
+        [def-ca (sql-exec-cache-new #:types (NativeExprBinding))]
+        [emp-pr (vec-new #:types ((OptionalBox SqlExpr)))]
+        [emp-id (vec-new #:types (i32))]
+        [emp-it (vec-new #:types (SqlItem))]
+        [emp-dc (vec-new #:types (i32))]
+        [has-im (not (unsafe (ptr-null? im_p)))]
+        [has-ca (not (unsafe (ptr-null? cache_p)))])
+    (let-view ([enums (raw-or-default-ref #:types (SqlEnums) enums_p def-e)]
+               [colls (raw-or-default-ref #:types (SqlCollations) colls_p def-c)]
+               [im (raw-or-default-ref #:types (SqlIndex) im_p def-im)]
+               [(ps nps) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) preds_p np emp-pr)]
+               [(ids nids) (raw-or-empty-slice #:types (i32) ids_p n_res emp-id)]
+               [(its nits) (raw-or-empty-slice #:types (SqlItem) items_p ni emp-it)]
+               [(dcs ndcs) (raw-or-empty-slice #:types (i32) direct_p ni emp-dc)])
+      (when (or (!= nps np) (!= nids n_res) (!= nits ni) (!= ndcs ni)) (return 1))
+      (let-view #:mut ([cache (raw-or-default-mut #:types ((SqlExecCache NativeExprBinding)) cache_p def-ca)])
+        (let ([has-tx (not (unsafe (ptr-null? tx_p)))]
+              [cid-nonobj (if (and (unsafe (ptr-null? tx_p)) (!= (field (field tm layout) without-rowid) 0))
+                              (db-engine-table-clustered-idx eng tid) -1)])
+        (handle
+          (cond
+            [has-tx
+             (handle
+               (unsafe
+                 (let ([ts (slice-from-raw-parts tx_p 1)])
+                   (let-view #:mut ([tx (slice-at ts 0)])
+                     (sql-exec-direct-base-scan-tx! tx enums colls tm tid label im has-im path
+                                                    cache has-ca allow_scalar_idx tm_key pred_key a_key b_key
+                                                    ps np ids n_res its dcs ni proj_mask init_sid row_limit out))))
+               [(CpLookupColumn spec rid ov) (cp-bridge-lookup-col! tx_p eng spec rid ov)]
+               [(CpLookupKColumn spec ktid pk n ov) (cp-bridge-lookup-kcol! tx_p eng spec ktid pk n ov)])]
+            [(db-engine-is-object? eng)
+             (handle
+               (sql-exec-direct-base-scan-obj! eng enums colls tm tid label im has-im path
+                                               cache has-ca allow_scalar_idx tm_key pred_key a_key b_key
+                                               ps np ids n_res its dcs ni proj_mask init_sid row_limit out)
+               [(CpLookupColumn spec rid ov) (sql-engine-column! eng spec rid ov)]
+               [(CpLookupKColumn spec _ktid pk n ov)
+                (if (< cid-nonobj 0) -1 (sql-engine-kcolumn! eng spec (zext u32 cid-nonobj) pk n ov))])]
+            [else
+             (handle
+               (sql-exec-direct-base-scan! eng enums colls tm tid label im has-im path
+                                           cache has-ca allow_scalar_idx tm_key pred_key a_key b_key
+                                           ps np ids n_res its dcs ni proj_mask init_sid row_limit out)
+               [(CpLookupColumn spec rid ov) (sql-engine-column-nonobj! eng spec rid ov)]
+               [(CpLookupKColumn spec _ktid pk n ov) (cp-bridge-lookup-kcol-nonobj! eng spec cid-nonobj pk n ov)])])
+          [(XsMarkIdxRowLookup) (mvcc_xs_mark_idx_row_lookup env)]
+          [(XsEvalExpr co nc e rid hr row nr sid raw ov)
+           (mvcc_xs_eval_expr env outer cols_p co nc e rid hr (xs-row-ptr row nr) sid raw ov)]
+          [(XsEvalWhere co nc e rid hr row nr sid)
+           (mvcc_xs_eval_where env outer cols_p co nc e rid hr (xs-row-ptr row nr) sid)]
+          [(XsCheckInterrupt) (mvcc_ic_check_interrupt env)]
+          [(XsAllocScopeId) (mvcc_ex_alloc_scope_id)]
+          [(XsSetError code msg n) (mvcc_ae_cb_set_error env code (ddl-slice-ptr msg n) n)]
+          [(ReadContinue) (mvcc_read_continue env)]
+          [(PlanHoisted child) (mvcc_plan_hoisted env child)]
+          [(PlanOuter child) (mvcc_plan_visible outer child)]
+          [(ScopeColBind ch a c) (mvcc_scope_bind_col probe_sc ch a c)]
+          [(SeEvalExpr e ov) (bridge-eval-outer-expr env probe_sc e ov)]
+          [(SeCheckInterrupt) (mvcc_ic_check_interrupt env)]))))))
+
+(export-c (mvcc_xs_exec_materialize_base [env : (Ptr u8)] [outer : (Ptr u8)] [cols_p : (Ptr u8)]
+                                         [benv : (Ref SqlBindEnv)]
+                                         [has_agg_or_win : bool] [eval_depth : i32]
+                                         [eng : (Ref DbEngine)] [tx_p : (Ptr TxState)]
+                                         [enums_p : (Ptr SqlEnums)] [tm : (Ref SqlTable)] [tid : u32]
+                                         [im_p : (Ptr SqlIndex)] [path : (Ref SqlBasePlan)]
+                                         [col_mask : u64] [add_hr : bool]
+                                         [preds_p : (Ptr (OptionalBox SqlExpr))] [np : u64]
+                                         [ids_p : (Ptr i32)] [n_res : u64]
+                                         [out : (Mut SqlResultRows)]) -> i32
+  (let ([def-e (sql-enums-new)]
+        [def-im (sql-index-empty)]
+        [emp-pr (vec-new #:types ((OptionalBox SqlExpr)))]
+        [emp-id (vec-new #:types (i32))]
+        [emp-c (vec-new #:types (SqlResultCell))]
+        [has-im (not (unsafe (ptr-null? im_p)))]
+        [has-outer (not (unsafe (ptr-null? outer)))]
+        [ckey (if (unsafe (ptr-null? cols_p)) 0 (unsafe (ptr-to-int cols_p)))]
+        [udf-mask (bridge-benv-udf-mask benv)])
+    (let-view ([enums (raw-or-default-ref #:types (SqlEnums) enums_p def-e)]
+               [im (raw-or-default-ref #:types (SqlIndex) im_p def-im)]
+               [(ps nps) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) preds_p np emp-pr)]
+               [(ids nids) (raw-or-empty-slice #:types (i32) ids_p n_res emp-id)]
+               [(pars m-par) (raw-or-empty-slice #:types (SqlResultCell) (field benv params) (field benv nparams) emp-c)]
+               [(empty-r1 empty-n1) (vec-slice emp-c)])
+      (when (or (!= nps np) (!= nids n_res)) (return 1))
+      (let ([has-tx (not (unsafe (ptr-null? tx_p)))]
+            [cid-nonobj (if (and (unsafe (ptr-null? tx_p)) (!= (field (field tm layout) without-rowid) 0))
+                            (db-engine-table-clustered-idx eng tid) -1)])
+      (handle
+        (cond
+          [has-tx
+           (handle
+             (unsafe
+               (let ([ts (slice-from-raw-parts tx_p 1)])
+                 (let-view #:mut ([tx (slice-at ts 0)])
+                   (sql-exec-materialize-base-tx! tx enums tm tid im has-im path col_mask add_hr ps np ids n_res pars m-par has-outer out))))
+             [(CpLookupColumn spec rid ov) (cp-bridge-lookup-col! tx_p eng spec rid ov)]
+             [(CpLookupKColumn spec ktid pk n ov) (cp-bridge-lookup-kcol! tx_p eng spec ktid pk n ov)])]
+          [(db-engine-is-object? eng)
+           (handle
+             (sql-exec-materialize-base-obj! eng enums tm tid im has-im path col_mask add_hr ps np ids n_res pars m-par has-outer out)
+             [(CpLookupColumn spec rid ov) (sql-engine-column! eng spec rid ov)]
+             [(CpLookupKColumn spec _ktid pk n ov)
+              (if (< cid-nonobj 0) -1 (sql-engine-kcolumn! eng spec (zext u32 cid-nonobj) pk n ov))])]
+          [else
+           (handle
+             (sql-exec-materialize-base! eng enums tm tid im has-im path col_mask add_hr ps np ids n_res pars m-par has-outer out)
+             [(CpLookupColumn spec rid ov) (sql-engine-column-nonobj! eng spec rid ov)]
+             [(CpLookupKColumn spec _ktid pk n ov) (cp-bridge-lookup-kcol-nonobj! eng spec cid-nonobj pk n ov)])])
+        [(XsMarkIdxRowLookup) (mvcc_xs_mark_idx_row_lookup env)]
+        [(XsEvalWhere co nc e rid hr row nr sid)
+         (let ([pr (if (and (= co 0) (not has_agg_or_win) (not has-outer) (!= sid 0) (!= ckey 0))
+                       (let ([pctx (SqlEvalCtx sid ckey rid 0 100000000 udf-mask hr #f #f #f #t)])
+                         (sql-eval-pure-where! e row nr empty-r1 empty-n1 pars m-par pctx eval_depth))
+                       -2)])
+           (if (>= pr 0)
+               pr
+               (mvcc_xs_eval_where env outer cols_p co nc e rid hr (xs-row-ptr row nr) sid)))]
+        [(XsAllocScopeId) (mvcc_ex_alloc_scope_id)]
+        [(XsSetError code msg n) (mvcc_ae_cb_set_error env code (ddl-slice-ptr msg n) n)]
+        [(ReadContinue) (mvcc_read_continue env)])))))
+
+(export-c (mvcc_xs_exec_pipeline_scan [env : (Ptr u8)] [outer : (Ptr u8)] [cols_p : (Ptr u8)]
+                                      [eng : (Ref DbEngine)] [tx_p : (Ptr TxState)]
+                                      [enums_p : (Ptr SqlEnums)]
+                                      [tables_p : (Ptr (Ptr SqlTable))]
+                                      [plan : (Ref SqlPipeline)] [path : (Ref SqlBasePlan)]
+                                      [preds_p : (Ptr (OptionalBox SqlExpr))] [np : u64]
+                                      [first_p : (Ptr (OptionalBox SqlExpr))] [nfp : u64]
+                                      [fids_p : (Ptr i32)] [n_first : u64]
+                                      [items_p : (Ptr SqlItem)] [ni : u64]
+                                      [out : (Mut SqlResultRows)]) -> i32
+  (let ([emp-pr (vec-new #:types ((OptionalBox SqlExpr)))]
+        [emp-fp (vec-new #:types ((OptionalBox SqlExpr)))]
+        [emp-id (vec-new #:types (i32))]
+        [emp-it (vec-new #:types (SqlItem))]
+        [n-steps (if (> (field plan count) 0) (zext u64 (field plan count)) 0)])
+    (let-view ([(ps nps) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) preds_p np emp-pr)]
+               [(fps nfps) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) first_p nfp emp-fp)]
+               [(fids nfids) (raw-or-empty-slice #:types (i32) fids_p n_first emp-id)]
+               [(its nits) (raw-or-empty-slice #:types (SqlItem) items_p ni emp-it)])
+      (when (or (!= nps np) (!= nfps nfp) (!= nfids n_first) (!= nits ni)) (return 1))
+      (var [step-hr-arr : (Array bool 16) (array-repeat #t 16)])
+      (var [step-cid-arr : (Array i32 16) (array-repeat (trunc i32 -1) 16)])
+      (let-view #:mut ([hrs (array-slice step-hr-arr)] [cids (array-slice step-cid-arr)])
+        (xs-bridge-init-pipe-steps! tx_p eng tables_p plan hrs cids))
+      (let-view ([hrs (array-slice step-hr-arr)] [cids (array-slice step-cid-arr)])
+      (handle
+        (cond
+          [(not (unsafe (ptr-null? tx_p)))
+           (handle
+             (unsafe
+               (let ([ts (slice-from-raw-parts tx_p 1)])
+                 (let-view #:mut ([tx (slice-at ts 0)])
+                   (sql-exec-pipeline-scan-tx! tx plan path hrs cids ps np fps nfp fids n_first its ni out))))
+             [(XsGetPoint tid key rec) (xs-bridge-get-point! tx_p eng tid key rec)]
+             [(XsTxIdxCollect iid tid hr cid lo hi ks vs) (xs-bridge-idx-collect! tx_p eng iid tid hr cid lo hi ks vs)])]
+          [(db-engine-is-object? eng)
+           (handle
+             (sql-exec-pipeline-scan-obj! eng plan path hrs cids ps np fps nfp fids n_first its ni out)
+             [(XsGetPoint tid key rec) (xs-bridge-get-point! tx_p eng tid key rec)]
+             [(XsTxIdxCollect iid tid hr cid lo hi ks vs) (xs-bridge-idx-collect! tx_p eng iid tid hr cid lo hi ks vs)])]
+          [else
+           (sql-exec-pipeline-scan! eng plan path hrs cids ps np fps nfp fids n_first its ni out)])
+        [(XsEvalExpr co nc e rid hr row nr sid raw ov)
+         (mvcc_xs_eval_expr env outer cols_p co nc e rid hr (xs-row-ptr row nr) sid raw ov)]
+        [(XsEvalWhere co nc e rid hr row nr sid)
+         (mvcc_xs_eval_where env outer cols_p co nc e rid hr (xs-row-ptr row nr) sid)]
+        [(XsCmpExprAff co nc a ea b eb row nr sid)
+         (mvcc_xs_cmp_expr_aff outer cols_p co nc a ea b eb (xs-row-ptr row nr) sid)]
+        [(XsAllocScopeId) (mvcc_ex_alloc_scope_id)]
+        [(XsSetError code msg n) (mvcc_ae_cb_set_error env code (ddl-slice-ptr msg n) n)]
+        [(XsMarkIdxRowLookup) (mvcc_xs_mark_idx_row_lookup env)]
+        [(XsPipeDecodeStep sk key raw rlen mask slot w)
+         (xs-bridge-pipe-decode-step! tables_p n-steps sk key raw rlen mask slot w)]
+        [(XsPipeCoerceBounds sk col laff raff coll desc v lo hi)
+         (xs-bridge-pipe-coerce-bounds! enums_p tables_p n-steps sk col laff raff coll desc v lo hi)]
+        [(ReadContinue) (mvcc_read_continue env)])))))
+
+(export-c (mvcc_xs_exec_cached_pipeline [env : (Ptr u8)] [cols_p : (Ptr u8)]
+                                        [eng : (Ref DbEngine)] [tx_p : (Ptr TxState)]
+                                        [enums_p : (Ptr SqlEnums)]
+                                        [tables_p : (Ptr (Ptr SqlTable))]
+                                        [plan : (Ref SqlPipeline)]
+                                        [preds_p : (Ptr (OptionalBox SqlExpr))] [np : u64]
+                                        [items_p : (Ptr SqlItem)] [ni : u64]
+                                        [out : (Mut SqlResultRows)]) -> i32
+  (let ([emp-pr (vec-new #:types ((OptionalBox SqlExpr)))]
+        [emp-it (vec-new #:types (SqlItem))]
+        [null-u8 (unsafe (null-ptr u8))]
+        [n-steps (if (> (field plan count) 0) (zext u64 (field plan count)) 0)])
+    (let-view ([(ps nps) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) preds_p np emp-pr)]
+               [(its nits) (raw-or-empty-slice #:types (SqlItem) items_p ni emp-it)])
+      (when (or (!= nps np) (!= nits ni)) (return 1))
+      (var [step-hr-arr : (Array bool 16) (array-repeat #t 16)])
+      (var [step-cid-arr : (Array i32 16) (array-repeat (trunc i32 -1) 16)])
+      (let-view #:mut ([hrs (array-slice step-hr-arr)] [cids (array-slice step-cid-arr)])
+        (xs-bridge-init-pipe-steps! tx_p eng tables_p plan hrs cids))
+      (let-view ([hrs (array-slice step-hr-arr)] [cids (array-slice step-cid-arr)])
+      (handle
+        (if (or (not (unsafe (ptr-null? tx_p))) (db-engine-is-object? eng))
+            (handle
+              (sql-exec-cached-pipeline-tx! plan hrs cids ps np its ni out)
+              [(XsGetPoint tid key rec) (xs-bridge-get-point! tx_p eng tid key rec)]
+              [(XsTxIdxCollect iid tid hr cid lo hi ks vs) (xs-bridge-idx-collect! tx_p eng iid tid hr cid lo hi ks vs)])
+            (sql-exec-cached-pipeline! eng plan hrs cids ps np its ni out))
+        [(XsEvalExpr co nc e rid hr row nr sid raw ov)
+         (mvcc_xs_eval_expr env null-u8 (if (= nc 0) null-u8 cols_p) co nc e rid hr (xs-row-ptr row nr) sid raw ov)]
+        [(XsEvalWhere co nc e rid hr row nr sid)
+         (mvcc_xs_eval_where env null-u8 cols_p co nc e rid hr (xs-row-ptr row nr) sid)]
+        [(XsCmpExprAff co nc a ea b eb row nr sid)
+         (mvcc_xs_cmp_expr_aff null-u8 cols_p co nc a ea b eb (xs-row-ptr row nr) sid)]
+        [(XsAllocScopeId) (mvcc_ex_alloc_scope_id)]
+        [(XsSetError code msg n) (mvcc_ae_cb_set_error env code (ddl-slice-ptr msg n) n)]
+        [(XsPipeDecodeStep sk key raw rlen mask slot w)
+         (xs-bridge-pipe-decode-step! tables_p n-steps sk key raw rlen mask slot w)]
+        [(XsPipeCoerceBounds sk col laff raff coll desc v lo hi)
+         (xs-bridge-pipe-coerce-bounds! enums_p tables_p n-steps sk col laff raff coll desc v lo hi)]
+        [(ReadContinue) (mvcc_read_continue env)])))))
+
+(export-c (mvcc_xs_exec_dp_pk_match_row [env : (Ptr u8)] [outer : (Ptr u8)] [cols_p : (Ptr u8)]
+                                        [tm : (Ref SqlTable)] [lnc : i32] [add_hr : bool]
+                                        [pushed_p : (Ptr (OptionalBox SqlExpr))] [np : u64]
+                                        [eq_l_p : (Ptr (OptionalBox SqlExpr))]
+                                        [eq_r_p : (Ptr (OptionalBox SqlExpr))]
+                                        [sw_p : (Ptr bool)] [ne : u64] [drv_ei : i32]
+                                        [res_p : (Ptr (OptionalBox SqlExpr))] [ns : u64]
+                                        [full_mask : u64] [right_sid : u64] [comb_sid : u64]
+                                        [left_rows : (Ref SqlResultRows)] [lr : u64]
+                                        [pk_key : i64] [rp : (Ptr u8)] [rlen : u64]
+                                        [out : (Mut SqlResultRows)]) -> i32
+  (let ([emp-p (vec-new #:types ((OptionalBox SqlExpr)))]
+        [emp-l (vec-new #:types ((OptionalBox SqlExpr)))]
+        [emp-r (vec-new #:types ((OptionalBox SqlExpr)))]
+        [emp-s (vec-new #:types (bool))]
+        [emp-q (vec-new #:types ((OptionalBox SqlExpr)))]
+        [emp-b (vec-new #:types (u8))])
+    (let-view ([(ps nps) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) pushed_p np emp-p)]
+               [(el nel) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) eq_l_p ne emp-l)]
+               [(er ner) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) eq_r_p ne emp-r)]
+               [(sw nsw) (raw-or-empty-slice #:types (bool) sw_p ne emp-s)]
+               [(sr nsr) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) res_p ns emp-q)]
+               [(raw nraw) (raw-or-empty-slice #:types (u8) rp rlen emp-b)])
+      (when (or (!= nps np) (!= nel ne) (!= ner ne) (!= nsw ne) (!= nsr ns) (!= nraw rlen)) (return 1))
+      (handle
+        (sql-exec-dp-pk-match-row! tm lnc add_hr ps np el er sw ne drv_ei sr ns
+                                   full_mask right_sid comb_sid left_rows lr pk_key raw rlen out)
+        [(XsEvalExpr co nc e rid hr row nr sid raw2 ov)
+         (mvcc_xs_eval_expr env outer cols_p co nc e rid hr (xs-row-ptr row nr) sid raw2 ov)]
+        [(XsEvalWhere co nc e rid hr row nr sid)
+         (mvcc_xs_eval_where env outer cols_p co nc e rid hr (xs-row-ptr row nr) sid)]
+        [(XsCmpExprAff co nc a ea b eb row nr sid)
+         (mvcc_xs_cmp_expr_aff outer cols_p co nc a ea b eb (xs-row-ptr row nr) sid)]
+        [(XsSetError code msg n) (mvcc_ae_cb_set_error env code (ddl-slice-ptr msg n) n)]))))
+
+(export-c (mvcc_xs_exec_dp_inlj_probe [env : (Ptr u8)] [outer : (Ptr u8)] [cols_p : (Ptr u8)]
+                                      [eng : (Ref DbEngine)] [tx_p : (Ptr TxState)]
+                                      [iid : u32] [tid : u32] [cid : i32] [is_cpk : bool]
+                                      [lo : (Ref Bytes)] [hi : (Ref Bytes)]
+                                      [tm : (Ref SqlTable)] [lnc : i32] [add_hr : bool]
+                                      [pushed_p : (Ptr (OptionalBox SqlExpr))] [np : u64]
+                                      [eq_l_p : (Ptr (OptionalBox SqlExpr))]
+                                      [eq_r_p : (Ptr (OptionalBox SqlExpr))]
+                                      [sw_p : (Ptr bool)] [ne : u64] [drv_ei : i32] [drv_r_ci : i32]
+                                      [res_p : (Ptr (OptionalBox SqlExpr))] [ns : u64]
+                                      [chk_mask : u64] [full_mask : u64]
+                                      [right_sid : u64] [comb_sid : u64]
+                                      [left_rows : (Ref SqlResultRows)] [lr : u64]
+                                      [out : (Mut SqlResultRows)]) -> i32
+  (let ([emp-p (vec-new #:types ((OptionalBox SqlExpr)))]
+        [emp-l (vec-new #:types ((OptionalBox SqlExpr)))]
+        [emp-r (vec-new #:types ((OptionalBox SqlExpr)))]
+        [emp-s (vec-new #:types (bool))]
+        [emp-q (vec-new #:types ((OptionalBox SqlExpr)))])
+    (let-view ([(ps nps) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) pushed_p np emp-p)]
+               [(el nel) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) eq_l_p ne emp-l)]
+               [(er ner) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) eq_r_p ne emp-r)]
+               [(sw nsw) (raw-or-empty-slice #:types (bool) sw_p ne emp-s)]
+               [(sr nsr) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) res_p ns emp-q)])
+      (when (or (!= nps np) (!= nel ne) (!= ner ne) (!= nsw ne) (!= nsr ns)) (return 1))
+      (handle
+        (if (unsafe (ptr-null? tx_p))
+            (sql-exec-dp-inlj-probe! eng iid tid cid is_cpk lo hi tm lnc add_hr ps np el er sw ne drv_ei drv_r_ci
+                                     sr ns chk_mask full_mask right_sid comb_sid left_rows lr out)
+            (unsafe
+              (let ([ts (slice-from-raw-parts tx_p 1)])
+                (let-view #:mut ([tx (slice-at ts 0)])
+                  (sql-exec-dp-inlj-probe-tx! tx iid tid cid is_cpk lo hi tm lnc add_hr ps np el er sw ne drv_ei drv_r_ci
+                                              sr ns chk_mask full_mask right_sid comb_sid left_rows lr out)))))
+        [(XsEvalExpr co nc e rid hr row nr sid raw2 ov)
+         (mvcc_xs_eval_expr env outer cols_p co nc e rid hr (xs-row-ptr row nr) sid raw2 ov)]
+        [(XsEvalWhere co nc e rid hr row nr sid)
+         (mvcc_xs_eval_where env outer cols_p co nc e rid hr (xs-row-ptr row nr) sid)]
+        [(XsCmpExprAff co nc a ea b eb row nr sid)
+         (mvcc_xs_cmp_expr_aff outer cols_p co nc a ea b eb (xs-row-ptr row nr) sid)]
+        [(XsSetError code msg n) (mvcc_ae_cb_set_error env code (ddl-slice-ptr msg n) n)]))))
+
+(export-c (mvcc_xs_exec_dp_stream_hash [env : (Ptr u8)] [outer : (Ptr u8)] [cols_p : (Ptr u8)]
+                                       [eng : (Ref DbEngine)] [tx_p : (Ptr TxState)]
+                                       [tid : u32] [cid : i32] [tm : (Ref SqlTable)] [lnc : i32] [add_hr : bool]
+                                       [ht : (Mut SqlHashJoin)]
+                                       [pushed_p : (Ptr (OptionalBox SqlExpr))] [np : u64]
+                                       [eq_r_p : (Ptr (OptionalBox SqlExpr))] [ne : u64]
+                                       [res_p : (Ptr (OptionalBox SqlExpr))] [ns : u64]
+                                       [key_mask : u64] [full_mask : u64]
+                                       [right_sid : u64] [comb_sid : u64]
+                                       [left_rows : (Ref SqlResultRows)]
+                                       [out : (Mut SqlResultRows)]) -> i32
+  (let ([emp-p (vec-new #:types ((OptionalBox SqlExpr)))]
+        [emp-r (vec-new #:types ((OptionalBox SqlExpr)))]
+        [emp-q (vec-new #:types ((OptionalBox SqlExpr)))])
+    (let-view ([(ps nps) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) pushed_p np emp-p)]
+               [(er ner) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) eq_r_p ne emp-r)]
+               [(sr nsr) (raw-or-empty-slice #:types ((OptionalBox SqlExpr)) res_p ns emp-q)])
+      (when (or (!= nps np) (!= ner ne) (!= nsr ns)) (return 1))
+      (handle
+        (if (unsafe (ptr-null? tx_p))
+            (sql-exec-dp-stream-hash! eng tid cid tm lnc add_hr ht ps np er ne sr ns
+                                      key_mask full_mask right_sid comb_sid left_rows out)
+            (unsafe
+              (let ([ts (slice-from-raw-parts tx_p 1)])
+                (let-view #:mut ([tx (slice-at ts 0)])
+                  (sql-exec-dp-stream-hash-tx! tx tid cid tm lnc add_hr ht ps np er ne sr ns
+                                               key_mask full_mask right_sid comb_sid left_rows out)))))
+        [(XsEvalExpr co nc e rid hr row nr sid raw2 ov)
+         (mvcc_xs_eval_expr env outer cols_p co nc e rid hr (xs-row-ptr row nr) sid raw2 ov)]
+        [(XsEvalWhere co nc e rid hr row nr sid)
+         (mvcc_xs_eval_where env outer cols_p co nc e rid hr (xs-row-ptr row nr) sid)]
+        [(XsSetError code msg n) (mvcc_ae_cb_set_error env code (ddl-slice-ptr msg n) n)]
+        [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]))))

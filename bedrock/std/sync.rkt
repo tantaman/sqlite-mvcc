@@ -1,25 +1,28 @@
 #lang bedrock
 
-;; Safe OS Synchronization Primitives (`Mutex<T>` and `Condvar`) (`bedrock/std/sync`).
+;; Safe OS Synchronization Primitives (`Mutex<T>`, `ReentrantMutex<T>`, `RwLock<T>`,
+;; and `Condvar`) (`bedrock/std/sync`).
 ;;
-;; Encapsulates POSIX `pthread_mutex_t` / `pthread_cond_t` (with single-threaded
-;; freestanding WASM stubs and multi-threaded Racket reference-model shims) behind
-;; `bedrock/unsafe`, so all callers require ZERO `unsafe`:
+;; Encapsulates POSIX `pthread_mutex_t` / `PTHREAD_MUTEX_RECURSIVE` / `pthread_rwlock_t` /
+;; `pthread_cond_t` (with single-threaded freestanding WASM stubs and multi-threaded
+;; Racket reference-model shims) behind `bedrock/unsafe`, so all callers require ZERO `unsafe`:
 ;;   - `(Mutex T)` (`#:send` iff `T` is sendable, deterministic `#:drop`)
-;;   - `mutex-new`            : construct an owned `(Mutex T)` wrapping `val`
-;;   - `mutex-lock-view`      : scoped `define-view` locking `mu` and lending `(Mut T)`;
-;;                              unlocks deterministically via RAII `MutexLockToken` on
-;;                              normal exit, early `return`, and `#:abort` effects
-;;   - `mutex-lock-cond-view` : scoped `define-view` lending both `(Mut T)` and
-;;                              `(Mut MutexLockToken)` for `Condvar` waiting
-;;   - `mutex-with-lock`      : closure-based lock guard
-;;   - `mutex-with-lock-cond` : closure-based lock guard with `MutexLockToken`
-;;   - `mutex-try-with-lock`  : non-blocking trylock returning `default` if contended
+;;   - `mutex-new`, `mutex-lock-view`, `mutex-lock-cond-view`,
+;;     `mutex-with-lock`, `mutex-with-lock-cond`, `mutex-try-with-lock`
+;;   - `(ReentrantMutex T)` (`#:send` iff `T` is sendable, deterministic `#:drop`):
+;;     reentrant recursive lock lending `(Ref T)` to arbitrary same-thread nesting depth,
+;;     plus dynamically-checked non-overlapping `(Mut T)` access:
+;;     `rmutex-new`, `rmutex-lock-view`, `rmutex-with-lock`, `rmutex-try-with-lock`,
+;;     `rmutex-lock-mut-view`, `rmutex-with-mut`, `rmutex-try-with-mut`
+;;   - `(RwLock T)` (`#:send` iff `T` is sendable, deterministic `#:drop`):
+;;     multi-reader / exclusive-writer lock:
+;;     `rwlock-new`, `rwlock-read-view`, `rwlock-write-view`,
+;;     `rwlock-with-read`, `rwlock-with-write`, `rwlock-try-with-read`, `rwlock-try-with-write`
 ;;   - `Condvar` (`#:send`, deterministic `#:drop`):
 ;;     `condvar-new`, `condvar-wait!`, `condvar-timedwait-ns!`,
 ;;     `condvar-signal!`, `condvar-broadcast!`
 ;;
-;; Note: `MutexLockToken` is intentionally NOT `#:send`, and its constructor is private
+;; Note: RAII lock tokens are intentionally NOT `#:send`, and their constructors are private
 ;; to this module — statically preventing `condvar-wait!` from ever being called without
 ;; holding a locked `Mutex`.
 
@@ -27,6 +30,8 @@
 
 (provide Mutex
          MutexLockToken
+         ReentrantMutex
+         RwLock
          Condvar
          mutex-new
          mutex-lock-view
@@ -34,6 +39,20 @@
          mutex-with-lock
          mutex-with-lock-cond
          mutex-try-with-lock
+         rmutex-new
+         rmutex-lock-view
+         rmutex-with-lock
+         rmutex-try-with-lock
+         rmutex-lock-mut-view
+         rmutex-with-mut
+         rmutex-try-with-mut
+         rwlock-new
+         rwlock-read-view
+         rwlock-write-view
+         rwlock-with-read
+         rwlock-with-write
+         rwlock-try-with-read
+         rwlock-try-with-write
          condvar-new
          condvar-wait!
          condvar-timedwait-ns!
@@ -45,6 +64,22 @@
 (import-c (bedrock_mutex_lock [h : i64]) -> Unit)
 (import-c (bedrock_mutex_trylock [h : i64]) -> i32)
 (import-c (bedrock_mutex_unlock [h : i64]) -> Unit)
+
+(import-c (bedrock_rmutex_new) -> i64)
+(import-c (bedrock_rmutex_free [h : i64]) -> Unit)
+(import-c (bedrock_rmutex_lock [h : i64]) -> Unit)
+(import-c (bedrock_rmutex_trylock [h : i64]) -> i32)
+(import-c (bedrock_rmutex_unlock [h : i64]) -> Unit)
+
+(import-c (bedrock_rwlock_new) -> i64)
+(import-c (bedrock_rwlock_free [h : i64]) -> Unit)
+(import-c (bedrock_rwlock_rdlock [h : i64]) -> Unit)
+(import-c (bedrock_rwlock_tryrdlock [h : i64]) -> i32)
+(import-c (bedrock_rwlock_wrlock [h : i64]) -> Unit)
+(import-c (bedrock_rwlock_trywrlock [h : i64]) -> i32)
+(import-c (bedrock_rwlock_unlock [h : i64]) -> Unit)
+
+(import-c (bedrock_sync_trap [code : i32]) -> Never)
 
 (import-c (bedrock_cond_new) -> i64)
 (import-c (bedrock_cond_free [h : i64]) -> Unit)
@@ -183,3 +218,288 @@
 
 (define-fn (condvar-broadcast! [cv : (Ref Condvar)]) -> Unit
   (bedrock_cond_broadcast (field cv raw)))
+
+;; ============================================================================
+;; ReentrantMutex<T> — Recursive same-thread lock with sound borrow discipline
+;; ============================================================================
+
+;; Dynamically tracks active borrows while the recursive mutex is held by its owner
+;; thread (protected by the mutex itself, so zero data races).
+(define-struct RMutexState #:layout c
+  [refs       : u64]
+  [mut-active : u64])
+
+(define-struct RMutexReadToken #:layout c #:drop rmutex-read-token-drop
+  [raw   : i64]
+  [state : (Ptr RMutexState)])
+
+(define-fn (rmutex-read-token-drop [tok : (Mut RMutexReadToken)]) -> Unit
+  (unsafe
+    (let ([h  (field tok raw)]
+          [sp (field tok state)])
+      (when (!= h 0)
+        (set-field! tok raw 0)
+        (set-field! tok state (null-ptr RMutexState))
+        (unless (ptr-null? sp)
+          (let ([st (ptr-read sp)])
+            (when (> (field st refs) 0)
+              (ptr-write! sp (RMutexState (- (field st refs) 1) (field st mut-active))))))
+        (bedrock_rmutex_unlock h)))))
+
+(define-struct RMutexMutToken #:layout c #:drop rmutex-mut-token-drop
+  [raw   : i64]
+  [state : (Ptr RMutexState)])
+
+(define-fn (rmutex-mut-token-drop [tok : (Mut RMutexMutToken)]) -> Unit
+  (unsafe
+    (let ([h  (field tok raw)]
+          [sp (field tok state)])
+      (when (!= h 0)
+        (set-field! tok raw 0)
+        (set-field! tok state (null-ptr RMutexState))
+        (unless (ptr-null? sp)
+          (ptr-write! sp (RMutexState 0 0)))
+        (bedrock_rmutex_unlock h)))))
+
+(define-struct ReentrantMutex #:forall (T) #:layout c #:drop rmutex-drop #:send
+  [raw   : i64]
+  [state : (Ptr RMutexState)]
+  [val   : (Ptr T)])
+
+(define-fn (rmutex-drop #:forall (T) [rm : (Mut (ReentrantMutex T))]) -> Unit
+  (unsafe
+    (let ([p  (field rm val)]
+          [sp (field rm state)]
+          [h  (field rm raw)])
+      (set-field! rm val (null-ptr T))
+      (set-field! rm state (null-ptr RMutexState))
+      (set-field! rm raw 0)
+      (unless (ptr-null? p)
+        (ptr-drop! p)
+        (ptr-free! p))
+      (unless (ptr-null? sp)
+        (ptr-free! sp))
+      (when (!= h 0)
+        (bedrock_rmutex_free h)))))
+
+(define-fn (rmutex-new #:forall (T) [val : T]) -> (ReentrantMutex T)
+  (unsafe
+    (let ([p  (ptr-alloc T 1)]
+          [sp (ptr-alloc RMutexState 1)]
+          [h  (bedrock_rmutex_new)])
+      (ptr-write! p val)
+      (ptr-write! sp (RMutexState 0 0))
+      (ReentrantMutex h sp p))))
+
+(define-view (rmutex-lock-view #:forall (T) [rm : (Ref (ReentrantMutex T))])
+  -> [val : (Ref T)]
+  (unsafe
+    (let ([h  (field rm raw)]
+          [sp (field rm state)])
+      (bedrock_rmutex_lock h)
+      (let ([st (ptr-read sp)])
+        (when (!= (field st mut-active) 0)
+          (bedrock_rmutex_unlock h)
+          (bedrock_sync_trap 1))
+        (ptr-write! sp (RMutexState (+ (field st refs) 1) 0))
+        (let ([_tok (RMutexReadToken h sp)]
+              [s    (slice-from-raw-parts (field rm val) 1)])
+          (let-view ([r (slice-at s 0)])
+            (yield r)))))))
+
+(define-fn (rmutex-with-lock #:forall (T R)
+                             [rm : (Ref (ReentrantMutex T))]
+                             [f  : (Fn ([val : (Ref T)]) -> R)]) -> R
+  (unsafe
+    (let ([h  (field rm raw)]
+          [sp (field rm state)])
+      (bedrock_rmutex_lock h)
+      (let ([st (ptr-read sp)])
+        (when (!= (field st mut-active) 0)
+          (bedrock_rmutex_unlock h)
+          (bedrock_sync_trap 1))
+        (ptr-write! sp (RMutexState (+ (field st refs) 1) 0))
+        (let ([_tok (RMutexReadToken h sp)]
+              [s    (slice-from-raw-parts (field rm val) 1)])
+          (let-view ([r (slice-at s 0)])
+            (f r)))))))
+
+(define-fn (rmutex-try-with-lock #:forall (T R)
+                                 [rm      : (Ref (ReentrantMutex T))]
+                                 [f       : (Fn ([val : (Ref T)]) -> R)]
+                                 [default : R]) -> R
+  (unsafe
+    (let ([h  (field rm raw)]
+          [sp (field rm state)])
+      (if (= (bedrock_rmutex_trylock h) 0)
+          default
+          (let ([st (ptr-read sp)])
+            (if (!= (field st mut-active) 0)
+                (begin
+                  (bedrock_rmutex_unlock h)
+                  default)
+                (begin
+                  (ptr-write! sp (RMutexState (+ (field st refs) 1) 0))
+                  (let ([_tok (RMutexReadToken h sp)]
+                        [s    (slice-from-raw-parts (field rm val) 1)])
+                    (let-view ([r (slice-at s 0)])
+                      (f r))))))))))
+
+(define-view (rmutex-lock-mut-view #:forall (T) [rm : (Ref (ReentrantMutex T))])
+  -> [val : (Mut T)]
+  (unsafe
+    (let ([h  (field rm raw)]
+          [sp (field rm state)])
+      (bedrock_rmutex_lock h)
+      (let ([st (ptr-read sp)])
+        (when (or (!= (field st refs) 0) (!= (field st mut-active) 0))
+          (bedrock_rmutex_unlock h)
+          (bedrock_sync_trap 2))
+        (ptr-write! sp (RMutexState 0 1))
+        (let ([_tok (RMutexMutToken h sp)]
+              [s    (slice-from-raw-parts (field rm val) 1)])
+          (let-view #:mut ([r (slice-at s 0)])
+            (yield r)))))))
+
+(define-fn (rmutex-with-mut #:forall (T R)
+                            [rm : (Ref (ReentrantMutex T))]
+                            [f  : (Fn ([val : (Mut T)]) -> R)]) -> R
+  (unsafe
+    (let ([h  (field rm raw)]
+          [sp (field rm state)])
+      (bedrock_rmutex_lock h)
+      (let ([st (ptr-read sp)])
+        (when (or (!= (field st refs) 0) (!= (field st mut-active) 0))
+          (bedrock_rmutex_unlock h)
+          (bedrock_sync_trap 2))
+        (ptr-write! sp (RMutexState 0 1))
+        (let ([_tok (RMutexMutToken h sp)]
+              [s    (slice-from-raw-parts (field rm val) 1)])
+          (let-view #:mut ([r (slice-at s 0)])
+            (f r)))))))
+
+(define-fn (rmutex-try-with-mut #:forall (T R)
+                                [rm      : (Ref (ReentrantMutex T))]
+                                [f       : (Fn ([val : (Mut T)]) -> R)]
+                                [default : R]) -> R
+  (unsafe
+    (let ([h  (field rm raw)]
+          [sp (field rm state)])
+      (if (= (bedrock_rmutex_trylock h) 0)
+          default
+          (let ([st (ptr-read sp)])
+            (if (or (!= (field st refs) 0) (!= (field st mut-active) 0))
+                (begin
+                  (bedrock_rmutex_unlock h)
+                  default)
+                (begin
+                  (ptr-write! sp (RMutexState 0 1))
+                  (let ([_tok (RMutexMutToken h sp)]
+                        [s    (slice-from-raw-parts (field rm val) 1)])
+                    (let-view #:mut ([r (slice-at s 0)])
+                      (f r))))))))))
+
+;; ============================================================================
+;; RwLock<T> — Multi-reader / exclusive-writer OS read-write lock
+;; ============================================================================
+
+;; RAII unlock guard — NOT `#:send`, private constructor.
+(define-struct RwLockToken #:layout c #:drop rwlock-token-drop
+  [raw : i64])
+
+(define-fn (rwlock-token-drop [tok : (Mut RwLockToken)]) -> Unit
+  (let ([h (field tok raw)])
+    (when (!= h 0)
+      (set-field! tok raw 0)
+      (bedrock_rwlock_unlock h))))
+
+(define-struct RwLock #:forall (T) #:layout c #:drop rwlock-drop #:send
+  [raw : i64]
+  [val : (Ptr T)])
+
+(define-fn (rwlock-drop #:forall (T) [rw : (Mut (RwLock T))]) -> Unit
+  (unsafe
+    (let ([p (field rw val)]
+          [h (field rw raw)])
+      (set-field! rw val (null-ptr T))
+      (set-field! rw raw 0)
+      (unless (ptr-null? p)
+        (ptr-drop! p)
+        (ptr-free! p))
+      (when (!= h 0)
+        (bedrock_rwlock_free h)))))
+
+(define-fn (rwlock-new #:forall (T) [val : T]) -> (RwLock T)
+  (unsafe
+    (let ([p (ptr-alloc T 1)]
+          [h (bedrock_rwlock_new)])
+      (ptr-write! p val)
+      (RwLock h p))))
+
+(define-view (rwlock-read-view #:forall (T) [rw : (Ref (RwLock T))])
+  -> [val : (Ref T)]
+  (unsafe
+    (let ([h (field rw raw)])
+      (bedrock_rwlock_rdlock h)
+      (let ([_tok (RwLockToken h)]
+            [s    (slice-from-raw-parts (field rw val) 1)])
+        (let-view ([r (slice-at s 0)])
+          (yield r))))))
+
+(define-view (rwlock-write-view #:forall (T) [rw : (Ref (RwLock T))])
+  -> [val : (Mut T)]
+  (unsafe
+    (let ([h (field rw raw)])
+      (bedrock_rwlock_wrlock h)
+      (let ([_tok (RwLockToken h)]
+            [s    (slice-from-raw-parts (field rw val) 1)])
+        (let-view #:mut ([r (slice-at s 0)])
+          (yield r))))))
+
+(define-fn (rwlock-with-read #:forall (T R)
+                             [rw : (Ref (RwLock T))]
+                             [f  : (Fn ([val : (Ref T)]) -> R)]) -> R
+  (unsafe
+    (let ([h (field rw raw)])
+      (bedrock_rwlock_rdlock h)
+      (let ([_tok (RwLockToken h)]
+            [s    (slice-from-raw-parts (field rw val) 1)])
+        (let-view ([r (slice-at s 0)])
+          (f r))))))
+
+(define-fn (rwlock-with-write #:forall (T R)
+                              [rw : (Ref (RwLock T))]
+                              [f  : (Fn ([val : (Mut T)]) -> R)]) -> R
+  (unsafe
+    (let ([h (field rw raw)])
+      (bedrock_rwlock_wrlock h)
+      (let ([_tok (RwLockToken h)]
+            [s    (slice-from-raw-parts (field rw val) 1)])
+        (let-view #:mut ([r (slice-at s 0)])
+          (f r))))))
+
+(define-fn (rwlock-try-with-read #:forall (T R)
+                                 [rw      : (Ref (RwLock T))]
+                                 [f       : (Fn ([val : (Ref T)]) -> R)]
+                                 [default : R]) -> R
+  (unsafe
+    (let ([h (field rw raw)])
+      (if (= (bedrock_rwlock_tryrdlock h) 0)
+          default
+          (let ([_tok (RwLockToken h)]
+                [s    (slice-from-raw-parts (field rw val) 1)])
+            (let-view ([r (slice-at s 0)])
+              (f r)))))))
+
+(define-fn (rwlock-try-with-write #:forall (T R)
+                                  [rw      : (Ref (RwLock T))]
+                                  [f       : (Fn ([val : (Mut T)]) -> R)]
+                                  [default : R]) -> R
+  (unsafe
+    (let ([h (field rw raw)])
+      (if (= (bedrock_rwlock_trywrlock h) 0)
+          default
+          (let ([_tok (RwLockToken h)]
+                [s    (slice-from-raw-parts (field rw val) 1)])
+            (let-view #:mut ([r (slice-at s 0)])
+              (f r)))))))

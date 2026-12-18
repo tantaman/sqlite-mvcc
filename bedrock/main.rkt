@@ -34,6 +34,10 @@
  define-union
  define-effect
  define-const
+ define-enum
+ define-static
+ define-thread-local
+ define-dispatch-table
  define-fn
  define-view
  export-c
@@ -43,13 +47,16 @@
 
  ;; Types, passing modes, and built-in effects
  u8 u16 u32 u64 i8 i16 i32 i64 bool f64 Unit Never
- Ref Mut Array Simd Slice Ptr Box Shared Arena In AtomicU64 AtomicPtr Actor Fn
+ Ref Mut Array Simd Slice Ptr Box Shared Arena In AtomicU64 AtomicPtr MaybeUninit Actor Fn CFn
  -> :
  Suspend SuspendWait
 
  ;; Kernel control, view, and concurrency forms
  var return while break continue
- let-view with-view use-view for-index loop recur perform handle match if-let when-let
+ let-view with-view use-view for-index loop recur perform handle match switch if-let when-let
+ dispatch tail-dispatch tail-call
+ static-ref tls-get tls-set!
+ cfn-null cfn-null? cfn-ref
  defer assert ignore with-arena with-epoch on @ sizeof
 
  ;; Struct, array, slice, and view operations
@@ -78,6 +85,7 @@
  load-le load-be store-le! store-be!
  deref mut-set! swap!
  box-new box-unbox
+ maybe-uninit-uninit maybe-uninit-new maybe-uninit-write!
  share shared-clone shared-ref-count retain epoch-load epoch-retire
  arena-alloc arena-alloc-slice
  atomic-u64-new atomic-load atomic-store! atomic-fetch-add! atomic-fetch-sub! atomic-cas!
@@ -96,11 +104,14 @@
 
 (define-kernel-stubs
   u8 u16 u32 u64 i8 i16 i32 i64 bool f64 Unit Never
-  Ref Mut Array Simd Slice Ptr Box Shared Arena In AtomicU64 AtomicPtr Actor Fn
+  Ref Mut Array Simd Slice Ptr Box Shared Arena In AtomicU64 AtomicPtr MaybeUninit Actor Fn CFn
   -> :
   Suspend SuspendWait
   var return while break continue
-  let-view use-view for-index loop recur perform handle match
+  let-view use-view for-index loop recur perform handle match switch
+  dispatch tail-dispatch tail-call
+  static-ref tls-get tls-set!
+  cfn-null cfn-null? cfn-ref
   defer assert ignore with-arena with-epoch on @ sizeof
   field set-field! replace-field!
   array-make array-repeat array-ref array-set!
@@ -125,6 +136,7 @@
   load-le load-be store-le! store-be!
   deref mut-set! swap!
   box-new box-unbox
+  maybe-uninit-uninit maybe-uninit-new maybe-uninit-write!
   share shared-clone shared-ref-count retain epoch-load epoch-retire
   arena-alloc arena-alloc-slice
   atomic-u64-new atomic-load atomic-store! atomic-fetch-add! atomic-fetch-sub! atomic-cas!
@@ -169,8 +181,9 @@
        (case (syntax-e step-stx)
          [(shared-deref) (quasisyntax/loc step-stx (shared-deref #,cur-stx))]
          [(box-deref)    (quasisyntax/loc step-stx (box-deref #,cur-stx))]
-         [(in-deref)     (quasisyntax/loc step-stx (in-deref #,cur-stx))]
-         [(array-slice)  (quasisyntax/loc step-stx (array-slice #,cur-stx))]
+         [(in-deref)           (quasisyntax/loc step-stx (in-deref #,cur-stx))]
+         [(maybe-uninit-deref) (quasisyntax/loc step-stx (maybe-uninit-deref #,cur-stx))]
+         [(array-slice)        (quasisyntax/loc step-stx (array-slice #,cur-stx))]
          [else           (quasisyntax/loc step-stx (field #,cur-stx #,step-stx))])]
       [else
        (define sl (syntax->list step-stx))
@@ -193,6 +206,10 @@
           (unless (null? args)
             (raise-syntax-error 'with-view "`(in-deref)` step takes no extra arguments" stx step-stx))
           (quasisyntax/loc step-stx (in-deref #,cur-stx))]
+         [(maybe-uninit-deref)
+          (unless (null? args)
+            (raise-syntax-error 'with-view "`(maybe-uninit-deref)` step takes no extra arguments" stx step-stx))
+          (quasisyntax/loc step-stx (maybe-uninit-deref #,cur-stx))]
          [(array-slice)
           (unless (null? args)
             (raise-syntax-error 'with-view "`(array-slice)` step takes no extra arguments" stx step-stx))
@@ -223,7 +240,7 @@
     (cond
       [(identifier? step-stx)
        (case (syntax-e step-stx)
-         [(shared-deref box-deref in-deref array-slice) #f]
+         [(shared-deref box-deref in-deref maybe-uninit-deref array-slice) #f]
          [else step-stx])]
       [else
        (define sl (syntax->list step-stx))

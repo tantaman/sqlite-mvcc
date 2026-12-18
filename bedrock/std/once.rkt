@@ -22,7 +22,7 @@
          once-box-with-ref
          once-box-with-mut)
 
-(define-struct OnceBox #:forall (T) #:layout c #:drop once-box-drop #:send
+(define-struct OnceBox #:forall (T) #:layout c #:drop once-box-drop #:send #:static-zero
   [ptr : (AtomicPtr T)])
 
 (define-fn (once-box-drop #:forall (T) [cell : (Mut (OnceBox T))]) -> Unit

@@ -1239,6 +1239,12 @@ BEDROCK
   [a : u64]
   [b : u64])
 
+;; >16-byte non-packed owned struct (passed by indirect pointer -> gets align 8 dereferenceable(24))
+(define-struct AlignedBig #:layout c
+  [a : u64]
+  [b : u64]
+  [c : u64])
+
 ;; Packed struct containing a nested C struct -> transitively exposes PackedInner, u64, i16 as packed!
 (define-struct PackedInner #:layout c
   [x : u64]
@@ -1269,6 +1275,9 @@ BEDROCK
 
 (define-fn (take-owned-aligned [r : AlignedRec]) -> u64 #:inline never
   (+ (field r a) (field r b)))
+
+(define-fn (take-owned-big [r : AlignedBig]) -> u64 #:inline never
+  (+ (+ (field r a) (field r b)) (field r c)))
 
 (define-fn (read-u32 [p : (Ref u32)]) -> u32 #:inline never
   (deref p))
@@ -1304,7 +1313,8 @@ BEDROCK
     (let* ([s1 (forward-nc rec)]
            [s2 (capture-transitive rec)]
            [s3 (capture-via-view rec)]
-           [s4 (take-owned-aligned rec)]
+           [s4 (+ (take-owned-aligned rec)
+                  (take-owned-big (AlignedBig x (+ x 1) (+ x 2))))]
            [u1 (zext u64 (read-u32 y))]
            [u2 (zext u64 (capture-via-import y))]
            [p1 (let-view ([pi (field po inner)]) (read-packed-inner pi))]
@@ -1512,8 +1522,9 @@ BEDROCK
                        (not (regexp-match? #px"\\bnocapture\\b" (or (facts-fn-header "capture_via_import") "nocapture")))))
 
       ;; 1b: align N on non-packed params vs packed exclusion
-      (check-true "1b: non-packed Ref/Mut/owned-aggregate params get align N"
-                  (and (regexp-match? #px"align 8 dereferenceable\\(16\\)" (or (facts-fn-header "take_owned_aligned") ""))
+      (check-true "1b: non-packed Ref/Mut/owned-aggregate params get align N (and <=16B copyable structs pass in regs)"
+                  (and (regexp-match? #px"align 8 dereferenceable\\(24\\)" (or (facts-fn-header "take_owned_big") ""))
+                       (regexp-match? #px"i64 noundef %p\\.r__w0" (or (facts-fn-header "take_owned_aligned") ""))
                        (regexp-match? #px"align 4 dereferenceable\\(4\\)" (or (facts-fn-header "read_u32") ""))))
       (check-true "1b: types inside #:layout packed struct (direct or transitive) do NOT get align N on params"
                   (and (regexp-match? #px"nonnull dereferenceable\\(16\\)" (or (facts-fn-header "read_packed_inner") ""))

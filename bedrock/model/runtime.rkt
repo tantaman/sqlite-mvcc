@@ -90,7 +90,9 @@
 
  ;; Structs, unions, arrays, slices, byte loads/stores
  (struct-out br:struct)
+ (struct-out br:cunion)
  br:make-struct
+ br:make-cunion
  br:field-ref
  br:field-set!
  br:field-view-mut
@@ -146,6 +148,13 @@
  br:box-new
  br:box-deref
  br:box-unbox
+ (struct-out br:maybe-uninit)
+ br:maybe-uninit-uninit
+ br:maybe-uninit-new
+ br:maybe-uninit-write!
+ br:maybe-uninit-deref
+ br:maybe-uninit-take!
+ br:maybe-uninit-drop-in-place!
  (struct-out br:arena)
  (struct-out br:in)
  br:with-arena
@@ -179,6 +188,8 @@
  (struct-out br:ptr)
  br:null-ptr
  br:ptr-null?
+ br:cfn-null?
+ br:cfn-call
  br:ptr-add
  br:ptr-read
  br:ptr-write!
@@ -367,6 +378,8 @@
        (br:trap 'type-mismatch "cannot overwrite struct of different shape"))
      (for ([i (in-range (vector-length dv))])
        (vector-set! dv i (vector-ref sv i)))]
+    [(and (br:cunion? dest) (br:cunion? v))
+     (bytes-copy! (br:cunion-bytes dest) 0 (br:cunion-bytes v))]
     [(and (br:array? dest) (br:array? v))
      (define dv (br:array-values dest))
      (define sv (br:array-values v))
@@ -423,6 +436,15 @@
                       #f
                       #f
                       #f)))]
+    [(br:cunion? v)
+     (br:cunion (br:cunion-type-name v)
+                (bytes-copy (br:cunion-bytes v))
+                (br:cunion-field-specs v))]
+    [(br:maybe-uninit? v)
+     (br:maybe-uninit (br:maybe-uninit-init? v)
+                      (if (br:maybe-uninit-init? v)
+                          (br:copy-if-plain (br:maybe-uninit-val v))
+                          #f))]
     [(br:union? v)
      (when (br:union-dropped? v)
        (br:trap 'use-after-drop (format "use of dropped union ~a" (br:union-type-name v))))
@@ -918,33 +940,134 @@
     (br:trap 'missing-field (format "struct ~a has no field ~a" (br:struct-type-name s) field-name)))
   idx)
 
+(struct br:cunion (type-name bytes field-specs) #:transparent)
+
+(define (cunion-spec-size spec)
+  (match spec
+    [(list 'int w _) (quotient w 8)]
+    [(list 'f64) 8]
+    [(list 'array elem n) (* (cunion-spec-size elem) n)]
+    [_ 8]))
+
+(define (cunion-read-spec bs off spec)
+  (match spec
+    [(list 'int 8 s?)
+     (define b (bytes-ref bs off))
+     (if (and s? (>= b 128)) (- b 256) b)]
+    [(list 'int w s?)
+     (integer-bytes->integer bs s? #f off (+ off (quotient w 8)))]
+    [(list 'f64)
+     (floating-point-bytes->real bs #f off (+ off 8))]
+    [(list 'array elem n)
+     (define esz (cunion-spec-size elem))
+     (define v (make-vector n))
+     (for ([i (in-range n)])
+       (vector-set! v i (cunion-read-spec bs (+ off (* i esz)) elem)))
+     (br:make-array v)]
+    [_ 0]))
+
+(define (cunion-write-spec! bs off spec val)
+  (define v (br:read-val val))
+  (match spec
+    [(list 'int 8 _)
+     (bytes-set! bs off (bitwise-and v #xff))]
+    [(list 'int w s?)
+     (define n (quotient w 8))
+     (integer->integer-bytes (br:wrap-int v w s?) n s? #f bs off)]
+    [(list 'f64)
+     (real->floating-point-bytes (exact->inexact v) 8 #f bs off)]
+    [(list 'array elem n)
+     (define esz (cunion-spec-size elem))
+     (define vec (br:array-values v))
+     (for ([i (in-range n)])
+       (cunion-write-spec! bs (+ off (* i esz)) elem (vector-ref vec i)))]
+    [_ (void)]))
+
+(define (br:make-cunion type-name field-specs field-name val)
+  (define max-sz
+    (for/fold ([m 1]) ([(k spec) (in-hash field-specs)])
+      (max m (cunion-spec-size (car spec)))))
+  (define bs (make-bytes max-sz 0))
+  (define sp (hash-ref field-specs field-name #f))
+  (unless sp
+    (br:trap 'missing-field (format "union struct ~a has no field ~a" type-name field-name)))
+  (cunion-write-spec! bs 0 (car sp) val)
+  (br:cunion type-name bs field-specs))
+
+(define (struct-find-cunion-field s field-name)
+  (check-struct-alive! s)
+  (define vals (br:struct-values s))
+  (for/or ([v (in-vector vals)])
+    (and (br:cunion? v)
+         (hash-has-key? (br:cunion-field-specs v) field-name)
+         v)))
+
 (define (br:field-ref target field-name)
   (define s (br:read-val target))
-  (define idx (struct-field-index s field-name))
-  (vector-ref (br:struct-values s) idx))
+  (cond
+    [(br:cunion? s)
+     (define sp (hash-ref (br:cunion-field-specs s) field-name #f))
+     (unless sp
+       (br:trap 'missing-field (format "union struct ~a has no field ~a" (br:cunion-type-name s) field-name)))
+     (cunion-read-spec (br:cunion-bytes s) 0 (car sp))]
+    [(and (br:struct? s) (not (hash-has-key? (br:struct-field-map s) field-name)))
+     (define cu (struct-find-cunion-field s field-name))
+     (if cu
+         (br:field-ref cu field-name)
+         (begin (struct-field-index s field-name) (void)))]
+    [else
+     (define idx (struct-field-index s field-name))
+     (vector-ref (br:struct-values s) idx)]))
 
 (define (br:field-set! target field-name val [return-old? #f])
   (define s (br:read-val target))
-  (define idx (struct-field-index s field-name))
-  (define nv (br:copy-if-plain (br:read-val val)))
-  ;; As in lower.rkt's e-set-field, evaluate the replacement first, then
-  ;; release the previous owner before overwriting the field. Otherwise a
-  ;; replaced vector of shared handles keeps its file and SHM pins alive.
-  (define old (vector-ref (br:struct-values s) idx))
-  (when (and (not return-old?) (br:value-is-resource? old) (not (br:already-dropped? old)))
-    (br:drop! old))
-  (vector-set! (br:struct-values s) idx nv)
-  (if return-old? old (void)))
+  (cond
+    [(br:cunion? s)
+     (define sp (hash-ref (br:cunion-field-specs s) field-name #f))
+     (unless sp
+       (br:trap 'missing-field (format "union struct ~a has no field ~a" (br:cunion-type-name s) field-name)))
+     (define old (if return-old? (cunion-read-spec (br:cunion-bytes s) 0 (car sp)) (void)))
+     (cunion-write-spec! (br:cunion-bytes s) 0 (car sp) val)
+     (if return-old? old (void))]
+    [(and (br:struct? s) (not (hash-has-key? (br:struct-field-map s) field-name)))
+     (define cu (struct-find-cunion-field s field-name))
+     (if cu
+         (br:field-set! cu field-name val return-old?)
+         (begin (struct-field-index s field-name) (void)))]
+    [else
+     (define idx (struct-field-index s field-name))
+     (define nv (br:copy-if-plain (br:read-val val)))
+     ;; As in lower.rkt's e-set-field, evaluate the replacement first, then
+     ;; release the previous owner before overwriting the field. Otherwise a
+     ;; replaced vector of shared handles keeps its file and SHM pins alive.
+     (define old (vector-ref (br:struct-values s) idx))
+     (when (and (not return-old?) (br:value-is-resource? old) (not (br:already-dropped? old)))
+       (br:drop! old))
+     (vector-set! (br:struct-values s) idx nv)
+     (if return-old? old (void))]))
 
 (define (br:field-view-mut target field-name)
   (define s (br:read-val target))
-  (define idx (struct-field-index s field-name))
-  (br:mut (lambda ()
-            (check-struct-alive! s)
-            (vector-ref (br:struct-values s) idx))
-          (lambda (v)
-            (check-struct-alive! s)
-            (vector-set! (br:struct-values s) idx (br:copy-if-plain (br:read-val v))))))
+  (cond
+    [(br:cunion? s)
+     (define sp (hash-ref (br:cunion-field-specs s) field-name #f))
+     (unless sp
+       (br:trap 'missing-field (format "union struct ~a has no field ~a" (br:cunion-type-name s) field-name)))
+     (br:mut (lambda () (cunion-read-spec (br:cunion-bytes s) 0 (car sp)))
+             (lambda (v) (cunion-write-spec! (br:cunion-bytes s) 0 (car sp) v)))]
+    [(and (br:struct? s) (not (hash-has-key? (br:struct-field-map s) field-name)))
+     (define cu (struct-find-cunion-field s field-name))
+     (if cu
+         (br:field-view-mut cu field-name)
+         (begin (struct-field-index s field-name) (void)))]
+    [else
+     (define idx (struct-field-index s field-name))
+     (br:mut (lambda ()
+               (check-struct-alive! s)
+               (vector-ref (br:struct-values s) idx))
+             (lambda (v)
+               (check-struct-alive! s)
+               (vector-set! (br:struct-values s) idx (br:copy-if-plain (br:read-val v)))))]))
 
 ;; --- Tagged Unions ---
 
@@ -1603,6 +1726,88 @@
   (set-br:box-val! bx #f)
   v)
 
+;; --- MaybeUninit ---
+
+(struct br:maybe-uninit (init? val) #:mutable #:transparent)
+
+(define (br:maybe-uninit-uninit)
+  (br:maybe-uninit #f #f))
+
+(define (br:maybe-uninit-new val)
+  (br:maybe-uninit #t (br:copy-if-plain (br:read-val val))))
+
+(define (br:ensure-maybe-uninit! slot write-ok?)
+  (cond
+    [(br:maybe-uninit? slot) slot]
+    [(br:mut? slot)
+     (define cur ((br:mut-getter slot)))
+     (cond
+       [(br:maybe-uninit? cur) cur]
+       [(and write-ok? (eq? cur #f))
+        (define fresh (br:maybe-uninit #f #f))
+        ((br:mut-setter slot) fresh)
+        fresh]
+       [(eq? cur #f)
+        (br:trap 'uninit-read "access to uninitialized MaybeUninit slot")]
+       [else
+        (br:trap 'type-mismatch (format "expected MaybeUninit, got ~v" cur))])]
+    [(box? slot)
+     (define cur (unbox slot))
+     (cond
+       [(br:maybe-uninit? cur) cur]
+       [(and write-ok? (eq? cur #f))
+        (define fresh (br:maybe-uninit #f #f))
+        (set-box! slot fresh)
+        fresh]
+       [(eq? cur #f)
+        (br:trap 'uninit-read "access to uninitialized MaybeUninit slot")]
+       [else
+        (br:trap 'type-mismatch (format "expected MaybeUninit, got ~v" cur))])]
+    [(eq? slot #f)
+     (br:trap 'uninit-read "access to uninitialized MaybeUninit slot")]
+    [else
+     (br:trap 'type-mismatch (format "expected MaybeUninit, got ~v" slot))]))
+
+(define (br:maybe-uninit-write! slot val)
+  (define mu (br:ensure-maybe-uninit! slot #t))
+  (set-br:maybe-uninit-val! mu (br:copy-if-plain (br:read-val val)))
+  (set-br:maybe-uninit-init?! mu #t)
+  (void))
+
+(define (br:maybe-uninit-deref slot [mut? #f])
+  (define mu (br:ensure-maybe-uninit! slot #f))
+  (unless (br:maybe-uninit-init? mu)
+    (br:trap 'uninit-read "maybe-uninit-deref on uninitialized MaybeUninit"))
+  (if mut?
+      (br:mut (lambda ()
+                (unless (br:maybe-uninit-init? mu)
+                  (br:trap 'uninit-read "read of uninitialized MaybeUninit"))
+                (br:maybe-uninit-val mu))
+              (lambda (v)
+                (set-br:maybe-uninit-val! mu (br:copy-if-plain (br:read-val v)))
+                (set-br:maybe-uninit-init?! mu #t)))
+      (br:maybe-uninit-val mu)))
+
+(define (br:maybe-uninit-take! slot)
+  (define mu (br:ensure-maybe-uninit! slot #f))
+  (unless (br:maybe-uninit-init? mu)
+    (br:trap 'uninit-read "maybe-uninit-take! on uninitialized MaybeUninit"))
+  (define v (br:maybe-uninit-val mu))
+  (set-br:maybe-uninit-init?! mu #f)
+  (set-br:maybe-uninit-val! mu #f)
+  v)
+
+(define (br:maybe-uninit-drop-in-place! slot)
+  (define mu (br:ensure-maybe-uninit! slot #f))
+  (unless (br:maybe-uninit-init? mu)
+    (br:trap 'uninit-read "maybe-uninit-drop-in-place! on uninitialized MaybeUninit"))
+  (define v (br:maybe-uninit-val mu))
+  (set-br:maybe-uninit-init?! mu #f)
+  (set-br:maybe-uninit-val! mu #f)
+  (when (and (br:value-is-resource? v) (not (br:already-dropped? v)))
+    (br:drop! v))
+  (void))
+
 ;; --- Arenas (with-arena / In) ---
 
 (struct br:arena (region alive? entries) #:mutable #:transparent)
@@ -1847,6 +2052,17 @@
   (or (not v)
       (and (br:ptr? v) (not (br:ptr-base v)) (zero? (br:ptr-offset v)))))
 
+(define (br:cfn-null? fp)
+  (not (br:read-val fp)))
+
+(define (br:cfn-call fp . args)
+  (define f (br:read-val fp))
+  (unless f
+    (br:trap 'null-fn-ptr "cfn-call: null function pointer call"))
+  (unless (procedure? f)
+    (br:trap 'type-mismatch (format "cfn-call expected CFn procedure, got ~v" f)))
+  (apply f args))
+
 (define (br:ptr-add p n)
   (define v (br:read-val p))
   (define delta (br:read-val n))
@@ -1974,11 +2190,14 @@
         (br:ptr-alloc n init-val))
       (br:null-ptr)))
 
-(define (br:ptr-alloc-uninit count)
+(define (br:ptr-alloc-uninit count [init-thunk #f])
   (define n (br:read-val count))
   (when (< n 0)
     (br:trap 'bounds (format "ptr-alloc-uninit negative count: ~a" n)))
-  (define base (make-vector (max 1 n) #f))
+  (define base
+    (if init-thunk
+        (build-vector (max 1 n) (lambda (_) (init-thunk)))
+        (make-vector (max 1 n) #f)))
   (hash-set! allocated-bases base #t)
   (br:ptr base 0))
 
@@ -2498,7 +2717,276 @@
 (define sync-table-sem (make-semaphore 1))
 (define sync-next-id 1)
 (define sync-mutexes (make-hasheqv)) ;; id -> semaphore(1)
+(define sync-rmutexes (make-hasheqv)) ;; id -> model-rmutex
+(define sync-rwlocks (make-hasheqv))  ;; id -> model-rwlock
 (define sync-conds   (make-hasheqv)) ;; id -> (box (listof semaphore))
+
+(struct model-rmutex (sem owner depth) #:mutable)
+(struct model-rwlock (readers writer-active? reader-waiters writer-waiters) #:mutable)
+
+(define (model-rmutex-new)
+  (call-with-semaphore sync-table-sem
+    (lambda ()
+      (define id (sync-alloc-id!))
+      (hash-set! sync-rmutexes id (model-rmutex (make-semaphore 1) #f 0))
+      id)))
+
+(define (model-rmutex-free h)
+  (call-with-semaphore sync-table-sem
+    (lambda () (hash-remove! sync-rmutexes h)))
+  (void))
+
+(define (model-rmutex-lock h)
+  (define me (current-thread))
+  (define st (call-with-semaphore sync-table-sem (lambda () (hash-ref sync-rmutexes h #f))))
+  (when st
+    (define acquired?
+      (call-with-semaphore sync-table-sem
+        (lambda ()
+          (cond
+            [(eq? (model-rmutex-owner st) me)
+             (set-model-rmutex-depth! st (add1 (model-rmutex-depth st)))
+             #t]
+            [else #f]))))
+    (unless acquired?
+      (semaphore-wait (model-rmutex-sem st))
+      (call-with-semaphore sync-table-sem
+        (lambda ()
+          (set-model-rmutex-owner! st me)
+          (set-model-rmutex-depth! st 1)))))
+  (void))
+
+(define (model-rmutex-trylock h)
+  (define me (current-thread))
+  (define st (call-with-semaphore sync-table-sem (lambda () (hash-ref sync-rmutexes h #f))))
+  (cond
+    [(not st) 0]
+    [(call-with-semaphore sync-table-sem
+       (lambda ()
+         (cond
+           [(eq? (model-rmutex-owner st) me)
+            (set-model-rmutex-depth! st (add1 (model-rmutex-depth st)))
+            #t]
+           [(semaphore-try-wait? (model-rmutex-sem st))
+            (set-model-rmutex-owner! st me)
+            (set-model-rmutex-depth! st 1)
+            #t]
+           [else #f])))
+     1]
+    [else 0]))
+
+(define (model-rmutex-unlock h)
+  (define post-sem
+    (call-with-semaphore sync-table-sem
+      (lambda ()
+        (define st (hash-ref sync-rmutexes h #f))
+        (cond
+          [(and st (> (model-rmutex-depth st) 1))
+           (set-model-rmutex-depth! st (sub1 (model-rmutex-depth st)))
+           #f]
+          [(and st (= (model-rmutex-depth st) 1))
+           (set-model-rmutex-depth! st 0)
+           (set-model-rmutex-owner! st #f)
+           (model-rmutex-sem st)]
+          [else #f]))))
+  (when post-sem (semaphore-post post-sem))
+  (void))
+
+(define (model-rwlock-new)
+  (call-with-semaphore sync-table-sem
+    (lambda ()
+      (define id (sync-alloc-id!))
+      (hash-set! sync-rwlocks id (model-rwlock 0 #f '() '()))
+      id)))
+
+(define (model-rwlock-free h)
+  (call-with-semaphore sync-table-sem
+    (lambda () (hash-remove! sync-rwlocks h)))
+  (void))
+
+(define (model-rwlock-rdlock h)
+  (define wait-sem
+    (call-with-semaphore sync-table-sem
+      (lambda ()
+        (define rw (hash-ref sync-rwlocks h #f))
+        (cond
+          [(not rw) #f]
+          [(and (not (model-rwlock-writer-active? rw))
+                (null? (model-rwlock-writer-waiters rw)))
+           (set-model-rwlock-readers! rw (add1 (model-rwlock-readers rw)))
+           #f]
+          [else
+           (define s (make-semaphore 0))
+           (set-model-rwlock-reader-waiters! rw (append (model-rwlock-reader-waiters rw) (list s)))
+           s]))))
+  (when wait-sem (semaphore-wait wait-sem))
+  (void))
+
+(define (model-rwlock-tryrdlock h)
+  (call-with-semaphore sync-table-sem
+    (lambda ()
+      (define rw (hash-ref sync-rwlocks h #f))
+      (if (and rw (not (model-rwlock-writer-active? rw))
+               (null? (model-rwlock-writer-waiters rw)))
+          (begin
+            (set-model-rwlock-readers! rw (add1 (model-rwlock-readers rw)))
+            1)
+          0))))
+
+(define (model-rwlock-wrlock h)
+  (define wait-sem
+    (call-with-semaphore sync-table-sem
+      (lambda ()
+        (define rw (hash-ref sync-rwlocks h #f))
+        (cond
+          [(not rw) #f]
+          [(and (= (model-rwlock-readers rw) 0) (not (model-rwlock-writer-active? rw)))
+           (set-model-rwlock-writer-active?! rw #t)
+           #f]
+          [else
+           (define s (make-semaphore 0))
+           (set-model-rwlock-writer-waiters! rw (append (model-rwlock-writer-waiters rw) (list s)))
+           s]))))
+  (when wait-sem (semaphore-wait wait-sem))
+  (void))
+
+(define (model-rwlock-trywrlock h)
+  (call-with-semaphore sync-table-sem
+    (lambda ()
+      (define rw (hash-ref sync-rwlocks h #f))
+      (if (and rw (= (model-rwlock-readers rw) 0) (not (model-rwlock-writer-active? rw)))
+          (begin
+            (set-model-rwlock-writer-active?! rw #t)
+            1)
+          0))))
+
+(define (model-rwlock-unlock h)
+  (define to-wake
+    (call-with-semaphore sync-table-sem
+      (lambda ()
+        (define rw (hash-ref sync-rwlocks h #f))
+        (cond
+          [(not rw) '()]
+          [(model-rwlock-writer-active? rw)
+           (set-model-rwlock-writer-active?! rw #f)
+           (cond
+             [(pair? (model-rwlock-writer-waiters rw))
+              (define w (car (model-rwlock-writer-waiters rw)))
+              (set-model-rwlock-writer-waiters! rw (cdr (model-rwlock-writer-waiters rw)))
+              (set-model-rwlock-writer-active?! rw #t)
+              (list w)]
+             [(pair? (model-rwlock-reader-waiters rw))
+              (define rs (model-rwlock-reader-waiters rw))
+              (set-model-rwlock-reader-waiters! rw '())
+              (set-model-rwlock-readers! rw (length rs))
+              rs]
+             [else '()])]
+          [(> (model-rwlock-readers rw) 0)
+           (set-model-rwlock-readers! rw (sub1 (model-rwlock-readers rw)))
+           (if (and (= (model-rwlock-readers rw) 0)
+                    (pair? (model-rwlock-writer-waiters rw)))
+               (let ([w (car (model-rwlock-writer-waiters rw))])
+                 (set-model-rwlock-writer-waiters! rw (cdr (model-rwlock-writer-waiters rw)))
+                 (set-model-rwlock-writer-active?! rw #t)
+                 (list w))
+               '())]
+          [else '()]))))
+  (for ([s (in-list to-wake)]) (semaphore-post s))
+  (void))
+
+(define (model-sync-trap code)
+  (br:trap 'sync-trap (format "bedrock_sync_trap(code=~a): reentrant mutable borrow conflict" code)))
+
+;; Cooperative stackful fiber reference model via Racket delimited continuations.
+(define model-fiber-prompt-tag (make-continuation-prompt-tag 'bedrock-model-fiber))
+(define current-model-fiber (make-parameter #f))
+(define model-fiber-tls-save-fn #f)
+(define model-fiber-tls-restore-fn #f)
+
+(struct model-fiber (fn arg cont done? wait-token tls-slots) #:mutable)
+
+(define (model-fiber-set-tls-hooks save-fn restore-fn)
+  (set! model-fiber-tls-save-fn (br:read-val save-fn))
+  (set! model-fiber-tls-restore-fn (br:read-val restore-fn))
+  (void))
+
+(define (model-fiber-create fn arg _stack-bytes)
+  (br:ptr (model-fiber (br:read-val fn) (br:read-val arg) #f #f 0 (vector 0 0 0 0)) 0))
+
+(define (model-fiber-reset fp fn arg)
+  (define p (br:read-val fp))
+  (when (and (br:ptr? p) (model-fiber? (br:ptr-base p)))
+    (define mf (br:ptr-base p))
+    (set-model-fiber-fn! mf (br:read-val fn))
+    (set-model-fiber-arg! mf (br:read-val arg))
+    (set-model-fiber-cont! mf #f)
+    (set-model-fiber-done?! mf #f)
+    (set-model-fiber-wait-token! mf 0)
+    (set-model-fiber-tls-slots! mf (vector 0 0 0 0)))
+  (void))
+
+(define (model-fiber-destroy fp)
+  (define p (br:read-val fp))
+  (when (and (br:ptr? p) (model-fiber? (br:ptr-base p)))
+    (define mf (br:ptr-base p))
+    (set-model-fiber-cont! mf #f)
+    (set-model-fiber-done?! mf #t))
+  (void))
+
+(define (model-fiber-in-fiber)
+  (if (current-model-fiber) 1 0))
+
+(define (model-fiber-resume fp resume-val out-wait-tok-ptr)
+  (define p (br:read-val fp))
+  (define rval (br:read-val resume-val))
+  (cond
+    [(not (and (br:ptr? p) (model-fiber? (br:ptr-base p))))
+     (unless (br:ptr-null? out-wait-tok-ptr) (br:ptr-write! out-wait-tok-ptr 0))
+     0]
+    [(model-fiber-done? (br:ptr-base p))
+     (unless (br:ptr-null? out-wait-tok-ptr) (br:ptr-write! out-wait-tok-ptr 0))
+     0]
+    [else
+     (define mf (br:ptr-base p))
+     (define saved-caller-tls (vector 0 0 0 0))
+     (define save-fn model-fiber-tls-save-fn)
+     (define restore-fn model-fiber-tls-restore-fn)
+     (when (procedure? save-fn) (save-fn (br:ptr saved-caller-tls 0)))
+     (when (procedure? restore-fn) (restore-fn (br:ptr (model-fiber-tls-slots mf) 0)))
+     (set-model-fiber-wait-token! mf 0)
+     (define status
+       (call-with-continuation-prompt
+        (lambda ()
+          (parameterize ([current-model-fiber mf])
+            (define k (model-fiber-cont mf))
+            (if k
+                (begin
+                  (set-model-fiber-cont! mf #f)
+                  (k rval))
+                (let ([fn (model-fiber-fn mf)])
+                  (when (procedure? fn)
+                    (fn (model-fiber-arg mf)))))
+            (set-model-fiber-done?! mf #t)
+            'done))
+        model-fiber-prompt-tag
+        (lambda (park-pair)
+          (set-model-fiber-cont! mf (car park-pair))
+          (set-model-fiber-wait-token! mf (cdr park-pair))
+          'parked)))
+     (when (procedure? save-fn) (save-fn (br:ptr (model-fiber-tls-slots mf) 0)))
+     (when (procedure? restore-fn) (restore-fn (br:ptr saved-caller-tls 0)))
+     (unless (br:ptr-null? out-wait-tok-ptr)
+       (br:ptr-write! out-wait-tok-ptr (model-fiber-wait-token mf)))
+     (if (eq? status 'parked) 1 0)]))
+
+(define (model-fiber-park wait-token)
+  (define tok (br:read-val wait-token))
+  (if (current-model-fiber)
+      (call-with-composable-continuation
+       (lambda (k)
+         (abort-current-continuation model-fiber-prompt-tag (cons k tok)))
+       model-fiber-prompt-tag)
+      0))
 
 (define (sync-alloc-id!)
   (define id sync-next-id)
@@ -2610,7 +3098,27 @@
           'bedrock_cond_wait         model-cond-wait
           'bedrock_cond_timedwait_ns model-cond-timedwait-ns
           'bedrock_cond_signal       model-cond-signal
-          'bedrock_cond_broadcast    model-cond-broadcast))
+          'bedrock_cond_broadcast    model-cond-broadcast
+          'bedrock_rmutex_new        model-rmutex-new
+          'bedrock_rmutex_free       model-rmutex-free
+          'bedrock_rmutex_lock       model-rmutex-lock
+          'bedrock_rmutex_trylock    model-rmutex-trylock
+          'bedrock_rmutex_unlock     model-rmutex-unlock
+          'bedrock_rwlock_new        model-rwlock-new
+          'bedrock_rwlock_free       model-rwlock-free
+          'bedrock_rwlock_rdlock     model-rwlock-rdlock
+          'bedrock_rwlock_tryrdlock  model-rwlock-tryrdlock
+          'bedrock_rwlock_wrlock     model-rwlock-wrlock
+          'bedrock_rwlock_trywrlock  model-rwlock-trywrlock
+          'bedrock_rwlock_unlock     model-rwlock-unlock
+          'bedrock_sync_trap         model-sync-trap
+          'bedrock_fiber_create      model-fiber-create
+          'bedrock_fiber_reset       model-fiber-reset
+          'bedrock_fiber_destroy     model-fiber-destroy
+          'bedrock_fiber_in_fiber    model-fiber-in-fiber
+          'bedrock_fiber_resume      model-fiber-resume
+          'bedrock_fiber_park        model-fiber-park
+          'bedrock_fiber_set_tls_hooks model-fiber-set-tls-hooks))
 
 (define (br:invoke-c-import c-name args)
   (define impl (or (hash-ref (current-c-import-impls) c-name #f)

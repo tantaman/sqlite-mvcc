@@ -26,7 +26,9 @@ use std::rc::Rc;
 use crate::kernel::ast::*;
 use crate::kernel::core_ir::*;
 use crate::kernel::layout::{align_up, LayoutEnv};
-use crate::kernel::specialize::{mangle_drop_fn_name, SpecFn, SpecProg};
+use crate::kernel::specialize::{
+    mangle_drop_fn_name, SpecDispatchTable, SpecFn, SpecProg,
+};
 use crate::sexpr::Loc;
 use crate::sha256::sha256_hex;
 use crate::target::BuildTarget;
@@ -68,14 +70,174 @@ struct FnAbi {
     is_export: bool,
     k_params: Vec<KParam>,
     c_params: Vec<(String, CoreType)>,
+    /// Start index and count in `c_params` corresponding to each `k_params[i]`.
+    param_c_ranges: Vec<(usize, usize)>,
+    /// Optional scalarized register chunks `(byte_off, core_ty, align)` for owned small-agg params.
+    param_reg_chunks: Vec<Option<Vec<(usize, CoreType, usize)>>>,
     ret_type: Type,
     sret: bool,
+    /// Optional scalarized register chunks `(byte_off, core_ty, align)` for small-agg returns.
+    reg_ret: Option<Vec<(usize, CoreType, usize)>>,
     aborts: Vec<KRef>,
     tag_ty: Option<CoreType>,
     ret_types: Vec<CoreType>,
     apayload: bool,
     apayload_size: usize,
     apayload_align: usize,
+}
+
+/// True if `ty` is a zero-implicit-padding pure bit-POD type (no pointers, resources, bool, or atomics).
+fn is_zero_pad_bit_pod(layout: &LayoutEnv<'_>, ty: &Type) -> Result<bool, String> {
+    match ty {
+        Type::Int(_, _) | Type::F64 => Ok(true),
+        Type::Array(elem, _) => is_zero_pad_bit_pod(layout, elem),
+        Type::Struct(r, targs) => {
+            let decl = layout.resolve_struct(r)?;
+            if decl.drop_fn.is_some() || decl.layout == StructLayoutKind::Opaque {
+                return Ok(false);
+            }
+            let sinfo = layout.struct_layout(r, targs)?;
+            if decl.layout == StructLayoutKind::Union {
+                for f in &decl.fields {
+                    if !is_zero_pad_bit_pod(layout, &sinfo.field_types[&f.name])? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(sinfo.size > 0);
+            }
+            let mut sum = 0usize;
+            for f in &decl.fields {
+                let fty = &sinfo.field_types[&f.name];
+                if !is_zero_pad_bit_pod(layout, fty)? {
+                    return Ok(false);
+                }
+                sum += layout.type_size(fty)?;
+            }
+            Ok(sum == sinfo.size && sinfo.size > 0)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Compute scalarized register chunks `(byte_off, core_ty, align)` for passing/returning
+/// small aggregates in registers under internal `fastcc`.
+fn small_agg_reg_chunks(
+    layout: &LayoutEnv<'_>,
+    ty: &Type,
+    max_pod_bytes: usize,
+) -> Result<Option<Vec<(usize, CoreType, usize)>>, String> {
+    if !ty.is_aggregate() {
+        return Ok(None);
+    }
+    match ty {
+        Type::Union(r, targs) => {
+            let ul = layout.union_layout(r, targs)?;
+            if ul.niche.is_some() {
+                return Ok(Some(vec![(0, CoreType::Ptr, layout.ptr_size.max(1))]));
+            }
+            Ok(None)
+        }
+        Type::Struct(r, targs) => {
+            let decl = layout.resolve_struct(r)?;
+            if decl.layout == StructLayoutKind::Opaque {
+                return Ok(None);
+            }
+            let sinfo = layout.struct_layout(r, targs)?;
+            if sinfo.size == 0 || sinfo.size > max_pod_bytes {
+                return Ok(None);
+            }
+            // Case A: flat C struct with 1 or 2 scalar fields (zero padding touched, exact LLVM types).
+            if decl.layout == StructLayoutKind::C
+                && sinfo.size <= 16
+                && !decl.fields.is_empty()
+                && decl.fields.len() <= 2
+            {
+                let mut chunks = Vec::with_capacity(decl.fields.len());
+                let mut all_scalar = true;
+                for f in &decl.fields {
+                    let fty = &sinfo.field_types[&f.name];
+                    if fty.is_aggregate()
+                        || matches!(
+                            fty,
+                            Type::Unit
+                                | Type::Never
+                                | Type::AtomicU64
+                                | Type::AtomicPtr(_)
+                                | Type::Simd(_, _)
+                                | Type::Fn(_, _, _)
+                        )
+                    {
+                        all_scalar = false;
+                        break;
+                    }
+                    let cty = type_to_core_scalar(fty)?;
+                    let fal = layout.type_align(fty)?.max(1);
+                    chunks.push((sinfo.field_offsets[&f.name], cty, fal));
+                }
+                if all_scalar {
+                    return Ok(Some(chunks));
+                }
+            }
+            // Case B: zero-padding bit-complete POD struct/union of size 1,2,4,8,12,16,24,32.
+            if is_zero_pad_bit_pod(layout, ty)? {
+                let al = sinfo.align.max(1);
+                let chunks = match sinfo.size {
+                    1 => vec![(0, CoreType::I8, 1)],
+                    2 => vec![(0, CoreType::I16, al.min(2))],
+                    4 => vec![(0, CoreType::I32, al.min(4))],
+                    8 => vec![(0, CoreType::I64, al.min(8))],
+                    12 => vec![(0, CoreType::I64, al.min(8)), (8, CoreType::I32, al.min(4))],
+                    16 => vec![(0, CoreType::I64, al.min(8)), (8, CoreType::I64, al.min(8))],
+                    24 => vec![
+                        (0, CoreType::I64, al.min(8)),
+                        (8, CoreType::I64, al.min(8)),
+                        (16, CoreType::I64, al.min(8)),
+                    ],
+                    32 => vec![
+                        (0, CoreType::I64, al.min(8)),
+                        (8, CoreType::I64, al.min(8)),
+                        (16, CoreType::I64, al.min(8)),
+                        (24, CoreType::I64, al.min(8)),
+                    ],
+                    _ => return Ok(None),
+                };
+                return Ok(Some(chunks));
+            }
+            Ok(None)
+        }
+        Type::Array(_, _) => {
+            if is_zero_pad_bit_pod(layout, ty)? {
+                let (sz, al) = layout.type_layout(ty)?;
+                if sz > max_pod_bytes {
+                    return Ok(None);
+                }
+                let al = al.max(1);
+                let chunks = match sz {
+                    1 => vec![(0, CoreType::I8, 1)],
+                    2 => vec![(0, CoreType::I16, al.min(2))],
+                    4 => vec![(0, CoreType::I32, al.min(4))],
+                    8 => vec![(0, CoreType::I64, al.min(8))],
+                    12 => vec![(0, CoreType::I64, al.min(8)), (8, CoreType::I32, al.min(4))],
+                    16 => vec![(0, CoreType::I64, al.min(8)), (8, CoreType::I64, al.min(8))],
+                    24 => vec![
+                        (0, CoreType::I64, al.min(8)),
+                        (8, CoreType::I64, al.min(8)),
+                        (16, CoreType::I64, al.min(8)),
+                    ],
+                    32 => vec![
+                        (0, CoreType::I64, al.min(8)),
+                        (8, CoreType::I64, al.min(8)),
+                        (16, CoreType::I64, al.min(8)),
+                        (24, CoreType::I64, al.min(8)),
+                    ],
+                    _ => return Ok(None),
+                };
+                return Ok(Some(chunks));
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -159,6 +321,7 @@ struct UserLoop {
     carry_abort: bool,
     res_tys: Vec<CoreType>,
     has_ptr_binding: bool,
+    bind_modes: Vec<Mode>,
     agg_slots: Vec<Option<(String, usize, usize)>>,
 }
 
@@ -236,6 +399,7 @@ fn type_to_core_scalar(ty: &Type) -> Result<CoreType, String> {
         Type::Bool => Ok(CoreType::I1),
         Type::F64 => Ok(CoreType::F64),
         Type::Ptr(_)
+        | Type::CFn(_, _)
         | Type::Box(_)
         | Type::Shared(_)
         | Type::Arena(_)
@@ -611,6 +775,7 @@ fn collect_all_aborts_in_expr(e: &Expr, out: &mut Vec<KRef>) {
         ExprKind::Begin(es)
         | ExprKind::ArrayMake(es)
         | ExprKind::Call { args: es, .. }
+        | ExprKind::TailCall { args: es, .. }
         | ExprKind::Prim { args: es, .. }
         | ExprKind::StructMake { field_exprs: es, .. }
         | ExprKind::UnionMake { field_exprs: es, .. }
@@ -647,6 +812,19 @@ fn collect_all_aborts_in_expr(e: &Expr, out: &mut Vec<KRef>) {
                 collect_all_aborts_in_expr(&arm.body, out);
             }
         }
+        ExprKind::Switch { target, arms, default } => {
+            collect_all_aborts_in_expr(target, out);
+            for arm in arms {
+                collect_all_aborts_in_expr(&arm.body, out);
+            }
+            collect_all_aborts_in_expr(default, out);
+        }
+        ExprKind::Dispatch { index, args, .. } => {
+            collect_all_aborts_in_expr(index, out);
+            for a in args {
+                collect_all_aborts_in_expr(a, out);
+            }
+        }
         ExprKind::LetView { view, body, .. } => {
             match view {
                 ViewExpr::Field(t, _)
@@ -654,7 +832,9 @@ fn collect_all_aborts_in_expr(e: &Expr, out: &mut Vec<KRef>) {
                 | ViewExpr::BoxDeref(t)
                 | ViewExpr::SharedDeref(t)
                 | ViewExpr::InDeref(t)
+                | ViewExpr::MaybeUninitDeref(t)
                 | ViewExpr::Alias(t) => collect_all_aborts_in_expr(t, out),
+                ViewExpr::StaticRef(_) => {}
                 ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
                     collect_all_aborts_in_expr(t, out);
                     collect_all_aborts_in_expr(i, out);
@@ -702,7 +882,9 @@ fn collect_all_aborts_in_expr(e: &Expr, out: &mut Vec<KRef>) {
         | ExprKind::Bool(_)
         | ExprKind::Unit
         | ExprKind::Assert(_)
-        | ExprKind::SizeOf(_) => {}
+        | ExprKind::SizeOf(_) | ExprKind::StructMakeNamed { .. }
+        | ExprKind::StaticRef { .. } | ExprKind::TlsGet { .. } | ExprKind::CfnRef { .. } => {}
+        ExprKind::TlsSet { val, .. } => collect_all_aborts_in_expr(val, out),
     }
 }
 
@@ -712,6 +894,7 @@ fn find_addr_taken_vars(
     e: &Expr,
     fn_abi_map: &HashMap<String, FnAbi>,
     import_c_map: &HashMap<String, &DImportC>,
+    dt_map: &HashMap<String, &SpecDispatchTable>,
 ) -> HashSet<String> {
     let mut taken = HashSet::new();
     fn mark_var(x: &Expr, taken: &mut HashSet<String>) {
@@ -723,6 +906,7 @@ fn find_addr_taken_vars(
         ex: &Expr,
         fn_abi_map: &HashMap<String, FnAbi>,
         import_c_map: &HashMap<String, &DImportC>,
+        dt_map: &HashMap<String, &SpecDispatchTable>,
         taken: &mut HashSet<String>,
     ) {
         match &ex.kind {
@@ -743,7 +927,38 @@ fn find_addr_taken_vars(
                     }
                 }
                 for a in args {
-                    walk(a, fn_abi_map, import_c_map, taken);
+                    walk(a, fn_abi_map, import_c_map, dt_map, taken);
+                }
+            }
+            ExprKind::TailCall { callee, args, .. } => {
+                if let Some(abi) = fn_abi_map.get(&callee.name) {
+                    for (p, a) in abi.k_params.iter().zip(args.iter()) {
+                        if matches!(p.mode, Mode::Ref | Mode::Mut)
+                            && !matches!(p.ty, Type::Slice(_, _))
+                            && !p.ty.is_aggregate()
+                        {
+                            mark_var(a, taken);
+                        }
+                    }
+                }
+                for a in args {
+                    walk(a, fn_abi_map, import_c_map, dt_map, taken);
+                }
+            }
+            ExprKind::Dispatch { table, index, args, .. } => {
+                walk(index, fn_abi_map, import_c_map, dt_map, taken);
+                if let Some(dt) = dt_map.get(&table.name) {
+                    for (p, a) in dt.params.iter().zip(args.iter()) {
+                        if matches!(p.mode, Mode::Ref | Mode::Mut)
+                            && !matches!(p.ty, Type::Slice(_, _))
+                            && !p.ty.is_aggregate()
+                        {
+                            mark_var(a, taken);
+                        }
+                    }
+                }
+                for a in args {
+                    walk(a, fn_abi_map, import_c_map, dt_map, taken);
                 }
             }
             ExprKind::Prim { op, args, .. } => {
@@ -760,7 +975,7 @@ fn find_addr_taken_vars(
                     }
                 }
                 for a in args {
-                    walk(a, fn_abi_map, import_c_map, taken);
+                    walk(a, fn_abi_map, import_c_map, dt_map, taken);
                 }
             }
             ExprKind::Let { bindings, kind, body, .. } => {
@@ -770,14 +985,14 @@ fn find_addr_taken_vars(
                     }
                 }
                 for b in bindings {
-                    walk(&b.init, fn_abi_map, import_c_map, taken);
+                    walk(&b.init, fn_abi_map, import_c_map, dt_map, taken);
                 }
-                walk(body, fn_abi_map, import_c_map, taken);
+                walk(body, fn_abi_map, import_c_map, dt_map, taken);
             }
             ExprKind::If { cond, then_br, else_br } => {
-                walk(cond, fn_abi_map, import_c_map, taken);
-                walk(then_br, fn_abi_map, import_c_map, taken);
-                walk(else_br, fn_abi_map, import_c_map, taken);
+                walk(cond, fn_abi_map, import_c_map, dt_map, taken);
+                walk(then_br, fn_abi_map, import_c_map, dt_map, taken);
+                walk(else_br, fn_abi_map, import_c_map, dt_map, taken);
             }
             ExprKind::Begin(es)
             | ExprKind::ArrayMake(es)
@@ -787,7 +1002,7 @@ fn find_addr_taken_vars(
             | ExprKind::Perform { args: es, .. }
             | ExprKind::ActorSpawn { inits: es, .. } => {
                 for x in es {
-                    walk(x, fn_abi_map, import_c_map, taken);
+                    walk(x, fn_abi_map, import_c_map, dt_map, taken);
                 }
             }
             ExprKind::Field { target, .. }
@@ -797,25 +1012,32 @@ fn find_addr_taken_vars(
             | ExprKind::Unsafe(target)
             | ExprKind::WithArena { body: target, .. }
             | ExprKind::WithEpoch(target)
-            | ExprKind::Lambda { body: target, .. } => walk(target, fn_abi_map, import_c_map, taken),
+            | ExprKind::Lambda { body: target, .. } => walk(target, fn_abi_map, import_c_map, dt_map, taken),
             ExprKind::SetField { target, val, .. } => {
-                walk(target, fn_abi_map, import_c_map, taken);
-                walk(val, fn_abi_map, import_c_map, taken);
+                walk(target, fn_abi_map, import_c_map, dt_map, taken);
+                walk(val, fn_abi_map, import_c_map, dt_map, taken);
             }
             ExprKind::ArrayRef { target, index } | ExprKind::SliceRef { target, index } => {
-                walk(target, fn_abi_map, import_c_map, taken);
-                walk(index, fn_abi_map, import_c_map, taken);
+                walk(target, fn_abi_map, import_c_map, dt_map, taken);
+                walk(index, fn_abi_map, import_c_map, dt_map, taken);
             }
             ExprKind::ArraySet { target, index, val } | ExprKind::SliceSet { target, index, val } => {
-                walk(target, fn_abi_map, import_c_map, taken);
-                walk(index, fn_abi_map, import_c_map, taken);
-                walk(val, fn_abi_map, import_c_map, taken);
+                walk(target, fn_abi_map, import_c_map, dt_map, taken);
+                walk(index, fn_abi_map, import_c_map, dt_map, taken);
+                walk(val, fn_abi_map, import_c_map, dt_map, taken);
             }
             ExprKind::Match { target, arms, .. } => {
-                walk(target, fn_abi_map, import_c_map, taken);
+                walk(target, fn_abi_map, import_c_map, dt_map, taken);
                 for arm in arms {
-                    walk(&arm.body, fn_abi_map, import_c_map, taken);
+                    walk(&arm.body, fn_abi_map, import_c_map, dt_map, taken);
                 }
+            }
+            ExprKind::Switch { target, arms, default } => {
+                walk(target, fn_abi_map, import_c_map, dt_map, taken);
+                for arm in arms {
+                    walk(&arm.body, fn_abi_map, import_c_map, dt_map, taken);
+                }
+                walk(default, fn_abi_map, import_c_map, dt_map, taken);
             }
             ExprKind::LetView { view, body, .. } => {
                 match view {
@@ -823,34 +1045,38 @@ fn find_addr_taken_vars(
                     | ViewExpr::ArraySlice(t)
                     | ViewExpr::BoxDeref(t)
                     | ViewExpr::SharedDeref(t)
-                    | ViewExpr::InDeref(t) => walk(t, fn_abi_map, import_c_map, taken),
+                    | ViewExpr::InDeref(t)
+                    | ViewExpr::MaybeUninitDeref(t) => {
+                        walk(t, fn_abi_map, import_c_map, dt_map, taken)
+                    }
+                    ViewExpr::StaticRef(_) => {}
                     ViewExpr::Alias(t) => {
                         if !matches!(t.ty_ref(), Type::Slice(_, _)) && !t.ty_ref().is_aggregate() {
                             mark_var(t, taken);
                         }
-                        walk(t, fn_abi_map, import_c_map, taken);
+                        walk(t, fn_abi_map, import_c_map, dt_map, taken);
                     }
                     ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
-                        walk(t, fn_abi_map, import_c_map, taken);
-                        walk(i, fn_abi_map, import_c_map, taken);
+                        walk(t, fn_abi_map, import_c_map, dt_map, taken);
+                        walk(i, fn_abi_map, import_c_map, dt_map, taken);
                     }
                     ViewExpr::SubSlice(t, s, l) => {
-                        walk(t, fn_abi_map, import_c_map, taken);
-                        walk(s, fn_abi_map, import_c_map, taken);
-                        walk(l, fn_abi_map, import_c_map, taken);
+                        walk(t, fn_abi_map, import_c_map, dt_map, taken);
+                        walk(s, fn_abi_map, import_c_map, dt_map, taken);
+                        walk(l, fn_abi_map, import_c_map, dt_map, taken);
                     }
                 }
-                walk(body, fn_abi_map, import_c_map, taken);
+                walk(body, fn_abi_map, import_c_map, dt_map, taken);
             }
             ExprKind::LetViewCall { args, body, .. } => {
                 for a in args {
-                    walk(a, fn_abi_map, import_c_map, taken);
+                    walk(a, fn_abi_map, import_c_map, dt_map, taken);
                 }
-                walk(body, fn_abi_map, import_c_map, taken);
+                walk(body, fn_abi_map, import_c_map, dt_map, taken);
             }
             ExprKind::ViewJoin { view_body, cont_body, .. } => {
-                walk(view_body, fn_abi_map, import_c_map, taken);
-                walk(cont_body, fn_abi_map, import_c_map, taken);
+                walk(view_body, fn_abi_map, import_c_map, dt_map, taken);
+                walk(cont_body, fn_abi_map, import_c_map, dt_map, taken);
             }
             ExprKind::ViewYield { args, arg_modes, .. } => {
                 for (a, &m) in args.iter().zip(arg_modes.iter()) {
@@ -860,33 +1086,39 @@ fn find_addr_taken_vars(
                     {
                         mark_var(a, taken);
                     }
-                    walk(a, fn_abi_map, import_c_map, taken);
+                    walk(a, fn_abi_map, import_c_map, dt_map, taken);
                 }
             }
             ExprKind::ForIndex { bound, body, .. } => {
-                walk(bound, fn_abi_map, import_c_map, taken);
-                walk(body, fn_abi_map, import_c_map, taken);
+                walk(bound, fn_abi_map, import_c_map, dt_map, taken);
+                walk(body, fn_abi_map, import_c_map, dt_map, taken);
             }
             ExprKind::Loop { bindings, body, .. } => {
                 for b in bindings {
-                    walk(&b.init, fn_abi_map, import_c_map, taken);
+                    if b.mode != Mode::Owned
+                        && !matches!(b.init.ty_ref(), Type::Slice(_, _))
+                        && !b.init.ty_ref().is_aggregate()
+                    {
+                        mark_var(&b.init, taken);
+                    }
+                    walk(&b.init, fn_abi_map, import_c_map, dt_map, taken);
                 }
-                walk(body, fn_abi_map, import_c_map, taken);
+                walk(body, fn_abi_map, import_c_map, dt_map, taken);
             }
             ExprKind::Handle { body, clauses } => {
-                walk(body, fn_abi_map, import_c_map, taken);
+                walk(body, fn_abi_map, import_c_map, dt_map, taken);
                 for cl in clauses {
-                    walk(&cl.body, fn_abi_map, import_c_map, taken);
+                    walk(&cl.body, fn_abi_map, import_c_map, dt_map, taken);
                 }
             }
             ExprKind::Defer { cleanup, body } => {
-                walk(cleanup, fn_abi_map, import_c_map, taken);
-                walk(body, fn_abi_map, import_c_map, taken);
+                walk(cleanup, fn_abi_map, import_c_map, dt_map, taken);
+                walk(body, fn_abi_map, import_c_map, dt_map, taken);
             }
             ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
-                walk(actor, fn_abi_map, import_c_map, taken);
+                walk(actor, fn_abi_map, import_c_map, dt_map, taken);
                 for a in args {
-                    walk(a, fn_abi_map, import_c_map, taken);
+                    walk(a, fn_abi_map, import_c_map, dt_map, taken);
                 }
             }
             ExprKind::Var { .. }
@@ -895,10 +1127,12 @@ fn find_addr_taken_vars(
             | ExprKind::Bool(_)
             | ExprKind::Unit
             | ExprKind::Assert(_)
-            | ExprKind::SizeOf(_) => {}
+            | ExprKind::SizeOf(_) | ExprKind::StructMakeNamed { .. }
+            | ExprKind::StaticRef { .. } | ExprKind::TlsGet { .. } | ExprKind::CfnRef { .. } => {}
+            ExprKind::TlsSet { val, .. } => walk(val, fn_abi_map, import_c_map, dt_map, taken),
         }
     }
-    walk(e, fn_abi_map, import_c_map, &mut taken);
+    walk(e, fn_abi_map, import_c_map, dt_map, &mut taken);
     taken
 }
 
@@ -908,6 +1142,7 @@ fn expr_is_zero_bytes(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Int(0) | ExprKind::Bool(false) | ExprKind::Unit => true,
         ExprKind::Float(v) => v.to_bits() == 0,
+        ExprKind::Prim { op, args, .. } if op == "cfn-null" && args.is_empty() => true,
         ExprKind::StructMake { field_exprs, .. } => field_exprs.iter().all(expr_is_zero_bytes),
         ExprKind::ArrayMake(es) => es.iter().all(expr_is_zero_bytes),
         ExprKind::ArrayRepeat { val, .. } => expr_is_zero_bytes(val),
@@ -925,7 +1160,9 @@ fn expr_contains_unsafe(e: &Expr) -> bool {
         | ExprKind::Bool(_)
         | ExprKind::Unit
         | ExprKind::Assert(_)
-        | ExprKind::SizeOf(_) => false,
+        | ExprKind::SizeOf(_) | ExprKind::StructMakeNamed { .. }
+        | ExprKind::StaticRef { .. } | ExprKind::TlsGet { .. } | ExprKind::CfnRef { .. } => false,
+        ExprKind::TlsSet { val, .. } => expr_contains_unsafe(val),
         ExprKind::Let { bindings, body, .. } | ExprKind::Loop { bindings, body, .. } => {
             bindings.iter().any(|b| expr_contains_unsafe(&b.init)) || expr_contains_unsafe(body)
         }
@@ -935,6 +1172,7 @@ fn expr_contains_unsafe(e: &Expr) -> bool {
         ExprKind::Begin(es)
         | ExprKind::ArrayMake(es)
         | ExprKind::Call { args: es, .. }
+        | ExprKind::TailCall { args: es, .. }
         | ExprKind::Prim { args: es, .. }
         | ExprKind::StructMake { field_exprs: es, .. }
         | ExprKind::UnionMake { field_exprs: es, .. }
@@ -959,6 +1197,14 @@ fn expr_contains_unsafe(e: &Expr) -> bool {
         ExprKind::Match { target, arms, .. } => {
             expr_contains_unsafe(target) || arms.iter().any(|a| expr_contains_unsafe(&a.body))
         }
+        ExprKind::Switch { target, arms, default } => {
+            expr_contains_unsafe(target)
+                || arms.iter().any(|a| expr_contains_unsafe(&a.body))
+                || expr_contains_unsafe(default)
+        }
+        ExprKind::Dispatch { index, args, .. } => {
+            expr_contains_unsafe(index) || args.iter().any(expr_contains_unsafe)
+        }
         ExprKind::LetView { view, body, .. } => {
             let v_bad = match view {
                 ViewExpr::Field(t, _)
@@ -967,6 +1213,8 @@ fn expr_contains_unsafe(e: &Expr) -> bool {
                 | ViewExpr::SharedDeref(t)
                 | ViewExpr::InDeref(t)
                 | ViewExpr::Alias(t) => expr_contains_unsafe(t),
+                ViewExpr::MaybeUninitDeref(_) => true,
+                ViewExpr::StaticRef(_) => false,
                 ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
                     expr_contains_unsafe(t) || expr_contains_unsafe(i)
                 }
@@ -1019,7 +1267,9 @@ fn scan_expr_calls(
             | ExprKind::Bool(_)
             | ExprKind::Unit
             | ExprKind::Assert(_)
-            | ExprKind::SizeOf(_) => {}
+            | ExprKind::SizeOf(_) | ExprKind::StructMakeNamed { .. }
+            | ExprKind::StaticRef { .. } | ExprKind::TlsGet { .. } | ExprKind::CfnRef { .. } => {}
+            ExprKind::TlsSet { val, .. } => walk(val, import_c_map, callees, hits_extern),
             ExprKind::Call { callee, args, .. } => {
                 let cn = callee_name(callee);
                 if import_c_map.contains_key(cn) {
@@ -1027,6 +1277,19 @@ fn scan_expr_calls(
                 } else {
                     callees.insert(cn.to_string());
                 }
+                for a in args {
+                    walk(a, import_c_map, callees, hits_extern);
+                }
+            }
+            ExprKind::TailCall { callee, args, .. } => {
+                callees.insert(callee.name.clone());
+                for a in args {
+                    walk(a, import_c_map, callees, hits_extern);
+                }
+            }
+            ExprKind::Dispatch { table, index, args, .. } => {
+                callees.insert(format!("__dt::{}", table.name));
+                walk(index, import_c_map, callees, hits_extern);
                 for a in args {
                     walk(a, import_c_map, callees, hits_extern);
                 }
@@ -1087,6 +1350,13 @@ fn scan_expr_calls(
                     walk(&a.body, import_c_map, callees, hits_extern);
                 }
             }
+            ExprKind::Switch { target, arms, default } => {
+                walk(target, import_c_map, callees, hits_extern);
+                for a in arms {
+                    walk(&a.body, import_c_map, callees, hits_extern);
+                }
+                walk(default, import_c_map, callees, hits_extern);
+            }
             ExprKind::LetView { view, body, .. } => {
                 match view {
                     ViewExpr::Field(t, _)
@@ -1094,7 +1364,9 @@ fn scan_expr_calls(
                     | ViewExpr::BoxDeref(t)
                     | ViewExpr::SharedDeref(t)
                     | ViewExpr::InDeref(t)
+                    | ViewExpr::MaybeUninitDeref(t)
                     | ViewExpr::Alias(t) => walk(t, import_c_map, callees, hits_extern),
+                    ViewExpr::StaticRef(_) => {}
                     ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
                         walk(t, import_c_map, callees, hits_extern);
                         walk(i, import_c_map, callees, hits_extern);
@@ -1158,7 +1430,10 @@ fn expr_calls_may_unsafe(
 /// Compute the set of specialized functions that may mutate through a `Ref` parameter
 /// via `unsafe` pointer casts (`mut-from-ref`, `ref-as-ptr`, or `slice-as-ptr` + `ptr-write!`/FFI),
 /// propagated backwards through the call graph.
-fn compute_ref_may_mutate_fns(fns: &[SpecFn]) -> HashSet<String> {
+fn compute_ref_may_mutate_fns(
+    fns: &[SpecFn],
+    dispatch_tables: &[SpecDispatchTable],
+) -> HashSet<String> {
     let fn_names: HashSet<&str> = fns.iter().map(|f| f.name.as_str()).collect();
     let mut direct_bad: HashSet<String> = HashSet::new();
     let mut calls_of: HashMap<String, Vec<String>> = HashMap::with_capacity(fns.len());
@@ -1176,7 +1451,7 @@ fn compute_ref_may_mutate_fns(fns: &[SpecFn]) -> HashSet<String> {
                 match op.as_str() {
                     "mut-from-ref" | "ref-as-ptr" => *saw_ref_cast = true,
                     "slice-as-ptr" => *saw_slice_cast = true,
-                    "ptr-write!" => *saw_write_or_ffi = true,
+                    "ptr-write!" | "cfn-call" => *saw_write_or_ffi = true,
                     _ => {}
                 }
                 for a in args {
@@ -1190,6 +1465,23 @@ fn compute_ref_may_mutate_fns(fns: &[SpecFn]) -> HashSet<String> {
                 } else {
                     *saw_write_or_ffi = true;
                 }
+                for a in args {
+                    scan(a, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
+                }
+            }
+            ExprKind::TailCall { callee, args, .. } => {
+                if fn_names.contains(callee.name.as_str()) {
+                    callees.insert(callee.name.clone());
+                } else {
+                    *saw_write_or_ffi = true;
+                }
+                for a in args {
+                    scan(a, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
+                }
+            }
+            ExprKind::Dispatch { table, index, args, .. } => {
+                callees.insert(format!("__dt::{}", table.name));
+                scan(index, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
                 for a in args {
                     scan(a, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
                 }
@@ -1245,6 +1537,13 @@ fn compute_ref_may_mutate_fns(fns: &[SpecFn]) -> HashSet<String> {
                     scan(&arm.body, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
                 }
             }
+            ExprKind::Switch { target, arms, default } => {
+                scan(target, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
+                for arm in arms {
+                    scan(&arm.body, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
+                }
+                scan(default, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
+            }
             ExprKind::LetView { view, body, .. } => {
                 match view {
                     ViewExpr::Field(t, _)
@@ -1252,9 +1551,11 @@ fn compute_ref_may_mutate_fns(fns: &[SpecFn]) -> HashSet<String> {
                     | ViewExpr::BoxDeref(t)
                     | ViewExpr::SharedDeref(t)
                     | ViewExpr::InDeref(t)
+                    | ViewExpr::MaybeUninitDeref(t)
                     | ViewExpr::Alias(t) => {
                         scan(t, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
                     }
+                    ViewExpr::StaticRef(_) => {}
                     ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
                         scan(t, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
                         scan(i, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
@@ -1308,7 +1609,12 @@ fn compute_ref_may_mutate_fns(fns: &[SpecFn]) -> HashSet<String> {
             | ExprKind::Bool(_)
             | ExprKind::Unit
             | ExprKind::Assert(_)
-            | ExprKind::SizeOf(_) => {}
+            | ExprKind::SizeOf(_) | ExprKind::StructMakeNamed { .. }
+            | ExprKind::StaticRef { .. } | ExprKind::TlsGet { .. } | ExprKind::CfnRef { .. } => {}
+            ExprKind::TlsSet { val, .. } => {
+                *saw_write_or_ffi = true;
+                scan(val, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
+            }
         }
     }
 
@@ -1329,6 +1635,10 @@ fn compute_ref_may_mutate_fns(fns: &[SpecFn]) -> HashSet<String> {
         if saw_ref_cast || (saw_slice_cast && saw_write_or_ffi) {
             direct_bad.insert(sf.name.clone());
         }
+    }
+
+    for dt in dispatch_tables {
+        calls_of.insert(format!("__dt::{}", dt.name), dt.entries.clone());
     }
 
     let mut bad = direct_bad;
@@ -1391,6 +1701,7 @@ fn canonicalize_ty(
         Type::Ptr(e) => Type::Ptr(Box::new(canonicalize_ty(e, structs, unions))),
         Type::In(reg, e) => Type::In(reg.clone(), Box::new(canonicalize_ty(e, structs, unions))),
         Type::AtomicPtr(e) => Type::AtomicPtr(Box::new(canonicalize_ty(e, structs, unions))),
+        Type::MaybeUninit(e) => Type::MaybeUninit(Box::new(canonicalize_ty(e, structs, unions))),
         _ => ty.clone(),
     }
 }
@@ -1435,7 +1746,7 @@ fn compute_packed_inner_types(sp: &SpecProg, layout: &LayoutEnv<'_>) -> HashSet<
                     }
                 }
             }
-            Type::Array(elem, _) => mark_inner(elem, sp, layout, seen),
+            Type::Array(elem, _) | Type::MaybeUninit(elem) => mark_inner(elem, sp, layout, seen),
             _ => {}
         }
     }
@@ -1507,7 +1818,8 @@ fn compute_packed_inner_types(sp: &SpecProg, layout: &LayoutEnv<'_>) -> HashSet<
                 | Type::Shared(e)
                 | Type::Ptr(e)
                 | Type::In(_, e)
-                | Type::AtomicPtr(e) => scan_ty(e, sp, layout, scanned, seen),
+                | Type::AtomicPtr(e)
+                | Type::MaybeUninit(e) => scan_ty(e, sp, layout, scanned, seen),
                 _ => {}
             }
         }
@@ -1546,6 +1858,7 @@ fn compute_packed_inner_types(sp: &SpecProg, layout: &LayoutEnv<'_>) -> HashSet<
                     }
                 }
                 ExprKind::Call { type_args, args, .. }
+                | ExprKind::TailCall { type_args, args, .. }
                 | ExprKind::StructMake { type_args, field_exprs: args, .. }
                 | ExprKind::UnionMake { type_args, field_exprs: args, .. } => {
                     for t in type_args {
@@ -1593,6 +1906,19 @@ fn compute_packed_inner_types(sp: &SpecProg, layout: &LayoutEnv<'_>) -> HashSet<
                         scan_expr(&arm.body, sp, layout, scanned, seen);
                     }
                 }
+                ExprKind::Switch { target, arms, default } => {
+                    scan_expr(target, sp, layout, scanned, seen);
+                    for arm in arms {
+                        scan_expr(&arm.body, sp, layout, scanned, seen);
+                    }
+                    scan_expr(default, sp, layout, scanned, seen);
+                }
+                ExprKind::Dispatch { index, args, .. } => {
+                    scan_expr(index, sp, layout, scanned, seen);
+                    for a in args {
+                        scan_expr(a, sp, layout, scanned, seen);
+                    }
+                }
                 ExprKind::LetView { view, body, .. } => {
                     match view {
                         ViewExpr::Field(t, _)
@@ -1600,7 +1926,9 @@ fn compute_packed_inner_types(sp: &SpecProg, layout: &LayoutEnv<'_>) -> HashSet<
                         | ViewExpr::BoxDeref(t)
                         | ViewExpr::SharedDeref(t)
                         | ViewExpr::InDeref(t)
+                        | ViewExpr::MaybeUninitDeref(t)
                         | ViewExpr::Alias(t) => scan_expr(t, sp, layout, scanned, seen),
+                        ViewExpr::StaticRef(_) => {}
                         ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
                             scan_expr(t, sp, layout, scanned, seen);
                             scan_expr(i, sp, layout, scanned, seen);
@@ -1654,7 +1982,9 @@ fn compute_packed_inner_types(sp: &SpecProg, layout: &LayoutEnv<'_>) -> HashSet<
                 | ExprKind::Bool(_)
                 | ExprKind::Unit
                 | ExprKind::Assert(_)
-                | ExprKind::SizeOf(_) => {}
+                | ExprKind::SizeOf(_) | ExprKind::StructMakeNamed { .. }
+                | ExprKind::StaticRef { .. } | ExprKind::TlsGet { .. } | ExprKind::CfnRef { .. } => {}
+                ExprKind::TlsSet { val, .. } => scan_expr(val, sp, layout, scanned, seen),
             }
         }
         for sf in &sp.fns {
@@ -1699,7 +2029,27 @@ fn write_const_bytes(
         }
         ExprKind::Unit => Ok(()),
         ExprKind::Unsafe(inner) => write_const_bytes(inner, ty, layout, buf, off),
-        ExprKind::Prim { op, .. } if op == "null-ptr" => Ok(()),
+        ExprKind::Prim { op, .. }
+            if matches!(
+                op.as_str(),
+                "null-ptr" | "cfn-null" | "atomic-ptr-new" | "maybe-uninit-uninit"
+            ) =>
+        {
+            Ok(())
+        }
+        ExprKind::Prim { op, args, .. } if op == "atomic-u64-new" && args.len() == 1 => {
+            write_const_bytes(&args[0], &Type::U64, layout, buf, off)
+        }
+        ExprKind::Prim { op, args, .. } if op == "simd-splat" && args.len() == 1 => {
+            let Type::Simd(elem, lanes) = ty else {
+                return Err(format!("bedrock [lower]: constant simd-splat type mismatch: {}", ty));
+            };
+            let esz = layout.type_size(elem)?;
+            for i in 0..*lanes {
+                write_const_bytes(&args[0], elem, layout, buf, off + i * esz)?;
+            }
+            Ok(())
+        }
         ExprKind::ArrayMake(es) => {
             let Type::Array(elem, _) = ty else {
                 return Err(format!("bedrock [lower]: constant array-make type mismatch: {}", ty));
@@ -1726,13 +2076,19 @@ fn write_const_bytes(
             struct_ref,
             type_args,
             field_exprs,
+            union_field,
         } => {
             let decl = layout.resolve_struct(struct_ref)?;
             let sinfo = layout.struct_layout(struct_ref, type_args)?;
-            for (f, fe) in decl.fields.iter().zip(field_exprs.iter()) {
-                let fty = &sinfo.field_types[&f.name];
-                let foff = sinfo.field_offsets[&f.name];
-                write_const_bytes(fe, fty, layout, buf, off + foff)?;
+            if let Some(ufname) = union_field {
+                let fty = &sinfo.field_types[ufname];
+                write_const_bytes(&field_exprs[0], fty, layout, buf, off)?;
+            } else {
+                for (f, fe) in decl.fields.iter().zip(field_exprs.iter()) {
+                    let fty = &sinfo.field_types[&f.name];
+                    let foff = sinfo.field_offsets[&f.name];
+                    write_const_bytes(fe, fty, layout, buf, off + foff)?;
+                }
             }
             Ok(())
         }
@@ -1871,8 +2227,11 @@ struct LowerCtx<'a> {
     abort_id_map: HashMap<KRef, i32>,
     abort_layout_cache: HashMap<KRef, AbortLayout>,
     const_storage_cache: HashMap<KRef, (Vec<u8>, usize)>,
+    global_storage_cache: HashMap<KRef, (CoreStorageScope, String, Vec<u8>, usize)>,
     import_c_map: HashMap<String, &'a DImportC>,
+    dispatch_table_map: HashMap<String, &'a SpecDispatchTable>,
     fn_abi_map: HashMap<String, FnAbi>,
+    cfn_addr_taken: HashSet<String>,
     fn_may_unsafe: HashSet<String>,
     packed_inner_types: HashSet<Type>,
     ref_may_mutate_fns: HashSet<String>,
@@ -2052,6 +2411,52 @@ impl<'a> LowerCtx<'a> {
         Ok((bs, al))
     }
 
+    fn resolve_global(&self, r: &KRef) -> Result<&'a DGlobal, String> {
+        if let Some(d) = self.spec.globals.get(r) {
+            return Ok(d);
+        }
+        if let Some((_, v)) = self
+            .spec
+            .globals
+            .iter()
+            .find(|(k, _)| k.name == r.name)
+        {
+            return Ok(v);
+        }
+        Err(format!("bedrock [lower]: unknown global `{}`", r.name))
+    }
+
+    fn global_storage_spec(
+        &mut self,
+        gref: &KRef,
+    ) -> Result<(CoreStorageScope, String, Vec<u8>, usize), String> {
+        if let Some(cached) = self.global_storage_cache.get(gref) {
+            return Ok(cached.clone());
+        }
+        let decl = self.resolve_global(gref)?;
+        let layout = self.layout();
+        let sz = layout.type_size(&decl.ty)?;
+        let al = layout.type_align(&decl.ty)?.max(1).min(4096);
+        let mut bs = vec![0u8; sz.max(1)];
+        if sz > 0 {
+            if let Some(init) = &decl.init {
+                write_const_bytes(init, &decl.ty, &layout, &mut bs, 0)?;
+            }
+        }
+        let scope = match decl.scope {
+            GlobalScope::Static => CoreStorageScope::Global,
+            GlobalScope::ThreadLocal => CoreStorageScope::ThreadLocal,
+        };
+        let cname = format!(
+            "{}::{}",
+            gref.mod_path.as_deref().unwrap_or(""),
+            gref.name
+        );
+        let entry = (scope, cname, bs, al);
+        self.global_storage_cache.insert(gref.clone(), entry.clone());
+        Ok(entry)
+    }
+
     fn const_scalar_table(&self, cref: &KRef) -> Option<(CoreType, CoreTableData, usize)> {
         let decl = self.resolve_const(cref).ok()?;
         let Type::Array(elem, len) = &decl.ty else {
@@ -2119,7 +2524,9 @@ impl<'a> LowerCtx<'a> {
                 | ExprKind::Bool(_)
                 | ExprKind::Unit
                 | ExprKind::Assert(_)
-                | ExprKind::SizeOf(_) => true,
+                | ExprKind::SizeOf(_) | ExprKind::StructMakeNamed { .. }
+                | ExprKind::StaticRef { .. } | ExprKind::TlsGet { .. } | ExprKind::CfnRef { .. } => true,
+                ExprKind::TlsSet { val, .. } => walk(ctx, val, handled, in_loop, loop_labels),
                 ExprKind::Return(_) => false,
                 ExprKind::Perform { eff_ref, args } => {
                     let ok = eff_ref.is_suspend()
@@ -2135,6 +2542,14 @@ impl<'a> LowerCtx<'a> {
                         Some(cabi) => cabi.aborts.iter().all(|ab| handled.contains(ab)),
                     };
                     aborts_ok
+                        && args
+                            .iter()
+                            .all(|a| walk(ctx, a, handled, in_loop, loop_labels))
+                }
+                ExprKind::TailCall { .. } => false,
+                ExprKind::Dispatch { index, args, tail, .. } => {
+                    !*tail
+                        && walk(ctx, index, handled, in_loop, loop_labels)
                         && args
                             .iter()
                             .all(|a| walk(ctx, a, handled, in_loop, loop_labels))
@@ -2183,6 +2598,13 @@ impl<'a> LowerCtx<'a> {
                             .iter()
                             .all(|a| walk(ctx, &a.body, handled, in_loop, loop_labels))
                 }
+                ExprKind::Switch { target, arms, default } => {
+                    walk(ctx, target, handled, in_loop, loop_labels)
+                        && arms
+                            .iter()
+                            .all(|a| walk(ctx, &a.body, handled, in_loop, loop_labels))
+                        && walk(ctx, default, handled, in_loop, loop_labels)
+                }
                 ExprKind::LetView { view, body, .. } => {
                     let v_ok = match view {
                         ViewExpr::Field(t, _)
@@ -2190,7 +2612,9 @@ impl<'a> LowerCtx<'a> {
                         | ViewExpr::BoxDeref(t)
                         | ViewExpr::SharedDeref(t)
                         | ViewExpr::InDeref(t)
+                        | ViewExpr::MaybeUninitDeref(t)
                         | ViewExpr::Alias(t) => walk(ctx, t, handled, in_loop, loop_labels),
+                        ViewExpr::StaticRef(_) => true,
                         ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
                             walk(ctx, t, handled, in_loop, loop_labels)
                                 && walk(ctx, i, handled, in_loop, loop_labels)
@@ -2289,7 +2713,20 @@ impl<'a> LowerCtx<'a> {
             ExprKind::Call { callee, .. } => self
                 .fn_abi_map
                 .get(callee_name(callee))
-                .map_or(false, |cabi| cabi.sret && cabi.tag_ty.is_none()),
+                .map_or(false, |cabi| {
+                    cabi.tag_ty.is_none() && (cabi.sret || cabi.reg_ret.is_some())
+                }),
+            ExprKind::Dispatch { table, tail, .. } => {
+                !*tail
+                    && self
+                        .dispatch_table_map
+                        .get(&table.name)
+                        .and_then(|dt| dt.entries.first())
+                        .and_then(|e0| self.fn_abi_map.get(e0))
+                        .map_or(false, |cabi| {
+                            cabi.tag_ty.is_none() && (cabi.sret || cabi.reg_ret.is_some())
+                        })
+            }
             ExprKind::Begin(es) => es.last().map_or(false, |x| self.expr_accepts_return_slot(x)),
             ExprKind::Let { body, .. }
             | ExprKind::LetView { body, .. }
@@ -2303,6 +2740,10 @@ impl<'a> LowerCtx<'a> {
             }
             ExprKind::Match { arms, .. } => {
                 arms.iter().any(|a| self.expr_accepts_return_slot(&a.body))
+            }
+            ExprKind::Switch { arms, default, .. } => {
+                arms.iter().any(|a| self.expr_accepts_return_slot(&a.body))
+                    || self.expr_accepts_return_slot(default)
             }
             ExprKind::Var { top_ref: Some(_), .. } => true,
             ExprKind::Prim { op, .. } => matches!(op.as_str(), "box-unbox" | "ptr-read"),
@@ -2441,7 +2882,7 @@ impl<'a> LowerCtx<'a> {
             call_args.push(self_atom);
             call_args.extend(arg_atoms);
 
-            let is_res = self.layout().is_resource(&rty);
+            let is_res = self.layout().needs_drop(&rty);
             let inner = if cabi.sret {
                 let sl = self.fresh_tmp("dsret");
                 let rsz = self.layout().type_size(&rty)?.max(1);
@@ -2467,6 +2908,7 @@ impl<'a> LowerCtx<'a> {
                                 fn_name: hname.to_string(),
                                 args: full,
                                 ret_types: Vec::new(),
+                                musttail: false,
                                 loc: loc.clone(),
                             },
                             drop_ce,
@@ -2486,6 +2928,7 @@ impl<'a> LowerCtx<'a> {
                             fn_name: hname.to_string(),
                             args: call_args,
                             ret_types: Vec::new(),
+                            musttail: false,
                             loc: loc.clone(),
                         },
                         CoreExpr::Return {
@@ -2510,6 +2953,7 @@ impl<'a> LowerCtx<'a> {
                         fn_name: hname.to_string(),
                         args: call_args,
                         ret_types: cabi.ret_types.clone(),
+                        musttail: false,
                         loc: loc.clone(),
                     }),
                     body: Box::new(c_seq(
@@ -2657,7 +3101,7 @@ impl<'a> LowerCtx<'a> {
             let loc = Loc::unknown();
             let old_rc = ctx.fresh_tmp("sh_old");
             let vptr = inbounds_off(p_atom.clone(), val_off, loc.clone());
-            let inner_drop = if ctx.layout().is_resource(&elem) {
+            let inner_drop = if ctx.layout().needs_drop(&elem) {
                 if elem.is_aggregate() {
                     ctx.emit_drop_value(vptr, &elem, loc.clone(), None)?
                 } else {
@@ -2681,6 +3125,7 @@ impl<'a> LowerCtx<'a> {
             } else {
                 empty_begin(loc.clone())
             };
+            let acq_rc = ctx.fresh_tmp("sh_acq");
             Ok(CoreExpr::Let {
                 name: old_rc.clone(),
                 ty: CoreType::I64,
@@ -2689,29 +3134,46 @@ impl<'a> LowerCtx<'a> {
                     ty: CoreType::I64,
                     addr: Box::new(p_atom.clone()),
                     delta: Box::new(int_atom(1, CoreType::I64)),
-                    order: CoreAtomicOrder::AcqRel,
+                    order: CoreAtomicOrder::Release,
                     loc: loc.clone(),
                 }),
                 body: Box::new(CoreExpr::If {
-                    cond: Box::new(CoreExpr::BinOp {
-                        op: CoreBinOp::Eq,
-                        ty: CoreType::I64,
-                        lhs: Box::new(var_atom(old_rc, CoreType::I64)),
-                        rhs: Box::new(int_atom(1, CoreType::I64)),
+                    cond: Box::new(CoreExpr::UnOp {
+                        op: CoreUnOp::ExpectFalse,
+                        from_ty: CoreType::I1,
+                        to_ty: CoreType::I1,
+                        arg: Box::new(CoreExpr::BinOp {
+                            op: CoreBinOp::Eq,
+                            ty: CoreType::I64,
+                            lhs: Box::new(var_atom(old_rc, CoreType::I64)),
+                            rhs: Box::new(int_atom(1, CoreType::I64)),
+                            loc: loc.clone(),
+                        }),
                         loc: loc.clone(),
                     }),
-                    then_br: Box::new(c_seq(
-                        vec![
-                            inner_drop,
-                            CoreExpr::CallC {
-                                fn_name: "bedrock_free".to_string(),
-                                args: vec![p_atom],
-                                ret_type: CoreType::Void,
-                                loc: loc.clone(),
-                            },
-                        ],
-                        loc.clone(),
-                    )),
+                    then_br: Box::new(CoreExpr::Let {
+                        name: acq_rc,
+                        ty: CoreType::I64,
+                        rhs: Box::new(CoreExpr::AtomicLoad {
+                            ty: CoreType::I64,
+                            addr: Box::new(p_atom.clone()),
+                            order: CoreAtomicOrder::Acquire,
+                            loc: loc.clone(),
+                        }),
+                        body: Box::new(c_seq(
+                            vec![
+                                inner_drop,
+                                CoreExpr::CallC {
+                                    fn_name: "bedrock_free".to_string(),
+                                    args: vec![p_atom],
+                                    ret_type: CoreType::Void,
+                                    loc: loc.clone(),
+                                },
+                            ],
+                            loc.clone(),
+                        )),
+                        loc: loc.clone(),
+                    }),
                     else_br: Box::new(empty_begin(loc.clone())),
                     tys: Vec::new(),
                     loc: loc.clone(),
@@ -2731,7 +3193,7 @@ impl<'a> LowerCtx<'a> {
         self.need_rt("bedrock_free");
         self.get_or_make_synth_drop(ty, move |ctx, p_atom| {
             let dloc = Loc::unknown();
-            let inner_drop = if ctx.layout().is_resource(&elem) {
+            let inner_drop = if ctx.layout().needs_drop(&elem) {
                 if elem.is_aggregate() {
                     ctx.emit_drop_value(p_atom.clone(), &elem, dloc.clone(), None)?
                 } else {
@@ -2779,7 +3241,7 @@ impl<'a> LowerCtx<'a> {
         cur_fn_name: Option<&str>,
     ) -> Result<CoreExpr, String> {
         match ty {
-            Type::AtomicU64 => Ok(empty_begin(loc)),
+            Type::AtomicU64 | Type::MaybeUninit(_) => Ok(empty_begin(loc)),
             Type::AtomicPtr(inner) if matches!(inner.as_ref(), Type::Shared(_)) => {
                 // Automatic EBR drop for `(AtomicPtr (Shared T))`:
                 // exchange with NULL (AcqRel) so redundant drops are idempotent, and if
@@ -2824,12 +3286,13 @@ impl<'a> LowerCtx<'a> {
             Type::AtomicPtr(_) => Ok(empty_begin(loc)),
             Type::Box(elem) => {
                 self.need_rt("bedrock_free");
-                if self.layout().is_resource(elem) {
+                if self.layout().needs_drop(elem) {
                     let hname = self.get_or_make_box_drop(ty)?;
                     Ok(CoreExpr::Call {
                         fn_name: hname,
                         args: vec![val_expr],
                         ret_types: Vec::new(),
+                        musttail: false,
                         loc,
                     })
                 } else {
@@ -2843,17 +3306,19 @@ impl<'a> LowerCtx<'a> {
             }
             Type::Shared(elem) => {
                 self.need_rt("bedrock_free");
-                if self.layout().is_resource(elem) {
+                if self.layout().needs_drop(elem) {
                     let hname = self.get_or_make_shared_drop(ty)?;
                     Ok(CoreExpr::Call {
                         fn_name: hname,
                         args: vec![val_expr],
                         ret_types: Vec::new(),
+                        musttail: false,
                         loc,
                     })
                 } else {
                     let sp_var = self.fresh_tmp("sh_drop");
                     let old_rc = self.fresh_tmp("sh_old");
+                    let acq_rc = self.fresh_tmp("sh_acq");
                     Ok(CoreExpr::Let {
                         name: sp_var.clone(),
                         ty: CoreType::Ptr,
@@ -2866,21 +3331,38 @@ impl<'a> LowerCtx<'a> {
                                 ty: CoreType::I64,
                                 addr: Box::new(var_atom(&sp_var, CoreType::Ptr)),
                                 delta: Box::new(int_atom(1, CoreType::I64)),
-                                order: CoreAtomicOrder::AcqRel,
+                                order: CoreAtomicOrder::Release,
                                 loc: loc.clone(),
                             }),
                             body: Box::new(CoreExpr::If {
-                                cond: Box::new(CoreExpr::BinOp {
-                                    op: CoreBinOp::Eq,
-                                    ty: CoreType::I64,
-                                    lhs: Box::new(var_atom(old_rc, CoreType::I64)),
-                                    rhs: Box::new(int_atom(1, CoreType::I64)),
+                                cond: Box::new(CoreExpr::UnOp {
+                                    op: CoreUnOp::ExpectFalse,
+                                    from_ty: CoreType::I1,
+                                    to_ty: CoreType::I1,
+                                    arg: Box::new(CoreExpr::BinOp {
+                                        op: CoreBinOp::Eq,
+                                        ty: CoreType::I64,
+                                        lhs: Box::new(var_atom(old_rc, CoreType::I64)),
+                                        rhs: Box::new(int_atom(1, CoreType::I64)),
+                                        loc: loc.clone(),
+                                    }),
                                     loc: loc.clone(),
                                 }),
-                                then_br: Box::new(CoreExpr::CallC {
-                                    fn_name: "bedrock_free".to_string(),
-                                    args: vec![var_atom(sp_var, CoreType::Ptr)],
-                                    ret_type: CoreType::Void,
+                                then_br: Box::new(CoreExpr::Let {
+                                    name: acq_rc,
+                                    ty: CoreType::I64,
+                                    rhs: Box::new(CoreExpr::AtomicLoad {
+                                        ty: CoreType::I64,
+                                        addr: Box::new(var_atom(&sp_var, CoreType::Ptr)),
+                                        order: CoreAtomicOrder::Acquire,
+                                        loc: loc.clone(),
+                                    }),
+                                    body: Box::new(CoreExpr::CallC {
+                                        fn_name: "bedrock_free".to_string(),
+                                        args: vec![var_atom(sp_var, CoreType::Ptr)],
+                                        ret_type: CoreType::Void,
+                                        loc: loc.clone(),
+                                    }),
                                     loc: loc.clone(),
                                 }),
                                 else_br: Box::new(empty_begin(loc.clone())),
@@ -2916,12 +3398,15 @@ impl<'a> LowerCtx<'a> {
                 };
                 let decl = self.layout().resolve_struct(sref)?.clone();
                 let sinfo = self.layout().struct_layout(sref, targs)?;
+                if decl.layout == StructLayoutKind::Union {
+                    return Ok(empty_begin(loc));
+                }
                 let packed = decl.layout == StructLayoutKind::Packed;
                 let sp_var = self.fresh_tmp("s_drop");
                 let mut field_drops = Vec::new();
                 for f in decl.fields.iter().rev() {
                     let fty = sinfo.field_types[&f.name].clone();
-                    if !self.layout().is_resource(&fty) {
+                    if !self.layout().needs_drop(&fty) {
                         continue;
                     }
                     let foff = sinfo.field_offsets[&f.name];
@@ -2966,6 +3451,7 @@ impl<'a> LowerCtx<'a> {
                                 fn_name: dn,
                                 args: vec![var_atom(&sp_var, CoreType::Ptr)],
                                 ret_types: rts,
+                                musttail: false,
                                 loc: loc.clone(),
                             }
                         } else {
@@ -2973,6 +3459,7 @@ impl<'a> LowerCtx<'a> {
                                 fn_name: dn,
                                 args: vec![val_expr],
                                 ret_types: rts,
+                                musttail: false,
                                 loc,
                             });
                         }
@@ -2983,6 +3470,7 @@ impl<'a> LowerCtx<'a> {
                             fn_name: dn,
                             args: vec![var_atom(&sp_var, CoreType::Ptr)],
                             ret_types: rts,
+                            musttail: false,
                             loc: loc.clone(),
                         };
                         let mut seq_items = Vec::with_capacity(1 + field_drops.len());
@@ -3019,7 +3507,7 @@ impl<'a> LowerCtx<'a> {
                 })
             }
             Type::Union(uref, targs) => {
-                if !self.layout().is_resource(ty) {
+                if !self.layout().needs_drop(ty) {
                     return Ok(empty_begin(loc));
                 }
                 let ul = self.layout().union_layout(uref, targs)?;
@@ -3075,7 +3563,7 @@ impl<'a> LowerCtx<'a> {
                     let mut vdrops = Vec::new();
                     for f in vdecl.fields.iter().rev() {
                         let fty = vl.field_types[&f.name].clone();
-                        if !self.layout().is_resource(&fty) {
+                        if !self.layout().needs_drop(&fty) {
                             continue;
                         }
                         let foff = poff + vl.field_offsets[&f.name];
@@ -3146,7 +3634,7 @@ impl<'a> LowerCtx<'a> {
                 })
             }
             Type::Array(elem, len) => {
-                if *len == 0 || !self.layout().is_resource(elem) {
+                if *len == 0 || !self.layout().needs_drop(elem) {
                     return Ok(empty_begin(loc));
                 }
                 let ap_var = self.fresh_tmp("arr_drop");
@@ -3313,7 +3801,7 @@ impl<'a> LowerCtx<'a> {
         loc: Loc,
         cur_fn_name: Option<&str>,
     ) -> Result<CoreExpr, String> {
-        if !self.layout().is_resource(ty)
+        if !self.layout().needs_drop(ty)
             || matches!(ty, Type::AtomicU64)
             || matches!(ty, Type::AtomicPtr(inner) if !matches!(inner.as_ref(), Type::Shared(_)))
         {
@@ -3672,6 +4160,24 @@ impl<'a> LowerCtx<'a> {
                 }
                 let decl = self.layout().resolve_struct(sref)?.clone();
                 let sinfo = self.layout().struct_layout(sref, targs)?;
+                if decl.layout == StructLayoutKind::Union {
+                    if sinfo.size == 0 {
+                        return Ok(int_atom(1, CoreType::I1));
+                    }
+                    self.need_rt("bedrock_memcmp");
+                    return Ok(CoreExpr::BinOp {
+                        op: CoreBinOp::Eq,
+                        ty: CoreType::I32,
+                        lhs: Box::new(CoreExpr::CallC {
+                            fn_name: "bedrock_memcmp".to_string(),
+                            args: vec![a_ptr, b_ptr, int_atom(sinfo.size as i128, CoreType::I64)],
+                            ret_type: CoreType::I32,
+                            loc: loc.clone(),
+                        }),
+                        rhs: Box::new(int_atom(0, CoreType::I32)),
+                        loc,
+                    });
+                }
                 let packed = decl.layout == StructLayoutKind::Packed;
                 let pa = self.fresh_tmp("seq_a");
                 let pb = self.fresh_tmp("seq_b");
@@ -3871,7 +4377,7 @@ impl<'a> LowerCtx<'a> {
                             loc: loc.clone(),
                         };
                     }
-                    cases.push((vl.index as i128, vchain));
+                    cases.push((vec![vl.index as i128], vchain));
                 }
                 let sw = CoreExpr::Switch {
                     ty: tag_cty,
@@ -4951,7 +5457,63 @@ impl<'a> LowerCtx<'a> {
     ) -> Result<CoreExpr, String> {
         let abi = self.cur_abi.clone().unwrap();
         let clean_expr = self.run_cleanups(&state.cleanups, &state.live_vars, loc.clone())?;
-        if abi.sret {
+        if let Some(ref chunks) = abi.reg_ret {
+            let (base_var, bind_base) = if is_atom(&val_expr) {
+                (val_expr, None)
+            } else {
+                let bv = self.fresh_tmp("rret_p");
+                (var_atom(&bv, CoreType::Ptr), Some((bv, val_expr)))
+            };
+            let mut chunk_tmps: Vec<(String, CoreType, usize, usize)> =
+                Vec::with_capacity(chunks.len());
+            for &(off, cty, cal) in chunks {
+                let ct = self.fresh_tmp("rret_w");
+                chunk_tmps.push((ct, cty, off, cal));
+            }
+            let mut ret_vals = Vec::with_capacity(chunks.len() + usize::from(abi.tag_ty.is_some()));
+            if let Some(tt) = abi.tag_ty {
+                ret_vals.push(int_atom(0, tt));
+            }
+            for (ct, cty, _, _) in &chunk_tmps {
+                ret_vals.push(var_atom(ct, *cty));
+            }
+            let mut body = c_seq(
+                vec![
+                    clean_expr,
+                    CoreExpr::Return {
+                        vals: ret_vals,
+                        loc: loc.clone(),
+                    },
+                ],
+                loc.clone(),
+            );
+            for (ct, cty, off, cal) in chunk_tmps.into_iter().rev() {
+                let addr = inbounds_off(base_var.clone(), off, loc.clone());
+                body = CoreExpr::Let {
+                    name: ct,
+                    ty: cty,
+                    rhs: Box::new(CoreExpr::Load {
+                        ty: cty,
+                        addr: Box::new(addr),
+                        align: cal,
+                        loc: loc.clone(),
+                    }),
+                    body: Box::new(body),
+                    loc: loc.clone(),
+                };
+            }
+            if let Some((bv, rhs)) = bind_base {
+                Ok(CoreExpr::Let {
+                    name: bv,
+                    ty: CoreType::Ptr,
+                    rhs: Box::new(rhs),
+                    body: Box::new(body),
+                    loc,
+                })
+            } else {
+                Ok(body)
+            }
+        } else if abi.sret {
             let sz = self.layout().type_size(&abi.ret_type)?;
             let al = self.layout().type_align(&abi.ret_type)?.max(1);
             let sret_atom = var_atom("__sret", CoreType::Ptr);
@@ -5219,6 +5781,24 @@ impl<'a> LowerCtx<'a> {
                     loc: e.loc.clone(),
                 })
             }
+            ExprKind::StaticRef { global_ref } => {
+                let (scope, cname, bytes, al) = self.global_storage_spec(global_ref)?;
+                let ptr_tmp = self.fresh_tmp("gptr");
+                let body = k(self, var_atom(&ptr_tmp, CoreType::Ptr), state, Vec::new())?;
+                Ok(CoreExpr::Let {
+                    name: ptr_tmp,
+                    ty: CoreType::Ptr,
+                    rhs: Box::new(CoreExpr::Storage {
+                        scope,
+                        name: Some(cname),
+                        bytes,
+                        align: al,
+                        loc: e.loc.clone(),
+                    }),
+                    body: Box::new(body),
+                    loc: e.loc.clone(),
+                })
+            }
             ExprKind::Var {
                 name,
                 top_ref: None,
@@ -5353,7 +5933,7 @@ impl<'a> LowerCtx<'a> {
                 let ty = e.ty_ref().clone();
                 let loc = e.loc.clone();
                 let owned_temp = track_temps
-                    && self.layout().is_resource(&ty)
+                    && self.layout().needs_drop(&ty)
                     && !is_epoch_load_expr(e);
                 self.lower_k(
                     e,
@@ -5528,7 +6108,7 @@ impl<'a> LowerCtx<'a> {
         loc: Loc,
         has_rest: bool,
     ) -> LState<'a> {
-        if has_rest && self.layout().is_resource(ty) {
+        if has_rest && self.layout().needs_drop(ty) {
             st.cleanups.push(Cleanup::DropValue {
                 val,
                 ty: ty.clone(),
@@ -6279,7 +6859,7 @@ impl<'a> LowerCtx<'a> {
             _ => {
                 let ty = target.ty_ref().clone();
                 let loc = target.loc.clone();
-                let owned_temp = self.layout().is_resource(&ty)
+                let owned_temp = self.layout().needs_drop(&ty)
                     && !is_borrowed_place(target)
                     && !is_epoch_load_expr(target);
                 self.lower_k(
@@ -6341,6 +6921,7 @@ impl<'a> LowerCtx<'a> {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lower_call_args_k(
         &mut self,
         kparams: Vec<KParam>,
@@ -6349,6 +6930,7 @@ impl<'a> LowerCtx<'a> {
         state: LState<'a>,
         loc: Loc,
         scoped_arg_copies: bool,
+        param_reg_chunks: Option<Vec<Option<Vec<(usize, CoreType, usize)>>>>,
         k: CallArgsCont<'a>,
     ) -> Result<CoreExpr, String> {
         if kparams.len() != args.len() {
@@ -6371,6 +6953,7 @@ impl<'a> LowerCtx<'a> {
             state,
             loc,
             scoped_arg_copies,
+            param_reg_chunks,
             k,
         )
     }
@@ -6388,6 +6971,7 @@ impl<'a> LowerCtx<'a> {
         mut st: LState<'a>,
         loc: Loc,
         scoped_arg_copies: bool,
+        param_reg_chunks: Option<Vec<Option<Vec<(usize, CoreType, usize)>>>>,
         k: CallArgsCont<'a>,
     ) -> Result<CoreExpr, String> {
         if idx >= kparams.len() {
@@ -6422,6 +7006,7 @@ impl<'a> LowerCtx<'a> {
                             st1,
                             loc,
                             scoped_arg_copies,
+                            param_reg_chunks,
                             k,
                         )
                     } else {
@@ -6438,6 +7023,7 @@ impl<'a> LowerCtx<'a> {
                             st1,
                             loc.clone(),
                             scoped_arg_copies,
+                            param_reg_chunks,
                             k,
                         )?;
                         Ok(CoreExpr::Let {
@@ -6451,6 +7037,73 @@ impl<'a> LowerCtx<'a> {
                 }),
             )
         } else if pty.is_aggregate() {
+            let reg_chunks_opt = param_reg_chunks
+                .as_ref()
+                .and_then(|v| v.get(idx))
+                .and_then(|o| o.clone());
+            if let Some(chunks) = reg_chunks_opt {
+                return self.lower_k(
+                    a,
+                    &env,
+                    st,
+                    None,
+                    Box::new(move |ctx, aptr, st1| {
+                        let (base_atom, bind_base) = if is_atom(&aptr) {
+                            (aptr, None)
+                        } else {
+                            let bt = ctx.fresh_tmp("rarg_p");
+                            (var_atom(&bt, CoreType::Ptr), Some((bt, aptr)))
+                        };
+                        let mut loaded: Vec<(String, CoreType, usize, usize)> =
+                            Vec::with_capacity(chunks.len());
+                        for (off, cty, cal) in chunks {
+                            let wn = ctx.fresh_tmp("rarg_w");
+                            acc.push(var_atom(&wn, cty));
+                            loaded.push((wn, cty, off, cal));
+                        }
+                        let mut rest = ctx.lower_call_args_k_rec(
+                            idx + 1,
+                            kparams,
+                            args,
+                            outer_cls,
+                            acc,
+                            btemps,
+                            env_cl,
+                            st1,
+                            loc.clone(),
+                            scoped_arg_copies,
+                            param_reg_chunks,
+                            k,
+                        )?;
+                        for (wn, cty, off, cal) in loaded.into_iter().rev() {
+                            let addr = inbounds_off(base_atom.clone(), off, loc.clone());
+                            rest = CoreExpr::Let {
+                                name: wn,
+                                ty: cty,
+                                rhs: Box::new(CoreExpr::Load {
+                                    ty: cty,
+                                    addr: Box::new(addr),
+                                    align: cal,
+                                    loc: loc.clone(),
+                                }),
+                                body: Box::new(rest),
+                                loc: loc.clone(),
+                            };
+                        }
+                        if let Some((bt, rhs)) = bind_base {
+                            Ok(CoreExpr::Let {
+                                name: bt,
+                                ty: CoreType::Ptr,
+                                rhs: Box::new(rhs),
+                                body: Box::new(rest),
+                                loc,
+                            })
+                        } else {
+                            Ok(rest)
+                        }
+                    }),
+                );
+            }
             let is_plain_var = !self.layout().is_resource(&pty)
                 && matches!(a.kind, ExprKind::Var { top_ref: None, .. });
             self.lower_k(
@@ -6476,6 +7129,7 @@ impl<'a> LowerCtx<'a> {
                             st1,
                             loc.clone(),
                             scoped_arg_copies,
+                            param_reg_chunks,
                             k,
                         )?;
                         let cp_body = c_seq(
@@ -6534,6 +7188,7 @@ impl<'a> LowerCtx<'a> {
                             st2,
                             loc,
                             scoped_arg_copies,
+                            param_reg_chunks,
                             k,
                         )
                     } else {
@@ -6556,6 +7211,7 @@ impl<'a> LowerCtx<'a> {
                             st2,
                             loc.clone(),
                             scoped_arg_copies,
+                            param_reg_chunks,
                             k,
                         )?;
                         Ok(CoreExpr::Let {
@@ -6587,6 +7243,7 @@ impl<'a> LowerCtx<'a> {
                         st1,
                         loc.clone(),
                         scoped_arg_copies,
+                        param_reg_chunks,
                         k,
                     )?;
                     Ok(c_seq(vec![v, rest], loc))
@@ -6618,6 +7275,7 @@ impl<'a> LowerCtx<'a> {
                             st2,
                             loc,
                             scoped_arg_copies,
+                            param_reg_chunks,
                             k,
                         )
                     } else {
@@ -6640,6 +7298,7 @@ impl<'a> LowerCtx<'a> {
                             st2,
                             loc.clone(),
                             scoped_arg_copies,
+                            param_reg_chunks,
                             k,
                         )?;
                         Ok(CoreExpr::Let {
@@ -6715,9 +7374,51 @@ impl<'a> LowerCtx<'a> {
             st.cleanups = outer_cleanups;
             return k(self, acc, st);
         }
+        let bmode = bindings[idx].mode;
         let e = &bindings[idx].init;
         let has_rest = idx + 1 < bindings.len();
         let env_cl = env.clone();
+        if bmode != Mode::Owned {
+            let cont: Cont<'a> = Box::new(move |ctx, v, st1| {
+                if is_atom(&v) {
+                    acc.push(v);
+                    ctx.lower_binding_inits_k_rec(
+                        idx + 1,
+                        bindings,
+                        outer_cleanups,
+                        acc,
+                        env_cl,
+                        st1,
+                        k,
+                    )
+                } else {
+                    let t = ctx.fresh_tmp("larg");
+                    let t_atom = var_atom(&t, CoreType::Ptr);
+                    acc.push(t_atom);
+                    let rest = ctx.lower_binding_inits_k_rec(
+                        idx + 1,
+                        bindings,
+                        outer_cleanups,
+                        acc,
+                        env_cl,
+                        st1,
+                        k,
+                    )?;
+                    Ok(CoreExpr::Let {
+                        name: t,
+                        ty: CoreType::Ptr,
+                        rhs: Box::new(v),
+                        body: Box::new(rest),
+                        loc: e.loc.clone(),
+                    })
+                }
+            });
+            return if matches!(e.ty_ref(), Type::Slice(_, _)) {
+                self.lower_k(e, &env, st, None, cont)
+            } else {
+                self.lower_addr_k(e, &env, st, cont)
+            };
+        }
         self.lower_k(
             e,
             &env,
@@ -6784,6 +7485,159 @@ impl<'a> LowerCtx<'a> {
         )
     }
 
+    fn lower_recur_args_k(
+        &mut self,
+        args: &'a [Expr],
+        modes: Vec<Mode>,
+        env: &VarEnv,
+        state: LState<'a>,
+        k: ListCont<'a>,
+    ) -> Result<CoreExpr, String> {
+        let outer_cleanups = state.cleanups.clone();
+        self.lower_recur_args_k_rec(
+            0,
+            args,
+            modes,
+            outer_cleanups,
+            Vec::new(),
+            env.clone(),
+            state,
+            k,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_recur_args_k_rec(
+        &mut self,
+        idx: usize,
+        args: &'a [Expr],
+        modes: Vec<Mode>,
+        outer_cleanups: Vec<Cleanup<'a>>,
+        mut acc: Vec<CoreExpr>,
+        env: VarEnv,
+        mut st: LState<'a>,
+        k: ListCont<'a>,
+    ) -> Result<CoreExpr, String> {
+        if idx >= args.len() {
+            st.cleanups = outer_cleanups;
+            return k(self, acc, st);
+        }
+        let pmode = modes.get(idx).copied().unwrap_or(Mode::Owned);
+        let e = &args[idx];
+        let has_rest = idx + 1 < args.len();
+        let env_cl = env.clone();
+        if pmode != Mode::Owned {
+            let cont: Cont<'a> = Box::new(move |ctx, v, st1| {
+                if is_atom(&v) {
+                    acc.push(v);
+                    ctx.lower_recur_args_k_rec(
+                        idx + 1,
+                        args,
+                        modes,
+                        outer_cleanups,
+                        acc,
+                        env_cl,
+                        st1,
+                        k,
+                    )
+                } else {
+                    let t = ctx.fresh_tmp("rarg");
+                    let t_atom = var_atom(&t, CoreType::Ptr);
+                    acc.push(t_atom);
+                    let rest = ctx.lower_recur_args_k_rec(
+                        idx + 1,
+                        args,
+                        modes,
+                        outer_cleanups,
+                        acc,
+                        env_cl,
+                        st1,
+                        k,
+                    )?;
+                    Ok(CoreExpr::Let {
+                        name: t,
+                        ty: CoreType::Ptr,
+                        rhs: Box::new(v),
+                        body: Box::new(rest),
+                        loc: e.loc.clone(),
+                    })
+                }
+            });
+            return if matches!(e.ty_ref(), Type::Slice(_, _)) {
+                self.lower_k(e, &env, st, None, cont)
+            } else {
+                self.lower_addr_k(e, &env, st, cont)
+            };
+        }
+        self.lower_k(
+            e,
+            &env,
+            st,
+            None,
+            Box::new(move |ctx, v, st1| {
+                let ety = e.ty_ref();
+                let cty = expr_result_core_ty(ety)?;
+                if is_atom(&v) {
+                    let st2 = if is_epoch_load_expr(e) {
+                        st1
+                    } else {
+                        ctx.stage_arg(st1, v.clone(), ety, e.loc.clone(), has_rest)
+                    };
+                    acc.push(v);
+                    ctx.lower_recur_args_k_rec(
+                        idx + 1,
+                        args,
+                        modes,
+                        outer_cleanups,
+                        acc,
+                        env_cl,
+                        st2,
+                        k,
+                    )
+                } else if cty == CoreType::Void {
+                    acc.push(int_atom(0, CoreType::I8));
+                    let rest = ctx.lower_recur_args_k_rec(
+                        idx + 1,
+                        args,
+                        modes,
+                        outer_cleanups,
+                        acc,
+                        env_cl,
+                        st1,
+                        k,
+                    )?;
+                    Ok(c_seq(vec![v, rest], e.loc.clone()))
+                } else {
+                    let t = ctx.fresh_tmp("rarg");
+                    let t_atom = var_atom(&t, cty);
+                    let st2 = if is_epoch_load_expr(e) {
+                        st1
+                    } else {
+                        ctx.stage_arg(st1, t_atom.clone(), ety, e.loc.clone(), has_rest)
+                    };
+                    acc.push(t_atom);
+                    let rest = ctx.lower_recur_args_k_rec(
+                        idx + 1,
+                        args,
+                        modes,
+                        outer_cleanups,
+                        acc,
+                        env_cl,
+                        st2,
+                        k,
+                    )?;
+                    Ok(CoreExpr::Let {
+                        name: t,
+                        ty: cty,
+                        rhs: Box::new(v),
+                        body: Box::new(rest),
+                        loc: e.loc.clone(),
+                    })
+                }
+            }),
+        )
+    }
+
     fn lower_begin_rec(
         &mut self,
         idx: usize,
@@ -6830,6 +7684,7 @@ impl<'a> LowerCtx<'a> {
         let actual_ty = bty.unwrap_or_else(|| rhs_expr.ty_ref()).clone();
         let is_epoch_borrow = is_epoch_load_expr(rhs_expr);
         let is_res = !is_epoch_borrow && self.layout().is_resource(&actual_ty);
+        let needs_dr = !is_epoch_borrow && self.layout().needs_drop(&actual_ty);
         let bmode = if is_epoch_borrow {
             Mode::Ref
         } else {
@@ -6865,7 +7720,7 @@ impl<'a> LowerCtx<'a> {
                     core_ty: CoreType::Ptr,
                 },
             );
-            if is_res {
+            if needs_dr {
                 st_cur.live_vars.insert(fresh_core.clone());
                 st_cur.cleanups.push(Cleanup::DropVar {
                     var_core_name: fresh_core.clone(),
@@ -6933,7 +7788,7 @@ impl<'a> LowerCtx<'a> {
                     core_ty: cty,
                 },
             );
-            if is_res {
+            if needs_dr {
                 st_cur.live_vars.insert(fresh_core.clone());
                 st_cur.cleanups.push(Cleanup::DropVar {
                     var_core_name: fresh_core.clone(),
@@ -7019,7 +7874,7 @@ impl<'a> LowerCtx<'a> {
     ) -> Result<CoreExpr, String> {
         let actual_ty = bty.unwrap_or_else(|| binit.ty_ref()).clone();
         let is_epoch_borrow = is_epoch_load_expr(binit);
-        let is_res = !is_epoch_borrow && self.layout().is_resource(&actual_ty);
+        let is_res = !is_epoch_borrow && self.layout().needs_drop(&actual_ty);
         let fresh_core = self.fresh_tmp(bn);
         let sz = self.layout().type_size(&actual_ty)?;
         let al = self.layout().type_align(&actual_ty)?.max(1);
@@ -7898,6 +8753,168 @@ impl<'a> LowerCtx<'a> {
                 };
                 k(self, int_atom(sz as i128, cty), state)
             }
+            ExprKind::StructMakeNamed { .. } => {
+                unreachable!("StructMakeNamed must be desugared in elaborate")
+            }
+            ExprKind::CfnRef { callee } => {
+                k(self, CoreExpr::Atom(CoreAtom::FnPtr(callee.name.clone())), state)
+            }
+            ExprKind::StaticRef { global_ref } => {
+                let (scope, cname, bytes, al) = self.global_storage_spec(global_ref)?;
+                let ptr_tmp = self.fresh_tmp("gptr");
+                let body = k(self, var_atom(&ptr_tmp, CoreType::Ptr), state)?;
+                Ok(CoreExpr::Let {
+                    name: ptr_tmp,
+                    ty: CoreType::Ptr,
+                    rhs: Box::new(CoreExpr::Storage {
+                        scope,
+                        name: Some(cname),
+                        bytes,
+                        align: al,
+                        loc: loc.clone(),
+                    }),
+                    body: Box::new(body),
+                    loc,
+                })
+            }
+            ExprKind::TlsGet { global_ref } => {
+                let ty = e.ty_ref().clone();
+                let (scope, cname, bytes, al) = self.global_storage_spec(global_ref)?;
+                let sz = self.layout().type_size(&ty)?;
+                let ptr_tmp = self.fresh_tmp("tptr");
+                let body = if matches!(ty, Type::Unit | Type::Never) {
+                    k(self, empty_begin(loc.clone()), state)?
+                } else if ty.is_aggregate() {
+                    let (dst_expr, wrap_slot) = if let Some(rs) = return_slot {
+                        (rs, None)
+                    } else {
+                        let slot = self.fresh_tmp("tls_val");
+                        (var_atom(&slot, CoreType::Ptr), Some(slot))
+                    };
+                    let cont = k(self, dst_expr.clone(), state)?;
+                    let copy_and_cont = if sz > 0 {
+                        CoreExpr::Begin {
+                            exprs: vec![
+                                CoreExpr::Memcpy {
+                                    dst: Box::new(dst_expr),
+                                    src: Box::new(var_atom(&ptr_tmp, CoreType::Ptr)),
+                                    nbytes: Box::new(int_atom(sz as i128, CoreType::I64)),
+                                    align: al,
+                                    loc: loc.clone(),
+                                },
+                                cont,
+                            ],
+                            loc: loc.clone(),
+                        }
+                    } else {
+                        cont
+                    };
+                    if let Some(slot) = wrap_slot {
+                        CoreExpr::Let {
+                            name: slot,
+                            ty: CoreType::Ptr,
+                            rhs: Box::new(CoreExpr::StackSlot {
+                                size: sz.max(1),
+                                align: al,
+                                loc: loc.clone(),
+                            }),
+                            body: Box::new(copy_and_cont),
+                            loc: loc.clone(),
+                        }
+                    } else {
+                        copy_and_cont
+                    }
+                } else {
+                    let cty = type_to_core_scalar(&ty)?;
+                    let vtmp = self.fresh_tmp("tval");
+                    let cont = k(self, var_atom(&vtmp, cty), state)?;
+                    CoreExpr::Let {
+                        name: vtmp,
+                        ty: cty,
+                        rhs: Box::new(CoreExpr::Load {
+                            ty: cty,
+                            addr: Box::new(var_atom(&ptr_tmp, CoreType::Ptr)),
+                            align: al,
+                            loc: loc.clone(),
+                        }),
+                        body: Box::new(cont),
+                        loc: loc.clone(),
+                    }
+                };
+                Ok(CoreExpr::Let {
+                    name: ptr_tmp,
+                    ty: CoreType::Ptr,
+                    rhs: Box::new(CoreExpr::Storage {
+                        scope,
+                        name: Some(cname),
+                        bytes,
+                        align: al,
+                        loc: loc.clone(),
+                    }),
+                    body: Box::new(body),
+                    loc,
+                })
+            }
+            ExprKind::TlsSet { global_ref, val } => {
+                let vty = val.ty_ref().clone();
+                let (scope, cname, bytes, al) = self.global_storage_spec(global_ref)?;
+                let sz = self.layout().type_size(&vty)?;
+                self.lower_k(
+                    val,
+                    env,
+                    state,
+                    None,
+                    Box::new(move |ctx, val_ce, st1| {
+                        let ptr_tmp = ctx.fresh_tmp("tptr");
+                        let cont = k(ctx, empty_begin(loc.clone()), st1)?;
+                        let write_expr = if matches!(vty, Type::Unit | Type::Never) || sz == 0 {
+                            cont
+                        } else if vty.is_aggregate() {
+                            CoreExpr::Begin {
+                                exprs: vec![
+                                    CoreExpr::Memcpy {
+                                        dst: Box::new(var_atom(&ptr_tmp, CoreType::Ptr)),
+                                        src: Box::new(val_ce),
+                                        nbytes: Box::new(int_atom(sz as i128, CoreType::I64)),
+                                        align: al,
+                                        loc: loc.clone(),
+                                    },
+                                    cont,
+                                ],
+                                loc: loc.clone(),
+                            }
+                        } else {
+                            let cty = type_to_core_scalar(&vty)?;
+                            CoreExpr::Begin {
+                                exprs: vec![
+                                    CoreExpr::Store {
+                                        ty: cty,
+                                        addr: Box::new(var_atom(&ptr_tmp, CoreType::Ptr)),
+                                        val: Box::new(val_ce),
+                                        align: al,
+                                        loc: loc.clone(),
+                                    },
+                                    cont,
+                                ],
+                                loc: loc.clone(),
+                            }
+                        };
+                        Ok(CoreExpr::Let {
+                            name: ptr_tmp,
+                            ty: CoreType::Ptr,
+                            rhs: Box::new(CoreExpr::Storage {
+                                scope,
+                                name: Some(cname),
+                                bytes,
+                                align: al,
+                                loc: loc.clone(),
+                            }),
+                            body: Box::new(write_expr),
+                            loc,
+                        })
+                    }),
+                )
+            }
             ExprKind::Var { name, top_ref } => {
                 if let Some(cref) = top_ref {
                     let decl = self.resolve_const(cref)?;
@@ -7918,7 +8935,7 @@ impl<'a> LowerCtx<'a> {
                             k(self, CoreExpr::Atom(CoreAtom::Float(*f)), state)
                         }
                         ExprKind::Unit => k(self, empty_begin(loc), state),
-                        ExprKind::Prim { op, .. } if op == "null-ptr" => {
+                        ExprKind::Prim { op, .. } if op == "null-ptr" || op == "cfn-null" => {
                             k(self, CoreExpr::Atom(CoreAtom::Null), state)
                         }
                         _ => {
@@ -8423,6 +9440,7 @@ impl<'a> LowerCtx<'a> {
                         state,
                         loc.clone(),
                         false,
+                        None,
                         Box::new(move |ctx, cargs, st1, btemps| {
                             let mut st_after = st1;
                             st_after.cleanups = outer_cleanups;
@@ -8467,16 +9485,21 @@ impl<'a> LowerCtx<'a> {
                         }),
                     )
                 } else if let Some(cabi) = self.fn_abi_map.get(&cname).cloned() {
-                    let use_rslot = return_slot.is_some() && cabi.sret && cabi.tag_ty.is_none();
-                    let need_sret_alloc = cabi.sret && !use_rslot;
+                    let has_reg_ret = cabi.reg_ret.is_some();
+                    let agg_ret_slot = cabi.sret || has_reg_ret;
+                    let use_rslot = return_slot.is_some() && agg_ret_slot && cabi.tag_ty.is_none();
+                    let need_sret_alloc = agg_ret_slot && !use_rslot;
                     let scope_arg_copies = self.fn_safe_for_scoped_args(&cname)
-                        && cabi.k_params.iter().zip(args.iter()).any(|(p, a)| {
+                        && cabi.k_params.iter().enumerate().zip(args.iter()).any(|((pi, p), a)| {
                             p.mode == Mode::Owned
                                 && p.ty.is_aggregate()
+                                && cabi.param_reg_chunks.get(pi).and_then(|o| o.as_ref()).is_none()
                                 && !self.layout().is_resource(&p.ty)
                                 && matches!(a.kind, ExprKind::Var { top_ref: None, .. })
                         });
-                    let has_scalar_ret = if cabi.tag_ty.is_some() {
+                    let has_scalar_ret = if has_reg_ret {
+                        false
+                    } else if cabi.tag_ty.is_some() {
                         cabi.ret_types.len() > 1
                     } else {
                         !cabi.ret_types.is_empty()
@@ -8527,6 +9550,7 @@ impl<'a> LowerCtx<'a> {
                         state,
                         loc.clone(),
                         scope_arg_copies,
+                        Some(cabi.param_reg_chunks.clone()),
                         Box::new(move |ctx, cargs, st1, btemps| {
                             let mut st_after = st1.clone();
                             st_after.cleanups = outer_cleanups;
@@ -8551,11 +9575,12 @@ impl<'a> LowerCtx<'a> {
                                         Ok(c_seq(vec![drop_ce, trap], loc_cl.clone()))
                                     };
                                 }
+                                let is_agg_slot = cabi_cl.sret || cabi_cl.reg_ret.is_some();
                                 match fin {
                                     CallFinish::Scoped { exited, st_after: st_cell } => {
                                         exited.set(false);
                                         *st_cell.borrow_mut() = Some(st_after);
-                                        if cabi_cl.sret || !has_scalar_ret {
+                                        if is_agg_slot || !has_scalar_ret {
                                             Ok(if !has_btemps {
                                                 empty_begin(loc_cl.clone())
                                             } else {
@@ -8583,7 +9608,7 @@ impl<'a> LowerCtx<'a> {
                                     CallFinish::Direct(k_fn) => {
                                         if !has_btemps {
                                             k_fn(ctx2, ok_val, st_after)
-                                        } else if cabi_cl.sret || !has_scalar_ret || is_atom(&ok_val) {
+                                        } else if is_agg_slot || !has_scalar_ret || is_atom(&ok_val) {
                                             let cont = k_fn(ctx2, ok_val, st_after)?;
                                             Ok(c_seq(vec![drop_ce, cont], loc_cl.clone()))
                                         } else {
@@ -8607,8 +9632,10 @@ impl<'a> LowerCtx<'a> {
                             };
 
                             let mut full_args = cargs;
-                            if let Some(ref sr) = sret_for_inner {
-                                full_args.push(sr.clone());
+                            if cabi_cl.sret {
+                                if let Some(ref sr) = sret_for_inner {
+                                    full_args.push(sr.clone());
+                                }
                             }
                             let ap_name = if cabi_cl.apayload {
                                 let ap = ctx.fresh_tmp("apay");
@@ -8621,6 +9648,7 @@ impl<'a> LowerCtx<'a> {
                                 fn_name: cname_cl,
                                 args: full_args,
                                 ret_types: cabi_cl.ret_types.clone(),
+                                musttail: false,
                                 loc: loc_cl.clone(),
                             };
 
@@ -8629,6 +9657,44 @@ impl<'a> LowerCtx<'a> {
                                     let ok =
                                         deliver_ok(ctx, empty_begin(loc_cl.clone()), finish)?;
                                     return Ok(c_seq(vec![call_ce, ok], loc_cl));
+                                } else if let Some(ref chunks) = cabi_cl.reg_ret {
+                                    let dst = sret_for_inner.unwrap();
+                                    let mut rnames = Vec::with_capacity(chunks.len());
+                                    let mut rtys = Vec::with_capacity(chunks.len());
+                                    let mut stores = Vec::with_capacity(chunks.len() + 1);
+                                    for &(off, cty, cal) in chunks {
+                                        let rn = ctx.fresh_tmp("rres_w");
+                                        let addr = inbounds_off(dst.clone(), off, loc_cl.clone());
+                                        stores.push(CoreExpr::Store {
+                                            ty: cty,
+                                            addr: Box::new(addr),
+                                            val: Box::new(var_atom(&rn, cty)),
+                                            align: cal,
+                                            loc: loc_cl.clone(),
+                                        });
+                                        rnames.push(rn);
+                                        rtys.push(cty);
+                                    }
+                                    let ok = deliver_ok(ctx, dst, finish)?;
+                                    stores.push(ok);
+                                    let body_stores = c_seq(stores, loc_cl.clone());
+                                    if rnames.len() == 1 {
+                                        return Ok(CoreExpr::Let {
+                                            name: rnames.pop().unwrap(),
+                                            ty: rtys[0],
+                                            rhs: Box::new(call_ce),
+                                            body: Box::new(body_stores),
+                                            loc: loc_cl,
+                                        });
+                                    } else {
+                                        return Ok(CoreExpr::LetValues {
+                                            names: rnames,
+                                            tys: rtys,
+                                            rhs: Box::new(call_ce),
+                                            body: Box::new(body_stores),
+                                            loc: loc_cl,
+                                        });
+                                    }
                                 } else if cabi_cl.sret {
                                     let ok = deliver_ok(ctx, sret_for_inner.unwrap(), finish)?;
                                     return Ok(c_seq(vec![call_ce, ok], loc_cl));
@@ -8822,7 +9888,7 @@ impl<'a> LowerCtx<'a> {
                             body_ce
                         } else {
                             let st_done = st_after_call.unwrap().borrow_mut().take().unwrap();
-                            if cabi.sret {
+                            if cabi.sret || has_reg_ret {
                                 let cont = k_outer(self, sret_for_outer.unwrap(), st_done)?;
                                 c_seq(vec![body_ce, cont], loc.clone())
                             } else if !has_scalar_ret {
@@ -8869,6 +9935,387 @@ impl<'a> LowerCtx<'a> {
                     ))
                 }
             }
+            ExprKind::TailCall { callee, args, .. } => {
+                let cname = callee.name.clone();
+                let cabi = self.fn_abi_map.get(&cname).cloned().ok_or_else(|| {
+                    format!(
+                        "bedrock [lower]: {}: unknown tail-call target `{}` in `{}`",
+                        loc, cname, self.cur_fn_name
+                    )
+                })?;
+                let caller_abi = self.cur_abi.clone().ok_or_else(|| {
+                    format!(
+                        "bedrock [lower]: {}: tail-call `{}` outside function",
+                        loc, cname
+                    )
+                })?;
+                let loc_cl = loc.clone();
+                self.lower_call_args_k(
+                    cabi.k_params.clone(),
+                    args,
+                    env,
+                    state,
+                    loc.clone(),
+                    false,
+                    Some(cabi.param_reg_chunks.clone()),
+                    Box::new(move |ctx, mut cargs, st1, btemps| {
+                        let mut pre: Vec<CoreExpr> = Vec::new();
+                        for (pi, p) in cabi.k_params.iter().enumerate() {
+                            if p.mode == Mode::Owned
+                                && p.ty.is_aggregate()
+                                && cabi.param_reg_chunks[pi].is_none()
+                            {
+                                let cidx = cabi.param_c_ranges[pi].0;
+                                let dst_name = &caller_abi.c_params[cidx].0;
+                                let already_same = matches!(
+                                    &cargs[cidx],
+                                    CoreExpr::Atom(CoreAtom::Var(v, _)) if v == dst_name
+                                );
+                                if !already_same {
+                                    let sz = ctx.layout().type_size(&p.ty)?.max(1);
+                                    let al = ctx.layout().type_align(&p.ty)?.max(1);
+                                    let dst_atom = var_atom(dst_name, CoreType::Ptr);
+                                    pre.push(CoreExpr::Memmove {
+                                        dst: Box::new(dst_atom.clone()),
+                                        src: Box::new(cargs[cidx].clone()),
+                                        nbytes: Box::new(int_atom(sz as i128, CoreType::I64)),
+                                        align: al,
+                                        loc: loc_cl.clone(),
+                                    });
+                                    cargs[cidx] = dst_atom;
+                                }
+                            }
+                        }
+                        if cabi.sret {
+                            cargs.push(var_atom("__sret", CoreType::Ptr));
+                        }
+                        if !btemps.is_empty() {
+                            pre.push(ctx.run_cleanups(&btemps, &st1.live_vars, loc_cl.clone())?);
+                        }
+                        pre.push(CoreExpr::Call {
+                            fn_name: cname,
+                            args: cargs,
+                            ret_types: cabi.ret_types.clone(),
+                            musttail: true,
+                            loc: loc_cl.clone(),
+                        });
+                        Ok(c_seq(pre, loc_cl))
+                    }),
+                )
+            }
+            ExprKind::Dispatch {
+                table,
+                index,
+                args,
+                tail,
+            } => {
+                let dt_name = table.name.clone();
+                let dt = *self.dispatch_table_map.get(&dt_name).ok_or_else(|| {
+                    format!(
+                        "bedrock [lower]: {}: unknown dispatch table `{}` in `{}`",
+                        loc, dt_name, self.cur_fn_name
+                    )
+                })?;
+                let dt_len = dt.entries.len();
+                let entry0 = dt.entries[0].clone();
+                let cabi = self.fn_abi_map.get(&entry0).cloned().ok_or_else(|| {
+                    format!(
+                        "bedrock [lower]: {}: missing ABI for dispatch table `{}` entry `{}`",
+                        loc, dt_name, entry0
+                    )
+                })?;
+                let idx_ty = index.ty_ref().clone();
+                let idx_signed = matches!(idx_ty, Type::Int(_, true));
+                let idx_cty = type_to_core_scalar(&idx_ty)?;
+                let is_tail = *tail;
+                let loc_cl = loc.clone();
+                let args_slice = args;
+                let env_cl = env.clone();
+                let rslot = return_slot;
+                self.lower_k(
+                    index,
+                    env,
+                    state,
+                    None,
+                    Box::new(move |ctx, idx_ce, st0| {
+                        let idx_i64 = if idx_cty == CoreType::I64 {
+                            idx_ce
+                        } else {
+                            CoreExpr::UnOp {
+                                op: if idx_signed {
+                                    CoreUnOp::Sext
+                                } else {
+                                    CoreUnOp::Zext
+                                },
+                                from_ty: idx_cty,
+                                to_ty: CoreType::I64,
+                                arg: Box::new(idx_ce),
+                                loc: loc_cl.clone(),
+                            }
+                        };
+                        let idx_var = ctx.fresh_tmp("didx");
+                        let idx_atom = var_atom(&idx_var, CoreType::I64);
+                        let bounds_check = if ctx.checked || ctx.is_trapped_loc(&loc_cl) {
+                            Some(CoreExpr::If {
+                                cond: Box::new(CoreExpr::UnOp {
+                                    op: CoreUnOp::ExpectFalse,
+                                    from_ty: CoreType::I1,
+                                    to_ty: CoreType::I1,
+                                    arg: Box::new(CoreExpr::BinOp {
+                                        op: CoreBinOp::UGe,
+                                        ty: CoreType::I64,
+                                        lhs: Box::new(idx_atom.clone()),
+                                        rhs: Box::new(int_atom(dt_len as i128, CoreType::I64)),
+                                        loc: loc_cl.clone(),
+                                    }),
+                                    loc: loc_cl.clone(),
+                                }),
+                                then_br: Box::new(CoreExpr::Trap {
+                                    msg: format!("dispatch index out of bounds for `{}`", dt_name),
+                                    loc: loc_cl.clone(),
+                                }),
+                                else_br: Box::new(empty_begin(loc_cl.clone())),
+                                tys: Vec::new(),
+                                loc: loc_cl.clone(),
+                            })
+                        } else {
+                            None
+                        };
+
+                        let inner = if is_tail {
+                            let caller_abi = ctx.cur_abi.clone().ok_or_else(|| {
+                                format!(
+                                    "bedrock [lower]: {}: tail-dispatch `{}` outside function",
+                                    loc_cl, dt_name
+                                )
+                            })?;
+                            let loc2 = loc_cl.clone();
+                            let dt_name2 = dt_name.clone();
+                            let idx_atom2 = idx_atom.clone();
+                            ctx.lower_call_args_k(
+                                cabi.k_params.clone(),
+                                args_slice,
+                                &env_cl,
+                                st0,
+                                loc_cl.clone(),
+                                false,
+                                Some(cabi.param_reg_chunks.clone()),
+                                Box::new(move |ctx2, mut cargs, st1, btemps| {
+                                    let mut pre: Vec<CoreExpr> = Vec::new();
+                                    for (pi, p) in cabi.k_params.iter().enumerate() {
+                                        if p.mode == Mode::Owned
+                                            && p.ty.is_aggregate()
+                                            && cabi.param_reg_chunks[pi].is_none()
+                                        {
+                                            let cidx = cabi.param_c_ranges[pi].0;
+                                            let dst_name = &caller_abi.c_params[cidx].0;
+                                            let already_same = matches!(
+                                                &cargs[cidx],
+                                                CoreExpr::Atom(CoreAtom::Var(v, _)) if v == dst_name
+                                            );
+                                            if !already_same {
+                                                let sz = ctx2.layout().type_size(&p.ty)?.max(1);
+                                                let al = ctx2.layout().type_align(&p.ty)?.max(1);
+                                                let dst_atom = var_atom(dst_name, CoreType::Ptr);
+                                                pre.push(CoreExpr::Memmove {
+                                                    dst: Box::new(dst_atom.clone()),
+                                                    src: Box::new(cargs[cidx].clone()),
+                                                    nbytes: Box::new(int_atom(
+                                                        sz as i128,
+                                                        CoreType::I64,
+                                                    )),
+                                                    align: al,
+                                                    loc: loc2.clone(),
+                                                });
+                                                cargs[cidx] = dst_atom;
+                                            }
+                                        }
+                                    }
+                                    if cabi.sret {
+                                        cargs.push(var_atom("__sret", CoreType::Ptr));
+                                    }
+                                    if !btemps.is_empty() {
+                                        pre.push(ctx2.run_cleanups(
+                                            &btemps,
+                                            &st1.live_vars,
+                                            loc2.clone(),
+                                        )?);
+                                    }
+                                    pre.push(CoreExpr::Dispatch {
+                                        table: dt_name2,
+                                        idx: Box::new(idx_atom2),
+                                        args: cargs,
+                                        ret_types: cabi.ret_types.clone(),
+                                        musttail: true,
+                                        loc: loc2.clone(),
+                                    });
+                                    Ok(c_seq(pre, loc2))
+                                }),
+                            )?
+                        } else {
+                            let has_reg_ret = cabi.reg_ret.is_some();
+                            let agg_ret_slot = cabi.sret || has_reg_ret;
+                            let use_rslot = rslot.is_some() && agg_ret_slot;
+                            let need_sret_alloc = agg_ret_slot && !use_rslot;
+                            let (sret_alloc_var, sret_slot_atom) = if use_rslot {
+                                (None, rslot)
+                            } else if need_sret_alloc {
+                                let sl = ctx.fresh_tmp("sret");
+                                let atom = var_atom(&sl, CoreType::Ptr);
+                                (Some(sl), Some(atom))
+                            } else {
+                                (None, None)
+                            };
+                            let outer_cleanups = st0.cleanups.clone();
+                            let loc2 = loc_cl.clone();
+                            let dt_name2 = dt_name.clone();
+                            let idx_atom2 = idx_atom.clone();
+                            let cabi_cl = cabi.clone();
+                            let body_ce = ctx.lower_call_args_k(
+                                cabi.k_params.clone(),
+                                args_slice,
+                                &env_cl,
+                                st0,
+                                loc_cl.clone(),
+                                false,
+                                Some(cabi.param_reg_chunks.clone()),
+                                Box::new(move |ctx2, mut cargs, st1, btemps| {
+                                    let mut st_after = st1;
+                                    st_after.cleanups = outer_cleanups;
+                                    let drop_ce = if btemps.is_empty() {
+                                        empty_begin(loc2.clone())
+                                    } else {
+                                        ctx2.run_cleanups(
+                                            &btemps,
+                                            &st_after.live_vars,
+                                            loc2.clone(),
+                                        )?
+                                    };
+                                    if cabi_cl.sret {
+                                        if let Some(ref sr) = sret_slot_atom {
+                                            cargs.push(sr.clone());
+                                        }
+                                    }
+                                    let call_ce = CoreExpr::Dispatch {
+                                        table: dt_name2,
+                                        idx: Box::new(idx_atom2),
+                                        args: cargs,
+                                        ret_types: cabi_cl.ret_types.clone(),
+                                        musttail: false,
+                                        loc: loc2.clone(),
+                                    };
+                                    if matches!(cabi_cl.ret_type, Type::Never) {
+                                        Ok(c_seq(
+                                            vec![
+                                                call_ce,
+                                                drop_ce,
+                                                CoreExpr::Trap {
+                                                    msg: "unreachable return from Never dispatch"
+                                                        .to_string(),
+                                                    loc: loc2.clone(),
+                                                },
+                                            ],
+                                            loc2,
+                                        ))
+                                    } else if let Some(ref chunks) = cabi_cl.reg_ret {
+                                        let dst = sret_slot_atom.unwrap();
+                                        let mut rnames = Vec::with_capacity(chunks.len());
+                                        let mut rtys = Vec::with_capacity(chunks.len());
+                                        let mut stores = Vec::with_capacity(chunks.len() + 2);
+                                        for &(off, cty, cal) in chunks {
+                                            let rn = ctx2.fresh_tmp("rres_w");
+                                            let addr =
+                                                inbounds_off(dst.clone(), off, loc2.clone());
+                                            stores.push(CoreExpr::Store {
+                                                ty: cty,
+                                                addr: Box::new(addr),
+                                                val: Box::new(var_atom(&rn, cty)),
+                                                align: cal,
+                                                loc: loc2.clone(),
+                                            });
+                                            rnames.push(rn);
+                                            rtys.push(cty);
+                                        }
+                                        if !btemps.is_empty() {
+                                            stores.push(drop_ce);
+                                        }
+                                        let cont = k(ctx2, dst, st_after)?;
+                                        stores.push(cont);
+                                        let body_stores = c_seq(stores, loc2.clone());
+                                        if rnames.len() == 1 {
+                                            Ok(CoreExpr::Let {
+                                                name: rnames.pop().unwrap(),
+                                                ty: rtys[0],
+                                                rhs: Box::new(call_ce),
+                                                body: Box::new(body_stores),
+                                                loc: loc2,
+                                            })
+                                        } else {
+                                            Ok(CoreExpr::LetValues {
+                                                names: rnames,
+                                                tys: rtys,
+                                                rhs: Box::new(call_ce),
+                                                body: Box::new(body_stores),
+                                                loc: loc2,
+                                            })
+                                        }
+                                    } else if cabi_cl.sret {
+                                        let dst = sret_slot_atom.unwrap();
+                                        let cont = k(ctx2, dst, st_after)?;
+                                        Ok(c_seq(vec![call_ce, drop_ce, cont], loc2))
+                                    } else if cabi_cl.ret_types.is_empty() {
+                                        let cont = k(ctx2, empty_begin(loc2.clone()), st_after)?;
+                                        Ok(c_seq(vec![call_ce, drop_ce, cont], loc2))
+                                    } else {
+                                        let sct = cabi_cl.ret_types[0];
+                                        let r = ctx2.fresh_tmp("dres");
+                                        let cont = k(ctx2, var_atom(&r, sct), st_after)?;
+                                        Ok(CoreExpr::Let {
+                                            name: r,
+                                            ty: sct,
+                                            rhs: Box::new(call_ce),
+                                            body: Box::new(c_seq(
+                                                vec![drop_ce, cont],
+                                                loc2.clone(),
+                                            )),
+                                            loc: loc2,
+                                        })
+                                    }
+                                }),
+                            )?;
+                            if let Some(sl) = sret_alloc_var {
+                                let sz = ctx.layout().type_size(&cabi.ret_type)?.max(1);
+                                let al = ctx.layout().type_align(&cabi.ret_type)?.max(1);
+                                CoreExpr::Let {
+                                    name: sl,
+                                    ty: CoreType::Ptr,
+                                    rhs: Box::new(CoreExpr::StackSlot {
+                                        size: sz,
+                                        align: al,
+                                        loc: loc_cl.clone(),
+                                    }),
+                                    body: Box::new(body_ce),
+                                    loc: loc_cl.clone(),
+                                }
+                            } else {
+                                body_ce
+                            }
+                        };
+
+                        let wrapped = match bounds_check {
+                            Some(chk) => c_seq(vec![chk, inner], loc_cl.clone()),
+                            None => inner,
+                        };
+                        Ok(CoreExpr::Let {
+                            name: idx_var,
+                            ty: CoreType::I64,
+                            rhs: Box::new(idx_i64),
+                            body: Box::new(wrapped),
+                            loc: loc_cl,
+                        })
+                    }),
+                )
+            }
             ExprKind::Prim {
                 op,
                 type_arg,
@@ -8890,12 +10337,79 @@ impl<'a> LowerCtx<'a> {
                 struct_ref,
                 type_args,
                 field_exprs,
+                union_field,
             } => {
                 let decl = self.layout().resolve_struct(struct_ref)?;
                 let sinfo = self.layout().struct_layout(struct_ref, type_args)?;
-                let packed = decl.layout == StructLayoutKind::Packed;
                 let sz = sinfo.size.max(1);
                 let al = sinfo.align.max(1);
+                if let Some(ufname) = union_field {
+                    let fty = sinfo.field_types[ufname].clone();
+                    let fsz = self.layout().type_size(&fty)?;
+                    let fal = self.layout().type_align(&fty)?.max(1);
+                    let total_sz = sinfo.size;
+                    let fe = &field_exprs[0];
+                    return self.lower_k(
+                        fe,
+                        env,
+                        state,
+                        None,
+                        Box::new(move |ctx, fv, st1| {
+                            let build = |ctx2: &mut LowerCtx<'a>, dst: CoreExpr| -> Result<CoreExpr, String> {
+                                let mut exprs = Vec::with_capacity(3);
+                                if fsz < total_sz {
+                                    exprs.push(CoreExpr::Memset {
+                                        dst: Box::new(dst.clone()),
+                                        val: Box::new(int_atom(0, CoreType::I8)),
+                                        nbytes: Box::new(int_atom(total_sz as i128, CoreType::I64)),
+                                        align: al,
+                                        loc: loc.clone(),
+                                    });
+                                }
+                                if fty.is_aggregate() {
+                                    if fsz > 0 {
+                                        exprs.push(CoreExpr::Memcpy {
+                                            dst: Box::new(dst.clone()),
+                                            src: Box::new(fv),
+                                            nbytes: Box::new(int_atom(fsz as i128, CoreType::I64)),
+                                            align: fal,
+                                            loc: loc.clone(),
+                                        });
+                                    }
+                                } else {
+                                    let cty = type_to_core_scalar(&fty)?;
+                                    exprs.push(CoreExpr::Store {
+                                        ty: cty,
+                                        addr: Box::new(dst.clone()),
+                                        val: Box::new(fv),
+                                        align: fal,
+                                        loc: loc.clone(),
+                                    });
+                                }
+                                exprs.push(k(ctx2, dst, st1)?);
+                                Ok(c_seq(exprs, loc.clone()))
+                            };
+                            if let Some(rs) = return_slot {
+                                build(ctx, rs)
+                            } else {
+                                let sl = ctx.fresh_tmp("u_st");
+                                let body = build(ctx, var_atom(&sl, CoreType::Ptr))?;
+                                Ok(CoreExpr::Let {
+                                    name: sl,
+                                    ty: CoreType::Ptr,
+                                    rhs: Box::new(CoreExpr::StackSlot {
+                                        size: sz,
+                                        align: al,
+                                        loc: loc.clone(),
+                                    }),
+                                    body: Box::new(body),
+                                    loc,
+                                })
+                            }
+                        }),
+                    );
+                }
+                let packed = decl.layout == StructLayoutKind::Packed;
                 let mut field_specs = Vec::with_capacity(decl.fields.len());
                 for f in &decl.fields {
                     let fty = sinfo.field_types[&f.name].clone();
@@ -10063,7 +11577,7 @@ impl<'a> LowerCtx<'a> {
                             let mut wraps: Vec<(String, CoreType, CoreExpr, Loc)> = Vec::new();
                             if atag.is_none()
                                 && tmode == Mode::Owned
-                                && ctx.layout().is_resource(target.ty_ref())
+                                && ctx.layout().needs_drop(target.ty_ref())
                             {
                                 // Owned resource union consumed by a wildcard `_` arm: drop it on arm exit!
                                 arm_st.cleanups.push(Cleanup::DropValue {
@@ -10085,7 +11599,7 @@ impl<'a> LowerCtx<'a> {
                                         inbounds_off(var_atom(&uvar, CoreType::Ptr), foff, loc.clone());
                                     let cn = ctx.fresh_tmp(vn);
                                     let is_res = *vm == Mode::Owned
-                                        && ctx.layout().is_resource(vt);
+                                        && ctx.layout().needs_drop(vt);
                                     if matches!(vt, Type::Unit | Type::Never) {
                                         ctx.record_var_meta(&cn, vt, false);
                                         arm_env.insert(
@@ -10301,7 +11815,7 @@ impl<'a> LowerCtx<'a> {
                             final_arms.push((atag, vidx, ce_final));
                         }
                         let mut seen_tags: HashSet<usize> = HashSet::new();
-                        let mut explicit_cases: Vec<(i128, CoreExpr)> = Vec::new();
+                        let mut explicit_cases: Vec<(Vec<i128>, CoreExpr)> = Vec::new();
                         let mut wildcard_ce: Option<CoreExpr> = None;
                         for (atag, vidx, ce) in final_arms.iter() {
                             if atag.is_none() {
@@ -10310,7 +11824,7 @@ impl<'a> LowerCtx<'a> {
                             }
                             if let Some(vi) = vidx {
                                 if seen_tags.insert(*vi) {
-                                    explicit_cases.push((*vi as i128, ce.clone()));
+                                    explicit_cases.push((vec![*vi as i128], ce.clone()));
                                 }
                             }
                         }
@@ -10492,6 +12006,139 @@ impl<'a> LowerCtx<'a> {
                                     ty: res_cty,
                                     rhs: Box::new(wrapped),
                                     body: Box::new(c_seq(vec![clean_ce, cont], loc.clone())),
+                                    loc,
+                                })
+                            }
+                        }
+                    }),
+                )
+            }
+            ExprKind::Switch {
+                target,
+                arms,
+                default,
+            } => {
+                let ty = e.ty_ref().clone();
+                let tgt_cty = type_to_core_scalar(target.ty_ref())?;
+                let env_cl = env.clone();
+                self.lower_k(
+                    target,
+                    env,
+                    state,
+                    None,
+                    Box::new(move |ctx, tval, st1| {
+                        let res_tys = expr_result_core_tys(&ty)?;
+                        let res_cty = expr_result_core_ty(&ty)?;
+                        let use_rslot = return_slot.is_some() && ty.is_aggregate();
+                        let sw_cty = if use_rslot { CoreType::Void } else { res_cty };
+                        let rslot_ref = if use_rslot {
+                            return_slot.as_ref()
+                        } else {
+                            None
+                        };
+                        let agg_ref = if use_rslot { Some(&ty) } else { None };
+                        let mut lowered_arms: Vec<(Vec<i128>, CoreExpr, bool, BTreeSet<String>)> =
+                            Vec::with_capacity(arms.len());
+                        for arm in arms {
+                            let ks: Vec<i128> = arm
+                                .keys
+                                .iter()
+                                .map(|k| match k {
+                                    SwitchKey::Lit(v) => *v,
+                                    SwitchKey::Const(r) => {
+                                        unreachable!("unresolved switch const `{}` in lower", r.name)
+                                    }
+                                })
+                                .collect();
+                            let (ce, exited, lv) = ctx.lower_branch(
+                                &arm.body,
+                                &env_cl,
+                                st1.clone(),
+                                &res_tys,
+                                rslot_ref,
+                                agg_ref,
+                            )?;
+                            lowered_arms.push((ks, ce, exited, lv));
+                        }
+                        let (def_ce, def_exited, def_live) = ctx.lower_branch(
+                            default,
+                            &env_cl,
+                            st1.clone(),
+                            &res_tys,
+                            rslot_ref,
+                            agg_ref,
+                        )?;
+                        let mut live_sets: Vec<&BTreeSet<String>> = Vec::new();
+                        for (_, _, exited, lv) in &lowered_arms {
+                            if !*exited {
+                                live_sets.push(lv);
+                            }
+                        }
+                        if !def_exited {
+                            live_sets.push(&def_live);
+                        }
+                        let all_exited = live_sets.is_empty();
+                        let common_live: BTreeSet<String> = if all_exited {
+                            BTreeSet::new()
+                        } else {
+                            let mut inter = live_sets[0].clone();
+                            for ls in &live_sets[1..] {
+                                inter = inter.intersection(ls).cloned().collect();
+                            }
+                            inter
+                        };
+                        let mut final_cases: Vec<(Vec<i128>, CoreExpr)> =
+                            Vec::with_capacity(lowered_arms.len());
+                        for (ks, ce, exited, lv) in lowered_arms {
+                            let ce_final = if exited || all_exited {
+                                ce
+                            } else {
+                                let drops: BTreeSet<String> =
+                                    lv.difference(&common_live).cloned().collect();
+                                ctx.append_branch_drops(ce, sw_cty, &drops, loc.clone())?
+                            };
+                            final_cases.push((ks, ce_final));
+                        }
+                        let def_final = if def_exited || all_exited {
+                            def_ce
+                        } else {
+                            let drops: BTreeSet<String> =
+                                def_live.difference(&common_live).cloned().collect();
+                            ctx.append_branch_drops(def_ce, sw_cty, &drops, loc.clone())?
+                        };
+                        let sw_res_tys = if all_exited || use_rslot || res_cty == CoreType::Void {
+                            Vec::new()
+                        } else {
+                            vec![res_cty]
+                        };
+                        let sw_ce = CoreExpr::Switch {
+                            ty: tgt_cty,
+                            val: Box::new(tval),
+                            cases: final_cases,
+                            default: Box::new(def_final),
+                            res_tys: sw_res_tys,
+                            loc: loc.clone(),
+                        };
+                        if all_exited {
+                            Ok(sw_ce)
+                        } else {
+                            let mut st_join = st1;
+                            st_join.live_vars = common_live;
+                            if use_rslot {
+                                let rs = return_slot.unwrap();
+                                let cont = k(ctx, rs, st_join)?;
+                                Ok(c_seq(vec![sw_ce, cont], loc))
+                            } else if res_cty == CoreType::Void {
+                                let cont = k(ctx, empty_begin(loc.clone()), st_join)?;
+                                Ok(c_seq(vec![sw_ce, cont], loc))
+                            } else {
+                                let sr = ctx.fresh_tmp("sw_res");
+                                let cont = k(ctx, var_atom(&sr, res_cty), st_join)?;
+                                Ok(CoreExpr::Let {
+                                    name: sr,
+                                    ty: res_cty,
+                                    rhs: Box::new(sw_ce),
+                                    body: Box::new(cont),
                                     loc,
                                 })
                             }
@@ -11104,6 +12751,111 @@ impl<'a> LowerCtx<'a> {
                             }),
                         )
                     }
+                    ViewExpr::StaticRef(gref) => {
+                        let decl = self.resolve_global(gref)?;
+                        let gty = decl.ty.clone();
+                        let (scope, cname, bytes, al) = self.global_storage_spec(gref)?;
+                        let vn = names[0].clone();
+                        let cn = self.fresh_tmp(&vn);
+                        let vct = if gty.is_aggregate() {
+                            CoreType::Ptr
+                        } else if matches!(gty, Type::Unit | Type::Never) {
+                            CoreType::I8
+                        } else {
+                            type_to_core_scalar(&gty)?
+                        };
+                        self.record_var_meta(&cn, &gty, true);
+                        let mut env2 = env.clone();
+                        env2.insert(
+                            vn,
+                            VarInfo {
+                                core_name: cn.clone(),
+                                mode: Mode::Ref,
+                                ty: gty,
+                                in_slot: true,
+                                core_ty: vct,
+                            },
+                        );
+                        let b = run_view_body(
+                            self,
+                            &env2,
+                            state,
+                            Vec::new(),
+                            outer_cls,
+                            view_rslot,
+                            k,
+                            loc.clone(),
+                        )?;
+                        Ok(CoreExpr::Let {
+                            name: cn,
+                            ty: CoreType::Ptr,
+                            rhs: Box::new(CoreExpr::Storage {
+                                scope,
+                                name: Some(cname),
+                                bytes,
+                                align: al,
+                                loc: loc.clone(),
+                            }),
+                            body: Box::new(b),
+                            loc,
+                        })
+                    }
+                    ViewExpr::MaybeUninitDeref(target) => {
+                        let env_cl = env.clone();
+                        let vn = names[0].clone();
+                        self.lower_addr_scoped_k(
+                            target,
+                            env,
+                            state,
+                            true,
+                            Box::new(move |ctx, mptr, st1, temps| {
+                                let Type::MaybeUninit(elem_ty) = target.ty_ref() else {
+                                    return Err(format!(
+                                        "bedrock [lower]: {}: maybe-uninit-deref on {}",
+                                        loc,
+                                        target.ty_ref()
+                                    ));
+                                };
+                                let cn = ctx.fresh_tmp(&vn);
+                                let vct = if elem_ty.is_aggregate() {
+                                    CoreType::Ptr
+                                } else if matches!(elem_ty.as_ref(), Type::Unit | Type::Never) {
+                                    CoreType::I8
+                                } else {
+                                    type_to_core_scalar(elem_ty)?
+                                };
+                                ctx.record_var_meta(&cn, elem_ty, true);
+                                let mut env2 = env_cl;
+                                env2.insert(
+                                    vn,
+                                    VarInfo {
+                                        core_name: cn.clone(),
+                                        mode: vmode,
+                                        ty: (**elem_ty).clone(),
+                                        in_slot: true,
+                                        core_ty: vct,
+                                    },
+                                );
+                                let b = run_view_body(
+                                    ctx,
+                                    &env2,
+                                    st1,
+                                    temps,
+                                    outer_cls,
+                                    view_rslot,
+                                    k,
+                                    loc.clone(),
+                                )?;
+                                Ok(CoreExpr::Let {
+                                    name: cn,
+                                    ty: CoreType::Ptr,
+                                    rhs: Box::new(mptr),
+                                    body: Box::new(b),
+                                    loc,
+                                })
+                            }),
+                        )
+                    }
                     ViewExpr::Alias(target) => {
                         let env_cl = env.clone();
                         let vn = names[0].clone();
@@ -11605,6 +13357,7 @@ impl<'a> LowerCtx<'a> {
                         let core_lbl = ctx.fresh_tmp(lbl_opt.as_deref().unwrap_or("loop"));
                         let scope_depth = st1.cleanups.len();
                         let mut c_binds = Vec::with_capacity(bindings.len());
+                        let mut bind_modes = Vec::with_capacity(bindings.len());
                         let mut agg_slots = Vec::with_capacity(bindings.len());
                         let mut agg_pre_wraps: Vec<(String, usize, usize, CoreExpr)> = Vec::new();
                         let mut env2 = env_cl;
@@ -11615,16 +13368,42 @@ impl<'a> LowerCtx<'a> {
                                 .as_ref()
                                 .unwrap_or_else(|| b.init.ty_ref())
                                 .clone();
+                            bind_modes.push(b.mode);
+                            let cn = ctx.fresh_tmp(&b.name);
+                            if b.mode != Mode::Owned {
+                                let in_sl = !matches!(bty, Type::Slice(_, _));
+                                let vct = if bty.is_aggregate() || matches!(bty, Type::Slice(_, _))
+                                {
+                                    CoreType::Ptr
+                                } else if matches!(bty, Type::Unit | Type::Never) {
+                                    CoreType::I8
+                                } else {
+                                    type_to_core_scalar(&bty)?
+                                };
+                                ctx.record_var_meta(&cn, &bty, in_sl);
+                                agg_slots.push(None);
+                                c_binds.push((cn.clone(), CoreType::Ptr, iv));
+                                env2.insert(
+                                    b.name.clone(),
+                                    VarInfo {
+                                        core_name: cn,
+                                        mode: b.mode,
+                                        ty: bty,
+                                        in_slot: in_sl,
+                                        core_ty: vct,
+                                    },
+                                );
+                                continue;
+                            }
                             let cty = expr_result_core_ty(&bty)?;
                             let bcty = if cty == CoreType::Void {
                                 CoreType::I8
                             } else {
                                 cty
                             };
-                            let cn = ctx.fresh_tmp(&b.name);
                             let in_sl = bty.is_aggregate();
                             let is_epoch_borrow = is_epoch_load_expr(&b.init);
-                            let is_res = !is_epoch_borrow && ctx.layout().is_resource(&bty);
+                            let is_res = !is_epoch_borrow && ctx.layout().needs_drop(&bty);
                             ctx.record_var_meta(&cn, &bty, in_sl);
                             if in_sl {
                                 let sz = ctx.layout().type_size(&bty)?;
@@ -11669,6 +13448,7 @@ impl<'a> LowerCtx<'a> {
                             carry_abort,
                             res_tys: res_tys.clone(),
                             has_ptr_binding,
+                            bind_modes,
                             agg_slots,
                         };
                         loop_st.loop_ctx = Some(ActiveLoop {
@@ -11919,8 +13699,10 @@ impl<'a> LowerCtx<'a> {
                         .unwrap_or(&state.user_loops[0])
                         .clone()
                 };
-                self.lower_list_k(
+                let recur_modes = ul.bind_modes.clone();
+                self.lower_recur_args_k(
                     args,
+                    recur_modes,
                     env,
                     state,
                     Box::new(move |ctx, mut avals, st1| {
@@ -12163,6 +13945,7 @@ impl<'a> LowerCtx<'a> {
                         state,
                         loc,
                         true,
+                        None,
                         Box::new(move |ctx, cargs, st1, _btemps| {
                             let loc_pw = loc_cl.clone();
                             ctx.emit_known_abort(
@@ -12363,7 +14146,7 @@ impl<'a> LowerCtx<'a> {
                         {
                             let faddr = inbounds_off(pa.clone(), foff, cloc.clone());
                             let cn = self.fresh_tmp(vn);
-                            let is_res = self.layout().is_resource(&pty);
+                            let is_res = self.layout().needs_drop(&pty);
                             if matches!(pty, Type::Unit | Type::Never) {
                                 self.record_var_meta(&cn, &pty, false);
                                 cl_env.insert(
@@ -13093,6 +14876,7 @@ impl<'a> LowerCtx<'a> {
                             st1,
                             loc.clone(),
                             false,
+                            None,
                             Box::new(move |ctx2, margs, st2, btemps| {
                                 let mut st_after = st2;
                                 st_after.cleanups = outer_cls;
@@ -13209,6 +14993,7 @@ impl<'a> LowerCtx<'a> {
                             st1,
                             loc.clone(),
                             false,
+                            None,
                             Box::new(move |ctx2, margs, st2, btemps| {
                                 let mut st_after = st2;
                                 st_after.cleanups = outer_cls;
@@ -13241,6 +15026,7 @@ impl<'a> LowerCtx<'a> {
                                         fn_name: hname,
                                         args: call_args,
                                         ret_types: cabi.ret_types.clone(),
+                                        musttail: false,
                                         loc: loc.clone(),
                                     };
                                     if matches!(cabi.ret_type, Type::Never) {
@@ -16791,10 +18577,10 @@ impl<'a> LowerCtx<'a> {
                 )
             }
 
-            // Unsafe raw pointer operations
-            "null-ptr" => k(self, CoreExpr::Atom(CoreAtom::Null), state),
+            // Unsafe raw pointer operations & C function pointers
+            "null-ptr" | "cfn-null" => k(self, CoreExpr::Atom(CoreAtom::Null), state),
 
-            "ptr-null?" => self.lower_k(
+            "ptr-null?" | "cfn-null?" => self.lower_k(
                 &args[0],
                 env,
                 state,
@@ -16813,6 +18599,102 @@ impl<'a> LowerCtx<'a> {
                     )
                 }),
             ),
+
+            "cfn-call" => {
+                let (ptys, ret_ty) = match args[0].ty_ref().clone() {
+                    Type::CFn(ps, r) => (ps, *r),
+                    other => {
+                        return Err(format!(
+                            "bedrock [lower]: {}: `cfn-call` callee must be CFn, got {}",
+                            loc, other
+                        ));
+                    }
+                };
+                let c_ret_ty = if matches!(ret_ty, Type::Unit | Type::Never) {
+                    CoreType::Void
+                } else {
+                    type_to_core_scalar(&ret_ty)?
+                };
+                let ret_ext = if c_ret_ty == CoreType::Void {
+                    None
+                } else {
+                    c_type_ext_attr(&ret_ty)
+                };
+                let mut arg_types = Vec::with_capacity(ptys.len());
+                let mut param_ext = Vec::with_capacity(ptys.len());
+                let mut kparams = Vec::with_capacity(ptys.len());
+                for (idx, pt) in ptys.iter().enumerate() {
+                    arg_types.push(type_to_core_scalar(pt)?);
+                    param_ext.push(c_type_ext_attr(pt));
+                    kparams.push(KParam {
+                        name: format!("_cfn_arg{}", idx),
+                        mode: Mode::Owned,
+                        ty: pt.clone(),
+                    });
+                }
+                let call_args: &'a [Expr] = &args[1..];
+                let env_cl = env.clone();
+                let outer_cleanups = state.cleanups.clone();
+                self.lower_k(
+                    &args[0],
+                    env,
+                    state,
+                    None,
+                    Box::new(move |ctx, fp_ce, st1| {
+                        let fp_tmp = ctx.fresh_tmp("cfn_fp");
+                        let fp_atom = var_atom(&fp_tmp, CoreType::Ptr);
+                        let loc_inner = loc.clone();
+                        let inner = ctx.lower_call_args_k(
+                            kparams,
+                            call_args,
+                            &env_cl,
+                            st1,
+                            loc_inner.clone(),
+                            false,
+                            None,
+                            Box::new(move |ctx2, cargs, st2, btemps| {
+                                let mut st_after = st2;
+                                st_after.cleanups = outer_cleanups;
+                                let drop_ce = if btemps.is_empty() {
+                                    empty_begin(loc_inner.clone())
+                                } else {
+                                    ctx2.run_cleanups(&btemps, &st_after.live_vars, loc_inner.clone())?
+                                };
+                                let call_ce = CoreExpr::CallIndirect {
+                                    callee: Box::new(fp_atom),
+                                    args: cargs,
+                                    arg_types,
+                                    param_ext,
+                                    ret_type: c_ret_ty,
+                                    ret_ext,
+                                    loc: loc_inner.clone(),
+                                };
+                                if c_ret_ty == CoreType::Void {
+                                    let cont = k(ctx2, empty_begin(loc_inner.clone()), st_after)?;
+                                    Ok(c_seq(vec![call_ce, drop_ce, cont], loc_inner))
+                                } else {
+                                    let r = ctx2.fresh_tmp("cfn_res");
+                                    let cont = k(ctx2, var_atom(&r, c_ret_ty), st_after)?;
+                                    Ok(CoreExpr::Let {
+                                        name: r,
+                                        ty: c_ret_ty,
+                                        rhs: Box::new(call_ce),
+                                        body: Box::new(c_seq(vec![drop_ce, cont], loc_inner.clone())),
+                                        loc: loc_inner,
+                                    })
+                                }
+                            }),
+                        )?;
+                        Ok(CoreExpr::Let {
+                            name: fp_tmp,
+                            ty: CoreType::Ptr,
+                            rhs: Box::new(fp_ce),
+                            body: Box::new(inner),
+                            loc,
+                        })
+                    }),
+                )
+            }
 
             "ptr-add" => {
                 let elem_ty = match args[0].ty_ref() {
@@ -17440,6 +19322,311 @@ impl<'a> LowerCtx<'a> {
                 self.lower_addr_k(&args[0], env, state, k)
             }
 
+            "maybe-uninit-uninit" => {
+                let elem_ty = type_arg.cloned().unwrap_or(Type::Unit);
+                let (raw_sz, al_raw) = self.layout().type_layout(&elem_ty)?;
+                let sz = raw_sz.max(1);
+                let al = al_raw.max(1);
+                if let Some(dst) = return_slot {
+                    k(self, dst, state)
+                } else {
+                    let sl = self.fresh_tmp("mu_uninit");
+                    let sl_atom = var_atom(&sl, CoreType::Ptr);
+                    let cont = k(self, sl_atom, state)?;
+                    Ok(CoreExpr::Let {
+                        name: sl,
+                        ty: CoreType::Ptr,
+                        rhs: Box::new(CoreExpr::StackSlot {
+                            size: sz,
+                            align: al,
+                            loc: loc.clone(),
+                        }),
+                        body: Box::new(cont),
+                        loc,
+                    })
+                }
+            }
+
+            "maybe-uninit-new" => {
+                let val_e = &args[0];
+                let elem_ty = val_e.ty_ref().clone();
+                let (raw_sz, al_raw) = self.layout().type_layout(&elem_ty)?;
+                let sz = raw_sz.max(1);
+                let al = al_raw.max(1);
+                let use_rslot = return_slot.is_some();
+                let dst_name = if use_rslot {
+                    String::new()
+                } else {
+                    self.fresh_tmp("mu_new")
+                };
+                let dst_atom = return_slot
+                    .unwrap_or_else(|| var_atom(&dst_name, CoreType::Ptr));
+                let dst_for_k = dst_atom.clone();
+                let dst_for_val = if elem_ty.is_aggregate() && self.expr_cannot_abort(val_e) {
+                    Some(dst_atom.clone())
+                } else {
+                    None
+                };
+                let loc_cl = loc.clone();
+                let inner = self.lower_k(
+                    val_e,
+                    env,
+                    state,
+                    dst_for_val,
+                    Box::new(move |ctx, v, st1| {
+                        let wr = if matches!(elem_ty, Type::Unit | Type::Never) {
+                            if is_atom(&v) {
+                                empty_begin(loc_cl.clone())
+                            } else {
+                                v
+                            }
+                        } else if elem_ty.is_aggregate() {
+                            if raw_sz > 0 && !is_same_ptr_atom(&v, &dst_for_k) {
+                                CoreExpr::Memcpy {
+                                    dst: Box::new(dst_for_k.clone()),
+                                    src: Box::new(v),
+                                    nbytes: Box::new(int_atom(raw_sz as i128, CoreType::I64)),
+                                    align: al,
+                                    loc: loc_cl.clone(),
+                                }
+                            } else {
+                                empty_begin(loc_cl.clone())
+                            }
+                        } else {
+                            let cty = type_to_core_scalar(&elem_ty)?;
+                            CoreExpr::Store {
+                                ty: cty,
+                                addr: Box::new(dst_for_k.clone()),
+                                val: Box::new(v),
+                                align: al,
+                                loc: loc_cl.clone(),
+                            }
+                        };
+                        let cont = k(ctx, dst_for_k, st1)?;
+                        Ok(c_seq(vec![wr, cont], loc_cl))
+                    }),
+                )?;
+                if use_rslot {
+                    Ok(inner)
+                } else {
+                    Ok(CoreExpr::Let {
+                        name: dst_name,
+                        ty: CoreType::Ptr,
+                        rhs: Box::new(CoreExpr::StackSlot {
+                            size: sz,
+                            align: al,
+                            loc: loc.clone(),
+                        }),
+                        body: Box::new(inner),
+                        loc,
+                    })
+                }
+            }
+
+            "maybe-uninit-write!" => {
+                let slot_e = &args[0];
+                let val_e = &args[1];
+                let Type::MaybeUninit(elem_ty_box) = slot_e.ty_ref().clone() else {
+                    return Err(format!(
+                        "bedrock [lower]: {}: maybe-uninit-write! expects MaybeUninit, got {}",
+                        loc,
+                        slot_e.ty_ref()
+                    ));
+                };
+                let elem_ty = *elem_ty_box;
+                let (raw_sz, al_raw) = self.layout().type_layout(&elem_ty)?;
+                let al = al_raw.max(1);
+                let env_cl = env.clone();
+                self.lower_addr_k(
+                    slot_e,
+                    env,
+                    state,
+                    Box::new(move |ctx, saddr, st1| {
+                        let sv = ctx.fresh_tmp("mu_wr");
+                        let sv_atom = var_atom(&sv, CoreType::Ptr);
+                        let sv_cl = sv_atom.clone();
+                        let val_rslot = if elem_ty.is_aggregate() && ctx.expr_cannot_abort(val_e) {
+                            Some(sv_atom)
+                        } else {
+                            None
+                        };
+                        let loc_cl = loc.clone();
+                        let body = ctx.lower_k(
+                            val_e,
+                            &env_cl,
+                            st1,
+                            val_rslot,
+                            Box::new(move |ctx2, v, st2| {
+                                let wr = if matches!(elem_ty, Type::Unit | Type::Never) {
+                                    if is_atom(&v) {
+                                        empty_begin(loc_cl.clone())
+                                    } else {
+                                        v
+                                    }
+                                } else if elem_ty.is_aggregate() {
+                                    if raw_sz > 0 && !is_same_ptr_atom(&v, &sv_cl) {
+                                        CoreExpr::Memcpy {
+                                            dst: Box::new(sv_cl),
+                                            src: Box::new(v),
+                                            nbytes: Box::new(int_atom(
+                                                raw_sz as i128,
+                                                CoreType::I64,
+                                            )),
+                                            align: al,
+                                            loc: loc_cl.clone(),
+                                        }
+                                    } else {
+                                        empty_begin(loc_cl.clone())
+                                    }
+                                } else {
+                                    let cty = type_to_core_scalar(&elem_ty)?;
+                                    CoreExpr::Store {
+                                        ty: cty,
+                                        addr: Box::new(sv_cl),
+                                        val: Box::new(v),
+                                        align: al,
+                                        loc: loc_cl.clone(),
+                                    }
+                                };
+                                let cont = k(ctx2, empty_begin(loc_cl.clone()), st2)?;
+                                Ok(c_seq(vec![wr, cont], loc_cl))
+                            }),
+                        )?;
+                        Ok(CoreExpr::Let {
+                            name: sv,
+                            ty: CoreType::Ptr,
+                            rhs: Box::new(saddr),
+                            body: Box::new(body),
+                            loc,
+                        })
+                    }),
+                )
+            }
+
+            "maybe-uninit-take!" => {
+                let slot_e = &args[0];
+                let Type::MaybeUninit(elem_ty_box) = slot_e.ty_ref().clone() else {
+                    return Err(format!(
+                        "bedrock [lower]: {}: maybe-uninit-take! expects MaybeUninit, got {}",
+                        loc,
+                        slot_e.ty_ref()
+                    ));
+                };
+                let elem_ty = *elem_ty_box;
+                let (raw_sz, al_raw) = self.layout().type_layout(&elem_ty)?;
+                let al = al_raw.max(1);
+                self.lower_addr_k(
+                    slot_e,
+                    env,
+                    state,
+                    Box::new(move |ctx, saddr, st1| {
+                        if matches!(elem_ty, Type::Unit | Type::Never) {
+                            let cont = k(ctx, empty_begin(loc.clone()), st1)?;
+                            if is_atom(&saddr) {
+                                Ok(cont)
+                            } else {
+                                Ok(c_seq(vec![saddr, cont], loc))
+                            }
+                        } else if elem_ty.is_aggregate() {
+                            if let Some(dst) = return_slot {
+                                let cp = if raw_sz > 0 {
+                                    CoreExpr::Memcpy {
+                                        dst: Box::new(dst.clone()),
+                                        src: Box::new(saddr),
+                                        nbytes: Box::new(int_atom(raw_sz as i128, CoreType::I64)),
+                                        align: al,
+                                        loc: loc.clone(),
+                                    }
+                                } else {
+                                    empty_begin(loc.clone())
+                                };
+                                let cont = k(ctx, dst, st1)?;
+                                Ok(c_seq(vec![cp, cont], loc))
+                            } else {
+                                let dst = ctx.fresh_tmp("mu_take");
+                                let dst_atom = var_atom(&dst, CoreType::Ptr);
+                                let cp = if raw_sz > 0 {
+                                    CoreExpr::Memcpy {
+                                        dst: Box::new(dst_atom.clone()),
+                                        src: Box::new(saddr),
+                                        nbytes: Box::new(int_atom(raw_sz as i128, CoreType::I64)),
+                                        align: al,
+                                        loc: loc.clone(),
+                                    }
+                                } else {
+                                    empty_begin(loc.clone())
+                                };
+                                let cont = k(ctx, dst_atom, st1)?;
+                                Ok(CoreExpr::Let {
+                                    name: dst,
+                                    ty: CoreType::Ptr,
+                                    rhs: Box::new(CoreExpr::StackSlot {
+                                        size: raw_sz.max(1),
+                                        align: al,
+                                        loc: loc.clone(),
+                                    }),
+                                    body: Box::new(c_seq(vec![cp, cont], loc.clone())),
+                                    loc,
+                                })
+                            }
+                        } else {
+                            let cty = type_to_core_scalar(&elem_ty)?;
+                            let tv = ctx.fresh_tmp("mu_take");
+                            let cont = k(ctx, var_atom(&tv, cty), st1)?;
+                            Ok(CoreExpr::Let {
+                                name: tv,
+                                ty: cty,
+                                rhs: Box::new(CoreExpr::Load {
+                                    ty: cty,
+                                    addr: Box::new(saddr),
+                                    align: al,
+                                    loc: loc.clone(),
+                                }),
+                                body: Box::new(cont),
+                                loc,
+                            })
+                        }
+                    }),
+                )
+            }
+
+            "maybe-uninit-drop-in-place!" => {
+                let slot_e = &args[0];
+                let Type::MaybeUninit(elem_ty_box) = slot_e.ty_ref().clone() else {
+                    return Err(format!(
+                        "bedrock [lower]: {}: maybe-uninit-drop-in-place! expects MaybeUninit, got {}",
+                        loc,
+                        slot_e.ty_ref()
+                    ));
+                };
+                let elem_ty = *elem_ty_box;
+                let eal = self.layout().type_align(&elem_ty)?.max(1);
+                self.lower_addr_k(
+                    slot_e,
+                    env,
+                    state,
+                    Box::new(move |ctx, saddr, st1| {
+                        let pv = ctx.fresh_tmp("mu_drop");
+                        let cfn = ctx.cur_fn_name.clone();
+                        let dr = ctx.emit_drop_at_addr(
+                            var_atom(&pv, CoreType::Ptr),
+                            &elem_ty,
+                            eal,
+                            loc.clone(),
+                            Some(cfn.as_str()),
+                        )?;
+                        let cont = k(ctx, empty_begin(loc.clone()), st1)?;
+                        Ok(CoreExpr::Let {
+                            name: pv,
+                            ty: CoreType::Ptr,
+                            rhs: Box::new(saddr),
+                            body: Box::new(c_seq(vec![dr, cont], loc.clone())),
+                            loc,
+                        })
+                    }),
+                )
+            }
+
             // Heap Box<T>
             "box-new" => {
                 self.need_rt("bedrock_alloc_uninit");
@@ -17844,7 +20031,7 @@ impl<'a> LowerCtx<'a> {
                         rhs: Box::new(CoreExpr::AtomicLoad {
                             ty: CoreType::Ptr,
                             addr: Box::new(aptr),
-                            order: CoreAtomicOrder::SeqCst,
+                            order: CoreAtomicOrder::Acquire,
                             loc: loc.clone(),
                         }),
                         body: Box::new(cont),
@@ -18565,6 +20752,13 @@ enum EntryWrap {
         al: usize,
         loc: Loc,
     },
+    SpillChunks {
+        slot_name: String,
+        chunks: Vec<(usize, String, CoreType, usize)>,
+        sz: usize,
+        al: usize,
+        loc: Loc,
+    },
     ActorField {
         core_name: String,
         foff: usize,
@@ -18632,7 +20826,9 @@ impl<'a> LowerCtx<'a> {
             | Type::Unit
             | Type::Never
             | Type::Simd(_, _) => true,
-            Type::Array(e, _) | Type::Slice(e, _) | Type::Box(e) => self.type_freeze(e, memo),
+            Type::Array(e, _) | Type::Slice(e, _) | Type::Box(e) | Type::MaybeUninit(e) => {
+                self.type_freeze(e, memo)
+            }
             Type::Struct(sref, targs) => match self.layout().struct_layout(sref, targs) {
                 Ok(info) => info
                     .field_types
@@ -18672,10 +20868,11 @@ impl<'a> LowerCtx<'a> {
         let mut attrs = CoreFnAttrs {
             inline: sf.attrs.inline,
             cold: sf.attrs.cold,
+            cc: sf.attrs.cc,
             target_features: sf.attrs.target.clone(),
             ..CoreFnAttrs::default()
         };
-        let internal = !sf.is_export;
+        let internal = !sf.is_export && !self.cfn_addr_taken.contains(&sf.name);
         if !internal {
             if !abi.sret && abi.ret_types.len() == 1 {
                 attrs.c_ret_ext = c_type_ext_attr(&abi.ret_type);
@@ -18694,7 +20891,11 @@ impl<'a> LowerCtx<'a> {
         let ref_may_mut = self.ref_may_mutate_fns.contains(&sf.name);
 
         for (idx, p) in sf.params.iter().enumerate() {
-            let cpn = &abi.c_params[idx].0;
+            if abi.param_reg_chunks[idx].is_some() {
+                continue;
+            }
+            let cstart = abi.param_c_ranges[idx].0;
+            let cpn = &abi.c_params[cstart].0;
             match p.mode {
                 Mode::Mut => {
                     attrs.noalias.insert(cpn.clone());
@@ -18755,7 +20956,12 @@ impl<'a> LowerCtx<'a> {
             .get(&sf.name)
             .cloned()
             .ok_or_else(|| format!("bedrock [lower]: missing ABI for fn `{}`", sf.name))?;
-        let addr_taken = find_addr_taken_vars(&sf.body, &self.fn_abi_map, &self.import_c_map);
+        let addr_taken = find_addr_taken_vars(
+            &sf.body,
+            &self.fn_abi_map,
+            &self.import_c_map,
+            &self.dispatch_table_map,
+        );
 
         self.cur_fn_name = sf.name.clone();
         self.cur_abi = Some(abi.clone());
@@ -18779,9 +20985,38 @@ impl<'a> LowerCtx<'a> {
 
         for (idx, p) in sf.params.iter().enumerate() {
             let pn = &p.name;
-            let cpn = &abi.c_params[idx].0;
+            let (cstart, _) = abi.param_c_ranges[idx];
             let pm = p.mode;
             let pty = &p.ty;
+            if let Some(ref chunks) = abi.param_reg_chunks[idx] {
+                let slot_name = self.fresh_tmp(&format!("{}_reg", pn));
+                let sz = self.layout().type_size(pty)?.max(1);
+                let al = self.layout().type_align(pty)?.max(1);
+                let mut spill_chunks = Vec::with_capacity(chunks.len());
+                for (ci, &(off, cty, cal)) in chunks.iter().enumerate() {
+                    spill_chunks.push((off, abi.c_params[cstart + ci].0.clone(), cty, cal));
+                }
+                self.record_var_meta(&slot_name, pty, true);
+                init_env.insert(
+                    pn.clone(),
+                    VarInfo {
+                        core_name: slot_name.clone(),
+                        mode: Mode::Owned,
+                        ty: pty.clone(),
+                        in_slot: true,
+                        core_ty: CoreType::Ptr,
+                    },
+                );
+                entry_wraps.push(EntryWrap::SpillChunks {
+                    slot_name,
+                    chunks: spill_chunks,
+                    sz,
+                    al,
+                    loc: sf.loc.clone(),
+                });
+                continue;
+            }
+            let cpn = &abi.c_params[cstart].0;
             if matches!(pm, Mode::Ref | Mode::Mut) && matches!(pty, Type::Slice(_, _)) {
                 self.record_var_meta(cpn, pty, false);
                 init_env.insert(
@@ -18824,7 +21059,7 @@ impl<'a> LowerCtx<'a> {
                     },
                 );
             } else if pty.is_aggregate() {
-                let is_res = self.layout().is_resource(pty);
+                let is_res = self.layout().needs_drop(pty);
                 self.record_var_meta(cpn, pty, true);
                 init_env.insert(
                     pn.clone(),
@@ -18860,7 +21095,7 @@ impl<'a> LowerCtx<'a> {
             } else if self.cur_addr_taken.contains(pn) {
                 let cty = type_to_core_scalar(pty)?;
                 let slot_name = self.fresh_tmp(&format!("{}_slot", cpn));
-                let is_res = self.layout().is_resource(pty);
+                let is_res = self.layout().needs_drop(pty);
                 let sz = self.layout().type_size(pty)?.max(1);
                 let al = self.layout().type_align(pty)?.max(1);
                 self.record_var_meta(&slot_name, pty, true);
@@ -18893,7 +21128,7 @@ impl<'a> LowerCtx<'a> {
                 });
             } else {
                 let cty = type_to_core_scalar(pty)?;
-                let is_res = self.layout().is_resource(pty);
+                let is_res = self.layout().needs_drop(pty);
                 self.record_var_meta(cpn, pty, false);
                 init_env.insert(
                     pn.clone(),
@@ -19042,6 +21277,41 @@ impl<'a> LowerCtx<'a> {
                     )),
                     loc,
                 },
+                EntryWrap::SpillChunks {
+                    slot_name,
+                    chunks,
+                    sz,
+                    al,
+                    loc,
+                } => {
+                    let mut stmts = Vec::with_capacity(chunks.len() + 1);
+                    for (off, pname, cty, cal) in chunks {
+                        let addr = inbounds_off(
+                            var_atom(&slot_name, CoreType::Ptr),
+                            off,
+                            loc.clone(),
+                        );
+                        stmts.push(CoreExpr::Store {
+                            ty: cty,
+                            addr: Box::new(addr),
+                            val: Box::new(var_atom(&pname, cty)),
+                            align: cal,
+                            loc: loc.clone(),
+                        });
+                    }
+                    stmts.push(final_body);
+                    CoreExpr::Let {
+                        name: slot_name,
+                        ty: CoreType::Ptr,
+                        rhs: Box::new(CoreExpr::StackSlot {
+                            size: sz,
+                            align: al,
+                            loc: loc.clone(),
+                        }),
+                        body: Box::new(c_seq(stmts, loc.clone())),
+                        loc,
+                    }
+                }
                 EntryWrap::ActorField {
                     core_name,
                     foff,
@@ -19180,8 +21450,18 @@ pub fn lower_to_core_ir(
             ap_al = ap_al.max(al.align);
         }
         let apayload = ap_sz > 0;
-        let sret = f.ret_ty.is_aggregate();
-        let mut c_params: Vec<(String, CoreType)> = Vec::with_capacity(f.params.len() + 2);
+        let allow_reg_abi = !f.is_export && !f.name.contains("__on__");
+        let max_ret_reg_bytes = if tgt.is_arm64() { 32 } else { 16 };
+        let reg_ret = if allow_reg_abi && f.ret_ty.is_aggregate() && tag_ty.is_none() {
+            small_agg_reg_chunks(&layout, &f.ret_ty, max_ret_reg_bytes)?
+        } else {
+            None
+        };
+        let sret = f.ret_ty.is_aggregate() && reg_ret.is_none();
+        let mut c_params: Vec<(String, CoreType)> = Vec::with_capacity(f.params.len() * 2 + 2);
+        let mut param_c_ranges: Vec<(usize, usize)> = Vec::with_capacity(f.params.len());
+        let mut param_reg_chunks: Vec<Option<Vec<(usize, CoreType, usize)>>> =
+            Vec::with_capacity(f.params.len());
         let mut used_pnames: HashSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
         used_pnames.insert("__sret".to_string());
         used_pnames.insert("__apayload".to_string());
@@ -19204,7 +21484,35 @@ pub fn lower_to_core_ir(
                 p.name.clone()
             };
             seen_cparams.insert(cpn.clone());
-            c_params.push((cpn, param_to_core_type(p.mode, &p.ty)?));
+            let start = c_params.len();
+            let pchunks = if allow_reg_abi
+                && p.mode == Mode::Owned
+                && p.ty.is_aggregate()
+                && !layout.is_resource(&p.ty)
+            {
+                small_agg_reg_chunks(&layout, &p.ty, 16)?
+            } else {
+                None
+            };
+            if let Some(ref chunks) = pchunks {
+                for (ci, &(_, cty, _)) in chunks.iter().enumerate() {
+                    let mut cn = format!("{}__w{}", cpn, ci);
+                    let mut k = 0usize;
+                    while seen_cparams.contains(&cn) || used_pnames.contains(&cn) {
+                        cn = format!("{}__w{}_{}", cpn, ci, k);
+                        k += 1;
+                    }
+                    seen_cparams.insert(cn.clone());
+                    used_pnames.insert(cn.clone());
+                    c_params.push((cn, cty));
+                }
+                param_c_ranges.push((start, chunks.len()));
+                param_reg_chunks.push(pchunks);
+            } else {
+                c_params.push((cpn, param_to_core_type(p.mode, &p.ty)?));
+                param_c_ranges.push((start, 1));
+                param_reg_chunks.push(None);
+            }
         }
         if sret {
             c_params.push(("__sret".to_string(), CoreType::Ptr));
@@ -19216,7 +21524,11 @@ pub fn lower_to_core_ir(
         if let Some(tt) = tag_ty {
             ret_types.push(tt);
         }
-        if !sret && !matches!(f.ret_ty, Type::Unit | Type::Never) {
+        if let Some(ref chunks) = reg_ret {
+            for &(_, cty, _) in chunks {
+                ret_types.push(cty);
+            }
+        } else if !sret && !matches!(f.ret_ty, Type::Unit | Type::Never) {
             ret_types.push(type_to_core_scalar(&f.ret_ty)?);
         }
         fn_abi_map.insert(
@@ -19226,8 +21538,11 @@ pub fn lower_to_core_ir(
                 is_export: f.is_export,
                 k_params: f.params.clone(),
                 c_params,
+                param_c_ranges,
+                param_reg_chunks,
                 ret_type: f.ret_ty.clone(),
                 sret,
+                reg_ret,
                 aborts,
                 tag_ty,
                 ret_types,
@@ -19248,6 +21563,12 @@ pub fn lower_to_core_ir(
             fn_may_unsafe.insert(f.name.clone());
         }
     }
+    for dt in &spec.dispatch_tables {
+        fn_callees_map.insert(
+            format!("__dt::{}", dt.name),
+            dt.entries.iter().cloned().collect(),
+        );
+    }
     loop {
         let mut changed = false;
         for (fn_nm, callees) in &fn_callees_map {
@@ -19264,7 +21585,146 @@ pub fn lower_to_core_ir(
     }
 
     let packed_inner_types = compute_packed_inner_types(spec, &layout);
-    let ref_may_mutate_fns = compute_ref_may_mutate_fns(&spec.fns);
+    let ref_may_mutate_fns = compute_ref_may_mutate_fns(&spec.fns, &spec.dispatch_tables);
+    let dispatch_table_map: HashMap<String, &SpecDispatchTable> = spec
+        .dispatch_tables
+        .iter()
+        .map(|dt| (dt.name.clone(), dt))
+        .collect();
+
+    let mut cfn_addr_taken: HashSet<String> = HashSet::new();
+    fn collect_cfn_refs(e: &Expr, out: &mut HashSet<String>) {
+        match &e.kind {
+            ExprKind::CfnRef { callee } => {
+                out.insert(callee.name.clone());
+            }
+            ExprKind::Let { bindings, body, .. } | ExprKind::Loop { bindings, body, .. } => {
+                for b in bindings {
+                    collect_cfn_refs(&b.init, out);
+                }
+                collect_cfn_refs(body, out);
+            }
+            ExprKind::If { cond, then_br, else_br } => {
+                collect_cfn_refs(cond, out);
+                collect_cfn_refs(then_br, out);
+                collect_cfn_refs(else_br, out);
+            }
+            ExprKind::Begin(es)
+            | ExprKind::ArrayMake(es)
+            | ExprKind::Prim { args: es, .. }
+            | ExprKind::Call { args: es, .. }
+            | ExprKind::TailCall { args: es, .. }
+            | ExprKind::Recur { args: es, .. }
+            | ExprKind::Perform { args: es, .. }
+            | ExprKind::StructMake { field_exprs: es, .. }
+            | ExprKind::UnionMake { field_exprs: es, .. }
+            | ExprKind::ViewYield { args: es, .. }
+            | ExprKind::ActorSpawn { inits: es, .. } => {
+                for x in es {
+                    collect_cfn_refs(x, out);
+                }
+            }
+            ExprKind::Return(inner)
+            | ExprKind::Break { expr: inner, .. }
+            | ExprKind::Unsafe(inner)
+            | ExprKind::WithArena { body: inner, .. }
+            | ExprKind::WithEpoch(inner)
+            | ExprKind::Field { target: inner, .. }
+            | ExprKind::ArrayRepeat { val: inner, .. }
+            | ExprKind::Lambda { body: inner, .. }
+            | ExprKind::TlsSet { val: inner, .. } => collect_cfn_refs(inner, out),
+            ExprKind::SetField { target, val, .. }
+            | ExprKind::ArrayRef { target, index: val }
+            | ExprKind::SliceRef { target, index: val }
+            | ExprKind::ForIndex { bound: target, body: val, .. }
+            | ExprKind::Defer { cleanup: target, body: val } => {
+                collect_cfn_refs(target, out);
+                collect_cfn_refs(val, out);
+            }
+            ExprKind::ArraySet { target, index, val }
+            | ExprKind::SliceSet { target, index, val } => {
+                collect_cfn_refs(target, out);
+                collect_cfn_refs(index, out);
+                collect_cfn_refs(val, out);
+            }
+            ExprKind::Match { target, arms, .. } => {
+                collect_cfn_refs(target, out);
+                for a in arms {
+                    collect_cfn_refs(&a.body, out);
+                }
+            }
+            ExprKind::Switch { target, arms, default } => {
+                collect_cfn_refs(target, out);
+                for a in arms {
+                    collect_cfn_refs(&a.body, out);
+                }
+                collect_cfn_refs(default, out);
+            }
+            ExprKind::Dispatch { index, args, .. } => {
+                collect_cfn_refs(index, out);
+                for a in args {
+                    collect_cfn_refs(a, out);
+                }
+            }
+            ExprKind::LetView { view, body, .. } => {
+                match view {
+                    ViewExpr::Field(t, _)
+                    | ViewExpr::ArraySlice(t)
+                    | ViewExpr::BoxDeref(t)
+                    | ViewExpr::SharedDeref(t)
+                    | ViewExpr::InDeref(t)
+                    | ViewExpr::MaybeUninitDeref(t)
+                    | ViewExpr::Alias(t) => collect_cfn_refs(t, out),
+                    ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
+                        collect_cfn_refs(t, out);
+                        collect_cfn_refs(i, out);
+                    }
+                    ViewExpr::SubSlice(t, s, l) => {
+                        collect_cfn_refs(t, out);
+                        collect_cfn_refs(s, out);
+                        collect_cfn_refs(l, out);
+                    }
+                    ViewExpr::StaticRef(_) => {}
+                }
+                collect_cfn_refs(body, out);
+            }
+            ExprKind::LetViewCall { args, body, .. } => {
+                for a in args {
+                    collect_cfn_refs(a, out);
+                }
+                collect_cfn_refs(body, out);
+            }
+            ExprKind::ViewJoin { view_body, cont_body, .. } => {
+                collect_cfn_refs(view_body, out);
+                collect_cfn_refs(cont_body, out);
+            }
+            ExprKind::Handle { body, clauses } => {
+                collect_cfn_refs(body, out);
+                for cl in clauses {
+                    collect_cfn_refs(&cl.body, out);
+                }
+            }
+            ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
+                collect_cfn_refs(actor, out);
+                for a in args {
+                    collect_cfn_refs(a, out);
+                }
+            }
+            ExprKind::Var { .. }
+            | ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Unit
+            | ExprKind::Assert(_)
+            | ExprKind::SizeOf(_)
+            | ExprKind::StructMakeNamed { .. }
+            | ExprKind::StaticRef { .. }
+            | ExprKind::TlsGet { .. } => {}
+        }
+    }
+    for sf in &spec.fns {
+        collect_cfn_refs(&sf.body, &mut cfn_addr_taken);
+    }
 
     let mut ctx = LowerCtx {
         spec,
@@ -19279,8 +21739,11 @@ pub fn lower_to_core_ir(
         abort_id_map,
         abort_layout_cache,
         const_storage_cache: HashMap::new(),
+        global_storage_cache: HashMap::new(),
         import_c_map,
+        dispatch_table_map,
         fn_abi_map,
+        cfn_addr_taken,
         fn_may_unsafe,
         packed_inner_types,
         ref_may_mutate_fns,
@@ -19365,9 +21828,34 @@ pub fn lower_to_core_ir(
         all_imports.push(ci);
     }
 
+    let mut core_dispatch_tables: Vec<CoreDispatchTable> =
+        Vec::with_capacity(spec.dispatch_tables.len());
+    for dt in &spec.dispatch_tables {
+        let entry0 = dt.entries.first().ok_or_else(|| {
+            format!(
+                "bedrock [lower]: dispatch table `{}` has no entries",
+                dt.name
+            )
+        })?;
+        let abi0 = ctx.fn_abi_map.get(entry0).ok_or_else(|| {
+            format!(
+                "bedrock [lower]: missing ABI for dispatch table `{}` entry `{}`",
+                dt.name, entry0
+            )
+        })?;
+        core_dispatch_tables.push(CoreDispatchTable {
+            name: dt.name.clone(),
+            cc: dt.cc,
+            entries: dt.entries.clone(),
+            param_types: abi0.c_params.iter().map(|(_, t)| *t).collect(),
+            ret_types: abi0.ret_types.clone(),
+        });
+    }
+
     let mut prog = CoreProg {
         imports: all_imports,
         fns: core_fns,
+        dispatch_tables: core_dispatch_tables,
     };
 
     // Post-lowering whole-program analyses and verification passes

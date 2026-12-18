@@ -5,31 +5,57 @@
 ;; scalar probes. All buffers and cell allocations drop automatically.
 (require bedrock/std/vec
          bedrock/std/cstring
+         bedrock/std/optional-box
+         bedrock/std/bytes-sugar
+         "bytes.rkt"
          "sql-cell.rkt"
          "sql-collation.rkt"
          "sql-eval.rkt"
          "sql-in.rkt"
+         "sql-lexer-safe.rkt"
          "sql-parser-ast.rkt"
+         "sql-plan-expr.rkt"
          "sql-plan-probe.rkt"
          "sql-result-columns.rkt"
          "sql-results.rkt"
          "sql-rows.rkt"
+         "sql-scope.rkt"
          "sql-table.rkt"
+         "sql-tree.rkt"
          "volcano-expr.rkt")
 
 (provide SqlExecCache SqlExistsPlan CacheMiss
-         sql-exec-cache-new
+         HoistExprKey HoistExecSubq HoistSetSubqAff HoistSetError HoistGetErr
+         HoistScalarHas HoistScalarPut HoistInHas HoistInPutRows
+         HoistExistsFind HoistExistsPut
+         sql-exec-cache-new empty-exists-plan
          sql-hoist-scalar-has? sql-hoist-scalar-at sql-hoist-scalar-put!
          sql-hoist-in-has? sql-hoist-in-put! sql-hoist-in-from-rows!
          sql-hoist-in-test! sql-hoist-in-probe-info sql-hoist-in-probe-import!
          sql-hoist-exists-find sql-hoist-exists-put!
-         sql-exists-plan-find-idx sql-exists-plan-push!
+         sql-hoist-eval-scalar! sql-hoist-eval-in-set! sql-hoist-eval-exists!
+         sql-pre-hoist-where!
+         sql-exists-plan-find-idx sql-exists-plan-at sql-exists-plan-put!
          sql-exists-plan-set-table-cols! sql-exists-plan-set-cte-cols!
          sql-scalar-index-ready! sql-scalar-index-probe! sql-scalar-index-visit!
          sql-scalar-index-mark-done!
          sql-hash-cell-norm)
 
 (define-effect CacheMiss #:abort)
+(define-effect (HoistExprKey [e : (Ref SqlExpr)]) -> u64 #:call)
+(define-effect (HoistExecSubq [subq : (Ref SqlSelect)] [esl : i32]
+                              [out-cols : (Mut SqlResultColumns)]
+                              [out-rows : (Mut SqlResultRows)]) -> i32 #:call)
+(define-effect (HoistSetSubqAff [e : (Ref SqlExpr)] [aff : u8]) -> Unit #:call)
+(define-effect (HoistSetError [code : i32] [msg : (Ref (Slice u8 n))] [n : u64]) -> Unit #:call)
+(define-effect (HoistGetErr) -> i32 #:call)
+(define-effect (HoistScalarHas [key : u64]) -> bool #:call)
+(define-effect (HoistScalarPut [key : u64] [cell : (Ref SqlResultCell)]) -> Unit #:call)
+(define-effect (HoistInHas [key : u64]) -> bool #:call)
+(define-effect (HoistInPutRows [key : u64] [aff : u8] [coll : u8] [coll-str : i32]
+                               [aff-b : u8] [eff-coll : u8] [rows : (Ref SqlResultRows)]) -> Unit #:call)
+(define-effect (HoistExistsFind [key : u64]) -> i32 #:call)
+(define-effect (HoistExistsPut [key : u64] [has : bool]) -> Unit #:call)
 
 (define-struct HoistedScalarEntry #:layout c
   [key : u64]
@@ -71,28 +97,29 @@
   [done : bool])
 
 ;; Heap-stable cached plan for single-table and CTE EXISTS subqueries.
-;; Polymorphic over pointer handle `P` so layout matches `ExistsFastPlan` in
-;; `sqlite/engine/types.brk` bit-for-bit on both 64-bit native and 32-bit wasm32.
-(define-struct SqlExistsPlan #:forall (P) #:layout c
-  [expr              : P]
-  [outer-cols-sig    : P]
+;; Pure pointer-free representation (conjuncts addressed by DFS index `0..31`,
+;; secondary indexes addressed by catalog slot).
+(define-struct SqlExistsPlan #:layout c
+  [expr-key          : u64]
+  [outer-cols-sig    : u64]
   [usable            : bool]
   [tried-fast        : bool]
   [can-single-table  : bool]
-  [tm                : P]
-  [alias             : P]
+  [tid               : u32]
   [cols              : SqlResultColumns]
   [is-pk-point       : bool]
-  [pk-rhs            : P]
+  [pk-conj-idx       : i32]
+  [pk-rhs-is-a       : bool]
   [pk-rhs-aff        : u8]
-  [index             : P]
+  [index-slot        : i32]
   [eq-count          : i32]
   [eq-col-idxs       : (Array i32 16)]
-  [eq-rhs            : (Array P 16)]
+  [eq-conj-idx       : (Array i32 16)]
+  [eq-rhs-is-a       : (Array bool 16)]
   [eq-outer-col      : (Array i32 16)]
   [eq-rhs-aff        : (Array u8 16)]
   [all-conj-covered  : bool]
-  [res-preds         : (Array P 32)]
+  [res-mask          : u32]
   [n-res             : i32]
   [has-fast-int-pred : bool]
   [fast-pred-col     : i32]
@@ -101,79 +128,68 @@
   [where-mask        : u64]
   [scope-id          : u64]
   [is-cte            : bool]
-  [cte-name          : P]
   [cte-ncols         : i32])
 
 (define-struct SqlExecCache #:forall (P) #:layout c
   [scalars      : (Vec HoistedScalarEntry)]
   [ins          : (Vec HoistedInEntry)]
   [exists       : (Vec HoistedExistsEntry)]
-  [exists-plans : (Vec (Box (SqlExistsPlan P)))]
+  [exists-plans : (Vec (Shared SqlExistsPlan))]
   [scalar-index : ScalarIndex])
 
 (define-fn (empty-scalar-index) -> ScalarIndex
   (ScalarIndex #f 0 0 0 (vec-new #:types (ScalarIndexSlot)) 0 INT64_MIN_VAL 0 0 0 #f))
 
-(define-fn (null-array-16 #:forall (P) [mk : (Fn () -> P)]) -> (Array P 16)
-  (array-make (mk) (mk) (mk) (mk) (mk) (mk) (mk) (mk)
-              (mk) (mk) (mk) (mk) (mk) (mk) (mk) (mk)))
-
-(define-fn (null-array-32 #:forall (P) [mk : (Fn () -> P)]) -> (Array P 32)
-  (array-make (mk) (mk) (mk) (mk) (mk) (mk) (mk) (mk)
-              (mk) (mk) (mk) (mk) (mk) (mk) (mk) (mk)
-              (mk) (mk) (mk) (mk) (mk) (mk) (mk) (mk)
-              (mk) (mk) (mk) (mk) (mk) (mk) (mk) (mk)))
-
-(define-fn (empty-exists-plan #:forall (P) [expr-key : P] [outer-sig : P]
-                              [mk : (Fn () -> P)]) -> (SqlExistsPlan P)
+(define-fn (empty-exists-plan [expr-key : u64] [outer-sig : u64]) -> SqlExistsPlan
   (SqlExistsPlan
-    expr-key outer-sig #f #t #f (mk) (mk)
+    expr-key outer-sig #f #t #f 0
     (SqlResultColumns (vec-into-boxed-slice (vec-new #:types (SqlResultColumn))))
-    #f (mk) 0 (mk) 0
+    #f -1 #f 0 -1 0
     (array-repeat (trunc i32 0) 16)
-    (null-array-16 mk)
-    (array-repeat (trunc i32 0) 16)
+    (array-repeat (trunc i32 -1) 16)
+    (array-repeat #f 16)
+    (array-repeat (trunc i32 -1) 16)
     (array-repeat (trunc u8 0) 16)
-    #f
-    (null-array-32 mk)
-    0 #f 0 0 0 0 0 #f (mk) 0))
+    #f 0 0 #f -1 0 0 0 0 #f 0))
 
 (define-fn (sql-exec-cache-new #:forall (P)) -> (SqlExecCache P)
   (SqlExecCache (vec-new #:types (HoistedScalarEntry))
                 (vec-new #:types (HoistedInEntry))
                 (vec-new #:types (HoistedExistsEntry))
-                (vec-new #:types ((Box (SqlExistsPlan P))))
+                (vec-new #:types ((Shared SqlExistsPlan)))
                 (empty-scalar-index)))
 
 ;; ============================================================================
-;; Heap-Stable EXISTS Fast Plans (Newest-First Lookup)
+;; Heap-Stable EXISTS Fast Plans (Newest-First Lookup, Reentrancy-Safe Shared)
 ;; ============================================================================
 
 (define-fn (sql-exists-plan-find-idx #:forall (P) [c : (Ref (SqlExecCache P))]
-                                     [expr-key : (Ref P)] [outer-sig : (Ref P)]
-                                     [same? : (Fn ((Ref P) (Ref P)) -> bool)]) -> i64
+                                     [expr-key : u64] [outer-sig : u64]) -> i64
   (use-view [plans c -> exists-plans])
   (use-view [(xs n) (vec-slice plans)])
   (loop ([rem : u64 n]) #:invariant (<= rem n)
     (if (> rem 0)
         (let ([i (- rem 1)])
-          (use-view [bx (slice-at xs i)])
-          (use-view [p (box-deref bx)])
-          (use-view [pe p -> expr] [po p -> outer-cols-sig])
-          (if (and (same? pe expr-key) (same? po outer-sig))
+          (use-view [sh (slice-at xs i)])
+          (use-view [p (shared-deref sh)])
+          (if (and (= (field p expr-key) expr-key) (= (field p outer-cols-sig) outer-sig))
               (zext i64 i)
               (recur i)))
         -1)))
 
-(define-fn (sql-exists-plan-push! #:forall (P) [c : (Mut (SqlExecCache P))]
-                                  [expr-key : P] [outer-sig : P]
-                                  [mk : (Fn () -> P)]) -> u64
-  (use-view #:mut [plans c -> exists-plans])
-  (let ([idx (vec-len plans)])
-    (vec-push! plans (box-new (empty-exists-plan expr-key outer-sig mk)))
-    idx))
+(define-fn (sql-exists-plan-at #:forall (P) [c : (Ref (SqlExecCache P))] [idx : u64]) -> (Shared SqlExistsPlan)
+  (use-view [plans c -> exists-plans])
+  (use-view [(xs n) (vec-slice plans)])
+  (if (< idx n)
+      (let-view ([sh (slice-at xs idx)]) (shared-clone sh))
+      (share (empty-exists-plan 0 0))))
 
-(define-fn (sql-exists-plan-set-table-cols! #:forall (P) [p : (Mut (SqlExistsPlan P))]
+(define-fn (sql-exists-plan-put! #:forall (P) [c : (Mut (SqlExecCache P))]
+                                 [plan : (Shared SqlExistsPlan)]) -> Unit
+  (use-view #:mut [plans c -> exists-plans])
+  (vec-push! plans plan))
+
+(define-fn (sql-exists-plan-set-table-cols! [p : (Mut SqlExistsPlan)]
                                             [tbl : (Ref SqlTable)]
                                             [label : (Ref (Slice u8 len))] [len : u64]
                                             [colls : (Ref SqlCollations)]) -> bool
@@ -184,7 +200,7 @@
     (use-view #:mut [(cs m) (boxed-slice-mut-view vals)])
     (sql-columns-table! cs m 0 tbl label len #f colls)))
 
-(define-fn (sql-exists-plan-set-cte-cols! #:forall (P) [p : (Mut (SqlExistsPlan P))]
+(define-fn (sql-exists-plan-set-cte-cols! [p : (Mut SqlExistsPlan)]
                                           [src : (Ref (Slice SqlResultColumn n))] [n : u64]
                                           [label : (Ref (Slice u8 len))] [len : u64]) -> bool
   (use-view #:mut [cols p -> cols])
@@ -326,7 +342,7 @@
                       (bv-hash-value SQLITE_TEXT 0 0.0 s n coll))))
           (begin
             (use-view [(s n) (sql-cell-bytes v)])
-            (let ([c (bv-apply-numeric (BvCell t 0 0 0 (field v i) (field v f) 0 n) norm-aff s n)])
+            (let ([c (bv-apply-numeric (BvCell t 0 0 0 (bv-num-of t (field v i) (field v f)) 0 n) norm-aff s n)])
               (when (= (field c tag) SQLITE_INTEGER)
                 (return (bv-hash-value SQLITE_INTEGER (field c ival) 0.0 s n coll)))
               (when (= (field c tag) SQLITE_FLOAT)
@@ -454,3 +470,174 @@
 
 (define-fn (sql-scalar-index-mark-done! #:forall (P) [c : (Mut (SqlExecCache P))]) -> Unit
   (set-field! (field c scalar-index) done #t))
+
+;; ============================================================================
+;; Uncorrelated Subquery Hoisting & WHERE Pre-Hoist Walk (0 unsafe)
+;; ============================================================================
+
+(define-fn (hoist-empty-cols) -> SqlResultColumns
+  (SqlResultColumns (vec-into-boxed-slice (vec-new #:types (SqlResultColumn)))))
+
+(define-fn (hoist-empty-rows) -> SqlResultRows
+  (SqlResultRows (vec-new #:types (SqlResultRow))))
+
+(define-fn (hoist-run-subq! [sq : (Ref SqlSelect)] [esl : i32] [one-col : bool]
+                            [out-cols : (Mut SqlResultColumns)]
+                            [out-rows : (Mut SqlResultRows)]) -> bool
+  #:effects (HoistExecSubq HoistSetError)
+  (let ([rc (perform HoistExecSubq sq esl out-cols out-rows)])
+    (when (!= rc 0) (return #f))
+    (when one-col
+      (let ([nc (boxed-slice-len (field out-cols values))])
+        (when (!= nc 1)
+          (let ([msg (bytes-lit "only a single result allowed for a SELECT that is part of an expression")])
+            (let-view ([(ms mn) (bytes-slice msg)])
+              (perform HoistSetError 1 ms mn)))
+          (return #f))))
+    #t))
+
+(define-fn (hoist-col0-aff [cols : (Ref SqlResultColumns)]) -> u8
+  (let-view ([(cs cn) (boxed-slice-view (field cols values))])
+    (if (> cn 0) (let-view ([c0 (slice-at cs 0)]) (field c0 affinity)) AFF_NONE)))
+
+(define-fn (hoist-col0-coll [cols : (Ref SqlResultColumns)]) -> u8
+  (let-view ([(cs cn) (boxed-slice-view (field cols values))])
+    (if (> cn 0) (let-view ([c0 (slice-at cs 0)]) (field c0 collation)) COLL_BINARY)))
+
+(define-fn (sql-hoist-eval-scalar! [allow-hoist : bool] [e : (Ref SqlExpr)]) -> bool
+  #:effects (HoistExprKey HoistExecSubq HoistSetSubqAff HoistSetError
+             HoistScalarHas HoistScalarPut
+             CorrResolveFrom CorrTableHasCol)
+  (when (!= (field e kind) EXPR_SUBQ) (return #f))
+  (let-view ([(sqs sn) (optional-box-view (field e subq))])
+    (when (= sn 0) (return #f))
+    (let ([key (perform HoistExprKey e)])
+      (when (perform HoistScalarHas key) (return #t))
+      (when (not allow-hoist) (return #f))
+      (let-view ([sq (slice-at sqs 0)])
+        (when (sql-select-is-correlated? sq) (return #f))
+        (var [scols : SqlResultColumns (hoist-empty-cols)])
+        (var [srows : SqlResultRows (hoist-empty-rows)])
+        (let ([esl : i32 (if (field (field sq facts) early-stop) 1 0)])
+          (unless (hoist-run-subq! sq esl #t scols srows) (return #f))
+          (perform HoistSetSubqAff e (hoist-col0-aff scols))
+          (let ([cell : SqlResultCell
+                 (let-view ([(rs nr) (vec-slice (field srows rows))])
+                   (if (> nr 0)
+                       (let-view ([r0 (slice-at rs 0)]
+                                  [(vs w) (boxed-slice-view (field r0 values))])
+                         (if (> w 0)
+                             (let-view ([v0 (slice-at vs 0)]) (sql-cell-clone v0))
+                             (sql-null-cell)))
+                       (sql-null-cell)))])
+            (perform HoistScalarPut key cell)
+            #t))))))
+
+(define-fn (sql-hoist-eval-in-set! [allow-hoist : bool] [e : (Ref SqlExpr)]
+                                   [aff : u8] [coll : u8] [coll-str : i32]) -> bool
+  #:effects (HoistExprKey HoistExecSubq HoistSetError
+             HoistInHas HoistInPutRows
+             CorrResolveFrom CorrTableHasCol)
+  (when (!= (field e kind) EXPR_IN_SUBQ) (return #f))
+  (let-view ([(sqs sn) (optional-box-view (field e subq))])
+    (when (= sn 0) (return #f))
+    (let ([key (perform HoistExprKey e)])
+      (when (perform HoistInHas key) (return #t))
+      (when (not allow-hoist) (return #f))
+      (let-view ([sq (slice-at sqs 0)])
+        (when (sql-select-is-correlated? sq) (return #f))
+        (var [scols : SqlResultColumns (hoist-empty-cols)])
+        (var [srows : SqlResultRows (hoist-empty-rows)])
+        (unless (hoist-run-subq! sq 0 #t scols srows) (return #f))
+        (let ([aff-b (sql-cmp-column-affinity (hoist-col0-aff scols))]
+              [eff-coll (if (>= coll-str 1) coll (hoist-col0-coll scols))])
+          (perform HoistInPutRows key aff coll coll-str aff-b eff-coll srows)
+          #t)))))
+
+(define-fn (sql-hoist-eval-exists! [allow-hoist : bool] [e : (Ref SqlExpr)]) -> i32
+  #:effects (HoistExprKey HoistExecSubq HoistSetError
+             HoistExistsFind HoistExistsPut
+             CorrResolveFrom CorrTableHasCol)
+  (when (!= (field e kind) EXPR_EXISTS) (return -1))
+  (let-view ([(sqs sn) (optional-box-view (field e subq))])
+    (when (= sn 0) (return -1))
+    (let* ([key (perform HoistExprKey e)]
+           [existing (perform HoistExistsFind key)])
+      (when (>= existing 0) (return existing))
+      (when (not allow-hoist) (return -1))
+      (let-view ([sq (slice-at sqs 0)])
+        (when (sql-select-is-correlated? sq) (return -1))
+        (let ([can-es : bool
+               (and (= (boxed-slice-len (field sq cores)) 1)
+                    (box-empty? (field sq limit-expr))
+                    (box-empty? (field sq offset-expr))
+                    (= (boxed-slice-len (field sq order-by)) 0))])
+          (var [scols : SqlResultColumns (hoist-empty-cols)])
+          (var [srows : SqlResultRows (hoist-empty-rows)])
+          (unless (hoist-run-subq! sq (if can-es 1 0) #f scols srows) (return -1))
+          (let ([has (> (vec-len (field srows rows)) 0)])
+            (perform HoistExistsPut key has)
+            (if has 1 0)))))))
+
+(define-fn (sql-pre-hoist-opt! [allow-hoist : bool] [colls : (Ref SqlCollations)]
+                               [has-scope : bool] [opt : (Ref (OptionalBox SqlExpr))]) -> Unit
+  #:effects (HoistExprKey HoistExecSubq HoistSetSubqAff HoistSetError HoistGetErr
+             HoistScalarHas HoistScalarPut HoistInHas HoistInPutRows
+             HoistExistsFind HoistExistsPut
+             CorrResolveFrom CorrTableHasCol ScopeColBind)
+  (let-view ([(xs n) (optional-box-view opt)])
+    (when (and (> n 0) (= (perform HoistGetErr) 0))
+      (let-view ([ch (slice-at xs 0)])
+        (sql-pre-hoist-where! allow-hoist colls has-scope ch)))))
+
+(define-fn (sql-pre-hoist-where! [allow-hoist : bool] [colls : (Ref SqlCollations)]
+                                 [has-scope : bool] [e : (Ref SqlExpr)]) -> Unit
+  #:effects (HoistExprKey HoistExecSubq HoistSetSubqAff HoistSetError HoistGetErr
+             HoistScalarHas HoistScalarPut HoistInHas HoistInPutRows
+             HoistExistsFind HoistExistsPut
+             CorrResolveFrom CorrTableHasCol ScopeColBind)
+  (when (or (not allow-hoist) (!= (perform HoistGetErr) 0)) (return))
+  (switch (field e kind)
+    [EXPR_SUBQ
+     (ignore (sql-hoist-eval-scalar! allow-hoist e))]
+    [EXPR_IN_SUBQ
+     (sql-pre-hoist-opt! allow-hoist colls has-scope (field e a))
+     (when (= (perform HoistGetErr) 0)
+       (var [aff : u8 AFF_NONE])
+       (var [coll : u8 COLL_BINARY])
+       (var [coll-str : i32 0])
+       (let-view ([(as an) (optional-box-view (field e a))])
+         (when (> an 0)
+           (let-view ([ea (slice-at as 0)])
+             (set! aff (sql-cmp-column-affinity (sql-expr-affinity ea has-scope)))
+             (set! coll (sql-expr-collation-strength colls ea has-scope coll-str)))))
+       (ignore (sql-hoist-eval-in-set! allow-hoist e aff coll coll-str)))]
+    [EXPR_EXISTS
+     (ignore (sql-hoist-eval-exists! allow-hoist e))]
+    [EXPR_BIN
+     (when (!= (field e op) TOK_OR)
+       (sql-pre-hoist-opt! allow-hoist colls has-scope (field e a))
+       (sql-pre-hoist-opt! allow-hoist colls has-scope (field e b)))]
+    [(EXPR_UNARY EXPR_IS_NULL EXPR_CAST EXPR_COLLATE)
+     (sql-pre-hoist-opt! allow-hoist colls has-scope (field e a))]
+    [EXPR_IS
+     (sql-pre-hoist-opt! allow-hoist colls has-scope (field e a))
+     (sql-pre-hoist-opt! allow-hoist colls has-scope (field e b))]
+    [(EXPR_BETWEEN EXPR_LIKE EXPR_GLOB)
+     (sql-pre-hoist-opt! allow-hoist colls has-scope (field e a))
+     (sql-pre-hoist-opt! allow-hoist colls has-scope (field e b))
+     (sql-pre-hoist-opt! allow-hoist colls has-scope (field e c))]
+    [EXPR_IN_LIST
+     (sql-pre-hoist-opt! allow-hoist colls has-scope (field e a))
+     (let-view ([(xs n) (boxed-slice-view (field e args))])
+       (for-index ([i n])
+         (when (!= (perform HoistGetErr) 0) (return))
+         (let-view ([slot (slice-at xs i)])
+           (sql-pre-hoist-opt! allow-hoist colls has-scope slot))))]
+    [EXPR_FUNC
+     (let-view ([(xs n) (boxed-slice-view (field e args))])
+       (for-index ([i n])
+         (when (!= (perform HoistGetErr) 0) (return))
+         (let-view ([slot (slice-at xs i)])
+           (sql-pre-hoist-opt! allow-hoist colls has-scope slot))))]
+    [else (void)]))

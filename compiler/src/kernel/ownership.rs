@@ -30,6 +30,8 @@ pub fn places_overlap(p1: &[PlaceSeg], p2: &[PlaceSeg]) -> bool {
     prefix_of(p1, p2) || prefix_of(p2, p1)
 }
 
+const STATIC_BORROW_ROOT_ID: usize = 0;
+
 #[derive(Clone, Debug)]
 struct OwnVar {
     id: usize,
@@ -38,8 +40,17 @@ struct OwnVar {
     ty: Type,
     place: Place,
     derived_from: HashSet<usize>,
+    borrow_root_ids: HashSet<usize>,
     mutable_scalar: bool,
     fn_caps: Vec<(OwnVar, Mode)>,
+}
+
+#[derive(Clone, Debug)]
+struct LoopOwnScope {
+    label: Option<String>,
+    bind_modes: Vec<Mode>,
+    allowed_ref_root_ids: HashSet<usize>,
+    allowed_mut_root_ids: HashSet<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -66,6 +77,13 @@ struct OwnChecker<'a> {
     abort_scopes: Vec<HashMap<KRef, HashSet<usize>>>,
     /// Stack of active `defer` early-exit move accumulators (innermost last).
     exit_scopes: Vec<HashSet<usize>>,
+    /// Enclosing `define-fn` parameter names that are passed by borrow (`Ref`/`Mut`),
+    /// which may safely be forwarded through `tail-call` / `tail-dispatch`.
+    borrow_param_roots: HashSet<String>,
+    /// VarIds of enclosing `define-fn` / `export-c` immutable `Ref` parameters (valid loop `Ref` borrow roots).
+    fn_ref_param_ids: HashSet<usize>,
+    /// Stack of active `loop` ownership scopes (innermost last).
+    loop_scopes: Vec<LoopOwnScope>,
 }
 
 impl<'a> OwnChecker<'a> {
@@ -76,6 +94,9 @@ impl<'a> OwnChecker<'a> {
             discard_counter: 0,
             abort_scopes: Vec::new(),
             exit_scopes: Vec::new(),
+            borrow_param_roots: HashSet::new(),
+            fn_ref_param_ids: HashSet::new(),
+            loop_scopes: Vec::new(),
         }
     }
 
@@ -93,6 +114,10 @@ impl<'a> OwnChecker<'a> {
 
     fn is_resource(&self, ty: &Type) -> bool {
         self.env.layout(8).is_resource(ty)
+    }
+
+    fn needs_drop(&self, ty: &Type) -> bool {
+        self.env.layout(8).needs_drop(ty)
     }
 
     fn is_sendable(&self, ty: &Type) -> bool {
@@ -114,15 +139,57 @@ impl<'a> OwnChecker<'a> {
         mutable_scalar: bool,
         fn_caps: Vec<(OwnVar, Mode)>,
     ) -> OwnVar {
+        let id = self.fresh_id();
+        let mut borrow_root_ids = HashSet::new();
+        borrow_root_ids.insert(id);
         OwnVar {
-            id: self.fresh_id(),
+            id,
             name: name.to_string(),
             mode,
             ty,
             place,
             derived_from: df,
+            borrow_root_ids,
             mutable_scalar,
             fn_caps,
+        }
+    }
+
+    fn with_borrow_roots(mut ov: OwnVar, roots: HashSet<usize>) -> OwnVar {
+        if !roots.is_empty() {
+            ov.borrow_root_ids = roots;
+        }
+        ov
+    }
+
+    fn expr_borrow_roots(&self, e: &Expr, oenv: &HashMap<String, OwnVar>) -> HashSet<usize> {
+        match &e.kind {
+            ExprKind::Var { name, top_ref } => {
+                if top_ref.is_some() {
+                    let mut s = HashSet::new();
+                    s.insert(STATIC_BORROW_ROOT_ID);
+                    s
+                } else {
+                    oenv.get(name)
+                        .map(|ov| ov.borrow_root_ids.clone())
+                        .unwrap_or_default()
+                }
+            }
+            ExprKind::StaticRef { .. } => {
+                let mut s = HashSet::new();
+                s.insert(STATIC_BORROW_ROOT_ID);
+                s
+            }
+            ExprKind::Field { target, .. }
+            | ExprKind::SliceRef { target, .. }
+            | ExprKind::ArrayRef { target, .. } => self.expr_borrow_roots(target, oenv),
+            ExprKind::Prim { op, args, .. }
+                if matches!(op.as_str(), "box-deref" | "shared-deref" | "in-deref")
+                    && !args.is_empty() =>
+            {
+                self.expr_borrow_roots(&args[0], oenv)
+            }
+            _ => HashSet::new(),
         }
     }
 
@@ -180,13 +247,14 @@ impl<'a> OwnChecker<'a> {
 
     fn maybe_wrap_discard(&mut self, ex: Expr) -> Expr {
         let ty = ex.ty_ref().clone();
-        if ty != Type::Never && self.is_resource(&ty) {
+        if ty != Type::Never && self.needs_drop(&ty) {
             let tmp = self.next_discard_name();
             let loc = ex.loc.clone();
             Expr::new(
                 ExprKind::Let {
                     bindings: vec![LetBinding {
                         name: tmp.clone(),
+                        mode: Mode::Owned,
                         ty_ann: Some(ty.clone()),
                         init: ex,
                     }],
@@ -217,9 +285,15 @@ impl<'a> OwnChecker<'a> {
                     })
                 }
             }
+            ExprKind::StaticRef { global_ref } => Some((
+                global_ref.name.clone(),
+                vec![PlaceSeg::Const(global_ref.clone())],
+                Mode::Ref,
+                HashSet::new(),
+            )),
             ExprKind::Field { target, field_name } => {
                 let (vname, mut pl, mode, df) = self.expr_place(target, oenv)?;
-                pl.push(PlaceSeg::Field(field_name.clone()));
+                pl.push(PlaceSeg::Field(self.canon_field_seg(target.ty.as_ref(), field_name)));
                 Some((vname, pl, mode, df))
             }
             ExprKind::Prim { op, args, .. }
@@ -400,6 +474,30 @@ impl<'a> OwnChecker<'a> {
         Ok(pinfo)
     }
 
+    fn canon_field_seg(&self, target_ty: Option<&Type>, field_name: &str) -> String {
+        if let Some(Type::Struct(sref, _)) = target_ty {
+            if let Some((_, sdecl)) = self.env.lookup_struct(sref) {
+                if sdecl.layout == StructLayoutKind::Union {
+                    return "__union".to_string();
+                }
+                if !sdecl.fields.iter().any(|f| f.name == field_name) {
+                    for f in &sdecl.fields {
+                        if f.inline {
+                            if let Type::Struct(ref sub_r, _) = f.ty {
+                                if let Some((_, sub_decl)) = self.env.lookup_struct(sub_r) {
+                                    if sub_decl.fields.iter().any(|sf| sf.name == field_name) {
+                                        return f.name.clone();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        field_name.to_string()
+    }
+
     fn check_field_place_access(
         &self,
         target: &Expr,
@@ -517,7 +615,7 @@ impl<'a> OwnChecker<'a> {
     ) {
         match &e.kind {
             ExprKind::Var { name, top_ref: None } => Self::record_cap(name, mode, bound, oenv, caps, ov_caps),
-            ExprKind::Var { top_ref: Some(_), .. } => {}
+            ExprKind::Var { top_ref: Some(_), .. } | ExprKind::StaticRef { .. } => {}
             ExprKind::Field { target, .. } => self.record_place_cap(target, mode, bound, oenv, caps, ov_caps),
             ExprKind::Prim { op, args, .. }
                 if matches!(op.as_str(), "box-deref" | "shared-deref" | "in-deref")
@@ -550,7 +648,12 @@ impl<'a> OwnChecker<'a> {
             | ExprKind::Bool(_)
             | ExprKind::Unit
             | ExprKind::Assert(_)
-            | ExprKind::SizeOf(_) => {}
+            | ExprKind::SizeOf(_)
+            | ExprKind::StructMakeNamed { .. }
+            | ExprKind::StaticRef { .. }
+            | ExprKind::TlsGet { .. }
+            | ExprKind::CfnRef { .. } => {}
+            ExprKind::TlsSet { val, .. } => self.walk_captures(val, bset, oenv, caps, ov_caps),
             ExprKind::Let { bindings, kind, body, .. } => {
                 let mut bs = bset.clone();
                 if matches!(kind, LetKind::Sequential | LetKind::Var) {
@@ -607,6 +710,39 @@ impl<'a> OwnChecker<'a> {
                     }
                 }
             }
+            ExprKind::TailCall { callee, args, .. } => {
+                if let Some((_, d)) = self.env.lookup_fn(callee) {
+                    for (a, p) in args.iter().zip(d.params().iter()) {
+                        match p.mode {
+                            Mode::Mut => self.record_place_cap(a, Mode::Mut, bset, oenv, caps, ov_caps),
+                            Mode::Ref => self.record_place_cap(a, Mode::Ref, bset, oenv, caps, ov_caps),
+                            Mode::Owned => self.walk_captures(a, bset, oenv, caps, ov_caps),
+                        }
+                    }
+                } else {
+                    for a in args {
+                        self.walk_captures(a, bset, oenv, caps, ov_caps);
+                    }
+                }
+            }
+            ExprKind::Dispatch {
+                table, index, args, ..
+            } => {
+                self.walk_captures(index, bset, oenv, caps, ov_caps);
+                if let Some((_, dt)) = self.env.lookup_dispatch_table(table) {
+                    for (a, p) in args.iter().zip(dt.params.iter()) {
+                        match p.mode {
+                            Mode::Mut => self.record_place_cap(a, Mode::Mut, bset, oenv, caps, ov_caps),
+                            Mode::Ref => self.record_place_cap(a, Mode::Ref, bset, oenv, caps, ov_caps),
+                            Mode::Owned => self.walk_captures(a, bset, oenv, caps, ov_caps),
+                        }
+                    }
+                } else {
+                    for a in args {
+                        self.walk_captures(a, bset, oenv, caps, ov_caps);
+                    }
+                }
+            }
             ExprKind::Prim { op, args, .. } => match op.as_str() {
                 "swap!" => {
                     for a in args {
@@ -614,7 +750,8 @@ impl<'a> OwnChecker<'a> {
                     }
                 }
                 "store-le!" | "store-be!" | "simd-store!" | "mut-set!" | "mut-as-ptr"
-                | "slice-copy!" | "slice-move!" | "slice-fill!" => {
+                | "slice-copy!" | "slice-move!" | "slice-fill!"
+                | "maybe-uninit-write!" | "maybe-uninit-take!" | "maybe-uninit-drop-in-place!" => {
                     if let Some((first, rest)) = args.split_first() {
                         self.record_place_cap(first, Mode::Mut, bset, oenv, caps, ov_caps);
                         for a in rest {
@@ -679,6 +816,13 @@ impl<'a> OwnChecker<'a> {
                     self.walk_captures(&arm.body, &bs, oenv, caps, ov_caps);
                 }
             }
+            ExprKind::Switch { target, arms, default } => {
+                self.walk_captures(target, bset, oenv, caps, ov_caps);
+                for arm in arms {
+                    self.walk_captures(&arm.body, bset, oenv, caps, ov_caps);
+                }
+                self.walk_captures(default, bset, oenv, caps, ov_caps);
+            }
             ExprKind::LetView { is_mut, names, view, body } => {
                 let vmode = if *is_mut { Mode::Mut } else { Mode::Ref };
                 match view {
@@ -686,8 +830,10 @@ impl<'a> OwnChecker<'a> {
                     | ViewExpr::ArraySlice(t)
                     | ViewExpr::BoxDeref(t)
                     | ViewExpr::InDeref(t)
+                    | ViewExpr::MaybeUninitDeref(t)
                     | ViewExpr::Alias(t) => self.record_place_cap(t, vmode, bset, oenv, caps, ov_caps),
                     ViewExpr::SharedDeref(t) => self.record_place_cap(t, Mode::Ref, bset, oenv, caps, ov_caps),
+                    ViewExpr::StaticRef(_) => {}
                     ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
                         self.record_place_cap(t, vmode, bset, oenv, caps, ov_caps);
                         self.walk_captures(i, bset, oenv, caps, ov_caps);
@@ -749,7 +895,11 @@ impl<'a> OwnChecker<'a> {
             }
             ExprKind::Loop { bindings, body, .. } => {
                 for b in bindings {
-                    self.walk_captures(&b.init, bset, oenv, caps, ov_caps);
+                    if b.mode == Mode::Mut {
+                        self.record_place_cap(&b.init, Mode::Mut, bset, oenv, caps, ov_caps);
+                    } else {
+                        self.walk_captures(&b.init, bset, oenv, caps, ov_caps);
+                    }
                 }
                 let mut bs = bset.clone();
                 for b in bindings {
@@ -808,6 +958,15 @@ impl<'a> OwnChecker<'a> {
     ) -> Result<(Expr, HashSet<usize>), String> {
         let loc = &e.loc;
         match &e.kind {
+            ExprKind::StaticRef { global_ref } => {
+                if borrow_mode == Mode::Mut {
+                    return Err(format!(
+                        "bedrock [ownership]: {}: cannot pass static `{}` as Mut",
+                        loc, global_ref.name
+                    ));
+                }
+                Ok((e.clone(), moved))
+            }
             ExprKind::Var { name, top_ref } => {
                 if top_ref.is_some() {
                     if borrow_mode == Mode::Mut {
@@ -918,6 +1077,102 @@ impl<'a> OwnChecker<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn check_call_args_and_tail(
+        &mut self,
+        fparams: &[KParam],
+        args: &[Expr],
+        ctx: &OwnCtx,
+        moved: HashSet<usize>,
+        is_tail: bool,
+        label: &str,
+        loc: &Loc,
+    ) -> Result<(Vec<Expr>, HashSet<usize>), String> {
+        let mut accesses: Vec<(isize, Mode, Place, String)> = Vec::new();
+        let mut cur_ctx = ctx.clone();
+        let mut mv = moved;
+        let mut args2 = Vec::with_capacity(args.len());
+        for (idx, (a, p)) in args.iter().zip(fparams.iter()).enumerate() {
+            let i_idx = idx as isize;
+            match p.mode {
+                Mode::Mut => {
+                    let pinfo = self.require_mut_place(a, &cur_ctx, &mv, &a.loc, "Mut argument")?;
+                    if is_tail {
+                        let ok_root = matches!(
+                            pinfo.1.first(),
+                            Some(PlaceSeg::Root(r)) if self.borrow_param_roots.contains(r)
+                        );
+                        if !ok_root {
+                            return Err(format!(
+                                "bedrock [ownership]: {}: `{}` cannot forward Mut borrow of local or owned binding `{}` across a guaranteed tail call (only borrows derived from caller Ref/Mut parameters remain valid)",
+                                a.loc, label, pinfo.0
+                            ));
+                        }
+                    }
+                    let (a2, mv2) = self.check_expr_borrowed(a, Mode::Mut, &cur_ctx, mv)?;
+                    cur_ctx = self.ctx_with_loan(&cur_ctx, Mode::Ref, Some(pinfo.1.clone()), &a.loc);
+                    accesses.push((i_idx, Mode::Mut, pinfo.1, pinfo.0));
+                    mv = mv2;
+                    args2.push(a2);
+                }
+                Mode::Ref => {
+                    let pinfo = self.expr_place(a, &cur_ctx.oenv);
+                    if is_tail {
+                        let ok_root = match &pinfo {
+                            Some((_, pl, _, _)) => matches!(
+                                pl.first(),
+                                Some(PlaceSeg::Root(r)) if self.borrow_param_roots.contains(r)
+                            ),
+                            None => false,
+                        };
+                        if !ok_root {
+                            return Err(format!(
+                                "bedrock [ownership]: {}: `{}` cannot pass Ref borrow of caller-local value or temporary across a guaranteed tail call (only borrows derived from caller Ref/Mut parameters remain valid)",
+                                a.loc, label
+                            ));
+                        }
+                    }
+                    let (a2, mv2) = self.check_expr_borrowed(a, Mode::Ref, &cur_ctx, mv)?;
+                    if let Some(pi) = pinfo {
+                        cur_ctx = self.ctx_with_loan(&cur_ctx, Mode::Ref, Some(pi.1.clone()), &a.loc);
+                        accesses.push((i_idx, Mode::Ref, pi.1, pi.0));
+                    }
+                    mv = mv2;
+                    args2.push(a2);
+                }
+                Mode::Owned => {
+                    let pinfo = self.expr_place(a, &cur_ctx.oenv);
+                    let (a2, mv2) = self.check_expr(a, &cur_ctx, mv)?;
+                    if let Some(pi) = pinfo {
+                        accesses.push((i_idx, Mode::Ref, pi.1, pi.0));
+                    }
+                    mv = mv2;
+                    args2.push(a2);
+                }
+            }
+        }
+        check_pairwise_exclusivity(&accesses, loc)?;
+        if is_tail {
+            // Ensure no live owned resource remains to be dropped after the tail call.
+            let mut live_drops: Vec<String> = ctx
+                .oenv
+                .values()
+                .filter(|ov| {
+                    ov.mode == Mode::Owned && self.needs_drop(&ov.ty) && !mv.contains(&ov.id)
+                })
+                .map(|ov| ov.name.clone())
+                .collect();
+            live_drops.sort();
+            if let Some(first) = live_drops.first() {
+                return Err(format!(
+                    "bedrock [ownership]: {}: `{}` cannot execute while owned resource `{}` still requires drop in the caller frame (consume or drop it before the tail call)",
+                    loc, label, first
+                ));
+            }
+        }
+        Ok((args2, mv))
+    }
+
     fn check_expr(
         &mut self,
         e: &Expr,
@@ -933,7 +1188,28 @@ impl<'a> OwnChecker<'a> {
             | ExprKind::Bool(_)
             | ExprKind::Unit
             | ExprKind::Assert(_)
-            | ExprKind::SizeOf(_) => Ok((e.clone(), moved)),
+            | ExprKind::SizeOf(_)
+            | ExprKind::StructMakeNamed { .. }
+            | ExprKind::TlsGet { .. }
+            | ExprKind::CfnRef { .. } => Ok((e.clone(), moved)),
+            ExprKind::StaticRef { global_ref } => Err(format!(
+                "bedrock [ownership]: {}: static `{}` cannot be moved by value (pass `(static-ref {})` as `(Ref ...)` or bind via `let-view`)",
+                loc, global_ref.name, global_ref.name
+            )),
+            ExprKind::TlsSet { global_ref, val } => {
+                let (v2, mv1) = self.check_expr(val, ctx, moved)?;
+                Ok((
+                    Expr::new(
+                        ExprKind::TlsSet {
+                            global_ref: global_ref.clone(),
+                            val: Box::new(v2),
+                        },
+                        Some(ty),
+                        loc.clone(),
+                    ),
+                    mv1,
+                ))
+            }
 
             ExprKind::Var { name, top_ref } => {
                 if top_ref.is_some() {
@@ -1049,6 +1325,7 @@ impl<'a> OwnChecker<'a> {
                         ctx2.oenv.insert(b.name.clone(), ov);
                         bs2.push(LetBinding {
                             name: b.name.clone(),
+                            mode: Mode::Owned,
                             ty_ann: Some(bty),
                             init: init2,
                         });
@@ -1085,6 +1362,7 @@ impl<'a> OwnChecker<'a> {
                         all_fcaps.push(b_fn_caps);
                         bs2.push(LetBinding {
                             name: b.name.clone(),
+                            mode: Mode::Owned,
                             ty_ann: Some(bty),
                             init: init2,
                         });
@@ -1112,7 +1390,7 @@ impl<'a> OwnChecker<'a> {
                 for (b, &ov_id) in bs2.iter().zip(binding_ids.iter()).rev() {
                     if !is_epoch_load(&b.init) {
                         let bty = b.ty_ann.as_ref().unwrap();
-                        if self.is_resource(bty) && !mv_after.contains(&ov_id) {
+                        if self.needs_drop(bty) && !mv_after.contains(&ov_id) {
                             drops.push(KDrop {
                                 var_name: b.name.clone(),
                                 ty: bty.clone(),
@@ -1349,6 +1627,86 @@ impl<'a> OwnChecker<'a> {
                 ))
             }
 
+            ExprKind::TailCall {
+                callee,
+                type_args,
+                args,
+            } => {
+                let (_, decl) = self.env.lookup_fn(callee).ok_or_else(|| {
+                    format!(
+                        "bedrock [ownership]: {}: unknown function `{}` in `tail-call`",
+                        loc, callee.name
+                    )
+                })?;
+                let fparams = decl.params().to_vec();
+                let effects = decl.effects().to_vec();
+                let (args2, mv) = self.check_call_args_and_tail(
+                    &fparams,
+                    args,
+                    ctx,
+                    moved,
+                    true,
+                    &format!("tail-call `{}`", callee.name),
+                    loc,
+                )?;
+                for eff in &effects {
+                    self.record_abort(Some(eff), &mv);
+                }
+                Ok((
+                    Expr::new(
+                        ExprKind::TailCall {
+                            callee: callee.clone(),
+                            type_args: type_args.clone(),
+                            args: args2,
+                        },
+                        Some(ty),
+                        loc.clone(),
+                    ),
+                    mv,
+                ))
+            }
+
+            ExprKind::Dispatch {
+                table,
+                index,
+                args,
+                tail,
+            } => {
+                let (_, dt) = self.env.lookup_dispatch_table(table).ok_or_else(|| {
+                    format!(
+                        "bedrock [ownership]: {}: unknown dispatch table `{}`",
+                        loc, table.name
+                    )
+                })?;
+                let fparams = dt.params.clone();
+                let effects = dt.effects.clone();
+                let dt_name = dt.name.clone();
+                let (idx2, mv1) = self.check_expr(index, ctx, moved)?;
+                let label = if *tail {
+                    format!("tail-dispatch `{}`", dt_name)
+                } else {
+                    format!("dispatch `{}`", dt_name)
+                };
+                let (args2, mv) =
+                    self.check_call_args_and_tail(&fparams, args, ctx, mv1, *tail, &label, loc)?;
+                for eff in &effects {
+                    self.record_abort(Some(eff), &mv);
+                }
+                Ok((
+                    Expr::new(
+                        ExprKind::Dispatch {
+                            table: table.clone(),
+                            index: Box::new(idx2),
+                            args: args2,
+                            tail: *tail,
+                        },
+                        Some(ty),
+                        loc.clone(),
+                    ),
+                    mv,
+                ))
+            }
+
             ExprKind::Lambda { .. } => {
                 let (lam2, mv2, _, _) = self.check_lambda_with_caps(e, ctx, moved)?;
                 Ok((lam2, mv2))
@@ -1358,7 +1716,7 @@ impl<'a> OwnChecker<'a> {
                 self.check_prim_ownership(op, type_arg, order, args, &ty, ctx, moved, loc)
             }
 
-            ExprKind::StructMake { struct_ref, type_args, field_exprs } => {
+            ExprKind::StructMake { struct_ref, type_args, field_exprs, union_field } => {
                 let mut mv = moved;
                 let mut fs2 = Vec::with_capacity(field_exprs.len());
                 for fe in field_exprs {
@@ -1372,6 +1730,7 @@ impl<'a> OwnChecker<'a> {
                             struct_ref: struct_ref.clone(),
                             type_args: type_args.clone(),
                             field_exprs: fs2,
+                            union_field: union_field.clone(),
                         },
                         Some(ty),
                         loc.clone(),
@@ -1625,6 +1984,11 @@ impl<'a> OwnChecker<'a> {
                         arm_df.insert(lid);
                     }
                 }
+                let target_roots = if matches!(target_mode, Mode::Ref | Mode::Mut) {
+                    self.expr_borrow_roots(target, &ctx.oenv)
+                } else {
+                    HashSet::new()
+                };
                 let mut arms2 = Vec::with_capacity(arms.len());
                 let mut arm_mvs: Vec<(bool, HashSet<usize>)> = Vec::with_capacity(arms.len());
                 for arm in arms {
@@ -1642,14 +2006,17 @@ impl<'a> OwnChecker<'a> {
                         } else {
                             vec![PlaceSeg::Root(vn.clone())]
                         };
-                        let ov = self.mk_var(vn, vm, vt.clone(), pl, arm_df.clone());
+                        let ov = Self::with_borrow_roots(
+                            self.mk_var(vn, vm, vt.clone(), pl, arm_df.clone()),
+                            target_roots.clone(),
+                        );
                         arm_ctx.oenv.insert(vn.clone(), ov);
                     }
                     let (ab2, mut mv_end) = self.check_expr(&arm.body, &arm_ctx, mv1.clone())?;
                     let mut drops = Vec::new();
                     if *target_mode == Mode::Owned {
                         for (vn, vt) in arm.vars.iter().rev().zip(arm.var_types.iter().rev()) {
-                            if self.is_resource(vt) {
+                            if self.needs_drop(vt) {
                                 let ov = &arm_ctx.oenv[vn];
                                 if !mv_end.contains(&ov.id) {
                                     drops.push(KDrop {
@@ -1699,6 +2066,49 @@ impl<'a> OwnChecker<'a> {
                 ))
             }
 
+            ExprKind::Switch { target, arms, default } => {
+                if matches!(ty, Type::Fn(_, _, _)) {
+                    return Err(format!(
+                        "bedrock [ownership]: {}: cannot return closure of type `{}` from `switch` (closures are second-class)",
+                        loc, ty
+                    ));
+                }
+                let (t2, mv1) = self.check_expr(target, ctx, moved)?;
+                let mut arms2 = Vec::with_capacity(arms.len());
+                let mut arm_mvs: Vec<(bool, HashSet<usize>)> = Vec::with_capacity(arms.len() + 1);
+                for arm in arms {
+                    let (ab2, mv_end) = self.check_expr(&arm.body, ctx, mv1.clone())?;
+                    let is_never = *ab2.ty_ref() == Type::Never;
+                    arm_mvs.push((is_never, mv_end));
+                    arms2.push(SwitchArm {
+                        keys: arm.keys.clone(),
+                        body: ab2,
+                        loc: arm.loc.clone(),
+                    });
+                }
+                let (def2, mv_def) = self.check_expr(default, ctx, mv1.clone())?;
+                arm_mvs.push((*def2.ty_ref() == Type::Never, mv_def));
+                let has_non_abort = arm_mvs.iter().any(|(n, _)| !n);
+                let mut mv_out = if has_non_abort { HashSet::new() } else { mv1 };
+                for (is_never, m) in arm_mvs {
+                    if !has_non_abort || !is_never {
+                        mv_out.extend(m);
+                    }
+                }
+                Ok((
+                    Expr::new(
+                        ExprKind::Switch {
+                            target: Box::new(t2),
+                            arms: arms2,
+                            default: Box::new(def2),
+                        },
+                        Some(ty),
+                        loc.clone(),
+                    ),
+                    mv_out,
+                ))
+            }
+
             ExprKind::LetView { is_mut, names, view, body } => {
                 if matches!(ty, Type::Fn(_, _, _)) {
                     return Err(format!(
@@ -1724,7 +2134,7 @@ impl<'a> OwnChecker<'a> {
                                 };
                                 let (t2, mv1) = self.check_expr_borrowed(target, vmode, ctx, moved)?;
                                 let fp = tp.map(|(vn, mut pl, m, df)| {
-                                    pl.push(PlaceSeg::Field(fname.clone()));
+                                    pl.push(PlaceSeg::Field(self.canon_field_seg(target.ty.as_ref(), fname)));
                                     (vn, pl, m, df)
                                 });
                                 (fp, t2, mv1)
@@ -1741,16 +2151,12 @@ impl<'a> OwnChecker<'a> {
                                     let (_, sdecl) = self.env.lookup_struct(sref).ok_or_else(|| {
                                         format!("bedrock [ownership]: {}: unknown struct {}", loc, sref.name)
                                     })?;
-                                    let fld = sdecl.fields.iter().find(|f| f.name == *fname).ok_or_else(|| {
+                                    crate::kernel::elaborate::lookup_struct_field_ty(
+                                        self.env, sdecl, targs, fname,
+                                    )
+                                    .ok_or_else(|| {
                                         format!("bedrock [ownership]: {}: unknown field {}", loc, fname)
-                                    })?;
-                                    let tenv: HashMap<String, Type> = sdecl
-                                        .forall
-                                        .iter()
-                                        .cloned()
-                                        .zip(targs.iter().cloned())
-                                        .collect();
-                                    fld.ty.subst_types(&tenv)
+                                    })?
                                 }
                                 _ => return Err(format!("bedrock [ownership]: {}: field view on non-struct", loc)),
                             };
@@ -1860,6 +2266,69 @@ impl<'a> OwnChecker<'a> {
                             let ov = self.mk_var(&names[0], vmode, *elem, dp, df);
                             (ViewExpr::BoxDeref(Box::new(t2)), sp, mv1, vec![(names[0].clone(), ov)])
                         }
+                        ViewExpr::MaybeUninitDeref(target) => {
+                            let pinfo = if *is_mut {
+                                Some(self.require_mut_place(
+                                    target,
+                                    ctx,
+                                    &moved,
+                                    loc,
+                                    "let-view #:mut maybe-uninit-deref",
+                                )?)
+                            } else {
+                                self.expr_place(target, &ctx.oenv)
+                            };
+                            let (t2, mv1) = self.check_expr_borrowed(target, vmode, ctx, moved)?;
+                            let sp = pinfo
+                                .as_ref()
+                                .map(|p| p.1.clone())
+                                .unwrap_or_else(|| vec![PlaceSeg::Tmp(self.fresh_id())]);
+                            let mut dp = sp.clone();
+                            dp.push(PlaceSeg::Deref);
+                            let mut df = pinfo.map(|p| p.3).unwrap_or_default();
+                            df.insert(lid);
+                            let Type::MaybeUninit(elem) = t2.ty_ref().clone() else {
+                                return Err(format!(
+                                    "bedrock [ownership]: {}: maybe-uninit-deref on non-MaybeUninit",
+                                    loc
+                                ));
+                            };
+                            let ov = self.mk_var(&names[0], vmode, *elem, dp, df);
+                            (
+                                ViewExpr::MaybeUninitDeref(Box::new(t2)),
+                                sp,
+                                mv1,
+                                vec![(names[0].clone(), ov)],
+                            )
+                        }
+                        ViewExpr::StaticRef(gref) => {
+                            if *is_mut {
+                                return Err(format!(
+                                    "bedrock [ownership]: {}: cannot take #:mut view of static `{}`",
+                                    loc, gref.name
+                                ));
+                            }
+                            let gty = self
+                                .env
+                                .lookup_global(gref)
+                                .map(|(_, g)| g.ty.clone())
+                                .ok_or_else(|| {
+                                    format!(
+                                        "bedrock [ownership]: {}: unknown static `{}`",
+                                        loc, gref.name
+                                    )
+                                })?;
+                            let sp = vec![PlaceSeg::Const(gref.clone())];
+                            let mut df = HashSet::new();
+                            df.insert(lid);
+                            let ov = self.mk_var(&names[0], Mode::Ref, gty, sp.clone(), df);
+                            (
+                                ViewExpr::StaticRef(gref.clone()),
+                                sp,
+                                moved,
+                                vec![(names[0].clone(), ov)],
+                            )
+                        }
                         ViewExpr::SharedDeref(target) => {
                             if *is_mut {
                                 return Err(format!(
@@ -1902,6 +2371,23 @@ impl<'a> OwnChecker<'a> {
                             return Err(format!("bedrock [ownership]: {}: internal view alias", loc));
                         }
                     };
+                let view_roots = match view {
+                    ViewExpr::Field(t, _)
+                    | ViewExpr::SliceAt(t, _)
+                    | ViewExpr::SubSlice(t, _, _)
+                    | ViewExpr::SplitAt(t, _)
+                    | ViewExpr::ArraySlice(t)
+                    | ViewExpr::BoxDeref(t)
+                    | ViewExpr::MaybeUninitDeref(t)
+                    | ViewExpr::SharedDeref(t)
+                    | ViewExpr::InDeref(t)
+                    | ViewExpr::Alias(t) => self.expr_borrow_roots(t, &ctx.oenv),
+                    ViewExpr::StaticRef(_) => {
+                        let mut s = HashSet::new();
+                        s.insert(STATIC_BORROW_ROOT_ID);
+                        s
+                    }
+                };
                 let mut ctx2 = ctx.clone();
                 ctx2.loans.push(Loan {
                     id: lid,
@@ -1910,7 +2396,8 @@ impl<'a> OwnChecker<'a> {
                     loc: loc.clone(),
                 });
                 for (n, ov) in new_bindings {
-                    ctx2.oenv.insert(n, ov);
+                    ctx2.oenv
+                        .insert(n, Self::with_borrow_roots(ov, view_roots.clone()));
                 }
                 let (body2, mv2) = self.check_expr(body, &ctx2, mv1)?;
                 Ok((
@@ -1962,6 +2449,8 @@ impl<'a> OwnChecker<'a> {
                 let mut args2 = Vec::with_capacity(args.len());
                 let mut body_loans: Vec<Loan> = Vec::new();
                 let mut derived_lids: HashSet<usize> = HashSet::new();
+                let mut view_borrow_roots: HashSet<usize> = HashSet::new();
+                let mut has_unknown_view_root = false;
 
                 for (idx, (a, p)) in args.iter().zip(in_params.iter()).enumerate() {
                     let i_idx = idx as isize;
@@ -2023,6 +2512,12 @@ impl<'a> OwnChecker<'a> {
                         match p.mode {
                             Mode::Mut => {
                                 let pinfo = self.require_mut_place(a, &cur_ctx, &mv, &a.loc, "Mut view argument")?;
+                                let rs = self.expr_borrow_roots(a, &cur_ctx.oenv);
+                                if rs.is_empty() {
+                                    has_unknown_view_root = true;
+                                } else {
+                                    view_borrow_roots.extend(rs);
+                                }
                                 let (a2, mv2) = self.check_expr_borrowed(a, Mode::Mut, &cur_ctx, mv)?;
                                 let lid = self.fresh_id();
                                 body_loans.push(Loan {
@@ -2040,6 +2535,12 @@ impl<'a> OwnChecker<'a> {
                             }
                             Mode::Ref => {
                                 let pinfo = self.expr_place(a, &cur_ctx.oenv);
+                                let rs = self.expr_borrow_roots(a, &cur_ctx.oenv);
+                                if rs.is_empty() {
+                                    has_unknown_view_root = true;
+                                } else {
+                                    view_borrow_roots.extend(rs);
+                                }
                                 let (a2, mv2) = self.check_expr_borrowed(a, Mode::Ref, &cur_ctx, mv)?;
                                 if let Some(pi) = pinfo {
                                     let lid = self.fresh_id();
@@ -2087,6 +2588,14 @@ impl<'a> OwnChecker<'a> {
                         HashSet::new()
                     };
                     let ov = self.mk_var(vn, vm, vt.clone(), vec![PlaceSeg::Root(vn.clone())], df);
+                    let ov = if matches!(vm, Mode::Ref | Mode::Mut)
+                        && !has_unknown_view_root
+                        && !view_borrow_roots.is_empty()
+                    {
+                        Self::with_borrow_roots(ov, view_borrow_roots.clone())
+                    } else {
+                        ov
+                    };
                     let id = ov.id;
                     body_ctx.oenv.insert(vn.clone(), ov);
                     bound_ids.push((vn.clone(), id, vm, vt.clone()));
@@ -2095,7 +2604,7 @@ impl<'a> OwnChecker<'a> {
                 let (body2, mut mv_end) = self.check_expr(body, &body_ctx, mv)?;
                 let mut drops = Vec::new();
                 for (vn, id, vm, vt) in bound_ids.iter().rev() {
-                    if *vm == Mode::Owned && self.is_resource(vt) && !mv_end.contains(id) {
+                    if *vm == Mode::Owned && self.needs_drop(vt) && !mv_end.contains(id) {
                         drops.push(KDrop {
                             var_name: vn.clone(),
                             ty: vt.clone(),
@@ -2181,30 +2690,129 @@ impl<'a> OwnChecker<'a> {
                     ));
                 }
                 let mut mv = moved;
+                let mut cur_ctx = ctx.clone();
                 let mut bs2 = Vec::with_capacity(bindings.len());
-                for b in bindings {
-                    let (init2, mv2) = self.check_expr(&b.init, ctx, mv)?;
+                let mut accesses: Vec<(isize, Mode, Place, String)> = Vec::new();
+                let mut loop_loans: Vec<Loan> = Vec::new();
+                let mut bind_loan_info: Vec<Option<(usize, HashSet<usize>)>> =
+                    Vec::with_capacity(bindings.len());
+                for (idx, b) in bindings.iter().enumerate() {
+                    let i_idx = idx as isize;
+                    let (init2, mv2, linfo) = match b.mode {
+                        Mode::Owned => {
+                            let pinfo = self.expr_place(&b.init, &cur_ctx.oenv);
+                            let (i2, m2) = self.check_expr(&b.init, &cur_ctx, mv)?;
+                            if let Some(pi) = pinfo {
+                                accesses.push((i_idx, Mode::Ref, pi.1, pi.0));
+                            }
+                            (i2, m2, None)
+                        }
+                        Mode::Ref => {
+                            let pinfo = self.expr_place(&b.init, &cur_ctx.oenv).ok_or_else(|| {
+                                format!(
+                                    "bedrock [ownership]: {}: `loop` Ref binding `{}` requires a borrowable place",
+                                    b.init.loc, b.name
+                                )
+                            })?;
+                            let (i2, m2) = self.check_expr_borrowed(&b.init, Mode::Ref, &cur_ctx, mv)?;
+                            let lid = self.fresh_id();
+                            loop_loans.push(Loan {
+                                id: lid,
+                                kind: Mode::Ref,
+                                place: pinfo.1.clone(),
+                                loc: b.init.loc.clone(),
+                            });
+                            cur_ctx = self.ctx_with_loan(&cur_ctx, Mode::Ref, Some(pinfo.1.clone()), &b.init.loc);
+                            accesses.push((i_idx, Mode::Ref, pinfo.1, pinfo.0));
+                            let mut df = pinfo.3;
+                            df.insert(lid);
+                            (i2, m2, Some((lid, df)))
+                        }
+                        Mode::Mut => {
+                            let pinfo = self.require_mut_place(
+                                &b.init,
+                                &cur_ctx,
+                                &mv,
+                                &b.init.loc,
+                                &format!("loop Mut binding `{}`", b.name),
+                            )?;
+                            let (i2, m2) = self.check_expr_borrowed(&b.init, Mode::Mut, &cur_ctx, mv)?;
+                            let lid = self.fresh_id();
+                            loop_loans.push(Loan {
+                                id: lid,
+                                kind: Mode::Mut,
+                                place: pinfo.1.clone(),
+                                loc: b.init.loc.clone(),
+                            });
+                            cur_ctx = self.ctx_with_loan(&cur_ctx, Mode::Ref, Some(pinfo.1.clone()), &b.init.loc);
+                            accesses.push((i_idx, Mode::Mut, pinfo.1, pinfo.0));
+                            let mut df = pinfo.3;
+                            df.insert(lid);
+                            (i2, m2, Some((lid, df)))
+                        }
+                    };
                     mv = mv2;
                     let bty = b.ty_ann.clone().unwrap_or_else(|| init2.ty_ref().clone());
+                    bind_loan_info.push(linfo);
                     bs2.push(LetBinding {
                         name: b.name.clone(),
+                        mode: b.mode,
                         ty_ann: Some(bty),
                         init: init2,
                     });
                 }
+                check_pairwise_exclusivity(&accesses, loc)?;
                 let loop_names: HashSet<String> = bs2.iter().map(|b| b.name.clone()).collect();
                 let mut ctx2 = ctx.clone();
+                ctx2.loans.extend(loop_loans);
                 for k in ctx.oenv.keys() {
                     if !loop_names.contains(k) {
                         ctx2.no_move.insert(k.clone());
                     }
                 }
-                for b in &bs2 {
+                let mut allowed_ref_root_ids: HashSet<usize> = self.fn_ref_param_ids.clone();
+                allowed_ref_root_ids.insert(STATIC_BORROW_ROOT_ID);
+                if let Some(outer) = self.loop_scopes.last() {
+                    allowed_ref_root_ids.extend(outer.allowed_ref_root_ids.iter().copied());
+                }
+                let mut allowed_mut_root_ids: HashSet<usize> = HashSet::new();
+                let mut bind_modes = Vec::with_capacity(bs2.len());
+                for (b, linfo) in bs2.iter().zip(bind_loan_info.into_iter()) {
                     let bty = b.ty_ann.clone().unwrap();
-                    let ov = self.mk_var(&b.name, Mode::Owned, bty, vec![PlaceSeg::Root(b.name.clone())], HashSet::new());
+                    bind_modes.push(b.mode);
+                    let ov = match b.mode {
+                        Mode::Owned => self.mk_var(
+                            &b.name,
+                            Mode::Owned,
+                            bty,
+                            vec![PlaceSeg::Root(b.name.clone())],
+                            HashSet::new(),
+                        ),
+                        Mode::Ref => {
+                            let (lid, df) = linfo.unwrap();
+                            let ov = self.mk_var(&b.name, Mode::Ref, bty, vec![PlaceSeg::Tmp(lid)], df);
+                            allowed_ref_root_ids.insert(ov.id);
+                            ov
+                        }
+                        Mode::Mut => {
+                            let (lid, df) = linfo.unwrap();
+                            let ov = self.mk_var(&b.name, Mode::Mut, bty, vec![PlaceSeg::Tmp(lid)], df);
+                            allowed_ref_root_ids.insert(ov.id);
+                            allowed_mut_root_ids.insert(ov.id);
+                            ov
+                        }
+                    };
                     ctx2.oenv.insert(b.name.clone(), ov);
                 }
-                let (body2, mut mv2) = self.check_expr(body, &ctx2, mv)?;
+                self.loop_scopes.push(LoopOwnScope {
+                    label: label.clone(),
+                    bind_modes,
+                    allowed_ref_root_ids,
+                    allowed_mut_root_ids,
+                });
+                let body_res = self.check_expr(body, &ctx2, mv);
+                self.loop_scopes.pop();
+                let (body2, mut mv2) = body_res?;
                 for b in &bs2 {
                     if let Some(ov) = ctx2.oenv.get(&b.name) {
                         mv2.remove(&ov.id);
@@ -2226,13 +2834,87 @@ impl<'a> OwnChecker<'a> {
             }
 
             ExprKind::Recur { label, args } => {
+                let lscope = if let Some(lbl) = label {
+                    self.loop_scopes
+                        .iter()
+                        .rev()
+                        .find(|s| s.label.as_deref() == Some(lbl.as_str()))
+                        .cloned()
+                } else {
+                    self.loop_scopes.last().cloned()
+                };
                 let mut mv = moved;
+                let mut cur_ctx = ctx.clone();
+                let mut accesses: Vec<(isize, Mode, Place, String)> = Vec::new();
                 let mut args2 = Vec::with_capacity(args.len());
-                for a in args {
-                    let (a2, mv2) = self.check_expr(a, ctx, mv)?;
-                    mv = mv2;
-                    args2.push(a2);
+                for (idx, a) in args.iter().enumerate() {
+                    let i_idx = idx as isize;
+                    let pmode = lscope
+                        .as_ref()
+                        .and_then(|s| s.bind_modes.get(idx).copied())
+                        .unwrap_or(Mode::Owned);
+                    match pmode {
+                        Mode::Owned => {
+                            let pinfo = self.expr_place(a, &cur_ctx.oenv);
+                            let (a2, mv2) = self.check_expr(a, &cur_ctx, mv)?;
+                            if let Some(pi) = pinfo {
+                                accesses.push((i_idx, Mode::Ref, pi.1, pi.0));
+                            }
+                            mv = mv2;
+                            args2.push(a2);
+                        }
+                        Mode::Ref => {
+                            let pinfo = self.expr_place(a, &cur_ctx.oenv).ok_or_else(|| {
+                                format!(
+                                    "bedrock [ownership]: {}: `recur` Ref argument requires a borrowable place",
+                                    a.loc
+                                )
+                            })?;
+                            let (a2, mv2) = self.check_expr_borrowed(a, Mode::Ref, &cur_ctx, mv)?;
+                            let roots = self.expr_borrow_roots(a, &cur_ctx.oenv);
+                            if let Some(ref ls) = lscope {
+                                if roots.is_empty()
+                                    || !roots.iter().all(|id| ls.allowed_ref_root_ids.contains(id))
+                                {
+                                    return Err(format!(
+                                        "bedrock [ownership]: {}: `recur` Ref argument `{}` cannot borrow a loop-local or unlocked outer value (borrow must derive from a loop borrow binding or immutable Ref parameter)",
+                                        a.loc, pinfo.0
+                                    ));
+                                }
+                            }
+                            cur_ctx = self.ctx_with_loan(&cur_ctx, Mode::Ref, Some(pinfo.1.clone()), &a.loc);
+                            accesses.push((i_idx, Mode::Ref, pinfo.1, pinfo.0));
+                            mv = mv2;
+                            args2.push(a2);
+                        }
+                        Mode::Mut => {
+                            let pinfo = self.require_mut_place(
+                                a,
+                                &cur_ctx,
+                                &mv,
+                                &a.loc,
+                                "recur Mut argument",
+                            )?;
+                            let (a2, mv2) = self.check_expr_borrowed(a, Mode::Mut, &cur_ctx, mv)?;
+                            let roots = self.expr_borrow_roots(a, &cur_ctx.oenv);
+                            if let Some(ref ls) = lscope {
+                                if roots.is_empty()
+                                    || !roots.iter().all(|id| ls.allowed_mut_root_ids.contains(id))
+                                {
+                                    return Err(format!(
+                                        "bedrock [ownership]: {}: `recur` Mut argument `{}` must derive from a loop Mut borrow binding",
+                                        a.loc, pinfo.0
+                                    ));
+                                }
+                            }
+                            cur_ctx = self.ctx_with_loan(&cur_ctx, Mode::Ref, Some(pinfo.1.clone()), &a.loc);
+                            accesses.push((i_idx, Mode::Mut, pinfo.1, pinfo.0));
+                            mv = mv2;
+                            args2.push(a2);
+                        }
+                    }
                 }
+                check_pairwise_exclusivity(&accesses, loc)?;
                 Ok((
                     Expr::new(
                         ExprKind::Recur {
@@ -2765,6 +3447,21 @@ impl<'a> OwnChecker<'a> {
                 }
                 Ok((mk(vec![t2, v2]), mv2))
             }
+            "maybe-uninit-write!" => {
+                let bp = self.require_mut_place(&args[0], ctx, &moved, loc, "maybe-uninit-write!")?;
+                let (s2, mv1) = self.check_expr_borrowed(&args[0], Mode::Mut, ctx, moved)?;
+                let ctx1 = self.ctx_with_loan(ctx, Mode::Ref, Some(bp.1), loc);
+                let (v2, mv2) = self.check_expr(&args[1], &ctx1, mv1.clone())?;
+                if mv1 != mv2 {
+                    self.require_mut_place(&args[0], ctx, &mv2, loc, "maybe-uninit-write!")?;
+                }
+                Ok((mk(vec![s2, v2]), mv2))
+            }
+            "maybe-uninit-take!" | "maybe-uninit-drop-in-place!" => {
+                self.require_mut_place(&args[0], ctx, &moved, loc, op)?;
+                let (s2, mv1) = self.check_expr_borrowed(&args[0], Mode::Mut, ctx, moved)?;
+                Ok((mk(vec![s2]), mv1))
+            }
             "swap!" => {
                 let p1 = self.require_mut_place(&args[0], ctx, &moved, loc, "swap!")?;
                 let p2 = self.require_mut_place(&args[1], ctx, &moved, loc, "swap!")?;
@@ -2885,7 +3582,13 @@ pub fn check_ownership_module(m: &ParsedModule, env: &CheckEnv) -> Result<Parsed
         let mut oenv = HashMap::new();
         for p in &f.params {
             let ov = chk.mk_var(&p.name, p.mode, p.ty.clone(), vec![PlaceSeg::Root(p.name.clone())], HashSet::new());
+            if p.mode == Mode::Ref {
+                chk.fn_ref_param_ids.insert(ov.id);
+            }
             oenv.insert(p.name.clone(), ov);
+            if p.mode != Mode::Owned {
+                chk.borrow_param_roots.insert(p.name.clone());
+            }
         }
         let ctx = OwnCtx {
             oenv,
@@ -2904,6 +3607,9 @@ pub fn check_ownership_module(m: &ParsedModule, env: &CheckEnv) -> Result<Parsed
         let mut oenv = HashMap::new();
         for p in &ex.params {
             let ov = chk.mk_var(&p.name, p.mode, p.ty.clone(), vec![PlaceSeg::Root(p.name.clone())], HashSet::new());
+            if p.mode == Mode::Ref {
+                chk.fn_ref_param_ids.insert(ov.id);
+            }
             oenv.insert(p.name.clone(), ov);
         }
         let ctx = OwnCtx {

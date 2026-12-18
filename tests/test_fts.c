@@ -330,14 +330,23 @@ static void test_dml_and_savepoints(void) {
           "TRUNCATE empties FTS index");
     check_integrity(db);
 
-    /* WITHOUT ROWID table with FTS */
+    /* Clustered WITHOUT ROWID tables reject FTS indexes; regular TEXT PRIMARY KEY tables support FTS */
+    EXEC_OK(db, "CREATE TABLE kv_wr (k TEXT PRIMARY KEY, body TEXT) WITHOUT ROWID;");
+    {
+        char *err = NULL;
+        int rc = sqlite3_exec(db, "CREATE INDEX kv_wr_fts ON kv_wr USING fts(body);", NULL, NULL, &err);
+        CHECK(rc != SQLITE_OK && err &&
+              strstr(err, "FTS/vector indexes are not supported on WITHOUT ROWID tables") != NULL,
+              "WITHOUT ROWID table rejects FTS index");
+        sqlite3_free(err);
+    }
     EXEC_OK(db,
-        "CREATE TABLE kv (k TEXT PRIMARY KEY, body TEXT) WITHOUT ROWID;"
+        "CREATE TABLE kv (k TEXT PRIMARY KEY, body TEXT);"
         "CREATE INDEX kv_fts ON kv USING fts(body);"
         "INSERT INTO kv VALUES ('a', 'bedrock verified kernel'), ('b', 'other text');");
     char kbuf[64];
     CHECK(query_text(db, "SELECT k FROM kv WHERE kv_fts MATCH 'bedrock';", kbuf, sizeof(kbuf)) == SQLITE_OK
-          && strcmp(kbuf, "a") == 0, "WITHOUT ROWID table supports FTS");
+          && strcmp(kbuf, "a") == 0, "TEXT PRIMARY KEY table supports FTS");
     check_integrity(db);
 
     sqlite3_close(db);

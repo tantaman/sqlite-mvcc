@@ -197,7 +197,7 @@
     [(or (= aff AFF_TEXT) (= aff AFF_BLOB))
      (sql-rowset-key! keys tag i f data n)]
     [else
-     (let ([c (bv-apply-numeric (BvCell tag 0 0 0 i f 0 n) aff data n)])
+     (let ([c (bv-apply-numeric (BvCell tag 0 0 0 (bv-num-of tag i f) 0 n) aff data n)])
        (sql-rowset-key! keys (field c tag) (field c ival) (field c fval) data n))]))
 
 (define-fn (child-match! [s : (Mut SqlCascade)] [row : (Ref BvRowBuf)]

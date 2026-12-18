@@ -7,7 +7,7 @@
          (only-in "repl-format.rkt" REPL_OP_UPDATE)
          "volcano-expr.rkt" "sql-write-record.rkt")
 
-(provide SqlWriteExpr sql-write-op! sql-write-test sql-write-test-buf
+(provide SqlWriteExpr sql-write-expr-empty sql-write-op! sql-write-test sql-write-test-buf
          sql-write-update! sql-write-update-buf!)
 
 (define-struct WriteStep #:layout c
@@ -15,6 +15,9 @@
 
 (define-struct SqlWriteExpr #:layout c
   [count : u64] [depth : u64] [steps : (Array WriteStep 11)])
+
+(define-fn (sql-write-expr-empty) -> SqlWriteExpr
+  (SqlWriteExpr 0 0 (array-repeat (WriteStep 0 0 0) 11)))
 
 ;; The AST walker emits operands before operators. An unsupported term or
 ;; a program longer than eleven instructions selects the general evaluator.

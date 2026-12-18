@@ -76,7 +76,7 @@
       [(or (= k 3) (= k 4))
        (let-view ([(s n) (ext-blob v)]) (sql-result-copy k (field v subtype) s n))]
       [(or (= k 1) (= k 2))
-       (SqlResultCell k #f (field v subtype) #f (field v ival) (field v real)
+       (SqlResultCell k #f (field v subtype) #f (val-num-of k (field v ival) (field v real))
                       (vec-into-boxed-slice (vec-new #:types (u8))))]
       [else (sql-null-cell)])))
 

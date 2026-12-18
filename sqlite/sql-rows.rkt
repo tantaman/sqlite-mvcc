@@ -24,7 +24,7 @@
                            [data : (Ref (Slice u8 n))] [n : u64]) -> BvCell
   (cond [(= tag 1) (bv-cell-int i)]
         [(= tag 2) (bv-cell-real f)]
-        [(= tag 3) (BvCell 3 0 0 0 i 0.0 (bytes-append-slice-nul! slab data n) n)]
+        [(= tag 3) (BvCell 3 0 0 0 (BvNum #:ival i) (bytes-append-slice-nul! slab data n) n)]
         [(= tag 4) (bv-cell-blob 0 (bytes-append-slice-nul! slab data n) n)]
         [else (bv-cell-null)]))
 
@@ -58,7 +58,7 @@
               (let ([x (field a ival)] [y (field b ival)]) (cond [(< x y) -1] [(> x y) 1] [else 0]))]
              [else
               (let ([rhs (if (or (= tb 3) (= tb 4))
-                             (BvCell tb 3 (field b subtype) 0 (field b ival) 0.0 (field b off) (field b len)) b)])
+                             (BvCell tb 3 (field b subtype) 0 (field b num) (field b off) (field b len)) b)])
                 (bv-cell-cmp a rhs coll sa sa sa sb))])])
       (if desc (- 0 c) c))))
 

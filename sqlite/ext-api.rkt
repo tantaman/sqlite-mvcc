@@ -4,8 +4,12 @@
 ;; and time zone requests are handled only by the embedding runtime.
 (require "bytes.rkt" "ext-syntax.rkt" "ext-values.rkt" "ext-format.rkt" "ext-date.rkt"
          "ext-json-tree.rkt" "ext-jsonb.rkt" "ext-json.rkt")
-(provide SqlResultCell ext-run! ext-numeric! ext-code ext-printf-sum! ExtClockMillis ExtLocalOffset
+(provide SqlResultCell ext-run! ext-numeric! ext-code ext-printf-sum! ext-printf! ext-printf-id?
+         ExtClockMillis ExtLocalOffset
          ext-json-valid? ext-jsonb-valid? ext-json-to-jsonb! ext-jsonb-to-text!)
+
+(define-fn (ext-printf-id? [id : i32]) -> bool #:inline always
+  (or (= id (ext-id printf)) (= id (ext-id format))))
 
 (define-fn (ext-numeric! [id : i32] [fmt : (Ref (Slice u8 n))] [n : u64]
                         [input : f64] [out : (Mut SqlResultCell)]) -> i32

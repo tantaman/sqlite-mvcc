@@ -35,7 +35,7 @@
 
 (define-fn (take-cell! [v : (Mut SqlResultCell)]) -> SqlResultCell
   (let ([moved (SqlResultCell (field v tag) #f (field v subtype) (field v raw)
-                              (field v i) (field v f)
+                              (field v num)
                               (replace-field! v data (vec-into-boxed-slice (vec-new #:types (u8)))))])
     (mut-set! v (sql-null-cell))
     moved))

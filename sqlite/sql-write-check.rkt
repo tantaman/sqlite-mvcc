@@ -176,7 +176,7 @@
 ;; of Inf. Parse borrowed numeric text before deciding whether to copy it.
 (define-fn (sql-assigned-value! [slab : (Mut Bytes)] [aff : u8] [tag : i32] [i : i64] [f : f64]
                             [data : (Ref (Slice u8 n))] [n : u64]) -> BvCell
-  (let* ([raw (BvCell tag 0 0 0 i f 0 n)]
+  (let* ([raw (BvCell tag 0 0 0 (bv-num-of tag i f) 0 n)]
          [v (if (or (= aff AFF_TEXT) (= aff AFF_BLOB)) raw (bv-apply-numeric raw aff data n))]
          [off (bytes-len slab)])
     (cond

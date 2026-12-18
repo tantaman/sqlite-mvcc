@@ -101,6 +101,16 @@
         j
         (let ([r (slice-utf8-cont-end s n j end)]) r))))
 
+;; Whether the 16 bytes at `i` are all ASCII and none is NUL: 16 characters.
+;; `(b - 1) < 127` (unsigned wrapping) holds iff `1 <= b <= 127`.
+(define-fn (slice-ascii16-no-nul? [s : (Ref (Slice u8 n))] [n : u64] [i : u64]) -> bool
+  #:inline always
+  #:requires (and (<= i n) (>= (- n i) 16))
+  (let* ([v  (simd-load (Simd u8 16) s i)]
+         [ok (simd-lt (simd-sub v (simd-splat (Simd u8 16) 1))
+                      (simd-splat (Simd u8 16) 127))])
+    (= (simd-movemask ok) #xFFFF)))
+
 ;; Whether the 8 bytes at `i` are all ASCII and none is NUL: 8 characters.
 (define-fn (slice-ascii8-no-nul? [s : (Ref (Slice u8 n))] [n : u64] [i : u64]) -> bool
   #:inline always
@@ -114,22 +124,40 @@
 (define-fn (slice-utf8-count [s : (Ref (Slice u8 n))] [n : u64] [start : u64] [end : u64]) -> u64
   #:requires (and (<= start end) (<= end n))
   (loop ([i : u64 start] [cnt : u64 0]) #:invariant (and (>= i start) (<= i end))
-    (if (and (>= (- end i) 8) (slice-ascii8-no-nul? s n i))
-        (recur (+! i 8) (+ cnt 8))
-        (if (and (< i end) (!= (slice-ref s i) 0))
-            (let ([nx (sql-utf8-next s n i end)]) (recur nx (+ cnt 1)))
-            cnt))))
+    (if (and (>= (- end i) 16) (slice-ascii16-no-nul? s n i))
+        (recur (+! i 16) (+ cnt 16))
+        (if (and (>= (- end i) 8) (slice-ascii8-no-nul? s n i))
+            (recur (+! i 8) (+ cnt 8))
+            (if (and (< i end) (!= (slice-ref s i) 0))
+                (let ([nx (sql-utf8-next s n i end)]) (recur nx (+ cnt 1)))
+                cnt)))))
 
 ;; The byte `k` characters after `from` in `s[.. end)`, stopping at a NUL byte or `end`.
 (define-fn (slice-utf8-skip [s : (Ref (Slice u8 n))] [n : u64] [from : u64] [end : u64] [k : u64]) -> u64
   #:requires (and (<= from end) (<= end n))
   #:ensures (and (>= result from) (<= result end))
   (loop ([i : u64 from] [left : u64 k]) #:invariant (and (>= i from) (<= i end))
-    (if (and (>= left 8) (>= (- end i) 8) (slice-ascii8-no-nul? s n i))
-        (recur (+! i 8) (- left 8))
-        (if (and (< i end) (> left 0) (!= (slice-ref s i) 0))
-            (let ([nx (sql-utf8-next s n i end)]) (recur nx (- left 1)))
-            i))))
+    (cond
+      [(and (>= left 16) (>= (- end i) 16) (slice-ascii16-no-nul? s n i))
+       (recur (+! i 16) (- left 16))]
+      [(and (>= left 8) (>= (- end i) 8) (slice-ascii8-no-nul? s n i))
+       (recur (+! i 8) (- left 8))]
+      [(or (< left 8) (< (- end i) 8))
+       (loop ([j : u64 i] [rem : u64 left]) #:invariant (and (>= j from) (<= j end))
+         (if (and (< j end) (> rem 0))
+             (let ([b (slice-ref s j)])
+               (cond
+                 [(= b 0) j]
+                 [(< b 128) (recur (+! j 1) (- rem 1))]
+                 [else (let ([nx (sql-utf8-next s n j end)]) (recur nx (- rem 1)))]))
+             j))]
+      [(and (< i end) (> left 0))
+       (let ([b (slice-ref s i)])
+         (cond
+           [(= b 0) i]
+           [(< b 128) (recur (+! i 1) (- left 1))]
+           [else (let ([nx (sql-utf8-next s n i end)]) (recur nx (- left 1)))]))]
+      [else i])))
 
 ;; The caller has already converted numbers to text. '%' consumes zero or
 ;; more characters and '_' consumes one. A saved position is always the

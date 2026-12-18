@@ -225,7 +225,7 @@
                        (array-set! reals c (i64->f64 (field v i)))]
                       [(= tg 3)
                        (let ([conv (let-view ([(data len) (sql-cell-bytes v)])
-                                     (bv-apply-numeric (BvCell 3 0 0 0 0 0.0 0 len) AFF_REAL data len))])
+                                     (bv-apply-numeric (BvCell 3 0 0 0 (BvNum #:ival 0) 0 len) AFF_REAL data len))])
                          (if (and (= (field conv tag) 2) (f= (field conv fval) (field conv fval)))
                              (array-set! reals c (field conv fval))
                              (set! ok #f)))]

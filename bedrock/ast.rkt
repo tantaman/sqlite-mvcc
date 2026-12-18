@@ -144,8 +144,10 @@
 (struct t-in (region elem) #:prefab)
 (struct t-atomic-u64 () #:prefab)
 (struct t-atomic-ptr (elem) #:prefab)
+(struct t-maybe-uninit (elem) #:prefab)
 (struct t-actor (ref) #:prefab)
 (struct t-fn (params ret no-suspend?) #:prefab)
+(struct t-cfn (params ret) #:prefab)
 
 ;; Convenience type constants
 (define ty-u8   (t-int 8  #f))
@@ -247,6 +249,7 @@
     [(t-in? ty) (format "(In ~a ~a)" (t-in-region ty) (type->string (t-in-elem ty)))]
     [(t-atomic-u64? ty) "AtomicU64"]
     [(t-atomic-ptr? ty) (format "(AtomicPtr ~a)" (type->string (t-atomic-ptr-elem ty)))]
+    [(t-maybe-uninit? ty) (format "(MaybeUninit ~a)" (type->string (t-maybe-uninit-elem ty)))]
     [(t-actor? ty) (format "(Actor ~a)" (k-ref-name (t-actor-ref ty)))]
     [(t-fn? ty) (format "(Fn~a (~a) -> ~a)"
                         (if (t-fn-no-suspend? ty) " #:no-suspend" "")
@@ -258,6 +261,10 @@
                                                          (type->string (k-param-type p))))
                                      (t-fn-params ty))))
                         (type->string (t-fn-ret ty)))]
+    [(t-cfn? ty) (format "(CFn (~a) -> ~a)"
+                         (apply string-append
+                                (add-between-spaces (map type->string (t-cfn-params ty))))
+                         (type->string (t-cfn-ret ty)))]
     [else (format "~a" ty)]))
 
 (define (add-between-spaces strs)
@@ -294,7 +301,7 @@
 ;; Struct declaration:
 ;;   name        : symbol?
 ;;   forall      : (listof symbol?)
-;;   layout      : 'c | 'packed | 'opaque
+;;   layout      : 'c | 'packed | 'opaque | 'union
 ;;   drop-fn     : (or/c k-ref? #f)    ; #:drop function (takes (Mut S) or S -> Unit)
 ;;   fields      : (listof k-field?)
 ;;   send?       : boolean?            ; #:send audited trusted-sendable marker (requires bedrock/unsafe)
@@ -344,6 +351,7 @@
 ;;   drop-plan  : (or/c hash? #f)       ; optional per-node drop plan (or stored on expressions!)
 ;;   attrs      : fn-attrs?             ; #:inline / #:cold / #:target (codegen only)
 (struct d-fn (name forall regions ghosts params ret-type requires ensures effects body loc attrs) #:prefab)
+(struct d-dispatch-table (name entries loc) #:prefab)
 
 ;; C export declaration:
 ;;   name     : symbol?
@@ -370,6 +378,7 @@
 ;;   init : expr?
 ;;   loc  : k-loc?
 (struct d-const (name type init loc) #:prefab)
+(struct d-global (name scope type init loc) #:prefab)
 
 ;; Test declaration (effect-free test entrypoint; omitted from production export-c / C headers):
 ;;   name     : symbol?
@@ -484,6 +493,7 @@
 
 ;; Struct & array & slice operations:
 (struct e-struct-make (struct-ref type-args field-exprs ty loc) #:prefab)
+(struct e-cunion-make (struct-ref type-args field-name val-expr ty loc) #:prefab)
 (struct e-field (target field-name ty loc) #:prefab)
 ;; set-field! drops the previous value. replace-field! returns it to the caller.
 (struct e-set-field (target field-name val return-old? ty loc) #:prefab)
@@ -508,6 +518,10 @@
 ;;   body : expr?
 ;;   drops : (listof k-drop?)            ; populated by Pass 2
 (struct k-match-arm (tag vars var-modes var-types body drops loc) #:prefab)
+(struct k-switch-arm (keys body loc) #:prefab)
+(struct e-switch (target arms default ty loc) #:prefab)
+(struct e-dispatch (table index args tail? ty loc) #:prefab)
+(struct e-cfn-ref (callee ty loc) #:prefab)
 
 ;; Scoped views (let-view / let-view #:mut):
 ;;   mut?  : boolean?
@@ -534,6 +548,8 @@
 (struct v-box-deref (target) #:prefab)
 (struct v-shared-deref (target) #:prefab)
 (struct v-in-deref (target) #:prefab)
+(struct v-maybe-uninit-deref (target) #:prefab)
+(struct v-static-ref (global-ref) #:prefab)
 
 ;; Loops:
 ;;   var   : symbol?
@@ -574,6 +590,9 @@
 (struct e-actor-spawn (actor-ref init-exprs ty loc) #:prefab)
 (struct e-actor-send (actor-expr msg-name args ty loc) #:prefab)
 (struct e-actor-ask (actor-expr msg-name args ty loc) #:prefab)
+(struct e-static-ref (global-ref ty loc) #:prefab)
+(struct e-tls-get (global-ref ty loc) #:prefab)
+(struct e-tls-set (global-ref val ty loc) #:prefab)
 
 ;; Helper to extract type and loc from any expression:
 (define (expr-ty e)
@@ -591,6 +610,7 @@
     [(e-prim? e) (e-prim-ty e)]
     [(e-lambda? e) (e-lambda-ty e)]
     [(e-struct-make? e) (e-struct-make-ty e)]
+    [(e-cunion-make? e) (e-cunion-make-ty e)]
     [(e-field? e) (e-field-ty e)]
     [(e-set-field? e) (e-set-field-ty e)]
     [(e-array-make? e) (e-array-make-ty e)]
@@ -601,6 +621,9 @@
     [(e-slice-set? e) (e-slice-set-ty e)]
     [(e-union-make? e) (e-union-make-ty e)]
     [(e-match? e) (e-match-ty e)]
+    [(e-switch? e) (e-switch-ty e)]
+    [(e-dispatch? e) (e-dispatch-ty e)]
+    [(e-cfn-ref? e) (e-cfn-ref-ty e)]
     [(e-let-view? e) (e-let-view-ty e)]
     [(e-let-view-call? e) (e-let-view-call-ty e)]
     [(e-for-index? e) (e-for-index-ty e)]
@@ -617,6 +640,9 @@
     [(e-actor-spawn? e) (e-actor-spawn-ty e)]
     [(e-actor-send? e) (e-actor-send-ty e)]
     [(e-actor-ask? e) (e-actor-ask-ty e)]
+    [(e-static-ref? e) (e-static-ref-ty e)]
+    [(e-tls-get? e) (e-tls-get-ty e)]
+    [(e-tls-set? e) (e-tls-set-ty e)]
     [else (error 'expr-ty "not a kernel expr: ~v" e)]))
 
 (define (expr-loc e)
@@ -634,6 +660,7 @@
     [(e-prim? e) (e-prim-loc e)]
     [(e-lambda? e) (e-lambda-loc e)]
     [(e-struct-make? e) (e-struct-make-loc e)]
+    [(e-cunion-make? e) (e-cunion-make-loc e)]
     [(e-field? e) (e-field-loc e)]
     [(e-set-field? e) (e-set-field-loc e)]
     [(e-array-make? e) (e-array-make-loc e)]
@@ -644,6 +671,9 @@
     [(e-slice-set? e) (e-slice-set-loc e)]
     [(e-union-make? e) (e-union-make-loc e)]
     [(e-match? e) (e-match-loc e)]
+    [(e-switch? e) (e-switch-loc e)]
+    [(e-dispatch? e) (e-dispatch-loc e)]
+    [(e-cfn-ref? e) (e-cfn-ref-loc e)]
     [(e-let-view? e) (e-let-view-loc e)]
     [(e-let-view-call? e) (e-let-view-call-loc e)]
     [(e-for-index? e) (e-for-index-loc e)]
@@ -660,6 +690,9 @@
     [(e-actor-spawn? e) (e-actor-spawn-loc e)]
     [(e-actor-send? e) (e-actor-send-loc e)]
     [(e-actor-ask? e) (e-actor-ask-loc e)]
+    [(e-static-ref? e) (e-static-ref-loc e)]
+    [(e-tls-get? e) (e-tls-get-loc e)]
+    [(e-tls-set? e) (e-tls-set-loc e)]
     [else no-loc]))
 
 ;; ============================================================================
@@ -701,7 +734,7 @@
 ;;   audits         : (listof k-audit?)
 ;;   solver-version : (or/c string? #f)
 (struct k-module-artifact
-  (mod-path imports provides structs unions effects consts fns exports-c imports-c actors tests
+  (mod-path imports provides structs unions effects consts globals dispatch-tables fns exports-c imports-c actors tests
    deferred-obls obligations audits solver-version)
   #:prefab)
 
@@ -724,6 +757,7 @@
     [(t-shared? ty) (t-shared (subst-type (t-shared-elem ty) env))]
     [(t-in? ty) (t-in (t-in-region ty) (subst-type (t-in-elem ty) env))]
     [(t-atomic-ptr? ty) (t-atomic-ptr (subst-type (t-atomic-ptr-elem ty) env))]
+    [(t-maybe-uninit? ty) (t-maybe-uninit (subst-type (t-maybe-uninit-elem ty) env))]
     [(t-fn? ty) (t-fn (map (lambda (p) (k-param (k-param-name p)
                                                 (k-param-mode p)
                                                 (subst-type (k-param-type p) env)))
@@ -778,6 +812,7 @@
     [(t-shared? ty) (t-shared (subst-type-ix-vars (t-shared-elem ty) var-env))]
     [(t-in? ty) (t-in (t-in-region ty) (subst-type-ix-vars (t-in-elem ty) var-env))]
     [(t-atomic-ptr? ty) (t-atomic-ptr (subst-type-ix-vars (t-atomic-ptr-elem ty) var-env))]
+    [(t-maybe-uninit? ty) (t-maybe-uninit (subst-type-ix-vars (t-maybe-uninit-elem ty) var-env))]
     [(t-fn? ty) (t-fn (map (lambda (p) (k-param (k-param-name p)
                                                 (k-param-mode p)
                                                 (subst-type-ix-vars (k-param-type p) var-env)))

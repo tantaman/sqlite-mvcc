@@ -153,6 +153,7 @@ BEDROCK_SRCS := sqlite/core_bridge.rkt bedrock/std/cstring.rkt bedrock/std/optio
                 sqlite/volcano.rkt \
                 bedrock/std/hashmap.rkt \
                 bedrock/std/sync.rkt \
+                bedrock/std/fiber.rkt \
                 bedrock/std/bytes-sugar.rkt \
                 bedrock/std/sys.rkt \
                 sqlite/funcs.rkt \
@@ -165,11 +166,13 @@ BEDROCK_SRCS := sqlite/core_bridge.rkt bedrock/std/cstring.rkt bedrock/std/optio
                 sqlite/sql-builtin.rkt \
                 sqlite/sql-prepare.rkt \
                 sqlite/sql-eval.rkt \
+                sqlite/sql-expr-eval.rkt \
                 sqlite/sql-tree.rkt \
                 sqlite/sql-collation.rkt \
                 sqlite/sql-alter.rkt \
                 sqlite/sql-reopen.rkt \
                 sqlite/sql-ddl.rkt \
+                sqlite/sql-ddl-engine.rkt \
                 sqlite/sql-schema.rkt \
                 sqlite/sql-index.rkt \
                 sqlite/sql-bind.rkt \
@@ -210,6 +213,7 @@ BEDROCK_SRCS := sqlite/core_bridge.rkt bedrock/std/cstring.rkt bedrock/std/optio
                 sqlite/sql-cte.rkt \
                 sqlite/sql-cte-plan.rkt \
                 sqlite/sql-exec-cache.rkt \
+                sqlite/sql-exists.rkt \
                 sqlite/sql-scope.rkt \
                 sqlite/sql-repl-codec.rkt \
                 sqlite/sql-join-scratch.rkt \
@@ -227,6 +231,7 @@ BEDROCK_SRCS := sqlite/core_bridge.rkt bedrock/std/cstring.rkt bedrock/std/optio
                 sqlite/sql-aggregate-window.rkt \
                 sqlite/sql-aggregate-callbacks.rkt \
                 sqlite/sql-aggregate-expressions.rkt \
+                sqlite/sql-agg-exec.rkt \
                 sqlite/sql-functions.rkt \
                 sqlite/sql-compile.rkt \
                 sqlite/sql-plan-pipeline.rkt \
@@ -249,6 +254,12 @@ BEDROCK_SRCS := sqlite/core_bridge.rkt bedrock/std/cstring.rkt bedrock/std/optio
                 sqlite/sql-plan-columns.rkt \
                 sqlite/sql-stream.rkt \
                 sqlite/sql-plan.rkt \
+                sqlite/sql-plan-bind.rkt \
+                sqlite/sql-volcano-plan.rkt \
+                sqlite/sql-volcano-compile.rkt \
+                sqlite/sql-scan-exec.rkt \
+                sqlite/sql-exec-scans.rkt \
+                sqlite/sql-control-plane.rkt \
                 sqlite/sql-plan-meta.rkt \
                 sqlite/sql-buffer.rkt \
                 sqlite/sql-join.rkt \
@@ -259,6 +270,27 @@ BEDROCK_SRCS := sqlite/core_bridge.rkt bedrock/std/cstring.rkt bedrock/std/optio
                 sqlite/sql-parser-ast.rkt \
                 sqlite/sql-parser.rkt \
                 sqlite/sql-parser-ddl.rkt \
+                sqlite/sql-library.rkt \
+                sqlite/sql-pragma.rkt \
+                sqlite/sql-explain.rkt \
+                sqlite/sql-alter-rewrite.rkt \
+                sqlite/sql-repl-decode.rkt \
+                sqlite/sql-repl-engine.rkt \
+                sqlite/sql-enums.rkt \
+                sqlite/sql-rich-types.rkt \
+                sqlite/sql-vec-funcs.rkt \
+                sqlite/sql-fts-funcs.rkt \
+                sqlite/sql-branch-helpers.rkt \
+                sqlite/sql-branch-api.rkt \
+                sqlite/sql-branch-merge.rkt \
+                sqlite/sql-search-engine.rkt \
+                sqlite/sql-search-sql.rkt \
+                sqlite/sql-dml-engine.rkt \
+                sqlite/sql-cte-exec.rkt \
+                sqlite/sql-select-exec.rkt \
+                sqlite/sql-stmt-exec.rkt \
+                sqlite/sql-savepoints.rkt \
+                sqlite/sql-worker.rkt \
                 sqlite/s3-crypto.rkt \
                 sqlite/s3-http.rkt \
                 sqlite/s3-cache.rkt \

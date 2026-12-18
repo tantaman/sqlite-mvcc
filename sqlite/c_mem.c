@@ -108,30 +108,6 @@ void sqlite_io_restore_page_err(int32_t code) {
   g_last_cow_page_err = code;
 }
 
-/* Portable millisecond timed wait on a standard pthread_cond_t + pthread_mutex_t.
- * Caller MUST hold *mu. timeout_ms < 0 waits indefinitely; timeout_ms == 0 returns immediately. */
-int32_t sqlite_cond_timedwait_ms(pthread_cond_t *cv, pthread_mutex_t *mu, int32_t timeout_ms) {
-  if (!cv || !mu) return -1;
-  if (timeout_ms == 0) return 0;
-  if (timeout_ms < 0) return pthread_cond_wait(cv, mu);
-#if defined(__APPLE__)
-  struct timespec rel;
-  rel.tv_sec = timeout_ms / 1000;
-  rel.tv_nsec = (long)(timeout_ms % 1000) * 1000000L;
-  return pthread_cond_timedwait_relative_np(cv, mu, &rel);
-#else
-  struct timespec ts;
-  clock_gettime(CLOCK_REALTIME, &ts);
-  ts.tv_sec += timeout_ms / 1000;
-  ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
-  if (ts.tv_nsec >= 1000000000L) {
-    ts.tv_sec += 1;
-    ts.tv_nsec -= 1000000000L;
-  }
-  return pthread_cond_timedwait(cv, mu, &ts);
-#endif
-}
-
 void sqlite_io_inject_fail_after(int64_t n) {
   atomic_store_explicit(&g_io_fail_countdown, n, memory_order_release);
 }

@@ -15,6 +15,8 @@ pub struct CheckEnv {
     pub unions: HashMap<KRef, DUnion>,
     pub effects: HashMap<KRef, DEffect>,
     pub consts: HashMap<KRef, DConst>,
+    pub globals: HashMap<KRef, DGlobal>,
+    pub dispatch_tables: HashMap<KRef, DDispatchTable>,
     pub fns: HashMap<KRef, DFn>,
     pub exports_c: HashMap<KRef, DExportC>,
     pub imports_c: HashMap<KRef, DImportC>,
@@ -24,6 +26,8 @@ pub struct CheckEnv {
     union_by_name: HashMap<String, KRef>,
     effect_by_name: HashMap<String, KRef>,
     const_by_name: HashMap<String, KRef>,
+    global_by_name: HashMap<String, KRef>,
+    dispatch_table_by_name: HashMap<String, KRef>,
     fn_by_name: HashMap<String, KRef>,
     actor_by_name: HashMap<String, KRef>,
 }
@@ -36,6 +40,8 @@ impl CheckEnv {
             unions: HashMap::new(),
             effects: HashMap::new(),
             consts: HashMap::new(),
+            globals: HashMap::new(),
+            dispatch_tables: HashMap::new(),
             fns: HashMap::new(),
             exports_c: HashMap::new(),
             imports_c: HashMap::new(),
@@ -44,6 +50,8 @@ impl CheckEnv {
             union_by_name: HashMap::new(),
             effect_by_name: HashMap::new(),
             const_by_name: HashMap::new(),
+            global_by_name: HashMap::new(),
+            dispatch_table_by_name: HashMap::new(),
             fn_by_name: HashMap::new(),
             actor_by_name: HashMap::new(),
         };
@@ -199,6 +207,29 @@ impl CheckEnv {
                             env.const_by_name.insert(d.name.clone(), kr);
                         }
                     }
+                    for d in &art.globals {
+                        let kr = KRef::qualified(&art.mod_path, &d.name);
+                        env.globals.insert(
+                            kr.clone(),
+                            DGlobal {
+                                name: d.name.clone(),
+                                scope: d.scope,
+                                ty: d.ty.clone(),
+                                init: None,
+                                loc: d.loc.clone(),
+                            },
+                        );
+                        if is_reachable && !is_direct && art_provides(art, &d.name) {
+                            env.global_by_name.insert(d.name.clone(), kr);
+                        }
+                    }
+                    for d in &art.dispatch_tables {
+                        let kr = KRef::qualified(&art.mod_path, &d.name);
+                        env.dispatch_tables.insert(kr.clone(), d.clone());
+                        if is_reachable && !is_direct && art_provides(art, &d.name) {
+                            env.dispatch_table_by_name.insert(d.name.clone(), kr);
+                        }
+                    }
                     for d in &art.fns {
                         let kr = KRef::qualified(&art.mod_path, &d.name);
                         env.fns.insert(kr.clone(), strip_fn(d));
@@ -254,6 +285,18 @@ impl CheckEnv {
                                 .insert(d.name.clone(), KRef::qualified(&art.mod_path, &d.name));
                         }
                     }
+                    for d in &art.globals {
+                        if art_provides(art, &d.name) {
+                            env.global_by_name
+                                .insert(d.name.clone(), KRef::qualified(&art.mod_path, &d.name));
+                        }
+                    }
+                    for d in &art.dispatch_tables {
+                        if art_provides(art, &d.name) {
+                            env.dispatch_table_by_name
+                                .insert(d.name.clone(), KRef::qualified(&art.mod_path, &d.name));
+                        }
+                    }
                     for d in &art.fns {
                         if art_provides(art, &d.name) {
                             env.fn_by_name
@@ -302,6 +345,25 @@ impl CheckEnv {
             let kr = KRef::qualified(&m.mod_path, &d.name);
             env.consts.insert(kr.clone(), strip_const(d));
             env.const_by_name.insert(d.name.clone(), kr);
+        }
+        for d in &m.globals {
+            let kr = KRef::qualified(&m.mod_path, &d.name);
+            env.globals.insert(
+                kr.clone(),
+                DGlobal {
+                    name: d.name.clone(),
+                    scope: d.scope,
+                    ty: d.ty.clone(),
+                    init: None,
+                    loc: d.loc.clone(),
+                },
+            );
+            env.global_by_name.insert(d.name.clone(), kr);
+        }
+        for d in &m.dispatch_tables {
+            let kr = KRef::qualified(&m.mod_path, &d.name);
+            env.dispatch_tables.insert(kr.clone(), d.clone());
+            env.dispatch_table_by_name.insert(d.name.clone(), kr);
         }
         for d in &m.fns {
             let kr = KRef::qualified(&m.mod_path, &d.name);
@@ -399,6 +461,36 @@ impl CheckEnv {
         }
         if let Some(kr) = self.const_by_name.get(&r.name) {
             if let Some(d) = self.consts.get(kr) {
+                return Some((kr.clone(), d));
+            }
+        }
+        None
+    }
+
+    pub fn lookup_dispatch_table(&self, r: &KRef) -> Option<(KRef, &DDispatchTable)> {
+        if r.mod_path.is_some() {
+            if let Some(d) = self.dispatch_tables.get(r) {
+                return Some((r.clone(), d));
+            }
+            return None;
+        }
+        if let Some(kr) = self.dispatch_table_by_name.get(&r.name) {
+            if let Some(d) = self.dispatch_tables.get(kr) {
+                return Some((kr.clone(), d));
+            }
+        }
+        None
+    }
+
+    pub fn lookup_global(&self, r: &KRef) -> Option<(KRef, &DGlobal)> {
+        if r.mod_path.is_some() {
+            if let Some(d) = self.globals.get(r) {
+                return Some((r.clone(), d));
+            }
+            return None;
+        }
+        if let Some(kr) = self.global_by_name.get(&r.name) {
+            if let Some(d) = self.globals.get(kr) {
                 return Some((kr.clone(), d));
             }
         }
@@ -513,6 +605,7 @@ struct ElabCtx<'a> {
     regions: HashSet<String>,
     in_unsafe: bool,
     current_actor: Option<KRef>,
+    current_fn: Option<DFn>,
     fn_ret_ty: Option<FnRetTarget>,
     loops: Vec<LoopInfo>,
     /// Counter for synthetic eta-expansion params
@@ -528,6 +621,7 @@ impl<'a> ElabCtx<'a> {
             regions: HashSet::new(),
             in_unsafe: false,
             current_actor: None,
+            current_fn: None,
             fn_ret_ty: None,
             loops: Vec::new(),
             tmp_counter: 0,
@@ -585,6 +679,630 @@ impl<'a> ElabCtx<'a> {
                 .as_deref()
                 .map(|mp| mp != self.env.mod_path)
                 .unwrap_or(false)
+    }
+
+    /// Construct a canonical zero-initialized elaborated expression for `ty`, or return an error
+    /// if `ty` cannot safely be zero-initialized (e.g., owned resources, tagged unions, foreign
+    /// `#:drop` structs, or raw pointers outside `unsafe`).
+    fn make_zero_expr(
+        &self,
+        ty: &Type,
+        loc: &Loc,
+        ctx_name: &str,
+        visiting: &mut HashSet<KRef>,
+    ) -> Result<Expr, String> {
+        match ty {
+            Type::Int(_, _) => Ok(Expr::new(ExprKind::Int(0), Some(ty.clone()), loc.clone())),
+            Type::Bool => Ok(Expr::new(ExprKind::Bool(false), Some(Type::Bool), loc.clone())),
+            Type::F64 => Ok(Expr::new(ExprKind::Float(0.0), Some(Type::F64), loc.clone())),
+            Type::Unit => Ok(Expr::new(ExprKind::Unit, Some(Type::Unit), loc.clone())),
+            Type::CFn(_, _) => Ok(Expr::new(
+                ExprKind::Prim {
+                    op: "cfn-null".to_string(),
+                    type_arg: Some(ty.clone()),
+                    order: None,
+                    args: Vec::new(),
+                },
+                Some(ty.clone()),
+                loc.clone(),
+            )),
+            Type::AtomicU64 => Ok(Expr::new(
+                ExprKind::Prim {
+                    op: "atomic-u64-new".to_string(),
+                    type_arg: None,
+                    order: None,
+                    args: vec![Expr::new(ExprKind::Int(0), Some(Type::U64), loc.clone())],
+                },
+                Some(Type::AtomicU64),
+                loc.clone(),
+            )),
+            Type::Ptr(elem) => {
+                if !self.in_unsafe {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: cannot zero-initialize raw pointer {} of type `{}` outside `unsafe`",
+                        loc, ctx_name, ty
+                    ));
+                }
+                Ok(Expr::new(
+                    ExprKind::Prim {
+                        op: "null-ptr".to_string(),
+                        type_arg: Some((**elem).clone()),
+                        order: None,
+                        args: Vec::new(),
+                    },
+                    Some(ty.clone()),
+                    loc.clone(),
+                ))
+            }
+            Type::AtomicPtr(elem) => {
+                if !self.in_unsafe {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: cannot zero-initialize atomic pointer {} of type `{}` outside `unsafe`",
+                        loc, ctx_name, ty
+                    ));
+                }
+                let np = Expr::new(
+                    ExprKind::Prim {
+                        op: "null-ptr".to_string(),
+                        type_arg: Some((**elem).clone()),
+                        order: None,
+                        args: Vec::new(),
+                    },
+                    Some(Type::Ptr(elem.clone())),
+                    loc.clone(),
+                );
+                Ok(Expr::new(
+                    ExprKind::Prim {
+                        op: "atomic-ptr-new".to_string(),
+                        type_arg: None,
+                        order: None,
+                        args: vec![np],
+                    },
+                    Some(ty.clone()),
+                    loc.clone(),
+                ))
+            }
+            Type::MaybeUninit(elem) => Ok(Expr::new(
+                ExprKind::Prim {
+                    op: "maybe-uninit-uninit".to_string(),
+                    type_arg: Some((**elem).clone()),
+                    order: None,
+                    args: Vec::new(),
+                },
+                Some(ty.clone()),
+                loc.clone(),
+            )),
+            Type::Simd(elem, _) => {
+                let zv = self.make_zero_expr(elem, loc, ctx_name, visiting)?;
+                Ok(Expr::new(
+                    ExprKind::Prim {
+                        op: "simd-splat".to_string(),
+                        type_arg: Some(ty.clone()),
+                        order: None,
+                        args: vec![zv],
+                    },
+                    Some(ty.clone()),
+                    loc.clone(),
+                ))
+            }
+            Type::Array(elem, count) => {
+                let zv = self.make_zero_expr(elem, loc, ctx_name, visiting)?;
+                Ok(Expr::new(
+                    ExprKind::ArrayRepeat {
+                        val: Box::new(zv),
+                        count: *count,
+                    },
+                    Some(ty.clone()),
+                    loc.clone(),
+                ))
+            }
+            Type::Struct(r, targs) => {
+                let (cr, sd) = self.env.lookup_struct(r).ok_or_else(|| {
+                    format!(
+                        "bedrock [elaborate]: {}: unknown struct `{}` in {}",
+                        loc, r.name, ctx_name
+                    )
+                })?;
+                if sd.layout == StructLayoutKind::Opaque {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: cannot zero-initialize opaque struct `{}` in {}",
+                        loc, sd.name, ctx_name
+                    ));
+                }
+                if sd.drop_fn.is_some() {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: cannot zero-initialize #:drop struct `{}` in {}",
+                        loc, sd.name, ctx_name
+                    ));
+                }
+                if !visiting.insert(cr.clone()) {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: cyclic struct `{}` in {}",
+                        loc, sd.name, ctx_name
+                    ));
+                }
+                let tenv: HashMap<String, Type> = sd
+                    .forall
+                    .iter()
+                    .cloned()
+                    .zip(targs.iter().cloned())
+                    .collect();
+                let res = if sd.layout == StructLayoutKind::Union {
+                    let f0 = sd.fields.first().ok_or_else(|| {
+                        format!(
+                            "bedrock [elaborate]: {}: empty #:layout union `{}` cannot be zero-initialized",
+                            loc, sd.name
+                        )
+                    })?;
+                    let fty0 = f0.ty.subst_types(&tenv);
+                    let fe0 = self.make_zero_expr(&fty0, loc, ctx_name, visiting)?;
+                    Ok(Expr::new(
+                        ExprKind::StructMake {
+                            struct_ref: cr.clone(),
+                            type_args: targs.clone(),
+                            field_exprs: vec![fe0],
+                            union_field: Some(f0.name.clone()),
+                        },
+                        Some(Type::Struct(cr.clone(), targs.clone())),
+                        loc.clone(),
+                    ))
+                } else {
+                    let mut fs = Vec::with_capacity(sd.fields.len());
+                    for f in &sd.fields {
+                        let fty = f.ty.subst_types(&tenv);
+                        fs.push(self.make_zero_expr(
+                            &fty,
+                            loc,
+                            &format!("{} (nested field `{}.{}`)", ctx_name, sd.name, f.name),
+                            visiting,
+                        )?);
+                    }
+                    Ok(Expr::new(
+                        ExprKind::StructMake {
+                            struct_ref: cr.clone(),
+                            type_args: targs.clone(),
+                            field_exprs: fs,
+                            union_field: None,
+                        },
+                        Some(Type::Struct(cr.clone(), targs.clone())),
+                        loc.clone(),
+                    ))
+                };
+                visiting.remove(&cr);
+                res
+            }
+            _ => Err(format!(
+                "bedrock [elaborate]: {}: cannot zero-initialize {} of non-zeroable type `{}`",
+                loc, ctx_name, ty
+            )),
+        }
+    }
+
+    fn is_pure_const_atom(e: &Expr) -> bool {
+        matches!(
+            e.kind,
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Unit
+        )
+    }
+
+    fn elab_struct_make_named(
+        &mut self,
+        struct_ref: &KRef,
+        type_args: &[Type],
+        named_fields: &[(String, Expr)],
+        zero_rest: bool,
+        expected: Option<&Type>,
+        loc: &Loc,
+    ) -> Result<Expr, String> {
+        let (cr, sdecl) = self.env.lookup_struct(struct_ref).ok_or_else(|| {
+            format!(
+                "bedrock [elaborate]: {}: unknown struct `{}`",
+                loc, struct_ref.name
+            )
+        })?;
+        if !self.in_unsafe && self.foreign_drop_struct(&cr, sdecl) {
+            return Err(format!(
+                "bedrock [elaborate]: {}: cannot directly construct foreign #:drop struct `{}` outside its defining module (use its public constructors or `unsafe`)",
+                loc, sdecl.name
+            ));
+        }
+        let sdecl = sdecl.clone();
+        let fset: HashSet<String> = sdecl.forall.iter().cloned().collect();
+        let mut tenv: HashMap<String, Type> = HashMap::new();
+        if !type_args.is_empty() {
+            if type_args.len() != sdecl.forall.len() {
+                return Err(format!(
+                    "bedrock [elaborate]: {}: struct `{}` expects {} type argument(s), got {}",
+                    loc,
+                    sdecl.name,
+                    sdecl.forall.len(),
+                    type_args.len()
+                ));
+            }
+            for (tv, ta) in sdecl.forall.iter().zip(type_args.iter()) {
+                tenv.insert(tv.clone(), self.elab_type(ta, loc)?);
+            }
+        } else if let Some(Type::Struct(er, ea)) = expected {
+            if k_ref_same(er, &cr) && ea.len() == sdecl.forall.len() {
+                for (tv, ta) in sdecl.forall.iter().zip(ea.iter()) {
+                    tenv.insert(tv.clone(), ta.clone());
+                }
+            }
+        }
+
+        // Case 1: #:layout union struct
+        if sdecl.layout == StructLayoutKind::Union {
+            if named_fields.len() > 1 {
+                return Err(format!(
+                    "bedrock [elaborate]: {}: #:layout union struct `{}` expects at most 1 field initializer, got {}",
+                    loc,
+                    sdecl.name,
+                    named_fields.len()
+                ));
+            }
+            if named_fields.is_empty() {
+                if !zero_rest {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: #:layout union struct `{}` requires a named field initializer or `#:..`",
+                        loc, sdecl.name
+                    ));
+                }
+                let final_targs: Vec<Type> = sdecl
+                    .forall
+                    .iter()
+                    .map(|tv| {
+                        tenv.get(tv).cloned().ok_or_else(|| {
+                            format!(
+                                "bedrock [elaborate]: {}: could not infer type param `{}` for union struct `{}`",
+                                loc, tv, sdecl.name
+                            )
+                        })
+                    })
+                    .collect::<Result<_, _>>()?;
+                for ta in &final_targs {
+                    self.check_type_arg_storable(
+                        ta,
+                        loc,
+                        &format!("struct `{}` type argument", sdecl.name),
+                    )?;
+                }
+                for f in &sdecl.fields {
+                    let fty_final = f.ty.subst_types(&tenv);
+                    let mut vis = HashSet::new();
+                    check_pod_union_field_ty(
+                        self.env,
+                        &fty_final,
+                        loc,
+                        &format!("union struct `{}` field `{}`", sdecl.name, f.name),
+                        &mut vis,
+                    )?;
+                }
+                let f0 = sdecl.fields.first().ok_or_else(|| {
+                    format!(
+                        "bedrock [elaborate]: {}: empty #:layout union `{}` cannot be zero-initialized",
+                        loc, sdecl.name
+                    )
+                })?;
+                let fty0 = f0.ty.subst_types(&tenv);
+                let fe0 = self.make_zero_expr(
+                    &fty0,
+                    loc,
+                    &format!("union `{}.{}`", sdecl.name, f0.name),
+                    &mut HashSet::new(),
+                )?;
+                let sty = Type::Struct(cr.clone(), final_targs.clone());
+                check_expected(&sty, expected, loc, &sdecl.name)?;
+                return Ok(Expr::new(
+                    ExprKind::StructMake {
+                        struct_ref: cr,
+                        type_args: final_targs,
+                        field_exprs: vec![fe0],
+                        union_field: Some(f0.name.clone()),
+                    },
+                    Some(sty),
+                    loc.clone(),
+                ));
+            }
+            let (ufname, fexpr) = &named_fields[0];
+            let target_f = sdecl
+                .fields
+                .iter()
+                .find(|f| f.name == *ufname)
+                .ok_or_else(|| {
+                    format!(
+                        "bedrock [elaborate]: {}: #:layout union struct `{}` has no field `{}`",
+                        loc, sdecl.name, ufname
+                    )
+                })?;
+            let fty_sub = target_f.ty.subst_types(&tenv);
+            let fe2 = if !type_mentions_tvar_set(&fty_sub, &fset) {
+                self.elab_expr(fexpr, Some(&fty_sub))?
+            } else {
+                let fe2 = self.elab_expr(fexpr, None)?;
+                unify_type_vars(&fty_sub, fe2.ty_ref(), &fset, &mut tenv, loc)?;
+                let fty_after = target_f.ty.subst_types(&tenv);
+                if !type_mentions_tvar_set(&fty_after, &fset) {
+                    check_expected(
+                        fe2.ty_ref(),
+                        Some(&fty_after),
+                        &fe2.loc,
+                        &format!("field `{}`", target_f.name),
+                    )?;
+                }
+                fe2
+            };
+            let final_targs: Vec<Type> = sdecl
+                .forall
+                .iter()
+                .map(|tv| {
+                    tenv.get(tv).cloned().ok_or_else(|| {
+                        format!(
+                            "bedrock [elaborate]: {}: could not infer type param `{}` for struct `{}`",
+                            loc, tv, sdecl.name
+                        )
+                    })
+                })
+                .collect::<Result<_, _>>()?;
+            for ta in &final_targs {
+                self.check_type_arg_storable(
+                    ta,
+                    loc,
+                    &format!("struct `{}` type argument", sdecl.name),
+                )?;
+            }
+            for f in &sdecl.fields {
+                let fty_final = f.ty.subst_types(&tenv);
+                let mut vis = HashSet::new();
+                check_pod_union_field_ty(
+                    self.env,
+                    &fty_final,
+                    loc,
+                    &format!("union struct `{}` field `{}`", sdecl.name, f.name),
+                    &mut vis,
+                )?;
+            }
+            let fty_final = target_f.ty.subst_types(&tenv);
+            check_expected(
+                fe2.ty_ref(),
+                Some(&fty_final),
+                &fe2.loc,
+                &format!("field `{}`", target_f.name),
+            )?;
+            let sty = Type::Struct(cr.clone(), final_targs.clone());
+            check_expected(&sty, expected, loc, &sdecl.name)?;
+            return Ok(Expr::new(
+                ExprKind::StructMake {
+                    struct_ref: cr,
+                    type_args: final_targs,
+                    field_exprs: vec![fe2],
+                    union_field: Some(ufname.clone()),
+                },
+                Some(sty),
+                loc.clone(),
+            ));
+        }
+
+        // Case 2: Regular struct (named fields and/or `#:..` zero-rest)
+        let mut provided: Vec<Option<(usize, Expr)>> = vec![None; sdecl.fields.len()];
+        let mut source_order_field_idxs: Vec<usize> = Vec::with_capacity(named_fields.len());
+
+        for (src_pos, (fname, fexpr)) in named_fields.iter().enumerate() {
+            if let Some(fidx) = sdecl.fields.iter().position(|f| f.name == *fname) {
+                if provided[fidx].is_some() {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: duplicate initializer for field `{}` in struct `{}`",
+                        fexpr.loc, fname, sdecl.name
+                    ));
+                }
+                let f = &sdecl.fields[fidx];
+                let fty_sub = f.ty.subst_types(&tenv);
+                let fe2 = if !type_mentions_tvar_set(&fty_sub, &fset) {
+                    self.elab_expr(fexpr, Some(&fty_sub))?
+                } else {
+                    let fe2 = self.elab_expr(fexpr, None)?;
+                    unify_type_vars(&fty_sub, fe2.ty_ref(), &fset, &mut tenv, loc)?;
+                    let fty_after = f.ty.subst_types(&tenv);
+                    if !type_mentions_tvar_set(&fty_after, &fset) {
+                        check_expected(
+                            fe2.ty_ref(),
+                            Some(&fty_after),
+                            &fe2.loc,
+                            &format!("field `{}`", f.name),
+                        )?;
+                    }
+                    fe2
+                };
+                provided[fidx] = Some((src_pos, fe2));
+                source_order_field_idxs.push(fidx);
+                continue;
+            }
+
+            // Check promoted `#:inline` union fields (e.g. `(Val #:type 1 #:i 42 #:..)`).
+            let mut promoted_hit: Option<(usize, KRef, Vec<Type>, DStruct, usize)> = None;
+            for (fidx, f) in sdecl.fields.iter().enumerate() {
+                if !f.inline {
+                    continue;
+                }
+                let fty_sub = f.ty.subst_types(&tenv);
+                if let Type::Struct(ref ur, ref ua) = fty_sub {
+                    if let Some((ucr, udecl)) = self.env.lookup_struct(ur) {
+                        if udecl.layout == StructLayoutKind::Union {
+                            if let Some(uf_idx) =
+                                udecl.fields.iter().position(|uf| uf.name == *fname)
+                            {
+                                promoted_hit =
+                                    Some((fidx, ucr, ua.clone(), udecl.clone(), uf_idx));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let Some((fidx, ucr, ua, udecl, uf_idx)) = promoted_hit else {
+                return Err(format!(
+                    "bedrock [elaborate]: {}: struct `{}` has no field `{}`",
+                    fexpr.loc, sdecl.name, fname
+                ));
+            };
+            if provided[fidx].is_some() {
+                return Err(format!(
+                    "bedrock [elaborate]: {}: duplicate initializer for #:inline union field `{}` (via `{}`) in struct `{}`",
+                    fexpr.loc, sdecl.fields[fidx].name, fname, sdecl.name
+                ));
+            }
+            let u_tenv: HashMap<String, Type> = udecl
+                .forall
+                .iter()
+                .cloned()
+                .zip(ua.iter().cloned())
+                .collect();
+            let pf_ty = udecl.fields[uf_idx].ty.subst_types(&u_tenv);
+            let fe2 = if !type_mentions_tvar_set(&pf_ty, &fset) {
+                self.elab_expr(fexpr, Some(&pf_ty))?
+            } else {
+                let fe2 = self.elab_expr(fexpr, None)?;
+                unify_type_vars(&pf_ty, fe2.ty_ref(), &fset, &mut tenv, loc)?;
+                fe2
+            };
+            let ua_after: Vec<Type> = ua.iter().map(|t| t.subst_types(&tenv)).collect();
+            let u_ty = Type::Struct(ucr.clone(), ua_after.clone());
+            let wrapped = Expr::new(
+                ExprKind::StructMake {
+                    struct_ref: ucr,
+                    type_args: ua_after,
+                    field_exprs: vec![fe2],
+                    union_field: Some(fname.clone()),
+                },
+                Some(u_ty),
+                fexpr.loc.clone(),
+            );
+            provided[fidx] = Some((src_pos, wrapped));
+            source_order_field_idxs.push(fidx);
+        }
+
+        let final_targs: Vec<Type> = sdecl
+            .forall
+            .iter()
+            .map(|tv| {
+                tenv.get(tv).cloned().ok_or_else(|| {
+                    format!(
+                        "bedrock [elaborate]: {}: could not infer type param `{}` for struct `{}`",
+                        loc, tv, sdecl.name
+                    )
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        for ta in &final_targs {
+            self.check_type_arg_storable(
+                ta,
+                loc,
+                &format!("struct `{}` type argument", sdecl.name),
+            )?;
+        }
+
+        let mut missing: Vec<String> = Vec::new();
+        let mut final_fs: Vec<Option<Expr>> = vec![None; sdecl.fields.len()];
+        for (fidx, f) in sdecl.fields.iter().enumerate() {
+            let fty_final = f.ty.subst_types(&tenv);
+            if let Some((_, fe2)) = provided[fidx].take() {
+                check_expected(
+                    fe2.ty_ref(),
+                    Some(&fty_final),
+                    &fe2.loc,
+                    &format!("field `{}`", f.name),
+                )?;
+                final_fs[fidx] = Some(fe2);
+            } else if zero_rest {
+                let zv = self.make_zero_expr(
+                    &fty_final,
+                    loc,
+                    &format!("omitted field `{}.{}`", sdecl.name, f.name),
+                    &mut HashSet::new(),
+                )?;
+                final_fs[fidx] = Some(zv);
+            } else {
+                missing.push(f.name.clone());
+            }
+        }
+        if !missing.is_empty() {
+            return Err(format!(
+                "bedrock [elaborate]: {}: missing field(s) {} in struct `{}` constructor (provide them or add `#:..` to zero-initialize omitted POD fields)",
+                loc,
+                missing.join(", "),
+                sdecl.name
+            ));
+        }
+
+        let mut elab_fs: Vec<Expr> = final_fs
+            .into_iter()
+            .map(|x| x.expect("all fields populated"))
+            .collect();
+
+        // Preserve strict left-to-right source evaluation order if explicit named fields
+        // were given out of declaration order and any explicit argument isn't a pure literal.
+        let out_of_order = source_order_field_idxs.windows(2).any(|w| w[0] > w[1]);
+        let any_non_const = source_order_field_idxs
+            .iter()
+            .any(|&idx| !Self::is_pure_const_atom(&elab_fs[idx]));
+        let sty = Type::Struct(cr.clone(), final_targs.clone());
+        check_expected(&sty, expected, loc, &sdecl.name)?;
+
+        if out_of_order && any_non_const {
+            let mut bindings: Vec<LetBinding> = Vec::with_capacity(source_order_field_idxs.len());
+            for &fidx in &source_order_field_idxs {
+                let tmp = format!("__sf_{}", self.tmp_counter);
+                self.tmp_counter += 1;
+                let fty = elab_fs[fidx].ty_ref().clone();
+                let floc = elab_fs[fidx].loc.clone();
+                let var_ref = Expr::new(
+                    ExprKind::Var {
+                        name: tmp.clone(),
+                        top_ref: None,
+                    },
+                    Some(fty.clone()),
+                    floc,
+                );
+                let init_expr = std::mem::replace(&mut elab_fs[fidx], var_ref);
+                bindings.push(LetBinding {
+                    name: tmp,
+                    mode: Mode::Owned,
+                    ty_ann: Some(fty),
+                    init: init_expr,
+                });
+            }
+            let sm = Expr::new(
+                ExprKind::StructMake {
+                    struct_ref: cr,
+                    type_args: final_targs,
+                    field_exprs: elab_fs,
+                    union_field: None,
+                },
+                Some(sty.clone()),
+                loc.clone(),
+            );
+            Ok(Expr::new(
+                ExprKind::Let {
+                    bindings,
+                    kind: LetKind::Sequential,
+                    body: Box::new(sm),
+                    drops: Vec::new(),
+                },
+                Some(sty),
+                loc.clone(),
+            ))
+        } else {
+            Ok(Expr::new(
+                ExprKind::StructMake {
+                    struct_ref: cr,
+                    type_args: final_targs,
+                    field_exprs: elab_fs,
+                    union_field: None,
+                },
+                Some(sty),
+                loc.clone(),
+            ))
+        }
     }
 
     fn check_not_foreign_drop_mut_place(&self, e: &Expr, loc: &Loc, what: &str) -> Result<(), String> {
@@ -1047,6 +1765,11 @@ impl<'a> ElabCtx<'a> {
                 self.check_type_arg_storable(&e2, loc, "Box element")?;
                 Ok(Type::Box(Box::new(e2)))
             }
+            Type::MaybeUninit(e) => {
+                let e2 = self.elab_type_inner(e, defer_ix, loc)?;
+                self.check_type_arg_storable(&e2, loc, "MaybeUninit element")?;
+                Ok(Type::MaybeUninit(Box::new(e2)))
+            }
             Type::Shared(e) => {
                 let e2 = self.elab_type_inner(e, defer_ix, loc)?;
                 self.check_type_arg_storable(&e2, loc, "Shared element")?;
@@ -1117,6 +1840,27 @@ impl<'a> ElabCtx<'a> {
                 })();
                 self.vars = saved_vars;
                 res
+            }
+            Type::CFn(ps, ret) => {
+                let mut eps = Vec::with_capacity(ps.len());
+                for p in ps {
+                    let p2 = self.elab_type_inner(p, defer_ix, loc)?;
+                    if !is_valid_cfn_param_ty(&p2, true) {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: CFn parameter type `{}` is not a C-ABI scalar, pointer, or CFn",
+                            loc, p2
+                        ));
+                    }
+                    eps.push(p2);
+                }
+                let ret2 = self.elab_type_inner(ret, defer_ix, loc)?;
+                if !is_valid_cfn_ret_ty(&ret2, true) {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: CFn return type `{}` is not Unit, a C-ABI scalar, pointer, or CFn",
+                        loc, ret2
+                    ));
+                }
+                Ok(Type::CFn(eps, Box::new(ret2)))
             }
         }
     }
@@ -1329,6 +2073,9 @@ impl<'a> ElabCtx<'a> {
                 ExprKind::If { cond, then_br, else_br } => from_expr(ctx, var_name, cond, expected)
                     .or_else(|| from_expr(ctx, var_name, then_br, expected))
                     .or_else(|| from_expr(ctx, var_name, else_br, expected)),
+                ExprKind::Switch { target, arms, default } => from_expr(ctx, var_name, target, None)
+                    .or_else(|| arms.iter().find_map(|a| from_expr(ctx, var_name, &a.body, expected)))
+                    .or_else(|| from_expr(ctx, var_name, default, expected)),
                 ExprKind::Prim { op, args, .. }
                     if args.len() == 2
                         && matches!(
@@ -1423,6 +2170,143 @@ impl<'a> ElabCtx<'a> {
                 }
                 Ok(Expr::new(ExprKind::SizeOf(ty), Some(res_ty), loc.clone()))
             }
+            ExprKind::StaticRef { global_ref } => {
+                let (cr, g) = self.env.lookup_global(global_ref).ok_or_else(|| {
+                    format!(
+                        "bedrock [elaborate]: {}: unknown static `{}`",
+                        loc, global_ref.name
+                    )
+                })?;
+                if g.scope != GlobalScope::Static {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: `static-ref` cannot be used on thread-local `{}` (use `tls-get` / `tls-set!`)",
+                        loc, g.name
+                    ));
+                }
+                let gty = g.ty.clone();
+                check_expected(&gty, expected, loc, &g.name)?;
+                Ok(Expr::new(
+                    ExprKind::StaticRef { global_ref: cr },
+                    Some(gty),
+                    loc.clone(),
+                ))
+            }
+            ExprKind::TlsGet { global_ref } => {
+                let (cr, g) = self.env.lookup_global(global_ref).ok_or_else(|| {
+                    format!(
+                        "bedrock [elaborate]: {}: unknown thread-local `{}`",
+                        loc, global_ref.name
+                    )
+                })?;
+                if g.scope != GlobalScope::ThreadLocal {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: `tls-get` cannot be used on static `{}` (use `static-ref`)",
+                        loc, g.name
+                    ));
+                }
+                let gty = g.ty.clone();
+                check_expected(&gty, expected, loc, &g.name)?;
+                Ok(Expr::new(
+                    ExprKind::TlsGet { global_ref: cr },
+                    Some(gty),
+                    loc.clone(),
+                ))
+            }
+            ExprKind::TlsSet { global_ref, val } => {
+                let (cr, g) = self.env.lookup_global(global_ref).ok_or_else(|| {
+                    format!(
+                        "bedrock [elaborate]: {}: unknown thread-local `{}`",
+                        loc, global_ref.name
+                    )
+                })?;
+                if g.scope != GlobalScope::ThreadLocal {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: `tls-set!` cannot be used on static `{}` (use `static-ref` with atomic operations)",
+                        loc, g.name
+                    ));
+                }
+                let gty = g.ty.clone();
+                let v2 = self.elab_expr(val, Some(&gty))?;
+                check_expected(&Type::Unit, expected, loc, "tls-set!")?;
+                Ok(Expr::new(
+                    ExprKind::TlsSet {
+                        global_ref: cr,
+                        val: Box::new(v2),
+                    },
+                    Some(Type::Unit),
+                    loc.clone(),
+                ))
+            }
+            ExprKind::CfnRef { callee } => {
+                let (cr, decl) = self.env.lookup_fn(callee).ok_or_else(|| {
+                    format!(
+                        "bedrock [elaborate]: {}: `cfn-ref` unknown function `{}`",
+                        loc, callee.name
+                    )
+                })?;
+                let (params, ret_ty) = match decl {
+                    FnCalleeDecl::Fn(f) => {
+                        if !f.forall.is_empty() || !f.regions.is_empty() || !f.ghosts.is_empty() {
+                            return Err(format!(
+                                "bedrock [elaborate]: {}: `cfn-ref` target `{}` must be monomorphic with no type, region, or ghost parameters",
+                                loc, f.name
+                            ));
+                        }
+                        if f.attrs.cc != CallConv::Default {
+                            return Err(format!(
+                                "bedrock [elaborate]: {}: `cfn-ref` target `{}` cannot use non-default calling convention `{:?}`",
+                                loc, f.name, f.attrs.cc
+                            ));
+                        }
+                        if !f.effects.is_empty() {
+                            return Err(format!(
+                                "bedrock [elaborate]: {}: `cfn-ref` target `{}` cannot have unhandled effects",
+                                loc, f.name
+                            ));
+                        }
+                        (&f.params, &f.ret_ty)
+                    }
+                    FnCalleeDecl::ExportC(ex) => (&ex.params, &ex.ret_ty),
+                    FnCalleeDecl::ImportC(im) => {
+                        if !im.effects.is_empty() {
+                            return Err(format!(
+                                "bedrock [elaborate]: {}: `cfn-ref` target `{}` cannot have effects",
+                                loc, im.name
+                            ));
+                        }
+                        (&im.params, &im.ret_ty)
+                    }
+                };
+                let mut ptys = Vec::with_capacity(params.len());
+                for p in params {
+                    if p.mode != Mode::Owned {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: `cfn-ref` target `{}` parameter `{}` must be owned (not Ref/Mut); use `(Ptr T)` for C pointers",
+                            loc, cr.name, p.name
+                        ));
+                    }
+                    if !is_valid_cfn_param_ty(&p.ty, false) {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: `cfn-ref` target `{}` parameter `{}` has non-C-ABI type `{}`",
+                            loc, cr.name, p.name, p.ty
+                        ));
+                    }
+                    ptys.push(p.ty.clone());
+                }
+                if !is_valid_cfn_ret_ty(ret_ty, false) {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: `cfn-ref` target `{}` has non-C-ABI return type `{}`",
+                        loc, cr.name, ret_ty
+                    ));
+                }
+                let cfn_ty = Type::CFn(ptys, Box::new(ret_ty.clone()));
+                check_expected(&cfn_ty, expected, loc, "cfn-ref")?;
+                Ok(Expr::new(
+                    ExprKind::CfnRef { callee: cr },
+                    Some(cfn_ty),
+                    loc.clone(),
+                ))
+            }
             ExprKind::Var { name, top_ref } => {
                 if let Some(vb) = self.vars.get(name) {
                     if vb.is_ghost {
@@ -1514,6 +2398,7 @@ impl<'a> ElabCtx<'a> {
                     }
                     elab_bs.push(LetBinding {
                         name: b.name.clone(),
+                        mode: Mode::Owned,
                         ty_ann: Some(bty),
                         init: init2,
                     });
@@ -1723,6 +2608,7 @@ impl<'a> ElabCtx<'a> {
                 struct_ref,
                 type_args,
                 field_exprs,
+                union_field,
             } => {
                 let (cr, sdecl) = self.env.lookup_struct(struct_ref).ok_or_else(|| {
                     format!(
@@ -1737,6 +2623,121 @@ impl<'a> ElabCtx<'a> {
                     ));
                 }
                 let sdecl = sdecl.clone();
+                if sdecl.layout == StructLayoutKind::Union {
+                    let Some(ufname) = union_field else {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: #:layout union struct `{}` must be constructed with a single named field: ({} #:field val)",
+                            loc, sdecl.name, sdecl.name
+                        ));
+                    };
+                    if field_exprs.len() != 1 {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: #:layout union struct `{}` expects exactly 1 field initializer, got {}",
+                            loc, sdecl.name, field_exprs.len()
+                        ));
+                    }
+                    let target_f = sdecl
+                        .fields
+                        .iter()
+                        .find(|f| f.name == *ufname)
+                        .ok_or_else(|| {
+                            format!(
+                                "bedrock [elaborate]: {}: #:layout union struct `{}` has no field `{}`",
+                                loc, sdecl.name, ufname
+                            )
+                        })?;
+                    let fset: HashSet<String> = sdecl.forall.iter().cloned().collect();
+                    let mut tenv: HashMap<String, Type> = HashMap::new();
+                    if !type_args.is_empty() {
+                        if type_args.len() != sdecl.forall.len() {
+                            return Err(format!(
+                                "bedrock [elaborate]: {}: struct `{}` expects {} type argument(s), got {}",
+                                loc, sdecl.name, sdecl.forall.len(), type_args.len()
+                            ));
+                        }
+                        for (tv, ta) in sdecl.forall.iter().zip(type_args.iter()) {
+                            tenv.insert(tv.clone(), self.elab_type(ta, loc)?);
+                        }
+                    } else if let Some(Type::Struct(er, ea)) = expected {
+                        if k_ref_same(er, &cr) && ea.len() == sdecl.forall.len() {
+                            for (tv, ta) in sdecl.forall.iter().zip(ea.iter()) {
+                                tenv.insert(tv.clone(), ta.clone());
+                            }
+                        }
+                    }
+                    let fty_sub = target_f.ty.subst_types(&tenv);
+                    let fe2 = if !type_mentions_tvar_set(&fty_sub, &fset) {
+                        self.elab_expr(&field_exprs[0], Some(&fty_sub))?
+                    } else {
+                        let fe2 = self.elab_expr(&field_exprs[0], None)?;
+                        unify_type_vars(&fty_sub, fe2.ty_ref(), &fset, &mut tenv, loc)?;
+                        let fty_after = target_f.ty.subst_types(&tenv);
+                        if !type_mentions_tvar_set(&fty_after, &fset) {
+                            check_expected(
+                                fe2.ty_ref(),
+                                Some(&fty_after),
+                                &fe2.loc,
+                                &format!("field `{}`", target_f.name),
+                            )?;
+                        }
+                        fe2
+                    };
+                    let final_targs: Vec<Type> = sdecl
+                        .forall
+                        .iter()
+                        .map(|tv| {
+                            tenv.get(tv).cloned().ok_or_else(|| {
+                                format!(
+                                    "bedrock [elaborate]: {}: could not infer type param `{}` for struct `{}`",
+                                    loc, tv, sdecl.name
+                                )
+                            })
+                        })
+                        .collect::<Result<_, _>>()?;
+                    for ta in &final_targs {
+                        self.check_type_arg_storable(
+                            ta,
+                            loc,
+                            &format!("struct `{}` type argument", sdecl.name),
+                        )?;
+                    }
+                    for f in &sdecl.fields {
+                        let fty_final = f.ty.subst_types(&tenv);
+                        let mut vis = HashSet::new();
+                        check_pod_union_field_ty(
+                            self.env,
+                            &fty_final,
+                            loc,
+                            &format!("union struct `{}` field `{}`", sdecl.name, f.name),
+                            &mut vis,
+                        )?;
+                    }
+                    let fty_final = target_f.ty.subst_types(&tenv);
+                    check_expected(
+                        fe2.ty_ref(),
+                        Some(&fty_final),
+                        &fe2.loc,
+                        &format!("field `{}`", target_f.name),
+                    )?;
+                    let sty = Type::Struct(cr.clone(), final_targs.clone());
+                    check_expected(&sty, expected, loc, &sdecl.name)?;
+                    return Ok(Expr::new(
+                        ExprKind::StructMake {
+                            struct_ref: cr,
+                            type_args: final_targs,
+                            field_exprs: vec![fe2],
+                            union_field: Some(ufname.clone()),
+                        },
+                        Some(sty),
+                        loc.clone(),
+                    ));
+                }
+                if union_field.is_some() {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: keyword field initializer is only allowed on #:layout union structs, not `{}`",
+                        loc, sdecl.name
+                    ));
+                }
                 if field_exprs.len() != sdecl.fields.len() {
                     return Err(format!(
                         "bedrock [elaborate]: {}: struct `{}` expects {} fields, got {}",
@@ -1824,10 +2825,19 @@ impl<'a> ElabCtx<'a> {
                         struct_ref: cr,
                         type_args: final_targs,
                         field_exprs: elab_fs,
+                        union_field: None,
                     },
                     Some(sty),
                     loc.clone(),
                 ))
+            }
+            ExprKind::StructMakeNamed {
+                struct_ref,
+                type_args,
+                named_fields,
+                zero_rest,
+            } => {
+                self.elab_struct_make_named(struct_ref, type_args, named_fields, *zero_rest, expected, loc)
             }
             ExprKind::Field { target, field_name } => {
                 let t2 = self.elab_expr(target, None)?;
@@ -1836,23 +2846,12 @@ impl<'a> ElabCtx<'a> {
                         let (_, sdecl) = self.env.lookup_struct(&r).ok_or_else(|| {
                             format!("bedrock [elaborate]: {}: unknown struct `{}`", loc, r.name)
                         })?;
-                        let f = sdecl
-                            .fields
-                            .iter()
-                            .find(|f| f.name == *field_name)
-                            .ok_or_else(|| {
-                                format!(
-                                    "bedrock [elaborate]: {}: struct `{}` has no field `{}`",
-                                    loc, sdecl.name, field_name
-                                )
-                            })?;
-                        let tenv: HashMap<String, Type> = sdecl
-                            .forall
-                            .iter()
-                            .cloned()
-                            .zip(ta.into_iter())
-                            .collect();
-                        f.ty.subst_types(&tenv)
+                        lookup_struct_field_ty(self.env, sdecl, &ta, field_name).ok_or_else(|| {
+                            format!(
+                                "bedrock [elaborate]: {}: struct `{}` has no field `{}`",
+                                loc, sdecl.name, field_name
+                            )
+                        })?
                     }
                     Type::Actor(aref) => {
                         let (_, adecl) = self.env.lookup_actor(&aref).ok_or_else(|| {
@@ -1908,23 +2907,12 @@ impl<'a> ElabCtx<'a> {
                                 loc, field_name, sdecl.name
                             ));
                         }
-                        let f = sdecl
-                            .fields
-                            .iter()
-                            .find(|f| f.name == *field_name)
-                            .ok_or_else(|| {
-                                format!(
-                                    "bedrock [elaborate]: {}: struct `{}` has no field `{}`",
-                                    loc, sdecl.name, field_name
-                                )
-                            })?;
-                        let tenv: HashMap<String, Type> = sdecl
-                            .forall
-                            .iter()
-                            .cloned()
-                            .zip(ta.into_iter())
-                            .collect();
-                        f.ty.subst_types(&tenv)
+                        lookup_struct_field_ty(self.env, sdecl, &ta, field_name).ok_or_else(|| {
+                            format!(
+                                "bedrock [elaborate]: {}: struct `{}` has no field `{}`",
+                                loc, sdecl.name, field_name
+                            )
+                        })?
                     }
                     Type::Actor(aref) => {
                         let (_, adecl) = self.env.lookup_actor(&aref).ok_or_else(|| {
@@ -2460,6 +3448,106 @@ impl<'a> ElabCtx<'a> {
                     loc.clone(),
                 ))
             }
+            ExprKind::Switch {
+                target,
+                arms,
+                default,
+            } => {
+                let t2 = self.elab_expr(target, None)?;
+                let tgt_ty = t2.ty_ref().clone();
+                let Type::Int(w, signed) = tgt_ty else {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: `switch` target must have an integer type, got `{}`",
+                        target.loc, tgt_ty
+                    ));
+                };
+                let (lo, hi): (i128, i128) = if signed {
+                    let half = 1i128 << (w - 1);
+                    (-half, half - 1)
+                } else if w == 64 {
+                    (0, u64::MAX as i128)
+                } else {
+                    (0, (1i128 << w) - 1)
+                };
+                let mut seen_keys: HashSet<i128> = HashSet::new();
+                let mut res_ty: Option<Type> = None;
+                let mut elab_arms = Vec::with_capacity(arms.len());
+                for arm in arms {
+                    let mut resolved_keys = Vec::with_capacity(arm.keys.len());
+                    for k in &arm.keys {
+                        let v = match k {
+                            SwitchKey::Lit(n) => *n,
+                            SwitchKey::Const(cref) => {
+                                let Some((_, cdecl)) = self.env.lookup_const(cref) else {
+                                    return Err(format!(
+                                        "bedrock [elaborate]: {}: unknown constant `{}` in switch arm",
+                                        arm.loc, cref.name
+                                    ));
+                                };
+                                if !cdecl.ty.is_int() {
+                                    return Err(format!(
+                                        "bedrock [elaborate]: {}: switch constant `{}` must have integer type, got `{}`",
+                                        arm.loc, cref.name, cdecl.ty
+                                    ));
+                                }
+                                match &cdecl.init.kind {
+                                    ExprKind::Int(n) => *n,
+                                    _ => {
+                                        return Err(format!(
+                                            "bedrock [elaborate]: {}: switch constant `{}` did not fold to an integer literal",
+                                            arm.loc, cref.name
+                                        ));
+                                    }
+                                }
+                            }
+                        };
+                        if v < lo || v > hi {
+                            return Err(format!(
+                                "bedrock [elaborate]: {}: switch case key {} does not fit in target type `{}` ([{}, {}])",
+                                arm.loc, v, tgt_ty, lo, hi
+                            ));
+                        }
+                        if !seen_keys.insert(v) {
+                            return Err(format!(
+                                "bedrock [elaborate]: {}: duplicate switch case key {}",
+                                arm.loc, v
+                            ));
+                        }
+                        resolved_keys.push(SwitchKey::Lit(v));
+                    }
+                    let arm_exp = expected.or_else(|| res_ty.as_ref().filter(|t| **t != Type::Never));
+                    let ab2 = self.elab_expr(&arm.body, arm_exp)?;
+                    let at = ab2.ty_ref().clone();
+                    res_ty = Some(match res_ty {
+                        Some(prev) => reconcile_types(&prev, &at, &arm.loc)?,
+                        None => at,
+                    });
+                    elab_arms.push(SwitchArm {
+                        keys: resolved_keys,
+                        body: ab2,
+                        loc: arm.loc.clone(),
+                    });
+                }
+                let def_exp = expected.or_else(|| res_ty.as_ref().filter(|t| **t != Type::Never));
+                let def2 = self.elab_expr(default, def_exp)?;
+                let dt = def2.ty_ref().clone();
+                let final_ty = match res_ty {
+                    Some(prev) => reconcile_types(&prev, &dt, &default.loc)?,
+                    None => dt,
+                };
+                if final_ty != Type::Never {
+                    check_expected(&final_ty, expected, loc, "switch")?;
+                }
+                Ok(Expr::new(
+                    ExprKind::Switch {
+                        target: Box::new(t2),
+                        arms: elab_arms,
+                        default: Box::new(def2),
+                    },
+                    Some(final_ty),
+                    loc.clone(),
+                ))
+            }
             ExprKind::LetView {
                 is_mut,
                 names,
@@ -2498,23 +3586,13 @@ impl<'a> ElabCtx<'a> {
                                 loc, fname, sdecl.name
                             ));
                         }
-                        let f = sdecl
-                            .fields
-                            .iter()
-                            .find(|f| f.name == *fname)
-                            .ok_or_else(|| {
+                        let fty =
+                            lookup_struct_field_ty(self.env, sdecl, &targs, fname).ok_or_else(|| {
                                 format!(
                                     "bedrock [elaborate]: {}: struct `{}` has no field `{}`",
                                     loc, sdecl.name, fname
                                 )
                             })?;
-                        let tenv: HashMap<String, Type> = sdecl
-                            .forall
-                            .iter()
-                            .cloned()
-                            .zip(targs.into_iter())
-                            .collect();
-                        let fty = f.ty.subst_types(&tenv);
                         (ViewExpr::Field(Box::new(t2), fname.clone()), vec![fty])
                     }
                     ViewExpr::SliceAt(t, idx) => {
@@ -2705,6 +3783,60 @@ impl<'a> ElabCtx<'a> {
                             }
                         };
                         (ViewExpr::BoxDeref(Box::new(t2)), vec![elem])
+                    }
+                    ViewExpr::MaybeUninitDeref(t) => {
+                        if !self.in_unsafe {
+                            return Err(format!(
+                                "bedrock [elaborate]: {}: `maybe-uninit-deref` is only allowed inside an `(unsafe ...)` block",
+                                loc
+                            ));
+                        }
+                        if names.len() != 1 {
+                            return Err(format!(
+                                "bedrock [elaborate]: {}: let-view maybe-uninit-deref binds 1 name, got {}",
+                                loc,
+                                names.len()
+                            ));
+                        }
+                        let t2 = self.elab_expr(t, None)?;
+                        let elem = match t2.ty_ref() {
+                            Type::MaybeUninit(e) => e.as_ref().clone(),
+                            other => {
+                                return Err(format!(
+                                    "bedrock [elaborate]: {}: maybe-uninit-deref expects MaybeUninit, got {}",
+                                    loc, other
+                                ))
+                            }
+                        };
+                        (ViewExpr::MaybeUninitDeref(Box::new(t2)), vec![elem])
+                    }
+                    ViewExpr::StaticRef(gref) => {
+                        if names.len() != 1 {
+                            return Err(format!(
+                                "bedrock [elaborate]: {}: let-view static-ref binds 1 name, got {}",
+                                loc,
+                                names.len()
+                            ));
+                        }
+                        if *is_mut {
+                            return Err(format!(
+                                "bedrock [elaborate]: {}: cannot take #:mut view of static `{}` (statics only allow shared (Ref ...) access)",
+                                loc, gref.name
+                            ));
+                        }
+                        let (cr, g) = self.env.lookup_global(gref).ok_or_else(|| {
+                            format!(
+                                "bedrock [elaborate]: {}: unknown static `{}`",
+                                loc, gref.name
+                            )
+                        })?;
+                        if g.scope != GlobalScope::Static {
+                            return Err(format!(
+                                "bedrock [elaborate]: {}: `static-ref` cannot be used on thread-local `{}`",
+                                loc, g.name
+                            ));
+                        }
+                        (ViewExpr::StaticRef(cr), vec![g.ty.clone()])
                     }
                     ViewExpr::SharedDeref(t) => {
                         if names.len() != 1 {
@@ -3148,12 +4280,13 @@ impl<'a> ElabCtx<'a> {
                     btypes.push(bty.clone());
                     elab_bs.push(LetBinding {
                         name: b.name.clone(),
+                        mode: b.mode,
                         ty_ann: Some(bty),
                         init: init2,
                     });
                 }
                 for (b, bt) in elab_bs.iter().zip(btypes.iter()) {
-                    self.bind_var(b.name.clone(), Mode::Owned, bt.clone(), false, false);
+                    self.bind_var(b.name.clone(), b.mode, bt.clone(), b.mode == Mode::Mut, false);
                 }
                 let inv2 = match invariant {
                     Some(p) => Some(self.elab_ip(p, loc)?),
@@ -3381,6 +4514,17 @@ impl<'a> ElabCtx<'a> {
                 args,
                 ..
             } => self.elab_call(callee, type_args, args, expected, loc),
+            ExprKind::TailCall {
+                callee,
+                type_args,
+                args,
+            } => self.elab_tail_call(callee, type_args, args, expected, loc),
+            ExprKind::Dispatch {
+                table,
+                index,
+                args,
+                tail,
+            } => self.elab_dispatch(table, index, args, *tail, expected, loc),
             ExprKind::Prim {
                 op,
                 type_arg,
@@ -3847,6 +4991,245 @@ impl<'a> ElabCtx<'a> {
         ))
     }
 
+    fn check_tail_callee_compat(
+        &self,
+        callee_params: &[KParam],
+        callee_ret: &Type,
+        callee_cc: CallConv,
+        callee_effects: &[KRef],
+        callee_target: &[String],
+        ctx_label: &str,
+        loc: &Loc,
+    ) -> Result<(), String> {
+        let Some(ref cur) = self.current_fn else {
+            return Err(format!(
+                "bedrock [elaborate]: {}: `{}` is only permitted inside a `define-fn` (not `export-c`, actor handlers, or `define-test`)",
+                loc, ctx_label
+            ));
+        };
+        if cur.view_sig().is_some() {
+            return Err(format!(
+                "bedrock [elaborate]: {}: `{}` is not permitted inside a `define-view`",
+                loc, ctx_label
+            ));
+        }
+        if !cur.regions.is_empty() || !cur.ghosts.is_empty() {
+            return Err(format!(
+                "bedrock [elaborate]: {}: `{}` is not supported in region-polymorphic or ghost-parameterized function `{}`",
+                loc, ctx_label, cur.name
+            ));
+        }
+        if cur.attrs.cc != callee_cc {
+            return Err(format!(
+                "bedrock [elaborate]: {}: `{}` calling convention mismatch (caller `{}` has `{:?}`, callee has `{:?}`)",
+                loc, ctx_label, cur.name, cur.attrs.cc, callee_cc
+            ));
+        }
+        if cur.attrs.target != callee_target {
+            return Err(format!(
+                "bedrock [elaborate]: {}: `{}` #:target feature mismatch with caller `{}`",
+                loc, ctx_label, cur.name
+            ));
+        }
+        for e in cur.effects.iter().chain(callee_effects.iter()) {
+            if let Some((_, ed)) = self.env.lookup_effect(e) {
+                if ed.kind != EffectKind::Call {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: `{}` cannot be used with non-#:call effect `{}`",
+                        loc, ctx_label, ed.name
+                    ));
+                }
+            }
+        }
+        if cur.params.len() != callee_params.len() {
+            return Err(format!(
+                "bedrock [elaborate]: {}: `{}` requires matching parameter count for guaranteed tail call (caller `{}` has {}, callee has {})",
+                loc,
+                ctx_label,
+                cur.name,
+                cur.params.len(),
+                callee_params.len()
+            ));
+        }
+        for (i, (cp, tp)) in cur.params.iter().zip(callee_params.iter()).enumerate() {
+            if cp.mode != tp.mode || !type_equal(&cp.ty, &tp.ty) {
+                return Err(format!(
+                    "bedrock [elaborate]: {}: `{}` parameter #{} must match caller `{}` signature (caller has `{:?} {}`, callee has `{:?} {}`)",
+                    loc, ctx_label, i, cur.name, cp.mode, cp.ty, tp.mode, tp.ty
+                ));
+            }
+        }
+        if !type_equal(&cur.ret_ty, callee_ret) {
+            return Err(format!(
+                "bedrock [elaborate]: {}: `{}` return type `{}` must match caller `{}` return type `{}`",
+                loc, ctx_label, callee_ret, cur.name, cur.ret_ty
+            ));
+        }
+        Ok(())
+    }
+
+    fn elab_dispatch(
+        &mut self,
+        table: &KRef,
+        index: &Expr,
+        args: &[Expr],
+        tail: bool,
+        expected: Option<&Type>,
+        loc: &Loc,
+    ) -> Result<Expr, String> {
+        let (cr, dt) = self.env.lookup_dispatch_table(table).ok_or_else(|| {
+            format!(
+                "bedrock [elaborate]: {}: unknown dispatch table `{}`",
+                loc, table.name
+            )
+        })?;
+        let dt = dt.clone();
+        let kw = if tail { "tail-dispatch" } else { "dispatch" };
+        let idx2 = if matches!(index.kind, ExprKind::Int(_)) && index.ty.is_none() {
+            self.elab_expr(index, Some(&Type::U64))?
+        } else {
+            self.elab_expr(index, None)?
+        };
+        if !idx2.ty_ref().is_int() {
+            return Err(format!(
+                "bedrock [elaborate]: {}: `{}` index must have integer type, got `{}`",
+                idx2.loc,
+                kw,
+                idx2.ty_ref()
+            ));
+        }
+        if args.len() != dt.params.len() {
+            return Err(format!(
+                "bedrock [elaborate]: {}: `{}` on `{}` expects {} arg(s), got {}",
+                loc,
+                kw,
+                dt.name,
+                dt.params.len(),
+                args.len()
+            ));
+        }
+        let mut eargs = Vec::with_capacity(args.len());
+        let mut ix_env: HashMap<String, Ix> = HashMap::new();
+        for (a, p) in args.iter().zip(dt.params.iter()) {
+            let pty = p.ty.subst_ix(&ix_env);
+            let a2 = self.elab_expr(a, Some(&pty))?;
+            if p.mode == Mode::Mut {
+                self.check_not_foreign_drop_mut_place(
+                    &a2,
+                    &a2.loc,
+                    &format!("{} `{}`", kw, dt.name),
+                )?;
+            }
+            if p.mode == Mode::Owned && p.ty.is_int() {
+                if let Some(aix) = self.expr_as_ix(&a2) {
+                    ix_env.insert(p.name.clone(), aix);
+                }
+            }
+            eargs.push(a2);
+        }
+        let ret_sub = dt.ret_ty.subst_ix(&ix_env);
+        if tail {
+            self.check_tail_callee_compat(
+                &dt.params,
+                &ret_sub,
+                dt.cc,
+                &dt.effects,
+                &dt.target,
+                &format!("tail-dispatch `{}`", dt.name),
+                loc,
+            )?;
+        }
+        check_expected(&ret_sub, expected, loc, kw)?;
+        Ok(Expr::new(
+            ExprKind::Dispatch {
+                table: cr,
+                index: Box::new(idx2),
+                args: eargs,
+                tail,
+            },
+            Some(ret_sub),
+            loc.clone(),
+        ))
+    }
+
+    fn elab_tail_call(
+        &mut self,
+        callee: &KRef,
+        explicit_targs: &[Type],
+        args: &[Expr],
+        expected: Option<&Type>,
+        loc: &Loc,
+    ) -> Result<Expr, String> {
+        let (cr, decl) = self.env.lookup_fn(callee).ok_or_else(|| {
+            format!(
+                "bedrock [elaborate]: {}: unknown function `{}` in `tail-call`",
+                loc, callee.name
+            )
+        })?;
+        let FnCalleeDecl::Fn(f) = decl else {
+            return Err(format!(
+                "bedrock [elaborate]: {}: `tail-call` target `{}` must be a `define-fn` (not `export-c` or `import-c`)",
+                loc, cr.name
+            ));
+        };
+        let f = f.clone();
+        if f.view_sig().is_some() {
+            return Err(format!(
+                "bedrock [elaborate]: {}: `tail-call` target `{}` cannot be a `define-view`",
+                loc, cr.name
+            ));
+        }
+        if !f.regions.is_empty() || !f.ghosts.is_empty() {
+            return Err(format!(
+                "bedrock [elaborate]: {}: `tail-call` target `{}` cannot have #:region or #:ghost parameters",
+                loc, cr.name
+            ));
+        }
+        let call_expr =
+            self.elab_call(&Callee::TopLevel(cr.clone()), explicit_targs, args, expected, loc)?;
+        let ret_ty = call_expr.ty_ref().clone();
+        let ExprKind::Call {
+            type_args,
+            args: eargs,
+            ..
+        } = call_expr.kind
+        else {
+            unreachable!()
+        };
+        let mut tenv: HashMap<String, Type> = HashMap::new();
+        for (tv, ta) in f.forall.iter().zip(type_args.iter()) {
+            tenv.insert(tv.clone(), ta.clone());
+        }
+        let sub_params: Vec<KParam> = f
+            .params
+            .iter()
+            .map(|p| KParam {
+                name: p.name.clone(),
+                mode: p.mode,
+                ty: p.ty.subst_types(&tenv),
+            })
+            .collect();
+        let sub_ret = f.ret_ty.subst_types(&tenv);
+        self.check_tail_callee_compat(
+            &sub_params,
+            &sub_ret,
+            f.attrs.cc,
+            &f.effects,
+            &f.attrs.target,
+            &format!("tail-call `{}`", cr.name),
+            loc,
+        )?;
+        Ok(Expr::new(
+            ExprKind::TailCall {
+                callee: cr,
+                type_args,
+                args: eargs,
+            },
+            Some(ret_ty),
+            loc.clone(),
+        ))
+    }
+
     fn elab_call(
         &mut self,
         callee: &Callee,
@@ -4227,6 +5610,9 @@ impl<'a> ElabCtx<'a> {
                 | "ptr-realloc!"
                 | "ptr-free!"
                 | "ptr-drop!"
+                | "maybe-uninit-take!"
+                | "maybe-uninit-drop-in-place!"
+                | "cfn-call"
         ) && !self.in_unsafe
         {
             return Err(format!(
@@ -4361,11 +5747,13 @@ impl<'a> ElabCtx<'a> {
                         bindings: vec![
                             LetBinding {
                                 name: "__br_ord_a".to_string(),
+                                mode: Mode::Owned,
                                 ty_ann: Some(ty.clone()),
                                 init: a2,
                             },
                             LetBinding {
                                 name: "__br_ord_b".to_string(),
+                                mode: Mode::Owned,
                                 ty_ann: Some(ty.clone()),
                                 init: b2,
                             },
@@ -4472,16 +5860,19 @@ impl<'a> ElabCtx<'a> {
                         bindings: vec![
                             LetBinding {
                                 name: "__br_cl_x".to_string(),
+                                mode: Mode::Owned,
                                 ty_ann: Some(ty.clone()),
                                 init: x2,
                             },
                             LetBinding {
                                 name: "__br_cl_lo".to_string(),
+                                mode: Mode::Owned,
                                 ty_ann: Some(ty.clone()),
                                 init: lo2,
                             },
                             LetBinding {
                                 name: "__br_cl_hi".to_string(),
+                                mode: Mode::Owned,
                                 ty_ann: Some(ty.clone()),
                                 init: hi2,
                             },
@@ -4822,6 +6213,72 @@ impl<'a> ElabCtx<'a> {
                 let ty = Type::Box(Box::new(a2.ty_ref().clone()));
                 check_expected(&ty, expected, loc, "box-new")?;
                 Ok(mk(vec![a2], ty, None))
+            }
+            "maybe-uninit-uninit" => {
+                require_arity(0)?;
+                let ta = type_arg.as_ref().ok_or_else(|| {
+                    format!(
+                        "bedrock [elaborate]: {}: `maybe-uninit-uninit` requires a type argument",
+                        loc
+                    )
+                })?;
+                let elem = self.elab_type(ta, loc)?;
+                self.check_type_arg_storable(&elem, loc, "`maybe-uninit-uninit`")?;
+                let ty = Type::MaybeUninit(Box::new(elem.clone()));
+                check_expected(&ty, expected, loc, "maybe-uninit-uninit")?;
+                Ok(mk(Vec::new(), ty, Some(elem)))
+            }
+            "maybe-uninit-new" => {
+                require_arity(1)?;
+                let exp_inner = match expected {
+                    Some(Type::MaybeUninit(e)) => Some(e.as_ref()),
+                    _ => None,
+                };
+                let a2 = self.elab_expr(&args[0], exp_inner)?;
+                self.check_type_arg_storable(a2.ty_ref(), loc, "`maybe-uninit-new`")?;
+                let ty = Type::MaybeUninit(Box::new(a2.ty_ref().clone()));
+                check_expected(&ty, expected, loc, "maybe-uninit-new")?;
+                Ok(mk(vec![a2], ty, None))
+            }
+            "maybe-uninit-write!" => {
+                require_arity(2)?;
+                let s2 = self.elab_expr(&args[0], None)?;
+                let Type::MaybeUninit(inner) = s2.ty_ref().clone() else {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: `maybe-uninit-write!` requires a `(MaybeUninit T)` slot, got `{}`",
+                        loc,
+                        s2.ty_ref()
+                    ));
+                };
+                let v2 = self.elab_expr(&args[1], Some(&inner))?;
+                check_expected(&Type::Unit, expected, loc, "maybe-uninit-write!")?;
+                Ok(mk(vec![s2, v2], Type::Unit, None))
+            }
+            "maybe-uninit-take!" => {
+                require_arity(1)?;
+                let s2 = self.elab_expr(&args[0], None)?;
+                let Type::MaybeUninit(inner) = s2.ty_ref().clone() else {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: `maybe-uninit-take!` requires a `(MaybeUninit T)` slot, got `{}`",
+                        loc,
+                        s2.ty_ref()
+                    ));
+                };
+                check_expected(&inner, expected, loc, "maybe-uninit-take!")?;
+                Ok(mk(vec![s2], *inner, None))
+            }
+            "maybe-uninit-drop-in-place!" => {
+                require_arity(1)?;
+                let s2 = self.elab_expr(&args[0], None)?;
+                if !matches!(s2.ty_ref(), Type::MaybeUninit(_)) {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: `maybe-uninit-drop-in-place!` requires a `(MaybeUninit T)` slot, got `{}`",
+                        loc,
+                        s2.ty_ref()
+                    ));
+                }
+                check_expected(&Type::Unit, expected, loc, "maybe-uninit-drop-in-place!")?;
+                Ok(mk(vec![s2], Type::Unit, None))
             }
             "box-unbox" => {
                 require_arity(1)?;
@@ -5213,6 +6670,74 @@ impl<'a> ElabCtx<'a> {
                 }
                 check_expected(&Type::Bool, expected, loc, "ptr-null?")?;
                 Ok(mk(vec![p2], Type::Bool, None))
+            }
+            "cfn-null" => {
+                require_arity(0)?;
+                let cty = match (targ, expected) {
+                    (Some(t @ Type::CFn(_, _)), _) => t,
+                    (Some(other), _) => {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: `cfn-null` expects a `(CFn ...)` type, got `{}`",
+                            loc, other
+                        ));
+                    }
+                    (None, Some(exp @ Type::CFn(_, _))) => exp.clone(),
+                    _ => {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: `cfn-null` requires a `(CFn ...)` type argument",
+                            loc
+                        ));
+                    }
+                };
+                check_expected(&cty, expected, loc, "cfn-null")?;
+                Ok(mk(Vec::new(), cty.clone(), Some(cty)))
+            }
+            "cfn-null?" => {
+                require_arity(1)?;
+                let f2 = self.elab_expr(&args[0], None)?;
+                if !matches!(f2.ty_ref(), Type::CFn(_, _)) {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: `cfn-null?` requires a `(CFn ...)`, got `{}`",
+                        loc,
+                        f2.ty_ref()
+                    ));
+                }
+                check_expected(&Type::Bool, expected, loc, "cfn-null?")?;
+                Ok(mk(vec![f2], Type::Bool, None))
+            }
+            "cfn-call" => {
+                if args.is_empty() {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: `cfn-call` expects a `(CFn ...)` callee",
+                        loc
+                    ));
+                }
+                let f2 = self.elab_expr(&args[0], None)?;
+                let (ptys, ret_ty) = match f2.ty_ref().clone() {
+                    Type::CFn(ps, r) => (ps, *r),
+                    other => {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: `cfn-call` callee must be a `(CFn ...)`, got `{}`",
+                            loc, other
+                        ));
+                    }
+                };
+                let call_args = &args[1..];
+                if call_args.len() != ptys.len() {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: `cfn-call` arity mismatch: expected {} args, got {}",
+                        loc,
+                        ptys.len(),
+                        call_args.len()
+                    ));
+                }
+                let mut eargs = Vec::with_capacity(args.len());
+                eargs.push(f2);
+                for (a, pt) in call_args.iter().zip(ptys.iter()) {
+                    eargs.push(self.elab_expr(a, Some(pt))?);
+                }
+                check_expected(&ret_ty, expected, loc, "cfn-call")?;
+                Ok(mk(eargs, ret_ty, None))
             }
             "ptr-add" => {
                 require_arity(2)?;
@@ -6162,7 +7687,8 @@ fn type_equal(a: &Type, b: &Type) -> bool {
         (Type::Ptr(ea), Type::Ptr(eb))
         | (Type::Box(ea), Type::Box(eb))
         | (Type::Shared(ea), Type::Shared(eb))
-        | (Type::AtomicPtr(ea), Type::AtomicPtr(eb)) => type_equal(ea, eb),
+        | (Type::AtomicPtr(ea), Type::AtomicPtr(eb))
+        | (Type::MaybeUninit(ea), Type::MaybeUninit(eb)) => type_equal(ea, eb),
         (Type::Arena(ra), Type::Arena(rb)) => ra == rb,
         (Type::In(ra, ea), Type::In(rb, eb)) => ra == rb && type_equal(ea, eb),
         (Type::Actor(ra), Type::Actor(rb)) => k_ref_same(ra, rb),
@@ -6173,6 +7699,11 @@ fn type_equal(a: &Type, b: &Type) -> bool {
                     .iter()
                     .zip(pb.iter())
                     .all(|(x, y)| x.mode == y.mode && type_equal(&x.ty, &y.ty))
+                && type_equal(ra, rb)
+        }
+        (Type::CFn(pa, ra), Type::CFn(pb, rb)) => {
+            pa.len() == pb.len()
+                && pa.iter().zip(pb.iter()).all(|(x, y)| type_equal(x, y))
                 && type_equal(ra, rb)
         }
         _ => false,
@@ -6261,9 +7792,11 @@ pub(crate) fn type_has_tvar(ty: &Type) -> bool {
         | Type::Box(e)
         | Type::Shared(e)
         | Type::In(_, e)
-        | Type::AtomicPtr(e) => type_has_tvar(e),
+        | Type::AtomicPtr(e)
+        | Type::MaybeUninit(e) => type_has_tvar(e),
         Type::Struct(_, args) | Type::Union(_, args) => args.iter().any(type_has_tvar),
         Type::Fn(ps, ret, _) => ps.iter().any(|p| type_has_tvar(&p.ty)) || type_has_tvar(ret),
+        Type::CFn(ps, ret) => ps.iter().any(type_has_tvar) || type_has_tvar(ret),
         _ => false,
     }
 }
@@ -6281,12 +7814,17 @@ fn type_mentions_tvar_set(ty: &Type, set: &HashSet<String>) -> bool {
         | Type::Box(e)
         | Type::Shared(e)
         | Type::In(_, e)
-        | Type::AtomicPtr(e) => type_mentions_tvar_set(e, set),
+        | Type::AtomicPtr(e)
+        | Type::MaybeUninit(e) => type_mentions_tvar_set(e, set),
         Type::Struct(_, args) | Type::Union(_, args) => {
             args.iter().any(|a| type_mentions_tvar_set(a, set))
         }
         Type::Fn(ps, ret, _) => {
             ps.iter().any(|p| type_mentions_tvar_set(&p.ty, set))
+                || type_mentions_tvar_set(ret, set)
+        }
+        Type::CFn(ps, ret) => {
+            ps.iter().any(|p| type_mentions_tvar_set(p, set))
                 || type_mentions_tvar_set(ret, set)
         }
         _ => false,
@@ -6306,12 +7844,17 @@ fn type_mentions_region_set(ty: &Type, set: &HashSet<String>) -> bool {
         | Type::Ptr(e)
         | Type::Box(e)
         | Type::Shared(e)
-        | Type::AtomicPtr(e) => type_mentions_region_set(e, set),
+        | Type::AtomicPtr(e)
+        | Type::MaybeUninit(e) => type_mentions_region_set(e, set),
         Type::Struct(_, args) | Type::Union(_, args) => {
             args.iter().any(|a| type_mentions_region_set(a, set))
         }
         Type::Fn(ps, ret, _) => {
             ps.iter().any(|p| type_mentions_region_set(&p.ty, set))
+                || type_mentions_region_set(ret, set)
+        }
+        Type::CFn(ps, ret) => {
+            ps.iter().any(|p| type_mentions_region_set(p, set))
                 || type_mentions_region_set(ret, set)
         }
         _ => false,
@@ -6353,7 +7896,8 @@ fn unify_type_vars(
         | (Type::Box(pe), Type::Box(ae))
         | (Type::Shared(pe), Type::Shared(ae))
         | (Type::In(_, pe), Type::In(_, ae))
-        | (Type::AtomicPtr(pe), Type::AtomicPtr(ae)) => {
+        | (Type::AtomicPtr(pe), Type::AtomicPtr(ae))
+        | (Type::MaybeUninit(pe), Type::MaybeUninit(ae)) => {
             unify_type_vars(pe, ae, forall_set, tenv, loc)
         }
         (Type::Simd(pe, pl), Type::Simd(ae, al)) => {
@@ -6375,6 +7919,14 @@ fn unify_type_vars(
             if pp.len() == ap.len() {
                 for (p, a) in pp.iter().zip(ap.iter()) {
                     unify_type_vars(&p.ty, &a.ty, forall_set, tenv, loc)?;
+                }
+            }
+            unify_type_vars(pr, ar, forall_set, tenv, loc)
+        }
+        (Type::CFn(pp, pr), Type::CFn(ap, ar)) => {
+            if pp.len() == ap.len() {
+                for (p, a) in pp.iter().zip(ap.iter()) {
+                    unify_type_vars(p, a, forall_set, tenv, loc)?;
                 }
             }
             unify_type_vars(pr, ar, forall_set, tenv, loc)
@@ -6407,7 +7959,8 @@ fn unify_regions(
         | (Type::Ptr(pe), Type::Ptr(ae))
         | (Type::Box(pe), Type::Box(ae))
         | (Type::Shared(pe), Type::Shared(ae))
-        | (Type::AtomicPtr(pe), Type::AtomicPtr(ae)) => unify_regions(pe, ae, reg_set, renv),
+        | (Type::AtomicPtr(pe), Type::AtomicPtr(ae))
+        | (Type::MaybeUninit(pe), Type::MaybeUninit(ae)) => unify_regions(pe, ae, reg_set, renv),
         (Type::Struct(pr, pa), Type::Struct(ar, aa))
         | (Type::Union(pr, pa), Type::Union(ar, aa)) => {
             if k_ref_same(pr, ar) && pa.len() == aa.len() {
@@ -6420,6 +7973,14 @@ fn unify_regions(
             if pp.len() == ap.len() {
                 for (p, a) in pp.iter().zip(ap.iter()) {
                     unify_regions(&p.ty, &a.ty, reg_set, renv);
+                }
+            }
+            unify_regions(pr, ar, reg_set, renv);
+        }
+        (Type::CFn(pp, pr), Type::CFn(ap, ar)) => {
+            if pp.len() == ap.len() {
+                for (p, a) in pp.iter().zip(ap.iter()) {
+                    unify_regions(p, a, reg_set, renv);
                 }
             }
             unify_regions(pr, ar, reg_set, renv);
@@ -6462,7 +8023,8 @@ fn unify_ix(
         | (Type::Box(pe), Type::Box(ae))
         | (Type::Shared(pe), Type::Shared(ae))
         | (Type::In(_, pe), Type::In(_, ae))
-        | (Type::AtomicPtr(pe), Type::AtomicPtr(ae)) => unify_ix(pe, ae, ghost_set, ix_env),
+        | (Type::AtomicPtr(pe), Type::AtomicPtr(ae))
+        | (Type::MaybeUninit(pe), Type::MaybeUninit(ae)) => unify_ix(pe, ae, ghost_set, ix_env),
         (Type::Struct(pr, pa), Type::Struct(ar, aa))
         | (Type::Union(pr, pa), Type::Union(ar, aa)) => {
             if k_ref_same(pr, ar) && pa.len() == aa.len() {
@@ -6475,6 +8037,14 @@ fn unify_ix(
             if pp.len() == ap.len() {
                 for (p, a) in pp.iter().zip(ap.iter()) {
                     unify_ix(&p.ty, &a.ty, ghost_set, ix_env);
+                }
+            }
+            unify_ix(pr, ar, ghost_set, ix_env);
+        }
+        (Type::CFn(pp, pr), Type::CFn(ap, ar)) => {
+            if pp.len() == ap.len() {
+                for (p, a) in pp.iter().zip(ap.iter()) {
+                    unify_ix(p, a, ghost_set, ix_env);
                 }
             }
             unify_ix(pr, ar, ghost_set, ix_env);
@@ -6515,7 +8085,7 @@ fn int_bounds(w: u32, signed: bool) -> (i128, i128) {
 
 fn valid_const_type(ty: &Type, env: &CheckEnv, seen: &HashSet<String>) -> bool {
     match ty {
-        Type::Int(_, _) | Type::Bool | Type::F64 => true,
+        Type::Int(_, _) | Type::Bool | Type::F64 | Type::CFn(_, _) => true,
         Type::Array(elem, _) => valid_const_type(elem, env, seen),
         Type::Struct(sref, targs) => {
             let Some((cr, sdecl)) = env.lookup_struct(sref) else {
@@ -6660,6 +8230,7 @@ impl<'a> ConstFolder<'a> {
                 struct_ref,
                 type_args,
                 field_exprs,
+                union_field,
             } => {
                 let mut fs = Vec::with_capacity(field_exprs.len());
                 for f in field_exprs {
@@ -6670,6 +8241,7 @@ impl<'a> ConstFolder<'a> {
                         struct_ref: struct_ref.clone(),
                         type_args: type_args.clone(),
                         field_exprs: fs,
+                        union_field: union_field.clone(),
                     },
                     ty,
                     loc.clone(),
@@ -6697,6 +8269,9 @@ impl<'a> ConstFolder<'a> {
                 ))
             }
             ExprKind::Prim { op, args, .. } => {
+                if op == "cfn-null" && args.is_empty() {
+                    return Ok(e.clone());
+                }
                 let mut fargs = Vec::with_capacity(args.len());
                 for a in args {
                     fargs.push(self.fold_const_expr(a, loc)?);
@@ -6919,6 +8494,92 @@ impl<'a> ConstFolder<'a> {
     }
 }
 
+/// Look up field `field_name` on `sdecl` instantiated with `targs`,
+/// including fields promoted from `#:inline` `#:layout union` fields.
+pub fn lookup_struct_field_ty(
+    env: &CheckEnv,
+    sdecl: &DStruct,
+    targs: &[Type],
+    field_name: &str,
+) -> Option<Type> {
+    let tenv: HashMap<String, Type> = sdecl
+        .forall
+        .iter()
+        .cloned()
+        .zip(targs.iter().cloned())
+        .collect();
+    if let Some(f) = sdecl.fields.iter().find(|f| f.name == field_name) {
+        return Some(f.ty.subst_types(&tenv));
+    }
+    for f in &sdecl.fields {
+        if f.inline {
+            let fty = f.ty.subst_types(&tenv);
+            if let Type::Struct(ref sub_r, ref sub_ta) = fty {
+                if let Some((_, sub_decl)) = env.lookup_struct(sub_r) {
+                    if let Some(res) = lookup_struct_field_ty(env, sub_decl, sub_ta, field_name) {
+                        return Some(res);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Verify that `ty` is a pure bit-complete POD type safe inside a `#:layout union` struct.
+/// Every bit pattern must be valid (no pointers, resources, `bool`, tagged unions, or atomics).
+fn check_pod_union_field_ty(
+    env: &CheckEnv,
+    ty: &Type,
+    loc: &Loc,
+    ctx_name: &str,
+    visiting: &mut HashSet<KRef>,
+) -> Result<(), String> {
+    match ty {
+        Type::Int(_, _) | Type::F64 => Ok(()),
+        Type::Array(elem, _) => check_pod_union_field_ty(env, elem, loc, ctx_name, visiting),
+        Type::Struct(r, targs) => {
+            let Some((cr, sd)) = env.lookup_struct(r) else {
+                return Err(format!(
+                    "bedrock [elaborate]: {}: unknown struct `{}` in {}",
+                    loc, r.name, ctx_name
+                ));
+            };
+            if sd.layout == StructLayoutKind::Opaque {
+                return Err(format!(
+                    "bedrock [elaborate]: {}: opaque struct `{}` is not allowed inside {}",
+                    loc, sd.name, ctx_name
+                ));
+            }
+            if sd.drop_fn.is_some() {
+                return Err(format!(
+                    "bedrock [elaborate]: {}: #:drop struct `{}` is not allowed inside {}",
+                    loc, sd.name, ctx_name
+                ));
+            }
+            if !visiting.insert(cr.clone()) {
+                return Ok(());
+            }
+            let tenv: HashMap<String, Type> = sd
+                .forall
+                .iter()
+                .cloned()
+                .zip(targs.iter().cloned())
+                .collect();
+            for f in &sd.fields {
+                let fty = f.ty.subst_types(&tenv);
+                check_pod_union_field_ty(env, &fty, loc, ctx_name, visiting)?;
+            }
+            visiting.remove(&cr);
+            Ok(())
+        }
+        _ => Err(format!(
+            "bedrock [elaborate]: {}: type `{}` is not allowed inside {} (#:layout union only allows bit-complete POD integers, f64, arrays, and POD structs)",
+            loc, ty, ctx_name
+        )),
+    }
+}
+
 /// Pass 1 entrypoint: elaborate every declaration in `m` against `imported`.
 pub fn elaborate_module(
     m: &ParsedModule,
@@ -6938,6 +8599,8 @@ pub fn elaborate_module(
         unions: Vec::with_capacity(m.unions.len()),
         effects: Vec::with_capacity(m.effects.len()),
         consts: Vec::with_capacity(m.consts.len()),
+        globals: Vec::with_capacity(m.globals.len()),
+        dispatch_tables: Vec::with_capacity(m.dispatch_tables.len()),
         fns: Vec::with_capacity(m.fns.len()),
         exports_c: Vec::with_capacity(m.exports_c.len()),
         imports_c: Vec::with_capacity(m.imports_c.len()),
@@ -6963,6 +8626,7 @@ pub fn elaborate_module(
                 name: f.name.clone(),
                 ty: fty,
                 align: f.align,
+                inline: f.inline,
             });
         }
         let drop2 = match &s.drop_fn {
@@ -6977,16 +8641,102 @@ pub fn elaborate_module(
             }
             None => None,
         };
+        if s.layout == StructLayoutKind::Union {
+            if fields2.is_empty() {
+                return Err(format!(
+                    "bedrock [elaborate]: {}: #:layout union struct `{}` must have at least one field",
+                    s.loc, s.name
+                ));
+            }
+            if drop2.is_some() {
+                return Err(format!(
+                    "bedrock [elaborate]: {}: #:drop is not allowed on #:layout union struct `{}`",
+                    s.loc, s.name
+                ));
+            }
+        }
         sig_m.structs.push(DStruct {
             name: s.name.clone(),
             forall: s.forall.clone(),
             layout: s.layout,
             align: s.align,
             send: s.send,
+            static_zero: s.static_zero,
             drop_fn: drop2,
             fields: fields2,
             loc: s.loc.clone(),
         });
+    }
+
+    // Validate #:inline fields (must be #:layout union), #:layout union POD fields, and #:static-zero structs.
+    if sig_m.structs.iter().any(|s| {
+        (s.layout == StructLayoutKind::Union && s.forall.is_empty())
+            || s.fields.iter().any(|f| f.inline)
+            || s.static_zero
+    }) {
+        let tmp_env = CheckEnv::build(&sig_m, imported);
+        for s in &sig_m.structs {
+            if s.static_zero {
+                if s.layout != StructLayoutKind::C {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: #:static-zero struct `{}` must have #:layout c",
+                        s.loc, s.name
+                    ));
+                }
+                for f in &s.fields {
+                    let mut vis = HashSet::new();
+                    if !is_valid_static_zero_field_ty(&f.ty, &tmp_env, &mut vis) {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: #:static-zero struct `{}` field `{}` has non-atomic type `{}` (only AtomicU64, AtomicPtr, or #:static-zero structs are allowed)",
+                            s.loc, s.name, f.name, f.ty
+                        ));
+                    }
+                }
+            }
+            if s.layout == StructLayoutKind::Union && s.forall.is_empty() {
+                for f in &s.fields {
+                    let mut vis = HashSet::new();
+                    check_pod_union_field_ty(
+                        &tmp_env,
+                        &f.ty,
+                        &s.loc,
+                        &format!("union struct `{}` field `{}`", s.name, f.name),
+                        &mut vis,
+                    )?;
+                }
+            }
+            let mut seen_names: HashSet<String> = s.fields.iter().map(|f| f.name.clone()).collect();
+            for f in &s.fields {
+                if f.inline {
+                    let Type::Struct(ref sub_r, _) = f.ty else {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: #:inline field `{}` on struct `{}` must have a #:layout union struct type",
+                            s.loc, f.name, s.name
+                        ));
+                    };
+                    let Some((_, sub_decl)) = tmp_env.lookup_struct(sub_r) else {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: unknown struct `{}` in #:inline field `{}`",
+                            s.loc, sub_r.name, f.name
+                        ));
+                    };
+                    if sub_decl.layout != StructLayoutKind::Union {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: #:inline field `{}` on struct `{}` must be a #:layout union struct, not `{}`",
+                            s.loc, f.name, s.name, sub_decl.name
+                        ));
+                    }
+                    for sf in &sub_decl.fields {
+                        if !seen_names.insert(sf.name.clone()) {
+                            return Err(format!(
+                                "bedrock [elaborate]: {}: promoted #:inline field `{}` conflicts with an existing field in struct `{}`",
+                                s.loc, sf.name, s.name
+                            ));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     for u in &m.unions {
@@ -7015,6 +8765,7 @@ pub fn elaborate_module(
                     name: f.name.clone(),
                     ty: fty,
                     align: f.align,
+                    inline: false,
                 });
             }
             variants2.push(KVariant {
@@ -7082,6 +8833,106 @@ pub fn elaborate_module(
             init: folded,
             loc: c.loc.clone(),
         });
+    }
+
+    // Pass 1A-globals: Validate define-static and define-thread-local types and fold constant initializers.
+    if !m.globals.is_empty() {
+        let mut g_mod = types_mod.clone();
+        g_mod.consts = sig_m.consts.clone();
+        let env_g = CheckEnv::build(&g_mod, imported);
+        let lay_g = env_g.layout(8);
+        for g in &m.globals {
+            let mut gctx = ElabCtx::new(&env_g);
+            let gty = gctx.elab_type(&g.ty, &g.loc)?;
+            gctx.check_type_arg_storable(&gty, &g.loc, &format!("global `{}`", g.name))?;
+            match g.scope {
+                GlobalScope::Static => {
+                    if !lay_g.is_sendable(&gty) {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: define-static `{}` type `{}` is not Send (thread-safe)",
+                            g.loc, g.name, gty
+                        ));
+                    }
+                    let mut vis = HashSet::new();
+                    if !is_valid_static_type(&gty, &env_g, &mut vis) {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: define-static `{}` type `{}` must be AtomicU64, (AtomicPtr ...), or a #:static-zero atomic cell (such as (OnceBox (Mutex T)))",
+                            g.loc, g.name, gty
+                        ));
+                    }
+                    let folded_init = match &g.init {
+                        None => Some(make_static_zero_expr(&gty, &env_g, &g.loc)?),
+                        Some(ie) => {
+                            if gty != Type::AtomicU64 {
+                                return Err(format!(
+                                    "bedrock [elaborate]: {}: define-static `{}` of type `{}` is zero-initialized and does not take an explicit initializer",
+                                    g.loc, g.name, gty
+                                ));
+                            }
+                            let e_typed = gctx.elab_expr(ie, Some(&Type::U64))?;
+                            let folded = folder.fold_const_expr(&e_typed, &g.loc)?;
+                            if !matches!(folded.kind, ExprKind::Int(_)) {
+                                return Err(format!(
+                                    "bedrock [elaborate]: {}: define-static `{}` initializer must be a compile-time u64 constant",
+                                    g.loc, g.name
+                                ));
+                            }
+                            Some(Expr::new(
+                                ExprKind::Prim {
+                                    op: "atomic-u64-new".to_string(),
+                                    type_arg: None,
+                                    order: None,
+                                    args: vec![folded],
+                                },
+                                Some(Type::AtomicU64),
+                                g.loc.clone(),
+                            ))
+                        }
+                    };
+                    sig_m.globals.push(DGlobal {
+                        name: g.name.clone(),
+                        scope: GlobalScope::Static,
+                        ty: gty,
+                        init: folded_init,
+                        loc: g.loc.clone(),
+                    });
+                }
+                GlobalScope::ThreadLocal => {
+                    if lay_g.is_resource(&gty)
+                        || lay_g.needs_drop(&gty)
+                        || type_contains_atomic(&gty, &env_g, &mut HashSet::new())
+                    {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: define-thread-local `{}` type `{}` must be copyable non-atomic POD (no resources, drop types, or atomics)",
+                            g.loc, g.name, gty
+                        ));
+                    }
+                    let folded_init = match &g.init {
+                        None => {
+                            let z = gctx.make_zero_expr(
+                                &gty,
+                                &g.loc,
+                                &format!("define-thread-local `{}`", g.name),
+                                &mut HashSet::new(),
+                            )?;
+                            Some(z)
+                        }
+                        Some(ie) => {
+                            let e_typed = gctx.elab_expr(ie, Some(&gty))?;
+                            let folded = folder.fold_const_expr(&e_typed, &g.loc)?;
+                            Some(folded)
+                        }
+                    };
+                    sig_m.globals.push(DGlobal {
+                        name: g.name.clone(),
+                        scope: GlobalScope::ThreadLocal,
+                        ty: gty,
+                        init: folded_init,
+                        loc: g.loc.clone(),
+                    });
+                }
+            }
+        }
     }
 
     let mut env0_c_mod = types_mod;
@@ -7297,6 +9148,7 @@ pub fn elaborate_module(
                 name: f.name.clone(),
                 ty: fty,
                 align: f.align,
+                inline: false,
             });
         }
         let mut h2 = Vec::with_capacity(a.handlers.len());
@@ -7337,6 +9189,146 @@ pub fn elaborate_module(
         });
     }
 
+    // Pass 1A-dispatch-tables: Validate dispatch table entries against elaborated fn signatures
+    if !m.dispatch_tables.is_empty() {
+        let env_dt = CheckEnv::build(&sig_m, imported);
+        for dt in &m.dispatch_tables {
+            if dt.entries.is_empty() {
+                return Err(format!(
+                    "bedrock [elaborate]: {}: dispatch table `{}` must have at least one entry",
+                    dt.loc, dt.name
+                ));
+            }
+            let mut resolved_entries: Vec<KRef> = Vec::with_capacity(dt.entries.len());
+            let mut sig0: Option<DFn> = None;
+            for (idx, eref) in dt.entries.iter().enumerate() {
+                let Some((cr, decl)) = env_dt.lookup_fn(eref) else {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: dispatch table `{}` entry #{} refers to unknown function `{}`",
+                        dt.loc, dt.name, idx, eref.name
+                    ));
+                };
+                let FnCalleeDecl::Fn(f) = decl else {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: dispatch table `{}` entry #{} (`{}`) must be a `define-fn` (not `export-c` or `import-c`)",
+                        dt.loc, dt.name, idx, cr.name
+                    ));
+                };
+                if f.view_sig().is_some() {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: dispatch table `{}` entry #{} (`{}`) cannot be a `define-view`",
+                        dt.loc, dt.name, idx, cr.name
+                    ));
+                }
+                if !f.forall.is_empty() || !f.regions.is_empty() || !f.ghosts.is_empty() {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: dispatch table `{}` entry #{} (`{}`) must be monomorphic (no #:forall, #:region, or #:ghost)",
+                        dt.loc, dt.name, idx, cr.name
+                    ));
+                }
+                for e in &f.effects {
+                    if let Some((_, ed)) = env_dt.lookup_effect(e) {
+                        if ed.kind != EffectKind::Call {
+                            return Err(format!(
+                                "bedrock [elaborate]: {}: dispatch table `{}` entry #{} (`{}`) cannot use non-#:call effect `{}`",
+                                dt.loc, dt.name, idx, cr.name, ed.name
+                            ));
+                        }
+                    }
+                }
+                if dt.cc_explicit && f.attrs.cc != dt.cc {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: dispatch table `{}` requires calling convention `{:?}`, but entry #{} (`{}`) has `{:?}`",
+                        dt.loc, dt.name, dt.cc, idx, cr.name, f.attrs.cc
+                    ));
+                }
+                if let Some(ref f0) = sig0 {
+                    if f.attrs.cc != f0.attrs.cc {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: dispatch table `{}` entry #{} (`{}`) has calling convention `{:?}`, expected `{:?}` (from entry #0 `{}`)",
+                            dt.loc, dt.name, idx, cr.name, f.attrs.cc, f0.attrs.cc, f0.name
+                        ));
+                    }
+                    if f.attrs.target != f0.attrs.target {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: dispatch table `{}` entry #{} (`{}`) #:target mismatch with entry #0 `{}`",
+                            dt.loc, dt.name, idx, cr.name, f0.name
+                        ));
+                    }
+                    if f.params.len() != f0.params.len() {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: dispatch table `{}` entry #{} (`{}`) has {} param(s), expected {} (from entry #0 `{}`)",
+                            dt.loc, dt.name, idx, cr.name, f.params.len(), f0.params.len(), f0.name
+                        ));
+                    }
+                    let mut rename_ix: HashMap<String, Ix> = HashMap::new();
+                    for (p, p0) in f.params.iter().zip(f0.params.iter()) {
+                        if let Type::Int(w, s) = p0.ty {
+                            if p.name != p0.name {
+                                rename_ix.insert(p.name.clone(), Ix::Var(p0.name.clone(), w, s));
+                            }
+                        }
+                    }
+                    for (pi, (p, p0)) in f.params.iter().zip(f0.params.iter()).enumerate() {
+                        let p_ty_ren = p.ty.subst_ix(&rename_ix);
+                        if p.mode != p0.mode || !type_equal(&p_ty_ren, &p0.ty) {
+                            return Err(format!(
+                                "bedrock [elaborate]: {}: dispatch table `{}` entry #{} (`{}`) param #{} has `{:?} {}`, expected `{:?} {}`",
+                                dt.loc, dt.name, idx, cr.name, pi, p.mode, p.ty, p0.mode, p0.ty
+                            ));
+                        }
+                        if let (Type::Slice(_, la), Type::Slice(_, lb)) = (&p_ty_ren, &p0.ty) {
+                            if la != lb {
+                                return Err(format!(
+                                    "bedrock [elaborate]: {}: dispatch table `{}` entry #{} (`{}`) slice param #{} length `{:?}` does not match entry #0 length `{:?}`",
+                                    dt.loc, dt.name, idx, cr.name, pi, la, lb
+                                ));
+                            }
+                        }
+                    }
+                    let ret_ren = f.ret_ty.subst_ix(&rename_ix);
+                    if !type_equal(&ret_ren, &f0.ret_ty) {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: dispatch table `{}` entry #{} (`{}`) returns `{}`, expected `{}`",
+                            dt.loc, dt.name, idx, cr.name, f.ret_ty, f0.ret_ty
+                        ));
+                    }
+                    if f.effects != f0.effects {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: dispatch table `{}` entry #{} (`{}`) effects do not match entry #0 `{}`",
+                            dt.loc, dt.name, idx, cr.name, f0.name
+                        ));
+                    }
+                    let req_ren: Vec<Ip> = f.requires.iter().map(|r| r.subst_ix(&rename_ix)).collect();
+                    let ens_ren: Vec<Ip> = f.ensures.iter().map(|r| r.subst_ix(&rename_ix)).collect();
+                    if req_ren != f0.requires || ens_ren != f0.ensures {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: dispatch table `{}` entry #{} (`{}`) #:requires/#:ensures must match entry #0 `{}`",
+                            dt.loc, dt.name, idx, cr.name, f0.name
+                        ));
+                    }
+                } else {
+                    sig0 = Some(f.clone());
+                }
+                resolved_entries.push(cr);
+            }
+            let f0 = sig0.unwrap();
+            sig_m.dispatch_tables.push(DDispatchTable {
+                name: dt.name.clone(),
+                cc: f0.attrs.cc,
+                cc_explicit: dt.cc_explicit,
+                entries: resolved_entries,
+                params: f0.params.clone(),
+                ret_ty: f0.ret_ty.clone(),
+                requires: f0.requires.clone(),
+                ensures: f0.ensures.clone(),
+                effects: f0.effects.clone(),
+                target: f0.attrs.target.clone(),
+                loc: dt.loc.clone(),
+            });
+        }
+    }
+
     // Pass 1B: Rebuild env with elaborated signatures & folded consts, then elaborate bodies
     let env1 = CheckEnv::build(&sig_m, imported);
     let mut out = ParsedModule {
@@ -7352,6 +9344,8 @@ pub fn elaborate_module(
         unions: sig_m.unions.clone(),
         effects: sig_m.effects.clone(),
         consts: sig_m.consts.clone(),
+        globals: sig_m.globals.clone(),
+        dispatch_tables: sig_m.dispatch_tables.clone(),
         fns: Vec::with_capacity(sig_m.fns.len()),
         exports_c: Vec::with_capacity(sig_m.exports_c.len()),
         imports_c: sig_m.imports_c.clone(),
@@ -7373,8 +9367,11 @@ pub fn elaborate_module(
         for p in &f.params {
             ctx.bind_var(p.name.clone(), p.mode, p.ty.clone(), false, false);
         }
+        ctx.current_fn = Some(f.clone());
         ctx.fn_ret_ty = Some(FnRetTarget::Typed(f.ret_ty.clone()));
         let body2 = ctx.elab_expr(&f.body, Some(&f.ret_ty))?;
+        let allow_tail = f.view_sig().is_none() && f.regions.is_empty() && f.ghosts.is_empty();
+        check_tail_positions(&body2, allow_tail, !allow_tail, &f.name)?;
         out.fns.push(DFn {
             name: f.name.clone(),
             forall: f.forall.clone(),
@@ -7398,6 +9395,7 @@ pub fn elaborate_module(
         }
         ctx.fn_ret_ty = Some(FnRetTarget::Typed(ex.ret_ty.clone()));
         let body2 = ctx.elab_expr(&ex.body, Some(&ex.ret_ty))?;
+        check_tail_positions(&body2, false, true, &ex.name)?;
         out.exports_c.push(DExportC {
             name: ex.name.clone(),
             params: ex.params.clone(),
@@ -7424,6 +9422,7 @@ pub fn elaborate_module(
             }
             ctx.fn_ret_ty = Some(FnRetTarget::Typed(h.ret_ty.clone()));
             let body2 = ctx.elab_expr(&h.body, Some(&h.ret_ty))?;
+            check_tail_positions(&body2, false, true, &h.msg_name)?;
             ehandlers.push(DActorOn {
                 msg_name: h.msg_name.clone(),
                 params: h.params.clone(),
@@ -7445,6 +9444,7 @@ pub fn elaborate_module(
         let mut ctx = ElabCtx::new(&env1);
         ctx.fn_ret_ty = Some(FnRetTarget::Test);
         let body2 = ctx.elab_expr(&t.body, None)?;
+        check_tail_positions(&body2, false, true, &t.name)?;
         let bty = body2.ty_ref();
         if !matches!(bty, Type::Bool | Type::Unit | Type::Never) {
             return Err(format!(
@@ -7461,4 +9461,412 @@ pub fn elaborate_module(
 
     let env2 = CheckEnv::build(&out, imported);
     Ok((out, env2))
+}
+
+fn check_tail_positions(
+    e: &Expr,
+    in_tail: bool,
+    in_barrier: bool,
+    fn_name: &str,
+) -> Result<(), String> {
+    match &e.kind {
+        ExprKind::TailCall { callee, args, .. } => {
+            if !in_tail || in_barrier {
+                return Err(format!(
+                    "bedrock [elaborate]: {}: `tail-call` to `{}` must appear in strict tail position of `{}` (not inside an expression, defer, handle, arena, epoch, or closure)",
+                    e.loc, callee.name, fn_name
+                ));
+            }
+            for a in args {
+                check_tail_positions(a, false, in_barrier, fn_name)?;
+            }
+            Ok(())
+        }
+        ExprKind::Dispatch {
+            table,
+            index,
+            args,
+            tail,
+        } => {
+            if *tail && (!in_tail || in_barrier) {
+                return Err(format!(
+                    "bedrock [elaborate]: {}: `tail-dispatch` on `{}` must appear in strict tail position of `{}` (not inside an expression, defer, handle, arena, epoch, or closure)",
+                    e.loc, table.name, fn_name
+                ));
+            }
+            check_tail_positions(index, false, in_barrier, fn_name)?;
+            for a in args {
+                check_tail_positions(a, false, in_barrier, fn_name)?;
+            }
+            Ok(())
+        }
+        ExprKind::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            check_tail_positions(cond, false, in_barrier, fn_name)?;
+            check_tail_positions(then_br, in_tail, in_barrier, fn_name)?;
+            check_tail_positions(else_br, in_tail, in_barrier, fn_name)
+        }
+        ExprKind::Switch {
+            target,
+            arms,
+            default,
+        } => {
+            check_tail_positions(target, false, in_barrier, fn_name)?;
+            for arm in arms {
+                check_tail_positions(&arm.body, in_tail, in_barrier, fn_name)?;
+            }
+            check_tail_positions(default, in_tail, in_barrier, fn_name)
+        }
+        ExprKind::Match { target, arms, .. } => {
+            check_tail_positions(target, false, in_barrier, fn_name)?;
+            for arm in arms {
+                check_tail_positions(&arm.body, in_tail, in_barrier, fn_name)?;
+            }
+            Ok(())
+        }
+        ExprKind::Begin(es) => {
+            for (i, sub) in es.iter().enumerate() {
+                let last = i + 1 == es.len();
+                check_tail_positions(sub, in_tail && last, in_barrier, fn_name)?;
+            }
+            Ok(())
+        }
+        ExprKind::Let { bindings, body, .. } => {
+            for b in bindings {
+                check_tail_positions(&b.init, false, in_barrier, fn_name)?;
+            }
+            check_tail_positions(body, in_tail, in_barrier, fn_name)
+        }
+        ExprKind::LetView { view, body, .. } => {
+            match view {
+                ViewExpr::Field(t, _)
+                | ViewExpr::ArraySlice(t)
+                | ViewExpr::BoxDeref(t)
+                | ViewExpr::SharedDeref(t)
+                | ViewExpr::InDeref(t)
+                | ViewExpr::MaybeUninitDeref(t)
+                | ViewExpr::Alias(t) => check_tail_positions(t, false, in_barrier, fn_name)?,
+                ViewExpr::StaticRef(_) => {}
+                ViewExpr::SliceAt(a, b) | ViewExpr::SplitAt(a, b) => {
+                    check_tail_positions(a, false, in_barrier, fn_name)?;
+                    check_tail_positions(b, false, in_barrier, fn_name)?;
+                }
+                ViewExpr::SubSlice(a, b, c) => {
+                    check_tail_positions(a, false, in_barrier, fn_name)?;
+                    check_tail_positions(b, false, in_barrier, fn_name)?;
+                    check_tail_positions(c, false, in_barrier, fn_name)?;
+                }
+            }
+            check_tail_positions(body, in_tail, in_barrier, fn_name)
+        }
+        ExprKind::Unsafe(inner) => check_tail_positions(inner, in_tail, in_barrier, fn_name),
+        ExprKind::Return(val) => check_tail_positions(val, !in_barrier, in_barrier, fn_name),
+        // Non-tail barriers: cleanups/handlers/frames must execute after the body returns.
+        ExprKind::Defer { cleanup, body } => {
+            check_tail_positions(cleanup, false, true, fn_name)?;
+            check_tail_positions(body, false, true, fn_name)
+        }
+        ExprKind::Handle { body, clauses } => {
+            check_tail_positions(body, false, true, fn_name)?;
+            for c in clauses {
+                check_tail_positions(&c.body, false, true, fn_name)?;
+            }
+            Ok(())
+        }
+        ExprKind::WithArena { body, .. } | ExprKind::WithEpoch(body) => {
+            check_tail_positions(body, false, true, fn_name)
+        }
+        ExprKind::Lambda { body, .. } => check_tail_positions(body, false, true, fn_name),
+        ExprKind::LetViewCall { args, body, .. } => {
+            for a in args {
+                check_tail_positions(a, false, in_barrier, fn_name)?;
+            }
+            check_tail_positions(body, false, true, fn_name)
+        }
+        ExprKind::ViewJoin {
+            view_body,
+            cont_body,
+            ..
+        } => {
+            check_tail_positions(view_body, false, true, fn_name)?;
+            check_tail_positions(cont_body, false, true, fn_name)
+        }
+        ExprKind::ViewYield { args, .. }
+        | ExprKind::Call { args, .. }
+        | ExprKind::Prim { args, .. }
+        | ExprKind::Perform { args, .. }
+        | ExprKind::Recur { args, .. }
+        | ExprKind::ActorSend { args, .. }
+        | ExprKind::ActorAsk { args, .. } => {
+            if let ExprKind::ActorSend { actor, .. } | ExprKind::ActorAsk { actor, .. } = &e.kind {
+                check_tail_positions(actor, false, in_barrier, fn_name)?;
+            }
+            for a in args {
+                check_tail_positions(a, false, in_barrier, fn_name)?;
+            }
+            Ok(())
+        }
+        ExprKind::StructMake { field_exprs, .. }
+        | ExprKind::UnionMake { field_exprs, .. }
+        | ExprKind::ArrayMake(field_exprs)
+        | ExprKind::ActorSpawn {
+            inits: field_exprs, ..
+        } => {
+            for a in field_exprs {
+                check_tail_positions(a, false, in_barrier, fn_name)?;
+            }
+            Ok(())
+        }
+        ExprKind::Field { target, .. }
+        | ExprKind::ArrayRepeat { val: target, .. }
+        | ExprKind::Break { expr: target, .. } => {
+            check_tail_positions(target, false, in_barrier, fn_name)
+        }
+        ExprKind::SetField { target, val, .. } => {
+            check_tail_positions(target, false, in_barrier, fn_name)?;
+            check_tail_positions(val, false, in_barrier, fn_name)
+        }
+        ExprKind::ArrayRef { target, index } | ExprKind::SliceRef { target, index } => {
+            check_tail_positions(target, false, in_barrier, fn_name)?;
+            check_tail_positions(index, false, in_barrier, fn_name)
+        }
+        ExprKind::ArraySet { target, index, val } | ExprKind::SliceSet { target, index, val } => {
+            check_tail_positions(target, false, in_barrier, fn_name)?;
+            check_tail_positions(index, false, in_barrier, fn_name)?;
+            check_tail_positions(val, false, in_barrier, fn_name)
+        }
+        ExprKind::ForIndex { bound, body, .. } => {
+            check_tail_positions(bound, false, in_barrier, fn_name)?;
+            check_tail_positions(body, false, in_barrier, fn_name)
+        }
+        ExprKind::Loop { bindings, body, .. } => {
+            for b in bindings {
+                check_tail_positions(&b.init, false, in_barrier, fn_name)?;
+            }
+            check_tail_positions(body, false, in_barrier, fn_name)
+        }
+        ExprKind::Var { .. }
+        | ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Unit
+        | ExprKind::Assert(_)
+        | ExprKind::SizeOf(_)
+        | ExprKind::StructMakeNamed { .. }
+        | ExprKind::StaticRef { .. }
+        | ExprKind::TlsGet { .. }
+        | ExprKind::CfnRef { .. } => Ok(()),
+        ExprKind::TlsSet { val, .. } => check_tail_positions(val, false, in_barrier, fn_name),
+    }
+}
+
+fn is_valid_cfn_param_ty(ty: &Type, allow_var: bool) -> bool {
+    match ty {
+        Type::Int(_, _) | Type::Bool | Type::F64 | Type::Ptr(_) | Type::CFn(_, _) => true,
+        Type::Var(_) => allow_var,
+        _ => false,
+    }
+}
+
+fn is_valid_cfn_ret_ty(ty: &Type, allow_var: bool) -> bool {
+    matches!(ty, Type::Unit) || is_valid_cfn_param_ty(ty, allow_var)
+}
+
+fn is_valid_static_zero_field_ty(
+    ty: &Type,
+    env: &CheckEnv,
+    vis: &mut HashSet<KRef>,
+) -> bool {
+    match ty {
+        Type::AtomicU64 | Type::AtomicPtr(_) => true,
+        Type::Array(elem, _) => is_valid_static_zero_field_ty(elem, env, vis),
+        Type::Struct(r, targs) => {
+            let Some((cr, sd)) = env.lookup_struct(r) else {
+                return false;
+            };
+            if sd.layout != StructLayoutKind::C || !sd.static_zero {
+                return false;
+            }
+            if !vis.insert(cr.clone()) {
+                return true;
+            }
+            let tenv: HashMap<String, Type> = sd
+                .forall
+                .iter()
+                .cloned()
+                .zip(targs.iter().cloned())
+                .collect();
+            let ok = sd
+                .fields
+                .iter()
+                .all(|f| is_valid_static_zero_field_ty(&f.ty.subst_types(&tenv), env, vis));
+            vis.remove(&cr);
+            ok
+        }
+        _ => false,
+    }
+}
+
+fn is_valid_static_type(ty: &Type, env: &CheckEnv, vis: &mut HashSet<KRef>) -> bool {
+    match ty {
+        Type::AtomicU64 | Type::AtomicPtr(_) => true,
+        Type::Array(elem, _) => is_valid_static_type(elem, env, vis),
+        Type::Struct(r, targs) => {
+            let Some((cr, sd)) = env.lookup_struct(r) else {
+                return false;
+            };
+            if sd.layout != StructLayoutKind::C {
+                return false;
+            }
+            if sd.drop_fn.is_some() && !sd.static_zero {
+                return false;
+            }
+            if !vis.insert(cr.clone()) {
+                return true;
+            }
+            let tenv: HashMap<String, Type> = sd
+                .forall
+                .iter()
+                .cloned()
+                .zip(targs.iter().cloned())
+                .collect();
+            let ok = sd
+                .fields
+                .iter()
+                .all(|f| is_valid_static_type(&f.ty.subst_types(&tenv), env, vis));
+            vis.remove(&cr);
+            ok
+        }
+        _ => false,
+    }
+}
+
+fn make_static_zero_expr(ty: &Type, env: &CheckEnv, loc: &Loc) -> Result<Expr, String> {
+    match ty {
+        Type::AtomicU64 => Ok(Expr::new(
+            ExprKind::Prim {
+                op: "atomic-u64-new".to_string(),
+                type_arg: None,
+                order: None,
+                args: vec![Expr::new(ExprKind::Int(0), Some(Type::U64), loc.clone())],
+            },
+            Some(Type::AtomicU64),
+            loc.clone(),
+        )),
+        Type::AtomicPtr(elem) => Ok(Expr::new(
+            ExprKind::Prim {
+                op: "atomic-ptr-new".to_string(),
+                type_arg: None,
+                order: None,
+                args: vec![Expr::new(
+                    ExprKind::Prim {
+                        op: "null-ptr".to_string(),
+                        type_arg: Some((**elem).clone()),
+                        order: None,
+                        args: Vec::new(),
+                    },
+                    Some(Type::Ptr(elem.clone())),
+                    loc.clone(),
+                )],
+            },
+            Some(ty.clone()),
+            loc.clone(),
+        )),
+        Type::Array(elem, count) => {
+            let zv = make_static_zero_expr(elem, env, loc)?;
+            Ok(Expr::new(
+                ExprKind::ArrayRepeat {
+                    val: Box::new(zv),
+                    count: *count,
+                },
+                Some(ty.clone()),
+                loc.clone(),
+            ))
+        }
+        Type::Struct(r, targs) => {
+            let (cr, sd) = env.lookup_struct(r).ok_or_else(|| {
+                format!(
+                    "bedrock [elaborate]: {}: unknown struct `{}` in static initializer",
+                    loc, r.name
+                )
+            })?;
+            let tenv: HashMap<String, Type> = sd
+                .forall
+                .iter()
+                .cloned()
+                .zip(targs.iter().cloned())
+                .collect();
+            let mut fs = Vec::with_capacity(sd.fields.len());
+            for f in &sd.fields {
+                let fty = f.ty.subst_types(&tenv);
+                fs.push(make_static_zero_expr(&fty, env, loc)?);
+            }
+            Ok(Expr::new(
+                ExprKind::StructMake {
+                    struct_ref: cr,
+                    type_args: targs.clone(),
+                    field_exprs: fs,
+                    union_field: None,
+                },
+                Some(ty.clone()),
+                loc.clone(),
+            ))
+        }
+        _ => Err(format!(
+            "bedrock [elaborate]: {}: unsupported zero-init static type `{}`",
+            loc, ty
+        )),
+    }
+}
+
+fn type_contains_atomic(ty: &Type, env: &CheckEnv, vis: &mut HashSet<KRef>) -> bool {
+    match ty {
+        Type::AtomicU64 | Type::AtomicPtr(_) => true,
+        Type::Array(e, _) | Type::MaybeUninit(e) => type_contains_atomic(e, env, vis),
+        Type::Struct(r, targs) => {
+            let Some((cr, sd)) = env.lookup_struct(r) else {
+                return false;
+            };
+            if !vis.insert(cr.clone()) {
+                return false;
+            }
+            let tenv: HashMap<String, Type> = sd
+                .forall
+                .iter()
+                .cloned()
+                .zip(targs.iter().cloned())
+                .collect();
+            let has = sd
+                .fields
+                .iter()
+                .any(|f| type_contains_atomic(&f.ty.subst_types(&tenv), env, vis));
+            vis.remove(&cr);
+            has
+        }
+        Type::Union(r, targs) => {
+            let Some((cr, ud)) = env.lookup_union(r) else {
+                return false;
+            };
+            if !vis.insert(cr.clone()) {
+                return false;
+            }
+            let tenv: HashMap<String, Type> = ud
+                .forall
+                .iter()
+                .cloned()
+                .zip(targs.iter().cloned())
+                .collect();
+            let has = ud.variants.iter().any(|v| {
+                v.fields
+                    .iter()
+                    .any(|f| type_contains_atomic(&f.ty.subst_types(&tenv), env, vis))
+            });
+            vis.remove(&cr);
+            has
+        }
+        _ => false,
+    }
 }

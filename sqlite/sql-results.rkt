@@ -30,7 +30,7 @@
   (vec-into-boxed-slice (vec-new #:types (SqlResultCell))))
 
 (define-fn (sql-number-cell [v : BvCell]) -> SqlResultCell #:inline always
-  (SqlResultCell (field v tag) #f (field v subtype) #f (field v ival) (field v fval)
+  (SqlResultCell (field v tag) #f (field v subtype) #f (val-num-of (field v tag) (field v ival) (field v fval))
                  (vec-into-boxed-slice (vec-new #:types (u8)))))
 
 ;; Initialize every slot before lending the row to an expression evaluator.

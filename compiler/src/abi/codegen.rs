@@ -2449,11 +2449,50 @@ fn emit_function<'a>(
             fe.set_dbg_loc(&blk.term_loc);
             match &blk.term {
                 Terminator::Return(e) => {
+                    if fe.sret {
+                        if let AbiExpr::Call { target, args, ty } = e {
+                            if ty.is_aggregate() {
+                                let mut avals = Vec::with_capacity(args.len());
+                                let mut atys = Vec::with_capacity(args.len());
+                                for a in args {
+                                    atys.push(a.ty());
+                                    avals.push(fe.emit_expr(a));
+                                }
+                                if !fe.terminated {
+                                    let (gref, is_fastcc) = fe.ue.ref_fn(target);
+                                    let cc = if is_fastcc { "fastcc " } else { "" };
+                                    let use_c_ext = !is_fastcc
+                                        && triple_uses_c_small_int_ext(&fe.ue.opts.triple);
+                                    let mut arg_parts: Vec<String> = atys
+                                        .iter()
+                                        .zip(avals.iter())
+                                        .map(|(t, v)| {
+                                            format!(
+                                                "{}{} {}",
+                                                llvm_scalar_ty(t),
+                                                abi_c_ext_param_suffix(t, use_c_ext),
+                                                v
+                                            )
+                                        })
+                                        .collect();
+                                    arg_parts.push("ptr %__sret".to_string());
+                                    fe.emit(format!(
+                                        "call {}void {}({})",
+                                        cc,
+                                        gref,
+                                        arg_parts.join(", ")
+                                    ));
+                                    fe.emit_term("ret void".to_string());
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     let v = fe.emit_expr(e);
                     if !fe.terminated {
                         if fe.sret {
                             let (sz, al) = fe.ue.prog.type_layout(&f.ret);
-                            if sz > 0 {
+                            if sz > 0 && v != "%__sret" {
                                 fe.emit_memcpy("%__sret", &v, sz, al);
                             }
                             fe.emit_term("ret void".to_string());

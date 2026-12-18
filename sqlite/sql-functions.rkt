@@ -3,17 +3,43 @@
 ;; Function registration belongs to the connection. The application owns
 ;; native procedure addresses. The registry owns their lifetime tokens
 ;; and never lends a pointer into a growable vector to application code.
-(require bedrock/std/vec "bytes.rkt" (only-in "sql-text.rkt" slice-cmp-nocase))
+(require bedrock/std/vec "bytes.rkt"
+         (only-in "sql-text.rkt" slice-cmp-nocase)
+         (only-in "funcs.rkt" sql-fn-id-from-slice))
 (provide SqlFunctions sql-functions sql-function-index sql-function?
+         sql-functions-builtin-mask
          sql-function-edit! sql-function-enter! sql-function-leave! sql-functions-close!)
 
 (define-struct SqlFunction #:forall (T) #:layout c
   [name : Bytes] [argc : i32] [flags : i32] [aggregate : bool] [value : T])
 (define-struct SqlFunctions #:forall (T) #:layout c
-  [entries : (Vec (SqlFunction T))] [active : u64] [closed : bool])
+  [entries : (Vec (SqlFunction T))] [active : u64] [closed : bool] [builtin-mask : u64])
 
 (define-fn (sql-functions #:forall (T)) -> (SqlFunctions T)
-  (SqlFunctions (vec-new #:types ((SqlFunction T))) 0 #f))
+  (SqlFunctions (vec-new #:types ((SqlFunction T))) 0 #f 0))
+
+(define-fn (sql-functions-builtin-mask #:forall (T) [r : (Ref (SqlFunctions T))]) -> u64
+  #:inline always
+  (field r builtin-mask))
+
+;; Bit `id` (1..63) marks a registered scalar UDF matching built-in `sql-fn-id-from-slice`.
+;; Bit 0 marks any registered non-builtin scalar UDF (`id == 0` or `>= 64`).
+(define-fn (recompute-builtin-mask! #:forall (T) [r : (Mut (SqlFunctions T))]) -> Unit
+  (let ([mask
+         (with-view ([entries r -> entries])
+           (let-view ([(xs len) (vec-slice entries)])
+             (loop ([i : u64 0] [m : u64 0]) #:invariant (<= i len)
+               (if (>= i len) m
+                   (let ([bit : u64
+                          (let-view ([f (slice-at xs i)])
+                            (if (field f aggregate)
+                                0
+                                (with-view ([key f -> name])
+                                  (let-view ([(s n) (bytes-slice key)])
+                                    (let ([id (sql-fn-id-from-slice s n)])
+                                      (if (< id 64) (shl 1 (zext u64 id)) 1))))))])
+                     (recur (+! i 1) (bitor m bit)))))))])
+    (set-field! r builtin-mask mask)))
 
 ;; Definition and removal match the exact arity regardless of callback
 ;; kind. Invocation chooses the exact arity before checking the kind.
@@ -84,6 +110,7 @@
          (match (vec-pop! xs)
            [(VecSome old) (retire (replace-field! old value (empty)))]
            [(VecNone) (void)])])))
+  (recompute-builtin-mask! r)
   0)
 
 ;; Copy only the invocation data into the caller's frame. The vector
@@ -108,4 +135,5 @@
 (define-fn (sql-functions-close! #:forall (T) [r : (Mut (SqlFunctions T))]
                                  [retired : (Mut (SqlFunctions T))]) -> Unit
   (set-field! r closed #t)
+  (set-field! r builtin-mask 0)
   (set-field! retired entries (replace-field! r entries (vec-new #:types ((SqlFunction T))))))

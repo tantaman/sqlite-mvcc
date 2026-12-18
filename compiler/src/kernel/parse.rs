@@ -29,6 +29,8 @@ pub struct ParsedModule {
     pub unions: Vec<DUnion>,
     pub effects: Vec<DEffect>,
     pub consts: Vec<DConst>,
+    pub globals: Vec<DGlobal>,
+    pub dispatch_tables: Vec<DDispatchTable>,
     pub fns: Vec<DFn>,
     pub exports_c: Vec<DExportC>,
     pub imports_c: Vec<DImportC>,
@@ -59,6 +61,10 @@ const UNSAFE_FORMS: &[&str] = &[
     "ptr-realloc!",
     "ptr-free!",
     "ptr-drop!",
+    "maybe-uninit-deref",
+    "maybe-uninit-take!",
+    "maybe-uninit-drop-in-place!",
+    "cfn-call",
 ];
 
 const TYPED_PRIMS: &[&str] = &[
@@ -79,6 +85,7 @@ const TYPED_PRIMS: &[&str] = &[
     "simd-make",
     "simd-load",
     "simd-bitcast",
+    "maybe-uninit-uninit",
 ];
 
 const ATOMIC_ORDER_OPS: &[&str] = &[
@@ -208,6 +215,13 @@ const SAFE_PRIMS: &[&str] = &[
     "box-new",
     "box-unbox",
     "box-deref",
+    "maybe-uninit-uninit",
+    "maybe-uninit-new",
+    "maybe-uninit-write!",
+    "maybe-uninit-take!",
+    "maybe-uninit-drop-in-place!",
+    "cfn-null",
+    "cfn-null?",
     "share",
     "shared-clone",
     "shared-ref-count",
@@ -241,6 +255,8 @@ const BUILTIN_VIEWS: &[&str] = &[
     "box-deref",
     "shared-deref",
     "in-deref",
+    "maybe-uninit-deref",
+    "static-ref",
 ];
 
 // CPU feature helpers imported from ast::*
@@ -401,6 +417,8 @@ pub struct ImportedSymbols {
     pub variants: HashMap<String, (KRef, String)>, // variant tag -> (union_ref, tag)
     pub effects: HashMap<String, KRef>,
     pub consts: HashMap<String, KRef>,
+    pub globals: HashMap<String, KRef>,
+    pub dispatch_tables: HashMap<String, KRef>,
     pub fns: HashMap<String, KRef>,
     pub actors: HashMap<String, KRef>,
 }
@@ -413,6 +431,8 @@ impl ImportedSymbols {
             variants: HashMap::new(),
             effects: HashMap::new(),
             consts: HashMap::new(),
+            globals: HashMap::new(),
+            dispatch_tables: HashMap::new(),
             fns: HashMap::new(),
             actors: HashMap::new(),
         }
@@ -440,6 +460,12 @@ impl ImportedSymbols {
         for (k, v) in &other.consts {
             self.consts.insert(k.clone(), v.clone());
         }
+        for (k, v) in &other.globals {
+            self.globals.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &other.dispatch_tables {
+            self.dispatch_tables.insert(k.clone(), v.clone());
+        }
         for (k, v) in &other.fns {
             self.fns.insert(k.clone(), v.clone());
         }
@@ -466,6 +492,12 @@ impl ImportedSymbols {
             if let Some(r) = self.consts.get(orig) {
                 out.consts.insert(local.clone(), r.clone());
             }
+            if let Some(r) = self.globals.get(orig) {
+                out.globals.insert(local.clone(), r.clone());
+            }
+            if let Some(r) = self.dispatch_tables.get(orig) {
+                out.dispatch_tables.insert(local.clone(), r.clone());
+            }
             if let Some(r) = self.fns.get(orig) {
                 out.fns.insert(local.clone(), r.clone());
             }
@@ -483,6 +515,8 @@ impl ImportedSymbols {
         out.variants.retain(|k, _| !excluded.contains(k));
         out.effects.retain(|k, _| !excluded.contains(k));
         out.consts.retain(|k, _| !excluded.contains(k));
+        out.globals.retain(|k, _| !excluded.contains(k));
+        out.dispatch_tables.retain(|k, _| !excluded.contains(k));
         out.fns.retain(|k, _| !excluded.contains(k));
         out.actors.retain(|k, _| !excluded.contains(k));
         out
@@ -505,6 +539,13 @@ impl ImportedSymbols {
         for (k, v) in &self.consts {
             out.consts.insert(format!("{}{}", prefix, k), v.clone());
         }
+        for (k, v) in &self.globals {
+            out.globals.insert(format!("{}{}", prefix, k), v.clone());
+        }
+        for (k, v) in &self.dispatch_tables {
+            out.dispatch_tables
+                .insert(format!("{}{}", prefix, k), v.clone());
+        }
         for (k, v) in &self.fns {
             out.fns.insert(format!("{}{}", prefix, k), v.clone());
         }
@@ -522,6 +563,8 @@ impl ImportedSymbols {
             out.variants.remove(orig);
             out.effects.remove(orig);
             out.consts.remove(orig);
+            out.globals.remove(orig);
+            out.dispatch_tables.remove(orig);
             out.fns.remove(orig);
             out.actors.remove(orig);
         }
@@ -540,6 +583,12 @@ impl ImportedSymbols {
             }
             if let Some(r) = self.consts.get(orig) {
                 out.consts.insert(local.clone(), r.clone());
+            }
+            if let Some(r) = self.globals.get(orig) {
+                out.globals.insert(local.clone(), r.clone());
+            }
+            if let Some(r) = self.dispatch_tables.get(orig) {
+                out.dispatch_tables.insert(local.clone(), r.clone());
             }
             if let Some(r) = self.fns.get(orig) {
                 out.fns.insert(local.clone(), r.clone());
@@ -583,6 +632,18 @@ impl ImportedSymbols {
             if exported(&c.name) {
                 self.consts
                     .insert(c.name.clone(), KRef::qualified(&m.mod_path, &c.name));
+            }
+        }
+        for g in &m.globals {
+            if exported(&g.name) {
+                self.globals
+                    .insert(g.name.clone(), KRef::qualified(&m.mod_path, &g.name));
+            }
+        }
+        for dt in &m.dispatch_tables {
+            if exported(&dt.name) {
+                self.dispatch_tables
+                    .insert(dt.name.clone(), KRef::qualified(&m.mod_path, &dt.name));
             }
         }
         for f in &m.fns {
@@ -1277,6 +1338,8 @@ struct ModParser<'a> {
     local_variants: HashMap<String, KRef>,
     local_effects: HashSet<String>,
     local_consts: HashSet<String>,
+    local_globals: HashSet<String>,
+    local_dispatch_tables: HashSet<String>,
     local_fns: HashSet<String>,
     local_actors: HashSet<String>,
 }
@@ -1348,6 +1411,8 @@ fn parse_module_decls(
         local_variants: HashMap::new(),
         local_effects: HashSet::new(),
         local_consts: HashSet::new(),
+        local_globals: HashSet::new(),
+        local_dispatch_tables: HashSet::new(),
         local_fns: HashSet::new(),
         local_actors: HashSet::new(),
     };
@@ -1399,6 +1464,37 @@ fn parse_module_decls(
                     mp.local_consts.insert(n.to_string());
                 }
             }
+            "define-enum" => {
+                // (define-enum [Name] : Type item ...)
+                let items_start = if xs.get(1).and_then(|x| x.as_sym()) == Some(":") {
+                    3
+                } else if xs.get(2).and_then(|x| x.as_sym()) == Some(":") {
+                    4
+                } else {
+                    xs.len()
+                };
+                if items_start <= xs.len() {
+                    for item in &xs[items_start..] {
+                        if let Some(n) = item.as_sym() {
+                            mp.local_consts.insert(n.to_string());
+                        } else if let Some(pair) = item.as_list() {
+                            if let Some(n) = pair.first().and_then(|x| x.as_sym()) {
+                                mp.local_consts.insert(n.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            "define-static" | "define-thread-local" => {
+                if let Some(n) = xs.get(1).and_then(|x| x.as_sym()) {
+                    mp.local_globals.insert(n.to_string());
+                }
+            }
+            "define-dispatch-table" => {
+                if let Some(n) = xs.get(1).and_then(|x| x.as_sym()) {
+                    mp.local_dispatch_tables.insert(n.to_string());
+                }
+            }
             "define-fn" | "define-view" | "export-c" => {
                 if let Some(hl) = xs.get(1).and_then(|x| x.as_list()) {
                     if let Some(n) = hl.first().and_then(|x| x.as_sym()) {
@@ -1430,6 +1526,8 @@ fn parse_module_decls(
     let mut unions = Vec::new();
     let mut effects = Vec::new();
     let mut consts = Vec::new();
+    let mut globals = Vec::new();
+    let mut dispatch_tables = Vec::new();
     let mut fns = Vec::new();
     let mut exports_c = Vec::new();
     let mut imports_c = Vec::new();
@@ -1446,6 +1544,14 @@ fn parse_module_decls(
             "define-union" => unions.push(mp.parse_define_union(xs, &f.loc)?),
             "define-effect" => effects.push(mp.parse_define_effect(xs, &f.loc)?),
             "define-const" => consts.push(mp.parse_define_const(xs, &f.loc)?),
+            "define-enum" => consts.extend(mp.parse_define_enum(xs, &f.loc)?),
+            "define-static" => globals.push(mp.parse_define_global(xs, GlobalScope::Static, &f.loc)?),
+            "define-thread-local" => {
+                globals.push(mp.parse_define_global(xs, GlobalScope::ThreadLocal, &f.loc)?)
+            }
+            "define-dispatch-table" => {
+                dispatch_tables.push(mp.parse_define_dispatch_table(xs, &f.loc)?)
+            }
             "define-fn" => fns.push(mp.parse_define_fn(xs, &f.loc)?),
             "define-view" => fns.push(mp.parse_define_view(xs, &f.loc)?),
             "export-c" => exports_c.push(mp.parse_export_c(xs, &f.loc)?),
@@ -1488,6 +1594,16 @@ fn parse_module_decls(
         local_all
             .consts
             .insert(c.clone(), KRef::qualified(mod_path, c));
+    }
+    for g in &mp.local_globals {
+        local_all
+            .globals
+            .insert(g.clone(), KRef::qualified(mod_path, g));
+    }
+    for dt in &mp.local_dispatch_tables {
+        local_all
+            .dispatch_tables
+            .insert(dt.clone(), KRef::qualified(mod_path, dt));
     }
     for f in &mp.local_fns {
         local_all
@@ -1555,6 +1671,20 @@ fn parse_module_decls(
             reexports.consts.insert(ext.clone(), r.clone());
         }
     }
+    for (ext, r) in &exported_syms.globals {
+        if r.mod_path.as_deref() == Some(mod_path) && ext == &r.name {
+            provides_set.insert(ext.clone());
+        } else {
+            reexports.globals.insert(ext.clone(), r.clone());
+        }
+    }
+    for (ext, r) in &exported_syms.dispatch_tables {
+        if r.mod_path.as_deref() == Some(mod_path) && ext == &r.name {
+            provides_set.insert(ext.clone());
+        } else {
+            reexports.dispatch_tables.insert(ext.clone(), r.clone());
+        }
+    }
     for (ext, r) in &exported_syms.fns {
         if r.mod_path.as_deref() == Some(mod_path) && ext == &r.name {
             provides_set.insert(ext.clone());
@@ -1585,6 +1715,8 @@ fn parse_module_decls(
         unions,
         effects,
         consts,
+        globals,
+        dispatch_tables,
         fns,
         exports_c,
         imports_c,
@@ -1666,6 +1798,112 @@ impl<'a> ModParser<'a> {
         }
     }
 
+    fn resolve_global(&self, name: &str) -> Option<KRef> {
+        if self.local_globals.contains(name) {
+            Some(KRef::qualified(self.mod_path, name))
+        } else {
+            self.imp.globals.get(name).cloned()
+        }
+    }
+
+    fn resolve_dispatch_table(&self, name: &str) -> Option<KRef> {
+        if self.local_dispatch_tables.contains(name) {
+            Some(KRef::qualified(self.mod_path, name))
+        } else {
+            self.imp.dispatch_tables.get(name).cloned()
+        }
+    }
+
+    fn parse_define_dispatch_table(
+        &self,
+        xs: &[SExpr],
+        loc: &Loc,
+    ) -> Result<DDispatchTable, String> {
+        // (define-dispatch-table Name [#:cc preserve-none|fast] (fn0 fn1 ...))
+        if xs.len() < 3 {
+            return Err(format!(
+                "bedrock [parse]: {}: expected (define-dispatch-table Name [#:cc ...] (fn0 ...))",
+                loc
+            ));
+        }
+        let name = xs[1]
+            .as_sym()
+            .ok_or_else(|| {
+                format!(
+                    "bedrock [parse]: {}: define-dispatch-table expects name symbol",
+                    xs[1].loc
+                )
+            })?
+            .to_string();
+        let mut cc = CallConv::Default;
+        let mut cc_explicit = false;
+        let mut idx = 2usize;
+        if xs.get(idx).and_then(|x| x.as_kw()) == Some("cc") {
+            let cc_sym = xs
+                .get(idx + 1)
+                .and_then(|x| x.as_sym())
+                .ok_or_else(|| {
+                    format!(
+                        "bedrock [parse]: {}: #:cc requires `preserve-none` or `fast`",
+                        xs[idx].loc
+                    )
+                })?;
+            cc = match cc_sym {
+                "preserve-none" => CallConv::PreserveNone,
+                "fast" => CallConv::Default,
+                _ => {
+                    return Err(format!(
+                        "bedrock [parse]: {}: unknown calling convention `{}` (expected `preserve-none` or `fast`)",
+                        xs[idx + 1].loc, cc_sym
+                    ))
+                }
+            };
+            cc_explicit = true;
+            idx += 2;
+        }
+        if idx + 1 != xs.len() {
+            return Err(format!(
+                "bedrock [parse]: {}: malformed define-dispatch-table `{}` (expected entry list)",
+                loc, name
+            ));
+        }
+        let entry_list = xs[idx].as_list().ok_or_else(|| {
+            format!(
+                "bedrock [parse]: {}: define-dispatch-table `{}` expects parenthesized list of function names",
+                xs[idx].loc, name
+            )
+        })?;
+        if entry_list.is_empty() {
+            return Err(format!(
+                "bedrock [parse]: {}: define-dispatch-table `{}` must have at least one entry",
+                loc, name
+            ));
+        }
+        let mut entries = Vec::with_capacity(entry_list.len());
+        for item in entry_list {
+            let fn_sym = item.as_sym().ok_or_else(|| {
+                format!(
+                    "bedrock [parse]: {}: dispatch table entry must be a function name",
+                    item.loc
+                )
+            })?;
+            entries.push(self.resolve_fn(fn_sym));
+        }
+        Ok(DDispatchTable {
+            name,
+            cc,
+            cc_explicit,
+            entries,
+            params: Vec::new(),
+            ret_ty: Type::Unit,
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            effects: Vec::new(),
+            target: Vec::new(),
+            loc: loc.clone(),
+        })
+    }
+
     fn parse_align_val(&self, x: &SExpr) -> Result<usize, String> {
         let n = x.as_int().ok_or_else(|| {
             format!(
@@ -1695,6 +1933,18 @@ impl<'a> ModParser<'a> {
                 name: name.to_string(),
                 ty,
                 align: None,
+                inline: false,
+            })
+        } else if fl.len() == 4 && fl[1].as_sym() == Some(":") && fl[3].as_kw() == Some("inline") {
+            let name = fl[0]
+                .as_sym()
+                .ok_or_else(|| format!("bedrock [parse]: {}: expected field name", fl[0].loc))?;
+            let ty = self.parse_type(&fl[2], pctx)?;
+            Ok(KField {
+                name: name.to_string(),
+                ty,
+                align: None,
+                inline: true,
             })
         } else if fl.len() == 5 && fl[1].as_sym() == Some(":") && fl[3].as_kw() == Some("align") {
             let name = fl[0]
@@ -1706,10 +1956,11 @@ impl<'a> ModParser<'a> {
                 name: name.to_string(),
                 ty,
                 align: Some(al),
+                inline: false,
             })
         } else {
             Err(format!(
-                "bedrock [parse]: {}: expected field [name : type] or [name : type #:align N]",
+                "bedrock [parse]: {}: expected field [name : type], [name : type #:inline], or [name : type #:align N]",
                 x.loc
             ))
         }
@@ -1793,6 +2044,9 @@ impl<'a> ModParser<'a> {
                     "AtomicPtr" if xs.len() == 2 => {
                         Ok(Type::AtomicPtr(Box::new(self.parse_type(&xs[1], pctx)?)))
                     }
+                    "MaybeUninit" if xs.len() == 2 => {
+                        Ok(Type::MaybeUninit(Box::new(self.parse_type(&xs[1], pctx)?)))
+                    }
                     "Actor" if xs.len() == 2 => {
                         let a = xs[1].as_sym().ok_or_else(|| {
                             format!("bedrock [parse]: {}: Actor expects actor name", xs[1].loc)
@@ -1843,6 +2097,27 @@ impl<'a> ModParser<'a> {
                         }
                         let ret = self.parse_type(&fn_rest[2], &fctx)?;
                         Ok(Type::Fn(params, Box::new(ret), no_suspend))
+                    }
+                    "CFn" => {
+                        if xs.len() != 4 || xs[2].as_sym() != Some("->") {
+                            return Err(format!(
+                                "bedrock [parse]: {}: expected `(CFn (T1 ...) -> R)`, got {}",
+                                x.loc,
+                                x.short_desc()
+                            ));
+                        }
+                        let plist = xs[1].as_list().ok_or_else(|| {
+                            format!(
+                                "bedrock [parse]: {}: CFn expects parameter type list",
+                                xs[1].loc
+                            )
+                        })?;
+                        let mut params = Vec::with_capacity(plist.len());
+                        for p in plist {
+                            params.push(self.parse_type(p, pctx)?);
+                        }
+                        let ret = self.parse_type(&xs[3], pctx)?;
+                        Ok(Type::CFn(params, Box::new(ret)))
                     }
                     other => {
                         let mut targs = Vec::with_capacity(xs.len() - 1);
@@ -2127,6 +2402,7 @@ impl<'a> ModParser<'a> {
         let mut layout = StructLayoutKind::C;
         let mut drop_fn = None;
         let mut send = false;
+        let mut static_zero = false;
         let mut align = None;
         let mut i = 2;
         while i < xs.len() {
@@ -2147,12 +2423,13 @@ impl<'a> ModParser<'a> {
                 }
                 Some("layout") => {
                     let l = xs.get(i + 1).and_then(|x| x.as_sym()).ok_or_else(|| {
-                        format!("bedrock [parse]: {}: #:layout expects c|packed|opaque", loc)
+                        format!("bedrock [parse]: {}: #:layout expects c|packed|opaque|union", loc)
                     })?;
                     layout = match l {
                         "c" => StructLayoutKind::C,
                         "packed" => StructLayoutKind::Packed,
                         "opaque" => StructLayoutKind::Opaque,
+                        "union" => StructLayoutKind::Union,
                         _ => {
                             return Err(format!(
                                 "bedrock [parse]: {}: unknown layout `{}`",
@@ -2179,6 +2456,10 @@ impl<'a> ModParser<'a> {
                     send = true;
                     i += 1;
                 }
+                Some("static-zero") => {
+                    static_zero = true;
+                    i += 1;
+                }
                 Some("align") => {
                     let v = xs.get(i + 1).ok_or_else(|| {
                         format!("bedrock [parse]: {}: #:align requires integer", loc)
@@ -2199,11 +2480,23 @@ impl<'a> ModParser<'a> {
             let lay_str = match layout {
                 StructLayoutKind::Packed => "packed",
                 StructLayoutKind::Opaque => "opaque",
-                StructLayoutKind::C => unreachable!(),
+                StructLayoutKind::C | StructLayoutKind::Union => unreachable!(),
             };
             return Err(format!(
                 "bedrock [parse]: {}: #:align is not allowed on #:layout {} struct `{}`",
                 loc, lay_str, name
+            ));
+        }
+        if layout == StructLayoutKind::Union && drop_fn.is_some() {
+            return Err(format!(
+                "bedrock [parse]: {}: #:drop is not allowed on #:layout union struct `{}`",
+                loc, name
+            ));
+        }
+        if static_zero && drop_fn.is_some() && !self.has_unsafe {
+            return Err(format!(
+                "bedrock [parse]: {}: #:drop struct `{}` cannot be marked `#:static-zero` without `(require bedrock/unsafe)`",
+                loc, name
             ));
         }
         Ok(DStruct {
@@ -2213,6 +2506,7 @@ impl<'a> ModParser<'a> {
             drop_fn,
             fields,
             send,
+            static_zero,
             align,
             loc: loc.clone(),
         })
@@ -2390,6 +2684,155 @@ impl<'a> ModParser<'a> {
         })
     }
 
+    fn parse_define_global(
+        &self,
+        xs: &[SExpr],
+        scope: GlobalScope,
+        loc: &Loc,
+    ) -> Result<DGlobal, String> {
+        // (define-static name : Type [init])
+        // (define-thread-local name : Type [init])
+        let kw = match scope {
+            GlobalScope::Static => "define-static",
+            GlobalScope::ThreadLocal => "define-thread-local",
+        };
+        if (xs.len() != 4 && xs.len() != 5) || xs[2].as_sym() != Some(":") {
+            return Err(format!(
+                "bedrock [parse]: {}: expected ({} name : Type [init])",
+                loc, kw
+            ));
+        }
+        let name = xs[1]
+            .as_sym()
+            .ok_or_else(|| format!("bedrock [parse]: {}: {} name must be symbol", xs[1].loc, kw))?
+            .to_string();
+        let mut pctx = PCtx::new();
+        let ty = self.parse_type(&xs[3], &pctx)?;
+        let init = if xs.len() == 5 {
+            Some(self.parse_expr(&xs[4], &mut pctx)?)
+        } else {
+            None
+        };
+        Ok(DGlobal {
+            name,
+            scope,
+            ty,
+            init,
+            loc: loc.clone(),
+        })
+    }
+
+    fn parse_define_enum(&self, xs: &[SExpr], loc: &Loc) -> Result<Vec<DConst>, String> {
+        // (define-enum [Name] : IntType item ...)
+        // item := NAME | [NAME int-lit]
+        let (ty_sexpr, items) = if xs.len() >= 4 && xs[1].as_sym() == Some(":") {
+            (&xs[2], &xs[3..])
+        } else if xs.len() >= 5
+            && xs[1].as_sym().is_some()
+            && xs[2].as_sym() == Some(":")
+        {
+            (&xs[3], &xs[4..])
+        } else {
+            return Err(format!(
+                "bedrock [parse]: {}: expected (define-enum [Name] : IntType item ...)",
+                loc
+            ));
+        };
+        if items.is_empty() {
+            return Err(format!(
+                "bedrock [parse]: {}: define-enum requires at least one enumerator",
+                loc
+            ));
+        }
+        let pctx = PCtx::new();
+        let ty = self.parse_type(ty_sexpr, &pctx)?;
+        let Type::Int(w, signed) = ty else {
+            return Err(format!(
+                "bedrock [parse]: {}: define-enum type must be an integer type (u8..u64, i8..i64), got {}",
+                ty_sexpr.loc, ty
+            ));
+        };
+        let (lo, hi): (i128, i128) = if signed {
+            (-(1i128 << (w - 1)), (1i128 << (w - 1)) - 1)
+        } else if w >= 64 {
+            (0, u64::MAX as i128)
+        } else {
+            (0, (1i128 << w) - 1)
+        };
+        let mut out = Vec::with_capacity(items.len());
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut next_val: i128 = 0;
+        for item in items {
+            let (name, val) = if let Some(sym) = item.as_sym() {
+                (sym.to_string(), next_val)
+            } else if let Some(pair) = item.as_list() {
+                if pair.len() != 2 {
+                    return Err(format!(
+                        "bedrock [parse]: {}: define-enum entry must be NAME or [NAME int-literal]",
+                        item.loc
+                    ));
+                }
+                let sym = pair[0].as_sym().ok_or_else(|| {
+                    format!(
+                        "bedrock [parse]: {}: define-enum entry name must be a symbol",
+                        pair[0].loc
+                    )
+                })?;
+                let v = match &pair[1].kind {
+                    SExprKind::Int(n) => *n,
+                    SExprKind::List(neg)
+                        if neg.len() == 2
+                            && neg[0].as_sym() == Some("-")
+                            && matches!(neg[1].kind, SExprKind::Int(_)) =>
+                    {
+                        if let SExprKind::Int(n) = neg[1].kind {
+                            -n
+                        } else {
+                            unreachable!()
+                        }
+                    }
+                    _ => {
+                        return Err(format!(
+                            "bedrock [parse]: {}: define-enum explicit value for `{}` must be an integer literal",
+                            pair[1].loc, sym
+                        ));
+                    }
+                };
+                (sym.to_string(), v)
+            } else {
+                return Err(format!(
+                    "bedrock [parse]: {}: invalid define-enum entry (expected NAME or [NAME int-literal])",
+                    item.loc
+                ));
+            };
+            if !seen.insert(name.clone()) {
+                return Err(format!(
+                    "bedrock [parse]: {}: duplicate define-enum member `{}`",
+                    item.loc, name
+                ));
+            }
+            if val < lo || val > hi {
+                return Err(format!(
+                    "bedrock [parse]: {}: define-enum member `{}` value {} out of range [{}, {}] for `{}`",
+                    item.loc, name, val, lo, hi, ty
+                ));
+            }
+            next_val = val.checked_add(1).ok_or_else(|| {
+                format!(
+                    "bedrock [parse]: {}: define-enum counter overflow after `{}`",
+                    item.loc, name
+                )
+            })?;
+            out.push(DConst {
+                name,
+                ty: ty.clone(),
+                init: Expr::new(ExprKind::Int(val), None, item.loc.clone()),
+                loc: item.loc.clone(),
+            });
+        }
+        Ok(out)
+    }
+
     fn parse_fn_header(
         &self,
         hdr: &[SExpr],
@@ -2536,6 +2979,28 @@ impl<'a> ModParser<'a> {
                 Some("cold") => {
                     attrs.cold = true;
                     i += 1;
+                }
+                Some("cc") => {
+                    let cc_sym = rest
+                        .get(i + 1)
+                        .and_then(|x| x.as_sym())
+                        .ok_or_else(|| {
+                            format!(
+                                "bedrock [parse]: {}: #:cc requires `preserve-none` or `fast`",
+                                rest[i].loc
+                            )
+                        })?;
+                    attrs.cc = match cc_sym {
+                        "preserve-none" => CallConv::PreserveNone,
+                        "fast" => CallConv::Default,
+                        _ => {
+                            return Err(format!(
+                                "bedrock [parse]: {}: unknown calling convention `{}` (expected `preserve-none` or `fast`)",
+                                rest[i + 1].loc, cc_sym
+                            ))
+                        }
+                    };
+                    i += 2;
                 }
                 Some("target") => {
                     let t = rest.get(i + 1).ok_or_else(|| {
@@ -2732,6 +3197,12 @@ impl<'a> ModParser<'a> {
                 Some("cold") => {
                     attrs.cold = true;
                     i += 1;
+                }
+                Some("cc") => {
+                    return Err(format!(
+                        "bedrock [parse]: {}: #:cc is not supported on `define-view`",
+                        xs[i].loc
+                    ));
                 }
                 Some("target") => {
                     let t = xs.get(i + 1).ok_or_else(|| {
@@ -3232,7 +3703,7 @@ impl<'a> ModParser<'a> {
                         .is_some();
                     if is_stmt_var {
                         let mut vctx = pctx.clone();
-                        let bindings = self.parse_let_bindings(&xs[1..], true, &mut vctx)?;
+                        let bindings = self.parse_let_bindings(&xs[1..], true, false, &mut vctx)?;
                         let rest_body = if i + 1 < forms.len() {
                             self.parse_body(&forms[i + 1..], &mut vctx, &f.loc)?
                         } else {
@@ -3266,6 +3737,7 @@ impl<'a> ModParser<'a> {
         &self,
         binds: &[SExpr],
         seq: bool,
+        allow_borrow_modes: bool,
         pctx: &mut PCtx,
     ) -> Result<Vec<LetBinding>, String> {
         let orig_ctx = pctx.clone();
@@ -3275,17 +3747,22 @@ impl<'a> ModParser<'a> {
             let bl = b
                 .as_list()
                 .ok_or_else(|| format!("bedrock [parse]: {}: expected binding list", b.loc))?;
-            let (raw_name, ty_ann, init_stx) = if bl.len() == 2 {
+            let (raw_name, mode, ty_ann, init_stx) = if bl.len() == 2 {
                 let n = bl[0].as_sym().ok_or_else(|| {
                     format!("bedrock [parse]: {}: binding name must be symbol", bl[0].loc)
                 })?;
-                (n, None, &bl[1])
+                (n, Mode::Owned, None, &bl[1])
             } else if bl.len() == 4 && bl[1].as_sym() == Some(":") {
                 let n = bl[0].as_sym().ok_or_else(|| {
                     format!("bedrock [parse]: {}: binding name must be symbol", bl[0].loc)
                 })?;
-                let ty = self.parse_type(&bl[2], if seq { pctx } else { &orig_ctx })?;
-                (n, Some(ty), &bl[3])
+                let (bm, inner_ty_stx) = if allow_borrow_modes {
+                    self.split_mode_type(&bl[2])
+                } else {
+                    (Mode::Owned, &bl[2])
+                };
+                let ty = self.parse_type(inner_ty_stx, if seq { pctx } else { &orig_ctx })?;
+                (n, bm, Some(ty), &bl[3])
             } else {
                 return Err(format!(
                     "bedrock [parse]: {}: expected [x init] or [x : T init]",
@@ -3302,18 +3779,20 @@ impl<'a> ModParser<'a> {
                 let sym = pctx.bind_fresh(raw_name);
                 out.push(LetBinding {
                     name: sym,
+                    mode,
                     ty_ann,
                     init,
                 });
             } else {
-                new_names.push((raw_name.to_string(), ty_ann, init));
+                new_names.push((raw_name.to_string(), mode, ty_ann, init));
             }
         }
         if !seq {
-            for (raw_name, ty_ann, init) in new_names {
+            for (raw_name, mode, ty_ann, init) in new_names {
                 let sym = pctx.bind_fresh(&raw_name);
                 out.push(LetBinding {
                     name: sym,
+                    mode,
                     ty_ann,
                     init,
                 });
@@ -3362,6 +3841,26 @@ impl<'a> ModParser<'a> {
             ))),
             "in-deref" if vl.len() == 2 => {
                 Ok(ViewExpr::InDeref(Box::new(self.parse_expr(&vl[1], pctx)?)))
+            }
+            "maybe-uninit-deref" if vl.len() == 2 => {
+                if !self.has_unsafe {
+                    return Err(format!(
+                        "bedrock [parse]: {}: `maybe-uninit-deref` requires `(require bedrock/unsafe)`",
+                        x.loc
+                    ));
+                }
+                Ok(ViewExpr::MaybeUninitDeref(Box::new(
+                    self.parse_expr(&vl[1], pctx)?,
+                )))
+            }
+            "static-ref" if vl.len() == 2 => {
+                let gname = vl[1].as_sym().ok_or_else(|| {
+                    format!("bedrock [parse]: {}: `static-ref` expects a static global name", vl[1].loc)
+                })?;
+                let gref = self.resolve_global(gname).ok_or_else(|| {
+                    format!("bedrock [parse]: {}: unknown static `{}`", vl[1].loc, gname)
+                })?;
+                Ok(ViewExpr::StaticRef(gref))
             }
             _ => Err(format!(
                 "bedrock [parse]: {}: unknown view form `{}`",
@@ -3417,7 +3916,8 @@ impl<'a> ModParser<'a> {
             let loc = &step.loc;
             match &step.kind {
                 SExprKind::Symbol(s) => match s.as_str() {
-                    "shared-deref" | "box-deref" | "in-deref" | "array-slice" => Ok(SExpr {
+                    "shared-deref" | "box-deref" | "in-deref" | "array-slice"
+                    | "maybe-uninit-deref" => Ok(SExpr {
                         kind: SExprKind::List(vec![step.clone(), cur]),
                         loc: loc.clone(),
                     }),
@@ -3457,7 +3957,8 @@ impl<'a> ModParser<'a> {
         fn pure_field_step(step: &SExpr) -> Option<SExpr> {
             match &step.kind {
                 SExprKind::Symbol(s) => match s.as_str() {
-                    "shared-deref" | "box-deref" | "in-deref" | "array-slice" => None,
+                    "shared-deref" | "box-deref" | "in-deref" | "array-slice"
+                    | "maybe-uninit-deref" => None,
                     _ => Some(step.clone()),
                 },
                 SExprKind::List(sl)
@@ -3720,7 +4221,7 @@ impl<'a> ModParser<'a> {
                         })?;
                         let seq = head == "let*";
                         let mut bctx = pctx.clone();
-                        let parsed_bs = self.parse_let_bindings(binds, seq, &mut bctx)?;
+                        let parsed_bs = self.parse_let_bindings(binds, seq, false, &mut bctx)?;
                         let body = self.parse_body(&args[1..], &mut bctx, loc)?;
                         Ok(Expr::new(
                             ExprKind::Let {
@@ -3748,7 +4249,7 @@ impl<'a> ModParser<'a> {
                             .is_some();
                         if is_stmt {
                             let mut vctx = pctx.clone();
-                            let parsed_bs = self.parse_let_bindings(args, true, &mut vctx)?;
+                            let parsed_bs = self.parse_let_bindings(args, true, false, &mut vctx)?;
                             Ok(Expr::new(
                                 ExprKind::Let {
                                     bindings: parsed_bs,
@@ -3767,7 +4268,7 @@ impl<'a> ModParser<'a> {
                                 format!("bedrock [parse]: {}: expected var bindings", args[0].loc)
                             })?;
                             let mut vctx = pctx.clone();
-                            let parsed_bs = self.parse_let_bindings(binds, true, &mut vctx)?;
+                            let parsed_bs = self.parse_let_bindings(binds, true, false, &mut vctx)?;
                             let body = self.parse_body(&args[1..], &mut vctx, loc)?;
                             Ok(Expr::new(
                                 ExprKind::Let {
@@ -4062,6 +4563,81 @@ impl<'a> ModParser<'a> {
                     }
                     "handle" if args.len() >= 2 => self.parse_handle_expr(args, pctx, loc),
                     "match" if args.len() >= 2 => self.parse_match_expr(args, pctx, loc),
+                    "switch" if args.len() >= 2 => self.parse_switch_expr(args, pctx, loc),
+                    "dispatch" | "tail-dispatch" if args.len() >= 2 => {
+                        let tail = head == "tail-dispatch";
+                        let tname = args[0].as_sym().ok_or_else(|| {
+                            format!(
+                                "bedrock [parse]: {}: `{}` expects dispatch table name",
+                                args[0].loc, head
+                            )
+                        })?;
+                        let table = self.resolve_dispatch_table(tname).ok_or_else(|| {
+                            format!(
+                                "bedrock [parse]: {}: unknown dispatch table `{}`",
+                                args[0].loc, tname
+                            )
+                        })?;
+                        let index = self.parse_expr(&args[1], pctx)?;
+                        let mut pargs = Vec::with_capacity(args.len().saturating_sub(2));
+                        for a in &args[2..] {
+                            pargs.push(self.parse_expr(a, pctx)?);
+                        }
+                        Ok(Expr::new(
+                            ExprKind::Dispatch {
+                                table,
+                                index: Box::new(index),
+                                args: pargs,
+                                tail,
+                            },
+                            None,
+                            loc.clone(),
+                        ))
+                    }
+                    "tail-call" if !args.is_empty() => {
+                        let fname = args[0].as_sym().ok_or_else(|| {
+                            format!(
+                                "bedrock [parse]: {}: `tail-call` expects top-level function name",
+                                args[0].loc
+                            )
+                        })?;
+                        if pctx.locals.contains_key(fname) {
+                            return Err(format!(
+                                "bedrock [parse]: {}: `tail-call` target `{}` must be a top-level function, not a local variable",
+                                args[0].loc, fname
+                            ));
+                        }
+                        let rest = &args[1..];
+                        let (type_args, actual) =
+                            if rest.len() >= 2 && rest[0].as_kw() == Some("types") {
+                                let tl = rest[1].as_list().ok_or_else(|| {
+                                    format!(
+                                        "bedrock [parse]: {}: #:types expects list",
+                                        rest[1].loc
+                                    )
+                                })?;
+                                let mut ts = Vec::with_capacity(tl.len());
+                                for t in tl {
+                                    ts.push(self.parse_type(t, pctx)?);
+                                }
+                                (ts, &rest[2..])
+                            } else {
+                                (Vec::new(), rest)
+                            };
+                        let mut pargs = Vec::with_capacity(actual.len());
+                        for a in actual {
+                            pargs.push(self.parse_expr(a, pctx)?);
+                        }
+                        Ok(Expr::new(
+                            ExprKind::TailCall {
+                                callee: self.resolve_fn(fname),
+                                type_args,
+                                args: pargs,
+                            },
+                            None,
+                            loc.clone(),
+                        ))
+                    }
                     "defer" if args.len() >= 2 => {
                         let cleanup = self.parse_expr(&args[0], pctx)?;
                         let body = self.parse_body(&args[1..], pctx, loc)?;
@@ -4109,6 +4685,61 @@ impl<'a> ModParser<'a> {
                     "sizeof" if args.len() == 1 => {
                         let ty = self.parse_type(&args[0], pctx)?;
                         Ok(Expr::new(ExprKind::SizeOf(ty), None, loc.clone()))
+                    }
+                    "static-ref" if args.len() == 1 => {
+                        let gname = args[0].as_sym().ok_or_else(|| {
+                            format!("bedrock [parse]: {}: `static-ref` expects a static global name", args[0].loc)
+                        })?;
+                        let gref = self.resolve_global(gname).ok_or_else(|| {
+                            format!("bedrock [parse]: {}: unknown static `{}`", args[0].loc, gname)
+                        })?;
+                        Ok(Expr::new(
+                            ExprKind::StaticRef { global_ref: gref },
+                            None,
+                            loc.clone(),
+                        ))
+                    }
+                    "tls-get" if args.len() == 1 => {
+                        let gname = args[0].as_sym().ok_or_else(|| {
+                            format!("bedrock [parse]: {}: `tls-get` expects a thread-local name", args[0].loc)
+                        })?;
+                        let gref = self.resolve_global(gname).ok_or_else(|| {
+                            format!("bedrock [parse]: {}: unknown thread-local `{}`", args[0].loc, gname)
+                        })?;
+                        Ok(Expr::new(
+                            ExprKind::TlsGet { global_ref: gref },
+                            None,
+                            loc.clone(),
+                        ))
+                    }
+                    "tls-set!" if args.len() == 2 => {
+                        let gname = args[0].as_sym().ok_or_else(|| {
+                            format!("bedrock [parse]: {}: `tls-set!` expects a thread-local name", args[0].loc)
+                        })?;
+                        let gref = self.resolve_global(gname).ok_or_else(|| {
+                            format!("bedrock [parse]: {}: unknown thread-local `{}`", args[0].loc, gname)
+                        })?;
+                        let val = self.parse_expr(&args[1], pctx)?;
+                        Ok(Expr::new(
+                            ExprKind::TlsSet {
+                                global_ref: gref,
+                                val: Box::new(val),
+                            },
+                            None,
+                            loc.clone(),
+                        ))
+                    }
+                    "cfn-ref" if args.len() == 1 => {
+                        let fname = args[0].as_sym().ok_or_else(|| {
+                            format!("bedrock [parse]: {}: `cfn-ref` expects a top-level function name", args[0].loc)
+                        })?;
+                        Ok(Expr::new(
+                            ExprKind::CfnRef {
+                                callee: self.resolve_fn(fname),
+                            },
+                            None,
+                            loc.clone(),
+                        ))
                     }
                     "field" if args.len() == 2 => {
                         let t = self.parse_expr(&args[0], pctx)?;
@@ -4259,20 +4890,69 @@ impl<'a> ModParser<'a> {
                             } else {
                                 (Vec::new(), args)
                             };
-                        let mut pargs = Vec::with_capacity(actual_args.len());
-                        for a in actual_args {
-                            pargs.push(self.parse_expr(a, pctx)?);
-                        }
                         if let Some(sref) = self.resolve_struct(head) {
+                            let has_kw = actual_args.iter().any(|a| a.as_kw().is_some());
+                            if has_kw {
+                                let mut named_fields: Vec<(String, Expr)> = Vec::new();
+                                let mut zero_rest = false;
+                                let mut i = 0;
+                                while i < actual_args.len() {
+                                    let Some(kw) = actual_args[i].as_kw() else {
+                                        return Err(format!(
+                                            "bedrock [parse]: {}: cannot mix positional and named arguments in struct `{}` constructor",
+                                            actual_args[i].loc, head
+                                        ));
+                                    };
+                                    if kw == ".." {
+                                        if zero_rest {
+                                            return Err(format!(
+                                                "bedrock [parse]: {}: duplicate `#:..` in struct `{}` constructor",
+                                                actual_args[i].loc, head
+                                            ));
+                                        }
+                                        zero_rest = true;
+                                        i += 1;
+                                    } else {
+                                        if i + 1 >= actual_args.len() {
+                                            return Err(format!(
+                                                "bedrock [parse]: {}: missing value expression for `#{}` in struct `{}` constructor",
+                                                actual_args[i].loc, kw, head
+                                            ));
+                                        }
+                                        let val_expr = self.parse_expr(&actual_args[i + 1], pctx)?;
+                                        named_fields.push((kw.to_string(), val_expr));
+                                        i += 2;
+                                    }
+                                }
+                                return Ok(Expr::new(
+                                    ExprKind::StructMakeNamed {
+                                        struct_ref: sref,
+                                        type_args: explicit_targs,
+                                        named_fields,
+                                        zero_rest,
+                                    },
+                                    None,
+                                    loc.clone(),
+                                ));
+                            }
+                            let mut pargs = Vec::with_capacity(actual_args.len());
+                            for a in actual_args {
+                                pargs.push(self.parse_expr(a, pctx)?);
+                            }
                             return Ok(Expr::new(
                                 ExprKind::StructMake {
                                     struct_ref: sref,
                                     type_args: explicit_targs,
                                     field_exprs: pargs,
+                                    union_field: None,
                                 },
                                 None,
                                 loc.clone(),
                             ));
+                        }
+                        let mut pargs = Vec::with_capacity(actual_args.len());
+                        for a in actual_args {
+                            pargs.push(self.parse_expr(a, pctx)?);
                         }
                         if let Some((uref, tag)) = self.resolve_variant(head) {
                             return Ok(Expr::new(
@@ -4459,7 +5139,7 @@ impl<'a> ModParser<'a> {
             format!("bedrock [parse]: {}: loop expects binding list", rest[0].loc)
         })?;
         let mut lctx = pctx.clone();
-        let parsed_bs = self.parse_let_bindings(binds, false, &mut lctx)?;
+        let parsed_bs = self.parse_let_bindings(binds, false, true, &mut lctx)?;
         if let Some(ref l) = label {
             lctx.loop_labels.insert(l.clone());
         }
@@ -4761,6 +5441,116 @@ impl<'a> ModParser<'a> {
         ))
     }
 
+    fn parse_switch_key(&self, s: &SExpr) -> Result<SwitchKey, String> {
+        match &s.kind {
+            SExprKind::Int(n) => Ok(SwitchKey::Lit(*n)),
+            SExprKind::Symbol(sym) => {
+                if let Some(cref) = self.resolve_const(sym) {
+                    Ok(SwitchKey::Const(cref))
+                } else {
+                    Err(format!(
+                        "bedrock [parse]: {}: unknown switch case constant `{}` (must be an integer literal or define-const)",
+                        s.loc, sym
+                    ))
+                }
+            }
+            SExprKind::List(xs)
+                if xs.len() == 2
+                    && xs[0].as_sym() == Some("-")
+                    && matches!(xs[1].kind, SExprKind::Int(_)) =>
+            {
+                if let SExprKind::Int(n) = xs[1].kind {
+                    Ok(SwitchKey::Lit(-n))
+                } else {
+                    unreachable!()
+                }
+            }
+            _ => Err(format!(
+                "bedrock [parse]: {}: invalid switch case key (expected integer literal or define-const)",
+                s.loc
+            )),
+        }
+    }
+
+    fn parse_switch_expr(
+        &self,
+        args: &[SExpr],
+        pctx: &mut PCtx,
+        loc: &Loc,
+    ) -> Result<Expr, String> {
+        let target = self.parse_expr(&args[0], pctx)?;
+        let mut arms: Vec<SwitchArm> = Vec::new();
+        let mut default_arm: Option<Expr> = None;
+        for arm_s in &args[1..] {
+            let Some(al) = arm_s.as_list() else {
+                return Err(format!(
+                    "bedrock [parse]: {}: invalid switch arm",
+                    arm_s.loc
+                ));
+            };
+            if al.len() < 2 {
+                return Err(format!(
+                    "bedrock [parse]: {}: switch arm needs key pattern and body",
+                    arm_s.loc
+                ));
+            }
+            let pat = &al[0];
+            if matches!(&pat.kind, SExprKind::Symbol(s) if s == "else" || s == "_") {
+                if default_arm.is_some() {
+                    return Err(format!(
+                        "bedrock [parse]: {}: duplicate default (`else`/`_`) switch arm",
+                        arm_s.loc
+                    ));
+                }
+                let mut actx = pctx.clone();
+                default_arm = Some(self.parse_body(&al[1..], &mut actx, &arm_s.loc)?);
+                continue;
+            }
+            let keys = match &pat.kind {
+                SExprKind::List(kl)
+                    if !(kl.len() == 2
+                        && kl[0].as_sym() == Some("-")
+                        && matches!(kl[1].kind, SExprKind::Int(_))) =>
+                {
+                    if kl.is_empty() {
+                        return Err(format!(
+                            "bedrock [parse]: {}: switch arm key list cannot be empty",
+                            pat.loc
+                        ));
+                    }
+                    let mut out = Vec::with_capacity(kl.len());
+                    for k in kl {
+                        out.push(self.parse_switch_key(k)?);
+                    }
+                    out
+                }
+                _ => vec![self.parse_switch_key(pat)?],
+            };
+            let mut actx = pctx.clone();
+            let abody = self.parse_body(&al[1..], &mut actx, &arm_s.loc)?;
+            arms.push(SwitchArm {
+                keys,
+                body: abody,
+                loc: arm_s.loc.clone(),
+            });
+        }
+        let default = default_arm.ok_or_else(|| {
+            format!(
+                "bedrock [parse]: {}: `switch` requires an `[else ...]` or `[_ ...]` default arm",
+                loc
+            )
+        })?;
+        Ok(Expr::new(
+            ExprKind::Switch {
+                target: Box::new(target),
+                arms,
+                default: Box::new(default),
+            },
+            None,
+            loc.clone(),
+        ))
+    }
+
     fn parse_prim(
         &self,
         op: &str,
@@ -4798,20 +5588,20 @@ impl<'a> ModParser<'a> {
             ));
         }
 
-        if op == "null-ptr" {
+        if op == "null-ptr" || op == "cfn-null" {
             let targ = if args.is_empty() {
                 None
             } else if args.len() == 1 {
                 Some(self.parse_type(&args[0], pctx)?)
             } else {
                 return Err(format!(
-                    "bedrock [parse]: {}: null-ptr expects 0 or 1 type arg",
-                    loc
+                    "bedrock [parse]: {}: {} expects 0 or 1 type arg",
+                    loc, op
                 ));
             };
             return Ok(Expr::new(
                 ExprKind::Prim {
-                    op: "null-ptr".into(),
+                    op: op.into(),
                     type_arg: targ,
                     order: None,
                     args: Vec::new(),

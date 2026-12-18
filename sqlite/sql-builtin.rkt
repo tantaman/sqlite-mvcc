@@ -8,14 +8,15 @@
          (only-in "sql-buffer.rkt" sql-append-value!)
          (only-in "funcs.rkt" FN_LOWER FN_UPPER FN_SUBSTR FN_TRIM FN_INSTR FN_LTRIM FN_RTRIM
                   FN_LENGTH FN_ABS FN_ROUND FN_REPLACE FN_COALESCE FN_NULLIF FN_MIN FN_MAX FN_CHAR FN_IIF
-                  sql-append-codepoint!)
+                  FN_TYPEOF FN_RANDOM sql-append-codepoint!)
          "bytes.rkt" "sql-results.rkt" "sql-eval.rkt"
          (only-in "value.rkt" SqlVal SqlInt SqlReal SqlText SqlBlob SqlNull sql-cmp-fields)
          (only-in "volcano-expr.rkt" bv-cell-int bv-cell-real)
          (only-in "sql-parser-ast.rkt" SQLITE_INTEGER SQLITE_FLOAT SQLITE_TEXT SQLITE_BLOB SQLITE_NULL)
          (only-in "os-runtime.rkt" call-sql-fn-0-os call-sql-fn-1-os call-sql-fn-2-os call-sql-fn-3-os))
 
-(provide sql-builtin! ScalarCompare sql-rounded)
+(provide sql-builtin! sql-builtin-0! sql-builtin-1! sql-builtin-2! sql-builtin-3!
+         sql-concat-2! ScalarCompare sql-rounded)
 
 (define-fn (integer [x : i64]) -> SqlResultCell #:inline always
   (sql-number-cell (bv-cell-int x)))
@@ -71,10 +72,34 @@
 (define-const TOO_BIG : i32 -2)
 (define-const WRONG_GLOB : i32 -3)
 (define-const UNKNOWN : i32 -4)
+(define-const FALLBACK : i32 -5)
 
 (define-fn (give! [out : (Mut SqlResultCell)] [value : SqlResultCell]) -> i32 #:inline always
   (mut-set! out value)
   0)
+
+(define-fn (instr-cells [haystack : (Ref SqlResultCell)] [needle : (Ref SqlResultCell)])
+  -> SqlResultCell
+  (when (or (= (field haystack tag) SQLITE_NULL) (= (field needle tag) SQLITE_NULL))
+    (return (sql-null-cell)))
+  (let ([both-blob (and (= (field haystack tag) SQLITE_BLOB) (= (field needle tag) SQLITE_BLOB))])
+    (sql-with-text #:types (SqlResultCell) haystack
+      (lambda ([hs : (Ref (Slice u8 hn))] [hn : u64])
+        (sql-with-text #:types (SqlResultCell) needle
+          (lambda ([ns : (Ref (Slice u8 nn))] [nn : u64])
+            (let ([p (slice-instr hs hn ns nn)])
+              (if (or both-blob (<= p 1))
+                  (integer p)
+                  (let ([q (zext u64 (- p 1))])
+                    (integer (if (< q hn) (zext i64 (slice-utf8-pos hs hn q)) p)))))))))))
+
+(define-fn (typeof-cell [v : (Ref SqlResultCell)]) -> SqlResultCell
+  (switch (field v tag)
+    [SQLITE_INTEGER (take-bytes SQLITE_TEXT (bytes-lit "integer"))]
+    [SQLITE_FLOAT   (take-bytes SQLITE_TEXT (bytes-lit "real"))]
+    [SQLITE_TEXT    (take-bytes SQLITE_TEXT (bytes-lit "text"))]
+    [SQLITE_BLOB    (take-bytes SQLITE_TEXT (bytes-lit "blob"))]
+    [else           (take-bytes SQLITE_TEXT (bytes-lit "null"))]))
 
 (define-fn (absolute! [x : (Ref SqlResultCell)] [out : (Mut SqlResultCell)]) -> i32
   (cond
@@ -202,6 +227,56 @@
       ["if" (if (= n 3) (give! out (sql-standard (FN_IIF) args n)) UNKNOWN)]
       [else UNKNOWN])))
 
+;; Zero-copy fast paths for 0/1/2/3-arg hot scalar builtins on borrowed operands.
+;; Returns 0 on owned output, -1/-2 on overflow/toobig, or -5 (`FALLBACK`) to use `sql-builtin!`.
+(define-fn (sql-builtin-0! [id : u32] [out : (Mut SqlResultCell)]) -> i32
+  (if (= id (FN_RANDOM))
+      (give! out (take-value (call-sql-fn-0-os id)))
+      FALLBACK))
+
+(define-fn (sql-concat-2! [a0 : (Ref SqlResultCell)] [a1 : (Ref SqlResultCell)]
+                          [limit : u64] [out : (Mut SqlResultCell)]) -> i32
+  (let ([buf (bytes-empty)])
+    (when (!= (field a0 tag) SQLITE_NULL)
+      (unless (append-text! buf a0 limit) (return TOO_BIG)))
+    (when (!= (field a1 tag) SQLITE_NULL)
+      (unless (append-text! buf a1 limit) (return TOO_BIG)))
+    (give! out (take-bytes SQLITE_TEXT buf))))
+
+(define-fn (sql-builtin-1! [id : u32] [a0 : (Ref SqlResultCell)]
+                           [out : (Mut SqlResultCell)]) -> i32
+  (cond
+    [(= id (FN_LENGTH))
+     (give! out (if (= (field a0 tag) SQLITE_NULL) (sql-null-cell) (integer (sql-cell-length a0))))]
+    [(= id (FN_ABS)) (absolute! a0 out)]
+    [(= id (FN_ROUND)) (give! out (sql-rounded a0 a0 #f))]
+    [(= id (FN_TYPEOF)) (give! out (typeof-cell a0))]
+    [else FALLBACK]))
+
+(define-fn (sql-builtin-2! [id : u32] [a0 : (Ref SqlResultCell)] [a1 : (Ref SqlResultCell)]
+                           [out : (Mut SqlResultCell)]) -> i32
+  (cond
+    [(= id (FN_ROUND)) (give! out (sql-rounded a0 a1 #t))]
+    [(= id (FN_INSTR)) (give! out (instr-cells a0 a1))]
+    [(= id (FN_SUBSTR))
+     (give! out
+       (if (or (= (field a0 tag) SQLITE_NULL) (= (field a1 tag) SQLITE_NULL))
+           (sql-null-cell)
+           (substring a0 (sql-cell-integer a1) 0 #f)))]
+    [else FALLBACK]))
+
+(define-fn (sql-builtin-3! [id : u32] [a0 : (Ref SqlResultCell)] [a1 : (Ref SqlResultCell)]
+                           [a2 : (Ref SqlResultCell)] [limit : u64]
+                           [out : (Mut SqlResultCell)]) -> i32
+  (cond
+    [(= id (FN_SUBSTR))
+     (give! out
+       (if (or (= (field a0 tag) SQLITE_NULL) (= (field a1 tag) SQLITE_NULL) (= (field a2 tag) SQLITE_NULL))
+           (sql-null-cell)
+           (substring a0 (sql-cell-integer a1) (sql-cell-integer a2) #t)))]
+    [(= id (FN_REPLACE)) (replace-text! a0 a1 a2 limit out)]
+    [else FALLBACK]))
+
 (define-fn (sql-builtin! [id : u32] [name : (Ref CString)] [args : (Ref (Slice SqlResultCell n))]
                          [n : u64] [coll : u8] [limit : u64] [out : (Mut SqlResultCell)]) -> i32
   #:effects (ScalarCompare)
@@ -211,6 +286,10 @@
      (let-view ([v (slice-at args 0)])
        (give! out (if (= (field v tag) SQLITE_NULL) (sql-null-cell) (integer (sql-cell-length v)))))]
     [(and (= id (FN_ABS)) (= n 1)) (let-view ([v (slice-at args 0)]) (absolute! v out))]
+    [(and (= id (FN_TYPEOF)) (= n 1)) (let-view ([v (slice-at args 0)]) (give! out (typeof-cell v)))]
+    [(and (= id (FN_INSTR)) (= n 2))
+     (let-view ([x (slice-at args 0)] [y (slice-at args 1)])
+       (give! out (instr-cells x y)))]
     [(and (= id (FN_ROUND)) (or (= n 1) (= n 2)))
      (let-view ([x (slice-at args 0)] [digits (slice-at args (- n 1))])
        (give! out (sql-rounded x digits (= n 2))))]

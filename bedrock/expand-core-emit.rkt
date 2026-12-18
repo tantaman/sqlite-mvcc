@@ -51,7 +51,11 @@
           'ptr-copy!            #'ptr-copy!
           'ptr-realloc!         #'ptr-realloc!
           'ptr-free!            #'ptr-free!
-          'ptr-drop!            #'ptr-drop!))
+          'ptr-drop!            #'ptr-drop!
+          'maybe-uninit-deref   #'maybe-uninit-deref
+          'maybe-uninit-take!   #'maybe-uninit-take!
+          'maybe-uninit-drop-in-place! #'maybe-uninit-drop-in-place!
+          'cfn-call             #'cfn-call))
 
 (define (authorized-unsafe-id? id)
   (define tmpl (hash-ref unsafe-template-ids (syntax-e id) #f))
@@ -59,7 +63,9 @@
 
 (define kernel-expr-heads
   (seteq 'let 'let* 'var 'set! 'return 'if 'when 'unless 'cond 'begin 'void 'lambda
-         'let-view 'use-view 'for-index 'loop 'while 'recur 'continue 'break 'perform 'handle 'match
+         'let-view 'use-view 'for-index 'loop 'while 'recur 'continue 'break 'perform 'handle 'match 'switch
+         'dispatch 'tail-dispatch 'tail-call
+         'static-ref 'tls-get 'tls-set! 'cfn-ref
          'defer 'assert 'ignore 'with-arena 'with-epoch 'sizeof
          'field 'set-field! 'replace-field!
          'array-make 'array-repeat 'array-ref 'array-set!
@@ -69,7 +75,8 @@
 
 (define typed-prim-ops
   (seteq 'zext 'sext 'trunc 'load-le 'load-be 'store-le! 'store-be! 'null-ptr 'ptr-cast
-         'int-to-ptr 'ptr-alloc 'ptr-try-alloc 'ptr-alloc-uninit 'simd-splat 'simd-make 'simd-load 'simd-bitcast))
+         'int-to-ptr 'ptr-alloc 'ptr-try-alloc 'ptr-alloc-uninit 'simd-splat 'simd-make 'simd-load 'simd-bitcast
+         'maybe-uninit-uninit))
 
 (define atomic-order-ops
   (seteq 'atomic-load 'atomic-store! 'atomic-fetch-add! 'atomic-fetch-sub! 'atomic-cas!
@@ -97,6 +104,8 @@
          'load-le 'load-be 'store-le! 'store-be!
          'deref 'mut-set! 'swap!
          'box-new 'box-unbox 'box-deref
+         'maybe-uninit-uninit 'maybe-uninit-new 'maybe-uninit-write!
+         'cfn-null 'cfn-null?
          'share 'shared-clone 'shared-ref-count 'shared-deref 'retain 'epoch-load 'epoch-retire
          'arena-alloc 'arena-alloc-slice 'in-deref
          'atomic-u64-new 'atomic-load 'atomic-store! 'atomic-fetch-add! 'atomic-fetch-sub! 'atomic-cas!
@@ -104,7 +113,7 @@
          'atomic-ptr-swap! 'atomic-shared-swap!))
 
 (define builtin-view-heads
-  (seteq 'field 'slice-at 'sub-slice 'split-at 'array-slice 'box-deref 'shared-deref 'in-deref))
+  (seteq 'field 'slice-at 'sub-slice 'split-at 'array-slice 'box-deref 'shared-deref 'in-deref 'maybe-uninit-deref 'static-ref))
 
 (define (kw=? stx kw)
   (and (syntax? stx) (eq? (syntax-e stx) kw)))
@@ -129,7 +138,7 @@
     (define lst (syntax->list stx))
     (when (and lst (pair? lst) (identifier? (car lst)))
       (case (syntax-e (car lst))
-        [(define-struct define-const define-actor)
+        [(define-struct define-const define-static define-thread-local define-dispatch-table define-actor)
          (when (>= (length lst) 2) (add-id! (cadr lst)))]
         [(define-union)
          (when (>= (length lst) 2)
@@ -408,7 +417,16 @@
                                  (list 'Fn '#:no-suspend out-ps '-> (expand-type (caddr fn-rest) fn-ctx))
                                  (list 'Fn out-ps '-> (expand-type (caddr fn-rest) fn-ctx))))
                            (syntax->datum ty-stx))]
-                      [(Ref Mut Ptr Box Shared AtomicPtr Actor)
+                      [(CFn)
+                       ;; (CFn (T1 ...) -> R)
+                       (if (= (length rest) 3)
+                           (let ([p-stxs (or (syntax->list (car rest)) '())])
+                             (list 'CFn
+                                   (map (lambda (t) (expand-type t ctx)) p-stxs)
+                                   '->
+                                   (expand-type (caddr rest) ctx)))
+                           (syntax->datum ty-stx))]
+                      [(Ref Mut Ptr Box Shared AtomicPtr MaybeUninit Actor)
                        (cons (syntax-e head) (map (lambda (t) (expand-type t ctx)) rest))]
                       [else
                        (record-implicit-dep! head state)
@@ -544,7 +562,7 @@
     (cond
       [(identifier? step-stx)
        (case (syntax-e step-stx)
-         [(shared-deref box-deref in-deref array-slice) #f]
+         [(shared-deref box-deref in-deref maybe-uninit-deref array-slice) #f]
          [else step-stx])]
       [else
        (define sl (syntax->list step-stx))
@@ -558,8 +576,9 @@
        (case (syntax-e step-stx)
          [(shared-deref) (quasisyntax/loc step-stx (shared-deref #,cur-stx))]
          [(box-deref)    (quasisyntax/loc step-stx (box-deref #,cur-stx))]
-         [(in-deref)     (quasisyntax/loc step-stx (in-deref #,cur-stx))]
-         [(array-slice)  (quasisyntax/loc step-stx (array-slice #,cur-stx))]
+         [(in-deref)           (quasisyntax/loc step-stx (in-deref #,cur-stx))]
+         [(maybe-uninit-deref) (quasisyntax/loc step-stx (maybe-uninit-deref #,cur-stx))]
+         [(array-slice)        (quasisyntax/loc step-stx (array-slice #,cur-stx))]
          [else           (quasisyntax/loc step-stx (field #,cur-stx #,step-stx))])]
       [else
        (define sl (syntax->list step-stx))
@@ -673,18 +692,21 @@
      (list 'sub-slice (expand-expr (car args) ctx) (expand-expr (cadr args) ctx) (expand-expr (caddr args) ctx))]
     [(split-at)
      (list 'split-at (expand-expr (car args) ctx) (expand-expr (cadr args) ctx))]
-    [(array-slice box-deref shared-deref in-deref)
+    [(array-slice box-deref shared-deref in-deref maybe-uninit-deref)
      (list (syntax-e head) (expand-expr (car args) ctx))]
+    [(static-ref)
+     (record-implicit-dep! (car args) (ectx-state ctx))
+     (list 'static-ref (syntax-e (car args)))]
     [else (syntax->datum view-stx)]))
 
 (define (expand-prim-expr op args ctx)
   (cond
     [(eq? op 'cpu-has?)
      (cons 'cpu-has? (map syntax->datum args))]
-    [(eq? op 'null-ptr)
+    [(or (eq? op 'null-ptr) (eq? op 'cfn-null))
      (if (null? args)
-         '(null-ptr)
-         (list 'null-ptr (expand-type (car args) ctx)))]
+         (list op)
+         (list op (expand-type (car args) ctx)))]
     [(set-member? atomic-order-ops op)
      (cond
        [(and (>= (length args) 2) (kw=? (car args) '#:order))
@@ -969,12 +991,67 @@
                 (values (cons sym acc) pc2)))
             `((,(syntax-e tag-id) ,@(reverse rev-vars)) ,@(expand-body (cdr al) a-ctx))])))
      `(match ,@mode-kw ,target-d ,@arms)]
+    [(switch)
+     (define (expand-sw-key kstx)
+       (cond
+         [(identifier? kstx)
+          (record-implicit-dep! kstx state)
+          (syntax-e kstx)]
+         [else (syntax->datum kstx)]))
+     (define target-d (expand-expr (car args) ctx))
+     (define arms
+       (for/list ([astx (in-list (cdr args))])
+         (define al (syntax->list astx))
+         (define pat (car al))
+         (define pat-d
+           (cond
+             [(or (sym=? pat '_) (sym=? pat 'else)) (syntax-e pat)]
+             [(identifier? pat) (expand-sw-key pat)]
+             [(syntax->list pat)
+              => (lambda (kl)
+                   (if (and (= (length kl) 2)
+                            (sym=? (car kl) '-)
+                            (exact-integer? (syntax->datum (cadr kl))))
+                       (syntax->datum pat)
+                       (map expand-sw-key kl)))]
+             [else (syntax->datum pat)]))
+         `(,pat-d ,@(expand-body (cdr al) ctx))))
+     `(switch ,target-d ,@arms)]
+
+    [(dispatch tail-dispatch)
+     (define tbl-stx (car args))
+     (record-implicit-dep! tbl-stx state)
+     (define idx-d (expand-expr (cadr args) ctx))
+     (define arg-ds (map (lambda (a) (expand-expr a ctx)) (cddr args)))
+     `(,hsym ,(syntax-e tbl-stx) ,idx-d ,@arg-ds)]
+
+    [(tail-call)
+     (define fn-stx (car args))
+     (record-implicit-dep! fn-stx state)
+     (define rest-args (cdr args))
+     (cond
+       [(and (>= (length rest-args) 2) (kw=? (car rest-args) '#:types))
+        (define ts (map (lambda (t) (expand-type t ctx)) (or (syntax->list (cadr rest-args)) '())))
+        (define arg-ds (map (lambda (a) (expand-expr a ctx)) (cddr rest-args)))
+        `(tail-call ,(syntax-e fn-stx) #:types ,ts ,@arg-ds)]
+       [else
+        (define arg-ds (map (lambda (a) (expand-expr a ctx)) rest-args))
+        `(tail-call ,(syntax-e fn-stx) ,@arg-ds)])]
     [(defer)
      `(defer ,(expand-expr (car args) ctx) ,@(expand-body (cdr args) ctx))]
     [(assert)
      (list 'assert (expand-ip (car args) ctx))]
     [(sizeof)
      (list 'sizeof (expand-type (car args) ctx))]
+    [(static-ref tls-get)
+     (record-implicit-dep! (car args) state)
+     (list hsym (syntax-e (car args)))]
+    [(tls-set!)
+     (record-implicit-dep! (car args) state)
+     (list 'tls-set! (syntax-e (car args)) (expand-expr (cadr args) ctx))]
+    [(cfn-ref)
+     (record-implicit-dep! (car args) state)
+     (list 'cfn-ref (syntax-e (car args)))]
     [(with-arena)
      (define rid (car (syntax->list (car args))))
      (define-values (rsym c1) (ectx-bind-local ctx rid))
@@ -1066,6 +1143,8 @@
   (cond
     [(and fl (= (length fl) 3) (sym=? (cadr fl) ':))
      (list (syntax-e (car fl)) ': (expand-type (caddr fl) ctx))]
+    [(and fl (= (length fl) 4) (sym=? (cadr fl) ':) (kw=? (cadddr fl) '#:inline))
+     (list (syntax-e (car fl)) ': (expand-type (caddr fl) ctx) '#:inline)]
     [(and fl (= (length fl) 5) (sym=? (cadr fl) ':) (kw=? (cadddr fl) '#:align))
      (list (syntax-e (car fl)) ': (expand-type (caddr fl) ctx) '#:align (syntax->datum (list-ref fl 4)))]
     [else (syntax->datum fstx)]))
@@ -1089,6 +1168,8 @@
           (loop (cddr xs) (cons (syntax-e (cadr xs)) (cons '#:drop opts)))]
          [(kw=? (car xs) '#:send)
           (loop (cdr xs) (cons '#:send opts))]
+         [(kw=? (car xs) '#:static-zero)
+          (loop (cdr xs) (cons '#:static-zero opts))]
          [(kw=? (car xs) '#:align)
           (loop (cddr xs) (cons (syntax->datum (cadr xs)) (cons '#:align opts)))]
          [else
@@ -1138,6 +1219,27 @@
            (expand-type (cadddr lst) ctx)
            (expand-expr (list-ref lst 4) ctx))]
 
+    [(define-static define-thread-local)
+     ;; (define-static|define-thread-local name : Type [init-expr])
+     (if (= (length lst) 5)
+         (list head (syntax-e (cadr lst)) ':
+               (expand-type (cadddr lst) ctx)
+               (expand-expr (list-ref lst 4) ctx))
+         (list head (syntax-e (cadr lst)) ':
+               (expand-type (cadddr lst) ctx)))]
+
+    [(define-dispatch-table)
+     ;; (define-dispatch-table Name [#:cc preserve-none|fast] (fn0 fn1 ...))
+     (define dt-name (syntax-e (cadr lst)))
+     (define-values (cc-part entry-stx)
+       (if (and (>= (length (cddr lst)) 3) (kw=? (caddr lst) '#:cc))
+           (values (list '#:cc (syntax->datum (cadddr lst))) (list-ref lst 4))
+           (values '() (caddr lst))))
+     (define entry-ids (or (syntax->list entry-stx) '()))
+     (for ([eid (in-list entry-ids)])
+       (record-implicit-dep! eid state))
+     `(define-dispatch-table ,dt-name ,@cc-part ,(map syntax-e entry-ids))]
+
     [(define-fn)
      (define-values (_name-id hdr-d ctx2) (expand-fn-header (cadr lst) ctx))
      (define-values (ret-part after-ret)
@@ -1159,6 +1261,8 @@
           (loop (cddr xs) (cons (syntax->datum (cadr xs)) (cons '#:inline clauses)))]
          [(kw=? (car xs) '#:cold)
           (loop (cdr xs) (cons '#:cold clauses))]
+         [(kw=? (car xs) '#:cc)
+          (loop (cddr xs) (cons (syntax->datum (cadr xs)) (cons '#:cc clauses)))]
          [(kw=? (car xs) '#:target)
           (loop (cddr xs) (cons (syntax->datum (cadr xs)) (cons '#:target clauses)))]
          [else
@@ -1193,6 +1297,8 @@
           (loop (cddr xs) (cons (syntax->datum (cadr xs)) (cons '#:inline clauses)))]
          [(kw=? (car xs) '#:cold)
           (loop (cdr xs) (cons '#:cold clauses))]
+         [(kw=? (car xs) '#:cc)
+          (loop (cddr xs) (cons (syntax->datum (cadr xs)) (cons '#:cc clauses)))]
          [(kw=? (car xs) '#:target)
           (loop (cddr xs) (cons (syntax->datum (cadr xs)) (cons '#:target clauses)))]
          [else

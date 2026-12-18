@@ -4,7 +4,8 @@
 ;; Input slices may name pinned table records or temporary expression
 ;; values. Only the chosen extreme, concatenation and DISTINCT keys survive
 ;; a step. The same arithmetic is used for grouped and counted scans.
-(require (only-in "sql-results.rkt" SqlResultCell SqlResultRow sql-null-cell)
+(require (only-in "sql-cell.rkt" val-num-of)
+         (only-in "sql-results.rkt" SqlResultCell SqlResultRow sql-null-cell)
          bedrock/std/vec "aggregate.rkt" "aggregate-scan.rkt" "bytes.rkt"
          "decimal.rkt" "ext-format.rkt" "funcs.rkt" "sql-buffer.rkt"
          "sql-rows.rkt" "sql-sets.rkt" "sql-text.rkt" "value.rkt" "volcano-expr.rkt")
@@ -357,7 +358,7 @@
 (define-fn (sql-agg-cell [v : SqlAggResult]) -> SqlResultCell
   (let* ([data (replace-field! v data (bytes-empty))]
          [buf (replace-field! data data (vec-new #:types (u8)))])
-    (SqlResultCell (field v tag) #f (field v subtype) #f (field v i) (field v f)
+    (SqlResultCell (field v tag) #f (field v subtype) #f (val-num-of (field v tag) (field v i) (field v f))
                    (vec-into-boxed-slice buf))))
 
 ;; Invoke the registered SQL callback or report a SUM overflow at its

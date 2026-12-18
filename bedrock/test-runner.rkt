@@ -115,6 +115,8 @@
                      (k-module-artifact-unions art)
                      (k-module-artifact-effects art)
                      (k-module-artifact-consts art)
+                     (k-module-artifact-globals art)
+                     (k-module-artifact-dispatch-tables art)
                      (k-module-artifact-imports-c art)
                      (k-module-artifact-actors art)))
    (for/hasheq ([d (in-list (append (k-module-artifact-fns art)

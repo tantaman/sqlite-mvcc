@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::kernel::ast::{ImportCAttrs, InlineAttr};
+use crate::kernel::ast::{CallConv, ImportCAttrs, InlineAttr};
 use crate::kernel::runtime::is_runtime_symbol;
 use crate::sexpr::Loc;
 
@@ -193,6 +193,7 @@ pub enum CExtAttr {
 pub struct CoreFnAttrs {
     pub inline: Option<InlineAttr>,
     pub cold: bool,
+    pub cc: CallConv,
     pub target_features: Vec<String>,
     pub noalias: BTreeSet<String>,
     pub readonly: BTreeSet<String>,
@@ -229,9 +230,19 @@ pub struct CoreFn {
 }
 
 #[derive(Clone, Debug)]
+pub struct CoreDispatchTable {
+    pub name: String,
+    pub cc: CallConv,
+    pub entries: Vec<String>,
+    pub param_types: Vec<CoreType>,
+    pub ret_types: Vec<CoreType>,
+}
+
+#[derive(Clone, Debug)]
 pub struct CoreProg {
     pub imports: Vec<CoreImport>,
     pub fns: Vec<CoreFn>,
+    pub dispatch_tables: Vec<CoreDispatchTable>,
 }
 
 // ============================================================================
@@ -429,7 +440,7 @@ pub enum CoreExpr {
     Switch {
         ty: CoreType,
         val: Box<CoreExpr>,
-        cases: Vec<(i128, CoreExpr)>,
+        cases: Vec<(Vec<i128>, CoreExpr)>,
         default: Box<CoreExpr>,
         res_tys: Vec<CoreType>,
         loc: Loc,
@@ -641,12 +652,30 @@ pub enum CoreExpr {
         fn_name: String,
         args: Vec<CoreExpr>,
         ret_types: Vec<CoreType>,
+        musttail: bool,
+        loc: Loc,
+    },
+    Dispatch {
+        table: String,
+        idx: Box<CoreExpr>,
+        args: Vec<CoreExpr>,
+        ret_types: Vec<CoreType>,
+        musttail: bool,
         loc: Loc,
     },
     CallC {
         fn_name: String,
         args: Vec<CoreExpr>,
         ret_type: CoreType,
+        loc: Loc,
+    },
+    CallIndirect {
+        callee: Box<CoreExpr>,
+        args: Vec<CoreExpr>,
+        arg_types: Vec<CoreType>,
+        param_ext: Vec<Option<CExtAttr>>,
+        ret_type: CoreType,
+        ret_ext: Option<CExtAttr>,
         loc: Loc,
     },
 }
@@ -706,6 +735,18 @@ pub fn walk_core_expr<F: FnMut(&CoreExpr)>(e: &CoreExpr, f: &mut F) {
         | CoreExpr::Return { vals: args, .. }
         | CoreExpr::Call { args, .. }
         | CoreExpr::CallC { args, .. } => {
+            for a in args {
+                walk_core_expr(a, f);
+            }
+        }
+        CoreExpr::Dispatch { idx, args, .. } => {
+            walk_core_expr(idx, f);
+            for a in args {
+                walk_core_expr(a, f);
+            }
+        }
+        CoreExpr::CallIndirect { callee, args, .. } => {
+            walk_core_expr(callee, f);
             for a in args {
                 walk_core_expr(a, f);
             }
@@ -829,6 +870,12 @@ pub fn core_expr_size_at_most(e: &CoreExpr, limit: usize) -> bool {
             | CoreExpr::Return { vals: args, .. }
             | CoreExpr::Call { args, .. }
             | CoreExpr::CallC { args, .. } => args.iter().all(|a| go(a, cnt, limit)),
+            CoreExpr::Dispatch { idx, args, .. } => {
+                go(idx, cnt, limit) && args.iter().all(|a| go(a, cnt, limit))
+            }
+            CoreExpr::CallIndirect { callee, args, .. } => {
+                go(callee, cnt, limit) && args.iter().all(|a| go(a, cnt, limit))
+            }
             CoreExpr::Assume { cond, .. } => go(cond, cnt, limit),
             CoreExpr::BinOp { lhs, rhs, .. } => go(lhs, cnt, limit) && go(rhs, cnt, limit),
             CoreExpr::UnOp { arg, .. }
@@ -919,6 +966,32 @@ pub fn verify_core_prog(prog: &CoreProg) -> Result<(), String> {
     for im in &prog.imports {
         imp_sigs.insert(im.name.as_str(), (&im.params, im.ret_type));
     }
+    let mut dt_sigs: HashMap<&str, (&[CoreType], &[CoreType])> =
+        HashMap::with_capacity(prog.dispatch_tables.len());
+    for dt in &prog.dispatch_tables {
+        if dt.entries.is_empty() {
+            return Err(format!(
+                "verify_core_prog: dispatch table `{}` is empty",
+                dt.name
+            ));
+        }
+        for entry in &dt.entries {
+            let Some((eps, erts)) = fn_sigs.get(entry.as_str()) else {
+                return Err(format!(
+                    "verify_core_prog: dispatch table `{}` entry `{}` is unknown",
+                    dt.name, entry
+                ));
+            };
+            let ep_tys: Vec<CoreType> = eps.iter().map(|(_, t)| *t).collect();
+            if ep_tys.as_slice() != dt.param_types.as_slice() || *erts != dt.ret_types.as_slice() {
+                return Err(format!(
+                    "verify_core_prog: dispatch table `{}` entry `{}` signature mismatch",
+                    dt.name, entry
+                ));
+            }
+        }
+        dt_sigs.insert(dt.name.as_str(), (&dt.param_types, &dt.ret_types));
+    }
 
     for f in &prog.fns {
         let mut env: HashMap<&str, CoreType> = HashMap::with_capacity(f.params.len());
@@ -945,6 +1018,32 @@ pub fn verify_core_prog(prog: &CoreProg) -> Result<(), String> {
             }
         }
         verify_core_expr(&f.body, &mut env, &fn_sigs, &imp_sigs, &f.name)?;
+        let mut dt_err: Option<String> = None;
+        walk_core_expr(&f.body, &mut |x| {
+            if dt_err.is_some() {
+                return;
+            }
+            if let CoreExpr::Dispatch { table, args, .. } = x {
+                match dt_sigs.get(table.as_str()) {
+                    None => {
+                        dt_err = Some(format!(
+                            "verify_core_prog: dispatch to unknown table `{}` in `{}`",
+                            table, f.name
+                        ));
+                    }
+                    Some((ptys, _)) if args.len() != ptys.len() => {
+                        dt_err = Some(format!(
+                            "verify_core_prog: dispatch arity mismatch on `{}` in `{}`: got {}, expected {}",
+                            table, f.name, args.len(), ptys.len()
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        if let Some(err) = dt_err {
+            return Err(err);
+        }
     }
     Ok(())
 }
@@ -1104,13 +1203,28 @@ fn verify_core_expr<'a>(
                     ty, cur_fn
                 ));
             }
+            let bits = ty.int_bits().unwrap_or(64);
+            let mask: u128 = if bits >= 64 {
+                u64::MAX as u128
+            } else {
+                (1u128 << bits) - 1
+            };
             let mut seen_cases = HashSet::new();
-            for (k, _) in cases {
-                if !seen_cases.insert(*k) {
+            for (ks, _) in cases {
+                if ks.is_empty() {
                     return Err(format!(
-                        "verify_core_prog: duplicate switch case {} in `{}`",
-                        k, cur_fn
+                        "verify_core_prog: empty switch case key list in `{}`",
+                        cur_fn
                     ));
+                }
+                for k in ks {
+                    let norm = (*k as u128) & mask;
+                    if !seen_cases.insert(norm) {
+                        return Err(format!(
+                            "verify_core_prog: duplicate switch case {} in `{}`",
+                            k, cur_fn
+                        ));
+                    }
                 }
             }
             verify_core_expr(val, env, fn_sigs, imp_sigs, cur_fn)?;
@@ -1279,6 +1393,33 @@ fn verify_core_expr<'a>(
                     params.len()
                 ));
             }
+            for a in args {
+                verify_core_expr(a, env, fn_sigs, imp_sigs, cur_fn)?;
+            }
+            Ok(())
+        }
+        CoreExpr::Dispatch { idx, args, .. } => {
+            verify_core_expr(idx, env, fn_sigs, imp_sigs, cur_fn)?;
+            for a in args {
+                verify_core_expr(a, env, fn_sigs, imp_sigs, cur_fn)?;
+            }
+            Ok(())
+        }
+        CoreExpr::CallIndirect {
+            callee,
+            args,
+            arg_types,
+            ..
+        } => {
+            if args.len() != arg_types.len() {
+                return Err(format!(
+                    "verify_core_prog: call-indirect arity mismatch in `{}`: got {}, expected {}",
+                    cur_fn,
+                    args.len(),
+                    arg_types.len()
+                ));
+            }
+            verify_core_expr(callee, env, fn_sigs, imp_sigs, cur_fn)?;
             for a in args {
                 verify_core_expr(a, env, fn_sigs, imp_sigs, cur_fn)?;
             }
@@ -1651,10 +1792,68 @@ pub fn annotate_core_memory_attrs(prog: &mut CoreProg) {
                 };
                 (mem_join(args_eff, call_eff), Some(PtrOrig::Other))
             }
+            CoreExpr::Dispatch { table, idx, args, .. } => {
+                let (ie, _) = analyze_expr(idx, penv, mem_map, imp_by_name, fn_params_by_name);
+                let dt_key = format!("__dt::{}", table);
+                let ceff = mem_map
+                    .get(&dt_key)
+                    .copied()
+                    .unwrap_or(None);
+                let cparams = fn_params_by_name.get(&dt_key);
+                let mut args_eff = mem_join(Some(MemoryAttr::Read), ie);
+                let mut ptr_origs = Vec::new();
+                for (i, a) in args.iter().enumerate() {
+                    let (ae, ao) = analyze_expr(a, penv, mem_map, imp_by_name, fn_params_by_name);
+                    args_eff = mem_join(args_eff, ae);
+                    if cparams.and_then(|ps| ps.get(i)) == Some(&CoreType::Ptr) {
+                        ptr_origs.push(ao);
+                    }
+                }
+                let call_eff = match ceff {
+                    Some(MemoryAttr::None) => Some(MemoryAttr::None),
+                    Some(MemoryAttr::Read) => Some(MemoryAttr::Read),
+                    Some(MemoryAttr::ArgMemRead) => {
+                        let mut e = Some(MemoryAttr::None);
+                        for o in ptr_origs {
+                            e = mem_join(e, read_eff_for(o));
+                        }
+                        e
+                    }
+                    Some(MemoryAttr::ArgMemRw) => {
+                        let mut e = Some(MemoryAttr::None);
+                        for o in ptr_origs {
+                            e = mem_join(e, write_eff_for(o));
+                        }
+                        e
+                    }
+                    None => None,
+                };
+                (mem_join(args_eff, call_eff), Some(PtrOrig::Other))
+            }
+            CoreExpr::CallIndirect { callee, args, .. } => {
+                let _ = analyze_expr(callee, penv, mem_map, imp_by_name, fn_params_by_name);
+                for a in args {
+                    let _ = analyze_expr(a, penv, mem_map, imp_by_name, fn_params_by_name);
+                }
+                (None, Some(PtrOrig::Other))
+            }
         }
     }
 
+    let mut fn_params_by_name = fn_params_by_name;
+    for dt in &prog.dispatch_tables {
+        fn_params_by_name.insert(format!("__dt::{}", dt.name), dt.param_types.clone());
+    }
+
     loop {
+        for dt in &prog.dispatch_tables {
+            let mut joined = Some(MemoryAttr::None);
+            for entry in &dt.entries {
+                let ee = mem_map.get(entry).copied().unwrap_or(None);
+                joined = mem_join(joined, ee);
+            }
+            mem_map.insert(format!("__dt::{}", dt.name), joined);
+        }
         let mut changed = false;
         let mut next_map = HashMap::with_capacity(prog.fns.len());
         for f in &prog.fns {
@@ -2001,10 +2200,42 @@ pub fn annotate_core_nocapture(prog: &mut CoreProg) {
                 }
                 BTreeSet::new()
             }
+            CoreExpr::Dispatch { table, idx, args, .. } => {
+                let _ = walk_cap(idx, env, nocap, captured);
+                let dt_key = format!("__dt::{}", table);
+                let callee_nc = nocap.get(&dt_key);
+                for (i, a) in args.iter().enumerate() {
+                    let s = walk_cap(a, env, nocap, captured);
+                    if !callee_nc.map_or(false, |nc| nc.contains(&i)) {
+                        union_into(captured, &s);
+                    }
+                }
+                BTreeSet::new()
+            }
+            CoreExpr::CallIndirect { callee, args, .. } => {
+                let sc = walk_cap(callee, env, nocap, captured);
+                union_into(captured, &sc);
+                for a in args {
+                    let s = walk_cap(a, env, nocap, captured);
+                    union_into(captured, &s);
+                }
+                BTreeSet::new()
+            }
         }
     }
 
     loop {
+        for dt in &prog.dispatch_tables {
+            let mut inter: Option<HashSet<usize>> = None;
+            for entry in &dt.entries {
+                let enc = nocap.get(entry).cloned().unwrap_or_default();
+                inter = Some(match inter {
+                    None => enc,
+                    Some(cur) => cur.intersection(&enc).copied().collect(),
+                });
+            }
+            nocap.insert(format!("__dt::{}", dt.name), inter.unwrap_or_default());
+        }
         let mut changed = false;
         for f in &prog.fns {
             if f.export {

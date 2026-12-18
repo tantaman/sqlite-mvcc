@@ -79,7 +79,7 @@
   (let ([tag (field v tag)] [subtype (field v subtype)])
     (if (or (= tag SQLITE_TEXT) (= tag SQLITE_BLOB))
         (let-view ([(s n) (sql-cell-bytes v)]) (sql-result-copy tag subtype s n))
-        (SqlResultCell tag #f subtype #f (field v i) (field v f)
+        (SqlResultCell tag #f subtype #f (field v num)
                        (vec-into-boxed-slice (vec-new #:types (u8)))))))
 
 (define-fn (returning-cell! [slot : SqlProjectionSlot]

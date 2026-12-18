@@ -192,7 +192,9 @@
          db-engine-update-schema
          db-engine-get-untracked
          db-engine-get-span-fast
+         db-engine-get-span-nonobj
          db-engine-scan-range-span-fast
+         db-engine-scan-range-span-obj
          db-engine-table-count-fast
          db-engine-table-verify
          db-engine-idx-verify
@@ -201,7 +203,27 @@
          db-engine-table-range-count-fast
          db-engine-table-nth-span-fast
          db-engine-table-scan-range-offset-span-fast
+         db-engine-table-scan-range-offset-span-obj
          db-engine-table-scan-range-offset-desc-span-fast
+         db-engine-table-scan-range-offset-desc-span-obj
+         db-engine-idx-scan-rows-offset-span-obj
+         db-engine-idx-scan-rows-offset-desc-span-obj
+         db-engine-idx-scan-keys-offset-span-obj
+         db-engine-idx-scan-blocks-obj
+         db-engine-idx-scan-rows-span-nonobj
+         db-engine-idx-scan-rows-span-obj
+         db-engine-idx-get-span-nonobj
+         db-engine-idx-scan-kv-span-nonobj
+         db-engine-idx-scan-kv-span-obj
+         db-engine-idx-scan-all-kv-span-obj
+         db-engine-idx-scan-kv-offset-span-obj
+         db-engine-idx-scan-kv-offset-desc-span-obj
+         db-engine-idx-scan-all-kv-offset-span-obj
+         db-engine-idx-scan-all-kv-offset-desc-span-obj
+         db-engine-idx-scan-clustered-rows-span-nonobj
+         db-engine-idx-scan-clustered-rows-span-obj
+         db-engine-idx-scan-clustered-rows-offset-span-obj
+         db-engine-idx-scan-clustered-rows-offset-desc-span-obj
          db-engine-table-range-edge-span-fast
          ;; Secondary index DDL & wait-free epoch reads
          db-engine-create-index
@@ -406,6 +428,7 @@
          db-batch-try-apply!
          db-batch-try-apply-status!
          db-batch-publish!
+         db-batch-publish-mut!
          db-batch-publish-cow!
          db-batch-publish-cow-mut!
          db-batch-publish-cow-cas-mut!
@@ -6495,6 +6518,30 @@
            (db-root-get-untracked-paged cur table-id key)
            [(LoadBNode pid txid) (cow-vec-load-bnode cv pid txid)])))]))
 
+;; Zero-Suspend epoch-scoped point lookup for `:memory:` and POSIX CoW engines
+;; when the caller ALREADY holds a `FastShmPin` (nested inside an active scan).
+(define-fn (db-engine-get-span-nonobj [eng : (Ref DbEngine)]
+                                      [table-id : u32]
+                                      [key : i64]) -> bool
+  #:effects (EmitValSpan TableNotFound)
+  (cond
+    [(not (db-engine-is-cow? eng))
+     (with-epoch
+       (let ([cur (epoch-load (field eng root-ptr))])
+         (db-root-get-span-untracked cur table-id key)))]
+    [else
+     (with-epoch
+       (let-view ([cv (field eng cow-pager)])
+         (let ([cur (epoch-load (field eng root-ptr))])
+           (vec-with-ref #:types ((Shared CowPager) bool) cv 0
+             (lambda ([cp-sh : (Ref (Shared CowPager))])
+               (with-view ([cp (shared-deref cp-sh)]
+                           [bn (cow-pager-with-bnodes cp)])
+                 (handle
+                   (db-root-get-span-untracked-cow-fast cur bn table-id key)
+                   [(LoadBNode pid txid) (cow-pager-load-bnode-posix-safe cp pid txid)])))
+             #f))))]))
+
 ;; Zero-write, zero-retain, zero-shared-clone, zero-malloc epoch-scoped point lookup!
 (define-fn (db-engine-get-span-fast [eng : (Ref DbEngine)]
                                     [table-id : u32]
@@ -6509,17 +6556,7 @@
      (let ([pin (db-engine-cow-pin-fast eng)])
        (if (not (fast-shm-pin-ok? pin))
            #f
-           (with-epoch
-             (let-view ([cv (field eng cow-pager)])
-               (let ([cur (epoch-load (field eng root-ptr))])
-                 (vec-with-ref #:types ((Shared CowPager) bool) cv 0
-                   (lambda ([cp-sh : (Ref (Shared CowPager))])
-                     (with-view ([cp (shared-deref cp-sh)]
-                                 [bn (cow-pager-with-bnodes cp)])
-                       (handle
-                         (db-root-get-span-untracked-cow-fast cur bn table-id key)
-                         [(LoadBNode pid txid) (cow-pager-load-bnode-posix-safe cp pid txid)])))
-                   #f))))))]
+           (db-engine-get-span-nonobj eng table-id key)))]
     [else
      (let* ([_pin (db-engine-cow-pin-fast eng)]
             [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
@@ -6527,6 +6564,19 @@
          (handle
            (db-root-get-span-untracked-paged cur table-id key)
            [(LoadBNode pid txid) (cow-vec-load-bnode cv pid txid)])))]))
+
+(define-fn (db-engine-scan-range-span-obj [eng : (Ref DbEngine)]
+                                          [table-id : u32]
+                                          [lo : i64]
+                                          [hi : i64]) -> Unit
+  #:effects (EmitKvSpan TableNotFound)
+  (let ([_pin (db-engine-cow-pin-fast eng)])
+    (let-view ([cv (field eng cow-pager)])
+      (let ([cur (with-epoch (retain (epoch-load (field eng root-ptr))))])
+        (handle
+          (db-root-scan-range-span-untracked-prefetch-paged cur table-id lo hi)
+          [(LoadBNode pid txid) (cow-vec-load-bnode cv pid txid)]
+          [(PrefetchBPage pid)  (cow-vec-prefetch-page! cv pid)])))))
 
 ;; Zero-retain, zero-shared-clone lock-free range scan for `:memory:` and POSIX CoW;
 ;; object storage retains one `DbRoot` snapshot outside `with-epoch` so `SuspendWait` works.
@@ -6541,13 +6591,7 @@
        (let ([cur (epoch-load (field eng root-ptr))])
          (db-root-scan-range-span-untracked cur table-id lo hi)))]
     [(db-engine-is-object? eng)
-     (let ([_pin (db-engine-cow-pin-fast eng)])
-       (let-view ([cv (field eng cow-pager)])
-         (let ([cur (with-epoch (retain (epoch-load (field eng root-ptr))))])
-           (handle
-             (db-root-scan-range-span-untracked-prefetch-paged cur table-id lo hi)
-             [(LoadBNode pid txid) (cow-vec-load-bnode cv pid txid)]
-             [(PrefetchBPage pid)  (cow-vec-prefetch-page! cv pid)]))))]
+     (db-engine-scan-range-span-obj eng table-id lo hi)]
     [else
      (let ([pin (db-engine-cow-pin-fast eng)])
        (when (fast-shm-pin-ok? pin)
@@ -6711,6 +6755,18 @@
            [(LoadBNode pid txid) (cow-vec-load-bnode cv pid txid)])))]))
 
 ;; Wait-free epoch-scoped O(log N + limit) offset-jumping primary-key range scan.
+(define-fn (db-engine-table-scan-range-offset-span-obj [eng : (Ref DbEngine)]
+                                                       [table-id : u32]
+                                                       [lo : i64] [hi : i64]
+                                                       [offset : u64] [limit : u64]) -> u64
+  #:effects (TableNotFound EmitKvSpan)
+  (let* ([_pin (db-engine-cow-pin-fast eng)]
+         [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
+    (let-view ([cv (field eng cow-pager)])
+      (handle
+        (db-root-table-scan-range-offset-span-untracked-paged cur table-id lo hi offset limit)
+        [(LoadBNode pid txid) (cow-vec-load-bnode cv pid txid)]))))
+
 (define-fn (db-engine-table-scan-range-offset-span-fast [eng : (Ref DbEngine)]
                                                         [table-id : u32]
                                                         [lo : i64]
@@ -6734,12 +6790,19 @@
                    (db-root-table-scan-range-offset-span-untracked-paged cur table-id lo hi offset limit)
                    [(LoadBNode pid txid) (cow-vec-load-bnode-posix cv pid txid)]))))))]
     [else
-     (let* ([_pin (db-engine-cow-pin-fast eng)]
-            [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
-       (let-view ([cv (field eng cow-pager)])
-         (handle
-           (db-root-table-scan-range-offset-span-untracked-paged cur table-id lo hi offset limit)
-           [(LoadBNode pid txid) (cow-vec-load-bnode cv pid txid)])))]))
+     (db-engine-table-scan-range-offset-span-obj eng table-id lo hi offset limit)]))
+
+(define-fn (db-engine-table-scan-range-offset-desc-span-obj [eng : (Ref DbEngine)]
+                                                            [table-id : u32]
+                                                            [lo : i64] [hi : i64]
+                                                            [offset : u64] [limit : u64]) -> u64
+  #:effects (TableNotFound EmitKvSpan)
+  (let* ([_pin (db-engine-cow-pin-fast eng)]
+         [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
+    (let-view ([cv (field eng cow-pager)])
+      (handle
+        (db-root-table-scan-range-offset-desc-span-untracked-paged cur table-id lo hi offset limit)
+        [(LoadBNode pid txid) (cow-vec-load-bnode cv pid txid)]))))
 
 ;; Wait-free epoch-scoped O(log N + limit) DESCENDING offset-jumping primary-key range scan.
 (define-fn (db-engine-table-scan-range-offset-desc-span-fast [eng : (Ref DbEngine)]
@@ -6765,12 +6828,7 @@
                    (db-root-table-scan-range-offset-desc-span-untracked-paged cur table-id lo hi offset limit)
                    [(LoadBNode pid txid) (cow-vec-load-bnode-posix cv pid txid)]))))))]
     [else
-     (let* ([_pin (db-engine-cow-pin-fast eng)]
-            [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
-       (let-view ([cv (field eng cow-pager)])
-         (handle
-           (db-root-table-scan-range-offset-desc-span-untracked-paged cur table-id lo hi offset limit)
-           [(LoadBNode pid txid) (cow-vec-load-bnode cv pid txid)])))]))
+     (db-engine-table-scan-range-offset-desc-span-obj eng table-id lo hi offset limit)]))
 
 ;; Wait-free epoch-scoped O(log N) primary-key range edge lookup (MIN when want-last=#f, MAX when #t).
 (define-fn (db-engine-table-range-edge-span-fast [eng : (Ref DbEngine)]
@@ -6905,26 +6963,33 @@
                            (field acc count))))
                      0)))))))]
     [else
-     (let* ([_pin (db-engine-cow-pin-fast eng)]
-            [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
-       (let-view ([cv (field eng cow-pager)])
-         (unless (db-root-table-active? cur table-id)
-           (perform TableNotFound))
-         (let ([acc (EmitCountAcc 0)])
-           (let ([_n
-                  (handle
-                    (db-root-idx-scan-range-offset-span-paged cur index-id lo hi offset limit)
-                    [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)]
-                    [(KEmitKeySpan _kb _ko _kl rid)
-                     (let ([_found
-                            (handle
-                              (db-root-get-span-untracked-paged cur table-id rid)
-                              [(LoadBNode pid txid) (cow-vec-load-bnode cv pid txid)]
-                              [(EmitValSpan buf off len)
-                               (set-field! acc count (+ (field acc count) 1))
-                               (perform EmitKvSpan rid buf off len)])])
-                       (void))])])
-             (field acc count)))))]))
+     (db-engine-idx-scan-rows-offset-span-obj eng index-id table-id lo hi offset limit)]))
+
+(define-fn (db-engine-idx-scan-rows-offset-span-obj [eng : (Ref DbEngine)]
+                                                    [index-id : u32] [table-id : u32]
+                                                    [lo : (Ref Bytes)] [hi : (Ref Bytes)]
+                                                    [offset : u64] [limit : u64]) -> u64
+  #:effects (TableNotFound EmitKvSpan)
+  (let* ([_pin (db-engine-cow-pin-fast eng)]
+         [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
+    (let-view ([cv (field eng cow-pager)])
+      (unless (db-root-table-active? cur table-id)
+        (perform TableNotFound))
+      (let ([acc (EmitCountAcc 0)])
+        (let ([_n
+               (handle
+                 (db-root-idx-scan-range-offset-span-paged cur index-id lo hi offset limit)
+                 [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)]
+                 [(KEmitKeySpan _kb _ko _kl rid)
+                  (let ([_found
+                         (handle
+                           (db-root-get-span-untracked-paged cur table-id rid)
+                           [(LoadBNode pid txid) (cow-vec-load-bnode cv pid txid)]
+                           [(EmitValSpan buf off len)
+                            (set-field! acc count (+ (field acc count) 1))
+                            (perform EmitKvSpan rid buf off len)])])
+                    (void))])])
+          (field acc count))))))
 
 ;; O(log N + limit) DESCENDING secondary index -> base-table offset-jumping row scan.
 (define-fn (db-engine-idx-scan-rows-offset-desc-span-fast [eng : (Ref DbEngine)]
@@ -6984,29 +7049,51 @@
                            (field acc count))))
                      0)))))))]
     [else
-     (let* ([_pin (db-engine-cow-pin-fast eng)]
-            [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
-       (let-view ([cv (field eng cow-pager)])
-         (unless (db-root-table-active? cur table-id)
-           (perform TableNotFound))
-         (let ([acc (EmitCountAcc 0)])
-           (let ([_n
-                  (handle
-                    (db-root-idx-scan-range-offset-desc-span-paged cur index-id lo hi offset limit)
-                    [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)]
-                    [(KEmitKeySpan _kb _ko _kl rid)
-                     (let ([_found
-                            (handle
-                              (db-root-get-span-untracked-paged cur table-id rid)
-                              [(LoadBNode pid txid) (cow-vec-load-bnode cv pid txid)]
-                              [(EmitValSpan buf off len)
-                               (set-field! acc count (+ (field acc count) 1))
-                               (perform EmitKvSpan rid buf off len)])])
-                       (void))])])
-             (field acc count)))))]))
+     (db-engine-idx-scan-rows-offset-desc-span-obj eng index-id table-id lo hi offset limit)]))
+
+(define-fn (db-engine-idx-scan-rows-offset-desc-span-obj [eng : (Ref DbEngine)]
+                                                         [index-id : u32] [table-id : u32]
+                                                         [lo : (Ref Bytes)] [hi : (Ref Bytes)]
+                                                         [offset : u64] [limit : u64]) -> u64
+  #:effects (TableNotFound EmitKvSpan)
+  (let* ([_pin (db-engine-cow-pin-fast eng)]
+         [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
+    (let-view ([cv (field eng cow-pager)])
+      (unless (db-root-table-active? cur table-id)
+        (perform TableNotFound))
+      (let ([acc (EmitCountAcc 0)])
+        (let ([_n
+               (handle
+                 (db-root-idx-scan-range-offset-desc-span-paged cur index-id lo hi offset limit)
+                 [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)]
+                 [(KEmitKeySpan _kb _ko _kl rid)
+                  (let ([_found
+                         (handle
+                           (db-root-get-span-untracked-paged cur table-id rid)
+                           [(LoadBNode pid txid) (cow-vec-load-bnode cv pid txid)]
+                           [(EmitValSpan buf off len)
+                            (set-field! acc count (+ (field acc count) 1))
+                            (perform EmitKvSpan rid buf off len)])])
+                    (void))])])
+          (field acc count))))))
 
 ;; Wait-free epoch-scoped covering index-only key scan (ASC or DESC, with offset & limit,
 ;; ZERO base-table fetches!).
+(define-fn (db-engine-idx-scan-keys-offset-span-obj [eng : (Ref DbEngine)]
+                                                    [index-id : u32]
+                                                    [lo : (Ref Bytes)] [hi : (Ref Bytes)]
+                                                    [offset : u64] [limit : u64]
+                                                    [desc : bool]) -> u64
+  #:effects (TableNotFound KEmitKeySpan)
+  (let* ([_pin (db-engine-cow-pin-fast eng)]
+         [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
+    (let-view ([cv (field eng cow-pager)])
+      (handle
+        (if desc
+            (db-root-idx-scan-range-offset-desc-span-paged cur index-id lo hi offset limit)
+            (db-root-idx-scan-range-offset-span-paged cur index-id lo hi offset limit))
+        [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)]))))
+
 (define-fn (db-engine-idx-scan-keys-offset-span-fast [eng : (Ref DbEngine)]
                                                      [index-id : u32]
                                                      [lo : (Ref Bytes)]
@@ -7035,14 +7122,17 @@
                        (db-root-idx-scan-range-offset-span-paged cur index-id lo hi offset limit))
                    [(LoadKBNode pid txid) (cow-vec-load-kbnode-posix cv pid txid)]))))))]
     [else
-     (let* ([_pin (db-engine-cow-pin-fast eng)]
-            [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
-       (let-view ([cv (field eng cow-pager)])
-         (handle
-           (if desc
-               (db-root-idx-scan-range-offset-desc-span-paged cur index-id lo hi offset limit)
-               (db-root-idx-scan-range-offset-span-paged cur index-id lo hi offset limit))
-           [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)])))]))
+     (db-engine-idx-scan-keys-offset-span-obj eng index-id lo hi offset limit desc)]))
+
+(define-fn (db-engine-idx-scan-blocks-obj [eng : (Ref DbEngine)] [index-id : u32]
+                                          [lo : (Ref Bytes)] [hi : (Ref Bytes)]) -> u64
+  #:effects (TableNotFound KEmitKeyBlock)
+  (let* ([_pin (db-engine-cow-pin-fast eng)]
+         [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
+    (let-view ([cv (field eng cow-pager)])
+      (handle
+        (db-root-idx-scan-key-blocks-paged cur index-id lo hi)
+        [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)]))))
 
 ;; Pin one root for a whole covering range, emitting its matching leaf
 ;; intervals in the same order as the ascending key-at-a-time scan.
@@ -7067,12 +7157,7 @@
                    (db-root-idx-scan-key-blocks-paged cur index-id lo hi)
                    [(LoadKBNode pid txid) (cow-vec-load-kbnode-posix cv pid txid)]))))))]
     [else
-     (let* ([_pin (db-engine-cow-pin-fast eng)]
-            [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
-       (let-view ([cv (field eng cow-pager)])
-         (handle
-           (db-root-idx-scan-key-blocks-paged cur index-id lo hi)
-           [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)])))]))
+     (db-engine-idx-scan-blocks-obj eng index-id lo hi)]))
 
 ;; Wait-free epoch-scoped O(log N) secondary-index range edge lookup (MIN / next-key-ge / MAX).
 (define-fn (db-engine-idx-range-edge-span-fast [eng : (Ref DbEngine)]
@@ -7324,12 +7409,13 @@
           (recur (+ i 1))))
       (vec-clear! rids))))
 
-;; Zero-retain, zero-RC secondary index -> base-table row scan (`:memory:` and POSIX CoW).
-(define-fn (db-engine-idx-scan-rows-span-fast [eng : (Ref DbEngine)]
-                                              [index-id : u32]
-                                              [table-id : u32]
-                                              [lo : (Ref Bytes)]
-                                              [hi : (Ref Bytes)]) -> Unit
+;; Zero-Suspend secondary index -> base-table row scan (`:memory:` and POSIX CoW)
+;; when the caller ALREADY holds a `FastShmPin` (nested inside an active scan).
+(define-fn (db-engine-idx-scan-rows-span-nonobj [eng : (Ref DbEngine)]
+                                                [index-id : u32]
+                                                [table-id : u32]
+                                                [lo : (Ref Bytes)]
+                                                [hi : (Ref Bytes)]) -> Unit
   #:effects (TableNotFound EmitKvSpan)
   (cond
     [(not (db-engine-is-cow? eng))
@@ -7346,45 +7432,66 @@
                      [(EmitValSpan buf off len)
                       (perform EmitKvSpan rid buf off len)])])
               (void))])))]
-    [(db-engine-is-object? eng)
-     (let ([_pin (db-engine-cow-pin-fast eng)])
+    [else
+     (with-epoch
        (let-view ([cv (field eng cow-pager)])
-         (let ([cur   (with-epoch (retain (epoch-load (field eng root-ptr))))]
-               [batch (vec-new #:types (i64))])
+         (let ([cur (epoch-load (field eng root-ptr))])
            (unless (db-root-table-active? cur table-id)
              (perform TableNotFound))
-           (handle
-             (db-root-idx-scan-range-span-untracked-paged cur index-id lo hi)
-             [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)]
-             [(KEmitKeySpan _kb _ko _kl rid)
-              (vec-push! batch rid)
-              (when (>= (vec-len batch) 32)
-                (obj-flush-idx-rowid-batch! cur cv table-id batch))])
-           (obj-flush-idx-rowid-batch! cur cv table-id batch))))]
+           (vec-with-ref #:types ((Shared CowPager) Unit) cv 0
+             (lambda ([cp-sh : (Ref (Shared CowPager))])
+               (with-view ([cp (shared-deref cp-sh)]
+                           [(bn kn) (cow-pager-with-caches cp)])
+                 (handle
+                   (db-root-idx-scan-range-span-untracked-cow-fast cur kn index-id lo hi)
+                   [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)]
+                   [(KEmitKeySpan _kb _ko _kl rid)
+                    (let ([_found
+                           (handle
+                             (db-root-get-span-untracked-cow-fast cur bn table-id rid)
+                             [(LoadBNode pid txid) (cow-pager-load-bnode-posix-safe cp pid txid)]
+                             [(EmitValSpan buf off len)
+                              (perform EmitKvSpan rid buf off len)])])
+                      (void))])))
+             (void)))))]))
+
+(define-fn (db-engine-idx-scan-rows-span-obj [eng : (Ref DbEngine)]
+                                             [index-id : u32]
+                                             [table-id : u32]
+                                             [lo : (Ref Bytes)]
+                                             [hi : (Ref Bytes)]) -> Unit
+  #:effects (TableNotFound EmitKvSpan)
+  (let ([_pin (db-engine-cow-pin-fast eng)])
+    (let-view ([cv (field eng cow-pager)])
+      (let ([cur   (with-epoch (retain (epoch-load (field eng root-ptr))))]
+            [batch (vec-new #:types (i64))])
+        (unless (db-root-table-active? cur table-id)
+          (perform TableNotFound))
+        (handle
+          (db-root-idx-scan-range-span-untracked-paged cur index-id lo hi)
+          [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)]
+          [(KEmitKeySpan _kb _ko _kl rid)
+           (vec-push! batch rid)
+           (when (>= (vec-len batch) 32)
+             (obj-flush-idx-rowid-batch! cur cv table-id batch))])
+        (obj-flush-idx-rowid-batch! cur cv table-id batch)))))
+
+;; Zero-retain, zero-RC secondary index -> base-table row scan (`:memory:` and POSIX CoW).
+(define-fn (db-engine-idx-scan-rows-span-fast [eng : (Ref DbEngine)]
+                                              [index-id : u32]
+                                              [table-id : u32]
+                                              [lo : (Ref Bytes)]
+                                              [hi : (Ref Bytes)]) -> Unit
+  #:effects (TableNotFound EmitKvSpan)
+  (cond
+    [(not (db-engine-is-cow? eng))
+     (db-engine-idx-scan-rows-span-nonobj eng index-id table-id lo hi)]
+    [(db-engine-is-object? eng)
+     (db-engine-idx-scan-rows-span-obj eng index-id table-id lo hi)]
     [else
      (let ([pin (db-engine-cow-pin-fast eng)])
        (when (fast-shm-pin-ok? pin)
-         (with-epoch
-           (let-view ([cv (field eng cow-pager)])
-             (let ([cur (epoch-load (field eng root-ptr))])
-               (unless (db-root-table-active? cur table-id)
-                 (perform TableNotFound))
-               (vec-with-ref #:types ((Shared CowPager) Unit) cv 0
-                 (lambda ([cp-sh : (Ref (Shared CowPager))])
-                   (with-view ([cp (shared-deref cp-sh)]
-                               [(bn kn) (cow-pager-with-caches cp)])
-                     (handle
-                       (db-root-idx-scan-range-span-untracked-cow-fast cur kn index-id lo hi)
-                       [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)]
-                       [(KEmitKeySpan _kb _ko _kl rid)
-                        (let ([_found
-                               (handle
-                                 (db-root-get-span-untracked-cow-fast cur bn table-id rid)
-                                 [(LoadBNode pid txid) (cow-pager-load-bnode-posix-safe cp pid txid)]
-                                 [(EmitValSpan buf off len)
-                                  (perform EmitKvSpan rid buf off len)])])
-                          (void))])))
-                 (void)))))))]))
+         (db-engine-idx-scan-rows-span-nonobj eng index-id table-id lo hi)))]))
 
 ;; Wait-free epoch-scoped secondary index first-in-range lookup (zero locks, zero retain, zero RC!).
 (define-fn (db-engine-idx-first-in-range-fast [eng : (Ref DbEngine)]
@@ -7421,30 +7528,40 @@
            [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)])))]))
 
 ;; Wait-free epoch-scoped clustered PK point get (zero-copy `KEmitValSpan`).
-(define-fn (db-engine-idx-get-span-fast [eng : (Ref DbEngine)]
-                                        [index-id : u32]
-                                        [key : (Ref Bytes)]) -> bool
+(define-fn (db-engine-idx-get-span-nonobj [eng : (Ref DbEngine)]
+                                          [index-id : u32]
+                                          [key : (Ref Bytes)]) -> bool
   #:effects (TableNotFound KEmitValSpan)
   (cond
     [(not (db-engine-is-cow? eng))
      (with-epoch
        (let ([cur (epoch-load (field eng root-ptr))])
          (db-root-idx-get-span-untracked cur index-id key)))]
+    [else
+     (with-epoch
+       (let-view ([cv (field eng cow-pager)])
+         (let ([cur (epoch-load (field eng root-ptr))])
+           (vec-with-ref #:types ((Shared CowPager) bool) cv 0
+             (lambda ([cp-sh : (Ref (Shared CowPager))])
+               (with-view ([cp (shared-deref cp-sh)]
+                           [kn (cow-pager-with-kbnodes cp)])
+                 (handle
+                   (db-root-idx-get-span-untracked-cow-fast cur kn index-id key)
+                   [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)])))
+             #f))))]))
+
+(define-fn (db-engine-idx-get-span-fast [eng : (Ref DbEngine)]
+                                        [index-id : u32]
+                                        [key : (Ref Bytes)]) -> bool
+  #:effects (TableNotFound KEmitValSpan)
+  (cond
+    [(not (db-engine-is-cow? eng))
+     (db-engine-idx-get-span-nonobj eng index-id key)]
     [(not (db-engine-is-object? eng))
      (let ([pin (db-engine-cow-pin-fast eng)])
        (if (not (fast-shm-pin-ok? pin))
            #f
-           (with-epoch
-             (let-view ([cv (field eng cow-pager)])
-               (let ([cur (epoch-load (field eng root-ptr))])
-                 (vec-with-ref #:types ((Shared CowPager) bool) cv 0
-                   (lambda ([cp-sh : (Ref (Shared CowPager))])
-                     (with-view ([cp (shared-deref cp-sh)]
-                                 [kn (cow-pager-with-kbnodes cp)])
-                       (handle
-                         (db-root-idx-get-span-untracked-cow-fast cur kn index-id key)
-                         [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)])))
-                   #f))))))]
+           (db-engine-idx-get-span-nonobj eng index-id key)))]
     [else
      (let* ([_pin (db-engine-cow-pin-fast eng)]
             [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
@@ -7452,6 +7569,41 @@
          (handle
            (db-root-idx-get-span-untracked-paged cur index-id key)
            [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)])))]))
+
+(define-fn (db-engine-idx-scan-kv-span-nonobj [eng : (Ref DbEngine)]
+                                              [index-id : u32]
+                                              [lo : (Ref Bytes)]
+                                              [hi : (Ref Bytes)]) -> Unit
+  #:effects (TableNotFound KEmitKvSpan)
+  (cond
+    [(not (db-engine-is-cow? eng))
+     (with-epoch
+       (let ([cur (epoch-load (field eng root-ptr))])
+         (db-root-idx-scan-kv-span-untracked cur index-id lo hi)))]
+    [else
+     (with-epoch
+       (let-view ([cv (field eng cow-pager)])
+         (let ([cur (epoch-load (field eng root-ptr))])
+           (vec-with-ref #:types ((Shared CowPager) Unit) cv 0
+             (lambda ([cp-sh : (Ref (Shared CowPager))])
+               (with-view ([cp (shared-deref cp-sh)]
+                           [kn (cow-pager-with-kbnodes cp)])
+                 (handle
+                   (db-root-idx-scan-kv-span-untracked-cow-fast cur kn index-id lo hi)
+                   [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)])))
+             (void)))))]))
+
+(define-fn (db-engine-idx-scan-kv-span-obj [eng : (Ref DbEngine)]
+                                           [index-id : u32]
+                                           [lo : (Ref Bytes)]
+                                           [hi : (Ref Bytes)]) -> Unit
+  #:effects (TableNotFound KEmitKvSpan)
+  (let* ([_pin (db-engine-cow-pin-fast eng)]
+         [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
+    (let-view ([cv (field eng cow-pager)])
+      (handle
+        (db-root-idx-scan-kv-span-untracked-paged cur index-id lo hi)
+        [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)]))))
 
 ;; Wait-free epoch-scoped clustered PK range KV scan (zero-copy `KEmitKvSpan`).
 (define-fn (db-engine-idx-scan-kv-span-fast [eng : (Ref DbEngine)]
@@ -7461,30 +7613,23 @@
   #:effects (TableNotFound KEmitKvSpan)
   (cond
     [(not (db-engine-is-cow? eng))
-     (with-epoch
-       (let ([cur (epoch-load (field eng root-ptr))])
-         (db-root-idx-scan-kv-span-untracked cur index-id lo hi)))]
+     (db-engine-idx-scan-kv-span-nonobj eng index-id lo hi)]
     [(not (db-engine-is-object? eng))
      (let ([pin (db-engine-cow-pin-fast eng)])
        (when (fast-shm-pin-ok? pin)
-         (with-epoch
-           (let-view ([cv (field eng cow-pager)])
-             (let ([cur (epoch-load (field eng root-ptr))])
-               (vec-with-ref #:types ((Shared CowPager) Unit) cv 0
-                 (lambda ([cp-sh : (Ref (Shared CowPager))])
-                   (with-view ([cp (shared-deref cp-sh)]
-                               [kn (cow-pager-with-kbnodes cp)])
-                     (handle
-                       (db-root-idx-scan-kv-span-untracked-cow-fast cur kn index-id lo hi)
-                       [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)])))
-                 (void)))))))]
+         (db-engine-idx-scan-kv-span-nonobj eng index-id lo hi)))]
     [else
-     (let* ([_pin (db-engine-cow-pin-fast eng)]
-            [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
-       (let-view ([cv (field eng cow-pager)])
-         (handle
-           (db-root-idx-scan-kv-span-untracked-paged cur index-id lo hi)
-           [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)])))]))
+     (db-engine-idx-scan-kv-span-obj eng index-id lo hi)]))
+
+(define-fn (db-engine-idx-scan-all-kv-span-obj [eng : (Ref DbEngine)]
+                                               [index-id : u32]) -> Unit
+  #:effects (TableNotFound KEmitKvSpan)
+  (let* ([_pin (db-engine-cow-pin-fast eng)]
+         [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
+    (let-view ([cv (field eng cow-pager)])
+      (handle
+        (db-root-idx-scan-all-kv-span-untracked-paged cur index-id)
+        [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)]))))
 
 ;; Wait-free epoch-scoped clustered PK full-table KV scan (unbounded, zero-copy `KEmitKvSpan`).
 (define-fn (db-engine-idx-scan-all-kv-span-fast [eng : (Ref DbEngine)]
@@ -7510,12 +7655,21 @@
                        [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)])))
                  (void)))))))]
     [else
-     (let* ([_pin (db-engine-cow-pin-fast eng)]
-            [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
-       (let-view ([cv (field eng cow-pager)])
-         (handle
-           (db-root-idx-scan-all-kv-span-untracked-paged cur index-id)
-           [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)])))]))
+     (db-engine-idx-scan-all-kv-span-obj eng index-id)]))
+
+(define-fn (db-engine-idx-scan-kv-offset-span-obj [eng : (Ref DbEngine)]
+                                                  [index-id : u32]
+                                                  [lo : (Ref Bytes)]
+                                                  [hi : (Ref Bytes)]
+                                                  [offset : u64]
+                                                  [limit : u64]) -> u64
+  #:effects (TableNotFound KEmitKvSpan)
+  (let* ([_pin (db-engine-cow-pin-fast eng)]
+         [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
+    (let-view ([cv (field eng cow-pager)])
+      (handle
+        (db-root-idx-scan-kv-offset-span-paged cur index-id lo hi offset limit)
+        [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)]))))
 
 (define-fn (db-engine-idx-scan-kv-offset-span-fast [eng : (Ref DbEngine)]
                                                    [index-id : u32]
@@ -7540,12 +7694,21 @@
                    (db-root-idx-scan-kv-offset-span-paged cur index-id lo hi offset limit)
                    [(LoadKBNode pid txid) (cow-vec-load-kbnode-posix cv pid txid)]))))))]
     [else
-     (let* ([_pin (db-engine-cow-pin-fast eng)]
-            [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
-       (let-view ([cv (field eng cow-pager)])
-         (handle
-           (db-root-idx-scan-kv-offset-span-paged cur index-id lo hi offset limit)
-           [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)])))]))
+     (db-engine-idx-scan-kv-offset-span-obj eng index-id lo hi offset limit)]))
+
+(define-fn (db-engine-idx-scan-kv-offset-desc-span-obj [eng : (Ref DbEngine)]
+                                                       [index-id : u32]
+                                                       [lo : (Ref Bytes)]
+                                                       [hi : (Ref Bytes)]
+                                                       [offset : u64]
+                                                       [limit : u64]) -> u64
+  #:effects (TableNotFound KEmitKvSpan)
+  (let* ([_pin (db-engine-cow-pin-fast eng)]
+         [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
+    (let-view ([cv (field eng cow-pager)])
+      (handle
+        (db-root-idx-scan-kv-offset-desc-span-paged cur index-id lo hi offset limit)
+        [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)]))))
 
 (define-fn (db-engine-idx-scan-kv-offset-desc-span-fast [eng : (Ref DbEngine)]
                                                         [index-id : u32]
@@ -7570,12 +7733,19 @@
                    (db-root-idx-scan-kv-offset-desc-span-paged cur index-id lo hi offset limit)
                    [(LoadKBNode pid txid) (cow-vec-load-kbnode-posix cv pid txid)]))))))]
     [else
-     (let* ([_pin (db-engine-cow-pin-fast eng)]
-            [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
-       (let-view ([cv (field eng cow-pager)])
-         (handle
-           (db-root-idx-scan-kv-offset-desc-span-paged cur index-id lo hi offset limit)
-           [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)])))]))
+     (db-engine-idx-scan-kv-offset-desc-span-obj eng index-id lo hi offset limit)]))
+
+(define-fn (db-engine-idx-scan-all-kv-offset-span-obj [eng : (Ref DbEngine)]
+                                                      [index-id : u32]
+                                                      [offset : u64]
+                                                      [limit : u64]) -> u64
+  #:effects (TableNotFound KEmitKvSpan)
+  (let* ([_pin (db-engine-cow-pin-fast eng)]
+         [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
+    (let-view ([cv (field eng cow-pager)])
+      (handle
+        (db-root-idx-scan-all-kv-offset-span-paged cur index-id offset limit)
+        [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)]))))
 
 (define-fn (db-engine-idx-scan-all-kv-offset-span-fast [eng : (Ref DbEngine)]
                                                        [index-id : u32]
@@ -7598,12 +7768,19 @@
                    (db-root-idx-scan-all-kv-offset-span-paged cur index-id offset limit)
                    [(LoadKBNode pid txid) (cow-vec-load-kbnode-posix cv pid txid)]))))))]
     [else
-     (let* ([_pin (db-engine-cow-pin-fast eng)]
-            [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
-       (let-view ([cv (field eng cow-pager)])
-         (handle
-           (db-root-idx-scan-all-kv-offset-span-paged cur index-id offset limit)
-           [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)])))]))
+     (db-engine-idx-scan-all-kv-offset-span-obj eng index-id offset limit)]))
+
+(define-fn (db-engine-idx-scan-all-kv-offset-desc-span-obj [eng : (Ref DbEngine)]
+                                                           [index-id : u32]
+                                                           [offset : u64]
+                                                           [limit : u64]) -> u64
+  #:effects (TableNotFound KEmitKvSpan)
+  (let* ([_pin (db-engine-cow-pin-fast eng)]
+         [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
+    (let-view ([cv (field eng cow-pager)])
+      (handle
+        (db-root-idx-scan-all-kv-offset-desc-span-paged cur index-id offset limit)
+        [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)]))))
 
 (define-fn (db-engine-idx-scan-all-kv-offset-desc-span-fast [eng : (Ref DbEngine)]
                                                             [index-id : u32]
@@ -7626,12 +7803,7 @@
                    (db-root-idx-scan-all-kv-offset-desc-span-paged cur index-id offset limit)
                    [(LoadKBNode pid txid) (cow-vec-load-kbnode-posix cv pid txid)]))))))]
     [else
-     (let* ([_pin (db-engine-cow-pin-fast eng)]
-            [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
-       (let-view ([cv (field eng cow-pager)])
-         (handle
-           (db-root-idx-scan-all-kv-offset-desc-span-paged cur index-id offset limit)
-           [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)])))]))
+     (db-engine-idx-scan-all-kv-offset-desc-span-obj eng index-id offset limit)]))
 
 (define-fn (db-engine-idx-range-edge-kv-span-fast [eng : (Ref DbEngine)]
                                                   [index-id : u32]
@@ -7716,12 +7888,11 @@
           (recur (+ i 1))))
       (vec-clear! pks))))
 
-;; Wait-free epoch-scoped secondary index -> clustered PK row scan (`pk_offset = rid`).
-(define-fn (db-engine-idx-scan-clustered-rows-span-fast [eng : (Ref DbEngine)]
-                                                        [index-id : u32]
-                                                        [clustered-idx-id : u32]
-                                                        [lo : (Ref Bytes)]
-                                                        [hi : (Ref Bytes)]) -> Unit
+(define-fn (db-engine-idx-scan-clustered-rows-span-nonobj [eng : (Ref DbEngine)]
+                                                          [index-id : u32]
+                                                          [clustered-idx-id : u32]
+                                                          [lo : (Ref Bytes)]
+                                                          [hi : (Ref Bytes)]) -> Unit
   #:effects (TableNotFound KEmitKvSpan)
   (cond
     [(not (db-engine-is-cow? eng))
@@ -7743,52 +7914,109 @@
                          [(KEmitValSpan vbuf voff vlen)
                           (perform KEmitKvSpan pk 0 (bytes-len pk) vbuf voff vlen)])])
                   (void))))])))]
-    [(db-engine-is-object? eng)
-     (let ([_pin (db-engine-cow-pin-fast eng)])
+    [else
+     (with-epoch
        (let-view ([cv (field eng cow-pager)])
-         (let ([cur   (with-epoch (retain (epoch-load (field eng root-ptr))))]
-               [batch (vec-new #:types (Bytes))])
+         (let ([cur (epoch-load (field eng root-ptr))]
+               [pk  (bytes-with-cap 64)])
            (unless (db-root-index-active? cur clustered-idx-id)
              (perform TableNotFound))
-           (handle
-             (db-root-idx-scan-range-span-untracked-paged cur index-id lo hi)
-             [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)]
-             [(KEmitKeySpan kb ko kl rid)
-              (when (and (>= rid 0) (<= (zext u64 rid) kl))
-                (let ([pko (zext u64 rid)])
-                  (vec-push! batch (bytes-sub-copy kb (+ ko pko) (- kl pko)))
-                  (when (>= (vec-len batch) 32)
-                    (obj-flush-idx-pk-batch! cur cv clustered-idx-id batch))))])
-           (obj-flush-idx-pk-batch! cur cv clustered-idx-id batch))))]
+           (vec-with-ref #:types ((Shared CowPager) Unit) cv 0
+             (lambda ([cp-sh : (Ref (Shared CowPager))])
+               (with-view ([cp (shared-deref cp-sh)]
+                           [kn (cow-pager-with-kbnodes cp)])
+                 (handle
+                   (db-root-idx-scan-range-span-untracked-cow-fast cur kn index-id lo hi)
+                   [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)]
+                   [(KEmitKeySpan kb ko kl rid)
+                    (when (and (>= rid 0) (<= (zext u64 rid) kl))
+                      (let ([pko (zext u64 rid)])
+                        (bytes-clear! pk)
+                        (bytes-append-sub! pk kb (+ ko pko) (- kl pko))
+                        (let ([_found
+                               (handle
+                                 (db-root-idx-get-span-untracked-cow-fast cur kn clustered-idx-id pk)
+                                 [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)]
+                                 [(KEmitValSpan vbuf voff vlen)
+                                  (perform KEmitKvSpan pk 0 (bytes-len pk) vbuf voff vlen)])])
+                          (void))))])))
+             (void)))))]))
+
+(define-fn (db-engine-idx-scan-clustered-rows-span-obj [eng : (Ref DbEngine)]
+                                                       [index-id : u32]
+                                                       [clustered-idx-id : u32]
+                                                       [lo : (Ref Bytes)]
+                                                       [hi : (Ref Bytes)]) -> Unit
+  #:effects (TableNotFound KEmitKvSpan)
+  (let ([_pin (db-engine-cow-pin-fast eng)])
+    (let-view ([cv (field eng cow-pager)])
+      (let ([cur   (with-epoch (retain (epoch-load (field eng root-ptr))))]
+            [batch (vec-new #:types (Bytes))])
+        (unless (db-root-index-active? cur clustered-idx-id)
+          (perform TableNotFound))
+        (handle
+          (db-root-idx-scan-range-span-untracked-paged cur index-id lo hi)
+          [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)]
+          [(KEmitKeySpan kb ko kl rid)
+           (when (and (>= rid 0) (<= (zext u64 rid) kl))
+             (let ([pko (zext u64 rid)])
+               (vec-push! batch (bytes-sub-copy kb (+ ko pko) (- kl pko)))
+               (when (>= (vec-len batch) 32)
+                 (obj-flush-idx-pk-batch! cur cv clustered-idx-id batch))))])
+        (obj-flush-idx-pk-batch! cur cv clustered-idx-id batch)))))
+
+;; Wait-free epoch-scoped secondary index -> clustered PK row scan (`pk_offset = rid`).
+(define-fn (db-engine-idx-scan-clustered-rows-span-fast [eng : (Ref DbEngine)]
+                                                        [index-id : u32]
+                                                        [clustered-idx-id : u32]
+                                                        [lo : (Ref Bytes)]
+                                                        [hi : (Ref Bytes)]) -> Unit
+  #:effects (TableNotFound KEmitKvSpan)
+  (cond
+    [(not (db-engine-is-cow? eng))
+     (db-engine-idx-scan-clustered-rows-span-nonobj eng index-id clustered-idx-id lo hi)]
+    [(db-engine-is-object? eng)
+     (db-engine-idx-scan-clustered-rows-span-obj eng index-id clustered-idx-id lo hi)]
     [else
      (let ([pin (db-engine-cow-pin-fast eng)])
        (when (fast-shm-pin-ok? pin)
-         (with-epoch
-           (let-view ([cv (field eng cow-pager)])
-             (let ([cur (epoch-load (field eng root-ptr))]
-                   [pk  (bytes-with-cap 64)])
-               (unless (db-root-index-active? cur clustered-idx-id)
-                 (perform TableNotFound))
-               (vec-with-ref #:types ((Shared CowPager) Unit) cv 0
-                 (lambda ([cp-sh : (Ref (Shared CowPager))])
-                   (with-view ([cp (shared-deref cp-sh)]
-                               [kn (cow-pager-with-kbnodes cp)])
-                     (handle
-                       (db-root-idx-scan-range-span-untracked-cow-fast cur kn index-id lo hi)
-                       [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)]
-                       [(KEmitKeySpan kb ko kl rid)
-                        (when (and (>= rid 0) (<= (zext u64 rid) kl))
-                          (let ([pko (zext u64 rid)])
-                            (bytes-clear! pk)
-                            (bytes-append-sub! pk kb (+ ko pko) (- kl pko))
-                            (let ([_found
-                                   (handle
-                                     (db-root-idx-get-span-untracked-cow-fast cur kn clustered-idx-id pk)
-                                     [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)]
-                                     [(KEmitValSpan vbuf voff vlen)
-                                      (perform KEmitKvSpan pk 0 (bytes-len pk) vbuf voff vlen)])])
-                              (void))))])))
-                 (void)))))))]))
+         (db-engine-idx-scan-clustered-rows-span-nonobj eng index-id clustered-idx-id lo hi)))]))
+
+(define-fn (db-engine-idx-scan-clustered-rows-offset-span-obj [eng : (Ref DbEngine)]
+                                                              [index-id : u32]
+                                                              [clustered-idx-id : u32]
+                                                              [lo : (Ref Bytes)]
+                                                              [hi : (Ref Bytes)]
+                                                              [offset : u64]
+                                                              [limit : u64]) -> u64
+  #:effects (TableNotFound KEmitKvSpan)
+  (let* ([_pin (db-engine-cow-pin-fast eng)]
+         [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
+    (let-view ([cv (field eng cow-pager)])
+      (unless (db-root-index-active? cur clustered-idx-id)
+        (perform TableNotFound))
+      (let ([acc (EmitCountAcc 0)]
+            [batch (vec-new #:types (Bytes))])
+        (let ([_n
+               (handle
+                 (db-root-idx-scan-range-offset-span-paged cur index-id lo hi offset limit)
+                 [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)]
+                 [(KEmitKeySpan kb ko kl rid)
+                  (when (and (>= rid 0) (<= (zext u64 rid) kl))
+                    (let ([pko (zext u64 rid)])
+                      (vec-push! batch (bytes-sub-copy kb (+ ko pko) (- kl pko)))
+                      (when (>= (vec-len batch) 32)
+                        (handle
+                          (obj-flush-idx-pk-batch! cur cv clustered-idx-id batch)
+                          [(KEmitKvSpan kbuf koff klen vbuf voff vlen)
+                           (set-field! acc count (+ (field acc count) 1))
+                           (perform KEmitKvSpan kbuf koff klen vbuf voff vlen)]))))])])
+          (handle
+            (obj-flush-idx-pk-batch! cur cv clustered-idx-id batch)
+            [(KEmitKvSpan kbuf koff klen vbuf voff vlen)
+             (set-field! acc count (+ (field acc count) 1))
+             (perform KEmitKvSpan kbuf koff klen vbuf voff vlen)])
+          (field acc count))))))
 
 ;; Wait-free epoch-scoped offset-jumping secondary index -> clustered PK row scan (ASC).
 (define-fn (db-engine-idx-scan-clustered-rows-offset-span-fast [eng : (Ref DbEngine)]
@@ -7858,33 +8086,43 @@
                          (field acc count))))
                    0))))))]
     [else
-     (let* ([_pin (db-engine-cow-pin-fast eng)]
-            [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
-       (let-view ([cv (field eng cow-pager)])
-         (unless (db-root-index-active? cur clustered-idx-id)
-           (perform TableNotFound))
-         (let ([acc (EmitCountAcc 0)]
-               [batch (vec-new #:types (Bytes))])
-           (let ([_n
-                  (handle
-                    (db-root-idx-scan-range-offset-span-paged cur index-id lo hi offset limit)
-                    [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)]
-                    [(KEmitKeySpan kb ko kl rid)
-                     (when (and (>= rid 0) (<= (zext u64 rid) kl))
-                       (let ([pko (zext u64 rid)])
-                         (vec-push! batch (bytes-sub-copy kb (+ ko pko) (- kl pko)))
-                         (when (>= (vec-len batch) 32)
-                           (handle
-                             (obj-flush-idx-pk-batch! cur cv clustered-idx-id batch)
-                             [(KEmitKvSpan kbuf koff klen vbuf voff vlen)
-                              (set-field! acc count (+ (field acc count) 1))
-                              (perform KEmitKvSpan kbuf koff klen vbuf voff vlen)]))))])])
-             (handle
-               (obj-flush-idx-pk-batch! cur cv clustered-idx-id batch)
-               [(KEmitKvSpan kbuf koff klen vbuf voff vlen)
-                (set-field! acc count (+ (field acc count) 1))
-                (perform KEmitKvSpan kbuf koff klen vbuf voff vlen)])
-             (field acc count)))))]))
+     (db-engine-idx-scan-clustered-rows-offset-span-obj eng index-id clustered-idx-id lo hi offset limit)]))
+
+(define-fn (db-engine-idx-scan-clustered-rows-offset-desc-span-obj [eng : (Ref DbEngine)]
+                                                                   [index-id : u32]
+                                                                   [clustered-idx-id : u32]
+                                                                   [lo : (Ref Bytes)]
+                                                                   [hi : (Ref Bytes)]
+                                                                   [offset : u64]
+                                                                   [limit : u64]) -> u64
+  #:effects (TableNotFound KEmitKvSpan)
+  (let* ([_pin (db-engine-cow-pin-fast eng)]
+         [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
+    (let-view ([cv (field eng cow-pager)])
+      (unless (db-root-index-active? cur clustered-idx-id)
+        (perform TableNotFound))
+      (let ([acc (EmitCountAcc 0)]
+            [batch (vec-new #:types (Bytes))])
+        (let ([_n
+               (handle
+                 (db-root-idx-scan-range-offset-desc-span-paged cur index-id lo hi offset limit)
+                 [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)]
+                 [(KEmitKeySpan kb ko kl rid)
+                  (when (and (>= rid 0) (<= (zext u64 rid) kl))
+                    (let ([pko (zext u64 rid)])
+                      (vec-push! batch (bytes-sub-copy kb (+ ko pko) (- kl pko)))
+                      (when (>= (vec-len batch) 32)
+                        (handle
+                          (obj-flush-idx-pk-batch! cur cv clustered-idx-id batch)
+                          [(KEmitKvSpan kbuf koff klen vbuf voff vlen)
+                           (set-field! acc count (+ (field acc count) 1))
+                           (perform KEmitKvSpan kbuf koff klen vbuf voff vlen)]))))])])
+          (handle
+            (obj-flush-idx-pk-batch! cur cv clustered-idx-id batch)
+            [(KEmitKvSpan kbuf koff klen vbuf voff vlen)
+             (set-field! acc count (+ (field acc count) 1))
+             (perform KEmitKvSpan kbuf koff klen vbuf voff vlen)])
+          (field acc count))))))
 
 ;; Wait-free epoch-scoped offset-jumping secondary index -> clustered PK row scan (DESC).
 (define-fn (db-engine-idx-scan-clustered-rows-offset-desc-span-fast [eng : (Ref DbEngine)]
@@ -7954,33 +8192,7 @@
                          (field acc count))))
                    0))))))]
     [else
-     (let* ([_pin (db-engine-cow-pin-fast eng)]
-            [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
-       (let-view ([cv (field eng cow-pager)])
-         (unless (db-root-index-active? cur clustered-idx-id)
-           (perform TableNotFound))
-         (let ([acc (EmitCountAcc 0)]
-               [batch (vec-new #:types (Bytes))])
-           (let ([_n
-                  (handle
-                    (db-root-idx-scan-range-offset-desc-span-paged cur index-id lo hi offset limit)
-                    [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)]
-                    [(KEmitKeySpan kb ko kl rid)
-                     (when (and (>= rid 0) (<= (zext u64 rid) kl))
-                       (let ([pko (zext u64 rid)])
-                         (vec-push! batch (bytes-sub-copy kb (+ ko pko) (- kl pko)))
-                         (when (>= (vec-len batch) 32)
-                           (handle
-                             (obj-flush-idx-pk-batch! cur cv clustered-idx-id batch)
-                             [(KEmitKvSpan kbuf koff klen vbuf voff vlen)
-                              (set-field! acc count (+ (field acc count) 1))
-                              (perform KEmitKvSpan kbuf koff klen vbuf voff vlen)]))))])])
-             (handle
-               (obj-flush-idx-pk-batch! cur cv clustered-idx-id batch)
-               [(KEmitKvSpan kbuf koff klen vbuf voff vlen)
-                (set-field! acc count (+ (field acc count) 1))
-                (perform KEmitKvSpan kbuf koff klen vbuf voff vlen)])
-             (field acc count)))))]))
+     (db-engine-idx-scan-clustered-rows-offset-desc-span-obj eng index-id clustered-idx-id lo hi offset limit)]))
 
 ;; Read the published `commit-seq` directly from `eng.root-ptr` inside `with-epoch`
 ;; so optimistic autocommit validation (`opt_cseq0 == opt_cseq1`) observes the exact

@@ -1,14 +1,18 @@
 ;; Owned SQL values, syntax trees, catalogs, connections and plan state.
 
-;; Keep the flags in the tag's alignment gap. This internal cell occupies
-;; 40 bytes on 64-bit hosts, with the numeric payload aligned as in BvCell.
+;; Keep the flags in the tag's alignment gap and overlap i64/f64 via ValNum.
+;; This internal cell occupies 32 bytes on 64-bit hosts (exact power-of-2,
+;; ABI-identical to SqlResultCell and aligned with BvCell).
+(define-struct ValNum #:layout union
+  [i : i64]
+  [f : f64])
+
 (define-struct Val #:layout c
   [type : i32]  ;; 1=INT, 2=FLOAT, 3=TEXT, 4=BLOB, 5=NULL
   [borrowed : bool]  ;; true => s points into external buffer (do NOT free)
   [subtype : u8]  ;; 0 = none, 'J' (0x4A) = JSON subtype
   [not-nul-terminated : bool]  ;; zero-copy slice, terminated lazily by sqlite3_column_text
-  [i : i64]
-  [f : f64]
+  [num : ValNum #:inline]
   [s : (Ptr u8)]  ;; NUL-terminated when owned; slice pointer when borrowed
   [len : u64])
 
@@ -68,14 +72,7 @@
 (define-struct SqlExprVec #:layout c [items : (Ptr (Ptr Expr))] [len : u64] [cap : u64])
 (define-struct SqlScratchU64 #:layout c [ptr : (Ptr u64)] [len : u64] [cap : u64])
 
-(define-struct EnumMeta #:layout c
-  [refcount : i32]
-  [type-id : u32]
-  [name : (Ptr u8)]
-  [lower-name : (Ptr u8)]
-  [sql : (Ptr u8)]
-  [labels : (Ptr (Ptr u8))]
-  [n-labels : i32])
+(define-struct SqlEnums #:layout c [entries : SqlExprVec])
 
 (define-struct CatalogSnap #:layout c
   [refcount : i32]
@@ -85,10 +82,7 @@
   [indexes : (Ptr SqlIndexes)]
   [triggers : (Ptr SqlDefinitions)]
   [views : (Ptr SqlDefinitions)]
-  [enums : (Ptr (Ptr EnumMeta))]
-  [n-enums : i32]
-  [cap-enums : i32]
-  [enums-vec : SqlExprVec])
+  [enums : (Ptr SqlEnums)])
 
 (define-struct CommitReq #:layout c
   [tx : (Ptr TxState)]
@@ -167,42 +161,6 @@
   [on-row : (Callback ((Ptr u8) i64 (Ptr u8) u64) Unit)]
   [stop : i32])
 
-(define-struct ScanRow #:layout c
-  [key : i64]
-  [off : u64]
-  [len : u64])
-
-(define-struct SqlScanCollector #:layout c
-  [rows : (Ptr ScanRow)]
-  [count : u64]
-  [cap : u64]
-  [data : Bytes])
-
-(define-struct ScanCollector #:layout c
-  [base : ScanCbBase]
-  [inner : SqlScanCollector])
-
-(define-struct Savepoint #:layout c
-  [name : (Ptr u8)]
-  [data-mark : u64]
-  [idx-mark : u64]
-  [trunc-mark : u64]
-  [ddl-sp-mark : u64]
-  [saved-tx-cat : (Ptr CatalogSnap)]
-  [implicit-tx : bool]  ;; true if SAVEPOINT started the transaction
-  [has-temp-mark : bool]
-  [temp-dmark : u64]
-  [temp-imark : u64]
-  [temp-tmark : u64]
-  [temp-ddl-sp-mark : u64]
-  [saved-temp-tx-cat : (Ptr CatalogSnap)]
-  [has-att-mark : (Array bool 10)]
-  [att-dmark : (Array u64 10)]
-  [att-imark : (Array u64 10)]
-  [att-tmark : (Array u64 10)]
-  [att-ddl-sp-mark : (Array u64 10)]
-  [saved-att-tx-cat : (Array (Ptr CatalogSnap) 10)])
-
 (define-struct AttachedDb #:layout c
   [alias : (Ptr u8)]
   [lower-alias : (Ptr u8)]
@@ -224,7 +182,7 @@
 (define-struct UserDefinition #:layout c
   [target : UserFunc] [xDestroy : (Callback ((Ptr u8)) Unit)])
 (define-struct SqlFunctions #:layout c
-  [entries : (Ptr u8)] [len : u64] [cap : u64] [active : u64] [closed : bool])
+  [entries : (Ptr u8)] [len : u64] [cap : u64] [active : u64] [closed : bool] [builtin-mask : u64])
 
 (define-struct NativeAux #:layout c
   [data : (Ptr u8)]
@@ -281,10 +239,7 @@
   [attached : (Array AttachedDb 10)]
   [n-attached : i32]
   [stats : (Ptr SqlStats)]
-  [savepoints : (Ptr Savepoint)]
-  [savepoints-buf : SqlScratchU64]
-  [n-savepoints : i32]
-  [cap-savepoints : i32]
+  [savepoints : (Ptr SqlSavepoints)]
   [last-changes : i64]
   [total-changes : i64]
   [last-insert-rowid : i64]
@@ -389,16 +344,7 @@
   [nulls-order : i32]  ;; 0=default, 1=NULLS FIRST, 2=NULLS LAST
 )
 
-(define-struct WindowSpec #:layout c
-  [partition-by : (Ptr (Ptr Expr))]
-  [n-partition-by : u64]
-  [order-by : (Ptr OrderItem)]
-  [n-order-by : u64]
-  [frame-mode : i32]
-  [start-kind : i32]
-  [start-expr : (Ptr Expr)]
-  [end-kind : i32]
-  [end-expr : (Ptr Expr)])
+(opaque WindowSpec)
 
 (define-struct FromItem #:layout c
   [using-cols : (Ptr (Ptr u8))] [n-using : u64]
@@ -433,11 +379,7 @@
   [next-op : i32]
   [range-agg : (Ptr RangeAggPlan)])
 
-(define-struct CteDef #:layout c
-  [cols : (Ptr (Ptr u8))] [n-cols : u64]
-  [name : (Ptr u8)]
-  [materialized-hint : i32]  ;; 0 = default, 1 = MATERIALIZED, 2 = NOT MATERIALIZED
-  [query : (Ptr SelectStmt)])
+(opaque CteDef)
 
 (define-struct SelectStmt #:layout c
   [ctes : (Ptr CteDef)] [n-ctes : u64]
@@ -456,39 +398,10 @@
   [do-nothing : bool]
   [update-where : (Ptr Expr)])
 
-(define-struct IntegerExpr #:layout c
-  [count : u64]
-  [depth : u64]
-  [steps : (Array IntegerStep 11)])
-
-(define-struct IntegerStep #:layout c
-  [op : i32]
-  [source : i32]
-  [value : i64])
-
 (define-struct SqlFkTarget #:layout c
   [width : u64] [cols : (Array i32 16)] [aff : (Array u8 16)] [coll : (Array u8 16)])
-(define-struct SqlWriteTargets #:layout c
-  [width : u64] [count : u64] [mask : u64] [generated : u64]
-  [pk : i32] [distinct : bool] [changes-pk : bool] [changes-unique : bool]
-  [real-only : bool] [int-edit : bool] [last-int : bool]
-  [strict : bool] [required : u64] [strict-types : (Array u8 64)]
-  [cols : (Array i32 64)] [input : (Array i32 64)])
 
-(define-struct SqlWriteRange #:layout c
-  [slot : i32] [affinity : u8] [filtered : bool] [point : bool])
-
-(define-struct WritePlan #:layout c
-  [catalog : (Ptr CatalogSnap)]
-  [tm : (Ptr TableMeta)]
-  [idxs : (Ptr SqlIndexes)]
-  [n-idxs : i32]
-  [indexes : (Ptr SqlWriteIndexes)]
-  [bound-insert : (Ptr SqlInsertValues)]
-  [bound-update : (Ptr SqlUpdate)]
-  [targets : SqlWriteTargets]
-  [assignment : IntegerExpr]
-  [bounds : SqlWriteRange])
+(opaque SqlWritePlan)
 
 (define-struct Row #:layout c
   [vals : (Ptr Val)] [width : u64]  ;; BoxedSlice SqlResultCell for owned rows
@@ -542,24 +455,6 @@
   [branch-src-is-snap : bool]
   [branch-expires-sec : i64])
 
-(define-struct Token #:layout c
-  [kind : i32]
-  [start : (Ptr u8)]
-  [len : u64]
-  [text : (Ptr u8)]
-  [text-buf : Bytes])
-
-(define-struct Lexer #:layout c
-  [src : (Ptr u8)]
-  [len : u64]
-  [pos : u64])
-
-(define-struct Parser #:layout c
-  [lex : Lexer]
-  [cur : Token]
-  [peek : Token]
-  [has-peek : bool])
-
 ;; Column names in an owned ResultSet are checked CString owners. Scope
 ;; and plan copies borrow the same layout without acquiring ownership.
 (define-struct ColDesc #:layout c
@@ -607,70 +502,6 @@
 ;; owns all binding values for the duration of this evaluation scope.
 (define-struct AggResults #:layout c [nodes : (Ptr (Ptr Expr))] [row : Row])
 
-(define-struct ExistsFastPlan #:layout c
-  [expr : (Ptr Expr)]
-  [outer-cols-sig : (Ptr u8)]
-  [usable : bool]  ;; true if cached PK-point or sec-index equality plan
-  [tried-fast : bool]  ;; true if AST already checked
-  [can-single-table : bool]  ;; true if simple single-table EXISTS without cached eq plan
-  [tm : (Ptr TableMeta)]
-  [alias : (Ptr u8)]
-  [cols : SqlResultColumns]
-  [is-pk-point : bool]
-  [pk-rhs : (Ptr Expr)]
-  [pk-rhs-aff : u8]
-  [index : (Ptr IndexMeta)]
-  [eq-count : i32]
-  [eq-col-idxs : (Array i32 16)]
-  [eq-rhs : (Array (Ptr Expr) 16)]
-  [eq-outer-col : (Array i32 16)]  ;; >= 0 direct index into outer->row[], -1 general expr
-  [eq-rhs-aff : (Array u8 16)]
-  [all-conj-covered : bool]
-  [res-preds : (Array (Ptr Expr) 32)]
-  [n-res : i32]
-  [has-fast-int-pred : bool]
-  [fast-pred-col : i32]
-  [fast-pred-op : i32]
-  [fast-pred-val : i64]
-  [where-mask : u64]
-  [scope-id : u64]
-  [is-cte : bool]
-  [cte-name : (Ptr u8)]
-  [cte-ncols : i32])
-
-(define-struct FtsCacheHit #:layout c
-  [rowid : i64]
-  [score : f64]
-  [rank : i64])
-
-(define-struct FtsCacheEntry #:layout c
-  [sdb : (Ptr SharedDb)]
-  [index-id : i32]
-  [query : (Ptr u8)]
-  [k1 : f64]
-  [b : f64]
-  [limit : u64]
-  [blocks-scanned : u64]
-  [blocks-skipped : u64]
-  [hits : (Ptr FtsCacheHit)]
-  [by-rowid : (Ptr FtsCacheHit)]
-  [n-hits : u64])
-
-(define-struct VecCacheHit #:layout c
-  [rowid : i64]
-  [dist : f64]
-  [rank : i64])
-
-(define-struct VecCacheEntry #:layout c
-  [sdb : (Ptr SharedDb)]
-  [index-id : i32]
-  [nprobe : u32]
-  [k : u64]
-  [query : (Ptr u8)]
-  [query-len : u64]
-  [hits : (Ptr VecCacheHit)]
-  [by-rowid : (Ptr VecCacheHit)]
-  [n-hits : u64])
 (define-struct ExecEnv #:layout c
   [db : (Ptr sqlite3)]
   [cat : (Ptr CatalogSnap)]
@@ -687,7 +518,7 @@
   [index-row-lookup : bool]  ;; An index-only read also consulted the table
   [early-stop-limit : i32]
   [exec-cache : (Ptr SqlExecCache)]
-  [write-plan : (Ptr WritePlan)]
+  [write-plan : (Ptr SqlWritePlan)]
   [stmt-cache-slot : (Ptr (Ptr SqlPipeline))]
   [stmt-cache-root : (Ptr SelectCore)]
   [stmt-cache-sequence : u64]
@@ -707,37 +538,7 @@
   [view-stack-name : (Array (Ptr u8) MVCC_MAX_VIEW_DEPTH)]
   [raise-rollback : bool]
   [single-db-bound : bool]
-  [param-aff : (Array ExecEnvParam_Aff 8)]
-  [n-param-aff : i32]
-  [fts-cache : (Ptr FtsCacheEntry)]
-  [n-fts-cache : i32]
-  [cap-fts-cache : i32]
-  [vec-cache : (Ptr VecCacheEntry)]
-  [n-vec-cache : i32]
-  [cap-vec-cache : i32])
-
-(define-struct ExecEnvParam_Aff #:layout c
-  [param-idx : i32]
-  [aff : u8]
-  [numeric : bool]
-  [conv : Val])
-
-(define-struct RecordInfo #:layout c
-  [edit-col : i32]
-  [stored : i32]
-  [type-pos : u64]
-  [body-pos : u64]
-  [prior : u64])
-
-(define-struct IndexPopCtx #:layout c
-  [base : ScanCbBase]
-  [tx : (Ptr TxState)]
-  [build : (Ptr IndexBuild)]
-  [ivf-builder : (Ptr IvfBuilder)]
-  [tm : (Ptr TableMeta)]
-  [im : (Ptr IndexMeta)]
-  [col-mask : u64]
-  [err : i32])
+  [search-cache : (Ptr SqlSearchCache)])
 
 ;; Borrowed SqlPlanSource. A derived source lends just its columns,
 ;; a base source its checked catalog schema.
@@ -794,30 +595,6 @@
   [covered : u64] [equal : i32] [score : i32]
   [empty : bool] [complete : bool] [ranged : bool] [last : bool] [has-null-eq : bool])
 
-(define-struct LocalScope #:layout c
-  [srcs : (Ptr SrcInfo)]
-  [is-master : (Ptr bool)]
-  [nf : i32]
-  [parent : (Ptr LocalScope)])
-
-(define-struct StreamExistsCtx #:layout c
-  [base : ScanCbBase]
-  [E : (Ptr ExecEnv)]
-  [tm : (Ptr TableMeta)]
-  [cols : (Ptr ColDesc)]
-  [outer : (Ptr EvalScope)]
-  [res-preds : (Ptr (Ptr Expr))]
-  [n-res : i32]
-  [where-mask : u64]
-  [scope-id : u64]
-  [found : bool]
-  [err : i32])
-
-(define-struct ExistsRidBatchCtx #:layout c
-  [base : ScanCbBase]
-  [rids : (Array i64 32)]
-  [count : i32])
-
 (define-struct SqlProbeFacts #:layout c
   [built-aff : u8] [built-coll : u8] [lhs-norm-aff : u8] [eff-coll : u8])
 
@@ -829,23 +606,15 @@
   [total-est : i64] [table-rows : i64] [conj-idx : i32] [n-branches : i32]
   [all-branches-covered : bool] [paths : (Ptr SqlOrPaths)])
 
-(define-struct SqlOrInfo #:layout c [rows : i64] [mode : i32] [slot : i32] [keys : i32])
-
 (define-struct StreamFilterCtx #:layout c
-  [base : ScanCbBase]
   [E : (Ptr ExecEnv)]
   [tm : (Ptr TableMeta)]
-  [im : (Ptr IndexMeta)]
   [outer : (Ptr EvalScope)]
-  [ids : (Ptr i32)]
   [res-preds : (Ptr (Ptr Expr))]
-  [n-res : i32]
-  [where-mask : u64]
+  [n-preds : i32]
   [col-mask : u64]
-  [scope-id : u64]
   [out : (Ptr ResultSet)]
-  [add-hidden-rowid : bool]
-  [err : i32])
+  [add-hidden-rowid : bool])
 
 ;; Vec of borrowed expression identities. The enclosing statement and
 ;; projection keep those expressions alive until both vectors are released.
@@ -872,30 +641,12 @@
   [env : (Ptr ExecEnv)]
   [args : (Ptr Val)] [argc : i32] [out : (Ptr Val)])
 
-(define-struct SqlAggFilter #:layout c
-  [column : i32] [tag : i32] [low : i64] [high : i64] [low-real : f64] [high-real : f64])
-
 (define-struct StreamAggCtx #:layout c
-  [base : ScanCbBase]
-  [E : (Ptr ExecEnv)]
-  [tm : (Ptr TableMeta)]
-  [im : (Ptr IndexMeta)]
   [cols : (Ptr ColDesc)]
-  [outer : (Ptr EvalScope)]
-  [ids : (Ptr i32)]
-  [res-preds : (Ptr (Ptr Expr))]
-  [n-res : i32]
-  [where-mask : u64]
   [agg-mask : u64]
-  [scope-id : u64]
   [agg-nodes : (Ptr (Ptr Expr))]
-  [input-state : i32]  ;; 0 unbound, 1 direct record, -1 requires SQL evaluation
-  [direct-col : (Ptr i32)]  ;; -2=COUNT(*), >=0 direct column, -3-ci=LENGTH(ci), -1 general
   [specs : (Ptr SqlAggSpec)]
-  [accs : (Ptr SqlAggregates)]
-  [n-aggs : i32]
-  [filter : SqlAggFilter]
-  [err : i32])
+  [n-aggs : i32])
 
 (define-struct LooseSkipPlan #:layout c
   [tm : (Ptr TableMeta)]
@@ -906,75 +657,37 @@
   [est-total : u64]
   [projection : SqlLooseProjection])
 
-(define-struct CrossAggCtx #:layout c
-  [base : ScanCbBase]
+(define-struct SqlLoosePlanOut #:layout c
+  [found : bool]
+  [slot : i32]
+  [col-ci : i32]
+  [reverse-output : bool]
+  [est-ndv : u64]
+  [est-total : u64]
+  [projection : SqlLooseProjection])
+
+(define-struct SqlDirectPlanOut #:layout c
+  [ok : bool]
+  [need-scope-id : bool]
+  [proj-mask : u64]
+  [direct-col : (Array i32 32)])
+
+(define-struct AeBoundCtx #:layout c
   [E : (Ptr ExecEnv)]
-  [c : (Ptr SelectCore)]
   [tm : (Ptr TableMeta)]
-  [cte : (Ptr ResultSet)]
-  [scope : EvalScope]
-  [accs : (Ptr SqlAggregates)]
-  [fmt-column : i32]
-  [steps : u64])
+  [fi : (Ptr FromItem)]
+  [alias : (Ptr u8)]
+  [outer : (Ptr EvalScope)]
+  [preds : (Ptr (Ptr Expr))]
+  [n-preds : i32])
 
 (define-struct EquiKeyPlan #:layout c
   [norm-l : u8]  ;; affinity to apply to left key before hashing (AFF_BLOB = none)
   [norm-r : u8]  ;; affinity to apply to right key before hashing (AFF_BLOB = none)
   [coll : u8])
 
-(define-struct StreamHashProbeCtx #:layout c
-  [base : ScanCbBase]
-  [E : (Ptr ExecEnv)]
-  [left-rs : (Ptr ResultSet)]
-  [tm : (Ptr TableMeta)]
-  [right-cols : (Ptr ColDesc)]
-  [outer : (Ptr EvalScope)]
-  [ht : (Ptr SqlHashJoin)]  ;; built on left_rs
-  [pushed-cand : (Ptr (Ptr Expr))]
-  [n-pushed-cand : i32]
-  [equi-r : (Ptr (Ptr Expr))]
-  [n-equi : i32]
-  [step-res : (Ptr (Ptr Expr))]
-  [n-step-res : i32]
-  [key-col-mask : u64]
-  [full-col-mask : u64]
-  [right-sid : u64]
-  [comb-sid : u64]
-  [out : (Ptr ResultSet)]  ;; next combined ResultSet
-  [comb-buf : (Ptr Val)]
-  [add-hidden-rowid : bool]
-  [err : i32])
-
-(define-struct InljProbeCtx #:layout c
-  [base : ScanCbBase]
-  [E : (Ptr ExecEnv)]
-  [left-rs : (Ptr ResultSet)]
-  [lr : u64]
-  [drv-lv : (Ptr Val)]
-  [tm : (Ptr TableMeta)]
-  [right-cols : (Ptr ColDesc)]
-  [outer : (Ptr EvalScope)]
-  [pushed-cand : (Ptr (Ptr Expr))]
-  [n-pushed-cand : i32]
-  [equi-l : (Ptr (Ptr Expr))]
-  [equi-r : (Ptr (Ptr Expr))]
-  [equi-swapped : (Ptr bool)]
-  [n-equi : i32]
-  [drv-ei : i32]
-  [drv-r-ci : i32]
-  [drv-aff-l : u8]
-  [drv-aff-r : u8]
-  [drv-coll : u8]
-  [step-res : (Ptr (Ptr Expr))]
-  [n-step-res : i32]
-  [check-col-mask : u64]
-  [full-col-mask : u64]
-  [right-sid : u64]
-  [comb-sid : u64]
-  [out : (Ptr ResultSet)]
-  [comb-buf : (Ptr Val)]
-  [add-hidden-rowid : bool]
-  [err : i32])
+(define-struct SeExistsCheckOut #:layout c
+  [ok : bool] [ex-idx : i32] [n-conj : i32])
 
 (define-struct SqlJoinPlanStep #:layout c
   [tbl-idx : i32]
@@ -1000,35 +713,24 @@
   [any-empty : bool] [key-sources : u64]
   [steps : (Array SqlJoinPlanStep 64)] [sources : (Array SqlJoinSource 64)])
 
-(define-struct SqlJoinAction #:layout c
-  [method : i32] [stream : bool] [build-right : bool])
-
 ;; Borrowed catalog and syntax bindings for mvcc_join_key.
 (define-struct JoinCatalog #:layout c
   [env : (Ptr ExecEnv)] [from : (Ptr FromItem)] [tables : (Ptr (Ptr TableMeta))]
   [sources : (Ptr SrcInfo)] [n : i32] [outer : (Ptr EvalScope)] [terms : (Ptr (Ptr Expr))])
 
-(define-struct SqlJoinInput #:layout c
-  [kind : i32] [base : bool] [merged : bool] [not-indexed : bool]
-  [width : i32] [on-count : i32])
-(define-struct SqlJoinShape #:layout c
-  [bases : u64] [allowed : u64] [nullable : u64]
-  [outer : bool] [merged : bool] [ordered : bool] [distinct : bool])
+(opaque SqlBoundProj)
 
-(define-struct SqlJoinOperator #:layout c
-  [source : i32] [kind : i32] [method : i32] [slot : i32] [column : i32]
-  [original : bool] [merged : bool] [build-right : bool] [skip : u64] [terms : SqlJoinTerms])
+(define-struct StreamPlan #:layout c
+  [plan : (Ptr SqlPlan)]
+  [range : (Ptr Expr)]
+  [declined : bool])
 
-(define-struct JoinStream #:layout c
-  [cat : (Ptr JoinCatalog)] [core : (Ptr SelectCore)] [rows : (Ptr ResultSet)]
-  [order : (Ptr OrderItem)] [n-order : i32] [limits : (Ptr SqlPlanLimits)]
-  [cur : (Ptr VolcanoNode)] [projs : (Ptr ProjCol)] [n-projs : i32]
-  [scratch : (Ptr (Ptr Expr))] [masks : (Array u64 64)]
-  [left-keys : (Ptr Expr)] [right-keys : (Ptr Expr)] [left-cols : (Array i32 16)]
-  [keys : SqlScanOrder])
-
-(define-struct SqlProjectionSlot #:layout c
-  [item : i32] [source : i32] [direct : i32])
+(define-struct SqlBindEnv #:layout c
+  [udfs : (Ptr SqlFunctions)]
+  [colls : (Ptr SqlCollations)]
+  [enums : (Ptr SqlEnums)]
+  [params : (Ptr Val)]
+  [nparams : u64])
 
 (define-struct ProjCol #:layout c
   [expr : (Ptr Expr)]
@@ -1036,12 +738,8 @@
   [affinity : u8]
   [collation : u8])
 
-;; Borrowed syntax and operator handles used only while building a SELECT.
-(define-struct SelectBuild #:layout c
-  [env : (Ptr ExecEnv)] [core : (Ptr SelectCore)] [order : (Ptr OrderItem)] [n-order : i32]
-  [child : (Ptr VolcanoNode)] [tm : (Ptr TableMeta)] [scope : EvalScope]
-  [projs : (Ptr ProjCol)] [width : i32] [count : i32]
-  [nodes : (Array (Ptr Expr) 64)] [groups : (Array (Ptr Expr) 64)])
+(define-struct BoundProjection #:layout c
+  [cols : (Ptr ProjCol)] [count : i32] [direct : (Ptr i32)] [handle : (Ptr SqlBoundProj)])
 
 ;; Borrowed syntax and parameter spans for one planning call.
 (define-struct SqlPredicates #:layout c
@@ -1051,110 +749,27 @@
 (define-struct IndexBinding #:layout c
   [env : (Ptr ExecEnv)] [tm : (Ptr TableMeta)] [outer : (Ptr EvalScope)] [input : SqlPredicates])
 
-(define-struct BoundProjection #:layout c
-  [cols : (Ptr ProjCol)] [count : i32] [stars : (Ptr Expr)] [direct : (Ptr i32)]
-  [owned : SqlScratchU64])
-
-(define-struct ReturningProjection #:layout c
-  [map : (Ptr SqlProjection)] [count : i32]
-  [columns : SqlResultColumns] [scope : EvalScope])
-
-;; A single synchronous consumer of an ordered scan. Node construction
-;; copies its keys. EXPLAIN and materialization consume them in place.
+;; A single synchronous consumer of an ordered scan. Streaming plans emit
+;; directly into `SqlPlan`. EXPLAIN and materialization consume keys in place.
 (define-struct OrderedTarget #:layout c
-  [node : (Ptr (Ptr VolcanoNode))] [out : (Ptr ResultSet)] [applied : (Ptr bool)]
+  [stream : (Ptr StreamPlan)] [out : (Ptr ResultSet)] [applied : (Ptr bool)]
   [limit-expr : (Ptr Expr)] [offset-expr : (Ptr Expr)] [projection : (Ptr BoundProjection)]
   [cols : (Ptr ColDesc)] [explain : bool] [id : i32])
 
-(define-struct OrderedProjCtx #:layout c
-  [base : ScanCbBase]
-  [E : (Ptr ExecEnv)]
-  [tm : (Ptr TableMeta)]
-  [im : (Ptr IndexMeta)]
-  [col-descs : (Ptr ColDesc)]
-  [outer : (Ptr EvalScope)]
-  [projs : (Ptr ProjCol)]
-  [n-projs : i32]
-  [direct-col : (Ptr i32)]
-  [col-mask : u64]
-  [scope-id : u64]
-  [out : (Ptr ResultSet)]
-  [err : i32])
-
-(define-struct ExistsSemiJoinCtx #:layout c
-  [base : ScanCbBase]
-  [E : (Ptr ExecEnv)]
-  [itm : (Ptr TableMeta)]
-  [icols : (Ptr ColDesc)]
-  [ires-preds : (Ptr (Ptr Expr))]
-  [n-ires : i32]
-  [has-fast-int : bool]
-  [fast-col : i32]
-  [fast-op : i32]
-  [fast-val : i64]
-  [iwhere-mask : u64]
-  [iscope-id : u64]
-  [min-k : i64]
-  [span : i64]
-  [need-bits : (Array u64 64)]  ;; up to 4096 integer range
-  [match-bits : (Array u64 64)]
-  [rem-unmatched : i32]
-  [has-skip : bool]
-  [skip-raw-be : u64]
-  [err : i32])
-
-(define-struct ExistsOuterCollectCtx #:layout c
-  [base : ScanCbBase]
-  [E : (Ptr ExecEnv)]
-  [tm : (Ptr TableMeta)]
-  [col-descs : (Ptr ColDesc)]
-  [res-preds : (Ptr (Ptr Expr))]
-  [n-res : i32]
-  [items : (Ptr SelectItem)]
-  [n-items : i32]
-  [direct-col : (Ptr i32)]
-  [outer-ci : i32]
-  [outer-is-rowid : bool]
-  [where-mask : u64]
-  [full-mask : u64]
-  [scope-id : u64]
-  [out : (Ptr ResultSet)]
-  [keys : (Array i64 2048)]
-  [key-valid : (Array u8 2048)]
-  [n-keys : i32]
-  [any-k : bool]
-  [min-k : i64]
-  [max-k : i64]
-  [aborted : bool]
-  [err : i32])
-
 (define-struct DirectSingleProjCtx #:layout c
-  [base : ScanCbBase]
   [E : (Ptr ExecEnv)]
   [tm : (Ptr TableMeta)]
-  [im : (Ptr IndexMeta)]
   [col-descs : (Ptr ColDesc)]
   [outer : (Ptr EvalScope)]
-  [ids : (Ptr i32)]
   [res-preds : (Ptr (Ptr Expr))]
-  [n-res : i32]
+  [n-preds : i32]
   [items : (Ptr SelectItem)]
   [n-items : i32]
   [direct-col : (Ptr i32)]  ;; -2=rowid, >=0 direct col idx, -1 general expr
-  [where-mask : u64]
   [proj-mask : u64]
   [scope-id : u64]
   [out : (Ptr ResultSet)]
-  [row-limit : u64]  ;; stop after this many output rows (E->early_stop_limit)
-  [building-key : (Ptr Expr)]
-  [err : i32])
-
-(define-struct SqlPipelineSource #:layout c
-  [id : i32] [width : i32] [mask : u64])
-
-(define-struct SqlPipelineLookup #:layout c
-  [source : i32] [method : i32] [driver : i32] [index-id : i32]
-  [column : i32] [coll : u8] [desc : bool])
+  [row-limit : u64])
 
 (define-struct SqlPipelineStep #:layout c
   [source : i32] [table-id : i32] [width : i32] [offset : i32] [mask : u64]
@@ -1168,36 +783,18 @@
   [pushed : (Array i32 128)] [residual : (Array i32 128)]
   [leaf-scope : bool] [rhs-left : bool] [catalog : u64] [sequence : u64])
 
-(define-struct SqlPipelineCache #:layout c
-  [catalog : u64] [sequence : u64] [estimate : i64]
-  [equal : i32] [residual : i32] [has-range : bool] [covered : bool] [unique-key : bool]
-  [index-id : i32] [column : i32] [coll : u8] [desc : bool]
-  [rhs-left : bool] [left-aff : u8] [right-aff : u8])
-
-(define-struct PipeStepCb #:layout c
-  [base : ScanCbBase]
-  [pctx : (Ptr PipeJoinCtx)]
-  [sk : i32])
-
 (define-struct PipeJoinCtx #:layout c
   [E : (Ptr ExecEnv)]
   [plan : (Ptr SqlPipeline)]
   [outer : (Ptr EvalScope)]
   [tables : (Array (Ptr TableMeta) 16)]
+  [table-owners : (Array (Ptr SqlTable) 16)]
   [all-cols : (Array ColDesc 256)]
-  [cur-row : (Array Val 256)]
-  [records : (Array Bytes 16)]
-  [cbs : (Array PipeStepCb 16)]
   [items : (Ptr SelectItem)]
+  [n-items : i32]
   [preds : (Ptr (Ptr Expr))]
-  [first : (Ptr (Ptr Expr))]
-  [first-ids : (Ptr i32)]
-  [n-first : i32]
-  [step-sid : (Array u64 16)]
-  [comb-sid : (Array u64 16)]
-  [leaf-sid : u64]
-  [out : (Ptr ResultSet)]
-  [err : i32])
+  [n-preds : i32]
+  [out : (Ptr ResultSet)])
 
 (define-struct SqlBaseRequest #:layout c
   [rows : i64] [mask : u64] [offset : u64] [table : u32]
@@ -1214,25 +811,11 @@
   [clustered-idx : i32] [is-clustered-pk : bool])
 
 (define-struct BaseTarget #:layout c
-  [node : (Ptr (Ptr VolcanoNode))] [applied : (Ptr bool)] [filter : (Ptr StreamFilterCtx)]
+  [stream : (Ptr StreamPlan)] [applied : (Ptr bool)] [filter : (Ptr StreamFilterCtx)]
   [direct : (Ptr DirectSingleProjCtx)] [aggregate : (Ptr StreamAggCtx)] [pipe : (Ptr PipeJoinCtx)]
   [source : (Ptr SqlJoinSource)] [record : bool] [core : (Ptr SelectCore)] [out : (Ptr ResultSet)]
   [id : (Ptr i32)] [parent : i32] [used : bool]
   [probe-est : (Ptr i64)] [probe-point : (Ptr bool)] [probe-empty : (Ptr bool)])
-
-(define-struct SqlWindowInput #:layout c [row : u64] [argc : i32])
-
-(define-enum WindowArgument
-  [WIN_NTILE 15] WIN_LAG WIN_LEAD WIN_FIRST_VALUE WIN_LAST_VALUE WIN_NTH_VALUE)
-
-(define-enum WindowAction
-  [W_NULL 0] W_INTEGER W_REAL W_VALUE W_DEFAULT W_AGGREGATE W_ARITY W_TILE_ERROR
-  W_OFFSET_ERROR W_NTH_ERROR W_RANGE_ERROR W_UNKNOWN W_OVERFLOW)
-
-(define-struct SqlCtePlan #:layout c
-  [first : u64] [dedup : bool] [valid : bool] [batch : bool] [direct : bool] [fifo : bool])
-
-(define-struct SqlPrimaryOrder #:layout c [ptr : (Ptr OrderItem)] [len : u64])
 
 (define-struct SqlCtePair #:layout c [ptr : (Ptr Val)] [len : u64])
 
@@ -1242,23 +825,6 @@
   [cross : (Ptr ResultSet)]
   [predicates : (Array (Ptr Expr) 32)]
   [n-preds : i32])
-
-(define-struct SqlInsertSpec #:layout c
-  [src-col : (Array i32 64)] [predicate : IntegerExpr] [conflict : i32] [sequence : i32]
-  [filtered : bool] [identity : bool] [primary-index : bool])
-
-(define-struct SqlInsertResult #:layout c
-  [changes : i64] [last-id : i64] [column : u64] [tag : i32] [slot : i32] [stage : i32])
-
-(define-struct IcReport #:layout c
-  [out : (Ptr ResultSet)]
-  [max-errors : i32]
-  [n-errors : i32]
-  [rc : i32]
-  [db_label : (Ptr u8)]  ;; NULL for main; else printed once before its first error
-  [label-done : bool])
-
-(define-struct SqlIntegrityIssue #:layout c [code : i32] [slot : i32] [id : i64])
 
 (define-struct StmtColMeta #:layout c
   [name : (Ptr u8)]
@@ -1271,12 +837,6 @@
   [ptr : (Ptr StmtColMeta)]
   [len : u64]
   [cap : u64])
-
-(define-struct VolcanoNode #:layout c
-  [kind : i32]
-  [cols : (Ptr ColDesc)]
-  [ncols : i32]
-  [preserves-rowid : bool])
 
 (define-struct VolcanoPlan #:layout c
   [active : bool]
@@ -1292,196 +852,6 @@
   [cursor-epoch : u64]
   [exhausted : bool]
   [live-buffered-rows : u64])
-
-(define-struct BvArenaChunk #:layout c
-  [next : (Ptr BvArenaChunk)]
-  [used : u64]
-  [cap : u64])
-
-(define-struct BvArenaCleanup #:layout c
-  [next : (Ptr BvArenaCleanup)]
-  [kind : i32]
-  [ptr : (Ptr u8)])
-
-(define-struct BvArena #:layout c
-  [cur : (Ptr u8)]
-  [used : u64]
-  [cap : u64]
-  [chunks : (Ptr BvArenaChunk)]
-  [cleanups : (Ptr BvArenaCleanup)]
-  [sbuf : (Array u8 16384)])
-
-(define-struct EmptyScanNode #:layout c
-  [base : VolcanoNode])
-
-(define-struct PkPointScanNode #:layout c
-  [base : VolcanoNode]
-  [tm : (Ptr TableMeta)]
-  [pk-key : i64]
-  [col-mask : u64])
-
-(define-struct TableScanNode #:layout c
-  [base : VolcanoNode]
-  [tm : (Ptr TableMeta)]
-  [pk-lo : i64]
-  [pk-hi : i64]
-  [skip-offset : u64]
-  [scan-desc : bool]
-  [col-mask : u64])
-
-(define-struct IdxScanNode #:layout c
-  [base : VolcanoNode]
-  [tm : (Ptr TableMeta)]
-  [im : (Ptr IndexMeta)]
-  [lo-ptr : (Ptr u8)]
-  [lo-len : u64]
-  [hi-ptr : (Ptr u8)]
-  [hi-len : u64]
-  [skip-offset : u64]
-  [scan-desc : bool]
-  [is-covering : bool]
-  [col-mask : u64]
-  [range-pred : (Ptr Expr)]  ;; sole pushed predicate, fully consumed
-)
-
-(define-struct InListScanNode #:layout c
-  [base : VolcanoNode]
-  [tm : (Ptr TableMeta)]
-  [plan : InListPlan]
-  [col-mask : u64])
-
-(define-struct OrUnionScanNode #:layout c
-  [base : VolcanoNode]
-  [tm : (Ptr TableMeta)]
-  [plan : OrUnionPlan]
-  [col-mask : u64])
-
-(define-struct LooseSkipDistinctNode #:layout c
-  [base : VolcanoNode]
-  [tm : (Ptr TableMeta)]
-  [im : (Ptr IndexMeta)]
-  [col-ci : i32]
-  [col0-desc : bool]
-  [lossless : bool]
-  [col-aff : u8])
-
-(define-struct FilterNode #:layout c
-  [base : VolcanoNode]
-  [child : (Ptr VolcanoNode)]
-  [preds : (Ptr (Ptr Expr))]
-  [n-preds : i32])
-
-(define-struct RemapColsNode #:layout c
-  [base : VolcanoNode]
-  [child : (Ptr VolcanoNode)]
-  [col-map : (Ptr i32)])
-
-;; Parsed output references only. Checked SQL chooses the operator order.
-(define-struct OutputNode #:layout c
-  [base : VolcanoNode]
-  [child : (Ptr VolcanoNode)]
-  [projs : (Ptr ProjCol)]
-  [n-projs : i32]
-  [direct-col : (Ptr i32)]
-  [distinct : bool]
-  [order-by : (Ptr OrderItem)]
-  [n-order-by : i32]
-  [offset : u64]
-  [limit : u64])
-
-(define-struct MaterializeNode #:layout c
-  [base : VolcanoNode]
-  [rs : ResultSet])
-
-(define-struct UnionAllNode #:layout c
-  [base : VolcanoNode]
-  [rest : (Ptr SelectCore)]
-  [cur-child : (Ptr VolcanoNode)])
-
-(define-struct SqlJoinPair #:layout c
-  [left : i32] [right : i32] [coll : u8] [norm-l : u8] [norm-r : u8])
-(define-struct SqlJoinLayout #:layout c
-  [pairs : (Array SqlJoinPair 32)] [skip : u64]
-  [count : i32] [omitted : i32] [missing : i32] [pk-match : i32] [fast : bool])
-
-(define-struct NestedLoopJoinNode #:layout c
-  [base : VolcanoNode]
-  [left : (Ptr VolcanoNode)]
-  [right : (Ptr VolcanoNode)]
-  [join-kind : i32]
-  [layout : SqlJoinLayout]
-  [on-expr : (Ptr Expr)]
-  [step-res : (Ptr (Ptr Expr))]
-  [n-step-res : i32]
-  [full-cols : (Ptr ColDesc)]
-  [full-ncols : i32])
-
-(define-struct IndexNestedLoopJoinNode #:layout c
-  [base : VolcanoNode]
-  [outer : (Ptr VolcanoNode)]
-  [join-kind : i32]
-  [is-pk : bool]
-  [tm : (Ptr TableMeta)]
-  [im : (Ptr IndexMeta)]
-  [drv-r-ci : i32]
-  [col-mask : u64]
-  [right-cols : (Ptr ColDesc)]
-  [equi-l : (Array (Ptr Expr) 16)]
-  [equi-r : (Array (Ptr Expr) 16)]
-  [equi-swapped : (Array bool 16)]
-  [n-equi : i32]
-  [drv-ei : i32]
-  [drv-aff-l : u8]
-  [drv-aff-r : u8]
-  [pushed-inner : (Ptr (Ptr Expr))]
-  [n-pushed-inner : i32]
-  [step-res : (Ptr (Ptr Expr))]
-  [n-step-res : i32])
-
-(define-struct HashJoinNode #:layout c
-  [base : VolcanoNode]
-  [left : (Ptr VolcanoNode)]
-  [right : (Ptr VolcanoNode)]
-  [join-kind : i32]
-  [build-is-right : bool]
-  [equi-l : (Array (Ptr Expr) 16)]
-  [equi-r : (Array (Ptr Expr) 16)]
-  [plans : (Array EquiKeyPlan 16)]
-  [n-equi : i32]
-  [step-res : (Ptr (Ptr Expr))]
-  [n-step-res : i32])
-
-(define-struct AggNode #:layout c
-  [base : VolcanoNode]
-  [child : (Ptr VolcanoNode)]
-  [grp-exprs : (Ptr (Ptr Expr))]
-  [grp-colls : (Ptr u8)]
-  [n-grp : i32]
-  [agg-nodes : (Ptr (Ptr Expr))]
-  [agg-kinds : (Ptr u8)]
-  [agg-colls : (Ptr u8)]
-  [n-aggs : i32]
-  [having-expr : (Ptr Expr)]
-  [projs : (Ptr ProjCol)]
-  [n-projs : i32])
-
-(define-struct SqlExprTerm #:layout c
-  [kind : i32] [op : i32] [arg : i32]
-  [negated : bool] [has-base : bool] [has-else : bool] [direct : bool]
-  [lhs : u8] [rhs : u8] [coll : u8] [high : u8] [high-coll : u8]
-  [ival : i64])
-
-(define-struct BvExprCtx #:layout c
-  [E : (Ptr ExecEnv)]
-  [sc : (Ptr EvalScope)]
-  [split-lnc : i32]
-  [out-direct-map : (Ptr i32)]
-  [out-direct-len : i32]
-  [agg-mode : bool]
-  [agg-nodes : (Ptr (Ptr Expr))]
-  [n-aggs : i32]
-  [grp-exprs : (Ptr (Ptr Expr))]
-  [n-grp : i32])
 
 (define-struct SqlStatementInfo #:layout c
   [read-only : bool] [explain : u8] [cache-write : bool])
@@ -1514,7 +884,7 @@
   [text-cache-dirty : bool]
   [col-meta : SqlStmtMeta]  ;; Lazy column origin metadata (decltype/db/table/origin/name)
   [col-meta-ready : bool]
-  [write-plan : (Ptr WritePlan)]
+  [write-plan : (Ptr SqlWritePlan)]
   [cached-pipe : (Ptr SqlPipeline)]  ;; Owned schedule, with no borrowed catalog or AST references
   [point : (Ptr SqlPoint)]
   [point-cat : (Ptr CatalogSnap)]
@@ -1531,87 +901,19 @@
   [prev-stmt : (Ptr sqlite3_stmt)]  ;; Doubly-linked list on owning sqlite3 connection
   [next-stmt : (Ptr sqlite3_stmt)])
 
-(define-struct MetaSrc #:layout c
-  [alias : (Ptr u8)]
-  [db_name : (Ptr u8)]
-  [tm : (Ptr TableMeta)]
-  [vm : (Ptr SqlDefinition)]
-  [is-master : bool])
-
-(define-struct sqlite3_backup #:layout c
-  [dest-db : (Ptr sqlite3)]
-  [dest-sdb : (Ptr SharedDb)]
-  [dest-adb : (Ptr AttachedDb)]
-  [dest-tx-active : bool]
-  [src-user-version : i32]
-  [src-sdb : (Ptr SharedDb)]
-  [src-tx : (Ptr TxState)]
-  [src-stripe : u8]
-  [src-cat : (Ptr CatalogSnap)]
-  [plan : (Ptr SqlBackup)]
-  [enum-sqls : (Ptr (Ptr u8))]
-  [n-enums : i32]
-  [enum-sqls-vec : SqlExprVec]
-  [schema-created : bool]
-  [done : bool]
-  [last-err : i32]
-  [errmsg : (Array u8 256)])
+(opaque sqlite3_backup)
 
 (define-struct db_engine #:layout c
   [sdb : (Ptr SharedDb)]
   [open-flags : i32])
 
-(define-struct db_worker #:layout c
-  [yield-quantum : u32]
-  [yield-count : u64]
-  [ticks-executed : u64]
-  [q-head : (Ptr db_stmt)]
-  [q-tail : (Ptr db_stmt)]
-  [async-io : bool]
-  [fiber-stack-bytes : u64]
-  [wake-mu : OsMutex]
-  [wake-cv : OsCondition]
-  [wake-head : (Ptr db_stmt)]
-  [wake-tail : (Ptr db_stmt)]
-  [wait-count : u64]
-  [ready-count : u64]
-  [io-waits : u64]
-  [fiber-pool : (Array (Ptr u8) 64)]
-  [fiber-pool-len : u32]
-  [wake-cb : (Callback ((Ptr u8)) Unit)]
-  [wake-cb-ctx : (Ptr u8)])
+(opaque db_worker)
+(opaque db_stmt)
 
 (define-struct db_conn #:layout c
   [db : (Ptr sqlite3)]
   [engine : (Ptr db_engine)]
   [worker : (Ptr db_worker)])
-
-(define-struct db_stmt #:layout c
-  [ps : (Ptr sqlite3_stmt)]
-  [conn : (Ptr db_conn)]
-  [steps-since-yield : u32]
-  [yield-resuming : bool]
-  [in-worker-queue : bool]
-  [queued-on : (Ptr db_worker)]
-  [q-prev : (Ptr db_stmt)]
-  [q-next : (Ptr db_stmt)]
-  [fiber : (Ptr u8)]
-  [fiber-active : bool]
-  [fiber-rc-pending : bool]
-  [fiber-rc : i32]
-  [fiber-budget : u64]
-  [fiber-has-budget : bool]
-  [waiting-io : bool]
-  [wait-req-id : u64]
-  [wait-worker : (Ptr db_worker)]
-  [wake-status : i64]
-  [wake-next : (Ptr db_stmt)]
-  [in-wake-list : bool]
-  [wait-done : bool])
-
-(define-struct VdbeYieldCtx #:layout c
-  [worker : (Ptr db_worker)]
-  [yields : u64])
 
 (opaque SqlAstArena)
 
@@ -1655,84 +957,6 @@
   [column-end : u64])
 
 ;; Logical Replication C-ABI Structs (must match `include/mvcc_sqlite.h` field-for-field!)
-(define-struct db_repl_val #:layout c
-  [type    : i32]
-  [subtype : u8]
-  [i       : i64]
-  [f       : f64]
-  [data    : (Ptr u8)]
-  [len     : u64])
-
-(define-struct db_repl_col_def #:layout c
-  [name            : (Ptr u8)]
-  [declared-type   : (Ptr u8)]
-  [affinity        : u8]
-  [collation       : u8]
-  [not-null        : u8]
-  [is-pk           : u8]
-  [is-int-pk       : u8]
-  [autoincrement   : u8]
-  [is-unique       : u8]
-  [pk-ordinal      : u8]
-  [gen-kind        : u8]
-  [has-default     : u8]
-  [has-default-val : u8]
-  [default-sql     : (Ptr u8)]
-  [default-val     : db_repl_val])
-
-(define-struct db_repl_table_schema #:layout c
-  [table-id      : u32]
-  [table-epoch   : u64]
-  [table-name    : (Ptr u8)]
-  [sql           : (Ptr u8)]
-  [without-rowid : u8]
-  [is-strict     : u8]
-  [int-pk-col    : i32]
-  [ncols         : u32]
-  [cols          : (Ptr db_repl_col_def)])
-
-(define-struct db_repl_index_col #:layout c
-  [col-name  : (Ptr u8)]
-  [col-idx   : i32]
-  [desc      : u8]
-  [collation : u8])
-
-(define-struct db_repl_ddl_event #:layout c
-  [kind            : u8]
-  [table-id        : u32]
-  [old-table-epoch : u64]
-  [new-table-epoch : u64]
-  [old-table-id    : u32]
-  [object-name     : (Ptr u8)]
-  [old-name        : (Ptr u8)]
-  [new-name        : (Ptr u8)]
-  [table-name      : (Ptr u8)]
-  [sql             : (Ptr u8)]
-  [select-sql      : (Ptr u8)]
-  [col-index       : u32]
-  [is-unique       : u8]
-  [timing          : u8]
-  [event           : u8]
-  [n-index-cols    : u32]
-  [index-cols      : (Ptr db_repl_index_col)]
-  [schema          : (Ptr db_repl_table_schema)])
-
-(define-struct db_repl_row_event #:layout c
-  [op       : u8]
-  [rowid    : i64]
-  [schema   : (Ptr db_repl_table_schema)]
-  [ncols    : u32]
-  [cols     : (Ptr db_repl_val)]
-  [n-old-pk : u32]
-  [old-pk   : (Ptr db_repl_val)])
-
-(define-struct db_repl_callbacks #:layout c
-  [on-begin    : (Callback ((Ptr u8) (Ptr u8) u64 u64 u32) i32)]
-  [on-ddl      : (Callback ((Ptr u8) (Ptr db_repl_ddl_event)) i32)]
-  [on-row      : (Callback ((Ptr u8) (Ptr db_repl_row_event)) i32)]
-  [on-truncate : (Callback ((Ptr u8) (Ptr db_repl_table_schema)) i32)]
-  [on-commit   : (Callback ((Ptr u8) u64) i32)])
-
 (define-struct db_repl_slot_opts #:layout c
   [flags : u32])
 
@@ -1750,145 +974,21 @@
   [flags     : u32]
   [origin-id : u64])
 
-(define-struct SqlU64Vec #:layout c
-  [ptr : (Ptr u64)]
-  [len : u64]
-  [cap : u64])
-
-(define-struct db_repl_batch #:layout c
-  [data      : Bytes]
-  [first-lsn : u64]
-  [last-lsn  : u64]
-  [flags     : u16]
-  [has-more  : i32])
-
-(define-struct ReplSnapTable #:layout c
-  [table-id      : u32]
-  [table-epoch   : u64]
-  [schema-buf    : Bytes]
-  [ddl-buf       : Bytes]
-  [ddl-emitted   : bool]
-  [has-cursor    : bool]
-  [next-rowid    : i64]
-  [without-rowid : bool]
-  [clustered-idx : i32]
-  [next-offset   : u64]
-  [done          : bool])
+(opaque db_repl_batch)
+(opaque SqlReplSnapPlan)
 
 (define-struct db_repl_snapshot #:layout c
-  [sdb          : (Ptr SharedDb)]
-  [tx           : (Ptr TxState)]
-  [tx-stripe    : u8]
-  [cat          : (Ptr CatalogSnap)]
-  [db-id        : (Array u8 16)]
-  [snapshot-lsn : u64]
-  [flags        : u32]
-  [tables       : (Ptr ReplSnapTable)]
-  [tables-buf   : SqlScratchU64]
-  [n-tables     : i32]
-  [cur-table    : i32]
-  [extra-emitted : bool]
-  [finished     : bool])
+  [sdb       : (Ptr SharedDb)]
+  [tx        : (Ptr TxState)]
+  [tx-stripe : u8]
+  [cat       : (Ptr CatalogSnap)]
+  [plan      : (Ptr SqlReplSnapPlan)])
 
-;; Checked Bedrock owners from `sqlite/sql-repl-codec.rkt`.
-(define-struct SqlReplSchemaCache #:layout c
-  [_opaque : u64])
-
-(define-struct SqlReplSchema #:layout c
-  [table-id      : u32]
-  [table-epoch   : u64]
-  [table-name    : (Ptr u8)]
-  [sql           : (Ptr u8)]
-  [without-rowid : u8]
-  [is-strict     : u8]
-  [int-pk-col    : i32]
-  [cols-ptr      : (Ptr db_repl_col_def)]
-  [cols-len      : u64])
-
-(define-struct SqlReplDdlEvent #:layout c
-  [kind            : u8]
-  [table-id        : u32]
-  [old-table-epoch : u64]
-  [new-table-epoch : u64]
-  [old-table-id    : u32]
-  [object-name     : (Ptr u8)]
-  [old-name        : (Ptr u8)]
-  [new-name        : (Ptr u8)]
-  [table-name      : (Ptr u8)]
-  [sql             : (Ptr u8)]
-  [select-sql      : (Ptr u8)]
-  [col-index       : u32]
-  [is-unique       : u8]
-  [timing          : u8]
-  [event           : u8]
-  [has-schema      : bool]
-  [schema-epoch    : u64]
-  [index-cols-ptr  : (Ptr db_repl_index_col)]
-  [index-cols-len  : u64])
-
-(define-struct SqlReplRowFrame #:layout c
-  [op          : u8]
-  [has-old-pk  : bool]
-  [has-after   : bool]
-  [table-id    : u32]
-  [table-epoch : u64]
-  [rowid       : i64]
-  [pk-off      : u64]
-  [pk-len      : u64]
-  [aft-off     : u64]
-  [aft-len     : u64])
-
-(define-struct SqlReplDecodedRow #:layout c
-  [cols-ptr   : (Ptr db_repl_val)]
-  [cols-len   : u64]
-  [old-pk-ptr : (Ptr db_repl_val)]
-  [old-pk-len : u64])
-
-(define-struct SqlReplRawRow #:layout c
-  [key  : i64]
-  [data : Bytes])
-
-(define-struct SqlReplScanList #:layout c
-  [rows-ptr  : (Ptr SqlReplRawRow)]
-  [rows-len  : u64]
-  [rows-cap  : u64]
-  [limit     : u64]
-  [bytes     : u64]
-  [max-bytes : u64])
-
-(define-struct ReplScanList #:layout c
-  [base : ScanCbBase]
-  [list : SqlReplScanList])
-
-(define-struct AsOfScanCtx #:layout c
-  [base             : ScanCbBase]
-  [tm               : (Ptr TableMeta)]
-  [out              : (Ptr ResultSet)]
-  [add-hidden-rowid : bool]
-  [err              : i32])
-
-(define-struct BrSchemaCache #:layout c
-  [names : (Ptr (Ptr u8))]
-  [tms   : (Ptr (Ptr TableMeta))]
-  [count : i32]
-  [cap   : i32])
-
-(define-struct BrDiffItem #:layout c
-  [kind    : i32]
-  [tid     : u32]
-  [rowid   : i64]
-  [name    : (Ptr u8)]
-  [old-buf : (Ptr u8)]
-  [old-len : u64]
-  [new-buf : (Ptr u8)]
-  [new-len : u64]
-  [pk-buf  : (Ptr u8)]
-  [pk-len  : u64]
-  [action  : i32])  ;; 0=skip, 1=apply, 2=convergent, 3=conflict-ours, 4=conflict-theirs
-
-(define-struct BrOursSlot #:layout c
-  [used    : bool]
-  [is-ddl  : bool]
-  [idx     : u64]
-  [rowid   : i64]
-  [hash    : u64])
+(define-struct ReplApplyCtx #:layout c
+  [engine     : (Ptr db_engine)]
+  [sub-db     : (Ptr sqlite3)]
+  [sdb        : (Ptr SharedDb)]
+  [tx         : (Ptr TxState)]
+  [cur-cat    : (Ptr CatalogSnap)]
+  [tx-stripe  : u8]
+  [tx-has-ddl : bool])

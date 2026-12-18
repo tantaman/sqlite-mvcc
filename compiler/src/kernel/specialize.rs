@@ -35,10 +35,22 @@ pub struct SpecFn {
 
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
+pub struct SpecDispatchTable {
+    pub name: String,
+    pub cc: CallConv,
+    pub entries: Vec<String>,
+    pub params: Vec<KParam>,
+    pub ret_ty: Type,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
 pub struct SpecProg {
     pub structs: HashMap<KRef, DStruct>,
     pub unions: HashMap<KRef, DUnion>,
     pub consts: HashMap<KRef, DConst>,
+    pub globals: HashMap<KRef, DGlobal>,
+    pub dispatch_tables: Vec<SpecDispatchTable>,
     pub imports_c: Vec<DImportC>,
     pub fns: Vec<SpecFn>,
     pub exports_c: Vec<DExportC>,
@@ -149,12 +161,27 @@ fn format_type_qualified(ty: &Type) -> String {
                 go(e, out);
                 out.push(')');
             }
+            Type::MaybeUninit(e) => {
+                out.push_str("MaybeUninit(");
+                go(e, out);
+                out.push(')');
+            }
             Type::Actor(r) => out.push_str(&format!("Actor({})", ref_sort_key(r))),
             Type::Fn(ps, r, no_susp) => {
                 out.push_str(if *no_susp { "FnNS(" } else { "Fn(" });
                 for p in ps {
                     out.push_str(&format!("{:?}:", p.mode));
                     go(&p.ty, out);
+                    out.push(',');
+                }
+                out.push_str("->");
+                go(r, out);
+                out.push(')');
+            }
+            Type::CFn(ps, r) => {
+                out.push_str("CFn(");
+                for p in ps {
+                    go(p, out);
                     out.push(',');
                 }
                 out.push_str("->");
@@ -261,6 +288,10 @@ fn rename_vars_in_view(v: &ViewExpr, ren: &HashMap<String, String>) -> ViewExpr 
         ViewExpr::BoxDeref(t) => ViewExpr::BoxDeref(Box::new(rename_vars_in_expr(t, ren))),
         ViewExpr::SharedDeref(t) => ViewExpr::SharedDeref(Box::new(rename_vars_in_expr(t, ren))),
         ViewExpr::InDeref(t) => ViewExpr::InDeref(Box::new(rename_vars_in_expr(t, ren))),
+        ViewExpr::MaybeUninitDeref(t) => {
+            ViewExpr::MaybeUninitDeref(Box::new(rename_vars_in_expr(t, ren)))
+        }
+        ViewExpr::StaticRef(r) => ViewExpr::StaticRef(r.clone()),
         ViewExpr::Alias(t) => ViewExpr::Alias(Box::new(rename_vars_in_expr(t, ren))),
     }
 }
@@ -331,7 +362,15 @@ fn rename_vars_in_expr(e: &Expr, ren: &HashMap<String, String>) -> Expr {
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Unit
-        | ExprKind::SizeOf(_) => e.kind.clone(),
+        | ExprKind::SizeOf(_)
+        | ExprKind::StructMakeNamed { .. }
+        | ExprKind::StaticRef { .. }
+        | ExprKind::TlsGet { .. }
+        | ExprKind::CfnRef { .. } => e.kind.clone(),
+        ExprKind::TlsSet { global_ref, val } => ExprKind::TlsSet {
+            global_ref: global_ref.clone(),
+            val: Box::new(rename_vars_in_expr(val, ren)),
+        },
         ExprKind::Let { bindings, kind, body, drops } => {
             if matches!(kind, LetKind::Sequential | LetKind::Var) {
                 let mut r = ren.clone();
@@ -341,6 +380,7 @@ fn rename_vars_in_expr(e: &Expr, ren: &HashMap<String, String>) -> Expr {
                     r.remove(&b.name);
                     bs2.push(LetBinding {
                         name: b.name.clone(),
+                        mode: b.mode,
                         ty_ann: b.ty_ann.clone(),
                         init: init2,
                     });
@@ -356,6 +396,7 @@ fn rename_vars_in_expr(e: &Expr, ren: &HashMap<String, String>) -> Expr {
                     .iter()
                     .map(|b| LetBinding {
                         name: b.name.clone(),
+                        mode: b.mode,
                         ty_ann: b.ty_ann.clone(),
                         init: rename_vars_in_expr(&b.init, ren),
                     })
@@ -390,6 +431,17 @@ fn rename_vars_in_expr(e: &Expr, ren: &HashMap<String, String>) -> Expr {
                 args: args.iter().map(|a| rename_vars_in_expr(a, ren)).collect(),
             }
         }
+        ExprKind::TailCall { callee, type_args, args } => ExprKind::TailCall {
+            callee: callee.clone(),
+            type_args: type_args.clone(),
+            args: args.iter().map(|a| rename_vars_in_expr(a, ren)).collect(),
+        },
+        ExprKind::Dispatch { table, index, args, tail } => ExprKind::Dispatch {
+            table: table.clone(),
+            index: Box::new(rename_vars_in_expr(index, ren)),
+            args: args.iter().map(|a| rename_vars_in_expr(a, ren)).collect(),
+            tail: *tail,
+        },
         ExprKind::Prim { op, type_arg, order, args } => ExprKind::Prim {
             op: op.clone(),
             type_arg: type_arg.clone(),
@@ -415,10 +467,11 @@ fn rename_vars_in_expr(e: &Expr, ren: &HashMap<String, String>) -> Expr {
                 captures: caps2,
             }
         }
-        ExprKind::StructMake { struct_ref, type_args, field_exprs } => ExprKind::StructMake {
+        ExprKind::StructMake { struct_ref, type_args, field_exprs, union_field } => ExprKind::StructMake {
             struct_ref: struct_ref.clone(),
             type_args: type_args.clone(),
             field_exprs: field_exprs.iter().map(|x| rename_vars_in_expr(x, ren)).collect(),
+            union_field: union_field.clone(),
         },
         ExprKind::Field { target, field_name } => ExprKind::Field {
             target: Box::new(rename_vars_in_expr(target, ren)),
@@ -480,6 +533,18 @@ fn rename_vars_in_expr(e: &Expr, ren: &HashMap<String, String>) -> Expr {
                     }
                 })
                 .collect(),
+        },
+        ExprKind::Switch { target, arms, default } => ExprKind::Switch {
+            target: Box::new(rename_vars_in_expr(target, ren)),
+            arms: arms
+                .iter()
+                .map(|arm| SwitchArm {
+                    keys: arm.keys.clone(),
+                    body: rename_vars_in_expr(&arm.body, ren),
+                    loc: arm.loc.clone(),
+                })
+                .collect(),
+            default: Box::new(rename_vars_in_expr(default, ren)),
         },
         ExprKind::LetView { is_mut, names, view, body } => {
             let mut r = ren.clone();
@@ -558,6 +623,7 @@ fn rename_vars_in_expr(e: &Expr, ren: &HashMap<String, String>) -> Expr {
                 .iter()
                 .map(|b| LetBinding {
                     name: b.name.clone(),
+                    mode: b.mode,
                     ty_ann: b.ty_ann.clone(),
                     init: rename_vars_in_expr(&b.init, ren),
                 })
@@ -656,7 +722,9 @@ fn free_vars_ordered(e: &Expr, bound: &HashSet<String>) -> Vec<String> {
             | ViewExpr::BoxDeref(t)
             | ViewExpr::SharedDeref(t)
             | ViewExpr::InDeref(t)
+            | ViewExpr::MaybeUninitDeref(t)
             | ViewExpr::Alias(t) => walk(t, bnd, seen, acc),
+            ViewExpr::StaticRef(_) => {}
             ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
                 walk(t, bnd, seen, acc);
                 walk(i, bnd, seen, acc);
@@ -681,7 +749,12 @@ fn free_vars_ordered(e: &Expr, bound: &HashSet<String>) -> Vec<String> {
             | ExprKind::Bool(_)
             | ExprKind::Unit
             | ExprKind::Assert(_)
-            | ExprKind::SizeOf(_) => {}
+            | ExprKind::SizeOf(_)
+            | ExprKind::StructMakeNamed { .. }
+            | ExprKind::StaticRef { .. }
+            | ExprKind::TlsGet { .. }
+            | ExprKind::CfnRef { .. } => {}
+            ExprKind::TlsSet { val, .. } => walk(val, bnd, seen, acc),
             ExprKind::Let { bindings, kind, body, .. } => {
                 let mut b2 = bnd.clone();
                 if matches!(kind, LetKind::Sequential | LetKind::Var) {
@@ -754,6 +827,24 @@ fn free_vars_ordered(e: &Expr, bound: &HashSet<String>) -> Vec<String> {
                         b2.insert(v.clone());
                     }
                     walk(&arm.body, &b2, seen, acc);
+                }
+            }
+            ExprKind::Switch { target, arms, default } => {
+                walk(target, bnd, seen, acc);
+                for arm in arms {
+                    walk(&arm.body, bnd, seen, acc);
+                }
+                walk(default, bnd, seen, acc);
+            }
+            ExprKind::TailCall { args, .. } => {
+                for a in args {
+                    walk(a, bnd, seen, acc);
+                }
+            }
+            ExprKind::Dispatch { index, args, .. } => {
+                walk(index, bnd, seen, acc);
+                for a in args {
+                    walk(a, bnd, seen, acc);
                 }
             }
             ExprKind::LetView { names, view, body, .. } => {
@@ -896,7 +987,8 @@ fn unify_type_var(pat: &Type, conc: &Type, env: &mut HashMap<String, Type>) {
         | (Type::Box(pe), Type::Box(ce))
         | (Type::Shared(pe), Type::Shared(ce))
         | (Type::In(_, pe), Type::In(_, ce))
-        | (Type::AtomicPtr(pe), Type::AtomicPtr(ce)) => unify_type_var(pe, ce, env),
+        | (Type::AtomicPtr(pe), Type::AtomicPtr(ce))
+        | (Type::MaybeUninit(pe), Type::MaybeUninit(ce)) => unify_type_var(pe, ce, env),
         (Type::Struct(_, pas), Type::Struct(_, cas))
         | (Type::Union(_, pas), Type::Union(_, cas)) => {
             for (p, c) in pas.iter().zip(cas.iter()) {
@@ -932,8 +1024,14 @@ struct Specializer {
     effect_by_name: HashMap<String, KRef>,
     const_by_ref: HashMap<KRef, DConst>,
     const_by_name: HashMap<String, KRef>,
+    global_by_ref: HashMap<KRef, DGlobal>,
+    global_by_name: HashMap<String, KRef>,
+    dispatch_table_by_ref: HashMap<KRef, (String, DDispatchTable)>,
+    dispatch_table_by_name: HashMap<String, KRef>,
     fn_by_ref: HashMap<KRef, (String, DFn)>,
     fn_by_name: HashMap<String, KRef>,
+    root_export_c_by_ref: HashMap<KRef, DExportC>,
+    root_export_c_by_name: HashMap<String, KRef>,
     impc_by_ref: HashMap<KRef, (String, DImportC)>,
     impc_by_name: HashMap<String, KRef>,
     actor_by_ref: HashMap<KRef, (String, DActor)>,
@@ -952,7 +1050,10 @@ struct Specializer {
     spec_fn_may_abort_map: HashMap<String, HashSet<KRef>>,
     spec_fn_retags_map: HashMap<String, HashSet<KRef>>,
     spec_fns: Vec<SpecFn>,
+    dispatch_table_memo: HashMap<String, String>,
+    spec_dispatch_tables: Vec<SpecDispatchTable>,
     used_consts: HashMap<KRef, DConst>,
+    used_globals: HashMap<KRef, DGlobal>,
     used_imports_c: HashMap<String, DImportC>,
     used_actors: HashMap<KRef, DActor>,
     instantiated_drop_types: HashSet<(KRef, Vec<Type>)>,
@@ -1021,6 +1122,21 @@ impl Specializer {
         }
         Ok(())
     }
+    fn resolve_global_ref(&self, gref: &KRef) -> Result<(KRef, DGlobal), String> {
+        if let Some(g) = self.global_by_ref.get(gref) {
+            return Ok((gref.clone(), g.clone()));
+        }
+        if let Some(cr) = self.global_by_name.get(&gref.name) {
+            if let Some(g) = self.global_by_ref.get(cr) {
+                return Ok((cr.clone(), g.clone()));
+            }
+        }
+        Err(format!(
+            "bedrock [specialize]: unknown global `{}`",
+            gref.name
+        ))
+    }
+
     fn layout(&self) -> LayoutEnv<'_> {
         LayoutEnv {
             structs: &self.struct_by_ref,
@@ -1254,6 +1370,24 @@ impl Specializer {
                     out.extend(self.expr_may_aborts(&arm.body, handled, active_stack, self_fn));
                 }
             }
+            ExprKind::Switch { target, arms, default } => {
+                out.extend(self.expr_may_aborts(target, handled, active_stack, self_fn));
+                for arm in arms {
+                    out.extend(self.expr_may_aborts(&arm.body, handled, active_stack, self_fn));
+                }
+                out.extend(self.expr_may_aborts(default, handled, active_stack, self_fn));
+            }
+            ExprKind::TailCall { args, .. } => {
+                for a in args {
+                    out.extend(self.expr_may_aborts(a, handled, active_stack, self_fn));
+                }
+            }
+            ExprKind::Dispatch { index, args, .. } => {
+                out.extend(self.expr_may_aborts(index, handled, active_stack, self_fn));
+                for a in args {
+                    out.extend(self.expr_may_aborts(a, handled, active_stack, self_fn));
+                }
+            }
             ExprKind::LetView { view, body, .. } => {
                 match view {
                     ViewExpr::Field(t, _)
@@ -1261,7 +1395,9 @@ impl Specializer {
                     | ViewExpr::BoxDeref(t)
                     | ViewExpr::SharedDeref(t)
                     | ViewExpr::InDeref(t)
+                    | ViewExpr::MaybeUninitDeref(t)
                     | ViewExpr::Alias(t) => out.extend(self.expr_may_aborts(t, handled, active_stack, self_fn)),
+                    ViewExpr::StaticRef(_) => {}
                     ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
                         out.extend(self.expr_may_aborts(t, handled, active_stack, self_fn));
                         out.extend(self.expr_may_aborts(i, handled, active_stack, self_fn));
@@ -1304,7 +1440,7 @@ impl Specializer {
 
     fn register_concrete_type(&mut self, ty: &Type, active_stack: &[ActiveFrame]) -> Result<(), String> {
         let mut pending_drops: Vec<(KRef, Vec<Type>, KRef, KRef)> = Vec::new();
-        self.walk_concrete_type(ty, &mut pending_drops);
+        self.walk_concrete_type(ty, &mut pending_drops)?;
         for (skey, targs, dfn, dfn_key) in pending_drops {
             let desired_name = if targs.is_empty() {
                 None
@@ -1330,14 +1466,14 @@ impl Specializer {
         &mut self,
         ty: &Type,
         pending_drops: &mut Vec<(KRef, Vec<Type>, KRef, KRef)>,
-    ) {
+    ) -> Result<(), String> {
         if !self.registered_concrete_types.insert(ty.clone()) {
-            return;
+            return Ok(());
         }
         match ty {
             Type::Struct(sref, targs) => {
                 for a in targs {
-                    self.walk_concrete_type(a, pending_drops);
+                    self.walk_concrete_type(a, pending_drops)?;
                 }
                 let skey = resolve_ref_key(sref, None, &self.struct_by_ref, &self.struct_by_name);
                 if let Some(sdecl) = self.struct_by_ref.get(&skey).cloned() {
@@ -1349,7 +1485,7 @@ impl Specializer {
                         .collect();
                     for f in &sdecl.fields {
                         let fty = f.ty.subst_types(&tenv);
-                        self.walk_concrete_type(&fty, pending_drops);
+                        self.walk_concrete_type(&fty, pending_drops)?;
                     }
                     if let Some(dfn) = sdecl.drop_fn {
                         if self.instantiated_drop_types.insert((skey.clone(), targs.clone())) {
@@ -1368,7 +1504,7 @@ impl Specializer {
             }
             Type::Union(uref, targs) => {
                 for a in targs {
-                    self.walk_concrete_type(a, pending_drops);
+                    self.walk_concrete_type(a, pending_drops)?;
                 }
                 let ukey = resolve_ref_key(uref, None, &self.union_by_ref, &self.union_by_name);
                 if let Some(udecl) = self.union_by_ref.get(&ukey).cloned() {
@@ -1381,10 +1517,39 @@ impl Specializer {
                     for v in &udecl.variants {
                         for f in &v.fields {
                             let fty = f.ty.subst_types(&tenv);
-                            self.walk_concrete_type(&fty, pending_drops);
+                            self.walk_concrete_type(&fty, pending_drops)?;
                         }
                     }
                 }
+            }
+            Type::CFn(ps, r) => {
+                for p in ps {
+                    if !matches!(
+                        p,
+                        Type::Int(_, _) | Type::Bool | Type::F64 | Type::Ptr(_) | Type::CFn(_, _)
+                    ) {
+                        return Err(format!(
+                            "bedrock [specialize]: instantiated CFn parameter type `{}` is not a C-ABI scalar, pointer, or CFn",
+                            p
+                        ));
+                    }
+                    self.walk_concrete_type(p, pending_drops)?;
+                }
+                if !matches!(
+                    r.as_ref(),
+                    Type::Unit
+                        | Type::Int(_, _)
+                        | Type::Bool
+                        | Type::F64
+                        | Type::Ptr(_)
+                        | Type::CFn(_, _)
+                ) {
+                    return Err(format!(
+                        "bedrock [specialize]: instantiated CFn return type `{}` is not Unit, a C-ABI scalar, pointer, or CFn",
+                        r
+                    ));
+                }
+                self.walk_concrete_type(r, pending_drops)?;
             }
             Type::Array(e, _)
             | Type::Simd(e, _)
@@ -1393,9 +1558,11 @@ impl Specializer {
             | Type::Box(e)
             | Type::Shared(e)
             | Type::In(_, e)
-            | Type::AtomicPtr(e) => self.walk_concrete_type(e, pending_drops),
+            | Type::AtomicPtr(e)
+            | Type::MaybeUninit(e) => self.walk_concrete_type(e, pending_drops)?,
             _ => {}
         }
+        Ok(())
     }
 
     fn infer_view_types(
@@ -1472,6 +1639,20 @@ impl Specializer {
                     return Err(format!("bedrock [specialize]: in-deref on non-In {}", tty));
                 };
                 Ok(vec![(mode, *elem)])
+            }
+            ViewExpr::MaybeUninitDeref(target) => {
+                let tty = target.ty_ref().subst_types(tenv);
+                let Type::MaybeUninit(elem) = tty else {
+                    return Err(format!(
+                        "bedrock [specialize]: maybe-uninit-deref on non-MaybeUninit {}",
+                        tty
+                    ));
+                };
+                Ok(vec![(mode, *elem)])
+            }
+            ViewExpr::StaticRef(gref) => {
+                let (_, g) = self.resolve_global_ref(gref)?;
+                Ok(vec![(Mode::Ref, g.ty)])
             }
             ViewExpr::Alias(target) => {
                 let tty = target.ty_ref().subst_types(tenv);
@@ -1552,6 +1733,7 @@ impl Specializer {
             Type::Arena(_) => out.push_str("Ar"),
             Type::In(_, e) => { out.push_str("In("); self.canon_ty(e, cur_mod, out); out.push(')'); }
             Type::AtomicPtr(e) => { out.push_str("Ap("); self.canon_ty(e, cur_mod, out); out.push(')'); }
+            Type::MaybeUninit(e) => { out.push_str("Mu("); self.canon_ty(e, cur_mod, out); out.push(')'); }
             Type::Actor(r) => {
                 let k = resolve_ref_key(r, Some(cur_mod), &self.actor_by_ref, &self.actor_by_name);
                 out.push_str(&format!("Ac({})", ref_sort_key(&k)));
@@ -1561,6 +1743,16 @@ impl Specializer {
                 for p in ps {
                     out.push_str(&format!("{:?}:", p.mode));
                     self.canon_ty(&p.ty, cur_mod, out);
+                    out.push(',');
+                }
+                out.push_str("->");
+                self.canon_ty(r, cur_mod, out);
+                out.push(')');
+            }
+            Type::CFn(ps, r) => {
+                out.push_str("CFn(");
+                for p in ps {
+                    self.canon_ty(p, cur_mod, out);
                     out.push(',');
                 }
                 out.push_str("->");
@@ -1654,6 +1846,24 @@ impl Specializer {
                 }
                 out.push(')');
             }
+            ExprKind::TailCall { callee, args, .. } => {
+                out.push_str(&format!("Tc({};", ref_sort_key(callee)));
+                for a in args {
+                    self.canon_expr(a, env, next_id, cur_mod, out);
+                    out.push(',');
+                }
+                out.push(')');
+            }
+            ExprKind::Dispatch { table, index, args, tail } => {
+                out.push_str(&format!("Dp({},{};", ref_sort_key(table), tail));
+                self.canon_expr(index, env, next_id, cur_mod, out);
+                out.push(';');
+                for a in args {
+                    self.canon_expr(a, env, next_id, cur_mod, out);
+                    out.push(',');
+                }
+                out.push(')');
+            }
             ExprKind::Prim { op, type_arg, order, args } => {
                 out.push_str(&format!("Pr({},{:?},", op, order));
                 if let Some(t) = type_arg {
@@ -1666,13 +1876,17 @@ impl Specializer {
                 }
                 out.push(')');
             }
-            ExprKind::StructMake { struct_ref, type_args, field_exprs } => {
+            ExprKind::StructMake { struct_ref, type_args, field_exprs, union_field } => {
                 out.push_str(&format!("Sm({}[", ref_sort_key(struct_ref)));
                 for t in type_args {
                     self.canon_ty(t, cur_mod, out);
                     out.push(',');
                 }
-                out.push_str("];");
+                if let Some(uf) = union_field {
+                    out.push_str(&format!("]#{};", uf));
+                } else {
+                    out.push_str("];");
+                }
                 for f in field_exprs {
                     self.canon_expr(f, env, next_id, cur_mod, out);
                     out.push(',');
@@ -1783,6 +1997,24 @@ impl Specializer {
                 }
                 out.push(')');
             }
+            ExprKind::Switch { target, arms, default } => {
+                out.push_str("SW(");
+                self.canon_expr(target, env, next_id, cur_mod, out);
+                for arm in arms {
+                    out.push('|');
+                    for k in &arm.keys {
+                        match k {
+                            SwitchKey::Lit(v) => out.push_str(&format!("{},", v)),
+                            SwitchKey::Const(r) => out.push_str(&format!("{},", r.name)),
+                        }
+                    }
+                    out.push(':');
+                    self.canon_expr(&arm.body, env, next_id, cur_mod, out);
+                }
+                out.push_str("|_:");
+                self.canon_expr(default, env, next_id, cur_mod, out);
+                out.push(')');
+            }
             ExprKind::LetView { is_mut, names, view, body } => {
                 out.push_str(&format!("Lv({},{};", is_mut, names.len()));
                 match view {
@@ -1814,6 +2046,13 @@ impl Specializer {
                     ViewExpr::BoxDeref(t) => { out.push_str("BD:"); self.canon_expr(t, env, next_id, cur_mod, out); }
                     ViewExpr::SharedDeref(t) => { out.push_str("SD:"); self.canon_expr(t, env, next_id, cur_mod, out); }
                     ViewExpr::InDeref(t) => { out.push_str("ID:"); self.canon_expr(t, env, next_id, cur_mod, out); }
+                    ViewExpr::MaybeUninitDeref(t) => { out.push_str("MD:"); self.canon_expr(t, env, next_id, cur_mod, out); }
+                    ViewExpr::StaticRef(r) => {
+                        out.push_str("SR:");
+                        out.push_str(r.mod_path.as_deref().unwrap_or(""));
+                        out.push(':');
+                        out.push_str(&r.name);
+                    }
                     ViewExpr::Alias(t) => { out.push_str("AL:"); self.canon_expr(t, env, next_id, cur_mod, out); }
                 }
                 let mut e2 = env.clone();
@@ -1981,7 +2220,33 @@ impl Specializer {
                 }
                 out.push(')');
             }
-            ExprKind::Lambda { .. } | ExprKind::SizeOf(_) => {}
+            ExprKind::Lambda { .. } | ExprKind::SizeOf(_) | ExprKind::StructMakeNamed { .. } => {}
+            ExprKind::StaticRef { global_ref } => {
+                out.push_str("SR:");
+                out.push_str(global_ref.mod_path.as_deref().unwrap_or(""));
+                out.push(':');
+                out.push_str(&global_ref.name);
+            }
+            ExprKind::TlsGet { global_ref } => {
+                out.push_str("TG:");
+                out.push_str(global_ref.mod_path.as_deref().unwrap_or(""));
+                out.push(':');
+                out.push_str(&global_ref.name);
+            }
+            ExprKind::TlsSet { global_ref, val } => {
+                out.push_str("TS:");
+                out.push_str(global_ref.mod_path.as_deref().unwrap_or(""));
+                out.push(':');
+                out.push_str(&global_ref.name);
+                out.push(':');
+                self.canon_expr(val, env, next_id, cur_mod, out);
+            }
+            ExprKind::CfnRef { callee } => {
+                out.push_str("CR:");
+                out.push_str(callee.mod_path.as_deref().unwrap_or(""));
+                out.push(':');
+                out.push_str(&callee.name);
+            }
         }
         if let Some(ref t) = e.ty {
             out.push(':');
@@ -2521,6 +2786,13 @@ impl Specializer {
             ViewExpr::BoxDeref(t) => ViewExpr::BoxDeref(Box::new(rec!(t))),
             ViewExpr::SharedDeref(t) => ViewExpr::SharedDeref(Box::new(rec!(t))),
             ViewExpr::InDeref(t) => ViewExpr::InDeref(Box::new(rec!(t))),
+            ViewExpr::MaybeUninitDeref(t) => ViewExpr::MaybeUninitDeref(Box::new(rec!(t))),
+            ViewExpr::StaticRef(gref) => {
+                let (cr, g) = self.resolve_global_ref(gref)?;
+                self.register_concrete_type(&g.ty, active_stack)?;
+                self.used_globals.insert(cr.clone(), g);
+                ViewExpr::StaticRef(cr)
+            }
             ViewExpr::Alias(t) => ViewExpr::Alias(Box::new(rec!(t))),
         })
     }
@@ -2582,6 +2854,97 @@ impl Specializer {
                 self.register_concrete_type(&t2, active_stack)?;
                 let sz = self.layout().type_size(&t2)? as i128;
                 Ok(Expr::new(ExprKind::Int(sz), Some(Type::U64), loc.clone()))
+            }
+            ExprKind::StructMakeNamed { .. } => {
+                unreachable!("StructMakeNamed must be desugared in elaborate")
+            }
+            ExprKind::StaticRef { global_ref } => {
+                let (cr, g) = self.resolve_global_ref(global_ref)?;
+                self.register_concrete_type(&g.ty, active_stack)?;
+                self.used_globals.insert(cr.clone(), g);
+                Ok(Expr::new(
+                    ExprKind::StaticRef { global_ref: cr },
+                    Some(conc_ty),
+                    loc.clone(),
+                ))
+            }
+            ExprKind::TlsGet { global_ref } => {
+                let (cr, g) = self.resolve_global_ref(global_ref)?;
+                self.register_concrete_type(&g.ty, active_stack)?;
+                self.used_globals.insert(cr.clone(), g);
+                Ok(Expr::new(
+                    ExprKind::TlsGet { global_ref: cr },
+                    Some(conc_ty),
+                    loc.clone(),
+                ))
+            }
+            ExprKind::TlsSet { global_ref, val } => {
+                let (cr, g) = self.resolve_global_ref(global_ref)?;
+                self.register_concrete_type(&g.ty, active_stack)?;
+                self.used_globals.insert(cr.clone(), g);
+                let v2 = self.specialize_expr(
+                    val,
+                    cur_mod,
+                    tenv,
+                    var_env,
+                    fn_env,
+                    call_env,
+                    active_stack,
+                    active_retags,
+                )?;
+                Ok(Expr::new(
+                    ExprKind::TlsSet {
+                        global_ref: cr,
+                        val: Box::new(v2),
+                    },
+                    Some(conc_ty),
+                    loc.clone(),
+                ))
+            }
+            ExprKind::CfnRef { callee } => {
+                self.register_concrete_type(&conc_ty, active_stack)?;
+                let ikey = resolve_ref_key(callee, Some(cur_mod), &self.impc_by_ref, &self.impc_by_name);
+                if let Some((_, im)) = self.impc_by_ref.get(&ikey).cloned() {
+                    self.used_imports_c.insert(im.c_name.clone(), im.clone());
+                    return Ok(Expr::new(
+                        ExprKind::CfnRef {
+                            callee: KRef::local(&im.c_name),
+                        },
+                        Some(conc_ty),
+                        loc.clone(),
+                    ));
+                }
+                let ekey = resolve_ref_key(
+                    callee,
+                    Some(cur_mod),
+                    &self.root_export_c_by_ref,
+                    &self.root_export_c_by_name,
+                );
+                if let Some(ex) = self.root_export_c_by_ref.get(&ekey) {
+                    return Ok(Expr::new(
+                        ExprKind::CfnRef {
+                            callee: KRef::local(&ex.name),
+                        },
+                        Some(conc_ty),
+                        loc.clone(),
+                    ));
+                }
+                let fkey = resolve_ref_key(callee, Some(cur_mod), &self.fn_by_ref, &self.fn_by_name);
+                let spec_name = self.specialize_fn(
+                    &fkey,
+                    &[],
+                    &HashMap::new(),
+                    &BTreeMap::new(),
+                    active_stack,
+                    None,
+                )?;
+                Ok(Expr::new(
+                    ExprKind::CfnRef {
+                        callee: KRef::local(&spec_name),
+                    },
+                    Some(conc_ty),
+                    loc.clone(),
+                ))
             }
 
             ExprKind::Let { bindings, kind, body, drops } => {
@@ -2649,6 +3012,7 @@ impl Specializer {
                             );
                             acc.push(LetBinding {
                                 name: b.name.clone(),
+                                mode: b.mode,
                                 ty_ann: Some(bty),
                                 init: sinit,
                             });
@@ -2746,6 +3110,7 @@ impl Specializer {
                             };
                             val_bs.push(LetBinding {
                                 name: b.name.clone(),
+                                mode: b.mode,
                                 ty_ann: Some(bty),
                                 init: sinit,
                             });
@@ -3046,6 +3411,196 @@ impl Specializer {
                 Ok(self.closure_boundary(call_expr, &lambda_retags, &conc_ty, loc))
             }
 
+            ExprKind::TailCall { callee, type_args, args } => {
+                let fkey = resolve_ref_key(callee, Some(cur_mod), &self.fn_by_ref, &self.fn_by_name);
+                let (_, fdecl) = self.fn_by_ref.get(&fkey).cloned().ok_or_else(|| {
+                    format!(
+                        "bedrock [specialize]: {}: unknown function `{}` in `tail-call`",
+                        loc, callee.name
+                    )
+                })?;
+                let mut val_args = Vec::with_capacity(args.len());
+                for a in args {
+                    val_args.push(self.specialize_expr(
+                        a,
+                        cur_mod,
+                        tenv,
+                        var_env,
+                        fn_env,
+                        call_env,
+                        active_stack,
+                        active_retags,
+                    )?);
+                }
+                let conc_targs: Vec<Type> = if fdecl.forall.is_empty() {
+                    Vec::new()
+                } else if !type_args.is_empty() {
+                    let mut ts = Vec::with_capacity(type_args.len());
+                    for ta in type_args {
+                        ts.push(sty(self, ta)?);
+                    }
+                    ts
+                } else {
+                    let mut inferred = HashMap::new();
+                    for (p, va) in fdecl.params.iter().zip(val_args.iter()) {
+                        unify_type_var(&p.ty, va.ty_ref(), &mut inferred);
+                    }
+                    let mut ts = Vec::with_capacity(fdecl.forall.len());
+                    for tv in &fdecl.forall {
+                        ts.push(inferred.get(tv).cloned().ok_or_else(|| {
+                            format!(
+                                "bedrock [specialize]: {}: could not infer type arg `{}` for tail-call `{}`",
+                                loc, tv, fdecl.name
+                            )
+                        })?);
+                    }
+                    ts
+                };
+                let needed_call_effs: BTreeSet<KRef> = self
+                    .fn_call_effs_cache
+                    .get(&fkey)
+                    .map(|s| s.iter().cloned().collect())
+                    .unwrap_or_default();
+                let mut callee_hmap: BTreeMap<KRef, HandlerBinding> = BTreeMap::new();
+                let mut handler_cap_args: Vec<Expr> = Vec::new();
+                for ek in needed_call_effs {
+                    let hb = call_env.get(&ek).cloned().ok_or_else(|| {
+                        format!(
+                            "bedrock [specialize]: {}: unhandled #:call effect `{}` when tail-calling `{}`",
+                            loc, ek.name, fdecl.name
+                        )
+                    })?;
+                    handler_cap_args.extend(hb.cap_arg_exprs.clone());
+                    callee_hmap.insert(ek, hb);
+                }
+                let spec_target = self.specialize_fn(
+                    &fkey,
+                    &conc_targs,
+                    &HashMap::new(),
+                    &callee_hmap,
+                    active_stack,
+                    None,
+                )?;
+                let mut all_call_args = val_args;
+                all_call_args.extend(handler_cap_args);
+                Ok(Expr::new(
+                    ExprKind::TailCall {
+                        callee: KRef::local(spec_target),
+                        type_args: Vec::new(),
+                        args: all_call_args,
+                    },
+                    Some(conc_ty),
+                    loc.clone(),
+                ))
+            }
+
+            ExprKind::Dispatch { table, index, args, tail } => {
+                let dt_key = resolve_ref_key(
+                    table,
+                    Some(cur_mod),
+                    &self.dispatch_table_by_ref,
+                    &self.dispatch_table_by_name,
+                );
+                let (dt_mod, dt) =
+                    self.dispatch_table_by_ref.get(&dt_key).cloned().ok_or_else(|| {
+                        format!(
+                            "bedrock [specialize]: {}: unknown dispatch table `{}`",
+                            loc, table.name
+                        )
+                    })?;
+                let sidx = self.specialize_expr(
+                    index,
+                    cur_mod,
+                    tenv,
+                    var_env,
+                    fn_env,
+                    call_env,
+                    active_stack,
+                    active_retags,
+                )?;
+                let mut sargs = Vec::with_capacity(args.len());
+                for a in args {
+                    sargs.push(self.specialize_expr(
+                        a,
+                        cur_mod,
+                        tenv,
+                        var_env,
+                        fn_env,
+                        call_env,
+                        active_stack,
+                        active_retags,
+                    )?);
+                }
+                let mut needed_call_effs: BTreeSet<KRef> = BTreeSet::new();
+                for eref in &dt.entries {
+                    let ekey = resolve_ref_key(eref, Some(&dt_mod), &self.fn_by_ref, &self.fn_by_name);
+                    if let Some(es) = self.fn_call_effs_cache.get(&ekey) {
+                        needed_call_effs.extend(es.iter().cloned());
+                    }
+                }
+                let mut callee_hmap: BTreeMap<KRef, HandlerBinding> = BTreeMap::new();
+                let mut handler_cap_args: Vec<Expr> = Vec::new();
+                let mut hkey_parts: Vec<String> = Vec::new();
+                for ek in needed_call_effs {
+                    let hb = call_env.get(&ek).cloned().ok_or_else(|| {
+                        format!(
+                            "bedrock [specialize]: {}: unhandled #:call effect `{}` when dispatching `{}`",
+                            loc, ek.name, dt.name
+                        )
+                    })?;
+                    hkey_parts.push(format!("{}={}", ref_sort_key(&ek), hb.lifted_fn_name));
+                    handler_cap_args.extend(hb.cap_arg_exprs.clone());
+                    callee_hmap.insert(ek, hb);
+                }
+                let dt_spec_key = format!("{}|h={}", ref_sort_key(&dt_key), hkey_parts.join(","));
+                let spec_dt_name = if let Some(existing) = self.dispatch_table_memo.get(&dt_spec_key) {
+                    existing.clone()
+                } else {
+                    let name = self.content_named(&dt.name, &dt_spec_key, hkey_parts.is_empty());
+                    self.dispatch_table_memo.insert(dt_spec_key, name.clone());
+                    let mut spec_entries = Vec::with_capacity(dt.entries.len());
+                    for eref in &dt.entries {
+                        let ekey = resolve_ref_key(eref, Some(&dt_mod), &self.fn_by_ref, &self.fn_by_name);
+                        let se = self.specialize_fn(
+                            &ekey,
+                            &[],
+                            &HashMap::new(),
+                            &callee_hmap,
+                            active_stack,
+                            None,
+                        )?;
+                        spec_entries.push(se);
+                    }
+                    let mut all_params = dt.params.clone();
+                    for hb in callee_hmap.values() {
+                        all_params.extend(hb.cap_params.clone());
+                    }
+                    for p in &all_params {
+                        self.register_concrete_type(&p.ty, active_stack)?;
+                    }
+                    self.register_concrete_type(&dt.ret_ty, active_stack)?;
+                    self.spec_dispatch_tables.push(SpecDispatchTable {
+                        name: name.clone(),
+                        cc: dt.cc,
+                        entries: spec_entries,
+                        params: all_params,
+                        ret_ty: dt.ret_ty.clone(),
+                    });
+                    name
+                };
+                sargs.extend(handler_cap_args);
+                Ok(Expr::new(
+                    ExprKind::Dispatch {
+                        table: KRef::local(spec_dt_name),
+                        index: Box::new(sidx),
+                        args: sargs,
+                        tail: *tail,
+                    },
+                    Some(conc_ty),
+                    loc.clone(),
+                ))
+            }
+
             ExprKind::Prim { op, type_arg, order, args } => {
                 let targ2 = match type_arg {
                     Some(t) => Some(sty(self, t)?),
@@ -3072,7 +3627,7 @@ impl Specializer {
                 loc
             )),
 
-            ExprKind::StructMake { struct_ref, type_args, field_exprs } => {
+            ExprKind::StructMake { struct_ref, type_args, field_exprs, union_field } => {
                 let mut conc_targs = Vec::with_capacity(type_args.len());
                 for ta in type_args {
                     conc_targs.push(sty(self, ta)?);
@@ -3088,6 +3643,7 @@ impl Specializer {
                         struct_ref: skey,
                         type_args: conc_targs,
                         field_exprs: fs2,
+                        union_field: union_field.clone(),
                     },
                     Some(conc_ty),
                     loc.clone(),
@@ -3270,6 +3826,29 @@ impl Specializer {
                 ))
             }
 
+            ExprKind::Switch { target, arms, default } => {
+                let starget = self.specialize_expr(target, cur_mod, tenv, var_env, fn_env, call_env, active_stack, active_retags)?;
+                let mut sarms = Vec::with_capacity(arms.len());
+                for arm in arms {
+                    let sbody = self.specialize_expr(&arm.body, cur_mod, tenv, var_env, fn_env, call_env, active_stack, active_retags)?;
+                    sarms.push(SwitchArm {
+                        keys: arm.keys.clone(),
+                        body: sbody,
+                        loc: arm.loc.clone(),
+                    });
+                }
+                let sdef = self.specialize_expr(default, cur_mod, tenv, var_env, fn_env, call_env, active_stack, active_retags)?;
+                Ok(Expr::new(
+                    ExprKind::Switch {
+                        target: Box::new(starget),
+                        arms: sarms,
+                        default: Box::new(sdef),
+                    },
+                    Some(conc_ty),
+                    loc.clone(),
+                ))
+            }
+
             ExprKind::LetView { is_mut, names, view, body } => {
                 let sv = self.specialize_view(view, cur_mod, tenv, var_env, fn_env, call_env, active_stack, active_retags)?;
                 let vinfos = self.infer_view_types(view, *is_mut, cur_mod, tenv)?;
@@ -3365,6 +3944,7 @@ impl Specializer {
                     };
                     sbs.push(LetBinding {
                         name: b.name.clone(),
+                        mode: b.mode,
                         ty_ann: Some(bty),
                         init: sinit,
                     });
@@ -3375,7 +3955,7 @@ impl Specializer {
                         b.name.clone(),
                         KParam {
                             name: b.name.clone(),
-                            mode: Mode::Owned,
+                            mode: b.mode,
                             ty: b.ty_ann.clone().unwrap(),
                         },
                     );
@@ -4096,6 +4676,7 @@ fn expr_has_return(e: &Expr) -> bool {
         | ExprKind::ArrayMake(es)
         | ExprKind::Prim { args: es, .. }
         | ExprKind::Call { args: es, .. }
+        | ExprKind::TailCall { args: es, .. }
         | ExprKind::Recur { args: es, .. }
         | ExprKind::StructMake { field_exprs: es, .. }
         | ExprKind::UnionMake { field_exprs: es, .. }
@@ -4107,7 +4688,8 @@ fn expr_has_return(e: &Expr) -> bool {
         | ExprKind::Break { expr: target, .. }
         | ExprKind::Unsafe(target)
         | ExprKind::WithArena { body: target, .. }
-        | ExprKind::WithEpoch(target) => expr_has_return(target),
+        | ExprKind::WithEpoch(target)
+        | ExprKind::TlsSet { val: target, .. } => expr_has_return(target),
         ExprKind::SetField { target, val, .. }
         | ExprKind::ArrayRef { target, index: val }
         | ExprKind::SliceRef { target, index: val }
@@ -4122,6 +4704,14 @@ fn expr_has_return(e: &Expr) -> bool {
         ExprKind::Match { target, arms, .. } => {
             expr_has_return(target) || arms.iter().any(|a| expr_has_return(&a.body))
         }
+        ExprKind::Switch { target, arms, default } => {
+            expr_has_return(target)
+                || arms.iter().any(|a| expr_has_return(&a.body))
+                || expr_has_return(default)
+        }
+        ExprKind::Dispatch { index, args, .. } => {
+            expr_has_return(index) || args.iter().any(expr_has_return)
+        }
         ExprKind::LetView { view, body, .. } => {
             let v_has = match view {
                 ViewExpr::Field(t, _)
@@ -4129,7 +4719,9 @@ fn expr_has_return(e: &Expr) -> bool {
                 | ViewExpr::BoxDeref(t)
                 | ViewExpr::SharedDeref(t)
                 | ViewExpr::InDeref(t)
+                | ViewExpr::MaybeUninitDeref(t)
                 | ViewExpr::Alias(t) => expr_has_return(t),
+                ViewExpr::StaticRef(_) => false,
                 ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
                     expr_has_return(t) || expr_has_return(i)
                 }
@@ -4177,7 +4769,15 @@ fn alpha_prefix_view_expr(
         | ExprKind::Bool(_)
         | ExprKind::Unit
         | ExprKind::Assert(_)
-        | ExprKind::SizeOf(_) => e.kind.clone(),
+        | ExprKind::SizeOf(_)
+        | ExprKind::StructMakeNamed { .. }
+        | ExprKind::StaticRef { .. }
+        | ExprKind::TlsGet { .. }
+        | ExprKind::CfnRef { .. } => e.kind.clone(),
+        ExprKind::TlsSet { global_ref, val } => ExprKind::TlsSet {
+            global_ref: global_ref.clone(),
+            val: Box::new(rename_vars_in_expr(val, ren)),
+        },
         ExprKind::Let { bindings, kind, body, drops } => {
             if matches!(kind, LetKind::Sequential | LetKind::Var) {
                 let mut r = ren.clone();
@@ -4188,6 +4788,7 @@ fn alpha_prefix_view_expr(
                     r.insert(b.name.clone(), new_name.clone());
                     bs2.push(LetBinding {
                         name: new_name,
+                        mode: b.mode,
                         ty_ann: b.ty_ann.clone(),
                         init: init2,
                     });
@@ -4207,6 +4808,7 @@ fn alpha_prefix_view_expr(
                     r.insert(b.name.clone(), new_name.clone());
                     bs2.push(LetBinding {
                         name: new_name,
+                        mode: b.mode,
                         ty_ann: b.ty_ann.clone(),
                         init: init2,
                     });
@@ -4282,13 +4884,14 @@ fn alpha_prefix_view_expr(
                 captures: caps2,
             }
         }
-        ExprKind::StructMake { struct_ref, type_args, field_exprs } => ExprKind::StructMake {
+        ExprKind::StructMake { struct_ref, type_args, field_exprs, union_field } => ExprKind::StructMake {
             struct_ref: struct_ref.clone(),
             type_args: type_args.clone(),
             field_exprs: field_exprs
                 .iter()
                 .map(|x| alpha_prefix_view_expr(x, prefix, ren, lbl_ren, view_ctrl, loop_seq))
                 .collect(),
+            union_field: union_field.clone(),
         },
         ExprKind::Field { target, field_name } => ExprKind::Field {
             target: Box::new(alpha_prefix_view_expr(target, prefix, ren, lbl_ren, view_ctrl, loop_seq)),
@@ -4361,6 +4964,35 @@ fn alpha_prefix_view_expr(
                 })
                 .collect(),
         },
+        ExprKind::Switch { target, arms, default } => ExprKind::Switch {
+            target: Box::new(alpha_prefix_view_expr(target, prefix, ren, lbl_ren, view_ctrl, loop_seq)),
+            arms: arms
+                .iter()
+                .map(|arm| SwitchArm {
+                    keys: arm.keys.clone(),
+                    body: alpha_prefix_view_expr(&arm.body, prefix, ren, lbl_ren, view_ctrl, loop_seq),
+                    loc: arm.loc.clone(),
+                })
+                .collect(),
+            default: Box::new(alpha_prefix_view_expr(default, prefix, ren, lbl_ren, view_ctrl, loop_seq)),
+        },
+        ExprKind::TailCall { callee, type_args, args } => ExprKind::TailCall {
+            callee: callee.clone(),
+            type_args: type_args.clone(),
+            args: args
+                .iter()
+                .map(|a| alpha_prefix_view_expr(a, prefix, ren, lbl_ren, view_ctrl, loop_seq))
+                .collect(),
+        },
+        ExprKind::Dispatch { table, index, args, tail } => ExprKind::Dispatch {
+            table: table.clone(),
+            index: Box::new(alpha_prefix_view_expr(index, prefix, ren, lbl_ren, view_ctrl, loop_seq)),
+            args: args
+                .iter()
+                .map(|a| alpha_prefix_view_expr(a, prefix, ren, lbl_ren, view_ctrl, loop_seq))
+                .collect(),
+            tail: *tail,
+        },
         ExprKind::LetView { is_mut, names, view, body } => {
             let v2 = match view {
                 ViewExpr::Field(t, f) => ViewExpr::Field(Box::new(alpha_prefix_view_expr(t, prefix, ren, lbl_ren, view_ctrl, loop_seq)), f.clone()),
@@ -4381,6 +5013,8 @@ fn alpha_prefix_view_expr(
                 ViewExpr::BoxDeref(t) => ViewExpr::BoxDeref(Box::new(alpha_prefix_view_expr(t, prefix, ren, lbl_ren, view_ctrl, loop_seq))),
                 ViewExpr::SharedDeref(t) => ViewExpr::SharedDeref(Box::new(alpha_prefix_view_expr(t, prefix, ren, lbl_ren, view_ctrl, loop_seq))),
                 ViewExpr::InDeref(t) => ViewExpr::InDeref(Box::new(alpha_prefix_view_expr(t, prefix, ren, lbl_ren, view_ctrl, loop_seq))),
+                ViewExpr::MaybeUninitDeref(t) => ViewExpr::MaybeUninitDeref(Box::new(alpha_prefix_view_expr(t, prefix, ren, lbl_ren, view_ctrl, loop_seq))),
+                ViewExpr::StaticRef(r) => ViewExpr::StaticRef(r.clone()),
                 ViewExpr::Alias(t) => ViewExpr::Alias(Box::new(alpha_prefix_view_expr(t, prefix, ren, lbl_ren, view_ctrl, loop_seq))),
             };
             let mut r = ren.clone();
@@ -4447,6 +5081,7 @@ fn alpha_prefix_view_expr(
                 r.insert(b.name.clone(), nn.clone());
                 bs2.push(LetBinding {
                     name: nn,
+                    mode: b.mode,
                     ty_ann: b.ty_ann.clone(),
                     init: init2,
                 });
@@ -4720,13 +5355,35 @@ fn analyze_view_yields(
                 analyze_view_yields(&arm.body, ym, var_modes, cl2, in_loop, &lv2, out);
             }
         }
+        ExprKind::Switch { target, arms, default } => {
+            analyze_view_yields(target, ym, var_modes, in_cleanup, in_loop, local_stack_vars, out);
+            for arm in arms {
+                analyze_view_yields(&arm.body, ym, var_modes, in_cleanup, in_loop, local_stack_vars, out);
+            }
+            analyze_view_yields(default, ym, var_modes, in_cleanup, in_loop, local_stack_vars, out);
+        }
+        ExprKind::TailCall { args, .. } => {
+            for a in args {
+                analyze_view_yields(a, ym, var_modes, in_cleanup, in_loop, local_stack_vars, out);
+            }
+        }
+        ExprKind::Dispatch { index, args, .. } => {
+            analyze_view_yields(index, ym, var_modes, in_cleanup, in_loop, local_stack_vars, out);
+            for a in args {
+                analyze_view_yields(a, ym, var_modes, in_cleanup, in_loop, local_stack_vars, out);
+            }
+        }
         ExprKind::LetView { names, view, body, .. } => {
             let derives_local = match view {
                 ViewExpr::BoxDeref(t) | ViewExpr::SharedDeref(t) | ViewExpr::InDeref(t) => {
                     analyze_view_yields(t, ym, var_modes, in_cleanup, in_loop, local_stack_vars, out);
                     false
                 }
-                ViewExpr::Field(t, _) | ViewExpr::ArraySlice(t) | ViewExpr::Alias(t) => {
+                ViewExpr::StaticRef(_) => false,
+                ViewExpr::Field(t, _)
+                | ViewExpr::ArraySlice(t)
+                | ViewExpr::MaybeUninitDeref(t)
+                | ViewExpr::Alias(t) => {
                     analyze_view_yields(t, ym, var_modes, in_cleanup, in_loop, local_stack_vars, out);
                     expr_mentions_any_var(t, local_stack_vars)
                 }
@@ -4811,6 +5468,7 @@ fn wrap_view_input_params(
                 ExprKind::Let {
                     bindings: vec![LetBinding {
                         name: p.name,
+                        mode: Mode::Owned,
                         ty_ann: Some(p.ty),
                         init: arg,
                     }],
@@ -4865,6 +5523,7 @@ fn wrap_view_outputs_inline(
                 ExprKind::Let {
                     bindings: vec![LetBinding {
                         name: nm.clone(),
+                        mode: Mode::Owned,
                         ty_ann: Some(vt.clone()),
                         init: ya,
                     }],
@@ -4900,6 +5559,7 @@ fn replace_yield_inline(
                 .into_iter()
                 .map(|b| LetBinding {
                     name: b.name,
+                    mode: b.mode,
                     ty_ann: b.ty_ann,
                     init: replace_yield_inline(b.init, ym, names, var_modes, var_types, drops, sbody),
                 })
@@ -4933,6 +5593,35 @@ fn replace_yield_inline(
                     loc: arm.loc,
                 })
                 .collect(),
+        },
+        ExprKind::Switch { target, arms, default } => ExprKind::Switch {
+            target: Box::new(replace_yield_inline(*target, ym, names, var_modes, var_types, drops, sbody)),
+            arms: arms
+                .into_iter()
+                .map(|arm| SwitchArm {
+                    keys: arm.keys,
+                    body: replace_yield_inline(arm.body, ym, names, var_modes, var_types, drops, sbody),
+                    loc: arm.loc,
+                })
+                .collect(),
+            default: Box::new(replace_yield_inline(*default, ym, names, var_modes, var_types, drops, sbody)),
+        },
+        ExprKind::TailCall { callee, type_args, args } => ExprKind::TailCall {
+            callee,
+            type_args,
+            args: args
+                .into_iter()
+                .map(|a| replace_yield_inline(a, ym, names, var_modes, var_types, drops, sbody))
+                .collect(),
+        },
+        ExprKind::Dispatch { table, index, args, tail } => ExprKind::Dispatch {
+            table,
+            index: Box::new(replace_yield_inline(*index, ym, names, var_modes, var_types, drops, sbody)),
+            args: args
+                .into_iter()
+                .map(|a| replace_yield_inline(a, ym, names, var_modes, var_types, drops, sbody))
+                .collect(),
+            tail,
         },
         ExprKind::LetView { is_mut, names: lv_names, view, body } => ExprKind::LetView {
             is_mut,
@@ -5076,6 +5765,53 @@ fn replace_yield_with_break(
                 loc,
             )
         }
+        ExprKind::Switch { target, arms, default } => {
+            let arms2: Vec<SwitchArm> = arms
+                .into_iter()
+                .map(|arm| SwitchArm {
+                    keys: arm.keys,
+                    body: replace_yield_with_break(arm.body, ym, join_label, var_modes),
+                    loc: arm.loc,
+                })
+                .collect();
+            let def2 = replace_yield_with_break(*default, ym, join_label, var_modes);
+            let all_never =
+                arms2.iter().all(|a| a.body.ty == Some(Type::Never)) && def2.ty == Some(Type::Never);
+            Expr::new(
+                ExprKind::Switch {
+                    target,
+                    arms: arms2,
+                    default: Box::new(def2),
+                },
+                if all_never { Some(Type::Never) } else { orig_ty },
+                loc,
+            )
+        }
+        ExprKind::TailCall { callee, type_args, args } => Expr::new(
+            ExprKind::TailCall {
+                callee,
+                type_args,
+                args: args
+                    .into_iter()
+                    .map(|a| replace_yield_with_break(a, ym, join_label, var_modes))
+                    .collect(),
+            },
+            orig_ty,
+            loc,
+        ),
+        ExprKind::Dispatch { table, index, args, tail } => Expr::new(
+            ExprKind::Dispatch {
+                table,
+                index: Box::new(replace_yield_with_break(*index, ym, join_label, var_modes)),
+                args: args
+                    .into_iter()
+                    .map(|a| replace_yield_with_break(a, ym, join_label, var_modes))
+                    .collect(),
+                tail,
+            },
+            orig_ty,
+            loc,
+        ),
         ExprKind::LetView { is_mut, names, view, body } => {
             let b2 = replace_yield_with_break(*body, ym, join_label, var_modes);
             let rty = b2.ty.clone();
@@ -5278,7 +6014,8 @@ fn collect_expr_aborts(
         | ExprKind::Return(target)
         | ExprKind::Unsafe(target)
         | ExprKind::WithArena { body: target, .. }
-        | ExprKind::WithEpoch(target) => {
+        | ExprKind::WithEpoch(target)
+        | ExprKind::TlsSet { val: target, .. } => {
             out.extend(collect_expr_aborts(target, handled, aborts_by_fn));
         }
         ExprKind::SetField { target, val, .. } => {
@@ -5300,6 +6037,24 @@ fn collect_expr_aborts(
                 out.extend(collect_expr_aborts(&arm.body, handled, aborts_by_fn));
             }
         }
+        ExprKind::Switch { target, arms, default } => {
+            out.extend(collect_expr_aborts(target, handled, aborts_by_fn));
+            for arm in arms {
+                out.extend(collect_expr_aborts(&arm.body, handled, aborts_by_fn));
+            }
+            out.extend(collect_expr_aborts(default, handled, aborts_by_fn));
+        }
+        ExprKind::TailCall { args, .. } => {
+            for a in args {
+                out.extend(collect_expr_aborts(a, handled, aborts_by_fn));
+            }
+        }
+        ExprKind::Dispatch { index, args, .. } => {
+            out.extend(collect_expr_aborts(index, handled, aborts_by_fn));
+            for a in args {
+                out.extend(collect_expr_aborts(a, handled, aborts_by_fn));
+            }
+        }
         ExprKind::LetView { view, body, .. } => {
             match view {
                 ViewExpr::Field(t, _)
@@ -5307,7 +6062,9 @@ fn collect_expr_aborts(
                 | ViewExpr::BoxDeref(t)
                 | ViewExpr::SharedDeref(t)
                 | ViewExpr::InDeref(t)
+                | ViewExpr::MaybeUninitDeref(t)
                 | ViewExpr::Alias(t) => out.extend(collect_expr_aborts(t, handled, aborts_by_fn)),
+                ViewExpr::StaticRef(_) => {}
                 ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
                     out.extend(collect_expr_aborts(t, handled, aborts_by_fn));
                     out.extend(collect_expr_aborts(i, handled, aborts_by_fn));
@@ -5380,6 +6137,7 @@ fn prune_dead_abort_clauses(e: Expr, aborts_by_fn: &HashMap<String, HashSet<KRef
                 .into_iter()
                 .map(|b| LetBinding {
                     name: b.name,
+                    mode: b.mode,
                     ty_ann: b.ty_ann,
                     init: prune_dead_abort_clauses(b.init, aborts_by_fn),
                 })
@@ -5400,16 +6158,28 @@ fn prune_dead_abort_clauses(e: Expr, aborts_by_fn: &HashMap<String, HashSet<KRef
             ghost_args,
             args: args.into_iter().map(|x| prune_dead_abort_clauses(x, aborts_by_fn)).collect(),
         },
+        ExprKind::TailCall { callee, type_args, args } => ExprKind::TailCall {
+            callee,
+            type_args,
+            args: args.into_iter().map(|x| prune_dead_abort_clauses(x, aborts_by_fn)).collect(),
+        },
+        ExprKind::Dispatch { table, index, args, tail } => ExprKind::Dispatch {
+            table,
+            index: Box::new(prune_dead_abort_clauses(*index, aborts_by_fn)),
+            args: args.into_iter().map(|x| prune_dead_abort_clauses(x, aborts_by_fn)).collect(),
+            tail,
+        },
         ExprKind::Prim { op, type_arg, order, args } => ExprKind::Prim {
             op,
             type_arg,
             order,
             args: args.into_iter().map(|x| prune_dead_abort_clauses(x, aborts_by_fn)).collect(),
         },
-        ExprKind::StructMake { struct_ref, type_args, field_exprs } => ExprKind::StructMake {
+        ExprKind::StructMake { struct_ref, type_args, field_exprs, union_field } => ExprKind::StructMake {
             struct_ref,
             type_args,
             field_exprs: field_exprs.into_iter().map(|x| prune_dead_abort_clauses(x, aborts_by_fn)).collect(),
+            union_field,
         },
         ExprKind::Field { target, field_name } => ExprKind::Field {
             target: Box::new(prune_dead_abort_clauses(*target, aborts_by_fn)),
@@ -5466,6 +6236,18 @@ fn prune_dead_abort_clauses(e: Expr, aborts_by_fn: &HashMap<String, HashSet<KRef
                 })
                 .collect(),
         },
+        ExprKind::Switch { target, arms, default } => ExprKind::Switch {
+            target: Box::new(prune_dead_abort_clauses(*target, aborts_by_fn)),
+            arms: arms
+                .into_iter()
+                .map(|arm| SwitchArm {
+                    keys: arm.keys,
+                    body: prune_dead_abort_clauses(arm.body, aborts_by_fn),
+                    loc: arm.loc,
+                })
+                .collect(),
+            default: Box::new(prune_dead_abort_clauses(*default, aborts_by_fn)),
+        },
         ExprKind::LetView { is_mut, names, view, body } => {
             let v2 = match view {
                 ViewExpr::Field(t, f) => ViewExpr::Field(Box::new(prune_dead_abort_clauses(*t, aborts_by_fn)), f),
@@ -5476,6 +6258,8 @@ fn prune_dead_abort_clauses(e: Expr, aborts_by_fn: &HashMap<String, HashSet<KRef
                 ViewExpr::BoxDeref(t) => ViewExpr::BoxDeref(Box::new(prune_dead_abort_clauses(*t, aborts_by_fn))),
                 ViewExpr::SharedDeref(t) => ViewExpr::SharedDeref(Box::new(prune_dead_abort_clauses(*t, aborts_by_fn))),
                 ViewExpr::InDeref(t) => ViewExpr::InDeref(Box::new(prune_dead_abort_clauses(*t, aborts_by_fn))),
+                ViewExpr::MaybeUninitDeref(t) => ViewExpr::MaybeUninitDeref(Box::new(prune_dead_abort_clauses(*t, aborts_by_fn))),
+                ViewExpr::StaticRef(r) => ViewExpr::StaticRef(r),
                 ViewExpr::Alias(t) => ViewExpr::Alias(Box::new(prune_dead_abort_clauses(*t, aborts_by_fn))),
             };
             ExprKind::LetView {
@@ -5517,6 +6301,7 @@ fn prune_dead_abort_clauses(e: Expr, aborts_by_fn: &HashMap<String, HashSet<KRef
                 .into_iter()
                 .map(|b| LetBinding {
                     name: b.name,
+                    mode: b.mode,
                     ty_ann: b.ty_ann,
                     init: prune_dead_abort_clauses(b.init, aborts_by_fn),
                 })
@@ -5577,7 +6362,9 @@ fn view_may_suspend(
         | ViewExpr::BoxDeref(t)
         | ViewExpr::SharedDeref(t)
         | ViewExpr::InDeref(t)
+        | ViewExpr::MaybeUninitDeref(t)
         | ViewExpr::Alias(t) => expr_may_suspend(t, susp_by_fn, used_imports_c),
+        ViewExpr::StaticRef(_) => false,
         ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
             expr_may_suspend(t, susp_by_fn, used_imports_c)
                 || expr_may_suspend(i, susp_by_fn, used_imports_c)
@@ -5684,6 +6471,25 @@ fn expr_may_suspend(
                     .iter()
                     .any(|arm| expr_may_suspend(&arm.body, susp_by_fn, used_imports_c))
         }
+        ExprKind::Switch { target, arms, default } => {
+            expr_may_suspend(target, susp_by_fn, used_imports_c)
+                || arms
+                    .iter()
+                    .any(|arm| expr_may_suspend(&arm.body, susp_by_fn, used_imports_c))
+                || expr_may_suspend(default, susp_by_fn, used_imports_c)
+        }
+        ExprKind::TailCall { callee, args, .. } => {
+            susp_by_fn.get(&callee.name).copied().unwrap_or(false)
+                || args
+                    .iter()
+                    .any(|a| expr_may_suspend(a, susp_by_fn, used_imports_c))
+        }
+        ExprKind::Dispatch { index, args, .. } => {
+            expr_may_suspend(index, susp_by_fn, used_imports_c)
+                || args
+                    .iter()
+                    .any(|a| expr_may_suspend(a, susp_by_fn, used_imports_c))
+        }
         ExprKind::LetView { view, body, .. } => {
             view_may_suspend(view, susp_by_fn, used_imports_c)
                 || expr_may_suspend(body, susp_by_fn, used_imports_c)
@@ -5717,7 +6523,12 @@ fn expr_may_suspend(
         | ExprKind::Bool(_)
         | ExprKind::Unit
         | ExprKind::Assert(_)
-        | ExprKind::SizeOf(_) => false,
+        | ExprKind::SizeOf(_)
+        | ExprKind::StructMakeNamed { .. }
+        | ExprKind::StaticRef { .. }
+        | ExprKind::TlsGet { .. }
+        | ExprKind::CfnRef { .. } => false,
+        ExprKind::TlsSet { val, .. } => expr_may_suspend(val, susp_by_fn, used_imports_c),
     }
 }
 
@@ -5733,7 +6544,9 @@ fn check_view_no_suspend_in_epoch(
         | ViewExpr::BoxDeref(t)
         | ViewExpr::SharedDeref(t)
         | ViewExpr::InDeref(t)
+        | ViewExpr::MaybeUninitDeref(t)
         | ViewExpr::Alias(t) => check_no_suspend_in_epoch(t, fn_name, susp_map, used_imports_c),
+        ViewExpr::StaticRef(_) => Ok(()),
         ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
             check_no_suspend_in_epoch(t, fn_name, susp_map, used_imports_c)?;
             check_no_suspend_in_epoch(i, fn_name, susp_map, used_imports_c)
@@ -5780,6 +6593,7 @@ fn check_no_suspend_in_epoch(
         ExprKind::Begin(es)
         | ExprKind::ArrayMake(es)
         | ExprKind::Call { args: es, .. }
+        | ExprKind::TailCall { args: es, .. }
         | ExprKind::Prim { args: es, .. }
         | ExprKind::StructMake {
             field_exprs: es, ..
@@ -5831,6 +6645,20 @@ fn check_no_suspend_in_epoch(
             }
             Ok(())
         }
+        ExprKind::Switch { target, arms, default } => {
+            check_no_suspend_in_epoch(target, fn_name, susp_map, used_imports_c)?;
+            for arm in arms {
+                check_no_suspend_in_epoch(&arm.body, fn_name, susp_map, used_imports_c)?;
+            }
+            check_no_suspend_in_epoch(default, fn_name, susp_map, used_imports_c)
+        }
+        ExprKind::Dispatch { index, args, .. } => {
+            check_no_suspend_in_epoch(index, fn_name, susp_map, used_imports_c)?;
+            for a in args {
+                check_no_suspend_in_epoch(a, fn_name, susp_map, used_imports_c)?;
+            }
+            Ok(())
+        }
         ExprKind::LetView { view, body, .. } => {
             check_view_no_suspend_in_epoch(view, fn_name, susp_map, used_imports_c)?;
             check_no_suspend_in_epoch(body, fn_name, susp_map, used_imports_c)
@@ -5871,7 +6699,12 @@ fn check_no_suspend_in_epoch(
         | ExprKind::Bool(_)
         | ExprKind::Unit
         | ExprKind::Assert(_)
-        | ExprKind::SizeOf(_) => Ok(()),
+        | ExprKind::SizeOf(_)
+        | ExprKind::StructMakeNamed { .. }
+        | ExprKind::StaticRef { .. }
+        | ExprKind::TlsGet { .. }
+        | ExprKind::CfnRef { .. } => Ok(()),
+        ExprKind::TlsSet { val, .. } => check_no_suspend_in_epoch(val, fn_name, susp_map, used_imports_c),
     }
 }
 
@@ -5959,6 +6792,7 @@ fn scan_direct_call_effs(
         | ExprKind::ArrayRepeat { val: body, .. }
         | ExprKind::Break { expr: body, .. }
         | ExprKind::Return(body)
+        | ExprKind::TlsSet { val: body, .. }
         | ExprKind::Unsafe(body)
         | ExprKind::WithArena { body, .. }
         | ExprKind::WithEpoch(body) => {
@@ -5983,6 +6817,30 @@ fn scan_direct_call_effs(
                 scan_direct_call_effs(&arm.body, cur_mod, handled, effect_by_ref, effect_by_name, fn_by_ref, fn_by_name, effs, callees, total_source_sites);
             }
         }
+        ExprKind::Switch { target, arms, default } => {
+            scan_direct_call_effs(target, cur_mod, handled, effect_by_ref, effect_by_name, fn_by_ref, fn_by_name, effs, callees, total_source_sites);
+            for arm in arms {
+                scan_direct_call_effs(&arm.body, cur_mod, handled, effect_by_ref, effect_by_name, fn_by_ref, fn_by_name, effs, callees, total_source_sites);
+            }
+            scan_direct_call_effs(default, cur_mod, handled, effect_by_ref, effect_by_name, fn_by_ref, fn_by_name, effs, callees, total_source_sites);
+        }
+        ExprKind::TailCall { callee, args, .. } => {
+            *total_source_sites += 1;
+            for a in args {
+                scan_direct_call_effs(a, cur_mod, handled, effect_by_ref, effect_by_name, fn_by_ref, fn_by_name, effs, callees, total_source_sites);
+            }
+            let ckey = resolve_ref_key(callee, Some(cur_mod), fn_by_ref, fn_by_name);
+            if fn_by_ref.contains_key(&ckey) {
+                callees.push((ckey, handled.clone()));
+            }
+        }
+        ExprKind::Dispatch { index, args, .. } => {
+            *total_source_sites += 1;
+            scan_direct_call_effs(index, cur_mod, handled, effect_by_ref, effect_by_name, fn_by_ref, fn_by_name, effs, callees, total_source_sites);
+            for a in args {
+                scan_direct_call_effs(a, cur_mod, handled, effect_by_ref, effect_by_name, fn_by_ref, fn_by_name, effs, callees, total_source_sites);
+            }
+        }
         ExprKind::LetView { view, body, .. } => {
             match view {
                 ViewExpr::Field(t, _)
@@ -5990,7 +6848,9 @@ fn scan_direct_call_effs(
                 | ViewExpr::BoxDeref(t)
                 | ViewExpr::SharedDeref(t)
                 | ViewExpr::InDeref(t)
+                | ViewExpr::MaybeUninitDeref(t)
                 | ViewExpr::Alias(t) => scan_direct_call_effs(t, cur_mod, handled, effect_by_ref, effect_by_name, fn_by_ref, fn_by_name, effs, callees, total_source_sites),
+                ViewExpr::StaticRef(_) => {}
                 ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
                     scan_direct_call_effs(t, cur_mod, handled, effect_by_ref, effect_by_name, fn_by_ref, fn_by_name, effs, callees, total_source_sites);
                     scan_direct_call_effs(i, cur_mod, handled, effect_by_ref, effect_by_name, fn_by_ref, fn_by_name, effs, callees, total_source_sites);
@@ -6096,8 +6956,14 @@ pub fn specialize_program_with_limits(
         effect_by_name: HashMap::new(),
         const_by_ref: HashMap::new(),
         const_by_name: HashMap::new(),
+        global_by_ref: HashMap::new(),
+        global_by_name: HashMap::new(),
+        dispatch_table_by_ref: HashMap::new(),
+        dispatch_table_by_name: HashMap::new(),
         fn_by_ref: HashMap::new(),
         fn_by_name: HashMap::new(),
+        root_export_c_by_ref: HashMap::new(),
+        root_export_c_by_name: HashMap::new(),
         impc_by_ref: HashMap::new(),
         impc_by_name: HashMap::new(),
         actor_by_ref: HashMap::new(),
@@ -6114,7 +6980,10 @@ pub fn specialize_program_with_limits(
         spec_fn_may_abort_map: HashMap::new(),
         spec_fn_retags_map: HashMap::new(),
         spec_fns: Vec::new(),
+        dispatch_table_memo: HashMap::new(),
+        spec_dispatch_tables: Vec::new(),
         used_consts: HashMap::new(),
+        used_globals: HashMap::new(),
         used_imports_c: HashMap::new(),
         used_actors: HashMap::new(),
         instantiated_drop_types: HashSet::new(),
@@ -6184,11 +7053,47 @@ pub fn specialize_program_with_limits(
             sp.const_by_ref.insert(r.clone(), c.clone());
             sp.const_by_name.insert(c.name.clone(), r);
         }
+        for g in &art.globals {
+            let r = KRef::qualified(mp, &g.name);
+            sp.global_by_ref.insert(r.clone(), g.clone());
+            sp.global_by_name.insert(g.name.clone(), r);
+        }
+        for dt in &art.dispatch_tables {
+            let r = KRef::qualified(mp, &dt.name);
+            sp.dispatch_table_by_ref
+                .insert(r.clone(), (mp.clone(), dt.clone()));
+            sp.dispatch_table_by_name.insert(dt.name.clone(), r);
+        }
         for f in &art.fns {
             let r = KRef::qualified(mp, &f.name);
             sp.fn_by_ref.insert(r.clone(), (mp.clone(), f.clone()));
             sp.fn_by_name.insert(f.name.clone(), r);
             *sp.plain_name_counts.entry(f.name.clone()).or_insert(0) += 1;
+        }
+        for ex in &art.exports_c {
+            let r = KRef::qualified(mp, &ex.name);
+            if mp == &root_art.mod_path {
+                sp.root_export_c_by_ref.insert(r.clone(), ex.clone());
+                sp.root_export_c_by_name.insert(ex.name.clone(), r);
+            } else {
+                let dfn = DFn {
+                    name: ex.name.clone(),
+                    forall: Vec::new(),
+                    regions: Vec::new(),
+                    ghosts: Vec::new(),
+                    params: ex.params.clone(),
+                    ret_ty: ex.ret_ty.clone(),
+                    effects: Vec::new(),
+                    requires: Vec::new(),
+                    ensures: Vec::new(),
+                    attrs: ex.attrs.clone(),
+                    body: ex.body.clone(),
+                    loc: ex.loc.clone(),
+                };
+                sp.fn_by_ref.insert(r.clone(), (mp.clone(), dfn));
+                sp.fn_by_name.insert(ex.name.clone(), r);
+                *sp.plain_name_counts.entry(ex.name.clone()).or_insert(0) += 1;
+            }
         }
         for im in &art.imports_c {
             let r = KRef::qualified(mp, &im.name);
@@ -6207,6 +7112,7 @@ pub fn specialize_program_with_limits(
                     drop_fn: None,
                     fields: ac.fields.clone(),
                     send: false,
+                    static_zero: false,
                     align: None,
                     loc: ac.loc.clone(),
                 };
@@ -6539,6 +7445,8 @@ pub fn specialize_program_with_limits(
             structs: final_structs,
             unions: sp.union_by_ref,
             consts: sp.used_consts,
+            globals: sp.used_globals,
+            dispatch_tables: sp.spec_dispatch_tables,
             imports_c: sorted_imports,
             fns: final_fns,
             exports_c: root_art.exports_c.clone(),

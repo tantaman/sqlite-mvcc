@@ -4,6 +4,7 @@
 ;; descriptors. The statement and the plan arena keep their storage alive.
 (require bedrock/std/vec bedrock/std/cstring bedrock/std/optional-box "sql-tree.rkt"
          "bytes.rkt" (only-in "sql-text.rkt" slice-cmp-nocase)
+         (only-in "sql-cell.rkt" sql-cell-bytes)
          (only-in "sql-table.rkt" SqlTable sql-table-column)
          (only-in "sql-syntax.rkt" rowid-name-bit)
          (only-in "sql-collation.rkt" SqlCollations sql-find-collation)
@@ -12,7 +13,10 @@
 (provide SqlProjected sql-projected-name sql-name=? sql-column? sql-column-index
          sql-rowid-name? sql-integer? sql-explicit-collation uncollated
          PlanHoisted PlanOuter PlanColumn sql-source-available? sql-inner-column? sql-scan-constant?
-         sql-unhoisted? sql-expression-mask! sql-projected-order?)
+         sql-unhoisted? sql-expression-mask! sql-projected-order?
+         sql-expr-same-group-ref? sql-expr-struct-eq?
+         sql-expr-only-refs-table?
+         CorrResolveFrom CorrTableHasCol sql-select-is-correlated?)
 
 (define-struct SqlProjected #:layout c
   [expr : (OptionalBox SqlExpr)] [name : CString] [affinity : u8] [collation : u8])
@@ -203,3 +207,389 @@
                      (let-view ([e (slice-at xs 0)]) (projected-term? e projs width))))
         (return #f))))
   #t)
+
+;; ============================================================================
+;; 0-Unsafe Expression Equivalence (`sql-expr-same-group-ref?` & `sql-expr-struct-eq?`)
+;; ============================================================================
+
+;; Strip arbitrarily nested `EXPR_COLLATE` wrappers.
+(define-fn (expr-same-group-ref-inner [a : (Ref SqlExpr)] [b : (Ref SqlExpr)] [depth : i32]) -> bool
+  (when (> depth 64) (return #f))
+  (when (= (field a kind) EXPR_COLLATE)
+    (use-view [(xs n) (optional-box-view (field a a))])
+    (return (and (> n 0) (let-view ([inner (slice-at xs 0)])
+                           (expr-same-group-ref-inner inner b (+ depth 1))))))
+  (when (= (field b kind) EXPR_COLLATE)
+    (use-view [(xs n) (optional-box-view (field b a))])
+    (return (and (> n 0) (let-view ([inner (slice-at xs 0)])
+                           (expr-same-group-ref-inner a inner (+ depth 1))))))
+  (and (= (field a kind) EXPR_COL) (= (field b kind) EXPR_COL)
+       (sql-name=? (field a col) (field b col))
+       (or (and (cstring-null? (field a tbl)) (cstring-null? (field b tbl)))
+           (sql-name=? (field a tbl) (field b tbl)))))
+
+(define-fn (sql-expr-same-group-ref? [a : (Ref SqlExpr)] [b : (Ref SqlExpr)]) -> bool
+  (expr-same-group-ref-inner a b 0))
+
+(define-fn (opt-expr-eq? [sa : (Ref (OptionalBox SqlExpr))] [sb : (Ref (OptionalBox SqlExpr))]
+                         [depth : i32]) -> bool
+  (use-view [(xa na) (optional-box-view sa)]
+            [(xb nb) (optional-box-view sb)])
+  (cond
+    [(and (= na 0) (= nb 0)) #t]
+    [(and (> na 0) (> nb 0))
+     (let-view ([ea (slice-at xa 0)] [eb (slice-at xb 0)])
+       (expr-struct-eq-inner ea eb depth))]
+    [else #f]))
+
+(define-fn (expr-slice-eq? [sa : (Ref (BoxedSlice (OptionalBox SqlExpr)))]
+                           [sb : (Ref (BoxedSlice (OptionalBox SqlExpr)))]
+                           [depth : i32]) -> bool
+  (use-view [(xa na) (boxed-slice-view sa)]
+            [(xb nb) (boxed-slice-view sb)])
+  (when (!= na nb) (return #f))
+  (for-index ([i na])
+    (let-view ([ea (slice-at xa i)] [eb (slice-at xb i)])
+      (unless (opt-expr-eq? ea eb depth) (return #f))))
+  #t)
+
+(define-fn (expr-struct-eq-inner [a : (Ref SqlExpr)] [b : (Ref SqlExpr)] [depth : i32]) -> bool
+  (when (> depth 96) (return #f))
+  (when (expr-same-group-ref-inner a b 0) (return #t))
+  (when (= (field a kind) EXPR_COLLATE)
+    (use-view [(xs n) (optional-box-view (field a a))])
+    (return (and (> n 0) (let-view ([inner (slice-at xs 0)])
+                           (expr-struct-eq-inner inner b (+ depth 1))))))
+  (when (= (field b kind) EXPR_COLLATE)
+    (use-view [(xs n) (optional-box-view (field b a))])
+    (return (and (> n 0) (let-view ([inner (slice-at xs 0)])
+                           (expr-struct-eq-inner a inner (+ depth 1))))))
+  (let ([ka (field a kind)] [d (+ depth 1)])
+    (when (!= ka (field b kind)) (return #f))
+    (switch ka
+      [EXPR_LIT
+       (let ([ta (field (field a lit) tag)])
+         (when (!= ta (field (field b lit) tag)) (return #f))
+         (cond
+           [(= ta SQLITE_NULL) #t]
+           [(= ta SQLITE_INTEGER) (= (field (field a lit) i) (field (field b lit) i))]
+           [(= ta SQLITE_FLOAT)
+            (let ([fa (field (field a lit) f)] [fb (field (field b lit) f)])
+              (and (f= fa fa) (f= fb fb) (f= fa fb)))]
+           [(or (= ta SQLITE_TEXT) (= ta SQLITE_BLOB))
+            (use-view [(pa na) (sql-cell-bytes (field a lit))]
+                      [(pb nb) (sql-cell-bytes (field b lit))])
+            (and (= na nb) (slice-equal? pa 0 pb 0 na))]
+           [else #f]))]
+      [EXPR_PARAM (= (field a param-idx) (field b param-idx))]
+      [EXPR_UNARY
+       (and (= (field a op) (field b op))
+            (opt-expr-eq? (field a a) (field b a) d))]
+      [EXPR_BIN
+       (and (= (field a op) (field b op))
+            (opt-expr-eq? (field a a) (field b a) d)
+            (opt-expr-eq? (field a b) (field b b) d))]
+      [EXPR_BETWEEN
+       (and (= (field a negated) (field b negated))
+            (opt-expr-eq? (field a a) (field b a) d)
+            (opt-expr-eq? (field a b) (field b b) d)
+            (opt-expr-eq? (field a c) (field b c) d))]
+      [EXPR_CAST
+       (and (sql-name=? (field a col) (field b col))
+            (opt-expr-eq? (field a a) (field b a) d))]
+      [EXPR_FUNC
+       (and (sql-name=? (field a col) (field b col))
+            (= (field a star) (field b star))
+            (= (field a distinct) (field b distinct))
+            (expr-slice-eq? (field a args) (field b args) d))]
+      [else #f])))
+
+(define-fn (sql-expr-struct-eq? [a : (Ref SqlExpr)] [b : (Ref SqlExpr)]) -> bool
+  (expr-struct-eq-inner a b 0))
+
+;; ============================================================================
+;; 0-Unsafe Single-Table Reference & Subquery Correlation Analyzers
+;; ============================================================================
+
+(define-fn (cstr-ci-eq-lit? [name : (Ref CString)] [lit : (Ref (Slice u8 ln))] [ln : u64]) -> bool
+  (and (not (cstring-null? name))
+       (let-view ([(s n) (cstring-view name)])
+         (and (= n ln) (= (slice-cmp-nocase s lit ln) 0)))))
+
+(define-fn (is-search-func-name? [name : (Ref CString)]) -> bool
+  (when (cstring-null? name) (return #f))
+  (use-view [(s n) (cstring-view name)])
+  (let ([slab (bytes-empty)] [sp (span-sql 0 n)])
+    (or (span-ci-eq-lit? s n slab sp "fts_match")
+        (span-ci-eq-lit? s n slab sp "fts_bm25")
+        (span-ci-eq-lit? s n slab sp "fts_rank")
+        (span-ci-eq-lit? s n slab sp "vec_match")
+        (span-ci-eq-lit? s n slab sp "vec_rank")
+        (span-ci-eq-lit? s n slab sp "vec_distance"))))
+
+(define-fn (is-volatile-func-name? [name : (Ref CString)]) -> bool
+  (when (cstring-null? name) (return #f))
+  (use-view [(s n) (cstring-view name)])
+  (let ([slab (bytes-empty)] [sp (span-sql 0 n)])
+    (or (span-ci-eq-lit? s n slab sp "random")
+        (span-ci-eq-lit? s n slab sp "randomblob")
+        (span-ci-eq-lit? s n slab sp "uuidv4")
+        (span-ci-eq-lit? s n slab sp "uuidv7")
+        (span-ci-eq-lit? s n slab sp "gen_random_uuid")
+        (span-ci-eq-lit? s n slab sp "changes")
+        (span-ci-eq-lit? s n slab sp "total_changes")
+        (span-ci-eq-lit? s n slab sp "last_insert_rowid")
+        (is-search-func-name? name))))
+
+(define-fn (is-master-col-name? [name : (Ref CString)]) -> bool
+  (when (cstring-null? name) (return #f))
+  (use-view [(s n) (cstring-view name)])
+  (let ([slab (bytes-empty)] [sp (span-sql 0 n)])
+    (or (span-ci-eq-lit? s n slab sp "type")
+        (span-ci-eq-lit? s n slab sp "name")
+        (span-ci-eq-lit? s n slab sp "tbl_name")
+        (span-ci-eq-lit? s n slab sp "rootpage")
+        (span-ci-eq-lit? s n slab sp "sql"))))
+
+(define-fn (opt-only-refs-table? [slot : (Ref (OptionalBox SqlExpr))]
+                                 [tm : (Ref SqlTable)] [lbl : (Ref CString)]
+                                 [single-from : bool] [depth : i32]) -> bool
+  (use-view [(xs cnt) (optional-box-view slot)])
+  (if (= cnt 0)
+      #t
+      (let-view ([e (slice-at xs 0)])
+        (expr-only-refs-table-inner e tm lbl single-from depth))))
+
+(define-fn (slice-only-refs-table? [bs : (Ref (BoxedSlice (OptionalBox SqlExpr)))]
+                                   [tm : (Ref SqlTable)] [lbl : (Ref CString)]
+                                   [single-from : bool] [depth : i32]) -> bool
+  (use-view [(xs n) (boxed-slice-view bs)])
+  (for-index ([i n])
+    (let-view ([slot (slice-at xs i)])
+      (unless (opt-only-refs-table? slot tm lbl single-from depth) (return #f))))
+  #t)
+
+(define-fn (expr-only-refs-table-inner [e : (Ref SqlExpr)] [tm : (Ref SqlTable)]
+                                       [lbl : (Ref CString)] [single-from : bool]
+                                       [depth : i32]) -> bool
+  (when (> depth 128) (return #f))
+  (use-view [(sx sc) (optional-box-view (field e subq))]
+            [(wx wc) (optional-box-view (field e win))])
+  (let ([k (field e kind)])
+    (when (or (> sc 0) (> wc 0) (= k EXPR_SUBQ) (= k EXPR_EXISTS) (= k EXPR_IN_SUBQ))
+      (return #f))
+    (when (and (not single-from) (= k EXPR_FUNC) (is-search-func-name? (field e col)))
+      (return #f))
+    (when (= k EXPR_COL)
+      (when (cstring-null? (field e col)) (return #f))
+      (if (not (cstring-null? (field e tbl)))
+          (when (not (sql-name=? (field e tbl) lbl)) (return #f))
+          (when (not single-from) (return #f)))
+      (use-view [(cs cn) (cstring-view (field e col))])
+      (return (or (>= (sql-table-column tm cs cn) 0)
+                  (and (= (field (field tm layout) without-rowid) 0)
+                       (sql-rowid-name? e)))))
+    (let ([d (+ depth 1)])
+      (and (opt-only-refs-table? (field e a) tm lbl single-from d)
+           (opt-only-refs-table? (field e b) tm lbl single-from d)
+           (opt-only-refs-table? (field e c) tm lbl single-from d)
+           (slice-only-refs-table? (field e args) tm lbl single-from d)
+           (slice-only-refs-table? (field e whens) tm lbl single-from d)
+           (slice-only-refs-table? (field e thens) tm lbl single-from d)))))
+
+(define-fn (sql-expr-only-refs-table? [e : (Ref SqlExpr)] [tm : (Ref SqlTable)]
+                                      [lbl : (Ref CString)] [single-from : bool]) -> bool
+  (expr-only-refs-table-inner e tm lbl single-from 0))
+
+;; Correlation effects:
+;; - `CorrResolveFrom`: returns 0 if CTE or missing table, 1 if sqlite_master/sqlite_schema,
+;;   or a non-zero table token otherwise.
+;; - `CorrTableHasCol`: tests whether table `tok` contains column `col`.
+(define-effect (CorrResolveFrom [name : (Ref CString)]) -> u64 #:call)
+(define-effect (CorrTableHasCol [tok : u64] [col : (Ref CString)]) -> bool #:call)
+
+(define-struct CorrEntry
+  [alias : CString]
+  [tok : u64]
+  [is-master : bool])
+
+(define-fn (corr-col-in-scope? [scope : (Ref (Vec CorrEntry))] [e : (Ref SqlExpr)]) -> bool
+  #:effects (CorrTableHasCol)
+  (when (cstring-null? (field e col)) (return #f))
+  (let-view ([(es n) (vec-slice scope)])
+    (for-index ([i n])
+      (let-view ([ent (slice-at es i)])
+        (when (or (cstring-null? (field e tbl))
+                  (sql-name=? (field e tbl) (field ent alias)))
+          (when (or (sql-rowid-name? e)
+                    (if (field ent is-master)
+                        (is-master-col-name? (field e col))
+                        (perform CorrTableHasCol (field ent tok) (field e col))))
+            (return #t))))))
+  #f)
+
+(define-fn (corr-in-ob-aliases? [items : (Ref (Slice SqlItem ni))] [ni : u64]
+                                [col : (Ref CString)]) -> bool
+  (for-index ([i ni])
+    (let-view ([it (slice-at items i)])
+      (when (and (not (cstring-null? (field it alias)))
+                 (sql-name=? (field it alias) col))
+        (return #t))))
+  #f)
+
+(define-fn (corr-opt-expr? [slot : (Ref (OptionalBox SqlExpr))]
+                           [scope : (Mut (Vec CorrEntry))]
+                           [ob-items : (Ref (Slice SqlItem ni))] [ni : u64] [has-ob : bool]
+                           [depth : i32]) -> bool
+  #:effects (CorrResolveFrom CorrTableHasCol)
+  (use-view [(xs cnt) (optional-box-view slot)])
+  (if (= cnt 0)
+      #f
+      (let-view ([e (slice-at xs 0)])
+        (corr-expr? e scope ob-items ni has-ob depth))))
+
+(define-fn (corr-slice-exprs? [bs : (Ref (BoxedSlice (OptionalBox SqlExpr)))]
+                              [scope : (Mut (Vec CorrEntry))]
+                              [ob-items : (Ref (Slice SqlItem ni))] [ni : u64] [has-ob : bool]
+                              [depth : i32]) -> bool
+  #:effects (CorrResolveFrom CorrTableHasCol)
+  (use-view [(xs n) (boxed-slice-view bs)])
+  (for-index ([i n])
+    (let-view ([slot (slice-at xs i)])
+      (when (corr-opt-expr? slot scope ob-items ni has-ob depth) (return #t))))
+  #f)
+
+(define-fn (corr-expr? [e : (Ref SqlExpr)]
+                       [scope : (Mut (Vec CorrEntry))]
+                       [ob-items : (Ref (Slice SqlItem ni))] [ni : u64] [has-ob : bool]
+                       [depth : i32]) -> bool
+  #:effects (CorrResolveFrom CorrTableHasCol)
+  (when (> depth 96) (return #t))
+  (let ([k (field e kind)] [d (+ depth 1)])
+    (switch k
+      [(EXPR_LIT EXPR_PARAM) #f]
+      [EXPR_COL
+       (if (corr-col-in-scope? scope e)
+           #f
+           (not (and has-ob (cstring-null? (field e tbl))
+                     (corr-in-ob-aliases? ob-items ni (field e col)))))]
+      [(EXPR_UNARY EXPR_IS_NULL EXPR_CAST EXPR_COLLATE)
+       (corr-opt-expr? (field e a) scope ob-items ni has-ob d)]
+      [(EXPR_BIN EXPR_IS)
+       (or (corr-opt-expr? (field e a) scope ob-items ni has-ob d)
+           (corr-opt-expr? (field e b) scope ob-items ni has-ob d))]
+      [(EXPR_BETWEEN EXPR_LIKE EXPR_GLOB)
+       (or (corr-opt-expr? (field e a) scope ob-items ni has-ob d)
+           (corr-opt-expr? (field e b) scope ob-items ni has-ob d)
+           (corr-opt-expr? (field e c) scope ob-items ni has-ob d))]
+      [EXPR_IN_LIST
+       (or (corr-opt-expr? (field e a) scope ob-items ni has-ob d)
+           (corr-slice-exprs? (field e args) scope ob-items ni has-ob d))]
+      [EXPR_CASE
+       (or (corr-opt-expr? (field e a) scope ob-items ni has-ob d)
+           (corr-slice-exprs? (field e whens) scope ob-items ni has-ob d)
+           (corr-slice-exprs? (field e thens) scope ob-items ni has-ob d)
+           (corr-opt-expr? (field e b) scope ob-items ni has-ob d))]
+      [EXPR_FUNC
+       (or (is-volatile-func-name? (field e col))
+           (corr-slice-exprs? (field e args) scope ob-items ni has-ob d))]
+      [(EXPR_SUBQ EXPR_EXISTS)
+       (use-view [(sx sc) (optional-box-view (field e subq))])
+       (if (= sc 0) #t (let-view ([sq (slice-at sx 0)]) (corr-select? sq scope d)))]
+      [EXPR_IN_SUBQ
+       (or (corr-opt-expr? (field e a) scope ob-items ni has-ob d)
+           (let-view ([(sx sc) (optional-box-view (field e subq))])
+             (if (= sc 0) #t (let-view ([sq (slice-at sx 0)]) (corr-select? sq scope d)))))]
+      [else #t])))
+
+(define-fn (push-core-from-scope! [core : (Ref SqlCore)] [scope : (Mut (Vec CorrEntry))]) -> bool
+  #:effects (CorrResolveFrom)
+  (use-view [(fs nf) (boxed-slice-view (field core from))])
+  (when (> nf 64) (return #f))
+  (for-index ([i nf])
+    (let-view ([fi (slice-at fs i)])
+      (use-view [(sx sc) (optional-box-view (field fi subq))])
+      (when (or (> sc 0) (cstring-null? (field fi table-name))) (return #f))
+      (let ([tok (perform CorrResolveFrom (field fi table-name))])
+        (when (= tok 0) (return #f))
+        (let ([lbl (if (cstring-null? (field fi alias))
+                       (cstring-clone (field fi table-name))
+                       (cstring-clone (field fi alias)))])
+          (vec-push! scope (CorrEntry lbl tok (= tok 1)))))))
+  #t)
+
+(define-fn (corr-select? [s : (Ref SqlSelect)] [scope : (Mut (Vec CorrEntry))] [depth : i32]) -> bool
+  #:effects (CorrResolveFrom CorrTableHasCol)
+  (when (> depth 64) (return #t))
+  (use-view [(ctes nctes) (boxed-slice-view (field s ctes))]
+            [(cores ncores) (boxed-slice-view (field s cores))]
+            [(ords nords) (boxed-slice-view (field s order-by))])
+  (when (or (> nctes 0) (= ncores 0)) (return #t))
+  (let ([empty-items (vec-new #:types (SqlItem))]
+        [d (+ depth 1)]
+        [outer-mark (vec-len scope)])
+    (let-view ([(ei ein) (vec-slice empty-items)])
+      (var [have-first : bool #f])
+      (var [first-core-idx : u64 0])
+      (for-index ([ci ncores])
+        (let-view ([core (slice-at cores ci)])
+          (if (field core is-values)
+              (begin
+                (use-view [(vrows nvr) (boxed-slice-view (field core val-rows))])
+                (for-index ([r nvr])
+                  (let-view ([row (slice-at vrows r)])
+                    (when (corr-slice-exprs? row scope ei ein #f d)
+                      (vec-truncate! scope outer-mark)
+                      (return #t)))))
+              (begin
+                (unless (push-core-from-scope! core scope)
+                  (vec-truncate! scope outer-mark)
+                  (return #t))
+                (use-view [(fs nf) (boxed-slice-view (field core from))]
+                          [(items nitems) (boxed-slice-view (field core items))])
+                (for-index ([i nf])
+                  (let-view ([fi (slice-at fs i)])
+                    (when (corr-opt-expr? (field fi on-expr) scope ei ein #f d)
+                      (vec-truncate! scope outer-mark)
+                      (return #t))))
+                (for-index ([i nitems])
+                  (let-view ([it (slice-at items i)])
+                    (when (and (not (field it is-star))
+                               (corr-opt-expr? (field it expr) scope ei ein #f d))
+                      (vec-truncate! scope outer-mark)
+                      (return #t))))
+                (when (corr-opt-expr? (field core where-expr) scope ei ein #f d)
+                  (vec-truncate! scope outer-mark)
+                  (return #t))
+                (when (corr-slice-exprs? (field core group-by) scope items nitems #t d)
+                  (vec-truncate! scope outer-mark)
+                  (return #t))
+                (when (corr-opt-expr? (field core having-expr) scope items nitems #t d)
+                  (vec-truncate! scope outer-mark)
+                  (return #t))
+                (unless have-first
+                  (set! have-first #t)
+                  (set! first-core-idx ci))
+                (vec-truncate! scope outer-mark)))))
+      (when (> nords 0)
+        (let ([fidx first-core-idx])
+          (when (and have-first (< fidx ncores))
+            (let-view ([fcore (slice-at cores fidx)])
+              (ignore (push-core-from-scope! fcore scope))))
+          (let-view ([core0 (slice-at cores 0)])
+            (use-view [(items0 nitems0) (boxed-slice-view (field core0 items))])
+            (for-index ([i nords])
+              (let-view ([o (slice-at ords i)])
+                (when (corr-opt-expr? (field o expr) scope items0 nitems0 #t d)
+                  (vec-truncate! scope outer-mark)
+                  (return #t)))))
+          (vec-truncate! scope outer-mark)))
+      (when (or (corr-opt-expr? (field s limit-expr) scope ei ein #f d)
+                (corr-opt-expr? (field s offset-expr) scope ei ein #f d))
+        (return #t))
+      #f)))
+
+(define-fn (sql-select-is-correlated? [s : (Ref SqlSelect)]) -> bool
+  #:effects (CorrResolveFrom CorrTableHasCol)
+  (let ([scope (vec-new #:types (CorrEntry))])
+    (corr-select? s scope 0)))

@@ -56,6 +56,19 @@ pub const ALL_RUNTIME_SYMBOLS: &[&str] = &[
     "bedrock_cond_timedwait_ns",
     "bedrock_cond_signal",
     "bedrock_cond_broadcast",
+    "bedrock_rmutex_new",
+    "bedrock_rmutex_free",
+    "bedrock_rmutex_lock",
+    "bedrock_rmutex_trylock",
+    "bedrock_rmutex_unlock",
+    "bedrock_rwlock_new",
+    "bedrock_rwlock_free",
+    "bedrock_rwlock_rdlock",
+    "bedrock_rwlock_tryrdlock",
+    "bedrock_rwlock_wrlock",
+    "bedrock_rwlock_trywrlock",
+    "bedrock_rwlock_unlock",
+    "bedrock_sync_trap",
 ];
 
 pub fn is_runtime_symbol(name: &str) -> bool {
@@ -98,13 +111,45 @@ fn c_base_type(ty: &Type) -> String {
         }
         Type::Shared(_) | Type::Arena(_) | Type::Actor(_) | Type::AtomicPtr(_) => "void *".into(),
         Type::AtomicU64 => "uint64_t".into(),
+        Type::MaybeUninit(e) => c_base_type(e),
         Type::Struct(r, _) | Type::Union(r, _) => c_ident(&r.name),
         _ => "void *".into(),
     }
 }
 
+fn c_declarator(ty: &Type, decl: &str) -> String {
+    match ty {
+        Type::CFn(params, ret) => {
+            let pstr = if params.is_empty() {
+                "void".to_string()
+            } else {
+                params
+                    .iter()
+                    .map(|p| c_declarator(p, ""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            c_declarator(ret, &format!("(*{})({})", decl, pstr))
+        }
+        Type::Array(elem, len) => c_declarator(elem, &format!("{}[{}]", decl, len)),
+        _ => {
+            let base = c_base_type(ty);
+            if decl.is_empty() {
+                base
+            } else if base.ends_with('*') {
+                format!("{}{}", base, decl)
+            } else {
+                format!("{} {}", base, decl)
+            }
+        }
+    }
+}
+
 fn c_param_decl(p: &KParam) -> String {
     let pname = c_ident(&p.name);
+    if matches!((p.mode, &p.ty), (Mode::Owned, Type::CFn(_, _))) {
+        return c_declarator(&p.ty, &pname);
+    }
     let type_str = match (p.mode, &p.ty) {
         (Mode::Ref, Type::Slice(elem, _)) => format!("const {} *", c_base_type(elem)),
         (Mode::Mut, Type::Slice(elem, _)) => format!("{} *", c_base_type(elem)),
@@ -132,17 +177,7 @@ fn c_field_decl(f: &KField, include_align: bool) -> String {
     } else {
         String::new()
     };
-    match &f.ty {
-        Type::Array(elem, len) => format!("    {}{} {}[{}];", al_pfx, c_base_type(elem), cname, len),
-        _ => {
-            let ts = c_base_type(&f.ty);
-            if ts.ends_with('*') {
-                format!("    {}{}{};", al_pfx, ts, cname)
-            } else {
-                format!("    {}{} {};", al_pfx, ts, cname)
-            }
-        }
-    }
+    format!("    {}{};", al_pfx, c_declarator(&f.ty, &cname))
 }
 
 pub fn generate_c_header(exports_c: &[DExportC], structs: &HashMap<KRef, DStruct>) -> String {
@@ -186,7 +221,14 @@ pub fn generate_c_header(exports_c: &[DExportC], structs: &HashMap<KRef, DStruct
             | Type::Ptr(e)
             | Type::Box(e)
             | Type::Shared(e)
-            | Type::In(_, e) => collect_ty(e, structs, visited, ordered),
+            | Type::In(_, e)
+            | Type::MaybeUninit(e) => collect_ty(e, structs, visited, ordered),
+            Type::CFn(ps, ret) => {
+                for p in ps {
+                    collect_ty(p, structs, visited, ordered);
+                }
+                collect_ty(ret, structs, visited, ordered);
+            }
             _ => {}
         }
     }
@@ -232,6 +274,45 @@ pub fn generate_c_header(exports_c: &[DExportC], structs: &HashMap<KRef, DStruct
                     lines.push(format!("typedef struct {} {{", sname));
                 }
                 for f in &decl.fields {
+                    if f.inline {
+                        if let Type::Struct(ref sr, _) = f.ty {
+                            if let Some(sub) = lookup_s(sr, structs) {
+                                if sub.layout == StructLayoutKind::Union {
+                                    lines.push("    union {".into());
+                                    for sf in &sub.fields {
+                                        lines.push(format!("    {}", c_field_decl(sf, true)));
+                                    }
+                                    lines.push("    };".into());
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    lines.push(c_field_decl(f, true));
+                }
+                lines.push(format!("}} {};", sname));
+            }
+            StructLayoutKind::Union => {
+                if let Some(al) = decl.align {
+                    lines.push(format!("typedef union __attribute__((aligned({}))) {} {{", al, sname));
+                } else {
+                    lines.push(format!("typedef union {} {{", sname));
+                }
+                for f in &decl.fields {
+                    if f.inline {
+                        if let Type::Struct(ref sr, _) = f.ty {
+                            if let Some(sub) = lookup_s(sr, structs) {
+                                if sub.layout == StructLayoutKind::Union {
+                                    lines.push("    union {".into());
+                                    for sf in &sub.fields {
+                                        lines.push(format!("    {}", c_field_decl(sf, true)));
+                                    }
+                                    lines.push("    };".into());
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     lines.push(c_field_decl(f, true));
                 }
                 lines.push(format!("}} {};", sname));
@@ -251,12 +332,14 @@ pub fn generate_c_header(exports_c: &[DExportC], structs: &HashMap<KRef, DStruct
         } else {
             params.join(", ")
         };
-        let rstr = if sret {
-            "void".to_string()
+        if sret {
+            lines.push(format!("void {}({});", ex.name, pstr));
         } else {
-            c_base_type(&ex.ret_ty)
-        };
-        lines.push(format!("{} {}({});", rstr, ex.name, pstr));
+            lines.push(format!(
+                "{};",
+                c_declarator(&ex.ret_ty, &format!("{}({})", ex.name, pstr))
+            ));
+        }
     }
 
     lines.push("".into());
@@ -384,7 +467,20 @@ pub fn emit_c_runtime_source(symbols: &HashSet<String>) -> Option<String> {
         || syms.contains("bedrock_cond_wait")
         || syms.contains("bedrock_cond_timedwait_ns")
         || syms.contains("bedrock_cond_signal")
-        || syms.contains("bedrock_cond_broadcast");
+        || syms.contains("bedrock_cond_broadcast")
+        || syms.contains("bedrock_rmutex_new")
+        || syms.contains("bedrock_rmutex_free")
+        || syms.contains("bedrock_rmutex_lock")
+        || syms.contains("bedrock_rmutex_trylock")
+        || syms.contains("bedrock_rmutex_unlock")
+        || syms.contains("bedrock_rwlock_new")
+        || syms.contains("bedrock_rwlock_free")
+        || syms.contains("bedrock_rwlock_rdlock")
+        || syms.contains("bedrock_rwlock_tryrdlock")
+        || syms.contains("bedrock_rwlock_wrlock")
+        || syms.contains("bedrock_rwlock_trywrlock")
+        || syms.contains("bedrock_rwlock_unlock")
+        || syms.contains("bedrock_sync_trap");
 
     let mut out = String::new();
     out.push_str("/* Auto-generated minimal Bedrock runtime (linked only on use) */\n");
@@ -1662,6 +1758,19 @@ void bedrock_cond_wait(int64_t cv, int64_t mu, uint8_t *barrier) { (void)cv; (vo
 int32_t bedrock_cond_timedwait_ns(int64_t cv, int64_t mu, uint64_t timeout_ns, uint8_t *barrier) { (void)cv; (void)mu; (void)timeout_ns; (void)barrier; return 0; }
 void bedrock_cond_signal(int64_t cv) { (void)cv; }
 void bedrock_cond_broadcast(int64_t cv) { (void)cv; }
+int64_t bedrock_rmutex_new(void) { return 1; }
+void bedrock_rmutex_free(int64_t h) { (void)h; }
+void bedrock_rmutex_lock(int64_t h) { (void)h; }
+int32_t bedrock_rmutex_trylock(int64_t h) { (void)h; return 1; }
+void bedrock_rmutex_unlock(int64_t h) { (void)h; }
+int64_t bedrock_rwlock_new(void) { return 1; }
+void bedrock_rwlock_free(int64_t h) { (void)h; }
+void bedrock_rwlock_rdlock(int64_t h) { (void)h; }
+int32_t bedrock_rwlock_tryrdlock(int64_t h) { (void)h; return 1; }
+void bedrock_rwlock_wrlock(int64_t h) { (void)h; }
+int32_t bedrock_rwlock_trywrlock(int64_t h) { (void)h; return 1; }
+void bedrock_rwlock_unlock(int64_t h) { (void)h; }
+void bedrock_sync_trap(int32_t code) { (void)code; __builtin_trap(); }
 #else
 int64_t bedrock_mutex_new(void) {
     pthread_mutex_t *m = (pthread_mutex_t *)malloc(sizeof(pthread_mutex_t));
@@ -1723,5 +1832,33 @@ int32_t bedrock_cond_timedwait_ns(int64_t cv_h, int64_t mu_h, uint64_t timeout_n
 }
 void bedrock_cond_signal(int64_t cv_h) { if (cv_h) pthread_cond_signal((pthread_cond_t *)(uintptr_t)cv_h); }
 void bedrock_cond_broadcast(int64_t cv_h) { if (cv_h) pthread_cond_broadcast((pthread_cond_t *)(uintptr_t)cv_h); }
+int64_t bedrock_rmutex_new(void) {
+    pthread_mutex_t *m = (pthread_mutex_t *)malloc(sizeof(pthread_mutex_t));
+    if (!m) abort();
+    pthread_mutexattr_t attr;
+    if (pthread_mutexattr_init(&attr) != 0) { free(m); abort(); }
+    int rc = pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    if (rc == 0) rc = pthread_mutex_init(m, &attr);
+    pthread_mutexattr_destroy(&attr);
+    if (rc != 0) { free(m); abort(); }
+    return (int64_t)(uintptr_t)m;
+}
+void bedrock_rmutex_free(int64_t h) { if (!h) return; pthread_mutex_t *m = (pthread_mutex_t *)(uintptr_t)h; pthread_mutex_destroy(m); free(m); }
+void bedrock_rmutex_lock(int64_t h) { if (h) pthread_mutex_lock((pthread_mutex_t *)(uintptr_t)h); }
+int32_t bedrock_rmutex_trylock(int64_t h) { return h && pthread_mutex_trylock((pthread_mutex_t *)(uintptr_t)h) == 0 ? 1 : 0; }
+void bedrock_rmutex_unlock(int64_t h) { if (h) pthread_mutex_unlock((pthread_mutex_t *)(uintptr_t)h); }
+int64_t bedrock_rwlock_new(void) {
+    pthread_rwlock_t *rw = (pthread_rwlock_t *)malloc(sizeof(pthread_rwlock_t));
+    if (!rw) abort();
+    if (pthread_rwlock_init(rw, NULL) != 0) { free(rw); abort(); }
+    return (int64_t)(uintptr_t)rw;
+}
+void bedrock_rwlock_free(int64_t h) { if (!h) return; pthread_rwlock_t *rw = (pthread_rwlock_t *)(uintptr_t)h; pthread_rwlock_destroy(rw); free(rw); }
+void bedrock_rwlock_rdlock(int64_t h) { if (h) pthread_rwlock_rdlock((pthread_rwlock_t *)(uintptr_t)h); }
+int32_t bedrock_rwlock_tryrdlock(int64_t h) { return h && pthread_rwlock_tryrdlock((pthread_rwlock_t *)(uintptr_t)h) == 0 ? 1 : 0; }
+void bedrock_rwlock_wrlock(int64_t h) { if (h) pthread_rwlock_wrlock((pthread_rwlock_t *)(uintptr_t)h); }
+int32_t bedrock_rwlock_trywrlock(int64_t h) { return h && pthread_rwlock_trywrlock((pthread_rwlock_t *)(uintptr_t)h) == 0 ? 1 : 0; }
+void bedrock_rwlock_unlock(int64_t h) { if (h) pthread_rwlock_unlock((pthread_rwlock_t *)(uintptr_t)h); }
+void bedrock_sync_trap(int32_t code) { (void)code; abort(); }
 #endif
 "#;

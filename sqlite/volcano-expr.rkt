@@ -26,6 +26,7 @@
          BV_TAG_INT BV_TAG_FLOAT BV_TAG_TEXT BV_TAG_BLOB BV_TAG_NULL
          BV_SLAB_ROW1 BV_SLAB_LIT BV_SLAB_SCRATCH BV_SLAB_ROW2
          ;; Core structs
+         BvNum bv-num-of
          BvCell
          BvRowBuf
          BvTableMeta
@@ -125,64 +126,119 @@
 (define-fn (BV_SLAB_SCRATCH) -> u8 2)
 (define-fn (BV_SLAB_ROW2)    -> u8 3)
 
-;; Opcodes
-(define-fn (BVOP_LIT)          -> u8 1)
-(define-fn (BVOP_COL1)         -> u8 2)
-(define-fn (BVOP_COL2)         -> u8 3)
-(define-fn (BVOP_ROWID1)       -> u8 4)
-(define-fn (BVOP_ROWID2)       -> u8 5)
-(define-fn (BVOP_NEG)          -> u8 10)
-(define-fn (BVOP_UPLUS)        -> u8 11)
-(define-fn (BVOP_BITNOT)       -> u8 12)
-(define-fn (BVOP_NOT)          -> u8 13)
-(define-fn (BVOP_IS_NULL)      -> u8 14)
-(define-fn (BVOP_CAST)         -> u8 15)
-(define-fn (BVOP_ADD)          -> u8 20)
-(define-fn (BVOP_SUB)          -> u8 21)
-(define-fn (BVOP_MUL)          -> u8 22)
-(define-fn (BVOP_DIV)          -> u8 23)
-(define-fn (BVOP_REM)          -> u8 24)
-(define-fn (BVOP_BITAND)       -> u8 25)
-(define-fn (BVOP_BITOR)        -> u8 26)
-(define-fn (BVOP_LSHIFT)       -> u8 27)
-(define-fn (BVOP_RSHIFT)       -> u8 28)
-(define-fn (BVOP_CONCAT)       -> u8 29)
-(define-fn (BVOP_EQ)           -> u8 30)
-(define-fn (BVOP_NE)           -> u8 31)
-(define-fn (BVOP_LT)           -> u8 32)
-(define-fn (BVOP_LE)           -> u8 33)
-(define-fn (BVOP_GT)           -> u8 34)
-(define-fn (BVOP_GE)           -> u8 35)
-(define-fn (BVOP_IS)           -> u8 36)
-(define-fn (BVOP_JMP)          -> u8 40)
-(define-fn (BVOP_JMP_IF_FALSE) -> u8 41)
-(define-fn (BVOP_AND_SC)       -> u8 42)
-(define-fn (BVOP_AND_FIN)      -> u8 43)
-(define-fn (BVOP_OR_SC)        -> u8 44)
-(define-fn (BVOP_OR_FIN)       -> u8 45)
-(define-fn (BVOP_DUP)          -> u8 46)
-(define-fn (BVOP_POP)          -> u8 47)
-(define-fn (BVOP_LIKE)         -> u8 50)
-(define-fn (BVOP_BETWEEN)      -> u8 51)
-(define-fn (BVOP_IN_START)     -> u8 52)
-(define-fn (BVOP_IN_CHECK)     -> u8 53)
-(define-fn (BVOP_IN_END)       -> u8 54)
-(define-fn (BVOP_FUNC)            -> u8 60)
-(define-fn (BVOP_COL1_CMP_LIT)    -> u8 70)
-(define-fn (BVOP_COL1_LIKE_LIT)   -> u8 71)
-(define-fn (BVOP_COL1_MOD_EQ_LIT) -> u8 72)
-(define-fn (BVOP_COL1_MOD_LIT)    -> u8 73)
+;; Dense bytecode opcodes (1..46; 0 reserved for "no op") so `(switch op ...)`
+;; lowers to a compact single-instruction LLVM jump table.
+(define-const OP_LIT              : u8 1)
+(define-const OP_COL1             : u8 2)
+(define-const OP_COL2             : u8 3)
+(define-const OP_ROWID1           : u8 4)
+(define-const OP_ROWID2           : u8 5)
+(define-const OP_NEG              : u8 6)
+(define-const OP_UPLUS            : u8 7)
+(define-const OP_BITNOT           : u8 8)
+(define-const OP_NOT              : u8 9)
+(define-const OP_IS_NULL          : u8 10)
+(define-const OP_CAST             : u8 11)
+(define-const OP_ADD              : u8 12)
+(define-const OP_SUB              : u8 13)
+(define-const OP_MUL              : u8 14)
+(define-const OP_DIV              : u8 15)
+(define-const OP_REM              : u8 16)
+(define-const OP_BITAND           : u8 17)
+(define-const OP_BITOR            : u8 18)
+(define-const OP_LSHIFT           : u8 19)
+(define-const OP_RSHIFT           : u8 20)
+(define-const OP_CONCAT           : u8 21)
+(define-const OP_EQ               : u8 22)
+(define-const OP_NE               : u8 23)
+(define-const OP_LT               : u8 24)
+(define-const OP_LE               : u8 25)
+(define-const OP_GT               : u8 26)
+(define-const OP_GE               : u8 27)
+(define-const OP_IS               : u8 28)
+(define-const OP_JMP              : u8 29)
+(define-const OP_JMP_IF_FALSE     : u8 30)
+(define-const OP_AND_SC           : u8 31)
+(define-const OP_AND_FIN          : u8 32)
+(define-const OP_OR_SC            : u8 33)
+(define-const OP_OR_FIN           : u8 34)
+(define-const OP_DUP              : u8 35)
+(define-const OP_POP              : u8 36)
+(define-const OP_LIKE             : u8 37)
+(define-const OP_BETWEEN          : u8 38)
+(define-const OP_IN_START         : u8 39)
+(define-const OP_IN_CHECK         : u8 40)
+(define-const OP_IN_END           : u8 41)
+(define-const OP_FUNC             : u8 42)
+(define-const OP_COL1_CMP_LIT     : u8 43)
+(define-const OP_COL1_LIKE_LIT    : u8 44)
+(define-const OP_COL1_MOD_EQ_LIT  : u8 45)
+(define-const OP_COL1_MOD_LIT     : u8 46)
+
+(define-fn (BVOP_LIT)          -> u8 OP_LIT)
+(define-fn (BVOP_COL1)         -> u8 OP_COL1)
+(define-fn (BVOP_COL2)         -> u8 OP_COL2)
+(define-fn (BVOP_ROWID1)       -> u8 OP_ROWID1)
+(define-fn (BVOP_ROWID2)       -> u8 OP_ROWID2)
+(define-fn (BVOP_NEG)          -> u8 OP_NEG)
+(define-fn (BVOP_UPLUS)        -> u8 OP_UPLUS)
+(define-fn (BVOP_BITNOT)       -> u8 OP_BITNOT)
+(define-fn (BVOP_NOT)          -> u8 OP_NOT)
+(define-fn (BVOP_IS_NULL)      -> u8 OP_IS_NULL)
+(define-fn (BVOP_CAST)         -> u8 OP_CAST)
+(define-fn (BVOP_ADD)          -> u8 OP_ADD)
+(define-fn (BVOP_SUB)          -> u8 OP_SUB)
+(define-fn (BVOP_MUL)          -> u8 OP_MUL)
+(define-fn (BVOP_DIV)          -> u8 OP_DIV)
+(define-fn (BVOP_REM)          -> u8 OP_REM)
+(define-fn (BVOP_BITAND)       -> u8 OP_BITAND)
+(define-fn (BVOP_BITOR)        -> u8 OP_BITOR)
+(define-fn (BVOP_LSHIFT)       -> u8 OP_LSHIFT)
+(define-fn (BVOP_RSHIFT)       -> u8 OP_RSHIFT)
+(define-fn (BVOP_CONCAT)       -> u8 OP_CONCAT)
+(define-fn (BVOP_EQ)           -> u8 OP_EQ)
+(define-fn (BVOP_NE)           -> u8 OP_NE)
+(define-fn (BVOP_LT)           -> u8 OP_LT)
+(define-fn (BVOP_LE)           -> u8 OP_LE)
+(define-fn (BVOP_GT)           -> u8 OP_GT)
+(define-fn (BVOP_GE)           -> u8 OP_GE)
+(define-fn (BVOP_IS)           -> u8 OP_IS)
+(define-fn (BVOP_JMP)          -> u8 OP_JMP)
+(define-fn (BVOP_JMP_IF_FALSE) -> u8 OP_JMP_IF_FALSE)
+(define-fn (BVOP_AND_SC)       -> u8 OP_AND_SC)
+(define-fn (BVOP_AND_FIN)      -> u8 OP_AND_FIN)
+(define-fn (BVOP_OR_SC)        -> u8 OP_OR_SC)
+(define-fn (BVOP_OR_FIN)       -> u8 OP_OR_FIN)
+(define-fn (BVOP_DUP)          -> u8 OP_DUP)
+(define-fn (BVOP_POP)          -> u8 OP_POP)
+(define-fn (BVOP_LIKE)         -> u8 OP_LIKE)
+(define-fn (BVOP_BETWEEN)      -> u8 OP_BETWEEN)
+(define-fn (BVOP_IN_START)     -> u8 OP_IN_START)
+(define-fn (BVOP_IN_CHECK)     -> u8 OP_IN_CHECK)
+(define-fn (BVOP_IN_END)       -> u8 OP_IN_END)
+(define-fn (BVOP_FUNC)            -> u8 OP_FUNC)
+(define-fn (BVOP_COL1_CMP_LIT)    -> u8 OP_COL1_CMP_LIT)
+(define-fn (BVOP_COL1_LIKE_LIT)   -> u8 OP_COL1_LIKE_LIT)
+(define-fn (BVOP_COL1_MOD_EQ_LIT) -> u8 OP_COL1_MOD_EQ_LIT)
+(define-fn (BVOP_COL1_MOD_LIT)    -> u8 OP_COL1_MOD_LIT)
 
 (define-fn (BV_MAX_LEN) -> u64 100000000)
 
-;; Compact C-layout cell (40 bytes, pure POD — zero drop, zero alloc!)
+;; Compact 32-byte C-layout cell (exact power-of-2, pure POD — zero drop, zero alloc!
+;; Overlaps ival/fval in BvNum and returns in 4 CPU registers on ARM64 with zero sret!)
+(define-struct BvNum #:layout union
+  [ival : i64]
+  [fval : f64])
+
+(define-fn (bv-num-of [tag : i32] [i : i64] [f : f64]) -> BvNum #:inline always
+  (if (= tag 2) (BvNum #:fval f) (BvNum #:ival i)))
+
 (define-struct BvCell #:layout c
   [tag     : i32]
   [slab-id : u8]
   [subtype : u8]
   [pad2    : u16]
-  [ival    : i64]
-  [fval    : f64]
+  [num     : BvNum #:inline]
   [off     : u64]
   [len     : u64])
 
@@ -272,21 +328,21 @@
 ;; ============================================================================
 
 (define-fn (bv-cell-null) -> BvCell #:inline always
-  (BvCell 5 0 0 0 0 0.0 0 0))
+  (BvCell 5 0 0 0 (BvNum #:ival 0) 0 0))
 
 (define-fn (bv-cell-int [v : i64]) -> BvCell #:inline always
-  (BvCell 1 0 0 0 v 0.0 0 0))
+  (BvCell 1 0 0 0 (BvNum #:ival v) 0 0))
 
 (define-fn (bv-cell-real [d : f64]) -> BvCell #:inline always
   (if (f!= d d)
-      (BvCell 5 0 0 0 0 0.0 0 0)
-      (BvCell 2 0 0 0 0 d 0 0)))
+      (BvCell 5 0 0 0 (BvNum #:ival 0) 0 0)
+      (BvCell 2 0 0 0 (BvNum #:fval d) 0 0)))
 
 (define-fn (bv-cell-text [slab-id : u8] [off : u64] [len : u64]) -> BvCell #:inline always
-  (BvCell 3 slab-id 0 0 0 0.0 off len))
+  (BvCell 3 slab-id 0 0 (BvNum #:ival 0) off len))
 
 (define-fn (bv-cell-blob [slab-id : u8] [off : u64] [len : u64]) -> BvCell #:inline always
-  (BvCell 4 slab-id 0 0 0 0.0 off len))
+  (BvCell 4 slab-id 0 0 (BvNum #:ival 0) off len))
 
 (define-fn (bv-cell-is-null? [c : BvCell]) -> bool #:inline always
   (= (field c tag) 5))
@@ -471,7 +527,7 @@
                        [(= sid 1) (bytes-append-sub-nul! dst-slab s1 off len)]
                        [(= sid 2) (bytes-append-sub-nul! dst-slab s2 off len)]
                        [else      (bytes-append-sub-nul! dst-slab s3 off len)])])
-          (BvCell t 0 (field c subtype) 0 (field c ival) 0.0 noff len))
+          (BvCell t 0 (field c subtype) 0 (field c num) noff len))
         c)))
 
 ;; Copy a cell whose TEXT/BLOB lives in `src-slab` into `dst` at `dst-idx`.
@@ -481,7 +537,7 @@
     (if (or (= t 3) (= t 4))
         (let ([noff (with-view #:mut ([dsl dst -> slab])
                       (bytes-append-sub-nul! dsl src-slab (field c off) (field c len)))])
-          (bv-rowbuf-set! dst dst-idx (BvCell t 0 (field c subtype) 0 (field c ival) 0.0 noff (field c len))))
+          (bv-rowbuf-set! dst dst-idx (BvCell t 0 (field c subtype) 0 (field c num) noff (field c len))))
         (bv-rowbuf-set! dst dst-idx c))))
 
 ;; Copy all columns of `src` into `dst` (preserving rowid, pk & zero-copy pinned leaf if active!).
@@ -609,10 +665,10 @@
   (let* ([vt   (field v tag)]
          [bt   (field best0 tag)]
          [best (if (or (= bt 3) (= bt 4))
-                   (BvCell bt 3 (field best0 subtype) 0 (field best0 ival) 0.0 (field best0 off) (field best0 len))
+                   (BvCell bt 3 (field best0 subtype) 0 (field best0 num) (field best0 off) (field best0 len))
                    best0)])
     (if (or (= vt 3) (= vt 4))
-        (let ([vn  (BvCell vt 0 (field v subtype) 0 (field v ival) 0.0 (field v off) (field v len))]
+        (let ([vn  (BvCell vt 0 (field v subtype) 0 (field v num) (field v off) (field v len))]
               [sid (field v slab-id)])
           (cond
             [(= sid 0) (bv-cell-cmp vn best coll s0 s0 s0 agg-slab)]
@@ -1091,7 +1147,7 @@
                                  [ca   (slice-ref ra i)]
                                  [cb0  (slice-ref sa (+ base i))]
                                  ;; Mark `cb` as slab-id=3 so it reads `seen-slab`!
-                                 [cb   (BvCell (field cb0 tag) 3 0 0 (field cb0 ival) (field cb0 fval)
+                                 [cb   (BvCell (field cb0 tag) 3 0 0 (field cb0 num)
                                                (field cb0 off) (field cb0 len))])
                             (if (= (bv-cell-cmp ca cb coll rsl rsl rsl seen-slab) 0)
                                 (recur (+! i 1))
@@ -1207,13 +1263,13 @@
   #:requires (and (<= off n) (>= (- n off) blen))
   (cond
     [(= ext 0)
-     (BvCell 1 0 66 0 1 0.0 0 0)]
+     (BvCell 1 0 66 0 (BvNum #:ival 1) 0 0)]
     [(and (= ext 1) (= blen 16))
      (if copy-to-slab
          (let-view ([sub (sub-slice rec off 16)])
            (let ([noff (bytes-append-slice-nul! out-slab sub 16)])
-             (BvCell 4 0 85 0 0 0.0 noff 16)))
-         (BvCell 4 0 85 0 0 0.0 (+ base-rec-off off) 16))]
+             (BvCell 4 0 85 0 (BvNum #:ival 0) noff 16)))
+         (BvCell 4 0 85 0 (BvNum #:ival 0) (+ base-rec-off off) 16))]
     [(>= ext 8)
      (let ([ekind (bitand (- ext 8) 3)])
        (cond
@@ -1223,16 +1279,16 @@
             (if copy-to-slab
                 (let-view ([sub (sub-slice rec (+ off 8) llen)])
                   (let ([noff (bytes-append-slice-nul! out-slab sub llen)])
-                    (BvCell 3 0 69 0 packed 0.0 noff llen)))
-                (BvCell 3 0 69 0 packed 0.0 (+ base-rec-off (+ off 8)) llen)))]
+                    (BvCell 3 0 69 0 (BvNum #:ival packed) noff llen)))
+                (BvCell 3 0 69 0 (BvNum #:ival packed) (+ base-rec-off (+ off 8)) llen)))]
          [else
           (let ([tag : i32 (if (= ekind 0) 3 4)]
                 [subt : u8 (cond [(= ekind 0) 74] [(= ekind 1) 98] [else 65])])
             (if copy-to-slab
                 (let-view ([sub (sub-slice rec off blen)])
                   (let ([noff (bytes-append-slice-nul! out-slab sub blen)])
-                    (BvCell tag 0 subt 0 0 0.0 noff blen)))
-                (BvCell tag 0 subt 0 0 0.0 (+ base-rec-off off) blen)))]))]
+                    (BvCell tag 0 subt 0 (BvNum #:ival 0) noff blen)))
+                (BvCell tag 0 subt 0 (BvNum #:ival 0) (+ base-rec-off off) blen)))]))]
     [else (bv-cell-null)]))
 
 ;; Decode a single SQLite record column body at `rec[off .. off+blen)`.
@@ -1246,7 +1302,7 @@
     [(= st 0) (bv-cell-null)]
     [(= st 8) (bv-cell-int 0)]
     [(= st 9) (bv-cell-int 1)]
-    [(= st 10) (BvCell 1 0 66 0 0 0.0 0 0)]
+    [(= st 10) (BvCell 1 0 66 0 (BvNum #:ival 0) 0 0)]
     [(and (= st 1) (>= blen 1))
      (bv-cell-int (sext i64 (sext i8 (slice-ref rec off))))]
     [(and (= st 2) (>= blen 2))
@@ -1277,8 +1333,8 @@
        (if copy-to-slab
            (let-view ([sub (sub-slice rec off blen)])
              (let ([noff (bytes-append-slice-nul! out-slab sub blen)])
-               (BvCell tag 0 0 0 0 0.0 noff blen)))
-           (BvCell tag 0 0 0 0 0.0 (+ base-rec-off off) blen)))]
+               (BvCell tag 0 0 0 (BvNum #:ival 0) noff blen)))
+           (BvCell tag 0 0 0 (BvNum #:ival 0) (+ base-rec-off off) blen)))]
     [else (bv-cell-null)]))
 
 ;; Read a single physical column, without materializing a whole BvRowBuf.
@@ -1287,7 +1343,7 @@
 (define-fn (bv-decode-table-column! [rec : (Ref (Slice u8 n))] [n : u64]
                                      [base : u64] [column : u64]
                                      [scratch : (Mut Bytes)]) -> BvCell #:inline always
-  (let* ([bad (BvCell 0 0 0 0 0 0.0 0 0)]
+  (let* ([bad (BvCell 0 0 0 0 (BvNum #:ival 0) 0 0)]
          [hv (bv-decode-varint rec n 0 n)]
          [hs (field hv val)]
          [h0 (field hv next)])
@@ -1472,7 +1528,7 @@
                       (let ([dc (slice-ref da i)])
                         (if (and copy-to-slab (or (= (field dc tag) 3) (= (field dc tag) 4)))
                             (let ([off (bytes-append-sub-nul! out-slab dsl (field dc off) (field dc len))])
-                              (slice-set! out-cells i (BvCell (field dc tag) 0 (field dc subtype) 0 (field dc ival) 0.0 off (field dc len))))
+                              (slice-set! out-cells i (BvCell (field dc tag) 0 (field dc subtype) 0 (field dc num) off (field dc len))))
                             (slice-set! out-cells i dc)))
                       (slice-set! out-cells i (bv-cell-null))))
                 (recur (+! i 1))))))))
@@ -1596,8 +1652,8 @@
                            (if copy-to-slab
                                (let-view ([sub (sub-slice k (+ pos 1) dlen)])
                                  (let ([noff (bytes-append-slice-nul! out-slab sub dlen)])
-                                   (IdxColDec #t (BvCell vtag 0 0 0 0 0.0 noff dlen) next-p)))
-                               (IdxColDec #t (BvCell vtag 0 0 0 0 0.0 (+ base-koff (+ pos 1)) dlen) next-p)))
+                                   (IdxColDec #t (BvCell vtag 0 0 0 (BvNum #:ival 0) noff dlen) next-p)))
+                               (IdxColDec #t (BvCell vtag 0 0 0 (BvNum #:ival 0) (+ base-koff (+ pos 1)) dlen) next-p)))
                          ;; DESC or escaped NUL: unescape directly into out-slab + NUL
                          (let ([off0 (bytes-len out-slab)]
                                [safe-end (bv-min-u64 end-pos kn)])
@@ -1612,7 +1668,7 @@
                            (let ([dlen (- (bytes-len out-slab) off0)])
                              (bytes-push! out-slab 0)
                              ;; Copied rows own slab 0. Borrowed rows use scratch slab 2.
-                             (IdxColDec #t (BvCell vtag (if copy-to-slab 0 2) 0 0 0 0.0 off0 dlen) next-p))))))))]
+                             (IdxColDec #t (BvCell vtag (if copy-to-slab 0 2) 0 0 (BvNum #:ival 0) off0 dlen) next-p))))))))]
           [else (IdxColDec #f (bv-cell-null) pos)]))))
 
 ;; The key canonicalizes integer and real -2^63. INTEGER affinity can
@@ -1849,15 +1905,15 @@
           [(= aff 1) ; TEXT
            (cond
              [(= t 3) a]
-             [(= t 4) (BvCell 3 (field a slab-id) 0 0 0 0.0 (field a off) (field a len))]
+             [(= t 4) (BvCell 3 (field a slab-id) 0 0 (BvNum #:ival 0) (field a off) (field a len))]
              [else    (bv-cell-ensure-text! a scratch)])]
           [(= aff 0) ; BLOB
            (cond
              [(= t 4) a]
-             [(= t 3) (BvCell 4 (field a slab-id) 0 0 0 0.0 (field a off) (field a len))]
+             [(= t 3) (BvCell 4 (field a slab-id) 0 0 (BvNum #:ival 0) (field a off) (field a len))]
              [else
               (let ([tc (bv-cell-ensure-text! a scratch)])
-                (BvCell 4 (field tc slab-id) 0 0 0 0.0 (field tc off) (field tc len)))])]
+                (BvCell 4 (field tc slab-id) 0 0 (BvNum #:ival 0) (field tc off) (field tc len)))])]
           ;; CAST accepts prefixes in both TEXT and BLOB. Column
           ;; affinity instead requires the whole text to be numeric.
           [(or (= t 1) (= t 2)) a]
@@ -1984,7 +2040,7 @@
                                  (if (> ce-t cs-t) (- ce-t cs-t) 0))]
                     [coff    (+ (field tc off) (if is-blob (zext u64 cs) cs-t))]
                     [out-tag : i32 (if is-blob 4 3)])
-               (BvCell out-tag (field tc slab-id) 0 0 0 0.0 coff clen))))]
+               (BvCell out-tag (field tc slab-id) 0 0 (BvNum #:ival 0) coff clen))))]
 
       ;; FN_COALESCE / IFNULL (10)
       [(and (= fn-id 10) (>= argc 2))
@@ -2264,7 +2320,7 @@
 
 (define-fn (bv-numeric-chain [prog : (Ref BvExprProg)] [cells : (Ref (Vec BvCell))]
                              [rowid : i64] [has-rowid : bool]) -> BvCell
-  (let ([miss (BvCell 0 0 0 0 0 0.0 0 0)])
+  (let ([miss (BvCell 0 0 0 0 (BvNum #:ival 0) 0 0)])
     (with-view ([ops prog -> ops] [lits prog -> lits])
       (vec-with-slice #:types (BvInstr BvCell) ops
         (lambda ([code : (Ref (Slice BvInstr n))] [n : u64])
@@ -2306,6 +2362,1024 @@
         (bv-eval-vm! prog st stk sn r1-cells r1-slab r1-rowid r1-has-rowid
                      r2-cells r2-slab r2-rowid r2-has-rowid))))
 
+(define-struct BvRowids #:layout c
+  [r1-rowid : i64] [r2-rowid : i64] [r1-has : bool] [r2-has : bool])
+
+;; ============================================================================
+;; Direct-Threaded `#:cc preserve-none` + `musttail` Bytecode VM Handlers
+;; ============================================================================
+;; All 16 parameters stay in ARM64 `preserve_nonecc` registers (zero stack
+;; spills), `BvCell` returns in 4 registers (`x0..x3`), and every hot opcode
+;; terminates in its own dedicated indirect tail jump (`tail-dispatch`) for
+;; per-opcode BTB branch prediction and zero cold-path register interference.
+
+(define-fn (bv-cell-arithmetic-slow [op : u8] [a : (Ref BvCell)] [b : (Ref BvCell)]
+                                    [s0 : (Ref Bytes)] [s1 : (Ref Bytes)]
+                                    [s2 : (Ref Bytes)] [s3 : (Ref Bytes)]) -> BvCell
+  #:inline never
+  #:cold
+  (bv-cell-arithmetic op (deref a) (deref b) s0 s1 s2 s3))
+
+(define-fn (bv-cell-cmp-aff-slow [a : (Ref BvCell)] [aff-a : u8]
+                                 [b : (Ref BvCell)] [aff-b : u8]
+                                 [coll : u8]
+                                 [scratch : (Mut Bytes)]
+                                 [s0 : (Ref Bytes)] [s1 : (Ref Bytes)]
+                                 [s3 : (Ref Bytes)]) -> i32
+  #:inline never
+  #:cold
+  (bv-cell-cmp-aff (deref a) aff-a (deref b) aff-b coll scratch s0 s1 s3))
+
+(define-fn (bv-cell-truthy-slow [c : (Ref BvCell)]
+                                [s0 : (Ref Bytes)] [s1 : (Ref Bytes)]
+                                [s2 : (Ref Bytes)] [s3 : (Ref Bytes)]) -> bool
+  #:inline never
+  #:cold
+  (f!= (bv-cell-to-f64 (deref c) s0 s1 s2 s3) 0.0))
+
+(define-fn (bv-cell-truthy-ref [c : (Ref BvCell)]
+                               [s0 : (Ref Bytes)] [s1 : (Ref Bytes)]
+                               [s2 : (Ref Bytes)] [s3 : (Ref Bytes)]) -> bool #:inline always
+  (let ([t (field c tag)])
+    (cond
+      [(= t 1) (!= (field c ival) 0)]
+      [(= t 5) #f]
+      [(= t 2) (f!= (field c fval) 0.0)]
+      [else    (bv-cell-truthy-slow c s0 s1 s2 s3)])))
+
+(define-fn (bv-col1-mod-lit-slow [a : (Ref BvCell)] [dv : i64]
+                                 [s0 : (Ref Bytes)] [s1 : (Ref Bytes)]
+                                 [s2 : (Ref Bytes)] [s3 : (Ref Bytes)]) -> BvCell
+  #:requires (!= dv 0)
+  #:inline never
+  #:cold
+  (let* ([ac (deref a)]
+         [av (bv-cell-to-i64 ac s0 s1 s2 s3)]
+         [rv (if (and (= av -9223372036854775808) (= dv -1)) 0 (rem av dv))])
+    (if (bv-cell-is-float-arith? ac s0 s1 s2 s3)
+        (bv-cell-real (i64->f64 rv))
+        (bv-cell-int rv))))
+
+(define-fn (bv-op-lit [pc : u64] [sp : u64]
+                      [code : (Ref (Slice BvInstr nops))] [nops : u64]
+                      [lit-arr : (Ref (Slice BvCell nlits))] [nlits : u64]
+                      [c1 : (Ref (Slice BvCell nc1))] [nc1 : u64]
+                      [stk : (Mut (Slice BvCell sn))] [sn : u64]
+                      [st : (Mut BvEvalState)]
+                      [lslab : (Ref Bytes)] [r1-slab : (Ref Bytes)]
+                      [r2-cells : (Ref (Vec BvCell))] [r2-slab : (Ref Bytes)]
+                      [rids : (Ref BvRowids)]) -> BvCell
+  #:requires (and (< pc nops) (<= sp 32) (>= sn 32))
+  #:cc preserve-none
+  (let* ([ins (slice-ref code pc)]
+         [idx (zext u64 (field ins imm))]
+         [nsp (bv-sp-inc sp)]
+         [npc (+! pc 1)])
+    (when (< sp 32)
+      (if (< idx nlits)
+          (slice-set! stk sp (slice-ref lit-arr idx))
+          (slice-set! stk sp (bv-cell-null))))
+    (if (< npc nops)
+        (let ([nop (field (slice-ref code npc) op)])
+          (if (< nop 47)
+              (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
+              (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+        (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+
+(define-fn (bv-op-col1 [pc : u64] [sp : u64]
+                       [code : (Ref (Slice BvInstr nops))] [nops : u64]
+                       [lit-arr : (Ref (Slice BvCell nlits))] [nlits : u64]
+                       [c1 : (Ref (Slice BvCell nc1))] [nc1 : u64]
+                       [stk : (Mut (Slice BvCell sn))] [sn : u64]
+                       [st : (Mut BvEvalState)]
+                       [lslab : (Ref Bytes)] [r1-slab : (Ref Bytes)]
+                       [r2-cells : (Ref (Vec BvCell))] [r2-slab : (Ref Bytes)]
+                       [rids : (Ref BvRowids)]) -> BvCell
+  #:requires (and (< pc nops) (<= sp 32) (>= sn 32))
+  #:cc preserve-none
+  (let* ([ins (slice-ref code pc)]
+         [idx (zext u64 (field ins imm))]
+         [nsp (bv-sp-inc sp)]
+         [npc (+! pc 1)])
+    (when (< sp 32)
+      (if (< idx nc1)
+          (slice-set! stk sp (slice-ref c1 idx))
+          (slice-set! stk sp (bv-cell-null))))
+    (if (< npc nops)
+        (let ([nop (field (slice-ref code npc) op)])
+          (if (< nop 47)
+              (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
+              (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+        (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+
+(define-fn (bv-op-add [pc : u64] [sp : u64]
+                      [code : (Ref (Slice BvInstr nops))] [nops : u64]
+                      [lit-arr : (Ref (Slice BvCell nlits))] [nlits : u64]
+                      [c1 : (Ref (Slice BvCell nc1))] [nc1 : u64]
+                      [stk : (Mut (Slice BvCell sn))] [sn : u64]
+                      [st : (Mut BvEvalState)]
+                      [lslab : (Ref Bytes)] [r1-slab : (Ref Bytes)]
+                      [r2-cells : (Ref (Vec BvCell))] [r2-slab : (Ref Bytes)]
+                      [rids : (Ref BvRowids)]) -> BvCell
+  #:requires (and (< pc nops) (<= sp 32) (>= sn 32))
+  #:cc preserve-none
+  (let* ([sp1 (bv-sp-dec sp)]
+         [sp2 (bv-sp-dec sp1)]
+         [nsp (bv-sp-inc sp2)]
+         [npc (+! pc 1)])
+    (if (and (>= sp 2) (< sp1 32) (< sp2 32))
+        (let ([fast-ok (let-view ([av (slice-at stk sp2)] [bv (slice-at stk sp1)])
+                         (and (= (field av tag) 1) (= (field bv tag) 1)))])
+          (if fast-ok
+              (let ([ai (let-view ([av (slice-at stk sp2)]) (field av ival))]
+                    [bi (let-view ([bv (slice-at stk sp1)]) (field bv ival))])
+                (slice-set! stk sp2 (bv-int-arithmetic OP_ADD ai bi)))
+              (let ([res (let-view ([av (slice-at stk sp2)] [bv (slice-at stk sp1)])
+                           (with-view ([sc st -> scratch])
+                             (bv-cell-arithmetic-slow OP_ADD av bv r1-slab lslab sc r2-slab)))])
+                (slice-set! stk sp2 res))))
+        (when (< sp2 32) (slice-set! stk sp2 (bv-cell-null))))
+    (if (< npc nops)
+        (let ([nop (field (slice-ref code npc) op)])
+          (if (< nop 47)
+              (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
+              (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+        (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+
+(define-fn (bv-op-sub [pc : u64] [sp : u64]
+                      [code : (Ref (Slice BvInstr nops))] [nops : u64]
+                      [lit-arr : (Ref (Slice BvCell nlits))] [nlits : u64]
+                      [c1 : (Ref (Slice BvCell nc1))] [nc1 : u64]
+                      [stk : (Mut (Slice BvCell sn))] [sn : u64]
+                      [st : (Mut BvEvalState)]
+                      [lslab : (Ref Bytes)] [r1-slab : (Ref Bytes)]
+                      [r2-cells : (Ref (Vec BvCell))] [r2-slab : (Ref Bytes)]
+                      [rids : (Ref BvRowids)]) -> BvCell
+  #:requires (and (< pc nops) (<= sp 32) (>= sn 32))
+  #:cc preserve-none
+  (let* ([sp1 (bv-sp-dec sp)]
+         [sp2 (bv-sp-dec sp1)]
+         [nsp (bv-sp-inc sp2)]
+         [npc (+! pc 1)])
+    (if (and (>= sp 2) (< sp1 32) (< sp2 32))
+        (let ([fast-ok (let-view ([av (slice-at stk sp2)] [bv (slice-at stk sp1)])
+                         (and (= (field av tag) 1) (= (field bv tag) 1)))])
+          (if fast-ok
+              (let ([ai (let-view ([av (slice-at stk sp2)]) (field av ival))]
+                    [bi (let-view ([bv (slice-at stk sp1)]) (field bv ival))])
+                (slice-set! stk sp2 (bv-int-arithmetic OP_SUB ai bi)))
+              (let ([res (let-view ([av (slice-at stk sp2)] [bv (slice-at stk sp1)])
+                           (with-view ([sc st -> scratch])
+                             (bv-cell-arithmetic-slow OP_SUB av bv r1-slab lslab sc r2-slab)))])
+                (slice-set! stk sp2 res))))
+        (when (< sp2 32) (slice-set! stk sp2 (bv-cell-null))))
+    (if (< npc nops)
+        (let ([nop (field (slice-ref code npc) op)])
+          (if (< nop 47)
+              (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
+              (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+        (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+
+(define-fn (bv-op-mul [pc : u64] [sp : u64]
+                      [code : (Ref (Slice BvInstr nops))] [nops : u64]
+                      [lit-arr : (Ref (Slice BvCell nlits))] [nlits : u64]
+                      [c1 : (Ref (Slice BvCell nc1))] [nc1 : u64]
+                      [stk : (Mut (Slice BvCell sn))] [sn : u64]
+                      [st : (Mut BvEvalState)]
+                      [lslab : (Ref Bytes)] [r1-slab : (Ref Bytes)]
+                      [r2-cells : (Ref (Vec BvCell))] [r2-slab : (Ref Bytes)]
+                      [rids : (Ref BvRowids)]) -> BvCell
+  #:requires (and (< pc nops) (<= sp 32) (>= sn 32))
+  #:cc preserve-none
+  (let* ([sp1 (bv-sp-dec sp)]
+         [sp2 (bv-sp-dec sp1)]
+         [nsp (bv-sp-inc sp2)]
+         [npc (+! pc 1)])
+    (if (and (>= sp 2) (< sp1 32) (< sp2 32))
+        (let ([fast-ok (let-view ([av (slice-at stk sp2)] [bv (slice-at stk sp1)])
+                         (and (= (field av tag) 1) (= (field bv tag) 1)))])
+          (if fast-ok
+              (let ([ai (let-view ([av (slice-at stk sp2)]) (field av ival))]
+                    [bi (let-view ([bv (slice-at stk sp1)]) (field bv ival))])
+                (slice-set! stk sp2 (bv-int-arithmetic OP_MUL ai bi)))
+              (let ([res (let-view ([av (slice-at stk sp2)] [bv (slice-at stk sp1)])
+                           (with-view ([sc st -> scratch])
+                             (bv-cell-arithmetic-slow OP_MUL av bv r1-slab lslab sc r2-slab)))])
+                (slice-set! stk sp2 res))))
+        (when (< sp2 32) (slice-set! stk sp2 (bv-cell-null))))
+    (if (< npc nops)
+        (let ([nop (field (slice-ref code npc) op)])
+          (if (< nop 47)
+              (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
+              (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+        (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+
+(define-fn (bv-op-div [pc : u64] [sp : u64]
+                      [code : (Ref (Slice BvInstr nops))] [nops : u64]
+                      [lit-arr : (Ref (Slice BvCell nlits))] [nlits : u64]
+                      [c1 : (Ref (Slice BvCell nc1))] [nc1 : u64]
+                      [stk : (Mut (Slice BvCell sn))] [sn : u64]
+                      [st : (Mut BvEvalState)]
+                      [lslab : (Ref Bytes)] [r1-slab : (Ref Bytes)]
+                      [r2-cells : (Ref (Vec BvCell))] [r2-slab : (Ref Bytes)]
+                      [rids : (Ref BvRowids)]) -> BvCell
+  #:requires (and (< pc nops) (<= sp 32) (>= sn 32))
+  #:cc preserve-none
+  (let* ([sp1 (bv-sp-dec sp)]
+         [sp2 (bv-sp-dec sp1)]
+         [nsp (bv-sp-inc sp2)]
+         [npc (+! pc 1)])
+    (if (and (>= sp 2) (< sp1 32) (< sp2 32))
+        (let ([fast-ok (let-view ([av (slice-at stk sp2)] [bv (slice-at stk sp1)])
+                         (and (= (field av tag) 1) (= (field bv tag) 1)))])
+          (if fast-ok
+              (let ([ai (let-view ([av (slice-at stk sp2)]) (field av ival))]
+                    [bi (let-view ([bv (slice-at stk sp1)]) (field bv ival))])
+                (slice-set! stk sp2 (bv-int-arithmetic OP_DIV ai bi)))
+              (let ([res (let-view ([av (slice-at stk sp2)] [bv (slice-at stk sp1)])
+                           (with-view ([sc st -> scratch])
+                             (bv-cell-arithmetic-slow OP_DIV av bv r1-slab lslab sc r2-slab)))])
+                (slice-set! stk sp2 res))))
+        (when (< sp2 32) (slice-set! stk sp2 (bv-cell-null))))
+    (if (< npc nops)
+        (let ([nop (field (slice-ref code npc) op)])
+          (if (< nop 47)
+              (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
+              (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+        (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+
+(define-fn (bv-op-rem [pc : u64] [sp : u64]
+                      [code : (Ref (Slice BvInstr nops))] [nops : u64]
+                      [lit-arr : (Ref (Slice BvCell nlits))] [nlits : u64]
+                      [c1 : (Ref (Slice BvCell nc1))] [nc1 : u64]
+                      [stk : (Mut (Slice BvCell sn))] [sn : u64]
+                      [st : (Mut BvEvalState)]
+                      [lslab : (Ref Bytes)] [r1-slab : (Ref Bytes)]
+                      [r2-cells : (Ref (Vec BvCell))] [r2-slab : (Ref Bytes)]
+                      [rids : (Ref BvRowids)]) -> BvCell
+  #:requires (and (< pc nops) (<= sp 32) (>= sn 32))
+  #:cc preserve-none
+  (let* ([sp1 (bv-sp-dec sp)]
+         [sp2 (bv-sp-dec sp1)]
+         [nsp (bv-sp-inc sp2)]
+         [npc (+! pc 1)])
+    (if (and (>= sp 2) (< sp1 32) (< sp2 32))
+        (let ([fast-ok (let-view ([av (slice-at stk sp2)] [bv (slice-at stk sp1)])
+                         (and (= (field av tag) 1) (= (field bv tag) 1)))])
+          (if fast-ok
+              (let ([ai (let-view ([av (slice-at stk sp2)]) (field av ival))]
+                    [bi (let-view ([bv (slice-at stk sp1)]) (field bv ival))])
+                (slice-set! stk sp2 (bv-int-arithmetic OP_REM ai bi)))
+              (let ([res (let-view ([av (slice-at stk sp2)] [bv (slice-at stk sp1)])
+                           (with-view ([sc st -> scratch])
+                             (bv-cell-arithmetic-slow OP_REM av bv r1-slab lslab sc r2-slab)))])
+                (slice-set! stk sp2 res))))
+        (when (< sp2 32) (slice-set! stk sp2 (bv-cell-null))))
+    (if (< npc nops)
+        (let ([nop (field (slice-ref code npc) op)])
+          (if (< nop 47)
+              (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
+              (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+        (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+
+(define-fn (bv-op-cmp [pc : u64] [sp : u64]
+                      [code : (Ref (Slice BvInstr nops))] [nops : u64]
+                      [lit-arr : (Ref (Slice BvCell nlits))] [nlits : u64]
+                      [c1 : (Ref (Slice BvCell nc1))] [nc1 : u64]
+                      [stk : (Mut (Slice BvCell sn))] [sn : u64]
+                      [st : (Mut BvEvalState)]
+                      [lslab : (Ref Bytes)] [r1-slab : (Ref Bytes)]
+                      [r2-cells : (Ref (Vec BvCell))] [r2-slab : (Ref Bytes)]
+                      [rids : (Ref BvRowids)]) -> BvCell
+  #:requires (and (< pc nops) (<= sp 32) (>= sn 32))
+  #:cc preserve-none
+  (let* ([ins (slice-ref code pc)]
+         [op  (field ins op)]
+         [sp1 (bv-sp-dec sp)]
+         [sp2 (bv-sp-dec sp1)]
+         [nsp (bv-sp-inc sp2)]
+         [npc (+! pc 1)])
+    (if (and (>= sp 2) (< sp1 32) (< sp2 32))
+        (let ([r (let-view ([av (slice-at stk sp2)] [bv (slice-at stk sp1)])
+                   (let ([ta (field av tag)] [tb (field bv tag)])
+                     (cond
+                       [(and (= ta 1) (= tb 1))
+                        (let ([ia (field av ival)] [ib (field bv ival)])
+                          (let ([ok (switch op
+                                      [OP_EQ (= ia ib)]
+                                      [OP_NE (!= ia ib)]
+                                      [OP_LT (< ia ib)]
+                                      [OP_LE (<= ia ib)]
+                                      [OP_GT (> ia ib)]
+                                      [else  (>= ia ib)])])
+                            (if ok 1 0)))]
+                       [(or (= ta 5) (= tb 5)) -1]
+                       [else
+                        (let ([cmp (with-view #:mut ([sc st -> scratch])
+                                     (bv-cell-cmp-aff-slow av (field ins a8) bv (field ins b8) (field ins c8) sc r1-slab lslab r2-slab))])
+                          (let ([ok (switch op
+                                      [OP_EQ (= cmp 0)]
+                                      [OP_NE (!= cmp 0)]
+                                      [OP_LT (< cmp 0)]
+                                      [OP_LE (<= cmp 0)]
+                                      [OP_GT (> cmp 0)]
+                                      [else  (>= cmp 0)])])
+                            (if ok 1 0)))])))])
+          (if (< r 0)
+              (slice-set! stk sp2 (bv-cell-null))
+              (slice-set! stk sp2 (bv-cell-int (sext i64 r)))))
+        (when (< sp2 32) (slice-set! stk sp2 (bv-cell-null))))
+    (if (< npc nops)
+        (let ([nop (field (slice-ref code npc) op)])
+          (if (< nop 47)
+              (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
+              (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+        (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+
+(define-fn (bv-op-jmp [pc : u64] [sp : u64]
+                      [code : (Ref (Slice BvInstr nops))] [nops : u64]
+                      [lit-arr : (Ref (Slice BvCell nlits))] [nlits : u64]
+                      [c1 : (Ref (Slice BvCell nc1))] [nc1 : u64]
+                      [stk : (Mut (Slice BvCell sn))] [sn : u64]
+                      [st : (Mut BvEvalState)]
+                      [lslab : (Ref Bytes)] [r1-slab : (Ref Bytes)]
+                      [r2-cells : (Ref (Vec BvCell))] [r2-slab : (Ref Bytes)]
+                      [rids : (Ref BvRowids)]) -> BvCell
+  #:requires (and (< pc nops) (<= sp 32) (>= sn 32))
+  #:cc preserve-none
+  (let* ([ins (slice-ref code pc)]
+         [nt  (bv-min-u64 (zext u64 (field ins imm)) nops)])
+    (if (< nt nops)
+        (let ([nop (field (slice-ref code nt) op)])
+          (if (< nop 47)
+              (tail-dispatch BvVmOps nop nt sp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
+              (begin (set-field! st err 1) (if (> sp 0) (slice-ref stk (- sp 1)) (bv-cell-null)))))
+        (if (> sp 0) (slice-ref stk (- sp 1)) (bv-cell-null)))))
+
+(define-fn (bv-op-jmp-if-false [pc : u64] [sp : u64]
+                               [code : (Ref (Slice BvInstr nops))] [nops : u64]
+                               [lit-arr : (Ref (Slice BvCell nlits))] [nlits : u64]
+                               [c1 : (Ref (Slice BvCell nc1))] [nc1 : u64]
+                               [stk : (Mut (Slice BvCell sn))] [sn : u64]
+                               [st : (Mut BvEvalState)]
+                               [lslab : (Ref Bytes)] [r1-slab : (Ref Bytes)]
+                               [r2-cells : (Ref (Vec BvCell))] [r2-slab : (Ref Bytes)]
+                               [rids : (Ref BvRowids)]) -> BvCell
+  #:requires (and (< pc nops) (<= sp 32) (>= sn 32))
+  #:cc preserve-none
+  (let* ([ins (slice-ref code pc)]
+         [sp1 (bv-sp-dec sp)]
+         [ok  (if (and (> sp 0) (< sp1 32))
+                  (let-view ([v (slice-at stk sp1)])
+                    (with-view ([sc st -> scratch])
+                      (bv-cell-truthy-ref v r1-slab lslab sc r2-slab)))
+                  #f)]
+         [nt  (if ok (+! pc 1) (bv-min-u64 (zext u64 (field ins imm)) nops))])
+    (if (< nt nops)
+        (let ([nop (field (slice-ref code nt) op)])
+          (if (< nop 47)
+              (tail-dispatch BvVmOps nop nt sp1 code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
+              (begin (set-field! st err 1) (if (> sp1 0) (slice-ref stk (- sp1 1)) (bv-cell-null)))))
+        (if (> sp1 0) (slice-ref stk (- sp1 1)) (bv-cell-null)))))
+
+(define-fn (bv-op-and-sc [pc : u64] [sp : u64]
+                         [code : (Ref (Slice BvInstr nops))] [nops : u64]
+                         [lit-arr : (Ref (Slice BvCell nlits))] [nlits : u64]
+                         [c1 : (Ref (Slice BvCell nc1))] [nc1 : u64]
+                         [stk : (Mut (Slice BvCell sn))] [sn : u64]
+                         [st : (Mut BvEvalState)]
+                         [lslab : (Ref Bytes)] [r1-slab : (Ref Bytes)]
+                         [r2-cells : (Ref (Vec BvCell))] [r2-slab : (Ref Bytes)]
+                         [rids : (Ref BvRowids)]) -> BvCell
+  #:requires (and (< pc nops) (<= sp 32) (>= sn 32))
+  #:cc preserve-none
+  (let* ([ins     (slice-ref code pc)]
+         [top-idx (bv-sp-dec sp)]
+         [sc?     (if (and (> sp 0) (< top-idx 32))
+                      (let-view ([a (slice-at stk top-idx)])
+                        (and (!= (field a tag) 5)
+                             (not (with-view ([sc st -> scratch])
+                                    (bv-cell-truthy-ref a r1-slab lslab sc r2-slab)))))
+                      #f)]
+         [nt      (if sc?
+                      (begin
+                        (when (> sp 0) (slice-set! stk top-idx (bv-cell-int 0)))
+                        (bv-min-u64 (zext u64 (field ins imm)) nops))
+                      (+! pc 1))])
+    (if (< nt nops)
+        (let ([nop (field (slice-ref code nt) op)])
+          (if (< nop 47)
+              (tail-dispatch BvVmOps nop nt sp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
+              (begin (set-field! st err 1) (if (> sp 0) (slice-ref stk (- sp 1)) (bv-cell-null)))))
+        (if (> sp 0) (slice-ref stk (- sp 1)) (bv-cell-null)))))
+
+(define-fn (bv-op-and-fin [pc : u64] [sp : u64]
+                          [code : (Ref (Slice BvInstr nops))] [nops : u64]
+                          [lit-arr : (Ref (Slice BvCell nlits))] [nlits : u64]
+                          [c1 : (Ref (Slice BvCell nc1))] [nc1 : u64]
+                          [stk : (Mut (Slice BvCell sn))] [sn : u64]
+                          [st : (Mut BvEvalState)]
+                          [lslab : (Ref Bytes)] [r1-slab : (Ref Bytes)]
+                          [r2-cells : (Ref (Vec BvCell))] [r2-slab : (Ref Bytes)]
+                          [rids : (Ref BvRowids)]) -> BvCell
+  #:requires (and (< pc nops) (<= sp 32) (>= sn 32))
+  #:cc preserve-none
+  (let* ([sp1 (bv-sp-dec sp)]
+         [sp2 (bv-sp-dec sp1)]
+         [r   (if (and (>= sp 2) (< sp1 32) (< sp2 32))
+                  (let-view ([a (slice-at stk sp2)] [b (slice-at stk sp1)])
+                    (let ([bf (and (!= (field b tag) 5)
+                                   (not (with-view ([sc st -> scratch])
+                                          (bv-cell-truthy-ref b r1-slab lslab sc r2-slab))))])
+                      (cond
+                        [bf 0]
+                        [(or (= (field a tag) 5) (= (field b tag) 5)) -1]
+                        [else 1])))
+                  -1)]
+         [nsp (bv-sp-inc sp2)]
+         [npc (+! pc 1)])
+    (when (< sp2 32)
+      (if (< r 0)
+          (slice-set! stk sp2 (bv-cell-null))
+          (slice-set! stk sp2 (bv-cell-int r))))
+    (if (< npc nops)
+        (let ([nop (field (slice-ref code npc) op)])
+          (if (< nop 47)
+              (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
+              (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+        (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+
+(define-fn (bv-op-or-sc [pc : u64] [sp : u64]
+                        [code : (Ref (Slice BvInstr nops))] [nops : u64]
+                        [lit-arr : (Ref (Slice BvCell nlits))] [nlits : u64]
+                        [c1 : (Ref (Slice BvCell nc1))] [nc1 : u64]
+                        [stk : (Mut (Slice BvCell sn))] [sn : u64]
+                        [st : (Mut BvEvalState)]
+                        [lslab : (Ref Bytes)] [r1-slab : (Ref Bytes)]
+                        [r2-cells : (Ref (Vec BvCell))] [r2-slab : (Ref Bytes)]
+                        [rids : (Ref BvRowids)]) -> BvCell
+  #:requires (and (< pc nops) (<= sp 32) (>= sn 32))
+  #:cc preserve-none
+  (let* ([ins     (slice-ref code pc)]
+         [top-idx (bv-sp-dec sp)]
+         [sc?     (if (and (> sp 0) (< top-idx 32))
+                      (let-view ([a (slice-at stk top-idx)])
+                        (and (!= (field a tag) 5)
+                             (with-view ([sc st -> scratch])
+                               (bv-cell-truthy-ref a r1-slab lslab sc r2-slab))))
+                      #f)]
+         [nt      (if sc?
+                      (begin
+                        (when (> sp 0) (slice-set! stk top-idx (bv-cell-int 1)))
+                        (bv-min-u64 (zext u64 (field ins imm)) nops))
+                      (+! pc 1))])
+    (if (< nt nops)
+        (let ([nop (field (slice-ref code nt) op)])
+          (if (< nop 47)
+              (tail-dispatch BvVmOps nop nt sp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
+              (begin (set-field! st err 1) (if (> sp 0) (slice-ref stk (- sp 1)) (bv-cell-null)))))
+        (if (> sp 0) (slice-ref stk (- sp 1)) (bv-cell-null)))))
+
+(define-fn (bv-op-or-fin [pc : u64] [sp : u64]
+                         [code : (Ref (Slice BvInstr nops))] [nops : u64]
+                         [lit-arr : (Ref (Slice BvCell nlits))] [nlits : u64]
+                         [c1 : (Ref (Slice BvCell nc1))] [nc1 : u64]
+                         [stk : (Mut (Slice BvCell sn))] [sn : u64]
+                         [st : (Mut BvEvalState)]
+                         [lslab : (Ref Bytes)] [r1-slab : (Ref Bytes)]
+                         [r2-cells : (Ref (Vec BvCell))] [r2-slab : (Ref Bytes)]
+                         [rids : (Ref BvRowids)]) -> BvCell
+  #:requires (and (< pc nops) (<= sp 32) (>= sn 32))
+  #:cc preserve-none
+  (let* ([sp1 (bv-sp-dec sp)]
+         [sp2 (bv-sp-dec sp1)]
+         [r   (if (and (>= sp 2) (< sp1 32) (< sp2 32))
+                  (let-view ([a (slice-at stk sp2)] [b (slice-at stk sp1)])
+                    (let ([bt (and (!= (field b tag) 5)
+                                   (with-view ([sc st -> scratch])
+                                     (bv-cell-truthy-ref b r1-slab lslab sc r2-slab)))])
+                      (cond
+                        [bt 1]
+                        [(or (= (field a tag) 5) (= (field b tag) 5)) -1]
+                        [else 0])))
+                  -1)]
+         [nsp (bv-sp-inc sp2)]
+         [npc (+! pc 1)])
+    (when (< sp2 32)
+      (if (< r 0)
+          (slice-set! stk sp2 (bv-cell-null))
+          (slice-set! stk sp2 (bv-cell-int r))))
+    (if (< npc nops)
+        (let ([nop (field (slice-ref code npc) op)])
+          (if (< nop 47)
+              (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
+              (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+        (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+
+(define-fn (bv-op-dup [pc : u64] [sp : u64]
+                      [code : (Ref (Slice BvInstr nops))] [nops : u64]
+                      [lit-arr : (Ref (Slice BvCell nlits))] [nlits : u64]
+                      [c1 : (Ref (Slice BvCell nc1))] [nc1 : u64]
+                      [stk : (Mut (Slice BvCell sn))] [sn : u64]
+                      [st : (Mut BvEvalState)]
+                      [lslab : (Ref Bytes)] [r1-slab : (Ref Bytes)]
+                      [r2-cells : (Ref (Vec BvCell))] [r2-slab : (Ref Bytes)]
+                      [rids : (Ref BvRowids)]) -> BvCell
+  #:requires (and (< pc nops) (<= sp 32) (>= sn 32))
+  #:cc preserve-none
+  (let* ([top-idx (bv-sp-dec sp)]
+         [nsp     (bv-sp-inc sp)]
+         [npc     (+! pc 1)])
+    (when (< sp 32)
+      (if (> sp 0)
+          (slice-set! stk sp (slice-ref stk top-idx))
+          (slice-set! stk sp (bv-cell-null))))
+    (if (< npc nops)
+        (let ([nop (field (slice-ref code npc) op)])
+          (if (< nop 47)
+              (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
+              (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+        (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+
+(define-fn (bv-op-pop [pc : u64] [sp : u64]
+                      [code : (Ref (Slice BvInstr nops))] [nops : u64]
+                      [lit-arr : (Ref (Slice BvCell nlits))] [nlits : u64]
+                      [c1 : (Ref (Slice BvCell nc1))] [nc1 : u64]
+                      [stk : (Mut (Slice BvCell sn))] [sn : u64]
+                      [st : (Mut BvEvalState)]
+                      [lslab : (Ref Bytes)] [r1-slab : (Ref Bytes)]
+                      [r2-cells : (Ref (Vec BvCell))] [r2-slab : (Ref Bytes)]
+                      [rids : (Ref BvRowids)]) -> BvCell
+  #:requires (and (< pc nops) (<= sp 32) (>= sn 32))
+  #:cc preserve-none
+  (let* ([nsp (bv-sp-dec sp)]
+         [npc (+! pc 1)])
+    (if (< npc nops)
+        (let ([nop (field (slice-ref code npc) op)])
+          (if (< nop 47)
+              (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
+              (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+        (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+
+(define-fn (bv-op-func [pc : u64] [sp : u64]
+                       [code : (Ref (Slice BvInstr nops))] [nops : u64]
+                       [lit-arr : (Ref (Slice BvCell nlits))] [nlits : u64]
+                       [c1 : (Ref (Slice BvCell nc1))] [nc1 : u64]
+                       [stk : (Mut (Slice BvCell sn))] [sn : u64]
+                       [st : (Mut BvEvalState)]
+                       [lslab : (Ref Bytes)] [r1-slab : (Ref Bytes)]
+                       [r2-cells : (Ref (Vec BvCell))] [r2-slab : (Ref Bytes)]
+                       [rids : (Ref BvRowids)]) -> BvCell
+  #:requires (and (< pc nops) (<= sp 32) (>= sn 32))
+  #:cc preserve-none
+  (let* ([ins  (slice-ref code pc)]
+         [a8   (field ins a8)]
+         [b8   (field ins b8)]
+         [c8   (field ins c8)]
+         [argc (zext u64 a8)]
+         [base (bv-sp-sub sp argc)]
+         [res  (if (and (= argc 1) (>= b8 1) (<= b8 4) (< base sn))
+                   (bv-exec-unary! st b8 (slice-ref stk base) r1-slab lslab r2-slab)
+                   (bv-exec-func! st stk sn b8 argc c8 base r1-slab lslab r2-slab))]
+         [nsp  (bv-sp-inc base)]
+         [npc  (+! pc 1)])
+    (when (< base 32) (slice-set! stk base res))
+    (if (and (< npc nops) (= (field st err) 0))
+        (let ([nop (field (slice-ref code npc) op)])
+          (if (< nop 47)
+              (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
+              (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+        (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+
+(define-fn (bv-op-col1-cmp-lit [pc : u64] [sp : u64]
+                               [code : (Ref (Slice BvInstr nops))] [nops : u64]
+                               [lit-arr : (Ref (Slice BvCell nlits))] [nlits : u64]
+                               [c1 : (Ref (Slice BvCell nc1))] [nc1 : u64]
+                               [stk : (Mut (Slice BvCell sn))] [sn : u64]
+                               [st : (Mut BvEvalState)]
+                               [lslab : (Ref Bytes)] [r1-slab : (Ref Bytes)]
+                               [r2-cells : (Ref (Vec BvCell))] [r2-slab : (Ref Bytes)]
+                               [rids : (Ref BvRowids)]) -> BvCell
+  #:requires (and (< pc nops) (<= sp 32) (>= sn 32))
+  #:cc preserve-none
+  (let* ([ins (slice-ref code pc)]
+         [ci  (zext u64 (field ins c8))]
+         [li  (zext u64 (field ins imm))]
+         [a   (if (< ci nc1) (slice-ref c1 ci) (bv-cell-null))]
+         [b   (if (< li nlits) (slice-ref lit-arr li) (bv-cell-null))]
+         [r   (bv-exec-col1-cmp-lit! a b (field ins a8) (field ins b8) #f st r1-slab lslab r2-slab)]
+         [res (if (< r 0) (bv-cell-null) (bv-cell-int (sext i64 r)))]
+         [nsp (bv-sp-inc sp)]
+         [npc (+! pc 1)])
+    (when (< sp 32) (slice-set! stk sp res))
+    (if (and (< npc nops) (= (field st err) 0))
+        (let ([nop (field (slice-ref code npc) op)])
+          (if (< nop 47)
+              (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
+              (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+        (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+
+(define-fn (bv-op-col1-mod-lit [pc : u64] [sp : u64]
+                               [code : (Ref (Slice BvInstr nops))] [nops : u64]
+                               [lit-arr : (Ref (Slice BvCell nlits))] [nlits : u64]
+                               [c1 : (Ref (Slice BvCell nc1))] [nc1 : u64]
+                               [stk : (Mut (Slice BvCell sn))] [sn : u64]
+                               [st : (Mut BvEvalState)]
+                               [lslab : (Ref Bytes)] [r1-slab : (Ref Bytes)]
+                               [r2-cells : (Ref (Vec BvCell))] [r2-slab : (Ref Bytes)]
+                               [rids : (Ref BvRowids)]) -> BvCell
+  #:requires (and (< pc nops) (<= sp 32) (>= sn 32))
+  #:cc preserve-none
+  (let* ([ins (slice-ref code pc)]
+         [ci  (zext u64 (field ins a8))]
+         [dv  (sext i64 (field ins imm))]
+         [nsp (bv-sp-inc sp)]
+         [npc (+! pc 1)])
+    (when (< sp 32)
+      (if (and (< ci nc1) (!= dv 0))
+          (let-view ([a (slice-at c1 ci)])
+            (let ([ta (field a tag)])
+              (cond
+                [(= ta 1)
+                 (let ([av (field a ival)])
+                   (slice-set! stk sp (bv-cell-int (if (and (= av -9223372036854775808) (= dv -1)) 0 (rem av dv)))))]
+                [(= ta 5)
+                 (slice-set! stk sp (bv-cell-null))]
+                [else
+                 (slice-set! stk sp (with-view ([sc st -> scratch])
+                                      (bv-col1-mod-lit-slow a dv r1-slab lslab sc r2-slab)))])))
+          (slice-set! stk sp (bv-cell-null))))
+    (if (< npc nops)
+        (let ([nop (field (slice-ref code npc) op)])
+          (if (< nop 47)
+              (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
+              (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+        (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
+
+;; Cold / secondary opcodes (keeps hot handler register pressure minimal!)
+(define-fn (bv-op-slow [pc : u64] [sp : u64]
+                       [code : (Ref (Slice BvInstr nops))] [nops : u64]
+                       [lit-arr : (Ref (Slice BvCell nlits))] [nlits : u64]
+                       [c1 : (Ref (Slice BvCell nc1))] [nc1 : u64]
+                       [stk : (Mut (Slice BvCell sn))] [sn : u64]
+                       [st : (Mut BvEvalState)]
+                       [lslab : (Ref Bytes)] [r1-slab : (Ref Bytes)]
+                       [r2-cells : (Ref (Vec BvCell))] [r2-slab : (Ref Bytes)]
+                       [rids : (Ref BvRowids)]) -> BvCell
+  #:requires (and (< pc nops) (<= sp 32) (>= sn 32))
+  #:cc preserve-none
+  #:inline never
+  (let* ([ins (slice-ref code pc)]
+         [op  (field ins op)]
+         [a8  (field ins a8)]
+         [b8  (field ins b8)]
+         [c8  (field ins c8)]
+         [imm (field ins imm)])
+    (var ([npc : u64 (+! pc 1)]
+          [nsp : u64 sp])
+      (switch op
+        [OP_COL2
+         (let* ([idx (zext u64 imm)]
+                [v   (vec-with-slice #:types (BvCell BvCell) r2-cells
+                       (lambda ([c2 : (Ref (Slice BvCell nc2))] [nc2 : u64])
+                         (if (< idx nc2)
+                             (let ([v0 (slice-ref c2 idx)])
+                               (if (or (= (field v0 tag) 3) (= (field v0 tag) 4))
+                                   (BvCell (field v0 tag) 3 0 0 (BvNum #:ival 0) (field v0 off) (field v0 len))
+                                   v0))
+                             (bv-cell-null))))])
+           (when (< sp 32) (slice-set! stk sp v))
+           (set! nsp (bv-sp-inc sp)))]
+
+        [OP_ROWID1
+         (let ([v (if (field rids r1-has) (bv-cell-int (field rids r1-rowid)) (bv-cell-null))])
+           (when (< sp 32) (slice-set! stk sp v))
+           (set! nsp (bv-sp-inc sp)))]
+
+        [OP_ROWID2
+         (let ([v (if (field rids r2-has) (bv-cell-int (field rids r2-rowid)) (bv-cell-null))])
+           (when (< sp 32) (slice-set! stk sp v))
+           (set! nsp (bv-sp-inc sp)))]
+
+        [OP_COL1_LIKE_LIT
+         (let* ([ci  (zext u64 c8)]
+                [li  (zext u64 imm)]
+                [a   (if (< ci nc1) (slice-ref c1 ci) (bv-cell-null))]
+                [b   (if (< li nlits) (slice-ref lit-arr li) (bv-cell-null))]
+                [r   (bv-exec-col1-like-lit! a b (!= a8 0) #f st r1-slab lslab)]
+                [res (if (< r 0) (bv-cell-null) (bv-cell-int (sext i64 r)))])
+           (when (< sp 32) (slice-set! stk sp res))
+           (set! nsp (bv-sp-inc sp)))]
+
+        [OP_COL1_MOD_EQ_LIT
+         (let* ([ci  (zext u64 a8)]
+                [di  (zext u64 b8)]
+                [ei  (zext u64 c8)]
+                [a   (if (< ci nc1) (slice-ref c1 ci) (bv-cell-null))]
+                [dc  (if (< di nlits) (slice-ref lit-arr di) (bv-cell-int 1))]
+                [ec  (if (< ei nlits) (slice-ref lit-arr ei) (bv-cell-int 0))]
+                [r   (bv-exec-col1-mod-eq-lit! a dc ec st r1-slab lslab r2-slab)]
+                [res (if (< r 0) (bv-cell-null) (bv-cell-int (sext i64 r)))])
+           (when (< sp 32) (slice-set! stk sp res))
+           (set! nsp (bv-sp-inc sp)))]
+
+        [OP_IS
+         (let* ([sp1 (bv-sp-dec sp)]
+                [b   (if (> sp 0) (slice-ref stk sp1) (bv-cell-null))]
+                [sp2 (bv-sp-dec sp1)]
+                [a   (if (> sp1 0) (slice-ref stk sp2) (bv-cell-null))]
+                [eq  (cond
+                       [(and (= (field a tag) 5) (= (field b tag) 5)) #t]
+                       [(or (= (field a tag) 5) (= (field b tag) 5)) #f]
+                       [else (with-view #:mut ([sc st -> scratch])
+                               (= (bv-cell-cmp-aff a a8 b b8 c8 sc r1-slab lslab r2-slab) 0))])]
+                [res (bv-cell-int (if (if (!= imm 0) (not eq) eq) 1 0))])
+           (when (< sp2 32) (slice-set! stk sp2 res))
+           (set! nsp (bv-sp-inc sp2)))]
+
+        [(OP_BITAND OP_BITOR OP_LSHIFT OP_RSHIFT)
+         (let* ([sp1 (bv-sp-dec sp)]
+                [b   (if (> sp 0) (slice-ref stk sp1) (bv-cell-null))]
+                [sp2 (bv-sp-dec sp1)]
+                [a   (if (> sp1 0) (slice-ref stk sp2) (bv-cell-null))]
+                [res (if (or (= (field a tag) 5) (= (field b tag) 5))
+                         (bv-cell-null)
+                         (with-view ([sc st -> scratch])
+                           (let ([av (bv-cell-to-i64 a r1-slab lslab sc r2-slab)]
+                                 [bv (bv-cell-to-i64 b r1-slab lslab sc r2-slab)])
+                             (bv-bitwise op av bv))))])
+           (when (< sp2 32) (slice-set! stk sp2 res))
+           (set! nsp (bv-sp-inc sp2)))]
+
+        [OP_CONCAT
+         (let* ([sp1 (bv-sp-dec sp)]
+                [b   (if (> sp 0) (slice-ref stk sp1) (bv-cell-null))]
+                [sp2 (bv-sp-dec sp1)]
+                [a   (if (> sp1 0) (slice-ref stk sp2) (bv-cell-null))])
+           (if (or (= (field a tag) 5) (= (field b tag) 5))
+               (when (< sp2 32) (slice-set! stk sp2 (bv-cell-null)))
+               (let ([res
+                      (with-view #:mut ([sc st -> scratch])
+                        (let* ([ta  (bv-cell-ensure-text! a sc)]
+                               [tb  (bv-cell-ensure-text! b sc)]
+                               [la  (field ta len)]
+                               [lb  (field tb len)])
+                          (if (or (> la (BV_MAX_LEN)) (> lb (- (BV_MAX_LEN) la)))
+                              (BvCell 5 255 0 0 (BvNum #:ival 0) 0 0)
+                              (let ([off0 (bytes-len sc)])
+                                (bv-append-cell-raw! sc ta r1-slab lslab r2-slab)
+                                (bv-append-cell-raw! sc tb r1-slab lslab r2-slab)
+                                (bytes-push! sc 0)
+                                (bv-cell-text 2 off0 (+ la lb))))))])
+                 (if (and (= (field res tag) 5) (= (field res slab-id) 255))
+                     (begin
+                       (set-field! st err 18)
+                       (when (< sp2 32) (slice-set! stk sp2 (bv-cell-null))))
+                     (when (< sp2 32) (slice-set! stk sp2 res)))))
+           (set! nsp (bv-sp-inc sp2)))]
+
+        [OP_NEG
+         (let* ([sp1 (bv-sp-dec sp)]
+                [a   (if (> sp 0) (slice-ref stk sp1) (bv-cell-null))]
+                [res (cond
+                       [(= (field a tag) 5) a]
+                       [(= (field a tag) 1) (bv-negate-int (field a ival))]
+                       [else
+                        (with-view ([sc st -> scratch])
+                          (if (bv-cell-is-float-arith? a r1-slab lslab sc r2-slab)
+                              (bv-cell-real (fneg (bv-cell-to-f64 a r1-slab lslab sc r2-slab)))
+                              (bv-negate-int (bv-cell-to-i64 a r1-slab lslab sc r2-slab))))])])
+           (when (< sp1 32) (slice-set! stk sp1 res))
+           (set! nsp (bv-sp-inc sp1)))]
+
+        [OP_UPLUS (void)]
+
+        [OP_BITNOT
+         (let* ([sp1 (bv-sp-dec sp)]
+                [a   (if (> sp 0) (slice-ref stk sp1) (bv-cell-null))]
+                [res (if (= (field a tag) 5)
+                         a
+                         (let ([v (with-view ([sc st -> scratch])
+                                    (bv-cell-to-i64 a r1-slab lslab sc r2-slab))])
+                           (bv-cell-int (bitnot v))))])
+           (when (< sp1 32) (slice-set! stk sp1 res))
+           (set! nsp (bv-sp-inc sp1)))]
+
+        [OP_NOT
+         (let* ([sp1 (bv-sp-dec sp)]
+                [a   (if (> sp 0) (slice-ref stk sp1) (bv-cell-null))]
+                [res (if (= (field a tag) 5)
+                         a
+                         (let ([ok (with-view ([sc st -> scratch])
+                                     (bv-cell-truthy? a r1-slab lslab sc r2-slab))])
+                           (bv-cell-int (if ok 0 1))))])
+           (when (< sp1 32) (slice-set! stk sp1 res))
+           (set! nsp (bv-sp-inc sp1)))]
+
+        [OP_IS_NULL
+         (let* ([sp1  (bv-sp-dec sp)]
+                [a    (if (> sp 0) (slice-ref stk sp1) (bv-cell-null))]
+                [is-n (= (field a tag) 5)]
+                [res  (bv-cell-int (if (if (!= a8 0) (not is-n) is-n) 1 0))])
+           (when (< sp1 32) (slice-set! stk sp1 res))
+           (set! nsp (bv-sp-inc sp1)))]
+
+        [OP_CAST
+         (let* ([sp1 (bv-sp-dec sp)]
+                [a   (if (> sp 0) (slice-ref stk sp1) (bv-cell-null))]
+                [res (with-view #:mut ([sc st -> scratch])
+                       (bv-exec-cast! a a8 sc r1-slab lslab r2-slab))])
+           (when (< sp1 32) (slice-set! stk sp1 res))
+           (set! nsp (bv-sp-inc sp1)))]
+
+        [OP_LIKE
+         (let* ([sp-e  (bv-sp-dec-if sp c8)]
+                [esc-v (if (and (!= c8 0) (> sp 0)) (slice-ref stk sp-e) (bv-cell-null))]
+                [sp-p  (bv-sp-dec sp-e)]
+                [pat-v (if (> sp-e 0) (slice-ref stk sp-p) (bv-cell-null))]
+                [sp-s  (bv-sp-dec sp-p)]
+                [str-v (if (> sp-p 0) (slice-ref stk sp-s) (bv-cell-null))]
+                [res   (if (and (!= c8 0) (= (field esc-v tag) 5))
+                           (bv-cell-null)
+                           (let ([esc-ch : i32
+                                  (if (!= c8 0)
+                                      (with-view #:mut ([sc st -> scratch])
+                                        (let ([et (bv-cell-ensure-text! esc-v sc)])
+                                          (if (!= (field et len) 1)
+                                              -2
+                                              (let ([esid (field et slab-id)] [eo (field et off)])
+                                                (zext i32 (cond
+                                                            [(= esid 0) (bytes-get r1-slab eo)]
+                                                            [(= esid 1) (bytes-get lslab eo)]
+                                                            [(= esid 2) (bytes-get sc eo)]
+                                                            [else       (bytes-get r2-slab eo)]))))))
+                                      -1)])
+                             (cond
+                               [(= esc-ch -2)
+                                (set-field! st err 1)
+                                (bv-cell-null)]
+                               [(or (= (field str-v tag) 5) (= (field pat-v tag) 5))
+                                (bv-cell-null)]
+                               [else
+                                (let ([m (with-view #:mut ([sc st -> scratch])
+                                           (let* ([sv (bv-cell-ensure-text! str-v sc)]
+                                                  [pv (bv-cell-ensure-text! pat-v sc)]
+                                                  [ss (field sv slab-id)] [so (field sv off)] [sl (field sv len)]
+                                                  [ps (field pv slab-id)] [po (field pv off)] [pl (field pv len)])
+                                             (cond
+                                               [(= ss 0)
+                                                (cond [(= ps 0) (bv-like-bytes r1-slab so sl r1-slab po pl esc-ch)]
+                                                      [(= ps 1) (bv-like-bytes r1-slab so sl lslab po pl esc-ch)]
+                                                      [(= ps 2) (bv-like-bytes r1-slab so sl sc po pl esc-ch)]
+                                                      [else     (bv-like-bytes r1-slab so sl r2-slab po pl esc-ch)])]
+                                               [(= ss 1)
+                                                (cond [(= ps 0) (bv-like-bytes lslab so sl r1-slab po pl esc-ch)]
+                                                      [(= ps 1) (bv-like-bytes lslab so sl lslab po pl esc-ch)]
+                                                      [(= ps 2) (bv-like-bytes lslab so sl sc po pl esc-ch)]
+                                                      [else     (bv-like-bytes lslab so sl r2-slab po pl esc-ch)])]
+                                               [(= ss 2)
+                                                (cond [(= ps 0) (bv-like-bytes sc so sl r1-slab po pl esc-ch)]
+                                                      [(= ps 1) (bv-like-bytes sc so sl lslab po pl esc-ch)]
+                                                      [(= ps 2) (bv-like-bytes sc so sl sc po pl esc-ch)]
+                                                      [else     (bv-like-bytes sc so sl r2-slab po pl esc-ch)])]
+                                               [else
+                                                (cond [(= ps 0) (bv-like-bytes r2-slab so sl r1-slab po pl esc-ch)]
+                                                      [(= ps 1) (bv-like-bytes r2-slab so sl lslab po pl esc-ch)]
+                                                      [(= ps 2) (bv-like-bytes r2-slab so sl sc po pl esc-ch)]
+                                                      [else     (bv-like-bytes r2-slab so sl r2-slab po pl esc-ch)])])))])
+                                  (bv-cell-int (if (if (!= a8 0) (not m) m) 1 0)))])))])
+           (when (< sp-s 32) (slice-set! stk sp-s res))
+           (set! nsp (bv-sp-inc sp-s)))]
+
+        [OP_BETWEEN
+         (let* ([sp1     (bv-sp-dec sp)]
+                [hi      (if (> sp 0) (slice-ref stk sp1) (bv-cell-null))]
+                [sp2     (bv-sp-dec sp1)]
+                [lo      (if (> sp1 0) (slice-ref stk sp2) (bv-cell-null))]
+                [sp3     (bv-sp-dec sp2)]
+                [x       (if (> sp2 0) (slice-ref stk sp3) (bv-cell-null))]
+                [neg     (!= (bitand imm 1) 0)]
+                [aff-hi  (trunc u8 (bitand (shr (zext u32 imm) 1) 7))]
+                [coll-hi (trunc u8 (bitand (shr (zext u32 imm) 8) 255))]
+                [ge-st   (if (or (= (field x tag) 5) (= (field lo tag) 5))
+                             -1
+                             (if (with-view #:mut ([sc st -> scratch])
+                                   (>= (bv-cell-cmp-aff x a8 lo b8 c8 sc r1-slab lslab r2-slab) 0))
+                                 1 0))]
+                [le-st   (if (or (= (field x tag) 5) (= (field hi tag) 5))
+                             -1
+                             (if (with-view #:mut ([sc st -> scratch])
+                                   (<= (bv-cell-cmp-aff x a8 hi aff-hi coll-hi sc r1-slab lslab r2-slab) 0))
+                                 1 0))]
+                [res     (cond
+                           [(or (= ge-st 0) (= le-st 0)) (bv-cell-int (if neg 1 0))]
+                           [(and (= ge-st 1) (= le-st 1)) (bv-cell-int (if neg 0 1))]
+                           [else (bv-cell-null)])])
+           (when (< sp3 32) (slice-set! stk sp3 res))
+           (set! nsp (bv-sp-inc sp3)))]
+
+        [OP_IN_START
+         (let* ([top-idx (bv-sp-dec sp)]
+                [lhs     (if (> sp 0) (slice-ref stk top-idx) (bv-cell-null))])
+           (if (= (field lhs tag) 5)
+               (set! npc (bv-min-u64 (zext u64 imm) nops))
+               (begin
+                 (when (< sp 32) (slice-set! stk sp (bv-cell-int 0)))
+                 (set! nsp (bv-sp-inc sp)))))]
+
+        [OP_IN_CHECK
+         (let* ([sp1      (bv-sp-dec sp)]
+                [item     (if (> sp 0) (slice-ref stk sp1) (bv-cell-null))]
+                [sp2      (bv-sp-dec sp1)]
+                [saw-null (if (> sp1 0) (slice-ref stk sp2) (bv-cell-int 0))]
+                [lhs-idx  (bv-sp-dec sp2)]
+                [lhs      (if (> sp2 0) (slice-ref stk lhs-idx) (bv-cell-null))])
+           (if (= (field item tag) 5)
+               (begin
+                 (when (< sp2 32) (slice-set! stk sp2 (bv-cell-int 1)))
+                 (set! nsp (bv-sp-inc sp2)))
+               (let ([eq (with-view #:mut ([sc st -> scratch])
+                           (= (bv-cell-cmp-aff lhs a8 item b8 c8 sc r1-slab lslab r2-slab) 0))])
+                 (if eq
+                     (begin
+                       (set! npc (bv-min-u64 (zext u64 imm) nops))
+                       (set! nsp lhs-idx))
+                     (begin
+                       (when (< sp2 32) (slice-set! stk sp2 saw-null))
+                       (set! nsp (bv-sp-inc sp2)))))))]
+
+        [OP_IN_END
+         (let* ([sp1      (bv-sp-dec sp)]
+                [saw-null (if (> sp 0) (slice-ref stk sp1) (bv-cell-int 0))]
+                [sp2      (bv-sp-dec sp1)]
+                [res      (if (!= (field saw-null ival) 0)
+                              (bv-cell-null)
+                              (bv-cell-int (if (!= a8 0) 1 0)))])
+           (when (< sp2 32) (slice-set! stk sp2 res))
+           (set! nsp (bv-sp-inc sp2)))]
+
+        [else
+         (set-field! st err 1)
+         (set! npc nops)])
+      (let ([fpc npc] [fsp (bv-min-u64 nsp 32)])
+        (if (and (< fpc nops) (= (field st err) 0))
+            (let ([nop (field (slice-ref code fpc) op)])
+              (if (< nop 47)
+                  (tail-dispatch BvVmOps nop fpc fsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
+                  (begin (set-field! st err 1) (if (> fsp 0) (slice-ref stk (- fsp 1)) (bv-cell-null)))))
+            (if (> fsp 0) (slice-ref stk (- fsp 1)) (bv-cell-null)))))))
+
+;; 47-entry direct-threaded opcode table (indices 0..46 matching OP_* dense constants)
+(define-dispatch-table BvVmOps
+  #:cc preserve-none
+  (bv-op-slow           ;; 0:  invalid
+   bv-op-lit            ;; 1:  OP_LIT
+   bv-op-col1           ;; 2:  OP_COL1
+   bv-op-slow           ;; 3:  OP_COL2
+   bv-op-slow           ;; 4:  OP_ROWID1
+   bv-op-slow           ;; 5:  OP_ROWID2
+   bv-op-slow           ;; 6:  OP_NEG
+   bv-op-slow           ;; 7:  OP_UPLUS
+   bv-op-slow           ;; 8:  OP_BITNOT
+   bv-op-slow           ;; 9:  OP_NOT
+   bv-op-slow           ;; 10: OP_IS_NULL
+   bv-op-slow           ;; 11: OP_CAST
+   bv-op-add            ;; 12: OP_ADD
+   bv-op-sub            ;; 13: OP_SUB
+   bv-op-mul            ;; 14: OP_MUL
+   bv-op-div            ;; 15: OP_DIV
+   bv-op-rem            ;; 16: OP_REM
+   bv-op-slow           ;; 17: OP_BITAND
+   bv-op-slow           ;; 18: OP_BITOR
+   bv-op-slow           ;; 19: OP_LSHIFT
+   bv-op-slow           ;; 20: OP_RSHIFT
+   bv-op-slow           ;; 21: OP_CONCAT
+   bv-op-cmp            ;; 22: OP_EQ
+   bv-op-cmp            ;; 23: OP_NE
+   bv-op-cmp            ;; 24: OP_LT
+   bv-op-cmp            ;; 25: OP_LE
+   bv-op-cmp            ;; 26: OP_GT
+   bv-op-cmp            ;; 27: OP_GE
+   bv-op-slow           ;; 28: OP_IS
+   bv-op-jmp            ;; 29: OP_JMP
+   bv-op-jmp-if-false   ;; 30: OP_JMP_IF_FALSE
+   bv-op-and-sc         ;; 31: OP_AND_SC
+   bv-op-and-fin        ;; 32: OP_AND_FIN
+   bv-op-or-sc          ;; 33: OP_OR_SC
+   bv-op-or-fin         ;; 34: OP_OR_FIN
+   bv-op-dup            ;; 35: OP_DUP
+   bv-op-pop            ;; 36: OP_POP
+   bv-op-slow           ;; 37: OP_LIKE
+   bv-op-slow           ;; 38: OP_BETWEEN
+   bv-op-slow           ;; 39: OP_IN_START
+   bv-op-slow           ;; 40: OP_IN_CHECK
+   bv-op-slow           ;; 41: OP_IN_END
+   bv-op-func           ;; 42: OP_FUNC
+   bv-op-col1-cmp-lit   ;; 43: OP_COL1_CMP_LIT
+   bv-op-slow           ;; 44: OP_COL1_LIKE_LIT
+   bv-op-slow           ;; 45: OP_COL1_MOD_EQ_LIT
+   bv-op-col1-mod-lit)) ;; 46: OP_COL1_MOD_LIT
+
 (define-fn (bv-eval-vm! [prog : (Ref BvExprProg)]
                           [st : (Mut BvEvalState)]
                           [stk : (Mut (Slice BvCell sn))] [sn : u64]
@@ -2319,8 +3393,8 @@
               [lslab prog -> lit-slab])
       (vec-with-slice #:types (BvInstr BvCell) ops
         (lambda ([code : (Ref (Slice BvInstr nops))] [nops : u64])
-          ;; Fast 1-instruction superinstruction bypass (`op 73`: `COL1 % i32_lit` — e.g. V12 `b % 1000`!)
-          (if (and (= nops 1) (= (field (slice-ref code 0) op) 73))
+          ;; Fast 1-instruction superinstruction bypass (`OP_COL1_MOD_LIT`: `COL1 % i32_lit` — e.g. V12 `b % 1000`!)
+          (if (and (= nops 1) (= (field (slice-ref code 0) op) OP_COL1_MOD_LIT))
               (let* ([ins (slice-ref code 0)]
                      [ci  (zext u64 (field ins a8))]
                      [dv  (sext i64 (field ins imm))]
@@ -2340,511 +3414,22 @@
                        (if (bv-cell-is-float-arith? a r1-slab lslab sc r2-slab)
                            (bv-cell-real (i64->f64 rv))
                            (bv-cell-int rv))))]))
-          (vec-with-slice #:types (BvCell BvCell) lits
-            (lambda ([lit-arr : (Ref (Slice BvCell nlits))] [nlits : u64])
-              (vec-with-slice #:types (BvCell BvCell) r1-cells
-                (lambda ([c1 : (Ref (Slice BvCell nc1))] [nc1 : u64])
-                  (vec-with-slice #:types (BvCell BvCell) r2-cells
-                    (lambda ([c2 : (Ref (Slice BvCell nc2))] [nc2 : u64])
-                      (loop ([pc : u64 0] [sp : u64 0]) #:invariant (and (<= pc nops) (<= sp 32))
-                        (if (or (>= pc nops) (!= (field st err) 0))
-                            (if (> sp 0) (slice-ref stk (- sp 1)) (bv-cell-null))
-                            (let* ([ins (slice-ref code pc)]
-                                   [op  (field ins op)]
-                                   [a8  (field ins a8)]
-                                   [b8  (field ins b8)]
-                                   [c8  (field ins c8)]
-                                   [imm (field ins imm)])
-                              (cond
-                                ;; ---- Loads ----
-                                [(= op 2) ; BVOP_COL1
-                                 (let* ([idx (zext u64 imm)]
-                                        [v   (if (< idx nc1) (slice-ref c1 idx) (bv-cell-null))]
-                                        [nsp (bv-sp-inc sp)])
-                                   (when (< sp 32) (slice-set! stk sp v))
-                                   (recur (+! pc 1) nsp))]
-
-                                [(= op 1) ; BVOP_LIT
-                                 (let* ([idx (zext u64 imm)]
-                                        [v   (if (< idx nlits) (slice-ref lit-arr idx) (bv-cell-null))]
-                                        [nsp (bv-sp-inc sp)])
-                                   (when (< sp 32) (slice-set! stk sp v))
-                                   (recur (+! pc 1) nsp))]
-
-                                [(= op 3) ; BVOP_COL2
-                                 (let* ([idx (zext u64 imm)]
-                                        [v   (if (< idx nc2)
-                                                 (let ([v0 (slice-ref c2 idx)])
-                                                   (if (or (= (field v0 tag) 3) (= (field v0 tag) 4))
-                                                       (BvCell (field v0 tag) 3 0 0 0 0.0 (field v0 off) (field v0 len))
-                                                       v0))
-                                                 (bv-cell-null))]
-                                        [nsp (bv-sp-inc sp)])
-                                   (when (< sp 32) (slice-set! stk sp v))
-                                   (recur (+! pc 1) nsp))]
-
-                                [(= op 4) ; BVOP_ROWID1
-                                 (let ([v   (if r1-has-rowid (bv-cell-int r1-rowid) (bv-cell-null))]
-                                       [nsp (bv-sp-inc sp)])
-                                   (when (< sp 32) (slice-set! stk sp v))
-                                   (recur (+! pc 1) nsp))]
-
-                                [(= op 5) ; BVOP_ROWID2
-                                 (let ([v   (if r2-has-rowid (bv-cell-int r2-rowid) (bv-cell-null))]
-                                       [nsp (bv-sp-inc sp)])
-                                   (when (< sp 32) (slice-set! stk sp v))
-                                   (recur (+! pc 1) nsp))]
-
-                                ;; ---- Fused Superinstructions (70..72) ----
-                                [(= op 70) ; BVOP_COL1_CMP_LIT
-                                 (let* ([ci  (zext u64 c8)]
-                                        [li  (zext u64 imm)]
-                                        [a   (if (< ci nc1) (slice-ref c1 ci) (bv-cell-null))]
-                                        [b   (if (< li nlits) (slice-ref lit-arr li) (bv-cell-null))]
-                                        [r   (bv-exec-col1-cmp-lit! a b a8 b8 #f st r1-slab lslab r2-slab)]
-                                        [res (if (< r 0) (bv-cell-null) (bv-cell-int (sext i64 r)))]
-                                        [nsp (bv-sp-inc sp)])
-                                   (when (< sp 32) (slice-set! stk sp res))
-                                   (recur (+! pc 1) nsp))]
-
-                                [(= op 71) ; BVOP_COL1_LIKE_LIT
-                                 (let* ([ci  (zext u64 c8)]
-                                        [li  (zext u64 imm)]
-                                        [a   (if (< ci nc1) (slice-ref c1 ci) (bv-cell-null))]
-                                        [b   (if (< li nlits) (slice-ref lit-arr li) (bv-cell-null))]
-                                        [r   (bv-exec-col1-like-lit! a b (!= a8 0) #f st r1-slab lslab)]
-                                        [res (if (< r 0) (bv-cell-null) (bv-cell-int (sext i64 r)))]
-                                        [nsp (bv-sp-inc sp)])
-                                   (when (< sp 32) (slice-set! stk sp res))
-                                   (recur (+! pc 1) nsp))]
-
-                                [(= op 72) ; BVOP_COL1_MOD_EQ_LIT
-                                 (let* ([ci  (zext u64 a8)]
-                                        [di  (zext u64 b8)]
-                                        [ei  (zext u64 c8)]
-                                        [a   (if (< ci nc1) (slice-ref c1 ci) (bv-cell-null))]
-                                        [dc  (if (< di nlits) (slice-ref lit-arr di) (bv-cell-int 1))]
-                                        [ec  (if (< ei nlits) (slice-ref lit-arr ei) (bv-cell-int 0))]
-                                        [r   (bv-exec-col1-mod-eq-lit! a dc ec st r1-slab lslab r2-slab)]
-                                        [res (if (< r 0) (bv-cell-null) (bv-cell-int (sext i64 r)))]
-                                        [nsp (bv-sp-inc sp)])
-                                   (when (< sp 32) (slice-set! stk sp res))
-                                   (recur (+! pc 1) nsp))]
-
-                                ;; ---- Comparisons (30..35) ----
-                                [(and (>= op 30) (<= op 35))
-                                 (let* ([sp1 (bv-sp-dec sp)]
-                                        [b   (if (> sp 0) (slice-ref stk sp1) (bv-cell-null))]
-                                        [sp2 (bv-sp-dec sp1)]
-                                        [a   (if (> sp1 0) (slice-ref stk sp2) (bv-cell-null))]
-                                        [res (if (or (= (field a tag) 5) (= (field b tag) 5))
-                                                 (bv-cell-null)
-                                                 (let ([cmp (with-view #:mut ([sc st -> scratch])
-                                                              (bv-cell-cmp-aff a a8 b b8 c8 sc r1-slab lslab r2-slab))])
-                                                   (let ([ok (cond
-                                                               [(= op 30) (= cmp 0)]
-                                                               [(= op 31) (!= cmp 0)]
-                                                               [(= op 32) (< cmp 0)]
-                                                               [(= op 33) (<= cmp 0)]
-                                                               [(= op 34) (> cmp 0)]
-                                                               [else      (>= cmp 0)])])
-                                                     (bv-cell-int (if ok 1 0)))))])
-                                   (when (< sp2 32) (slice-set! stk sp2 res))
-                                   (let ([nsp (bv-sp-inc sp2)])
-                                     (recur (+! pc 1) nsp)))]
-
-                                [(= op 36) ; BVOP_IS / BVOP_IS_NOT
-                                 (let* ([sp1 (bv-sp-dec sp)]
-                                        [b   (if (> sp 0) (slice-ref stk sp1) (bv-cell-null))]
-                                        [sp2 (bv-sp-dec sp1)]
-                                        [a   (if (> sp1 0) (slice-ref stk sp2) (bv-cell-null))]
-                                        [eq  (cond
-                                               [(and (= (field a tag) 5) (= (field b tag) 5)) #t]
-                                               [(or (= (field a tag) 5) (= (field b tag) 5)) #f]
-                                               [else (with-view #:mut ([sc st -> scratch])
-                                                       (= (bv-cell-cmp-aff a a8 b b8 c8 sc r1-slab lslab r2-slab) 0))])]
-                                        [res (bv-cell-int (if (if (!= imm 0) (not eq) eq) 1 0))])
-                                   (when (< sp2 32) (slice-set! stk sp2 res))
-                                   (let ([nsp (bv-sp-inc sp2)])
-                                     (recur (+! pc 1) nsp)))]
-
-                                ;; ---- Arithmetic (20..24) ----
-                                [(and (>= op 20) (<= op 24))
-                                 (let* ([sp1 (bv-sp-dec sp)]
-                                        [b   (if (> sp 0) (slice-ref stk sp1) (bv-cell-null))]
-                                        [sp2 (bv-sp-dec sp1)]
-                                        [a   (if (> sp1 0) (slice-ref stk sp2) (bv-cell-null))]
-                                        [res (with-view ([sc st -> scratch])
-                                               (bv-cell-arithmetic op a b r1-slab lslab sc r2-slab))])
-                                   (when (< sp2 32) (slice-set! stk sp2 res))
-                                   (let ([nsp (bv-sp-inc sp2)])
-                                     (recur (+! pc 1) nsp)))]
-
-                                ;; ---- Bitwise (25..28) ----
-                                [(and (>= op 25) (<= op 28))
-                                 (let* ([sp1 (bv-sp-dec sp)]
-                                        [b   (if (> sp 0) (slice-ref stk sp1) (bv-cell-null))]
-                                        [sp2 (bv-sp-dec sp1)]
-                                        [a   (if (> sp1 0) (slice-ref stk sp2) (bv-cell-null))]
-                                        [res (if (or (= (field a tag) 5) (= (field b tag) 5))
-                                                 (bv-cell-null)
-                                                 (with-view ([sc st -> scratch])
-                                                   (let ([av (bv-cell-to-i64 a r1-slab lslab sc r2-slab)]
-                                                         [bv (bv-cell-to-i64 b r1-slab lslab sc r2-slab)])
-                                                     (bv-bitwise op av bv))))])
-                                   (when (< sp2 32) (slice-set! stk sp2 res))
-                                   (let ([nsp (bv-sp-inc sp2)])
-                                     (recur (+! pc 1) nsp)))]
-
-                                ;; ---- Concat `||` (29) ----
-                                [(= op 29)
-                                 (let* ([sp1 (bv-sp-dec sp)]
-                                        [b   (if (> sp 0) (slice-ref stk sp1) (bv-cell-null))]
-                                        [sp2 (bv-sp-dec sp1)]
-                                        [a   (if (> sp1 0) (slice-ref stk sp2) (bv-cell-null))]
-                                        [nsp (bv-sp-inc sp2)])
-                                   (if (or (= (field a tag) 5) (= (field b tag) 5))
-                                       (begin
-                                         (when (< sp2 32) (slice-set! stk sp2 (bv-cell-null)))
-                                         (recur (+! pc 1) nsp))
-                                       (let ([res
-                                              (with-view #:mut ([sc st -> scratch])
-                                                (let* ([ta  (bv-cell-ensure-text! a sc)]
-                                                       [tb  (bv-cell-ensure-text! b sc)]
-                                                       [la  (field ta len)]
-                                                       [lb  (field tb len)])
-                                                  (if (or (> la (BV_MAX_LEN)) (> lb (- (BV_MAX_LEN) la)))
-                                                      (BvCell 5 255 0 0 0 0.0 0 0)
-                                                      (let ([off0 (bytes-len sc)])
-                                                        (bv-append-cell-raw! sc ta r1-slab lslab r2-slab)
-                                                        (bv-append-cell-raw! sc tb r1-slab lslab r2-slab)
-                                                        (bytes-push! sc 0)
-                                                        (bv-cell-text 2 off0 (+ la lb))))))])
-                                         (if (and (= (field res tag) 5) (= (field res slab-id) 255))
-                                             (begin
-                                               (set-field! st err 18)
-                                               (when (< sp2 32) (slice-set! stk sp2 (bv-cell-null)))
-                                               (recur (+! pc 1) nsp))
-                                             (begin
-                                               (when (< sp2 32) (slice-set! stk sp2 res))
-                                               (recur (+! pc 1) nsp))))))]
-
-                                ;; ---- Unary (10..15) ----
-                                [(= op 10) ; BVOP_NEG
-                                 (let* ([sp1 (bv-sp-dec sp)]
-                                        [a   (if (> sp 0) (slice-ref stk sp1) (bv-cell-null))]
-                                        [res (cond
-                                               [(= (field a tag) 5) a]
-                                               [(= (field a tag) 1)
-                                                (bv-negate-int (field a ival))]
-                                               [else
-                                                (with-view ([sc st -> scratch])
-                                                  (if (bv-cell-is-float-arith? a r1-slab lslab sc r2-slab)
-                                                      (bv-cell-real (fneg (bv-cell-to-f64 a r1-slab lslab sc r2-slab)))
-                                                      (bv-negate-int (bv-cell-to-i64 a r1-slab lslab sc r2-slab))))])]
-                                        [nsp (bv-sp-inc sp1)])
-                                   (when (< sp1 32) (slice-set! stk sp1 res))
-                                   (recur (+! pc 1) nsp))]
-
-                                [(= op 11) ; BVOP_UPLUS
-                                 (recur (+! pc 1) sp)]
-
-                                [(= op 12) ; BVOP_BITNOT
-                                 (let* ([sp1 (bv-sp-dec sp)]
-                                        [a   (if (> sp 0) (slice-ref stk sp1) (bv-cell-null))]
-                                        [res (if (= (field a tag) 5)
-                                                 a
-                                                 (let ([v (with-view ([sc st -> scratch])
-                                                            (bv-cell-to-i64 a r1-slab lslab sc r2-slab))])
-                                                   (bv-cell-int (bitnot v))))]
-                                        [nsp (bv-sp-inc sp1)])
-                                   (when (< sp1 32) (slice-set! stk sp1 res))
-                                   (recur (+! pc 1) nsp))]
-
-                                [(= op 13) ; BVOP_NOT
-                                 (let* ([sp1 (bv-sp-dec sp)]
-                                        [a   (if (> sp 0) (slice-ref stk sp1) (bv-cell-null))]
-                                        [res (if (= (field a tag) 5)
-                                                 a
-                                                 (let ([ok (with-view ([sc st -> scratch])
-                                                             (bv-cell-truthy? a r1-slab lslab sc r2-slab))])
-                                                   (bv-cell-int (if ok 0 1))))]
-                                        [nsp (bv-sp-inc sp1)])
-                                   (when (< sp1 32) (slice-set! stk sp1 res))
-                                   (recur (+! pc 1) nsp))]
-
-                                [(= op 14) ; BVOP_IS_NULL
-                                 (let* ([sp1  (bv-sp-dec sp)]
-                                        [a    (if (> sp 0) (slice-ref stk sp1) (bv-cell-null))]
-                                        [is-n (= (field a tag) 5)]
-                                        [res  (bv-cell-int (if (if (!= a8 0) (not is-n) is-n) 1 0))]
-                                        [nsp  (bv-sp-inc sp1)])
-                                   (when (< sp1 32) (slice-set! stk sp1 res))
-                                   (recur (+! pc 1) nsp))]
-
-                                [(= op 15) ; BVOP_CAST
-                                 (let* ([sp1 (bv-sp-dec sp)]
-                                        [a   (if (> sp 0) (slice-ref stk sp1) (bv-cell-null))]
-                                        [res (with-view #:mut ([sc st -> scratch])
-                                               (bv-exec-cast! a a8 sc r1-slab lslab r2-slab))]
-                                        [nsp (bv-sp-inc sp1)])
-                                   (when (< sp1 32) (slice-set! stk sp1 res))
-                                   (recur (+! pc 1) nsp))]
-
-                                ;; ---- Control flow & 3-valued logic (40..47) ----
-                                [(= op 40) ; BVOP_JMP
-                                 (let ([nt (bv-min-u64 (zext u64 imm) nops)])
-                                   (recur nt sp))]
-
-                                [(= op 41) ; BVOP_JMP_IF_FALSE
-                                 (let* ([sp1 (bv-sp-dec sp)]
-                                        [v   (if (> sp 0) (slice-ref stk sp1) (bv-cell-null))]
-                                        [ok  (with-view ([sc st -> scratch])
-                                               (bv-cell-truthy? v r1-slab lslab sc r2-slab))])
-                                   (if ok
-                                       (recur (+! pc 1) sp1)
-                                       (let ([nt (bv-min-u64 (zext u64 imm) nops)])
-                                         (recur nt sp1))))]
-
-                                [(= op 42) ; BVOP_AND_SC
-                                 (let* ([top-idx (bv-sp-dec sp)]
-                                        [a       (if (> sp 0) (slice-ref stk top-idx) (bv-cell-null))])
-                                   (if (and (!= (field a tag) 5)
-                                            (not (with-view ([sc st -> scratch])
-                                                   (bv-cell-truthy? a r1-slab lslab sc r2-slab))))
-                                       (begin
-                                         (when (> sp 0) (slice-set! stk top-idx (bv-cell-int 0)))
-                                         (let ([nt (bv-min-u64 (zext u64 imm) nops)])
-                                           (recur nt sp)))
-                                       (recur (+! pc 1) sp)))]
-
-                                [(= op 43) ; BVOP_AND_FIN
-                                 (let* ([sp1 (bv-sp-dec sp)]
-                                        [b   (if (> sp 0) (slice-ref stk sp1) (bv-cell-null))]
-                                        [sp2 (bv-sp-dec sp1)]
-                                        [a   (if (> sp1 0) (slice-ref stk sp2) (bv-cell-null))]
-                                        [bf  (and (!= (field b tag) 5)
-                                                  (not (with-view ([sc st -> scratch])
-                                                         (bv-cell-truthy? b r1-slab lslab sc r2-slab))))]
-                                        [res (cond
-                                               [bf (bv-cell-int 0)]
-                                               [(or (= (field a tag) 5) (= (field b tag) 5)) (bv-cell-null)]
-                                               [else (bv-cell-int 1)])])
-                                   (when (< sp2 32) (slice-set! stk sp2 res))
-                                   (let ([nsp (bv-sp-inc sp2)])
-                                     (recur (+! pc 1) nsp)))]
-
-                                [(= op 44) ; BVOP_OR_SC
-                                 (let* ([top-idx (bv-sp-dec sp)]
-                                        [a       (if (> sp 0) (slice-ref stk top-idx) (bv-cell-null))])
-                                   (if (and (!= (field a tag) 5)
-                                            (with-view ([sc st -> scratch])
-                                              (bv-cell-truthy? a r1-slab lslab sc r2-slab)))
-                                       (begin
-                                         (when (> sp 0) (slice-set! stk top-idx (bv-cell-int 1)))
-                                         (let ([nt (bv-min-u64 (zext u64 imm) nops)])
-                                           (recur nt sp)))
-                                       (recur (+! pc 1) sp)))]
-
-                                [(= op 45) ; BVOP_OR_FIN
-                                 (let* ([sp1 (bv-sp-dec sp)]
-                                        [b   (if (> sp 0) (slice-ref stk sp1) (bv-cell-null))]
-                                        [sp2 (bv-sp-dec sp1)]
-                                        [a   (if (> sp1 0) (slice-ref stk sp2) (bv-cell-null))]
-                                        [bt  (and (!= (field b tag) 5)
-                                                  (with-view ([sc st -> scratch])
-                                                    (bv-cell-truthy? b r1-slab lslab sc r2-slab)))]
-                                        [res (cond
-                                               [bt (bv-cell-int 1)]
-                                               [(or (= (field a tag) 5) (= (field b tag) 5)) (bv-cell-null)]
-                                               [else (bv-cell-int 0)])]
-                                        [nsp (bv-sp-inc sp2)])
-                                   (when (< sp2 32) (slice-set! stk sp2 res))
-                                   (recur (+! pc 1) nsp))]
-
-                                [(= op 46) ; BVOP_DUP
-                                 (let* ([top-idx (bv-sp-dec sp)]
-                                        [v       (if (> sp 0) (slice-ref stk top-idx) (bv-cell-null))]
-                                        [nsp     (bv-sp-inc sp)])
-                                   (when (< sp 32) (slice-set! stk sp v))
-                                   (recur (+! pc 1) nsp))]
-
-                                [(= op 47) ; BVOP_POP
-                                 (let ([nsp (bv-sp-dec sp)])
-                                   (recur (+! pc 1) nsp))]
-
-                                ;; ---- LIKE (50) ----
-                                [(= op 50)
-                                 (let* ([sp-e  (bv-sp-dec-if sp c8)]
-                                        [esc-v (if (and (!= c8 0) (> sp 0)) (slice-ref stk sp-e) (bv-cell-null))]
-                                        [sp-p  (bv-sp-dec sp-e)]
-                                        [pat-v (if (> sp-e 0) (slice-ref stk sp-p) (bv-cell-null))]
-                                        [sp-s  (bv-sp-dec sp-p)]
-                                        [str-v (if (> sp-p 0) (slice-ref stk sp-s) (bv-cell-null))]
-                                        [res   (if (and (!= c8 0) (= (field esc-v tag) 5))
-                                                   (bv-cell-null)
-                                                   (let ([esc-ch : i32
-                                                          (if (!= c8 0)
-                                                              (with-view #:mut ([sc st -> scratch])
-                                                                (let ([et (bv-cell-ensure-text! esc-v sc)])
-                                                                  (if (!= (field et len) 1)
-                                                                      -2
-                                                                      (let ([esid (field et slab-id)] [eo (field et off)])
-                                                                        (zext i32 (cond
-                                                                                    [(= esid 0) (bytes-get r1-slab eo)]
-                                                                                    [(= esid 1) (bytes-get lslab eo)]
-                                                                                    [(= esid 2) (bytes-get sc eo)]
-                                                                                    [else       (bytes-get r2-slab eo)]))))))
-                                                              -1)])
-                                                     (cond
-                                                       [(= esc-ch -2)
-                                                        (set-field! st err 1)
-                                                        (bv-cell-null)]
-                                                       [(or (= (field str-v tag) 5) (= (field pat-v tag) 5))
-                                                        (bv-cell-null)]
-                                                       [else
-                                                        (let ([m (with-view #:mut ([sc st -> scratch])
-                                                                   (let* ([sv (bv-cell-ensure-text! str-v sc)]
-                                                                          [pv (bv-cell-ensure-text! pat-v sc)]
-                                                                          [ss (field sv slab-id)] [so (field sv off)] [sl (field sv len)]
-                                                                          [ps (field pv slab-id)] [po (field pv off)] [pl (field pv len)])
-                                                                     (cond
-                                                                       [(= ss 0)
-                                                                        (cond [(= ps 0) (bv-like-bytes r1-slab so sl r1-slab po pl esc-ch)]
-                                                                              [(= ps 1) (bv-like-bytes r1-slab so sl lslab po pl esc-ch)]
-                                                                              [(= ps 2) (bv-like-bytes r1-slab so sl sc po pl esc-ch)]
-                                                                              [else     (bv-like-bytes r1-slab so sl r2-slab po pl esc-ch)])]
-                                                                       [(= ss 1)
-                                                                        (cond [(= ps 0) (bv-like-bytes lslab so sl r1-slab po pl esc-ch)]
-                                                                              [(= ps 1) (bv-like-bytes lslab so sl lslab po pl esc-ch)]
-                                                                              [(= ps 2) (bv-like-bytes lslab so sl sc po pl esc-ch)]
-                                                                              [else     (bv-like-bytes lslab so sl r2-slab po pl esc-ch)])]
-                                                                       [(= ss 2)
-                                                                        (cond [(= ps 0) (bv-like-bytes sc so sl r1-slab po pl esc-ch)]
-                                                                              [(= ps 1) (bv-like-bytes sc so sl lslab po pl esc-ch)]
-                                                                              [(= ps 2) (bv-like-bytes sc so sl sc po pl esc-ch)]
-                                                                              [else     (bv-like-bytes sc so sl r2-slab po pl esc-ch)])]
-                                                                       [else
-                                                                        (cond [(= ps 0) (bv-like-bytes r2-slab so sl r1-slab po pl esc-ch)]
-                                                                              [(= ps 1) (bv-like-bytes r2-slab so sl lslab po pl esc-ch)]
-                                                                              [(= ps 2) (bv-like-bytes r2-slab so sl sc po pl esc-ch)]
-                                                                              [else     (bv-like-bytes r2-slab so sl r2-slab po pl esc-ch)])])))])
-                                                          (bv-cell-int (if (if (!= a8 0) (not m) m) 1 0)))]))) ]
-                                        [nsp   (bv-sp-inc sp-s)])
-                                   (when (< sp-s 32) (slice-set! stk sp-s res))
-                                   (recur (+! pc 1) nsp))]
-
-                                ;; ---- BETWEEN (51) ----
-                                [(= op 51)
-                                 (let* ([sp1     (bv-sp-dec sp)]
-                                        [hi      (if (> sp 0) (slice-ref stk sp1) (bv-cell-null))]
-                                        [sp2     (bv-sp-dec sp1)]
-                                        [lo      (if (> sp1 0) (slice-ref stk sp2) (bv-cell-null))]
-                                        [sp3     (bv-sp-dec sp2)]
-                                        [x       (if (> sp2 0) (slice-ref stk sp3) (bv-cell-null))]
-                                        [neg     (!= (bitand imm 1) 0)]
-                                        [aff-hi  (trunc u8 (bitand (shr (zext u32 imm) 1) 7))]
-                                        [coll-hi (trunc u8 (bitand (shr (zext u32 imm) 8) 255))]
-                                        [ge-st   (if (or (= (field x tag) 5) (= (field lo tag) 5))
-                                                     -1
-                                                     (if (with-view #:mut ([sc st -> scratch])
-                                                           (>= (bv-cell-cmp-aff x a8 lo b8 c8 sc r1-slab lslab r2-slab) 0))
-                                                         1 0))]
-                                        [le-st   (if (or (= (field x tag) 5) (= (field hi tag) 5))
-                                                     -1
-                                                     (if (with-view #:mut ([sc st -> scratch])
-                                                           (<= (bv-cell-cmp-aff x a8 hi aff-hi coll-hi sc r1-slab lslab r2-slab) 0))
-                                                         1 0))]
-                                        [res     (cond
-                                                   [(or (= ge-st 0) (= le-st 0)) (bv-cell-int (if neg 1 0))]
-                                                   [(and (= ge-st 1) (= le-st 1)) (bv-cell-int (if neg 0 1))]
-                                                   [else (bv-cell-null)])]
-                                        [nsp     (bv-sp-inc sp3)])
-                                   (when (< sp3 32) (slice-set! stk sp3 res))
-                                   (recur (+! pc 1) nsp))]
-
-                                ;; ---- IN-LIST (52..54) ----
-                                [(= op 52)
-                                 (let* ([top-idx (bv-sp-dec sp)]
-                                        [lhs     (if (> sp 0) (slice-ref stk top-idx) (bv-cell-null))])
-                                   (if (= (field lhs tag) 5)
-                                       (let ([nt (bv-min-u64 (zext u64 imm) nops)])
-                                         (recur nt sp))
-                                       (let ([nsp (bv-sp-inc sp)])
-                                         (when (< sp 32) (slice-set! stk sp (bv-cell-int 0)))
-                                         (recur (+! pc 1) nsp))))]
-
-                                [(= op 53)
-                                 (let* ([sp1      (bv-sp-dec sp)]
-                                        [item     (if (> sp 0) (slice-ref stk sp1) (bv-cell-null))]
-                                        [sp2      (bv-sp-dec sp1)]
-                                        [saw-null (if (> sp1 0) (slice-ref stk sp2) (bv-cell-int 0))]
-                                        [lhs-idx  (bv-sp-dec sp2)]
-                                        [lhs      (if (> sp2 0) (slice-ref stk lhs-idx) (bv-cell-null))]
-                                        [nsp2     (bv-sp-inc sp2)])
-                                   (if (= (field item tag) 5)
-                                       (begin
-                                         (when (< sp2 32) (slice-set! stk sp2 (bv-cell-int 1)))
-                                         (recur (+! pc 1) nsp2))
-                                       (let ([eq (with-view #:mut ([sc st -> scratch])
-                                                   (= (bv-cell-cmp-aff lhs a8 item b8 c8 sc r1-slab lslab r2-slab) 0))])
-                                         (if eq
-                                             (let ([nt (bv-min-u64 (zext u64 imm) nops)])
-                                               (recur nt lhs-idx))
-                                             (begin
-                                               (when (< sp2 32) (slice-set! stk sp2 saw-null))
-                                               (recur (+! pc 1) nsp2))))))]
-
-                                [(= op 54)
-                                 (let* ([sp1      (bv-sp-dec sp)]
-                                        [saw-null (if (> sp 0) (slice-ref stk sp1) (bv-cell-int 0))]
-                                        [sp2      (bv-sp-dec sp1)]
-                                        [res      (if (!= (field saw-null ival) 0)
-                                                      (bv-cell-null)
-                                                      (bv-cell-int (if (!= a8 0) 1 0)))]
-                                        [nsp      (bv-sp-inc sp2)])
-                                   (when (< sp2 32) (slice-set! stk sp2 res))
-                                   (recur (+! pc 1) nsp))]
-
-                                ;; ---- Built-in Scalar Functions (60) ----
-                                [(= op 60)
-                                 (let* ([argc (zext u64 a8)]
-                                        [base (bv-sp-sub sp argc)]
-                                        [res  (if (and (= argc 1) (>= b8 1) (<= b8 4) (< base sn))
-                                                  (bv-exec-unary! st b8 (slice-ref stk base) r1-slab lslab r2-slab)
-                                                  (bv-exec-func! st stk sn b8 argc c8 base r1-slab lslab r2-slab))]
-                                        [nsp  (bv-sp-inc base)])
-                                   (when (< base 32) (slice-set! stk base res))
-                                   (recur (+! pc 1) nsp))]
-
-                                ;; ---- Superinstruction 73: COL1 % i32_lit ----
-                                [(= op 73)
-                                 (let* ([ci  (zext u64 a8)]
-                                        [dv  (sext i64 imm)]
-                                        [a   (if (< ci nc1) (slice-ref c1 ci) (bv-cell-null))]
-                                        [ta  (field a tag)]
-                                        [res (cond
-                                               [(or (= ta 5) (= dv 0)) (bv-cell-null)]
-                                               [(= ta 1)
-                                                (let ([av (field a ival)])
-                                                  (bv-cell-int (if (and (= av -9223372036854775808) (= dv -1)) 0 (rem av dv))))]
-                                               [else
-                                                (with-view ([sc st -> scratch])
-                                                  (let* ([av (bv-cell-to-i64 a r1-slab lslab sc r2-slab)]
-                                                         [rv (if (and (= av -9223372036854775808) (= dv -1)) 0 (rem av dv))])
-                                                    (if (bv-cell-is-float-arith? a r1-slab lslab sc r2-slab)
-                                                        (bv-cell-real (i64->f64 rv))
-                                                        (bv-cell-int rv))))])]
-                                        [nsp (bv-sp-inc sp)])
-                                   (when (< sp 32) (slice-set! stk sp res))
-                                   (recur (+! pc 1) nsp))]
-
-                                [else
-                                 (set-field! st err 1)
-                                 (recur nops sp)])))))))))))))))
+          (if (or (= nops 0) (!= (field st err) 0))
+              (bv-cell-null)
+              (let ([op0 (field (slice-ref code 0) op)])
+                (if (< op0 47)
+                    (let ([rids (BvRowids r1-rowid r2-rowid r1-has-rowid r2-has-rowid)])
+                      (vec-with-slice #:types (BvCell BvCell) lits
+                        (lambda ([lit-arr : (Ref (Slice BvCell nlits))] [nlits : u64])
+                          (vec-with-slice #:types (BvCell BvCell) r1-cells
+                            (lambda ([c1 : (Ref (Slice BvCell nc1))] [nc1 : u64])
+                              (dispatch BvVmOps op0 0 0 code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids))))))
+                    (begin
+                      (set-field! st err 1)
+                      (bv-cell-null))))))))))
 
 ;; Ultra-fast WHERE predicate evaluator:
-;; Bypasses the VM stack frame completely for 1-op superinstructions (70/71/72)!
+;; Bypasses the VM stack frame completely for 1-op superinstructions!
 (define-fn (bv-eval-truthy! [prog : (Ref BvExprProg)]
                             [st : (Mut BvEvalState)]
                             [stk : (Mut (Slice BvCell sn))] [sn : u64]
@@ -2860,8 +3445,8 @@
                        (lambda ([s : (Ref (Slice BvInstr n))] [n : u64])
                          (if (> n 0) (slice-ref s 0) (BvInstr 0 0 0 0 0)))))])
           (let ([op (field ins op)])
-            (cond
-              [(= op 70) ; BVOP_COL1_CMP_LIT — 0 stack, 0 scratch clear unless needed!
+            (switch op
+              [OP_COL1_CMP_LIT ; 0 stack, 0 scratch clear unless needed!
                (set-field! st err 0)
                (with-view ([lits prog -> lits] [lslab prog -> lit-slab])
                  (let ([ci (zext u64 (field ins c8))]
@@ -2873,7 +3458,7 @@
                               (lambda ([la : (Ref (Slice BvCell nl))] [nl : u64])
                                 (if (< li nl) (slice-ref la li) (bv-cell-null))))])
                      (= (bv-exec-col1-cmp-lit! a b (field ins a8) (field ins b8) #t st r1-slab lslab r2-slab) 1))))]
-              [(= op 71) ; BVOP_COL1_LIKE_LIT
+              [OP_COL1_LIKE_LIT
                (set-field! st err 0)
                (with-view ([lits prog -> lits] [lslab prog -> lit-slab])
                  (let ([ci (zext u64 (field ins c8))]
@@ -2885,7 +3470,7 @@
                               (lambda ([la : (Ref (Slice BvCell nl))] [nl : u64])
                                 (if (< li nl) (slice-ref la li) (bv-cell-null))))])
                      (= (bv-exec-col1-like-lit! a b (!= (field ins a8) 0) #t st r1-slab lslab) 1))))]
-              [(= op 72) ; BVOP_COL1_MOD_EQ_LIT
+              [OP_COL1_MOD_EQ_LIT
                (set-field! st err 0)
                (with-view ([lits prog -> lits] [lslab prog -> lit-slab])
                  (let ([ci (zext u64 (field ins a8))]

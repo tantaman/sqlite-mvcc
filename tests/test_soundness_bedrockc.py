@@ -1262,6 +1262,291 @@ int main(int argc, char **argv) {
         record("6q.2 owned resource loop bindings drop accurately on recur/exit/break/swap/abort",
                rc_lr == 0 and out_lr.strip() == "1", f"rc={rc_lr} out={out_lr!r} err={err_lr!r}")
 
+    # =========================================================================
+    # Section 7: Soundness tests for new language features (switch, #:layout union,
+    #            preserve-none + tail-call/tail-dispatch, MaybeUninit, rebindable loop borrows)
+    # =========================================================================
+
+    # 7a. switch rejects duplicate case key & non-integer target
+    check_error(tmp, "s7a_dup.rkt", """
+#lang bedrock
+(define-const K1 : i64 5)
+(define-fn (f [x : i64]) -> i64
+  (switch x [5 1] [K1 2] [else 0]))
+""", "7a.1 switch duplicate case key rejected", expect_substrings=["duplicate"])
+
+    check_error(tmp, "s7a_nonint.rkt", """
+#lang bedrock
+(define-fn (f [x : f64]) -> i64
+  (switch x [1 1] [else 0]))
+""", "7a.2 switch non-integer target rejected", expect_substrings=["integer"])
+
+    # 7b. #:layout union rejects resource fields
+    check_error(tmp, "s7b_union_res.rkt", """
+#lang bedrock
+(define-struct BadU #:layout union
+  [a : u64]
+  [b : (Box u64)])
+(define-fn (f) -> u64 0)
+""", "7b.1 #:layout union with non-POD Box field rejected", expect_substrings=["POD"])
+
+    # 7c. tail-call / tail-dispatch soundness rules
+    check_error(tmp, "s7c_nontail.rkt", """
+#lang bedrock
+(define-fn (g [n : i64]) -> i64
+  (if (<= n 0) 0 (+ 1 (tail-call g (- n 1)))))
+""", "7c.1 tail-call outside tail position rejected", expect_substrings=["tail"])
+
+    check_error(tmp, "s7c_defer.rkt", """
+#lang bedrock
+(define-fn (g [n : i64]) -> i64
+  (defer (void)
+    (if (<= n 0) 0 (tail-call g (- n 1)))))
+""", "7c.2 tail-call inside defer barrier rejected", expect_substrings=["tail"])
+
+    check_error(tmp, "s7c_dangle.rkt", """
+#lang bedrock
+(define-fn (g [p : (Ref u64)] [n : i64]) -> u64
+  (if (<= n 0)
+      (deref p)
+      (let ([local : u64 99])
+        (tail-call g local (- n 1)))))
+""", "7c.3 tail-call with dangling local stack borrow rejected", expect_substrings=["tail"])
+
+    check_error(tmp, "s7c_drop.rkt", """
+#lang bedrock
+(define-fn (g [n : i64]) -> i64
+  (if (<= n 0)
+      0
+      (let ([b (box-new (zext u64 7))])
+        (tail-call g (- n 1)))))
+""", "7c.4 tail-call while unmoved owned Box still requires drop rejected", expect_substrings=["drop"])
+
+    check_error(tmp, "s7c_cc.rkt", """
+#lang bedrock
+(define-fn (h0 [x : i64]) -> i64 #:cc preserve-none x)
+(define-fn (h1 [x : i64]) -> i64 x)
+(define-dispatch-table BadDT #:cc preserve-none (h0 h1))
+(define-fn (main) -> i64 (dispatch BadDT 0 1))
+""", "7c.5 define-dispatch-table CC mismatch rejected", expect_substrings=["calling convention"])
+
+    # 7d. MaybeUninit safety rules
+    check_error(tmp, "s7d_take_safe.rkt", """
+#lang bedrock
+(require bedrock/unsafe)
+(define-fn (f) -> u64
+  (var ([m : (MaybeUninit u64) (maybe-uninit-new (zext u64 1))])
+    (maybe-uninit-take! m)))
+""", "7d.1 maybe-uninit-take! outside unsafe rejected", expect_substrings=["unsafe"])
+
+    check_error(tmp, "s7d_deref_safe.rkt", """
+#lang bedrock
+(require bedrock/unsafe)
+(define-fn (f) -> u64
+  (let ([m (maybe-uninit-new (zext u64 1))])
+    (let-view ([r (maybe-uninit-deref m)])
+      (deref r))))
+""", "7d.2 maybe-uninit-deref outside unsafe rejected", expect_substrings=["unsafe"])
+
+    check_error(tmp, "s7d_dup_res.rkt", """
+#lang bedrock
+(define-fn (f) -> u64
+  (let ([m (maybe-uninit-new (box-new (zext u64 1)))])
+    (let ([a m] [b m])
+      0)))
+""", "7d.3 duplicating non-copyable (MaybeUninit (Box u64)) rejected", expect_substrings=["use after move"])
+
+    # 7e. Rebindable scoped loop borrow soundness rules
+    check_error(tmp, "s7e_dangle.rkt", """
+#lang bedrock
+(define-struct Node #:layout c [v : u64])
+(define-fn (f [root : (Ref Node)]) -> u64
+  (loop ([cur : (Ref Node) root] [n : u64 0])
+    (if (= n 2)
+        (field cur v)
+        (let ([tmp (Node 42)])
+          (recur tmp (+ n 1))))))
+""", "7e.1 recur borrowing loop-local value rejected (dangling borrow)", expect_substrings=["loop-local"])
+
+    check_error(tmp, "s7e_outer_var.rkt", """
+#lang bedrock
+(define-struct Node #:layout c [v : u64])
+(define-fn (f) -> u64
+  (var ([a : Node (Node 1)] [b : Node (Node 2)])
+    (loop ([cur : (Ref Node) a] [n : u64 0])
+      (if (= n 2)
+          (field cur v)
+          (begin
+            (set-field! b v 99)
+            (recur b (+ n 1)))))))
+""", "7e.2 recur borrowing unlocked outer var rejected", expect_substrings=["loop-local"])
+
+    check_error(tmp, "s7e_alias_mut.rkt", """
+#lang bedrock
+(define-struct Node #:layout c [v : u64])
+(define-fn (f [a : (Mut Node)] [b : (Mut Node)]) -> u64
+  (loop ([x : (Mut Node) a] [y : (Mut Node) b] [n : u64 0])
+    (if (= n 1)
+        (+ (field x v) (field y v))
+        (recur x x (+ n 1)))))
+""", "7e.3 recur passing overlapping Mut borrows rejected", expect_substrings=["alias"])
+
+    check_error(tmp, "s7e_mut_locked.rkt", """
+#lang bedrock
+(define-struct Node #:layout c [v : u64])
+(define-fn (f) -> u64
+  (var ([a : Node (Node 1)])
+    (loop ([cur : (Ref Node) a] [n : u64 0])
+      (if (= n 1)
+          (field cur v)
+          (begin
+            (set-field! a v 99)
+            (recur cur (+ n 1)))))))
+""", "7e.4 mutating outer var locked by loop Ref borrow rejected", expect_substrings=["borrow"])
+
+    # 7f. Named/zero-rest struct init & define-enum soundness
+    check_error(tmp, "s7f_missing_field.rkt", """
+#lang bedrock
+(define-struct Pair #:layout c [a : i64] [b : i64])
+(define-fn (f) -> Pair (Pair #:a 1))
+""", "7f.1 named struct init missing required field without #:.. rejected", expect_substrings=["missing"])
+
+    check_error(tmp, "s7f_dup_field.rkt", """
+#lang bedrock
+(define-struct Pair #:layout c [a : i64] [b : i64])
+(define-fn (f) -> Pair (Pair #:a 1 #:a 2 #:b 3))
+""", "7f.2 duplicate named field in struct init rejected", expect_substrings=["duplicate"])
+
+    check_error(tmp, "s7f_unknown_field.rkt", """
+#lang bedrock
+(define-struct Pair #:layout c [a : i64] [b : i64])
+(define-fn (f) -> Pair (Pair #:a 1 #:z 2))
+""", "7f.3 unknown named field in struct init rejected", expect_substrings=["unknown"])
+
+    check_error(tmp, "s7f_zero_box.rkt", """
+#lang bedrock
+(define-struct HasBox #:layout c [a : i64] [b : (Box i64)])
+(define-fn (f) -> HasBox (HasBox #:a 1 #:..))
+""", "7f.4 #:.. omitting owned Box resource rejected", expect_substrings=["zero"])
+
+    check_error(tmp, "s7f_zero_drop.rkt", """
+#lang bedrock
+(define-struct Res #:layout c #:drop drop-res [x : i64])
+(define-fn (drop-res [r : (Mut Res)]) -> Unit (void))
+(define-struct Wrap #:layout c [a : i64] [r : Res])
+(define-fn (f) -> Wrap (Wrap #:a 1 #:..))
+""", "7f.5 #:.. omitting #:drop struct rejected", expect_substrings=["zero"])
+
+    check_error(tmp, "s7f_zero_ptr.rkt", """
+#lang bedrock
+(define-struct HasPtr #:layout c [a : i64] [p : (Ptr u8)])
+(define-fn (f) -> HasPtr (HasPtr #:a 1 #:..))
+""", "7f.6 #:.. omitting raw Ptr outside unsafe rejected", expect_substrings=["unsafe"])
+
+    check_error(tmp, "s7f_enum_dup.rkt", """
+#lang bedrock
+(define-enum E : i32 A B A)
+(define-fn (f) -> i32 A)
+""", "7f.7 define-enum duplicate member name rejected", expect_substrings=["duplicate"])
+
+    check_error(tmp, "s7f_enum_ovf.rkt", """
+#lang bedrock
+(define-enum E : u8 [A 255] B)
+(define-fn (f) -> u8 B)
+""", "7f.8 define-enum counter overflow for u8 rejected", expect_substrings=["out of range"])
+
+    # 7g. define-static / define-thread-local / #:static-zero soundness
+    check_error(tmp, "s7g_static_plain.rkt", """
+#lang bedrock
+(define-static G : u64 0)
+(define-fn (f) -> u64 0)
+""", "7g.1 define-static rejecting non-atomic u64", expect_substrings=["static"])
+
+    check_error(tmp, "s7g_static_nonsend.rkt", """
+#lang bedrock
+(define-static G : (AtomicPtr u8))
+(define-fn (f) -> u64 0)
+""", "7g.2 define-static rejecting non-Send AtomicPtr u8", expect_substrings=["Send"])
+
+    check_error(tmp, "s7g_static_move.rkt", """
+#lang bedrock
+(define-static G : AtomicU64)
+(define-fn (take [a : AtomicU64]) -> u64 (atomic-load a))
+(define-fn (f) -> u64 (take (static-ref G)))
+""", "7g.3 moving (static-ref G) by value rejected", expect_substrings=["moved", "static"])
+
+    check_error(tmp, "s7g_static_mut.rkt", """
+#lang bedrock
+(define-static G : AtomicU64)
+(define-fn (f) -> u64
+  (let-view #:mut ([r (static-ref G)])
+    (atomic-load r)))
+""", "7g.4 let-view #:mut on static-ref rejected", expect_substrings=["mut"])
+
+    check_error(tmp, "s7g_static_on_tls.rkt", """
+#lang bedrock
+(define-thread-local T : u64 0)
+(define-fn (f) -> u64
+  (let-view ([r (static-ref T)])
+    (deref r)))
+""", "7g.5 static-ref on thread-local rejected", expect_substrings=["thread-local"])
+
+    check_error(tmp, "s7g_tls_on_static.rkt", """
+#lang bedrock
+(define-static G : AtomicU64)
+(define-fn (f) -> u64 (atomic-load (tls-get G)))
+""", "7g.6 tls-get on define-static rejected", expect_substrings=["static"])
+
+    check_error(tmp, "s7g_tls_box.rkt", """
+#lang bedrock
+(define-thread-local T : (Box u64))
+(define-fn (f) -> u64 0)
+""", "7g.7 define-thread-local rejecting Box resource", expect_substrings=["thread-local"])
+
+    check_error(tmp, "s7g_static_zero_bad.rkt", """
+#lang bedrock
+(define-struct BadSZ #:layout c #:static-zero [x : u64])
+(define-fn (f) -> u64 0)
+""", "7g.8 #:static-zero rejecting plain non-atomic field", expect_substrings=["static-zero"])
+
+    # 7h. Nullable C function pointer (CFn) soundness
+    check_error(tmp, "s7h_cfn_call_no_req.rkt", """
+#lang bedrock
+(define-fn (cb [x : i32]) -> i32 x)
+(define-fn (f) -> i32 (cfn-call (cfn-ref cb) 1))
+""", "7h.1 cfn-call without (require bedrock/unsafe) rejected", expect_substrings=["unsafe"])
+
+    check_error(tmp, "s7h_cfn_call_no_block.rkt", """
+#lang bedrock
+(require bedrock/unsafe)
+(define-fn (cb [x : i32]) -> i32 x)
+(define-fn (f) -> i32 (cfn-call (cfn-ref cb) 1))
+""", "7h.2 cfn-call outside (unsafe ...) block rejected", expect_substrings=["unsafe"])
+
+    check_error(tmp, "s7h_cfn_preserve_none.rkt", """
+#lang bedrock
+(define-fn (cb [x : i32]) -> i32 #:cc preserve-none x)
+(define-fn (f) -> (CFn (i32) -> i32) (cfn-ref cb))
+""", "7h.3 cfn-ref rejecting #:cc preserve-none target", expect_substrings=["calling convention"])
+
+    check_error(tmp, "s7h_cfn_ref_param.rkt", """
+#lang bedrock
+(define-fn (cb [x : (Ref i32)]) -> i32 (deref x))
+(define-fn (f) -> (CFn (i32) -> i32) (cfn-ref cb))
+""", "7h.4 cfn-ref rejecting Ref parameter target", expect_substrings=["owned"])
+
+    check_error(tmp, "s7h_cfn_effect.rkt", """
+#lang bedrock
+(define-effect Boom #:abort)
+(define-fn (cb [x : i32]) -> i32 #:effects (Boom) (perform Boom))
+(define-fn (f) -> (CFn (i32) -> i32) (cfn-ref cb))
+""", "7h.5 cfn-ref rejecting effectful target", expect_substrings=["effect"])
+
+    check_error(tmp, "s7h_cfn_box_param.rkt", """
+#lang bedrock
+(define-fn (f [cb : (CFn ((Box u64)) -> Unit)]) -> Unit (void))
+""", "7h.6 CFn rejecting non-C-ABI Box parameter type", expect_substrings=["C-ABI"])
+
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 

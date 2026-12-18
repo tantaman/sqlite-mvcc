@@ -227,6 +227,9 @@ impl<'a> InterpSession<'a> {
             Err(Flow::Trap(msg)) => Ok(InterpResult::Trap(msg)),
             Err(Flow::Error(msg)) => Err(msg),
             Err(Flow::Return(_)) => Err("internal interpreter error: uncaught return".to_string()),
+            Err(Flow::TailCall(_, _)) => {
+                Err("internal interpreter error: uncaught tail call".to_string())
+            }
             Err(Flow::Break { .. }) => Err("break outside of loop".to_string()),
             Err(Flow::Continue { .. }) => Err("continue outside of loop".to_string()),
         }
@@ -454,6 +457,7 @@ enum Flow {
         vals: Vec<InterpVal>,
     },
     Return(Vec<InterpVal>),
+    TailCall(String, Vec<InterpVal>),
     Trap(String),
     Error(String),
 }
@@ -483,6 +487,10 @@ struct InterpMem {
     arenas: HashMap<u64, Vec<u64>>,
     shared_rc: HashMap<u64, u64>,
     mutexes: HashMap<i64, bool>,
+    rmutexes: HashMap<i64, usize>,
+    rwlocks: HashMap<i64, i64>,
+    fibers: HashMap<u64, (u64, u64, bool)>,
+    in_fiber_depth: usize,
     next_sync_id: i64,
     mpsc_queues: HashMap<u64, VecDeque<u64>>,
 }
@@ -498,6 +506,10 @@ impl InterpMem {
             arenas: HashMap::new(),
             shared_rc: HashMap::new(),
             mutexes: HashMap::new(),
+            rmutexes: HashMap::new(),
+            rwlocks: HashMap::new(),
+            fibers: HashMap::new(),
+            in_fiber_depth: 0,
             next_sync_id: 1,
             mpsc_queues: HashMap::new(),
         }
@@ -918,6 +930,7 @@ struct ActorState {
 
 struct Interpreter<'a> {
     fn_map: HashMap<&'a str, &'a CoreFn>,
+    dt_map: HashMap<&'a str, &'a CoreDispatchTable>,
     opts: &'a InterpOptions,
     mem: InterpMem,
     steps_remaining: usize,
@@ -940,8 +953,13 @@ impl<'a> Interpreter<'a> {
         for f in &prog.fns {
             fn_map.insert(f.name.as_str(), f);
         }
+        let mut dt_map = HashMap::with_capacity(prog.dispatch_tables.len());
+        for dt in &prog.dispatch_tables {
+            dt_map.insert(dt.name.as_str(), dt);
+        }
         Self {
             fn_map,
+            dt_map,
             opts,
             mem: InterpMem::new(opts.ptr_size),
             steps_remaining: opts.step_limit,
@@ -1098,6 +1116,19 @@ impl<'a> Interpreter<'a> {
         args: &[InterpVal],
         who: &str,
     ) -> Result<Vec<InterpVal>, Flow> {
+        self.invoke_callback_typed(fn_addr, args, CoreType::Void, who)
+    }
+
+    fn invoke_callback_typed(
+        &mut self,
+        fn_addr: u64,
+        args: &[InterpVal],
+        ret_type: CoreType,
+        who: &str,
+    ) -> Result<Vec<InterpVal>, Flow> {
+        if fn_addr == 0 {
+            return Err(Flow::Trap(format!("{}: null function pointer call", who)));
+        }
         let Some(fn_name) = self.callbacks.get(&fn_addr).cloned() else {
             return Err(Flow::Trap(format!(
                 "{}: invalid callback function pointer 0x{:x}",
@@ -1107,7 +1138,7 @@ impl<'a> Interpreter<'a> {
         if self.fn_map.contains_key(fn_name.as_str()) {
             self.call_core_fn(&fn_name, args)
         } else {
-            let v = self.call_c_builtin(&fn_name, args, CoreType::Void)?;
+            let v = self.call_c_builtin(&fn_name, args, ret_type)?;
             if v == InterpVal::Void {
                 Ok(Vec::new())
             } else {
@@ -1121,100 +1152,141 @@ impl<'a> Interpreter<'a> {
         fn_name: &str,
         arg_vals: &[InterpVal],
     ) -> Result<Vec<InterpVal>, Flow> {
-        let func = *self.fn_map.get(fn_name).ok_or_else(|| {
-            Flow::Error(format!("unknown Core IR function `{}`", fn_name))
-        })?;
-        if arg_vals.len() != func.params.len() {
-            return Err(Flow::Error(format!(
-                "arity mismatch calling `{}`: got {}, expected {}",
-                fn_name,
-                arg_vals.len(),
-                func.params.len()
-            )));
-        }
         if self.call_depth >= MAX_CALL_DEPTH {
             return Err(Flow::Error(format!(
                 "interpreter call stack limit exceeded ({}) calling `{}`",
                 MAX_CALL_DEPTH, fn_name
             )));
         }
-        let mut env: HashMap<String, InterpVal> = HashMap::with_capacity(func.params.len() + 8);
-        for ((pname, pty), val) in func.params.iter().zip(arg_vals.iter()) {
-            env.insert(pname.clone(), self.normalize_val(*pty, val.clone())?);
-        }
-
-        let mut frame_slots: Vec<u64> = Vec::new();
         self.call_depth += 1;
-        let eval_res = self.eval_expr(&func.body, &mut env, &mut frame_slots);
-        self.call_depth -= 1;
-
-        // Free all stack slots belonging to this frame on every exit path.
-        let mut free_err: Option<Flow> = None;
-        for ptr in frame_slots.into_iter().rev() {
-            if let Err(e) = self.mem.free_block(ptr) {
-                if free_err.is_none() {
-                    free_err = Some(e);
+        let mut cur_name: String = fn_name.to_string();
+        let mut cur_args: Vec<InterpVal> = arg_vals.to_vec();
+        let res = loop {
+            if let Err(e) = self.tick() {
+                break Err(e);
+            }
+            let Some(&func) = self.fn_map.get(cur_name.as_str()) else {
+                break Err(Flow::Error(format!(
+                    "unknown Core IR function `{}`",
+                    cur_name
+                )));
+            };
+            if cur_args.len() != func.params.len() {
+                break Err(Flow::Error(format!(
+                    "arity mismatch calling `{}`: got {}, expected {}",
+                    cur_name,
+                    cur_args.len(),
+                    func.params.len()
+                )));
+            }
+            let mut env: HashMap<String, InterpVal> =
+                HashMap::with_capacity(func.params.len() + 8);
+            let mut norm_err: Option<Flow> = None;
+            for ((pname, pty), val) in func.params.iter().zip(cur_args.into_iter()) {
+                match self.normalize_val(*pty, val) {
+                    Ok(nv) => {
+                        env.insert(pname.clone(), nv);
+                    }
+                    Err(e) => {
+                        norm_err = Some(e);
+                        break;
+                    }
                 }
             }
-        }
+            if let Some(e) = norm_err {
+                break Err(e);
+            }
 
-        let raw_ret: Vec<InterpVal> = match eval_res {
-            Ok(ev) => {
-                if func.ret_types.is_empty() {
-                    Vec::new()
-                } else {
-                    ev.into_vec(func.ret_types.len())?
+            let mut frame_slots: Vec<u64> = Vec::new();
+            let eval_res = self.eval_expr(&func.body, &mut env, &mut frame_slots);
+
+            // Free all stack slots belonging to this frame on every exit path (including TailCall!).
+            let mut free_err: Option<Flow> = None;
+            for ptr in frame_slots.into_iter().rev() {
+                if let Err(e) = self.mem.free_block(ptr) {
+                    if free_err.is_none() {
+                        free_err = Some(e);
+                    }
                 }
             }
-            Err(Flow::Return(vs)) => {
-                if func.ret_types.is_empty() {
-                    if vs.is_empty() || (vs.len() == 1 && vs[0] == InterpVal::Void) {
+            if let Some(e) = free_err {
+                break Err(e);
+            }
+
+            let raw_ret: Vec<InterpVal> = match eval_res {
+                Ok(ev) => {
+                    if func.ret_types.is_empty() {
                         Vec::new()
                     } else {
-                        return Err(Flow::Error(format!(
-                            "void function `{}` returned {} value(s)",
-                            fn_name,
-                            vs.len()
-                        )));
+                        match ev.into_vec(func.ret_types.len()) {
+                            Ok(v) => v,
+                            Err(e) => break Err(e),
+                        }
                     }
-                } else {
-                    vs
+                }
+                Err(Flow::TailCall(next_fn, next_args)) => {
+                    cur_name = next_fn;
+                    cur_args = next_args;
+                    continue;
+                }
+                Err(Flow::Return(vs)) => {
+                    if func.ret_types.is_empty() {
+                        if vs.is_empty() || (vs.len() == 1 && vs[0] == InterpVal::Void) {
+                            Vec::new()
+                        } else {
+                            break Err(Flow::Error(format!(
+                                "void function `{}` returned {} value(s)",
+                                cur_name,
+                                vs.len()
+                            )));
+                        }
+                    } else {
+                        vs
+                    }
+                }
+                Err(Flow::Trap(msg)) => break Err(Flow::Trap(msg)),
+                Err(Flow::Error(msg)) => break Err(Flow::Error(msg)),
+                Err(Flow::Continue { .. }) => {
+                    break Err(Flow::Error(format!(
+                        "continue outside of loop in `{}`",
+                        cur_name
+                    )));
+                }
+                Err(Flow::Break { .. }) => {
+                    break Err(Flow::Error(format!(
+                        "break outside of loop in `{}`",
+                        cur_name
+                    )));
+                }
+            };
+
+            if raw_ret.len() != func.ret_types.len() {
+                break Err(Flow::Error(format!(
+                    "return arity mismatch in `{}`: got {}, expected {}",
+                    cur_name,
+                    raw_ret.len(),
+                    func.ret_types.len()
+                )));
+            }
+
+            let mut out = Vec::with_capacity(raw_ret.len());
+            let mut ret_err: Option<Flow> = None;
+            for (&rty, v) in func.ret_types.iter().zip(raw_ret.into_iter()) {
+                match self.normalize_val(rty, v) {
+                    Ok(nv) => out.push(nv),
+                    Err(e) => {
+                        ret_err = Some(e);
+                        break;
+                    }
                 }
             }
-            Err(Flow::Trap(msg)) => return Err(Flow::Trap(msg)),
-            Err(Flow::Error(msg)) => return Err(Flow::Error(msg)),
-            Err(Flow::Continue { .. }) => {
-                return Err(Flow::Error(format!(
-                    "continue outside of loop in `{}`",
-                    fn_name
-                )))
-            }
-            Err(Flow::Break { .. }) => {
-                return Err(Flow::Error(format!(
-                    "break outside of loop in `{}`",
-                    fn_name
-                )))
-            }
+            break match ret_err {
+                Some(e) => Err(e),
+                None => Ok(out),
+            };
         };
-
-        if let Some(e) = free_err {
-            return Err(e);
-        }
-
-        if raw_ret.len() != func.ret_types.len() {
-            return Err(Flow::Error(format!(
-                "return arity mismatch in `{}`: got {}, expected {}",
-                fn_name,
-                raw_ret.len(),
-                func.ret_types.len()
-            )));
-        }
-
-        let mut out = Vec::with_capacity(raw_ret.len());
-        for (&rty, v) in func.ret_types.iter().zip(raw_ret.into_iter()) {
-            out.push(self.normalize_val(rty, v)?);
-        }
-        Ok(out)
+        self.call_depth -= 1;
+        res
     }
 
     fn eval_single(
@@ -1371,8 +1443,8 @@ impl<'a> Interpreter<'a> {
                     .ok_or_else(|| Flow::Error(format!("non-integer switch type {:?}", ty)))?;
                 let raw = self.eval_single(val, env, frame_slots)?;
                 let v = extract_int(&self.normalize_val(*ty, raw)?)?;
-                for (k, arm) in cases {
-                    if mask_unsigned(w, *k) == v {
+                for (ks, arm) in cases {
+                    if ks.iter().any(|k| mask_unsigned(w, *k) == v) {
                         return self.eval_expr(arm, env, frame_slots);
                     }
                 }
@@ -1953,11 +2025,15 @@ impl<'a> Interpreter<'a> {
                 fn_name,
                 args,
                 ret_types,
+                musttail,
                 ..
             } => {
                 let mut ev_args = Vec::with_capacity(args.len());
                 for a in args {
                     ev_args.push(self.eval_single(a, env, frame_slots)?);
+                }
+                if *musttail {
+                    return Err(Flow::TailCall(fn_name.clone(), ev_args));
                 }
                 let rvals = self.call_core_fn(fn_name, &ev_args)?;
                 if ret_types.is_empty()
@@ -1983,6 +2059,104 @@ impl<'a> Interpreter<'a> {
                         )));
                     }
                     Ok(EvalVal::Many(rvals))
+                }
+            }
+
+            CoreExpr::Dispatch {
+                table,
+                idx,
+                args,
+                ret_types,
+                musttail,
+                ..
+            } => {
+                let idx_v = match self.eval_single(idx, env, frame_slots)? {
+                    InterpVal::Int(n, _) => n as u64 as usize,
+                    other => {
+                        return Err(Flow::Error(format!(
+                            "dispatch index must be an integer, got {:?}",
+                            other
+                        )));
+                    }
+                };
+                let dt = *self.dt_map.get(table.as_str()).ok_or_else(|| {
+                    Flow::Error(format!("unknown dispatch table `{}`", table))
+                })?;
+                if idx_v >= dt.entries.len() {
+                    return Err(Flow::Trap(format!(
+                        "dispatch index {} out of bounds for `{}` (len={})",
+                        idx_v,
+                        table,
+                        dt.entries.len()
+                    )));
+                }
+                let target_fn = dt.entries[idx_v].clone();
+                let mut ev_args = Vec::with_capacity(args.len());
+                for a in args {
+                    ev_args.push(self.eval_single(a, env, frame_slots)?);
+                }
+                if *musttail {
+                    return Err(Flow::TailCall(target_fn, ev_args));
+                }
+                let rvals = self.call_core_fn(&target_fn, &ev_args)?;
+                if ret_types.is_empty()
+                    || (ret_types.len() == 1 && ret_types[0] == CoreType::Void)
+                {
+                    Ok(EvalVal::Void)
+                } else if ret_types.len() == 1 {
+                    if rvals.len() != 1 {
+                        return Err(Flow::Error(format!(
+                            "dispatch to `{}` returned {} values, expected 1",
+                            target_fn,
+                            rvals.len()
+                        )));
+                    }
+                    Ok(EvalVal::One(rvals.into_iter().next().unwrap()))
+                } else {
+                    if rvals.len() != ret_types.len() {
+                        return Err(Flow::Error(format!(
+                            "dispatch to `{}` returned {} values, expected {}",
+                            target_fn,
+                            rvals.len(),
+                            ret_types.len()
+                        )));
+                    }
+                    Ok(EvalVal::Many(rvals))
+                }
+            }
+
+            CoreExpr::CallIndirect {
+                callee,
+                args,
+                ret_type,
+                ..
+            } => {
+                let fp_addr = match self.eval_single(callee, env, frame_slots)? {
+                    InterpVal::Ptr(a) => a,
+                    other => {
+                        return Err(Flow::Error(format!(
+                            "cfn-call callee must be a function pointer, got {:?}",
+                            other
+                        )));
+                    }
+                };
+                if fp_addr == 0 {
+                    return Err(Flow::Trap("cfn-call: null function pointer call".into()));
+                }
+                let mut ev_args = Vec::with_capacity(args.len());
+                for a in args {
+                    ev_args.push(self.eval_single(a, env, frame_slots)?);
+                }
+                let rvals = self.invoke_callback_typed(fp_addr, &ev_args, *ret_type, "cfn-call")?;
+                if *ret_type == CoreType::Void {
+                    Ok(EvalVal::Void)
+                } else if rvals.len() == 1 {
+                    Ok(EvalVal::One(rvals.into_iter().next().unwrap()))
+                } else {
+                    Err(Flow::Error(format!(
+                        "cfn-call returned {} values, expected 1",
+                        rvals.len()
+                    )))
                 }
             }
 
@@ -3226,13 +3400,71 @@ impl<'a> Interpreter<'a> {
                 check_arity(0)?;
                 Ok(InterpVal::Void)
             }
+            "bedrock_fiber_create" => {
+                check_arity(3)?;
+                let fn_addr = extract_ptr(&args[0])?;
+                let arg_addr = extract_ptr(&args[1])?;
+                let h = self.mem.alloc_block(8, 8, true)?;
+                self.mem.fibers.insert(h, (fn_addr, arg_addr, false));
+                Ok(InterpVal::Ptr(h))
+            }
+            "bedrock_fiber_reset" => {
+                check_arity(3)?;
+                let h = extract_ptr(&args[0])?;
+                let fn_addr = extract_ptr(&args[1])?;
+                let arg_addr = extract_ptr(&args[2])?;
+                if h != 0 {
+                    self.mem.fibers.insert(h, (fn_addr, arg_addr, false));
+                }
+                Ok(InterpVal::Void)
+            }
+            "bedrock_fiber_destroy" => {
+                check_arity(1)?;
+                let h = extract_ptr(&args[0])?;
+                if h != 0 {
+                    self.mem.fibers.remove(&h);
+                    let _ = self.mem.free_block(h);
+                }
+                Ok(InterpVal::Void)
+            }
+            "bedrock_fiber_resume" => {
+                check_arity(3)?;
+                let h = extract_ptr(&args[0])?;
+                let out_tok_ptr = extract_ptr(&args[2])?;
+                if out_tok_ptr != 0 {
+                    self.mem
+                        .store_val(CoreType::I64, out_tok_ptr, &InterpVal::Int(0, CoreType::I64))?;
+                }
+                if h != 0 {
+                    if let Some((fn_addr, arg_addr, done)) = self.mem.fibers.get(&h).copied() {
+                        if !done && fn_addr != 0 {
+                            if let Some(entry) = self.mem.fibers.get_mut(&h) {
+                                entry.2 = true;
+                            }
+                            self.mem.in_fiber_depth += 1;
+                            let res = self.invoke_callback_typed(
+                                fn_addr,
+                                &[InterpVal::Ptr(arg_addr)],
+                                CoreType::Void,
+                                "bedrock_fiber_resume",
+                            );
+                            self.mem.in_fiber_depth -= 1;
+                            res?;
+                        }
+                    }
+                }
+                Ok(InterpVal::Int(0, CoreType::I32))
+            }
             "bedrock_fiber_park" => {
                 check_arity(1)?;
                 Ok(InterpVal::Int(0, CoreType::I64))
             }
             "bedrock_fiber_in_fiber" => {
                 check_arity(0)?;
-                Ok(InterpVal::Int(0, CoreType::I32))
+                Ok(InterpVal::Int(
+                    if self.mem.in_fiber_depth > 0 { 1 } else { 0 },
+                    CoreType::I32,
+                ))
             }
             "bedrock_set_yield_hook"
             | "bedrock_set_wait_hook"
@@ -3304,6 +3536,153 @@ impl<'a> Interpreter<'a> {
             | "bedrock_cond_signal"
             | "bedrock_cond_broadcast" => Ok(InterpVal::Void),
             "bedrock_cond_timedwait_ns" => Ok(InterpVal::Int(0, CoreType::I32)),
+            "bedrock_rmutex_new" => {
+                check_arity(0)?;
+                let id = self.mem.next_sync_id;
+                self.mem.next_sync_id += 1;
+                self.mem.rmutexes.insert(id, 0);
+                Ok(InterpVal::Int(id as i128, CoreType::I64))
+            }
+            "bedrock_rmutex_free" => {
+                check_arity(1)?;
+                let h = to_signed(64, extract_int(&args[0])?) as i64;
+                if h != 0 {
+                    self.mem.rmutexes.remove(&h);
+                }
+                Ok(InterpVal::Void)
+            }
+            "bedrock_rmutex_lock" => {
+                check_arity(1)?;
+                let h = to_signed(64, extract_int(&args[0])?) as i64;
+                if h != 0 {
+                    if let Some(depth) = self.mem.rmutexes.get_mut(&h) {
+                        *depth += 1;
+                    }
+                }
+                Ok(InterpVal::Void)
+            }
+            "bedrock_rmutex_trylock" => {
+                check_arity(1)?;
+                let h = to_signed(64, extract_int(&args[0])?) as i64;
+                let ok = if h != 0 {
+                    if let Some(depth) = self.mem.rmutexes.get_mut(&h) {
+                        *depth += 1;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                Ok(InterpVal::Int(if ok { 1 } else { 0 }, CoreType::I32))
+            }
+            "bedrock_rmutex_unlock" => {
+                check_arity(1)?;
+                let h = to_signed(64, extract_int(&args[0])?) as i64;
+                if h != 0 {
+                    if let Some(depth) = self.mem.rmutexes.get_mut(&h) {
+                        *depth = depth.saturating_sub(1);
+                    }
+                }
+                Ok(InterpVal::Void)
+            }
+            "bedrock_rwlock_new" => {
+                check_arity(0)?;
+                let id = self.mem.next_sync_id;
+                self.mem.next_sync_id += 1;
+                self.mem.rwlocks.insert(id, 0);
+                Ok(InterpVal::Int(id as i128, CoreType::I64))
+            }
+            "bedrock_rwlock_free" => {
+                check_arity(1)?;
+                let h = to_signed(64, extract_int(&args[0])?) as i64;
+                if h != 0 {
+                    self.mem.rwlocks.remove(&h);
+                }
+                Ok(InterpVal::Void)
+            }
+            "bedrock_rwlock_rdlock" => {
+                check_arity(1)?;
+                let h = to_signed(64, extract_int(&args[0])?) as i64;
+                if h != 0 {
+                    if let Some(st) = self.mem.rwlocks.get_mut(&h) {
+                        if *st >= 0 {
+                            *st += 1;
+                        }
+                    }
+                }
+                Ok(InterpVal::Void)
+            }
+            "bedrock_rwlock_tryrdlock" => {
+                check_arity(1)?;
+                let h = to_signed(64, extract_int(&args[0])?) as i64;
+                let ok = if h != 0 {
+                    if let Some(st) = self.mem.rwlocks.get_mut(&h) {
+                        if *st >= 0 {
+                            *st += 1;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                Ok(InterpVal::Int(if ok { 1 } else { 0 }, CoreType::I32))
+            }
+            "bedrock_rwlock_wrlock" => {
+                check_arity(1)?;
+                let h = to_signed(64, extract_int(&args[0])?) as i64;
+                if h != 0 {
+                    if let Some(st) = self.mem.rwlocks.get_mut(&h) {
+                        *st = -1;
+                    }
+                }
+                Ok(InterpVal::Void)
+            }
+            "bedrock_rwlock_trywrlock" => {
+                check_arity(1)?;
+                let h = to_signed(64, extract_int(&args[0])?) as i64;
+                let ok = if h != 0 {
+                    if let Some(st) = self.mem.rwlocks.get_mut(&h) {
+                        if *st == 0 {
+                            *st = -1;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                Ok(InterpVal::Int(if ok { 1 } else { 0 }, CoreType::I32))
+            }
+            "bedrock_rwlock_unlock" => {
+                check_arity(1)?;
+                let h = to_signed(64, extract_int(&args[0])?) as i64;
+                if h != 0 {
+                    if let Some(st) = self.mem.rwlocks.get_mut(&h) {
+                        if *st < 0 {
+                            *st = 0;
+                        } else if *st > 0 {
+                            *st -= 1;
+                        }
+                    }
+                }
+                Ok(InterpVal::Void)
+            }
+            "bedrock_sync_trap" => {
+                check_arity(1)?;
+                let code = to_signed(32, extract_int(&args[0])?) as i32;
+                Err(Flow::Trap(format!(
+                    "bedrock_sync_trap(code={}): reentrant mutable borrow conflict",
+                    code
+                )))
+            }
 
             // -- MPSC queue --
             "bedrock_mpsc_create" => {
@@ -3412,6 +3791,7 @@ mod tests {
         let prog = CoreProg {
             imports: vec![],
             fns: vec![make_fn("main", vec![], vec![ret_ty], body)],
+            dispatch_tables: vec![],
         };
         interp_core_prog(&prog, "main", &[], &InterpOptions::default()).unwrap()
     }
@@ -3572,6 +3952,7 @@ mod tests {
         // ScopedSlot escaped via Break -> UAF trap on subsequent load
         let prog = CoreProg {
             imports: vec![],
+            dispatch_tables: vec![],
             fns: vec![make_fn(
                 "main",
                 vec![],
@@ -3697,6 +4078,7 @@ mod tests {
         let prog = CoreProg {
             imports: vec![],
             fns: vec![make_fn("main", vec![], vec![CoreType::I64], inf)],
+            dispatch_tables: vec![],
         };
         let opts = InterpOptions {
             step_limit: 50,
@@ -3779,6 +4161,7 @@ mod tests {
         let prog = CoreProg {
             imports: vec![],
             fns: vec![drop_fn, main_fn],
+            dispatch_tables: vec![],
         };
         let opts = InterpOptions {
             static_cpu_features: 0x2a,
@@ -4163,7 +4546,7 @@ mod tests {
                     CoreExpr::Switch {
                         ty: CoreType::I8,
                         val: Box::new(var_e("x", CoreType::I8)),
-                        cases: vec![(-1, int_e(99, CoreType::I64))],
+                        cases: vec![(vec![-1], int_e(99, CoreType::I64))],
                         default: Box::new(int_e(0, CoreType::I64)),
                         res_tys: vec![CoreType::I64],
                         loc: loc(),
@@ -4183,6 +4566,7 @@ mod tests {
                     fn_name: "pair_fn".into(),
                     args: vec![int_e(-1, CoreType::I8)],
                     ret_types: vec![CoreType::I8, CoreType::I64],
+                    musttail: false,
                     loc: loc(),
                 }),
                 body: Box::new(var_e("val", CoreType::I64)),
@@ -4192,6 +4576,7 @@ mod tests {
         let prog = CoreProg {
             imports: vec![],
             fns: vec![helper, main_fn],
+            dispatch_tables: vec![],
         };
         let opts32 = InterpOptions {
             ptr_size: 4,
@@ -4330,6 +4715,7 @@ mod tests {
         let aprog = CoreProg {
             imports: vec![],
             fns: vec![deliver_fn, actor_main],
+            dispatch_tables: vec![],
         };
         // Test on BOTH 64-bit and 32-bit pointer sizes!
         assert_eq!(

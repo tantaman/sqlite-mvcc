@@ -493,6 +493,10 @@ fn classify_decl_sexpr(form: &SExpr) -> Option<(String, String)> {
             };
             Some(("const".to_string(), name))
         }
+        "define-dispatch-table" => {
+            let name = xs.get(1)?.as_sym()?.to_string();
+            Some(("dispatch-table".to_string(), name))
+        }
         "export-c" => {
             let target = xs.get(1)?;
             let name = if let Some(s) = target.as_sym() {
@@ -728,7 +732,7 @@ fn walk_expr_signals(
     sig: &mut ExprSignals,
 ) {
     match &e.kind {
-        ExprKind::Var { top_ref: Some(r), .. } => {
+        ExprKind::Var { top_ref: Some(r), .. } | ExprKind::CfnRef { callee: r } => {
             sig.calls.insert(resolve_kref_qname(r, cur_rel_mod, repo_root));
         }
         ExprKind::Var { .. }
@@ -736,7 +740,11 @@ fn walk_expr_signals(
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Unit
-        | ExprKind::SizeOf(_) => {}
+        | ExprKind::SizeOf(_)
+        | ExprKind::StructMakeNamed { .. }
+        | ExprKind::StaticRef { .. }
+        | ExprKind::TlsGet { .. } => {}
+        ExprKind::TlsSet { val, .. } => walk_expr_signals(val, cur_rel_mod, repo_root, sig),
         ExprKind::Let { bindings, body, .. } => {
             for b in bindings {
                 walk_expr_signals(&b.init, cur_rel_mod, repo_root, sig);
@@ -831,6 +839,30 @@ fn walk_expr_signals(
                 walk_expr_signals(&arm.body, cur_rel_mod, repo_root, sig);
             }
         }
+        ExprKind::Switch { target, arms, default } => {
+            walk_expr_signals(target, cur_rel_mod, repo_root, sig);
+            for arm in arms {
+                walk_expr_signals(&arm.body, cur_rel_mod, repo_root, sig);
+            }
+            walk_expr_signals(default, cur_rel_mod, repo_root, sig);
+        }
+        ExprKind::TailCall { callee, args, .. } => {
+            sig.calls
+                .insert(resolve_kref_qname(callee, cur_rel_mod, repo_root));
+            for a in args {
+                walk_expr_signals(a, cur_rel_mod, repo_root, sig);
+            }
+        }
+        ExprKind::Dispatch {
+            table, index, args, ..
+        } => {
+            sig.calls
+                .insert(resolve_kref_qname(table, cur_rel_mod, repo_root));
+            walk_expr_signals(index, cur_rel_mod, repo_root, sig);
+            for a in args {
+                walk_expr_signals(a, cur_rel_mod, repo_root, sig);
+            }
+        }
         ExprKind::LetView { view, body, .. } => {
             match view {
                 ViewExpr::Field(t, _)
@@ -838,7 +870,9 @@ fn walk_expr_signals(
                 | ViewExpr::BoxDeref(t)
                 | ViewExpr::SharedDeref(t)
                 | ViewExpr::InDeref(t)
+                | ViewExpr::MaybeUninitDeref(t)
                 | ViewExpr::Alias(t) => walk_expr_signals(t, cur_rel_mod, repo_root, sig),
+                ViewExpr::StaticRef(_) => {}
                 ViewExpr::SliceAt(a, b) | ViewExpr::SplitAt(a, b) => {
                     sig.uses_slices = true;
                     walk_expr_signals(a, cur_rel_mod, repo_root, sig);

@@ -96,7 +96,7 @@
 (define-fn (sql-parent-primary! [tx : (Mut TxState)] [tid : u32]
                                 [tag : i32] [i : i64] [f : f64]
                                 [data : (Ref (Slice u8 n))] [n : u64]) -> bool
-  (let ([v (bv-apply-numeric (BvCell tag 0 0 0 i f 0 n) AFF_INTEGER data n)])
+  (let ([v (bv-apply-numeric (BvCell tag 0 0 0 (bv-num-of tag i f) 0 n) AFF_INTEGER data n)])
     (and (= (field v tag) (BV_TAG_INT)) (= (sql-write-present tx tid (field v ival)) 1))))
 
 (define-struct ParentTerm #:layout c [index : u64] [coll : u8] [value : BvCell])

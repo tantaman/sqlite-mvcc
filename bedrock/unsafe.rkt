@@ -29,7 +29,11 @@
          ptr-copy!
          ptr-realloc!
          ptr-free!
-         ptr-drop!)
+         ptr-drop!
+         maybe-uninit-deref
+         maybe-uninit-take!
+         maybe-uninit-drop-in-place!
+         cfn-call)
 
 (define-syntax (define-unsafe-form stx)
   (syntax-case stx ()
@@ -63,4 +67,8 @@
   ptr-copy!
   ptr-realloc!
   ptr-free!
-  ptr-drop!)
+  ptr-drop!
+  maybe-uninit-deref
+  maybe-uninit-take!
+  maybe-uninit-drop-in-place!
+  cfn-call)
