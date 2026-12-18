@@ -26,6 +26,13 @@
   OP_CAS_OBJ
   OP_DEL_OBJ
   OP_S3_CHECKPOINT
+  OP_CONFIG
+  ;; Dynamic membership change kinds (Raft §4.1 single-server + learners)
+  CFG_ADD_LEARNER
+  CFG_PROMOTE_VOTER
+  CFG_DEMOTE_LEARNER
+  CFG_REMOVE_NODE
+  MAX_CLUSTER_MEMBERS
   ;; Wire RPC message kinds
   MSG_REQUEST_VOTE
   MSG_REQUEST_VOTE_RESP
@@ -77,7 +84,13 @@
   ACT_COMMIT_ADVANCED
   ACT_S3_SNAP_INSTALLED
   ACT_READ_INDEX_READY
+  ACT_CONFIG_CHANGED
   ;; Data structures
+  RaftMember
+  raft-member-new
+  raft-member-clone
+  ConfigChange
+  config-change-clone
   MetaEtagPair
   meta-etag-pair-clone
   RaftLogEntry
@@ -95,11 +108,13 @@
   raft-action-commit
   raft-action-snap-installed
   raft-action-read-ready
+  raft-action-config-changed
   RaftApplyResult
   FlushItem
   flush-item-clone
   CheckpointPayload
   checkpoint-payload-new
+  checkpoint-payload-new-full
   checkpoint-payload-clone
   ;; Key classification helper
   classify-object-key
@@ -119,6 +134,13 @@
 (define-const OP_CAS_OBJ       : u8 2)
 (define-const OP_DEL_OBJ       : u8 3)
 (define-const OP_S3_CHECKPOINT : u8 4)
+(define-const OP_CONFIG        : u8 5)
+
+(define-const CFG_ADD_LEARNER    : u8 1)
+(define-const CFG_PROMOTE_VOTER  : u8 2)
+(define-const CFG_DEMOTE_LEARNER : u8 3)
+(define-const CFG_REMOVE_NODE    : u8 4)
+(define-const MAX_CLUSTER_MEMBERS : u64 64)
 
 (define-const MSG_REQUEST_VOTE         : u8 1)
 (define-const MSG_REQUEST_VOTE_RESP    : u8 2)
@@ -180,10 +202,38 @@
 (define-const ACT_S3_SNAP_INSTALLED : u8 7)
 (define-const ACT_PERSIST_CHECKPOINT : u8 8)
 (define-const ACT_READ_INDEX_READY   : u8 9)
+(define-const ACT_CONFIG_CHANGED     : u8 10)
 
 ;; ============================================================================
 ;; Data Structures
 ;; ============================================================================
+
+;; Cluster member descriptor replicated via OP_CONFIG and persisted in CheckpointPayload.
+(define-struct RaftMember
+  [node-id   : u64]
+  [is-voter  : u8]     ;; 1 = voting member, 0 = non-voting learner
+  [raft-addr : Bytes]  ;; e.g. "127.0.0.1:7004" or "[::1]:7004"
+  [http-url  : Bytes]  ;; e.g. "http://127.0.0.1:8084"
+  [tls-pin   : Bytes]) ;; optional 64-hex leaf DER SHA-256 pin
+
+(define-fn (raft-member-new [node-id : u64] [is-voter : u8]
+                            [raft-addr : Bytes] [http-url : Bytes] [tls-pin : Bytes]) -> RaftMember
+  (RaftMember node-id is-voter raft-addr http-url tls-pin))
+
+(define-fn (raft-member-clone [m : (Ref RaftMember)]) -> RaftMember
+  (RaftMember (field m node-id)
+              (field m is-voter)
+              (bytes-clone (field m raft-addr))
+              (bytes-clone (field m http-url))
+              (bytes-clone (field m tls-pin))))
+
+;; Single-server membership change payload carried in `OP_CONFIG` log entries.
+(define-struct ConfigChange
+  [kind   : u8]
+  [member : RaftMember])
+
+(define-fn (config-change-clone [c : (Ref ConfigChange)]) -> ConfigChange
+  (ConfigChange (field c kind) (raft-member-clone (field c member))))
 
 ;; Tracks a mutable meta key's synchronized hot_etag & s3_etag across
 ;; checkpoints and S3 snapshot installs so ETags never drift.
@@ -296,6 +346,9 @@
 (define-fn (raft-action-read-ready [req-id : u64] [read-index : u64]) -> RaftAction
   (RaftAction ACT_READ_INDEX_READY 0 req-id read-index (bytes-empty)))
 
+(define-fn (raft-action-config-changed [cfg-index : u64]) -> RaftAction
+  (RaftAction ACT_CONFIG_CHANGED 0 cfg-index 0 (bytes-empty)))
+
 ;; Result of applying a single committed Raft entry to TierState.
 (define-struct RaftApplyResult
   [status      : i32]
@@ -333,23 +386,46 @@
 (define-struct CheckpointPayload
   [flushed-index : u64]
   [flushed-term  : u64]
-  [metas         : (Vec MetaEtagPair)])
+  [metas         : (Vec MetaEtagPair)]
+  [pinned-snap   : Bytes]
+  [members       : (Vec RaftMember)])
 
 (define-fn (checkpoint-payload-new [idx : u64] [term : u64]) -> CheckpointPayload
-  (CheckpointPayload idx term (vec-new #:types (MetaEtagPair))))
+  (CheckpointPayload idx term (vec-new #:types (MetaEtagPair))
+                     (bytes-empty) (vec-new #:types (RaftMember))))
+
+(define-fn (checkpoint-payload-new-full [idx : u64] [term : u64]
+                                        [metas : (Vec MetaEtagPair)]
+                                        [pinned-snap : Bytes]
+                                        [members : (Vec RaftMember)]) -> CheckpointPayload
+  (CheckpointPayload idx term metas pinned-snap members))
 
 (define-fn (checkpoint-payload-clone [cp : (Ref CheckpointPayload)]) -> CheckpointPayload
-  (let-view ([src (field cp metas)])
-    (let-view ([(sl n) (vec-slice src)])
-      (let ([dst (vec-with-cap #:types (MetaEtagPair) n)])
-        (loop ([i : u64 0]) #:invariant (<= i n)
-          (when (< i n)
-            (let-view ([p (slice-at sl i)])
-              (vec-push! dst (meta-etag-pair-clone p)))
-            (recur (+! i 1))))
-        (CheckpointPayload (field cp flushed-index)
-                           (field cp flushed-term)
-                           dst)))))
+  (let ([dst-metas
+          (let-view ([src (field cp metas)])
+            (let-view ([(sl n) (vec-slice src)])
+              (let ([dst (vec-with-cap #:types (MetaEtagPair) n)])
+                (loop ([i : u64 0]) #:invariant (<= i n)
+                  (when (< i n)
+                    (let-view ([p (slice-at sl i)])
+                      (vec-push! dst (meta-etag-pair-clone p)))
+                    (recur (+! i 1))))
+                dst)))]
+        [dst-members
+          (let-view ([ms (field cp members)])
+            (let-view ([(sl n) (vec-slice ms)])
+              (let ([dst (vec-with-cap #:types (RaftMember) n)])
+                (loop ([i : u64 0]) #:invariant (<= i n)
+                  (when (< i n)
+                    (let-view ([m (slice-at sl i)])
+                      (vec-push! dst (raft-member-clone m)))
+                    (recur (+! i 1))))
+                dst)))])
+    (CheckpointPayload (field cp flushed-index)
+                       (field cp flushed-term)
+                       dst-metas
+                       (bytes-clone (field cp pinned-snap))
+                       dst-members)))
 
 ;; ============================================================================
 ;; Key Suffix / Pattern Classification (Zero-Unsafe, Z3-Verified)

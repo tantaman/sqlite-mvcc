@@ -104,6 +104,19 @@ bool daemon_raft_peer_url(const DaemonCore *core, uint64_t node_id,
                           char *out, size_t cap) {
     if (out && cap > 0) out[0] = '\0';
     if (!core || node_id == 0 || !out || cap == 0) return false;
+    if (core->raft) {
+        RaftMemberInfo mems[DAEMON_MAX_RAFT_PEERS];
+        size_t n = raft_node_get_members(core->raft, mems, DAEMON_MAX_RAFT_PEERS);
+        for (size_t i = 0; i < n; i++) {
+            if (mems[i].node_id == node_id) {
+                if (mems[i].http_url[0] != '\0') {
+                    snprintf(out, cap, "%s", mems[i].http_url);
+                    return true;
+                }
+                break;
+            }
+        }
+    }
     for (size_t i = 0; i < core->cfg.raft_peer_count; i++) {
         if (core->cfg.raft_peers[i].node_id == node_id) {
             if (core->cfg.raft_peers[i].http_url[0] == '\0') return false;
@@ -201,6 +214,134 @@ static void daemon_on_raft_snap(void *ctx) {
         (void)db_engine_sync_remote(refs[i]->engine, &upd);
         daemon_registry_release(core, refs[i]);
     }
+}
+
+typedef struct DaemonPinItem {
+    char     name[128];
+    uint64_t term;
+    uint64_t idx;
+    uint64_t created_ms;
+} DaemonPinItem;
+
+typedef struct DaemonPinCol {
+    DaemonPinItem *items;
+    size_t         count;
+    size_t         cap;
+    const char    *check_name;
+    int            found_name;
+} DaemonPinCol;
+
+static int daemon_pin_list_cb(void *user_data, const db_snapshot_info *info) {
+    DaemonPinCol *c = (DaemonPinCol *)user_data;
+    if (!c || !info || !info->name) return 0;
+    if (c->check_name && strcmp(info->name, c->check_name) == 0) {
+        c->found_name = 1;
+    }
+    if (strncmp(info->name, "raft-ckpt-", 10) != 0) return 0;
+    unsigned long long term = 0, idx = 0;
+    if (sscanf(info->name + 10, "%llu-%llu", &term, &idx) != 2) return 0;
+    if (c->count == c->cap) {
+        size_t ncap = c->cap ? c->cap * 2 : 16;
+        DaemonPinItem *ni = (DaemonPinItem *)realloc(c->items, ncap * sizeof(*ni));
+        if (!ni) return 1;
+        c->items = ni;
+        c->cap = ncap;
+    }
+    DaemonPinItem *it = &c->items[c->count++];
+    snprintf(it->name, sizeof(it->name), "%s", info->name);
+    it->term = (uint64_t)term;
+    it->idx = (uint64_t)idx;
+    it->created_ms = info->created_at_ms;
+    return 0;
+}
+
+static int daemon_pin_item_cmp(const void *a, const void *b) {
+    const DaemonPinItem *pa = (const DaemonPinItem *)a;
+    const DaemonPinItem *pb = (const DaemonPinItem *)b;
+    if (pa->term != pb->term) return pa->term < pb->term ? -1 : 1;
+    if (pa->idx != pb->idx) return pa->idx < pb->idx ? -1 : 1;
+    if (pa->created_ms != pb->created_ms) return pa->created_ms < pb->created_ms ? -1 : 1;
+    return strcmp(pa->name, pb->name);
+}
+
+static int daemon_on_raft_pin(void *ctx, const char *snap_name) {
+    DaemonCore *core = (DaemonCore *)ctx;
+    if (!core || !snap_name || !snap_name[0]) return -1;
+    if (atomic_load_explicit(&core->shutting_down, memory_order_acquire) != 0) return -1;
+
+    EngineEntry *refs[64];
+    size_t n = 0;
+    pthread_mutex_lock(&core->reg_mu);
+    for (EngineEntry *e = core->engines_head; e && n < 64; e = e->next) {
+        if (!e->closing && e->is_raft && !e->is_readonly &&
+            e->ref_kind == DB_REF_BRANCH && strcmp(e->ref_name, "main") == 0) {
+            e->refcount++;
+            refs[n++] = e;
+        }
+    }
+    pthread_mutex_unlock(&core->reg_mu);
+
+    int pinned_any = 0;
+    for (size_t i = 0; i < n; i++) {
+        DaemonPinCol col;
+        memset(&col, 0, sizeof(col));
+        col.check_name = snap_name;
+        (void)db_engine_snapshot_list(refs[i]->engine, daemon_pin_list_cb, &col);
+        if (col.found_name ||
+            db_engine_snapshot_create(refs[i]->engine, snap_name, NULL) == DB_OK) {
+            pinned_any = 1;
+        }
+        free(col.items);
+        daemon_registry_release(core, refs[i]);
+    }
+    return pinned_any ? 0 : -1;
+}
+
+static int daemon_on_raft_retire(void *ctx, uint32_t retain_count, int64_t grace_ms) {
+    DaemonCore *core = (DaemonCore *)ctx;
+    if (!core || retain_count == 0) return -1;
+    if (atomic_load_explicit(&core->shutting_down, memory_order_acquire) != 0) return -1;
+
+    EngineEntry *refs[64];
+    size_t n = 0;
+    pthread_mutex_lock(&core->reg_mu);
+    for (EngineEntry *e = core->engines_head; e && n < 64; e = e->next) {
+        if (!e->closing && e->is_raft && !e->is_readonly &&
+            e->ref_kind == DB_REF_BRANCH && strcmp(e->ref_name, "main") == 0) {
+            e->refcount++;
+            refs[n++] = e;
+        }
+    }
+    pthread_mutex_unlock(&core->reg_mu);
+
+    int max_live = 0;
+    for (size_t i = 0; i < n; i++) {
+        DaemonPinCol col;
+        memset(&col, 0, sizeof(col));
+        (void)db_engine_snapshot_list(refs[i]->engine, daemon_pin_list_cb, &col);
+        if (col.count > 1) {
+            qsort(col.items, col.count, sizeof(DaemonPinItem), daemon_pin_item_cmp);
+        }
+        size_t deleted = 0;
+        if (col.count > retain_count) {
+            size_t to_del = col.count - retain_count;
+            for (size_t j = 0; j < to_del; j++) {
+                if (db_engine_snapshot_delete(refs[i]->engine, col.items[j].name) == DB_OK) {
+                    deleted++;
+                }
+            }
+        }
+        if (deleted > 0) {
+            db_sweep_stats st;
+            memset(&st, 0, sizeof(st));
+            (void)db_engine_sweep_objects(refs[i]->engine, grace_ms, &st);
+        }
+        int live = (int)(col.count >= deleted ? (col.count - deleted) : 0);
+        if (live > max_live) max_live = live;
+        free(col.items);
+        daemon_registry_release(core, refs[i]);
+    }
+    return max_live;
 }
 
 static void sync_raft_engine_if_needed(DaemonCore *core, EngineEntry *entry, bool force) {
@@ -1047,15 +1188,24 @@ DaemonCore *daemon_core_create(const DaemonConfig *cfg) {
         }
 
         RaftPeerAddr rpeers[DAEMON_MAX_RAFT_PEERS];
+        RaftPeerExt  rpeers_ext[DAEMON_MAX_RAFT_PEERS];
+        memset(rpeers, 0, sizeof(rpeers));
+        memset(rpeers_ext, 0, sizeof(rpeers_ext));
         for (size_t i = 0; i < core->cfg.raft_peer_count; i++) {
-            rpeers[i].node_id = core->cfg.raft_peers[i].node_id;
-            rpeers[i].host    = core->cfg.raft_peers[i].raft_host;
-            rpeers[i].port    = core->cfg.raft_peers[i].raft_port;
+            rpeers[i].node_id          = core->cfg.raft_peers[i].node_id;
+            rpeers[i].host             = core->cfg.raft_peers[i].raft_host;
+            rpeers[i].port             = core->cfg.raft_peers[i].raft_port;
+            rpeers_ext[i].is_learner   = core->cfg.raft_peers[i].is_learner ? 1 : 0;
+            rpeers_ext[i].http_url     = core->cfg.raft_peers[i].http_url[0]
+                                           ? core->cfg.raft_peers[i].http_url : NULL;
+            rpeers_ext[i].tls_pin_sha256 = core->cfg.raft_peers[i].tls_pin[0]
+                                           ? core->cfg.raft_peers[i].tls_pin : NULL;
         }
         RaftNodeConfig rcfg;
         memset(&rcfg, 0, sizeof(rcfg));
         rcfg.self_id         = core->cfg.raft_id;
         rcfg.peers           = rpeers;
+        rcfg.peers_ext       = rpeers_ext;
         rcfg.n_peers         = core->cfg.raft_peer_count;
         rcfg.data_dir        = core->cfg.raft_dir;
         rcfg.prefix          = core->raft_base_prefix;
@@ -1070,6 +1220,15 @@ DaemonCore *daemon_core_create(const DaemonConfig *cfg) {
         rcfg.heartbeat_ms      = core->cfg.raft_heartbeat_ms;
         rcfg.election_min_ms   = core->cfg.raft_election_min_ms;
         rcfg.election_max_ms   = core->cfg.raft_election_max_ms;
+        if (core->cfg.raft_tls_cert[0]) {
+            rcfg.tls_cert_path   = core->cfg.raft_tls_cert;
+            rcfg.tls_key_path    = core->cfg.raft_tls_key;
+            rcfg.tls_ca_path     = core->cfg.raft_tls_ca[0] ? core->cfg.raft_tls_ca : NULL;
+            rcfg.tls_alpn        = core->cfg.raft_tls_alpn[0] ? core->cfg.raft_tls_alpn : NULL;
+            rcfg.tls_require_pin = core->cfg.raft_tls_require_pin ? 1 : 0;
+        }
+        rcfg.pin_retain_count  = core->cfg.raft_pin_checkpoints;
+        rcfg.pin_gc_grace_ms   = core->cfg.raft_pin_grace_ms;
 
         if (raft_node_start(&rcfg, &core->raft) != 0 || !core->raft) {
             pthread_mutex_destroy(&core->reg_mu);
@@ -1078,12 +1237,17 @@ DaemonCore *daemon_core_create(const DaemonConfig *cfg) {
         }
         raft_node_set_notify_callbacks(core->raft, daemon_on_raft_head,
                                        daemon_on_raft_snap, core);
+        if (core->cfg.raft_pin_checkpoints > 0) {
+            raft_node_set_pin_hooks(core->raft, daemon_on_raft_pin,
+                                    daemon_on_raft_retire, core);
+        }
     }
 
     core->num_workers = core->cfg.num_workers;
     core->workers = (DaemonWorker *)calloc(core->num_workers, sizeof(DaemonWorker));
     if (!core->workers) {
         if (core->raft) {
+            raft_node_set_pin_hooks(core->raft, NULL, NULL, NULL);
             raft_node_set_notify_callbacks(core->raft, NULL, NULL, NULL);
             raft_node_stop(core->raft);
             core->raft = NULL;
@@ -1142,6 +1306,12 @@ void daemon_core_destroy(DaemonCore *core) {
         core->workers = NULL;
     }
 
+    /* Detach Raft notify & pin hooks BEFORE closing open engines */
+    if (core->raft) {
+        raft_node_set_pin_hooks(core->raft, NULL, NULL, NULL);
+        raft_node_set_notify_callbacks(core->raft, NULL, NULL, NULL);
+    }
+
     /* Flush & close all remaining open engines cleanly */
     pthread_mutex_lock(&core->reg_mu);
     EngineEntry *cur = core->engines_head;
@@ -1157,7 +1327,6 @@ void daemon_core_destroy(DaemonCore *core) {
     }
 
     if (core->raft) {
-        raft_node_set_notify_callbacks(core->raft, NULL, NULL, NULL);
         raft_node_stop(core->raft);
         core->raft = NULL;
     }
@@ -3450,29 +3619,162 @@ int daemon_handle_cluster_info(DaemonCore *core, DaemonBuf *out) {
     daemon_buf_append_u64(out, rs.wal_bytes);
     daemon_buf_append_str(out, ",\"forwarding_enabled\":");
     daemon_buf_append_str(out, core->cfg.raft_no_forward ? "false" : "true");
+    daemon_buf_append_str(out, ",\"member_count\":");
+    daemon_buf_append_u64(out, rs.member_count);
+    daemon_buf_append_str(out, ",\"voter_count\":");
+    daemon_buf_append_u64(out, rs.voter_count);
+    daemon_buf_append_str(out, ",\"self_is_voter\":");
+    daemon_buf_append_str(out, rs.self_is_voter ? "true" : "false");
+    daemon_buf_append_str(out, ",\"tls_enabled\":");
+    daemon_buf_append_str(out, rs.tls_enabled ? "true" : "false");
+    daemon_buf_append_str(out, ",\"last_pinned_snap\":");
+    if (rs.last_pinned_snap[0]) daemon_buf_append_json_cstr(out, rs.last_pinned_snap);
+    else daemon_buf_append_str(out, "null");
+    daemon_buf_append_str(out, ",\"pinned_snap_count\":");
+    daemon_buf_append_u64(out, rs.pinned_snap_count);
     daemon_buf_append_str(out, ",\"peers\":[");
-    for (size_t i = 0; i < core->cfg.raft_peer_count; i++) {
-        const DaemonRaftPeer *p = &core->cfg.raft_peers[i];
+    RaftMemberInfo mems[DAEMON_MAX_RAFT_PEERS];
+    size_t n_mems = raft_node_get_members(core->raft, mems, DAEMON_MAX_RAFT_PEERS);
+    for (size_t i = 0; i < n_mems; i++) {
+        const RaftMemberInfo *m = &mems[i];
         if (i > 0) daemon_buf_append_char(out, ',');
-        char raddr[300];
-        if (strchr(p->raft_host, ':') != NULL) {
-            snprintf(raddr, sizeof(raddr), "[%s]:%u", p->raft_host, (unsigned)p->raft_port);
-        } else {
-            snprintf(raddr, sizeof(raddr), "%s:%u", p->raft_host, (unsigned)p->raft_port);
-        }
         daemon_buf_append_str(out, "{\"node_id\":");
-        daemon_buf_append_u64(out, p->node_id);
+        daemon_buf_append_u64(out, m->node_id);
+        daemon_buf_append_str(out, ",\"role\":");
+        daemon_buf_append_json_cstr(out, m->is_voter ? "voter" : "learner");
         daemon_buf_append_str(out, ",\"raft_addr\":");
-        daemon_buf_append_json_cstr(out, raddr);
+        daemon_buf_append_json_cstr(out, m->raft_addr);
         daemon_buf_append_str(out, ",\"http_url\":");
-        if (p->http_url[0]) daemon_buf_append_json_cstr(out, p->http_url);
+        if (m->http_url[0]) daemon_buf_append_json_cstr(out, m->http_url);
+        else daemon_buf_append_str(out, "null");
+        daemon_buf_append_str(out, ",\"tls_pin\":");
+        if (m->tls_pin_sha256[0]) daemon_buf_append_json_cstr(out, m->tls_pin_sha256);
         else daemon_buf_append_str(out, "null");
         daemon_buf_append_str(out, ",\"is_self\":");
-        daemon_buf_append_str(out, p->node_id == core->cfg.raft_id ? "true" : "false");
+        daemon_buf_append_str(out, m->node_id == core->cfg.raft_id ? "true" : "false");
         daemon_buf_append_str(out, ",\"is_leader\":");
-        daemon_buf_append_str(out, (rs.leader_id != 0 && p->node_id == rs.leader_id) ? "true" : "false");
+        daemon_buf_append_str(out, (rs.leader_id != 0 && m->node_id == rs.leader_id) ? "true" : "false");
         daemon_buf_append_char(out, '}');
     }
     daemon_buf_append_str(out, "]}");
+    return 200;
+}
+
+static bool split_raft_host_port(const char *addr, char *host_out, size_t hcap, uint16_t *port_out) {
+    if (!addr || !addr[0]) return false;
+    *port_out = 0;
+    if (addr[0] == '[') {
+        const char *rb = strchr(addr + 1, ']');
+        if (!rb || rb[1] != ':') return false;
+        size_t hl = (size_t)(rb - (addr + 1));
+        if (hl == 0 || hl >= hcap) return false;
+        memcpy(host_out, addr + 1, hl);
+        host_out[hl] = '\0';
+        char *end = NULL;
+        unsigned long p = strtoul(rb + 2, &end, 10);
+        if (!end || *end != '\0' || p == 0 || p > 65535UL) return false;
+        *port_out = (uint16_t)p;
+        return true;
+    }
+    const char *col = strrchr(addr, ':');
+    if (!col) return false;
+    size_t hl = (size_t)(col - addr);
+    if (hl == 0 || hl >= hcap) return false;
+    memcpy(host_out, addr, hl);
+    host_out[hl] = '\0';
+    char *end = NULL;
+    unsigned long p = strtoul(col + 1, &end, 10);
+    if (!end || *end != '\0' || p == 0 || p > 65535UL) return false;
+    *port_out = (uint16_t)p;
+    return true;
+}
+
+int daemon_handle_cluster_member_upsert(DaemonCore *core,
+                                        const ParsedMemberReq *req,
+                                        DaemonBuf *out) {
+    if (!core || !core->raft) {
+        daemon_format_error_json(out, "BAD_REQUEST", 0,
+                                 "cluster membership API requires Raft mode");
+        return 400;
+    }
+    if (!req || !daemon_member_ok(req)) {
+        daemon_format_error_json(out, "BAD_REQUEST", 0, "invalid member request");
+        return 400;
+    }
+    if (!raft_node_is_leader(core->raft)) {
+        daemon_format_not_leader_json(core, out, "membership changes require the Raft leader");
+        return 503;
+    }
+
+    uint64_t nid = daemon_member_node_id(req);
+    int role = daemon_member_role(req);
+    char raddr[300] = {0};
+    char hurl[256]  = {0};
+    char tpin[65]   = {0};
+    daemon_member_raft_addr_copy(req, (uint8_t *)raddr, sizeof(raddr));
+    daemon_member_http_url_copy(req, (uint8_t *)hurl, sizeof(hurl));
+    daemon_member_tls_pin_copy(req, (uint8_t *)tpin, sizeof(tpin));
+
+    char host[256] = {0};
+    uint16_t port = 0;
+    if (raddr[0] != '\0') {
+        if (!split_raft_host_port(raddr, host, sizeof(host), &port)) {
+            daemon_format_error_json(out, "BAD_REQUEST", 0,
+                                     "invalid raft_addr (expected host:port or [ipv6]:port)");
+            return 400;
+        }
+    }
+
+    int rc = -1;
+    if (role == DAEMON_MEMBER_ROLE_LEARNER) {
+        rc = raft_node_add_learner(core->raft, nid, host[0] ? host : NULL, port,
+                                   hurl[0] ? hurl : NULL, tpin[0] ? tpin : NULL, 5000);
+    } else if (role == DAEMON_MEMBER_ROLE_VOTER) {
+        rc = raft_node_promote_voter(core->raft, nid, host[0] ? host : NULL, port,
+                                     hurl[0] ? hurl : NULL, tpin[0] ? tpin : NULL, 5000);
+    } else if (role == DAEMON_MEMBER_ROLE_DEMOTE) {
+        rc = raft_node_demote_learner(core->raft, nid, 5000);
+    }
+
+    if (rc != 0) {
+        if (!raft_node_is_leader(core->raft)) {
+            daemon_format_not_leader_json(core, out, "lost leadership during membership change");
+            return 503;
+        }
+        daemon_format_error_json(out, "CONFLICT", 0,
+                                 "membership change rejected (invalid transition or change in flight)");
+        return 409;
+    }
+    return daemon_handle_cluster_info(core, out);
+}
+
+int daemon_handle_cluster_member_delete(DaemonCore *core,
+                                        uint64_t node_id,
+                                        DaemonBuf *out) {
+    if (!core || !core->raft) {
+        daemon_format_error_json(out, "BAD_REQUEST", 0,
+                                 "cluster membership API requires Raft mode");
+        return 400;
+    }
+    if (node_id == 0) {
+        daemon_format_error_json(out, "BAD_REQUEST", 0, "invalid node_id");
+        return 400;
+    }
+    if (!raft_node_is_leader(core->raft)) {
+        daemon_format_not_leader_json(core, out, "membership removal requires the Raft leader");
+        return 503;
+    }
+    if (raft_node_remove_member(core->raft, node_id, 5000) != 0) {
+        if (!raft_node_is_leader(core->raft)) {
+            daemon_format_not_leader_json(core, out, "lost leadership during membership removal");
+            return 503;
+        }
+        daemon_format_error_json(out, "CONFLICT", 0,
+                                 "membership removal rejected (unknown node, last voter, or change in flight)");
+        return 409;
+    }
+    daemon_buf_append_str(out, "{\"ok\":true,\"removed_node_id\":");
+    daemon_buf_append_u64(out, node_id);
+    daemon_buf_append_char(out, '}');
     return 200;
 }

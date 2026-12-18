@@ -491,6 +491,9 @@
          (RaftApplyResult (if ok OBJ_OK OBJ_ERR) req-id idx OP_S3_CHECKPOINT
                           (trunc u8 0) (bytes-empty) (bytes-empty)))]
 
+      [(= op OP_CONFIG)
+       (RaftApplyResult OBJ_OK req-id idx OP_CONFIG (trunc u8 0) (bytes-empty) (bytes-empty))]
+
       [else
        (RaftApplyResult OBJ_ERR req-id idx op (trunc u8 0) (bytes-empty) (bytes-empty))])))
 
@@ -617,7 +620,9 @@
             (recur (+! i 1))))))
     (CheckpointPayload (field plan target-index)
                        (field plan target-term)
-                       out)))
+                       out
+                       (bytes-empty)
+                       (vec-new #:types (RaftMember)))))
 
 ;; ============================================================================
 ;; Unit Tests (`bedrockc test raft/tier.rkt`)

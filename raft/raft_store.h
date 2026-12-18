@@ -36,6 +36,20 @@ typedef struct RaftPeerAddr {
     uint16_t    port;
 } RaftPeerAddr;
 
+typedef struct RaftPeerExt {
+    int         is_learner;     /* 0 = voting member (default), 1 = non-voting learner */
+    const char *http_url;       /* Optional peer HTTP/HTTPS base URL (e.g. "http://127.0.0.1:8081") */
+    const char *tls_pin_sha256; /* Optional 64-hex leaf DER SHA-256 certificate pin */
+} RaftPeerExt;
+
+typedef struct RaftMemberInfo {
+    uint64_t node_id;
+    uint8_t  is_voter;
+    char     raft_addr[300];
+    char     http_url[256];
+    char     tls_pin_sha256[65];
+} RaftMemberInfo;
+
 typedef struct RaftNodeConfig {
     uint64_t                   self_id;
     const RaftPeerAddr        *peers;
@@ -66,6 +80,21 @@ typedef struct RaftNodeConfig {
     uint32_t                   election_max_ms;
     uint32_t                   propose_timeout_ms;
     uint64_t                   rng_seed;
+
+    /* Optional Mutual TLS 1.3 peer transport (enabled when tls_cert_path && tls_key_path set).
+     * Fail-closed: zero plaintext fallback when enabled. */
+    const RaftPeerExt         *peers_ext;        /* Optional parallel array[n_peers] (NULL = all voters) */
+    const char                *tls_cert_path;
+    const char                *tls_key_path;
+    const char                *tls_ca_path;      /* Optional if tls_require_pin != 0 */
+    const char                *tls_alpn;         /* Optional; default "mvcc-raft/1/<prefix-or-default>" */
+    int                        tls_require_pin;  /* 1 = require exact peer leaf DER SHA-256 pin match */
+
+    /* Optional snapshot-pinned S3 GC coordination (leader only; 0 = disabled by default).
+     * When pin_retain_count > 0, each S3 checkpoint pins a native `raft-ckpt-<term>-<idx>`
+     * immutable snapshot before flushing and rolls/sweeps expired pins beyond the window. */
+    uint32_t                   pin_retain_count;
+    int64_t                    pin_gc_grace_ms;  /* Grace window passed to db_engine_sweep_objects */
 } RaftNodeConfig;
 
 typedef struct RaftNodeStats {
@@ -85,6 +114,12 @@ typedef struct RaftNodeStats {
     uint64_t s3_flush_err;
     uint64_t s3_fenced_412;
     uint64_t wal_bytes;
+    uint32_t member_count;
+    uint32_t voter_count;
+    uint8_t  self_is_voter;
+    uint8_t  tls_enabled;
+    char     last_pinned_snap[128];
+    uint32_t pinned_snap_count;
 } RaftNodeStats;
 
 /* Start a Raft write-back node (recovers vote.meta + raft.wal from data_dir, acquires flock).
@@ -117,6 +152,37 @@ void raft_node_set_notify_callbacks(RaftNodeHandle *node,
                                     raft_head_notify_fn on_head,
                                     raft_snap_notify_fn on_snap,
                                     void *ctx);
+
+/* Optional snapshot-pinned S3 GC coordination hooks (for multi-DB daemons).
+ * When NULL and `pin_retain_count > 0`, `raft/runtime.c` pins/retires `attached_engine` directly.
+ * `on_pin(ctx, snap_name)` creates immutable pin `snap_name` before S3 flush.
+ * `on_retire(ctx, retain_count, grace_ms)` deletes oldest `raft-ckpt-*` pins beyond `retain_count`
+ * and runs `db_engine_sweep_objects(eng, grace_ms, &st)`, returning live pin count (>= 0) or -1. */
+typedef int (*raft_pin_create_fn)(void *ctx, const char *snap_name);
+typedef int (*raft_pin_retire_fn)(void *ctx, uint32_t retain_count, int64_t grace_ms);
+void raft_node_set_pin_hooks(RaftNodeHandle *node,
+                             raft_pin_create_fn on_pin,
+                             raft_pin_retire_fn on_retire,
+                             void *ctx);
+
+/* Dynamic cluster membership (Raft §4.1 single-server + §4.2.1 non-voting learners).
+ * All four calls propose an OP_CONFIG entry on the leader and wait for quorum commit.
+ * Returns 0 on commit, -1 if not leader, another config change is in flight, or invalid. */
+int raft_node_add_learner(RaftNodeHandle *node, uint64_t node_id,
+                          const char *host, uint16_t port,
+                          const char *http_url, const char *tls_pin_sha256,
+                          uint32_t timeout_ms);
+int raft_node_promote_voter(RaftNodeHandle *node, uint64_t node_id,
+                            const char *host, uint16_t port,
+                            const char *http_url, const char *tls_pin_sha256,
+                            uint32_t timeout_ms);
+int raft_node_demote_learner(RaftNodeHandle *node, uint64_t node_id, uint32_t timeout_ms);
+int raft_node_remove_member(RaftNodeHandle *node, uint64_t node_id, uint32_t timeout_ms);
+
+/* Thread-safe snapshot of current cluster membership roster (up to `max_members`). */
+size_t raft_node_get_members(RaftNodeHandle *node,
+                             RaftMemberInfo *out_members,
+                             size_t max_members);
 
 /* Wait until local `last_applied >= min_index` (for follower read-your-writes sessions).
  * Returns 0 once caught up, -1 on timeout, shutdown, or disk fault. */

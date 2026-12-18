@@ -24,6 +24,11 @@
   decode-checkpoint-payload
   encode-checkpoint-file
   decode-checkpoint-file
+  ;; Dynamic membership ConfigChange payload (`OP_CONFIG`)
+  encode-member-into!
+  decode-member-at!
+  encode-config-change
+  decode-config-change
   ;; Raft log entry codec
   encode-entry-into!
   decode-entry-at!
@@ -181,13 +186,62 @@
                    (load-be u64 s 32))))
 
 ;; ============================================================================
+;; 1b. Dynamic Membership Member & ConfigChange Codecs
+;; ============================================================================
+
+(define-fn (encode-member-into! [b : (Mut Bytes)] [m : (Ref RaftMember)]) -> Unit
+  (bytes-push-be-u64! b (field m node-id))
+  (bytes-push! b (field m is-voter))
+  (bytes-push-be-u16! b (trunc u16 (bytes-len (field m raft-addr))))
+  (bytes-append! b (field m raft-addr))
+  (bytes-push-be-u16! b (trunc u16 (bytes-len (field m http-url))))
+  (bytes-append! b (field m http-url))
+  (bytes-push-be-u16! b (trunc u16 (bytes-len (field m tls-pin))))
+  (bytes-append! b (field m tls-pin)))
+
+(define-fn (decode-member-at! [s : (Ref (Slice u8 n))] [n : u64] [pos : (Mut u64)]) -> RaftMember
+  #:effects (BadFrame)
+  (let* ([nid  (read-u64-be! s n pos)]
+         [vot  (read-u8! s n pos)]
+         [alen (zext u64 (read-u16-be! s n pos))]
+         [addr (read-bytes-n! s n pos alen 512)]
+         [ulen (zext u64 (read-u16-be! s n pos))]
+         [url  (read-bytes-n! s n pos ulen 512)]
+         [plen (zext u64 (read-u16-be! s n pos))]
+         [pin  (read-bytes-n! s n pos plen 128)])
+    (when (= nid 0)
+      (perform BadFrame))
+    (RaftMember nid (if (= vot 0) (trunc u8 0) (trunc u8 1)) addr url pin)))
+
+(define-fn (encode-config-change [chg : (Ref ConfigChange)]) -> Bytes
+  (let ([b (bytes-with-cap 96)])
+    (bytes-push! b (trunc u8 1)) ;; config payload version
+    (bytes-push! b (field chg kind))
+    (encode-member-into! b (field chg member))
+    b))
+
+(define-fn (decode-config-change [s : (Ref (Slice u8 n))] [n : u64]) -> ConfigChange
+  #:effects (BadFrame)
+  (var [pos : u64 0])
+  (let* ([ver  (read-u8! s n pos)]
+         [kind (read-u8! s n pos)])
+    (when (!= ver 1)
+      (perform BadFrame))
+    (when (or (< kind CFG_ADD_LEARNER) (> kind CFG_REMOVE_NODE))
+      (perform BadFrame))
+    (let ([m (decode-member-at! s n pos)])
+      (when (!= (deref pos) n)
+        (perform BadFrame))
+      (ConfigChange kind m))))
+
+;; ============================================================================
 ;; 2. Checkpoint / S3 Snapshot Metadata Payload
 ;; ============================================================================
 
 (define-fn (encode-checkpoint-payload [cp : (Ref CheckpointPayload)]) -> Bytes
   (let-view ([metas (field cp metas)])
     (let-view ([(sl cnt) (vec-slice metas)])
-      (let ([b (bytes-with-cap (+ 24 (* cnt 48)))])
+      (let ([b (bytes-with-cap (+ 32 (* cnt 48)))])
         (bytes-push-be-u64! b (field cp flushed-index))
         (bytes-push-be-u64! b (field cp flushed-term))
         (bytes-push-be-u32! b (trunc u32 cnt))
@@ -205,6 +259,21 @@
                 (bytes-push-be-u16! b (trunc u16 slen))
                 (bytes-append! b (field p s3-etag))))
             (recur (+! i 1))))
+        ;; Optional v2 trailing extension carrying pinned snapshot name & cluster membership
+        (let ([has-pin (> (bytes-len (field cp pinned-snap)) 0)]
+              [mcnt (let-view ([ms (field cp members)]) (vec-len ms))])
+          (when (or has-pin (> mcnt 0))
+            (bytes-push! b (trunc u8 1)) ;; ext tag = 1
+            (bytes-push-be-u16! b (trunc u16 (bytes-len (field cp pinned-snap))))
+            (bytes-append! b (field cp pinned-snap))
+            (bytes-push-be-u32! b (trunc u32 mcnt))
+            (let-view ([ms (field cp members)])
+              (let-view ([(msl mn) (vec-slice ms)])
+                (loop ([j : u64 0]) #:invariant (<= j mn)
+                  (when (< j mn)
+                    (let-view ([m (slice-at msl j)])
+                      (encode-member-into! b m))
+                    (recur (+! j 1))))))))
         b))))
 
 (define-fn (decode-checkpoint-payload [s : (Ref (Slice u8 n))] [n : u64]) -> CheckpointPayload
@@ -227,10 +296,26 @@
                  [se   (read-bytes-n! s n pos slen MAX_ETAG_BYTES)])
             (vec-push! metas (MetaEtagPair key he se ex)))
           (recur (+! i 1))))
-      (let ([end-pos (deref pos)])
-        (when (!= end-pos n)
-          (perform BadFrame)))
-      (CheckpointPayload fidx fterm metas))))
+      (var [pinned : Bytes (bytes-empty)])
+      (let ([members (vec-new #:types (RaftMember))])
+        (when (< (deref pos) n)
+          (let ([ext-tag (read-u8! s n pos)])
+            (when (!= ext-tag 1)
+              (perform BadFrame))
+            (let* ([plen (zext u64 (read-u16-be! s n pos))]
+                   [pstr (read-bytes-n! s n pos plen 256)]
+                   [mcnt (zext u64 (read-u32-be! s n pos))])
+              (when (> mcnt MAX_CLUSTER_MEMBERS)
+                (perform BadFrame))
+              (set! pinned pstr)
+              (loop ([j : u64 0]) #:invariant (<= j mcnt)
+                (when (< j mcnt)
+                  (vec-push! members (decode-member-at! s n pos))
+                  (recur (+! j 1)))))))
+        (let ([end-pos (deref pos)])
+          (when (!= end-pos n)
+            (perform BadFrame)))
+        (CheckpointPayload fidx fterm metas pinned members)))))
 
 ;; Durable `checkpoint.meta` file ("LRCP" v1 + length + payload + IEEE CRC32).
 (define-fn (encode-checkpoint-file [cp : (Ref CheckpointPayload)]) -> Bytes
@@ -297,7 +382,7 @@
          [betag  (read-bytes-n! s n pos blen MAX_ETAG_BYTES)]
          [dlen   (zext u64 (read-u32-be! s n pos))]
          [data   (read-bytes-n! s n pos dlen MAX_RPC_FRAME_BYTES)])
-    (when (> op OP_S3_CHECKPOINT)
+    (when (> op OP_CONFIG)
       (perform BadFrame))
     (RaftLogEntry idx term op flags req-id key eetag betag data)))
 
@@ -905,3 +990,34 @@
                               #f)
                             [(BadFrame) #t])])
         (and ok1 bad-rejected)))))
+
+(define-test test-config-and-checkpoint-v2-roundtrip
+  (let* ([m1 (raft-member-new 1 (trunc u8 1) (bytes-from-u8 (trunc u8 65))
+                              (bytes-from-u8 (trunc u8 66)) (bytes-from-u8 (trunc u8 67)))]
+         [m2 (raft-member-new 4 (trunc u8 0) (bytes-from-u8 (trunc u8 68))
+                              (bytes-empty) (bytes-empty))]
+         [chg (ConfigChange CFG_ADD_LEARNER (raft-member-clone m2))]
+         [cenc (encode-config-change chg)]
+         [ok-chg (handle
+                   (let-view ([(s n) (bytes-slice cenc)])
+                     (let ([dec (decode-config-change s n)])
+                       (and (= (field dec kind) CFG_ADD_LEARNER)
+                            (= (field (field dec member) node-id) 4)
+                            (= (field (field dec member) is-voter) 0)
+                            (= (bytes-len (field (field dec member) raft-addr)) 1))))
+                   [(BadFrame) #f])])
+    (let ([mems (vec-with-cap #:types (RaftMember) 2)])
+      (vec-push! mems m1)
+      (vec-push! mems m2)
+      (let* ([cp (checkpoint-payload-new-full 42 7 (vec-new #:types (MetaEtagPair))
+                                              (bytes-from-u8 (trunc u8 80)) mems)]
+             [enc (encode-checkpoint-file cp)]
+             [ok-cp (handle
+                      (let-view ([(s n) (bytes-slice enc)])
+                        (let ([dec (decode-checkpoint-file s n)])
+                          (and (= (field dec flushed-index) 42)
+                               (= (field dec flushed-term) 7)
+                               (= (bytes-len (field dec pinned-snap)) 1)
+                               (= (let-view ([dm (field dec members)]) (vec-len dm)) 2))))
+                      [(BadFrame) #f])])
+        (and ok-chg ok-cp)))))

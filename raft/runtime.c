@@ -31,6 +31,7 @@
 
 #include "raft_store.h"
 #include "raft_core.h"
+#include "tls.h"
 #include "../daemon/poller.h"
 
 #include <arpa/inet.h>
@@ -60,16 +61,24 @@
 #define R_OP_CAS_OBJ       2u
 #define R_OP_DEL_OBJ       3u
 #define R_OP_S3_CHECKPOINT 4u
+#define R_OP_CONFIG        5u
 
-#define R_ACT_SEND_RPC          1u
-#define R_ACT_PERSIST_VOTE      2u
-#define R_ACT_PERSIST_APPEND    3u
-#define R_ACT_PERSIST_TRUNCATE  4u
-#define R_ACT_PERSIST_COMPACT   5u
+#define R_CFG_ADD_LEARNER    1u
+#define R_CFG_PROMOTE_VOTER  2u
+#define R_CFG_DEMOTE_LEARNER 3u
+#define R_CFG_REMOVE_NODE    4u
+#define R_MAX_MEMBERS        64u
+
+#define R_ACT_SEND_RPC           1u
+#define R_ACT_PERSIST_VOTE       2u
+#define R_ACT_PERSIST_APPEND     3u
+#define R_ACT_PERSIST_TRUNCATE   4u
+#define R_ACT_PERSIST_COMPACT    5u
 #define R_ACT_COMMIT_ADVANCED    6u
 #define R_ACT_S3_SNAP_INSTALLED  7u
 #define R_ACT_PERSIST_CHECKPOINT 8u
 #define R_ACT_READ_INDEX_READY   9u
+#define R_ACT_CONFIG_CHANGED     10u
 
 #define R_LOOKUP_MISS      0u
 #define R_LOOKUP_HIT       1u
@@ -322,22 +331,30 @@ typedef struct PeerOut {
     uint64_t                node_id;
     char                    host[256];
     uint16_t                port;
+    char                    tls_pin_sha256[65];
     struct sockaddr_storage addr;
     socklen_t               addr_len;
     int                     addr_valid;
     int                     fd;
     int                     connecting;
+    RaftTlsConn            *tls;
+    int                     tls_handshaking;
     uint32_t                ev_mask;
     uint8_t                *buf;
     size_t                  len;
     size_t                  cap;
     size_t                  off;
     uint64_t                last_try_ms;
+    int                     removed;
+    uint64_t                removed_at_ms;
 } PeerOut;
 
 typedef struct InboundConn {
-    int        fd;
-    RpcFramer *framer;
+    int          fd;
+    RpcFramer   *framer;
+    RaftTlsConn *tls;
+    int          tls_handshaking;
+    uint32_t     ev_mask;
 } InboundConn;
 
 struct RaftNodeHandle {
@@ -359,11 +376,18 @@ struct RaftNodeHandle {
     void                      *backing_ctx;
     int                        take_backing_ownership;
 
+    /* Optional Mutual TLS 1.3 transport context (immutable once started) */
+    RaftTlsContext            *tls_ctx;
+    char                       tls_alpn[128];
+    int                        tls_require_pin;
+
     /* Config */
     uint32_t flush_interval_ms;
     uint32_t flush_dirty_ops;
     uint64_t flush_dirty_bytes;
     uint32_t propose_timeout_ms;
+    uint32_t pin_retain_count;
+    int64_t  pin_gc_grace_ms;
 
     /* Core Raft + Write-Back Tier state guarded by `mu` */
     pthread_mutex_t mu;
@@ -380,10 +404,12 @@ struct RaftNodeHandle {
     uint64_t        s3_flush_ok;
     uint64_t        s3_flush_err;
     uint64_t        s3_fenced_412;
+    uint32_t        pinned_snap_count;
 
     /* Networking (owned exclusively by io_thread after start) */
-    PeerOut        *peers;
+    PeerOut        *peers[R_MAX_MEMBERS];
     size_t          n_peers;
+    atomic_int      peers_dirty;
     char            listen_host[256];
     uint16_t        listen_port;
     int             listen_fd;
@@ -391,6 +417,12 @@ struct RaftNodeHandle {
     DaemonPoller    poller;
     InboundConn     inbounds[MAX_INBOUND_CONNS];
     size_t          n_inbounds;
+
+    /* Optional snapshot-pin hooks (multi-DB daemon coordination) */
+    pthread_mutex_t     pin_hook_mu;
+    raft_pin_create_fn  on_pin_cb;
+    raft_pin_retire_fn  on_retire_cb;
+    void               *pin_cb_ctx;
 
     /* Outbound RPC send queue from any thread -> io_thread */
     pthread_mutex_t send_mu;
@@ -787,6 +819,9 @@ static void execute_actions_and_apply_locked(RaftNodeHandle *n) {
                 uint64_t rid = raft_br_actions_arg0(acts, i);
                 uint64_t ridx = raft_br_actions_arg1(acts, i);
                 mark_read_confirmed_locked(n, rid, ridx);
+            } else if (kind == R_ACT_CONFIG_CHANGED) {
+                atomic_store_explicit(&n->peers_dirty, 1, memory_order_release);
+                wake_io_thread(n);
             } else if (kind == R_ACT_COMMIT_ADVANCED) {
                 need_apply = 1;
             } else if (kind == R_ACT_SEND_RPC) {
@@ -803,11 +838,6 @@ static void execute_actions_and_apply_locked(RaftNodeHandle *n) {
             /* Fail closed: never send RPC acks or apply state after a durability error! */
             trigger_disk_fault_locked(n);
             return;
-        }
-
-        if (raft_br_node_role(n->raft) != R_ROLE_LEADER) {
-            if (n->pending_head != NULL) fail_all_pending_locked(n, DB_OBJ_ERR);
-            if (n->read_head != NULL) fail_all_reads_locked(n, DB_OBJ_ERR);
         }
 
         if (need_apply || raft_br_node_commit_index(n->raft) > raft_br_node_last_applied(n->raft)) {
@@ -871,8 +901,18 @@ static void execute_actions_and_apply_locked(RaftNodeHandle *n) {
                 }
             }
             resolve_ready_reads_locked(n);
+            /* Fail any remaining uncommitted proposals/reads AFTER applying committed entries
+             * (so a leader's own committed self-removal OP_CONFIG resolves cleanly as DB_OBJ_OK). */
+            if (raft_br_node_role(n->raft) != R_ROLE_LEADER) {
+                if (n->pending_head != NULL) fail_all_pending_locked(n, DB_OBJ_ERR);
+                if (n->read_head != NULL) fail_all_reads_locked(n, DB_OBJ_ERR);
+            }
         } else {
             resolve_ready_reads_locked(n);
+            if (raft_br_node_role(n->raft) != R_ROLE_LEADER) {
+                if (n->pending_head != NULL) fail_all_pending_locked(n, DB_OBJ_ERR);
+                if (n->read_head != NULL) fail_all_reads_locked(n, DB_OBJ_ERR);
+            }
             if (nacts == 0) break;
         }
     }
@@ -1043,6 +1083,189 @@ static int propose_sync(RaftNodeHandle *n, uint8_t op, uint8_t flags,
     return st;
 }
 
+static int propose_config_sync(RaftNodeHandle *n, uint8_t kind,
+                               uint64_t node_id, uint8_t is_voter,
+                               const char *raft_addr, const char *http_url,
+                               const char *tls_pin, uint32_t timeout_ms) {
+    pthread_cond_t cv;
+    pthread_cond_init(&cv, NULL);
+
+    PendingProp prop;
+    memset(&prop, 0, sizeof(prop));
+    prop.is_sync = 1;
+    prop.sync_cv = &cv;
+
+    uint64_t alen = raft_addr ? (uint64_t)strlen(raft_addr) : 0;
+    uint64_t ulen = http_url ? (uint64_t)strlen(http_url) : 0;
+    uint64_t plen = tls_pin ? (uint64_t)strlen(tls_pin) : 0;
+
+    pthread_mutex_lock(&n->mu);
+    if (atomic_load_explicit(&n->stopping, memory_order_acquire) != 0 ||
+        atomic_load_explicit(&n->disk_faulted, memory_order_acquire) != 0 ||
+        raft_br_node_role(n->raft) != R_ROLE_LEADER) {
+        pthread_mutex_unlock(&n->mu);
+        pthread_cond_destroy(&cv);
+        return DB_OBJ_ERR;
+    }
+
+    uint64_t now = mono_ms();
+    prop.req_id = ++n->next_req_id;
+    prop.term = raft_br_node_term(n->raft);
+    prop.deadline_ms = now + (timeout_ms > 0 ? timeout_ms : n->propose_timeout_ms);
+
+    uint64_t idx = raft_br_node_propose_config(
+        n->raft, prop.req_id, kind, node_id, is_voter,
+        safe_ptr((const uint8_t *)raft_addr, alen), alen,
+        safe_ptr((const uint8_t *)http_url, ulen), ulen,
+        safe_ptr((const uint8_t *)tls_pin, plen), plen,
+        now);
+    if (idx == 0) {
+        pthread_mutex_unlock(&n->mu);
+        pthread_cond_destroy(&cv);
+        return DB_OBJ_ERR;
+    }
+    prop.index = idx;
+
+    if (n->pending_tail) n->pending_tail->next = &prop;
+    else n->pending_head = &prop;
+    n->pending_tail = &prop;
+
+    execute_actions_and_apply_locked(n);
+
+    while (!prop.sync_done) {
+        if (atomic_load_explicit(&n->stopping, memory_order_acquire) != 0 ||
+            atomic_load_explicit(&n->disk_faulted, memory_order_acquire) != 0) {
+            PendingProp **pp = &n->pending_head;
+            PendingProp *prev = NULL;
+            while (*pp) {
+                if (*pp == &prop) {
+                    *pp = prop.next;
+                    if (n->pending_tail == &prop) n->pending_tail = prev;
+                    break;
+                }
+                prev = *pp;
+                pp = &(*pp)->next;
+            }
+            prop.sync_status = DB_OBJ_ERR;
+            prop.sync_done = 1;
+            break;
+        }
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 25000000L;
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+        pthread_cond_timedwait(&cv, &n->mu, &ts);
+        fail_timed_out_pending_locked(n, mono_ms());
+    }
+    int st = prop.sync_status;
+    pthread_mutex_unlock(&n->mu);
+    pthread_cond_destroy(&cv);
+    return st;
+}
+
+/* =========================================================================
+ * Snapshot-Pinned S3 GC Coordination Helpers (Failover-Safe via meta/registry)
+ * ========================================================================= */
+
+typedef struct PinListEntry {
+    char     name[128];
+    uint64_t term;
+    uint64_t idx;
+    uint64_t created_ms;
+} PinListEntry;
+
+typedef struct PinListCollector {
+    PinListEntry *items;
+    size_t        count;
+    size_t        cap;
+    const char   *check_exists;
+    int           found_exists;
+} PinListCollector;
+
+static int pin_list_cb(void *user_data, const db_snapshot_info *info) {
+    PinListCollector *c = (PinListCollector *)user_data;
+    if (!c || !info || !info->name) return 0;
+    if (c->check_exists && strcmp(info->name, c->check_exists) == 0) {
+        c->found_exists = 1;
+    }
+    if (strncmp(info->name, "raft-ckpt-", 10) != 0) return 0;
+    unsigned long long term = 0, idx = 0;
+    if (sscanf(info->name + 10, "%llu-%llu", &term, &idx) != 2) return 0;
+    if (c->count == c->cap) {
+        size_t ncap = c->cap ? c->cap * 2 : 16;
+        PinListEntry *ni = (PinListEntry *)realloc(c->items, ncap * sizeof(*ni));
+        if (!ni) return 1;
+        c->items = ni;
+        c->cap = ncap;
+    }
+    PinListEntry *e = &c->items[c->count++];
+    snprintf(e->name, sizeof(e->name), "%s", info->name);
+    e->term = (uint64_t)term;
+    e->idx = (uint64_t)idx;
+    e->created_ms = info->created_at_ms;
+    return 0;
+}
+
+static int pin_entry_cmp(const void *a, const void *b) {
+    const PinListEntry *pa = (const PinListEntry *)a;
+    const PinListEntry *pb = (const PinListEntry *)b;
+    if (pa->term != pb->term) return pa->term < pb->term ? -1 : 1;
+    if (pa->idx != pb->idx) return pa->idx < pb->idx ? -1 : 1;
+    if (pa->created_ms != pb->created_ms) return pa->created_ms < pb->created_ms ? -1 : 1;
+    return strcmp(pa->name, pb->name);
+}
+
+static int default_engine_pin_and_retire(db_engine *eng, const char *pin_name,
+                                         uint32_t retain_count, int64_t grace_ms,
+                                         uint32_t *out_live_pins) {
+    if (!eng || !pin_name || !pin_name[0]) return -1;
+    PinListCollector col;
+    memset(&col, 0, sizeof(col));
+    col.check_exists = pin_name;
+    (void)db_engine_snapshot_list(eng, pin_list_cb, &col);
+
+    int created_or_existed = 0;
+    if (col.found_exists) {
+        created_or_existed = 1;
+    } else {
+        int rc = db_engine_snapshot_create(eng, pin_name, NULL);
+        if (rc == DB_OK) {
+            created_or_existed = 1;
+        }
+    }
+    free(col.items);
+    if (!created_or_existed) return -1;
+
+    /* Re-list all `raft-ckpt-*` pins from `meta/registry` (failover-safe across leaders!) */
+    memset(&col, 0, sizeof(col));
+    (void)db_engine_snapshot_list(eng, pin_list_cb, &col);
+    if (col.count > 1) {
+        qsort(col.items, col.count, sizeof(PinListEntry), pin_entry_cmp);
+    }
+    size_t deleted = 0;
+    if (col.count > retain_count) {
+        size_t to_del = col.count - retain_count;
+        for (size_t i = 0; i < to_del; i++) {
+            if (db_engine_snapshot_delete(eng, col.items[i].name) == DB_OK) {
+                deleted++;
+            }
+        }
+    }
+    if (deleted > 0) {
+        db_sweep_stats st;
+        memset(&st, 0, sizeof(st));
+        (void)db_engine_sweep_objects(eng, grace_ms, &st);
+    }
+    if (out_live_pins) {
+        *out_live_pins = (uint32_t)(col.count >= deleted ? (col.count - deleted) : 0);
+    }
+    free(col.items);
+    return 0;
+}
+
 /* =========================================================================
  * 4-Phase S3 Cadence Flusher (Strict Order + HTTP 412 Fencing + Compaction)
  * ========================================================================= */
@@ -1051,6 +1274,62 @@ static int run_one_s3_flush(RaftNodeHandle *n) {
     if (!n->backing_ops || !n->backing_ctx) return -1;
 
     pthread_mutex_lock(&n->flush_exec_mu);
+
+    char pin_name[128] = "";
+    uint32_t live_pins = 0;
+    int have_live_pins = 0;
+
+    pthread_mutex_lock(&n->mu);
+    if (atomic_load_explicit(&n->stopping, memory_order_acquire) != 0 ||
+        raft_br_node_role(n->raft) != R_ROLE_LEADER) {
+        pthread_mutex_unlock(&n->mu);
+        pthread_mutex_unlock(&n->flush_exec_mu);
+        return -1;
+    }
+    uint64_t dirty_now = raft_br_tier_dirty_count(n->tier);
+    uint64_t cur_term = raft_br_node_term(n->raft);
+    uint64_t cur_applied = raft_br_node_last_applied(n->raft);
+    pthread_mutex_unlock(&n->mu);
+
+    if (dirty_now == 0) {
+        pthread_mutex_unlock(&n->flush_exec_mu);
+        return 0;
+    }
+
+    /* Optional snapshot-pinned S3 GC coordination (before capturing FlushPlan so new
+     * meta/snaps/<uid> + updated meta/registry + expired deletes flush atomically in one pass). */
+    if (n->pin_retain_count > 0) {
+        char cand[128];
+        snprintf(cand, sizeof(cand), "raft-ckpt-%llu-%llu",
+                 (unsigned long long)cur_term, (unsigned long long)cur_applied);
+
+        pthread_mutex_lock(&n->pin_hook_mu);
+        if (n->on_pin_cb) {
+            if (n->on_pin_cb(n->pin_cb_ctx, cand) == 0) {
+                snprintf(pin_name, sizeof(pin_name), "%s", cand);
+                if (n->on_retire_cb) {
+                    int rem = n->on_retire_cb(n->pin_cb_ctx, n->pin_retain_count, n->pin_gc_grace_ms);
+                    if (rem >= 0) {
+                        live_pins = (uint32_t)rem;
+                        have_live_pins = 1;
+                    }
+                }
+            }
+            pthread_mutex_unlock(&n->pin_hook_mu);
+        } else {
+            pthread_mutex_unlock(&n->pin_hook_mu);
+            pthread_mutex_lock(&n->notify_exec_mu);
+            db_engine *eng = n->attached_engine;
+            if (eng) {
+                if (default_engine_pin_and_retire(eng, cand, n->pin_retain_count,
+                                                  n->pin_gc_grace_ms, &live_pins) == 0) {
+                    snprintf(pin_name, sizeof(pin_name), "%s", cand);
+                    have_live_pins = 1;
+                }
+            }
+            pthread_mutex_unlock(&n->notify_exec_mu);
+        }
+    }
 
     pthread_mutex_lock(&n->mu);
     if (atomic_load_explicit(&n->stopping, memory_order_acquire) != 0 ||
@@ -1240,9 +1519,14 @@ static int run_one_s3_flush(RaftNodeHandle *n) {
     int result = -1;
     if (!failed) {
         /* Phase 5: Commit OP_S3_CHECKPOINT into Raft so all nodes update s3_etags,
-         * evict clean immutable segments, and compact raft.wal <= target_idx!
-         * Built strictly from `plan` (as of `target_idx`), never post-flush live TierState. */
-        BytesBox *cp_box = raft_br_tier_encode_checkpoint(plan, cpb);
+         * evict clean immutable segments, record pinned snapshot + committed members,
+         * and compact raft.wal <= target_idx! */
+        uint64_t pin_len = (uint64_t)strlen(pin_name);
+        pthread_mutex_lock(&n->mu);
+        BytesBox *cp_box = raft_br_tier_encode_checkpoint_ex(
+            n->raft, plan, cpb,
+            safe_ptr((const uint8_t *)pin_name, pin_len), pin_len);
+        pthread_mutex_unlock(&n->mu);
 
         uint64_t clen = raft_br_bytes_len(cp_box);
         uint8_t *cbuf = clen > 0 ? (uint8_t *)malloc((size_t)clen) : NULL;
@@ -1256,6 +1540,7 @@ static int run_one_s3_flush(RaftNodeHandle *n) {
         if (cst == DB_OBJ_OK) {
             pthread_mutex_lock(&n->mu);
             n->s3_flush_ok++;
+            if (have_live_pins) n->pinned_snap_count = live_pins;
             pthread_mutex_unlock(&n->mu);
             result = 0;
         } else {
@@ -1710,20 +1995,103 @@ static int bind_listen_socket(const char *host, uint16_t port) {
     return fd;
 }
 
+static void format_raft_addr(const char *host, uint16_t port, char *out, size_t cap) {
+    const char *h = (host && host[0]) ? host : "127.0.0.1";
+    if (strchr(h, ':') != NULL) {
+        snprintf(out, cap, "[%s]:%u", h, (unsigned)port);
+    } else {
+        snprintf(out, cap, "%s:%u", h, (unsigned)port);
+    }
+}
+
+static void parse_raft_addr(const char *addr, char *host_out, size_t hcap, uint16_t *port_out) {
+    snprintf(host_out, hcap, "127.0.0.1");
+    *port_out = 0;
+    if (!addr || !addr[0]) return;
+    if (addr[0] == '[') {
+        const char *rb = strchr(addr + 1, ']');
+        if (!rb) return;
+        size_t hlen = (size_t)(rb - (addr + 1));
+        if (hlen >= hcap) hlen = hcap - 1;
+        memcpy(host_out, addr + 1, hlen);
+        host_out[hlen] = '\0';
+        if (rb[1] == ':') {
+            unsigned long p = strtoul(rb + 2, NULL, 10);
+            if (p <= 65535UL) *port_out = (uint16_t)p;
+        }
+        return;
+    }
+    const char *col = strrchr(addr, ':');
+    if (col) {
+        size_t hlen = (size_t)(col - addr);
+        if (hlen > 0) {
+            if (hlen >= hcap) hlen = hcap - 1;
+            memcpy(host_out, addr, hlen);
+            host_out[hlen] = '\0';
+        }
+        unsigned long p = strtoul(col + 1, NULL, 10);
+        if (p <= 65535UL) *port_out = (uint16_t)p;
+    } else {
+        snprintf(host_out, hcap, "%s", addr);
+    }
+}
+
+static void peer_set_ev_mask(RaftNodeHandle *n, PeerOut *p, uint32_t new_mask) {
+    if (p->fd < 0 || p->ev_mask == new_mask) return;
+    daemon_poller_update(&n->poller, p->fd, p->ev_mask, new_mask, p);
+    p->ev_mask = new_mask;
+}
+
 static void peer_close_out(RaftNodeHandle *n, PeerOut *p) {
     if (p->fd >= 0) {
         daemon_poller_del(&n->poller, p->fd);
+        if (p->tls) {
+            raft_tls_conn_free(p->tls);
+            p->tls = NULL;
+        }
         close(p->fd);
         p->fd = -1;
         p->connecting = 0;
+        p->tls_handshaking = 0;
         p->ev_mask = 0;
     }
     p->len = 0;
     p->off = 0;
 }
 
+static void peer_flush_out(RaftNodeHandle *n, PeerOut *p);
+
+static void peer_drive_tls_handshake(RaftNodeHandle *n, PeerOut *p) {
+    if (!p->tls || !p->tls_handshaking) return;
+    int rc = raft_tls_handshake(p->tls);
+    if (rc == RAFT_TLS_OK) {
+        if (n->tls_alpn[0] && raft_tls_verify_alpn(p->tls, n->tls_alpn) != 0) {
+            peer_close_out(n, p);
+            return;
+        }
+        if (p->tls_pin_sha256[0] || n->tls_require_pin) {
+            char got_hex[65];
+            if (!p->tls_pin_sha256[0] ||
+                raft_tls_peer_cert_sha256_hex(p->tls, got_hex) != 0 ||
+                !raft_tls_pin_eq_ci(got_hex, p->tls_pin_sha256)) {
+                peer_close_out(n, p);
+                return;
+            }
+        }
+        p->tls_handshaking = 0;
+        peer_flush_out(n, p);
+    } else if (rc == RAFT_TLS_WANT_READ) {
+        peer_set_ev_mask(n, p, DAEMON_EV_READ);
+    } else if (rc == RAFT_TLS_WANT_WRITE) {
+        peer_set_ev_mask(n, p, DAEMON_EV_WRITE);
+    } else {
+        peer_close_out(n, p);
+    }
+}
+
 static void peer_try_connect(RaftNodeHandle *n, PeerOut *p, uint64_t now) {
     if (p->fd >= 0) return;
+    if (p->port == 0 || p->node_id == n->self_id) return;
     if (now < p->last_try_ms + 30) return;
     p->last_try_ms = now;
 
@@ -1745,40 +2113,62 @@ static void peer_try_connect(RaftNodeHandle *n, PeerOut *p, uint64_t now) {
     p->connecting = (rc < 0) ? 1 : 0;
     p->ev_mask = DAEMON_EV_WRITE;
     daemon_poller_set(&n->poller, fd, DAEMON_EV_WRITE, p);
+
+    if (!p->connecting && n->tls_ctx) {
+        p->tls = raft_tls_conn_new_client(n->tls_ctx, fd);
+        if (!p->tls) {
+            peer_close_out(n, p);
+            return;
+        }
+        p->tls_handshaking = 1;
+        peer_drive_tls_handshake(n, p);
+    }
 }
 
 static void peer_flush_out(RaftNodeHandle *n, PeerOut *p) {
-    if (p->fd < 0 || p->connecting) return;
+    if (p->fd < 0 || p->connecting || p->tls_handshaking) return;
     while (p->off < p->len) {
-        ssize_t w = send(p->fd, p->buf + p->off, p->len - p->off,
-#ifdef MSG_NOSIGNAL
-                         MSG_NOSIGNAL
-#else
-                         0
-#endif
-        );
-        if (w > 0) {
-            p->off += (size_t)w;
-        } else if (w < 0 && errno == EINTR) {
-            continue;
-        } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            break;
+        if (p->tls) {
+            int want = RAFT_TLS_OK;
+            ssize_t w = raft_tls_write(p->tls, p->buf + p->off, p->len - p->off, &want);
+            if (w > 0) {
+                p->off += (size_t)w;
+            } else if (want == RAFT_TLS_WANT_READ) {
+                peer_set_ev_mask(n, p, DAEMON_EV_READ);
+                return;
+            } else if (want == RAFT_TLS_WANT_WRITE) {
+                peer_set_ev_mask(n, p, DAEMON_EV_WRITE);
+                return;
+            } else {
+                peer_close_out(n, p);
+                return;
+            }
         } else {
-            peer_close_out(n, p);
-            return;
+            ssize_t w = send(p->fd, p->buf + p->off, p->len - p->off,
+#ifdef MSG_NOSIGNAL
+                             MSG_NOSIGNAL
+#else
+                             0
+#endif
+            );
+            if (w > 0) {
+                p->off += (size_t)w;
+            } else if (w < 0 && errno == EINTR) {
+                continue;
+            } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                break;
+            } else {
+                peer_close_out(n, p);
+                return;
+            }
         }
     }
     if (p->off == p->len) {
         p->off = 0;
         p->len = 0;
-        if (p->ev_mask != 0) {
-            daemon_poller_update(&n->poller, p->fd, p->ev_mask, 0, p);
-            p->ev_mask = 0;
-        }
-    } else if ((p->ev_mask & DAEMON_EV_WRITE) == 0) {
-        uint32_t nm = p->ev_mask | DAEMON_EV_WRITE;
-        daemon_poller_update(&n->poller, p->fd, p->ev_mask, nm, p);
-        p->ev_mask = nm;
+        peer_set_ev_mask(n, p, 0);
+    } else {
+        peer_set_ev_mask(n, p, DAEMON_EV_WRITE);
     }
 }
 
@@ -1815,7 +2205,111 @@ static void peer_queue_bytes(RaftNodeHandle *n, PeerOut *p,
     if (p->fd >= 0) peer_flush_out(n, p);
 }
 
+static void prune_removed_peers(RaftNodeHandle *n, uint64_t now, int force_all) {
+    size_t i = 0;
+    while (i < n->n_peers) {
+        PeerOut *p = n->peers[i];
+        int ready_to_close = 0;
+        if (p->removed) {
+            if (force_all) {
+                ready_to_close = 1;
+            } else if (p->off == p->len && now >= p->removed_at_ms + 250) {
+                ready_to_close = 1;
+            } else if (now >= p->removed_at_ms + 1000) {
+                ready_to_close = 1;
+            }
+        }
+        if (ready_to_close) {
+            peer_close_out(n, p);
+            free(p->buf);
+            free(p);
+            n->peers[i] = n->peers[n->n_peers - 1];
+            n->peers[n->n_peers - 1] = NULL;
+            n->n_peers--;
+        } else {
+            i++;
+        }
+    }
+}
+
+static void sync_peers_from_raft(RaftNodeHandle *n, uint64_t now) {
+    RaftMemberInfo snap[R_MAX_MEMBERS];
+    size_t scnt = raft_node_get_members(n, snap, R_MAX_MEMBERS);
+
+    /* 1. Mark peers no longer in the active roster for graceful drain (so final
+     *    AppendEntriesResp to a self-removing leader always flushes before close!). */
+    for (size_t i = 0; i < n->n_peers; i++) {
+        PeerOut *p = n->peers[i];
+        size_t found = scnt;
+        for (size_t j = 0; j < scnt; j++) {
+            if (snap[j].node_id == p->node_id) {
+                found = j;
+                break;
+            }
+        }
+        if (found >= scnt) {
+            if (!p->removed) {
+                p->removed = 1;
+                p->removed_at_ms = now;
+            }
+        } else {
+            p->removed = 0;
+            char nhost[256];
+            uint16_t nport = 0;
+            parse_raft_addr(snap[found].raft_addr, nhost, sizeof(nhost), &nport);
+            int changed = 0;
+            if (snap[found].raft_addr[0] &&
+                (strcmp(p->host, nhost) != 0 || p->port != nport)) {
+                snprintf(p->host, sizeof(p->host), "%s", nhost);
+                p->port = nport;
+                p->addr_valid = 0;
+                changed = 1;
+            }
+            if (strcmp(p->tls_pin_sha256, snap[found].tls_pin_sha256) != 0) {
+                snprintf(p->tls_pin_sha256, sizeof(p->tls_pin_sha256), "%s",
+                         snap[found].tls_pin_sha256);
+                changed = 1;
+            }
+            if (changed) {
+                peer_close_out(n, p);
+            }
+        }
+    }
+
+    /* 2. Add newly joined peers (reclaiming any removed slot first if table is full) */
+    for (size_t j = 0; j < scnt; j++) {
+        int exists = 0;
+        for (size_t k = 0; k < n->n_peers; k++) {
+            if (n->peers[k]->node_id == snap[j].node_id) {
+                exists = 1;
+                break;
+            }
+        }
+        if (!exists) {
+            if (n->n_peers >= R_MAX_MEMBERS) {
+                prune_removed_peers(n, now, 1);
+            }
+            if (n->n_peers >= R_MAX_MEMBERS) continue;
+            PeerOut *p = (PeerOut *)calloc(1, sizeof(*p));
+            if (!p) continue;
+            p->node_id = snap[j].node_id;
+            parse_raft_addr(snap[j].raft_addr, p->host, sizeof(p->host), &p->port);
+            snprintf(p->tls_pin_sha256, sizeof(p->tls_pin_sha256), "%s", snap[j].tls_pin_sha256);
+            p->fd = -1;
+            if (p->port > 0 && p->node_id != n->self_id) {
+                if (resolve_host_port(p->host, p->port, &p->addr, &p->addr_len) == 0) {
+                    p->addr_valid = 1;
+                }
+            }
+            n->peers[n->n_peers++] = p;
+        }
+    }
+}
+
 static void drain_queued_sends(RaftNodeHandle *n, uint64_t now) {
+    if (atomic_exchange_explicit(&n->peers_dirty, 0, memory_order_acq_rel) != 0) {
+        sync_peers_from_raft(n, now);
+    }
     pthread_mutex_lock(&n->send_mu);
     struct QueuedRpc *q = n->send_head;
     n->send_head = NULL;
@@ -1825,8 +2319,8 @@ static void drain_queued_sends(RaftNodeHandle *n, uint64_t now) {
     while (q) {
         struct QueuedRpc *next = q->next;
         for (size_t i = 0; i < n->n_peers; i++) {
-            if (n->peers[i].node_id == q->target_id) {
-                peer_queue_bytes(n, &n->peers[i], q->data, q->len, now);
+            if (n->peers[i]->node_id == q->target_id) {
+                peer_queue_bytes(n, n->peers[i], q->data, q->len, now);
                 break;
             }
         }
@@ -1834,27 +2328,86 @@ static void drain_queued_sends(RaftNodeHandle *n, uint64_t now) {
         free(q);
         q = next;
     }
+    prune_removed_peers(n, now, 0);
+}
+
+static void inbound_set_ev_mask(RaftNodeHandle *n, size_t idx, uint32_t new_mask) {
+    if (idx >= n->n_inbounds) return;
+    InboundConn *ic = &n->inbounds[idx];
+    if (ic->ev_mask == new_mask) return;
+    daemon_poller_update(&n->poller, ic->fd, ic->ev_mask, new_mask, NULL);
+    ic->ev_mask = new_mask;
 }
 
 static void close_inbound_at(RaftNodeHandle *n, size_t idx) {
     if (idx >= n->n_inbounds) return;
     daemon_poller_del(&n->poller, n->inbounds[idx].fd);
+    if (n->inbounds[idx].tls) {
+        raft_tls_conn_free(n->inbounds[idx].tls);
+        n->inbounds[idx].tls = NULL;
+    }
     close(n->inbounds[idx].fd);
     if (n->inbounds[idx].framer) raft_br_framer_free(n->inbounds[idx].framer);
     n->inbounds[idx] = n->inbounds[n->n_inbounds - 1];
     n->n_inbounds--;
 }
 
-static void handle_inbound_read(RaftNodeHandle *n, int fd, uint64_t now) {
+static int inbound_verify_peer_pin(RaftNodeHandle *n, RaftTlsConn *tls) {
+    char got_hex[65];
+    if (raft_tls_peer_cert_sha256_hex(tls, got_hex) != 0) return -1;
+    for (size_t i = 0; i < n->n_peers; i++) {
+        if (!n->peers[i]->removed &&
+            n->peers[i]->tls_pin_sha256[0] &&
+            raft_tls_pin_eq_ci(got_hex, n->peers[i]->tls_pin_sha256)) {
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void handle_inbound_io(RaftNodeHandle *n, int fd, uint64_t now) {
     size_t idx = n->n_inbounds;
     for (size_t i = 0; i < n->n_inbounds; i++) {
         if (n->inbounds[i].fd == fd) { idx = i; break; }
     }
     if (idx >= n->n_inbounds) return;
 
+    if (n->inbounds[idx].tls && n->inbounds[idx].tls_handshaking) {
+        int rc = raft_tls_handshake(n->inbounds[idx].tls);
+        if (rc == RAFT_TLS_WANT_READ) {
+            inbound_set_ev_mask(n, idx, DAEMON_EV_READ);
+            return;
+        }
+        if (rc == RAFT_TLS_WANT_WRITE) {
+            inbound_set_ev_mask(n, idx, DAEMON_EV_WRITE);
+            return;
+        }
+        if (rc != RAFT_TLS_OK) {
+            close_inbound_at(n, idx);
+            return;
+        }
+        if (n->tls_alpn[0] && raft_tls_verify_alpn(n->inbounds[idx].tls, n->tls_alpn) != 0) {
+            close_inbound_at(n, idx);
+            return;
+        }
+        if (n->tls_require_pin && inbound_verify_peer_pin(n, n->inbounds[idx].tls) != 0) {
+            close_inbound_at(n, idx);
+            return;
+        }
+        n->inbounds[idx].tls_handshaking = 0;
+        inbound_set_ev_mask(n, idx, DAEMON_EV_READ);
+    }
+
     uint8_t rbuf[16384];
     for (;;) {
-        ssize_t r = recv(fd, rbuf, sizeof(rbuf), 0);
+        ssize_t r = 0;
+        int want = RAFT_TLS_OK;
+        if (n->inbounds[idx].tls) {
+            r = raft_tls_read(n->inbounds[idx].tls, rbuf, sizeof(rbuf), &want);
+        } else {
+            r = recv(fd, rbuf, sizeof(rbuf), 0);
+        }
+
         if (r > 0) {
             if (atomic_load_explicit(&n->partitioned, memory_order_acquire) != 0) {
                 /* Drop traffic while partitioned */
@@ -1887,6 +2440,17 @@ static void handle_inbound_read(RaftNodeHandle *n, int fd, uint64_t now) {
                 execute_actions_and_apply_locked(n);
                 pthread_mutex_unlock(&n->mu);
                 free(pbuf);
+            }
+        } else if (n->inbounds[idx].tls) {
+            if (r < 0 && want == RAFT_TLS_WANT_READ) {
+                inbound_set_ev_mask(n, idx, DAEMON_EV_READ);
+                break;
+            } else if (r < 0 && want == RAFT_TLS_WANT_WRITE) {
+                inbound_set_ev_mask(n, idx, DAEMON_EV_WRITE);
+                break;
+            } else {
+                close_inbound_at(n, idx);
+                return;
             }
         } else if (r < 0 && errno == EINTR) {
             continue;
@@ -1925,27 +2489,53 @@ static void *io_thread_main(void *arg) {
                         continue;
                     }
                     set_nonblock_nodelay(cfd);
+                    RaftTlsConn *tls = NULL;
+                    if (n->tls_ctx) {
+                        tls = raft_tls_conn_new_server(n->tls_ctx, cfd);
+                        if (!tls) {
+                            close(cfd);
+                            continue;
+                        }
+                    }
                     InboundConn *ic = &n->inbounds[n->n_inbounds++];
                     ic->fd = cfd;
                     ic->framer = raft_br_framer_new();
+                    ic->tls = tls;
+                    ic->tls_handshaking = tls ? 1 : 0;
+                    ic->ev_mask = DAEMON_EV_READ;
                     daemon_poller_set(&n->poller, cfd, DAEMON_EV_READ, NULL);
                 }
             } else if (evs[i].udata != NULL) {
                 PeerOut *p = (PeerOut *)evs[i].udata;
+                if (p->fd != fd) continue;
                 if (evs[i].events & (DAEMON_EV_ERR | DAEMON_EV_EOF)) {
                     peer_close_out(n, p);
-                } else if (evs[i].events & DAEMON_EV_WRITE) {
+                } else if (p->connecting && (evs[i].events & DAEMON_EV_WRITE)) {
                     int soerr = 0;
                     socklen_t slen = sizeof(soerr);
                     if (getsockopt(p->fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) != 0 || soerr != 0) {
                         peer_close_out(n, p);
                     } else {
                         p->connecting = 0;
-                        peer_flush_out(n, p);
+                        if (n->tls_ctx) {
+                            p->tls = raft_tls_conn_new_client(n->tls_ctx, p->fd);
+                            if (!p->tls) {
+                                peer_close_out(n, p);
+                            } else {
+                                p->tls_handshaking = 1;
+                                peer_drive_tls_handshake(n, p);
+                            }
+                        } else {
+                            peer_flush_out(n, p);
+                        }
                     }
+                } else if (p->tls_handshaking) {
+                    peer_drive_tls_handshake(n, p);
+                } else {
+                    peer_flush_out(n, p);
                 }
             } else {
-                handle_inbound_read(n, fd, now);
+                handle_inbound_io(n, fd, now);
             }
         }
 
@@ -1964,7 +2554,7 @@ static void *io_thread_main(void *arg) {
     /* Cleanup sockets owned by io_thread */
     while (n->n_inbounds > 0) close_inbound_at(n, n->n_inbounds - 1);
     for (size_t i = 0; i < n->n_peers; i++) {
-        peer_close_out(n, &n->peers[i]);
+        peer_close_out(n, n->peers[i]);
     }
     return NULL;
 }
@@ -2092,6 +2682,7 @@ static void *flush_thread_main(void *arg) {
 
 int raft_node_start(const RaftNodeConfig *cfg, RaftNodeHandle **out) {
     if (!cfg || !out || !cfg->data_dir || cfg->n_peers == 0 || !cfg->peers) return -1;
+    if (cfg->n_peers > R_MAX_MEMBERS) return -1;
     *out = NULL;
 
     if (mkdir_p(cfg->data_dir) != 0) return -1;
@@ -2109,6 +2700,7 @@ int raft_node_start(const RaftNodeConfig *cfg, RaftNodeHandle **out) {
     atomic_init(&n->stopping, 0);
     atomic_init(&n->disk_faulted, 0);
     atomic_init(&n->partitioned, 0);
+    atomic_init(&n->peers_dirty, 0);
     atomic_init(&n->tmp_seq, 1);
 
     snprintf(n->data_dir, sizeof(n->data_dir), "%s", cfg->data_dir);
@@ -2140,54 +2732,83 @@ int raft_node_start(const RaftNodeConfig *cfg, RaftNodeHandle **out) {
         }
     }
 
+    /* 2b. Optional Mutual TLS 1.3 context (fail-closed: zero plaintext fallback) */
+    if ((cfg->tls_cert_path && cfg->tls_cert_path[0]) ||
+        (cfg->tls_key_path && cfg->tls_key_path[0])) {
+        if (!cfg->tls_cert_path || !cfg->tls_cert_path[0] ||
+            !cfg->tls_key_path || !cfg->tls_key_path[0]) {
+            goto fail;
+        }
+        if (cfg->tls_alpn && cfg->tls_alpn[0]) {
+            snprintf(n->tls_alpn, sizeof(n->tls_alpn), "%s", cfg->tls_alpn);
+        } else {
+            snprintf(n->tls_alpn, sizeof(n->tls_alpn), "mvcc-raft/1/%s",
+                     n->prefix[0] ? n->prefix : "default");
+        }
+        n->tls_require_pin = cfg->tls_require_pin ? 1 : 0;
+        RaftTlsConfig tcfg;
+        memset(&tcfg, 0, sizeof(tcfg));
+        tcfg.cert_path = cfg->tls_cert_path;
+        tcfg.key_path = cfg->tls_key_path;
+        tcfg.ca_path = (cfg->tls_ca_path && cfg->tls_ca_path[0]) ? cfg->tls_ca_path : NULL;
+        tcfg.alpn_proto = n->tls_alpn;
+        tcfg.require_pin = n->tls_require_pin;
+        char err_buf[256] = "";
+        n->tls_ctx = raft_tls_ctx_create(&tcfg, err_buf, sizeof(err_buf));
+        if (!n->tls_ctx) {
+            fprintf(stderr, "raft: TLS init failed: %s\n", err_buf);
+            goto fail;
+        }
+    }
+
     n->flush_interval_ms = cfg->flush_interval_ms;
     n->flush_dirty_ops = cfg->flush_dirty_ops > 0 ? cfg->flush_dirty_ops : 64;
     n->flush_dirty_bytes = cfg->flush_dirty_bytes > 0 ? cfg->flush_dirty_bytes : (4ULL * 1024ULL * 1024ULL);
     n->propose_timeout_ms = cfg->propose_timeout_ms > 0 ? cfg->propose_timeout_ms : 5000;
+    n->pin_retain_count = cfg->pin_retain_count;
+    n->pin_gc_grace_ms = cfg->pin_gc_grace_ms;
 
-    /* 3. Build peer list & find self listen address */
-    n->n_peers = cfg->n_peers;
-    n->peers = (PeerOut *)calloc(cfg->n_peers, sizeof(PeerOut));
-    uint64_t *peer_ids = (uint64_t *)malloc(cfg->n_peers * sizeof(uint64_t));
-    if (!n->peers || !peer_ids) {
-        free(peer_ids);
-        goto fail;
-    }
+    /* 3. Build initial Bedrock membership roster & find self listen address */
+    MemberListBuilder *mb = raft_br_members_new();
+    if (!mb) goto fail;
     int found_self = 0;
     for (size_t i = 0; i < cfg->n_peers; i++) {
-        n->peers[i].node_id = cfg->peers[i].node_id;
-        snprintf(n->peers[i].host, sizeof(n->peers[i].host), "%s",
-                 cfg->peers[i].host ? cfg->peers[i].host : "127.0.0.1");
-        n->peers[i].port = cfg->peers[i].port;
-        n->peers[i].fd = -1;
-        if (n->peers[i].port > 0 && cfg->peers[i].node_id != cfg->self_id) {
-            if (resolve_host_port(n->peers[i].host, n->peers[i].port,
-                                  &n->peers[i].addr, &n->peers[i].addr_len) == 0) {
-                n->peers[i].addr_valid = 1;
-            }
-        }
-        peer_ids[i] = cfg->peers[i].node_id;
+        const char *phost = (cfg->peers[i].host && cfg->peers[i].host[0])
+            ? cfg->peers[i].host : "127.0.0.1";
+        char raddr[300];
+        format_raft_addr(phost, cfg->peers[i].port, raddr, sizeof(raddr));
+        const RaftPeerExt *ext = cfg->peers_ext ? &cfg->peers_ext[i] : NULL;
+        const char *hurl = (ext && ext->http_url) ? ext->http_url : "";
+        const char *tpin = (ext && ext->tls_pin_sha256) ? ext->tls_pin_sha256 : "";
+        uint8_t is_voter = (ext && ext->is_learner) ? 0u : 1u;
+        uint64_t alen = (uint64_t)strlen(raddr);
+        uint64_t ulen = (uint64_t)strlen(hurl);
+        uint64_t plen = (uint64_t)strlen(tpin);
+        raft_br_members_push(mb, cfg->peers[i].node_id, is_voter,
+                             safe_ptr((const uint8_t *)raddr, alen), alen,
+                             safe_ptr((const uint8_t *)hurl, ulen), ulen,
+                             safe_ptr((const uint8_t *)tpin, plen), plen);
         if (cfg->peers[i].node_id == cfg->self_id) {
-            snprintf(n->listen_host, sizeof(n->listen_host), "%s", n->peers[i].host);
-            n->listen_port = n->peers[i].port;
+            snprintf(n->listen_host, sizeof(n->listen_host), "%s", phost);
+            n->listen_port = cfg->peers[i].port;
             found_self = 1;
         }
     }
     if (!found_self) {
-        free(peer_ids);
+        raft_br_members_free(mb);
         goto fail;
     }
 
     /* 4. Construct Bedrock RaftNode + TierState */
     uint64_t now = mono_ms();
     uint64_t seed = cfg->rng_seed ? cfg->rng_seed : (now ^ (cfg->self_id * 0x9e3779b97f4a7c15ULL));
-    n->raft = raft_br_node_new(
-        cfg->self_id, peer_ids, (uint64_t)cfg->n_peers,
+    n->raft = raft_br_node_new_members(
+        cfg->self_id, mb,
         cfg->heartbeat_ms > 0 ? cfg->heartbeat_ms : 40,
         cfg->election_min_ms > 0 ? cfg->election_min_ms : 150,
         cfg->election_max_ms > 0 ? cfg->election_max_ms : 300,
         seed, now);
-    free(peer_ids);
+    raft_br_members_free(mb);
     n->tier = raft_br_tier_new();
     if (!n->raft || !n->tier) goto fail;
 
@@ -2265,6 +2886,11 @@ int raft_node_start(const RaftNodeConfig *cfg, RaftNodeHandle **out) {
     pthread_mutex_init(&n->flush_mu, NULL);
     pthread_cond_init(&n->flush_cv, NULL);
     pthread_mutex_init(&n->flush_exec_mu, NULL);
+    pthread_mutex_init(&n->pin_hook_mu, NULL);
+
+    /* Populate initial PeerOut table from post-recovery Bedrock membership roster */
+    sync_peers_from_raft(n, now);
+    atomic_store_explicit(&n->peers_dirty, 0, memory_order_release);
 
     /* 7. Launch worker threads */
     if (pthread_create(&n->cb_thread, NULL, cb_thread_main, n) != 0) goto fail_threads;
@@ -2309,11 +2935,19 @@ fail_threads:
     pthread_mutex_destroy(&n->flush_mu);
     pthread_cond_destroy(&n->flush_cv);
     pthread_mutex_destroy(&n->flush_exec_mu);
+    pthread_mutex_destroy(&n->pin_hook_mu);
 fail:
+    for (size_t i = 0; i < n->n_peers; i++) {
+        if (n->peers[i]) {
+            free(n->peers[i]->buf);
+            free(n->peers[i]);
+        }
+    }
     if (n->listen_fd >= 0) close(n->listen_fd);
     if (n->wake_pipe[0] >= 0) close(n->wake_pipe[0]);
     if (n->wake_pipe[1] >= 0) close(n->wake_pipe[1]);
     daemon_poller_close(&n->poller);
+    if (n->tls_ctx) raft_tls_ctx_destroy(n->tls_ctx);
     if (n->raft) raft_br_node_free(n->raft);
     if (n->tier) raft_br_tier_free(n->tier);
     if (n->wal_fd >= 0) close(n->wal_fd);
@@ -2321,7 +2955,6 @@ fail:
     if (n->take_backing_ownership && n->backing_ops && n->backing_ops->destroy && n->backing_ctx) {
         n->backing_ops->destroy(n->backing_ctx);
     }
-    free(n->peers);
     free(n);
     return -1;
 }
@@ -2337,6 +2970,12 @@ void raft_node_stop(RaftNodeHandle *n) {
         pthread_mutex_unlock(&n->flush_mu);
 
         wake_io_thread(n);
+
+        pthread_mutex_lock(&n->pin_hook_mu);
+        n->on_pin_cb = NULL;
+        n->on_retire_cb = NULL;
+        n->pin_cb_ctx = NULL;
+        pthread_mutex_unlock(&n->pin_hook_mu);
 
         pthread_mutex_lock(&n->notify_exec_mu);
         n->attached_engine = NULL;
@@ -2380,14 +3019,17 @@ void raft_node_stop(RaftNodeHandle *n) {
     }
 
     for (size_t i = 0; i < n->n_peers; i++) {
-        free(n->peers[i].buf);
+        if (n->peers[i]) {
+            free(n->peers[i]->buf);
+            free(n->peers[i]);
+        }
     }
-    free(n->peers);
 
     if (n->listen_fd >= 0) close(n->listen_fd);
     if (n->wake_pipe[0] >= 0) close(n->wake_pipe[0]);
     if (n->wake_pipe[1] >= 0) close(n->wake_pipe[1]);
     daemon_poller_close(&n->poller);
+    if (n->tls_ctx) raft_tls_ctx_destroy(n->tls_ctx);
 
     if (n->raft) raft_br_node_free(n->raft);
     if (n->tier) raft_br_tier_free(n->tier);
@@ -2418,6 +3060,7 @@ void raft_node_stop(RaftNodeHandle *n) {
     pthread_mutex_destroy(&n->flush_mu);
     pthread_cond_destroy(&n->flush_cv);
     pthread_mutex_destroy(&n->flush_exec_mu);
+    pthread_mutex_destroy(&n->pin_hook_mu);
     free(n);
 }
 
@@ -2451,6 +3094,89 @@ void raft_node_set_notify_callbacks(RaftNodeHandle *n,
     n->has_attached = (n->attached_engine != NULL || n->on_head_cb != NULL || n->on_snap_cb != NULL) ? 1 : 0;
     pthread_mutex_unlock(&n->notify_mu);
     pthread_mutex_unlock(&n->notify_exec_mu);
+}
+
+void raft_node_set_pin_hooks(RaftNodeHandle *n,
+                             raft_pin_create_fn on_pin,
+                             raft_pin_retire_fn on_retire,
+                             void *ctx) {
+    if (!n) return;
+    pthread_mutex_lock(&n->pin_hook_mu);
+    n->on_pin_cb = on_pin;
+    n->on_retire_cb = on_retire;
+    n->pin_cb_ctx = ctx;
+    pthread_mutex_unlock(&n->pin_hook_mu);
+}
+
+int raft_node_add_learner(RaftNodeHandle *n, uint64_t node_id,
+                          const char *host, uint16_t port,
+                          const char *http_url, const char *tls_pin_sha256,
+                          uint32_t timeout_ms) {
+    if (!n || node_id == 0) return -1;
+    char raddr[300] = "";
+    if (host && host[0] && port > 0) {
+        format_raft_addr(host, port, raddr, sizeof(raddr));
+    }
+    return propose_config_sync(n, R_CFG_ADD_LEARNER, node_id, 0u,
+                               raddr, http_url ? http_url : "",
+                               tls_pin_sha256 ? tls_pin_sha256 : "",
+                               timeout_ms) == DB_OBJ_OK ? 0 : -1;
+}
+
+int raft_node_promote_voter(RaftNodeHandle *n, uint64_t node_id,
+                            const char *host, uint16_t port,
+                            const char *http_url, const char *tls_pin_sha256,
+                            uint32_t timeout_ms) {
+    if (!n || node_id == 0) return -1;
+    char raddr[300] = "";
+    if (host && host[0] && port > 0) {
+        format_raft_addr(host, port, raddr, sizeof(raddr));
+    }
+    return propose_config_sync(n, R_CFG_PROMOTE_VOTER, node_id, 1u,
+                               raddr, http_url ? http_url : "",
+                               tls_pin_sha256 ? tls_pin_sha256 : "",
+                               timeout_ms) == DB_OBJ_OK ? 0 : -1;
+}
+
+int raft_node_demote_learner(RaftNodeHandle *n, uint64_t node_id, uint32_t timeout_ms) {
+    if (!n || node_id == 0) return -1;
+    return propose_config_sync(n, R_CFG_DEMOTE_LEARNER, node_id, 0u,
+                               "", "", "", timeout_ms) == DB_OBJ_OK ? 0 : -1;
+}
+
+int raft_node_remove_member(RaftNodeHandle *n, uint64_t node_id, uint32_t timeout_ms) {
+    if (!n || node_id == 0) return -1;
+    return propose_config_sync(n, R_CFG_REMOVE_NODE, node_id, 0u,
+                               "", "", "", timeout_ms) == DB_OBJ_OK ? 0 : -1;
+}
+
+size_t raft_node_get_members(RaftNodeHandle *n,
+                             RaftMemberInfo *out_members,
+                             size_t max_members) {
+    if (!n || !out_members || max_members == 0) return 0;
+    pthread_mutex_lock(&n->mu);
+    uint64_t cnt = raft_br_node_member_count(n->raft);
+    size_t take = (size_t)cnt < max_members ? (size_t)cnt : max_members;
+    for (size_t i = 0; i < take; i++) {
+        RaftMemberInfo *m = &out_members[i];
+        memset(m, 0, sizeof(*m));
+        m->node_id = raft_br_node_member_id(n->raft, (uint64_t)i);
+        m->is_voter = raft_br_node_member_is_voter(n->raft, (uint64_t)i);
+        uint64_t alen = raft_br_node_member_addr_copy(
+            n->raft, (uint64_t)i, (uint8_t *)m->raft_addr, sizeof(m->raft_addr) - 1);
+        if (alen >= sizeof(m->raft_addr)) alen = sizeof(m->raft_addr) - 1;
+        m->raft_addr[alen] = '\0';
+        uint64_t ulen = raft_br_node_member_url_copy(
+            n->raft, (uint64_t)i, (uint8_t *)m->http_url, sizeof(m->http_url) - 1);
+        if (ulen >= sizeof(m->http_url)) ulen = sizeof(m->http_url) - 1;
+        m->http_url[ulen] = '\0';
+        uint64_t plen = raft_br_node_member_pin_copy(
+            n->raft, (uint64_t)i, (uint8_t *)m->tls_pin_sha256, sizeof(m->tls_pin_sha256) - 1);
+        if (plen >= sizeof(m->tls_pin_sha256)) plen = sizeof(m->tls_pin_sha256) - 1;
+        m->tls_pin_sha256[plen] = '\0';
+    }
+    pthread_mutex_unlock(&n->mu);
+    return take;
 }
 
 int raft_node_wait_applied(RaftNodeHandle *n, uint64_t min_index, uint32_t timeout_ms) {
@@ -2544,22 +3270,31 @@ void raft_node_get_stats(RaftNodeHandle *n, RaftNodeStats *out) {
     if (!n || !out) return;
     memset(out, 0, sizeof(*out));
     pthread_mutex_lock(&n->mu);
-    out->role             = raft_br_node_role(n->raft);
-    out->term             = raft_br_node_term(n->raft);
-    out->leader_id        = raft_br_node_leader_id(n->raft);
-    out->commit_index     = raft_br_node_commit_index(n->raft);
-    out->last_applied     = raft_br_node_last_applied(n->raft);
-    out->compact_index    = raft_br_node_compact_index(n->raft);
-    out->last_log_index   = raft_br_node_last_log_index(n->raft);
-    out->log_len          = raft_br_node_log_len(n->raft);
-    out->s3_flushed_index = raft_br_tier_s3_flushed_index(n->tier);
-    out->dirty_objects    = raft_br_tier_dirty_count(n->tier);
-    out->dirty_bytes      = raft_br_tier_dirty_bytes(n->tier);
-    out->object_count     = raft_br_tier_object_count(n->tier);
-    out->s3_flush_ok      = n->s3_flush_ok;
-    out->s3_flush_err     = n->s3_flush_err;
-    out->s3_fenced_412    = n->s3_fenced_412;
-    out->wal_bytes        = n->wal_bytes;
+    out->role              = raft_br_node_role(n->raft);
+    out->term              = raft_br_node_term(n->raft);
+    out->leader_id         = raft_br_node_leader_id(n->raft);
+    out->commit_index      = raft_br_node_commit_index(n->raft);
+    out->last_applied      = raft_br_node_last_applied(n->raft);
+    out->compact_index     = raft_br_node_compact_index(n->raft);
+    out->last_log_index    = raft_br_node_last_log_index(n->raft);
+    out->log_len           = raft_br_node_log_len(n->raft);
+    out->s3_flushed_index  = raft_br_tier_s3_flushed_index(n->tier);
+    out->dirty_objects     = raft_br_tier_dirty_count(n->tier);
+    out->dirty_bytes       = raft_br_tier_dirty_bytes(n->tier);
+    out->object_count      = raft_br_tier_object_count(n->tier);
+    out->s3_flush_ok       = n->s3_flush_ok;
+    out->s3_flush_err      = n->s3_flush_err;
+    out->s3_fenced_412     = n->s3_fenced_412;
+    out->wal_bytes         = n->wal_bytes;
+    out->member_count      = (uint32_t)raft_br_node_member_count(n->raft);
+    out->voter_count       = (uint32_t)raft_br_node_voter_count(n->raft);
+    out->self_is_voter     = raft_br_node_self_is_voter(n->raft) ? 1u : 0u;
+    out->tls_enabled       = n->tls_ctx ? 1u : 0u;
+    out->pinned_snap_count = n->pinned_snap_count;
+    uint64_t plen = raft_br_node_last_pinned_snap_copy(
+        n->raft, (uint8_t *)out->last_pinned_snap, sizeof(out->last_pinned_snap) - 1);
+    if (plen >= sizeof(out->last_pinned_snap)) plen = sizeof(out->last_pinned_snap) - 1;
+    out->last_pinned_snap[plen] = '\0';
     pthread_mutex_unlock(&n->mu);
 }
 

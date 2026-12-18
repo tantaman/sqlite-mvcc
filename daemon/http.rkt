@@ -36,6 +36,8 @@
          ROUTE_METRICS
          ROUTE_DBS_LIST
          ROUTE_CLUSTER
+         ROUTE_CLUSTER_MEMBERS
+         ROUTE_CLUSTER_MEMBER_DELETE
          ROUTE_DB_PIPELINE
          ROUTE_DB_EXECUTE
          ROUTE_DB_STATS
@@ -98,9 +100,11 @@
 (define-const ROUTE_HEALTHZ            : i32 10)
 (define-const ROUTE_READYZ             : i32 11)
 (define-const ROUTE_METRICS            : i32 12)
-(define-const ROUTE_DBS_LIST           : i32 13)
-(define-const ROUTE_CLUSTER            : i32 14)
-(define-const ROUTE_DB_PIPELINE        : i32 20)
+(define-const ROUTE_DBS_LIST              : i32 13)
+(define-const ROUTE_CLUSTER               : i32 14)
+(define-const ROUTE_CLUSTER_MEMBERS       : i32 15)
+(define-const ROUTE_CLUSTER_MEMBER_DELETE : i32 16)
+(define-const ROUTE_DB_PIPELINE           : i32 20)
 (define-const ROUTE_DB_EXECUTE         : i32 21)
 (define-const ROUTE_DB_STATS           : i32 22)
 (define-const ROUTE_DB_CHECKPOINT      : i32 23)
@@ -705,13 +709,14 @@
   [ready-leader       : i32]   ;; 1 when `/readyz?role=leader`
   [pad                : i32]
   [grace-ms           : i64]
+  [member-id          : u64]   ;; positive node_id for DELETE /v1/cluster/members/{id}
   [db-name            : Bytes]
   [ref-name           : Bytes] ;; branch or snapshot from query or path
   [from-name          : Bytes]
   [to-name            : Bytes])
 
 (define-fn (route-empty [rid : i32]) -> DaemonRoute
-  (DaemonRoute rid 0 0 0 0 0 0 0 -1
+  (DaemonRoute rid 0 0 0 0 0 0 0 -1 0
                (bytes-empty) (bytes-empty) (bytes-empty) (bytes-empty)))
 
 ;; Split path segment starting at `pos` up to next `/` or `end`.
@@ -861,6 +866,26 @@
           [(sub-eq-exact target 0 pe (bytes-lit #"/v1/cluster"))
            (set-field! r route-id
              (if (= method HTTP_METHOD_GET) ROUTE_CLUSTER ROUTE_METHOD_NOT_ALLOWED))
+           (return r)]
+          [(sub-eq-exact target 0 pe (bytes-lit #"/v1/cluster/members"))
+           (set-field! r route-id
+             (if (= method HTTP_METHOD_POST) ROUTE_CLUSTER_MEMBERS ROUTE_METHOD_NOT_ALLOWED))
+           (return r)]
+          [(and (> pe 20) (sub-eq-exact target 0 20 (bytes-lit #"/v1/cluster/members/")))
+           (let* ([id-end (next-slash target 20 pe)]
+                  [id-len (- id-end 20)])
+             (if (!= id-end pe)
+                 (set-field! r route-id ROUTE_NOT_FOUND)
+                 (begin
+                   (var [mid : u64 0])
+                   (if (and (parse-u64-sub target 20 id-len mid) (> mid 0))
+                       (begin
+                         (set-field! r member-id mid)
+                         (set-field! r route-id
+                           (if (= method HTTP_METHOD_DELETE)
+                               ROUTE_CLUSTER_MEMBER_DELETE
+                               ROUTE_METHOD_NOT_ALLOWED)))
+                       (set-field! r route-id ROUTE_BAD_REQUEST)))))
            (return r)]
           [(and (> pe 8) (sub-eq-exact target 0 8 (bytes-lit #"/v1/dbs/")))
            ;; Parse `/v1/dbs/{db}/...`

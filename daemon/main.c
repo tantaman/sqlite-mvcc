@@ -83,12 +83,19 @@ static void print_usage(FILE *fp, const char *prog) {
         "Raft Multi-Node Cluster (with --s3 or --db s3://...):\n"
         "  --raft-id <N>                   Enable Raft mode with unique node ID (>= 1)\n"
         "  --raft-dir <dir>                Local durable Raft directory (vote.meta, raft.wal, raft.lock)\n"
-        "  --raft-peers <spec>             Peers: id=host:port|http://url,... (comma-separated)\n"
+        "  --raft-peers <spec>             Peers: id=host:port|http://url[|learner][|sha256:<hex>],...\n"
         "  --raft-flush-ms <N>             Leader cadence S3 flush interval in ms (default: 5000, 0=manual)\n"
         "  --raft-heartbeat-ms <N>         Raft leader heartbeat interval in ms (default: 40)\n"
         "  --raft-election-min-ms <N>      Raft min election timeout in ms (default: 150)\n"
         "  --raft-election-max-ms <N>      Raft max election timeout in ms (default: 300)\n"
-        "  --raft-no-forward               Reject follower writes with 503 NOT_LEADER instead of forwarding\n\n"
+        "  --raft-no-forward               Reject follower writes with 503 NOT_LEADER instead of forwarding\n"
+        "  --raft-tls-cert <pem>           Enable Mutual TLS 1.3 for Raft RPCs using node cert PEM\n"
+        "  --raft-tls-key <pem>            Private key PEM matching --raft-tls-cert\n"
+        "  --raft-tls-ca <pem>             Optional CA bundle PEM (may combine with --raft-tls-require-pin)\n"
+        "  --raft-tls-alpn <proto>         Optional cluster-bound ALPN (default: mvcc-raft/1/<prefix>)\n"
+        "  --raft-tls-require-pin          Require exact peer leaf DER SHA-256 certificate pin match\n"
+        "  --raft-pin-checkpoints <N>      Pin native raft-ckpt-* S3 snapshots and retain newest N (0=off)\n"
+        "  --raft-pin-grace-ms <ms>        Grace window in ms when sweeping expired checkpoint pins\n\n"
         "Misc:\n"
         "  -q, --quiet                     Suppress startup banner\n"
         "  -h, --help                      Show this help\n",
@@ -140,12 +147,21 @@ static bool parse_raft_peers_arg(const char *spec, DaemonConfig *cfg) {
         if (!parse_u64_arg(item, &nid) || nid == 0) return false;
 
         char *addr = eq + 1;
-        char *pipe_ch = strchr(addr, '|');
-        char *http_url = NULL;
-        if (pipe_ch) {
-            *pipe_ch = '\0';
-            http_url = pipe_ch + 1;
+        char *parts[4] = { NULL, NULL, NULL, NULL };
+        size_t nparts = 0;
+        char *cur = addr;
+        while (cur && nparts < 4) {
+            parts[nparts++] = cur;
+            char *bar = strchr(cur, '|');
+            if (bar) {
+                *bar = '\0';
+                cur = bar + 1;
+            } else {
+                cur = NULL;
+            }
         }
+        if (cur != NULL) return false;
+        char *http_url = (nparts >= 2) ? parts[1] : NULL;
 
         char host[256] = {0};
         uint64_t port_u64 = 0;
@@ -177,6 +193,27 @@ static bool parse_raft_peers_arg(const char *spec, DaemonConfig *cfg) {
         dst->raft_port = (uint16_t)port_u64;
         if (http_url && *http_url) {
             snprintf(dst->http_url, sizeof(dst->http_url), "%s", http_url);
+        }
+        for (size_t pi = 2; pi < nparts; pi++) {
+            const char *opt = parts[pi];
+            if (!opt || !*opt) continue;
+            if (strcmp(opt, "learner") == 0) {
+                dst->is_learner = true;
+            } else if (strcmp(opt, "voter") == 0) {
+                dst->is_learner = false;
+            } else {
+                const char *hex = (strncmp(opt, "sha256:", 7) == 0) ? (opt + 7) : opt;
+                if (strlen(hex) != 64) return false;
+                for (size_t hi = 0; hi < 64; hi++) {
+                    char ch = hex[hi];
+                    bool ok = (ch >= '0' && ch <= '9') ||
+                              (ch >= 'a' && ch <= 'f') ||
+                              (ch >= 'A' && ch <= 'F');
+                    if (!ok) return false;
+                    dst->tls_pin[hi] = (ch >= 'A' && ch <= 'F') ? (char)(ch + 32) : ch;
+                }
+                dst->tls_pin[64] = '\0';
+            }
         }
 
         if (!comma) break;
@@ -341,6 +378,27 @@ int main(int argc, char **argv) {
             cfg.raft_election_max_ms = (uint32_t)v;
         } else if (strcmp(arg, "--raft-no-forward") == 0) {
             cfg.raft_no_forward = true;
+        } else if (strcmp(arg, "--raft-tls-cert") == 0 && i + 1 < argc) {
+            snprintf(cfg.raft_tls_cert, sizeof(cfg.raft_tls_cert), "%s", argv[++i]);
+        } else if (strcmp(arg, "--raft-tls-key") == 0 && i + 1 < argc) {
+            snprintf(cfg.raft_tls_key, sizeof(cfg.raft_tls_key), "%s", argv[++i]);
+        } else if (strcmp(arg, "--raft-tls-ca") == 0 && i + 1 < argc) {
+            snprintf(cfg.raft_tls_ca, sizeof(cfg.raft_tls_ca), "%s", argv[++i]);
+        } else if (strcmp(arg, "--raft-tls-alpn") == 0 && i + 1 < argc) {
+            snprintf(cfg.raft_tls_alpn, sizeof(cfg.raft_tls_alpn), "%s", argv[++i]);
+        } else if (strcmp(arg, "--raft-tls-require-pin") == 0) {
+            cfg.raft_tls_require_pin = true;
+        } else if (strcmp(arg, "--raft-pin-checkpoints") == 0 && i + 1 < argc) {
+            uint64_t v = 0;
+            if (!parse_u64_arg(argv[++i], &v) || v > 1024) {
+                fprintf(stderr, "Error: invalid --raft-pin-checkpoints (0..1024)\n");
+                return 2;
+            }
+            cfg.raft_pin_checkpoints = (uint32_t)v;
+        } else if (strcmp(arg, "--raft-pin-grace-ms") == 0 && i + 1 < argc) {
+            uint64_t v = 0;
+            if (!parse_u64_arg(argv[++i], &v)) { fprintf(stderr, "Error: invalid --raft-pin-grace-ms\n"); return 2; }
+            cfg.raft_pin_grace_ms = (int64_t)v;
         } else if (arg[0] != '-') {
             cfg.storage_mode = DAEMON_STORAGE_SINGLE_DB;
             snprintf(cfg.single_db_uri, sizeof(cfg.single_db_uri), "%s", arg);
@@ -470,9 +528,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, " | auth=%s | idle_tx=%" PRIu64 "ms | stmt_timeout=%" PRIu64 "ms",
                 auth_on ? "bearer" : "open-dev", cfg.idle_tx_ms, cfg.stmt_timeout_ms);
         if (cfg.raft_enabled) {
-            fprintf(stderr, " | raft(id=%" PRIu64 ", peers=%zu, forward=%s, flush=%ums)",
+            fprintf(stderr, " | raft(id=%" PRIu64 ", peers=%zu, forward=%s, tls=%s, pins=%u, flush=%ums)",
                     cfg.raft_id, cfg.raft_peer_count,
                     cfg.raft_no_forward ? "off" : "on",
+                    cfg.raft_tls_cert[0] ? "mtls1.3" : "off",
+                    (unsigned)cfg.raft_pin_checkpoints,
                     (unsigned)cfg.raft_flush_ms);
         }
         fprintf(stderr, "\n");

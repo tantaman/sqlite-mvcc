@@ -87,6 +87,7 @@ RAFT_CORE_OBJ     := $(BUILD_DIR)/raft_core.o
 RAFT_CORE_HDR     := $(BUILD_DIR)/raft_core.h
 RAFT_CORE_AUDIT   := $(BUILD_DIR)/raft_core.audit
 RAFT_RUNTIME_OBJ  := $(BUILD_DIR)/raft_runtime.o
+RAFT_TLS_OBJ      := $(BUILD_DIR)/raft_tls.o
 RAFT_S3_HTTP_OBJ  := $(BUILD_DIR)/raft_s3_http.o
 RAFT_LIB          := $(BUILD_DIR)/libmvcc_raft.a
 
@@ -450,13 +451,16 @@ $(RAFT_CORE_OBJ): $(RAFT_BEDROCK_SRCS) sqlite/bytes.rkt sqlite/crc32.rkt | $(BUI
 $(RAFT_CORE_HDR) $(RAFT_CORE_AUDIT): $(RAFT_CORE_OBJ)
 	@test -f $@ || rm -f $(RAFT_CORE_OBJ)
 
-$(RAFT_RUNTIME_OBJ): raft/runtime.c raft/raft_store.h daemon/poller.h include/mvcc_sqlite.h $(RAFT_CORE_HDR) | $(BUILD_DIR)
+$(RAFT_RUNTIME_OBJ): raft/runtime.c raft/raft_store.h raft/tls.h daemon/poller.h include/mvcc_sqlite.h $(RAFT_CORE_HDR) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -I$(BUILD_DIR) -c raft/runtime.c -o $@
+
+$(RAFT_TLS_OBJ): raft/tls.c raft/tls.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Iraft -c raft/tls.c -o $@
 
 $(RAFT_S3_HTTP_OBJ): raft/s3_http_client.c raft/raft_store.h include/mvcc_sqlite.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c raft/s3_http_client.c -o $@
 
-$(RAFT_LIB): $(RAFT_CORE_OBJ) $(RAFT_RUNTIME_OBJ) $(RAFT_S3_HTTP_OBJ)
+$(RAFT_LIB): $(RAFT_CORE_OBJ) $(RAFT_RUNTIME_OBJ) $(RAFT_TLS_OBJ) $(RAFT_S3_HTTP_OBJ)
 	@rm -f $@
 	$(AR) rcs $@ $^
 
@@ -469,15 +473,15 @@ $(TSAN_DIR)/raft_core.o: $(RAFT_BEDROCK_SRCS) | $(TSAN_DIR)
 	./bin/lang-maker build raft/bridge.rkt \
 		-o $@ --external-runtime --whole-program --sanitize=thread $(BEDROCK_CORE_FLAGS)
 
-$(BUILD_DIR)/test_raft_store_tsan: $(TSAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(TSAN_STATIC_LIB) raft/runtime.c raft/s3_http_client.c raft/raft_store.h tests/test_raft_store.c | $(BUILD_DIR)
-	$(CC) $(TSAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_raft_store.c raft/runtime.c raft/s3_http_client.c $(TSAN_DIR)/raft_core.o $(TSAN_STATIC_LIB) $(LDFLAGS) -o $@
+$(BUILD_DIR)/test_raft_store_tsan: $(TSAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(TSAN_STATIC_LIB) raft/runtime.c raft/tls.c raft/tls.h raft/s3_http_client.c raft/raft_store.h tests/test_raft_store.c | $(BUILD_DIR)
+	$(CC) $(TSAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_raft_store.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(TSAN_DIR)/raft_core.o $(TSAN_STATIC_LIB) $(LDFLAGS) -o $@
 
 $(ASAN_DIR)/raft_core.o: $(RAFT_BEDROCK_SRCS) | $(ASAN_DIR)
 	./bin/lang-maker build raft/bridge.rkt \
 		-o $@ --external-runtime --whole-program --sanitize=address $(BEDROCK_CORE_FLAGS)
 
-$(BUILD_DIR)/test_raft_store_asan: $(ASAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(ASAN_STATIC_LIB) raft/runtime.c raft/s3_http_client.c raft/raft_store.h tests/test_raft_store.c | $(BUILD_DIR)
-	$(CC) $(ASAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_raft_store.c raft/runtime.c raft/s3_http_client.c $(ASAN_DIR)/raft_core.o $(ASAN_STATIC_LIB) $(LDFLAGS) -o $@
+$(BUILD_DIR)/test_raft_store_asan: $(ASAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(ASAN_STATIC_LIB) raft/runtime.c raft/tls.c raft/tls.h raft/s3_http_client.c raft/raft_store.h tests/test_raft_store.c | $(BUILD_DIR)
+	$(CC) $(ASAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_raft_store.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(ASAN_DIR)/raft_core.o $(ASAN_STATIC_LIB) $(LDFLAGS) -o $@
 
 .PHONY: raft raft-jepsen test-raft test-raft-asan test-raft-tsan test-daemon-raft test-daemon-raft-asan test-daemon-raft-tsan
 test-raft-asan: $(BUILD_DIR)/test_raft_store_asan
@@ -737,11 +741,11 @@ $(TSAN_DIR)/daemon_proto.o: $(DAEMON_PROTO_SRCS) | $(TSAN_DIR)
 	./bin/lang-maker build daemon/bridge.rkt \
 		-o $@ --external-runtime --whole-program --sanitize=thread $(BEDROCK_CORE_FLAGS)
 
-$(BUILD_DIR)/test_daemon_server_tsan: $(TSAN_DIR)/daemon_proto.o $(DAEMON_PROTO_HDR) $(TSAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(TSAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/s3_http_client.c tests/test_daemon_server.c | $(BUILD_DIR)
-	$(CC) $(TSAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_server.c daemon/core.c daemon/http_server.c raft/runtime.c raft/s3_http_client.c $(TSAN_DIR)/daemon_proto.o $(TSAN_DIR)/raft_core.o $(TSAN_STATIC_LIB) $(LDFLAGS) -o $@
+$(BUILD_DIR)/test_daemon_server_tsan: $(TSAN_DIR)/daemon_proto.o $(DAEMON_PROTO_HDR) $(TSAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(TSAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_server.c | $(BUILD_DIR)
+	$(CC) $(TSAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_server.c daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(TSAN_DIR)/daemon_proto.o $(TSAN_DIR)/raft_core.o $(TSAN_STATIC_LIB) $(LDFLAGS) -o $@
 
-$(BUILD_DIR)/test_daemon_raft_tsan: $(TSAN_DIR)/daemon_proto.o $(DAEMON_PROTO_HDR) $(TSAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(TSAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/s3_http_client.c tests/test_daemon_raft.c | $(BUILD_DIR)
-	$(CC) $(TSAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_raft.c daemon/core.c daemon/http_server.c raft/runtime.c raft/s3_http_client.c $(TSAN_DIR)/daemon_proto.o $(TSAN_DIR)/raft_core.o $(TSAN_STATIC_LIB) $(LDFLAGS) -o $@
+$(BUILD_DIR)/test_daemon_raft_tsan: $(TSAN_DIR)/daemon_proto.o $(DAEMON_PROTO_HDR) $(TSAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(TSAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_raft.c | $(BUILD_DIR)
+	$(CC) $(TSAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_raft.c daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(TSAN_DIR)/daemon_proto.o $(TSAN_DIR)/raft_core.o $(TSAN_STATIC_LIB) $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/test_replication_tsan: $(TSAN_STATIC_LIB) tests/test_replication.c | $(BUILD_DIR)
 	$(CC) $(TSAN_CFLAGS) tests/test_replication.c $(TSAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_replication_tsan
@@ -833,11 +837,11 @@ $(ASAN_DIR)/daemon_proto.o: $(DAEMON_PROTO_SRCS) | $(ASAN_DIR)
 	./bin/lang-maker build daemon/bridge.rkt \
 		-o $@ --external-runtime --whole-program --sanitize=address $(BEDROCK_CORE_FLAGS)
 
-$(BUILD_DIR)/test_daemon_server_asan: $(ASAN_DIR)/daemon_proto.o $(DAEMON_PROTO_HDR) $(ASAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(ASAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/s3_http_client.c tests/test_daemon_server.c | $(BUILD_DIR)
-	$(CC) $(ASAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_server.c daemon/core.c daemon/http_server.c raft/runtime.c raft/s3_http_client.c $(ASAN_DIR)/daemon_proto.o $(ASAN_DIR)/raft_core.o $(ASAN_STATIC_LIB) $(LDFLAGS) -o $@
+$(BUILD_DIR)/test_daemon_server_asan: $(ASAN_DIR)/daemon_proto.o $(DAEMON_PROTO_HDR) $(ASAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(ASAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_server.c | $(BUILD_DIR)
+	$(CC) $(ASAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_server.c daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(ASAN_DIR)/daemon_proto.o $(ASAN_DIR)/raft_core.o $(ASAN_STATIC_LIB) $(LDFLAGS) -o $@
 
-$(BUILD_DIR)/test_daemon_raft_asan: $(ASAN_DIR)/daemon_proto.o $(DAEMON_PROTO_HDR) $(ASAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(ASAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/s3_http_client.c tests/test_daemon_raft.c | $(BUILD_DIR)
-	$(CC) $(ASAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_raft.c daemon/core.c daemon/http_server.c raft/runtime.c raft/s3_http_client.c $(ASAN_DIR)/daemon_proto.o $(ASAN_DIR)/raft_core.o $(ASAN_STATIC_LIB) $(LDFLAGS) -o $@
+$(BUILD_DIR)/test_daemon_raft_asan: $(ASAN_DIR)/daemon_proto.o $(DAEMON_PROTO_HDR) $(ASAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(ASAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_raft.c | $(BUILD_DIR)
+	$(CC) $(ASAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_raft.c daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(ASAN_DIR)/daemon_proto.o $(ASAN_DIR)/raft_core.o $(ASAN_STATIC_LIB) $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/fuzz_daemon_proto_asan: $(ASAN_DIR)/daemon_proto.o $(DAEMON_PROTO_HDR) $(ASAN_STATIC_LIB) tests/fuzz_daemon_proto.c | $(BUILD_DIR)
 	$(CC) $(ASAN_CFLAGS) -DFUZZ_STANDALONE tests/fuzz_daemon_proto.c $(ASAN_DIR)/daemon_proto.o $(ASAN_STATIC_LIB) $(LDFLAGS) -o $@
@@ -901,8 +905,8 @@ $(UBSAN_DIR)/raft_core.o: $(RAFT_BEDROCK_SRCS) | $(UBSAN_DIR)
 	./bin/lang-maker build raft/bridge.rkt \
 		-o $@ --external-runtime --whole-program --sanitize=undefined $(BEDROCK_CORE_FLAGS)
 
-$(BUILD_DIR)/test_daemon_server_ubsan: $(UBSAN_DIR)/daemon_proto.o $(DAEMON_PROTO_HDR) $(UBSAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(UBSAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/s3_http_client.c tests/test_daemon_server.c | $(BUILD_DIR)
-	$(CC) $(UBSAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_server.c daemon/core.c daemon/http_server.c raft/runtime.c raft/s3_http_client.c $(UBSAN_DIR)/daemon_proto.o $(UBSAN_DIR)/raft_core.o $(UBSAN_STATIC_LIB) $(LDFLAGS) -o $@
+$(BUILD_DIR)/test_daemon_server_ubsan: $(UBSAN_DIR)/daemon_proto.o $(DAEMON_PROTO_HDR) $(UBSAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(UBSAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_server.c | $(BUILD_DIR)
+	$(CC) $(UBSAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_server.c daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(UBSAN_DIR)/daemon_proto.o $(UBSAN_DIR)/raft_core.o $(UBSAN_STATIC_LIB) $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/fuzz_daemon_proto_ubsan: $(UBSAN_DIR)/daemon_proto.o $(DAEMON_PROTO_HDR) $(UBSAN_STATIC_LIB) tests/fuzz_daemon_proto.c | $(BUILD_DIR)
 	$(CC) $(UBSAN_CFLAGS) -DFUZZ_STANDALONE tests/fuzz_daemon_proto.c $(UBSAN_DIR)/daemon_proto.o $(UBSAN_STATIC_LIB) $(LDFLAGS) -o $@
