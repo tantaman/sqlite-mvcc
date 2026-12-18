@@ -35,6 +35,7 @@
          ROUTE_READYZ
          ROUTE_METRICS
          ROUTE_DBS_LIST
+         ROUTE_CLUSTER
          ROUTE_DB_PIPELINE
          ROUTE_DB_EXECUTE
          ROUTE_DB_STATS
@@ -98,6 +99,7 @@
 (define-const ROUTE_READYZ             : i32 11)
 (define-const ROUTE_METRICS            : i32 12)
 (define-const ROUTE_DBS_LIST           : i32 13)
+(define-const ROUTE_CLUSTER            : i32 14)
 (define-const ROUTE_DB_PIPELINE        : i32 20)
 (define-const ROUTE_DB_EXECUTE         : i32 21)
 (define-const ROUTE_DB_STATS           : i32 22)
@@ -224,6 +226,8 @@
   [has-cl          : i32]
   [chunked         : i32]
   [chunk-state     : i32]
+  [req-consistency : i32]   ;; 0=default, 1=eventual, 2=session, 3=strong
+  [req-routing     : i32]   ;; 0=default, 1=forward, 2=reject
   [pad             : i32]
   [max-hdr-bytes   : u64]
   [max-body-bytes  : u64]
@@ -231,6 +235,8 @@
   [body-received   : u64]
   [chunk-rem       : u64]
   [last-consumed   : u64]
+  [req-hop         : u64]
+  [req-min-raft    : u64]
   [hdr-buf         : Bytes]
   [target          : Bytes]
   [auth-header     : Bytes]
@@ -239,10 +245,10 @@
   [body            : Bytes])
 
 (define-fn (http-req-new [max-hdr : u64] [max-body : u64]) -> HttpReqParser
-  (HttpReqParser REQ_RECV_HEADERS 0 HTTP_METHOD_UNKNOWN 1 1 0 0 0 RCHUNK_SIZE_LINE 0
+  (HttpReqParser REQ_RECV_HEADERS 0 HTTP_METHOD_UNKNOWN 1 1 0 0 0 RCHUNK_SIZE_LINE 0 0 0
                  (if (= max-hdr 0) 16384 max-hdr)
                  (if (= max-body 0) 16777216 max-body)
-                 0 0 0 0
+                 0 0 0 0 0 0
                  (bytes-with-cap 512)
                  (bytes-with-cap 128)
                  (bytes-with-cap 128)
@@ -260,10 +266,14 @@
   (set-field! p has-cl 0)
   (set-field! p chunked 0)
   (set-field! p chunk-state RCHUNK_SIZE_LINE)
+  (set-field! p req-consistency 0)
+  (set-field! p req-routing 0)
   (set-field! p content-length 0)
   (set-field! p body-received 0)
   (set-field! p chunk-rem 0)
   (set-field! p last-consumed 0)
+  (set-field! p req-hop 0)
+  (set-field! p req-min-raft 0)
   (let-view #:mut ([hb (field p hdr-buf)]) (bytes-clear! hb))
   (let-view #:mut ([tg (field p target)]) (bytes-clear! tg))
   (let-view #:mut ([ah (field p auth-header)]) (bytes-clear! ah))
@@ -437,6 +447,33 @@
                        (let-view #:mut ([ct (field p content-type)])
                          (bytes-clear! ct)
                          (bytes-append-sub! ct hb vstart vlen)))]
+                    [(sub-eq-ci hb p0 colon (bytes-lit #"x-mvcc-consistency"))
+                     (cond
+                       [(sub-eq-ci hb vstart vlen (bytes-lit #"eventual"))
+                        (set-field! p req-consistency 1)]
+                       [(sub-eq-ci hb vstart vlen (bytes-lit #"session"))
+                        (set-field! p req-consistency 2)]
+                       [(sub-eq-ci hb vstart vlen (bytes-lit #"strong"))
+                        (set-field! p req-consistency 3)]
+                       [else (return (req-fail! p 400))])]
+                    [(sub-eq-ci hb p0 colon (bytes-lit #"x-mvcc-routing"))
+                     (cond
+                       [(sub-eq-ci hb vstart vlen (bytes-lit #"forward"))
+                        (set-field! p req-routing 1)]
+                       [(sub-eq-ci hb vstart vlen (bytes-lit #"reject"))
+                        (set-field! p req-routing 2)]
+                       [else (return (req-fail! p 400))])]
+                    [(sub-eq-ci hb p0 colon (bytes-lit #"x-mvcc-hop"))
+                     (var [hv : u64 0])
+                     (unless (parse-u64-sub hb vstart vlen hv)
+                       (return (req-fail! p 400)))
+                     (set-field! p req-hop hv)]
+                    [(or (sub-eq-ci hb p0 colon (bytes-lit #"x-mvcc-min-raft-index"))
+                         (sub-eq-ci hb p0 colon (bytes-lit #"x-mvcc-bookmark")))
+                     (var [mv : u64 0])
+                     (unless (parse-u64-sub hb vstart vlen mv)
+                       (return (req-fail! p 400)))
+                     (set-field! p req-min-raft mv)]
                     [else (void)])))
               (set! pos (+ eol-u 2))))))
       ;; HTTP/1.1 requires Host header
@@ -665,6 +702,8 @@
   [to-kind            : i32]   ;; diff `to` ref kind (0=branch, 1=snapshot)
   [include-add-drop   : i32]   ;; diff flag
   [has-grace-ms       : i32]
+  [ready-leader       : i32]   ;; 1 when `/readyz?role=leader`
+  [pad                : i32]
   [grace-ms           : i64]
   [db-name            : Bytes]
   [ref-name           : Bytes] ;; branch or snapshot from query or path
@@ -672,7 +711,7 @@
   [to-name            : Bytes])
 
 (define-fn (route-empty [rid : i32]) -> DaemonRoute
-  (DaemonRoute rid 0 0 0 0 0 -1
+  (DaemonRoute rid 0 0 0 0 0 0 0 -1
                (bytes-empty) (bytes-empty) (bytes-empty) (bytes-empty)))
 
 ;; Split path segment starting at `pos` up to next `/` or `end`.
@@ -766,6 +805,13 @@
                (unless (parse-i64-bytes dec gv) (return #f))
                (set-field! r has-grace-ms 1)
                (set-field! r grace-ms gv))]
+            [(sub-eq-exact target p0 klen (bytes-lit #"role"))
+             (let ([dec (url-decode-sub target voff vlen)])
+               (cond
+                 [(bytes-eq dec (bytes-lit #"leader")) (set-field! r ready-leader 1)]
+                 [(or (bytes-eq dec (bytes-lit #"any")) (bytes-eq dec (bytes-lit #"follower")))
+                  (set-field! r ready-leader 0)]
+                 [else (return #f)]))]
             [else (void)])))
       (set! pos (if (< amp qend) (+ amp 1) qend))))
   (when (and (!= has-branch 0) (!= has-snap 0))
@@ -811,6 +857,10 @@
           [(sub-eq-exact target 0 pe (bytes-lit #"/v1/dbs"))
            (set-field! r route-id
              (if (= method HTTP_METHOD_GET) ROUTE_DBS_LIST ROUTE_METHOD_NOT_ALLOWED))
+           (return r)]
+          [(sub-eq-exact target 0 pe (bytes-lit #"/v1/cluster"))
+           (set-field! r route-id
+             (if (= method HTTP_METHOD_GET) ROUTE_CLUSTER ROUTE_METHOD_NOT_ALLOWED))
            (return r)]
           [(and (> pe 8) (sub-eq-exact target 0 8 (bytes-lit #"/v1/dbs/")))
            ;; Parse `/v1/dbs/{db}/...`

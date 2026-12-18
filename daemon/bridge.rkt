@@ -101,6 +101,16 @@
          [tok (daemon-baton-sign sec info)])
     (copy-cstr-out tok dst cap)))
 
+(export-c (daemon_baton_sign_node [secret : (Ref (Slice u8 slen))] [slen : u64]
+                                  [worker_id : u16] [flags : u8] [slot_id : u32]
+                                  [generation : u64] [seq : u64] [db_hash : u32]
+                                  [node_id : u32]
+                                  [dst : (Mut (Slice u8 cap))] [cap : u64]) -> i64
+  (let* ([sec (slice-to-bytes secret slen)]
+         [info (BatonInfo worker_id flags 0 slot_id generation seq db_hash node_id)]
+         [tok (daemon-baton-sign sec info)])
+    (copy-cstr-out tok dst cap)))
+
 (export-c (daemon_baton_verify [secret : (Ref (Slice u8 slen))] [slen : u64]
                                [token : (Ref (Slice u8 tlen))] [tlen : u64]
                                [out_info : (Mut BatonInfo)]) -> i32
@@ -140,6 +150,18 @@
 
 (export-c (daemon_http_req_keep_alive [p : (Ref HttpReqParser)]) -> i32
   (field p keep-alive))
+
+(export-c (daemon_http_req_consistency [p : (Ref HttpReqParser)]) -> i32
+  (field p req-consistency))
+
+(export-c (daemon_http_req_routing [p : (Ref HttpReqParser)]) -> i32
+  (field p req-routing))
+
+(export-c (daemon_http_req_hop [p : (Ref HttpReqParser)]) -> u64
+  (field p req-hop))
+
+(export-c (daemon_http_req_min_raft_index [p : (Ref HttpReqParser)]) -> u64
+  (field p req-min-raft))
 
 (export-c (daemon_http_req_target_copy [p : (Ref HttpReqParser)]
                                        [dst : (Mut (Slice u8 cap))] [cap : u64]) -> i64
@@ -194,6 +216,9 @@
 (export-c (daemon_route_grace_ms [r : (Ref DaemonRoute)]) -> i64
   (field r grace-ms))
 
+(export-c (daemon_route_ready_leader [r : (Ref DaemonRoute)]) -> i32
+  (field r ready-leader))
+
 (export-c (daemon_route_db_copy [r : (Ref DaemonRoute)]
                                 [dst : (Mut (Slice u8 cap))] [cap : u64]) -> i64
   (copy-cstr-out (field r db-name) dst cap))
@@ -247,6 +272,12 @@
 (export-c (daemon_pipeline_ref_copy [p : (Ref ParsedPipeline)]
                                     [dst : (Mut (Slice u8 cap))] [cap : u64]) -> i64
   (copy-cstr-out (field p ref-name) dst cap))
+
+(export-c (daemon_pipeline_consistency [p : (Ref ParsedPipeline)]) -> i32
+  (field p consistency))
+
+(export-c (daemon_pipeline_min_raft_index [p : (Ref ParsedPipeline)]) -> u64
+  (field p min-raft-index))
 
 (export-c (daemon_pipeline_op_count [p : (Ref ParsedPipeline)]) -> u64
   (vec-len (field p ops)))

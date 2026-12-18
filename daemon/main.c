@@ -79,7 +79,17 @@ static void print_usage(FILE *fp, const char *prog) {
         "  --ro-token <tok>                Bearer token for read-only access (or env MVCC_RO_TOKEN)\n"
         "  --admin-token <tok>             Separate admin bearer token (or env MVCC_ADMIN_TOKEN)\n"
         "  --baton-secret <str>            HMAC secret for session batons (or env MVCC_BATON_SECRET)\n"
-        "  --base-url <url>                Optional sticky-routing URL hint returned with batons\n"
+        "  --base-url <url>                Optional sticky-routing URL hint returned with batons\n\n"
+        "Raft Multi-Node Cluster (with --s3 or --db s3://...):\n"
+        "  --raft-id <N>                   Enable Raft mode with unique node ID (>= 1)\n"
+        "  --raft-dir <dir>                Local durable Raft directory (vote.meta, raft.wal, raft.lock)\n"
+        "  --raft-peers <spec>             Peers: id=host:port|http://url,... (comma-separated)\n"
+        "  --raft-flush-ms <N>             Leader cadence S3 flush interval in ms (default: 5000, 0=manual)\n"
+        "  --raft-heartbeat-ms <N>         Raft leader heartbeat interval in ms (default: 40)\n"
+        "  --raft-election-min-ms <N>      Raft min election timeout in ms (default: 150)\n"
+        "  --raft-election-max-ms <N>      Raft max election timeout in ms (default: 300)\n"
+        "  --raft-no-forward               Reject follower writes with 503 NOT_LEADER instead of forwarding\n\n"
+        "Misc:\n"
         "  -q, --quiet                     Suppress startup banner\n"
         "  -h, --help                      Show this help\n",
         prog);
@@ -108,6 +118,71 @@ static void derive_baton_secret(const char *s, uint8_t out[32], size_t *out_len)
         }
         *out_len = 32;
     }
+}
+
+static bool parse_raft_peers_arg(const char *spec, DaemonConfig *cfg) {
+    if (!spec || !*spec) return false;
+    cfg->raft_peer_count = 0;
+    const char *p = spec;
+    while (*p) {
+        if (cfg->raft_peer_count >= DAEMON_MAX_RAFT_PEERS) return false;
+        const char *comma = strchr(p, ',');
+        size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        if (len == 0 || len >= 512) return false;
+        char item[512];
+        memcpy(item, p, len);
+        item[len] = '\0';
+
+        char *eq = strchr(item, '=');
+        if (!eq) return false;
+        *eq = '\0';
+        uint64_t nid = 0;
+        if (!parse_u64_arg(item, &nid) || nid == 0) return false;
+
+        char *addr = eq + 1;
+        char *pipe_ch = strchr(addr, '|');
+        char *http_url = NULL;
+        if (pipe_ch) {
+            *pipe_ch = '\0';
+            http_url = pipe_ch + 1;
+        }
+
+        char host[256] = {0};
+        uint64_t port_u64 = 0;
+        if (addr[0] == '[') {
+            char *rb = strchr(addr, ']');
+            if (!rb || rb[1] != ':') return false;
+            size_t hl = (size_t)(rb - (addr + 1));
+            if (hl == 0 || hl >= sizeof(host)) return false;
+            memcpy(host, addr + 1, hl);
+            host[hl] = '\0';
+            if (!parse_u64_arg(rb + 2, &port_u64) || port_u64 == 0 || port_u64 > 65535) return false;
+        } else {
+            char *colon = strrchr(addr, ':');
+            if (!colon) return false;
+            size_t hl = (size_t)(colon - addr);
+            if (hl == 0 || hl >= sizeof(host)) return false;
+            memcpy(host, addr, hl);
+            host[hl] = '\0';
+            if (!parse_u64_arg(colon + 1, &port_u64) || port_u64 == 0 || port_u64 > 65535) return false;
+        }
+
+        for (size_t k = 0; k < cfg->raft_peer_count; k++) {
+            if (cfg->raft_peers[k].node_id == nid) return false;
+        }
+        DaemonRaftPeer *dst = &cfg->raft_peers[cfg->raft_peer_count++];
+        memset(dst, 0, sizeof(*dst));
+        dst->node_id = nid;
+        snprintf(dst->raft_host, sizeof(dst->raft_host), "%s", host);
+        dst->raft_port = (uint16_t)port_u64;
+        if (http_url && *http_url) {
+            snprintf(dst->http_url, sizeof(dst->http_url), "%s", http_url);
+        }
+
+        if (!comma) break;
+        p = comma + 1;
+    }
+    return cfg->raft_peer_count > 0;
 }
 
 int main(int argc, char **argv) {
@@ -233,6 +308,39 @@ int main(int argc, char **argv) {
             derive_baton_secret(argv[++i], cfg.baton_secret, &cfg.baton_secret_len);
         } else if (strcmp(arg, "--base-url") == 0 && i + 1 < argc) {
             snprintf(cfg.base_url, sizeof(cfg.base_url), "%s", argv[++i]);
+        } else if (strcmp(arg, "--raft-id") == 0 && i + 1 < argc) {
+            uint64_t v = 0;
+            if (!parse_u64_arg(argv[++i], &v) || v == 0) {
+                fprintf(stderr, "Error: --raft-id must be >= 1\n");
+                return 2;
+            }
+            cfg.raft_enabled = true;
+            cfg.raft_id = v;
+        } else if (strcmp(arg, "--raft-dir") == 0 && i + 1 < argc) {
+            snprintf(cfg.raft_dir, sizeof(cfg.raft_dir), "%s", argv[++i]);
+        } else if (strcmp(arg, "--raft-peers") == 0 && i + 1 < argc) {
+            if (!parse_raft_peers_arg(argv[++i], &cfg)) {
+                fprintf(stderr, "Error: invalid --raft-peers (expected id=host:port|http://url,...)\n");
+                return 2;
+            }
+        } else if (strcmp(arg, "--raft-flush-ms") == 0 && i + 1 < argc) {
+            uint64_t v = 0;
+            if (!parse_u64_arg(argv[++i], &v)) { fprintf(stderr, "Error: invalid --raft-flush-ms\n"); return 2; }
+            cfg.raft_flush_ms = (uint32_t)v;
+        } else if (strcmp(arg, "--raft-heartbeat-ms") == 0 && i + 1 < argc) {
+            uint64_t v = 0;
+            if (!parse_u64_arg(argv[++i], &v)) { fprintf(stderr, "Error: invalid --raft-heartbeat-ms\n"); return 2; }
+            cfg.raft_heartbeat_ms = (uint32_t)v;
+        } else if (strcmp(arg, "--raft-election-min-ms") == 0 && i + 1 < argc) {
+            uint64_t v = 0;
+            if (!parse_u64_arg(argv[++i], &v)) { fprintf(stderr, "Error: invalid --raft-election-min-ms\n"); return 2; }
+            cfg.raft_election_min_ms = (uint32_t)v;
+        } else if (strcmp(arg, "--raft-election-max-ms") == 0 && i + 1 < argc) {
+            uint64_t v = 0;
+            if (!parse_u64_arg(argv[++i], &v)) { fprintf(stderr, "Error: invalid --raft-election-max-ms\n"); return 2; }
+            cfg.raft_election_max_ms = (uint32_t)v;
+        } else if (strcmp(arg, "--raft-no-forward") == 0) {
+            cfg.raft_no_forward = true;
         } else if (arg[0] != '-') {
             cfg.storage_mode = DAEMON_STORAGE_SINGLE_DB;
             snprintf(cfg.single_db_uri, sizeof(cfg.single_db_uri), "%s", arg);
@@ -269,6 +377,38 @@ int main(int argc, char **argv) {
         if (strncmp(cfg.s3_base_uri, "s3://", 5) != 0 &&
             strncmp(cfg.s3_base_uri, "mem://", 6) != 0) {
             fprintf(stderr, "Error: --s3 must start with s3:// or mem://\n");
+            return 2;
+        }
+    }
+    if (cfg.raft_enabled) {
+        if (cfg.raft_dir[0] == '\0') {
+            fprintf(stderr, "Error: --raft-id requires --raft-dir <dir>\n");
+            return 2;
+        }
+        if (cfg.raft_peer_count == 0) {
+            fprintf(stderr, "Error: --raft-id requires --raft-peers <spec>\n");
+            return 2;
+        }
+        bool has_self = false;
+        for (size_t k = 0; k < cfg.raft_peer_count; k++) {
+            if (cfg.raft_peers[k].node_id == cfg.raft_id) {
+                has_self = true;
+                if (cfg.raft_peers[k].http_url[0] == '\0' && cfg.base_url[0] != '\0') {
+                    snprintf(cfg.raft_peers[k].http_url, sizeof(cfg.raft_peers[k].http_url),
+                             "%s", cfg.base_url);
+                }
+            }
+        }
+        if (!has_self) {
+            fprintf(stderr, "Error: --raft-id %" PRIu64 " not present in --raft-peers\n", cfg.raft_id);
+            return 2;
+        }
+        bool valid_s3 = (cfg.storage_mode == DAEMON_STORAGE_S3_PREFIX &&
+                         strncmp(cfg.s3_base_uri, "s3://", 5) == 0) ||
+                        (cfg.storage_mode == DAEMON_STORAGE_SINGLE_DB &&
+                         strncmp(cfg.single_db_uri, "s3://", 5) == 0);
+        if (!valid_s3) {
+            fprintf(stderr, "Error: Raft mode requires --s3 s3://... or --db s3://...\n");
             return 2;
         }
     }
@@ -327,8 +467,15 @@ int main(int argc, char **argv) {
         } else {
             fprintf(stderr, "s3(%s)", cfg.s3_base_uri);
         }
-        fprintf(stderr, " | auth=%s | idle_tx=%" PRIu64 "ms | stmt_timeout=%" PRIu64 "ms\n",
+        fprintf(stderr, " | auth=%s | idle_tx=%" PRIu64 "ms | stmt_timeout=%" PRIu64 "ms",
                 auth_on ? "bearer" : "open-dev", cfg.idle_tx_ms, cfg.stmt_timeout_ms);
+        if (cfg.raft_enabled) {
+            fprintf(stderr, " | raft(id=%" PRIu64 ", peers=%zu, forward=%s, flush=%ums)",
+                    cfg.raft_id, cfg.raft_peer_count,
+                    cfg.raft_no_forward ? "off" : "on",
+                    (unsigned)cfg.raft_flush_ms);
+        }
+        fprintf(stderr, "\n");
         fflush(stderr);
     }
 

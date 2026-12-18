@@ -62,6 +62,162 @@ static bool is_object_uri_cstr(const char *s) {
     return s && (strncmp(s, "s3://", 5) == 0 || strncmp(s, "mem://", 6) == 0);
 }
 
+static void extract_s3_uri_prefix(const char *uri, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!uri) return;
+    const char *rest = NULL;
+    if (strncmp(uri, "s3://", 5) == 0) rest = uri + 5;
+    else if (strncmp(uri, "mem://", 6) == 0) rest = uri + 6;
+    else return;
+    const char *q = strchr(rest, '?');
+    const char *end = q ? q : (rest + strlen(rest));
+    const char *slash = memchr(rest, '/', (size_t)(end - rest));
+    if (!slash) return;
+    const char *ps = slash + 1;
+    while (ps < end && *ps == '/') ps++;
+    const char *pe = end;
+    while (pe > ps && pe[-1] == '/') pe--;
+    size_t len = (size_t)(pe - ps);
+    if (len >= cap) len = cap - 1;
+    if (len > 0) memcpy(out, ps, len);
+    out[len] = '\0';
+}
+
+/* =========================================================================
+ * Raft Cluster Topology Helpers & Multi-DB Notification Callbacks
+ * ========================================================================= */
+
+const char *daemon_raft_role_str(const DaemonCore *core) {
+    if (!core || !core->raft) return "standalone";
+    RaftNodeStats st;
+    memset(&st, 0, sizeof(st));
+    raft_node_get_stats(core->raft, &st);
+    switch (st.role) {
+        case 2:  return "leader";
+        case 1:  return "candidate";
+        default: return "follower";
+    }
+}
+
+bool daemon_raft_peer_url(const DaemonCore *core, uint64_t node_id,
+                          char *out, size_t cap) {
+    if (out && cap > 0) out[0] = '\0';
+    if (!core || node_id == 0 || !out || cap == 0) return false;
+    for (size_t i = 0; i < core->cfg.raft_peer_count; i++) {
+        if (core->cfg.raft_peers[i].node_id == node_id) {
+            if (core->cfg.raft_peers[i].http_url[0] == '\0') return false;
+            snprintf(out, cap, "%s", core->cfg.raft_peers[i].http_url);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool daemon_raft_leader_url(const DaemonCore *core, char *out, size_t cap) {
+    if (out && cap > 0) out[0] = '\0';
+    if (!core || !core->raft) return false;
+    uint64_t lid = raft_node_leader_id(core->raft);
+    if (lid == 0) return false;
+    return daemon_raft_peer_url(core, lid, out, cap);
+}
+
+bool daemon_raft_self_url(const DaemonCore *core, char *out, size_t cap) {
+    if (out && cap > 0) out[0] = '\0';
+    if (!core) return false;
+    if (core->cfg.raft_enabled &&
+        daemon_raft_peer_url(core, core->cfg.raft_id, out, cap)) {
+        return true;
+    }
+    if (core->cfg.base_url[0] != '\0') {
+        snprintf(out, cap, "%s", core->cfg.base_url);
+        return true;
+    }
+    return false;
+}
+
+void daemon_format_not_leader_json(const DaemonCore *core, DaemonBuf *out,
+                                   const char *message) {
+    char lurl[256] = {0};
+    bool has_lurl = daemon_raft_leader_url(core, lurl, sizeof(lurl));
+    uint64_t lid = (core && core->raft) ? raft_node_leader_id(core->raft) : 0;
+    daemon_buf_append_str(out, "{\"error\":{\"code\":\"NOT_LEADER\",\"message\":");
+    daemon_buf_append_json_cstr(out, message ? message : "node is not the Raft leader");
+    if (lid != 0) {
+        daemon_buf_append_str(out, ",\"leader_id\":");
+        daemon_buf_append_u64(out, lid);
+    }
+    if (has_lurl) {
+        daemon_buf_append_str(out, ",\"leader_url\":");
+        daemon_buf_append_json_cstr(out, lurl);
+    }
+    daemon_buf_append_str(out, "}}");
+}
+
+static void daemon_on_raft_head(void *ctx, const char *key,
+                                const uint8_t *head_bytes, uint64_t head_len,
+                                const char *etag, uint64_t etag_len) {
+    DaemonCore *core = (DaemonCore *)ctx;
+    if (!core || !key || !head_bytes || head_len == 0) return;
+
+    EngineEntry *matches[32];
+    size_t n = 0;
+    pthread_mutex_lock(&core->reg_mu);
+    for (EngineEntry *e = core->engines_head; e && n < 32; e = e->next) {
+        if (!e->closing && e->is_raft && e->raft_head_key[0] != '\0' &&
+            strcmp(e->raft_head_key, key) == 0) {
+            e->refcount++;
+            matches[n++] = e;
+        }
+    }
+    pthread_mutex_unlock(&core->reg_mu);
+
+    for (size_t i = 0; i < n; i++) {
+        int upd = 0;
+        (void)db_engine_apply_remote_head(matches[i]->engine,
+                                          head_bytes, (size_t)head_len,
+                                          etag, (size_t)etag_len, &upd);
+        daemon_registry_release(core, matches[i]);
+    }
+}
+
+static void daemon_on_raft_snap(void *ctx) {
+    DaemonCore *core = (DaemonCore *)ctx;
+    if (!core) return;
+
+    EngineEntry *refs[64];
+    size_t n = 0;
+    pthread_mutex_lock(&core->reg_mu);
+    for (EngineEntry *e = core->engines_head; e && n < 64; e = e->next) {
+        if (!e->closing && e->is_raft && !e->is_readonly) {
+            e->refcount++;
+            refs[n++] = e;
+        }
+    }
+    pthread_mutex_unlock(&core->reg_mu);
+
+    for (size_t i = 0; i < n; i++) {
+        int upd = 0;
+        (void)db_engine_sync_remote(refs[i]->engine, &upd);
+        daemon_registry_release(core, refs[i]);
+    }
+}
+
+static void sync_raft_engine_if_needed(DaemonCore *core, EngineEntry *entry, bool force) {
+    if (!core || !core->raft || !entry || !entry->is_raft || entry->is_readonly) return;
+    uint64_t cur_applied = raft_node_last_applied(core->raft);
+    uint64_t cur_term    = raft_node_term(core->raft);
+    uint64_t prev_idx    = atomic_load_explicit(&entry->last_synced_raft_index, memory_order_acquire);
+    uint64_t prev_term   = atomic_load_explicit(&entry->last_synced_term, memory_order_acquire);
+    if (force || prev_idx < cur_applied || prev_term != cur_term) {
+        int upd = 0;
+        if (db_engine_sync_remote(entry->engine, &upd) == DB_OK) {
+            atomic_store_explicit(&entry->last_synced_raft_index, cur_applied, memory_order_release);
+            atomic_store_explicit(&entry->last_synced_term, cur_term, memory_order_release);
+        }
+    }
+}
+
 /* =========================================================================
  * Growable Byte Buffer (`DaemonBuf`)
  * ========================================================================= */
@@ -238,6 +394,7 @@ void daemon_config_init_defaults(DaemonConfig *cfg) {
     cfg->max_response_bytes  = 32ULL * 1024ULL * 1024ULL;
     cfg->checkpoint_interval_ms = 0;
     cfg->sweep_interval_ms   = 0;
+    cfg->raft_flush_ms       = 5000;
 }
 
 static void derive_single_db_alias(const char *uri, char *out, size_t cap) {
@@ -616,6 +773,7 @@ int daemon_registry_acquire(DaemonCore *core,
         hit->refcount++;
         hit->last_used_ms = now;
         pthread_mutex_unlock(&core->reg_mu);
+        sync_raft_engine_if_needed(core, hit, false);
         *out_entry = hit;
         return 0;
     }
@@ -626,7 +784,37 @@ int daemon_registry_acquire(DaemonCore *core,
                      ? SQLITE_OPEN_READONLY
                      : (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
     db_engine *eng = NULL;
-    int rc = db_engine_open(uri, open_flags, &eng);
+    char raft_prefix[512] = {0};
+    char raft_head_key[576] = {0};
+    int rc = DB_OK;
+
+    if (core->raft != NULL && is_obj) {
+        if (core->cfg.storage_mode == DAEMON_STORAGE_SINGLE_DB) {
+            snprintf(raft_prefix, sizeof(raft_prefix), "%s", core->raft_base_prefix);
+        } else if (core->raft_base_prefix[0] != '\0') {
+            snprintf(raft_prefix, sizeof(raft_prefix), "%s/%s",
+                     core->raft_base_prefix, canon_db);
+        } else {
+            snprintf(raft_prefix, sizeof(raft_prefix), "%s", canon_db);
+        }
+        if (canon_ref_kind == DB_REF_BRANCH && strcmp(canon_ref, "main") == 0) {
+            if (raft_prefix[0] != '\0') {
+                snprintf(raft_head_key, sizeof(raft_head_key), "%s/meta/head", raft_prefix);
+            } else {
+                snprintf(raft_head_key, sizeof(raft_head_key), "meta/head");
+            }
+        }
+        const db_object_store_ops *rops = NULL;
+        void *rctx = NULL;
+        raft_node_object_store_ops(core->raft, &rops, &rctx);
+        const char *cdir = core->cfg.cache_dir[0] ? core->cfg.cache_dir : NULL;
+        rc = db_engine_open_object_ex(
+            raft_prefix, rops, rctx, 0,
+            cdir, core->cfg.cache_mb, 16,
+            canon_ref_kind, canon_ref, open_flags, &eng);
+    } else {
+        rc = db_engine_open(uri, open_flags, &eng);
+    }
     if (rc != DB_OK || !eng) {
         if (rc == DB_NOTFOUND || rc == DB_CANTOPEN) {
             *out_http_status = 404;
@@ -669,11 +857,18 @@ int daemon_registry_acquire(DaemonCore *core,
     entry->ref_kind = canon_ref_kind;
     snprintf(entry->ref_name, sizeof(entry->ref_name), "%s", canon_ref);
     snprintf(entry->resolved_uri, sizeof(entry->resolved_uri), "%s", uri);
+    snprintf(entry->raft_prefix, sizeof(entry->raft_prefix), "%s", raft_prefix);
+    snprintf(entry->raft_head_key, sizeof(entry->raft_head_key), "%s", raft_head_key);
     entry->engine      = eng;
     entry->is_object   = is_obj;
+    entry->is_raft     = (core->raft != NULL && is_obj);
     entry->is_readonly = (canon_ref_kind == DB_REF_SNAPSHOT);
     entry->refcount    = 1;
     entry->last_used_ms = daemon_now_ms();
+    atomic_init(&entry->last_synced_raft_index,
+                core->raft ? raft_node_last_applied(core->raft) : 0);
+    atomic_init(&entry->last_synced_term,
+                core->raft ? raft_node_term(core->raft) : 0);
 
     EngineEntry *evicted = NULL;
     pthread_mutex_lock(&core->reg_mu);
@@ -775,7 +970,8 @@ void daemon_registry_maintenance_tick(DaemonCore *core) {
             uint64_t frames = 0;
             db_engine_checkpoint(e->engine, &frames);
         } else if (e->is_object && core->cfg.sweep_interval_ms > 0 &&
-                   e->ref_kind == DB_REF_BRANCH && strcmp(e->ref_name, "main") == 0) {
+                   e->ref_kind == DB_REF_BRANCH && strcmp(e->ref_name, "main") == 0 &&
+                   (!core->raft || raft_node_is_leader(core->raft))) {
             db_sweep_stats st;
             db_engine_sweep_objects(e->engine, -1, &st);
         }
@@ -813,9 +1009,85 @@ DaemonCore *daemon_core_create(const DaemonConfig *cfg) {
 
     core->start_time_ms = daemon_now_ms();
     pthread_mutex_init(&core->reg_mu, NULL);
+
+    /* Optional Raft multi-node write-back tier */
+    if (core->cfg.raft_enabled) {
+        if (core->cfg.raft_id == 0 || core->cfg.raft_dir[0] == '\0' ||
+            core->cfg.raft_peer_count == 0 ||
+            core->cfg.raft_peer_count > DAEMON_MAX_RAFT_PEERS) {
+            pthread_mutex_destroy(&core->reg_mu);
+            free(core);
+            return NULL;
+        }
+        const char *backing_uri = NULL;
+        if (core->cfg.storage_mode == DAEMON_STORAGE_S3_PREFIX) {
+            backing_uri = core->cfg.s3_base_uri;
+        } else if (core->cfg.storage_mode == DAEMON_STORAGE_SINGLE_DB) {
+            backing_uri = core->cfg.single_db_uri;
+        } else {
+            pthread_mutex_destroy(&core->reg_mu);
+            free(core);
+            return NULL;
+        }
+        if (!core->cfg.raft_backing_ops &&
+            (!backing_uri || strncmp(backing_uri, "s3://", 5) != 0)) {
+            pthread_mutex_destroy(&core->reg_mu);
+            free(core);
+            return NULL;
+        }
+        if (backing_uri) {
+            extract_s3_uri_prefix(backing_uri, core->raft_base_prefix,
+                                  sizeof(core->raft_base_prefix));
+        }
+        if (core->cfg.base_url[0] == '\0') {
+            char self_url[256] = {0};
+            if (daemon_raft_peer_url(core, core->cfg.raft_id, self_url, sizeof(self_url))) {
+                snprintf(core->cfg.base_url, sizeof(core->cfg.base_url), "%s", self_url);
+            }
+        }
+
+        RaftPeerAddr rpeers[DAEMON_MAX_RAFT_PEERS];
+        for (size_t i = 0; i < core->cfg.raft_peer_count; i++) {
+            rpeers[i].node_id = core->cfg.raft_peers[i].node_id;
+            rpeers[i].host    = core->cfg.raft_peers[i].raft_host;
+            rpeers[i].port    = core->cfg.raft_peers[i].raft_port;
+        }
+        RaftNodeConfig rcfg;
+        memset(&rcfg, 0, sizeof(rcfg));
+        rcfg.self_id         = core->cfg.raft_id;
+        rcfg.peers           = rpeers;
+        rcfg.n_peers         = core->cfg.raft_peer_count;
+        rcfg.data_dir        = core->cfg.raft_dir;
+        rcfg.prefix          = core->raft_base_prefix;
+        if (core->cfg.raft_backing_ops && core->cfg.raft_backing_ctx) {
+            rcfg.backing_ops            = core->cfg.raft_backing_ops;
+            rcfg.backing_ctx            = core->cfg.raft_backing_ctx;
+            rcfg.take_backing_ownership = core->cfg.raft_take_backing_ownership;
+        } else {
+            rcfg.backing_s3_uri         = backing_uri;
+        }
+        rcfg.flush_interval_ms = core->cfg.raft_flush_ms;
+        rcfg.heartbeat_ms      = core->cfg.raft_heartbeat_ms;
+        rcfg.election_min_ms   = core->cfg.raft_election_min_ms;
+        rcfg.election_max_ms   = core->cfg.raft_election_max_ms;
+
+        if (raft_node_start(&rcfg, &core->raft) != 0 || !core->raft) {
+            pthread_mutex_destroy(&core->reg_mu);
+            free(core);
+            return NULL;
+        }
+        raft_node_set_notify_callbacks(core->raft, daemon_on_raft_head,
+                                       daemon_on_raft_snap, core);
+    }
+
     core->num_workers = core->cfg.num_workers;
     core->workers = (DaemonWorker *)calloc(core->num_workers, sizeof(DaemonWorker));
     if (!core->workers) {
+        if (core->raft) {
+            raft_node_set_notify_callbacks(core->raft, NULL, NULL, NULL);
+            raft_node_stop(core->raft);
+            core->raft = NULL;
+        }
         pthread_mutex_destroy(&core->reg_mu);
         free(core);
         return NULL;
@@ -882,6 +1154,12 @@ void daemon_core_destroy(DaemonCore *core) {
         cur->next = NULL;
         engine_entry_close_now(cur);
         cur = next;
+    }
+
+    if (core->raft) {
+        raft_node_set_notify_callbacks(core->raft, NULL, NULL, NULL);
+        raft_node_stop(core->raft);
+        core->raft = NULL;
     }
 
     pthread_mutex_destroy(&core->reg_mu);
@@ -1087,6 +1365,33 @@ static void task_finish_pipeline(DaemonWorker *w, PipelineTask *t, bool explicit
                         !t->resp_json.overflow &&
                         atomic_load_explicit(&w->core->shutting_down, memory_order_relaxed) == 0;
 
+    /* Speculative-RO execution on a Raft follower:
+     *   - If a write was rejected as read-only (for an RW-authorized caller), OR
+     *   - If an unclassified SQL BEGIN attempted to open a new interactive tx on a follower
+     *     (without an explicit `{"type":"begin","mode":"read_only"}`),
+     * discard the side-effect-free speculative run and signal the HTTP layer to
+     * transparently forward to the Raft leader (or return 503 NOT_LEADER if disabled). */
+    if (t->follower_speculative_ro &&
+        (t->any_readonly || (keep_session && !t->session && !t->explicit_ro_begin))) {
+        if (t->owns_temp_conn && t->conn) {
+            db_rollback(t->conn);
+            db_conn_close(t->conn);
+            t->conn = NULL;
+            t->owns_temp_conn = false;
+        }
+        if (!t->session && t->engine_entry) {
+            daemon_registry_release(w->core, t->engine_entry);
+            t->engine_entry = NULL;
+        }
+        if (t->session) {
+            t->session->busy = false;
+        }
+        t->needs_leader_forward = true;
+        t->finished = true;
+        if (t->done_cb) t->done_cb(t, t->done_ctx);
+        return;
+    }
+
     if (keep_session) {
         if (!t->session) {
             /* Promote temporary connection to a pinned interactive SessionSlot */
@@ -1128,11 +1433,21 @@ static void task_finish_pipeline(DaemonWorker *w, PipelineTask *t, bool explicit
             t->session->busy = false;
         }
 
-        int64_t blen = daemon_baton_sign(
-            w->core->cfg.baton_secret, (uint64_t)w->core->cfg.baton_secret_len,
-            w->worker_id, t->session->flags, t->session->slot_id,
-            t->session->generation, t->session->seq, t->session->db_hash,
-            (uint8_t *)t->out_baton, sizeof(t->out_baton));
+        int64_t blen = 0;
+        if (w->core->raft != NULL) {
+            blen = daemon_baton_sign_node(
+                w->core->cfg.baton_secret, (uint64_t)w->core->cfg.baton_secret_len,
+                w->worker_id, t->session->flags, t->session->slot_id,
+                t->session->generation, t->session->seq, t->session->db_hash,
+                (uint32_t)w->core->cfg.raft_id,
+                (uint8_t *)t->out_baton, sizeof(t->out_baton));
+        } else {
+            blen = daemon_baton_sign(
+                w->core->cfg.baton_secret, (uint64_t)w->core->cfg.baton_secret_len,
+                w->worker_id, t->session->flags, t->session->slot_id,
+                t->session->generation, t->session->seq, t->session->db_hash,
+                (uint8_t *)t->out_baton, sizeof(t->out_baton));
+        }
         t->has_out_baton = (blen > 0);
     } else {
         /* Transaction ended, closed, or aborted — release resources cleanly */
@@ -1168,6 +1483,24 @@ static void task_finish_pipeline(DaemonWorker *w, PipelineTask *t, bool explicit
         return;
     }
 
+    /* Leader stepped down while executing a write: return clean 503 NOT_LEADER */
+    if (w->core->raft != NULL && t->any_error && !t->any_conflict &&
+        !t->any_timeout && !t->any_readonly && !t->readonly_enforced &&
+        !raft_node_is_leader(w->core->raft)) {
+        daemon_buf_free(&t->resp_json);
+        daemon_buf_init(&t->resp_json, 256, 0);
+        daemon_format_not_leader_json(w->core, &t->resp_json,
+                                      "leadership lost while executing write");
+        t->http_status = 503;
+        t->lost_leadership = true;
+        t->out_raft_index = raft_node_last_applied(w->core->raft);
+        t->finished = true;
+        atomic_fetch_add_explicit(&w->core->metrics.raft_not_leader_total, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&w->core->metrics.errors_total, 1, memory_order_relaxed);
+        if (t->done_cb) t->done_cb(t, t->done_ctx);
+        return;
+    }
+
     /* Close JSON envelope: ],"baton":...,"tx_state":...} */
     daemon_buf_append_str(&t->resp_json, "],\"baton\":");
     if (t->has_out_baton) {
@@ -1185,6 +1518,11 @@ static void task_finish_pipeline(DaemonWorker *w, PipelineTask *t, bool explicit
                        : (txn_st == SQLITE_TXN_READ)  ? "read" : "none";
     daemon_buf_append_str(&t->resp_json, ",\"tx_state\":");
     daemon_buf_append_json_cstr(&t->resp_json, tx_str);
+    if (w->core->raft != NULL) {
+        t->out_raft_index = raft_node_last_applied(w->core->raft);
+        daemon_buf_append_str(&t->resp_json, ",\"raft_index\":");
+        daemon_buf_append_u64(&t->resp_json, t->out_raft_index);
+    }
     daemon_buf_append_char(&t->resp_json, '}');
 
     if (t->any_conflict) {
@@ -1963,6 +2301,7 @@ void daemon_worker_start_task(DaemonWorker *w, PipelineTask *t) {
         if (slot->flags & DAEMON_BATON_FLAG_READONLY) {
             t->readonly_enforced = true;
         }
+        sync_raft_engine_if_needed(w->core, slot->engine_entry, t->strong_barrier_verified);
     } else {
         int http_st = 500;
         char err[256];
@@ -1970,12 +2309,25 @@ void daemon_worker_start_task(DaemonWorker *w, PipelineTask *t) {
         if (daemon_registry_acquire(w->core, t->db_name, t->ref_kind, t->ref_name,
                                     t->readonly_enforced, &entry, &http_st,
                                     err, sizeof(err)) != 0) {
+            /* On a Raft follower, opening a brand-new DB whose `meta/head` does not exist yet
+             * fails because only the leader may bootstrap `meta/head`. Forward RW callers! */
+            if (t->follower_speculative_ro && http_st != 400) {
+                t->needs_leader_forward = true;
+                t->finished = true;
+                if (t->done_cb) t->done_cb(t, t->done_ctx);
+                return;
+            }
             const char *code = (http_st == 404) ? "NOT_FOUND"
                              : (http_st == 400) ? "BAD_REQUEST" : "INTERNAL";
             task_finish_error_envelope(w, t, http_st, code, 0, err);
             return;
         }
-        if (entry->is_readonly) t->readonly_enforced = true;
+        if (entry->is_readonly) {
+            t->readonly_enforced = true;
+            t->follower_speculative_ro = false;
+        }
+        sync_raft_engine_if_needed(w->core, entry,
+                                   t->strong_barrier_verified || t->min_raft_index > 0);
         db_conn *conn = NULL;
         int rc = db_conn_open(entry->engine, w->dbw, &conn);
         if (rc != DB_OK || !conn) {
@@ -2261,10 +2613,28 @@ int daemon_handle_checkpoint(DaemonCore *core, const char *db_name, int ref_kind
     uint64_t frames = 0;
     int rc = entry->is_object ? db_engine_flush(entry->engine)
                               : db_engine_checkpoint(entry->engine, &frames);
+    bool is_raft_entry = entry->is_raft;
     daemon_registry_release(core, entry);
     if (rc != DB_OK) {
         daemon_format_error_json(out, "INTERNAL", rc, "checkpoint/flush failed");
         return 500;
+    }
+    if (is_raft_entry && core->raft != NULL) {
+        if (raft_node_flush_s3(core->raft) != 0) {
+            if (!raft_node_is_leader(core->raft)) {
+                daemon_format_not_leader_json(core, out, "only the Raft leader can flush to S3");
+                return 503;
+            }
+            daemon_format_error_json(out, "INTERNAL", 0, "Raft S3 flush failed");
+            return 500;
+        }
+        RaftNodeStats rs;
+        memset(&rs, 0, sizeof(rs));
+        raft_node_get_stats(core->raft, &rs);
+        daemon_buf_append_str(out, "{\"ok\":true,\"frames_written\":0,\"s3_flushed_index\":");
+        daemon_buf_append_u64(out, rs.s3_flushed_index);
+        daemon_buf_append_char(out, '}');
+        return 200;
     }
     daemon_buf_append_str(out, "{\"ok\":true,\"frames_written\":");
     daemon_buf_append_u64(out, frames);
@@ -2988,5 +3358,121 @@ int daemon_handle_metrics_prometheus(DaemonCore *core, DaemonBuf *out) {
         atomic_load_explicit(&m->bytes_in, memory_order_relaxed),
         atomic_load_explicit(&m->bytes_out, memory_order_relaxed));
     if (n > 0) daemon_buf_append(out, tmp, (size_t)n);
+    if (core->raft != NULL) {
+        RaftNodeStats rs;
+        memset(&rs, 0, sizeof(rs));
+        raft_node_get_stats(core->raft, &rs);
+        char rtmp[1024];
+        int rn = snprintf(rtmp, sizeof(rtmp),
+            "# TYPE sqlite_mvccd_raft_forwarded_total counter\n"
+            "sqlite_mvccd_raft_forwarded_total %" PRIu64 "\n"
+            "# TYPE sqlite_mvccd_raft_not_leader_total counter\n"
+            "sqlite_mvccd_raft_not_leader_total %" PRIu64 "\n"
+            "# TYPE sqlite_mvccd_raft_ryw_waits_total counter\n"
+            "sqlite_mvccd_raft_ryw_waits_total %" PRIu64 "\n"
+            "# TYPE sqlite_mvccd_raft_role gauge\n"
+            "sqlite_mvccd_raft_role %u\n"
+            "# TYPE sqlite_mvccd_raft_term gauge\n"
+            "sqlite_mvccd_raft_term %" PRIu64 "\n"
+            "# TYPE sqlite_mvccd_raft_commit_index gauge\n"
+            "sqlite_mvccd_raft_commit_index %" PRIu64 "\n"
+            "# TYPE sqlite_mvccd_raft_last_applied gauge\n"
+            "sqlite_mvccd_raft_last_applied %" PRIu64 "\n"
+            "# TYPE sqlite_mvccd_raft_s3_flushed_index gauge\n"
+            "sqlite_mvccd_raft_s3_flushed_index %" PRIu64 "\n"
+            "# TYPE sqlite_mvccd_raft_dirty_objects gauge\n"
+            "sqlite_mvccd_raft_dirty_objects %" PRIu64 "\n",
+            atomic_load_explicit(&m->raft_forwarded_total, memory_order_relaxed),
+            atomic_load_explicit(&m->raft_not_leader_total, memory_order_relaxed),
+            atomic_load_explicit(&m->raft_ryw_waits_total, memory_order_relaxed),
+            (unsigned)rs.role,
+            rs.term,
+            rs.commit_index,
+            rs.last_applied,
+            rs.s3_flushed_index,
+            rs.dirty_objects);
+        if (rn > 0) daemon_buf_append(out, rtmp, (size_t)rn);
+    }
+    return 200;
+}
+
+int daemon_handle_cluster_info(DaemonCore *core, DaemonBuf *out) {
+    if (!core->raft) {
+        daemon_buf_append_str(out, "{\"mode\":\"standalone\",\"role\":\"standalone\"");
+        if (core->cfg.base_url[0] != '\0') {
+            daemon_buf_append_str(out, ",\"base_url\":");
+            daemon_buf_append_json_cstr(out, core->cfg.base_url);
+        }
+        daemon_buf_append_char(out, '}');
+        return 200;
+    }
+
+    RaftNodeStats rs;
+    memset(&rs, 0, sizeof(rs));
+    raft_node_get_stats(core->raft, &rs);
+    int healthy = raft_node_is_healthy(core->raft);
+    const char *role_str = (rs.role == 2) ? "leader" : (rs.role == 1 ? "candidate" : "follower");
+
+    char lurl[256] = {0};
+    bool has_lurl = (rs.leader_id != 0) &&
+                    daemon_raft_peer_url(core, rs.leader_id, lurl, sizeof(lurl));
+    char surl[256] = {0};
+    bool has_surl = daemon_raft_self_url(core, surl, sizeof(surl));
+
+    daemon_buf_append_str(out, "{\"mode\":\"raft\",\"node_id\":");
+    daemon_buf_append_u64(out, core->cfg.raft_id);
+    daemon_buf_append_str(out, ",\"role\":");
+    daemon_buf_append_json_cstr(out, role_str);
+    daemon_buf_append_str(out, ",\"healthy\":");
+    daemon_buf_append_str(out, healthy ? "true" : "false");
+    daemon_buf_append_str(out, ",\"term\":");
+    daemon_buf_append_u64(out, rs.term);
+    daemon_buf_append_str(out, ",\"leader_id\":");
+    if (rs.leader_id != 0) daemon_buf_append_u64(out, rs.leader_id);
+    else daemon_buf_append_str(out, "null");
+    daemon_buf_append_str(out, ",\"leader_url\":");
+    if (has_lurl) daemon_buf_append_json_cstr(out, lurl);
+    else daemon_buf_append_str(out, "null");
+    daemon_buf_append_str(out, ",\"self_url\":");
+    if (has_surl) daemon_buf_append_json_cstr(out, surl);
+    else daemon_buf_append_str(out, "null");
+    daemon_buf_append_str(out, ",\"commit_index\":");
+    daemon_buf_append_u64(out, rs.commit_index);
+    daemon_buf_append_str(out, ",\"last_applied\":");
+    daemon_buf_append_u64(out, rs.last_applied);
+    daemon_buf_append_str(out, ",\"s3_flushed_index\":");
+    daemon_buf_append_u64(out, rs.s3_flushed_index);
+    daemon_buf_append_str(out, ",\"dirty_objects\":");
+    daemon_buf_append_u64(out, rs.dirty_objects);
+    daemon_buf_append_str(out, ",\"dirty_bytes\":");
+    daemon_buf_append_u64(out, rs.dirty_bytes);
+    daemon_buf_append_str(out, ",\"wal_bytes\":");
+    daemon_buf_append_u64(out, rs.wal_bytes);
+    daemon_buf_append_str(out, ",\"forwarding_enabled\":");
+    daemon_buf_append_str(out, core->cfg.raft_no_forward ? "false" : "true");
+    daemon_buf_append_str(out, ",\"peers\":[");
+    for (size_t i = 0; i < core->cfg.raft_peer_count; i++) {
+        const DaemonRaftPeer *p = &core->cfg.raft_peers[i];
+        if (i > 0) daemon_buf_append_char(out, ',');
+        char raddr[300];
+        if (strchr(p->raft_host, ':') != NULL) {
+            snprintf(raddr, sizeof(raddr), "[%s]:%u", p->raft_host, (unsigned)p->raft_port);
+        } else {
+            snprintf(raddr, sizeof(raddr), "%s:%u", p->raft_host, (unsigned)p->raft_port);
+        }
+        daemon_buf_append_str(out, "{\"node_id\":");
+        daemon_buf_append_u64(out, p->node_id);
+        daemon_buf_append_str(out, ",\"raft_addr\":");
+        daemon_buf_append_json_cstr(out, raddr);
+        daemon_buf_append_str(out, ",\"http_url\":");
+        if (p->http_url[0]) daemon_buf_append_json_cstr(out, p->http_url);
+        else daemon_buf_append_str(out, "null");
+        daemon_buf_append_str(out, ",\"is_self\":");
+        daemon_buf_append_str(out, p->node_id == core->cfg.raft_id ? "true" : "false");
+        daemon_buf_append_str(out, ",\"is_leader\":");
+        daemon_buf_append_str(out, (rs.leader_id != 0 && p->node_id == rs.leader_id) ? "true" : "false");
+        daemon_buf_append_char(out, '}');
+    }
+    daemon_buf_append_str(out, "]}");
     return 200;
 }

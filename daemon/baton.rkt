@@ -18,10 +18,14 @@
          bedrock/std/bytes-sugar)
 
 (provide BATON_VERSION
+         BATON_VERSION_V2
          BATON_RAW_LEN
          BATON_PAYLOAD_LEN
          BATON_MAC_LEN
          BATON_STR_LEN
+         BATON_V2_RAW_LEN
+         BATON_V2_PAYLOAD_LEN
+         BATON_V2_STR_LEN
          BATON_FLAG_READONLY
          BadBase64
          BadBaton
@@ -38,10 +42,14 @@
          daemon-hmac-sha256-verify)
 
 (define-const BATON_VERSION       : u8  1)
+(define-const BATON_VERSION_V2    : u8  2)
 (define-const BATON_PAYLOAD_LEN   : u64 28)
 (define-const BATON_MAC_LEN       : u64 16)
 (define-const BATON_RAW_LEN       : u64 44)
 (define-const BATON_STR_LEN       : u64 59)
+(define-const BATON_V2_PAYLOAD_LEN : u64 32)
+(define-const BATON_V2_RAW_LEN    : u64 48)
+(define-const BATON_V2_STR_LEN    : u64 64)
 (define-const BATON_FLAG_READONLY : u8  1)
 
 (define-effect BadBase64 #:abort)
@@ -69,7 +77,7 @@
   [generation : u64]
   [seq        : u64]
   [db-hash    : u32]
-  [pad2       : u32])
+  [node-id    : u32])
 
 ;; ============================================================================
 ;; Constant-Time Equality & Target Binding Hash
@@ -254,42 +262,65 @@
          (zext u64 (read-be-u32 b (+ off 4)))))
 
 (define-fn (daemon-baton-sign [secret : (Ref Bytes)] [info : (Ref BatonInfo)]) -> Bytes
-  (let ([payload (bytes-with-cap BATON_RAW_LEN)])
-    (bytes-push! payload BATON_VERSION)
+  (let* ([has-node (!= (field info node-id) 0)]
+         [payload (bytes-with-cap (if has-node BATON_V2_RAW_LEN BATON_RAW_LEN))])
+    (bytes-push! payload (if has-node BATON_VERSION_V2 BATON_VERSION))
     (bytes-push! payload (field info flags))
     (bytes-push-be-u16! payload (field info worker-id))
     (bytes-push-be-u32! payload (field info slot-id))
     (bytes-push-be-u64! payload (field info generation))
     (bytes-push-be-u64! payload (field info seq))
     (bytes-push-be-u32! payload (field info db-hash))
+    (when has-node
+      (bytes-push-be-u32! payload (field info node-id)))
     (let ([mac (s3-hmac-sha256-bytes secret payload)])
       (bytes-append-sub! payload mac 0 BATON_MAC_LEN))
     (daemon-b64url-encode payload)))
 
 (define-fn (daemon-baton-verify [secret : (Ref Bytes)] [token : (Ref Bytes)]) -> BatonInfo
   #:effects (BadBaton)
-  (when (!= (bytes-len token) BATON_STR_LEN)
-    (perform BadBaton))
-  (let ([raw (handle (daemon-b64url-decode token)
-               [(BadBase64) (perform BadBaton)])])
-    (when (!= (bytes-len raw) BATON_RAW_LEN)
+  (let ([tlen (bytes-len token)])
+    (when (and (!= tlen BATON_STR_LEN) (!= tlen BATON_V2_STR_LEN))
       (perform BadBaton))
-    (when (!= (bytes-get raw 0) BATON_VERSION)
-      (perform BadBaton))
-    (let* ([payload (bytes-sub-copy raw 0 BATON_PAYLOAD_LEN)]
-           [got-mac (bytes-sub-copy raw BATON_PAYLOAD_LEN BATON_MAC_LEN)]
-           [full-mac (s3-hmac-sha256-bytes secret payload)]
-           [exp-mac (bytes-sub-copy full-mac 0 BATON_MAC_LEN)])
-      (unless (daemon-ct-eq-bytes got-mac exp-mac)
-        (perform BadBaton))
-      (BatonInfo (read-be-u16 raw 2)
-                 (bytes-get raw 1)
-                 0
-                 (read-be-u32 raw 4)
-                 (read-be-u64 raw 8)
-                 (read-be-u64 raw 16)
-                 (read-be-u32 raw 24)
-                 0))))
+    (let ([raw (handle (daemon-b64url-decode token)
+                 [(BadBase64) (perform BadBaton)])])
+      (let ([rlen (bytes-len raw)])
+        (cond
+          [(and (= tlen BATON_STR_LEN) (= rlen BATON_RAW_LEN))
+           (when (!= (bytes-get raw 0) BATON_VERSION)
+             (perform BadBaton))
+           (let* ([payload (bytes-sub-copy raw 0 BATON_PAYLOAD_LEN)]
+                  [got-mac (bytes-sub-copy raw BATON_PAYLOAD_LEN BATON_MAC_LEN)]
+                  [full-mac (s3-hmac-sha256-bytes secret payload)]
+                  [exp-mac (bytes-sub-copy full-mac 0 BATON_MAC_LEN)])
+             (unless (daemon-ct-eq-bytes got-mac exp-mac)
+               (perform BadBaton))
+             (BatonInfo (read-be-u16 raw 2)
+                        (bytes-get raw 1)
+                        0
+                        (read-be-u32 raw 4)
+                        (read-be-u64 raw 8)
+                        (read-be-u64 raw 16)
+                        (read-be-u32 raw 24)
+                        0))]
+          [(and (= tlen BATON_V2_STR_LEN) (= rlen BATON_V2_RAW_LEN))
+           (when (!= (bytes-get raw 0) BATON_VERSION_V2)
+             (perform BadBaton))
+           (let* ([payload (bytes-sub-copy raw 0 BATON_V2_PAYLOAD_LEN)]
+                  [got-mac (bytes-sub-copy raw BATON_V2_PAYLOAD_LEN BATON_MAC_LEN)]
+                  [full-mac (s3-hmac-sha256-bytes secret payload)]
+                  [exp-mac (bytes-sub-copy full-mac 0 BATON_MAC_LEN)])
+             (unless (daemon-ct-eq-bytes got-mac exp-mac)
+               (perform BadBaton))
+             (BatonInfo (read-be-u16 raw 2)
+                        (bytes-get raw 1)
+                        0
+                        (read-be-u32 raw 4)
+                        (read-be-u64 raw 8)
+                        (read-be-u64 raw 16)
+                        (read-be-u32 raw 24)
+                        (read-be-u32 raw 28)))]
+          [else (perform BadBaton)])))))
 
 (define-fn (daemon-hmac-sha256-verify [secret : (Ref Bytes)]
                                       [msg : (Ref Bytes)]
