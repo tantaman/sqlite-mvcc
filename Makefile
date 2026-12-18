@@ -476,9 +476,17 @@ $(ASAN_DIR)/raft_core.o: $(RAFT_BEDROCK_SRCS) | $(ASAN_DIR)
 $(BUILD_DIR)/test_raft_store_asan: $(ASAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(ASAN_STATIC_LIB) raft/runtime.c raft/s3_http_client.c raft/raft_store.h tests/test_raft_store.c | $(BUILD_DIR)
 	$(CC) $(ASAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_raft_store.c raft/runtime.c raft/s3_http_client.c $(ASAN_DIR)/raft_core.o $(ASAN_STATIC_LIB) $(LDFLAGS) -o $@
 
-.PHONY: raft test-raft test-raft-asan test-raft-tsan
+.PHONY: raft raft-jepsen test-raft test-raft-asan test-raft-tsan
 test-raft-asan: $(BUILD_DIR)/test_raft_store_asan
 test-raft-tsan: $(BUILD_DIR)/test_raft_store_tsan
+
+$(BUILD_DIR)/raft-jepsen-s3: raft/jepsen_s3.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) raft/jepsen_s3.c $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/raft-jepsen-node: raft/jepsen_node.c raft/raft_store.h $(RAFT_LIB) $(STATIC_LIB) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Iraft -I$(BUILD_DIR) raft/jepsen_node.c $(RAFT_LIB) $(STATIC_LIB) $(LDFLAGS) -o $@
+
+raft-jepsen: $(BUILD_DIR)/raft-jepsen-s3 $(BUILD_DIR)/raft-jepsen-node $(CLI_BIN)
 
 # Head-to-head SQLite bake-off & official sqllogictest runners
 # Baseline SQLite for the head-to-head benchmarks. Defaults to the system

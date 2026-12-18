@@ -38,6 +38,7 @@ Leader: libsqlite_mvcc  ──(db_object_store_ops)──▶  Bedrock Raft Write
 - [`tier.rkt`](tier.rkt) — SwissTable-backed write-back object tier separating cluster `hot_etag` from upstream `s3_etag`, building 4-phase S3 flush plans, and evicting clean immutable segments on `OP_S3_CHECKPOINT`.
 - [`bridge.rkt`](bridge.rkt) — Zero-unsafe C-ABI export bridge compiled via `--external-runtime --whole-program` into `build/raft_core.{o,h,audit}`.
 - [`raft_store.h`](raft_store.h), [`runtime.c`](runtime.c), [`s3_http_client.c`](s3_http_client.c) — Thin C11 POSIX runtime (`flock`, `fsync` + atomic rename, `kqueue`/`epoll` peer TCP transport, async callback dispatcher, follower `db_engine_apply_remote_head` notifier, 4-phase S3 cadence flusher, and HTTP/1.1 AWS SigV4 client reusing `libsqlite_mvcc.a`'s Bedrock S3 crypto/HTTP symbols).
+- [`jepsen_s3.c`](jepsen_s3.c), [`jepsen_node.c`](jepsen_node.c), [`jepsen/core.clj`](jepsen/core.clj), [`jepsen/core.sh`](jepsen/core.sh), [`jepsen/pom.xml`](jepsen/pom.xml) — Multi-process Clojure `jepsen.core` harness running Knossos WGL linearizability (`cas`) and Elle strict-serializability (`elle`) against 3 real OS node processes + a loopback S3 server under partitions, `SIGKILL`, S3 outages, kill-while-S3-offline, total cluster disconnect/reconnect, full-cluster crash-restart, and post-run unmodified `build/sqlite-mvcc "s3://..."` verification.
 
 ## Build & Verify
 ```sh
@@ -51,4 +52,10 @@ Leader: libsqlite_mvcc  ──(db_object_store_ops)──▶  Bedrock Raft Write
 make test-raft && ./build/test_raft_store
 make test-raft-asan && ./build/test_raft_store_asan
 make test-raft-tsan && ./build/test_raft_store_tsan
+
+# 3. Build & run real Clojure Jepsen (Knossos WGL + Elle strict-serializable)
+make raft-jepsen
+mvn -f raft/jepsen/pom.xml dependency:build-classpath -Dmdep.outputFile=/tmp/jepsen.cp
+CP_FILE=/tmp/jepsen.cp bash raft/jepsen/core.sh /tmp/jepsen-cas cas 5113
+CP_FILE=/tmp/jepsen.cp bash raft/jepsen/core.sh /tmp/jepsen-elle elle 5113
 ```
