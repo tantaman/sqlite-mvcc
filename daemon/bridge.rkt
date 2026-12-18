@@ -219,6 +219,9 @@
 (export-c (daemon_route_ready_leader [r : (Ref DaemonRoute)]) -> i32
   (field r ready-leader))
 
+(export-c (daemon_route_member_id [r : (Ref DaemonRoute)]) -> u64
+  (field r member-id))
+
 (export-c (daemon_route_db_copy [r : (Ref DaemonRoute)]
                                 [dst : (Mut (Slice u8 cap))] [cap : u64]) -> i64
   (copy-cstr-out (field r db-name) dst cap))
@@ -387,6 +390,42 @@
 
 (export-c (daemon_admin_grace_ms [a : (Ref ParsedAdminReq)]) -> i64
   (field a grace-ms))
+
+;; ============================================================================
+;; 5b. Cluster Member JSON Request Parser
+;; ============================================================================
+
+(export-c (daemon_member_parse [body : (Ref (Slice u8 blen))] [blen : u64]) -> (Box ParsedMemberReq)
+  (let ([bb (slice-to-bytes body blen)])
+    (box-new (daemon-parse-member-json bb))))
+
+(export-c (daemon_member_free [m : (Box ParsedMemberReq)]) -> Unit
+  (let ([_drop m]) (void)))
+
+(export-c (daemon_member_ok [m : (Ref ParsedMemberReq)]) -> i32
+  (field m ok))
+
+(export-c (daemon_member_role [m : (Ref ParsedMemberReq)]) -> i32
+  (field m role))
+
+(export-c (daemon_member_node_id [m : (Ref ParsedMemberReq)]) -> u64
+  (field m node-id))
+
+(export-c (daemon_member_raft_addr_copy [m : (Ref ParsedMemberReq)]
+                                        [dst : (Mut (Slice u8 cap))] [cap : u64]) -> i64
+  (copy-cstr-out (field m raft-addr) dst cap))
+
+(export-c (daemon_member_http_url_copy [m : (Ref ParsedMemberReq)]
+                                       [dst : (Mut (Slice u8 cap))] [cap : u64]) -> i64
+  (copy-cstr-out (field m http-url) dst cap))
+
+(export-c (daemon_member_tls_pin_copy [m : (Ref ParsedMemberReq)]
+                                      [dst : (Mut (Slice u8 cap))] [cap : u64]) -> i64
+  (copy-cstr-out (field m tls-pin) dst cap))
+
+(export-c (daemon_member_err_copy [m : (Ref ParsedMemberReq)]
+                                  [dst : (Mut (Slice u8 cap))] [cap : u64]) -> i64
+  (copy-cstr-out (field m err-msg) dst cap))
 
 ;; ============================================================================
 ;; 6. Safe JSON String Quoting & Tagged Value Formatting

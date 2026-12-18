@@ -42,9 +42,11 @@ extern "C" {
 #define DAEMON_ROUTE_HEALTHZ            10
 #define DAEMON_ROUTE_READYZ             11
 #define DAEMON_ROUTE_METRICS            12
-#define DAEMON_ROUTE_DBS_LIST           13
-#define DAEMON_ROUTE_CLUSTER            14
-#define DAEMON_ROUTE_DB_PIPELINE        20
+#define DAEMON_ROUTE_DBS_LIST              13
+#define DAEMON_ROUTE_CLUSTER               14
+#define DAEMON_ROUTE_CLUSTER_MEMBERS       15
+#define DAEMON_ROUTE_CLUSTER_MEMBER_DELETE 16
+#define DAEMON_ROUTE_DB_PIPELINE           20
 #define DAEMON_ROUTE_DB_EXECUTE         21
 #define DAEMON_ROUTE_DB_STATS           22
 #define DAEMON_ROUTE_DB_CHECKPOINT      23
@@ -88,7 +90,11 @@ extern "C" {
 #define DAEMON_ROUTING_FORWARD      1
 #define DAEMON_ROUTING_REJECT       2
 
-#define DAEMON_MAX_RAFT_PEERS       16
+#define DAEMON_MEMBER_ROLE_LEARNER  0
+#define DAEMON_MEMBER_ROLE_VOTER    1
+#define DAEMON_MEMBER_ROLE_DEMOTE   2
+
+#define DAEMON_MAX_RAFT_PEERS       64
 
 /* =========================================================================
  * Auth Roles & Storage Modes
@@ -140,6 +146,8 @@ typedef struct DaemonRaftPeer {
     char     raft_host[256];
     uint16_t raft_port;
     char     http_url[256];
+    bool     is_learner;
+    char     tls_pin[65];
 } DaemonRaftPeer;
 
 typedef struct DaemonConfig {
@@ -196,6 +204,15 @@ typedef struct DaemonConfig {
     uint32_t       raft_election_min_ms;
     uint32_t       raft_election_max_ms;
     bool           raft_no_forward;
+    /* Optional Mutual TLS 1.3 for Raft peer RPCs */
+    char           raft_tls_cert[512];
+    char           raft_tls_key[512];
+    char           raft_tls_ca[512];
+    char           raft_tls_alpn[128];
+    bool           raft_tls_require_pin;
+    /* Optional snapshot-pinned S3 GC coordination (0 = disabled) */
+    uint32_t       raft_pin_checkpoints;
+    int64_t        raft_pin_grace_ms;
     /* Optional programmatic backing store override (primarily for tests) */
     const db_object_store_ops *raft_backing_ops;
     void                      *raft_backing_ctx;
@@ -478,6 +495,12 @@ int daemon_handle_diff(DaemonCore *core, const char *db_name,
                        int include_add_drop, DaemonBuf *out);
 int daemon_handle_metrics_prometheus(DaemonCore *core, DaemonBuf *out);
 int daemon_handle_cluster_info(DaemonCore *core, DaemonBuf *out);
+int daemon_handle_cluster_member_upsert(DaemonCore *core,
+                                        const ParsedMemberReq *req,
+                                        DaemonBuf *out);
+int daemon_handle_cluster_member_delete(DaemonCore *core,
+                                        uint64_t node_id,
+                                        DaemonBuf *out);
 
 /* Raft cluster topology & routing helpers */
 const char *daemon_raft_role_str(const DaemonCore *core);

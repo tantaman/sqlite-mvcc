@@ -39,6 +39,15 @@ When started with `--raft-id`, `--raft-dir`, and `--raft-peers`:
   - `eventual` (default on followers): served locally in 0 hops from the follower's hot Raft `TierState`.
   - `session` + `"min_raft_index"` (or `X-MVCC-Min-Raft-Index` / `X-MVCC-Bookmark`): waits locally until `last_applied >= min_raft_index` (falling back to leader forward on timeout) for 0-hop read-your-writes.
   - `strong`: routed to the leader and verified via zero-WAL Raft §8 ReadIndex before reading.
+- **Mutual TLS 1.3 peer transport (zero build-time OpenSSL deps via `dlopen`):**
+  - Enable with `--raft-tls-cert <pem> --raft-tls-key <pem>` plus `--raft-tls-ca <pem>` and/or `--raft-tls-require-pin` (pinning exact 64-hex leaf DER SHA-256 digests in `--raft-peers` as `id=host:port|http_url|sha256:<hex>`).
+  - Enforces TLS 1.3 minimum, client+server certificate verification, and exact cluster-bound ALPN (`--raft-tls-alpn`, default `mvcc-raft/1/<prefix>`), failing closed with zero plaintext fallback.
+- **Dynamic cluster membership (Raft §4.1 single-server + §4.2.1 non-voting learners):**
+  - `POST /v1/cluster/members` (Admin token; auto-forwarded to leader) adds/updates a learner (`{"node_id":4,"role":"learner","raft_addr":"127.0.0.1:7004","http_url":"http://127.0.0.1:8084","tls_pin":"..."}`), promotes to voter (`"role":"voter"`), or demotes (`"role":"demote"`).
+  - `DELETE /v1/cluster/members/{id}` removes a member (if the leader removes itself, it commits the change, notifies remaining members, and steps down cleanly).
+  - Membership changes persist in `raft.wal`, `checkpoint.meta`, and `MSG_INSTALL_S3_SNAP`.
+- **Snapshot-pinned S3 GC coordination:**
+  - Pass `--raft-pin-checkpoints <N>` (and optional `--raft-pin-grace-ms <ms>`) so each leader S3 flush atomically pins a native `raft-ckpt-<term>-<idx>` immutable snapshot before flushing and retires/sweeps expired pins beyond the newest `N`, preventing S3 GC from reclaiming segments needed by lagging or joining followers.
 
 ## Files in this directory
 

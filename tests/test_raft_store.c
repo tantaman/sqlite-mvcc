@@ -41,6 +41,7 @@
 
 #include "mvcc_sqlite.h"
 #include "raft_store.h"
+#include "tls.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -1726,6 +1727,461 @@ cleanup:
     rm_rf(root);
 }
 
+/* =========================================================================
+ * Test 8: Mutual TLS 1.3 Peer Transport (CA-Signed + Self-Signed Leaf Pins
+ *         + Plaintext / Wrong-ALPN / Unpinned-Cert Negative Controls)
+ * ========================================================================= */
+
+static int gen_ec_self_signed(const char *key_path, const char *crt_path, const char *cn) {
+    char cmd[1024];
+    snprintf(cmd, sizeof(cmd),
+             "openssl ecparam -name prime256v1 -genkey -noout -out '%s' 2>/dev/null && "
+             "openssl req -new -x509 -sha256 -key '%s' -out '%s' -days 1 -subj '/CN=%s' 2>/dev/null",
+             key_path, key_path, crt_path, cn);
+    return system(cmd) == 0 ? 0 : -1;
+}
+
+static int gen_ec_ca_signed(const char *ca_key, const char *ca_crt,
+                            const char *key_path, const char *crt_path, const char *cn) {
+    char csr_path[512];
+    snprintf(csr_path, sizeof(csr_path), "%s.csr", crt_path);
+    char cmd[1536];
+    snprintf(cmd, sizeof(cmd),
+             "openssl ecparam -name prime256v1 -genkey -noout -out '%s' 2>/dev/null && "
+             "openssl req -new -sha256 -key '%s' -out '%s' -subj '/CN=%s' 2>/dev/null && "
+             "openssl x509 -req -sha256 -in '%s' -CA '%s' -CAkey '%s' -CAcreateserial "
+             "-out '%s' -days 1 2>/dev/null",
+             key_path, key_path, csr_path, cn, csr_path, ca_crt, ca_key, crt_path);
+    int rc = system(cmd);
+    unlink(csr_path);
+    return rc == 0 ? 0 : -1;
+}
+
+static int connect_loopback_tcp(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(port);
+    inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* Probe mTLS listener with a custom RaftTlsConfig; returns 0 if server accepts & stays open
+ * past handshake + post-handshake pin verification, -1 if rejected/closed. */
+static int probe_mtls_client(uint16_t port, const RaftTlsConfig *tcfg, const char *expect_alpn) {
+    char err[256] = "";
+    RaftTlsContext *ctx = raft_tls_ctx_create(tcfg, err, sizeof(err));
+    if (!ctx) return -1;
+    int fd = connect_loopback_tcp(port);
+    if (fd < 0) {
+        raft_tls_ctx_destroy(ctx);
+        return -1;
+    }
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    RaftTlsConn *conn = raft_tls_conn_new_client(ctx, fd);
+    if (!conn) {
+        close(fd);
+        raft_tls_ctx_destroy(ctx);
+        return -1;
+    }
+
+    int hs_ok = -1;
+    for (int step = 0; step < 200; step++) {
+        int rc = raft_tls_handshake(conn);
+        if (rc == RAFT_TLS_OK) { hs_ok = 0; break; }
+        if (rc == RAFT_TLS_ERR) break;
+        sleep_ms(5);
+    }
+    if (hs_ok == 0 && expect_alpn && raft_tls_verify_alpn(conn, expect_alpn) != 0) {
+        hs_ok = -1;
+    }
+    if (hs_ok == 0) {
+        /* Give server time to run post-handshake pin check and close socket if rejected */
+        sleep_ms(60);
+        uint8_t probe_byte = 0;
+        int want = RAFT_TLS_OK;
+        ssize_t r = raft_tls_read(conn, &probe_byte, 1, &want);
+        if (r == 0 || (r < 0 && want == RAFT_TLS_ERR)) {
+            hs_ok = -1;
+        }
+    }
+
+    raft_tls_conn_free(conn);
+    close(fd);
+    raft_tls_ctx_destroy(ctx);
+    return hs_ok;
+}
+
+static void test_8_mtls13_ca_and_leaf_pinning(void) {
+    printf("[TEST 8] Mutual TLS 1.3 peer transport (CA-signed + leaf DER SHA-256 pinning + negative controls)...\n");
+
+    char root[256];
+    snprintf(root, sizeof(root), "/tmp/mvcc_raft_t8_%d", (int)getpid());
+    rm_rf(root);
+    char cdir[300];
+    snprintf(cdir, sizeof(cdir), "%s/certs", root);
+    mkdir(root, 0755);
+    mkdir(cdir, 0755);
+
+    LoopbackS3 s3;
+    int s3_started = 0;
+    RaftNodeHandle *nodes[3] = { NULL, NULL, NULL };
+    db_engine *eng = NULL;
+    sqlite3 *ext_db = NULL;
+
+    /* 1. Generate ephemeral CA, 3 CA-signed certs, 3 self-signed certs, and 1 rogue cert */
+    char ca_key[360], ca_crt[360], rogue_key[360], rogue_crt[360];
+    char n_key[3][360], n_crt[3][360];
+    char ss_key[3][360], ss_crt[3][360], ss_pin[3][65];
+    snprintf(ca_key, sizeof(ca_key), "%s/ca.key", cdir);
+    snprintf(ca_crt, sizeof(ca_crt), "%s/ca.crt", cdir);
+    snprintf(rogue_key, sizeof(rogue_key), "%s/rogue.key", cdir);
+    snprintf(rogue_crt, sizeof(rogue_crt), "%s/rogue.crt", cdir);
+
+    REQUIRE(gen_ec_self_signed(ca_key, ca_crt, "mvcc-test-ca") == 0, "gen CA");
+    REQUIRE(gen_ec_self_signed(rogue_key, rogue_crt, "mvcc-rogue") == 0, "gen rogue cert");
+    for (int i = 0; i < 3; i++) {
+        char cn[32];
+        snprintf(n_key[i], sizeof(n_key[i]), "%s/n%d.key", cdir, i + 1);
+        snprintf(n_crt[i], sizeof(n_crt[i]), "%s/n%d.crt", cdir, i + 1);
+        snprintf(cn, sizeof(cn), "raft-node-%d", i + 1);
+        REQUIRE(gen_ec_ca_signed(ca_key, ca_crt, n_key[i], n_crt[i], cn) == 0, "gen CA-signed n%d", i + 1);
+
+        snprintf(ss_key[i], sizeof(ss_key[i]), "%s/ss%d.key", cdir, i + 1);
+        snprintf(ss_crt[i], sizeof(ss_crt[i]), "%s/ss%d.crt", cdir, i + 1);
+        snprintf(cn, sizeof(cn), "raft-ss-%d", i + 1);
+        REQUIRE(gen_ec_self_signed(ss_key[i], ss_crt[i], cn) == 0, "gen self-signed ss%d", i + 1);
+        REQUIRE(raft_tls_cert_file_sha256_hex(ss_crt[i], ss_pin[i]) == 0, "hash ss%d", i + 1);
+    }
+
+    REQUIRE(loopback_s3_start(&s3) == 0, "start loopback s3");
+    s3_started = 1;
+
+    /* 2. Subtest 8a: 3-node CA-signed mTLS 1.3 + cluster-bound ALPN */
+    char s3_uri[512];
+    snprintf(s3_uri, sizeof(s3_uri),
+             "s3://mvcc/t8ca?endpoint=http://127.0.0.1:%u&access_key=ak&secret_key=sk&path_style=1",
+             (unsigned)s3.port);
+
+    RaftPeerAddr peers[3];
+    for (int i = 0; i < 3; i++) {
+        peers[i].node_id = (uint64_t)(i + 1);
+        peers[i].host = "127.0.0.1";
+        peers[i].port = pick_ephemeral_port();
+        REQUIRE(peers[i].port > 0, "pick port");
+    }
+    for (int i = 0; i < 3; i++) {
+        char ndir[320];
+        snprintf(ndir, sizeof(ndir), "%s/ca_n%d", root, i + 1);
+        RaftNodeConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.self_id = (uint64_t)(i + 1);
+        cfg.peers = peers;
+        cfg.n_peers = 3;
+        cfg.data_dir = ndir;
+        cfg.prefix = "t8ca";
+        cfg.backing_s3_uri = s3_uri;
+        cfg.heartbeat_ms = 35;
+        cfg.election_min_ms = 140;
+        cfg.election_max_ms = 260;
+        cfg.rng_seed = (uint64_t)(8100 + i * 53);
+        cfg.tls_cert_path = n_crt[i];
+        cfg.tls_key_path  = n_key[i];
+        cfg.tls_ca_path   = ca_crt;
+        cfg.tls_alpn      = "mvcc-raft/1/t8-ca-cluster";
+        REQUIRE(raft_node_start(&cfg, &nodes[i]) == 0, "start mTLS CA node %d", i + 1);
+    }
+
+    int li = wait_for_leader(nodes, 3, -1, 5000);
+    REQUIRE(li >= 0, "mTLS CA cluster elected leader");
+    RaftNodeStats st;
+    raft_node_get_stats(nodes[li], &st);
+    REQUIRE(st.tls_enabled == 1, "stats.tls_enabled == 1");
+
+    const db_object_store_ops *rops = NULL;
+    void *rctx = NULL;
+    raft_node_object_store_ops(nodes[li], &rops, &rctx);
+    REQUIRE(db_engine_open_object("t8ca", rops, rctx, 0, NULL, 0, 16, 0, &eng) == DB_OK, "open eng");
+    {
+        db_conn *c = NULL;
+        REQUIRE(db_conn_open(eng, NULL, &c) == DB_OK, "conn");
+        REQUIRE(db_exec(c, "CREATE TABLE sec(id INTEGER PRIMARY KEY, v TEXT);"
+                           "INSERT INTO sec VALUES (1, 'encrypted-mtls13');", NULL) == DB_OK, "write");
+        db_conn_close(c);
+    }
+    REQUIRE(raft_node_flush_s3(nodes[li]) == 0, "flush mTLS cluster to S3");
+
+    /* Negative control 1: plaintext TCP client sending LRPC header is rejected (closed by TLS server) */
+    {
+        int pfd = connect_loopback_tcp(peers[li].port);
+        REQUIRE(pfd >= 0, "connect plaintext probe");
+        const uint8_t junk[16] = { 'L','R','P','C', 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        (void)send(pfd, junk, sizeof(junk), 0);
+        sleep_ms(60);
+        uint8_t reply[64];
+        ssize_t rn = recv(pfd, reply, sizeof(reply), MSG_DONTWAIT);
+        int rerr = errno;
+        /* TLS server either sent a TLS fatal alert (0x15), FIN (0), or TCP RST (ECONNRESET) */
+        REQUIRE(rn == 0 || (rn < 0 && rerr == ECONNRESET) || (rn > 0 && reply[0] == 0x15),
+                "expected TLS alert/close/RST on plaintext probe, got rn=%zd errno=%d b0=0x%02x",
+                rn, rerr, rn > 0 ? reply[0] : 0);
+        close(pfd);
+    }
+
+    /* Negative control 2: wrong cluster ALPN rejected */
+    {
+        RaftTlsConfig bad_alpn = { n_crt[0], n_key[0], ca_crt, "mvcc-raft/1/wrong-cluster", 0 };
+        REQUIRE(probe_mtls_client(peers[li].port, &bad_alpn, "mvcc-raft/1/t8-ca-cluster") != 0,
+                "wrong ALPN client must be rejected");
+    }
+
+    /* Negative control 3: rogue untrusted cert rejected */
+    {
+        RaftTlsConfig bad_cert = { rogue_crt, rogue_key, ca_crt, "mvcc-raft/1/t8-ca-cluster", 0 };
+        REQUIRE(probe_mtls_client(peers[li].port, &bad_cert, "mvcc-raft/1/t8-ca-cluster") != 0,
+                "rogue cert must be rejected by CA mTLS server");
+    }
+
+    db_engine_close(eng);
+    eng = NULL;
+    for (int i = 0; i < 3; i++) { raft_node_stop(nodes[i]); nodes[i] = NULL; }
+
+    REQUIRE(sqlite3_open_v2(s3_uri, &ext_db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK, "open S3");
+    int64_t cnt = 0;
+    REQUIRE(sqlite3_query_i64(ext_db, "SELECT COUNT(*) FROM sec", &cnt) == SQLITE_OK && cnt == 1,
+            "native S3 read of CA mTLS cluster data");
+    sqlite3_close(ext_db);
+    ext_db = NULL;
+
+    /* 3. Subtest 8b: Self-Signed Leaf DER SHA-256 Pin-Only mTLS 1.3 (NO CA!) */
+    snprintf(s3_uri, sizeof(s3_uri),
+             "s3://mvcc/t8pin?endpoint=http://127.0.0.1:%u&access_key=ak&secret_key=sk&path_style=1",
+             (unsigned)s3.port);
+    RaftPeerExt exts[3];
+    memset(exts, 0, sizeof(exts));
+    for (int i = 0; i < 3; i++) {
+        peers[i].port = pick_ephemeral_port();
+        REQUIRE(peers[i].port > 0, "pick pin port");
+        exts[i].tls_pin_sha256 = ss_pin[i];
+    }
+    for (int i = 0; i < 3; i++) {
+        char ndir[320];
+        snprintf(ndir, sizeof(ndir), "%s/pin_n%d", root, i + 1);
+        RaftNodeConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.self_id = (uint64_t)(i + 1);
+        cfg.peers = peers;
+        cfg.peers_ext = exts;
+        cfg.n_peers = 3;
+        cfg.data_dir = ndir;
+        cfg.prefix = "t8pin";
+        cfg.backing_s3_uri = s3_uri;
+        cfg.heartbeat_ms = 35;
+        cfg.election_min_ms = 140;
+        cfg.election_max_ms = 260;
+        cfg.rng_seed = (uint64_t)(8200 + i * 59);
+        cfg.tls_cert_path = ss_crt[i];
+        cfg.tls_key_path  = ss_key[i];
+        cfg.tls_ca_path   = NULL; /* Self-signed pin-only mode! */
+        cfg.tls_alpn      = "mvcc-raft/1/t8-pin-only";
+        cfg.tls_require_pin = 1;
+        REQUIRE(raft_node_start(&cfg, &nodes[i]) == 0, "start pin-only mTLS node %d", i + 1);
+    }
+
+    li = wait_for_leader(nodes, 3, -1, 5000);
+    REQUIRE(li >= 0, "pin-only mTLS cluster elected leader");
+
+    /* Negative control 4: unpinned rogue cert (even with matching ALPN!) rejected by pin-only server */
+    {
+        RaftTlsConfig unpinned = { rogue_crt, rogue_key, NULL, "mvcc-raft/1/t8-pin-only", 1 };
+        REQUIRE(probe_mtls_client(peers[li].port, &unpinned, "mvcc-raft/1/t8-pin-only") != 0,
+                "unpinned rogue cert must be closed by pin-only mTLS server");
+    }
+
+    raft_node_object_store_ops(nodes[li], &rops, &rctx);
+    REQUIRE(db_engine_open_object("t8pin", rops, rctx, 0, NULL, 0, 16, 0, &eng) == DB_OK, "open pin eng");
+    {
+        db_conn *c = NULL;
+        REQUIRE(db_conn_open(eng, NULL, &c) == DB_OK, "conn pin");
+        REQUIRE(db_exec(c, "CREATE TABLE pin_t(id INTEGER PRIMARY KEY, v TEXT);"
+                           "INSERT INTO pin_t VALUES (1, 'pinned-self-signed');", NULL) == DB_OK, "write pin");
+        db_conn_close(c);
+    }
+    REQUIRE(raft_node_flush_s3(nodes[li]) == 0, "flush pin-only cluster to S3");
+
+    printf("  [PASS] Test 8 (CA mTLS 1.3 + self-signed leaf SHA-256 pinning + plaintext/ALPN/rogue rejections verified)\n");
+    g_passed++;
+    goto cleanup;
+
+fail:
+    g_failed++;
+cleanup:
+    if (ext_db) sqlite3_close(ext_db);
+    if (eng) db_engine_close(eng);
+    for (int i = 0; i < 3; i++) {
+        if (nodes[i]) raft_node_stop(nodes[i]);
+    }
+    if (s3_started) loopback_s3_stop(&s3);
+    rm_rf(root);
+}
+
+/* =========================================================================
+ * Test 9: Snapshot-Pinned S3 GC Coordination (Rolling Window of N=2 Pins,
+ *         Native Snapshot Reads, and Expired Segment Reclamation)
+ * ========================================================================= */
+
+static void test_9_snapshot_pinned_s3_gc(void) {
+    printf("[TEST 9] Snapshot-pinned S3 GC coordination (retain N=2, native snapshot read & sweep)...\n");
+
+    char root[256];
+    snprintf(root, sizeof(root), "/tmp/mvcc_raft_t9_%d", (int)getpid());
+    rm_rf(root);
+    mkdir(root, 0755);
+
+    LoopbackS3 s3;
+    int s3_started = 0;
+    RaftNodeHandle *nodes[3] = { NULL, NULL, NULL };
+    db_engine *eng = NULL;
+    sqlite3 *ext_db = NULL;
+
+    REQUIRE(loopback_s3_start(&s3) == 0, "start loopback s3");
+    s3_started = 1;
+
+    char s3_uri[512];
+    snprintf(s3_uri, sizeof(s3_uri),
+             "s3://mvcc/t9pin?endpoint=http://127.0.0.1:%u&access_key=ak&secret_key=sk&path_style=1",
+             (unsigned)s3.port);
+
+    RaftPeerAddr peers[3];
+    for (int i = 0; i < 3; i++) {
+        peers[i].node_id = (uint64_t)(i + 1);
+        peers[i].host = "127.0.0.1";
+        peers[i].port = pick_ephemeral_port();
+        REQUIRE(peers[i].port > 0, "pick port");
+    }
+    for (int i = 0; i < 3; i++) {
+        char ndir[320];
+        snprintf(ndir, sizeof(ndir), "%s/n%d", root, i + 1);
+        RaftNodeConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.self_id = (uint64_t)(i + 1);
+        cfg.peers = peers;
+        cfg.n_peers = 3;
+        cfg.data_dir = ndir;
+        cfg.prefix = "t9pin";
+        cfg.backing_s3_uri = s3_uri;
+        cfg.flush_interval_ms = 0;
+        cfg.heartbeat_ms = 30;
+        cfg.election_min_ms = 120;
+        cfg.election_max_ms = 240;
+        cfg.rng_seed = (uint64_t)(9100 + i * 67);
+        cfg.pin_retain_count = 2; /* Retain newest 2 checkpoint pins; expire & sweep older! */
+        cfg.pin_gc_grace_ms = 0;
+        REQUIRE(raft_node_start(&cfg, &nodes[i]) == 0, "start node %d", i + 1);
+    }
+
+    int li = wait_for_leader(nodes, 3, -1, 4000);
+    REQUIRE(li >= 0, "elect leader");
+
+    const db_object_store_ops *rops = NULL;
+    void *rctx = NULL;
+    raft_node_object_store_ops(nodes[li], &rops, &rctx);
+    REQUIRE(db_engine_open_object("t9pin", rops, rctx, 0, NULL, 0, 16, 0, &eng) == DB_OK, "open eng");
+    raft_node_attach_engine(nodes[li], eng);
+
+    /* Perform 4 generations of writes + S3 checkpoints with overwrites */
+    char pins[4][128];
+    memset(pins, 0, sizeof(pins));
+    db_conn *c = NULL;
+    REQUIRE(db_conn_open(eng, NULL, &c) == DB_OK, "open conn");
+    REQUIRE(db_exec(c, "CREATE TABLE gen_kv(id INTEGER PRIMARY KEY, gen INTEGER, pad TEXT);", NULL) == DB_OK,
+            "create table");
+
+    for (int g = 1; g <= 4; g++) {
+        char sql[512];
+        snprintf(sql, sizeof(sql),
+                 "INSERT OR REPLACE INTO gen_kv VALUES (1, %d, printf('%%010000d', %d));", g, g);
+        REQUIRE(db_exec(c, sql, NULL) == DB_OK, "write gen %d", g);
+        REQUIRE(raft_node_flush_s3(nodes[li]) == 0, "flush gen %d", g);
+
+        RaftNodeStats st;
+        raft_node_get_stats(nodes[li], &st);
+        REQUIRE(strncmp(st.last_pinned_snap, "raft-ckpt-", 10) == 0,
+                "gen %d recorded pinned snap name '%s'", g, st.last_pinned_snap);
+        snprintf(pins[g - 1], sizeof(pins[g - 1]), "%s", st.last_pinned_snap);
+        uint32_t expected_pins = (g < 2) ? (uint32_t)g : 2u;
+        REQUIRE(st.pinned_snap_count == expected_pins,
+                "gen %d expected %u retained pins, got %u", g, expected_pins, st.pinned_snap_count);
+    }
+    db_conn_close(c);
+
+    /* Verify unmodified external sqlite3_open_v2 reads main (gen=4), retained pin3 (gen=3),
+     * retained pin4 (gen=4), and cannot open expired pin1! */
+    int64_t val = -1;
+    REQUIRE(sqlite3_open_v2(s3_uri, &ext_db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+            sqlite3_query_i64(ext_db, "SELECT gen FROM gen_kv WHERE id=1", &val) == SQLITE_OK &&
+            val == 4, "main in S3 sees gen=4");
+    sqlite3_close(ext_db);
+    ext_db = NULL;
+
+    char snap_uri[700];
+    snprintf(snap_uri, sizeof(snap_uri), "%s&snapshot=%s", s3_uri, pins[2]);
+    val = -1;
+    REQUIRE(sqlite3_open_v2(snap_uri, &ext_db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+            sqlite3_query_i64(ext_db, "SELECT gen FROM gen_kv WHERE id=1", &val) == SQLITE_OK &&
+            val == 3, "retained pin3 (%s) in S3 reads gen=3 natively!", pins[2]);
+    sqlite3_close(ext_db);
+    ext_db = NULL;
+
+    snprintf(snap_uri, sizeof(snap_uri), "%s&snapshot=%s", s3_uri, pins[3]);
+    val = -1;
+    REQUIRE(sqlite3_open_v2(snap_uri, &ext_db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+            sqlite3_query_i64(ext_db, "SELECT gen FROM gen_kv WHERE id=1", &val) == SQLITE_OK &&
+            val == 4, "retained pin4 (%s) in S3 reads gen=4 natively!", pins[3]);
+    sqlite3_close(ext_db);
+    ext_db = NULL;
+
+    /* Expired pin1 must have been deleted & swept from S3! */
+    snprintf(snap_uri, sizeof(snap_uri), "%s&snapshot=%s", s3_uri, pins[0]);
+    REQUIRE(sqlite3_open_v2(snap_uri, &ext_db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK,
+            "expired pin1 (%s) must no longer exist in S3", pins[0]);
+    if (ext_db) { sqlite3_close(ext_db); ext_db = NULL; }
+
+    /* Verify expired checkpoint deletes actually executed on backing S3 store */
+    pthread_mutex_lock(&s3.mu);
+    uint64_t dels = s3.req_deletes;
+    pthread_mutex_unlock(&s3.mu);
+    REQUIRE(dels >= 2, "expected >= 2 S3 deletes for expired pins/segments, got %" PRIu64, dels);
+
+    printf("  [PASS] Test 9 (pinned rolling window N=2: retained %s & %s readable natively, expired %s swept with %" PRIu64 " S3 deletes)\n",
+           pins[2], pins[3], pins[0], dels);
+    g_passed++;
+    goto cleanup;
+
+fail:
+    g_failed++;
+cleanup:
+    if (ext_db) sqlite3_close(ext_db);
+    if (eng) {
+        if (nodes[0]) raft_node_attach_engine(nodes[0], NULL);
+        if (nodes[1]) raft_node_attach_engine(nodes[1], NULL);
+        if (nodes[2]) raft_node_attach_engine(nodes[2], NULL);
+        db_engine_close(eng);
+    }
+    for (int i = 0; i < 3; i++) {
+        if (nodes[i]) raft_node_stop(nodes[i]);
+    }
+    if (s3_started) loopback_s3_stop(&s3);
+    rm_rf(root);
+}
+
 int main(void) {
     printf("=== Bedrock-Verified Raft Write-Back Object Tier E2E Suite ===\n");
     test_1_cluster_sql_concurrent_and_native_s3_read();
@@ -1735,6 +2191,8 @@ int main(void) {
     test_5_adopt_existing_s3_and_wal_crash_safety();
     test_6_post_compaction_full_cluster_restart_and_linearizable_read();
     test_7_cold_bootstrap_cas_and_zero_wal_read_index();
+    test_8_mtls13_ca_and_leaf_pinning();
+    test_9_snapshot_pinned_s3_gc();
     printf("=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

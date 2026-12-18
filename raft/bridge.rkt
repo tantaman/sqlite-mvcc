@@ -48,9 +48,43 @@
 (define-struct BytesBox
   [buf : Bytes])
 
+(define-struct MemberListBuilder
+  [items : (Vec RaftMember)])
+
 ;; ============================================================================
 ;; 1. RaftNode Lifecycle, Persistence Recovery & Event Stepping
 ;; ============================================================================
+
+(export-c (raft_br_members_new) -> (Box MemberListBuilder)
+  (box-new (MemberListBuilder (vec-new #:types (RaftMember)))))
+
+(export-c (raft_br_members_free [b : (Box MemberListBuilder)]) -> Unit
+  (void))
+
+(export-c (raft_br_members_push [b : (Mut MemberListBuilder)]
+                                [node_id : u64] [is_voter : u8]
+                                [raft_addr : (Ref (Slice u8 alen))] [alen : u64]
+                                [http_url : (Ref (Slice u8 ulen))] [ulen : u64]
+                                [tls_pin : (Ref (Slice u8 plen))] [plen : u64]) -> Unit
+  (let-view #:mut ([its (field b items)])
+    (vec-push! its (raft-member-new node_id is_voter
+                                    (slice-to-bytes raft_addr alen)
+                                    (slice-to-bytes http_url ulen)
+                                    (slice-to-bytes tls_pin plen)))))
+
+(export-c (raft_br_node_new_members [self_id : u64]
+                                    [members : (Ref MemberListBuilder)]
+                                    [hb_ms : u64] [emin_ms : u64] [emax_ms : u64]
+                                    [seed : u64] [now_ms : u64]) -> (Box RaftNode)
+  (let-view ([its (field members items)])
+    (let-view ([(s len) (vec-slice its)])
+      (let ([copy (vec-with-cap #:types (RaftMember) len)])
+        (loop ([i : u64 0]) #:invariant (<= i len)
+          (when (< i len)
+            (let-view ([m (slice-at s i)])
+              (vec-push! copy (raft-member-clone m)))
+            (recur (+! i 1))))
+        (box-new (raft-node-new-with-members self_id copy hb_ms emin_ms emax_ms seed now_ms))))))
 
 (export-c (raft_br_node_new [self_id : u64]
                             [peer_ids : (Ref (Slice u64 np))] [np : u64]
@@ -90,6 +124,48 @@
 
 (export-c (raft_br_node_log_len [n : (Ref RaftNode)]) -> u64
   (raft-node-log-len n))
+
+(export-c (raft_br_node_member_count [n : (Ref RaftNode)]) -> u64
+  (raft-node-member-count n))
+
+(export-c (raft_br_node_voter_count [n : (Ref RaftNode)]) -> u64
+  (raft-node-voter-count n))
+
+(export-c (raft_br_node_self_is_voter [n : (Ref RaftNode)]) -> i32
+  (if (raft-node-self-is-voter? n) 1 0))
+
+(export-c (raft_br_node_member_id [n : (Ref RaftNode)] [slot : u64]) -> u64
+  (var [found : u8 0])
+  (let ([m (raft-node-member-clone n slot found)])
+    (if (= found 1) (field m node-id) 0)))
+
+(export-c (raft_br_node_member_is_voter [n : (Ref RaftNode)] [slot : u64]) -> u8
+  (var [found : u8 0])
+  (let ([m (raft-node-member-clone n slot found)])
+    (if (= found 1) (field m is-voter) (trunc u8 0))))
+
+(export-c (raft_br_node_member_addr_copy [n : (Ref RaftNode)] [slot : u64]
+                                         [dst : (Mut (Slice u8 cap))] [cap : u64]) -> u64
+  (var [found : u8 0])
+  (let ([m (raft-node-member-clone n slot found)])
+    (if (= found 1) (copy-bytes-out (field m raft-addr) dst cap) 0)))
+
+(export-c (raft_br_node_member_url_copy [n : (Ref RaftNode)] [slot : u64]
+                                        [dst : (Mut (Slice u8 cap))] [cap : u64]) -> u64
+  (var [found : u8 0])
+  (let ([m (raft-node-member-clone n slot found)])
+    (if (= found 1) (copy-bytes-out (field m http-url) dst cap) 0)))
+
+(export-c (raft_br_node_member_pin_copy [n : (Ref RaftNode)] [slot : u64]
+                                        [dst : (Mut (Slice u8 cap))] [cap : u64]) -> u64
+  (var [found : u8 0])
+  (let ([m (raft-node-member-clone n slot found)])
+    (if (= found 1) (copy-bytes-out (field m tls-pin) dst cap) 0)))
+
+(export-c (raft_br_node_last_pinned_snap_copy [n : (Ref RaftNode)]
+                                              [dst : (Mut (Slice u8 cap))] [cap : u64]) -> u64
+  (let ([p (raft-node-last-pinned-snap n)])
+    (copy-bytes-out p dst cap)))
 
 (export-c (raft_br_node_load_vote [n : (Mut RaftNode)]
                                   [buf : (Ref (Slice u8 len))] [len : u64]) -> i32
@@ -145,6 +221,21 @@
 (export-c (raft_br_node_propose_noop [n : (Mut RaftNode)]
                                      [req_id : u64] [now_ms : u64]) -> u64
   (raft-node-propose-noop! n req_id now_ms))
+
+(export-c (raft_br_node_propose_config [n : (Mut RaftNode)]
+                                       [req_id : u64]
+                                       [kind : u8]
+                                       [node_id : u64] [is_voter : u8]
+                                       [raft_addr : (Ref (Slice u8 alen))] [alen : u64]
+                                       [http_url : (Ref (Slice u8 ulen))] [ulen : u64]
+                                       [tls_pin : (Ref (Slice u8 plen))] [plen : u64]
+                                       [now_ms : u64]) -> u64
+  (let ([chg (ConfigChange kind
+               (raft-member-new node_id is_voter
+                                (slice-to-bytes raft_addr alen)
+                                (slice-to-bytes http_url ulen)
+                                (slice-to-bytes tls_pin plen)))])
+    (raft-node-propose-config! n req_id chg now_ms)))
 
 (export-c (raft_br_node_read_index [n : (Mut RaftNode)]
                                    [req_id : u64] [now_ms : u64]) -> i32
@@ -545,6 +636,30 @@
                                           [builder : (Ref CheckpointBuilder)]) -> (Box BytesBox)
   (let-view ([ms (field builder metas)])
     (let* ([cp (tier-build-checkpoint-payload plan ms)]
+           [enc (encode-checkpoint-payload cp)])
+      (box-new (BytesBox enc)))))
+
+(export-c (raft_br_tier_encode_checkpoint_ex [node : (Ref RaftNode)]
+                                             [plan : (Ref FlushPlan)]
+                                             [builder : (Ref CheckpointBuilder)]
+                                             [pinned_snap : (Ref (Slice u8 plen))] [plen : u64]) -> (Box BytesBox)
+  (let-view ([ms (field builder metas)])
+    (let* ([base-cp (tier-build-checkpoint-payload plan ms)]
+           [metas-copy (let-view ([bm (field base-cp metas)])
+                         (let-view ([(s n) (vec-slice bm)])
+                           (let ([dst (vec-with-cap #:types (MetaEtagPair) n)])
+                             (loop ([i : u64 0]) #:invariant (<= i n)
+                               (when (< i n)
+                                 (let-view ([p (slice-at s i)])
+                                   (vec-push! dst (meta-etag-pair-clone p)))
+                                 (recur (+! i 1))))
+                             dst)))]
+           [mems (raft-node-members-at-index-clone node (field plan target-index))]
+           [cp (checkpoint-payload-new-full (field plan target-index)
+                                            (field plan target-term)
+                                            metas-copy
+                                            (slice-to-bytes pinned_snap plen)
+                                            mems)]
            [enc (encode-checkpoint-payload cp)])
       (box-new (BytesBox enc)))))
 

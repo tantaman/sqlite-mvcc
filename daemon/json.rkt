@@ -37,9 +37,14 @@
          DaemonOp
          ParsedPipeline
          ParsedAdminReq
+         ParsedMemberReq
+         MEMBER_ROLE_LEARNER
+         MEMBER_ROLE_VOTER
+         MEMBER_ROLE_DEMOTE
          daemon-parse-pipeline-json
          daemon-parse-execute-json
          daemon-parse-admin-json
+         daemon-parse-member-json
          daemon-json-quote-bytes
          daemon-json-format-tagged-val)
 
@@ -63,6 +68,10 @@
 (define-const CONSISTENCY_EVENTUAL : i32 1)
 (define-const CONSISTENCY_SESSION  : i32 2)
 (define-const CONSISTENCY_STRONG   : i32 3)
+
+(define-const MEMBER_ROLE_LEARNER  : i32 0)
+(define-const MEMBER_ROLE_VOTER    : i32 1)
+(define-const MEMBER_ROLE_DEMOTE   : i32 2)
 
 (define-const MAX_PIPELINE_OPS  : u64 256)
 (define-const MAX_PIPELINE_ARGS : u64 8192)
@@ -114,6 +123,15 @@
   [from-name    : Bytes]
   [target-name  : Bytes]
   [err-msg      : Bytes])
+
+(define-struct ParsedMemberReq #:layout c
+  [ok        : i32]
+  [role      : i32] ;; 0 = learner (add/update), 1 = voter (promote/add), 2 = demote
+  [node-id   : u64]
+  [raft-addr : Bytes]
+  [http-url  : Bytes]
+  [tls-pin   : Bytes]
+  [err-msg   : Bytes])
 
 ;; ============================================================================
 ;; Strict JSON Tree Navigation & Scalar Decoding Helpers
@@ -615,6 +633,90 @@
             res)
           [(ParseErr) (admin-empty-err (bytes-lit #"invalid admin request field or ref name"))]))
       [(BadJSON) (admin-empty-err (bytes-lit #"malformed JSON body"))])))
+
+;; ============================================================================
+;; 3b. Dynamic Raft Cluster Member Request Parser (`POST /v1/cluster/members`)
+;; ============================================================================
+
+(define-fn (is-hex-char [c : u8]) -> bool #:inline always
+  (or (and (>= c 48) (<= c 57))
+      (and (>= c 65) (<= c 70))
+      (and (>= c 97) (<= c 102))))
+
+(define-fn (normalize-tls-pin [raw : (Ref Bytes)]) -> Bytes #:effects (ParseErr)
+  (let ([n (bytes-len raw)])
+    (when (= n 0)
+      (return (bytes-empty)))
+    ;; Accept either raw 64-hex or "sha256:<64-hex>"
+    (let* ([has-pfx (and (= n 71)
+                         (= (bytes-get raw 0) 115) (= (bytes-get raw 1) 104)
+                         (= (bytes-get raw 2) 97)  (= (bytes-get raw 3) 50)
+                         (= (bytes-get raw 4) 53)  (= (bytes-get raw 5) 54)
+                         (= (bytes-get raw 6) 58))]
+           [off : u64 (if has-pfx 7 0)]
+           [hlen (- n off)])
+      (when (!= hlen 64)
+        (perform ParseErr))
+      (let ([out (bytes-with-cap 64)])
+        (loop ([i : u64 0]) #:invariant (<= i 64)
+          (when (< i 64)
+            (let ([c (bytes-get raw (+ off i))])
+              (unless (is-hex-char c) (perform ParseErr))
+              (bytes-push! out (if (and (>= c 65) (<= c 70)) (+ c 32) c)))
+            (recur (+ i 1))))
+        out))))
+
+(define-fn (member-empty-err [msg : Bytes]) -> ParsedMemberReq
+  (ParsedMemberReq 0 MEMBER_ROLE_LEARNER 0 (bytes-empty) (bytes-empty) (bytes-empty) msg))
+
+(define-fn (daemon-parse-member-json [body : (Ref Bytes)]) -> ParsedMemberReq
+  (when (= (bytes-len body) 0)
+    (return (member-empty-err (bytes-lit #"empty membership request body"))))
+  (let ([nodes (vec-new #:types (JsonNode))])
+    (handle
+      (let ([root (json-parse-bytes! nodes body)])
+        (when (!= (field (json-node nodes root) tag) (jt-object))
+          (return (member-empty-err (bytes-lit #"request body must be a JSON object"))))
+        (var [res : ParsedMemberReq
+                   (ParsedMemberReq 1 MEMBER_ROLE_LEARNER 0
+                                    (bytes-empty) (bytes-empty) (bytes-empty) (bytes-empty))])
+        (handle
+          (begin
+            (let ([nid-id (json-obj-get nodes body root (bytes-lit #"node_id"))])
+              (when (= nid-id 0) (perform ParseErr))
+              (let ([nid (json-node-i64 nodes body nid-id)])
+                (when (<= nid 0) (perform ParseErr))
+                (set-field! res node-id (sext u64 nid))))
+            (let ([rid (json-obj-get nodes body root (bytes-lit #"role"))])
+              (when (!= rid 0)
+                (unless (= (field (json-node nodes rid) tag) (jt-null))
+                  (let ([rs (json-node-string-bytes nodes body rid)])
+                    (cond
+                      [(bytes-eq rs (bytes-lit #"learner")) (set-field! res role MEMBER_ROLE_LEARNER)]
+                      [(bytes-eq rs (bytes-lit #"voter"))   (set-field! res role MEMBER_ROLE_VOTER)]
+                      [(bytes-eq rs (bytes-lit #"demote"))  (set-field! res role MEMBER_ROLE_DEMOTE)]
+                      [else (perform ParseErr)])))))
+            (let ([aid (json-obj-get nodes body root (bytes-lit #"raft_addr"))])
+              (when (!= aid 0)
+                (unless (= (field (json-node nodes aid) tag) (jt-null))
+                  (let ([as (json-node-string-bytes nodes body aid)])
+                    (when (> (bytes-len as) 290) (perform ParseErr))
+                    (set-field! res raft-addr as)))))
+            (let ([uid (json-obj-get nodes body root (bytes-lit #"http_url"))])
+              (when (!= uid 0)
+                (unless (= (field (json-node nodes uid) tag) (jt-null))
+                  (let ([us (json-node-string-bytes nodes body uid)])
+                    (when (> (bytes-len us) 250) (perform ParseErr))
+                    (set-field! res http-url us)))))
+            (let ([pid (json-obj-get nodes body root (bytes-lit #"tls_pin"))])
+              (when (!= pid 0)
+                (unless (= (field (json-node nodes pid) tag) (jt-null))
+                  (let* ([ps (json-node-string-bytes nodes body pid)]
+                         [norm (normalize-tls-pin ps)])
+                    (set-field! res tls-pin norm)))))
+            res)
+          [(ParseErr) (member-empty-err (bytes-lit #"invalid cluster member request field"))]))
+      [(BadJSON) (member-empty-err (bytes-lit #"malformed JSON body"))])))
 
 ;; ============================================================================
 ;; 4. Safe JSON Output Formatters (Quoted String & Tagged Value)

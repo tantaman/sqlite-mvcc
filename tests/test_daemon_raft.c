@@ -30,6 +30,7 @@
 
 #include "../daemon/core.h"
 #include "../daemon/http_server.h"
+#include "../raft/tls.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -1337,6 +1338,389 @@ int main(void) {
                   sqlite3_query_i64(ext_db, "SELECT COUNT(*) FROM kv", &cnt) == SQLITE_OK && cnt == 6,
                   "unmodified sqlite3_open_v2 reads all 6 rows (including post-failover writes) from S3");
             if (ext_db) sqlite3_close(ext_db);
+        }
+    }
+
+    /* ---------------------------------------------------------------------
+     * [9/10] Dynamic Cluster Membership (Add Learner -> S3 Snap Catch-up ->
+     *        Promote to Voter -> Remove Active Leader -> Failover & Restart)
+     * --------------------------------------------------------------------- */
+    printf("--- [9/10] Dynamic membership (POST/DELETE /v1/cluster/members + learner->voter->remove leader) ---\n");
+    {
+        int cur_leader = cluster_wait_leader(&cl, -1, 4000);
+        CHECK(cur_leader >= 0, "cluster has healthy leader before dynamic membership test");
+        int cur_follower = (cur_leader >= 0) ? cluster_find_follower(&cl, cur_leader, -1) : -1;
+
+        /* Ensure cur_follower allows forwarding (node old_leader was restarted with --raft-no-forward) */
+        if (cur_follower >= 0 && cl.nodes[cur_follower].core->cfg.raft_no_forward) {
+            int alt = cluster_find_follower(&cl, cur_leader, cur_follower);
+            if (alt >= 0) cur_follower = alt;
+        }
+
+        ClusterNode n4;
+        memset(&n4, 0, sizeof(n4));
+        if (cur_leader >= 0 && cur_follower >= 0) {
+            HttpResp r;
+            char fwd_h[32] = {0};
+
+            /* Auth gating: RW and RO tokens MUST receive 403 FORBIDDEN on membership mutations */
+            CHECK(http_req_ex(cl.nodes[cur_leader].http_port, "POST", "/v1/cluster/members",
+                              "rw-secret", NULL,
+                              "{\"node_id\":4,\"role\":\"learner\",\"raft_addr\":\"127.0.0.1:9999\"}", &r) == 0 &&
+                  r.status == 403, "RW token denied 403 on POST /v1/cluster/members");
+            http_resp_free(&r);
+            CHECK(http_req_ex(cl.nodes[cur_leader].http_port, "DELETE", "/v1/cluster/members/4",
+                              "ro-secret", NULL, NULL, &r) == 0 && r.status == 403,
+                  "RO token denied 403 on DELETE /v1/cluster/members/:id");
+            http_resp_free(&r);
+
+            /* Spin up node 4 as a fresh non-voting learner knowing only itself initially! */
+            n4.node_id = 4;
+            n4.raft_port = pick_ephemeral_port();
+            n4.http_port = pick_ephemeral_port();
+            snprintf(n4.raft_dir, sizeof(n4.raft_dir), "%s/n4", cl.base_dir);
+            snprintf(n4.http_url, sizeof(n4.http_url), "http://127.0.0.1:%u", (unsigned)n4.http_port);
+
+            DaemonConfig cfg4;
+            daemon_config_init_defaults(&cfg4);
+            cfg4.storage_mode = DAEMON_STORAGE_S3_PREFIX;
+            snprintf(cfg4.s3_base_uri, sizeof(cfg4.s3_base_uri), "%s", cl.s3_uri);
+            snprintf(cfg4.listen_addr, sizeof(cfg4.listen_addr), "127.0.0.1:%u", (unsigned)n4.http_port);
+            cfg4.num_workers = 2;
+            cfg4.quiet = true;
+            snprintf(cfg4.auth_token, sizeof(cfg4.auth_token), "rw-secret");
+            snprintf(cfg4.ro_token, sizeof(cfg4.ro_token), "ro-secret");
+            snprintf(cfg4.admin_token, sizeof(cfg4.admin_token), "admin-secret");
+            cfg4.raft_enabled = true;
+            cfg4.raft_id = 4;
+            snprintf(cfg4.raft_dir, sizeof(cfg4.raft_dir), "%s", n4.raft_dir);
+            cfg4.raft_peer_count = 1;
+            cfg4.raft_peers[0].node_id = 4;
+            snprintf(cfg4.raft_peers[0].raft_host, sizeof(cfg4.raft_peers[0].raft_host), "127.0.0.1");
+            cfg4.raft_peers[0].raft_port = n4.raft_port;
+            snprintf(cfg4.raft_peers[0].http_url, sizeof(cfg4.raft_peers[0].http_url), "%s", n4.http_url);
+            cfg4.raft_peers[0].is_learner = true;
+            cfg4.raft_flush_ms = 0;
+            cfg4.raft_heartbeat_ms = 30;
+            cfg4.raft_election_min_ms = 120;
+            cfg4.raft_election_max_ms = 240;
+
+            n4.core = daemon_core_create(&cfg4);
+            char err4[256] = {0};
+            n4.srv = n4.core ? daemon_http_server_create(n4.core, err4, sizeof(err4)) : NULL;
+            CHECK(n4.core != NULL && n4.srv != NULL && daemon_http_server_start(n4.srv) == 0,
+                  "started brand-new 4th sqlite-mvccd node as non-voting learner");
+            if (n4.srv) n4.running = true;
+
+            /* Add node 4 as learner by posting to a FOLLOWER (verifies transparent forwarding!) */
+            char add_body[512];
+            snprintf(add_body, sizeof(add_body),
+                     "{\"node_id\":4,\"role\":\"learner\",\"raft_addr\":\"127.0.0.1:%u\",\"http_url\":\"%s\"}",
+                     (unsigned)n4.raft_port, n4.http_url);
+            CHECK(http_req_ex(cl.nodes[cur_follower].http_port, "POST", "/v1/cluster/members",
+                              "admin-secret", NULL, add_body, &r) == 0 && r.status == 200,
+                  "POST /v1/cluster/members (add learner 4) via follower succeeded (200)");
+            CHECK(resp_header_val(&r, "X-MVCC-Forwarded", fwd_h, sizeof(fwd_h)) && strcmp(fwd_h, "1") == 0,
+                  "POST /v1/cluster/members transparently forwarded from follower to leader");
+            CHECK(strstr(r.body, "\"member_count\":4") != NULL &&
+                  strstr(r.body, "\"voter_count\":3") != NULL &&
+                  strstr(r.body, "\"role\":\"learner\"") != NULL,
+                  "cluster info reflects 4 members, 3 voters, and learner role");
+            http_resp_free(&r);
+
+            /* Wait for learner 4 to catch up via MSG_INSTALL_S3_SNAP + AppendEntries */
+            uint64_t leader_idx = raft_node_last_applied(cl.nodes[cur_leader].core->raft);
+            CHECK(raft_node_wait_applied(n4.core->raft, leader_idx, 4000) == 0,
+                  "learner 4 caught up to leader applied index via S3 snapshot + AppendEntries");
+
+            /* Verify learner 4 serves local 0-hop session RYW read with all 6 existing rows! */
+            char q4[256];
+            snprintf(q4, sizeof(q4),
+                     "{\"sql\":\"SELECT COUNT(*) FROM kv\",\"consistency\":\"session\",\"min_raft_index\":%" PRIu64 "}",
+                     leader_idx);
+            CHECK(http_req_ex(n4.http_port, "POST", "/v1/dbs/app/execute", "ro-secret", NULL,
+                              q4, &r) == 0 && r.status == 200 &&
+                  strstr(r.body, "\"6\"") != NULL &&
+                  !resp_header_val(&r, "X-MVCC-Forwarded", fwd_h, sizeof(fwd_h)),
+                  "newly joined learner 4 serves all 6 historical rows locally in 0 hops");
+            http_resp_free(&r);
+
+            /* Verify learner 4 transparently forwards writes to leader using roster learned from S3 snap! */
+            CHECK(http_req_ex(n4.http_port, "POST", "/v1/dbs/app/execute", "rw-secret", NULL,
+                              "{\"sql\":\"INSERT INTO kv VALUES (400, 'via_learner4')\"}", &r) == 0 &&
+                  r.status == 200 &&
+                  resp_header_val(&r, "X-MVCC-Forwarded", fwd_h, sizeof(fwd_h)) && strcmp(fwd_h, "1") == 0,
+                  "learner 4 transparently forwarded write to leader using dynamically learned roster");
+            uint64_t l4_widx = 0;
+            CHECK(extract_json_u64(r.body, "raft_index", &l4_widx) && l4_widx > leader_idx,
+                  "write via learner 4 returned raft_index");
+            http_resp_free(&r);
+
+            /* Promote node 4 to full voter! */
+            CHECK(http_req_ex(cl.nodes[cur_leader].http_port, "POST", "/v1/cluster/members",
+                              "admin-secret", NULL,
+                              "{\"node_id\":4,\"role\":\"voter\"}", &r) == 0 && r.status == 200 &&
+                  strstr(r.body, "\"voter_count\":4") != NULL,
+                  "promoted learner 4 to voter (voter_count=4)");
+            http_resp_free(&r);
+
+            /* Verify node 4 now sees self_is_voter=true */
+            CHECK(raft_node_wait_applied(n4.core->raft,
+                                         raft_node_last_applied(cl.nodes[cur_leader].core->raft), 2000) == 0,
+                  "node 4 applied promotion config");
+            CHECK(http_req_ex(n4.http_port, "GET", "/v1/cluster", "ro-secret", NULL, NULL, &r) == 0 &&
+                  strstr(r.body, "\"self_is_voter\":true") != NULL &&
+                  strstr(r.body, "\"voter_count\":4") != NULL,
+                  "node 4 /v1/cluster confirms self_is_voter=true & voter_count=4");
+            http_resp_free(&r);
+
+            /* Remove the CURRENT LEADER via DELETE /v1/cluster/members/{leader_id}! */
+            uint64_t removed_id = cl.nodes[cur_leader].node_id;
+            char del_path[128];
+            snprintf(del_path, sizeof(del_path), "/v1/cluster/members/%" PRIu64, removed_id);
+            CHECK(http_req_ex(cl.nodes[cur_leader].http_port, "DELETE", del_path,
+                              "admin-secret", NULL, NULL, &r) == 0 && r.status == 200 &&
+                  strstr(r.body, "\"ok\":true") != NULL,
+                  "DELETE /v1/cluster/members/<leader> committed self-removal cleanly (200)");
+            http_resp_free(&r);
+
+            /* Removed leader must step down (self_is_voter=false, role=follower) */
+            CHECK(http_req_ex(cl.nodes[cur_leader].http_port, "GET", "/v1/cluster",
+                              "ro-secret", NULL, NULL, &r) == 0 &&
+                  strstr(r.body, "\"role\":\"follower\"") != NULL &&
+                  strstr(r.body, "\"self_is_voter\":false") != NULL,
+                  "removed leader stepped down cleanly (role=follower, self_is_voter=false)");
+            http_resp_free(&r);
+
+            /* Remaining 3 voters (2 surviving original nodes + promoted node 4) MUST elect a new leader! */
+            int post_rem_leader_port = 0;
+            uint64_t post_rem_leader_id = 0;
+            for (int w = 0; w < 160 && post_rem_leader_port == 0; w++) {
+                if (raft_node_is_leader(n4.core->raft)) {
+                    post_rem_leader_port = n4.http_port;
+                    post_rem_leader_id = 4;
+                    break;
+                }
+                for (int i = 0; i < 3; i++) {
+                    if (i == cur_leader || !cl.nodes[i].running) continue;
+                    if (raft_node_is_leader(cl.nodes[i].core->raft)) {
+                        post_rem_leader_port = cl.nodes[i].http_port;
+                        post_rem_leader_id = cl.nodes[i].node_id;
+                        break;
+                    }
+                }
+                sleep_ms(25);
+            }
+            CHECK(post_rem_leader_port > 0 && post_rem_leader_id != removed_id,
+                  "remaining 3 voters (including node 4) elected a new leader != removed leader");
+
+            if (post_rem_leader_port > 0) {
+                /* Commit a write + S3 checkpoint on the new 3-voter cluster (including node 4)! */
+                CHECK(http_req_ex((uint16_t)post_rem_leader_port, "POST", "/v1/dbs/app/execute",
+                                  "rw-secret", NULL,
+                                  "{\"sql\":\"INSERT INTO kv VALUES (401, 'after_reconfig')\"}", &r) == 0 &&
+                      r.status == 200, "write succeeded on reconfigured 3-voter cluster");
+                http_resp_free(&r);
+                CHECK(http_req_ex((uint16_t)post_rem_leader_port, "POST", "/v1/dbs/app/checkpoint",
+                                  "admin-secret", NULL, NULL, &r) == 0 && r.status == 200,
+                      "post-reconfig S3 checkpoint succeeded (persists new 3-voter membership to checkpoint.meta)");
+                http_resp_free(&r);
+
+                /* Stop removed leader & restart node 4 -> must recover 3-voter roster from checkpoint.meta! */
+                cluster_stop_node(&cl, cur_leader);
+                daemon_http_server_stop(n4.srv);
+                daemon_http_server_destroy(n4.srv);
+                daemon_core_destroy(n4.core);
+                n4.srv = NULL; n4.core = NULL; n4.running = false;
+
+                /* Restart node 4 with ONLY itself in CLI config -> checkpoint.meta restores full 3-voter roster! */
+                n4.core = daemon_core_create(&cfg4);
+                n4.srv = n4.core ? daemon_http_server_create(n4.core, err4, sizeof(err4)) : NULL;
+                CHECK(n4.core != NULL && n4.srv != NULL && daemon_http_server_start(n4.srv) == 0,
+                      "restarted node 4 cleanly after compaction");
+                if (n4.srv) n4.running = true;
+
+                CHECK(http_req_ex(n4.http_port, "GET", "/v1/cluster", "ro-secret", NULL, NULL, &r) == 0 &&
+                      strstr(r.body, "\"member_count\":3") != NULL &&
+                      strstr(r.body, "\"voter_count\":3") != NULL &&
+                      strstr(r.body, "\"self_is_voter\":true") != NULL,
+                      "restarted node 4 recovered dynamic 3-voter roster from checkpoint.meta");
+                http_resp_free(&r);
+            }
+        }
+        if (n4.running) {
+            daemon_http_server_stop(n4.srv);
+            daemon_http_server_destroy(n4.srv);
+            daemon_core_destroy(n4.core);
+        }
+    }
+
+    /* ---------------------------------------------------------------------
+     * [10/10] Mutual TLS 1.3 Leaf-Pin Cluster + Multi-DB Snapshot-Pinned S3 GC
+     * --------------------------------------------------------------------- */
+    printf("--- [10/10] mTLS 1.3 leaf-pin sqlite-mvccd cluster + snapshot-pinned S3 GC (N=2) ---\n");
+    {
+        char cdir[320];
+        snprintf(cdir, sizeof(cdir), "%s/mtls_certs", cl.base_dir);
+        mkdir(cdir, 0755);
+
+        char crt[3][380], key[3][380], pin[3][65];
+        bool certs_ok = true;
+        for (int i = 0; i < 3; i++) {
+            snprintf(key[i], sizeof(key[i]), "%s/m%d.key", cdir, i + 1);
+            snprintf(crt[i], sizeof(crt[i]), "%s/m%d.crt", cdir, i + 1);
+            char cmd[1024];
+            snprintf(cmd, sizeof(cmd),
+                     "openssl ecparam -name prime256v1 -genkey -noout -out '%s' 2>/dev/null && "
+                     "openssl req -new -x509 -sha256 -key '%s' -out '%s' -days 1 -subj '/CN=mvccd-%d' 2>/dev/null",
+                     key[i], key[i], crt[i], i + 1);
+            if (system(cmd) != 0 || raft_tls_cert_file_sha256_hex(crt[i], pin[i]) != 0) {
+                certs_ok = false;
+            }
+        }
+        CHECK(certs_ok, "generated 3 ECDSA P-256 self-signed certs + SHA-256 leaf pins");
+
+        ClusterNode mnodes[3];
+        memset(mnodes, 0, sizeof(mnodes));
+        char ms3_uri[512];
+        snprintf(ms3_uri, sizeof(ms3_uri),
+                 "s3://testbucket/mtlscluster?endpoint=http://127.0.0.1:%u&region=us-east-1"
+                 "&access_key=AKIA&secret_key=SECRET&path_style=1", (unsigned)s3.port);
+
+        for (int i = 0; i < 3; i++) {
+            mnodes[i].node_id = (uint64_t)(i + 1);
+            mnodes[i].raft_port = pick_ephemeral_port();
+            mnodes[i].http_port = pick_ephemeral_port();
+            snprintf(mnodes[i].raft_dir, sizeof(mnodes[i].raft_dir), "%s/mtls_n%d", cl.base_dir, i + 1);
+            snprintf(mnodes[i].http_url, sizeof(mnodes[i].http_url), "http://127.0.0.1:%u",
+                     (unsigned)mnodes[i].http_port);
+        }
+
+        bool mstarted = true;
+        for (int i = 0; i < 3 && certs_ok; i++) {
+            DaemonConfig mcfg;
+            daemon_config_init_defaults(&mcfg);
+            mcfg.storage_mode = DAEMON_STORAGE_S3_PREFIX;
+            snprintf(mcfg.s3_base_uri, sizeof(mcfg.s3_base_uri), "%s", ms3_uri);
+            snprintf(mcfg.listen_addr, sizeof(mcfg.listen_addr), "127.0.0.1:%u",
+                     (unsigned)mnodes[i].http_port);
+            mcfg.num_workers = 2;
+            mcfg.quiet = true;
+            snprintf(mcfg.auth_token, sizeof(mcfg.auth_token), "rw-secret");
+            snprintf(mcfg.ro_token, sizeof(mcfg.ro_token), "ro-secret");
+            snprintf(mcfg.admin_token, sizeof(mcfg.admin_token), "admin-secret");
+            mcfg.raft_enabled = true;
+            mcfg.raft_id = mnodes[i].node_id;
+            snprintf(mcfg.raft_dir, sizeof(mcfg.raft_dir), "%s", mnodes[i].raft_dir);
+            mcfg.raft_peer_count = 3;
+            for (int j = 0; j < 3; j++) {
+                mcfg.raft_peers[j].node_id = mnodes[j].node_id;
+                snprintf(mcfg.raft_peers[j].raft_host, sizeof(mcfg.raft_peers[j].raft_host), "127.0.0.1");
+                mcfg.raft_peers[j].raft_port = mnodes[j].raft_port;
+                snprintf(mcfg.raft_peers[j].http_url, sizeof(mcfg.raft_peers[j].http_url), "%s",
+                         mnodes[j].http_url);
+                snprintf(mcfg.raft_peers[j].tls_pin, sizeof(mcfg.raft_peers[j].tls_pin), "%s", pin[j]);
+            }
+            mcfg.raft_flush_ms = 0;
+            mcfg.raft_heartbeat_ms = 35;
+            mcfg.raft_election_min_ms = 140;
+            mcfg.raft_election_max_ms = 260;
+            snprintf(mcfg.raft_tls_cert, sizeof(mcfg.raft_tls_cert), "%s", crt[i]);
+            snprintf(mcfg.raft_tls_key, sizeof(mcfg.raft_tls_key), "%s", key[i]);
+            snprintf(mcfg.raft_tls_alpn, sizeof(mcfg.raft_tls_alpn), "mvcc-raft/1/daemon-mtls");
+            mcfg.raft_tls_require_pin = true;
+            mcfg.raft_pin_checkpoints = 2;
+            mcfg.raft_pin_grace_ms = 0;
+
+            mnodes[i].core = daemon_core_create(&mcfg);
+            char merr[256] = {0};
+            mnodes[i].srv = mnodes[i].core ? daemon_http_server_create(mnodes[i].core, merr, sizeof(merr)) : NULL;
+            if (!mnodes[i].core || !mnodes[i].srv || daemon_http_server_start(mnodes[i].srv) != 0) {
+                mstarted = false;
+            } else {
+                mnodes[i].running = true;
+            }
+        }
+        CHECK(mstarted, "started 3-node mTLS 1.3 leaf-pinned + snapshot-pinned sqlite-mvccd cluster");
+
+        int ml = -1;
+        for (int w = 0; w < 200 && ml < 0 && mstarted; w++) {
+            for (int i = 0; i < 3; i++) {
+                if (mnodes[i].running && raft_node_is_leader(mnodes[i].core->raft)) {
+                    ml = i;
+                    break;
+                }
+            }
+            if (ml < 0) sleep_ms(25);
+        }
+        CHECK(ml >= 0, "mTLS 1.3 sqlite-mvccd cluster elected leader");
+
+        if (ml >= 0) {
+            int mf = (ml + 1) % 3;
+            HttpResp r;
+
+            CHECK(http_req_ex(mnodes[ml].http_port, "GET", "/v1/cluster", "ro-secret", NULL, NULL, &r) == 0 &&
+                  strstr(r.body, "\"tls_enabled\":true") != NULL,
+                  "GET /v1/cluster reports tls_enabled:true on mTLS cluster");
+            http_resp_free(&r);
+
+            /* 3 generations of writes + /checkpoint through follower forwarding -> rolling window N=2! */
+            CHECK(http_req_ex(mnodes[mf].http_port, "POST", "/v1/dbs/app/execute", "rw-secret", NULL,
+                              "{\"sql\":\"CREATE TABLE p(id INTEGER PRIMARY KEY, gen INTEGER); INSERT INTO p VALUES (1, 1)\"}",
+                              &r) == 0 && r.status == 200, "mTLS write gen 1 via follower");
+            http_resp_free(&r);
+            CHECK(http_req_ex(mnodes[mf].http_port, "POST", "/v1/dbs/app/checkpoint", "admin-secret",
+                              NULL, NULL, &r) == 0 && r.status == 200, "mTLS checkpoint gen 1");
+            http_resp_free(&r);
+
+            CHECK(http_req_ex(mnodes[mf].http_port, "POST", "/v1/dbs/app/execute", "rw-secret", NULL,
+                              "{\"sql\":\"UPDATE p SET gen=2 WHERE id=1\"}", &r) == 0 && r.status == 200,
+                  "mTLS write gen 2");
+            http_resp_free(&r);
+            CHECK(http_req_ex(mnodes[ml].http_port, "POST", "/v1/dbs/app/checkpoint", "admin-secret",
+                              NULL, NULL, &r) == 0 && r.status == 200, "mTLS checkpoint gen 2");
+            http_resp_free(&r);
+            char pin2[128] = {0};
+            CHECK(http_req_ex(mnodes[ml].http_port, "GET", "/v1/cluster", "ro-secret", NULL, NULL, &r) == 0 &&
+                  extract_json_str(r.body, "last_pinned_snap", pin2, sizeof(pin2)) &&
+                  strncmp(pin2, "raft-ckpt-", 10) == 0,
+                  "captured gen-2 pinned snapshot name from /v1/cluster");
+            http_resp_free(&r);
+
+            CHECK(http_req_ex(mnodes[mf].http_port, "POST", "/v1/dbs/app/execute", "rw-secret", NULL,
+                              "{\"sql\":\"UPDATE p SET gen=3 WHERE id=1\"}", &r) == 0 && r.status == 200,
+                  "mTLS write gen 3");
+            http_resp_free(&r);
+            CHECK(http_req_ex(mnodes[ml].http_port, "POST", "/v1/dbs/app/checkpoint", "admin-secret",
+                              NULL, NULL, &r) == 0 && r.status == 200, "mTLS checkpoint gen 3");
+            http_resp_free(&r);
+
+            CHECK(http_req_ex(mnodes[ml].http_port, "GET", "/v1/cluster", "ro-secret", NULL, NULL, &r) == 0 &&
+                  strstr(r.body, "\"pinned_snap_count\":2") != NULL,
+                  "GET /v1/cluster reports pinned_snap_count=2 after 3 checkpoints (oldest rolled/swept)");
+            http_resp_free(&r);
+
+            /* Verify retained pin2 is readable directly from S3 via unmodified sqlite3_open_v2! */
+            char pin2_uri[700];
+            snprintf(pin2_uri, sizeof(pin2_uri),
+                     "s3://testbucket/mtlscluster/app?endpoint=http://127.0.0.1:%u&region=us-east-1"
+                     "&access_key=AKIA&secret_key=SECRET&path_style=1&snapshot=%s",
+                     (unsigned)s3.port, pin2);
+            sqlite3 *ext_db = NULL;
+            int64_t gval = -1;
+            CHECK(sqlite3_open_v2(pin2_uri, &ext_db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+                  sqlite3_query_i64(ext_db, "SELECT gen FROM p WHERE id=1", &gval) == SQLITE_OK &&
+                  gval == 2,
+                  "unmodified sqlite3_open_v2 reads retained daemon checkpoint pin (gen=2) from S3");
+            if (ext_db) sqlite3_close(ext_db);
+        }
+
+        for (int i = 0; i < 3; i++) {
+            if (mnodes[i].running) {
+                daemon_http_server_stop(mnodes[i].srv);
+                daemon_http_server_destroy(mnodes[i].srv);
+                daemon_core_destroy(mnodes[i].core);
+            }
         }
     }
 

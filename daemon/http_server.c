@@ -1608,7 +1608,9 @@ static void dispatch_http_request(HttpWorker *hw, HttpConn *c,
                        rid == DAEMON_ROUTE_BRANCH_RESET ||
                        rid == DAEMON_ROUTE_SNAP_DELETE ||
                        rid == DAEMON_ROUTE_DB_CHECKPOINT ||
-                       rid == DAEMON_ROUTE_DB_SWEEP);
+                       rid == DAEMON_ROUTE_DB_SWEEP ||
+                       rid == DAEMON_ROUTE_CLUSTER_MEMBERS ||
+                       rid == DAEMON_ROUTE_CLUSTER_MEMBER_DELETE);
     if ((need_admin && role < DAEMON_ROLE_ADMIN) ||
         (need_rw && role < DAEMON_ROLE_READWRITE)) {
         conn_queue_error(hw, c, 403, "FORBIDDEN", "insufficient token permissions", keep_alive);
@@ -1631,6 +1633,7 @@ static void dispatch_http_request(HttpWorker *hw, HttpConn *c,
     int inc_add_drop = daemon_route_include_add_drop(route);
     int route_has_grace = daemon_route_has_grace_ms(route);
     int64_t route_grace = daemon_route_grace_ms(route);
+    uint64_t route_member_id = daemon_route_member_id(route);
     daemon_route_free(route);
 
     bool raft_on = (core->raft != NULL);
@@ -1884,7 +1887,9 @@ static void dispatch_http_request(HttpWorker *hw, HttpConn *c,
                              rid == DAEMON_ROUTE_SNAP_CREATE ||
                              rid == DAEMON_ROUTE_SNAP_DELETE ||
                              rid == DAEMON_ROUTE_DB_CHECKPOINT ||
-                             rid == DAEMON_ROUTE_DB_SWEEP);
+                             rid == DAEMON_ROUTE_DB_SWEEP ||
+                             rid == DAEMON_ROUTE_CLUSTER_MEMBERS ||
+                             rid == DAEMON_ROUTE_CLUSTER_MEMBER_DELETE);
         bool is_strong_ro = (req_consistency == DAEMON_CONSISTENCY_STRONG &&
                              (rid == DAEMON_ROUTE_DB_STATS ||
                               rid == DAEMON_ROUTE_BRANCH_LIST ||
@@ -1922,6 +1927,23 @@ static void dispatch_http_request(HttpWorker *hw, HttpConn *c,
         ctype = "text/plain; version=0.0.4; charset=utf-8";
     } else if (rid == DAEMON_ROUTE_CLUSTER) {
         st = daemon_handle_cluster_info(core, &out);
+    } else if (rid == DAEMON_ROUTE_CLUSTER_MEMBERS) {
+        ParsedMemberReq *mr = daemon_member_parse(body ? body : (const uint8_t *)"",
+                                                  (uint64_t)body_len);
+        if (!mr || !daemon_member_ok(mr)) {
+            char emsg[256] = "invalid cluster member JSON body";
+            if (mr) {
+                daemon_member_err_copy(mr, (uint8_t *)emsg, sizeof(emsg));
+                daemon_member_free(mr);
+            }
+            daemon_format_error_json(&out, "BAD_REQUEST", 0, emsg);
+            st = 400;
+        } else {
+            st = daemon_handle_cluster_member_upsert(core, mr, &out);
+            daemon_member_free(mr);
+        }
+    } else if (rid == DAEMON_ROUTE_CLUSTER_MEMBER_DELETE) {
+        st = daemon_handle_cluster_member_delete(core, route_member_id, &out);
     } else if (rid == DAEMON_ROUTE_DBS_LIST) {
         st = daemon_handle_list_dbs(core, &out);
     } else if (rid == DAEMON_ROUTE_DB_STATS) {
