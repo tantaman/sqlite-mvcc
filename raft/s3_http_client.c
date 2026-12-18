@@ -25,12 +25,15 @@
 #include "raft_store.h"
 
 #include <arpa/inet.h>
+#include <ctype.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -96,6 +99,84 @@ extern void     bedrock_s3_uri_numbers(const S3UriParsed *u,
                                        int32_t *out_ps_set, int32_t *out_ps,
                                        int32_t *out_has_lat, uint64_t *out_lat_us);
 
+#define RAFT_S3_CURL_POOL_MAX 8
+
+/* Stable public libcurl ABI constants (zero <curl/curl.h> build dependency) */
+#define R_CURL_GLOBAL_ALL             3L
+#define R_CURLOPT_WRITEDATA           10001
+#define R_CURLOPT_URL                 10002
+#define R_CURLOPT_READDATA            10009
+#define R_CURLOPT_WRITEFUNCTION       20011
+#define R_CURLOPT_READFUNCTION        20012
+#define R_CURLOPT_TIMEOUT             13
+#define R_CURLOPT_HTTPHEADER          10023
+#define R_CURLOPT_HEADERDATA          10029
+#define R_CURLOPT_CUSTOMREQUEST       10036
+#define R_CURLOPT_UPLOAD              46
+#define R_CURLOPT_CONNECTTIMEOUT      78
+#define R_CURLOPT_HEADERFUNCTION      20079
+#define R_CURLOPT_HTTP_VERSION        84
+#define R_CURLOPT_NOSIGNAL            99
+#define R_CURLOPT_INFILESIZE_LARGE    30115
+#define R_CURL_HTTP_VERSION_2TLS      4L
+#define R_CURLINFO_RESPONSE_CODE      0x200002
+
+typedef struct RaftCurlApi {
+    void *dl;
+    int   loaded;
+    int   (*global_init)(long flags);
+    void *(*easy_init)(void);
+    void  (*easy_reset)(void *curl);
+    int   (*easy_setopt)(void *curl, int option, ...);
+    int   (*easy_perform)(void *curl);
+    void  (*easy_cleanup)(void *curl);
+    int   (*easy_getinfo)(void *curl, int info, ...);
+    void *(*slist_append)(void *list, const char *str);
+    void  (*slist_free_all)(void *list);
+} RaftCurlApi;
+
+static pthread_once_t g_raft_curl_once = PTHREAD_ONCE_INIT;
+static RaftCurlApi    g_raft_curl;
+
+static int load_curl_sym(void *h, const char *name, void *dst, size_t sz) {
+    void *s = dlsym(h, name);
+    if (!s) return -1;
+    memcpy(dst, &s, sz);
+    return 0;
+}
+
+static void raft_curl_init_once(void) {
+    memset(&g_raft_curl, 0, sizeof(g_raft_curl));
+    void *h = NULL;
+#if defined(__APPLE__)
+    h = dlopen("libcurl.4.dylib", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) h = dlopen("libcurl.dylib", RTLD_LAZY | RTLD_LOCAL);
+#else
+    h = dlopen("libcurl.so.4", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) h = dlopen("libcurl.so", RTLD_LAZY | RTLD_LOCAL);
+#endif
+    if (!h) return;
+
+    int err = 0;
+    err |= load_curl_sym(h, "curl_global_init", &g_raft_curl.global_init, sizeof(g_raft_curl.global_init));
+    err |= load_curl_sym(h, "curl_easy_init", &g_raft_curl.easy_init, sizeof(g_raft_curl.easy_init));
+    err |= load_curl_sym(h, "curl_easy_reset", &g_raft_curl.easy_reset, sizeof(g_raft_curl.easy_reset));
+    err |= load_curl_sym(h, "curl_easy_setopt", &g_raft_curl.easy_setopt, sizeof(g_raft_curl.easy_setopt));
+    err |= load_curl_sym(h, "curl_easy_perform", &g_raft_curl.easy_perform, sizeof(g_raft_curl.easy_perform));
+    err |= load_curl_sym(h, "curl_easy_cleanup", &g_raft_curl.easy_cleanup, sizeof(g_raft_curl.easy_cleanup));
+    err |= load_curl_sym(h, "curl_easy_getinfo", &g_raft_curl.easy_getinfo, sizeof(g_raft_curl.easy_getinfo));
+    err |= load_curl_sym(h, "curl_slist_append", &g_raft_curl.slist_append, sizeof(g_raft_curl.slist_append));
+    err |= load_curl_sym(h, "curl_slist_free_all", &g_raft_curl.slist_free_all, sizeof(g_raft_curl.slist_free_all));
+    if (err != 0) {
+        dlclose(h);
+        memset(&g_raft_curl, 0, sizeof(g_raft_curl));
+        return;
+    }
+    g_raft_curl.global_init(R_CURL_GLOBAL_ALL);
+    g_raft_curl.dl = h;
+    g_raft_curl.loaded = 1;
+}
+
 typedef struct RaftS3HttpClient {
     char host[256];
     char host_hdr[320];
@@ -106,9 +187,211 @@ typedef struct RaftS3HttpClient {
     char secret_key[256];
     char session_token[512];
     int  port;
+    int  is_https;
     int  path_style;
     atomic_int offline;
+    pthread_mutex_t curl_mu;
+    void *curl_pool[RAFT_S3_CURL_POOL_MAX];
+    int   curl_pool_len;
 } RaftS3HttpClient;
+
+typedef struct CurlRespBuf {
+    uint8_t *data;
+    size_t   len;
+    size_t   cap;
+    int      oom;
+    char     etag[256];
+    size_t   etag_len;
+} CurlRespBuf;
+
+typedef struct CurlReadSlice {
+    const uint8_t *data;
+    size_t         len;
+    size_t         off;
+} CurlReadSlice;
+
+static size_t curl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
+    CurlRespBuf *b = (CurlRespBuf *)userdata;
+    size_t n = size * nmemb;
+    if (n == 0) return 0;
+    if (b->oom) return 0;
+    if (b->len + n > b->cap) {
+        size_t ncap = b->cap ? b->cap * 2 : 4096;
+        while (ncap < b->len + n) ncap *= 2;
+        uint8_t *nb = (uint8_t *)realloc(b->data, ncap);
+        if (!nb) {
+            b->oom = 1;
+            return 0;
+        }
+        b->data = nb;
+        b->cap = ncap;
+    }
+    memcpy(b->data + b->len, ptr, n);
+    b->len += n;
+    return n;
+}
+
+static size_t curl_read_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
+    CurlReadSlice *s = (CurlReadSlice *)userdata;
+    size_t want = size * nmemb;
+    if (!s->data || s->off >= s->len) return 0;
+    size_t avail = s->len - s->off;
+    size_t take = avail < want ? avail : want;
+    memcpy(ptr, s->data + s->off, take);
+    s->off += take;
+    return take;
+}
+
+static size_t curl_header_cb(char *buf, size_t size, size_t nitems, void *userdata) {
+    CurlRespBuf *b = (CurlRespBuf *)userdata;
+    size_t n = size * nitems;
+    if (n >= 5 &&
+        tolower((unsigned char)buf[0]) == 'e' &&
+        tolower((unsigned char)buf[1]) == 't' &&
+        tolower((unsigned char)buf[2]) == 'a' &&
+        tolower((unsigned char)buf[3]) == 'g' &&
+        buf[4] == ':') {
+        size_t p = 5;
+        while (p < n && (buf[p] == ' ' || buf[p] == '\t')) p++;
+        size_t end = n;
+        while (end > p && (buf[end - 1] == '\r' || buf[end - 1] == '\n' ||
+                           buf[end - 1] == ' ' || buf[end - 1] == '\t')) {
+            end--;
+        }
+        size_t elen = end - p;
+        if (elen > 255) elen = 255;
+        memcpy(b->etag, buf + p, elen);
+        b->etag[elen] = '\0';
+        b->etag_len = elen;
+    }
+    return n;
+}
+
+static int s3_https_exec_curl(RaftS3HttpClient *c,
+                              const char *method,
+                              const char *curi, size_t curi_len,
+                              const char *amz_date,
+                              const char *payload_hex,
+                              const char *auth_hdr, int has_auth,
+                              const char *range_hdr,
+                              const char *if_match, size_t imlen,
+                              const char *if_none_match, size_t inmlen,
+                              const uint8_t *body, uint64_t blen,
+                              int *out_http_status,
+                              uint8_t **out_body, uint64_t *out_body_len,
+                              char *out_etag, uint64_t *out_etag_len) {
+    if (!g_raft_curl.loaded) return DB_OBJ_ERR;
+
+    void *eh = NULL;
+    pthread_mutex_lock(&c->curl_mu);
+    if (c->curl_pool_len > 0) {
+        eh = c->curl_pool[--c->curl_pool_len];
+    }
+    pthread_mutex_unlock(&c->curl_mu);
+    if (!eh) eh = g_raft_curl.easy_init();
+    if (!eh) return DB_OBJ_ERR;
+
+    g_raft_curl.easy_reset(eh);
+
+    char url[2560];
+    int ulen = snprintf(url, sizeof(url), "https://%s%.*s", c->host_hdr, (int)curi_len, curi);
+    if (ulen <= 0 || (size_t)ulen >= sizeof(url)) {
+        g_raft_curl.easy_cleanup(eh);
+        return DB_OBJ_ERR;
+    }
+
+    void *hdrs = NULL;
+    char hline[1536];
+    hdrs = g_raft_curl.slist_append(hdrs, "Expect:");
+    snprintf(hline, sizeof(hline), "x-amz-date: %s", amz_date);
+    hdrs = g_raft_curl.slist_append(hdrs, hline);
+    snprintf(hline, sizeof(hline), "x-amz-content-sha256: %s", payload_hex);
+    hdrs = g_raft_curl.slist_append(hdrs, hline);
+    if (has_auth && auth_hdr[0] != '\0') {
+        snprintf(hline, sizeof(hline), "Authorization: %s", auth_hdr);
+        hdrs = g_raft_curl.slist_append(hdrs, hline);
+    }
+    if (c->session_token[0] != '\0') {
+        snprintf(hline, sizeof(hline), "x-amz-security-token: %s", c->session_token);
+        hdrs = g_raft_curl.slist_append(hdrs, hline);
+    }
+    if (range_hdr && range_hdr[0] != '\0') {
+        snprintf(hline, sizeof(hline), "Range: %s", range_hdr);
+        hdrs = g_raft_curl.slist_append(hdrs, hline);
+    }
+    if (if_match && imlen > 0) {
+        snprintf(hline, sizeof(hline), "If-Match: %.*s", (int)imlen, if_match);
+        hdrs = g_raft_curl.slist_append(hdrs, hline);
+    }
+    if (if_none_match && inmlen > 0) {
+        snprintf(hline, sizeof(hline), "If-None-Match: %.*s", (int)inmlen, if_none_match);
+        hdrs = g_raft_curl.slist_append(hdrs, hline);
+    }
+
+    CurlRespBuf resp;
+    memset(&resp, 0, sizeof(resp));
+    CurlReadSlice rslice = { body, (size_t)blen, 0 };
+
+    g_raft_curl.easy_setopt(eh, R_CURLOPT_URL, url);
+    g_raft_curl.easy_setopt(eh, R_CURLOPT_HTTPHEADER, hdrs);
+    g_raft_curl.easy_setopt(eh, R_CURLOPT_NOSIGNAL, 1L);
+    g_raft_curl.easy_setopt(eh, R_CURLOPT_CONNECTTIMEOUT, 5L);
+    g_raft_curl.easy_setopt(eh, R_CURLOPT_TIMEOUT, 15L);
+    g_raft_curl.easy_setopt(eh, R_CURLOPT_HTTP_VERSION, R_CURL_HTTP_VERSION_2TLS);
+    g_raft_curl.easy_setopt(eh, R_CURLOPT_WRITEFUNCTION, curl_write_cb);
+    g_raft_curl.easy_setopt(eh, R_CURLOPT_WRITEDATA, &resp);
+    g_raft_curl.easy_setopt(eh, R_CURLOPT_HEADERFUNCTION, curl_header_cb);
+    g_raft_curl.easy_setopt(eh, R_CURLOPT_HEADERDATA, &resp);
+
+    if (strcmp(method, "PUT") == 0) {
+        g_raft_curl.easy_setopt(eh, R_CURLOPT_UPLOAD, 1L);
+        g_raft_curl.easy_setopt(eh, R_CURLOPT_READFUNCTION, curl_read_cb);
+        g_raft_curl.easy_setopt(eh, R_CURLOPT_READDATA, &rslice);
+        g_raft_curl.easy_setopt(eh, R_CURLOPT_INFILESIZE_LARGE, (int64_t)blen);
+    } else if (strcmp(method, "DELETE") == 0) {
+        g_raft_curl.easy_setopt(eh, R_CURLOPT_CUSTOMREQUEST, "DELETE");
+    }
+
+    int crc = g_raft_curl.easy_perform(eh);
+    long http_code = 0;
+    if (crc == 0) {
+        g_raft_curl.easy_getinfo(eh, R_CURLINFO_RESPONSE_CODE, &http_code);
+    }
+    g_raft_curl.slist_free_all(hdrs);
+
+    /* Return handle to keep-alive pool on success, or destroy on transport error */
+    if (crc == 0) {
+        pthread_mutex_lock(&c->curl_mu);
+        if (c->curl_pool_len < RAFT_S3_CURL_POOL_MAX) {
+            c->curl_pool[c->curl_pool_len++] = eh;
+            eh = NULL;
+        }
+        pthread_mutex_unlock(&c->curl_mu);
+    }
+    if (eh) g_raft_curl.easy_cleanup(eh);
+
+    if (crc != 0 || resp.oom) {
+        free(resp.data);
+        return DB_OBJ_ERR;
+    }
+
+    *out_http_status = (int)http_code;
+    if (resp.etag_len > 0) {
+        memcpy(out_etag, resp.etag, resp.etag_len + 1);
+        *out_etag_len = resp.etag_len;
+    } else {
+        out_etag[0] = '\0';
+        *out_etag_len = 0;
+    }
+    *out_body = resp.data;
+    *out_body_len = resp.len;
+
+    if (http_code == 200 || http_code == 201 || http_code == 204 || http_code == 206) return DB_OBJ_OK;
+    if (http_code == 304) return DB_OBJ_NOT_MODIFIED;
+    if (http_code == 404) return DB_OBJ_NOT_FOUND;
+    if (http_code == 409 || http_code == 412) return DB_OBJ_CAS_CONFLICT;
+    return DB_OBJ_ERR;
+}
 
 static int connect_tcp_timeout(const char *host, int port, int timeout_ms) {
     char port_str[16];
@@ -253,6 +536,16 @@ static int s3_http_exec(RaftS3HttpClient *c,
         auth_hdr, sizeof(auth_hdr));
     if (rc < 0) return DB_OBJ_ERR;
     int has_auth = (rc > 0) ? 1 : 0;
+
+    if (c->is_https) {
+        return s3_https_exec_curl(c, method, (const char *)curi, (size_t)curi_len,
+                                  amz_date, (const char *)payload_hex,
+                                  (const char *)auth_hdr, has_auth,
+                                  range_hdr, if_match, imlen, if_none_match, inmlen,
+                                  body, blen,
+                                  out_http_status, out_body, out_body_len,
+                                  out_etag, out_etag_len);
+    }
 
     char hdr[4096];
     int hlen = snprintf(
@@ -500,7 +793,15 @@ static int s3_ops_delete(void *ctx, const char *key,
 }
 
 static void s3_ops_destroy(void *ctx) {
-    free(ctx);
+    RaftS3HttpClient *c = (RaftS3HttpClient *)ctx;
+    if (!c) return;
+    if (g_raft_curl.loaded) {
+        for (int i = 0; i < c->curl_pool_len; i++) {
+            if (c->curl_pool[i]) g_raft_curl.easy_cleanup(c->curl_pool[i]);
+        }
+    }
+    pthread_mutex_destroy(&c->curl_mu);
+    free(c);
 }
 
 static const db_object_store_ops g_raft_s3_http_ops = {
@@ -569,21 +870,29 @@ void *raft_s3_http_open_uri(const char *uri,
 
     int32_t is_https = 0;
     int32_t port = 80;
-    if (!endpoint[0]) {
-        free(c);
-        return NULL;
+    int explicit_endpoint = (endpoint[0] != '\0');
+    if (!explicit_endpoint) {
+        /* Standard AWS S3 HTTPS endpoint when endpoint= / AWS_ENDPOINT_URL is omitted */
+        snprintf(endpoint, sizeof(endpoint), "https://s3.%s.amazonaws.com", c->region);
     }
     if (bedrock_s3_parse_endpoint_url((const uint8_t *)endpoint, (uint64_t)strlen(endpoint),
                                       &is_https,
                                       (uint8_t *)c->host, sizeof(c->host),
                                       &port,
-                                      (uint8_t *)c->base_path, sizeof(c->base_path)) != 0 ||
-        is_https != 0) {
+                                      (uint8_t *)c->base_path, sizeof(c->base_path)) != 0) {
         free(c);
         return NULL;
     }
+    c->is_https = (int)is_https;
+    if (c->is_https) {
+        pthread_once(&g_raft_curl_once, raft_curl_init_once);
+        if (!g_raft_curl.loaded) {
+            free(c);
+            return NULL;
+        }
+    }
     c->port = (int)port;
-    c->path_style = ps_set ? (int)ps : 1;
+    c->path_style = ps_set ? (int)ps : (explicit_endpoint ? 1 : 0);
 
     if (!c->path_style) {
         char vhost[256];
@@ -595,7 +904,8 @@ void *raft_s3_http_open_uri(const char *uri,
         memcpy(c->host, vhost, (size_t)vn + 1);
     }
     int is_ipv6 = (strchr(c->host, ':') != NULL);
-    if (c->port == 80) {
+    int std_port = (c->is_https && c->port == 443) || (!c->is_https && c->port == 80);
+    if (std_port) {
         if (is_ipv6) snprintf(c->host_hdr, sizeof(c->host_hdr), "[%s]", c->host);
         else snprintf(c->host_hdr, sizeof(c->host_hdr), "%s", c->host);
     } else {
@@ -606,6 +916,7 @@ void *raft_s3_http_open_uri(const char *uri,
     if (out_prefix && prefix_cap > 0) {
         snprintf(out_prefix, prefix_cap, "%s", prefix);
     }
+    pthread_mutex_init(&c->curl_mu, NULL);
     atomic_init(&c->offline, 0);
     *out_ops = &g_raft_s3_http_ops;
     return c;

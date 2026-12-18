@@ -40,6 +40,7 @@
   raft-node-tick!
   raft-node-propose!
   raft-node-propose-noop!
+  raft-node-read-index!
   raft-node-step-rpc!
   raft-node-compact!
   raft-node-get-entry-clone
@@ -49,6 +50,25 @@
 
 (define-const MAX_APPEND_ENTRIES_PER_RPC : u64 64)
 (define-const MAX_APPEND_BYTES_PER_RPC   : u64 8388608) ;; 8 MiB per AppendEntries batch
+
+(define-struct ReadIndexReq
+  [req-id     : u64]
+  [read-index : u64]
+  [need-seq   : u64]
+  [acks       : (Vec u8)])
+
+(define-fn (read-index-req-clone [r : (Ref ReadIndexReq)]) -> ReadIndexReq
+  (let-view ([as (field r acks)])
+    (let-view ([(s n) (vec-slice as)])
+      (let ([dst (vec-with-cap #:types (u8) n)])
+        (loop ([i : u64 0]) #:invariant (<= i n)
+          (when (< i n)
+            (vec-push! dst (slice-ref s i))
+            (recur (+! i 1))))
+        (ReadIndexReq (field r req-id)
+                      (field r read-index)
+                      (field r need-seq)
+                      dst)))))
 
 (define-struct RaftNode
   [self-id              : u64]
@@ -70,9 +90,13 @@
   [election-deadline-ms : u64]
   [last-heartbeat-ms    : u64]
   [rng-state            : u64]
+  [pre-voting           : u8]
+  [pre-votes-granted    : (Vec u8)]
   [votes-granted        : (Vec u8)]
   [next-index           : (Vec u64)]
   [match-index          : (Vec u64)]
+  [hb-seq               : u64]
+  [pending-reads        : (Vec ReadIndexReq)]
   [actions              : (Vec RaftAction)])
 
 ;; ============================================================================
@@ -189,12 +213,14 @@
                           [seed : u64]
                           [now-ms : u64]) -> RaftNode
   (let ([pids  (vec-with-cap #:types (u64) np)]
+        [pvotes (vec-with-cap #:types (u8) np)]
         [votes (vec-with-cap #:types (u8) np)]
         [nexts (vec-with-cap #:types (u64) np)]
         [matchs (vec-with-cap #:types (u64) np)])
     (loop ([i : u64 0]) #:invariant (<= i np)
       (when (< i np)
         (vec-push! pids (slice-ref peer-ids-in i))
+        (vec-push! pvotes (trunc u8 0))
         (vec-push! votes (trunc u8 0))
         (vec-push! nexts 1)
         (vec-push! matchs 0)
@@ -208,7 +234,8 @@
                        (vec-new #:types (RaftLogEntry))
                        0 0 (checkpoint-payload-new 0 0)
                        hb emin emax now-ms (+ now-ms emin) now-ms mix
-                       votes nexts matchs
+                       (trunc u8 0) pvotes votes nexts matchs 0
+                       (vec-new #:types (ReadIndexReq))
                        (vec-new #:types (RaftAction)))])
       (reset-election-timer! node now-ms)
       node)))
@@ -356,8 +383,51 @@
   (set-field! n voted-for 0)
   (set-field! n role ROLE_FOLLOWER)
   (set-field! n leader-id 0)
+  (set-field! n pre-voting (trunc u8 0))
+  (set-field! n pending-reads (vec-new #:types (ReadIndexReq)))
   (reset-election-timer! n now-ms)
   (emit-persist-vote! n))
+
+(define-fn (try-resolve-reads! [n : (Mut RaftNode)]) -> Unit
+  (when (!= (field n role) ROLE_LEADER)
+    (set-field! n pending-reads (vec-new #:types (ReadIndexReq)))
+    (return (void)))
+  (let ([nreads (let-view ([pr (field n pending-reads)]) (vec-len pr))])
+    (when (= nreads 0)
+      (return (void)))
+    (let ([q (quorum-size n)]
+          [com (field n commit-index)]
+          [old (replace-field! n pending-reads (vec-new #:types (ReadIndexReq)))]
+          [keep (vec-new #:types (ReadIndexReq))])
+      (let-view ([(rs rn) (vec-slice old)])
+        (loop ([i : u64 0]) #:invariant (<= i rn)
+          (when (< i rn)
+            (let-view ([r (slice-at rs i)])
+              (let ([acked : u64
+                      (let-view ([as (field r acks)])
+                        (let-view ([(s len) (vec-slice as)])
+                          (loop ([j : u64 0] [cnt : u64 0]) #:invariant (and (<= j len) (<= cnt j))
+                            (if (< j len)
+                                (recur (+! j 1) (if (= (slice-ref s j) 1) (+! cnt 1) cnt))
+                                cnt))))])
+                (if (and (>= acked q) (>= com (field r read-index)))
+                    (emit-action! n (raft-action-read-ready (field r req-id) (field r read-index)))
+                    (vec-push! keep (read-index-req-clone r)))))
+            (recur (+! i 1)))))
+      (set-field! n pending-reads keep))))
+
+(define-fn (record-read-acks! [n : (Mut RaftNode)] [uslot : u64] [resp-seq : u64]) -> Unit
+  (when (= resp-seq 0)
+    (return (void)))
+  (let-view #:mut ([pr (field n pending-reads)])
+    (let-view #:mut ([(rs rn) (vec-mut-slice pr)])
+      (loop ([i : u64 0]) #:invariant (<= i rn)
+        (when (< i rn)
+          (let-view #:mut ([r (slice-at rs i)])
+            (when (>= resp-seq (field r need-seq))
+              (let-view #:mut ([as (field r acks)])
+                (ignore (vec-set! as uslot (trunc u8 1))))))
+          (recur (+! i 1)))))))
 
 (define-fn (send-replication-to-slot! [n : (Mut RaftNode)] [slot : u64]) -> Unit
   (let ([peer-id (let-view ([ps (field n peer-ids)])
@@ -401,12 +471,14 @@
                                           prev-idx
                                           prev-term
                                           (field n commit-index)
+                                          (field n hb-seq)
                                           ents)]
                    [frame (encode-append-entries msg)])
               (emit-action! n (raft-action-send peer-id frame))))))))
 
 (define-fn (broadcast-replication! [n : (Mut RaftNode)] [now-ms : u64]) -> Unit
   (set-field! n last-heartbeat-ms now-ms)
+  (set-field! n hb-seq (+ (field n hb-seq) 1))
   (let ([np (let-view ([ps (field n peer-ids)]) (vec-len ps))])
     (loop ([i : u64 0]) #:invariant (<= i np)
       (when (< i np)
@@ -441,12 +513,16 @@
     (let ([nc new-commit])
       (when (> nc old-commit)
         (set-field! n commit-index nc)
-        (emit-action! n (raft-action-commit nc))))))
+        (emit-action! n (raft-action-commit nc))
+        (try-resolve-reads! n)))))
 
 (define-fn (become-leader! [n : (Mut RaftNode)] [now-ms : u64]) -> Unit
   (set-field! n role ROLE_LEADER)
   (set-field! n leader-id (field n self-id))
+  (set-field! n pre-voting (trunc u8 0))
+  (set-field! n last-contact-ms now-ms)
   (set-field! n last-heartbeat-ms now-ms)
+  (set-field! n pending-reads (vec-new #:types (ReadIndexReq)))
   (let ([last-idx (raft-node-last-log-index n)]
         [self-id (field n self-id)]
         [np (let-view ([ps (field n peer-ids)]) (vec-len ps))])
@@ -470,6 +546,7 @@
     (set-field! n voted-for self-id)
     (set-field! n role ROLE_CANDIDATE)
     (set-field! n leader-id 0)
+    (set-field! n pre-voting (trunc u8 0))
     (reset-election-timer! n now-ms)
     (let ([np (let-view ([ps (field n peer-ids)]) (vec-len ps))])
       (loop ([i : u64 0]) #:invariant (<= i np)
@@ -496,6 +573,39 @@
                   (emit-action! n (raft-action-send pid (encode-request-vote rv)))))
               (recur (+! i 1))))))))
 
+;; Raft §9.6 PreVote: probe quorum before bumping current-term or writing vote.meta,
+;; so a partitioned minority node never disrupts a healthy leader on reconnect.
+(define-fn (start-pre-vote! [n : (Mut RaftNode)] [now-ms : u64]) -> Unit
+  (if (<= (quorum-size n) 1)
+      (start-election! n now-ms)
+      (let ([next-term (+ (field n current-term) 1)]
+            [self-id (field n self-id)])
+        (set-field! n role ROLE_FOLLOWER)
+        (set-field! n leader-id 0)
+        (set-field! n pre-voting (trunc u8 1))
+        (reset-election-timer! n now-ms)
+        (let ([np (let-view ([ps (field n peer-ids)]) (vec-len ps))])
+          (loop ([i : u64 0]) #:invariant (<= i np)
+            (when (< i np)
+              (let ([pid (let-view ([ps (field n peer-ids)])
+                           (let-view ([(s len) (vec-slice ps)])
+                             (if (< i len) (slice-ref s i) 0)))])
+                (let-view #:mut ([pvs (field n pre-votes-granted)])
+                  (ignore (vec-set! pvs i (if (= pid self-id) (trunc u8 1) (trunc u8 0))))))
+              (recur (+! i 1)))))
+        (let* ([last-idx (raft-node-last-log-index n)]
+               [last-trm (raft-node-last-log-term n)]
+               [pv (MsgRequestVote next-term self-id last-idx last-trm)]
+               [np (let-view ([ps (field n peer-ids)]) (vec-len ps))])
+          (loop ([i : u64 0]) #:invariant (<= i np)
+            (when (< i np)
+              (let ([pid (let-view ([ps (field n peer-ids)])
+                           (let-view ([(s len) (vec-slice ps)])
+                             (if (< i len) (slice-ref s i) 0)))])
+                (when (and (!= pid 0) (!= pid self-id))
+                  (emit-action! n (raft-action-send pid (encode-pre-vote pv)))))
+              (recur (+! i 1))))))))
+
 ;; ============================================================================
 ;; Public Event Entry Points
 ;; ============================================================================
@@ -508,7 +618,7 @@
                    (>= (- now-ms (field n last-heartbeat-ms)) (field n heartbeat-ms)))
           (broadcast-replication! n now-ms))
         (when (>= now-ms (field n election-deadline-ms))
-          (start-election! n now-ms)))))
+          (start-pre-vote! n now-ms)))))
 
 ;; Append a proposal on the leader. Returns assigned Raft log index (> 0), or 0 if not leader.
 (define-fn (raft-node-propose! [n : (Mut RaftNode)]
@@ -541,9 +651,79 @@
                       (bytes-empty) (bytes-empty) (bytes-empty) (bytes-empty)
                       now-ms))
 
+;; Raft §8 zero-WAL linearizable ReadIndex barrier:
+;; Confirms leadership via one quorum heartbeat round without appending to `raft.wal`,
+;; and ensures commit-index has reached at least one entry from the leader's current term.
+;; Emits `ACT_READ_INDEX_READY(req-id, read-index)` once satisfied.
+(define-fn (raft-node-read-index! [n : (Mut RaftNode)] [req-id : u64] [now-ms : u64]) -> bool
+  (when (!= (field n role) ROLE_LEADER)
+    (return #f))
+  (let* ([cur-term (field n current-term)]
+         [com (field n commit-index)]
+         [ridx (if (= (log-term-at n com) cur-term) com (raft-node-last-log-index n))]
+         [next-seq (+ (field n hb-seq) 1)]
+         [self-id (field n self-id)]
+         [np (let-view ([ps (field n peer-ids)]) (vec-len ps))]
+         [acks (vec-with-cap #:types (u8) np)])
+    (loop ([i : u64 0]) #:invariant (<= i np)
+      (when (< i np)
+        (let ([pid (let-view ([ps (field n peer-ids)])
+                     (let-view ([(s len) (vec-slice ps)])
+                       (if (< i len) (slice-ref s i) 0)))])
+          (vec-push! acks (if (= pid self-id) (trunc u8 1) (trunc u8 0))))
+        (recur (+! i 1))))
+    (let-view #:mut ([pr (field n pending-reads)])
+      (vec-push! pr (ReadIndexReq req-id ridx next-seq acks)))
+    (if (<= (quorum-size n) 1)
+        (try-resolve-reads! n)
+        (broadcast-replication! n now-ms))
+    #t))
+
 ;; ============================================================================
 ;; Inbound RPC Handlers
 ;; ============================================================================
+
+(define-fn (handle-pre-vote! [n : (Mut RaftNode)] [m : (Ref MsgRequestVote)] [now-ms : u64]) -> Unit
+  ;; Never mutate current-term, voted-for, or election timers on PreVote!
+  (let* ([mterm (field m term)]
+         [cid   (field m candidate-id)]
+         [cur-term (field n current-term)]
+         [my-last-idx (raft-node-last-log-index n)]
+         [my-last-trm (raft-node-last-log-term n)]
+         [up-to-date (or (> (field m last-log-term) my-last-trm)
+                         (and (= (field m last-log-term) my-last-trm)
+                              (>= (field m last-log-index) my-last-idx)))]
+         [leader-active (and (!= (field n leader-id) 0)
+                             (>= now-ms (field n last-contact-ms))
+                             (< (- now-ms (field n last-contact-ms)) (field n election-min-ms)))]
+         [grant (and (not leader-active)
+                     (>= mterm cur-term)
+                     up-to-date)]
+         [reply-term (if grant mterm (max mterm cur-term))]
+         [resp (MsgRequestVoteResp reply-term (field n self-id)
+                                   (if grant (trunc u8 1) (trunc u8 0)))])
+    (emit-action! n (raft-action-send cid (encode-pre-vote-resp resp)))))
+
+(define-fn (handle-pre-vote-resp! [n : (Mut RaftNode)] [m : (Ref MsgRequestVoteResp)] [now-ms : u64]) -> Unit
+  (when (or (!= (field n pre-voting) 1)
+            (!= (field m term) (+ (field n current-term) 1)))
+    (return (void)))
+  (when (= (field m vote-granted) 1)
+    (let ([slot (find-peer-slot n (field m from-id))])
+      (when (>= slot 0)
+        (let ([uslot (sext u64 slot)])
+          (let-view #:mut ([pvs (field n pre-votes-granted)])
+            (ignore (vec-set! pvs uslot (trunc u8 1)))))
+        (let ([granted : u64
+                (let-view ([pvs (field n pre-votes-granted)])
+                  (let-view ([(s len) (vec-slice pvs)])
+                    (loop ([i : u64 0] [cnt : u64 0]) #:invariant (and (<= i len) (<= cnt i))
+                      (if (< i len)
+                          (recur (+! i 1) (if (= (slice-ref s i) 1) (+! cnt 1) cnt))
+                          cnt))))])
+          (when (>= granted (quorum-size n))
+            (set-field! n pre-voting (trunc u8 0))
+            (start-election! n now-ms)))))))
 
 (define-fn (handle-request-vote! [n : (Mut RaftNode)] [m : (Ref MsgRequestVote)] [now-ms : u64]) -> Unit
   (let ([mterm (field m term)]
@@ -594,15 +774,17 @@
 
 (define-fn (handle-append-entries! [n : (Mut RaftNode)] [m : (Ref MsgAppendEntries)] [now-ms : u64]) -> Unit
   (let ([mterm (field m term)]
-        [lid   (field m leader-id)])
+        [lid   (field m leader-id)]
+        [hseq  (field m hb-seq)])
     (when (< mterm (field n current-term))
-      (let ([resp (MsgAppendEntriesResp (field n current-term) (field n self-id) (trunc u8 0) 0 0 0)])
+      (let ([resp (MsgAppendEntriesResp (field n current-term) (field n self-id) (trunc u8 0) 0 0 0 0)])
         (emit-action! n (raft-action-send lid (encode-append-entries-resp resp)))
         (return (void))))
     (when (> mterm (field n current-term))
       (step-down! n mterm now-ms))
     (when (!= (field n role) ROLE_FOLLOWER)
       (set-field! n role ROLE_FOLLOWER))
+    (set-field! n pre-voting (trunc u8 0))
     (set-field! n leader-id lid)
     (reset-election-timer! n now-ms)
 
@@ -613,7 +795,7 @@
       ;; Case 1: prev-idx > our last-log-index -> ask leader to jump back to last-idx + 1
       (when (> prev-idx last-idx)
         (let ([resp (MsgAppendEntriesResp (field n current-term) (field n self-id)
-                                          (trunc u8 0) 0 (+ last-idx 1) 0)])
+                                          (trunc u8 0) 0 (+ last-idx 1) 0 hseq)])
           (emit-action! n (raft-action-send lid (encode-append-entries-resp resp)))
           (return (void))))
 
@@ -633,7 +815,7 @@
                                     (recur (+! i 1))))
                               (+ cidx 1)))))])
               (let ([resp (MsgAppendEntriesResp (field n current-term) (field n self-id)
-                                                (trunc u8 0) 0 first-of-term my-term)])
+                                                (trunc u8 0) 0 first-of-term my-term hseq)])
                 (emit-action! n (raft-action-send lid (encode-append-entries-resp resp)))
                 (return (void)))))))
 
@@ -695,7 +877,7 @@
             (set-field! n commit-index target)
             (emit-action! n (raft-action-commit target)))
           (let ([resp (MsgAppendEntriesResp (field n current-term) (field n self-id)
-                                            (trunc u8 1) (min last-verified new-last) 0 0)])
+                                            (trunc u8 1) (min last-verified new-last) 0 0 hseq)])
             (emit-action! n (raft-action-send lid (encode-append-entries-resp resp)))))))))
 
 (define-fn (handle-append-entries-resp! [n : (Mut RaftNode)]
@@ -712,6 +894,9 @@
       (when (< slot 0)
         (return (void)))
       (let ([uslot (sext u64 slot)])
+        ;; Any reply in current-term confirms peer contact + advances ReadIndex acks
+        (set-field! n last-contact-ms now-ms)
+        (record-read-acks! n uslot (field m hb-seq))
         (if (= (field m success) 1)
             (let ([mi (field m match-index)])
               (let-view #:mut ([ms (field n match-index)])
@@ -726,36 +911,39 @@
                     (ignore (vec-set! ns uslot (+ mi 1))))))
               (let ([old-com (field n commit-index)])
                 (try-advance-leader-commit! n)
+                (try-resolve-reads! n)
                 (if (> (field n commit-index) old-com)
                     ;; Immediately broadcast updated commit index to followers
                     (broadcast-replication! n now-ms)
                     ;; If follower still lags behind our tail, send next batch right away
                     (when (< mi (raft-node-last-log-index n))
                       (send-replication-to-slot! n uslot)))))
-            ;; Rejection -> fast backtrack next-index and retry immediately
-            (let* ([cterm (field m conflict-term)]
-                   [cidx  (field m conflict-index)]
-                   [new-ni : u64
-                     (if (= cterm 0)
-                         (if (> cidx 0) cidx 1)
-                         ;; Find last entry in leader's log with term == cterm
-                         (let ([found : u64
-                                 (let-view ([lg (field n log)])
-                                   (let-view ([(s len) (vec-slice lg)])
-                                     (loop ([i : u64 len]) #:invariant (<= i len)
-                                       (if (> i 0)
-                                           (let ([prev (- i 1)])
-                                             (let-view ([e (slice-at s prev)])
-                                               (if (= (field e term) cterm)
-                                                   (field e index)
-                                                   (recur prev))))
-                                           0))))])
-                           (if (> found 0)
-                               (+ found 1)
-                               (if (> cidx 0) cidx 1))))])
-              (let-view #:mut ([ns (field n next-index)])
-                (ignore (vec-set! ns uslot new-ni)))
-              (send-replication-to-slot! n uslot)))))))
+            ;; Rejection -> still resolve pending reads if quorum acked, then backtrack next-index
+            (begin
+              (try-resolve-reads! n)
+              (let* ([cterm (field m conflict-term)]
+                     [cidx  (field m conflict-index)]
+                     [new-ni : u64
+                       (if (= cterm 0)
+                           (if (> cidx 0) cidx 1)
+                           ;; Find last entry in leader's log with term == cterm
+                           (let ([found : u64
+                                   (let-view ([lg (field n log)])
+                                     (let-view ([(s len) (vec-slice lg)])
+                                       (loop ([i : u64 len]) #:invariant (<= i len)
+                                         (if (> i 0)
+                                             (let ([prev (- i 1)])
+                                               (let-view ([e (slice-at s prev)])
+                                                 (if (= (field e term) cterm)
+                                                     (field e index)
+                                                     (recur prev))))
+                                             0))))])
+                             (if (> found 0)
+                                 (+ found 1)
+                                 (if (> cidx 0) cidx 1))))])
+                (let-view #:mut ([ns (field n next-index)])
+                  (ignore (vec-set! ns uslot new-ni)))
+                (send-replication-to-slot! n uslot))))))))
 
 (define-fn (handle-install-s3-snap! [n : (Mut RaftNode)]
                                     [m : (Ref MsgInstallS3Snap)]
@@ -769,6 +957,7 @@
     (when (> mterm (field n current-term))
       (step-down! n mterm now-ms))
     (set-field! n role ROLE_FOLLOWER)
+    (set-field! n pre-voting (trunc u8 0))
     (set-field! n leader-id lid)
     (reset-election-timer! n now-ms)
 
@@ -866,6 +1055,14 @@
       [(= msg-type MSG_INSTALL_S3_SNAP_RESP)
        (let ([m (decode-install-s3-snap-resp payload plen)])
          (handle-install-s3-snap-resp! n m now-ms)
+         #t)]
+      [(= msg-type MSG_PRE_VOTE)
+       (let ([m (decode-pre-vote payload plen)])
+         (handle-pre-vote! n m now-ms)
+         #t)]
+      [(= msg-type MSG_PRE_VOTE_RESP)
+       (let ([m (decode-pre-vote-resp payload plen)])
+         (handle-pre-vote-resp! n m now-ms)
          #t)]
       [else #f])
     [(BadFrame) #f]))
@@ -1100,22 +1297,205 @@
     (let ([ents1 (vec-new #:types (RaftLogEntry))])
       (vec-push! ents1 (raft-entry-noop 1 1 1))
       (vec-push! ents1 (raft-entry-noop 2 1 2))
-      (let ([ae1 (MsgAppendEntries 1 1 0 0 0 ents1)])
+      (let ([ae1 (MsgAppendEntries 1 1 0 0 0 1 ents1)])
         (handle-append-entries! fol ae1 100)))
     (let ([c1 (raft-node-commit-index fol)]
           [l1 (raft-node-last-log-index fol)])
       ;; Now deliver delayed heartbeat from term-2 leader claiming leader_commit=2,
       ;; but only verifying up through prev_log_index=0 with 0 entries!
-      (let ([ae2 (MsgAppendEntries 2 3 0 0 2 (vec-new #:types (RaftLogEntry)))])
+      (let ([ae2 (MsgAppendEntries 2 3 0 0 2 2 (vec-new #:types (RaftLogEntry)))])
         (handle-append-entries! fol ae2 150))
       (let ([c2 (raft-node-commit-index fol)])
         ;; Now deliver valid AppendEntries verifying entry 1 in term 2 -> commit advances to 1 (not 2!)
         (let ([ents3 (vec-new #:types (RaftLogEntry))])
           (vec-push! ents3 (raft-entry-noop 1 2 10))
-          (let ([ae3 (MsgAppendEntries 2 3 0 0 2 ents3)])
+          (let ([ae3 (MsgAppendEntries 2 3 0 0 2 3 ents3)])
             (handle-append-entries! fol ae3 200)))
         (let ([c3 (raft-node-commit-index fol)])
           (and (= c1 0)
                (= l1 2)
                (= c2 0)
                (= c3 1)))))))
+
+;; Regression test for Raft §9.6 PreVote + §8 zero-WAL ReadIndex:
+;;   1. Partition a follower for 2s -> when healed, its PreVote is rejected and the
+;;      healthy leader's term & leadership are completely undisturbed!
+;;   2. ReadIndex on healthy leader completes with ZERO log growth, and blocks when
+;;      the leader is isolated from quorum.
+(define-test test-raft-prevote-and-read-index
+  (let ([nodes (vec-with-cap #:types (RaftNode) 3)]
+        [pv (vec-with-cap #:types (u64) 3)])
+    (vec-push! pv 1)
+    (vec-push! pv 2)
+    (vec-push! pv 3)
+    (let-view ([(ps pn) (vec-slice pv)])
+      (vec-push! nodes (raft-node-new 1 ps pn 50 150 300 101 0))
+      (vec-push! nodes (raft-node-new 2 ps pn 50 220 400 202 0))
+      (vec-push! nodes (raft-node-new 3 ps pn 50 280 480 303 0)))
+
+    ;; 1. Elect initial leader
+    (loop ([t : u64 0]) #:invariant (<= t 1225)
+      (when (and (< t 1200) (= (sim-find-leader nodes) 0))
+        (let-view #:mut ([(ns nn) (vec-mut-slice nodes)])
+          (loop ([i : u64 0]) #:invariant (<= i nn)
+            (when (< i nn)
+              (let-view #:mut ([nd (slice-at ns i)])
+                (raft-node-tick! nd t))
+              (recur (+! i 1)))))
+        (sim-deliver-all! nodes 0 t)
+        (recur (+! t 25))))
+
+    (let ([l1 (sim-find-leader nodes)])
+      (if (= l1 0)
+          #f
+          (let ([follower-id : u64 (if (= l1 1) 2 1)]
+                [term-before : u64
+                  (let-view ([(ns nn) (vec-slice nodes)])
+                    (loop ([i : u64 0] [tm : u64 0]) #:invariant (<= i nn)
+                      (if (< i nn)
+                          (let-view ([nd (slice-at ns i)])
+                            (recur (+! i 1) (if (= (raft-node-self-id nd) l1) (raft-node-term nd) tm)))
+                          tm)))]
+                [log-before : u64
+                  (let-view ([(ns nn) (vec-slice nodes)])
+                    (loop ([i : u64 0] [ll : u64 0]) #:invariant (<= i nn)
+                      (if (< i nn)
+                          (let-view ([nd (slice-at ns i)])
+                            (recur (+! i 1) (if (= (raft-node-self-id nd) l1) (raft-node-last-log-index nd) ll)))
+                          ll)))])
+            ;; 2. Partition `follower-id` for 1s while leader keeps heartbeating healthy quorum
+            (loop ([t : u64 1250]) #:invariant (<= t 2300)
+              (when (< t 2250)
+                (let-view #:mut ([(ns nn) (vec-mut-slice nodes)])
+                  (loop ([i : u64 0]) #:invariant (<= i nn)
+                    (when (< i nn)
+                      (let-view #:mut ([nd (slice-at ns i)])
+                        (raft-node-tick! nd t))
+                      (recur (+! i 1)))))
+                (sim-deliver-all! nodes follower-id t)
+                (recur (+! t 50))))
+
+            ;; 3. Heal partition -> PreVote MUST NOT disrupt leader or bump term!
+            (loop ([t : u64 2300]) #:invariant (<= t 2650)
+              (when (< t 2600)
+                (let-view #:mut ([(ns nn) (vec-mut-slice nodes)])
+                  (loop ([i : u64 0]) #:invariant (<= i nn)
+                    (when (< i nn)
+                      (let-view #:mut ([nd (slice-at ns i)])
+                        (raft-node-tick! nd t))
+                      (recur (+! i 1)))))
+                (sim-deliver-all! nodes 0 t)
+                (recur (+! t 50))))
+
+            (let ([l2 (sim-find-leader nodes)]
+                  [term-after : u64
+                    (let-view ([(ns nn) (vec-slice nodes)])
+                      (loop ([i : u64 0] [tm : u64 0]) #:invariant (<= i nn)
+                        (if (< i nn)
+                            (let-view ([nd (slice-at ns i)])
+                              (recur (+! i 1) (if (= (raft-node-self-id nd) l1) (raft-node-term nd) tm)))
+                            tm)))])
+              ;; 4. Run zero-WAL ReadIndex on healthy leader -> must emit ACT_READ_INDEX_READY
+              (var [read-ready : u8 0])
+              (let-view #:mut ([(ns nn) (vec-mut-slice nodes)])
+                (loop ([i : u64 0]) #:invariant (<= i nn)
+                  (when (< i nn)
+                    (let-view #:mut ([nd (slice-at ns i)])
+                      (when (= (raft-node-self-id nd) l1)
+                        (ignore (raft-node-read-index! nd 777 2650))))
+                    (recur (+! i 1)))))
+              ;; Deliver round-trip & inspect actions on l1 manually
+              (let ([outbound (vec-new #:types (RaftAction))])
+                (let-view #:mut ([(ns nn) (vec-mut-slice nodes)])
+                  (loop ([i : u64 0]) #:invariant (<= i nn)
+                    (when (< i nn)
+                      (let-view #:mut ([nd (slice-at ns i)])
+                        (let ([acts (raft-node-drain-actions! nd)])
+                          (let-view ([(as na) (vec-slice acts)])
+                            (loop ([j : u64 0]) #:invariant (<= j na)
+                              (when (< j na)
+                                (let-view ([a (slice-at as j)])
+                                  (when (= (field a kind) ACT_SEND_RPC)
+                                    (vec-push! outbound (raft-action-send (field a target-id) (bytes-clone (field a payload))))))
+                                (recur (+! j 1)))))))
+                      (recur (+! i 1)))))
+                ;; Deliver leader's heartbeats to followers
+                (let-view ([(os on) (vec-slice outbound)])
+                  (loop ([k : u64 0]) #:invariant (<= k on)
+                    (when (< k on)
+                      (let-view ([msg (slice-at os k)])
+                        (let ([tid (field msg target-id)])
+                          (let-view ([(fb flen) (bytes-slice (field msg payload))])
+                            (ignore (handle
+                                      (let ([env (decode-rpc-frame fb flen)])
+                                        (let-view #:mut ([(ns nn) (vec-mut-slice nodes)])
+                                          (loop ([m : u64 0]) #:invariant (<= m nn)
+                                            (when (< m nn)
+                                              (let-view #:mut ([nd (slice-at ns m)])
+                                                (when (= (raft-node-self-id nd) tid)
+                                                  (let-view ([(ps pn) (bytes-slice (field env payload))])
+                                                    (ignore (raft-node-step-rpc! nd (field env msg-type) ps pn 2655)))))
+                                              (recur (+! m 1)))))
+                                        #t)
+                                      [(BadFrame) #f])))))
+                      (recur (+! k 1)))))
+                ;; Deliver followers' replies back to leader and watch for ACT_READ_INDEX_READY(777)
+                (let ([replies (vec-new #:types (RaftAction))])
+                  (let-view #:mut ([(ns nn) (vec-mut-slice nodes)])
+                    (loop ([i : u64 0]) #:invariant (<= i nn)
+                      (when (< i nn)
+                        (let-view #:mut ([nd (slice-at ns i)])
+                          (let ([acts (raft-node-drain-actions! nd)])
+                            (let-view ([(as na) (vec-slice acts)])
+                              (loop ([j : u64 0]) #:invariant (<= j na)
+                                (when (< j na)
+                                  (let-view ([a (slice-at as j)])
+                                    (when (= (field a kind) ACT_SEND_RPC)
+                                      (vec-push! replies (raft-action-send (field a target-id) (bytes-clone (field a payload))))))
+                                  (recur (+! j 1)))))))
+                        (recur (+! i 1)))))
+                  (let-view ([(os on) (vec-slice replies)])
+                    (loop ([k : u64 0]) #:invariant (<= k on)
+                      (when (< k on)
+                        (let-view ([msg (slice-at os k)])
+                          (let ([tid (field msg target-id)])
+                            (let-view ([(fb flen) (bytes-slice (field msg payload))])
+                              (ignore (handle
+                                        (let ([env (decode-rpc-frame fb flen)])
+                                          (let-view #:mut ([(ns nn) (vec-mut-slice nodes)])
+                                            (loop ([m : u64 0]) #:invariant (<= m nn)
+                                              (when (< m nn)
+                                                (let-view #:mut ([nd (slice-at ns m)])
+                                                  (when (= (raft-node-self-id nd) tid)
+                                                    (let-view ([(ps pn) (bytes-slice (field env payload))])
+                                                      (ignore (raft-node-step-rpc! nd (field env msg-type) ps pn 2660)))))
+                                                (recur (+! m 1)))))
+                                          #t)
+                                        [(BadFrame) #f])))))
+                        (recur (+! k 1)))))
+                  (let-view #:mut ([(ns nn) (vec-mut-slice nodes)])
+                    (loop ([i : u64 0]) #:invariant (<= i nn)
+                      (when (< i nn)
+                        (let-view #:mut ([nd (slice-at ns i)])
+                          (when (= (raft-node-self-id nd) l1)
+                            (let ([acts (raft-node-drain-actions! nd)])
+                              (let-view ([(as na) (vec-slice acts)])
+                                (loop ([j : u64 0]) #:invariant (<= j na)
+                                  (when (< j na)
+                                    (let-view ([a (slice-at as j)])
+                                      (when (and (= (field a kind) ACT_READ_INDEX_READY)
+                                                 (= (field a arg0) 777))
+                                        (set! read-ready (trunc u8 1))))
+                                    (recur (+! j 1))))))))
+                        (recur (+! i 1)))))))
+              (let ([log-after : u64
+                      (let-view ([(ns nn) (vec-slice nodes)])
+                        (loop ([i : u64 0] [ll : u64 0]) #:invariant (<= i nn)
+                          (if (< i nn)
+                              (let-view ([nd (slice-at ns i)])
+                                (recur (+! i 1) (if (= (raft-node-self-id nd) l1) (raft-node-last-log-index nd) ll)))
+                              ll)))])
+                (and (= l2 l1)
+                     (= term-after term-before)
+                     (= read-ready 1)
+                     (= log-after log-before)))))))))

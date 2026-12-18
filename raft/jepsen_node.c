@@ -63,7 +63,6 @@ typedef struct NodeApp {
     pthread_mutex_t  eng_mu;
     db_engine       *eng;
     int              schema_ready;
-    pthread_mutex_t  sql_mu; /* serializes local write-txns cleanly alongside sync_linearizable */
 } NodeApp;
 
 static NodeApp g_app;
@@ -327,18 +326,15 @@ static void handle_op(int cfd, const char *body) {
     int64_t k = get_param(body, "k", ks, sizeof(ks)) ? strtoll(ks, NULL, 10) : 0;
     int64_t k2 = get_param(body, "k2", k2s, sizeof(k2s)) ? strtoll(k2s, NULL, 10) : 0;
 
-    /* Execute as an ACID SQLite transaction on the leader with in-DB `_dedup` table */
-    pthread_mutex_lock(&g_app.sql_mu);
-
+    /* Execute as a real concurrent ACID/SSI SQLite transaction on the leader
+     * with in-DB `_dedup` table (no coarse write lock — stresses MVCC/SSI conflicts!) */
     if (raft_node_sync_linearizable(g_app.raft, g_app.eng, 1200) != 0) {
-        pthread_mutex_unlock(&g_app.sql_mu);
         send_http(cfd, 503, "Service Unavailable", "not-leader");
         return;
     }
 
     db_conn *c = NULL;
     if (db_conn_open(g_app.eng, NULL, &c) != DB_OK) {
-        pthread_mutex_unlock(&g_app.sql_mu);
         send_http(cfd, 503, "Service Unavailable", "conn-failed");
         return;
     }
@@ -346,14 +342,13 @@ static void handle_op(int cfd, const char *body) {
     char *reply = (char *)malloc(65536);
     if (!reply) {
         db_conn_close(c);
-        pthread_mutex_unlock(&g_app.sql_mu);
         send_http(cfd, 500, "Internal Server Error", "oom");
         return;
     }
     reply[0] = '\0';
 
     int ok = 0;
-    for (int attempt = 0; attempt < 16; attempt++) {
+    for (int attempt = 0; attempt < 32; attempt++) {
         if (!raft_node_is_leader(g_app.raft)) break;
 
         if (db_begin(c, DB_READ_WRITE) != DB_OK) {
@@ -401,7 +396,6 @@ static void handle_op(int cfd, const char *body) {
             db_rollback(c);
             free(reply);
             db_conn_close(c);
-            pthread_mutex_unlock(&g_app.sql_mu);
             send_http(cfd, 400, "Bad Request", "unknown f");
             return;
         }
@@ -412,7 +406,7 @@ static void handle_op(int cfd, const char *body) {
             db_rollback(c);
             int upd = 0;
             (void)db_engine_sync_remote(g_app.eng, &upd);
-            sleep_ms(3);
+            sleep_ms(1 + (attempt % 5));
             continue;
         }
 
@@ -434,10 +428,14 @@ static void handle_op(int cfd, const char *body) {
         int drc = db_exec(c, ins, &derr);
         free(ins);
         if (drc != DB_OK) {
-            fprintf(stderr, "dedup insert failed rc=%d err=%s\n", drc, derr ? derr : db_errmsg(c));
-            fflush(stderr);
             if (derr) sqlite3_free(derr);
             db_rollback(c);
+            if (drc == DB_CONFLICT) {
+                int upd = 0;
+                (void)db_engine_sync_remote(g_app.eng, &upd);
+                sleep_ms(1 + (attempt % 5));
+                continue;
+            }
             break;
         }
 
@@ -446,21 +444,20 @@ static void handle_op(int cfd, const char *body) {
             ok = 1;
             break;
         }
-        fprintf(stderr, "db_commit failed rc=%d attempt=%d err=%s\n", crc, attempt, db_errmsg(c));
-        fflush(stderr);
         db_rollback(c);
         if (crc == DB_CONFLICT) {
             int upd = 0;
             (void)db_engine_sync_remote(g_app.eng, &upd);
-            sleep_ms(3);
+            sleep_ms(1 + (attempt % 5));
             continue;
         }
+        fprintf(stderr, "db_commit failed rc=%d attempt=%d err=%s\n", crc, attempt, db_errmsg(c));
+        fflush(stderr);
         /* Commit failed (lost leadership / partition / timeout) -> return 503 for client retry with same id */
         break;
     }
 
     db_conn_close(c);
-    pthread_mutex_unlock(&g_app.sql_mu);
 
     if (ok) {
         send_http(cfd, 200, "OK", reply);
@@ -629,7 +626,6 @@ int main(int argc, char **argv) {
     memset(&g_app, 0, sizeof(g_app));
     snprintf(g_app.prefix, sizeof(g_app.prefix), "%s", prefix);
     pthread_mutex_init(&g_app.eng_mu, NULL);
-    pthread_mutex_init(&g_app.sql_mu, NULL);
 
     RaftPeerAddr peers[9];
     for (size_t i = 0; i < n_nodes; i++) {

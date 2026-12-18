@@ -53,6 +53,10 @@
   decode-request-vote
   encode-request-vote-resp
   decode-request-vote-resp
+  encode-pre-vote
+  decode-pre-vote
+  encode-pre-vote-resp
+  decode-pre-vote-resp
   encode-append-entries
   decode-append-entries
   encode-append-entries-resp
@@ -445,6 +449,7 @@
   [prev-log-index : u64]
   [prev-log-term  : u64]
   [leader-commit  : u64]
+  [hb-seq         : u64]
   [entries        : (Vec RaftLogEntry)])
 
 (define-struct MsgAppendEntriesResp #:layout c
@@ -453,7 +458,8 @@
   [success        : u8]
   [match-index    : u64]
   [conflict-index : u64]
-  [conflict-term  : u64])
+  [conflict-term  : u64]
+  [hb-seq         : u64])
 
 (define-struct MsgInstallS3Snap
   [term       : u64]
@@ -504,7 +510,7 @@
     (when (or (!= magic MAGIC_RPC)
               (!= ver PROTO_VERSION)
               (= mtype 0)
-              (> mtype MSG_INSTALL_S3_SNAP_RESP)
+              (> mtype MSG_PRE_VOTE_RESP)
               (> plen MAX_RPC_FRAME_BYTES))
       (perform BadFrame))
     (when (!= n (+! 16 plen))
@@ -575,7 +581,7 @@
           (when (or (!= magic MAGIC_RPC)
                     (!= ver PROTO_VERSION)
                     (= mtype 0)
-                    (> mtype MSG_INSTALL_S3_SNAP_RESP)
+                    (> mtype MSG_PRE_VOTE_RESP)
                     (> plen MAX_RPC_FRAME_BYTES))
             (perform BadFrame))
           (let ([flen (+! 16 plen)])
@@ -625,15 +631,39 @@
                       (load-be u64 s 8)
                       (slice-ref s 16)))
 
+(define-fn (encode-pre-vote [m : (Ref MsgRequestVote)]) -> Bytes
+  (let ([p (bytes-with-cap 32)])
+    (bytes-push-be-u64! p (field m term))
+    (bytes-push-be-u64! p (field m candidate-id))
+    (bytes-push-be-u64! p (field m last-log-index))
+    (bytes-push-be-u64! p (field m last-log-term))
+    (encode-rpc-frame MSG_PRE_VOTE p)))
+
+(define-fn (decode-pre-vote [s : (Ref (Slice u8 n))] [n : u64]) -> MsgRequestVote
+  #:effects (BadFrame)
+  (decode-request-vote s n))
+
+(define-fn (encode-pre-vote-resp [m : (Ref MsgRequestVoteResp)]) -> Bytes
+  (let ([p (bytes-with-cap 17)])
+    (bytes-push-be-u64! p (field m term))
+    (bytes-push-be-u64! p (field m from-id))
+    (bytes-push! p (field m vote-granted))
+    (encode-rpc-frame MSG_PRE_VOTE_RESP p)))
+
+(define-fn (decode-pre-vote-resp [s : (Ref (Slice u8 n))] [n : u64]) -> MsgRequestVoteResp
+  #:effects (BadFrame)
+  (decode-request-vote-resp s n))
+
 (define-fn (encode-append-entries [m : (Ref MsgAppendEntries)]) -> Bytes
   (let-view ([ents (field m entries)])
     (let-view ([(sl cnt) (vec-slice ents)])
-      (let ([p (bytes-with-cap (+ 44 (* cnt 64)))])
+      (let ([p (bytes-with-cap (+ 52 (* cnt 64)))])
         (bytes-push-be-u64! p (field m term))
         (bytes-push-be-u64! p (field m leader-id))
         (bytes-push-be-u64! p (field m prev-log-index))
         (bytes-push-be-u64! p (field m prev-log-term))
         (bytes-push-be-u64! p (field m leader-commit))
+        (bytes-push-be-u64! p (field m hb-seq))
         (bytes-push-be-u32! p (trunc u32 cnt))
         (loop ([i : u64 0]) #:invariant (<= i cnt)
           (when (< i cnt)
@@ -650,6 +680,7 @@
          [prev-idx (read-u64-be! s n pos)]
          [prev-trm (read-u64-be! s n pos)]
          [lcommit  (read-u64-be! s n pos)]
+         [hb-seq   (read-u64-be! s n pos)]
          [cnt      (zext u64 (read-u32-be! s n pos))])
     (when (> cnt 65536)
       (perform BadFrame))
@@ -661,28 +692,30 @@
       (let ([end-p (deref pos)])
         (when (!= end-p n)
           (perform BadFrame)))
-      (MsgAppendEntries term leader prev-idx prev-trm lcommit ents))))
+      (MsgAppendEntries term leader prev-idx prev-trm lcommit hb-seq ents))))
 
 (define-fn (encode-append-entries-resp [m : (Ref MsgAppendEntriesResp)]) -> Bytes
-  (let ([p (bytes-with-cap 41)])
+  (let ([p (bytes-with-cap 49)])
     (bytes-push-be-u64! p (field m term))
     (bytes-push-be-u64! p (field m from-id))
     (bytes-push! p (field m success))
     (bytes-push-be-u64! p (field m match-index))
     (bytes-push-be-u64! p (field m conflict-index))
     (bytes-push-be-u64! p (field m conflict-term))
+    (bytes-push-be-u64! p (field m hb-seq))
     (encode-rpc-frame MSG_APPEND_ENTRIES_RESP p)))
 
 (define-fn (decode-append-entries-resp [s : (Ref (Slice u8 n))] [n : u64]) -> MsgAppendEntriesResp
   #:effects (BadFrame)
-  (when (!= n 41)
+  (when (!= n 49)
     (perform BadFrame))
   (MsgAppendEntriesResp (load-be u64 s 0)
                         (load-be u64 s 8)
                         (slice-ref s 16)
                         (load-be u64 s 17)
                         (load-be u64 s 25)
-                        (load-be u64 s 33)))
+                        (load-be u64 s 33)
+                        (load-be u64 s 41)))
 
 (define-fn (encode-install-s3-snap [m : (Ref MsgInstallS3Snap)]) -> Bytes
   (let* ([cp-bytes (encode-checkpoint-payload (field m checkpoint))]
@@ -816,7 +849,7 @@
 (define-test test-rpc-framer-streaming
   (let* ([rv (MsgRequestVote 3 2 10 2)]
          [f1 (encode-request-vote rv)]
-         [ar (MsgAppendEntriesResp 3 2 (trunc u8 1) 10 0 0)]
+         [ar (MsgAppendEntriesResp 3 2 (trunc u8 1) 10 0 0 77)]
          [f2 (encode-append-entries-resp ar)]
          [stream (bytes-with-cap 128)])
     (bytes-append! stream f1)
@@ -843,7 +876,7 @@
                                                    (if (and (= (field m term) 3) (= (field m last-log-index) 10)) 1 99)))
                                                (let-view ([(ps pn) (bytes-slice (field env payload))])
                                                  (let ([m (decode-append-entries-resp ps pn)])
-                                                   (if (and (= (field m from-id) 2) (= (field m match-index) 10)) 1 99)))))
+                                                   (if (and (= (field m from-id) 2) (= (field m match-index) 10) (= (field m hb-seq) 77)) 1 99)))))
                                          [(IncompleteFrame) 0]
                                          [(BadFrame) 99])])
                               (recur (+! i 1) (+ cnt (zext u64 got)))))))
