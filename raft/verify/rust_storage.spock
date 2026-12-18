@@ -1,0 +1,161 @@
+// Pure-Rust OpenRaft 0.9.26 storage durability model:
+// - Atomic vote.json (total-order Vote { term, node_id, committed })
+// - raft.wal torn-tail truncation vs mid-WAL corruption fail-closed
+// - Snapshot -> meta.json (last_purged) -> raft.wal purge ordering
+// Sources:
+//   raft/src/storage.rs (DurableLogStore::open, save_vote, append, purge)
+//   raft/src/fsm.rs (InnerState::new, build_snapshot, install_snapshot)
+
+const META_BEFORE_WAL_PURGE: Bool;
+const RECOVER_TORN_TAIL: Bool;
+const FAIL_CLOSED_MID_CORRUPT: Bool;
+
+type TailState = | Clean | TornUnsynced | MidCorrupt
+
+struct State {
+    // Highest durable log index in raft.wal (0..=3)
+    wal_min: 0..=3,
+    wal_max: 0..=3,
+    committed: 0..=3,
+    snap_idx: 0..=3,
+    meta_purged: 0..=3,
+    tail: TailState,
+    // Fault/safety flags
+    log_hole: Bool,
+    bricked_on_torn_tail: Bool,
+    accepted_corrupt_mid: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            wal_min: 0,
+            wal_max: 0,
+            committed: 0,
+            snap_idx: 0,
+            meta_purged: 0,
+            tail: Clean,
+            log_hole: false,
+            bricked_on_torn_tail: false,
+            accepted_corrupt_mid: false,
+        }
+    }
+
+    action append_synced(self) -> State {
+        require self.tail == Clean && self.wal_max < 3;
+        Self { ..self, wal_max: self.wal_max + 1 }
+    }
+
+    action commit_next(self) -> State {
+        require self.tail == Clean && self.committed < self.wal_max;
+        Self { ..self, committed: self.committed + 1 }
+    }
+
+    // Power cut mid-append before sync_all leaves an uncommitted torn tail.
+    action crash_torn_tail(self) -> State {
+        require self.tail == Clean && self.wal_max < 3;
+        Self { ..self, tail: TornUnsynced }
+    }
+
+    // Disk corruption before EOF.
+    action inject_mid_corrupt(self) -> State {
+        require self.tail == Clean && self.wal_max >= 1;
+        Self { ..self, tail: MidCorrupt }
+    }
+
+    // StateMachine::build_snapshot writes snapshot.json atomically up to committed.
+    action build_snapshot(self) -> State {
+        require self.tail == Clean && self.committed > self.snap_idx;
+        Self { ..self, snap_idx: self.committed }
+    }
+
+    // Purge step 1 (correct): persist meta.json (last_purged = snap_idx) BEFORE rewrite_wal.
+    action purge_meta_first(self) -> State {
+        require META_BEFORE_WAL_PURGE && self.tail == Clean && self.snap_idx > self.meta_purged;
+        Self { ..self, meta_purged: self.snap_idx }
+    }
+
+    action purge_wal_after_meta(self) -> State {
+        require META_BEFORE_WAL_PURGE && self.tail == Clean && self.meta_purged > self.wal_min;
+        Self { ..self, wal_min: self.meta_purged }
+    }
+
+    // Mutant (buggy order): rewrite_wal removes entries BEFORE meta.json persists last_purged.
+    action purge_wal_first_bug(self) -> State {
+        require !META_BEFORE_WAL_PURGE && self.tail == Clean && self.snap_idx > self.wal_min;
+        Self { ..self, wal_min: self.snap_idx }
+    }
+
+    // Reopen checks:
+    // 1. If wal_min > meta_purged, there is a log hole between last_purged and first WAL entry.
+    // 2. Torn unsynced tail must be truncated cleanly (not brick the node).
+    // 3. Mid-WAL corruption must fail closed (never silently accepted).
+    action reopen(self) -> State {
+        let hole = self.wal_min > self.meta_purged;
+        let bricked = self.tail == TornUnsynced && !RECOVER_TORN_TAIL;
+        let bad_mid = self.tail == MidCorrupt && !FAIL_CLOSED_MID_CORRUPT;
+        let next_tail = if self.tail == TornUnsynced && RECOVER_TORN_TAIL { Clean } else { self.tail };
+        Self {
+            ..self,
+            tail: next_tail,
+            log_hole: self.log_hole || hole,
+            bricked_on_torn_tail: self.bricked_on_torn_tail || bricked,
+            accepted_corrupt_mid: self.accepted_corrupt_mid || bad_mid,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.append_synced(),
+            self.commit_next(),
+            self.crash_torn_tail(),
+            self.inject_mid_corrupt(),
+            self.build_snapshot(),
+            self.purge_meta_first(),
+            self.purge_wal_after_meta(),
+            self.purge_wal_first_bug(),
+            self.reopen(),
+            self,
+        }
+    }
+
+    fn no_log_hole(self) -> Bool { !self.log_hole }
+    fn torn_tail_recovers(self) -> Bool { !self.bricked_on_torn_tail }
+    fn mid_corrupt_rejected(self) -> Bool { !self.accepted_corrupt_mid }
+    fn snapshot_covers_purge(self) -> Bool { self.meta_purged <= self.snap_idx }
+}
+
+model rust_storage_safe {
+    const META_BEFORE_WAL_PURGE = true;
+    const RECOVER_TORN_TAIL = true;
+    const FAIL_CLOSED_MID_CORRUPT = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_log_hole,
+        State::torn_tail_recovers,
+        State::mid_corrupt_rejected,
+        State::snapshot_covers_purge,
+    ];
+}
+
+// Negative control 1: rewriting WAL before persisting meta.json causes a log hole on crash.
+model wal_before_meta_bug {
+    ..rust_storage_safe;
+    const META_BEFORE_WAL_PURGE = false;
+    expect = invariant(State::no_log_hole);
+}
+
+// Negative control 2: failing to truncate an unsynced torn WAL tail bricks restart.
+model torn_tail_bricks_bug {
+    ..rust_storage_safe;
+    const RECOVER_TORN_TAIL = false;
+    expect = invariant(State::torn_tail_recovers);
+}
+
+// Negative control 3: accepting mid-WAL corruption silently violates fail-closed recovery.
+model accept_mid_corrupt_mutant {
+    ..rust_storage_safe;
+    const FAIL_CLOSED_MID_CORRUPT = false;
+    expect = invariant(State::mid_corrupt_rejected);
+}

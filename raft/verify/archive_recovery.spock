@@ -1,0 +1,166 @@
+// Exact protocol model of snapshots, asynchronous index-addressed create-only
+// archive publication, stale leader delayed PUTs, bucket outages, offline
+// extract() validation, and full-voter-loss RPO boundary.
+// Sources:
+//   raft/main.go:303-336 (background archive loop, create-only checkpoint-%020d)
+//   raft/archive.go:18-52 (archive.validate, extract)
+//   raft/fsm.go:169-188 (FSM.Snapshot, Restore)
+
+const INDEX_ADDRESSED_CREATE_ONLY: Bool;
+const ALLOW_TOTAL_VOTER_LOSS: Bool;
+
+struct State {
+    // Committed log prefix (0..=3)
+    committed: 0..=3,
+    // Snapshot compacted up to index (0..=3)
+    snap_idx: 0..=3,
+    // Stale leader captured an earlier committed history before being partitioned
+    stale_leader_idx: 0..=3,
+    // Bucket state: set of published checkpoint indices and highest index seen
+    bucket_offline: Bool,
+    archived_indices: Set<1..=3>,
+    latest_checkpoint: 0..=3,
+    // Fault / safety flags
+    checkpoint_rolled_back: Bool,
+    divergent_checkpoint: Bool,
+    voters_alive: Bool,
+    lost_unarchived_ack: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            committed: 0,
+            snap_idx: 0,
+            stale_leader_idx: 0,
+            bucket_offline: false,
+            archived_indices: {},
+            latest_checkpoint: 0,
+            checkpoint_rolled_back: false,
+            divergent_checkpoint: false,
+            voters_alive: true,
+            lost_unarchived_ack: false,
+        }
+    }
+
+    // Leader commits next entry while majority of voters are alive.
+    // Note: commit succeeds even if bucket_offline == true (quorum ACK before archive).
+    action commit_next(self) -> State {
+        require self.voters_alive && self.committed < 3;
+        Self { ..self, committed: self.committed + 1 }
+    }
+
+    // Partitioned old leader remembers an earlier committed prefix to publish later.
+    action stale_leader_capture(self) -> State {
+        require self.voters_alive && self.committed > 0 && self.stale_leader_idx == 0;
+        Self { ..self, stale_leader_idx: self.committed }
+    }
+
+    // Current leader asynchronously publishes checkpoint-<committed>.
+    action publish_current(self) -> State {
+        require self.voters_alive && !self.bucket_offline && self.committed > 0;
+        let idx = self.committed;
+        let next_latest = if idx > self.latest_checkpoint { idx } else { self.latest_checkpoint };
+        Self {
+            ..self,
+            archived_indices: self.archived_indices | {idx},
+            latest_checkpoint: next_latest,
+        }
+    }
+
+    // Delayed PUT from stale leader arrives AFTER a newer leader published a higher index.
+    action publish_stale(self) -> State {
+        require !self.bucket_offline && self.stale_leader_idx > 0;
+        let idx = self.stale_leader_idx;
+        if INDEX_ADDRESSED_CREATE_ONLY {
+            // Create-only checkpoint-%020d: cannot overwrite newer index;
+            // if same index exists, Raft log matching guarantees identical bytes.
+            let next_latest = if idx > self.latest_checkpoint { idx } else { self.latest_checkpoint };
+            Self {
+                ..self,
+                archived_indices: self.archived_indices | {idx},
+                latest_checkpoint: next_latest,
+                stale_leader_idx: 0,
+            }
+        } else {
+            // Mutant: mutable `latest` pointer allows stale leader to roll back checkpoint.
+            let rolled = idx < self.latest_checkpoint;
+            Self {
+                ..self,
+                latest_checkpoint: idx,
+                checkpoint_rolled_back: self.checkpoint_rolled_back || rolled,
+                stale_leader_idx: 0,
+            }
+        }
+    }
+
+    // Local Raft snapshot compaction up to committed index (fsm.go:169-188).
+    action take_snapshot(self) -> State {
+        require self.voters_alive && self.committed > self.snap_idx;
+        Self { ..self, snap_idx: self.committed }
+    }
+
+    // Bucket outage and recovery.
+    action toggle_bucket(self) -> State {
+        Self { ..self, bucket_offline: !self.bucket_offline }
+    }
+
+    // Catastrophic failure outside fault model: ALL voter disks destroyed before archive.
+    action destroy_all_voters(self) -> State {
+        require ALLOW_TOTAL_VOTER_LOSS && self.voters_alive && self.committed > 0;
+        let lost = self.latest_checkpoint < self.committed;
+        Self {
+            ..self,
+            voters_alive: false,
+            lost_unarchived_ack: self.lost_unarchived_ack || lost,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.commit_next(),
+            self.stale_leader_capture(),
+            self.publish_current(),
+            self.publish_stale(),
+            self.take_snapshot(),
+            self.toggle_bucket(),
+            self.destroy_all_voters(),
+            self,
+        }
+    }
+
+    fn no_stale_rollback(self) -> Bool { !self.checkpoint_rolled_back }
+    fn no_divergent_archive(self) -> Bool { !self.divergent_checkpoint }
+    fn archive_bounded_by_commit(self) -> Bool { self.latest_checkpoint <= self.committed }
+    fn snapshot_bounded_by_commit(self) -> Bool { self.snap_idx <= self.committed }
+    fn no_ack_loss(self) -> Bool { !self.lost_unarchived_ack }
+}
+
+model archive_safe {
+    const INDEX_ADDRESSED_CREATE_ONLY = true;
+    const ALLOW_TOTAL_VOTER_LOSS = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_stale_rollback,
+        State::no_divergent_archive,
+        State::archive_bounded_by_commit,
+        State::snapshot_bounded_by_commit,
+        State::no_ack_loss,
+    ];
+}
+
+// Negative control 1: mutable `latest` checkpoint pointer lets stale leader roll back.
+model mutable_latest_mutant {
+    ..archive_safe;
+    const INDEX_ADDRESSED_CREATE_ONLY = false;
+    expect = invariant(State::no_stale_rollback);
+}
+
+// Negative control 2 (explicit fault-model boundary): destroying ALL voter disks
+// before asynchronous archive upload loses the unarchived acknowledged tail.
+model total_voter_loss_boundary {
+    ..archive_safe;
+    const ALLOW_TOTAL_VOTER_LOSS = true;
+    expect = invariant(State::no_ack_loss);
+}

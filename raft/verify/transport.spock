@@ -1,0 +1,201 @@
+// One seed + one learner identity per run; a second identity can race
+// for the one free slot. Both schemes require an authenticated seed and
+// explicit approval. A stale route may reach another legitimate seed.
+const PIN: Bool;
+const BIND: Bool;
+const IMMUTABLE: Bool;
+const MODE: Bool;
+
+type Mode =
+    | IP4
+    | IP6
+    | Iroh
+
+type Key =
+    | Empty
+    | Learner
+    | Other
+
+type Route =
+    | Correct
+    | WrongKey
+    | WrongCluster
+    | OtherMode
+    | Offline
+
+struct State {
+    mode: Mode,
+    route: Route,
+    approved: Key,
+    slot: Key,
+    first: Key,
+    cached: Key,
+    active: Bool,
+    wrong: Bool,
+    delivered: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any m: Mode {
+            State {
+                mode: m,
+                route: Correct,
+                approved: Empty,
+                slot: Empty,
+                first: Empty,
+                cached: Empty,
+                active: false,
+                wrong: false,
+                delivered: false,
+            }
+        }
+    }
+
+    action redirect(self, r: Route) -> State {
+        Self {
+            ..self,
+            route: r,
+        }
+    }
+
+    action approve(self, k: Key) -> State {
+        Self {
+            ..self,
+            approved: k,
+        }
+    }
+
+    fn authenticated(self) -> Bool {
+        self.route != Offline
+        && (!PIN || self.route != WrongKey)
+        && (!BIND || self.route != WrongCluster)
+        && (!MODE || self.route != OtherMode)
+    }
+
+    // Successful conditional create or replay of exactly the same binding.
+    // A lost reply leaves the slot durable but does not populate pair.json.
+    action register(self, k: Key, reply: Bool) -> State {
+        require k != Empty && self.approved == k && self.authenticated();
+        require !IMMUTABLE || self.slot == Empty || self.slot == k;
+        Self {
+            ..self,
+            approved: Empty,
+            slot: k,
+            first: if self.first == Empty { k } else { self.first },
+            cached: if reply && k == Learner { k } else { self.cached },
+            wrong: self.wrong || self.route != Correct,
+        }
+    }
+
+    action restart(self, m: Mode) -> State {
+        require self.cached == Learner && (!MODE || m == self.mode);
+        Self {
+            ..self,
+            active: true,
+            wrong: self.wrong || m != self.mode,
+        }
+    }
+
+    action crash(self) -> State {
+        Self {
+            ..self,
+            active: false,
+        }
+    }
+
+    action rpc(self) -> State {
+        require self.active && self.authenticated();
+        Self {
+            ..self,
+            delivered: true,
+            wrong: self.wrong || self.route != Correct,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any r: Route {
+                self.redirect(r)
+            },
+            any k: Key {
+                self.approve(k)
+            },
+            any k: Key,
+            b: Bool {
+                self.register(k, b)
+            },
+            any m: Mode {
+                self.restart(m)
+            },
+            self.crash(),
+            self.rpc(),
+        }
+    }
+
+    fn trusted(self) -> Bool {
+        !self.wrong
+    }
+
+    fn unique(self) -> Bool {
+        self.slot == self.first
+    }
+
+    fn ipv4(self) -> Bool {
+        self.mode == IP4 && self.delivered
+    }
+
+    fn ipv6(self) -> Bool {
+        self.mode == IP6 && self.delivered
+    }
+
+    fn iroh(self) -> Bool {
+        self.mode == Iroh && self.delivered
+    }
+
+    fn reachable() -> Temporal {
+        possibly(State::ipv4) || possibly(State::ipv6) || possibly(State::iroh)
+    }
+}
+
+model routes {
+    const PIN = true;
+    const BIND = true;
+    const IMMUTABLE = true;
+    const MODE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::trusted,
+        State::unique,
+    ];
+}
+
+model route_witnesses {
+    ..routes;
+    properties = [State::reachable];
+}
+
+model stale_locator {
+    ..routes;
+    const PIN = false;
+    expect = invariant(State::trusted);
+}
+
+model wrong_cluster {
+    ..routes;
+    const BIND = false;
+    expect = invariant(State::trusted);
+}
+
+model duplicate_slot {
+    ..routes;
+    const IMMUTABLE = false;
+    expect = invariant(State::unique);
+}
+
+model mixed_mode {
+    ..routes;
+    const MODE = false;
+    expect = invariant(State::trusted);
+}
