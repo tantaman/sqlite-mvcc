@@ -709,8 +709,8 @@ static void test_mvcc_guardrails(void) {
           "idle session auto-reaped -> 410 SESSION_EXPIRED");
     http_resp_free(&r);
 
-    CHECK(atomic_load(&core->metrics.sessions_expired) >= 1, "sessions_expired metric incremented");
-    CHECK(atomic_load(&core->metrics.sessions_active) == 0, "sessions_active back to 0");
+    CHECK(daemon_core_metric_get(core, DAEMON_METRIC_SESSIONS_EXPIRED) >= 1, "sessions_expired metric incremented");
+    CHECK(daemon_core_metric_get(core, DAEMON_METRIC_SESSIONS_ACTIVE) == 0, "sessions_active back to 0");
 
     /* 2. Row limit guardrail */
     const char *many_rows =
@@ -726,7 +726,7 @@ static void test_mvcc_guardrails(void) {
     CHECK(http_req(port, "POST", "/v1/dbs/default/execute", NULL, slow_sql, &r) == 0
           && r.status == 504 && r.body != NULL && strstr(r.body, "TIMEOUT") != NULL,
           "runaway recursive CTE strictly interrupted with 504 TIMEOUT");
-    CHECK(atomic_load(&core->metrics.timeouts_total) >= 1, "timeouts_total metric incremented");
+    CHECK(daemon_core_metric_get(core, DAEMON_METRIC_TIMEOUTS_TOTAL) >= 1, "timeouts_total metric incremented");
     http_resp_free(&r);
 
     /* Server stays completely responsive afterwards */
@@ -1204,12 +1204,12 @@ static void test_disconnects_backpressure_and_limits(void) {
         }
         /* Wait for workers to finish unwinding interrupted queries */
         for (int wait = 0; wait < 60; wait++) {
-            if (atomic_load(&core->metrics.requests_in_flight) == 0) break;
+            if (daemon_core_metric_get(core, DAEMON_METRIC_REQUESTS_IN_FLIGHT) == 0) break;
             usleep(50 * 1000);
         }
-        CHECK(atomic_load(&core->metrics.requests_in_flight) == 0,
+        CHECK(daemon_core_metric_get(core, DAEMON_METRIC_REQUESTS_IN_FLIGHT) == 0,
               "requests_in_flight returned to 0 after abrupt mid-flight RST disconnects");
-        CHECK(atomic_load(&core->metrics.interrupts_total) >= 1,
+        CHECK(daemon_core_metric_get(core, DAEMON_METRIC_INTERRUPTS_TOTAL) >= 1,
               "watchdog detected mid-query TCP RST and interrupted running query");
 
         /* Slow-reader EAGAIN partial-write backpressure on a ~1.2 MiB response */
@@ -1308,9 +1308,9 @@ static void test_disconnects_backpressure_and_limits(void) {
                   "write LRU db");
             http_resp_free(&r);
         }
-        CHECK(atomic_load(&core->metrics.engines_open) <= 2,
+        CHECK(daemon_core_metric_get(core, DAEMON_METRIC_ENGINES_OPEN) <= 2,
               "max_open_engines strictly capped at 2");
-        CHECK(atomic_load(&core->metrics.engines_evicted) >= 3,
+        CHECK(daemon_core_metric_get(core, DAEMON_METRIC_ENGINES_EVICTED) >= 3,
               "LRU evicted at least 3 idle engines");
         /* Re-reading evicted db lru0 still returns durable row 10 */
         int64_t v0 = 0;
@@ -1342,7 +1342,7 @@ static void test_disconnects_backpressure_and_limits(void) {
             http_req(port, "POST", "/v1/dbs/lru0/execute", NULL, rb, &r);
             http_resp_free(&r);
         }
-        CHECK(atomic_load(&core->metrics.sessions_active) == 0, "all 16 sessions released");
+        CHECK(daemon_core_metric_get(core, DAEMON_METRIC_SESSIONS_ACTIVE) == 0, "all 16 sessions released");
 
         /* max_conns = 3 saturation -> 4th simultaneous connection gets 503 */
         int held[3];

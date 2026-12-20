@@ -5,19 +5,25 @@
 //! `cond`/`when`/`unless`/`ignore`/`min`/`max`/`clamp`), unsafe gating, and
 //! recursive `require` module loading.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::expand::{
-    expand_batch_via_racket_cached, expand_via_racket_cached, find_repo_root,
-    needs_racket_expansion, raw_source_needs_racket, resolve_collection_path,
+    expand_batch_via_racket_cached, expand_via_racket_cached, extract_lang_from_source,
+    find_repo_root, needs_racket_expansion_memo, raw_source_needs_racket, resolve_collection_path,
 };
 use crate::kernel::ast::*;
+use crate::package::{ExportItem, ImportAccess, PackageRegistry};
 use crate::sexpr::{parse_file, Loc, SExpr, SExprKind};
 
 #[derive(Clone, Debug)]
 pub struct ParsedModule {
     pub mod_path: String,
+    pub pkg_name: Option<String>,
+    pub opaque_types: HashSet<String>,
+    pub public_effects: HashSet<String>,
+    pub raw_provides: HashSet<String>,
     pub source_text: String,
     pub was_expanded: bool,
     pub direct_imports: Vec<String>,
@@ -93,6 +99,10 @@ const ATOMIC_ORDER_OPS: &[&str] = &[
     "atomic-store!",
     "atomic-fetch-add!",
     "atomic-fetch-sub!",
+    "atomic-fetch-or!",
+    "atomic-fetch-and!",
+    "atomic-fetch-xor!",
+    "atomic-swap!",
     "atomic-cas!",
     "atomic-ptr-load",
     "atomic-ptr-store!",
@@ -237,6 +247,10 @@ const SAFE_PRIMS: &[&str] = &[
     "atomic-store!",
     "atomic-fetch-add!",
     "atomic-fetch-sub!",
+    "atomic-fetch-or!",
+    "atomic-fetch-and!",
+    "atomic-fetch-xor!",
+    "atomic-swap!",
     "atomic-cas!",
     "atomic-ptr-new",
     "atomic-ptr-load",
@@ -257,6 +271,7 @@ const BUILTIN_VIEWS: &[&str] = &[
     "in-deref",
     "maybe-uninit-deref",
     "static-ref",
+    "slice-lit",
 ];
 
 // CPU feature helpers imported from ast::*
@@ -305,9 +320,14 @@ pub fn load_program_modules_with_overrides(
     let canon = std::fs::canonicalize(entry_path).unwrap_or_else(|_| entry_path.to_path_buf());
     let root_key = canon.to_string_lossy().to_string();
 
+    let mut pkg_reg = PackageRegistry::new();
+
     // Fast pre-scan: find all reachable files needing Racket expansion and batch them
-    // into ONE Racket VM startup instead of N sequential subprocesses.
-    let to_expand = prescan_files_needing_racket(&canon, &repo_root, overrides);
+    // into ONE Racket VM startup instead of N sequential subprocesses, while retaining
+    // already-parsed pure Bedrock files so `load_recursive` parses each file once. Also checks
+    // raw cross-package require boundaries (including macro helpers stripped during expansion).
+    let (to_expand, mut pre_parsed) =
+        prescan_files_needing_racket(&canon, &repo_root, overrides, &mut pkg_reg)?;
     let mut pre_expanded: HashMap<PathBuf, (String, bool)> = if !to_expand.is_empty() {
         expand_batch_via_racket_cached(&to_expand, &repo_root, use_cache)?
             .into_iter()
@@ -318,22 +338,30 @@ pub fn load_program_modules_with_overrides(
     };
     for (p, src) in overrides {
         let pc = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        pre_parsed.remove(&pc);
         pre_expanded.insert(pc, (src.clone(), false));
     }
 
     let mut loaded: HashMap<String, ParsedModule> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
     let mut visiting: HashSet<String> = HashSet::new();
+    let mut macro_memo: HashMap<PathBuf, bool> = HashMap::new();
 
     load_recursive(
         &canon,
         &repo_root,
         use_cache,
+        &mut pkg_reg,
         &mut pre_expanded,
+        &mut pre_parsed,
+        &mut macro_memo,
         &mut loaded,
         &mut order,
         &mut visiting,
     )?;
+
+    // Validate package-level acyclicity and `cone-excludes` across all loaded packages.
+    pkg_reg.validate_loaded_graph(&repo_root, false)?;
 
     let ordered_mods = order
         .into_iter()
@@ -346,7 +374,8 @@ fn prescan_files_needing_racket(
     entry: &Path,
     repo_root: &Path,
     overrides: &HashMap<PathBuf, String>,
-) -> Vec<PathBuf> {
+    pkg_reg: &mut PackageRegistry,
+) -> Result<(Vec<PathBuf>, HashMap<PathBuf, (crate::sexpr::ParsedFile, String)>), String> {
     let entry_canon = std::fs::canonicalize(entry).unwrap_or_else(|_| entry.to_path_buf());
     let mut norm_overrides: HashMap<PathBuf, &str> = HashMap::with_capacity(overrides.len());
     for (p, s) in overrides {
@@ -356,6 +385,8 @@ fn prescan_files_needing_racket(
     let mut visited: HashSet<PathBuf> = HashSet::new();
     let mut queue: Vec<PathBuf> = vec![entry_canon];
     let mut need_racket: Vec<PathBuf> = Vec::new();
+    let mut pre_parsed: HashMap<PathBuf, (crate::sexpr::ParsedFile, String)> = HashMap::new();
+    let mut macro_memo: HashMap<PathBuf, bool> = HashMap::new();
 
     while let Some(p) = queue.pop() {
         let canon = std::fs::canonicalize(&p).unwrap_or(p);
@@ -372,16 +403,32 @@ fn prescan_files_needing_racket(
                 Err(_) => continue,
             }
         };
-        if !is_overridden && raw_source_needs_racket(&raw_src) {
+        if extract_lang_from_source(&raw_src).as_deref() == Some("bedrock/package") {
+            let pkg_name = pkg_reg.load_manifest(&canon)?;
+            let export_paths: Vec<PathBuf> = pkg_reg
+                .get(&pkg_name)
+                .map(|pkg| pkg.exports.iter().map(|ef| pkg.dir.join(&ef.rel_path)).collect())
+                .unwrap_or_default();
+            for ep in export_paths {
+                if ep.is_file() {
+                    queue.push(ep);
+                }
+            }
+            continue;
+        }
+        let raw_needs_rkt = !is_overridden && raw_source_needs_racket(&raw_src);
+        if raw_needs_rkt {
             need_racket.push(canon.clone());
         }
         match parse_file(&canon.to_string_lossy(), &raw_src) {
             Ok(parsed) => {
+                let mut needs_rkt = raw_needs_rkt;
                 if !is_overridden
-                    && !raw_source_needs_racket(&raw_src)
-                    && needs_racket_expansion(&parsed, &canon, repo_root)
+                    && !raw_needs_rkt
+                    && needs_racket_expansion_memo(&parsed, &canon, repo_root, &mut macro_memo)
                 {
                     need_racket.push(canon.clone());
+                    needs_rkt = true;
                 }
                 for f in &parsed.forms {
                     let Some(xs) = f.as_list() else { continue };
@@ -393,13 +440,19 @@ fn prescan_files_needing_racket(
                         collect_req_paths(spec, &canon, repo_root, &mut reqs);
                     }
                     for dep in reqs {
+                        // Enforce cross-package boundaries on raw requires too (catches private
+                        // Racket macro helpers before expansion strips their `require`).
+                        let _ = pkg_reg.check_require_access(&canon, &dep, repo_root)?;
                         queue.push(dep);
                     }
+                }
+                if !needs_rkt && !is_overridden {
+                    pre_parsed.insert(canon, (parsed, raw_src));
                 }
             }
             Err(_) => {
                 if !is_overridden
-                    && !raw_source_needs_racket(&raw_src)
+                    && !raw_needs_rkt
                     && (raw_src.contains("define-syntax") || raw_src.contains("for-syntax"))
                 {
                     need_racket.push(canon.clone());
@@ -407,7 +460,7 @@ fn prescan_files_needing_racket(
             }
         }
     }
-    need_racket
+    Ok((need_racket, pre_parsed))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -675,11 +728,86 @@ impl ImportedSymbols {
     }
 }
 
+fn filter_by_export_items(
+    pkg_name: &str,
+    rel_path: &str,
+    dep_mod: &ParsedModule,
+    items: &[ExportItem],
+) -> Result<ImportedSymbols, String> {
+    let full = ImportedSymbols::from_module(dep_mod);
+    let mut out = ImportedSymbols::new();
+    for item in items {
+        let orig = item.orig_name.as_str();
+        let pub_n = item.public_name.as_str();
+        let mut found = false;
+        if let Some(r) = full.structs.get(orig) {
+            out.structs.insert(pub_n.to_string(), r.clone());
+            found = true;
+        }
+        if let Some(r) = full.unions.get(orig) {
+            out.unions.insert(pub_n.to_string(), r.clone());
+            if !item.opaque && orig == pub_n {
+                for (vk, vv) in &full.variants {
+                    if &vv.0 == r {
+                        out.variants.insert(vk.clone(), vv.clone());
+                    }
+                }
+            }
+            found = true;
+        }
+        if let Some(v) = full.variants.get(orig) {
+            out.variants.insert(pub_n.to_string(), v.clone());
+            found = true;
+        }
+        if let Some(r) = full.effects.get(orig) {
+            out.effects.insert(pub_n.to_string(), r.clone());
+            found = true;
+        }
+        if let Some(r) = full.consts.get(orig) {
+            out.consts.insert(pub_n.to_string(), r.clone());
+            found = true;
+        }
+        if let Some(r) = full.globals.get(orig) {
+            out.globals.insert(pub_n.to_string(), r.clone());
+            found = true;
+        }
+        if let Some(r) = full.dispatch_tables.get(orig) {
+            out.dispatch_tables.insert(pub_n.to_string(), r.clone());
+            found = true;
+        }
+        if let Some(r) = full.fns.get(orig) {
+            out.fns.insert(pub_n.to_string(), r.clone());
+            found = true;
+        }
+        if let Some(r) = full.actors.get(orig) {
+            out.actors.insert(pub_n.to_string(), r.clone());
+            found = true;
+        }
+        if !found {
+            // Phase-1 Racket macros (`define-syntax`) are listed in `(provide ...)` but expanded
+            // away before `bedrockc` sees the core module; allow them when genuinely provided by
+            // an expanded module.
+            if dep_mod.was_expanded && dep_mod.raw_provides.contains(orig) {
+                continue;
+            }
+            return Err(format!(
+                "bedrock [package]: {}: package `{}` exports `{}` from `{}`, but `{}` does not provide `{}`",
+                item.loc, pkg_name, orig, rel_path, rel_path, orig
+            ));
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn load_recursive(
     path: &Path,
     repo_root: &Path,
     use_cache: bool,
+    pkg_reg: &mut PackageRegistry,
     pre_expanded: &mut HashMap<PathBuf, (String, bool)>,
+    pre_parsed: &mut HashMap<PathBuf, (crate::sexpr::ParsedFile, String)>,
+    macro_memo: &mut HashMap<PathBuf, bool>,
     loaded: &mut HashMap<String, ParsedModule>,
     order: &mut Vec<String>,
     visiting: &mut HashSet<String>,
@@ -693,9 +821,11 @@ fn load_recursive(
         return Err(format!("cyclic module require involving {}", key));
     }
 
-    let (parsed, effective_source, was_expanded) = if let Some((expanded_src, we)) =
-        pre_expanded.remove(&canon)
+    let (parsed, effective_source, was_expanded) = if let Some((p, raw_src)) =
+        pre_parsed.remove(&canon)
     {
+        (p, raw_src, false)
+    } else if let Some((expanded_src, we)) = pre_expanded.remove(&canon) {
         let p = parse_file(&key, &expanded_src)?;
         (p, expanded_src, we)
     } else {
@@ -708,7 +838,7 @@ fn load_recursive(
         } else {
             match parse_file(&key, &raw_src) {
                 Ok(p) => {
-                    if needs_racket_expansion(&p, &canon, repo_root) {
+                    if needs_racket_expansion_memo(&p, &canon, repo_root, macro_memo) {
                         let expanded_src = expand_via_racket_cached(&canon, repo_root, use_cache)?;
                         let p2 = parse_file(&key, &expanded_src)?;
                         (p2, expanded_src, true)
@@ -728,6 +858,110 @@ fn load_recursive(
             }
         }
     };
+
+    // `#lang bedrock/package`: load all exported source modules and synthesize a re-export facade!
+    if parsed.lang.as_deref() == Some("bedrock/package") {
+        let pkg_name = pkg_reg.load_manifest(&canon)?;
+        let pkg = pkg_reg.get(&pkg_name).unwrap().clone();
+        let mut direct_imports = Vec::new();
+        let mut reexports = ImportedSymbols::new();
+        let mut provides_set = HashSet::new();
+
+        for ef in &pkg.exports {
+            let src_path = pkg.dir.join(&ef.rel_path);
+            if !src_path.is_file() {
+                return Err(format!(
+                    "bedrock [package]: {}: exported source file `{}` not found in package `{}`",
+                    ef.loc, ef.rel_path, pkg.name
+                ));
+            }
+            // Skip pure Racket macro modules (expanded away at phase 1)
+            if let Ok(raw) = std::fs::read_to_string(&src_path) {
+                if let Some(lang) = extract_lang_from_source(&raw) {
+                    if lang == "racket" || lang.starts_with("racket/") {
+                        continue;
+                    }
+                }
+            }
+            let dep_key = load_recursive(
+                &src_path,
+                repo_root,
+                use_cache,
+                pkg_reg,
+                pre_expanded,
+                pre_parsed,
+                macro_memo,
+                loaded,
+                order,
+                visiting,
+            )?;
+            if !direct_imports.contains(&dep_key) {
+                direct_imports.push(dep_key.clone());
+            }
+            if let Some(dep_mod) = loaded.get(&dep_key) {
+                let filtered = filter_by_export_items(&pkg.name, &ef.rel_path, dep_mod, &ef.items)?;
+                for k in filtered.structs.keys() {
+                    provides_set.insert(k.clone());
+                }
+                for k in filtered.unions.keys() {
+                    provides_set.insert(k.clone());
+                }
+                for k in filtered.variants.keys() {
+                    provides_set.insert(k.clone());
+                }
+                for k in filtered.effects.keys() {
+                    provides_set.insert(k.clone());
+                }
+                for k in filtered.consts.keys() {
+                    provides_set.insert(k.clone());
+                }
+                for k in filtered.globals.keys() {
+                    provides_set.insert(k.clone());
+                }
+                for k in filtered.dispatch_tables.keys() {
+                    provides_set.insert(k.clone());
+                }
+                for k in filtered.fns.keys() {
+                    provides_set.insert(k.clone());
+                }
+                for k in filtered.actors.keys() {
+                    provides_set.insert(k.clone());
+                }
+                reexports.merge(&filtered);
+            }
+        }
+        let mut provides: Vec<String> = provides_set.into_iter().collect();
+        provides.sort();
+        let pm = ParsedModule {
+            mod_path: key.clone(),
+            pkg_name: Some(pkg.name),
+            opaque_types: HashSet::new(),
+            public_effects: HashSet::new(),
+            raw_provides: HashSet::new(),
+            source_text: effective_source,
+            was_expanded: false,
+            direct_imports,
+            provides,
+            provide_all: false,
+            has_unsafe_import: false,
+            reexports,
+            structs: Vec::new(),
+            unions: Vec::new(),
+            effects: Vec::new(),
+            consts: Vec::new(),
+            globals: Vec::new(),
+            dispatch_tables: Vec::new(),
+            fns: Vec::new(),
+            exports_c: Vec::new(),
+            imports_c: Vec::new(),
+            actors: Vec::new(),
+            tests: Vec::new(),
+        };
+        visiting.remove(&key);
+        loaded.insert(key.clone(), pm);
+        order.push(key.clone());
+        return Ok(key);
+    }
 
     // Flatten top-level `(begin ...)` forms
     let mut flat_forms = Vec::new();
@@ -751,6 +985,7 @@ fn load_recursive(
     // Collect requires and provides, and recursively load required bedrock modules
     let mut direct_imports = Vec::new();
     let mut has_unsafe = false;
+    let mut has_bytes_sugar = false;
     let mut provide_specs = Vec::new();
     let mut imp_syms = ImportedSymbols::new();
     let mut imp_by_mod: HashMap<String, ImportedSymbols> = HashMap::new();
@@ -764,12 +999,18 @@ fn load_recursive(
         match head {
             "require" => {
                 for spec in &xs[1..] {
+                    if spec_imports_bytes_sugar(spec) {
+                        has_bytes_sugar = true;
+                    }
                     let req_map = load_req_spec(
                         spec,
                         &canon,
                         repo_root,
                         use_cache,
+                        pkg_reg,
                         pre_expanded,
+                        pre_parsed,
+                        macro_memo,
                         loaded,
                         order,
                         visiting,
@@ -823,6 +1064,11 @@ fn load_recursive(
         }
     }
 
+    if has_unsafe {
+        pkg_reg.check_unsafe_allowed(&canon, repo_root)?;
+    }
+    let owner_pkg_name = pkg_reg.owner_of_file(&canon, repo_root)?;
+
     let mut pm = parse_module_decls(
         &key,
         &canon,
@@ -830,11 +1076,32 @@ fn load_recursive(
         direct_imports,
         &provide_specs,
         has_unsafe,
+        has_bytes_sugar,
         &imp_syms,
         &trans_types,
         &imp_by_mod,
         &decl_forms,
     )?;
+    pm.pkg_name = owner_pkg_name.clone();
+    if let Some(ref pname) = owner_pkg_name {
+        if let Some(pkg) = pkg_reg.get(pname) {
+            for s in &pm.structs {
+                if !pkg.is_type_transparent(&canon, &s.name) {
+                    pm.opaque_types.insert(s.name.clone());
+                }
+            }
+            for u in &pm.unions {
+                if !pkg.is_type_transparent(&canon, &u.name) {
+                    pm.opaque_types.insert(u.name.clone());
+                }
+            }
+            for e in &pm.effects {
+                if pkg.is_symbol_exported(&canon, &e.name) {
+                    pm.public_effects.insert(e.name.clone());
+                }
+            }
+        }
+    }
     pm.source_text = effective_source;
     pm.was_expanded = was_expanded;
 
@@ -844,9 +1111,35 @@ fn load_recursive(
     Ok(key)
 }
 
+fn is_bytes_sugar_str(rel: &str) -> bool {
+    rel == "bedrock/std/bytes-sugar"
+        || rel == "bedrock/std/bytes-sugar.rkt"
+        || rel.ends_with("/bedrock/std/bytes-sugar")
+        || rel.ends_with("/bedrock/std/bytes-sugar.rkt")
+}
+
+fn spec_imports_bytes_sugar(spec: &SExpr) -> bool {
+    match &spec.kind {
+        SExprKind::Str(rel) => is_bytes_sugar_str(rel),
+        SExprKind::Symbol(sym) => sym == "bedrock/std/bytes-sugar",
+        SExprKind::List(xs) => match xs.first().and_then(|x| x.as_sym()) {
+            Some("only-in" | "except-in" | "rename-in" | "file" | "submod") => {
+                xs.get(1).is_some_and(spec_imports_bytes_sugar)
+            }
+            Some("prefix-in") => xs.get(2).is_some_and(spec_imports_bytes_sugar),
+            Some("combine-in") => xs[1..].iter().any(spec_imports_bytes_sugar),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn collect_req_paths(spec: &SExpr, cur_file: &Path, repo_root: &Path, out: &mut Vec<PathBuf>) {
     match &spec.kind {
         SExprKind::Str(rel) => {
+            if is_bytes_sugar_str(rel) {
+                return;
+            }
             let dir = cur_file.parent().unwrap_or_else(|| Path::new("."));
             let p = dir.join(rel);
             if p.is_file() {
@@ -854,7 +1147,11 @@ fn collect_req_paths(spec: &SExpr, cur_file: &Path, repo_root: &Path, out: &mut 
             }
         }
         SExprKind::Symbol(sym) => {
-            if sym == "bedrock/unsafe" || sym == "bedrock/testing" || sym.starts_with("racket") {
+            if sym == "bedrock/unsafe"
+                || sym == "bedrock/testing"
+                || sym == "bedrock/std/bytes-sugar"
+                || sym.starts_with("racket")
+            {
                 return;
             }
             if let Some(p) = resolve_collection_path(sym, repo_root) {
@@ -906,10 +1203,14 @@ fn collect_req_paths(spec: &SExpr, cur_file: &Path, repo_root: &Path, out: &mut 
 
 #[allow(clippy::too_many_arguments)]
 fn load_leaf_req(
+    caller_file: &Path,
     dep_path: &Path,
     repo_root: &Path,
     use_cache: bool,
+    pkg_reg: &mut PackageRegistry,
     pre_expanded: &mut HashMap<PathBuf, (String, bool)>,
+    pre_parsed: &mut HashMap<PathBuf, (crate::sexpr::ParsedFile, String)>,
+    macro_memo: &mut HashMap<PathBuf, bool>,
     loaded: &mut HashMap<String, ParsedModule>,
     order: &mut Vec<String>,
     visiting: &mut HashSet<String>,
@@ -917,14 +1218,21 @@ fn load_leaf_req(
 ) -> Result<HashMap<String, ImportedSymbols>, String> {
     let mut out = HashMap::new();
     let dep_canon = std::fs::canonicalize(dep_path).unwrap_or_else(|_| dep_path.to_path_buf());
-    if !dep_path.is_file() && !pre_expanded.contains_key(&dep_canon) {
+    if !dep_path.is_file()
+        && !pre_expanded.contains_key(&dep_canon)
+        && !pre_parsed.contains_key(&dep_canon)
+    {
         return Ok(out);
     }
+    let access = pkg_reg.check_require_access(caller_file, &dep_canon, repo_root)?;
     let dep_key = load_recursive(
         dep_path,
         repo_root,
         use_cache,
+        pkg_reg,
         pre_expanded,
+        pre_parsed,
+        macro_memo,
         loaded,
         order,
         visiting,
@@ -933,7 +1241,20 @@ fn load_leaf_req(
         direct_imports.push(dep_key.clone());
     }
     if let Some(dep_mod) = loaded.get(&dep_key) {
-        out.insert(dep_key, ImportedSymbols::from_module(dep_mod));
+        let syms = match access {
+            ImportAccess::Internal | ImportAccess::PackageRoot => {
+                ImportedSymbols::from_module(dep_mod)
+            }
+            ImportAccess::PublicEntry(items) => {
+                let tp_name = dep_mod.pkg_name.as_deref().unwrap_or("<pkg>");
+                let rel = pkg_reg
+                    .get(tp_name)
+                    .and_then(|p| p.rel_path_of(&dep_canon))
+                    .unwrap_or_else(|| dep_canon.display().to_string());
+                filter_by_export_items(tp_name, &rel, dep_mod, &items)?
+            }
+        };
+        out.insert(dep_key, syms);
     }
     Ok(out)
 }
@@ -944,7 +1265,10 @@ fn load_req_spec(
     cur_file: &Path,
     repo_root: &Path,
     use_cache: bool,
+    pkg_reg: &mut PackageRegistry,
     pre_expanded: &mut HashMap<PathBuf, (String, bool)>,
+    pre_parsed: &mut HashMap<PathBuf, (crate::sexpr::ParsedFile, String)>,
+    macro_memo: &mut HashMap<PathBuf, bool>,
     loaded: &mut HashMap<String, ParsedModule>,
     order: &mut Vec<String>,
     visiting: &mut HashSet<String>,
@@ -961,13 +1285,20 @@ fn load_req_spec(
                 *has_unsafe = true;
                 return Ok(HashMap::new());
             }
+            if is_bytes_sugar_str(rel) {
+                return Ok(HashMap::new());
+            }
             let dir = cur_file.parent().unwrap_or_else(|| Path::new("."));
             let p = dir.join(rel);
             load_leaf_req(
+                cur_file,
                 &p,
                 repo_root,
                 use_cache,
+                pkg_reg,
                 pre_expanded,
+                pre_parsed,
+                macro_memo,
                 loaded,
                 order,
                 visiting,
@@ -979,15 +1310,22 @@ fn load_req_spec(
                 *has_unsafe = true;
                 return Ok(HashMap::new());
             }
-            if sym == "bedrock/testing" || sym.starts_with("racket") {
+            if sym == "bedrock/testing"
+                || sym == "bedrock/std/bytes-sugar"
+                || sym.starts_with("racket")
+            {
                 return Ok(HashMap::new());
             }
             if let Some(p) = resolve_collection_path(sym, repo_root) {
                 load_leaf_req(
+                    cur_file,
                     &p,
                     repo_root,
                     use_cache,
+                    pkg_reg,
                     pre_expanded,
+                    pre_parsed,
+                    macro_memo,
                     loaded,
                     order,
                     visiting,
@@ -1011,7 +1349,10 @@ fn load_req_spec(
                         cur_file,
                         repo_root,
                         use_cache,
+                        pkg_reg,
                         pre_expanded,
+                        pre_parsed,
+                        macro_memo,
                         loaded,
                         order,
                         visiting,
@@ -1047,7 +1388,10 @@ fn load_req_spec(
                         cur_file,
                         repo_root,
                         use_cache,
+                        pkg_reg,
                         pre_expanded,
+                        pre_parsed,
+                        macro_memo,
                         loaded,
                         order,
                         visiting,
@@ -1073,7 +1417,10 @@ fn load_req_spec(
                         cur_file,
                         repo_root,
                         use_cache,
+                        pkg_reg,
                         pre_expanded,
+                        pre_parsed,
+                        macro_memo,
                         loaded,
                         order,
                         visiting,
@@ -1109,7 +1456,10 @@ fn load_req_spec(
                         cur_file,
                         repo_root,
                         use_cache,
+                        pkg_reg,
                         pre_expanded,
+                        pre_parsed,
+                        macro_memo,
                         loaded,
                         order,
                         visiting,
@@ -1130,7 +1480,10 @@ fn load_req_spec(
                             cur_file,
                             repo_root,
                             use_cache,
+                            pkg_reg,
                             pre_expanded,
+                            pre_parsed,
+                            macro_memo,
                             loaded,
                             order,
                             visiting,
@@ -1147,10 +1500,14 @@ fn load_req_spec(
                     if let Some(s) = xs.get(1).and_then(|x| x.as_str()) {
                         let p = PathBuf::from(s);
                         load_leaf_req(
+                            cur_file,
                             &p,
                             repo_root,
                             use_cache,
+                            pkg_reg,
                             pre_expanded,
+                            pre_parsed,
+                            macro_memo,
                             loaded,
                             order,
                             visiting,
@@ -1168,7 +1525,10 @@ fn load_req_spec(
                                 cur_file,
                                 repo_root,
                                 use_cache,
+                                pkg_reg,
                                 pre_expanded,
+                                pre_parsed,
+                                macro_memo,
                                 loaded,
                                 order,
                                 visiting,
@@ -1331,6 +1691,8 @@ fn eval_provide_spec(
 struct ModParser<'a> {
     mod_path: &'a str,
     has_unsafe: bool,
+    has_bytes_sugar: bool,
+    sugar_counter: Cell<usize>,
     imp: &'a ImportedSymbols,
     trans_types: &'a ImportedSymbols,
     local_structs: HashSet<String>,
@@ -1396,6 +1758,7 @@ fn parse_module_decls(
     direct_imports: Vec<String>,
     provide_specs: &[SExpr],
     has_unsafe_import: bool,
+    has_bytes_sugar: bool,
     imp: &ImportedSymbols,
     trans_types: &ImportedSymbols,
     imp_by_mod: &HashMap<String, ImportedSymbols>,
@@ -1404,6 +1767,8 @@ fn parse_module_decls(
     let mut mp = ModParser {
         mod_path,
         has_unsafe: has_unsafe_import,
+        has_bytes_sugar,
+        sugar_counter: Cell::new(0),
         imp,
         trans_types,
         local_structs: HashSet::new(),
@@ -1701,9 +2066,49 @@ fn parse_module_decls(
     }
     let mut provides: Vec<String> = provides_set.into_iter().collect();
     provides.sort();
+    let mut raw_provides: HashSet<String> = HashSet::new();
+    fn collect_raw_provide_syms(ps: &SExpr, out: &mut HashSet<String>) {
+        match &ps.kind {
+            SExprKind::Symbol(s) => {
+                out.insert(s.clone());
+            }
+            SExprKind::List(pl) => match pl.first().and_then(|x| x.as_sym()) {
+                Some("struct-out") => {
+                    if let Some(s) = pl.get(1).and_then(|x| x.as_sym()) {
+                        out.insert(s.to_string());
+                    }
+                }
+                Some("rename-out") => {
+                    for pair in &pl[1..] {
+                        if let Some(pair_l) = pair.as_list() {
+                            if pair_l.len() == 2 {
+                                if let Some(ext) = pair_l[1].as_sym() {
+                                    out.insert(ext.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                Some("combine-out") => {
+                    for sub in &pl[1..] {
+                        collect_raw_provide_syms(sub, out);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    for ps in provide_specs {
+        collect_raw_provide_syms(ps, &mut raw_provides);
+    }
 
     Ok(ParsedModule {
         mod_path: mod_path.to_string(),
+        pkg_name: None,
+        opaque_types: HashSet::new(),
+        public_effects: HashSet::new(),
+        raw_provides,
         source_text: String::new(),
         was_expanded: false,
         direct_imports,
@@ -3692,35 +4097,42 @@ impl<'a> ModParser<'a> {
                     exprs.push(self.parse_expr(&desugared, pctx)?);
                     break;
                 }
-                if xs.first().and_then(|x| x.as_sym()) == Some("var")
-                    && !pctx.locals.contains_key("var")
-                    && xs.len() >= 2
-                {
-                    let is_stmt_var = xs[1]
-                        .as_list()
-                        .and_then(|b| b.first())
-                        .and_then(|x| x.as_sym())
-                        .is_some();
-                    if is_stmt_var {
-                        let mut vctx = pctx.clone();
-                        let bindings = self.parse_let_bindings(&xs[1..], true, false, &mut vctx)?;
-                        let rest_body = if i + 1 < forms.len() {
-                            self.parse_body(&forms[i + 1..], &mut vctx, &f.loc)?
-                        } else {
-                            Expr::new(ExprKind::Unit, None, f.loc.clone())
-                        };
-                        let let_e = Expr::new(
-                            ExprKind::Let {
-                                bindings,
-                                kind: LetKind::Var,
-                                body: Box::new(rest_body),
-                                drops: Vec::new(),
-                            },
-                            None,
-                            f.loc.clone(),
-                        );
-                        exprs.push(let_e);
-                        break;
+                if let Some(h) = xs.first().and_then(|x| x.as_sym()) {
+                    if matches!(h, "var" | "let" | "let*")
+                        && !pctx.locals.contains_key(h)
+                        && xs.len() >= 2
+                    {
+                        let is_stmt = xs[1]
+                            .as_list()
+                            .and_then(|b| b.first())
+                            .and_then(|x| x.as_sym())
+                            .is_some();
+                        if is_stmt {
+                            let mut vctx = pctx.clone();
+                            let bindings =
+                                self.parse_let_bindings(&xs[1..], true, false, &mut vctx)?;
+                            let rest_body = if i + 1 < forms.len() {
+                                self.parse_body(&forms[i + 1..], &mut vctx, &f.loc)?
+                            } else {
+                                Expr::new(ExprKind::Unit, None, f.loc.clone())
+                            };
+                            let let_e = Expr::new(
+                                ExprKind::Let {
+                                    bindings,
+                                    kind: if h == "var" {
+                                        LetKind::Var
+                                    } else {
+                                        LetKind::Sequential
+                                    },
+                                    body: Box::new(rest_body),
+                                    drops: Vec::new(),
+                                },
+                                None,
+                                f.loc.clone(),
+                            );
+                            exprs.push(let_e);
+                            break;
+                        }
                     }
                 }
             }
@@ -3862,10 +4274,359 @@ impl<'a> ModParser<'a> {
                 })?;
                 Ok(ViewExpr::StaticRef(gref))
             }
+            "slice-lit" if vl.len() == 2 => {
+                let bs = match &vl[1].kind {
+                    SExprKind::Str(s) => s.as_bytes().to_vec(),
+                    SExprKind::Bytes(b) => b.clone(),
+                    _ => {
+                        return Err(format!(
+                            "bedrock [parse]: {}: `slice-lit` expects a string or byte-string literal",
+                            vl[1].loc
+                        ))
+                    }
+                };
+                Ok(ViewExpr::SliceLit(bs))
+            }
             _ => Err(format!(
                 "bedrock [parse]: {}: unknown view form `{}`",
                 x.loc, head
             )),
+        }
+    }
+
+    fn fresh_sugar_sym(&self, prefix: &str) -> String {
+        let n = self.sugar_counter.get();
+        self.sugar_counter.set(n + 1);
+        format!("__bs_{}_{}", prefix, n)
+    }
+
+    fn desugar_bytes_sugar(&self, head: &str, args: &[SExpr], loc: &Loc) -> Result<SExpr, String> {
+        let sym = |s: &str, l: &Loc| SExpr {
+            kind: SExprKind::Symbol(s.to_string()),
+            loc: l.clone(),
+        };
+        let int = |v: i128, l: &Loc| SExpr {
+            kind: SExprKind::Int(v),
+            loc: l.clone(),
+        };
+        let list = |xs: Vec<SExpr>, l: &Loc| SExpr {
+            kind: SExprKind::List(xs),
+            loc: l.clone(),
+        };
+        let literal_bytes = |who: &str, x: &SExpr| -> Result<Vec<u8>, String> {
+            match &x.kind {
+                SExprKind::Str(s) => Ok(s.as_bytes().to_vec()),
+                SExprKind::Bytes(b) => Ok(b.clone()),
+                _ => Err(format!(
+                    "bedrock [parse]: {}: `{}` expected a string or byte-string literal",
+                    x.loc, who
+                )),
+            }
+        };
+        let make_byte_check = |b_id: &SExpr, get_fn: &str, idx: usize, byte_val: u8, ci: bool, l: &Loc| -> SExpr {
+            let get_call = list(vec![sym(get_fn, l), b_id.clone(), int(idx as i128, l)], l);
+            if ci && ((65..=90).contains(&byte_val) || (97..=122).contains(&byte_val)) {
+                let folded = list(vec![sym("bitor", l), get_call, int(32, l)], l);
+                list(vec![sym("=", l), folded, int((byte_val | 32) as i128, l)], l)
+            } else {
+                list(vec![sym("=", l), get_call, int(byte_val as i128, l)], l)
+            }
+        };
+        let make_body_check = |b_id: &SExpr, get_fn: &str, bs: &[u8], ci: bool, l: &Loc| -> SExpr {
+            if bs.len() == 1 {
+                make_byte_check(b_id, get_fn, 0, bs[0], ci, l)
+            } else {
+                let mut xs = Vec::with_capacity(bs.len() + 1);
+                xs.push(sym("and", l));
+                for (i, &bv) in bs.iter().enumerate() {
+                    xs.push(make_byte_check(b_id, get_fn, i, bv, ci, l));
+                }
+                list(xs, l)
+            }
+        };
+        let with_target = |b_expr: &SExpr, build: &mut dyn FnMut(&SExpr) -> SExpr| -> SExpr {
+            if matches!(b_expr.kind, SExprKind::Symbol(_)) {
+                build(b_expr)
+            } else {
+                let tmp = self.fresh_sugar_sym("bytes_val");
+                let tmp_sym = sym(&tmp, loc);
+                let body = build(&tmp_sym);
+                list(
+                    vec![
+                        sym("let", loc),
+                        list(vec![list(vec![tmp_sym, b_expr.clone()], loc)], loc),
+                        body,
+                    ],
+                    loc,
+                )
+            }
+        };
+
+        match head {
+            "bytes-lit" => {
+                if args.len() != 1 {
+                    return Err(format!(
+                        "bedrock [parse]: {}: expected `(bytes-lit \"string\")` or `(bytes-lit #\"bytes\")`",
+                        loc
+                    ));
+                }
+                let bs = literal_bytes("bytes-lit", &args[0])?;
+                let n = bs.len();
+                if n == 0 {
+                    return Ok(list(vec![sym("bytes-empty", loc)], loc));
+                }
+                let lit_loc = &args[0].loc;
+                let sl_id = sym(&self.fresh_sugar_sym("bytes_sl"), loc);
+                let sl_bind = list(
+                    vec![sl_id.clone(), list(vec![sym("slice-lit", loc), args[0].clone()], loc)],
+                    loc,
+                );
+                let call = list(
+                    vec![sym("bytes-from-slice", loc), sl_id, int(n as i128, lit_loc)],
+                    loc,
+                );
+                Ok(list(vec![sym("let-view", loc), list(vec![sl_bind], loc), call], loc))
+            }
+            "bytes-append-lit!" | "bytebuf-append-lit!" => {
+                if args.len() != 2 {
+                    return Err(format!(
+                        "bedrock [parse]: {}: expected `({} buf-expr \"literal\")`",
+                        loc, head
+                    ));
+                }
+                let bs = literal_bytes(head, &args[1])?;
+                let n = bs.len();
+                let lit_loc = &args[1].loc;
+                let append_fn = if head == "bytebuf-append-lit!" {
+                    "bytebuf-append-slice!"
+                } else {
+                    "bytes-append-slice!"
+                };
+                let sl_id = sym(&self.fresh_sugar_sym("lit_sl"), loc);
+                let sl_bind = list(
+                    vec![sl_id.clone(), list(vec![sym("slice-lit", loc), args[1].clone()], loc)],
+                    loc,
+                );
+                let call = list(
+                    vec![sym(append_fn, loc), args[0].clone(), sl_id, int(n as i128, lit_loc)],
+                    loc,
+                );
+                Ok(list(vec![sym("let-view", loc), list(vec![sl_bind], loc), call], loc))
+            }
+            "bytes-eq-lit?" | "bytes-eq-ci-lit?" => {
+                let ci = head == "bytes-eq-ci-lit?";
+                if args.len() != 2 {
+                    return Err(format!(
+                        "bedrock [parse]: {}: expected `({} bytes-expr \"literal\")`",
+                        loc, head
+                    ));
+                }
+                let bs = literal_bytes(head, &args[1])?;
+                let lit_loc = &args[1].loc;
+                Ok(with_target(&args[0], &mut |b_id| {
+                    let len_check = list(
+                        vec![
+                            sym("=", loc),
+                            list(vec![sym("bytes-len", loc), b_id.clone()], loc),
+                            int(bs.len() as i128, lit_loc),
+                        ],
+                        loc,
+                    );
+                    if bs.is_empty() {
+                        len_check
+                    } else {
+                        let mut xs = Vec::with_capacity(bs.len() + 2);
+                        xs.push(sym("and", loc));
+                        xs.push(len_check);
+                        for (i, &bv) in bs.iter().enumerate() {
+                            xs.push(make_byte_check(b_id, "bytes-get", i, bv, ci, lit_loc));
+                        }
+                        list(xs, loc)
+                    }
+                }))
+            }
+            "slice-eq-lit?" | "slice-eq-ci-lit?" => {
+                let ci = head == "slice-eq-ci-lit?";
+                if args.len() != 3 {
+                    return Err(format!(
+                        "bedrock [parse]: {}: expected `({} slice-expr len-expr \"literal\")`",
+                        loc, head
+                    ));
+                }
+                let bs = literal_bytes(head, &args[2])?;
+                let lit_loc = &args[2].loc;
+                let len_expr = &args[1];
+                Ok(with_target(&args[0], &mut |s_id| {
+                    let len_check = list(
+                        vec![sym("=", loc), len_expr.clone(), int(bs.len() as i128, lit_loc)],
+                        loc,
+                    );
+                    if bs.is_empty() {
+                        len_check
+                    } else {
+                        let mut xs = Vec::with_capacity(bs.len() + 2);
+                        xs.push(sym("and", loc));
+                        xs.push(len_check);
+                        for (i, &bv) in bs.iter().enumerate() {
+                            xs.push(make_byte_check(s_id, "slice-ref", i, bv, ci, lit_loc));
+                        }
+                        list(xs, loc)
+                    }
+                }))
+            }
+            "bytes-match" | "bytes-match-ci" | "slice-match" | "slice-match-ci" => {
+                let ci = head.ends_with("-ci");
+                let is_slice = head.starts_with("slice-");
+                let min_args = if is_slice { 3 } else { 2 };
+                if args.len() < min_args {
+                    return Err(format!(
+                        "bedrock [parse]: {}: expected `({} {} [\"lit\" body ...] ... [else default ...])`",
+                        loc,
+                        head,
+                        if is_slice { "slice length" } else { "bytes-expr" }
+                    ));
+                }
+                let b_expr = &args[0];
+                let slice_len = if is_slice { Some(&args[1]) } else { None };
+                let clause_exprs = if is_slice { &args[2..] } else { &args[1..] };
+
+                let wrap_body = |body: &[SExpr], cl_loc: &Loc| -> SExpr {
+                    if body.len() == 1 {
+                        body[0].clone()
+                    } else {
+                        let mut xs = Vec::with_capacity(body.len() + 1);
+                        xs.push(sym("begin", cl_loc));
+                        xs.extend_from_slice(body);
+                        list(xs, cl_loc)
+                    }
+                };
+
+                struct LitEntry<'e> {
+                    bs: Vec<u8>,
+                    pat_loc: &'e Loc,
+                    body: SExpr,
+                    cl_loc: &'e Loc,
+                }
+                let mut entries: Vec<LitEntry<'_>> = Vec::new();
+                let mut default_expr: Option<SExpr> = None;
+
+                for (ci_idx, cl_sexpr) in clause_exprs.iter().enumerate() {
+                    let cl = cl_sexpr.as_list().ok_or_else(|| {
+                        format!(
+                            "bedrock [parse]: {}: expected clause `[pattern body ...]` or `[else body ...]` in `{}`",
+                            cl_sexpr.loc, head
+                        )
+                    })?;
+                    if cl.len() < 2 {
+                        return Err(format!(
+                            "bedrock [parse]: {}: expected clause `[pattern body ...]` or `[else body ...]` in `{}`",
+                            cl_sexpr.loc, head
+                        ));
+                    }
+                    let pat = &cl[0];
+                    let body = wrap_body(&cl[1..], &cl_sexpr.loc);
+                    if matches!(pat.as_sym(), Some("else") | Some("_")) {
+                        if ci_idx + 1 != clause_exprs.len() {
+                            return Err(format!(
+                                "bedrock [parse]: {}: `else` clause must be the final clause in `{}`",
+                                cl_sexpr.loc, head
+                            ));
+                        }
+                        default_expr = Some(body);
+                        break;
+                    }
+                    match &pat.kind {
+                        SExprKind::Str(_) | SExprKind::Bytes(_) => {
+                            entries.push(LitEntry {
+                                bs: literal_bytes(head, pat)?,
+                                pat_loc: &pat.loc,
+                                body,
+                                cl_loc: &cl_sexpr.loc,
+                            });
+                        }
+                        SExprKind::List(pl) if !pl.is_empty() => {
+                            for p in pl {
+                                entries.push(LitEntry {
+                                    bs: literal_bytes(head, p)?,
+                                    pat_loc: &p.loc,
+                                    body: body.clone(),
+                                    cl_loc: &cl_sexpr.loc,
+                                });
+                            }
+                        }
+                        _ => {
+                            return Err(format!(
+                                "bedrock [parse]: {}: expected string/bytes literal or non-empty list of literals in `{}`",
+                                pat.loc, head
+                            ));
+                        }
+                    }
+                }
+                let default_e = default_expr.ok_or_else(|| {
+                    format!(
+                        "bedrock [parse]: {}: missing required `[else default-expr]` clause in `{}`",
+                        loc, head
+                    )
+                })?;
+
+                let get_fn = if is_slice { "slice-ref" } else { "bytes-get" };
+                Ok(with_target(b_expr, &mut |b_id| {
+                    if entries.is_empty() {
+                        if let Some(sl) = slice_len {
+                            return list(vec![sym("begin", loc), sl.clone(), default_e.clone()], loc);
+                        }
+                        return default_e.clone();
+                    }
+                    let mut bucket_order: Vec<usize> = Vec::new();
+                    let mut buckets: HashMap<usize, Vec<&LitEntry<'_>>> = HashMap::new();
+                    for e in &entries {
+                        let l = e.bs.len();
+                        if !buckets.contains_key(&l) {
+                            bucket_order.push(l);
+                        }
+                        buckets.entry(l).or_default().push(e);
+                    }
+                    let len_sym = sym(&self.fresh_sugar_sym("bytes_len"), loc);
+                    let mut outer_cond = Vec::with_capacity(bucket_order.len() + 2);
+                    outer_cond.push(sym("cond", loc));
+                    for l in bucket_order {
+                        let group = &buckets[&l];
+                        let rhs = if l == 0 {
+                            group[0].body.clone()
+                        } else {
+                            let mut inner = Vec::with_capacity(group.len() + 2);
+                            inner.push(sym("cond", loc));
+                            for e in group {
+                                let chk = make_body_check(b_id, get_fn, &e.bs, ci, e.pat_loc);
+                                inner.push(list(vec![chk, e.body.clone()], e.cl_loc));
+                            }
+                            inner.push(list(vec![sym("else", loc), default_e.clone()], loc));
+                            list(inner, loc)
+                        };
+                        outer_cond.push(list(
+                            vec![
+                                list(vec![sym("=", loc), len_sym.clone(), int(l as i128, loc)], loc),
+                                rhs,
+                            ],
+                            loc,
+                        ));
+                    }
+                    outer_cond.push(list(vec![sym("else", loc), default_e.clone()], loc));
+                    let len_init = match slice_len {
+                        Some(sl) => sl.clone(),
+                        None => list(vec![sym("bytes-len", loc), b_id.clone()], loc),
+                    };
+                    list(
+                        vec![
+                            sym("let", loc),
+                            list(vec![list(vec![len_sym, len_init], loc)], loc),
+                            list(outer_cond, loc),
+                        ],
+                        loc,
+                    )
+                }))
+            }
+            _ => unreachable!(),
         }
     }
 
@@ -4162,11 +4923,35 @@ impl<'a> ModParser<'a> {
                     return self.parse_prim(head, args, pctx, loc);
                 }
 
+                if head == "for-slice" || head == "for-vec" {
+                    let desugared =
+                        self.desugar_for_slice_vec(head == "for-vec", args, loc)?;
+                    return self.parse_expr(&desugared, pctx);
+                }
                 if head == "if-let" || head == "when-let" {
                     let desugared = self.desugar_if_when_let(head == "when-let", args, loc)?;
                     return self.parse_expr(&desugared, pctx);
                 }
-                // 3. `with-view` / standalone `use-view` built-in hygienic desugaring
+                // 3. `with-view` / standalone `use-view` / `bytes-sugar` built-in hygienic desugaring
+                if self.has_bytes_sugar
+                    && matches!(
+                        head,
+                        "bytes-lit"
+                            | "bytes-append-lit!"
+                            | "bytebuf-append-lit!"
+                            | "bytes-eq-lit?"
+                            | "bytes-eq-ci-lit?"
+                            | "bytes-match"
+                            | "bytes-match-ci"
+                            | "slice-eq-lit?"
+                            | "slice-eq-ci-lit?"
+                            | "slice-match"
+                            | "slice-match-ci"
+                    )
+                {
+                    let desugared = self.desugar_bytes_sugar(head, args, loc)?;
+                    return self.parse_expr(&desugared, pctx);
+                }
                 if head == "with-view" {
                     let desugared = self.desugar_with_view(args, loc)?;
                     return self.parse_expr(&desugared, pctx);
@@ -4210,33 +4995,60 @@ impl<'a> ModParser<'a> {
                     "void" => Ok(Expr::new(ExprKind::Unit, None, loc.clone())),
                     "begin" => self.parse_body(args, pctx, loc),
                     "let" | "let*" => {
-                        if args.len() < 2 {
+                        if args.is_empty() {
                             return Err(format!(
                                 "bedrock [parse]: {}: `{}` expects bindings and body",
                                 loc, head
                             ));
                         }
-                        let binds = args[0].as_list().ok_or_else(|| {
-                            format!("bedrock [parse]: {}: expected binding list", args[0].loc)
-                        })?;
-                        let seq = head == "let*";
-                        let mut bctx = pctx.clone();
-                        let parsed_bs = self.parse_let_bindings(binds, seq, false, &mut bctx)?;
-                        let body = self.parse_body(&args[1..], &mut bctx, loc)?;
-                        Ok(Expr::new(
-                            ExprKind::Let {
-                                bindings: parsed_bs,
-                                kind: if seq {
-                                    LetKind::Sequential
-                                } else {
-                                    LetKind::Parallel
+                        let is_stmt = args[0]
+                            .as_list()
+                            .and_then(|b| b.first())
+                            .and_then(|x| x.as_sym())
+                            .is_some();
+                        if is_stmt {
+                            let mut bctx = pctx.clone();
+                            let parsed_bs = self.parse_let_bindings(args, true, false, &mut bctx)?;
+                            Ok(Expr::new(
+                                ExprKind::Let {
+                                    bindings: parsed_bs,
+                                    kind: LetKind::Sequential,
+                                    body: Box::new(Expr::new(ExprKind::Unit, None, loc.clone())),
+                                    drops: Vec::new(),
                                 },
-                                body: Box::new(body),
-                                drops: Vec::new(),
-                            },
-                            None,
-                            loc.clone(),
-                        ))
+                                None,
+                                loc.clone(),
+                            ))
+                        } else {
+                            if args.len() < 2 {
+                                return Err(format!(
+                                    "bedrock [parse]: {}: `{}` expects bindings and body",
+                                    loc, head
+                                ));
+                            }
+                            let binds = args[0].as_list().ok_or_else(|| {
+                                format!("bedrock [parse]: {}: expected binding list", args[0].loc)
+                            })?;
+                            let seq = head == "let*";
+                            let mut bctx = pctx.clone();
+                            let parsed_bs =
+                                self.parse_let_bindings(binds, seq, false, &mut bctx)?;
+                            let body = self.parse_body(&args[1..], &mut bctx, loc)?;
+                            Ok(Expr::new(
+                                ExprKind::Let {
+                                    bindings: parsed_bs,
+                                    kind: if seq {
+                                        LetKind::Sequential
+                                    } else {
+                                        LetKind::Parallel
+                                    },
+                                    body: Box::new(body),
+                                    drops: Vec::new(),
+                                },
+                                None,
+                                loc.clone(),
+                            ))
+                        }
                     }
                     "var" => {
                         if args.is_empty() {
@@ -5034,6 +5846,45 @@ impl<'a> ModParser<'a> {
         let local_fn = pctx.locals.get(vhead).cloned();
         if local_fn.is_none() && BUILTIN_VIEWS.contains(&vhead) {
             let view = self.parse_view(&bl[1], pctx)?;
+            if let ViewExpr::SliceLit(ref bs) = view {
+                if raw_names.len() == 2 {
+                    let lit_len = bs.len() as i128;
+                    let mut next_ctx = pctx.clone();
+                    let s_name = next_ctx.bind_fresh(&raw_names[0]);
+                    let n_name = next_ctx.bind_fresh(&raw_names[1]);
+                    let inner =
+                        self.parse_let_view_chain(is_mut, &binds[1..], body_forms, &mut next_ctx, loc)?;
+                    let let_n = Expr::new(
+                        ExprKind::Let {
+                            bindings: vec![LetBinding {
+                                name: n_name,
+                                mode: Mode::Owned,
+                                ty_ann: Some(Type::U64),
+                                init: Expr::new(
+                                    ExprKind::Int(lit_len),
+                                    Some(Type::U64),
+                                    bl[1].loc.clone(),
+                                ),
+                            }],
+                            kind: LetKind::Sequential,
+                            body: Box::new(inner),
+                            drops: Vec::new(),
+                        },
+                        None,
+                        binds[0].loc.clone(),
+                    );
+                    return Ok(Expr::new(
+                        ExprKind::LetView {
+                            is_mut,
+                            names: vec![s_name],
+                            view,
+                            body: Box::new(let_n),
+                        },
+                        None,
+                        binds[0].loc.clone(),
+                    ));
+                }
+            }
             let mut next_ctx = pctx.clone();
             let names: Vec<String> = raw_names.iter().map(|n| next_ctx.bind_fresh(n)).collect();
             let inner = self.parse_let_view_chain(is_mut, &binds[1..], body_forms, &mut next_ctx, loc)?;
@@ -5356,6 +6207,258 @@ impl<'a> ModParser<'a> {
             kind: SExprKind::List(match_items),
             loc: loc.clone(),
         })
+    }
+
+    fn desugar_for_slice_vec(
+        &self,
+        is_vec: bool,
+        args: &[SExpr],
+        loc: &Loc,
+    ) -> Result<SExpr, String> {
+        let who = if is_vec { "for-vec" } else { "for-slice" };
+        let sym = |s: &str, l: &Loc| SExpr {
+            kind: SExprKind::Symbol(s.to_string()),
+            loc: l.clone(),
+        };
+        let kw = |s: &str, l: &Loc| SExpr {
+            kind: SExprKind::Keyword(s.to_string()),
+            loc: l.clone(),
+        };
+        let int = |v: i128, l: &Loc| SExpr {
+            kind: SExprKind::Int(v),
+            loc: l.clone(),
+        };
+        let list = |xs: Vec<SExpr>, l: &Loc| SExpr {
+            kind: SExprKind::List(xs),
+            loc: l.clone(),
+        };
+
+        let mut i = 0usize;
+        let mut is_mut = false;
+        let mut label: Option<(SExpr, Loc)> = None;
+        while i < args.len() {
+            match args[i].as_kw() {
+                Some("mut") => {
+                    is_mut = true;
+                    i += 1;
+                }
+                Some("label") => {
+                    if i + 1 >= args.len() || args[i + 1].as_sym().is_none() {
+                        return Err(format!(
+                            "bedrock [parse]: {}: `{} #:label` expects a symbol",
+                            args[i].loc, who
+                        ));
+                    }
+                    label = Some((args[i + 1].clone(), args[i].loc.clone()));
+                    i += 2;
+                }
+                _ => break,
+            }
+        }
+        let rest = &args[i..];
+        if rest.len() < 2 {
+            return Err(format!(
+                "bedrock [parse]: {}: `{}` expects binding list and body",
+                loc, who
+            ));
+        }
+        let binds = rest[0].as_list().ok_or_else(|| {
+            format!("bedrock [parse]: {}: `{}` expects `([elem ...])`", rest[0].loc, who)
+        })?;
+        if binds.len() != 1 {
+            return Err(format!(
+                "bedrock [parse]: {}: `{}` expects exactly 1 binding",
+                rest[0].loc, who
+            ));
+        }
+        let bl = binds[0].as_list().ok_or_else(|| {
+            format!("bedrock [parse]: {}: malformed `{}` binding", binds[0].loc, who)
+        })?;
+        let body_forms = &rest[1..];
+
+        let (idx_sym, elem_sym, slice_expr, len_expr, vec_wrap): (
+            SExpr,
+            SExpr,
+            SExpr,
+            SExpr,
+            Option<SExpr>,
+        ) = if is_vec {
+            let (idx_s, elem_s, vec_e) = match bl.len() {
+                2 => {
+                    if bl[0].as_sym().is_none() {
+                        return Err(format!(
+                            "bedrock [parse]: {}: `for-vec` element var must be a symbol",
+                            bl[0].loc
+                        ));
+                    }
+                    (sym(&self.fresh_sugar_sym("fv_i"), loc), bl[0].clone(), bl[1].clone())
+                }
+                3 => {
+                    if bl[0].as_sym().is_none() || bl[1].as_sym().is_none() {
+                        return Err(format!(
+                            "bedrock [parse]: {}: `for-vec` index and element vars must be symbols",
+                            binds[0].loc
+                        ));
+                    }
+                    (bl[0].clone(), bl[1].clone(), bl[2].clone())
+                }
+                _ => {
+                    return Err(format!(
+                        "bedrock [parse]: {}: `for-vec` expects `([elem v])` or `([i elem v])`",
+                        binds[0].loc
+                    ));
+                }
+            };
+            let s_id = sym(&self.fresh_sugar_sym("fv_s"), loc);
+            let n_id = sym(&self.fresh_sugar_sym("fv_n"), loc);
+            (idx_s, elem_s, s_id, n_id, Some(vec_e))
+        } else {
+            match bl.len() {
+                3 => {
+                    if bl[0].as_sym().is_none() {
+                        return Err(format!(
+                            "bedrock [parse]: {}: `for-slice` element var must be a symbol",
+                            bl[0].loc
+                        ));
+                    }
+                    (
+                        sym(&self.fresh_sugar_sym("fs_i"), loc),
+                        bl[0].clone(),
+                        bl[1].clone(),
+                        bl[2].clone(),
+                        None,
+                    )
+                }
+                4 => {
+                    if bl[0].as_sym().is_none() || bl[1].as_sym().is_none() {
+                        return Err(format!(
+                            "bedrock [parse]: {}: `for-slice` index and element vars must be symbols",
+                            binds[0].loc
+                        ));
+                    }
+                    (bl[0].clone(), bl[1].clone(), bl[2].clone(), bl[3].clone(), None)
+                }
+                _ => {
+                    return Err(format!(
+                        "bedrock [parse]: {}: `for-slice` expects `([elem s n])` or `([i elem s n])`",
+                        binds[0].loc
+                    ));
+                }
+            }
+        };
+
+        let n_tmp = sym(&self.fresh_sugar_sym("fs_n"), loc);
+        let i_var = sym(&self.fresh_sugar_sym("fs_idx"), loc);
+
+        // (let-view [#:mut] ([elem (slice-at s idx)]) body ...)
+        let mut lv_items = vec![sym("let-view", loc)];
+        if is_mut {
+            lv_items.push(kw("mut", loc));
+        }
+        lv_items.push(list(
+            vec![list(
+                vec![
+                    elem_sym,
+                    list(vec![sym("slice-at", loc), slice_expr.clone(), idx_sym.clone()], loc),
+                ],
+                loc,
+            )],
+            loc,
+        ));
+        lv_items.extend(body_forms.iter().cloned());
+        let elem_lv = list(lv_items, loc);
+
+        // (recur [label])
+        let recur_form = match &label {
+            Some((lbl_s, _)) => list(vec![sym("recur", loc), lbl_s.clone()], loc),
+            None => list(vec![sym("recur", loc)], loc),
+        };
+
+        // (when (< idx n_tmp) (set! i_var (+! idx 1)) elem_lv (recur ...))
+        let when_form = list(
+            vec![
+                sym("when", loc),
+                list(vec![sym("<", loc), idx_sym.clone(), n_tmp.clone()], loc),
+                list(
+                    vec![
+                        sym("set!", loc),
+                        i_var.clone(),
+                        list(vec![sym("+!", loc), idx_sym.clone(), int(1, loc)], loc),
+                    ],
+                    loc,
+                ),
+                elem_lv,
+                recur_form,
+            ],
+            loc,
+        );
+
+        // (let ([idx i_var]) when_form)
+        let snap_let = list(
+            vec![
+                sym("let", loc),
+                list(vec![list(vec![idx_sym, i_var.clone()], loc)], loc),
+                when_form,
+            ],
+            loc,
+        );
+
+        // (loop [lbl] () snap_let)
+        let mut loop_items = vec![sym("loop", loc)];
+        if let Some((lbl_s, _)) = label {
+            loop_items.push(lbl_s);
+        }
+        loop_items.push(list(vec![], loc));
+        loop_items.push(snap_let);
+        let loop_form = list(loop_items, loc);
+
+        // (var ([i_var : u64 0]) loop_form)
+        let var_form = list(
+            vec![
+                sym("var", loc),
+                list(
+                    vec![list(vec![i_var, sym(":", loc), sym("u64", loc), int(0, loc)], loc)],
+                    loc,
+                ),
+                loop_form,
+            ],
+            loc,
+        );
+
+        // (let ([n_tmp : u64 len_expr]) var_form)
+        let core_loop = list(
+            vec![
+                sym("let", loc),
+                list(
+                    vec![list(vec![n_tmp, sym(":", loc), sym("u64", loc), len_expr.clone()], loc)],
+                    loc,
+                ),
+                var_form,
+            ],
+            loc,
+        );
+
+        if let Some(vec_e) = vec_wrap {
+            let view_fn = if is_mut { "vec-mut-slice" } else { "vec-slice" };
+            let mut outer = vec![sym("let-view", loc)];
+            if is_mut {
+                outer.push(kw("mut", loc));
+            }
+            outer.push(list(
+                vec![list(
+                    vec![
+                        list(vec![slice_expr, len_expr], loc),
+                        list(vec![sym(view_fn, loc), vec_e], loc),
+                    ],
+                    loc,
+                )],
+                loc,
+            ));
+            outer.push(core_loop);
+            Ok(list(outer, loc))
+        } else {
+            Ok(core_loop)
+        }
     }
 
     #[inline(never)]

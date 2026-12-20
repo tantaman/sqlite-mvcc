@@ -27,10 +27,10 @@
          bedrock/compiler/driver
          bedrock/model/runtime
          "../sqlite/model-shims.rkt"
-         "../sqlite/bytes.rkt"
-         "../sqlite/cow-format.rkt"
-         "../sqlite/cow-pager.rkt"
-         "../sqlite/mvcc.rkt")
+         "../sqlite/common/bytes.rkt"
+         "../sqlite/format/cow-format.rkt"
+         "../sqlite/storage/cow-pager.rkt"
+         "../sqlite/storage/mvcc.rkt")
 
 (provide run-sqlite-s3-tests)
 
@@ -71,13 +71,13 @@
 
   (printf "\n=== 1. Zero-Unsafe Storage Audit Checks ===\n")
   (for ([rel (in-list '(("bedrock" "std" "sys.rkt")
-                        ("sqlite" "bytes.rkt")
-                        ("sqlite" "cow-format.rkt")
-                        ("sqlite" "branch-format.rkt")
-                        ("sqlite" "cow-pager.rkt")
-                        ("sqlite" "btree.rkt")
-                        ("sqlite" "mvcc.rkt")
-                        ("sqlite" "branch.rkt")))])
+                        ("sqlite" "common" "bytes.rkt")
+                        ("sqlite" "format" "cow-format.rkt")
+                        ("sqlite" "format" "branch-format.rkt")
+                        ("sqlite" "storage" "cow-pager.rkt")
+                        ("sqlite" "storage" "btree.rkt")
+                        ("sqlite" "storage" "mvcc.rkt")
+                        ("sqlite" "storage" "branch.rkt")))])
     (define p (path->string (apply build-path repo-root rel)))
     (define-values (art _deps) (load-module-artifacts p))
     (check-true (format "~a has ZERO unsafe/import-c audit entries" (string-join-path rel))

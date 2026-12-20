@@ -24,6 +24,7 @@ use crate::sha256::sha256_hex;
 pub struct SpecFn {
     pub name: String,
     pub is_export: bool,
+    pub is_lifted_callable: bool,
     pub params: Vec<KParam>,
     pub ret_ty: Type,
     pub abort_effects: Vec<KRef>,
@@ -71,6 +72,71 @@ struct HandlerBinding {
     lifted_fn_name: String,
     cap_params: Vec<KParam>,
     cap_arg_exprs: Vec<Expr>,
+}
+
+/// Deduplicate identical `(var_name, mode, ty)` captures across a set of
+/// `#:call` handlers threaded into a specialized function or dispatch table.
+///
+/// Preserves exact parameter mode and type while collapsing duplicate captures
+/// of the same outer variable across multiple handlers of a `handle` block
+/// into a single parameter/argument slot.
+fn dedup_handler_captures(
+    handler_map: &BTreeMap<KRef, HandlerBinding>,
+) -> (Vec<KParam>, Vec<Expr>, Vec<Vec<usize>>, usize) {
+    let mut dedup_params: Vec<KParam> = Vec::new();
+    let mut dedup_args: Vec<Expr> = Vec::new();
+    let mut cap_sharing: Vec<Vec<usize>> = Vec::with_capacity(handler_map.len());
+    // Merge identical `(var_name, is_by_ptr, ty)` captures; if one handler captures
+    // by `Mut` and another by `Ref`, upgrade the shared slot to `Mut` (both pass
+    // a pointer in LLVM, avoiding duplicate aliasing capture parameters).
+    let mut seen: HashMap<(String, bool, Type), usize> = HashMap::new();
+    let mut total_caps: usize = 0;
+    for hb in handler_map.values() {
+        let mut slots = Vec::with_capacity(hb.cap_params.len());
+        total_caps += hb.cap_params.len();
+        for (cp, arg) in hb.cap_params.iter().zip(hb.cap_arg_exprs.iter()) {
+            let slot = if let ExprKind::Var { name, top_ref: None } = &arg.kind {
+                let is_ptr = matches!(cp.mode, Mode::Ref | Mode::Mut);
+                let key = (name.clone(), is_ptr, cp.ty.clone());
+                if let Some(&idx) = seen.get(&key) {
+                    if cp.mode == Mode::Mut {
+                        dedup_params[idx].mode = Mode::Mut;
+                    }
+                    idx
+                } else {
+                    let idx = dedup_params.len();
+                    dedup_params.push(cp.clone());
+                    dedup_args.push(arg.clone());
+                    seen.insert(key, idx);
+                    idx
+                }
+            } else {
+                let idx = dedup_params.len();
+                dedup_params.push(cp.clone());
+                dedup_args.push(arg.clone());
+                idx
+            };
+            slots.push(slot);
+        }
+        cap_sharing.push(slots);
+    }
+    (dedup_params, dedup_args, cap_sharing, total_caps)
+}
+
+fn format_cap_sharing(cap_sharing: &[Vec<usize>]) -> String {
+    let mut out = String::new();
+    for (i, slots) in cap_sharing.iter().enumerate() {
+        if i > 0 {
+            out.push(';');
+        }
+        for (j, s) in slots.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            out.push_str(&s.to_string());
+        }
+    }
+    out
 }
 
 pub fn mangle_type_key(ty: &Type) -> String {
@@ -292,6 +358,7 @@ fn rename_vars_in_view(v: &ViewExpr, ren: &HashMap<String, String>) -> ViewExpr 
             ViewExpr::MaybeUninitDeref(Box::new(rename_vars_in_expr(t, ren)))
         }
         ViewExpr::StaticRef(r) => ViewExpr::StaticRef(r.clone()),
+        ViewExpr::SliceLit(bs) => ViewExpr::SliceLit(bs.clone()),
         ViewExpr::Alias(t) => ViewExpr::Alias(Box::new(rename_vars_in_expr(t, ren))),
     }
 }
@@ -724,7 +791,7 @@ fn free_vars_ordered(e: &Expr, bound: &HashSet<String>) -> Vec<String> {
             | ViewExpr::InDeref(t)
             | ViewExpr::MaybeUninitDeref(t)
             | ViewExpr::Alias(t) => walk(t, bnd, seen, acc),
-            ViewExpr::StaticRef(_) => {}
+            ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => {}
             ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
                 walk(t, bnd, seen, acc);
                 walk(i, bnd, seen, acc);
@@ -1009,6 +1076,7 @@ struct ActiveFrame {
     type_args: Vec<Type>,
     closure_key: Vec<(String, String)>,
     handler_key: Vec<(KRef, String)>,
+    handler_sharing: Vec<Vec<usize>>,
     callee_active_retags: HashSet<KRef>,
 }
 
@@ -1142,6 +1210,7 @@ impl Specializer {
             structs: &self.struct_by_ref,
             unions: &self.union_by_ref,
             ptr_size: self.ptr_size,
+            cache: None,
         }
     }
 
@@ -1397,7 +1466,7 @@ impl Specializer {
                     | ViewExpr::InDeref(t)
                     | ViewExpr::MaybeUninitDeref(t)
                     | ViewExpr::Alias(t) => out.extend(self.expr_may_aborts(t, handled, active_stack, self_fn)),
-                    ViewExpr::StaticRef(_) => {}
+                    ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => {}
                     ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
                         out.extend(self.expr_may_aborts(t, handled, active_stack, self_fn));
                         out.extend(self.expr_may_aborts(i, handled, active_stack, self_fn));
@@ -1654,6 +1723,10 @@ impl Specializer {
                 let (_, g) = self.resolve_global_ref(gref)?;
                 Ok(vec![(Mode::Ref, g.ty)])
             }
+            ViewExpr::SliceLit(bs) => Ok(vec![(
+                Mode::Ref,
+                Type::Slice(Box::new(Type::U8), Box::new(Ix::Lit(bs.len() as i128, 64))),
+            )]),
             ViewExpr::Alias(target) => {
                 let tty = target.ty_ref().subst_types(tenv);
                 Ok(vec![(mode, tty)])
@@ -2053,6 +2126,10 @@ impl Specializer {
                         out.push(':');
                         out.push_str(&r.name);
                     }
+                    ViewExpr::SliceLit(bs) => {
+                        out.push_str("SL:");
+                        out.push_str(&sha256_hex(bs));
+                    }
                     ViewExpr::Alias(t) => { out.push_str("AL:"); self.canon_expr(t, env, next_id, cur_mod, out); }
                 }
                 let mut e2 = env.clone();
@@ -2421,6 +2498,7 @@ impl Specializer {
         self.spec_fns.push(SpecFn {
             name: lifted_name.clone(),
             is_export: false,
+            is_lifted_callable: true,
             params: all_params,
             ret_ty: conc_ret,
             abort_effects: Vec::new(),
@@ -2454,6 +2532,8 @@ impl Specializer {
             .iter()
             .map(|(ek, hb)| (ek.clone(), hb.lifted_fn_name.clone()))
             .collect();
+        let (dedup_params, _dedup_args, cap_sharing, total_caps) =
+            dedup_handler_captures(handler_map);
 
         let mut spec_key = format!("{}|", ref_sort_key(fn_ref));
         for ta in type_args {
@@ -2467,6 +2547,10 @@ impl Specializer {
         spec_key.push('|');
         for (k, v) in &handler_key {
             spec_key.push_str(&format!("{}={},", ref_sort_key(k), v));
+        }
+        if dedup_params.len() < total_caps {
+            spec_key.push_str("|s=");
+            spec_key.push_str(&format_cap_sharing(&cap_sharing));
         }
 
         if let Some(existing) = self.spec_memo.get(&spec_key) {
@@ -2482,7 +2566,10 @@ impl Specializer {
                         decl.loc, decl.name
                     ));
                 }
-                if frame.closure_key != closure_key || frame.handler_key != handler_key {
+                if frame.closure_key != closure_key
+                    || frame.handler_key != handler_key
+                    || frame.handler_sharing != cap_sharing
+                {
                     return Err(format!(
                         "bedrock [specialize]: {}: non-terminating closure/handler specialization in recursive `{}`",
                         decl.loc, decl.name
@@ -2603,6 +2690,7 @@ impl Specializer {
             type_args: type_args.to_vec(),
             closure_key,
             handler_key,
+            handler_sharing: cap_sharing.clone(),
             callee_active_retags: callee_active_retags.clone(),
         });
 
@@ -2670,27 +2758,34 @@ impl Specializer {
             }
         }
 
+        let mut slot_params: Vec<KParam> = Vec::with_capacity(dedup_params.len());
+        let mut slot_exprs: Vec<Expr> = Vec::with_capacity(dedup_params.len());
+        for cp in &dedup_params {
+            let gn = fresh_cap(&cp.name);
+            slot_params.push(KParam {
+                name: gn.clone(),
+                mode: cp.mode,
+                ty: cp.ty.clone(),
+            });
+            slot_exprs.push(Expr::new(
+                ExprKind::Var {
+                    name: gn,
+                    top_ref: None,
+                },
+                Some(cp.ty.clone()),
+                decl.loc.clone(),
+            ));
+        }
+        all_params.extend(slot_params.clone());
+
         let mut inner_call_env: BTreeMap<KRef, HandlerBinding> = BTreeMap::new();
-        for (ek, hb) in handler_map {
-            let mut fresh_cps = Vec::with_capacity(hb.cap_params.len());
-            let mut fresh_exprs = Vec::with_capacity(hb.cap_params.len());
-            for cp in &hb.cap_params {
-                let gn = fresh_cap(&cp.name);
-                fresh_cps.push(KParam {
-                    name: gn.clone(),
-                    mode: cp.mode,
-                    ty: cp.ty.clone(),
-                });
-                fresh_exprs.push(Expr::new(
-                    ExprKind::Var {
-                        name: gn,
-                        top_ref: None,
-                    },
-                    Some(cp.ty.clone()),
-                    decl.loc.clone(),
-                ));
+        for ((ek, hb), slots) in handler_map.iter().zip(cap_sharing.iter()) {
+            let mut fresh_cps = Vec::with_capacity(slots.len());
+            let mut fresh_exprs = Vec::with_capacity(slots.len());
+            for &s in slots {
+                fresh_cps.push(slot_params[s].clone());
+                fresh_exprs.push(slot_exprs[s].clone());
             }
-            all_params.extend(fresh_cps.clone());
             inner_call_env.insert(
                 ek.clone(),
                 HandlerBinding {
@@ -2749,6 +2844,7 @@ impl Specializer {
         self.spec_fns.push(SpecFn {
             name: spec_name.clone(),
             is_export: false,
+            is_lifted_callable: false,
             params: all_params,
             ret_ty: conc_ret,
             abort_effects: Vec::new(),
@@ -2793,6 +2889,7 @@ impl Specializer {
                 self.used_globals.insert(cr.clone(), g);
                 ViewExpr::StaticRef(cr)
             }
+            ViewExpr::SliceLit(bs) => ViewExpr::SliceLit(bs.clone()),
             ViewExpr::Alias(t) => ViewExpr::Alias(Box::new(rec!(t))),
         })
     }
@@ -3375,7 +3472,6 @@ impl Specializer {
                     .map(|s| s.iter().cloned().collect())
                     .unwrap_or_default();
                 let mut callee_hmap: BTreeMap<KRef, HandlerBinding> = BTreeMap::new();
-                let mut handler_cap_args: Vec<Expr> = Vec::new();
                 for ek in needed_call_effs {
                     let hb = call_env.get(&ek).cloned().ok_or_else(|| {
                         format!(
@@ -3383,9 +3479,9 @@ impl Specializer {
                             loc, ek.name, fdecl.name
                         )
                     })?;
-                    handler_cap_args.extend(hb.cap_arg_exprs.clone());
                     callee_hmap.insert(ek, hb);
                 }
+                let (_, handler_cap_args, _, _) = dedup_handler_captures(&callee_hmap);
 
                 let spec_target = self.specialize_fn(
                     &fkey,
@@ -3462,7 +3558,6 @@ impl Specializer {
                     .map(|s| s.iter().cloned().collect())
                     .unwrap_or_default();
                 let mut callee_hmap: BTreeMap<KRef, HandlerBinding> = BTreeMap::new();
-                let mut handler_cap_args: Vec<Expr> = Vec::new();
                 for ek in needed_call_effs {
                     let hb = call_env.get(&ek).cloned().ok_or_else(|| {
                         format!(
@@ -3470,9 +3565,9 @@ impl Specializer {
                             loc, ek.name, fdecl.name
                         )
                     })?;
-                    handler_cap_args.extend(hb.cap_arg_exprs.clone());
                     callee_hmap.insert(ek, hb);
                 }
+                let (_, handler_cap_args, _, _) = dedup_handler_captures(&callee_hmap);
                 let spec_target = self.specialize_fn(
                     &fkey,
                     &conc_targs,
@@ -3539,7 +3634,6 @@ impl Specializer {
                     }
                 }
                 let mut callee_hmap: BTreeMap<KRef, HandlerBinding> = BTreeMap::new();
-                let mut handler_cap_args: Vec<Expr> = Vec::new();
                 let mut hkey_parts: Vec<String> = Vec::new();
                 for ek in needed_call_effs {
                     let hb = call_env.get(&ek).cloned().ok_or_else(|| {
@@ -3549,10 +3643,15 @@ impl Specializer {
                         )
                     })?;
                     hkey_parts.push(format!("{}={}", ref_sort_key(&ek), hb.lifted_fn_name));
-                    handler_cap_args.extend(hb.cap_arg_exprs.clone());
                     callee_hmap.insert(ek, hb);
                 }
-                let dt_spec_key = format!("{}|h={}", ref_sort_key(&dt_key), hkey_parts.join(","));
+                let (dedup_params, handler_cap_args, cap_sharing, total_caps) =
+                    dedup_handler_captures(&callee_hmap);
+                let mut dt_spec_key = format!("{}|h={}", ref_sort_key(&dt_key), hkey_parts.join(","));
+                if dedup_params.len() < total_caps {
+                    dt_spec_key.push_str("|s=");
+                    dt_spec_key.push_str(&format_cap_sharing(&cap_sharing));
+                }
                 let spec_dt_name = if let Some(existing) = self.dispatch_table_memo.get(&dt_spec_key) {
                     existing.clone()
                 } else {
@@ -3572,9 +3671,7 @@ impl Specializer {
                         spec_entries.push(se);
                     }
                     let mut all_params = dt.params.clone();
-                    for hb in callee_hmap.values() {
-                        all_params.extend(hb.cap_params.clone());
-                    }
+                    all_params.extend(dedup_params);
                     for p in &all_params {
                         self.register_concrete_type(&p.ty, active_stack)?;
                     }
@@ -4327,6 +4424,7 @@ impl Specializer {
             self.spec_fns.push(SpecFn {
                 name: hname,
                 is_export: false,
+                is_lifted_callable: false,
                 params: hparams,
                 ret_ty: h.ret_ty.clone(),
                 abort_effects: Vec::new(),
@@ -4721,7 +4819,7 @@ fn expr_has_return(e: &Expr) -> bool {
                 | ViewExpr::InDeref(t)
                 | ViewExpr::MaybeUninitDeref(t)
                 | ViewExpr::Alias(t) => expr_has_return(t),
-                ViewExpr::StaticRef(_) => false,
+                ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => false,
                 ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
                     expr_has_return(t) || expr_has_return(i)
                 }
@@ -5015,6 +5113,7 @@ fn alpha_prefix_view_expr(
                 ViewExpr::InDeref(t) => ViewExpr::InDeref(Box::new(alpha_prefix_view_expr(t, prefix, ren, lbl_ren, view_ctrl, loop_seq))),
                 ViewExpr::MaybeUninitDeref(t) => ViewExpr::MaybeUninitDeref(Box::new(alpha_prefix_view_expr(t, prefix, ren, lbl_ren, view_ctrl, loop_seq))),
                 ViewExpr::StaticRef(r) => ViewExpr::StaticRef(r.clone()),
+        ViewExpr::SliceLit(bs) => ViewExpr::SliceLit(bs.clone()),
                 ViewExpr::Alias(t) => ViewExpr::Alias(Box::new(alpha_prefix_view_expr(t, prefix, ren, lbl_ren, view_ctrl, loop_seq))),
             };
             let mut r = ren.clone();
@@ -5379,7 +5478,7 @@ fn analyze_view_yields(
                     analyze_view_yields(t, ym, var_modes, in_cleanup, in_loop, local_stack_vars, out);
                     false
                 }
-                ViewExpr::StaticRef(_) => false,
+                ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => false,
                 ViewExpr::Field(t, _)
                 | ViewExpr::ArraySlice(t)
                 | ViewExpr::MaybeUninitDeref(t)
@@ -6064,7 +6163,7 @@ fn collect_expr_aborts(
                 | ViewExpr::InDeref(t)
                 | ViewExpr::MaybeUninitDeref(t)
                 | ViewExpr::Alias(t) => out.extend(collect_expr_aborts(t, handled, aborts_by_fn)),
-                ViewExpr::StaticRef(_) => {}
+                ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => {}
                 ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
                     out.extend(collect_expr_aborts(t, handled, aborts_by_fn));
                     out.extend(collect_expr_aborts(i, handled, aborts_by_fn));
@@ -6260,6 +6359,7 @@ fn prune_dead_abort_clauses(e: Expr, aborts_by_fn: &HashMap<String, HashSet<KRef
                 ViewExpr::InDeref(t) => ViewExpr::InDeref(Box::new(prune_dead_abort_clauses(*t, aborts_by_fn))),
                 ViewExpr::MaybeUninitDeref(t) => ViewExpr::MaybeUninitDeref(Box::new(prune_dead_abort_clauses(*t, aborts_by_fn))),
                 ViewExpr::StaticRef(r) => ViewExpr::StaticRef(r),
+                ViewExpr::SliceLit(bs) => ViewExpr::SliceLit(bs),
                 ViewExpr::Alias(t) => ViewExpr::Alias(Box::new(prune_dead_abort_clauses(*t, aborts_by_fn))),
             };
             ExprKind::LetView {
@@ -6351,11 +6451,11 @@ fn prune_dead_abort_clauses(e: Expr, aborts_by_fn: &HashMap<String, HashSet<KRef
     Expr::new(kind, ty, loc)
 }
 
-fn view_may_suspend(
+fn view_suspend_witness(
     v: &ViewExpr,
     susp_by_fn: &HashMap<String, bool>,
     used_imports_c: &HashMap<String, DImportC>,
-) -> bool {
+) -> Option<String> {
     match v {
         ViewExpr::Field(t, _)
         | ViewExpr::ArraySlice(t)
@@ -6363,65 +6463,59 @@ fn view_may_suspend(
         | ViewExpr::SharedDeref(t)
         | ViewExpr::InDeref(t)
         | ViewExpr::MaybeUninitDeref(t)
-        | ViewExpr::Alias(t) => expr_may_suspend(t, susp_by_fn, used_imports_c),
-        ViewExpr::StaticRef(_) => false,
+        | ViewExpr::Alias(t) => expr_suspend_witness(t, susp_by_fn, used_imports_c),
+        ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => None,
         ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
-            expr_may_suspend(t, susp_by_fn, used_imports_c)
-                || expr_may_suspend(i, susp_by_fn, used_imports_c)
+            expr_suspend_witness(t, susp_by_fn, used_imports_c)
+                .or_else(|| expr_suspend_witness(i, susp_by_fn, used_imports_c))
         }
-        ViewExpr::SubSlice(t, s, l) => {
-            expr_may_suspend(t, susp_by_fn, used_imports_c)
-                || expr_may_suspend(s, susp_by_fn, used_imports_c)
-                || expr_may_suspend(l, susp_by_fn, used_imports_c)
-        }
+        ViewExpr::SubSlice(t, s, l) => expr_suspend_witness(t, susp_by_fn, used_imports_c)
+            .or_else(|| expr_suspend_witness(s, susp_by_fn, used_imports_c))
+            .or_else(|| expr_suspend_witness(l, susp_by_fn, used_imports_c)),
     }
 }
 
-fn expr_may_suspend(
+fn expr_suspend_witness(
     e: &Expr,
     susp_by_fn: &HashMap<String, bool>,
     used_imports_c: &HashMap<String, DImportC>,
-) -> bool {
+) -> Option<String> {
     match &e.kind {
         ExprKind::Perform { eff_ref, args } => {
-            eff_ref.is_suspend()
-                || args
-                    .iter()
-                    .any(|a| expr_may_suspend(a, susp_by_fn, used_imports_c))
+            if eff_ref.is_suspend() {
+                return Some(format!("perform {}", eff_ref.name));
+            }
+            args.iter()
+                .find_map(|a| expr_suspend_witness(a, susp_by_fn, used_imports_c))
         }
         ExprKind::Call { callee, args, .. } => {
-            let callee_susp = match callee {
-                Callee::Local(name) => {
-                    susp_by_fn.get(name).copied().unwrap_or(false)
-                        || used_imports_c.get(name).map_or(false, |im| {
-                            im.effects
-                                .iter()
-                                .any(|ef| ef.name == "Suspend" || ef.name == "SuspendWait")
-                        })
+            if let Callee::Local(name) = callee {
+                if susp_by_fn.get(name).copied().unwrap_or(false) {
+                    return Some(name.clone());
                 }
-                Callee::TopLevel(_) => false,
-            };
-            callee_susp
-                || args
-                    .iter()
-                    .any(|a| expr_may_suspend(a, susp_by_fn, used_imports_c))
+                if used_imports_c.get(name).map_or(false, |im| {
+                    im.effects
+                        .iter()
+                        .any(|ef| ef.name == "Suspend" || ef.name == "SuspendWait")
+                }) {
+                    return Some(format!("import-c {}", name));
+                }
+            }
+            args.iter()
+                .find_map(|a| expr_suspend_witness(a, susp_by_fn, used_imports_c))
         }
-        ExprKind::ActorAsk { .. } => true,
-        ExprKind::Let { bindings, body, .. } | ExprKind::Loop { bindings, body, .. } => {
-            bindings
-                .iter()
-                .any(|b| expr_may_suspend(&b.init, susp_by_fn, used_imports_c))
-                || expr_may_suspend(body, susp_by_fn, used_imports_c)
-        }
+        ExprKind::ActorAsk { .. } => Some("actor-ask!".to_string()),
+        ExprKind::Let { bindings, body, .. } | ExprKind::Loop { bindings, body, .. } => bindings
+            .iter()
+            .find_map(|b| expr_suspend_witness(&b.init, susp_by_fn, used_imports_c))
+            .or_else(|| expr_suspend_witness(body, susp_by_fn, used_imports_c)),
         ExprKind::If {
             cond,
             then_br,
             else_br,
-        } => {
-            expr_may_suspend(cond, susp_by_fn, used_imports_c)
-                || expr_may_suspend(then_br, susp_by_fn, used_imports_c)
-                || expr_may_suspend(else_br, susp_by_fn, used_imports_c)
-        }
+        } => expr_suspend_witness(cond, susp_by_fn, used_imports_c)
+            .or_else(|| expr_suspend_witness(then_br, susp_by_fn, used_imports_c))
+            .or_else(|| expr_suspend_witness(else_br, susp_by_fn, used_imports_c)),
         ExprKind::Begin(es)
         | ExprKind::ArrayMake(es)
         | ExprKind::Prim { args: es, .. }
@@ -6434,7 +6528,7 @@ fn expr_may_suspend(
         | ExprKind::Recur { args: es, .. }
         | ExprKind::ActorSpawn { inits: es, .. } => es
             .iter()
-            .any(|x| expr_may_suspend(x, susp_by_fn, used_imports_c)),
+            .find_map(|x| expr_suspend_witness(x, susp_by_fn, used_imports_c)),
         ExprKind::Field { target, .. }
         | ExprKind::ArrayRepeat { val: target, .. }
         | ExprKind::Break { expr: target, .. }
@@ -6442,8 +6536,9 @@ fn expr_may_suspend(
         | ExprKind::Unsafe(target)
         | ExprKind::WithArena { body: target, .. }
         | ExprKind::WithEpoch(target)
-        | ExprKind::Lambda { body: target, .. } => {
-            expr_may_suspend(target, susp_by_fn, used_imports_c)
+        | ExprKind::Lambda { body: target, .. }
+        | ExprKind::TlsSet { val: target, .. } => {
+            expr_suspend_witness(target, susp_by_fn, used_imports_c)
         }
         ExprKind::SetField { target, val, .. }
         | ExprKind::ArrayRef { target, index: val }
@@ -6456,66 +6551,71 @@ fn expr_may_suspend(
         | ExprKind::Defer {
             cleanup: target,
             body: val,
-        } => {
-            expr_may_suspend(target, susp_by_fn, used_imports_c)
-                || expr_may_suspend(val, susp_by_fn, used_imports_c)
-        }
+        } => expr_suspend_witness(target, susp_by_fn, used_imports_c)
+            .or_else(|| expr_suspend_witness(val, susp_by_fn, used_imports_c)),
         ExprKind::ArraySet { target, index, val } | ExprKind::SliceSet { target, index, val } => {
-            expr_may_suspend(target, susp_by_fn, used_imports_c)
-                || expr_may_suspend(index, susp_by_fn, used_imports_c)
-                || expr_may_suspend(val, susp_by_fn, used_imports_c)
+            expr_suspend_witness(target, susp_by_fn, used_imports_c)
+                .or_else(|| expr_suspend_witness(index, susp_by_fn, used_imports_c))
+                .or_else(|| expr_suspend_witness(val, susp_by_fn, used_imports_c))
         }
         ExprKind::Match { target, arms, .. } => {
-            expr_may_suspend(target, susp_by_fn, used_imports_c)
-                || arms
-                    .iter()
-                    .any(|arm| expr_may_suspend(&arm.body, susp_by_fn, used_imports_c))
+            expr_suspend_witness(target, susp_by_fn, used_imports_c).or_else(|| {
+                arms.iter()
+                    .find_map(|arm| expr_suspend_witness(&arm.body, susp_by_fn, used_imports_c))
+            })
         }
-        ExprKind::Switch { target, arms, default } => {
-            expr_may_suspend(target, susp_by_fn, used_imports_c)
-                || arms
-                    .iter()
-                    .any(|arm| expr_may_suspend(&arm.body, susp_by_fn, used_imports_c))
-                || expr_may_suspend(default, susp_by_fn, used_imports_c)
-        }
+        ExprKind::Switch {
+            target,
+            arms,
+            default,
+        } => expr_suspend_witness(target, susp_by_fn, used_imports_c)
+            .or_else(|| {
+                arms.iter()
+                    .find_map(|arm| expr_suspend_witness(&arm.body, susp_by_fn, used_imports_c))
+            })
+            .or_else(|| expr_suspend_witness(default, susp_by_fn, used_imports_c)),
         ExprKind::TailCall { callee, args, .. } => {
-            susp_by_fn.get(&callee.name).copied().unwrap_or(false)
-                || args
-                    .iter()
-                    .any(|a| expr_may_suspend(a, susp_by_fn, used_imports_c))
+            if susp_by_fn.get(&callee.name).copied().unwrap_or(false) {
+                return Some(callee.name.clone());
+            }
+            args.iter()
+                .find_map(|a| expr_suspend_witness(a, susp_by_fn, used_imports_c))
         }
         ExprKind::Dispatch { index, args, .. } => {
-            expr_may_suspend(index, susp_by_fn, used_imports_c)
-                || args
-                    .iter()
-                    .any(|a| expr_may_suspend(a, susp_by_fn, used_imports_c))
+            expr_suspend_witness(index, susp_by_fn, used_imports_c).or_else(|| {
+                args.iter()
+                    .find_map(|a| expr_suspend_witness(a, susp_by_fn, used_imports_c))
+            })
         }
         ExprKind::LetView { view, body, .. } => {
-            view_may_suspend(view, susp_by_fn, used_imports_c)
-                || expr_may_suspend(body, susp_by_fn, used_imports_c)
+            view_suspend_witness(view, susp_by_fn, used_imports_c)
+                .or_else(|| expr_suspend_witness(body, susp_by_fn, used_imports_c))
         }
-        ExprKind::LetViewCall { args, body, .. } => {
-            args.iter().any(|a| expr_may_suspend(a, susp_by_fn, used_imports_c))
-                || expr_may_suspend(body, susp_by_fn, used_imports_c)
-        }
-        ExprKind::ViewJoin { view_body, cont_body, .. } => {
-            expr_may_suspend(view_body, susp_by_fn, used_imports_c)
-                || expr_may_suspend(cont_body, susp_by_fn, used_imports_c)
-        }
-        ExprKind::ViewYield { args, .. } => {
-            args.iter().any(|a| expr_may_suspend(a, susp_by_fn, used_imports_c))
-        }
+        ExprKind::LetViewCall { args, body, .. } => args
+            .iter()
+            .find_map(|a| expr_suspend_witness(a, susp_by_fn, used_imports_c))
+            .or_else(|| expr_suspend_witness(body, susp_by_fn, used_imports_c)),
+        ExprKind::ViewJoin {
+            view_body,
+            cont_body,
+            ..
+        } => expr_suspend_witness(view_body, susp_by_fn, used_imports_c)
+            .or_else(|| expr_suspend_witness(cont_body, susp_by_fn, used_imports_c)),
+        ExprKind::ViewYield { args, .. } => args
+            .iter()
+            .find_map(|a| expr_suspend_witness(a, susp_by_fn, used_imports_c)),
         ExprKind::Handle { body, clauses } => {
-            expr_may_suspend(body, susp_by_fn, used_imports_c)
-                || clauses
+            expr_suspend_witness(body, susp_by_fn, used_imports_c).or_else(|| {
+                clauses
                     .iter()
-                    .any(|cl| expr_may_suspend(&cl.body, susp_by_fn, used_imports_c))
+                    .find_map(|cl| expr_suspend_witness(&cl.body, susp_by_fn, used_imports_c))
+            })
         }
         ExprKind::ActorSend { actor, args, .. } => {
-            expr_may_suspend(actor, susp_by_fn, used_imports_c)
-                || args
-                    .iter()
-                    .any(|x| expr_may_suspend(x, susp_by_fn, used_imports_c))
+            expr_suspend_witness(actor, susp_by_fn, used_imports_c).or_else(|| {
+                args.iter()
+                    .find_map(|x| expr_suspend_witness(x, susp_by_fn, used_imports_c))
+            })
         }
         ExprKind::Var { .. }
         | ExprKind::Int(_)
@@ -6527,15 +6627,32 @@ fn expr_may_suspend(
         | ExprKind::StructMakeNamed { .. }
         | ExprKind::StaticRef { .. }
         | ExprKind::TlsGet { .. }
-        | ExprKind::CfnRef { .. } => false,
-        ExprKind::TlsSet { val, .. } => expr_may_suspend(val, susp_by_fn, used_imports_c),
+        | ExprKind::CfnRef { .. } => None,
     }
+}
+
+fn format_suspend_chain(
+    start: &str,
+    susp_why: &HashMap<String, String>,
+) -> String {
+    let mut chain = vec![start.to_string()];
+    let mut cur = start;
+    for _ in 0..16 {
+        if let Some(next) = susp_why.get(cur) {
+            chain.push(next.clone());
+            cur = next.as_str();
+        } else {
+            break;
+        }
+    }
+    chain.join(" -> ")
 }
 
 fn check_view_no_suspend_in_epoch(
     v: &ViewExpr,
     fn_name: &str,
     susp_map: &HashMap<String, bool>,
+    susp_why: &HashMap<String, String>,
     used_imports_c: &HashMap<String, DImportC>,
 ) -> Result<(), String> {
     match v {
@@ -6545,16 +6662,16 @@ fn check_view_no_suspend_in_epoch(
         | ViewExpr::SharedDeref(t)
         | ViewExpr::InDeref(t)
         | ViewExpr::MaybeUninitDeref(t)
-        | ViewExpr::Alias(t) => check_no_suspend_in_epoch(t, fn_name, susp_map, used_imports_c),
-        ViewExpr::StaticRef(_) => Ok(()),
+        | ViewExpr::Alias(t) => check_no_suspend_in_epoch(t, fn_name, susp_map, susp_why, used_imports_c),
+        ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => Ok(()),
         ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
-            check_no_suspend_in_epoch(t, fn_name, susp_map, used_imports_c)?;
-            check_no_suspend_in_epoch(i, fn_name, susp_map, used_imports_c)
+            check_no_suspend_in_epoch(t, fn_name, susp_map, susp_why, used_imports_c)?;
+            check_no_suspend_in_epoch(i, fn_name, susp_map, susp_why, used_imports_c)
         }
         ViewExpr::SubSlice(t, s, l) => {
-            check_no_suspend_in_epoch(t, fn_name, susp_map, used_imports_c)?;
-            check_no_suspend_in_epoch(s, fn_name, susp_map, used_imports_c)?;
-            check_no_suspend_in_epoch(l, fn_name, susp_map, used_imports_c)
+            check_no_suspend_in_epoch(t, fn_name, susp_map, susp_why, used_imports_c)?;
+            check_no_suspend_in_epoch(s, fn_name, susp_map, susp_why, used_imports_c)?;
+            check_no_suspend_in_epoch(l, fn_name, susp_map, susp_why, used_imports_c)
         }
     }
 }
@@ -6563,32 +6680,34 @@ fn check_no_suspend_in_epoch(
     e: &Expr,
     fn_name: &str,
     susp_map: &HashMap<String, bool>,
+    susp_why: &HashMap<String, String>,
     used_imports_c: &HashMap<String, DImportC>,
 ) -> Result<(), String> {
     match &e.kind {
         ExprKind::WithEpoch(body) => {
-            if expr_may_suspend(body, susp_map, used_imports_c) {
+            if let Some(w) = expr_suspend_witness(body, susp_map, used_imports_c) {
+                let chain = format_suspend_chain(&w, susp_why);
                 return Err(format!(
-                    "bedrock [specialize]: {}: with-epoch in `{}` may reach Suspend through a specialized handler or closure",
-                    e.loc, fn_name
+                    "bedrock [specialize]: {}: with-epoch in `{}` may reach Suspend through a specialized handler or closure (via {})",
+                    e.loc, fn_name, chain
                 ));
             }
-            check_no_suspend_in_epoch(body, fn_name, susp_map, used_imports_c)
+            check_no_suspend_in_epoch(body, fn_name, susp_map, susp_why, used_imports_c)
         }
         ExprKind::Let { bindings, body, .. } | ExprKind::Loop { bindings, body, .. } => {
             for b in bindings {
-                check_no_suspend_in_epoch(&b.init, fn_name, susp_map, used_imports_c)?;
+                check_no_suspend_in_epoch(&b.init, fn_name, susp_map, susp_why, used_imports_c)?;
             }
-            check_no_suspend_in_epoch(body, fn_name, susp_map, used_imports_c)
+            check_no_suspend_in_epoch(body, fn_name, susp_map, susp_why, used_imports_c)
         }
         ExprKind::If {
             cond,
             then_br,
             else_br,
         } => {
-            check_no_suspend_in_epoch(cond, fn_name, susp_map, used_imports_c)?;
-            check_no_suspend_in_epoch(then_br, fn_name, susp_map, used_imports_c)?;
-            check_no_suspend_in_epoch(else_br, fn_name, susp_map, used_imports_c)
+            check_no_suspend_in_epoch(cond, fn_name, susp_map, susp_why, used_imports_c)?;
+            check_no_suspend_in_epoch(then_br, fn_name, susp_map, susp_why, used_imports_c)?;
+            check_no_suspend_in_epoch(else_br, fn_name, susp_map, susp_why, used_imports_c)
         }
         ExprKind::Begin(es)
         | ExprKind::ArrayMake(es)
@@ -6605,7 +6724,7 @@ fn check_no_suspend_in_epoch(
         | ExprKind::Perform { args: es, .. }
         | ExprKind::ActorSpawn { inits: es, .. } => {
             for x in es {
-                check_no_suspend_in_epoch(x, fn_name, susp_map, used_imports_c)?;
+                check_no_suspend_in_epoch(x, fn_name, susp_map, susp_why, used_imports_c)?;
             }
             Ok(())
         }
@@ -6616,7 +6735,7 @@ fn check_no_suspend_in_epoch(
         | ExprKind::Unsafe(target)
         | ExprKind::WithArena { body: target, .. }
         | ExprKind::Lambda { body: target, .. } => {
-            check_no_suspend_in_epoch(target, fn_name, susp_map, used_imports_c)
+            check_no_suspend_in_epoch(target, fn_name, susp_map, susp_why, used_imports_c)
         }
         ExprKind::SetField { target, val, .. }
         | ExprKind::ArrayRef { target, index: val }
@@ -6630,66 +6749,66 @@ fn check_no_suspend_in_epoch(
             cleanup: target,
             body: val,
         } => {
-            check_no_suspend_in_epoch(target, fn_name, susp_map, used_imports_c)?;
-            check_no_suspend_in_epoch(val, fn_name, susp_map, used_imports_c)
+            check_no_suspend_in_epoch(target, fn_name, susp_map, susp_why, used_imports_c)?;
+            check_no_suspend_in_epoch(val, fn_name, susp_map, susp_why, used_imports_c)
         }
         ExprKind::ArraySet { target, index, val } | ExprKind::SliceSet { target, index, val } => {
-            check_no_suspend_in_epoch(target, fn_name, susp_map, used_imports_c)?;
-            check_no_suspend_in_epoch(index, fn_name, susp_map, used_imports_c)?;
-            check_no_suspend_in_epoch(val, fn_name, susp_map, used_imports_c)
+            check_no_suspend_in_epoch(target, fn_name, susp_map, susp_why, used_imports_c)?;
+            check_no_suspend_in_epoch(index, fn_name, susp_map, susp_why, used_imports_c)?;
+            check_no_suspend_in_epoch(val, fn_name, susp_map, susp_why, used_imports_c)
         }
         ExprKind::Match { target, arms, .. } => {
-            check_no_suspend_in_epoch(target, fn_name, susp_map, used_imports_c)?;
+            check_no_suspend_in_epoch(target, fn_name, susp_map, susp_why, used_imports_c)?;
             for arm in arms {
-                check_no_suspend_in_epoch(&arm.body, fn_name, susp_map, used_imports_c)?;
+                check_no_suspend_in_epoch(&arm.body, fn_name, susp_map, susp_why, used_imports_c)?;
             }
             Ok(())
         }
         ExprKind::Switch { target, arms, default } => {
-            check_no_suspend_in_epoch(target, fn_name, susp_map, used_imports_c)?;
+            check_no_suspend_in_epoch(target, fn_name, susp_map, susp_why, used_imports_c)?;
             for arm in arms {
-                check_no_suspend_in_epoch(&arm.body, fn_name, susp_map, used_imports_c)?;
+                check_no_suspend_in_epoch(&arm.body, fn_name, susp_map, susp_why, used_imports_c)?;
             }
-            check_no_suspend_in_epoch(default, fn_name, susp_map, used_imports_c)
+            check_no_suspend_in_epoch(default, fn_name, susp_map, susp_why, used_imports_c)
         }
         ExprKind::Dispatch { index, args, .. } => {
-            check_no_suspend_in_epoch(index, fn_name, susp_map, used_imports_c)?;
+            check_no_suspend_in_epoch(index, fn_name, susp_map, susp_why, used_imports_c)?;
             for a in args {
-                check_no_suspend_in_epoch(a, fn_name, susp_map, used_imports_c)?;
+                check_no_suspend_in_epoch(a, fn_name, susp_map, susp_why, used_imports_c)?;
             }
             Ok(())
         }
         ExprKind::LetView { view, body, .. } => {
-            check_view_no_suspend_in_epoch(view, fn_name, susp_map, used_imports_c)?;
-            check_no_suspend_in_epoch(body, fn_name, susp_map, used_imports_c)
+            check_view_no_suspend_in_epoch(view, fn_name, susp_map, susp_why, used_imports_c)?;
+            check_no_suspend_in_epoch(body, fn_name, susp_map, susp_why, used_imports_c)
         }
         ExprKind::LetViewCall { args, body, .. } => {
             for a in args {
-                check_no_suspend_in_epoch(a, fn_name, susp_map, used_imports_c)?;
+                check_no_suspend_in_epoch(a, fn_name, susp_map, susp_why, used_imports_c)?;
             }
-            check_no_suspend_in_epoch(body, fn_name, susp_map, used_imports_c)
+            check_no_suspend_in_epoch(body, fn_name, susp_map, susp_why, used_imports_c)
         }
         ExprKind::ViewJoin { view_body, cont_body, .. } => {
-            check_no_suspend_in_epoch(view_body, fn_name, susp_map, used_imports_c)?;
-            check_no_suspend_in_epoch(cont_body, fn_name, susp_map, used_imports_c)
+            check_no_suspend_in_epoch(view_body, fn_name, susp_map, susp_why, used_imports_c)?;
+            check_no_suspend_in_epoch(cont_body, fn_name, susp_map, susp_why, used_imports_c)
         }
         ExprKind::ViewYield { args, .. } => {
             for a in args {
-                check_no_suspend_in_epoch(a, fn_name, susp_map, used_imports_c)?;
+                check_no_suspend_in_epoch(a, fn_name, susp_map, susp_why, used_imports_c)?;
             }
             Ok(())
         }
         ExprKind::Handle { body, clauses } => {
-            check_no_suspend_in_epoch(body, fn_name, susp_map, used_imports_c)?;
+            check_no_suspend_in_epoch(body, fn_name, susp_map, susp_why, used_imports_c)?;
             for cl in clauses {
-                check_no_suspend_in_epoch(&cl.body, fn_name, susp_map, used_imports_c)?;
+                check_no_suspend_in_epoch(&cl.body, fn_name, susp_map, susp_why, used_imports_c)?;
             }
             Ok(())
         }
         ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
-            check_no_suspend_in_epoch(actor, fn_name, susp_map, used_imports_c)?;
+            check_no_suspend_in_epoch(actor, fn_name, susp_map, susp_why, used_imports_c)?;
             for x in args {
-                check_no_suspend_in_epoch(x, fn_name, susp_map, used_imports_c)?;
+                check_no_suspend_in_epoch(x, fn_name, susp_map, susp_why, used_imports_c)?;
             }
             Ok(())
         }
@@ -6704,7 +6823,7 @@ fn check_no_suspend_in_epoch(
         | ExprKind::StaticRef { .. }
         | ExprKind::TlsGet { .. }
         | ExprKind::CfnRef { .. } => Ok(()),
-        ExprKind::TlsSet { val, .. } => check_no_suspend_in_epoch(val, fn_name, susp_map, used_imports_c),
+        ExprKind::TlsSet { val, .. } => check_no_suspend_in_epoch(val, fn_name, susp_map, susp_why, used_imports_c),
     }
 }
 
@@ -6850,7 +6969,7 @@ fn scan_direct_call_effs(
                 | ViewExpr::InDeref(t)
                 | ViewExpr::MaybeUninitDeref(t)
                 | ViewExpr::Alias(t) => scan_direct_call_effs(t, cur_mod, handled, effect_by_ref, effect_by_name, fn_by_ref, fn_by_name, effs, callees, total_source_sites),
-                ViewExpr::StaticRef(_) => {}
+                ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => {}
                 ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
                     scan_direct_call_effs(t, cur_mod, handled, effect_by_ref, effect_by_name, fn_by_ref, fn_by_name, effs, callees, total_source_sites);
                     scan_direct_call_effs(i, cur_mod, handled, effect_by_ref, effect_by_name, fn_by_ref, fn_by_name, effs, callees, total_source_sites);
@@ -7270,6 +7389,7 @@ pub fn specialize_program_with_limits(
         sp.spec_fns.push(SpecFn {
             name: ex.name.clone(),
             is_export: true,
+            is_lifted_callable: false,
             params: ex.params.clone(),
             ret_ty: ex.ret_ty.clone(),
             abort_effects: Vec::new(),
@@ -7341,6 +7461,7 @@ pub fn specialize_program_with_limits(
         final_fns.push(SpecFn {
             name: f.name,
             is_export: f.is_export,
+            is_lifted_callable: f.is_lifted_callable,
             params: f.params,
             ret_ty: f.ret_ty,
             abort_effects: ab,
@@ -7358,12 +7479,16 @@ pub fn specialize_program_with_limits(
         .iter()
         .map(|f| (f.name.clone(), false))
         .collect();
+    let mut susp_why: HashMap<String, String> = HashMap::new();
     loop {
         let mut changed = false;
         for f in &final_fns {
-            if !susp_map[&f.name] && expr_may_suspend(&f.body, &susp_map, &sp.used_imports_c) {
-                susp_map.insert(f.name.clone(), true);
-                changed = true;
+            if !susp_map[&f.name] {
+                if let Some(w) = expr_suspend_witness(&f.body, &susp_map, &sp.used_imports_c) {
+                    susp_map.insert(f.name.clone(), true);
+                    susp_why.insert(f.name.clone(), w);
+                    changed = true;
+                }
             }
         }
         if !changed {
@@ -7371,7 +7496,7 @@ pub fn specialize_program_with_limits(
         }
     }
     for f in &final_fns {
-        check_no_suspend_in_epoch(&f.body, &f.name, &susp_map, &sp.used_imports_c)?;
+        check_no_suspend_in_epoch(&f.body, &f.name, &susp_map, &susp_why, &sp.used_imports_c)?;
     }
 
     // Update monomorphic struct drop_fn refs to specialized names

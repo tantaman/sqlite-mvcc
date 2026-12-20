@@ -58,28 +58,39 @@ CFLAGS  := $(OPT_CFLAGS) $(CPU_CFLAGS) $(LTO_FLAG) $(PGO_CFLAGS) -std=c11 -Wall 
 
 ifdef LTO
   CORE_OBJ   := $(BUILD_DIR)/sqlite_core.a
-  ENGINE_OBJ := $(BUILD_DIR)/sqlite_engine.a
 else
   CORE_OBJ   := $(BUILD_DIR)/sqlite_core.o
-  ENGINE_OBJ := $(BUILD_DIR)/sqlite_engine.o
 endif
-CORE_HDR     := $(BUILD_DIR)/sqlite_core.h
 CORE_AUDIT   := $(BUILD_DIR)/sqlite_core.audit
+CORE_TEST_OBJ := $(BUILD_DIR)/sqlite_core_test.o
+CORE_TEST_HDR := $(BUILD_DIR)/sqlite_core_test.h
 C_API_OBJ    := $(BUILD_DIR)/c_api.o
-ENGINE_AUDIT := $(BUILD_DIR)/sqlite_engine.audit
+C_MEM_OBJ    := $(BUILD_DIR)/c_mem.o
+S3_STORE_OBJ := $(BUILD_DIR)/s3_store.o
+S3_RT_SRCS   := sqlite/s3/s3-crypto.rkt sqlite/s3/s3-http.rkt sqlite/s3/s3-cache.rkt \
+                sqlite/s3/s3-mem.rkt sqlite/s3/s3-registry.rkt sqlite/s3/s3-runtime.rkt \
+                sqlite/s3_bridge.rkt sqlite/common/bytes.rkt bedrock/std/vec.rkt \
+                bedrock/std/hashmap.rkt bedrock/std/sync.rkt bedrock/std/once.rkt \
+                bedrock/std/bytes-sugar.rkt
+S3_RT_OBJ    := $(BUILD_DIR)/s3_runtime.o
+S3_RT_HDR    := $(BUILD_DIR)/s3_runtime.h
+S3_RT_AUDIT  := $(BUILD_DIR)/s3_runtime.audit
 EXT_TEST_OBJ := $(BUILD_DIR)/ext_test.o
 BEDROCK_CORE_FLAGS ?= $(BEDROCK_BUILD_FLAGS)
-BEDROCK_ENGINE_FLAGS ?= $(BEDROCK_BUILD_FLAGS)
 STATIC_LIB   := $(BUILD_DIR)/libsqlite_mvcc.a
 CLI_BIN      := $(BUILD_DIR)/sqlite-mvcc
 DAEMON_BIN   := $(BUILD_DIR)/sqlite-mvccd
-DAEMON_PROTO_SRCS := daemon/baton.rkt daemon/http.rkt daemon/json.rkt daemon/bridge.rkt
-DAEMON_PROTO_OBJ  := $(BUILD_DIR)/daemon_proto.o
-DAEMON_PROTO_HDR  := $(BUILD_DIR)/daemon_proto.h
-DAEMON_PROTO_AUDIT := $(BUILD_DIR)/daemon_proto.audit
-DAEMON_CORE_OBJ   := $(BUILD_DIR)/daemon_core.o
-DAEMON_HTTP_OBJ   := $(BUILD_DIR)/daemon_http_server.o
-DAEMON_LIB        := $(BUILD_DIR)/libsqlite_mvccd.a
+DAEMON_PROTO_SRCS   := daemon/baton.rkt daemon/http.rkt daemon/json.rkt daemon/bridge.rkt
+DAEMON_PROTO_OBJ    := $(BUILD_DIR)/daemon_proto.o
+DAEMON_PROTO_HDR    := $(BUILD_DIR)/daemon_proto.h
+DAEMON_PROTO_AUDIT  := $(BUILD_DIR)/daemon_proto.audit
+DAEMON_CORE_BR_SRCS := daemon/baton.rkt daemon/http.rkt daemon/json.rkt daemon/sqlite-client.rkt daemon/core.rkt daemon/dispatch.rkt daemon/server_bridge.rkt
+DAEMON_CORE_BR_OBJ  := $(BUILD_DIR)/daemon_core_br.o
+DAEMON_CORE_BR_HDR  := $(BUILD_DIR)/daemon_core_br.h
+DAEMON_CORE_BR_AUDIT := $(BUILD_DIR)/daemon_core_br.audit
+DAEMON_CORE_OBJ     := $(BUILD_DIR)/daemon_core.o
+DAEMON_HTTP_OBJ     := $(BUILD_DIR)/daemon_http_server.o
+DAEMON_LIB          := $(BUILD_DIR)/libsqlite_mvccd.a
 
 # Raft Write-Back `db_object_store_ops` Tier (`raft/`)
 RAFT_BEDROCK_SRCS := raft/types.rkt raft/codec.rkt raft/consensus.rkt raft/tier.rkt raft/bridge.rkt
@@ -106,206 +117,222 @@ LINK_CFLAGS := $(OPT_CFLAGS) $(CPU_CFLAGS) $(LTO_FLAG) $(PGO_CFLAGS)
 
 TSAN_DIR         := $(BUILD_DIR)/tsan
 TSAN_CORE_OBJ    := $(TSAN_DIR)/sqlite_core.o
-TSAN_CORE_HDR    := $(TSAN_DIR)/sqlite_core.h
 TSAN_C_API_OBJ   := $(TSAN_DIR)/c_api.o
-TSAN_ENGINE_OBJ  := $(TSAN_DIR)/sqlite_engine.o
+TSAN_C_MEM_OBJ   := $(TSAN_DIR)/c_mem.o
+TSAN_S3_STORE_OBJ := $(TSAN_DIR)/s3_store.o
+TSAN_S3_RT_OBJ   := $(TSAN_DIR)/s3_runtime.o
 TSAN_STATIC_LIB  := $(TSAN_DIR)/libsqlite_mvcc.a
 TSAN_CFLAGS      := -O2 -g -fno-omit-frame-pointer -fsanitize=thread -std=c11 -Wall -Wextra -Wno-unused-parameter -Iinclude -I$(TSAN_DIR)
 
 ASAN_DIR         := $(BUILD_DIR)/asan
 ASAN_CORE_OBJ    := $(ASAN_DIR)/sqlite_core.o
-ASAN_CORE_HDR    := $(ASAN_DIR)/sqlite_core.h
+ASAN_CORE_TEST_OBJ := $(ASAN_DIR)/sqlite_core_test.o
+ASAN_CORE_TEST_HDR := $(ASAN_DIR)/sqlite_core_test.h
 ASAN_C_API_OBJ   := $(ASAN_DIR)/c_api.o
-ASAN_ENGINE_OBJ  := $(ASAN_DIR)/sqlite_engine.o
+ASAN_C_MEM_OBJ   := $(ASAN_DIR)/c_mem.o
+ASAN_S3_STORE_OBJ := $(ASAN_DIR)/s3_store.o
+ASAN_S3_RT_OBJ   := $(ASAN_DIR)/s3_runtime.o
 ASAN_STATIC_LIB  := $(ASAN_DIR)/libsqlite_mvcc.a
 ASAN_CFLAGS      := -O2 -g -fno-omit-frame-pointer -fsanitize=address -std=c11 -Wall -Wextra -Wno-unused-parameter -Iinclude -I$(ASAN_DIR)
 
 UBSAN_DIR        := $(BUILD_DIR)/ubsan
 UBSAN_CORE_OBJ   := $(UBSAN_DIR)/sqlite_core.o
-UBSAN_CORE_HDR   := $(UBSAN_DIR)/sqlite_core.h
 UBSAN_C_API_OBJ  := $(UBSAN_DIR)/c_api.o
-UBSAN_ENGINE_OBJ := $(UBSAN_DIR)/sqlite_engine.o
+UBSAN_C_MEM_OBJ  := $(UBSAN_DIR)/c_mem.o
+UBSAN_S3_STORE_OBJ := $(UBSAN_DIR)/s3_store.o
+UBSAN_S3_RT_OBJ  := $(UBSAN_DIR)/s3_runtime.o
 UBSAN_STATIC_LIB := $(UBSAN_DIR)/libsqlite_mvcc.a
 UBSAN_CFLAGS     := -O2 -g -fno-omit-frame-pointer -fsanitize=undefined -fno-sanitize-recover=undefined -std=c11 -Wall -Wextra -Wno-unused-parameter -Iinclude -I$(UBSAN_DIR)
 
 FUZZER_DIR       := $(BUILD_DIR)/fuzzer
 FUZZER_CORE_OBJ  := $(FUZZER_DIR)/sqlite_core.o
-FUZZER_CORE_HDR  := $(FUZZER_DIR)/sqlite_core.h
 FUZZER_C_API_OBJ := $(FUZZER_DIR)/c_api.o
-FUZZER_ENGINE_OBJ:= $(FUZZER_DIR)/sqlite_engine.o
+FUZZER_C_MEM_OBJ := $(FUZZER_DIR)/c_mem.o
+FUZZER_S3_STORE_OBJ := $(FUZZER_DIR)/s3_store.o
+FUZZER_S3_RT_OBJ := $(FUZZER_DIR)/s3_runtime.o
 FUZZER_STATIC_LIB:= $(FUZZER_DIR)/libsqlite_mvcc.a
 FUZZER_CFLAGS    := -O2 -g -fno-omit-frame-pointer -fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=undefined -std=c11 -Wall -Wextra -Wno-unused-parameter -Iinclude -I$(FUZZER_DIR)
 
-ENGINE_SRCS := sqlite/engine/engine.rkt $(wildcard sqlite/engine/*.brk)
-EXT_SRCS := bedrock/std/vec.rkt sqlite/sql-cell.rkt sqlite/bytes.rkt sqlite/sql-text.rkt sqlite/decimal.rkt sqlite/decimal-exact.rkt sqlite/decimal-tables.rkt \
-            sqlite/decimal-api.rkt $(wildcard sqlite/ext-*.rkt) sqlite/c_mem.c sqlite/s3_store.c sqlite/s3_store.h
-BEDROCK_SRCS := sqlite/core_bridge.rkt bedrock/std/cstring.rkt bedrock/std/optional-box.rkt $(EXT_SRCS) \
-                sqlite/value.rkt \
-                sqlite/format.rkt \
-                sqlite/cow-format.rkt \
-                sqlite/branch-format.rkt \
-                sqlite/page-cache.rkt \
-                sqlite/btree.rkt \
-                sqlite/key-codec.rkt \
-                sqlite/kbtree.rkt \
-                sqlite/storage-io.rkt \
-                sqlite/cow-pager.rkt \
-                sqlite/log-index.rkt \
-                sqlite/repl-format.rkt \
-                sqlite/mvcc.rkt \
-                sqlite/fts.rkt \
-                sqlite/vec.rkt \
-                sqlite/vec-ivf.rkt \
-                sqlite/branch.rkt \
-                sqlite/aggregate.rkt \
-                sqlite/aggregate-scan.rkt \
-                sqlite/volcano-expr.rkt \
-                sqlite/volcano.rkt \
+EXT_SRCS := bedrock/std/vec.rkt sqlite/common/sql-cell.rkt sqlite/common/bytes.rkt sqlite/common/sql-text.rkt sqlite/common/decimal.rkt sqlite/common/decimal-exact.rkt sqlite/common/decimal-tables.rkt \
+            sqlite/ext-abi/decimal-api.rkt $(wildcard sqlite/json/*.rkt) $(wildcard sqlite/ext/*.rkt) $(wildcard sqlite/ext-abi/*.rkt)
+BEDROCK_SRCS := sqlite/core_bridge.rkt bedrock/std/cstring.rkt bedrock/std/optional-box.rkt bedrock/std/once.rkt $(EXT_SRCS) \
+                sqlite/common/crc32.rkt \
+                sqlite/common/crc32-tables.rkt \
+                sqlite/format/value.rkt \
+                sqlite/format/format.rkt \
+                sqlite/format/cow-format.rkt \
+                sqlite/format/branch-format.rkt \
+                sqlite/storage/page-cache.rkt \
+                sqlite/storage/btree.rkt \
+                sqlite/format/key-codec.rkt \
+                sqlite/storage/kbtree.rkt \
+                sqlite/storage/storage-io.rkt \
+                sqlite/storage/cow-pager.rkt \
+                sqlite/format/log-index.rkt \
+                sqlite/format/repl-format.rkt \
+                sqlite/storage/mvcc.rkt \
+                sqlite/search/fts.rkt \
+                sqlite/search/vec.rkt \
+                sqlite/search/vec-ivf.rkt \
+                sqlite/storage/branch.rkt \
+                sqlite/common/aggregate.rkt \
+                sqlite/runtime/aggregate-scan.rkt \
+                sqlite/runtime/volcano-expr.rkt \
+                sqlite/runtime/volcano.rkt \
                 bedrock/std/hashmap.rkt \
                 bedrock/std/sync.rkt \
                 bedrock/std/fiber.rkt \
                 bedrock/std/bytes-sugar.rkt \
                 bedrock/std/sys.rkt \
-                sqlite/funcs.rkt \
-                sqlite/rewrite.rkt \
-                sqlite/grammar.rkt \
-                sqlite/sql-lexer-safe.rkt \
-                sqlite/sql-rename.rkt \
-                sqlite/sql-point.rkt \
-                sqlite/sql-parameters.rkt \
-                sqlite/sql-builtin.rkt \
-                sqlite/sql-prepare.rkt \
-                sqlite/sql-eval.rkt \
-                sqlite/sql-expr-eval.rkt \
-                sqlite/sql-tree.rkt \
-                sqlite/sql-collation.rkt \
-                sqlite/sql-alter.rkt \
-                sqlite/sql-reopen.rkt \
-                sqlite/sql-ddl.rkt \
-                sqlite/sql-ddl-engine.rkt \
-                sqlite/sql-schema.rkt \
-                sqlite/sql-index.rkt \
-                sqlite/sql-bind.rkt \
-                sqlite/sql-table.rkt \
-                sqlite/sql-catalog.rkt \
-                sqlite/sql-resolve.rkt \
-                sqlite/sql-syntax.rkt \
-                sqlite/sql-backup.rkt \
-                sqlite/sql-stats.rkt \
-                sqlite/sql-write-scan.rkt \
-                sqlite/sql-write-ddl.rkt \
-                sqlite/sql-write-update.rkt \
-                sqlite/sql-write-insert.rkt \
-                sqlite/sql-write-select.rkt \
-                sqlite/sql-write-values.rkt \
-                sqlite/sql-write-candidate.rkt \
-                sqlite/sql-write-unique.rkt \
-                sqlite/sql-write-fk.rkt \
-                sqlite/sql-integrity.rkt \
-                sqlite/sql-integrity-packed.rkt \
-                sqlite/sql-write-trigger.rkt \
-                sqlite/sql-write-plan.rkt \
-                sqlite/sql-write-returning.rkt \
-                sqlite/sql-write-index.rkt \
-                sqlite/sql-write-target.rkt \
-                sqlite/sql-write-cascade.rkt \
-                sqlite/sql-write-rows.rkt \
-                sqlite/sql-write-check.rkt \
-                sqlite/sql-write-batch.rkt \
-                sqlite/sql-write-rowid.rkt \
-                sqlite/sql-write-bulk.rkt \
-                sqlite/sql-write-int.rkt \
-                sqlite/sql-write-record.rkt \
-                sqlite/sql-key-buffer.rkt \
-                sqlite/sql-range.rkt \
-                sqlite/sql-in.rkt \
-                sqlite/sql-queue.rkt \
-                sqlite/sql-cte.rkt \
-                sqlite/sql-cte-plan.rkt \
-                sqlite/sql-exec-cache.rkt \
-                sqlite/sql-exists.rkt \
-                sqlite/sql-scope.rkt \
-                sqlite/sql-repl-codec.rkt \
-                sqlite/sql-join-scratch.rkt \
-                sqlite/sql-value-cache.rkt \
-                sqlite/sql-results.rkt \
-                sqlite/sql-result-columns.rkt \
-                sqlite/sql-rows.rkt \
-                sqlite/sql-order.rkt \
-                sqlite/sql-window.rkt \
-                sqlite/sql-aggregate.rkt \
-                sqlite/sql-aggregate-scan.rkt \
-                sqlite/sql-aggregate-groups.rkt \
-                sqlite/sql-aggregate-plan.rkt \
-                sqlite/sql-aggregate-product.rkt \
-                sqlite/sql-aggregate-window.rkt \
-                sqlite/sql-aggregate-callbacks.rkt \
-                sqlite/sql-aggregate-expressions.rkt \
-                sqlite/sql-agg-exec.rkt \
-                sqlite/sql-functions.rkt \
-                sqlite/sql-compile.rkt \
-                sqlite/sql-plan-pipeline.rkt \
-                sqlite/sql-plan-graph.rkt \
-                sqlite/sql-plan-join.rkt \
-                sqlite/sql-plan-steps.rkt \
-                sqlite/sql-plan-select.rkt \
-                sqlite/sql-plan-order.rkt \
-                sqlite/sql-plan-expr.rkt \
-                sqlite/sql-plan-source.rkt \
-                sqlite/sql-plan-predicate.rkt \
-                sqlite/sql-plan-terms.rkt \
-                sqlite/sql-plan-index.rkt \
-                sqlite/sql-plan-probe.rkt \
-                sqlite/sql-plan-or.rkt \
-                sqlite/sql-plan-base.rkt \
-                sqlite/sql-plan-scan.rkt \
-                sqlite/sql-plan-ordered.rkt \
-                sqlite/sql-read-scan.rkt \
-                sqlite/sql-plan-columns.rkt \
-                sqlite/sql-stream.rkt \
-                sqlite/sql-plan.rkt \
-                sqlite/sql-plan-bind.rkt \
-                sqlite/sql-volcano-plan.rkt \
-                sqlite/sql-volcano-compile.rkt \
-                sqlite/sql-scan-exec.rkt \
-                sqlite/sql-exec-scans.rkt \
-                sqlite/sql-control-plane.rkt \
-                sqlite/sql-plan-meta.rkt \
-                sqlite/sql-buffer.rkt \
-                sqlite/sql-join.rkt \
-                sqlite/sql-hash-join.rkt \
-                sqlite/sql-uri.rkt \
-                sqlite/sql-sets.rkt \
-                sqlite/sql-scalar.rkt \
-                sqlite/sql-parser-ast.rkt \
-                sqlite/sql-parser.rkt \
-                sqlite/sql-parser-ddl.rkt \
-                sqlite/sql-library.rkt \
-                sqlite/sql-pragma.rkt \
-                sqlite/sql-explain.rkt \
-                sqlite/sql-alter-rewrite.rkt \
-                sqlite/sql-repl-decode.rkt \
-                sqlite/sql-repl-engine.rkt \
-                sqlite/sql-enums.rkt \
-                sqlite/sql-rich-types.rkt \
-                sqlite/sql-vec-funcs.rkt \
-                sqlite/sql-fts-funcs.rkt \
-                sqlite/sql-branch-helpers.rkt \
-                sqlite/sql-branch-api.rkt \
-                sqlite/sql-branch-merge.rkt \
-                sqlite/sql-search-engine.rkt \
-                sqlite/sql-search-sql.rkt \
-                sqlite/sql-dml-engine.rkt \
-                sqlite/sql-cte-exec.rkt \
-                sqlite/sql-select-exec.rkt \
-                sqlite/sql-stmt-exec.rkt \
-                sqlite/sql-savepoints.rkt \
-                sqlite/sql-worker.rkt \
-                sqlite/s3-crypto.rkt \
-                sqlite/s3-http.rkt \
-                sqlite/s3-cache.rkt \
-                sqlite/vm.rkt \
-                sqlite/os-runtime.rkt
+                sqlite/runtime/funcs.rkt \
+                sqlite/runtime/rewrite.rkt \
+                sqlite/grammar/grammar.rkt \
+                sqlite/grammar/sql-lexer-safe.rkt \
+                sqlite/grammar/sql-rename.rkt \
+                sqlite/sql-exec/sql-point.rkt \
+                sqlite/sql-core/sql-parameters.rkt \
+                sqlite/sql-core/sql-builtin.rkt \
+                sqlite/sql-core/sql-prepare.rkt \
+                sqlite/sql-core/sql-eval.rkt \
+                sqlite/sql-exec/sql-expr-eval.rkt \
+                sqlite/sql-core/sql-tree.rkt \
+                sqlite/sql-core/sql-collation.rkt \
+                sqlite/sql-write/sql-alter.rkt \
+                sqlite/sql-write/sql-reopen.rkt \
+                sqlite/sql-write/sql-ddl.rkt \
+                sqlite/sql-write/sql-ddl-engine.rkt \
+                sqlite/sql-rows/sql-schema.rkt \
+                sqlite/sql-core/sql-index.rkt \
+                sqlite/sql-rows/sql-bind.rkt \
+                sqlite/sql-core/sql-table.rkt \
+                sqlite/sql-core/sql-catalog.rkt \
+                sqlite/sql-core/sql-resolve.rkt \
+                sqlite/grammar/sql-syntax.rkt \
+                sqlite/sql-write/sql-backup.rkt \
+                sqlite/sql-core/sql-stats.rkt \
+                sqlite/sql-rows/sql-write-scan.rkt \
+                sqlite/sql-rows/sql-write-ddl.rkt \
+                sqlite/sql-write/sql-write-update.rkt \
+                sqlite/sql-write/sql-write-insert.rkt \
+                sqlite/sql-write/sql-write-select.rkt \
+                sqlite/sql-write/sql-write-values.rkt \
+                sqlite/sql-write/sql-write-candidate.rkt \
+                sqlite/sql-rows/sql-write-unique.rkt \
+                sqlite/sql-write/sql-write-fk.rkt \
+                sqlite/sql-exec/sql-integrity.rkt \
+                sqlite/sql-exec/sql-integrity-packed.rkt \
+                sqlite/sql-write/sql-write-trigger.rkt \
+                sqlite/sql-write/sql-write-plan.rkt \
+                sqlite/sql-write/sql-write-returning.rkt \
+                sqlite/sql-rows/sql-write-index.rkt \
+                sqlite/sql-rows/sql-write-target.rkt \
+                sqlite/sql-write/sql-write-cascade.rkt \
+                sqlite/sql-rows/sql-write-rows.rkt \
+                sqlite/sql-rows/sql-write-check.rkt \
+                sqlite/sql-rows/sql-write-batch.rkt \
+                sqlite/sql-write/sql-write-rowid.rkt \
+                sqlite/sql-rows/sql-write-bulk.rkt \
+                sqlite/sql-write/sql-write-int.rkt \
+                sqlite/sql-rows/sql-write-record.rkt \
+                sqlite/sql-core/sql-key-buffer.rkt \
+                sqlite/sql-core/sql-range.rkt \
+                sqlite/sql-core/sql-in.rkt \
+                sqlite/sql-core/sql-queue.rkt \
+                sqlite/sql-plan/sql-cte.rkt \
+                sqlite/sql-plan/sql-cte-plan.rkt \
+                sqlite/sql-exec/sql-exec-cache.rkt \
+                sqlite/sql-exec/sql-exists.rkt \
+                sqlite/sql-core/sql-scope.rkt \
+                sqlite/sql-repl/sql-repl-codec.rkt \
+                sqlite/sql-core/sql-join-scratch.rkt \
+                sqlite/sql-core/sql-value-cache.rkt \
+                sqlite/sql-core/sql-results.rkt \
+                sqlite/sql-core/sql-result-columns.rkt \
+                sqlite/runtime/sql-rows.rkt \
+                sqlite/sql-core/sql-order.rkt \
+                sqlite/sql-core/sql-window.rkt \
+                sqlite/sql-core/sql-aggregate.rkt \
+                sqlite/sql-core/sql-aggregate-scan.rkt \
+                sqlite/sql-core/sql-aggregate-groups.rkt \
+                sqlite/sql-core/sql-aggregate-plan.rkt \
+                sqlite/sql-core/sql-aggregate-product.rkt \
+                sqlite/sql-core/sql-aggregate-window.rkt \
+                sqlite/sql-core/sql-aggregate-callbacks.rkt \
+                sqlite/sql-core/sql-aggregate-expressions.rkt \
+                sqlite/sql-exec/sql-agg-exec.rkt \
+                sqlite/sql-core/sql-functions.rkt \
+                sqlite/sql-core/sql-compile.rkt \
+                sqlite/sql-plan/sql-plan-pipeline.rkt \
+                sqlite/sql-plan/sql-plan-graph.rkt \
+                sqlite/sql-plan/sql-plan-join.rkt \
+                sqlite/sql-plan/sql-plan-steps.rkt \
+                sqlite/sql-plan/sql-plan-select.rkt \
+                sqlite/sql-plan/sql-plan-order.rkt \
+                sqlite/sql-core/sql-plan-expr.rkt \
+                sqlite/sql-plan/sql-plan-source.rkt \
+                sqlite/sql-plan/sql-plan-predicate.rkt \
+                sqlite/sql-plan/sql-plan-terms.rkt \
+                sqlite/sql-plan/sql-plan-index.rkt \
+                sqlite/sql-plan/sql-plan-probe.rkt \
+                sqlite/sql-plan/sql-plan-or.rkt \
+                sqlite/sql-plan/sql-plan-base.rkt \
+                sqlite/sql-plan/sql-plan-scan.rkt \
+                sqlite/sql-plan/sql-plan-ordered.rkt \
+                sqlite/sql-exec/sql-read-scan.rkt \
+                sqlite/sql-core/sql-plan-columns.rkt \
+                sqlite/sql-core/sql-stream.rkt \
+                sqlite/sql-core/sql-plan.rkt \
+                sqlite/sql-plan/sql-plan-bind.rkt \
+                sqlite/sql-plan/sql-volcano-plan.rkt \
+                sqlite/sql-plan/sql-volcano-compile.rkt \
+                sqlite/sql-exec/sql-scan-exec.rkt \
+                sqlite/sql-exec/sql-exec-scans.rkt \
+                sqlite/sql-exec/sql-control-plane.rkt \
+                sqlite/sql-core/sql-plan-meta.rkt \
+                sqlite/sql-core/sql-buffer.rkt \
+                sqlite/sql-core/sql-join.rkt \
+                sqlite/sql-core/sql-hash-join.rkt \
+                sqlite/grammar/sql-uri.rkt \
+                sqlite/runtime/sql-sets.rkt \
+                sqlite/sql-core/sql-scalar.rkt \
+                sqlite/grammar/sql-parser-ast.rkt \
+                sqlite/grammar/sql-parser.rkt \
+                sqlite/grammar/sql-parser-ddl.rkt \
+                sqlite/rt/sql-library.rkt \
+                sqlite/sql-exec/sql-pragma.rkt \
+                sqlite/sql-exec/sql-explain.rkt \
+                sqlite/sql-core/sql-alter-rewrite.rkt \
+                sqlite/sql-repl/sql-repl-decode.rkt \
+                sqlite/sql-repl/sql-repl-engine.rkt \
+                sqlite/sql-core/sql-enums.rkt \
+                sqlite/sql-core/sql-rich-types.rkt \
+                sqlite/sql-search/sql-vec-funcs.rkt \
+                sqlite/sql-search/sql-fts-funcs.rkt \
+                sqlite/sql-branch/sql-branch-helpers.rkt \
+                sqlite/sql-branch/sql-branch-api.rkt \
+                sqlite/sql-branch/sql-branch-merge.rkt \
+                sqlite/sql-search/sql-search-engine.rkt \
+                sqlite/sql-search/sql-search-sql.rkt \
+                sqlite/sql-write/sql-dml-engine.rkt \
+                sqlite/sql-exec/sql-cte-exec.rkt \
+                sqlite/sql-exec/sql-select-exec.rkt \
+                sqlite/sql-exec/sql-stmt-exec.rkt \
+                sqlite/sql-core/sql-savepoints.rkt \
+                sqlite/rt/rt-ffi.rkt \
+                sqlite/rt/rt-types.rkt \
+                sqlite/rt/rt-shared-db.rkt \
+                sqlite/rt/rt-conn.rkt \
+                sqlite/rt/rt-udf.rkt \
+                sqlite/rt/rt-eval.rkt \
+                sqlite/rt/rt-query.rkt \
+                sqlite/rt/rt-dml-ddl.rkt \
+                sqlite/rt/rt-admin.rkt \
+                sqlite/rt/rt-stmt.rkt \
+                sqlite/rt/sql-worker.rkt \
+                sqlite/s3/s3-crypto.rkt \
+                sqlite/s3/s3-http.rkt \
+                sqlite/runtime/vm.rkt \
+                sqlite/runtime/os-runtime.rkt
 
 .PHONY: all dev pgo sqlite-core lib cli daemon test-daemon-server fuzz-daemon-libfuzzer wasm wasm-lib wasm-fast wasm-bench pages-site test-wasm-sqlite web cf-deploy volcano-bench bakeoff speedtest1 planner-bakeoff slt test-multiprocess test-production test-volcano test-s3 test-branching test-replication test-crash-torture test-power-loss test-drivers fuzz-diff fuzz-concurrent fuzz-libfuzzer test-sql-ext bench tsan asan ubsan clean
 
@@ -318,7 +345,7 @@ dev:
 # Profile-Guided Optimization + LTO + native CPU tuning build (override with PGO_LTO=full)
 PGO_LTO ?= thin
 pgo:
-	@rm -rf $(BUILD_DIR)/pgo $(BUILD_DIR)/sqlite_core.o $(BUILD_DIR)/sqlite_core.a $(BUILD_DIR)/c_api.o $(BUILD_DIR)/sqlite_engine.o $(BUILD_DIR)/sqlite_engine.a $(BUILD_DIR)/libsqlite_mvcc.a $(BUILD_DIR)/libsqlite_mvcc.dylib $(BUILD_DIR)/libsqlite_mvcc.so
+	@rm -rf $(BUILD_DIR)/pgo $(BUILD_DIR)/sqlite_core.o $(BUILD_DIR)/sqlite_core.a $(BUILD_DIR)/c_api.o $(BUILD_DIR)/c_mem.o $(BUILD_DIR)/s3_store.o $(BUILD_DIR)/s3_runtime.o $(BUILD_DIR)/libsqlite_mvcc.a $(BUILD_DIR)/libsqlite_mvcc.dylib $(BUILD_DIR)/libsqlite_mvcc.so $(BUILD_DIR)/daemon_core_br.o $(BUILD_DIR)/daemon_core.o $(BUILD_DIR)/daemon_http_server.o $(BUILD_DIR)/libsqlite_mvccd.a
 	@mkdir -p $(PGO_RAW_DIR)
 	$(MAKE) LTO=$(PGO_LTO) NATIVE=1 PGO=gen all bakeoff speedtest1 volcano-bench
 	./$(BUILD_DIR)/speedtest1_mvcc --size 25 --testset main :memory: >/dev/null
@@ -328,7 +355,7 @@ pgo:
 	./$(BUILD_DIR)/bakeoff_mvcc --mem --scale 50 --speedtest --counted >/dev/null
 	./$(BUILD_DIR)/volcano_bench --runs 1 --scale 25 >/dev/null
 	$(LLVM_PROFDATA) merge -output=$(PGO_PROFDATA) $(PGO_RAW_DIR)/*.profraw
-	@rm -f $(BUILD_DIR)/sqlite_core.o $(BUILD_DIR)/sqlite_core.a $(BUILD_DIR)/c_api.o $(BUILD_DIR)/sqlite_engine.o $(BUILD_DIR)/sqlite_engine.a $(BUILD_DIR)/libsqlite_mvcc.a $(BUILD_DIR)/libsqlite_mvcc.dylib $(BUILD_DIR)/libsqlite_mvcc.so
+	@rm -f $(BUILD_DIR)/sqlite_core.o $(BUILD_DIR)/sqlite_core.a $(BUILD_DIR)/c_api.o $(BUILD_DIR)/c_mem.o $(BUILD_DIR)/s3_store.o $(BUILD_DIR)/s3_runtime.o $(BUILD_DIR)/libsqlite_mvcc.a $(BUILD_DIR)/libsqlite_mvcc.dylib $(BUILD_DIR)/libsqlite_mvcc.so $(BUILD_DIR)/daemon_core_br.o $(BUILD_DIR)/daemon_core.o $(BUILD_DIR)/daemon_http_server.o $(BUILD_DIR)/libsqlite_mvccd.a
 	$(MAKE) LTO=$(PGO_LTO) NATIVE=1 PGO=use all bakeoff speedtest1 volcano-bench
 
 $(BUILD_DIR):
@@ -351,52 +378,69 @@ sqlite-core: $(CORE_OBJ)
 $(CORE_OBJ): $(BEDROCK_SRCS) | $(BUILD_DIR)
 	./bin/lang-maker build sqlite/core_bridge.rkt \
 		-o $(CORE_OBJ) \
-		--emit-h $(CORE_HDR) \
 		--audit $(CORE_AUDIT) \
-		--extra-c sqlite/c_mem.c \
-		--extra-c sqlite/s3_store.c \
 		$(BEDROCK_LTO_FLAG) \
 		$(BEDROCK_CPU_FLAG) \
 		$(BEDROCK_PGO_FLAG) \
 		$(BEDROCK_CORE_FLAGS)
 
-# Both roots link against the one epoch/worker runtime in sqlite_core.
-$(ENGINE_OBJ): $(ENGINE_SRCS) | $(BUILD_DIR)
-	./bin/lang-maker build sqlite/engine/engine.rkt \
-		-o $@ --external-runtime --whole-program --audit $(ENGINE_AUDIT) \
-		$(BEDROCK_LTO_FLAG) $(BEDROCK_CPU_FLAG) $(BEDROCK_PGO_FLAG) \
-		$(BEDROCK_ENGINE_FLAGS)
-
-$(CORE_HDR) $(CORE_AUDIT): $(CORE_OBJ)
+$(CORE_AUDIT): $(CORE_OBJ)
 	@test -f $@ || rm -f $(CORE_OBJ)
+
+$(CORE_TEST_OBJ): sqlite/core_test_bridge.rkt $(BEDROCK_SRCS) | $(BUILD_DIR)
+	./bin/lang-maker build sqlite/core_test_bridge.rkt \
+		-o $(CORE_TEST_OBJ) --external-runtime --whole-program \
+		--emit-h $(CORE_TEST_HDR) \
+		$(BEDROCK_LTO_FLAG) \
+		$(BEDROCK_CPU_FLAG) \
+		$(BEDROCK_PGO_FLAG) \
+		$(BEDROCK_CORE_FLAGS)
+
+$(CORE_TEST_HDR): $(CORE_TEST_OBJ)
+	@test -f $@ || rm -f $(CORE_TEST_OBJ)
 
 $(C_API_OBJ): sqlite/c_api.c include/mvcc_sqlite.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -fPIC -c sqlite/c_api.c -o $@
 
-$(SHARED_LIB): $(C_API_OBJ) $(ENGINE_OBJ) $(CORE_OBJ)
+$(C_MEM_OBJ): sqlite/c_mem.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -fPIC -DSQLITE_NO_OBJ_WEAK_STUBS -c sqlite/c_mem.c -o $@
+
+$(S3_RT_OBJ): $(S3_RT_SRCS) | $(BUILD_DIR)
+	./bin/lang-maker build sqlite/s3_bridge.rkt \
+		-o $(S3_RT_OBJ) --external-runtime --whole-program \
+		--emit-h $(S3_RT_HDR) --audit $(S3_RT_AUDIT) \
+		$(BEDROCK_LTO_FLAG) \
+		$(BEDROCK_CPU_FLAG) \
+		$(BEDROCK_PGO_FLAG) \
+		$(BEDROCK_CORE_FLAGS)
+
+$(S3_RT_HDR) $(S3_RT_AUDIT): $(S3_RT_OBJ)
+	@test -f $@ || rm -f $(S3_RT_OBJ)
+
+$(S3_STORE_OBJ): sqlite/s3_store.c sqlite/s3_store.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -fPIC -c sqlite/s3_store.c -o $@
+
+$(SHARED_LIB): $(C_API_OBJ) $(S3_STORE_OBJ) $(S3_RT_OBJ) $(C_MEM_OBJ) $(CORE_OBJ)
 ifdef LTO
 ifeq ($(UNAME_S),Darwin)
 	$(CC) $(SHARED_LDFLAGS) $(LINK_CFLAGS) \
-		$(C_API_OBJ) -Wl,-force_load,$(ENGINE_OBJ) -Wl,-force_load,$(CORE_OBJ) $(LDFLAGS) -o $(SHARED_LIB)
+		$(C_API_OBJ) $(S3_STORE_OBJ) $(S3_RT_OBJ) $(C_MEM_OBJ) -Wl,-force_load,$(CORE_OBJ) $(LDFLAGS) -o $(SHARED_LIB)
 else
 	$(CC) $(SHARED_LDFLAGS) $(LINK_CFLAGS) \
-		$(C_API_OBJ) -Wl,--whole-archive $(ENGINE_OBJ) $(CORE_OBJ) -Wl,--no-whole-archive $(LDFLAGS) -o $(SHARED_LIB)
+		$(C_API_OBJ) $(S3_STORE_OBJ) $(S3_RT_OBJ) $(C_MEM_OBJ) -Wl,--whole-archive $(CORE_OBJ) -Wl,--no-whole-archive $(LDFLAGS) -o $(SHARED_LIB)
 endif
 else
 	$(CC) $(SHARED_LDFLAGS) \
-		$(C_API_OBJ) $(ENGINE_OBJ) $(CORE_OBJ) $(LDFLAGS) -o $(SHARED_LIB)
+		$(C_API_OBJ) $(S3_STORE_OBJ) $(S3_RT_OBJ) $(C_MEM_OBJ) $(CORE_OBJ) $(LDFLAGS) -o $(SHARED_LIB)
 endif
 
-$(STATIC_LIB): $(C_API_OBJ) $(ENGINE_OBJ) $(CORE_OBJ)
+$(STATIC_LIB): $(C_API_OBJ) $(S3_STORE_OBJ) $(S3_RT_OBJ) $(C_MEM_OBJ) $(CORE_OBJ)
 	@rm -f $@
 ifdef LTO
 	@set -e; tmpdir=$$(mktemp -d "$(BUILD_DIR)/ar_merge.XXXXXX"); \
 	  trap 'rm -rf "$$tmpdir"' EXIT; \
-	  mkdir "$$tmpdir/engine"; \
-	  (cd "$$tmpdir/engine" && $(AR) x "$(abspath $(ENGINE_OBJ))"); \
-	  mv "$$tmpdir"/engine/*.o "$$tmpdir/sqlite_engine.o"; \
 	  (cd "$$tmpdir" && $(AR) x "$(abspath $(CORE_OBJ))"); \
-	  $(AR) rcs $@ $(C_API_OBJ) "$$tmpdir"/*.o
+	  $(AR) rcs $@ $(C_API_OBJ) $(S3_STORE_OBJ) $(S3_RT_OBJ) $(C_MEM_OBJ) "$$tmpdir"/*.o
 else
 	$(AR) rcs $@ $^
 endif
@@ -409,7 +453,7 @@ $(CLI_BIN): sqlite/cli.c include/mvcc_sqlite.h $(STATIC_LIB)
 cli: $(CLI_BIN)
 
 # Remote MVCC SQLite Daemon (`sqlite-mvccd`)
-$(DAEMON_PROTO_OBJ): $(DAEMON_PROTO_SRCS) sqlite/bytes.rkt sqlite/s3-crypto.rkt sqlite/s3-http.rkt sqlite/ext-json-tree.rkt sqlite/ext-json-string.rkt | $(BUILD_DIR)
+$(DAEMON_PROTO_OBJ): $(DAEMON_PROTO_SRCS) sqlite/common/bytes.rkt sqlite/s3/s3-crypto.rkt sqlite/s3/s3-http.rkt sqlite/json/ext-json-tree.rkt sqlite/json/ext-json-string.rkt | $(BUILD_DIR)
 	./bin/lang-maker build daemon/bridge.rkt \
 		-o $@ --external-runtime --whole-program \
 		--emit-h $(DAEMON_PROTO_HDR) --audit $(DAEMON_PROTO_AUDIT) \
@@ -419,13 +463,23 @@ $(DAEMON_PROTO_OBJ): $(DAEMON_PROTO_SRCS) sqlite/bytes.rkt sqlite/s3-crypto.rkt 
 $(DAEMON_PROTO_HDR) $(DAEMON_PROTO_AUDIT): $(DAEMON_PROTO_OBJ)
 	@test -f $@ || rm -f $(DAEMON_PROTO_OBJ)
 
-$(DAEMON_CORE_OBJ): daemon/core.c daemon/core.h raft/raft_store.h include/mvcc_sqlite.h $(DAEMON_PROTO_HDR) | $(BUILD_DIR)
+$(DAEMON_CORE_BR_OBJ): $(DAEMON_CORE_BR_SRCS) sqlite/common/bytes.rkt sqlite/s3/s3-crypto.rkt sqlite/s3/s3-http.rkt sqlite/json/ext-json-tree.rkt sqlite/json/ext-json-string.rkt bedrock/std/vec.rkt bedrock/std/hashmap.rkt bedrock/std/sync.rkt bedrock/std/bytes-sugar.rkt | $(BUILD_DIR)
+	./bin/lang-maker build daemon/server_bridge.rkt \
+		-o $@ --external-runtime --whole-program \
+		--emit-h $(DAEMON_CORE_BR_HDR) --audit $(DAEMON_CORE_BR_AUDIT) \
+		$(BEDROCK_LTO_FLAG) $(BEDROCK_CPU_FLAG) $(BEDROCK_PGO_FLAG) \
+		$(BEDROCK_CORE_FLAGS)
+
+$(DAEMON_CORE_BR_HDR) $(DAEMON_CORE_BR_AUDIT): $(DAEMON_CORE_BR_OBJ)
+	@test -f $@ || rm -f $(DAEMON_CORE_BR_OBJ)
+
+$(DAEMON_CORE_OBJ): daemon/core.c daemon/core.h raft/raft_store.h include/mvcc_sqlite.h $(DAEMON_CORE_BR_HDR) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Iraft -I$(BUILD_DIR) -c daemon/core.c -o $@
 
-$(DAEMON_HTTP_OBJ): daemon/http_server.c daemon/http_server.h daemon/poller.h daemon/core.h raft/raft_store.h include/mvcc_sqlite.h $(DAEMON_PROTO_HDR) | $(BUILD_DIR)
+$(DAEMON_HTTP_OBJ): daemon/http_server.c daemon/http_server.h daemon/poller.h daemon/core.h raft/raft_store.h include/mvcc_sqlite.h $(DAEMON_CORE_BR_HDR) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Iraft -I$(BUILD_DIR) -c daemon/http_server.c -o $@
 
-$(DAEMON_LIB): $(DAEMON_CORE_OBJ) $(DAEMON_HTTP_OBJ) $(DAEMON_PROTO_OBJ)
+$(DAEMON_LIB): $(DAEMON_CORE_OBJ) $(DAEMON_HTTP_OBJ) $(DAEMON_CORE_BR_OBJ)
 	@rm -f $@
 	$(AR) rcs $@ $^
 
@@ -441,7 +495,7 @@ test-daemon-raft: $(DAEMON_LIB) $(RAFT_LIB) $(STATIC_LIB) tests/test_daemon_raft
 	$(CC) $(CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_raft.c $(DAEMON_LIB) $(RAFT_LIB) $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_daemon_raft
 
 # Bedrock-Verified Raft Write-Back `db_object_store_ops` Tier
-$(RAFT_CORE_OBJ): $(RAFT_BEDROCK_SRCS) sqlite/bytes.rkt sqlite/crc32.rkt | $(BUILD_DIR)
+$(RAFT_CORE_OBJ): $(RAFT_BEDROCK_SRCS) sqlite/common/bytes.rkt sqlite/common/crc32.rkt | $(BUILD_DIR)
 	./bin/lang-maker build raft/bridge.rkt \
 		-o $@ --external-runtime --whole-program \
 		--emit-h $(RAFT_CORE_HDR) --audit $(RAFT_CORE_AUDIT) \
@@ -638,16 +692,16 @@ ifeq ($(UNAME_S),Linux)
   WRITE_TEST_FLAGS := -DTEST_BULK_OOM -Wl,--wrap=calloc
 endif
 
-test-safe-writes: $(STATIC_LIB) tests/test_safe_writes.c sqlite/core_api.h | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -I$(BUILD_DIR) tests/test_safe_writes.c $(STATIC_LIB) $(LDFLAGS) $(WRITE_TEST_FLAGS) -o $(BUILD_DIR)/test_safe_writes
+test-safe-writes: $(STATIC_LIB) $(CORE_TEST_OBJ) $(CORE_TEST_HDR) tests/test_safe_writes.c sqlite/core_api.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -DCORE_TEST_BRIDGE -I$(BUILD_DIR) tests/test_safe_writes.c $(CORE_TEST_OBJ) $(STATIC_LIB) $(LDFLAGS) $(WRITE_TEST_FLAGS) -o $(BUILD_DIR)/test_safe_writes
 
 .PHONY: test-safe-sql
-test-safe-sql: $(STATIC_LIB) tests/test_safe_sql.c sqlite/core_api.h | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -I$(BUILD_DIR) tests/test_safe_sql.c $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_safe_sql
+test-safe-sql: $(STATIC_LIB) $(CORE_TEST_OBJ) $(CORE_TEST_HDR) tests/test_safe_sql.c sqlite/core_api.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -DCORE_TEST_BRIDGE -I$(BUILD_DIR) tests/test_safe_sql.c $(CORE_TEST_OBJ) $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_safe_sql
 
 .PHONY: test-safe-aggregate
-test-safe-aggregate: $(STATIC_LIB) tests/test_safe_aggregate.c sqlite/core_api.h | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -I$(BUILD_DIR) tests/test_safe_aggregate.c $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_safe_aggregate
+test-safe-aggregate: $(STATIC_LIB) $(CORE_TEST_OBJ) $(CORE_TEST_HDR) tests/test_safe_aggregate.c sqlite/core_api.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -DCORE_TEST_BRIDGE -I$(BUILD_DIR) tests/test_safe_aggregate.c $(CORE_TEST_OBJ) $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_safe_aggregate
 
 .PHONY: test-integrity
 test-integrity: $(STATIC_LIB) tests/test_integrity.c sqlite/core_api.h | $(BUILD_DIR)
@@ -678,8 +732,8 @@ fuzz-object: $(STATIC_LIB) tests/fuzz_object_store.c | $(BUILD_DIR)
 
 # Link only the extension exports. The test needs the system sqlite3_*
 # symbols as its independent reference implementation.
-$(EXT_TEST_OBJ): sqlite/ext.rkt $(EXT_SRCS) | $(BUILD_DIR)
-	./bin/lang-maker build sqlite/ext.rkt -o $@ --extra-c sqlite/c_mem.c $(BEDROCK_CORE_FLAGS)
+$(EXT_TEST_OBJ): sqlite/ext-abi/ext.rkt $(EXT_SRCS) sqlite/c_mem.c | $(BUILD_DIR)
+	./bin/lang-maker build sqlite/ext-abi/ext.rkt -o $@ --extra-c sqlite/c_mem.c $(BEDROCK_CORE_FLAGS)
 
 test-sql-ext: $(EXT_TEST_OBJ) tests/test_sql_ext.c sqlite/sql_ext.h | $(BUILD_DIR)
 	$(CC) -O2 -std=c11 -Wall -Wextra -Iinclude tests/test_sql_ext.c \
@@ -696,23 +750,23 @@ volcano-bench: $(STATIC_LIB) benchmarks/volcano_bench.c | $(BUILD_DIR)
 $(TSAN_CORE_OBJ): $(BEDROCK_SRCS) | $(TSAN_DIR)
 	./bin/lang-maker build sqlite/core_bridge.rkt \
 		-o $(TSAN_CORE_OBJ) \
-		--emit-h $(TSAN_CORE_HDR) \
 		--sanitize=thread \
-		--extra-c sqlite/c_mem.c \
-		--extra-c sqlite/s3_store.c \
 		$(BEDROCK_CORE_FLAGS)
-
-$(TSAN_CORE_HDR): $(TSAN_CORE_OBJ)
-	@test -f $@ || rm -f $(TSAN_CORE_OBJ)
 
 $(TSAN_C_API_OBJ): sqlite/c_api.c include/mvcc_sqlite.h | $(TSAN_DIR)
 	$(CC) $(TSAN_CFLAGS) -fPIC -c sqlite/c_api.c -o $@
 
-$(TSAN_ENGINE_OBJ): $(ENGINE_SRCS) | $(TSAN_DIR)
-	./bin/lang-maker build sqlite/engine/engine.rkt \
-		-o $@ --external-runtime --whole-program --sanitize=thread $(BEDROCK_ENGINE_FLAGS)
+$(TSAN_C_MEM_OBJ): sqlite/c_mem.c | $(TSAN_DIR)
+	$(CC) $(TSAN_CFLAGS) -fPIC -DSQLITE_NO_OBJ_WEAK_STUBS -c sqlite/c_mem.c -o $@
 
-$(TSAN_STATIC_LIB): $(TSAN_C_API_OBJ) $(TSAN_ENGINE_OBJ) $(TSAN_CORE_OBJ)
+$(TSAN_S3_STORE_OBJ): sqlite/s3_store.c sqlite/s3_store.h | $(TSAN_DIR)
+	$(CC) $(TSAN_CFLAGS) -fPIC -c sqlite/s3_store.c -o $@
+
+$(TSAN_S3_RT_OBJ): $(S3_RT_SRCS) | $(TSAN_DIR)
+	./bin/lang-maker build sqlite/s3_bridge.rkt \
+		-o $@ --external-runtime --whole-program --sanitize=thread $(BEDROCK_CORE_FLAGS)
+
+$(TSAN_STATIC_LIB): $(TSAN_C_API_OBJ) $(TSAN_S3_STORE_OBJ) $(TSAN_S3_RT_OBJ) $(TSAN_C_MEM_OBJ) $(TSAN_CORE_OBJ)
 	@rm -f $@
 	$(AR) rcs $@ $^
 
@@ -741,11 +795,15 @@ $(TSAN_DIR)/daemon_proto.o: $(DAEMON_PROTO_SRCS) | $(TSAN_DIR)
 	./bin/lang-maker build daemon/bridge.rkt \
 		-o $@ --external-runtime --whole-program --sanitize=thread $(BEDROCK_CORE_FLAGS)
 
-$(BUILD_DIR)/test_daemon_server_tsan: $(TSAN_DIR)/daemon_proto.o $(DAEMON_PROTO_HDR) $(TSAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(TSAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_server.c | $(BUILD_DIR)
-	$(CC) $(TSAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_server.c daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(TSAN_DIR)/daemon_proto.o $(TSAN_DIR)/raft_core.o $(TSAN_STATIC_LIB) $(LDFLAGS) -o $@
+$(TSAN_DIR)/daemon_core_br.o: $(DAEMON_CORE_BR_SRCS) | $(TSAN_DIR)
+	./bin/lang-maker build daemon/server_bridge.rkt \
+		-o $@ --external-runtime --whole-program --sanitize=thread $(BEDROCK_CORE_FLAGS)
 
-$(BUILD_DIR)/test_daemon_raft_tsan: $(TSAN_DIR)/daemon_proto.o $(DAEMON_PROTO_HDR) $(TSAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(TSAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_raft.c | $(BUILD_DIR)
-	$(CC) $(TSAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_raft.c daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(TSAN_DIR)/daemon_proto.o $(TSAN_DIR)/raft_core.o $(TSAN_STATIC_LIB) $(LDFLAGS) -o $@
+$(BUILD_DIR)/test_daemon_server_tsan: $(TSAN_DIR)/daemon_core_br.o $(DAEMON_CORE_BR_HDR) $(TSAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(TSAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_server.c | $(BUILD_DIR)
+	$(CC) $(TSAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_server.c daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(TSAN_DIR)/daemon_core_br.o $(TSAN_DIR)/raft_core.o $(TSAN_STATIC_LIB) $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/test_daemon_raft_tsan: $(TSAN_DIR)/daemon_core_br.o $(DAEMON_CORE_BR_HDR) $(TSAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(TSAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_raft.c | $(BUILD_DIR)
+	$(CC) $(TSAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_raft.c daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(TSAN_DIR)/daemon_core_br.o $(TSAN_DIR)/raft_core.o $(TSAN_STATIC_LIB) $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/test_replication_tsan: $(TSAN_STATIC_LIB) tests/test_replication.c | $(BUILD_DIR)
 	$(CC) $(TSAN_CFLAGS) tests/test_replication.c $(TSAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_replication_tsan
@@ -756,23 +814,32 @@ tsan: $(TSAN_STATIC_LIB) $(BUILD_DIR)/bench_mvcc_tsan $(BUILD_DIR)/test_s3_backe
 $(ASAN_CORE_OBJ): $(BEDROCK_SRCS) | $(ASAN_DIR)
 	./bin/lang-maker build sqlite/core_bridge.rkt \
 		-o $(ASAN_CORE_OBJ) \
-		--emit-h $(ASAN_CORE_HDR) \
 		--sanitize=address \
-		--extra-c sqlite/c_mem.c \
-		--extra-c sqlite/s3_store.c \
 		$(BEDROCK_CORE_FLAGS)
 
-$(ASAN_CORE_HDR): $(ASAN_CORE_OBJ)
-	@test -f $@ || rm -f $(ASAN_CORE_OBJ)
+$(ASAN_CORE_TEST_OBJ): sqlite/core_test_bridge.rkt $(BEDROCK_SRCS) | $(ASAN_DIR)
+	./bin/lang-maker build sqlite/core_test_bridge.rkt \
+		-o $(ASAN_CORE_TEST_OBJ) --external-runtime --whole-program \
+		--emit-h $(ASAN_CORE_TEST_HDR) --sanitize=address \
+		$(BEDROCK_CORE_FLAGS)
+
+$(ASAN_CORE_TEST_HDR): $(ASAN_CORE_TEST_OBJ)
+	@test -f $@ || rm -f $(ASAN_CORE_TEST_OBJ)
 
 $(ASAN_C_API_OBJ): sqlite/c_api.c include/mvcc_sqlite.h | $(ASAN_DIR)
 	$(CC) $(ASAN_CFLAGS) -fPIC -c sqlite/c_api.c -o $@
 
-$(ASAN_ENGINE_OBJ): $(ENGINE_SRCS) | $(ASAN_DIR)
-	./bin/lang-maker build sqlite/engine/engine.rkt \
-		-o $@ --external-runtime --whole-program --sanitize=address $(BEDROCK_ENGINE_FLAGS)
+$(ASAN_C_MEM_OBJ): sqlite/c_mem.c | $(ASAN_DIR)
+	$(CC) $(ASAN_CFLAGS) -fPIC -DSQLITE_NO_OBJ_WEAK_STUBS -c sqlite/c_mem.c -o $@
 
-$(ASAN_STATIC_LIB): $(ASAN_C_API_OBJ) $(ASAN_ENGINE_OBJ) $(ASAN_CORE_OBJ)
+$(ASAN_S3_STORE_OBJ): sqlite/s3_store.c sqlite/s3_store.h | $(ASAN_DIR)
+	$(CC) $(ASAN_CFLAGS) -fPIC -c sqlite/s3_store.c -o $@
+
+$(ASAN_S3_RT_OBJ): $(S3_RT_SRCS) | $(ASAN_DIR)
+	./bin/lang-maker build sqlite/s3_bridge.rkt \
+		-o $@ --external-runtime --whole-program --sanitize=address $(BEDROCK_CORE_FLAGS)
+
+$(ASAN_STATIC_LIB): $(ASAN_C_API_OBJ) $(ASAN_S3_STORE_OBJ) $(ASAN_S3_RT_OBJ) $(ASAN_C_MEM_OBJ) $(ASAN_CORE_OBJ)
 	@rm -f $@
 	$(AR) rcs $@ $^
 
@@ -788,14 +855,14 @@ $(BUILD_DIR)/fuzz_object_asan: $(ASAN_STATIC_LIB) tests/fuzz_object_store.c | $(
 $(BUILD_DIR)/bench_mvcc_asan: $(ASAN_STATIC_LIB) tests/bench_mvcc.c | $(BUILD_DIR)
 	$(CC) $(ASAN_CFLAGS) tests/bench_mvcc.c $(ASAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/bench_mvcc_asan
 
-$(BUILD_DIR)/test_safe_writes_asan: $(ASAN_STATIC_LIB) tests/test_safe_writes.c sqlite/core_api.h | $(BUILD_DIR)
-	$(CC) $(ASAN_CFLAGS) tests/test_safe_writes.c $(ASAN_STATIC_LIB) $(LDFLAGS) $(WRITE_TEST_FLAGS) -o $@
+$(BUILD_DIR)/test_safe_writes_asan: $(ASAN_STATIC_LIB) $(ASAN_CORE_TEST_OBJ) $(ASAN_CORE_TEST_HDR) tests/test_safe_writes.c sqlite/core_api.h | $(BUILD_DIR)
+	$(CC) $(ASAN_CFLAGS) -DCORE_TEST_BRIDGE tests/test_safe_writes.c $(ASAN_CORE_TEST_OBJ) $(ASAN_STATIC_LIB) $(LDFLAGS) $(WRITE_TEST_FLAGS) -o $@
 
-$(BUILD_DIR)/test_safe_sql_asan: $(ASAN_STATIC_LIB) tests/test_safe_sql.c sqlite/core_api.h | $(BUILD_DIR)
-	$(CC) $(ASAN_CFLAGS) tests/test_safe_sql.c $(ASAN_STATIC_LIB) $(LDFLAGS) -o $@
+$(BUILD_DIR)/test_safe_sql_asan: $(ASAN_STATIC_LIB) $(ASAN_CORE_TEST_OBJ) $(ASAN_CORE_TEST_HDR) tests/test_safe_sql.c sqlite/core_api.h | $(BUILD_DIR)
+	$(CC) $(ASAN_CFLAGS) -DCORE_TEST_BRIDGE tests/test_safe_sql.c $(ASAN_CORE_TEST_OBJ) $(ASAN_STATIC_LIB) $(LDFLAGS) -o $@
 
-$(BUILD_DIR)/test_safe_aggregate_asan: $(ASAN_STATIC_LIB) tests/test_safe_aggregate.c sqlite/core_api.h | $(BUILD_DIR)
-	$(CC) $(ASAN_CFLAGS) tests/test_safe_aggregate.c $(ASAN_STATIC_LIB) $(LDFLAGS) -o $@
+$(BUILD_DIR)/test_safe_aggregate_asan: $(ASAN_STATIC_LIB) $(ASAN_CORE_TEST_OBJ) $(ASAN_CORE_TEST_HDR) tests/test_safe_aggregate.c sqlite/core_api.h | $(BUILD_DIR)
+	$(CC) $(ASAN_CFLAGS) -DCORE_TEST_BRIDGE tests/test_safe_aggregate.c $(ASAN_CORE_TEST_OBJ) $(ASAN_STATIC_LIB) $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/test_production_asan: $(ASAN_STATIC_LIB) tests/test_production.c | $(BUILD_DIR)
 	$(CC) $(ASAN_CFLAGS) tests/test_production.c $(ASAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_production_asan
@@ -837,11 +904,15 @@ $(ASAN_DIR)/daemon_proto.o: $(DAEMON_PROTO_SRCS) | $(ASAN_DIR)
 	./bin/lang-maker build daemon/bridge.rkt \
 		-o $@ --external-runtime --whole-program --sanitize=address $(BEDROCK_CORE_FLAGS)
 
-$(BUILD_DIR)/test_daemon_server_asan: $(ASAN_DIR)/daemon_proto.o $(DAEMON_PROTO_HDR) $(ASAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(ASAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_server.c | $(BUILD_DIR)
-	$(CC) $(ASAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_server.c daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(ASAN_DIR)/daemon_proto.o $(ASAN_DIR)/raft_core.o $(ASAN_STATIC_LIB) $(LDFLAGS) -o $@
+$(ASAN_DIR)/daemon_core_br.o: $(DAEMON_CORE_BR_SRCS) | $(ASAN_DIR)
+	./bin/lang-maker build daemon/server_bridge.rkt \
+		-o $@ --external-runtime --whole-program --sanitize=address $(BEDROCK_CORE_FLAGS)
 
-$(BUILD_DIR)/test_daemon_raft_asan: $(ASAN_DIR)/daemon_proto.o $(DAEMON_PROTO_HDR) $(ASAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(ASAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_raft.c | $(BUILD_DIR)
-	$(CC) $(ASAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_raft.c daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(ASAN_DIR)/daemon_proto.o $(ASAN_DIR)/raft_core.o $(ASAN_STATIC_LIB) $(LDFLAGS) -o $@
+$(BUILD_DIR)/test_daemon_server_asan: $(ASAN_DIR)/daemon_core_br.o $(DAEMON_CORE_BR_HDR) $(ASAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(ASAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_server.c | $(BUILD_DIR)
+	$(CC) $(ASAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_server.c daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(ASAN_DIR)/daemon_core_br.o $(ASAN_DIR)/raft_core.o $(ASAN_STATIC_LIB) $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/test_daemon_raft_asan: $(ASAN_DIR)/daemon_core_br.o $(DAEMON_CORE_BR_HDR) $(ASAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(ASAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_raft.c | $(BUILD_DIR)
+	$(CC) $(ASAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_raft.c daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(ASAN_DIR)/daemon_core_br.o $(ASAN_DIR)/raft_core.o $(ASAN_STATIC_LIB) $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/fuzz_daemon_proto_asan: $(ASAN_DIR)/daemon_proto.o $(DAEMON_PROTO_HDR) $(ASAN_STATIC_LIB) tests/fuzz_daemon_proto.c | $(BUILD_DIR)
 	$(CC) $(ASAN_CFLAGS) -DFUZZ_STANDALONE tests/fuzz_daemon_proto.c $(ASAN_DIR)/daemon_proto.o $(ASAN_STATIC_LIB) $(LDFLAGS) -o $@
@@ -856,23 +927,23 @@ asan: $(ASAN_STATIC_LIB) $(BUILD_DIR)/fuzz_diff_asan $(BUILD_DIR)/fuzz_concurren
 $(UBSAN_CORE_OBJ): $(BEDROCK_SRCS) | $(UBSAN_DIR)
 	./bin/lang-maker build sqlite/core_bridge.rkt \
 		-o $(UBSAN_CORE_OBJ) \
-		--emit-h $(UBSAN_CORE_HDR) \
 		--sanitize=undefined \
-		--extra-c sqlite/c_mem.c \
-		--extra-c sqlite/s3_store.c \
 		$(BEDROCK_CORE_FLAGS)
-
-$(UBSAN_CORE_HDR): $(UBSAN_CORE_OBJ)
-	@test -f $@ || rm -f $(UBSAN_CORE_OBJ)
 
 $(UBSAN_C_API_OBJ): sqlite/c_api.c include/mvcc_sqlite.h | $(UBSAN_DIR)
 	$(CC) $(UBSAN_CFLAGS) -fPIC -c sqlite/c_api.c -o $@
 
-$(UBSAN_ENGINE_OBJ): $(ENGINE_SRCS) | $(UBSAN_DIR)
-	./bin/lang-maker build sqlite/engine/engine.rkt \
-		-o $@ --external-runtime --whole-program --sanitize=undefined $(BEDROCK_ENGINE_FLAGS)
+$(UBSAN_C_MEM_OBJ): sqlite/c_mem.c | $(UBSAN_DIR)
+	$(CC) $(UBSAN_CFLAGS) -fPIC -DSQLITE_NO_OBJ_WEAK_STUBS -c sqlite/c_mem.c -o $@
 
-$(UBSAN_STATIC_LIB): $(UBSAN_C_API_OBJ) $(UBSAN_ENGINE_OBJ) $(UBSAN_CORE_OBJ)
+$(UBSAN_S3_STORE_OBJ): sqlite/s3_store.c sqlite/s3_store.h | $(UBSAN_DIR)
+	$(CC) $(UBSAN_CFLAGS) -fPIC -c sqlite/s3_store.c -o $@
+
+$(UBSAN_S3_RT_OBJ): $(S3_RT_SRCS) | $(UBSAN_DIR)
+	./bin/lang-maker build sqlite/s3_bridge.rkt \
+		-o $@ --external-runtime --whole-program --sanitize=undefined $(BEDROCK_CORE_FLAGS)
+
+$(UBSAN_STATIC_LIB): $(UBSAN_C_API_OBJ) $(UBSAN_S3_STORE_OBJ) $(UBSAN_S3_RT_OBJ) $(UBSAN_C_MEM_OBJ) $(UBSAN_CORE_OBJ)
 	@rm -f $@
 	$(AR) rcs $@ $^
 
@@ -901,12 +972,16 @@ $(UBSAN_DIR)/daemon_proto.o: $(DAEMON_PROTO_SRCS) | $(UBSAN_DIR)
 	./bin/lang-maker build daemon/bridge.rkt \
 		-o $@ --external-runtime --whole-program --sanitize=undefined $(BEDROCK_CORE_FLAGS)
 
+$(UBSAN_DIR)/daemon_core_br.o: $(DAEMON_CORE_BR_SRCS) | $(UBSAN_DIR)
+	./bin/lang-maker build daemon/server_bridge.rkt \
+		-o $@ --external-runtime --whole-program --sanitize=undefined $(BEDROCK_CORE_FLAGS)
+
 $(UBSAN_DIR)/raft_core.o: $(RAFT_BEDROCK_SRCS) | $(UBSAN_DIR)
 	./bin/lang-maker build raft/bridge.rkt \
 		-o $@ --external-runtime --whole-program --sanitize=undefined $(BEDROCK_CORE_FLAGS)
 
-$(BUILD_DIR)/test_daemon_server_ubsan: $(UBSAN_DIR)/daemon_proto.o $(DAEMON_PROTO_HDR) $(UBSAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(UBSAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_server.c | $(BUILD_DIR)
-	$(CC) $(UBSAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_server.c daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(UBSAN_DIR)/daemon_proto.o $(UBSAN_DIR)/raft_core.o $(UBSAN_STATIC_LIB) $(LDFLAGS) -o $@
+$(BUILD_DIR)/test_daemon_server_ubsan: $(UBSAN_DIR)/daemon_core_br.o $(DAEMON_CORE_BR_HDR) $(UBSAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(UBSAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_server.c | $(BUILD_DIR)
+	$(CC) $(UBSAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_server.c daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(UBSAN_DIR)/daemon_core_br.o $(UBSAN_DIR)/raft_core.o $(UBSAN_STATIC_LIB) $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/fuzz_daemon_proto_ubsan: $(UBSAN_DIR)/daemon_proto.o $(DAEMON_PROTO_HDR) $(UBSAN_STATIC_LIB) tests/fuzz_daemon_proto.c | $(BUILD_DIR)
 	$(CC) $(UBSAN_CFLAGS) -DFUZZ_STANDALONE tests/fuzz_daemon_proto.c $(UBSAN_DIR)/daemon_proto.o $(UBSAN_STATIC_LIB) $(LDFLAGS) -o $@
@@ -919,23 +994,23 @@ ubsan: $(UBSAN_STATIC_LIB) $(BUILD_DIR)/test_s3_backend_ubsan $(BUILD_DIR)/test_
 $(FUZZER_CORE_OBJ): $(BEDROCK_SRCS) | $(FUZZER_DIR)
 	./bin/lang-maker build sqlite/core_bridge.rkt \
 		-o $(FUZZER_CORE_OBJ) \
-		--emit-h $(FUZZER_CORE_HDR) \
 		--sanitize=fuzzer \
-		--extra-c sqlite/c_mem.c \
-		--extra-c sqlite/s3_store.c \
 		$(BEDROCK_CORE_FLAGS)
-
-$(FUZZER_CORE_HDR): $(FUZZER_CORE_OBJ)
-	@test -f $@ || rm -f $(FUZZER_CORE_OBJ)
 
 $(FUZZER_C_API_OBJ): sqlite/c_api.c include/mvcc_sqlite.h | $(FUZZER_DIR)
 	$(CC) $(FUZZER_CFLAGS) -fPIC -c sqlite/c_api.c -o $@
 
-$(FUZZER_ENGINE_OBJ): $(ENGINE_SRCS) | $(FUZZER_DIR)
-	./bin/lang-maker build sqlite/engine/engine.rkt \
-		-o $@ --external-runtime --whole-program --sanitize=fuzzer $(BEDROCK_ENGINE_FLAGS)
+$(FUZZER_C_MEM_OBJ): sqlite/c_mem.c | $(FUZZER_DIR)
+	$(CC) $(FUZZER_CFLAGS) -fPIC -DSQLITE_NO_OBJ_WEAK_STUBS -c sqlite/c_mem.c -o $@
 
-$(FUZZER_STATIC_LIB): $(FUZZER_C_API_OBJ) $(FUZZER_ENGINE_OBJ) $(FUZZER_CORE_OBJ)
+$(FUZZER_S3_STORE_OBJ): sqlite/s3_store.c sqlite/s3_store.h | $(FUZZER_DIR)
+	$(CC) $(FUZZER_CFLAGS) -fPIC -c sqlite/s3_store.c -o $@
+
+$(FUZZER_S3_RT_OBJ): $(S3_RT_SRCS) | $(FUZZER_DIR)
+	./bin/lang-maker build sqlite/s3_bridge.rkt \
+		-o $@ --external-runtime --whole-program --sanitize=fuzzer $(BEDROCK_CORE_FLAGS)
+
+$(FUZZER_STATIC_LIB): $(FUZZER_C_API_OBJ) $(FUZZER_S3_STORE_OBJ) $(FUZZER_S3_RT_OBJ) $(FUZZER_C_MEM_OBJ) $(FUZZER_CORE_OBJ)
 	@rm -f $@
 	$(AR) rcs $@ $^
 
@@ -955,7 +1030,6 @@ fuzz-daemon-libfuzzer: $(BUILD_DIR)/fuzz_daemon_proto
 # Freestanding WebAssembly (`wasm32`) MVCC SQLite module (CLI + sqlite3_* C API) & browser demo
 WASM_DIR        ?= $(BUILD_DIR)/wasm
 WASM_CORE_OBJ   := $(WASM_DIR)/sqlite_core.o
-WASM_ENGINE_OBJ := $(WASM_DIR)/sqlite_engine.o
 WASM_RT_SRC     := $(WASM_DIR)/bedrock_runtime.c
 WASM_RT_OBJ     := $(WASM_DIR)/bedrock_runtime.o
 WASM_PLAT_OBJ   := $(WASM_DIR)/wasm_platform.o
@@ -1024,10 +1098,6 @@ $(WASM_CORE_OBJ): $(BEDROCK_SRCS) | $(WASM_DIR)
 	$(WASM_PATH_ENV) ./bin/lang-maker build sqlite/core_bridge.rkt \
 		-o $@ --target wasm32 $(WASM_OPT_LEVEL) --lto=full --external-runtime --whole-program $(BEDROCK_CORE_FLAGS)
 
-$(WASM_ENGINE_OBJ): $(ENGINE_SRCS) | $(WASM_DIR)
-	$(WASM_PATH_ENV) ./bin/lang-maker build sqlite/engine/engine.rkt \
-		-o $@ --target wasm32 $(WASM_OPT_LEVEL) --lto=full --external-runtime --whole-program $(BEDROCK_ENGINE_FLAGS)
-
 $(WASM_RT_SRC): compiler/src/kernel/runtime.rs | $(WASM_DIR)
 	./bin/lang-maker emit-runtime -o $@
 
@@ -1040,7 +1110,7 @@ $(WASM_PLAT_OBJ): sqlite/wasm/wasm_platform.c sqlite/wasm/wasm_platform.h | $(WA
 $(WASM_CLI_OBJ): sqlite/wasm/wasm_cli.c sqlite/wasm/wasm_platform.h | $(WASM_DIR)
 	$(CC) $(WASM_CFLAGS) -c sqlite/wasm/wasm_cli.c -o $@
 
-$(WASM_BIN): $(WASM_CLI_OBJ) $(WASM_PLAT_OBJ) $(WASM_RT_OBJ) $(WASM_ENGINE_OBJ) $(WASM_CORE_OBJ)
+$(WASM_BIN): $(WASM_CLI_OBJ) $(WASM_PLAT_OBJ) $(WASM_RT_OBJ) $(WASM_CORE_OBJ)
 	$(WASM_PATH_ENV) $(CC) --target=wasm32-unknown-unknown -nostdlib -flto \
 		-Wl,$(WASM_LINK_OPT) -Wl,--lto$(WASM_LINK_OPT) -Wl,--no-entry -Wl,--gc-sections -Wl,--strip-all -Wl,--merge-data-segments \
 		-Wl,--stack-first -Wl,-z,stack-size=2097152 \
@@ -1062,7 +1132,7 @@ ifdef WASM_OPT_EXE
 		$@ -o $@.opt && mv $@.opt $@
 endif
 
-$(WASM_LIB_BIN): $(WASM_PLAT_OBJ) $(WASM_RT_OBJ) $(WASM_ENGINE_OBJ) $(WASM_CORE_OBJ)
+$(WASM_LIB_BIN): $(WASM_PLAT_OBJ) $(WASM_RT_OBJ) $(WASM_CORE_OBJ)
 	$(WASM_PATH_ENV) $(CC) --target=wasm32-unknown-unknown -nostdlib -flto \
 		-Wl,$(WASM_LINK_OPT) -Wl,--lto$(WASM_LINK_OPT) -Wl,--no-entry -Wl,--gc-sections -Wl,--strip-all -Wl,--merge-data-segments \
 		-Wl,--stack-first -Wl,-z,stack-size=2097152 \

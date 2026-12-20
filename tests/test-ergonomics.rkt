@@ -1497,7 +1497,188 @@ BEDROCK
   (vec-push! v 1)
   n)
 BEDROCK
-       '("borrowed")))
+       '("borrowed"))
+
+      (printf "\n=== 10. Statement let, rodata slice-lit, for-slice/for-vec & auto loop invariants ===\n")
+      (define ergo-step5-src #<<BEDROCK
+#lang bedrock
+(require bedrock/std/vec
+         bedrock/std/bytes
+         bedrock/std/bytes-sugar)
+
+(define-fn (stmt-let-demo [x : u64]) -> u64
+  (let [a (+ x 1)])
+  (let [b : u64 (* a 2)] [c (+ b 3)])
+  (var [acc : u64 0])
+  (set! acc (+ c 4))
+  (let [final (+ acc (let () 5))])
+  final)
+
+(define-fn (slice-lit-demo) -> u64
+  (use-view [h (slice-lit "hello")])
+  (use-view [(bin bn) (slice-lit #"ab\0cd")])
+  (use-view [(emp en) (slice-lit "")])
+  (var [buf : ByteBuf (bytebuf-new)])
+  (bytebuf-append-lit! buf "key=")
+  (bytebuf-append-lit! buf "val")
+  (bytebuf-append-lit! buf "")
+  (use-view [(bs blen) (bytebuf-slice buf)])
+  (let [ok-buf (and (= blen 7)
+                    (slice-eq-lit? bs blen "key=val"))])
+  (if (and ok-buf (= bn 5) (= en 0) (= (slice-ref bin 2) 0))
+      (+ (zext u64 (slice-ref h 0)) (+ (zext u64 (slice-ref bin 4)) blen))
+      0))
+
+(define-fn (auto-inv-sum [s : (Ref (Slice u64 n))] [n : u64]) -> u64
+  (loop ([i : u64 0] [acc : u64 0])
+    (if (< i n)
+        (recur (+! i 1) (+ acc (slice-ref s i)))
+        acc)))
+
+(define-fn (auto-inv-rev [s : (Ref (Slice u64 n))] [n : u64]) -> u64
+  (loop ([i : u64 n] [acc : u64 0])
+    (if (> i 0)
+        (recur (-! i 1) (+ acc (slice-ref s (-! i 1))))
+        acc)))
+
+(define-fn (auto-inv-break [s : (Ref (Slice u64 n))] [n : u64]) -> u64
+  (loop ([i : u64 0] [acc : u64 0])
+    (when (>= i n) (break acc))
+    (recur (+! i 1) (+ acc (slice-ref s i)))))
+
+(define-fn (auto-inv-filter! [s : (Mut (Slice u64 n))] [n : u64] [min-v : u64]) -> u64
+  #:ensures (<= result n)
+  (loop ([i : u64 0] [w : u64 0])
+    (if (< i n)
+        (begin
+          (let [x (slice-ref s i)])
+          (if (>= x min-v)
+              (begin
+                (slice-set! s w x)
+                (recur (+! i 1) (+! w 1)))
+              (recur (+! i 1) w)))
+        w)))
+
+(define-fn (for-loops-demo) -> bool
+  (var [v : (Vec u64) (vec-new)])
+  (vec-push! v 5)
+  (vec-push! v 15)
+  (vec-push! v 25)
+  (vec-push! v 35)
+  (var [sum1 : u64 0])
+  (for-vec ([x v])
+    (set! sum1 (+ sum1 (deref x))))
+  ;; Mutate in place with index
+  (for-vec #:mut ([i x v])
+    (mut-set! x (+ (deref x) i)))
+  ;; Verify break & continue with label on for-vec
+  (var [sum2 : u64 0])
+  (for-vec #:label outer ([i x v])
+    (when (= i 1) (continue outer))
+    (when (= i 3) (break outer))
+    (set! sum2 (+ sum2 (deref x))))
+  ;; Verify for-slice (read + mut) + auto-invariant loops
+  (use-view #:mut [(s n) (vec-mut-slice v)])
+  (var [idx-weighted : u64 0])
+  (for-slice ([i x s n])
+    (set! idx-weighted (+ idx-weighted (* i (deref x)))))
+  (let [s-fwd (auto-inv-sum s n)])
+  (let [s-rev (auto-inv-rev s n)])
+  (let [s-brk (auto-inv-break s n)])
+  (for-slice #:mut ([x s n])
+    (mut-set! x (+ (deref x) 1)))
+  ;; v elements before filter: [6, 17, 28, 39] -> filter >= 20 -> [28, 39], kept=2
+  (let [kept (auto-inv-filter! s n 20)])
+  (use-view [ks (sub-slice s 0 kept)])
+  (let [kept-sum (auto-inv-sum ks kept)])
+  ;; sum1 = 5+15+25+35 = 80
+  ;; after +i: [5, 16, 27, 38] -> sum2 (i=0,2) = 5+27 = 32
+  ;; idx-weighted = 0*5 + 1*16 + 2*27 + 3*38 = 184
+  ;; s-fwd == s-rev == s-brk == 86
+  ;; kept == 2, kept-sum == 28+39 == 67
+  (and (= sum1 80)
+       (= sum2 32)
+       (= idx-weighted 184)
+       (= s-fwd 86)
+       (= s-rev 86)
+       (= s-brk 86)
+       (= kept 2)
+       (= kept-sum 67)))
+
+(define-test step5-ergonomics-and-auto-invariants
+  (and (= (stmt-let-demo 4) 22)
+       (= (slice-lit-demo) (+ 104 (+ 100 7)))
+       (for-loops-demo)))
+BEDROCK
+        )
+      (define step5-mod (compile-temp-module tmp "ergo_step5.rkt" ergo-step5-src))
+      (define step5-res
+        (run-bedrock-tests (path->string step5-mod)
+                           #:mode 'both
+                           #:checked? #t
+                           #:sanitize 'address
+                           #:quiet? #t))
+      (check-true "statement let, rodata slice-lit, for-slice/for-vec & auto loop invariants pass in Racket model (1/1)"
+                  (and (= (hash-ref step5-res 'test-count) 1)
+                       (= (hash-ref step5-res 'model-passed) 1)
+                       (= (hash-ref step5-res 'model-failed) 0))
+                  (format "~v" (hash-ref step5-res 'model-results)))
+      (check-true "statement let, rodata slice-lit, for-slice/for-vec & auto loop invariants pass natively with --checked + ASan (1/1)"
+                  (and (= (hash-ref step5-res 'native-passed) 1)
+                       (= (hash-ref step5-res 'native-failed) 0))
+                  (format "~v" (hash-ref step5-res 'native-results)))
+
+      ;; Negative tests for Step 5
+      (check-temp-module-error
+       tmp "neg_slice_lit_mut.rkt"
+       #<<BEDROCK
+#lang bedrock
+(define-fn (bad) -> u8
+  (let-view #:mut ([s (slice-lit "immutable")])
+    (slice-ref s 0)))
+BEDROCK
+       '("slice-lit"))
+
+      (check-temp-module-error
+       tmp "neg_for_vec_mutate_loaned.rkt"
+       #<<BEDROCK
+#lang bedrock
+(require bedrock/std/vec)
+(define-fn (bad [v : (Mut (Vec u64))]) -> Unit
+  (for-vec ([x v])
+    (vec-push! v (deref x))))
+BEDROCK
+       '("borrowed"))
+
+      (check-temp-module-error
+       tmp "neg_auto_inv_oob.rkt"
+       #<<BEDROCK
+#lang bedrock
+(define-fn (bad [s : (Ref (Slice u64 n))] [n : u64]) -> u64
+  (loop ([i : u64 0] [acc : u64 0])
+    (if (<= i n)
+        (recur (+ i 1) (+ acc (slice-ref s i)))
+        acc)))
+BEDROCK
+       '("slice-ref" "refuted"))
+
+      ;; Verify slice-lit emits read-only `.rodata` constant in LLVM IR (no stack byte-store array)
+      (define sl-ir-mod
+        (compile-temp-module
+         tmp "slice_lit_rodata.rkt"
+         #<<BEDROCK
+#lang bedrock
+(export-c (rodata_lit_check) -> u8
+  (use-view [(s n) (slice-lit "RODATA_MARKER_XYZ")])
+  (if (= n 17) (slice-ref s 0) 0))
+BEDROCK
+         ))
+      (define sl-ll (build-path tmp "slice_lit_rodata.ll"))
+      (build-bedrock-program sl-ir-mod #:output (build-path tmp "slice_lit_rodata.o") #:emit-ll sl-ll)
+      (define sl-ll-txt (file->string sl-ll))
+      (check-true "LLVM IR emits private unnamed_addr constant for slice-lit"
+                  (and (string-contains? sl-ll-txt "private unnamed_addr constant")
+                       (string-contains? sl-ll-txt "RODATA_MARKER_XYZ"))))
     (lambda () (delete-directory/files tmp #:must-exist? #f)))
   (printf "\nErgonomics & SMT Suite Summary: ~a passed, ~a failed\n" pass-count fail-count)
   (values pass-count fail-count))

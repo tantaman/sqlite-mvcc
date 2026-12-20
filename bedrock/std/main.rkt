@@ -1,0 +1,80 @@
+#lang bedrock/package
+
+(package bedrock/std
+  (description "Bedrock standard library: Vec, HashMap, Option, Result, Bytes, CString, Sync, OnceBox, Fiber, Sys")
+  (deps)
+  (cone-excludes sqlite/common sqlite/s3 sqlite/json sqlite/format sqlite/grammar sqlite/storage sqlite/search sqlite/ext sqlite/runtime sqlite/sql-core sqlite/sql-rows sqlite/sql-search sqlite/sql-plan sqlite/sql-exec sqlite/sql-write sqlite/sql-branch sqlite/sql-repl sqlite/rt sqlite/ext-abi sqlite daemon)
+  (unsafe (allow "vec.rkt" "cstring.rkt" "fiber.rkt" "once.rkt" "optional-box.rkt" "sync.rkt"))
+  (exports
+    (from "option.rkt"
+      Option None Some option-is-some? option-is-none? option-unwrap-or option-unwrap-or-else
+      option-map option-and-then option-with-ref option-with-mut)
+    (from "result.rkt"
+      Result Ok Err result-is-ok? result-is-err? result-unwrap-or result-unwrap-or-else
+      result-map result-map-err result-and-then))
+  (entry "bytes.rkt"
+    (opaque ByteBuf) bytebuf-new bytebuf-with-cap bytebuf-len bytebuf-cap bytebuf-is-empty?
+    bytebuf-reserve! bytebuf-push! bytebuf-push-u16-le! bytebuf-push-u32-le!
+    bytebuf-push-u64-le! bytebuf-append-slice! bytebuf-clear! bytebuf-slice bytebuf-mut-slice
+    bytes-eq? bytes-cmp bytes-starts-with? bytes-find-byte)
+  (entry "bytes-sugar.rkt"
+    bytes-lit bytes-append-lit! bytebuf-append-lit! bytes-eq-lit? bytes-eq-ci-lit? bytes-match
+    bytes-match-ci slice-eq-lit? slice-eq-ci-lit? slice-match slice-match-ci)
+  (entry "cstring.rkt"
+    CString cstring-null cstring-null? cstring-copy cstring-clone cstring-len cstring-view)
+  (entry "fiber.rkt"
+    (opaque Fiber) FiberResume fiber-new fiber-new-no-arg fiber-reset! fiber-reset-no-arg!
+    fiber-resume! fiber-park! fiber-in-fiber? fiber-set-tls-hooks! fiber-valid?)
+  (entry "hashmap.rkt"
+    (opaque HashMap) MapSlot SlotEmpty SlotTombstone SlotOccupied MapOpt MapNone MapSome
+    hashmap-new hashmap-with-cap hashmap-len hashmap-cap hashmap-is-empty hashmap-clear!
+    hashmap-insert! hashmap-insert-or-replace! hashmap-contains? hashmap-with-ref
+    hashmap-with-mut hashmap-remove! hashmap-for-each hashmap-for-each-mut hashmap-retain!
+    hash-u64 eq-u64 hash-i64 eq-i64)
+  (entry "once.rkt"
+    (opaque OnceBox) once-box-new once-box-is-init? once-box-set! once-box-get-or-init
+    once-box-with-ref once-box-with-mut)
+  (entry "option.rkt"
+    Option None Some option-is-some? option-is-none? option-unwrap-or option-unwrap-or-else
+    option-map option-and-then option-with-ref option-with-mut)
+  (entry "optional-box.rkt"
+    (opaque OptionalBox) box-empty box-present box-empty? box-with-ref box-with-mut
+    optional-box-view optional-box-mut-view)
+  (entry "result.rkt"
+    Result Ok Err result-is-ok? result-is-err? result-unwrap-or result-unwrap-or-else
+    result-map result-map-err result-and-then)
+  (entry "sync.rkt"
+    (opaque Mutex) MutexLockToken (opaque ReentrantMutex) (opaque RwLock) (opaque Condvar)
+    mutex-new mutex-lock-view mutex-lock-cond-view mutex-with-lock mutex-with-lock-cond
+    mutex-try-with-lock rmutex-new rmutex-lock-view rmutex-with-lock rmutex-try-with-lock
+    rmutex-lock-mut-view rmutex-with-mut rmutex-try-with-mut rwlock-new rwlock-read-view
+    rwlock-write-view rwlock-with-read rwlock-with-write rwlock-try-with-read
+    rwlock-try-with-write condvar-new condvar-wait! condvar-timedwait-ns! condvar-signal!
+    condvar-broadcast!)
+  (entry "sys.rkt"
+    Clock ClockNanos Random EnvGet FsOpen FsClose FsPread FsPwrite FsFsync FsSize FsTruncate
+    ObjGetRange ObjGetHead ObjPut ObjCasPut ObjDelete StepClock step-clock-new step-clock-now
+    step-clock-next! SeededRng seeded-rng-new seeded-rng-next! MemEnv mem-env-new mem-env-set!
+    mem-env-get mem-env-count (opaque MemFile) mem-file-new mem-file-open! mem-file-close!
+    mem-file-pread mem-file-pwrite! mem-file-fsync! mem-file-size mem-file-truncate!
+    mem-file-set-fail-after! mem-file-set-partial-fail! mem-file-set-fail-on-fsync!
+    mem-file-clear-faults! mem-file-write-count mem-file-fsync-count mem-file-byte-at
+    mem-file-set-byte! (opaque MemObjectStore) mem-obj-store-new mem-obj-store-get-range
+    mem-obj-store-get-head mem-obj-store-put! mem-obj-store-cas-put! mem-obj-store-delete!
+    mem-obj-store-count mem-obj-store-gets mem-obj-store-puts mem-obj-store-cas-puts
+    mem-obj-store-cas-conflicts mem-obj-store-deletes mem-obj-store-set-fail-after!
+    mem-obj-store-clear-faults! with-fixed-clock with-fixed-clock-nanos with-step-clock
+    with-fixed-random with-seeded-random with-empty-env with-mem-env with-mem-file
+    with-mem-object-store)
+  (entry "vec.rkt"
+    (opaque Vec) BoxedSlice vec-into-boxed-slice boxed-slice-len boxed-slice-swap!
+    boxed-slice-view boxed-slice-mut-view boxed-slice-at boxed-slice-at-mut VecOutOfBounds
+    VecOpt VecNone VecSome vec-new vec-try-with-cap vec-try-zeroed-u8 vec-try-zeroed-i64
+    vec-with-cap vec-len vec-cap vec-is-empty vec-ensure-cap! vec-reserve! vec-push! vec-pop!
+    vec-swap-remove! vec-retain! vec-replace! vec-set! vec-swap! vec-clear! vec-truncate!
+    vec-with-ref vec-with-mut vec-with-slice vec-with-mut-slice vec-slice vec-mut-slice vec-at
+    vec-at-mut vec-repeat-u8 vec-append-slice-u8! vec-append-slice-u8-nul!
+    vec-append-repeat-u8! CtrlBuckets ctrl-buckets-new ctrl-buckets-with-cap ctrl-buckets-cap
+    ctrl-buckets-ctrl ctrl-buckets-prefetch ctrl-buckets-val-at ctrl-buckets-val-at-mut
+    ctrl-buckets-with-key ctrl-buckets-with-kv ctrl-buckets-with-kv-mut ctrl-buckets-insert!
+    ctrl-buckets-replace! ctrl-buckets-remove! ctrl-buckets-move-to! ctrl-buckets-clear!))

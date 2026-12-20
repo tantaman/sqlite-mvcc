@@ -10,11 +10,11 @@
          bedrock/model/runtime
          bedrock/std/vec
          sqlite/model-shims
-         (except-in sqlite/bytes bytes-set!)
-         sqlite/sql-lexer-safe
-         sqlite/sql-parser-ast
-         sqlite/sql-parser
-         sqlite/sql-parser-ddl)
+         (except-in sqlite/common/bytes bytes-set!)
+         sqlite/grammar/sql-lexer-safe
+         sqlite/grammar/sql-parser-ast
+         sqlite/grammar/sql-parser
+         sqlite/grammar/sql-parser-ddl)
 
 (provide run-sql-parser-tests)
 

@@ -46,6 +46,8 @@
          hashmap-with-mut
          hashmap-remove!
          hashmap-for-each
+         hashmap-for-each-mut
+         hashmap-retain!
          hash-u64
          eq-u64
          hash-i64
@@ -529,3 +531,42 @@
                       (ctrl-buckets-with-kv #:types (K V Unit)
                         b base f (void))
                       (recur (+! base 1))))))))))))
+
+;; Invoke `(f k v-mut)` on every live `(key, val)` pair in `m` with mutable value access.
+(define-fn (hashmap-for-each-mut #:forall (K V)
+                                 [m : (Mut (HashMap K V))]
+                                 [f : (Fn ([k : (Ref K)] [v : (Mut V)]) -> Unit)]) -> Unit
+  (when (> (field m len) 0)
+    (let-view #:mut ([b (field m buckets)])
+      (let ([cap (ctrl-buckets-cap b)])
+        (loop ([i : u64 0]) #:invariant (<= i cap)
+          (when (< i cap)
+            (ctrl-buckets-with-kv-mut #:types (K V Unit) b i f (void))
+            (recur (+! i 1))))))))
+
+;; Retain only entries where `(pred k v-mut)` returns `#t`, dropping removed entries in place.
+(define-fn (hashmap-retain! #:forall (K V)
+                            [m : (Mut (HashMap K V))]
+                            [pred : (Fn ([k : (Ref K)] [v : (Mut V)]) -> bool)]) -> Unit
+  (when (> (field m len) 0)
+    (let ([cap (hashmap-cap m)])
+      (loop ([i : u64 0]) #:invariant (<= i cap)
+        (when (< i cap)
+          (let ([drop-it
+                 (let-view #:mut ([b (field m buckets)])
+                   (ctrl-buckets-with-kv-mut #:types (K V bool) b i
+                     (lambda ([k : (Ref K)] [v : (Mut V)])
+                       (not (pred k v)))
+                     #f))])
+            (when drop-it
+              (let ([new-ctrl (let-view ([b (field m buckets)])
+                                (hashmap-remove-ctrl-byte b cap i))])
+                (let ([old-opt (let-view #:mut ([b (field m buckets)])
+                                 (ctrl-buckets-remove! b i new-ctrl))])
+                  (match old-opt
+                    [(VecSome _old)
+                     (set-field! m len (- (field m len) 1))
+                     (when (= new-ctrl 1)
+                       (set-field! m tombstones (+ (field m tombstones) 1)))]
+                    [(VecNone) (void)])))))
+          (recur (+! i 1)))))))

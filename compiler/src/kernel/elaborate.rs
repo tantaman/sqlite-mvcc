@@ -11,8 +11,11 @@ use crate::sexpr::Loc;
 /// Cross-module environment holding all declarations visible to a module.
 pub struct CheckEnv {
     pub mod_path: String,
+    pub pkg_name: Option<String>,
     pub structs: HashMap<KRef, DStruct>,
     pub unions: HashMap<KRef, DUnion>,
+    pub opaque_structs: HashMap<KRef, String>,
+    pub opaque_unions: HashMap<KRef, String>,
     pub effects: HashMap<KRef, DEffect>,
     pub consts: HashMap<KRef, DConst>,
     pub globals: HashMap<KRef, DGlobal>,
@@ -36,8 +39,11 @@ impl CheckEnv {
     pub fn build(m: &ParsedModule, imported: &[ModuleArtifact]) -> Self {
         let mut env = Self {
             mod_path: m.mod_path.clone(),
+            pkg_name: m.pkg_name.clone(),
             structs: HashMap::new(),
             unions: HashMap::new(),
+            opaque_structs: HashMap::new(),
+            opaque_unions: HashMap::new(),
             effects: HashMap::new(),
             consts: HashMap::new(),
             globals: HashMap::new(),
@@ -144,10 +150,6 @@ impl CheckEnv {
             }
         }
 
-        fn art_provides(art: &ModuleArtifact, sym: &str) -> bool {
-            art.provide_all || art.provides.iter().any(|p| p == sym)
-        }
-
         let direct_set: HashSet<&str> = m.direct_imports.iter().map(|s| s.as_str()).collect();
         // Compute transitive closure of `m.direct_imports` (matching Racket's `imported-artifacts`).
         let art_by_path: HashMap<&str, &ModuleArtifact> = imported
@@ -166,29 +168,62 @@ impl CheckEnv {
             }
         }
 
-        // First register all imported artifacts in canonical maps and transitive provided
+        // First register all reachable imported artifacts in canonical maps and transitive provided
         // symbols in `*_by_name` (matching `bedrock/checker/elaborate.rkt:159-171`),
         // then register direct imports so direct imports take precedence over transitive ones.
-        for pass in 0..2 {
-            for art in imported {
+        let reachable_arts: Vec<(&ModuleArtifact, bool, Option<HashSet<&str>>)> = imported
+            .iter()
+            .filter(|art| reachable_set.contains(art.mod_path.as_str()))
+            .map(|art| {
                 let is_direct = direct_set.contains(art.mod_path.as_str());
-                let is_reachable = reachable_set.contains(art.mod_path.as_str());
+                let prov = if art.provide_all {
+                    None
+                } else {
+                    Some(art.provides.iter().map(|s| s.as_str()).collect())
+                };
+                (art, is_direct, prov)
+            })
+            .collect();
+
+        let provides_sym = |prov: &Option<HashSet<&str>>, sym: &str| -> bool {
+            match prov {
+                None => true,
+                Some(set) => set.contains(sym),
+            }
+        };
+
+        for pass in 0..2 {
+            for &(art, is_direct, ref prov) in &reachable_arts {
+                // Foreign packaged modules expose symbols exclusively through `parse.rs`'s
+                // package-boundary-checked qualified `KRef` resolution; never leak unexported
+                // symbols from another package into `*_by_name`.
+                let allow_by_name = !(art.pkg_name.is_some() && art.pkg_name != m.pkg_name);
                 if pass == 0 {
-                    // Canonical registration for all reachable/imported artifacts
+                    // Canonical registration for all reachable imported artifacts
                     for d in &art.structs {
                         let kr = KRef::qualified(&art.mod_path, &d.name);
                         env.structs.insert(kr.clone(), d.clone());
-                        if is_reachable && !is_direct && art_provides(art, &d.name) {
+                        if let Some(ref pname) = art.pkg_name {
+                            if art.opaque_types.contains(&d.name) {
+                                env.opaque_structs.insert(kr.clone(), pname.clone());
+                            }
+                        }
+                        if allow_by_name && !is_direct && provides_sym(prov, &d.name) {
                             env.struct_by_name.insert(d.name.clone(), kr);
                         }
                     }
                     for d in &art.unions {
                         let kr = KRef::qualified(&art.mod_path, &d.name);
                         env.unions.insert(kr.clone(), d.clone());
-                        if is_reachable
+                        if let Some(ref pname) = art.pkg_name {
+                            if art.opaque_types.contains(&d.name) {
+                                env.opaque_unions.insert(kr.clone(), pname.clone());
+                            }
+                        }
+                        if allow_by_name
                             && !is_direct
-                            && (art_provides(art, &d.name)
-                                || d.variants.iter().any(|v| art_provides(art, &v.tag)))
+                            && (provides_sym(prov, &d.name)
+                                || d.variants.iter().any(|v| provides_sym(prov, &v.tag)))
                         {
                             env.union_by_name.insert(d.name.clone(), kr);
                         }
@@ -196,14 +231,17 @@ impl CheckEnv {
                     for d in &art.effects {
                         let kr = KRef::qualified(&art.mod_path, &d.name);
                         env.effects.insert(kr.clone(), d.clone());
-                        if is_reachable && !is_direct && art_provides(art, &d.name) {
+                        if (allow_by_name || art.public_effects.contains(&d.name))
+                            && !is_direct
+                            && provides_sym(prov, &d.name)
+                        {
                             env.effect_by_name.insert(d.name.clone(), kr);
                         }
                     }
                     for d in &art.consts {
                         let kr = KRef::qualified(&art.mod_path, &d.name);
                         env.consts.insert(kr.clone(), strip_const(d));
-                        if is_reachable && !is_direct && art_provides(art, &d.name) {
+                        if allow_by_name && !is_direct && provides_sym(prov, &d.name) {
                             env.const_by_name.insert(d.name.clone(), kr);
                         }
                     }
@@ -219,104 +257,111 @@ impl CheckEnv {
                                 loc: d.loc.clone(),
                             },
                         );
-                        if is_reachable && !is_direct && art_provides(art, &d.name) {
+                        if allow_by_name && !is_direct && provides_sym(prov, &d.name) {
                             env.global_by_name.insert(d.name.clone(), kr);
                         }
                     }
                     for d in &art.dispatch_tables {
                         let kr = KRef::qualified(&art.mod_path, &d.name);
                         env.dispatch_tables.insert(kr.clone(), d.clone());
-                        if is_reachable && !is_direct && art_provides(art, &d.name) {
+                        if allow_by_name && !is_direct && provides_sym(prov, &d.name) {
                             env.dispatch_table_by_name.insert(d.name.clone(), kr);
                         }
                     }
                     for d in &art.fns {
                         let kr = KRef::qualified(&art.mod_path, &d.name);
                         env.fns.insert(kr.clone(), strip_fn(d));
-                        if is_reachable && !is_direct && art_provides(art, &d.name) {
+                        if allow_by_name && !is_direct && provides_sym(prov, &d.name) {
                             env.fn_by_name.insert(d.name.clone(), kr);
                         }
                     }
                     for d in &art.exports_c {
                         let kr = KRef::qualified(&art.mod_path, &d.name);
                         env.exports_c.insert(kr.clone(), strip_export_c(d));
-                        if is_reachable && !is_direct && art_provides(art, &d.name) {
+                        if allow_by_name && !is_direct && provides_sym(prov, &d.name) {
                             env.fn_by_name.insert(d.name.clone(), kr);
                         }
                     }
                     for d in &art.imports_c {
                         let kr = KRef::qualified(&art.mod_path, &d.name);
                         env.imports_c.insert(kr.clone(), d.clone());
-                        if is_reachable && !is_direct && art_provides(art, &d.name) {
+                        if allow_by_name && !is_direct && provides_sym(prov, &d.name) {
                             env.fn_by_name.insert(d.name.clone(), kr);
                         }
                     }
                     for d in &art.actors {
                         let kr = KRef::qualified(&art.mod_path, &d.name);
                         env.actors.insert(kr.clone(), strip_actor(d));
-                        if is_reachable && !is_direct && art_provides(art, &d.name) {
+                        if allow_by_name && !is_direct && provides_sym(prov, &d.name) {
                             env.actor_by_name.insert(d.name.clone(), kr);
                         }
                     }
-                } else if is_direct {
+                } else if is_direct && !allow_by_name {
+                    for d in &art.effects {
+                        if art.public_effects.contains(&d.name) && provides_sym(prov, &d.name) {
+                            env.effect_by_name
+                                .insert(d.name.clone(), KRef::qualified(&art.mod_path, &d.name));
+                        }
+                    }
+                } else if is_direct && allow_by_name {
                     for d in &art.structs {
-                        if art_provides(art, &d.name) {
+                        if provides_sym(prov, &d.name) {
                             env.struct_by_name
                                 .insert(d.name.clone(), KRef::qualified(&art.mod_path, &d.name));
                         }
                     }
                     for d in &art.unions {
-                        if art_provides(art, &d.name)
-                            || d.variants.iter().any(|v| art_provides(art, &v.tag))
+                        if provides_sym(prov, &d.name)
+                            || d.variants.iter().any(|v| provides_sym(prov, &v.tag))
                         {
                             env.union_by_name
                                 .insert(d.name.clone(), KRef::qualified(&art.mod_path, &d.name));
                         }
                     }
                     for d in &art.effects {
-                        if art_provides(art, &d.name) {
+                        if provides_sym(prov, &d.name) {
                             env.effect_by_name
                                 .insert(d.name.clone(), KRef::qualified(&art.mod_path, &d.name));
                         }
                     }
                     for d in &art.consts {
-                        if art_provides(art, &d.name) {
+                        if provides_sym(prov, &d.name) {
                             env.const_by_name
                                 .insert(d.name.clone(), KRef::qualified(&art.mod_path, &d.name));
                         }
                     }
                     for d in &art.globals {
-                        if art_provides(art, &d.name) {
+                        if provides_sym(prov, &d.name) {
                             env.global_by_name
                                 .insert(d.name.clone(), KRef::qualified(&art.mod_path, &d.name));
                         }
                     }
                     for d in &art.dispatch_tables {
-                        if art_provides(art, &d.name) {
+                        if provides_sym(prov, &d.name) {
                             env.dispatch_table_by_name
                                 .insert(d.name.clone(), KRef::qualified(&art.mod_path, &d.name));
                         }
                     }
                     for d in &art.fns {
-                        if art_provides(art, &d.name) {
+                        if provides_sym(prov, &d.name) {
                             env.fn_by_name
                                 .insert(d.name.clone(), KRef::qualified(&art.mod_path, &d.name));
                         }
                     }
                     for d in &art.exports_c {
-                        if art_provides(art, &d.name) {
+                        if provides_sym(prov, &d.name) {
                             env.fn_by_name
                                 .insert(d.name.clone(), KRef::qualified(&art.mod_path, &d.name));
                         }
                     }
                     for d in &art.imports_c {
-                        if art_provides(art, &d.name) {
+                        if provides_sym(prov, &d.name) {
                             env.fn_by_name
                                 .insert(d.name.clone(), KRef::qualified(&art.mod_path, &d.name));
                         }
                     }
                     for d in &art.actors {
-                        if art_provides(art, &d.name) {
+                        if provides_sym(prov, &d.name) {
                             env.actor_by_name
                                 .insert(d.name.clone(), KRef::qualified(&art.mod_path, &d.name));
                         }
@@ -326,29 +371,52 @@ impl CheckEnv {
         }
 
         // Local declarations shadow imports
+        env.update_local_decls(m);
+        env
+    }
+
+    /// Overlay/refresh local module declarations into `self` in-place without
+    /// re-cloning imported module environments.
+    fn update_local_decls(&mut self, m: &ParsedModule) {
         for d in &m.structs {
             let kr = KRef::qualified(&m.mod_path, &d.name);
-            env.structs.insert(kr.clone(), d.clone());
-            env.struct_by_name.insert(d.name.clone(), kr);
+            self.structs.insert(kr.clone(), d.clone());
+            self.struct_by_name.insert(d.name.clone(), kr);
         }
         for d in &m.unions {
             let kr = KRef::qualified(&m.mod_path, &d.name);
-            env.unions.insert(kr.clone(), d.clone());
-            env.union_by_name.insert(d.name.clone(), kr);
+            self.unions.insert(kr.clone(), d.clone());
+            self.union_by_name.insert(d.name.clone(), kr);
         }
         for d in &m.effects {
             let kr = KRef::qualified(&m.mod_path, &d.name);
-            env.effects.insert(kr.clone(), d.clone());
-            env.effect_by_name.insert(d.name.clone(), kr);
+            self.effects.insert(kr.clone(), d.clone());
+            self.effect_by_name.insert(d.name.clone(), kr);
         }
         for d in &m.consts {
             let kr = KRef::qualified(&m.mod_path, &d.name);
-            env.consts.insert(kr.clone(), strip_const(d));
-            env.const_by_name.insert(d.name.clone(), kr);
+            let init = if matches!(
+                d.init.kind,
+                ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Float(_)
+            ) {
+                d.init.clone()
+            } else {
+                Expr::new(ExprKind::Unit, Some(d.ty.clone()), d.loc.clone())
+            };
+            self.consts.insert(
+                kr.clone(),
+                DConst {
+                    name: d.name.clone(),
+                    ty: d.ty.clone(),
+                    init,
+                    loc: d.loc.clone(),
+                },
+            );
+            self.const_by_name.insert(d.name.clone(), kr);
         }
         for d in &m.globals {
             let kr = KRef::qualified(&m.mod_path, &d.name);
-            env.globals.insert(
+            self.globals.insert(
                 kr.clone(),
                 DGlobal {
                     name: d.name.clone(),
@@ -358,34 +426,78 @@ impl CheckEnv {
                     loc: d.loc.clone(),
                 },
             );
-            env.global_by_name.insert(d.name.clone(), kr);
+            self.global_by_name.insert(d.name.clone(), kr);
         }
         for d in &m.dispatch_tables {
             let kr = KRef::qualified(&m.mod_path, &d.name);
-            env.dispatch_tables.insert(kr.clone(), d.clone());
-            env.dispatch_table_by_name.insert(d.name.clone(), kr);
+            self.dispatch_tables.insert(kr.clone(), d.clone());
+            self.dispatch_table_by_name.insert(d.name.clone(), kr);
         }
         for d in &m.fns {
             let kr = KRef::qualified(&m.mod_path, &d.name);
-            env.fns.insert(kr.clone(), strip_fn(d));
-            env.fn_by_name.insert(d.name.clone(), kr);
+            self.fns.insert(
+                kr.clone(),
+                DFn {
+                    name: d.name.clone(),
+                    forall: d.forall.clone(),
+                    regions: d.regions.clone(),
+                    ghosts: d.ghosts.clone(),
+                    params: d.params.clone(),
+                    ret_ty: d.ret_ty.clone(),
+                    requires: d.requires.clone(),
+                    ensures: d.ensures.clone(),
+                    effects: d.effects.clone(),
+                    body: Expr::new(ExprKind::Unit, Some(d.ret_ty.clone()), d.loc.clone()),
+                    loc: d.loc.clone(),
+                    attrs: d.attrs.clone(),
+                },
+            );
+            self.fn_by_name.insert(d.name.clone(), kr);
         }
         for d in &m.exports_c {
             let kr = KRef::qualified(&m.mod_path, &d.name);
-            env.exports_c.insert(kr.clone(), strip_export_c(d));
-            env.fn_by_name.insert(d.name.clone(), kr);
+            self.exports_c.insert(
+                kr.clone(),
+                DExportC {
+                    name: d.name.clone(),
+                    params: d.params.clone(),
+                    ret_ty: d.ret_ty.clone(),
+                    body: Expr::new(ExprKind::Unit, Some(d.ret_ty.clone()), d.loc.clone()),
+                    loc: d.loc.clone(),
+                    attrs: d.attrs.clone(),
+                },
+            );
+            self.fn_by_name.insert(d.name.clone(), kr);
         }
         for d in &m.imports_c {
             let kr = KRef::qualified(&m.mod_path, &d.name);
-            env.imports_c.insert(kr.clone(), d.clone());
-            env.fn_by_name.insert(d.name.clone(), kr);
+            self.imports_c.insert(kr.clone(), d.clone());
+            self.fn_by_name.insert(d.name.clone(), kr);
         }
         for d in &m.actors {
             let kr = KRef::qualified(&m.mod_path, &d.name);
-            env.actors.insert(kr.clone(), strip_actor(d));
-            env.actor_by_name.insert(d.name.clone(), kr);
+            self.actors.insert(
+                kr.clone(),
+                DActor {
+                    name: d.name.clone(),
+                    fields: d.fields.clone(),
+                    handlers: d
+                        .handlers
+                        .iter()
+                        .map(|h| DActorOn {
+                            msg_name: h.msg_name.clone(),
+                            params: h.params.clone(),
+                            ret_ty: h.ret_ty.clone(),
+                            effects: h.effects.clone(),
+                            body: Expr::new(ExprKind::Unit, Some(h.ret_ty.clone()), h.loc.clone()),
+                            loc: h.loc.clone(),
+                        })
+                        .collect(),
+                    loc: d.loc.clone(),
+                },
+            );
+            self.actor_by_name.insert(d.name.clone(), kr);
         }
-        env
     }
 
     pub fn layout(&self, ptr_size: usize) -> LayoutEnv<'_> {
@@ -393,6 +505,7 @@ impl CheckEnv {
             structs: &self.structs,
             unions: &self.unions,
             ptr_size,
+            cache: None,
         }
     }
 
@@ -681,6 +794,24 @@ impl<'a> ElabCtx<'a> {
                 .unwrap_or(false)
     }
 
+    fn foreign_opaque_struct(&self, cref: &KRef) -> Option<&str> {
+        let def_pkg = self.env.opaque_structs.get(cref)?.as_str();
+        if self.env.pkg_name.as_deref() == Some(def_pkg) {
+            None
+        } else {
+            Some(def_pkg)
+        }
+    }
+
+    fn foreign_opaque_union(&self, cref: &KRef) -> Option<&str> {
+        let def_pkg = self.env.opaque_unions.get(cref)?.as_str();
+        if self.env.pkg_name.as_deref() == Some(def_pkg) {
+            None
+        } else {
+            Some(def_pkg)
+        }
+    }
+
     /// Construct a canonical zero-initialized elaborated expression for `ty`, or return an error
     /// if `ty` cannot safely be zero-initialized (e.g., owned resources, tagged unions, foreign
     /// `#:drop` structs, or raw pointers outside `unsafe`).
@@ -809,6 +940,12 @@ impl<'a> ElabCtx<'a> {
                         loc, sd.name, ctx_name
                     ));
                 }
+                if let Some(pkg) = self.foreign_opaque_struct(&cr) {
+                    return Err(format!(
+                        "bedrock [package]: {}: cannot zero-initialize opaque struct `{}` outside its defining package `{}` in {}",
+                        loc, sd.name, pkg, ctx_name
+                    ));
+                }
                 if sd.drop_fn.is_some() {
                     return Err(format!(
                         "bedrock [elaborate]: {}: cannot zero-initialize #:drop struct `{}` in {}",
@@ -904,6 +1041,12 @@ impl<'a> ElabCtx<'a> {
             return Err(format!(
                 "bedrock [elaborate]: {}: cannot directly construct foreign #:drop struct `{}` outside its defining module (use its public constructors or `unsafe`)",
                 loc, sdecl.name
+            ));
+        }
+        if let Some(pkg) = self.foreign_opaque_struct(&cr) {
+            return Err(format!(
+                "bedrock [package]: {}: cannot directly construct opaque struct `{}` outside its defining package `{}` (use its public constructors)",
+                loc, sdecl.name, pkg
             ));
         }
         let sdecl = sdecl.clone();
@@ -2622,6 +2765,12 @@ impl<'a> ElabCtx<'a> {
                         loc, sdecl.name
                     ));
                 }
+                if let Some(pkg) = self.foreign_opaque_struct(&cr) {
+                    return Err(format!(
+                        "bedrock [package]: {}: cannot directly construct opaque struct `{}` outside its defining package `{}` (use its public constructors)",
+                        loc, sdecl.name, pkg
+                    ));
+                }
                 let sdecl = sdecl.clone();
                 if sdecl.layout == StructLayoutKind::Union {
                     let Some(ufname) = union_field else {
@@ -2843,9 +2992,15 @@ impl<'a> ElabCtx<'a> {
                 let t2 = self.elab_expr(target, None)?;
                 let fty = match t2.ty_ref().clone() {
                     Type::Struct(r, ta) => {
-                        let (_, sdecl) = self.env.lookup_struct(&r).ok_or_else(|| {
+                        let (cref, sdecl) = self.env.lookup_struct(&r).ok_or_else(|| {
                             format!("bedrock [elaborate]: {}: unknown struct `{}`", loc, r.name)
                         })?;
+                        if let Some(pkg) = self.foreign_opaque_struct(&cref) {
+                            return Err(format!(
+                                "bedrock [package]: {}: cannot access field `{}` of opaque struct `{}` outside its defining package `{}` (use its public API)",
+                                loc, field_name, sdecl.name, pkg
+                            ));
+                        }
                         lookup_struct_field_ty(self.env, sdecl, &ta, field_name).ok_or_else(|| {
                             format!(
                                 "bedrock [elaborate]: {}: struct `{}` has no field `{}`",
@@ -2905,6 +3060,12 @@ impl<'a> ElabCtx<'a> {
                             return Err(format!(
                                 "bedrock [elaborate]: {}: cannot mutate field `{}` of foreign #:drop struct `{}` outside its defining module (use its public API or `unsafe`)",
                                 loc, field_name, sdecl.name
+                            ));
+                        }
+                        if let Some(pkg) = self.foreign_opaque_struct(&cref) {
+                            return Err(format!(
+                                "bedrock [package]: {}: cannot mutate field `{}` of opaque struct `{}` outside its defining package `{}` (use its public API)",
+                                loc, field_name, sdecl.name, pkg
                             ));
                         }
                         lookup_struct_field_ty(self.env, sdecl, &ta, field_name).ok_or_else(|| {
@@ -3152,6 +3313,12 @@ impl<'a> ElabCtx<'a> {
                         loc, union_ref.name
                     )
                 })?;
+                if let Some(pkg) = self.foreign_opaque_union(&cr) {
+                    return Err(format!(
+                        "bedrock [package]: {}: cannot construct variant `{}` of opaque union `{}` outside its defining package `{}` (use its public constructors)",
+                        loc, tag, udecl.name, pkg
+                    ));
+                }
                 let udecl = udecl.clone();
                 let vdecl = udecl
                     .variants
@@ -3336,9 +3503,15 @@ impl<'a> ElabCtx<'a> {
                         ))
                     }
                 };
-                let (_, udecl) = self.env.lookup_union(&uref).ok_or_else(|| {
+                let (cr, udecl) = self.env.lookup_union(&uref).ok_or_else(|| {
                     format!("bedrock [elaborate]: {}: unknown union `{}`", loc, uref.name)
                 })?;
+                if let Some(pkg) = self.foreign_opaque_union(&cr) {
+                    return Err(format!(
+                        "bedrock [package]: {}: cannot pattern-match opaque union `{}` outside its defining package `{}` (use its public API)",
+                        loc, udecl.name, pkg
+                    ));
+                }
                 let udecl = udecl.clone();
                 let tenv: HashMap<String, Type> = udecl
                     .forall
@@ -3584,6 +3757,12 @@ impl<'a> ElabCtx<'a> {
                             return Err(format!(
                                 "bedrock [elaborate]: {}: cannot take #:mut view of field `{}` of foreign #:drop struct `{}` outside its defining module (use its public API or `unsafe`)",
                                 loc, fname, sdecl.name
+                            ));
+                        }
+                        if let Some(pkg) = self.foreign_opaque_struct(&cref) {
+                            return Err(format!(
+                                "bedrock [package]: {}: cannot take view of field `{}` of opaque struct `{}` outside its defining package `{}` (use its public API)",
+                                loc, fname, sdecl.name, pkg
                             ));
                         }
                         let fty =
@@ -3837,6 +4016,28 @@ impl<'a> ElabCtx<'a> {
                             ));
                         }
                         (ViewExpr::StaticRef(cr), vec![g.ty.clone()])
+                    }
+                    ViewExpr::SliceLit(bs) => {
+                        if names.len() != 1 {
+                            return Err(format!(
+                                "bedrock [elaborate]: {}: let-view slice-lit binds 1 or 2 names, got {}",
+                                loc,
+                                names.len()
+                            ));
+                        }
+                        if *is_mut {
+                            return Err(format!(
+                                "bedrock [elaborate]: {}: cannot take #:mut view of `slice-lit` (byte literals are immutable read-only data)",
+                                loc
+                            ));
+                        }
+                        (
+                            ViewExpr::SliceLit(bs.clone()),
+                            vec![Type::Slice(
+                                Box::new(Type::U8),
+                                Box::new(Ix::Lit(bs.len() as i128, 64)),
+                            )],
+                        )
                     }
                     ViewExpr::SharedDeref(t) => {
                         if names.len() != 1 {
@@ -6473,7 +6674,8 @@ impl<'a> ElabCtx<'a> {
                 check_expected(&Type::Unit, expected, loc, "atomic-store!")?;
                 Ok(mk(vec![a2, v2], Type::Unit, targ))
             }
-            "atomic-fetch-add!" | "atomic-fetch-sub!" => {
+            "atomic-fetch-add!" | "atomic-fetch-sub!" | "atomic-fetch-or!"
+            | "atomic-fetch-and!" | "atomic-fetch-xor!" | "atomic-swap!" => {
                 require_arity(2)?;
                 let a2 = self.elab_expr(&args[0], Some(&Type::AtomicU64))?;
                 let d2 = self.elab_expr(&args[1], Some(&Type::U64))?;
@@ -8585,9 +8787,13 @@ pub fn elaborate_module(
     m: &ParsedModule,
     imported: &[ModuleArtifact],
 ) -> Result<(ParsedModule, CheckEnv), String> {
-    let env0 = CheckEnv::build(m, imported);
+    let mut env = CheckEnv::build(m, imported);
     let mut sig_m = ParsedModule {
         mod_path: m.mod_path.clone(),
+        pkg_name: m.pkg_name.clone(),
+        opaque_types: m.opaque_types.clone(),
+        public_effects: m.public_effects.clone(),
+        raw_provides: m.raw_provides.clone(),
         source_text: String::new(),
         was_expanded: m.was_expanded,
         direct_imports: m.direct_imports.clone(),
@@ -8610,7 +8816,7 @@ pub fn elaborate_module(
 
     // Pass 1A-types: Elaborate struct fields, union variants, and const types first
     for s in &m.structs {
-        let mut ctx = ElabCtx::new(&env0);
+        let mut ctx = ElabCtx::new(&env);
         for tv in &s.forall {
             ctx.type_vars.insert(tv.clone());
         }
@@ -8631,7 +8837,7 @@ pub fn elaborate_module(
         }
         let drop2 = match &s.drop_fn {
             Some(df) => {
-                let Some((cref, _)) = env0.lookup_fn(df) else {
+                let Some((cref, _)) = env.lookup_fn(df) else {
                     return Err(format!(
                         "bedrock [elaborate]: {}: unknown #:drop function `{}` on struct `{}`",
                         s.loc, df.name, s.name
@@ -8674,7 +8880,8 @@ pub fn elaborate_module(
             || s.fields.iter().any(|f| f.inline)
             || s.static_zero
     }) {
-        let tmp_env = CheckEnv::build(&sig_m, imported);
+        env.update_local_decls(&sig_m);
+        let tmp_env = &env;
         for s in &sig_m.structs {
             if s.static_zero {
                 if s.layout != StructLayoutKind::C {
@@ -8740,7 +8947,7 @@ pub fn elaborate_module(
     }
 
     for u in &m.unions {
-        let mut ctx = ElabCtx::new(&env0);
+        let mut ctx = ElabCtx::new(&env);
         for tv in &u.forall {
             ctx.type_vars.insert(tv.clone());
         }
@@ -8783,7 +8990,7 @@ pub fn elaborate_module(
 
     let mut consts_typed = Vec::with_capacity(m.consts.len());
     for c in &m.consts {
-        let mut ctx = ElabCtx::new(&env0);
+        let mut ctx = ElabCtx::new(&env);
         let cty = ctx.elab_type(&c.ty, &c.loc)?;
         consts_typed.push(DConst {
             name: c.name.clone(),
@@ -8794,55 +9001,111 @@ pub fn elaborate_module(
     }
 
     // Pass 1A-consts: Validate const types and fold const initializers with cycle detection
-    let mut types_mod = m.clone();
-    types_mod.structs = sig_m.structs.clone();
-    types_mod.unions = sig_m.unions.clone();
-    types_mod.consts = consts_typed.clone();
-    let env_types = CheckEnv::build(&types_mod, imported);
+    for d in &sig_m.structs {
+        let kr = KRef::qualified(&m.mod_path, &d.name);
+        env.structs.insert(kr.clone(), d.clone());
+        env.struct_by_name.insert(d.name.clone(), kr);
+    }
+    for d in &sig_m.unions {
+        let kr = KRef::qualified(&m.mod_path, &d.name);
+        env.unions.insert(kr.clone(), d.clone());
+        env.union_by_name.insert(d.name.clone(), kr);
+    }
+    for d in &consts_typed {
+        let kr = KRef::qualified(&m.mod_path, &d.name);
+        env.consts.insert(
+            kr.clone(),
+            DConst {
+                name: d.name.clone(),
+                ty: d.ty.clone(),
+                init: Expr::new(ExprKind::Unit, Some(d.ty.clone()), d.loc.clone()),
+                loc: d.loc.clone(),
+            },
+        );
+        env.const_by_name.insert(d.name.clone(), kr);
+    }
 
-    let mut local_consts: HashMap<KRef, DConst> = HashMap::new();
-    for c in &consts_typed {
-        local_consts.insert(KRef::qualified(&m.mod_path, &c.name), c.clone());
-    }
-    let mut imported_consts: HashMap<KRef, DConst> = HashMap::new();
-    for art in imported {
-        for c in &art.consts {
-            imported_consts.insert(KRef::qualified(&art.mod_path, &c.name), c.clone());
+    if !consts_typed.is_empty() {
+        let mut local_consts: HashMap<KRef, DConst> = HashMap::with_capacity(consts_typed.len());
+        for c in &consts_typed {
+            local_consts.insert(KRef::qualified(&m.mod_path, &c.name), c.clone());
         }
-    }
-    let mut folder = ConstFolder {
-        mod_path: &m.mod_path,
-        env: &env_types,
-        local_consts,
-        imported_consts,
-        cache: HashMap::new(),
-        visiting: HashSet::new(),
-    };
-    for c in &consts_typed {
-        if !valid_const_type(&c.ty, &env_types, &HashSet::new()) {
-            return Err(format!(
-                "bedrock [elaborate]: {}: define-const `{}` has unsupported type `{}` (must be scalar, array, or plain struct/union of constants)",
-                c.loc, c.name, c.ty
-            ));
+        let mut imported_consts: HashMap<KRef, DConst> = HashMap::new();
+        for art in imported {
+            for c in &art.consts {
+                imported_consts.insert(KRef::qualified(&art.mod_path, &c.name), c.clone());
+            }
         }
-        let folded =
-            folder.resolve_const_init(&KRef::qualified(&m.mod_path, &c.name), &c.loc)?;
-        sig_m.consts.push(DConst {
-            name: c.name.clone(),
-            ty: c.ty.clone(),
-            init: folded,
-            loc: c.loc.clone(),
-        });
+        let mut folder = ConstFolder {
+            mod_path: &m.mod_path,
+            env: &env,
+            local_consts,
+            imported_consts,
+            cache: HashMap::new(),
+            visiting: HashSet::new(),
+        };
+        for c in &consts_typed {
+            if !valid_const_type(&c.ty, &env, &HashSet::new()) {
+                return Err(format!(
+                    "bedrock [elaborate]: {}: define-const `{}` has unsupported type `{}` (must be scalar, array, or plain struct/union of constants)",
+                    c.loc, c.name, c.ty
+                ));
+            }
+            let folded =
+                folder.resolve_const_init(&KRef::qualified(&m.mod_path, &c.name), &c.loc)?;
+            sig_m.consts.push(DConst {
+                name: c.name.clone(),
+                ty: c.ty.clone(),
+                init: folded,
+                loc: c.loc.clone(),
+            });
+        }
+        for d in &sig_m.consts {
+            let kr = KRef::qualified(&m.mod_path, &d.name);
+            let init = if matches!(
+                d.init.kind,
+                ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Float(_)
+            ) {
+                d.init.clone()
+            } else {
+                Expr::new(ExprKind::Unit, Some(d.ty.clone()), d.loc.clone())
+            };
+            env.consts.insert(
+                kr.clone(),
+                DConst {
+                    name: d.name.clone(),
+                    ty: d.ty.clone(),
+                    init,
+                    loc: d.loc.clone(),
+                },
+            );
+            env.const_by_name.insert(d.name.clone(), kr);
+        }
     }
 
     // Pass 1A-globals: Validate define-static and define-thread-local types and fold constant initializers.
     if !m.globals.is_empty() {
-        let mut g_mod = types_mod.clone();
-        g_mod.consts = sig_m.consts.clone();
-        let env_g = CheckEnv::build(&g_mod, imported);
-        let lay_g = env_g.layout(8);
+        let mut local_consts: HashMap<KRef, DConst> = HashMap::with_capacity(sig_m.consts.len());
+        for c in &sig_m.consts {
+            local_consts.insert(KRef::qualified(&m.mod_path, &c.name), c.clone());
+        }
+        let mut imported_consts: HashMap<KRef, DConst> = HashMap::new();
+        for art in imported {
+            for c in &art.consts {
+                imported_consts.insert(KRef::qualified(&art.mod_path, &c.name), c.clone());
+            }
+        }
+        let mut folder = ConstFolder {
+            mod_path: &m.mod_path,
+            env: &env,
+            local_consts,
+            imported_consts,
+            cache: HashMap::new(),
+            visiting: HashSet::new(),
+        };
+        let lay_g = env.layout(8);
         for g in &m.globals {
-            let mut gctx = ElabCtx::new(&env_g);
+            let mut gctx = ElabCtx::new(&env);
             let gty = gctx.elab_type(&g.ty, &g.loc)?;
             gctx.check_type_arg_storable(&gty, &g.loc, &format!("global `{}`", g.name))?;
             match g.scope {
@@ -8854,14 +9117,14 @@ pub fn elaborate_module(
                         ));
                     }
                     let mut vis = HashSet::new();
-                    if !is_valid_static_type(&gty, &env_g, &mut vis) {
+                    if !is_valid_static_type(&gty, &env, &mut vis) {
                         return Err(format!(
                             "bedrock [elaborate]: {}: define-static `{}` type `{}` must be AtomicU64, (AtomicPtr ...), or a #:static-zero atomic cell (such as (OnceBox (Mutex T)))",
                             g.loc, g.name, gty
                         ));
                     }
                     let folded_init = match &g.init {
-                        None => Some(make_static_zero_expr(&gty, &env_g, &g.loc)?),
+                        None => Some(make_static_zero_expr(&gty, &env, &g.loc)?),
                         Some(ie) => {
                             if gty != Type::AtomicU64 {
                                 return Err(format!(
@@ -8900,7 +9163,7 @@ pub fn elaborate_module(
                 GlobalScope::ThreadLocal => {
                     if lay_g.is_resource(&gty)
                         || lay_g.needs_drop(&gty)
-                        || type_contains_atomic(&gty, &env_g, &mut HashSet::new())
+                        || type_contains_atomic(&gty, &env, &mut HashSet::new())
                     {
                         return Err(format!(
                             "bedrock [elaborate]: {}: define-thread-local `{}` type `{}` must be copyable non-atomic POD (no resources, drop types, or atomics)",
@@ -8935,9 +9198,7 @@ pub fn elaborate_module(
         }
     }
 
-    let mut env0_c_mod = types_mod;
-    env0_c_mod.consts = sig_m.consts.clone();
-    let env0_c = CheckEnv::build(&env0_c_mod, imported);
+    let env0_c = &env;
 
     // Pass 1A-sigs: Elaborate effects, fns, exports_c, imports_c, actors (seeing folded consts)
     for eff in &m.effects {
@@ -9191,7 +9452,8 @@ pub fn elaborate_module(
 
     // Pass 1A-dispatch-tables: Validate dispatch table entries against elaborated fn signatures
     if !m.dispatch_tables.is_empty() {
-        let env_dt = CheckEnv::build(&sig_m, imported);
+        env.update_local_decls(&sig_m);
+        let env_dt = &env;
         for dt in &m.dispatch_tables {
             if dt.entries.is_empty() {
                 return Err(format!(
@@ -9329,10 +9591,15 @@ pub fn elaborate_module(
         }
     }
 
-    // Pass 1B: Rebuild env with elaborated signatures & folded consts, then elaborate bodies
-    let env1 = CheckEnv::build(&sig_m, imported);
+    // Pass 1B: Refresh local elaborated signatures & folded consts in-place, then elaborate bodies
+    env.update_local_decls(&sig_m);
+    let env1 = &env;
     let mut out = ParsedModule {
         mod_path: sig_m.mod_path.clone(),
+        pkg_name: sig_m.pkg_name.clone(),
+        opaque_types: sig_m.opaque_types.clone(),
+        public_effects: sig_m.public_effects.clone(),
+        raw_provides: sig_m.raw_provides.clone(),
         source_text: String::new(),
         was_expanded: sig_m.was_expanded,
         direct_imports: sig_m.direct_imports.clone(),
@@ -9459,8 +9726,7 @@ pub fn elaborate_module(
         });
     }
 
-    let env2 = CheckEnv::build(&out, imported);
-    Ok((out, env2))
+    Ok((out, env))
 }
 
 fn check_tail_positions(
@@ -9549,7 +9815,7 @@ fn check_tail_positions(
                 | ViewExpr::InDeref(t)
                 | ViewExpr::MaybeUninitDeref(t)
                 | ViewExpr::Alias(t) => check_tail_positions(t, false, in_barrier, fn_name)?,
-                ViewExpr::StaticRef(_) => {}
+                ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => {}
                 ViewExpr::SliceAt(a, b) | ViewExpr::SplitAt(a, b) => {
                     check_tail_positions(a, false, in_barrier, fn_name)?;
                     check_tail_positions(b, false, in_barrier, fn_name)?;

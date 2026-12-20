@@ -806,126 +806,6 @@ int32_t os_fmt_f64(char *dst, uint64_t cap, const char *fmt, double v) { return 
 int32_t os_fmt_ptr(char *dst, uint64_t cap, const char *fmt, void *v) { return snprintf(dst, (size_t)cap, fmt, v); }
 int32_t os_fmt_str(char *dst, uint64_t cap, const char *fmt, const char *v) { return snprintf(dst, (size_t)cap, fmt, v); }
 
-extern const uint8_t *mvcc_lib_version(void);
-extern const uint8_t *mvcc_lib_sourceid(void);
-extern const uint8_t *mvcc_lib_compileoption_get(int32_t);
-extern int32_t mvcc_lib_compileoption_used(const uint8_t *);
-extern int32_t mvcc_lib_stricmp(const uint8_t *, const uint8_t *);
-extern int32_t mvcc_lib_strnicmp(const uint8_t *, const uint8_t *, int32_t);
-extern int32_t mvcc_lib_complete(const uint8_t *);
-extern const uint8_t *mvcc_lib_errstr(int32_t);
-extern int32_t mvcc_lib_exec(void *, const uint8_t *, int32_t (*)(void *, int32_t, uint8_t **, uint8_t **), void *, uint8_t **);
-extern int32_t mvcc_repl_decode(const uint8_t *, uint64_t, const void *, void *);
-extern void mvcc_repl_batch_free(void *);
-extern const uint8_t *mvcc_repl_batch_data(const void *, uint64_t *);
-extern uint64_t mvcc_repl_batch_first_lsn(const void *);
-extern uint64_t mvcc_repl_batch_last_lsn(const void *);
-extern uint16_t mvcc_repl_batch_flags(const void *);
-extern int32_t mvcc_repl_batch_has_more(const void *);
-extern void *mvcc_worker_create(uint32_t);
-extern void *mvcc_worker_create_async(uint32_t, uint64_t);
-extern void mvcc_worker_set_wake_cb(void *, void (*)(void *), void *);
-extern void mvcc_worker_destroy(void *);
-extern int32_t mvcc_worker_tick(void *);
-extern int32_t mvcc_worker_run(void *, uint32_t);
-extern uint64_t mvcc_worker_yield_count(const void *);
-extern int32_t mvcc_worker_poll(void *, int32_t);
-extern void *mvcc_worker_next_ready(void *);
-extern uint64_t mvcc_worker_wait_count(const void *);
-extern uint64_t mvcc_worker_ready_count(const void *);
-extern uint64_t mvcc_worker_io_wait_count(const void *);
-extern int64_t mvcc_worker_run_yield_vdbe(void *, uint64_t, uint64_t *);
-extern int32_t mvcc_wstmt_bind_null(void *, int32_t);
-extern int32_t mvcc_wstmt_bind_int64(void *, int32_t, int64_t);
-extern int32_t mvcc_wstmt_bind_double(void *, int32_t, double);
-extern int32_t mvcc_wstmt_bind_text(void *, int32_t, const uint8_t *, int32_t);
-extern int32_t mvcc_wstmt_bind_blob(void *, int32_t, const uint8_t *, int32_t);
-extern int32_t mvcc_wstmt_bind_bool(void *, int32_t, int32_t);
-extern int32_t mvcc_wstmt_bind_uuid(void *, int32_t, const uint8_t *);
-extern int32_t mvcc_wstmt_bind_json(void *, int32_t, const uint8_t *, int32_t);
-extern int32_t mvcc_wstmt_bind_array_json(void *, int32_t, const uint8_t *, int32_t);
-extern int32_t mvcc_wstmt_step(void *);
-extern int32_t mvcc_wstmt_step_blocking(void *);
-extern int32_t mvcc_wstmt_reset(void *);
-extern int32_t mvcc_wstmt_finalize(void *);
-extern int32_t mvcc_wstmt_column_count(void *);
-extern const uint8_t *mvcc_wstmt_column_name(void *, int32_t);
-extern int32_t mvcc_wstmt_column_type(void *, int32_t);
-extern uint32_t mvcc_wstmt_column_subtype(void *, int32_t);
-extern int32_t mvcc_wstmt_column_bool(void *, int32_t);
-extern int32_t mvcc_wstmt_column_uuid(void *, int32_t, uint8_t *);
-extern int64_t mvcc_wstmt_column_int64(void *, int32_t);
-extern double mvcc_wstmt_column_double(void *, int32_t);
-extern const uint8_t *mvcc_wstmt_column_text(void *, int32_t);
-extern const uint8_t *mvcc_wstmt_column_blob(void *, int32_t);
-extern int32_t mvcc_wstmt_column_bytes(void *, int32_t);
-extern int32_t mvcc_wstmt_column_text_span(void *, int32_t, const uint8_t **, uint64_t *);
-
-const char *sqlite3_libversion(void) { return (const char *)mvcc_lib_version(); }
-const char *sqlite3_sourceid(void) { return (const char *)mvcc_lib_sourceid(); }
-const char *sqlite3_compileoption_get(int32_t n) { return (const char *)mvcc_lib_compileoption_get(n); }
-int32_t sqlite3_compileoption_used(const char *zOptName) { return mvcc_lib_compileoption_used((const uint8_t *)zOptName); }
-int32_t sqlite3_stricmp(const char *a, const char *b) { return mvcc_lib_stricmp((const uint8_t *)a, (const uint8_t *)b); }
-int32_t sqlite3_strnicmp(const char *a, const char *b, int32_t n) { return mvcc_lib_strnicmp((const uint8_t *)a, (const uint8_t *)b, n); }
-int32_t sqlite3_complete(const char *sql) { return mvcc_lib_complete((const uint8_t *)sql); }
-const char *sqlite3_errstr(int32_t rc) { return (const char *)mvcc_lib_errstr(rc); }
-int32_t sqlite3_exec(void *db, const char *sql, int32_t (*callback)(void *, int32_t, char **, char **), void *arg, char **errmsg) {
-    return mvcc_lib_exec(db, (const uint8_t *)sql, (int32_t (*)(void *, int32_t, uint8_t **, uint8_t **))(void *)callback, arg, (uint8_t **)errmsg);
-}
-int32_t db_repl_decode(const uint8_t *data, uint64_t len, const void *cbs, void *user_data) {
-    return mvcc_repl_decode(data, len, cbs, user_data);
-}
-void db_repl_batch_free(void *batch) { if (batch) mvcc_repl_batch_free(batch); }
-const uint8_t *db_repl_batch_data(const void *batch, uint64_t *out_len) {
-    uint64_t len = 0;
-    const uint8_t *p = batch ? mvcc_repl_batch_data(batch, &len) : NULL;
-    if (out_len) *out_len = len;
-    return p;
-}
-uint64_t db_repl_batch_first_lsn(const void *batch) { return batch ? mvcc_repl_batch_first_lsn(batch) : 0; }
-uint64_t db_repl_batch_last_lsn(const void *batch) { return batch ? mvcc_repl_batch_last_lsn(batch) : 0; }
-uint16_t db_repl_batch_flags(const void *batch) { return batch ? mvcc_repl_batch_flags(batch) : 0; }
-int32_t db_repl_batch_has_more(const void *batch) { return batch ? mvcc_repl_batch_has_more(batch) : 0; }
-db_worker *db_worker_create(uint32_t yield_quantum) { return (db_worker *)mvcc_worker_create(yield_quantum); }
-db_worker *db_worker_create_async(uint32_t yield_quantum, uint64_t fiber_stack_bytes) { return (db_worker *)mvcc_worker_create_async(yield_quantum, fiber_stack_bytes); }
-void db_worker_set_wake_cb(db_worker *worker, void (*cb)(void *), void *user_data) { mvcc_worker_set_wake_cb(worker, cb, user_data); }
-void db_worker_destroy(db_worker *worker) { mvcc_worker_destroy(worker); }
-int32_t db_worker_tick(db_worker *worker) { return mvcc_worker_tick(worker); }
-int32_t db_worker_run(db_worker *worker, uint32_t max_ticks) { return mvcc_worker_run(worker, max_ticks); }
-uint64_t db_worker_yield_count(const db_worker *worker) { return mvcc_worker_yield_count(worker); }
-int32_t db_worker_poll(db_worker *worker, int32_t timeout_ms) { return mvcc_worker_poll(worker, timeout_ms); }
-db_stmt *db_worker_next_ready(db_worker *worker) { return (db_stmt *)mvcc_worker_next_ready(worker); }
-uint64_t db_worker_wait_count(const db_worker *worker) { return mvcc_worker_wait_count(worker); }
-uint64_t db_worker_ready_count(const db_worker *worker) { return mvcc_worker_ready_count(worker); }
-uint64_t db_worker_io_wait_count(const db_worker *worker) { return mvcc_worker_io_wait_count(worker); }
-int64_t db_worker_run_yield_vdbe(db_worker *worker, uint64_t iterations, uint64_t *out_yields) { return mvcc_worker_run_yield_vdbe(worker, iterations, out_yields); }
-int32_t db_bind_null(db_stmt *stmt, int32_t idx) { return mvcc_wstmt_bind_null(stmt, idx); }
-int32_t db_bind_int64(db_stmt *stmt, int32_t idx, int64_t val) { return mvcc_wstmt_bind_int64(stmt, idx, val); }
-int32_t db_bind_double(db_stmt *stmt, int32_t idx, double val) { return mvcc_wstmt_bind_double(stmt, idx, val); }
-int32_t db_bind_text(db_stmt *stmt, int32_t idx, const char *val, int32_t n_bytes) { return mvcc_wstmt_bind_text(stmt, idx, (const uint8_t *)val, n_bytes); }
-int32_t db_bind_blob(db_stmt *stmt, int32_t idx, const void *val, int32_t n_bytes) { return mvcc_wstmt_bind_blob(stmt, idx, (const uint8_t *)val, n_bytes); }
-int32_t db_bind_bool(db_stmt *stmt, int32_t idx, int32_t val) { return mvcc_wstmt_bind_bool(stmt, idx, val); }
-int32_t db_bind_uuid(db_stmt *stmt, int32_t idx, const uint8_t *uuid16) { return mvcc_wstmt_bind_uuid(stmt, idx, uuid16); }
-int32_t db_bind_json(db_stmt *stmt, int32_t idx, const char *json, int32_t n_bytes) { return mvcc_wstmt_bind_json(stmt, idx, (const uint8_t *)json, n_bytes); }
-int32_t db_bind_array_json(db_stmt *stmt, int32_t idx, const char *json, int32_t n_bytes) { return mvcc_wstmt_bind_array_json(stmt, idx, (const uint8_t *)json, n_bytes); }
-int32_t db_step(db_stmt *stmt) { return mvcc_wstmt_step(stmt); }
-int32_t db_step_blocking(db_stmt *stmt) { return mvcc_wstmt_step_blocking(stmt); }
-int32_t db_reset(db_stmt *stmt) { return mvcc_wstmt_reset(stmt); }
-int32_t db_finalize(db_stmt *stmt) { return mvcc_wstmt_finalize(stmt); }
-int32_t db_column_count(db_stmt *stmt) { return mvcc_wstmt_column_count(stmt); }
-const char *db_column_name(db_stmt *stmt, int32_t col) { return (const char *)mvcc_wstmt_column_name(stmt, col); }
-int32_t db_column_type(db_stmt *stmt, int32_t col) { return mvcc_wstmt_column_type(stmt, col); }
-uint32_t db_column_subtype(db_stmt *stmt, int32_t col) { return mvcc_wstmt_column_subtype(stmt, col); }
-int32_t db_column_bool(db_stmt *stmt, int32_t col) { return mvcc_wstmt_column_bool(stmt, col); }
-int32_t db_column_uuid(db_stmt *stmt, int32_t col, uint8_t *out16) { return mvcc_wstmt_column_uuid(stmt, col, out16); }
-int64_t db_column_int64(db_stmt *stmt, int32_t col) { return mvcc_wstmt_column_int64(stmt, col); }
-double db_column_double(db_stmt *stmt, int32_t col) { return mvcc_wstmt_column_double(stmt, col); }
-const char *db_column_text(db_stmt *stmt, int32_t col) { return (const char *)mvcc_wstmt_column_text(stmt, col); }
-const void *db_column_blob(db_stmt *stmt, int32_t col) { return (const void *)mvcc_wstmt_column_blob(stmt, col); }
-int32_t db_column_bytes(db_stmt *stmt, int32_t col) { return mvcc_wstmt_column_bytes(stmt, col); }
-int32_t db_column_text_span(db_stmt *stmt, int32_t col, const char **out_ptr, uint64_t *out_len) {
-    return mvcc_wstmt_column_text_span(stmt, col, (const uint8_t **)out_ptr, out_len);
-}
 void *sqlite3_malloc(int32_t n) { return n <= 0 ? NULL : malloc((size_t)n); }
 void *sqlite3_malloc64(uint64_t n) { return n == 0 ? NULL : malloc((size_t)n); }
 void *sqlite3_realloc(void *p, int32_t n) { if (n <= 0) { free(p); return NULL; } return realloc(p, (size_t)n); }
@@ -938,8 +818,6 @@ extern int32_t mvcc_v_sqlite3_config(int32_t, void *);
 extern int32_t mvcc_v_sqlite3_db_config(sqlite3 *, int32_t, void *);
 extern char   *mvcc_v_sqlite3_vmprintf(const char *, void *);
 extern char   *mvcc_v_sqlite3_vsnprintf(int32_t, char *, const char *, void *, void *);
-extern void    mvcc_v_db_set_error(sqlite3 *, int32_t, const char *, void *);
-extern void    mvcc_v_exec_set_err(void *, int32_t, const char *, void *);
 
 int32_t sqlite3_config(int32_t op, ...) {
     va_list args;
@@ -991,20 +869,6 @@ char *sqlite3_snprintf(int32_t n, char *dst, const char *fmt, ...) {
     return out;
 }
 
-void mvcc_db_error(sqlite3 *db, int32_t code, const char *fmt, ...) {
-    va_list ap;
-    va_start(ap, fmt);
-    mvcc_v_db_set_error(db, code, fmt, &ap);
-    va_end(ap);
-}
-
-void mvcc_exec_error(void *exec, int32_t code, const char *fmt, ...) {
-    va_list ap;
-    va_start(ap, fmt);
-    mvcc_v_exec_set_err(exec, code, fmt, &ap);
-    va_end(ap);
-}
-
 /* Host output helpers for wasm_cli.c */
 void wasm_out_bytes(int32_t stream, const char *s, uint32_t len) {
     if (s && len > 0u) host_write(stream, (const uint8_t *)s, len);
@@ -1049,10 +913,6 @@ void wasm_printf(int32_t stream, const char *fmt, ...) {
  * 4. Single-Threaded Pthread & POSIX Adapter Stubs
  * ========================================================================= */
 
-static uint64_t g_registry_mutex_storage[8];
-
-void   *os_registry_mutex(void) { return (void *)g_registry_mutex_storage; }
-int32_t os_recursive_mutex_kind(void) { return 1; }
 int32_t *os_error_ptr(void) { return &g_wasm_errno; }
 int32_t os_nanosleep(const int64_t *req, int64_t *rem) { (void)req; (void)rem; return 0; }
 

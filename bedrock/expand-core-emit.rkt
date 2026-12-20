@@ -79,7 +79,8 @@
          'maybe-uninit-uninit))
 
 (define atomic-order-ops
-  (seteq 'atomic-load 'atomic-store! 'atomic-fetch-add! 'atomic-fetch-sub! 'atomic-cas!
+  (seteq 'atomic-load 'atomic-store! 'atomic-fetch-add! 'atomic-fetch-sub!
+         'atomic-fetch-or! 'atomic-fetch-and! 'atomic-fetch-xor! 'atomic-swap! 'atomic-cas!
          'atomic-ptr-load 'atomic-ptr-store! 'atomic-ptr-cas! 'atomic-ptr-swap!
          'atomic-shared-swap!))
 
@@ -108,12 +109,13 @@
          'cfn-null 'cfn-null?
          'share 'shared-clone 'shared-ref-count 'shared-deref 'retain 'epoch-load 'epoch-retire
          'arena-alloc 'arena-alloc-slice 'in-deref
-         'atomic-u64-new 'atomic-load 'atomic-store! 'atomic-fetch-add! 'atomic-fetch-sub! 'atomic-cas!
+         'atomic-u64-new 'atomic-load 'atomic-store! 'atomic-fetch-add! 'atomic-fetch-sub!
+         'atomic-fetch-or! 'atomic-fetch-and! 'atomic-fetch-xor! 'atomic-swap! 'atomic-cas!
          'atomic-ptr-new 'atomic-ptr-load 'atomic-ptr-store! 'atomic-ptr-cas!
          'atomic-ptr-swap! 'atomic-shared-swap!))
 
 (define builtin-view-heads
-  (seteq 'field 'slice-at 'sub-slice 'split-at 'array-slice 'box-deref 'shared-deref 'in-deref 'maybe-uninit-deref 'static-ref))
+  (seteq 'field 'slice-at 'sub-slice 'split-at 'array-slice 'slice-lit 'box-deref 'shared-deref 'in-deref 'maybe-uninit-deref 'static-ref))
 
 (define (kw=? stx kw)
   (and (syntax? stx) (eq? (syntax-e stx) kw)))
@@ -331,27 +333,32 @@
          (and (string? lang)
               (not (is-racket-lang? lang))))))
 
+(define (mpi->bedrock-path mpi)
+  (and (module-path-index? mpi)
+       (with-handlers ([exn:fail? (lambda (_) #f)])
+         (define rmp (module-path-index-resolve mpi))
+         (define nm (resolved-module-path-name rmp))
+         (define p
+           (cond
+             [(path? nm) (path->string (simplify-path (path->complete-path nm)))]
+             [(and (pair? nm) (path? (car nm)))
+              (path->string (simplify-path (path->complete-path (car nm))))]
+             [else #f]))
+         (and p (is-bedrock-family-file? p) p))))
+
 (define (record-implicit-dep! id-stx state)
   (when (identifier? id-stx)
     (define b (identifier-binding id-stx))
     (when (list? b)
-      (define src-mpi (car b))
-      (when (module-path-index? src-mpi)
-        (with-handlers ([exn:fail? (lambda (_) (void))])
-          (define rmp (module-path-index-resolve src-mpi))
-          (define nm (resolved-module-path-name rmp))
-          (define p
-            (cond
-              [(path? nm) (path->string (simplify-path (path->complete-path nm)))]
-              [(and (pair? nm) (path? (car nm)))
-               (path->string (simplify-path (path->complete-path (car nm))))]
-              [else #f]))
-          (when (and p
-                     (not (equal? p (emit-state-mod-path state)))
-                     (is-bedrock-family-file? p))
-            (define cur (unbox (emit-state-implicit-deps-box state)))
-            (unless (member p cur)
-              (set-box! (emit-state-implicit-deps-box state) (append cur (list p))))))))))
+      ;; Prefer nominal-src-mpi (caddr b), which points to the public re-exporting
+      ;; facade (`#lang bedrock/package` `main.rkt` or public entry module) rather
+      ;; than leaking a private defining submodule into expanded `#lang bedrock` output.
+      (define nom-p (and (>= (length b) 3) (mpi->bedrock-path (caddr b))))
+      (define p (or nom-p (mpi->bedrock-path (car b))))
+      (when (and p (not (equal? p (emit-state-mod-path state))))
+        (define cur (unbox (emit-state-implicit-deps-box state)))
+        (unless (member p cur)
+          (set-box! (emit-state-implicit-deps-box state) (append cur (list p))))))))
 
 ;; ============================================================================
 ;; Syntax -> hygienic datum expansion for Types, Ix, Ip, Exprs, Decls
@@ -491,6 +498,18 @@
        (>= (length lst) 2)
        (identifier? (car lst))
        (eq? (syntax-e (car lst)) 'var)
+       (not (ectx-lookup-local ctx (car lst)))
+       (let ([first-arg (syntax->list (cadr lst))])
+         (and first-arg
+              (pair? first-arg)
+              (identifier? (car first-arg))))))
+
+(define (statement-let-form? stx ctx)
+  (define lst (syntax->list stx))
+  (and lst
+       (>= (length lst) 2)
+       (identifier? (car lst))
+       (memq (syntax-e (car lst)) '(let let*))
        (not (ectx-lookup-local ctx (car lst)))
        (let ([first-arg (syntax->list (cadr lst))])
          (and first-arg
@@ -669,6 +688,12 @@
           (define rest-ds (if (null? (cdr es)) (list '(void)) (expand-body (cdr es) next-ctx)))
           (define var-form `(var ,bs ,@rest-ds))
           (append (reverse acc) (list var-form))]
+         [(statement-let-form? cur-expanded ctx)
+          (define largs (cdr (syntax->list cur-expanded)))
+          (define-values (bs next-ctx) (expand-let-bindings largs #t ctx))
+          (define rest-ds (if (null? (cdr es)) (list '(void)) (expand-body (cdr es) next-ctx)))
+          (define let-form `(let* ,bs ,@rest-ds))
+          (append (reverse acc) (list let-form))]
          ;; If a macro expanded into `(begin s1 s2 ...)` containing a statement-var/use-view, splice it.
          ;; Preserve explicit user-written `(begin ...)` blocks as lexical scopes!
          [(and (not (eq? cur-expanded cur))
@@ -697,6 +722,9 @@
     [(static-ref)
      (record-implicit-dep! (car args) (ectx-state ctx))
      (list 'static-ref (syntax-e (car args)))]
+    [(slice-lit)
+     (define d (syntax-e (car args)))
+     (list 'slice-lit (if (string? d) (string->bytes/utf-8 d) d))]
     [else (syntax->datum view-stx)]))
 
 (define (expand-prim-expr op args ctx)
@@ -804,10 +832,16 @@
      (define body (expand-body args ctx))
      (if (= (length body) 1) (car body) `(begin ,@body))]
     [(let let*)
-     (define bind-stxs (or (syntax->list (car args)) '()))
-     (define seq? (eq? hsym 'let*))
-     (define-values (bs body-ctx) (expand-let-bindings bind-stxs seq? ctx))
-     `(,hsym ,bs ,@(expand-body (cdr args) body-ctx))]
+     (define first-lst (syntax->list (car args)))
+     (cond
+       [(and first-lst (pair? first-lst) (identifier? (car first-lst)))
+        (define-values (bs _nc) (expand-let-bindings args #t ctx))
+        `(let* ,bs (void))]
+       [else
+        (define bind-stxs (or (syntax->list (car args)) '()))
+        (define seq? (eq? hsym 'let*))
+        (define-values (bs body-ctx) (expand-let-bindings bind-stxs seq? ctx))
+        `(,hsym ,bs ,@(expand-body (cdr args) body-ctx))])]
     [(var)
      (define first-lst (syntax->list (car args)))
      (cond

@@ -13,8 +13,8 @@
 ;;   [24..27] db_hash    : u32 big-endian (target db+ref binding tag)
 ;;   [28..43] mac        : 16-byte truncated HMAC-SHA256(secret, bytes[0..28])
 
-(require "../sqlite/bytes.rkt"
-         "../sqlite/s3-crypto.rkt"
+(require "../sqlite/common/bytes.rkt"
+         "../sqlite/s3/s3-crypto.rkt"
          bedrock/std/bytes-sugar)
 
 (provide BATON_VERSION
@@ -39,6 +39,7 @@
          daemon-b64url-decode
          daemon-baton-sign
          daemon-baton-verify
+         daemon-baton-peek-v2-node-id
          daemon-hmac-sha256-verify)
 
 (define-const BATON_VERSION       : u8  1)
@@ -321,6 +322,16 @@
                         (read-be-u32 raw 24)
                         (read-be-u32 raw 28)))]
           [else (perform BadBaton)])))))
+
+(define-fn (daemon-baton-peek-v2-node-id [token : (Ref Bytes)]) -> u32
+  (when (!= (bytes-len token) BATON_V2_STR_LEN)
+    (return 0))
+  (let ([raw (handle (daemon-b64url-decode token)
+               [(BadBase64) (return 0)])])
+    (if (and (= (bytes-len raw) BATON_V2_RAW_LEN)
+             (= (bytes-get raw 0) BATON_VERSION_V2))
+        (read-be-u32 raw 28)
+        0)))
 
 (define-fn (daemon-hmac-sha256-verify [secret : (Ref Bytes)]
                                       [msg : (Ref Bytes)]

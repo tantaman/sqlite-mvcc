@@ -36,6 +36,8 @@
          vec-reserve!
          vec-push!
          vec-pop!
+         vec-swap-remove!
+         vec-retain!
          vec-replace!
          vec-set!
          vec-swap!
@@ -51,6 +53,7 @@
          vec-at-mut
          vec-repeat-u8
          vec-append-slice-u8!
+         vec-append-slice-u8-nul!
          vec-append-repeat-u8!
          CtrlBuckets
          ctrl-buckets-new
@@ -62,6 +65,7 @@
          ctrl-buckets-val-at-mut
          ctrl-buckets-with-key
          ctrl-buckets-with-kv
+         ctrl-buckets-with-kv-mut
          ctrl-buckets-insert!
          ctrl-buckets-replace!
          ctrl-buckets-remove!
@@ -243,6 +247,7 @@
 
 ;; Ensure capacity for at least `additional` more elements beyond current `len`.
 (define-fn (vec-reserve! #:forall (T) [v : (Mut (Vec T))] [additional : u64]) -> Unit
+  #:inline always
   (let ([cur-len (field v len)])
     (when (> additional 0)
       ;; Saturate impossible requests. The allocator rejects capacities
@@ -272,6 +277,22 @@
                       (begin (slice-copy! dst off src 0 n) (+! off n))
                       off))])
       (set-field! v len end))))
+
+(define-fn (vec-append-slice-u8-nul! [v : (Mut (Vec u8))]
+                                     [src : (Ref (Slice u8 n))] [n : u64]) -> u64
+  #:inline always
+  (let ([off (field v len)]
+        [add (if (< n #xffffffffffffffff) (+! n 1) #xffffffffffffffff)])
+    (vec-reserve! v add)
+    (let ([end (let-view ([(dst cap) (vec-u8-storage v)])
+                 (if (and (<= off cap) (< n (- cap off)))
+                     (begin
+                       (when (> n 0) (slice-copy! dst off src 0 n))
+                       (slice-set! dst (+! off n) 0)
+                       (+! (+! off n) 1))
+                     off))])
+      (set-field! v len end))
+    off))
 
 (define-fn (vec-append-repeat-u8! [v : (Mut (Vec u8))] [n : u64] [byte : u8]) -> Unit
   (when (> n 0)
@@ -304,6 +325,37 @@
             (let ([item (ptr-read (ptr-add (field v ptr) last))])
               (set-field! v len last)
               (VecSome item)))))))
+
+;; O(1) remove at `idx` by swapping the last element into `idx`, returning `(VecSome removed)`.
+;; Returns `(VecNone)` if `idx >= len`.
+(define-fn (vec-swap-remove! #:forall (T) [v : (Mut (Vec T))] [idx : u64]) -> (VecOpt T)
+  (let ([n (field v len)])
+    (if (< idx n)
+        (let ([last (- n 1)])
+          (when (< idx last)
+            (vec-swap! v idx last))
+          (vec-pop! v))
+        (VecNone))))
+
+;; Retain only elements for which `(pred elem)` returns `#t`, preserving order and
+;; dropping removed elements in place.
+(define-fn (vec-retain! #:forall (T)
+                        [v : (Mut (Vec T))]
+                        [pred : (Fn ([x : (Ref T)]) -> bool)]) -> Unit
+  (let ([n (field v len)])
+    (when (> n 0)
+      (let ([final-w
+             (loop ([i : u64 0] [w : u64 0]) #:invariant (and (<= w i) (<= i n))
+               (if (< i n)
+                   (let ([keep (vec-with-ref #:types (T bool) v i pred #f)])
+                     (if keep
+                         (begin
+                           (when (< w i)
+                             (vec-swap! v w i))
+                           (recur (+! i 1) (+! w 1)))
+                         (recur (+! i 1) w)))
+                   w))])
+        (vec-truncate! v final-w)))))
 
 ;; Replace the element at `idx` with `item`, returning `(VecSome old)` if `idx < len`.
 ;; Returns `(VecNone)` (and drops `item`) if `idx` is out of bounds.
@@ -628,6 +680,25 @@
                          [k   (maybe-uninit-deref kmu)])
                 (let-view ([vmu (field slot val)]
                            [v   (maybe-uninit-deref vmu)])
+                  (f k v))))))
+        default)))
+
+;; Scoped `(Ref K, Mut V)` borrow of occupied slot `idx` (returns `default` if empty/OOB).
+(define-fn (ctrl-buckets-with-kv-mut #:forall (K V R)
+                                     [cb : (Mut (CtrlBuckets K V))]
+                                     [idx : u64]
+                                     [f : (Fn ([k : (Ref K)] [v : (Mut V)]) -> R)]
+                                     [default : R]) -> R
+  #:inline always
+  (let ([cap (field cb cap)])
+    (if (and (< idx cap) (>= (ctrl-byte-at cb idx) #x80))
+        (unsafe
+          (let ([ds (slice-from-raw-parts (field cb data) cap)])
+            (let-view #:mut ([slot (slice-at ds idx)])
+              (let-view ([kmu (field slot key)]
+                         [k   (maybe-uninit-deref kmu)])
+                (let-view #:mut ([vmu (field slot val)]
+                                 [v   (maybe-uninit-deref vmu)])
                   (f k v))))))
         default)))
 

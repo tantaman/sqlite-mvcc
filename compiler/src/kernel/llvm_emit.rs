@@ -49,6 +49,9 @@ pub struct LlvmEmitOptions {
     pub whole_program: bool,
     pub max_fns_per_cgu: usize,
     pub inline_small_limit: usize,
+    /// Optional prefix applied to non-exported internal/hidden LLVM symbol names
+    /// (used by `--external-runtime` multi-CGU roots to prevent cross-root hidden collisions).
+    pub symbol_prefix: Option<String>,
 }
 
 impl Default for LlvmEmitOptions {
@@ -62,6 +65,7 @@ impl Default for LlvmEmitOptions {
             whole_program: false,
             max_fns_per_cgu: 240,
             inline_small_limit: 0,
+            symbol_prefix: None,
         }
     }
 }
@@ -88,13 +92,10 @@ pub fn emit_core_prog_llvm(
     let tables = ProgramNameTables::build(prog, opts);
     let needed_runtime_syms = needed_runtime_symbols(prog);
 
-    // Preserve a single identity for mutable global / TLS / named static storage
-    // by emitting a single monolithic CGU when present (matching `llvm-emit.rkt`).
-    let has_storage = has_non_anon_storage(&prog.fns);
     let max_per = opts.max_fns_per_cgu.max(1);
 
     // Single monolithic CGU path
-    if opts.whole_program || has_storage {
+    if opts.whole_program {
         let all_fn_idxs: Vec<usize> = (0..prog.fns.len()).collect();
         let mut used_imp_idxs: HashSet<usize> = HashSet::new();
         for f in &prog.fns {
@@ -121,6 +122,8 @@ pub fn emit_core_prog_llvm(
             &[],
             &ext_imp_decls,
             true,
+            None,
+            None,
         )?;
         let total_ir_lines = ir.bytes().filter(|&b| b == b'\n').count();
         return Ok(EmittedKernelProgram {
@@ -189,6 +192,8 @@ pub fn emit_core_prog_llvm(
             &[],
             &ext_imp_decls,
             true,
+            None,
+            None,
         )?;
         let total_ir_lines = ir.bytes().filter(|&b| b == b'\n').count();
         return Ok(EmittedKernelProgram {
@@ -289,6 +294,75 @@ pub fn emit_core_prog_llvm(
         });
     }
 
+    // 2b. Assign a unique owning CGU & deterministic symbol name for every non-anonymous
+    //     storage global (`Global`, `ThreadLocal`, or named `Static`) so multi-CGU builds
+    //     preserve a single address identity across CGUs without collapsing into 1 CGU.
+    let mut shared_storage: HashMap<StorageKey, SharedStorageEntry> = HashMap::new();
+    for (cgu_idx, plan) in plans.iter().enumerate() {
+        for &fi in &plan.all_unit_fns[..plan.own_count] {
+            walk_core_expr(&prog.fns[fi].body, &mut |e| {
+                if let CoreExpr::Storage {
+                    scope,
+                    name,
+                    bytes,
+                    align,
+                    ..
+                } = e
+                {
+                    if !matches!(scope, CoreStorageScope::Static) || name.is_some() {
+                        let key = StorageKey {
+                            scope: StorageScopeKey::from(scope),
+                            name: name.clone(),
+                            bytes: bytes.clone(),
+                            align: (*align).max(1),
+                        };
+                        shared_storage.entry(key.clone()).or_insert_with(|| {
+                            let llvm_sym = make_shared_storage_sym(
+                                &key,
+                                opts.symbol_prefix.as_deref(),
+                            );
+                            SharedStorageEntry {
+                                owner_cgu: cgu_idx,
+                                multi_cgu: false,
+                                llvm_sym,
+                            }
+                        });
+                    }
+                }
+            });
+        }
+    }
+    if !shared_storage.is_empty() {
+        for (cgu_idx, plan) in plans.iter().enumerate() {
+            for &fi in &plan.all_unit_fns {
+                walk_core_expr(&prog.fns[fi].body, &mut |e| {
+                    if let CoreExpr::Storage {
+                        scope,
+                        name,
+                        bytes,
+                        align,
+                        ..
+                    } = e
+                    {
+                        if !matches!(scope, CoreStorageScope::Static) || name.is_some() {
+                            let key = StorageKey {
+                                scope: StorageScopeKey::from(scope),
+                                name: name.clone(),
+                                bytes: bytes.clone(),
+                                align: (*align).max(1),
+                            };
+                            if let Some(entry) = shared_storage.get_mut(&key) {
+                                if entry.owner_cgu != cgu_idx {
+                                    entry.multi_cgu = true;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+
     // 3. Emit all CGUs in parallel while preserving exact deterministic order.
     let num_plans = plans.len();
     let max_threads = std::thread::available_parallelism()
@@ -298,9 +372,15 @@ pub fn emit_core_prog_llvm(
         .min(num_plans)
         .max(1);
 
+    let shared_storage_opt = if shared_storage.is_empty() {
+        None
+    } else {
+        Some(&shared_storage)
+    };
+
     let cgus: Vec<EmittedKernelCgu> = if max_threads <= 1 {
         let mut out = Vec::with_capacity(num_plans);
-        for plan in &plans {
+        for (cgu_idx, plan) in plans.iter().enumerate() {
             let ir = emit_llvm_unit(
                 prog,
                 &tables,
@@ -313,6 +393,8 @@ pub fn emit_core_prog_llvm(
                 &plan.ext_fn_decls,
                 &plan.ext_imp_decls,
                 false,
+                Some(cgu_idx),
+                shared_storage_opt,
             )?;
             out.push(EmittedKernelCgu {
                 id: plan.id.clone(),
@@ -325,18 +407,19 @@ pub fn emit_core_prog_llvm(
         let chunk_sz = (num_plans + max_threads - 1) / max_threads;
         let tables_ref = &tables;
         let cross_ref = &cross_cgu_fns;
+        let indexed_plans: Vec<(usize, &CguPlan)> = plans.iter().enumerate().collect();
         let mut chunk_results: Vec<Result<Vec<EmittedKernelCgu>, String>> =
             Vec::with_capacity(max_threads);
 
         std::thread::scope(|s| {
             let mut handles = Vec::new();
-            for chunk in plans.chunks(chunk_sz) {
+            for chunk in indexed_plans.chunks(chunk_sz) {
                 let h = std::thread::Builder::new()
                     .name("bedrock-llvm-cgu".into())
                     .stack_size(16 * 1024 * 1024)
                     .spawn_scoped(s, move || -> Result<Vec<EmittedKernelCgu>, String> {
                         let mut local = Vec::with_capacity(chunk.len());
-                        for plan in chunk {
+                        for &(cgu_idx, plan) in chunk {
                             let ir = emit_llvm_unit(
                                 prog,
                                 tables_ref,
@@ -349,6 +432,8 @@ pub fn emit_core_prog_llvm(
                                 &plan.ext_fn_decls,
                                 &plan.ext_imp_decls,
                                 false,
+                                Some(cgu_idx),
+                                shared_storage_opt,
                             )?;
                             local.push(EmittedKernelCgu {
                                 id: plan.id.clone(),
@@ -793,7 +878,11 @@ impl<'a> ProgramNameTables<'a> {
             if f.export {
                 continue;
             }
-            let base = sanitize_ident(&f.name);
+            let raw_base = sanitize_ident(&f.name);
+            let base = match opts.symbol_prefix.as_deref() {
+                Some(pfx) if !pfx.is_empty() => format!("{}{}", pfx, raw_base),
+                _ => raw_base,
+            };
             let final_name = if !used_globals.contains(&base) {
                 base
             } else {
@@ -832,24 +921,35 @@ impl<'a> ProgramNameTables<'a> {
 // Multi-CGU Partitioning & Reference Collection
 // ============================================================================
 
-fn has_non_anon_storage(fns: &[CoreFn]) -> bool {
-    let mut found = false;
-    for f in fns {
-        if found {
-            break;
-        }
-        walk_core_expr(&f.body, &mut |e| {
-            if found {
-                return;
-            }
-            if let CoreExpr::Storage { scope, name, .. } = e {
-                if !matches!(scope, CoreStorageScope::Static) || name.is_some() {
-                    found = true;
-                }
-            }
-        });
+struct SharedStorageEntry {
+    owner_cgu: usize,
+    multi_cgu: bool,
+    llvm_sym: String,
+}
+
+fn make_shared_storage_sym(key: &StorageKey, symbol_prefix: Option<&str>) -> String {
+    let mut h = Sha256::new();
+    h.update(&[match key.scope {
+        StorageScopeKey::Static => 0u8,
+        StorageScopeKey::ThreadLocal => 1u8,
+        StorageScopeKey::Global => 2u8,
+    }]);
+    if let Some(ref n) = key.name {
+        h.update(n.as_bytes());
     }
-    found
+    h.update(&[0xff]);
+    h.update(&key.bytes);
+    h.update(&(key.align as u64).to_le_bytes());
+    let dig = h.finalize();
+    let hex16: String = dig[..8].iter().map(|b| format!("{:02x}", b)).collect();
+    let pfx = symbol_prefix.unwrap_or("");
+    let tag = key
+        .name
+        .as_deref()
+        .map(sanitize_ident)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "anon".to_string());
+    format!("@__bk_s_{}{}_{}", pfx, tag, hex16)
 }
 
 fn fn_bucket_hash(name: &str) -> u32 {
@@ -1101,6 +1201,9 @@ impl UnitResources {
         unit_fns: &[usize],
         tgt: &BuildTarget,
         opts: &LlvmEmitOptions,
+        cgu_idx: Option<usize>,
+        shared_storage: Option<&HashMap<StorageKey, SharedStorageEntry>>,
+        is_wasm: bool,
     ) -> Result<Self, String> {
         let mut res = Self {
             tables: HashMap::new(),
@@ -1237,7 +1340,15 @@ impl UnitResources {
                         align,
                         ..
                     } => {
-                        res.intern_storage(scope, name.as_deref(), bytes, *align);
+                        res.intern_storage(
+                            scope,
+                            name.as_deref(),
+                            bytes,
+                            *align,
+                            cgu_idx,
+                            shared_storage,
+                            is_wasm,
+                        );
                     }
                     CoreExpr::LoadRange { ty, lo, hi, .. } => {
                         if opts.ub_attrs {
@@ -1376,12 +1487,16 @@ impl UnitResources {
         Ok(name)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn intern_storage(
         &mut self,
         scope: &CoreStorageScope,
         id: Option<&str>,
         bytes: &[u8],
         align: usize,
+        cgu_idx: Option<usize>,
+        shared_storage: Option<&HashMap<StorageKey, SharedStorageEntry>>,
+        is_wasm: bool,
     ) -> String {
         let eff_align = align.max(1);
         let key = StorageKey {
@@ -1392,6 +1507,60 @@ impl UnitResources {
         };
         if let Some(sym) = self.storage.get(&key) {
             return sym.clone();
+        }
+        if let Some(entry) = shared_storage.and_then(|m| m.get(&key)) {
+            let name = entry.llvm_sym.clone();
+            let vis = if is_wasm { "hidden " } else { "dso_local hidden " };
+            if cgu_idx == Some(entry.owner_cgu) {
+                let init = format_llvm_byte_array(bytes);
+                let decl = if entry.multi_cgu {
+                    let kind = match scope {
+                        CoreStorageScope::ThreadLocal => "thread_local global",
+                        CoreStorageScope::Global => "global",
+                        CoreStorageScope::Static => "constant",
+                    };
+                    format!(
+                        "{} = {}{} [{} x i8] {}, align {}",
+                        name,
+                        vis,
+                        kind,
+                        bytes.len(),
+                        init,
+                        eff_align
+                    )
+                } else {
+                    let linkage = match scope {
+                        CoreStorageScope::ThreadLocal => "internal thread_local global",
+                        CoreStorageScope::Global => "internal global",
+                        CoreStorageScope::Static => "private constant",
+                    };
+                    format!(
+                        "{} = {} [{} x i8] {}, align {}",
+                        name,
+                        linkage,
+                        bytes.len(),
+                        init,
+                        eff_align
+                    )
+                };
+                self.global_defs.push(decl);
+            } else {
+                let kind = match scope {
+                    CoreStorageScope::ThreadLocal => "thread_local global",
+                    CoreStorageScope::Global => "global",
+                    CoreStorageScope::Static => "constant",
+                };
+                self.global_defs.push(format!(
+                    "{} = external {}{} [{} x i8], align {}",
+                    name,
+                    vis,
+                    kind,
+                    bytes.len(),
+                    eff_align
+                ));
+            }
+            self.storage.insert(key, name.clone());
+            return name;
         }
         let name = format!("@.bedrock.storage.{}", self.storage.len());
         let linkage = match scope {
@@ -2911,6 +3080,9 @@ impl<'a> FnEmitter<'a> {
                 let op_str = match op {
                     CoreAtomicRmwOp::Add => "add",
                     CoreAtomicRmwOp::Sub => "sub",
+                    CoreAtomicRmwOp::Or => "or",
+                    CoreAtomicRmwOp::And => "and",
+                    CoreAtomicRmwOp::Xor => "xor",
                 };
                 let al = atomic_align(*ty, self.tgt.pointer_size);
                 self.emit(
@@ -4562,6 +4734,8 @@ fn emit_llvm_unit(
     extern_fn_decls: &[usize],
     extern_imp_decls: &[usize],
     monolithic: bool,
+    cgu_idx: Option<usize>,
+    shared_storage: Option<&HashMap<StorageKey, SharedStorageEntry>>,
 ) -> Result<String, String> {
     let is_wasm = tgt.wasm || tgt.triple.starts_with("wasm");
 
@@ -4577,7 +4751,16 @@ fn emit_llvm_unit(
 
     // Pre-intern all tables, storage globals, `!range` metadata, and DWARF metadata
     // deterministically so per-function emission is completely read-only.
-    let mut unit_res = UnitResources::build(prog, tables, unit_fns, tgt, opts)?;
+    let mut unit_res = UnitResources::build(
+        prog,
+        tables,
+        unit_fns,
+        tgt,
+        opts,
+        cgu_idx,
+        shared_storage,
+        is_wasm,
+    )?;
 
     let linkage_for = |fi: usize| -> &'static str {
         let f = &prog.fns[fi];
@@ -5988,9 +6171,11 @@ mod tests {
             assert!(a.id.starts_with("big_mod.rkt#"));
         }
 
-        // 3. ThreadLocal storage forces single monolithic CGU even when multi-module.
+        // 3. ThreadLocal & Global storage preserve multi-CGU splitting with single-identity
+        //    hidden linkage when referenced across CGUs (and internal linkage when local).
         let mut tls_prog = prog;
         let loc_b = test_loc("other_mod.rkt", 1, 1);
+        let loc_c = test_loc("third_mod.rkt", 1, 1);
         tls_prog.fns.push(CoreFn {
             name: "tls_fn".into(),
             export: true,
@@ -6003,13 +6188,55 @@ mod tests {
                 align: 8,
                 loc: loc_b.clone(),
             },
-            loc: loc_b,
+            loc: loc_b.clone(),
             attrs: CoreFnAttrs::default(),
         });
-        let tls_out = emit_core_prog_llvm(&tls_prog, &x86_target(), &split_opts).unwrap();
-        assert_eq!(tls_out.cgus.len(), 1);
-        assert_eq!(tls_out.cgus[0].id, "all");
-        assert!(tls_out.cgus[0].ir.contains("internal thread_local global"));
+        // Single-CGU reference: stays multi-CGU, owner emits `internal thread_local global`.
+        let tls_local = emit_core_prog_llvm(&tls_prog, &x86_target(), &split_opts).unwrap();
+        assert!(tls_local.cgus.len() >= 2);
+        assert_eq!(
+            tls_local
+                .cgus
+                .iter()
+                .filter(|c| c.ir.contains("internal thread_local global"))
+                .count(),
+            1
+        );
+        // Cross-CGU reference: owner emits `dso_local hidden thread_local global`,
+        // second CGU emits `external dso_local hidden thread_local global` referencing the same sym.
+        tls_prog.fns.push(CoreFn {
+            name: "tls_fn_other".into(),
+            export: true,
+            params: vec![],
+            ret_types: vec![CoreType::Ptr],
+            body: CoreExpr::Storage {
+                scope: CoreStorageScope::ThreadLocal,
+                name: Some("counter".into()),
+                bytes: vec![0; 8],
+                align: 8,
+                loc: loc_c.clone(),
+            },
+            loc: loc_c,
+            attrs: CoreFnAttrs::default(),
+        });
+        let tls_cross = emit_core_prog_llvm(&tls_prog, &x86_target(), &split_opts).unwrap();
+        assert!(tls_cross.cgus.len() >= 3);
+        assert_eq!(
+            tls_cross
+                .cgus
+                .iter()
+                .filter(|c| c.ir.contains("= dso_local hidden thread_local global"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            tls_cross
+                .cgus
+                .iter()
+                .filter(|c| c.ir.contains("= external dso_local hidden thread_local global"))
+                .count(),
+            1
+        );
     }
 
     #[test]

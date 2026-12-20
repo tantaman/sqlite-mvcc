@@ -18,17 +18,17 @@
          bedrock/model/runtime
          (only-in bedrock/std/sys FsPread)
          bedrock/std/vec
-         sqlite/bytes
-         sqlite/storage-io
-         sqlite/value
-         sqlite/key-codec
-         sqlite/format
-         sqlite/cow-format
-         sqlite/cow-pager
-         sqlite/btree
-         sqlite/kbtree
-         sqlite/log-index
-         sqlite/mvcc
+         sqlite/common/bytes
+         sqlite/storage/storage-io
+         sqlite/format/value
+         sqlite/format/key-codec
+         sqlite/format/format
+         sqlite/format/cow-format
+         sqlite/storage/cow-pager
+         sqlite/storage/btree
+         sqlite/storage/kbtree
+         sqlite/format/log-index
+         sqlite/storage/mvcc
          sqlite/model-shims
          bedrock/testing)
 

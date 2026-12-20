@@ -10,7 +10,7 @@
 ;; chunked body, JSON payload, tagged value, Base64 blob, DB/branch name, and HMAC baton.
 
 (require bedrock/std/vec
-         "../sqlite/bytes.rkt"
+         "../sqlite/common/bytes.rkt"
          "baton.rkt"
          "http.rkt"
          "json.rkt")

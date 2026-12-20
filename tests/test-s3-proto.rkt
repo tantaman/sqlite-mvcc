@@ -8,11 +8,11 @@
          racket/string
          bedrock/model/runtime
          sqlite/model-shims
-         (except-in sqlite/bytes bytes-set!)
-         sqlite/s3-crypto
-         sqlite/s3-http
-         sqlite/s3-cache
-         sqlite/branch-format
+         (except-in sqlite/common/bytes bytes-set!)
+         sqlite/s3/s3-crypto
+         sqlite/s3/s3-http
+         sqlite/s3/s3-cache
+         sqlite/format/branch-format
          bedrock/std/vec)
 
 (provide run-s3-proto-tests)

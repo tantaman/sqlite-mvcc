@@ -19,7 +19,7 @@
 
 (require bedrock/std/vec
          bedrock/std/hashmap
-         "../sqlite/bytes.rkt"
+         "../sqlite/common/bytes.rkt"
          "types.rkt"
          "codec.rkt")
 

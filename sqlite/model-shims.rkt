@@ -15,7 +15,7 @@
          racket/port
          racket/string
          bedrock/model/runtime
-         (only-in "bytes.rkt" bytes-from-slice))
+         (only-in "common/bytes.rkt" bytes-from-slice))
 
 (provide make-sqlite-c-imports
          with-sqlite-model-shims

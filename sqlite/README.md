@@ -1,6 +1,6 @@
 # MVCC SQLite
 
-A SQL database engine with the SQLite C API and **concurrent writers**, built on `#lang bedrock` and `#lang bedrock/abi`.
+A SQL database engine with the SQLite C API and **concurrent writers**, built on `#lang bedrock`.
 
 Link it where you would link `libsqlite3`, call the same `sqlite3_open` / `sqlite3_prepare_v2` / `sqlite3_bind_*` / `sqlite3_step` functions, and get:
 
@@ -14,7 +14,7 @@ Link it where you would link `libsqlite3`, call the same `sqlite3_open` / `sqlit
 - **Logical replication & structured CDC.** Storage-agnostic replication slots (`db_repl_*`) across NVMe, S3/R2, `:memory:`, and WASM with wait-free snapshot backfill, offline typed DDL/row decoding (all 15 DDL kinds + rich-type subtypes), and atomic idempotent `db_repl_apply`.
 - **Remote daemon (`sqlite-mvccd`) & WebAssembly.** Serve local or S3/R2 databases over HTTP/1.1 with signed-baton interactive transactions and tagged JSON, or compile freestanding `wasm32` builds for browsers (OPFS / R2) and Node.
 
-The native library combines two [Bedrock](../bedrock/) layers compiled by the Rust [`bedrockc`](../compiler/) compiler. The zero-unsafe `#lang bedrock` kernel (12,825 SQLite + 1,495 daemon Z3 `QF_BV` proof obligations, `trapped: 0` at `--rlimit 500000`) checks the storage core, streaming executor, SQL lexer/parser/DDL/planner/write/read/aggregate/window/CTE/integrity modules, record/index/replication codecs, FTS/vector indexes, S3 crypto/HTTP/cache, and branching/diff. The [SQL engine](engine/engine.rkt) is a thin `#lang bedrock/abi` layer for AST materialization, catalog/connection lifecycle, feature orchestration, and C entry points (unsafe operations recorded in `build/sqlite_engine.audit`). Thin C adapters handle platform calling conventions, sockets/TLS, and OS services.
+The native library is compiled from `#lang bedrock` by the Rust [`bedrockc`](../compiler/) compiler. Its zero-unsafe `#lang bedrock` modules (21,448 SQLite + 1,635 S3 + 1,870 daemon Z3 `QF_BV` proof obligations, `trapped: 0` at `--rlimit 500000`) check the storage core, streaming executor, SQL lexer/parser/DDL/planner/write/read/aggregate/window/CTE/integrity modules, SQL engine runtime (`rt-*.rkt`), record/index/replication codecs, FTS/vector indexes, S3 crypto/HTTP/cache/runtime (`s3-*.rkt`), and branching/diff. Audited C-ABI bridges (`core_bridge.rkt`, `rt-ffi.rkt`, `s3_bridge.rkt`; unsafe operations recorded in `build/sqlite_core.audit` and `build/s3_runtime.audit`) expose the `sqlite3_*` and `db_*` entry points alongside thin C adapters for varargs, sockets/TLS, and OS services.
 
 > **Status: early/beta.** Passes 29,650 SQLite `sqllogictest` checks (matching stock SQLite) plus differential fuzzing, crash/power-loss torture, 2M-schedule concurrency simulation, and ASan/TSan suites in [`tests/`](../tests). It is **not** a drop-in replacement for SQLite yet: review [What is not supported](../docs/sqlite/c-api.md#what-is-not-supported) and [Benchmarks](../docs/sqlite/benchmarks.md) before adopting it.
 
@@ -125,9 +125,9 @@ See [Benchmarks & Verification](../docs/sqlite/benchmarks.md) for full per-workl
 
 | Path | Description |
 |:--|:--|
-| [`engine/`](engine/) | `#lang bedrock/abi` SQL engine: `sqlite3_*` / `db_*` API, AST materialization, execution orchestration, FTS/vector/branch/rich-type glue, and replication runtime |
-| `core_bridge.rkt` | Bridge connecting the SQL engine to the `#lang bedrock` storage, streaming, SQL frontend, FTS/vector, S3, branching, and replication modules |
-| `c_api.c`, `c_mem.c` | Native varargs, memory, threads, clocks, and POSIX I/O adapters |
+| `rt-*.rkt` | Zero-unsafe `#lang bedrock` SQL runtime (`rt-types`, `rt-shared-db`, `rt-conn`, `rt-udf`, `rt-eval`, `rt-query`, `rt-dml-ddl`, `rt-admin`, `rt-stmt`) behind audited `rt-ffi.rkt` |
+| `core_bridge.rkt` | Unified C-ABI export entrypoint (`sqlite3_*` / `db_*` / `db_repl_*`) over the `#lang bedrock` runtime and storage modules |
+| `c_api.c`, `c_mem.c` | Thin C varargs shims and POSIX memory, thread, clock, and VFS/SHM adapters |
 | `sql-lexer-safe.rkt`, `sql-parser-ast.rkt`, `sql-parser.rkt`, `sql-parser-ddl.rkt`, `sql-rename.rkt` | Zero-unsafe `#lang bedrock` SQL lexer, recursive-descent parser, DDL schema parser, and identifier rewrites |
 | `sql-join.rkt`, `sql-join-scratch.rkt`, `sql-compile.rkt`, `sql-sets.rkt`, `sql-in.rkt`, `sql-range.rkt`, `sql-rows.rkt`, `sql-results.rkt`, `sql-result-columns.rkt`, `sql-queue.rkt`, `sql-order.rkt`, `sql-window.rkt` | Checked join ordering, packed scratch/CString owners, expression compiler, row sets, result rows, statement metadata, scan collectors, range/IN planning, recursive queues, sorting, and window frames |
 | `sql-exec-cache.rkt`, `sql-scope.rkt`, `sql-repl-codec.rkt` | Checked execution caches (`EXISTS` fast plans, hoisted subqueries, scalar indexes), scope resolution, and 0-unsafe logical replication codecs, parsers, schema cache, and batch ownership |
@@ -137,7 +137,7 @@ See [Benchmarks & Verification](../docs/sqlite/benchmarks.md) for full per-workl
 | `btree.rkt`, `kbtree.rkt`, `key-codec.rkt`, `sql-key-buffer.rkt` | Copy-on-write B+Trees for tables and secondary indexes |
 | `fts.rkt`, `vec.rkt`, `vec-ivf.rkt` | Zero-unsafe CoW FTS/BM25 full-text index and CoW flat/IVF-SQ8/RaBitQ vector search |
 | `cow-pager.rkt`, `cow-format.rkt`, `page-cache.rkt` | On-disk 4 KiB CoW pages, dual metadata slots, logical deltas, checkpoints, EBR Clock page cache |
-| `s3-crypto.rkt`, `s3-http.rkt`, `s3-cache.rkt`, `s3_store.c`, `s3_store.h` | Zero-unsafe SigV4/HTTP/cache modules + async S3 transport (POSIX HTTP/1.1, `dlopen` `libcurl` HTTPS), Tier-2 disk cache, and `mem://` store |
+| `s3-*.rkt`, `s3_bridge.rkt`, `s3_store.c`, `s3_store.h` | Zero-unsafe SigV4/HTTP/cache/`mem://`/registry/runtime modules (`s3-{crypto,http,cache,mem,registry,runtime}.rkt`) + separate `s3_bridge.rkt` + async S3 transport (POSIX HTTP/1.1, `dlopen` `libcurl` HTTPS) and Tier-2 disk cache |
 | `storage-io.rkt` | Typed file, shared memory, object storage, and interruption bindings for native, Wasm, and Racket backends |
 | `branch.rkt`, `branch-format.rkt` | Zero-unsafe persistent branches, immutable snapshots, O(changed-pages) structural CoW diff, and two-phase GC sweep |
 | `repl-format.rkt` | Zero-unsafe logical replication & CDC wire codec (`LMRB` / `LMRT`, 16 KiB chunks, CRC32) |

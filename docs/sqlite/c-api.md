@@ -127,7 +127,7 @@ Check these gaps before adopting the engine:
 
 **Behavioral differences**
 
-- **CTEs:** CTE rows are materialized (`MATERIALIZED` / `NOT MATERIALIZED` hints are accepted). Unbounded recursive CTEs fail with `SQLITE_NOMEM` once materialized rows exceed 1 GiB (`MVCC_CTE_MEMORY_LIMIT` in [`sqlite/engine/constants.brk`](../../sqlite/engine/constants.brk)).
+- **CTEs:** CTE rows are materialized (`MATERIALIZED` / `NOT MATERIALIZED` hints are accepted). Unbounded recursive CTEs fail with `SQLITE_NOMEM` once materialized rows exceed 1 GiB (`CTE_MEM_LIMIT` in [`sqlite/sql-cte-exec.rkt`](../../sqlite/sql-cte-exec.rkt)).
 - **Generated columns:** `[GENERATED ALWAYS] AS (expr) [VIRTUAL | STORED]` columns are computed on write (including `VIRTUAL`) and stored in the row; `PRAGMA table_info` hides them and `PRAGMA table_xinfo` reports `hidden=2` (`VIRTUAL`) or `hidden=3` (`STORED`).
 - **`WITHOUT ROWID` tables:** Stored natively as a PK-clustered CoW `kbtree` (with no hidden rowid allocation), so concurrent disjoint-PK transactions commit without false SSI conflicts, range scans read contiguous leaves, and small commits fit in Tier-1 inline `meta/head` deltas. Secondary indexes store the encoded primary key suffix; FTS indexes, vector indexes, and custom collations on primary-key columns are not supported on `WITHOUT ROWID` tables.
 

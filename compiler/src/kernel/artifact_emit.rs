@@ -848,6 +848,20 @@ impl SExprWriter {
                 self.write_kref(gref);
                 self.out.push(')');
             }
+            ViewExpr::SliceLit(bs) => {
+                self.out.push_str("#s(v-slice-lit #\"");
+                for &b in bs {
+                    match b {
+                        b'\\' => self.out.push_str("\\\\"),
+                        b'"' => self.out.push_str("\\\""),
+                        0x20..=0x7e => self.out.push(b as char),
+                        _ => {
+                            let _ = write!(self.out, "\\{:03o}", b);
+                        }
+                    }
+                }
+                self.out.push_str("\")");
+            }
             ViewExpr::Alias(target) => {
                 self.out.push_str("#s(v-alias ");
                 self.write_expr(target);
@@ -1697,6 +1711,9 @@ mod tests {
     fn empty_artifact() -> ModuleArtifact {
         ModuleArtifact {
             mod_path: "/tmp/mod.rkt".into(),
+            pkg_name: None,
+            opaque_types: std::collections::HashSet::new(),
+            public_effects: std::collections::HashSet::new(),
             imports: Vec::new(),
             provides: Vec::new(),
             provide_all: true,
@@ -2024,6 +2041,10 @@ mod tests {
             (
                 ViewExpr::ArraySlice(v_var("a")),
                 "#s(v-array-slice #s(e-var a #f #s(t-int 64 #f) #s(k-loc #f #f #f #f #f ())))",
+            ),
+            (
+                ViewExpr::SliceLit(b"a\x00\"\\z".to_vec()),
+                "#s(v-slice-lit #\"a\\000\\\"\\\\z\")",
             ),
             (
                 ViewExpr::BoxDeref(v_var("b")),

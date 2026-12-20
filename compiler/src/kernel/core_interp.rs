@@ -1984,6 +1984,9 @@ impl<'a> Interpreter<'a> {
                 let new_u = match op {
                     CoreAtomicRmwOp::Add => mask_unsigned(w, old_u.wrapping_add(d_u)),
                     CoreAtomicRmwOp::Sub => mask_unsigned(w, old_u.wrapping_sub(d_u)),
+                    CoreAtomicRmwOp::Or => mask_unsigned(w, old_u | d_u),
+                    CoreAtomicRmwOp::And => mask_unsigned(w, old_u & d_u),
+                    CoreAtomicRmwOp::Xor => mask_unsigned(w, old_u ^ d_u),
                 };
                 self.mem.store_val(*ty, a, &InterpVal::Int(new_u, *ty))?;
                 Ok(EvalVal::One(old))

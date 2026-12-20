@@ -49,6 +49,20 @@ static int query_int64(sqlite3 *db, const char *sql, int64_t *out) {
     return rc == SQLITE_DONE ? SQLITE_NOTFOUND : rc;
 }
 
+static int query_double(sqlite3 *db, const char *sql, double *out) {
+    sqlite3_stmt *st = NULL;
+    int rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
+    if (rc != SQLITE_OK) return rc;
+    rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+        *out = sqlite3_column_double(st, 0);
+        sqlite3_finalize(st);
+        return SQLITE_OK;
+    }
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? SQLITE_NOTFOUND : rc;
+}
+
 static int query_text(sqlite3 *db, const char *sql, char *buf, size_t cap) {
     sqlite3_stmt *st = NULL;
     int rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
@@ -274,6 +288,27 @@ static void test_stemming_unicode_highlight_snippet(void) {
     CHECK(query_text(db, "SELECT fts_snippet(body, 'mvcc r2', '[', ']', '...', 8) FROM docs WHERE id = 2;", buf, sizeof(buf)) == SQLITE_OK
           && strstr(buf, "[MVCC]") != NULL && strstr(buf, "[R2]") != NULL,
           "fts_snippet centers best window on both matches");
+    CHECK(query_text(db, "SELECT fts_highlight(body, 'mvcc', '[', ']') FROM docs WHERE id = 2;", buf, sizeof(buf)) == SQLITE_OK
+          && strstr(buf, "[MVCC]") != NULL,
+          "fts_highlight on PK point lookup");
+    CHECK(query_text(db, "SELECT fts_tokens(body, 'porter') FROM docs WHERE id = 1;", buf, sizeof(buf)) == SQLITE_OK
+          && strstr(buf, "run") != NULL && strstr(buf, "databas") != NULL,
+          "fts_tokens on PK point lookup");
+    CHECK(query_ids(db, "SELECT id FROM docs WHERE fts_tokens(body, 'porter') LIKE '%mvcc%';", ids, 4) == 1
+          && ids[0] == 2,
+          "fts_tokens in WHERE scan");
+    double fval = 0.0;
+    CHECK(query_double(db, "SELECT hybrid_rrf(1, 2) FROM docs WHERE id = 1;", &fval) == SQLITE_OK
+          && fabs(fval - (1.0 / 61.0 + 1.0 / 62.0)) < 1e-9,
+          "hybrid_rrf on PK point lookup");
+    CHECK(query_double(db, "SELECT hybrid_linear(0.8, 0.2, 0.25) FROM docs WHERE id = 1;", &fval) == SQLITE_OK
+          && fabs(fval - 0.35) < 1e-9,
+          "hybrid_linear on PK point lookup");
+    char *err = NULL;
+    CHECK(sqlite3_exec(db, "SELECT fts_snippet(body) FROM docs WHERE id = 2;", NULL, NULL, &err) != SQLITE_OK
+          && err != NULL && strstr(err, "fts_snippet() requires") != NULL,
+          "fts_snippet arg-count error propagates on PK point lookup");
+    sqlite3_free(err);
 
     sqlite3_close(db);
     g_pass++;

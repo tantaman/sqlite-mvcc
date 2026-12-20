@@ -1,6 +1,8 @@
 /*
- * daemon/http_server.c — Multi-Core Non-Blocking HTTP/1.1 Server Frontend
- *                        built on `DaemonCore` + Zero-Unsafe Bedrock Protocol Layer.
+ * daemon/http_server.c — Thin Multi-Core Non-Blocking Socket/Poller/MPSC Reactor
+ *                        over the Zero-Unsafe Bedrock Daemon Core & HTTP Dispatcher,
+ *                        plus Optional Raft Non-Blocking Background Pool (Forwarding,
+ *                        RYW Wait & ReadIndex).
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -46,7 +48,7 @@ static int set_nonblock(int fd) {
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
-static const char *http_reason_phrase(int status) {
+static const char *http_reason_phrase_c(int status) {
     switch (status) {
         case 200: return "OK";
         case 201: return "Created";
@@ -58,13 +60,12 @@ static const char *http_reason_phrase(int status) {
         case 405: return "Method Not Allowed";
         case 409: return "Conflict";
         case 410: return "Gone";
-        case 411: return "Length Required";
         case 413: return "Payload Too Large";
         case 414: return "URI Too Long";
         case 422: return "Unprocessable Entity";
-        case 429: return "Too Many Requests";
         case 431: return "Request Header Fields Too Large";
         case 500: return "Internal Server Error";
+        case 501: return "Not Implemented";
         case 503: return "Service Unavailable";
         case 504: return "Gateway Timeout";
         case 505: return "HTTP Version Not Supported";
@@ -73,7 +74,7 @@ static const char *http_reason_phrase(int status) {
 }
 
 /* =========================================================================
- * Internal Types (Worker Inbox Messages, Connections & Routing Contexts)
+ * Internal Types (Worker Inbox Messages, Raft BG Pool & Per-Connection Buffers)
  * ========================================================================= */
 
 typedef enum {
@@ -114,22 +115,16 @@ typedef struct BgResp {
     char     leader_url[256];
 } BgResp;
 
-typedef struct TaskRouteCtx {
-    DaemonHttpServer *srv;
-    uint16_t          origin_worker;
-    uint64_t          conn_id;
-    uint64_t          req_id;
-    SavedForwardReq  *fwd_req;
-} TaskRouteCtx;
-
 typedef struct WorkerMsg {
     WorkerMsgKind     kind;
     int               fd;
+    uint16_t          target_worker;
     uint64_t          conn_id;
     uint64_t          req_id;
-    PipelineTask     *task;
-    TaskRouteCtx     *rctx;
+    DaemonTask       *task;
+    CompletedTask    *completed;
     BgResp           *bg_resp;
+    SavedForwardReq  *fwd;
     struct WorkerMsg *next;
 } WorkerMsg;
 
@@ -143,6 +138,7 @@ typedef enum {
 typedef struct BgJob {
     BgJobKind         kind;
     uint16_t          origin_worker;
+    uint16_t          target_worker;
     uint64_t          conn_id;
     uint64_t          req_id;
     char              peer_url[256];
@@ -152,7 +148,7 @@ typedef struct BgJob {
     bool              keep_alive;
     bool              is_head;
     SavedForwardReq  *fwd;
-    PipelineTask     *task;
+    DaemonTask       *task;
     struct BgJob     *next;
 } BgJob;
 
@@ -174,6 +170,7 @@ typedef struct HttpConn {
     bool              waiting_task;
     uint16_t          pending_worker_id;
     uint64_t          pending_req_id;
+    SavedForwardReq  *pending_fwd;
     bool              in_flight_counted;
     bool              in_rx_loop;
     bool              keep_alive;
@@ -191,30 +188,31 @@ typedef struct ConnMapSlot {
 } ConnMapSlot;
 
 typedef struct HttpWorker {
-    DaemonHttpServer *srv;
-    DaemonWorker     *dw;
-    uint16_t          worker_id;
-    pthread_t         thread;
-    bool              started;
+    DaemonHttpServer  *srv;
+    DaemonWorkerState *dw;
+    uint16_t           worker_id;
+    pthread_t          thread;
+    bool               started;
+    bool               draining_completed;
 
-    DaemonPoller      poller;
-    int               wake_pipe[2];
-    _Atomic int       wake_pending;
+    DaemonPoller       poller;
+    int                wake_pipe[2];
+    _Atomic int        wake_pending;
 
-    pthread_mutex_t   inbox_mu;
-    WorkerMsg        *inbox_head;
-    WorkerMsg        *inbox_tail;
+    pthread_mutex_t    inbox_mu;
+    WorkerMsg         *inbox_head;
+    WorkerMsg         *inbox_tail;
 
-    HttpConn         *conns_head;
-    HttpConn         *conns_tail;
-    ConnMapSlot      *conn_map;
-    size_t            conn_map_cap;
-    size_t            conn_count;
-    HttpConn         *dead_conns;
-    uint64_t          next_conn_id;
-    uint64_t          next_req_id;
-    uint64_t          last_housekeep_ms;
-    uint64_t          last_maint_ms;
+    HttpConn          *conns_head;
+    HttpConn          *conns_tail;
+    ConnMapSlot       *conn_map;
+    size_t             conn_map_cap;
+    size_t             conn_count;
+    HttpConn          *dead_conns;
+    uint64_t           next_conn_id;
+    uint64_t           next_req_id;
+    uint64_t           last_housekeep_ms;
+    uint64_t           last_maint_ms;
 } HttpWorker;
 
 struct DaemonHttpServer {
@@ -280,7 +278,70 @@ static void http_worker_push_msg(HttpWorker *hw, WorkerMsg *m) {
 }
 
 /* =========================================================================
- * Connection Helpers (Exclusively Accessed by Owning HttpWorker Thread)
+ * SavedForwardReq / BgResp Helpers
+ * ========================================================================= */
+
+static void saved_fwd_free(SavedForwardReq *r) {
+    if (!r) return;
+    free(r->target);
+    free(r->bearer);
+    free(r->body);
+    free(r);
+}
+
+static SavedForwardReq *saved_fwd_from_dispatch(const DispatchResult *dr, bool keep_alive) {
+    if (!dr || !daemon_br_dispatch_has_fwd(dr)) return NULL;
+    SavedForwardReq *r = (SavedForwardReq *)calloc(1, sizeof(*r));
+    if (!r) return NULL;
+    r->method         = daemon_br_dispatch_fwd_method(dr);
+    r->consistency    = daemon_br_dispatch_fwd_consistency(dr);
+    r->min_raft_index = daemon_br_dispatch_fwd_min_raft(dr);
+    r->routing        = daemon_br_dispatch_fwd_routing(dr);
+    r->hop            = daemon_br_dispatch_fwd_hop(dr);
+    r->keep_alive     = keep_alive;
+    r->is_head        = (r->method == DAEMON_HTTP_HEAD);
+
+    uint64_t tlen = daemon_br_dispatch_fwd_target_len(dr);
+    r->target = (char *)malloc((size_t)tlen + 1);
+    if (!r->target) { saved_fwd_free(r); return NULL; }
+    if (tlen > 0) daemon_br_dispatch_fwd_target_copy(dr, (uint8_t *)r->target, tlen);
+    r->target[tlen] = '\0';
+    r->target_len = (size_t)tlen;
+
+    uint64_t blen = daemon_br_dispatch_fwd_bearer_len(dr);
+    if (blen > 0) {
+        r->bearer = (char *)malloc((size_t)blen + 1);
+        if (!r->bearer) { saved_fwd_free(r); return NULL; }
+        daemon_br_dispatch_fwd_bearer_copy(dr, (uint8_t *)r->bearer, blen);
+        r->bearer[blen] = '\0';
+        r->bearer_len = (size_t)blen;
+    }
+
+    uint64_t body_len = daemon_br_dispatch_fwd_body_len(dr);
+    if (body_len > 0) {
+        r->body = (uint8_t *)malloc((size_t)body_len);
+        if (!r->body) { saved_fwd_free(r); return NULL; }
+        daemon_br_dispatch_fwd_body_copy(dr, r->body, body_len);
+        r->body_len = (size_t)body_len;
+    }
+    return r;
+}
+
+static void bg_resp_free(BgResp *r) {
+    if (!r) return;
+    free(r->body);
+    free(r);
+}
+
+static void bg_job_free(BgJob *j) {
+    if (!j) return;
+    saved_fwd_free(j->fwd);
+    if (j->task) daemon_br_task_free(j->task);
+    free(j);
+}
+
+/* =========================================================================
+ * Connection Hash Map & Lifecycle (Owning HttpWorker Thread Only)
  * ========================================================================= */
 
 static inline size_t conn_map_hash(uint64_t conn_id, size_t mask) {
@@ -353,6 +414,18 @@ static void worker_map_remove(HttpWorker *hw, uint64_t conn_id) {
     hw->conn_map[hole].conn = NULL;
 }
 
+static HttpConn *worker_find_conn(HttpWorker *hw, uint64_t conn_id) {
+    if (conn_id == 0 || !hw->conn_map || hw->conn_map_cap == 0) return NULL;
+    size_t mask = hw->conn_map_cap - 1;
+    size_t idx = conn_map_hash(conn_id, mask);
+    for (;;) {
+        uint64_t k = hw->conn_map[idx].conn_id;
+        if (k == conn_id) return hw->conn_map[idx].conn;
+        if (k == 0) return NULL;
+        idx = (idx + 1) & mask;
+    }
+}
+
 static void worker_sweep_dead_conns(HttpWorker *hw) {
     HttpConn *c = hw->dead_conns;
     hw->dead_conns = NULL;
@@ -379,38 +452,24 @@ static void conn_update_poll(HttpWorker *hw, HttpConn *c) {
     }
 }
 
-static HttpConn *worker_find_conn(HttpWorker *hw, uint64_t conn_id) {
-    if (conn_id == 0 || !hw->conn_map || hw->conn_map_cap == 0) return NULL;
-    size_t mask = hw->conn_map_cap - 1;
-    size_t idx = conn_map_hash(conn_id, mask);
-    for (;;) {
-        uint64_t k = hw->conn_map[idx].conn_id;
-        if (k == conn_id) return hw->conn_map[idx].conn;
-        if (k == 0) return NULL;
-        idx = (idx + 1) & mask;
-    }
-}
-
-static void worker_cancel_local_req(HttpWorker *hw, uint64_t req_id) {
-    for (PipelineTask *t = hw->dw->active_head; t; t = t->next_active) {
-        TaskRouteCtx *rctx = (TaskRouteCtx *)t->done_ctx;
-        if (rctx && rctx->req_id == req_id) {
-            daemon_worker_cancel_task(hw->dw, t);
-            return;
-        }
-    }
-}
+static void worker_drain_completed(HttpWorker *hw);
 
 static void conn_close(HttpWorker *hw, HttpConn *c) {
     if (!c || c->closing) return;
     c->closing = true;
+
+    if (c->pending_fwd) {
+        saved_fwd_free(c->pending_fwd);
+        c->pending_fwd = NULL;
+    }
 
     if (c->waiting_task) {
         uint64_t rid = c->pending_req_id;
         uint16_t wid = c->pending_worker_id;
         c->waiting_task = false;
         if (wid == hw->worker_id) {
-            worker_cancel_local_req(hw, rid);
+            daemon_br_worker_cancel_req(hw->dw, rid);
+            worker_drain_completed(hw);
         } else if (wid < hw->srv->num_workers) {
             WorkerMsg *m = (WorkerMsg *)calloc(1, sizeof(WorkerMsg));
             if (m) {
@@ -422,8 +481,7 @@ static void conn_close(HttpWorker *hw, HttpConn *c) {
     }
     if (c->in_flight_counted) {
         c->in_flight_counted = false;
-        atomic_fetch_sub_explicit(&hw->srv->core->metrics.requests_in_flight,
-                                  1, memory_order_relaxed);
+        daemon_core_metric_sub(hw->srv->core, DAEMON_METRIC_REQUESTS_IN_FLIGHT, 1);
     }
 
     if (c->fd >= 0) {
@@ -438,21 +496,57 @@ static void conn_close(HttpWorker *hw, HttpConn *c) {
 
     worker_map_remove(hw, c->conn_id);
 
-    /* Unlink from worker's connection list */
     if (c->prev) c->prev->next = c->next;
     else hw->conns_head = c->next;
     if (c->next) c->next->prev = c->prev;
     else hw->conns_tail = c->prev;
     c->prev = NULL;
 
-    if (c->parser) { daemon_http_req_free(c->parser); c->parser = NULL; }
+    if (c->parser) { daemon_br_http_req_free(c->parser); c->parser = NULL; }
     free(c->rx_buf); c->rx_buf = NULL;
     free(c->tx_buf); c->tx_buf = NULL;
 
-    /* Defer freeing the HttpConn shell until after the current event batch completes,
-     * keeping kqueue dual-filter events and inline c->closing checks UAF-free. */
     c->next = hw->dead_conns;
     hw->dead_conns = c;
+}
+
+static bool conn_reserve_tx(HttpConn *c, size_t extra) {
+    if (extra == 0) return true;
+    if (c->tx_len + extra <= c->tx_cap) return true;
+    size_t ncap = c->tx_cap ? c->tx_cap * 2 : 1024;
+    while (ncap < c->tx_len + extra) ncap *= 2;
+    char *p = (char *)realloc(c->tx_buf, ncap);
+    if (!p) return false;
+    c->tx_buf = p;
+    c->tx_cap = ncap;
+    return true;
+}
+
+static bool conn_queue_wire_buf(HttpConn *c, WireBuf *wb, bool close_after) {
+    if (!wb) return false;
+    uint64_t n = daemon_br_wire_len(wb);
+    if (n > 0) {
+        if (!conn_reserve_tx(c, (size_t)n)) {
+            daemon_br_wire_free(wb);
+            return false;
+        }
+        uint64_t copied = daemon_br_wire_copy(wb, (uint8_t *)(c->tx_buf + c->tx_len), n);
+        c->tx_len += (size_t)copied;
+    }
+    daemon_br_wire_free(wb);
+    if (close_after) c->close_after_write = true;
+    return true;
+}
+
+static bool conn_queue_dispatch_wire(HttpConn *c, const DispatchResult *dr, bool close_after) {
+    uint64_t n = daemon_br_dispatch_wire_len(dr);
+    if (n > 0) {
+        if (!conn_reserve_tx(c, (size_t)n)) return false;
+        uint64_t copied = daemon_br_dispatch_wire_copy(dr, (uint8_t *)(c->tx_buf + c->tx_len), n);
+        c->tx_len += (size_t)copied;
+    }
+    if (close_after) c->close_after_write = true;
+    return true;
 }
 
 static void format_raft_headers(const DaemonCore *core,
@@ -514,7 +608,7 @@ static bool conn_queue_response_ex(HttpWorker *hw, HttpConn *c, int status,
         "%s"
         "%s"
         "\r\n",
-        status, http_reason_phrase(status),
+        status, http_reason_phrase_c(status),
         content_type ? content_type : "application/json",
         body_len,
         keep_alive ? "keep-alive" : "close",
@@ -523,64 +617,62 @@ static bool conn_queue_response_ex(HttpWorker *hw, HttpConn *c, int status,
     if (hlen < 0 || (size_t)hlen >= sizeof(hdr)) return false;
     size_t send_body = is_head ? 0 : body_len;
     size_t total = (size_t)hlen + send_body;
-
-    if (c->tx_len + total > c->tx_cap) {
-        size_t ncap = c->tx_cap ? c->tx_cap * 2 : 1024;
-        while (ncap < c->tx_len + total) ncap *= 2;
-        char *p = (char *)realloc(c->tx_buf, ncap);
-        if (!p) return false;
-        c->tx_buf = p;
-        c->tx_cap = ncap;
-    }
+    if (!conn_reserve_tx(c, total)) return false;
     memcpy(c->tx_buf + c->tx_len, hdr, (size_t)hlen);
     c->tx_len += (size_t)hlen;
     if (send_body > 0 && body) {
         memcpy(c->tx_buf + c->tx_len, body, send_body);
         c->tx_len += send_body;
     }
-    if (!keep_alive) {
-        c->close_after_write = true;
-    }
-    /* Caller immediately calls conn_flush_write(), which only arms DAEMON_EV_WRITE
-     * if write() actually returns EAGAIN — avoiding redundant kevent/epoll_ctl calls. */
+    if (!keep_alive) c->close_after_write = true;
     return true;
-}
-
-static bool conn_queue_response(HttpWorker *hw, HttpConn *c, int status,
-                                const char *content_type,
-                                const char *body, size_t body_len,
-                                bool keep_alive, bool add_www_auth,
-                                bool is_head) {
-    return conn_queue_response_ex(hw, c, status, content_type, body, body_len,
-                                  keep_alive, add_www_auth, is_head, NULL);
 }
 
 static void conn_queue_not_leader(HttpWorker *hw, HttpConn *c,
                                   const char *msg, bool keep_alive) {
     DaemonCore *core = hw->srv->core;
-    DaemonBuf errb;
-    daemon_buf_init(&errb, 256, 0);
-    daemon_format_not_leader_json(core, &errb, msg);
+    const char *m = msg ? msg : "node is not the Raft leader";
+    WireBuf *jb = daemon_br_format_not_leader_json(
+        core->br, (const uint8_t *)m, (uint64_t)strlen(m));
+    char body_stack[1024];
+    char *body_ptr = body_stack;
+    char *body_heap = NULL;
+    size_t blen = 0;
+    if (jb) {
+        uint64_t n = daemon_br_wire_len(jb);
+        if (n < sizeof(body_stack)) {
+            daemon_br_wire_copy(jb, (uint8_t *)body_stack, n);
+            body_stack[n] = '\0';
+            blen = (size_t)n;
+        } else {
+            body_heap = (char *)malloc((size_t)n + 1);
+            if (body_heap) {
+                daemon_br_wire_copy(jb, (uint8_t *)body_heap, n);
+                body_heap[n] = '\0';
+                body_ptr = body_heap;
+                blen = (size_t)n;
+            }
+        }
+        daemon_br_wire_free(jb);
+    }
     char eh[512];
     format_raft_headers(core, false, true, false, 0, NULL, eh, sizeof(eh));
     conn_queue_response_ex(hw, c, 503, "application/json",
-                           errb.data ? errb.data : "{}", errb.len,
+                           blen > 0 ? body_ptr : "{}", blen > 0 ? blen : 2,
                            keep_alive, false, false, eh);
-    daemon_buf_free(&errb);
-    atomic_fetch_add_explicit(&core->metrics.raft_not_leader_total, 1, memory_order_relaxed);
-    atomic_fetch_add_explicit(&core->metrics.errors_total, 1, memory_order_relaxed);
+    free(body_heap);
+    daemon_core_metric_add(core, DAEMON_METRIC_RAFT_NOT_LEADER_TOTAL, 1);
+    daemon_core_metric_add(core, DAEMON_METRIC_ERRORS_TOTAL, 1);
 }
 
 static void conn_queue_error(HttpWorker *hw, HttpConn *c, int status,
                              const char *code, const char *msg, bool keep_alive) {
-    DaemonBuf errb;
-    daemon_buf_init(&errb, 256, 0);
-    daemon_format_error_json(&errb, code, 0, msg);
-    conn_queue_response(hw, c, status, "application/json",
-                        errb.data ? errb.data : "{}", errb.len,
-                        keep_alive, status == 401, false);
-    daemon_buf_free(&errb);
-    atomic_fetch_add_explicit(&hw->srv->core->metrics.errors_total, 1, memory_order_relaxed);
+    WireBuf *wb = daemon_br_format_http_error(
+        hw->srv->core->br, (int32_t)status,
+        (const uint8_t *)code, (uint64_t)strlen(code),
+        (const uint8_t *)msg, (uint64_t)strlen(msg),
+        keep_alive ? 1 : 0);
+    conn_queue_wire_buf(c, wb, !keep_alive);
 }
 
 static void conn_flush_write(HttpWorker *hw, HttpConn *c) {
@@ -590,13 +682,11 @@ static void conn_flush_write(HttpWorker *hw, HttpConn *c) {
         if (n > 0) {
             c->tx_sent += (size_t)n;
             c->last_activity_ms = daemon_now_ms();
-            atomic_fetch_add_explicit(&hw->srv->core->metrics.bytes_out,
-                                      (uint64_t)n, memory_order_relaxed);
+            daemon_core_metric_add(hw->srv->core, DAEMON_METRIC_BYTES_OUT, (uint64_t)n);
             continue;
         }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-        /* Broken pipe / reset */
         conn_close(hw, c);
         return;
     }
@@ -614,76 +704,6 @@ static void conn_flush_write(HttpWorker *hw, HttpConn *c) {
 /* =========================================================================
  * Raft Non-Blocking Background Pool (Forwarding, RYW Wait & ReadIndex)
  * ========================================================================= */
-
-static void saved_fwd_free(SavedForwardReq *r) {
-    if (!r) return;
-    free(r->target);
-    free(r->bearer);
-    free(r->body);
-    free(r);
-}
-
-static SavedForwardReq *saved_fwd_new(int method,
-                                      const char *target, size_t tlen,
-                                      const char *bearer, size_t blen,
-                                      const uint8_t *body, size_t body_len,
-                                      int consistency, uint64_t min_raft_index,
-                                      int routing, uint64_t hop,
-                                      bool keep_alive) {
-    SavedForwardReq *r = (SavedForwardReq *)calloc(1, sizeof(*r));
-    if (!r) return NULL;
-    r->method = method;
-    r->consistency = consistency;
-    r->min_raft_index = min_raft_index;
-    r->routing = routing;
-    r->hop = hop;
-    r->keep_alive = keep_alive;
-    r->is_head = (method == DAEMON_HTTP_HEAD);
-    r->target = (char *)malloc(tlen + 1);
-    if (!r->target) { saved_fwd_free(r); return NULL; }
-    if (tlen > 0) memcpy(r->target, target, tlen);
-    r->target[tlen] = '\0';
-    r->target_len = tlen;
-    if (blen > 0 && bearer) {
-        r->bearer = (char *)malloc(blen + 1);
-        if (!r->bearer) { saved_fwd_free(r); return NULL; }
-        memcpy(r->bearer, bearer, blen);
-        r->bearer[blen] = '\0';
-        r->bearer_len = blen;
-    }
-    if (body_len > 0 && body) {
-        r->body = (uint8_t *)malloc(body_len);
-        if (!r->body) { saved_fwd_free(r); return NULL; }
-        memcpy(r->body, body, body_len);
-        r->body_len = body_len;
-    }
-    return r;
-}
-
-static void bg_resp_free(BgResp *r) {
-    if (!r) return;
-    free(r->body);
-    free(r);
-}
-
-static void task_route_ctx_free(TaskRouteCtx *rctx) {
-    if (!rctx) return;
-    saved_fwd_free(rctx->fwd_req);
-    free(rctx);
-}
-
-static void bg_job_free(BgJob *j) {
-    if (!j) return;
-    saved_fwd_free(j->fwd);
-    if (j->task) {
-        if (j->task->done_ctx) {
-            task_route_ctx_free((TaskRouteCtx *)j->task->done_ctx);
-            j->task->done_ctx = NULL;
-        }
-        daemon_task_free(j->task);
-    }
-    free(j);
-}
 
 static bool bg_enqueue(DaemonHttpServer *srv, BgJob *job) {
     if (!srv || !srv->bg_enabled || !job) return false;
@@ -722,13 +742,21 @@ static void bg_post_resp(DaemonHttpServer *srv, uint16_t origin_worker,
 static BgResp *bg_make_not_leader_resp(const DaemonCore *core, const char *msg, bool is_head) {
     BgResp *r = (BgResp *)calloc(1, sizeof(*r));
     if (!r) return NULL;
-    DaemonBuf b;
-    daemon_buf_init(&b, 256, 0);
-    daemon_format_not_leader_json(core, &b, msg);
+    const char *m = msg ? msg : "node is not the Raft leader";
+    WireBuf *jb = daemon_br_format_not_leader_json(
+        core->br, (const uint8_t *)m, (uint64_t)strlen(m));
     r->status = 503;
     snprintf(r->content_type, sizeof(r->content_type), "application/json");
-    r->body = b.data;
-    r->body_len = b.len;
+    if (jb) {
+        uint64_t n = daemon_br_wire_len(jb);
+        r->body = (char *)malloc((size_t)n + 1);
+        if (r->body) {
+            if (n > 0) daemon_br_wire_copy(jb, (uint8_t *)r->body, n);
+            r->body[n] = '\0';
+            r->body_len = (size_t)n;
+        }
+        daemon_br_wire_free(jb);
+    }
     r->retry_after = true;
     r->is_head = is_head;
     return r;
@@ -759,6 +787,7 @@ static const char *http_method_str(int method) {
         case DAEMON_HTTP_DELETE:  return "DELETE";
         case DAEMON_HTTP_HEAD:    return "HEAD";
         case DAEMON_HTTP_OPTIONS: return "OPTIONS";
+        case DAEMON_HTTP_PATCH:   return "PATCH";
         default:                  return "POST";
     }
 }
@@ -905,6 +934,39 @@ static bool send_all_nb(DaemonHttpServer *srv, int fd, const uint8_t *buf,
     return true;
 }
 
+typedef struct FwdBuf {
+    char  *data;
+    size_t len;
+    size_t cap;
+    bool   overflow;
+} FwdBuf;
+
+static void fwdbuf_append(FwdBuf *b, const void *src, size_t n) {
+    if (b->overflow || n == 0) return;
+    if (b->len + n > 65536) { b->overflow = true; return; }
+    if (b->len + n + 1 > b->cap) {
+        size_t ncap = b->cap ? b->cap * 2 : 512;
+        while (ncap < b->len + n + 1) ncap *= 2;
+        char *p = (char *)realloc(b->data, ncap);
+        if (!p) { b->overflow = true; return; }
+        b->data = p;
+        b->cap = ncap;
+    }
+    memcpy(b->data + b->len, src, n);
+    b->len += n;
+    b->data[b->len] = '\0';
+}
+
+static void fwdbuf_str(FwdBuf *b, const char *s) {
+    if (s) fwdbuf_append(b, s, strlen(s));
+}
+
+static void fwdbuf_u64(FwdBuf *b, uint64_t v) {
+    char tmp[32];
+    int n = snprintf(tmp, sizeof(tmp), "%" PRIu64, v);
+    if (n > 0) fwdbuf_append(b, tmp, (size_t)n);
+}
+
 static BgResp *forward_http_to_peer(DaemonHttpServer *srv, const char *peer_url,
                                     const SavedForwardReq *req) {
     DaemonCore *core = srv->core;
@@ -920,49 +982,48 @@ static BgResp *forward_http_to_peer(DaemonHttpServer *srv, const char *peer_url,
         return bg_make_not_leader_resp(core, "failed to connect to Raft leader", req->is_head);
     }
 
-    DaemonBuf hbuf;
-    daemon_buf_init(&hbuf, 512, 65536);
-    daemon_buf_append_str(&hbuf, http_method_str(req->method));
-    daemon_buf_append_char(&hbuf, ' ');
-    if (base_path[0]) daemon_buf_append_str(&hbuf, base_path);
-    daemon_buf_append(&hbuf, req->target, req->target_len);
-    daemon_buf_append_str(&hbuf, " HTTP/1.1\r\nHost: ");
+    FwdBuf hbuf = {0};
+    fwdbuf_str(&hbuf, http_method_str(req->method));
+    fwdbuf_str(&hbuf, " ");
+    if (base_path[0]) fwdbuf_str(&hbuf, base_path);
+    fwdbuf_append(&hbuf, req->target, req->target_len);
+    fwdbuf_str(&hbuf, " HTTP/1.1\r\nHost: ");
     if (strchr(host, ':') != NULL) {
-        daemon_buf_append_char(&hbuf, '[');
-        daemon_buf_append_str(&hbuf, host);
-        daemon_buf_append_char(&hbuf, ']');
+        fwdbuf_str(&hbuf, "[");
+        fwdbuf_str(&hbuf, host);
+        fwdbuf_str(&hbuf, "]");
     } else {
-        daemon_buf_append_str(&hbuf, host);
+        fwdbuf_str(&hbuf, host);
     }
-    daemon_buf_append_char(&hbuf, ':');
-    daemon_buf_append_str(&hbuf, port);
-    daemon_buf_append_str(&hbuf, "\r\nContent-Type: application/json\r\nContent-Length: ");
-    daemon_buf_append_u64(&hbuf, (uint64_t)req->body_len);
-    daemon_buf_append_str(&hbuf, "\r\nConnection: close\r\nX-MVCC-Hop: ");
-    daemon_buf_append_u64(&hbuf, req->hop + 1);
-    daemon_buf_append_str(&hbuf, "\r\n");
+    fwdbuf_str(&hbuf, ":");
+    fwdbuf_str(&hbuf, port);
+    fwdbuf_str(&hbuf, "\r\nContent-Type: application/json\r\nContent-Length: ");
+    fwdbuf_u64(&hbuf, (uint64_t)req->body_len);
+    fwdbuf_str(&hbuf, "\r\nConnection: close\r\nX-MVCC-Hop: ");
+    fwdbuf_u64(&hbuf, req->hop + 1);
+    fwdbuf_str(&hbuf, "\r\n");
     if (req->bearer && req->bearer_len > 0) {
-        daemon_buf_append_str(&hbuf, "Authorization: Bearer ");
-        daemon_buf_append(&hbuf, req->bearer, req->bearer_len);
-        daemon_buf_append_str(&hbuf, "\r\n");
+        fwdbuf_str(&hbuf, "Authorization: Bearer ");
+        fwdbuf_append(&hbuf, req->bearer, req->bearer_len);
+        fwdbuf_str(&hbuf, "\r\n");
     }
     const char *cstr = consistency_str(req->consistency);
     if (cstr) {
-        daemon_buf_append_str(&hbuf, "X-MVCC-Consistency: ");
-        daemon_buf_append_str(&hbuf, cstr);
-        daemon_buf_append_str(&hbuf, "\r\n");
+        fwdbuf_str(&hbuf, "X-MVCC-Consistency: ");
+        fwdbuf_str(&hbuf, cstr);
+        fwdbuf_str(&hbuf, "\r\n");
     }
     if (req->min_raft_index > 0) {
-        daemon_buf_append_str(&hbuf, "X-MVCC-Min-Raft-Index: ");
-        daemon_buf_append_u64(&hbuf, req->min_raft_index);
-        daemon_buf_append_str(&hbuf, "\r\n");
+        fwdbuf_str(&hbuf, "X-MVCC-Min-Raft-Index: ");
+        fwdbuf_u64(&hbuf, req->min_raft_index);
+        fwdbuf_str(&hbuf, "\r\n");
     }
-    daemon_buf_append_str(&hbuf, "\r\n");
+    fwdbuf_str(&hbuf, "\r\n");
 
-    bool ok = !hbuf.overflow &&
+    bool ok = !hbuf.overflow && hbuf.data &&
               send_all_nb(srv, fd, (const uint8_t *)hbuf.data, hbuf.len, deadline) &&
               (req->body_len == 0 || send_all_nb(srv, fd, req->body, req->body_len, deadline));
-    daemon_buf_free(&hbuf);
+    free(hbuf.data);
     if (!ok) {
         close(fd);
         return bg_make_not_leader_resp(core, "failed to send request to Raft leader", req->is_head);
@@ -1008,12 +1069,10 @@ static BgResp *forward_http_to_peer(DaemonHttpServer *srv, const char *peer_url,
                 if (sep) {
                     hdr_done = true;
                     hdr_end = (size_t)(sep - raw) + 4;
-                    /* Parse status line */
                     char *sp = strchr(raw, ' ');
                     if (!sp || sp >= sep) { ok = false; break; }
                     status = atoi(sp + 1);
                     if (status < 100 || status > 599) { ok = false; break; }
-                    /* Parse response headers */
                     char *line = strstr(raw, "\r\n");
                     while (line && line + 2 < sep) {
                         line += 2;
@@ -1093,7 +1152,7 @@ static BgResp *forward_http_to_peer(DaemonHttpServer *srv, const char *peer_url,
     resp->raft_index = ridx;
     snprintf(resp->leader_url, sizeof(resp->leader_url), "%s", lurl);
 
-    atomic_fetch_add_explicit(&core->metrics.raft_forwarded_total, 1, memory_order_relaxed);
+    daemon_core_metric_add(core, DAEMON_METRIC_RAFT_FORWARDED_TOTAL, 1);
     return resp;
 }
 
@@ -1139,7 +1198,7 @@ static void *bg_pool_main(void *arg) {
         }
 
         if (job->kind == BGJOB_RYW_WAIT) {
-            atomic_fetch_add_explicit(&core->metrics.raft_ryw_waits_total, 1, memory_order_relaxed);
+            daemon_core_metric_add(core, DAEMON_METRIC_RAFT_RYW_WAITS_TOTAL, 1);
             uint64_t deadline = daemon_now_ms() + job->timeout_ms;
             int caught_up = -1;
             while (atomic_load_explicit(&srv->stopping, memory_order_acquire) == 0) {
@@ -1155,28 +1214,25 @@ static void *bg_pool_main(void *arg) {
                 WorkerMsg *m = (WorkerMsg *)calloc(1, sizeof(*m));
                 if (m) {
                     m->kind = WMSG_BG_START_TASK;
+                    m->target_worker = job->target_worker;
                     m->conn_id = job->conn_id;
                     m->req_id = job->req_id;
                     m->task = job->task;
-                    job->task = NULL; /* transferred */
+                    m->fwd = job->fwd;
+                    job->task = NULL;
+                    job->fwd = NULL;
                     http_worker_push_msg(&srv->workers[job->origin_worker], m);
                 }
                 bg_job_free(job);
                 continue;
             }
             /* Timed out or shutting down: fall back to leader forward if permitted */
-            SavedForwardReq *fwd = NULL;
-            if (job->task && job->task->done_ctx) {
-                TaskRouteCtx *rc = (TaskRouteCtx *)job->task->done_ctx;
-                fwd = rc->fwd_req;
-                rc->fwd_req = NULL;
-            }
             char lurl[256] = {0};
             if (atomic_load_explicit(&srv->stopping, memory_order_acquire) == 0 &&
-                job->allow_forward && fwd && fwd->hop == 0 &&
+                job->allow_forward && job->fwd && job->fwd->hop == 0 &&
                 daemon_raft_leader_url(core, lurl, sizeof(lurl)) &&
                 raft_node_leader_id(core->raft) != core->cfg.raft_id) {
-                BgResp *resp = forward_http_to_peer(srv, lurl, fwd);
+                BgResp *resp = forward_http_to_peer(srv, lurl, job->fwd);
                 bg_post_resp(srv, job->origin_worker, job->conn_id, job->req_id, resp);
             } else {
                 BgResp *resp = bg_make_json_resp(
@@ -1186,7 +1242,6 @@ static void *bg_pool_main(void *arg) {
                     true, false);
                 bg_post_resp(srv, job->origin_worker, job->conn_id, job->req_id, resp);
             }
-            saved_fwd_free(fwd);
             bg_job_free(job);
             continue;
         }
@@ -1199,40 +1254,36 @@ static void *bg_pool_main(void *arg) {
                 ok = 1;
             }
             if (ok && job->task) {
-                job->task->strong_barrier_verified = true;
+                daemon_br_task_set_strong_verified(job->task);
                 WorkerMsg *m = (WorkerMsg *)calloc(1, sizeof(*m));
                 if (m) {
                     m->kind = WMSG_BG_START_TASK;
+                    m->target_worker = job->target_worker;
                     m->conn_id = job->conn_id;
                     m->req_id = job->req_id;
                     m->task = job->task;
-                    job->task = NULL; /* transferred */
+                    m->fwd = job->fwd;
+                    job->task = NULL;
+                    job->fwd = NULL;
                     http_worker_push_msg(&srv->workers[job->origin_worker], m);
                 }
                 bg_job_free(job);
                 continue;
             }
             /* Leadership lost before/during ReadIndex: forward to new leader if known */
-            SavedForwardReq *fwd = NULL;
-            if (job->task && job->task->done_ctx) {
-                TaskRouteCtx *rc = (TaskRouteCtx *)job->task->done_ctx;
-                fwd = rc->fwd_req;
-                rc->fwd_req = NULL;
-            }
             char lurl[256] = {0};
             if (atomic_load_explicit(&srv->stopping, memory_order_acquire) == 0 &&
-                job->allow_forward && fwd && fwd->hop == 0 &&
+                job->allow_forward && job->fwd && job->fwd->hop == 0 &&
                 daemon_raft_leader_url(core, lurl, sizeof(lurl)) &&
                 raft_node_leader_id(core->raft) != core->cfg.raft_id) {
-                BgResp *resp = forward_http_to_peer(srv, lurl, fwd);
+                BgResp *resp = forward_http_to_peer(srv, lurl, job->fwd);
                 bg_post_resp(srv, job->origin_worker, job->conn_id, job->req_id, resp);
             } else {
-                atomic_fetch_add_explicit(&core->metrics.raft_not_leader_total, 1, memory_order_relaxed);
+                daemon_core_metric_add(core, DAEMON_METRIC_RAFT_NOT_LEADER_TOTAL, 1);
                 BgResp *resp = bg_make_not_leader_resp(core,
                     "quorum leadership check (ReadIndex) failed", false);
                 bg_post_resp(srv, job->origin_worker, job->conn_id, job->req_id, resp);
             }
-            saved_fwd_free(fwd);
             bg_job_free(job);
             continue;
         }
@@ -1243,7 +1294,7 @@ static void *bg_pool_main(void *arg) {
 }
 
 /* =========================================================================
- * Pipeline Task Completion Callback & Request Processing
+ * Task Completion Delivery & HTTP RX Processing
  * ========================================================================= */
 
 static int worker_process_rx(HttpWorker *hw, HttpConn *c);
@@ -1271,15 +1322,13 @@ static bool worker_submit_forward(HttpWorker *hw, HttpConn *c,
     c->pending_req_id = req_id;
     if (count_in_flight && !c->in_flight_counted) {
         c->in_flight_counted = true;
-        atomic_fetch_add_explicit(&hw->srv->core->metrics.requests_in_flight,
-                                  1, memory_order_relaxed);
+        daemon_core_metric_add(hw->srv->core, DAEMON_METRIC_REQUESTS_IN_FLIGHT, 1);
     }
     if (!bg_enqueue(hw->srv, job)) {
         c->waiting_task = false;
         if (count_in_flight && c->in_flight_counted) {
             c->in_flight_counted = false;
-            atomic_fetch_sub_explicit(&hw->srv->core->metrics.requests_in_flight,
-                                      1, memory_order_relaxed);
+            daemon_core_metric_sub(hw->srv->core, DAEMON_METRIC_REQUESTS_IN_FLIGHT, 1);
         }
         bg_job_free(job);
         return false;
@@ -1291,11 +1340,14 @@ static void worker_deliver_bg_resp(HttpWorker *hw, uint64_t conn_id,
                                    uint64_t req_id, BgResp *resp) {
     HttpConn *c = worker_find_conn(hw, conn_id);
     if (c && !c->closing && c->waiting_task && c->pending_req_id == req_id) {
+        if (c->pending_fwd) {
+            saved_fwd_free(c->pending_fwd);
+            c->pending_fwd = NULL;
+        }
         c->waiting_task = false;
         if (c->in_flight_counted) {
             c->in_flight_counted = false;
-            atomic_fetch_sub_explicit(&hw->srv->core->metrics.requests_in_flight,
-                                      1, memory_order_relaxed);
+            daemon_core_metric_sub(hw->srv->core, DAEMON_METRIC_REQUESTS_IN_FLIGHT, 1);
         }
         bool ka = c->keep_alive &&
                   atomic_load_explicit(&hw->srv->stopping, memory_order_relaxed) == 0;
@@ -1316,36 +1368,32 @@ static void worker_deliver_bg_resp(HttpWorker *hw, uint64_t conn_id,
     bg_resp_free(resp);
 }
 
-static void worker_deliver_bg_start_task(HttpWorker *hw, uint64_t conn_id,
-                                         uint64_t req_id, PipelineTask *task) {
+static void worker_deliver_bg_start_task(HttpWorker *hw, uint16_t target_wid,
+                                         uint64_t conn_id, uint64_t req_id,
+                                         DaemonTask *task, SavedForwardReq *fwd) {
     HttpConn *c = worker_find_conn(hw, conn_id);
     if (!c || c->closing || !c->waiting_task || c->pending_req_id != req_id) {
-        if (task->done_ctx) {
-            task_route_ctx_free((TaskRouteCtx *)task->done_ctx);
-            task->done_ctx = NULL;
-        }
-        daemon_task_free(task);
+        saved_fwd_free(fwd);
+        daemon_br_task_free(task);
         return;
     }
-    uint16_t target_wid = task->target_worker_id;
+    if (c->pending_fwd) saved_fwd_free(c->pending_fwd);
+    c->pending_fwd = fwd;
     c->pending_worker_id = target_wid;
     if (target_wid == hw->worker_id) {
-        task->client_fd = c->fd;
-        daemon_worker_start_task(hw->dw, task);
+        int wake = daemon_br_worker_start_task(hw->dw, task, c->fd);
+        if (wake) http_worker_wake(hw);
+        worker_drain_completed(hw);
     } else {
         WorkerMsg *m = (WorkerMsg *)calloc(1, sizeof(*m));
         if (!m) {
+            if (c->pending_fwd) { saved_fwd_free(c->pending_fwd); c->pending_fwd = NULL; }
             c->waiting_task = false;
             if (c->in_flight_counted) {
                 c->in_flight_counted = false;
-                atomic_fetch_sub_explicit(&hw->srv->core->metrics.requests_in_flight,
-                                          1, memory_order_relaxed);
+                daemon_core_metric_sub(hw->srv->core, DAEMON_METRIC_REQUESTS_IN_FLIGHT, 1);
             }
-            if (task->done_ctx) {
-                task_route_ctx_free((TaskRouteCtx *)task->done_ctx);
-                task->done_ctx = NULL;
-            }
-            daemon_task_free(task);
+            daemon_br_task_free(task);
             conn_queue_error(hw, c, 500, "NOMEM", "out of memory", c->keep_alive);
             conn_flush_write(hw, c);
             return;
@@ -1356,17 +1404,17 @@ static void worker_deliver_bg_start_task(HttpWorker *hw, uint64_t conn_id,
     }
 }
 
-static void worker_deliver_task_done(HttpWorker *hw, uint64_t conn_id,
-                                     uint64_t req_id, PipelineTask *task,
-                                     TaskRouteCtx *rctx) {
-    HttpConn *c = worker_find_conn(hw, conn_id);
+static void worker_deliver_completed(HttpWorker *hw, CompletedTask *ct) {
+    if (!ct) return;
     DaemonCore *core = hw->srv->core;
-
+    uint64_t conn_id = daemon_br_completed_conn_id(ct);
+    uint64_t req_id  = daemon_br_completed_req_id(ct);
+    HttpConn *c = worker_find_conn(hw, conn_id);
     if (c && !c->closing && c->waiting_task && c->pending_req_id == req_id) {
-        /* Transparent speculative-RO fallback: follower discovered this request needs the leader! */
-        if (task->needs_leader_forward && core->raft != NULL) {
-            SavedForwardReq *fwd = rctx ? rctx->fwd_req : NULL;
-            if (rctx) rctx->fwd_req = NULL;
+        /* Transparent speculative-RO fallback: follower discovered request needs the leader! */
+        if (daemon_br_completed_needs_leader_forward(ct) && core->raft != NULL) {
+            SavedForwardReq *fwd = c->pending_fwd;
+            c->pending_fwd = NULL;
             bool allow_fwd = fwd && (fwd->routing == DAEMON_ROUTING_FORWARD ||
                                      (fwd->routing == DAEMON_ROUTING_DEFAULT &&
                                       !core->cfg.raft_no_forward));
@@ -1375,647 +1423,81 @@ static void worker_deliver_task_done(HttpWorker *hw, uint64_t conn_id,
                 daemon_raft_leader_url(core, lurl, sizeof(lurl)) &&
                 raft_node_leader_id(core->raft) != core->cfg.raft_id) {
                 if (worker_submit_forward(hw, c, lurl, fwd, false)) {
-                    task_route_ctx_free(rctx);
-                    daemon_task_free(task);
+                    daemon_br_completed_free(ct);
                     return;
                 }
-                fwd = NULL; /* already freed by worker_submit_forward on failure */
+                fwd = NULL; /* freed by worker_submit_forward on failure */
             }
             saved_fwd_free(fwd);
             c->waiting_task = false;
             if (c->in_flight_counted) {
                 c->in_flight_counted = false;
-                atomic_fetch_sub_explicit(&core->metrics.requests_in_flight,
-                                          1, memory_order_relaxed);
+                daemon_core_metric_sub(core, DAEMON_METRIC_REQUESTS_IN_FLIGHT, 1);
             }
             bool ka = c->keep_alive &&
                       atomic_load_explicit(&hw->srv->stopping, memory_order_relaxed) == 0;
             conn_queue_not_leader(hw, c, "writes must be executed on the Raft leader", ka);
             conn_flush_write(hw, c);
-            task_route_ctx_free(rctx);
-            daemon_task_free(task);
+            daemon_br_completed_free(ct);
             if (!c->closing && !c->waiting_task && !c->in_rx_loop && c->rx_len > 0) {
                 worker_process_rx(hw, c);
             }
             return;
         }
 
+        if (c->pending_fwd) {
+            saved_fwd_free(c->pending_fwd);
+            c->pending_fwd = NULL;
+        }
         c->waiting_task = false;
         if (c->in_flight_counted) {
             c->in_flight_counted = false;
-            atomic_fetch_sub_explicit(&core->metrics.requests_in_flight,
-                                      1, memory_order_relaxed);
+            daemon_core_metric_sub(core, DAEMON_METRIC_REQUESTS_IN_FLIGHT, 1);
         }
         bool ka = c->keep_alive &&
                   atomic_load_explicit(&hw->srv->stopping, memory_order_relaxed) == 0;
-        char eh[512];
-        format_raft_headers(core, false, task->lost_leadership,
-                            core->raft != NULL, task->out_raft_index, NULL,
-                            eh, sizeof(eh));
-        conn_queue_response_ex(hw, c, task->http_status, "application/json",
-                               task->resp_json.data ? task->resp_json.data : "{}",
-                               task->resp_json.len, ka, false, false,
-                               core->raft ? eh : NULL);
+        WireBuf *wb = daemon_br_completed_format_http(core->br, ct, ka ? 1 : 0);
+        conn_queue_wire_buf(c, wb, !ka);
         conn_flush_write(hw, c);
         if (!c->closing && !c->waiting_task && !c->in_rx_loop && c->rx_len > 0) {
             worker_process_rx(hw, c);
         }
     }
-    task_route_ctx_free(rctx);
-    daemon_task_free(task);
+    daemon_br_completed_free(ct);
 }
 
-static void on_pipeline_task_done(PipelineTask *task, void *cb_ctx) {
-    TaskRouteCtx *rctx = (TaskRouteCtx *)cb_ctx;
-    if (!rctx) {
-        daemon_task_free(task);
-        return;
-    }
-    DaemonHttpServer *srv = rctx->srv;
-    uint16_t origin = rctx->origin_worker;
-    uint64_t cid = rctx->conn_id;
-    uint64_t rid = rctx->req_id;
-    task->done_ctx = NULL;
-
-    if (origin == task->target_worker_id) {
-        worker_deliver_task_done(&srv->workers[origin], cid, rid, task, rctx);
-    } else {
-        WorkerMsg *m = (WorkerMsg *)calloc(1, sizeof(WorkerMsg));
-        if (m) {
-            m->kind = WMSG_TASK_DONE;
-            m->conn_id = cid;
-            m->req_id = rid;
-            m->task = task;
-            m->rctx = rctx;
-            http_worker_push_msg(&srv->workers[origin], m);
-        } else {
-            task_route_ctx_free(rctx);
-            daemon_task_free(task);
-        }
-    }
-}
-
-static uint32_t peek_v2_baton_node_id(const char *tok, size_t tlen) {
-    if (!tok || tlen == 0 || tlen > 120) return 0;
-    uint8_t raw[64];
-    int64_t dlen = daemon_b64url_decode((const uint8_t *)tok, (uint64_t)tlen,
-                                        raw, sizeof(raw));
-    if (dlen != 48 || raw[0] != 2) return 0;
-    return ((uint32_t)raw[28] << 24) |
-           ((uint32_t)raw[29] << 16) |
-           ((uint32_t)raw[30] << 8) |
-           (uint32_t)raw[31];
-}
-
-static void dispatch_http_request(HttpWorker *hw, HttpConn *c,
-                                  int method, const char *target, size_t tlen,
-                                  const char *bearer, size_t blen,
-                                  const uint8_t *body, size_t body_len,
-                                  bool keep_alive,
-                                  int req_consistency, int req_routing,
-                                  uint64_t req_hop, uint64_t req_min_raft) {
-    DaemonCore *core = hw->srv->core;
-    atomic_fetch_add_explicit(&core->metrics.requests_total, 1, memory_order_relaxed);
-    c->keep_alive = keep_alive;
-
-    DaemonRoute *route = daemon_route_parse(method, (const uint8_t *)target, (uint64_t)tlen);
-    int rid = route ? daemon_route_id(route) : DAEMON_ROUTE_BAD_REQUEST;
-
-    /* 1. CORS Preflight & Unauthenticated Health Probes */
-    if (rid == DAEMON_ROUTE_OPTIONS) {
-        char opt_hdr[] =
-            "HTTP/1.1 204 No Content\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
-            "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
-            "Access-Control-Allow-Headers: Authorization, Content-Type, X-MVCC-Consistency, X-MVCC-Min-Raft-Index, X-MVCC-Bookmark, X-MVCC-Routing\r\n"
-            "Access-Control-Max-Age: 86400\r\n"
-            "Content-Length: 0\r\n"
-            "Connection: keep-alive\r\n\r\n";
-        if (c->tx_len + sizeof(opt_hdr) - 1 > c->tx_cap) {
-            size_t ncap = c->tx_len + sizeof(opt_hdr) + 64;
-            char *p = (char *)realloc(c->tx_buf, ncap);
-            if (p) { c->tx_buf = p; c->tx_cap = ncap; }
-        }
-        if (c->tx_buf && c->tx_len + sizeof(opt_hdr) - 1 <= c->tx_cap) {
-            memcpy(c->tx_buf + c->tx_len, opt_hdr, sizeof(opt_hdr) - 1);
-            c->tx_len += sizeof(opt_hdr) - 1;
-        }
-        if (route) daemon_route_free(route);
-        return;
-    }
-    if (rid == DAEMON_ROUTE_HEALTHZ) {
-        const char *ok = "{\"status\":\"ok\"}";
-        conn_queue_response(hw, c, 200, "application/json", ok, strlen(ok),
-                            keep_alive, false, method == DAEMON_HTTP_HEAD);
-        if (route) daemon_route_free(route);
-        return;
-    }
-    if (rid == DAEMON_ROUTE_READYZ) {
-        int ready_leader = route ? daemon_route_ready_leader(route) : 0;
-        if (route) daemon_route_free(route);
-        bool down = atomic_load_explicit(&core->shutting_down, memory_order_acquire) != 0;
-        if (down) {
-            const char *msg = "{\"status\":\"shutting_down\"}";
-            conn_queue_response(hw, c, 503, "application/json", msg, strlen(msg),
-                                false, false, method == DAEMON_HTTP_HEAD);
-            return;
-        }
-        if (core->raft != NULL) {
-            if (!raft_node_is_healthy(core->raft)) {
-                const char *msg = "{\"status\":\"unhealthy\"}";
-                conn_queue_response(hw, c, 503, "application/json", msg, strlen(msg),
-                                    keep_alive, false, method == DAEMON_HTTP_HEAD);
-                return;
-            }
-            if (ready_leader) {
-                if (!raft_node_is_leader(core->raft)) {
-                    const char *msg = "{\"status\":\"not_leader\"}";
-                    conn_queue_response(hw, c, 503, "application/json", msg, strlen(msg),
-                                        keep_alive, false, method == DAEMON_HTTP_HEAD);
-                    return;
-                }
-                /* Confirm live quorum leadership off the reactor thread via Raft §8 ReadIndex */
-                uint64_t req_id = ++hw->next_req_id;
-                BgJob *job = (BgJob *)calloc(1, sizeof(*job));
-                if (job) {
-                    job->kind = BGJOB_READY_LEADER;
-                    job->origin_worker = hw->worker_id;
-                    job->conn_id = c->conn_id;
-                    job->req_id = req_id;
-                    job->timeout_ms = BG_READY_TIMEOUT_MS;
-                    job->keep_alive = keep_alive;
-                    job->is_head = (method == DAEMON_HTTP_HEAD);
-                    c->waiting_task = true;
-                    c->pending_worker_id = hw->worker_id;
-                    c->pending_req_id = req_id;
-                    c->in_flight_counted = true;
-                    atomic_fetch_add_explicit(&core->metrics.requests_in_flight, 1, memory_order_relaxed);
-                    if (bg_enqueue(hw->srv, job)) return;
-                    c->waiting_task = false;
-                    c->in_flight_counted = false;
-                    atomic_fetch_sub_explicit(&core->metrics.requests_in_flight, 1, memory_order_relaxed);
-                    bg_job_free(job);
-                }
-                const char *msg = "{\"status\":\"shutting_down\"}";
-                conn_queue_response(hw, c, 503, "application/json", msg, strlen(msg),
-                                    false, false, method == DAEMON_HTTP_HEAD);
-                return;
-            }
-            if (raft_node_leader_id(core->raft) == 0) {
-                const char *msg = "{\"status\":\"no_leader\"}";
-                conn_queue_response(hw, c, 503, "application/json", msg, strlen(msg),
-                                    keep_alive, false, method == DAEMON_HTTP_HEAD);
-                return;
-            }
-        }
-        const char *msg = "{\"status\":\"ready\"}";
-        conn_queue_response(hw, c, 200, "application/json", msg, strlen(msg),
-                            keep_alive, false, method == DAEMON_HTTP_HEAD);
-        return;
-    }
-
-    if (rid == DAEMON_ROUTE_BAD_REQUEST) {
-        conn_queue_error(hw, c, 400, "BAD_REQUEST", "invalid route, db name, or ref parameter",
-                         keep_alive);
-        if (route) daemon_route_free(route);
-        return;
-    }
-    if (rid == DAEMON_ROUTE_NOT_FOUND) {
-        conn_queue_error(hw, c, 404, "NOT_FOUND", "route not found", keep_alive);
-        if (route) daemon_route_free(route);
-        return;
-    }
-    if (rid == DAEMON_ROUTE_METHOD_NOT_ALLOWED) {
-        conn_queue_error(hw, c, 405, "METHOD_NOT_ALLOWED", "HTTP method not allowed", keep_alive);
-        if (route) daemon_route_free(route);
-        return;
-    }
-
-    /* 2. Constant-Time Bearer Auth Check */
-    DaemonRole role = daemon_authenticate(core, bearer, blen);
-    if (role == DAEMON_ROLE_NONE) {
-        conn_queue_error(hw, c, 401, "UNAUTHORIZED", "missing or invalid bearer token", keep_alive);
-        daemon_route_free(route);
-        return;
-    }
-
-    /* Role scope checks for admin/mutation routes */
-    bool need_rw = (rid == DAEMON_ROUTE_BRANCH_CREATE ||
-                    rid == DAEMON_ROUTE_SNAP_CREATE ||
-                    rid == DAEMON_ROUTE_DB_SYNC);
-    bool need_admin = (rid == DAEMON_ROUTE_BRANCH_DELETE ||
-                       rid == DAEMON_ROUTE_BRANCH_PROMOTE ||
-                       rid == DAEMON_ROUTE_BRANCH_RESET ||
-                       rid == DAEMON_ROUTE_SNAP_DELETE ||
-                       rid == DAEMON_ROUTE_DB_CHECKPOINT ||
-                       rid == DAEMON_ROUTE_DB_SWEEP ||
-                       rid == DAEMON_ROUTE_CLUSTER_MEMBERS ||
-                       rid == DAEMON_ROUTE_CLUSTER_MEMBER_DELETE);
-    if ((need_admin && role < DAEMON_ROLE_ADMIN) ||
-        (need_rw && role < DAEMON_ROLE_READWRITE)) {
-        conn_queue_error(hw, c, 403, "FORBIDDEN", "insufficient token permissions", keep_alive);
-        daemon_route_free(route);
-        return;
-    }
-
-    /* Extract route metadata */
-    char db_name[65]   = {0};
-    char ref_name[129] = {0};
-    char from_name[129] = {0};
-    char to_name[129]  = {0};
-    daemon_route_db_copy(route, (uint8_t *)db_name, sizeof(db_name));
-    daemon_route_ref_copy(route, (uint8_t *)ref_name, sizeof(ref_name));
-    daemon_route_from_copy(route, (uint8_t *)from_name, sizeof(from_name));
-    daemon_route_to_copy(route, (uint8_t *)to_name, sizeof(to_name));
-    int ref_kind = daemon_route_ref_kind(route);
-    int from_kind = daemon_route_from_kind(route);
-    int to_kind = daemon_route_to_kind(route);
-    int inc_add_drop = daemon_route_include_add_drop(route);
-    int route_has_grace = daemon_route_has_grace_ms(route);
-    int64_t route_grace = daemon_route_grace_ms(route);
-    uint64_t route_member_id = daemon_route_member_id(route);
-    daemon_route_free(route);
-
-    bool raft_on = (core->raft != NULL);
-    bool is_leader = (!raft_on) || (raft_node_is_leader(core->raft) != 0);
-    bool allow_forward = (req_routing == DAEMON_ROUTING_REJECT) ? false
-                       : (req_routing == DAEMON_ROUTING_FORWARD ? true : !core->cfg.raft_no_forward);
-
-    /* 3. SQL Data Plane (Async Pipeline / Execute with Piggybacked Interactive Batons) */
-    if (rid == DAEMON_ROUTE_DB_PIPELINE || rid == DAEMON_ROUTE_DB_EXECUTE) {
-        bool is_exec = (rid == DAEMON_ROUTE_DB_EXECUTE);
-        ParsedPipeline *pp = daemon_pipeline_parse(body ? body : (const uint8_t *)"",
-                                                   (uint64_t)body_len, is_exec ? 1 : 0);
-        if (!pp || !daemon_pipeline_ok(pp)) {
-            char emsg[256] = "invalid JSON request";
-            if (pp) {
-                daemon_pipeline_err_copy(pp, (uint8_t *)emsg, sizeof(emsg));
-                daemon_pipeline_free(pp);
-            }
-            conn_queue_error(hw, c, 400, "BAD_REQUEST", emsg, keep_alive);
-            return;
-        }
-
-        /* Merge query ref and body ref (reject mismatch) */
-        if (daemon_pipeline_has_ref(pp)) {
-            char bref[129] = {0};
-            daemon_pipeline_ref_copy(pp, (uint8_t *)bref, sizeof(bref));
-            int brk = daemon_pipeline_ref_kind(pp);
-            if (ref_name[0] != '\0' && (brk != ref_kind || strcmp(ref_name, bref) != 0)) {
-                daemon_pipeline_free(pp);
-                conn_queue_error(hw, c, 400, "BAD_REQUEST",
-                                 "conflicting branch/snapshot between URL query and JSON body",
-                                 keep_alive);
-                return;
-            }
-            ref_kind = brk;
-            snprintf(ref_name, sizeof(ref_name), "%s", bref);
-        }
-
-        /* Effective consistency & RYW bookmark (JSON body overrides HTTP headers) */
-        int eff_consistency = daemon_pipeline_consistency(pp);
-        if (eff_consistency == DAEMON_CONSISTENCY_DEFAULT) eff_consistency = req_consistency;
-        uint64_t eff_min_raft = daemon_pipeline_min_raft_index(pp);
-        if (eff_min_raft == 0) eff_min_raft = req_min_raft;
-        if (eff_min_raft > 0 && eff_consistency == DAEMON_CONSISTENCY_DEFAULT) {
-            eff_consistency = DAEMON_CONSISTENCY_SESSION;
-        }
-
-        bool has_baton = false;
-        BatonInfo binfo;
-        memset(&binfo, 0, sizeof(binfo));
-        uint16_t target_wid = hw->worker_id;
-
-        if (daemon_pipeline_has_baton(pp)) {
-            char btok[128] = {0};
-            int64_t btlen = daemon_pipeline_baton_copy(pp, (uint8_t *)btok, sizeof(btok));
-            bool verified = (btlen > 0 && (size_t)btlen < sizeof(btok) &&
-                             daemon_baton_verify(core->cfg.baton_secret,
-                                                 (uint64_t)core->cfg.baton_secret_len,
-                                                 (const uint8_t *)btok, (uint64_t)btlen, &binfo));
-            if (verified && raft_on && binfo.node_id != 0 &&
-                binfo.node_id != (uint32_t)core->cfg.raft_id) {
-                /* Baton belongs to a different Raft peer (e.g., client hit LB follower) */
-                daemon_pipeline_free(pp);
-                char purl[256] = {0};
-                if (allow_forward && req_hop == 0 &&
-                    daemon_raft_peer_url(core, binfo.node_id, purl, sizeof(purl))) {
-                    SavedForwardReq *fwd = saved_fwd_new(method, target, tlen, bearer, blen,
-                                                         body, body_len, eff_consistency,
-                                                         eff_min_raft, req_routing, req_hop, keep_alive);
-                    if (fwd && worker_submit_forward(hw, c, purl, fwd, true)) return;
-                }
-                conn_queue_not_leader(hw, c, "session baton belongs to another cluster node", keep_alive);
-                return;
-            }
-            if (!verified) {
-                /* If per-node baton secrets differ, peek unverified v2 node_id on hop 0 and let
-                 * the owning peer run full constant-time HMAC verification (max 1 hop). */
-                if (raft_on && allow_forward && req_hop == 0 && btlen > 0 && (size_t)btlen < sizeof(btok)) {
-                    uint32_t peek_nid = peek_v2_baton_node_id(btok, (size_t)btlen);
-                    char purl[256] = {0};
-                    if (peek_nid != 0 && peek_nid != (uint32_t)core->cfg.raft_id &&
-                        daemon_raft_peer_url(core, peek_nid, purl, sizeof(purl))) {
-                        daemon_pipeline_free(pp);
-                        SavedForwardReq *fwd = saved_fwd_new(method, target, tlen, bearer, blen,
-                                                             body, body_len, eff_consistency,
-                                                             eff_min_raft, req_routing, req_hop, keep_alive);
-                        if (fwd && worker_submit_forward(hw, c, purl, fwd, true)) return;
-                        conn_queue_not_leader(hw, c, "failed to forward session baton to owning node", keep_alive);
-                        return;
-                    }
-                }
-                daemon_pipeline_free(pp);
-                conn_queue_error(hw, c, 400, "INVALID_BATON",
-                                 "invalid or tampered session baton", keep_alive);
-                return;
-            }
-            if (binfo.worker_id >= hw->srv->num_workers) {
-                daemon_pipeline_free(pp);
-                conn_queue_error(hw, c, 410, "SESSION_EXPIRED",
-                                 "session baton worker no longer exists", keep_alive);
-                return;
-            }
-            has_baton = true;
-            target_wid = binfo.worker_id;
-        }
-
-        /* Inspect explicit BEGIN ops in pipeline for up-front Raft routing */
-        bool has_rw_begin = false;
-        bool has_ro_begin = false;
-        uint64_t op_cnt = daemon_pipeline_op_count(pp);
-        for (uint64_t i = 0; i < op_cnt; i++) {
-            if (daemon_pipeline_op_kind(pp, i) == DAEMON_OP_BEGIN) {
-                if (daemon_pipeline_op_tx_mode(pp, i) != DB_READ_ONLY) has_rw_begin = true;
-                else has_ro_begin = true;
-            }
-        }
-
-        /* Follower up-front routing for STRONG reads or explicit read_write BEGIN */
-        if (raft_on && !is_leader && !has_baton &&
-            (eff_consistency == DAEMON_CONSISTENCY_STRONG ||
-             (has_rw_begin && role >= DAEMON_ROLE_READWRITE))) {
-            daemon_pipeline_free(pp);
-            char lurl[256] = {0};
-            if (allow_forward && req_hop == 0 &&
-                daemon_raft_leader_url(core, lurl, sizeof(lurl)) &&
-                raft_node_leader_id(core->raft) != core->cfg.raft_id) {
-                SavedForwardReq *fwd = saved_fwd_new(method, target, tlen, bearer, blen,
-                                                     body, body_len, eff_consistency,
-                                                     eff_min_raft, req_routing, req_hop, keep_alive);
-                if (fwd && worker_submit_forward(hw, c, lurl, fwd, true)) return;
-            }
-            conn_queue_not_leader(hw, c,
-                eff_consistency == DAEMON_CONSISTENCY_STRONG
-                    ? "strong consistency reads require the Raft leader"
-                    : "read_write transactions require the Raft leader",
-                keep_alive);
-            return;
-        }
-
-        bool follower_local = (raft_on && !is_leader);
-        bool spec_ro = (follower_local && !has_baton &&
-                        role >= DAEMON_ROLE_READWRITE &&
-                        ref_kind != DB_REF_SNAPSHOT);
-        bool need_ryw_wait = (raft_on && eff_min_raft > 0 &&
-                              raft_node_last_applied(core->raft) < eff_min_raft);
-        bool need_strong_barrier = (raft_on && is_leader &&
-                                    eff_consistency == DAEMON_CONSISTENCY_STRONG);
-
-        uint64_t req_id = ++hw->next_req_id;
-        TaskRouteCtx *rctx = (TaskRouteCtx *)calloc(1, sizeof(TaskRouteCtx));
-        if (!rctx) {
-            daemon_pipeline_free(pp);
-            conn_queue_error(hw, c, 500, "NOMEM", "out of memory", keep_alive);
-            return;
-        }
-        rctx->srv = hw->srv;
-        rctx->origin_worker = hw->worker_id;
-        rctx->conn_id = c->conn_id;
-        rctx->req_id = req_id;
-        if (spec_ro || need_ryw_wait || need_strong_barrier) {
-            rctx->fwd_req = saved_fwd_new(method, target, tlen, bearer, blen,
-                                          body, body_len, eff_consistency,
-                                          eff_min_raft, req_routing, req_hop, keep_alive);
-            if (!rctx->fwd_req) {
-                task_route_ctx_free(rctx);
-                daemon_pipeline_free(pp);
-                conn_queue_error(hw, c, 500, "NOMEM", "out of memory", keep_alive);
-                return;
-            }
-        }
-
-        PipelineTask *task = daemon_task_new(
-            core, pp, db_name, ref_kind, ref_name,
-            is_exec, (role == DAEMON_ROLE_READONLY) || follower_local,
-            has_baton, has_baton ? &binfo : NULL,
-            target_wid, hw->worker_id,
-            on_pipeline_task_done, rctx);
-        if (!task) {
-            task_route_ctx_free(rctx);
-            daemon_pipeline_free(pp);
-            conn_queue_error(hw, c, 500, "NOMEM", "out of memory", keep_alive);
-            return;
-        }
-        task->consistency = eff_consistency;
-        task->min_raft_index = eff_min_raft;
-        task->follower_speculative_ro = spec_ro;
-        task->explicit_ro_begin = has_ro_begin;
-
-        c->waiting_task = true;
-        c->pending_worker_id = target_wid;
-        c->pending_req_id = req_id;
-        c->in_flight_counted = true;
-        atomic_fetch_add_explicit(&core->metrics.requests_in_flight, 1, memory_order_relaxed);
-
-        if (need_ryw_wait || need_strong_barrier) {
-            BgJob *job = (BgJob *)calloc(1, sizeof(*job));
-            if (job) {
-                job->kind = need_strong_barrier ? BGJOB_STRONG_TASK : BGJOB_RYW_WAIT;
-                job->origin_worker = hw->worker_id;
-                job->conn_id = c->conn_id;
-                job->req_id = req_id;
-                job->min_raft_index = eff_min_raft;
-                job->timeout_ms = need_strong_barrier ? BG_STRONG_TIMEOUT_MS : BG_RYW_TIMEOUT_MS;
-                job->allow_forward = allow_forward;
-                job->keep_alive = keep_alive;
-                job->task = task;
-                c->pending_worker_id = hw->worker_id;
-                if (bg_enqueue(hw->srv, job)) return;
-                bg_job_free(job); /* also frees task + rctx */
-            } else {
-                task_route_ctx_free(rctx);
-                daemon_task_free(task);
-            }
-            c->waiting_task = false;
-            c->in_flight_counted = false;
-            atomic_fetch_sub_explicit(&core->metrics.requests_in_flight, 1, memory_order_relaxed);
-            conn_queue_error(hw, c, 503, "SHUTTING_DOWN", "server unavailable", false);
-            return;
-        }
-
-        if (target_wid == hw->worker_id) {
-            /* Zero-hop fast path on owning worker! Safe to watch c->fd because
-             * only this worker thread can close c->fd (and only after db_step returns). */
-            task->client_fd = c->fd;
-            daemon_worker_start_task(hw->dw, task);
-        } else {
-            /* Cross-worker baton affinity routing (keeps db_conn single-threaded!) */
+static void worker_drain_completed(HttpWorker *hw) {
+    if (hw->draining_completed) return;
+    hw->draining_completed = true;
+    while (daemon_br_worker_completed_count(hw->dw) > 0) {
+        CompletedTask *ct = daemon_br_worker_pop_completed(hw->dw);
+        if (!ct) break;
+        uint16_t origin = daemon_br_completed_origin_worker(ct);
+        if (origin == hw->worker_id) {
+            worker_deliver_completed(hw, ct);
+        } else if (origin < hw->srv->num_workers) {
             WorkerMsg *m = (WorkerMsg *)calloc(1, sizeof(WorkerMsg));
-            if (!m) {
-                c->waiting_task = false;
-                c->in_flight_counted = false;
-                atomic_fetch_sub_explicit(&core->metrics.requests_in_flight, 1, memory_order_relaxed);
-                task_route_ctx_free(rctx);
-                daemon_task_free(task);
-                conn_queue_error(hw, c, 500, "NOMEM", "out of memory", keep_alive);
-                return;
-            }
-            m->kind = WMSG_RUN_TASK;
-            m->task = task;
-            http_worker_push_msg(&hw->srv->workers[target_wid], m);
-        }
-        return;
-    }
-
-    /* 4. Control Plane / Admin / Branching / Cluster / Metrics Routes */
-    if (raft_on && !is_leader) {
-        bool is_mut_admin = (rid == DAEMON_ROUTE_BRANCH_CREATE ||
-                             rid == DAEMON_ROUTE_BRANCH_DELETE ||
-                             rid == DAEMON_ROUTE_BRANCH_PROMOTE ||
-                             rid == DAEMON_ROUTE_BRANCH_RESET ||
-                             rid == DAEMON_ROUTE_SNAP_CREATE ||
-                             rid == DAEMON_ROUTE_SNAP_DELETE ||
-                             rid == DAEMON_ROUTE_DB_CHECKPOINT ||
-                             rid == DAEMON_ROUTE_DB_SWEEP ||
-                             rid == DAEMON_ROUTE_CLUSTER_MEMBERS ||
-                             rid == DAEMON_ROUTE_CLUSTER_MEMBER_DELETE);
-        bool is_strong_ro = (req_consistency == DAEMON_CONSISTENCY_STRONG &&
-                             (rid == DAEMON_ROUTE_DB_STATS ||
-                              rid == DAEMON_ROUTE_BRANCH_LIST ||
-                              rid == DAEMON_ROUTE_SNAP_LIST ||
-                              rid == DAEMON_ROUTE_DB_DIFF));
-        if (is_mut_admin || is_strong_ro) {
-            char lurl[256] = {0};
-            if (allow_forward && req_hop == 0 &&
-                daemon_raft_leader_url(core, lurl, sizeof(lurl)) &&
-                raft_node_leader_id(core->raft) != core->cfg.raft_id) {
-                SavedForwardReq *fwd = saved_fwd_new(method, target, tlen, bearer, blen,
-                                                     body, body_len, req_consistency,
-                                                     req_min_raft, req_routing, req_hop, keep_alive);
-                if (fwd && worker_submit_forward(hw, c, lurl, fwd, true)) return;
-            }
-            conn_queue_not_leader(hw, c, "administrative mutation requires the Raft leader", keep_alive);
-            return;
-        }
-    } else if (raft_on && is_leader && req_consistency == DAEMON_CONSISTENCY_STRONG &&
-               (rid == DAEMON_ROUTE_DB_STATS || rid == DAEMON_ROUTE_BRANCH_LIST ||
-                rid == DAEMON_ROUTE_SNAP_LIST || rid == DAEMON_ROUTE_DB_DIFF)) {
-        if (raft_node_read_barrier(core->raft, BG_STRONG_TIMEOUT_MS) != 0) {
-            conn_queue_not_leader(hw, c, "quorum leadership check (ReadIndex) failed", keep_alive);
-            return;
-        }
-    }
-
-    DaemonBuf out;
-    daemon_buf_init(&out, 512, (size_t)core->cfg.max_response_bytes);
-    int st = 200;
-    const char *ctype = "application/json";
-
-    if (rid == DAEMON_ROUTE_METRICS) {
-        st = daemon_handle_metrics_prometheus(core, &out);
-        ctype = "text/plain; version=0.0.4; charset=utf-8";
-    } else if (rid == DAEMON_ROUTE_CLUSTER) {
-        st = daemon_handle_cluster_info(core, &out);
-    } else if (rid == DAEMON_ROUTE_CLUSTER_MEMBERS) {
-        ParsedMemberReq *mr = daemon_member_parse(body ? body : (const uint8_t *)"",
-                                                  (uint64_t)body_len);
-        if (!mr || !daemon_member_ok(mr)) {
-            char emsg[256] = "invalid cluster member JSON body";
-            if (mr) {
-                daemon_member_err_copy(mr, (uint8_t *)emsg, sizeof(emsg));
-                daemon_member_free(mr);
-            }
-            daemon_format_error_json(&out, "BAD_REQUEST", 0, emsg);
-            st = 400;
-        } else {
-            st = daemon_handle_cluster_member_upsert(core, mr, &out);
-            daemon_member_free(mr);
-        }
-    } else if (rid == DAEMON_ROUTE_CLUSTER_MEMBER_DELETE) {
-        st = daemon_handle_cluster_member_delete(core, route_member_id, &out);
-    } else if (rid == DAEMON_ROUTE_DBS_LIST) {
-        st = daemon_handle_list_dbs(core, &out);
-    } else if (rid == DAEMON_ROUTE_DB_STATS) {
-        st = daemon_handle_db_stats(core, db_name, ref_kind, ref_name, &out);
-    } else if (rid == DAEMON_ROUTE_DB_CHECKPOINT) {
-        st = daemon_handle_checkpoint(core, db_name, ref_kind, ref_name, &out);
-    } else if (rid == DAEMON_ROUTE_DB_SYNC) {
-        st = daemon_handle_sync(core, db_name, ref_kind, ref_name, &out);
-    } else if (rid == DAEMON_ROUTE_BRANCH_LIST) {
-        st = daemon_handle_branch_list(core, db_name, &out);
-    } else if (rid == DAEMON_ROUTE_BRANCH_DELETE) {
-        st = daemon_handle_branch_delete(core, db_name, ref_name, &out);
-    } else if (rid == DAEMON_ROUTE_SNAP_LIST) {
-        st = daemon_handle_snapshot_list(core, db_name, &out);
-    } else if (rid == DAEMON_ROUTE_SNAP_DELETE) {
-        st = daemon_handle_snapshot_delete(core, db_name, ref_name, &out);
-    } else if (rid == DAEMON_ROUTE_DB_DIFF) {
-        st = daemon_handle_diff(core, db_name, from_kind, from_name,
-                                to_kind, to_name, inc_add_drop, &out);
-    } else {
-        /* Admin POST routes accepting optional/required JSON body */
-        ParsedAdminReq *ar = daemon_admin_parse(body ? body : (const uint8_t *)"",
-                                                (uint64_t)body_len);
-        if (!ar || !daemon_admin_ok(ar)) {
-            char emsg[256] = "invalid admin JSON body";
-            if (ar) {
-                daemon_admin_err_copy(ar, (uint8_t *)emsg, sizeof(emsg));
-                daemon_admin_free(ar);
-            }
-            daemon_format_error_json(&out, "BAD_REQUEST", 0, emsg);
-            st = 400;
-        } else {
-            if (rid == DAEMON_ROUTE_DB_SWEEP) {
-                int hg = daemon_admin_has_grace_ms(ar) ? 1 : route_has_grace;
-                int64_t gm = daemon_admin_has_grace_ms(ar) ? daemon_admin_grace_ms(ar) : route_grace;
-                st = daemon_handle_sweep(core, db_name, hg, gm, &out);
-            } else if (rid == DAEMON_ROUTE_BRANCH_CREATE) {
-                st = daemon_handle_branch_create(core, db_name, ar, &out);
-            } else if (rid == DAEMON_ROUTE_BRANCH_PROMOTE) {
-                st = daemon_handle_branch_promote(core, db_name, ref_name, ar, &out);
-            } else if (rid == DAEMON_ROUTE_BRANCH_RESET) {
-                st = daemon_handle_branch_reset(core, db_name, ref_name, ar, &out);
-            } else if (rid == DAEMON_ROUTE_SNAP_CREATE) {
-                st = daemon_handle_snapshot_create(core, db_name, ar, &out);
+            if (m) {
+                m->kind = WMSG_TASK_DONE;
+                m->completed = ct;
+                http_worker_push_msg(&hw->srv->workers[origin], m);
             } else {
-                daemon_format_error_json(&out, "NOT_FOUND", 0, "route not found");
-                st = 404;
+                daemon_br_completed_free(ct);
             }
-            daemon_admin_free(ar);
+        } else {
+            daemon_br_completed_free(ct);
         }
     }
-
-    if (out.overflow) {
-        daemon_buf_free(&out);
-        daemon_buf_init(&out, 256, 0);
-        daemon_format_error_json(&out, "LIMIT_EXCEEDED", 0, "response exceeded limit");
-        st = 422;
-    }
-    if (st >= 400) {
-        atomic_fetch_add_explicit(&core->metrics.errors_total, 1, memory_order_relaxed);
-    }
-    conn_queue_response(hw, c, st, ctype, out.data ? out.data : "", out.len,
-                        keep_alive, false, false);
-    daemon_buf_free(&out);
+    hw->draining_completed = false;
 }
 
 static int worker_process_rx(HttpWorker *hw, HttpConn *c) {
     int dispatched = 0;
+    DaemonCore *core = hw->srv->core;
     c->in_rx_loop = true;
     while (!c->closing && !c->waiting_task && !c->close_after_write && c->rx_len > 0) {
-        int rc = daemon_http_req_feed(c->parser, c->rx_buf, (uint64_t)c->rx_len);
-        uint64_t consumed = daemon_http_req_consumed(c->parser);
+        int rc = daemon_br_http_req_feed(c->parser, c->rx_buf, (uint64_t)c->rx_len);
+        uint64_t consumed = daemon_br_http_req_consumed(c->parser);
         if (consumed > 0) {
             if (consumed >= c->rx_len) {
                 c->rx_len = 0;
@@ -2025,10 +1507,9 @@ static int worker_process_rx(HttpWorker *hw, HttpConn *c) {
             }
         }
         if (rc < 0) {
-            int err_st = daemon_http_req_err_status(c->parser);
-            if (err_st < 400) err_st = 400;
-            conn_queue_error(hw, c, err_st, "HTTP_PARSE_ERROR",
-                             http_reason_phrase(err_st), false);
+            int err_st = daemon_br_http_req_err_status(c->parser);
+            WireBuf *wb = daemon_br_format_parse_error(core->br, (int32_t)err_st);
+            conn_queue_wire_buf(c, wb, true);
             conn_flush_write(hw, c);
             c->in_rx_loop = false;
             return dispatched;
@@ -2038,64 +1519,153 @@ static int worker_process_rx(HttpWorker *hw, HttpConn *c) {
             return dispatched; /* Need more network bytes */
         }
 
-        /* Complete HTTP request parsed! Extract fields & reset parser for next Keep-Alive turn. */
-        int method = daemon_http_req_method(c->parser);
-        bool keep_alive = (daemon_http_req_keep_alive(c->parser) != 0) &&
+        /* Complete HTTP request parsed — dispatch in Bedrock */
+        bool keep_alive = (daemon_br_http_req_keep_alive(c->parser) != 0) &&
                           (atomic_load_explicit(&hw->srv->stopping, memory_order_relaxed) == 0);
-        int req_consistency = daemon_http_req_consistency(c->parser);
-        int req_routing     = daemon_http_req_routing(c->parser);
-        uint64_t req_hop    = daemon_http_req_hop(c->parser);
-        uint64_t req_min_r  = daemon_http_req_min_raft_index(c->parser);
+        uint64_t req_id = ++hw->next_req_id;
+        dispatched++;
 
-        char target_buf[8200];
-        int64_t tlen = daemon_http_req_target_copy(c->parser, (uint8_t *)target_buf, sizeof(target_buf));
-        if (tlen < 0) tlen = 0;
-        if ((size_t)tlen >= sizeof(target_buf)) tlen = (int64_t)(sizeof(target_buf) - 1);
+        DispatchResult *dr = daemon_br_dispatch_http(
+            core->br, c->parser, hw->worker_id, c->conn_id, req_id, keep_alive ? 1 : 0);
+        if (!dr) {
+            conn_queue_error(hw, c, 500, "NOMEM", "out of memory", false);
+            conn_flush_write(hw, c);
+            c->in_rx_loop = false;
+            return dispatched;
+        }
+        c->keep_alive = (daemon_br_dispatch_keep_alive(dr) != 0);
+        int dkind = daemon_br_dispatch_kind(dr);
 
-        char bearer_buf[2056];
-        int64_t blen = daemon_http_req_bearer_copy(c->parser, (uint8_t *)bearer_buf, sizeof(bearer_buf));
-        if (blen < 0) blen = 0;
-        if ((size_t)blen >= sizeof(bearer_buf)) blen = (int64_t)(sizeof(bearer_buf) - 1);
+        if (dkind == DAEMON_DISPATCH_SYNC_RESP) {
+            bool close_after = (daemon_br_dispatch_close_after(dr) != 0);
+            conn_queue_dispatch_wire(c, dr, close_after);
+            daemon_br_dispatch_free(dr);
+            if (c->closing) {
+                c->in_rx_loop = false;
+                return dispatched;
+            }
+            if (c->tx_sent < c->tx_len) {
+                conn_flush_write(hw, c);
+                if (c->closing) {
+                    c->in_rx_loop = false;
+                    return dispatched;
+                }
+            }
+        } else if (dkind == DAEMON_DISPATCH_FORWARD) {
+            char purl[256] = {0};
+            uint64_t plen = daemon_br_dispatch_peer_url_len(dr);
+            if (plen > 0) {
+                uint64_t take = plen < sizeof(purl) - 1 ? plen : sizeof(purl) - 1;
+                daemon_br_dispatch_peer_url_copy(dr, (uint8_t *)purl, take);
+                purl[take] = '\0';
+            }
+            SavedForwardReq *fwd = saved_fwd_from_dispatch(dr, c->keep_alive);
+            daemon_br_dispatch_free(dr);
+            if (!fwd || !purl[0] || !worker_submit_forward(hw, c, purl, fwd, true)) {
+                conn_queue_not_leader(hw, c, "failed to forward request to Raft peer", c->keep_alive);
+                conn_flush_write(hw, c);
+            }
+        } else if (dkind == DAEMON_DISPATCH_READY_LEADER) {
+            bool is_head = (daemon_br_dispatch_is_head(dr) != 0);
+            daemon_br_dispatch_free(dr);
+            BgJob *job = (BgJob *)calloc(1, sizeof(*job));
+            if (job) {
+                job->kind = BGJOB_READY_LEADER;
+                job->origin_worker = hw->worker_id;
+                job->conn_id = c->conn_id;
+                job->req_id = req_id;
+                job->timeout_ms = BG_READY_TIMEOUT_MS;
+                job->keep_alive = c->keep_alive;
+                job->is_head = is_head;
+                c->waiting_task = true;
+                c->pending_worker_id = hw->worker_id;
+                c->pending_req_id = req_id;
+                c->in_flight_counted = true;
+                daemon_core_metric_add(core, DAEMON_METRIC_REQUESTS_IN_FLIGHT, 1);
+                if (bg_enqueue(hw->srv, job)) continue;
+                c->waiting_task = false;
+                c->in_flight_counted = false;
+                daemon_core_metric_sub(core, DAEMON_METRIC_REQUESTS_IN_FLIGHT, 1);
+                bg_job_free(job);
+            }
+            const char *msg = "{\"status\":\"shutting_down\"}";
+            conn_queue_response_ex(hw, c, 503, "application/json", msg, strlen(msg),
+                                   false, false, is_head, NULL);
+            conn_flush_write(hw, c);
+        } else if (dkind == DAEMON_DISPATCH_RYW_WAIT || dkind == DAEMON_DISPATCH_STRONG_TASK) {
+            bool is_strong = (dkind == DAEMON_DISPATCH_STRONG_TASK);
+            uint16_t target_wid = daemon_br_dispatch_target_worker(dr);
+            uint64_t min_raft   = daemon_br_dispatch_min_raft_index(dr);
+            bool allow_fwd      = (daemon_br_dispatch_allow_forward(dr) != 0);
+            SavedForwardReq *fwd = saved_fwd_from_dispatch(dr, c->keep_alive);
+            DaemonTask *task    = daemon_br_dispatch_take_task(dr);
+            daemon_br_dispatch_free(dr);
 
-        uint64_t body_len = daemon_http_req_body_len(c->parser);
-        uint8_t *body_heap = NULL;
-        uint8_t body_stack[1024];
-        const uint8_t *body_ptr = body_stack;
-        if (body_len > 0) {
-            if (body_len <= sizeof(body_stack)) {
-                daemon_http_req_body_copy(c->parser, body_stack, body_len);
+            BgJob *job = (BgJob *)calloc(1, sizeof(*job));
+            if (job) {
+                job->kind = is_strong ? BGJOB_STRONG_TASK : BGJOB_RYW_WAIT;
+                job->origin_worker = hw->worker_id;
+                job->target_worker = target_wid;
+                job->conn_id = c->conn_id;
+                job->req_id = req_id;
+                job->min_raft_index = min_raft;
+                job->timeout_ms = is_strong ? BG_STRONG_TIMEOUT_MS : BG_RYW_TIMEOUT_MS;
+                job->allow_forward = allow_fwd;
+                job->keep_alive = c->keep_alive;
+                job->fwd = fwd;
+                job->task = task;
+
+                c->waiting_task = true;
+                c->pending_worker_id = hw->worker_id;
+                c->pending_req_id = req_id;
+                c->in_flight_counted = true;
+                daemon_core_metric_add(core, DAEMON_METRIC_REQUESTS_IN_FLIGHT, 1);
+                if (bg_enqueue(hw->srv, job)) continue;
+                c->waiting_task = false;
+                c->in_flight_counted = false;
+                daemon_core_metric_sub(core, DAEMON_METRIC_REQUESTS_IN_FLIGHT, 1);
+                bg_job_free(job);
             } else {
-                body_heap = (uint8_t *)malloc((size_t)body_len);
-                if (!body_heap) {
-                    daemon_http_req_reset(c->parser);
-                    conn_queue_error(hw, c, 500, "NOMEM", "out of memory", false);
+                saved_fwd_free(fwd);
+                daemon_br_task_free(task);
+            }
+            conn_queue_error(hw, c, 503, "SHUTTING_DOWN", "server unavailable", false);
+            conn_flush_write(hw, c);
+        } else {
+            /* DAEMON_DISPATCH_ASYNC_TASK */
+            uint16_t target_wid = daemon_br_dispatch_target_worker(dr);
+            SavedForwardReq *fwd = saved_fwd_from_dispatch(dr, c->keep_alive);
+            DaemonTask *task = daemon_br_dispatch_take_task(dr);
+            daemon_br_dispatch_free(dr);
+
+            if (c->pending_fwd) saved_fwd_free(c->pending_fwd);
+            c->pending_fwd = fwd;
+            c->waiting_task = true;
+            c->pending_worker_id = target_wid;
+            c->pending_req_id = req_id;
+            c->in_flight_counted = true;
+            daemon_core_metric_add(core, DAEMON_METRIC_REQUESTS_IN_FLIGHT, 1);
+
+            if (target_wid == hw->worker_id) {
+                int wake = daemon_br_worker_start_task(hw->dw, task, c->fd);
+                if (wake) http_worker_wake(hw);
+                worker_drain_completed(hw);
+            } else {
+                WorkerMsg *m = (WorkerMsg *)calloc(1, sizeof(WorkerMsg));
+                if (!m) {
+                    if (c->pending_fwd) { saved_fwd_free(c->pending_fwd); c->pending_fwd = NULL; }
+                    c->waiting_task = false;
+                    c->in_flight_counted = false;
+                    daemon_core_metric_sub(core, DAEMON_METRIC_REQUESTS_IN_FLIGHT, 1);
+                    daemon_br_task_free(task);
+                    conn_queue_error(hw, c, 500, "NOMEM", "out of memory", keep_alive);
                     conn_flush_write(hw, c);
                     c->in_rx_loop = false;
                     return dispatched;
                 }
-                daemon_http_req_body_copy(c->parser, body_heap, body_len);
-                body_ptr = body_heap;
-            }
-        }
-        daemon_http_req_reset(c->parser);
-
-        dispatched++;
-        dispatch_http_request(hw, c, method, target_buf, (size_t)tlen,
-                              bearer_buf, (size_t)blen,
-                              body_ptr, (size_t)body_len, keep_alive,
-                              req_consistency, req_routing, req_hop, req_min_r);
-        free(body_heap);
-
-        /* Flush immediately if sync response was queued */
-        if (c->closing) {
-            c->in_rx_loop = false;
-            return dispatched;
-        }
-        if (c->tx_sent < c->tx_len) {
-            conn_flush_write(hw, c);
-            if (c->closing) {
-                c->in_rx_loop = false;
-                return dispatched;
+                m->kind = WMSG_RUN_TASK;
+                m->task = task;
+                http_worker_push_msg(&hw->srv->workers[target_wid], m);
             }
         }
     }
@@ -2110,8 +1680,7 @@ static void conn_handle_read(HttpWorker *hw, HttpConn *c) {
         ssize_t n = read(c->fd, tmp, sizeof(tmp));
         if (n > 0) {
             c->last_activity_ms = daemon_now_ms();
-            atomic_fetch_add_explicit(&hw->srv->core->metrics.bytes_in,
-                                      (uint64_t)n, memory_order_relaxed);
+            daemon_core_metric_add(hw->srv->core, DAEMON_METRIC_BYTES_IN, (uint64_t)n);
             size_t max_rx = (size_t)hw->srv->core->cfg.max_header_bytes +
                             (size_t)hw->srv->core->cfg.max_body_bytes + 65536;
             if (c->rx_len + (size_t)n > max_rx) {
@@ -2135,14 +1704,10 @@ static void conn_handle_read(HttpWorker *hw, HttpConn *c) {
             c->rx_len += (size_t)n;
             int dispatched = worker_process_rx(hw, c);
             if (c->closing || c->waiting_task || c->close_after_write) return;
-            /* Yield after completing a request (prevents fast local Keep-Alive peers
-             * from starving sibling connections AND eliminates redundant EAGAIN read()
-             * syscalls), or after a short read (< buffer size). */
             if (dispatched > 0 || (size_t)n < sizeof(tmp)) return;
             continue;
         }
         if (n == 0) {
-            /* Peer closed write side (FIN) */
             conn_close(hw, c);
             return;
         }
@@ -2182,10 +1747,10 @@ static void worker_drain_inbox(HttpWorker *hw) {
                 }
                 c->conn_id = ++hw->next_conn_id;
                 c->fd = m->fd;
-                c->parser = daemon_http_req_new(hw->srv->core->cfg.max_header_bytes,
-                                                hw->srv->core->cfg.max_body_bytes);
+                c->parser = daemon_br_http_req_new(hw->srv->core->cfg.max_header_bytes,
+                                                   hw->srv->core->cfg.max_body_bytes);
                 if (!c->parser || !worker_map_insert(hw, c)) {
-                    if (c->parser) daemon_http_req_free(c->parser);
+                    if (c->parser) daemon_br_http_req_free(c->parser);
                     free(c);
                     close(m->fd);
                     atomic_fetch_sub_explicit(&hw->srv->active_conns, 1, memory_order_relaxed);
@@ -2201,20 +1766,29 @@ static void worker_drain_inbox(HttpWorker *hw) {
                 break;
             }
             case WMSG_RUN_TASK:
-                if (m->task) daemon_worker_start_task(hw->dw, m->task);
+                if (m->task) {
+                    int wake = daemon_br_worker_start_task(hw->dw, m->task, -1);
+                    if (wake) http_worker_wake(hw);
+                    worker_drain_completed(hw);
+                }
                 break;
             case WMSG_TASK_DONE:
-                if (m->task) worker_deliver_task_done(hw, m->conn_id, m->req_id, m->task, m->rctx);
-                else task_route_ctx_free(m->rctx);
+                if (m->completed) worker_deliver_completed(hw, m->completed);
                 break;
             case WMSG_CANCEL_REQ:
-                worker_cancel_local_req(hw, m->req_id);
+                daemon_br_worker_cancel_req(hw->dw, m->req_id);
+                worker_drain_completed(hw);
                 break;
             case WMSG_BG_RESP:
                 if (m->bg_resp) worker_deliver_bg_resp(hw, m->conn_id, m->req_id, m->bg_resp);
                 break;
             case WMSG_BG_START_TASK:
-                if (m->task) worker_deliver_bg_start_task(hw, m->conn_id, m->req_id, m->task);
+                if (m->task) {
+                    worker_deliver_bg_start_task(hw, m->target_worker, m->conn_id,
+                                                 m->req_id, m->task, m->fwd);
+                } else {
+                    saved_fwd_free(m->fwd);
+                }
                 break;
         }
         free(m);
@@ -2243,7 +1817,7 @@ static void *http_worker_main(void *arg) {
     hw->last_maint_ms = hw->last_housekeep_ms;
 
     while (atomic_load_explicit(&hw->srv->stopping, memory_order_acquire) == 0) {
-        int timeout_ms = (db_worker_ready_count(hw->dw->dbw) > 0) ? 0 : 100;
+        int timeout_ms = (daemon_br_worker_ready_count(hw->dw) > 0) ? 0 : 100;
         int n = daemon_poller_wait(&hw->poller, evs, 256, timeout_ms);
 
         for (int i = 0; i < n; i++) {
@@ -2255,7 +1829,7 @@ static void *http_worker_main(void *arg) {
             }
             HttpConn *c = (HttpConn *)evs[i].udata;
             if (!c || c->closing) continue;
-            if (evs[i].events & (DAEMON_EV_ERR)) {
+            if (evs[i].events & DAEMON_EV_ERR) {
                 conn_close(hw, c);
                 continue;
             }
@@ -2274,12 +1848,16 @@ static void *http_worker_main(void *arg) {
         worker_sweep_dead_conns(hw);
 
         worker_drain_inbox(hw);
-        daemon_worker_pump_ready(hw->dw);
+        if (daemon_br_worker_pump_ready(hw->dw)) {
+            http_worker_wake(hw);
+        }
+        worker_drain_completed(hw);
 
         uint64_t now = daemon_now_ms();
         if (now - hw->last_housekeep_ms >= 200) {
             hw->last_housekeep_ms = now;
-            daemon_worker_housekeeping(hw->dw);
+            daemon_br_worker_housekeeping(hw->dw);
+            worker_drain_completed(hw);
             worker_reap_idle_conns(hw);
         }
         if (hw->worker_id == 0 && now - hw->last_maint_ms >= 5000) {
@@ -2295,7 +1873,8 @@ static void *http_worker_main(void *arg) {
         conn_close(hw, hw->conns_head);
     }
     worker_sweep_dead_conns(hw);
-    daemon_worker_drain_all(hw->dw);
+    daemon_br_worker_drain_all(hw->dw);
+    worker_drain_completed(hw);
     worker_drain_inbox(hw);
     worker_sweep_dead_conns(hw);
     return NULL;
@@ -2536,7 +2115,7 @@ DaemonHttpServer *daemon_http_server_create(DaemonCore *core, char *err_buf, siz
     for (uint32_t i = 0; i < srv->num_workers; i++) {
         HttpWorker *hw = &srv->workers[i];
         hw->srv = srv;
-        hw->dw = &core->workers[i];
+        hw->dw = core->workers[i];
         hw->worker_id = (uint16_t)i;
         hw->wake_pipe[0] = hw->wake_pipe[1] = -1;
         daemon_poller_clear(&hw->poller);
@@ -2552,7 +2131,8 @@ DaemonHttpServer *daemon_http_server_create(DaemonCore *core, char *err_buf, siz
         set_nonblock(hw->wake_pipe[0]);
         set_nonblock(hw->wake_pipe[1]);
         daemon_poller_update(&hw->poller, hw->wake_pipe[0], 0, DAEMON_EV_READ, &g_wake_tag);
-        daemon_worker_set_wake_fn(hw->dw, http_worker_wake_cb, hw);
+        daemon_br_worker_set_wake(hw->dw, (uint64_t)(uintptr_t)http_worker_wake_cb,
+                                  (uint64_t)(uintptr_t)hw);
     }
 
     if (core->raft != NULL) {
@@ -2651,26 +2231,15 @@ void daemon_http_server_destroy(DaemonHttpServer *srv) {
     if (srv->workers) {
         for (uint32_t i = 0; i < srv->num_workers; i++) {
             HttpWorker *hw = &srv->workers[i];
-            if (hw->dw) daemon_worker_set_wake_fn(hw->dw, NULL, NULL);
+            if (hw->dw) daemon_br_worker_set_wake(hw->dw, 0, 0);
             while (hw->inbox_head) {
                 WorkerMsg *m = hw->inbox_head;
                 hw->inbox_head = m->next;
                 if (m->kind == WMSG_ACCEPT_FD && m->fd >= 0) close(m->fd);
-                if (m->rctx) {
-                    task_route_ctx_free(m->rctx);
-                    m->rctx = NULL;
-                }
-                if (m->bg_resp) {
-                    bg_resp_free(m->bg_resp);
-                    m->bg_resp = NULL;
-                }
-                if (m->task) {
-                    if (m->task->done_ctx) {
-                        task_route_ctx_free((TaskRouteCtx *)m->task->done_ctx);
-                        m->task->done_ctx = NULL;
-                    }
-                    daemon_task_free(m->task);
-                }
+                if (m->task) daemon_br_task_free(m->task);
+                if (m->completed) daemon_br_completed_free(m->completed);
+                if (m->bg_resp) bg_resp_free(m->bg_resp);
+                if (m->fwd) saved_fwd_free(m->fwd);
                 free(m);
             }
             hw->inbox_tail = NULL;

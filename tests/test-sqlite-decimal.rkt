@@ -5,10 +5,10 @@
 ;; uses in SQLite; a failed strict conversion must leave the output alone.
 (require ffi/unsafe
          bedrock/model/runtime
-         sqlite/decimal
-         (only-in sqlite/aggregate sum-new sum-total)
-         (only-in sqlite/ext-format ext-printf-code ext-printf-sum!)
-         (only-in sqlite/value SqlReal sql-val-to-i64 sql-val-type-code sql-val-apply-affinity))
+         sqlite/common/decimal
+         (only-in sqlite/common/aggregate sum-new sum-total)
+         (only-in sqlite/ext/ext-format ext-printf-code ext-printf-sum!)
+         (only-in sqlite/format/value SqlReal sql-val-to-i64 sql-val-type-code sql-val-apply-affinity))
 (provide check-sqlite-decimals)
 
 (define (check-sqlite-decimals lib check)

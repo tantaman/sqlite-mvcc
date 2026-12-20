@@ -13,7 +13,7 @@
 ;;     watermark and mutable meta ETag map.
 
 (require bedrock/std/vec
-         "../sqlite/bytes.rkt"
+         "../sqlite/common/bytes.rkt"
          "types.rkt"
          "codec.rkt")
 

@@ -21,7 +21,7 @@
          ffi/unsafe
          "test-sqlite-decimal.rkt"
          "test-sqlite-runtime.rkt"
-         (only-in sqlite/decimal decimal-round)
+         (only-in sqlite/common/decimal decimal-round)
          sqlite/model-shims
          sqlite/sql-engine)
 

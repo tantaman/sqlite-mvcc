@@ -40,8 +40,8 @@
          racket/string
          racket/system
          actor/sim
-         sqlite/btree
-         sqlite/kbtree
+         sqlite/storage/btree
+         sqlite/storage/kbtree
          sqlite/model-shims
          sqlite/sql-engine
          bedrock/testing)

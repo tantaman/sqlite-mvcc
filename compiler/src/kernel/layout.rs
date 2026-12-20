@@ -1,7 +1,9 @@
 //! Deterministic memory layout and ownership/sendability classification for `#lang bedrock`.
 //! Matches `bedrock/layout.rkt` 100%.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::kernel::ast::{DStruct, DUnion, KRef, StructLayoutKind, Type};
 
@@ -56,10 +58,19 @@ pub struct UnionLayoutInfo {
     pub niche: Option<UnionNicheInfo>,
 }
 
+#[derive(Default)]
+pub struct LayoutCache {
+    structs: RefCell<HashMap<(KRef, Vec<Type>), Rc<StructLayoutInfo>>>,
+    unions: RefCell<HashMap<(KRef, Vec<Type>), Rc<UnionLayoutInfo>>>,
+    is_resource: RefCell<HashMap<Type, bool>>,
+    needs_drop: RefCell<HashMap<Type, bool>>,
+}
+
 pub struct LayoutEnv<'a> {
     pub structs: &'a HashMap<KRef, DStruct>,
     pub unions: &'a HashMap<KRef, DUnion>,
     pub ptr_size: usize,
+    pub cache: Option<&'a LayoutCache>,
 }
 
 impl<'a> LayoutEnv<'a> {
@@ -156,24 +167,36 @@ impl<'a> LayoutEnv<'a> {
             structs: self.structs,
             unions: self.unions,
             ptr_size: 4,
+            cache: None,
         };
         let l8 = LayoutEnv {
             structs: self.structs,
             unions: self.unions,
             ptr_size: 8,
+            cache: None,
         };
         Ok(l4.type_size(ty)? != l8.type_size(ty)?)
     }
 
-    pub fn struct_layout(&self, r: &KRef, targs: &[Type]) -> Result<StructLayoutInfo, String> {
+    pub fn struct_layout(&self, r: &KRef, targs: &[Type]) -> Result<Rc<StructLayoutInfo>, String> {
+        let cache_key = self.cache.map(|_| (r.clone(), targs.to_vec()));
+        if let (Some(c), Some(ref k)) = (self.cache, &cache_key) {
+            if let Some(hit) = c.structs.borrow().get(k) {
+                return Ok(Rc::clone(hit));
+            }
+        }
         let decl = self.resolve_struct(r)?;
         if decl.layout == StructLayoutKind::Opaque {
-            return Ok(StructLayoutInfo {
+            let info = Rc::new(StructLayoutInfo {
                 size: 0,
                 align: 1,
                 field_offsets: HashMap::new(),
                 field_types: HashMap::new(),
             });
+            if let (Some(c), Some(k)) = (self.cache, cache_key) {
+                c.structs.borrow_mut().insert(k, Rc::clone(&info));
+            }
+            return Ok(info);
         }
         let tenv: HashMap<String, Type> = decl
             .forall
@@ -187,7 +210,11 @@ impl<'a> LayoutEnv<'a> {
             let mut field_offsets = HashMap::new();
             let mut field_types = HashMap::new();
             for f in &decl.fields {
-                let fty = f.ty.subst_types(&tenv);
+                let fty = if tenv.is_empty() {
+                    f.ty.clone()
+                } else {
+                    f.ty.subst_types(&tenv)
+                };
                 let (fsz, fal) = self.type_layout(&fty)?;
                 let eff_al = fal.max(f.align.unwrap_or(1));
                 max_sz = max_sz.max(fsz);
@@ -197,12 +224,16 @@ impl<'a> LayoutEnv<'a> {
             }
             let total_al = max_al.max(decl.align.unwrap_or(1));
             let total_sz = align_up(max_sz, total_al);
-            return Ok(StructLayoutInfo {
+            let info = Rc::new(StructLayoutInfo {
                 size: total_sz,
                 align: total_al,
                 field_offsets,
                 field_types,
             });
+            if let (Some(c), Some(k)) = (self.cache, cache_key) {
+                c.structs.borrow_mut().insert(k, Rc::clone(&info));
+            }
+            return Ok(info);
         }
         let packed = decl.layout == StructLayoutKind::Packed;
         let mut off = 0usize;
@@ -210,7 +241,11 @@ impl<'a> LayoutEnv<'a> {
         let mut field_offsets = HashMap::new();
         let mut field_types = HashMap::new();
         for f in &decl.fields {
-            let fty = f.ty.subst_types(&tenv);
+            let fty = if tenv.is_empty() {
+                f.ty.clone()
+            } else {
+                f.ty.subst_types(&tenv)
+            };
             let (fsz, fal) = self.type_layout(&fty)?;
             let eff_al = if packed {
                 1
@@ -227,10 +262,10 @@ impl<'a> LayoutEnv<'a> {
             if f.inline {
                 if let Type::Struct(ref sub_r, ref sub_targs) = fty {
                     let sub_info = self.struct_layout(sub_r, sub_targs)?;
-                    for (sfn, sfoff) in sub_info.field_offsets {
+                    for (sfn, &sfoff) in &sub_info.field_offsets {
                         field_offsets.entry(sfn.clone()).or_insert(foff + sfoff);
-                        if let Some(sfty) = sub_info.field_types.get(&sfn) {
-                            field_types.entry(sfn).or_insert_with(|| sfty.clone());
+                        if let Some(sfty) = sub_info.field_types.get(sfn) {
+                            field_types.entry(sfn.clone()).or_insert_with(|| sfty.clone());
                         }
                     }
                 }
@@ -242,15 +277,25 @@ impl<'a> LayoutEnv<'a> {
             max_al.max(decl.align.unwrap_or(1))
         };
         let total_sz = align_up(off, total_al);
-        Ok(StructLayoutInfo {
+        let info = Rc::new(StructLayoutInfo {
             size: total_sz,
             align: total_al,
             field_offsets,
             field_types,
-        })
+        });
+        if let (Some(c), Some(k)) = (self.cache, cache_key) {
+            c.structs.borrow_mut().insert(k, Rc::clone(&info));
+        }
+        Ok(info)
     }
 
-    pub fn union_layout(&self, r: &KRef, targs: &[Type]) -> Result<UnionLayoutInfo, String> {
+    pub fn union_layout(&self, r: &KRef, targs: &[Type]) -> Result<Rc<UnionLayoutInfo>, String> {
+        let cache_key = self.cache.map(|_| (r.clone(), targs.to_vec()));
+        if let (Some(c), Some(ref k)) = (self.cache, &cache_key) {
+            if let Some(hit) = c.unions.borrow().get(k) {
+                return Ok(Rc::clone(hit));
+            }
+        }
         let decl = self.resolve_union(r)?;
         let tenv: HashMap<String, Type> = decl
             .forall
@@ -273,7 +318,11 @@ impl<'a> LayoutEnv<'a> {
             let mut offs = HashMap::new();
             let mut tys = HashMap::new();
             for f in &v.fields {
-                let fty = f.ty.subst_types(&tenv);
+                let fty = if tenv.is_empty() {
+                    f.ty.clone()
+                } else {
+                    f.ty.subst_types(&tenv)
+                };
                 let (fsz, fal) = self.type_layout(&fty)?;
                 let eff = fal.max(f.align.unwrap_or(1));
                 let foff = align_up(off, eff);
@@ -310,7 +359,11 @@ impl<'a> LayoutEnv<'a> {
             };
             if let Some((empty_idx, payload_idx)) = empty_and_payload {
                 let pf = &decl.variants[payload_idx].fields[0];
-                let pty = pf.ty.subst_types(&tenv);
+                let pty = if tenv.is_empty() {
+                    pf.ty.clone()
+                } else {
+                    pf.ty.subst_types(&tenv)
+                };
                 let is_nonnull_ptr = matches!(pty, Type::Box(_) | Type::Shared(_))
                     || matches!(&pty, Type::In(_, inner) if !matches!(inner.as_ref(), Type::Slice(_, _)));
                 if is_nonnull_ptr && pf.align.unwrap_or(1) <= self.ptr_size {
@@ -334,7 +387,7 @@ impl<'a> LayoutEnv<'a> {
                             align: val,
                         });
                     }
-                    return Ok(UnionLayoutInfo {
+                    let info = Rc::new(UnionLayoutInfo {
                         size: self.ptr_size,
                         align: self.ptr_size,
                         tag_size: 0,
@@ -347,6 +400,10 @@ impl<'a> LayoutEnv<'a> {
                             payload_ty: pty,
                         }),
                     });
+                    if let (Some(c), Some(k)) = (self.cache, cache_key) {
+                        c.unions.borrow_mut().insert(k, Rc::clone(&info));
+                    }
+                    return Ok(info);
                 }
             }
         }
@@ -357,7 +414,7 @@ impl<'a> LayoutEnv<'a> {
         };
         let total_align = tag_size.max(max_v_align);
         let total_size = align_up(payload_offset + max_v_size, total_align);
-        Ok(UnionLayoutInfo {
+        let info = Rc::new(UnionLayoutInfo {
             size: total_size,
             align: total_align,
             tag_size,
@@ -365,7 +422,11 @@ impl<'a> LayoutEnv<'a> {
             payload_offset,
             variants,
             niche: None,
-        })
+        });
+        if let (Some(c), Some(k)) = (self.cache, cache_key) {
+            c.unions.borrow_mut().insert(k, Rc::clone(&info));
+        }
+        Ok(info)
     }
 
     pub fn shared_header_layout(&self, elem: &Type) -> Result<(usize, usize, usize), String> {
@@ -377,8 +438,17 @@ impl<'a> LayoutEnv<'a> {
     }
 
     pub fn is_resource(&self, ty: &Type) -> bool {
+        if let Some(c) = self.cache {
+            if let Some(&hit) = c.is_resource.borrow().get(ty) {
+                return hit;
+            }
+        }
         let mut seen = HashSet::new();
-        self.is_resource_rec(ty, &mut seen)
+        let res = self.is_resource_rec(ty, &mut seen);
+        if let Some(c) = self.cache {
+            c.is_resource.borrow_mut().insert(ty.clone(), res);
+        }
+        res
     }
 
     fn is_resource_rec(&self, ty: &Type, seen: &mut HashSet<(KRef, Vec<Type>)>) -> bool {
@@ -391,13 +461,15 @@ impl<'a> LayoutEnv<'a> {
             Type::Array(e, _) | Type::MaybeUninit(e) => self.is_resource_rec(e, seen),
             Type::Struct(r, targs) => {
                 let key = (r.clone(), targs.clone());
-                if !seen.insert(key.clone()) {
+                if !seen.insert(key) {
                     return false;
                 }
-                let res = match self.resolve_struct(r) {
+                match self.resolve_struct(r) {
                     Ok(d) => {
                         if d.drop_fn.is_some() {
                             true
+                        } else if d.forall.is_empty() || targs.is_empty() {
+                            d.fields.iter().any(|f| self.is_resource_rec(&f.ty, seen))
                         } else {
                             let tenv: HashMap<String, Type> = d
                                 .forall
@@ -411,33 +483,35 @@ impl<'a> LayoutEnv<'a> {
                         }
                     }
                     Err(_) => false,
-                };
-                seen.remove(&key);
-                res
+                }
             }
             Type::Union(r, targs) => {
                 let key = (r.clone(), targs.clone());
-                if !seen.insert(key.clone()) {
+                if !seen.insert(key) {
                     return false;
                 }
-                let res = match self.resolve_union(r) {
+                match self.resolve_union(r) {
                     Ok(d) => {
-                        let tenv: HashMap<String, Type> = d
-                            .forall
-                            .iter()
-                            .cloned()
-                            .zip(targs.iter().cloned())
-                            .collect();
-                        d.variants.iter().any(|v| {
-                            v.fields
+                        if d.forall.is_empty() || targs.is_empty() {
+                            d.variants
                                 .iter()
-                                .any(|f| self.is_resource_rec(&f.ty.subst_types(&tenv), seen))
-                        })
+                                .any(|v| v.fields.iter().any(|f| self.is_resource_rec(&f.ty, seen)))
+                        } else {
+                            let tenv: HashMap<String, Type> = d
+                                .forall
+                                .iter()
+                                .cloned()
+                                .zip(targs.iter().cloned())
+                                .collect();
+                            d.variants.iter().any(|v| {
+                                v.fields
+                                    .iter()
+                                    .any(|f| self.is_resource_rec(&f.ty.subst_types(&tenv), seen))
+                            })
+                        }
                     }
                     Err(_) => false,
-                };
-                seen.remove(&key);
-                res
+                }
             }
             _ => false,
         }
@@ -446,8 +520,17 @@ impl<'a> LayoutEnv<'a> {
     /// True if dropping a value of `ty` requires executing a destructor.
     /// Identical to `is_resource` except `MaybeUninit<T>` never runs `T`'s destructor.
     pub fn needs_drop(&self, ty: &Type) -> bool {
+        if let Some(c) = self.cache {
+            if let Some(&hit) = c.needs_drop.borrow().get(ty) {
+                return hit;
+            }
+        }
         let mut seen = HashSet::new();
-        self.needs_drop_rec(ty, &mut seen)
+        let res = self.needs_drop_rec(ty, &mut seen);
+        if let Some(c) = self.cache {
+            c.needs_drop.borrow_mut().insert(ty.clone(), res);
+        }
+        res
     }
 
     fn needs_drop_rec(&self, ty: &Type, seen: &mut HashSet<(KRef, Vec<Type>)>) -> bool {
@@ -461,13 +544,15 @@ impl<'a> LayoutEnv<'a> {
             Type::Array(e, _) => self.needs_drop_rec(e, seen),
             Type::Struct(r, targs) => {
                 let key = (r.clone(), targs.clone());
-                if !seen.insert(key.clone()) {
+                if !seen.insert(key) {
                     return false;
                 }
-                let res = match self.resolve_struct(r) {
+                match self.resolve_struct(r) {
                     Ok(d) => {
                         if d.drop_fn.is_some() {
                             true
+                        } else if d.forall.is_empty() || targs.is_empty() {
+                            d.fields.iter().any(|f| self.needs_drop_rec(&f.ty, seen))
                         } else {
                             let tenv: HashMap<String, Type> = d
                                 .forall
@@ -481,33 +566,35 @@ impl<'a> LayoutEnv<'a> {
                         }
                     }
                     Err(_) => false,
-                };
-                seen.remove(&key);
-                res
+                }
             }
             Type::Union(r, targs) => {
                 let key = (r.clone(), targs.clone());
-                if !seen.insert(key.clone()) {
+                if !seen.insert(key) {
                     return false;
                 }
-                let res = match self.resolve_union(r) {
+                match self.resolve_union(r) {
                     Ok(d) => {
-                        let tenv: HashMap<String, Type> = d
-                            .forall
-                            .iter()
-                            .cloned()
-                            .zip(targs.iter().cloned())
-                            .collect();
-                        d.variants.iter().any(|v| {
-                            v.fields
+                        if d.forall.is_empty() || targs.is_empty() {
+                            d.variants
                                 .iter()
-                                .any(|f| self.needs_drop_rec(&f.ty.subst_types(&tenv), seen))
-                        })
+                                .any(|v| v.fields.iter().any(|f| self.needs_drop_rec(&f.ty, seen)))
+                        } else {
+                            let tenv: HashMap<String, Type> = d
+                                .forall
+                                .iter()
+                                .cloned()
+                                .zip(targs.iter().cloned())
+                                .collect();
+                            d.variants.iter().any(|v| {
+                                v.fields
+                                    .iter()
+                                    .any(|f| self.needs_drop_rec(&f.ty.subst_types(&tenv), seen))
+                            })
+                        }
                     }
                     Err(_) => false,
-                };
-                seen.remove(&key);
-                res
+                }
             }
             _ => false,
         }
@@ -515,11 +602,17 @@ impl<'a> LayoutEnv<'a> {
 
     #[allow(dead_code)]
     pub fn is_freeze(&self, ty: &Type) -> bool {
-        let mut seen = HashSet::new();
-        self.is_freeze_rec(ty, &mut seen)
+        let mut visiting = HashSet::new();
+        let mut known_true = HashSet::new();
+        self.is_freeze_rec(ty, &mut visiting, &mut known_true)
     }
 
-    fn is_freeze_rec(&self, ty: &Type, seen: &mut HashSet<(KRef, Vec<Type>)>) -> bool {
+    fn is_freeze_rec(
+        &self,
+        ty: &Type,
+        visiting: &mut HashSet<(KRef, Vec<Type>)>,
+        known_true: &mut HashSet<(KRef, Vec<Type>)>,
+    ) -> bool {
         match ty {
             Type::Int(_, _)
             | Type::Bool
@@ -530,17 +623,24 @@ impl<'a> LayoutEnv<'a> {
             | Type::Simd(_, _) => true,
             // Raw Ptr can be written through (`ptr-write!`), so it is NOT freeze.
             Type::Array(e, _) | Type::Slice(e, _) | Type::Box(e) | Type::MaybeUninit(e) => {
-                self.is_freeze_rec(e, seen)
+                self.is_freeze_rec(e, visiting, known_true)
             }
             Type::Struct(r, targs) => {
                 let key = (r.clone(), targs.clone());
-                if !seen.insert(key.clone()) {
+                if known_true.contains(&key) {
+                    return true;
+                }
+                if !visiting.insert(key.clone()) {
                     return false;
                 }
                 let res = match self.resolve_struct(r) {
                     Ok(d) => {
                         if d.layout == StructLayoutKind::Opaque {
                             false
+                        } else if d.forall.is_empty() || targs.is_empty() {
+                            d.fields
+                                .iter()
+                                .all(|f| self.is_freeze_rec(&f.ty, visiting, known_true))
                         } else {
                             let tenv: HashMap<String, Type> = d
                                 .forall
@@ -548,38 +648,59 @@ impl<'a> LayoutEnv<'a> {
                                 .cloned()
                                 .zip(targs.iter().cloned())
                                 .collect();
-                            d.fields
-                                .iter()
-                                .all(|f| self.is_freeze_rec(&f.ty.subst_types(&tenv), seen))
+                            d.fields.iter().all(|f| {
+                                self.is_freeze_rec(&f.ty.subst_types(&tenv), visiting, known_true)
+                            })
                         }
                     }
                     Err(_) => false,
                 };
-                seen.remove(&key);
+                visiting.remove(&key);
+                if res {
+                    known_true.insert(key);
+                }
                 res
             }
             Type::Union(r, targs) => {
                 let key = (r.clone(), targs.clone());
-                if !seen.insert(key.clone()) {
+                if known_true.contains(&key) {
+                    return true;
+                }
+                if !visiting.insert(key.clone()) {
                     return false;
                 }
                 let res = match self.resolve_union(r) {
                     Ok(d) => {
-                        let tenv: HashMap<String, Type> = d
-                            .forall
-                            .iter()
-                            .cloned()
-                            .zip(targs.iter().cloned())
-                            .collect();
-                        d.variants.iter().all(|v| {
-                            v.fields
+                        if d.forall.is_empty() || targs.is_empty() {
+                            d.variants.iter().all(|v| {
+                                v.fields
+                                    .iter()
+                                    .all(|f| self.is_freeze_rec(&f.ty, visiting, known_true))
+                            })
+                        } else {
+                            let tenv: HashMap<String, Type> = d
+                                .forall
                                 .iter()
-                                .all(|f| self.is_freeze_rec(&f.ty.subst_types(&tenv), seen))
-                        })
+                                .cloned()
+                                .zip(targs.iter().cloned())
+                                .collect();
+                            d.variants.iter().all(|v| {
+                                v.fields.iter().all(|f| {
+                                    self.is_freeze_rec(
+                                        &f.ty.subst_types(&tenv),
+                                        visiting,
+                                        known_true,
+                                    )
+                                })
+                            })
+                        }
                     }
                     Err(_) => false,
                 };
-                seen.remove(&key);
+                visiting.remove(&key);
+                if res {
+                    known_true.insert(key);
+                }
                 res
             }
             _ => false,
@@ -610,15 +731,17 @@ impl<'a> LayoutEnv<'a> {
             },
             Type::Struct(r, targs) => {
                 let key = (r.clone(), targs.clone());
-                if !seen.insert(key.clone()) {
+                if !seen.insert(key) {
                     return true;
                 }
-                let res = match self.resolve_struct(r) {
+                match self.resolve_struct(r) {
                     Ok(d) => {
                         if d.layout == StructLayoutKind::Opaque {
                             false
                         } else if d.send {
                             targs.iter().all(|a| self.is_sendable_rec(a, seen))
+                        } else if d.forall.is_empty() || targs.is_empty() {
+                            d.fields.iter().all(|f| self.is_sendable_rec(&f.ty, seen))
                         } else {
                             let tenv: HashMap<String, Type> = d
                                 .forall
@@ -632,33 +755,35 @@ impl<'a> LayoutEnv<'a> {
                         }
                     }
                     Err(_) => false,
-                };
-                seen.remove(&key);
-                res
+                }
             }
             Type::Union(r, targs) => {
                 let key = (r.clone(), targs.clone());
-                if !seen.insert(key.clone()) {
+                if !seen.insert(key) {
                     return true;
                 }
-                let res = match self.resolve_union(r) {
+                match self.resolve_union(r) {
                     Ok(d) => {
-                        let tenv: HashMap<String, Type> = d
-                            .forall
-                            .iter()
-                            .cloned()
-                            .zip(targs.iter().cloned())
-                            .collect();
-                        d.variants.iter().all(|v| {
-                            v.fields
+                        if d.forall.is_empty() || targs.is_empty() {
+                            d.variants
                                 .iter()
-                                .all(|f| self.is_sendable_rec(&f.ty.subst_types(&tenv), seen))
-                        })
+                                .all(|v| v.fields.iter().all(|f| self.is_sendable_rec(&f.ty, seen)))
+                        } else {
+                            let tenv: HashMap<String, Type> = d
+                                .forall
+                                .iter()
+                                .cloned()
+                                .zip(targs.iter().cloned())
+                                .collect();
+                            d.variants.iter().all(|v| {
+                                v.fields
+                                    .iter()
+                                    .all(|f| self.is_sendable_rec(&f.ty.subst_types(&tenv), seen))
+                            })
+                        }
                     }
                     Err(_) => false,
-                };
-                seen.remove(&key);
-                res
+                }
             }
             _ => false,
         }
@@ -699,29 +824,33 @@ impl<'a> LayoutEnv<'a> {
                     return true;
                 }
                 let key = (r.clone(), targs.clone());
-                if !seen.insert(key.clone()) {
+                if !seen.insert(key) {
                     return false;
                 }
-                let res = match self.resolve_struct(r) {
+                match self.resolve_struct(r) {
                     Ok(d) => {
-                        let tenv: HashMap<String, Type> = d
-                            .forall
-                            .iter()
-                            .cloned()
-                            .zip(targs.iter().cloned())
-                            .collect();
-                        d.fields.iter().any(|f| {
-                            self.type_contains_second_class_rec(
-                                &f.ty.subst_types(&tenv),
-                                false,
-                                seen,
-                            )
-                        })
+                        if d.forall.is_empty() || targs.is_empty() {
+                            d.fields
+                                .iter()
+                                .any(|f| self.type_contains_second_class_rec(&f.ty, false, seen))
+                        } else {
+                            let tenv: HashMap<String, Type> = d
+                                .forall
+                                .iter()
+                                .cloned()
+                                .zip(targs.iter().cloned())
+                                .collect();
+                            d.fields.iter().any(|f| {
+                                self.type_contains_second_class_rec(
+                                    &f.ty.subst_types(&tenv),
+                                    false,
+                                    seen,
+                                )
+                            })
+                        }
                     }
                     Err(_) => false,
-                };
-                seen.remove(&key);
-                res
+                }
             }
             Type::Union(r, targs) => {
                 if targs
@@ -731,31 +860,37 @@ impl<'a> LayoutEnv<'a> {
                     return true;
                 }
                 let key = (r.clone(), targs.clone());
-                if !seen.insert(key.clone()) {
+                if !seen.insert(key) {
                     return false;
                 }
-                let res = match self.resolve_union(r) {
+                match self.resolve_union(r) {
                     Ok(d) => {
-                        let tenv: HashMap<String, Type> = d
-                            .forall
-                            .iter()
-                            .cloned()
-                            .zip(targs.iter().cloned())
-                            .collect();
-                        d.variants.iter().any(|v| {
-                            v.fields.iter().any(|f| {
-                                self.type_contains_second_class_rec(
-                                    &f.ty.subst_types(&tenv),
-                                    false,
-                                    seen,
-                                )
+                        if d.forall.is_empty() || targs.is_empty() {
+                            d.variants.iter().any(|v| {
+                                v.fields.iter().any(|f| {
+                                    self.type_contains_second_class_rec(&f.ty, false, seen)
+                                })
                             })
-                        })
+                        } else {
+                            let tenv: HashMap<String, Type> = d
+                                .forall
+                                .iter()
+                                .cloned()
+                                .zip(targs.iter().cloned())
+                                .collect();
+                            d.variants.iter().any(|v| {
+                                v.fields.iter().any(|f| {
+                                    self.type_contains_second_class_rec(
+                                        &f.ty.subst_types(&tenv),
+                                        false,
+                                        seen,
+                                    )
+                                })
+                            })
+                        }
                     }
                     Err(_) => false,
-                };
-                seen.remove(&key);
-                res
+                }
             }
             _ => false,
         }
@@ -785,25 +920,29 @@ impl<'a> LayoutEnv<'a> {
                     return true;
                 }
                 let key = (r.clone(), targs.clone());
-                if !seen.insert(key.clone()) {
+                if !seen.insert(key) {
                     return false;
                 }
-                let res = match self.resolve_struct(r) {
+                match self.resolve_struct(r) {
                     Ok(d) => {
-                        let tenv: HashMap<String, Type> = d
-                            .forall
-                            .iter()
-                            .cloned()
-                            .zip(targs.iter().cloned())
-                            .collect();
-                        d.fields.iter().any(|f| {
-                            self.type_contains_simd_mask_rec(&f.ty.subst_types(&tenv), seen)
-                        })
+                        if d.forall.is_empty() || targs.is_empty() {
+                            d.fields
+                                .iter()
+                                .any(|f| self.type_contains_simd_mask_rec(&f.ty, seen))
+                        } else {
+                            let tenv: HashMap<String, Type> = d
+                                .forall
+                                .iter()
+                                .cloned()
+                                .zip(targs.iter().cloned())
+                                .collect();
+                            d.fields.iter().any(|f| {
+                                self.type_contains_simd_mask_rec(&f.ty.subst_types(&tenv), seen)
+                            })
+                        }
                     }
                     Err(_) => false,
-                };
-                seen.remove(&key);
-                res
+                }
             }
             Type::Union(r, targs) => {
                 if targs
@@ -813,27 +952,33 @@ impl<'a> LayoutEnv<'a> {
                     return true;
                 }
                 let key = (r.clone(), targs.clone());
-                if !seen.insert(key.clone()) {
+                if !seen.insert(key) {
                     return false;
                 }
-                let res = match self.resolve_union(r) {
+                match self.resolve_union(r) {
                     Ok(d) => {
-                        let tenv: HashMap<String, Type> = d
-                            .forall
-                            .iter()
-                            .cloned()
-                            .zip(targs.iter().cloned())
-                            .collect();
-                        d.variants.iter().any(|v| {
-                            v.fields.iter().any(|f| {
-                                self.type_contains_simd_mask_rec(&f.ty.subst_types(&tenv), seen)
+                        if d.forall.is_empty() || targs.is_empty() {
+                            d.variants.iter().any(|v| {
+                                v.fields
+                                    .iter()
+                                    .any(|f| self.type_contains_simd_mask_rec(&f.ty, seen))
                             })
-                        })
+                        } else {
+                            let tenv: HashMap<String, Type> = d
+                                .forall
+                                .iter()
+                                .cloned()
+                                .zip(targs.iter().cloned())
+                                .collect();
+                            d.variants.iter().any(|v| {
+                                v.fields.iter().any(|f| {
+                                    self.type_contains_simd_mask_rec(&f.ty.subst_types(&tenv), seen)
+                                })
+                            })
+                        }
                     }
                     Err(_) => false,
-                };
-                seen.remove(&key);
-                res
+                }
             }
             _ => false,
         }
@@ -860,54 +1005,158 @@ impl<'a> LayoutEnv<'a> {
                     return true;
                 }
                 let key = (r.clone(), targs.clone());
-                if !seen.insert(key.clone()) {
+                if !seen.insert(key) {
                     return false;
                 }
-                let res = match self.resolve_struct(r) {
+                match self.resolve_struct(r) {
                     Ok(d) => {
-                        let tenv: HashMap<String, Type> = d
-                            .forall
-                            .iter()
-                            .cloned()
-                            .zip(targs.iter().cloned())
-                            .collect();
-                        d.fields
-                            .iter()
-                            .any(|f| self.type_contains_simd_rec(&f.ty.subst_types(&tenv), seen))
+                        if d.forall.is_empty() || targs.is_empty() {
+                            d.fields
+                                .iter()
+                                .any(|f| self.type_contains_simd_rec(&f.ty, seen))
+                        } else {
+                            let tenv: HashMap<String, Type> = d
+                                .forall
+                                .iter()
+                                .cloned()
+                                .zip(targs.iter().cloned())
+                                .collect();
+                            d.fields
+                                .iter()
+                                .any(|f| self.type_contains_simd_rec(&f.ty.subst_types(&tenv), seen))
+                        }
                     }
                     Err(_) => false,
-                };
-                seen.remove(&key);
-                res
+                }
             }
             Type::Union(r, targs) => {
                 if targs.iter().any(|a| self.type_contains_simd_rec(a, seen)) {
                     return true;
                 }
                 let key = (r.clone(), targs.clone());
-                if !seen.insert(key.clone()) {
+                if !seen.insert(key) {
                     return false;
                 }
-                let res = match self.resolve_union(r) {
+                match self.resolve_union(r) {
                     Ok(d) => {
-                        let tenv: HashMap<String, Type> = d
-                            .forall
-                            .iter()
-                            .cloned()
-                            .zip(targs.iter().cloned())
-                            .collect();
-                        d.variants.iter().any(|v| {
-                            v.fields
+                        if d.forall.is_empty() || targs.is_empty() {
+                            d.variants.iter().any(|v| {
+                                v.fields
+                                    .iter()
+                                    .any(|f| self.type_contains_simd_rec(&f.ty, seen))
+                            })
+                        } else {
+                            let tenv: HashMap<String, Type> = d
+                                .forall
                                 .iter()
-                                .any(|f| self.type_contains_simd_rec(&f.ty.subst_types(&tenv), seen))
-                        })
+                                .cloned()
+                                .zip(targs.iter().cloned())
+                                .collect();
+                            d.variants.iter().any(|v| {
+                                v.fields.iter().any(|f| {
+                                    self.type_contains_simd_rec(&f.ty.subst_types(&tenv), seen)
+                                })
+                            })
+                        }
                     }
                     Err(_) => false,
-                };
-                seen.remove(&key);
-                res
+                }
             }
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::ast::KField;
+    use crate::sexpr::Loc;
+
+    fn mk_struct(name: &str, fields: Vec<(&str, Type)>) -> (KRef, DStruct) {
+        let kr = KRef::qualified("test.rkt", name);
+        let d = DStruct {
+            name: name.to_string(),
+            forall: Vec::new(),
+            layout: StructLayoutKind::C,
+            drop_fn: None,
+            fields: fields
+                .into_iter()
+                .map(|(fnm, ty)| KField {
+                    name: fnm.to_string(),
+                    ty,
+                    align: None,
+                    inline: false,
+                })
+                .collect(),
+            send: false,
+            static_zero: false,
+            align: None,
+            loc: Loc::unknown(),
+        };
+        (kr, d)
+    }
+
+    #[test]
+    fn test_layout_predicates_linear_on_diamond_dag_and_cycles() {
+        let mut structs: HashMap<KRef, DStruct> = HashMap::new();
+        let unions: HashMap<KRef, DUnion> = HashMap::new();
+
+        // 32-level diamond DAG (2^32 paths if un-memoized)
+        let (r0, d0) = mk_struct("S0", vec![("x", Type::U64)]);
+        structs.insert(r0.clone(), d0);
+        let mut prev = r0;
+        for i in 1..=32 {
+            let name = format!("S{}", i);
+            let pty = Type::Struct(prev.clone(), Vec::new());
+            let (ri, di) = mk_struct(&name, vec![("a", pty.clone()), ("b", pty)]);
+            structs.insert(ri.clone(), di);
+            prev = ri;
+        }
+        let top = Type::Struct(prev, Vec::new());
+
+        // Mutually recursive structs via Box
+        let c1_ref = KRef::qualified("test.rkt", "C1");
+        let c2_ref = KRef::qualified("test.rkt", "C2");
+        let (_, c1) = mk_struct(
+            "C1",
+            vec![("next", Type::Box(Box::new(Type::Struct(c2_ref.clone(), Vec::new()))))],
+        );
+        let (_, c2) = mk_struct(
+            "C2",
+            vec![("next", Type::Box(Box::new(Type::Struct(c1_ref.clone(), Vec::new()))))],
+        );
+        structs.insert(c1_ref.clone(), c1);
+        structs.insert(c2_ref.clone(), c2);
+        let cyc = Type::Struct(c1_ref, Vec::new());
+
+        let cache = LayoutCache::default();
+        let env = LayoutEnv {
+            structs: &structs,
+            unions: &unions,
+            ptr_size: 8,
+            cache: Some(&cache),
+        };
+
+        assert!(!env.is_resource(&top));
+        assert!(!env.needs_drop(&top));
+        assert!(env.is_freeze(&top));
+        assert!(env.is_sendable(&top));
+        assert!(!env.type_contains_second_class(&top, false));
+        assert!(!env.type_contains_simd_mask(&top));
+        assert!(!env.type_contains_simd(&top));
+        // Cached struct_layout on a shallow diamond (S8 has 256 u64 fields = 2048 bytes)
+        let s8 = KRef::qualified("test.rkt", "S8");
+        let info = env.struct_layout(&s8, &[]).expect("S8 layout");
+        assert_eq!(info.size, 256 * 8);
+        assert_eq!(info.align, 8);
+
+        assert!(env.is_resource(&cyc));
+        assert!(env.needs_drop(&cyc));
+        assert!(!env.is_freeze(&cyc));
+        assert!(env.is_sendable(&cyc));
+        assert!(!env.type_contains_second_class(&cyc, false));
+        assert!(!env.type_contains_simd_mask(&cyc));
+        assert!(!env.type_contains_simd(&cyc));
     }
 }

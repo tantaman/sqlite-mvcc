@@ -9,7 +9,7 @@
 #include "mvcc_sqlite.h"
 #include "../sqlite/core_api.h"
 
-/* Mirror the inline Bytes fields used by sqlite/engine/storage.brk. */
+/* Mirror the inline Bytes fields used by the Bedrock SQLite runtime. */
 typedef struct { uint8_t *ptr; uint64_t len, cap; } EngineBytes;
 _Static_assert(sizeof(Bytes) == sizeof(EngineBytes), "engine byte buffer size");
 _Static_assert(offsetof(Bytes, data.ptr) == offsetof(EngineBytes, ptr), "engine byte pointer");
@@ -1086,7 +1086,7 @@ static void plan_ownership(void) {
     CHECK(mvcc_plan_output(p, &(int32_t){0}, 0, LITERAL(""), false, false, false, 1, 0));
     bool ok = false;
     SqlStream *plan = mvcc_plan_finish(p, 2, &ok);
-    CHECK(ok && plan->plan.ncols == 2);
+    CHECK(ok && mvcc_stream_ncols(plan) == 2);
     mvcc_bv_plan_free(plan);
 
     p = mvcc_plan_new();
@@ -1242,7 +1242,7 @@ static void plan_output(void) {
         if (accepted) {
             bool ok = false;
             SqlStream *s = mvcc_plan_finish(p, 1, &ok);
-            CHECK(ok && s->plan.ncols == 1);
+            CHECK(ok && mvcc_stream_ncols(s) == 1);
             mvcc_bv_plan_free(s);
         } else {
             mvcc_plan_discard(p);
@@ -1352,10 +1352,10 @@ static void stream_ranges(void) {
                                     SQLITE_FLOAT, 0, 9007199254740992.0, LITERAL("")) == -1);
             CHECK(mvcc_stream_rebind(s, tx, SQLITE_INTEGER, 1, 0, LITERAL(""),
                                     SQLITE_NULL, 0, 0, LITERAL("")) == -1);
-            CHECK(s->plan.ctx.rebinds == 0);
+            CHECK(mvcc_stream_rebinds(s) == 0);
             CHECK(mvcc_stream_rebind(s, tx, SQLITE_TEXT, 0, 0, LITERAL("1"),
                                     SQLITE_INTEGER, 2, 0, LITERAL("")) == 0);
-            CHECK(s->plan.ctx.rebinds == 1);
+            CHECK(mvcc_stream_rebinds(s) == 1);
         }
         mvcc_bv_plan_free(s);
     }
@@ -1403,7 +1403,7 @@ static void compile_expressions(void) {
     CHECK(!p->outputs.code.len && !p->compiler.program.ops.len);
     bool ok = false;
     SqlStream *plan = mvcc_plan_finish(p, 3, &ok);
-    CHECK(ok && plan->plan.ncols == 3);
+    CHECK(ok && mvcc_stream_ncols(plan) == 3);
     mvcc_bv_plan_free(plan);
 
     sqlite3 *db = NULL;
@@ -1619,7 +1619,7 @@ static void membership(void) {
     mvcc_probes_free(pk);
     bool ok = false;
     SqlStream *built = mvcc_plan_finish(plan, 1, &ok);
-    CHECK(ok && built->plan.ncols == 1);
+    CHECK(ok && mvcc_stream_ncols(built) == 1);
     mvcc_bv_plan_free(built);
     mvcc_buffer_free(&code);
 
@@ -1646,7 +1646,7 @@ static void membership(void) {
     mvcc_buffer_free(&key);
     mvcc_probes_free(idx);
     built = mvcc_plan_finish(plan, 1, &ok);
-    CHECK(ok && built->plan.ncols == 1);
+    CHECK(ok && mvcc_stream_ncols(built) == 1);
     mvcc_bv_plan_free(built);
 
     idx = mvcc_probes_new(false, RTRIM, false, UINT64_MAX);

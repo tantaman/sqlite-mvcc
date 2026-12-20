@@ -873,6 +873,9 @@ fn walk_expr_signals(
                 | ViewExpr::MaybeUninitDeref(t)
                 | ViewExpr::Alias(t) => walk_expr_signals(t, cur_rel_mod, repo_root, sig),
                 ViewExpr::StaticRef(_) => {}
+                ViewExpr::SliceLit(_) => {
+                    sig.uses_slices = true;
+                }
                 ViewExpr::SliceAt(a, b) | ViewExpr::SplitAt(a, b) => {
                     sig.uses_slices = true;
                     walk_expr_signals(a, cur_rel_mod, repo_root, sig);

@@ -1,6 +1,6 @@
 # MVCC SQLite — Architecture Intent & Completed Milestones
 
-> **Historical note:** This checklist tracks the initial MVCC implementation milestones (all completed). The engine has since moved from the WAL pager (`pager.rkt`) to the 4 KiB CoW page store (`cow-pager.rkt` / `cow-format.rkt`) and ported the SQL frontend from `c_api.c` into `#lang bedrock/abi` (`sqlite/engine/*.brk`). For current architecture, APIs, benchmarks, and known limits, see [`sqlite/README.md`](README.md).
+> **Historical note:** This checklist tracks the initial MVCC implementation milestones (all completed). The engine has since moved from the WAL pager (`pager.rkt`) to the 4 KiB CoW page store (`cow-pager.rkt` / `cow-format.rkt`) and migrated the SQL engine runtime into zero-unsafe `#lang bedrock` (`sqlite/rt-*.rkt` + `sqlite/core_bridge.rkt`). For current architecture, APIs, benchmarks, and known limits, see [`sqlite/README.md`](README.md).
 
 ## Concurrency Intent
 

@@ -194,26 +194,78 @@ pub fn generate_c_header(exports_c: &[DExportC], structs: &HashMap<KRef, DStruct
         })
     }
 
+    fn ty_has_tagged_union(
+        ty: &Type,
+        structs: &HashMap<KRef, DStruct>,
+        seen: &mut HashSet<String>,
+    ) -> bool {
+        match ty {
+            Type::Union(_, _) => true,
+            Type::Struct(r, _) => {
+                if let Some(decl) = lookup_s(r, structs) {
+                    if decl.layout == StructLayoutKind::Opaque {
+                        return false;
+                    }
+                    if !seen.insert(decl.name.clone()) {
+                        return false;
+                    }
+                    decl.fields
+                        .iter()
+                        .any(|f| ty_has_tagged_union(&f.ty, structs, seen))
+                } else {
+                    false
+                }
+            }
+            Type::Array(e, _) | Type::MaybeUninit(e) => ty_has_tagged_union(e, structs, seen),
+            _ => false,
+        }
+    }
+
+    fn struct_is_c_opaque(decl: &DStruct, structs: &HashMap<KRef, DStruct>) -> bool {
+        if decl.layout == StructLayoutKind::Opaque {
+            return true;
+        }
+        let mut seen = HashSet::new();
+        seen.insert(decl.name.clone());
+        decl.fields
+            .iter()
+            .any(|f| ty_has_tagged_union(&f.ty, structs, &mut seen))
+    }
+
+    let mut opaque_unions: Vec<String> = Vec::new();
+    let mut visited_unions: HashSet<String> = HashSet::new();
+
     fn collect_ty<'a>(
         ty: &Type,
         structs: &'a HashMap<KRef, DStruct>,
         visited: &mut HashSet<String>,
         ordered: &mut Vec<&'a DStruct>,
+        visited_unions: &mut HashSet<String>,
+        opaque_unions: &mut Vec<String>,
     ) {
         match ty {
             Type::Struct(r, targs) => {
                 if let Some(decl) = lookup_s(r, structs) {
                     if visited.insert(decl.name.clone()) {
-                        if decl.layout != StructLayoutKind::Opaque {
+                        if !struct_is_c_opaque(decl, structs) {
                             for f in &decl.fields {
-                                collect_ty(&f.ty, structs, visited, ordered);
+                                collect_ty(&f.ty, structs, visited, ordered, visited_unions, opaque_unions);
                             }
                         }
                         ordered.push(decl);
                     }
                 }
                 for a in targs {
-                    collect_ty(a, structs, visited, ordered);
+                    collect_ty(a, structs, visited, ordered, visited_unions, opaque_unions);
+                }
+            }
+            Type::Union(r, targs) => {
+                let uname = c_ident(&r.name);
+                if visited_unions.insert(uname.clone()) {
+                    opaque_unions.push(uname);
+                }
+                for a in targs {
+                    collect_ty(a, structs, visited, ordered, visited_unions, opaque_unions);
                 }
             }
             Type::Slice(e, _)
@@ -222,12 +274,14 @@ pub fn generate_c_header(exports_c: &[DExportC], structs: &HashMap<KRef, DStruct
             | Type::Box(e)
             | Type::Shared(e)
             | Type::In(_, e)
-            | Type::MaybeUninit(e) => collect_ty(e, structs, visited, ordered),
+            | Type::MaybeUninit(e) => {
+                collect_ty(e, structs, visited, ordered, visited_unions, opaque_unions)
+            }
             Type::CFn(ps, ret) => {
                 for p in ps {
-                    collect_ty(p, structs, visited, ordered);
+                    collect_ty(p, structs, visited, ordered, visited_unions, opaque_unions);
                 }
-                collect_ty(ret, structs, visited, ordered);
+                collect_ty(ret, structs, visited, ordered, visited_unions, opaque_unions);
             }
             _ => {}
         }
@@ -235,9 +289,23 @@ pub fn generate_c_header(exports_c: &[DExportC], structs: &HashMap<KRef, DStruct
 
     for ex in exports_c {
         for p in &ex.params {
-            collect_ty(&p.ty, structs, &mut visited, &mut ordered_structs);
+            collect_ty(
+                &p.ty,
+                structs,
+                &mut visited,
+                &mut ordered_structs,
+                &mut visited_unions,
+                &mut opaque_unions,
+            );
         }
-        collect_ty(&ex.ret_ty, structs, &mut visited, &mut ordered_structs);
+        collect_ty(
+            &ex.ret_ty,
+            structs,
+            &mut visited,
+            &mut ordered_structs,
+            &mut visited_unions,
+            &mut opaque_unions,
+        );
     }
 
     let mut lines: Vec<String> = vec![
@@ -254,8 +322,18 @@ pub fn generate_c_header(exports_c: &[DExportC], structs: &HashMap<KRef, DStruct
         "".into(),
     ];
 
+    for uname in opaque_unions {
+        lines.push(format!("typedef struct {} {};", uname, uname));
+        lines.push("".into());
+    }
+
     for decl in ordered_structs {
         let sname = c_ident(&decl.name);
+        if struct_is_c_opaque(decl, structs) {
+            lines.push(format!("typedef struct {} {};", sname, sname));
+            lines.push("".into());
+            continue;
+        }
         match decl.layout {
             StructLayoutKind::Opaque => {
                 lines.push(format!("typedef struct {} {};", sname, sname));

@@ -2,14 +2,14 @@
 
 (require ffi/unsafe
          (only-in bedrock/model/runtime current-c-import-impls br:union-values br:slice)
-         (only-in sqlite/format crc32-bytes)
-         (only-in sqlite/bytes bytes-crc32-range bytes-cmp bytes-cmp-nocase bytes-cmp-rtrim
+         (only-in sqlite/format/format crc32-bytes)
+         (only-in sqlite/common/bytes bytes-crc32-range bytes-cmp bytes-cmp-nocase bytes-cmp-rtrim
                   bytes-append-sub-nul! slice-contains-nocase bytes-zeroed bytes-clone
                   bytes-truncate! bytes-push-be-u16! bytes-push-be-u32! bytes-push-be-i64!
                   bytes-append-zeros! bytes-append-i64-text-nul! bytes-append-real-text-nul!)
          (only-in sqlite/model-shims make-sqlite-c-imports
                   racket-bytes->sqlite-model-bytes sqlite-model-bytes->racket-bytes)
-         (only-in sqlite/os-runtime sql-random-os))
+         (only-in sqlite/runtime/os-runtime sql-random-os))
 
 (provide check-sqlite-runtime)
 

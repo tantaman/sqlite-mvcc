@@ -210,7 +210,7 @@ int32_t  sqlite_obj_get_ref_info(int64_t handle, int32_t *out_ref_kind,
 int32_t  sqlite_obj_set_head_rel_key(int64_t handle,
                                      const uint8_t *rel_key, uint64_t rel_len);
 
-/* Generic <prefix>/<rel_key> meta object operations (for meta/registry, meta/heads/*, meta/snaps/*) */
+/* Generic <prefix>/<rel_key> meta object operations (for meta/registry, meta/heads/<name>, meta/snaps/<name>) */
 int64_t  sqlite_obj_begin_get_meta(int64_t handle,
                                    const uint8_t *rel_key, uint64_t rel_len,
                                    uint64_t *out_req_id);

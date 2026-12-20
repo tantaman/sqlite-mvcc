@@ -172,6 +172,30 @@ static void test_scalar_codecs_and_distances(void) {
     CHECK(sqlite3_exec(db, "SELECT vec_distance_cosine('[1, 2]', '[1, 2, 3]');", NULL, NULL, NULL) != SQLITE_OK,
           "dim mismatch rejected");
 
+    /* Pure vector scalar functions on zero-copy table PK point lookups & WHERE scans */
+    EXEC_OK(db,
+        "CREATE TABLE vdocs (id INTEGER PRIMARY KEY, emb BLOB);"
+        "INSERT INTO vdocs VALUES (1, vec_f32('[3, 4]')), (2, vec_f32('[0, 1]'));");
+    CHECK(query_int64(db, "SELECT vec_dims(emb) FROM vdocs WHERE id = 1;", &dims) == SQLITE_OK && dims == 2,
+          "vec_dims on PK point lookup");
+    CHECK(query_double(db, "SELECT vec_norm(emb) FROM vdocs WHERE id = 1;", &val) == SQLITE_OK
+          && fabs(val - 5.0) < 1e-5,
+          "vec_norm on PK point lookup");
+    CHECK(query_text(db, "SELECT vec_to_json(emb) FROM vdocs WHERE id = 2;", jbuf, sizeof(jbuf)) == SQLITE_OK
+          && strstr(jbuf, "0") != NULL && strstr(jbuf, "1") != NULL,
+          "vec_to_json on PK point lookup");
+    CHECK(query_double(db, "SELECT vec_distance_cosine(emb, '[1, 0]') FROM vdocs WHERE id = 2;", &val) == SQLITE_OK
+          && fabs(val - 1.0) < 1e-5,
+          "vec_distance_cosine(col, json) on PK point lookup");
+    int64_t vids[4];
+    CHECK(query_ids(db, "SELECT id FROM vdocs WHERE vec_norm(emb) > 2.0;", vids, 4) == 1 && vids[0] == 1,
+          "vec_norm in WHERE scan");
+    char *verr = NULL;
+    CHECK(sqlite3_exec(db, "SELECT vec_dims() FROM vdocs WHERE id = 1;", NULL, NULL, &verr) != SQLITE_OK
+          && verr != NULL && strstr(verr, "vec_dims() requires 1 argument") != NULL,
+          "vec_dims arg-count error propagates on PK point lookup");
+    sqlite3_free(verr);
+
     sqlite3_close(db);
     g_pass++;
 }

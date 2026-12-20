@@ -550,6 +550,7 @@
 (struct v-in-deref (target) #:prefab)
 (struct v-maybe-uninit-deref (target) #:prefab)
 (struct v-static-ref (global-ref) #:prefab)
+(struct v-slice-lit (bytes) #:prefab)
 
 ;; Loops:
 ;;   var   : symbol?

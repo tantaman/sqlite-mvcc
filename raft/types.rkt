@@ -13,7 +13,7 @@
 ;;     S3 *is* the durable snapshot.
 
 (require bedrock/std/vec
-         "../sqlite/bytes.rkt")
+         "../sqlite/common/bytes.rkt")
 
 (provide
   ;; Raft roles

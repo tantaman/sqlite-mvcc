@@ -117,6 +117,9 @@ pub fn check_module_with_store(
 
     Ok(ModuleArtifact {
         mod_path: own_m.mod_path,
+        pkg_name: own_m.pkg_name,
+        opaque_types: own_m.opaque_types,
+        public_effects: own_m.public_effects,
         imports: own_m.direct_imports,
         provides: own_m.provides,
         provide_all: own_m.provide_all,

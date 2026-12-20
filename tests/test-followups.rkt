@@ -31,10 +31,10 @@
          bedrock/compiler/driver
          bedrock/model/runtime
          sqlite/model-shims
-         sqlite/value
-         sqlite/funcs
-         sqlite/os-runtime
-         sqlite/page-cache)
+         sqlite/format/value
+         sqlite/runtime/funcs
+         sqlite/runtime/os-runtime
+         sqlite/storage/page-cache)
 
 (provide run-followups-tests)
 
@@ -177,11 +177,11 @@
       (lambda () (delete-directory/files tmp-dir #:must-exist? #f))))
 
   ;; 1e. Verify OS clock/random FFI seal across sqlite/
-  (for ([rel (in-list '("sqlite/bytes.rkt" "sqlite/funcs.rkt" "sqlite/vm.rkt"))])
+  (for ([rel (in-list '("sqlite/common/bytes.rkt" "sqlite/runtime/funcs.rkt" "sqlite/runtime/vm.rkt"))])
     (define txt (file->string (build-path repo-root rel)))
     (check-true (format "~a has zero OS clock/random shim references" rel)
                 (not (regexp-match? #rx"sqlite_os_unixepoch|sqlite_os_random" txt))))
-  (let ([os-txt (file->string (build-path repo-root "sqlite/os-runtime.rkt"))])
+  (let ([os-txt (file->string (build-path repo-root "sqlite/runtime/os-runtime.rkt"))])
     (check-true "SQLite random state never exposes thread-local storage to pointer operations"
                 (not (regexp-match? #rx"\\(Ptr |\\(unsafe " os-txt)))
     (check-true "sqlite/os-runtime.rkt holds private OS clock/random shims"
@@ -245,7 +245,7 @@
           (require bedrock/std/vec
                    bedrock/std/hashmap
                    bedrock/std/bytes-sugar
-                   sqlite/bytes)
+                   sqlite/common/bytes)
 
           (provide run_std_all)
 
@@ -524,7 +524,7 @@
 
         (display-to-file
          "#lang bedrock
-          (require sqlite/bytes sqlite/page-cache)
+          (require sqlite/common/bytes sqlite/storage/page-cache)
           (export-c (pc_new) -> (Box PageCache) (box-new (page-cache-new)))
           (export-c (pc_free [pc : (Box PageCache)]) -> Unit (void))
           (export-c (pc_put [pc : (Ref PageCache)] [fd : i32] [pid : u64] [ver : u64]
@@ -880,7 +880,7 @@
 
         (display-to-file
          "#lang bedrock
-          (require sqlite/bytes sqlite/page-cache)
+          (require sqlite/common/bytes sqlite/storage/page-cache)
           (export-c (pc_new_sets [n : u64]) -> (Box PageCache) (box-new (page-cache-new-with-sets n)))
           (export-c (pc_free [pc : (Box PageCache)]) -> Unit (void))
           (export-c (pc_cap [pc : (Ref PageCache)]) -> u64 (page-cache-capacity pc))

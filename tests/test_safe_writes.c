@@ -1952,7 +1952,7 @@ static void tracked_custom_probes(void) {
         CHECK(mvcc_indexes_value(plan, SQLITE_INTEGER, i, 0, text, 0) == 1);
         CHECK(mvcc_indexes_value(plan, SQLITE_TEXT, 0, 0, text, sizeof text) == -1);
         CHECK(mvcc_indexes_next(plan, tx, 0, &id, NULL) == -1);
-        CHECK(tx->idx_read_range_count == (uint64_t)i+1);
+        CHECK(mvcc_tx_idx_read_range_count(tx) == (uint64_t)i+1);
         CHECK(mvcc_indexes_apply(plan, tx, false) == 0);
     }
     CHECK(mvcc_indexes_start(plan, false, 3, false) == 0);

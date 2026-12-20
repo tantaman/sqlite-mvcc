@@ -71,7 +71,7 @@ pub fn extract_lang_from_source(src: &str) -> Option<String> {
 /// even parsing the full file as pure Bedrock S-expressions.
 pub fn raw_source_needs_racket(raw_src: &str) -> bool {
     if let Some(lang) = extract_lang_from_source(raw_src) {
-        if lang != "bedrock" && lang != "bedrock/abi" {
+        if lang != "bedrock" && lang != "bedrock/abi" && lang != "bedrock/package" {
             return true;
         }
     }
@@ -79,16 +79,28 @@ pub fn raw_source_needs_racket(raw_src: &str) -> bool {
 }
 
 /// Returns true if a parsed file requires Racket macro expansion before native compilation.
+#[allow(dead_code)]
 pub fn needs_racket_expansion(parsed: &ParsedFile, file_path: &Path, repo_root: &Path) -> bool {
+    let mut memo = HashMap::new();
+    needs_racket_expansion_memo(parsed, file_path, repo_root, &mut memo)
+}
+
+/// Same as `needs_racket_expansion`, reusing a caller-provided module-macro cache.
+pub fn needs_racket_expansion_memo(
+    parsed: &ParsedFile,
+    file_path: &Path,
+    repo_root: &Path,
+    memo: &mut HashMap<PathBuf, bool>,
+) -> bool {
     match parsed.lang.as_deref() {
         Some("bedrock") | Some("bedrock/abi") => {}
+        Some("bedrock/package") => return false,
         Some(_) => return true, // `#lang db/*`, `#lang actor`, etc.
         None => return false,
     }
-    let mut memo = HashMap::new();
     let mut visiting = HashSet::new();
     for form in &parsed.forms {
-        if form_needs_racket(form, file_path, repo_root, &mut memo, &mut visiting) {
+        if form_needs_racket(form, file_path, repo_root, memo, &mut visiting) {
             return true;
         }
     }
@@ -178,7 +190,10 @@ fn require_spec_needs_racket(
             is_racket_macro_module(&target, repo_root, memo, visiting)
         }
         SExprKind::Symbol(sym) => {
-            if sym == "bedrock/unsafe" || sym == "bedrock/testing" {
+            if sym == "bedrock/unsafe"
+                || sym == "bedrock/testing"
+                || sym == "bedrock/std/bytes-sugar"
+            {
                 return false;
             }
             if let Some(target) = resolve_collection_path(sym, repo_root) {
@@ -201,6 +216,9 @@ fn is_racket_macro_module(
     visiting: &mut HashSet<PathBuf>,
 ) -> bool {
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if canon.ends_with("bedrock/std/bytes-sugar.rkt") {
+        return false;
+    }
     if let Some(&cached) = memo.get(&canon) {
         return cached;
     }
@@ -218,6 +236,9 @@ fn is_racket_macro_module(
         if lang == "bedrock/abi" {
             return false;
         }
+        if lang == "bedrock/package" {
+            return package_exports_racket_syntax(&canon, &src, repo_root, memo, visiting);
+        }
         if lang == "bedrock" {
             return exports_bedrock_syntax(&canon, &src, repo_root, memo, visiting);
         }
@@ -230,6 +251,42 @@ fn is_racket_macro_module(
     res
 }
 
+fn package_exports_racket_syntax(
+    path: &Path,
+    src: &str,
+    repo_root: &Path,
+    memo: &mut HashMap<PathBuf, bool>,
+    visiting: &mut HashSet<PathBuf>,
+) -> bool {
+    let Ok(parsed) = crate::sexpr::parse_file(&path.to_string_lossy(), src) else {
+        return false;
+    };
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    for form in &parsed.forms {
+        let Some(xs) = form.as_list() else { continue };
+        if xs.first().and_then(SExpr::as_sym) != Some("package") {
+            continue;
+        }
+        for clause in &xs[2..] {
+            let Some(cl) = clause.as_list() else { continue };
+            if cl.first().and_then(SExpr::as_sym) == Some("exports") {
+                for sub in &cl[1..] {
+                    let Some(sl) = sub.as_list() else { continue };
+                    if sl.first().and_then(SExpr::as_sym) == Some("from") {
+                        if let Some(rel) = sl.get(1).and_then(SExpr::as_str) {
+                            let target = dir.join(rel);
+                            if is_racket_macro_module(&target, repo_root, memo, visiting) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn exports_bedrock_syntax(
     path: &Path,
     src: &str,
@@ -237,8 +294,14 @@ fn exports_bedrock_syntax(
     memo: &mut HashMap<PathBuf, bool>,
     visiting: &mut HashSet<PathBuf>,
 ) -> bool {
-    let has_local_syntax = src.contains("define-syntax") || src.contains("define-syntaxes");
-    let has_reexport_hint = src.contains("all-from-out") || src.contains("provide");
+    let has_local_syntax = src.contains("define-syntax")
+        || src.contains("define-syntaxes")
+        || src.contains("define-syntax-rule");
+    let has_reexport_hint = src.contains("all-from-out")
+        || src.contains("all-defined-out")
+        || src.contains("rename-out")
+        || src.contains("prefix-out")
+        || src.contains("except-out");
     if !has_local_syntax && !has_reexport_hint {
         return false;
     }
@@ -371,6 +434,15 @@ fn expand_cache_file(canon: &Path, key: &str) -> PathBuf {
 /// - all transitively required macro/DSL modules (including `#lang db/vm`, `#lang db/grammar`,
 ///   `#lang racket/*`, and syntax-exporting `#lang bedrock` modules).
 pub fn compute_expand_cache_key(canon: &Path, repo_root: &Path) -> Result<String, String> {
+    let mut macro_memo = HashMap::new();
+    compute_expand_cache_key_memo(canon, repo_root, &mut macro_memo)
+}
+
+fn compute_expand_cache_key_memo(
+    canon: &Path,
+    repo_root: &Path,
+    macro_memo: &mut HashMap<PathBuf, bool>,
+) -> Result<String, String> {
     let src = std::fs::read(canon)
         .map_err(|e| format!("failed to read {}: {}", canon.display(), e))?;
     let mut h = Sha256::new();
@@ -386,6 +458,7 @@ pub fn compute_expand_cache_key(canon: &Path, repo_root: &Path) -> Result<String
         "bedrock/expander.rkt",
         "bedrock/main.rkt",
         "bedrock/unsafe.rkt",
+        "bedrock/package/main.rkt",
     ] {
         hash_file_contents(&mut h, &repo_root.join(rel));
     }
@@ -395,7 +468,7 @@ pub fn compute_expand_cache_key(canon: &Path, repo_root: &Path) -> Result<String
     let mut macro_deps: Vec<PathBuf> = Vec::new();
     let mut visited_walk: HashSet<PathBuf> = HashSet::new();
     visited_walk.insert(canon.to_path_buf());
-    collect_transitive_macro_deps(canon, &src, repo_root, &mut visited_walk, &mut macro_deps);
+    collect_transitive_macro_deps(canon, &src, repo_root, macro_memo, &mut visited_walk, &mut macro_deps);
 
     macro_deps.sort();
     macro_deps.dedup();
@@ -491,6 +564,7 @@ pub fn expand_batch_via_racket_cached(
     let mut results: HashMap<PathBuf, String> = HashMap::new();
     let mut misses: Vec<(PathBuf, Option<String>)> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut macro_memo: HashMap<PathBuf, bool> = HashMap::new();
 
     for p in paths {
         let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
@@ -498,7 +572,7 @@ pub fn expand_batch_via_racket_cached(
             continue;
         }
         if use_cache {
-            let key = compute_expand_cache_key(&canon, repo_root)?;
+            let key = compute_expand_cache_key_memo(&canon, repo_root, &mut macro_memo)?;
             let cf = expand_cache_file(&canon, &key);
             if let Ok(cached) = std::fs::read_to_string(&cf) {
                 results.insert(canon, cached);
@@ -608,6 +682,7 @@ fn collect_transitive_macro_deps(
     canon: &Path,
     src_bytes: &[u8],
     repo_root: &Path,
+    macro_memo: &mut HashMap<PathBuf, bool>,
     visited: &mut HashSet<PathBuf>,
     out: &mut Vec<PathBuf>,
 ) {
@@ -617,12 +692,12 @@ fn collect_transitive_macro_deps(
     if let Some(lang) = extract_lang_from_source(&src_str) {
         if lang != "bedrock" && lang != "bedrock/abi" {
             if let Some(lang_path) = resolve_collection_path(&lang, repo_root) {
-                add_and_walk_macro_dep(&lang_path, repo_root, visited, out);
+                add_and_walk_macro_dep(&lang_path, repo_root, macro_memo, visited, out);
                 // Also include sibling `lang/reader.rkt` if present (e.g. `db/query/lang/reader.rkt`)
                 if let Some(lang_dir) = lang_path.parent() {
                     let reader = lang_dir.join("lang").join("reader.rkt");
                     if reader.is_file() {
-                        add_and_walk_macro_dep(&reader, repo_root, visited, out);
+                        add_and_walk_macro_dep(&reader, repo_root, macro_memo, visited, out);
                     }
                 }
             }
@@ -639,21 +714,22 @@ fn collect_transitive_macro_deps(
                 continue;
             };
             for spec in &xs[1..] {
-                collect_racket_macro_deps_sexpr(spec, canon, repo_root, &mut direct_paths);
+                collect_racket_macro_deps_sexpr(spec, canon, repo_root, macro_memo, &mut direct_paths);
             }
         }
     } else {
-        collect_require_paths_fallback(&src_str, canon, repo_root, &mut direct_paths);
+        collect_require_paths_fallback(&src_str, canon, repo_root, macro_memo, &mut direct_paths);
     }
 
     for dep in direct_paths {
-        add_and_walk_macro_dep(&dep, repo_root, visited, out);
+        add_and_walk_macro_dep(&dep, repo_root, macro_memo, visited, out);
     }
 }
 
 fn add_and_walk_macro_dep(
     path: &Path,
     repo_root: &Path,
+    macro_memo: &mut HashMap<PathBuf, bool>,
     visited: &mut HashSet<PathBuf>,
     out: &mut Vec<PathBuf>,
 ) {
@@ -665,7 +741,7 @@ fn add_and_walk_macro_dep(
     }
     out.push(c.clone());
     if let Ok(bytes) = std::fs::read(&c) {
-        collect_transitive_macro_deps(&c, &bytes, repo_root, visited, out);
+        collect_transitive_macro_deps(&c, &bytes, repo_root, macro_memo, visited, out);
     }
 }
 
@@ -673,6 +749,7 @@ fn collect_racket_macro_deps_sexpr(
     spec: &SExpr,
     file_path: &Path,
     repo_root: &Path,
+    macro_memo: &mut HashMap<PathBuf, bool>,
     out: &mut Vec<PathBuf>,
 ) {
     match &spec.kind {
@@ -680,15 +757,15 @@ fn collect_racket_macro_deps_sexpr(
             if let Some(h) = xs.first().and_then(|x| x.as_sym()) {
                 if h == "prefix-in" {
                     if let Some(inner) = xs.get(2) {
-                        collect_racket_macro_deps_sexpr(inner, file_path, repo_root, out);
+                        collect_racket_macro_deps_sexpr(inner, file_path, repo_root, macro_memo, out);
                     }
                 } else if matches!(h, "only-in" | "except-in" | "rename-in") {
                     if let Some(inner) = xs.get(1) {
-                        collect_racket_macro_deps_sexpr(inner, file_path, repo_root, out);
+                        collect_racket_macro_deps_sexpr(inner, file_path, repo_root, macro_memo, out);
                     }
                 } else if matches!(h, "for-syntax" | "for-template" | "for-meta" | "combine-in") {
                     for sub in &xs[1..] {
-                        collect_racket_macro_deps_sexpr(sub, file_path, repo_root, out);
+                        collect_racket_macro_deps_sexpr(sub, file_path, repo_root, macro_memo, out);
                     }
                 } else if h == "file" {
                     if let Some(p) = xs.get(1).and_then(|x| x.as_str()) {
@@ -700,7 +777,7 @@ fn collect_racket_macro_deps_sexpr(
                 } else if h == "submod" {
                     if let Some(inner) = xs.get(1) {
                         if !matches!(inner.as_str(), Some(".") | Some("..")) {
-                            collect_racket_macro_deps_sexpr(inner, file_path, repo_root, out);
+                            collect_racket_macro_deps_sexpr(inner, file_path, repo_root, macro_memo, out);
                         }
                     }
                 }
@@ -709,20 +786,21 @@ fn collect_racket_macro_deps_sexpr(
         SExprKind::Str(rel) => {
             let dir = file_path.parent().unwrap_or_else(|| Path::new("."));
             let target = dir.join(rel);
-            let mut memo = HashMap::new();
             let mut v = HashSet::new();
-            if is_racket_macro_module(&target, repo_root, &mut memo, &mut v) {
+            if is_racket_macro_module(&target, repo_root, macro_memo, &mut v) {
                 out.push(target);
             }
         }
         SExprKind::Symbol(sym) => {
-            if sym == "bedrock/unsafe" || sym == "bedrock/testing" {
+            if sym == "bedrock/unsafe"
+                || sym == "bedrock/testing"
+                || sym == "bedrock/std/bytes-sugar"
+            {
                 return;
             }
             if let Some(target) = resolve_collection_path(sym, repo_root) {
-                let mut memo = HashMap::new();
                 let mut v = HashSet::new();
-                if is_racket_macro_module(&target, repo_root, &mut memo, &mut v) {
+                if is_racket_macro_module(&target, repo_root, macro_memo, &mut v) {
                     out.push(target);
                 }
             }
@@ -737,6 +815,7 @@ fn collect_require_paths_fallback(
     src: &str,
     file_path: &Path,
     repo_root: &Path,
+    macro_memo: &mut HashMap<PathBuf, bool>,
     out: &mut Vec<PathBuf>,
 ) {
     let dir = file_path.parent().unwrap_or_else(|| Path::new("."));
@@ -778,9 +857,8 @@ fn collect_require_paths_fallback(
                                 if rel.ends_with(".rkt") {
                                     let cand = dir.join(rel);
                                     if cand.is_file() {
-                                        let mut memo = HashMap::new();
                                         let mut v = HashSet::new();
-                                        if is_racket_macro_module(&cand, repo_root, &mut memo, &mut v) {
+                                        if is_racket_macro_module(&cand, repo_root, macro_memo, &mut v) {
                                             out.push(cand);
                                         }
                                     }
@@ -805,11 +883,14 @@ fn collect_require_paths_fallback(
                                 j += 1;
                             }
                             let tok = &src[start..j];
-                            if tok.contains('/') && tok != "bedrock/unsafe" && tok != "bedrock/testing" {
+                            if tok.contains('/')
+                                && tok != "bedrock/unsafe"
+                                && tok != "bedrock/testing"
+                                && tok != "bedrock/std/bytes-sugar"
+                            {
                                 if let Some(cand) = resolve_collection_path(tok, repo_root) {
-                                    let mut memo = HashMap::new();
                                     let mut v = HashSet::new();
-                                    if is_racket_macro_module(&cand, repo_root, &mut memo, &mut v) {
+                                    if is_racket_macro_module(&cand, repo_root, macro_memo, &mut v) {
                                         out.push(cand);
                                     }
                                 }

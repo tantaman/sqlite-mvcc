@@ -25,7 +25,7 @@ use std::rc::Rc;
 
 use crate::kernel::ast::*;
 use crate::kernel::core_ir::*;
-use crate::kernel::layout::{align_up, LayoutEnv};
+use crate::kernel::layout::{align_up, LayoutCache, LayoutEnv};
 use crate::kernel::specialize::{
     mangle_drop_fn_name, SpecDispatchTable, SpecFn, SpecProg,
 };
@@ -834,7 +834,7 @@ fn collect_all_aborts_in_expr(e: &Expr, out: &mut Vec<KRef>) {
                 | ViewExpr::InDeref(t)
                 | ViewExpr::MaybeUninitDeref(t)
                 | ViewExpr::Alias(t) => collect_all_aborts_in_expr(t, out),
-                ViewExpr::StaticRef(_) => {}
+                ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => {}
                 ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
                     collect_all_aborts_in_expr(t, out);
                     collect_all_aborts_in_expr(i, out);
@@ -1049,7 +1049,7 @@ fn find_addr_taken_vars(
                     | ViewExpr::MaybeUninitDeref(t) => {
                         walk(t, fn_abi_map, import_c_map, dt_map, taken)
                     }
-                    ViewExpr::StaticRef(_) => {}
+                    ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => {}
                     ViewExpr::Alias(t) => {
                         if !matches!(t.ty_ref(), Type::Slice(_, _)) && !t.ty_ref().is_aggregate() {
                             mark_var(t, taken);
@@ -1214,7 +1214,7 @@ fn expr_contains_unsafe(e: &Expr) -> bool {
                 | ViewExpr::InDeref(t)
                 | ViewExpr::Alias(t) => expr_contains_unsafe(t),
                 ViewExpr::MaybeUninitDeref(_) => true,
-                ViewExpr::StaticRef(_) => false,
+                ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => false,
                 ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
                     expr_contains_unsafe(t) || expr_contains_unsafe(i)
                 }
@@ -1366,7 +1366,7 @@ fn scan_expr_calls(
                     | ViewExpr::InDeref(t)
                     | ViewExpr::MaybeUninitDeref(t)
                     | ViewExpr::Alias(t) => walk(t, import_c_map, callees, hits_extern),
-                    ViewExpr::StaticRef(_) => {}
+                    ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => {}
                     ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
                         walk(t, import_c_map, callees, hits_extern);
                         walk(i, import_c_map, callees, hits_extern);
@@ -1449,7 +1449,7 @@ fn compute_ref_may_mutate_fns(
         match &e.kind {
             ExprKind::Prim { op, args, .. } => {
                 match op.as_str() {
-                    "mut-from-ref" | "ref-as-ptr" => *saw_ref_cast = true,
+                    "mut-from-ref" | "ref-as-ptr" | "int-to-ptr" => *saw_ref_cast = true,
                     "slice-as-ptr" => *saw_slice_cast = true,
                     "ptr-write!" | "cfn-call" => *saw_write_or_ffi = true,
                     _ => {}
@@ -1555,7 +1555,7 @@ fn compute_ref_may_mutate_fns(
                     | ViewExpr::Alias(t) => {
                         scan(t, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
                     }
-                    ViewExpr::StaticRef(_) => {}
+                    ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => {}
                     ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
                         scan(t, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
                         scan(i, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
@@ -1928,7 +1928,7 @@ fn compute_packed_inner_types(sp: &SpecProg, layout: &LayoutEnv<'_>) -> HashSet<
                         | ViewExpr::InDeref(t)
                         | ViewExpr::MaybeUninitDeref(t)
                         | ViewExpr::Alias(t) => scan_expr(t, sp, layout, scanned, seen),
-                        ViewExpr::StaticRef(_) => {}
+                        ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => {}
                         ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
                             scan_expr(t, sp, layout, scanned, seen);
                             scan_expr(i, sp, layout, scanned, seen);
@@ -2219,6 +2219,7 @@ fn ip_ast_size(ip: &Ip) -> usize {
 struct LowerCtx<'a> {
     spec: &'a SpecProg,
     ptr_size: usize,
+    layout_cache: &'a LayoutCache,
     checked: bool,
     static_cpu_features: Option<u64>,
     possible_cpu_features: u64,
@@ -2261,6 +2262,7 @@ impl<'a> LowerCtx<'a> {
             structs: &self.spec.structs,
             unions: &self.spec.unions,
             ptr_size: self.ptr_size,
+            cache: Some(self.layout_cache),
         }
     }
 
@@ -2614,7 +2616,7 @@ impl<'a> LowerCtx<'a> {
                         | ViewExpr::InDeref(t)
                         | ViewExpr::MaybeUninitDeref(t)
                         | ViewExpr::Alias(t) => walk(ctx, t, handled, in_loop, loop_labels),
-                        ViewExpr::StaticRef(_) => true,
+                        ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => true,
                         ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
                             walk(ctx, t, handled, in_loop, loop_labels)
                                 && walk(ctx, i, handled, in_loop, loop_labels)
@@ -12800,6 +12802,54 @@ impl<'a> LowerCtx<'a> {
                             loc,
                         })
                     }
+                    ViewExpr::SliceLit(bs) => {
+                        let vn = names[0].clone();
+                        let cn = self.fresh_tmp(&vn);
+                        let sty = Type::Slice(
+                            Box::new(Type::U8),
+                            Box::new(Ix::Lit(bs.len() as i128, 64)),
+                        );
+                        let raw_bytes = if bs.is_empty() {
+                            vec![0u8]
+                        } else {
+                            bs.clone()
+                        };
+                        self.record_var_meta(&cn, &sty, false);
+                        let mut env2 = env.clone();
+                        env2.insert(
+                            vn,
+                            VarInfo {
+                                core_name: cn.clone(),
+                                mode: Mode::Ref,
+                                ty: sty,
+                                in_slot: false,
+                                core_ty: CoreType::Ptr,
+                            },
+                        );
+                        let b = run_view_body(
+                            self,
+                            &env2,
+                            state,
+                            Vec::new(),
+                            outer_cls,
+                            view_rslot,
+                            k,
+                            loc.clone(),
+                        )?;
+                        Ok(CoreExpr::Let {
+                            name: cn,
+                            ty: CoreType::Ptr,
+                            rhs: Box::new(CoreExpr::Storage {
+                                scope: CoreStorageScope::Static,
+                                name: None,
+                                bytes: raw_bytes,
+                                align: 1,
+                                loc: loc.clone(),
+                            }),
+                            body: Box::new(b),
+                            loc,
+                        })
+                    }
                     ViewExpr::MaybeUninitDeref(target) => {
                         let env_cl = env.clone();
                         let vn = names[0].clone();
@@ -20600,11 +20650,14 @@ impl<'a> LowerCtx<'a> {
                 )
             }
 
-            "atomic-fetch-add!" | "atomic-fetch-sub!" => {
-                let rmw_op = if op == "atomic-fetch-add!" {
-                    CoreAtomicRmwOp::Add
-                } else {
-                    CoreAtomicRmwOp::Sub
+            "atomic-fetch-add!" | "atomic-fetch-sub!" | "atomic-fetch-or!"
+            | "atomic-fetch-and!" | "atomic-fetch-xor!" => {
+                let rmw_op = match op {
+                    "atomic-fetch-add!" => CoreAtomicRmwOp::Add,
+                    "atomic-fetch-sub!" => CoreAtomicRmwOp::Sub,
+                    "atomic-fetch-or!" => CoreAtomicRmwOp::Or,
+                    "atomic-fetch-and!" => CoreAtomicRmwOp::And,
+                    _ => CoreAtomicRmwOp::Xor,
                 };
                 let ord = CoreAtomicOrder::from_str_opt(order, CoreAtomicOrder::AcqRel);
                 let env_cl = env.clone();
@@ -20629,6 +20682,41 @@ impl<'a> LowerCtx<'a> {
                                         ty: CoreType::I64,
                                         addr: Box::new(addr),
                                         delta: Box::new(delta),
+                                        order: ord,
+                                        loc: loc.clone(),
+                                    }),
+                                    body: Box::new(cont),
+                                    loc,
+                                })
+                            }),
+                        )
+                    }),
+                )
+            }
+
+            "atomic-swap!" => {
+                let ord = CoreAtomicOrder::from_str_opt(order, CoreAtomicOrder::AcqRel);
+                let env_cl = env.clone();
+                self.lower_addr_k(
+                    &args[0],
+                    env,
+                    state,
+                    Box::new(move |ctx, addr, st1| {
+                        ctx.lower_k(
+                            &args[1],
+                            &env_cl,
+                            st1,
+                            None,
+                            Box::new(move |ctx2, val, st2| {
+                                let tmp = ctx2.fresh_tmp("axchg");
+                                let cont = k(ctx2, var_atom(&tmp, CoreType::I64), st2)?;
+                                Ok(CoreExpr::Let {
+                                    name: tmp,
+                                    ty: CoreType::I64,
+                                    rhs: Box::new(CoreExpr::AtomicXchg {
+                                        ty: CoreType::I64,
+                                        addr: Box::new(addr),
+                                        val: Box::new(val),
                                         order: ord,
                                         loc: loc.clone(),
                                     }),
@@ -20889,6 +20977,10 @@ impl<'a> LowerCtx<'a> {
         let sret = abi.sret;
         let apay = abi.apayload;
         let ref_may_mut = self.ref_may_mutate_fns.contains(&sf.name);
+        let has_mut_cap = sf
+            .params
+            .iter()
+            .any(|p| p.mode == Mode::Mut && p.name.starts_with("__cap_"));
 
         for (idx, p) in sf.params.iter().enumerate() {
             if abi.param_reg_chunks[idx].is_some() {
@@ -20896,12 +20988,19 @@ impl<'a> LowerCtx<'a> {
             }
             let cstart = abi.param_c_ranges[idx].0;
             let cpn = &abi.c_params[cstart].0;
+            // Captured closure/handler parameters (`__cap_*`) and lifted callables can
+            // alias across sibling handlers (e.g. one handler mutates `v` while another
+            // reads `v`, or an effect arg borrows inside a captured outer variable).
+            let may_alias_cap =
+                p.name.starts_with("__cap_") || sf.is_lifted_callable || has_mut_cap;
             match p.mode {
                 Mode::Mut => {
-                    attrs.noalias.insert(cpn.clone());
+                    if !ref_may_mut && !may_alias_cap {
+                        attrs.noalias.insert(cpn.clone());
+                    }
                 }
                 Mode::Ref => {
-                    if !ref_may_mut && self.type_freeze(&p.ty, freeze_memo) {
+                    if !ref_may_mut && !may_alias_cap && self.type_freeze(&p.ty, freeze_memo) {
                         attrs.noalias.insert(cpn.clone());
                         attrs.readonly.insert(cpn.clone());
                     }
@@ -21349,10 +21448,12 @@ pub fn lower_to_core_ir(
     opts: &LowerOptions,
 ) -> Result<CoreProg, String> {
     let ptr_size = tgt.pointer_size;
+    let layout_cache = LayoutCache::default();
     let layout = LayoutEnv {
         structs: &spec.structs,
         unions: &spec.unions,
         ptr_size,
+        cache: Some(&layout_cache),
     };
 
     // Build trapped obligation location sets (--unknown=trap)
@@ -21684,7 +21785,7 @@ pub fn lower_to_core_ir(
                         collect_cfn_refs(s, out);
                         collect_cfn_refs(l, out);
                     }
-                    ViewExpr::StaticRef(_) => {}
+                    ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => {}
                 }
                 collect_cfn_refs(body, out);
             }
@@ -21729,6 +21830,7 @@ pub fn lower_to_core_ir(
     let mut ctx = LowerCtx {
         spec,
         ptr_size,
+        layout_cache: &layout_cache,
         checked: opts.checked,
         static_cpu_features: opts.static_cpu_features.or(tgt.static_cpu_features),
         possible_cpu_features: opts

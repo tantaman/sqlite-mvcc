@@ -11,9 +11,9 @@
 ;;   - Validates DB names ([A-Za-z0-9][A-Za-z0-9._-]{0,63}, no "..") and branch/snapshot
 ;;     ref names (`s3-valid-ref-name-slice?`)
 
-(require "../sqlite/bytes.rkt"
-         "../sqlite/s3-http.rkt"
-         "../sqlite/s3-crypto.rkt"
+(require "../sqlite/common/bytes.rkt"
+         "../sqlite/s3/s3-http.rkt"
+         "../sqlite/s3/s3-crypto.rkt"
          bedrock/std/bytes-sugar)
 
 (provide HTTP_METHOD_UNKNOWN
@@ -56,6 +56,7 @@
          ROUTE_OPTIONS
          HttpReqParser
          http-req-new
+         http-req-new-with-extra-header
          http-req-reset!
          http-req-feed!
          http-req-extract-bearer
@@ -245,10 +246,12 @@
   [target          : Bytes]
   [auth-header     : Bytes]
   [content-type    : Bytes]
+  [extra-hdr-name  : Bytes]
+  [extra-hdr-val   : Bytes]
   [chunk-line      : Bytes]
   [body            : Bytes])
 
-(define-fn (http-req-new [max-hdr : u64] [max-body : u64]) -> HttpReqParser
+(define-fn (http-req-new-with-extra-header [max-hdr : u64] [max-body : u64] [extra-hdr-name : Bytes]) -> HttpReqParser
   (HttpReqParser REQ_RECV_HEADERS 0 HTTP_METHOD_UNKNOWN 1 1 0 0 0 RCHUNK_SIZE_LINE 0 0 0
                  (if (= max-hdr 0) 16384 max-hdr)
                  (if (= max-body 0) 16777216 max-body)
@@ -257,8 +260,13 @@
                  (bytes-with-cap 128)
                  (bytes-with-cap 128)
                  (bytes-with-cap 64)
+                 extra-hdr-name
+                 (bytes-with-cap 64)
                  (bytes-with-cap 64)
                  (bytes-with-cap 1024)))
+
+(define-fn (http-req-new [max-hdr : u64] [max-body : u64]) -> HttpReqParser
+  (http-req-new-with-extra-header max-hdr max-body (bytes-empty)))
 
 (define-fn (http-req-reset! [p : (Mut HttpReqParser)]) -> Unit
   (set-field! p state REQ_RECV_HEADERS)
@@ -282,6 +290,7 @@
   (let-view #:mut ([tg (field p target)]) (bytes-clear! tg))
   (let-view #:mut ([ah (field p auth-header)]) (bytes-clear! ah))
   (let-view #:mut ([ct (field p content-type)]) (bytes-clear! ct))
+  (let-view #:mut ([ev (field p extra-hdr-val)]) (bytes-clear! ev))
   (let-view #:mut ([cl (field p chunk-line)]) (bytes-clear! cl))
   (let-view #:mut ([bd (field p body)]) (bytes-clear! bd)))
 
@@ -478,6 +487,12 @@
                      (unless (parse-u64-sub hb vstart vlen mv)
                        (return (req-fail! p 400)))
                      (set-field! p req-min-raft mv)]
+                    [(and (> (bytes-len (field p extra-hdr-name)) 0)
+                          (sub-eq-ci hb p0 colon (field p extra-hdr-name)))
+                     (when (<= vlen MAX_AUTH_BYTES)
+                       (let-view #:mut ([ev (field p extra-hdr-val)])
+                         (bytes-clear! ev)
+                         (bytes-append-sub! ev hb vstart vlen)))]
                     [else (void)])))
               (set! pos (+ eol-u 2))))))
       ;; HTTP/1.1 requires Host header

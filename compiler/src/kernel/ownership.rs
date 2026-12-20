@@ -833,7 +833,7 @@ impl<'a> OwnChecker<'a> {
                     | ViewExpr::MaybeUninitDeref(t)
                     | ViewExpr::Alias(t) => self.record_place_cap(t, vmode, bset, oenv, caps, ov_caps),
                     ViewExpr::SharedDeref(t) => self.record_place_cap(t, Mode::Ref, bset, oenv, caps, ov_caps),
-                    ViewExpr::StaticRef(_) => {}
+                    ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => {}
                     ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
                         self.record_place_cap(t, vmode, bset, oenv, caps, ov_caps);
                         self.walk_captures(i, bset, oenv, caps, ov_caps);
@@ -2329,6 +2329,28 @@ impl<'a> OwnChecker<'a> {
                                 vec![(names[0].clone(), ov)],
                             )
                         }
+                        ViewExpr::SliceLit(bs) => {
+                            if *is_mut {
+                                return Err(format!(
+                                    "bedrock [ownership]: {}: cannot take #:mut view of `slice-lit`",
+                                    loc
+                                ));
+                            }
+                            let sp = vec![PlaceSeg::Tmp(self.fresh_id())];
+                            let mut df = HashSet::new();
+                            df.insert(lid);
+                            let sty = Type::Slice(
+                                Box::new(Type::U8),
+                                Box::new(Ix::Lit(bs.len() as i128, 64)),
+                            );
+                            let ov = self.mk_var(&names[0], Mode::Ref, sty, sp.clone(), df);
+                            (
+                                ViewExpr::SliceLit(bs.clone()),
+                                sp,
+                                moved,
+                                vec![(names[0].clone(), ov)],
+                            )
+                        }
                         ViewExpr::SharedDeref(target) => {
                             if *is_mut {
                                 return Err(format!(
@@ -2382,7 +2404,7 @@ impl<'a> OwnChecker<'a> {
                     | ViewExpr::SharedDeref(t)
                     | ViewExpr::InDeref(t)
                     | ViewExpr::Alias(t) => self.expr_borrow_roots(t, &ctx.oenv),
-                    ViewExpr::StaticRef(_) => {
+                    ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => {
                         let mut s = HashSet::new();
                         s.insert(STATIC_BORROW_ROOT_ID);
                         s
@@ -3489,7 +3511,9 @@ impl<'a> OwnChecker<'a> {
             }
             "shared-clone" | "shared-ref-count" | "retain" | "slice-as-ptr" | "ref-as-ptr"
             | "mut-from-ref" | "atomic-load" | "atomic-store!" | "atomic-fetch-add!"
-            | "atomic-fetch-sub!" | "atomic-cas!" | "atomic-ptr-load" | "atomic-ptr-store!"
+            | "atomic-fetch-sub!" | "atomic-fetch-or!" | "atomic-fetch-and!"
+            | "atomic-fetch-xor!" | "atomic-swap!" | "atomic-cas!" | "atomic-ptr-load"
+            | "atomic-ptr-store!"
             | "atomic-ptr-swap!" | "atomic-shared-swap!" | "arena-alloc" | "arena-alloc-slice" => {
                 if op == "arena-alloc-slice" && args.len() >= 3 && self.is_resource(args[2].ty_ref()) {
                     return Err(format!(

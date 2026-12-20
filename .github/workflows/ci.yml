@@ -251,10 +251,59 @@ jobs:
             sqlite/sql-aggregate-expressions.rkt \
             sqlite/sql-functions.rkt \
             sqlite/sql-window.rkt \
+            sqlite/crc32.rkt \
+            sqlite/crc32-tables.rkt \
+            sqlite/decimal.rkt \
+            sqlite/decimal-api.rkt \
+            sqlite/decimal-exact.rkt \
+            sqlite/decimal-tables.rkt \
+            sqlite/grammar.rkt \
+            sqlite/rewrite.rkt \
+            sqlite/s3-mem.rkt \
+            sqlite/s3-registry.rkt \
+            sqlite/s3-runtime.rkt \
+            sqlite/sql-agg-exec.rkt \
+            sqlite/sql-alter-rewrite.rkt \
+            sqlite/sql-branch-merge.rkt \
+            sqlite/sql-control-plane.rkt \
+            sqlite/sql-cte-exec.rkt \
+            sqlite/sql-ddl-engine.rkt \
+            sqlite/sql-dml-engine.rkt \
+            sqlite/sql-enums.rkt \
+            sqlite/sql-exec-scans.rkt \
+            sqlite/sql-exists.rkt \
+            sqlite/sql-explain.rkt \
+            sqlite/sql-expr-eval.rkt \
+            sqlite/sql-fts-funcs.rkt \
+            sqlite/sql-plan-bind.rkt \
+            sqlite/sql-pragma.rkt \
+            sqlite/sql-repl-engine.rkt \
+            sqlite/sql-rich-types.rkt \
+            sqlite/sql-savepoints.rkt \
+            sqlite/sql-scan-exec.rkt \
+            sqlite/sql-search-engine.rkt \
+            sqlite/sql-search-sql.rkt \
+            sqlite/sql-select-exec.rkt \
+            sqlite/sql-stmt-exec.rkt \
+            sqlite/sql-vec-funcs.rkt \
+            sqlite/sql-volcano-compile.rkt \
+            sqlite/sql-volcano-plan.rkt \
+            sqlite/rt-admin.rkt \
+            sqlite/rt-conn.rkt \
+            sqlite/rt-dml-ddl.rkt \
+            sqlite/rt-eval.rkt \
+            sqlite/rt-query.rkt \
+            sqlite/rt-shared-db.rkt \
+            sqlite/rt-stmt.rkt \
+            sqlite/rt-types.rkt \
+            sqlite/rt-udf.rkt \
             daemon/baton.rkt \
             daemon/http.rkt \
             daemon/json.rkt \
-            daemon/bridge.rkt
+            daemon/bridge.rkt \
+            daemon/core.rkt \
+            daemon/dispatch.rkt \
+            daemon/server_bridge.rkt
           then
             exit 1
           else
@@ -266,8 +315,12 @@ jobs:
         run: |
           ./bin/lang-maker profile sqlite/core_bridge.rkt --rlimit 500000 | tee /tmp/z3_profile.txt
           grep -q "trapped: 0" /tmp/z3_profile.txt
+          ./bin/lang-maker profile sqlite/s3_bridge.rkt --rlimit 500000 | tee /tmp/z3_s3_profile.txt
+          grep -q "trapped: 0" /tmp/z3_s3_profile.txt
           ./bin/lang-maker profile daemon/bridge.rkt --rlimit 500000 | tee /tmp/z3_daemon_profile.txt
           grep -q "trapped: 0" /tmp/z3_daemon_profile.txt
+          ./bin/lang-maker profile daemon/server_bridge.rkt --rlimit 500000 | tee /tmp/z3_daemon_srv_profile.txt
+          grep -q "trapped: 0" /tmp/z3_daemon_srv_profile.txt
 
       - name: Build native library, CLI, daemon, tests, fuzzers, SLT, ASan, TSan & UBSan
         run: |

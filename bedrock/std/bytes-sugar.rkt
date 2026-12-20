@@ -22,10 +22,14 @@
                      racket/syntax))
 
 (provide bytes-lit
+         bytes-append-lit!
+         bytebuf-append-lit!
          bytes-eq-lit?
          bytes-eq-ci-lit?
          bytes-match
          bytes-match-ci
+         slice-eq-lit?
+         slice-eq-ci-lit?
          slice-match
          slice-match-ci)
 
@@ -111,6 +115,34 @@
           (define byte-checks
             (for/list ([i (in-range n)])
               (make-byte-check-stx b-id bytes-get-id i (bytes-ref bs i) ci? lit-stx)))
+          (quasisyntax/loc stx
+            (and #,len-check #,@byte-checks))]))))
+
+  ;; Expand `(slice-eq-lit? s n "exact")` / `(slice-eq-ci-lit? s n "exact")`.
+  (define (expand-slice-eq who stx ci?)
+    (define lst (syntax->list stx))
+    (unless (and lst (= (length lst) 4))
+      (raise-syntax-error who
+                          (format "expected `(~a slice-expr len-expr \"literal\")`" who)
+                          stx))
+    (define s-expr (cadr lst))
+    (define len-expr (caddr lst))
+    (define lit-stx (cadddr lst))
+    (define bs (literal->bytes who stx lit-stx))
+    (define n (bytes-length bs))
+    (define n-stx (datum->syntax #f n lit-stx))
+    (define slice-ref-id (datum->syntax stx 'slice-ref stx))
+    (with-bytes-target
+     s-expr stx
+     (lambda (s-id)
+       (define len-check
+         (quasisyntax/loc stx (= #,len-expr #,n-stx)))
+       (cond
+         [(= n 0) len-check]
+         [else
+          (define byte-checks
+            (for/list ([i (in-range n)])
+              (make-byte-check-stx s-id slice-ref-id i (bytes-ref bs i) ci? lit-stx)))
           (quasisyntax/loc stx
             (and #,len-check #,@byte-checks))]))))
 
@@ -244,7 +276,7 @@
                 [else #,default-stx])))])))))
 
 ;; (bytes-lit "hello") or (bytes-lit #"hello")
-;; Compile-time owned `Bytes` literal with zero runtime string parsing.
+;; Compile-time owned `Bytes` literal copied directly from `.rodata` via `slice-lit`.
 (define-syntax (bytes-lit stx)
   (define lst (syntax->list stx))
   (unless (and lst (= (length lst) 2))
@@ -260,16 +292,47 @@
      (quasisyntax/loc stx (#,bytes-empty-id))]
     [else
      (define bytes-from-slice-id (datum->syntax stx 'bytes-from-slice stx))
-     (define arr-id (generate-temporary 'bytes_arr))
      (define sl-id (generate-temporary 'bytes_sl))
      (define n-stx (datum->syntax #f n lit-stx))
-     (define byte-stxs
-       (for/list ([i (in-range n)])
-         (datum->syntax #f (bytes-ref bs i) lit-stx)))
      (quasisyntax/loc stx
-       (let ([#,arr-id : (Array u8 #,n-stx) (array-make #,@byte-stxs)])
-         (let-view ([#,sl-id (array-slice #,arr-id)])
-           (#,bytes-from-slice-id #,sl-id #,n-stx))))]))
+       (let-view ([#,sl-id (slice-lit #,lit-stx)])
+         (#,bytes-from-slice-id #,sl-id #,n-stx)))]))
+
+;; (bytes-append-lit! buf "hello") / (bytebuf-append-lit! buf "hello")
+;; Zero-allocation append from `.rodata` via `slice-lit`.
+(define-syntax (bytes-append-lit! stx)
+  (define lst (syntax->list stx))
+  (unless (and lst (= (length lst) 3))
+    (raise-syntax-error 'bytes-append-lit!
+                        "expected `(bytes-append-lit! buf-expr \"literal\")`"
+                        stx))
+  (define buf-stx (cadr lst))
+  (define lit-stx (caddr lst))
+  (define bs (literal->bytes 'bytes-append-lit! stx lit-stx))
+  (define n (bytes-length bs))
+  (define append-id (datum->syntax stx 'bytes-append-slice! stx))
+  (define sl-id (generate-temporary 'lit_sl))
+  (define n-stx (datum->syntax #f n lit-stx))
+  (quasisyntax/loc stx
+    (let-view ([#,sl-id (slice-lit #,lit-stx)])
+      (#,append-id #,buf-stx #,sl-id #,n-stx))))
+
+(define-syntax (bytebuf-append-lit! stx)
+  (define lst (syntax->list stx))
+  (unless (and lst (= (length lst) 3))
+    (raise-syntax-error 'bytebuf-append-lit!
+                        "expected `(bytebuf-append-lit! buf-expr \"literal\")`"
+                        stx))
+  (define buf-stx (cadr lst))
+  (define lit-stx (caddr lst))
+  (define bs (literal->bytes 'bytebuf-append-lit! stx lit-stx))
+  (define n (bytes-length bs))
+  (define append-id (datum->syntax stx 'bytebuf-append-slice! stx))
+  (define sl-id (generate-temporary 'lit_sl))
+  (define n-stx (datum->syntax #f n lit-stx))
+  (quasisyntax/loc stx
+    (let-view ([#,sl-id (slice-lit #,lit-stx)])
+      (#,append-id #,buf-stx #,sl-id #,n-stx))))
 
 ;; (bytes-eq-lit? b-expr "exact")
 (define-syntax (bytes-eq-lit? stx)
@@ -286,6 +349,12 @@
 ;; (bytes-match-ci b-expr ["lit" body ...] ... [else default ...])
 (define-syntax (bytes-match-ci stx)
   (expand-bytes-match 'bytes-match-ci stx #t))
+
+(define-syntax (slice-eq-lit? stx)
+  (expand-slice-eq 'slice-eq-lit? stx #f))
+
+(define-syntax (slice-eq-ci-lit? stx)
+  (expand-slice-eq 'slice-eq-ci-lit? stx #t))
 
 (define-syntax (slice-match stx)
   (expand-bytes-match 'slice-match stx #f #t))

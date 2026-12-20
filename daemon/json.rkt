@@ -8,11 +8,11 @@
 
 (require bedrock/std/vec
          bedrock/std/bytes-sugar
-         "../sqlite/bytes.rkt"
-         "../sqlite/decimal.rkt"
-         "../sqlite/ext-json-string.rkt"
-         "../sqlite/ext-json-tree.rkt"
-         "../sqlite/s3-http.rkt"
+         "../sqlite/common/bytes.rkt"
+         "../sqlite/common/decimal.rkt"
+         "../sqlite/json/ext-json-string.rkt"
+         "../sqlite/json/ext-json-tree.rkt"
+         "../sqlite/s3/s3-http.rkt"
          "baton.rkt")
 
 (provide VAL_NULL
@@ -732,49 +732,49 @@
   (let ([dst (bytes-with-cap 48)])
     (cond
       [(= kind VAL_NULL)
-       (bytes-append! dst (bytes-lit #"{\"type\":\"null\"}"))]
+       (bytes-append-lit! dst #"{\"type\":\"null\"}")]
       [(= kind VAL_INTEGER)
-       (bytes-append! dst (bytes-lit #"{\"type\":\"integer\",\"value\":\""))
+       (bytes-append-lit! dst #"{\"type\":\"integer\",\"value\":\"")
        (let ([txt (bytes-from-i64-text ival)])
          (bytes-append! dst txt))
-       (bytes-append! dst (bytes-lit #"\"}" ))]
+       (bytes-append-lit! dst #"\"}")]
       [(= kind VAL_FLOAT)
        (if (or (f-nan? fval) (= (bitand (f64->bits fval) #x7ff0000000000000) #x7ff0000000000000))
-           (bytes-append! dst (bytes-lit #"{\"type\":\"null\"}"))
+           (bytes-append-lit! dst #"{\"type\":\"null\"}")
            (begin
-             (bytes-append! dst (bytes-lit #"{\"type\":\"float\",\"value\":"))
+             (bytes-append-lit! dst #"{\"type\":\"float\",\"value\":")
              (let ([txt (bytes-from-f64-text fval)])
                (bytes-append! dst txt))
-             (bytes-append! dst (bytes-lit #"}"))))]
+             (bytes-append-lit! dst #"}")))]
       [(= kind VAL_TEXT)
-       (bytes-append! dst (bytes-lit #"{\"type\":\"text\",\"value\":"))
+       (bytes-append-lit! dst #"{\"type\":\"text\",\"value\":")
        (json-quote! dst data)
-       (bytes-append! dst (bytes-lit #"}" ))]
+       (bytes-append-lit! dst #"}")]
       [(= kind VAL_BLOB)
-       (bytes-append! dst (bytes-lit #"{\"type\":\"blob\",\"base64\":\""))
+       (bytes-append-lit! dst #"{\"type\":\"blob\",\"base64\":\"")
        (let ([b64 (daemon-b64-encode data)])
          (bytes-append! dst b64))
-       (bytes-append! dst (bytes-lit #"\"}" ))]
+       (bytes-append-lit! dst #"\"}")]
       [(= kind VAL_BOOL)
        (if (!= ival 0)
-           (bytes-append! dst (bytes-lit #"{\"type\":\"boolean\",\"value\":true}"))
-           (bytes-append! dst (bytes-lit #"{\"type\":\"boolean\",\"value\":false}")))]
+           (bytes-append-lit! dst #"{\"type\":\"boolean\",\"value\":true}")
+           (bytes-append-lit! dst #"{\"type\":\"boolean\",\"value\":false}"))]
       [(= kind VAL_UUID)
-       (bytes-append! dst (bytes-lit #"{\"type\":\"uuid\",\"value\":"))
+       (bytes-append-lit! dst #"{\"type\":\"uuid\",\"value\":")
        (json-quote! dst data)
-       (bytes-append! dst (bytes-lit #"}" ))]
+       (bytes-append-lit! dst #"}")]
       [(= kind VAL_JSON)
-       (bytes-append! dst (bytes-lit #"{\"type\":\"json\",\"value\":"))
+       (bytes-append-lit! dst #"{\"type\":\"json\",\"value\":")
        (if (let-view ([(ds dn) (bytes-slice data)]) (json-valid? ds dn))
            (bytes-append! dst data)
-           (bytes-append! dst (bytes-lit #"null")))
-       (bytes-append! dst (bytes-lit #"}" ))]
+           (bytes-append-lit! dst #"null"))
+       (bytes-append-lit! dst #"}")]
       [(= kind VAL_ARRAY)
-       (bytes-append! dst (bytes-lit #"{\"type\":\"array\",\"value\":"))
+       (bytes-append-lit! dst #"{\"type\":\"array\",\"value\":")
        (if (let-view ([(ds dn) (bytes-slice data)]) (json-valid? ds dn))
            (bytes-append! dst data)
-           (bytes-append! dst (bytes-lit #"[]")))
-       (bytes-append! dst (bytes-lit #"}" ))]
+           (bytes-append-lit! dst #"[]"))
+       (bytes-append-lit! dst #"}")]
       [else
-       (bytes-append! dst (bytes-lit #"{\"type\":\"null\"}"))])
+       (bytes-append-lit! dst #"{\"type\":\"null\"}")])
     dst))

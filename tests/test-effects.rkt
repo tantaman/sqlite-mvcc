@@ -18,7 +18,7 @@
          bedrock/std/sys
          bedrock/std/sys-test
          sqlite/model-shims
-         sqlite/funcs)
+         sqlite/runtime/funcs)
 
 (provide run-effects-tests)
 
@@ -468,7 +468,7 @@
 
   ;; 4a. Verify sqlite/cow-pager.rkt still has ZERO unsafe blocks in its own artifact!
   (define-values (pager-art _parts)
-    (load-module-artifacts (path->string (build-path repo-root "sqlite" "cow-pager.rkt"))))
+    (load-module-artifacts (path->string (build-path repo-root "sqlite" "storage" "cow-pager.rkt"))))
   (check-true "sqlite/cow-pager.rkt has ZERO unsafe/import-c audit entries after Fs* migration"
               (null? (k-module-artifact-audits pager-art))
               (format "audits=~v" (k-module-artifact-audits pager-art)))
@@ -487,12 +487,12 @@
           (require bedrock/std/vec
                    bedrock/std/sys
                    bedrock/std/bytes-sugar
-                   sqlite/bytes
-                   sqlite/format
-                   sqlite/cow-format
-                   sqlite/cow-pager
-                   sqlite/funcs
-                   sqlite/value)
+                   sqlite/common/bytes
+                   sqlite/format/format
+                   sqlite/format/cow-format
+                   sqlite/storage/cow-pager
+                   sqlite/runtime/funcs
+                   sqlite/format/value)
 
           ;; Production export: verify define-test NEVER leaks into prod.o / prod.h
           (export-c (prod_add [a : i64] [b : i64]) -> i64

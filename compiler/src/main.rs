@@ -6,6 +6,7 @@ mod codedb;
 mod expand;
 mod kernel;
 mod mvcc_ffi;
+mod package;
 mod sexpr;
 mod sha256;
 mod target;
@@ -108,8 +109,11 @@ fn print_usage(subcmd: Option<&str>) {
         Some("test") => {
             println!("Usage: lang-maker test <entry.rkt> [--mode native|interp|both] [--checked] [--sanitize=thread|address] [--filter <substr>] [--extra-c <f>] [--rlimit <N>] [--unknown=error|trap] [--no-cache] [--quiet]");
         }
+        Some("metadata") => {
+            println!("Usage: lang-maker metadata [--json] [--check] [--root <dir>]");
+        }
         _ => {
-            println!("Usage: bedrockc <build|check|audit|profile|test|interp|codedb|emit-runtime|emit-artifact> [args...]");
+            println!("Usage: bedrockc <build|check|audit|profile|test|interp|codedb|metadata|emit-runtime|emit-artifact> [args...]");
         }
     }
 }
@@ -676,7 +680,14 @@ fn link_native_output(
         run_tool(&ar, &args)
     } else if a.lto.is_some() {
         // Must run BEFORE `obj_paths.len() == 1` so LTO bitcode becomes native relocatable `.o`!
-        let mut args = base_flags.to_vec();
+        // Strip `-fprofile-generate*` from `clang -r`: `-nostdlib` does not stop Clang from
+        // linking `libclang_rt.profile` into the relocatable `.o`, which would duplicate the
+        // profile runtime in the final binary and corrupt `.profraw` files.
+        let mut args: Vec<String> = base_flags
+            .iter()
+            .filter(|f| *f != "-fprofile-generate" && !f.starts_with("-fprofile-generate="))
+            .cloned()
+            .collect();
         args.push("-r".to_string());
         args.push("-nostdlib".to_string());
         for p in obj_paths {
@@ -1181,7 +1192,7 @@ fn run_kernel_command(a: &BuildArgs) -> Result<(), String> {
     let force_whole = a.whole_program && (!a.dev || a.lto.is_some());
     let inline_small_limit = a.inline_small_limit.unwrap_or_else(|| {
         if matches!(opt_level.as_str(), "-O2" | "-O3") {
-            28
+            if a.lto.is_some() { 28 } else { 96 }
         } else {
             0
         }
@@ -1197,6 +1208,17 @@ fn run_kernel_command(a: &BuildArgs) -> Result<(), String> {
     let core_prog = lower_to_core_ir(&spec_prog, &tgt, &lower_opts)?;
     let lower_ms = t_lower.elapsed().as_secs_f64() * 1000.0;
 
+    let symbol_prefix = if a.external_runtime && !force_whole {
+        let root_dir = crate::expand::find_repo_root(&a.entry);
+        let rel = Path::new(&entry_mod_path)
+            .strip_prefix(&root_dir)
+            .unwrap_or_else(|_| Path::new(&entry_mod_path));
+        let h = crate::sha256::sha256_hex(rel.to_string_lossy().as_bytes());
+        Some(format!("r{}_", &h[..8]))
+    } else {
+        None
+    };
+
     let emit_opts = LlvmEmitOptions {
         debug: a.debug,
         ub_attrs: a.ub_attrs && !unknown_trap && !has_trapped,
@@ -1206,6 +1228,7 @@ fn run_kernel_command(a: &BuildArgs) -> Result<(), String> {
         whole_program: force_whole,
         max_fns_per_cgu: a.max_fns_per_cgu.unwrap_or(240).max(1),
         inline_small_limit,
+        symbol_prefix,
     };
 
     let t_emit = Instant::now();
@@ -2248,6 +2271,7 @@ fn run_test_command(a: &BuildArgs) -> Result<(), String> {
             whole_program: true,
             max_fns_per_cgu: 240,
             inline_small_limit: 28,
+            symbol_prefix: None,
         };
         let emitted = emit_core_prog_llvm(&core_prog, &tgt, &emit_opts)?;
         let clang_ver = cached_clang_version(&clang)?;
@@ -2454,10 +2478,58 @@ fn run_emit_artifact_command(a: &BuildArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn run_metadata_cli(args: &[String]) -> Result<(), String> {
+    let mut check_only = false;
+    let mut root_override: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--check" => check_only = true,
+            "--json" => {}
+            "--root" => {
+                let Some(p) = args.get(i + 1) else {
+                    return Err("metadata: --root requires a directory path".to_string());
+                };
+                root_override = Some(PathBuf::from(p));
+                i += 1;
+            }
+            "-h" | "--help" => {
+                print_usage(Some("metadata"));
+                return Ok(());
+            }
+            other => {
+                return Err(format!("metadata: unknown option `{}`", other));
+            }
+        }
+        i += 1;
+    }
+    let cwd = std::env::current_dir().map_err(|e| format!("current_dir: {}", e))?;
+    let root = root_override.unwrap_or_else(|| crate::expand::find_repo_root(&cwd));
+    let meta = crate::package::collect_workspace_metadata(&root)?;
+    if check_only {
+        let total_mods: usize = meta.metrics.values().map(|m| m.module_count).sum();
+        let total_deps: usize = meta.packages.values().map(|p| p.deps.len()).sum();
+        let total_unsafe: usize = meta.metrics.values().map(|m| m.unsafe_modules.len()).sum();
+        println!(
+            "Bedrock workspace packages valid ({} packages, {} direct package deps, {} modules, {} unsafe modules).",
+            meta.packages.len(),
+            total_deps,
+            total_mods,
+            total_unsafe
+        );
+    } else {
+        print!("{}", crate::package::format_workspace_metadata_json(&meta));
+    }
+    Ok(())
+}
+
 fn run_main() -> Result<(), String> {
     let raw_args: Vec<String> = std::env::args().collect();
     if raw_args.get(1).map(|s| s.as_str()) == Some("codedb") {
         return crate::codedb::run_codedb_cli(&raw_args[2..]);
+    }
+    if raw_args.get(1).map(|s| s.as_str()) == Some("metadata") {
+        return run_metadata_cli(&raw_args[2..]);
     }
     let Some(args) = parse_cli()? else {
         return Ok(());
@@ -2501,7 +2573,7 @@ fn run_main() -> Result<(), String> {
     let lang = detect_lang(&args.entry)?;
     match lang.as_deref() {
         Some("bedrock/abi") => run_abi_command(&args),
-        Some("bedrock") => run_kernel_command(&args),
+        Some("bedrock") | Some("bedrock/package") => run_kernel_command(&args),
         Some(l) if l.starts_with("db/") || l == "actor" => run_kernel_command(&args),
         other => Err(format!("unsupported #lang {:?} in bedrockc", other)),
     }

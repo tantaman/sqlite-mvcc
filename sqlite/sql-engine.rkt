@@ -24,17 +24,17 @@
          racket/vector
          bedrock/model/runtime
          "model-shims.rkt"
-         (prefix-in br: "bytes.rkt")
-         "value.rkt"
-         "format.rkt"
-         "cow-pager.rkt"
-         "btree.rkt"
-         "key-codec.rkt"
-         "kbtree.rkt"
-         "mvcc.rkt"
-         "funcs.rkt"
-         "os-runtime.rkt"
-         "rewrite.rkt")
+         (prefix-in br: "common/bytes.rkt")
+         "format/value.rkt"
+         "format/format.rkt"
+         "storage/cow-pager.rkt"
+         "storage/btree.rkt"
+         "format/key-codec.rkt"
+         "storage/kbtree.rkt"
+         "storage/mvcc.rkt"
+         "runtime/funcs.rkt"
+         "runtime/os-runtime.rkt"
+         "runtime/rewrite.rkt")
 
 (provide (struct-out exn:fail:sql)
          sql-db?

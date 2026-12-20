@@ -29,7 +29,7 @@ case "${1:-}" in
     fi
     exec "$RACKET" -S "$REPO_ROOT" -t "$REPO_ROOT/bedrock/test-runner.rkt" -- "$@"
     ;;
-  build|check|audit|profile|emit-runtime|emit-artifact|interp|target-info|""|-h|--help|help)
+  build|check|audit|profile|metadata|emit-runtime|emit-artifact|interp|target-info|""|-h|--help|help)
     ensure_bedrockc
     exec "$BEDROCKC" "$@"
     ;;

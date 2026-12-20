@@ -423,7 +423,7 @@ fn check_expr_effects(
                 | ViewExpr::Alias(t) => {
                     check_expr_effects(t, avail, in_epoch, epoch_safe_lams, env, ctx_kind, ctx_name, call_acc)?;
                 }
-                ViewExpr::StaticRef(_) => {}
+                ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => {}
                 ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
                     check_expr_effects(t, avail, in_epoch, epoch_safe_lams, env, ctx_kind, ctx_name, call_acc)?;
                     check_expr_effects(i, avail, in_epoch, epoch_safe_lams, env, ctx_kind, ctx_name, call_acc)?;
@@ -716,7 +716,7 @@ fn collect_direct_view_calls(e: &Expr, env: &CheckEnv, out: &mut HashSet<KRef>) 
                 | ViewExpr::InDeref(t)
                 | ViewExpr::MaybeUninitDeref(t)
                 | ViewExpr::Alias(t) => collect_direct_view_calls(t, env, out),
-                ViewExpr::StaticRef(_) => {}
+                ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => {}
                 ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
                     collect_direct_view_calls(t, env, out);
                     collect_direct_view_calls(i, env, out);

@@ -53,7 +53,7 @@
 
  ;; Kernel control, view, and concurrency forms
  var return while break continue
- let-view with-view use-view for-index loop recur perform handle match switch if-let when-let
+ let-view with-view use-view for-index for-slice for-vec loop recur perform handle match switch if-let when-let
  dispatch tail-dispatch tail-call
  static-ref tls-get tls-set!
  cfn-null cfn-null? cfn-ref
@@ -63,7 +63,7 @@
  field set-field! replace-field!
  array-make array-repeat array-ref array-set!
  slice-ref slice-set!
- slice-at sub-slice split-at array-slice box-deref shared-deref in-deref
+ slice-at sub-slice split-at array-slice slice-lit box-deref shared-deref in-deref
 
  ;; Safe primitives
  +! -! *! rem neg clamp
@@ -88,7 +88,7 @@
  maybe-uninit-uninit maybe-uninit-new maybe-uninit-write!
  share shared-clone shared-ref-count retain epoch-load epoch-retire
  arena-alloc arena-alloc-slice
- atomic-u64-new atomic-load atomic-store! atomic-fetch-add! atomic-fetch-sub! atomic-cas!
+ atomic-u64-new atomic-load atomic-store! atomic-fetch-add! atomic-fetch-sub! atomic-fetch-or! atomic-fetch-and! atomic-fetch-xor! atomic-swap! atomic-cas!
  atomic-ptr-new atomic-ptr-load atomic-ptr-store! atomic-ptr-cas! atomic-ptr-swap! atomic-shared-swap!
  actor-spawn actor-send! actor-ask!)
 
@@ -116,7 +116,7 @@
   field set-field! replace-field!
   array-make array-repeat array-ref array-set!
   slice-ref slice-set!
-  slice-at sub-slice split-at array-slice box-deref shared-deref in-deref
+  slice-at sub-slice split-at array-slice slice-lit box-deref shared-deref in-deref
   +! -! *! rem neg clamp
   bitand bitor bitxor bitnot shl shr ctz clz popcnt
   bswap rotl rotr mul-hi crc32-ieee clmul32 clmul64 likely unlikely
@@ -139,7 +139,7 @@
   maybe-uninit-uninit maybe-uninit-new maybe-uninit-write!
   share shared-clone shared-ref-count retain epoch-load epoch-retire
   arena-alloc arena-alloc-slice
-  atomic-u64-new atomic-load atomic-store! atomic-fetch-add! atomic-fetch-sub! atomic-cas!
+  atomic-u64-new atomic-load atomic-store! atomic-fetch-add! atomic-fetch-sub! atomic-fetch-or! atomic-fetch-and! atomic-fetch-xor! atomic-swap! atomic-cas!
   atomic-ptr-new atomic-ptr-load atomic-ptr-store! atomic-ptr-cas! atomic-ptr-swap! atomic-shared-swap!
   actor-spawn actor-send! actor-ask!)
 
@@ -364,3 +364,80 @@
     (match #,@mode-stxs #,(cadr bind)
       [#,(car bind) #,@(cdr rest) (void)]
       [_ (void)])))
+
+(begin-for-syntax
+  (define (expand-for-slice/vec who vec? stx)
+    (define (kw=? s kw) (and (syntax? s) (eq? (syntax-e s) kw)))
+    (define lst (syntax->list stx))
+    (unless (and lst (>= (length lst) 3))
+      (raise-syntax-error who (format "expected `(~a [#:label lbl] [#:mut] ([...]) body ...)`" who) stx))
+    (define-values (mut? lbl-stx rest)
+      (let loop ([xs (cdr lst)] [m? #f] [lbl #f])
+        (cond
+          [(and (pair? xs) (kw=? (car xs) '#:mut))
+           (loop (cdr xs) #t lbl)]
+          [(and (pair? xs) (kw=? (car xs) '#:label))
+           (unless (and (pair? (cdr xs)) (identifier? (cadr xs)))
+             (raise-syntax-error who (format "`~a #:label` expects a symbol" who) stx (car xs)))
+           (loop (cddr xs) m? (cadr xs))]
+          [else (values m? lbl xs)])))
+    (when (< (length rest) 2)
+      (raise-syntax-error who (format "`~a` expects binding list and body" who) stx))
+    (define binds (syntax->list (car rest)))
+    (unless (and binds (= (length binds) 1))
+      (raise-syntax-error who (format "`~a` expects exactly 1 binding" who) stx (car rest)))
+    (define bl (syntax->list (car binds)))
+    (unless bl
+      (raise-syntax-error who (format "malformed `~a` binding" who) stx (car binds)))
+    (define body-stxs (cdr rest))
+    (define-values (idx-id elem-id slice-stx len-stx vec-stx)
+      (cond
+        [vec?
+         (define s-id (generate-temporary 'fv_s))
+         (define n-id (generate-temporary 'fv_n))
+         (case (length bl)
+           [(2) (values (generate-temporary 'fv_i) (car bl) s-id n-id (cadr bl))]
+           [(3) (values (car bl) (cadr bl) s-id n-id (caddr bl))]
+           [else (raise-syntax-error who "`for-vec` expects `([elem v])` or `([i elem v])`" stx (car binds))])]
+        [else
+         (case (length bl)
+           [(3) (values (generate-temporary 'fs_i) (car bl) (cadr bl) (caddr bl) #f)]
+           [(4) (values (car bl) (cadr bl) (caddr bl) (cadddr bl) #f)]
+           [else (raise-syntax-error who "`for-slice` expects `([elem s n])` or `([i elem s n])`" stx (car binds))])]))
+    (define n-tmp (generate-temporary 'fs_n))
+    (define i-var (generate-temporary 'fs_idx))
+    (define elem-lv
+      (if mut?
+          (quasisyntax/loc stx (let-view #:mut ([#,elem-id (slice-at #,slice-stx #,idx-id)]) #,@body-stxs))
+          (quasisyntax/loc stx (let-view ([#,elem-id (slice-at #,slice-stx #,idx-id)]) #,@body-stxs))))
+    (define recur-stx
+      (if lbl-stx
+          (quasisyntax/loc stx (recur #,lbl-stx))
+          (quasisyntax/loc stx (recur))))
+    (define loop-hdr (if lbl-stx (list lbl-stx #'()) (list #'())))
+    (define core-loop
+      (quasisyntax/loc stx
+        (let ([#,n-tmp : u64 #,len-stx])
+          (var ([#,i-var : u64 0])
+            (loop #,@loop-hdr
+              (let ([#,idx-id #,i-var])
+                (when (< #,idx-id #,n-tmp)
+                  (set! #,i-var (+! #,idx-id 1))
+                  #,elem-lv
+                  #,recur-stx)))))))
+    (if vec-stx
+        (let ([view-id (datum->syntax stx (if mut? 'vec-mut-slice 'vec-slice) stx)])
+          (if mut?
+              (quasisyntax/loc stx
+                (let-view #:mut ([(#,slice-stx #,len-stx) (#,view-id #,vec-stx)])
+                  #,core-loop))
+              (quasisyntax/loc stx
+                (let-view ([(#,slice-stx #,len-stx) (#,view-id #,vec-stx)])
+                  #,core-loop))))
+        core-loop)))
+
+(define-syntax (for-slice stx)
+  (expand-for-slice/vec 'for-slice #f stx))
+
+(define-syntax (for-vec stx)
+  (expand-for-slice/vec 'for-vec #t stx))

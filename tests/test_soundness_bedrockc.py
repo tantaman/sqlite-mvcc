@@ -316,14 +316,14 @@ try:
 """, "an aborting callback still satisfies a concrete result type", build=True)
 
     check_error(tmp, "neg_extarg_copy.rkt", """#lang bedrock
-(require sqlite/ext-abi)
+(require sqlite/ext-abi/ext-abi)
 (define-fn (copy [s : (Ref (Slice ExtArg n))] [n : u64]) -> ExtArg
   #:requires (> n 0)
   (slice-ref s 0))
 """, "extension inputs cannot escape their borrowed slice", expect_substrings=["cannot copy resource"])
 
     check_error(tmp, "neg_extarg_resize.rkt", """#lang bedrock
-(require sqlite/ext-abi)
+(require sqlite/ext-abi/ext-abi)
 (define-fn (bad [a : (Mut ExtArg)]) -> Unit
   (set-field! a len 100))
 """, "extension inputs cannot be resized by their callers", expect_substrings=["foreign #:drop"])
@@ -1546,6 +1546,60 @@ int main(int argc, char **argv) {
 #lang bedrock
 (define-fn (f [cb : (CFn ((Box u64)) -> Unit)]) -> Unit (void))
 """, "7h.6 CFn rejecting non-C-ABI Box parameter type", expect_substrings=["C-ABI"])
+
+    # 7i. Sibling #:call handler capture aliasing & deduplication (no unsound noalias/readonly)
+    cap_ok, cap_o, _ = check_ok(tmp, "s7i_cap_alias.rkt", """#lang bedrock
+(define-effect (SetFlag [v : i32]) -> Unit #:call)
+(define-effect (GetFlag) -> i32 #:call)
+
+(define-fn (helper [n : i32]) -> i32
+  #:effects (SetFlag GetFlag)
+  #:inline never
+  (let ([a (perform GetFlag)])
+    (perform SetFlag (+ a n))
+    (perform GetFlag)))
+
+(define-fn (rec_sum [n : i32]) -> i32
+  #:effects (SetFlag GetFlag)
+  #:inline never
+  (if (<= n 0)
+      (perform GetFlag)
+      (begin
+        (perform SetFlag (+ (perform GetFlag) n))
+        (rec_sum (- n 1)))))
+
+(export-c (test_cap_alias [n : i32]) -> i32
+  (var [flag : i32 10])
+  (handle
+    (helper n)
+    [(SetFlag v) (set! flag v)]
+    [(GetFlag) flag]))
+
+(export-c (test_cap_rec [n : i32]) -> i32
+  (var [flag : i32 0])
+  (handle
+    (rec_sum n)
+    [(SetFlag v) (set! flag v)]
+    [(GetFlag) flag]))
+""", "7i.1 sibling Mut+Ref #:call handler capture aliasing builds", build=True)
+    if cap_ok:
+        cap_drv = os.path.join(tmp, "s7i_drv.c")
+        cap_bin = os.path.join(tmp, "s7i_bin")
+        with open(cap_drv, "w") as f:
+            f.write("""#include <stdint.h>
+extern int32_t test_cap_alias(int32_t);
+extern int32_t test_cap_rec(int32_t);
+int main(void) {
+    if (test_cap_alias(5) != 15) return 1;
+    if (test_cap_rec(10) != 55) return 2;
+    return 0;
+}
+""")
+        rc, _, err = run_cmd(["clang", "-O2", cap_drv, cap_o, "-o", cap_bin])
+        record("7i.2 sibling Mut+Ref #:call handler driver links", rc == 0, err[:200])
+        if rc == 0:
+            rc, _, err = run_cmd([cap_bin])
+            record("7i.3 sibling Mut+Ref #:call handlers observe writes at -O2", rc == 0, f"rc={rc} {err[:200]}")
 
 finally:
     shutil.rmtree(tmp, ignore_errors=True)

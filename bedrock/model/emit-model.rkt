@@ -1615,6 +1615,10 @@
     [(atomic-store!) #`(br:atomic-store! #,(ea 0) #,(ea 1))]
     [(atomic-fetch-add!) #`(br:atomic-fetch-add! #,(ea 0) #,(ea 1))]
     [(atomic-fetch-sub!) #`(br:atomic-fetch-sub! #,(ea 0) #,(ea 1))]
+    [(atomic-fetch-or!) #`(br:atomic-fetch-or! #,(ea 0) #,(ea 1))]
+    [(atomic-fetch-and!) #`(br:atomic-fetch-and! #,(ea 0) #,(ea 1))]
+    [(atomic-fetch-xor!) #`(br:atomic-fetch-xor! #,(ea 0) #,(ea 1))]
+    [(atomic-swap!) #`(br:atomic-swap! #,(ea 0) #,(ea 1))]
     [(atomic-cas!) #`(br:atomic-cas! #,(ea 0) #,(ea 1) #,(ea 2))]
     [(atomic-ptr-new) #`(br:atomic-ptr-new #,(ea 0))]
     [(atomic-ptr-load) #`(br:atomic-ptr-load #,(ea 0))]
@@ -1798,6 +1802,9 @@
                       (top-id ectx (k-ref-name gref))
                       #`(br:get-imported #,(quote-datum (k-ref-mod-path gref))
                                          #,(quote-datum (k-ref-name gref))))
+                  #f)]
+         [(v-slice-lit bs)
+          (values #`(br:slice-of-bytes #,(quote-datum bs))
                   #f)]
          [_ (error 'emit-model "unsupported view form: ~v" view)]))
      (define body-env (lex-bind lenv vname vid #:mut? is-mut-cell?))

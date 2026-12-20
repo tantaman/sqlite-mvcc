@@ -11,7 +11,7 @@
 ;; and `raft/runtime.c` + `raft/s3_http_client.c`.
 
 (require bedrock/std/vec
-         "../sqlite/bytes.rkt"
+         "../sqlite/common/bytes.rkt"
          "types.rkt"
          "codec.rkt"
          "consensus.rkt"

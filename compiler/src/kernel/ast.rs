@@ -1014,6 +1014,8 @@ pub enum ViewExpr {
     InDeref(Box<Expr>),
     MaybeUninitDeref(Box<Expr>),
     StaticRef(KRef),
+    /// Read-only `.rodata` byte-slice literal (`(slice-lit "...")` / `(slice-lit #"...")`).
+    SliceLit(Vec<u8>),
     /// Internal specialized-only borrowed alias created when inlining `define-view`s.
     Alias(Box<Expr>),
 }
@@ -1454,6 +1456,9 @@ pub fn cpu_features_to_llvm_string(names: &[String]) -> String {
 #[derive(Clone, Debug)]
 pub struct ModuleArtifact {
     pub mod_path: String,
+    pub pkg_name: Option<String>,
+    pub opaque_types: std::collections::HashSet<String>,
+    pub public_effects: std::collections::HashSet<String>,
     pub imports: Vec<String>,
     pub provides: Vec<String>, // empty + provide_all=true means all-defined-out
     pub provide_all: bool,

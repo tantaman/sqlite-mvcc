@@ -1,6 +1,6 @@
 # WebAssembly & Browser Runtime
 
-MVCC SQLite (`sqlite_mvcc.wasm`) compiles from the same `#lang bedrock` and `#lang bedrock/abi` sources to freestanding **`wasm32`** binaries (no `libc` or Emscripten runtime required), with SIMD128 and bulk-memory support enabled.
+MVCC SQLite (`sqlite_mvcc.wasm`) compiles from `#lang bedrock` sources to freestanding **`wasm32`** binaries (no `libc` or Emscripten runtime required), with SIMD128 and bulk-memory support enabled.
 
 ## Prerequisites
 

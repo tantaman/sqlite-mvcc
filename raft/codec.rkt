@@ -9,8 +9,8 @@
 ;;      (for strict fencing verification on S3 HTTP 412 CAS conflicts)
 
 (require bedrock/std/vec
-         "../sqlite/bytes.rkt"
-         "../sqlite/crc32.rkt"
+         "../sqlite/common/bytes.rkt"
+         "../sqlite/common/crc32.rkt"
          "types.rkt")
 
 (provide

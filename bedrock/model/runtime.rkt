@@ -106,6 +106,7 @@
  br:array-ref
  br:array-set!
  br:array-as-slice
+ br:slice-of-bytes
  (struct-out br:slice)
  br:ensure-slice
  br:bytes->slice
@@ -179,6 +180,10 @@
  br:atomic-store!
  br:atomic-fetch-add!
  br:atomic-fetch-sub!
+ br:atomic-fetch-or!
+ br:atomic-fetch-and!
+ br:atomic-fetch-xor!
+ br:atomic-swap!
  br:atomic-cas!
  br:atomic-ptr-new
  br:atomic-ptr-load
@@ -1155,6 +1160,9 @@
   (define vec (br:array-values arr))
   (br:slice vec 0 (vector-length vec) #f))
 
+(define (br:slice-of-bytes bs)
+  (br:slice bs 0 (bytes-length bs) #f))
+
 ;; --- Bounds-Checked Slices ---
 
 ;; backing : (or/c bytes? vector?)
@@ -1989,6 +1997,38 @@
     (br:trap 'type-mismatch (format "atomic-fetch-sub! expected AtomicU64, got ~v" obj)))
   (define old (br:atomic-u64-val obj))
   (set-br:atomic-u64-val! obj (br:int-sub old delta 64 #f))
+  old)
+
+(define (br:atomic-fetch-or! a mask)
+  (define obj (br:read-val a))
+  (unless (br:atomic-u64? obj)
+    (br:trap 'type-mismatch (format "atomic-fetch-or! expected AtomicU64, got ~v" obj)))
+  (define old (br:atomic-u64-val obj))
+  (set-br:atomic-u64-val! obj (br:wrap-int (bitwise-ior old (br:wrap-int mask 64 #f)) 64 #f))
+  old)
+
+(define (br:atomic-fetch-and! a mask)
+  (define obj (br:read-val a))
+  (unless (br:atomic-u64? obj)
+    (br:trap 'type-mismatch (format "atomic-fetch-and! expected AtomicU64, got ~v" obj)))
+  (define old (br:atomic-u64-val obj))
+  (set-br:atomic-u64-val! obj (br:wrap-int (bitwise-and old (br:wrap-int mask 64 #f)) 64 #f))
+  old)
+
+(define (br:atomic-fetch-xor! a mask)
+  (define obj (br:read-val a))
+  (unless (br:atomic-u64? obj)
+    (br:trap 'type-mismatch (format "atomic-fetch-xor! expected AtomicU64, got ~v" obj)))
+  (define old (br:atomic-u64-val obj))
+  (set-br:atomic-u64-val! obj (br:wrap-int (bitwise-xor old (br:wrap-int mask 64 #f)) 64 #f))
+  old)
+
+(define (br:atomic-swap! a val)
+  (define obj (br:read-val a))
+  (unless (br:atomic-u64? obj)
+    (br:trap 'type-mismatch (format "atomic-swap! expected AtomicU64, got ~v" obj)))
+  (define old (br:atomic-u64-val obj))
+  (set-br:atomic-u64-val! obj (br:wrap-int val 64 #f))
   old)
 
 (define (br:atomic-cas! a expected desired)

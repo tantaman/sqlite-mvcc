@@ -393,6 +393,9 @@ impl CoreAtomicOrder {
 pub enum CoreAtomicRmwOp {
     Add,
     Sub,
+    Or,
+    And,
+    Xor,
 }
 
 #[derive(Clone, Debug)]

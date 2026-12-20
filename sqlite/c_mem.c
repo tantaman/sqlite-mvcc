@@ -2043,6 +2043,7 @@ int32_t sqlite_shm_is_valid(int64_t handle) {
  * Full builds pass `--extra-c sqlite/s3_store.c`, whose strong definitions override these.
  * ============================================================================ */
 
+#ifndef SQLITE_NO_OBJ_WEAK_STUBS
 #if defined(__GNUC__) || defined(__clang__)
 #define SQLITE_OBJ_WEAK __attribute__((weak))
 #else
@@ -2193,3 +2194,4 @@ SQLITE_OBJ_WEAK int64_t sqlite_obj_begin_delete_meta(int64_t handle,
 SQLITE_OBJ_WEAK uint64_t sqlite_obj_mono_ms(void) { return 0; }
 SQLITE_OBJ_WEAK uint64_t sqlite_obj_wall_ms(void) { return 0; }
 SQLITE_OBJ_WEAK uint64_t sqlite_obj_rand_u64(void) { return 1; }
+#endif /* !SQLITE_NO_OBJ_WEAK_STUBS */

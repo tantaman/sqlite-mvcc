@@ -222,4 +222,4 @@ make test-fts test-vec test-vec-ivf test-hybrid-phase4 test-hybrid-torture \
 ./build/test_alter_and_types
 ```
 
-`tests/test_vec_ivf.c` verifies **1.000 Recall@10** on 1,000 × 64D clustered vectors with **0 SSI conflicts** across 4 concurrent writers. All safe `#lang bedrock` SQLite (12,825 obligations) and daemon (1,495 obligations) modules pass Z3 `QF_BV` proof verification (`trapped: 0` at `--rlimit 500000`) with 0 `unsafe` / `import-c` occurrences in CI.
+`tests/test_vec_ivf.c` verifies **1.000 Recall@10** on 1,000 × 64D clustered vectors with **0 SSI conflicts** across 4 concurrent writers. All safe `#lang bedrock` SQLite (21,448 obligations), S3 runtime (1,635 obligations), and daemon (1,870 obligations) modules pass Z3 `QF_BV` proof verification (`trapped: 0` at `--rlimit 500000`) with 0 `unsafe` / `import-c` occurrences in CI.

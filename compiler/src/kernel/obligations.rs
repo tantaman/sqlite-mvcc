@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use crate::kernel::ast::*;
 use crate::kernel::elaborate::{CheckEnv, FnCalleeDecl};
 use crate::kernel::parse::ParsedModule;
+use crate::kernel::smt::tier1_filter_proven;
 use crate::sexpr::Loc;
 
 fn drop_facts_mentioning(facts: &[Ip], names: &HashSet<String>) -> Vec<Ip> {
@@ -2155,7 +2156,7 @@ impl<'a> OblGen<'a> {
                     | ViewExpr::InDeref(t)
                     | ViewExpr::MaybeUninitDeref(t)
                     | ViewExpr::Alias(t) => self.walk_expr(t, ctx, &[]),
-                    ViewExpr::StaticRef(_) => {}
+                    ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => {}
                     ViewExpr::SliceAt(t, idx) => {
                         self.walk_expr(t, ctx, &[]);
                         self.walk_expr(idx, ctx, &[]);
@@ -2493,6 +2494,11 @@ impl<'a> OblGen<'a> {
                 }
                 if let Some(inv) = invariant {
                     c = c.add_facts(vec![inv.clone()]);
+                } else {
+                    let inferred = self.infer_loop_invariants(label, bindings, body, ctx, &c);
+                    if !inferred.is_empty() {
+                        c = c.add_facts(inferred);
+                    }
                 }
                 self.walk_expr(body, &c, check_ensures);
                 self.emit_type_slice_agreement(
@@ -2661,6 +2667,564 @@ impl<'a> OblGen<'a> {
                 self.check_tail_ensures(e, ctx, check_ensures);
             }
         }
+    }
+
+    /// Sound, self-verifying Tier-1 loop invariant inference (Houdini fixed point).
+    /// Runs only when a `loop` has no explicit `#:invariant`, never invokes Z3, and
+    /// never emits user-facing obligations: only candidates proven in Tier-1 at entry
+    /// AND preserved at every `recur` targeting this loop are returned.
+    fn infer_loop_invariants(
+        &self,
+        loop_label: &Option<String>,
+        bindings: &[LetBinding],
+        body: &Expr,
+        entry_ctx: &OblCtx,
+        body_ctx: &OblCtx,
+    ) -> Vec<Ip> {
+        let mut int_binds: Vec<(usize, String, u32, bool, Option<Ix>)> = Vec::new();
+        let mut loop_var_set: HashSet<String> = HashSet::new();
+        for (idx, b) in bindings.iter().enumerate() {
+            loop_var_set.insert(b.name.clone());
+            let bty = b.ty_ann.clone().unwrap_or_else(|| b.init.ty_ref().clone());
+            if b.mode == Mode::Owned {
+                if let Type::Int(w, s) = bty {
+                    let init_ix = self.expr_to_ix(&b.init, &entry_ctx.immut_vars);
+                    int_binds.push((idx, b.name.clone(), w, s, init_ix));
+                }
+            }
+        }
+        if int_binds.is_empty() || int_binds.len() > 6 {
+            return Vec::new();
+        }
+
+        const MAX_CANDS: usize = 16;
+        const MAX_RECURS: usize = 12;
+        const MAX_NODES: usize = 256;
+
+        let mut candidates: Vec<Ip> = Vec::new();
+        let mut push_cand = |ip: Ip| {
+            if candidates.len() < MAX_CANDS && !candidates.contains(&ip) {
+                candidates.push(ip);
+            }
+        };
+
+        // Init-derived bounds (`(<= i init)` for decrementing loops, `(<= init i)` for offset loops)
+        for &(_, ref nm, w, s, ref init_ix) in &int_binds {
+            let vix = Ix::Var(nm.clone(), w, s);
+            if s {
+                push_cand(Ip::Cmp(IxCmpOp::Ge, vix.clone(), Ix::Lit(0, w), true));
+            }
+            if let Some(ix) = init_ix {
+                if !ix.mentions_any(&loop_var_set) {
+                    push_cand(Ip::Cmp(IxCmpOp::Le, vix.clone(), ix.clone(), s));
+                    if !matches!(ix, Ix::Lit(0, _)) {
+                        push_cand(Ip::Cmp(IxCmpOp::Le, ix.clone(), vix.clone(), s));
+                    }
+                }
+            }
+        }
+        // Pairwise bounds between same-typed loop counters (e.g. filter/compact `(<= w i)`)
+        if int_binds.len() <= 6 {
+            for a in 0..int_binds.len() {
+                for b in 0..int_binds.len() {
+                    if a == b {
+                        continue;
+                    }
+                    let (_, ref na, wa, sa, _) = int_binds[a];
+                    let (_, ref nb, wb, sb, _) = int_binds[b];
+                    if wa == wb && sa == sb {
+                        push_cand(Ip::Cmp(
+                            IxCmpOp::Le,
+                            Ix::Var(na.clone(), wa, sa),
+                            Ix::Var(nb.clone(), wb, sb),
+                            sa,
+                        ));
+                    }
+                }
+            }
+        }
+
+        let int_var_names: HashSet<String> = int_binds.iter().map(|x| x.1.clone()).collect();
+        let mut recurs: Vec<(Vec<Ip>, Vec<Option<Ix>>)> = Vec::new();
+        let mut node_budget: usize = MAX_NODES;
+
+        #[allow(clippy::too_many_arguments)]
+        fn collect(
+            this: &OblGen<'_>,
+            e: &Expr,
+            target_label: &Option<String>,
+            shadowed_unnamed: bool,
+            int_binds: &[(usize, String, u32, bool, Option<Ix>)],
+            loop_var_set: &HashSet<String>,
+            int_var_names: &HashSet<String>,
+            immut: &HashMap<String, (u32, bool)>,
+            path_facts: &[Ip],
+            recurs: &mut Vec<(Vec<Ip>, Vec<Option<Ix>>)>,
+            candidates: &mut Vec<Ip>,
+            node_budget: &mut usize,
+        ) -> bool {
+            if *node_budget == 0 {
+                return false;
+            }
+            *node_budget -= 1;
+            let add_guard_cands = |facts: &[Ip], cands: &mut Vec<Ip>| {
+                for f in facts {
+                    if let Ip::Cmp(op, l, r, signed) = f {
+                        let mut add_one = |ip: Ip| {
+                            if cands.len() < MAX_CANDS && !cands.contains(&ip) {
+                                cands.push(ip);
+                            }
+                        };
+                        if let Ix::Var(lv, w, s) = l {
+                            if int_var_names.contains(lv) && !r.mentions_any(loop_var_set) {
+                                match op {
+                                    IxCmpOp::Lt | IxCmpOp::Le | IxCmpOp::Ne => {
+                                        add_one(Ip::Cmp(IxCmpOp::Le, l.clone(), r.clone(), *signed));
+                                        if *s {
+                                            add_one(Ip::Cmp(IxCmpOp::Ge, l.clone(), Ix::Lit(0, *w), true));
+                                        }
+                                    }
+                                    IxCmpOp::Gt | IxCmpOp::Ge => {
+                                        add_one(Ip::Cmp(IxCmpOp::Ge, l.clone(), r.clone(), *signed));
+                                    }
+                                    IxCmpOp::Eq => {}
+                                }
+                            }
+                        } else if let Ix::Var(rv, w, s) = r {
+                            if int_var_names.contains(rv) && !l.mentions_any(loop_var_set) {
+                                match op {
+                                    IxCmpOp::Gt | IxCmpOp::Ge | IxCmpOp::Ne => {
+                                        add_one(Ip::Cmp(IxCmpOp::Le, r.clone(), l.clone(), *signed));
+                                        if *s {
+                                            add_one(Ip::Cmp(IxCmpOp::Ge, r.clone(), Ix::Lit(0, *w), true));
+                                        }
+                                    }
+                                    IxCmpOp::Lt | IxCmpOp::Le => {
+                                        add_one(Ip::Cmp(IxCmpOp::Ge, r.clone(), l.clone(), *signed));
+                                    }
+                                    IxCmpOp::Eq => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+            match &e.kind {
+                ExprKind::Int(_)
+                | ExprKind::Float(_)
+                | ExprKind::Bool(_)
+                | ExprKind::Unit
+                | ExprKind::Var { .. }
+                | ExprKind::Assert(_)
+                | ExprKind::SizeOf(_)
+                | ExprKind::StructMakeNamed { .. }
+                | ExprKind::StaticRef { .. }
+                | ExprKind::TlsGet { .. }
+                | ExprKind::CfnRef { .. } => true,
+
+                ExprKind::Recur { label, args } => {
+                    for a in args {
+                        if !collect(this, a, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget) {
+                            return false;
+                        }
+                    }
+                    let hits_this = match label {
+                        None => !shadowed_unnamed,
+                        Some(rl) => target_label.as_deref() == Some(rl.as_str()),
+                    };
+                    if hits_this {
+                        if recurs.len() >= MAX_RECURS {
+                            return false;
+                        }
+                        let r_args: Vec<Option<Ix>> = int_binds
+                            .iter()
+                            .map(|&(idx, _, _, _, _)| {
+                                args.get(idx).and_then(|a| this.expr_to_ix(a, immut))
+                            })
+                            .collect();
+                        recurs.push((path_facts.to_vec(), r_args));
+                    }
+                    true
+                }
+
+                ExprKind::If { cond, then_br, else_br } => {
+                    if !collect(this, cond, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget) {
+                        return false;
+                    }
+                    let tf = this.expr_to_ip_true(cond, immut);
+                    let ff = this.expr_to_ip_false(cond, immut);
+                    add_guard_cands(&tf, candidates);
+                    add_guard_cands(&ff, candidates);
+                    let mut p_then = path_facts.to_vec();
+                    p_then.extend(tf);
+                    let mut p_else = path_facts.to_vec();
+                    p_else.extend(ff);
+                    collect(this, then_br, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, &p_then, recurs, candidates, node_budget)
+                        && collect(this, else_br, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, &p_else, recurs, candidates, node_budget)
+                }
+
+                ExprKind::Begin(es) => {
+                    let mut pf = path_facts.to_vec();
+                    for cur in es {
+                        if !collect(this, cur, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, &pf, recurs, candidates, node_budget) {
+                            return false;
+                        }
+                        if let ExprKind::If { cond, then_br, else_br } = &cur.kind {
+                            if *then_br.ty_ref() == Type::Never && *else_br.ty_ref() != Type::Never {
+                                let ff = this.expr_to_ip_false(cond, immut);
+                                add_guard_cands(&ff, candidates);
+                                pf.extend(ff);
+                            } else if *else_br.ty_ref() == Type::Never && *then_br.ty_ref() != Type::Never {
+                                let tf = this.expr_to_ip_true(cond, immut);
+                                add_guard_cands(&tf, candidates);
+                                pf.extend(tf);
+                            }
+                        } else if let ExprKind::Assert(pred) = &cur.kind {
+                            pf.push(pred.clone());
+                        }
+                    }
+                    true
+                }
+
+                ExprKind::Let { bindings: lbs, kind, body: lbody, .. } => {
+                    let mut im2 = immut.clone();
+                    let mut pf2 = path_facts.to_vec();
+                    for b in lbs {
+                        if !collect(this, &b.init, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, &im2, &pf2, recurs, candidates, node_budget) {
+                            return false;
+                        }
+                        if loop_var_set.contains(&b.name) {
+                            return false;
+                        }
+                        let bty = b.ty_ann.clone().unwrap_or_else(|| b.init.ty_ref().clone());
+                        if *kind != LetKind::Var && b.mode == Mode::Owned {
+                            if let Type::Int(w, s) = bty {
+                                let init_src = if *kind == LetKind::Parallel { immut } else { &im2 };
+                                if let Some(ix) = this.expr_to_ix(&b.init, init_src) {
+                                    pf2.push(Ip::Cmp(IxCmpOp::Eq, Ix::Var(b.name.clone(), w, s), ix, s));
+                                }
+                                im2.insert(b.name.clone(), (w, s));
+                            } else {
+                                im2.remove(&b.name);
+                            }
+                        } else {
+                            im2.remove(&b.name);
+                        }
+                    }
+                    collect(this, lbody, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, &im2, &pf2, recurs, candidates, node_budget)
+                }
+
+                ExprKind::Loop { label: inner_lbl, bindings: ibs, body: ibody, .. } => {
+                    for b in ibs {
+                        if !collect(this, &b.init, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget) {
+                            return false;
+                        }
+                    }
+                    if target_label.is_some() && inner_lbl == target_label {
+                        return true;
+                    }
+                    let mut im2 = immut.clone();
+                    for b in ibs {
+                        if loop_var_set.contains(&b.name) {
+                            return false;
+                        }
+                        im2.remove(&b.name);
+                    }
+                    collect(this, ibody, target_label, true, int_binds, loop_var_set, int_var_names, &im2, path_facts, recurs, candidates, node_budget)
+                }
+
+                ExprKind::ForIndex { var, bound, body: fbody } => {
+                    if !collect(this, bound, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget) {
+                        return false;
+                    }
+                    if loop_var_set.contains(var) {
+                        return false;
+                    }
+                    let mut im2 = immut.clone();
+                    im2.remove(var);
+                    collect(this, fbody, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, &im2, path_facts, recurs, candidates, node_budget)
+                }
+
+                ExprKind::Match { target, arms, .. } => {
+                    if !collect(this, target, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget) {
+                        return false;
+                    }
+                    for a in arms {
+                        let mut im2 = immut.clone();
+                        for v in &a.vars {
+                            if loop_var_set.contains(v) {
+                                return false;
+                            }
+                            im2.remove(v);
+                        }
+                        if !collect(this, &a.body, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, &im2, path_facts, recurs, candidates, node_budget) {
+                            return false;
+                        }
+                    }
+                    true
+                }
+
+                ExprKind::Switch { target, arms, default } => {
+                    if !collect(this, target, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget) {
+                        return false;
+                    }
+                    for a in arms {
+                        if !collect(this, &a.body, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget) {
+                            return false;
+                        }
+                    }
+                    collect(this, default, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget)
+                }
+
+                ExprKind::LetView { names, view, body: vbody, .. } => {
+                    let ok = match view {
+                        ViewExpr::Field(t, _)
+                        | ViewExpr::ArraySlice(t)
+                        | ViewExpr::BoxDeref(t)
+                        | ViewExpr::SharedDeref(t)
+                        | ViewExpr::InDeref(t)
+                        | ViewExpr::MaybeUninitDeref(t)
+                        | ViewExpr::Alias(t) => collect(this, t, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget),
+                        ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => true,
+                        ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
+                            collect(this, t, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget)
+                                && collect(this, i, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget)
+                        }
+                        ViewExpr::SubSlice(t, s, l) => {
+                            collect(this, t, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget)
+                                && collect(this, s, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget)
+                                && collect(this, l, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget)
+                        }
+                    };
+                    if !ok {
+                        return false;
+                    }
+                    let mut im2 = immut.clone();
+                    for n in names {
+                        if loop_var_set.contains(n) {
+                            return false;
+                        }
+                        im2.remove(n);
+                    }
+                    collect(this, vbody, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, &im2, path_facts, recurs, candidates, node_budget)
+                }
+
+                ExprKind::LetViewCall { args, names, body: vbody, .. } => {
+                    for a in args {
+                        if !collect(this, a, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget) {
+                            return false;
+                        }
+                    }
+                    let mut im2 = immut.clone();
+                    for n in names {
+                        if loop_var_set.contains(n) {
+                            return false;
+                        }
+                        im2.remove(n);
+                    }
+                    collect(this, vbody, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, &im2, path_facts, recurs, candidates, node_budget)
+                }
+
+                ExprKind::ViewJoin { view_body, cont_body, .. } => {
+                    collect(this, view_body, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget)
+                        && collect(this, cont_body, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget)
+                }
+
+                ExprKind::Handle { body: hbody, clauses } => {
+                    if !collect(this, hbody, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget) {
+                        return false;
+                    }
+                    for c in clauses {
+                        let mut im2 = immut.clone();
+                        for v in &c.vars {
+                            if loop_var_set.contains(v) {
+                                return false;
+                            }
+                            im2.remove(v);
+                        }
+                        if !collect(this, &c.body, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, &im2, path_facts, recurs, candidates, node_budget) {
+                            return false;
+                        }
+                    }
+                    true
+                }
+
+                ExprKind::Lambda { .. } => true,
+
+                ExprKind::Call { args, .. }
+                | ExprKind::TailCall { args, .. }
+                | ExprKind::Prim { args, .. }
+                | ExprKind::StructMake { field_exprs: args, .. }
+                | ExprKind::UnionMake { field_exprs: args, .. }
+                | ExprKind::ArrayMake(args)
+                | ExprKind::Perform { args, .. }
+                | ExprKind::ViewYield { args, .. }
+                | ExprKind::ActorSpawn { inits: args, .. } => args.iter().all(|a| {
+                    collect(this, a, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget)
+                }),
+
+                ExprKind::Dispatch { index, args, .. } => {
+                    collect(this, index, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget)
+                        && args.iter().all(|a| {
+                            collect(this, a, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget)
+                        })
+                }
+
+                ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
+                    collect(this, actor, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget)
+                        && args.iter().all(|a| {
+                            collect(this, a, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget)
+                        })
+                }
+
+                ExprKind::Field { target: inner, .. }
+                | ExprKind::ArrayRepeat { val: inner, .. }
+                | ExprKind::Break { expr: inner, .. }
+                | ExprKind::Return(inner)
+                | ExprKind::Unsafe(inner)
+                | ExprKind::WithArena { body: inner, .. }
+                | ExprKind::WithEpoch(inner)
+                | ExprKind::TlsSet { val: inner, .. } => collect(this, inner, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget),
+
+                ExprKind::SetField { target: a, val: b, .. }
+                | ExprKind::ArrayRef { target: a, index: b }
+                | ExprKind::SliceRef { target: a, index: b }
+                | ExprKind::Defer { cleanup: a, body: b } => {
+                    collect(this, a, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget)
+                        && collect(this, b, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget)
+                }
+
+                ExprKind::ArraySet { target, index, val }
+                | ExprKind::SliceSet { target, index, val } => {
+                    collect(this, target, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget)
+                        && collect(this, index, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget)
+                        && collect(this, val, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget)
+                }
+            }
+        }
+
+        if !collect(
+            self,
+            body,
+            loop_label,
+            false,
+            &int_binds,
+            &loop_var_set,
+            &int_var_names,
+            &body_ctx.immut_vars,
+            &[],
+            &mut recurs,
+            &mut candidates,
+            &mut node_budget,
+        ) {
+            return Vec::new();
+        }
+        if candidates.is_empty() || recurs.is_empty() {
+            return Vec::new();
+        }
+
+        // Entry filter: single batched Tier-1 check on entry_ctx.facts.
+        let mut entry_subst: HashMap<String, Ix> = HashMap::new();
+        let mut entry_missing: HashSet<String> = HashSet::new();
+        for &(_, ref nm, _, _, ref init_ix) in &int_binds {
+            match init_ix {
+                Some(ix) => {
+                    entry_subst.insert(nm.clone(), ix.clone());
+                }
+                None => {
+                    entry_missing.insert(nm.clone());
+                }
+            }
+        }
+        let mut eligible: Vec<(Ip, Ip)> = Vec::new();
+        for c in candidates {
+            let mut vs = HashSet::new();
+            c.collect_vars(&mut vs);
+            if !vs.iter().any(|v| entry_missing.contains(v)) {
+                let goal = c.subst_ix(&entry_subst);
+                eligible.push((c, goal));
+            }
+        }
+        let entry_goals: Vec<Ip> = eligible.iter().map(|(_, g)| g.clone()).collect();
+        let entry_ok = tier1_filter_proven(&entry_ctx.facts, &entry_goals);
+        let mut active: Vec<Ip> = eligible
+            .into_iter()
+            .zip(entry_ok)
+            .filter_map(|((c, _), ok)| if ok { Some(c) } else { None })
+            .collect();
+
+        // Houdini fixed point: 1 batched FactIndex build per `recur` per round.
+        loop {
+            if active.is_empty() {
+                break;
+            }
+            let prev_len = active.len();
+            let mut keep = vec![true; active.len()];
+            let active_vars: Vec<HashSet<String>> = active
+                .iter()
+                .map(|c| {
+                    let mut vs = HashSet::new();
+                    c.collect_vars(&mut vs);
+                    vs
+                })
+                .collect();
+            for (r_facts, r_args) in &recurs {
+                let mut check_indices: Vec<usize> = Vec::new();
+                let mut check_goals: Vec<Ip> = Vec::new();
+                for (ci, c) in active.iter().enumerate() {
+                    if !keep[ci] {
+                        continue;
+                    }
+                    let vs = &active_vars[ci];
+                    let mut r_subst: HashMap<String, Ix> = HashMap::new();
+                    let mut ok_args = true;
+                    for (slot_i, &(_, ref nm, _, _, _)) in int_binds.iter().enumerate() {
+                        if vs.contains(nm) {
+                            match &r_args[slot_i] {
+                                Some(ix) => {
+                                    r_subst.insert(nm.clone(), ix.clone());
+                                }
+                                None => {
+                                    ok_args = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !ok_args {
+                        keep[ci] = false;
+                    } else {
+                        check_indices.push(ci);
+                        check_goals.push(c.subst_ix(&r_subst));
+                    }
+                }
+                if !check_goals.is_empty() {
+                    let mut facts =
+                        Vec::with_capacity(body_ctx.facts.len() + active.len() + r_facts.len());
+                    facts.extend(body_ctx.facts.iter().cloned());
+                    facts.extend(active.iter().cloned());
+                    facts.extend(r_facts.iter().cloned());
+                    let res = tier1_filter_proven(&facts, &check_goals);
+                    for (ci, ok) in check_indices.into_iter().zip(res) {
+                        if !ok {
+                            keep[ci] = false;
+                        }
+                    }
+                }
+            }
+            let mut next_active = Vec::with_capacity(active.len());
+            for (c, k) in active.into_iter().zip(keep) {
+                if k {
+                    next_active.push(c);
+                }
+            }
+            active = next_active;
+            if active.len() == prev_len {
+                break;
+            }
+        }
+        active
     }
 }
 

@@ -1,17 +1,23 @@
 /*
- * s3_store.c — Optional async S3 / object-storage backend for lang-maker MVCC SQLite.
+ * s3_store.c — Thin OS/Transport C Shims for Async S3 / Object Storage.
  *
- * Implements:
- *   1. Built-in simulated-latency async in-memory object store (`db_object_store_mem_*`)
- *      with monotonic deadline min-heap timer thread for true parallel latency overlap
- *   2. Built-in async HTTP/1.1 S3 client (poll() reactor, up to 64 concurrent keep-alive
- *      non-blocking sockets, stale-socket retry), delegating SHA-256 / SigV4 / HTTP
- *      response & chunked parsing / URI parsing to 0-unsafe Z3-verified Bedrock
- *      (`sqlite/s3-crypto.rkt`, `sqlite/s3-http.rkt`)
- *   3. Optional dlopen() libcurl async HTTPS S3 client (curl_multi + HTTP/2 multiplexing)
- *   4. Engine-facing async handle (`sqlite_obj_*`) and sharded waiter registry,
- *      delegating ring cache, single-flight map, Tier-2 disk-cache LRU index, and
- *      adaptive sequential readahead to 0-unsafe Z3-verified Bedrock (`sqlite/s3-cache.rkt`)
+ * Pure state machines & data structures live in 0-unsafe Z3-verified `#lang bedrock`
+ * (`sqlite/s3_bridge.rkt` -> `build/s3_runtime.o`):
+ *   - `sqlite/s3-crypto.rkt`   : SHA-256, HMAC-SHA256, AWS SigV4
+ *   - `sqlite/s3-http.rkt`     : HTTP/1.1 streaming response/chunked parser & URI parser
+ *   - `sqlite/s3-cache.rkt`    : O(1) SwissTable ring cache, single-flight, disk LRU, readahead
+ *   - `sqlite/s3-mem.rkt`      : Simulated-latency in-memory object store & `mem://` registry
+ *   - `sqlite/s3-registry.rkt` : Shared client pool, 64-shard `ObjReq` waiter/barrier registry, timer heap
+ *   - `sqlite/s3-runtime.rkt`  : Engine-facing `ObjStore` handle table, key formatting, GC & stats
+ *
+ * This C file keeps ONLY genuine OS/transport primitives:
+ *   1. Portable monotonic clock, condvar timedwait, CSPRNG, non-blocking socket & POSIX disk I/O
+ *   2. AWS SigV4 `gmtime_r` adapter -> Bedrock `bedrock_s3_sigv4_sign`
+ *   3. `g_mem_store_ops` C vtable trampoline -> Bedrock `s3_br_mem_*`
+ *   4. Async HTTP/1.1 TCP `poll()` reactor client (64 keep-alive sockets)
+ *   5. Optional `dlopen("libcurl")` async HTTPS client (`curl_multi`)
+ *   6. Portable background flusher pthread helper (`sqlite_obj_flusher_*`)
+ *   7. Thin `s3_os_*` shims called by `sqlite/s3_bridge.rkt`
  */
 
 #if defined(__linux__)
@@ -30,11 +36,8 @@
 
 #include "s3_store.h"
 
-/* Verified 0-unsafe Bedrock S3 crypto, SigV4, HTTP/1.1, URI & Cache/Readahead
- * (exported from `sqlite/core_bridge.rkt` via `s3-crypto.rkt`, `s3-http.rkt` & `s3-cache.rkt`). */
+/* Verified 0-unsafe Bedrock S3 runtime exports (`sqlite/s3_bridge.rkt` -> `s3_runtime.o`). */
 typedef struct S3HttpRespParser S3HttpRespParser;
-typedef struct S3UriParsed      S3UriParsed;
-typedef struct S3StoreCache     S3StoreCache;
 
 extern int32_t bedrock_s3_canonical_uri(
     const uint8_t *base_path, uint64_t bplen,
@@ -75,65 +78,25 @@ extern int32_t  bedrock_s3_http_resp_is_pristine(const S3HttpRespParser *p);
 extern int32_t  bedrock_s3_http_resp_eof_complete(const S3HttpRespParser *p);
 extern uint64_t bedrock_s3_http_resp_retry_after_ms(const S3HttpRespParser *p);
 
-extern int32_t bedrock_s3_parse_endpoint_url(
-    const uint8_t *url, uint64_t len,
-    int32_t *out_is_https,
-    uint8_t *out_host, uint64_t hcap,
-    int32_t *out_port,
-    uint8_t *out_base_path, uint64_t bpcap);
-
-extern void bedrock_s3_parse_uri_sync_policy(
-    const uint8_t *uri, uint64_t len,
-    uint32_t *out_sync_ms, uint32_t *out_max_stale_ms);
-
-extern void bedrock_s3_parse_uri_commit_policy(
-    const uint8_t *uri, uint64_t len,
-    uint32_t *out_linger_ms, uint32_t *out_flush_ms, uint32_t *out_flush_max_commits);
-
-extern S3UriParsed *bedrock_s3_uri_parse(const uint8_t *uri, uint64_t len);
-extern void         bedrock_s3_uri_free(S3UriParsed *u);
-extern int32_t      bedrock_s3_uri_ok(const S3UriParsed *u);
-extern int32_t      bedrock_s3_uri_is_mem(const S3UriParsed *u);
-extern uint64_t     bedrock_s3_uri_copy_field(const S3UriParsed *u, int32_t field_id,
-                                              uint8_t *dst, uint64_t cap);
-extern void         bedrock_s3_uri_numbers(const S3UriParsed *u,
-                                           uint64_t *out_cache_mb, uint64_t *out_chunk_pages,
-                                           int32_t *out_ps_set, int32_t *out_ps,
-                                           int32_t *out_has_lat, uint64_t *out_lat_us);
-
-extern S3StoreCache *bedrock_s3_cache_new(uint64_t chunk_pages, uint64_t disk_budget_bytes);
-extern void          bedrock_s3_cache_free(S3StoreCache *c);
-extern int32_t       bedrock_s3_cache_ring_contains(const S3StoreCache *c,
-                                                    uint64_t seg_id, uint64_t chunk_idx);
-extern int64_t       bedrock_s3_cache_ring_get_page(S3StoreCache *c,
-                                                    uint64_t seg_id, uint64_t chunk_idx,
-                                                    uint64_t chunk_start_page, uint64_t page_idx,
-                                                    uint8_t *out_buf, uint64_t ocap);
-extern void          bedrock_s3_cache_ring_put(S3StoreCache *c,
-                                               uint64_t seg_id, uint64_t chunk_idx,
-                                               const uint8_t *data, uint64_t dlen);
-extern void          bedrock_s3_cache_ring_evict_seg(S3StoreCache *c, uint64_t seg_id);
-extern uint64_t      bedrock_s3_cache_sf_find(const S3StoreCache *c,
-                                              uint64_t seg_id, uint64_t chunk_idx);
-extern void          bedrock_s3_cache_sf_insert(S3StoreCache *c,
-                                                uint64_t seg_id, uint64_t chunk_idx,
-                                                uint64_t req_tag);
-extern void          bedrock_s3_cache_sf_remove_if(S3StoreCache *c,
-                                                   uint64_t seg_id, uint64_t chunk_idx,
-                                                   uint64_t expected_tag);
-extern void          bedrock_s3_cache_disk_touch(S3StoreCache *c,
-                                                 const uint8_t *fname, uint64_t flen);
-extern uint64_t      bedrock_s3_cache_disk_record_and_evict(S3StoreCache *c,
-                                                            const uint8_t *fname, uint64_t flen,
-                                                            uint64_t size);
-extern uint64_t      bedrock_s3_cache_disk_pop_evicted(S3StoreCache *c,
-                                                       uint8_t *dst, uint64_t cap);
-extern void          bedrock_s3_cache_ra_note_eof(S3StoreCache *c,
-                                                  uint64_t seg_id, uint64_t max_chunk);
-extern uint64_t      bedrock_s3_cache_ra_plan(S3StoreCache *c,
-                                              uint64_t seg_id, uint64_t chunk_idx,
-                                              uint64_t in_flight_ops,
-                                              uint64_t *out_chunks, uint64_t cap);
+/* Bedrock S3 runtime bridge entrypoints (`sqlite/s3_bridge.rkt`) */
+extern int32_t s3_br_mem_get_range(void *mem_ctx, const uint8_t *key, uint64_t klen,
+                                   uint64_t offset, uint64_t length, uint64_t cb_fn, uint64_t cb_ctx);
+extern int32_t s3_br_mem_get_head(void *mem_ctx, const uint8_t *key, uint64_t klen,
+                                  const uint8_t *inm, uint64_t ilen, uint64_t cb_fn, uint64_t cb_ctx);
+extern int32_t s3_br_mem_put(void *mem_ctx, const uint8_t *key, uint64_t klen,
+                             const uint8_t *data, uint64_t dlen, uint64_t cb_fn, uint64_t cb_ctx);
+extern int32_t s3_br_mem_put_cas(void *mem_ctx, const uint8_t *key, uint64_t klen,
+                                 const uint8_t *im, uint64_t ilen, const uint8_t *data, uint64_t dlen,
+                                 uint64_t cb_fn, uint64_t cb_ctx);
+extern int32_t s3_br_mem_delete(void *mem_ctx, const uint8_t *key, uint64_t klen,
+                                uint64_t cb_fn, uint64_t cb_ctx);
+extern void    s3_br_mem_timer_loop(uint64_t mem_id);
+extern void    s3_br_mem_registry_shutdown(void);
+extern void    s3_br_timer_loop(void);
+extern void    s3_br_timer_shutdown(void);
+extern void    s3_br_obj_req_complete(uint64_t req_id, int32_t status,
+                                      const uint8_t *data, uint64_t dlen,
+                                      const uint8_t *etag, uint64_t elen);
 
 #include <ctype.h>
 #include <dirent.h>
@@ -164,21 +127,14 @@ extern uint64_t      bedrock_s3_cache_ra_plan(S3StoreCache *c,
  * Constants
  * ========================================================================= */
 
-#define OBJ_PAGE_SIZE         4096ULL
-#define OBJ_DEFAULT_CHUNKPAGES 16ULL
-#define OBJ_MAX_CHUNKPAGES    256ULL
-#define OBJ_REQ_SHARDS        64U
-#define OBJ_REQ_SHARD_BUCKETS 64U
-#define OBJ_MAX_ETAG_LEN      255U
-#define OBJ_RA_MAX_WINDOW     12U
+#define OBJ_MAX_ETAG_LEN              255U
 
-#define HTTP_MAX_CONNS              64U
-#define HTTP_IDLE_TIMEOUT_NS        (30ULL * 1000000000ULL)
-#define HTTP_REQ_TIMEOUT_NS         (60ULL * 1000000000ULL)
-#define HTTP_MAX_HEADER_BYTES       (64U * 1024U)
-#define HTTP_THROTTLE_MAX_RETRIES   6U
-#define HTTP_THROTTLE_BASE_MS       50ULL
-#define HTTP_THROTTLE_MAX_MS        2000ULL
+#define HTTP_MAX_CONNS                64U
+#define HTTP_IDLE_TIMEOUT_NS          (30ULL * 1000000000ULL)
+#define HTTP_REQ_TIMEOUT_NS           (60ULL * 1000000000ULL)
+#define HTTP_THROTTLE_MAX_RETRIES     6U
+#define HTTP_THROTTLE_BASE_MS         50ULL
+#define HTTP_THROTTLE_MAX_MS          2000ULL
 #define HTTP_THROTTLE_RETRY_AFTER_CAP 5000ULL
 
 /* =========================================================================
@@ -237,16 +193,6 @@ static int s3_strncasecmp(const char *a, const char *b, size_t n) {
     return 0;
 }
 
-static uint64_t s3_fnv1a_64(const void *data, size_t len) {
-    const uint8_t *p = (const uint8_t *)data;
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < len; i++) {
-        h ^= (uint64_t)p[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
-
 static char *s3_strdup_n(const char *s, size_t n) {
     char *out = (char *)malloc(n + 1);
     if (!out) return NULL;
@@ -255,7 +201,7 @@ static char *s3_strdup_n(const char *s, size_t n) {
     return out;
 }
 
-/* Dynamic byte buffer */
+/* Dynamic byte buffer (for HTTP/1.1 & libcurl transport clients) */
 typedef struct S3Buf {
     uint8_t *data;
     size_t   len;
@@ -310,7 +256,7 @@ static int s3_buf_append_char(S3Buf *b, char c) {
     return s3_buf_append(b, &c, 1);
 }
 
-static int s3_mkdir_p(const char *path) {
+static int s3_mkdir_p_cstr(const char *path) {
     if (!path || path[0] == '\0') return -1;
     size_t len = strlen(path);
     char *tmp = s3_strdup_n(path, len);
@@ -362,12 +308,12 @@ typedef struct S3SigV4Input {
     const char    *access_key;
     const char    *secret_key;
     const char    *session_token;
-    const char    *range_hdr;       /* optional, e.g. "bytes=0-65535" */
-    const char    *if_match;        /* optional */
-    const char    *if_none_match;   /* optional, e.g. "*" or "\"etag\"" */
+    const char    *range_hdr;
+    const char    *if_match;
+    const char    *if_none_match;
     const uint8_t *body;
     size_t         body_len;
-    const char    *amz_date_override; /* optional YYYYMMDDTHHMMSSZ for tests */
+    const char    *amz_date_override;
 } S3SigV4Input;
 
 typedef struct S3SigV4Output {
@@ -418,615 +364,54 @@ static int s3_sigv4_sign(const S3SigV4Input *in, S3SigV4Output *out) {
 }
 
 /* =========================================================================
- * 3. Built-in Async Simulated-Latency In-Memory Object Store
+ * 3. `g_mem_store_ops` Vtable Trampoline -> Verified Bedrock (`s3-mem.rkt`)
  * ========================================================================= */
-
-typedef enum MemOpKind {
-    MEM_OP_GET_RANGE = 0,
-    MEM_OP_GET_HEAD  = 1,
-    MEM_OP_PUT       = 2,
-    MEM_OP_PUT_CAS   = 3,
-    MEM_OP_DELETE    = 4
-} MemOpKind;
-
-typedef struct MemObject {
-    char             *key;
-    size_t            key_len;
-    uint8_t          *data;
-    uint64_t          len;
-    char              etag[32];
-    uint64_t          etag_len;
-    struct MemObject *next;
-} MemObject;
-
-typedef struct MemOp {
-    MemOpKind          kind;
-    uint64_t           deadline_ns;
-    uint64_t           submit_seq;
-    char              *key;
-    size_t             key_len;
-    uint64_t           offset;
-    uint64_t           length;
-    uint8_t           *data;
-    uint64_t           data_len;
-    char              *if_match_etag;
-    uint64_t           if_match_len;
-    char              *if_none_match_etag;
-    uint64_t           if_none_match_len;
-    db_obj_complete_cb cb;
-    void              *cb_ctx;
-} MemOp;
-
-typedef struct MemExecResult {
-    int                status;
-    uint8_t           *data;
-    uint64_t           len;
-    char               etag[32];
-    uint64_t           etag_len;
-    db_obj_complete_cb cb;
-    void              *cb_ctx;
-} MemExecResult;
-
-typedef struct MemStore {
-    pthread_mutex_t mu;
-    pthread_cond_t  cv;
-    pthread_t       thread;
-    int             thread_started;
-    int             stop;
-
-    uint64_t        refcount;
-    uint64_t        latency_us;
-    int64_t         fail_after;
-    uint64_t        next_etag_seq;
-    uint64_t        next_submit_seq;
-
-    db_obj_mem_stats stats;
-
-    /* Chained hash table for objects */
-    MemObject     **buckets;
-    size_t          bucket_count;
-    size_t          obj_count;
-
-    /* Binary min-heap ordered by (deadline_ns, submit_seq) */
-    MemOp         **heap;
-    size_t          heap_len;
-    size_t          heap_cap;
-} MemStore;
-
-static void mem_op_free(MemOp *op) {
-    if (!op) return;
-    free(op->key);
-    free(op->data);
-    free(op->if_match_etag);
-    free(op->if_none_match_etag);
-    free(op);
-}
-
-static inline int mem_op_less(const MemOp *a, const MemOp *b) {
-    if (a->deadline_ns != b->deadline_ns) return a->deadline_ns < b->deadline_ns;
-    return a->submit_seq < b->submit_seq;
-}
-
-static int mem_heap_push_locked(MemStore *m, MemOp *op) {
-    if (m->heap_len == m->heap_cap) {
-        size_t ncap = m->heap_cap ? m->heap_cap * 2 : 64;
-        MemOp **nh = (MemOp **)realloc(m->heap, ncap * sizeof(MemOp *));
-        if (!nh) return -1;
-        m->heap = nh;
-        m->heap_cap = ncap;
-    }
-    size_t idx = m->heap_len++;
-    m->heap[idx] = op;
-    while (idx > 0) {
-        size_t parent = (idx - 1) / 2;
-        if (!mem_op_less(m->heap[idx], m->heap[parent])) break;
-        MemOp *tmp = m->heap[parent];
-        m->heap[parent] = m->heap[idx];
-        m->heap[idx] = tmp;
-        idx = parent;
-    }
-    return 0;
-}
-
-static MemOp *mem_heap_pop_locked(MemStore *m) {
-    if (m->heap_len == 0) return NULL;
-    MemOp *top = m->heap[0];
-    m->heap_len--;
-    if (m->heap_len > 0) {
-        m->heap[0] = m->heap[m->heap_len];
-        size_t idx = 0;
-        for (;;) {
-            size_t left = idx * 2 + 1;
-            size_t right = idx * 2 + 2;
-            size_t smallest = idx;
-            if (left < m->heap_len && mem_op_less(m->heap[left], m->heap[smallest])) {
-                smallest = left;
-            }
-            if (right < m->heap_len && mem_op_less(m->heap[right], m->heap[smallest])) {
-                smallest = right;
-            }
-            if (smallest == idx) break;
-            MemOp *tmp = m->heap[idx];
-            m->heap[idx] = m->heap[smallest];
-            m->heap[smallest] = tmp;
-            idx = smallest;
-        }
-    }
-    return top;
-}
-
-static int mem_table_rehash_locked(MemStore *m, size_t new_buckets) {
-    MemObject **nb = (MemObject **)calloc(new_buckets, sizeof(MemObject *));
-    if (!nb) return -1;
-    for (size_t i = 0; i < m->bucket_count; i++) {
-        MemObject *cur = m->buckets[i];
-        while (cur) {
-            MemObject *nxt = cur->next;
-            size_t b = (size_t)(s3_fnv1a_64(cur->key, cur->key_len) & (new_buckets - 1));
-            cur->next = nb[b];
-            nb[b] = cur;
-            cur = nxt;
-        }
-    }
-    free(m->buckets);
-    m->buckets = nb;
-    m->bucket_count = new_buckets;
-    return 0;
-}
-
-static MemObject *mem_find_locked(MemStore *m, const char *key, size_t key_len, size_t *out_bucket) {
-    size_t b = (size_t)(s3_fnv1a_64(key, key_len) & (m->bucket_count - 1));
-    if (out_bucket) *out_bucket = b;
-    for (MemObject *cur = m->buckets[b]; cur; cur = cur->next) {
-        if (cur->key_len == key_len && memcmp(cur->key, key, key_len) == 0) {
-            return cur;
-        }
-    }
-    return NULL;
-}
-
-static int mem_consume_fault_locked(MemStore *m) {
-    if (m->fail_after < 0) return 0;
-    if (m->fail_after == 0) return 1;
-    m->fail_after--;
-    return 0;
-}
-
-static void mem_exec_op_locked(MemStore *m, MemOp *op, MemExecResult *res) {
-    memset(res, 0, sizeof(*res));
-    res->cb = op->cb;
-    res->cb_ctx = op->cb_ctx;
-
-    if (m->stats.active_in_flight > 0) {
-        m->stats.active_in_flight--;
-    }
-
-    if (mem_consume_fault_locked(m)) {
-        res->status = DB_OBJ_ERR;
-        return;
-    }
-
-    size_t b = 0;
-    MemObject *obj = mem_find_locked(m, op->key, op->key_len, &b);
-
-    switch (op->kind) {
-    case MEM_OP_GET_RANGE: {
-        m->stats.gets++;
-        if (!obj) {
-            res->status = DB_OBJ_NOT_FOUND;
-            return;
-        }
-        res->status = DB_OBJ_OK;
-        memcpy(res->etag, obj->etag, (size_t)obj->etag_len + 1);
-        res->etag_len = obj->etag_len;
-        if (op->offset >= obj->len || op->length == 0) {
-            res->data = NULL;
-            res->len = 0;
-            return;
-        }
-        uint64_t avail = obj->len - op->offset;
-        uint64_t take = op->length < avail ? op->length : avail;
-        uint8_t *copy = (uint8_t *)malloc((size_t)(take ? take : 1));
-        if (!copy) {
-            res->status = DB_OBJ_ERR;
-            return;
-        }
-        if (take > 0) memcpy(copy, obj->data + op->offset, (size_t)take);
-        res->data = copy;
-        res->len = take;
-        m->stats.bytes_read += take;
-        return;
-    }
-
-    case MEM_OP_GET_HEAD: {
-        m->stats.gets++;
-        if (!obj) {
-            res->status = DB_OBJ_NOT_FOUND;
-            return;
-        }
-        if (op->if_none_match_etag && op->if_none_match_len > 0 &&
-            obj->etag_len == op->if_none_match_len &&
-            memcmp(obj->etag, op->if_none_match_etag, (size_t)obj->etag_len) == 0) {
-            res->status = DB_OBJ_NOT_MODIFIED;
-            memcpy(res->etag, obj->etag, (size_t)obj->etag_len + 1);
-            res->etag_len = obj->etag_len;
-            return;
-        }
-        res->status = DB_OBJ_OK;
-        memcpy(res->etag, obj->etag, (size_t)obj->etag_len + 1);
-        res->etag_len = obj->etag_len;
-        if (obj->len > 0) {
-            uint8_t *copy = (uint8_t *)malloc((size_t)obj->len);
-            if (!copy) {
-                res->status = DB_OBJ_ERR;
-                return;
-            }
-            memcpy(copy, obj->data, (size_t)obj->len);
-            res->data = copy;
-            res->len = obj->len;
-            m->stats.bytes_read += obj->len;
-        }
-        return;
-    }
-
-    case MEM_OP_PUT: {
-        m->stats.puts++;
-        uint8_t *ndata = NULL;
-        if (op->data_len > 0) {
-            ndata = (uint8_t *)malloc((size_t)op->data_len);
-            if (!ndata) {
-                res->status = DB_OBJ_ERR;
-                return;
-            }
-            memcpy(ndata, op->data, (size_t)op->data_len);
-        }
-        uint64_t seq = ++m->next_etag_seq;
-        char etag_buf[32];
-        int elen = snprintf(etag_buf, sizeof(etag_buf), "e%llu", (unsigned long long)seq);
-
-        if (obj) {
-            free(obj->data);
-            obj->data = ndata;
-            obj->len = op->data_len;
-            memcpy(obj->etag, etag_buf, (size_t)elen + 1);
-            obj->etag_len = (uint64_t)elen;
-        } else {
-            MemObject *nobj = (MemObject *)calloc(1, sizeof(MemObject));
-            if (!nobj) {
-                free(ndata);
-                res->status = DB_OBJ_ERR;
-                return;
-            }
-            nobj->key = s3_strdup_n(op->key, op->key_len);
-            if (!nobj->key) {
-                free(ndata);
-                free(nobj);
-                res->status = DB_OBJ_ERR;
-                return;
-            }
-            nobj->key_len = op->key_len;
-            nobj->data = ndata;
-            nobj->len = op->data_len;
-            memcpy(nobj->etag, etag_buf, (size_t)elen + 1);
-            nobj->etag_len = (uint64_t)elen;
-            nobj->next = m->buckets[b];
-            m->buckets[b] = nobj;
-            m->obj_count++;
-            if (m->obj_count > m->bucket_count * 2) {
-                (void)mem_table_rehash_locked(m, m->bucket_count * 2);
-            }
-        }
-        m->stats.bytes_written += op->data_len;
-        res->status = DB_OBJ_OK;
-        memcpy(res->etag, etag_buf, (size_t)elen + 1);
-        res->etag_len = (uint64_t)elen;
-        return;
-    }
-
-    case MEM_OP_PUT_CAS: {
-        m->stats.cas_puts++;
-        if (op->if_match_etag == NULL || op->if_match_len == 0) {
-            /* If-None-Match: * => must not exist */
-            if (obj != NULL) {
-                m->stats.cas_conflicts++;
-                res->status = DB_OBJ_CAS_CONFLICT;
-                return;
-            }
-        } else {
-            /* If-Match: <etag> => must exist and match exactly */
-            if (obj == NULL ||
-                obj->etag_len != op->if_match_len ||
-                memcmp(obj->etag, op->if_match_etag, (size_t)op->if_match_len) != 0) {
-                m->stats.cas_conflicts++;
-                res->status = DB_OBJ_CAS_CONFLICT;
-                return;
-            }
-        }
-
-        uint8_t *ndata = NULL;
-        if (op->data_len > 0) {
-            ndata = (uint8_t *)malloc((size_t)op->data_len);
-            if (!ndata) {
-                res->status = DB_OBJ_ERR;
-                return;
-            }
-            memcpy(ndata, op->data, (size_t)op->data_len);
-        }
-        uint64_t seq = ++m->next_etag_seq;
-        char etag_buf[32];
-        int elen = snprintf(etag_buf, sizeof(etag_buf), "e%llu", (unsigned long long)seq);
-
-        if (obj) {
-            free(obj->data);
-            obj->data = ndata;
-            obj->len = op->data_len;
-            memcpy(obj->etag, etag_buf, (size_t)elen + 1);
-            obj->etag_len = (uint64_t)elen;
-        } else {
-            MemObject *nobj = (MemObject *)calloc(1, sizeof(MemObject));
-            if (!nobj) {
-                free(ndata);
-                res->status = DB_OBJ_ERR;
-                return;
-            }
-            nobj->key = s3_strdup_n(op->key, op->key_len);
-            if (!nobj->key) {
-                free(ndata);
-                free(nobj);
-                res->status = DB_OBJ_ERR;
-                return;
-            }
-            nobj->key_len = op->key_len;
-            nobj->data = ndata;
-            nobj->len = op->data_len;
-            memcpy(nobj->etag, etag_buf, (size_t)elen + 1);
-            nobj->etag_len = (uint64_t)elen;
-            nobj->next = m->buckets[b];
-            m->buckets[b] = nobj;
-            m->obj_count++;
-            if (m->obj_count > m->bucket_count * 2) {
-                (void)mem_table_rehash_locked(m, m->bucket_count * 2);
-            }
-        }
-        m->stats.bytes_written += op->data_len;
-        res->status = DB_OBJ_OK;
-        memcpy(res->etag, etag_buf, (size_t)elen + 1);
-        res->etag_len = (uint64_t)elen;
-        return;
-    }
-
-    case MEM_OP_DELETE: {
-        m->stats.deletes++;
-        MemObject **pp = &m->buckets[b];
-        while (*pp) {
-            MemObject *cur = *pp;
-            if (cur->key_len == op->key_len && memcmp(cur->key, op->key, op->key_len) == 0) {
-                *pp = cur->next;
-                free(cur->key);
-                free(cur->data);
-                free(cur);
-                m->obj_count--;
-                break;
-            }
-            pp = &cur->next;
-        }
-        res->status = DB_OBJ_OK;
-        return;
-    }
-    }
-}
-
-static void *mem_timer_thread(void *arg) {
-    MemStore *m = (MemStore *)arg;
-    MemExecResult *batch = NULL;
-    size_t batch_cap = 0;
-
-    pthread_mutex_lock(&m->mu);
-    for (;;) {
-        while (!m->stop && m->heap_len == 0) {
-            pthread_cond_wait(&m->cv, &m->mu);
-        }
-        if (m->stop) break;
-
-        uint64_t now = s3_mono_ns();
-        uint64_t earliest = m->heap[0]->deadline_ns;
-        if (earliest > now) {
-            (void)s3_cond_timedwait_mono(&m->cv, &m->mu, earliest);
-            continue;
-        }
-
-        size_t batch_len = 0;
-        while (m->heap_len > 0 && m->heap[0]->deadline_ns <= now) {
-            if (batch_len == batch_cap) {
-                size_t ncap = batch_cap ? batch_cap * 2 : 64;
-                MemExecResult *nb = (MemExecResult *)realloc(batch, ncap * sizeof(MemExecResult));
-                if (!nb) break;
-                batch = nb;
-                batch_cap = ncap;
-            }
-            MemOp *op = mem_heap_pop_locked(m);
-            mem_exec_op_locked(m, op, &batch[batch_len++]);
-            mem_op_free(op);
-        }
-
-        pthread_mutex_unlock(&m->mu);
-        for (size_t i = 0; i < batch_len; i++) {
-            MemExecResult *r = &batch[i];
-            if (r->cb) {
-                r->cb(r->cb_ctx, r->status, r->data, r->len,
-                      r->etag_len ? r->etag : NULL, r->etag_len);
-            }
-            free(r->data);
-        }
-        pthread_mutex_lock(&m->mu);
-    }
-    pthread_mutex_unlock(&m->mu);
-    free(batch);
-    return NULL;
-}
-
-static int mem_submit_op(MemStore *m, MemOp *op) {
-    if (!m || !op) {
-        mem_op_free(op);
-        return DB_OBJ_ERR;
-    }
-
-    pthread_mutex_lock(&m->mu);
-    if (m->stop) {
-        pthread_mutex_unlock(&m->mu);
-        mem_op_free(op);
-        return DB_OBJ_ERR;
-    }
-
-    m->stats.active_in_flight++;
-    if (m->stats.active_in_flight > m->stats.peak_in_flight) {
-        m->stats.peak_in_flight = m->stats.active_in_flight;
-    }
-
-    /* Direct execution fast path when latency_us == 0 and no queued delayed ops */
-    if (m->latency_us == 0 && m->heap_len == 0) {
-        MemExecResult res;
-        mem_exec_op_locked(m, op, &res);
-        pthread_mutex_unlock(&m->mu);
-        mem_op_free(op);
-        if (res.cb) {
-            res.cb(res.cb_ctx, res.status, res.data, res.len,
-                   res.etag_len ? res.etag : NULL, res.etag_len);
-        }
-        free(res.data);
-        return DB_OBJ_OK;
-    }
-
-    if (!m->thread_started) {
-        if (pthread_create(&m->thread, NULL, mem_timer_thread, m) != 0) {
-            m->stats.active_in_flight--;
-            pthread_mutex_unlock(&m->mu);
-            mem_op_free(op);
-            return DB_OBJ_ERR;
-        }
-        m->thread_started = 1;
-    }
-
-    op->deadline_ns = s3_mono_ns() + m->latency_us * 1000ULL;
-    op->submit_seq = ++m->next_submit_seq;
-    uint64_t prev_earliest = (m->heap_len > 0) ? m->heap[0]->deadline_ns : UINT64_MAX;
-    if (mem_heap_push_locked(m, op) != 0) {
-        m->stats.active_in_flight--;
-        pthread_mutex_unlock(&m->mu);
-        mem_op_free(op);
-        return DB_OBJ_ERR;
-    }
-    if (op->deadline_ns < prev_earliest) {
-        pthread_cond_signal(&m->cv);
-    }
-    pthread_mutex_unlock(&m->mu);
-    return DB_OBJ_OK;
-}
-
-static MemOp *mem_op_alloc(MemOpKind kind, const char *key,
-                           db_obj_complete_cb cb, void *cb_ctx) {
-    if (!key) return NULL;
-    MemOp *op = (MemOp *)calloc(1, sizeof(MemOp));
-    if (!op) return NULL;
-    op->kind = kind;
-    op->key_len = strlen(key);
-    op->key = s3_strdup_n(key, op->key_len);
-    if (!op->key) {
-        free(op);
-        return NULL;
-    }
-    op->cb = cb;
-    op->cb_ctx = cb_ctx;
-    return op;
-}
 
 static int mem_get_range_async(void *ctx, const char *key, uint64_t offset, uint64_t length,
                                db_obj_complete_cb cb, void *cb_ctx) {
-    MemOp *op = mem_op_alloc(MEM_OP_GET_RANGE, key, cb, cb_ctx);
-    if (!op) return DB_OBJ_ERR;
-    op->offset = offset;
-    op->length = length;
-    return mem_submit_op((MemStore *)ctx, op);
+    if (!key) return DB_OBJ_ERR;
+    return (int)s3_br_mem_get_range(ctx, (const uint8_t *)key, (uint64_t)strlen(key),
+                                    offset, length, (uint64_t)(uintptr_t)cb, (uint64_t)(uintptr_t)cb_ctx);
 }
 
 static int mem_get_head_async(void *ctx, const char *key,
                               db_obj_complete_cb cb, void *cb_ctx) {
-    MemOp *op = mem_op_alloc(MEM_OP_GET_HEAD, key, cb, cb_ctx);
-    if (!op) return DB_OBJ_ERR;
-    return mem_submit_op((MemStore *)ctx, op);
+    if (!key) return DB_OBJ_ERR;
+    return (int)s3_br_mem_get_head(ctx, (const uint8_t *)key, (uint64_t)strlen(key),
+                                   NULL, 0, (uint64_t)(uintptr_t)cb, (uint64_t)(uintptr_t)cb_ctx);
 }
 
 static int mem_get_head_if_none_match_async(void *ctx, const char *key,
                                             const char *if_none_match_etag, uint64_t etag_len,
                                             db_obj_complete_cb cb, void *cb_ctx) {
-    MemOp *op = mem_op_alloc(MEM_OP_GET_HEAD, key, cb, cb_ctx);
-    if (!op) return DB_OBJ_ERR;
-    if (if_none_match_etag && etag_len > 0) {
-        op->if_none_match_etag = s3_strdup_n(if_none_match_etag, (size_t)etag_len);
-        if (!op->if_none_match_etag) {
-            mem_op_free(op);
-            return DB_OBJ_ERR;
-        }
-        op->if_none_match_len = etag_len;
-    }
-    return mem_submit_op((MemStore *)ctx, op);
+    if (!key) return DB_OBJ_ERR;
+    return (int)s3_br_mem_get_head(ctx, (const uint8_t *)key, (uint64_t)strlen(key),
+                                   (const uint8_t *)if_none_match_etag, etag_len,
+                                   (uint64_t)(uintptr_t)cb, (uint64_t)(uintptr_t)cb_ctx);
 }
 
 static int mem_put_async(void *ctx, const char *key, const uint8_t *data, uint64_t len,
                          db_obj_complete_cb cb, void *cb_ctx) {
-    MemOp *op = mem_op_alloc(MEM_OP_PUT, key, cb, cb_ctx);
-    if (!op) return DB_OBJ_ERR;
-    if (len > 0) {
-        if (!data) {
-            mem_op_free(op);
-            return DB_OBJ_ERR;
-        }
-        op->data = (uint8_t *)malloc((size_t)len);
-        if (!op->data) {
-            mem_op_free(op);
-            return DB_OBJ_ERR;
-        }
-        memcpy(op->data, data, (size_t)len);
-        op->data_len = len;
-    }
-    return mem_submit_op((MemStore *)ctx, op);
+    if (!key) return DB_OBJ_ERR;
+    return (int)s3_br_mem_put(ctx, (const uint8_t *)key, (uint64_t)strlen(key),
+                              data, len, (uint64_t)(uintptr_t)cb, (uint64_t)(uintptr_t)cb_ctx);
 }
 
 static int mem_put_cas_async(void *ctx, const char *key,
                              const char *if_match_etag, uint64_t etag_len,
                              const uint8_t *data, uint64_t len,
                              db_obj_complete_cb cb, void *cb_ctx) {
-    MemOp *op = mem_op_alloc(MEM_OP_PUT_CAS, key, cb, cb_ctx);
-    if (!op) return DB_OBJ_ERR;
-    if (if_match_etag && etag_len > 0) {
-        op->if_match_etag = s3_strdup_n(if_match_etag, (size_t)etag_len);
-        if (!op->if_match_etag) {
-            mem_op_free(op);
-            return DB_OBJ_ERR;
-        }
-        op->if_match_len = etag_len;
-    }
-    if (len > 0) {
-        if (!data) {
-            mem_op_free(op);
-            return DB_OBJ_ERR;
-        }
-        op->data = (uint8_t *)malloc((size_t)len);
-        if (!op->data) {
-            mem_op_free(op);
-            return DB_OBJ_ERR;
-        }
-        memcpy(op->data, data, (size_t)len);
-        op->data_len = len;
-    }
-    return mem_submit_op((MemStore *)ctx, op);
+    if (!key) return DB_OBJ_ERR;
+    return (int)s3_br_mem_put_cas(ctx, (const uint8_t *)key, (uint64_t)strlen(key),
+                                  (const uint8_t *)if_match_etag, etag_len,
+                                  data, len, (uint64_t)(uintptr_t)cb, (uint64_t)(uintptr_t)cb_ctx);
 }
 
 static int mem_delete_async(void *ctx, const char *key,
                             db_obj_complete_cb cb, void *cb_ctx) {
-    MemOp *op = mem_op_alloc(MEM_OP_DELETE, key, cb, cb_ctx);
-    if (!op) return DB_OBJ_ERR;
-    return mem_submit_op((MemStore *)ctx, op);
+    if (!key) return DB_OBJ_ERR;
+    return (int)s3_br_mem_delete(ctx, (const uint8_t *)key, (uint64_t)strlen(key),
+                                 (uint64_t)(uintptr_t)cb, (uint64_t)(uintptr_t)cb_ctx);
 }
 
 static const db_object_store_ops g_mem_store_ops = {
@@ -1038,181 +423,6 @@ static const db_object_store_ops g_mem_store_ops = {
     .destroy                      = db_object_store_mem_destroy,
     .get_head_if_none_match_async = mem_get_head_if_none_match_async
 };
-
-void *db_object_store_mem_create(uint64_t latency_us, const db_object_store_ops **out_ops) {
-    MemStore *m = (MemStore *)calloc(1, sizeof(MemStore));
-    if (!m) return NULL;
-    if (pthread_mutex_init(&m->mu, NULL) != 0) {
-        free(m);
-        return NULL;
-    }
-    if (s3_cond_init_mono(&m->cv) != 0) {
-        pthread_mutex_destroy(&m->mu);
-        free(m);
-        return NULL;
-    }
-    m->bucket_count = 256;
-    m->buckets = (MemObject **)calloc(m->bucket_count, sizeof(MemObject *));
-    if (!m->buckets) {
-        pthread_cond_destroy(&m->cv);
-        pthread_mutex_destroy(&m->mu);
-        free(m);
-        return NULL;
-    }
-    m->refcount = 1;
-    m->latency_us = latency_us;
-    m->fail_after = -1;
-    if (out_ops) *out_ops = &g_mem_store_ops;
-    return m;
-}
-
-void db_object_store_mem_retain(void *mem_ctx) {
-    MemStore *m = (MemStore *)mem_ctx;
-    if (!m) return;
-    pthread_mutex_lock(&m->mu);
-    m->refcount++;
-    pthread_mutex_unlock(&m->mu);
-}
-
-void db_object_store_mem_destroy(void *mem_ctx) {
-    MemStore *m = (MemStore *)mem_ctx;
-    if (!m) return;
-
-    pthread_mutex_lock(&m->mu);
-    if (m->refcount > 1) {
-        m->refcount--;
-        pthread_mutex_unlock(&m->mu);
-        return;
-    }
-    m->refcount = 0;
-    m->stop = 1;
-    int join_thread = m->thread_started;
-    pthread_cond_broadcast(&m->cv);
-    pthread_mutex_unlock(&m->mu);
-
-    if (join_thread) {
-        pthread_join(m->thread, NULL);
-    }
-
-    for (size_t i = 0; i < m->heap_len; i++) {
-        mem_op_free(m->heap[i]);
-    }
-    free(m->heap);
-
-    for (size_t i = 0; i < m->bucket_count; i++) {
-        MemObject *cur = m->buckets[i];
-        while (cur) {
-            MemObject *nxt = cur->next;
-            free(cur->key);
-            free(cur->data);
-            free(cur);
-            cur = nxt;
-        }
-    }
-    free(m->buckets);
-
-    pthread_cond_destroy(&m->cv);
-    pthread_mutex_destroy(&m->mu);
-    free(m);
-}
-
-void db_object_store_mem_set_latency(void *mem_ctx, uint64_t latency_us) {
-    MemStore *m = (MemStore *)mem_ctx;
-    if (!m) return;
-    pthread_mutex_lock(&m->mu);
-    m->latency_us = latency_us;
-    pthread_mutex_unlock(&m->mu);
-}
-
-void db_object_store_mem_inject_fail_next(void *mem_ctx, int64_t fail_after) {
-    MemStore *m = (MemStore *)mem_ctx;
-    if (!m) return;
-    pthread_mutex_lock(&m->mu);
-    m->fail_after = fail_after;
-    pthread_mutex_unlock(&m->mu);
-}
-
-void db_object_store_mem_get_stats(void *mem_ctx, db_obj_mem_stats *out) {
-    if (!out) return;
-    memset(out, 0, sizeof(*out));
-    MemStore *m = (MemStore *)mem_ctx;
-    if (!m) return;
-    pthread_mutex_lock(&m->mu);
-    *out = m->stats;
-    pthread_mutex_unlock(&m->mu);
-}
-
-/* Process-global named mem:// bucket registry (cleaned up at exit for ASan/LSan) */
-typedef struct MemRegEntry {
-    char               *name;
-    MemStore           *store;
-    struct MemRegEntry *next;
-} MemRegEntry;
-
-static pthread_mutex_t g_mem_reg_mu = PTHREAD_MUTEX_INITIALIZER;
-static MemRegEntry    *g_mem_reg_head = NULL;
-static int             g_mem_reg_atexit_installed = 0;
-
-static void mem_registry_atexit(void) {
-    pthread_mutex_lock(&g_mem_reg_mu);
-    MemRegEntry *cur = g_mem_reg_head;
-    g_mem_reg_head = NULL;
-    pthread_mutex_unlock(&g_mem_reg_mu);
-    while (cur) {
-        MemRegEntry *nxt = cur->next;
-        free(cur->name);
-        db_object_store_mem_destroy(cur->store);
-        free(cur);
-        cur = nxt;
-    }
-}
-
-static void *mem_registry_open(const char *name, int has_latency, uint64_t latency_us,
-                               const db_object_store_ops **out_ops) {
-    if (!name || name[0] == '\0') return NULL;
-    pthread_mutex_lock(&g_mem_reg_mu);
-    if (!g_mem_reg_atexit_installed) {
-        atexit(mem_registry_atexit);
-        g_mem_reg_atexit_installed = 1;
-    }
-    for (MemRegEntry *e = g_mem_reg_head; e; e = e->next) {
-        if (strcmp(e->name, name) == 0) {
-            db_object_store_mem_retain(e->store);
-            if (has_latency) {
-                db_object_store_mem_set_latency(e->store, latency_us);
-            }
-            if (out_ops) *out_ops = &g_mem_store_ops;
-            MemStore *found = e->store;
-            pthread_mutex_unlock(&g_mem_reg_mu);
-            return found;
-        }
-    }
-    MemStore *ms = (MemStore *)db_object_store_mem_create(has_latency ? latency_us : 0, out_ops);
-    if (!ms) {
-        pthread_mutex_unlock(&g_mem_reg_mu);
-        return NULL;
-    }
-    MemRegEntry *entry = (MemRegEntry *)calloc(1, sizeof(MemRegEntry));
-    if (!entry) {
-        pthread_mutex_unlock(&g_mem_reg_mu);
-        db_object_store_mem_destroy(ms);
-        return NULL;
-    }
-    entry->name = s3_strdup_n(name, strlen(name));
-    if (!entry->name) {
-        free(entry);
-        pthread_mutex_unlock(&g_mem_reg_mu);
-        db_object_store_mem_destroy(ms);
-        return NULL;
-    }
-    entry->store = ms;
-    /* One ref held by registry, one ref returned to caller */
-    db_object_store_mem_retain(ms);
-    entry->next = g_mem_reg_head;
-    g_mem_reg_head = entry;
-    pthread_mutex_unlock(&g_mem_reg_mu);
-    return ms;
-}
 
 /* =========================================================================
  * 4. Shared S3 Endpoint Configuration & Request Builder
@@ -2932,687 +2142,10 @@ static S3CurlClient *s3_curl_client_create(const S3EndpointCfg *cfg) {
     return c;
 }
 
-/* =========================================================================
- * 6b. Refcounted Shared S3 Client Pool (shares 1 HTTP/curl client & thread
- *     across all prefixes targeting the same bucket/endpoint)
- * ========================================================================= */
-
-typedef struct S3SharedClientEntry {
-    S3EndpointCfg               cfg;
-    const db_object_store_ops  *inner_ops;
-    void                       *inner_ctx;
-    uint64_t                    refs;
-    struct S3SharedClientEntry *next;
-} S3SharedClientEntry;
-
-static pthread_mutex_t      g_s3_client_mu   = PTHREAD_MUTEX_INITIALIZER;
-static S3SharedClientEntry *g_s3_client_head = NULL;
-
-static int s3_endpoint_cfg_eq(const S3EndpointCfg *a, const S3EndpointCfg *b) {
-    return a->is_https == b->is_https &&
-           a->path_style == b->path_style &&
-           a->port == b->port &&
-           strcmp(a->host, b->host) == 0 &&
-           strcmp(a->host_hdr, b->host_hdr) == 0 &&
-           strcmp(a->base_path, b->base_path) == 0 &&
-           strcmp(a->bucket, b->bucket) == 0 &&
-           strcmp(a->region, b->region) == 0 &&
-           strcmp(a->access_key, b->access_key) == 0 &&
-           strcmp(a->secret_key, b->secret_key) == 0 &&
-           strcmp(a->session_token, b->session_token) == 0;
-}
-
-static int s3_shared_get_range_async(void *ctx, const char *key, uint64_t offset, uint64_t length,
-                                     db_obj_complete_cb cb, void *cb_ctx) {
-    S3SharedClientEntry *e = (S3SharedClientEntry *)ctx;
-    return e->inner_ops->get_range_async(e->inner_ctx, key, offset, length, cb, cb_ctx);
-}
-
-static int s3_shared_get_head_async(void *ctx, const char *key,
-                                    db_obj_complete_cb cb, void *cb_ctx) {
-    S3SharedClientEntry *e = (S3SharedClientEntry *)ctx;
-    return e->inner_ops->get_head_async(e->inner_ctx, key, cb, cb_ctx);
-}
-
-static int s3_shared_get_head_inm_async(void *ctx, const char *key,
-                                        const char *if_none_match_etag, uint64_t etag_len,
-                                        db_obj_complete_cb cb, void *cb_ctx) {
-    S3SharedClientEntry *e = (S3SharedClientEntry *)ctx;
-    if (e->inner_ops->get_head_if_none_match_async) {
-        return e->inner_ops->get_head_if_none_match_async(
-            e->inner_ctx, key, if_none_match_etag, etag_len, cb, cb_ctx);
-    }
-    return e->inner_ops->get_head_async(e->inner_ctx, key, cb, cb_ctx);
-}
-
-static int s3_shared_put_async(void *ctx, const char *key, const uint8_t *data, uint64_t len,
-                               db_obj_complete_cb cb, void *cb_ctx) {
-    S3SharedClientEntry *e = (S3SharedClientEntry *)ctx;
-    return e->inner_ops->put_async(e->inner_ctx, key, data, len, cb, cb_ctx);
-}
-
-static int s3_shared_put_cas_async(void *ctx, const char *key,
-                                   const char *if_match_etag, uint64_t etag_len,
-                                   const uint8_t *data, uint64_t len,
-                                   db_obj_complete_cb cb, void *cb_ctx) {
-    S3SharedClientEntry *e = (S3SharedClientEntry *)ctx;
-    return e->inner_ops->put_cas_async(e->inner_ctx, key, if_match_etag, etag_len, data, len, cb, cb_ctx);
-}
-
-static int s3_shared_delete_async(void *ctx, const char *key,
-                                  db_obj_complete_cb cb, void *cb_ctx) {
-    S3SharedClientEntry *e = (S3SharedClientEntry *)ctx;
-    return e->inner_ops->delete_async(e->inner_ctx, key, cb, cb_ctx);
-}
-
-static void s3_shared_destroy(void *ctx) {
-    S3SharedClientEntry *e = (S3SharedClientEntry *)ctx;
-    if (!e) return;
-    int do_free = 0;
-    pthread_mutex_lock(&g_s3_client_mu);
-    if (e->refs > 0) e->refs--;
-    if (e->refs == 0) {
-        S3SharedClientEntry **pp = &g_s3_client_head;
-        while (*pp) {
-            if (*pp == e) {
-                *pp = e->next;
-                break;
-            }
-            pp = &(*pp)->next;
-        }
-        do_free = 1;
-    }
-    pthread_mutex_unlock(&g_s3_client_mu);
-    if (do_free) {
-        if (e->inner_ops && e->inner_ops->destroy) {
-            e->inner_ops->destroy(e->inner_ctx);
-        }
-        free(e);
-    }
-}
-
-static const db_object_store_ops g_s3_shared_ops = {
-    .get_range_async              = s3_shared_get_range_async,
-    .get_head_async               = s3_shared_get_head_async,
-    .put_async                    = s3_shared_put_async,
-    .put_cas_async                = s3_shared_put_cas_async,
-    .delete_async                 = s3_shared_delete_async,
-    .destroy                      = s3_shared_destroy,
-    .get_head_if_none_match_async = s3_shared_get_head_inm_async
-};
-
-static S3SharedClientEntry *s3_shared_client_open(const S3EndpointCfg *cfg,
-                                                  const db_object_store_ops **out_ops) {
-    pthread_mutex_lock(&g_s3_client_mu);
-    for (S3SharedClientEntry *it = g_s3_client_head; it; it = it->next) {
-        if (s3_endpoint_cfg_eq(&it->cfg, cfg)) {
-            it->refs++;
-            pthread_mutex_unlock(&g_s3_client_mu);
-            *out_ops = &g_s3_shared_ops;
-            return it;
-        }
-    }
-    pthread_mutex_unlock(&g_s3_client_mu);
-
-    const db_object_store_ops *iops = NULL;
-    void *ictx = NULL;
-    if (cfg->is_https) {
-        ictx = s3_curl_client_create(cfg);
-        iops = &g_s3_curl_ops;
-    } else {
-        ictx = s3_http_client_create(cfg);
-        iops = &g_s3_http_ops;
-    }
-    if (!ictx) return NULL;
-
-    S3SharedClientEntry *ne = (S3SharedClientEntry *)calloc(1, sizeof(S3SharedClientEntry));
-    if (!ne) {
-        if (iops->destroy) iops->destroy(ictx);
-        return NULL;
-    }
-    ne->cfg = *cfg;
-    ne->inner_ops = iops;
-    ne->inner_ctx = ictx;
-    ne->refs = 1;
-
-    pthread_mutex_lock(&g_s3_client_mu);
-    for (S3SharedClientEntry *it = g_s3_client_head; it; it = it->next) {
-        if (s3_endpoint_cfg_eq(&it->cfg, cfg)) {
-            it->refs++;
-            pthread_mutex_unlock(&g_s3_client_mu);
-            if (iops->destroy) iops->destroy(ictx);
-            free(ne);
-            *out_ops = &g_s3_shared_ops;
-            return it;
-        }
-    }
-    ne->next = g_s3_client_head;
-    g_s3_client_head = ne;
-    pthread_mutex_unlock(&g_s3_client_mu);
-    *out_ops = &g_s3_shared_ops;
-    return ne;
-}
-
-uint64_t sqlite_obj_shared_client_count(void) {
-    uint64_t n = 0;
-    pthread_mutex_lock(&g_s3_client_mu);
-    for (S3SharedClientEntry *it = g_s3_client_head; it; it = it->next) {
-        n++;
-    }
-    pthread_mutex_unlock(&g_s3_client_mu);
-    return n;
-}
-
-int32_t sqlite_obj_has_misses(void) { return 0; }
-void    sqlite_obj_clear_misses(void) {}
 
 /* =========================================================================
- * 7. Global Sharded Request & Waiter Registry (`ObjReq`)
+ * 7. Portable Background Flusher Thread Helper
  * ========================================================================= */
-
-typedef struct ObjStore ObjStore;
-
-typedef enum ObjReqKind {
-    REQ_READ_CHUNK = 0,
-    REQ_PUT_SEG,
-    REQ_GET_HEAD,
-    REQ_CAS_HEAD,
-    REQ_DELETE_SEG,
-    REQ_DELETE_META,
-    REQ_BARRIER,
-    REQ_TIMER
-} ObjReqKind;
-
-typedef struct WaiterNode {
-    sqlite_obj_wake_cb cb;
-    void              *ctx;
-    struct WaiterNode *next;
-} WaiterNode;
-
-typedef struct ObjReq {
-    uint64_t          id;
-    ObjReqKind        kind;
-    ObjStore         *store;
-
-    /* Chunk / segment metadata */
-    uint64_t          seg_id;
-    uint64_t          chunk_idx;
-    uint64_t          chunk_start_page;
-    uint64_t          chunk_pages;
-    uint64_t          req_write_len;
-
-    /* Copy of segment payload for warming ring/disk cache on PUT_SEG success */
-    uint8_t          *put_data;
-    uint64_t          put_len;
-
-    /* Protected by g_req_shards[id & (OBJ_REQ_SHARDS - 1)].mu */
-    int               backend_done;
-    int               status;
-    uint32_t          refs;
-    uint32_t          blocking_waiters;
-    uint8_t          *resp_data;
-    uint64_t          resp_len;
-    char              resp_etag[OBJ_MAX_ETAG_LEN + 1];
-    uint64_t          resp_etag_len;
-    WaiterNode       *waiters;
-
-    struct ObjReq    *hash_next;
-} ObjReq;
-
-typedef struct ReqShard {
-    pthread_mutex_t mu;
-    pthread_cond_t  cv;
-    ObjReq         *buckets[OBJ_REQ_SHARD_BUCKETS];
-} ReqShard;
-
-static pthread_once_t   g_reqs_once = PTHREAD_ONCE_INIT;
-static ReqShard         g_req_shards[OBJ_REQ_SHARDS];
-static _Atomic uint64_t g_next_req_id = 1;
-
-static void req_shards_init(void) {
-    for (size_t i = 0; i < OBJ_REQ_SHARDS; i++) {
-        pthread_mutex_init(&g_req_shards[i].mu, NULL);
-        pthread_cond_init(&g_req_shards[i].cv, NULL);
-        memset(g_req_shards[i].buckets, 0, sizeof(g_req_shards[i].buckets));
-    }
-}
-
-static inline ReqShard *req_shard_for(uint64_t req_id) {
-    pthread_once(&g_reqs_once, req_shards_init);
-    return &g_req_shards[req_id & (OBJ_REQ_SHARDS - 1)];
-}
-
-static inline size_t req_bucket_for(uint64_t req_id) {
-    return (size_t)((req_id / OBJ_REQ_SHARDS) & (OBJ_REQ_SHARD_BUCKETS - 1));
-}
-
-static ObjReq *req_find_locked(ReqShard *sh, uint64_t req_id) {
-    size_t b = req_bucket_for(req_id);
-    for (ObjReq *r = sh->buckets[b]; r; r = r->hash_next) {
-        if (r->id == req_id) return r;
-    }
-    return NULL;
-}
-
-static void req_insert_locked(ReqShard *sh, ObjReq *req) {
-    size_t b = req_bucket_for(req->id);
-    req->hash_next = sh->buckets[b];
-    sh->buckets[b] = req;
-}
-
-static void req_remove_locked(ReqShard *sh, ObjReq *req) {
-    size_t b = req_bucket_for(req->id);
-    ObjReq **pp = &sh->buckets[b];
-    while (*pp) {
-        if (*pp == req) {
-            *pp = req->hash_next;
-            req->hash_next = NULL;
-            return;
-        }
-        pp = &(*pp)->hash_next;
-    }
-}
-
-static void obj_req_free(ObjReq *req) {
-    if (!req) return;
-    free(req->put_data);
-    free(req->resp_data);
-    WaiterNode *w = req->waiters;
-    while (w) {
-        WaiterNode *nxt = w->next;
-        free(w);
-        w = nxt;
-    }
-    free(req);
-}
-
-static void obj_req_release_by_id(uint64_t req_id) {
-    if (req_id == 0) return;
-    ReqShard *sh = req_shard_for(req_id);
-    ObjReq *to_free = NULL;
-    pthread_mutex_lock(&sh->mu);
-    ObjReq *req = req_find_locked(sh, req_id);
-    if (req) {
-        if (req->refs > 0) req->refs--;
-        if (req->refs == 0) {
-            req_remove_locked(sh, req);
-            to_free = req;
-        }
-    }
-    pthread_mutex_unlock(&sh->mu);
-    obj_req_free(to_free);
-}
-
-void sqlite_obj_register_waiter(uint64_t req_id, sqlite_obj_wake_cb wake_cb, void *ctx) {
-    if (!wake_cb) return;
-    if (req_id == 0) {
-        wake_cb(ctx, req_id, DB_OBJ_ERR);
-        return;
-    }
-    ReqShard *sh = req_shard_for(req_id);
-    int ready = 0;
-    int64_t st = DB_OBJ_ERR;
-
-    pthread_mutex_lock(&sh->mu);
-    ObjReq *req = req_find_locked(sh, req_id);
-    if (!req) {
-        ready = 1;
-        st = DB_OBJ_ERR;
-    } else if (req->backend_done) {
-        ready = 1;
-        st = (int64_t)req->status;
-    } else {
-        WaiterNode *wn = (WaiterNode *)malloc(sizeof(WaiterNode));
-        if (wn) {
-            wn->cb = wake_cb;
-            wn->ctx = ctx;
-            wn->next = req->waiters;
-            req->waiters = wn;
-        } else {
-            /* OOM fallback: wake immediately with error */
-            ready = 1;
-            st = DB_OBJ_ERR;
-        }
-    }
-    pthread_mutex_unlock(&sh->mu);
-
-    if (ready) {
-        wake_cb(ctx, req_id, st);
-    }
-}
-
-int64_t sqlite_obj_wait_blocking(uint64_t req_id) {
-    if (req_id == 0) return DB_OBJ_OK;
-    ReqShard *sh = req_shard_for(req_id);
-    ObjReq *to_free = NULL;
-
-    pthread_mutex_lock(&sh->mu);
-    ObjReq *req = req_find_locked(sh, req_id);
-    if (!req) {
-        pthread_mutex_unlock(&sh->mu);
-        return DB_OBJ_ERR;
-    }
-    req->refs++;
-    req->blocking_waiters++;
-    while (!req->backend_done) {
-        pthread_cond_wait(&sh->cv, &sh->mu);
-    }
-    int64_t st = (int64_t)req->status;
-    req->blocking_waiters--;
-    req->refs--;
-    if (req->refs == 0) {
-        req_remove_locked(sh, req);
-        to_free = req;
-    }
-    pthread_mutex_unlock(&sh->mu);
-
-    obj_req_free(to_free);
-    return st;
-}
-
-int32_t sqlite_obj_req_is_ready(uint64_t req_id) {
-    if (req_id == 0) return 1;
-    ReqShard *sh = req_shard_for(req_id);
-    pthread_mutex_lock(&sh->mu);
-    ObjReq *req = req_find_locked(sh, req_id);
-    int32_t ready = (!req || req->backend_done) ? 1 : 0;
-    pthread_mutex_unlock(&sh->mu);
-    return ready;
-}
-
-/* ---- Barrier Waiter Primitives ---- */
-
-static uint64_t obj_barrier_create_kind(ObjReqKind kind) {
-    ObjReq *req = (ObjReq *)calloc(1, sizeof(ObjReq));
-    if (!req) return 0;
-
-    uint64_t rid = atomic_fetch_add_explicit(&g_next_req_id, 1, memory_order_relaxed);
-    if (rid == 0) {
-        rid = atomic_fetch_add_explicit(&g_next_req_id, 1, memory_order_relaxed);
-    }
-    req->id = rid;
-    req->kind = kind;
-    req->store = NULL;
-    req->refs = 2; /* 1 ref for completer, 1 ref for waiter/owner */
-
-    ReqShard *sh = req_shard_for(rid);
-    pthread_mutex_lock(&sh->mu);
-    req_insert_locked(sh, req);
-    pthread_mutex_unlock(&sh->mu);
-    return rid;
-}
-
-uint64_t sqlite_obj_barrier_create(void) {
-    return obj_barrier_create_kind(REQ_BARRIER);
-}
-
-void sqlite_obj_barrier_complete(uint64_t req_id, int64_t status) {
-    if (req_id == 0) return;
-    ReqShard *sh = req_shard_for(req_id);
-    WaiterNode *waiters = NULL;
-    ObjReq *to_free = NULL;
-
-    pthread_mutex_lock(&sh->mu);
-    ObjReq *req = req_find_locked(sh, req_id);
-    if (!req || req->backend_done) {
-        pthread_mutex_unlock(&sh->mu);
-        return;
-    }
-    req->status = (int)status;
-    req->backend_done = 1;
-    waiters = req->waiters;
-    req->waiters = NULL;
-    if (req->blocking_waiters > 0) {
-        pthread_cond_broadcast(&sh->cv);
-    }
-    if (req->refs > 0) req->refs--;
-    if (req->refs == 0) {
-        req_remove_locked(sh, req);
-        to_free = req;
-    }
-    pthread_mutex_unlock(&sh->mu);
-
-    while (waiters) {
-        WaiterNode *nxt = waiters->next;
-        if (waiters->cb) {
-            waiters->cb(waiters->ctx, req_id, status);
-        }
-        free(waiters);
-        waiters = nxt;
-    }
-    obj_req_free(to_free);
-}
-
-void sqlite_obj_barrier_release(uint64_t req_id) {
-    obj_req_release_by_id(req_id);
-}
-
-/* ---- Lazy-Started Async Monotonic Timer Primitive ---- */
-
-typedef struct ObjTimerEntry {
-    uint64_t deadline_ns;
-    uint64_t seq;
-    uint64_t req_id;
-} ObjTimerEntry;
-
-typedef struct ObjTimerState {
-    pthread_mutex_t mu;
-    pthread_cond_t  cv;
-    pthread_t       thread;
-    int             initialized;
-    int             thread_started;
-    int             stop;
-    uint64_t        next_seq;
-    ObjTimerEntry  *heap;
-    size_t          heap_len;
-    size_t          heap_cap;
-} ObjTimerState;
-
-static pthread_once_t g_timer_once = PTHREAD_ONCE_INIT;
-static ObjTimerState  g_timer;
-
-static inline int obj_timer_entry_less(const ObjTimerEntry *a, const ObjTimerEntry *b) {
-    if (a->deadline_ns != b->deadline_ns) return a->deadline_ns < b->deadline_ns;
-    return a->seq < b->seq;
-}
-
-static int obj_timer_heap_push_locked(ObjTimerEntry entry) {
-    if (g_timer.heap_len == g_timer.heap_cap) {
-        size_t ncap = g_timer.heap_cap ? g_timer.heap_cap * 2 : 64;
-        ObjTimerEntry *nh = (ObjTimerEntry *)realloc(g_timer.heap, ncap * sizeof(ObjTimerEntry));
-        if (!nh) return -1;
-        g_timer.heap = nh;
-        g_timer.heap_cap = ncap;
-    }
-    size_t idx = g_timer.heap_len++;
-    g_timer.heap[idx] = entry;
-    while (idx > 0) {
-        size_t parent = (idx - 1) / 2;
-        if (!obj_timer_entry_less(&g_timer.heap[idx], &g_timer.heap[parent])) break;
-        ObjTimerEntry tmp = g_timer.heap[parent];
-        g_timer.heap[parent] = g_timer.heap[idx];
-        g_timer.heap[idx] = tmp;
-        idx = parent;
-    }
-    return 0;
-}
-
-static ObjTimerEntry obj_timer_heap_pop_locked(void) {
-    ObjTimerEntry top = g_timer.heap[0];
-    g_timer.heap_len--;
-    if (g_timer.heap_len > 0) {
-        g_timer.heap[0] = g_timer.heap[g_timer.heap_len];
-        size_t idx = 0;
-        for (;;) {
-            size_t left = idx * 2 + 1;
-            size_t right = idx * 2 + 2;
-            size_t smallest = idx;
-            if (left < g_timer.heap_len &&
-                obj_timer_entry_less(&g_timer.heap[left], &g_timer.heap[smallest])) {
-                smallest = left;
-            }
-            if (right < g_timer.heap_len &&
-                obj_timer_entry_less(&g_timer.heap[right], &g_timer.heap[smallest])) {
-                smallest = right;
-            }
-            if (smallest == idx) break;
-            ObjTimerEntry tmp = g_timer.heap[idx];
-            g_timer.heap[idx] = g_timer.heap[smallest];
-            g_timer.heap[smallest] = tmp;
-            idx = smallest;
-        }
-    }
-    return top;
-}
-
-static void *obj_timer_thread(void *arg) {
-    (void)arg;
-    uint64_t *due = NULL;
-    size_t due_cap = 0;
-
-    pthread_mutex_lock(&g_timer.mu);
-    for (;;) {
-        while (!g_timer.stop && g_timer.heap_len == 0) {
-            pthread_cond_wait(&g_timer.cv, &g_timer.mu);
-        }
-        if (g_timer.stop) break;
-
-        uint64_t now = s3_mono_ns();
-        uint64_t earliest = g_timer.heap[0].deadline_ns;
-        if (earliest > now) {
-            uint64_t wait_until = earliest;
-            uint64_t max_sleep = now + 3600ULL * 1000000000ULL;
-            if (max_sleep > now && wait_until > max_sleep) {
-                wait_until = max_sleep;
-            }
-            (void)s3_cond_timedwait_mono(&g_timer.cv, &g_timer.mu, wait_until);
-            continue;
-        }
-
-        size_t due_len = 0;
-        while (g_timer.heap_len > 0 && g_timer.heap[0].deadline_ns <= now) {
-            if (due_len == due_cap) {
-                size_t ncap = due_cap ? due_cap * 2 : 64;
-                uint64_t *nd = (uint64_t *)realloc(due, ncap * sizeof(uint64_t));
-                if (!nd) break;
-                due = nd;
-                due_cap = ncap;
-            }
-            ObjTimerEntry e = obj_timer_heap_pop_locked();
-            due[due_len++] = e.req_id;
-        }
-
-        uint64_t single_id = 0;
-        if (due_len == 0 && g_timer.heap_len > 0 && g_timer.heap[0].deadline_ns <= now) {
-            single_id = obj_timer_heap_pop_locked().req_id;
-        }
-
-        pthread_mutex_unlock(&g_timer.mu);
-        if (single_id != 0) {
-            sqlite_obj_barrier_complete(single_id, DB_OBJ_OK);
-        }
-        for (size_t i = 0; i < due_len; i++) {
-            sqlite_obj_barrier_complete(due[i], DB_OBJ_OK);
-        }
-        pthread_mutex_lock(&g_timer.mu);
-    }
-    pthread_mutex_unlock(&g_timer.mu);
-    free(due);
-    return NULL;
-}
-
-static void obj_timer_shutdown(void) {
-    if (!g_timer.initialized) return;
-
-    pthread_mutex_lock(&g_timer.mu);
-    g_timer.stop = 1;
-    pthread_cond_broadcast(&g_timer.cv);
-    int started = g_timer.thread_started;
-    g_timer.thread_started = 0;
-    pthread_mutex_unlock(&g_timer.mu);
-
-    if (started) {
-        pthread_join(g_timer.thread, NULL);
-    }
-
-    pthread_mutex_lock(&g_timer.mu);
-    ObjTimerEntry *rem = g_timer.heap;
-    size_t rem_len = g_timer.heap_len;
-    g_timer.heap = NULL;
-    g_timer.heap_len = 0;
-    g_timer.heap_cap = 0;
-    pthread_mutex_unlock(&g_timer.mu);
-
-    for (size_t i = 0; i < rem_len; i++) {
-        sqlite_obj_barrier_complete(rem[i].req_id, DB_OBJ_OK);
-    }
-    free(rem);
-}
-
-static void obj_timer_init_once(void) {
-    memset(&g_timer, 0, sizeof(g_timer));
-    if (pthread_mutex_init(&g_timer.mu, NULL) != 0) {
-        return;
-    }
-    if (s3_cond_init_mono(&g_timer.cv) != 0) {
-        pthread_mutex_destroy(&g_timer.mu);
-        return;
-    }
-    g_timer.thread_started = 1;
-    if (pthread_create(&g_timer.thread, NULL, obj_timer_thread, NULL) != 0) {
-        g_timer.thread_started = 0;
-        pthread_cond_destroy(&g_timer.cv);
-        pthread_mutex_destroy(&g_timer.mu);
-        return;
-    }
-    g_timer.initialized = 1;
-    atexit(obj_timer_shutdown);
-}
-
-uint64_t sqlite_obj_timer_create(uint64_t delay_ms) {
-    uint64_t req_id = obj_barrier_create_kind(REQ_TIMER);
-    if (req_id == 0) return 0;
-
-    if (delay_ms == 0) {
-        sqlite_obj_barrier_complete(req_id, DB_OBJ_OK);
-        return req_id;
-    }
-
-    pthread_once(&g_timer_once, obj_timer_init_once);
-    if (!g_timer.initialized) {
-        sqlite_obj_barrier_complete(req_id, DB_OBJ_ERR);
-        return req_id;
-    }
-
-    uint64_t now = s3_mono_ns();
-    uint64_t delay_ns = (delay_ms > (UINT64_MAX - now) / 1000000ULL)
-                        ? (UINT64_MAX - now)
-                        : (delay_ms * 1000000ULL);
-    uint64_t deadline_ns = now + delay_ns;
-
-    pthread_mutex_lock(&g_timer.mu);
-    if (g_timer.stop) {
-        pthread_mutex_unlock(&g_timer.mu);
-        sqlite_obj_barrier_complete(req_id, DB_OBJ_OK);
-        return req_id;
-    }
-    int was_empty = (g_timer.heap_len == 0);
-    uint64_t prev_earliest = was_empty ? UINT64_MAX : g_timer.heap[0].deadline_ns;
-    ObjTimerEntry entry;
-    entry.deadline_ns = deadline_ns;
-    entry.seq = ++g_timer.next_seq;
-    entry.req_id = req_id;
-    int rc = obj_timer_heap_push_locked(entry);
-    if (rc == 0 && (was_empty || deadline_ns < prev_earliest)) {
-        pthread_cond_signal(&g_timer.cv);
-    }
-    pthread_mutex_unlock(&g_timer.mu);
-
-    if (rc != 0) {
-        sqlite_obj_barrier_complete(req_id, DB_OBJ_ERR);
-    }
-    return req_id;
-}
 
 /* ---- Portable Background Flusher Thread Helper ---- */
 
@@ -3730,565 +2263,12 @@ void sqlite_obj_flusher_stop(void *flusher) {
     free(f);
 }
 
+
 /* =========================================================================
- * 8. Engine-Facing ObjStore: Ring Cache, Tier-2 Disk Cache, Single-Flight
- *    (backed by 0-unsafe Z3-verified Bedrock `sqlite/s3-cache.rkt`)
+ * 8. Thin OS/Transport Shims for Verified Bedrock (`sqlite/s3_bridge.rkt`)
  * ========================================================================= */
 
-typedef struct ObjDeferredSeg {
-    uint64_t seg_id;
-    uint64_t retired_at;
-} ObjDeferredSeg;
-struct ObjStore {
-    int64_t                   handle;
-    char                     *prefix;
-    uint64_t                  prefix_hash;
-    uint64_t                  seg_salt; /* 64-bit CSPRNG salt for cross-process unique segment IDs */
-    const db_object_store_ops *ops;
-    void                     *ops_ctx;
-    int32_t                   take_ownership;
-    uint64_t                  chunk_pages;
-
-    /* Immutable Tier-2 disk cache config (safe to read outside lock) */
-    int                       disk_cache_enabled;
-    char                     *cache_dir;
-    uint64_t                  disk_budget_bytes;
-
-    /* Protected by store->mu */
-    pthread_mutex_t           mu;
-    pthread_cond_t            drain_cv;
-    int                       closing;
-    uint64_t                  handle_refs;
-    uint64_t                  in_flight_ops;
-
-    /* Branch / snapshot routing (protected by store->mu) */
-    char                     *head_rel_key;
-    char                     *ref_name;
-    int32_t                   ref_kind;
-
-    sqlite_obj_stats_t        stats;
-
-    /* Verified 0-unsafe Bedrock ring cache + single-flight + disk LRU + readahead */
-    S3StoreCache             *cache;
-
-    /* Deferred GC segments (racing readers / failed DELETE retries, protected by store->mu) */
-    ObjDeferredSeg           *deferred_gc;
-    size_t                    deferred_gc_len;
-    size_t                    deferred_gc_cap;
-
-    struct ObjStore          *handle_next;
-};
-
-/* Global handle table (lock order: g_handles_mu -> store->mu -> g_req_shards[s].mu) */
-static pthread_mutex_t  g_handles_mu = PTHREAD_MUTEX_INITIALIZER;
-static ObjStore        *g_handles_head = NULL;
-static int64_t          g_next_handle_id = 1;
 static _Atomic uint64_t g_tmp_file_seq = 1;
-
-static ObjStore *obj_store_acquire(int64_t handle) {
-    if (handle <= 0) return NULL;
-    pthread_mutex_lock(&g_handles_mu);
-    ObjStore *found = NULL;
-    for (ObjStore *s = g_handles_head; s; s = s->handle_next) {
-        if (s->handle == handle) {
-            pthread_mutex_lock(&s->mu);
-            if (!s->closing) {
-                s->handle_refs++;
-                found = s;
-            }
-            pthread_mutex_unlock(&s->mu);
-            break;
-        }
-    }
-    pthread_mutex_unlock(&g_handles_mu);
-    return found;
-}
-
-static void obj_store_release(ObjStore *s) {
-    if (!s) return;
-    pthread_mutex_lock(&s->mu);
-    if (s->handle_refs > 0) s->handle_refs--;
-    if (s->closing && s->handle_refs == 0 && s->in_flight_ops == 0) {
-        pthread_cond_broadcast(&s->drain_cv);
-    }
-    pthread_mutex_unlock(&s->mu);
-}
-
-/* Key formatting helpers */
-static void obj_format_seg_key(const ObjStore *s, uint64_t seg_id, char *buf, size_t cap) {
-    if (s->prefix && s->prefix[0] != '\0') {
-        snprintf(buf, cap, "%s/seg/%016llx.cow", s->prefix, (unsigned long long)seg_id);
-    } else {
-        snprintf(buf, cap, "seg/%016llx.cow", (unsigned long long)seg_id);
-    }
-}
-
-static void obj_format_meta_key(const ObjStore *s, const char *rel, size_t rel_len,
-                                char *buf, size_t cap) {
-    if (s->prefix && s->prefix[0] != '\0') {
-        snprintf(buf, cap, "%s/%.*s", s->prefix, (int)rel_len, rel);
-    } else {
-        snprintf(buf, cap, "%.*s", (int)rel_len, rel);
-    }
-}
-
-static void obj_format_head_key(ObjStore *s, char *buf, size_t cap) {
-    char rel[256];
-    pthread_mutex_lock(&s->mu);
-    const char *hr = (s->head_rel_key && s->head_rel_key[0] != '\0') ? s->head_rel_key : "meta/head";
-    snprintf(rel, sizeof(rel), "%s", hr);
-    pthread_mutex_unlock(&s->mu);
-    obj_format_meta_key(s, rel, strlen(rel), buf, cap);
-}
-
-static void obj_format_disk_filename(const ObjStore *s, uint64_t seg_id, uint64_t chunk_idx,
-                                     char *fname, size_t fcap) {
-    snprintf(fname, fcap, "%016llx_%016llx_%08llx_%llu.chk",
-             (unsigned long long)s->prefix_hash,
-             (unsigned long long)seg_id,
-             (unsigned long long)chunk_idx,
-             (unsigned long long)s->chunk_pages);
-}
-
-static void obj_format_disk_path(const ObjStore *s, const char *fname, char *path, size_t pcap) {
-    snprintf(path, pcap, "%s/%s", s->cache_dir, fname);
-}
-
-/* ---- Ring Cache, Single-Flight & Tier-2 Disk Index wrappers -> Bedrock `s3-cache.rkt` ---- */
-
-static inline void ring_put_locked(ObjStore *s, uint64_t seg_id, uint64_t chunk_idx,
-                                   const uint8_t *data, uint64_t len) {
-    if (!data || len == 0) return;
-    bedrock_s3_cache_ring_put(s->cache, seg_id, chunk_idx, data, len);
-}
-
-static inline void ring_evict_seg_locked(ObjStore *s, uint64_t seg_id) {
-    bedrock_s3_cache_ring_evict_seg(s->cache, seg_id);
-}
-
-static inline ObjReq *sf_find_locked(ObjStore *s, uint64_t seg_id, uint64_t chunk_idx) {
-    return (ObjReq *)(uintptr_t)bedrock_s3_cache_sf_find(s->cache, seg_id, chunk_idx);
-}
-
-static inline int sf_insert_locked(ObjStore *s, uint64_t seg_id, uint64_t chunk_idx, ObjReq *req) {
-    bedrock_s3_cache_sf_insert(s->cache, seg_id, chunk_idx, (uint64_t)(uintptr_t)req);
-    return 0;
-}
-
-static inline void sf_remove_locked(ObjStore *s, uint64_t seg_id, uint64_t chunk_idx, ObjReq *req) {
-    bedrock_s3_cache_sf_remove_if(s->cache, seg_id, chunk_idx, (uint64_t)(uintptr_t)req);
-}
-
-static void disk_unlink_list_free(char **paths, size_t count) {
-    for (size_t i = 0; i < count; i++) {
-        if (paths[i]) {
-            (void)unlink(paths[i]);
-            free(paths[i]);
-        }
-    }
-    free(paths);
-}
-
-static void disk_record_and_evict(ObjStore *s, const char *fname, uint64_t size) {
-    if (!s->disk_cache_enabled) return;
-
-    char **to_unlink = NULL;
-    size_t unlink_cnt = 0;
-    size_t unlink_cap = 0;
-
-    pthread_mutex_lock(&s->mu);
-    uint64_t ev_cnt = bedrock_s3_cache_disk_record_and_evict(
-        s->cache, (const uint8_t *)fname, (uint64_t)strlen(fname), size);
-    if (ev_cnt > 0) {
-        to_unlink = (char **)calloc((size_t)ev_cnt, sizeof(char *));
-        if (to_unlink) {
-            unlink_cap = (size_t)ev_cnt;
-        }
-        char ev_name[256];
-        for (;;) {
-            uint64_t elen = bedrock_s3_cache_disk_pop_evicted(
-                s->cache, (uint8_t *)ev_name, (uint64_t)sizeof(ev_name));
-            if (elen == 0) break;
-            if (unlink_cnt < unlink_cap) {
-                char fullpath[PATH_MAX];
-                obj_format_disk_path(s, ev_name, fullpath, sizeof(fullpath));
-                to_unlink[unlink_cnt++] = s3_strdup_n(fullpath, strlen(fullpath));
-            }
-        }
-    }
-    pthread_mutex_unlock(&s->mu);
-
-    disk_unlink_list_free(to_unlink, unlink_cnt);
-}
-
-static void disk_write_chunk(ObjStore *s, uint64_t seg_id, uint64_t chunk_idx,
-                             const uint8_t *data, uint64_t len) {
-    if (!s->disk_cache_enabled || !data || len == 0) return;
-    if (len > s->disk_budget_bytes) return;
-
-    char fname[128];
-    obj_format_disk_filename(s, seg_id, chunk_idx, fname, sizeof(fname));
-    char final_path[PATH_MAX];
-    obj_format_disk_path(s, fname, final_path, sizeof(final_path));
-
-    uint64_t seq = atomic_fetch_add_explicit(&g_tmp_file_seq, 1, memory_order_relaxed);
-    char tmp_path[PATH_MAX];
-    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%llu",
-                      final_path, (long)getpid(), (unsigned long long)seq);
-    if (tn < 0 || (size_t)tn >= sizeof(tmp_path)) return;
-
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) return;
-
-    uint64_t written = 0;
-    int ok = 1;
-    while (written < len) {
-        ssize_t n = write(fd, data + written, (size_t)(len - written));
-        if (n > 0) {
-            written += (uint64_t)n;
-        } else if (n < 0 && errno == EINTR) {
-            continue;
-        } else {
-            ok = 0;
-            break;
-        }
-    }
-    if (ok && fsync(fd) != 0) ok = 0;
-    if (close(fd) != 0) ok = 0;
-
-    if (!ok || rename(tmp_path, final_path) != 0) {
-        (void)unlink(tmp_path);
-        return;
-    }
-
-    disk_record_and_evict(s, fname, len);
-}
-
-static void disk_unlink_seg_chunks(ObjStore *s, uint64_t seg_id) {
-    if (!s->disk_cache_enabled || !s->cache_dir) return;
-    char match_pref[64];
-    int mlen = snprintf(match_pref, sizeof(match_pref), "%016llx_%016llx_",
-                        (unsigned long long)s->prefix_hash,
-                        (unsigned long long)seg_id);
-    if (mlen <= 0) return;
-    DIR *dir = opendir(s->cache_dir);
-    if (!dir) return;
-    struct dirent *de;
-    while ((de = readdir(dir)) != NULL) {
-        if (strncmp(de->d_name, match_pref, (size_t)mlen) == 0) {
-            char full[PATH_MAX];
-            obj_format_disk_path(s, de->d_name, full, sizeof(full));
-            (void)unlink(full);
-        }
-    }
-    closedir(dir);
-}
-
-static void disk_unlink_single_chunk(ObjStore *s, uint64_t seg_id, uint64_t chunk_idx) {
-    if (!s->disk_cache_enabled || !s->cache_dir) return;
-    char fname[128];
-    obj_format_disk_filename(s, seg_id, chunk_idx, fname, sizeof(fname));
-    char full_path[PATH_MAX];
-    obj_format_disk_path(s, fname, full_path, sizeof(full_path));
-    (void)unlink(full_path);
-}
-
-static int disk_read_chunk(ObjStore *s, uint64_t seg_id, uint64_t chunk_idx,
-                           uint8_t **out_data, uint64_t *out_len) {
-    *out_data = NULL;
-    *out_len = 0;
-    if (!s->disk_cache_enabled) return 0;
-
-    char fname[128];
-    obj_format_disk_filename(s, seg_id, chunk_idx, fname, sizeof(fname));
-    char full_path[PATH_MAX];
-    obj_format_disk_path(s, fname, full_path, sizeof(full_path));
-
-    int fd = open(full_path, O_RDONLY);
-    if (fd < 0) return 0;
-
-    struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size <= 0 ||
-        (uint64_t)st.st_size > s->chunk_pages * OBJ_PAGE_SIZE) {
-        close(fd);
-        return 0;
-    }
-
-    uint64_t fsz = (uint64_t)st.st_size;
-    uint8_t *buf = (uint8_t *)malloc((size_t)fsz);
-    if (!buf) {
-        close(fd);
-        return 0;
-    }
-
-    uint64_t got = 0;
-    while (got < fsz) {
-        ssize_t n = read(fd, buf + got, (size_t)(fsz - got));
-        if (n > 0) {
-            got += (uint64_t)n;
-        } else if (n < 0 && errno == EINTR) {
-            continue;
-        } else {
-            break;
-        }
-    }
-    close(fd);
-
-    if (got != fsz) {
-        free(buf);
-        return 0;
-    }
-
-    /* Update disk LRU MRU position */
-    pthread_mutex_lock(&s->mu);
-    bedrock_s3_cache_disk_touch(s->cache, (const uint8_t *)fname, (uint64_t)strlen(fname));
-    pthread_mutex_unlock(&s->mu);
-
-    *out_data = buf;
-    *out_len = got;
-    return 1;
-}
-
-typedef struct DiskScanItem {
-    char    *name;
-    uint64_t size;
-    time_t   mtime;
-} DiskScanItem;
-
-static int disk_scan_cmp(const void *a, const void *b) {
-    const DiskScanItem *da = (const DiskScanItem *)a;
-    const DiskScanItem *db = (const DiskScanItem *)b;
-    if (da->mtime < db->mtime) return -1;
-    if (da->mtime > db->mtime) return 1;
-    return strcmp(da->name, db->name);
-}
-
-static void disk_scan_existing(ObjStore *s) {
-    if (!s->disk_cache_enabled) return;
-    DIR *dir = opendir(s->cache_dir);
-    if (!dir) return;
-
-    DiskScanItem *items = NULL;
-    size_t count = 0, cap = 0;
-    struct dirent *de;
-    while ((de = readdir(dir)) != NULL) {
-        const char *name = de->d_name;
-        size_t nlen = strlen(name);
-        if (nlen < 5 || strcmp(name + nlen - 4, ".chk") != 0) continue;
-        char full[PATH_MAX];
-        obj_format_disk_path(s, name, full, sizeof(full));
-        struct stat st;
-        if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-        if (count == cap) {
-            size_t ncap = cap ? cap * 2 : 64;
-            DiskScanItem *ni = (DiskScanItem *)realloc(items, ncap * sizeof(DiskScanItem));
-            if (!ni) break;
-            items = ni;
-            cap = ncap;
-        }
-        items[count].name = s3_strdup_n(name, nlen);
-        if (!items[count].name) break;
-        items[count].size = (uint64_t)st.st_size;
-        items[count].mtime = st.st_mtime;
-        count++;
-    }
-    closedir(dir);
-
-    if (count > 1) {
-        qsort(items, count, sizeof(DiskScanItem), disk_scan_cmp);
-    }
-    /* Insert oldest first so newest ends up at MRU head */
-    for (size_t i = 0; i < count; i++) {
-        disk_record_and_evict(s, items[i].name, items[i].size);
-        free(items[i].name);
-    }
-    free(items);
-}
-
-/* ---- Page extraction helper ---- */
-
-static int64_t obj_extract_page(const uint8_t *chunk_data, uint64_t chunk_len,
-                                uint64_t chunk_start_page, uint64_t page_idx,
-                                uint8_t *out_buf, uint64_t out_cap) {
-    if (page_idx < chunk_start_page) return DB_OBJ_ERR;
-    uint64_t rel_off = (page_idx - chunk_start_page) * OBJ_PAGE_SIZE;
-    uint64_t want = out_cap < OBJ_PAGE_SIZE ? out_cap : OBJ_PAGE_SIZE;
-    if (rel_off >= chunk_len) {
-        if (out_buf && want > 0) memset(out_buf, 0, (size_t)want);
-        return 0;
-    }
-    uint64_t avail = chunk_len - rel_off;
-    uint64_t to_copy = avail < want ? avail : want;
-    if (out_buf && to_copy > 0) {
-        memcpy(out_buf, chunk_data + rel_off, (size_t)to_copy);
-    }
-    if (out_buf && to_copy < want) {
-        memset(out_buf + to_copy, 0, (size_t)(want - to_copy));
-    }
-    return (int64_t)to_copy;
-}
-
-/* ---- Unified Async Backend Completion Handler ---- */
-
-/* Forward declaration for EOF tracking in obj_req_complete & disk cache hits */
-static inline void obj_ra_note_eof_locked(ObjStore *s, uint64_t seg_id, uint64_t max_chunk);
-
-static void obj_req_complete(ObjReq *req, int status,
-                             const uint8_t *data, uint64_t len,
-                             const char *etag, uint64_t etag_len) {
-    ObjStore *store = req->store;
-    uint64_t req_id = req->id;
-    ObjReqKind kind = req->kind;
-    uint64_t seg_id = req->seg_id;
-    uint64_t chunk_idx = req->chunk_idx;
-
-    /* 1. Prepare response buffer copy & warm Tier-2 disk cache OUTSIDE locks */
-    uint8_t *resp_copy = NULL;
-    uint64_t resp_len = 0;
-    if (status == DB_OBJ_OK && (kind == REQ_READ_CHUNK || kind == REQ_GET_HEAD)) {
-        if (len > 0 && data) {
-            resp_copy = (uint8_t *)malloc((size_t)len);
-            if (!resp_copy) {
-                status = DB_OBJ_ERR;
-            } else {
-                memcpy(resp_copy, data, (size_t)len);
-                resp_len = len;
-            }
-        }
-    }
-
-    if (status == DB_OBJ_OK && kind == REQ_READ_CHUNK && resp_copy && resp_len > 0) {
-        disk_write_chunk(store, seg_id, chunk_idx, resp_copy, resp_len);
-    } else if (status == DB_OBJ_OK && kind == REQ_PUT_SEG && req->put_data && req->put_len > 0) {
-        uint64_t chunk_bytes = store->chunk_pages * OBJ_PAGE_SIZE;
-        uint64_t n_chunks = (req->put_len + chunk_bytes - 1ULL) / chunk_bytes;
-        for (uint64_t ci = 0; ci < n_chunks; ci++) {
-            uint64_t off = ci * chunk_bytes;
-            uint64_t clen = req->put_len - off;
-            if (clen > chunk_bytes) clen = chunk_bytes;
-            disk_write_chunk(store, seg_id, ci, req->put_data + off, clen);
-        }
-    }
-
-    /* 2. Update store ring cache, single-flight map & stats under store->mu */
-    pthread_mutex_lock(&store->mu);
-    if (kind == REQ_READ_CHUNK) {
-        if (status == DB_OBJ_OK && resp_copy && resp_len > 0) {
-            ring_put_locked(store, seg_id, chunk_idx, resp_copy, resp_len);
-            store->stats.bytes_read += resp_len;
-            uint64_t full_chunk_bytes = req->chunk_pages * OBJ_PAGE_SIZE;
-            if (resp_len < full_chunk_bytes) {
-                /* Short tail read reveals exact EOF chunk of this immutable segment. */
-                obj_ra_note_eof_locked(store, seg_id, chunk_idx);
-            }
-        } else if (status != DB_OBJ_OK && chunk_idx > 0) {
-            /* Speculative Range GET past segment EOF (e.g. HTTP 416): cap max_chunk. */
-            obj_ra_note_eof_locked(store, seg_id, chunk_idx - 1ULL);
-        }
-        sf_remove_locked(store, seg_id, chunk_idx, req);
-    } else if (kind == REQ_GET_HEAD) {
-        if (status == DB_OBJ_OK) {
-            store->stats.bytes_read += resp_len;
-        }
-    } else if (kind == REQ_PUT_SEG) {
-        if (status == DB_OBJ_OK && req->put_data && req->put_len > 0) {
-            uint64_t chunk_bytes = store->chunk_pages * OBJ_PAGE_SIZE;
-            uint64_t n_chunks = (req->put_len + chunk_bytes - 1ULL) / chunk_bytes;
-            for (uint64_t ci = 0; ci < n_chunks; ci++) {
-                uint64_t off = ci * chunk_bytes;
-                uint64_t clen = req->put_len - off;
-                if (clen > chunk_bytes) clen = chunk_bytes;
-                ring_put_locked(store, seg_id, ci, req->put_data + off, clen);
-            }
-            if (n_chunks > 0) {
-                obj_ra_note_eof_locked(store, seg_id, n_chunks - 1ULL);
-            }
-            store->stats.bytes_written += req->put_len;
-        } else if (status == DB_OBJ_CAS_CONFLICT) {
-            store->stats.cas_conflicts++;
-        }
-    } else if (kind == REQ_CAS_HEAD) {
-        if (status == DB_OBJ_OK) {
-            store->stats.bytes_written += req->req_write_len;
-        } else if (status == DB_OBJ_CAS_CONFLICT) {
-            store->stats.cas_conflicts++;
-        }
-    } else if (kind == REQ_DELETE_SEG) {
-        if (status == DB_OBJ_OK) {
-            ring_evict_seg_locked(store, seg_id);
-        }
-    }
-    pthread_mutex_unlock(&store->mu);
-
-    if (kind == REQ_DELETE_SEG && status == DB_OBJ_OK) {
-        disk_unlink_seg_chunks(store, seg_id);
-    }
-
-    /* Free put_data before dropping backend ref so we never touch req after unlock */
-    if (req->put_data) {
-        free(req->put_data);
-        req->put_data = NULL;
-        req->put_len = 0;
-    }
-
-    /* 3. Publish completion on ObjReq under req shard lock and collect waiters */
-    ReqShard *sh = req_shard_for(req_id);
-    WaiterNode *waiters = NULL;
-    ObjReq *to_free = NULL;
-
-    pthread_mutex_lock(&sh->mu);
-    req->resp_data = resp_copy;
-    req->resp_len = resp_len;
-    if (status == DB_OBJ_OK && etag && etag_len > 0) {
-        size_t copy = (size_t)(etag_len < OBJ_MAX_ETAG_LEN ? etag_len : OBJ_MAX_ETAG_LEN);
-        memcpy(req->resp_etag, etag, copy);
-        req->resp_etag[copy] = '\0';
-        req->resp_etag_len = copy;
-    } else {
-        req->resp_etag[0] = '\0';
-        req->resp_etag_len = 0;
-    }
-    req->status = status;
-    req->backend_done = 1;
-    waiters = req->waiters;
-    req->waiters = NULL;
-    if (req->blocking_waiters > 0) {
-        pthread_cond_broadcast(&sh->cv);
-    }
-    if (req->refs > 0) req->refs--;
-    if (req->refs == 0) {
-        req_remove_locked(sh, req);
-        to_free = req;
-    }
-    pthread_mutex_unlock(&sh->mu);
-
-    /* 4. Invoke wake callbacks OUTSIDE all locks */
-    while (waiters) {
-        WaiterNode *nxt = waiters->next;
-        if (waiters->cb) {
-            waiters->cb(waiters->ctx, req_id, (int64_t)status);
-        }
-        free(waiters);
-        waiters = nxt;
-    }
-    obj_req_free(to_free);
-
-    /* 5. Mark in-flight op drained on store (enables clean close) */
-    pthread_mutex_lock(&store->mu);
-    if (store->in_flight_ops > 0) store->in_flight_ops--;
-    if (store->closing && store->handle_refs == 0 && store->in_flight_ops == 0) {
-        pthread_cond_broadcast(&store->drain_cv);
-    }
-    pthread_mutex_unlock(&store->mu);
-}
-
-static void obj_req_backend_cb(void *cb_ctx, int status,
-                               const uint8_t *data, uint64_t len,
-                               const char *etag, uint64_t etag_len) {
-    obj_req_complete((ObjReq *)cb_ctx, status, data, len, etag, etag_len);
-}
-
-/* ---- Open / Close ---- */
 
 static uint64_t obj_csprng_u64(void) {
     uint64_t val = 0;
@@ -4311,342 +2291,10 @@ static uint64_t obj_csprng_u64(void) {
     if (!got || val == 0) {
         val = mix ? mix : 0xA5A5A5A55A5A5A5AULL;
     }
-    /* SplitMix64 finalizer */
     val = (val ^ (val >> 30)) * 0xBF58476D1CE4E5B9ULL;
     val = (val ^ (val >> 27)) * 0x94D049BB133111EBULL;
     val = val ^ (val >> 31);
     return val ? val : 1ULL;
-}
-
-static int64_t obj_open_custom_scoped(const uint8_t *prefix, uint64_t prefix_len,
-                                      const char *scope_key,
-                                      const db_object_store_ops *ops, void *ops_ctx,
-                                      int32_t take_ownership,
-                                      const uint8_t *cache_dir, uint64_t cache_dir_len,
-                                      uint64_t cache_mb, uint64_t chunk_pages) {
-    if (!ops || !ops->get_range_async || !ops->get_head_async ||
-        !ops->put_async || !ops->put_cas_async || !ops->delete_async) {
-        if (take_ownership && ops && ops->destroy) ops->destroy(ops_ctx);
-        return DB_OBJ_ERR;
-    }
-
-    ObjStore *s = (ObjStore *)calloc(1, sizeof(ObjStore));
-    if (!s) {
-        if (take_ownership && ops->destroy) ops->destroy(ops_ctx);
-        return DB_OBJ_ERR;
-    }
-
-    /* Strip leading/trailing '/' from prefix */
-    const char *pstr = (const char *)prefix;
-    size_t plen = (prefix && prefix_len > 0) ? (size_t)prefix_len : 0;
-    while (plen > 0 && pstr[0] == '/') { pstr++; plen--; }
-    while (plen > 0 && pstr[plen - 1] == '/') { plen--; }
-    s->prefix = s3_strdup_n(pstr ? pstr : "", plen);
-    s->head_rel_key = s3_strdup_n("meta/head", 9);
-    s->ref_name = s3_strdup_n("", 0);
-    s->ref_kind = 0;
-    if (!s->prefix || !s->head_rel_key || !s->ref_name) {
-        free(s->prefix);
-        free(s->head_rel_key);
-        free(s->ref_name);
-        free(s);
-        if (take_ownership && ops->destroy) ops->destroy(ops_ctx);
-        return DB_OBJ_ERR;
-    }
-    if (scope_key && scope_key[0] != '\0') {
-        s->prefix_hash = s3_fnv1a_64(scope_key, strlen(scope_key));
-    } else {
-        /* Custom backend with no URI: mix ops_ctx identity + prefix so distinct buckets don't alias */
-        uint64_t h = s3_fnv1a_64(s->prefix, plen);
-        h ^= ((uint64_t)(uintptr_t)ops * 0x9E3779B97F4A7C15ULL);
-        s->prefix_hash = h;
-    }
-    s->seg_salt = obj_csprng_u64();
-
-    s->ops = ops;
-    s->ops_ctx = ops_ctx;
-    s->take_ownership = take_ownership ? 1 : 0;
-
-    if (chunk_pages == 0) chunk_pages = OBJ_DEFAULT_CHUNKPAGES;
-    if (chunk_pages > OBJ_MAX_CHUNKPAGES) chunk_pages = OBJ_MAX_CHUNKPAGES;
-    s->chunk_pages = chunk_pages;
-
-    if (pthread_mutex_init(&s->mu, NULL) != 0) {
-        free(s->head_rel_key);
-        free(s->ref_name);
-        free(s->prefix);
-        free(s);
-        if (take_ownership && ops->destroy) ops->destroy(ops_ctx);
-        return DB_OBJ_ERR;
-    }
-    if (pthread_cond_init(&s->drain_cv, NULL) != 0) {
-        pthread_mutex_destroy(&s->mu);
-        free(s->head_rel_key);
-        free(s->ref_name);
-        free(s->prefix);
-        free(s);
-        if (take_ownership && ops->destroy) ops->destroy(ops_ctx);
-        return DB_OBJ_ERR;
-    }
-
-    if (cache_dir && cache_dir_len > 0) {
-        size_t clen = (size_t)cache_dir_len;
-        while (clen > 1 && cache_dir[clen - 1] == '/') clen--;
-        s->cache_dir = s3_strdup_n((const char *)cache_dir, clen);
-        if (s->cache_dir && s3_mkdir_p(s->cache_dir) == 0) {
-            uint64_t mb = cache_mb ? cache_mb : 64ULL;
-            s->disk_budget_bytes = mb * 1024ULL * 1024ULL;
-            s->disk_cache_enabled = 1;
-        } else {
-            free(s->cache_dir);
-            s->cache_dir = NULL;
-        }
-    }
-
-    s->cache = bedrock_s3_cache_new(s->chunk_pages, s->disk_budget_bytes);
-    if (!s->cache) {
-        free(s->cache_dir);
-        pthread_cond_destroy(&s->drain_cv);
-        pthread_mutex_destroy(&s->mu);
-        free(s->head_rel_key);
-        free(s->ref_name);
-        free(s->prefix);
-        free(s);
-        if (take_ownership && ops->destroy) ops->destroy(ops_ctx);
-        return DB_OBJ_ERR;
-    }
-
-    if (s->disk_cache_enabled) {
-        disk_scan_existing(s);
-    }
-
-    pthread_mutex_lock(&g_handles_mu);
-    s->handle = g_next_handle_id++;
-    s->handle_next = g_handles_head;
-    g_handles_head = s;
-    pthread_mutex_unlock(&g_handles_mu);
-
-    return s->handle;
-}
-
-int64_t sqlite_obj_open_custom(const uint8_t *prefix, uint64_t prefix_len,
-                               const db_object_store_ops *ops, void *ops_ctx,
-                               int32_t take_ownership,
-                               const uint8_t *cache_dir, uint64_t cache_dir_len,
-                               uint64_t cache_mb, uint64_t chunk_pages) {
-    return obj_open_custom_scoped(prefix, prefix_len, NULL, ops, ops_ctx, take_ownership,
-                                  cache_dir, cache_dir_len, cache_mb, chunk_pages);
-}
-
-void sqlite_obj_close(int64_t handle) {
-    if (handle <= 0) return;
-    ObjStore *s = NULL;
-
-    pthread_mutex_lock(&g_handles_mu);
-    ObjStore **pp = &g_handles_head;
-    while (*pp) {
-        if ((*pp)->handle == handle) {
-            s = *pp;
-            *pp = s->handle_next;
-            s->handle_next = NULL;
-            pthread_mutex_lock(&s->mu);
-            s->closing = 1;
-            pthread_mutex_unlock(&s->mu);
-            break;
-        }
-        pp = &(*pp)->handle_next;
-    }
-    pthread_mutex_unlock(&g_handles_mu);
-
-    if (!s) return;
-
-    /* Drain all active callers & in-flight backend operations before freeing */
-    pthread_mutex_lock(&s->mu);
-    while (s->handle_refs > 0 || s->in_flight_ops > 0) {
-        pthread_cond_wait(&s->drain_cv, &s->mu);
-    }
-    pthread_mutex_unlock(&s->mu);
-
-    if (s->take_ownership && s->ops && s->ops->destroy) {
-        s->ops->destroy(s->ops_ctx);
-    }
-
-    /* Free verified Bedrock ring cache, single-flight, disk LRU & readahead state */
-    if (s->cache) {
-        bedrock_s3_cache_free(s->cache);
-        s->cache = NULL;
-    }
-
-    free(s->deferred_gc);
-    free(s->head_rel_key);
-    free(s->ref_name);
-    free(s->prefix);
-    free(s->cache_dir);
-    pthread_cond_destroy(&s->drain_cv);
-    pthread_mutex_destroy(&s->mu);
-    free(s);
-}
-
-/* ---- URI Parser & sqlite_obj_open_uri (delegated to 0-unsafe Bedrock `s3-http.rkt`) ---- */
-
-static int s3_parse_endpoint_url(const char *url, int *out_is_https,
-                                 char *out_host, size_t host_cap,
-                                 int *out_port, char *out_base_path, size_t bp_cap) {
-    if (!url || !url[0]) return -1;
-    int32_t is_https = 0, port = 0;
-    int32_t rc = bedrock_s3_parse_endpoint_url(
-        (const uint8_t *)url, (uint64_t)strlen(url),
-        &is_https,
-        (uint8_t *)out_host, (uint64_t)host_cap,
-        &port,
-        (uint8_t *)out_base_path, (uint64_t)bp_cap);
-    if (rc != 0) return -1;
-    *out_is_https = (int)is_https;
-    *out_port = (int)port;
-    return 0;
-}
-
-int64_t sqlite_obj_open_uri(const uint8_t *uri, uint64_t uri_len) {
-    if (!uri || uri_len == 0) return DB_OBJ_ERR;
-    S3UriParsed *pu = bedrock_s3_uri_parse(uri, uri_len);
-    if (!pu) return DB_OBJ_ERR;
-    if (!bedrock_s3_uri_ok(pu)) {
-        bedrock_s3_uri_free(pu);
-        return DB_OBJ_ERR;
-    }
-
-    int is_mem = (int)bedrock_s3_uri_is_mem(pu);
-    char bucket[256] = "";
-    char prefix[512] = "";
-    char endpoint[512] = "";
-    char region[64] = "";
-    char access_key[256] = "";
-    char secret_key[256] = "";
-    char session_token[2048] = "";
-    char cache_dir[PATH_MAX] = "";
-    char branch[256] = "";
-    char snapshot[256] = "";
-    bedrock_s3_uri_copy_field(pu, 0, (uint8_t *)bucket,        (uint64_t)sizeof(bucket));
-    bedrock_s3_uri_copy_field(pu, 1, (uint8_t *)prefix,        (uint64_t)sizeof(prefix));
-    bedrock_s3_uri_copy_field(pu, 2, (uint8_t *)endpoint,      (uint64_t)sizeof(endpoint));
-    bedrock_s3_uri_copy_field(pu, 3, (uint8_t *)region,        (uint64_t)sizeof(region));
-    bedrock_s3_uri_copy_field(pu, 4, (uint8_t *)access_key,    (uint64_t)sizeof(access_key));
-    bedrock_s3_uri_copy_field(pu, 5, (uint8_t *)secret_key,    (uint64_t)sizeof(secret_key));
-    bedrock_s3_uri_copy_field(pu, 6, (uint8_t *)session_token, (uint64_t)sizeof(session_token));
-    bedrock_s3_uri_copy_field(pu, 7, (uint8_t *)cache_dir,     (uint64_t)sizeof(cache_dir));
-    bedrock_s3_uri_copy_field(pu, 8, (uint8_t *)branch,        (uint64_t)sizeof(branch));
-    bedrock_s3_uri_copy_field(pu, 9, (uint8_t *)snapshot,      (uint64_t)sizeof(snapshot));
-
-    uint64_t cache_mb = 64, chunk_pages = OBJ_DEFAULT_CHUNKPAGES, latency_us = 0;
-    int32_t path_style_set = 0, path_style = 0, has_latency = 0;
-    bedrock_s3_uri_numbers(pu, &cache_mb, &chunk_pages,
-                           &path_style_set, &path_style, &has_latency, &latency_us);
-    bedrock_s3_uri_free(pu);
-
-    if (is_mem) {
-        const db_object_store_ops *mops = NULL;
-        void *mctx = mem_registry_open(bucket, has_latency, latency_us, &mops);
-        if (!mctx) return DB_OBJ_ERR;
-        char scope[1024];
-        snprintf(scope, sizeof(scope), "mem://%s/%s", bucket, prefix);
-        int64_t h = obj_open_custom_scoped((const uint8_t *)prefix, strlen(prefix),
-                                           scope,
-                                           mops, mctx, 1,
-                                           cache_dir[0] ? (const uint8_t *)cache_dir : NULL,
-                                           strlen(cache_dir), cache_mb, chunk_pages);
-        if (h > 0) {
-            if (snapshot[0] != '\0') {
-                sqlite_obj_set_ref_info(h, 1, (const uint8_t *)snapshot, strlen(snapshot));
-            } else if (branch[0] != '\0') {
-                sqlite_obj_set_ref_info(h, 0, (const uint8_t *)branch, strlen(branch));
-            }
-        }
-        return h;
-    }
-
-    /* Apply AWS_* env var defaults */
-    if (!endpoint[0]) {
-        const char *ev = getenv("AWS_ENDPOINT_URL");
-        if (ev && ev[0]) snprintf(endpoint, sizeof(endpoint), "%s", ev);
-    }
-    if (!region[0]) {
-        const char *ev = getenv("AWS_REGION");
-        if (!ev || !ev[0]) ev = getenv("AWS_DEFAULT_REGION");
-        snprintf(region, sizeof(region), "%s", (ev && ev[0]) ? ev : "us-east-1");
-    }
-    if (!access_key[0]) {
-        const char *ev = getenv("AWS_ACCESS_KEY_ID");
-        if (ev && ev[0]) snprintf(access_key, sizeof(access_key), "%s", ev);
-    }
-    if (!secret_key[0]) {
-        const char *ev = getenv("AWS_SECRET_ACCESS_KEY");
-        if (ev && ev[0]) snprintf(secret_key, sizeof(secret_key), "%s", ev);
-    }
-    if (!session_token[0]) {
-        const char *ev = getenv("AWS_SESSION_TOKEN");
-        if (ev && ev[0]) snprintf(session_token, sizeof(session_token), "%s", ev);
-    }
-
-    S3EndpointCfg cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    snprintf(cfg.bucket, sizeof(cfg.bucket), "%s", bucket);
-    snprintf(cfg.region, sizeof(cfg.region), "%s", region);
-    snprintf(cfg.access_key, sizeof(cfg.access_key), "%s", access_key);
-    snprintf(cfg.secret_key, sizeof(cfg.secret_key), "%s", secret_key);
-    snprintf(cfg.session_token, sizeof(cfg.session_token), "%s", session_token);
-
-    if (endpoint[0]) {
-        if (s3_parse_endpoint_url(endpoint, &cfg.is_https, cfg.host, sizeof(cfg.host),
-                                  &cfg.port, cfg.base_path, sizeof(cfg.base_path)) != 0) {
-            return DB_OBJ_ERR;
-        }
-        cfg.path_style = path_style_set ? path_style : 1;
-    } else {
-        cfg.is_https = 1;
-        cfg.port = 443;
-        cfg.path_style = path_style_set ? path_style : 0;
-        snprintf(cfg.host, sizeof(cfg.host), "s3.%s.amazonaws.com", cfg.region);
-    }
-
-    /* Virtual-hosted style prepends <bucket>. to host */
-    if (!cfg.path_style) {
-        char vhost[256];
-        int vn = snprintf(vhost, sizeof(vhost), "%s.%s", cfg.bucket, cfg.host);
-        if (vn < 0 || (size_t)vn >= sizeof(vhost)) return DB_OBJ_ERR;
-        memcpy(cfg.host, vhost, (size_t)vn + 1);
-    }
-
-    int std_port = (cfg.is_https && cfg.port == 443) || (!cfg.is_https && cfg.port == 80);
-    int is_ipv6 = (strchr(cfg.host, ':') != NULL);
-    if (std_port) {
-        if (is_ipv6) snprintf(cfg.host_hdr, sizeof(cfg.host_hdr), "[%s]", cfg.host);
-        else snprintf(cfg.host_hdr, sizeof(cfg.host_hdr), "%s", cfg.host);
-    } else {
-        if (is_ipv6) snprintf(cfg.host_hdr, sizeof(cfg.host_hdr), "[%s]:%d", cfg.host, cfg.port);
-        else snprintf(cfg.host_hdr, sizeof(cfg.host_hdr), "%s:%d", cfg.host, cfg.port);
-    }
-
-    const db_object_store_ops *sops = NULL;
-    void *sctx = s3_shared_client_open(&cfg, &sops);
-    if (!sctx) return DB_OBJ_ERR;
-
-    char scope[1536];
-    snprintf(scope, sizeof(scope), "%s://%s%s/%s/%s",
-             cfg.is_https ? "https" : "http",
-             cfg.host_hdr, cfg.base_path, cfg.bucket, prefix);
-    int64_t h = obj_open_custom_scoped((const uint8_t *)prefix, strlen(prefix),
-                                       scope,
-                                       sops, sctx, 1,
-                                       cache_dir[0] ? (const uint8_t *)cache_dir : NULL,
-                                       strlen(cache_dir), cache_mb, chunk_pages);
-    if (h > 0) {
-        if (snapshot[0] != '\0') {
-            sqlite_obj_set_ref_info(h, 1, (const uint8_t *)snapshot, strlen(snapshot));
-        } else if (branch[0] != '\0') {
-            sqlite_obj_set_ref_info(h, 0, (const uint8_t *)branch, strlen(branch));
-        }
-    }
-    return h;
 }
 
 uint64_t sqlite_obj_mono_ms(void) {
@@ -4665,1141 +2313,482 @@ uint64_t sqlite_obj_rand_u64(void) {
     return v == 0ULL ? 1ULL : v;
 }
 
-int32_t sqlite_obj_set_ref_info(int64_t handle, int32_t ref_kind,
-                                const uint8_t *ref_name, uint64_t ref_len) {
-    ObjStore *s = obj_store_acquire(handle);
-    if (!s) return DB_OBJ_ERR;
-    char *copy = s3_strdup_n((ref_name && ref_len > 0) ? (const char *)ref_name : "",
-                             (size_t)(ref_name ? ref_len : 0));
-    if (!copy) {
-        obj_store_release(s);
-        return DB_OBJ_ERR;
-    }
-    pthread_mutex_lock(&s->mu);
-    free(s->ref_name);
-    s->ref_name = copy;
-    s->ref_kind = ref_kind ? 1 : 0;
-    pthread_mutex_unlock(&s->mu);
-    obj_store_release(s);
-    return DB_OBJ_OK;
+uint64_t s3_os_mono_ns(void) {
+    return s3_mono_ns();
 }
 
-int32_t sqlite_obj_get_ref_info(int64_t handle, int32_t *out_ref_kind,
-                                uint8_t *out_name, uint64_t cap, uint64_t *out_len) {
-    if (out_ref_kind) *out_ref_kind = 0;
-    if (out_len) *out_len = 0;
-    if (out_name && cap > 0) out_name[0] = 0;
-    ObjStore *s = obj_store_acquire(handle);
-    if (!s) return DB_OBJ_ERR;
-    pthread_mutex_lock(&s->mu);
-    if (out_ref_kind) *out_ref_kind = s->ref_kind;
-    const char *nm = s->ref_name ? s->ref_name : "";
-    size_t nlen = strlen(nm);
-    if (out_len) *out_len = (uint64_t)nlen;
-    if (out_name && cap > 0) {
-        size_t cp = nlen < (size_t)cap ? nlen : (size_t)cap;
-        if (cp > 0) memcpy(out_name, nm, cp);
-        if (cp < (size_t)cap) out_name[cp] = 0;
-    }
-    pthread_mutex_unlock(&s->mu);
-    obj_store_release(s);
-    return DB_OBJ_OK;
+uint64_t s3_os_csprng_u64(void) {
+    return obj_csprng_u64();
 }
 
-int32_t sqlite_obj_set_head_rel_key(int64_t handle,
-                                    const uint8_t *rel_key, uint64_t rel_len) {
-    if (!rel_key || rel_len == 0 || rel_len >= 256) return DB_OBJ_ERR;
-    ObjStore *s = obj_store_acquire(handle);
-    if (!s) return DB_OBJ_ERR;
-    char *copy = s3_strdup_n((const char *)rel_key, (size_t)rel_len);
-    if (!copy) {
-        obj_store_release(s);
-        return DB_OBJ_ERR;
-    }
-    pthread_mutex_lock(&s->mu);
-    free(s->head_rel_key);
-    s->head_rel_key = copy;
-    pthread_mutex_unlock(&s->mu);
-    obj_store_release(s);
-    return DB_OBJ_OK;
+uint64_t s3_os_mem_ops_ptr(void) {
+    return (uint64_t)(uintptr_t)&g_mem_store_ops;
 }
 
-void sqlite_obj_parse_uri_sync_policy(const uint8_t *uri, uint64_t uri_len,
-                                      uint32_t *out_sync_ms,
-                                      uint32_t *out_max_stale_ms) {
-    uint32_t sm = 0, ms = DB_SYNC_STALE_DISABLED;
-    if (uri && uri_len > 0) {
-        bedrock_s3_parse_uri_sync_policy(uri, uri_len, &sm, &ms);
-    }
-    if (out_sync_ms) *out_sync_ms = sm;
-    if (out_max_stale_ms) *out_max_stale_ms = ms;
+static void *c_mem_timer_entry(void *arg) {
+    s3_br_mem_timer_loop((uint64_t)(uintptr_t)arg);
+    return NULL;
 }
 
-void sqlite_obj_parse_uri_policy(const uint8_t *uri, uint64_t uri_len,
-                                 uint32_t *out_linger_ms,
-                                 uint32_t *out_flush_ms,
-                                 uint32_t *out_flush_max_commits) {
-    uint32_t lm = 0, fm = 0, fc = 0;
-    if (uri && uri_len > 0) {
-        bedrock_s3_parse_uri_commit_policy(uri, uri_len, &lm, &fm, &fc);
-    }
-    if (out_linger_ms) *out_linger_ms = lm;
-    if (out_flush_ms) *out_flush_ms = fm;
-    if (out_flush_max_commits) *out_flush_max_commits = fc;
-}
-
-/* ---- Read Page / Single-Flight / Window Copy / Prefetch ---- */
-
-/* ---- Adaptive Sequential Chunk Readahead & Prefetch Helper (Bedrock `s3-cache.rkt`) ---- */
-
-static inline void obj_ra_note_eof_locked(ObjStore *s, uint64_t seg_id, uint64_t max_chunk) {
-    bedrock_s3_cache_ra_note_eof(s->cache, seg_id, max_chunk);
-}
-
-static inline void obj_ra_plan_locked(ObjStore *s, uint64_t seg_id, uint64_t chunk_idx,
-                                      uint64_t *out_chunks, size_t *out_n, size_t cap) {
-    if (seg_id == 0 || s->closing || cap == 0) {
-        *out_n = 0;
-        return;
-    }
-    *out_n = (size_t)bedrock_s3_cache_ra_plan(
-        s->cache, seg_id, chunk_idx, s->in_flight_ops, out_chunks, (uint64_t)cap);
-}
-
-static void obj_prefetch_chunk_acquired(ObjStore *s, uint64_t seg_id, uint64_t chunk_idx) {
-    uint64_t chunk_pages = s->chunk_pages;
-    uint64_t chunk_start_page = chunk_idx * chunk_pages;
-    if (chunk_start_page >= 65536ULL) return;
-
-    pthread_mutex_lock(&s->mu);
-    if (s->closing ||
-        bedrock_s3_cache_ring_contains(s->cache, seg_id, chunk_idx) ||
-        sf_find_locked(s, seg_id, chunk_idx) != NULL) {
-        pthread_mutex_unlock(&s->mu);
-        return;
-    }
-    int check_disk = s->disk_cache_enabled;
-    pthread_mutex_unlock(&s->mu);
-
-    if (check_disk) {
-        uint8_t *ddata = NULL;
-        uint64_t dlen = 0;
-        if (disk_read_chunk(s, seg_id, chunk_idx, &ddata, &dlen)) {
-            pthread_mutex_lock(&s->mu);
-            ring_put_locked(s, seg_id, chunk_idx, ddata, dlen);
-            if (dlen < chunk_pages * OBJ_PAGE_SIZE) {
-                obj_ra_note_eof_locked(s, seg_id, chunk_idx);
-            }
-            s->stats.disk_cache_hits++;
-            pthread_mutex_unlock(&s->mu);
-            free(ddata);
-            return;
-        }
-    }
-
-    pthread_mutex_lock(&s->mu);
-    if (s->closing ||
-        bedrock_s3_cache_ring_contains(s->cache, seg_id, chunk_idx) ||
-        sf_find_locked(s, seg_id, chunk_idx) != NULL) {
-        pthread_mutex_unlock(&s->mu);
-        return;
-    }
-
-    ObjReq *req = (ObjReq *)calloc(1, sizeof(ObjReq));
-    if (!req) {
-        pthread_mutex_unlock(&s->mu);
-        return;
-    }
-    uint64_t rid = atomic_fetch_add_explicit(&g_next_req_id, 1, memory_order_relaxed);
-    req->id = rid;
-    req->kind = REQ_READ_CHUNK;
-    req->store = s;
-    req->seg_id = seg_id;
-    req->chunk_idx = chunk_idx;
-    req->chunk_start_page = chunk_start_page;
-    req->chunk_pages = chunk_pages;
-    req->refs = 2; /* 1 temporary submit pin (dropped right after submit) + 1 backend ref */
-
-    if (sf_insert_locked(s, seg_id, chunk_idx, req) != 0) {
-        pthread_mutex_unlock(&s->mu);
-        free(req);
-        return;
-    }
-
-    ReqShard *sh = req_shard_for(rid);
-    pthread_mutex_lock(&sh->mu);
-    req_insert_locked(sh, req);
-    pthread_mutex_unlock(&sh->mu);
-
-    s->in_flight_ops++;
-    if (s->in_flight_ops > s->stats.peak_in_flight) {
-        s->stats.peak_in_flight = s->in_flight_ops;
-    }
-    s->stats.gets++;
-    s->stats.prefetches++;
-    pthread_mutex_unlock(&s->mu);
-
-    char key[640];
-    obj_format_seg_key(s, seg_id, key, sizeof(key));
-    int rc = s->ops->get_range_async(s->ops_ctx, key,
-                                     chunk_start_page * OBJ_PAGE_SIZE,
-                                     chunk_pages * OBJ_PAGE_SIZE,
-                                     obj_req_backend_cb, req);
-    if (rc != DB_OBJ_OK) {
-        obj_req_complete(req, DB_OBJ_ERR, NULL, 0, NULL, 0);
-    }
-    /* Drop temporary submit pin: req now has 0 waiter refs unless a reader joined mid-flight */
-    obj_req_release_by_id(rid);
-}
-
-static void obj_dispatch_ra(ObjStore *s, uint64_t seg_id, const uint64_t *chunks, size_t n) {
-    for (size_t i = 0; i < n; i++) {
-        obj_prefetch_chunk_acquired(s, seg_id, chunks[i]);
-    }
-}
-
-int64_t sqlite_obj_begin_read_page(int64_t handle, uint64_t seg_id, uint64_t page_idx,
-                                   uint8_t *out_buf, uint64_t out_cap, uint64_t *out_req_id) {
-    if (out_req_id) *out_req_id = 0;
-    if (!out_req_id) return DB_OBJ_ERR;
-
-    ObjStore *s = obj_store_acquire(handle);
-    if (!s) return DB_OBJ_ERR;
-
-    uint64_t chunk_pages = s->chunk_pages;
-    uint64_t chunk_idx = page_idx / chunk_pages;
-    uint64_t chunk_start_page = chunk_idx * chunk_pages;
-    uint64_t ra_chunks[OBJ_RA_MAX_WINDOW];
-    size_t ra_n = 0;
-
-    uint8_t dummy_out = 0;
-    uint8_t *safe_out = out_buf ? out_buf : &dummy_out;
-    uint64_t safe_cap = out_buf ? out_cap : 0;
-
-    /* 1. Fast path: ring cache or existing single-flight under store->mu */
-    pthread_mutex_lock(&s->mu);
-    int64_t rn = bedrock_s3_cache_ring_get_page(
-        s->cache, seg_id, chunk_idx, chunk_start_page, page_idx, safe_out, safe_cap);
-    if (rn != -2) {
-        s->stats.ring_cache_hits++;
-        obj_ra_plan_locked(s, seg_id, chunk_idx, ra_chunks, &ra_n, OBJ_RA_MAX_WINDOW);
-        pthread_mutex_unlock(&s->mu);
-        if (ra_n > 0) obj_dispatch_ra(s, seg_id, ra_chunks, ra_n);
-        obj_store_release(s);
-        *out_req_id = 0;
-        return rn;
-    }
-
-    ObjReq *existing = sf_find_locked(s, seg_id, chunk_idx);
-    if (existing) {
-        uint64_t rid = existing->id;
-        ReqShard *sh = req_shard_for(rid);
-        pthread_mutex_lock(&sh->mu);
-        existing->refs++;
-        pthread_mutex_unlock(&sh->mu);
-        s->stats.coalesced_hits++;
-        obj_ra_plan_locked(s, seg_id, chunk_idx, ra_chunks, &ra_n, OBJ_RA_MAX_WINDOW);
-        pthread_mutex_unlock(&s->mu);
-        if (ra_n > 0) obj_dispatch_ra(s, seg_id, ra_chunks, ra_n);
-        obj_store_release(s);
-        *out_req_id = rid;
-        return DB_OBJ_PENDING;
-    }
-    int try_disk = s->disk_cache_enabled;
-    pthread_mutex_unlock(&s->mu);
-
-    /* 2. Tier-2 immutable local disk cache (checked outside store->mu) */
-    if (try_disk) {
-        uint8_t *ddata = NULL;
-        uint64_t dlen = 0;
-        if (disk_read_chunk(s, seg_id, chunk_idx, &ddata, &dlen)) {
-            int64_t n = obj_extract_page(ddata, dlen, chunk_start_page, page_idx, out_buf, out_cap);
-            pthread_mutex_lock(&s->mu);
-            ring_put_locked(s, seg_id, chunk_idx, ddata, dlen);
-            if (dlen < chunk_pages * OBJ_PAGE_SIZE) {
-                obj_ra_note_eof_locked(s, seg_id, chunk_idx);
-            }
-            s->stats.disk_cache_hits++;
-            obj_ra_plan_locked(s, seg_id, chunk_idx, ra_chunks, &ra_n, OBJ_RA_MAX_WINDOW);
-            pthread_mutex_unlock(&s->mu);
-            free(ddata);
-            if (ra_n > 0) obj_dispatch_ra(s, seg_id, ra_chunks, ra_n);
-            obj_store_release(s);
-            *out_req_id = 0;
-            return n;
-        }
-    }
-
-    /* 3. Re-acquire store->mu, re-check ring & single-flight, else launch async Range GET */
-    pthread_mutex_lock(&s->mu);
-    rn = bedrock_s3_cache_ring_get_page(
-        s->cache, seg_id, chunk_idx, chunk_start_page, page_idx, safe_out, safe_cap);
-    if (rn != -2) {
-        s->stats.ring_cache_hits++;
-        obj_ra_plan_locked(s, seg_id, chunk_idx, ra_chunks, &ra_n, OBJ_RA_MAX_WINDOW);
-        pthread_mutex_unlock(&s->mu);
-        if (ra_n > 0) obj_dispatch_ra(s, seg_id, ra_chunks, ra_n);
-        obj_store_release(s);
-        *out_req_id = 0;
-        return rn;
-    }
-    existing = sf_find_locked(s, seg_id, chunk_idx);
-    if (existing) {
-        uint64_t rid = existing->id;
-        ReqShard *sh = req_shard_for(rid);
-        pthread_mutex_lock(&sh->mu);
-        existing->refs++;
-        pthread_mutex_unlock(&sh->mu);
-        s->stats.coalesced_hits++;
-        obj_ra_plan_locked(s, seg_id, chunk_idx, ra_chunks, &ra_n, OBJ_RA_MAX_WINDOW);
-        pthread_mutex_unlock(&s->mu);
-        if (ra_n > 0) obj_dispatch_ra(s, seg_id, ra_chunks, ra_n);
-        obj_store_release(s);
-        *out_req_id = rid;
-        return DB_OBJ_PENDING;
-    }
-
-    ObjReq *req = (ObjReq *)calloc(1, sizeof(ObjReq));
-    if (!req) {
-        pthread_mutex_unlock(&s->mu);
-        obj_store_release(s);
-        return DB_OBJ_ERR;
-    }
-    uint64_t rid = atomic_fetch_add_explicit(&g_next_req_id, 1, memory_order_relaxed);
-    req->id = rid;
-    req->kind = REQ_READ_CHUNK;
-    req->store = s;
-    req->seg_id = seg_id;
-    req->chunk_idx = chunk_idx;
-    req->chunk_start_page = chunk_start_page;
-    req->chunk_pages = chunk_pages;
-    req->refs = 2; /* 1 caller waiter ref + 1 backend completion ref */
-
-    if (sf_insert_locked(s, seg_id, chunk_idx, req) != 0) {
-        pthread_mutex_unlock(&s->mu);
-        free(req);
-        obj_store_release(s);
-        return DB_OBJ_ERR;
-    }
-
-    ReqShard *sh = req_shard_for(rid);
-    pthread_mutex_lock(&sh->mu);
-    req_insert_locked(sh, req);
-    pthread_mutex_unlock(&sh->mu);
-
-    s->in_flight_ops++;
-    if (s->in_flight_ops > s->stats.peak_in_flight) {
-        s->stats.peak_in_flight = s->in_flight_ops;
-    }
-    s->stats.gets++;
-    obj_ra_plan_locked(s, seg_id, chunk_idx, ra_chunks, &ra_n, OBJ_RA_MAX_WINDOW);
-    pthread_mutex_unlock(&s->mu);
-
-    char key[640];
-    obj_format_seg_key(s, seg_id, key, sizeof(key));
-    uint64_t byte_off = chunk_start_page * OBJ_PAGE_SIZE;
-    uint64_t byte_len = chunk_pages * OBJ_PAGE_SIZE;
-
-    int rc = s->ops->get_range_async(s->ops_ctx, key, byte_off, byte_len,
-                                     obj_req_backend_cb, req);
-    if (rc != DB_OBJ_OK) {
-        /* Submission failed synchronously (cb was NOT called). Wake any coalesced waiters too! */
-        obj_req_complete(req, DB_OBJ_ERR, NULL, 0, NULL, 0);
-        obj_req_release_by_id(rid);
-        obj_store_release(s);
-        *out_req_id = 0;
-        return DB_OBJ_ERR;
-    }
-
-    /* Fire adaptive sequential lookahead chunks in parallel with this Range GET! */
-    if (ra_n > 0) obj_dispatch_ra(s, seg_id, ra_chunks, ra_n);
-
-    obj_store_release(s);
-    *out_req_id = rid;
-    return DB_OBJ_PENDING;
-}
-
-int64_t sqlite_obj_copy_window_from_req(int64_t handle, uint64_t req_id,
-                                        uint64_t start_page, uint64_t max_pages,
-                                        uint8_t *out_buf, uint64_t out_cap) {
-    (void)handle;
-    if (req_id == 0) return DB_OBJ_ERR;
-    ReqShard *sh = req_shard_for(req_id);
-
-    pthread_mutex_lock(&sh->mu);
-    ObjReq *req = req_find_locked(sh, req_id);
-    if (!req) {
-        pthread_mutex_unlock(&sh->mu);
-        return DB_OBJ_ERR;
-    }
-    if (!req->backend_done) {
-        req->refs++;
-        req->blocking_waiters++;
-        while (!req->backend_done) {
-            pthread_cond_wait(&sh->cv, &sh->mu);
-        }
-        req->blocking_waiters--;
-        req->refs--;
-    }
-    if (req->status != DB_OBJ_OK) {
-        int64_t st = (int64_t)req->status;
-        pthread_mutex_unlock(&sh->mu);
-        return st;
-    }
-    if (start_page < req->chunk_start_page ||
-        start_page >= req->chunk_start_page + req->chunk_pages) {
-        pthread_mutex_unlock(&sh->mu);
+uint64_t s3_os_spawn_mem_timer(uint64_t mem_id) {
+    pthread_t *tp = (pthread_t *)malloc(sizeof(pthread_t));
+    if (!tp) return 0;
+    if (pthread_create(tp, NULL, c_mem_timer_entry, (void *)(uintptr_t)mem_id) != 0) {
+        free(tp);
         return 0;
     }
-    uint64_t rel_start = start_page - req->chunk_start_page;
-    uint64_t rel_off = rel_start * OBJ_PAGE_SIZE;
-    if (rel_off >= req->resp_len) {
-        pthread_mutex_unlock(&sh->mu);
-        return 0;
-    }
-    uint64_t avail_pages = (req->resp_len - rel_off) / OBJ_PAGE_SIZE;
-    uint64_t chunk_rem_pages = req->chunk_pages - rel_start;
-    uint64_t cap_pages = out_cap / OBJ_PAGE_SIZE;
-    uint64_t n_pages = max_pages;
-    if (avail_pages < n_pages) n_pages = avail_pages;
-    if (chunk_rem_pages < n_pages) n_pages = chunk_rem_pages;
-    if (cap_pages < n_pages) n_pages = cap_pages;
-
-    uint64_t copy_bytes = n_pages * OBJ_PAGE_SIZE;
-    if (copy_bytes > 0 && out_buf && req->resp_data) {
-        memcpy(out_buf, req->resp_data + rel_off, (size_t)copy_bytes);
-    }
-    pthread_mutex_unlock(&sh->mu);
-    return (int64_t)copy_bytes;
+    return (uint64_t)(uintptr_t)tp;
 }
 
-int64_t sqlite_obj_finish_read_page(int64_t handle, uint64_t req_id, uint64_t page_idx,
-                                    uint8_t *out_buf, uint64_t out_cap) {
-    (void)handle;
-    if (req_id == 0) return DB_OBJ_ERR;
-    ReqShard *sh = req_shard_for(req_id);
-    ObjReq *to_free = NULL;
-    int64_t ret = DB_OBJ_ERR;
+void s3_os_join_thread(uint64_t th) {
+    if (th == 0) return;
+    pthread_t *tp = (pthread_t *)(uintptr_t)th;
+    (void)pthread_join(*tp, NULL);
+    free(tp);
+}
 
-    pthread_mutex_lock(&sh->mu);
-    ObjReq *req = req_find_locked(sh, req_id);
-    if (!req) {
-        pthread_mutex_unlock(&sh->mu);
-        return DB_OBJ_ERR;
+static void c_mem_registry_atexit(void) {
+    s3_br_mem_registry_shutdown();
+}
+
+void s3_os_mem_install_atexit(void) {
+    atexit(c_mem_registry_atexit);
+}
+
+static void *c_obj_timer_entry(void *arg) {
+    (void)arg;
+    s3_br_timer_loop();
+    return NULL;
+}
+
+static void c_obj_timer_atexit(void) {
+    s3_br_timer_shutdown();
+}
+
+uint64_t s3_os_spawn_obj_timer(void) {
+    pthread_t *tp = (pthread_t *)malloc(sizeof(pthread_t));
+    if (!tp) return 0;
+    if (pthread_create(tp, NULL, c_obj_timer_entry, NULL) != 0) {
+        free(tp);
+        return 0;
     }
-    if (!req->backend_done) {
-        req->blocking_waiters++;
-        while (!req->backend_done) {
-            pthread_cond_wait(&sh->cv, &sh->mu);
-        }
-        req->blocking_waiters--;
+    atexit(c_obj_timer_atexit);
+    return (uint64_t)(uintptr_t)tp;
+}
+
+void s3_os_invoke_complete_cb(uint64_t cb_fn, uint64_t cb_ctx, int32_t status,
+                              const uint8_t *data, uint64_t dlen,
+                              const uint8_t *etag, uint64_t elen) {
+    if (cb_fn == 0) return;
+    db_obj_complete_cb cb = (db_obj_complete_cb)(uintptr_t)cb_fn;
+    char ebuf[OBJ_MAX_ETAG_LEN + 1];
+    const char *ep = NULL;
+    uint64_t ec = 0;
+    if (etag && elen > 0) {
+        ec = elen < OBJ_MAX_ETAG_LEN ? elen : OBJ_MAX_ETAG_LEN;
+        memcpy(ebuf, etag, (size_t)ec);
+        ebuf[ec] = '\0';
+        ep = ebuf;
     }
-    if (req->status != DB_OBJ_OK) {
-        ret = (int64_t)req->status;
+    cb((void *)(uintptr_t)cb_ctx, (int)status, dlen > 0 ? data : NULL, dlen, ep, ec);
+}
+
+void s3_os_invoke_wake_cb(uint64_t cb_fn, uint64_t cb_ctx, uint64_t req_id, int64_t status) {
+    if (cb_fn == 0) return;
+    sqlite_obj_wake_cb cb = (sqlite_obj_wake_cb)(uintptr_t)cb_fn;
+    cb((void *)(uintptr_t)cb_ctx, req_id, status);
+}
+
+static void copy_slice_to_cstr(const uint8_t *src, uint64_t slen, char *dst, size_t dcap) {
+    if (dcap == 0) return;
+    if (!src || slen == 0) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t n = (size_t)slen < dcap - 1 ? (size_t)slen : dcap - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+int32_t s3_os_create_backend_client(
+    int32_t is_https, int32_t path_style, int32_t port,
+    const uint8_t *host, uint64_t host_len,
+    const uint8_t *host_hdr, uint64_t host_hdr_len,
+    const uint8_t *base_path, uint64_t base_path_len,
+    const uint8_t *bucket, uint64_t bucket_len,
+    const uint8_t *region, uint64_t region_len,
+    const uint8_t *ak, uint64_t ak_len,
+    const uint8_t *sk, uint64_t sk_len,
+    const uint8_t *st, uint64_t st_len,
+    uint64_t *out_ops, uint64_t *out_ctx) {
+    S3EndpointCfg cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.is_https = (int)is_https;
+    cfg.path_style = (int)path_style;
+    cfg.port = (int)port;
+    copy_slice_to_cstr(host, host_len, cfg.host, sizeof(cfg.host));
+    copy_slice_to_cstr(host_hdr, host_hdr_len, cfg.host_hdr, sizeof(cfg.host_hdr));
+    copy_slice_to_cstr(base_path, base_path_len, cfg.base_path, sizeof(cfg.base_path));
+    copy_slice_to_cstr(bucket, bucket_len, cfg.bucket, sizeof(cfg.bucket));
+    copy_slice_to_cstr(region, region_len, cfg.region, sizeof(cfg.region));
+    copy_slice_to_cstr(ak, ak_len, cfg.access_key, sizeof(cfg.access_key));
+    copy_slice_to_cstr(sk, sk_len, cfg.secret_key, sizeof(cfg.secret_key));
+    copy_slice_to_cstr(st, st_len, cfg.session_token, sizeof(cfg.session_token));
+
+    const db_object_store_ops *iops = NULL;
+    void *ictx = NULL;
+    if (cfg.is_https) {
+        ictx = s3_curl_client_create(&cfg);
+        iops = &g_s3_curl_ops;
     } else {
-        ret = obj_extract_page(req->resp_data, req->resp_len,
-                               req->chunk_start_page, page_idx, out_buf, out_cap);
+        ictx = s3_http_client_create(&cfg);
+        iops = &g_s3_http_ops;
     }
-    if (req->refs > 0) req->refs--;
-    if (req->refs == 0) {
-        req_remove_locked(sh, req);
-        to_free = req;
-    }
-    pthread_mutex_unlock(&sh->mu);
-
-    obj_req_free(to_free);
-    return ret;
+    if (!ictx) return -1;
+    *out_ops = (uint64_t)(uintptr_t)iops;
+    *out_ctx = (uint64_t)(uintptr_t)ictx;
+    return 0;
 }
 
-void sqlite_obj_prefetch_page(int64_t handle, uint64_t seg_id, uint64_t page_idx) {
-    ObjStore *s = obj_store_acquire(handle);
-    if (!s) return;
-    obj_prefetch_chunk_acquired(s, seg_id, page_idx / s->chunk_pages);
-    obj_store_release(s);
+void s3_os_destroy_backend_client(uint64_t ops_u, uint64_t ctx_u) {
+    const db_object_store_ops *ops = (const db_object_store_ops *)(uintptr_t)ops_u;
+    if (ops && ops->destroy) {
+        ops->destroy((void *)(uintptr_t)ctx_u);
+    }
 }
 
-/* ---- PUT Segment, GET Head, CAS Head, DELETE Segment ---- */
-
-int64_t sqlite_obj_begin_put_seg(int64_t handle, uint64_t seg_id,
-                                 const uint8_t *data, uint64_t len, uint64_t *out_req_id) {
-    if (out_req_id) *out_req_id = 0;
-    if (!out_req_id || (len > 0 && !data)) return DB_OBJ_ERR;
-
-    ObjStore *s = obj_store_acquire(handle);
-    if (!s) return DB_OBJ_ERR;
-
-    ObjReq *req = (ObjReq *)calloc(1, sizeof(ObjReq));
-    if (!req) {
-        obj_store_release(s);
-        return DB_OBJ_ERR;
+int32_t s3_os_validate_vtable(uint64_t ops_u) {
+    const db_object_store_ops *ops = (const db_object_store_ops *)(uintptr_t)ops_u;
+    if (!ops || !ops->get_range_async || !ops->get_head_async ||
+        !ops->put_async || !ops->put_cas_async || !ops->delete_async) {
+        return 0;
     }
-    if (len > 0 && len <= 64ULL * 1024ULL * 1024ULL) {
-        req->put_data = (uint8_t *)malloc((size_t)len);
-        if (req->put_data) {
-            memcpy(req->put_data, data, (size_t)len);
-            req->put_len = len;
-        }
-    }
-
-    uint64_t rid = atomic_fetch_add_explicit(&g_next_req_id, 1, memory_order_relaxed);
-    req->id = rid;
-    req->kind = REQ_PUT_SEG;
-    req->store = s;
-    req->seg_id = seg_id;
-    req->req_write_len = len;
-    req->refs = 2;
-
-    ReqShard *sh = req_shard_for(rid);
-    pthread_mutex_lock(&sh->mu);
-    req_insert_locked(sh, req);
-    pthread_mutex_unlock(&sh->mu);
-
-    pthread_mutex_lock(&s->mu);
-    s->in_flight_ops++;
-    if (s->in_flight_ops > s->stats.peak_in_flight) {
-        s->stats.peak_in_flight = s->in_flight_ops;
-    }
-    s->stats.puts++;
-    pthread_mutex_unlock(&s->mu);
-
-    char key[640];
-    obj_format_seg_key(s, seg_id, key, sizeof(key));
-    /* Create-only segment PUT (`If-None-Match: *`) prevents cross-branch seg_id collision overwrites. */
-    int rc = s->ops->put_cas_async(s->ops_ctx, key, NULL, 0, data, len, obj_req_backend_cb, req);
-    if (rc != DB_OBJ_OK) {
-        obj_req_complete(req, DB_OBJ_ERR, NULL, 0, NULL, 0);
-        obj_req_release_by_id(rid);
-        obj_store_release(s);
-        *out_req_id = 0;
-        return DB_OBJ_ERR;
-    }
-
-    obj_store_release(s);
-    *out_req_id = rid;
-    return DB_OBJ_PENDING;
+    return 1;
 }
 
-int32_t sqlite_obj_finish_op(int64_t handle, uint64_t req_id) {
-    (void)handle;
-    if (req_id == 0) return DB_OBJ_ERR;
-    ReqShard *sh = req_shard_for(req_id);
-    ObjReq *to_free = NULL;
-
-    pthread_mutex_lock(&sh->mu);
-    ObjReq *req = req_find_locked(sh, req_id);
-    if (!req) {
-        pthread_mutex_unlock(&sh->mu);
-        return DB_OBJ_ERR;
-    }
-    if (!req->backend_done) {
-        req->blocking_waiters++;
-        while (!req->backend_done) {
-            pthread_cond_wait(&sh->cv, &sh->mu);
-        }
-        req->blocking_waiters--;
-    }
-    int32_t st = (int32_t)req->status;
-    if (req->refs > 0) req->refs--;
-    if (req->refs == 0) {
-        req_remove_locked(sh, req);
-        to_free = req;
-    }
-    pthread_mutex_unlock(&sh->mu);
-
-    obj_req_free(to_free);
-    return st;
+static void obj_req_backend_cb(void *cb_ctx, int status,
+                               const uint8_t *data, uint64_t len,
+                               const char *etag, uint64_t etag_len) {
+    s3_br_obj_req_complete((uint64_t)(uintptr_t)cb_ctx, (int32_t)status,
+                           data, len, (const uint8_t *)etag, etag_len);
 }
 
-int64_t sqlite_obj_begin_get_head_cond(int64_t handle,
-                                       const uint8_t *if_none_match_etag,
-                                       uint64_t etag_len,
-                                       uint64_t *out_req_id) {
-    if (out_req_id) *out_req_id = 0;
-    if (!out_req_id) return DB_OBJ_ERR;
-
-    ObjStore *s = obj_store_acquire(handle);
-    if (!s) return DB_OBJ_ERR;
-
-    ObjReq *req = (ObjReq *)calloc(1, sizeof(ObjReq));
-    if (!req) {
-        obj_store_release(s);
-        return DB_OBJ_ERR;
+static char *slice_to_cstr_buf(const uint8_t *s, uint64_t slen, char *stack_buf, size_t stack_cap) {
+    if (slen < stack_cap) {
+        if (slen > 0 && s) memcpy(stack_buf, s, (size_t)slen);
+        stack_buf[slen] = '\0';
+        return stack_buf;
     }
-    uint64_t rid = atomic_fetch_add_explicit(&g_next_req_id, 1, memory_order_relaxed);
-    req->id = rid;
-    req->kind = REQ_GET_HEAD;
-    req->store = s;
-    req->refs = 2;
+    return s3_strdup_n((const char *)s, (size_t)slen);
+}
 
-    ReqShard *sh = req_shard_for(rid);
-    pthread_mutex_lock(&sh->mu);
-    req_insert_locked(sh, req);
-    pthread_mutex_unlock(&sh->mu);
+int32_t s3_os_vtable_get_range(uint64_t ops_u, uint64_t ops_ctx,
+                               const uint8_t *key, uint64_t klen,
+                               uint64_t off, uint64_t len, uint64_t req_id) {
+    const db_object_store_ops *ops = (const db_object_store_ops *)(uintptr_t)ops_u;
+    char kbuf[1024];
+    char *ks = slice_to_cstr_buf(key, klen, kbuf, sizeof(kbuf));
+    if (!ks) return DB_OBJ_ERR;
+    int rc = ops->get_range_async((void *)(uintptr_t)ops_ctx, ks, off, len,
+                                  obj_req_backend_cb, (void *)(uintptr_t)req_id);
+    if (ks != kbuf) free(ks);
+    return (int32_t)rc;
+}
 
-    pthread_mutex_lock(&s->mu);
-    s->in_flight_ops++;
-    if (s->in_flight_ops > s->stats.peak_in_flight) {
-        s->stats.peak_in_flight = s->in_flight_ops;
-    }
-    s->stats.gets++;
-    pthread_mutex_unlock(&s->mu);
-
-    char key[640];
-    obj_format_head_key(s, key, sizeof(key));
+int32_t s3_os_vtable_get_head(uint64_t ops_u, uint64_t ops_ctx,
+                              const uint8_t *key, uint64_t klen,
+                              int32_t has_inm, const uint8_t *inm, uint64_t ilen,
+                              uint64_t req_id) {
+    const db_object_store_ops *ops = (const db_object_store_ops *)(uintptr_t)ops_u;
+    char kbuf[1024];
+    char *ks = slice_to_cstr_buf(key, klen, kbuf, sizeof(kbuf));
+    if (!ks) return DB_OBJ_ERR;
     int rc;
-    if (if_none_match_etag && etag_len > 0 && s->ops->get_head_if_none_match_async) {
-        char inm[OBJ_MAX_ETAG_LEN + 1];
-        size_t copy = (size_t)(etag_len < OBJ_MAX_ETAG_LEN ? etag_len : OBJ_MAX_ETAG_LEN);
-        memcpy(inm, if_none_match_etag, copy);
-        inm[copy] = '\0';
-        rc = s->ops->get_head_if_none_match_async(s->ops_ctx, key, inm, (uint64_t)copy,
-                                                  obj_req_backend_cb, req);
+    if (has_inm && inm && ilen > 0 && ops->get_head_if_none_match_async) {
+        char ebuf[OBJ_MAX_ETAG_LEN + 1];
+        size_t ec = (size_t)(ilen < OBJ_MAX_ETAG_LEN ? ilen : OBJ_MAX_ETAG_LEN);
+        memcpy(ebuf, inm, ec);
+        ebuf[ec] = '\0';
+        rc = ops->get_head_if_none_match_async((void *)(uintptr_t)ops_ctx, ks, ebuf, (uint64_t)ec,
+                                               obj_req_backend_cb, (void *)(uintptr_t)req_id);
     } else {
-        rc = s->ops->get_head_async(s->ops_ctx, key, obj_req_backend_cb, req);
+        rc = ops->get_head_async((void *)(uintptr_t)ops_ctx, ks,
+                                 obj_req_backend_cb, (void *)(uintptr_t)req_id);
     }
-    if (rc != DB_OBJ_OK) {
-        obj_req_complete(req, DB_OBJ_ERR, NULL, 0, NULL, 0);
-        obj_req_release_by_id(rid);
-        obj_store_release(s);
-        *out_req_id = 0;
-        return DB_OBJ_ERR;
-    }
-
-    obj_store_release(s);
-    *out_req_id = rid;
-    return DB_OBJ_PENDING;
+    if (ks != kbuf) free(ks);
+    return (int32_t)rc;
 }
 
-int64_t sqlite_obj_begin_get_head(int64_t handle, uint64_t *out_req_id) {
-    return sqlite_obj_begin_get_head_cond(handle, NULL, 0, out_req_id);
+int32_t s3_os_vtable_put_cas(uint64_t ops_u, uint64_t ops_ctx,
+                             const uint8_t *key, uint64_t klen,
+                             int32_t has_im, const uint8_t *im, uint64_t ilen,
+                             const uint8_t *data, uint64_t dlen, uint64_t req_id) {
+    const db_object_store_ops *ops = (const db_object_store_ops *)(uintptr_t)ops_u;
+    char kbuf[1024];
+    char *ks = slice_to_cstr_buf(key, klen, kbuf, sizeof(kbuf));
+    if (!ks) return DB_OBJ_ERR;
+    int rc = ops->put_cas_async((void *)(uintptr_t)ops_ctx, ks,
+                                (has_im && im && ilen > 0) ? (const char *)im : NULL,
+                                (has_im && im && ilen > 0) ? ilen : 0,
+                                dlen > 0 ? data : NULL, dlen,
+                                obj_req_backend_cb, (void *)(uintptr_t)req_id);
+    if (ks != kbuf) free(ks);
+    return (int32_t)rc;
 }
 
-int64_t sqlite_obj_finish_get_head(int64_t handle, uint64_t req_id,
-                                   uint8_t *out_data, uint64_t dcap,
-                                   uint8_t *out_etag, uint64_t ecap,
-                                   uint64_t *out_etag_len) {
-    (void)handle;
-    if (out_etag_len) *out_etag_len = 0;
-    if (req_id == 0) return DB_OBJ_ERR;
-
-    ReqShard *sh = req_shard_for(req_id);
-    ObjReq *to_free = NULL;
-    int64_t ret = DB_OBJ_ERR;
-
-    pthread_mutex_lock(&sh->mu);
-    ObjReq *req = req_find_locked(sh, req_id);
-    if (!req) {
-        pthread_mutex_unlock(&sh->mu);
-        return DB_OBJ_ERR;
-    }
-    if (!req->backend_done) {
-        req->blocking_waiters++;
-        while (!req->backend_done) {
-            pthread_cond_wait(&sh->cv, &sh->mu);
-        }
-        req->blocking_waiters--;
-    }
-
-    if (req->status != DB_OBJ_OK) {
-        ret = (int64_t)req->status;
-    } else if (req->resp_len > dcap) {
-        ret = DB_OBJ_ERR;
-    } else {
-        if (req->resp_len > 0 && out_data && req->resp_data) {
-            memcpy(out_data, req->resp_data, (size_t)req->resp_len);
-        }
-        uint64_t elen = req->resp_etag_len;
-        if (out_etag && ecap > 0) {
-            if (elen > ecap) elen = ecap;
-            if (elen > 0) memcpy(out_etag, req->resp_etag, (size_t)elen);
-            if (elen < ecap) out_etag[elen] = '\0';
-        }
-        if (out_etag_len) *out_etag_len = elen;
-        ret = (int64_t)req->resp_len;
-    }
-
-    if (req->refs > 0) req->refs--;
-    if (req->refs == 0) {
-        req_remove_locked(sh, req);
-        to_free = req;
-    }
-    pthread_mutex_unlock(&sh->mu);
-
-    obj_req_free(to_free);
-    return ret;
+int32_t s3_os_vtable_delete(uint64_t ops_u, uint64_t ops_ctx,
+                            const uint8_t *key, uint64_t klen, uint64_t req_id) {
+    const db_object_store_ops *ops = (const db_object_store_ops *)(uintptr_t)ops_u;
+    char kbuf[1024];
+    char *ks = slice_to_cstr_buf(key, klen, kbuf, sizeof(kbuf));
+    if (!ks) return DB_OBJ_ERR;
+    int rc = ops->delete_async((void *)(uintptr_t)ops_ctx, ks,
+                               obj_req_backend_cb, (void *)(uintptr_t)req_id);
+    if (ks != kbuf) free(ks);
+    return (int32_t)rc;
 }
 
-int64_t sqlite_obj_begin_cas_head(int64_t handle,
-                                  const uint8_t *expected_etag, uint64_t expected_etag_len,
-                                  const uint8_t *data, uint64_t len, uint64_t *out_req_id) {
-    if (out_req_id) *out_req_id = 0;
-    if (!out_req_id || (len > 0 && !data)) return DB_OBJ_ERR;
-
-    ObjStore *s = obj_store_acquire(handle);
-    if (!s) return DB_OBJ_ERR;
-
-    ObjReq *req = (ObjReq *)calloc(1, sizeof(ObjReq));
-    if (!req) {
-        obj_store_release(s);
-        return DB_OBJ_ERR;
-    }
-    uint64_t rid = atomic_fetch_add_explicit(&g_next_req_id, 1, memory_order_relaxed);
-    req->id = rid;
-    req->kind = REQ_CAS_HEAD;
-    req->store = s;
-    req->req_write_len = len;
-    req->refs = 2;
-
-    ReqShard *sh = req_shard_for(rid);
-    pthread_mutex_lock(&sh->mu);
-    req_insert_locked(sh, req);
-    pthread_mutex_unlock(&sh->mu);
-
-    pthread_mutex_lock(&s->mu);
-    s->in_flight_ops++;
-    if (s->in_flight_ops > s->stats.peak_in_flight) {
-        s->stats.peak_in_flight = s->in_flight_ops;
-    }
-    s->stats.cas_puts++;
-    pthread_mutex_unlock(&s->mu);
-
-    char key[640];
-    obj_format_head_key(s, key, sizeof(key));
-    int rc = s->ops->put_cas_async(s->ops_ctx, key,
-                                   (expected_etag && expected_etag_len > 0)
-                                       ? (const char *)expected_etag : NULL,
-                                   (expected_etag && expected_etag_len > 0)
-                                       ? expected_etag_len : 0,
-                                   data, len, obj_req_backend_cb, req);
-    if (rc != DB_OBJ_OK) {
-        obj_req_complete(req, DB_OBJ_ERR, NULL, 0, NULL, 0);
-        obj_req_release_by_id(rid);
-        obj_store_release(s);
-        *out_req_id = 0;
-        return DB_OBJ_ERR;
-    }
-
-    obj_store_release(s);
-    *out_req_id = rid;
-    return DB_OBJ_PENDING;
+uint64_t s3_os_getenv(const uint8_t *name, uint64_t nlen, uint8_t *out, uint64_t cap) {
+    if (!name || nlen == 0 || nlen >= 128 || !out || cap == 0) return 0;
+    char nbuf[128];
+    memcpy(nbuf, name, (size_t)nlen);
+    nbuf[nlen] = '\0';
+    const char *v = getenv(nbuf);
+    if (!v || v[0] == '\0') return 0;
+    size_t vl = strlen(v);
+    if (vl > (size_t)cap) vl = (size_t)cap;
+    memcpy(out, v, vl);
+    return (uint64_t)vl;
 }
 
-int64_t sqlite_obj_finish_cas_head(int64_t handle, uint64_t req_id,
-                                   uint8_t *out_etag, uint64_t ecap) {
-    (void)handle;
-    if (req_id == 0) return DB_OBJ_ERR;
-
-    ReqShard *sh = req_shard_for(req_id);
-    ObjReq *to_free = NULL;
-    int64_t ret = DB_OBJ_ERR;
-
-    pthread_mutex_lock(&sh->mu);
-    ObjReq *req = req_find_locked(sh, req_id);
-    if (!req) {
-        pthread_mutex_unlock(&sh->mu);
-        return DB_OBJ_ERR;
-    }
-    if (!req->backend_done) {
-        req->blocking_waiters++;
-        while (!req->backend_done) {
-            pthread_cond_wait(&sh->cv, &sh->mu);
-        }
-        req->blocking_waiters--;
-    }
-
-    if (req->status != DB_OBJ_OK) {
-        ret = (int64_t)req->status;
-    } else {
-        uint64_t elen = req->resp_etag_len;
-        if (out_etag && ecap > 0) {
-            if (elen > ecap) elen = ecap;
-            if (elen > 0) memcpy(out_etag, req->resp_etag, (size_t)elen);
-            if (elen < ecap) out_etag[elen] = '\0';
-        }
-        ret = (int64_t)elen;
-    }
-
-    if (req->refs > 0) req->refs--;
-    if (req->refs == 0) {
-        req_remove_locked(sh, req);
-        to_free = req;
-    }
-    pthread_mutex_unlock(&sh->mu);
-
-    obj_req_free(to_free);
-    return ret;
+int32_t s3_os_mkdir_p(const uint8_t *path, uint64_t plen) {
+    if (!path || plen == 0) return -1;
+    char pbuf[PATH_MAX];
+    char *ps = slice_to_cstr_buf(path, plen, pbuf, sizeof(pbuf));
+    if (!ps) return -1;
+    int rc = s3_mkdir_p_cstr(ps);
+    if (ps != pbuf) free(ps);
+    return (int32_t)rc;
 }
 
-int64_t sqlite_obj_begin_delete_seg(int64_t handle, uint64_t seg_id, uint64_t *out_req_id) {
-    if (out_req_id) *out_req_id = 0;
-    if (!out_req_id) return DB_OBJ_ERR;
+int32_t s3_os_disk_read(const uint8_t *path, uint64_t plen, uint64_t max_len,
+                        uint8_t **out_buf, uint64_t *out_len) {
+    *out_buf = NULL;
+    *out_len = 0;
+    if (!path || plen == 0) return 0;
+    char pbuf[PATH_MAX];
+    char *ps = slice_to_cstr_buf(path, plen, pbuf, sizeof(pbuf));
+    if (!ps) return 0;
 
-    ObjStore *s = obj_store_acquire(handle);
-    if (!s) return DB_OBJ_ERR;
+    int fd = open(ps, O_RDONLY);
+    if (ps != pbuf) free(ps);
+    if (fd < 0) return 0;
 
-    ObjReq *req = (ObjReq *)calloc(1, sizeof(ObjReq));
-    if (!req) {
-        obj_store_release(s);
-        return DB_OBJ_ERR;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0 || (uint64_t)st.st_size > max_len) {
+        close(fd);
+        return 0;
     }
-    uint64_t rid = atomic_fetch_add_explicit(&g_next_req_id, 1, memory_order_relaxed);
-    req->id = rid;
-    req->kind = REQ_DELETE_SEG;
-    req->store = s;
-    req->seg_id = seg_id;
-    req->refs = 2;
-
-    ReqShard *sh = req_shard_for(rid);
-    pthread_mutex_lock(&sh->mu);
-    req_insert_locked(sh, req);
-    pthread_mutex_unlock(&sh->mu);
-
-    pthread_mutex_lock(&s->mu);
-    s->in_flight_ops++;
-    if (s->in_flight_ops > s->stats.peak_in_flight) {
-        s->stats.peak_in_flight = s->in_flight_ops;
+    uint64_t fsz = (uint64_t)st.st_size;
+    uint8_t *buf = (uint8_t *)malloc((size_t)fsz);
+    if (!buf) {
+        close(fd);
+        return 0;
     }
-    s->stats.deletes++;
-    pthread_mutex_unlock(&s->mu);
-
-    char key[640];
-    obj_format_seg_key(s, seg_id, key, sizeof(key));
-    int rc = s->ops->delete_async(s->ops_ctx, key, obj_req_backend_cb, req);
-    if (rc != DB_OBJ_OK) {
-        obj_req_complete(req, DB_OBJ_ERR, NULL, 0, NULL, 0);
-        obj_req_release_by_id(rid);
-        obj_store_release(s);
-        *out_req_id = 0;
-        return DB_OBJ_ERR;
-    }
-
-    obj_store_release(s);
-    *out_req_id = rid;
-    return DB_OBJ_PENDING;
-}
-
-/* ---- Generic <prefix>/<rel_key> Meta Object Operations ---- */
-
-int64_t sqlite_obj_begin_get_meta(int64_t handle,
-                                  const uint8_t *rel_key, uint64_t rel_len,
-                                  uint64_t *out_req_id) {
-    if (out_req_id) *out_req_id = 0;
-    if (!out_req_id || !rel_key || rel_len == 0 || rel_len >= 256) return DB_OBJ_ERR;
-
-    ObjStore *s = obj_store_acquire(handle);
-    if (!s) return DB_OBJ_ERR;
-
-    ObjReq *req = (ObjReq *)calloc(1, sizeof(ObjReq));
-    if (!req) {
-        obj_store_release(s);
-        return DB_OBJ_ERR;
-    }
-    uint64_t rid = atomic_fetch_add_explicit(&g_next_req_id, 1, memory_order_relaxed);
-    req->id = rid;
-    req->kind = REQ_GET_HEAD;
-    req->store = s;
-    req->refs = 2;
-
-    ReqShard *sh = req_shard_for(rid);
-    pthread_mutex_lock(&sh->mu);
-    req_insert_locked(sh, req);
-    pthread_mutex_unlock(&sh->mu);
-
-    pthread_mutex_lock(&s->mu);
-    s->in_flight_ops++;
-    if (s->in_flight_ops > s->stats.peak_in_flight) {
-        s->stats.peak_in_flight = s->in_flight_ops;
-    }
-    s->stats.gets++;
-    pthread_mutex_unlock(&s->mu);
-
-    char key[896];
-    obj_format_meta_key(s, (const char *)rel_key, (size_t)rel_len, key, sizeof(key));
-    int rc = s->ops->get_head_async(s->ops_ctx, key, obj_req_backend_cb, req);
-    if (rc != DB_OBJ_OK) {
-        obj_req_complete(req, DB_OBJ_ERR, NULL, 0, NULL, 0);
-        obj_req_release_by_id(rid);
-        obj_store_release(s);
-        *out_req_id = 0;
-        return DB_OBJ_ERR;
-    }
-
-    obj_store_release(s);
-    *out_req_id = rid;
-    return DB_OBJ_PENDING;
-}
-
-int64_t sqlite_obj_peek_req_len(int64_t handle, uint64_t req_id) {
-    (void)handle;
-    if (req_id == 0) return DB_OBJ_ERR;
-
-    ReqShard *sh = req_shard_for(req_id);
-    int64_t ret = DB_OBJ_ERR;
-
-    pthread_mutex_lock(&sh->mu);
-    ObjReq *req = req_find_locked(sh, req_id);
-    if (req) {
-        if (!req->backend_done) {
-            req->blocking_waiters++;
-            while (!req->backend_done) {
-                pthread_cond_wait(&sh->cv, &sh->mu);
-            }
-            req->blocking_waiters--;
-        }
-        ret = (req->status == DB_OBJ_OK) ? (int64_t)req->resp_len : (int64_t)req->status;
-    }
-    pthread_mutex_unlock(&sh->mu);
-    return ret;
-}
-
-int64_t sqlite_obj_finish_get_meta(int64_t handle, uint64_t req_id,
-                                   uint8_t *out_data, uint64_t dcap,
-                                   uint8_t *out_etag, uint64_t ecap,
-                                   uint64_t *out_etag_len) {
-    return sqlite_obj_finish_get_head(handle, req_id, out_data, dcap, out_etag, ecap, out_etag_len);
-}
-
-int64_t sqlite_obj_begin_cas_meta(int64_t handle,
-                                  const uint8_t *rel_key, uint64_t rel_len,
-                                  const uint8_t *expected_etag, uint64_t expected_etag_len,
-                                  const uint8_t *data, uint64_t len,
-                                  uint64_t *out_req_id) {
-    if (out_req_id) *out_req_id = 0;
-    if (!out_req_id || !rel_key || rel_len == 0 || rel_len >= 256 || (len > 0 && !data)) {
-        return DB_OBJ_ERR;
-    }
-
-    ObjStore *s = obj_store_acquire(handle);
-    if (!s) return DB_OBJ_ERR;
-
-    ObjReq *req = (ObjReq *)calloc(1, sizeof(ObjReq));
-    if (!req) {
-        obj_store_release(s);
-        return DB_OBJ_ERR;
-    }
-    uint64_t rid = atomic_fetch_add_explicit(&g_next_req_id, 1, memory_order_relaxed);
-    req->id = rid;
-    req->kind = REQ_CAS_HEAD;
-    req->store = s;
-    req->req_write_len = len;
-    req->refs = 2;
-
-    ReqShard *sh = req_shard_for(rid);
-    pthread_mutex_lock(&sh->mu);
-    req_insert_locked(sh, req);
-    pthread_mutex_unlock(&sh->mu);
-
-    pthread_mutex_lock(&s->mu);
-    s->in_flight_ops++;
-    if (s->in_flight_ops > s->stats.peak_in_flight) {
-        s->stats.peak_in_flight = s->in_flight_ops;
-    }
-    s->stats.cas_puts++;
-    pthread_mutex_unlock(&s->mu);
-
-    char key[896];
-    obj_format_meta_key(s, (const char *)rel_key, (size_t)rel_len, key, sizeof(key));
-    int rc = s->ops->put_cas_async(s->ops_ctx, key,
-                                   (expected_etag && expected_etag_len > 0)
-                                       ? (const char *)expected_etag : NULL,
-                                   (expected_etag && expected_etag_len > 0)
-                                       ? expected_etag_len : 0,
-                                   data, len, obj_req_backend_cb, req);
-    if (rc != DB_OBJ_OK) {
-        obj_req_complete(req, DB_OBJ_ERR, NULL, 0, NULL, 0);
-        obj_req_release_by_id(rid);
-        obj_store_release(s);
-        *out_req_id = 0;
-        return DB_OBJ_ERR;
-    }
-
-    obj_store_release(s);
-    *out_req_id = rid;
-    return DB_OBJ_PENDING;
-}
-
-int64_t sqlite_obj_begin_delete_meta(int64_t handle,
-                                     const uint8_t *rel_key, uint64_t rel_len,
-                                     uint64_t *out_req_id) {
-    if (out_req_id) *out_req_id = 0;
-    if (!out_req_id || !rel_key || rel_len == 0 || rel_len >= 256) return DB_OBJ_ERR;
-
-    ObjStore *s = obj_store_acquire(handle);
-    if (!s) return DB_OBJ_ERR;
-
-    ObjReq *req = (ObjReq *)calloc(1, sizeof(ObjReq));
-    if (!req) {
-        obj_store_release(s);
-        return DB_OBJ_ERR;
-    }
-    uint64_t rid = atomic_fetch_add_explicit(&g_next_req_id, 1, memory_order_relaxed);
-    req->id = rid;
-    req->kind = REQ_DELETE_META;
-    req->store = s;
-    req->refs = 2;
-
-    ReqShard *sh = req_shard_for(rid);
-    pthread_mutex_lock(&sh->mu);
-    req_insert_locked(sh, req);
-    pthread_mutex_unlock(&sh->mu);
-
-    pthread_mutex_lock(&s->mu);
-    s->in_flight_ops++;
-    if (s->in_flight_ops > s->stats.peak_in_flight) {
-        s->stats.peak_in_flight = s->in_flight_ops;
-    }
-    s->stats.deletes++;
-    pthread_mutex_unlock(&s->mu);
-
-    char key[896];
-    obj_format_meta_key(s, (const char *)rel_key, (size_t)rel_len, key, sizeof(key));
-    int rc = s->ops->delete_async(s->ops_ctx, key, obj_req_backend_cb, req);
-    if (rc != DB_OBJ_OK) {
-        obj_req_complete(req, DB_OBJ_ERR, NULL, 0, NULL, 0);
-        obj_req_release_by_id(rid);
-        obj_store_release(s);
-        *out_req_id = 0;
-        return DB_OBJ_ERR;
-    }
-
-    obj_store_release(s);
-    *out_req_id = rid;
-    return DB_OBJ_PENDING;
-}
-
-void sqlite_obj_defer_gc_seg(int64_t handle, uint64_t seg_id, uint64_t retired_at) {
-    if (handle <= 0 || seg_id == 0) return;
-    ObjStore *s = obj_store_acquire(handle);
-    if (!s) return;
-    pthread_mutex_lock(&s->mu);
-    for (size_t i = 0; i < s->deferred_gc_len; i++) {
-        if (s->deferred_gc[i].seg_id == seg_id) {
-            if (retired_at < s->deferred_gc[i].retired_at) {
-                s->deferred_gc[i].retired_at = retired_at;
-            }
-            pthread_mutex_unlock(&s->mu);
-            obj_store_release(s);
-            return;
-        }
-    }
-    if (s->deferred_gc_len == s->deferred_gc_cap) {
-        size_t ncap = s->deferred_gc_cap ? (s->deferred_gc_cap * 2) : 16;
-        ObjDeferredSeg *nb = (ObjDeferredSeg *)realloc(s->deferred_gc, ncap * sizeof(ObjDeferredSeg));
-        if (nb) {
-            s->deferred_gc = nb;
-            s->deferred_gc_cap = ncap;
-        }
-    }
-    if (s->deferred_gc_len < s->deferred_gc_cap) {
-        s->deferred_gc[s->deferred_gc_len].seg_id = seg_id;
-        s->deferred_gc[s->deferred_gc_len].retired_at = retired_at;
-        s->deferred_gc_len++;
-    }
-    pthread_mutex_unlock(&s->mu);
-    obj_store_release(s);
-}
-
-uint64_t sqlite_obj_deferred_gc_count(int64_t handle) {
-    if (handle <= 0) return 0;
-    ObjStore *s = obj_store_acquire(handle);
-    if (!s) return 0;
-    pthread_mutex_lock(&s->mu);
-    uint64_t n = (uint64_t)s->deferred_gc_len;
-    pthread_mutex_unlock(&s->mu);
-    obj_store_release(s);
-    return n;
-}
-
-uint64_t sqlite_obj_take_deferred_gc_seg(int64_t handle, uint64_t max_retired_at) {
-    if (handle <= 0) return 0;
-    ObjStore *s = obj_store_acquire(handle);
-    if (!s) return 0;
-    uint64_t sid = 0;
-    pthread_mutex_lock(&s->mu);
-    for (size_t i = 0; i < s->deferred_gc_len; i++) {
-        if (s->deferred_gc[i].retired_at <= max_retired_at) {
-            sid = s->deferred_gc[i].seg_id;
-            s->deferred_gc_len--;
-            if (i < s->deferred_gc_len) {
-                s->deferred_gc[i] = s->deferred_gc[s->deferred_gc_len];
-            }
+    uint64_t got = 0;
+    while (got < fsz) {
+        ssize_t n = read(fd, buf + got, (size_t)(fsz - got));
+        if (n > 0) {
+            got += (uint64_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
             break;
         }
     }
-    pthread_mutex_unlock(&s->mu);
-    obj_store_release(s);
-    return sid;
-}
-
-uint64_t sqlite_obj_peek_deferred_gc_seg(int64_t handle, uint64_t idx, uint64_t *out_retired_at) {
-    if (out_retired_at) *out_retired_at = 0;
-    if (handle <= 0) return 0;
-    ObjStore *s = obj_store_acquire(handle);
-    if (!s) return 0;
-    uint64_t sid = 0;
-    pthread_mutex_lock(&s->mu);
-    if (idx < (uint64_t)s->deferred_gc_len) {
-        sid = s->deferred_gc[idx].seg_id;
-        if (out_retired_at) *out_retired_at = s->deferred_gc[idx].retired_at;
+    close(fd);
+    if (got != fsz) {
+        free(buf);
+        return 0;
     }
-    pthread_mutex_unlock(&s->mu);
-    obj_store_release(s);
-    return sid;
+    *out_buf = buf;
+    *out_len = got;
+    return 1;
 }
 
-uint64_t sqlite_obj_seg_salt(int64_t handle) {
-    if (handle <= 0) return obj_csprng_u64();
-    ObjStore *s = obj_store_acquire(handle);
-    if (!s) return obj_csprng_u64();
-    uint64_t salt = s->seg_salt;
-    obj_store_release(s);
-    return salt ? salt : 1ULL;
+void s3_os_free_buf(uint8_t *p) {
+    free(p);
 }
 
-void sqlite_obj_evict_page_cache(int64_t handle, uint64_t seg_id, uint64_t page_idx) {
-    if (handle <= 0 || seg_id == 0) return;
-    ObjStore *s = obj_store_acquire(handle);
-    if (!s) return;
-    uint64_t chunk_idx = page_idx / (s->chunk_pages ? s->chunk_pages : 1ULL);
-    pthread_mutex_lock(&s->mu);
-    ring_evict_seg_locked(s, seg_id);
-    pthread_mutex_unlock(&s->mu);
-    disk_unlink_single_chunk(s, seg_id, chunk_idx);
-    obj_store_release(s);
+int32_t s3_os_disk_write_atomic(const uint8_t *dir, uint64_t dlen,
+                                const uint8_t *fname, uint64_t flen,
+                                const uint8_t *data, uint64_t len) {
+    if (!dir || dlen == 0 || !fname || flen == 0 || !data || len == 0) return 0;
+    char final_path[PATH_MAX];
+    int fn = snprintf(final_path, sizeof(final_path), "%.*s/%.*s",
+                      (int)dlen, (const char *)dir, (int)flen, (const char *)fname);
+    if (fn < 0 || (size_t)fn >= sizeof(final_path)) return 0;
+
+    uint64_t seq = atomic_fetch_add_explicit(&g_tmp_file_seq, 1, memory_order_relaxed);
+    char tmp_path[PATH_MAX];
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%llu",
+                      final_path, (long)getpid(), (unsigned long long)seq);
+    if (tn < 0 || (size_t)tn >= sizeof(tmp_path)) return 0;
+
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return 0;
+
+    uint64_t written = 0;
+    int ok = 1;
+    while (written < len) {
+        ssize_t n = write(fd, data + written, (size_t)(len - written));
+        if (n > 0) {
+            written += (uint64_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            ok = 0;
+            break;
+        }
+    }
+    if (ok && fsync(fd) != 0) ok = 0;
+    if (close(fd) != 0) ok = 0;
+
+    if (!ok || rename(tmp_path, final_path) != 0) {
+        (void)unlink(tmp_path);
+        return 0;
+    }
+    return 1;
 }
 
-/* ---- Stats ---- */
-
-void sqlite_obj_get_stats(int64_t handle, sqlite_obj_stats_t *out) {
-    if (!out) return;
-    memset(out, 0, sizeof(*out));
-    ObjStore *s = obj_store_acquire(handle);
-    if (!s) return;
-    pthread_mutex_lock(&s->mu);
-    *out = s->stats;
-    pthread_mutex_unlock(&s->mu);
-    obj_store_release(s);
+void s3_os_disk_unlink(const uint8_t *path, uint64_t plen) {
+    if (!path || plen == 0) return;
+    char pbuf[PATH_MAX];
+    char *ps = slice_to_cstr_buf(path, plen, pbuf, sizeof(pbuf));
+    if (!ps) return;
+    (void)unlink(ps);
+    if (ps != pbuf) free(ps);
 }
 
-void sqlite_obj_get_stats_raw(int64_t handle,
-                              uint64_t *gets, uint64_t *puts,
-                              uint64_t *cas_puts, uint64_t *cas_conflicts,
-                              uint64_t *deletes, uint64_t *disk_hits,
-                              uint64_t *ring_hits, uint64_t *coalesced,
-                              uint64_t *prefetches, uint64_t *bytes_read,
-                              uint64_t *bytes_written, uint64_t *peak_in_flight) {
-    sqlite_obj_stats_t st;
-    sqlite_obj_get_stats(handle, &st);
-    if (gets) *gets = st.gets;
-    if (puts) *puts = st.puts;
-    if (cas_puts) *cas_puts = st.cas_puts;
-    if (cas_conflicts) *cas_conflicts = st.cas_conflicts;
-    if (deletes) *deletes = st.deletes;
-    if (disk_hits) *disk_hits = st.disk_cache_hits;
-    if (ring_hits) *ring_hits = st.ring_cache_hits;
-    if (coalesced) *coalesced = st.coalesced_hits;
-    if (prefetches) *prefetches = st.prefetches;
-    if (bytes_read) *bytes_read = st.bytes_read;
-    if (bytes_written) *bytes_written = st.bytes_written;
-    if (peak_in_flight) *peak_in_flight = st.peak_in_flight;
+void s3_os_disk_unlink_prefix(const uint8_t *dir, uint64_t dlen,
+                              const uint8_t *pref, uint64_t plen) {
+    if (!dir || dlen == 0 || !pref || plen == 0) return;
+    char dbuf[PATH_MAX];
+    char *ds = slice_to_cstr_buf(dir, dlen, dbuf, sizeof(dbuf));
+    if (!ds) return;
+    DIR *dp = opendir(ds);
+    if (dp) {
+        struct dirent *de;
+        while ((de = readdir(dp)) != NULL) {
+            if (strncmp(de->d_name, (const char *)pref, (size_t)plen) == 0) {
+                char full[PATH_MAX];
+                int fn = snprintf(full, sizeof(full), "%s/%s", ds, de->d_name);
+                if (fn > 0 && (size_t)fn < sizeof(full)) {
+                    (void)unlink(full);
+                }
+            }
+        }
+        closedir(dp);
+    }
+    if (ds != dbuf) free(ds);
+}
+
+typedef struct DiskScanItem {
+    char    *name;
+    uint64_t size;
+    time_t   mtime;
+} DiskScanItem;
+
+typedef struct DiskScanList {
+    DiskScanItem *items;
+    size_t        count;
+} DiskScanList;
+
+static int disk_scan_cmp(const void *a, const void *b) {
+    const DiskScanItem *da = (const DiskScanItem *)a;
+    const DiskScanItem *db = (const DiskScanItem *)b;
+    if (da->mtime < db->mtime) return -1;
+    if (da->mtime > db->mtime) return 1;
+    return strcmp(da->name, db->name);
+}
+
+uint64_t s3_os_disk_scan_open(const uint8_t *dir, uint64_t dlen) {
+    if (!dir || dlen == 0) return 0;
+    char dbuf[PATH_MAX];
+    char *ds = slice_to_cstr_buf(dir, dlen, dbuf, sizeof(dbuf));
+    if (!ds) return 0;
+    DIR *dp = opendir(ds);
+    if (!dp) {
+        if (ds != dbuf) free(ds);
+        return 0;
+    }
+
+    DiskScanItem *items = NULL;
+    size_t count = 0, cap = 0;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        const char *name = de->d_name;
+        size_t nlen = strlen(name);
+        if (nlen < 5 || strcmp(name + nlen - 4, ".chk") != 0) continue;
+        char full[PATH_MAX];
+        int fn = snprintf(full, sizeof(full), "%s/%s", ds, name);
+        if (fn <= 0 || (size_t)fn >= sizeof(full)) continue;
+        struct stat st;
+        if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (count == cap) {
+            size_t ncap = cap ? cap * 2 : 64;
+            DiskScanItem *ni = (DiskScanItem *)realloc(items, ncap * sizeof(DiskScanItem));
+            if (!ni) break;
+            items = ni;
+            cap = ncap;
+        }
+        items[count].name = s3_strdup_n(name, nlen);
+        if (!items[count].name) break;
+        items[count].size = (uint64_t)st.st_size;
+        items[count].mtime = st.st_mtime;
+        count++;
+    }
+    closedir(dp);
+    if (ds != dbuf) free(ds);
+
+    if (count > 1) {
+        qsort(items, count, sizeof(DiskScanItem), disk_scan_cmp);
+    }
+    DiskScanList *list = (DiskScanList *)calloc(1, sizeof(DiskScanList));
+    if (!list) {
+        for (size_t i = 0; i < count; i++) free(items[i].name);
+        free(items);
+        return 0;
+    }
+    list->items = items;
+    list->count = count;
+    return (uint64_t)(uintptr_t)list;
+}
+
+uint64_t s3_os_disk_scan_count(uint64_t sh) {
+    DiskScanList *list = (DiskScanList *)(uintptr_t)sh;
+    return list ? (uint64_t)list->count : 0ULL;
+}
+
+uint64_t s3_os_disk_scan_item(uint64_t sh, uint64_t idx,
+                              uint8_t *out_name, uint64_t cap, uint64_t *out_size) {
+    *out_size = 0;
+    DiskScanList *list = (DiskScanList *)(uintptr_t)sh;
+    if (!list || idx >= (uint64_t)list->count || !out_name || cap == 0) return 0;
+    const DiskScanItem *it = &list->items[idx];
+    size_t nlen = strlen(it->name);
+    if (nlen > (size_t)cap) nlen = (size_t)cap;
+    memcpy(out_name, it->name, nlen);
+    *out_size = it->size;
+    return (uint64_t)nlen;
+}
+
+void s3_os_disk_scan_close(uint64_t sh) {
+    DiskScanList *list = (DiskScanList *)(uintptr_t)sh;
+    if (!list) return;
+    for (size_t i = 0; i < list->count; i++) {
+        free(list->items[i].name);
+    }
+    free(list->items);
+    free(list);
 }

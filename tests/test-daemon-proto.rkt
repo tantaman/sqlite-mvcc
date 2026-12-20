@@ -9,7 +9,7 @@
          racket/format
          bedrock/model/runtime
          bedrock/std/vec
-         (only-in "../sqlite/bytes.rkt" bytes-empty bytes-len bytes-with-slice)
+         (only-in "../sqlite/common/bytes.rkt" bytes-empty bytes-len bytes-with-slice)
          "../sqlite/model-shims.rkt"
          "../daemon/baton.rkt"
          "../daemon/http.rkt"

@@ -1691,6 +1691,18 @@ fn tier1_check_flat(flat: &[Ip], goal: &Ip) -> Tier1Result {
     Tier1Result::Inconclusive
 }
 
+pub fn tier1_filter_proven(facts: &[Ip], goals: &[Ip]) -> Vec<bool> {
+    if goals.is_empty() {
+        return Vec::new();
+    }
+    let flat = flatten_facts(facts);
+    if facts_contradictory(&flat) {
+        return vec![true; goals.len()];
+    }
+    let idx = FactIndex::build(&flat);
+    goals.iter().map(|g| idx.is_implied(g, 0)).collect()
+}
+
 fn tier1_check(obl: &Obligation) -> Tier1Result {
     let flat = flatten_facts(&obl.facts);
     tier1_check_flat(&flat, &obl.goal)
