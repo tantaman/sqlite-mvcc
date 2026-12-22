@@ -52,12 +52,17 @@
   raft-node-step-rpc!
   raft-node-compact!
   raft-node-get-entry-clone
-  raft-node-encode-remaining-wal
+  raft-node-encode-wal-range
   raft-node-action-count
   raft-node-drain-actions!)
 
 (define-const MAX_APPEND_ENTRIES_PER_RPC : u64 64)
-(define-const MAX_APPEND_BYTES_PER_RPC   : u64 8388608) ;; 8 MiB per AppendEntries batch
+(define-const MAX_APPEND_BYTES_PER_RPC   : u64 1048576) ;; 1 MiB per AppendEntries batch
+
+;; Entries sent to one peer but not yet acknowledged. Bounds how long a heartbeat can queue
+;; behind bulk data, while leaving enough in flight to keep the link busy.
+(define-const MAX_INFLIGHT_BYTES   : u64 8388608) ;; 8 MiB
+(define-const MAX_INFLIGHT_ENTRIES : u64 1024)
 
 (define-struct ReadIndexReq
   [req-id     : u64]
@@ -103,7 +108,9 @@
   [pre-voting           : u8]
   [pre-votes-granted    : (Vec u8)]
   [votes-granted        : (Vec u8)]
-  [next-index           : (Vec u64)]
+  [next-index           : (Vec u64)]  ;; first entry not yet sent; may run ahead of acks
+  [inflight-from        : (Vec u64)]  ;; first entry sent since the last ack or rewind
+  [rewind-seq           : (Vec u64)]  ;; hb-seq at the last rewind; rejections up to it are stale
   [match-index          : (Vec u64)]
   [hb-seq               : u64]
   [pending-reads        : (Vec ReadIndexReq)]
@@ -356,6 +363,8 @@
            [new-pvotes (vec-with-cap #:types (u8) new-cnt)]
            [new-votes  (vec-with-cap #:types (u8) new-cnt)]
            [new-nexts  (vec-with-cap #:types (u64) new-cnt)]
+           [new-flights (vec-with-cap #:types (u64) new-cnt)]
+           [new-rewinds (vec-with-cap #:types (u64) new-cnt)]
            [new-matchs (vec-with-cap #:types (u64) new-cnt)])
       (loop ([i : u64 0]) #:invariant (<= i new-cnt)
         (when (< i new-cnt)
@@ -373,6 +382,12 @@
                   (vec-push! new-nexts
                     (let-view ([nx (field n next-index)])
                       (let-view ([(s len) (vec-slice nx)]) (if (< uos len) (slice-ref s uos) (+ last-idx 1)))))
+                  (vec-push! new-flights
+                    (let-view ([fx (field n inflight-from)])
+                      (let-view ([(s len) (vec-slice fx)]) (if (< uos len) (slice-ref s uos) (+ last-idx 1)))))
+                  (vec-push! new-rewinds
+                    (let-view ([rx (field n rewind-seq)])
+                      (let-view ([(s len) (vec-slice rx)]) (if (< uos len) (slice-ref s uos) 0))))
                   (vec-push! new-matchs
                     (let-view ([mx (field n match-index)])
                       (let-view ([(s len) (vec-slice mx)]) (if (< uos len) (slice-ref s uos) 0)))))
@@ -380,6 +395,8 @@
                   (vec-push! new-pvotes (trunc u8 0))
                   (vec-push! new-votes (trunc u8 0))
                   (vec-push! new-nexts 1)
+                  (vec-push! new-flights 1)
+                  (vec-push! new-rewinds 0)
                   (vec-push! new-matchs (if (= nid self-id) last-idx 0)))))
           (recur (+! i 1))))
 
@@ -412,6 +429,8 @@
       (set-field! n pre-votes-granted new-pvotes)
       (set-field! n votes-granted new-votes)
       (set-field! n next-index new-nexts)
+      (set-field! n inflight-from new-flights)
+      (set-field! n rewind-seq new-rewinds)
       (set-field! n match-index new-matchs)
       (set-field! n config-index last-cfg)
       (when emit-evt
@@ -497,12 +516,16 @@
          [pvotes (vec-with-cap #:types (u8) np)]
          [votes  (vec-with-cap #:types (u8) np)]
          [nexts  (vec-with-cap #:types (u64) np)]
+         [flights (vec-with-cap #:types (u64) np)]
+         [rewinds (vec-with-cap #:types (u64) np)]
          [matchs (vec-with-cap #:types (u64) np)])
     (loop ([i : u64 0]) #:invariant (<= i np)
       (when (< i np)
         (vec-push! pvotes (trunc u8 0))
         (vec-push! votes (trunc u8 0))
         (vec-push! nexts 1)
+        (vec-push! flights 1)
+        (vec-push! rewinds 0)
         (vec-push! matchs 0)
         (recur (+! i 1))))
     (let* ([hb (if (> heartbeat-ms 0) heartbeat-ms 50)]
@@ -514,7 +537,7 @@
                        (vec-new #:types (RaftLogEntry))
                        0 0 (checkpoint-payload-new 0 0)
                        hb emin emax now-ms (+ now-ms emin) now-ms mix
-                       (trunc u8 0) pvotes votes nexts matchs 0
+                       (trunc u8 0) pvotes votes nexts flights rewinds matchs 0
                        (vec-new #:types (ReadIndexReq))
                        (vec-new #:types (RaftAction)))])
       (reset-election-timer! node now-ms)
@@ -599,18 +622,17 @@
 (define-fn (drop-log-prefix! [n : (Mut RaftNode)] [new-cidx : u64] [new-cterm : u64]) -> Unit
   (let ([old-cidx (field n compact-index)])
     (when (> new-cidx old-cidx)
-      (let ([keep (vec-new #:types (RaftLogEntry))])
-        (let-view ([lg (field n log)])
-          (let-view ([(s len) (vec-slice lg)])
-            (loop ([i : u64 0]) #:invariant (<= i len)
-              (when (< i len)
-                (let-view ([e (slice-at s i)])
-                  (when (> (field e index) new-cidx)
-                    (vec-push! keep (raft-entry-clone e))))
-                (recur (+! i 1))))))
-        (set-field! n log keep)
-        (set-field! n compact-index new-cidx)
-        (set-field! n compact-term new-cterm)))))
+      ;; Swap the kept suffix to the front; the entries themselves are not copied.
+      (let-view #:mut ([lg (field n log)])
+        (let* ([len (vec-len lg)]
+               [cut (min (- new-cidx old-cidx) len)])
+          (loop ([i : u64 cut]) #:invariant (<= i len)
+            (when (< i len)
+              (ignore (vec-swap! lg (- i cut) i))
+              (recur (+! i 1))))
+          (vec-truncate! lg (- len cut))))
+      (set-field! n compact-index new-cidx)
+      (set-field! n compact-term new-cterm))))
 
 ;; Replay scanned WAL records into an empty (post-`load-vote!`) RaftNode.
 ;; Returns `#t` on valid monotonic log, `#f` if WAL contains an impossible gap.
@@ -641,12 +663,13 @@
                               #t]
                              [else #f]))]
                         [(WalTruncate keep-through)
-                         (let ([cidx (field n compact-index)])
-                           (when (>= keep-through cidx)
-                             (let ([keep-len (- keep-through cidx)])
-                               (let-view #:mut ([lg (field n log)])
-                                 (when (< keep-len (vec-len lg))
-                                   (vec-truncate! lg keep-len)))))
+                         ;; Below the checkpoint, nothing recorded so far survives. (The entries the
+                         ;; checkpoint covers stay in the file until the WAL is rewritten.)
+                         (let* ([cidx (field n compact-index)]
+                                [keep-len (- (max keep-through cidx) cidx)])
+                           (let-view #:mut ([lg (field n log)])
+                             (when (< keep-len (vec-len lg))
+                               (vec-truncate! lg keep-len)))
                            #t)]
                         [(WalCompact new-cidx new-cterm)
                          (when (> new-cidx (field n compact-index))
@@ -665,17 +688,23 @@
               (recompute-membership! n #t)
               #t))))))
 
-;; Re-encode all currently retained log entries (after compaction) for atomic `raft.wal` rewrite.
-(define-fn (raft-node-encode-remaining-wal [n : (Ref RaftNode)]) -> Bytes
-  (let ([out (bytes-with-cap 4096)])
+;; Encode retained log entries from index `from` on, stopping once `max-bytes` is reached (but
+;; always at least one). `out-next` is the first index left out.
+(define-fn (raft-node-encode-wal-range [n : (Ref RaftNode)] [from : u64] [max-bytes : u64]
+                                       [out-next : (Mut u64)]) -> Bytes
+  (let ([out (bytes-with-cap 4096)]
+        [first (+ (field n compact-index) 1)])
     (let-view ([lg (field n log)])
       (let-view ([(s len) (vec-slice lg)])
-        (loop ([i : u64 0]) #:invariant (<= i len)
-          (when (< i len)
-            (let-view ([e (slice-at s i)])
-              (let ([f (encode-wal-entry e)])
-                (bytes-append! out f)))
-            (recur (+! i 1))))))
+        (let ([start (if (> from first) (min (- from first) len) 0)])
+          (loop ([i : u64 start]) #:invariant (<= i len)
+            (if (and (< i len) (< (bytes-len out) max-bytes))
+                (begin
+                  (let-view ([e (slice-at s i)])
+                    (let ([f (encode-wal-entry e)])
+                      (bytes-append! out f)))
+                  (recur (+! i 1)))
+                (mut-set! out-next (+ first i)))))))
     out))
 
 ;; ============================================================================
@@ -751,16 +780,90 @@
                 (ignore (vec-set! as uslot (trunc u8 1))))))
           (recur (+! i 1)))))))
 
-(define-fn (send-replication-to-slot! [n : (Mut RaftNode)] [slot : u64]) -> Unit
+(define-fn (peer-next-index [n : (Ref RaftNode)] [slot : u64]) -> u64
+  (let-view ([ns (field n next-index)])
+    (let-view ([(s len) (vec-slice ns)])
+      (if (< slot len) (slice-ref s slot) 1))))
+
+(define-fn (peer-inflight-from [n : (Ref RaftNode)] [slot : u64]) -> u64
+  (let-view ([fs (field n inflight-from)])
+    (let-view ([(s len) (vec-slice fs)])
+      (if (< slot len) (slice-ref s slot) 1))))
+
+(define-fn (set-peer-next-index! [n : (Mut RaftNode)] [slot : u64] [idx : u64]) -> Unit
+  (let-view #:mut ([ns (field n next-index)])
+    (ignore (vec-set! ns slot idx))))
+
+;; Forget what is in flight to a peer and resume sending from `idx`. Everything in flight will be
+;; rejected too; `hb-seq` moves on so those replies can be told from replies to what is sent next.
+(define-fn (rewind-peer! [n : (Mut RaftNode)] [slot : u64] [idx : u64]) -> Unit
+  (set-peer-next-index! n slot idx)
+  (let-view #:mut ([fs (field n inflight-from)])
+    (ignore (vec-set! fs slot idx)))
+  (let ([seq (field n hb-seq)])
+    (let-view #:mut ([rs (field n rewind-seq)])
+      (ignore (vec-set! rs slot seq)))
+    (set-field! n hb-seq (+ seq 1))))
+
+(define-fn (peer-rewind-seq [n : (Ref RaftNode)] [slot : u64]) -> u64
+  (let-view ([rs (field n rewind-seq)])
+    (let-view ([(s len) (vec-slice rs)])
+      (if (< slot len) (slice-ref s slot) 0))))
+
+;; The peer holds everything through `idx`.
+(define-fn (ack-peer! [n : (Mut RaftNode)] [slot : u64] [idx : u64]) -> Unit
+  (let-view #:mut ([ms (field n match-index)])
+    (let ([cur (let-view ([(s len) (vec-slice ms)])
+                 (if (< slot len) (slice-ref s slot) 0))])
+      (when (> idx cur)
+        (ignore (vec-set! ms slot idx)))))
+  (when (>= idx (peer-next-index n slot))
+    (set-peer-next-index! n slot (+ idx 1)))
+  (when (>= idx (peer-inflight-from n slot))
+    (let-view #:mut ([fs (field n inflight-from)])
+      (ignore (vec-set! fs slot (+ idx 1))))))
+
+(define-fn (entry-wire-bytes [e : (Ref RaftLogEntry)]) -> u64
+  (+ 64 (+ (bytes-len (field e key)) (bytes-len (field e data)))))
+
+(define-fn (inflight-window-open? [n : (Ref RaftNode)] [slot : u64]) -> bool
+  (let ([cidx (field n compact-index)]
+        [from (peer-inflight-from n slot)]
+        [next (peer-next-index n slot)])
+    (cond
+      [(<= next from) #t]
+      [(>= (- next from) MAX_INFLIGHT_ENTRIES) #f]
+      [else
+       (let ([start (if (> from cidx) (- from (+ cidx 1)) 0)]
+             [stop  (if (> next cidx) (- next (+ cidx 1)) 0)])
+         (let-view ([lg (field n log)])
+           (let-view ([(s len) (vec-slice lg)])
+             (let ([lim (min stop len)])
+               (if (> start lim)
+                   #t
+                   (loop ([i : u64 start] [acc : u64 0]) #:invariant (<= i lim)
+                     (cond
+                       [(>= acc MAX_INFLIGHT_BYTES) #f]
+                       [(< i lim)
+                        (let ([sz (let-view ([e (slice-at s i)]) (entry-wire-bytes e))])
+                          (recur (+! i 1) (+ acc sz)))]
+                       [else #t])))))))])))
+
+;; Send one message to a peer: the next batch of unsent entries if the window allows, otherwise
+;; an empty heartbeat if `must-send`. Returns #t if it sent entries.
+;;
+;; `next-index` advances as entries are sent, not when they are acknowledged. If they are lost,
+;; the next heartbeat's `prev-log-index` is past the end of the peer's log; the peer rejects it
+;; and `handle-append-entries-resp!` rewinds.
+(define-fn (send-replication-to-slot! [n : (Mut RaftNode)] [slot : u64] [must-send : bool]) -> bool
   (let ([peer-id (member-id-at n slot)])
     (when (or (= peer-id 0) (= peer-id (field n self-id)))
-      (return (void)))
-    (let ([ni (let-view ([ns (field n next-index)])
-                (let-view ([(s len) (vec-slice ns)])
-                  (if (< slot len) (slice-ref s slot) 1)))]
+      (return #f))
+    (let ([ni (peer-next-index n slot)]
           [cidx (field n compact-index)])
-      (if (<= ni cidx)
-          ;; Follower is behind our S3 compaction watermark -> send lightweight S3 snapshot!
+      (when (<= ni cidx)
+        ;; Follower is behind our S3 compaction watermark -> send lightweight S3 snapshot!
+        (when must-send
           (let* ([cp (checkpoint-payload-clone (field n last-checkpoint))]
                  [msg (MsgInstallS3Snap (field n current-term)
                                         (field n self-id)
@@ -768,24 +871,26 @@
                                         (field n compact-term)
                                         cp)]
                  [frame (encode-install-s3-snap msg)])
-            (emit-action! n (raft-action-send peer-id frame)))
-          ;; Normal AppendEntries batch from `ni`
-          (let* ([prev-idx (- ni 1)]
-                 [prev-term (log-term-at n prev-idx)]
-                 [ents (vec-new #:types (RaftLogEntry))]
-                 [start-off (- ni (+ cidx 1))])
-            (let-view ([lg (field n log)])
-              (let-view ([(s len) (vec-slice lg)])
-                (when (< start-off len)
-                  (loop ([i : u64 start-off] [cnt : u64 0] [bytes-acc : u64 0])
-                        #:invariant (<= i len)
-                    (when (and (< i len) (< cnt MAX_APPEND_ENTRIES_PER_RPC))
-                      (let-view ([e (slice-at s i)])
-                        (let ([esz (+ 64 (+ (bytes-len (field e key))
-                                            (bytes-len (field e data))))])
-                          (when (or (= cnt 0) (<= (+ bytes-acc esz) MAX_APPEND_BYTES_PER_RPC))
-                            (vec-push! ents (raft-entry-clone e))
-                            (recur (+! i 1) (+! cnt 1) (+ bytes-acc esz))))))))))
+            (emit-action! n (raft-action-send peer-id frame))))
+        (return #f))
+      (let* ([prev-idx (- ni 1)]
+             [prev-term (log-term-at n prev-idx)]
+             [ents (vec-new #:types (RaftLogEntry))]
+             [start-off (- ni (+ cidx 1))])
+        (when (inflight-window-open? n slot)
+          (let-view ([lg (field n log)])
+            (let-view ([(s len) (vec-slice lg)])
+              (when (< start-off len)
+                (loop ([i : u64 start-off] [cnt : u64 0] [bytes-acc : u64 0])
+                      #:invariant (<= i len)
+                  (when (and (< i len) (< cnt MAX_APPEND_ENTRIES_PER_RPC))
+                    (let-view ([e (slice-at s i)])
+                      (let ([esz (entry-wire-bytes e)])
+                        (when (or (= cnt 0) (<= (+ bytes-acc esz) MAX_APPEND_BYTES_PER_RPC))
+                          (vec-push! ents (raft-entry-clone e))
+                          (recur (+! i 1) (+! cnt 1) (+ bytes-acc esz)))))))))))
+        (let ([nents (vec-len ents)])
+          (when (or must-send (> nents 0))
             (let* ([msg (MsgAppendEntries (field n current-term)
                                           (field n self-id)
                                           prev-idx
@@ -794,7 +899,16 @@
                                           (field n hb-seq)
                                           ents)]
                    [frame (encode-append-entries msg)])
-              (emit-action! n (raft-action-send peer-id frame))))))))
+              (emit-action! n (raft-action-send peer-id frame))
+              (set-peer-next-index! n slot (+ ni nents))))
+          (> nents 0))))))
+
+;; Send everything the peer's window has room for, and at least one message if `must-send`.
+(define-fn (replicate-to-slot! [n : (Mut RaftNode)] [slot : u64] [must-send : bool]) -> Unit
+  (when (send-replication-to-slot! n slot must-send)
+    (loop ()
+      (when (send-replication-to-slot! n slot #f)
+        (recur)))))
 
 (define-fn (broadcast-replication! [n : (Mut RaftNode)] [now-ms : u64]) -> Unit
   (set-field! n last-heartbeat-ms now-ms)
@@ -802,7 +916,7 @@
   (let ([np (raft-node-member-count n)])
     (loop ([i : u64 0]) #:invariant (<= i np)
       (when (< i np)
-        (send-replication-to-slot! n i)
+        (replicate-to-slot! n i #t)
         (recur (+! i 1))))))
 
 ;; Raft §4.2.2: once a configuration removing or demoting this leader commits,
@@ -860,8 +974,7 @@
     (loop ([i : u64 0]) #:invariant (<= i np)
       (when (< i np)
         (let ([pid (member-id-at n i)])
-          (let-view #:mut ([ns (field n next-index)])
-            (ignore (vec-set! ns i (+ last-idx 1))))
+          (rewind-peer! n i (+ last-idx 1))
           (let-view #:mut ([ms (field n match-index)])
             (ignore (vec-set! ms i (if (= pid self-id) last-idx 0)))))
         (recur (+! i 1))))
@@ -1283,16 +1396,7 @@
         (record-read-acks! n uslot (field m hb-seq))
         (if (= (field m success) 1)
             (let ([mi (field m match-index)])
-              (let-view #:mut ([ms (field n match-index)])
-                (let ([cur (let-view ([(s len) (vec-slice ms)])
-                             (if (< uslot len) (slice-ref s uslot) 0))])
-                  (when (> mi cur)
-                    (ignore (vec-set! ms uslot mi)))))
-              (let-view #:mut ([ns (field n next-index)])
-                (let ([cur (let-view ([(s len) (vec-slice ns)])
-                             (if (< uslot len) (slice-ref s uslot) 1))])
-                  (when (> (+ mi 1) cur)
-                    (ignore (vec-set! ns uslot (+ mi 1))))))
+              (ack-peer! n uslot mi)
               (let ([old-com (field n commit-index)])
                 (try-advance-leader-commit! n)
                 (try-resolve-reads! n)
@@ -1301,12 +1405,13 @@
                   (if (> (field n commit-index) old-com)
                       ;; Immediately broadcast updated commit index to followers
                       (broadcast-replication! n now-ms)
-                      ;; If follower still lags behind our tail, send next batch right away
-                      (when (< mi (raft-node-last-log-index n))
-                        (send-replication-to-slot! n uslot))))))
+                      ;; The ack may have opened the peer's window
+                      (replicate-to-slot! n uslot #f)))))
             ;; Rejection -> still resolve pending reads if quorum acked, then backtrack next-index
             (begin
               (try-resolve-reads! n)
+              (when (<= (field m hb-seq) (peer-rewind-seq n uslot))
+                (return (void)))
               (let* ([cterm (field m conflict-term)]
                      [cidx  (field m conflict-index)]
                      [new-ni : u64
@@ -1327,9 +1432,8 @@
                              (if (> found 0)
                                  (+ found 1)
                                  (if (> cidx 0) cidx 1))))])
-                (let-view #:mut ([ns (field n next-index)])
-                  (ignore (vec-set! ns uslot new-ni)))
-                (send-replication-to-slot! n uslot))))))))
+                (rewind-peer! n uslot new-ni)
+                (replicate-to-slot! n uslot #t))))))))
 
 (define-fn (handle-install-s3-snap! [n : (Mut RaftNode)]
                                     [m : (Ref MsgInstallS3Snap)]
@@ -1400,18 +1504,8 @@
       (let ([uslot (sext u64 slot)])
         (when (= (field m success) 1)
           (let ([si (field m snap-index)])
-            (let-view #:mut ([ms (field n match-index)])
-              (let ([cur (let-view ([(s len) (vec-slice ms)])
-                           (if (< uslot len) (slice-ref s uslot) 0))])
-                (when (> si cur)
-                  (ignore (vec-set! ms uslot si)))))
-            (let-view #:mut ([ns (field n next-index)])
-              (let ([cur (let-view ([(s len) (vec-slice ns)])
-                           (if (< uslot len) (slice-ref s uslot) 1))])
-                (when (> (+ si 1) cur)
-                  (ignore (vec-set! ns uslot (+ si 1))))))
-            (when (< si (raft-node-last-log-index n))
-              (send-replication-to-slot! n uslot))))))))
+            (ack-peer! n uslot si)
+            (replicate-to-slot! n uslot #f)))))))
 
 ;; Dispatch one decoded RPC envelope (msg_type + payload) into the state machine.
 ;; Returns `#t` if decoded cleanly, `#f` on malformed payload.
@@ -2136,3 +2230,139 @@
                                  prom-ok
                                  l1-stepped-down
                                  final-ok)))))))))))))
+
+(define-struct SentStats
+  [rpcs    : u64]   ;; AppendEntries sent to one peer
+  [entries : u64]
+  [largest : u64])  ;; entries' bytes in the largest one
+
+;; Drain `n`'s actions and summarise the AppendEntries addressed to `peer`.
+(define-fn (test-drain-sent! [n : (Mut RaftNode)] [peer : u64]) -> SentStats
+  (var [rpcs : u64 0])
+  (var [entries : u64 0])
+  (var [largest : u64 0])
+  (let ([acts (raft-node-drain-actions! n)])
+    (let-view ([(as na) (vec-slice acts)])
+      (loop ([j : u64 0]) #:invariant (<= j na)
+        (when (< j na)
+          (let-view ([a (slice-at as j)])
+            (when (and (= (field a kind) ACT_SEND_RPC) (= (field a target-id) peer))
+              (let-view ([(fb flen) (bytes-slice (field a payload))])
+                (ignore
+                  (handle
+                    (let ([env (decode-rpc-frame fb flen)])
+                      (when (= (field env msg-type) MSG_APPEND_ENTRIES)
+                        (let-view ([(ps pn) (bytes-slice (field env payload))])
+                          (let ([m (decode-append-entries ps pn)])
+                            (set! rpcs (+ rpcs 1))
+                            (set! largest (max largest pn))
+                            (let-view ([es (field m entries)])
+                              (set! entries (+ entries (vec-len es)))))))
+                      #t)
+                    [(BadFrame) #f])))))
+          (recur (+! j 1))))))
+  (SentStats rpcs entries largest))
+
+(define-fn (test-propose-big! [n : (Mut RaftNode)] [now-ms : u64]) -> Unit
+  (ignore (raft-node-propose! n OP_PUT_OBJ (trunc u8 0) 1 (bytes-from-u8 (trunc u8 65))
+                              (bytes-empty) (bytes-empty) (bytes-zeroed UPLOAD_CHUNK_BYTES) now-ms)))
+
+;; Peer 2 replies to the message sent `ago` heartbeat sequence numbers before the latest one.
+(define-fn (test-ack! [n : (Mut RaftNode)] [ok : bool] [match : u64] [conflict : u64]
+                      [ago : u64] [now-ms : u64]) -> Unit
+  (let ([r (MsgAppendEntriesResp (raft-node-term n) 2 (if ok (trunc u8 1) (trunc u8 0)) match conflict 0
+                                 (- (field n hb-seq) ago))])
+    (handle-append-entries-resp! n r now-ms)))
+
+;; A slow peer gets each entry once, at most ~MAX_INFLIGHT_BYTES ahead of its acks, and
+;; heartbeats stay small. Entries lost in transit are re-sent after the peer rejects a heartbeat.
+(define-test test-raft-inflight-window-and-loss-recovery
+  (let ([pv (vec-with-cap #:types (u64) 3)])
+    (vec-push! pv 1) (vec-push! pv 2) (vec-push! pv 3)
+    (var [ld : RaftNode
+           (let-view ([(ps pn) (vec-slice pv)])
+             (raft-node-new 1 ps pn 50 150 300 42 0))])
+    (start-election! ld 10)
+    (become-leader! ld 10)                                 ;; appends no-op at index 1
+    (let* ([s0 (test-drain-sent! ld 2)]
+           [_a (test-ack! ld #t 1 0 0 11)]
+           [_b (test-drain-sent! ld 2)]
+           ;; 12 MiB proposed while peer 2 stays silent: 8 MiB go out, once
+           [_c (loop ([i : u64 0]) #:invariant (<= i 12)
+                 (when (< i 12)
+                   (test-propose-big! ld 12)
+                   (recur (+! i 1))))]
+           [burst (test-drain-sent! ld 2)]
+           ;; With the window full, heartbeats carry no entries
+           [_d (raft-node-tick! ld 100)]
+           [hb (test-drain-sent! ld 2)]
+           ;; Each ack releases one more entry
+           [_e (test-ack! ld #t 2 0 0 101)]
+           [next (test-drain-sent! ld 2)]
+           ;; The connection drops with 3.. in flight, and the peer rejects the next heartbeat
+           [_f (test-ack! ld #f 0 3 0 102)]
+           [resent (test-drain-sent! ld 2)]
+           ;; It rejects everything else sent before the rewind as well: nothing more to send
+           [_g (test-ack! ld #f 0 3 1 102)]
+           [dup (test-drain-sent! ld 2)]
+           [_h (test-ack! ld #t 13 0 0 103)]
+           [done (test-drain-sent! ld 2)])
+      (and (= (field s0 entries) 1)
+           (= (field burst entries) 8)
+           (< (field burst largest) (+ UPLOAD_CHUNK_BYTES 4096))
+           (= (field hb rpcs) 1) (= (field hb entries) 0) (< (field hb largest) 256)
+           (= (field next entries) 1)
+           (= (field resent entries) 8)
+           (= (field dup rpcs) 0)
+           (= (field done entries) 0)
+           (= (raft-node-commit-index ld) 13)))))
+
+;; The WAL is rewritten some time after a checkpoint commits, so recovery can find records the
+;; checkpoint has superseded. Entries of an abandoned branch must not come back with them.
+(define-fn (test-push-wal-entries! [wal : (Mut Bytes)] [from : u64] [through : u64] [term : u64]) -> Unit
+  (loop ([i : u64 from])
+    (when (<= i through)
+      (let* ([e (raft-entry-noop i term 0)]
+             [f (encode-wal-entry e)])
+        (bytes-append! wal f))
+      (recur (+ i 1)))))
+
+(define-fn (test-replayed-node [wal : (Ref Bytes)] [cidx : u64] [cterm : u64]) -> RaftNode
+  (let ([pv (vec-with-cap #:types (u64) 1)])
+    (vec-push! pv 1)
+    (var [nd : RaftNode
+           (let-view ([(ps pn) (vec-slice pv)])
+             (raft-node-new 1 ps pn 50 150 300 42 0))])
+    (set-field! nd compact-index cidx)
+    (set-field! nd compact-term cterm)
+    (let-view ([(ws wn) (bytes-slice wal)])
+      (ignore (handle
+                (let ([scan (wal-scan-bytes ws wn)])
+                  (raft-node-replay-wal! nd scan))
+                [(BadFrame) #f])))
+    nd))
+
+(define-test test-raft-replay-wal-not-yet-rewritten
+  (var [wal : Bytes (bytes-empty)])
+  (test-push-wal-entries! wal 1 30 1)
+  (let ([t (encode-wal-truncate 10)]) (bytes-append! wal t))
+  (test-push-wal-entries! wal 11 20 2)
+  ;; Checkpoint at 20: term-1 entries 21..30 were truncated and must stay gone
+  (let* ([at-cp (test-replayed-node wal 20 2)]
+         [last-at-cp (raft-node-last-log-index at-cp)])
+    (test-push-wal-entries! wal 21 25 2)
+    (var [nd : RaftNode (test-replayed-node wal 20 2)])
+    ;; Rewriting it piecewise yields the same log
+    (var [next : u64 0])
+    (var [fresh : Bytes (raft-node-encode-wal-range nd 21 1 next)])
+    (let* ([one-step : u64 next]
+           [rest (raft-node-encode-wal-range nd one-step 1000000 next)])
+      (bytes-append! fresh rest)
+      (let ([again (test-replayed-node fresh 20 2)])
+        (and (= last-at-cp 20)
+             (= (raft-node-last-log-index nd) 25)
+             (= (log-term-at nd 21) 2)
+             (= one-step 22)
+             (= next 26)
+             (= (raft-node-last-log-index again) 25)
+             (= (log-term-at again 25) 2))))))

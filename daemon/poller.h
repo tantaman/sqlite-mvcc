@@ -14,8 +14,9 @@
 #define DAEMON_EV_ERR   4u
 #define DAEMON_EV_EOF   8u
 
+/* There is deliberately no `fd` here: epoll reports either the registered pointer or the
+ * fd, never both, so only `udata` means the same thing on every platform. */
 typedef struct DaemonPollEvent {
-    int      fd;
     void    *udata;
     uint32_t events;
 } DaemonPollEvent;
@@ -115,7 +116,6 @@ static inline int daemon_poller_wait(DaemonPoller *p, DaemonPollEvent *out,
     int n = kevent(p->kq, NULL, 0, kevs, cap, tsp);
     if (n <= 0) return n;
     for (int i = 0; i < n; i++) {
-        out[i].fd = (int)kevs[i].ident;
         out[i].udata = kevs[i].udata;
         uint32_t ev = 0;
         if (kevs[i].filter == EVFILT_READ)  ev |= DAEMON_EV_READ;
@@ -198,7 +198,6 @@ static inline int daemon_poller_wait(DaemonPoller *p, DaemonPollEvent *out,
     int n = epoll_wait(p->ep, eevs, cap, timeout_ms);
     if (n <= 0) return n;
     for (int i = 0; i < n; i++) {
-        out[i].fd = -1;
         out[i].udata = eevs[i].data.ptr;
         uint32_t ev = 0;
         if (eevs[i].events & EPOLLIN)    ev |= DAEMON_EV_READ;

@@ -2042,6 +2042,7 @@ void sqlite_obj_defer_gc_seg(int64_t handle, uint64_t seg_id, uint64_t retired_a
     (void)handle; (void)seg_id; (void)retired_at;
 }
 uint64_t sqlite_obj_deferred_gc_count(int64_t handle) { (void)handle; return 0ULL; }
+int32_t sqlite_obj_has_remote_readers(int64_t handle) { (void)handle; return 0; }
 uint64_t sqlite_obj_take_deferred_gc_seg(int64_t handle, uint64_t max_retired_at) {
     (void)handle; (void)max_retired_at; return 0ULL;
 }

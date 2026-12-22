@@ -49,6 +49,11 @@ typedef void (*db_obj_complete_cb)(void *cb_ctx, int status,
                                    const uint8_t *data, uint64_t len,
                                    const char *etag, uint64_t etag_len);
 
+/* `db_object_store_ops.flags`: engines on other nodes may hold read snapshots that this engine
+ * cannot see (e.g. Raft followers). GC and VACUUM then never delete superseded segments inline;
+ * they retire them to `meta/registry`, and a sweep deletes them after its grace period. */
+#define DB_OBJ_STORE_HAS_REMOTE_READERS 1u
+
 /* Keys, ETags and input data are borrowed until the method returns.
  * Backends that access these buffers asynchronously must first copy them.
  * The completion callback and its context remain valid until completion. */
@@ -72,6 +77,8 @@ typedef struct db_object_store_ops {
     int (*get_head_if_none_match_async)(void *ctx, const char *key,
                                         const char *if_none_match_etag, uint64_t etag_len,
                                         db_obj_complete_cb cb, void *cb_ctx);
+    /* Optional: DB_OBJ_STORE_* bits describing the store (0 = none). */
+    uint32_t flags;
 } db_object_store_ops;
 
 /* =========================================================================
@@ -175,6 +182,8 @@ int64_t sqlite_obj_begin_delete_seg(int64_t handle, uint64_t seg_id, uint64_t *o
 /* Deferred segment GC queue (stores segments skipped due to racing readers or transient DELETE errors) */
 void     sqlite_obj_defer_gc_seg(int64_t handle, uint64_t seg_id, uint64_t retired_at);
 uint64_t sqlite_obj_deferred_gc_count(int64_t handle);
+/* 1 if the store sets DB_OBJ_STORE_HAS_REMOTE_READERS, else 0. */
+int32_t  sqlite_obj_has_remote_readers(int64_t handle);
 uint64_t sqlite_obj_take_deferred_gc_seg(int64_t handle, uint64_t max_retired_at);
 uint64_t sqlite_obj_peek_deferred_gc_seg(int64_t handle, uint64_t idx, uint64_t *out_retired_at);
 

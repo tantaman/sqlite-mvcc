@@ -1247,6 +1247,9 @@
    'sqlite_obj_deferred_gc_count
    (lambda (_h) 0)
 
+   'sqlite_obj_has_remote_readers
+   (lambda (_h) 0)
+
    'sqlite_obj_take_deferred_gc_seg
    (lambda (_h _max-retired-at) 0)
 

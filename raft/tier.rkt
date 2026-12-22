@@ -14,6 +14,8 @@
 ;;       Phase 2: `meta/heads/*` branch manifests (before registry references them)
 ;;       Phase 3: `meta/head` & `meta/registry` (If-Match: s3_etag / create-only)
 ;;       Phase 4: deferred `DELETE`s (only after manifests no longer point to them)
+;;   - Assembles large objects from OP_UPLOAD_BEGIN / OP_UPLOAD_CHUNK entries. A flush plan is
+;;     never built while an upload is open, so log compaction cannot drop part of one.
 ;;   - Evicts clean immutable segments once `OP_S3_CHECKPOINT` commits, bounding
 ;;     memory & Raft WAL size to the unflushed cadence window.
 
@@ -46,7 +48,10 @@
   tier-make-hot-etag
   tier-apply-entry!
   tier-install-s3-snapshot!
+  tier-upload-open?
   tier-lookup
+  tier-lookup-range
+  tier-append-object-range!
   tier-has-key?
   tier-cache-cold-meta!
   tier-cache-cold-meta-checked!
@@ -72,11 +77,21 @@
   [s3-etag   : Bytes]
   [data      : Bytes])
 
+;; The one large object currently being assembled from log entries. Only the leader of `term`
+;; can extend it, so it is dead once an entry from a later term is applied.
+(define-struct PendingUpload
+  [open  : bool]
+  [id    : u64]
+  [term  : u64]
+  [total : u64]
+  [body  : Bytes])
+
 (define-struct TierState
   [objects           : (HashMap Bytes TierObj)]
   [last-applied      : u64]
   [last-applied-term : u64]
-  [s3-flushed-index  : u64])
+  [s3-flushed-index  : u64]
+  [upload            : PendingUpload])
 
 (define-struct TierLookup
   [kind     : u8]
@@ -141,12 +156,18 @@
 ;; Construction & Stats
 ;; ============================================================================
 
+(define-fn (upload-none) -> PendingUpload
+  (PendingUpload #f 0 0 0 (bytes-empty)))
+
 (define-fn (tier-state-new) -> TierState
-  (TierState (hashmap-new #:types (Bytes TierObj)) 0 0 0))
+  (TierState (hashmap-new #:types (Bytes TierObj)) 0 0 0 (upload-none)))
 
 (define-fn (tier-last-applied [t : (Ref TierState)]) -> u64 (field t last-applied))
 (define-fn (tier-last-applied-term [t : (Ref TierState)]) -> u64 (field t last-applied-term))
 (define-fn (tier-s3-flushed-index [t : (Ref TierState)]) -> u64 (field t s3-flushed-index))
+
+(define-fn (tier-upload-open? [t : (Ref TierState)]) -> bool
+  (let-view ([u (field t upload)]) (field u open)))
 
 (define-fn (tier-object-count [t : (Ref TierState)]) -> u64
   (let-view ([m (field t objects)])
@@ -181,6 +202,11 @@
 ;; ============================================================================
 
 (define-fn (tier-lookup [t : (Ref TierState)] [key : (Ref Bytes)]) -> TierLookup
+  (tier-lookup-range t key 0 #xffffffffffffffff))
+
+;; Like `tier-lookup`, but copies only `[off, off+len)` of the body (clamped to its end).
+(define-fn (tier-lookup-range [t : (Ref TierState)] [key : (Ref Bytes)]
+                              [off : u64] [len : u64]) -> TierLookup
   (let-view ([m (field t objects)])
     (hashmap-with-ref #:types (Bytes TierObj TierLookup) m key bytes-hash64 bytes-eq
       (lambda ([v : (Ref TierObj)])
@@ -189,7 +215,7 @@
             [(= st TSTATE_PRESENT)
              (TierLookup LOOKUP_HIT
                          (bytes-clone (field v hot-etag))
-                         (bytes-clone (field v data)))]
+                         (body-range-copy (field v data) off len))]
             [(= st TSTATE_DELETED)
              (TierLookup LOOKUP_DELETED (bytes-empty) (bytes-empty))]
             [else
@@ -197,6 +223,29 @@
                          (bytes-clone (field v hot-etag))
                          (bytes-empty))])))
       (TierLookup LOOKUP_MISS (bytes-empty) (bytes-empty)))))
+
+(define-fn (body-range-copy [body : (Ref Bytes)] [off : u64] [len : u64]) -> Bytes
+  (let-view ([(s total) (bytes-slice body)])
+    (if (>= off total)
+        (bytes-empty)
+        (let ([take (min len (- total off))])
+          (let-view ([piece (sub-slice s off take)])
+            (bytes-from-slice piece take))))))
+
+;; Append up to `len` bytes of `key`'s body at `off` to `dst`, provided the object is still the
+;; version written at `mod-index`. Lets the flusher copy a large body without one long lock hold.
+(define-fn (tier-append-object-range! [t : (Ref TierState)] [key : (Ref Bytes)]
+                                      [mod-index : u64] [off : u64] [len : u64]
+                                      [dst : (Mut Bytes)]) -> Unit
+  (let-view ([m (field t objects)])
+    (hashmap-with-ref #:types (Bytes TierObj Unit) m key bytes-hash64 bytes-eq
+      (lambda ([v : (Ref TierObj)])
+        (when (and (= (field v state) TSTATE_PRESENT)
+                   (= (field v mod-index) mod-index))
+          (let ([piece (body-range-copy (field v data) off len)])
+            (bytes-append! dst piece)))
+        (void))
+      (void))))
 
 ;; Populate the body of a `TSTATE_META_ONLY` entry after fetching its bytes from S3.
 ;; Legacy unchecked helper kept for internal tests.
@@ -339,6 +388,7 @@
                                       [cp : (Ref CheckpointPayload)]) -> Unit
   (let-view #:mut ([m (field t objects)])
     (hashmap-clear! m))
+  (set-field! t upload (upload-none))
   (set-field! t last-applied snap-index)
   (set-field! t last-applied-term snap-term)
   (let ([fidx (max snap-index (field cp flushed-index))])
@@ -386,6 +436,43 @@
                   (bytes-clone (field v s3-etag))))
       (PreCheck (trunc u8 0) (trunc u8 0) (trunc u8 0) (bytes-empty) (bytes-empty)))))
 
+;; Apply OP_UPLOAD_BEGIN / OP_UPLOAD_CHUNK. Anything malformed closes the upload, so the
+;; OP_PUT_OBJ / OP_CAS_OBJ that would complete it fails with OBJ_ERR on every replica alike.
+(define-fn (apply-upload-entry! [t : (Mut TierState)] [e : (Ref RaftLogEntry)]) -> Unit
+  (if (= (field e op) OP_UPLOAD_BEGIN)
+      (let ([total : u64 (let-view ([(ds dn) (bytes-slice (field e data))])
+                           (if (= dn 8) (load-be u64 ds 0) 0))])
+        (set-field! t upload
+          (if (and (> total 0) (<= total MAX_UPLOAD_BYTES))
+              (PendingUpload #t (field e req-id) (field e term) total (bytes-with-cap total))
+              (upload-none))))
+      (let ([fits : bool
+              (let-view ([u (field t upload)])
+                (let ([have (bytes-len (field u body))]
+                      [piece (bytes-len (field e data))])
+                  (and (field u open)
+                       (= (field u id) (field e req-id))
+                       (<= have (field u total))
+                       (<= piece (- (field u total) have)))))])
+        (if fits
+            (let-view #:mut ([u (field t upload)])
+              (let-view #:mut ([b (field u body)])
+                (bytes-append! b (field e data))))
+            (set-field! t upload (upload-none))))))
+
+;; Take the body of an OP_PUT_OBJ / OP_CAS_OBJ. Sets `out-ok` to #f if it names an upload
+;; that is missing or incomplete.
+(define-fn (take-entry-body! [t : (Mut TierState)] [e : (Ref RaftLogEntry)]
+                             [out-ok : (Mut bool)]) -> Bytes
+  (if (= (bitand (field e flags) OP_FLAG_UPLOADED) 0)
+      (bytes-clone (field e data))
+      (let-view #:mut ([u (field t upload)])
+        (mut-set! out-ok (and (field u open)
+                              (= (field u id) (field e req-id))
+                              (= (bytes-len (field u body)) (field u total))))
+        (set-field! u open #f)
+        (replace-field! u body (bytes-empty)))))
+
 (define-fn (tier-apply-entry! [t : (Mut TierState)] [e : (Ref RaftLogEntry)]) -> RaftApplyResult
   (let ([idx    (field e index)]
         [term   (field e term)]
@@ -397,15 +484,22 @@
       (return (RaftApplyResult OBJ_OK req-id idx op (trunc u8 0) (bytes-empty) (bytes-empty))))
     (set-field! t last-applied idx)
     (set-field! t last-applied-term term)
+    (when (let-view ([u (field t upload)]) (and (field u open) (!= (field u term) term)))
+      (set-field! t upload (upload-none)))
 
     (cond
       [(= op OP_NOOP)
        (RaftApplyResult OBJ_OK req-id idx OP_NOOP (trunc u8 0) (bytes-empty) (bytes-empty))]
 
       [(= op OP_PUT_OBJ)
-       (let* ([create-only (!= (bitand flags (trunc u8 1)) 0)]
+       (var [body-ok : bool #t])
+       (let* ([body (take-entry-body! t e body-ok)]
+              [create-only (!= (bitand flags (trunc u8 1)) 0)]
               [base-s3-ex  (if (!= (bitand flags (trunc u8 2)) 0) (trunc u8 1) (trunc u8 0))]
               [pc (inspect-existing t (field e key))])
+         (when (not body-ok)
+           (return (RaftApplyResult OBJ_ERR req-id idx OP_PUT_OBJ (trunc u8 0)
+                                    (bytes-clone (field e key)) (bytes-empty))))
          (when create-only
            (let ([already-live (if (= (field pc found) 1)
                                    (!= (field pc state) TSTATE_DELETED)
@@ -421,7 +515,7 @@
                            (bytes-clone (field pc s3-etag))
                            (bytes-clone (field e base-s3-etag)))]
                 [obj (TierObj kk TSTATE_PRESENT (trunc u8 1) s3-ex idx
-                              (bytes-clone new-etag) s3-et (bytes-clone (field e data)))]
+                              (bytes-clone new-etag) s3-et body)]
                 [notify (if (= kk OBJ_KIND_MAIN_HEAD) (trunc u8 1) (trunc u8 0))])
            (let-view #:mut ([m (field t objects)])
              (ignore (hashmap-insert! m k obj bytes-hash64 bytes-eq)))
@@ -429,7 +523,9 @@
                             (bytes-clone (field e key)) new-etag)))]
 
       [(= op OP_CAS_OBJ)
-       (let* ([want-create (= (bytes-len (field e expected-etag)) 0)]
+       (var [body-ok : bool #t])
+       (let* ([body (take-entry-body! t e body-ok)]
+              [want-create (= (bytes-len (field e expected-etag)) 0)]
               [base-s3-ex  (if (!= (bitand flags (trunc u8 1)) 0) (trunc u8 1) (trunc u8 0))]
               [pc (inspect-existing t (field e key))]
               [cas-ok : bool
@@ -442,6 +538,9 @@
                         (= base-s3-ex 0)
                         (and (= base-s3-ex 1)
                              (tier-etag-eq-normalized (field e base-s3-etag) (field e expected-etag)))))])
+         (when (not body-ok)
+           (return (RaftApplyResult OBJ_ERR req-id idx OP_CAS_OBJ (trunc u8 0)
+                                    (bytes-clone (field e key)) (bytes-empty))))
          (unless cas-ok
            (return (RaftApplyResult OBJ_CAS_CONFLICT req-id idx OP_CAS_OBJ (trunc u8 0)
                                     (bytes-clone (field e key)) (bytes-empty))))
@@ -453,7 +552,7 @@
                            (bytes-clone (field pc s3-etag))
                            (bytes-clone (field e base-s3-etag)))]
                 [obj (TierObj kk TSTATE_PRESENT (trunc u8 1) s3-ex idx
-                              (bytes-clone new-etag) s3-et (bytes-clone (field e data)))]
+                              (bytes-clone new-etag) s3-et body)]
                 [notify (if (= kk OBJ_KIND_MAIN_HEAD) (trunc u8 1) (trunc u8 0))])
            (let-view #:mut ([m (field t objects)])
              (ignore (hashmap-insert! m k obj bytes-hash64 bytes-eq)))
@@ -494,6 +593,11 @@
       [(= op OP_CONFIG)
        (RaftApplyResult OBJ_OK req-id idx OP_CONFIG (trunc u8 0) (bytes-empty) (bytes-empty))]
 
+      [(or (= op OP_UPLOAD_BEGIN) (= op OP_UPLOAD_CHUNK))
+       ;; Reports req-id 0: the waiter for this upload id completes with the final PUT/CAS.
+       (apply-upload-entry! t e)
+       (RaftApplyResult OBJ_OK 0 idx op (trunc u8 0) (bytes-empty) (bytes-empty))]
+
       [else
        (RaftApplyResult OBJ_ERR req-id idx op (trunc u8 0) (bytes-empty) (bytes-empty))])))
 
@@ -509,6 +613,15 @@
           (vec-push! dst (flush-item-clone it)))
         (recur (+! i 1))))))
 
+;; Immutable bodies over one chunk stay in the tier; the flusher copies them out piecewise with
+;; `tier-append-object-range!` instead of cloning them all here under the node lock.
+(define-fn (flush-deferred-len [body : (Ref Bytes)]) -> u64
+  (let ([n (bytes-len body)])
+    (if (> n UPLOAD_CHUNK_BYTES) n 0)))
+
+(define-fn (flush-inline-body [body : (Ref Bytes)]) -> Bytes
+  (if (> (flush-deferred-len body) 0) (bytes-empty) (bytes-clone body)))
+
 ;; Build a strictly ordered 4-phase S3 flush plan for all dirty objects <= last_applied:
 ;;   Phase 1: Immutable data (`seg/*.cow`, `meta/snaps/*`, other) via create-only PUT
 ;;   Phase 2: Branch manifests (`meta/heads/*`) via CAS PUT
@@ -518,7 +631,12 @@
 ;; Also snapshots clean mutable meta descriptors (`base-metas`) AT `target-idx` so
 ;; `tier-build-checkpoint-payload` never leaks post-`target-idx` hot_etags if concurrent
 ;; writes land while the S3 upload is in flight!
+;;
+;; Returns an empty plan while an upload is open: compacting through `last-applied` would drop
+;; the chunks applied so far, and a restarted node could then not rebuild the object.
 (define-fn (tier-build-flush-plan [t : (Ref TierState)]) -> FlushPlan
+  (when (tier-upload-open? t)
+    (return (FlushPlan 0 0 (vec-new #:types (FlushItem)) (vec-new #:types (MetaEtagPair)))))
   (let ([p1 (vec-new #:types (FlushItem))]
         [p2 (vec-new #:types (FlushItem))]
         [p3 (vec-new #:types (FlushItem))]
@@ -550,7 +668,8 @@
                                           (bytes-clone k)
                                           (bytes-clone (field v s3-etag))
                                           (bytes-empty)
-                                          (bytes-empty)))]
+                                          (bytes-empty)
+                                          0))]
                 [(= st TSTATE_PRESENT)
                  (cond
                    [(or (= kk OBJ_KIND_SEGMENT) (= kk OBJ_KIND_SNAP) (= kk OBJ_KIND_OTHER))
@@ -560,7 +679,8 @@
                                              (bytes-clone k)
                                              (bytes-clone (field v s3-etag))
                                              (bytes-clone (field v hot-etag))
-                                             (bytes-clone (field v data))))]
+                                             (flush-inline-body (field v data))
+                                             (flush-deferred-len (field v data))))]
                    [(= kk OBJ_KIND_BRANCH_HEAD)
                     (vec-push! p2 (FlushItem (trunc u8 2) FLUSH_ACT_PUT_CAS kk
                                              (field v s3-exists)
@@ -568,7 +688,8 @@
                                              (bytes-clone k)
                                              (bytes-clone (field v s3-etag))
                                              (bytes-clone (field v hot-etag))
-                                             (bytes-clone (field v data))))]
+                                             (bytes-clone (field v data))
+                                             0))]
                    [else
                     ;; OBJ_KIND_MAIN_HEAD or OBJ_KIND_REGISTRY
                     (vec-push! p3 (FlushItem (trunc u8 3) FLUSH_ACT_PUT_CAS kk
@@ -577,7 +698,8 @@
                                              (bytes-clone k)
                                              (bytes-clone (field v s3-etag))
                                              (bytes-clone (field v hot-etag))
-                                             (bytes-clone (field v data))))])]
+                                             (bytes-clone (field v data))
+                                             0))])]
                 [else (void)])))
           (void))))
     (let ([all (vec-with-cap #:types (FlushItem)
@@ -765,3 +887,90 @@
            (= (bytes-get (field ok-lu data) 0) 7)
            (= (field late-lu kind) LOOKUP_HIT)
            (= (bytes-get (field late-lu data) 0) 7)))))
+
+(define-fn (test-upload-begin [idx : u64] [term : u64] [id : u64] [total : u64]) -> RaftLogEntry
+  (let ([d (bytes-with-cap 8)])
+    (bytes-push-be-u64! d total)
+    (raft-entry-new idx term OP_UPLOAD_BEGIN (trunc u8 0) id (bytes-empty) (bytes-empty) (bytes-empty) d)))
+
+(define-fn (test-upload-chunk [idx : u64] [term : u64] [id : u64] [c : u8] [n : u64]) -> RaftLogEntry
+  (let ([d (bytes-with-cap n)])
+    (loop ([i : u64 0]) #:invariant (<= i n)
+      (when (< i n) (bytes-push! d c) (recur (+! i 1))))
+    (raft-entry-new idx term OP_UPLOAD_CHUNK (trunc u8 0) id (bytes-empty) (bytes-empty) (bytes-empty) d)))
+
+(define-fn (test-upload-finish [idx : u64] [term : u64] [id : u64] [key : (Ref Bytes)]) -> RaftLogEntry
+  (raft-entry-new idx term OP_CAS_OBJ OP_FLAG_UPLOADED id (bytes-clone key)
+                  (bytes-empty) (bytes-empty) (bytes-empty)))
+
+;; Apply `e` and return its status; asserts nothing.
+(define-fn (test-apply [t : (Mut TierState)] [e : RaftLogEntry]) -> i32
+  (let ([r (tier-apply-entry! t e)]) (field r status)))
+
+(define-test test-tier-upload-assembles-atomically
+  (var [ts : TierState (tier-state-new)])
+  (let* ([k-arr : (Array u8 16) (array-make 115 101 103 47 48 49 46 99 111 119 0 0 0 0 0 0)] ;; "seg/01.cow"
+         [o-arr : (Array u8 16) (array-make 120 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)] ;; "x"
+         [k (test-mk-bytes k-arr 10)]
+         [o (test-mk-bytes o-arr 1)]
+         [s1 (test-apply ts (test-upload-begin 1 1 7 5))]
+         [s2 (test-apply ts (test-upload-chunk 2 1 7 (trunc u8 1) 3))]
+         ;; An unrelated write may land between chunks
+         [s3 (test-apply ts (raft-entry-new 3 1 OP_PUT_OBJ (trunc u8 0) 8 (bytes-clone o)
+                                            (bytes-empty) (bytes-empty) (bytes-from-u8 (trunc u8 9))))]
+         [mid-kind (let ([lu (tier-lookup ts k)]) (field lu kind))]
+         [mid-open (tier-upload-open? ts)]
+         ;; `x` is dirty, but nothing may be flushed (and so compacted) mid-upload
+         [mid-plan (let ([p (tier-build-flush-plan ts)])
+                     (let-view ([its (field p items)]) (vec-len its)))]
+         [s4 (test-apply ts (test-upload-chunk 4 1 7 (trunc u8 2) 2))]
+         [s5 (test-apply ts (test-upload-finish 5 1 7 k))]
+         [lu (tier-lookup ts k)]
+         [rg (tier-lookup-range ts k 2 2)]
+         [past (tier-lookup-range ts k 5 4)]
+         [end-plan (let ([p (tier-build-flush-plan ts)])
+                     (let-view ([its (field p items)]) (vec-len its)))])
+    (var [part : Bytes (bytes-empty)])
+    (tier-append-object-range! ts k 5 3 100 part)  ;; current version: last two bytes
+    (tier-append-object-range! ts k 4 0 100 part)  ;; stale version: nothing
+    (and (= s1 OBJ_OK) (= s2 OBJ_OK) (= s3 OBJ_OK) (= s4 OBJ_OK) (= s5 OBJ_OK)
+         (= mid-kind LOOKUP_MISS) mid-open (= mid-plan 0)
+         (not (tier-upload-open? ts)) (= end-plan 2)
+         (= (bytes-len (field lu data)) 5)
+         (= (bytes-get (field lu data) 0) 1) (= (bytes-get (field lu data) 4) 2)
+         (= (bytes-len (field rg data)) 2)
+         (= (bytes-get (field rg data) 0) 1) (= (bytes-get (field rg data) 1) 2)
+         (= (field past kind) LOOKUP_HIT) (= (bytes-len (field past data)) 0)
+         (= (bytes-len part) 2))))
+
+(define-test test-tier-upload-incomplete-never-visible
+  (var [ts : TierState (tier-state-new)])
+  (let* ([k-arr : (Array u8 16) (array-make 115 101 103 47 48 49 46 99 111 119 0 0 0 0 0 0)] ;; "seg/01.cow"
+         [k (test-mk-bytes k-arr 10)]
+         ;; Finished one byte short
+         [_a (test-apply ts (test-upload-begin 1 1 7 3))]
+         [_b (test-apply ts (test-upload-chunk 2 1 7 (trunc u8 1) 2))]
+         [short (test-apply ts (test-upload-finish 3 1 7 k))]
+         ;; Chunk overruns the declared length
+         [_c (test-apply ts (test-upload-begin 4 1 8 1))]
+         [_d (test-apply ts (test-upload-chunk 5 1 8 (trunc u8 1) 2))]
+         [over (test-apply ts (test-upload-finish 6 1 8 k))]
+         ;; Finished under another id
+         [_e (test-apply ts (test-upload-begin 7 1 9 1))]
+         [_f (test-apply ts (test-upload-chunk 8 1 9 (trunc u8 1) 1))]
+         [wrong (test-apply ts (test-upload-finish 9 1 10 k))]
+         ;; Aborted by the leader
+         [_g (test-apply ts (test-upload-begin 10 1 11 1))]
+         [_h (test-apply ts (test-upload-begin 11 1 11 0))]
+         [aborted-open (tier-upload-open? ts)]
+         ;; Leader died mid-upload: the next leader's no-op discards it, and reusing its id
+         ;; (ids restart with the process) cannot pick up the old bytes
+         [_i (test-apply ts (test-upload-begin 12 1 12 2))]
+         [_j (test-apply ts (test-upload-chunk 13 1 12 (trunc u8 1) 2))]
+         [orphan-open (tier-upload-open? ts)]
+         [_k (test-apply ts (raft-entry-noop 14 2 0))]
+         [after-open (tier-upload-open? ts)]
+         [orphan (test-apply ts (test-upload-finish 15 2 12 k))])
+    (and (= short OBJ_ERR) (= over OBJ_ERR) (= wrong OBJ_ERR)
+         (not aborted-open) orphan-open (not after-open) (= orphan OBJ_ERR)
+         (= (tier-object-count ts) 0))))

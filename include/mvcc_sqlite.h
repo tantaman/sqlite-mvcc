@@ -1032,6 +1032,11 @@ typedef void (*db_obj_complete_cb)(void *cb_ctx, int status,
                                    const uint8_t *data, uint64_t len,
                                    const char *etag, uint64_t etag_len);
 
+/* `db_object_store_ops.flags`: engines on other nodes may hold read snapshots that this engine
+ * cannot see (e.g. Raft followers). GC and VACUUM then never delete superseded segments inline;
+ * they retire them to `meta/registry`, and a sweep deletes them after its grace period. */
+#define DB_OBJ_STORE_HAS_REMOTE_READERS 1u
+
 /* Keys, ETags and input data are borrowed until the method returns.
  * Backends that access these buffers asynchronously must first copy them.
  * The completion callback and its context remain valid until completion. */
@@ -1054,6 +1059,8 @@ typedef struct db_object_store_ops {
     int (*get_head_if_none_match_async)(void *ctx, const char *key,
                                         const char *if_none_match_etag, uint64_t etag_len,
                                         db_obj_complete_cb cb, void *cb_ctx);
+    /* Optional: DB_OBJ_STORE_* bits describing the store (0 = none). */
+    uint32_t flags;
 } db_object_store_ops;
 
 typedef struct db_obj_mem_stats {
@@ -1111,6 +1118,8 @@ int db_engine_sync_remote(db_engine *engine, int *out_updated);
 
 /* Compact live trees (when `compact != 0`) and delete superseded segment objects with
  * `retired_at <= min_keep_txid` (0 = auto-use current txid if no active local snapshots).
+ * When `meta/registry` exists or the store has DB_OBJ_STORE_HAS_REMOTE_READERS, segments are
+ * retired for a later `db_engine_sweep_objects` instead, and this returns 0.
  * Returns count of deleted segment objects (>= 0), or -1 on error. */
 int64_t db_engine_gc_objects(db_engine *engine, int compact, uint64_t min_keep_txid);
 

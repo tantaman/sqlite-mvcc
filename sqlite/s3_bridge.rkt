@@ -57,6 +57,7 @@
             [out_ops : (Mut u64)] [out_ctx : (Mut u64)]) -> i32)
 (import-c (s3_os_destroy_backend_client [ops : u64] [ctx : u64]) -> Unit)
 (import-c (s3_os_validate_vtable [ops : u64]) -> i32)
+(import-c (s3_os_vtable_has_remote_readers [ops : u64]) -> i32)
 
 (import-c (s3_os_vtable_get_range [ops : u64] [ops_ctx : u64]
                                   [key : (Ptr u8)] [klen : u64]
@@ -939,6 +940,9 @@
 
 (export-c (sqlite_obj_deferred_gc_count [hid : i64]) -> u64
   (s3-obj-deferred-gc-count hid))
+
+(export-c (sqlite_obj_has_remote_readers [hid : i64]) -> i32
+  (s3_os_vtable_has_remote_readers (s3-obj-ops hid)))
 
 (export-c (sqlite_obj_take_deferred_gc_seg [hid : i64] [max_retired_at : u64]) -> u64
   (s3-obj-take-deferred-gc-seg! hid max_retired_at))

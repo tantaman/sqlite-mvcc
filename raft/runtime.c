@@ -41,6 +41,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -62,6 +63,19 @@
 #define R_OP_DEL_OBJ       3u
 #define R_OP_S3_CHECKPOINT 4u
 #define R_OP_CONFIG        5u
+#define R_OP_UPLOAD_BEGIN  6u
+#define R_OP_UPLOAD_CHUNK  7u
+
+#define R_OP_FLAG_UPLOADED 8u
+
+/* Objects above one chunk are split across log entries (see `raft/types.rkt`) */
+#define UPLOAD_CHUNK_BYTES    (1024u * 1024u)
+#define MAX_UPLOAD_BYTES      (5ULL * 1024u * 1024u * 1024u)
+#define UPLOAD_MAX_UNAPPLIED  8u /* chunks proposed ahead of the last applied entry */
+
+/* Most WAL re-encoded under `mu` at a time. Above one chunk, so that a rewrite catches up with
+ * an upload that is appending meanwhile. */
+#define WAL_REWRITE_STEP_BYTES (2u * 1024u * 1024u)
 
 #define R_CFG_ADD_LEARNER    1u
 #define R_CFG_PROMOTE_VOTER  2u
@@ -307,6 +321,22 @@ typedef struct PendingProp {
     struct PendingProp *next;
 } PendingProp;
 
+/* A large write waiting for `upload_thread`. Byte fields point into the same allocation. */
+typedef struct UploadJob {
+    PendingProp      *prop;
+    uint8_t           op;
+    uint8_t           flags;
+    uint8_t          *key;
+    uint64_t          klen;
+    uint8_t          *exp_etag;
+    uint64_t          elen;
+    uint8_t          *base_s3_etag;
+    uint64_t          blen;
+    uint8_t          *data;
+    uint64_t          dlen;
+    struct UploadJob *next;
+} UploadJob;
+
 typedef struct PendingRead {
     uint64_t            req_id;
     uint64_t            read_index;
@@ -363,12 +393,14 @@ struct RaftNodeHandle {
     char     vote_path[1100];
     char     cp_path[1100];
     char     wal_path[1100];
+    char     wal_new_path[1100];
     char     lock_path[1100];
     char     prefix[512];
 
     int      lock_fd;
     int      wal_fd;
     uint64_t wal_bytes;
+    uint64_t wal_gen; /* bumped when log entries are removed: an unfinished rewrite is void */
     atomic_uint_fast64_t tmp_seq;
 
     /* Backing upstream cold/canonical store (S3 / mem / custom) */
@@ -399,6 +431,12 @@ struct RaftNodeHandle {
     PendingProp    *pending_tail;
     PendingRead    *read_head;
     PendingRead    *read_tail;
+
+    /* Large writes, split into chunks by `upload_thread` one at a time */
+    pthread_cond_t  upload_cv;
+    UploadJob      *upload_head;
+    UploadJob      *upload_tail;
+    int             flush_waiting; /* flusher needs a moment with no upload open: start no new one */
 
     /* Stats counters guarded by `mu` */
     uint64_t        s3_flush_ok;
@@ -438,6 +476,7 @@ struct RaftNodeHandle {
     pthread_cond_t  cb_cv;
     DoneCallback   *cb_head;
     DoneCallback   *cb_tail;
+    int             cb_closed;
 
     /* Follower attached engine & multi-DB head-notification mailbox -> notify_thread */
     pthread_mutex_t     notify_exec_mu; /* guards attached_engine & callbacks across detach */
@@ -461,6 +500,7 @@ struct RaftNodeHandle {
     pthread_mutex_t flush_mu;
     pthread_cond_t  flush_cv;
     int             flush_requested;
+    int             wal_rewrite_wanted;
     pthread_mutex_t flush_exec_mu; /* serializes manual + periodic S3 flushes */
 
     /* Lifecycle & fault injection */
@@ -471,6 +511,7 @@ struct RaftNodeHandle {
     pthread_t  cb_thread;
     pthread_t  notify_thread;
     pthread_t  flush_thread;
+    pthread_t  upload_thread;
     int        threads_started;
 };
 
@@ -716,6 +757,109 @@ static void resolve_pending_locked(RaftNodeHandle *n, uint64_t req_id, uint64_t 
     }
 }
 
+static void trigger_disk_fault_locked(RaftNodeHandle *n);
+
+/* =========================================================================
+ * WAL Rewrite (drop entries covered by a checkpoint)
+ * ========================================================================= */
+
+/* Encode up to WAL_REWRITE_STEP_BYTES of the retained log from entry `*next` and advance it.
+ * Returns NULL on OOM. */
+static uint8_t *encode_wal_step_locked(RaftNodeHandle *n, uint64_t *next, uint64_t *out_len) {
+    uint64_t from = *next;
+    BytesBox *b = raft_br_node_encode_wal_range(n->raft, from, WAL_REWRITE_STEP_BYTES, next);
+    uint64_t len = raft_br_bytes_len(b);
+    uint8_t *buf = (uint8_t *)malloc(len > 0 ? (size_t)len : 1);
+    if (buf && len > 0) raft_br_bytes_copy(b, buf, len);
+    raft_br_bytes_free(b);
+    *out_len = len;
+    return buf;
+}
+
+/* Finish the new WAL in `fd` with `tail` and switch to it. On failure `raft.wal` is either
+ * unchanged or replaced by a complete file, but this node can no longer tell which. */
+static int install_new_wal_locked(RaftNodeHandle *n, int fd, uint64_t written,
+                                  const uint8_t *tail, uint64_t tail_len) {
+    if (write_all_fd(fd, tail, (size_t)tail_len) != 0 || fsync(fd) != 0 ||
+        rename(n->wal_new_path, n->wal_path) != 0 || sync_parent_dir(n->data_dir) != 0) {
+        return -1;
+    }
+    if (n->wal_fd >= 0) close(n->wal_fd);
+    n->wal_fd = fd;
+    n->wal_bytes = written + tail_len;
+    return 0;
+}
+
+/* Always a new inode: `flush_thread` may still be writing to the one of a rewrite that a later
+ * checkpoint has overtaken, and by then that later rewrite can be the live `raft.wal`. */
+static int open_new_wal_locked(RaftNodeHandle *n) {
+    (void)unlink(n->wal_new_path);
+    return open(n->wal_new_path, O_WRONLY | O_CREAT | O_EXCL | O_APPEND, 0600);
+}
+
+/* Rewrite the WAL at once if what it keeps is short. Returns 1 if it is not, -1 on error. */
+static int rewrite_short_wal_locked(RaftNodeHandle *n) {
+    uint64_t next = raft_br_node_compact_index(n->raft) + 1;
+    uint64_t len = 0;
+    uint8_t *buf = encode_wal_step_locked(n, &next, &len);
+    if (!buf) return -1;
+    int rc = 1;
+    if (next > raft_br_node_last_log_index(n->raft)) {
+        int fd = open_new_wal_locked(n);
+        rc = fd >= 0 ? install_new_wal_locked(n, fd, 0, buf, len) : -1;
+        if (rc != 0 && fd >= 0) close(fd);
+    }
+    free(buf);
+    return rc;
+}
+
+static void request_wal_rewrite(RaftNodeHandle *n) {
+    pthread_mutex_lock(&n->flush_mu);
+    n->wal_rewrite_wanted = 1;
+    pthread_cond_signal(&n->flush_cv);
+    pthread_mutex_unlock(&n->flush_mu);
+}
+
+/* Rewrite a long WAL without stalling the node: `mu` is held only to encode one step at a time,
+ * and to append the last one. Until then `raft.wal` stays in use and valid, so giving up is safe. */
+static void rewrite_long_wal(RaftNodeHandle *n) {
+    int fd = -1;
+    uint64_t gen = 0, next = 0, written = 0;
+
+    pthread_mutex_lock(&n->mu);
+    while (atomic_load_explicit(&n->stopping, memory_order_acquire) == 0) {
+        if (fd < 0 || gen != n->wal_gen) {
+            if (fd >= 0) close(fd);
+            fd = open_new_wal_locked(n);
+            if (fd < 0) break;
+            gen = n->wal_gen;
+            next = raft_br_node_compact_index(n->raft) + 1;
+            written = 0;
+        }
+        uint64_t len = 0;
+        uint8_t *buf = encode_wal_step_locked(n, &next, &len);
+        if (!buf) break;
+        if (next > raft_br_node_last_log_index(n->raft)) {
+            if (install_new_wal_locked(n, fd, written, buf, len) == 0) fd = -1;
+            else trigger_disk_fault_locked(n);
+            free(buf);
+            break;
+        }
+        pthread_mutex_unlock(&n->mu);
+        /* Sync every step: a backlog of dirty pages would slow down the fsyncs done under `mu` */
+        int ok = write_all_fd(fd, buf, (size_t)len) == 0 && fsync(fd) == 0;
+        free(buf);
+        written += len;
+        pthread_mutex_lock(&n->mu);
+        if (!ok) break;
+    }
+    if (fd >= 0) {
+        close(fd);
+        (void)unlink(n->wal_new_path);
+    }
+    pthread_mutex_unlock(&n->mu);
+}
+
 /* =========================================================================
  * Execute Bedrock Raft Actions + Apply Committed Entries (Called under `n->mu`)
  * ========================================================================= */
@@ -726,6 +870,7 @@ static void trigger_disk_fault_locked(RaftNodeHandle *n) {
     fail_all_pending_locked(n, DB_OBJ_ERR);
     fail_all_reads_locked(n, DB_OBJ_ERR);
     pthread_cond_broadcast(&n->applied_cv);
+    pthread_cond_broadcast(&n->upload_cv);
     wake_io_thread(n);
 }
 
@@ -776,38 +921,19 @@ static void execute_actions_and_apply_locked(RaftNodeHandle *n) {
                     break;
                 }
                 n->wal_bytes += plen;
+                if (kind == R_ACT_PERSIST_TRUNCATE) n->wal_gen++;
             } else if (kind == R_ACT_PERSIST_COMPACT) {
                 /* Strict crash-safe order: `checkpoint.meta` and `vote.meta` were already fsynced
-                 * by the preceding actions! Now atomically rewrite `raft.wal` keeping only > compact_index. */
-                BytesBox *rem = raft_br_node_encode_remaining_wal(n->raft);
-                uint64_t rlen = raft_br_bytes_len(rem);
-                uint8_t *rbuf = rlen > 0 ? (uint8_t *)malloc((size_t)rlen) : NULL;
-                if (rlen > 0 && !rbuf) {
-                    raft_br_bytes_free(rem);
+                 * by the preceding actions, and recovery skips WAL entries <= compact_index. So a
+                 * long remainder (a large object being uploaded) can wait for `flush_thread`. */
+                n->wal_gen++;
+                int wrc = rewrite_short_wal_locked(n);
+                if (wrc < 0) {
                     free(pbuf);
                     disk_failed = 1;
                     break;
                 }
-                if (rbuf && rlen > 0) {
-                    raft_br_bytes_copy(rem, rbuf, rlen);
-                }
-                raft_br_bytes_free(rem);
-                int wrc = atomic_write_file(n->data_dir, n->wal_path,
-                                            rbuf ? rbuf : g_empty_byte, (size_t)rlen, &n->tmp_seq);
-                free(rbuf);
-                if (wrc != 0) {
-                    free(pbuf);
-                    disk_failed = 1;
-                    break;
-                }
-                if (n->wal_fd >= 0) close(n->wal_fd);
-                n->wal_fd = open(n->wal_path, O_WRONLY | O_CREAT | O_APPEND, 0600);
-                if (n->wal_fd < 0) {
-                    free(pbuf);
-                    disk_failed = 1;
-                    break;
-                }
-                n->wal_bytes = rlen;
+                if (wrc > 0) request_wal_rewrite(n);
             } else if (kind == R_ACT_S3_SNAP_INSTALLED) {
                 uint64_t sidx = raft_br_actions_arg0(acts, i);
                 uint64_t sterm = raft_br_actions_arg1(acts, i);
@@ -916,6 +1042,36 @@ static void execute_actions_and_apply_locked(RaftNodeHandle *n) {
             if (nacts == 0) break;
         }
     }
+}
+
+static int leads_term_locked(RaftNodeHandle *n, uint64_t term) {
+    return atomic_load_explicit(&n->stopping, memory_order_acquire) == 0 &&
+           raft_br_node_role(n->raft) == R_ROLE_LEADER &&
+           raft_br_node_term(n->raft) == term;
+}
+
+/* Release `mu` until something happens to the applied state, for at most ~25ms. */
+static void wait_applied_step_locked(RaftNodeHandle *n) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += 25000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    pthread_cond_timedwait(&n->applied_cv, &n->mu, &ts);
+}
+
+/* Wait until another entry is applied. Fails if this node stops leading `term`, or if nothing
+ * is applied for `propose_timeout_ms`. */
+static int wait_applied_progress_locked(RaftNodeHandle *n, uint64_t term) {
+    uint64_t seen = raft_br_node_last_applied(n->raft);
+    uint64_t deadline = mono_ms() + n->propose_timeout_ms;
+    while (raft_br_node_last_applied(n->raft) == seen) {
+        if (!leads_term_locked(n, term) || mono_ms() >= deadline) return -1;
+        wait_applied_step_locked(n);
+    }
+    return leads_term_locked(n, term) ? 0 : -1;
 }
 
 /* Raft §8 zero-WAL ReadIndex waiter (confirms leadership via quorum heartbeat, waits
@@ -1270,6 +1426,23 @@ static int default_engine_pin_and_retire(db_engine *eng, const char *pin_name,
  * 4-Phase S3 Cadence Flusher (Strict Order + HTTP 412 Fencing + Compaction)
  * ========================================================================= */
 
+/* Copy a body the flush plan left in the tier, releasing `mu` between chunks.
+ * Returns -1 if the object is no longer the version written at `mod_index`. */
+static int copy_deferred_body(RaftNodeHandle *n, const uint8_t *key, uint64_t klen,
+                              uint64_t mod_index, uint8_t *dst, uint64_t len) {
+    uint64_t off = 0;
+    while (off < len) {
+        uint64_t want = len - off < UPLOAD_CHUNK_BYTES ? len - off : UPLOAD_CHUNK_BYTES;
+        pthread_mutex_lock(&n->mu);
+        uint64_t got = raft_br_tier_copy_object_range(n->tier, key, klen, mod_index, off,
+                                                      dst + off, want);
+        pthread_mutex_unlock(&n->mu);
+        if (got != want) return -1;
+        off += got;
+    }
+    return 0;
+}
+
 static int run_one_s3_flush(RaftNodeHandle *n) {
     if (!n->backing_ops || !n->backing_ctx) return -1;
 
@@ -1338,8 +1511,21 @@ static int run_one_s3_flush(RaftNodeHandle *n) {
         pthread_mutex_unlock(&n->flush_exec_mu);
         return -1;
     }
-    FlushPlan *plan = raft_br_tier_build_flush_plan(n->tier);
+    /* Compacting the log mid-upload would lose its first chunks, so let any open one finish. */
+    uint64_t plan_term = raft_br_node_term(n->raft);
+    int blocked = 0;
+    n->flush_waiting = 1;
+    while (raft_br_tier_upload_open(n->tier) && !blocked) {
+        blocked = wait_applied_progress_locked(n, plan_term) != 0;
+    }
+    FlushPlan *plan = blocked ? NULL : raft_br_tier_build_flush_plan(n->tier);
+    n->flush_waiting = 0;
+    pthread_cond_broadcast(&n->applied_cv);
     pthread_mutex_unlock(&n->mu);
+    if (!plan) {
+        pthread_mutex_unlock(&n->flush_exec_mu);
+        return -1;
+    }
 
     uint64_t nitems = raft_br_flush_plan_len(plan);
 
@@ -1365,7 +1551,8 @@ static int run_one_s3_flush(RaftNodeHandle *n) {
         uint64_t klen    = raft_br_flush_item_key_len(plan, i);
         uint64_t selen   = raft_br_flush_item_s3_etag_len(plan, i);
         uint64_t helen   = raft_br_flush_item_hot_etag_len(plan, i);
-        uint64_t dlen    = raft_br_flush_item_data_len(plan, i);
+        uint64_t deferred = raft_br_flush_item_deferred_len(plan, i);
+        uint64_t dlen    = deferred > 0 ? deferred : raft_br_flush_item_data_len(plan, i);
 
         char *key = (char *)malloc((size_t)klen + 1);
         char s3_etag[256];
@@ -1388,7 +1575,18 @@ static int run_one_s3_flush(RaftNodeHandle *n) {
         if (helen > 0) raft_br_flush_item_copy_hot_etag(plan, i, (uint8_t *)hot_etag, helen);
         hot_etag[helen] = '\0';
 
-        if (dlen > 0) raft_br_flush_item_copy_data(plan, i, data, dlen);
+        if (deferred > 0) {
+            if (copy_deferred_body(n, (const uint8_t *)key, klen,
+                                   raft_br_flush_item_mod_index(plan, i), data, dlen) != 0) {
+                /* Deleted since the plan was built; the next flush sees the new state */
+                free(key);
+                free(data);
+                failed = 1;
+                break;
+            }
+        } else if (dlen > 0) {
+            raft_br_flush_item_copy_data(plan, i, data, dlen);
+        }
 
         if (action == R_FLUSH_ACT_PUT_CREATE) {
             /* Phase 1: immutable seg/<id>.cow or meta/snaps/<uid> via create-only If-None-Match: * */
@@ -1627,24 +1825,21 @@ static int raft_ops_get_range(void *ctx, const char *key, uint64_t offset, uint6
     uint64_t klen = (uint64_t)strlen(key);
 
     pthread_mutex_lock(&n->mu);
-    TierLookup *lu = raft_br_tier_lookup(n->tier, (const uint8_t *)key, klen);
+    TierLookup *lu = raft_br_tier_lookup_range(n->tier, (const uint8_t *)key, klen, offset, length);
     uint8_t lkind = raft_br_lookup_kind(lu);
     pthread_mutex_unlock(&n->mu);
 
     if (lkind == R_LOOKUP_HIT) {
-        uint64_t total = raft_br_lookup_data_len(lu);
-        uint64_t take = 0;
+        uint64_t take = raft_br_lookup_data_len(lu);
         uint8_t *buf = NULL;
-        if (offset < total && length > 0) {
-            uint64_t avail = total - offset;
-            take = avail < length ? avail : length;
+        if (take > 0) {
             buf = (uint8_t *)malloc((size_t)take);
             if (!buf) {
                 raft_br_lookup_free(lu);
                 cb(cb_ctx, DB_OBJ_ERR, NULL, 0, NULL, 0);
                 return DB_OBJ_OK;
             }
-            take = raft_br_lookup_copy_range(lu, offset, take, buf, take);
+            raft_br_lookup_copy_data(lu, buf, take);
         }
         char etag[256];
         uint64_t elen = raft_br_lookup_etag_len(lu);
@@ -1783,6 +1978,148 @@ static int raft_ops_get_head_inm(void *ctx, const char *key,
     return raft_ops_get_head_common((RaftNodeHandle *)ctx, key, inm_etag, inm_len, cb, cb_ctx);
 }
 
+/* Propose `prop->req_id` and track `prop` until it commits. Returns -1 (leaving `prop` with the
+ * caller) if the entry was not accepted. */
+static int propose_tracked_locked(RaftNodeHandle *n, PendingProp *prop, uint8_t op, uint8_t flags,
+                                  const uint8_t *key, uint64_t klen,
+                                  const uint8_t *exp_etag, uint64_t elen,
+                                  const uint8_t *base_s3_etag, uint64_t blen,
+                                  const uint8_t *data, uint64_t dlen) {
+    uint64_t now = mono_ms();
+    prop->term = raft_br_node_term(n->raft);
+    prop->deadline_ms = now + n->propose_timeout_ms;
+    prop->index = raft_br_node_propose(
+        n->raft, op, flags, prop->req_id,
+        safe_ptr(key, klen), klen,
+        safe_ptr(exp_etag, elen), elen,
+        safe_ptr(base_s3_etag, blen), blen,
+        safe_ptr(data, dlen), dlen, now);
+    if (prop->index == 0) return -1;
+
+    if (n->pending_tail) n->pending_tail->next = prop;
+    else n->pending_head = prop;
+    n->pending_tail = prop;
+
+    execute_actions_and_apply_locked(n);
+    return 0;
+}
+
+/* Replicate one large object: BEGIN, its chunks, then the PUT/CAS that publishes it. `mu` is
+ * released after every chunk, so heartbeats and small writes keep flowing in between.
+ * Returns -1 (leaving `job->prop` with the caller) if the final entry was never proposed. */
+static int run_upload_locked(RaftNodeHandle *n, UploadJob *job) {
+    while (n->flush_waiting && atomic_load_explicit(&n->stopping, memory_order_acquire) == 0) {
+        wait_applied_step_locked(n);
+    }
+    uint64_t term = raft_br_node_term(n->raft);
+    if (!leads_term_locked(n, term)) return -1;
+
+    uint64_t id = ++n->next_req_id;
+    uint8_t total_be[8];
+    for (int i = 0; i < 8; i++) total_be[i] = (uint8_t)(job->dlen >> (56 - 8 * i));
+
+    uint8_t op = R_OP_UPLOAD_BEGIN;
+    const uint8_t *piece = total_be;
+    uint64_t plen = sizeof(total_be);
+    uint64_t off = 0;
+    int ok = 1;
+    for (;;) {
+        uint64_t idx = raft_br_node_propose(n->raft, op, 0, id, g_empty_byte, 0, g_empty_byte, 0,
+                                            g_empty_byte, 0, piece, plen, mono_ms());
+        if (idx == 0) return -1;
+        execute_actions_and_apply_locked(n);
+
+        while (ok && idx >= raft_br_node_last_applied(n->raft) + UPLOAD_MAX_UNAPPLIED) {
+            ok = wait_applied_progress_locked(n, term) == 0;
+        }
+        if (!ok || off == job->dlen) break;
+
+        /* A bare unlock/lock would usually win the mutex straight back from the io thread */
+        pthread_mutex_unlock(&n->mu);
+        struct timespec pause = { 0, 50000L };
+        nanosleep(&pause, NULL);
+        pthread_mutex_lock(&n->mu);
+        ok = leads_term_locked(n, term);
+        if (!ok) break;
+
+        op = R_OP_UPLOAD_CHUNK;
+        piece = job->data + off;
+        plen = job->dlen - off < UPLOAD_CHUNK_BYTES ? job->dlen - off : UPLOAD_CHUNK_BYTES;
+        off += plen;
+    }
+
+    if (ok) {
+        job->prop->req_id = id;
+        if (propose_tracked_locked(n, job->prop, job->op, job->flags | R_OP_FLAG_UPLOADED,
+                                   job->key, job->klen, job->exp_etag, job->elen,
+                                   job->base_s3_etag, job->blen, NULL, 0) == 0) {
+            return 0;
+        }
+    }
+    if (leads_term_locked(n, term)) {
+        /* Still leading, so no new term will discard the partial upload: close it */
+        memset(total_be, 0, sizeof(total_be));
+        (void)raft_br_node_propose(n->raft, R_OP_UPLOAD_BEGIN, 0, id, g_empty_byte, 0,
+                                   g_empty_byte, 0, g_empty_byte, 0,
+                                   total_be, sizeof(total_be), mono_ms());
+        execute_actions_and_apply_locked(n);
+    }
+    return -1;
+}
+
+static void *upload_thread_main(void *arg) {
+    RaftNodeHandle *n = (RaftNodeHandle *)arg;
+    pthread_mutex_lock(&n->mu);
+    for (;;) {
+        while (!n->upload_head && atomic_load_explicit(&n->stopping, memory_order_acquire) == 0) {
+            pthread_cond_wait(&n->upload_cv, &n->mu);
+        }
+        UploadJob *job = n->upload_head;
+        if (!job) break;
+        n->upload_head = job->next;
+        if (!n->upload_head) n->upload_tail = NULL;
+
+        if (run_upload_locked(n, job) != 0) {
+            enqueue_done_cb(n, job->prop->cb, job->prop->cb_ctx, DB_OBJ_ERR, NULL, 0);
+            free(job->prop);
+        }
+        free(job);
+    }
+    pthread_mutex_unlock(&n->mu);
+    return NULL;
+}
+
+static uint8_t *append_bytes(uint8_t **at, const void *src, uint64_t len) {
+    uint8_t *dst = *at;
+    if (len > 0) memcpy(dst, src, (size_t)len);
+    *at = dst + len;
+    return dst;
+}
+
+static UploadJob *upload_job_new(PendingProp *prop, uint8_t op, uint8_t flags,
+                                 const char *key, uint64_t klen,
+                                 const char *exp_etag, uint64_t elen,
+                                 const char *base_s3_etag, uint64_t blen,
+                                 const uint8_t *data, uint64_t dlen) {
+    if (dlen > MAX_UPLOAD_BYTES) return NULL;
+    UploadJob *job = (UploadJob *)malloc(sizeof(*job) + (size_t)(klen + elen + blen + dlen));
+    if (!job) return NULL;
+    uint8_t *at = (uint8_t *)(job + 1);
+    job->prop = prop;
+    job->op = op;
+    job->flags = flags;
+    job->key = append_bytes(&at, key, klen);
+    job->klen = klen;
+    job->exp_etag = append_bytes(&at, exp_etag, elen);
+    job->elen = elen;
+    job->base_s3_etag = append_bytes(&at, base_s3_etag, blen);
+    job->blen = blen;
+    job->data = append_bytes(&at, data, dlen);
+    job->dlen = dlen;
+    job->next = NULL;
+    return job;
+}
+
 static int submit_write_proposal(RaftNodeHandle *n, uint8_t op, uint8_t flags,
                                  const char *key,
                                  const char *exp_etag, uint64_t elen,
@@ -1843,41 +2180,41 @@ static int submit_write_proposal(RaftNodeHandle *n, uint8_t op, uint8_t flags,
     prop->cb = cb;
     prop->cb_ctx = cb_ctx;
 
+    UploadJob *job = NULL;
+    if (data && dlen > UPLOAD_CHUNK_BYTES) {
+        job = upload_job_new(prop, op, flags, key, klen, exp_etag, elen,
+                             base_s3_etag, base_s3_elen, data, dlen);
+        if (!job) {
+            free(prop);
+            enqueue_done_cb(n, cb, cb_ctx, DB_OBJ_ERR, NULL, 0);
+            return DB_OBJ_OK;
+        }
+    }
+
+    int accepted = 0;
     pthread_mutex_lock(&n->mu);
-    if (atomic_load_explicit(&n->stopping, memory_order_acquire) != 0 ||
-        raft_br_node_role(n->raft) != R_ROLE_LEADER) {
-        pthread_mutex_unlock(&n->mu);
-        free(prop);
-        enqueue_done_cb(n, cb, cb_ctx, DB_OBJ_ERR, NULL, 0);
-        return DB_OBJ_OK;
+    if (atomic_load_explicit(&n->stopping, memory_order_acquire) == 0 &&
+        raft_br_node_role(n->raft) == R_ROLE_LEADER) {
+        if (job) {
+            if (n->upload_tail) n->upload_tail->next = job;
+            else n->upload_head = job;
+            n->upload_tail = job;
+            pthread_cond_signal(&n->upload_cv);
+            accepted = 1;
+        } else {
+            prop->req_id = ++n->next_req_id;
+            accepted = propose_tracked_locked(
+                n, prop, op, flags,
+                (const uint8_t *)key, klen, (const uint8_t *)exp_etag, elen,
+                (const uint8_t *)base_s3_etag, base_s3_elen, data, dlen) == 0;
+        }
     }
-
-    uint64_t now = mono_ms();
-    prop->req_id = ++n->next_req_id;
-    prop->term = raft_br_node_term(n->raft);
-    prop->deadline_ms = now + n->propose_timeout_ms;
-
-    uint64_t idx = raft_br_node_propose(
-        n->raft, op, flags, prop->req_id,
-        safe_ptr((const uint8_t *)key, klen), klen,
-        safe_ptr((const uint8_t *)exp_etag, elen), elen,
-        safe_ptr((const uint8_t *)base_s3_etag, base_s3_elen), base_s3_elen,
-        safe_ptr(data, dlen), dlen,
-        now);
-    if (idx == 0) {
-        pthread_mutex_unlock(&n->mu);
-        free(prop);
-        enqueue_done_cb(n, cb, cb_ctx, DB_OBJ_ERR, NULL, 0);
-        return DB_OBJ_OK;
-    }
-    prop->index = idx;
-
-    if (n->pending_tail) n->pending_tail->next = prop;
-    else n->pending_head = prop;
-    n->pending_tail = prop;
-
-    execute_actions_and_apply_locked(n);
     pthread_mutex_unlock(&n->mu);
+    if (!accepted) {
+        free(job);
+        free(prop);
+        enqueue_done_cb(n, cb, cb_ctx, DB_OBJ_ERR, NULL, 0);
+    }
     return DB_OBJ_OK;
 }
 
@@ -1913,6 +2250,7 @@ static const db_object_store_ops g_raft_node_ops = {
     .delete_async                 = raft_ops_delete,
     .destroy                      = raft_ops_destroy_noop,
     .get_head_if_none_match_async = raft_ops_get_head_inm,
+    .flags                        = DB_OBJ_STORE_HAS_REMOTE_READERS,
 };
 
 /* =========================================================================
@@ -2034,6 +2372,20 @@ static void parse_raft_addr(const char *addr, char *host_out, size_t hcap, uint1
     } else {
         snprintf(host_out, hcap, "%s", addr);
     }
+}
+
+/* Poller `udata` for sockets that have no PeerOut (wake pipe, listener, inbound conns).
+ * PeerOut is heap-allocated, so its address is always even; the low bit marks an fd. */
+static void *poll_udata_from_fd(int fd) {
+    return (void *)(((uintptr_t)(unsigned)fd << 1) | 1u);
+}
+
+static int poll_udata_is_fd(const void *udata) {
+    return (int)((uintptr_t)udata & 1u);
+}
+
+static int poll_udata_to_fd(const void *udata) {
+    return (int)((uintptr_t)udata >> 1);
 }
 
 static void peer_set_ev_mask(RaftNodeHandle *n, PeerOut *p, uint32_t new_mask) {
@@ -2306,10 +2658,7 @@ static void sync_peers_from_raft(RaftNodeHandle *n, uint64_t now) {
     }
 }
 
-static void drain_queued_sends(RaftNodeHandle *n, uint64_t now) {
-    if (atomic_exchange_explicit(&n->peers_dirty, 0, memory_order_acq_rel) != 0) {
-        sync_peers_from_raft(n, now);
-    }
+static void send_queued_rpcs(RaftNodeHandle *n, uint64_t now) {
     pthread_mutex_lock(&n->send_mu);
     struct QueuedRpc *q = n->send_head;
     n->send_head = NULL;
@@ -2328,6 +2677,13 @@ static void drain_queued_sends(RaftNodeHandle *n, uint64_t now) {
         free(q);
         q = next;
     }
+}
+
+static void drain_queued_sends(RaftNodeHandle *n, uint64_t now) {
+    if (atomic_exchange_explicit(&n->peers_dirty, 0, memory_order_acq_rel) != 0) {
+        sync_peers_from_raft(n, now);
+    }
+    send_queued_rpcs(n, now);
     prune_removed_peers(n, now, 0);
 }
 
@@ -2335,7 +2691,7 @@ static void inbound_set_ev_mask(RaftNodeHandle *n, size_t idx, uint32_t new_mask
     if (idx >= n->n_inbounds) return;
     InboundConn *ic = &n->inbounds[idx];
     if (ic->ev_mask == new_mask) return;
-    daemon_poller_update(&n->poller, ic->fd, ic->ev_mask, new_mask, NULL);
+    daemon_poller_update(&n->poller, ic->fd, ic->ev_mask, new_mask, poll_udata_from_fd(ic->fd));
     ic->ev_mask = new_mask;
 }
 
@@ -2365,7 +2721,7 @@ static int inbound_verify_peer_pin(RaftNodeHandle *n, RaftTlsConn *tls) {
     return -1;
 }
 
-static void handle_inbound_io(RaftNodeHandle *n, int fd, uint64_t now) {
+static void handle_inbound_io(RaftNodeHandle *n, int fd) {
     size_t idx = n->n_inbounds;
     for (size_t i = 0; i < n->n_inbounds; i++) {
         if (n->inbounds[i].fd == fd) { idx = i; break; }
@@ -2436,10 +2792,17 @@ static void handle_inbound_io(RaftNodeHandle *n, int fd, uint64_t now) {
                 raft_br_envelope_free(env);
 
                 pthread_mutex_lock(&n->mu);
-                (void)raft_br_node_step_rpc(n->raft, mtype, safe_ptr(pbuf, plen), plen, now);
+                (void)raft_br_node_step_rpc(n->raft, mtype, safe_ptr(pbuf, plen), plen, mono_ms());
                 execute_actions_and_apply_locked(n);
                 pthread_mutex_unlock(&n->mu);
                 free(pbuf);
+
+                /* Reply now rather than once the socket runs dry, which under a bulk transfer
+                 * is not soon. A changed roster is left to the main loop: it can free the
+                 * PeerOut that a later event of this poll batch points to. */
+                if (atomic_load_explicit(&n->peers_dirty, memory_order_acquire) == 0) {
+                    send_queued_rpcs(n, mono_ms());
+                }
             }
         } else if (n->inbounds[idx].tls) {
             if (r < 0 && want == RAFT_TLS_WANT_READ) {
@@ -2467,20 +2830,32 @@ static void *io_thread_main(void *arg) {
     RaftNodeHandle *n = (RaftNodeHandle *)arg;
     DaemonPollEvent evs[64];
     uint64_t last_tick = mono_ms();
+    int backlog = 0; /* committed entries left to apply: come straight back for them */
+
+#ifndef SO_NOSIGPIPE
+    /* OpenSSL writes with plain write(2), so a peer that hangs up raises SIGPIPE and would
+     * kill the host process. Linux has no SO_NOSIGPIPE; block the signal on this thread only
+     * (it owns every peer socket) and leave the process-wide handler alone. */
+    sigset_t pipe_set;
+    sigemptyset(&pipe_set);
+    sigaddset(&pipe_set, SIGPIPE);
+    (void)pthread_sigmask(SIG_BLOCK, &pipe_set, NULL);
+#endif
 
     while (atomic_load_explicit(&n->stopping, memory_order_acquire) == 0) {
         uint64_t now = mono_ms();
         drain_queued_sends(n, now);
 
-        int nev = daemon_poller_wait(&n->poller, evs, 64, 15);
+        int nev = daemon_poller_wait(&n->poller, evs, 64, backlog ? 0 : 15);
         now = mono_ms();
 
         for (int i = 0; i < nev; i++) {
-            int fd = evs[i].fd;
-            if (fd == n->wake_pipe[0]) {
+            void *udata = evs[i].udata;
+            int fd = poll_udata_is_fd(udata) ? poll_udata_to_fd(udata) : -1;
+            if (fd >= 0 && fd == n->wake_pipe[0]) {
                 uint8_t drain[64];
                 while (read(n->wake_pipe[0], drain, sizeof(drain)) > 0) {}
-            } else if (fd == n->listen_fd) {
+            } else if (fd >= 0 && fd == n->listen_fd) {
                 for (;;) {
                     int cfd = accept(n->listen_fd, NULL, NULL);
                     if (cfd < 0) break;
@@ -2503,11 +2878,12 @@ static void *io_thread_main(void *arg) {
                     ic->tls = tls;
                     ic->tls_handshaking = tls ? 1 : 0;
                     ic->ev_mask = DAEMON_EV_READ;
-                    daemon_poller_set(&n->poller, cfd, DAEMON_EV_READ, NULL);
+                    daemon_poller_set(&n->poller, cfd, DAEMON_EV_READ, poll_udata_from_fd(cfd));
                 }
-            } else if (evs[i].udata != NULL) {
-                PeerOut *p = (PeerOut *)evs[i].udata;
-                if (p->fd != fd) continue;
+            } else if (fd < 0) {
+                PeerOut *p = (PeerOut *)udata;
+                /* kqueue can report READ and WRITE separately; the first may have closed it */
+                if (p->fd < 0) continue;
                 if (evs[i].events & (DAEMON_EV_ERR | DAEMON_EV_EOF)) {
                     peer_close_out(n, p);
                 } else if (p->connecting && (evs[i].events & DAEMON_EV_WRITE)) {
@@ -2535,17 +2911,20 @@ static void *io_thread_main(void *arg) {
                     peer_flush_out(n, p);
                 }
             } else {
-                handle_inbound_io(n, fd, now);
+                handle_inbound_io(n, fd);
             }
         }
 
-        if (now >= last_tick + 10) {
+        now = mono_ms();
+        if (backlog || now >= last_tick + 10) {
             last_tick = now;
             pthread_mutex_lock(&n->mu);
+            now = mono_ms();
             raft_br_node_tick(n->raft, now);
             fail_timed_out_pending_locked(n, now);
             fail_timed_out_reads_locked(n, now);
             execute_actions_and_apply_locked(n);
+            backlog = raft_br_node_commit_index(n->raft) > raft_br_node_last_applied(n->raft);
             pthread_mutex_unlock(&n->mu);
         }
         drain_queued_sends(n, mono_ms());
@@ -2563,14 +2942,14 @@ static void *cb_thread_main(void *arg) {
     RaftNodeHandle *n = (RaftNodeHandle *)arg;
     for (;;) {
         pthread_mutex_lock(&n->cb_mu);
-        while (!n->cb_head && atomic_load_explicit(&n->stopping, memory_order_acquire) == 0) {
+        while (!n->cb_head && !n->cb_closed) {
             pthread_cond_wait(&n->cb_cv, &n->cb_mu);
         }
         DoneCallback *list = n->cb_head;
         n->cb_head = NULL;
         n->cb_tail = NULL;
-        int stop = atomic_load_explicit(&n->stopping, memory_order_acquire);
         pthread_mutex_unlock(&n->cb_mu);
+        if (!list) break;
 
         while (list) {
             DoneCallback *next = list->next;
@@ -2579,9 +2958,18 @@ static void *cb_thread_main(void *arg) {
             free(list);
             list = next;
         }
-        if (stop) break;
     }
     return NULL;
+}
+
+/* Run every callback queued so far, then end the thread. It outlives `stopping`, which a disk
+ * fault sets too: writes that fail after that still have to be told. */
+static void join_cb_thread(RaftNodeHandle *n) {
+    pthread_mutex_lock(&n->cb_mu);
+    n->cb_closed = 1;
+    pthread_cond_broadcast(&n->cb_cv);
+    pthread_mutex_unlock(&n->cb_mu);
+    pthread_join(n->cb_thread, NULL);
 }
 
 static void *notify_thread_main(void *arg) {
@@ -2648,7 +3036,7 @@ static void *flush_thread_main(void *arg) {
             pthread_mutex_unlock(&n->flush_mu);
             break;
         }
-        if (!n->flush_requested) {
+        if (!n->flush_requested && !n->wal_rewrite_wanted) {
             if (n->flush_interval_ms > 0) {
                 struct timespec ts;
                 clock_gettime(CLOCK_REALTIME, &ts);
@@ -2665,15 +3053,50 @@ static void *flush_thread_main(void *arg) {
             }
         }
         int stop = atomic_load_explicit(&n->stopping, memory_order_acquire);
+        int rewrite_wal = n->wal_rewrite_wanted;
+        n->wal_rewrite_wanted = 0;
+        int flush = !rewrite_wal || n->flush_requested;
         n->flush_requested = 0;
         pthread_mutex_unlock(&n->flush_mu);
 
         if (stop) break;
+        if (rewrite_wal) rewrite_long_wal(n);
+        if (!flush) continue;
         if (n->flush_interval_ms > 0 && raft_node_is_leader(n)) {
             (void)run_one_s3_flush(n);
         }
     }
     return NULL;
+}
+
+/* Start every worker thread, or none. */
+static int start_threads(RaftNodeHandle *n) {
+    if (pthread_create(&n->cb_thread, NULL, cb_thread_main, n) != 0) return -1;
+    if (pthread_create(&n->notify_thread, NULL, notify_thread_main, n) != 0) goto stop_cb;
+    if (pthread_create(&n->io_thread, NULL, io_thread_main, n) != 0) goto stop_notify;
+    if (pthread_create(&n->upload_thread, NULL, upload_thread_main, n) != 0) goto stop_io;
+    if (pthread_create(&n->flush_thread, NULL, flush_thread_main, n) != 0) goto stop_upload;
+    return 0;
+
+stop_upload:
+    pthread_mutex_lock(&n->mu);
+    atomic_store(&n->stopping, 1);
+    pthread_cond_broadcast(&n->upload_cv);
+    pthread_mutex_unlock(&n->mu);
+    pthread_join(n->upload_thread, NULL);
+stop_io:
+    atomic_store(&n->stopping, 1);
+    wake_io_thread(n);
+    pthread_join(n->io_thread, NULL);
+stop_notify:
+    pthread_mutex_lock(&n->notify_mu);
+    atomic_store(&n->stopping, 1);
+    pthread_cond_broadcast(&n->notify_cv);
+    pthread_mutex_unlock(&n->notify_mu);
+    pthread_join(n->notify_thread, NULL);
+stop_cb:
+    join_cb_thread(n);
+    return -1;
 }
 
 /* =========================================================================
@@ -2707,6 +3130,7 @@ int raft_node_start(const RaftNodeConfig *cfg, RaftNodeHandle **out) {
     snprintf(n->vote_path, sizeof(n->vote_path), "%s/vote.meta", cfg->data_dir);
     snprintf(n->cp_path, sizeof(n->cp_path), "%s/checkpoint.meta", cfg->data_dir);
     snprintf(n->wal_path, sizeof(n->wal_path), "%s/raft.wal", cfg->data_dir);
+    snprintf(n->wal_new_path, sizeof(n->wal_new_path), "%s/raft.wal.new", cfg->data_dir);
     snprintf(n->lock_path, sizeof(n->lock_path), "%s/raft.lock", cfg->data_dir);
     if (cfg->prefix) snprintf(n->prefix, sizeof(n->prefix), "%s", cfg->prefix);
 
@@ -2715,6 +3139,7 @@ int raft_node_start(const RaftNodeConfig *cfg, RaftNodeHandle **out) {
     if (n->lock_fd < 0 || flock(n->lock_fd, LOCK_EX | LOCK_NB) != 0) {
         goto fail;
     }
+    (void)unlink(n->wal_new_path); /* unfinished rewrite */
 
     /* 2. Wire backing cold object store (explicit ops OR built-in S3 HTTP/1.1 URI) */
     if (cfg->backing_ops && cfg->backing_ctx) {
@@ -2867,16 +3292,17 @@ int raft_node_start(const RaftNodeConfig *cfg, RaftNodeHandle **out) {
     if (pipe(n->wake_pipe) != 0) goto fail;
     set_nonblock_nodelay(n->wake_pipe[0]);
     set_nonblock_nodelay(n->wake_pipe[1]);
-    daemon_poller_set(&n->poller, n->wake_pipe[0], DAEMON_EV_READ, NULL);
+    daemon_poller_set(&n->poller, n->wake_pipe[0], DAEMON_EV_READ, poll_udata_from_fd(n->wake_pipe[0]));
 
     if (n->listen_port > 0) {
         n->listen_fd = bind_listen_socket(n->listen_host, n->listen_port);
         if (n->listen_fd < 0) goto fail;
-        daemon_poller_set(&n->poller, n->listen_fd, DAEMON_EV_READ, NULL);
+        daemon_poller_set(&n->poller, n->listen_fd, DAEMON_EV_READ, poll_udata_from_fd(n->listen_fd));
     }
 
     pthread_mutex_init(&n->mu, NULL);
     pthread_cond_init(&n->applied_cv, NULL);
+    pthread_cond_init(&n->upload_cv, NULL);
     pthread_mutex_init(&n->send_mu, NULL);
     pthread_mutex_init(&n->cb_mu, NULL);
     pthread_cond_init(&n->cb_cv, NULL);
@@ -2893,31 +3319,7 @@ int raft_node_start(const RaftNodeConfig *cfg, RaftNodeHandle **out) {
     atomic_store_explicit(&n->peers_dirty, 0, memory_order_release);
 
     /* 7. Launch worker threads */
-    if (pthread_create(&n->cb_thread, NULL, cb_thread_main, n) != 0) goto fail_threads;
-    if (pthread_create(&n->notify_thread, NULL, notify_thread_main, n) != 0) {
-        atomic_store(&n->stopping, 1);
-        pthread_cond_broadcast(&n->cb_cv);
-        pthread_join(n->cb_thread, NULL);
-        goto fail_threads;
-    }
-    if (pthread_create(&n->io_thread, NULL, io_thread_main, n) != 0) {
-        atomic_store(&n->stopping, 1);
-        pthread_cond_broadcast(&n->cb_cv);
-        pthread_cond_broadcast(&n->notify_cv);
-        pthread_join(n->cb_thread, NULL);
-        pthread_join(n->notify_thread, NULL);
-        goto fail_threads;
-    }
-    if (pthread_create(&n->flush_thread, NULL, flush_thread_main, n) != 0) {
-        atomic_store(&n->stopping, 1);
-        wake_io_thread(n);
-        pthread_cond_broadcast(&n->cb_cv);
-        pthread_cond_broadcast(&n->notify_cv);
-        pthread_join(n->io_thread, NULL);
-        pthread_join(n->cb_thread, NULL);
-        pthread_join(n->notify_thread, NULL);
-        goto fail_threads;
-    }
+    if (start_threads(n) != 0) goto fail_threads;
     n->threads_started = 1;
 
     *out = n;
@@ -2926,6 +3328,7 @@ int raft_node_start(const RaftNodeConfig *cfg, RaftNodeHandle **out) {
 fail_threads:
     pthread_mutex_destroy(&n->mu);
     pthread_cond_destroy(&n->applied_cv);
+    pthread_cond_destroy(&n->upload_cv);
     pthread_mutex_destroy(&n->send_mu);
     pthread_mutex_destroy(&n->cb_mu);
     pthread_cond_destroy(&n->cb_cv);
@@ -2964,7 +3367,7 @@ void raft_node_stop(RaftNodeHandle *n) {
     atomic_store_explicit(&n->stopping, 1, memory_order_release);
 
     if (n->threads_started) {
-        /* Wake all 4 threads */
+        /* Wake all worker threads */
         pthread_mutex_lock(&n->flush_mu);
         pthread_cond_broadcast(&n->flush_cv);
         pthread_mutex_unlock(&n->flush_mu);
@@ -2988,13 +3391,15 @@ void raft_node_stop(RaftNodeHandle *n) {
         pthread_mutex_unlock(&n->notify_mu);
         pthread_mutex_unlock(&n->notify_exec_mu);
 
-        /* Wake any wait_applied callers before joining */
+        /* Wake the uploader and any wait_applied callers before joining */
         pthread_mutex_lock(&n->mu);
         pthread_cond_broadcast(&n->applied_cv);
+        pthread_cond_broadcast(&n->upload_cv);
         pthread_mutex_unlock(&n->mu);
 
-        /* Join flush & io first so no more callbacks are enqueued, then fail leftovers, then join cb */
+        /* Join these first so no more callbacks are enqueued, then fail leftovers, then join cb */
         pthread_join(n->flush_thread, NULL);
+        pthread_join(n->upload_thread, NULL);
         pthread_join(n->io_thread, NULL);
         pthread_join(n->notify_thread, NULL);
 
@@ -3003,10 +3408,7 @@ void raft_node_stop(RaftNodeHandle *n) {
         fail_all_reads_locked(n, DB_OBJ_ERR);
         pthread_mutex_unlock(&n->mu);
 
-        pthread_mutex_lock(&n->cb_mu);
-        pthread_cond_broadcast(&n->cb_cv);
-        pthread_mutex_unlock(&n->cb_mu);
-        pthread_join(n->cb_thread, NULL);
+        join_cb_thread(n);
     }
 
     /* Drain any unsent RPC buffers */
@@ -3051,6 +3453,7 @@ void raft_node_stop(RaftNodeHandle *n) {
 
     pthread_mutex_destroy(&n->mu);
     pthread_cond_destroy(&n->applied_cv);
+    pthread_cond_destroy(&n->upload_cv);
     pthread_mutex_destroy(&n->send_mu);
     pthread_mutex_destroy(&n->cb_mu);
     pthread_cond_destroy(&n->cb_cv);

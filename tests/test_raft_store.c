@@ -1914,6 +1914,9 @@ static void test_8_mtls13_ca_and_leaf_pinning(void) {
         REQUIRE(db_conn_open(eng, NULL, &c) == DB_OK, "conn");
         REQUIRE(db_exec(c, "CREATE TABLE sec(id INTEGER PRIMARY KEY, v TEXT);"
                            "INSERT INTO sec VALUES (1, 'encrypted-mtls13');", NULL) == DB_OK, "write");
+        /* ~8 MB in one transaction: many times what the socket and TLS buffers hold */
+        REQUIRE(db_exec(c, "INSERT INTO sec WITH RECURSIVE c(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM c WHERE i < 2000) "
+                           "SELECT i, printf('%04000d', i) FROM c", NULL) == DB_OK, "bulk write");
         db_conn_close(c);
     }
     REQUIRE(raft_node_flush_s3(nodes[li]) == 0, "flush mTLS cluster to S3");
@@ -1955,7 +1958,7 @@ static void test_8_mtls13_ca_and_leaf_pinning(void) {
 
     REQUIRE(sqlite3_open_v2(s3_uri, &ext_db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK, "open S3");
     int64_t cnt = 0;
-    REQUIRE(sqlite3_query_i64(ext_db, "SELECT COUNT(*) FROM sec", &cnt) == SQLITE_OK && cnt == 1,
+    REQUIRE(sqlite3_query_i64(ext_db, "SELECT COUNT(*) FROM sec", &cnt) == SQLITE_OK && cnt == 2000,
             "native S3 read of CA mTLS cluster data");
     sqlite3_close(ext_db);
     ext_db = NULL;
@@ -2182,6 +2185,747 @@ cleanup:
     rm_rf(root);
 }
 
+/* =========================================================================
+ * Test 10: Leader VACUUM vs. an Open Follower Read Snapshot
+ *
+ * The leader's GC cannot see readers on other nodes, so in Raft mode it must retire
+ * superseded segments through `meta/registry` rather than delete them inline. Each case
+ * opens a read snapshot, optionally runs VACUUM on the leader, waits for the reader's
+ * node to apply it, then finishes reading. A snapshot must stay readable either way.
+ *
+ * The first three cases are controls that isolate the follower + VACUUM combination.
+ * ========================================================================= */
+
+#define T10_ROWS     1500
+#define T10_BATCH    100
+#define T10_PAYLOAD  4000
+
+typedef struct GcReaderCase {
+    const char *label;
+    int         reader_on_leader; /* 1 = snapshot held by leader's engine, 0 = follower's */
+    int         vacuum;           /* 1 = run VACUUM on leader while the snapshot is open */
+    int         registry;         /* 1 = `meta/registry` exists (CREATE SNAPSHOT ran first) */
+    int         flush_first;      /* 1 = segments already in S3 before the snapshot opens */
+    int         streaming;        /* 1 = one half-stepped SELECT, 0 = BEGIN + two SELECTs */
+} GcReaderCase;
+
+static int run_gc_reader_case(const GcReaderCase *gc, int idx) {
+    char root[256], prefix[32];
+    snprintf(root, sizeof(root), "/tmp/mvcc_raft_t10_%d_%d", (int)getpid(), idx);
+    snprintf(prefix, sizeof(prefix), "t10c%d", idx);
+    rm_rf(root);
+    mkdir(root, 0755);
+
+    LoopbackS3 s3;
+    int s3_started = 0;
+    int ok = 0;
+    RaftNodeHandle *nodes[3] = { NULL, NULL, NULL };
+    db_engine *leng = NULL, *feng = NULL;
+    db_conn *wc = NULL, *rc_conn = NULL, *fresh = NULL;
+    db_stmt *st = NULL;
+    int fi = -1;
+
+    REQUIRE(loopback_s3_start(&s3) == 0, "start loopback s3");
+    s3_started = 1;
+
+    char s3_uri[512];
+    snprintf(s3_uri, sizeof(s3_uri),
+             "s3://mvcc/%s?endpoint=http://127.0.0.1:%u&access_key=ak&secret_key=sk&path_style=1",
+             prefix, (unsigned)s3.port);
+
+    RaftPeerAddr peers[3];
+    for (int i = 0; i < 3; i++) {
+        peers[i].node_id = (uint64_t)(i + 1);
+        peers[i].host = "127.0.0.1";
+        peers[i].port = pick_ephemeral_port();
+        REQUIRE(peers[i].port > 0, "pick port");
+    }
+    for (int i = 0; i < 3; i++) {
+        char ndir[320];
+        snprintf(ndir, sizeof(ndir), "%s/n%d", root, i + 1);
+        RaftNodeConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.self_id = (uint64_t)(i + 1);
+        cfg.peers = peers;
+        cfg.n_peers = 3;
+        cfg.data_dir = ndir;
+        cfg.prefix = prefix;
+        cfg.backing_s3_uri = s3_uri;
+        cfg.flush_interval_ms = 0; /* manual flush only */
+        cfg.heartbeat_ms = 30;
+        cfg.election_min_ms = 300;
+        cfg.election_max_ms = 600;
+        cfg.rng_seed = (uint64_t)(10000 + idx * 1000 + i * 71);
+        REQUIRE(raft_node_start(&cfg, &nodes[i]) == 0, "start node %d", i + 1);
+    }
+    int li = wait_for_leader(nodes, 3, -1, 15000);
+    REQUIRE(li >= 0, "elect leader");
+    fi = (li + 1) % 3;
+
+    const db_object_store_ops *ops = NULL;
+    void *octx = NULL;
+    raft_node_object_store_ops(nodes[li], &ops, &octx);
+    REQUIRE(db_engine_open_object(prefix, ops, octx, 0, NULL, 0, 16, 0, &leng) == DB_OK, "open leader eng");
+    REQUIRE(db_conn_open(leng, NULL, &wc) == DB_OK, "leader conn");
+    REQUIRE(exec_sql(wc, "CREATE TABLE big(id INTEGER PRIMARY KEY, payload TEXT)") == DB_OK, "create");
+    for (int b = 0; b < T10_ROWS; b += T10_BATCH) {
+        REQUIRE(exec_sql(wc, "BEGIN") == DB_OK, "begin batch");
+        for (int id = b + 1; id <= b + T10_BATCH; id++) {
+            char sql[160];
+            snprintf(sql, sizeof(sql), "INSERT INTO big VALUES(%d, printf('%%0%dd', %d))", id, T10_PAYLOAD, id);
+            REQUIRE(exec_sql(wc, sql) == DB_OK, "insert %d", id);
+        }
+        REQUIRE(exec_sql(wc, "COMMIT") == DB_OK, "commit batch");
+    }
+    if (gc->registry) {
+        REQUIRE(exec_sql(wc, "CREATE SNAPSHOT reg_seed") == DB_OK, "create registry");
+        REQUIRE(exec_sql(wc, "DROP SNAPSHOT reg_seed") == DB_OK, "drop seed snapshot (registry stays)");
+    }
+    if (gc->flush_first) REQUIRE(raft_node_flush_s3(nodes[li]) == 0, "flush to S3");
+
+    REQUIRE(raft_node_wait_applied(nodes[fi], raft_node_last_applied(nodes[li]), 5000) == 0, "follower catch-up");
+    raft_node_object_store_ops(nodes[fi], &ops, &octx);
+    REQUIRE(db_engine_open_object(prefix, ops, octx, 0, NULL, 0, 16, 0, &feng) == DB_OK, "open follower eng");
+    raft_node_attach_engine(nodes[fi], feng);
+
+    /* 1. Open the read snapshot and touch only the first few rows */
+    int64_t got_rows = 0, got_sum = 0;
+    int step_rc = DB_OK;
+    REQUIRE(db_conn_open(gc->reader_on_leader ? leng : feng, NULL, &rc_conn) == DB_OK, "reader conn");
+    if (gc->streaming) {
+        REQUIRE(db_prepare(rc_conn, "SELECT id, payload FROM big", -1, &st, NULL) == DB_OK, "prepare scan");
+        for (int i = 0; i < 5; i++) {
+            REQUIRE((step_rc = db_step_blocking(st)) == DB_ROW, "scan row %d rc=%d", i, step_rc);
+            got_rows++;
+            got_sum += db_column_int64(st, 0);
+        }
+    } else {
+        int64_t first = 0;
+        REQUIRE(exec_sql(rc_conn, "BEGIN") == DB_OK, "reader BEGIN");
+        REQUIRE(query_i64(rc_conn, "SELECT id FROM big WHERE id = 1", &first) == DB_OK && first == 1,
+                "reader pins snapshot");
+    }
+
+    /* 2. VACUUM on the leader; wait until the follower has applied every resulting entry */
+    RaftNodeStats before, after;
+    raft_node_get_stats(nodes[fi], &before);
+    if (gc->vacuum) REQUIRE(exec_sql(wc, "VACUUM") == DB_OK, "leader VACUUM");
+    REQUIRE(raft_node_wait_applied(nodes[fi], raft_node_last_applied(nodes[li]), 5000) == 0, "follower applies VACUUM");
+    raft_node_get_stats(nodes[fi], &after);
+
+    /* 3. Finish reading at the ORIGINAL snapshot */
+    if (!gc->streaming) {
+        REQUIRE(db_prepare(rc_conn, "SELECT id, payload FROM big", -1, &st, NULL) == DB_OK, "prepare read");
+    }
+    while ((step_rc = db_step_blocking(st)) == DB_ROW) {
+        got_rows++;
+        got_sum += db_column_int64(st, 0);
+    }
+    char emsg[160];
+    snprintf(emsg, sizeof(emsg), "%s", step_rc == DB_DONE ? "ok" : db_errmsg(rc_conn));
+    db_finalize(st);
+    st = NULL;
+
+    /* 4. A brand-new snapshot on the same follower must see all rows regardless */
+    int64_t fresh_cnt = -1;
+    int fresh_rc = DB_ERROR;
+    int updated = 0;
+    REQUIRE(db_engine_sync_remote(feng, &updated) == DB_OK, "follower sync");
+    REQUIRE(db_conn_open(feng, NULL, &fresh) == DB_OK, "fresh follower conn");
+    fresh_rc = query_i64(fresh, "SELECT COUNT(*) FROM big", &fresh_cnt);
+
+    pthread_mutex_lock(&s3.mu);
+    uint64_t s3_dels = s3.req_deletes;
+    pthread_mutex_unlock(&s3.mu);
+
+    const int64_t want_sum = (int64_t)T10_ROWS * (T10_ROWS + 1) / 2;
+    ok = step_rc == DB_DONE && got_rows == T10_ROWS && got_sum == want_sum &&
+         fresh_rc == DB_OK && fresh_cnt == T10_ROWS;
+    printf("  %-4s %-58s rows=%" PRId64 "/%d rc=%d (%s) | tier objs %" PRIu64 "->%" PRIu64
+           ", S3 DELETEs %" PRIu64 ", fresh follower read=%" PRId64 "\n",
+           ok ? "ok" : "BAD", gc->label, got_rows, T10_ROWS, step_rc, emsg,
+           before.object_count, after.object_count, s3_dels, fresh_cnt);
+    goto cleanup;
+
+fail:
+    ok = 0;
+cleanup:
+    if (st) db_finalize(st);
+    if (rc_conn) db_conn_close(rc_conn);
+    if (fresh) db_conn_close(fresh);
+    if (wc) db_conn_close(wc);
+    if (fi >= 0 && nodes[fi]) raft_node_attach_engine(nodes[fi], NULL);
+    if (feng) db_engine_close(feng);
+    if (leng) db_engine_close(leng);
+    for (int i = 0; i < 3; i++) {
+        if (nodes[i]) raft_node_stop(nodes[i]);
+    }
+    if (s3_started) loopback_s3_stop(&s3);
+    rm_rf(root);
+    return ok;
+}
+
+static void test_10_leader_vacuum_vs_follower_snapshot(void) {
+    printf("[TEST 10] Leader VACUUM must not break an open follower read snapshot...\n");
+    static const GcReaderCase cases[] = {
+        /* label                                                    ldr vac reg fls str */
+        { "control: follower txn, no VACUUM",                        0,  0,  0,  0,  0 },
+        { "control: LEADER txn + VACUUM",                            1,  1,  0,  0,  0 },
+        { "control: follower txn + VACUUM, registry present",        0,  1,  1,  0,  0 },
+        { "follower txn + VACUUM, segments not yet in S3",           0,  1,  0,  0,  0 },
+        { "follower txn + VACUUM, segments already in S3",           0,  1,  0,  1,  0 },
+        { "follower half-read SELECT + VACUUM, not yet in S3",       0,  1,  0,  0,  1 },
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        if (!run_gc_reader_case(&cases[i], (int)i)) bad++;
+    }
+    if (bad == 0) {
+        printf("  [PASS] Test 10 (follower snapshots survive leader VACUUM)\n");
+        g_passed++;
+    } else {
+        fprintf(stderr, "  [FAIL] Test 10: %d case(s) lost an open read snapshot\n", bad);
+        g_failed++;
+    }
+}
+
+/* =========================================================================
+ * Test 11: Segments Retired by VACUUM Are Reclaimed, but Never Under a Local Reader
+ *
+ * In Raft mode VACUUM only retires superseded segments (Test 10). Each later VACUUM must
+ * delete the ones past the grace period, or a database that never calls sweep would grow
+ * forever, and must skip that while a snapshot is open on the leader itself.
+ * ========================================================================= */
+
+typedef struct GetWait {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    int             done;
+    int             status;
+    uint8_t         data[8192];
+    uint64_t        len;
+    char            etag[256];
+    uint64_t        etag_len;
+} GetWait;
+
+static void get_wait_cb(void *ctx, int status, const uint8_t *data, uint64_t len,
+                        const char *etag, uint64_t etag_len) {
+    GetWait *w = (GetWait *)ctx;
+    pthread_mutex_lock(&w->mu);
+    w->status = status;
+    w->len = 0;
+    if (data && len <= sizeof(w->data)) {
+        memcpy(w->data, data, (size_t)len);
+        w->len = len;
+    }
+    if (etag && etag_len < sizeof(w->etag)) {
+        memcpy(w->etag, etag, (size_t)etag_len);
+        w->etag_len = etag_len;
+    }
+    w->done = 1;
+    pthread_cond_signal(&w->cv);
+    pthread_mutex_unlock(&w->mu);
+}
+
+static int get_wait_await(GetWait *w) {
+    pthread_mutex_lock(&w->mu);
+    while (!w->done) pthread_cond_wait(&w->cv, &w->mu);
+    w->done = 0;
+    int st = w->status;
+    pthread_mutex_unlock(&w->mu);
+    return st;
+}
+
+/* Rewrite `meta/registry` with a 1 ms grace period (u64 BE at byte 16, trailing CRC32). */
+static int set_registry_grace_1ms(const db_object_store_ops *ops, void *octx, const char *key) {
+    static GetWait w;
+    memset(&w, 0, sizeof(w));
+    pthread_mutex_init(&w.mu, NULL);
+    pthread_cond_init(&w.cv, NULL);
+    int rc = -1;
+    if (ops->get_head_async(octx, key, get_wait_cb, &w) != DB_OBJ_OK) goto out;
+    if (get_wait_await(&w) != DB_OBJ_OK || w.len < 44 || memcmp(w.data, "LMRG", 4) != 0) goto out;
+
+    static uint8_t buf[8192];
+    uint64_t n = w.len;
+    memcpy(buf, w.data, (size_t)n);
+    memset(buf + 16, 0, 8);
+    buf[23] = 1;
+    uint32_t crc = 0xffffffffu;
+    for (uint64_t i = 0; i < n - 4; i++) {
+        crc ^= buf[i];
+        for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+    }
+    crc = ~crc;
+    for (int i = 0; i < 4; i++) buf[n - 4 + (uint64_t)i] = (uint8_t)(crc >> (24 - 8 * i));
+
+    char etag[256];
+    uint64_t elen = w.etag_len;
+    memcpy(etag, w.etag, (size_t)elen);
+    if (ops->put_cas_async(octx, key, etag, elen, buf, n, get_wait_cb, &w) != DB_OBJ_OK) goto out;
+    rc = get_wait_await(&w) == DB_OBJ_OK ? 0 : -1;
+out:
+    pthread_cond_destroy(&w.cv);
+    pthread_mutex_destroy(&w.mu);
+    return rc;
+}
+
+static void test_11_vacuum_reclaims_retired_segments(void) {
+    printf("[TEST 11] Raft-mode VACUUM reclaims retired segments after the grace period...\n");
+    char root[256];
+    snprintf(root, sizeof(root), "/tmp/mvcc_raft_t11_%d", (int)getpid());
+    rm_rf(root);
+    mkdir(root, 0755);
+
+    const db_object_store_ops *mops = NULL, *ops = NULL;
+    void *mctx = db_object_store_mem_create(0, &mops), *octx = NULL;
+    RaftNodeHandle *node = NULL;
+    db_engine *eng = NULL;
+    db_conn *wc = NULL, *rd = NULL;
+    db_stmt *st = NULL;
+    const int rows = 600;
+
+    RaftPeerAddr peer = { .node_id = 1, .host = "127.0.0.1", .port = pick_ephemeral_port() };
+    RaftNodeConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.self_id = 1;
+    cfg.peers = &peer;
+    cfg.n_peers = 1;
+    cfg.data_dir = root;
+    cfg.prefix = "t11";
+    cfg.backing_ops = mops;
+    cfg.backing_ctx = mctx;
+    cfg.rng_seed = 1111;
+    REQUIRE(raft_node_start(&cfg, &node) == 0, "start node");
+    REQUIRE(wait_for_leader(&node, 1, -1, 5000) == 0, "elect leader");
+    raft_node_object_store_ops(node, &ops, &octx);
+    REQUIRE(db_engine_open_object("t11", ops, octx, 0, NULL, 0, 16, 0, &eng) == DB_OK, "open engine");
+    REQUIRE(db_conn_open(eng, NULL, &wc) == DB_OK, "writer conn");
+    REQUIRE(exec_sql(wc, "CREATE TABLE big(id INTEGER PRIMARY KEY, payload TEXT)") == DB_OK, "create");
+    for (int b = 0; b < rows; b += 100) {
+        REQUIRE(exec_sql(wc, "BEGIN") == DB_OK, "begin");
+        for (int id = b + 1; id <= b + 100; id++) {
+            char sql[128];
+            snprintf(sql, sizeof(sql), "INSERT INTO big VALUES(%d, printf('%%04000d', %d))", id, id);
+            REQUIRE(exec_sql(wc, sql) == DB_OK, "insert %d", id);
+        }
+        REQUIRE(exec_sql(wc, "COMMIT") == DB_OK, "commit");
+    }
+
+    /* 1. Within the grace period nothing is deleted, however often VACUUM runs */
+    RaftNodeStats s0, s1, s2, s3;
+    db_sweep_stats sw;
+    raft_node_get_stats(node, &s0);
+    REQUIRE(exec_sql(wc, "VACUUM") == DB_OK, "VACUUM 1");
+    REQUIRE(exec_sql(wc, "VACUUM") == DB_OK, "VACUUM 2");
+    raft_node_get_stats(node, &s1);
+    memset(&sw, 0, sizeof(sw));
+    REQUIRE(db_engine_sweep_objects(eng, -1, &sw) == DB_OK, "sweep with default grace");
+    REQUIRE(s1.object_count > s0.object_count, "VACUUM deleted objects inline: %" PRIu64 "->%" PRIu64,
+            s0.object_count, s1.object_count);
+    REQUIRE(sw.segs_deleted == 0 && sw.segs_kept_grace >= 6, "retired segments not kept: deleted=%" PRIu64
+            " kept=%" PRIu64, sw.segs_deleted, sw.segs_kept_grace);
+
+    /* 2. Grace expired, but a snapshot is open on the leader: it must stay readable */
+    REQUIRE(set_registry_grace_1ms(ops, octx, "t11/meta/registry") == 0, "shorten grace period");
+    sleep_ms(20);
+    int64_t v = 0;
+    REQUIRE(db_conn_open(eng, NULL, &rd) == DB_OK, "reader conn");
+    REQUIRE(exec_sql(rd, "BEGIN") == DB_OK, "reader BEGIN");
+    REQUIRE(query_i64(rd, "SELECT id FROM big WHERE id = 1", &v) == DB_OK && v == 1, "pin snapshot");
+    REQUIRE(exec_sql(wc, "VACUUM") == DB_OK, "VACUUM 3");
+    sleep_ms(20);
+    REQUIRE(exec_sql(wc, "VACUUM") == DB_OK, "VACUUM 4");
+    raft_node_get_stats(node, &s2);
+    REQUIRE(s2.object_count > s1.object_count, "swept under an open leader snapshot: %" PRIu64 "->%" PRIu64,
+            s1.object_count, s2.object_count);
+    int64_t n = 0, sum = 0;
+    int rc;
+    REQUIRE(db_prepare(rd, "SELECT id, payload FROM big", -1, &st, NULL) == DB_OK, "prepare");
+    while ((rc = db_step_blocking(st)) == DB_ROW) { n++; sum += db_column_int64(st, 0); }
+    REQUIRE(rc == DB_DONE && n == rows && sum == (int64_t)rows * (rows + 1) / 2,
+            "leader snapshot broken: rc=%d rows=%" PRId64 " (%s)", rc, n, db_errmsg(rd));
+    db_finalize(st);
+    st = NULL;
+    REQUIRE(exec_sql(rd, "COMMIT") == DB_OK, "reader COMMIT");
+
+    /* 3. No readers left: the next VACUUM deletes everything past the grace period */
+    REQUIRE(exec_sql(wc, "VACUUM") == DB_OK, "VACUUM 5");
+    raft_node_get_stats(node, &s3);
+    REQUIRE(s3.object_count + sw.segs_kept_grace <= s2.object_count,
+            "retired segments never reclaimed: %" PRIu64 "->%" PRIu64, s2.object_count, s3.object_count);
+    REQUIRE(query_i64(rd, "SELECT COUNT(*) FROM big WHERE length(payload) = 4000", &v) == DB_OK && v == rows,
+            "rows after sweep: %" PRId64, v);
+
+    printf("  [PASS] Test 11 (objects: %" PRIu64 " -> %" PRIu64 " retired -> %" PRIu64
+           " under open reader -> %" PRIu64 " after sweep)\n",
+           s0.object_count, s1.object_count, s2.object_count, s3.object_count);
+    g_passed++;
+    goto cleanup;
+
+fail:
+    g_failed++;
+cleanup:
+    if (st) db_finalize(st);
+    if (rd) db_conn_close(rd);
+    if (wc) db_conn_close(wc);
+    if (eng) db_engine_close(eng);
+    if (node) raft_node_stop(node);
+    db_object_store_mem_destroy(mctx);
+    rm_rf(root);
+}
+
+/* =========================================================================
+ * Test 12: Large Objects Are Split Across Log Entries
+ *
+ * A segment holds a whole transaction, so one big INSERT or VACUUM is one big object. As a
+ * single log entry it outlasted the election timeout (deposing the leader and failing the
+ * statement), and above 64 MiB left a WAL that no node would start from.
+ * ========================================================================= */
+
+#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
+#define T12_SANITIZED 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer)
+#define T12_SANITIZED 1
+#endif
+#endif
+
+#if T12_SANITIZED
+#define T12_ROWS     5000
+#define T12_BLOB     (16u * 1024u * 1024u)
+#else
+#define T12_ROWS     18000 /* 72 MB: above MAX_RPC_FRAME_BYTES */
+#define T12_BLOB     (64u * 1024u * 1024u)
+#endif
+#define T12_PAYLOAD  4000
+
+typedef struct T12Cluster {
+    char            root[256];
+    RaftPeerAddr    peers[3];
+    RaftNodeHandle *nodes[3];
+    void           *mctx;
+    const db_object_store_ops *mops;
+    uint32_t        flush_interval_ms;
+} T12Cluster;
+
+static int t12_start_node(T12Cluster *c, int i) {
+    char ndir[320];
+    snprintf(ndir, sizeof(ndir), "%s/n%d", c->root, i + 1);
+    RaftNodeConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.self_id = (uint64_t)(i + 1);
+    cfg.peers = c->peers;
+    cfg.n_peers = 3;
+    cfg.data_dir = ndir;
+    cfg.backing_ops = c->mops;
+    cfg.backing_ctx = c->mctx;
+    cfg.flush_interval_ms = c->flush_interval_ms;
+    cfg.rng_seed = (uint64_t)(12000 + i * 71);
+    /* Timeouts are the defaults, except where instrumentation makes everything slower */
+#if T12_SANITIZED
+    cfg.heartbeat_ms = 50;
+    cfg.election_min_ms = 600;
+    cfg.election_max_ms = 1200;
+#endif
+    return raft_node_start(&cfg, &c->nodes[i]);
+}
+
+static int t12_start(T12Cluster *c, const char *tag, uint64_t s3_latency_us, uint32_t flush_interval_ms) {
+    memset(c, 0, sizeof(*c));
+    snprintf(c->root, sizeof(c->root), "/tmp/mvcc_raft_t12%s_%d", tag, (int)getpid());
+    rm_rf(c->root);
+    mkdir(c->root, 0755);
+    c->flush_interval_ms = flush_interval_ms;
+    c->mctx = db_object_store_mem_create(s3_latency_us, &c->mops);
+    for (int i = 0; i < 3; i++) {
+        c->peers[i].node_id = (uint64_t)(i + 1);
+        c->peers[i].host = "127.0.0.1";
+        c->peers[i].port = pick_ephemeral_port();
+    }
+    for (int i = 0; i < 3; i++) {
+        if (t12_start_node(c, i) != 0) return -1;
+    }
+    return wait_for_leader(c->nodes, 3, -1, 15000);
+}
+
+static void t12_stop_nodes(T12Cluster *c) {
+    for (int i = 0; i < 3; i++) {
+        if (c->nodes[i]) raft_node_stop(c->nodes[i]);
+        c->nodes[i] = NULL;
+    }
+}
+
+static void t12_destroy(T12Cluster *c) {
+    t12_stop_nodes(c);
+    db_object_store_mem_destroy(c->mctx);
+    rm_rf(c->root);
+}
+
+/* Small writes from another client, which must keep completing while a large one replicates */
+typedef struct T12SmallWrites {
+    RaftNodeHandle *node;
+    atomic_int      stop;
+    int             ok;
+    int             failed;
+} T12SmallWrites;
+
+static void *t12_small_writer(void *arg) {
+    T12SmallWrites *sw = (T12SmallWrites *)arg;
+    const db_object_store_ops *ops = NULL;
+    void *octx = NULL;
+    raft_node_object_store_ops(sw->node, &ops, &octx);
+    CasWait w;
+    memset(&w, 0, sizeof(w));
+    pthread_mutex_init(&w.mu, NULL);
+    pthread_cond_init(&w.cv, NULL);
+    while (atomic_load(&sw->stop) == 0) {
+        char key[64];
+        snprintf(key, sizeof(key), "small/%d", sw->ok + sw->failed);
+        w.done = 0;
+        (void)ops->put_async(octx, key, (const uint8_t *)"x", 1, cas_wait_cb, &w);
+        pthread_mutex_lock(&w.mu);
+        while (!w.done) pthread_cond_wait(&w.cv, &w.mu);
+        pthread_mutex_unlock(&w.mu);
+        if (w.status == DB_OBJ_OK) sw->ok++;
+        else sw->failed++;
+        sleep_ms(5);
+    }
+    pthread_cond_destroy(&w.cv);
+    pthread_mutex_destroy(&w.mu);
+    return NULL;
+}
+
+static int t12_check_rows(T12Cluster *c, int i, const char *when) {
+    const db_object_store_ops *ops = NULL;
+    void *octx = NULL;
+    db_engine *eng = NULL;
+    db_conn *conn = NULL;
+    int64_t cnt = -1, sum = -1;
+    raft_node_object_store_ops(c->nodes[i], &ops, &octx);
+    int rc = db_engine_open_object("t12", ops, octx, 0, NULL, 0, 16, 0, &eng);
+    if (rc == DB_OK) rc = db_conn_open(eng, NULL, &conn);
+    if (rc == DB_OK) rc = query_i64(conn, "SELECT COUNT(*) FROM big WHERE length(payload) = 4000", &cnt);
+    if (rc == DB_OK) rc = query_i64(conn, "SELECT SUM(id) FROM big", &sum);
+    if (conn) db_conn_close(conn);
+    if (eng) db_engine_close(eng);
+    int ok = rc == DB_OK && cnt == T12_ROWS && sum == (int64_t)T12_ROWS * (T12_ROWS + 1) / 2;
+    if (!ok) fprintf(stderr, "  node %d %s: rc=%d rows=%" PRId64 "/%d\n", i + 1, when, rc, cnt, T12_ROWS);
+    return ok;
+}
+
+/* The leader keeps leading through a large INSERT and VACUUM, and everything survives a full
+ * restart. S3 is slow, so checkpoints (which compact the log) also land in mid-upload. */
+static int t12_large_statements(void) {
+    T12Cluster c;
+    db_engine *eng = NULL;
+    db_conn *wc = NULL;
+    T12SmallWrites sw;
+    pthread_t th;
+    int th_started = 0, ok = 0;
+    memset(&sw, 0, sizeof(sw));
+
+    int li = t12_start(&c, "a", 100000, 100);
+    REQUIRE(li >= 0, "elect leader");
+    const db_object_store_ops *ops = NULL;
+    void *octx = NULL;
+    raft_node_object_store_ops(c.nodes[li], &ops, &octx);
+    REQUIRE(db_engine_open_object("t12", ops, octx, 0, NULL, 0, 16, 0, &eng) == DB_OK, "open engine");
+    REQUIRE(db_conn_open(eng, NULL, &wc) == DB_OK, "conn");
+    REQUIRE(exec_sql(wc, "CREATE TABLE big(id INTEGER PRIMARY KEY, payload TEXT)") == DB_OK, "create");
+
+    RaftNodeStats before, after;
+    raft_node_get_stats(c.nodes[li], &before);
+    sw.node = c.nodes[li];
+    REQUIRE(pthread_create(&th, NULL, t12_small_writer, &sw) == 0, "small writer");
+    th_started = 1;
+    char sql[256];
+    snprintf(sql, sizeof(sql),
+             "INSERT INTO big WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i < %d) "
+             "SELECT i, printf('%%0%dd', i) FROM c", T12_ROWS, T12_PAYLOAD);
+    REQUIRE(exec_sql(wc, sql) == DB_OK, "large INSERT");
+    REQUIRE(exec_sql(wc, "VACUUM") == DB_OK, "VACUUM");
+    atomic_store(&sw.stop, 1);
+    pthread_join(th, NULL);
+    th_started = 0;
+
+    raft_node_get_stats(c.nodes[li], &after);
+    REQUIRE(raft_node_is_leader(c.nodes[li]) && after.term == before.term,
+            "leader deposed: term %" PRIu64 "->%" PRIu64, before.term, after.term);
+    REQUIRE(sw.ok > 0 && sw.failed == 0, "small writes: %d ok, %d failed", sw.ok, sw.failed);
+    db_conn_close(wc);
+    wc = NULL;
+    db_engine_close(eng);
+    eng = NULL;
+
+    db_object_store_mem_set_latency(c.mctx, 0); /* only the writes needed a slow S3 */
+    uint64_t at = raft_node_last_applied(c.nodes[li]);
+    for (int i = 0; i < 3; i++) {
+        REQUIRE(raft_node_wait_applied(c.nodes[i], at, 10000) == 0, "node %d catches up", i + 1);
+        REQUIRE(t12_check_rows(&c, i, "before restart"), "rows on node %d", i + 1);
+    }
+
+    /* Every node rebuilds the objects from its checkpoint and WAL */
+    t12_stop_nodes(&c);
+    for (int i = 0; i < 3; i++) REQUIRE(t12_start_node(&c, i) == 0, "node %d starts from its WAL", i + 1);
+    li = wait_for_leader(c.nodes, 3, -1, 15000);
+    REQUIRE(li >= 0, "leader after restart");
+    REQUIRE(raft_node_read_barrier(c.nodes[li], 10000) == 0, "read barrier after restart");
+    at = raft_node_last_applied(c.nodes[li]);
+    for (int i = 0; i < 3; i++) {
+        REQUIRE(raft_node_wait_applied(c.nodes[i], at, 10000) == 0, "node %d replays", i + 1);
+        REQUIRE(t12_check_rows(&c, i, "after restart"), "rows on node %d after restart", i + 1);
+    }
+
+    /* A flush covers it too, and leaves a short WAL */
+    REQUIRE(raft_node_flush_s3(c.nodes[li]) == 0, "flush");
+    for (int t = 0; t < 200; t++) {
+        raft_node_get_stats(c.nodes[li], &after);
+        if (after.wal_bytes < 1024 * 1024) break;
+        sleep_ms(50);
+    }
+    REQUIRE(after.wal_bytes < 1024 * 1024, "WAL not compacted: %" PRIu64 " bytes", after.wal_bytes);
+    REQUIRE(t12_check_rows(&c, li, "after flush"), "rows after flush");
+    printf("  ok   %d MB INSERT + VACUUM: term stayed %" PRIu64 ", %d small writes meanwhile\n",
+           (int)((int64_t)T12_ROWS * T12_PAYLOAD / 1000000), before.term, sw.ok);
+    ok = 1;
+
+fail:
+    if (th_started) {
+        atomic_store(&sw.stop, 1);
+        pthread_join(th, NULL);
+    }
+    if (wc) db_conn_close(wc);
+    if (eng) db_engine_close(eng);
+    t12_destroy(&c);
+    return ok;
+}
+
+typedef struct T12BlobCheck {
+    CasWait  w;
+    uint8_t  expect;
+    int      matches;
+} T12BlobCheck;
+
+static void t12_blob_cb(void *ctx, int status, const uint8_t *data, uint64_t len,
+                        const char *etag, uint64_t etag_len) {
+    T12BlobCheck *b = (T12BlobCheck *)ctx;
+    int same = status == DB_OBJ_OK && len == T12_BLOB;
+    for (uint64_t i = 0; same && i < len; i++) same = data[i] == (uint8_t)(b->expect + i / 4096);
+    b->matches = same;
+    cas_wait_cb(&b->w, status, data, len, etag, etag_len);
+}
+
+static int t12_blob_status(RaftNodeHandle *node, const char *key, uint8_t expect, int *matches) {
+    const db_object_store_ops *ops = NULL;
+    void *octx = NULL;
+    raft_node_object_store_ops(node, &ops, &octx);
+    T12BlobCheck b;
+    memset(&b, 0, sizeof(b));
+    b.expect = expect;
+    pthread_mutex_init(&b.w.mu, NULL);
+    pthread_cond_init(&b.w.cv, NULL);
+    if (ops->get_range_async(octx, key, 0, T12_BLOB + 1, t12_blob_cb, &b) == DB_OBJ_OK) {
+        pthread_mutex_lock(&b.w.mu);
+        while (!b.w.done) pthread_cond_wait(&b.w.cv, &b.w.mu);
+        pthread_mutex_unlock(&b.w.mu);
+    }
+    pthread_cond_destroy(&b.w.cv);
+    pthread_mutex_destroy(&b.w.mu);
+    if (matches) *matches = b.matches;
+    return b.w.status;
+}
+
+/* A leader lost in mid-upload leaves nothing visible, and nothing that a retry through the next
+ * leader could be mixed up with. */
+static int t12_leader_lost_mid_upload(void) {
+    static const char key[] = "seg/00000000000000aa.cow";
+    T12Cluster c;
+    uint8_t *blob = NULL;
+    int ok = 0;
+    CasWait w;
+    memset(&w, 0, sizeof(w));
+    pthread_mutex_init(&w.mu, NULL);
+    pthread_cond_init(&w.cv, NULL);
+
+    int li = t12_start(&c, "b", 0, 0);
+    REQUIRE(li >= 0, "elect leader");
+    blob = (uint8_t *)malloc(T12_BLOB);
+    REQUIRE(blob != NULL, "alloc");
+    for (size_t i = 0; i < T12_BLOB; i++) blob[i] = (uint8_t)(1 + i / 4096);
+
+    const db_object_store_ops *ops = NULL;
+    void *octx = NULL;
+    raft_node_object_store_ops(c.nodes[li], &ops, &octx);
+    uint64_t start = raft_node_last_applied(c.nodes[li]);
+    REQUIRE(ops->put_async(octx, key, blob, T12_BLOB, cas_wait_cb, &w) == DB_OBJ_OK, "put");
+    int fi = (li + 1) % 3;
+    REQUIRE(raft_node_wait_applied(c.nodes[fi], start + 5, 10000) == 0, "first chunks replicated");
+    raft_node_set_partitioned(c.nodes[li], 1);
+
+    int nl = wait_for_leader(c.nodes, 3, li, 15000);
+    REQUIRE(nl >= 0, "new leader");
+    REQUIRE(raft_node_read_barrier(c.nodes[nl], 5000) == 0, "new leader read barrier");
+    int matches = 0;
+    REQUIRE(t12_blob_status(c.nodes[nl], key, 1, NULL) == DB_OBJ_NOT_FOUND, "half an object is visible");
+
+    /* Same key, different bytes, through the new leader */
+    for (size_t i = 0; i < T12_BLOB; i++) blob[i] = (uint8_t)(100 + i / 4096);
+    CasWait w2;
+    memset(&w2, 0, sizeof(w2));
+    pthread_mutex_init(&w2.mu, NULL);
+    pthread_cond_init(&w2.cv, NULL);
+    raft_node_object_store_ops(c.nodes[nl], &ops, &octx);
+    (void)ops->put_async(octx, key, blob, T12_BLOB, cas_wait_cb, &w2);
+    pthread_mutex_lock(&w2.mu);
+    while (!w2.done) pthread_cond_wait(&w2.cv, &w2.mu);
+    pthread_mutex_unlock(&w2.mu);
+    REQUIRE(w2.status == DB_OBJ_OK, "retry through the new leader: %d", w2.status);
+
+    /* The old leader comes back with its half of the first upload in its log */
+    raft_node_set_partitioned(c.nodes[li], 0);
+    pthread_mutex_lock(&w.mu);
+    while (!w.done) pthread_cond_wait(&w.cv, &w.mu);
+    pthread_mutex_unlock(&w.mu);
+    REQUIRE(w.status == DB_OBJ_ERR, "interrupted put reported %d", w.status);
+    for (int round = 0; round < 2; round++) {
+        int cur = wait_for_leader(c.nodes, 3, -1, 15000);
+        REQUIRE(cur >= 0 && raft_node_read_barrier(c.nodes[cur], 10000) == 0, "leader, round %d", round);
+        uint64_t at = raft_node_last_applied(c.nodes[cur]);
+        for (int i = 0; i < 3; i++) {
+            REQUIRE(raft_node_wait_applied(c.nodes[i], at, 10000) == 0, "node %d catches up", i + 1);
+            REQUIRE(t12_blob_status(c.nodes[i], key, 100, &matches) == DB_OBJ_OK && matches,
+                    "node %d has other bytes (round %d)", i + 1, round);
+        }
+        if (round == 0) {
+            t12_stop_nodes(&c);
+            for (int i = 0; i < 3; i++) REQUIRE(t12_start_node(&c, i) == 0, "restart node %d", i + 1);
+        }
+    }
+    printf("  ok   leader lost in mid-upload: nothing visible, retry intact on all nodes\n");
+    ok = 1;
+
+fail:
+    t12_destroy(&c); /* also fails the first put if it is still pending */
+    free(blob);
+    pthread_cond_destroy(&w.cv);
+    pthread_mutex_destroy(&w.mu);
+    return ok;
+}
+
+static void test_12_large_objects(void) {
+    printf("[TEST 12] Large objects must not cost the leader its leadership...\n");
+    int ok = t12_large_statements();
+    ok = t12_leader_lost_mid_upload() && ok;
+    if (ok) {
+        printf("  [PASS] Test 12 (large objects are split across log entries)\n");
+        g_passed++;
+    } else {
+        fprintf(stderr, "  [FAIL] Test 12\n");
+        g_failed++;
+    }
+}
+
 int main(void) {
     printf("=== Bedrock-Verified Raft Write-Back Object Tier E2E Suite ===\n");
     test_1_cluster_sql_concurrent_and_native_s3_read();
@@ -2193,6 +2937,9 @@ int main(void) {
     test_7_cold_bootstrap_cas_and_zero_wal_read_index();
     test_8_mtls13_ca_and_leaf_pinning();
     test_9_snapshot_pinned_s3_gc();
+    test_10_leader_vacuum_vs_follower_snapshot();
+    test_11_vacuum_reclaims_retired_segments();
+    test_12_large_objects();
     printf("=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

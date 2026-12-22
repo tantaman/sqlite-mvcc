@@ -45,6 +45,7 @@
          (only-in "../sql-exec/sql-pragma.rkt"
                   MetaResolve MetaPushTableStar MetaLookupTableCol MetaExpandView
                   sql-meta-push-table-star! sql-meta-push-table-col! sql-stmt-resolve-col-meta!)
+         (only-in "../storage/branch.rkt" db-engine-sweep-after-gc!)
          (only-in "../sql-branch/sql-branch-merge.rkt" BrExecSql)
          (only-in "../sql-core/sql-rich-types.rkt"
                   SUBTYPE_NONE SUBTYPE_ENUM
@@ -1406,7 +1407,10 @@
          (when (field sdb is-object)
            (rt-sdb-finish-remote-sync! sdb 0)
            (when (and (= vrc 0) (> after-ftx before-ftx))
-             (rt-sdb-note-local-publish! sdb)))
+             (rt-sdb-note-local-publish! sdb))
+           (when (= vrc 0)
+             (with-view ([eng sdb -> engine])
+               (db-engine-sweep-after-gc! eng (rt-sdb-active-snapshots sdb)))))
          (mut-set! out-enospc enospc)
          vrc))]))
 

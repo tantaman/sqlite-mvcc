@@ -200,6 +200,8 @@ int rc = db_engine_diff(
 
 Deleting a branch/snapshot or overwriting pages via commits/reset/promote never deletes shared segments immediately. Instead, superseded segment IDs and retired heads are recorded with timestamps in `meta/registry`.
 
+An object-storage database with no branches or snapshots normally has no registry, and `VACUUM` deletes superseded segments directly once this engine has no open snapshots. If engines on other nodes may hold snapshots, set `DB_OBJ_STORE_HAS_REMOTE_READERS` in `db_object_store_ops.flags` (the Raft tier does): `VACUUM` then always retires segments to the registry, and later `VACUUM`s sweep the ones past the grace period.
+
 ```c
 db_sweep_stats stats;
 /* grace_ttl_ms < 0 uses the registry default (15 min = 900,000 ms).

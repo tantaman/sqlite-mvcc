@@ -133,7 +133,7 @@
       db-engine-branch-create-ex! db-engine-branch-delete! db-engine-branch-reset!
       db-engine-branch-promote! db-engine-branch-switch! db-engine-branch-current
       db-engine-branch-update-base! db-engine-snapshot-create! db-engine-snapshot-delete!
-      db-engine-load-registry-copy db-engine-sweep-objects! db-engine-diff-refs
+      db-engine-load-registry-copy db-engine-sweep-objects! db-engine-sweep-after-gc! db-engine-diff-refs
       db-engine-diff-branch-from-base db-engine-diff-target-from-branch-base
       db-engine-open-ref-view ref-view-scan-table!))
   (entry "branch.rkt"
@@ -141,7 +141,7 @@
     db-engine-branch-create-ex! db-engine-branch-delete! db-engine-branch-reset!
     db-engine-branch-promote! db-engine-branch-switch! db-engine-branch-current
     db-engine-branch-update-base! db-engine-snapshot-create! db-engine-snapshot-delete!
-    db-engine-load-registry-copy db-engine-sweep-objects! db-engine-diff-refs
+    db-engine-load-registry-copy db-engine-sweep-objects! db-engine-sweep-after-gc! db-engine-diff-refs
     db-engine-diff-branch-from-base db-engine-diff-target-from-branch-base
     db-engine-open-ref-view ref-view-scan-table!)
   (entry "btree.rkt"
@@ -296,7 +296,7 @@
     sqlite_shm_check_alive sqlite_obj_close sqlite_obj_prefetch_page sqlite_obj_begin_read_page
     sqlite_obj_finish_read_page sqlite_obj_finish_op sqlite_obj_finish_get_head
     sqlite_obj_finish_cas_head sqlite_obj_begin_delete_seg sqlite_obj_defer_gc_seg
-    sqlite_obj_deferred_gc_count sqlite_obj_take_deferred_gc_seg
+    sqlite_obj_deferred_gc_count sqlite_obj_has_remote_readers sqlite_obj_take_deferred_gc_seg
     sqlite_obj_peek_deferred_gc_seg sqlite_obj_seg_salt sqlite_obj_evict_page_cache
     sqlite_obj_get_stats_raw sqlite_obj_mono_ms sqlite_obj_wall_ms sqlite_obj_rand_u64
     sqlite-obj-set-ref-info sqlite_obj_get_ref_info sqlite_obj_peek_req_len

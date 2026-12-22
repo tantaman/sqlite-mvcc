@@ -32,7 +32,7 @@
       s3-obj-begin-put-seg! s3-obj-begin-get-head-cond! s3-obj-begin-cas-head!
       s3-obj-begin-delete-seg! s3-obj-begin-get-meta! s3-obj-begin-cas-meta!
       s3-obj-begin-delete-meta! s3-obj-set-ref-info! s3-obj-get-ref-info!
-      s3-obj-set-head-rel-key! s3-obj-defer-gc-seg! s3-obj-deferred-gc-count
+      s3-obj-set-head-rel-key! s3-obj-defer-gc-seg! s3-obj-deferred-gc-count s3-obj-ops
       s3-obj-take-deferred-gc-seg! s3-obj-peek-deferred-gc-seg s3-obj-seg-salt
       s3-obj-evict-page-cache! s3-obj-get-stats))
   (entry "s3-cache.rkt"
@@ -72,5 +72,5 @@
     s3-obj-begin-get-head-cond! s3-obj-begin-cas-head! s3-obj-begin-delete-seg!
     s3-obj-begin-get-meta! s3-obj-begin-cas-meta! s3-obj-begin-delete-meta!
     s3-obj-set-ref-info! s3-obj-get-ref-info! s3-obj-set-head-rel-key! s3-obj-defer-gc-seg!
-    s3-obj-deferred-gc-count s3-obj-take-deferred-gc-seg! s3-obj-peek-deferred-gc-seg
+    s3-obj-deferred-gc-count s3-obj-ops s3-obj-take-deferred-gc-seg! s3-obj-peek-deferred-gc-seg
     s3-obj-seg-salt s3-obj-evict-page-cache! s3-obj-get-stats))

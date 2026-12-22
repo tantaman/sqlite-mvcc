@@ -64,6 +64,7 @@
          sqlite_obj_begin_delete_seg
          sqlite_obj_defer_gc_seg
          sqlite_obj_deferred_gc_count
+         sqlite_obj_has_remote_readers
          sqlite_obj_take_deferred_gc_seg
          sqlite_obj_peek_deferred_gc_seg
          sqlite_obj_seg_salt
@@ -184,6 +185,7 @@
                                        [out-req-id : (Mut u64)]) -> i64)
 (import-c (sqlite_obj_defer_gc_seg [handle : i64] [seg-id : u64] [retired-at : u64]) -> Unit)
 (import-c (sqlite_obj_deferred_gc_count [handle : i64]) -> u64)
+(import-c (sqlite_obj_has_remote_readers [handle : i64]) -> i32)
 (import-c (sqlite_obj_take_deferred_gc_seg [handle : i64] [max-retired-at : u64]) -> u64)
 (import-c (sqlite_obj_peek_deferred_gc_seg [handle : i64] [idx : u64] [out-ret : (Mut u64)]) -> u64)
 (import-c (sqlite_obj_seg_salt [handle : i64]) -> u64)

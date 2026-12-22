@@ -247,8 +247,9 @@
                                  [now_ms : u64]) -> i32
   (if (raft-node-step-rpc! n msg_type payload plen now_ms) 1 0))
 
-(export-c (raft_br_node_encode_remaining_wal [n : (Ref RaftNode)]) -> (Box BytesBox)
-  (box-new (BytesBox (raft-node-encode-remaining-wal n))))
+(export-c (raft_br_node_encode_wal_range [n : (Ref RaftNode)] [from : u64] [max_bytes : u64]
+                                         [out_next : (Mut u64)]) -> (Box BytesBox)
+  (box-new (BytesBox (raft-node-encode-wal-range n from max_bytes out_next))))
 
 (export-c (raft_br_bytes_free [b : (Box BytesBox)]) -> Unit
   (void))
@@ -321,6 +322,10 @@
 ;; 3. Atomic Commit-Apply Loop (`node` -> `tier` + automatic S3 compaction)
 ;; ============================================================================
 
+;; Object bytes applied per call. After a restart the whole log is applied, which must not hold
+;; the node lock past an election timeout; the runtime calls again for the rest.
+(define-const MAX_APPLY_BATCH_BYTES : u64 4194304) ;; 4 MiB
+
 (define-fn (apply-committed-entries! [node : (Mut RaftNode)]
                                      [tier : (Mut TierState)]) -> RaftApplyBatch
   (let ([results (vec-new #:types (RaftApplyResult))]
@@ -329,14 +334,16 @@
     (var [has-cp : u8 0])
     (var [last-cp-idx : u64 0])
     (var [last-cp : CheckpointPayload (checkpoint-payload-new 0 0)])
+    (var [batch-bytes : u64 0])
     (when (< applied target)
       (let ([cnt (- target applied)])
         (loop ([i : u64 0]) #:invariant (<= i cnt)
-          (when (< i cnt)
+          (when (and (< i cnt) (< batch-bytes MAX_APPLY_BATCH_BYTES))
             (let ([idx (+ applied (+! i 1))])
               (var [found : u8 0])
               (let ([ent (raft-node-get-entry-clone node idx found)])
                 (when (= found 1)
+                  (set! batch-bytes (+ batch-bytes (bytes-len (field ent data))))
                   (let ([res (tier-apply-entry! tier ent)])
                     (raft-node-set-last-applied! node idx)
                     (when (and (= (field ent op) OP_S3_CHECKPOINT)
@@ -472,6 +479,27 @@
   (let ([bk (slice-to-bytes key klen)])
     (box-new (tier-lookup t bk))))
 
+;; Body holds only `[off, off+len)`, clamped to the end of the object.
+(export-c (raft_br_tier_lookup_range [t : (Ref TierState)]
+                                     [key : (Ref (Slice u8 klen))] [klen : u64]
+                                     [off : u64] [len : u64]) -> (Box TierLookup)
+  (let ([k (slice-to-bytes key klen)])
+    (box-new (tier-lookup-range t k off len))))
+
+(export-c (raft_br_tier_upload_open [t : (Ref TierState)]) -> i32
+  (if (tier-upload-open? t) 1 0))
+
+;; Copy up to `cap` bytes of `key` at `off` if it is still the version written at `mod_index`.
+;; Returns the number of bytes copied (0 if the object has changed).
+(export-c (raft_br_tier_copy_object_range [t : (Ref TierState)]
+                                          [key : (Ref (Slice u8 klen))] [klen : u64]
+                                          [mod_index : u64] [off : u64]
+                                          [dst : (Mut (Slice u8 cap))] [cap : u64]) -> u64
+  (let ([k (slice-to-bytes key klen)])
+    (var [out : Bytes (bytes-empty)])
+    (tier-append-object-range! t k mod_index off cap out)
+    (copy-bytes-out out dst cap)))
+
 (export-c (raft_br_lookup_free [lu : (Box TierLookup)]) -> Unit
   (void))
 
@@ -491,18 +519,6 @@
 (export-c (raft_br_lookup_copy_data [lu : (Ref TierLookup)]
                                     [dst : (Mut (Slice u8 cap))] [cap : u64]) -> u64
   (copy-bytes-out (field lu data) dst cap))
-
-(export-c (raft_br_lookup_copy_range [lu : (Ref TierLookup)]
-                                     [off : u64] [len : u64]
-                                     [dst : (Mut (Slice u8 cap))] [cap : u64]) -> u64
-  (let-view ([(s total) (bytes-slice (field lu data))])
-    (if (>= off total)
-        0
-        (let* ([avail (- total off)]
-               [take (min (min avail len) cap)])
-          (when (and (> take 0) (<= off total) (>= (- total off) take) (<= take cap))
-            (slice-copy! dst 0 s off take))
-          take))))
 
 (export-c (raft_br_tier_cache_cold_meta [t : (Mut TierState)]
                                         [key : (Ref (Slice u8 klen))] [klen : u64]
@@ -602,6 +618,17 @@
   (let-view ([its (field p items)])
     (let-view ([(s n) (vec-slice its)])
       (if (< idx n) (let-view ([it (slice-at s idx)]) (copy-bytes-out (field it hot-etag) dst cap)) 0))))
+
+(export-c (raft_br_flush_item_mod_index [p : (Ref FlushPlan)] [idx : u64]) -> u64
+  (let-view ([its (field p items)])
+    (let-view ([(s n) (vec-slice its)])
+      (if (< idx n) (let-view ([it (slice-at s idx)]) (field it mod-index)) 0))))
+
+;; > 0: the body is not in the plan; copy this many bytes with raft_br_tier_copy_object_range.
+(export-c (raft_br_flush_item_deferred_len [p : (Ref FlushPlan)] [idx : u64]) -> u64
+  (let-view ([its (field p items)])
+    (let-view ([(s n) (vec-slice its)])
+      (if (< idx n) (let-view ([it (slice-at s idx)]) (field it deferred-len)) 0))))
 
 (export-c (raft_br_flush_item_data_len [p : (Ref FlushPlan)] [idx : u64]) -> u64
   (let-view ([its (field p items)])

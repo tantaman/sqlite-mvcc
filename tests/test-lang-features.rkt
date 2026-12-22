@@ -685,10 +685,14 @@ BRK
         (when ok
           (define ll-txt (file->string ll-p))
           (define h-txt  (file->string h-p))
-          (check-true "LLVM IR emits `preserve_nonecc` for #:cc preserve-none handlers"
-                      (string-contains? ll-txt "preserve_nonecc"))
-          (check-true "LLVM IR emits `musttail call preserve_nonecc` for tail-dispatch/tail-call"
-                      (string-contains? ll-txt "musttail call preserve_nonecc"))
+          ;; `preserve_nonecc` needs ARM64 and clang 19+; elsewhere it falls back to `fastcc`.
+          (define preserve-none? (string-contains? ll-txt "preserve_nonecc"))
+          (check-true "LLVM IR never uses `preserve_nonecc` on x86-64"
+                      (not (and preserve-none? (eq? (system-type 'arch) 'x86_64))))
+          (check-true "LLVM IR emits `musttail call` with the handlers' convention for tail-dispatch/tail-call"
+                      (string-contains? ll-txt (if preserve-none?
+                                                   "musttail call preserve_nonecc"
+                                                   "musttail call fastcc")))
           (check-true "LLVM IR emits private dispatch table constant for MiniVmOps"
                       (string-contains? ll-txt "MiniVmOps"))
           (check-true "LLVM IR emits thread_local global for define-thread-local"

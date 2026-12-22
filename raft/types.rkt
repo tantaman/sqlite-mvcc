@@ -27,6 +27,11 @@
   OP_DEL_OBJ
   OP_S3_CHECKPOINT
   OP_CONFIG
+  OP_UPLOAD_BEGIN
+  OP_UPLOAD_CHUNK
+  OP_FLAG_UPLOADED
+  UPLOAD_CHUNK_BYTES
+  MAX_UPLOAD_BYTES
   ;; Dynamic membership change kinds (Raft §4.1 single-server + learners)
   CFG_ADD_LEARNER
   CFG_PROMOTE_VOTER
@@ -135,6 +140,16 @@
 (define-const OP_DEL_OBJ       : u8 3)
 (define-const OP_S3_CHECKPOINT : u8 4)
 (define-const OP_CONFIG        : u8 5)
+(define-const OP_UPLOAD_BEGIN  : u8 6)
+(define-const OP_UPLOAD_CHUNK  : u8 7)
+
+;; Set in `flags` of an OP_PUT_OBJ / OP_CAS_OBJ whose body is the preceding upload.
+(define-const OP_FLAG_UPLOADED : u8 8)
+
+;; Objects larger than one chunk are split across log entries, so that no single WAL fsync or
+;; RPC frame can outlast an election timeout (or exceed MAX_RPC_FRAME_BYTES).
+(define-const UPLOAD_CHUNK_BYTES : u64 1048576)    ;; 1 MiB
+(define-const MAX_UPLOAD_BYTES   : u64 5368709120) ;; 5 GiB, the S3 single-PUT limit
 
 (define-const CFG_ADD_LEARNER    : u8 1)
 (define-const CFG_PROMOTE_VOTER  : u8 2)
@@ -266,6 +281,14 @@
 ;;     key = full object key; data empty.
 ;;   OP_S3_CHECKPOINT:
 ;;     key empty; data = encoded CheckpointPayload (flushed_index + MetaEtagPair[]).
+;;   OP_UPLOAD_BEGIN:
+;;     req-id = upload id; data = total body length (u64 BE). Replaces any open upload;
+;;     a length of 0 just closes it (abort).
+;;   OP_UPLOAD_CHUNK:
+;;     req-id = upload id; data = next piece of the body.
+;;   OP_PUT_OBJ / OP_CAS_OBJ with OP_FLAG_UPLOADED:
+;;     req-id = upload id; data empty; the body is the completed upload. The object becomes
+;;     visible only here, so an upload cut short by a crash leaves nothing behind.
 (define-struct RaftLogEntry
   [index         : u64]
   [term          : u64]
@@ -369,7 +392,8 @@
   [key            : Bytes]
   [expected-s3-etag : Bytes]
   [hot-etag       : Bytes]
-  [data           : Bytes])
+  [data           : Bytes]
+  [deferred-len   : u64])  ;; > 0 => `data` is empty and this many bytes are still in the tier
 
 (define-fn (flush-item-clone [it : (Ref FlushItem)]) -> FlushItem
   (FlushItem (field it phase)
@@ -380,7 +404,8 @@
              (bytes-clone (field it key))
              (bytes-clone (field it expected-s3-etag))
              (bytes-clone (field it hot-etag))
-             (bytes-clone (field it data))))
+             (bytes-clone (field it data))
+             (field it deferred-len)))
 
 ;; Payload carried by OP_S3_CHECKPOINT and MSG_INSTALL_S3_SNAP.
 (define-struct CheckpointPayload

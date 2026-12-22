@@ -59,6 +59,7 @@
          db-engine-snapshot-delete!
          db-engine-load-registry-copy
          db-engine-sweep-objects!
+         db-engine-sweep-after-gc!
          db-engine-diff-refs
          db-engine-diff-branch-from-base
          db-engine-diff-target-from-branch-base
@@ -1223,6 +1224,20 @@
            (handle
              (sweep-objects-inner! cp grace-override)
              [(SuspendWait _tok) 0])))]))
+
+;; Run after a GC/VACUUM. On a store with remote readers that GC only retires segments, so this
+;; deletes what earlier GCs retired longer than the registry's grace period ago; otherwise nothing
+;; would reclaim them on a database that never calls sweep. Skipped while this engine has open
+;; snapshots, because sweep does not check for local readers. Errors are left to the next GC.
+(define-fn (db-engine-sweep-after-gc! [eng : (Ref DbEngine)] [extra-active-snaps : u64]) -> Unit
+  (match (let-view ([cv (field eng cow-pager)]) (cow-vec-opt cv))
+    [(NoCowPager) (void)]
+    [(SomeCowPager cp-sh)
+     (let-view ([cp (shared-deref cp-sh)])
+       (when (and (cow-pager-is-object? cp)
+                  (cow-pager-has-remote-readers? cp)
+                  (not (cow-obj-has-active-readers? eng cp extra-active-snaps)))
+         (let ([_st (db-engine-sweep-objects! eng -1)]) (void))))]))
 
 ;; ============================================================================
 ;; 5B. Branch Switching (`USE BRANCH`), Merge-Base Update & Local Branching

@@ -382,7 +382,7 @@
          [betag  (read-bytes-n! s n pos blen MAX_ETAG_BYTES)]
          [dlen   (zext u64 (read-u32-be! s n pos))]
          [data   (read-bytes-n! s n pos dlen MAX_RPC_FRAME_BYTES)])
-    (when (> op OP_CONFIG)
+    (when (> op OP_UPLOAD_CHUNK)
       (perform BadFrame))
     (RaftLogEntry idx term op flags req-id key eetag betag data)))
 

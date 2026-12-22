@@ -21,6 +21,8 @@ pub struct BuildTarget {
     pub static_cpu_features: Option<u64>,
     /// Bitmask of CPU features that could possibly exist on this target architecture.
     pub possible_cpu_features: u64,
+    /// Whether this clang can compile `preserve_nonecc` functions for this target.
+    pub preserve_none: bool,
 }
 
 impl BuildTarget {
@@ -107,7 +109,20 @@ pub fn clang_version(clang: &Path) -> Result<String, String> {
     Ok(line.to_string())
 }
 
+struct ClangTargetProbe {
+    triple: String,
+    datalayout: String,
+    static_cpu_features: Option<u64>,
+    preserve_none: bool,
+}
+
+// `preserve_none` needs LLVM 19+, and older clangs reject the IR outright. It is never used on
+// x86-64: LLVM 19 through 22 all accept it there but fail with "ran out of registers" on the
+// SQLite VM's 16-argument handlers.
 const TARGET_PROBE_SOURCE: &str = r#"int bedrock_target_probe;
+#if defined(__aarch64__) && __has_attribute(preserve_none)
+int bedrock_probe_preserve_none;
+#endif
 #if defined(__x86_64__) || defined(__i386__)
 int bedrock_probe_dynamic;
 #elif defined(__aarch64__) && !defined(__AARCH64EB__)
@@ -120,10 +135,7 @@ int bedrock_probe_pmull;
 #endif
 "#;
 
-pub fn probe_clang_target(
-    clang: &Path,
-    extra_flags: &[String],
-) -> Result<(String, String, Option<u64>), String> {
+fn probe_clang_target(clang: &Path, extra_flags: &[String]) -> Result<ClangTargetProbe, String> {
     let mut cmd = Command::new(clang);
     for f in extra_flags {
         cmd.arg(f);
@@ -179,7 +191,12 @@ pub fn probe_clang_target(
         Some(m)
     };
     match (tr, dl) {
-        (Some(t), Some(d)) => Ok((t, d, static_mask)),
+        (Some(triple), Some(datalayout)) => Ok(ClangTargetProbe {
+            triple,
+            datalayout,
+            static_cpu_features: static_mask,
+            preserve_none: txt.contains("@bedrock_probe_preserve_none"),
+        }),
         _ => Err("could not parse clang target triple/datalayout".to_string()),
     }
 }
@@ -246,25 +263,18 @@ pub fn resolve_target(
         }
     }
 
-    let (base_triple, base_dl, base_mask) = cached_probe_target(clang, &base_flags)?;
-    let wasm = base_triple.starts_with("wasm32") || base_triple.starts_with("wasm64");
+    let mut probe = cached_probe_target(clang, &base_flags)?;
+    let wasm = probe.triple.starts_with("wasm32") || probe.triple.starts_with("wasm64");
 
     // Apply `--march` using the resolved triple (matching `bedrock/compiler/target.rkt`)
     let mut final_flags = base_flags;
-    let (triple, datalayout, static_cpu_features) = if let Some(m) = march {
-        if !wasm {
-            if let Some(mf) = march_to_clang_flag(m, &base_triple) {
-                final_flags.push(mf);
-                cached_probe_target(clang, &final_flags)?
-            } else {
-                (base_triple, base_dl, base_mask)
-            }
-        } else {
-            (base_triple, base_dl, base_mask)
+    if let (Some(m), false) = (march, wasm) {
+        if let Some(mf) = march_to_clang_flag(m, &probe.triple) {
+            final_flags.push(mf);
+            probe = cached_probe_target(clang, &final_flags)?;
         }
-    } else {
-        (base_triple, base_dl, base_mask)
-    };
+    }
+    let ClangTargetProbe { triple, datalayout, static_cpu_features, preserve_none } = probe;
 
     let pointer_size = parse_pointer_size(&datalayout, &triple)?;
     let possible_cpu_features = possible_cpu_mask_for_triple(&triple);
@@ -278,6 +288,7 @@ pub fn resolve_target(
         clang_flags: final_flags,
         static_cpu_features,
         possible_cpu_features,
+        preserve_none,
     })
 }
 
@@ -305,10 +316,7 @@ fn parse_pointer_size(datalayout: &str, triple: &str) -> Result<usize, String> {
     }
 }
 
-fn cached_probe_target(
-    clang: &Path,
-    flags: &[String],
-) -> Result<(String, String, Option<u64>), String> {
+fn cached_probe_target(clang: &Path, flags: &[String]) -> Result<ClangTargetProbe, String> {
     let mtime = std::fs::metadata(clang)
         .and_then(|m| m.modified())
         .ok()
@@ -317,7 +325,7 @@ fn cached_probe_target(
         .unwrap_or((0, 0));
     let dev_dir = std::env::var("DEVELOPER_DIR").unwrap_or_default();
     let key_input = format!(
-        "v2|{}|{}.{}|{}|{:?}",
+        "v3|{}|{}.{}|{}|{:?}",
         clang.display(),
         mtime.0,
         mtime.1,
@@ -328,7 +336,9 @@ fn cached_probe_target(
     let cache_path = std::env::temp_dir().join(format!("bedrockc-target-{}.txt", &key[..16]));
     if let Ok(txt) = std::fs::read_to_string(&cache_path) {
         let mut lines = txt.lines();
-        if let (Some(tr), Some(dl), Some(ms)) = (lines.next(), lines.next(), lines.next()) {
+        if let (Some(tr), Some(dl), Some(ms), Some(pn)) =
+            (lines.next(), lines.next(), lines.next(), lines.next())
+        {
             if !tr.is_empty() && !dl.is_empty() {
                 let mask = if ms == "none" {
                     Some(None)
@@ -336,16 +346,28 @@ fn cached_probe_target(
                     ms.parse::<u64>().ok().map(Some)
                 };
                 if let Some(parsed_mask) = mask {
-                    return Ok((tr.to_string(), dl.to_string(), parsed_mask));
+                    return Ok(ClangTargetProbe {
+                        triple: tr.to_string(),
+                        datalayout: dl.to_string(),
+                        static_cpu_features: parsed_mask,
+                        preserve_none: pn == "1",
+                    });
                 }
             }
         }
     }
-    let (tr, dl, mask) = probe_clang_target(clang, flags)?;
-    let mask_s = match mask {
+    let probe = probe_clang_target(clang, flags)?;
+    let mask_s = match probe.static_cpu_features {
         None => "none".to_string(),
         Some(v) => v.to_string(),
     };
-    write_file_atomic(&cache_path, format!("{}\n{}\n{}\n", tr, dl, mask_s).as_bytes());
-    Ok((tr, dl, mask))
+    write_file_atomic(
+        &cache_path,
+        format!(
+            "{}\n{}\n{}\n{}\n",
+            probe.triple, probe.datalayout, mask_s, probe.preserve_none as u8
+        )
+        .as_bytes(),
+    );
+    Ok(probe)
 }

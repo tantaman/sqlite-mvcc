@@ -782,11 +782,8 @@ struct ProgramNameTables<'a> {
 
 impl<'a> ProgramNameTables<'a> {
     fn cc_prefix_for_cc(&self, cc: CallConv, tgt: &BuildTarget) -> &'static str {
-        let is_wasm = tgt.wasm || tgt.triple.starts_with("wasm");
         match cc {
-            CallConv::PreserveNone
-                if self.allow_preserve_none && !is_wasm && (tgt.is_arm64() || tgt.is_x86()) =>
-            {
+            CallConv::PreserveNone if self.allow_preserve_none && tgt.preserve_none => {
                 "preserve_nonecc "
             }
             _ => "fastcc ",
@@ -4990,6 +4987,7 @@ mod tests {
             clang_flags: vec![],
             static_cpu_features: static_mask,
             possible_cpu_features: 0,
+            preserve_none: true,
         }
     }
 
@@ -5004,6 +5002,7 @@ mod tests {
             clang_flags: vec![],
             static_cpu_features: None,
             possible_cpu_features: 0,
+            preserve_none: false,
         }
     }
 
@@ -5017,6 +5016,7 @@ mod tests {
             clang_flags: vec![],
             static_cpu_features: Some(0),
             possible_cpu_features: 0,
+            preserve_none: false,
         }
     }
 
@@ -6557,5 +6557,28 @@ mod tests {
         let ir_linux_arm64 = &emit_core_prog_llvm(&prog, &linux_arm64, &opts).unwrap().cgus[0].ir;
         assert!(ir_linux_arm64.contains("define i8 @exported_u8(i8 %p.x.0)"));
         assert!(ir_linux_arm64.contains("declare i8 @c_helper(i1)"));
+    }
+
+    #[test]
+    fn test_preserve_none_only_where_target_supports_it() {
+        let prog = CoreProg {
+            imports: vec![],
+            fns: vec![],
+            dispatch_tables: vec![],
+        };
+        let cc = |tgt: &BuildTarget, sanitize: Option<&str>| {
+            let opts = LlvmEmitOptions {
+                sanitize: sanitize.map(str::to_string),
+                ..Default::default()
+            };
+            ProgramNameTables::build(&prog, &opts).cc_prefix_for_cc(CallConv::PreserveNone, tgt)
+        };
+        assert_eq!(cc(&arm64_target(None), None), "preserve_nonecc ");
+        assert_eq!(cc(&arm64_target(None), Some("address")), "fastcc ");
+        assert_eq!(cc(&x86_target(), None), "fastcc ");
+        assert_eq!(cc(&wasm32_target(), None), "fastcc ");
+
+        let old_clang = BuildTarget { preserve_none: false, ..arm64_target(None) };
+        assert_eq!(cc(&old_clang, None), "fastcc ");
     }
 }

@@ -36,6 +36,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -92,6 +93,10 @@ static int connect_tcp(uint16_t port) {
         close(fd);
         return -1;
     }
+    /* Headers and body go out in separate writes: without this, Linux stalls every keep-alive
+     * request for ~40 ms (Nagle waiting on a delayed ACK). */
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     return fd;
 }
 

@@ -137,6 +137,7 @@
          db-engine-etag-matches?
          db-engine-apply-remote-head!
          db-engine-gc-objects!
+         cow-obj-has-active-readers?
          db-engine-gc-objects-ex!
          ObjFlushStaged
          db-engine-cow-flushed-txid
@@ -5748,16 +5749,20 @@
         (if (< sy 0)
             -1
             (handle
-              (let* ([has-reg?   (match (cow-pager-load-registry cp)
-                                   [(NoBranchReg) #f]
-                                   [(SomeBranchReg _r _e) #t])]
+              ;; Retire through `meta/registry` instead of deleting inline when other branches or
+              ;; snapshots may share segments, or when readers on other nodes may still need them
+              ;; (`cow-obj-has-active-readers?` only sees this engine's own readers).
+              (let* ([via-reg?   (or (cow-pager-has-remote-readers? cp)
+                                     (match (cow-pager-load-registry cp)
+                                       [(NoBranchReg) #f]
+                                       [(SomeBranchReg _r _e) #t]))]
                      [base       (db-engine-object-capture-base eng cp)]
                      [cur-txid   (field base flushed-ver)]
                      [local-ver  (field base ver)]
                      [base-ver   (if (> local-ver cur-txid) local-ver cur-txid)]
                      [seg-list   (cow-obj-load-seg-list cp)]
                      [empty-del  (vec-new #:types (u64))]
-                     [pre-del0   (if has-reg? 0 (cow-obj-drain-deferred-gc-safe! cp seg-list empty-del 0))]
+                     [pre-del0   (if via-reg? 0 (cow-obj-drain-deferred-gc-safe! cp seg-list empty-del 0))]
                      [_md        (cow-obj-merge-deferred-gc! cp seg-list)]
                      [to-delete  (vec-new #:types (u64))]
                      [kept       (vec-new #:types (CowFreedPage))])
@@ -5771,7 +5776,7 @@
                            ;; Local active readers MUST ALWAYS be protected even when caller passed
                            ;; an explicit `min-keep-txid > 0` for remote readers!
                            [has-local    (cow-obj-has-active-readers? eng cp extra-active-snaps)]
-                           [eff-keep     (if has-reg?
+                           [eff-keep     (if via-reg?
                                              #xffffffffffffffff
                                              (if has-local
                                                  0
@@ -5818,11 +5823,11 @@
                               (let ([new-etag (let-view ([be (field base etag)])
                                                 (cow-pager-cas-object-meta-only! cp new-hdr be))])
                                 (db-engine-object-install-published! eng cp new-hdr new-etag (share dst)))
-                              ;; When `meta/registry` exists, NEVER delete segments inline — queue displaced
+                              ;; When retiring via `meta/registry`, NEVER delete segments inline — queue displaced
                               ;; segments into `meta/registry.retired-segs` for branch-safe `sweep`.
                               ;; If `meta/registry` update fails transiently, push displaced segs back into
                               ;; RAM deferred-gc so no segment is ever orphaned.
-                              (if has-reg?
+                              (if via-reg?
                                   (begin
                                     (let ([qok : bool
                                            (handle
@@ -5853,9 +5858,9 @@
                                (cow-obj-defer-segs! cp orphans (if (> cur-txid 0) cur-txid 1))
                                (let ([_d (cow-obj-delete-segs! cp orphans 0)]) (void))))
                          -1]))
-                    ;; Sweep-only GC (no compaction): if `meta/registry` exists, never delete inline;
+                    ;; Sweep-only GC (no compaction): when retiring via registry, never delete inline;
                     ;; flush any RAM deferred-gc orphan segs into `meta/registry` for branch-safe `sweep`.
-                    (if has-reg?
+                    (if via-reg?
                         (begin
                           (cow-obj-flush-deferred-to-registry! cp)
                           0)

@@ -57,6 +57,7 @@
          s3-obj-set-head-rel-key!
          s3-obj-defer-gc-seg!
          s3-obj-deferred-gc-count
+         s3-obj-ops
          s3-obj-take-deferred-gc-seg!
          s3-obj-peek-deferred-gc-seg
          s3-obj-seg-salt
@@ -1623,6 +1624,26 @@
           (void)))))
   (store-release-ref! handle)
   cnt)
+
+;; Backend vtable pointer of an open store (0 if the handle is closed).
+(define-fn (s3-obj-ops [handle : i64]) -> u64
+  (when (<= handle 0) (return 0))
+  (unless (store-acquire-ref! handle) (return 0))
+  (var [ops : u64 0])
+  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)])
+    (let ([sidx (store-shard-idx handle)])
+      (with-view ([shards tbl -> shards])
+        (vec-with-ref #:types (StoreShard Unit) shards sidx
+          (lambda ([sh : (Ref StoreShard)])
+            (with-view ([mu sh -> mu])
+              (let-view ([m (mutex-lock-view mu)])
+                (hashmap-with-ref #:types (i64 ObjStore Unit) m handle hash-i64 eq-i64
+                  (lambda ([s : (Ref ObjStore)])
+                    (set! ops (field s ops)))
+                  (void)))))
+          (void)))))
+  (store-release-ref! handle)
+  ops)
 
 (define-fn (s3-obj-take-deferred-gc-seg! [handle : i64] [max-retired-at : u64]) -> u64
   (when (<= handle 0) (return 0))

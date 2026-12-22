@@ -138,6 +138,7 @@
          cow-pager-obj-active-readers
          cow-pager-obj-defer-gc-seg!
          cow-pager-obj-deferred-gc-count
+         cow-pager-has-remote-readers?
          cow-pager-obj-take-deferred-gc-seg!
          cow-pager-obj-peek-deferred-gc-seg
          cow-pager-try-delta!
@@ -2811,6 +2812,11 @@
   (let ([obj (field cp obj-store)])
     (if (= obj 0) 0 (sqlite_obj_deferred_gc_count obj))))
 
+;; True when engines on other nodes may hold snapshots this one cannot see (Raft followers).
+(define-fn (cow-pager-has-remote-readers? [cp : (Ref CowPager)]) -> bool
+  (let ([obj (field cp obj-store)])
+    (and (!= obj 0) (!= (sqlite_obj_has_remote_readers obj) 0))))
+
 (define-fn (cow-pager-obj-take-deferred-gc-seg! [cp : (Ref CowPager)] [max-retired-at : u64]) -> u64
   (let ([obj (field cp obj-store)])
     (if (= obj 0) 0 (sqlite_obj_take_deferred_gc_seg obj max-retired-at))))
@@ -3018,9 +3024,27 @@
         [data (branch-registry-encode reg)])
     (cow-pager-cas-meta-raw! cp rkey exp-etag data)))
 
-;; Append retired segment IDs to `meta/registry` (if the registry exists) under ETag CAS retry.
-;; Returns `#t` if `meta/registry` existed and accepted the segments (caller must NOT delete inline!),
-;; or `#f` if `meta/registry` does not exist (legacy single-branch database).
+;; Add `segs` to `reg` as retired at `now-ms` and CAS it over `etag` (empty `etag` = create).
+;; Returns `#f` on a CAS conflict.
+(define-fn (cow-pager-registry-try-retire! [cp : (Ref CowPager)]
+                                           [reg : (Mut BranchRegistry)]
+                                           [etag : (Ref Bytes)]
+                                           [segs : (Ref (Vec u64))]
+                                           [now-ms : u64]) -> bool
+  #:effects (DiskIO SuspendWait)
+  (vec-with-slice #:types (u64 Unit) segs
+    (lambda ([s : (Ref (Slice u64 slen))] [slen : u64])
+      (for-index ([i slen])
+        (branch-registry-add-retired-seg! reg (slice-ref s i) now-ms))))
+  (set-field! reg gen (+ (field reg gen) 1))
+  (handle
+    (let ([_ne (cow-pager-cas-registry! cp reg etag)]) #t)
+    [(CasConflict) #f]))
+
+;; Append retired segment IDs to `meta/registry` under ETag CAS retry. A missing registry is
+;; created only when the store has remote readers; otherwise it means a single-branch database.
+;; Returns `#t` if the segments are accounted for (caller must NOT delete inline!), or `#f` if
+;; there is no registry.
 (define-fn (cow-pager-registry-retire-segs! [cp : (Ref CowPager)]
                                             [segs : (Ref (Vec u64))]) -> bool
   #:effects (DiskIO Corrupt SuspendWait)
@@ -3028,24 +3052,22 @@
         [n      (vec-len segs)])
     (loop ([attempt : u64 0]) #:invariant (<= attempt 16)
       (match (cow-pager-load-registry cp)
-        [(NoBranchReg) #f]
+        [(NoBranchReg)
+         (cond
+           [(not (cow-pager-has-remote-readers? cp)) #f]
+           [(= n 0) #t]
+           [else
+            (let ([reg (branch-registry-empty)] [no-etag (bytes-empty)])
+              (cond
+                [(cow-pager-registry-try-retire! cp reg no-etag segs now-ms) #t]
+                [(< attempt 15) (recur (+ attempt 1))]
+                [else (perform DiskIO)]))])]
         [(SomeBranchReg reg etag)
-         (if (= n 0)
-             #t
-             (begin
-               (vec-with-slice #:types (u64 Unit) segs
-                 (lambda ([s : (Ref (Slice u64 slen))] [slen : u64])
-                   (for-index ([i slen])
-                     (branch-registry-add-retired-seg! reg (slice-ref s i) now-ms))))
-               (set-field! reg gen (+ (field reg gen) 1))
-               (let ([ok : bool
-                      (handle
-                        (let ([_ne (cow-pager-cas-registry! cp reg etag)]) #t)
-                        [(CasConflict) #f])])
-                 (cond
-                   [ok #t]
-                   [(< attempt 15) (recur (+ attempt 1))]
-                   [else (perform DiskIO)]))))]))))
+         (cond
+           [(= n 0) #t]
+           [(cow-pager-registry-try-retire! cp reg etag segs now-ms) #t]
+           [(< attempt 15) (recur (+ attempt 1))]
+           [else (perform DiskIO)])]))))
 
 ;; Load the segment directory (`COW_PT_FREELIST`) referenced by an arbitrary `CowMetaHdr`.
 (define-fn (cow-pager-load-seg-list-for-hdr [cp : (Ref CowPager)] [hdr : (Ref CowMetaHdr)]) -> (Vec CowFreedPage)

@@ -2466,6 +2466,11 @@ int32_t s3_os_validate_vtable(uint64_t ops_u) {
     return 1;
 }
 
+int32_t s3_os_vtable_has_remote_readers(uint64_t ops_u) {
+    const db_object_store_ops *ops = (const db_object_store_ops *)(uintptr_t)ops_u;
+    return (ops && (ops->flags & DB_OBJ_STORE_HAS_REMOTE_READERS)) ? 1 : 0;
+}
+
 static void obj_req_backend_cb(void *cb_ctx, int status,
                                const uint8_t *data, uint64_t len,
                                const char *etag, uint64_t etag_len) {

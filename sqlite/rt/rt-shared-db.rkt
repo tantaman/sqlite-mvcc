@@ -16,6 +16,7 @@
          bedrock/std/bytes-sugar
          "../common/bytes.rkt"
          "../storage/mvcc.rkt"
+         (only-in "../storage/branch.rkt" db-engine-sweep-after-gc!)
          "../storage/storage-io.rkt"
          "../common/sql-text.rkt"
          "../common/sql-cell.rkt"
@@ -1370,7 +1371,10 @@
     (when (field sdb is-object)
       (rt-sdb-finish-remote-sync! sdb 0)
       (when (and (>= deleted 0) (> after-ftx before-ftx))
-        (rt-sdb-note-local-publish! sdb)))
+        (rt-sdb-note-local-publish! sdb))
+      (when (>= deleted 0)
+        (with-view ([eng sdb -> engine])
+          (db-engine-sweep-after-gc! eng (rt-sdb-active-snapshots sdb)))))
     deleted))
 
 ;; ============================================================================
