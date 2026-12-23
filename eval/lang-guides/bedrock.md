@@ -13,7 +13,7 @@ rules for that are short and are listed under [Proofs](#proofs-what-the-solver-c
 ```
 lang-maker check src/solution.rkt [--importers] [--json]
 lang-maker build src/solution.rkt -o out/solution.o [--emit-h out/solution.h] [--audit report.txt] [-O0..3] [-g]
-lang-maker test  src/solution.rkt [--mode native|interp|both|model] [--seeds N] [--fuzz N] [--replay tape:<hex>]
+lang-maker test  src/solution.rkt [--mode native|interp|both|model] [--seeds N] [--fuzz Ns|N] [--corpus-dir dir] [-j N] [--replay tape:<hex>] [--trace]
 lang-maker fmt | lint | show | map | lsp
 ```
 
@@ -67,7 +67,7 @@ put shared logic in a `define-fn` and call that from each export.
 | `(Slice T n)` | `n` elements elsewhere; only behind `Ref`/`Mut`. `n` is a variable in scope. |
 | `(Ref T)` / `(Mut T)` | Shared / exclusive borrow. Allowed in parameters, scoped bindings, and `#:from` borrow returns (including 8-byte null-niche `(Option (Ref T))` / `(Option (Mut T))`). |
 | struct, union | `define-struct` (optional `#:linear`), `define-union` (below) |
-| `(Fn ([x : T] ...) -> R)` | A closure parameter (optional `#:no-suspend`, `#:send`). Can be passed down, never stored or returned. |
+| `(Fn ([x : T] ...) -> R)` | A closure parameter (optional `#:no-suspend`, `#:send`, `#:static`, `#:scoped-to <param>`). Can be passed down, never stored or returned. |
 | `(OptionalBox T)` | Nullable, owned pointer from `bedrock/std/optional-box`. Drops its child automatically. |
 | `(Vec T)` | Growable owned array from `bedrock/std/vec`, freed automatically. |
 | `StrBuf` | Owned UTF-8 string buffer from `bedrock/std/str`, freed automatically. |
@@ -215,7 +215,8 @@ A struct is a convenient way to return two or three values from a helper.
 
 Structs marked `#:linear` cannot be silently dropped on any exit path (including branches,
 overwrites, `return`, and `#:abort` unwinds); they must be explicitly consumed by a function
-in their defining module via `(destruct-struct (Tx id acc) tx body ...)`:
+in their defining module via `(destruct-struct (Tx id acc) tx body ...)`. Generic functions
+and containers can accept linear types via `[T #:linear]` bounds:
 
 ```racket
 (define-struct Tx #:linear [id : u64] [acc : u64])
@@ -351,18 +352,31 @@ All `bedrock/std/*` modules load with zero Racket (native `syntax-rules` expansi
 - `bedrock/std/bytes`: `ByteBuf` (`bytebuf-new`, `bytebuf-push!`, `bytebuf-push-u16-le!`, `bytebuf-push-u32-le!`, `bytebuf-push-u64-le!`, `bytebuf-append-slice!`, `bytebuf-clear!`, `bytebuf-slice`, `bytebuf-mut-slice`) + `bytes-eq?`, `bytes-cmp`, `bytes-starts-with?`, `bytes-find-byte`. Zero `unsafe`.
 - `bedrock/std/str`: safe freestanding UTF-8 string buffer `StrBuf` (`strbuf-new`, `strbuf-from-utf8`, `strbuf-push-char!`, `strbuf-push-str!`, `strbuf-slice`) and UTF-8 / ASCII slice utilities (`str-utf8-validate`, `str-decode-char`, `str-find`, `str-trim-view`, `str-parse-i64`, `str-parse-u64`). Zero `unsafe`.
 - `bedrock/std/once`: `(OnceBox T)` — thread-safe once-initialized heap cell (`once-box-new`, `once-box-is-init?`, `once-box-set!`, `once-box-as-ref`, `once-box-as-mut`, `once-box-get-or-init` scoped view, `once-box-with-ref`, `once-box-with-mut`), TSan-clean and ASan-clean with zero `unsafe` for callers.
-- `bedrock/std/sync`: safe OS synchronization primitives (`Mutex`, `ReentrantMutex`, `RwLock`, `Condvar`) with `#:send` bounds and non-`#:send` RAII lock tokens.
+- `bedrock/std/sync`: safe OS synchronization primitives (`Mutex`, `ReentrantMutex`, `RwLock`, `Condvar`, plus 0-`unsafe` `Semaphore`, `Barrier`, `Latch`, `WaitFlag`) with `#:send` bounds and non-`#:send` RAII lock tokens.
+- `bedrock/std/channel`: 0-`unsafe` bounded and unbounded MPMC channels (`ChanPair`, `Sender`, `Receiver`, `channel-bounded`, `channel-unbounded`, `sender-send!`, `sender-try-send!`, `sender-send-timeout-ns!`, `receiver-recv!`, `receiver-try-recv!`, `receiver-recv-timeout-ns!`).
+- `bedrock/std/pool`: opt-in `ThreadPool`, `PoolFuture<R>`, `PoolScope` (`#:scoped-to`), and Z3-checked data parallelism (`par-for`, `par-for-chunks`, `par-for-chunks-mut`, `par-map`).
+- `bedrock/std/task`: cooperative stackful fiber scheduler (`SimSched`, virtual clock, `SimChan`, `SimMutex`, `TaskYield`/`TaskNowNs`/`TaskSleepNs`, `with-os-tasks`/`with-sim-tasks`) wired to `bedrock/std/prop` choice-tape shrinking (`sim-run-with-tape!`).
 - `bedrock/std/sys`: standard `Clock`, `ClockNanos`, `Random`, `EnvGet`, `Fs*` (`FsWriteAtomic` / `fs-write-atomic!`, `IoError`), and `Obj*` system effects plus deterministic in-memory handlers and hygienic `with-*` / `with-sys` handler macros.
-- `bedrock/std/os`: opt-in `#:taint` capability-gated OS files (`OsFile`), TCP/Unix sockets (`TcpListener`, `TcpStream`, `UnixListener`, `UnixStream`), pipes (`OsPipe`), `OsPoller`, threads (`OsThread`), scoped threads (`os-thread-scope` / `os-scope-spawn!`), and `with-os` / `with-os-*` bridges. Pulls in zero OS runtime symbols unless required.
+- `bedrock/std/os`: opt-in `#:taint` capability-gated OS files (`OsFile`), TCP/Unix sockets (`TcpListener`, `TcpStream`, `UnixListener`, `UnixStream`), pipes (`OsPipe`), `OsPoller`, threads (`OsThread` with `#:static`), scoped threads (`os-thread-scope` / `os-scope-spawn!` with `#:scoped-to`, plus linear `ScopedTask` via `os-scope-fork!` / `os-task-join` / `os-task-detach!`), and `with-os` / `with-os-*` bridges. Pulls in zero OS runtime symbols unless required.
 - `bedrock/std/prop`: pure-Bedrock choice-sequence property testing (`Tape`, `prop-u64`, `prop-range-u64`, `prop-bytes`, `prop-vec-u64`, `prop-assume!`, `with-prop-tape`) with deterministic 3-stage shrinking and `--replay tape:<hex> --trace`.
+- `bedrock/std/dst`: first-class Deterministic Simulation Testing toolkit — Antithesis-style assertion/guidance/event hooks (`dst-always!`, `dst-never!`, `dst-sometimes!`, `dst-expect-sometimes!`, `dst-reachable!`, `dst-expect-reachable!`, `dst-unreachable!`, `dst-state!`, `dst-maximize!`, `dst-minimize!`, `dst-event!`, `dst-swarm-mask`), `SwarmProfile`, 0-`unsafe` `SimNet`, crash-consistent 512-byte sector-tearing `SimDisk` (with `with-sim-disk-fs`), and `SimCluster`.
+- `bedrock/std/oracle`: 0-`unsafe`, freestanding, WebAssembly-compatible Wing-Gong linearizability (`LinHistory`, `lin-check-kv`) and MVCC strict-serializability (`SerHistory`, `ser-check-strict`, `ser-check-strict-final`) history checkers.
 - `bedrock/std/bytes-sugar`: byte-string literal helpers.
 
-### Testing, allocation budgets and property tests
+### Testing, allocation budgets, property tests and DST
 
-`lang-maker test` runs `define-test` blocks natively (`--mode native`), in the Core IR interpreter
+`lang-maker test` runs `define-test` and `define-dst` blocks natively (`--mode native`), in the Core IR interpreter
 (`--mode interp`), in both (`--mode both`), or against the Racket semantics model (`--mode model`),
 caching passing pure test verdicts across runs. Tests can assert exact heap allocation budgets
-with `#:max-allocs` and `#:max-bytes`, or take `[t : (Mut Tape)]` for shrinking property tests:
+with `#:max-allocs` and `#:max-bytes`, or take `[t : (Mut Tape)]` for shrinking property and DST tests.
+
+`define-dst` (shorthand for `define-test #:deterministic`) enforces a static determinism gate:
+any transitive `#:taint` OS effect (`OsClock`, `OsRandom`, `OsFs`, `OsNet`, `OsThread`, `OsEnv`)
+or unannotated `import-c` is rejected at compile time. `--fuzz <Ns|N>` runs a coverage-guided
+fuzz loop using 8-bit LLVM/Core IR edge coverage, CmpLog comparison-distance progress, swarm masks,
+persistent `.tape` corpora (`--corpus-dir <dir>`), parallel workers (`-j <N>`), Antithesis vacuity
+checks (`dst-sometimes!`/`dst-reachable!`), shrinking, and structured `--replay tape:<hex> --trace`
+event timelines:
 
 ```racket
 (define-test zero-alloc-fast-path #:max-allocs 0 #:max-bytes 0
@@ -371,6 +385,15 @@ with `#:max-allocs` and `#:max-bytes`, or take `[t : (Mut Tape)]` for shrinking 
 (define-test (prop-roundtrip [t : (Mut Tape)])
   (let ([x (prop-range-u64 t 0 1000)])
     (= (decode (encode x)) x)))
+
+(define-dst (dst-kv-linearizable [t : (Mut Tape)])
+  (let ([v (sext i64 (prop-range-u64 t 1 100))])
+    (var ([hist : LinHistory (lin-history-new)])
+      (lin-record-write! hist 0 1 v 1 2)
+      (lin-record-read!  hist 1 1 #t v 3 4)
+      (let ([res (lin-check-kv hist 1000)])
+        (let-view ([(nm nlen) (slice-lit "kv-linearizable")])
+          (dst-always! (= (field res status) LIN_OK) nm nlen))))))
 ```
 
 ```racket
@@ -505,7 +528,12 @@ bedrock defines the struct. Ownership crosses the ABI with the pointer:
 
 The freestanding core pulls in no threads and no locks: a C caller can create threads directly,
 or Bedrock programs can opt into `bedrock/std/sync` (`Mutex`, `ReentrantMutex`, `RwLock`,
-`Condvar`) and `bedrock/std/os` (`OsThread`, scoped `os-thread-scope` with `#:send` checks). What
+`Condvar`, `Semaphore`, `Barrier`, `Latch`, `WaitFlag`), 0-`unsafe` `bedrock/std/channel`
+(bounded/unbounded MPMC channels), `bedrock/std/os` (`OsThread` with `#:send #:static`, scoped
+`os-thread-scope` / `os-scope-spawn!` with `#:scoped-to` loan pinning, and linear `ScopedTask`
+via `os-scope-fork!`), `bedrock/std/pool` (`ThreadPool`, `PoolFuture`, `PoolScope`, `par-for`,
+`par-for-chunks`, `par-for-chunks-mut`, `par-map`), and `bedrock/std/task` (cooperative fiber
+scheduler `SimSched`). What
 makes sharing safe across threads is the borrow type. Through a `(Ref Obj)` nothing can be written
 (the checker rejects `set-field!`, `vec-set!` and the like), so state that changes while being
 shared must be atomic. `AtomicU64` can be a struct field or a vector element:

@@ -252,7 +252,7 @@ function highlightShell(src) {
 // position is a call.
 const BEDROCK_FORMS = new Set([
   "require", "provide", "define-fn", "define-struct", "define-union", "define-effect",
-  "define-const", "define-global", "define-view", "define-actor", "define-test",
+  "define-const", "define-global", "define-view", "define-actor", "define-test", "define-dst",
   "define-syntax", "define-syntax-rule", "syntax-rules", "let-syntax",
   "export-c", "import-c",
   "let", "let*", "let-else", "if-let", "when-let", "let-view", "with-view",

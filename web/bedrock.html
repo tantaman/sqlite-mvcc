@@ -82,7 +82,7 @@
           <button type="button" class="copy-btn" data-copy-block>copy</button>
           <pre><code data-lang="synopsis">./bin/lang-maker check  &lt;file.rkt&gt;                  # types, ownership, effects, proofs
 ./bin/lang-maker build  &lt;file.rkt&gt; -o &lt;file.o&gt; [--emit-h &lt;file.h&gt;] [--target wasm32]
-./bin/lang-maker test   &lt;file.rkt&gt; [--mode &lt;native | interp | both | model&gt;]
+./bin/lang-maker test   &lt;file.rkt&gt; [--mode &lt;native | interp | both | model&gt;] [--fuzz &lt;Ns|N&gt;] [--replay &lt;tape:...&gt;]
 ./bin/lang-maker audit  &lt;file.rkt&gt;                  # everything taken on trust
 ./bin/lang-maker fmt | lint | show | map | lsp      # formatting, lints, inspection, editor LSP</code></pre>
         </div>
@@ -177,12 +177,12 @@
 
         <h3>2. Ownership, borrows and linear types</h3>
         <p>
-          Heap values have one owner. Passing one by value moves it, and using it afterwards is an error. Values are freed where their owner goes out of scope; there is no garbage collector. Structs marked <code>#:linear</code> cannot be silently dropped at all&mdash;every path must consume them. <code>(Ref T)</code> is a shared borrow and nothing can be written through it; <code>(Mut T)</code> is exclusive. Functions can return borrows (including 8-byte null-niche <code>(Option (Ref T))</code>) tied to a parameter with <code>#:from</code>, with no lifetime polymorphism to write.
+          Heap values have one owner. Passing one by value moves it, and using it afterwards is an error. Values are freed where their owner goes out of scope; there is no garbage collector. Structs marked <code>#:linear</code> (and generic bounds <code>[T #:linear]</code>) cannot be silently dropped at all&mdash;every path must consume them. <code>(Ref T)</code> is a shared borrow and nothing can be written through it; <code>(Mut T)</code> is exclusive. Functions can return borrows (including 8-byte null-niche <code>(Option (Ref T))</code>) tied to a parameter with <code>#:from</code>, and thread closures are checked with <code>#:static</code> or <code>#:scoped-to</code>, with no lifetime polymorphism to write.
         </p>
 
         <h3>3. Effects and capabilities are part of the signature</h3>
         <p>
-          A function that can fail, read the clock or touch a file says so in <code>#:effects</code>, and its callers must handle the effect or declare it too. The compiler specializes each handler into the code that performs the effect, so an abort is an ordinary branch and there is no unwinder. Async suspension is colourless by default, with opt-in <code>#:no-suspend</code> barriers where suspension is forbidden. Capability effects marked <code>#:taint</code> (such as OS filesystem or network access) cannot be silently swallowed, and packages can enforce effect and C-import ceilings.
+          A function that can fail, read the clock or touch a file says so in <code>#:effects</code>, and its callers must handle the effect or declare it too. The compiler specializes each handler into the code that performs the effect, so an abort is an ordinary branch and there is no unwinder. Async suspension is colourless by default, with opt-in <code>#:no-suspend</code> barriers where suspension is forbidden. Capability effects marked <code>#:taint</code> (such as OS filesystem or network access) cannot be silently swallowed; packages can enforce effect and C-import ceilings, and <code>define-dst</code> / <code>#:deterministic</code> tests statically reject <code>#:taint</code> effects and impure C imports.
         </p>
 
         <h3>4. Specialize, then LLVM</h3>
@@ -279,7 +279,7 @@ int64_t lib_u16_at(const uint8_t *buf, uint64_t n, uint64_t off);</code></pre>
 
         <h3>Handles and threads</h3>
         <p>
-          The freestanding core starts no threads and pulls in no locks; opt-in <code>bedrock/std/sync</code> (<code>Mutex</code>, <code>RwLock</code>, <code>Condvar</code>) and <code>bedrock/std/os</code> (<code>#:send</code>-checked threads and scoped threads) are available when needed. A C program can also share a handle directly between its threads because nothing but an atomic can change behind a <code>Ref</code>.
+          The freestanding core starts no threads and pulls in no locks. When needed, opt-in concurrency lives in <code>bedrock/std/sync</code> (<code>Mutex</code>, <code>RwLock</code>, <code>Condvar</code>, <code>Semaphore</code>, <code>Barrier</code>, <code>Latch</code>, <code>WaitFlag</code>), 0-unsafe <code>bedrock/std/channel</code> (bounded/unbounded MPMC channels), <code>bedrock/std/os</code> (<code>#:send #:static</code> spawned threads and <code>#:scoped-to</code> scoped threads with linear <code>ScopedTask</code>), <code>bedrock/std/pool</code> (thread pool and Z3-checked <code>par-for</code> / <code>par-for-chunks</code> / <code>par-map</code>), and <code>bedrock/std/task</code> (cooperative fiber scheduler <code>SimSched</code>)&mdash;see <a href="#try" data-example-link="threads">scoped threads</a> above. A C program can also share a handle directly between its threads because nothing but an atomic can change behind a <code>Ref</code>.
         </p>
         <div class="code-block">
           <button type="button" class="copy-btn" data-copy-block>copy</button>
@@ -332,9 +332,37 @@ int64_t lib_u16_at(const uint8_t *buf, uint64_t n, uint64_t off);</code></pre>
       (handle (= (save-note p plen b blen) 0) [(IoError) #f]))))</code></pre>
         </div>
 
+        <h3>Deterministic simulation testing</h3>
+        <p>
+          <code>define-dst</code> (or <code>define-test #:deterministic</code>) turns the effect checker into a determinism gate: any transitive <code>#:taint</code> OS effect or unannotated C import is a build error. <code>lang-maker test --fuzz</code> drives DST suites with edge-coverage and comparison-distance feedback, swarm masks, persistent corpora (<code>--corpus-dir</code>), parallel workers (<code>-j</code>), Antithesis-style vacuity assertions (<code>dst-always!</code>, <code>dst-sometimes!</code>, <code>dst-reachable!</code>, <code>dst-unreachable!</code>), and deterministic shrinking/replay (<code>--replay tape:&lt;hex&gt; --trace</code>). <code>bedrock/std/dst</code> supplies <code>SimNet</code>, 512-byte sector-tearing <code>SimDisk</code> (with <code>with-sim-disk-fs</code>), and <code>SimCluster</code>; <code>bedrock/std/oracle</code> provides 0-unsafe, WebAssembly-compatible Wing-Gong linearizability (<code>LinHistory</code>) and MVCC strict-serializability (<code>SerHistory</code>) checkers&mdash;try it under <a href="#try" data-example-link="dst">dst</a> above.
+        </p>
+        <div class="code-block">
+          <button type="button" class="copy-btn" data-copy-block>copy</button>
+          <pre><code data-lang="bedrock">#lang bedrock
+
+(require bedrock/std/prop
+         bedrock/std/dst
+         bedrock/std/oracle
+         bedrock/std/sys)
+
+(define-fn (kv-step [v : i64]) -&gt; i64
+  #:effects (ClockNanos)
+  (+ v (sext i64 (bitand (perform ClockNanos) 0))))
+
+(define-dst (kv-linearizable [t : (Mut Tape)])
+  (let* ([v   (sext i64 (prop-range-u64 t 1 100))]
+         [out (with-sys ([#:clock-nanos (prop-u64 t)]) (kv-step v))])
+    (var ([hist : LinHistory (lin-history-new)])
+      (lin-record-write! hist 0 1 v 1 2)
+      (lin-record-read!  hist 1 1 #t out 3 4)
+      (let ([res (lin-check-kv hist 1000)])
+        (let-view ([(nm nlen) (slice-lit "kv-is-linearizable")])
+          (dst-always! (= (field res status) LIN_OK) nm nlen))))))</code></pre>
+        </div>
+
         <h3>Standard library</h3>
         <p>
-          <code>bedrock/std</code> has growable vectors, a hash map, byte buffers, UTF-8 strings (<code>str</code>), options and results, once-initialized cells, nullable boxes, C strings, fibers, locks (<code>sync</code>), choice-sequence property testing (<code>prop</code>, alongside <code>#:max-allocs</code> / <code>#:max-bytes</code> test budgets), and native <code>syntax-rules</code> macros. System effects (<code>Clock</code>, <code>Random</code>, files) are in <code>bedrock/std/sys</code>, and opt-in capability-gated OS files, sockets, pipes and threads are in <code>bedrock/std/os</code>. The <a href="https://github.com/tantaman/sqlite-mvcc/blob/main/eval/lang-guides/bedrock.md" target="_blank" rel="noopener noreferrer">language guide</a> covers the whole language in one sitting.
+          <code>bedrock/std</code> has growable vectors, a hash map, byte buffers, UTF-8 strings (<code>str</code>), options and results, once-initialized cells, nullable boxes, C strings, fibers, locks and barriers (<code>sync</code>), 0-unsafe MPMC channels (<code>channel</code>), an opt-in thread pool and parallel iterators (<code>pool</code>), a cooperative fiber simulator (<code>task</code>), choice-sequence property testing (<code>prop</code>, alongside <code>#:max-allocs</code> / <code>#:max-bytes</code> test budgets), deterministic simulation infrastructure (<code>dst</code>) and consistency oracles (<code>oracle</code>), and native <code>syntax-rules</code> macros. System effects (<code>Clock</code>, <code>Random</code>, files) are in <code>bedrock/std/sys</code>, and opt-in capability-gated OS files, sockets, pipes and threads are in <code>bedrock/std/os</code>. The <a href="https://github.com/tantaman/sqlite-mvcc/blob/main/eval/lang-guides/bedrock.md" target="_blank" rel="noopener noreferrer">language guide</a> covers the whole language in one sitting.
         </p>
       </div>
     </section>
@@ -365,7 +393,7 @@ int64_t lib_u16_at(const uint8_t *buf, uint64_t n, uint64_t off);</code></pre>
 
         <h3>How the compiler itself is tested</h3>
         <p>
-          The same program can run as native code, in an interpreter for the core language, and in a separate Racket model of the semantics, and the test suite compares them. The solver on this page is tested by comparing its answers with Z3&rsquo;s on random obligations and having Z3 confirm each counterexample.
+          The same program can run as native code, in an interpreter for the core language, and in a separate Racket model of the semantics, and the test suite compares them. The solver on this page is tested by comparing its answers with Z3&rsquo;s on random obligations and having Z3 confirm each counterexample. Kvist&rsquo;s MVCC storage and Raft consensus layers are also tested with coverage-guided <code>define-dst</code> suites under simulated power loss, partitions, and linearizability/strict-serializability oracles.
         </p>
       </div>
     </section>

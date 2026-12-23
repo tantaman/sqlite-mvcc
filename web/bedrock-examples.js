@@ -214,6 +214,80 @@ export const EXAMPLES = [
 `,
   },
   {
+    id: "threads",
+    label: "scoped threads",
+    expect: "does not outlive scope",
+    fix: [
+      "  (let ([base : u64 x])\n    (os-thread-scope\n      (lambda ([sc : (Mut OsScope)])\n        (let ([inner : u64 y])\n          (match (os-scope-fork! sc (lambda () (combine base inner))) ; refused: `inner` is inside `sc`\n            [(Ok task) (match (os-task-join task) [(Ok v) v] [(Err _e) 0])]\n            [(Err _e) 0]))))))",
+      "  (let ([base : u64 x]\n        [inner : u64 y])\n    (os-thread-scope\n      (lambda ([sc : (Mut OsScope)])\n        (match (os-scope-fork! sc (lambda () (combine base inner)))\n          [(Ok task) (match (os-task-join task) [(Ok v) v] [(Err _e) 0])]\n          [(Err _e) 0])))))",
+    ],
+    source: `#lang bedrock
+
+(require bedrock/std/os
+         bedrock/std/result)
+
+(define-fn (combine [a : u64] [b : u64]) -> u64
+  (+ a b))
+
+;; \`os-scope-fork!\` pins closures with \`#:scoped-to\` so worker threads may
+;; borrow data that outlives the scope, but cannot capture inner locals.
+;; The returned \`ScopedTask\` is \`#:linear\` and must be joined or detached.
+(define-fn (fork-sum [x : u64] [y : u64]) -> u64
+  #:effects (OsThread)
+  (let ([base : u64 x])
+    (os-thread-scope
+      (lambda ([sc : (Mut OsScope)])
+        (let ([inner : u64 y])
+          (match (os-scope-fork! sc (lambda () (combine base inner))) ; refused: \`inner\` is inside \`sc\`
+            [(Ok task) (match (os-task-join task) [(Ok v) v] [(Err _e) 0])]
+            [(Err _e) 0]))))))
+
+(export-c (lib_fork_sum [x : u64] [y : u64]) -> u64
+  (fork-sum x y))
+
+(define-test combines-values
+  (= (combine 20 22) 42))
+`,
+  },
+  {
+    id: "dst",
+    label: "dst",
+    expect: "deterministic DST test",
+    fix: [
+      "         [out (with-os (#:clock) (kv-step v))])       ; refused: OsClock taint inside define-dst",
+      "         [out (with-sys ([#:clock-nanos (prop-u64 t)]) (kv-step v))])",
+    ],
+    source: `#lang bedrock
+
+(require bedrock/std/prop
+         bedrock/std/dst
+         bedrock/std/oracle
+         bedrock/std/sys
+         bedrock/std/os)
+
+(define-fn (kv-step [v : i64]) -> i64
+  #:effects (ClockNanos)
+  (+ v (sext i64 (bitand (perform ClockNanos) 0))))
+
+;; C export wires the real OS clock (\`OsClock\` #:taint).
+(export-c (lib_kv_step [v : i64]) -> i64
+  (with-os (#:clock) (kv-step v)))
+
+;; \`define-dst\` statically rejects \`#:taint\` OS effects and impure FFI so
+;; simulations stay reproducible. Swap \`with-os\` for \`with-sys\` to run
+;; 100 deterministic trials checked by the Wing-Gong linearizability oracle.
+(define-dst (kv-linearizable [t : (Mut Tape)])
+  (let* ([v   (sext i64 (prop-range-u64 t 1 100))]
+         [out (with-os (#:clock) (kv-step v))])       ; refused: OsClock taint inside define-dst
+    (var ([hist : LinHistory (lin-history-new)])
+      (lin-record-write! hist 0 1 v 1 2)
+      (lin-record-read!  hist 1 1 #t out 3 4)
+      (let ([res (lin-check-kv hist 1000)])
+        (let-view ([(nm nlen) (slice-lit "kv-is-linearizable")])
+          (dst-always! (= (field res status) LIN_OK) nm nlen))))))
+`,
+  },
+  {
     id: "hashmap",
     label: "hash map",
     source: `#lang bedrock
