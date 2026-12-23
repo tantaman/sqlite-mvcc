@@ -15,6 +15,7 @@
          "../common/sql-text.rkt"
          "../common/sql-cell.rkt"
          "../sql-core/sql-results.rkt"
+         (only-in "../sql-core/sql-buffer.rkt" sql-append-escaped!)
          "../sql-core/sql-result-columns.rkt"
          "../sql-core/sql-catalog.rkt"
          "../sql-core/sql-table.rkt"
@@ -622,14 +623,13 @@
 (define-fn (bm-drop-obj-sql [nm : (Ref Bytes)]) -> Bytes
   (let ([is-view (bm-has-prefix? nm (bytes-lit "__mvcc_view_"))]
         [is-trig (bm-has-prefix? nm (bytes-lit "__mvcc_trig_"))])
-    (let ([sql (cond [is-view (bytes-lit "DROP VIEW IF EXISTS \"")]
-                     [is-trig (bytes-lit "DROP TRIGGER IF EXISTS \"")]
-                     [else    (bytes-lit "DROP TABLE IF EXISTS \"")])])
+    (let ([sql (cond [is-view (bytes-lit "DROP VIEW IF EXISTS ")]
+                     [is-trig (bytes-lit "DROP TRIGGER IF EXISTS ")]
+                     [else    (bytes-lit "DROP TABLE IF EXISTS ")])])
       (let-view ([(ns nl) (bytes-slice nm)])
         (let ([off : u64 (if (and (or is-view is-trig) (>= nl 12)) 12 0)])
           (let-view ([sub (sub-slice ns off (- nl off))])
-            (bytes-append-slice! sql sub (- nl off)))))
-      (bytes-push! sql 34)
+            (sql-append-escaped! sql sub (- nl off) 34 #t))))
       (bytes-push! sql 0)
       sql)))
 
@@ -806,9 +806,9 @@
                           [(= k 5) ;; DIFF_INDEX_DROP
                            (with-view ([nm te -> name])
                              (unless (bm-has-prefix? nm (bytes-lit "sqlite_autoindex_"))
-                               (let ([dsql (bytes-lit "DROP INDEX IF EXISTS \"")])
-                                 (bytes-append! dsql nm)
-                                 (bytes-push! dsql 34)
+                               (let ([dsql (bytes-lit "DROP INDEX IF EXISTS ")])
+                                 (let-view ([(ns nl) (bytes-slice nm)])
+                                   (sql-append-escaped! dsql ns nl 34 #t))
                                  (bytes-push! dsql 0)
                                  (vec-push! pre-ddl dsql))))]
                           [(bm-is-row-kind? k)
@@ -863,12 +863,12 @@
                              [err : (Mut (Slice u8 ecap))] [ecap : u64]) -> i32 #:call)
 
 (define-fn (bm-rc-msg-bytes [rc : i32]) -> Bytes
-  (switch rc
-    [-3 (bytes-lit "branch or snapshot not found")]
-    [-4 (bytes-lit "branch or snapshot already exists")]
-    [-5 (bytes-lit "conflict (branch diverged or currently active)")]
-    [-6 (bytes-lit "invalid branch or snapshot name")]
-    [-7 (bytes-lit "corrupt branch metadata")]
+  (cond
+    [(= rc (BR_NOT_FOUND)) (bytes-lit "branch or snapshot not found")]
+    [(= rc (BR_EXISTS))    (bytes-lit "branch or snapshot already exists")]
+    [(= rc (BR_CONFLICT))  (bytes-lit "conflict (branch diverged or currently active)")]
+    [(= rc (BR_INVALID))   (bytes-lit "invalid branch or snapshot name")]
+    [(= rc (BR_CORRUPT))   (bytes-lit "corrupt branch metadata")]
     [else (bytes-lit "branch operation failed")]))
 
 (define-fn (bm-write-br-err! [rc : i32] [ctx : Bytes]

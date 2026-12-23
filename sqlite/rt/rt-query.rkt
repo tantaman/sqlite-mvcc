@@ -38,6 +38,7 @@
          "../sql-core/sql-stats.rkt"
          "../sql-core/sql-tree.rkt"
          "../sql-core/sql-prepare.rkt"
+         (only-in "../sql-core/sql-resolve.rkt" LacksColumn)
          "../sql-core/sql-parameters.rkt"
          (only-in "../sql-exec/sql-pragma.rkt"
                   sql-pragma-set-cols!
@@ -211,7 +212,7 @@
     0 #f (sql-null-cell) 0 (cstring-null) (cstring-null) 0 #f #f #f 0 0
     (box-empty #:types (SqlExpr)) (box-empty #:types (SqlExpr)) (box-empty #:types (SqlExpr))
     (box-empty #:types (SqlSelect)) (box-empty #:types (SqlWindow))
-    (cstring-null) (ExprFacts 0 #f #f #f 0 0 0) 0 0 0 0 0 0 0 0 (sql-null-cell)))
+    (cstring-null) (ExprFacts 0 #f #f #f 0 0 0 0) 0 0 0 0 0 0 0 0 (sql-null-cell)))
 
 (define-fn (rt-make-col-expr [tbl : CString] [col : CString]) -> SqlExpr
   (SqlExpr
@@ -221,7 +222,7 @@
     EXPR_COL #f (sql-null-cell) 0 tbl col 0 #f #f #f 0 0
     (box-empty #:types (SqlExpr)) (box-empty #:types (SqlExpr)) (box-empty #:types (SqlExpr))
     (box-empty #:types (SqlSelect)) (box-empty #:types (SqlWindow))
-    (cstring-null) (ExprFacts 0 #f #f #f 0 0 0) 0 0 0 0 0 0 0 0 (sql-null-cell)))
+    (cstring-null) (ExprFacts 0 #f #f #f 0 0 0 0) 0 0 0 0 0 0 0 0 (sql-null-cell)))
 
 (define-fn (rt-cstr-ci-eq-lit? [c : (Ref CString)] [lit : Bytes]) -> bool
   (if (cstring-null? c)
@@ -3169,6 +3170,12 @@
                                       (if (!= (field env err) RT_SQLITE_OK) -1 r))]
                                    [(AggPrepareBound ci coll ex ov)
                                     (rt-prepare-index-bound! env t (field fi alias) ci coll ex #t ov)]
+                                   [(AggImportMembers e members)
+                                    (with-view ([ec env -> exec-cache])
+                                      (let-view ([(es en) (optional-box-view ec)])
+                                        (and (> en 0)
+                                             (let-view ([ca (slice-at es 0)])
+                                               (sql-hoist-in-numbers! ca (rt-ref-id e) members)))))]
                                    [(AggBoundLeaf ex ov)
                                     (let ([emp-c (vec-new #:types (SqlResultColumn))]
                                           [emp-r (vec-new #:types (SqlResultCell))])
@@ -4085,16 +4092,29 @@
                       (let ([tk (min blen bn)])
                         (let-view ([sub (sub-slice bs 0 tk)])
                           (let-view #:mut ([eb2 (array-slice err-buf)])
+                            ;; Resolving aliases reads the catalog, so the
+                            ;; connection lends its arena meanwhile.
+                            (var [owner : Bytes (bytes-empty)])
+                            (var [scratch : (OptionalBox SqlAstArena) (box-empty #:types (SqlAstArena))])
                             (let-view ([(xs xn) (rt-handle-mut-view #:types (RtConn) dbh)])
                               (when (> xn 0)
                                 (let-view #:mut ([db (slice-at xs 0)])
-                                  (when (with-view ([aa db -> ast-arena]) (box-empty? aa))
-                                    (set-field! db ast-arena (box-present (sql-ast-arena-new))))
-                                  (with-view #:mut ([aa db -> ast-arena])
-                                    (let-view ([(as2 an2) (optional-box-mut-view aa)])
-                                      (when (> an2 0)
-                                        (let-view #:mut ([arena (slice-at as2 0)])
-                                          (set! vsel-box (sql-prepare-select! arena sub tk eb2 256)))))))))))))))
+                                  (set! owner (rt-view-owner db is-temp? att-idx))
+                                  (set! scratch (replace-field! db ast-arena (box-empty #:types (SqlAstArena)))))))
+                            (when (box-empty? scratch) (set! scratch (box-present (sql-ast-arena-new))))
+                            (let-view ([(as2 an2) (optional-box-mut-view scratch)])
+                              (when (> an2 0)
+                                (let-view #:mut ([arena (slice-at as2 0)])
+                                  (set! vsel-box
+                                    (handle (sql-prepare-select! arena sub tk eb2 256)
+                                      [(LacksColumn schema table col exp)
+                                       (if (> (bytes-len schema) 0)
+                                           (rt-lacks-column? dbh schema table col exp)
+                                           (rt-lacks-column? dbh owner table col exp))])))))
+                            (let-view ([(xs xn) (rt-handle-mut-view #:types (RtConn) dbh)])
+                              (when (> xn 0)
+                                (let-view #:mut ([db (slice-at xs 0)])
+                                  (set-field! db ast-arena scratch))))))))))
                 (let ([elen (min (let-view ([er (array-slice err-buf)])
                                    (loop ([i : u64 0]) #:invariant (<= i 256)
                                      (if (and (< i 256) (!= (slice-ref er i) 0)) (recur (+! i 1)) i)))

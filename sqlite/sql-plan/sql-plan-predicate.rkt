@@ -159,10 +159,16 @@
                       (let-view ([child (slice-at xs 0)]) (field (sql-scan-operand p child) affinity))
                       AFF_NONE)])
          (SqlOperand aff (explicit p e) 2)))]
-    [(= (field e kind) EXPR_CAST)
-     (with-view ([name e -> col])
-       (let-view ([(s n) (cstring-view name)])
-         (SqlOperand (compute-affinity-span s n (bytes-empty) (span-sql 0 n)) COLL_BINARY 0)))]
+    [(sql-keeps-collation? e)
+     (let-view ([a (field e a)] [(xs count) (optional-box-view a)])
+       (let ([inner (if (> count 0) (let-view ([child (slice-at xs 0)]) (sql-scan-operand p child))
+                        (SqlOperand AFF_NONE COLL_BINARY 0))]
+             [aff (if (= (field e kind) EXPR_CAST)
+                      (with-view ([name e -> col])
+                        (let-view ([(s len) (cstring-view name)])
+                          (compute-affinity-span s len (bytes-empty) (span-sql 0 len))))
+                      AFF_NONE)])
+         (SqlOperand aff (field inner collation) (field inner strength))))]
     [(sql-column? e) (outer-type e)]
     [(= (field e kind) EXPR_SUBQ) (SqlOperand (field e subq-affinity) COLL_BINARY 0)]
     [else (SqlOperand AFF_NONE COLL_BINARY 0)]))

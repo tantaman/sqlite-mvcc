@@ -1935,6 +1935,180 @@ static int suite_9_sqlite_parity(void) {
     CHECK_ROWS(db, "WITH t(i,v) AS (VALUES(1,0.5),(2,1),(3,6)) "
                    "SELECT typeof(sum(v) OVER (ORDER BY i ROWS BETWEEN 1 FOLLOWING AND "
                    "2 FOLLOWING)) FROM t ORDER BY i", "real;real;null");
+    /* One accumulator follows the frame: rows leave at the start as others
+     * arrive at the end. Expected values are SQLite's. */
+#define FRAME_ROWS(aggs, over) "WITH t(i,v) AS (VALUES(1,5),(2,NULL),(3,1),(4,4),(5,1),(6,9),(7,2)) " \
+                              "SELECT " aggs(over) " FROM t ORDER BY i"
+#define NUMBERS(over) "sum(v) OVER " over ",min(v) OVER " over ",max(v) OVER " over
+#define NUMBERS_TEXT(over) NUMBERS(over) ",group_concat(v) OVER " over
+#define COUNTS_ALL(over) "count(*) OVER " over ",count(v) OVER " over "," NUMBERS_TEXT(over)
+    CHECK_ROWS(db, FRAME_ROWS(COUNTS_ALL, "(ORDER BY i ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING)"),
+               "0,0,NULL,NULL,NULL,NULL;1,1,5,5,5,5;2,1,5,5,5,5;2,1,1,1,1,1;2,2,5,1,4,1,4;"
+               "2,2,5,1,4,4,1;2,2,10,1,9,1,9");
+    CHECK_ROWS(db, FRAME_ROWS(NUMBERS, "(ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)"),
+               "5,5,5;6,1,5;5,1,4;6,1,4;14,1,9;12,1,9;11,2,9");
+    CHECK_ROWS(db, FRAME_ROWS(NUMBERS_TEXT, "(ORDER BY i ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING)"),
+               "17,1,9,1,4,1,9,2;17,1,9,1,4,1,9,2;16,1,9,4,1,9,2;12,1,9,1,9,2;11,2,9,9,2;2,2,2,2;"
+               "NULL,NULL,NULL,NULL");
+    CHECK_ROWS(db, FRAME_ROWS(NUMBERS_TEXT, "(PARTITION BY i%2 ORDER BY i)"),
+               "5,5,5,5;NULL,NULL,NULL,NULL;6,1,5,5,1;4,4,4,4;7,1,5,5,1,1;13,4,9,4,9;9,1,5,5,1,1,2");
+#undef FRAME_ROWS
+#undef NUMBERS
+#undef NUMBERS_TEXT
+#undef COUNTS_ALL
+    /* No frame overflows, although the whole partition would. */
+    CHECK_ROWS(db, "WITH t(i,v) AS (VALUES(1,9223372036854775807),(2,-1),(3,1),"
+                   "(4,-9223372036854775808),(5,7)) SELECT sum(v) OVER (ORDER BY i ROWS BETWEEN "
+                   "1 PRECEDING AND CURRENT ROW) FROM t ORDER BY i",
+               "9223372036854775807;9223372036854775806;0;-9223372036854775807;-9223372036854775801");
+    CHECK_ROWS(db, "WITH t(i,v) AS (VALUES(1,1e16),(2,1.0),(3,-1e16),(4,0.5)) SELECT s FROM "
+                   "(SELECT i,sum(v) OVER (ORDER BY i) s FROM t) WHERE i>2 ORDER BY i", "1.0;1.5");
+    /* A frame scan per row would step a billion values here. */
+    CHECK_ROWS(db, "WITH RECURSIVE t(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM t WHERE i<60000) "
+                   "SELECT count(*),sum(a),sum(b),sum(c),sum(d) FROM (SELECT sum(i) OVER (ORDER BY i) a,"
+                   "sum(i) OVER (ORDER BY i ROWS BETWEEN 30000 PRECEDING AND CURRENT ROW) b,"
+                   "max(i%1000) OVER (ORDER BY i ROWS BETWEEN 30000 PRECEDING AND CURRENT ROW) c,"
+                   "count(*) OVER (ORDER BY i ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) d FROM t)",
+               "60000,36001800020000,31501800025000,59441499,1800030000");
+    /* An unbounded RANGE side also takes the NULL and TEXT keys. */
+#define RANGE_SUM(order, bounds) \
+    "WITH t(i,k,v) AS (VALUES(1,NULL,1),(2,1,10),(3,2,100),(4,4,1000),(5,'x',10000),(6,NULL,100000)) " \
+    "SELECT sum(v) OVER (ORDER BY " order " RANGE BETWEEN " bounds ") FROM t ORDER BY i"
+    CHECK_ROWS(db, RANGE_SUM("k", "UNBOUNDED PRECEDING AND 1 FOLLOWING"),
+               "100001;100111;100111;101111;111111;100001");
+    CHECK_ROWS(db, RANGE_SUM("k", "UNBOUNDED PRECEDING AND 1 PRECEDING"),
+               "100001;100001;100011;100111;111111;100001");
+    CHECK_ROWS(db, RANGE_SUM("k", "1 PRECEDING AND UNBOUNDED FOLLOWING"),
+               "111111;11110;11110;11000;10000;111111");
+    CHECK_ROWS(db, RANGE_SUM("k", "1 FOLLOWING AND UNBOUNDED FOLLOWING"),
+               "111111;11100;11000;10000;10000;111111");
+    CHECK_ROWS(db, RANGE_SUM("k", "1 PRECEDING AND 1 FOLLOWING"),
+               "100001;110;110;1000;10000;100001");
+    CHECK_ROWS(db, RANGE_SUM("k DESC", "UNBOUNDED PRECEDING AND 1 FOLLOWING"),
+               "111111;11110;11110;11000;10000;111111");
+    CHECK_ROWS(db, RANGE_SUM("k DESC", "UNBOUNDED PRECEDING AND 1 PRECEDING"),
+               "111111;11100;11000;10000;10000;111111");
+    CHECK_ROWS(db, RANGE_SUM("k DESC", "1 PRECEDING AND UNBOUNDED FOLLOWING"),
+               "100001;100111;100111;101111;111111;100001");
+    CHECK_ROWS(db, RANGE_SUM("k DESC", "1 FOLLOWING AND UNBOUNDED FOLLOWING"),
+               "100001;100001;100011;100111;111111;100001");
+    CHECK_ROWS(db, RANGE_SUM("k DESC", "1 PRECEDING AND 1 FOLLOWING"),
+               "100001;110;110;1000;10000;100001");
+    CHECK_ROWS(db, RANGE_SUM("k NULLS LAST", "UNBOUNDED PRECEDING AND 1 PRECEDING"),
+               "111111;NULL;10;110;11110;111111");
+    CHECK_ROWS(db, RANGE_SUM("k DESC NULLS FIRST", "1 FOLLOWING AND UNBOUNDED FOLLOWING"),
+               "111111;NULL;10;110;11110;111111");
+#undef RANGE_SUM
+    /* Aggregates decide comparisons of numeric columns from the record. The
+     * expected values are SQLite's. */
+    CHECK(sqlite3_exec(db, "CREATE TABLE flt(id INTEGER PRIMARY KEY,k INTEGER,r REAL,n INTEGER);"
+                           "INSERT INTO flt VALUES(1,3,0.5,10),(2,-3,2.5,20),(3,NULL,3.0,30),(4,2.5,NULL,40),"
+                           "(5,9007199254740993,9007199254740992.0,50),(6,4,-1.5,60),(7,3,7.0,70);"
+                           "ALTER TABLE flt ADD COLUMN d INTEGER DEFAULT 5;"
+                           "INSERT INTO flt VALUES(8,6,1.0,80,NULL);"
+                           "CREATE TABLE flt_keys(x INTEGER,y TEXT);"
+                           "INSERT INTO flt_keys VALUES(3,'2.5'),(6,'3'),(NULL,'x');",
+                       NULL, NULL, NULL) == SQLITE_OK, "numeric filter input");
+#define CHECK_FILTER(where, want) \
+    CHECK_ROWS(db, "SELECT count(*),sum(n) FROM flt WHERE " where, want)
+    CHECK_FILTER("k=3", "2,80");
+    CHECK_FILTER("3=k", "2,80");
+    CHECK_FILTER("k<>3", "5,250");
+    CHECK_FILTER("k>2.5", "5,270");
+    CHECK_FILTER("2.5<=k", "6,310");
+    CHECK_FILTER("k<-2", "1,20");
+    CHECK_FILTER("k<=9007199254740992", "6,280");
+    CHECK_FILTER("r>=9007199254740993", "0,NULL");
+    CHECK_FILTER("r<3", "4,170");
+    CHECK_FILTER("k NOT BETWEEN 0 AND 3", "4,210");
+    CHECK_FILTER("k BETWEEN 2 AND 3 AND r>0.5 AND 60<n", "1,70");
+    CHECK_FILTER("k='3'", "2,80");
+    CHECK_FILTER("k='x'", "0,NULL");
+    CHECK_FILTER("k=NULL", "0,NULL");
+    CHECK_FILTER("d=5", "7,280");
+    CHECK_FILTER("d<>5", "0,NULL");
+    CHECK_FILTER("k IN (3,2.5,'4')", "4,180");
+    CHECK_FILTER("k NOT IN (3,4)", "4,190");
+    CHECK_FILTER("k NOT IN (3,NULL)", "0,NULL");
+    CHECK_FILTER("k IN ()", "0,NULL");
+    CHECK_FILTER("k NOT IN ()", "8,360");
+    CHECK_FILTER("k IN (SELECT x FROM flt_keys)", "3,160");
+    CHECK_FILTER("k NOT IN (SELECT x FROM flt_keys)", "0,NULL");
+    CHECK_FILTER("k NOT IN (SELECT x FROM flt_keys WHERE x>0)", "4,170");
+    CHECK_FILTER("k IN (SELECT y FROM flt_keys)", "3,120");
+    CHECK_FILTER("k NOT IN (SELECT x FROM flt_keys WHERE x>9)", "8,360");
+    /* One TEXT value in the column sends the scan back to the evaluator. */
+    CHECK(sqlite3_exec(db, "INSERT INTO flt VALUES(9,'abc',1.5,90,'z')", NULL, NULL, NULL) == SQLITE_OK,
+          "text in a numeric column");
+    CHECK_FILTER("k=3", "2,80");
+    CHECK_FILTER("k>3", "4,280");
+    CHECK_FILTER("k<3", "2,60");
+    CHECK_FILTER("k IN (3,'abc')", "3,170");
+    CHECK_FILTER("k NOT IN (3,4)", "5,280");
+    CHECK_FILTER("d<>5", "1,90");
+#undef CHECK_FILTER
+    /* Rows whose columns differ in type and width, and so in offset. */
+    CHECK(sqlite3_exec(db, "CREATE TABLE lay(id INTEGER PRIMARY KEY,s TEXT,a INTEGER,r REAL,b INTEGER);"
+                           "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<700)"
+                           "INSERT INTO lay SELECT i,substr(hex(zeroblob(200)),1,i*7%(i%3*90+1)),"
+                           "CASE i%5 WHEN 0 THEN NULL WHEN 1 THEN i%2 WHEN 2 THEN i ELSE i*i*i END,"
+                           "CASE i%4 WHEN 0 THEN NULL WHEN 1 THEN i ELSE i+0.5 END,(i%7-3)*i*1000 FROM c;"
+                           "INSERT INTO lay VALUES(-1,NULL,9223372036854775807,-1e300,NULL),"
+                           "(-2,'',-9223372036854775808,1e300,-1);"
+                           "ALTER TABLE lay ADD COLUMN d INTEGER DEFAULT 40;"
+                           "INSERT INTO lay VALUES(-3,'z',7,7.0,7,NULL),(-4,NULL,NULL,NULL,NULL,-5);",
+                       NULL, NULL, NULL) == SQLITE_OK, "record layout input");
+#define CHECK_LAYOUT(where, want) \
+    CHECK_ROWS(db, "SELECT count(*),sum(b),count(r),min(b),max(b),sum(d),max(length(s)) FROM lay " where, want)
+    CHECK_LAYOUT("", "704,700006,528,-2100000,2097000,28075,180");
+    CHECK_LAYOUT("WHERE a>1", "422,2100007,317,-2079000,2097000,16840,180");
+    CHECK_LAYOUT("WHERE a>=1 AND b<>0", "421,3500007,331,-2079000,2097000,16800,180");
+    CHECK_LAYOUT("WHERE r>100.25 AND a<300", "121,-1847001,121,-2058000,2013000,4840,179");
+    CHECK_LAYOUT("WHERE a>9223372036854775806", "1,NULL,1,NULL,NULL,40,NULL");
+    CHECK_LAYOUT("WHERE a<=-9223372036854775808", "1,-1,1,-1,-1,40,0");
+    CHECK_LAYOUT("WHERE r<-1e299", "1,NULL,1,NULL,NULL,40,NULL");
+    CHECK_LAYOUT("WHERE a>=9.3e18", "0,NULL,0,NULL,NULL,NULL,NULL");
+    CHECK_LAYOUT("WHERE a<9.3e18 AND a>-9.3e18", "563,2100006,423,-2079000,2097000,22480,180");
+    CHECK_LAYOUT("WHERE b BETWEEN -5000.5 AND 5000.5", "105,6,79,-2000,4000,4160,175");
+    CHECK_LAYOUT("WHERE a IN (0,1,7,343)", "142,-20993,107,-2058000,2013000,5640,179");
+    CHECK_LAYOUT("WHERE b NOT IN (0,7)", "601,699999,451,-2100000,2097000,24040,180");
+    CHECK_LAYOUT("WHERE d>39", "702,699999,527,-2100000,2097000,28080,180");
+    CHECK_LAYOUT("WHERE id<0", "4,6,3,-1,7,75,1");
+    CHECK_LAYOUT("WHERE id>600 AND a>600 AND b>600", "26,34633000,20,613000,2097000,1040,180");
+#undef CHECK_LAYOUT
+    CHECK_ROWS(db, "SELECT sum(b) FROM lay", "700006");
+    CHECK_ROWS(db, "SELECT sum(d) FROM lay", "28075");
+    CHECK_ROWS(db, "SELECT count(s),min(s),max(s) FROM lay", "702,,z");
+    CHECK_ROWS(db, "SELECT max(s) FROM lay WHERE a>5 AND length(s)<3", "z");
+    /* Table with INTEGER PRIMARY KEY at column 15 and BOOLEAN before INTEGER. */
+    CHECK(sqlite3_exec(db, "CREATE TABLE wide_pk(a INTEGER,c1 INT,c2 INT,c3 INT,c4 INT,c5 INT,c6 INT,c7 INT,"
+                           "c8 INT,c9 INT,c10 INT,c11 INT,c12 INT,c13 INT,c14 INT,id INTEGER PRIMARY KEY);"
+                           "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<200)"
+                           "INSERT INTO wide_pk(a,id) SELECT i*2,i FROM c;"
+                           "CREATE TABLE bool_lay(id INTEGER PRIMARY KEY,b BOOLEAN,v INTEGER);"
+                           "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<200)"
+                           "INSERT INTO bool_lay SELECT i,i%2=1,i FROM c;",
+                       NULL, NULL, NULL) == SQLITE_OK, "wide pk and bool layout input");
+    CHECK_ROWS(db, "SELECT count(*),sum(a) FROM wide_pk WHERE id<>5", "199,40190");
+    CHECK_ROWS(db, "SELECT count(*),sum(v) FROM bool_lay WHERE v>100", "100,15050");
+    CHECK_ROWS(db, "SELECT count(*),sum(v) FROM bool_lay WHERE b=1", "100,10000");
+    {
+        sqlite3_stmt *st = NULL;
+        const int want[] = {3, 2, 1};
+        CHECK(sqlite3_prepare_v2(db, "SELECT count(*) FROM flt WHERE k IN (?1,?2) AND -?3<n", -1, &st, NULL) ==
+                  SQLITE_OK, "prepare bound filter");
+        for (int i = 0; i < 3; ++i) { /* rebinding must rebuild the filter */
+            CHECK(sqlite3_bind_int(st, 1, i == 2 ? 4 : 3) == SQLITE_OK &&
+                  sqlite3_bind_double(st, 2, i == 0 ? 2.5 : 100.5) == SQLITE_OK &&
+                  sqlite3_bind_int(st, 3, 1) == SQLITE_OK, "bind filter");
+            CHECK(sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0) == want[i], "bound filter");
+            CHECK(sqlite3_reset(st) == SQLITE_OK, "reset filter");
+        }
+        CHECK(sqlite3_finalize(st) == SQLITE_OK, "finalize filter");
+    }
+    CHECK(sqlite3_exec(db, "DROP TABLE flt; DROP TABLE flt_keys; DROP TABLE lay; DROP TABLE wide_pk; DROP TABLE bool_lay",
+                       NULL, NULL, NULL) == SQLITE_OK, "drop filter input");
+
     CHECK_ROWS(db, "SELECT typeof(sum('12')),typeof(sum(x'3132')),sum(x'3132')", "integer,real,12.0");
     /* The high bits cancel. Both the initial integer subtotal and any
      * integer arriving after the first REAL must retain their low bits. */

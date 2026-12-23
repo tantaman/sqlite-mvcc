@@ -466,6 +466,10 @@ jobs:
             TSAN_OPTIONS="halt_on_error=1" ./build/fuzz_object_tsan --quick
           fi
 
+      - name: Compare with SQLite over several fuzzer seeds (Linux x64)
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        run: make fuzz-seeds
+
       - name: Run coverage-guided libFuzzer (Linux, ASan + UBSan)
         if: matrix.platform == 'linux'
         run: |

@@ -732,6 +732,7 @@
                     (set! n-conj (+ idx 1))
                     (if (and (= (field e kind) EXPR_EXISTS)
                              (not (field e negated))
+                             (= (with-view ([xs e -> args]) (boxed-slice-len xs)) 0)
                              (not (box-empty? (field e subq))))
                         (if (>= ex-idx 0)
                             #f

@@ -4,9 +4,12 @@
 ;; expression. General expressions and progress callbacks keep the ordinary
 ;; evaluator. The reduction remains private until its scan succeeds.
 (require bedrock/std/vec "../runtime/aggregate-scan.rkt" "../common/bytes.rkt" "../runtime/funcs.rkt" "sql-aggregate.rkt"
+         (only-in "sql-in.rkt" SqlNumbers sql-numbers-new sql-numbers-has? sql-numbers-has-int?)
          (only-in "../grammar/sql-lexer-safe.rkt" TOK_PLUS TOK_MINUS TOK_STAR TOK_SLASH TOK_PERCENT)
-         "../runtime/volcano-expr.rkt")
-(provide SqlAggTerm SqlAggFilter sql-agg-filter! sql-agg-match sql-aggs-direct-safe?
+         "../runtime/volcano-expr.rkt" "../runtime/record-layout.rkt")
+(provide SqlAggTerm SqlAggFilter sql-agg-filter-new sql-agg-filter-clear! sql-agg-filter-active?
+         sql-agg-filter-range! sql-agg-filter-members! sql-agg-filter-mask sql-agg-match
+         sql-agg-match-record sql-aggs-direct-safe?
          sql-aggs-class sql-prefix-column sql-aggs-reduction sql-reduction-index! sql-reduction-table!
          sql-reduction-finish!
          RangeAggPlan sql-range-agg-new sql-range-agg-slot sql-range-agg-match? sql-range-agg-open
@@ -137,12 +140,41 @@
                 [else -2]))
         target)))
 
-;; Homogeneous numeric BETWEEN predicates can be evaluated before the
-;; remaining projected fields are decoded. Leave mixed storage classes
-;; and missing fields to the ordinary comparison and default rules.
-(define-struct SqlAggFilter #:layout c
-  [column : i32] [tag : i32] [low : i64] [high : i64] [low-real : f64] [high-real : f64])
+;; Comparisons of a numeric column with constants can be decided from the
+;; encoded record, before the remaining projected fields are decoded. The
+;; filter is the conjunction of its tests, and covers every residual
+;; predicate or none. TEXT, BLOB and missing fields that have a default stay
+;; with the ordinary evaluator.
+(define-struct SqlAggTest #:layout c
+  [column : i32] [negated : bool]
+  [null-fails : bool]                     ; NULL cannot stand for a default
+  [listed : bool]                         ; members, instead of an interval
+  [low-open : bool] [high-open : bool]
+  [low : BvCell] [high : BvCell]          ; NULL leaves a side unbounded
+  [first : i64] [last : i64]              ; the INTEGERs of the interval
+  [members : SqlNumbers])
 
+(define-struct SqlAggFilter #:layout c
+  [tests : (Vec SqlAggTest)] [mask : u64]) ; the columns that the tests read
+
+(define-fn (sql-agg-filter-new) -> SqlAggFilter
+  (SqlAggFilter (vec-new #:types (SqlAggTest)) 0))
+
+(define-fn (sql-agg-filter-clear! [f : (Mut SqlAggFilter)]) -> Unit
+  (set-field! f mask 0)
+  (with-view #:mut ([tests f -> tests]) (vec-clear! tests)))
+
+(define-fn (sql-agg-filter-mask [f : (Ref SqlAggFilter)]) -> u64 #:inline always (field f mask))
+
+(define-fn (add-test! [f : (Mut SqlAggFilter)] [t : SqlAggTest]) -> Unit
+  (set-field! f mask (bitor (field f mask) (record-column-mask (field t column))))
+  (with-view #:mut ([tests f -> tests]) (vec-push! tests t)))
+
+(define-fn (sql-agg-filter-active? [f : (Ref SqlAggFilter)]) -> bool #:inline always
+  (with-view ([tests f -> tests]) (> (vec-len tests) 0)))
+
+;; Match the storage class of a REAL column where no precision is lost, so
+;; that the usual comparison is between two doubles.
 (define-fn (numeric-bound [affinity : u8] [tag : i32] [i : i64] [f : f64]) -> BvCell
   (cond [(= tag 1)
          (let ([real (i64->f64 i)])
@@ -152,30 +184,129 @@
         [(= tag 2) (bv-cell-real f)]
         [else (bv-cell-null)]))
 
-(define-fn (sql-agg-filter! [out : (Mut SqlAggFilter)] [column : i32] [affinity : u8]
-                            [lt : i32] [li : i64] [lf : f64] [ht : i32] [hi : i64] [hf : f64]) -> Unit
-  (set-field! out tag 0)
-  (when (and (>= column 0) (< column 64) (bv-aff-is-num? affinity))
-    (let* ([lo (numeric-bound affinity lt li lf)] [high (numeric-bound affinity ht hi hf)]
-           [tag (field lo tag)])
-      (when (and (= tag (field high tag)) (or (= tag 1) (= tag 2)))
-        (mut-set! out (SqlAggFilter column tag (field lo ival) (field high ival)
-                                    (field lo fval) (field high fval)))))))
+(define-fn (filter-column? [column : i32] [affinity : u8]) -> bool
+  (and (>= column 0) (< column 64) (bv-aff-is-num? affinity)))
 
-;; 1 matches, -1 rejects, and 0 asks the evaluator to decide.
-(define-fn (sql-agg-match [filter : (Ref SqlAggFilter)] [rowid : i64] [pk : i32]
-                          [rec : (Ref (Slice u8 n))] [n : u64]) -> i32
-  (let ([ci (field filter column)] [tag (field filter tag)])
-    (when (or (= tag 0) (< ci 0)) (return 0))
-    (let* ([scratch (bytes-empty)]
-           [v (if (= ci pk) (bv-cell-int rowid)
-                  (bv-decode-table-column! rec n 0 (zext u64 ci) scratch))])
-      (cond [(!= (field v tag) tag) 0]
-            [(= tag 1) (if (and (>= (field v ival) (field filter low))
-                                 (<= (field v ival) (field filter high))) 1 -1)]
-            [(= tag 2) (if (and (f>= (field v fval) (field filter low-real))
-                                 (f<= (field v fval) (field filter high-real))) 1 -1)]
-            [else 0]))))
+;; The first INTEGER above a bound, or with `upper` the last one below it.
+;; Clears `any` if there is none.
+(define-fn (integer-bound [b : BvCell] [open : bool] [upper : bool] [any : (Mut bool)]) -> i64
+  (let ([edge : i64 (if upper 9223372036854775807 -9223372036854775808)]
+        [tag (field b tag)] [f (field b fval)])
+    (when (= tag 5) (return edge))
+    (when (and (!= tag 1) (not (and (f>= f -9223372036854775808.0) (f< f 9223372036854775808.0))))
+      (unless (if upper (f>= f 0.0) (f< f 0.0)) (mut-set! any #f))
+      (return edge))
+    (let* ([i (if (= tag 1) (field b ival) (f64->i64 f))]
+           [c (if (= tag 1) 0 (bv-cmp-i64-f64-exact i f))] ; a REAL may lie next to i
+           [inside (if upper (< c 0) (> c 0))])
+      (cond
+        [(or inside (and (= c 0) (not open))) i]
+        [upper (when (= i -9223372036854775808) (mut-set! any #f)) (- i 1)]
+        [else (when (= i 9223372036854775807) (mut-set! any #f)) (+ i 1)]))))
+
+;; Add column BETWEEN low AND high, where either side can be open or, with
+;; a NULL tag, absent. Any other storage class declines the test.
+(define-fn (sql-agg-filter-range! [out : (Mut SqlAggFilter)] [column : i32] [affinity : u8]
+                                  [negated : bool] [default : bool]
+                                  [low-open : bool] [lt : i32] [li : i64] [lf : f64]
+                                  [high-open : bool] [ht : i32] [hi : i64] [hf : f64]) -> bool
+  (let ([lo (numeric-bound affinity lt li lf)] [high (numeric-bound affinity ht hi hf)])
+    (if (and (filter-column? column affinity)
+             (= (= (field lo tag) 5) (= lt 5)) (= (= (field high tag) 5) (= ht 5)))
+        (begin
+          (var [any : bool #t])
+          (let ([first (integer-bound lo low-open #f any)]
+                [last (integer-bound high high-open #t any)])
+            (add-test! out (SqlAggTest column negated (not default) #f low-open high-open lo high
+                                       (if any first 1) (if any last 0) (sql-numbers-new))))
+          #t)
+        #f)))
+
+;; Add column [NOT] IN members. NULL is not in an empty set, so there NOT IN
+;; accepts it.
+(define-fn (sql-agg-filter-members! [out : (Mut SqlAggFilter)] [column : i32] [affinity : u8]
+                                    [negated : bool] [default : bool]
+                                    [members : SqlNumbers]) -> bool
+  (if (filter-column? column affinity)
+      (let ([null-fails (not (or default (and negated (field members empty))))])
+        (add-test! out (SqlAggTest column negated null-fails #t #f #f
+                                   (bv-cell-null) (bv-cell-null) 0 0 members))
+        #t)
+      #f))
+
+(define-fn (above? [v : BvCell] [low : BvCell] [open : bool]) -> bool #:inline always
+  (or (= (field low tag) 5)
+      (let ([c (bv-cmp-numbers v low)]) (or (> c 0) (and (= c 0) (not open))))))
+
+(define-fn (below? [v : BvCell] [high : BvCell] [open : bool]) -> bool #:inline always
+  (or (= (field high tag) 5)
+      (let ([c (bv-cmp-numbers v high)]) (or (< c 0) (and (= c 0) (not open))))))
+
+;; NOT IN never accepts a value once a member is NULL.
+(define-fn (test-integer [t : (Ref SqlAggTest)] [v : i64]) -> bool #:inline always
+  (let ([negated (field t negated)])
+    (!= negated
+        (if (field t listed)
+            (with-view ([members t -> members])
+              (or (and negated (field members has-null)) (sql-numbers-has-int? members v)))
+            (and (<= (field t first) v) (<= v (field t last)))))))
+
+(define-fn (test-real [t : (Ref SqlAggTest)] [f : f64]) -> i32 #:inline never
+  (let ([negated (field t negated)] [v (bv-cell-real f)])
+    (when (= (field v tag) 5) (return (if (field t null-fails) -1 0)))
+    (if (!= negated
+            (if (field t listed)
+                (with-view ([members t -> members])
+                  (or (and negated (field members has-null)) (sql-numbers-has? members v)))
+                (and (above? v (field t low) (field t low-open))
+                     (below? v (field t high) (field t high-open)))))
+        1 -1)))
+
+;; 1 matches, -1 rejects, and 0 asks the evaluator to decide. `columns` is
+;; the layout of the record, and `pk` the column that stands for its rowid.
+(define-fn (sql-agg-match [filter : (Ref SqlAggFilter)] [columns : (Ref (Slice RecordColumn width))]
+                          [width : u64] [rowid : i64] [pk : i32]
+                          [rec : (Ref (Slice u8 n))] [n : u64]) -> i32 #:inline always
+  (with-view ([tests filter -> tests])
+    (let-view ([(xs count) (vec-slice tests)])
+      (loop ([i : u64 0] [found : i32 (if (= count 0) 0 1)])
+        (if (< i count)
+            (let-view ([t (slice-at xs i)])
+              (let* ([ci (field t column)]
+                     [c (if (< (zext u64 ci) width) (slice-ref columns (zext u64 ci))
+                            (RecordColumn COLUMN_MISSING 0 0 0 0))]
+                     [kind (field c kind)])
+                (cond
+                  [(= ci pk) (if (test-integer t rowid) (recur (+ i 1) found) -1)]
+                  [(= kind COLUMN_INT)
+                   (if (test-integer t (record-int rec n c)) (recur (+ i 1) found) -1)]
+                  [(= kind COLUMN_REAL)
+                   (let ([m (test-real t (record-real rec n c))])
+                     (if (< m 0) -1 (recur (+ i 1) (if (= m 0) 0 found))))]
+                  [(and (or (= kind COLUMN_NULL) (= kind COLUMN_MISSING)) (field t null-fails)) -1]
+                  [(>= (record-boolean c) 0)
+                   (if (test-integer t (record-boolean c)) (recur (+ i 1) found) -1)]
+                  [else (recur (+ i 1) 0)])))
+            found)))))
+
+;; Match a record that has not been located yet, with the layouts of the
+;; aggregates it is for. A test of a malformed column is left to the evaluator.
+(define-fn (sql-agg-match-record [filter : (Ref SqlAggFilter)] [s : (Mut SqlAggregates)]
+                                 [rowid : i64] [pk : i32]
+                                 [rec : (Ref (Slice u8 n))] [n : u64]) -> i32
+  (let* ([mask (bitand (field filter mask) (bitnot (record-column-mask pk)))]
+         [base (with-view #:mut ([layouts s -> inputs layouts])
+                 (let ([base (record-locate! layouts mask rec n)])
+                   (if (= base NO_LAYOUT) (record-partial layouts) base)))])
+    (with-view ([layouts s -> inputs layouts])
+      (let ([width (field layouts width)])
+        (with-view ([columns layouts -> columns])
+          (let-view ([(all count) (vec-slice columns)])
+            (if (> base count)
+                0
+                (let ([len (min width (- count base))])
+                  (let-view ([cs (sub-slice all base len)])
+                    (sql-agg-match filter cs len rowid pk rec n))))))))))
 
 ;; Direct scans only borrow pinned records while stepping built-ins.
 ;; An expression or user collation needs the ordinary evaluator.

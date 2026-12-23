@@ -964,8 +964,8 @@ int main(void) {
         (unless (string=? (string-trim mp-out) "")
           (display mp-out)
           (unless (string-suffix? mp-out "\n") (newline)))
-        (check-true "test_multiprocess (7/7 OS fork/SIGKILL & bigger-than-RAM tiny-cache tests) PASSED"
-                    (and mp-ok (regexp-match? #rx"7 passed, 0 failed" mp-out))
+        (check-true "test_multiprocess (8/8 OS fork/SIGKILL & bigger-than-RAM tiny-cache tests) PASSED"
+                    (and mp-ok (regexp-match? #rx"8 passed, 0 failed" mp-out))
                     (format "out=~v err=~v" mp-out mp-err)))
 
       (printf "\n=== 9. Wave 2A Production-Readiness SQL Completeness & Differential Suite ===\n")

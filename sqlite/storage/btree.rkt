@@ -168,9 +168,15 @@
 (define-effect (Track [key : i64]) -> Unit #:call)
 (define-effect (TrackRange [lo : i64] [hi : i64]) -> Unit #:call)
 (define-effect (EmitKv [key : i64] [val : (Ref Bytes)]) -> Unit #:call)
-(define-effect (EmitValSpan [buf : (Ref Bytes)] [off : u64] [len : u64]) -> Unit #:call)
-(define-effect (EmitKvSpan [key : i64] [buf : (Ref Bytes)] [off : u64] [len : u64]) -> Unit #:call)
-(define-effect (ScanKvSpan [key : i64] [buf : (Ref Bytes)] [off : u64] [len : u64]) -> bool #:call)
+(define-effect (EmitValSpan [buf : (Ref Bytes)] [off : u64] [len : u64]) -> Unit #:call
+  #:requires (and (<= off (field (field buf data) len))
+                  (<= len (- (field (field buf data) len) off))))
+(define-effect (EmitKvSpan [key : i64] [buf : (Ref Bytes)] [off : u64] [len : u64]) -> Unit #:call
+  #:requires (and (<= off (field (field buf data) len))
+                  (<= len (- (field (field buf data) len) off))))
+(define-effect (ScanKvSpan [key : i64] [buf : (Ref Bytes)] [off : u64] [len : u64]) -> bool #:call
+  #:requires (and (<= off (field (field buf data) len))
+                  (<= len (- (field (field buf data) len) off))))
 (define-effect (LoadBNode [pid : u64] [txid : u64]) -> (Shared BNode) #:call)
 (define-effect (PeekBNode [pid : u64] [txid : u64]) -> OptNode #:call)
 (define-effect (PrefetchBPage [pid : u64]) -> Unit #:call)
@@ -205,6 +211,7 @@
 ;; Invariant: 0 <= count <= 64; a non-root leaf has count >= 1. Leaves split before their
 ;; encoding outgrows one page (`bleaf-fits-page?`), so most hold fewer than 64 rows.
 (define-struct LeafNode #:layout c
+  #:invariant (<= count 64)
   [count     : u64]
   [max-ver   : u64]
   [disk-pid  : u64]
@@ -224,6 +231,7 @@
 ;;   - sep-keys[j] separates children[j] (< sep-keys[j]) and children[j+1] (>= sep-keys[j])
 ;;   - key < sep-keys[j] routes left to children[<= j]; key >= sep-keys[j] routes right
 (define-struct InternalNode #:layout c
+  #:invariant (<= count 32)
   [count         : u64]
   [subtree-count : u64]
   [max-ver       : u64]
@@ -281,17 +289,6 @@
   #:inline always
   #:ensures (and (<= result a) (<= result b) (or (= result a) (= result b)))
   (if (< a b) a b))
-
-(define-fn (clamp32 [n : u64]) -> u64
-  #:inline always
-  #:ensures (<= result 32)
-  (if (> n 32) 32 n))
-
-;; Leaf row counts (`BTREE_LEAF_ORDER`).
-(define-fn (clamp64 [n : u64]) -> u64
-  #:inline always
-  #:ensures (<= result 64)
-  (if (> n 64) 64 n))
 
 ;; `v` clamped into `[1 .. hi]`.
 (define-fn (bclamp-1-to [v : u64] [hi : u64]) -> u64
@@ -557,7 +554,7 @@
 (define-fn (bnode-count [node : (Ref (Shared BNode))]) -> u64
   (with-view ([bn (shared-deref node)])
     (match bn
-      [(BLeaf lf)           (clamp64 (field lf count))]
+      [(BLeaf lf)           (field lf count)]
       [(BInternal in)       (field in subtree-count)]
       [(BOnDisk _p _t c _m) c])))
 
@@ -634,7 +631,7 @@
                             (slice-ref xs (+! i 2)))]))))))
 
 (define-fn (internal-recompute-subtree-count! [dst : (Mut InternalNode)]) -> Unit
-  (let* ([n (clamp32 (field dst count))]
+  (let* ([n (field dst count)]
          [total
           (with-view ([ccs dst -> (field child-counts) array-slice])
             (u64-slice-sum-prefix ccs n))])
@@ -695,7 +692,7 @@
         (recur (+! i 1))))))
 
 (define-fn (internal-clone [src : (Ref InternalNode)]) -> InternalNode
-  (let* ([n   (clamp32 (field src count))]
+  (let* ([n   (field src count)]
          [dst (InternalNode n
                             (field src subtree-count)
                             (field src max-ver)
@@ -712,7 +709,7 @@
 (define-fn (internal-replace-child [in : (Ref InternalNode)] [cidx : u64]
                                    [new-ch : (Shared BNode)] [mv : u64]) -> (Shared BNode)
   #:requires (< cidx 32)
-  (let* ([n       (clamp32 (field in count))]
+  (let* ([n       (field in count)]
          [old-cc  (internal-get-child-subtree-count in cidx)]
          [new-cc  (bnode-count new-ch)]
          [old-sub (field in subtree-count)]
@@ -745,16 +742,16 @@
   (with-view ([bn (shared-deref node)])
     (match bn
       [(BLeaf lf)
-       (let ([n (clamp64 (field lf count))])
+       (let ([n (field lf count)])
          (and (< n 16) (< (leaf-range-payload-size lf 0 n) 1024)))]
-      [(BInternal in)        (< (clamp32 (field in count)) 16)]
+      [(BInternal in)        (< (field in count) 16)]
       [(BOnDisk _p _t _c _m) #t])))
 
 (define-fn (bnode-entry-count-loaded [node : (Ref (Shared BNode))]) -> u64
   (with-view ([bn (shared-deref node)])
     (match bn
-      [(BLeaf lf)           (clamp64 (field lf count))]
-      [(BInternal in)       (clamp32 (field in count))]
+      [(BLeaf lf)           (field lf count)]
+      [(BInternal in)       (field in count)]
       [(BOnDisk _p _t _c _m) 0])))
 
 (define-fn (internal-resolve-child [in : (Ref InternalNode)] [idx : u64]) -> OptNode
@@ -797,7 +794,7 @@
 ;; Materialize an immutable resident `BInternal` from decoded `CowBInternalData` stamped with
 ;; `(pid, txid)`. Every child is populated lazily as `BOnDisk` with ZERO recursive page faults.
 (define-fn (bnode-from-cow-internal [d : CowBInternalData] [pid : u64] [txid : u64]) -> (Shared BNode)
-  (let* ([cnt (clamp32 (field d count))]
+  (let* ([cnt (field d count)]
          [in  (InternalNode cnt
                             (field d subtree-count)
                             (field d max-ver)
@@ -831,7 +828,7 @@
        (shared-clone node)]
       [(BLeaf lf)
        (let ([dpid (field lf disk-pid)]
-             [cnt  (clamp64 (field lf count))]
+             [cnt  (field lf count)]
              [mv   (field lf max-ver)])
          (if (> dpid 0)
              (share (BOnDisk dpid (field lf disk-txid) cnt mv))
@@ -851,7 +848,7 @@
              [mv     (field in max-ver)])
          (if (> dpid 0)
              (share (BOnDisk dpid (field in disk-txid) subcnt mv))
-             (let* ([cnt (clamp32 (field in count))]
+             (let* ([cnt (field in count)]
                     [dat (CowBInternalData cnt subcnt mv
                                            (field in sep-keys)
                                            (array-repeat 0 32)
@@ -889,7 +886,7 @@
 ;; Also recurses through dirty `BInternal` nodes (`disk-pid == 0`) to retire any on-disk subtrees.
 (define-fn (btree-retire-all-children! [in : (Ref InternalNode)]) -> Unit
   #:effects (LoadBNode RetireBPage)
-  (let ([n (clamp32 (field in count))])
+  (let ([n (field in count)])
     (with-view ([cs in -> (field children) array-slice])
       (loop ([i : u64 0]) #:invariant (<= i n)
         (when (< i n)
@@ -941,7 +938,7 @@
 ;; and zero unsafe.
 (define-fn (leaf-count-lt [lf : (Ref LeafNode)] [target : i64]) -> u64
   #:ensures (<= result 64)
-  (let* ([n     (clamp64 (field lf count))]
+  (let* ([n     (field lf count)]
          [vtgt  (simd-splat (Simd i64 4) target)]
          [vone  (simd-splat (Simd u64 4) 1)]
          [vzero (simd-splat (Simd u64 4) 0)])
@@ -972,7 +969,7 @@
 ;; are `<= target`. Zero data-dependent exit branches; unrolled 0..3 remainder.
 (define-fn (leaf-count-le [lf : (Ref LeafNode)] [target : i64]) -> u64
   #:ensures (<= result 64)
-  (let* ([n     (clamp64 (field lf count))]
+  (let* ([n     (field lf count)]
          [vtgt  (simd-splat (Simd i64 4) target)]
          [vone  (simd-splat (Simd u64 4) 1)]
          [vzero (simd-splat (Simd u64 4) 0)])
@@ -1005,7 +1002,7 @@
 ;; exact child index in `[0 .. count-1]` with zero data-dependent exit branches.
 (define-fn (internal-find-child [nd : (Ref InternalNode)] [target : i64]) -> u64
   #:ensures (< result 32)
-  (let ([n (clamp32 (field nd count))])
+  (let ([n (field nd count)])
     (if (<= n 1)
         0
         (let* ([scnt  (- n 1)]
@@ -1058,7 +1055,7 @@
   (match bn
     [(BLeaf _) 1]
     [(BInternal in)
-     (let ([n (clamp32 (field in count))])
+     (let ([n (field in count)])
        (if (= n 0)
            1
            (with-view ([first-ch in -> (field children) array-slice (slice-at 0)])
@@ -1094,7 +1091,7 @@
   (match bn
     [(BLeaf _) 1]
     [(BInternal in)
-     (let ([n (clamp32 (field in count))])
+     (let ([n (field in count)])
        (with-view ([cs in -> (field children) array-slice])
          (loop ([i : u64 0] [acc : u64 0]) #:invariant (<= i n)
            (if (< i n)
@@ -1149,7 +1146,7 @@
          [(> raw-n 64) (VerifyRes -1 0)]
          [(and (not is-root) (= raw-n 0)) (VerifyRes -1 0)]
          [else
-          (let ([n    (clamp64 raw-n)]
+          (let ([n    raw-n]
                 [plen (with-view ([p (field lf payload)]) (bytes-len p))])
             (let ([ok
                    (loop ([i : u64 0]) #:invariant (<= i n)
@@ -1270,7 +1267,7 @@
     [(BLeaf lf)
      (leaf-count-lt lf key)]
     [(BInternal in)
-     (let ([n (clamp32 (field in count))])
+     (let ([n (field in count)])
        (if (= n 0)
            0
            (let* ([ci     (min-u64 (internal-find-child in key) (- n 1))]
@@ -1308,7 +1305,7 @@
     [(BLeaf lf)
      (leaf-count-le lf key)]
     [(BInternal in)
-     (let ([n (clamp32 (field in count))])
+     (let ([n (field in count)])
        (if (= n 0)
            0
            (let* ([ci     (min-u64 (internal-find-child in key) (- n 1))]
@@ -1360,7 +1357,7 @@
   #:effects (EmitKvSpan LoadBNode)
   (match bn
     [(BLeaf lf)
-     (let ([n (clamp64 (field lf count))])
+     (let ([n (field lf count)])
        (if (< k n)
            (let ([key (leaf-key-at lf k)]
                  [off (leaf-get-off lf k)]
@@ -1374,7 +1371,7 @@
              #t)
            #f))]
     [(BInternal in)
-     (let ([n (clamp32 (field in count))])
+     (let ([n (field in count)])
        (with-view ([ccs in -> (field child-counts) array-slice]
                    [cs  in -> (field children) array-slice])
          (loop ([i : u64 0] [rem : u64 k]) #:invariant (<= i n)
@@ -1427,13 +1424,13 @@
   (loop ([cur : (Ref BNode) bn])
     (match cur
       [(BLeaf lf)
-       (let* ([n   (clamp64 (field lf count))]
+       (let* ([n   (field lf count)]
               [pos (leaf-count-lt lf key)])
          (if (and (< pos n) (= (leaf-key-at lf pos) key))
              (SomeBytes (leaf-val-copy lf pos))
              (NoBytes)))]
       [(BInternal in)
-       (let ([n (clamp32 (field in count))])
+       (let ([n (field in count)])
          (if (= n 0)
              (NoBytes)
              (let ([cidx (internal-find-child in key)])
@@ -1469,11 +1466,11 @@
   (loop ([cur : (Ref BNode) bn])
     (match cur
       [(BLeaf lf)
-       (let* ([n   (clamp64 (field lf count))]
+       (let* ([n   (field lf count)]
               [pos (leaf-count-lt lf key)])
          (and (< pos n) (= (leaf-key-at lf pos) key)))]
       [(BInternal in)
-       (let ([n (clamp32 (field in count))])
+       (let ([n (field in count)])
          (if (= n 0)
              #f
              (let ([cidx (internal-find-child in key)])
@@ -1538,7 +1535,7 @@
   (loop ([cur : (Ref BNode) bn])
     (match cur
       [(BLeaf lf)
-       (let* ([n   (clamp64 (field lf count))]
+       (let* ([n   (field lf count)]
               [pos (leaf-count-lt lf key)])
          (if (and (< pos n) (= (leaf-key-at lf pos) key))
              (let ([off (leaf-get-off lf pos)]
@@ -1552,7 +1549,7 @@
                #t)
              #f))]
       [(BInternal in)
-       (let ([n (clamp32 (field in count))])
+       (let ([n (field in count)])
          (if (= n 0)
              #f
              (let ([cidx (internal-find-child in key)])
@@ -1622,7 +1619,7 @@
   (loop ([cur : (Ref BNode) bn])
     (match cur
       [(BLeaf lf)
-       (let* ([n   (clamp64 (field lf count))]
+       (let* ([n   (field lf count)]
               [pos (leaf-count-lt lf key)])
          (if (and (< pos n) (= (leaf-key-at lf pos) key))
              (let ([off (leaf-get-off lf pos)]
@@ -1636,7 +1633,7 @@
                (BSpanStep 1 0 0))
              (BSpanStep 0 0 0)))]
       [(BInternal in)
-       (let ([n (clamp32 (field in count))])
+       (let ([n (field in count)])
          (if (= n 0)
              (BSpanStep 0 0 0)
              (let ([cidx (internal-find-child in key)])
@@ -1697,7 +1694,7 @@
        (<= (+ 14 (+ (* cnt 20) vbytes)) 4064)))
 
 (define-fn (leaf-put [lf : (Ref LeafNode)] [key : i64] [val : (Ref Bytes)] [ver : u64]) -> PutOutcome
-  (let* ([n   (clamp64 (field lf count))]
+  (let* ([n   (field lf count)]
          [pos (min-u64 (leaf-count-lt lf key) n)]
          [mv  (max-u64 (field lf max-ver) ver)])
     (cond
@@ -1896,7 +1893,7 @@
          (perform RetireBPage orig-pid))
        out)]
     [(BInternal in)
-     (let ([n (clamp32 (field in count))])
+     (let ([n (field in count)])
        (if (= n 0)
            ;; Defensive fallback if an empty internal node ever occurred
            (begin
@@ -1967,8 +1964,8 @@
 ;; Borrow 1 entry from left leaf (lc > 16) into right leaf (rc < 16).
 ;; SSI invariant: `nr.max-ver = max(left.max-ver, right.max-ver, ver)`.
 (define-fn (leaf-borrow-from-left [left : (Ref LeafNode)] [right : (Ref LeafNode)] [ver : u64]) -> RebalOutcome
-  (let ([lc (clamp64 (field left count))]
-        [rc (clamp64 (field right count))])
+  (let ([lc (field left count)]
+        [rc (field right count)])
     (if (and (> lc 16) (< rc 16))
         (let* ([mv-both (max-u64 (max-u64 (field left max-ver) (field right max-ver)) ver)]
                [mv-left (max-u64 (field left max-ver) ver)]
@@ -1991,8 +1988,8 @@
 ;; Borrow 1 entry from right leaf (rc > 16) into left leaf (lc < 16).
 ;; SSI invariant: `nl.max-ver = max(left.max-ver, right.max-ver, ver)`.
 (define-fn (leaf-borrow-from-right [left : (Ref LeafNode)] [right : (Ref LeafNode)] [ver : u64]) -> RebalOutcome
-  (let ([lc (clamp64 (field left count))]
-        [rc (clamp64 (field right count))])
+  (let ([lc (field left count)]
+        [rc (field right count)])
     (if (and (< lc 16) (> rc 16))
         (let* ([mv-both  (max-u64 (max-u64 (field left max-ver) (field right max-ver)) ver)]
                [mv-right (max-u64 (field right max-ver) ver)]
@@ -2016,8 +2013,8 @@
 ;; and fits one page, or when either side is empty.
 ;; SSI invariant: `m.max-ver = max(left.max-ver, right.max-ver, ver)`.
 (define-fn (leaf-merge [left : (Ref LeafNode)] [right : (Ref LeafNode)] [ver : u64]) -> RebalOutcome
-  (let* ([lc   (clamp64 (field left count))]
-         [rc   (clamp64 (field right count))]
+  (let* ([lc   (field left count)]
+         [rc   (field right count)]
          [mcap (+ (leaf-range-payload-size left 0 lc)
                   (leaf-range-payload-size right 0 rc))])
     (if (and (<= (+ lc rc) 64)
@@ -2034,8 +2031,8 @@
 ;; Borrow 1 child from left internal sibling (`lc > 16`) into right internal sibling (`rc < 16`).
 (define-fn (internal-borrow-from-left [left : (Ref InternalNode)] [psep : i64]
                                       [right : (Ref InternalNode)] [ver : u64]) -> RebalOutcome
-  (let ([lc (clamp32 (field left count))]
-        [rc (clamp32 (field right count))])
+  (let ([lc (field left count)]
+        [rc (field right count)])
     (if (and (> lc 16) (> rc 0) (< rc 16))
         (let* ([mv-both (max-u64 (max-u64 (field left max-ver) (field right max-ver)) ver)]
                [mv-left (max-u64 (field left max-ver) ver)]
@@ -2068,8 +2065,8 @@
 ;; Borrow 1 child from right internal sibling (`rc > 16`) into left internal sibling (`lc < 16`).
 (define-fn (internal-borrow-from-right [left : (Ref InternalNode)] [psep : i64]
                                        [right : (Ref InternalNode)] [ver : u64]) -> RebalOutcome
-  (let ([lc (clamp32 (field left count))]
-        [rc (clamp32 (field right count))])
+  (let ([lc (field left count)]
+        [rc (field right count)])
     (if (and (> lc 0) (< lc 16) (> rc 16))
         (let* ([mv-both  (max-u64 (max-u64 (field left max-ver) (field right max-ver)) ver)]
                [mv-right (max-u64 (field right max-ver) ver)]
@@ -2103,8 +2100,8 @@
 ;; Merge two adjacent internal nodes (`lc + rc <= 32`) with parent separator `psep`.
 (define-fn (internal-merge [left : (Ref InternalNode)] [psep : i64]
                            [right : (Ref InternalNode)] [ver : u64]) -> RebalOutcome
-  (let ([lc (clamp32 (field left count))]
-        [rc (clamp32 (field right count))])
+  (let ([lc (field left count)]
+        [rc (field right count)])
     (if (and (> lc 0) (> rc 0) (<= (+ lc rc) 32))
         (let ([m  (internal-empty)]
               [mv (max-u64 (max-u64 (field left max-ver) (field right max-ver)) ver)]
@@ -2160,7 +2157,7 @@
                                   [new-left : (Shared BNode)] [new-sep : i64] [new-right : (Shared BNode)]
                                   [ver : u64]) -> (Shared BNode)
   #:requires (and (> n 1) (<= n 32) (< lidx (- n 1)))
-  (let* ([nc (clamp32 (field node count))]
+  (let* ([nc (field node count)]
          [ni (InternalNode nc
                            (field node subtree-count)
                            (max-u64 (field node max-ver) ver)
@@ -2303,7 +2300,7 @@
   #:effects (LoadBNode RetireBPage)
   (match bn
     [(BLeaf lf)
-     (let* ([n   (clamp64 (field lf count))]
+     (let* ([n   (field lf count)]
             [pos (leaf-count-lt lf key)])
        (if (and (< pos n) (= (leaf-key-at lf pos) key))
            (let* ([after-start (+ pos 1)]
@@ -2320,7 +2317,7 @@
              (DelChanged (share (BLeaf nl))))
            (DelUnchanged)))]
     [(BInternal in)
-     (let ([n (clamp32 (field in count))])
+     (let ([n (field in count)])
        (if (= n 0)
            (DelUnchanged)
            (let* ([cidx (min-u64 (internal-find-child in key) (- n 1))]
@@ -2363,7 +2360,7 @@
               (match bn
                 [(BLeaf _) (NoNode)]
                 [(BInternal in)
-                 (let ([n (clamp32 (field in count))])
+                 (let ([n (field in count)])
                    (cond
                      [(= n 0) (SomeNode (btree-empty))]
                      [(= n 1)
@@ -2393,7 +2390,7 @@
   #:effects (EmitKv LoadBNode)
   (match bn
     [(BLeaf lf)
-     (let* ([n     (clamp64 (field lf count))]
+     (let* ([n     (field lf count)]
             [start (min-u64 (leaf-count-lt lf lo) n)])
        (loop ([i : u64 start]) #:invariant (<= i n)
          (when (< i n)
@@ -2403,7 +2400,7 @@
                  (perform EmitKv k v))
                (recur (+ i 1)))))))]
     [(BInternal in)
-     (let ([n (clamp32 (field in count))])
+     (let ([n (field in count)])
        (when (> n 0)
          (let ([c0 (min-u64 (internal-find-child in lo) (- n 1))])
            (with-view ([cs in -> (field children) array-slice])
@@ -2459,7 +2456,7 @@
   #:effects (EmitKvSpan LoadBNode)
   (match bn
     [(BLeaf lf)
-     (let* ([n     (clamp64 (field lf count))]
+     (let* ([n     (field lf count)]
             [start (min-u64 (leaf-count-lt lf lo) n)])
        (with-view ([ks   lf -> (field keys) array-slice]
                    [offs lf -> (field val-offs) array-slice]
@@ -2479,7 +2476,7 @@
                      (perform EmitKvSpan k p safe-off safe-len))
                    (recur (+! i 1)))))))))]
     [(BInternal in)
-     (let ([n (clamp32 (field in count))])
+     (let ([n (field in count)])
        (when (> n 0)
          (let ([c0 (min-u64 (internal-find-child in lo) (- n 1))])
            (with-view ([cs in -> (field children) array-slice])
@@ -2535,7 +2532,7 @@
   #:effects (EmitKvSpan LoadBNode)
   (match bn
     [(BLeaf lf)
-     (let* ([n     (clamp64 (field lf count))]
+     (let* ([n     (field lf count)]
             [start (min-u64 (leaf-count-lt lf lo) n)])
        (with-view ([ks   lf -> (field keys) array-slice]
                    [offs lf -> (field val-offs) array-slice]
@@ -2555,7 +2552,7 @@
                      (perform EmitKvSpan k p safe-off safe-len))
                    (recur (+! i 1)))))))))]
     [(BInternal in)
-     (let ([n (clamp32 (field in count))])
+     (let ([n (field in count)])
        (when (> n 0)
          (let ([c0 (min-u64 (internal-find-child in lo) (- n 1))])
            (with-view ([cs in -> (field children) array-slice])
@@ -2612,7 +2609,7 @@
   #:effects (EmitKvSpan LoadBNode PrefetchBPage)
   (match bn
     [(BLeaf lf)
-     (let* ([n     (clamp64 (field lf count))]
+     (let* ([n     (field lf count)]
             [start (min-u64 (leaf-count-lt lf lo) n)])
        (with-view ([ks   lf -> (field keys) array-slice]
                    [offs lf -> (field val-offs) array-slice]
@@ -2632,7 +2629,7 @@
                      (perform EmitKvSpan k p safe-off safe-len))
                    (recur (+! i 1)))))))))]
     [(BInternal in)
-     (let ([n (clamp32 (field in count))])
+     (let ([n (field in count)])
        (when (> n 0)
          (let ([c0 (min-u64 (internal-find-child in lo) (- n 1))])
            (with-view ([cs in -> (field children) array-slice])
@@ -2701,7 +2698,7 @@
                      (perform PrefetchBPage pid)
                      (NoNode)])]
                  [(BInternal in)
-                  (let ([n (clamp32 (field in count))])
+                  (let ([n (field in count)])
                     (if (= n 0)
                         (NoNode)
                         (let ([idx (min-u64 (internal-find-child in key) (- n 1))])
@@ -2730,7 +2727,7 @@
   #:effects (EmitKvSpan LoadBNode)
   (match bn
     [(BLeaf lf)
-     (let ([n (clamp64 (field lf count))])
+     (let ([n (field lf count)])
        (if (>= skip n)
            0
            (let* ([avail (- n skip)]
@@ -2754,7 +2751,7 @@
                      (recur (+! i 1))))))
              take)))]
     [(BInternal in)
-     (let ([n (clamp32 (field in count))])
+     (let ([n (field in count)])
        (with-view ([ccs in -> (field child-counts) array-slice]
                    [cs  in -> (field children) array-slice])
          (loop ([ci : u64 0] [cur-skip : u64 skip] [cur-rem : u64 rem] [emitted : u64 0])
@@ -2827,7 +2824,7 @@
   #:effects (EmitKvSpan LoadBNode)
   (match bn
     [(BLeaf lf)
-     (let ([n (clamp64 (field lf count))])
+     (let ([n (field lf count)])
        (if (>= skip-r n)
            0
            (let* ([avail    (- n skip-r)]
@@ -2854,7 +2851,7 @@
                        (recur i))))))
              take)))]
     [(BInternal in)
-     (let ([n (clamp32 (field in count))])
+     (let ([n (field in count)])
        (with-view ([ccs in -> (field child-counts) array-slice]
                    [cs  in -> (field children) array-slice])
          (loop ([rem-ch : u64 n] [cur-skip-r : u64 skip-r] [cur-rem : u64 rem] [emitted : u64 0])
@@ -2963,7 +2960,7 @@
     [(BLeaf lf)
      (if (<= (field lf max-ver) snap-ver)
          0
-         (let* ([n   (clamp64 (field lf count))]
+         (let* ([n   (field lf count)]
                 [pos (leaf-count-lt lf key)])
            (if (and (< pos n) (= (leaf-key-at lf pos) key))
                (if (> (leaf-get-ver lf pos) snap-ver) 1 0)
@@ -2971,7 +2968,7 @@
     [(BInternal in)
      (if (<= (field in max-ver) snap-ver)
          0
-         (let ([n (clamp32 (field in count))])
+         (let ([n (field in count)])
            (if (= n 0)
                2
                (let ([cidx (internal-find-child in key)])
@@ -3039,7 +3036,7 @@
     [(BLeaf lf)
      (if (<= (field lf max-ver) snap-ver)
          0
-         (let* ([n     (clamp64 (field lf count))]
+         (let* ([n     (field lf count)]
                 [start (min-u64 (leaf-count-lt lf lo) n)])
            (loop ([i : u64 start]) #:invariant (<= i n)
              (if (< i n)
@@ -3053,7 +3050,7 @@
     [(BInternal in)
      (if (<= (field in max-ver) snap-ver)
          0
-         (let ([n (clamp32 (field in count))])
+         (let ([n (field in count)])
            (if (= n 0)
                2
                (let ([c0 (min-u64 (internal-find-child in lo) (- n 1))])
@@ -3101,7 +3098,7 @@
   #:effects (LoadBNode)
   (match bn
     [(BLeaf lf)
-     (let* ([n     (clamp64 (field lf count))]
+     (let* ([n     (field lf count)]
             [start (min-u64 (leaf-count-lt lf lo) n)])
        (loop ([i : u64 start]) #:invariant (<= i n)
          (if (< i n)
@@ -3113,7 +3110,7 @@
                        (recur (+ i 1)))))
              #f)))]
     [(BInternal in)
-     (let ([n (clamp32 (field in count))])
+     (let ([n (field in count)])
        (if (= n 0)
            #f
            (let ([c0 (min-u64 (internal-find-child in lo) (- n 1))])
@@ -3426,7 +3423,7 @@
 (define-fn (bmerge-visit-leaf! [lf : (Ref LeafNode)] [st : (Mut BMergeState)]
                                [warena : (Ref Bytes)]
                                [ws : (Ref (Slice BPackedItem wn))] [wn : u64] [ver : u64]) -> Unit
-  (let ([n (clamp64 (field lf count))])
+  (let ([n (field lf count)])
     (with-view ([p (field lf payload)])
       (loop ([i : u64 0]) #:invariant (<= i n)
         (when (< i n)
@@ -3444,7 +3441,7 @@
     (match bn
       [(BLeaf lf) (bmerge-visit-leaf! lf st warena ws wn ver)]
       [(BInternal in)
-       (let ([n (clamp32 (field in count))])
+       (let ([n (field in count)])
          (with-view ([cs in -> (field children) array-slice])
            (loop ([i : u64 0]) #:invariant (<= i n)
              (when (< i n)
@@ -3486,6 +3483,7 @@
 ;; Order-32 min-fill-16 B+Tree has max height 16 for u64 counts, so 16 slots
 ;; can never overflow. Relies on automatic structural drop (no manual `#:drop`).
 (define-struct BTreeCursor #:layout c
+  #:invariant (<= depth 16)
   [root  : (Shared BNode)]
   [nodes : (Array OptNode 16)] ; resolved BInternal at 0..depth-2, BLeaf at depth-1
   [idxs  : (Array u64 16)]     ; child index at 0..depth-2, slot index at depth-1
@@ -3585,7 +3583,7 @@
          (with-view ([bn (shared-deref sh)])
            (match bn
              [(BLeaf lf)
-              (let ([n (clamp64 (field lf count))])
+              (let ([n (field lf count)])
                 (if (> n 0)
                     (let ([k (leaf-key-at lf 0)])
                       (if (and (>= k lo) (<= k hi))
@@ -3593,7 +3591,7 @@
                           (CursorInspect 0 0 0)))
                     (CursorInspect 0 0 0)))]
              [(BInternal in)
-              (let ([n (clamp32 (field in count))])
+              (let ([n (field in count)])
                 (if (> n 0)
                     (CursorInspect 2 0 0)
                     (CursorInspect 0 0 0)))]
@@ -3612,7 +3610,7 @@
          (with-view ([bn (shared-deref sh)])
            (match bn
              [(BLeaf lf)
-              (let ([n (clamp64 (field lf count))])
+              (let ([n (field lf count)])
                 (if (> n 0)
                     (let* ([last (- n 1)]
                            [k    (leaf-key-at lf last)])
@@ -3621,7 +3619,7 @@
                           (CursorInspect 0 0 0)))
                     (CursorInspect 0 0 0)))]
              [(BInternal in)
-              (let ([n (clamp32 (field in count))])
+              (let ([n (field in count)])
                 (if (> n 0)
                     (CursorInspect 2 (- n 1) 0)
                     (CursorInspect 0 0 0)))]
@@ -3639,7 +3637,7 @@
          (with-view ([bn (shared-deref sh)])
            (match bn
              [(BInternal in)
-              (let ([n (clamp32 (field in count))])
+              (let ([n (field in count)])
                 (if (and (< ci 31) (< (+ ci 1) n))
                     (if (<= (internal-get-sep in ci) hi)
                         (CursorInspect 2 (+ ci 1) 0)
@@ -3659,7 +3657,7 @@
          (with-view ([bn (shared-deref sh)])
            (match bn
              [(BInternal in)
-              (let ([n (clamp32 (field in count))])
+              (let ([n (field in count)])
                 (if (and (> ci 0) (< ci n))
                     (let ([prev-ci (- ci 1)])
                       (if (> (internal-get-sep in prev-ci) lo)
@@ -3671,7 +3669,7 @@
 (define-fn (cursor-descend-leftmost-paged! [cur : (Mut BTreeCursor)] [start-lvl : u64]) -> Unit
   #:requires (< start-lvl 16)
   #:effects (LoadBNode)
-  (loop ([lvl : u64 start-lvl]) #:invariant (< lvl 16)
+  (loop ([lvl : u64 start-lvl]) #:invariant (< lvl 16) #:decreases (- 16 lvl)
     (let* ([info (cursor-inspect-leftmost cur lvl)]
            [kind (field info kind)])
       (cond
@@ -3692,7 +3690,7 @@
 (define-fn (cursor-descend-rightmost-paged! [cur : (Mut BTreeCursor)] [start-lvl : u64]) -> Unit
   #:requires (< start-lvl 16)
   #:effects (LoadBNode)
-  (loop ([lvl : u64 start-lvl]) #:invariant (< lvl 16)
+  (loop ([lvl : u64 start-lvl]) #:invariant (< lvl 16) #:decreases (- 16 lvl)
     (let* ([info (cursor-inspect-rightmost cur lvl)]
            [kind (field info kind)]
            [idx  (field info idx)])
@@ -3718,7 +3716,7 @@
         (btree-cursor-clear! cur)
         (begin
           (cursor-set-node! cur (- d 1) (NoNode))
-          (loop ([anc-rem : u64 (- d 1)]) #:invariant (< anc-rem 16)
+          (loop ([anc-rem : u64 (- d 1)]) #:invariant (< anc-rem 16) #:decreases anc-rem
             (if (= anc-rem 0)
                 (btree-cursor-clear! cur)
                 (let* ([anc  (- anc-rem 1)]
@@ -3748,7 +3746,7 @@
         (btree-cursor-clear! cur)
         (begin
           (cursor-set-node! cur (- d 1) (NoNode))
-          (loop ([anc-rem : u64 (- d 1)]) #:invariant (< anc-rem 16)
+          (loop ([anc-rem : u64 (- d 1)]) #:invariant (< anc-rem 16) #:decreases anc-rem
             (if (= anc-rem 0)
                 (btree-cursor-clear! cur)
                 (let* ([anc  (- anc-rem 1)]
@@ -3784,7 +3782,7 @@
          (with-view ([bn (shared-deref sh)])
            (match bn
              [(BLeaf lf)
-              (let* ([n   (clamp64 (field lf count))]
+              (let* ([n   (field lf count)]
                      [pos (min-u64 (leaf-count-lt lf target) n)])
                 (if (< pos n)
                     (if (<= (leaf-key-at lf pos) hi)
@@ -3792,7 +3790,7 @@
                         (CursorInspect 0 0 0))
                     (CursorInspect 1 0 2)))]
              [(BInternal in)
-              (let ([n (clamp32 (field in count))])
+              (let ([n (field in count)])
                 (if (= n 0)
                     (CursorInspect 0 0 0)
                     (let ([cidx (min-u64 (internal-find-child in target) (- n 1))])
@@ -3812,7 +3810,7 @@
          (with-view ([bn (shared-deref sh)])
            (match bn
              [(BLeaf lf)
-              (let* ([n   (clamp64 (field lf count))]
+              (let* ([n   (field lf count)]
                      [cnt (min-u64 (leaf-count-le lf target) n)])
                 (if (> cnt 0)
                     (let ([pos (- cnt 1)])
@@ -3821,7 +3819,7 @@
                           (CursorInspect 0 0 0)))
                     (CursorInspect 1 0 2)))]
              [(BInternal in)
-              (let ([n (clamp32 (field in count))])
+              (let ([n (field in count)])
                 (if (= n 0)
                     (CursorInspect 0 0 0)
                     (let ([cidx (min-u64 (internal-find-child in target) (- n 1))])
@@ -3841,7 +3839,7 @@
          (with-view ([bn (shared-deref sh)])
            (match bn
              [(BLeaf lf)
-              (let ([n (clamp64 (field lf count))])
+              (let ([n (field lf count)])
                 (if (< rem n)
                     (let ([k (leaf-key-at lf rem)])
                       (if (and (>= k lo) (<= k hi))
@@ -3849,7 +3847,7 @@
                           (CursorInspect 0 0 0)))
                     (CursorInspect 0 0 0)))]
              [(BInternal in)
-              (let ([n (clamp32 (field in count))])
+              (let ([n (field in count)])
                 (with-view ([ccs in -> (field child-counts) array-slice])
                   (loop ([i : u64 0] [r : u64 rem]) #:invariant (<= i n)
                     (if (< i n)
@@ -3927,7 +3925,7 @@
       [(NoNode) (btree-cursor-clear! cur)]
       [(SomeNode r0)
        (cursor-set-node! cur 0 (SomeNode r0))
-       (loop ([lvl : u64 0] [rem : u64 target-rank]) #:invariant (< lvl 16)
+       (loop ([lvl : u64 0] [rem : u64 target-rank]) #:invariant (< lvl 16) #:decreases (- 16 lvl)
          (let* ([info (cursor-inspect-seek-rank cur lvl rem)]
                 [kind (field info kind)]
                 [idx  (field info idx)]
@@ -3950,7 +3948,7 @@
 (define-fn (leaf-step-asc [lf : (Ref LeafNode)] [start-pos : u64] [rem : u64] [hi : i64]) -> LeafStepRes
   #:requires (> rem 0)
   #:effects (EmitKvSpan)
-  (let ([n (clamp64 (field lf count))])
+  (let ([n (field lf count)])
     (if (>= start-pos n)
         (LeafStepRes 0 0 1)
         (with-view ([ks   lf -> (field keys) array-slice]
@@ -3960,6 +3958,7 @@
           (let ([plen (bytes-len p)])
             (loop ([pos : u64 start-pos] [got : u64 0])
               #:invariant (and (<= pos n) (<= got rem))
+              #:decreases (- n pos)
               (if (< pos n)
                   (let ([k (slice-ref ks pos)])
                     (if (> k hi)
@@ -3978,7 +3977,7 @@
 (define-fn (leaf-step-desc [lf : (Ref LeafNode)] [start-pos : u64] [rem : u64] [lo : i64]) -> LeafStepRes
   #:requires (> rem 0)
   #:effects (EmitKvSpan)
-  (let ([n (clamp64 (field lf count))])
+  (let ([n (field lf count)])
     (if (>= start-pos n)
         (LeafStepRes 0 0 1)
         (with-view ([ks   lf -> (field keys) array-slice]
@@ -3988,6 +3987,7 @@
           (let ([plen (bytes-len p)])
             (loop ([cur-end : u64 (+ start-pos 1)] [got : u64 0])
               #:invariant (and (<= cur-end n) (<= got rem))
+              #:decreases cur-end
               (if (> cur-end 0)
                   (let* ([pos (- cur-end 1)]
                          [k   (slice-ref ks pos)])
@@ -4201,7 +4201,7 @@
 ;;   3 = handler stopped on the last slot of this leaf (advance leaf & stop).
 (define-fn (leaf-scan-asc [lf : (Ref LeafNode)] [start-pos : u64] [hi : i64]) -> LeafStepRes
   #:effects (ScanKvSpan)
-  (let ([n (clamp64 (field lf count))])
+  (let ([n (field lf count)])
     (if (or (= n 0) (>= start-pos n))
         (LeafStepRes 0 0 1)
         (with-view ([ks   lf -> (field keys) array-slice]
@@ -4248,7 +4248,7 @@
 
 (define-fn (leaf-scan-desc [lf : (Ref LeafNode)] [start-pos : u64] [lo : i64]) -> LeafStepRes
   #:effects (ScanKvSpan)
-  (let ([n (clamp64 (field lf count))])
+  (let ([n (field lf count)])
     (if (or (= n 0) (>= start-pos n))
         (LeafStepRes 0 0 1)
         (with-view ([ks   lf -> (field keys) array-slice]

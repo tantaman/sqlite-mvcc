@@ -424,7 +424,8 @@
       (let ([end (let-view #:mut ([cs (array-slice cells)])
                    (let-view #:mut ([cs0 (sub-slice cs 0 nc)])
                      (bv-decode-record! raw rlen rowid pk #xffffffffffffffff 0 #f scratch cs0 nc info)))])
-        (when (< end 0) (return #f))
+        ;; A malformed record gives UINT64_MAX.
+        (when (> end nc) (return #f))
         (let ([endu (zext u64 end)])
           (with-view ([tcols tm -> cols])
             (let-view ([(tcs tcn) (vec-slice tcols)])
@@ -784,13 +785,15 @@
   (let ([t (field v tag)])
     (when (and (= aff AFF_TEXT) (!= (field v subtype) SUBTYPE_NONE) (!= t SQLITE_NULL))
       (return (ddl-val-to-text v)))
-    (when (or (= aff AFF_NONE) (= aff AFF_BLOB) (= t SQLITE_NULL) (not (bv-tag-needs-conv? t aff)))
+    (when (or (= aff AFF_NONE) (= aff AFF_BLOB) (= t SQLITE_NULL) (= t SQLITE_BLOB)
+              (and (= aff AFF_TEXT) (not (bv-tag-needs-conv? t aff))))
       (return (sql-cell-clone v)))
     (when (= aff AFF_TEXT)
       (return (sql-cast AFF_TEXT v)))
     (let-view ([(s n) (sql-cell-bytes v)])
       (let ([c (bv-apply-numeric (BvCell t 0 0 0 (bv-num-of t (field v i) (field v f)) 0 n) aff s n)])
         (cond
+          [(= (field c tag) t) (sql-cell-clone v)]
           [(= (field c tag) SQLITE_INTEGER) (ddl-int-cell (field c ival) 0)]
           [(= (field c tag) SQLITE_FLOAT) (ddl-float-cell (field c fval))]
           [else (sql-cell-clone v)])))))

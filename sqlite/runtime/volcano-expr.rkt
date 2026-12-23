@@ -72,6 +72,7 @@
          bv-encode-pk-row!
          ;; Decoders (return 0 = OK, -1 = CORRUPT)
          RecordInfo bv-decode-record! bv-decode-table-slice!
+         bv-decode-varint bv-decode-type bv-serial-type-len bv-ext-serial-type-len bv-decode-body-cell bv-decode-ext-cell
          bv-decode-table-row! bv-decode-table-column! bv-decode-projected-row!
          bv-idx-kbyte bv-idx-real bv-idx-col-len-at
          bv-decode-idx-col-at!
@@ -79,7 +80,7 @@
          ;; Exact SQLite comparisons, affinity, hashing, LIKE, index-key encoding
          bv-aff-is-num? bv-comparison-affinity
          bv-aff-needs-conv? bv-tag-needs-conv? bv-apply-numeric bv-exact-pk bv-value-to-exact-pk
-         bv-cmp-i64-f64-exact
+         bv-cmp-i64-f64-exact bv-cmp-numbers
          bv-cmp-bytes-sub
          bv-cell-cmp
          bv-cell-cmp-aff
@@ -1239,6 +1240,18 @@
             (bv-decode-varint-slow rec n pos end)))
       (VarintDec #f 0 pos)))
 
+;; The type of a TEXT or BLOB is often two bytes long.
+(define-fn (bv-decode-type [rec : (Ref (Slice u8 n))] [n : u64]
+                           [pos : u64] [end : u64]) -> VarintDec #:inline always
+  #:requires (and (<= end n) (<= pos end))
+  (if (and (< pos end) (< (+! pos 1) end))
+      (let ([b0 (zext u64 (slice-ref rec pos))] [b1 (zext u64 (slice-ref rec (+! pos 1)))])
+        (cond
+          [(< b0 128) (VarintDec #t b0 (+! pos 1))]
+          [(< b1 128) (VarintDec #t (bitor (shl (bitand b0 127) 7) b1) (+! pos 2))]
+          [else (bv-decode-varint-slow rec n pos end)]))
+      (bv-decode-varint rec n pos end)))
+
 (define-const SERIAL_TYPE_WIDTHS : (Array u8 12) (array-make 0 1 2 3 4 6 8 8 0 0 0 0))
 
 (define-fn (bv-serial-type-len [st : u64]) -> u64 #:inline always
@@ -1376,6 +1389,8 @@
 (define-fn (bv-decode-projected-row! [tm : (Ref BvTableMeta)] [rid : i64]
                                      [buf : (Ref Bytes)] [base : u64] [len : u64]
                                      [mask : u64] [out : (Mut BvRowBuf)]) -> i32
+  #:requires (and (<= base (field (field buf data) len))
+                  (<= len (- (field (field buf data) len) base)))
   (let* ([pk (field tm int-pk-col)]
          [physical (if (and (>= pk 0) (< pk 64))
                        (bitand mask (bitnot (shl 1 (zext u64 pk))))
@@ -1387,45 +1402,43 @@
       (let-view #:mut ([(oc ocap) (vec-mut-slice cs)])
         (when (and (>= pk 0) (< (zext u64 pk) ocap))
           (slice-set! oc (zext u64 pk) (bv-cell-int rid)))
-        (let-view ([(p n) (bytes-slice buf)])
-          (if (or (> base n) (> len (- n base)))
-              -1
-              (let-view ([rec (sub-slice p base len)])
-                (let* ([hv (bv-decode-varint rec len 0 len)]
-                       [hs (field hv val)] [h0 (field hv next)])
-                  (if (or (not (field hv ok)) (> hs len) (> h0 hs))
-                      -1
-                      (loop ([i : u64 0] [hp : u64 h0] [bo : u64 hs] [bits : u64 physical])
-                        #:invariant (and (<= hp hs) (<= bo len))
-                        (cond
-                          [(= bits 0) 0]
-                          ;; An old record can be shorter after ALTER TABLE.
-                          [(= hp hs)
-                           (when (and (!= (bitand bits 1) 0) (< i ocap))
-                             (slice-set! oc i (bv-cell-null)))
-                           (recur (+ i 1) hp bo (shr bits 1))]
-                          [else
-                           (let* ([sv (bv-decode-varint rec len hp hs)]
-                                  [st (field sv val)] [next (field sv next)])
-                             (if (or (not (field sv ok)) (> next hs))
-                                 -1
-                                 (if (unlikely (= st 11))
-                                     (let* ([ev (bv-decode-varint rec len next hs)]
-                                            [ex (field ev val)] [next2 (field ev next)]
-                                            [width (bv-ext-serial-type-len ex)])
-                                       (if (or (not (field ev ok)) (> next2 hs) (> width (- len bo)))
-                                           -1
-                                           (begin
-                                             (when (and (!= (bitand bits 1) 0) (< i ocap))
-                                               (slice-set! oc i (bv-decode-ext-cell rec len ex bo width base #f sl)))
-                                             (recur (+ i 1) next2 (+! bo width) (shr bits 1)))))
-                                     (let ([width (bv-serial-type-len st)])
-                                       (if (> width (- len bo))
-                                           -1
-                                           (begin
-                                             (when (and (!= (bitand bits 1) 0) (< i ocap))
-                                               (slice-set! oc i (bv-decode-body-cell rec len st bo width base #f sl)))
-                                             (recur (+ i 1) next (+! bo width) (shr bits 1))))))))])))))))))))
+        (let-view ([(p _n) (bytes-slice buf)])
+          (let-view ([rec (sub-slice p base len)])
+            (let* ([hv (bv-decode-varint rec len 0 len)]
+                   [hs (field hv val)] [h0 (field hv next)])
+              (if (or (not (field hv ok)) (> hs len) (> h0 hs))
+                  -1
+                  (loop ([i : u64 0] [hp : u64 h0] [bo : u64 hs] [bits : u64 physical])
+                    #:invariant (and (<= hp hs) (<= bo len))
+                    (cond
+                      [(= bits 0) 0]
+                      ;; An old record can be shorter after ALTER TABLE.
+                      [(= hp hs)
+                       (when (and (!= (bitand bits 1) 0) (< i ocap))
+                         (slice-set! oc i (bv-cell-null)))
+                       (recur (+ i 1) hp bo (shr bits 1))]
+                      [else
+                       (let* ([sv (bv-decode-varint rec len hp hs)]
+                              [st (field sv val)] [next (field sv next)])
+                         (if (or (not (field sv ok)) (> next hs))
+                             -1
+                             (if (unlikely (= st 11))
+                                 (let* ([ev (bv-decode-varint rec len next hs)]
+                                        [ex (field ev val)] [next2 (field ev next)]
+                                        [width (bv-ext-serial-type-len ex)])
+                                   (if (or (not (field ev ok)) (> next2 hs) (> width (- len bo)))
+                                       -1
+                                       (begin
+                                         (when (and (!= (bitand bits 1) 0) (< i ocap))
+                                           (slice-set! oc i (bv-decode-ext-cell rec len ex bo width base #f sl)))
+                                         (recur (+ i 1) next2 (+! bo width) (shr bits 1)))))
+                                 (let ([width (bv-serial-type-len st)])
+                                   (if (> width (- len bo))
+                                       -1
+                                       (begin
+                                         (when (and (!= (bitand bits 1) 0) (< i ocap))
+                                           (slice-set! oc i (bv-decode-body-cell rec len st bo width base #f sl)))
+                                         (recur (+ i 1) next (+! bo width) (shr bits 1))))))))]))))))))))
 
 ;; The scalar executor can patch one physical field in place. A projected
 ;; prefix alone cannot justify this optimization. Only set stored when
@@ -1538,28 +1551,21 @@
                                  [col-mask : u64]
                                  [copy-to-slab : bool]
                                  [out : (Mut BvRowBuf)]) -> i32
+  #:requires (and (<= off (field (field buf data) len))
+                  (<= len (- (field (field buf data) len) off)))
   (set-field! out rowid rowid)
   (set-field! out has-rowid (not (field tm without-rowid)))
   (set-field! out uses-pinned #f)
   (when copy-to-slab
     (with-view #:mut ([sl out -> slab])
       (bytes-clear! sl)))
-  (let* ([bn   (bytes-len buf)]
-         [so   (bv-min-u64 off bn)]
-         [av   (- bn so)]
-         [rlen (bv-min-u64 len av)])
-    (bytes-with-slice #:types (i32) buf
-      (lambda ([full : (Ref (Slice u8 fn))] [fn : u64])
-        (let* ([so2   (bv-min-u64 so fn)]
-               [av2   (- fn so2)]
-               [rlen2 (bv-min-u64 rlen av2)])
-          (let-view ([rec (sub-slice full so2 rlen2)])
-            (with-view #:mut ([cs out -> cells]
-                              [sl out -> slab])
-              (vec-with-mut-slice #:types (BvCell i32) cs
-                (lambda ([oc : (Mut (Slice BvCell ocap))] [ocap : u64])
-                  (let ([info (RecordInfo -1 -1 0 0 0)])
-                    (bv-decode-table-slice! tm rowid rec rlen2 so2 col-mask copy-to-slab oc ocap sl info)))))))))))
+  (let-view ([(full _fn) (bytes-slice buf)])
+    (let-view ([rec (sub-slice full off len)])
+      (with-view #:mut ([cs out -> cells]
+                        [sl out -> slab])
+        (let-view #:mut ([(oc ocap) (vec-mut-slice cs)])
+          (let ([info (RecordInfo -1 -1 0 0 0)])
+            (bv-decode-table-slice! tm rowid rec len off col-mask copy-to-slab oc ocap sl info)))))))
 
 ;; ============================================================================
 ;; 9. Covering Secondary Index Key Decoder (`bv-decode-idx-key!`)
@@ -1770,21 +1776,22 @@
                                [copy-to-slab : bool]
                                [out : (Mut BvRowBuf)]
                                [scratch-slab : (Mut Bytes)]) -> i32
+  #:requires (and (<= koff (field (field kbuf data) len))
+                  (<= klen (- (field (field kbuf data) len) koff)))
   (set-field! out rowid rowid)
   (set-field! out has-rowid (not (field tm without-rowid)))
   (set-field! out uses-pinned #f)
   (when copy-to-slab
     (with-view #:mut ([sl out -> slab])
       (bytes-clear! sl)))
-  (let-view ([(full n) (bytes-slice kbuf)])
-    (let* ([base (bv-min-u64 koff n)] [len (bv-min-u64 klen (- n base))]
-           [cols (zext u64 (field tm ncols))] [pk (field tm int-pk-col)])
-      (let-view ([key (sub-slice full base len)])
+  (let-view ([(full _n) (bytes-slice kbuf)])
+    (let* ([cols (zext u64 (field tm ncols))] [pk (field tm int-pk-col)])
+      (let-view ([key (sub-slice full koff klen)])
         (with-view #:mut ([cells out -> cells] [slab out -> slab])
           (let-view ([(oc cap) (vec-mut-slice cells)])
             (if copy-to-slab
-                (bv-decode-idx-slice! cols pk im rowid key len base col-mask #t oc cap slab)
-                (bv-decode-idx-slice! cols pk im rowid key len base col-mask #f oc cap scratch-slab))))))))
+                (bv-decode-idx-slice! cols pk im rowid key klen koff col-mask #t oc cap slab)
+                (bv-decode-idx-slice! cols pk im rowid key klen koff col-mask #f oc cap scratch-slab))))))))
 
 ;; ============================================================================
 ;; 10. Bytecode Expression VM (`bv-eval-expr!`, `bv-eval-truthy!`)

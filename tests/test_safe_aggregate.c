@@ -128,44 +128,60 @@ static void pinned_records(void) {
     uint8_t first = 0, last = 0xff;
     Bytes lo = {{&first, 1, 1}}, hi = {{&last, 1, 1}};
     int32_t cancel = 1;
-    SqlAggFilter filter = {0};
-    CHECK(mvcc_tx_agg_records(tx, tid, 1, 2, a, &filter, (uint8_t *)&cancel) == -SQLITE_INTERRUPT);
+    SqlAggFilter *filter = mvcc_agg_filter_new();
+    CHECK(mvcc_tx_agg_records(tx, tid, 1, 2, a, filter, (uint8_t *)&cancel) == -SQLITE_INTERRUPT);
     CHECK(mvcc_tx_agg_range(tx, iid, tid, &lo, &hi, a, (uint8_t *)&cancel) == -SQLITE_INTERRUPT);
-    CHECK(mvcc_tx_agg_records(tx, tid, 1, 2, a, &filter, NULL) == 0);
+    CHECK(mvcc_tx_agg_records(tx, tid, 1, 2, a, filter, NULL) == 0);
     CHECK(take(a, 0, 0, SQLITE_INTEGER).i == 2);
     CHECK(take(a, 0, 1, SQLITE_INTEGER).i == 3);
     CHECK(take(a, 0, 2, SQLITE_FLOAT).f == 4.0);
     mvcc_aggs_reset(a);
-    mvcc_agg_filter(&filter, 0, 3, SQLITE_INTEGER, 2, 0, SQLITE_INTEGER, 2, 0);
-    CHECK(mvcc_tx_agg_records(tx, tid, 1, 3, a, &filter, NULL) == 0);
+    CHECK(mvcc_agg_filter_range(filter, 0, 3, false, false, false, SQLITE_INTEGER, 2, 0,
+                                false, SQLITE_INTEGER, 2, 0));
+    CHECK(mvcc_tx_agg_records(tx, tid, 1, 3, a, filter, NULL) == 0);
     CHECK(take(a, 0, 0, SQLITE_INTEGER).i == 1);
     CHECK(take(a, 0, 1, SQLITE_INTEGER).i == 2);
     mvcc_aggs_reset(a);
-    filter.tag = 0;
+    mvcc_agg_filter_clear(filter);
     CHECK(mvcc_tx_agg_range(tx, iid, tid, &lo, &hi, a, NULL) == -SQLITE_CORRUPT);
     mvcc_aggs_reset(a);
-    CHECK(mvcc_engine_agg_records(eng, tid, 1, 3, a, &filter, NULL) == 0);
+    CHECK(mvcc_engine_agg_records(eng, tid, 1, 3, a, filter, NULL) == 0);
     CHECK(take(a, 0, 0, SQLITE_INTEGER).i == 0);
     uint64_t version = 0;
     CHECK(mvcc_tx_commit(eng, tx, &version) == 0);
     mvcc_tx_free(tx);
-    CHECK(mvcc_engine_agg_records(eng, tid, 1, 3, a, &filter, (uint8_t *)&cancel) == -SQLITE_INTERRUPT);
+    CHECK(mvcc_engine_agg_records(eng, tid, 1, 3, a, filter, (uint8_t *)&cancel) == -SQLITE_INTERRUPT);
     CHECK(mvcc_engine_agg_range(eng, iid, tid, &lo, &hi, a, (uint8_t *)&cancel) == -SQLITE_INTERRUPT);
-    CHECK(mvcc_engine_agg_records(eng, tid, 1, 3, a, &filter, NULL) == -SQLITE_CORRUPT);
+    CHECK(mvcc_engine_agg_records(eng, tid, 1, 3, a, filter, NULL) == -SQLITE_CORRUPT);
     mvcc_aggs_reset(a);
     CHECK(mvcc_engine_agg_range(eng, iid, tid, &lo, &hi, a, NULL) == -SQLITE_CORRUPT);
     mvcc_aggs_reset(a);
     tx = mvcc_tx_begin(eng, 0);
     const uint8_t number[] = {3, 0, 1, 8};
     CHECK(mvcc_tx_put(tx, tid, 0, number, sizeof number) == 0);
-    mvcc_agg_filter(&filter, 1, 3, SQLITE_INTEGER, 0, 0, SQLITE_INTEGER, 10, 0);
-    CHECK(mvcc_tx_agg_records(tx, tid, 0, 2, a, &filter, NULL) == 1);
+    CHECK(mvcc_agg_filter_range(filter, 1, 3, false, false, false, SQLITE_INTEGER, 0, 0,
+                                false, SQLITE_INTEGER, 10, 0));
+    CHECK(mvcc_tx_agg_records(tx, tid, 0, 2, a, filter, NULL) == 1);
     CHECK(take(a, 0, 0, SQLITE_INTEGER).i == 0);
     CHECK(mvcc_tx_commit(eng, tx, &version) == 0);
     mvcc_tx_free(tx);
-    CHECK(mvcc_engine_agg_records(eng, tid, 0, 2, a, &filter, NULL) == 1);
+    CHECK(mvcc_engine_agg_records(eng, tid, 0, 2, a, filter, NULL) == 1);
     CHECK(take(a, 0, 0, SQLITE_INTEGER).i == 0);
+    /* A PK-only filter with COUNT(*) never touches record bytes, even on a
+     * damaged row whose rowid matches. */
+    SqlAggSpec cspec[] = {{COUNT_STAR, 0, false}};
+    int32_t cdirect[] = {-2};
+    SqlAggregates *ca = mvcc_aggs_new(cspec, 1);
+    mvcc_aggs_group(ca, 0);
+    CHECK(mvcc_aggs_direct(ca, cdirect, 1, 2, 0));
+    mvcc_agg_filter_clear(filter);
+    CHECK(mvcc_agg_filter_range(filter, 0, 3, false, false, false, SQLITE_INTEGER, 3, 0,
+                                false, SQLITE_INTEGER, 3, 0));
+    CHECK(mvcc_engine_agg_records(eng, tid, 1, 3, ca, filter, NULL) == 0);
+    CHECK(take(ca, 0, 0, SQLITE_INTEGER).i == 1);
+    mvcc_aggs_free(ca);
     mvcc_aggs_free(a);
+    mvcc_agg_filter_free(filter);
     mvcc_engine_free(eng);
 }
 
@@ -1973,19 +1989,262 @@ static void grouped_windows(void) {
     CHECK(sqlite3_close(db) == SQLITE_OK);
 }
 
+/* One match against a two-column record: {NULL, INTEGER v}, {NULL, REAL v},
+ * or {NULL, NULL}. */
+static int match_int(const SqlAggFilter *f, int64_t v) {
+    uint8_t rec[11] = {3, 0, 6};
+    for (int i = 0; i < 8; ++i) rec[3 + i] = (uint8_t)((uint64_t)v >> (56 - 8 * i));
+    return mvcc_agg_match(f, 10, 0, rec, sizeof rec);
+}
+
+static int match_real(const SqlAggFilter *f, double v) {
+    uint8_t rec[11] = {3, 0, 7};
+    uint64_t bits;
+    memcpy(&bits, &v, sizeof bits);
+    for (int i = 0; i < 8; ++i) rec[3 + i] = (uint8_t)(bits >> (56 - 8 * i));
+    return mvcc_agg_match(f, 10, 0, rec, sizeof rec);
+}
+
+static int match_null(const SqlAggFilter *f) {
+    const uint8_t rec[] = {3, 0, 0};
+    return mvcc_agg_match(f, 10, 0, rec, sizeof rec);
+}
+
 static void numeric_filter(void) {
-    SqlAggFilter f = {0};
+    SqlAggFilter *f = mvcc_agg_filter_new();
     const uint8_t record[] = {3, 0, 1, 43};
-    mvcc_agg_filter(&f, 1, 3, SQLITE_INTEGER, 43, 0, SQLITE_INTEGER, 44, 0);
-    CHECK(mvcc_agg_match(&f, 10, 0, record, sizeof record) == 1);
-    CHECK(mvcc_agg_match(&f, 10, 0, record, sizeof record - 1) == 0);
-    CHECK(mvcc_agg_match(&f, 10, 1, record, sizeof record) == -1);
-    mvcc_agg_filter(&f, 1, 4, SQLITE_INTEGER, 43, 0, SQLITE_FLOAT, 0, 44.25);
-    CHECK(f.tag == SQLITE_FLOAT && f.low_real == 43.0);
-    CHECK(mvcc_agg_match(&f, 10, 0, record, sizeof record) == 0);
-    mvcc_agg_filter(&f, 1, 4, SQLITE_INTEGER, INT64_C(9007199254740993), 0,
-                    SQLITE_FLOAT, 0, 1e16);
-    CHECK(f.tag == 0);
+    CHECK(mvcc_agg_match(f, 10, 0, record, sizeof record) == 0);
+    CHECK(mvcc_agg_filter_range(f, 1, 3, false, false, false, SQLITE_INTEGER, 43, 0,
+                                false, SQLITE_INTEGER, 44, 0));
+    CHECK(mvcc_agg_match(f, 10, 0, record, sizeof record) == 1);
+    CHECK(mvcc_agg_match(f, 10, 0, record, sizeof record - 1) == 0);
+    CHECK(mvcc_agg_match(f, 10, 1, record, sizeof record) == -1);
+    /* A row can be rejected by what comes before the damage. */
+    CHECK(mvcc_agg_match(f, 10, 1, record, sizeof record - 1) == -1);
+    const uint8_t damaged[] = {4, 0, 1, 2, 42, 7};
+    CHECK(mvcc_agg_filter_range(f, 2, 3, false, false, false, SQLITE_INTEGER, 0, 0,
+                                false, SQLITE_NULL, 0, 0));
+    CHECK(mvcc_agg_match(f, 10, 0, damaged, sizeof damaged) == -1);
+    mvcc_agg_filter_clear(f);
+    CHECK(mvcc_agg_filter_range(f, 1, 3, false, false, false, SQLITE_INTEGER, 43, 0,
+                                false, SQLITE_INTEGER, 44, 0));
+    CHECK(match_int(f, 42) == -1 && match_int(f, 44) == 1 && match_int(f, 45) == -1);
+    CHECK(match_real(f, 42.9) == -1 && match_real(f, 43.5) == 1 && match_real(f, 44.1) == -1);
+    CHECK(match_null(f) == -1 && match_real(f, 0.0 / 0.0) == -1);
+
+    /* TEXT and other affinities belong to the evaluator. */
+    const uint8_t text[] = {3, 0, 15, 'x'};
+    CHECK(mvcc_agg_match(f, 10, 0, text, sizeof text) == 0);
+    mvcc_agg_filter_clear(f);
+    CHECK(!mvcc_agg_filter_range(f, 1, 1, false, false, false, SQLITE_INTEGER, 1, 0,
+                                 false, SQLITE_INTEGER, 1, 0));
+    CHECK(!mvcc_agg_filter_range(f, 1, 3, false, false, false, SQLITE_TEXT, 0, 0,
+                                 false, SQLITE_NULL, 0, 0));
+
+    /* A NULL may stand for a default, and open ends exclude the bound. */
+    CHECK(mvcc_agg_filter_range(f, 1, 3, false, true, true, SQLITE_INTEGER, INT64_MAX - 1, 0,
+                                false, SQLITE_NULL, 0, 0));
+    CHECK(match_null(f) == 0);
+    CHECK(match_int(f, INT64_MAX) == 1 && match_int(f, INT64_MAX - 1) == -1);
+    CHECK(match_real(f, 9223372036854775808.0) == 1);
+    mvcc_agg_filter_clear(f);
+    CHECK(mvcc_agg_filter_range(f, 1, 4, false, false, false, SQLITE_NULL, 0, 0,
+                                true, SQLITE_INTEGER, INT64_C(9007199254740993), 0));
+    CHECK(match_real(f, 9007199254740992.0) == 1 && match_real(f, 9007199254740994.0) == -1);
+    CHECK(match_int(f, INT64_C(9007199254740992)) == 1);
+    CHECK(match_int(f, INT64_C(9007199254740993)) == -1);
+
+    /* The types for 0 and 1 may be padded to a longer varint. */
+    const uint8_t zero[] = {4, 0, 0x80, 8}, one[] = {5, 0, 0x80, 0x80, 9};
+    mvcc_agg_filter_clear(f);
+    CHECK(mvcc_agg_filter_range(f, 1, 3, false, false, false, SQLITE_INTEGER, 1, 0,
+                                false, SQLITE_INTEGER, 1, 0));
+    CHECK(mvcc_agg_match(f, 10, 0, zero, sizeof zero) == -1);
+    CHECK(mvcc_agg_match(f, 10, 0, one, sizeof one) == 1);
+    mvcc_agg_filter_clear(f);
+    CHECK(mvcc_agg_filter_range(f, 1, 4, false, false, false, SQLITE_NULL, 0, 0,
+                                true, SQLITE_INTEGER, INT64_C(9007199254740993), 0));
+
+    /* Tests are a conjunction. */
+    CHECK(mvcc_agg_filter_range(f, 1, 3, true, false, false, SQLITE_INTEGER, 7, 0,
+                                false, SQLITE_INTEGER, 7, 0));
+    CHECK(match_int(f, 6) == 1 && match_int(f, 7) == -1 && match_real(f, 7.0) == -1);
+    mvcc_agg_filter_clear(f);
+
+    SqlInSet *in = mvcc_in_new(3, 0, 0, 4);
+    for (int neg = 0; neg < 2; ++neg) {
+        mvcc_agg_filter_clear(f);
+        CHECK(mvcc_agg_filter_in(f, 1, 3, neg, false, in));
+        CHECK(match_int(f, 3) == (neg ? 1 : -1) && match_null(f) == (neg ? 0 : -1));
+    }
+    mvcc_in_add(in, SQLITE_FLOAT, 0, 3.0, empty, 0);
+    mvcc_in_add(in, SQLITE_FLOAT, 0, 2.5, empty, 0);
+    mvcc_in_add(in, SQLITE_INTEGER, 0, 0, empty, 0);
+    for (int neg = 0; neg < 2; ++neg) {
+        const int hit = neg ? -1 : 1;
+        mvcc_agg_filter_clear(f);
+        CHECK(mvcc_agg_filter_in(f, 1, 3, neg, false, in));
+        CHECK(match_int(f, 3) == hit && match_real(f, 3.0) == hit && match_real(f, 2.5) == hit);
+        CHECK(match_real(f, -0.0) == hit && match_int(f, 2) == -hit && match_real(f, 3.5) == -hit);
+        CHECK(match_null(f) == -1);
+    }
+    /* x NOT IN (..., NULL) is never true. */
+    mvcc_in_add(in, SQLITE_NULL, 0, 0, empty, 0);
+    mvcc_agg_filter_clear(f);
+    CHECK(mvcc_agg_filter_in(f, 1, 3, true, false, in));
+    CHECK(match_int(f, 3) == -1 && match_int(f, 4) == -1 && match_null(f) == -1);
+    mvcc_agg_filter_clear(f);
+    CHECK(mvcc_agg_filter_in(f, 1, 3, false, false, in));
+    CHECK(match_int(f, 3) == 1 && match_int(f, 4) == -1);
+    mvcc_in_free(in);
+
+    /* A NaN member acts as NULL in [NOT] IN. */
+    SqlInSet *nan_in = mvcc_in_new(3, 0, 0, 2);
+    mvcc_in_add(nan_in, SQLITE_FLOAT, 0, 0.0 / 0.0, empty, 0);
+    mvcc_agg_filter_clear(f);
+    CHECK(mvcc_agg_filter_in(f, 1, 3, true, false, nan_in));
+    CHECK(match_int(f, 3) == -1 && match_real(f, 3.5) == -1 && match_null(f) == -1);
+    mvcc_in_free(nan_in);
+
+    /* A PK test does not read the record payload even when damaged. */
+    mvcc_agg_filter_clear(f);
+    CHECK(mvcc_agg_filter_range(f, 1, 3, false, false, false, SQLITE_INTEGER, 43, 0,
+                                false, SQLITE_INTEGER, 44, 0));
+    CHECK(mvcc_agg_match(f, 43, 1, record, sizeof record - 1) == 1);
+    mvcc_agg_filter_free(f);
+}
+
+/* A record under construction. */
+typedef struct { uint8_t head[16], body[1024]; size_t nh, nb; } RecordText;
+
+/* Append the low bytes of v as the given serial type, and return the value
+ * that the column then has. Types 8 and 9 are 0 and 1 without a body. */
+static int64_t put_int(RecordText *t, int type, int64_t v) {
+    static const int widths[] = {0, 1, 2, 3, 4, 6, 8, 0, 0, 0};
+    const int w = widths[type];
+    t->head[t->nh++] = (uint8_t)type;
+    for (int i = w - 1; i >= 0; --i) t->body[t->nb++] = (uint8_t)((uint64_t)v >> (8 * i));
+    if (w == 0) return type - 8;
+    return (int64_t)((uint64_t)v << (64 - 8 * w)) >> (64 - 8 * w);
+}
+
+static void put_text(RecordText *t, size_t len) {
+    const size_t type = 13 + 2 * len;
+    if (type > 127) t->head[t->nh++] = (uint8_t)(0x80 | type >> 7);
+    t->head[t->nh++] = (uint8_t)(type & 127);
+    memset(t->body + t->nb, 'x', len);
+    t->nb += len;
+}
+
+/* Step a record without its last `cut` bytes. It has its own allocation, so
+ * that a sanitizer sees any read past the end. */
+static bool step_text(SqlAggregates *a, const RecordText *t, size_t cut) {
+    uint8_t all[1 + sizeof t->head + sizeof t->body];
+    all[0] = (uint8_t)(1 + t->nh);
+    memcpy(all + 1, t->head, t->nh);
+    memcpy(all + 1 + t->nh, t->body, t->nb);
+    const size_t n = 1 + t->nh + t->nb - cut;
+    uint8_t *rec = malloc(n);
+    CHECK(rec);
+    memcpy(rec, all, n);
+    const bool ok = mvcc_aggs_record(a, 1, rec, n);
+    free(rec);
+    return ok;
+}
+
+/* Scans remember what the headers of their records mean. Compare with values
+ * kept here while the records share one header (0), a few (1), or hardly any,
+ * with types of one byte (2) or two (3). */
+static void record_layouts(void) {
+    SqlAggSpec specs[] = {{COUNT_STAR, 0, false}, {SUM, 0, false}, {MINIMUM, 0, false},
+                          {MAXIMUM, 0, false}, {COUNT, 0, false}};
+    static const int32_t direct[] = {-2, 3, 3, 1, 2};
+    static const int types[] = {1, 2, 3, 4, 5, 6, 8, 9};
+    static const int lengths[] = {1, 5, 40, 3000};
+    for (int c = 0; c < 16; ++c) {
+        const int variety = c / 4, rows = lengths[c % 4];
+        SqlAggregates *a = mvcc_aggs_new(specs, 5);
+        mvcc_aggs_group(a, 0);
+        CHECK(mvcc_aggs_direct(a, direct, 5, 6, 0));
+        int64_t sum = 0, low = INT64_MAX, high = INT64_MIN;
+        uint64_t seed = 77;
+        for (int i = 0; i < rows; ++i) {
+            seed = seed * UINT64_C(6364136223846793005) + UINT64_C(1442695040888963407);
+            const unsigned pick = (unsigned)(seed >> 40);
+            const int64_t small = (int64_t)seed >> 20;
+            RecordText t = {0};
+            put_int(&t, 8, 0);
+            const int64_t x = put_int(&t, variety ? types[pick % 8] : 2, small);
+            if (variety < 2) put_int(&t, 9, 0);
+            else put_text(&t, (pick >> 3) % (variety == 2 ? 58 : 500));
+            const int64_t y = put_int(&t, variety ? types[(pick >> 13) % 6] : 6, small >> 3);
+            put_int(&t, 1, 5);
+            /* The header can be a familiar one, but the third value is cut. */
+            CHECK(!step_text(a, &t, 2));
+            CHECK(step_text(a, &t, 0));
+            sum += y;
+            if (y < low) low = y;
+            if (x > high) high = x;
+        }
+        CHECK(take(a, 0, 0, SQLITE_INTEGER).i == rows);
+        CHECK(take(a, 0, 1, SQLITE_INTEGER).i == sum);
+        CHECK(take(a, 0, 2, SQLITE_INTEGER).i == low);
+        CHECK(take(a, 0, 3, SQLITE_INTEGER).i == high);
+        CHECK(take(a, 0, 4, SQLITE_INTEGER).i == rows);
+        mvcc_aggs_free(a);
+    }
+    /* Narrow 10-column records (n < 16, header size 0x0b) and extended types
+     * (serial type 11 = BOOLEAN true) mixed with serial type 10 (BOOLEAN false). */
+    {
+        SqlAggSpec nspecs[] = {{COUNT_STAR, 0, false}, {SUM, 0, false}, {MINIMUM, 0, false}, {MAXIMUM, 0, false}};
+        const int32_t ndirect[] = {-2, 9, 9, 9};
+        SqlAggregates *na = mvcc_aggs_new(nspecs, 4);
+        mvcc_aggs_group(na, 0);
+        CHECK(mvcc_aggs_direct(na, ndirect, 4, 10, 0));
+        const uint8_t narrow11[] = {11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9};     /* n=11, col9=1 */
+        const uint8_t narrow12[] = {11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 7};  /* n=12, col9=7 */
+        for (int i = 0; i < 200; ++i) {
+            CHECK(mvcc_aggs_record(na, i + 1, i & 1 ? narrow12 : narrow11, i & 1 ? sizeof narrow12 : sizeof narrow11));
+        }
+        CHECK(take(na, 0, 0, SQLITE_INTEGER).i == 200);
+        CHECK(take(na, 0, 1, SQLITE_INTEGER).i == 800);
+        CHECK(take(na, 0, 2, SQLITE_INTEGER).i == 1);
+        CHECK(take(na, 0, 3, SQLITE_INTEGER).i == 7);
+        mvcc_aggs_free(na);
+
+        const int32_t bdirect[] = {-2, 2, 2, 2};
+        SqlAggregates *ba = mvcc_aggs_new(nspecs, 4);
+        mvcc_aggs_group(ba, 0);
+        CHECK(mvcc_aggs_direct(ba, bdirect, 4, 3, 0));
+        const uint8_t bfalse[] = {4, 0, 10, 1, 5};    /* col1=false (type 10), col2=5 */
+        const uint8_t btrue[]  = {5, 0, 11, 0, 1, 9}; /* col1=true (type 11,0), col2=9 */
+        for (int i = 0; i < 200; ++i) {
+            CHECK(mvcc_aggs_record(ba, i + 1, i & 1 ? btrue : bfalse, i & 1 ? sizeof btrue : sizeof bfalse));
+        }
+        CHECK(take(ba, 0, 0, SQLITE_INTEGER).i == 200);
+        CHECK(take(ba, 0, 1, SQLITE_INTEGER).i == 1400);
+        CHECK(take(ba, 0, 2, SQLITE_INTEGER).i == 5);
+        CHECK(take(ba, 0, 3, SQLITE_INTEGER).i == 9);
+        mvcc_aggs_free(ba);
+    }
+}
+
+/* A stored NaN reads as NULL. */
+static void nan_records(void) {
+    SqlAggSpec specs[] = {{COUNT_STAR, 0, false}, {SUM, 0, false}, {COUNT, 0, false}};
+    const int32_t direct[] = {-2, 1, 1};
+    SqlAggregates *a = mvcc_aggs_new(specs, 3);
+    mvcc_aggs_group(a, 0);
+    CHECK(mvcc_aggs_direct(a, direct, 3, 2, 0));
+    uint8_t rec[11] = {3, 0, 7, 0x7f, 0xf8};
+    CHECK(mvcc_aggs_record(a, 1, rec, sizeof rec));
+    CHECK(take(a, 0, 1, SQLITE_NULL).i == 0);
+    rec[3] = 0x40, rec[4] = 0;
+    CHECK(mvcc_aggs_record(a, 2, rec, sizeof rec));
+    CHECK(take(a, 0, 0, SQLITE_INTEGER).i == 2);
+    CHECK(take(a, 0, 1, SQLITE_FLOAT).f == 2.0);
+    CHECK(take(a, 0, 2, SQLITE_INTEGER).i == 1);
+    mvcc_aggs_free(a);
 }
 
 static void single_column(void) {
@@ -2335,6 +2594,8 @@ int main(void) {
     grouped_windows();
     single_column();
     numeric_filter();
+    record_layouts();
+    nan_records();
     prefix_groups();
     prefix_plans();
     counted_queries();

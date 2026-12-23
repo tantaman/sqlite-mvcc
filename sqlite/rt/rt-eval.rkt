@@ -1122,7 +1122,7 @@
                (= (field e bind-cols-key) ckey))
       (mut-set! out-str 1)
       (return (field e bind-coll)))
-    (when (and (!= k EXPR_COLLATE) (!= k EXPR_COL))
+    (when (and (!= k EXPR_COLLATE) (!= k EXPR_COL) (not (sql-keeps-collation? e)))
       (mut-set! out-str 0)
       (return COLL_BINARY))
     (var [emp-r : (Vec SqlResultCell) (vec-new #:types (SqlResultCell))])
@@ -1972,6 +1972,40 @@
     (set-field! env eval-depth saved-depth)
     0))
 
+;; Evaluate the values that a subquery receives from the query around it
+;; and make them a scope of their own. False after an error.
+(define-fn (rt-env-push-args!
+             [env : (Mut RtExecEnv)] [e : (Ref SqlExpr)]
+             [has0 : bool] [cols0 : (Ref (Slice SqlResultColumn nc0))] [nc0 : u64]
+             [has-r0 : bool] [row0 : (Ref (Slice SqlResultCell nr0))] [nr0 : u64]
+             [rid0 : i64] [hr0 : bool] [sid0 : u64]
+             [has1 : bool] [cols1 : (Ref (Slice SqlResultColumn nc1))] [nc1 : u64]
+             [has-r1 : bool] [row1 : (Ref (Slice SqlResultCell nr1))] [nr1 : u64]
+             [rid1 : i64] [hr1 : bool]) -> bool
+  #:effects (RtExecSubq)
+  (let ([row (vec-new #:types (SqlResultCell))] [cols (vec-new #:types (SqlResultColumn))])
+    (use-view [(xs count) (boxed-slice-view (field e args))])
+    (for-index ([i count])
+      (let-view ([slot (slice-at xs i)] [(as an) (optional-box-view slot)])
+        (when (> an 0)
+          (let-view ([arg (slice-at as 0)])
+            (var [value : SqlResultCell (sql-null-cell)])
+            (rt-eval-expr-2! env arg
+              has0 cols0 nc0 has-r0 row0 nr0 rid0 hr0 sid0
+              has1 cols1 nc1 has-r1 row1 nr1 rid1 hr1 value)
+            (when (!= (field env err) RT_SQLITE_OK) (return #f))
+            (var [strength : i32 0])
+            (let ([name (bytes-empty)]
+                  [aff (rt-expr-affinity env arg has0 cols0 nc0 hr0 sid0 has1 cols1 nc1 hr1)]
+                  [coll (rt-expr-collation-strength env arg has0 cols0 nc0 hr0 sid0 has1 cols1 nc1 hr1 strength)])
+              (bytes-append-u64-text! name i)
+              (let-view ([(s n) (bytes-slice name)])
+                (vec-push! cols (SqlResultColumn (cstring-clone (field e col)) (cstring-copy s n) aff coll #f #f)))
+              (vec-push! row value))))))
+    (let-view ([(cs cn) (vec-slice cols)] [(rs rn) (vec-slice row)])
+      (rt-env-push-outer-scope! env cs cn #t rs rn 0 #f 0))
+    #t))
+
 (define-fn (rt-eval-subq-dispatch!
              [env : (Mut RtExecEnv)] [e : (Ref SqlExpr)] [depth : i32]
              [has0 : bool] [cols0 : (Ref (Slice SqlResultColumn nc0))] [nc0 : u64]
@@ -1982,8 +2016,15 @@
              [rid1 : i64] [hr1 : bool]
              [out : (Mut SqlResultCell)]) -> bool
   #:effects (RtExecSubq)
-  (let ([saved-depth (field env eval-depth)])
+  (let ([saved-depth (field env eval-depth)]
+        [passed (with-view ([xs e -> args]) (> (boxed-slice-len xs) 0))])
     (set-field! env eval-depth depth)
+    (when passed
+      (unless (rt-env-push-args! env e
+                has0 cols0 nc0 has-r0 row0 nr0 rid0 hr0 sid0
+                has1 cols1 nc1 has-r1 row1 nr1 rid1 hr1)
+        (set-field! env eval-depth saved-depth)
+        (return #f)))
     (let ([ok
            (handle
              (sql-eval-subq! e out)
@@ -2108,7 +2149,8 @@
                               (when has1 (rt-env-pop-outer-scope! env))
                               (if (!= (field env err) RT_SQLITE_OK)
                                   (- 0 (field env err))
-                                  (if (!= frc 0) 1 0))))))))]
+                                  ;; -1 means that only the general path can run it.
+                                  (if (> frc 0) 1 0))))))))]
              [(EvSubqScalarHoist se out-val)
               (if (rt-hoist-borrow-scalar! env se out-val)
                   1
@@ -2166,6 +2208,7 @@
                        (and (= (with-view ([ob sq -> order-by]) (boxed-slice-len ob)) 0)
                             (box-empty? (field sq offset-expr))
                             (= (with-view ([cs sq -> cores]) (boxed-slice-len cs)) 1)))))])])
+      (when passed (rt-env-pop-outer-scope! env))
       (set-field! env eval-depth saved-depth)
       ok)))
 

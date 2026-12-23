@@ -453,7 +453,7 @@
   (let* ([b (bytes-zeroed 64)]
          [k (bytes-with-mut-slice #:types (u64) b
               (lambda ([s : (Mut (Slice u8 n))] [n : u64])
-                (decimal-format-real! v s n #f)))])
+                (decimal-format-real! v s n #t)))])
     (bytes-truncate! b k)
     b))
 
@@ -462,6 +462,7 @@
     (bytes-from-slice s n)))
 
 (define-fn (bytes-len [b : (Ref Bytes)]) -> u64 #:inline always
+  #:ensures (= result (field (field b data) len))
   (let-view ([v (field b data)]) (vec-len v)))
 
 (define-fn (bytes-is-empty [b : (Ref Bytes)]) -> bool #:inline always
@@ -469,11 +470,13 @@
 
 (define-view (bytes-slice [b : (Ref Bytes)])
   -> ([s : (Ref (Slice u8 n))] [n : u64])
+  #:ensures (= n (field (field b data) len))
   (let-view ([v (field b data)] [(s n) (vec-slice v)])
     (yield s n)))
 
 (define-view (bytes-mut-slice [b : (Mut Bytes)])
   -> ([s : (Mut (Slice u8 n))] [n : u64])
+  #:ensures (= n (field (field b data) len))
   (let-view #:mut ([v (field b data)])
     (let-view ([(s n) (vec-mut-slice v)])
       (yield s n))))
@@ -1214,7 +1217,7 @@
 
 ;; Format `v` as SQLite real text directly into `dst` (with trailing NUL), returning text length (excluding NUL).
 (define-fn (bytes-append-f64-text-nul! [dst : (Mut Bytes)] [v : f64]) -> u64
-  (bytes-append-real-text-nul! dst v #f))
+  (bytes-append-real-text-nul! dst v #t))
 
 (define-fn (bytes-append-real-text-nul! [dst : (Mut Bytes)] [v : f64] [upper : bool]) -> u64
   (let* ([start (bytes-len dst)]

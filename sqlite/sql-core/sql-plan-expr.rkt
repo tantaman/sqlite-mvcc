@@ -8,10 +8,10 @@
          (only-in "sql-table.rkt" SqlTable sql-table-column)
          (only-in "../grammar/sql-syntax.rkt" rowid-name-bit)
          (only-in "sql-collation.rkt" SqlCollations sql-find-collation)
-         "../grammar/sql-parser-ast.rkt")
+         (only-in "../grammar/sql-lexer-safe.rkt" TOK_PLUS) "../grammar/sql-parser-ast.rkt")
 
 (provide SqlProjected sql-projected-name sql-name=? sql-column? sql-column-index
-         sql-rowid-name? sql-integer? sql-explicit-collation uncollated
+         sql-rowid-name? sql-integer? sql-explicit-collation sql-keeps-collation? uncollated
          PlanHoisted PlanOuter PlanColumn sql-source-available? sql-inner-column? sql-scan-constant?
          sql-unhoisted? sql-expression-mask! sql-projected-order?
          sql-expr-same-group-ref? sql-expr-struct-eq?
@@ -57,6 +57,11 @@
     (return (field e collation)))
   (use-view [(s n) (cstring-view (field e col))])
   (sql-find-collation r s n))
+
+;; A cast or a unary plus compares with the collation of its operand.
+(define-fn (sql-keeps-collation? [e : (Ref SqlExpr)]) -> bool #:inline always
+  (or (= (field e kind) EXPR_CAST)
+      (and (= (field e kind) EXPR_UNARY) (= (field e op) TOK_PLUS))))
 
 ;; Remove one wrapper. A missing operand leaves a non-column expression.
 (define-view (uncollated [e : (Ref SqlExpr)] [allow : bool]) -> [result : (Ref SqlExpr)]
@@ -253,20 +258,18 @@
       (unless (opt-expr-eq? ea eb depth) (return #f))))
   #t)
 
+;; A COLLATE inside an expression can change its value: a = 'X' and
+;; a = 'X' COLLATE NOCASE differ. It must match exactly here.
 (define-fn (expr-struct-eq-inner [a : (Ref SqlExpr)] [b : (Ref SqlExpr)] [depth : i32]) -> bool
   (when (> depth 96) (return #f))
-  (when (expr-same-group-ref-inner a b 0) (return #t))
-  (when (= (field a kind) EXPR_COLLATE)
-    (use-view [(xs n) (optional-box-view (field a a))])
-    (return (and (> n 0) (let-view ([inner (slice-at xs 0)])
-                           (expr-struct-eq-inner inner b (+ depth 1))))))
-  (when (= (field b kind) EXPR_COLLATE)
-    (use-view [(xs n) (optional-box-view (field b a))])
-    (return (and (> n 0) (let-view ([inner (slice-at xs 0)])
-                           (expr-struct-eq-inner a inner (+ depth 1))))))
   (let ([ka (field a kind)] [d (+ depth 1)])
     (when (!= ka (field b kind)) (return #f))
     (switch ka
+      [EXPR_COL (expr-same-group-ref-inner a b 0)]
+      [EXPR_COLLATE
+       (and (= (field a collation) (field b collation))
+            (or (< (field a collation) 3) (sql-name=? (field a col) (field b col)))
+            (opt-expr-eq? (field a a) (field b a) d))]
       [EXPR_LIT
        (let ([ta (field (field a lit) tag)])
          (when (!= ta (field (field b lit) tag)) (return #f))
@@ -301,11 +304,26 @@
        (and (sql-name=? (field a col) (field b col))
             (= (field a star) (field b star))
             (= (field a distinct) (field b distinct))
+            (opt-expr-eq? (field a a) (field b a) d)
             (expr-slice-eq? (field a args) (field b args) d))]
       [else #f])))
 
+;; An outermost COLLATE only changes how the value is compared later, so
+;; `a COLLATE NOCASE` and `a` hold the same value.
+(define-fn (expr-value-eq-inner [a : (Ref SqlExpr)] [b : (Ref SqlExpr)] [depth : i32]) -> bool
+  (when (> depth 96) (return #f))
+  (when (= (field a kind) EXPR_COLLATE)
+    (use-view [(xs n) (optional-box-view (field a a))])
+    (return (and (> n 0) (let-view ([inner (slice-at xs 0)])
+                           (expr-value-eq-inner inner b (+ depth 1))))))
+  (when (= (field b kind) EXPR_COLLATE)
+    (use-view [(xs n) (optional-box-view (field b a))])
+    (return (and (> n 0) (let-view ([inner (slice-at xs 0)])
+                           (expr-value-eq-inner a inner (+ depth 1))))))
+  (expr-struct-eq-inner a b depth))
+
 (define-fn (sql-expr-struct-eq? [a : (Ref SqlExpr)] [b : (Ref SqlExpr)]) -> bool
-  (expr-struct-eq-inner a b 0))
+  (expr-value-eq-inner a b 0))
 
 ;; ============================================================================
 ;; 0-Unsafe Single-Table Reference & Subquery Correlation Analyzers
@@ -492,6 +510,7 @@
            (corr-opt-expr? (field e b) scope ob-items ni has-ob d))]
       [EXPR_FUNC
        (or (is-volatile-func-name? (field e col))
+           (corr-opt-expr? (field e a) scope ob-items ni has-ob d)
            (corr-slice-exprs? (field e args) scope ob-items ni has-ob d))]
       [(EXPR_SUBQ EXPR_EXISTS)
        (use-view [(sx sc) (optional-box-view (field e subq))])

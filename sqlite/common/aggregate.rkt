@@ -4,7 +4,7 @@
 ;; entries. An integer overflow is an error only for a SUM that never
 ;; encounters a real value. Keep accumulating in REAL for the other cases.
 (provide SqlSum sum-new sum-add-int! sum-add-real! sum-total
-         sum-repeat-int! sum-repeat-real!)
+         sum-repeat-int! sum-repeat-real! sum-sub-int! sum-sub-real!)
 
 (define-struct SqlSum #:layout c
   [isum     : i64]
@@ -63,6 +63,27 @@
               (sum-fadd-int! a iv)
               (set-field! a overflow #t))
             (set-field! a isum next)))))
+
+;; Remove a term that an earlier step added, for a window frame whose start
+;; moves. As in SQLite, a REAL or overflowing sum stays REAL afterwards and
+;; subtracts by adding the negated term to the compensated total. The most
+;; negative integer has no negation, so it is added back in two parts.
+(define-fn (sum-sub-int! [a : (Mut SqlSum)] [iv : i64]) -> Unit
+  (let* ([cur (field a isum)]
+         [next (- cur iv)]
+         [real? (or (field a overflow) (field a is-float))])
+    (if (and (not real?) (>= (bitand (bitxor cur iv) (bitxor next cur)) 0))
+        (set-field! a isum next)
+        (begin
+          (unless real?
+            (sum-promote! a)
+            (set-field! a overflow #t))
+          (if (= iv -9223372036854775808)
+              (begin (sum-fadd-int! a 9223372036854775807) (sum-fadd-int! a 1))
+              (sum-fadd-int! a (- 0 iv)))))))
+
+(define-fn (sum-sub-real! [a : (Mut SqlSum)] [x : f64]) -> Unit
+  (sum-add-real! a (fneg x)))
 
 ;; Counted skip-scans add an entire group at once. The integer terms
 ;; all have the same sign, so a representable final subtotal implies all

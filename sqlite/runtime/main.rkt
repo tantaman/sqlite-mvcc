@@ -37,6 +37,10 @@
       NTableScan NIdxScan NInListScan NOrUnionScan NLooseSkip NFilter NRemapCols NProject
       NLimitOffset NDistinct NTopK NUnionAll NNlj NPkInlj NIdxInlj NHashJoin NConstRows NAgg
       bv-plan-rewind-index! bv-plan-step!))
+  (entry "record-layout.rkt"
+    RecordColumn RecordLayouts record-layouts-new record-layouts-steady? record-locate! record-partial record-column
+    record-column-mask record-int
+    record-real record-boolean record-cell NO_LAYOUT COLUMN_MISSING COLUMN_NULL COLUMN_INT COLUMN_REAL)
   (entry "aggregate-scan.rkt"
     ScanExtreme ScanAggregate IndexCorrupt IndexInterrupt SqlAggInterrupt scan-aggregate-new
     table-aggregate-row! index-aggregate-block!)
@@ -69,8 +73,8 @@
     SqlKeys sql-keys-new sql-keys-len sql-keys-push! sql-keys-push-sub! sql-copy-cell!
     OrderRule sql-key-compare sql-keys-compare sql-row-compare SqlCollate)
   (entry "sql-sets.rkt"
-    (opaque SqlRowids) sql-rowids-new sql-rowids-insert! (opaque SqlUniqueKeys)
-    sql-unique-keys-new sql-duplicate-key! (opaque SqlBuckets) sql-buckets-new sql-bucket-add!
+    (opaque SqlRowids) sql-rowids-new sql-rowids-insert! sql-rowids-has?
+    (opaque SqlUniqueKeys) sql-unique-keys-new sql-duplicate-key! (opaque SqlBuckets) sql-buckets-new sql-bucket-add!
     sql-bucket-next! SqlRowSet sql-rowset-new sql-rowset-rules sql-rowset-one sql-rowset-key!
     sql-rowset-finish! sql-rowset-affinity-key! sql-rowset-next! sql-rowset-append!
     sql-rowset-reset! sql-bulk-key!)
@@ -89,7 +93,8 @@
     bv-decode-table-row! bv-decode-table-column! bv-idx-kbyte bv-idx-real bv-idx-col-len-at
     bv-decode-idx-col-at! bv-decode-idx-slice! bv-idx-needs-row? bv-aff-is-num?
     bv-comparison-affinity bv-aff-needs-conv? bv-tag-needs-conv? bv-apply-numeric
-    bv-value-to-exact-pk bv-cmp-i64-f64-exact bv-cmp-bytes-sub bv-cell-cmp
+    bv-exact-pk bv-value-to-exact-pk bv-cmp-i64-f64-exact bv-cmp-numbers bv-cmp-bytes-sub
+    bv-cell-cmp
     bv-cell-apply-affinity! bv-hash-value bv-hash-mix-step bv-key-encode-cell!
     bv-key-append-ff9! bv-expr-prog-empty BVOP_LIT BVOP_COL1 BVOP_COL2 BVOP_ROWID1 BVOP_ROWID2
     BVOP_NEG BVOP_BITNOT BVOP_NOT BVOP_IS_NULL BVOP_CAST BVOP_ADD BVOP_SUB BVOP_MUL BVOP_DIV

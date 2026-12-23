@@ -37,6 +37,7 @@
                   rich-array-concat! rich-array-contains! rich-array-overlap!
                   rich-cast! rich-eval-builtin!)
          "../sql-core/sql-scope.rkt"
+         (only-in "../sql-core/sql-plan-expr.rkt" sql-keeps-collation?)
          "../sql-core/sql-eval.rkt"
          (only-in "../common/sql-text.rkt" slice-utf8-skip)
          (only-in "../sql-core/sql-scalar.rkt" sql-integer-op! sql-substr-span!)
@@ -1084,6 +1085,21 @@
       [(fast-col-bound? e ctx) (field e bind-aff)]
       [else (sql-expr-affinity e #t)])))
 
+;; Under a cast or a unary plus the column may already be bound too.
+(define-fn (operand-collation [colls : (Ref SqlCollations)] [e : (Ref SqlExpr)]
+                              [ctx : (Ref SqlEvalCtx)] [out-str : (Mut i32)]) -> u8
+  #:effects (ScopeColBind)
+  (cond
+    [(fast-col-bound? e ctx)
+     (mut-set! out-str 1)
+     (field e bind-coll)]
+    [(sql-keeps-collation? e)
+     (use-view [(xs count) (optional-box-view (field e a))])
+     (if (> count 0)
+         (let-view ([child (slice-at xs 0)]) (operand-collation colls child ctx out-str))
+         (begin (mut-set! out-str 0) COLL_BINARY))]
+    [else (sql-expr-collation-strength colls e #t out-str)]))
+
 (define-fn (fast-expr-collation [colls : (Ref SqlCollations)] [e : (Ref SqlExpr)]
                                 [ctx : (Ref SqlEvalCtx)] [out-str : (Mut i32)]) -> u8
   #:effects (ScopeColBind)
@@ -1093,6 +1109,7 @@
       [(fast-col-bound? e ctx)
        (mut-set! out-str 1)
        (field e bind-coll)]
+      [(sql-keeps-collation? e) (operand-collation colls e ctx out-str)]
       [(and (!= k EXPR_COLLATE) (!= k EXPR_COL))
        (mut-set! out-str 0)
        COLL_BINARY]
@@ -1364,6 +1381,11 @@
   #:effects (ScopeColBind SqlCollateSlices ExtClockMillis ExtLocalOffset
              EvalResolveCol EvalAggOrWin EvalSubq EvalCallSpecial EvalCallSpecial2 EvalSetError)
   #:inline never
+  ;; The parser cannot tell an application's scalar function from its
+  ;; aggregates, which never get here.
+  (unless (box-empty? (field e a))
+    (emit-fn-err! (bytes-lit "FILTER may not be used with non-aggregate ") (field e col) (bytes-lit "()"))
+    (return #f))
   (use-view [(arg-slots argc) (boxed-slice-view (field e args))])
   (let* ([id (zext u32 (field (field e facts) scalar-id))]
          [ext-id (sext i32 (field (field e facts) extension-id))]

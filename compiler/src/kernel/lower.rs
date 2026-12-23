@@ -2196,7 +2196,7 @@ fn flatten_ip_and<'a>(p: &'a Ip, out: &mut Vec<&'a Ip>) {
 
 fn ix_ast_size(ix: &Ix) -> usize {
     match ix {
-        Ix::Lit(_, _) | Ix::Var(_, _, _) | Ix::SizeOf(_) => 1,
+        Ix::Lit(_, _) | Ix::Var(_, _, _) | Ix::Field(_) | Ix::SizeOf(_) => 1,
         Ix::BinOp(_, l, r, _) => 1 + ix_ast_size(l) + ix_ast_size(r),
         Ix::UnOp(_, a, _) | Ix::Cast(_, a, _, _) => 1 + ix_ast_size(a),
     }
@@ -2209,6 +2209,201 @@ fn ip_ast_size(ip: &Ip) -> usize {
         Ip::Not(p) => 1 + ip_ast_size(p),
         Ip::And(ps) | Ip::Or(ps) => 1 + ps.iter().map(ip_ast_size).sum::<usize>(),
         Ip::NoOvf(_, _, _, _, _) => 100,
+    }
+}
+
+fn ix_field_env_key(root: &str, fields: &[String]) -> String {
+    if fields.is_empty() {
+        root.to_string()
+    } else {
+        format!("{}.{}", root, fields.join("."))
+    }
+}
+
+fn collect_ix_field_paths_into(ix: &Ix, out: &mut BTreeSet<Vec<String>>) {
+    match ix {
+        Ix::Var(n, _, _) => {
+            out.insert(vec![n.clone()]);
+        }
+        Ix::Field(f) => {
+            let mut p = Vec::with_capacity(1 + f.fields.len());
+            p.push(f.root.clone());
+            p.extend(f.fields.iter().cloned());
+            out.insert(p);
+        }
+        Ix::BinOp(_, l, r, _) => {
+            collect_ix_field_paths_into(l, out);
+            collect_ix_field_paths_into(r, out);
+        }
+        Ix::UnOp(_, a, _) | Ix::Cast(_, a, _, _) => collect_ix_field_paths_into(a, out),
+        Ix::Lit(_, _) | Ix::SizeOf(_) => {}
+    }
+}
+
+fn collect_ip_field_paths_into(ip: &Ip, out: &mut BTreeSet<Vec<String>>) {
+    match ip {
+        Ip::Bool(_) => {}
+        Ip::Cmp(_, l, r, _) | Ip::NoOvf(_, l, r, _, _) => {
+            collect_ix_field_paths_into(l, out);
+            collect_ix_field_paths_into(r, out);
+        }
+        Ip::Not(p) => collect_ip_field_paths_into(p, out),
+        Ip::And(ps) | Ip::Or(ps) => {
+            for p in ps {
+                collect_ip_field_paths_into(p, out);
+            }
+        }
+    }
+}
+
+/// Returns true if `e` accesses any field in `top_fields` of variable `var_name`
+/// (directly via `(field var f)` or `ViewExpr::Field`).
+fn expr_accesses_any_field(e: &Expr, var_name: &str, top_fields: &HashSet<String>) -> bool {
+    let is_target_var = |x: &Expr| {
+        matches!(&x.kind, ExprKind::Var { name, top_ref: None } if name == var_name)
+    };
+    match &e.kind {
+        ExprKind::Field { target, field_name } => {
+            if is_target_var(target) && top_fields.contains(field_name) {
+                return true;
+            }
+            expr_accesses_any_field(target, var_name, top_fields)
+        }
+        ExprKind::SetField { target, field_name, val, .. } => {
+            (is_target_var(target) && top_fields.contains(field_name))
+                || expr_accesses_any_field(target, var_name, top_fields)
+                || expr_accesses_any_field(val, var_name, top_fields)
+        }
+        ExprKind::Let { bindings, body, .. } | ExprKind::Loop { bindings, body, .. } => {
+            if bindings
+                .iter()
+                .any(|b| expr_accesses_any_field(&b.init, var_name, top_fields))
+            {
+                return true;
+            }
+            if bindings.iter().any(|b| b.name == var_name) {
+                return false;
+            }
+            expr_accesses_any_field(body, var_name, top_fields)
+        }
+        ExprKind::Begin(es) | ExprKind::ArrayMake(es) => {
+            es.iter().any(|x| expr_accesses_any_field(x, var_name, top_fields))
+        }
+        ExprKind::If { cond, then_br, else_br } => {
+            expr_accesses_any_field(cond, var_name, top_fields)
+                || expr_accesses_any_field(then_br, var_name, top_fields)
+                || expr_accesses_any_field(else_br, var_name, top_fields)
+        }
+        ExprKind::Prim { args, .. }
+        | ExprKind::Call { args, .. }
+        | ExprKind::TailCall { args, .. }
+        | ExprKind::Recur { args, .. }
+        | ExprKind::Perform { args, .. }
+        | ExprKind::ViewYield { args, .. }
+        | ExprKind::StructMake { field_exprs: args, .. }
+        | ExprKind::UnionMake { field_exprs: args, .. }
+        | ExprKind::ActorSpawn { inits: args, .. } => {
+            args.iter().any(|a| expr_accesses_any_field(a, var_name, top_fields))
+        }
+        ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
+            expr_accesses_any_field(actor, var_name, top_fields)
+                || args.iter().any(|a| expr_accesses_any_field(a, var_name, top_fields))
+        }
+        ExprKind::Dispatch { index, args, .. } => {
+            expr_accesses_any_field(index, var_name, top_fields)
+                || args.iter().any(|a| expr_accesses_any_field(a, var_name, top_fields))
+        }
+        ExprKind::LetView { names, view, body, .. } => {
+            let in_view = match view {
+                ViewExpr::Field(t, fname) => {
+                    (is_target_var(t) && top_fields.contains(fname))
+                        || expr_accesses_any_field(t, var_name, top_fields)
+                }
+                ViewExpr::SliceAt(a, b) | ViewExpr::SplitAt(a, b) => {
+                    expr_accesses_any_field(a, var_name, top_fields)
+                        || expr_accesses_any_field(b, var_name, top_fields)
+                }
+                ViewExpr::SubSlice(a, b, c) => {
+                    expr_accesses_any_field(a, var_name, top_fields)
+                        || expr_accesses_any_field(b, var_name, top_fields)
+                        || expr_accesses_any_field(c, var_name, top_fields)
+                }
+                ViewExpr::ArraySlice(a)
+                | ViewExpr::BoxDeref(a)
+                | ViewExpr::SharedDeref(a)
+                | ViewExpr::InDeref(a)
+                | ViewExpr::MaybeUninitDeref(a)
+                | ViewExpr::Alias(a) => expr_accesses_any_field(a, var_name, top_fields),
+                ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => false,
+            };
+            if in_view {
+                return true;
+            }
+            if names.iter().any(|n| n == var_name) {
+                return false;
+            }
+            expr_accesses_any_field(body, var_name, top_fields)
+        }
+        ExprKind::LetViewCall { args, names, body, .. } => {
+            args.iter().any(|a| expr_accesses_any_field(a, var_name, top_fields))
+                || (!names.iter().any(|n| n == var_name)
+                    && expr_accesses_any_field(body, var_name, top_fields))
+        }
+        ExprKind::ViewJoin { view_body, cont_body, .. } => {
+            expr_accesses_any_field(view_body, var_name, top_fields)
+                || expr_accesses_any_field(cont_body, var_name, top_fields)
+        }
+        ExprKind::Match { target, arms, .. } => {
+            expr_accesses_any_field(target, var_name, top_fields)
+                || arms.iter().any(|a| {
+                    !a.vars.iter().any(|v| v == var_name)
+                        && expr_accesses_any_field(&a.body, var_name, top_fields)
+                })
+        }
+        ExprKind::Switch { target, arms, default } => {
+            expr_accesses_any_field(target, var_name, top_fields)
+                || arms.iter().any(|a| expr_accesses_any_field(&a.body, var_name, top_fields))
+                || expr_accesses_any_field(default, var_name, top_fields)
+        }
+        ExprKind::ForIndex { var, bound, body } => {
+            expr_accesses_any_field(bound, var_name, top_fields)
+                || (var != var_name && expr_accesses_any_field(body, var_name, top_fields))
+        }
+        ExprKind::Handle { body, clauses } => {
+            expr_accesses_any_field(body, var_name, top_fields)
+                || clauses.iter().any(|c| {
+                    !c.vars.iter().any(|v| v == var_name)
+                        && expr_accesses_any_field(&c.body, var_name, top_fields)
+                })
+        }
+        ExprKind::Defer { cleanup, body } => {
+            expr_accesses_any_field(cleanup, var_name, top_fields)
+                || expr_accesses_any_field(body, var_name, top_fields)
+        }
+        ExprKind::ArrayRef { target, index } | ExprKind::SliceRef { target, index } => {
+            expr_accesses_any_field(target, var_name, top_fields)
+                || expr_accesses_any_field(index, var_name, top_fields)
+        }
+        ExprKind::ArraySet { target, index, val } | ExprKind::SliceSet { target, index, val } => {
+            expr_accesses_any_field(target, var_name, top_fields)
+                || expr_accesses_any_field(index, var_name, top_fields)
+                || expr_accesses_any_field(val, var_name, top_fields)
+        }
+        ExprKind::ArrayRepeat { val, .. }
+        | ExprKind::Break { expr: val, .. }
+        | ExprKind::Return(val)
+        | ExprKind::Unsafe(val)
+        | ExprKind::WithArena { body: val, .. }
+        | ExprKind::WithEpoch(val)
+        | ExprKind::TlsSet { val, .. } => expr_accesses_any_field(val, var_name, top_fields),
+        ExprKind::Lambda { params, body, .. } => {
+            !params.iter().any(|p| p.name == var_name)
+                && expr_accesses_any_field(body, var_name, top_fields)
+        }
+        ExprKind::StructMakeNamed { named_fields, .. } => named_fields
+            .iter()
+            .any(|(_, e)| expr_accesses_any_field(e, var_name, top_fields)),
+        _ => false,
     }
 }
 
@@ -4540,6 +4735,7 @@ impl<'a> LowerCtx<'a> {
                 let coerced = Self::coerce_int_expr(raw, vct, ct, *signed, loc.clone());
                 Some((coerced, ct))
             }
+            Ix::Field(_) => None,
             Ix::BinOp(op, l, r, w) => {
                 let ct = int_core_ty_or_i64(*w);
                 let (le, lt) = self.lower_ix(l, env, loc)?;
@@ -4951,6 +5147,44 @@ impl<'a> LowerCtx<'a> {
             Ix::Var(name, w, _) => {
                 let vi = env.get(name)?;
                 let ct = int_core_ty(*w)?;
+                if vi.in_slot {
+                    return None;
+                }
+                let Type::Int(_, signed) = vi.ty else {
+                    return None;
+                };
+                let vct = vi.core_ty;
+                let raw = var_atom(&vi.core_name, vct);
+                if vct == ct {
+                    Some((raw, ct))
+                } else if vct.int_bits()? < ct.int_bits()? {
+                    Some((
+                        CoreExpr::UnOp {
+                            op: if signed { CoreUnOp::Sext } else { CoreUnOp::Zext },
+                            from_ty: vct,
+                            to_ty: ct,
+                            arg: Box::new(raw),
+                            loc: loc.clone(),
+                        },
+                        ct,
+                    ))
+                } else {
+                    Some((
+                        CoreExpr::UnOp {
+                            op: CoreUnOp::Trunc,
+                            from_ty: vct,
+                            to_ty: ct,
+                            arg: Box::new(raw),
+                            loc: loc.clone(),
+                        },
+                        ct,
+                    ))
+                }
+            }
+            Ix::Field(f) => {
+                let key = ix_field_env_key(&f.root, &f.fields);
+                let vi = env.get(&key)?;
+                let ct = int_core_ty(f.width)?;
                 if vi.in_slot {
                     return None;
                 }
@@ -21301,7 +21535,8 @@ impl<'a> LowerCtx<'a> {
             }
         }
 
-        // Seed lexical facts & entry `Assume`s from `sf.requires` on non-exported, unchecked fns
+        // Seed lexical facts & entry `Assume`s from `sf.requires` and struct `#:invariant`s
+        // on non-exported, unchecked functions.
         let mut init_facts = LFacts::empty();
         let entry_assumes = if !sf.is_export && !self.checked && !sf.requires.is_empty() {
             let mut flat = Vec::new();
@@ -21313,6 +21548,147 @@ impl<'a> LowerCtx<'a> {
         } else {
             Vec::new()
         };
+
+        // Struct parameter `#:invariant` entry assumes: every struct param is guaranteed clean
+        // on entry (ownership + obligations flush dirty places before any call).
+        let mut struct_inv_loads: Vec<(String, CoreType, CoreExpr)> = Vec::new();
+        let mut struct_inv_assumes: Vec<CoreExpr> = Vec::new();
+        if !sf.is_export && !self.checked {
+            for p in &sf.params {
+                let Type::Struct(ref sref, ref _targs) = p.ty else {
+                    continue;
+                };
+                let Ok(sdecl) = self.layout().resolve_struct(sref) else {
+                    continue;
+                };
+                if matches!(
+                    sdecl.layout,
+                    StructLayoutKind::Union | StructLayoutKind::Opaque
+                ) {
+                    continue;
+                }
+                let Some(inv) = sdecl.invariant.as_ref().cloned() else {
+                    continue;
+                };
+                let Some(vi) = init_env.get(&p.name) else {
+                    continue;
+                };
+                let inv_top_fields = sdecl.invariant_fields();
+                if !expr_accesses_any_field(&sf.body, &p.name, &inv_top_fields) {
+                    continue;
+                }
+                let mut inv_paths: BTreeSet<Vec<String>> = BTreeSet::new();
+                collect_ip_field_paths_into(&inv, &mut inv_paths);
+
+                let mut field_env: VarEnv = HashMap::new();
+                let mut field_load_info: HashMap<Vec<String>, (String, CoreType, usize, usize)> =
+                    HashMap::new();
+                for fpath in &inv_paths {
+                    let mut cur_ty = p.ty.clone();
+                    let mut total_off = 0usize;
+                    let mut any_packed = false;
+                    let mut ok = true;
+                    for seg in fpath {
+                        let Type::Struct(ref cur_sref, ref cur_targs) = cur_ty else {
+                            ok = false;
+                            break;
+                        };
+                        let Ok(cur_decl) = self.layout().resolve_struct(cur_sref) else {
+                            ok = false;
+                            break;
+                        };
+                        if matches!(
+                            cur_decl.layout,
+                            StructLayoutKind::Union | StructLayoutKind::Opaque
+                        ) {
+                            ok = false;
+                            break;
+                        }
+                        if cur_decl.layout == StructLayoutKind::Packed {
+                            any_packed = true;
+                        }
+                        let Ok(cur_info) = self.layout().struct_layout(cur_sref, cur_targs) else {
+                            ok = false;
+                            break;
+                        };
+                        let Some(&seg_off) = cur_info.field_offsets.get(seg) else {
+                            ok = false;
+                            break;
+                        };
+                        let Some(seg_ty) = cur_info.field_types.get(seg) else {
+                            ok = false;
+                            break;
+                        };
+                        total_off += seg_off;
+                        cur_ty = seg_ty.clone();
+                    }
+                    if !ok || !matches!(cur_ty, Type::Int(_, _)) {
+                        continue;
+                    }
+                    let Ok(fcty) = type_to_core_scalar(&cur_ty) else {
+                        continue;
+                    };
+                    let fal = if any_packed {
+                        1
+                    } else {
+                        self.layout().type_align(&cur_ty).unwrap_or(1).max(1)
+                    };
+                    let env_key = if fpath.len() == 1 {
+                        fpath[0].clone()
+                    } else {
+                        ix_field_env_key(&fpath[0], &fpath[1..])
+                    };
+                    let tmp = self.fresh_tmp(&format!("inv_{}_{}", p.name, fpath.join("_")));
+                    field_env.insert(
+                        env_key,
+                        VarInfo {
+                            core_name: tmp.clone(),
+                            mode: Mode::Owned,
+                            ty: cur_ty,
+                            in_slot: false,
+                            core_ty: fcty,
+                        },
+                    );
+                    field_load_info.insert(fpath.clone(), (tmp, fcty, total_off, fal));
+                }
+
+                let mut flat = Vec::new();
+                flatten_ip_and(&inv, &mut flat);
+                let mut needed_paths: BTreeSet<Vec<String>> = BTreeSet::new();
+                let mut p_assumes: Vec<CoreExpr> = Vec::new();
+                for conj in &flat {
+                    if matches!(conj, Ip::Bool(_)) || ip_ast_size(conj) > 12 {
+                        continue;
+                    }
+                    if let Some(ce) = self.lower_pure_ip(conj, &field_env, &sf.loc) {
+                        collect_ip_field_paths_into(conj, &mut needed_paths);
+                        p_assumes.push(CoreExpr::Assume {
+                            cond: Box::new(ce),
+                            loc: sf.loc.clone(),
+                        });
+                    }
+                }
+                if !p_assumes.is_empty() {
+                    let base_name = vi.core_name.clone();
+                    for fpath in needed_paths {
+                        if let Some((tmp, fcty, foff, fal)) = field_load_info.get(&fpath) {
+                            let load_ce = CoreExpr::Load {
+                                ty: *fcty,
+                                addr: Box::new(inbounds_off(
+                                    var_atom(&base_name, CoreType::Ptr),
+                                    *foff,
+                                    sf.loc.clone(),
+                                )),
+                                align: *fal,
+                                loc: sf.loc.clone(),
+                            };
+                            struct_inv_loads.push((tmp.clone(), *fcty, load_ce));
+                        }
+                    }
+                    struct_inv_assumes.extend(p_assumes);
+                }
+            }
+        }
 
         let init_state = LState {
             cleanups: init_cleanups,
@@ -21336,12 +21712,23 @@ impl<'a> LowerCtx<'a> {
             Box::new(move |ctx, val, st_end| ctx.emit_fn_return(val, &st_end, fn_loc)),
         )?;
 
-        let mut final_body = if entry_assumes.is_empty() {
+        let mut final_body = if entry_assumes.is_empty() && struct_inv_assumes.is_empty() {
             raw_body
         } else {
             let mut seq = entry_assumes;
+            seq.extend(struct_inv_assumes);
             seq.push(raw_body);
-            c_seq(seq, sf.loc.clone())
+            let mut wrapped = c_seq(seq, sf.loc.clone());
+            for (tmp, fcty, load_ce) in struct_inv_loads.into_iter().rev() {
+                wrapped = CoreExpr::Let {
+                    name: tmp,
+                    ty: fcty,
+                    rhs: Box::new(load_ce),
+                    body: Box::new(wrapped),
+                    loc: sf.loc.clone(),
+                };
+            }
+            wrapped
         };
 
         for w in entry_wraps.into_iter().rev() {
@@ -21466,6 +21853,8 @@ pub fn lower_to_core_ir(
             if r.starts_with("precondition")
                 || r.starts_with("postcondition")
                 || r.starts_with("loop invariant")
+                || r.starts_with("loop termination measure")
+                || r.starts_with("struct invariant")
                 || r.starts_with("slice length agreement")
             {
                 uncheckable_trapped_loc_set.insert(k);

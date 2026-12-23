@@ -32,7 +32,7 @@
          sql-hoist-scalar-has? sql-hoist-scalar-at sql-hoist-scalar-put!
          sql-hoist-in-has? sql-hoist-in-put! sql-hoist-in-from-rows!
          sql-hoist-in-test! sql-hoist-in-probe-info sql-hoist-in-probe-import!
-         sql-hoist-exists-find sql-hoist-exists-put!
+         sql-hoist-in-numbers! sql-hoist-exists-find sql-hoist-exists-put!
          sql-hoist-eval-scalar! sql-hoist-eval-in-set! sql-hoist-eval-exists!
          sql-pre-hoist-where!
          sql-exists-plan-find-idx sql-exists-plan-at sql-exists-plan-put!
@@ -313,6 +313,18 @@
       (when (= (field e key) key)
         (sql-probes-import! probes (field e members) aff)
         (return #t))))
+  #f)
+
+(define-fn (sql-hoist-in-numbers! #:forall (P) [c : (Ref (SqlExecCache P))] [key : u64]
+                                  [out : (Mut SqlNumbers)]) -> bool
+  (use-view [(xs n) (vec-slice (field c ins))])
+  (for-index ([i n])
+    (let-view ([e (slice-at xs i)])
+      (when (= (field e key) key)
+        (when (and (bv-aff-is-num? (field e built-aff)) (= (field e lhs-norm-aff) 0))
+          (sql-in-numbers! (field e members) out)
+          (return #t))
+        (return #f))))
   #f)
 
 ;; ============================================================================
@@ -635,6 +647,7 @@
          (let-view ([slot (slice-at xs i)])
            (sql-pre-hoist-opt! allow-hoist colls has-scope slot))))]
     [EXPR_FUNC
+     (sql-pre-hoist-opt! allow-hoist colls has-scope (field e a))
      (let-view ([(xs n) (boxed-slice-view (field e args))])
        (for-index ([i n])
          (when (!= (perform HoistGetErr) 0) (return))

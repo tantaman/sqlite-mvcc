@@ -60,7 +60,7 @@
     AstSelectItem AstOrderItem AstWindowSpec AstFromItem AstRowSpan AstSelectCore AstCteDef
     AstSelectStmt AstUpsert AstStmt AstColDef AstFkDef AstTableSchema AstIndexSchema
     AstTriggerSchema AstViewSchema SqlAstArena SafeParserState append-lit! span-ci-eq-lit?
-    span-null span-sql span-is-null? ast-expr-empty ast-select-item-empty ast-order-item-empty
+    span-null span-sql span-slab span-is-null? ast-expr-empty ast-select-item-empty ast-order-item-empty
     ast-window-empty ast-from-item-empty ast-select-core-empty ast-cte-empty
     ast-select-stmt-empty ast-upsert-empty ast-stmt-empty ast-col-def-empty ast-fk-def-empty
     ast-table-schema-empty sql-ast-arena-new ascii-lower-u8 span-get-byte span-from-tok
@@ -73,6 +73,6 @@
   (entry "sql-rename.rkt"
     sql-rename! ON_NAME INDEX_COLUMN TRIGGER_COLUMN)
   (entry "sql-syntax.rkt"
-    rowid-name-bit)
+    ast-replace-expr! ast-capture-expr! ast-refresh-aggregates! rowid-name-bit)
   (entry "sql-uri.rkt"
     sql-file-uri!))

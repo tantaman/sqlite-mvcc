@@ -38,7 +38,7 @@
   (with-view ([rows s -> rows]) (vec-len rows)))
 
 ;; The first input becomes the representative, including for an
-;; ungrouped aggregate. Do not allocate a hash entry for the empty key.
+;; ungrouped aggregate, until sql-aggs-settle! replaces it. Do not allocate a hash entry for the empty key.
 (define-fn (sql-groups-route! [g : (Mut SqlGroups)] [s : (Mut SqlAggregates)]
                               [row : u64]) -> u64
   #:effects (SqlCollate)

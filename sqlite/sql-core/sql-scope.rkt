@@ -11,7 +11,7 @@
          "sql-eval.rkt"
          "../grammar/sql-parser-ast.rkt"
          (only-in "../grammar/sql-parser-ddl.rkt" compute-affinity-span)
-         (only-in "sql-plan-expr.rkt" sql-name=? sql-explicit-collation)
+         (only-in "sql-plan-expr.rkt" sql-name=? sql-explicit-collation sql-keeps-collation?)
          "sql-results.rkt"
          (only-in "../grammar/sql-syntax.rkt" rowid-name-bit)
          "sql-tree.rkt"
@@ -148,6 +148,11 @@
                                         [out-str : (Mut i32)]) -> u8
   #:effects (ScopeColBind)
   (let ([k (field e kind)])
+    (when (sql-keeps-collation? e)
+      (use-view [(xs count) (optional-box-view (field e a))])
+      (when (> count 0)
+        (let-view ([child (slice-at xs 0)])
+          (return (sql-expr-collation-strength r child has-scope out-str)))))
     (when (= k EXPR_COLLATE)
       (mut-set! out-str 2)
       (return (sql-explicit-collation r e)))

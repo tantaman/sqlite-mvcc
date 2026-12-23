@@ -6,10 +6,11 @@
 ;; collations still need connection-specific resolution.
 (require bedrock/std/vec "../common/bytes.rkt" "sql-parser-ast.rkt"
          (only-in "../common/ext-syntax.rkt" ext-lookup-code ext-id)
-         (only-in "sql-lexer-safe.rkt" TOK_ARROW TOK_ARROW2 TOK_AT_GT)
+         (only-in "sql-lexer-safe.rkt" TOK_ARROW TOK_ARROW2 TOK_AT_GT TOK_CONCAT TOK_PLUS
+                  TOK_EQ TOK_NE TOK_LT TOK_LE TOK_GT TOK_GE)
          (only-in "../common/sql-builtin-ids.rkt" sql-fn-id-from-slice sql-agg-id))
-(provide ast-push-expr! ast-push-expr-h! ast-push-select-core! ast-push-select-stmt!
-         rowid-name-bit)
+(provide ast-push-expr! ast-push-expr-h! ast-filterable? ast-push-select-core! ast-push-select-stmt!
+         ast-replace-expr! ast-capture-expr! ast-refresh-aggregates! rowid-name-bit)
 
 ;; An output alias can hide an unqualified rowid name in GROUP or ORDER BY.
 ;; Bit 3 is a qualified reference, or a reference in a nested query. Neither
@@ -34,7 +35,8 @@
   (set-field! f rowids (bitor (field f rowids) (field child rowids)))
   (when (field child subquery) (set-field! f subquery #t))
   (when (field child window) (set-field! f window #t))
-  (when (field child aggregate) (set-field! f aggregate #t)))
+  (when (field child aggregate) (set-field! f aggregate #t))
+  (when (= (field f collate) 0) (set-field! f collate (field child collate))))
 
 (define-fn (include-list! [f : (Mut ExprFacts)] [a : (Ref SqlAstArena)]
                           [off : i32] [count : i32]) -> Unit
@@ -78,38 +80,226 @@
             (with-view ([slab a -> slab])
               (let-view ([(s len) (bytes-slice slab)]) (builtin! f s len name star argc)))
             (builtin! f sql n name star argc))))
-    (when (>= (field e a) 0) (include! f (expr-facts a (field e a))))
-    (when (>= (field e b) 0) (include! f (expr-facts a (field e b))))
+    ;; A COLLATE inside FILTER says nothing about the aggregate's value.
+    (when (>= (field e a) 0)
+      (var [child : ExprFacts (expr-facts a (field e a))])
+      (when (or (= k EXPR_FUNC) (= k EXPR_WINDOW)) (set-field! child collate 0))
+      (include! f child))
+    ;; ELSE comes last: the first COLLATE in source order applies.
+    (when (and (!= k EXPR_CASE) (>= (field e b) 0)) (include! f (expr-facts a (field e b))))
     (when (>= (field e c) 0) (include! f (expr-facts a (field e c))))
     (when (> (field e list-len) 0)
       (include-list! f a (field e list-off) (field e list-len)))
     (when (> (field e n-whens) 0)
-      (include-list! f a (field e whens-off) (field e n-whens))
-      (include-list! f a (field e thens-off) (field e n-whens)))
+      (for-index ([i (field e n-whens)])
+        (include-list! f a (+ (field e whens-off) i) 1)
+        (include-list! f a (+ (field e thens-off) i) 1)))
+    (when (and (= k EXPR_CASE) (>= (field e b) 0)) (include! f (expr-facts a (field e b))))
     (when (= k EXPR_WINDOW)
-      (let ([w (ast-entry a windows (field e win) (ast-window-empty))])
+      ;; Window PARTITION/ORDER/frame clauses do not set the result's COLLATE.
+      (let ([coll (field f collate)]
+            [w (ast-entry a windows (field e win) (ast-window-empty))])
         (include-list! f a (field w part-off) (field w n-part))
         (include! f (order-facts a (field w order-off) (field w n-order)))
         (include! f (expr-facts a (field w start-expr)))
-        (include! f (expr-facts a (field w end-expr))))
+        (include! f (expr-facts a (field w end-expr)))
+        (set-field! f collate coll))
       (set-field! f window #t))
-    ;; Query boundaries stop the aggregate and window walks. IN retains
-    ;; rowid references from the left operand in the current scope.
+    ;; The query has a scope of its own, but the left operand of IN and
+    ;; the values passed to a subquery belong to the current one.
     (when (or (= k EXPR_SUBQ) (= k EXPR_EXISTS) (= k EXPR_IN_SUBQ))
       (set-field! f subquery #t)
-      (set-field! f aggregate #f)
-      (set-field! f window #f)
       (when (query-rowids? a (field e subq)) (set-field! f rowids SCOPED_ROWID)))
     f))
+
+;; Whether a call may have a FILTER. Outside a window, an unknown name may
+;; be an application-defined aggregate.
+(define-fn (ast-filterable? [sql : (Ref (Slice u8 n))] [n : u64] [a : (Ref SqlAstArena)]
+                            [e : (Ref AstExpr)] [window : bool]) -> bool
+  (let ([f (summarize-expr a sql n e)])
+    (or (!= (field f aggregate-id) 0)
+        (not (or window (!= (field f scalar-id) 0) (!= (field f extension-id) 0))))))
+
+;; `a || 'k' COLLATE NOCASE` parses as `a || ('k' COLLATE NOCASE)`, yet
+;; the whole value compares with NOCASE. Where a value is compared,
+;; grouped or sorted, put that COLLATE around it, so that later stages
+;; only ever look for an outermost one. Operators that yield numbers and
+;; expressions that already end in COLLATE stay as they are.
+(define-fn (collated-value? [e : (Ref AstExpr)]) -> bool
+  (let ([k (field e kind)] [op (field e op)])
+    (cond
+      [(= k EXPR_BIN) (or (= op TOK_CONCAT) (= op TOK_ARROW) (= op TOK_ARROW2))]
+      [(= k EXPR_UNARY) (= op TOK_PLUS)]
+      [else (or (= k EXPR_FUNC) (= k EXPR_WINDOW) (= k EXPR_CASE) (= k EXPR_CAST))])))
+
+(define-fn (collate! [sql : (Ref (Slice u8 n))] [n : u64] [a : (Mut SqlAstArena)] [idx : i32]) -> i32
+  (let ([source (field (expr-facts a idx) collate)])
+    (when (= source 0) (return idx))
+    (let ([e (ast-entry a exprs idx (ast-expr-empty EXPR_LIT))]
+          [by (ast-entry a exprs source (ast-expr-empty EXPR_COLLATE))])
+      (unless (collated-value? e) (return idx))
+      (var [w : AstExpr (ast-expr-empty EXPR_COLLATE)])
+      (set-field! w a idx)
+      (set-field! w collation (field by collation))
+      (set-field! w col (field by col))
+      (set-field! w raw-sql (field e raw-sql))
+      (set-field! w height (field e height))
+      (ast-push-expr! sql n a w))))
+
+(define-fn (collate-list! [sql : (Ref (Slice u8 n))] [n : u64] [a : (Mut SqlAstArena)]
+                          [off : i32] [count : i32]) -> Unit
+  (for-index ([i (zext u64 count)])
+    (let* ([k (+ off (trunc i32 i))] [idx (collate! sql n a (ast-entry a expr-pool k -1))])
+      (with-view #:mut ([pool a -> expr-pool])
+        (ignore (vec-set! pool (zext u64 k) idx))))))
+
+(define-fn (collate-order! [sql : (Ref (Slice u8 n))] [n : u64] [a : (Mut SqlAstArena)]
+                           [off : i32] [count : i32]) -> Unit
+  (for-index ([i (zext u64 count)])
+    (let ([k (+ off (trunc i32 i))])
+      (var [item : AstOrderItem (ast-entry a order-items k (ast-order-item-empty))])
+      (set-field! item expr (collate! sql n a (field item expr)))
+      (with-view #:mut ([pool a -> order-items])
+        (ignore (vec-set! pool (zext u64 k) item))))))
+
+(define-fn (compares? [k : i32] [op : i32]) -> bool
+  (or (= k EXPR_IS) (= k EXPR_BETWEEN)
+      (and (= k EXPR_BIN)
+           (or (= op TOK_EQ) (= op TOK_NE) (= op TOK_LT) (= op TOK_LE) (= op TOK_GT) (= op TOK_GE)))))
+
+(define-fn (compares-args? [a : (Ref SqlAstArena)] [sql : (Ref (Slice u8 n))] [n : u64]
+                           [e : (Ref AstExpr)]) -> bool
+  (or (!= (bitand (field e flags) EXPR_FLAG_DISTINCT) 0)
+      (with-view ([slab a -> slab])
+        (or (span-ci-eq-lit? sql n slab (field e col) "min")
+            (span-ci-eq-lit? sql n slab (field e col) "max")
+            (span-ci-eq-lit? sql n slab (field e col) "nullif")))))
+
+(define-fn (collate-operands! [sql : (Ref (Slice u8 n))] [n : u64]
+                              [a : (Mut SqlAstArena)] [e : (Mut AstExpr)]) -> Unit
+  (let ([k (field e kind)])
+    (when (or (compares? k (field e op)) (= k EXPR_IN_LIST) (= k EXPR_IN_SUBQ))
+      (set-field! e a (collate! sql n a (field e a)))
+      (set-field! e b (collate! sql n a (field e b)))
+      (set-field! e c (collate! sql n a (field e c))))
+    (when (and (= k EXPR_CASE) (>= (field e a) 0))
+      (set-field! e a (collate! sql n a (field e a)))
+      (collate-list! sql n a (field e whens-off) (field e n-whens)))
+    (when (and (= k EXPR_FUNC) (compares-args? a sql n e))
+      (collate-list! sql n a (field e list-off) (field e list-len)))
+    (when (= k EXPR_WINDOW)
+      (let ([w (ast-entry a windows (field e win) (ast-window-empty))])
+        (collate-list! sql n a (field w part-off) (field w n-part))
+        (collate-order! sql n a (field w order-off) (field w n-order))))))
 
 (define-fn (ast-push-expr! [sql : (Ref (Slice u8 n))] [n : u64]
                            [a : (Mut SqlAstArena)] [node : AstExpr]) -> i32
   (var [e : AstExpr node])
-  (set-field! e facts (summarize-expr a sql n e))
+  (var [f : ExprFacts (summarize-expr a sql n e)])
+  (if (= (field e kind) EXPR_COLLATE)
+      (set-field! f collate (with-view ([v a -> exprs]) (trunc i32 (vec-len v))))
+      (when (or (!= (field f collate) 0) (= (field e kind) EXPR_WINDOW))
+        (collate-operands! sql n a e)))
+  (set-field! e facts f)
   (with-view #:mut ([v a -> exprs])
     (let ([idx (trunc i32 (vec-len v))])
       (vec-push! v e)
       idx)))
+
+;; Recompute the facts of every node after `dst`, which is where all of
+;; its ancestors are.
+(define-fn (refresh-facts! [sql : (Ref (Slice u8 n))] [n : u64] [a : (Mut SqlAstArena)]
+                           [dst : i32]) -> Unit
+  (let ([count (with-view ([pool a -> exprs]) (vec-len pool))])
+    (for-index ([i count])
+      (when (> i (zext u64 dst))
+        (var [p : AstExpr (ast-entry a exprs (trunc i32 i) (ast-expr-empty EXPR_LIT))])
+        (let ([collate (field (field p facts) collate)])
+          (set-field! p facts (summarize-expr a sql n p))
+          (with-view #:mut ([f p -> facts]) (set-field! f collate collate))
+          (with-view #:mut ([pool a -> exprs]) (ignore (vec-set! pool i p))))))))
+
+;; Copy the expression at `src` over a later one that only names it. In
+;; GROUP BY a number is a position, but an alias for a number is not: it
+;; groups all rows together, as NULL does.
+(define-fn (ast-replace-expr! [sql : (Ref (Slice u8 n))] [n : u64] [a : (Mut SqlAstArena)]
+                              [dst : i32] [src : i32] [key : bool]) -> Unit
+  (let* ([from (collate! sql n a src)]
+         [e (ast-entry a exprs from (ast-expr-empty EXPR_LIT))]
+         [number (and key (= (field e kind) EXPR_LIT) (= (field e lit-type) SQLITE_INTEGER))])
+    (with-view #:mut ([pool a -> exprs])
+      (ignore (vec-set! pool (zext u64 dst) (if number (ast-expr-empty EXPR_LIT) e))))
+    (refresh-facts! sql n a dst)))
+
+;; A subquery's label for the values that it receives. No SQL name starts
+;; with this byte.
+(define-fn (capture-label! [a : (Mut SqlAstArena)] [subquery : i32]) -> AstSpan
+  (let ([text (bytes-empty)])
+    (bytes-push! text 1)
+    (bytes-append-u64-text! text (zext u64 subquery))
+    (span-push-lit-to-slab! a text)))
+
+;; Add an expression to those that a subquery receives, once, and return
+;; its position.
+(define-fn (capture! [a : (Mut SqlAstArena)] [subquery : i32] [src : i32]) -> i32
+  (var [e : AstExpr (ast-entry a exprs subquery (ast-expr-empty EXPR_LIT))])
+  (let ([count (field e list-len)] [off (field e list-off)])
+    (for-index ([i (zext u64 count)])
+      (when (= (ast-entry a expr-pool (+ off (trunc i32 i)) -1) src) (return (trunc i32 i))))
+    (when (= count 0) (set-field! e col (capture-label! a subquery)))
+    (set-field! e list-off (with-view ([pool a -> expr-pool]) (trunc i32 (vec-len pool))))
+    (for-index ([i (zext u64 count)])
+      (let ([id (ast-entry a expr-pool (+ off (trunc i32 i)) -1)])
+        (with-view #:mut ([pool a -> expr-pool]) (vec-push! pool id))))
+    (with-view #:mut ([pool a -> expr-pool]) (vec-push! pool src))
+    (set-field! e list-len (+ count 1))
+    (with-view #:mut ([pool a -> exprs]) (ignore (vec-set! pool (zext u64 subquery) e)))
+    count))
+
+;; An expression that stands for `src` inside a subquery. COLLATE, casts
+;; and unary plus stay outermost since they decide how it compares. Only
+;; a column or a scalar subquery compares like a column: CASE hides that.
+(define-fn (captured! [sql : (Ref (Slice u8 n))] [n : u64] [a : (Mut SqlAstArena)]
+                      [subquery : i32] [src : i32]) -> i32
+  (var [e : AstExpr (ast-entry a exprs src (ast-expr-empty EXPR_LIT))])
+  (let ([k (field e kind)])
+    (when (or (= k EXPR_COLLATE) (= k EXPR_CAST) (and (= k EXPR_UNARY) (= (field e op) TOK_PLUS)))
+      (set-field! e a (captured! sql n a subquery (field e a)))
+      (return (ast-push-expr! sql n a e)))
+    (let ([slot (capture! a subquery src)] [text (bytes-empty)])
+      (bytes-append-u64-text! text (zext u64 slot))
+      (var [value : AstExpr (ast-expr-empty EXPR_COL)])
+      (set-field! value tbl (field (ast-entry a exprs subquery (ast-expr-empty EXPR_LIT)) col))
+      (set-field! value col (span-push-lit-to-slab! a text))
+      (let ([id (ast-push-expr! sql n a value)])
+        (when (or (= k EXPR_COL) (= k EXPR_SUBQ)) (return id))
+        (var [plain : AstExpr (ast-expr-empty EXPR_CASE)])
+        (set-field! plain b id)
+        (ast-push-expr! sql n a plain)))))
+
+;; Whether each SELECT computes an aggregate, after some have moved.
+(define-fn (ast-refresh-aggregates! [a : (Mut SqlAstArena)]) -> Unit
+  (let ([count (with-view ([pool a -> select-cores]) (vec-len pool))])
+    (for-index ([i count])
+      (var [c : AstSelectCore (ast-entry a select-cores (trunc i32 i) (ast-select-core-empty))])
+      (var [aggregate : bool #f])
+      (for-index ([k (zext u64 (field c n-items))])
+        (let ([it (ast-entry a sel-items (+ (field c items-off) (trunc i32 k)) (ast-select-item-empty))])
+          (when (and (= (field it is-star) 0) (field (expr-facts a (field it expr)) aggregate))
+            (set! aggregate #t))))
+      (with-view #:mut ([f c -> facts]) (set-field! f aggregate aggregate))
+      (with-view #:mut ([pool a -> select-cores]) (ignore (vec-set! pool i c))))))
+
+;; Let a subquery receive the value of `src`, an expression of the query
+;; around it, and read it at `dst`. If they are the same, it moves out.
+(define-fn (ast-capture-expr! [sql : (Ref (Slice u8 n))] [n : u64] [a : (Mut SqlAstArena)]
+                              [dst : i32] [src : i32] [subquery : i32]) -> Unit
+  (let* ([value (if (= dst src) (ast-push-expr! sql n a (ast-entry a exprs src (ast-expr-empty EXPR_LIT)))
+                    (collate! sql n a src))]
+         [from (captured! sql n a subquery value)]
+         [e (ast-entry a exprs from (ast-expr-empty EXPR_LIT))])
+    (with-view #:mut ([pool a -> exprs]) (ignore (vec-set! pool (zext u64 dst) e)))
+    (refresh-facts! sql n a dst)))
 
 (define-fn (ast-push-expr-h! [sql : (Ref (Slice u8 n))] [n : u64] [ps : (Mut SafeParserState)]
                              [a : (Mut SqlAstArena)] [e : AstExpr]) -> i32
@@ -161,7 +351,17 @@
 
 (define-fn (ast-push-select-core! [sql : (Ref (Slice u8 n))] [n : u64]
                                   [a : (Mut SqlAstArena)] [node : AstSelectCore]) -> i32
+  ;; Result columns are compared by DISTINCT, compound queries and any
+  ;; outer query.
   (var [c : AstSelectCore node])
+  (for-index ([i (zext u64 (field c n-items))])
+    (let ([k (+ (field c items-off) (trunc i32 i))])
+      (var [item : AstSelectItem (ast-entry a sel-items k (ast-select-item-empty))])
+      (when (= (field item is-star) 0)
+        (set-field! item expr (collate! sql n a (field item expr)))
+        (with-view #:mut ([pool a -> sel-items])
+          (ignore (vec-set! pool (zext u64 k) item))))))
+  (collate-list! sql n a (field c group-off) (field c n-group))
   (set-field! c facts (summarize-core a sql n c))
   (with-view #:mut ([v a -> select-cores])
     (let ([idx (trunc i32 (vec-len v))])
@@ -193,8 +393,10 @@
           (recur (field next next)))))
     (SelectFacts uses single stop)))
 
-(define-fn (ast-push-select-stmt! [a : (Mut SqlAstArena)] [node : AstSelectStmt]) -> i32
+(define-fn (ast-push-select-stmt! [sql : (Ref (Slice u8 n))] [n : u64]
+                                  [a : (Mut SqlAstArena)] [node : AstSelectStmt]) -> i32
   (var [s : AstSelectStmt node])
+  (collate-order! sql n a (field s order-off) (field s n-order))
   (set-field! s facts (summarize-select a s))
   (with-view #:mut ([v a -> selects])
     (let ([idx (trunc i32 (vec-len v))])

@@ -232,8 +232,7 @@
       (return -1))
     (offsets! (field frame func) rows n args len width)
     (sql-window! frame rows n)
-    (var [real : bool #f])
-    (var [seen : u64 0])
+    (var [state : SqlFrame (sql-frame-new spec)])
     (for-index ([i n])
       (let* ([row (slice-ref rows i)] [action (field row action)] [pos (field row integer)]
              [lo (field row lo)] [hi (field row hi)])
@@ -244,7 +243,7 @@
                      [(= action W_REAL) (real-result (field row real))]
                      [(= action W_VALUE) (copy-result args len (* (zext u64 pos) width))]
                      [(= action W_DEFAULT) (copy-result args len (+ (* i width) 2))]
-                     [(= action W_AGGREGATE) (sql-agg-frame! spec args len width lo hi real seen)]
+                     [(= action W_AGGREGATE) (sql-agg-frame! state args len width lo hi)]
                      [else (null-result)])])
           (when (= (field value tag) 0) (return 12))
           (unless (vec-set! out (+ (* (field row orig-r) wins) col) (sql-agg-cell value)) (return -1)))))

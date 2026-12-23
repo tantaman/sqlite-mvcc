@@ -102,11 +102,458 @@ fn cpu_has_expr_to_ip(e: &Expr) -> Option<Ip> {
     None
 }
 
+fn ix_is_signed(ix: &Ix) -> bool {
+    match ix {
+        Ix::Var(_, _, s) => *s,
+        Ix::Field(f) => f.signed,
+        Ix::Cast(op, _, _, _) => *op == IxCastOp::Sext,
+        Ix::BinOp(IxBinOp::AShr, _, _, _) => true,
+        Ix::BinOp(_, l, r, _) => ix_is_signed(l) || ix_is_signed(r),
+        Ix::UnOp(_, a, _) => ix_is_signed(a),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum StructPlaceKey {
+    Var(String),
+    Field(Box<StructPlaceKey>, String),
+}
+
+impl StructPlaceKey {
+    fn root(&self) -> &str {
+        match self {
+            StructPlaceKey::Var(n) => n,
+            StructPlaceKey::Field(inner, _) => inner.root(),
+        }
+    }
+
+    fn append_fields(&self, fields: &[String]) -> StructPlaceKey {
+        let mut cur = self.clone();
+        for f in fields {
+            cur = StructPlaceKey::Field(Box::new(cur), f.clone());
+        }
+        cur
+    }
+
+    /// Return `(root, [f1, f2, ...])` from outermost to innermost.
+    fn to_parts(&self) -> (String, Vec<String>) {
+        match self {
+            StructPlaceKey::Var(n) => (n.clone(), Vec::new()),
+            StructPlaceKey::Field(inner, f) => {
+                let (r, mut fs) = inner.to_parts();
+                fs.push(f.clone());
+                (r, fs)
+            }
+        }
+    }
+
+    fn is_prefix_of(&self, other: &StructPlaceKey) -> bool {
+        if self == other {
+            return true;
+        }
+        match other {
+            StructPlaceKey::Var(_) => false,
+            StructPlaceKey::Field(inner, _) => self.is_prefix_of(inner),
+        }
+    }
+
+    fn overlaps(&self, other: &StructPlaceKey) -> bool {
+        self.is_prefix_of(other) || other.is_prefix_of(self)
+    }
+
+    fn sort_key(&self) -> String {
+        match self {
+            StructPlaceKey::Var(n) => n.clone(),
+            StructPlaceKey::Field(inner, f) => format!("{}.{}", inner.sort_key(), f),
+        }
+    }
+}
+
+fn expr_to_place_key(e: &Expr) -> Option<StructPlaceKey> {
+    match &e.kind {
+        ExprKind::Var { name, top_ref: None } => Some(StructPlaceKey::Var(name.clone())),
+        ExprKind::Field { target, field_name } => {
+            expr_to_place_key(target).map(|p| StructPlaceKey::Field(Box::new(p), field_name.clone()))
+        }
+        _ => None,
+    }
+}
+
+fn expr_to_place_key_aliased(
+    e: &Expr,
+    aliases: &HashMap<String, StructPlaceKey>,
+) -> Option<StructPlaceKey> {
+    match &e.kind {
+        ExprKind::Var { name, top_ref: None } => {
+            if let Some(pk) = aliases.get(name) {
+                Some(pk.clone())
+            } else {
+                Some(StructPlaceKey::Var(name.clone()))
+            }
+        }
+        ExprKind::Field { target, field_name } => {
+            expr_to_place_key_aliased(target, aliases)
+                .map(|p| StructPlaceKey::Field(Box::new(p), field_name.clone()))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
+enum PlaceBinding<'a> {
+    Place(StructPlaceKey),
+    Expr(&'a Expr),
+    ZeroInit,
+}
+
+#[derive(Clone)]
+struct StructPlaceState {
+    struct_ref: KRef,
+    type_args: Vec<Type>,
+    field_ix: HashMap<String, Ix>,
+    /// The invariant predicate injected when this place was opened cleanly.
+    opened_fact: Ip,
+    dirty: bool,
+    dirty_loc: Loc,
+}
+
+fn collect_mutated_struct_roots(e: &Expr, env: &CheckEnv, out: &mut HashSet<String>) {
+    match &e.kind {
+        ExprKind::SetField { target, val, .. } => {
+            if let Some(pk) = expr_to_place_key(target) {
+                out.insert(pk.root().to_string());
+            }
+            collect_mutated_struct_roots(target, env, out);
+            collect_mutated_struct_roots(val, env, out);
+        }
+        ExprKind::Prim { op, args, .. } => {
+            if matches!(op.as_str(), "mut-set!" | "swap!" | "mut-as-ptr") {
+                for (i, a) in args.iter().enumerate() {
+                    if op == "swap!" || i == 0 {
+                        if let Some(pk) = expr_to_place_key(a) {
+                            out.insert(pk.root().to_string());
+                        }
+                    }
+                }
+            }
+            for a in args {
+                collect_mutated_struct_roots(a, env, out);
+            }
+        }
+        ExprKind::Call { callee, args, .. } => {
+            match callee {
+                Callee::TopLevel(r) => {
+                    if let Some((_, decl)) = env.lookup_fn(r) {
+                        for (p, a) in decl.params().iter().zip(args.iter()) {
+                            if p.mode == Mode::Mut {
+                                if let Some(pk) = expr_to_place_key(a) {
+                                    out.insert(pk.root().to_string());
+                                }
+                            }
+                        }
+                    } else {
+                        for a in args {
+                            if let Some(pk) = expr_to_place_key(a) {
+                                out.insert(pk.root().to_string());
+                            }
+                        }
+                    }
+                }
+                Callee::Local(_) => {
+                    for a in args {
+                        if let Some(pk) = expr_to_place_key(a) {
+                            out.insert(pk.root().to_string());
+                        }
+                    }
+                }
+            }
+            for a in args {
+                collect_mutated_struct_roots(a, env, out);
+            }
+        }
+        ExprKind::TailCall { callee, args, .. } => {
+            if let Some((_, decl)) = env.lookup_fn(callee) {
+                for (p, a) in decl.params().iter().zip(args.iter()) {
+                    if p.mode == Mode::Mut {
+                        if let Some(pk) = expr_to_place_key(a) {
+                            out.insert(pk.root().to_string());
+                        }
+                    }
+                }
+            }
+            for a in args {
+                collect_mutated_struct_roots(a, env, out);
+            }
+        }
+        ExprKind::Dispatch { table, index, args, .. } => {
+            collect_mutated_struct_roots(index, env, out);
+            if let Some((_, dt)) = env.lookup_dispatch_table(table) {
+                for (p, a) in dt.params.iter().zip(args.iter()) {
+                    if p.mode == Mode::Mut {
+                        if let Some(pk) = expr_to_place_key(a) {
+                            out.insert(pk.root().to_string());
+                        }
+                    }
+                }
+            }
+            for a in args {
+                collect_mutated_struct_roots(a, env, out);
+            }
+        }
+        ExprKind::LetView { is_mut, view, body, .. } => {
+            let vtarget = match view {
+                ViewExpr::Field(t, _)
+                | ViewExpr::ArraySlice(t)
+                | ViewExpr::BoxDeref(t)
+                | ViewExpr::SharedDeref(t)
+                | ViewExpr::InDeref(t)
+                | ViewExpr::MaybeUninitDeref(t)
+                | ViewExpr::Alias(t) => Some(t.as_ref()),
+                ViewExpr::SliceAt(t, idx) => {
+                    collect_mutated_struct_roots(idx, env, out);
+                    Some(t.as_ref())
+                }
+                ViewExpr::SubSlice(t, s, l) => {
+                    collect_mutated_struct_roots(s, env, out);
+                    collect_mutated_struct_roots(l, env, out);
+                    Some(t.as_ref())
+                }
+                ViewExpr::SplitAt(t, k) => {
+                    collect_mutated_struct_roots(k, env, out);
+                    Some(t.as_ref())
+                }
+                ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => None,
+            };
+            if let Some(t) = vtarget {
+                if *is_mut {
+                    if let Some(pk) = expr_to_place_key(t) {
+                        out.insert(pk.root().to_string());
+                    }
+                }
+                collect_mutated_struct_roots(t, env, out);
+            }
+            collect_mutated_struct_roots(body, env, out);
+        }
+        ExprKind::LetViewCall { callee, args, body, .. } => {
+            if let Some((_, FnCalleeDecl::Fn(vfn))) = env.lookup_fn(callee) {
+                if let Some((in_params, _, _)) = vfn.view_sig() {
+                    for (p, a) in in_params.iter().zip(args.iter()) {
+                        if p.mode == Mode::Mut {
+                            if let Some(pk) = expr_to_place_key(a) {
+                                out.insert(pk.root().to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            for a in args {
+                collect_mutated_struct_roots(a, env, out);
+            }
+            collect_mutated_struct_roots(body, env, out);
+        }
+        ExprKind::Match { target, target_mode, arms } => {
+            if *target_mode == Mode::Mut {
+                if let Some(pk) = expr_to_place_key(target) {
+                    out.insert(pk.root().to_string());
+                }
+            }
+            collect_mutated_struct_roots(target, env, out);
+            for arm in arms {
+                collect_mutated_struct_roots(&arm.body, env, out);
+            }
+        }
+        ExprKind::Switch { target, arms, default } => {
+            collect_mutated_struct_roots(target, env, out);
+            for arm in arms {
+                collect_mutated_struct_roots(&arm.body, env, out);
+            }
+            collect_mutated_struct_roots(default, env, out);
+        }
+        ExprKind::Let { bindings, body, .. } | ExprKind::Loop { bindings, body, .. } => {
+            for b in bindings {
+                collect_mutated_struct_roots(&b.init, env, out);
+            }
+            collect_mutated_struct_roots(body, env, out);
+        }
+        ExprKind::If { cond, then_br, else_br } => {
+            collect_mutated_struct_roots(cond, env, out);
+            collect_mutated_struct_roots(then_br, env, out);
+            collect_mutated_struct_roots(else_br, env, out);
+        }
+        ExprKind::Begin(es) => {
+            for x in es {
+                collect_mutated_struct_roots(x, env, out);
+            }
+        }
+        ExprKind::Return(x)
+        | ExprKind::Break { expr: x, .. }
+        | ExprKind::TlsSet { val: x, .. }
+        | ExprKind::Field { target: x, .. }
+        | ExprKind::ArrayRepeat { val: x, .. }
+        | ExprKind::Unsafe(x)
+        | ExprKind::WithArena { body: x, .. }
+        | ExprKind::WithEpoch(x)
+        | ExprKind::Lambda { body: x, .. } => {
+            collect_mutated_struct_roots(x, env, out);
+        }
+        ExprKind::ForIndex { bound, body, .. } => {
+            collect_mutated_struct_roots(bound, env, out);
+            collect_mutated_struct_roots(body, env, out);
+        }
+        ExprKind::StructMake { field_exprs: xs, .. }
+        | ExprKind::UnionMake { field_exprs: xs, .. }
+        | ExprKind::ArrayMake(xs)
+        | ExprKind::ActorSpawn { inits: xs, .. }
+        | ExprKind::Recur { args: xs, .. }
+        | ExprKind::Perform { args: xs, .. }
+        | ExprKind::ViewYield { args: xs, .. } => {
+            for x in xs {
+                collect_mutated_struct_roots(x, env, out);
+            }
+        }
+        ExprKind::ArrayRef { target, index } | ExprKind::SliceRef { target, index } => {
+            collect_mutated_struct_roots(target, env, out);
+            collect_mutated_struct_roots(index, env, out);
+        }
+        ExprKind::ArraySet { target, index, val } | ExprKind::SliceSet { target, index, val } => {
+            collect_mutated_struct_roots(target, env, out);
+            collect_mutated_struct_roots(index, env, out);
+            collect_mutated_struct_roots(val, env, out);
+        }
+        ExprKind::Handle { body, clauses } => {
+            collect_mutated_struct_roots(body, env, out);
+            for c in clauses {
+                collect_mutated_struct_roots(&c.body, env, out);
+            }
+        }
+        ExprKind::Defer { cleanup, body } => {
+            collect_mutated_struct_roots(body, env, out);
+            collect_mutated_struct_roots(cleanup, env, out);
+        }
+        ExprKind::ViewJoin { view_body, cont_body, .. } => {
+            collect_mutated_struct_roots(view_body, env, out);
+            collect_mutated_struct_roots(cont_body, env, out);
+        }
+        ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
+            collect_mutated_struct_roots(actor, env, out);
+            for a in args {
+                collect_mutated_struct_roots(a, env, out);
+            }
+        }
+        ExprKind::Var { .. }
+        | ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Unit
+        | ExprKind::SizeOf(_)
+        | ExprKind::StructMakeNamed { .. }
+        | ExprKind::StaticRef { .. }
+        | ExprKind::TlsGet { .. }
+        | ExprKind::CfnRef { .. }
+        | ExprKind::Assert(_) => {}
+    }
+}
+
+fn expr_may_mutate_unknown_outer(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Call { callee: Callee::Local(_), .. }
+        | ExprKind::Unsafe(_)
+        | ExprKind::Perform { .. } => true,
+        ExprKind::Call { args, .. }
+        | ExprKind::TailCall { args, .. }
+        | ExprKind::Prim { args, .. }
+        | ExprKind::StructMake { field_exprs: args, .. }
+        | ExprKind::UnionMake { field_exprs: args, .. }
+        | ExprKind::ArrayMake(args)
+        | ExprKind::Recur { args, .. }
+        | ExprKind::ViewYield { args, .. }
+        | ExprKind::ActorSpawn { inits: args, .. } => args.iter().any(expr_may_mutate_unknown_outer),
+        ExprKind::Dispatch { index, args, .. } => {
+            expr_may_mutate_unknown_outer(index) || args.iter().any(expr_may_mutate_unknown_outer)
+        }
+        ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
+            expr_may_mutate_unknown_outer(actor) || args.iter().any(expr_may_mutate_unknown_outer)
+        }
+        ExprKind::Let { bindings, body, .. } | ExprKind::Loop { bindings, body, .. } => {
+            bindings.iter().any(|b| expr_may_mutate_unknown_outer(&b.init))
+                || expr_may_mutate_unknown_outer(body)
+        }
+        ExprKind::If { cond, then_br, else_br } => {
+            expr_may_mutate_unknown_outer(cond)
+                || expr_may_mutate_unknown_outer(then_br)
+                || expr_may_mutate_unknown_outer(else_br)
+        }
+        ExprKind::Begin(es) => es.iter().any(expr_may_mutate_unknown_outer),
+        ExprKind::Field { target: x, .. }
+        | ExprKind::ArrayRepeat { val: x, .. }
+        | ExprKind::Return(x)
+        | ExprKind::Break { expr: x, .. }
+        | ExprKind::TlsSet { val: x, .. }
+        | ExprKind::WithArena { body: x, .. }
+        | ExprKind::WithEpoch(x)
+        | ExprKind::Lambda { body: x, .. } => expr_may_mutate_unknown_outer(x),
+        ExprKind::SetField { target: a, val: b, .. }
+        | ExprKind::ArrayRef { target: a, index: b }
+        | ExprKind::SliceRef { target: a, index: b }
+        | ExprKind::ForIndex { bound: a, body: b, .. }
+        | ExprKind::Defer { cleanup: a, body: b }
+        | ExprKind::ViewJoin { view_body: a, cont_body: b, .. } => {
+            expr_may_mutate_unknown_outer(a) || expr_may_mutate_unknown_outer(b)
+        }
+        ExprKind::ArraySet { target, index, val } | ExprKind::SliceSet { target, index, val } => {
+            expr_may_mutate_unknown_outer(target)
+                || expr_may_mutate_unknown_outer(index)
+                || expr_may_mutate_unknown_outer(val)
+        }
+        ExprKind::Match { target, arms, .. } => {
+            expr_may_mutate_unknown_outer(target)
+                || arms.iter().any(|a| expr_may_mutate_unknown_outer(&a.body))
+        }
+        ExprKind::Switch { target, arms, default } => {
+            expr_may_mutate_unknown_outer(target)
+                || arms.iter().any(|a| expr_may_mutate_unknown_outer(&a.body))
+                || expr_may_mutate_unknown_outer(default)
+        }
+        ExprKind::Handle { body, clauses } => {
+            expr_may_mutate_unknown_outer(body)
+                || clauses.iter().any(|c| expr_may_mutate_unknown_outer(&c.body))
+        }
+        ExprKind::LetView { view, body, .. } => {
+            let v_bad = match view {
+                ViewExpr::Field(t, _)
+                | ViewExpr::ArraySlice(t)
+                | ViewExpr::BoxDeref(t)
+                | ViewExpr::SharedDeref(t)
+                | ViewExpr::InDeref(t)
+                | ViewExpr::MaybeUninitDeref(t)
+                | ViewExpr::Alias(t) => expr_may_mutate_unknown_outer(t),
+                ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
+                    expr_may_mutate_unknown_outer(t) || expr_may_mutate_unknown_outer(i)
+                }
+                ViewExpr::SubSlice(t, s, l) => {
+                    expr_may_mutate_unknown_outer(t)
+                        || expr_may_mutate_unknown_outer(s)
+                        || expr_may_mutate_unknown_outer(l)
+                }
+                ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => false,
+            };
+            v_bad || expr_may_mutate_unknown_outer(body)
+        }
+        ExprKind::LetViewCall { args, body, .. } => {
+            args.iter().any(expr_may_mutate_unknown_outer) || expr_may_mutate_unknown_outer(body)
+        }
+        _ => false,
+    }
+}
+
 #[derive(Clone)]
 struct LoopInfo {
     label: Option<String>,
     bindings: Vec<LetBinding>,
     invariant: Option<Ip>,
+    /// Optional termination measure: `(template_ix, entry_snapshot_var, signed)`.
+    decreases: Option<(Ix, Ix, bool)>,
     check_ensures: Vec<Ip>,
     loop_ty: Type,
 }
@@ -120,13 +567,35 @@ struct OblCtx {
     immut_vars: HashMap<String, (u32, bool)>,
     /// Variable types (for closure param types, etc.)
     var_tys: HashMap<String, Type>,
+    /// Opened struct places (for lazy `#:invariant` tracking and field fact reuse)
+    struct_places: HashMap<StructPlaceKey, StructPlaceState>,
+    /// Borrowed view variable -> canonical underlying struct place (e.g. `let-view ([v (field b data)])`)
+    view_place_aliases: HashMap<String, StructPlaceKey>,
     facts: Vec<Ip>,
     loop_stack: Vec<LoopInfo>,
     fn_ensures: Vec<Ip>,
+    /// Non-None when checking a `define-view` body: yielded output parameter specs
+    view_out_params: Option<Vec<KParam>>,
     ret_ty: Option<Type>,
 }
 
 impl OblCtx {
+    fn place_key(&self, e: &Expr) -> Option<StructPlaceKey> {
+        expr_to_place_key_aliased(e, &self.view_place_aliases)
+    }
+
+    fn place_key_for_name(&self, name: &str) -> StructPlaceKey {
+        self.view_place_aliases
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| StructPlaceKey::Var(name.to_string()))
+    }
+
+    fn clear_aliases_for_rebind(&mut self, name: &str) {
+        self.view_place_aliases.remove(name);
+        self.view_place_aliases.retain(|_, pk| pk.root() != name);
+    }
+
     fn add_facts(&self, new_facts: Vec<Ip>) -> Self {
         if new_facts.is_empty() {
             return self.clone();
@@ -162,7 +631,64 @@ impl OblCtx {
             c.immut_vars.remove(old);
         }
         c.facts = c.facts.iter().map(|f| f.subst_ix(&subst)).collect();
+        for st in c.struct_places.values_mut() {
+            for ix in st.field_ix.values_mut() {
+                *ix = ix.subst_ix(&subst);
+            }
+            st.opened_fact = st.opened_fact.subst_ix(&subst);
+        }
+        // Keep outer-variable references inside loop templates immune to inner shadowing
+        // while leaving each loop's own bound parameter names intact as template params.
+        for li in &mut c.loop_stack {
+            let own: HashSet<&str> = li.bindings.iter().map(|b| b.name.as_str()).collect();
+            let outer_subst: HashMap<String, Ix> = subst
+                .iter()
+                .filter(|(k, _)| !own.contains(k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if !outer_subst.is_empty() {
+                if let Some(ref mut inv) = li.invariant {
+                    *inv = inv.subst_ix(&outer_subst);
+                }
+                if let Some((ref mut tmpl, _, _)) = li.decreases {
+                    *tmpl = tmpl.subst_ix(&outer_subst);
+                }
+            }
+        }
         c
+    }
+
+    fn invalidate_root(&mut self, root: &str) {
+        self.struct_places.retain(|k, _| k.root() != root);
+    }
+
+    fn invalidate_overlapping(&mut self, target: &StructPlaceKey) {
+        self.struct_places.retain(|k, _| !k.overlaps(target));
+    }
+
+    fn invalidate_subplaces(&mut self, target: &StructPlaceKey) {
+        self.struct_places.retain(|k, _| !target.is_prefix_of(k));
+        if let StructPlaceKey::Field(parent, fname) = target {
+            if let Some(st) = self.struct_places.get_mut(parent.as_ref()) {
+                st.field_ix.remove(fname);
+            }
+        }
+    }
+
+    fn invalidate_mutated_roots(&mut self, mroots: &HashSet<String>) {
+        if mroots.is_empty() {
+            return;
+        }
+        let mut aliased: Vec<StructPlaceKey> = Vec::new();
+        for r in mroots {
+            if let Some(pk) = self.view_place_aliases.get(r) {
+                aliased.push(pk.clone());
+            }
+        }
+        self.struct_places.retain(|k, _| !mroots.contains(k.root()));
+        for pk in aliased {
+            self.invalidate_overlapping(&pk);
+        }
     }
 
     fn bind_immut_int(&self, name: &str, w: u32, s: bool, eq_ix: Option<Ix>) -> Self {
@@ -178,6 +704,8 @@ impl OblCtx {
         c.vars.insert(name.to_string(), (w, s));
         c.immut_vars.insert(name.to_string(), (w, s));
         c.facts = facts;
+        c.invalidate_root(name);
+        c.clear_aliases_for_rebind(name);
         c
     }
 }
@@ -228,6 +756,706 @@ impl<'a> OblGen<'a> {
             detail,
             loc: loc.clone(),
         });
+    }
+
+    /// Look up the concrete `(KRef, Vec<Type>)` struct type of `pk` starting from `ctx.var_tys`.
+    fn resolve_place_struct_ty(&self, ctx: &OblCtx, pk: &StructPlaceKey) -> Option<(KRef, Vec<Type>)> {
+        let (root, fields) = pk.to_parts();
+        let mut cur_ty = ctx.var_tys.get(&root)?.clone();
+        for fname in &fields {
+            let Type::Struct(sref, targs) = cur_ty else {
+                return None;
+            };
+            let (_, sdecl) = self.env.lookup_struct(&sref)?;
+            let fdecl = sdecl.fields.iter().find(|f| f.name == *fname)?;
+            let mut tenv = HashMap::new();
+            for (tv, ta) in sdecl.forall.iter().zip(targs.iter()) {
+                tenv.insert(tv.clone(), ta.clone());
+            }
+            cur_ty = if tenv.is_empty() {
+                fdecl.ty.clone()
+            } else {
+                fdecl.ty.subst_types(&tenv)
+            };
+        }
+        if let Type::Struct(sref, targs) = cur_ty {
+            Some((sref, targs))
+        } else {
+            None
+        }
+    }
+
+    /// Ensure `pk` and all its struct ancestors with `#:invariant` are opened top-down,
+    /// then return (creating if absent) the canonical SMT variable for `pk.<field_name>`.
+    fn ensure_field_path_ix(
+        &mut self,
+        ctx: &mut OblCtx,
+        pk: &StructPlaceKey,
+        field_name: &str,
+        w: u32,
+        signed: bool,
+    ) -> Ix {
+        // Walk ancestors top-down so parent invariants (e.g. PageCache constraining slots.len)
+        // are always opened before any nested subfield is allocated!
+        let (root, fields) = pk.to_parts();
+        let mut cur_pk = StructPlaceKey::Var(root);
+        if let Some((sref, targs)) = self.resolve_place_struct_ty(ctx, &cur_pk) {
+            self.open_struct_place(ctx, &cur_pk, &sref, &targs);
+        }
+        for f in &fields {
+            cur_pk = StructPlaceKey::Field(Box::new(cur_pk), f.clone());
+            if let Some((sref, targs)) = self.resolve_place_struct_ty(ctx, &cur_pk) {
+                self.open_struct_place(ctx, &cur_pk, &sref, &targs);
+            }
+        }
+        if let Some(st) = ctx.struct_places.get(pk) {
+            if let Some(ix) = st.field_ix.get(field_name) {
+                return ix.clone();
+            }
+        }
+        let vn = self.next_id(&format!("sf_{}", field_name));
+        ctx.vars.insert(vn.clone(), (w, signed));
+        let vix = Ix::Var(vn, w, signed);
+        if let Some(st) = ctx.struct_places.get_mut(pk) {
+            st.field_ix.insert(field_name.to_string(), vix.clone());
+        } else {
+            let (sref, targs) = self
+                .resolve_place_struct_ty(ctx, pk)
+                .unwrap_or_else(|| (KRef::local(""), Vec::new()));
+            let mut field_ix = HashMap::new();
+            field_ix.insert(field_name.to_string(), vix.clone());
+            ctx.struct_places.insert(
+                pk.clone(),
+                StructPlaceState {
+                    struct_ref: sref,
+                    type_args: targs,
+                    field_ix,
+                    opened_fact: Ip::Bool(true),
+                    dirty: false,
+                    dirty_loc: Loc::unknown(),
+                },
+            );
+        }
+        vix
+    }
+
+    /// Resolve a field path `fields` starting from an arbitrary struct expression `e`
+    /// (supporting place expressions, `StructMake` literals, and opaque rvalues).
+    fn resolve_expr_field_path(
+        &mut self,
+        ctx: &mut OblCtx,
+        e: &Expr,
+        fields: &[String],
+        w: u32,
+        signed: bool,
+        efacts: &mut Vec<Ip>,
+    ) -> Ix {
+        if fields.is_empty() {
+            let (ix, ex, ef) = self.expr_to_ix_or_fresh(e, ctx, None, 0);
+            for (vn, vw, vs) in ex {
+                ctx.vars.insert(vn, (vw, vs));
+            }
+            efacts.extend(ef);
+            return ix;
+        }
+        if let Some(base_pk) = ctx.place_key(e) {
+            let parent_pk = base_pk.append_fields(&fields[..fields.len() - 1]);
+            let leaf = &fields[fields.len() - 1];
+            return self.ensure_field_path_ix(ctx, &parent_pk, leaf, w, signed);
+        }
+        match &e.kind {
+            ExprKind::StructMake {
+                struct_ref,
+                field_exprs,
+                ..
+            } => {
+                let fidx = self
+                    .env
+                    .lookup_struct(struct_ref)
+                    .and_then(|(_, sd)| sd.fields.iter().position(|f| f.name == fields[0]));
+                if let Some(idx) = fidx {
+                    if let Some(fe) = field_exprs.get(idx) {
+                        return self.resolve_expr_field_path(ctx, fe, &fields[1..], w, signed, efacts);
+                    }
+                }
+            }
+            ExprKind::Field { target, field_name } => {
+                let mut combined = Vec::with_capacity(1 + fields.len());
+                combined.push(field_name.clone());
+                combined.extend(fields.iter().cloned());
+                return self.resolve_expr_field_path(ctx, target, &combined, w, signed, efacts);
+            }
+            ExprKind::Call { callee: Callee::TopLevel(_), .. }
+            | ExprKind::TailCall { .. }
+            | ExprKind::Dispatch { .. } => {
+                let syn_name = self.next_id("callres");
+                let rty = e.ty_ref().clone();
+                if matches!(rty, Type::Struct(_, _)) {
+                    ctx.var_tys.insert(syn_name.clone(), rty);
+                    let pre = ctx.clone();
+                    let empty_s = HashMap::new();
+                    self.apply_struct_call_ensures(e, &syn_name, ctx, &pre, &empty_s);
+                    let base_pk = StructPlaceKey::Var(syn_name);
+                    let parent_pk = base_pk.append_fields(&fields[..fields.len() - 1]);
+                    let leaf = &fields[fields.len() - 1];
+                    return self.ensure_field_path_ix(ctx, &parent_pk, leaf, w, signed);
+                }
+            }
+            _ => {}
+        }
+        let vn = self.next_id(&format!("sf_{}", fields.last().unwrap()));
+        ctx.vars.insert(vn.clone(), (w, signed));
+        Ix::Var(vn, w, signed)
+    }
+
+    fn field_ty_of_struct(&self, sref: &KRef, targs: &[Type], fname: &str) -> Option<Type> {
+        let (_, sdecl) = self.env.lookup_struct(sref)?;
+        let fdecl = sdecl.fields.iter().find(|f| f.name == fname)?;
+        let mut tenv = HashMap::new();
+        for (tv, ta) in sdecl.forall.iter().zip(targs.iter()) {
+            tenv.insert(tv.clone(), ta.clone());
+        }
+        Some(if tenv.is_empty() {
+            fdecl.ty.clone()
+        } else {
+            fdecl.ty.subst_types(&tenv)
+        })
+    }
+
+    /// Resolve `Ix::Field` nodes whose root is NOT in `defer_roots` (used at function/view
+    /// entry to snapshot immutable/owned param field paths before body execution).
+    fn resolve_ix_except(
+        &mut self,
+        ctx: &mut OblCtx,
+        ix: &Ix,
+        defer_roots: &HashSet<String>,
+    ) -> Ix {
+        match ix {
+            Ix::Field(f) => {
+                if defer_roots.contains(&f.root) {
+                    ix.clone()
+                } else {
+                    let base_pk = ctx.place_key_for_name(&f.root);
+                    let parent_pk = base_pk.append_fields(&f.fields[..f.fields.len() - 1]);
+                    let leaf = &f.fields[f.fields.len() - 1];
+                    self.ensure_field_path_ix(ctx, &parent_pk, leaf, f.width, f.signed)
+                }
+            }
+            Ix::BinOp(op, l, r, w) => Ix::BinOp(
+                *op,
+                Box::new(self.resolve_ix_except(ctx, l, defer_roots)),
+                Box::new(self.resolve_ix_except(ctx, r, defer_roots)),
+                *w,
+            ),
+            Ix::UnOp(op, a, w) => Ix::UnOp(*op, Box::new(self.resolve_ix_except(ctx, a, defer_roots)), *w),
+            Ix::Cast(op, a, fw, tw) => {
+                Ix::Cast(*op, Box::new(self.resolve_ix_except(ctx, a, defer_roots)), *fw, *tw)
+            }
+            _ => ix.clone(),
+        }
+    }
+
+    fn resolve_ip_except(
+        &mut self,
+        ctx: &mut OblCtx,
+        ip: &Ip,
+        defer_roots: &HashSet<String>,
+    ) -> Ip {
+        match ip {
+            Ip::Bool(b) => Ip::Bool(*b),
+            Ip::Cmp(op, l, r, s) => Ip::Cmp(
+                *op,
+                self.resolve_ix_except(ctx, l, defer_roots),
+                self.resolve_ix_except(ctx, r, defer_roots),
+                *s,
+            ),
+            Ip::And(ps) => Ip::And(ps.iter().map(|p| self.resolve_ip_except(ctx, p, defer_roots)).collect()),
+            Ip::Or(ps) => Ip::Or(ps.iter().map(|p| self.resolve_ip_except(ctx, p, defer_roots)).collect()),
+            Ip::Not(p) => Ip::Not(Box::new(self.resolve_ip_except(ctx, p, defer_roots))),
+            Ip::NoOvf(op, l, r, w, s) => Ip::NoOvf(
+                *op,
+                self.resolve_ix_except(ctx, l, defer_roots),
+                self.resolve_ix_except(ctx, r, defer_roots),
+                *w,
+                *s,
+            ),
+        }
+    }
+
+    /// Snapshot `Ix::Field(root, ...)` in `ips` for any `root` in `shadowed_roots`
+    /// right before those variable names are shadowed.
+    fn freeze_ips_for_shadow(
+        &mut self,
+        ctx: &mut OblCtx,
+        ips: &[Ip],
+        shadowed_roots: &HashSet<String>,
+    ) -> Option<Vec<Ip>> {
+        if shadowed_roots.is_empty() || ips.is_empty() {
+            return None;
+        }
+        let needs = ips
+            .iter()
+            .any(|ip| Self::ip_has_field_ix(ip) && ip.mentions_any(shadowed_roots));
+        if !needs {
+            return None;
+        }
+        let mut keep_deferred: HashSet<String> = HashSet::new();
+        for ip in ips {
+            ip.collect_vars(&mut keep_deferred);
+        }
+        for r in shadowed_roots {
+            keep_deferred.remove(r);
+        }
+        Some(
+            ips.iter()
+                .map(|ip| self.resolve_ip_except(ctx, ip, &keep_deferred))
+                .collect(),
+        )
+    }
+
+    fn resolve_ix_with_bindings(
+        &mut self,
+        ctx: &mut OblCtx,
+        ix: &Ix,
+        scalar_subst: &HashMap<String, Ix>,
+        place_bindings: &HashMap<String, PlaceBinding<'_>>,
+        efacts: &mut Vec<Ip>,
+    ) -> Ix {
+        match ix {
+            Ix::Var(n, _, _) => scalar_subst.get(n).cloned().unwrap_or_else(|| ix.clone()),
+            Ix::Field(f) => match place_bindings.get(&f.root) {
+                Some(PlaceBinding::ZeroInit) => Ix::Lit(0, f.width),
+                Some(PlaceBinding::Place(base_pk)) => {
+                    let parent_pk = base_pk.append_fields(&f.fields[..f.fields.len() - 1]);
+                    let leaf = &f.fields[f.fields.len() - 1];
+                    self.ensure_field_path_ix(ctx, &parent_pk, leaf, f.width, f.signed)
+                }
+                Some(PlaceBinding::Expr(arg_e)) => {
+                    self.resolve_expr_field_path(ctx, arg_e, &f.fields, f.width, f.signed, efacts)
+                }
+                None => {
+                    let base_pk = ctx.place_key_for_name(&f.root);
+                    let parent_pk = base_pk.append_fields(&f.fields[..f.fields.len() - 1]);
+                    let leaf = &f.fields[f.fields.len() - 1];
+                    self.ensure_field_path_ix(ctx, &parent_pk, leaf, f.width, f.signed)
+                }
+            },
+            Ix::BinOp(op, l, r, w) => Ix::BinOp(
+                *op,
+                Box::new(self.resolve_ix_with_bindings(ctx, l, scalar_subst, place_bindings, efacts)),
+                Box::new(self.resolve_ix_with_bindings(ctx, r, scalar_subst, place_bindings, efacts)),
+                *w,
+            ),
+            Ix::UnOp(op, a, w) => Ix::UnOp(
+                *op,
+                Box::new(self.resolve_ix_with_bindings(ctx, a, scalar_subst, place_bindings, efacts)),
+                *w,
+            ),
+            Ix::Cast(op, a, fw, tw) => Ix::Cast(
+                *op,
+                Box::new(self.resolve_ix_with_bindings(ctx, a, scalar_subst, place_bindings, efacts)),
+                *fw,
+                *tw,
+            ),
+            Ix::Lit(_, _) | Ix::SizeOf(_) => ix.clone(),
+        }
+    }
+
+    fn resolve_ip_with_bindings(
+        &mut self,
+        ctx: &mut OblCtx,
+        ip: &Ip,
+        scalar_subst: &HashMap<String, Ix>,
+        place_bindings: &HashMap<String, PlaceBinding<'_>>,
+        efacts: &mut Vec<Ip>,
+    ) -> Ip {
+        match ip {
+            Ip::Bool(b) => Ip::Bool(*b),
+            Ip::Cmp(op, l, r, s) => Ip::Cmp(
+                *op,
+                self.resolve_ix_with_bindings(ctx, l, scalar_subst, place_bindings, efacts),
+                self.resolve_ix_with_bindings(ctx, r, scalar_subst, place_bindings, efacts),
+                *s,
+            ),
+            Ip::And(ps) => Ip::And(
+                ps.iter()
+                    .map(|p| self.resolve_ip_with_bindings(ctx, p, scalar_subst, place_bindings, efacts))
+                    .collect(),
+            ),
+            Ip::Or(ps) => Ip::Or(
+                ps.iter()
+                    .map(|p| self.resolve_ip_with_bindings(ctx, p, scalar_subst, place_bindings, efacts))
+                    .collect(),
+            ),
+            Ip::Not(p) => Ip::Not(Box::new(self.resolve_ip_with_bindings(
+                ctx,
+                p,
+                scalar_subst,
+                place_bindings,
+                efacts,
+            ))),
+            Ip::NoOvf(op, l, r, w, s) => Ip::NoOvf(
+                *op,
+                self.resolve_ix_with_bindings(ctx, l, scalar_subst, place_bindings, efacts),
+                self.resolve_ix_with_bindings(ctx, r, scalar_subst, place_bindings, efacts),
+                *w,
+                *s,
+            ),
+        }
+    }
+
+    fn ip_has_field_ix(ip: &Ip) -> bool {
+        fn ix_has(ix: &Ix) -> bool {
+            match ix {
+                Ix::Field(_) => true,
+                Ix::BinOp(_, l, r, _) => ix_has(l) || ix_has(r),
+                Ix::UnOp(_, a, _) | Ix::Cast(_, a, _, _) => ix_has(a),
+                _ => false,
+            }
+        }
+        match ip {
+            Ip::Bool(_) => false,
+            Ip::Cmp(_, l, r, _) | Ip::NoOvf(_, l, r, _, _) => ix_has(l) || ix_has(r),
+            Ip::Not(p) => Self::ip_has_field_ix(p),
+            Ip::And(ps) | Ip::Or(ps) => ps.iter().any(Self::ip_has_field_ix),
+        }
+    }
+
+    /// Open a clean struct place into `ctx.struct_places` so its `#:invariant` fields
+    /// (both direct scalar fields and nested `(field sub f)` paths) share canonical SMT variables.
+    fn open_struct_place(
+        &mut self,
+        ctx: &mut OblCtx,
+        pk: &StructPlaceKey,
+        sref: &KRef,
+        targs: &[Type],
+    ) {
+        if ctx.struct_places.contains_key(pk) {
+            return;
+        }
+        let Some((_, sdecl)) = self.env.lookup_struct(sref) else {
+            return;
+        };
+        let Some(ref inv) = sdecl.invariant else {
+            return;
+        };
+        let inv = inv.clone();
+        let inv_fields = sdecl.invariant_fields();
+        let mut tenv = HashMap::new();
+        for (tv, ta) in sdecl.forall.iter().zip(targs.iter()) {
+            tenv.insert(tv.clone(), ta.clone());
+        }
+        let fields_copy: Vec<(String, Type)> = sdecl
+            .fields
+            .iter()
+            .filter(|f| inv_fields.contains(&f.name))
+            .map(|f| (f.name.clone(), f.ty.subst_types(&tenv)))
+            .collect();
+        let mut field_ix = HashMap::new();
+        let mut place_bindings: HashMap<String, PlaceBinding<'_>> = HashMap::new();
+        for (fname, fty) in fields_copy {
+            match fty {
+                Type::Int(w, signed) => {
+                    let vn = self.next_id(&format!("sf_{}", fname));
+                    ctx.vars.insert(vn.clone(), (w, signed));
+                    field_ix.insert(fname, Ix::Var(vn, w, signed));
+                }
+                Type::Struct(_, _) => {
+                    place_bindings.insert(
+                        fname.clone(),
+                        PlaceBinding::Place(StructPlaceKey::Field(Box::new(pk.clone()), fname)),
+                    );
+                }
+                _ => {}
+            }
+        }
+        // Insert placeholder BEFORE resolving nested `Ix::Field`s to prevent re-entrancy.
+        ctx.struct_places.insert(
+            pk.clone(),
+            StructPlaceState {
+                struct_ref: sref.clone(),
+                type_args: targs.to_vec(),
+                field_ix: field_ix.clone(),
+                opened_fact: Ip::Bool(true),
+                dirty: false,
+                dirty_loc: Loc::unknown(),
+            },
+        );
+        let inv_t = if tenv.is_empty() {
+            inv
+        } else {
+            inv.subst_types(&tenv)
+        };
+        let mut ef = Vec::new();
+        let resolved = self.resolve_ip_with_bindings(ctx, &inv_t, &field_ix, &place_bindings, &mut ef);
+        let opened_fact = self.fold_const_ip_sizeof(&resolved);
+        ctx.facts.extend(ef);
+        ctx.facts.push(opened_fact.clone());
+        if let Some(st) = ctx.struct_places.get_mut(pk) {
+            st.opened_fact = opened_fact;
+        }
+    }
+
+    fn flush_struct_place(&mut self, ctx: &mut OblCtx, pk: &StructPlaceKey, use_loc: &Loc) {
+        let Some(st) = ctx.struct_places.get_mut(pk) else {
+            return;
+        };
+        if !st.dirty {
+            return;
+        }
+        st.dirty = false;
+        let sref = st.struct_ref.clone();
+        let targs = st.type_args.clone();
+        let field_ix = st.field_ix.clone();
+        let obl_loc = if st.dirty_loc.line > 0 {
+            st.dirty_loc.clone()
+        } else {
+            use_loc.clone()
+        };
+        let Some((_, sdecl)) = self.env.lookup_struct(&sref) else {
+            return;
+        };
+        let Some(ref inv) = sdecl.invariant else {
+            return;
+        };
+        let sname = sdecl.name.clone();
+        let inv_fields = sdecl.invariant_fields();
+        let mut tenv = HashMap::new();
+        for (tv, ta) in sdecl.forall.iter().zip(targs.iter()) {
+            tenv.insert(tv.clone(), ta.clone());
+        }
+        let mut place_bindings: HashMap<String, PlaceBinding<'_>> = HashMap::new();
+        for f in &sdecl.fields {
+            if inv_fields.contains(&f.name) && matches!(f.ty.subst_types(&tenv), Type::Struct(_, _)) {
+                place_bindings.insert(
+                    f.name.clone(),
+                    PlaceBinding::Place(StructPlaceKey::Field(Box::new(pk.clone()), f.name.clone())),
+                );
+            }
+        }
+        let inv_t = if tenv.is_empty() {
+            inv.clone()
+        } else {
+            inv.subst_types(&tenv)
+        };
+        let mut ef = Vec::new();
+        let resolved = self.resolve_ip_with_bindings(ctx, &inv_t, &field_ix, &place_bindings, &mut ef);
+        let goal = self.fold_const_ip_sizeof(&resolved);
+        self.emit_obl(
+            ctx,
+            goal,
+            format!("struct invariant (#:invariant) of `{}` preserved", sname),
+            &obl_loc,
+            ef,
+        );
+    }
+
+    fn flush_matching_places<F>(&mut self, ctx: &mut OblCtx, use_loc: &Loc, pred: F)
+    where
+        F: Fn(&StructPlaceKey) -> bool,
+    {
+        let mut keys: Vec<StructPlaceKey> = ctx
+            .struct_places
+            .iter()
+            .filter(|(k, st)| st.dirty && pred(k))
+            .map(|(k, _)| k.clone())
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        keys.sort_by_key(|k| k.sort_key());
+        for k in keys {
+            self.flush_struct_place(ctx, &k, use_loc);
+        }
+    }
+
+    fn flush_subplaces(&mut self, ctx: &mut OblCtx, target: &StructPlaceKey, use_loc: &Loc) {
+        self.flush_matching_places(ctx, use_loc, |k| target.is_prefix_of(k));
+    }
+
+    fn flush_overlapping(&mut self, ctx: &mut OblCtx, target: &StructPlaceKey, use_loc: &Loc) {
+        self.flush_matching_places(ctx, use_loc, |k| target.overlaps(k));
+    }
+
+    fn flush_root(&mut self, ctx: &mut OblCtx, root: &str, use_loc: &Loc) {
+        self.flush_matching_places(ctx, use_loc, |k| k.root() == root);
+    }
+
+    fn flush_all_dirty(&mut self, ctx: &mut OblCtx, use_loc: &Loc) {
+        self.flush_matching_places(ctx, use_loc, |_| true);
+    }
+
+    fn emit_struct_make_invariant(
+        &mut self,
+        ctx: &mut OblCtx,
+        sref: &KRef,
+        targs: &[Type],
+        field_exprs: &[Expr],
+        loc: &Loc,
+    ) {
+        let Some((_, sdecl)) = self.env.lookup_struct(sref) else {
+            return;
+        };
+        let Some(ref inv) = sdecl.invariant else {
+            return;
+        };
+        let inv = inv.clone();
+        let sname = sdecl.name.clone();
+        let inv_fields = sdecl.invariant_fields();
+        let mut tenv = HashMap::new();
+        for (tv, ta) in sdecl.forall.iter().zip(targs.iter()) {
+            tenv.insert(tv.clone(), ta.clone());
+        }
+        let field_specs: Vec<(String, Type)> = sdecl
+            .fields
+            .iter()
+            .map(|f| (f.name.clone(), f.ty.subst_types(&tenv)))
+            .collect();
+        let mut subst = HashMap::new();
+        let mut place_bindings: HashMap<String, PlaceBinding<'_>> = HashMap::new();
+        let mut efacts = Vec::new();
+        for ((fname, fty), fe) in field_specs.iter().zip(field_exprs.iter()) {
+            if inv_fields.contains(fname) {
+                if fty.is_int() {
+                    let (fix, ex, ef) = self.expr_to_ix_or_fresh(fe, ctx, None, 0);
+                    for (vn, w, s) in ex {
+                        ctx.vars.insert(vn, (w, s));
+                    }
+                    subst.insert(fname.clone(), fix);
+                    efacts.extend(ef);
+                } else if matches!(fty, Type::Struct(_, _)) {
+                    place_bindings.insert(fname.clone(), PlaceBinding::Expr(fe));
+                }
+            }
+        }
+        let inv_t = if tenv.is_empty() {
+            inv
+        } else {
+            inv.subst_types(&tenv)
+        };
+        let resolved = self.resolve_ip_with_bindings(ctx, &inv_t, &subst, &place_bindings, &mut efacts);
+        let goal = self.fold_const_ip_sizeof(&resolved);
+        self.emit_obl(
+            ctx,
+            goal,
+            format!("struct invariant (#:invariant) of `{}` on construction", sname),
+            loc,
+            efacts,
+        );
+    }
+
+    fn emit_zero_init_struct_invariants(
+        &mut self,
+        ctx: &mut OblCtx,
+        ty: &Type,
+        global_name: &str,
+        loc: &Loc,
+        vis: &mut HashSet<KRef>,
+    ) {
+        match ty {
+            Type::Array(elem, n) if *n > 0 => {
+                self.emit_zero_init_struct_invariants(ctx, elem, global_name, loc, vis);
+            }
+            Type::Struct(sref, targs) => {
+                let Some((cref, sdecl)) = self.env.lookup_struct(sref) else {
+                    return;
+                };
+                if !vis.insert(cref) {
+                    return;
+                }
+                let sdecl = sdecl.clone();
+                let mut tenv = HashMap::new();
+                for (tv, ta) in sdecl.forall.iter().zip(targs.iter()) {
+                    tenv.insert(tv.clone(), ta.clone());
+                }
+                if let Some(ref inv) = sdecl.invariant {
+                    let inv_fields = sdecl.invariant_fields();
+                    let mut subst = HashMap::new();
+                    let mut place_bindings = HashMap::new();
+                    for f in &sdecl.fields {
+                        if inv_fields.contains(&f.name) {
+                            match f.ty.subst_types(&tenv) {
+                                Type::Int(w, _) => {
+                                    subst.insert(f.name.clone(), Ix::Lit(0, w));
+                                }
+                                Type::Struct(_, _) => {
+                                    place_bindings.insert(f.name.clone(), PlaceBinding::ZeroInit);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    let inv_t = if tenv.is_empty() {
+                        inv.clone()
+                    } else {
+                        inv.subst_types(&tenv)
+                    };
+                    let mut ef = Vec::new();
+                    let resolved = self.resolve_ip_with_bindings(ctx, &inv_t, &subst, &place_bindings, &mut ef);
+                    let goal = self.fold_const_ip_sizeof(&resolved);
+                    self.emit_obl(
+                        ctx,
+                        goal,
+                        format!(
+                            "struct invariant (#:invariant) of `{}` on zero-initialized global `{}`",
+                            sdecl.name, global_name
+                        ),
+                        loc,
+                        ef,
+                    );
+                }
+                for f in &sdecl.fields {
+                    let fty = f.ty.subst_types(&tenv);
+                    self.emit_zero_init_struct_invariants(ctx, &fty, global_name, loc, vis);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn type_invariant_structs(&self, ty: &Type, vis: &mut HashSet<KRef>, out: &mut Vec<String>) {
+        match ty {
+            Type::Array(e, _)
+            | Type::Slice(e, _)
+            | Type::Ptr(e)
+            | Type::Box(e)
+            | Type::Shared(e)
+            | Type::In(_, e)
+            | Type::AtomicPtr(e)
+            | Type::MaybeUninit(e) => self.type_invariant_structs(e, vis, out),
+            Type::Struct(sref, targs) => {
+                if let Some((cref, sdecl)) = self.env.lookup_struct(sref) {
+                    if vis.insert(cref) {
+                        if sdecl.invariant.is_some() {
+                            out.push(sdecl.name.clone());
+                        }
+                        let mut tenv = HashMap::new();
+                        for (tv, ta) in sdecl.forall.iter().zip(targs.iter()) {
+                            tenv.insert(tv.clone(), ta.clone());
+                        }
+                        for f in &sdecl.fields {
+                            self.type_invariant_structs(&f.ty.subst_types(&tenv), vis, out);
+                        }
+                    }
+                }
+            }
+            Type::Union(uref, targs) => {
+                if let Some((cref, udecl)) = self.env.lookup_union(uref) {
+                    if vis.insert(cref) {
+                        let mut tenv = HashMap::new();
+                        for (tv, ta) in udecl.forall.iter().zip(targs.iter()) {
+                            tenv.insert(tv.clone(), ta.clone());
+                        }
+                        for v in &udecl.variants {
+                            for f in &v.fields {
+                                self.type_invariant_structs(&f.ty.subst_types(&tenv), vis, out);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn fold_const_ix_sizeof(&self, ix: &Ix) -> Ix {
@@ -393,7 +1621,12 @@ impl<'a> OblGen<'a> {
         (subst, extras, efacts)
     }
 
-    fn expr_to_ix(&self, e: &Expr, immut: &HashMap<String, (u32, bool)>) -> Option<Ix> {
+    fn expr_to_ix(
+        &self,
+        e: &Expr,
+        immut: &HashMap<String, (u32, bool)>,
+        place_ctx: Option<&OblCtx>,
+    ) -> Option<Ix> {
         match &e.kind {
             ExprKind::Int(v) => {
                 if let Type::Int(w, _) = e.ty_ref() {
@@ -420,6 +1653,18 @@ impl<'a> OblGen<'a> {
                 }
                 None
             }
+            ExprKind::Field { target, field_name } => {
+                if let Some(pctx) = place_ctx {
+                    if let Some(pk) = pctx.place_key(target) {
+                        if let Some(st) = pctx.struct_places.get(&pk) {
+                            if let Some(ix) = st.field_ix.get(field_name) {
+                                return Some(ix.clone());
+                            }
+                        }
+                    }
+                }
+                None
+            }
             ExprKind::SizeOf(ty) => Some(Ix::SizeOf(Box::new(ty.clone()))),
             ExprKind::Prim { op, type_arg, args, .. } => {
                 let ty = e.ty_ref();
@@ -437,8 +1682,8 @@ impl<'a> OblGen<'a> {
                             _ => None,
                         };
                         if let Some(binop) = iop {
-                            let ax = self.expr_to_ix(&args[0], immut)?;
-                            let bx = self.expr_to_ix(&args[1], immut)?;
+                            let ax = self.expr_to_ix(&args[0], immut, place_ctx)?;
+                            let bx = self.expr_to_ix(&args[1], immut, place_ctx)?;
                             return Some(Ix::BinOp(binop, Box::new(ax), Box::new(bx), w));
                         }
                     }
@@ -446,7 +1691,7 @@ impl<'a> OblGen<'a> {
                     match op.as_str() {
                         "bitnot" | "neg" => {
                             if let Type::Int(w, _) = *ty {
-                                let ax = self.expr_to_ix(&args[0], immut)?;
+                                let ax = self.expr_to_ix(&args[0], immut, place_ctx)?;
                                 let uop = if op == "bitnot" {
                                     IxUnOp::BitNot
                                 } else {
@@ -459,7 +1704,7 @@ impl<'a> OblGen<'a> {
                             if let (Some(Type::Int(to_w, _)), Type::Int(from_w, _)) =
                                 (type_arg, args[0].ty_ref())
                             {
-                                let ax = self.expr_to_ix(&args[0], immut)?;
+                                let ax = self.expr_to_ix(&args[0], immut, place_ctx)?;
                                 let cop = match op.as_str() {
                                     "zext" => IxCastOp::Zext,
                                     "sext" => IxCastOp::Sext,
@@ -477,17 +1722,24 @@ impl<'a> OblGen<'a> {
         }
     }
 
-    fn expr_to_ip_true(&self, e: &Expr, immut: &HashMap<String, (u32, bool)>) -> Vec<Ip> {
+    fn expr_to_ip_true(
+        &self,
+        e: &Expr,
+        immut: &HashMap<String, (u32, bool)>,
+        place_ctx: Option<&OblCtx>,
+    ) -> Vec<Ip> {
         match &e.kind {
             ExprKind::Bool(true) => Vec::new(),
             ExprKind::Bool(false) => vec![Ip::Bool(false)],
             ExprKind::Prim { op, args, .. } => match op.as_str() {
-                "likely" | "unlikely" if args.len() == 1 => self.expr_to_ip_true(&args[0], immut),
+                "likely" | "unlikely" if args.len() == 1 => {
+                    self.expr_to_ip_true(&args[0], immut, place_ctx)
+                }
                 "cpu-has?" => cpu_has_expr_to_ip(e).into_iter().collect(),
                 "=" | "!=" | "<" | "<=" | ">" | ">=" if args.len() == 2 => {
                     if let (Some(ax), Some(bx), Type::Int(_, s)) = (
-                        self.expr_to_ix(&args[0], immut),
-                        self.expr_to_ix(&args[1], immut),
+                        self.expr_to_ix(&args[0], immut, place_ctx),
+                        self.expr_to_ix(&args[1], immut, place_ctx),
                         args[0].ty_ref(),
                     ) {
                         let cop = match op.as_str() {
@@ -505,33 +1757,42 @@ impl<'a> OblGen<'a> {
                 }
                 "and" => args
                     .iter()
-                    .flat_map(|a| self.expr_to_ip_true(a, immut))
+                    .flat_map(|a| self.expr_to_ip_true(a, immut, place_ctx))
                     .collect(),
                 "or" => {
-                    let parts: Option<Vec<Ip>> =
-                        args.iter().map(|a| self.expr_to_ip_exact(a, immut)).collect();
+                    let parts: Option<Vec<Ip>> = args
+                        .iter()
+                        .map(|a| self.expr_to_ip_exact(a, immut, place_ctx))
+                        .collect();
                     parts.map(|ps| vec![Ip::Or(ps)]).unwrap_or_default()
                 }
-                "not" if args.len() == 1 => self.expr_to_ip_false(&args[0], immut),
+                "not" if args.len() == 1 => self.expr_to_ip_false(&args[0], immut, place_ctx),
                 _ => Vec::new(),
             },
             _ => Vec::new(),
         }
     }
 
-    fn expr_to_ip_false(&self, e: &Expr, immut: &HashMap<String, (u32, bool)>) -> Vec<Ip> {
+    fn expr_to_ip_false(
+        &self,
+        e: &Expr,
+        immut: &HashMap<String, (u32, bool)>,
+        place_ctx: Option<&OblCtx>,
+    ) -> Vec<Ip> {
         match &e.kind {
             ExprKind::Bool(true) => vec![Ip::Bool(false)],
             ExprKind::Bool(false) => Vec::new(),
             ExprKind::Prim { op, args, .. } => match op.as_str() {
-                "likely" | "unlikely" if args.len() == 1 => self.expr_to_ip_false(&args[0], immut),
+                "likely" | "unlikely" if args.len() == 1 => {
+                    self.expr_to_ip_false(&args[0], immut, place_ctx)
+                }
                 "cpu-has?" => cpu_has_expr_to_ip(e)
                     .map(|p| vec![Ip::Not(Box::new(p))])
                     .unwrap_or_default(),
                 "=" | "!=" | "<" | "<=" | ">" | ">=" if args.len() == 2 => {
                     if let (Some(ax), Some(bx), Type::Int(_, s)) = (
-                        self.expr_to_ix(&args[0], immut),
-                        self.expr_to_ix(&args[1], immut),
+                        self.expr_to_ix(&args[0], immut, place_ctx),
+                        self.expr_to_ix(&args[1], immut, place_ctx),
                         args[0].ty_ref(),
                     ) {
                         let cop = match op.as_str() {
@@ -549,31 +1810,40 @@ impl<'a> OblGen<'a> {
                 }
                 "or" => args
                     .iter()
-                    .flat_map(|a| self.expr_to_ip_false(a, immut))
+                    .flat_map(|a| self.expr_to_ip_false(a, immut, place_ctx))
                     .collect(),
                 "and" => {
-                    let parts: Option<Vec<Ip>> =
-                        args.iter().map(|a| self.expr_to_ip_exact(a, immut)).collect();
+                    let parts: Option<Vec<Ip>> = args
+                        .iter()
+                        .map(|a| self.expr_to_ip_exact(a, immut, place_ctx))
+                        .collect();
                     parts
                         .map(|ps| vec![Ip::Not(Box::new(Ip::And(ps)))])
                         .unwrap_or_default()
                 }
-                "not" if args.len() == 1 => self.expr_to_ip_true(&args[0], immut),
+                "not" if args.len() == 1 => self.expr_to_ip_true(&args[0], immut, place_ctx),
                 _ => Vec::new(),
             },
             _ => Vec::new(),
         }
     }
 
-    fn expr_to_ip_exact(&self, e: &Expr, immut: &HashMap<String, (u32, bool)>) -> Option<Ip> {
+    fn expr_to_ip_exact(
+        &self,
+        e: &Expr,
+        immut: &HashMap<String, (u32, bool)>,
+        place_ctx: Option<&OblCtx>,
+    ) -> Option<Ip> {
         match &e.kind {
             ExprKind::Bool(v) => Some(Ip::Bool(*v)),
             ExprKind::Prim { op, args, .. } => match op.as_str() {
-                "likely" | "unlikely" if args.len() == 1 => self.expr_to_ip_exact(&args[0], immut),
+                "likely" | "unlikely" if args.len() == 1 => {
+                    self.expr_to_ip_exact(&args[0], immut, place_ctx)
+                }
                 "cpu-has?" => cpu_has_expr_to_ip(e),
                 "=" | "!=" | "<" | "<=" | ">" | ">=" if args.len() == 2 => {
-                    let ax = self.expr_to_ix(&args[0], immut)?;
-                    let bx = self.expr_to_ix(&args[1], immut)?;
+                    let ax = self.expr_to_ix(&args[0], immut, place_ctx)?;
+                    let bx = self.expr_to_ix(&args[1], immut, place_ctx)?;
                     let Type::Int(_, s) = *args[0].ty_ref() else {
                         return None;
                     };
@@ -588,17 +1858,21 @@ impl<'a> OblGen<'a> {
                     Some(Ip::Cmp(cop, ax, bx, s))
                 }
                 "and" => {
-                    let ps: Option<Vec<Ip>> =
-                        args.iter().map(|a| self.expr_to_ip_exact(a, immut)).collect();
+                    let ps: Option<Vec<Ip>> = args
+                        .iter()
+                        .map(|a| self.expr_to_ip_exact(a, immut, place_ctx))
+                        .collect();
                     ps.map(Ip::And)
                 }
                 "or" => {
-                    let ps: Option<Vec<Ip>> =
-                        args.iter().map(|a| self.expr_to_ip_exact(a, immut)).collect();
+                    let ps: Option<Vec<Ip>> = args
+                        .iter()
+                        .map(|a| self.expr_to_ip_exact(a, immut, place_ctx))
+                        .collect();
                     ps.map(Ip::Or)
                 }
                 "not" if args.len() == 1 => self
-                    .expr_to_ip_exact(&args[0], immut)
+                    .expr_to_ip_exact(&args[0], immut, place_ctx)
                     .map(|p| Ip::Not(Box::new(p))),
                 _ => None,
             },
@@ -734,7 +2008,7 @@ impl<'a> OblGen<'a> {
                 if s {
                     out.push(Ip::Cmp(IxCmpOp::Ge, res_ix.clone(), Ix::Lit(0, w), true));
                 }
-                if let Some(x_ix) = self.expr_to_ix(&args[0], &ctx.immut_vars) {
+                if let Some(x_ix) = self.expr_to_ix(&args[0], &ctx.immut_vars, Some(ctx)) {
                     let k = if s {
                         w
                     } else {
@@ -753,7 +2027,7 @@ impl<'a> OblGen<'a> {
                 if s {
                     out.push(Ip::Cmp(IxCmpOp::Ge, res_ix.clone(), Ix::Lit(0, w), true));
                 }
-                if let Some(x_ix) = self.expr_to_ix(&args[0], &ctx.immut_vars) {
+                if let Some(x_ix) = self.expr_to_ix(&args[0], &ctx.immut_vars, Some(ctx)) {
                     out.push(Ip::Or(vec![
                         Ip::Cmp(IxCmpOp::Eq, x_ix, Ix::Lit(0, w), false),
                         Ip::Cmp(IxCmpOp::Lt, res_ix.clone(), Ix::Lit(w as i128, w), s),
@@ -763,7 +2037,7 @@ impl<'a> OblGen<'a> {
             }
             "rem" if args.len() == 2 => {
                 if let Type::Int(w, false) = *ty {
-                    if let Some(b_ix) = self.expr_to_ix(&args[1], &ctx.immut_vars) {
+                    if let Some(b_ix) = self.expr_to_ix(&args[1], &ctx.immut_vars, Some(ctx)) {
                         return vec![Ip::Or(vec![
                             Ip::Cmp(IxCmpOp::Eq, b_ix.clone(), Ix::Lit(0, w), false),
                             Ip::Cmp(IxCmpOp::Lt, res_ix.clone(), b_ix, false),
@@ -775,8 +2049,8 @@ impl<'a> OblGen<'a> {
             "/" if args.len() == 2 => {
                 if let Type::Int(w, false) = *ty {
                     if let (Some(a_ix), Some(b_ix)) = (
-                        self.expr_to_ix(&args[0], &ctx.immut_vars),
-                        self.expr_to_ix(&args[1], &ctx.immut_vars),
+                        self.expr_to_ix(&args[0], &ctx.immut_vars, Some(ctx)),
+                        self.expr_to_ix(&args[1], &ctx.immut_vars, Some(ctx)),
                     ) {
                         return vec![Ip::Or(vec![
                             Ip::Cmp(IxCmpOp::Eq, b_ix, Ix::Lit(0, w), false),
@@ -814,6 +2088,763 @@ impl<'a> OblGen<'a> {
         (subst, extras, efacts)
     }
 
+    fn lookup_expr_field_ix(
+        &mut self,
+        e: &Expr,
+        fields: &[String],
+        w: u32,
+        signed: bool,
+        ctx: &OblCtx,
+    ) -> (Ix, Vec<(String, u32, bool)>, Vec<Ip>) {
+        if fields.is_empty() {
+            return self.expr_to_ix_or_fresh(e, ctx, None, 0);
+        }
+        if let Some(base_pk) = ctx.place_key(e) {
+            let parent_pk = base_pk.append_fields(&fields[..fields.len() - 1]);
+            let leaf = &fields[fields.len() - 1];
+            if let Some(st) = ctx.struct_places.get(&parent_pk) {
+                if let Some(ix) = st.field_ix.get(leaf) {
+                    return (ix.clone(), Vec::new(), Vec::new());
+                }
+            }
+        }
+        match &e.kind {
+            ExprKind::StructMake {
+                struct_ref,
+                field_exprs,
+                ..
+            } => {
+                let fidx = self
+                    .env
+                    .lookup_struct(struct_ref)
+                    .and_then(|(_, sd)| sd.fields.iter().position(|f| f.name == fields[0]));
+                if let Some(idx) = fidx {
+                    if let Some(fe) = field_exprs.get(idx) {
+                        return self.lookup_expr_field_ix(fe, &fields[1..], w, signed, ctx);
+                    }
+                }
+            }
+            ExprKind::Field { target, field_name } => {
+                let mut combined = Vec::with_capacity(1 + fields.len());
+                combined.push(field_name.clone());
+                combined.extend(fields.iter().cloned());
+                return self.lookup_expr_field_ix(target, &combined, w, signed, ctx);
+            }
+            _ => {}
+        }
+        let vn = self.next_id(&format!("sf_{}", fields.last().unwrap()));
+        (Ix::Var(vn.clone(), w, signed), vec![(vn, w, signed)], Vec::new())
+    }
+
+    fn resolve_ix_readonly(
+        &mut self,
+        ix: &Ix,
+        scalar_subst: &HashMap<String, Ix>,
+        arg_exprs: &HashMap<String, &Expr>,
+        ctx: &OblCtx,
+        extras: &mut Vec<(String, u32, bool)>,
+        efacts: &mut Vec<Ip>,
+    ) -> Ix {
+        match ix {
+            Ix::Var(n, _, _) => scalar_subst.get(n).cloned().unwrap_or_else(|| ix.clone()),
+            Ix::Field(f) => {
+                if let Some(&arg_e) = arg_exprs.get(&f.root) {
+                    let (rix, ex, ef) =
+                        self.lookup_expr_field_ix(arg_e, &f.fields, f.width, f.signed, ctx);
+                    extras.extend(ex);
+                    efacts.extend(ef);
+                    rix
+                } else {
+                    let base_pk = ctx.place_key_for_name(&f.root);
+                    let parent_pk = base_pk.append_fields(&f.fields[..f.fields.len() - 1]);
+                    let leaf = &f.fields[f.fields.len() - 1];
+                    if let Some(st) = ctx.struct_places.get(&parent_pk) {
+                        if let Some(found) = st.field_ix.get(leaf) {
+                            return found.clone();
+                        }
+                    }
+                    let vn = self.next_id(&format!("sf_{}", leaf));
+                    extras.push((vn.clone(), f.width, f.signed));
+                    Ix::Var(vn, f.width, f.signed)
+                }
+            }
+            Ix::BinOp(op, l, r, w) => Ix::BinOp(
+                *op,
+                Box::new(self.resolve_ix_readonly(l, scalar_subst, arg_exprs, ctx, extras, efacts)),
+                Box::new(self.resolve_ix_readonly(r, scalar_subst, arg_exprs, ctx, extras, efacts)),
+                *w,
+            ),
+            Ix::UnOp(op, a, w) => Ix::UnOp(
+                *op,
+                Box::new(self.resolve_ix_readonly(a, scalar_subst, arg_exprs, ctx, extras, efacts)),
+                *w,
+            ),
+            Ix::Cast(op, a, fw, tw) => Ix::Cast(
+                *op,
+                Box::new(self.resolve_ix_readonly(a, scalar_subst, arg_exprs, ctx, extras, efacts)),
+                *fw,
+                *tw,
+            ),
+            Ix::Lit(_, _) | Ix::SizeOf(_) => ix.clone(),
+        }
+    }
+
+    fn resolve_ip_readonly(
+        &mut self,
+        ip: &Ip,
+        scalar_subst: &HashMap<String, Ix>,
+        arg_exprs: &HashMap<String, &Expr>,
+        ctx: &OblCtx,
+        extras: &mut Vec<(String, u32, bool)>,
+        efacts: &mut Vec<Ip>,
+    ) -> Ip {
+        match ip {
+            Ip::Bool(b) => Ip::Bool(*b),
+            Ip::Cmp(op, l, r, s) => Ip::Cmp(
+                *op,
+                self.resolve_ix_readonly(l, scalar_subst, arg_exprs, ctx, extras, efacts),
+                self.resolve_ix_readonly(r, scalar_subst, arg_exprs, ctx, extras, efacts),
+                *s,
+            ),
+            Ip::And(ps) => Ip::And(
+                ps.iter()
+                    .map(|p| self.resolve_ip_readonly(p, scalar_subst, arg_exprs, ctx, extras, efacts))
+                    .collect(),
+            ),
+            Ip::Or(ps) => Ip::Or(
+                ps.iter()
+                    .map(|p| self.resolve_ip_readonly(p, scalar_subst, arg_exprs, ctx, extras, efacts))
+                    .collect(),
+            ),
+            Ip::Not(p) => Ip::Not(Box::new(
+                self.resolve_ip_readonly(p, scalar_subst, arg_exprs, ctx, extras, efacts),
+            )),
+            Ip::NoOvf(op, l, r, w, s) => Ip::NoOvf(
+                *op,
+                self.resolve_ix_readonly(l, scalar_subst, arg_exprs, ctx, extras, efacts),
+                self.resolve_ix_readonly(r, scalar_subst, arg_exprs, ctx, extras, efacts),
+                *w,
+                *s,
+            ),
+        }
+    }
+
+    fn preopen_ensures_arg_fields(
+        &mut self,
+        ctx: &mut OblCtx,
+        ensures: &[Ip],
+        params: &[KParam],
+        args: &[Expr],
+        skip_names: &HashSet<String>,
+    ) {
+        if ensures.is_empty() || !ensures.iter().any(Self::ip_has_field_ix) {
+            return;
+        }
+        fn collect_fields_ix(ix: &Ix, out: &mut Vec<(String, Vec<String>, u32, bool)>) {
+            match ix {
+                Ix::Field(f) => out.push((f.root.clone(), f.fields.clone(), f.width, f.signed)),
+                Ix::BinOp(_, l, r, _) => {
+                    collect_fields_ix(l, out);
+                    collect_fields_ix(r, out);
+                }
+                Ix::UnOp(_, a, _) | Ix::Cast(_, a, _, _) => collect_fields_ix(a, out),
+                _ => {}
+            }
+        }
+        fn collect_fields_ip(ip: &Ip, out: &mut Vec<(String, Vec<String>, u32, bool)>) {
+            match ip {
+                Ip::Bool(_) => {}
+                Ip::Cmp(_, l, r, _) | Ip::NoOvf(_, l, r, _, _) => {
+                    collect_fields_ix(l, out);
+                    collect_fields_ix(r, out);
+                }
+                Ip::Not(p) => collect_fields_ip(p, out),
+                Ip::And(ps) | Ip::Or(ps) => {
+                    for p in ps {
+                        collect_fields_ip(p, out);
+                    }
+                }
+            }
+        }
+        let mut fpaths = Vec::new();
+        for ens in ensures {
+            collect_fields_ip(ens, &mut fpaths);
+        }
+        for (root, fields, w, signed) in fpaths {
+            if skip_names.contains(&root) {
+                continue;
+            }
+            if let Some((_, arg)) = params.iter().zip(args.iter()).find(|(p, _)| p.name == root) {
+                if let Some(base_pk) = ctx.place_key(arg) {
+                    let parent_pk = base_pk.append_fields(&fields[..fields.len() - 1]);
+                    let leaf = &fields[fields.len() - 1];
+                    self.ensure_field_path_ix(ctx, &parent_pk, leaf, w, signed);
+                }
+            }
+        }
+    }
+
+    fn record_struct_make_fields(
+        &mut self,
+        e: &Expr,
+        pk: &StructPlaceKey,
+        ctx: &mut OblCtx,
+        arg_ctx: &OblCtx,
+        shadow_subst: &HashMap<String, Ix>,
+    ) {
+        let ExprKind::StructMake {
+            struct_ref,
+            type_args,
+            field_exprs,
+            ..
+        } = &e.kind
+        else {
+            return;
+        };
+        let Some((_, sdecl)) = self.env.lookup_struct(struct_ref) else {
+            return;
+        };
+        let mut tenv = HashMap::new();
+        for (tv, ta) in sdecl.forall.iter().zip(type_args.iter()) {
+            tenv.insert(tv.clone(), ta.clone());
+        }
+        let field_specs: Vec<(String, Type)> = sdecl
+            .fields
+            .iter()
+            .map(|f| (f.name.clone(), f.ty.subst_types(&tenv)))
+            .collect();
+        let mut field_ix = HashMap::new();
+        for ((fname, fty), fe) in field_specs.iter().zip(field_exprs.iter()) {
+            if fty.is_int() {
+                let (fix, ex, ef) = self.expr_to_ix_or_fresh(fe, arg_ctx, None, 0);
+                let fix2 = if shadow_subst.is_empty() {
+                    fix
+                } else {
+                    fix.subst_ix(shadow_subst)
+                };
+                for (vn, w, s) in ex {
+                    ctx.vars.insert(vn, (w, s));
+                }
+                for f in ef {
+                    ctx.facts.push(if shadow_subst.is_empty() {
+                        f
+                    } else {
+                        f.subst_ix(shadow_subst)
+                    });
+                }
+                field_ix.insert(fname.clone(), fix2);
+            } else if matches!(fty, Type::Struct(_, _)) {
+                let sub_pk = StructPlaceKey::Field(Box::new(pk.clone()), fname.clone());
+                if matches!(fe.kind, ExprKind::StructMake { .. }) {
+                    self.record_struct_make_fields(fe, &sub_pk, ctx, arg_ctx, shadow_subst);
+                } else if let Some(src_pk) = arg_ctx.place_key(fe) {
+                    // Copy already-known field bindings from the source sub-struct place
+                    let prefix_entries: Vec<(StructPlaceKey, StructPlaceState)> = arg_ctx
+                        .struct_places
+                        .iter()
+                        .filter(|(k, _)| src_pk.is_prefix_of(k))
+                        .map(|(k, st)| (k.clone(), st.clone()))
+                        .collect();
+                    let (_, src_parts) = src_pk.to_parts();
+                    for (k, mut st) in prefix_entries {
+                        let (_, k_parts) = k.to_parts();
+                        let tail = &k_parts[src_parts.len()..];
+                        let dst_k = sub_pk.append_fields(tail);
+                        if !shadow_subst.is_empty() {
+                            for ix in st.field_ix.values_mut() {
+                                *ix = ix.subst_ix(shadow_subst);
+                            }
+                            st.opened_fact = st.opened_fact.subst_ix(shadow_subst);
+                        }
+                        st.dirty = false;
+                        ctx.struct_places.insert(dst_k, st);
+                    }
+                }
+            }
+        }
+        if !field_ix.is_empty() {
+            if let Some(st) = ctx.struct_places.get_mut(pk) {
+                for (k, v) in field_ix {
+                    st.field_ix.insert(k, v);
+                }
+            } else {
+                ctx.struct_places.insert(
+                    pk.clone(),
+                    StructPlaceState {
+                        struct_ref: struct_ref.clone(),
+                        type_args: type_args.clone(),
+                        field_ix,
+                        opened_fact: Ip::Bool(true),
+                        dirty: false,
+                        dirty_loc: Loc::unknown(),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Resolve `#:ensures` of a struct-returning (or Unit-returning) call into `ctx`,
+    /// binding `"result"` to `StructPlaceKey::Var(bound_name)` when `bound_name` is provided.
+    fn apply_struct_call_ensures(
+        &mut self,
+        call_expr: &Expr,
+        bound_name: &str,
+        ctx: &mut OblCtx,
+        arg_ctx: &OblCtx,
+        shadow_subst: &HashMap<String, Ix>,
+    ) {
+        let (ghosts, params, ensures, tenv, gargs, args): (
+            Vec<KGhost>,
+            Vec<KParam>,
+            Vec<Ip>,
+            HashMap<String, Type>,
+            &[Ix],
+            &[Expr],
+        ) = match &call_expr.kind {
+            ExprKind::Call {
+                callee: Callee::TopLevel(cref),
+                type_args,
+                ghost_args,
+                args,
+            } => {
+                let Some((_, decl)) = self.env.lookup_fn(cref) else {
+                    return;
+                };
+                if decl.ensures().is_empty() {
+                    return;
+                }
+                let tenv = Self::build_fn_tenv(&decl, type_args);
+                (
+                    decl.ghosts().to_vec(),
+                    decl.params().to_vec(),
+                    decl.ensures().to_vec(),
+                    tenv,
+                    ghost_args.as_slice(),
+                    args.as_slice(),
+                )
+            }
+            ExprKind::TailCall {
+                callee: cref,
+                type_args,
+                args,
+            } => {
+                let Some((_, decl)) = self.env.lookup_fn(cref) else {
+                    return;
+                };
+                if decl.ensures().is_empty() {
+                    return;
+                }
+                let tenv = Self::build_fn_tenv(&decl, type_args);
+                (
+                    decl.ghosts().to_vec(),
+                    decl.params().to_vec(),
+                    decl.ensures().to_vec(),
+                    tenv,
+                    &[],
+                    args.as_slice(),
+                )
+            }
+            ExprKind::Dispatch { table, args, .. } => {
+                let Some((_, dt)) = self.env.lookup_dispatch_table(table) else {
+                    return;
+                };
+                if dt.ensures.is_empty() {
+                    return;
+                }
+                (
+                    Vec::new(),
+                    dt.params.clone(),
+                    dt.ensures.clone(),
+                    HashMap::new(),
+                    &[],
+                    args.as_slice(),
+                )
+            }
+            _ => return,
+        };
+        let (mut subst, ex, ef) = self.build_params_subst(&ghosts, &params, gargs, args, arg_ctx);
+        for (vn, w, s) in ex {
+            ctx.vars.insert(vn, (w, s));
+        }
+        if !shadow_subst.is_empty() {
+            for ix in subst.values_mut() {
+                *ix = ix.subst_ix(shadow_subst);
+            }
+        }
+        for f in ef {
+            ctx.facts.push(if shadow_subst.is_empty() {
+                f
+            } else {
+                f.subst_ix(shadow_subst)
+            });
+        }
+        let mut arg_exprs: HashMap<String, &Expr> = HashMap::new();
+        for (p, a) in params.iter().zip(args.iter()) {
+            let pty = if tenv.is_empty() {
+                p.ty.clone()
+            } else {
+                p.ty.subst_types(&tenv)
+            };
+            if matches!(pty, Type::Struct(_, _)) {
+                arg_exprs.insert(p.name.clone(), a);
+            }
+        }
+        // First resolve non-result `Ix::Field`s against pre-shadow `arg_ctx`,
+        // then resolve `result` `Ix::Field`s against post-binding `&mut ctx`.
+        let mut res_pb: HashMap<String, PlaceBinding<'_>> = HashMap::new();
+        res_pb.insert(
+            "result".to_string(),
+            PlaceBinding::Place(StructPlaceKey::Var(bound_name.to_string())),
+        );
+        let empty_s = HashMap::new();
+        for ens in &ensures {
+            let ens_t = if tenv.is_empty() {
+                ens.clone()
+            } else {
+                ens.subst_types(&tenv)
+            };
+            // Resolve arg fields & scalars first (skipping `result` fields via custom pass)
+            let ens_args = self.resolve_ip_args_leaving_result(&ens_t, &subst, &arg_exprs, arg_ctx, shadow_subst, ctx);
+            let mut res_ef = Vec::new();
+            let ens_final = self.resolve_ip_with_bindings(ctx, &ens_args, &empty_s, &res_pb, &mut res_ef);
+            ctx.facts.extend(res_ef);
+            ctx.facts.push(self.fold_const_ip_sizeof(&ens_final));
+        }
+    }
+
+    fn resolve_ix_args_leaving_result(
+        &mut self,
+        ix: &Ix,
+        scalar_subst: &HashMap<String, Ix>,
+        arg_exprs: &HashMap<String, &Expr>,
+        arg_ctx: &OblCtx,
+        shadow_subst: &HashMap<String, Ix>,
+        dst_ctx: &mut OblCtx,
+    ) -> Ix {
+        match ix {
+            Ix::Var(n, _, _) => scalar_subst.get(n).cloned().unwrap_or_else(|| ix.clone()),
+            Ix::Field(f) => {
+                if f.root == "result" {
+                    ix.clone()
+                } else if let Some(&arg_e) = arg_exprs.get(&f.root) {
+                    let (rix, ex, ef) =
+                        self.lookup_expr_field_ix(arg_e, &f.fields, f.width, f.signed, arg_ctx);
+                    for (vn, vw, vs) in ex {
+                        dst_ctx.vars.insert(vn, (vw, vs));
+                    }
+                    for fl in ef {
+                        dst_ctx.facts.push(if shadow_subst.is_empty() {
+                            fl
+                        } else {
+                            fl.subst_ix(shadow_subst)
+                        });
+                    }
+                    if shadow_subst.is_empty() {
+                        rix
+                    } else {
+                        rix.subst_ix(shadow_subst)
+                    }
+                } else {
+                    ix.clone()
+                }
+            }
+            Ix::BinOp(op, l, r, w) => Ix::BinOp(
+                *op,
+                Box::new(self.resolve_ix_args_leaving_result(
+                    l,
+                    scalar_subst,
+                    arg_exprs,
+                    arg_ctx,
+                    shadow_subst,
+                    dst_ctx,
+                )),
+                Box::new(self.resolve_ix_args_leaving_result(
+                    r,
+                    scalar_subst,
+                    arg_exprs,
+                    arg_ctx,
+                    shadow_subst,
+                    dst_ctx,
+                )),
+                *w,
+            ),
+            Ix::UnOp(op, a, w) => Ix::UnOp(
+                *op,
+                Box::new(self.resolve_ix_args_leaving_result(
+                    a,
+                    scalar_subst,
+                    arg_exprs,
+                    arg_ctx,
+                    shadow_subst,
+                    dst_ctx,
+                )),
+                *w,
+            ),
+            Ix::Cast(op, a, fw, tw) => Ix::Cast(
+                *op,
+                Box::new(self.resolve_ix_args_leaving_result(
+                    a,
+                    scalar_subst,
+                    arg_exprs,
+                    arg_ctx,
+                    shadow_subst,
+                    dst_ctx,
+                )),
+                *fw,
+                *tw,
+            ),
+            Ix::Lit(_, _) | Ix::SizeOf(_) => ix.clone(),
+        }
+    }
+
+    fn resolve_ip_args_leaving_result(
+        &mut self,
+        ip: &Ip,
+        scalar_subst: &HashMap<String, Ix>,
+        arg_exprs: &HashMap<String, &Expr>,
+        arg_ctx: &OblCtx,
+        shadow_subst: &HashMap<String, Ix>,
+        dst_ctx: &mut OblCtx,
+    ) -> Ip {
+        match ip {
+            Ip::Bool(b) => Ip::Bool(*b),
+            Ip::Cmp(op, l, r, s) => Ip::Cmp(
+                *op,
+                self.resolve_ix_args_leaving_result(l, scalar_subst, arg_exprs, arg_ctx, shadow_subst, dst_ctx),
+                self.resolve_ix_args_leaving_result(r, scalar_subst, arg_exprs, arg_ctx, shadow_subst, dst_ctx),
+                *s,
+            ),
+            Ip::And(ps) => Ip::And(
+                ps.iter()
+                    .map(|p| {
+                        self.resolve_ip_args_leaving_result(
+                            p,
+                            scalar_subst,
+                            arg_exprs,
+                            arg_ctx,
+                            shadow_subst,
+                            dst_ctx,
+                        )
+                    })
+                    .collect(),
+            ),
+            Ip::Or(ps) => Ip::Or(
+                ps.iter()
+                    .map(|p| {
+                        self.resolve_ip_args_leaving_result(
+                            p,
+                            scalar_subst,
+                            arg_exprs,
+                            arg_ctx,
+                            shadow_subst,
+                            dst_ctx,
+                        )
+                    })
+                    .collect(),
+            ),
+            Ip::Not(p) => Ip::Not(Box::new(self.resolve_ip_args_leaving_result(
+                p,
+                scalar_subst,
+                arg_exprs,
+                arg_ctx,
+                shadow_subst,
+                dst_ctx,
+            ))),
+            Ip::NoOvf(op, l, r, w, s) => Ip::NoOvf(
+                *op,
+                self.resolve_ix_args_leaving_result(l, scalar_subst, arg_exprs, arg_ctx, shadow_subst, dst_ctx),
+                self.resolve_ix_args_leaving_result(r, scalar_subst, arg_exprs, arg_ctx, shadow_subst, dst_ctx),
+                *w,
+                *s,
+            ),
+        }
+    }
+
+    fn resolve_ix_view_ensures_inputs(
+        &mut self,
+        ix: &Ix,
+        scalar_subst: &HashMap<String, Ix>,
+        immut_arg_exprs: &HashMap<String, &Expr>,
+        pre_ctx: &OblCtx,
+        shadow_subst: &HashMap<String, Ix>,
+        extras: &mut Vec<(String, u32, bool)>,
+        efacts: &mut Vec<Ip>,
+    ) -> Ix {
+        match ix {
+            Ix::Var(n, _, _) => scalar_subst.get(n).cloned().unwrap_or_else(|| ix.clone()),
+            Ix::Field(f) => {
+                if let Some(&arg_e) = immut_arg_exprs.get(&f.root) {
+                    let (rix, ex, ef) =
+                        self.lookup_expr_field_ix(arg_e, &f.fields, f.width, f.signed, pre_ctx);
+                    extras.extend(ex);
+                    for fl in ef {
+                        efacts.push(if shadow_subst.is_empty() {
+                            fl
+                        } else {
+                            fl.subst_ix(shadow_subst)
+                        });
+                    }
+                    if shadow_subst.is_empty() {
+                        rix
+                    } else {
+                        rix.subst_ix(shadow_subst)
+                    }
+                } else {
+                    ix.clone()
+                }
+            }
+            Ix::BinOp(op, l, r, w) => Ix::BinOp(
+                *op,
+                Box::new(self.resolve_ix_view_ensures_inputs(
+                    l,
+                    scalar_subst,
+                    immut_arg_exprs,
+                    pre_ctx,
+                    shadow_subst,
+                    extras,
+                    efacts,
+                )),
+                Box::new(self.resolve_ix_view_ensures_inputs(
+                    r,
+                    scalar_subst,
+                    immut_arg_exprs,
+                    pre_ctx,
+                    shadow_subst,
+                    extras,
+                    efacts,
+                )),
+                *w,
+            ),
+            Ix::UnOp(op, a, w) => Ix::UnOp(
+                *op,
+                Box::new(self.resolve_ix_view_ensures_inputs(
+                    a,
+                    scalar_subst,
+                    immut_arg_exprs,
+                    pre_ctx,
+                    shadow_subst,
+                    extras,
+                    efacts,
+                )),
+                *w,
+            ),
+            Ix::Cast(op, a, fw, tw) => Ix::Cast(
+                *op,
+                Box::new(self.resolve_ix_view_ensures_inputs(
+                    a,
+                    scalar_subst,
+                    immut_arg_exprs,
+                    pre_ctx,
+                    shadow_subst,
+                    extras,
+                    efacts,
+                )),
+                *fw,
+                *tw,
+            ),
+            Ix::Lit(_, _) | Ix::SizeOf(_) => ix.clone(),
+        }
+    }
+
+    fn resolve_ip_view_ensures_inputs(
+        &mut self,
+        ip: &Ip,
+        scalar_subst: &HashMap<String, Ix>,
+        immut_arg_exprs: &HashMap<String, &Expr>,
+        pre_ctx: &OblCtx,
+        shadow_subst: &HashMap<String, Ix>,
+        extras: &mut Vec<(String, u32, bool)>,
+        efacts: &mut Vec<Ip>,
+    ) -> Ip {
+        match ip {
+            Ip::Bool(b) => Ip::Bool(*b),
+            Ip::Cmp(op, l, r, s) => Ip::Cmp(
+                *op,
+                self.resolve_ix_view_ensures_inputs(
+                    l,
+                    scalar_subst,
+                    immut_arg_exprs,
+                    pre_ctx,
+                    shadow_subst,
+                    extras,
+                    efacts,
+                ),
+                self.resolve_ix_view_ensures_inputs(
+                    r,
+                    scalar_subst,
+                    immut_arg_exprs,
+                    pre_ctx,
+                    shadow_subst,
+                    extras,
+                    efacts,
+                ),
+                *s,
+            ),
+            Ip::And(ps) => Ip::And(
+                ps.iter()
+                    .map(|p| {
+                        self.resolve_ip_view_ensures_inputs(
+                            p,
+                            scalar_subst,
+                            immut_arg_exprs,
+                            pre_ctx,
+                            shadow_subst,
+                            extras,
+                            efacts,
+                        )
+                    })
+                    .collect(),
+            ),
+            Ip::Or(ps) => Ip::Or(
+                ps.iter()
+                    .map(|p| {
+                        self.resolve_ip_view_ensures_inputs(
+                            p,
+                            scalar_subst,
+                            immut_arg_exprs,
+                            pre_ctx,
+                            shadow_subst,
+                            extras,
+                            efacts,
+                        )
+                    })
+                    .collect(),
+            ),
+            Ip::Not(p) => Ip::Not(Box::new(self.resolve_ip_view_ensures_inputs(
+                p,
+                scalar_subst,
+                immut_arg_exprs,
+                pre_ctx,
+                shadow_subst,
+                extras,
+                efacts,
+            ))),
+            Ip::NoOvf(op, l, r, w, s) => Ip::NoOvf(
+                *op,
+                self.resolve_ix_view_ensures_inputs(
+                    l,
+                    scalar_subst,
+                    immut_arg_exprs,
+                    pre_ctx,
+                    shadow_subst,
+                    extras,
+                    efacts,
+                ),
+                self.resolve_ix_view_ensures_inputs(
+                    r,
+                    scalar_subst,
+                    immut_arg_exprs,
+                    pre_ctx,
+                    shadow_subst,
+                    extras,
+                    efacts,
+                ),
+                *w,
+                *s,
+            ),
+        }
+    }
+
     fn call_ensures_facts(
         &mut self,
         call_expr: &Expr,
@@ -834,9 +2865,20 @@ impl<'a> OblGen<'a> {
                     return (Vec::new(), Vec::new());
                 }
                 let tenv = Self::build_fn_tenv(&decl, type_args);
-                let (mut subst, ex, mut ef) = self.build_call_subst(&decl, ghost_args, args, ctx);
+                let (mut subst, mut ex, mut ef) = self.build_call_subst(&decl, ghost_args, args, ctx);
                 if let Some(rix) = res_ix {
                     subst.insert("result".into(), rix.clone());
+                }
+                let mut arg_exprs: HashMap<String, &Expr> = HashMap::new();
+                for (p, a) in decl.params().iter().zip(args.iter()) {
+                    let pty = if tenv.is_empty() {
+                        p.ty.clone()
+                    } else {
+                        p.ty.subst_types(&tenv)
+                    };
+                    if matches!(pty, Type::Struct(_, _)) {
+                        arg_exprs.insert(p.name.clone(), a);
+                    }
                 }
                 let mut res_set = HashSet::new();
                 res_set.insert("result".to_string());
@@ -847,7 +2889,15 @@ impl<'a> OblGen<'a> {
                         } else {
                             ens.subst_types(&tenv)
                         };
-                        let ens_f = self.fold_const_ip_sizeof(&ens_t.subst_ix(&subst));
+                        let resolved = self.resolve_ip_readonly(
+                            &ens_t,
+                            &subst,
+                            &arg_exprs,
+                            ctx,
+                            &mut ex,
+                            &mut ef,
+                        );
+                        let ens_f = self.fold_const_ip_sizeof(&resolved);
                         ef.push(ens_f);
                     }
                 }
@@ -865,9 +2915,20 @@ impl<'a> OblGen<'a> {
                     return (Vec::new(), Vec::new());
                 }
                 let tenv = Self::build_fn_tenv(&decl, type_args);
-                let (mut subst, ex, mut ef) = self.build_call_subst(&decl, &[], args, ctx);
+                let (mut subst, mut ex, mut ef) = self.build_call_subst(&decl, &[], args, ctx);
                 if let Some(rix) = res_ix {
                     subst.insert("result".into(), rix.clone());
+                }
+                let mut arg_exprs: HashMap<String, &Expr> = HashMap::new();
+                for (p, a) in decl.params().iter().zip(args.iter()) {
+                    let pty = if tenv.is_empty() {
+                        p.ty.clone()
+                    } else {
+                        p.ty.subst_types(&tenv)
+                    };
+                    if matches!(pty, Type::Struct(_, _)) {
+                        arg_exprs.insert(p.name.clone(), a);
+                    }
                 }
                 let mut res_set = HashSet::new();
                 res_set.insert("result".to_string());
@@ -878,7 +2939,15 @@ impl<'a> OblGen<'a> {
                         } else {
                             ens.subst_types(&tenv)
                         };
-                        let ens_f = self.fold_const_ip_sizeof(&ens_t.subst_ix(&subst));
+                        let resolved = self.resolve_ip_readonly(
+                            &ens_t,
+                            &subst,
+                            &arg_exprs,
+                            ctx,
+                            &mut ex,
+                            &mut ef,
+                        );
+                        let ens_f = self.fold_const_ip_sizeof(&resolved);
                         ef.push(ens_f);
                     }
                 }
@@ -893,15 +2962,30 @@ impl<'a> OblGen<'a> {
                 }
                 let dt_params = dt.params.clone();
                 let dt_ensures = dt.ensures.clone();
-                let (mut subst, ex, mut ef) = self.build_params_subst(&[], &dt_params, &[], args, ctx);
+                let (mut subst, mut ex, mut ef) =
+                    self.build_params_subst(&[], &dt_params, &[], args, ctx);
                 if let Some(rix) = res_ix {
                     subst.insert("result".into(), rix.clone());
+                }
+                let mut arg_exprs: HashMap<String, &Expr> = HashMap::new();
+                for (p, a) in dt_params.iter().zip(args.iter()) {
+                    if matches!(p.ty, Type::Struct(_, _)) {
+                        arg_exprs.insert(p.name.clone(), a);
+                    }
                 }
                 let mut res_set = HashSet::new();
                 res_set.insert("result".to_string());
                 for ens in &dt_ensures {
                     if res_ix.is_some() || !ens.mentions_any(&res_set) {
-                        let ens_f = self.fold_const_ip_sizeof(&ens.subst_ix(&subst));
+                        let resolved = self.resolve_ip_readonly(
+                            ens,
+                            &subst,
+                            &arg_exprs,
+                            ctx,
+                            &mut ex,
+                            &mut ef,
+                        );
+                        let ens_f = self.fold_const_ip_sizeof(&resolved);
                         ef.push(ens_f);
                     }
                 }
@@ -918,7 +3002,7 @@ impl<'a> OblGen<'a> {
         target_ix: Option<Ix>,
         if_depth: usize,
     ) -> (Ix, Vec<(String, u32, bool)>, Vec<Ip>) {
-        if let Some(exact) = self.expr_to_ix(e, &ctx.immut_vars) {
+        if let Some(exact) = self.expr_to_ix(e, &ctx.immut_vars, Some(ctx)) {
             return (exact, Vec::new(), Vec::new());
         }
         let ty = e.ty_ref().clone();
@@ -1006,7 +3090,7 @@ impl<'a> OblGen<'a> {
                     return (vix, self_ex, vec![Ip::Bool(false)]);
                 }
                 if f_aborts {
-                    let t_facts = self.expr_to_ip_true(cond, &ctx.immut_vars);
+                    let t_facts = self.expr_to_ip_true(cond, &ctx.immut_vars, Some(ctx));
                     let tctx = ctx.add_facts(t_facts.clone());
                     let (t_ix, ex_t, ef_t) = self.expr_to_ix_or_fresh(then_br, &tctx, target_ix, if_depth + 1);
                     let mut all_ef = t_facts;
@@ -1014,15 +3098,15 @@ impl<'a> OblGen<'a> {
                     return (t_ix, ex_t, all_ef);
                 }
                 if t_aborts {
-                    let f_facts = self.expr_to_ip_false(cond, &ctx.immut_vars);
+                    let f_facts = self.expr_to_ip_false(cond, &ctx.immut_vars, Some(ctx));
                     let fctx = ctx.add_facts(f_facts.clone());
                     let (f_ix, ex_f, ef_f) = self.expr_to_ix_or_fresh(else_br, &fctx, target_ix, if_depth + 1);
                     let mut all_ef = f_facts;
                     all_ef.extend(ef_f);
                     return (f_ix, ex_f, all_ef);
                 }
-                let t_facts = self.expr_to_ip_true(cond, &ctx.immut_vars);
-                let f_facts = self.expr_to_ip_false(cond, &ctx.immut_vars);
+                let t_facts = self.expr_to_ip_true(cond, &ctx.immut_vars, Some(ctx));
+                let f_facts = self.expr_to_ip_false(cond, &ctx.immut_vars, Some(ctx));
                 let tctx = ctx.add_facts(t_facts.clone());
                 let fctx = ctx.add_facts(f_facts.clone());
                 let (t_ix, ex_t, ef_t) = self.expr_to_ix_or_fresh(then_br, &tctx, None, if_depth + 1);
@@ -1035,7 +3119,7 @@ impl<'a> OblGen<'a> {
                 let t_opaque = is_opaque(&t_ix, &ex_t, &ef_t);
                 let f_opaque = is_opaque(&f_ix, &ex_f, &ef_f);
                 let (vix, mut self_ex) = alloc_res(self, &ty, target_ix);
-                if let Some(c_ip) = self.expr_to_ip_exact(cond, &ctx.immut_vars) {
+                if let Some(c_ip) = self.expr_to_ip_exact(cond, &ctx.immut_vars, Some(ctx)) {
                     let neg_c = negate_ip(&c_ip);
                     let mut all_ef = Vec::new();
                     if !t_opaque {
@@ -1221,20 +3305,81 @@ impl<'a> OblGen<'a> {
                     let added: Vec<Ip> = match &cur.kind {
                         ExprKind::If { cond, then_br, else_br } => {
                             if *then_br.ty_ref() == Type::Never && *else_br.ty_ref() != Type::Never {
-                                self.expr_to_ip_false(cond, &c.immut_vars)
+                                self.expr_to_ip_false(cond, &c.immut_vars, Some(&c))
                             } else if *else_br.ty_ref() == Type::Never && *then_br.ty_ref() != Type::Never {
-                                self.expr_to_ip_true(cond, &c.immut_vars)
+                                self.expr_to_ip_true(cond, &c.immut_vars, Some(&c))
                             } else {
                                 Vec::new()
                             }
                         }
-                        ExprKind::Assert(pred) => vec![pred.clone()],
+                        ExprKind::Assert(pred) => {
+                            let mut ex_a = Vec::new();
+                            let mut ef_a = Vec::new();
+                            let empty_s = HashMap::new();
+                            let empty_ae = HashMap::new();
+                            let p2 = self.resolve_ip_readonly(pred, &empty_s, &empty_ae, &c, &mut ex_a, &mut ef_a);
+                            c = c.add_extra_vars(&ex_a);
+                            ef_a.push(p2);
+                            ef_a
+                        }
                         _ => Vec::new(),
                     };
                     c = c.add_facts(added.clone());
                     acc_facts.extend(added);
                 }
                 unreachable!()
+            }
+
+            ExprKind::Field { target, field_name } if ty.is_int() => {
+                let (vix, mut self_ex) = alloc_res(self, &ty, target_ix);
+                if let Type::Struct(sref, targs) = target.ty_ref() {
+                    if let Some((_, sdecl)) = self.env.lookup_struct(sref) {
+                        if let Some(ref inv) = sdecl.invariant {
+                            let inv = inv.clone();
+                            let inv_fields = sdecl.invariant_fields();
+                            if inv_fields.contains(field_name) {
+                                let mut tenv = HashMap::new();
+                                for (tv, ta) in sdecl.forall.iter().zip(targs.iter()) {
+                                    tenv.insert(tv.clone(), ta.clone());
+                                }
+                                let other_fields: Vec<(String, Type)> = sdecl
+                                    .fields
+                                    .iter()
+                                    .filter(|f| inv_fields.contains(&f.name) && &f.name != field_name)
+                                    .map(|f| (f.name.clone(), f.ty.subst_types(&tenv)))
+                                    .collect();
+                                let mut subst = HashMap::new();
+                                subst.insert(field_name.clone(), vix.clone());
+                                for (fnm, fty) in other_fields {
+                                    if let Type::Int(w, s) = fty {
+                                        let vn = self.next_id(&format!("sf_{}", fnm));
+                                        self_ex.push((vn.clone(), w, s));
+                                        subst.insert(fnm, Ix::Var(vn, w, s));
+                                    }
+                                }
+                                let inv_t = if tenv.is_empty() {
+                                    inv
+                                } else {
+                                    inv.subst_types(&tenv)
+                                };
+                                let empty_ae = HashMap::new();
+                                let mut ef_inv = Vec::new();
+                                let resolved = self.resolve_ip_readonly(
+                                    &inv_t,
+                                    &subst,
+                                    &empty_ae,
+                                    ctx,
+                                    &mut self_ex,
+                                    &mut ef_inv,
+                                );
+                                let fact = self.fold_const_ip_sizeof(&resolved);
+                                ef_inv.push(fact);
+                                return (vix, self_ex, ef_inv);
+                            }
+                        }
+                    }
+                }
+                (vix, self_ex, Vec::new())
             }
 
             _ => {
@@ -1343,33 +3488,880 @@ impl<'a> OblGen<'a> {
         }
     }
 
-    fn check_tail_ensures(&mut self, tail_expr: &Expr, tail_ctx: &OblCtx, check_ensures: &[Ip]) {
-        if check_ensures.is_empty() || *tail_expr.ty_ref() == Type::Never {
+    fn check_view_yield_ensures(&mut self, args: &[Expr], loc: &Loc, ctx: &mut OblCtx) {
+        let Some(out_ps) = ctx.view_out_params.clone() else {
+            return;
+        };
+        if ctx.fn_ensures.is_empty() {
             return;
         }
-        let (subst, ef) = if tail_expr.ty_ref().is_int() {
-            let (rix, _ex, r_ef) = self.expr_to_ix_or_fresh(tail_expr, tail_ctx, None, 0);
-            let mut m = HashMap::new();
-            m.insert("result".to_string(), rix);
-            (m, r_ef)
-        } else {
-            (HashMap::new(), Vec::new())
-        };
-        for ens in check_ensures {
+        let mut scalar_subst = HashMap::new();
+        let mut place_bindings: HashMap<String, PlaceBinding<'_>> = HashMap::new();
+        let mut base_ef = Vec::new();
+        for (op, arg) in out_ps.iter().zip(args.iter()) {
+            if op.mode != Mode::Mut && op.ty.is_int() {
+                let (aix, ex, ef) = self.expr_to_ix_or_fresh(arg, ctx, None, 0);
+                for (vn, w, s) in ex {
+                    ctx.vars.insert(vn, (w, s));
+                }
+                scalar_subst.insert(op.name.clone(), aix);
+                base_ef.extend(ef);
+            } else if matches!(arg.ty_ref(), Type::Struct(_, _)) {
+                place_bindings.insert(op.name.clone(), PlaceBinding::Expr(arg));
+            }
+        }
+        let enss = ctx.fn_ensures.clone();
+        for ens in &enss {
+            let mut ef = base_ef.clone();
+            let resolved =
+                self.resolve_ip_with_bindings(ctx, ens, &scalar_subst, &place_bindings, &mut ef);
+            let goal = self.fold_const_ip_sizeof(&resolved);
             self.emit_obl(
-                tail_ctx,
-                ens.subst_ix(&subst),
-                format!("postcondition (#:ensures) of `{}`", tail_ctx.fn_name),
-                &tail_expr.loc,
-                ef.clone(),
+                ctx,
+                goal,
+                format!("postcondition (#:ensures) of view `{}`", ctx.fn_name),
+                loc,
+                ef,
             );
         }
     }
 
-    fn walk_expr(&mut self, e: &Expr, ctx: &OblCtx, check_ensures: &[Ip]) {
+    fn check_tail_ensures(&mut self, tail_expr: &Expr, tail_ctx: &mut OblCtx, check_ensures: &[Ip]) {
+        if check_ensures.is_empty() || *tail_expr.ty_ref() == Type::Never {
+            return;
+        }
+        let mut scalar_subst = HashMap::new();
+        let mut place_bindings: HashMap<String, PlaceBinding<'_>> = HashMap::new();
+        let mut base_ef = Vec::new();
+        if tail_expr.ty_ref().is_int() {
+            let (rix, ex, r_ef) = self.expr_to_ix_or_fresh(tail_expr, tail_ctx, None, 0);
+            for (vn, w, s) in ex {
+                tail_ctx.vars.insert(vn, (w, s));
+            }
+            scalar_subst.insert("result".to_string(), rix);
+            base_ef = r_ef;
+        } else if matches!(tail_expr.ty_ref(), Type::Struct(_, _)) {
+            place_bindings.insert("result".to_string(), PlaceBinding::Expr(tail_expr));
+        }
+        for ens in check_ensures {
+            let mut ef = base_ef.clone();
+            let resolved =
+                self.resolve_ip_with_bindings(tail_ctx, ens, &scalar_subst, &place_bindings, &mut ef);
+            let goal = self.fold_const_ip_sizeof(&resolved);
+            self.emit_obl(
+                tail_ctx,
+                goal,
+                format!("postcondition (#:ensures) of `{}`", tail_ctx.fn_name),
+                &tail_expr.loc,
+                ef,
+            );
+        }
+    }
+
+    /// Walk a place target expression (e.g. LHS of `set-field!` or base of `field`)
+    /// without flushing dirty invariants on the target itself.
+    fn walk_expr_place_target(&mut self, e: &Expr, ctx: &mut OblCtx) {
+        match &e.kind {
+            ExprKind::Var { .. } => {}
+            ExprKind::Field { target, .. } => {
+                self.walk_expr_place_target(target, ctx);
+            }
+            _ => {
+                self.walk_expr(e, ctx, &[]);
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn walk_let(
+        &mut self,
+        bindings: &[LetBinding],
+        kind: &LetKind,
+        body: &Expr,
+        ctx: &mut OblCtx,
+        check_ensures: &[Ip],
+    ) {
+        let is_var = *kind == LetKind::Var;
+        let empty_s = HashMap::new();
+        let empty_t = HashMap::new();
+        let mut bound_names: HashSet<String> = HashSet::new();
+        let mut body_check_ensures_owned: Option<Vec<Ip>> = None;
+        let mut body_ctx = if matches!(kind, LetKind::Sequential | LetKind::Var) {
+            let mut c = ctx.clone();
+            for b in bindings {
+                self.walk_expr(&b.init, &mut c, &[]);
+                let bty = b.ty_ann.clone().unwrap_or_else(|| b.init.ty_ref().clone());
+                self.emit_type_slice_agreement(
+                    &c,
+                    b.init.ty_ref(),
+                    &bty,
+                    &format!("slice length agreement for binding `{}`", b.name),
+                    &b.init.loc,
+                    &empty_s,
+                    &empty_t,
+                    &[],
+                );
+                let mut one_shadow = HashSet::new();
+                one_shadow.insert(b.name.clone());
+                let cur_ce = body_check_ensures_owned.as_deref().unwrap_or(check_ensures);
+                if let Some(frozen) = self.freeze_ips_for_shadow(&mut c, cur_ce, &one_shadow) {
+                    body_check_ensures_owned = Some(frozen);
+                }
+                let cur_fe = c.fn_ensures.clone();
+                if let Some(frozen) = self.freeze_ips_for_shadow(&mut c, &cur_fe, &one_shadow) {
+                    c.fn_ensures = frozen;
+                }
+                self.flush_root(&mut c, &b.name, &b.init.loc);
+                let pre_arg_ctx = c.clone();
+                c.invalidate_root(&b.name);
+                c.clear_aliases_for_rebind(&b.name);
+                bound_names.insert(b.name.clone());
+                c.var_tys.insert(b.name.clone(), bty.clone());
+                if !is_var && bty.is_int() {
+                    let Type::Int(w, s) = bty else { unreachable!() };
+                    let bix = Ix::Var(b.name.clone(), w, s);
+                    let old_info = c.vars.get(&b.name).copied();
+                    let shadowed = old_info.is_some() || c.immut_vars.contains_key(&b.name);
+                    let (rhs_ix, ex, ef) = self.expr_to_ix_or_fresh(
+                        &b.init,
+                        &pre_arg_ctx,
+                        if shadowed { None } else { Some(bix.clone()) },
+                        0,
+                    );
+                    let (c_base, rhs_ix2, ef2) = if let Some((ow, os)) = old_info {
+                        let prev = self.next_id("shadow");
+                        let mut smap = HashMap::new();
+                        smap.insert(b.name.clone(), (prev.clone(), ow, os));
+                        let mut subst = HashMap::new();
+                        subst.insert(b.name.clone(), Ix::Var(prev, ow, os));
+                        (
+                            c.rename_shadowed(&smap),
+                            rhs_ix.subst_ix(&subst),
+                            ef.iter().map(|f| f.subst_ix(&subst)).collect(),
+                        )
+                    } else {
+                        (c, rhs_ix, ef)
+                    };
+                    let eq_ix = if rhs_ix2 == bix { None } else { Some(rhs_ix2) };
+                    c = c_base
+                        .add_extra_vars(&ex)
+                        .bind_immut_int(&b.name, w, s, eq_ix)
+                        .add_facts(ef2);
+                } else {
+                    let old_info = c.vars.get(&b.name).copied();
+                    let mut shadow_subst = HashMap::new();
+                    c = if let Some((ow, os)) = old_info {
+                        let prev = self.next_id("shadow");
+                        let mut smap = HashMap::new();
+                        smap.insert(b.name.clone(), (prev.clone(), ow, os));
+                        shadow_subst.insert(b.name.clone(), Ix::Var(prev, ow, os));
+                        c.rename_shadowed(&smap)
+                    } else {
+                        let mut ds = HashSet::new();
+                        ds.insert(b.name.clone());
+                        let mut cc = c;
+                        cc.facts = drop_facts_mentioning(&cc.facts, &ds);
+                        cc.immut_vars.remove(&b.name);
+                        cc
+                    };
+                    if !is_var {
+                        self.apply_struct_call_ensures(
+                            &b.init,
+                            &b.name,
+                            &mut c,
+                            &pre_arg_ctx,
+                            &shadow_subst,
+                        );
+                        self.record_struct_make_fields(
+                            &b.init,
+                            &StructPlaceKey::Var(b.name.clone()),
+                            &mut c,
+                            &pre_arg_ctx,
+                            &shadow_subst,
+                        );
+                    }
+                }
+            }
+            c
+        } else {
+            for b in bindings {
+                self.walk_expr(&b.init, ctx, &[]);
+                let bty = b.ty_ann.clone().unwrap_or_else(|| b.init.ty_ref().clone());
+                self.emit_type_slice_agreement(
+                    ctx,
+                    b.init.ty_ref(),
+                    &bty,
+                    &format!("slice length agreement for binding `{}`", b.name),
+                    &b.init.loc,
+                    &empty_s,
+                    &empty_t,
+                    &[],
+                );
+            }
+            let mut shadow_map: HashMap<String, (String, u32, bool)> = HashMap::new();
+            for b in bindings {
+                self.flush_root(ctx, &b.name, &b.init.loc);
+                bound_names.insert(b.name.clone());
+                if let Some(&(ow, os)) = ctx.vars.get(&b.name) {
+                    if !shadow_map.contains_key(&b.name) {
+                        shadow_map.insert(b.name.clone(), (self.next_id("shadow"), ow, os));
+                    }
+                }
+            }
+            if let Some(frozen) = self.freeze_ips_for_shadow(ctx, check_ensures, &bound_names) {
+                body_check_ensures_owned = Some(frozen);
+            }
+            let cur_fe = ctx.fn_ensures.clone();
+            let frozen_fe = self.freeze_ips_for_shadow(ctx, &cur_fe, &bound_names);
+            let shadow_subst: HashMap<String, Ix> = shadow_map
+                .iter()
+                .map(|(old, (new_n, ow, os))| (old.clone(), Ix::Var(new_n.clone(), *ow, *os)))
+                .collect();
+            let mut c = ctx.rename_shadowed(&shadow_map);
+            if let Some(ffe) = frozen_fe {
+                c.fn_ensures = ffe;
+            }
+            for b in bindings {
+                c.invalidate_root(&b.name);
+                c.clear_aliases_for_rebind(&b.name);
+                let bty = b.ty_ann.clone().unwrap_or_else(|| b.init.ty_ref().clone());
+                c.var_tys.insert(b.name.clone(), bty.clone());
+                if let Type::Int(w, s) = bty {
+                    let bix = Ix::Var(b.name.clone(), w, s);
+                    let shadowed = shadow_map.contains_key(&b.name);
+                    let (rhs_ix, ex, ef) = self.expr_to_ix_or_fresh(
+                        &b.init,
+                        ctx,
+                        if shadowed { None } else { Some(bix.clone()) },
+                        0,
+                    );
+                    let rhs_ix2 = if shadow_subst.is_empty() { rhs_ix } else { rhs_ix.subst_ix(&shadow_subst) };
+                    let ef2: Vec<Ip> = if shadow_subst.is_empty() {
+                        ef
+                    } else {
+                        ef.iter().map(|f| f.subst_ix(&shadow_subst)).collect()
+                    };
+                    c = c.add_extra_vars(&ex);
+                    c.vars.insert(b.name.clone(), (w, s));
+                    c.immut_vars.insert(b.name.clone(), (w, s));
+                    if rhs_ix2 != bix {
+                        c.facts.push(Ip::Cmp(IxCmpOp::Eq, bix, rhs_ix2, s));
+                    }
+                    c.facts.extend(ef2);
+                } else {
+                    c.immut_vars.remove(&b.name);
+                    self.apply_struct_call_ensures(
+                        &b.init,
+                        &b.name,
+                        &mut c,
+                        ctx,
+                        &shadow_subst,
+                    );
+                    self.record_struct_make_fields(
+                        &b.init,
+                        &StructPlaceKey::Var(b.name.clone()),
+                        &mut c,
+                        ctx,
+                        &shadow_subst,
+                    );
+                }
+            }
+            c
+        };
+        let eff_ce = body_check_ensures_owned.as_deref().unwrap_or(check_ensures);
+        self.walk_expr(body, &mut body_ctx, eff_ce);
+        if *body.ty_ref() != Type::Never {
+            let local_roots = bound_names.clone();
+            self.flush_matching_places(&mut body_ctx, &body.loc, |k| {
+                local_roots.contains(k.root())
+            });
+            let has_outer_dirty = body_ctx
+                .struct_places
+                .iter()
+                .any(|(k, st)| st.dirty && !bound_names.contains(k.root()));
+            if has_outer_dirty {
+                let mut esc_map: HashMap<String, (String, u32, bool)> = HashMap::new();
+                for bn in &bound_names {
+                    if let Some(&(w, s)) = body_ctx.vars.get(bn) {
+                        esc_map.insert(bn.clone(), (self.next_id("let"), w, s));
+                    }
+                }
+                let escaped = body_ctx.rename_shadowed(&esc_map);
+                for (vn, &(w, s)) in &escaped.vars {
+                    if !ctx.vars.contains_key(vn) {
+                        ctx.vars.insert(vn.clone(), (w, s));
+                    }
+                }
+                let existing_facts: HashSet<Ip> = ctx.facts.iter().cloned().collect();
+                for f in &escaped.facts {
+                    if !existing_facts.contains(f) {
+                        ctx.facts.push(f.clone());
+                    }
+                }
+                for (k, st) in escaped.struct_places {
+                    if !bound_names.contains(k.root()) {
+                        ctx.struct_places.insert(k, st);
+                    }
+                }
+            } else {
+                let mut mroots = HashSet::new();
+                for b in bindings {
+                    collect_mutated_struct_roots(&b.init, self.env, &mut mroots);
+                }
+                collect_mutated_struct_roots(body, self.env, &mut mroots);
+                let outer_mroots: HashSet<String> = mroots
+                    .into_iter()
+                    .filter(|r| !bound_names.contains(r))
+                    .collect();
+                ctx.invalidate_mutated_roots(&outer_mroots);
+                for (k, st) in ctx.struct_places.iter_mut() {
+                    if !bound_names.contains(k.root()) {
+                        if let Some(bst) = body_ctx.struct_places.get(k) {
+                            if !bst.dirty {
+                                st.dirty = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn walk_let_view(
+        &mut self,
+        is_mut: bool,
+        names: &[String],
+        view: &ViewExpr,
+        body: &Expr,
+        loc: &Loc,
+        ctx: &mut OblCtx,
+        check_ensures: &[Ip],
+    ) {
+        let mut mut_target_pk: Option<StructPlaceKey> = None;
+        let mut bound_view_ty: Option<Type> = None;
+        let mut alias_target_pk: Option<StructPlaceKey> = None;
+        match view {
+            ViewExpr::Field(t, fname) => {
+                self.walk_expr_place_target(t, ctx);
+                if let Type::Struct(sref, targs) = t.ty_ref() {
+                    bound_view_ty = self.field_ty_of_struct(sref, targs, fname);
+                }
+                if let Some(pk) = ctx.place_key(t) {
+                    let fpk = StructPlaceKey::Field(Box::new(pk), fname.clone());
+                    self.flush_subplaces(ctx, &fpk, loc);
+                    alias_target_pk = Some(fpk.clone());
+                    if is_mut {
+                        mut_target_pk = Some(fpk);
+                    }
+                }
+            }
+            ViewExpr::Alias(t) => {
+                self.walk_expr(t, ctx, &[]);
+                bound_view_ty = Some(t.ty_ref().clone());
+                if let Some(pk) = ctx.place_key(t) {
+                    alias_target_pk = Some(pk.clone());
+                    if is_mut {
+                        mut_target_pk = Some(pk);
+                    }
+                }
+            }
+            ViewExpr::BoxDeref(t) => {
+                self.walk_expr(t, ctx, &[]);
+                if let Type::Box(inner) = t.ty_ref() {
+                    bound_view_ty = Some((**inner).clone());
+                }
+                if is_mut {
+                    mut_target_pk = ctx.place_key(t);
+                }
+            }
+            ViewExpr::SharedDeref(t) => {
+                self.walk_expr(t, ctx, &[]);
+                if let Type::Shared(inner) = t.ty_ref() {
+                    bound_view_ty = Some((**inner).clone());
+                }
+                if is_mut {
+                    mut_target_pk = ctx.place_key(t);
+                }
+            }
+            ViewExpr::InDeref(t) => {
+                self.walk_expr(t, ctx, &[]);
+                if let Type::In(_, inner) = t.ty_ref() {
+                    bound_view_ty = Some((**inner).clone());
+                }
+                if is_mut {
+                    mut_target_pk = ctx.place_key(t);
+                }
+            }
+            ViewExpr::MaybeUninitDeref(t) => {
+                self.walk_expr(t, ctx, &[]);
+                if let Type::MaybeUninit(inner) = t.ty_ref() {
+                    bound_view_ty = Some((**inner).clone());
+                }
+                if is_mut {
+                    mut_target_pk = ctx.place_key(t);
+                }
+            }
+            ViewExpr::ArraySlice(t) => {
+                self.walk_expr(t, ctx, &[]);
+                if is_mut {
+                    mut_target_pk = ctx.place_key(t);
+                }
+            }
+            ViewExpr::StaticRef(r) => {
+                if let Some((_, gdecl)) = self.env.lookup_global(r) {
+                    bound_view_ty = Some(gdecl.ty.clone());
+                }
+            }
+            ViewExpr::SliceLit(_) => {}
+            ViewExpr::SliceAt(t, idx) => {
+                self.walk_expr(t, ctx, &[]);
+                self.walk_expr(idx, ctx, &[]);
+                if is_mut {
+                    mut_target_pk = ctx.place_key(t);
+                }
+                let bound_ix = match t.ty_ref() {
+                    Type::Slice(elem, n_ix) => {
+                        bound_view_ty = Some((**elem).clone());
+                        (**n_ix).clone()
+                    }
+                    Type::Array(elem, len) => {
+                        bound_view_ty = Some((**elem).clone());
+                        Ix::Lit(*len as i128, 64)
+                    }
+                    _ => Ix::Lit(0, 64),
+                };
+                self.emit_index_bounds(ctx, idx, bound_ix, "slice-at index in bounds", loc);
+            }
+            ViewExpr::SubSlice(t, start, len) => {
+                self.walk_expr(t, ctx, &[]);
+                self.walk_expr(start, ctx, &[]);
+                self.walk_expr(len, ctx, &[]);
+                if is_mut {
+                    mut_target_pk = ctx.place_key(t);
+                }
+                if let Type::Slice(_, n_ix) = t.ty_ref() {
+                    let (s_ix, _, ef1) = self.expr_to_ix_or_fresh(start, ctx, None, 0);
+                    let (l_ix, _, ef2) = self.expr_to_ix_or_fresh(len, ctx, None, 0);
+                    let (sw, ss) = match *start.ty_ref() {
+                        Type::Int(w, s) => (w, s),
+                        _ => (64, false),
+                    };
+                    let (lw, ls) = match *len.ty_ref() {
+                        Type::Int(w, s) => (w, s),
+                        _ => (64, false),
+                    };
+                    if ss {
+                        self.emit_obl(
+                            ctx,
+                            Ip::Cmp(IxCmpOp::Ge, s_ix.clone(), Ix::Lit(0, sw), true),
+                            "sub-slice start >= 0".into(),
+                            loc,
+                            ef1.clone(),
+                        );
+                    }
+                    if ls {
+                        self.emit_obl(
+                            ctx,
+                            Ip::Cmp(IxCmpOp::Ge, l_ix.clone(), Ix::Lit(0, lw), true),
+                            "sub-slice len >= 0".into(),
+                            loc,
+                            ef2.clone(),
+                        );
+                    }
+                    let s_w = Self::widen_ix_for_bounds(s_ix, sw, ss, 64);
+                    let l_w = Self::widen_ix_for_bounds(l_ix, lw, ls, 64);
+                    self.emit_obl(
+                        ctx,
+                        Ip::Cmp(IxCmpOp::Le, s_w.clone(), (**n_ix).clone(), false),
+                        "sub-slice start <= n".into(),
+                        loc,
+                        ef1.clone(),
+                    );
+                    let mut ef = ef1;
+                    ef.extend(ef2);
+                    self.emit_obl(
+                        ctx,
+                        Ip::Cmp(
+                            IxCmpOp::Le,
+                            l_w,
+                            Ix::BinOp(IxBinOp::Sub, n_ix.clone(), Box::new(s_w), 64),
+                            false,
+                        ),
+                        "sub-slice len <= n - start".into(),
+                        loc,
+                        ef,
+                    );
+                }
+            }
+            ViewExpr::SplitAt(t, k) => {
+                self.walk_expr(t, ctx, &[]);
+                self.walk_expr(k, ctx, &[]);
+                if is_mut {
+                    mut_target_pk = ctx.place_key(t);
+                }
+                if let Type::Slice(_, n_ix) = t.ty_ref() {
+                    let (k_ix, _, ef) = self.expr_to_ix_or_fresh(k, ctx, None, 0);
+                    let (kw, ks) = match *k.ty_ref() {
+                        Type::Int(w, s) => (w, s),
+                        _ => (64, false),
+                    };
+                    if ks {
+                        self.emit_obl(
+                            ctx,
+                            Ip::Cmp(IxCmpOp::Ge, k_ix.clone(), Ix::Lit(0, kw), true),
+                            "split-at index k >= 0".into(),
+                            loc,
+                            ef.clone(),
+                        );
+                    }
+                    let k_w = Self::widen_ix_for_bounds(k_ix, kw, ks, 64);
+                    self.emit_obl(
+                        ctx,
+                        Ip::Cmp(IxCmpOp::Le, k_w, (**n_ix).clone(), false),
+                        "split-at index k <= n".into(),
+                        loc,
+                        ef,
+                    );
+                }
+            }
+        }
+        let mut shadow_map: HashMap<String, (String, u32, bool)> = HashMap::new();
+        let view_name_set: HashSet<String> = names.iter().cloned().collect();
+        for vn in names {
+            self.flush_root(ctx, vn, loc);
+            if let Some(&(ow, os)) = ctx.vars.get(vn) {
+                shadow_map.insert(vn.clone(), (self.next_id("shadow"), ow, os));
+            }
+        }
+        let view_ce_owned = self.freeze_ips_for_shadow(ctx, check_ensures, &view_name_set);
+        let cur_fe = ctx.fn_ensures.clone();
+        let frozen_fe = self.freeze_ips_for_shadow(ctx, &cur_fe, &view_name_set);
+        let mut view_ctx = ctx.rename_shadowed(&shadow_map);
+        if let Some(ffe) = frozen_fe {
+            view_ctx.fn_ensures = ffe;
+        }
+        for vn in names {
+            view_ctx.immut_vars.remove(vn);
+            view_ctx.var_tys.remove(vn);
+            view_ctx.invalidate_root(vn);
+            view_ctx.clear_aliases_for_rebind(vn);
+        }
+        if names.len() == 1 {
+            if let Some(bty) = bound_view_ty {
+                view_ctx.var_tys.insert(names[0].clone(), bty);
+            }
+            if let Some(apk) = alias_target_pk {
+                if apk.root() != names[0] {
+                    view_ctx.view_place_aliases.insert(names[0].clone(), apk);
+                }
+            }
+        }
+        let eff_ce = view_ce_owned.as_deref().unwrap_or(check_ensures);
+        self.walk_expr(body, &mut view_ctx, eff_ce);
+        if *body.ty_ref() != Type::Never {
+            let view_roots: HashSet<&str> = names.iter().map(|s| s.as_str()).collect();
+            self.flush_matching_places(&mut view_ctx, &body.loc, |k| {
+                view_roots.contains(k.root())
+            });
+            let mut mroots = HashSet::new();
+            collect_mutated_struct_roots(body, self.env, &mut mroots);
+            let mut expanded_roots = mroots.clone();
+            for r in &mroots {
+                if let Some(pk) = view_ctx.view_place_aliases.get(r) {
+                    expanded_roots.insert(pk.root().to_string());
+                }
+            }
+            let outer_dirty_keys: Vec<StructPlaceKey> = view_ctx
+                .struct_places
+                .iter()
+                .filter(|(k, st)| {
+                    st.dirty
+                        && !view_roots.contains(k.root())
+                        && expanded_roots.contains(k.root())
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in outer_dirty_keys {
+                self.flush_struct_place(&mut view_ctx, &k, &body.loc);
+            }
+            let outer_mroots: HashSet<String> = expanded_roots
+                .into_iter()
+                .filter(|r| !view_roots.contains(r.as_str()))
+                .collect();
+            ctx.invalidate_mutated_roots(&outer_mroots);
+        }
+        if let Some(ref mpk) = mut_target_pk {
+            ctx.invalidate_subplaces(mpk);
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn walk_let_view_call(
+        &mut self,
+        callee: &KRef,
+        type_args: &[Type],
+        args: &[Expr],
+        names: &[String],
+        var_modes: &[Mode],
+        var_types: &[Type],
+        body: &Expr,
+        loc: &Loc,
+        ctx: &mut OblCtx,
+        check_ensures: &[Ip],
+    ) {
+        for a in args {
+            self.walk_expr(a, ctx, &[]);
+        }
+        let mut mut_arg_places: Vec<StructPlaceKey> = Vec::new();
+        let mut view_ens_info: Option<(Vec<Ip>, Vec<KParam>, Vec<KParam>, HashMap<String, Type>, Vec<KGhost>)> = None;
+        if let Some((cref, decl)) = self.env.lookup_fn(callee) {
+            if let FnCalleeDecl::Fn(vfn) = decl {
+                if let Some((in_params_s, out_params_s, _)) = vfn.view_sig() {
+                    let in_params = in_params_s.to_vec();
+                    let out_params = out_params_s.to_vec();
+                    let vghosts = vfn.ghosts.clone();
+                    let vreqs = vfn.requires.clone();
+                    let vens = vfn.ensures.clone();
+                    let vtarget = vfn.attrs.target.clone();
+                    let mut tenv = HashMap::new();
+                    for (tv, ta) in vfn.forall.iter().zip(type_args.iter()) {
+                        tenv.insert(tv.clone(), ta.clone());
+                    }
+                    let (subst, _ex, ef) =
+                        self.build_params_subst(&vghosts, &in_params, &[], args, ctx);
+                    let mut place_bindings: HashMap<String, PlaceBinding<'_>> = HashMap::new();
+                    for (p, a) in in_params.iter().zip(args.iter()) {
+                        let pty = if tenv.is_empty() {
+                            p.ty.clone()
+                        } else {
+                            p.ty.subst_types(&tenv)
+                        };
+                        if matches!(pty, Type::Struct(_, _)) {
+                            place_bindings.insert(p.name.clone(), PlaceBinding::Expr(a));
+                        }
+                    }
+                    let mut cpu_set = HashSet::new();
+                    cpu_set.insert(CPU_FEATURES_VAR.to_string());
+                    for req in &vreqs {
+                        let req_t = if tenv.is_empty() {
+                            req.clone()
+                        } else {
+                            req.subst_types(&tenv)
+                        };
+                        let mut req_ef = ef.clone();
+                        let resolved = self.resolve_ip_with_bindings(
+                            ctx,
+                            &req_t,
+                            &subst,
+                            &place_bindings,
+                            &mut req_ef,
+                        );
+                        let req_f = self.fold_const_ip_sizeof(&resolved);
+                        let reason = if !vtarget.is_empty() && req.mentions_any(&cpu_set) {
+                            let fs = vtarget.join(" ");
+                            format!(
+                                "`{}` is compiled with #:target {}: call it under `(if (cpu-has? {}) ...)` or from a function with the same #:target",
+                                cref.name, fs, fs
+                            )
+                        } else {
+                            format!("precondition (#:requires) of `{}`", cref.name)
+                        };
+                        self.emit_obl(ctx, req_f, reason, loc, req_ef);
+                    }
+                    for (p, a) in in_params.iter().zip(args.iter()) {
+                        if p.mode == Mode::Mut {
+                            if let Some(pk) = ctx.place_key(a) {
+                                mut_arg_places.push(pk);
+                            }
+                        }
+                        self.emit_type_slice_agreement(
+                            ctx,
+                            a.ty_ref(),
+                            &p.ty,
+                            &format!("slice length agreement for parameter `{}` of `{}`", p.name, cref.name),
+                            &a.loc,
+                            &subst,
+                            &tenv,
+                            &ef,
+                        );
+                    }
+                    if !vens.is_empty() {
+                        let mut skip: HashSet<String> =
+                            out_params.iter().map(|op| op.name.clone()).collect();
+                        for p in &in_params {
+                            if p.mode == Mode::Mut {
+                                skip.insert(p.name.clone());
+                            }
+                        }
+                        self.preopen_ensures_arg_fields(ctx, &vens, &in_params, args, &skip);
+                        view_ens_info = Some((vens, in_params, out_params, tenv, vghosts));
+                    }
+                }
+            }
+        }
+        let mut shadow_map: HashMap<String, (String, u32, bool)> = HashMap::new();
+        let view_name_set: HashSet<String> = names.iter().cloned().collect();
+        for vn in names {
+            self.flush_root(ctx, vn, loc);
+            if let Some(&(ow, os)) = ctx.vars.get(vn) {
+                shadow_map.insert(vn.clone(), (self.next_id("shadow"), ow, os));
+            }
+        }
+        let view_ce_owned = self.freeze_ips_for_shadow(ctx, check_ensures, &view_name_set);
+        let cur_fe = ctx.fn_ensures.clone();
+        let frozen_fe = self.freeze_ips_for_shadow(ctx, &cur_fe, &view_name_set);
+        let shadow_subst: HashMap<String, Ix> = shadow_map
+            .iter()
+            .map(|(old, (new_n, ow, os))| (old.clone(), Ix::Var(new_n.clone(), *ow, *os)))
+            .collect();
+        let mut vctx = ctx.rename_shadowed(&shadow_map);
+        if let Some(ffe) = frozen_fe {
+            vctx.fn_ensures = ffe;
+        }
+        for ((vn, &vm), vt) in names.iter().zip(var_modes.iter()).zip(var_types.iter()) {
+            vctx.invalidate_root(vn);
+            vctx.clear_aliases_for_rebind(vn);
+            vctx.var_tys.insert(vn.clone(), vt.clone());
+            if vm != Mode::Mut {
+                if let Type::Int(w, s) = *vt {
+                    vctx = vctx.bind_immut_int(vn, w, s, None);
+                    continue;
+                }
+            }
+            let mut ds = HashSet::new();
+            ds.insert(vn.clone());
+            vctx.facts = drop_facts_mentioning(&vctx.facts, &ds);
+            vctx.immut_vars.remove(vn);
+        }
+        for pk in &mut_arg_places {
+            vctx.invalidate_overlapping(pk);
+        }
+        if let Some((vens, in_params, out_params, tenv, vghosts)) = view_ens_info {
+            let (mut scalar_subst, ex, ef) =
+                self.build_params_subst(&vghosts, &in_params, &[], args, ctx);
+            for (vn, w, s) in ex {
+                vctx.vars.insert(vn, (w, s));
+            }
+            if !shadow_subst.is_empty() {
+                for ix in scalar_subst.values_mut() {
+                    *ix = ix.subst_ix(&shadow_subst);
+                }
+            }
+            for f in ef {
+                vctx.facts.push(if shadow_subst.is_empty() {
+                    f
+                } else {
+                    f.subst_ix(&shadow_subst)
+                });
+            }
+            let mut immut_arg_exprs: HashMap<String, &Expr> = HashMap::new();
+            let mut post_pb: HashMap<String, PlaceBinding<'_>> = HashMap::new();
+            for (p, a) in in_params.iter().zip(args.iter()) {
+                let pty = if tenv.is_empty() {
+                    p.ty.clone()
+                } else {
+                    p.ty.subst_types(&tenv)
+                };
+                if matches!(pty, Type::Struct(_, _)) {
+                    if p.mode == Mode::Mut {
+                        if let Some(pk) = ctx.place_key(a) {
+                            if !view_name_set.contains(pk.root()) {
+                                post_pb.insert(p.name.clone(), PlaceBinding::Place(pk));
+                            }
+                        }
+                    } else {
+                        immut_arg_exprs.insert(p.name.clone(), a);
+                    }
+                }
+            }
+            for ((op, vn), (&vm, vt)) in out_params
+                .iter()
+                .zip(names.iter())
+                .zip(var_modes.iter().zip(var_types.iter()))
+            {
+                if vm != Mode::Mut {
+                    if let Type::Int(w, s) = *vt {
+                        scalar_subst.insert(op.name.clone(), Ix::Var(vn.clone(), w, s));
+                    }
+                }
+                if matches!(vt, Type::Struct(_, _)) {
+                    post_pb.insert(
+                        op.name.clone(),
+                        PlaceBinding::Place(StructPlaceKey::Var(vn.clone())),
+                    );
+                }
+            }
+            let empty_s = HashMap::new();
+            for ens in &vens {
+                let ens_t = if tenv.is_empty() {
+                    ens.clone()
+                } else {
+                    ens.subst_types(&tenv)
+                };
+                let mut partial_ex = Vec::new();
+                let mut partial_ef = Vec::new();
+                let ens_in = self.resolve_ip_view_ensures_inputs(
+                    &ens_t,
+                    &scalar_subst,
+                    &immut_arg_exprs,
+                    ctx,
+                    &shadow_subst,
+                    &mut partial_ex,
+                    &mut partial_ef,
+                );
+                for (vn, w, s) in partial_ex {
+                    vctx.vars.insert(vn, (w, s));
+                }
+                vctx.facts.extend(partial_ef);
+                let mut ef_post = Vec::new();
+                let ens_final = self.resolve_ip_with_bindings(
+                    &mut vctx,
+                    &ens_in,
+                    &empty_s,
+                    &post_pb,
+                    &mut ef_post,
+                );
+                vctx.facts.extend(ef_post);
+                vctx.facts.push(self.fold_const_ip_sizeof(&ens_final));
+            }
+        }
+        let eff_ce = view_ce_owned.as_deref().unwrap_or(check_ensures);
+        self.walk_expr(body, &mut vctx, eff_ce);
+        if *body.ty_ref() != Type::Never {
+            self.flush_all_dirty(&mut vctx, &body.loc);
+        }
+        for pk in &mut_arg_places {
+            ctx.invalidate_overlapping(pk);
+        }
+        let mut mroots = HashSet::new();
+        collect_mutated_struct_roots(body, self.env, &mut mroots);
+        let view_roots: HashSet<&str> = names.iter().map(|s| s.as_str()).collect();
+        let mut outer_mroots = HashSet::new();
+        for r in &mroots {
+            if !view_roots.contains(r.as_str()) {
+                outer_mroots.insert(r.clone());
+            } else if let Some(pk) = vctx.view_place_aliases.get(r) {
+                if !view_roots.contains(pk.root()) {
+                    outer_mroots.insert(pk.root().to_string());
+                }
+            }
+        }
+        ctx.invalidate_mutated_roots(&outer_mroots);
+    }
+
+    fn walk_expr(&mut self, e: &Expr, ctx: &mut OblCtx, check_ensures: &[Ip]) {
         let loc = &e.loc;
         match &e.kind {
-            ExprKind::Var { .. }
+            ExprKind::Var { name, top_ref: None } => {
+                let pk = ctx.place_key_for_name(name);
+                self.flush_subplaces(ctx, &pk, loc);
+                self.check_tail_ensures(e, ctx, check_ensures);
+            }
+            ExprKind::Var { top_ref: Some(_), .. }
             | ExprKind::Int(_)
             | ExprKind::Float(_)
             | ExprKind::Bool(_)
@@ -1387,156 +4379,23 @@ impl<'a> OblGen<'a> {
             }
 
             ExprKind::Let { bindings, kind, body, .. } => {
-                let is_var = *kind == LetKind::Var;
-                let empty_s = HashMap::new();
-                let empty_t = HashMap::new();
-                let body_ctx = if matches!(kind, LetKind::Sequential | LetKind::Var) {
-                    let mut c = ctx.clone();
-                    for b in bindings {
-                        self.walk_expr(&b.init, &c, &[]);
-                        let bty = b.ty_ann.clone().unwrap_or_else(|| b.init.ty_ref().clone());
-                        self.emit_type_slice_agreement(
-                            &c,
-                            b.init.ty_ref(),
-                            &bty,
-                            &format!("slice length agreement for binding `{}`", b.name),
-                            &b.init.loc,
-                            &empty_s,
-                            &empty_t,
-                            &[],
-                        );
-                        c.var_tys.insert(b.name.clone(), bty.clone());
-                        if !is_var && bty.is_int() {
-                            let Type::Int(w, s) = bty else { unreachable!() };
-                            let bix = Ix::Var(b.name.clone(), w, s);
-                            let old_info = c.vars.get(&b.name).copied();
-                            let shadowed = old_info.is_some() || c.immut_vars.contains_key(&b.name);
-                            let (rhs_ix, ex, ef) = self.expr_to_ix_or_fresh(
-                                &b.init,
-                                &c,
-                                if shadowed { None } else { Some(bix.clone()) },
-                                0,
-                            );
-                            let (c_base, rhs_ix2, ef2) = if let Some((ow, os)) = old_info {
-                                let prev = self.next_id("shadow");
-                                let mut smap = HashMap::new();
-                                smap.insert(b.name.clone(), (prev.clone(), ow, os));
-                                let mut subst = HashMap::new();
-                                subst.insert(b.name.clone(), Ix::Var(prev, ow, os));
-                                (
-                                    c.rename_shadowed(&smap),
-                                    rhs_ix.subst_ix(&subst),
-                                    ef.iter().map(|f| f.subst_ix(&subst)).collect(),
-                                )
-                            } else {
-                                (c, rhs_ix, ef)
-                            };
-                            let eq_ix = if rhs_ix2 == bix { None } else { Some(rhs_ix2) };
-                            c = c_base
-                                .add_extra_vars(&ex)
-                                .bind_immut_int(&b.name, w, s, eq_ix)
-                                .add_facts(ef2);
-                        } else {
-                            let old_info = c.vars.get(&b.name).copied();
-                            let c_pre = if is_var {
-                                c
-                            } else {
-                                self.add_call_ensures_fact(&b.init, None, &bty, &c)
-                            };
-                            c = if let Some((ow, os)) = old_info {
-                                let prev = self.next_id("shadow");
-                                let mut smap = HashMap::new();
-                                smap.insert(b.name.clone(), (prev, ow, os));
-                                c_pre.rename_shadowed(&smap)
-                            } else {
-                                let mut ds = HashSet::new();
-                                ds.insert(b.name.clone());
-                                let mut cc = c_pre;
-                                cc.facts = drop_facts_mentioning(&cc.facts, &ds);
-                                cc.immut_vars.remove(&b.name);
-                                cc
-                            };
-                        }
-                    }
-                    c
-                } else {
-                    for b in bindings {
-                        self.walk_expr(&b.init, ctx, &[]);
-                        let bty = b.ty_ann.clone().unwrap_or_else(|| b.init.ty_ref().clone());
-                        self.emit_type_slice_agreement(
-                            ctx,
-                            b.init.ty_ref(),
-                            &bty,
-                            &format!("slice length agreement for binding `{}`", b.name),
-                            &b.init.loc,
-                            &empty_s,
-                            &empty_t,
-                            &[],
-                        );
-                    }
-                    let mut shadow_map: HashMap<String, (String, u32, bool)> = HashMap::new();
-                    for b in bindings {
-                        if let Some(&(ow, os)) = ctx.vars.get(&b.name) {
-                            if !shadow_map.contains_key(&b.name) {
-                                shadow_map.insert(b.name.clone(), (self.next_id("shadow"), ow, os));
-                            }
-                        }
-                    }
-                    let shadow_subst: HashMap<String, Ix> = shadow_map
-                        .iter()
-                        .map(|(old, (new_n, ow, os))| (old.clone(), Ix::Var(new_n.clone(), *ow, *os)))
-                        .collect();
-                    let mut c = ctx.rename_shadowed(&shadow_map);
-                    for b in bindings {
-                        let bty = b.ty_ann.clone().unwrap_or_else(|| b.init.ty_ref().clone());
-                        c.var_tys.insert(b.name.clone(), bty.clone());
-                        if let Type::Int(w, s) = bty {
-                            let bix = Ix::Var(b.name.clone(), w, s);
-                            let shadowed = shadow_map.contains_key(&b.name);
-                            let (rhs_ix, ex, ef) = self.expr_to_ix_or_fresh(
-                                &b.init,
-                                ctx,
-                                if shadowed { None } else { Some(bix.clone()) },
-                                0,
-                            );
-                            let rhs_ix2 = if shadow_subst.is_empty() { rhs_ix } else { rhs_ix.subst_ix(&shadow_subst) };
-                            let ef2: Vec<Ip> = if shadow_subst.is_empty() {
-                                ef
-                            } else {
-                                ef.iter().map(|f| f.subst_ix(&shadow_subst)).collect()
-                            };
-                            c = c.add_extra_vars(&ex);
-                            c.vars.insert(b.name.clone(), (w, s));
-                            c.immut_vars.insert(b.name.clone(), (w, s));
-                            if rhs_ix2 != bix {
-                                c.facts.push(Ip::Cmp(IxCmpOp::Eq, bix, rhs_ix2, s));
-                            }
-                            c.facts.extend(ef2);
-                        } else {
-                            let (cex, cef) = self.call_ensures_facts(&b.init, None, ctx);
-                            let cef2: Vec<Ip> = if shadow_subst.is_empty() {
-                                cef
-                            } else {
-                                cef.iter().map(|f| f.subst_ix(&shadow_subst)).collect()
-                            };
-                            c = c.add_extra_vars(&cex);
-                            c.immut_vars.remove(&b.name);
-                            c.facts.extend(cef2);
-                        }
-                    }
-                    c
-                };
-                self.walk_expr(body, &body_ctx, check_ensures);
+                self.walk_let(bindings, kind, body, ctx, check_ensures);
             }
 
             ExprKind::If { cond, then_br, else_br } => {
                 self.walk_expr(cond, ctx, &[]);
-                let t_facts = self.expr_to_ip_true(cond, &ctx.immut_vars);
-                let f_facts = self.expr_to_ip_false(cond, &ctx.immut_vars);
-                let tctx = ctx.add_facts(t_facts);
-                let fctx = ctx.add_facts(f_facts);
-                self.walk_expr(then_br, &tctx, check_ensures);
-                self.walk_expr(else_br, &fctx, check_ensures);
+                let t_facts = self.expr_to_ip_true(cond, &ctx.immut_vars, Some(ctx));
+                let f_facts = self.expr_to_ip_false(cond, &ctx.immut_vars, Some(ctx));
+                let mut tctx = ctx.add_facts(t_facts);
+                let mut fctx = ctx.add_facts(f_facts);
+                self.walk_expr(then_br, &mut tctx, check_ensures);
+                if *then_br.ty_ref() != Type::Never {
+                    self.flush_all_dirty(&mut tctx, &then_br.loc);
+                }
+                self.walk_expr(else_br, &mut fctx, check_ensures);
+                if *else_br.ty_ref() != Type::Never {
+                    self.flush_all_dirty(&mut fctx, &else_br.loc);
+                }
                 let empty_s = HashMap::new();
                 let empty_t = HashMap::new();
                 self.emit_type_slice_agreement(
@@ -1559,32 +4418,46 @@ impl<'a> OblGen<'a> {
                     &empty_t,
                     &[],
                 );
+                let mut mroots = HashSet::new();
+                collect_mutated_struct_roots(then_br, self.env, &mut mroots);
+                collect_mutated_struct_roots(else_br, self.env, &mut mroots);
+                for (k, st) in &ctx.struct_places {
+                    if st.dirty {
+                        mroots.insert(k.root().to_string());
+                    }
+                }
+                ctx.invalidate_mutated_roots(&mroots);
+                ctx.struct_places.retain(|_, st| !st.dirty);
             }
 
             ExprKind::Begin(es) => {
-                let mut c = ctx.clone();
                 for (i, cur) in es.iter().enumerate() {
                     if i + 1 == es.len() {
-                        self.walk_expr(cur, &c, check_ensures);
+                        self.walk_expr(cur, ctx, check_ensures);
                     } else {
-                        self.walk_expr(cur, &c, &[]);
+                        self.walk_expr(cur, ctx, &[]);
                         match &cur.kind {
                             ExprKind::If { cond, then_br, else_br } => {
                                 if *then_br.ty_ref() == Type::Never && *else_br.ty_ref() != Type::Never {
-                                    let ff = self.expr_to_ip_false(cond, &c.immut_vars);
-                                    c = c.add_facts(ff);
+                                    let ff = self.expr_to_ip_false(cond, &ctx.immut_vars, Some(ctx));
+                                    ctx.facts.extend(ff);
                                 } else if *else_br.ty_ref() == Type::Never && *then_br.ty_ref() != Type::Never {
-                                    let tf = self.expr_to_ip_true(cond, &c.immut_vars);
-                                    c = c.add_facts(tf);
+                                    let tf = self.expr_to_ip_true(cond, &ctx.immut_vars, Some(ctx));
+                                    ctx.facts.extend(tf);
                                 }
                             }
                             ExprKind::Assert(pred) => {
-                                c = c.add_facts(vec![pred.clone()]);
+                                let empty_s = HashMap::new();
+                                let empty_pb = HashMap::new();
+                                let mut ef = Vec::new();
+                                let resolved = self.resolve_ip_with_bindings(ctx, pred, &empty_s, &empty_pb, &mut ef);
+                                ctx.facts.extend(ef);
+                                ctx.facts.push(self.fold_const_ip_sizeof(&resolved));
                             }
                             ExprKind::Call { .. }
                             | ExprKind::TailCall { .. }
                             | ExprKind::Dispatch { .. } => {
-                                c = self.add_call_ensures_fact(cur, None, &Type::Unit, &c);
+                                *ctx = self.add_call_ensures_fact(cur, None, &Type::Unit, ctx);
                             }
                             _ => {}
                         }
@@ -1596,25 +4469,48 @@ impl<'a> OblGen<'a> {
                 for a in args {
                     self.walk_expr(a, ctx, &[]);
                 }
+                self.flush_all_dirty(ctx, loc);
                 if let Some((cref, decl)) = self.env.lookup_fn(callee) {
                     let tenv = Self::build_fn_tenv(&decl, type_args);
+                    let dparams = decl.params().to_vec();
+                    let dreqs = decl.requires().to_vec();
+                    let dens = decl.ensures().to_vec();
                     let (subst, _ex, ef) = self.build_call_subst(&decl, &[], args, ctx);
-                    for req in decl.requires() {
+                    let mut place_bindings: HashMap<String, PlaceBinding<'_>> = HashMap::new();
+                    for (p, a) in dparams.iter().zip(args.iter()) {
+                        let pty = if tenv.is_empty() {
+                            p.ty.clone()
+                        } else {
+                            p.ty.subst_types(&tenv)
+                        };
+                        if matches!(pty, Type::Struct(_, _)) {
+                            place_bindings.insert(p.name.clone(), PlaceBinding::Expr(a));
+                        }
+                    }
+                    for req in &dreqs {
                         let req_t = if tenv.is_empty() {
                             req.clone()
                         } else {
                             req.subst_types(&tenv)
                         };
-                        let req_f = self.fold_const_ip_sizeof(&req_t.subst_ix(&subst));
+                        let mut req_ef = ef.clone();
+                        let resolved = self.resolve_ip_with_bindings(
+                            ctx,
+                            &req_t,
+                            &subst,
+                            &place_bindings,
+                            &mut req_ef,
+                        );
+                        let req_f = self.fold_const_ip_sizeof(&resolved);
                         self.emit_obl(
                             ctx,
                             req_f,
                             format!("precondition (#:requires) of `{}`", cref.name),
                             loc,
-                            ef.clone(),
+                            req_ef,
                         );
                     }
-                    for (p, a) in decl.params().iter().zip(args.iter()) {
+                    for (p, a) in dparams.iter().zip(args.iter()) {
                         self.emit_type_slice_agreement(
                             ctx,
                             a.ty_ref(),
@@ -1626,6 +4522,9 @@ impl<'a> OblGen<'a> {
                             &ef,
                         );
                     }
+                    let mut res_skip = HashSet::new();
+                    res_skip.insert("result".to_string());
+                    self.preopen_ensures_arg_fields(ctx, &dens, &dparams, args, &res_skip);
                 }
                 self.check_tail_ensures(e, ctx, check_ensures);
             }
@@ -1640,11 +4539,17 @@ impl<'a> OblGen<'a> {
                 for a in args {
                     self.walk_expr(a, ctx, &[]);
                 }
+                if *tail {
+                    self.flush_all_dirty(ctx, loc);
+                }
+                let mut mut_arg_places: Vec<StructPlaceKey> = Vec::new();
+                let mut post_ens_info: Option<(Vec<Ip>, Vec<KParam>)> = None;
                 if let Some((_, dt)) = self.env.lookup_dispatch_table(table) {
                     let dt_name = dt.name.clone();
                     let dt_len = dt.entries.len();
                     let dt_params = dt.params.clone();
                     let dt_requires = dt.requires.clone();
+                    let dt_ensures = dt.ensures.clone();
                     let kw = if *tail { "tail-dispatch" } else { "dispatch" };
                     self.emit_index_bounds(
                         ctx,
@@ -1654,18 +4559,37 @@ impl<'a> OblGen<'a> {
                         loc,
                     );
                     let (subst, _ex, ef) = self.build_params_subst(&[], &dt_params, &[], args, ctx);
+                    let mut place_bindings: HashMap<String, PlaceBinding<'_>> = HashMap::new();
+                    for (p, a) in dt_params.iter().zip(args.iter()) {
+                        if matches!(p.ty, Type::Struct(_, _)) {
+                            place_bindings.insert(p.name.clone(), PlaceBinding::Expr(a));
+                        }
+                    }
                     let empty_t = HashMap::new();
                     for req in &dt_requires {
-                        let req_f = self.fold_const_ip_sizeof(&req.subst_ix(&subst));
+                        let mut req_ef = ef.clone();
+                        let resolved = self.resolve_ip_with_bindings(
+                            ctx,
+                            req,
+                            &subst,
+                            &place_bindings,
+                            &mut req_ef,
+                        );
+                        let req_f = self.fold_const_ip_sizeof(&resolved);
                         self.emit_obl(
                             ctx,
                             req_f,
                             format!("precondition (#:requires) of dispatch table `{}`", dt_name),
                             loc,
-                            ef.clone(),
+                            req_ef,
                         );
                     }
                     for (p, a) in dt_params.iter().zip(args.iter()) {
+                        if p.mode == Mode::Mut {
+                            if let Some(pk) = ctx.place_key(a) {
+                                mut_arg_places.push(pk);
+                            }
+                        }
                         self.emit_type_slice_agreement(
                             ctx,
                             a.ty_ref(),
@@ -1677,6 +4601,17 @@ impl<'a> OblGen<'a> {
                             &ef,
                         );
                     }
+                    if !dt_ensures.is_empty() {
+                        post_ens_info = Some((dt_ensures, dt_params));
+                    }
+                }
+                for pk in &mut_arg_places {
+                    ctx.invalidate_overlapping(pk);
+                }
+                if let Some((dens, dparams)) = post_ens_info {
+                    let mut res_skip = HashSet::new();
+                    res_skip.insert("result".to_string());
+                    self.preopen_ensures_arg_fields(ctx, &dens, &dparams, args, &res_skip);
                 }
                 self.check_tail_ensures(e, ctx, check_ensures);
             }
@@ -1685,35 +4620,66 @@ impl<'a> OblGen<'a> {
                 for a in args {
                     self.walk_expr(a, ctx, &[]);
                 }
+                let mut mut_arg_places: Vec<StructPlaceKey> = Vec::new();
+                let mut invalidate_all_places = false;
+                let mut post_ens_info: Option<(Vec<Ip>, Vec<KParam>)> = None;
                 match callee {
                     Callee::TopLevel(r) => {
                         if let Some((cref, decl)) = self.env.lookup_fn(r) {
                             let tenv = Self::build_fn_tenv(&decl, type_args);
+                            let dparams = decl.params().to_vec();
+                            let dreqs = decl.requires().to_vec();
+                            let dens = decl.ensures().to_vec();
+                            let target_feats: Vec<String> = match decl {
+                                FnCalleeDecl::Fn(dfn) => dfn.attrs.target.clone(),
+                                _ => Vec::new(),
+                            };
                             let (subst, _ex, ef) = self.build_call_subst(&decl, ghost_args, args, ctx);
+                            let mut place_bindings: HashMap<String, PlaceBinding<'_>> = HashMap::new();
+                            for (p, a) in dparams.iter().zip(args.iter()) {
+                                let pty = if tenv.is_empty() {
+                                    p.ty.clone()
+                                } else {
+                                    p.ty.subst_types(&tenv)
+                                };
+                                if matches!(pty, Type::Struct(_, _)) {
+                                    place_bindings.insert(p.name.clone(), PlaceBinding::Expr(a));
+                                }
+                            }
                             let mut cpu_set = HashSet::new();
                             cpu_set.insert(CPU_FEATURES_VAR.to_string());
-                            for req in decl.requires() {
+                            for req in &dreqs {
                                 let req_t = if tenv.is_empty() {
                                     req.clone()
                                 } else {
                                     req.subst_types(&tenv)
                                 };
-                                let req_f = self.fold_const_ip_sizeof(&req_t.subst_ix(&subst));
-                                let reason = match decl {
-                                    FnCalleeDecl::Fn(dfn)
-                                        if !dfn.attrs.target.is_empty() && req.mentions_any(&cpu_set) =>
-                                    {
-                                        let fs = dfn.attrs.target.join(" ");
-                                        format!(
-                                            "`{}` is compiled with #:target {}: call it under `(if (cpu-has? {}) ...)` or from a function with the same #:target",
-                                            cref.name, fs, fs
-                                        )
-                                    }
-                                    _ => format!("precondition (#:requires) of `{}`", cref.name),
+                                let mut req_ef = ef.clone();
+                                let resolved = self.resolve_ip_with_bindings(
+                                    ctx,
+                                    &req_t,
+                                    &subst,
+                                    &place_bindings,
+                                    &mut req_ef,
+                                );
+                                let req_f = self.fold_const_ip_sizeof(&resolved);
+                                let reason = if !target_feats.is_empty() && req.mentions_any(&cpu_set) {
+                                    let fs = target_feats.join(" ");
+                                    format!(
+                                        "`{}` is compiled with #:target {}: call it under `(if (cpu-has? {}) ...)` or from a function with the same #:target",
+                                        cref.name, fs, fs
+                                    )
+                                } else {
+                                    format!("precondition (#:requires) of `{}`", cref.name)
                                 };
-                                self.emit_obl(ctx, req_f, reason, loc, ef.clone());
+                                self.emit_obl(ctx, req_f, reason, loc, req_ef);
                             }
-                            for (p, a) in decl.params().iter().zip(args.iter()) {
+                            for (p, a) in dparams.iter().zip(args.iter()) {
+                                if p.mode == Mode::Mut {
+                                    if let Some(pk) = ctx.place_key(a) {
+                                        mut_arg_places.push(pk);
+                                    }
+                                }
                                 self.emit_type_slice_agreement(
                                     ctx,
                                     a.ty_ref(),
@@ -1725,9 +4691,39 @@ impl<'a> OblGen<'a> {
                                     &ef,
                                 );
                             }
+                            let mut fn_mut_roots = HashSet::new();
+                            for (p, a) in dparams.iter().zip(args.iter()) {
+                                if matches!(p.ty, Type::Fn(_, _, _)) {
+                                    if let ExprKind::Lambda { body: lbody, .. } = &a.kind {
+                                        if expr_may_mutate_unknown_outer(lbody) {
+                                            self.flush_all_dirty(ctx, loc);
+                                            invalidate_all_places = true;
+                                        } else {
+                                            collect_mutated_struct_roots(lbody, self.env, &mut fn_mut_roots);
+                                        }
+                                    } else {
+                                        self.flush_all_dirty(ctx, loc);
+                                        invalidate_all_places = true;
+                                    }
+                                }
+                            }
+                            if !invalidate_all_places && !fn_mut_roots.is_empty() {
+                                for r in &fn_mut_roots {
+                                    self.flush_root(ctx, r, loc);
+                                }
+                                ctx.invalidate_mutated_roots(&fn_mut_roots);
+                            }
+                            if !dens.is_empty() {
+                                post_ens_info = Some((dens, dparams));
+                            }
                         }
                     }
                     Callee::Local(lname) => {
+                        self.flush_all_dirty(ctx, loc);
+                        if lname == "yield" && ctx.view_out_params.is_some() {
+                            self.check_view_yield_ensures(args, loc, ctx);
+                        }
+                        invalidate_all_places = true;
                         if let Some(Type::Fn(fparams, _, _)) = ctx.var_tys.get(lname).cloned() {
                             let (subst, _ex, ef) = self.build_params_subst(&[], &fparams, &[], args, ctx);
                             let empty_t = HashMap::new();
@@ -1746,6 +4742,18 @@ impl<'a> OblGen<'a> {
                         }
                     }
                 }
+                if invalidate_all_places {
+                    ctx.struct_places.clear();
+                } else {
+                    for pk in &mut_arg_places {
+                        ctx.invalidate_overlapping(pk);
+                    }
+                }
+                if let Some((dens, dparams)) = post_ens_info {
+                    let mut res_skip = HashSet::new();
+                    res_skip.insert("result".to_string());
+                    self.preopen_ensures_arg_fields(ctx, &dens, &dparams, args, &res_skip);
+                }
                 self.check_tail_ensures(e, ctx, check_ensures);
             }
 
@@ -1753,18 +4761,100 @@ impl<'a> OblGen<'a> {
                 match op.as_str() {
                     "and" => {
                         let mut c = ctx.clone();
-                        for a in args {
-                            self.walk_expr(a, &c, &[]);
-                            let tf = self.expr_to_ip_true(a, &c.immut_vars);
+                        let mut any_mut = false;
+                        for (idx, a) in args.iter().enumerate() {
+                            let mut mr = HashSet::new();
+                            collect_mutated_struct_roots(a, self.env, &mut mr);
+                            if idx > 0 && !mr.is_empty() {
+                                any_mut = true;
+                            }
+                            self.walk_expr(a, &mut c, &[]);
+                            if idx > 0 && !mr.is_empty() {
+                                self.flush_all_dirty(&mut c, &a.loc);
+                                ctx.invalidate_mutated_roots(&mr);
+                            } else {
+                                for (pk, st) in &c.struct_places {
+                                    if !st.dirty && !ctx.struct_places.contains_key(pk) {
+                                        for ix in st.field_ix.values() {
+                                            if let Ix::Var(vn, w, s) = ix {
+                                                ctx.vars.insert(vn.clone(), (*w, *s));
+                                            }
+                                        }
+                                        if st.opened_fact != Ip::Bool(true) {
+                                            ctx.facts.push(st.opened_fact.clone());
+                                        }
+                                        ctx.struct_places.insert(pk.clone(), st.clone());
+                                    }
+                                }
+                            }
+                            let tf = self.expr_to_ip_true(a, &c.immut_vars, Some(&c));
                             c = c.add_facts(tf);
+                        }
+                        if any_mut {
+                            for st in ctx.struct_places.values_mut() {
+                                st.dirty = false;
+                            }
                         }
                     }
                     "or" => {
                         let mut c = ctx.clone();
-                        for a in args {
-                            self.walk_expr(a, &c, &[]);
-                            let ff = self.expr_to_ip_false(a, &c.immut_vars);
+                        let mut any_mut = false;
+                        for (idx, a) in args.iter().enumerate() {
+                            let mut mr = HashSet::new();
+                            collect_mutated_struct_roots(a, self.env, &mut mr);
+                            if idx > 0 && !mr.is_empty() {
+                                any_mut = true;
+                            }
+                            self.walk_expr(a, &mut c, &[]);
+                            if idx > 0 && !mr.is_empty() {
+                                self.flush_all_dirty(&mut c, &a.loc);
+                                ctx.invalidate_mutated_roots(&mr);
+                            } else {
+                                for (pk, st) in &c.struct_places {
+                                    if !st.dirty && !ctx.struct_places.contains_key(pk) {
+                                        for ix in st.field_ix.values() {
+                                            if let Ix::Var(vn, w, s) = ix {
+                                                ctx.vars.insert(vn.clone(), (*w, *s));
+                                            }
+                                        }
+                                        if st.opened_fact != Ip::Bool(true) {
+                                            ctx.facts.push(st.opened_fact.clone());
+                                        }
+                                        ctx.struct_places.insert(pk.clone(), st.clone());
+                                    }
+                                }
+                            }
+                            let ff = self.expr_to_ip_false(a, &c.immut_vars, Some(&c));
                             c = c.add_facts(ff);
+                        }
+                        if any_mut {
+                            for st in ctx.struct_places.values_mut() {
+                                st.dirty = false;
+                            }
+                        }
+                    }
+                    "mut-set!" if args.len() == 2 => {
+                        self.walk_expr_place_target(&args[0], ctx);
+                        self.walk_expr(&args[1], ctx, &[]);
+                        if let Some(pk) = ctx.place_key(&args[0]) {
+                            ctx.invalidate_overlapping(&pk);
+                        }
+                    }
+                    "swap!" if args.len() == 2 => {
+                        self.walk_expr(&args[0], ctx, &[]);
+                        self.walk_expr(&args[1], ctx, &[]);
+                        for a in args {
+                            if let Some(pk) = ctx.place_key(a) {
+                                self.flush_overlapping(ctx, &pk, loc);
+                                ctx.invalidate_overlapping(&pk);
+                            }
+                        }
+                    }
+                    "mut-as-ptr" if !args.is_empty() => {
+                        self.walk_expr(&args[0], ctx, &[]);
+                        if let Some(pk) = ctx.place_key(&args[0]) {
+                            self.flush_overlapping(ctx, &pk, loc);
+                            ctx.invalidate_overlapping(&pk);
                         }
                     }
                     _ => {
@@ -1941,14 +5031,18 @@ impl<'a> OblGen<'a> {
             }
 
             ExprKind::Lambda { params, body, .. } => {
+                self.flush_all_dirty(ctx, loc);
                 let mut lctx = ctx.clone();
                 lctx.loop_stack.clear();
                 lctx.fn_ensures.clear();
+                lctx.view_out_params = None;
+                lctx.struct_places.clear();
                 lctx.ret_ty = match e.ty_ref() {
                     Type::Fn(_, r, _) => Some((**r).clone()),
                     _ => None,
                 };
                 for p in params {
+                    lctx.clear_aliases_for_rebind(&p.name);
                     lctx.var_tys.insert(p.name.clone(), p.ty.clone());
                     if p.mode != Mode::Mut {
                         if let Type::Int(w, s) = p.ty {
@@ -1961,7 +5055,10 @@ impl<'a> OblGen<'a> {
                     lctx.facts = drop_facts_mentioning(&lctx.facts, &ds);
                     lctx.immut_vars.remove(&p.name);
                 }
-                self.walk_expr(body, &lctx, &[]);
+                self.walk_expr(body, &mut lctx, &[]);
+                if *body.ty_ref() != Type::Never {
+                    self.flush_all_dirty(&mut lctx, &body.loc);
+                }
                 if let Type::Fn(_, eret, _) = e.ty_ref() {
                     let empty_s = HashMap::new();
                     let empty_t = HashMap::new();
@@ -1979,8 +5076,20 @@ impl<'a> OblGen<'a> {
                 self.check_tail_ensures(e, ctx, check_ensures);
             }
 
-            ExprKind::StructMake { field_exprs, .. }
-            | ExprKind::UnionMake { field_exprs, .. }
+            ExprKind::StructMake {
+                struct_ref,
+                type_args,
+                field_exprs,
+                ..
+            } => {
+                for fe in field_exprs {
+                    self.walk_expr(fe, ctx, &[]);
+                }
+                self.emit_struct_make_invariant(ctx, struct_ref, type_args, field_exprs, loc);
+                self.check_tail_ensures(e, ctx, check_ensures);
+            }
+
+            ExprKind::UnionMake { field_exprs, .. }
             | ExprKind::ArrayMake(field_exprs)
             | ExprKind::ActorSpawn { inits: field_exprs, .. } => {
                 for fe in field_exprs {
@@ -1989,14 +5098,179 @@ impl<'a> OblGen<'a> {
                 self.check_tail_ensures(e, ctx, check_ensures);
             }
 
-            ExprKind::Field { target, .. } | ExprKind::ArrayRepeat { val: target, .. } => {
+            ExprKind::Field { target, field_name } => {
+                self.walk_expr_place_target(target, ctx);
+                if let Some(this_pk) = ctx.place_key(e) {
+                    self.flush_subplaces(ctx, &this_pk, loc);
+                }
+                if let Some(pk) = ctx.place_key(target) {
+                    if let Type::Int(w, s) = *e.ty_ref() {
+                        self.ensure_field_path_ix(ctx, &pk, field_name, w, s);
+                    } else if let Type::Struct(sref, targs) = target.ty_ref() {
+                        let needs_open = self
+                            .env
+                            .lookup_struct(sref)
+                            .map_or(false, |(_, sd)| sd.field_in_invariant(field_name));
+                        if needs_open {
+                            self.open_struct_place(ctx, &pk, sref, targs);
+                        }
+                    }
+                }
+                self.check_tail_ensures(e, ctx, check_ensures);
+            }
+
+            ExprKind::ArrayRepeat { val: target, .. } => {
                 self.walk_expr(target, ctx, &[]);
                 self.check_tail_ensures(e, ctx, check_ensures);
             }
 
-            ExprKind::SetField { target, val, .. } => {
-                self.walk_expr(target, ctx, &[]);
+            ExprKind::SetField { target, field_name, val, .. } => {
+                self.walk_expr_place_target(target, ctx);
                 self.walk_expr(val, ctx, &[]);
+                if let Type::Struct(sref, targs) = target.ty_ref() {
+                    let sref = sref.clone();
+                    let targs = targs.clone();
+                    let inv_info = self.env.lookup_struct(&sref).and_then(|(_, sd)| {
+                        if sd.field_in_invariant(field_name) {
+                            Some((
+                                sd.name.clone(),
+                                sd.invariant.clone().unwrap(),
+                                sd.invariant_fields(),
+                                sd.forall.clone(),
+                                sd.fields.clone(),
+                            ))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((sname, inv, inv_fields, forall, sfields)) = inv_info {
+                        if let Some(pk) = ctx.place_key(target) {
+                            self.open_struct_place(ctx, &pk, &sref, &targs);
+                            if val.ty_ref().is_int() {
+                                let (val_ix, ex, ef) = self.expr_to_ix_or_fresh(val, ctx, None, 0);
+                                for (vn, w, s) in ex {
+                                    ctx.vars.insert(vn, (w, s));
+                                }
+                                ctx.facts.extend(ef);
+                                if let Some(st) = ctx.struct_places.get_mut(&pk) {
+                                    st.field_ix.insert(field_name.clone(), val_ix);
+                                    st.dirty = true;
+                                    st.dirty_loc = loc.clone();
+                                }
+                            } else if matches!(val.ty_ref(), Type::Struct(_, _)) {
+                                let sub_pk =
+                                    StructPlaceKey::Field(Box::new(pk.clone()), field_name.clone());
+                                let pre_ctx = ctx.clone();
+                                ctx.invalidate_subplaces(&sub_pk);
+                                let empty_s = HashMap::new();
+                                if matches!(val.kind, ExprKind::StructMake { .. }) {
+                                    self.record_struct_make_fields(val, &sub_pk, ctx, &pre_ctx, &empty_s);
+                                } else if let Some(src_pk) = pre_ctx.place_key(val) {
+                                    let (_, src_parts) = src_pk.to_parts();
+                                    for (k, mut st) in pre_ctx.struct_places {
+                                        if src_pk.is_prefix_of(&k) {
+                                            let (_, k_parts) = k.to_parts();
+                                            let tail = &k_parts[src_parts.len()..];
+                                            let dst_k = sub_pk.append_fields(tail);
+                                            st.dirty = false;
+                                            ctx.struct_places.insert(dst_k, st);
+                                        }
+                                    }
+                                }
+                                if let Some(st) = ctx.struct_places.get_mut(&pk) {
+                                    st.dirty = true;
+                                    st.dirty_loc = loc.clone();
+                                }
+                            }
+                        } else {
+                            let mut tenv = HashMap::new();
+                            for (tv, ta) in forall.iter().zip(targs.iter()) {
+                                tenv.insert(tv.clone(), ta.clone());
+                            }
+                            let mut tmp_ctx = ctx.clone();
+                            let mut pre_subst = HashMap::new();
+                            let mut post_subst = HashMap::new();
+                            let mut pre_pb: HashMap<String, PlaceBinding<'_>> = HashMap::new();
+                            let mut post_pb: HashMap<String, PlaceBinding<'_>> = HashMap::new();
+                            let mut ef = Vec::new();
+                            if val.ty_ref().is_int() {
+                                let (val_ix, ex, val_ef) = self.expr_to_ix_or_fresh(val, &tmp_ctx, None, 0);
+                                for (vn, w, s) in ex {
+                                    tmp_ctx.vars.insert(vn, (w, s));
+                                }
+                                ef.extend(val_ef);
+                                for f in &sfields {
+                                    if inv_fields.contains(&f.name) {
+                                        if let Type::Int(w, s) = f.ty.subst_types(&tenv) {
+                                            let vn = self.next_id(&format!("sf_{}", f.name));
+                                            tmp_ctx.vars.insert(vn.clone(), (w, s));
+                                            let vix = Ix::Var(vn, w, s);
+                                            pre_subst.insert(f.name.clone(), vix.clone());
+                                            if &f.name == field_name {
+                                                post_subst.insert(f.name.clone(), val_ix.clone());
+                                            } else {
+                                                post_subst.insert(f.name.clone(), vix);
+                                            }
+                                        } else if matches!(f.ty.subst_types(&tenv), Type::Struct(_, _)) {
+                                            let syn = self.next_id(&format!("sfs_{}", f.name));
+                                            tmp_ctx.var_tys.insert(syn.clone(), f.ty.subst_types(&tenv));
+                                            pre_pb.insert(f.name.clone(), PlaceBinding::Place(StructPlaceKey::Var(syn.clone())));
+                                            post_pb.insert(f.name.clone(), PlaceBinding::Place(StructPlaceKey::Var(syn)));
+                                        }
+                                    }
+                                }
+                            } else {
+                                for f in &sfields {
+                                    if inv_fields.contains(&f.name) {
+                                        let fty = f.ty.subst_types(&tenv);
+                                        if let Type::Int(w, s) = fty {
+                                            let vn = self.next_id(&format!("sf_{}", f.name));
+                                            tmp_ctx.vars.insert(vn.clone(), (w, s));
+                                            let vix = Ix::Var(vn, w, s);
+                                            pre_subst.insert(f.name.clone(), vix.clone());
+                                            post_subst.insert(f.name.clone(), vix);
+                                        } else if matches!(fty, Type::Struct(_, _)) {
+                                            let syn = self.next_id(&format!("sfs_{}", f.name));
+                                            tmp_ctx.var_tys.insert(syn.clone(), fty);
+                                            pre_pb.insert(f.name.clone(), PlaceBinding::Place(StructPlaceKey::Var(syn.clone())));
+                                            if &f.name == field_name {
+                                                post_pb.insert(f.name.clone(), PlaceBinding::Expr(val));
+                                            } else {
+                                                post_pb.insert(f.name.clone(), PlaceBinding::Place(StructPlaceKey::Var(syn)));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let inv_t = if tenv.is_empty() { inv } else { inv.subst_types(&tenv) };
+                            let pre_inv = self.resolve_ip_with_bindings(&mut tmp_ctx, &inv_t, &pre_subst, &pre_pb, &mut ef);
+                            ef.push(self.fold_const_ip_sizeof(&pre_inv));
+                            let post_inv = self.resolve_ip_with_bindings(&mut tmp_ctx, &inv_t, &post_subst, &post_pb, &mut ef);
+                            let goal = self.fold_const_ip_sizeof(&post_inv);
+                            tmp_ctx.facts.extend(ef);
+                            self.emit_obl(
+                                &tmp_ctx,
+                                goal,
+                                format!("struct invariant (#:invariant) of `{}` preserved", sname),
+                                loc,
+                                Vec::new(),
+                            );
+                        }
+                    } else if let Some(pk) = ctx.place_key(target) {
+                        let sub = StructPlaceKey::Field(Box::new(pk.clone()), field_name.clone());
+                        ctx.invalidate_subplaces(&sub);
+                        if val.ty_ref().is_int() && ctx.struct_places.contains_key(&pk) {
+                            let (val_ix, ex, ef) = self.expr_to_ix_or_fresh(val, ctx, None, 0);
+                            for (vn, w, s) in ex {
+                                ctx.vars.insert(vn, (w, s));
+                            }
+                            ctx.facts.extend(ef);
+                            if let Some(st) = ctx.struct_places.get_mut(&pk) {
+                                st.field_ix.insert(field_name.clone(), val_ix);
+                            }
+                        }
+                    }
+                }
                 self.check_tail_ensures(e, ctx, check_ensures);
             }
 
@@ -2038,13 +5312,29 @@ impl<'a> OblGen<'a> {
                 self.check_tail_ensures(e, ctx, check_ensures);
             }
 
-            ExprKind::Match { target, arms, .. } => {
+            ExprKind::Match { target, target_mode, arms } => {
                 self.walk_expr(target, ctx, &[]);
                 let empty_s = HashMap::new();
                 let empty_t = HashMap::new();
+                let mut mroots = HashSet::new();
+                if *target_mode == Mode::Mut {
+                    if let Some(pk) = ctx.place_key(target) {
+                        mroots.insert(pk.root().to_string());
+                    }
+                }
                 for arm in arms {
+                    collect_mutated_struct_roots(&arm.body, self.env, &mut mroots);
                     let mut actx = ctx.clone();
+                    let arm_vset: HashSet<String> = arm.vars.iter().cloned().collect();
+                    let arm_ce_owned = self.freeze_ips_for_shadow(&mut actx, check_ensures, &arm_vset);
+                    let cur_fe = actx.fn_ensures.clone();
+                    if let Some(ffe) = self.freeze_ips_for_shadow(&mut actx, &cur_fe, &arm_vset) {
+                        actx.fn_ensures = ffe;
+                    }
                     for ((vn, &vm), vt) in arm.vars.iter().zip(arm.var_modes.iter()).zip(arm.var_types.iter()) {
+                        self.flush_root(&mut actx, vn, loc);
+                        actx.invalidate_root(vn);
+                        actx.clear_aliases_for_rebind(vn);
                         actx.var_tys.insert(vn.clone(), vt.clone());
                         if vm != Mode::Mut {
                             if let Type::Int(w, s) = *vt {
@@ -2057,7 +5347,11 @@ impl<'a> OblGen<'a> {
                         actx.facts = drop_facts_mentioning(&actx.facts, &ds);
                         actx.immut_vars.remove(vn);
                     }
-                    self.walk_expr(&arm.body, &actx, check_ensures);
+                    let arm_ce = arm_ce_owned.as_deref().unwrap_or(check_ensures);
+                    self.walk_expr(&arm.body, &mut actx, arm_ce);
+                    if *arm.body.ty_ref() != Type::Never {
+                        self.flush_all_dirty(&mut actx, &arm.body.loc);
+                    }
                     self.emit_type_slice_agreement(
                         &actx,
                         arm.body.ty_ref(),
@@ -2069,19 +5363,28 @@ impl<'a> OblGen<'a> {
                         &[],
                     );
                 }
+                for (k, st) in &ctx.struct_places {
+                    if st.dirty {
+                        mroots.insert(k.root().to_string());
+                    }
+                }
+                ctx.invalidate_mutated_roots(&mroots);
+                ctx.struct_places.retain(|_, st| !st.dirty);
             }
 
             ExprKind::Switch { target, arms, default } => {
                 self.walk_expr(target, ctx, &[]);
                 let empty_s = HashMap::new();
                 let empty_t = HashMap::new();
-                let tgt_ix = self.expr_to_ix(target, &ctx.immut_vars);
+                let tgt_ix = self.expr_to_ix(target, &ctx.immut_vars, Some(ctx));
                 let (tw, ts) = match *target.ty_ref() {
                     Type::Int(w, s) => (w, s),
                     _ => (64, true),
                 };
+                let mut mroots = HashSet::new();
                 let mut all_keys: Vec<i128> = Vec::new();
                 for arm in arms {
+                    collect_mutated_struct_roots(&arm.body, self.env, &mut mroots);
                     let mut arm_ks: Vec<i128> = Vec::with_capacity(arm.keys.len());
                     for k in &arm.keys {
                         if let SwitchKey::Lit(v) = k {
@@ -2089,7 +5392,7 @@ impl<'a> OblGen<'a> {
                             all_keys.push(*v);
                         }
                     }
-                    let actx = if let Some(ref tix) = tgt_ix {
+                    let mut actx = if let Some(ref tix) = tgt_ix {
                         if arm_ks.len() == 1 {
                             ctx.add_facts(vec![Ip::Cmp(
                                 IxCmpOp::Eq,
@@ -2109,7 +5412,10 @@ impl<'a> OblGen<'a> {
                     } else {
                         ctx.clone()
                     };
-                    self.walk_expr(&arm.body, &actx, check_ensures);
+                    self.walk_expr(&arm.body, &mut actx, check_ensures);
+                    if *arm.body.ty_ref() != Type::Never {
+                        self.flush_all_dirty(&mut actx, &arm.body.loc);
+                    }
                     self.emit_type_slice_agreement(
                         &actx,
                         arm.body.ty_ref(),
@@ -2121,7 +5427,8 @@ impl<'a> OblGen<'a> {
                         &[],
                     );
                 }
-                let dctx = if let Some(ref tix) = tgt_ix {
+                collect_mutated_struct_roots(default, self.env, &mut mroots);
+                let mut dctx = if let Some(ref tix) = tgt_ix {
                     if !all_keys.is_empty() && all_keys.len() <= 64 {
                         let ne_facts: Vec<Ip> = all_keys
                             .iter()
@@ -2134,7 +5441,10 @@ impl<'a> OblGen<'a> {
                 } else {
                     ctx.clone()
                 };
-                self.walk_expr(default, &dctx, check_ensures);
+                self.walk_expr(default, &mut dctx, check_ensures);
+                if *default.ty_ref() != Type::Never {
+                    self.flush_all_dirty(&mut dctx, &default.loc);
+                }
                 self.emit_type_slice_agreement(
                     &dctx,
                     default.ty_ref(),
@@ -2145,128 +5455,17 @@ impl<'a> OblGen<'a> {
                     &empty_t,
                     &[],
                 );
+                for (k, st) in &ctx.struct_places {
+                    if st.dirty {
+                        mroots.insert(k.root().to_string());
+                    }
+                }
+                ctx.invalidate_mutated_roots(&mroots);
+                ctx.struct_places.retain(|_, st| !st.dirty);
             }
 
-            ExprKind::LetView { names, view, body, .. } => {
-                match view {
-                    ViewExpr::Field(t, _)
-                    | ViewExpr::ArraySlice(t)
-                    | ViewExpr::BoxDeref(t)
-                    | ViewExpr::SharedDeref(t)
-                    | ViewExpr::InDeref(t)
-                    | ViewExpr::MaybeUninitDeref(t)
-                    | ViewExpr::Alias(t) => self.walk_expr(t, ctx, &[]),
-                    ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => {}
-                    ViewExpr::SliceAt(t, idx) => {
-                        self.walk_expr(t, ctx, &[]);
-                        self.walk_expr(idx, ctx, &[]);
-                        let bound_ix = match t.ty_ref() {
-                            Type::Slice(_, n_ix) => (**n_ix).clone(),
-                            Type::Array(_, len) => Ix::Lit(*len as i128, 64),
-                            _ => Ix::Lit(0, 64),
-                        };
-                        self.emit_index_bounds(ctx, idx, bound_ix, "slice-at index in bounds", loc);
-                    }
-                    ViewExpr::SubSlice(t, start, len) => {
-                        self.walk_expr(t, ctx, &[]);
-                        self.walk_expr(start, ctx, &[]);
-                        self.walk_expr(len, ctx, &[]);
-                        if let Type::Slice(_, n_ix) = t.ty_ref() {
-                            let (s_ix, _, ef1) = self.expr_to_ix_or_fresh(start, ctx, None, 0);
-                            let (l_ix, _, ef2) = self.expr_to_ix_or_fresh(len, ctx, None, 0);
-                            let (sw, ss) = match *start.ty_ref() {
-                                Type::Int(w, s) => (w, s),
-                                _ => (64, false),
-                            };
-                            let (lw, ls) = match *len.ty_ref() {
-                                Type::Int(w, s) => (w, s),
-                                _ => (64, false),
-                            };
-                            if ss {
-                                self.emit_obl(
-                                    ctx,
-                                    Ip::Cmp(IxCmpOp::Ge, s_ix.clone(), Ix::Lit(0, sw), true),
-                                    "sub-slice start >= 0".into(),
-                                    loc,
-                                    ef1.clone(),
-                                );
-                            }
-                            if ls {
-                                self.emit_obl(
-                                    ctx,
-                                    Ip::Cmp(IxCmpOp::Ge, l_ix.clone(), Ix::Lit(0, lw), true),
-                                    "sub-slice len >= 0".into(),
-                                    loc,
-                                    ef2.clone(),
-                                );
-                            }
-                            let s_w = Self::widen_ix_for_bounds(s_ix, sw, ss, 64);
-                            let l_w = Self::widen_ix_for_bounds(l_ix, lw, ls, 64);
-                            self.emit_obl(
-                                ctx,
-                                Ip::Cmp(IxCmpOp::Le, s_w.clone(), (**n_ix).clone(), false),
-                                "sub-slice start <= n".into(),
-                                loc,
-                                ef1.clone(),
-                            );
-                            let mut ef = ef1;
-                            ef.extend(ef2);
-                            self.emit_obl(
-                                ctx,
-                                Ip::Cmp(
-                                    IxCmpOp::Le,
-                                    l_w,
-                                    Ix::BinOp(IxBinOp::Sub, n_ix.clone(), Box::new(s_w), 64),
-                                    false,
-                                ),
-                                "sub-slice len <= n - start".into(),
-                                loc,
-                                ef,
-                            );
-                        }
-                    }
-                    ViewExpr::SplitAt(t, k) => {
-                        self.walk_expr(t, ctx, &[]);
-                        self.walk_expr(k, ctx, &[]);
-                        if let Type::Slice(_, n_ix) = t.ty_ref() {
-                            let (k_ix, _, ef) = self.expr_to_ix_or_fresh(k, ctx, None, 0);
-                            let (kw, ks) = match *k.ty_ref() {
-                                Type::Int(w, s) => (w, s),
-                                _ => (64, false),
-                            };
-                            if ks {
-                                self.emit_obl(
-                                    ctx,
-                                    Ip::Cmp(IxCmpOp::Ge, k_ix.clone(), Ix::Lit(0, kw), true),
-                                    "split-at index k >= 0".into(),
-                                    loc,
-                                    ef.clone(),
-                                );
-                            }
-                            let k_w = Self::widen_ix_for_bounds(k_ix, kw, ks, 64);
-                            self.emit_obl(
-                                ctx,
-                                Ip::Cmp(IxCmpOp::Le, k_w, (**n_ix).clone(), false),
-                                "split-at index k <= n".into(),
-                                loc,
-                                ef,
-                            );
-                        }
-                    }
-                }
-                // Shadow any length/int variables overwritten by let-view bindings!
-                let mut shadow_map: HashMap<String, (String, u32, bool)> = HashMap::new();
-                for vn in names {
-                    if let Some(&(ow, os)) = ctx.vars.get(vn) {
-                        shadow_map.insert(vn.clone(), (self.next_id("shadow"), ow, os));
-                    }
-                }
-                let mut view_ctx = ctx.rename_shadowed(&shadow_map);
-                for vn in names {
-                    view_ctx.immut_vars.remove(vn);
-                    view_ctx.var_tys.remove(vn);
-                }
-                self.walk_expr(body, &view_ctx, check_ensures);
+            ExprKind::LetView { is_mut, names, view, body } => {
+                self.walk_let_view(*is_mut, names, view, body, loc, ctx, check_ensures);
             }
 
             ExprKind::LetViewCall {
@@ -2279,74 +5478,18 @@ impl<'a> OblGen<'a> {
                 body,
                 ..
             } => {
-                for a in args {
-                    self.walk_expr(a, ctx, &[]);
-                }
-                if let Some((cref, decl)) = self.env.lookup_fn(callee) {
-                    if let FnCalleeDecl::Fn(vfn) = decl {
-                        if let Some((in_params, _, _)) = vfn.view_sig() {
-                            let mut tenv = HashMap::new();
-                            for (tv, ta) in vfn.forall.iter().zip(type_args.iter()) {
-                                tenv.insert(tv.clone(), ta.clone());
-                            }
-                            let (subst, _ex, ef) =
-                                self.build_params_subst(&vfn.ghosts, in_params, &[], args, ctx);
-                            let mut cpu_set = HashSet::new();
-                            cpu_set.insert(CPU_FEATURES_VAR.to_string());
-                            for req in &vfn.requires {
-                                let req_t = if tenv.is_empty() {
-                                    req.clone()
-                                } else {
-                                    req.subst_types(&tenv)
-                                };
-                                let req_f = self.fold_const_ip_sizeof(&req_t.subst_ix(&subst));
-                                let reason = if !vfn.attrs.target.is_empty() && req.mentions_any(&cpu_set) {
-                                    let fs = vfn.attrs.target.join(" ");
-                                    format!(
-                                        "`{}` is compiled with #:target {}: call it under `(if (cpu-has? {}) ...)` or from a function with the same #:target",
-                                        cref.name, fs, fs
-                                    )
-                                } else {
-                                    format!("precondition (#:requires) of `{}`", cref.name)
-                                };
-                                self.emit_obl(ctx, req_f, reason, loc, ef.clone());
-                            }
-                            for (p, a) in in_params.iter().zip(args.iter()) {
-                                self.emit_type_slice_agreement(
-                                    ctx,
-                                    a.ty_ref(),
-                                    &p.ty,
-                                    &format!("slice length agreement for parameter `{}` of `{}`", p.name, cref.name),
-                                    &a.loc,
-                                    &subst,
-                                    &tenv,
-                                    &ef,
-                                );
-                            }
-                        }
-                    }
-                }
-                let mut shadow_map: HashMap<String, (String, u32, bool)> = HashMap::new();
-                for vn in names {
-                    if let Some(&(ow, os)) = ctx.vars.get(vn) {
-                        shadow_map.insert(vn.clone(), (self.next_id("shadow"), ow, os));
-                    }
-                }
-                let mut vctx = ctx.rename_shadowed(&shadow_map);
-                for ((vn, &vm), vt) in names.iter().zip(var_modes.iter()).zip(var_types.iter()) {
-                    vctx.var_tys.insert(vn.clone(), vt.clone());
-                    if vm != Mode::Mut {
-                        if let Type::Int(w, s) = *vt {
-                            vctx = vctx.bind_immut_int(vn, w, s, None);
-                            continue;
-                        }
-                    }
-                    let mut ds = HashSet::new();
-                    ds.insert(vn.clone());
-                    vctx.facts = drop_facts_mentioning(&vctx.facts, &ds);
-                    vctx.immut_vars.remove(vn);
-                }
-                self.walk_expr(body, &vctx, check_ensures);
+                self.walk_let_view_call(
+                    callee,
+                    type_args,
+                    args,
+                    names,
+                    var_modes,
+                    var_types,
+                    body,
+                    loc,
+                    ctx,
+                    check_ensures,
+                );
             }
 
             ExprKind::ViewJoin { view_body, cont_body, .. } => {
@@ -2358,12 +5501,23 @@ impl<'a> OblGen<'a> {
                 for a in args {
                     self.walk_expr(a, ctx, &[]);
                 }
+                self.flush_all_dirty(ctx, loc);
+                self.check_view_yield_ensures(args, loc, ctx);
             }
 
             ExprKind::ForIndex { var, bound, body } => {
                 self.walk_expr(bound, ctx, &[]);
+                self.flush_all_dirty(ctx, loc);
+                let mut mroots = HashSet::new();
+                collect_mutated_struct_roots(body, self.env, &mut mroots);
                 let Type::Int(w, s) = *bound.ty_ref() else {
-                    self.walk_expr(body, ctx, &[]);
+                    let mut bctx = ctx.clone();
+                    bctx.invalidate_mutated_roots(&mroots);
+                    self.walk_expr(body, &mut bctx, &[]);
+                    if *body.ty_ref() != Type::Never {
+                        self.flush_all_dirty(&mut bctx, &body.loc);
+                    }
+                    ctx.invalidate_mutated_roots(&mroots);
                     self.check_tail_ensures(e, ctx, check_ensures);
                     return;
                 };
@@ -2378,12 +5532,19 @@ impl<'a> OblGen<'a> {
                 } else {
                     vec![Ip::Cmp(IxCmpOp::Lt, Ix::Var(var.clone(), w, false), bound_ix, false)]
                 };
-                self.walk_expr(body, &c2.add_facts(bound_facts), &[]);
+                let mut bctx = c2.add_facts(bound_facts);
+                bctx.invalidate_mutated_roots(&mroots);
+                self.walk_expr(body, &mut bctx, &[]);
+                if *body.ty_ref() != Type::Never {
+                    self.flush_all_dirty(&mut bctx, &body.loc);
+                }
+                ctx.invalidate_mutated_roots(&mroots);
                 self.check_tail_ensures(e, ctx, check_ensures);
             }
 
             ExprKind::Return(expr) => {
                 self.walk_expr(expr, ctx, &[]);
+                self.flush_all_dirty(ctx, loc);
                 if let Some(ref rty) = ctx.ret_ty {
                     let empty_s = HashMap::new();
                     let empty_t = HashMap::new();
@@ -2406,6 +5567,7 @@ impl<'a> OblGen<'a> {
 
             ExprKind::Break { label, expr } => {
                 self.walk_expr(expr, ctx, &[]);
+                self.flush_all_dirty(ctx, loc);
                 let linfo = if let Some(lbl) = label {
                     ctx.loop_stack
                         .iter()
@@ -2433,7 +5595,7 @@ impl<'a> OblGen<'a> {
                 }
             }
 
-            ExprKind::Loop { label, bindings, invariant, body } => {
+            ExprKind::Loop { label, bindings, invariant, decreases, body } => {
                 let empty_s = HashMap::new();
                 let empty_t = HashMap::new();
                 for b in bindings {
@@ -2450,8 +5612,10 @@ impl<'a> OblGen<'a> {
                         &[],
                     );
                 }
+                self.flush_all_dirty(ctx, loc);
                 if let Some(inv) = invariant {
                     let mut subst = HashMap::new();
+                    let mut place_bindings: HashMap<String, PlaceBinding<'_>> = HashMap::new();
                     let mut efacts = Vec::new();
                     for b in bindings {
                         let bty = b.ty_ann.clone().unwrap_or_else(|| b.init.ty_ref().clone());
@@ -2459,26 +5623,40 @@ impl<'a> OblGen<'a> {
                             let (bix, _, ef) = self.expr_to_ix_or_fresh(&b.init, ctx, None, 0);
                             subst.insert(b.name.clone(), bix);
                             efacts.extend(ef);
+                        } else if matches!(bty, Type::Struct(_, _)) {
+                            place_bindings.insert(b.name.clone(), PlaceBinding::Expr(&b.init));
                         }
                     }
+                    let resolved = self.resolve_ip_with_bindings(
+                        ctx,
+                        inv,
+                        &subst,
+                        &place_bindings,
+                        &mut efacts,
+                    );
                     self.emit_obl(
                         ctx,
-                        inv.subst_ix(&subst),
+                        self.fold_const_ip_sizeof(&resolved),
                         "loop invariant holds on entry".into(),
                         loc,
                         efacts,
                     );
                 }
                 let loop_var_set: HashSet<String> = bindings.iter().map(|b| b.name.clone()).collect();
+                let mut mroots = HashSet::new();
+                collect_mutated_struct_roots(body, self.env, &mut mroots);
                 let mut c = ctx.clone();
+                let loop_ce_owned = self.freeze_ips_for_shadow(&mut c, check_ensures, &loop_var_set);
+                let cur_fe = c.fn_ensures.clone();
+                if let Some(ffe) = self.freeze_ips_for_shadow(&mut c, &cur_fe, &loop_var_set) {
+                    c.fn_ensures = ffe;
+                }
                 c.facts = drop_facts_mentioning(&c.facts, &loop_var_set);
-                c.loop_stack.push(LoopInfo {
-                    label: label.clone(),
-                    bindings: bindings.clone(),
-                    invariant: invariant.clone(),
-                    check_ensures: check_ensures.to_vec(),
-                    loop_ty: e.ty_ref().clone(),
-                });
+                c.invalidate_mutated_roots(&mroots);
+                for b in bindings {
+                    c.invalidate_root(&b.name);
+                    c.clear_aliases_for_rebind(&b.name);
+                }
                 for b in bindings {
                     let bty = b.ty_ann.clone().unwrap_or_else(|| b.init.ty_ref().clone());
                     c.var_tys.insert(b.name.clone(), bty.clone());
@@ -2492,15 +5670,58 @@ impl<'a> OblGen<'a> {
                         c.immut_vars.remove(&b.name);
                     }
                 }
-                if let Some(inv) = invariant {
-                    c = c.add_facts(vec![inv.clone()]);
+                let mut loop_mut_defer = loop_var_set.clone();
+                for r in &mroots {
+                    loop_mut_defer.insert(r.clone());
+                }
+                let loop_inv_template = if let Some(inv) = invariant {
+                    let tmpl = self.resolve_ip_except(&mut c, inv, &loop_mut_defer);
+                    let empty_s = HashMap::new();
+                    let empty_pb = HashMap::new();
+                    let mut inv_ef = Vec::new();
+                    let inv_assumed =
+                        self.resolve_ip_with_bindings(&mut c, &tmpl, &empty_s, &empty_pb, &mut inv_ef);
+                    c.facts.extend(inv_ef);
+                    c.facts.push(self.fold_const_ip_sizeof(&inv_assumed));
+                    Some(tmpl)
                 } else {
                     let inferred = self.infer_loop_invariants(label, bindings, body, ctx, &c);
                     if !inferred.is_empty() {
                         c = c.add_facts(inferred);
                     }
+                    None
+                };
+                let dec_info = if let Some(ref m) = decreases {
+                    let m_tmpl = self.resolve_ix_except(&mut c, m, &loop_mut_defer);
+                    let empty_s = HashMap::new();
+                    let empty_pb = HashMap::new();
+                    let mut dec_ef = Vec::new();
+                    let m_entry =
+                        self.resolve_ix_with_bindings(&mut c, &m_tmpl, &empty_s, &empty_pb, &mut dec_ef);
+                    c.facts.extend(dec_ef);
+                    let w = m_entry.width();
+                    let signed = ix_is_signed(&m_entry);
+                    let snap_name = self.next_id("dec");
+                    let snap_var = Ix::Var(snap_name.clone(), w, signed);
+                    c.vars.insert(snap_name, (w, signed));
+                    c.facts.push(Ip::Cmp(IxCmpOp::Eq, snap_var.clone(), m_entry, signed));
+                    Some((m_tmpl, snap_var, signed))
+                } else {
+                    None
+                };
+                let eff_ce = loop_ce_owned.as_deref().unwrap_or(check_ensures);
+                c.loop_stack.push(LoopInfo {
+                    label: label.clone(),
+                    bindings: bindings.clone(),
+                    invariant: loop_inv_template,
+                    decreases: dec_info,
+                    check_ensures: eff_ce.to_vec(),
+                    loop_ty: e.ty_ref().clone(),
+                });
+                self.walk_expr(body, &mut c, eff_ce);
+                if *body.ty_ref() != Type::Never {
+                    self.flush_all_dirty(&mut c, &body.loc);
                 }
-                self.walk_expr(body, &c, check_ensures);
                 self.emit_type_slice_agreement(
                     &c,
                     body.ty_ref(),
@@ -2511,12 +5732,14 @@ impl<'a> OblGen<'a> {
                     &empty_t,
                     &[],
                 );
+                ctx.invalidate_mutated_roots(&mroots);
             }
 
             ExprKind::Recur { label, args } => {
                 for a in args {
                     self.walk_expr(a, ctx, &[]);
                 }
+                self.flush_all_dirty(ctx, loc);
                 let linfo = if let Some(lbl) = label {
                     ctx.loop_stack.iter().rev().find(|l| l.label.as_deref() == Some(lbl.as_str()))
                 } else {
@@ -2538,8 +5761,10 @@ impl<'a> OblGen<'a> {
                             &[],
                         );
                     }
-                    if let Some(ref inv) = li.invariant {
+                    let need_subst = li.invariant.is_some() || li.decreases.is_some();
+                    if need_subst {
                         let mut subst = HashMap::new();
+                        let mut place_bindings: HashMap<String, PlaceBinding<'_>> = HashMap::new();
                         let mut efacts = Vec::new();
                         for (b, a) in li.bindings.iter().zip(args.iter()) {
                             let bty = b.ty_ann.clone().unwrap_or_else(|| b.init.ty_ref().clone());
@@ -2547,15 +5772,53 @@ impl<'a> OblGen<'a> {
                                 let (aix, _, ef) = self.expr_to_ix_or_fresh(a, ctx, None, 0);
                                 subst.insert(b.name.clone(), aix);
                                 efacts.extend(ef);
+                            } else if matches!(bty, Type::Struct(_, _)) {
+                                place_bindings.insert(b.name.clone(), PlaceBinding::Expr(a));
                             }
                         }
-                        self.emit_obl(
-                            ctx,
-                            inv.subst_ix(&subst),
-                            "loop invariant preserved by recur".into(),
-                            loc,
-                            efacts,
-                        );
+                        if let Some(ref inv) = li.invariant {
+                            let mut inv_ef = efacts.clone();
+                            let resolved = self.resolve_ip_with_bindings(
+                                ctx,
+                                inv,
+                                &subst,
+                                &place_bindings,
+                                &mut inv_ef,
+                            );
+                            self.emit_obl(
+                                ctx,
+                                self.fold_const_ip_sizeof(&resolved),
+                                "loop invariant preserved by recur".into(),
+                                loc,
+                                inv_ef,
+                            );
+                        }
+                        if let Some((ref tmpl, ref entry_snap, signed)) = li.decreases {
+                            let mut dec_ef = efacts;
+                            let m_next = self.resolve_ix_with_bindings(
+                                ctx,
+                                tmpl,
+                                &subst,
+                                &place_bindings,
+                                &mut dec_ef,
+                            );
+                            let dec_goal = if signed {
+                                let w = entry_snap.width();
+                                Ip::And(vec![
+                                    Ip::Cmp(IxCmpOp::Ge, entry_snap.clone(), Ix::Lit(0, w), true),
+                                    Ip::Cmp(IxCmpOp::Lt, m_next, entry_snap.clone(), true),
+                                ])
+                            } else {
+                                Ip::Cmp(IxCmpOp::Lt, m_next, entry_snap.clone(), false)
+                            };
+                            self.emit_obl(
+                                ctx,
+                                dec_goal,
+                                "loop termination measure (#:decreases) strictly decreases on recur".into(),
+                                loc,
+                                dec_ef,
+                            );
+                        }
                     }
                 }
             }
@@ -2564,11 +5827,41 @@ impl<'a> OblGen<'a> {
                 for a in args {
                     self.walk_expr(a, ctx, &[]);
                 }
+                self.flush_all_dirty(ctx, loc);
                 if let Some((cref, edecl)) = self.env.lookup_effect(eff_ref) {
                     let eparams = edecl.params.clone();
+                    let ereqs = edecl.requires.clone();
                     let (subst, _ex, efacts) = self.build_params_subst(&[], &eparams, &[], args, ctx);
+                    let mut place_bindings: HashMap<String, PlaceBinding<'_>> = HashMap::new();
+                    for (p, a) in eparams.iter().zip(args.iter()) {
+                        if matches!(p.ty, Type::Struct(_, _)) {
+                            place_bindings.insert(p.name.clone(), PlaceBinding::Expr(a));
+                        }
+                    }
+                    for req in &ereqs {
+                        let mut req_ef = efacts.clone();
+                        let resolved = self.resolve_ip_with_bindings(
+                            ctx,
+                            req,
+                            &subst,
+                            &place_bindings,
+                            &mut req_ef,
+                        );
+                        self.emit_obl(
+                            ctx,
+                            self.fold_const_ip_sizeof(&resolved),
+                            format!("precondition (#:requires) of effect `{}`", cref.name),
+                            loc,
+                            req_ef,
+                        );
+                    }
                     let empty_t = HashMap::new();
                     for (p, a) in eparams.iter().zip(args.iter()) {
+                        if p.mode == Mode::Mut {
+                            if let Some(pk) = ctx.place_key(a) {
+                                ctx.invalidate_overlapping(&pk);
+                            }
+                        }
                         self.emit_type_slice_agreement(
                             ctx,
                             a.ty_ref(),
@@ -2587,9 +5880,16 @@ impl<'a> OblGen<'a> {
             ExprKind::Handle { body, clauses } => {
                 let empty_s = HashMap::new();
                 let empty_t = HashMap::new();
-                self.walk_expr(body, ctx, check_ensures);
+                self.flush_all_dirty(ctx, loc);
+                let mut body_muts = HashSet::new();
+                collect_mutated_struct_roots(body, self.env, &mut body_muts);
+                let mut hctx = ctx.clone();
+                self.walk_expr(body, &mut hctx, check_ensures);
+                if *body.ty_ref() != Type::Never {
+                    self.flush_all_dirty(&mut hctx, &body.loc);
+                }
                 self.emit_type_slice_agreement(
-                    ctx,
+                    &hctx,
                     body.ty_ref(),
                     e.ty_ref(),
                     "slice length agreement in `handle` body",
@@ -2598,20 +5898,39 @@ impl<'a> OblGen<'a> {
                     &empty_t,
                     &[],
                 );
+                let mut all_muts = body_muts.clone();
                 for c in clauses {
+                    collect_mutated_struct_roots(&c.body, self.env, &mut all_muts);
                     let Some((_, edecl)) = self.env.lookup_effect(&c.eff_ref) else {
                         continue;
                     };
                     let is_abort = edecl.kind == EffectKind::Abort;
                     let eparams = edecl.params.clone();
+                    let ereqs = edecl.requires.clone();
                     let eret_ty = edecl.ret_ty.clone();
                     let mut cctx = ctx.clone();
+                    cctx.invalidate_mutated_roots(&body_muts);
                     if !is_abort {
                         cctx.loop_stack.clear();
                         cctx.fn_ensures.clear();
+                        cctx.view_out_params = None;
                         cctx.ret_ty = Some(eret_ty.clone());
                     }
+                    let cvar_set: HashSet<String> = c.vars.iter().cloned().collect();
+                    let c_ce_owned = if is_abort {
+                        self.freeze_ips_for_shadow(&mut cctx, check_ensures, &cvar_set)
+                    } else {
+                        None
+                    };
+                    if is_abort {
+                        let cur_fe = cctx.fn_ensures.clone();
+                        if let Some(ffe) = self.freeze_ips_for_shadow(&mut cctx, &cur_fe, &cvar_set) {
+                            cctx.fn_ensures = ffe;
+                        }
+                    }
                     for (vn, ep) in c.vars.iter().zip(eparams.iter()) {
+                        cctx.invalidate_root(vn);
+                        cctx.clear_aliases_for_rebind(vn);
                         cctx.var_tys.insert(vn.clone(), ep.ty.clone());
                         if ep.mode != Mode::Mut {
                             if let Type::Int(w, s) = ep.ty {
@@ -2624,8 +5943,44 @@ impl<'a> OblGen<'a> {
                         cctx.facts = drop_facts_mentioning(&cctx.facts, &ds);
                         cctx.immut_vars.remove(vn);
                     }
-                    let cens = if is_abort { check_ensures } else { &[] };
-                    self.walk_expr(&c.body, &cctx, cens);
+                    if !ereqs.is_empty() {
+                        let mut req_scalar_subst = HashMap::new();
+                        let mut req_pb: HashMap<String, PlaceBinding<'_>> = HashMap::new();
+                        for (vn, ep) in c.vars.iter().zip(eparams.iter()) {
+                            if ep.mode != Mode::Mut {
+                                if let Type::Int(w, s) = ep.ty {
+                                    req_scalar_subst.insert(ep.name.clone(), Ix::Var(vn.clone(), w, s));
+                                }
+                            }
+                            if matches!(ep.ty, Type::Struct(_, _)) {
+                                req_pb.insert(
+                                    ep.name.clone(),
+                                    PlaceBinding::Place(StructPlaceKey::Var(vn.clone())),
+                                );
+                            }
+                        }
+                        for req in &ereqs {
+                            let mut ef = Vec::new();
+                            let resolved = self.resolve_ip_with_bindings(
+                                &mut cctx,
+                                req,
+                                &req_scalar_subst,
+                                &req_pb,
+                                &mut ef,
+                            );
+                            cctx.facts.extend(ef);
+                            cctx.facts.push(self.fold_const_ip_sizeof(&resolved));
+                        }
+                    }
+                    let cens = if is_abort {
+                        c_ce_owned.as_deref().unwrap_or(check_ensures)
+                    } else {
+                        &[]
+                    };
+                    self.walk_expr(&c.body, &mut cctx, cens);
+                    if *c.body.ty_ref() != Type::Never {
+                        self.flush_all_dirty(&mut cctx, &c.body.loc);
+                    }
                     let expected_clause_ty = if is_abort { e.ty_ref() } else { &eret_ty };
                     self.emit_type_slice_agreement(
                         &cctx,
@@ -2638,21 +5993,51 @@ impl<'a> OblGen<'a> {
                         &[],
                     );
                 }
+                ctx.invalidate_mutated_roots(&all_muts);
             }
 
             ExprKind::Defer { cleanup, body } => {
-                self.walk_expr(body, ctx, check_ensures);
-                self.walk_expr(cleanup, ctx, &[]);
+                self.flush_all_dirty(ctx, loc);
+                let mut body_muts = HashSet::new();
+                collect_mutated_struct_roots(body, self.env, &mut body_muts);
+                let mut bctx = ctx.clone();
+                self.walk_expr(body, &mut bctx, check_ensures);
+                if *body.ty_ref() != Type::Never {
+                    self.flush_all_dirty(&mut bctx, &body.loc);
+                }
+                let mut cctx = ctx.clone();
+                cctx.invalidate_mutated_roots(&body_muts);
+                self.walk_expr(cleanup, &mut cctx, &[]);
+                if *cleanup.ty_ref() != Type::Never {
+                    self.flush_all_dirty(&mut cctx, &cleanup.loc);
+                }
+                collect_mutated_struct_roots(cleanup, self.env, &mut body_muts);
+                ctx.invalidate_mutated_roots(&body_muts);
             }
 
             ExprKind::Assert(pred) => {
-                self.emit_obl(ctx, pred.clone(), "explicit assertion".into(), loc, Vec::new());
+                let empty_s = HashMap::new();
+                let empty_pb = HashMap::new();
+                let mut ef = Vec::new();
+                let resolved = self.resolve_ip_with_bindings(ctx, pred, &empty_s, &empty_pb, &mut ef);
+                self.emit_obl(
+                    ctx,
+                    self.fold_const_ip_sizeof(&resolved),
+                    "explicit assertion".into(),
+                    loc,
+                    ef,
+                );
                 self.check_tail_ensures(e, ctx, check_ensures);
             }
 
             ExprKind::Unsafe(body) => {
                 self.emit_audit("unsafe-block", format!("unsafe block in `{}`", ctx.fn_name), loc);
+                self.flush_all_dirty(ctx, loc);
                 self.walk_expr(body, ctx, check_ensures);
+                if *body.ty_ref() != Type::Never {
+                    self.flush_all_dirty(ctx, &body.loc);
+                }
+                ctx.struct_places.clear();
             }
 
             ExprKind::WithArena { body, .. } | ExprKind::WithEpoch(body) => {
@@ -2664,6 +6049,7 @@ impl<'a> OblGen<'a> {
                 for a in args {
                     self.walk_expr(a, ctx, &[]);
                 }
+                self.flush_all_dirty(ctx, loc);
                 self.check_tail_ensures(e, ctx, check_ensures);
             }
         }
@@ -2688,7 +6074,7 @@ impl<'a> OblGen<'a> {
             let bty = b.ty_ann.clone().unwrap_or_else(|| b.init.ty_ref().clone());
             if b.mode == Mode::Owned {
                 if let Type::Int(w, s) = bty {
-                    let init_ix = self.expr_to_ix(&b.init, &entry_ctx.immut_vars);
+                    let init_ix = self.expr_to_ix(&b.init, &entry_ctx.immut_vars, Some(entry_ctx));
                     int_binds.push((idx, b.name.clone(), w, s, init_ix));
                 }
             }
@@ -2840,7 +6226,7 @@ impl<'a> OblGen<'a> {
                         let r_args: Vec<Option<Ix>> = int_binds
                             .iter()
                             .map(|&(idx, _, _, _, _)| {
-                                args.get(idx).and_then(|a| this.expr_to_ix(a, immut))
+                                args.get(idx).and_then(|a| this.expr_to_ix(a, immut, None))
                             })
                             .collect();
                         recurs.push((path_facts.to_vec(), r_args));
@@ -2852,8 +6238,8 @@ impl<'a> OblGen<'a> {
                     if !collect(this, cond, target_label, shadowed_unnamed, int_binds, loop_var_set, int_var_names, immut, path_facts, recurs, candidates, node_budget) {
                         return false;
                     }
-                    let tf = this.expr_to_ip_true(cond, immut);
-                    let ff = this.expr_to_ip_false(cond, immut);
+                    let tf = this.expr_to_ip_true(cond, immut, None);
+                    let ff = this.expr_to_ip_false(cond, immut, None);
                     add_guard_cands(&tf, candidates);
                     add_guard_cands(&ff, candidates);
                     let mut p_then = path_facts.to_vec();
@@ -2872,11 +6258,11 @@ impl<'a> OblGen<'a> {
                         }
                         if let ExprKind::If { cond, then_br, else_br } = &cur.kind {
                             if *then_br.ty_ref() == Type::Never && *else_br.ty_ref() != Type::Never {
-                                let ff = this.expr_to_ip_false(cond, immut);
+                                let ff = this.expr_to_ip_false(cond, immut, None);
                                 add_guard_cands(&ff, candidates);
                                 pf.extend(ff);
                             } else if *else_br.ty_ref() == Type::Never && *then_br.ty_ref() != Type::Never {
-                                let tf = this.expr_to_ip_true(cond, immut);
+                                let tf = this.expr_to_ip_true(cond, immut, None);
                                 add_guard_cands(&tf, candidates);
                                 pf.extend(tf);
                             }
@@ -2901,7 +6287,7 @@ impl<'a> OblGen<'a> {
                         if *kind != LetKind::Var && b.mode == Mode::Owned {
                             if let Type::Int(w, s) = bty {
                                 let init_src = if *kind == LetKind::Parallel { immut } else { &im2 };
-                                if let Some(ix) = this.expr_to_ix(&b.init, init_src) {
+                                if let Some(ix) = this.expr_to_ix(&b.init, init_src, None) {
                                     pf2.push(Ip::Cmp(IxCmpOp::Eq, Ix::Var(b.name.clone(), w, s), ix, s));
                                 }
                                 im2.insert(b.name.clone(), (w, s));
@@ -3273,6 +6659,46 @@ pub fn collect_obligations_module(m: &ParsedModule, env: &CheckEnv) -> (Vec<Obli
     let empty_s = HashMap::new();
     let empty_t = HashMap::new();
 
+    // Check struct invariants inside `define-const` and `define-static`/`define-thread-local` initializers.
+    for c in &m.consts {
+        let mut ctx = OblCtx {
+            fn_name: format!("const:{}", c.name),
+            vars: HashMap::new(),
+            immut_vars: HashMap::new(),
+            var_tys: HashMap::new(),
+            struct_places: HashMap::new(),
+            view_place_aliases: HashMap::new(),
+            facts: Vec::new(),
+            loop_stack: Vec::new(),
+            fn_ensures: Vec::new(),
+            view_out_params: None,
+            ret_ty: Some(c.ty.clone()),
+        };
+        gen.walk_expr(&c.init, &mut ctx, &[]);
+    }
+
+    for g in &m.globals {
+        let mut ctx = OblCtx {
+            fn_name: format!("global:{}", g.name),
+            vars: HashMap::new(),
+            immut_vars: HashMap::new(),
+            var_tys: HashMap::new(),
+            struct_places: HashMap::new(),
+            view_place_aliases: HashMap::new(),
+            facts: Vec::new(),
+            loop_stack: Vec::new(),
+            fn_ensures: Vec::new(),
+            view_out_params: None,
+            ret_ty: Some(g.ty.clone()),
+        };
+        if let Some(ref init) = g.init {
+            gen.walk_expr(init, &mut ctx, &[]);
+        } else {
+            let mut vis = HashSet::new();
+            gen.emit_zero_init_struct_invariants(&mut ctx, &g.ty, &g.name, &g.loc, &mut vis);
+        }
+    }
+
     for f in &m.fns {
         let (vars, immut_vars) = init_param_maps(&f.ghosts, &f.params);
         let var_tys: HashMap<String, Type> = f
@@ -3280,17 +6706,57 @@ pub fn collect_obligations_module(m: &ParsedModule, env: &CheckEnv) -> (Vec<Obli
             .iter()
             .map(|p| (p.name.clone(), p.ty.clone()))
             .collect();
-        let ctx = OblCtx {
+        let view_out_params = f.view_sig().map(|(_, out_ps, _)| out_ps.to_vec());
+        let mut ctx = OblCtx {
             fn_name: f.name.clone(),
             vars,
             immut_vars,
             var_tys,
-            facts: f.requires.clone(),
+            struct_places: HashMap::new(),
+            view_place_aliases: HashMap::new(),
+            facts: Vec::new(),
             loop_stack: Vec::new(),
-            fn_ensures: f.ensures.clone(),
+            fn_ensures: Vec::new(),
+            view_out_params: view_out_params.clone(),
             ret_ty: Some(f.ret_ty.clone()),
         };
-        gen.walk_expr(&f.body, &ctx, &f.ensures);
+        let empty_pb = HashMap::new();
+        for req in &f.requires {
+            let mut ef = Vec::new();
+            let resolved = gen.resolve_ip_with_bindings(&mut ctx, req, &empty_s, &empty_pb, &mut ef);
+            ctx.facts.extend(ef);
+            ctx.facts.push(gen.fold_const_ip_sizeof(&resolved));
+        }
+        // Snapshot `Ix::Field` on non-Mut input params in `f.ensures` at entry so they
+        // refer to entry values and remain immune to body mutations or shadowing.
+        let mut defer_roots: HashSet<String> = HashSet::new();
+        if let Some(ref out_ps) = view_out_params {
+            for op in out_ps {
+                defer_roots.insert(op.name.clone());
+            }
+        } else {
+            defer_roots.insert("result".to_string());
+        }
+        for p in &f.params {
+            if p.mode == Mode::Mut {
+                defer_roots.insert(p.name.clone());
+            }
+        }
+        let resolved_ensures: Vec<Ip> = f
+            .ensures
+            .iter()
+            .map(|ens| gen.resolve_ip_except(&mut ctx, ens, &defer_roots))
+            .collect();
+        ctx.fn_ensures = resolved_ensures.clone();
+        let tail_check_ensures: &[Ip] = if view_out_params.is_some() {
+            &[]
+        } else {
+            &resolved_ensures
+        };
+        gen.walk_expr(&f.body, &mut ctx, tail_check_ensures);
+        if *f.body.ty_ref() != Type::Never {
+            gen.flush_all_dirty(&mut ctx, &f.body.loc);
+        }
         gen.emit_type_slice_agreement(
             &ctx,
             f.body.ty_ref(),
@@ -3315,6 +6781,22 @@ pub fn collect_obligations_module(m: &ParsedModule, env: &CheckEnv) -> (Vec<Obli
                     &ex.loc,
                 );
             }
+            let mut inv_structs = Vec::new();
+            gen.type_invariant_structs(&p.ty, &mut HashSet::new(), &mut inv_structs);
+            if !inv_structs.is_empty() {
+                gen.emit_audit(
+                    "export-c-invariant",
+                    format!(
+                        "export-c `{}` parameter `{}` ({:?} {}): assumes C caller upholds struct #:invariant on [{}]",
+                        ex.name,
+                        p.name,
+                        p.mode,
+                        p.ty,
+                        inv_structs.join(", ")
+                    ),
+                    &ex.loc,
+                );
+            }
         }
         let (vars, immut_vars) = init_param_maps(&[], &ex.params);
         let var_tys: HashMap<String, Type> = ex
@@ -3322,17 +6804,23 @@ pub fn collect_obligations_module(m: &ParsedModule, env: &CheckEnv) -> (Vec<Obli
             .iter()
             .map(|p| (p.name.clone(), p.ty.clone()))
             .collect();
-        let ctx = OblCtx {
+        let mut ctx = OblCtx {
             fn_name: ex.name.clone(),
             vars,
             immut_vars,
             var_tys,
+            struct_places: HashMap::new(),
+            view_place_aliases: HashMap::new(),
             facts: Vec::new(),
             loop_stack: Vec::new(),
             fn_ensures: Vec::new(),
+            view_out_params: None,
             ret_ty: Some(ex.ret_ty.clone()),
         };
-        gen.walk_expr(&ex.body, &ctx, &[]);
+        gen.walk_expr(&ex.body, &mut ctx, &[]);
+        if *ex.body.ty_ref() != Type::Never {
+            gen.flush_all_dirty(&mut ctx, &ex.body.loc);
+        }
         gen.emit_type_slice_agreement(
             &ctx,
             ex.body.ty_ref(),
@@ -3346,17 +6834,23 @@ pub fn collect_obligations_module(m: &ParsedModule, env: &CheckEnv) -> (Vec<Obli
     }
 
     for t in &m.tests {
-        let ctx = OblCtx {
+        let mut ctx = OblCtx {
             fn_name: t.name.clone(),
             vars: HashMap::new(),
             immut_vars: HashMap::new(),
             var_tys: HashMap::new(),
+            struct_places: HashMap::new(),
+            view_place_aliases: HashMap::new(),
             facts: Vec::new(),
             loop_stack: Vec::new(),
             fn_ensures: Vec::new(),
+            view_out_params: None,
             ret_ty: None,
         };
-        gen.walk_expr(&t.body, &ctx, &[]);
+        gen.walk_expr(&t.body, &mut ctx, &[]);
+        if *t.body.ty_ref() != Type::Never {
+            gen.flush_all_dirty(&mut ctx, &t.body.loc);
+        }
     }
 
     for imp in &m.imports_c {
@@ -3388,6 +6882,24 @@ pub fn collect_obligations_module(m: &ParsedModule, env: &CheckEnv) -> (Vec<Obli
             ),
             &imp.loc,
         );
+        let mut inv_structs = Vec::new();
+        gen.type_invariant_structs(&imp.ret_ty, &mut HashSet::new(), &mut inv_structs);
+        for p in &imp.params {
+            if p.mode == Mode::Mut {
+                gen.type_invariant_structs(&p.ty, &mut HashSet::new(), &mut inv_structs);
+            }
+        }
+        if !inv_structs.is_empty() {
+            gen.emit_audit(
+                "import-c-invariant",
+                format!(
+                    "trusted import-c `{}` assumes C returns/writes valid struct #:invariant on [{}]",
+                    imp.name,
+                    inv_structs.join(", ")
+                ),
+                &imp.loc,
+            );
+        }
     }
 
     for a in &m.actors {
@@ -3398,17 +6910,23 @@ pub fn collect_obligations_module(m: &ParsedModule, env: &CheckEnv) -> (Vec<Obli
                 .iter()
                 .map(|p| (p.name.clone(), p.ty.clone()))
                 .collect();
-            let ctx = OblCtx {
+            let mut ctx = OblCtx {
                 fn_name: format!("{}.{}", a.name, h.msg_name),
                 vars,
                 immut_vars,
                 var_tys,
+                struct_places: HashMap::new(),
+                view_place_aliases: HashMap::new(),
                 facts: Vec::new(),
                 loop_stack: Vec::new(),
                 fn_ensures: Vec::new(),
+                view_out_params: None,
                 ret_ty: Some(h.ret_ty.clone()),
             };
-            gen.walk_expr(&h.body, &ctx, &[]);
+            gen.walk_expr(&h.body, &mut ctx, &[]);
+            if *h.body.ty_ref() != Type::Never {
+                gen.flush_all_dirty(&mut ctx, &h.body.loc);
+            }
             gen.emit_type_slice_agreement(
                 &ctx,
                 h.body.ty_ref(),

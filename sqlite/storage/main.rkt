@@ -129,6 +129,7 @@
       db-batch-try-apply-status! db-batch-publish! db-batch-publish-mut! db-batch-publish-cow!
       db-batch-publish-cow-mut! db-batch-publish-cow-cas-mut! db-batch-publish-deferred-mut!)
     (from "branch.rkt"
+      BR_CONFLICT BR_NOT_FOUND BR_EXISTS BR_INVALID BR_CORRUPT
       DiffEntry DiffResult DiffTableMeta RefEmitRow RefView SweepStats db-engine-branch-create!
       db-engine-branch-create-ex! db-engine-branch-delete! db-engine-branch-reset!
       db-engine-branch-promote! db-engine-branch-switch! db-engine-branch-current
@@ -137,6 +138,7 @@
       db-engine-diff-branch-from-base db-engine-diff-target-from-branch-base
       db-engine-open-ref-view ref-view-scan-table!))
   (entry "branch.rkt"
+    BR_CONFLICT BR_NOT_FOUND BR_EXISTS BR_INVALID BR_CORRUPT
     DiffEntry DiffResult DiffTableMeta RefEmitRow RefView SweepStats db-engine-branch-create!
     db-engine-branch-create-ex! db-engine-branch-delete! db-engine-branch-reset!
     db-engine-branch-promote! db-engine-branch-switch! db-engine-branch-current

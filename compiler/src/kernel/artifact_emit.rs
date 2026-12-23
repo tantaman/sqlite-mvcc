@@ -205,6 +205,16 @@ impl SExprWriter {
                 self.write_bool(*signed);
                 self.out.push(')');
             }
+            Ix::Field(f) => {
+                let flat = format!("{}.{}", f.root, f.fields.join("."));
+                self.out.push_str("#s(ix-var ");
+                self.write_sym(&flat);
+                self.out.push(' ');
+                self.write_u32(f.width);
+                self.out.push(' ');
+                self.write_bool(f.signed);
+                self.out.push(')');
+            }
             Ix::BinOp(op, lhs, rhs, width) => {
                 self.out.push_str("#s(ix-binop ");
                 let op_sym = match op {
@@ -1282,6 +1292,7 @@ impl SExprWriter {
                 label,
                 bindings,
                 invariant,
+                decreases: _,
                 body,
             } => {
                 self.out.push_str("#s(e-loop ");
@@ -1645,7 +1656,7 @@ fn collect_ix_var_infos<'a>(ix: &'a Ix, out: &mut BTreeMap<&'a str, (u32, bool)>
         Ix::UnOp(_, a, _) | Ix::Cast(_, a, _, _) => {
             collect_ix_var_infos(a, out);
         }
-        Ix::Lit(_, _) | Ix::SizeOf(_) => {}
+        Ix::Lit(_, _) | Ix::SizeOf(_) | Ix::Field(_) => {}
     }
 }
 
@@ -2102,6 +2113,7 @@ mod tests {
             send: true,
             static_zero: false,
             align: Some(16),
+            invariant: None,
             loc: loc.clone(),
         });
 
@@ -2135,6 +2147,7 @@ mod tests {
                 ty: Type::I64,
             }],
             ret_ty: Type::Never,
+            requires: Vec::new(),
             loc: loc.clone(),
         });
 
@@ -2370,6 +2383,7 @@ mod tests {
                             init: int_e(0),
                         }],
                         invariant: Some(Ip::Bool(true)),
+                        decreases: None,
                         body: Box::new(Expr::new(
                             ExprKind::If {
                                 cond: Box::new(Expr::new(

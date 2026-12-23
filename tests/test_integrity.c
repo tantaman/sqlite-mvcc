@@ -46,6 +46,14 @@ static void expect(sqlite3 *db, const char *sql, const char *rows) {
     CHECK(sqlite3_finalize(st) == SQLITE_OK);
 }
 
+static void expect_corrupt(sqlite3 *db, const char *sql) {
+    int rc = sqlite3_exec(db, sql, NULL, NULL, NULL);
+    if (rc != SQLITE_CORRUPT) {
+        fprintf(stderr, "%s expected SQLITE_CORRUPT, got %d (%s)\n", sql, rc, sqlite3_errmsg(db));
+        exit(1);
+    }
+}
+
 static int cancel_check(void *p) {
     int *calls = p;
     return ++*calls == 3;
@@ -142,6 +150,8 @@ static void inject_mismatches(const char *path) {
     const uint8_t bad[] = {2, 1}; /* 1-byte integer missing its body */
     const uint8_t null_row[] = {2, 0};
     CHECK(mvcc_tx_put(tx, table_id(eng, "bad"), 1, bad, sizeof(bad)) == 0);
+    CHECK(mvcc_tx_put(tx, table_id(eng, "bad_pk"), 1, bad, sizeof(bad)) == 0);
+    CHECK(mvcc_tx_put(tx, table_id(eng, "bad_doc"), 1, bad, sizeof(bad)) == 0);
     CHECK(mvcc_tx_put(tx, table_id(eng, "nn"), 1, null_row, sizeof(null_row)) == 0);
     const uint8_t extra[] = {5, 0x80, 0, 0, 0, 0, 0, 0, 2};
     CHECK(mvcc_tx_idx_put(tx, index_id(eng, "extra_k"), extra, sizeof(extra), 2) == 0);
@@ -166,6 +176,9 @@ int main(void) {
     run(db, "CREATE TABLE missing(k TEXT NOT NULL); CREATE UNIQUE INDEX missing_k ON missing(k);"
             "INSERT INTO missing VALUES('alpha'),('beta');"
             "CREATE TABLE bad(k TEXT NOT NULL); CREATE INDEX bad_k ON bad(k); INSERT INTO bad VALUES('k');"
+            "CREATE TABLE bad_pk(k INTEGER,id INTEGER PRIMARY KEY); INSERT INTO bad_pk VALUES(7,1);"
+            "CREATE TABLE bad_doc(k TEXT); CREATE INDEX bad_doc_k ON bad_doc USING fts(k);"
+            "INSERT INTO bad_doc VALUES('word');"
             "CREATE TABLE nn(k TEXT NOT NULL); CREATE INDEX nn_k ON nn(k); INSERT INTO nn VALUES('k');"
             "CREATE TABLE extra(k TEXT); CREATE INDEX extra_k ON extra(k); INSERT INTO extra VALUES('k');"
             "CREATE TABLE wrong(k TEXT); CREATE INDEX wrong_k ON wrong(k); INSERT INTO wrong VALUES('q');");
@@ -177,6 +190,9 @@ int main(void) {
     expect(db, "PRAGMA integrity_check(missing)",
            "non-unique entry in index missing_k|row 2 missing from index missing_k");
     expect(db, "PRAGMA integrity_check(bad)", "malformed record for row 1 of table bad");
+    /* A rewrite or a search must report the record, not read it as NULLs. */
+    expect_corrupt(db, "ALTER TABLE bad_pk DROP PRIMARY KEY");
+    expect_corrupt(db, "SELECT k FROM bad_doc WHERE fts_match('bad_doc_k','word')");
     expect(db, "PRAGMA quick_check(nn)", "NULL value in nn.k");
     expect(db, "PRAGMA integrity_check(extra)", "wrong # of entries in index extra_k");
     expect(db, "PRAGMA integrity_check(wrong)", "row 1 missing from index wrong_k");

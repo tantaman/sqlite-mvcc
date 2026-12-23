@@ -378,6 +378,12 @@ fn rename_vars_in_ix(ix: &Ix, ren: &HashMap<String, String>) -> Ix {
             *w,
             *s,
         ),
+        Ix::Field(f) => Ix::field(
+            ren.get(&f.root).cloned().unwrap_or_else(|| f.root.clone()),
+            f.fields.clone(),
+            f.width,
+            f.signed,
+        ),
         Ix::BinOp(op, l, r, w) => Ix::BinOp(
             *op,
             Box::new(rename_vars_in_ix(l, ren)),
@@ -685,7 +691,7 @@ fn rename_vars_in_expr(e: &Expr, ren: &HashMap<String, String>) -> Expr {
                 body: Box::new(rename_vars_in_expr(body, &r)),
             }
         }
-        ExprKind::Loop { label, bindings, invariant, body } => {
+        ExprKind::Loop { label, bindings, invariant, decreases, body } => {
             let bs2: Vec<LetBinding> = bindings
                 .iter()
                 .map(|b| LetBinding {
@@ -703,6 +709,7 @@ fn rename_vars_in_expr(e: &Expr, ren: &HashMap<String, String>) -> Expr {
                 label: label.clone(),
                 bindings: bs2,
                 invariant: invariant.as_ref().map(|inv| rename_vars_in_ip(inv, &r)),
+                decreases: decreases.as_ref().map(|dec| rename_vars_in_ix(dec, &r)),
                 body: Box::new(rename_vars_in_expr(body, &r)),
             }
         }
@@ -1256,6 +1263,7 @@ impl Specializer {
                     kind: EffectKind::Abort,
                     params: orig_decl.params,
                     ret_ty: Type::Never,
+                    requires: orig_decl.requires,
                     loc: orig_decl.loc,
                 },
             );
@@ -4063,6 +4071,7 @@ impl Specializer {
                         label: label.clone(),
                         bindings: sbs,
                         invariant: None,
+                        decreases: None,
                         body: Box::new(sbody),
                     },
                     Some(conc_ty),
@@ -4662,6 +4671,7 @@ impl Specializer {
                         label: Some(rl),
                         bindings: Vec::new(),
                         invariant: None,
+                        decreases: None,
                         body: Box::new(prefixed_vbody),
                     },
                     vty,
@@ -5171,7 +5181,7 @@ fn alpha_prefix_view_expr(
                 body: Box::new(alpha_prefix_view_expr(body, prefix, &r, lbl_ren, view_ctrl, loop_seq)),
             }
         }
-        ExprKind::Loop { label, bindings, invariant, body } => {
+        ExprKind::Loop { label, bindings, invariant, decreases, body } => {
             let mut r = ren.clone();
             let mut bs2 = Vec::with_capacity(bindings.len());
             for b in bindings {
@@ -5204,6 +5214,7 @@ fn alpha_prefix_view_expr(
                     label: Some(nl),
                     bindings: bs2,
                     invariant: invariant.clone(),
+                    decreases: decreases.as_ref().map(|d| rename_vars_in_ix(d, &r)),
                     body: Box::new(b2),
                 }
             } else {
@@ -5216,6 +5227,7 @@ fn alpha_prefix_view_expr(
                     label: new_lbl,
                     bindings: bs2,
                     invariant: invariant.clone(),
+                    decreases: decreases.as_ref().map(|d| rename_vars_in_ix(d, &r)),
                     body: Box::new(alpha_prefix_view_expr(body, prefix, &r, &lr, None, loop_seq)),
                 }
             }
@@ -5733,10 +5745,11 @@ fn replace_yield_inline(
             bound,
             body: Box::new(replace_yield_inline(*body, ym, names, var_modes, var_types, drops, sbody)),
         },
-        ExprKind::Loop { label, bindings, invariant, body } => ExprKind::Loop {
+        ExprKind::Loop { label, bindings, invariant, decreases, body } => ExprKind::Loop {
             label,
             bindings,
             invariant,
+            decreases,
             body: Box::new(replace_yield_inline(*body, ym, names, var_modes, var_types, drops, sbody)),
         },
         ExprKind::Handle { body, clauses } => ExprKind::Handle {
@@ -5937,7 +5950,7 @@ fn replace_yield_with_break(
                 loc,
             )
         }
-        ExprKind::Loop { label, bindings, invariant, body } => {
+        ExprKind::Loop { label, bindings, invariant, decreases, body } => {
             let b2 = replace_yield_with_break(*body, ym, join_label, var_modes);
             let b2_never = b2.ty == Some(Type::Never);
             Expr::new(
@@ -5945,6 +5958,7 @@ fn replace_yield_with_break(
                     label,
                     bindings,
                     invariant,
+                    decreases,
                     body: Box::new(b2),
                 },
                 if b2_never { Some(Type::Never) } else { orig_ty },
@@ -6395,7 +6409,7 @@ fn prune_dead_abort_clauses(e: Expr, aborts_by_fn: &HashMap<String, HashSet<KRef
             bound: Box::new(prune_dead_abort_clauses(*bound, aborts_by_fn)),
             body: Box::new(prune_dead_abort_clauses(*body, aborts_by_fn)),
         },
-        ExprKind::Loop { label, bindings, invariant, body } => ExprKind::Loop {
+        ExprKind::Loop { label, bindings, invariant, decreases, body } => ExprKind::Loop {
             label,
             bindings: bindings
                 .into_iter()
@@ -6407,6 +6421,7 @@ fn prune_dead_abort_clauses(e: Expr, aborts_by_fn: &HashMap<String, HashSet<KRef
                 })
                 .collect(),
             invariant,
+            decreases,
             body: Box::new(prune_dead_abort_clauses(*body, aborts_by_fn)),
         },
         ExprKind::Recur { label, args } => ExprKind::Recur {
@@ -7129,6 +7144,7 @@ pub fn specialize_program_with_limits(
             kind: EffectKind::Resumable,
             params: Vec::new(),
             ret_ty: Type::Unit,
+            requires: Vec::new(),
             loc: Loc::unknown(),
         },
     );
@@ -7145,6 +7161,7 @@ pub fn specialize_program_with_limits(
                 ty: Type::U64,
             }],
             ret_ty: Type::I64,
+            requires: Vec::new(),
             loc: Loc::unknown(),
         },
     );
@@ -7233,6 +7250,7 @@ pub fn specialize_program_with_limits(
                     send: false,
                     static_zero: false,
                     align: None,
+                    invariant: None,
                     loc: ac.loc.clone(),
                 };
                 sp.struct_by_ref.insert(r.clone(), synth_s);

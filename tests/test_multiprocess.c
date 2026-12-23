@@ -12,9 +12,10 @@
  *   6. Bigger-Than-RAM Tiny-Cache Stress Test (PRAGMA cache_size = 16 = 64 KiB on >2 MiB DB
  *      + 10 KiB overflow blobs + shrink_memory + reopen verification)
  *   7. SHM 254-Slot Exhaustion Fail-Closed & Sticky TLS Slot Cap (zero unpinned reads)
+ *   8. Cross-Process RESET / PROMOTE BRANCH Fencing of Open Transactions (fork())
  *
  * Usage:
- *   ./build/test_multiprocess               # Run all 7 tests
+ *   ./build/test_multiprocess               # Run all 8 tests
  *   ./build/test_multiprocess --single-proc # Run single-process Tests 6 & 7 (for leaks/ASan)
  */
 
@@ -1312,6 +1313,142 @@ cleanup:
     return ok ? 0 : -1;
 }
 
+/* =========================================================================
+ * Test 8: RESET / PROMOTE BRANCH vs a Transaction Open in Another Process
+ *
+ * The child opens a write transaction on main; the parent then replaces main. Nothing the
+ * child wrote or read has a newer version afterwards, so only the bumped table epochs on
+ * disk tell the child that the root it is about to commit onto is not its own.
+ * ========================================================================= */
+#define T8_BAL1  "SELECT bal FROM acct WHERE id = 1;"
+#define T8_BAL2  "SELECT bal FROM acct WHERE id = 2;"
+#define T8_WRITE "UPDATE acct SET bal = (SELECT bal FROM acct WHERE id = 1) WHERE id = 2;"
+
+static int t8_child(const char *path, int go_rd, int ready_wr, int64_t want, const char *pre_ddl) {
+    sqlite3 *db = NULL;
+    uint8_t b = 0;
+    int64_t v = 0;
+    if (pipe_recv_byte(go_rd, &b) != 0) return 10;
+    if (sqlite3_open(path, &db) != SQLITE_OK) return 11;
+    if (pre_ddl && exec_sql(db, pre_ddl) != SQLITE_OK) return 11;
+    if (exec_sql(db, "BEGIN;") != SQLITE_OK) return 12;
+    if (query_i64(db, T8_BAL1, &v) != SQLITE_OK || v != 999) return 13;
+    if (exec_sql(db, T8_WRITE) != SQLITE_OK) return 14;
+    if (pipe_send_byte(ready_wr, 1) != 0) return 15;
+    if (pipe_recv_byte(go_rd, &b) != 0) return 16;
+
+    int rc = exec_sql(db, "COMMIT;");
+    if (rc != SQLITE_BUSY_SNAPSHOT) {
+        fprintf(stderr, "child expected SQLITE_BUSY_SNAPSHOT (%d), got %d\n", SQLITE_BUSY_SNAPSHOT, rc);
+        return 17;
+    }
+    if (exec_sql(db, "ROLLBACK;") != SQLITE_OK) return 18;
+    if (query_i64(db, T8_BAL1, &v) != SQLITE_OK || v != want) return 19;
+    if (query_i64(db, T8_BAL2, &v) != SQLITE_OK || v != 200) return 20;
+    char ic[64] = {0};
+    if (query_text(db, "PRAGMA integrity_check;", ic, sizeof(ic)) != SQLITE_OK || strcmp(ic, "ok") != 0) {
+        fprintf(stderr, "child integrity_check after reset: %s\n", ic);
+        return 22;
+    }
+    if (exec_sql(db, T8_WRITE) != SQLITE_OK) return 21;
+    sqlite3_close(db);
+    return 0;
+}
+
+/* `from_branch`: the parent is on branch b, not main, when it replaces main.
+ * `extra_b_writes`: extra commits on b so b.commit_seq exceeds main's shm.commit_seq.
+ * `child_pre_ddl`: DDL/writes the child commits on main before opening its fenced tx. */
+static int t8_case(const char *op, int from_branch, int extra_b_writes,
+                   const char *child_pre_ddl, int64_t want) {
+    int ok = 1;
+    char path[256];
+    snprintf(path, sizeof(path), "/tmp/mp_test8_%ld.db", (long)getpid());
+    unlink_db(path);
+
+    sqlite3 *db = NULL;
+    int c2p[2] = { -1, -1 };
+    int p2c[2] = { -1, -1 };
+    pid_t child = -1;
+
+    CHECK(pipe(c2p) == 0 && pipe(p2c) == 0, "pipe failed");
+    fflush(stdout);
+    child = fork();
+    CHECK(child >= 0, "fork failed");
+    if (child == 0) {
+        close(c2p[0]);
+        close(p2c[1]);
+        _exit(t8_child(path, p2c[0], c2p[1], want, child_pre_ddl));
+    }
+    close(c2p[1]); c2p[1] = -1;
+    close(p2c[0]); p2c[0] = -1;
+
+    CHECK(sqlite3_open(path, &db) == SQLITE_OK, "parent open failed");
+    CHECK(exec_sql(db,
+        "CREATE TABLE acct(id INTEGER PRIMARY KEY, bal INTEGER);"
+        "CREATE INDEX acct_bal ON acct(bal);"
+        "INSERT INTO acct VALUES (1, 100), (2, 200);"
+        "CREATE SNAPSHOT s0; CREATE BRANCH b; USE BRANCH b;"
+        "UPDATE acct SET bal = 500 WHERE id = 1;"
+        "USE BRANCH main;"
+        "UPDATE acct SET bal = 999 WHERE id = 1;") == SQLITE_OK, "seed failed");
+    if (from_branch) {
+        CHECK(exec_sql(db, "USE BRANCH b;") == SQLITE_OK, "use b failed");
+        for (int i = 0; i < extra_b_writes; i++) {
+            CHECK(exec_sql(db, "UPDATE acct SET bal = 500 WHERE id = 1;") == SQLITE_OK, "extra b write failed");
+        }
+    }
+
+    uint8_t sig = 0;
+    CHECK(pipe_send_byte(p2c[1], 1) == 0, "signal child to begin failed");
+    CHECK(pipe_recv_byte(c2p[0], &sig) == 0 && sig == 1, "wait child ready failed");
+    CHECK(exec_sql(db, op) == SQLITE_OK, "`%s` failed: %s", op, sqlite3_errmsg(db));
+    CHECK(pipe_send_byte(p2c[1], 1) == 0, "signal child to commit failed");
+
+    int status = 0;
+    CHECK(waitpid(child, &status, 0) == child, "waitpid child failed");
+    child = -1;
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "child open across `%s`%s failed with code %d",
+          op, from_branch ? " from b" : "", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+
+    if (from_branch) CHECK(exec_sql(db, "USE BRANCH main;") == SQLITE_OK, "use main failed");
+    int64_t v = 0;
+    CHECK(query_i64(db, T8_BAL2, &v) == SQLITE_OK && v == want, "child's retry: acct[2] = %" PRId64, v);
+    sqlite3_close(db);
+    db = NULL;
+    CHECK(sqlite3_open(path, &db) == SQLITE_OK, "reopen failed");
+    char ic[64] = {0};
+    CHECK(query_text(db, "PRAGMA integrity_check;", ic, sizeof(ic)) == SQLITE_OK && strcmp(ic, "ok") == 0,
+          "integrity_check: %s", ic);
+    CHECK(query_i64(db, T8_BAL2, &v) == SQLITE_OK && v == want, "reopened acct[2] = %" PRId64, v);
+
+cleanup:
+    if (child > 0) { (void)kill(child, SIGKILL); (void)waitpid(child, NULL, 0); }
+    if (c2p[0] >= 0) close(c2p[0]);
+    if (c2p[1] >= 0) close(c2p[1]);
+    if (p2c[0] >= 0) close(p2c[0]);
+    if (p2c[1] >= 0) close(p2c[1]);
+    if (db) sqlite3_close(db);
+    unlink_db(path);
+    return ok ? 0 : -1;
+}
+
+static int test8_cross_process_branch_reset_fencing(void) {
+    for (int from_branch = 0; from_branch < 2; from_branch++) {
+        if (t8_case("RESET BRANCH main TO SNAPSHOT s0", from_branch, 0, NULL, 100) != 0) return -1;
+        if (t8_case("PROMOTE BRANCH b TO main FORCE", from_branch, 0, NULL, 500) != 0) return -1;
+    }
+    /* Scratch branch ahead of disk main while child commits DDL on main: parent must still
+     * sync cp & table epochs from disk before bumping epochs and flushing. */
+    if (t8_case("RESET BRANCH main TO SNAPSHOT s0", 1, 8,
+                "CREATE INDEX tmp_idx ON acct(bal); DROP INDEX tmp_idx;", 100) != 0) return -1;
+    if (t8_case("RESET BRANCH main TO SNAPSHOT s0", 1, 8,
+                "CREATE INDEX extra_idx ON acct(bal);", 100) != 0) return -1;
+    if (t8_case("PROMOTE BRANCH b TO main FORCE", 1, 8,
+                "CREATE INDEX tmp_idx ON acct(bal); DROP INDEX tmp_idx;", 500) != 0) return -1;
+    printf("  [PASS] Test 8: Cross-Process RESET/PROMOTE BRANCH Fencing (open transactions abort with SQLITE_BUSY_SNAPSHOT)\n");
+    return 0;
+}
+
 static void run_test(int (*fn)(void)) {
     if (fn() == 0) g_passed++;
     else g_failed++;
@@ -1332,6 +1469,7 @@ int main(int argc, char **argv) {
         run_test(test3_cross_process_ssi_write_skew);
         run_test(test4_cross_process_ddl_visibility);
         run_test(test5_sigkill_dead_reader_recovery);
+        run_test(test8_cross_process_branch_reset_fencing);
     }
     run_test(test6_bigger_than_ram_tiny_cache);
     run_test(test7_shm_slot_exhaustion_and_sticky_cap);

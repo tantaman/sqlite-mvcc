@@ -76,6 +76,7 @@ fn bv_signed(v: i128, w: u32) -> i128 {
 fn ix_signed(ix: &Ix) -> bool {
     match ix {
         Ix::Var(_, _, s) => *s,
+        Ix::Field(f) => f.signed,
         Ix::Cast(IxCastOp::Sext, _, _, _) => true,
         Ix::BinOp(IxBinOp::AShr, _, _, _) => true,
         Ix::BinOp(_, l, r, _) => ix_signed(l) || ix_signed(r),
@@ -115,7 +116,7 @@ fn widens_signed(ix: &Ix, w: u32) -> bool {
 pub fn eval_const_ix(ix: &Ix) -> Option<(u128, u32)> {
     match ix {
         Ix::Lit(v, w) => Some((bv_unsigned(*v, *w), *w)),
-        Ix::Var(_, _, _) | Ix::SizeOf(_) => None,
+        Ix::Var(_, _, _) | Ix::Field(_) | Ix::SizeOf(_) => None,
         Ix::UnOp(op, a, w) => {
             let (av, _) = eval_const_ix(a)?;
             let res = match op {
@@ -1470,11 +1471,86 @@ impl FactIndex {
                         }
                     }
                 }
+                // Non-wrapping positive step on RHS: `a <u (+ a d)` when `d != 0` and
+                //   - `d == 1` with any strict upper bound `a <u u` (so `a < MAX`), or
+                //   - `a <=u n` and `d <=u (- n a)` for some `n` (so `a + d <= n <= MAX`).
+                if !ix_signed(a) && !ix_signed(b) {
+                    let mut b_cands = vec![b];
+                    if let Some(bl) = self.eqs.get(b) {
+                        b_cands.extend(bl.iter());
+                    }
+                    for &bc in &b_cands {
+                        if let Ix::BinOp(IxBinOp::Add, x, y, w) = bc {
+                            if a.width() != *w
+                                || x.width() != *w
+                                || y.width() != *w
+                                || ix_signed(bc)
+                            {
+                                continue;
+                            }
+                            let eq_a = |t: &Ix| {
+                                t == a || self.eqs.get(a).map_or(false, |v| v.contains(t))
+                            };
+                            for (base, delta) in [(x.as_ref(), y.as_ref()), (y.as_ref(), x.as_ref())]
+                            {
+                                if !eq_a(base) || !self.is_nonzero(delta) {
+                                    continue;
+                                }
+                                if let Some((dv, _)) = eval_const_ix(delta) {
+                                    let has_same_w_ult = |src: &Ix| {
+                                        self.ult_out.get(src).map_or(false, |v| {
+                                            v.iter().any(|u| u.width() == *w && !ix_signed(u))
+                                        })
+                                    };
+                                    if (dv & bv_mask(*w)) == 1
+                                        && (has_same_w_ult(a) || has_same_w_ult(base))
+                                    {
+                                        return true;
+                                    }
+                                }
+                                let mut upper_n: Vec<&Ix> = Vec::new();
+                                for src in [a, base] {
+                                    if let Some(us) = self.ule_out.get(src) {
+                                        upper_n.extend(us.iter());
+                                    }
+                                    if let Some(us) = self.ult_out.get(src) {
+                                        upper_n.extend(us.iter());
+                                    }
+                                }
+                                for u in upper_n {
+                                    if u.width() == *w && !ix_signed(u) {
+                                        let sub_ub = Ix::BinOp(
+                                            IxBinOp::Sub,
+                                            Box::new(u.clone()),
+                                            Box::new(base.clone()),
+                                            *w,
+                                        );
+                                        let sub_ua = Ix::BinOp(
+                                            IxBinOp::Sub,
+                                            Box::new(u.clone()),
+                                            Box::new(a.clone()),
+                                            *w,
+                                        );
+                                        if self.ule_reachable(delta, &sub_ub)
+                                            || self.ule_reachable(delta, &sub_ua)
+                                        {
+                                            return true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 // Reverse-step subtraction: (- x y) <u b when y <=u x <=u b and y != 0
                 if !ix_signed(a) && !ix_signed(b) {
                     let mut cands = vec![a];
                     if let Some(al) = self.eqs.get(a) {
                         cands.extend(al.iter());
+                    }
+                    let mut b_cands = vec![b];
+                    if let Some(bl) = self.eqs.get(b) {
+                        b_cands.extend(bl.iter());
                     }
                     for cand in &cands {
                         if let Ix::BinOp(IxBinOp::Sub, x, y, w) = cand {
@@ -1487,6 +1563,61 @@ impl FactIndex {
                                 && self.is_nonzero(y)
                             {
                                 return true;
+                            }
+                            // Antitone/monotone subtraction (key for `#:decreases (- limit i)`):
+                            //   (- n y) <u (- n x)  when x <u y <=u n
+                            //   (- n1 y) <u (- n2 y) when y <=u n1 <u n2
+                            if depth < 2
+                                && b.width() == *w
+                                && x.width() == *w
+                                && y.width() == *w
+                                && !ix_signed(cand)
+                            {
+                                for bcand in &b_cands {
+                                    if let Ix::BinOp(IxBinOp::Sub, bx, by, bw) = bcand {
+                                        if *bw != *w
+                                            || bx.width() != *w
+                                            || by.width() != *w
+                                            || ix_signed(bcand)
+                                        {
+                                            continue;
+                                        }
+                                        let same_hi = x == bx
+                                            || self
+                                                .eqs
+                                                .get(x.as_ref())
+                                                .map_or(false, |v| v.contains(bx.as_ref()));
+                                        if same_hi
+                                            && self.is_implied(
+                                                &Ip::Cmp(IxCmpOp::Lt, (**by).clone(), (**y).clone(), false),
+                                                depth + 1,
+                                            )
+                                            && self.is_implied(
+                                                &Ip::Cmp(IxCmpOp::Le, (**y).clone(), (**x).clone(), false),
+                                                depth + 1,
+                                            )
+                                        {
+                                            return true;
+                                        }
+                                        let same_lo = y == by
+                                            || self
+                                                .eqs
+                                                .get(y.as_ref())
+                                                .map_or(false, |v| v.contains(by.as_ref()));
+                                        if same_lo
+                                            && self.is_implied(
+                                                &Ip::Cmp(IxCmpOp::Le, (**y).clone(), (**x).clone(), false),
+                                                depth + 1,
+                                            )
+                                            && self.is_implied(
+                                                &Ip::Cmp(IxCmpOp::Lt, (**x).clone(), (**bx).clone(), false),
+                                                depth + 1,
+                                            )
+                                        {
+                                            return true;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1893,6 +2024,18 @@ fn format_refutation_hint(obl: &Obligation, ce: &str) -> Option<String> {
                 .to_string(),
         );
     }
+    if obl.reason.contains("loop termination measure (#:decreases)") {
+        return Some(
+            "ensure the `#:decreases` measure strictly decreases on every `recur` (and stays non-negative for signed measures), or strengthen `#:invariant` / branch guards"
+                .to_string(),
+        );
+    }
+    if obl.reason.contains("struct invariant (#:invariant)") {
+        return Some(
+            "ensure all fields satisfy the struct's `#:invariant` on construction and before using the struct, crossing a branch/loop, or exiting the `Mut` borrow"
+                .to_string(),
+        );
+    }
     if let Ip::NoOvf(op, _, _, _, signed) = &obl.goal {
         let msg = match op {
             NoOvfOp::Sub => {
@@ -1959,6 +2102,15 @@ fn canonicalize_obligation(facts: &[Ip], goal: &Ip) -> (Vec<Ip>, Ip) {
                     format!("v{}", id)
                 });
                 Ix::Var(cn.clone(), *w, *s)
+            }
+            Ix::Field(f) => {
+                let key = format!("__fld_{}_{}", f.root, f.fields.join("_"));
+                let cn = map.entry(key).or_insert_with(|| {
+                    let id = *next_id;
+                    *next_id += 1;
+                    format!("v{}", id)
+                });
+                Ix::Var(cn.clone(), f.width, f.signed)
             }
             Ix::BinOp(op, l, r, w) => Ix::BinOp(
                 *op,

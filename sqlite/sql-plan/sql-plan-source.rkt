@@ -239,10 +239,16 @@
        (let ([inner (if (> count 0)
                         (let-view ([child (slice-at xs 0)]) (operand-type r sources n child)) (unknown))])
          (SqlOperand (field inner affinity) (sql-explicit-collation r e) 2)))]
-    [(= (field e kind) EXPR_CAST)
-     (with-view ([name e -> col])
-       (let-view ([(s m) (cstring-view name)])
-         (SqlOperand (compute-affinity-span s m (bytes-empty) (span-sql 0 m)) COLL_BINARY 0)))]
+    [(sql-keeps-collation? e)
+     (let-view ([a (field e a)] [(xs count) (optional-box-view a)])
+       (let ([inner (if (> count 0) (let-view ([child (slice-at xs 0)]) (operand-type r sources n child))
+                        (unknown))]
+             [aff (if (= (field e kind) EXPR_CAST)
+                      (with-view ([name e -> col])
+                        (let-view ([(s len) (cstring-view name)])
+                          (compute-affinity-span s len (bytes-empty) (span-sql 0 len))))
+                      AFF_BLOB)])
+         (SqlOperand aff (field inner collation) (field inner strength))))]
     [(sql-column? e)
      (let* ([b (resolve sources n e #f)] [i (zext u64 (field b source))])
        (if (< i n)

@@ -177,7 +177,7 @@
              (begin
                (var [a : SqlAstArena (sql-ast-arena-new)])
                (handle (sql-prepare! a sql n 0 #f prep err cap)
-                 [(NoImplicitRowid _s _t _c) #f])
+                 [(LacksColumn _s _t _c _e) #f])
                #t)
              (let-view ([(xs xn) (rt-handle-mut-view #:types (RtConn) dbh)])
                (if (= xn 0)
@@ -191,7 +191,7 @@
                              #f
                              (let-view #:mut ([arena (slice-at as 0)])
                                (handle (sql-prepare! arena sql n 0 #f prep err cap)
-                                 [(NoImplicitRowid _s _t _c) #f])
+                                 [(LacksColumn _s _t _c _e) #f])
                                #t))))))))])
     (if (not ok)
         (box-empty #:types (SqlStatement))
@@ -1159,7 +1159,16 @@
                             (field st branch-expires-sec) (field st conflict)
                             cols rows em 512)
                           [(BrCommitLock lock?)
-                           (if lock? (rt-commit-exec-lock! sdb) (rt-commit-exec-unlock! sdb))]
+                           (if lock?
+                               (begin
+                                 (rt-commit-exec-lock! sdb)
+                                 (when (field sdb is-object)
+                                   (ignore (rt-sdb-flush-object-ex! sdb #t #t))
+                                   (rt-sdb-obj-flush-lock! sdb)))
+                               (begin
+                                 (when (field sdb is-object)
+                                   (rt-sdb-obj-flush-unlock! sdb))
+                                 (rt-commit-exec-unlock! sdb)))]
                           [(BrReloadCatalog) (rt-sdb-force-reload-catalog! sdb)]
                           [(BrWallMs) (let ([t (rt-clock-millis)]) (if (> t 0) (zext u64 t) 0))]
                           [(BrGetDbErrmsg out-b)

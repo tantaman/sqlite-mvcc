@@ -388,4 +388,752 @@ mod tests {
             .join()
             .unwrap();
     }
+
+    fn run_with_stack<F: FnOnce() + Send + 'static>(f: F) {
+        std::thread::Builder::new()
+            .name("bedrock-kernel-test".into())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn check_src(src: &str) -> Result<(String, Vec<super::ast::ModuleArtifact>), String> {
+        let opts = CheckOptions {
+            proof_cache_dir: None,
+            use_expand_cache: false,
+            checked_mode: false,
+            rlimit: 5_000_000,
+        };
+        let (mod_path, arts, _timings) = super::check_program_with_root_override(
+            Path::new("/tmp/bedrock_test_invariants.rkt"),
+            Some(src.to_string()),
+            &opts,
+        )?;
+        Ok((mod_path, arts))
+    }
+
+    #[test]
+    fn test_struct_invariant_positive_lazy_and_lowering() {
+        run_with_stack(|| {
+        use super::core_interp::{interp_core_prog, InterpOptions, InterpResult, InterpVal};
+        use super::core_ir::CoreType;
+        use super::llvm_emit::{emit_core_prog_llvm, LlvmEmitOptions};
+        use super::lower::{lower_to_core_ir, LowerOptions};
+        use super::specialize::specialize_program;
+        use crate::target::{find_clang, resolve_target};
+
+        let src = r#"#lang bedrock
+
+(define-const MAX_KEYS : u32 64)
+(define-const count : u32 999) ; intentionally same name as struct field to verify shadowing
+
+(define-struct LeafNode #:layout c
+  #:invariant (<= count MAX_KEYS)
+  [count : u32]
+  [tag : u32]
+  [keys : (Array u64 64)])
+
+(define-struct PageCache #:layout c
+  #:invariant (and (>= num-sets 4)
+                   (<= num-sets 65536)
+                   (= set-mask (- num-sets 1))
+                   (= (bitand num-sets set-mask) 0))
+  [num-sets : u32]
+  [set-mask : u32])
+
+(define-struct Range #:layout c
+  #:invariant (<= lo hi)
+  [lo : u32]
+  [hi : u32]
+  [meta : u32])
+
+(define-struct BoxedCount #:forall (T) #:layout c
+  #:invariant (<= n 10)
+  [n : u32]
+  [payload : T])
+
+(define-struct Outer #:layout c
+  #:invariant (<= flags 3)
+  [inner : LeafNode]
+  [flags : u32])
+
+(define-const ZERO_RANGE : Range (Range 0 0 0))
+(define-thread-local GLOBAL_LEAF : LeafNode)
+
+(define-fn (leaf-last-key [leaf : (Ref LeafNode)]) -> u64
+  (if (> (field leaf count) 0)
+      (let ([c (field leaf count)])
+        (array-ref (field leaf keys) (zext u64 (- c 1))))
+      0))
+
+(define-fn (cache-set-idx [c : (Ref PageCache)] [raw : u32]) -> u32
+  #:ensures (< result 65536)
+  (let ([ns (field c num-sets)]
+        [idx (bitand raw (field c set-mask))])
+    (assert (< idx ns))
+    idx))
+
+(define-fn (range-shift [r : (Mut Range)] [delta : u32]) -> Unit
+  #:requires (<= delta 100)
+  (if (< (field r hi) 1000)
+      (begin
+        ; Lazy multi-field mutation: temporarily break lo <= hi, then restore!
+        (let ([new-lo (+ (field r lo) delta)]
+              [new-hi (+ (field r hi) delta)])
+          (set-field! r lo new-lo)
+          ; Mutating a non-invariant field while dirty is fine too
+          (set-field! r meta 42)
+          (set-field! r hi new-hi))
+        (void))
+      (void)))
+
+(define-fn (mutate-non-inv-keeps-facts [r : (Mut Range)]) -> u32
+  (let ([a (field r lo)])
+    (set-field! r meta 7)
+    (let ([b (field r hi)])
+      (assert (<= a b))
+      (- b a))))
+
+(define-fn (mutate-non-inv-via-ref-ok [r : (Mut Range)]) -> Unit
+  (let-view #:mut ([m (field r meta)])
+    (mut-set! m 9))
+  (void))
+
+(define-fn (use-generic [b : (Ref (BoxedCount u64))]) -> u32
+  #:ensures (<= result 10)
+  (field b n))
+
+(define-fn (read-nested [o : (Ref Outer)]) -> u32
+  #:ensures (<= result 67)
+  (+ (field (field o inner) count) (field o flags)))
+
+(export-c (test_run [raw : u32]) -> u32
+  (let ([pc (PageCache 16 15)]
+        [r (Range 5 10 0)]
+        [bc (BoxedCount #:types (u64) 4 99)])
+    (range-shift r 20)
+    (let ([diff (mutate-non-inv-keeps-facts r)]
+          [idx (cache-set-idx pc raw)]
+          [gn (use-generic bc)])
+      (mutate-non-inv-via-ref-ok r)
+      (+ (+ diff idx) gn))))
+"#;
+
+        let (mod_path, arts) = check_src(src).expect("positive struct invariant module must check");
+        // Verify specialization + lowering emits CoreExpr::Assume + LLVM @llvm.assume + core_interp runs cleanly!
+        let (spec, _st, _ver, _obls) =
+            specialize_program(&mod_path, &arts, 8, false, false, None, 5_000_000)
+                .expect("specialize");
+        let clang = find_clang().expect("clang");
+        let tgt = resolve_target(&clang, None, None).expect("host target");
+        let prog = lower_to_core_ir(&spec, &tgt, &LowerOptions::default()).expect("lower");
+
+        // Confirm CoreExpr::Assume was emitted for internal fn with struct invariant param
+        let has_assume = prog.fns.iter().any(|f| {
+            f.name.contains("cache-set-idx") && format!("{:?}", f.body).contains("Assume")
+        });
+        assert!(
+            has_assume,
+            "expected CoreExpr::Assume in lowered internal fn taking PageCache"
+        );
+
+        // Confirm LLVM IR emits @llvm.assume when ub_attrs=true
+        let emitted = emit_core_prog_llvm(&prog, &tgt, &LlvmEmitOptions::default())
+            .expect("llvm emit");
+        let all_ir: String = emitted.cgus.iter().map(|c| c.ir.as_str()).collect();
+        assert!(
+            all_ir.contains("@llvm.assume"),
+            "expected @llvm.assume in emitted LLVM IR"
+        );
+
+        // Confirm core_interp executes cleanly without Assume trapping!
+        // diff = (10+20)-(5+20) = 5, idx = (37 & 15) = 5, gn = 4 => 14
+        let res = interp_core_prog(
+            &prog,
+            "test_run",
+            &[InterpVal::Int(37, CoreType::I32)],
+            &InterpOptions::default(),
+        )
+        .expect("core_interp must succeed");
+        assert_eq!(res, InterpResult::Values(vec![InterpVal::Int(14, CoreType::I32)]));
+        });
+    }
+
+    #[test]
+    fn test_struct_invariant_refutations_and_soundness() {
+        run_with_stack(|| {
+        // 1. Bad struct-make
+        let err = check_src(
+            r#"#lang bedrock
+(define-struct Leaf #:layout c #:invariant (<= count 64) [count : u32])
+(define-fn (bad) -> Leaf (Leaf 65))
+"#,
+        )
+        .expect_err("bad struct-make must fail");
+        assert!(err.contains("struct invariant (#:invariant)"), "got: {}", err);
+        assert!(err.contains("hint:"), "missing hint: {}", err);
+
+        // 2. Lazy check catches forgotten restore before function exit (Mut param)
+        let err = check_src(
+            r#"#lang bedrock
+(define-struct Range #:layout c #:invariant (<= lo hi) [lo : u32] [hi : u32])
+(define-fn (bad-mut [r : (Mut Range)]) -> Unit
+  (set-field! r lo 100)
+  (void))
+"#,
+        )
+        .expect_err("dirty Mut param at fn exit must fail");
+        assert!(err.contains("struct invariant (#:invariant)"), "got: {}", err);
+
+        // 3. Lazy check catches dirty struct passed to another function
+        let err = check_src(
+            r#"#lang bedrock
+(define-struct Range #:layout c #:invariant (<= lo hi) [lo : u32] [hi : u32])
+(define-fn (observe [r : (Ref Range)]) -> u32 (field r lo))
+(define-fn (bad-call [r : (Mut Range)]) -> Unit
+  (set-field! r lo 100)
+  (let ([_ (observe r)])
+    (set-field! r hi 100))
+  (void))
+"#,
+        )
+        .expect_err("calling fn on dirty struct must fail");
+        assert!(err.contains("struct invariant (#:invariant)"), "got: {}", err);
+
+        // 4. Lazy check catches dirty struct across if branch join
+        let err = check_src(
+            r#"#lang bedrock
+(define-struct Range #:layout c #:invariant (<= lo hi) [lo : u32] [hi : u32])
+(define-fn (bad-branch [r : (Mut Range)] [b : bool]) -> Unit
+  (if b
+      (set-field! r lo 100)
+      (void))
+  (set-field! r hi 100)
+  (void))
+"#,
+        )
+        .expect_err("dirty struct leaving if branch must fail");
+        assert!(err.contains("struct invariant (#:invariant)"), "got: {}", err);
+
+        // 5. Soundness: reading a dirty field MUST NOT assume the broken invariant!
+        let err = check_src(
+            r#"#lang bedrock
+(define-struct Range #:layout c #:invariant (<= lo hi) [lo : u32] [hi : u32])
+(define-fn (bad-dirty-read [r : (Mut Range)]) -> Unit
+  (set-field! r lo 100)
+  (let ([a (field r lo)]
+        [b (field r hi)])
+    (assert (<= a b)))
+  (set-field! r hi 100)
+  (void))
+"#,
+        )
+        .expect_err("reading dirty struct field must not assume broken invariant");
+        assert!(err.contains("obligation refuted"), "got: {}", err);
+
+        // 6. Zero-init define-thread-local violating invariant must fail
+        let err = check_src(
+            r#"#lang bedrock
+(define-struct NonZero #:layout c #:invariant (>= n 4) [n : u32])
+(define-thread-local BAD_GLOBAL : NonZero)
+"#,
+        )
+        .expect_err("zero-init thread-local violating invariant must fail");
+        assert!(err.contains("struct invariant (#:invariant)"), "got: {}", err);
+
+        // 7. define-const violating invariant must fail
+        let err = check_src(
+            r#"#lang bedrock
+(define-struct NonZero #:layout c #:invariant (>= n 4) [n : u32])
+(define-const BAD_CONST : NonZero (NonZero 2))
+"#,
+        )
+        .expect_err("const violating invariant must fail");
+        assert!(err.contains("struct invariant (#:invariant)"), "got: {}", err);
+
+        // 8. Bypass via mut-set! / let-view #:mut / Mut call arg on invariant field rejected
+        let err = check_src(
+            r#"#lang bedrock
+(define-struct Range #:layout c #:invariant (<= lo hi) [lo : u32] [hi : u32])
+(define-fn (bad-view [r : (Mut Range)]) -> Unit
+  (let-view #:mut ([x (field r lo)])
+    (mut-set! x 999))
+  (void))
+"#,
+        )
+        .expect_err("let-view #:mut on invariant field must be rejected");
+        assert!(err.contains("constrained by `#:invariant`"), "got: {}", err);
+
+        let err = check_src(
+            r#"#lang bedrock
+(define-struct Range #:layout c #:invariant (<= lo hi) [lo : u32] [hi : u32])
+(define-fn (clobber [x : (Mut u32)]) -> Unit (mut-set! x 999))
+(define-fn (bad-mut-arg [r : (Mut Range)]) -> Unit (clobber (field r lo)))
+"#,
+        )
+        .expect_err("Mut arg on invariant field must be rejected");
+        assert!(err.contains("constrained by `#:invariant`"), "got: {}", err);
+
+        let err = check_src(
+            r#"#lang bedrock
+(define-struct Range #:layout c #:invariant (<= lo hi) [lo : u32] [hi : u32])
+(define-fn (bad-mut-set [r : (Mut Range)]) -> Unit (mut-set! (field r lo) 999))
+"#,
+        )
+        .expect_err("mut-set! on invariant field must be rejected");
+        assert!(err.contains("constrained by `#:invariant`"), "got: {}", err);
+
+        // 9. Parser rejects #:invariant on #:layout union and duplicate #:invariant
+        let err = check_src(
+            r#"#lang bedrock
+(define-struct U #:layout union #:invariant (<= a 10) [a : u32] [b : u32])
+"#,
+        )
+        .expect_err("#:invariant on #:layout union must fail");
+        assert!(err.contains("not allowed on #:layout union"), "got: {}", err);
+
+        // 10. FFI audit entries for export-c (receiving Ref/Owned/Mut Leaf from C)
+        // and import-c (C returning Leaf or mutating Mut Leaf)
+        let (_mp, arts) = check_src(
+            r#"#lang bedrock
+(define-struct Leaf #:layout c #:invariant (<= count 64) [count : u32])
+(import-c ext_mut_leaf ([x : (Mut Leaf)]) -> Leaf)
+(export-c (api_leaf [x : (Mut Leaf)]) -> u32
+  (let ([y (ext_mut_leaf x)])
+    (field y count)))
+"#,
+        )
+        .expect("FFI struct invariant should check and emit audits");
+        let art = arts.last().expect("root artifact");
+        assert!(
+            art.audits.iter().any(|a| a.kind == "export-c-invariant"),
+            "missing export-c-invariant audit: {:?}",
+            art.audits
+        );
+        assert!(
+            art.audits.iter().any(|a| a.kind == "import-c-invariant"),
+            "missing import-c-invariant audit: {:?}",
+            art.audits
+        );
+        });
+    }
+
+    #[test]
+    fn test_loop_decreases_positive_and_refutations() {
+        run_with_stack(|| {
+        // Positive cases: unsigned, signed, both keyword orders, nested labeled recur,
+        // unannotated loop var type inference, inner shadowing, combined with struct invariant.
+        let src = r#"#lang bedrock
+
+(define-struct Cursor #:layout c #:invariant (<= depth 16) [depth : u32])
+
+(define-fn (unsigned-scan [n : u64]) -> u64
+  (loop ([i 0])
+    #:invariant (<= i n)
+    #:decreases (- n i)
+    (if (< i n)
+        (recur (+ i 1))
+        i)))
+
+(define-fn (decreases-before-invariant [n : u32]) -> u32
+  (loop ([i : u32 0])
+    #:decreases (- n i)
+    #:invariant (<= i n)
+    (if (< i n)
+        (recur (+ i 1))
+        i)))
+
+(define-fn (signed-countdown [lo0 : i32] [hi : i32]) -> i32
+  #:requires (and (<= lo0 hi) (< hi 1000) (> lo0 -1000))
+  (loop ([lo : i32 lo0])
+    #:invariant (and (<= lo hi) (>= lo lo0))
+    #:decreases (- hi lo)
+    (if (< lo hi)
+        (recur (+ lo 1))
+        lo)))
+
+(define-fn (nested-labeled-decreases [n : u32]) -> u32
+  (loop outer ([i : u32 0])
+    #:invariant (<= i n)
+    #:decreases (- n i)
+    (if (< i n)
+        (loop inner ([j : u32 0])
+          #:invariant (<= j 4)
+          #:decreases (- 4 j)
+          (if (< j 4)
+              (recur inner (+ j 1))
+              (recur outer (+ i 1))))
+        i)))
+
+(define-fn (shadowing-safe-decreases [n : u32]) -> u32
+  (loop ([i : u32 0])
+    #:invariant (<= i n)
+    #:decreases (- n i)
+    (if (< i n)
+        (let ([next (+ i 1)])
+          ; Shadow both `n` and `i` inside the body before `recur`!
+          (let ([n : u32 0]
+                [i : u32 999])
+            (recur next)))
+        i)))
+
+(define-fn (cursor-descend [c : (Ref Cursor)]) -> u32
+  (loop ([d : u32 (field c depth)])
+    #:invariant (<= d 16)
+    #:decreases (- 16 d)
+    (if (< d 16)
+        (recur (+ d 1))
+        d)))
+"#;
+        check_src(src).expect("positive loop #:decreases cases must prove");
+
+        // Negative 1: non-decreasing unsigned measure (step might be 0)
+        let err = check_src(
+            r#"#lang bedrock
+(define-fn (bad-step [n : u32] [step : u32]) -> u32
+  (loop ([i : u32 0])
+    #:invariant (<= i n)
+    #:decreases (- n i)
+    (if (and (< i n) (<= step (- n i)))
+        (recur (+ i step))
+        i)))
+"#,
+        )
+        .expect_err("step=0 must refute #:decreases");
+        assert!(err.contains("loop termination measure (#:decreases)"), "got: {}", err);
+        assert!(err.contains("counterexample:"), "missing cex: {}", err);
+        assert!(err.contains("hint:"), "missing hint: {}", err);
+
+        // Negative 2: unsigned wrap-around (i can exceed n)
+        let err = check_src(
+            r#"#lang bedrock
+(define-fn (bad-wrap [n : u32]) -> u32
+  (loop ([i : u32 0])
+    #:decreases (- n i)
+    (if (< i 100)
+        (recur (+ i 1))
+        i)))
+"#,
+        )
+        .expect_err("unsigned wrap-around on #:decreases must refute");
+        assert!(err.contains("loop termination measure (#:decreases)"), "got: {}", err);
+
+        // Negative 3: signed measure negative when recurring
+        let err = check_src(
+            r#"#lang bedrock
+(define-fn (bad-signed [x0 : i32]) -> i32
+  #:requires (> x0 -1000)
+  (loop ([x : i32 x0])
+    #:invariant (> x -1000)
+    #:decreases x
+    (if (> x -500)
+        (recur (- x 1))
+        x)))
+"#,
+        )
+        .expect_err("signed measure going below 0 must refute");
+        assert!(err.contains("loop termination measure (#:decreases)"), "got: {}", err);
+
+        // Negative 4: shadowing a variable in #:decreases MUST NOT fool the checker!
+        let err = check_src(
+            r#"#lang bedrock
+(define-fn (bad-shadow [n : u32]) -> u32
+  (loop ([i : u32 0])
+    #:invariant (<= i n)
+    #:decreases (- n i)
+    (if (< i n)
+        (let ([n : u32 0])
+          (recur i))
+        i)))
+"#,
+        )
+        .expect_err("non-decreasing recur under shadowed outer var must refute");
+        assert!(err.contains("loop termination measure (#:decreases)"), "got: {}", err);
+
+        // Negative 5: duplicate #:decreases rejected by parser
+        let err = check_src(
+            r#"#lang bedrock
+(define-fn (dup-dec [n : u32]) -> u32
+  (loop ([i : u32 0])
+    #:decreases (- n i)
+    #:decreases (- n i)
+    i))
+"#,
+        )
+        .expect_err("duplicate #:decreases must be rejected");
+        assert!(err.contains("duplicate #:decreases"), "got: {}", err);
+        });
+    }
+
+    #[test]
+    fn test_nested_field_ix_view_ensures_and_effect_requires() {
+        use crate::kernel::core_interp::{interp_core_prog, InterpOptions, InterpResult, InterpVal};
+        use crate::kernel::core_ir::CoreType;
+        use crate::kernel::lower::{lower_to_core_ir, LowerOptions};
+        use crate::kernel::specialize::specialize_program;
+        use crate::{find_clang, resolve_target};
+        run_with_stack(|| {
+            // 1. Positive: nested Ix::Field in struct #:invariant, fn #:requires/#:ensures,
+            //    define-view #:ensures (including let-view field aliasing), and define-effect #:requires.
+            let src = r#"#lang bedrock
+
+(define-struct RawBuf #:layout c
+  [len : u64]
+  [cap : u64])
+
+(define-struct FakeBytes #:layout c
+  [data : RawBuf])
+
+(define-struct MiniCache #:layout c
+  #:invariant (and (>= num-sets 4)
+                   (<= num-sets 64)
+                   (= (field slots len) (* num-sets 4)))
+  [num-sets : u64]
+  [tag      : u64]
+  [slots    : RawBuf])
+
+(define-fn (make-buf [n : u64]) -> RawBuf
+  #:ensures (= (field result len) n)
+  (RawBuf n n))
+
+(define-fn (make-cache [ns : u64]) -> MiniCache
+  #:requires (and (>= ns 4) (<= ns 64))
+  (let* ([total (* ns 4)]
+         [s (make-buf total)])
+    (MiniCache ns 7 s)))
+
+(define-fn (raw-buf-len [v : (Ref RawBuf)]) -> u64
+  #:ensures (= result (field v len))
+  (field v len))
+
+(define-fn (fake-bytes-len [b : (Ref FakeBytes)]) -> u64
+  #:ensures (= result (field (field b data) len))
+  (let-view ([v (field b data)])
+    (raw-buf-len v)))
+
+(define-view (raw-buf-view [v : (Ref RawBuf)]) -> ([n : u64])
+  #:ensures (= n (field v len))
+  (let ([n (field v len)])
+    (yield n)))
+
+(define-view (raw-buf-mut-view [v : (Mut RawBuf)]) -> ([n : u64])
+  #:ensures (= n (field v len))
+  (let ([n (field v len)])
+    (yield n)))
+
+(define-view (fake-bytes-view [b : (Ref FakeBytes)]) -> ([n : u64])
+  #:ensures (= n (field (field b data) len))
+  (let-view ([v (field b data)])
+    (let-view ([n (raw-buf-view v)])
+      (yield n))))
+
+;; Opening MiniCache invariant solely via `slots` (never touching `num-sets` first!)
+(define-fn (cache-slots-at-least-16 [c : (Ref MiniCache)]) -> u64
+  #:ensures (>= result 16)
+  (let-view ([sv (field c slots)])
+    (let-view ([n (raw-buf-view sv)])
+      n)))
+
+;; Unrelated accessor: does NOT access `num-sets` or `slots`, so lower.rs skips dead entry assume!
+(define-fn (cache-get-tag [c : (Ref MiniCache)]) -> u64
+  (field c tag))
+
+;; Effect with nested-field #:requires
+(define-effect (EmitSpan [buf : (Ref FakeBytes)] [off : u64] [len : u64]) -> u64 #:call
+  #:requires (and (<= off (field (field buf data) len))
+                  (<= len (- (field (field buf data) len) off))))
+
+(define-fn (consume-span [buf : (Ref FakeBytes)] [off : u64] [len : u64]) -> u64
+  #:requires (and (<= off (field (field buf data) len))
+                  (<= len (- (field (field buf data) len) off)))
+  (let-view ([n (fake-bytes-view buf)])
+    (assert (<= off n))
+    (assert (<= len (- n off)))
+    (+ off len)))
+
+(define-fn (emit-first-half [buf : (Ref FakeBytes)]) -> u64
+  #:effects (EmitSpan)
+  (let ([n (fake-bytes-len buf)])
+    (if (>= n 4)
+        (perform EmitSpan buf 2 2)
+        0)))
+
+(define-fn (run-emit-handled [n : u64]) -> u64
+  (let ([b (FakeBytes (make-buf n))])
+    (handle (emit-first-half b)
+      [(EmitSpan buf off len)
+       (consume-span buf off len)])))
+
+(export-c (entry_nested [n : u64]) -> u64
+  (let ([c (make-cache 4)])
+    (+ (+ (cache-slots-at-least-16 c) (cache-get-tag c))
+       (run-emit-handled n))))
+"#;
+            let (mod_path, arts) =
+                check_src(src).expect("nested Ix::Field + view ensures + effect requires must prove");
+            let (spec, _st, _ver, _obls) =
+                specialize_program(&mod_path, &arts, 8, false, false, None, 5_000_000)
+                    .expect("specialize");
+            let clang = find_clang().expect("clang");
+            let tgt = resolve_target(&clang, None, None).expect("host target");
+            let core_prog = lower_to_core_ir(&spec, &tgt, &LowerOptions::default()).expect("lower");
+
+            // Verify targeted entry Assume lowering:
+            // `cache-slots-at-least-16` accesses `slots` (in invariant) -> MUST have Assume.
+            // `cache-get-tag` accesses only `tag` (not in invariant) -> MUST NOT have Assume.
+            let f_slots = core_prog
+                .fns
+                .iter()
+                .find(|f| f.name.contains("cache-slots-at-least-16"))
+                .expect("cache-slots-at-least-16 lowered");
+            assert!(
+                format!("{:?}", f_slots.body).contains("Assume"),
+                "cache-slots-at-least-16 accesses invariant field `slots` and must emit CoreExpr::Assume"
+            );
+            let f_tag = core_prog
+                .fns
+                .iter()
+                .find(|f| f.name.contains("cache-get-tag"))
+                .expect("cache-get-tag lowered");
+            assert!(
+                !format!("{:?}", f_tag.body).contains("Assume"),
+                "cache-get-tag accesses only non-invariant field `tag` and must NOT emit dead CoreExpr::Assume"
+            );
+
+            // Verify core_interp runs cleanly with nested-field Assume!
+            // 16 + 7 + 4 = 27
+            let res = interp_core_prog(
+                &core_prog,
+                "entry_nested",
+                &[InterpVal::Int(10, CoreType::I64)],
+                &InterpOptions::default(),
+            )
+            .expect("core_interp entry_nested(10)");
+            assert_eq!(res, InterpResult::Values(vec![InterpVal::Int(27, CoreType::I64)]));
+
+            // 2. Negative: invalid construction violating nested struct invariant
+            let err = check_src(
+                r#"#lang bedrock
+(define-struct RawBuf #:layout c [len : u64])
+(define-struct MiniCache #:layout c
+  #:invariant (and (>= num-sets 4) (= (field slots len) (* num-sets 4)))
+  [num-sets : u64]
+  [slots    : RawBuf])
+(define-fn (bad-cache) -> MiniCache
+  (MiniCache 4 (RawBuf 15)))
+"#,
+            )
+            .expect_err("nested invariant violation on construction must refute");
+            assert!(err.contains("struct invariant (#:invariant)"), "got: {}", err);
+
+            // 3. Negative: let-view #:mut on nested struct field in #:invariant rejected
+            let err = check_src(
+                r#"#lang bedrock
+(define-struct RawBuf #:layout c [len : u64])
+(define-struct MiniCache #:layout c
+  #:invariant (= (field slots len) (* num-sets 4))
+  [num-sets : u64]
+  [slots    : RawBuf])
+(define-fn (bad-mut-slots [c : (Mut MiniCache)]) -> Unit
+  (let-view #:mut ([sv (field c slots)])
+    (set-field! sv len 0))
+  (void))
+"#,
+            )
+            .expect_err("let-view #:mut on invariant-constrained nested struct field must be rejected");
+            assert!(err.contains("constrained by `#:invariant`"), "got: {}", err);
+
+            // 4. Negative: define-view violating #:ensures at yield
+            let err = check_src(
+                r#"#lang bedrock
+(define-struct RawBuf #:layout c [len : u64])
+(define-view (bad-view [v : (Ref RawBuf)]) -> ([n : u64])
+  #:ensures (= n (field v len))
+  (yield (+ (field v len) 1)))
+"#,
+            )
+            .expect_err("view yield violating #:ensures must refute");
+            assert!(err.contains("postcondition (#:ensures) of view"), "got: {}", err);
+
+            // 5. Negative: define-effect violating #:requires at perform
+            let err = check_src(
+                r#"#lang bedrock
+(define-struct RawBuf #:layout c [len : u64])
+(define-effect (NeedLen [v : (Ref RawBuf)] [k : u64]) -> Unit #:call
+  #:requires (<= k (field v len)))
+(define-fn (bad-perform [v : (Ref RawBuf)]) -> Unit
+  #:effects (NeedLen)
+  (perform NeedLen v (+ (field v len) 1)))
+"#,
+            )
+            .expect_err("perform violating effect #:requires must refute");
+            assert!(err.contains("precondition (#:requires) of effect"), "got: {}", err);
+
+            // 6. Soundness: shadowing param `b` MUST NOT fool fn #:ensures (= result (field b len))
+            let err = check_src(
+                r#"#lang bedrock
+(define-struct RawBuf #:layout c [len : u64])
+(define-fn (sneaky-shadow [b : (Ref RawBuf)]) -> u64
+  #:ensures (= result (field b len))
+  (let ([b (RawBuf 0)])
+    (field b len)))
+"#,
+            )
+            .expect_err("shadowing param in fn body must not fool #:ensures");
+            assert!(err.contains("postcondition (#:ensures)"), "got: {}", err);
+
+            // 7. Soundness: Mut param mutated before yield MUST NOT equate post-call n with pre-call len
+            let err = check_src(
+                r#"#lang bedrock
+(define-struct RawBuf #:layout c [len : u64])
+(define-view (mut-view [v : (Mut RawBuf)]) -> ([n : u64])
+  #:ensures (= n (field v len))
+  (set-field! v len 0)
+  (yield 0))
+(define-fn (bad-mut-view-assume [v : (Mut RawBuf)]) -> Unit
+  (let ([old (field v len)])
+    (let-view ([n (mut-view v)])
+      (assert (= n old))))
+  (void))
+"#,
+            )
+            .expect_err("Mut view call must invalidate pre-call field facts before assuming ensures");
+            assert!(err.contains("obligation refuted"), "got: {}", err);
+
+            // 8. Soundness: let-view #:mut on scalar field invalidates cached field_ix
+            let err = check_src(
+                r#"#lang bedrock
+(define-struct RawBuf #:layout c [len : u64])
+(define-fn (bad-mut-scalar-view [v : (Mut RawBuf)]) -> Unit
+  (let ([old (field v len)])
+    (let-view #:mut ([r (field v len)])
+      (mut-set! r 99))
+    (assert (= (field v len) old)))
+  (void))
+"#,
+            )
+            .expect_err("let-view #:mut mutating scalar field must invalidate cached field_ix");
+            assert!(err.contains("obligation refuted"), "got: {}", err);
+
+            // 9. Soundness: let-view #:mut alias mutated inside `if` branch invalidates cached field_ix
+            let err = check_src(
+                r#"#lang bedrock
+(define-struct Inner #:layout c [len : u64])
+(define-struct Outer #:layout c [sub : Inner])
+(define-fn (bad-mut-alias-if [o : (Mut Outer)] [cond : bool]) -> Unit
+  (let-view #:mut ([sv (field o sub)])
+    (let ([old (field sv len)])
+      (if cond
+          (set-field! sv len 99)
+          (void))
+      (assert (= (field sv len) old))))
+  (void))
+"#,
+            )
+            .expect_err("mutating aliased #:mut view inside if must invalidate cached field_ix");
+            assert!(err.contains("obligation refuted"), "got: {}", err);
+        });
+    }
 }

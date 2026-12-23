@@ -6,10 +6,11 @@
 ;; Built 100% safely (ZERO `bedrock/unsafe`!) on top of `CtrlBuckets` in `bedrock/std/vec`.
 ;;
 ;; Architecture:
-;;   - Compact 1-byte-per-slot mirrored control array (`cap + 16` bytes) paired
-;;     with uninitialized `(CtrlSlot K V)` (`[key : (MaybeUninit K)] [val : (MaybeUninit V)]`)
-;;     storage (`CtrlBuckets`): O(1) table allocation (zero per-slot init loop),
-;;     zero redundant slot tags, and 16-byte buckets for `(HashMap u64 u64)` (2x cache density).
+;;   - Compact 1-byte-per-slot aligned control array (`cap` bytes, 16-byte groups,
+;;     zero mirror tail) paired with uninitialized `(CtrlSlot K V)` (`[key : (MaybeUninit K)]
+;;     [val : (MaybeUninit V)]`) storage (`CtrlBuckets`): O(1) table allocation (zero
+;;     per-slot init loop), zero redundant slot tags, 3-word register-sized `CtrlBuckets`,
+;;     and 16-byte buckets for `(HashMap u64 u64)` (2x cache density).
 ;;   - Control byte encoding:
 ;;       0x00       = EMPTY   (zero-initialized via `calloc`)
 ;;       0x01       = DELETED (tombstone; bypassed to EMPTY when probe group has EMPTY)
@@ -86,19 +87,17 @@
 ;; Ready-to-Use Hash & Equality Helpers (`u64`, `i64`)
 ;; ============================================================================
 
-;; SplitMix64 hash finalizer for `u64` keys.
+;; Steele & Vigna spectral-optimal 64-bit multiplicative hash + rotate for `u64` keys
+;; (single `mul` + `ror`, giving Knuth low-discrepancy Fibonacci bucketing for aligned groups).
 (define-fn (hash-u64 [k : (Ref u64)]) -> u64
   #:inline always
-  (let* ([x0 (+ (deref k) #x9E3779B97F4A7C15)]
-         [x1 (* (bitxor x0 (shr x0 30)) #xBF58476D1CE4E5B9)]
-         [x2 (* (bitxor x1 (shr x1 27)) #x94D049BB133111EB)])
-    (bitxor x2 (shr x2 31))))
+  (rotr (* (deref k) #xd1342543de82ef95) 32))
 
 (define-fn (eq-u64 [a : (Ref u64)] [b : (Ref u64)]) -> bool
   #:inline always
   (= (deref a) (deref b)))
 
-;; SplitMix64 hash finalizer for `i64` keys (bit-preserving cast to `u64`).
+;; Hash finalizer for `i64` keys (bit-preserving cast to `u64`).
 (define-fn (hash-i64 [k : (Ref i64)]) -> u64
   #:inline always
   (let ([u (zext u64 (deref k))])
@@ -109,7 +108,7 @@
   (= (deref a) (deref b)))
 
 ;; ============================================================================
-;; Internal SwissTable Control-Byte, Capacity & Triangular SIMD Probing Helpers
+;; Internal SwissTable Control-Byte, Capacity & Aligned-Group SIMD Probing
 ;; ============================================================================
 
 ;; Map full 64-bit hash to a 7-bit occupied tag in `0x80..0xFF` (disjoint from
@@ -131,194 +130,190 @@
            (shl (zext u64 1) sh)
            #x8000000000000000))]))
 
-;; SIMD 16-way triangular probe of `buckets` for an occupied slot matching `(h, key)`.
+;; SIMD 16-way aligned-group triangular probe of `buckets` for an occupied slot matching `(h, key)`.
 ;; Returns the matching bucket index `< cap`, or `cap` if not found.
 (define-fn (hashmap-find-slot #:forall (K V)
                               [buckets : (Ref (CtrlBuckets K V))]
                               [h : u64]
                               [key : (Ref K)]
                               [eq-fn : (Fn ([a : (Ref K)] [b : (Ref K)]) -> bool)]) -> u64
-  (let ([cap (ctrl-buckets-cap buckets)])
-    (let-view ([(cs clen) (ctrl-buckets-ctrl buckets)])
-      (if (likely (and (>= cap 16) (>= clen 16) (<= cap (- clen 16))))
-          (let ([mask (- cap 1)]
-                [vh2  (simd-splat (Simd u8 16) (ctrl-h2 h))]
-                [vemp (simd-splat (Simd u8 16) 0)])
-            (loop ([pos : u64 (bitand h mask)] [step : u64 0])
-              #:invariant (and (<= step cap) (< pos cap))
-              (if (likely (< step cap))
-                  (let* ([grp   (simd-load (Simd u8 16) cs pos)]
-                         [m-h2  (simd-movemask (simd-eq grp vh2))]
-                         [found
-                          (loop ([m : u64 m-h2]) #:invariant (< m 65536)
-                            (if (!= m 0)
-                                (let* ([bit  (ctz m)]
-                                       [idx  (bitand (+ pos bit) mask)]
-                                       [next (bitand m (- m 1))])
-                                  (when (unlikely (!= next 0))
-                                    (ctrl-buckets-prefetch buckets (bitand (+ pos (ctz next)) mask)))
-                                  (let ([hit (ctrl-buckets-with-key #:types (K V bool)
-                                               buckets idx
-                                               (lambda ([ek : (Ref K)])
-                                                 (eq-fn key ek))
-                                               #f)])
-                                    (if (likely hit)
-                                        idx
-                                        (recur next))))
-                                cap))])
-                    (if (< found cap)
-                        found
-                        (let ([m-emp (simd-movemask (simd-eq grp vemp))])
-                          (if (likely (!= m-emp 0))
-                              cap
-                              (if (<= 16 (- cap step))
-                                  (let* ([nstep (+! step 16)]
-                                         [npos  (bitand (+ pos nstep) mask)])
-                                    (prefetch cs npos)
-                                    (recur npos nstep))
-                                  cap)))))
-                  cap)))
-          cap))))
+  #:inline always
+  (let-view ([(cs cap) (ctrl-buckets-ctrl buckets)])
+    (if (likely (>= cap 16))
+        (let ([gmask (- cap 16)]
+              [vh2   (simd-splat (Simd u8 16) (ctrl-h2 h))]
+              [vemp  (simd-splat (Simd u8 16) 0)])
+          (loop ([pos : u64 (bitand h gmask)] [step : u64 0])
+            #:invariant (and (<= step cap) (<= pos (- cap 16)))
+            (if (likely (< step cap))
+                (let* ([grp   (simd-load (Simd u8 16) cs pos)]
+                       [m-h2  (simd-movemask (simd-eq grp vh2))]
+                       [found
+                        (loop ([m : u64 m-h2]) #:invariant (< m 65536)
+                          (if (!= m 0)
+                              (let* ([bit  (ctz m)]
+                                     [idx  (+! pos bit)]
+                                     [next (bitand m (- m 1))])
+                                (when (unlikely (!= next 0))
+                                  (ctrl-buckets-prefetch buckets (+ pos (ctz next))))
+                                (let ([hit (ctrl-buckets-with-key #:types (K V bool)
+                                             buckets idx
+                                             (lambda ([ek : (Ref K)])
+                                               (eq-fn key ek))
+                                             #f)])
+                                  (if (likely hit)
+                                      idx
+                                      (recur next))))
+                              cap))])
+                  (if (< found cap)
+                      found
+                      (if (likely (simd-any (simd-eq grp vemp)))
+                          cap
+                          (if (<= 16 (- cap step))
+                              (let* ([nstep (+! step 16)]
+                                     [npos  (bitand (+ pos nstep) gmask)])
+                                (prefetch cs npos)
+                                (recur npos nstep))
+                              cap))))
+                cap)))
+        cap)))
 
-;; SIMD 16-way triangular probe of `buckets` (must have `cap >= 16`) for insertion of `(h, key)`.
+;; SIMD 16-way aligned-group triangular probe of `buckets` (must have `cap >= 16`) for insertion.
 ;; Never stops at tombstones so existing keys later in the probe chain are always found.
+;; When `has-tombs` is `#f`, skips scanning for tombstone bytes on every probe step.
 (define-fn (hashmap-find-insert-slot #:forall (K V)
                                      [buckets : (Ref (CtrlBuckets K V))]
                                      [h : u64]
                                      [key : (Ref K)]
-                                     [eq-fn : (Fn ([a : (Ref K)] [b : (Ref K)]) -> bool)]) -> ProbeResult
-  (let ([cap (ctrl-buckets-cap buckets)])
-    (let-view ([(cs clen) (ctrl-buckets-ctrl buckets)])
-      (if (likely (and (>= cap 16) (>= clen 16) (<= cap (- clen 16))))
-          (let ([mask (- cap 1)]
-                [vh2  (simd-splat (Simd u8 16) (ctrl-h2 h))]
-                [vemp (simd-splat (Simd u8 16) 0)]
-                [vdel (simd-splat (Simd u8 16) 1)])
-            (loop ([pos : u64 (bitand h mask)] [step : u64 0] [first-tomb : u64 cap])
-              #:invariant (and (<= step cap) (< pos cap))
-              (if (likely (< step cap))
-                  (let* ([grp   (simd-load (Simd u8 16) cs pos)]
-                         [m-h2  (simd-movemask (simd-eq grp vh2))]
-                         [found
-                          (loop ([m : u64 m-h2]) #:invariant (< m 65536)
-                            (if (!= m 0)
-                                (let* ([bit  (ctz m)]
-                                       [idx  (bitand (+ pos bit) mask)]
-                                       [next (bitand m (- m 1))])
-                                  (when (unlikely (!= next 0))
-                                    (ctrl-buckets-prefetch buckets (bitand (+ pos (ctz next)) mask)))
-                                  (let ([hit (ctrl-buckets-with-key #:types (K V bool)
-                                               buckets idx
-                                               (lambda ([ek : (Ref K)])
-                                                 (eq-fn key ek))
-                                               #f)])
-                                    (if hit
-                                        idx
-                                        (recur next))))
-                                cap))])
-                    (if (< found cap)
-                        (ProbeResult 1 found)
-                        (let ([m-emp (simd-movemask (simd-eq grp vemp))]
-                              [m-del (simd-movemask (simd-eq grp vdel))])
-                          (if (likely (!= m-emp 0))
-                              (if (< first-tomb cap)
-                                  (ProbeResult 2 first-tomb)
-                                  (let ([ebit (ctz m-emp)])
-                                    (if (and (unlikely (!= m-del 0)) (< (ctz m-del) ebit))
-                                        (ProbeResult 2 (bitand (+ pos (ctz m-del)) mask))
-                                        (ProbeResult 0 (bitand (+ pos ebit) mask)))))
-                              (let ([nt (if (and (= first-tomb cap) (!= m-del 0))
-                                            (bitand (+ pos (ctz m-del)) mask)
-                                            first-tomb)])
+                                     [eq-fn : (Fn ([a : (Ref K)] [b : (Ref K)]) -> bool)]
+                                     [has-tombs : bool]) -> ProbeResult
+  #:inline always
+  (let-view ([(cs cap) (ctrl-buckets-ctrl buckets)])
+    (if (likely (>= cap 16))
+        (let ([gmask (- cap 16)]
+              [vh2   (simd-splat (Simd u8 16) (ctrl-h2 h))]
+              [vemp  (simd-splat (Simd u8 16) 0)]
+              [vdel  (simd-splat (Simd u8 16) 1)])
+          (loop ([pos : u64 (bitand h gmask)] [step : u64 0] [first-tomb : u64 cap])
+            #:invariant (and (<= step cap) (<= pos (- cap 16)))
+            (if (likely (< step cap))
+                (let* ([grp   (simd-load (Simd u8 16) cs pos)]
+                       [m-h2  (simd-movemask (simd-eq grp vh2))]
+                       [found
+                        (loop ([m : u64 m-h2]) #:invariant (< m 65536)
+                          (if (!= m 0)
+                              (let* ([bit  (ctz m)]
+                                     [idx  (+! pos bit)]
+                                     [next (bitand m (- m 1))])
+                                (when (unlikely (!= next 0))
+                                  (ctrl-buckets-prefetch buckets (+ pos (ctz next))))
+                                (let ([hit (ctrl-buckets-with-key #:types (K V bool)
+                                             buckets idx
+                                             (lambda ([ek : (Ref K)])
+                                               (eq-fn key ek))
+                                             #f)])
+                                  (if hit
+                                      idx
+                                      (recur next))))
+                              cap))])
+                  (if (< found cap)
+                      (ProbeResult 1 found)
+                      (let ([m-emp (simd-movemask (simd-eq grp vemp))])
+                        (if (likely (not has-tombs))
+                            (if (likely (!= m-emp 0))
+                                (ProbeResult 0 (+! pos (ctz m-emp)))
                                 (if (<= 16 (- cap step))
                                     (let* ([nstep (+! step 16)]
-                                           [npos  (bitand (+ pos nstep) mask)])
+                                           [npos  (bitand (+ pos nstep) gmask)])
                                       (prefetch cs npos)
-                                      (recur npos nstep nt))
-                                    (ProbeResult 2 nt)))))))
-                  (ProbeResult 2 first-tomb))))
-          (ProbeResult 0 0)))))
+                                      (recur npos nstep first-tomb))
+                                    (ProbeResult 2 first-tomb)))
+                            (let ([m-del (simd-movemask (simd-eq grp vdel))])
+                              (if (likely (!= m-emp 0))
+                                  (if (< first-tomb cap)
+                                      (ProbeResult 2 first-tomb)
+                                      (let ([ebit (ctz m-emp)])
+                                        (if (and (unlikely (!= m-del 0)) (< (ctz m-del) ebit))
+                                            (ProbeResult 2 (+! pos (ctz m-del)))
+                                            (ProbeResult 0 (+! pos ebit)))))
+                                  (let ([nt (if (and (= first-tomb cap) (!= m-del 0))
+                                                (+! pos (ctz m-del))
+                                                first-tomb)])
+                                    (if (<= 16 (- cap step))
+                                        (let* ([nstep (+! step 16)]
+                                               [npos  (bitand (+ pos nstep) gmask)])
+                                          (prefetch cs npos)
+                                          (recur npos nstep nt))
+                                        (ProbeResult 2 nt)))))))))
+                (ProbeResult 2 first-tomb))))
+        (ProbeResult 0 0))))
 
-;; SIMD 16-way triangular search for the first `CTRL_EMPTY` slot in `buckets` (ZERO bucket reads!).
-;; Used during rehash where all keys are known distinct and no tombstones exist.
+;; SIMD 16-way aligned-group triangular search for the first `CTRL_EMPTY` slot in `buckets`
+;; (ZERO bucket reads!). Used during rehash where all keys are known distinct and no tombstones exist.
 (define-fn (hashmap-find-empty-slot #:forall (K V)
                                     [buckets : (Ref (CtrlBuckets K V))]
-                                    [cap : u64]
                                     [h : u64]) -> u64
-  (let-view ([(cs clen) (ctrl-buckets-ctrl buckets)])
-    (if (likely (and (>= cap 16) (>= clen 16) (<= cap (- clen 16))))
-        (let ([mask (- cap 1)]
-              [vemp (simd-splat (Simd u8 16) 0)])
-          (loop ([pos : u64 (bitand h mask)] [step : u64 0])
-            #:invariant (and (<= step cap) (< pos cap))
+  #:inline always
+  (let-view ([(cs cap) (ctrl-buckets-ctrl buckets)])
+    (if (likely (>= cap 16))
+        (let ([gmask (- cap 16)]
+              [vemp  (simd-splat (Simd u8 16) 0)])
+          (loop ([pos : u64 (bitand h gmask)] [step : u64 0])
+            #:invariant (and (<= step cap) (<= pos (- cap 16)))
             (if (likely (< step cap))
                 (let* ([grp   (simd-load (Simd u8 16) cs pos)]
                        [m-emp (simd-movemask (simd-eq grp vemp))])
                   (if (likely (!= m-emp 0))
-                      (bitand (+ pos (ctz m-emp)) mask)
+                      (+! pos (ctz m-emp))
                       (if (<= 16 (- cap step))
                           (let* ([nstep (+! step 16)]
-                                 [npos  (bitand (+ pos nstep) mask)])
+                                 [npos  (bitand (+ pos nstep) gmask)])
                             (recur npos nstep))
                           0)))
                 0)))
         0)))
 
 ;; Determine whether deleting slot `idx` can safely clear to `EMPTY (0)` instead of
-;; `DELETED (1)` (SwissTable / Abseil / hashbrown group-emptiness check).
+;; `DELETED (1)`. With aligned 16-byte groups, `idx` belongs to a single group `gpos`;
+;; if that group already contains an `EMPTY` byte, no probe chain ever overflowed past it.
 (define-fn (hashmap-remove-ctrl-byte #:forall (K V)
                                      [buckets : (Ref (CtrlBuckets K V))]
-                                     [cap : u64]
                                      [idx : u64]) -> u8
   #:inline always
-  (let-view ([(cs clen) (ctrl-buckets-ctrl buckets)])
-    (if (and (>= cap 16) (< idx cap) (>= clen 16) (<= cap (- clen 16)))
-        (let* ([mask       (- cap 1)]
-               [before-pos (bitand (- (+ idx cap) 16) mask)]
-               [vemp       (simd-splat (Simd u8 16) 0)]
-               [mb         (simd-movemask (simd-eq (simd-load (Simd u8 16) cs before-pos) vemp))]
-               [ma         (simd-movemask (simd-eq (simd-load (Simd u8 16) cs idx) vemp))])
-          (if (and (!= mb 0) (!= ma 0))
-              (let ([lz (clz mb)])
-                (if (and (>= lz 48) (< (+ (- lz 48) (ctz ma)) 16))
-                    0
-                    1))
+  (let-view ([(cs cap) (ctrl-buckets-ctrl buckets)])
+    (if (and (>= cap 16) (< idx cap))
+        (let* ([gpos (bitand idx (- cap 16))]
+               [vemp (simd-splat (Simd u8 16) 0)])
+          (if (simd-any (simd-eq (simd-load (Simd u8 16) cs gpos) vemp))
+              0
               1))
         1)))
 
-;; Rehash all live entries into a fresh power-of-two table of size `new-cap`,
-;; scanning `ctrl` 16 bytes at a time via SIMD and moving owned keys/values
-;; directly with zero cloning and zero tombstones.
-(define-fn (hashmap-rehash! #:forall (K V)
-                            [m : (Mut (HashMap K V))]
-                            [new-cap : u64]
-                            [hash-fn : (Fn ([k : (Ref K)]) -> u64)]) -> Unit
+;; Max occupied + tombstone slots before growing: 75% (`cap * 3 / 4`) below 262,144 slots
+;; (keeping aligned 16-byte groups low-collision), 87.5% (`cap * 7 / 8`) at >= 262,144 slots.
+(define-fn (hashmap-max-load [cap : u64]) -> u64
+  #:inline always
+  (if (>= cap 262144)
+      (- cap (shr cap 3))
+      (- cap (shr cap 2))))
+
+;; Rehash all live entries from `old-b` into a fresh power-of-two table of size `new-cap`,
+;; taking `old-b` by value (3 words) and returning the new `(CtrlBuckets K V)` by value
+;; so callers never pass `&mut m` to a cold out-of-line call (preserving full SROA!).
+(define-fn (hashmap-rehash-buckets #:forall (K V)
+                                   [old-b : (CtrlBuckets K V)]
+                                   [new-cap : u64]
+                                   [hash-fn : (Fn ([k : (Ref K)]) -> u64)]) -> (CtrlBuckets K V)
   #:inline never
   #:cold
-  (let ([new-buckets (ctrl-buckets-with-cap #:types (K V) new-cap)])
-    (let-view #:mut ([old-b (field m buckets)])
-      (let ([old-cap (ctrl-buckets-cap old-b)])
-        (loop ([base : u64 0]) #:invariant (<= base old-cap)
-          (when (< base old-cap)
-            (let ([occ (let-view ([(cs clen) (ctrl-buckets-ctrl old-b)])
-                         (if (and (>= clen 16) (<= base (- clen 16)))
-                             (let ([v80 (simd-splat (Simd u8 16) #x80)])
-                               (simd-movemask (simd-ge (simd-load (Simd u8 16) cs base) v80)))
-                             0))])
-              (loop ([bm : u64 (bitand occ 65535)]) #:invariant (< bm 65536)
-                (when (!= bm 0)
-                  (let ([idx (+ base (ctz bm))])
-                    (when (< idx old-cap)
-                      (let* ([h (ctrl-buckets-with-key #:types (K V u64)
-                                  old-b idx hash-fn 0)]
-                             [dst (hashmap-find-empty-slot new-buckets new-cap h)])
-                        (ctrl-buckets-move-to! old-b idx new-buckets dst (ctrl-h2 h))
-                        (void))))
-                  (recur (bitand bm (- bm 1)))))
-              (when (<= 16 (- old-cap base))
-                (recur (+! base 16))))))))
-    (set-field! m buckets new-buckets)
-    (set-field! m tombstones 0)))
+  (var [new-buckets (ctrl-buckets-with-cap #:types (K V) new-cap)])
+  (ctrl-buckets-drain #:types (K V) old-b
+    (lambda ([k : K] [v : V])
+      (let* ([h   (hash-fn k)]
+             [dst (hashmap-find-empty-slot new-buckets h)])
+        (ctrl-buckets-insert! new-buckets dst (ctrl-h2 h) k v)
+        (void))))
+  new-buckets)
 
 ;; ============================================================================
 ;; Public Safe HashMap API
@@ -370,17 +365,25 @@
                                        [val : V]
                                        [hash-fn : (Fn ([k : (Ref K)]) -> u64)]
                                        [eq-fn : (Fn ([a : (Ref K)] [b : (Ref K)]) -> bool)]) -> (MapOpt V)
+  #:inline always
   (let* ([cap0 (hashmap-cap m)]
          [used (+ (field m len) (field m tombstones))])
-    (when (unlikely (or (= cap0 0) (>= (* used 8) (* cap0 7))))
-      (let ([new-cap (cond
-                       [(= cap0 0) 16]
-                       [(>= (* (field m len) 8) (* cap0 5)) (* cap0 2)]
-                       [else cap0])])
-        (hashmap-rehash! m new-cap hash-fn))))
-  (let ([h (hash-fn key)])
+    (when (unlikely (>= used (hashmap-max-load cap0)))
+      (let* ([new-cap (cond
+                        [(= cap0 0) 16]
+                        [(>= (* (field m len) 8) (* cap0 5))
+                         (cond
+                           [(= cap0 16) 32]
+                           [(< cap0 65536) (* cap0 4)]
+                           [else (* cap0 2)])]
+                        [else cap0])]
+             [old-b   (replace-field! m buckets (ctrl-buckets-new #:types (K V)))])
+        (set-field! m buckets (hashmap-rehash-buckets old-b new-cap hash-fn))
+        (set-field! m tombstones 0))))
+  (let ([h (hash-fn key)]
+        [has-tombs (> (field m tombstones) 0)])
     (let ([pr (let-view ([b (field m buckets)])
-                (hashmap-find-insert-slot b h key eq-fn))])
+                (hashmap-find-insert-slot b h key eq-fn has-tombs))])
       (let ([kind (field pr kind)]
             [idx  (field pr idx)])
         (cond
@@ -411,6 +414,7 @@
                             [val : V]
                             [hash-fn : (Fn ([k : (Ref K)]) -> u64)]
                             [eq-fn : (Fn ([a : (Ref K)] [b : (Ref K)]) -> bool)]) -> bool
+  #:inline always
   (match (hashmap-insert-or-replace! m key val hash-fn eq-fn)
     [(MapNone)   #t]
     [(MapSome _) #f]))
@@ -421,6 +425,7 @@
                               [key : (Ref K)]
                               [hash-fn : (Fn ([k : (Ref K)]) -> u64)]
                               [eq-fn : (Fn ([a : (Ref K)] [b : (Ref K)]) -> bool)]) -> bool
+  #:inline always
   (let-view ([b (field m buckets)])
     (let ([cap (ctrl-buckets-cap b)])
       (if (= cap 0)
@@ -437,6 +442,7 @@
                              [eq-fn : (Fn ([a : (Ref K)] [b : (Ref K)]) -> bool)]
                              [on-found : (Fn ([v : (Ref V)]) -> R)]
                              [default : R]) -> R
+  #:inline always
   (handle
     (let-view ([b (field m buckets)])
       (let ([cap (ctrl-buckets-cap b)])
@@ -459,6 +465,7 @@
                              [eq-fn : (Fn ([a : (Ref K)] [b : (Ref K)]) -> bool)]
                              [on-found : (Fn ([v : (Mut V)]) -> R)]
                              [default : R]) -> R
+  #:inline always
   (handle
     (let-view #:mut ([b (field m buckets)])
       (let ([cap (ctrl-buckets-cap b)])
@@ -487,7 +494,7 @@
                      (hashmap-find-slot b (hash-fn key) key eq-fn))])
           (if (< idx cap)
               (let ([new-ctrl (let-view ([b (field m buckets)])
-                                (hashmap-remove-ctrl-byte b cap idx))])
+                                (hashmap-remove-ctrl-byte b idx))])
                 (let ([old-opt (let-view #:mut ([b (field m buckets)])
                                  (ctrl-buckets-remove! b idx new-ctrl))])
                   (match old-opt
@@ -506,31 +513,28 @@
                              [f : (Fn ([k : (Ref K)] [v : (Ref V)]) -> Unit)]) -> Unit
   (when (> (field m len) 0)
     (let-view ([b (field m buckets)])
-      (let ([cap (ctrl-buckets-cap b)])
-        (let-view ([(cs clen) (ctrl-buckets-ctrl b)])
-          (let ([v80 (simd-splat (Simd u8 16) #x80)])
-            (loop ([base : u64 0]) #:invariant (<= base cap)
-              (when (< base cap)
-                (if (and (>= clen 16) (<= base (- clen 16)))
-                    (let* ([grp (simd-load (Simd u8 16) cs base)]
-                           [occ (simd-movemask (simd-ge grp v80))])
-                      (loop ([bm : u64 (bitand occ 65535)]) #:invariant (< bm 65536)
-                        (when (!= bm 0)
-                          (let* ([bit  (ctz bm)]
-                                 [idx  (+ base bit)]
-                                 [next (bitand bm (- bm 1))])
-                            (when (!= next 0)
-                              (ctrl-buckets-prefetch b (+ base (ctz next))))
-                            (when (< idx cap)
-                              (ctrl-buckets-with-kv #:types (K V Unit)
-                                b idx f (void)))
-                            (recur next))))
-                      (when (<= 16 (- cap base))
-                        (recur (+! base 16))))
-                    (begin
-                      (ctrl-buckets-with-kv #:types (K V Unit)
-                        b base f (void))
-                      (recur (+! base 1))))))))))))
+      (let-view ([(cs cap) (ctrl-buckets-ctrl b)])
+        (let ([v80 (simd-splat (Simd u8 16) #x80)])
+          (loop ([base : u64 0]) #:invariant (<= base cap)
+            (when (< base cap)
+              (if (<= 16 (- cap base))
+                  (let* ([grp (simd-load (Simd u8 16) cs base)]
+                         [occ (simd-movemask (simd-ge grp v80))])
+                    (loop ([bm : u64 occ]) #:invariant (< bm 65536)
+                      (when (!= bm 0)
+                        (let* ([bit  (ctz bm)]
+                               [idx  (+! base bit)]
+                               [next (bitand bm (- bm 1))])
+                          (when (!= next 0)
+                            (ctrl-buckets-prefetch b (+ base (ctz next))))
+                          (ctrl-buckets-with-kv #:types (K V Unit)
+                            b idx f (void))
+                          (recur next))))
+                    (recur (+! base 16)))
+                  (begin
+                    (ctrl-buckets-with-kv #:types (K V Unit)
+                      b base f (void))
+                    (recur (+! base 1)))))))))))
 
 ;; Invoke `(f k v-mut)` on every live `(key, val)` pair in `m` with mutable value access.
 (define-fn (hashmap-for-each-mut #:forall (K V)
@@ -560,7 +564,7 @@
                      #f))])
             (when drop-it
               (let ([new-ctrl (let-view ([b (field m buckets)])
-                                (hashmap-remove-ctrl-byte b cap i))])
+                                (hashmap-remove-ctrl-byte b i))])
                 (let ([old-opt (let-view #:mut ([b (field m buckets)])
                                  (ctrl-buckets-remove! b i new-ctrl))])
                   (match old-opt

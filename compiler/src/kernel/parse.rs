@@ -2622,6 +2622,23 @@ impl<'a> ModParser<'a> {
                     format!("bedrock [parse]: {}: invalid index expression", x.loc)
                 })?;
                 match head {
+                    "field" if xs.len() == 3 => {
+                        let fname = xs[2].as_sym().ok_or_else(|| {
+                            format!("bedrock [parse]: {}: expected field name in index `(field ...)`", xs[2].loc)
+                        })?;
+                        let base = self.parse_ix(&xs[1], pctx)?;
+                        match base {
+                            Ix::Var(root, _, _) => Ok(Ix::field(root, vec![fname.to_string()], 64, false)),
+                            Ix::Field(mut f) => {
+                                f.fields.push(fname.to_string());
+                                Ok(Ix::Field(f))
+                            }
+                            _ => Err(format!(
+                                "bedrock [parse]: {}: index `(field ...)` target must be a variable or nested field path",
+                                xs[1].loc
+                            )),
+                        }
+                    }
                     "sizeof" if xs.len() == 2 => {
                         let t = self.parse_type(&xs[1], pctx)?;
                         Ok(Ix::SizeOf(Box::new(t)))
@@ -2809,6 +2826,7 @@ impl<'a> ModParser<'a> {
         let mut send = false;
         let mut static_zero = false;
         let mut align = None;
+        let mut inv_sexpr: Option<&SExpr> = None;
         let mut i = 2;
         while i < xs.len() {
             match xs[i].as_kw() {
@@ -2872,6 +2890,19 @@ impl<'a> ModParser<'a> {
                     align = Some(self.parse_align_val(v)?);
                     i += 2;
                 }
+                Some("invariant") => {
+                    let inv_x = xs.get(i + 1).ok_or_else(|| {
+                        format!("bedrock [parse]: {}: #:invariant expects predicate", loc)
+                    })?;
+                    if inv_sexpr.is_some() {
+                        return Err(format!(
+                            "bedrock [parse]: {}: duplicate #:invariant on struct `{}`",
+                            loc, name
+                        ));
+                    }
+                    inv_sexpr = Some(inv_x);
+                    i += 2;
+                }
                 _ => break,
             }
         }
@@ -2879,6 +2910,15 @@ impl<'a> ModParser<'a> {
         for f in &xs[i..] {
             fields.push(self.parse_field(f, &pctx)?);
         }
+        let invariant = if let Some(inv_x) = inv_sexpr {
+            let mut inv_ctx = pctx.clone();
+            for f in &fields {
+                inv_ctx.locals.insert(f.name.clone(), f.name.clone());
+            }
+            Some(self.parse_ip(inv_x, &inv_ctx)?)
+        } else {
+            None
+        };
         if matches!(layout, StructLayoutKind::Packed | StructLayoutKind::Opaque)
             && (align.is_some() || fields.iter().any(|f| f.align.is_some()))
         {
@@ -2898,6 +2938,19 @@ impl<'a> ModParser<'a> {
                 loc, name
             ));
         }
+        if matches!(layout, StructLayoutKind::Union | StructLayoutKind::Opaque)
+            && invariant.is_some()
+        {
+            let lay_str = match layout {
+                StructLayoutKind::Union => "union",
+                StructLayoutKind::Opaque => "opaque",
+                _ => unreachable!(),
+            };
+            return Err(format!(
+                "bedrock [parse]: {}: #:invariant is not allowed on #:layout {} struct `{}`",
+                loc, lay_str, name
+            ));
+        }
         if static_zero && drop_fn.is_some() && !self.has_unsafe {
             return Err(format!(
                 "bedrock [parse]: {}: #:drop struct `{}` cannot be marked `#:static-zero` without `(require bedrock/unsafe)`",
@@ -2910,6 +2963,7 @@ impl<'a> ModParser<'a> {
             layout,
             drop_fn,
             fields,
+            invariant,
             send,
             static_zero,
             align,
@@ -2983,6 +3037,7 @@ impl<'a> ModParser<'a> {
                 kind: EffectKind::Abort,
                 params: Vec::new(),
                 ret_ty: Type::Never,
+                requires: Vec::new(),
                 loc: loc.clone(),
             });
         }
@@ -3014,6 +3069,7 @@ impl<'a> ModParser<'a> {
         let mut i = 2;
         let mut ret_ty = None;
         let mut kind = None;
+        let mut requires = Vec::new();
         while i < xs.len() {
             if xs[i].as_sym() == Some("->") {
                 let r = xs.get(i + 1).ok_or_else(|| {
@@ -3022,18 +3078,33 @@ impl<'a> ModParser<'a> {
                 ret_ty = Some(self.parse_type(r, &pctx2)?);
                 i += 2;
             } else if let Some(kw) = xs[i].as_kw() {
-                kind = Some(match kw {
-                    "abort" => EffectKind::Abort,
-                    "call" => EffectKind::Call,
-                    "resumable" => EffectKind::Resumable,
+                match kw {
+                    "abort" => {
+                        kind = Some(EffectKind::Abort);
+                        i += 1;
+                    }
+                    "call" => {
+                        kind = Some(EffectKind::Call);
+                        i += 1;
+                    }
+                    "resumable" => {
+                        kind = Some(EffectKind::Resumable);
+                        i += 1;
+                    }
+                    "requires" => {
+                        let p = xs.get(i + 1).ok_or_else(|| {
+                            format!("bedrock [parse]: {}: #:requires needs predicate", xs[i].loc)
+                        })?;
+                        requires.push(self.parse_ip(p, &pctx2)?);
+                        i += 2;
+                    }
                     other => {
                         return Err(format!(
-                            "bedrock [parse]: {}: unknown effect kind #:{}",
+                            "bedrock [parse]: {}: unknown effect clause #:{}",
                             xs[i].loc, other
                         ))
                     }
-                });
-                i += 1;
+                }
             } else {
                 return Err(format!(
                     "bedrock [parse]: {}: unexpected token in define-effect",
@@ -3062,6 +3133,7 @@ impl<'a> ModParser<'a> {
             kind,
             params,
             ret_ty,
+            requires,
             loc: loc.clone(),
         })
     }
@@ -3553,6 +3625,7 @@ impl<'a> ModParser<'a> {
         pctx.bind_exact("yield");
         let mut effects = Vec::new();
         let mut requires = Vec::new();
+        let mut ensures = Vec::new();
         let mut attrs = FnAttrs::default();
         let mut no_suspend = false;
         let mut i = 4;
@@ -3580,6 +3653,13 @@ impl<'a> ModParser<'a> {
                         format!("bedrock [parse]: {}: #:requires needs predicate", loc)
                     })?;
                     requires.push(self.parse_ip(p, &pctx)?);
+                    i += 2;
+                }
+                Some("ensures") => {
+                    let p = xs.get(i + 1).ok_or_else(|| {
+                        format!("bedrock [parse]: {}: #:ensures needs predicate", loc)
+                    })?;
+                    ensures.push(self.parse_ip(p, &yctx)?);
                     i += 2;
                 }
                 Some("inline") => {
@@ -3669,7 +3749,7 @@ impl<'a> ModParser<'a> {
             params,
             ret_ty: Type::Var(ret_var),
             requires,
-            ensures: Vec::new(),
+            ensures,
             effects,
             body,
             loc: loc.clone(),
@@ -5994,18 +6074,36 @@ impl<'a> ModParser<'a> {
         if let Some(ref l) = label {
             lctx.loop_labels.insert(l.clone());
         }
-        let (invariant, body_forms) =
-            if rest.len() >= 3 && rest[1].as_kw() == Some("invariant") {
-                (Some(self.parse_ip(&rest[2], &lctx)?), &rest[3..])
-            } else {
-                (None, &rest[1..])
-            };
+        let mut invariant = None;
+        let mut decreases = None;
+        let mut idx = 1;
+        while idx + 1 < rest.len() {
+            match rest[idx].as_kw() {
+                Some("invariant") => {
+                    if invariant.is_some() {
+                        return Err(format!("bedrock [parse]: {}: duplicate #:invariant on loop", loc));
+                    }
+                    invariant = Some(self.parse_ip(&rest[idx + 1], &lctx)?);
+                    idx += 2;
+                }
+                Some("decreases") => {
+                    if decreases.is_some() {
+                        return Err(format!("bedrock [parse]: {}: duplicate #:decreases on loop", loc));
+                    }
+                    decreases = Some(self.parse_ix(&rest[idx + 1], &lctx)?);
+                    idx += 2;
+                }
+                _ => break,
+            }
+        }
+        let body_forms = &rest[idx..];
         let body = self.parse_body(body_forms, &mut lctx, loc)?;
         Ok(Expr::new(
             ExprKind::Loop {
                 label,
                 bindings: parsed_bs,
                 invariant,
+                decreases,
                 body: Box::new(body),
             },
             None,
@@ -6031,12 +6129,29 @@ impl<'a> ModParser<'a> {
         if let Some(ref l) = label {
             lctx.loop_labels.insert(l.clone());
         }
-        let (invariant, body_forms) =
-            if rest.len() >= 3 && rest[1].as_kw() == Some("invariant") {
-                (Some(self.parse_ip(&rest[2], &lctx)?), &rest[3..])
-            } else {
-                (None, &rest[1..])
-            };
+        let mut invariant = None;
+        let mut decreases = None;
+        let mut idx = 1;
+        while idx + 1 < rest.len() {
+            match rest[idx].as_kw() {
+                Some("invariant") => {
+                    if invariant.is_some() {
+                        return Err(format!("bedrock [parse]: {}: duplicate #:invariant on while", loc));
+                    }
+                    invariant = Some(self.parse_ip(&rest[idx + 1], &lctx)?);
+                    idx += 2;
+                }
+                Some("decreases") => {
+                    if decreases.is_some() {
+                        return Err(format!("bedrock [parse]: {}: duplicate #:decreases on while", loc));
+                    }
+                    decreases = Some(self.parse_ix(&rest[idx + 1], &lctx)?);
+                    idx += 2;
+                }
+                _ => break,
+            }
+        }
+        let body_forms = &rest[idx..];
         let body = self.parse_body(body_forms, &mut lctx, loc)?;
         let step = Expr::new(
             ExprKind::Begin(vec![
@@ -6058,6 +6173,7 @@ impl<'a> ModParser<'a> {
                 label,
                 bindings: Vec::new(),
                 invariant,
+                decreases,
                 body: Box::new(Expr::new(
                     ExprKind::If {
                         cond: Box::new(cond),

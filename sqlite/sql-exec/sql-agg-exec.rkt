@@ -42,12 +42,15 @@
          "../sql-core/sql-aggregate-product.rkt"
          "../sql-core/sql-aggregate-expressions.rkt"
          (only-in "../grammar/sql-lexer-safe.rkt"
-                  TOK_AND TOK_CONCAT TOK_PLUS TOK_MINUS TOK_STAR TOK_SLASH TOK_PERCENT))
+                  TOK_AND TOK_CONCAT TOK_PLUS TOK_MINUS TOK_STAR TOK_SLASH TOK_PERCENT
+                  TOK_EQ TOK_NE TOK_LT TOK_LE TOK_GT TOK_GE)
+         (only-in "../sql-core/sql-in.rkt" SqlNumbers sql-numbers-new sql-numbers-add!)
+         (only-in "sql-exists.rkt" ex-flip-cmp-op ex-is-cmp-op?))
 
 (provide SqlLoosePlanOut
          SqlDirectPlanOut
          AggSetError AggIndexStats AggBindIndexBounds AggAnalyzeCountIdx
-         AggPrepareBound AggBoundLeaf AggCheckUdfMatch AggIdxScanBlocks
+         AggPrepareBound AggImportMembers AggBoundLeaf AggCheckUdfMatch AggIdxScanBlocks
          AggHasUdf AggOuterHasCol AggResolveColFast AggDetectSearch
          AggRunSkip AggRunCountedSkip AggRunRecords AggRunRange AggRunKeys
          AggRunTableReduction AggRunProduct AggRecordConjunct
@@ -59,7 +62,7 @@
          sql-agg-is-pure-count-star?
          sql-agg-remember-range!
          sql-agg-rebind-range!
-         sql-agg-plan-between-filter!
+         sql-agg-plan-filter!
          sql-agg-build-reduction!
          sql-agg-bind-direct!
          sql-agg-scan-index-fast!
@@ -119,6 +122,9 @@
                                    [out-lo : (Mut Bytes)] [out-hi : (Mut Bytes)]) -> i32 #:call)
 (define-effect (AggPrepareBound [ci : i32] [coll : u8] [expr : (Ref SqlExpr)]
                                 [out : (Mut SqlResultCell)]) -> i32 #:call)
+;; Copy the members of a subquery that was evaluated before the scan. False
+;; if it was not, for example because it is correlated.
+(define-effect (AggImportMembers [e : (Ref SqlExpr)] [out : (Mut SqlNumbers)]) -> bool #:call)
 (define-effect (AggBoundLeaf [expr : (Ref SqlExpr)] [out : (Mut SqlResultCell)]) -> bool #:call)
 (define-effect (AggCheckUdfMatch [e : (Ref SqlExpr)] [out-id : (Mut u32)] [out-custom-len : (Mut bool)]) -> Unit #:call)
 (define-effect (AggIdxScanBlocks [iid : u32] [lo : (Ref Bytes)] [hi : (Ref Bytes)]
@@ -210,8 +216,10 @@
             (if composite (bytes-lit "composite skip-scan error")
                           (bytes-lit "index skip-scan error")))]))
 
+;; The builtin aggregate that a fast path may compute, or 0. No fast path
+;; applies a FILTER.
 (define-fn (ae-expr-agg-id [e : (Ref SqlExpr)]) -> u32 #:inline always
-  (if (and (= (field e kind) EXPR_FUNC) (not (cstring-null? (field e col))))
+  (if (and (= (field e kind) EXPR_FUNC) (not (sql-filtered? e)) (not (cstring-null? (field e col))))
       (field (field e facts) aggregate-id)
       0))
 
@@ -240,6 +248,15 @@
         (if (< u cn)
             (let-view ([cm (slice-at cs u)]) (field cm affinity))
             AFF_NONE)))))
+
+(define-fn (ae-table-col-rich? [tm : (Ref SqlTable)] [ci : i32]) -> bool
+  (when (< ci 0) (return #f))
+  (with-view ([cols tm -> cols])
+    (let-view ([(cs cn) (vec-slice cols)])
+      (let ([u (zext u64 ci)])
+        (if (< u cn)
+            (let-view ([cm (slice-at cs u)]) (!= (field cm rich-type) RICH_NONE))
+            #f)))))
 
 (define-fn (ae-table-col-has-default? [tm : (Ref SqlTable)] [ci : i32]) -> bool
   (when (< ci 0) (return #f))
@@ -289,15 +306,11 @@
     s))
 
 (define-fn (ae-item-name [it : (Ref SqlItem)]) -> Bytes
-  (when (not (cstring-null? (field it alias)))
-    (let-view ([(s n) (cstring-view (field it alias))])
-      (return (bytes-from-slice s n))))
   (let-view ([(es en) (optional-box-view (field it expr))])
     (when (> en 0)
-      (let-view ([e (slice-at es 0)])
-        (when (not (cstring-null? (field e raw-sql)))
-          (let-view ([(s n) (cstring-view (field e raw-sql))])
-            (return (bytes-from-slice s n)))))))
+      (let ([name (let-view ([e (slice-at es 0)]) (sql-expression-name e (field it alias)))])
+        (let-view ([(s n) (cstring-view name)])
+          (return (bytes-from-slice s n))))))
   (bytes-lit "column"))
 
 ;; ============================================================================
@@ -890,7 +903,7 @@
                     (let-view #:mut ([r (slice-at rs 0)])
                       (ae-range-prepare-bound! r tm)
                       (with-view #:mut ([accs r -> accs])
-                        (let* ([ef (SqlAggFilter -1 0 0 0 0.0 0.0)]
+                        (let* ([ef (sql-agg-filter-new)]
                                [src : i32
                                 (if (<= li hi)
                                     (perform AggRunRecords (trunc u32 tid) li hi accs ef)
@@ -970,35 +983,109 @@
 ;; 5. Streaming Aggregate Planner & Fast Scan Helpers
 ;; ============================================================================
 
-(define-fn (sql-agg-plan-between-filter! [tm : (Ref SqlTable)] [lbl : (Ref CString)]
-                                         [colls : (Ref SqlCollations)]
-                                         [p : (Ref SqlExpr)]
-                                         [out : (Mut SqlAggFilter)]) -> Unit
+(define-fn (ae-filter-constant? [e : (Ref SqlExpr)]) -> bool
+  (let ([k (field e kind)])
+    (or (= k EXPR_LIT) (= k EXPR_PARAM)
+        (and (= k EXPR_UNARY) (= (field e op) TOK_MINUS)
+             (let-view ([(xs n) (optional-box-view (field e a))])
+               (and (> n 0)
+                    (let-view ([x (slice-at xs 0)])
+                      (or (= (field x kind) EXPR_LIT) (= (field x kind) EXPR_PARAM)))))))))
+
+;; Read the constant as a comparison with column `ci` would. Returns 1 for a
+;; value, -1 for NULL and 0 if it cannot be known before the scan. Numeric
+;; literals need no conversion, which keeps long IN lists cheap.
+(define-fn (ae-filter-value! [ci : i32] [rich : bool] [coll : u8]
+                             [slot : (Ref (OptionalBox SqlExpr))]
+                             [out : (Mut SqlResultCell)]) -> i32
   #:effects (AggPrepareBound)
-  (set-field! out tag 0)
-  (when (or (!= (field p kind) EXPR_BETWEEN) (field p negated)) (return))
-  (let-view ([(as an) (optional-box-view (field p a))]
-             [(bs bn) (optional-box-view (field p b))]
-             [(cs cn) (optional-box-view (field p c))])
-    (when (or (= an 0) (= bn 0) (= cn 0)) (return))
-    (let-view ([pa (slice-at as 0)] [pb (slice-at bs 0)] [pc (slice-at cs 0)])
-      (let ([ci (ae-expr-inner-col pa tm lbl)]
-            [bk (field pb kind)]
-            [ck (field pc kind)])
-        (when (or (< ci 0)
-                  (and (!= bk EXPR_LIT) (!= bk EXPR_PARAM))
-                  (and (!= ck EXPR_LIT) (!= ck EXPR_PARAM)))
-          (return))
-        (let ([aff (ae-table-col-aff tm ci)])
-          (when (and (!= aff AFF_INTEGER) (!= aff AFF_REAL) (!= aff AFF_NUMERIC)) (return))
-          (let ([coll (sql-column-collation colls tm ci)])
-            (var [lo : SqlResultCell (sql-null-cell)])
-            (var [hi : SqlResultCell (sql-null-cell)])
-            (when (and (> (perform AggPrepareBound ci coll pb lo) 0)
-                       (> (perform AggPrepareBound ci coll pc hi) 0))
-              (sql-agg-filter! out ci aff
-                (field lo tag) (field lo i) (field lo f)
-                (field hi tag) (field hi i) (field hi f)))))))))
+  (let-view ([(xs n) (optional-box-view slot)])
+    (when (= n 0) (return 0))
+    (let-view ([e (slice-at xs 0)])
+      (unless (ae-filter-constant? e) (return 0))
+      (when (and (= (field e kind) EXPR_LIT) (not rich))
+        (let-view ([v (field e lit)])
+          (let ([tag (field v tag)])
+            (when (or (= tag SQLITE_INTEGER) (= tag SQLITE_FLOAT))
+              (mut-set! out (sql-cell-clone v))
+              (return 1)))))
+      (perform AggPrepareBound ci coll e out))))
+
+(define-fn (ae-filter-column [slot : (Ref (OptionalBox SqlExpr))] [tm : (Ref SqlTable)]
+                             [lbl : (Ref CString)]) -> i32
+  (let-view ([(xs n) (optional-box-view slot)])
+    (if (> n 0) (let-view ([e (slice-at xs 0)]) (ae-expr-inner-col e tm lbl)) -1)))
+
+;; Add the test for one residual predicate to `out`. Column types with their
+;; own literals (dates, enums) only take this path for BETWEEN.
+(define-fn (ae-plan-filter-test! [tm : (Ref SqlTable)] [lbl : (Ref CString)]
+                                 [colls : (Ref SqlCollations)] [p : (Ref SqlExpr)]
+                                 [out : (Mut SqlAggFilter)]) -> bool
+  #:effects (AggPrepareBound AggImportMembers)
+  (let* ([k (field p kind)] [neg (field p negated)]
+         [binary (and (= k EXPR_BIN) (ex-is-cmp-op? (field p op)))]
+         [left (ae-filter-column (field p a) tm lbl)]
+         [flip (and binary (< left 0))]
+         [ci (if flip (ae-filter-column (field p b) tm lbl) left)]
+         [aff (ae-table-col-aff tm ci)])
+    (when (or (< ci 0) (and (!= aff AFF_INTEGER) (!= aff AFF_REAL) (!= aff AFF_NUMERIC)))
+      (return #f))
+    (let ([rich (ae-table-col-rich? tm ci)] [default (ae-table-col-has-default? tm ci)]
+          [coll (sql-column-collation colls tm ci)])
+      (when (and rich (or neg (!= k EXPR_BETWEEN))) (return #f))
+      (var [v : SqlResultCell (sql-null-cell)])
+      (cond
+        [binary
+         (let ([op (if flip (ex-flip-cmp-op (field p op)) (field p op))]
+               [rc (if flip (ae-filter-value! ci rich coll (field p a) v)
+                       (ae-filter-value! ci rich coll (field p b) v))])
+           (when (<= rc 0) (return #f))
+           (let ([low (or (= op TOK_EQ) (= op TOK_NE) (= op TOK_GT) (= op TOK_GE))]
+                 [high (or (= op TOK_EQ) (= op TOK_NE) (= op TOK_LT) (= op TOK_LE))]
+                 [tag (field v tag)] [i (field v i)] [f (field v f)])
+             (sql-agg-filter-range! out ci aff (= op TOK_NE) default
+               (= op TOK_GT) (if low tag SQLITE_NULL) i f
+               (= op TOK_LT) (if high tag SQLITE_NULL) i f)))]
+        [(= k EXPR_BETWEEN)
+         (var [hi : SqlResultCell (sql-null-cell)])
+         (and (> (ae-filter-value! ci rich coll (field p b) v) 0)
+              (> (ae-filter-value! ci rich coll (field p c) hi) 0)
+              (sql-agg-filter-range! out ci aff neg default
+                #f (field v tag) (field v i) (field v f)
+                #f (field hi tag) (field hi i) (field hi f)))]
+        [(= k EXPR_IN_LIST)
+         (var [members : SqlNumbers (sql-numbers-new)])
+         (let-view ([(items ni) (boxed-slice-view (field p args))])
+           (for-index ([i ni])
+             (let ([rc (let-view ([slot (slice-at items i)]) (ae-filter-value! ci rich coll slot v))])
+               (when (= rc 0) (return #f))
+               (if (< rc 0)
+                   (sql-numbers-add! members SQLITE_NULL 0 0.0)
+                   (sql-numbers-add! members (field v tag) (field v i) (field v f))))))
+         (sql-agg-filter-members! out ci aff neg default members)]
+        [(= k EXPR_IN_SUBQ)
+         (var [members : SqlNumbers (sql-numbers-new)])
+         (and (perform AggImportMembers p members)
+              (sql-agg-filter-members! out ci aff neg default members))]
+        [else #f]))))
+
+;; The filter replaces the evaluator only if it decides every residual term.
+(define-fn (sql-agg-plan-filter! [tm : (Ref SqlTable)] [lbl : (Ref CString)]
+                                 [colls : (Ref SqlCollations)]
+                                 [conj : (Ref (Slice (OptionalBox SqlExpr) nconj))] [nconj : u64]
+                                 [ids : (Ref (Slice i32 nres))] [nres : u64]
+                                 [out : (Mut SqlAggFilter)]) -> Unit
+  #:effects (AggPrepareBound AggImportMembers)
+  (for-index ([i nres])
+    (let* ([id (slice-ref ids i)]
+           [ok (and (>= id 0) (< (zext u64 id) nconj)
+                    (let-view ([slot (slice-at conj (zext u64 id))] [(ps pn) (optional-box-view slot)])
+                      (and (> pn 0)
+                           (let-view ([p (slice-at ps 0)])
+                             (ae-plan-filter-test! tm lbl colls p out)))))])
+      (unless ok
+        (sql-agg-filter-clear! out)
+        (return)))))
 
 (define-fn (sql-agg-build-reduction! [tm : (Ref SqlTable)] [lbl : (Ref CString)]
                                      [accs : (Ref SqlAggregates)]
@@ -1164,7 +1251,7 @@
             (return (- 0 erc))))
         (ignore (sql-reduction-finish! accs agg rows))
         (return 0)))
-    (when (and (or (= n-res 0) (!= (field filter tag) 0)) (not has-progress)
+    (when (and (or (= n-res 0) (sql-agg-filter-active? filter)) (not has-progress)
                (sql-aggs-direct-safe? specs direct na ncols)
                (sql-agg-bind-direct! accs tm direct na #f emp-im input-state))
       (let ([direct-rc (perform AggRunRecords tid lo hi accs filter)])
@@ -1215,7 +1302,7 @@
             (= (field e kind) EXPR_RAISE))
     (return #f))
   (when (= (field e kind) EXPR_FUNC)
-    (when (!= (ae-expr-agg-id e) 0) (return #f))
+    (when (or (!= (ae-expr-agg-id e) 0) (sql-filtered? e)) (return #f))
     (when (and has-udfs (not (cstring-null? (field e col))))
       (let ([argc (trunc i32 (boxed-slice-len (field e args)))])
         (let-view ([(s n) (cstring-view (field e col))])
@@ -1780,7 +1867,7 @@
                                     [has-tx : bool] [has-progress : bool] [eval-depth : i32]
                                     [out-set-lookup : (Mut bool)]
                                     [out-row : (Mut SqlResultRow)]) -> i32
-  #:effects (AggSetError AggIndexStats AggBindIndexBounds AggPrepareBound AggBoundLeaf
+  #:effects (AggSetError AggIndexStats AggBindIndexBounds AggPrepareBound AggImportMembers AggBoundLeaf
              AggIdxScanBlocks AggRunCountedSkip AggRunRecords AggRunRange AggRunKeys
              AggRunTableReduction AggBaseCount AggBaseFallback ScopeColBind SqlFinalize)
   (mut-set! out-set-lookup #f)
@@ -1803,16 +1890,9 @@
     (sql-agg-bind-base-direct! udfs tm lbl colls agg-nodes specs direct-col na)
     (var [accs : SqlAggregates (sql-aggs-new specs na)])
     (sql-aggs-add-group! accs 0)
-    ;; 3. Plan optional single-predicate BETWEEN filter for table fast scan
-    (var [filter : SqlAggFilter (SqlAggFilter -1 0 0 0 0.0 0.0)])
-    (when (= nres 1)
-      (let ([id0 (slice-ref ids 0)])
-        (when (and (>= id0 0) (< (zext u64 id0) nconj))
-          (let-view ([pb (slice-at conj (zext u64 id0))])
-            (let-view ([(ps pn) (optional-box-view pb)])
-              (when (> pn 0)
-                (let-view ([p (slice-at ps 0)])
-                  (sql-agg-plan-between-filter! tm lbl colls p filter))))))))
+    ;; 3. Compile the residual predicates that need no evaluator
+    (var [filter : SqlAggFilter (sql-agg-filter-new)])
+    (sql-agg-plan-filter! tm lbl colls conj nconj ids nres filter)
     (let ([agg-empty (= mode SCAN_MODE_EMPTY)]
           [not-idx (with-view ([fr c -> from])
                      (let-view ([(fs nf) (boxed-slice-view fr)])
@@ -1951,7 +2031,7 @@
               (when (= en 0) (return 0))
               (let-view ([agg (slice-at es 0)])
                 (let ([id (if has-udfs (sql-aggregate-id udfs agg) (ae-expr-agg-id agg))])
-                  (when (or (= id 0) (> id 7) (field agg distinct) (not (box-empty? (field agg win))))
+                  (when (or (= id 0) (> id 7) (field agg distinct) (sql-filtered? agg) (not (box-empty? (field agg win))))
                     (return 0))
                   (var [coll : u8 COLL_BINARY])
                   (unless (field agg star)

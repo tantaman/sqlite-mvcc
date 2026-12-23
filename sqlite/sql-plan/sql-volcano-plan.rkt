@@ -424,7 +424,7 @@
       (unless (and ok (sql-plan-set-top-table-schema! plan tm label ll colls (not without)))
         (return #f))
       (when (> nid 0)
-        (unless (sql-plan-bind-filter! plan terms nt ids nid (not without) params np colls enums has-enums)
+        (unless (sql-plan-bind-filter! plan terms nt ids nid #t params np colls enums has-enums)
           (return #f)))
       #t)))
 
@@ -470,7 +470,7 @@
     (unless (and ok (sql-plan-set-top-table-schema! plan tm label ll colls (not without)))
       (return #f))
     (when (> nid 0)
-      (unless (sql-plan-bind-filter! plan terms nt ids nid (not without) params np colls enums has-enums)
+      (unless (sql-plan-bind-filter! plan terms nt ids nid #t params np colls enums has-enums)
         (return #f)))
     (when has-proj
       (let ([emp-o (vec-new #:types (SqlTerm))]

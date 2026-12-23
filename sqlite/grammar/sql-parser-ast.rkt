@@ -459,7 +459,9 @@
 
 (define-struct ExprFacts #:layout c
   [rowids : u8] [subquery : bool] [window : bool] [aggregate : bool]
-  [scalar-id : u32] [aggregate-id : u32] [extension-id : i32])
+  [scalar-id : u32] [aggregate-id : u32] [extension-id : i32]
+  ;; Arena index of the COLLATE that applies to this value, or zero.
+  [collate : i32])
 (define-struct CoreFacts #:layout c
   [aliases : u8] [join-rowids : bool] [rowids : bool] [nested : bool]
   [qualified : bool] [window : bool] [aggregate : bool] [outer : bool])
@@ -467,7 +469,7 @@
   [rowids : bool] [single-read : bool] [early-stop : bool])
 
 (define-fn (empty-expr-facts) -> ExprFacts #:inline always
-  (ExprFacts 0 #f #f #f 0 0 0))
+  (ExprFacts 0 #f #f #f 0 0 0 0))
 
 (define-struct AstExpr #:layout c
   [kind      : i32]
@@ -480,7 +482,7 @@
   [tbl       : AstSpan]
   [col       : AstSpan]
   [raw-sql   : AstSpan]
-  [a         : i32]
+  [a         : i32]   ; of a function call: the FILTER condition
   [b         : i32]
   [c         : i32]
   [list-off  : i32]

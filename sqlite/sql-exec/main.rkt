@@ -56,7 +56,8 @@
       sql-explain-qp-stmt!))
   (entry "sql-agg-exec.rkt"
     SqlLoosePlanOut SqlDirectPlanOut AggSetError AggIndexStats AggBindIndexBounds
-    AggAnalyzeCountIdx AggPrepareBound AggBoundLeaf AggCheckUdfMatch AggIdxScanBlocks AggHasUdf
+    AggAnalyzeCountIdx AggPrepareBound AggImportMembers AggBoundLeaf AggCheckUdfMatch
+    AggIdxScanBlocks AggHasUdf
     AggOuterHasCol AggResolveColFast AggDetectSearch AggRunSkip AggRunCountedSkip AggRunRecords
     AggRunRange AggRunKeys AggRunTableReduction AggRunProduct AggRecordConjunct AggBaseCount
     AggBaseFallback AggCteFallback sql-agg-plan-loose-skip! sql-agg-exec-loose-skip!
@@ -82,7 +83,8 @@
     HoistSetError HoistGetErr HoistScalarHas HoistScalarPut HoistInHas HoistInPutRows
     HoistExistsFind HoistExistsPut sql-exec-cache-new empty-exists-plan sql-hoist-scalar-has?
     sql-hoist-scalar-at sql-hoist-scalar-put! sql-hoist-in-has? sql-hoist-in-from-rows!
-    sql-hoist-in-test! sql-hoist-in-probe-info sql-hoist-in-probe-import! sql-hoist-exists-find
+    sql-hoist-in-test! sql-hoist-in-probe-info sql-hoist-in-probe-import! sql-hoist-in-numbers!
+    sql-hoist-exists-find
     sql-hoist-exists-put! sql-pre-hoist-where! sql-exists-plan-find-idx sql-exists-plan-put!
     sql-exists-plan-set-cte-cols! sql-scalar-index-ready! sql-scalar-index-probe!
     sql-scalar-index-visit! sql-scalar-index-mark-done!)

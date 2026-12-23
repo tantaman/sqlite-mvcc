@@ -69,6 +69,7 @@ impl CheckEnv {
                 kind: EffectKind::Resumable,
                 params: Vec::new(),
                 ret_ty: Type::Unit,
+                requires: Vec::new(),
                 loc: Loc::unknown(),
             },
         );
@@ -85,6 +86,7 @@ impl CheckEnv {
                     ty: Type::U64,
                 }],
                 ret_ty: Type::I64,
+                requires: Vec::new(),
                 loc: Loc::unknown(),
             },
         );
@@ -1464,6 +1466,12 @@ impl<'a> ElabCtx<'a> {
                                     loc, what, field_name, sdecl.name
                                 ));
                             }
+                            if sdecl.field_in_invariant(field_name) {
+                                return Err(format!(
+                                    "bedrock [elaborate]: {}: {} cannot mutably access field `{}` of struct `{}` because `{}` is constrained by `#:invariant` (mutate it via `set-field!` instead)",
+                                    loc, what, field_name, sdecl.name, field_name
+                                ));
+                            }
                         }
                     }
                     cur = target;
@@ -1519,6 +1527,70 @@ impl<'a> ElabCtx<'a> {
         Ok(())
     }
 
+    fn resolve_field_path_int_ty(
+        &self,
+        root: &str,
+        fields: &[String],
+        loc: &Loc,
+    ) -> Result<(u32, bool), String> {
+        let Some(vb) = self.vars.get(root) else {
+            return Err(format!(
+                "bedrock [elaborate]: {}: unknown struct variable `{}` in index `(field ...)`",
+                loc, root
+            ));
+        };
+        if vb.is_var {
+            return Err(format!(
+                "bedrock [elaborate]: {}: mutable `var` `{}` cannot appear in an index `(field ...)` expression",
+                loc, root
+            ));
+        }
+        let mut cur_ty = vb.ty.clone();
+        for fname in fields {
+            let Type::Struct(sref, targs) = cur_ty else {
+                return Err(format!(
+                    "bedrock [elaborate]: {}: cannot project index field `{}` on non-struct type `{}`",
+                    loc, fname, cur_ty
+                ));
+            };
+            let Some((_, sdecl)) = self.env.lookup_struct(&sref) else {
+                return Err(format!(
+                    "bedrock [elaborate]: {}: unknown struct `{}` in index `(field ...)`",
+                    loc, sref.name
+                ));
+            };
+            if matches!(sdecl.layout, StructLayoutKind::Union | StructLayoutKind::Opaque) {
+                return Err(format!(
+                    "bedrock [elaborate]: {}: cannot project index field `{}` on #:layout union/opaque struct `{}`",
+                    loc, fname, sdecl.name
+                ));
+            }
+            let Some(fdecl) = sdecl.fields.iter().find(|f| f.name == *fname) else {
+                return Err(format!(
+                    "bedrock [elaborate]: {}: struct `{}` has no field `{}` in index `(field ...)`",
+                    loc, sdecl.name, fname
+                ));
+            };
+            let mut tenv = HashMap::new();
+            for (tv, ta) in sdecl.forall.iter().zip(targs.iter()) {
+                tenv.insert(tv.clone(), ta.clone());
+            }
+            cur_ty = if tenv.is_empty() {
+                fdecl.ty.clone()
+            } else {
+                fdecl.ty.subst_types(&tenv)
+            };
+        }
+        if let Type::Int(w, s) = cur_ty {
+            Ok((w, s))
+        } else {
+            Err(format!(
+                "bedrock [elaborate]: {}: index `(field ...)` on `{}` must have integer type, got `{}`",
+                loc, root, cur_ty
+            ))
+        }
+    }
+
     fn ix_infer_int_info(&self, ix: &Ix) -> Option<(u32, bool)> {
         match ix {
             Ix::Var(n, _, _) => {
@@ -1531,6 +1603,9 @@ impl<'a> ElabCtx<'a> {
                     }
                 }
                 None
+            }
+            Ix::Field(f) => {
+                self.resolve_field_path_int_ty(&f.root, &f.fields, &Loc::unknown()).ok()
             }
             Ix::BinOp(_, l, r, _) => self.ix_infer_int_info(l).or_else(|| self.ix_infer_int_info(r)),
             Ix::UnOp(_, a, _) => self.ix_infer_int_info(a),
@@ -1585,6 +1660,10 @@ impl<'a> ElabCtx<'a> {
                     "bedrock [elaborate]: {}: unknown index variable `{}`",
                     loc, n
                 ))
+            }
+            Ix::Field(f) => {
+                let (w, s) = self.resolve_field_path_int_ty(&f.root, &f.fields, loc)?;
+                Ok(Ix::field(f.root.clone(), f.fields.clone(), w, s))
             }
             Ix::BinOp(op, l, r, _) => {
                 let li = self.ix_infer_int_info(l);
@@ -2168,9 +2247,25 @@ impl<'a> ElabCtx<'a> {
         &self,
         var_name: &str,
         invariant: Option<&Ip>,
+        decreases: Option<&Ix>,
         body: &Expr,
         expected: Option<&Type>,
     ) -> Type {
+        fn from_ix(ctx: &ElabCtx<'_>, var_name: &str, ix: &Ix) -> Option<Type> {
+            match ix {
+                Ix::BinOp(_, l, r, _) => {
+                    if matches!(l.as_ref(), Ix::Var(n, _, _) if n == var_name) {
+                        ctx.ix_infer_int_info(r).map(|(w, s)| Type::Int(w, s))
+                    } else if matches!(r.as_ref(), Ix::Var(n, _, _) if n == var_name) {
+                        ctx.ix_infer_int_info(l).map(|(w, s)| Type::Int(w, s))
+                    } else {
+                        from_ix(ctx, var_name, l).or_else(|| from_ix(ctx, var_name, r))
+                    }
+                }
+                Ix::UnOp(_, a, _) | Ix::Cast(_, a, _, _) => from_ix(ctx, var_name, a),
+                _ => None,
+            }
+        }
         fn from_ip(ctx: &ElabCtx<'_>, var_name: &str, ip: &Ip) -> Option<Type> {
             match ip {
                 Ip::Cmp(_, Ix::Var(n1, _, _), r, _) if n1 == var_name => {
@@ -2249,6 +2344,7 @@ impl<'a> ElabCtx<'a> {
         }
         invariant
             .and_then(|inv| from_ip(self, var_name, inv))
+            .or_else(|| decreases.and_then(|dec| from_ix(self, var_name, dec)))
             .or_else(|| from_expr(self, var_name, body, expected))
             .unwrap_or(Type::I64)
     }
@@ -3765,6 +3861,12 @@ impl<'a> ElabCtx<'a> {
                                 loc, fname, sdecl.name, pkg
                             ));
                         }
+                        if *is_mut && !self.in_unsafe && sdecl.field_in_invariant(fname) {
+                            return Err(format!(
+                                "bedrock [elaborate]: {}: cannot take #:mut view of field `{}` of struct `{}` because `{}` is constrained by `#:invariant` (mutate it via `set-field!` instead)",
+                                loc, fname, sdecl.name, fname
+                            ));
+                        }
                         let fty =
                             lookup_struct_field_ty(self.env, sdecl, &targs, fname).ok_or_else(|| {
                                 format!(
@@ -4458,6 +4560,7 @@ impl<'a> ElabCtx<'a> {
                 label,
                 bindings,
                 invariant,
+                decreases,
                 body,
             } => {
                 let saved = self.vars.clone();
@@ -4470,6 +4573,7 @@ impl<'a> ElabCtx<'a> {
                             Some(self.infer_loop_var_hint(
                                 &b.name,
                                 invariant.as_ref(),
+                                decreases.as_ref(),
                                 body,
                                 expected,
                             ))
@@ -4491,6 +4595,10 @@ impl<'a> ElabCtx<'a> {
                 }
                 let inv2 = match invariant {
                     Some(p) => Some(self.elab_ip(p, loc)?),
+                    None => None,
+                };
+                let dec2 = match decreases {
+                    Some(m) => Some(self.elab_ix(m, None, None, loc)?),
                     None => None,
                 };
                 self.loops.push(LoopInfo {
@@ -4517,6 +4625,7 @@ impl<'a> ElabCtx<'a> {
                         label: label.clone(),
                         bindings: elab_bs,
                         invariant: inv2,
+                        decreases: dec2,
                         body: Box::new(body2),
                     },
                     Some(res_ty),
@@ -8870,6 +8979,7 @@ pub fn elaborate_module(
             static_zero: s.static_zero,
             drop_fn: drop2,
             fields: fields2,
+            invariant: s.invariant.clone(),
             loc: s.loc.clone(),
         });
     }
@@ -9083,6 +9193,34 @@ pub fn elaborate_module(
         }
     }
 
+    // Pass 1A-invariants: Elaborate `define-struct #:invariant` predicates now that
+    // struct fields and folded `define-const` values are both in `env`.
+    for s in &mut sig_m.structs {
+        if let Some(ref raw_inv) = s.invariant {
+            if matches!(s.layout, StructLayoutKind::Union | StructLayoutKind::Opaque) {
+                return Err(format!(
+                    "bedrock [elaborate]: {}: #:invariant is not allowed on #:layout {:?} struct `{}`",
+                    s.loc, s.layout, s.name
+                ));
+            }
+            let mut ictx = ElabCtx::new(&env);
+            for tv in &s.forall {
+                ictx.type_vars.insert(tv.clone());
+            }
+            for f in &s.fields {
+                ictx.bind_var(f.name.clone(), Mode::Owned, f.ty.clone(), false, false);
+            }
+            let elab_inv = ictx.elab_ip(raw_inv, &s.loc)?;
+            s.invariant = Some(elab_inv);
+        }
+    }
+    for d in &sig_m.structs {
+        if d.invariant.is_some() {
+            let kr = KRef::qualified(&m.mod_path, &d.name);
+            env.structs.insert(kr, d.clone());
+        }
+    }
+
     // Pass 1A-globals: Validate define-static and define-thread-local types and fold constant initializers.
     if !m.globals.is_empty() {
         let mut local_consts: HashMap<KRef, DConst> = HashMap::with_capacity(sig_m.consts.len());
@@ -9242,11 +9380,17 @@ pub fn elaborate_module(
                 eff.loc, eff.name, ret2
             ));
         }
+        let eff_reqs: Vec<Ip> = eff
+            .requires
+            .iter()
+            .map(|r| ctx.elab_ip(r, &eff.loc))
+            .collect::<Result<_, _>>()?;
         sig_m.effects.push(DEffect {
             name: eff.name.clone(),
             kind: eff.kind,
             params: params2,
             ret_ty: ret2,
+            requires: eff_reqs,
             loc: eff.loc.clone(),
         });
     }
@@ -9280,7 +9424,13 @@ pub fn elaborate_module(
         ectx.type_vars = ctx.type_vars.clone();
         ectx.regions = ctx.regions.clone();
         ectx.vars = ctx.vars.clone();
-        if ret_ty.is_int() {
+        if let Some(yield_p) = elab_params.last().filter(|p| p.name == "yield") {
+            if let Type::Fn(ref out_ps, _, _) = yield_p.ty {
+                for op in out_ps {
+                    ectx.bind_var(op.name.clone(), op.mode, op.ty.clone(), false, false);
+                }
+            }
+        } else if ret_ty.is_int() || matches!(ret_ty, Type::Struct(_, _)) {
             ectx.bind_var("result".into(), Mode::Owned, ret_ty.clone(), false, false);
         }
         let enss: Vec<Ip> = f

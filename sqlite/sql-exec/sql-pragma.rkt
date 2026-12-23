@@ -1382,7 +1382,9 @@
                                        (let-view ([(sb sl) (bytes-slice vsql)])
                                          (let-view #:mut ([es (array-slice err)])
                                            (let-view #:mut ([e0 (sub-slice es 0 0)])
-                                             (let ([vsel (sql-prepare-select! arena sb sl e0 0)])
+                                             ;; Only the names of its result columns matter here.
+                                             (let ([vsel (handle (sql-prepare-select! arena sb sl e0 0)
+                                                           [(LacksColumn schema table col exp) #f])])
                                                (let-view ([(vs vn) (optional-box-view vsel)])
                                                  (when (> vn 0)
                                                    (let-view ([v0 (slice-at vs 0)])

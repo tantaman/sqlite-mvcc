@@ -1243,5 +1243,6 @@
                       (vec-new #:types (BvCell)) (bytes-empty) (vec-new #:types (BvCell))
                       (vec-new #:types (BvAggSlot)) (bytes-empty) 0
                       (bv-rowbuf-new (zext u64 w)) (bv-rowbuf-new ng)
-                      (bv-rowbuf-new (+ na ng)) (bv-rowbuf-new (if rep (zext u64 w) 0)))))
+                      (bv-rowbuf-new (+ na ng)) (bv-rowbuf-new (if rep (zext u64 w) 0))
+                      65536)))
         (trunc u32 n) (+ (field ch depth) 1)))))

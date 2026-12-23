@@ -521,50 +521,6 @@
 ;; 2. SQL Preparation, Authorizer, Reset, Finalize & Statement Metadata
 ;; ============================================================================
 
-(define-fn (rt-implicit-rowid-missing? [dbh : u64]
-                                       [schema : (Ref (Slice u8 ns))] [ns : u64]
-                                       [name : (Ref (Slice u8 nt))] [nt : u64]
-                                       [col : (Ref (Slice u8 nc))] [nc : u64]) -> bool
-  (when (or (= dbh 0) (= nt 0) (= nc 0)) (return #f))
-  (var [tmo : OptTableMeta (TmNone)])
-  (let-view ([(xs xn) (rt-handle-mut-view #:types (RtConn) dbh)])
-    (when (> xn 0)
-      (let-view #:mut ([db (slice-at xs 0)])
-        (let ([is-main-lit (let ([m (bytes-lit "main")])
-                             (let-view ([(ms mn) (bytes-slice m)])
-                               (and (= ns mn) (= (slice-cmp-nocase schema ms ns) 0))))])
-          (if (and (> ns 0) (not is-main-lit))
-              (let ([ai (rt-db-find-attached-idx db schema ns)])
-                (when (>= ai 0)
-                  (let ([au (zext u64 ai)])
-                    (with-view #:mut ([att db -> attached])
-                      (let-view ([(as an) (vec-mut-slice att)])
-                        (when (< au an)
-                          (let-view #:mut ([adb (slice-at as au)])
-                            (let ([csh (rt-adb-get-catalog! adb)])
-                              (let-view ([cat (shared-deref csh)])
-                                (set! tmo (rt-catalog-find-table cat name nt)))))))))))
-              (begin
-                (when (= ns 0)
-                  (with-view #:mut ([tb db -> temp-db])
-                    (let-view ([(ts tn) (optional-box-mut-view tb)])
-                      (when (> tn 0)
-                        (let-view #:mut ([tdb (slice-at ts 0)])
-                          (let ([csh (rt-adb-get-catalog! tdb)])
-                            (let-view ([cat (shared-deref csh)])
-                              (set! tmo (rt-catalog-find-table cat name nt)))))))))
-                (when (not (rt-opt-tm-some? tmo))
-                  (let ([csh (rt-db-get-catalog! db)])
-                    (let-view ([cat (shared-deref csh)])
-                      (set! tmo (rt-catalog-find-table cat name nt)))))))))))
-  (match tmo
-    [(TmNone) #f]
-    [(TmSome tsh)
-     (let-view ([tm (shared-deref tsh)])
-       (with-view ([ow tm -> owner])
-         (and (!= (field (field ow layout) without-rowid) 0)
-              (< (sql-table-column ow col nc) 0))))]))
-
 (define-fn (rt-parse-stmt-from-sql! [dbh : u64] [sql : (Ref (Slice u8 len))] [len : u64]
                                     [start : u64] [is-public : bool]
                                     [out : (Mut SqlPrepared)] [out-err : (Mut Bytes)]) -> Unit
@@ -585,13 +541,7 @@
       (let-view #:mut ([arena (slice-at as 0)])
         (handle
           (sql-prepare! arena sql len start is-public out ea 256)
-          [(NoImplicitRowid sc tb co)
-           (let-view ([(ss sn) (bytes-slice sc)] [(ts tn) (bytes-slice tb)] [(cs cn) (bytes-slice co)])
-             (let ([sl (min (rt-bytes-cstr-len sc) sn)]
-                   [tl (min (rt-bytes-cstr-len tb) tn)]
-                   [cl (min (rt-bytes-cstr-len co) cn)])
-               (let-view ([s2 (sub-slice ss 0 sl)] [t2 (sub-slice ts 0 tl)] [c2 (sub-slice cs 0 cl)])
-                 (rt-implicit-rowid-missing? dbh s2 sl t2 tl c2 cl))))]))))
+          [(LacksColumn schema table col exp) (rt-lacks-column? dbh schema table col exp)]))))
   ;; Return reusable AST arena back to `db`
   (when (!= dbh 0)
     (let-view ([(xs xn) (rt-handle-mut-view #:types (RtConn) dbh)])
@@ -626,7 +576,9 @@
   (let-view #:mut ([(as an) (optional-box-mut-view arena-opt)] [ea (array-slice ebuf)])
     (when (> an 0)
       (let-view #:mut ([arena (slice-at as 0)])
-        (mut-set! out-sel (sql-prepare-select! arena sql len ea 256)))))
+        (mut-set! out-sel
+          (handle (sql-prepare-select! arena sql len ea 256)
+            [(LacksColumn schema table col exp) (rt-lacks-column? dbh schema table col exp)])))))
   (let-view ([(xs xn) (rt-handle-mut-view #:types (RtConn) dbh)])
     (when (> xn 0)
       (let-view #:mut ([db (slice-at xs 0)])

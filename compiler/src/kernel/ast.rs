@@ -105,9 +105,18 @@ pub enum NoOvfOp {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct IxField {
+    pub root: String,
+    pub fields: Vec<String>,
+    pub width: u32,
+    pub signed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Ix {
     Lit(i128, u32),
     Var(String, u32, bool), // name, width, signed
+    Field(Box<IxField>),    // boxed to keep `sizeof(Ix)` at 32 bytes
     BinOp(IxBinOp, Box<Ix>, Box<Ix>, u32),
     UnOp(IxUnOp, Box<Ix>, u32),
     Cast(IxCastOp, Box<Ix>, u32, u32), // op, arg, from_w, to_w
@@ -115,10 +124,20 @@ pub enum Ix {
 }
 
 impl Ix {
+    pub fn field(root: String, fields: Vec<String>, width: u32, signed: bool) -> Self {
+        Ix::Field(Box::new(IxField {
+            root,
+            fields,
+            width,
+            signed,
+        }))
+    }
+
     pub fn width(&self) -> u32 {
         match self {
             Ix::Lit(_, w) => *w,
             Ix::Var(_, w, _) => *w,
+            Ix::Field(f) => f.width,
             Ix::BinOp(_, _, _, w) => *w,
             Ix::UnOp(_, _, w) => *w,
             Ix::Cast(_, _, _, to_w) => *to_w,
@@ -138,6 +157,7 @@ impl Ix {
     pub fn mentions_any(&self, names: &HashSet<String>) -> bool {
         match self {
             Ix::Var(n, _, _) => names.contains(n),
+            Ix::Field(f) => names.contains(&f.root),
             Ix::BinOp(_, l, r, _) => l.mentions_any(names) || r.mentions_any(names),
             Ix::UnOp(_, a, _) | Ix::Cast(_, a, _, _) => a.mentions_any(names),
             _ => false,
@@ -148,6 +168,9 @@ impl Ix {
         match self {
             Ix::Var(n, _, _) => {
                 out.insert(n.clone());
+            }
+            Ix::Field(f) => {
+                out.insert(f.root.clone());
             }
             Ix::BinOp(_, l, r, _) => {
                 l.collect_vars(out);
@@ -161,6 +184,13 @@ impl Ix {
     pub fn subst_ix(&self, env: &HashMap<String, Ix>) -> Ix {
         match self {
             Ix::Var(n, _, _) => env.get(n).cloned().unwrap_or_else(|| self.clone()),
+            Ix::Field(f) => {
+                if let Some(Ix::Var(nr, _, _)) = env.get(&f.root) {
+                    Ix::field(nr.clone(), f.fields.clone(), f.width, f.signed)
+                } else {
+                    self.clone()
+                }
+            }
             Ix::BinOp(op, l, r, w) => Ix::BinOp(
                 *op,
                 Box::new(l.subst_ix(env)),
@@ -194,6 +224,16 @@ impl fmt::Display for Ix {
         match self {
             Ix::Lit(v, _) => write!(f, "{}", v),
             Ix::Var(n, _, _) => write!(f, "{}", n),
+            Ix::Field(fld) => {
+                for _ in 0..fld.fields.len() {
+                    write!(f, "(field ")?;
+                }
+                write!(f, "{}", fld.root)?;
+                for seg in &fld.fields {
+                    write!(f, " {})", seg)?;
+                }
+                Ok(())
+            }
             Ix::BinOp(op, l, r, _) => {
                 let s = match op {
                     IxBinOp::Add => "+",
@@ -800,10 +840,33 @@ pub struct DStruct {
     pub layout: StructLayoutKind,
     pub drop_fn: Option<KRef>,
     pub fields: Vec<KField>,
+    pub invariant: Option<Ip>,
     pub send: bool,
     pub static_zero: bool,
     pub align: Option<usize>,
     pub loc: Loc,
+}
+
+impl DStruct {
+    /// Field names referenced by this struct's `#:invariant` predicate.
+    pub fn invariant_fields(&self) -> HashSet<String> {
+        let mut out = HashSet::new();
+        if let Some(ref inv) = self.invariant {
+            inv.collect_vars(&mut out);
+        }
+        out
+    }
+
+    /// True if `field_name` is constrained by this struct's `#:invariant`.
+    pub fn field_in_invariant(&self, field_name: &str) -> bool {
+        if let Some(ref inv) = self.invariant {
+            let mut set = HashSet::new();
+            set.insert(field_name.to_string());
+            inv.mentions_any(&set)
+        } else {
+            false
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -821,6 +884,7 @@ pub struct DEffect {
     pub kind: EffectKind,
     pub params: Vec<KParam>,
     pub ret_ty: Type,
+    pub requires: Vec<Ip>,
     pub loc: Loc,
 }
 
@@ -1210,6 +1274,7 @@ pub enum ExprKind {
         label: Option<String>,
         bindings: Vec<LetBinding>,
         invariant: Option<Ip>,
+        decreases: Option<Ix>,
         body: Box<Expr>,
     },
     Recur {

@@ -18,6 +18,8 @@
 ;; their fields are projected as a pointer followed by an aligned u64.
 ;; On wasm32 a pointer alone has weaker alignment than a whole slice.
 (define-struct SqlExpr #:layout c
+  ;; For a subquery, `args` are the outer values that it reads by position
+  ;; as columns of a table called `col`.
   [args : (BoxedSlice (OptionalBox SqlExpr))] [whens : (BoxedSlice (OptionalBox SqlExpr))]
   [thens : (BoxedSlice (OptionalBox SqlExpr))]
   [kind : i32] [min-magnitude : bool] [lit : SqlResultCell] [param-idx : i32] [tbl : CString]

@@ -13,6 +13,7 @@
 
 (provide Vec
          BoxedSlice
+         boxed-slice-init
          vec-into-boxed-slice
          boxed-slice-len
          boxed-slice-swap!
@@ -70,6 +71,7 @@
          ctrl-buckets-replace!
          ctrl-buckets-remove!
          ctrl-buckets-move-to!
+         ctrl-buckets-drain
          ctrl-buckets-clear!)
 
 ;; Effect aborted when `vec-at`, `vec-at-mut`, `boxed-slice-at`, or
@@ -121,18 +123,33 @@
       (set-field! owned cap 0)
       (BoxedSlice p n))))
 
+(define-fn (boxed-slice-init #:forall (T)
+                             [n : u64]
+                             [init : (Fn #:no-suspend ([i : u64]) -> T)]) -> (BoxedSlice T)
+  #:ensures (= (field result len) n)
+  (unsafe
+    (if (= n 0)
+        (BoxedSlice (null-ptr T) 0)
+        (let ([p (ptr-alloc-uninit T n)])
+          (for-index ([i n])
+            (ptr-write! (ptr-add p i) (init i)))
+          (BoxedSlice p n)))))
+
 (define-fn (boxed-slice-len #:forall (T) [s : (Ref (BoxedSlice T))]) -> u64
   #:inline always
+  #:ensures (= result (field s len))
   (field s len))
 
 (define-view (boxed-slice-view #:forall (T) [v : (Ref (BoxedSlice T))])
   -> ([s : (Ref (Slice T n))] [n : u64])
+  #:ensures (= n (field v len))
   (unsafe
     (let* ([n (field v len)] [s (slice-from-raw-parts (field v ptr) n)])
       (yield s n))))
 
 (define-view (boxed-slice-mut-view #:forall (T) [v : (Mut (BoxedSlice T))])
   -> ([s : (Mut (Slice T n))] [n : u64])
+  #:ensures (= n (field v len))
   (unsafe
     (let* ([n (field v len)] [s (slice-from-raw-parts (field v ptr) n)])
       (yield s n))))
@@ -198,6 +215,7 @@
 ;; Return current number of live elements.
 (define-fn (vec-len #:forall (T) [v : (Ref (Vec T))]) -> u64
   #:inline always
+  #:ensures (= result (field v len))
   (field v len))
 
 ;; Return current allocated element capacity.
@@ -304,12 +322,30 @@
                       off))])
       (set-field! v len end))))
 
+;; Cold out-of-line buffer growth helper taking pointer/len/cap by value so callers
+;; like `vec-push!` do not take the address of `v`, allowing LLVM SROA to keep
+;; `ptr`/`len`/`cap` in scalar registers across tight push loops.
+(define-fn (vec-grow-buf! #:forall (T) [old-p : (Ptr T)] [old-len : u64] [new-cap : u64]) -> (Ptr T)
+  #:inline never
+  #:cold
+  (unsafe
+    (if (ptr-null? old-p)
+        (ptr-alloc-uninit T new-cap)
+        (ptr-realloc! old-p old-len new-cap))))
+
 ;; Append `item` to the end of `v`, growing capacity geometrically if full.
 (define-fn (vec-push! #:forall (T) [v : (Mut (Vec T))] [item : T]) -> Unit
   #:inline always
-  (let ([n (field v len)])
-    (when (unlikely (>= n (field v cap)))
-      (vec-ensure-cap! v (+ n 1)))
+  (let ([n (field v len)]
+        [c (field v cap)])
+    (when (unlikely (>= n c))
+      (let* ([min-cap (+ n 1)]
+             [doubled (if (= c 0) 8 (* c 2))]
+             [safe-doubled (if (< doubled c) min-cap doubled)]
+             [new-cap (if (> min-cap safe-doubled) min-cap safe-doubled)]
+             [new-p (vec-grow-buf! (field v ptr) n new-cap)])
+        (set-field! v ptr new-p)
+        (set-field! v cap new-cap)))
     (unsafe
       (ptr-write! (ptr-add (field v ptr) n) item)
       (set-field! v len (+ n 1)))))
@@ -317,6 +353,7 @@
 ;; Remove and return the last element of `v` as `(VecSome item)`, or `(VecNone)` if empty.
 ;; Moves the element out without double-dropping.
 (define-fn (vec-pop! #:forall (T) [v : (Mut (Vec T))]) -> (VecOpt T)
+  #:inline always
   (let ([n (field v len)])
     (if (= n 0)
         (VecNone)
@@ -473,6 +510,7 @@
 ;; Scoped view versions for ergonomic `(let-view ([(s n) (vec-slice v)]) ...)` and `with-view`.
 (define-view (vec-slice #:forall (T) [v : (Ref (Vec T))])
   -> ([s : (Ref (Slice T n))] [n : u64])
+  #:ensures (= n (field v len))
   (unsafe
     (let* ([n (field v len)]
            [s (slice-from-raw-parts (field v ptr) n)])
@@ -480,6 +518,7 @@
 
 (define-view (vec-mut-slice #:forall (T) [v : (Mut (Vec T))])
   -> ([s : (Mut (Slice T n))] [n : u64])
+  #:ensures (= n (field v len))
   (unsafe
     (let* ([n (field v len)]
            [s (slice-from-raw-parts (field v ptr) n)])
@@ -510,10 +549,12 @@
 ;; ============================================================================
 ;; Control-Byte Indexed Uninitialized Bucket Table (`CtrlBuckets<K, V>`)
 ;; ============================================================================
-;; Pairs a mirrored SwissTable control byte array (`ctrl` of length `cap + 16`)
-;; with `cap` compact `(CtrlSlot K V)` slots (`[key : (MaybeUninit K)] [val : (MaybeUninit V)]`)
-;; allocated in O(1) via `ptr-alloc-uninit` (ZERO per-slot init loop, ZERO redundant tags!).
-;; For `(CtrlBuckets u64 u64)`, each slot is exactly 16 bytes (4 buckets per cache line).
+;; Pairs a compact 3-word SwissTable control byte array (`ctrl` of exact length `cap`,
+;; 16-byte aligned groups, ZERO mirror tail) with `cap` compact `(CtrlSlot K V)` slots
+;; (`[key : (MaybeUninit K)] [val : (MaybeUninit V)]`) allocated in O(1) via
+;; `ptr-alloc-uninit` (ZERO per-slot init loop, ZERO redundant tags!).
+;; For `(CtrlBuckets u64 u64)`, each slot is exactly 16 bytes (4 buckets per cache line)
+;; and `CtrlBuckets` itself is 24 bytes (3 scalar registers).
 ;;
 ;; Safety invariant maintained solely by this module:
 ;;   Both `key` and `val` in `data[i]` (`0 <= i < cap`) are initialized IFF `(>= ctrl[i] #x80)`.
@@ -524,7 +565,7 @@
   [val : (MaybeUninit V)])
 
 (define-struct CtrlBuckets #:forall (K V) #:layout c #:drop ctrl-buckets-drop #:send
-  [ctrl : (Vec u8)]
+  [ctrl : (Ptr u8)]
   [data : (Ptr (CtrlSlot K V))]
   [cap  : u64])
 
@@ -533,69 +574,78 @@
   (let ([cap (field cb cap)])
     (when (> cap 0)
       (unsafe
-        (let ([p (field cb data)])
-          (unless (ptr-null? p)
-            (let ([ds (slice-from-raw-parts p cap)])
-              (let-view ([c (field cb ctrl)])
-                (vec-with-slice #:types (u8 Unit) c
-                  (lambda ([cs : (Ref (Slice u8 clen))] [clen : u64])
-                    (let ([v80 (simd-splat (Simd u8 16) #x80)])
-                      (loop ([base : u64 0]) #:invariant (<= base cap)
-                        (when (< base cap)
-                          (if (and (>= clen 16) (<= base (- clen 16)))
-                              (let* ([grp (simd-load (Simd u8 16) cs base)]
-                                     [occ (simd-movemask (simd-ge grp v80))])
-                                (loop ([bm : u64 occ]) #:invariant (< bm 65536)
-                                  (when (!= bm 0)
-                                    (let ([idx (+! base (ctz bm))])
-                                      (when (< idx cap)
-                                        (let-view #:mut ([slot (slice-at ds idx)])
-                                          (let-view #:mut ([kmu (field slot key)]
-                                                           [vmu (field slot val)])
-                                            (maybe-uninit-drop-in-place! kmu)
-                                            (maybe-uninit-drop-in-place! vmu)))))
-                                    (recur (bitand bm (- bm 1)))))
-                                (when (<= 16 (- cap base))
-                                  (recur (+! base 16))))
-                              (begin
-                                (when (and (< base clen) (>= (slice-ref cs base) #x80))
-                                  (let-view #:mut ([slot (slice-at ds base)])
-                                    (let-view #:mut ([kmu (field slot key)]
-                                                     [vmu (field slot val)])
-                                      (maybe-uninit-drop-in-place! kmu)
-                                      (maybe-uninit-drop-in-place! vmu))))
-                                (recur (+! base 1)))))))))))))))))
+        (let ([cp (field cb ctrl)]
+              [dp (field cb data)])
+          (when (and (not (ptr-null? cp)) (not (ptr-null? dp)))
+            (let ([cs  (slice-from-raw-parts cp cap)]
+                  [ds  (slice-from-raw-parts dp cap)]
+                  [v80 (simd-splat (Simd u8 16) #x80)])
+              (loop ([base : u64 0]) #:invariant (<= base cap)
+                (when (< base cap)
+                  (if (and (>= cap 16) (<= base (- cap 16)))
+                      (let* ([grp (simd-load (Simd u8 16) cs base)]
+                             [occ (simd-movemask (simd-ge grp v80))])
+                        (loop ([bm : u64 occ]) #:invariant (< bm 65536)
+                          (when (!= bm 0)
+                            (let* ([bit (ctz bm)]
+                                   [idx (+! base bit)])
+                              (let-view #:mut ([slot (slice-at ds idx)])
+                                (let-view #:mut ([kmu (field slot key)]
+                                                 [vmu (field slot val)])
+                                  (maybe-uninit-drop-in-place! kmu)
+                                  (maybe-uninit-drop-in-place! vmu))))
+                            (recur (bitand bm (- bm 1)))))
+                        (recur (+! base 16)))
+                      (begin
+                        (when (>= (slice-ref cs base) #x80)
+                          (let-view #:mut ([slot (slice-at ds base)])
+                            (let-view #:mut ([kmu (field slot key)]
+                                             [vmu (field slot val)])
+                              (maybe-uninit-drop-in-place! kmu)
+                              (maybe-uninit-drop-in-place! vmu))))
+                        (recur (+! base 1)))))))))))))
 
 (define-fn (ctrl-buckets-drop #:forall (K V) [cb : (Mut (CtrlBuckets K V))]) -> Unit
+  #:inline always
   (ctrl-buckets-drop-live! cb)
   (unsafe
-    (let ([p (field cb data)])
-      (unless (ptr-null? p)
-        (ptr-free! p))
+    (let ([cp (field cb ctrl)]
+          [dp (field cb data)])
+      (unless (ptr-null? cp)
+        (ptr-free! cp))
+      (unless (ptr-null? dp)
+        (ptr-free! dp))
+      (set-field! cb ctrl (null-ptr u8))
       (set-field! cb data (null-ptr (CtrlSlot K V)))
       (set-field! cb cap 0))))
 
 (define-fn (ctrl-buckets-new #:forall (K V)) -> (CtrlBuckets K V)
+  #:inline always
+  #:ensures (= (field result cap) 0)
   (unsafe
-    (CtrlBuckets (vec-new #:types (u8)) (null-ptr (CtrlSlot K V)) 0)))
+    (CtrlBuckets (null-ptr u8) (null-ptr (CtrlSlot K V)) 0)))
 
 (define-fn (ctrl-buckets-with-cap #:forall (K V) [cap : u64]) -> (CtrlBuckets K V)
+  #:ensures (= (field result cap) cap)
   (if (= cap 0)
       (ctrl-buckets-new #:types (K V))
       (unsafe
-        (let ([ctrl (vec-repeat-u8 (+ cap 16) 0)]
+        (let ([ctrl (ptr-alloc u8 cap)]
               [data (ptr-alloc-uninit (CtrlSlot K V) cap)])
           (CtrlBuckets ctrl data cap)))))
 
 (define-fn (ctrl-buckets-cap #:forall (K V) [cb : (Ref (CtrlBuckets K V))]) -> u64
   #:inline always
+  #:ensures (= result (field cb cap))
   (field cb cap))
 
 (define-view (ctrl-buckets-ctrl #:forall (K V) [cb : (Ref (CtrlBuckets K V))])
   -> ([cs : (Ref (Slice u8 clen))] [clen : u64])
-  (let-view ([c (field cb ctrl)])
-    (let-view ([(cs clen) (vec-slice c)])
-      (yield cs clen))))
+  #:ensures (= clen (field cb cap))
+  (unsafe
+    (let* ([n  (field cb cap)]
+           [cs (slice-from-raw-parts (field cb ctrl) n)])
+      (yield cs n))))
 
 (define-fn (ctrl-buckets-prefetch #:forall (K V) [cb : (Ref (CtrlBuckets K V))] [idx : u64]) -> Unit
   #:inline always
@@ -607,21 +657,16 @@
 
 (define-fn (ctrl-byte-at #:forall (K V) [cb : (Ref (CtrlBuckets K V))] [idx : u64]) -> u8
   #:inline always
-  (let-view ([c (field cb ctrl)])
-    (vec-with-slice #:types (u8 u8) c
-      (lambda ([cs : (Ref (Slice u8 clen))] [clen : u64])
-        (if (< idx clen) (slice-ref cs idx) 0)))))
+  (let ([cap (field cb cap)])
+    (if (< idx cap)
+        (unsafe (ptr-read (ptr-add (field cb ctrl) idx)))
+        0)))
 
 (define-fn (ctrl-byte-set! #:forall (K V) [cb : (Mut (CtrlBuckets K V))] [idx : u64] [tag : u8]) -> Unit
   #:inline always
   (let ([cap (field cb cap)])
-    (let-view #:mut ([c (field cb ctrl)])
-      (vec-with-mut-slice #:types (u8 Unit) c
-        (lambda ([cs : (Mut (Slice u8 clen))] [clen : u64])
-          (when (< idx clen)
-            (slice-set! cs idx tag))
-          (when (and (< idx 16) (<= cap clen) (< idx (- clen cap)))
-            (slice-set! cs (+! cap idx) tag)))))))
+    (when (< idx cap)
+      (unsafe (ptr-write! (ptr-add (field cb ctrl) idx) tag)))))
 
 (define-view (ctrl-buckets-val-at #:forall (K V) [cb : (Ref (CtrlBuckets K V))] [idx : u64])
   -> [val : (Ref V)]
@@ -810,11 +855,62 @@
           #t)
         #f)))
 
+;; Consume `cb`, invoking `(f k v)` on every live `(key, val)` pair via SIMD ctrl scan
+;; (moving `k` and `v` out with zero clones, zero per-slot ctrl clears, and freeing
+;; `ctrl` and `data` once at the end).
+(define-fn (ctrl-buckets-drain #:forall (K V)
+                               [cb : (CtrlBuckets K V)]
+                               [f  : (Fn ([k : K] [v : V]) -> Unit)]) -> Unit
+  #:inline always
+  (var [owned cb])
+  (let ([cap (field owned cap)])
+    (when (> cap 0)
+      (unsafe
+        (let ([cp (field owned ctrl)]
+              [dp (field owned data)])
+          (set-field! owned ctrl (null-ptr u8))
+          (set-field! owned data (null-ptr (CtrlSlot K V)))
+          (set-field! owned cap 0)
+          (when (and (not (ptr-null? cp)) (not (ptr-null? dp)))
+            (let ([cs  (slice-from-raw-parts cp cap)]
+                  [ds  (slice-from-raw-parts dp cap)]
+                  [v80 (simd-splat (Simd u8 16) #x80)])
+              (loop ([base : u64 0]) #:invariant (<= base cap)
+                (when (< base cap)
+                  (if (and (>= cap 16) (<= base (- cap 16)))
+                      (let* ([grp (simd-load (Simd u8 16) cs base)]
+                             [occ (simd-movemask (simd-ge grp v80))])
+                        (loop ([bm : u64 occ]) #:invariant (< bm 65536)
+                          (when (!= bm 0)
+                            (let* ([bit (ctz bm)]
+                                   [idx (+! base bit)])
+                              (let-view #:mut ([slot (slice-at ds idx)])
+                                (let-view #:mut ([kmu (field slot key)]
+                                                 [vmu (field slot val)])
+                                  (let ([k (maybe-uninit-take! kmu)]
+                                        [v (maybe-uninit-take! vmu)])
+                                    (f k v)))))
+                            (recur (bitand bm (- bm 1)))))
+                        (recur (+! base 16)))
+                      (begin
+                        (when (>= (slice-ref cs base) #x80)
+                          (let-view #:mut ([slot (slice-at ds base)])
+                            (let-view #:mut ([kmu (field slot key)]
+                                             [vmu (field slot val)])
+                              (let ([k (maybe-uninit-take! kmu)]
+                                    [v (maybe-uninit-take! vmu)])
+                                (f k v)))))
+                        (recur (+! base 1))))))))
+          (unless (ptr-null? cp) (ptr-free! cp))
+          (unless (ptr-null? dp) (ptr-free! dp)))))))
+
 ;; Drop all occupied entries via SIMD ctrl scan and zero the control array.
 (define-fn (ctrl-buckets-clear! #:forall (K V) [cb : (Mut (CtrlBuckets K V))]) -> Unit
-  (when (> (field cb cap) 0)
-    (ctrl-buckets-drop-live! cb)
-    (let-view #:mut ([c (field cb ctrl)])
-      (vec-with-mut-slice #:types (u8 Unit) c
-        (lambda ([cs : (Mut (Slice u8 clen))] [clen : u64])
-          (slice-fill! cs 0 clen 0))))))
+  (let ([cap (field cb cap)])
+    (when (> cap 0)
+      (ctrl-buckets-drop-live! cb)
+      (unsafe
+        (let ([cp (field cb ctrl)])
+          (unless (ptr-null? cp)
+            (let ([cs (slice-from-raw-parts cp cap)])
+              (slice-fill! cs 0 cap 0))))))))

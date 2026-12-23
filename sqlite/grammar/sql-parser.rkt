@@ -476,18 +476,12 @@
           (var [e : AstExpr (ast-expr-empty EXPR_FUNC)])
           (set-field! e col name)
           (when (sp-match! sql slen ps a TOK_RPAREN)
-            (when (sp-match! sql slen ps a TOK_OVER)
-              (set-field! e kind EXPR_WINDOW)
-              (set-field! e win (parse-window-spec! sql slen ps a)))
-            (return (ast-push-expr! sql slen a e)))
+            (return (parse-call-end! sql slen ps a e)))
           (when (= (sp-cur-kind ps) TOK_STAR)
             (set-field! e flags (bitor (field e flags) EXPR_FLAG_STAR))
             (sp-advance! sql slen ps a)
             (sp-expect-lit! sql slen ps a TOK_RPAREN "')'")
-            (when (sp-match! sql slen ps a TOK_OVER)
-              (set-field! e kind EXPR_WINDOW)
-              (set-field! e win (parse-window-spec! sql slen ps a)))
-            (return (ast-push-expr! sql slen a e)))
+            (return (parse-call-end! sql slen ps a e)))
           (if (sp-match! sql slen ps a TOK_DISTINCT)
               (set-field! e flags (bitor (field e flags) EXPR_FLAG_DISTINCT))
               (let ([_a (sp-match! sql slen ps a TOK_ALL)]) (void)))
@@ -506,10 +500,7 @@
                      (!= (field e list-len) 1))
             (let ([msg (bytes-lit "DISTINCT aggregates must have exactly one argument")])
               (sp-error-msg! ps a msg)))
-          (when (sp-match! sql slen ps a TOK_OVER)
-            (set-field! e kind EXPR_WINDOW)
-            (set-field! e win (parse-window-spec! sql slen ps a)))
-          (return (ast-push-expr-h! sql slen ps a e)))
+          (return (parse-call-end! sql slen ps a e)))
         (when (sp-match! sql slen ps a TOK_DOT)
           (let ([col (sp-parse-ident-lit! sql slen ps a "column name")])
             (var [e : AstExpr (ast-expr-empty EXPR_COL)])
@@ -549,6 +540,31 @@
     (let ([pfx (bytes-lit "syntax error")])
       (sp-error-near! sql slen ps a pfx))
     (ast-push-expr! sql slen a (ast-expr-empty EXPR_LIT))))
+
+;; What may follow the closing parenthesis of a call: FILTER, then OVER.
+;; FILTER is a keyword only here, so it stays usable as a name. Its
+;; condition is the call's operand `a`.
+(define-fn (parse-call-end! [sql : (Ref (Slice u8 slen))] [slen : u64]
+                            [ps : (Mut SafeParserState)] [a : (Mut SqlAstArena)]
+                            [e : AstExpr]) -> i32
+  (when (and (sp-cur-is-ident-ci-lit? sql slen ps a "FILTER")
+             (= (sp-peek-kind! sql slen ps a) TOK_LPAREN))
+    (sp-advance! sql slen ps a)
+    (sp-advance! sql slen ps a)
+    (sp-expect-lit! sql slen ps a TOK_WHERE "WHERE")
+    (set-field! e a (parse-expr! sql slen ps a))
+    (sp-expect-lit! sql slen ps a TOK_RPAREN "')'"))
+  (let ([window (sp-match! sql slen ps a TOK_OVER)])
+    (unless (or (< (field e a) 0) (ast-filterable? sql slen a e window))
+      (if window
+          (let ([msg (bytes-lit "FILTER clause may only be used with aggregate window functions")])
+            (sp-error-msg! ps a msg))
+          (let ([prefix (bytes-lit "FILTER may not be used with non-aggregate ")] [suffix (bytes-lit "()")])
+            (sp-error-prefix-span-suffix! sql slen ps a prefix (field e col) suffix))))
+    (when window
+      (set-field! e kind EXPR_WINDOW)
+      (set-field! e win (parse-window-spec! sql slen ps a))))
+  (ast-push-expr-h! sql slen ps a e))
 
 (define-fn (parse-primary! [sql : (Ref (Slice u8 slen))] [slen : u64]
                            [ps : (Mut SafeParserState)] [a : (Mut SqlAstArena)]) -> i32
@@ -657,7 +673,7 @@
           (let ([sc-idx (ast-push-select-core! sql slen a sc)])
             (var [ss : AstSelectStmt (ast-select-stmt-empty)])
             (set-field! ss core sc-idx)
-            (let ([ss-idx (ast-push-select-stmt! a ss)])
+            (let ([ss-idx (ast-push-select-stmt! sql slen a ss)])
               (var [e : AstExpr (ast-expr-empty EXPR_IN_SUBQ)])
               (set-field! e flags nflag)
               (set-field! e a lhs)
@@ -1309,17 +1325,17 @@
                                [ps : (Mut SafeParserState)] [a : (Mut SqlAstArena)]) -> i32
   (var [ss : AstSelectStmt (ast-select-stmt-empty)])
   (when (!= (field a err) 0)
-    (return (ast-push-select-stmt! a ss)))
+    (return (ast-push-select-stmt! sql slen a ss)))
   (when (>= (field a expr-depth) MVCC_MAX_EXPR_DEPTH)
     (let ([msg (bytes-lit "Expression tree is too large (maximum depth 1000)")])
       (sp-error-msg! ps a msg))
-    (return (ast-push-select-stmt! a ss)))
+    (return (ast-push-select-stmt! sql slen a ss)))
   (set-field! a expr-depth (+ (field a expr-depth) 1))
   (when (sp-match! sql slen ps a TOK_WITH)
     (parse-with-clause! sql slen ps a ss))
   (parse-select-rest! sql slen ps a ss)
   (set-field! a expr-depth (- (field a expr-depth) 1))
-  (ast-push-select-stmt! a ss))
+  (ast-push-select-stmt! sql slen a ss))
 
 ;; ============================================================================
 ;; Table Options (`WITHOUT ROWID`, `STRICT`) & RETURNING Clause
@@ -1469,7 +1485,7 @@
       (let ([msg (bytes-lit "Expression tree is too large (maximum depth 1000)")])
         (sp-error-msg! ps a msg))
       (set-field! st kind STMT_SELECT)
-      (set-field! st select (ast-push-select-stmt! a w))
+      (set-field! st select (ast-push-select-stmt! sql slen a w))
       (return (ast-push-stmt! a st)))
     (set-field! a expr-depth (+ (field a expr-depth) 1))
     (parse-with-clause! sql slen ps a w)
@@ -1478,7 +1494,7 @@
                  (or (= nk TOK_INSERT) (= nk TOK_REPLACE)
                      (= nk TOK_UPDATE) (= nk TOK_DELETE)))
         (set-field! a expr-depth (- (field a expr-depth) 1))
-        (let ([w-idx (ast-push-select-stmt! a w)])
+        (let ([w-idx (ast-push-select-stmt! sql slen a w)])
           (set-field! a stmt-depth (+ (field a stmt-depth) 1))
           (let ([dml-idx (parse-one-stmt! sql slen ps a stmt-start)])
             (set-field! a stmt-depth (- (field a stmt-depth) 1))
@@ -1491,7 +1507,7 @@
     (parse-select-rest! sql slen ps a w)
     (set-field! a expr-depth (- (field a expr-depth) 1))
     (set-field! st kind STMT_SELECT)
-    (set-field! st select (ast-push-select-stmt! a w))
+    (set-field! st select (ast-push-select-stmt! sql slen a w))
     (set-field! st raw-sql (span-trim-sql sql slen stmt-start (sp-cur-start ps)))
     (return (ast-push-stmt! a st)))
 

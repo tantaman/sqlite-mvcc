@@ -8,7 +8,7 @@
          (only-in "../sql-core/sql-catalog.rkt" SqlDefinition SqlDefinitions)
          (only-in "../sql-core/sql-tree.rkt" SqlExpr SqlStatement SqlLiterals)
          (only-in "../grammar/sql-parser-ast.rkt" SqlAstArena sql-ast-arena-new)
-         (only-in "../sql-core/sql-resolve.rkt" NoImplicitRowid)
+         (only-in "../sql-core/sql-resolve.rkt" LacksColumn)
          (only-in "../sql-core/sql-prepare.rkt" SqlPrepared SqlStatementInfo sql-prepare! sql-prepare-expression!))
 
 (provide TriggerWhen TriggerStatement TriggerSyntax sql-run-triggers!)
@@ -33,16 +33,14 @@
 ;; stops the entire sequence before any later statement can execute.
 (define-fn (trigger-body! [a : (Mut SqlAstArena)] [tr : (Ref SqlDefinition)]
                           [sql : (Ref (Slice u8 n))] [n : u64]) -> i32
-  #:effects (TriggerStatement TriggerSyntax)
+  #:effects (TriggerStatement TriggerSyntax LacksColumn)
   (loop ([off : u64 0])
     (when (>= off n) (return 0))
     (let ([err (array-repeat (trunc u8 0) 256)]
           [parsed (SqlPrepared (box-empty #:types (SqlStatement)) (box-empty #:types (SqlLiterals))
                                0 0 0 (SqlStatementInfo #f 0 #f))])
       (let-view #:mut ([buf (array-slice err)])
-        ;; Only public statements resolve implicit rowids at prepare time.
-        (handle (sql-prepare! a sql n off #f parsed buf 256)
-          [(NoImplicitRowid schema table col) #f]))
+        (sql-prepare! a sql n off #f parsed buf 256))
       (when (and (!= (field parsed eof) 0) (= (array-ref err 0) 0)) (return 0))
       (let* ([next (field parsed next)]
              [rc (with-view #:mut ([tree parsed -> statement])
@@ -53,7 +51,7 @@
         (if (= rc 0) (recur next) rc)))))
 
 (define-fn (fire! [a : (Mut SqlAstArena)] [tr : (Ref SqlDefinition)]) -> i32
-  #:effects (TriggerWhen TriggerStatement TriggerSyntax)
+  #:effects (TriggerWhen TriggerStatement TriggerSyntax LacksColumn)
   (var [pass : bool #t])
   (let ([rc (with-view ([condition tr -> when-sql])
               (let-view ([(s n) (bytes-slice condition)])
@@ -69,7 +67,7 @@
 ;; Temporary definitions were appended after persistent definitions.
 ;; Walk backwards for SQLite's reverse creation order.
 (define-fn (sql-run-triggers! [matched : (Ref SqlDefinitions)]) -> i32
-  #:effects (TriggerWhen TriggerStatement TriggerSyntax)
+  #:effects (TriggerWhen TriggerStatement TriggerSyntax LacksColumn)
   (let ([scratch (box-new (sql-ast-arena-new))])
     (let-view #:mut ([a (box-deref scratch)])
       (with-view ([entries matched -> entries])

@@ -34,13 +34,14 @@
     sql-user-groups sql-user-bind! sql-user-finish! sql-user-visit!)
   (entry "sql-aggregate-expressions.rkt"
     sql-aggregate-id sql-has-aggregate? sql-custom-aggregates? sql-bare-aggregate-column?
-    sql-collect-aggregates! sql-collect-fixed! RecordAggregate RecordWindow sql-bind-node!
+    sql-collect-aggregates! sql-collect-fixed! sql-filtered? RecordAggregate RecordWindow sql-bind-node!
     sql-bind-fixed!)
   (entry "sql-aggregate-groups.rkt"
     (opaque SqlGroups) sql-groups-new sql-groups-rule! sql-groups-key! sql-groups-route!
     sql-groups-order! sql-groups-finish! sql-groups-at)
   (entry "sql-aggregate-plan.rkt"
-    SqlAggTerm SqlAggFilter sql-agg-filter! sql-agg-match sql-aggs-direct-safe? sql-aggs-class
+    SqlAggTerm SqlAggFilter sql-agg-filter-new sql-agg-filter-clear! sql-agg-filter-active?
+    sql-agg-filter-range! sql-agg-filter-members! sql-agg-match-record sql-aggs-direct-safe? sql-aggs-class
     sql-prefix-column sql-aggs-reduction sql-reduction-index! sql-reduction-table!
     sql-reduction-finish! RangeAggPlan sql-range-agg-new sql-range-agg-slot
     sql-range-agg-match? sql-range-agg-open sql-range-agg-prepare!)
@@ -66,7 +67,7 @@
   (entry "sql-aggregate.rkt"
     CUSTOM SqlAggSpec SqlAggResult (opaque SqlAggregates) sql-aggs-new sql-aggs-add-group!
     sql-aggs-begin sql-aggs-spec! sql-aggs-custom? sql-aggs-numeric? sql-aggs-representative
-    sql-aggs-step! sql-aggs-reset! sql-aggs-take! sql-aggs-bind-format! sql-aggs-formats!
+    sql-aggs-begin-row! sql-aggs-settle! sql-aggs-step! sql-aggs-reset! sql-aggs-take! sql-aggs-bind-format! sql-aggs-formats!
     sql-aggs-bind-direct! sql-aggs-default! sql-aggs-record! sql-aggs-bind-index! sql-aggs-key!
     sql-aggs-count sql-aggs-row! sql-aggs-count-row! SqlFinalize sql-aggs-weighted!)
   (entry "sql-alter-rewrite.rkt"
@@ -103,7 +104,8 @@
     EquiKeyPlan (opaque SqlHashJoin) sql-hash-join-new sql-hash-join-pairs sql-hash-begin!
     sql-hash-key! sql-hash-store! sql-hash-next!)
   (entry "sql-in.rkt"
-    (opaque SqlInSet) sql-in-new sql-in-add! sql-in-test! sql-in-count SqlProbes sql-probes-new
+    (opaque SqlInSet) sql-in-new sql-in-add! sql-in-test! sql-in-count (opaque SqlNumbers)
+    sql-numbers-new sql-numbers-add! sql-numbers-has? sql-in-numbers! SqlProbes sql-probes-new
     sql-probes-add! sql-probes-import! sql-probes-finish! sql-probe-rowid sql-probe-bounds!)
   (entry "sql-index.rkt"
     SqlIndex SqlIndexes sql-index-empty sql-index-clone sql-index-parse sql-index-bind!
@@ -140,7 +142,7 @@
     sql-projection-item! sql-projection-slot!)
   (entry "sql-plan-expr.rkt"
     SqlProjected sql-projected-name sql-name=? sql-column? sql-column-index sql-rowid-name?
-    sql-integer? sql-explicit-collation uncollated PlanHoisted PlanOuter PlanColumn
+    sql-integer? sql-explicit-collation sql-keeps-collation? uncollated PlanHoisted PlanOuter PlanColumn
     sql-source-available? sql-inner-column? sql-scan-constant? sql-unhoisted?
     sql-expression-mask! sql-projected-order? sql-expr-same-group-ref? sql-expr-struct-eq?
     sql-expr-only-refs-table? CorrResolveFrom CorrTableHasCol sql-select-is-correlated?)
@@ -172,7 +174,7 @@
     sql-or-add-ex! sql-or-better? SqlBounds SqlRangeInfo sql-bounds-new sql-bounds-add!
     sql-bounds-merge! sql-bounds-eq-null! sql-bounds-column! sql-bounds-finish!)
   (entry "sql-resolve.rkt"
-    NoImplicitRowid sql-view-source!)
+    LacksColumn sql-select-lacks? sql-view-source!)
   (entry "sql-result-columns.rkt"
     SqlResultColumns sql-columns-init! sql-columns-drop! sql-columns-cte! sql-columns-clear!
     sql-columns-restore! sql-column-name! sql-columns-qualify! sql-column-set!

@@ -221,6 +221,7 @@
       [EXPR_PARAM (= (field a param-idx) (field b param-idx))]
       [EXPR_COLLATE
        (and (= (field a collation) (field b collation))
+            (or (< (field a collation) 3) (sql-name=? (field a col) (field b col)))
             (opt-expr-exact-eq? (field a a) (field b a) d))]
       [(EXPR_UNARY EXPR_IS_NULL)
        (and (= (field a op) (field b op))
@@ -248,6 +249,7 @@
        (and (sql-name=? (field a col) (field b col))
             (= (field a star) (field b star))
             (= (field a distinct) (field b distinct))
+            (opt-expr-exact-eq? (field a a) (field b a) d)
             (slice-expr-exact-eq? (field a args) (field b args) d))]
       [EXPR_CASE
        (and (opt-expr-exact-eq? (field a a) (field b a) d)
@@ -280,8 +282,10 @@
               (let-view ([ae (slice-at xs 0)])
                 (when (expr-exact-eq? e ae 0)
                   (return (emit-col-term! p 0 (trunc i32 a) #f))))))))
-      (when (and (!= kind EXPR_LIT) (!= kind EXPR_PARAM))
-        (when (and (= kind EXPR_COLLATE) (>= (field e collation) 3)) (return #f))
+      (when (and (= kind EXPR_COLLATE) (>= (field e collation) 3)) (return #f))
+      ;; Bind a COLLATE itself, then match its operand: matching the whole
+      ;; term to a group key would lose the collation.
+      (when (and (!= kind EXPR_LIT) (!= kind EXPR_PARAM) (!= kind EXPR_COLLATE))
         (for-index ([g ng])
           (let-view ([slot (slice-at grp-exprs g)])
             (use-view [(xs cnt) (optional-box-view slot)])

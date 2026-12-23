@@ -752,6 +752,7 @@
                         (with-view #:mut ([em env -> errmsg]) (bytes-clear! em))
                         RT_MVCC_RAISE_IGNORE)
                       (field env err)))]
+               [(LacksColumn schema table col exp) (rt-lacks-column? dbh schema table col exp)]
                [(TriggerStatement bst)
                 (rt-exec-trigger-stmt! env bst
                   has-old old-cols old-row on old-rowid

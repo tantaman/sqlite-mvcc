@@ -167,17 +167,16 @@
 (define-fn (visit! [w : (Mut UpdateWork)] [tx : (Mut TxState)] [tm : (Ref BvTableMeta)]
                    [expr : (Ref SqlWriteExpr)] [col : u64] [view : (Mut SqlWriteView)]
                    [id : i64] [buf : (Ref Bytes)] [off : u64] [len : u64] [private : bool]) -> i32
-  (let ([cap (bytes-len buf)] [width (zext u64 (field tm ncols))])
-    (when (or (> off cap) (> len (- cap off))) (return -11))
+  #:requires (and (<= off (field (field buf data) len))
+                  (<= len (- (field (field buf data) len) off)))
+  (let ([width (zext u64 (field tm ncols))])
     (when (< col width)
       (let ([rc (with-view #:mut ([cells w -> cells])
                   (let-view #:mut ([(cs cap) (vec-mut-slice cells)])
-                    (let-view ([(data n) (bytes-slice buf)])
-                      (if (and (<= off n) (<= len (- n off)))
-                          (let-view ([rec (sub-slice data off len)])
-                            (sql-write-update-buf! tx (field tm table-id) id rec len (field tm int-pk-col)
-                                                   width col expr private cs cap))
-                          -11))))])
+                    (let-view ([(data _n) (bytes-slice buf)])
+                      (let-view ([rec (sub-slice data off len)])
+                        (sql-write-update-buf! tx (field tm table-id) id rec len (field tm int-pk-col)
+                                               width col expr private cs cap)))))])
         (when (= rc 0) (set-field! w changes (+ (field w changes) 1)))
         (when (!= rc 1) (return (sql-write-error tx rc)))))
     (set-field! w private private)
@@ -198,8 +197,7 @@
               (handle
                 (tx-get-span-source tx (field tm table-id) id)
                 [(EmitValSpan buf off len)
-                 (let-view ([(s n) (bytes-slice buf)])
-                   (unless (and (<= off n) (<= len (- n off))) (perform Corrupt))
+                 (let-view ([(s _n) (bytes-slice buf)])
                    (let-view ([rec (sub-slice s off len)]) (bytes-append-slice! src rec len)))])
               [(TableNotFound) -1] [(Corrupt) -11])]
            [rc (if (> how 0) (visit! w tx tm expr col view id src 0 (bytes-len src) (= how 2)) how)])

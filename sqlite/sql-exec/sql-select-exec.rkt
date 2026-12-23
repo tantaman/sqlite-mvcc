@@ -1438,13 +1438,30 @@
       (perform SelEvalExpr jcols #t jcol-hr #t jrow jnr jrid jrhr sid
                            ec #f #f #f ers ern 0 #f 0 0 ar #f ar arg #t out))))
 
+;; Whether an input row passes the FILTER of an aggregate: 1, 0, or -1
+;; after an error.
+(define-fn (sel-filter-row! [e : (Ref SqlExpr)] [cols : (Ref SqlResultColumns)]
+                            [has-row : bool] [row : (Ref (Slice SqlResultCell nr))] [nr : u64]
+                            [rowid : i64] [has-rowid : bool] [sid : u64]
+                            [agg-mode : i32] [agg-row : (Ref SqlResultRow)]) -> i32
+  #:effects (SelEvalWhere)
+  (with-view ([slot e -> a])
+    (let-view ([(xs n) (optional-box-view slot)])
+      (if (= n 0) 1
+          (let-view ([f (slice-at xs 0)])
+            (perform SelEvalWhere cols #t #f has-row row nr rowid has-rowid sid agg-mode agg-row f))))))
+
+(define-fn (sel-filter-error) -> i32
+  #:effects (SelGetErr)
+  (let ([err (perform SelGetErr)]) (if (= err SEL_OK) SEL_ERROR err)))
+
 (define-fn (sql-sel-eval-windows! [wins : (Ref (Slice (OptionalBox SqlExpr) nw))] [nw : u64]
                                   [n-aggs : u64] [entries-row : (Mut SqlResultRow)]
                                   [joined-cols : (Ref SqlResultColumns)] [jcol-hr : bool]
                                   [joined-rows : (Ref SqlResultRows)]
                                   [wsid : u64]
                                   [win-in : (Mut SqlWindows)]) -> i32
-  #:effects (SelSetError SelEvalExpr SelExprMeta SqlCollate)
+  #:effects (SelSetError SelGetErr SelEvalExpr SelEvalWhere SelExprMeta SqlCollate)
   (let ([n-rows (sql-windows-len win-in)]
         [ec (sel-empty-cols)]
         [er (vec-new #:types (SqlResultCell))]
@@ -1460,8 +1477,11 @@
               (let-view ([we (slice-at ws0 0)])
                 (var [wname : Bytes (bytes-empty)])
                 (with-view ([wc we -> col]) (sel-append-cstr! wname wc))
-                (let* ([argc (with-view ([as we -> args]) (trunc i32 (boxed-slice-len as)))]
-                       [aid (if (> (bytes-len wname) 0) (sql-window-id wname (field we star)) 0)]
+                ;; COUNT(*) with a FILTER counts a 1 for each row that passes.
+                (let* ([filtered (with-view ([f we -> a]) (not (box-empty? f)))]
+                       [ones (and filtered (field we star))]
+                       [argc (if ones 1 (with-view ([as we -> args]) (trunc i32 (boxed-slice-len as))))]
+                       [aid (if (> (bytes-len wname) 0) (sql-window-id wname (and (field we star) (not ones))) 0)]
                        [np (with-view ([wob we -> win])
                              (let-view ([(wxs wxn) (optional-box-view wob)])
                                (if (> wxn 0) (let-view ([ws (slice-at wxs 0)]) (with-view ([pb ws -> partition-by]) (boxed-slice-len pb))) 0)))]
@@ -1613,7 +1633,22 @@
                                     (with-view ([jrs joined-rows -> rows] [as we -> args])
                                       (let-view ([(jxs jn) (vec-slice jrs)] [(axs axn) (boxed-slice-view as)]
                                                  [(ers ern) (vec-slice er)])
-                                        (let ([has-jr (< jr jn)] [alim (min ac axn)])
+                                        (var [pass : i32 1])
+                                        (when filtered
+                                          (set! pass
+                                            (if (< jr jn)
+                                                (let-view ([jrow (slice-at jxs jr)])
+                                                  (with-view ([jvs jrow -> values])
+                                                    (let-view ([(jcs jcn) (boxed-slice-view jvs)])
+                                                      (sel-filter-row! we joined-cols #t jcs jcn (field jrow rowid) (field jrow has-rowid)
+                                                                       wsid agg-mode entries-row))))
+                                                (sel-filter-row! we joined-cols #f ers ern 0 #f wsid agg-mode entries-row))))
+                                        (when (< pass 0) (set! rc (sel-filter-error)))
+                                        (when (and (= rc SEL_OK) (or ones (= pass 0)))
+                                          (let-view ([(none _n) (bytes-slice wname)])
+                                            (for-index ([_j ac])
+                                              (ignore (sql-windows-argument! win-in (if (= pass 0) 0 1) 0 1 0.0 none _n)))))
+                                        (let ([has-jr (< jr jn)] [alim (if (or ones (= pass 0)) 0 (min ac axn))])
                                           (for-index ([j alim])
                                             (when (= rc SEL_OK)
                                               (let-view ([ab (slice-at axs j)])
@@ -1793,13 +1828,17 @@
                                 (let ([gi (sql-groups-route! g-index groups r)])
                                   (if (= gi #xffffffffffffffff)
                                       (set! rc SEL_CORRUPT)
+                                      (begin
+                                      (sql-aggs-begin-row! groups)
                                       (for-index ([a na])
                                         (when (= rc SEL_OK)
                                           (let-view ([ab (slice-at aggs a)])
                                             (let-view ([(as0 an0) (optional-box-view ab)])
                                               (when (> an0 0)
                                                 (let-view ([an (slice-at as0 0)])
-                                                  (cond
+                                                  (let ([pass (sel-filter-row! an joined-cols #t cs cn rid rhr gstep-sid 0 entries-row)]) (cond
+                                                    [(< pass 0) (set! rc (sel-filter-error))]
+                                                    [(= pass 0) (void)]
                                                     [(and has-custom (sql-aggs-custom? groups a))
                                                      (let ([ac (if (field an star) 0 (with-view ([args-b an -> args]) (boxed-slice-len args-b)))])
                                                        (var [av : (Vec SqlResultCell) (vec-with-cap #:types (SqlResultCell) ac)])
@@ -1868,7 +1907,8 @@
                                                                          (set! rc (perform SelEvalExpr joined-cols #t #f #t cs cn rid rhr gstep-sid
                                                                                                        ec #f #f #f ers ern 0 #f 0 0 entries-row #f wentries-row e1 #t v1))))))))
                                                            (when (= rc SEL_OK)
-                                                             (ignore (sel-agg-step-cell! groups gi a v0 (>= argc 2) v1))))))]))))))))))))))))))))
+                                                             (ignore (sel-agg-step-cell! groups gi a v0 (>= argc 2) v1))))))]))))))))
+                                      (sql-aggs-settle! groups gi r)))))))))))))))
           ;; Top-K group ORDER BY optimization
           (var [group-lim : i64 -1])
           (var [group-off : i64 0])

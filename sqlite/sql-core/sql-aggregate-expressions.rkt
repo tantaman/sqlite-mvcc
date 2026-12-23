@@ -9,7 +9,7 @@
          (only-in "sql-plan-expr.rkt" SqlProjected sql-column-index sql-name=? sql-rowid-name?)
          (only-in "sql-table.rkt" SqlTable))
 (provide sql-aggregate-id sql-aggregate-arity sql-has-aggregate? sql-custom-aggregates?
-         sql-bare-aggregate-column? sql-collect-aggregates! sql-collect-fixed!
+         sql-bare-aggregate-column? sql-collect-aggregates! sql-collect-fixed! sql-filtered?
          RecordAggregate RecordWindow sql-bind-node! sql-bind-fixed!)
 
 (define-fn (sql-aggregate-arity [e : (Ref SqlExpr)]) -> i32 #:inline always
@@ -75,13 +75,11 @@
          (let-view ([(xs n) (boxed-slice-view keys)]) (visit-terms xs n columns))
          (or (not columns) (and (visit-slot start #t) (visit-slot end #t))))))
 
-;; A bare-column check also sees the left operand of IN (SELECT ...)
-;; and window-frame bounds. The subquery itself is a different scope.
+;; A bare-column check also sees window-frame bounds. A subquery is a
+;; different scope, but not the values passed to it or the left operand
+;; of IN.
 (define-fn (visit [e : (Ref SqlExpr)] [columns : bool]) -> bool
   #:effects (OnExpression)
-  (let ([k (field e kind)])
-    (when (or (= k EXPR_SUBQ) (= k EXPR_EXISTS) (and (not columns) (= k EXPR_IN_SUBQ)))
-      (return #t)))
   (let ([action (perform OnExpression e)])
     (unless (= action DESCEND) (return (= action PRUNE))))
   (with-view ([a e -> a] [b e -> b] [c e -> c] [args e -> args]
@@ -163,14 +161,19 @@
          [(OnExpression e)
           (if (= (field e kind) EXPR_WINDOW) (begin (perform RecordWindow e) PRUNE) DESCEND)])))
 
-;; A bounded fast path declines any window or overflow, leaving the
-;; materializing SELECT path to handle the full set of expressions.
+;; Whether a call has a FILTER clause.
+(define-fn (sql-filtered? [e : (Ref SqlExpr)]) -> bool #:inline always
+  (and (= (field e kind) EXPR_FUNC) (with-view ([a e -> a]) (not (box-empty? a)))))
+
+;; A bounded fast path declines any window, FILTER or overflow, leaving
+;; the materializing SELECT path to handle the full set of expressions.
 (define-fn (sql-collect-fixed! [e : (Ref SqlExpr)]) -> bool
   #:effects (RecordAggregate)
   (handle (visit e #f)
     [(OnExpression child)
      (cond [(= (field child kind) EXPR_WINDOW) STOP]
            [(= (builtin-id child) 0) DESCEND]
+           [(sql-filtered? child) STOP]
            [(perform RecordAggregate child) PRUNE]
            [else STOP])]))
 

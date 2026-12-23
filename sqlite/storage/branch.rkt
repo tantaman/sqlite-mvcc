@@ -675,38 +675,6 @@
 ;; 4. Monotonic Branch Reset & Promote (Zero Data Pages Copied, SSI-Safe)
 ;; ============================================================================
 
-;; Bump every active table's `table-epoch` strictly above `cur-ep`, returning the new `next-table-epoch`.
-(define-fn (br-bump-table-epochs! [ch : (Mut TableChunk)] [cur-ep : u64]) -> u64
-  (var [ep : u64 cur-ep])
-  (let-view #:mut ([slots (field ch slots)])
-    (for-index ([i 16])
-      (with-view #:mut ([sl slots -> array-slice (slice-at i)])
-        (when (field sl active)
-          (set! ep (+ ep 1))
-          (set-field! sl table-epoch ep)))))
-  (let-view #:mut ([nx (field ch next)])
-    (match nx
-      [(NoTableChunk) ep]
-      [(SomeTableChunk nbox)
-       (let-view #:mut ([nch (box-deref nbox)])
-         (br-bump-table-epochs! nch ep))])))
-
-;; Bump every active index's `index-epoch` strictly above `cur-ep`, returning the new `next-index-epoch`.
-(define-fn (br-bump-index-epochs! [ch : (Mut IndexChunk)] [cur-ep : u64]) -> u64
-  (var [ep : u64 cur-ep])
-  (let-view #:mut ([slots (field ch slots)])
-    (for-index ([i 16])
-      (with-view #:mut ([sl slots -> array-slice (slice-at i)])
-        (when (field sl active)
-          (set! ep (+ ep 1))
-          (set-field! sl index-epoch ep)))))
-  (let-view #:mut ([nx (field ch next)])
-    (match nx
-      [(NoIndexChunk) ep]
-      [(SomeIndexChunk nbox)
-       (let-view #:mut ([nch (box-deref nbox)])
-         (br-bump-index-epochs! nch ep))])))
-
 (define-fn (br-check-fast-forward [reg : (Ref BranchRegistry)]
                                   [src-name : (Ref Bytes)]
                                   [target-canon : (Ref Bytes)]
@@ -815,7 +783,7 @@
                                              [tgt-segs (with-view ([th (field tgt-snap hdr)])
                                                          (cow-pager-load-seg-list-for-hdr cp th))]
                                              [src-root (with-view ([sh (field src-snap hdr)])
-                                                         (db-root-from-cow-catalog cp sh src-cat))]
+                                                         (db-root-from-cow-catalog cp sh src-cat 0))]
                                              [new-txid (+ (br-max-u64 tgt-txid
                                                                       (with-view ([sh (field src-snap hdr)]) (field sh txid)))
                                                           1)]
@@ -829,15 +797,18 @@
                                                                    (with-view ([sh (field src-snap hdr)]) (field sh next-page-id)))]
                                              [dst      (db-root-clone-struct src-root new-txid new-rid)]
                                              [next-tep (+ (let-view #:mut ([tc (field dst tables)])
-                                                            (br-bump-table-epochs! tc base-tep))
+                                                            (table-chunk-bump-epochs! tc base-tep))
                                                           1)]
                                              [next-iep (+ (let-view #:mut ([ic (field dst indexes)])
-                                                            (br-bump-index-epochs! ic base-iep))
+                                                            (index-chunk-bump-epochs! ic base-iep))
                                                           1)]
                                              [alloc    (cow-alloc-begin-object-unique cp base-seq src-segs)]
                                              [cat-tabs (vec-new #:types (CowCatalogTable))]
                                              [cat-idxs (vec-new #:types (CowCatalogIndex))]
                                              [meta-st  (BrFlag #f)])
+                                        (var [pub-hdr  : CowMetaHdr (CowMetaHdr 0 0 0 0 0 0 0 0 0 0 0 (bytes-empty))])
+                                        (var [pub-etag : Bytes (bytes-empty)])
+                                        (set-field! dst deferred (vec-new #:types (u64)))
                                         (let ([pub-rc : i32
                                                (handle
                                                  (begin
@@ -872,8 +843,10 @@
                                                                                     new-txid (bytes-empty))]
                                                             [meta-bytes (cow-meta-encode new-hdr)])
                                                        (set-field! meta-st val #t)
-                                                       (let ([_new-etag (with-view ([te (field tgt-snap etag)])
-                                                                          (cow-pager-cas-meta-raw! cp tgt-rel te meta-bytes))])
+                                                       (let ([new-etag (with-view ([te (field tgt-snap etag)])
+                                                                         (cow-pager-cas-meta-raw! cp tgt-rel te meta-bytes))])
+                                                         (set! pub-hdr new-hdr)
+                                                         (set! pub-etag new-etag)
                                                          0))))
                                                  [(CasConflict)
                                                   (let-view ([orphans (field alloc obj-segs)])
@@ -902,7 +875,8 @@
                                                      (cow-obj-defer-segs! cp displaced 1)))))
                                              (when (and is-promote? (= src-kind (DB_REF_BRANCH)))
                                                (br-update-branch-fork-txid! cp src-canon tgt-canon new-txid))
-                                             ;; Refresh local engine if it is currently open on `target`.
+                                             ;; Refresh local engine if it is currently open on `target`, installing
+                                             ;; `dst` directly under a fresh lineage (no extra GET, never skipped on dirty RAM).
                                              (let* ([cur-info (cow-pager-get-ref-info cp)]
                                                     [same-tgt (and (= (field cur-info ref-kind) (DB_REF_BRANCH))
                                                                    (with-view ([rn cur-info -> ref-name])
@@ -910,7 +884,7 @@
                                                                          (branch-is-main? tgt-canon)
                                                                          (bytes-eq rn tgt-canon))))])
                                                (when same-tgt
-                                                 (let ([_sy (db-engine-sync-remote-ex! eng)]) (void))))
+                                                 (db-engine-object-install-diverged! eng cp pub-hdr pub-etag (share dst))))
                                              (BR_OK)])))))])]))])])))))
       [(DiskIO)  (BR_ERR)]
       [(Corrupt) (BR_CORRUPT)])))
@@ -1261,9 +1235,7 @@
              [(ObjHeadMissing)     (BR_NOT_FOUND)]
              [(ObjHeadNotModified) (BR_ERR)]
              [(ObjHeadFound snap)
-              (if (and (cow-pager-set-head-rel-key! cp rel)
-                       (cow-pager-set-ref-info! cp (DB_REF_BRANCH) canon)
-                       (db-engine-switch-object-snap! eng cp snap))
+              (if (db-engine-switch-object-snap! eng cp rel canon snap)
                   (BR_OK)
                   (BR_ERR))])])))
     [(DiskIO)  (BR_ERR)]
@@ -1569,13 +1541,12 @@
                                        (match mr
                                          [(NoDbRoot)     (NoDbRoot)]
                                          [(SomeDbRoot r) (SomeDbRoot (shared-clone r))]))])
-                           (set-field! st current-branch (bytes-lit #"main"))
-                           (db-engine-set-local-branch-active! eng #f)
-                           (match mopt
-                             [(NoDbRoot)     (void)]
-                             [(SomeDbRoot r) (db-engine-publish-root! eng r)])
-                           (set! need-sync-main #t)
-                           (BR_OK))
+                           (if (not (db-engine-switch-local-branch! eng #f mopt))
+                               (BR_ERR)
+                               (begin
+                                 (set-field! st current-branch (bytes-lit #"main"))
+                                 (set! need-sync-main #t)
+                                 (BR_OK))))
                          (let ([bidx (with-view ([bs st -> branches]) (local-find-branch-idx bs name))])
                            (if (< bidx 0)
                                (BR_NOT_FOUND)
@@ -1590,10 +1561,12 @@
                                    (match ropt
                                      [(NoDbRoot) (BR_NOT_FOUND)]
                                      [(SomeDbRoot r)
-                                      (set-field! st current-branch (bytes-clone name))
-                                      (db-engine-set-local-branch-active! eng #t)
-                                      (db-engine-publish-root! eng r)
-                                      (BR_OK)]))))))))))])
+                                      (let ([opt (SomeDbRoot r)])
+                                        (if (not (db-engine-switch-local-branch! eng #t opt))
+                                            (BR_ERR)
+                                            (begin
+                                              (set-field! st current-branch (bytes-clone name))
+                                              (BR_OK))))]))))))))))])
       (when (and (= rc (BR_OK)) need-sync-main)
         (let ([_sy (db-engine-sync-cow! eng)]) (void)))
       rc)))
@@ -1614,7 +1587,6 @@
       (return (BR_INVALID)))
     (var [posix-flush-root : OptDbRoot (NoDbRoot)])
     (var [was-on-scratch   : bool #f])
-    (var [scratch-root     : OptDbRoot (NoDbRoot)])
     (let ([rc : i32
            (with-view ([st (mutex-lock-view (field eng local-branches))])
              (local-sync-cur-root! eng st)
@@ -1653,8 +1625,7 @@
                                    (begin
                                      (set! posix-flush-root (SomeDbRoot (shared-clone src-root)))
                                      (when (not cur-is-tgt)
-                                       (set! was-on-scratch #t)
-                                       (set! scratch-root (SomeDbRoot (db-engine-snapshot-clone eng))))
+                                       (set! was-on-scratch #t))
                                      (BR_OK))
                                    (begin
                                      (if tgt-main?
@@ -1669,7 +1640,7 @@
                                                        (with-view #:mut ([e s -> (slice-at ti)])
                                                          (set-field! e root (shared-clone src-root)))))))))))
                                      (when cur-is-tgt
-                                       (db-engine-publish-root! eng (shared-clone src-root)))
+                                       (db-engine-publish-diverged-root! eng src-root))
                                      (when (and is-promote? (= src-kind (DB_REF_BRANCH)))
                                        (let ([sidx (with-view ([bs st -> branches]) (local-find-branch-idx bs src-name))]
                                              [ntx  (db-root-commit-seq src-root)])
@@ -1687,33 +1658,24 @@
       (match posix-flush-root
         [(NoDbRoot) (BR_OK)]
         [(SomeDbRoot pfr)
-         (when was-on-scratch
-           (db-engine-set-local-branch-active! eng #f))
-         (let ([ok (db-engine-posix-publish-root! eng pfr)])
-           (let ([new-main (db-engine-snapshot-clone eng)])
-             (when was-on-scratch
-               (db-engine-set-local-branch-active! eng #t)
-               (match scratch-root
-                 [(NoDbRoot) (void)]
-                 [(SomeDbRoot sr) (db-engine-publish-root! eng sr)]))
-             (if (not ok)
-                 (BR_ERR)
-                 (begin
-                   (with-view ([st (mutex-lock-view (field eng local-branches))])
-                     (set-field! st main-root (SomeDbRoot (shared-clone new-main)))
-                     (when (and is-promote? (= src-kind (DB_REF_BRANCH)))
-                       (let ([sidx (with-view ([bs st -> branches]) (local-find-branch-idx bs src-name))]
-                             [ntx  (db-root-commit-seq new-main)])
-                         (when (>= sidx 0)
-                           (let ([si (zext u64 sidx)])
-                             (with-view #:mut ([bs st -> branches])
-                               (vec-with-mut-slice #:types (LocalBranchEntry Unit) bs
-                                 (lambda ([s : (Mut (Slice LocalBranchEntry n))] [n : u64])
-                                   (when (< si n)
-                                     (with-view #:mut ([e s -> (slice-at si)])
-                                       (set-field! e base-root (shared-clone new-main))
-                                       (set-field! e fork-txid ntx)))))))))))
-                   (BR_OK)))))]) )))
+         (match (db-engine-posix-publish-root! eng pfr (not was-on-scratch))
+           [(NoDbRoot) (BR_ERR)]
+           [(SomeDbRoot new-main)
+            (with-view ([st (mutex-lock-view (field eng local-branches))])
+              (set-field! st main-root (SomeDbRoot (shared-clone new-main)))
+              (when (and is-promote? (= src-kind (DB_REF_BRANCH)))
+                (let ([sidx (with-view ([bs st -> branches]) (local-find-branch-idx bs src-name))]
+                      [ntx  (db-root-commit-seq new-main)])
+                  (when (>= sidx 0)
+                    (let ([si (zext u64 sidx)])
+                      (with-view #:mut ([bs st -> branches])
+                        (vec-with-mut-slice #:types (LocalBranchEntry Unit) bs
+                          (lambda ([s : (Mut (Slice LocalBranchEntry n))] [n : u64])
+                            (when (< si n)
+                              (with-view #:mut ([e s -> (slice-at si)])
+                                (set-field! e base-root (shared-clone new-main))
+                                (set-field! e fork-txid ntx)))))))))))
+            (BR_OK)])]) )))
 
 (define-fn (local-branch-update-base! [eng : (Ref DbEngine)]
                                       [src-branch : (Ref Bytes)]
@@ -2580,7 +2542,7 @@
        (let ([cat (handle
                     (cow-pager-load-catalog-obj cp (field h catalog-pid) (field h catalog-txid))
                     [(PageDiskIO) (perform DiskIO)])])
-         (db-root-from-cow-catalog cp h cat)))]))
+         (db-root-from-cow-catalog cp h cat 0)))]))
 
 ;; Universal structural CoW diff between any two `(Shared DbRoot)` snapshots.
 (define-fn (diff-roots! [cv : (Ref (Vec (Shared CowPager)))]

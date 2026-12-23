@@ -237,7 +237,8 @@
       (let ([end (let-view #:mut ([cs (array-slice cells)])
                    (let-view #:mut ([sub (sub-slice cs 0 nc)])
                      (bv-decode-record! raw rlen rid ipk col-mask 0 #f scratch sub nc rinfo)))])
-        (when (< end 0) (return 11))
+        ;; A malformed record gives UINT64_MAX.
+        (when (> end nc) (return 11))
         (let ([endu (zext u64 end)])
           (with-view ([tcols tm -> cols])
             (let-view ([(cms cmn) (vec-slice tcols)])

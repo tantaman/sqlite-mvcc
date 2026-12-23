@@ -271,6 +271,7 @@ typedef struct {
     int (*changes)(sys_sqlite3 *);
     const char *(*libversion)(void);
     int (*libversion_number)(void);
+    int (*test_control)(int, ...); /* NULL if the library does not export it */
 } SysSqlite;
 
 static bool load_sym(void *handle, const char *name, void *dst, size_t sz) {
@@ -329,6 +330,8 @@ static bool sys_sqlite_load(SysSqlite *sys, const char *reference) {
         sys->handle = NULL;
         return false;
     }
+    void *test_control = dlsym(sys->handle, "sqlite3_test_control");
+    if (test_control) memcpy(&sys->test_control, &test_control, sizeof(test_control));
     /* Sanity check: verify dlopen resolved distinct symbols from libsqlite_mvcc.a */
     void *mvcc_open_addr = NULL;
     void *sys_open_addr = NULL;
@@ -2430,7 +2433,7 @@ static void emit_scalar_expr(Rng *r, StrBuf *sb, const TableDef *t, const char *
  * Differential DML + Savepoint / Transaction Workload
  * ========================================================================= */
 
-#define NUM_DIFF_FAMILIES 16
+#define NUM_DIFF_FAMILIES 19
 
 enum {
     FAM_SINGLE_WHERE_ORD  = 0,
@@ -2448,7 +2451,10 @@ enum {
     FAM_STRICT_EXPR_IDX   = 12,
     FAM_WITHOUT_ROWID_GEN = 13,
     FAM_ATTACH_MULTI_DB   = 14,
-    FAM_OBJ_STORE_BRANCH  = 15
+    FAM_OBJ_STORE_BRANCH  = 15,
+    FAM_BARE_EXTREME      = 16,
+    FAM_INDEXED_RESIDUAL  = 17,
+    FAM_ALIAS_SCOPE       = 18
 };
 
 typedef struct {
@@ -2472,6 +2478,7 @@ typedef struct {
     int kind_counts[CMP_COUNT];
     int dml_printed;
     int query_printed;
+    int excused;
 } DiffStats;
 
 static const char *const FAMILY_NAMES[NUM_DIFF_FAMILIES] = {
@@ -2490,7 +2497,10 @@ static const char *const FAMILY_NAMES[NUM_DIFF_FAMILIES] = {
     "STRICT_AND_EXPR_IDX",
     "WITHOUT_ROWID_GENERATED",
     "ATTACH_MULTI_DB_TX",
-    "OBJ_STORE_BRANCH_PARITY"
+    "OBJ_STORE_BRANCH_PARITY",
+    "BARE_COLUMN_MIN_MAX",
+    "INDEXED_RESIDUAL",
+    "ALIAS_FILTER_OUTER_AGG"
 };
 
 static bool exec_dml_both(sqlite3 *mvcc_db, SysSqlite *sys, sys_sqlite3 *sys_db,
@@ -6192,6 +6202,421 @@ cleanup:
     if (ref_snap) sys->close(ref_snap);
 }
 
+/* =========================================================================
+ * Query shapes that hid wrong answers until 2026-12: they need columns the
+ * families above never combine.
+ * ========================================================================= */
+
+/* A random column that leads an index or the primary key of `ti`. */
+static int pick_indexed_col(Rng *r, const Schema *sc, int ti) {
+    int cols[MAX_INDEXES + 1], n = 0;
+    const TableDef *t = &sc->tables[ti];
+    cols[n++] = t->without_rowid ? t->pk_col[0] : 0;
+    for (int i = 0; i < sc->nindexes; i++) {
+        if (sc->indexes[i].table_idx == ti) cols[n++] = sc->indexes[i].col_idx[0];
+    }
+    return cols[rng_u64(r, (uint64_t)n)];
+}
+
+/* Columns beside a single MIN or MAX come from the row that holds it. `id`
+ * is unique, so that row is too. */
+static void gen_query_bare_extreme(Rng *r, const Schema *sc, StrBuf *sb, QueryMeta *meta) {
+    meta->family = FAM_BARE_EXTREME;
+    meta->ordered = true;
+    meta->order_key_cols = 0;
+
+    const TableDef *t = &sc->tables[rng_u64(r, (uint64_t)sc->ntables)];
+    const char *id = t->cols[0].name;
+    const char *agg = rng_prob(r, 1, 2) ? "MIN" : "MAX";
+    bool group = rng_prob(r, 3, 4);
+    bool filter = group && rng_prob(r, 1, 3);
+    const char *g = t->cols[rng_int(r, 1, t->ncols - 1)].name;
+
+    StrBuf ext;
+    sb_init(&ext);
+    sb_printf(&ext, "%s(%s)", agg, id);
+    if (filter) {
+        sb_append(&ext, " FILTER (WHERE ");
+        emit_atom_pred(r, &ext, t, NULL);
+        sb_append_ch(&ext, ')');
+    }
+    sb_append(sb, "SELECT ");
+    if (group) sb_printf(sb, "%s, ", g);
+    sb_printf(sb, "%s, %s, %s", ext.data, t->cols[rng_int(r, 1, t->ncols - 1)].name,
+              t->cols[rng_int(r, 1, t->ncols - 1)].name);
+    if (rng_prob(r, 1, 3)) sb_append(sb, ", COUNT(*)");
+    sb_printf(sb, " FROM %s", t->name);
+    if (rng_prob(r, 1, 2)) {
+        sb_append(sb, " WHERE ");
+        emit_where_pred(r, sb, t, NULL, 1);
+    }
+    if (group) {
+        sb_printf(sb, " GROUP BY %s", g);
+        /* A group with no extreme takes its columns from an arbitrary row. */
+        if (filter) sb_printf(sb, " HAVING %s IS NOT NULL", ext.data);
+        else if (rng_prob(r, 1, 4)) sb_printf(sb, " HAVING COUNT(*) >= %d", rng_int(r, 1, 3));
+        sb_printf(sb, " ORDER BY 1 %s", rng_prob(r, 1, 2) ? "DESC" : "ASC");
+        if (rng_prob(r, 1, 3)) sb_printf(sb, " LIMIT %d OFFSET %d", rng_int(r, 0, 12), rng_int(r, 0, 3));
+    }
+    sb_free(&ext);
+}
+
+/* An index answers one term and the others are checked on the rows it finds. */
+static void gen_query_indexed_residual(Rng *r, const Schema *sc, StrBuf *sb, QueryMeta *meta) {
+    meta->family = FAM_INDEXED_RESIDUAL;
+    meta->ordered = false;
+    meta->order_key_cols = 0;
+
+    int ti = (int)rng_u64(r, (uint64_t)sc->ntables);
+    const TableDef *t = &sc->tables[ti];
+    const ColDef *key = &t->cols[pick_indexed_col(r, sc, ti)];
+
+    if (rng_prob(r, 1, 2)) {
+        sb_printf(sb, "SELECT %s, %s FROM %s WHERE ", t->cols[0].name,
+                  t->cols[rng_int(r, 1, t->ncols - 1)].name, t->name);
+        if (rng_prob(r, 2, 3)) {
+            sb_printf(sb, "%s IN (", key->name);
+            int n = rng_int(r, 2, 7);
+            for (int i = 0; i < n; i++) {
+                if (i > 0) sb_append(sb, ", ");
+                emit_edge_literal(r, sb, key->type, true, true);
+            }
+            sb_append_ch(sb, ')');
+        } else {
+            sb_printf(sb, "(%s = ", key->name);
+            emit_edge_literal(r, sb, key->type, false, true);
+            sb_printf(sb, " OR %s = ", key->name);
+            emit_edge_literal(r, sb, key->type, false, true);
+            sb_append_ch(sb, ')');
+        }
+        for (int i = rng_int(r, 1, 2); i > 0; i--) {
+            sb_append(sb, " AND ");
+            emit_atom_pred(r, sb, t, NULL);
+        }
+    } else {
+        static const char *const ops[] = {"=", "=", "=", "<", ">=", "<>"};
+        const TableDef *o = &sc->tables[rng_u64(r, (uint64_t)sc->ntables)];
+        StrBuf corr, lit;
+        sb_init(&corr);
+        sb_init(&lit);
+        sb_printf(&corr, "b.%s %s a.%s", t->cols[rng_int(r, 0, t->ncols - 1)].name,
+                  ops[rng_u64(r, 6)], o->cols[rng_int(r, 0, o->ncols - 1)].name);
+        sb_printf(&lit, "b.%s = ", key->name);
+        emit_edge_literal(r, &lit, key->type, false, true);
+        bool first = rng_prob(r, 1, 2);
+        sb_printf(sb, "SELECT a.%s, a.%s FROM %s AS a WHERE %sEXISTS (SELECT 1 FROM %s AS b WHERE %s AND %s",
+                  o->cols[0].name, o->cols[1].name, o->name, rng_prob(r, 1, 3) ? "NOT " : "",
+                  t->name, first ? corr.data : lit.data, first ? lit.data : corr.data);
+        if (rng_prob(r, 1, 4)) {
+            sb_append(sb, " AND ");
+            emit_atom_pred(r, sb, t, "b");
+        }
+        sb_append_ch(sb, ')');
+        sb_free(&corr);
+        sb_free(&lit);
+    }
+    if (rng_prob(r, 1, 2)) {
+        sb_printf(sb, " ORDER BY 1 %s", rng_prob(r, 1, 2) ? "DESC" : "ASC");
+        meta->ordered = true;
+        if (rng_prob(r, 1, 2)) sb_printf(sb, " LIMIT %d OFFSET %d", rng_int(r, 0, 15), rng_int(r, 0, 3));
+    }
+}
+
+/* Result aliases in every clause that can see them, FILTER, and aggregates
+ * inside a subquery that belong to the query around it. */
+static void gen_query_alias_scope(Rng *r, const Schema *sc, StrBuf *sb, QueryMeta *meta) {
+    meta->family = FAM_ALIAS_SCOPE;
+    meta->ordered = true;
+    meta->order_key_cols = 0;
+
+    const TableDef *t = &sc->tables[rng_u64(r, (uint64_t)sc->ntables)];
+    const TableDef *u = &sc->tables[rng_u64(r, (uint64_t)sc->ntables)];
+    const ColDef *g = &t->cols[rng_int(r, 1, t->ncols - 1)];
+    const ColDef *cd = &t->cols[rng_int(r, 0, t->ncols - 1)];
+    const char *c = cd->name;
+    const char *uc = u->cols[rng_int(r, 0, u->ncols - 1)].name;
+    static const char *const ops[] = {"=", "<", ">=", "<>"};
+    const char *op = ops[rng_u64(r, 4)];
+
+    int kind = (int)rng_u64(r, 6);
+    if (kind == 1) {
+        /* A row alias inside a correlated subquery */
+        sb_printf(sb, "SELECT a.%s AS k, a.%s AS x FROM %s AS a WHERE %sEXISTS "
+                      "(SELECT 1 FROM %s AS b WHERE b.%s %s x) ORDER BY k",
+                  t->cols[0].name, c, t->name, rng_prob(r, 1, 2) ? "NOT " : "", u->name, uc, op);
+        return;
+    }
+    if (kind == 0) {
+        /* An alias as the grouping key */
+        sb_append(sb, "SELECT ");
+        if (rng_prob(r, 1, 2)) sb_printf(sb, "TYPEOF(a.%s)", g->name);
+        else emit_det_col(sb, "a", g);
+        sb_printf(sb, " AS x, COUNT(*) AS n FROM %s AS a GROUP BY x", t->name);
+        if (rng_prob(r, 1, 2)) sb_printf(sb, " HAVING n >= %d", rng_int(r, 1, 4));
+        sb_append(sb, " ORDER BY x");
+        return;
+    }
+    sb_append(sb, "SELECT ");
+    emit_det_col(sb, "a", g);
+    sb_append(sb, " AS x, ");
+    if (kind == 2) {
+        /* Two filtered aggregates and an unfiltered one share the rows */
+        static const char *const fns[] = {"COUNT", "MIN", "MAX"};
+        for (int i = 0; i < 2; i++) {
+            sb_printf(sb, "%s(%s(a.%s) FILTER (WHERE ",
+                      cd->coll == COLL_NOCASE ? "LOWER" : "", fns[rng_u64(r, 3)], c);
+            emit_atom_pred(r, sb, t, "a");
+            sb_append(sb, ")), COUNT(*) FILTER (WHERE ");
+            emit_atom_pred(r, sb, t, "a");
+            sb_append(sb, "), ");
+        }
+        sb_append(sb, "COUNT(*)");
+    } else if (kind == 3) {
+        /* The inner query has no aggregate of its own */
+        sb_printf(sb, "(SELECT COUNT(a.%s) FROM %s AS b LIMIT 1), "
+                      "(SELECT COUNT(b.%s) FROM %s AS b WHERE b.%s %s COUNT(a.%s))",
+                  c, u->name, uc, u->name, uc, op, c);
+    } else {
+        sb_append(sb, "COUNT(*) AS n");
+    }
+    sb_printf(sb, " FROM %s AS a", t->name);
+    if (rng_prob(r, 1, 3)) {
+        sb_append(sb, " WHERE ");
+        emit_atom_pred(r, sb, t, "a");
+    }
+    sb_printf(sb, " GROUP BY a.%s", g->name);
+    if (kind == 4) {
+        sb_printf(sb, " HAVING %sEXISTS (SELECT 1 FROM %s AS b WHERE b.%s %s n)",
+                  rng_prob(r, 1, 2) ? "NOT " : "", u->name, uc, op);
+    }
+    if (kind == 5) {
+        sb_printf(sb, " ORDER BY (SELECT COUNT(*) FROM %s AS b WHERE b.%s %s n), x", u->name, uc, op);
+    } else {
+        sb_append(sb, " ORDER BY x");
+    }
+}
+
+/* Runs `sql` on the reference with every table hidden behind a plain TEMP
+ * copy: no index, key or constraint, and rows inserted in order of id.
+ * `optimize` leaves the query optimizer on. */
+static void run_sys_plain_copy(SysSqlite *sys, sys_sqlite3 *db, const Schema *sc, bool desc, bool optimize,
+                               const char *sql, QueryResult *out) {
+    StrBuf q;
+    sb_init(&q);
+    sb_append(&q, "SAVEPOINT plain;");
+    for (int ti = 0; ti < sc->ntables; ti++) {
+        const TableDef *t = &sc->tables[ti];
+        sb_printf(&q, "CREATE TEMP TABLE %s(", t->name);
+        for (int ci = 0; ci < t->ncols; ci++) {
+            const ColDef *c = &t->cols[ci];
+            sb_printf(&q, "%s%s %s%s", ci ? ", " : "", c->name, col_type_sql(c->type),
+                      c->coll == COLL_NOCASE ? " COLLATE NOCASE" : "");
+        }
+        sb_printf(&q, ");INSERT INTO temp.%s SELECT * FROM main.%s ORDER BY %s %s;",
+                  t->name, t->name, t->cols[0].name, desc ? "DESC" : "ASC");
+    }
+    bool ok = sys->exec(db, q.data, NULL, NULL, NULL) == SQLITE_OK;
+
+    /* The copies have no index to name. Strip every INDEXED BY clause. */
+    sb_reset(&q);
+    const char *p = sql;
+    for (;;) {
+        const char *hint = strstr(p, " INDEXED BY ");
+        if (!hint) {
+            sb_append(&q, p);
+            break;
+        }
+        sb_append_mem(&q, p, (size_t)(hint - p));
+        p = hint + strlen(" INDEXED BY ");
+        while (*p && (isalnum((unsigned char)*p) || *p == '_')) p++;
+    }
+    enum { TESTCTRL_OPTIMIZATIONS = 15 };
+    if (!optimize && sys->test_control) sys->test_control(TESTCTRL_OPTIMIZATIONS, db, ~0);
+    run_sys_query(sys, db, ok ? q.data : "SELECT plain_copy_failed", out);
+    if (!optimize && sys->test_control) sys->test_control(TESTCTRL_OPTIMIZATIONS, db, 0);
+    if (sys->exec(db, "ROLLBACK TO plain; RELEASE plain", NULL, NULL, NULL) != SQLITE_OK) {
+        fprintf(stderr, "reference could not drop its plain copies: %s\n", sys->errmsg(db));
+        abort();
+    }
+    sb_free(&q);
+}
+
+#define PRINTF_ROUNDS_VERSION 3046001
+
+/* By 3.46.1 SQLite no longer prints digits that a double does not hold, so the
+ * ends of the integer range differ under %.0f. Ours prints as it does now. */
+static void round_int64_ends(QueryResult *qr) {
+    static const char from[] = "9223372036854775808", to[] = "9223372036854776000";
+    for (size_t i = 0; i < qr->nrows; i++) {
+        for (int c = 0; c < qr->ncols; c++) {
+            Cell *cell = &qr->rows[i].cells[c];
+            if (cell->type != SQLITE_TEXT) continue;
+            for (int at = 0; at + (int)sizeof(from) - 1 <= cell->len; at++) {
+                if (memcmp(cell->bytes + at, from, sizeof(from) - 1) == 0)
+                    memcpy(cell->bytes + at, to, sizeof(to) - 1);
+            }
+        }
+    }
+}
+
+/* True if the results have the same shape and only REAL cells differ. */
+static bool only_reals_differ(const QueryResult *a, const QueryResult *b) {
+    if (a->nrows != b->nrows || a->ncols != b->ncols) return false;
+    for (size_t i = 0; i < a->nrows; i++) {
+        for (int c = 0; c < a->ncols; c++) {
+            const Cell *x = &a->rows[i].cells[c], *y = &b->rows[i].cells[c];
+            if (!cells_equal(x, y, NULL) && (x->type != SQLITE_FLOAT || y->type != SQLITE_FLOAT)) return false;
+        }
+    }
+    return true;
+}
+
+/* Whether the engines agree once the rows with numbers beyond 1e15 are gone.
+ * With them, the order of the rows decides what a sum rounds to and whether
+ * it overflows. */
+static bool match_without_huge(sqlite3 *mvcc_db, SysSqlite *sys, sys_sqlite3 *sys_db,
+                               const Schema *sc, const char *sql, const QueryMeta *meta) {
+    StrBuf q;
+    sb_init(&q);
+    sb_append(&q, "SAVEPOINT huge;");
+    for (int ti = 0; ti < sc->ntables; ti++) {
+        const TableDef *t = &sc->tables[ti];
+        sb_printf(&q, "DELETE FROM %s WHERE 0", t->name);
+        for (int ci = 0; ci < t->ncols; ci++) {
+            sb_printf(&q, " OR %s + 0.0 NOT BETWEEN -1e15 AND 1e15", t->cols[ci].name);
+        }
+        sb_append_ch(&q, ';');
+    }
+    static const char undo[] = "ROLLBACK TO huge; RELEASE huge";
+    bool same = false;
+    bool ok = sqlite3_exec(mvcc_db, q.data, NULL, NULL, NULL) == SQLITE_OK;
+    ok = sys->exec(sys_db, q.data, NULL, NULL, NULL) == SQLITE_OK && ok;
+    if (ok) {
+        QueryResult rm, rs;
+        size_t at = 0;
+        run_mvcc_query(mvcc_db, sql, &rm);
+        run_sys_query(sys, sys_db, sql, &rs);
+        same = rm.rc == SQLITE_OK && rs.rc == SQLITE_OK &&
+               compare_results(&rm, &rs, meta->ordered, meta->order_key_cols, &at) == CMP_MATCH;
+        qr_free(&rm);
+        qr_free(&rs);
+    }
+    if (sqlite3_exec(mvcc_db, undo, NULL, NULL, NULL) != SQLITE_OK ||
+        sys->exec(sys_db, undo, NULL, NULL, NULL) != SQLITE_OK) {
+        fprintf(stderr, "could not restore the rows with huge numbers\n");
+        abort();
+    }
+    sb_free(&q);
+    return same;
+}
+
+/* Rewrites whole REAL values as INTEGER. */
+static void integers_for_whole_reals(QueryResult *qr) {
+    for (size_t i = 0; i < qr->nrows; i++) {
+        for (int c = 0; c < qr->ncols; c++) {
+            Cell *cell = &qr->rows[i].cells[c];
+            if (cell->type == SQLITE_FLOAT && fabs(cell->f64) < 1e15 && cell->f64 == floor(cell->f64)) {
+                cell->type = SQLITE_INTEGER;
+                cell->i64 = (int64_t)cell->f64;
+            }
+        }
+    }
+}
+
+/* Whether the engines agree after `normalize`. Works on fresh results, so
+ * that a report still shows the real ones. */
+static bool match_normalized(sqlite3 *mvcc_db, SysSqlite *sys, sys_sqlite3 *sys_db,
+                             const char *sql, const QueryMeta *meta, void (*normalize)(QueryResult *)) {
+    QueryResult rm, rs;
+    size_t at = 0;
+    run_mvcc_query(mvcc_db, sql, &rm);
+    run_sys_query(sys, sys_db, sql, &rs);
+    normalize(&rm);
+    normalize(&rs);
+    bool same = rm.rc == SQLITE_OK && rs.rc == SQLITE_OK &&
+                compare_results(&rm, &rs, meta->ordered, meta->order_key_cols, &at) == CMP_MATCH;
+    qr_free(&rm);
+    qr_free(&rs);
+    return same;
+}
+
+static bool sql_has_word_ci(const char *sql, const char *word) {
+    size_t wlen = strlen(word);
+    for (const char *p = sql; *p; p++) {
+        bool left = (p == sql) || !(isalnum((unsigned char)p[-1]) || p[-1] == '_');
+        if (!left) continue;
+        size_t i = 0;
+        while (i < wlen && tolower((unsigned char)p[i]) == tolower((unsigned char)word[i])) i++;
+        if (i == wlen && !(isalnum((unsigned char)p[wlen]) || p[wlen] == '_')) return true;
+    }
+    return false;
+}
+
+static bool has_dedup_compound(const char *sql) {
+    if (strstr(sql, "INTERSECT") || strstr(sql, "EXCEPT")) return true;
+    for (const char *p = strstr(sql, "UNION"); p; p = strstr(p + 5, "UNION")) {
+        if (strncmp(p + 5, " ALL", 4) != 0) return true;
+    }
+    return false;
+}
+
+/* Why a mismatch says nothing about our engine, or NULL if it may be a bug.
+ * Each reason is checked by asking again, never assumed from the query. */
+static const char *excuse_mismatch(sqlite3 *mvcc_db, SysSqlite *sys, sys_sqlite3 *sys_db,
+                                   const Schema *sc, const char *sql, const QueryMeta *meta,
+                                   CmpKind kind, QueryResult *rm, QueryResult *rs) {
+    size_t at = 0;
+    if (meta->family == FAM_SQL_EXT) {
+        return sys->libversion_number() < PRINTF_ROUNDS_VERSION &&
+                       match_normalized(mvcc_db, sys, sys_db, sql, meta, round_int64_ends)
+                   ? "printf digits of an older SQLite" : NULL;
+    }
+    /* An index, a constraint or the optimizer can change SQLite's answer,
+     * through a bug or a free choice between equal values. Skip when the
+     * query references implicit rowid names or disagrees on error status,
+     * since plain copies drop INTEGER PRIMARY KEY and WITHOUT ROWID. */
+    bool uses_rowid = sql_has_word_ci(sql, "rowid") || sql_has_word_ci(sql, "_rowid_") ||
+                      sql_has_word_ci(sql, "oid");
+    if (rm->rc == SQLITE_OK && rs->rc == SQLITE_OK && !uses_rowid) {
+        for (int i = 0; i < 4; i++) {
+            QueryResult plain;
+            run_sys_plain_copy(sys, sys_db, sc, i & 1, i >= 2, sql, &plain);
+            bool same = plain.rc == SQLITE_OK &&
+                        compare_results(rm, &plain, meta->ordered, meta->order_key_cols, &at) == CMP_MATCH;
+            qr_free(&plain);
+            if (same) return "SQLite agrees on plain tables";
+        }
+    }
+    const char *error = kind == CMP_MVCC_ERR_SYS_OK ? rm->errmsg : kind == CMP_MVCC_OK_SYS_ERR ? rs->errmsg : NULL;
+    bool sums = strstr(sql, "SUM(") || strstr(sql, "TOTAL(") || strstr(sql, "AVG(");
+    if (sums && (error ? strcmp(error, "integer overflow") == 0 : only_reals_differ(rm, rs)) &&
+        match_without_huge(mvcc_db, sys, sys_db, sc, sql, meta)) {
+        return "sum of huge numbers";
+    }
+    /* UNION (without ALL), INTERSECT and EXCEPT keep either of 0 and 0.0. */
+    if (meta->family == FAM_COMPOUND_CTE && has_dedup_compound(sql) &&
+        match_normalized(mvcc_db, sys, sys_db, sql, meta, integers_for_whole_reals)) {
+        return "0 and 0.0 are equal";
+    }
+    return NULL;
+}
+
+static CmpKind compare_query(sqlite3 *mvcc_db, SysSqlite *sys, sys_sqlite3 *sys_db, const Schema *sc,
+                             const char *sql, const QueryMeta *meta, DiffStats *stats,
+                             const Config *cfg, int round,
+                             QueryResult *rm, QueryResult *rs, size_t *diff_row) {
+    CmpKind kind = compare_results(rm, rs, meta->ordered, meta->order_key_cols, diff_row);
+    if (kind == CMP_MATCH) return kind;
+    const char *excuse = excuse_mismatch(mvcc_db, sys, sys_db, sc, sql, meta, kind, rm, rs);
+    if (!excuse) return kind;
+    stats->excused++;
+    if (stats->excused <= cfg->max_print) {
+        printf("[excused: %s] round=%d family=%s kind=%s\n  SQL: %s\n",
+               excuse, round, FAMILY_NAMES[meta->family], cmp_kind_name(kind), sql);
+    }
+    return CMP_MATCH;
+}
+
 static int run_diff_fuzzer(const Config *cfg, SysSqlite *sys) {
     printf("=== Mode 2: Differential SQLancer-Style Fuzzer (%d rounds x %d queries = %d queries, seed=0x%016" PRIx64 "%s) ===\n",
            cfg->diff_rounds, cfg->queries_per_round,
@@ -6376,7 +6801,7 @@ static int run_diff_fuzzer(const Config *cfg, SysSqlite *sys) {
             run_sys_query(sys, sys_db, sql.data, &rs);
 
             size_t diff_row = 0;
-            CmpKind kind = compare_results(&rm, &rs, meta.ordered, meta.order_key_cols, &diff_row);
+            CmpKind kind = compare_query(mvcc_db, sys, sys_db, &sc, sql.data, &meta, &stats, cfg, round, &rm, &rs, &diff_row);
 
             stats.total_queries++;
             if (state_clean) stats.clean_round_queries++;
@@ -6427,7 +6852,7 @@ static int run_diff_fuzzer(const Config *cfg, SysSqlite *sys) {
             run_mvcc_query(mvcc_db, sql.data, &rm);
             run_sys_query(sys, sys_db, sql.data, &rs);
             size_t diff_row = 0;
-            CmpKind kind = compare_results(&rm, &rs, meta.ordered, meta.order_key_cols, &diff_row);
+            CmpKind kind = compare_query(mvcc_db, sys, sys_db, &sc, sql.data, &meta, &stats, cfg, round, &rm, &rs, &diff_row);
             record_feature_result(&stats, cfg, round, FAM_WINDOW_FUNCS,
                                   state_clean ? "clean" : "post-dml-diff",
                                   sql.data, kind == CMP_MATCH ? "" : schema_summary.data,
@@ -6447,11 +6872,35 @@ static int run_diff_fuzzer(const Config *cfg, SysSqlite *sys) {
             run_mvcc_query(mvcc_db, sql.data, &rm);
             run_sys_query(sys, sys_db, sql.data, &rs);
             size_t diff_row = 0;
-            CmpKind kind = compare_results(&rm, &rs, meta.ordered, meta.order_key_cols, &diff_row);
+            CmpKind kind = compare_query(mvcc_db, sys, sys_db, &sc, sql.data, &meta, &stats, cfg, round, &rm, &rs, &diff_row);
             static const char *const sub_lbls[3] = {"datetime", "json1", "printf"};
             record_feature_result(&stats, cfg, round, FAM_SQL_EXT,
                                   sub_lbls[e % 3], sql.data,
                                   kind == CMP_MATCH ? "" : schema_summary.data,
+                                  &rm, &rs, kind, diff_row);
+            qr_free(&rm);
+            qr_free(&rs);
+        }
+
+        /* 5c. Their own generator, so that a seed keeps replaying the queries above. */
+        Rng shapes;
+        rng_seed(&shapes, cfg->seed ^ (0x5A9E000000000000ULL + (uint64_t)round * 0x9E3779B97F4A7C15ULL));
+        for (int e = 0; e < 36; e++) {
+            QueryMeta meta;
+            sb_reset(&sql);
+            if (e % 3 == 0) gen_query_bare_extreme(&shapes, &sc, &sql, &meta);
+            else if (e % 3 == 1) gen_query_indexed_residual(&shapes, &sc, &sql, &meta);
+            else gen_query_alias_scope(&shapes, &sc, &sql, &meta);
+            ctx_set("diff_shapes", cfg->seed, round, e, meta.family, sql.data, (int)sql.len);
+
+            QueryResult rm, rs;
+            run_mvcc_query(mvcc_db, sql.data, &rm);
+            run_sys_query(sys, sys_db, sql.data, &rs);
+            size_t diff_row = 0;
+            CmpKind kind = compare_query(mvcc_db, sys, sys_db, &sc, sql.data, &meta, &stats, cfg, round, &rm, &rs, &diff_row);
+            record_feature_result(&stats, cfg, round, meta.family,
+                                  state_clean ? "clean" : "post-dml-diff",
+                                  sql.data, kind == CMP_MATCH ? "" : schema_summary.data,
                                   &rm, &rs, kind, diff_row);
             qr_free(&rm);
             qr_free(&rs);
@@ -6495,6 +6944,7 @@ static int run_diff_fuzzer(const Config *cfg, SysSqlite *sys) {
            stats.clean_round_queries - stats.clean_round_matched);
     printf("  Wave 2A/2B features : %d/%d matched (%d mismatches)\n",
            stats.matched_feature_checks, stats.total_feature_checks, total_f_fail);
+    printf("  Excused             : %d differences that are SQLite's plan or rounding\n", stats.excused);
     printf("  By query / feature family:\n");
     for (int f = 0; f < NUM_DIFF_FAMILIES; f++) {
         printf("    %-24s : %4d/%-4d matched (%d fail)\n",

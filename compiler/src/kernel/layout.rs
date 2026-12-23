@@ -1092,6 +1092,7 @@ mod tests {
             send: false,
             static_zero: false,
             align: None,
+            invariant: None,
             loc: Loc::unknown(),
         };
         (kr, d)

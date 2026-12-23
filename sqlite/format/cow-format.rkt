@@ -789,6 +789,7 @@
 ;; ============================================================================
 
 (define-struct CowBLeafData #:layout c
+  #:invariant (<= count 64)
   [count    : u64]                  ; <= 64
   [max-ver  : u64]
   [keys     : (Array i64 64)]
@@ -816,7 +817,7 @@
 ;;   for i in 0..count-1: [key : i64 BE][ver : u64 BE][vlen : u32 BE]
 ;;   [payload-len : u32 BE][payload bytes]
 (define-fn (cow-bleaf-encode [d : (Ref CowBLeafData)]) -> Bytes
-  (let* ([cnt    (clamp-u64 (field d count) 64)]
+  (let* ([cnt    (field d count)]
          [plen   (with-view ([p d -> payload]) (bytes-len p))]
          [linear (bleaf-vals-linear? d cnt)]
          [repacked-plen
@@ -918,6 +919,7 @@
       (cow-bleaf-decode-slice s n))))
 
 (define-struct CowBInternalData #:layout c
+  #:invariant (<= count 32)
   [count          : u64]
   [subtree-count  : u64]
   [max-ver        : u64]
@@ -932,7 +934,7 @@
 ;;   (count - 1) sep-keys (i64 BE)
 ;;   count tuples of (child-count : u64 BE, child-pid : u64 BE, child-txid : u64 BE, child-max-ver : u64 BE)
 (define-fn (cow-binternal-encode [d : (Ref CowBInternalData)]) -> Bytes
-  (let* ([cnt     (clamp-u64 (field d count) 32)]
+  (let* ([cnt     (field d count)]
          [sep-cnt (sep-count-bounded cnt 31)]
          [out     (bytes-with-cap (+ 18 (+ (* sep-cnt 8) (* cnt 32))))])
     (let ([hdr (array-repeat (trunc u8 0) 18)])
@@ -1014,6 +1016,7 @@
 ;; ============================================================================
 
 (define-struct CowKBLeafData #:layout c
+  #:invariant (<= count 64)
   [count       : u64]               ; <= 64
   [max-ver     : u64]
   [prefix-len  : u16]
@@ -1060,7 +1063,7 @@
 ;;   [kp-len : u32 BE][key-payload bytes]
 ;;   [vp-len : u32 BE][val-payload bytes]
 (define-fn (cow-kbleaf-encode [d : (Ref CowKBLeafData)]) -> Bytes
-  (let* ([cnt     (clamp-u64 (field d count) 64)]
+  (let* ([cnt     (field d count)]
          [kplen   (with-view ([p d -> key-payload]) (bytes-len p))]
          [vplen   (with-view ([p d -> val-payload]) (bytes-len p))]
          [klinear (kbleaf-keys-linear? d cnt)]
@@ -1214,6 +1217,7 @@
       (cow-kbleaf-decode-slice s n))))
 
 (define-struct CowKBInternalData #:layout c
+  #:invariant (<= count 16)
   [count          : u64]
   [subtree-count  : u64]
   [max-ver        : u64]
@@ -1246,7 +1250,7 @@
 ;;   [sep-payload-len : u32 BE][sep-payload bytes]
 ;;   count tuples of (child-count : u64 BE, child-pid : u64 BE, child-txid : u64 BE, child-max-ver : u64 BE)
 (define-fn (cow-kbinternal-encode [d : (Ref CowKBInternalData)]) -> Bytes
-  (let* ([cnt     (clamp-u64 (field d count) 16)]
+  (let* ([cnt     (field d count)]
          [sep-cnt (sep-count-bounded cnt 15)]
          [splen   (with-view ([p d -> sep-payload]) (bytes-len p))]
          [linear  (kbinternal-seps-linear? d sep-cnt)]

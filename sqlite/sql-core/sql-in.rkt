@@ -6,7 +6,8 @@
 (require bedrock/std/vec "../common/bytes.rkt" "../runtime/volcano-expr.rkt" "../runtime/sql-rows.rkt" "../runtime/sql-sets.rkt")
 
 (provide SqlInSet sql-in-new sql-in-add! sql-in-test! sql-in-count
-         SqlProbes sql-probes-new sql-probes-add! sql-probes-import! sql-probes-finish!
+         SqlNumbers sql-numbers-new sql-numbers-add! sql-numbers-has? sql-numbers-has-int?
+         sql-in-numbers! SqlProbes sql-probes-new sql-probes-add! sql-probes-import! sql-probes-finish!
          sql-probe-rowid sql-probe-bounds!)
 
 (define-struct SqlInSet #:layout c
@@ -40,6 +41,44 @@
       (cond [(>= (sql-rowset-finish! idx #f) 0) (if negated 0 1)]
             [missing -1]
             [else (if negated 1 0)]))))
+
+;; The members a numeric column can equal. An INTEGER and a REAL of the same
+;; value share one key. Numeric affinity was already applied to the members,
+;; so any TEXT or BLOB left over only matters for whether the set is empty.
+(define-struct SqlNumbers #:layout c
+  [ints : SqlRowids] [reals : SqlRowids] [empty : bool] [has-null : bool])
+
+(define-fn (sql-numbers-new) -> SqlNumbers
+  (SqlNumbers (sql-rowids-new) (sql-rowids-new) #t #f))
+
+(define-fn (sql-numbers-add! [s : (Mut SqlNumbers)] [tag : i32] [i : i64] [f : f64]) -> Unit
+  (set-field! s empty #f)
+  (cond
+    [(or (= tag 5) (and (= tag 2) (f!= f f))) (set-field! s has-null #t)]
+    [(or (= tag 1) (= tag 2))
+     (let ([k (bv-exact-pk (BvCell tag 0 0 0 (bv-num-of tag i f) 0 0))])
+       (if (field k ok)
+           (with-view #:mut ([ints s -> ints]) (ignore (sql-rowids-insert! ints (field k val))))
+           (with-view #:mut ([reals s -> reals])
+             (ignore (sql-rowids-insert! reals (sext i64 (f64->bits f)))))))]
+    [else (void)]))
+
+(define-fn (sql-numbers-has? [s : (Ref SqlNumbers)] [v : BvCell]) -> bool #:inline always
+  (let ([k (bv-exact-pk v)])
+    (if (field k ok)
+        (with-view ([ints s -> ints]) (sql-rowids-has? ints (field k val)))
+        (with-view ([reals s -> reals]) (sql-rowids-has? reals (sext i64 (f64->bits (field v fval))))))))
+
+(define-fn (sql-numbers-has-int? [s : (Ref SqlNumbers)] [v : i64]) -> bool #:inline always
+  (with-view ([ints s -> ints]) (sql-rowids-has? ints v)))
+
+(define-fn (sql-in-numbers! [s : (Ref SqlInSet)] [out : (Mut SqlNumbers)]) -> Unit
+  (when (field s has-null) (sql-numbers-add! out 5 0 0.0))
+  (with-view ([keys s -> index values cells])
+    (let-view ([(xs n) (vec-slice keys)])
+      (for-index ([i n])
+        (let ([c (slice-ref xs i)])
+          (sql-numbers-add! out (field c tag) (field c ival) (field c fval)))))))
 
 ;; Multi-seek plans own a bounded set of disjoint primary or secondary
 ;; probes. Both execution paths and conflict tracking read the same keys.

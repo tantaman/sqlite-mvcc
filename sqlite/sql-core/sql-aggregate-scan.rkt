@@ -9,7 +9,9 @@
          (only-in "sql-stats.rkt" sql-loose-skip?)
          "../storage/mvcc.rkt" "sql-aggregate.rkt" "../runtime/volcano-expr.rkt"
          (only-in "../runtime/aggregate-scan.rkt" SqlAggInterrupt IndexCorrupt IndexInterrupt)
-         (only-in "sql-aggregate-plan.rkt" SqlAggFilter sql-agg-match)
+         (only-in "sql-aggregate-plan.rkt" SqlAggFilter sql-agg-filter-new sql-agg-filter-active?
+                  sql-agg-filter-mask sql-agg-match)
+         (only-in "../runtime/record-layout.rkt" record-locate! record-partial record-column-mask NO_LAYOUT)
          (only-in "../runtime/sql-rows.rkt" SqlCollate)
          (only-in "../runtime/funcs.rkt" AGG_COUNT_STAR) (only-in "sql-range.rkt" PkRange))
 (provide SqlColumn sql-engine-column! sql-engine-column-nonobj! sql-tx-column! sql-engine-kcolumn! sql-engine-kcolumn-nonobj! sql-tx-kcolumn! sql-engine-point! sql-tx-point!
@@ -56,10 +58,10 @@
 
 (define-fn (column-span! [spec : SqlColumn] [rowid : i64] [out : (Mut SqlAggResult)]
                          [buf : (Ref Bytes)] [off : u64] [len : u64]) -> i32
-  (let-view ([(xs n) (bytes-slice buf)])
-    (if (and (<= off n) (<= len (- n off)))
-        (let-view ([rec (sub-slice xs off len)]) (record-column! spec rowid out rec len))
-        -11)))
+  #:requires (and (<= off (field (field buf data) len))
+                  (<= len (- (field (field buf data) len) off)))
+  (let-view ([(xs _n) (bytes-slice buf)])
+    (let-view ([rec (sub-slice xs off len)]) (record-column! spec rowid out rec len))))
 
 (define-struct ColumnRead #:layout c [code : i32])
 
@@ -742,10 +744,10 @@
 ;; SQL expression. Finish the tracked read and release all page and write
 ;; log borrows before evaluation, even for a record larger than a page.
 (define-fn (save-point! [out : (Mut Bytes)] [buf : (Ref Bytes)] [off : u64] [len : u64]) -> i32
-  (let ([n (bytes-len buf)])
-    (when (or (> off n) (> len (- n off))) (return -1))
-    (bytes-append-sub! out buf off len)
-    1))
+  #:requires (and (<= off (field (field buf data) len))
+                  (<= len (- (field (field buf data) len) off)))
+  (bytes-append-sub! out buf off len)
+  1)
 
 (define-fn (sql-engine-point! [eng : (Ref DbEngine)] [tid : u32] [key : i64]
                               [out : (Mut Bytes)]) -> i32
@@ -772,30 +774,65 @@
 ;; transaction finishes its predicate registration after the first error.
 (define-effect AggregateStop #:abort)
 
-;; A homogeneous numeric BETWEEN needs no SQL callback. If any row
-;; requires full comparison affinity or a missing-field default, return
-;; 1 and discard all tentative steps before the evaluator restarts.
+;; A damaged row matters only if the tests need it or pass. `record-locate!`
+;; already left every column before the damage in `record-partial`.
+(define-fn (filter-malformed! [s : (Mut SqlAggregates)] [filter : (Ref SqlAggFilter)]
+                              [key : i64] [row : (Ref (Slice u8 n))] [n : u64]) -> i32 #:inline never
+  (let* ([pk (field (field s inputs) pk)]
+         [m (if (sql-agg-filter-active? filter)
+                (with-view ([layouts s -> inputs layouts])
+                  (let ([base (record-partial layouts)] [width (field layouts width)])
+                    (with-view ([columns layouts -> columns])
+                      (let-view ([(all count) (vec-slice columns)])
+                        (if (> base count)
+                            0
+                            (let ([len (min width (- count base))])
+                              (let-view ([cs (sub-slice all base len)])
+                                (sql-agg-match filter cs len key pk row n))))))))
+                1)])
+    (cond [(< m 0) 0] [(= m 0) 1] [else -11])))
+
+;; A comparison of numbers needs no SQL callback. If any row requires full
+;; comparison affinity or a missing-field default, return 1 and discard all
+;; tentative steps before the evaluator restarts. The tests and the
+;; accumulators read the same located columns.
 (define-fn (filter-record! [s : (Mut SqlAggregates)] [filter : (Ref SqlAggFilter)]
                            [key : i64] [row : (Ref (Slice u8 n))] [n : u64]) -> i32
   #:effects (SqlCollate)
-  (when (!= (field filter tag) 0)
-    (let ([m (sql-agg-match filter key (field (field s inputs) pk) row n)])
-      (when (< m 0) (return 0))
-      (when (= m 0) (return 1))))
-  (if (sql-aggs-record! s key row n) 0 -11))
+  (when (> (field (field s inputs) cols) 64) (return -11))
+  (let* ([active (sql-agg-filter-active? filter)] [pk (field (field s inputs) pk)]
+         [fmask (bitand (sql-agg-filter-mask filter) (bitnot (record-column-mask pk)))]
+         [mask (bitor fmask (field (field s inputs) mask))]
+         [base (with-view #:mut ([layouts s -> inputs layouts]) (record-locate! layouts mask row n))])
+    (when (unlikely (= base NO_LAYOUT)) (return (filter-malformed! s filter key row n)))
+    (with-view #:mut ([accs s -> accs] [sets s -> sets])
+      (with-view ([sources s -> inputs sources] [layouts s -> inputs layouts])
+        (let ([width (field layouts width)])
+          (with-view ([columns layouts -> columns])
+            (let-view ([(all count) (vec-slice columns)])
+              (if (> base count)
+                  -11
+                  (let ([len (min width (- count base))])
+                    (let-view ([cs (sub-slice all base len)])
+                      (let ([m (if active (sql-agg-match filter cs len key pk row n) 1)])
+                        (cond
+                          [(< m 0) 0]
+                          [(= m 0) 1]
+                          [(sql-aggs-located! sources accs sets pk cs len key row n) 0]
+                          [else -11]))))))))))))
 
 (define-fn (consume-record! [s : (Mut SqlAggregates)] [status : (Mut ColumnRead)]
                             [filter : (Ref SqlAggFilter)] [key : i64]
                             [buf : (Ref Bytes)] [off : u64] [len : u64]) -> Unit
+  #:requires (and (<= off (field (field buf data) len))
+                  (<= len (- (field (field buf data) len) off)))
   #:effects (SqlAggInterrupt SqlCollate)
   (when (= (field status code) 0)
     (set-field! status code
       (if (and (= (bitand (sql-aggs-count s) 63) 0) (perform SqlAggInterrupt))
           -9
-          (let-view ([(p n) (bytes-slice buf)])
-            (if (and (<= off n) (<= len (- n off)))
-                (let-view ([row (sub-slice p off len)]) (filter-record! s filter key row len))
-                -11))))))
+          (let-view ([(p _n) (bytes-slice buf)])
+            (let-view ([row (sub-slice p off len)]) (filter-record! s filter key row len)))))))
 
 (define-fn (finish-records! [s : (Mut SqlAggregates)] [rc : i32]) -> i32
   (when (> rc 0) (sql-aggs-reset! s))
@@ -838,7 +875,7 @@
                               [lo : (Ref Bytes)] [hi : (Ref Bytes)]
                               [s : (Mut SqlAggregates)]) -> i32
   #:effects (SqlAggInterrupt SqlCollate)
-  (let ([r (ColumnRead 0)] [none (SqlAggFilter 0 0 0 0 0.0 0.0)]
+  (let ([r (ColumnRead 0)] [none (sql-agg-filter-new)]
         [cid (db-engine-table-clustered-idx eng tid)])
     (handle
       (begin
@@ -865,7 +902,7 @@
                           [lo : (Ref Bytes)] [hi : (Ref Bytes)]
                           [s : (Mut SqlAggregates)]) -> i32
   #:effects (SqlAggInterrupt SqlCollate)
-  (let ([r (ColumnRead 0)] [none (SqlAggFilter 0 0 0 0 0.0 0.0)]
+  (let ([r (ColumnRead 0)] [none (sql-agg-filter-new)]
         [cid (tx-table-clustered-idx tx tid)])
     (handle
       (begin
@@ -889,13 +926,13 @@
 
 (define-fn (consume-key! [s : (Mut SqlAggregates)] [rowid : i64]
                          [buf : (Ref Bytes)] [off : u64] [len : u64]) -> Unit
+  #:requires (and (<= off (field (field buf data) len))
+                  (<= len (- (field (field buf data) len) off)))
   #:effects (SqlAggInterrupt SqlCollate IndexCorrupt IndexInterrupt AggregateRetry)
   (when (and (= (bitand (sql-aggs-count s) 63) 0) (perform SqlAggInterrupt))
     (perform IndexInterrupt))
-  (let ([rc (let-view ([(p n) (bytes-slice buf)])
-              (if (and (<= off n) (<= len (- n off)))
-                  (let-view ([key (sub-slice p off len)]) (sql-aggs-key! s rowid key len))
-                  -1))])
+  (let ([rc (let-view ([(p _n) (bytes-slice buf)])
+              (let-view ([key (sub-slice p off len)]) (sql-aggs-key! s rowid key len)))])
     (when (< rc 0) (perform IndexCorrupt))
     (when (> rc 0) (perform AggregateRetry))))
 

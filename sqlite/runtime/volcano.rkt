@@ -516,7 +516,8 @@
   [child-row      : BvRowBuf]
   [key-tmp        : BvRowBuf]
   [eval-row1      : BvRowBuf]
-  [eval-row2      : BvRowBuf])
+  [eval-row2      : BvRowBuf]
+  [slab-limit     : u64])     ; grp-slab is compacted when it outgrows this
 
 ;; Closed recursive union of all Volcano operators (boxed payloads keep union tiny = 16 bytes!).
 (define-union BvNode
@@ -977,14 +978,15 @@
 (define-fn (bv-read-covered! [tx : (Mut TxState)] [tm : (Ref BvTableMeta)] [im : (Ref BvIdxMeta)]
                              [rid : i64] [key : (Ref Bytes)] [off : u64] [len : u64]
                              [mask : u64] [out : (Mut BvRowBuf)] [scratch : (Mut Bytes)]) -> i32
+  #:requires (and (<= off (field (field key data) len))
+                  (<= len (- (field (field key data) len) off)))
   (let ([rc (bv-decode-idx-key! tm im rid key off len mask #t out scratch)])
     (if (!= rc 1)
         rc
         (let ([result (ScanResultBox -1 0)])
           (if (field tm without-rowid)
-              (let ([cid (bv-clustered-idx-id tx tm)]
-                    [kcap (bytes-len key)])
-                (if (or (< cid 0) (< rid 0) (> off kcap) (> len (- kcap off)) (> (zext u64 rid) len))
+              (let ([cid (bv-clustered-idx-id tx tm)])
+                (if (or (< cid 0) (< rid 0) (> (zext u64 rid) len))
                     -1
                     (let ([pk (bytes-empty)]
                           [pko (zext u64 rid)])
@@ -1034,7 +1036,11 @@
              (let ([drc (if cov
                             (with-view #:mut ([sc ctx -> eval-st scratch])
                               (bv-read-covered! tx tm im rid key 0 kl cmask irow sc))
-                            (bv-decode-table-row! tm rid data off (- len 2) cmask #t irow))])
+                            (let ([dlen (bytes-len data)]
+                                  [rlen (- len 2)])
+                              (if (and (<= off dlen) (<= rlen (- dlen off)))
+                                  (bv-decode-table-row! tm rid data off rlen cmask #t irow)
+                                  -1)))])
                (if (!= drc 0)
                    -1
                    (begin (bv-combine-rows! orow lnc irow rnc 0 klm krm out) 1))))]
@@ -1045,6 +1051,8 @@
 (define-fn (bv-decode-private! [tm : (Ref BvTableMeta)] [rid : i64]
                                [buf : (Ref Bytes)] [off : u64] [len : u64]
                                [mask : u64] [row : (Mut BvRowBuf)]) -> i32 #:inline always
+  #:requires (and (<= off (field (field buf data) len))
+                  (<= len (- (field (field buf data) len) off)))
   (let ([copy (field tm has-defaults)])
     (if (and (not copy) (<= (field tm ncols) 64))
         (bv-decode-projected-row! tm rid buf off len mask row)
@@ -1212,24 +1220,23 @@
 (define-fn (bv-decode-scan-column! [tm : (Ref BvTableMeta)] [rid : i64]
                                     [buf : (Ref Bytes)] [off : u64] [len : u64]
                                     [col : u64] [row : (Mut BvRowBuf)]) -> i32
-  (bytes-with-slice #:types (i32) buf
-    (lambda ([p : (Ref (Slice u8 n))] [n : u64])
-      (if (and (<= off n) (<= len (- n off)))
-          (let-view ([rec (sub-slice p off len)])
-            (let ([v (with-view #:mut ([sl row -> slab])
-                       (bv-decode-table-column! rec len off col sl))]
-                  [pk (field tm int-pk-col)])
-              (if (= (field v tag) 0)
-                  -1
-                  (begin
-                    (set-field! row rowid rid)
-                    (set-field! row has-rowid (not (field tm without-rowid)))
-                    (set-field! row uses-pinned #f)
-                    (when (>= pk 0)
-                      (bv-rowbuf-set! row (zext u64 pk) (bv-cell-int rid)))
-                    (bv-rowbuf-set! row col v)
-                    0))))
-          -1))))
+  #:requires (and (<= off (field (field buf data) len))
+                  (<= len (- (field (field buf data) len) off)))
+  (let-view ([(p _n) (bytes-slice buf)])
+    (let-view ([rec (sub-slice p off len)])
+      (let ([v (with-view #:mut ([sl row -> slab])
+                 (bv-decode-table-column! rec len off col sl))]
+            [pk (field tm int-pk-col)])
+        (if (= (field v tag) 0)
+            -1
+            (begin
+              (set-field! row rowid rid)
+              (set-field! row has-rowid (not (field tm without-rowid)))
+              (set-field! row uses-pinned #f)
+              (when (>= pk 0)
+                (bv-rowbuf-set! row (zext u64 pk) (bv-cell-int rid)))
+              (bv-rowbuf-set! row col v)
+              0))))))
 
 ;; Clustered WITHOUT ROWID table scan (0-copy pinned KLeafNode.val-payload + fused filter/proj!).
 (define-fn (bv-table-scan-clustered-next! [n : (Mut BvTableScanState)]
@@ -3481,21 +3488,25 @@
 (define-fn (bv-agg-slot-new) -> BvAggSlot #:inline always
   (BvAggSlot 0 (sum-new) #f (bv-cell-null)))
 
+;; Steps one accumulator. Returns 1 if a MIN or MAX took the value, 2 if
+;; it kept its old one, and 0 for the other aggregates. A NULL counts as
+;; taken until there is a value, so that the last such row stands in.
 (define-fn (bv-agg-slot-step! [slot : (Mut BvAggSlot)] [kind : u8] [coll : u8]
                               [v : BvCell] [agg-slab : (Mut Bytes)]
                               [s0 : (Ref Bytes)] [s1 : (Ref Bytes)]
-                              [s2 : (Ref Bytes)] [s3 : (Ref Bytes)]) -> Unit
+                              [s2 : (Ref Bytes)] [s3 : (Ref Bytes)]) -> i32
   (cond
     [(= kind 0) ; COUNT(*)
-     (set-field! slot cnt (+ (field slot cnt) 1))]
+     (set-field! slot cnt (+ (field slot cnt) 1)) 0]
     [(= (field v tag) 5) ; NULL ignored by all other aggs
-     (void)]
+     (cond [(< kind 5) 0] [(field slot has-best) 2] [else 1])]
     [(= kind 1) ; COUNT(expr)
-     (set-field! slot cnt (+ (field slot cnt) 1))]
+     (set-field! slot cnt (+ (field slot cnt) 1)) 0]
     [(or (= kind 2) (or (= kind 3) (= kind 4))) ; SUM / TOTAL / AVG
      (set-field! slot cnt (+ (field slot cnt) 1))
      (with-view #:mut ([sum slot -> sum])
-       (bv-sum-cell! sum v s0 s1 s2 s3))]
+       (bv-sum-cell! sum v s0 s1 s2 s3))
+     0]
     [(or (= kind 5) (= kind 6)) ; MIN / MAX
      (let ([take? (if (not (field slot has-best))
                       #t
@@ -3504,8 +3515,60 @@
        (when take?
          (let ([mat (bv-cell-materialize! v agg-slab s0 s1 s2 s3)])
            (set-field! slot best mat)
-           (set-field! slot has-best #t))))]
-    [else (void)]))
+           (set-field! slot has-best #t)))
+       (if take? 1 2))]
+    [else 0]))
+
+;; Copies the TEXT and BLOB bytes of `cells` from `from` to the end of `to`.
+(define-fn (bv-cells-move-slab! [cells : (Mut (Vec BvCell))] [from : (Ref Bytes)] [to : (Mut Bytes)]) -> Unit
+  (vec-with-mut-slice #:types (BvCell Unit) cells
+    (lambda ([cs : (Mut (Slice BvCell n))] [n : u64])
+      (for-index ([i n])
+        (let ([c (slice-ref cs i)])
+          (when (or (= (field c tag) 3) (= (field c tag) 4))
+            (let ([noff (bytes-append-sub-nul! to from (field c off) (field c len))])
+              (slice-set! cs i (BvCell (field c tag) 0 0 0 (BvNum #:ival 0) noff (field c len))))))))))
+
+;; Copies `c`, whose bytes are in `from`, over cell `idx`, adding them to `to`.
+(define-fn (bv-cell-replace! [cells : (Mut (Vec BvCell))] [idx : u64] [c : BvCell]
+                             [from : (Ref Bytes)] [to : (Mut Bytes)]) -> Unit
+  (ignore
+    (vec-set! cells idx
+      (if (or (= (field c tag) 3) (= (field c tag) 4))
+          (let ([noff (bytes-append-sub-nul! to from (field c off) (field c len))])
+            (BvCell (field c tag) 0 0 0 (BvNum #:ival 0) noff (field c len)))
+          c))))
+
+;; Makes row `cr` the one that supplies the bare columns of group `gid`,
+;; and its key in `key-tmp` the group's key: under NOCASE or RTRIM the two
+;; can be spelled differently, and 1 and 1.0 share a group.
+;; The old row's bytes stay behind in `grp-slab`, so drop them once they
+;; could be half of it: rows in ascending order replace the MAX every time.
+(define-fn (bv-agg-replace-rep! [n : (Mut BvAggState)] [gid : u64]
+                                [cr : (Ref BvRowBuf)] [csl : (Ref Bytes)]) -> Unit
+  (let ([cnc (zext u64 (field n child-ncols))] [ng (zext u64 (field n n-group-by))])
+    (when (field n needs-rep)
+      (with-view #:mut ([rc n -> grp-rep-cells] [gs n -> grp-slab])
+        (for-index ([k cnc])
+          (bv-cell-replace! rc (+ (* gid cnc) k) (bv-rowbuf-get cr k) csl gs))))
+    (with-view #:mut ([kc n -> grp-key-cells] [gs n -> grp-slab])
+      (with-view ([kt n -> key-tmp] [colls n -> group-colls])
+        (with-view ([ksl kt -> slab])
+          (for-index ([k ng])
+            (let ([c (bv-rowbuf-get kt k)])
+              ;; Equal text under BINARY is the same text.
+              (unless (and (= (field c tag) 3)
+                           (vec-with-slice #:types (u8 bool) colls
+                             (lambda ([cs : (Ref (Slice u8 cn))] [cn : u64])
+                               (or (>= k cn) (= (slice-ref cs k) 0)))))
+                (bv-cell-replace! kc (+ (* gid ng) k) c ksl gs)))))))
+    (when (> (with-view ([gs n -> grp-slab]) (bytes-len gs)) (field n slab-limit))
+      (let ([old (replace-field! n grp-slab (bytes-empty))])
+        (with-view #:mut ([gs n -> grp-slab] [kc n -> grp-key-cells] [rc n -> grp-rep-cells])
+          (bv-cells-move-slab! kc old gs)
+          (bv-cells-move-slab! rc old gs)))
+      (set-field! n slab-limit
+        (+ 65536 (* 2 (with-view ([gs n -> grp-slab]) (bytes-len gs))))))))
 
 (define-fn (bv-agg-rehash! [n : (Mut BvAggState)] [new-nb : u64]) -> Unit
   #:requires (> new-nb 0)
@@ -3538,11 +3601,13 @@
         [cnc  (zext u64 (field n child-ncols))]
         [nrep (field n needs-rep)]
         [fgc  (field n fast-grp-col)])
+    (var [fresh : bool #f])
     ;; 1. Find or create group ID `gid`
     (let ([gid : i64
            (if (= ng 0)
                (begin
                  (when (= (field n n-groups) 0)
+                   (set! fresh #t)
                    (with-view #:mut ([slots n -> agg-slots])
                      (for-index ([_a na]) (vec-push! slots (bv-agg-slot-new))))
                    (when nrep
@@ -3671,12 +3736,14 @@
                                      (lambda ([hda : (Mut (Slice i64 hdn))] [hdn : u64])
                                        (when (< bkt hdn) (slice-set! hda bkt (sext i64 idx)))))))
                                (set-field! n n-groups (+ idx 1))
+                               (set! fresh #t)
                                (bv-ctx-buf-add! ctx 1)
                                (sext i64 idx))))))))])
       (if (< gid 0)
           -1
           ;; 2. Step all `na` aggregate accumulators for group `gid`
           (let ([base (* (zext u64 gid) na)])
+            (var [pick : i32 0])
             (loop ([a : u64 0]) #:invariant (<= a na)
               (if (< a na)
                   (let* ([kind (with-view ([aks n -> agg-kinds])
@@ -3705,12 +3772,11 @@
                       [(>= fc 0) ; Direct child column fast path (zero expr-VM overhead!)
                        (with-view #:mut ([slots n -> agg-slots] [aslab n -> agg-slab])
                          (let ([v (bv-rowbuf-get cr (zext u64 fc))])
-                           (let ([_ok (vec-with-mut #:types (BvAggSlot i32) slots sidx
+                           (let ([took (vec-with-mut #:types (BvAggSlot i32) slots sidx
                                         (lambda ([sl : (Mut BvAggSlot)])
-                                          (bv-agg-slot-step! sl kind coll v aslab csl csl csl csl)
-                                          0)
+                                          (bv-agg-slot-step! sl kind coll v aslab csl csl csl csl))
                                         0)])
-                             (void))))
+                             (when (!= took 0) (set! pick took)))))
                        (recur (+! a 1))]
                       [else
                        (let ([erc
@@ -3724,16 +3790,17 @@
                                             (begin
                                               (with-view ([lsl prog -> lit-slab] [est ctx -> eval-st])
                                                 (with-view ([sc est -> scratch])
-                                                  (let ([_ok (vec-with-mut #:types (BvAggSlot i32) slots sidx
+                                                  (let ([took (vec-with-mut #:types (BvAggSlot i32) slots sidx
                                                                (lambda ([sl : (Mut BvAggSlot)])
-                                                                 (bv-agg-slot-step! sl kind coll v aslab csl lsl sc csl)
-                                                                 0)
+                                                                 (bv-agg-slot-step! sl kind coll v aslab csl lsl sc csl))
                                                                0)])
-                                                    (void))))
-                                              0))))
+                                                    took)))))))
                                     0)))])
-                         (if (!= erc 0) -1 (recur (+! a 1))))]))
-                  0)))))))
+                         (when (> erc 0) (set! pick erc))
+                         (if (< erc 0) -1 (recur (+! a 1))))]))
+                  (begin
+                    (when (and (= pick 1) (not fresh)) (bv-agg-replace-rep! n (zext u64 gid) cr csl))
+                    0))))))))
 
 ;; Ingest `n.child-row` into `BvAggState`. Returns 0 on OK, -1 on error (`ctx.err-code` set).
 (define-fn (bv-agg-ingest-row! [n : (Mut BvAggState)] [ctx : (Mut BvExecCtx)]) -> i32

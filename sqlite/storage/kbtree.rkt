@@ -210,13 +210,27 @@
 (define-effect (KTrack [key : (Ref Bytes)]) -> Unit #:call)
 (define-effect (KTrackRange [lo : (Ref Bytes)] [hi : (Ref Bytes)]) -> Unit #:call)
 (define-effect (KEmitKv [key : (Ref Bytes)] [rowid : i64] [val : (Ref Bytes)]) -> Unit #:call)
-(define-effect (KEmitValSpan [vbuf : (Ref Bytes)] [voff : u64] [vlen : u64]) -> Unit #:call)
-(define-effect (KEmitKeySpan [kbuf : (Ref Bytes)] [koff : u64] [klen : u64] [rowid : i64]) -> Unit #:call)
+(define-effect (KEmitValSpan [vbuf : (Ref Bytes)] [voff : u64] [vlen : u64]) -> Unit #:call
+  #:requires (and (<= voff (field (field vbuf data) len))
+                  (<= vlen (- (field (field vbuf data) len) voff))))
+(define-effect (KEmitKeySpan [kbuf : (Ref Bytes)] [koff : u64] [klen : u64] [rowid : i64]) -> Unit #:call
+  #:requires (and (<= koff (field (field kbuf data) len))
+                  (<= klen (- (field (field kbuf data) len) koff))))
 (define-effect (KEmitKvSpan [kbuf : (Ref Bytes)] [koff : u64] [klen : u64]
-                            [vbuf : (Ref Bytes)] [voff : u64] [vlen : u64]) -> Unit #:call)
-(define-effect (KScanKeySpan [kbuf : (Ref Bytes)] [koff : u64] [klen : u64] [rowid : i64]) -> bool #:call)
+                            [vbuf : (Ref Bytes)] [voff : u64] [vlen : u64]) -> Unit #:call
+  #:requires (and (<= koff (field (field kbuf data) len))
+                  (<= klen (- (field (field kbuf data) len) koff))
+                  (<= voff (field (field vbuf data) len))
+                  (<= vlen (- (field (field vbuf data) len) voff))))
+(define-effect (KScanKeySpan [kbuf : (Ref Bytes)] [koff : u64] [klen : u64] [rowid : i64]) -> bool #:call
+  #:requires (and (<= koff (field (field kbuf data) len))
+                  (<= klen (- (field (field kbuf data) len) koff))))
 (define-effect (KScanKvSpan [kbuf : (Ref Bytes)] [koff : u64] [klen : u64]
-                            [vbuf : (Ref Bytes)] [voff : u64] [vlen : u64]) -> bool #:call)
+                            [vbuf : (Ref Bytes)] [voff : u64] [vlen : u64]) -> bool #:call
+  #:requires (and (<= koff (field (field kbuf data) len))
+                  (<= klen (- (field (field kbuf data) len) koff))
+                  (<= voff (field (field vbuf data) len))
+                  (<= vlen (- (field (field vbuf data) len) voff))))
 (define-effect (LoadKBNode [pid : u64] [txid : u64]) -> (Shared KBNode) #:call)
 (define-effect (PeekKBNode [pid : u64] [txid : u64]) -> KOptNode #:call)
 (define-effect (PrefetchKBPage [pid : u64]) -> Unit #:call)
@@ -246,6 +260,7 @@
 ;; Invariant: 0 <= count <= 64; a non-root leaf has count >= 1. Leaves split before their
 ;; encoding outgrows one page, so most hold fewer than 64 entries.
 (define-struct KLeafNode #:layout c
+  #:invariant (<= count 64)
   [count       : u64]
   [max-ver     : u64]
   [disk-pid    : u64]             ; 0 if dirty/in-memory; > 0 if loaded from on-disk CoW page
@@ -302,6 +317,7 @@
 ;;   - `sep-payload` is `(Shared Bytes)` so `kinternal-clone` (path-copying on non-splitting
 ;;     updates) does ZERO mallocs, ZERO memcpys, and ZERO frees!
 (define-struct KInternalNode #:layout c
+  #:invariant (<= count 16)
   [count         : u64]
   [subtree-count : u64]
   [max-ver       : u64]
@@ -338,6 +354,7 @@
   (KRebalMerged [node : (Shared KBNode)]))
 
 (define-struct KBTreeCursor #:layout c
+  #:invariant (<= depth 24)
   [root         : (Shared KBNode)]
   [nodes        : (Array KOptNode 24)] ; resolved KBInternal at 0..depth-2, KBLeaf at depth-1
   [idxs         : (Array u64 24)]      ; child index at 0..depth-2, slot index at depth-1
@@ -373,11 +390,6 @@
   #:inline always
   #:ensures (and (<= result a) (<= result b) (or (= result a) (= result b)))
   (if (< a b) a b))
-
-(define-fn (clamp16 [n : u64]) -> u64
-  #:inline always
-  #:ensures (<= result 16)
-  (if (> n 16) 16 n))
 
 ;; Leaf entry counts (`KBTREE_LEAF_ORDER`).
 (define-fn (clamp64 [n : u64]) -> u64
@@ -855,7 +867,7 @@
 ;; Recompute `prefix-len`, `inline-keys[0..count-1]`, and `key-tags[0..count-1]`
 ;; after populating all entries of a newly-built CoW `KLeafNode`.
 (define-fn (kleaf-finalize-index! [lf : (Mut KLeafNode)]) -> Unit
-  (let ([n (clamp64 (field lf count))])
+  (let ([n (field lf count)])
     (if (= n 0)
         (set-field! lf prefix-len 0)
         (let ([plen (if (>= n 2)
@@ -998,7 +1010,7 @@
 (define-fn (kbnode-count [node : (Ref (Shared KBNode))]) -> u64
   (with-view ([bn node -> shared-deref])
     (match bn
-      [(KBLeaf lf)          (clamp64 (field lf count))]
+      [(KBLeaf lf)          (field lf count)]
       [(KBInternal in)      (field in subtree-count)]
       [(KBOnDisk _ _ cnt _) cnt])))
 
@@ -1078,7 +1090,7 @@
                               (slice-ref ccs (+! i 2)))])))))))
 
 (define-fn (kinternal-recompute-subtree-count! [nd : (Mut KInternalNode)]) -> Unit
-  (let* ([n   (clamp16 (field nd count))]
+  (let* ([n   (field nd count)]
          [tot (kinternal-sum-child-counts nd n)])
     (set-field! nd subtree-count tot)))
 
@@ -1086,7 +1098,7 @@
 ;; after populating all children and `sep-payload`.
 (define-fn (kinternal-finalize-index! [nd : (Mut KInternalNode)]) -> Unit
   (kinternal-recompute-subtree-count! nd)
-  (let ([n (clamp16 (field nd count))])
+  (let ([n (field nd count)])
     (if (<= n 1)
         (set-field! nd prefix-len 0)
         (let* ([nsep (- n 1)]
@@ -1118,7 +1130,7 @@
 ;; ZERO-MALLOC, ZERO-ZERO-INIT internal node clone: copies all POD arrays directly into
 ;; the struct and shares immutable `(Shared Bytes)` `sep-payload`!
 (define-fn (kinternal-clone [src : (Ref KInternalNode)]) -> KInternalNode
-  (let* ([n   (clamp16 (field src count))]
+  (let* ([n   (field src count)]
          [sp  (let-view ([p (field src sep-payload)]) (shared-clone p))]
          [dst (KInternalNode n
                              (field src subtree-count)
@@ -1140,7 +1152,7 @@
 (define-fn (kinternal-clone-replace-child [in : (Ref KInternalNode)] [cidx : u64]
                                           [new-ch : (Shared KBNode)] [mv : u64]) -> (Shared KBNode)
   #:requires (< cidx 16)
-  (let* ([n       (clamp16 (field in count))]
+  (let* ([n       (field in count)]
          [old-cnt (with-view ([scc in -> child-counts]) (array-ref scc cidx))]
          [new-cnt (kbnode-count new-ch)]
          [old-tot (field in subtree-count)]
@@ -1175,8 +1187,8 @@
 (define-fn (kbnode-entry-count [node : (Ref (Shared KBNode))]) -> u64
   (with-view ([bn node -> shared-deref])
     (match bn
-      [(KBLeaf lf)        (clamp64 (field lf count))]
-      [(KBInternal in)    (clamp16 (field in count))]
+      [(KBLeaf lf)        (field lf count)]
+      [(KBInternal in)    (field in count)]
       [(KBOnDisk _ _ _ _) 0])))
 
 ;; ============================================================================
@@ -1184,7 +1196,7 @@
 ;; ============================================================================
 
 (define-fn (kbnode-from-cow-leaf [d : CowKBLeafData] [pid : u64] [txid : u64]) -> (Shared KBNode)
-  (let* ([cnt (clamp64 (field d count))]
+  (let* ([cnt (field d count)]
          [kp  (replace-field! d key-payload (bytes-empty))]
          [vp  (replace-field! d val-payload (bytes-empty))]
          [lf  (KLeafNode cnt
@@ -1207,7 +1219,7 @@
     (share (KBLeaf lf))))
 
 (define-fn (kbnode-from-cow-internal [d : CowKBInternalData] [pid : u64] [txid : u64]) -> (Shared KBNode)
-  (let* ([cnt  (clamp16 (field d count))]
+  (let* ([cnt  (field d count)]
          [sp   (replace-field! d sep-payload (bytes-empty))]
          [nd   (KInternalNode cnt
                               (field d subtree-count)
@@ -1238,7 +1250,7 @@
     (share (KBInternal nd))))
 
 (define-fn (kleaf-to-cow-data [lf : (Ref KLeafNode)]) -> CowKBLeafData
-  (let* ([cnt (clamp64 (field lf count))]
+  (let* ([cnt (field lf count)]
          [kp  (with-view ([p lf -> key-payload]) (bytes-clone p))]
          [vp  (with-view ([p lf -> val-payload]) (bytes-clone p))])
     (CowKBLeafData cnt
@@ -1260,7 +1272,7 @@
       [(KBOnDisk _pid _txid _cnt _mv)
        (shared-clone node)]
       [(KBLeaf lf)
-       (let ([cnt (clamp64 (field lf count))]
+       (let ([cnt (field lf count)]
              [mv  (field lf max-ver)])
          (if (> (field lf disk-pid) 0)
              (share (KBOnDisk (field lf disk-pid) (field lf disk-txid) cnt mv))
@@ -1272,7 +1284,7 @@
        (let ([mv (field in max-ver)])
          (if (> (field in disk-pid) 0)
              (share (KBOnDisk (field in disk-pid) (field in disk-txid) (field in subtree-count) mv))
-             (let ([cnt (clamp16 (field in count))])
+             (let ([cnt (field in count)])
                (if (= cnt 0)
                    ;; Defensive: degenerate 0-child internal node flushes as empty leaf
                    (let* ([empty-lf (kleaf-empty)])
@@ -1346,7 +1358,7 @@
          (when (> p 0)
            (perform RetireKBPage p)))]
       [(KBInternal in)
-       (let ([n (clamp16 (field in count))]
+       (let ([n (field in count)]
              [p (if (> (field in disk-pid) 0) (field in disk-pid) fallback-pid)])
          (with-view ([cs in -> children array-slice])
            (loop ([i : u64 0]) #:invariant (<= i n)
@@ -1420,7 +1432,7 @@
 
 (define-fn (kinternal-find-child [nd : (Ref KInternalNode)] [target : (Ref Bytes)]) -> u64
   #:ensures (< result 16)
-  (let ([n (clamp16 (field nd count))])
+  (let ([n (field nd count)])
     (if (= n 0)
         0
         (let ([r (kinternal-find-child-n nd n target)])
@@ -1466,7 +1478,7 @@
 
 (define-fn (kleaf-find-pos [lf : (Ref KLeafNode)] [target : (Ref Bytes)]) -> u64
   #:ensures (<= result 64)
-  (let* ([n (clamp64 (field lf count))]
+  (let* ([n (field lf count)]
          [r (kleaf-find-pos-n lf n target)])
     r))
 
@@ -1529,7 +1541,7 @@
 
 (define-fn (kleaf-lookup-exact [lf : (Ref KLeafNode)] [target : (Ref Bytes)]) -> i64
   #:ensures (and (>= result -1) (< result 64))
-  (let* ([n (clamp64 (field lf count))]
+  (let* ([n (field lf count)]
          [r (kleaf-lookup-exact-n lf n target)])
     r))
 
@@ -1557,7 +1569,7 @@
     (match bn
       [(KBLeaf _) 1]
       [(KBInternal in)
-       (let ([n (clamp16 (field in count))])
+       (let ([n (field in count)])
          (if (= n 0)
              1
              (with-view ([first-ch in -> children array-slice (slice-at 0)])
@@ -1593,7 +1605,7 @@
     (match bn
       [(KBLeaf _) 1]
       [(KBInternal in)
-       (let ([n (clamp16 (field in count))])
+       (let ([n (field in count)])
          (with-view ([cs in -> children array-slice])
            (loop ([i : u64 0] [acc : u64 0]) #:invariant (<= i n)
              (if (< i n)
@@ -1650,7 +1662,7 @@
     (match bn
       [(KBLeaf lf) (zext u64 (field lf prefix-len))]
       [(KBInternal in)
-       (let ([n (clamp16 (field in count))])
+       (let ([n (field in count)])
          (with-view ([cs in -> children array-slice])
            (loop ([i : u64 0] [best : u64 0]) #:invariant (<= i n)
              (if (< i n)
@@ -1845,7 +1857,7 @@
                  (KSomeEntry (kleaf-get-rowid lf pos) (kleaf-clone-val lf pos)))
                (KNoEntry)))]
         [(KBInternal in)
-         (let ([n (clamp16 (field in count))])
+         (let ([n (field in count)])
            (if (= n 0)
                (KNoEntry)
                (let ([cidx (kinternal-find-child-n in n key)])
@@ -1873,7 +1885,7 @@
         [(KBLeaf lf)
          (>= (kleaf-lookup-exact lf key) 0)]
         [(KBInternal in)
-         (let ([n (clamp16 (field in count))])
+         (let ([n (field in count)])
            (if (= n 0)
                #f
                (let ([cidx (kinternal-find-child-n in n key)])
@@ -1945,7 +1957,7 @@
                    #t)))
              #f))]
       [(KBInternal in)
-       (let ([n (clamp16 (field in count))])
+       (let ([n (field in count)])
          (if (= n 0)
              #f
              (let ([cidx (kinternal-find-child-n in n key)])
@@ -2007,7 +2019,7 @@
                  #t)))
            #f))]
     [(KBInternal in)
-     (let ([n (clamp16 (field in count))])
+     (let ([n (field in count)])
        (if (= n 0)
            #f
            (let ([cidx (kinternal-find-child-n in n key)])
@@ -2069,7 +2081,7 @@
              [(KSomeNode cached) (kbnode-prefetch-key-rec cached key (+ depth 1))]
              [(KNoNode)          (perform PrefetchKBPage pid)]))]
         [(KBInternal in)
-         (let ([n (clamp16 (field in count))])
+         (let ([n (field in count)])
            (when (> n 0)
              (let ([cidx (kinternal-find-child-n in n key)])
                (with-view ([slot in -> children array-slice (slice-at cidx)])
@@ -2101,7 +2113,7 @@
 
 (define-fn (kleaf-put [lf : (Ref KLeafNode)] [key : (Ref Bytes)] [rowid : i64]
                       [val : (Ref Bytes)] [ver : u64]) -> KPutOutcome
-  (let* ([n   (clamp64 (field lf count))]
+  (let* ([n   (field lf count)]
          [pos (kleaf-find-pos-n lf n key)]
          [mv  (kmax-u64 (field lf max-ver) ver)])
     (cond
@@ -2380,7 +2392,7 @@
            (perform RetireKBPage p))
          res)]
       [(KBInternal in)
-       (let ([n (clamp16 (field in count))]
+       (let ([n (field in count)]
              [p (if (> (field in disk-pid) 0) (field in disk-pid) fallback-pid)])
          (if (= n 0)
              (let ([nl (kleaf-empty-with-caps (bytes-len key) (bytes-len val))])
@@ -2465,8 +2477,8 @@
 
 (define-fn (kleaf-borrow-from-left [left : (Ref KLeafNode)] [right : (Ref KLeafNode)]
                                    [ver : u64]) -> KRebalOutcome
-  (let ([lc (clamp64 (field left count))]
-        [rc (clamp64 (field right count))])
+  (let ([lc (field left count)]
+        [rc (field right count)])
     (if (and (> lc 16) (< rc 16))
         (let* ([new-lc  (- lc 1)]
                [rkcap   (+ (kleaf-get-key-len left new-lc) (kleaf-sum-key-lens right 0 rc))]
@@ -2494,8 +2506,8 @@
 
 (define-fn (kleaf-borrow-from-right [left : (Ref KLeafNode)] [right : (Ref KLeafNode)]
                                     [ver : u64]) -> KRebalOutcome
-  (let ([lc (clamp64 (field left count))]
-        [rc (clamp64 (field right count))])
+  (let ([lc (field left count)]
+        [rc (field right count)])
     (if (and (< lc 16) (> rc 16))
         (let* ([lkcap    (+ (kleaf-sum-key-lens left 0 lc) (kleaf-get-key-len right 0))]
                [lvcap    (+ (kleaf-sum-val-lens left 0 lc) (kleaf-get-val-len right 0))])
@@ -2525,8 +2537,8 @@
 ;; is empty (the merged leaf is then the other side).
 (define-fn (kleaf-merge [left : (Ref KLeafNode)] [right : (Ref KLeafNode)]
                         [ver : u64]) -> KRebalOutcome
-  (let* ([lc    (clamp64 (field left count))]
-         [rc    (clamp64 (field right count))]
+  (let* ([lc    (field left count)]
+         [rc    (field right count)]
          [mkcap (+ (kleaf-sum-key-lens left 0 lc) (kleaf-sum-key-lens right 0 rc))]
          [mvcap (+ (kleaf-sum-val-lens left 0 lc) (kleaf-sum-val-lens right 0 rc))])
     (if (and (<= (+ lc rc) 64)
@@ -2543,8 +2555,8 @@
 
 (define-fn (kinternal-borrow-from-left [left : (Ref KInternalNode)] [psep : (Ref Bytes)]
                                        [right : (Ref KInternalNode)] [ver : u64]) -> KRebalOutcome
-  (let ([lc (clamp16 (field left count))]
-        [rc (clamp16 (field right count))])
+  (let ([lc (field left count)]
+        [rc (field right count)])
     (if (and (> lc 8) (> rc 0) (< rc 8))
         (let* ([mv-both (kmax-u64 (kmax-u64 (field left max-ver) (field right max-ver)) ver)]
                [mv-left (kmax-u64 (field left max-ver) ver)]
@@ -2587,8 +2599,8 @@
 
 (define-fn (kinternal-borrow-from-right [left : (Ref KInternalNode)] [psep : (Ref Bytes)]
                                         [right : (Ref KInternalNode)] [ver : u64]) -> KRebalOutcome
-  (let ([lc (clamp16 (field left count))]
-        [rc (clamp16 (field right count))])
+  (let ([lc (field left count)]
+        [rc (field right count)])
     (if (and (> lc 0) (< lc 8) (> rc 8))
         (let* ([mv-both  (kmax-u64 (kmax-u64 (field left max-ver) (field right max-ver)) ver)]
                [mv-right (kmax-u64 (field right max-ver) ver)]
@@ -2631,8 +2643,8 @@
 
 (define-fn (kinternal-merge [left : (Ref KInternalNode)] [psep : (Ref Bytes)]
                             [right : (Ref KInternalNode)] [ver : u64]) -> KRebalOutcome
-  (let ([lc (clamp16 (field left count))]
-        [rc (clamp16 (field right count))])
+  (let ([lc (field left count)]
+        [rc (field right count)])
     (if (and (> lc 0) (> rc 0) (<= (+ lc rc) 16))
         (let* ([m      (kinternal-empty)]
                [mv     (kmax-u64 (kmax-u64 (field left max-ver) (field right max-ver)) ver)]
@@ -2767,10 +2779,10 @@
   (with-view ([bn node -> shared-deref])
     (match bn
       [(KBLeaf lf)
-       (let ([n (clamp64 (field lf count))])
+       (let ([n (field lf count)])
          (and (< n 16)
               (< (+ (kleaf-sum-key-lens lf 0 n) (kleaf-sum-val-lens lf 0 n)) 1024)))]
-      [(KBInternal in) (< (clamp16 (field in count)) 8)]
+      [(KBInternal in) (< (field in count) 8)]
       [(KBOnDisk _ _ _ _) #t])))
 
 ;; Whether the (resolved) sibling `on` can give one entry and stay at its minimum.
@@ -2780,8 +2792,8 @@
     [(KSomeNode ch)
      (with-view ([bn ch -> shared-deref])
        (match bn
-         [(KBLeaf lf)        (> (clamp64 (field lf count)) 16)]
-         [(KBInternal in)    (> (clamp16 (field in count)) 8)]
+         [(KBLeaf lf)        (> (field lf count) 16)]
+         [(KBInternal in)    (> (field in count) 8)]
          [(KBOnDisk _ _ _ _) #f]))]))
 
 (define-fn (kopt-rebalance-with-left [lsib-opt : (Ref KOptNode)] [psep : (Ref Bytes)]
@@ -2900,7 +2912,7 @@
              (kbnode-delete-rec-paged loaded pid key ver))
            (KDelUnchanged))]
       [(KBLeaf lf)
-       (let* ([n   (clamp64 (field lf count))]
+       (let* ([n   (field lf count)]
               [idx (kleaf-lookup-exact-n lf n key)])
          (if (and (>= idx 0) (< (zext u64 idx) n))
              (let* ([pos         (zext u64 idx)]
@@ -2922,7 +2934,7 @@
                (KDelChanged (share (KBLeaf nl))))
              (KDelUnchanged)))]
       [(KBInternal in)
-       (let ([n (clamp16 (field in count))])
+       (let ([n (field in count)])
          (if (= n 0)
              (KDelUnchanged)
              (let* ([cidx (kinternal-find-child-n in n key)]
@@ -2957,7 +2969,7 @@
                 [(KBLeaf _) (KNoNode)]
                 [(KBOnDisk _ _ _ _) (KNoNode)]
                 [(KBInternal in)
-                 (let ([n (clamp16 (field in count))])
+                 (let ([n (field in count)])
                    (cond
                      [(= n 0) (KSomeNode (kbtree-empty))]
                      [(= n 1)
@@ -2991,7 +3003,7 @@
   (with-view ([bn root -> shared-deref])
     (match bn
       [(KBLeaf lf)
-       (let* ([n     (clamp64 (field lf count))]
+       (let* ([n     (field lf count)]
               [start (kleaf-find-pos-n lf n lo)])
          (loop ([i : u64 start]) #:invariant (<= i n)
            (when (< i n)
@@ -3001,7 +3013,7 @@
                  (perform KEmitKv k (kleaf-get-rowid lf i) v))
                (recur (+ i 1))))))]
       [(KBInternal in)
-       (let ([n (clamp16 (field in count))])
+       (let ([n (field in count)])
          (when (> n 0)
            (let ([c0 (kinternal-find-child-n in n lo)])
              (with-view ([cs in -> children array-slice])
@@ -3028,7 +3040,7 @@
   (with-view ([bn root -> shared-deref])
     (match bn
       [(KBLeaf lf)
-       (let ([n (clamp64 (field lf count))])
+       (let ([n (field lf count)])
          (loop ([i : u64 0]) #:invariant (<= i n)
            (when (< i n)
              (let ([k (kleaf-clone-key lf i)]
@@ -3036,7 +3048,7 @@
                (perform KEmitKv k (kleaf-get-rowid lf i) v))
              (recur (+ i 1)))))]
       [(KBInternal in)
-       (let ([n (clamp16 (field in count))])
+       (let ([n (field in count)])
          (with-view ([cs in -> children array-slice])
            (loop ([j : u64 0]) #:invariant (<= j n)
              (when (< j n)
@@ -3077,7 +3089,7 @@
              [(KSomeNode cached) (kbnode-prefetch-range-rec cached lo hi (+ depth 1))]
              [(KNoNode)          (perform PrefetchKBPage pid)]))]
         [(KBInternal in)
-         (let ([n (clamp16 (field in count))])
+         (let ([n (field in count)])
            (when (> n 0)
              (let ([c0 (min (kinternal-find-child-n in n lo) (- n 1))])
                (with-view ([cs in -> children array-slice])
@@ -3118,7 +3130,7 @@
   (with-view ([bn root -> shared-deref])
     (match bn
       [(KBLeaf lf)
-       (let* ([n     (clamp64 (field lf count))]
+       (let* ([n     (field lf count)]
               [start (kleaf-find-pos-n lf n lo)])
          (with-view ([koffs lf -> key-offs array-slice]
                      [klens lf -> key-lens array-slice]
@@ -3137,7 +3149,7 @@
                      (perform KEmitKeySpan kp safe-off safe-len (slice-ref rids i)))
                    (recur (+! i 1))))))))]
       [(KBInternal in)
-       (let ([n (clamp16 (field in count))])
+       (let ([n (field in count)])
          (when (> n 0)
            (let ([c0 (kinternal-find-child-n in n lo)])
              (with-view ([cs in -> children array-slice])
@@ -3195,7 +3207,7 @@
   #:effects (KEmitKeySpan LoadKBNode)
   (match bn
     [(KBLeaf lf)
-     (let* ([n     (clamp64 (field lf count))]
+     (let* ([n     (field lf count)]
             [start (kleaf-find-pos-n lf n lo)])
        (with-view ([koffs lf -> key-offs array-slice]
                    [klens lf -> key-lens array-slice]
@@ -3214,7 +3226,7 @@
                    (perform KEmitKeySpan kp safe-off safe-len (slice-ref rids i)))
                  (recur (+! i 1))))))))]
     [(KBInternal in)
-     (let ([n (clamp16 (field in count))])
+     (let ([n (field in count)])
        (when (> n 0)
          (let ([c0 (kinternal-find-child-n in n lo)])
            (with-view ([cs in -> children array-slice])
@@ -3275,7 +3287,7 @@
   (with-view ([bn root -> shared-deref])
     (match bn
       [(KBLeaf lf)
-       (let* ([n     (clamp64 (field lf count))]
+       (let* ([n     (field lf count)]
               [start (if (and unbounded-hi (= (bytes-len lo) 0)) 0 (kleaf-find-pos-n lf n lo))])
          (with-view ([koffs lf -> key-offs array-slice]
                      [klens lf -> key-lens array-slice]
@@ -3296,7 +3308,7 @@
                      (perform KEmitKvSpan kp koff klen vp voff vlen))
                    (recur (+! i 1))))))))]
       [(KBInternal in)
-       (let ([n (clamp16 (field in count))])
+       (let ([n (field in count)])
          (when (> n 0)
            (let ([c0 (if (and unbounded-hi (= (bytes-len lo) 0)) 0 (kinternal-find-child-n in n lo))])
              (with-view ([cs in -> children array-slice])
@@ -3375,7 +3387,7 @@
   #:effects (KEmitKvSpan LoadKBNode)
   (match bn
     [(KBLeaf lf)
-     (let* ([n     (clamp64 (field lf count))]
+     (let* ([n     (field lf count)]
             [start (if (and unbounded-hi (= (bytes-len lo) 0)) 0 (kleaf-find-pos-n lf n lo))])
        (with-view ([koffs lf -> key-offs array-slice]
                    [klens lf -> key-lens array-slice]
@@ -3396,7 +3408,7 @@
                    (perform KEmitKvSpan kp koff klen vp voff vlen))
                  (recur (+! i 1))))))))]
     [(KBInternal in)
-     (let ([n (clamp16 (field in count))])
+     (let ([n (field in count)])
        (when (> n 0)
          (let ([c0 (if (and unbounded-hi (= (bytes-len lo) 0)) 0 (kinternal-find-child-n in n lo))])
            (with-view ([cs in -> children array-slice])
@@ -3484,13 +3496,13 @@
   (with-view ([bn root -> shared-deref])
     (match bn
       [(KBLeaf lf)
-       (let* ([n     (clamp64 (field lf count))]
+       (let* ([n     (field lf count)]
               [start (kleaf-find-pos-n lf n lo)])
          (if (and (< start n) (<= (kleaf-cmp-key lf start hi) 0))
              (KSomeEntry (kleaf-get-rowid lf start) (kleaf-clone-key lf start))
              (KNoEntry)))]
       [(KBInternal in)
-       (let ([n (clamp16 (field in count))])
+       (let ([n (field in count)])
          (if (= n 0)
              (KNoEntry)
              (let ([c0 (kinternal-find-child-n in n lo)])
@@ -3540,13 +3552,13 @@
   #:effects (LoadKBNode)
   (match bn
     [(KBLeaf lf)
-     (let* ([n     (clamp64 (field lf count))]
+     (let* ([n     (field lf count)]
             [start (kleaf-find-pos-n lf n lo)])
        (if (and (< start n) (<= (kleaf-cmp-key lf start hi) 0))
            (KSomeEntry (kleaf-get-rowid lf start) (kleaf-clone-key lf start))
            (KNoEntry)))]
     [(KBInternal in)
-     (let ([n (clamp16 (field in count))])
+     (let ([n (field in count)])
        (if (= n 0)
            (KNoEntry)
            (let ([c0 (kinternal-find-child-n in n lo)])
@@ -3618,10 +3630,10 @@
   (with-view ([bn node -> shared-deref])
     (match bn
       [(KBLeaf lf)
-       (let ([n (clamp64 (field lf count))])
+       (let ([n (field lf count)])
          (kleaf-find-pos-n lf n key))]
       [(KBInternal in)
-       (let ([n (clamp16 (field in count))])
+       (let ([n (field in count)])
          (if (= n 0)
              0
              (let* ([ci   (kinternal-find-child-n in n key)]
@@ -3659,13 +3671,13 @@
   (with-view ([bn node -> shared-deref])
     (match bn
       [(KBLeaf lf)
-       (let* ([n   (clamp64 (field lf count))]
+       (let* ([n   (field lf count)]
               [idx (kleaf-find-pos-n lf n key)])
          (if (and (< idx n) (= (kleaf-cmp-key lf idx key) 0))
              (+ idx 1)
              idx))]
       [(KBInternal in)
-       (let ([n (clamp16 (field in count))])
+       (let ([n (field in count)])
          (if (= n 0)
              0
              (let* ([ci   (kinternal-find-child-n in n key)]
@@ -3719,7 +3731,7 @@
   (with-view ([bn node -> shared-deref])
     (match bn
       [(KBLeaf lf)
-       (let ([n (clamp64 (field lf count))])
+       (let ([n (field lf count)])
          (if (>= k n)
              #f
              (with-view ([koffs lf -> key-offs array-slice]
@@ -3735,7 +3747,7 @@
                  (perform KEmitKeySpan kp safe-off safe-len (slice-ref rids k))
                  #t))))]
       [(KBInternal in)
-       (let ([n (clamp16 (field in count))])
+       (let ([n (field in count)])
          (with-view ([ccs in -> child-counts]
                      [cs  in -> children array-slice])
            (loop ([i : u64 0] [rem : u64 k]) #:invariant (<= i n)
@@ -3777,7 +3789,7 @@
   (with-view ([bn node -> shared-deref])
     (match bn
       [(KBLeaf lf)
-       (let ([n (clamp64 (field lf count))])
+       (let ([n (field lf count)])
          (if (>= k n)
              #f
              (with-view ([koffs lf -> key-offs array-slice]
@@ -3795,7 +3807,7 @@
                  (perform KEmitKvSpan kp koff klen vp voff vlen)
                  #t))))]
       [(KBInternal in)
-       (let ([n (clamp16 (field in count))])
+       (let ([n (field in count)])
          (with-view ([ccs in -> child-counts]
                      [cs  in -> children array-slice])
            (loop ([i : u64 0] [rem : u64 k]) #:invariant (<= i n)
@@ -3842,7 +3854,7 @@
       (with-view ([bn node -> shared-deref])
         (match bn
           [(KBLeaf lf)
-           (let ([n (clamp64 (field lf count))])
+           (let ([n (field lf count)])
              (if (>= skip n)
                  0
                  (let* ([avail (- n skip)]
@@ -3851,7 +3863,7 @@
                    (perform KEmitKeyBlock lf skip end)
                    take)))]
           [(KBInternal in)
-           (let ([n (clamp16 (field in count))])
+           (let ([n (field in count)])
              (with-view ([ccs in -> child-counts]
                          [cs  in -> children array-slice])
                (loop ([ci : u64 0] [cur-skip : u64 skip] [rem-want : u64 want])
@@ -3990,7 +4002,7 @@
       (with-view ([bn node -> shared-deref])
         (match bn
           [(KBLeaf lf)
-           (let ([n (clamp64 (field lf count))])
+           (let ([n (field lf count)])
              (if (>= skip-r n)
                  0
                  (let* ([avail    (- n skip-r)]
@@ -4016,7 +4028,7 @@
                              (recur i))))))
                    take)))]
           [(KBInternal in)
-           (let ([n (clamp16 (field in count))])
+           (let ([n (field in count)])
              (with-view ([ccs in -> child-counts]
                          [cs  in -> children array-slice])
                (loop ([rem-ch : u64 n] [cur-skip-r : u64 skip-r] [rem-want : u64 want])
@@ -4105,7 +4117,7 @@
       (with-view ([bn node -> shared-deref])
         (match bn
           [(KBLeaf lf)
-           (let ([n (clamp64 (field lf count))])
+           (let ([n (field lf count)])
              (if (>= skip-r n)
                  0
                  (let* ([avail    (- n skip-r)]
@@ -4115,7 +4127,7 @@
                    (perform KEmitKeyBlock lf start end-excl)
                    take)))]
           [(KBInternal in)
-           (let ([n (clamp16 (field in count))])
+           (let ([n (field in count)])
              (with-view ([ccs in -> child-counts]
                          [cs  in -> children array-slice])
                (loop ([rem-ch : u64 n] [cur-skip-r : u64 skip-r] [rem-want : u64 want])
@@ -4285,7 +4297,7 @@
                  (if (> (kleaf-get-ver lf (zext u64 idx)) snap-ver) 1 0)
                  2))]
           [(KBInternal in)
-           (let ([n (clamp16 (field in count))])
+           (let ([n (field in count)])
              (if (= n 0)
                  2
                  (let ([cidx (kinternal-find-child-n in n key)])
@@ -4341,7 +4353,7 @@
       (with-view ([bn cur -> shared-deref])
         (match bn
           [(KBLeaf lf)
-           (let* ([n     (clamp64 (field lf count))]
+           (let* ([n     (field lf count)]
                   [start (kleaf-find-pos-n lf n lo)])
              (loop ([i : u64 start]) #:invariant (<= i n)
                (if (< i n)
@@ -4352,7 +4364,7 @@
                            (recur (+ i 1))))
                    2)))]
           [(KBInternal in)
-           (let ([n (clamp16 (field in count))])
+           (let ([n (field in count)])
              (if (= n 0)
                  2
                  (let ([c0 (kinternal-find-child-n in n lo)])
@@ -4395,7 +4407,7 @@
   (with-view ([bn snap -> shared-deref])
     (match bn
       [(KBLeaf lf)
-       (let* ([n     (clamp64 (field lf count))]
+       (let* ([n     (field lf count)]
               [start (kleaf-find-pos-n lf n lo)])
          (loop ([i : u64 start]) #:invariant (<= i n)
            (if (< i n)
@@ -4407,7 +4419,7 @@
                          (recur (+ i 1)))))
                #f)))]
       [(KBInternal in)
-       (let ([n (clamp16 (field in count))])
+       (let ([n (field in count)])
          (if (= n 0)
              #f
              (let ([c0 (kinternal-find-child-n in n lo)])
@@ -4766,7 +4778,7 @@
                                [warena : (Ref Bytes)]
                                [ws : (Ref (Slice KPackedItem wn))] [wn : u64]
                                [wdel : (Ref (Slice u8 dn))] [dn : u64] [ver : u64]) -> Unit
-  (let ([n (clamp64 (field lf count))])
+  (let ([n (field lf count)])
     (with-view ([kp lf -> key-payload]
                 [vp lf -> val-payload])
       (loop ([i : u64 0]) #:invariant (<= i n)
@@ -4788,7 +4800,7 @@
     (match bn
       [(KBLeaf lf) (kmerge-visit-leaf! lf st warena ws wn wdel dn ver)]
       [(KBInternal in)
-       (let ([n (clamp16 (field in count))])
+       (let ([n (field in count)])
          (with-view ([cs in -> children array-slice])
            (loop ([i : u64 0]) #:invariant (<= i n)
              (when (< i n)
@@ -4928,7 +4940,7 @@
                                   [karena : (Ref Bytes)] [varena : (Ref Bytes)]
                                   [ws : (Ref (Slice KPackedKvItem wn))] [wn : u64]
                                   [wdel : (Ref (Slice u8 dn))] [dn : u64] [ver : u64]) -> Unit
-  (let ([n (clamp64 (field lf count))])
+  (let ([n (field lf count)])
     (with-view ([kp lf -> key-payload]
                 [vp lf -> val-payload])
       (loop ([i : u64 0]) #:invariant (<= i n)
@@ -4950,7 +4962,7 @@
     (match bn
       [(KBLeaf lf) (kmerge-visit-leaf-kv! lf st karena varena ws wn wdel dn ver)]
       [(KBInternal in)
-       (let ([n (clamp16 (field in count))])
+       (let ([n (field in count)])
          (with-view ([cs in -> children array-slice])
            (loop ([i : u64 0]) #:invariant (<= i n)
              (when (< i n)
@@ -5082,7 +5094,7 @@
        (with-view ([bn sh -> shared-deref])
          (match bn
            [(KBInternal in)
-            (let ([n (clamp16 (field in count))])
+            (let ([n (field in count)])
               (if (< cidx n)
                   (with-view ([cslot in -> children array-slice (slice-at cidx)])
                     (match cslot
@@ -5116,7 +5128,7 @@
        (with-view ([bn sh -> shared-deref])
          (match bn
            [(KBLeaf lf)
-            (let ([n (clamp64 (field lf count))])
+            (let ([n (field lf count)])
               (if (= n 0)
                   (KCursorStep 0 0 0)
                   (if to-right
@@ -5128,7 +5140,7 @@
                           (KCursorStep 1 0 n)
                           (KCursorStep 0 0 0)))))]
            [(KBInternal in)
-            (let ([n (clamp16 (field in count))])
+            (let ([n (field in count)])
               (if (= n 0)
                   (KCursorStep 0 0 0)
                   (let ([ci (if to-right (- n 1) 0)])
@@ -5141,7 +5153,7 @@
                                         [to-right : bool]) -> Unit
   #:requires (< start-lvl 24)
   #:effects (LoadKBNode)
-  (loop ([lvl : u64 start-lvl]) #:invariant (< lvl 24)
+  (loop ([lvl : u64 start-lvl]) #:invariant (< lvl 24) #:decreases (- 24 lvl)
     (let* ([st   (kcursor-inspect-edge cur lvl to-right)]
            [kind (field st kind)]
            [idx  (field st idx)])
@@ -5181,7 +5193,7 @@
          (with-view ([bn sh -> shared-deref])
            (match bn
              [(KBInternal in)
-              (let ([n (clamp16 (field in count))])
+              (let ([n (field in count)])
                 (if is-desc
                     (if (and (> cidx 0) (< cidx n))
                         (let ([sep-idx (- cidx 1)])
@@ -5248,7 +5260,7 @@
        (with-view ([bn sh -> shared-deref])
          (match bn
            [(KBLeaf lf)
-            (let ([n (clamp64 (field lf count))])
+            (let ([n (field lf count)])
               (if (= n 0)
                   (KCursorStep 0 0 0)
                   (if is-desc
@@ -5277,7 +5289,7 @@
                                 (KCursorStep 0 0 0))
                             (KCursorStep 3 n n))))))]
            [(KBInternal in)
-            (let ([n (clamp16 (field in count))])
+            (let ([n (field in count)])
               (if (= n 0)
                   (KCursorStep 0 0 0)
                   (let ([ci (if is-desc
@@ -5295,7 +5307,7 @@
       [(KNoNode) (kbtree-cursor-clear! cur)]
       [(KSomeNode rsh)
        (kcursor-set-slot! cur 0 rsh 0)
-       (loop ([lvl : u64 0]) #:invariant (< lvl 24)
+       (loop ([lvl : u64 0]) #:invariant (< lvl 24) #:decreases (- 24 lvl)
          (let* ([st   (kcursor-inspect-seek-bound cur lvl is-desc)]
                 [kind (field st kind)]
                 [idx  (field st idx)])
@@ -5336,14 +5348,14 @@
        (with-view ([bn sh -> shared-deref])
          (match bn
            [(KBLeaf lf)
-            (let ([n (clamp64 (field lf count))])
+            (let ([n (field lf count)])
               (if (and (< rem n)
                        (>= (kleaf-cmp-key lf rem lo) 0)
                        (or (field cur unbounded-hi) (<= (kleaf-cmp-key lf rem hi) 0)))
                   (KCursorStep 1 rem n)
                   (KCursorStep 0 0 0)))]
            [(KBInternal in)
-            (let ([n (clamp16 (field in count))])
+            (let ([n (field in count)])
               (with-view ([ccs in -> child-counts])
                 (loop ([i : u64 0] [r : u64 rem]) #:invariant (<= i n)
                   (if (< i n)
@@ -5363,7 +5375,7 @@
       [(KNoNode) (kbtree-cursor-clear! cur)]
       [(KSomeNode rsh)
        (kcursor-set-slot! cur 0 rsh 0)
-       (loop ([lvl : u64 0] [rem : u64 target-rank]) #:invariant (< lvl 24)
+       (loop ([lvl : u64 0] [rem : u64 target-rank]) #:invariant (< lvl 24) #:decreases (- 24 lvl)
          (let* ([st       (kcursor-inspect-seek-rank cur lvl rem)]
                 [kind     (field st kind)]
                 [idx      (field st idx)]
@@ -5526,7 +5538,7 @@
          (with-view ([bn sh -> shared-deref])
            (match bn
              [(KBLeaf lf)
-              (let ([n (clamp64 (field lf count))])
+              (let ([n (field lf count)])
                 (cond
                   [(= n 0) (KLeafBatchRes 0 0 2)]
                   [(>= start-i n) (KLeafBatchRes 0 n 1)]
@@ -5594,7 +5606,7 @@
          (with-view ([bn sh -> shared-deref])
            (match bn
              [(KBLeaf lf)
-              (let ([n (clamp64 (field lf count))])
+              (let ([n (field lf count)])
                 (cond
                   [(or (= n 0) (>= start-i n))
                    (KLeafBatchRes 0 0 2)]
@@ -5701,7 +5713,7 @@
          (with-view ([bn sh -> shared-deref])
            (match bn
              [(KBLeaf lf)
-              (let ([n (clamp64 (field lf count))])
+              (let ([n (field lf count)])
                 (cond
                   [(= n 0) (KLeafBatchRes 0 0 2)]
                   [(>= start-i n) (KLeafBatchRes 0 n 1)]
@@ -5763,7 +5775,7 @@
          (with-view ([bn sh -> shared-deref])
            (match bn
              [(KBLeaf lf)
-              (let ([n (clamp64 (field lf count))])
+              (let ([n (field lf count)])
                 (cond
                   [(= n 0) (KLeafBatchRes 0 0 2)]
                   [(>= start-i n) (KLeafBatchRes 0 0 1)]
@@ -5867,7 +5879,7 @@
          (with-view ([bn sh -> shared-deref])
            (match bn
              [(KBLeaf lf)
-              (let ([n (clamp64 (field lf count))])
+              (let ([n (field lf count)])
                 (cond
                   [(= n 0) (KLeafBatchRes 0 0 2)]
                   [(>= start-i n) (KLeafBatchRes 0 n 1)]
@@ -5931,7 +5943,7 @@
          (with-view ([bn sh -> shared-deref])
            (match bn
              [(KBLeaf lf)
-              (let ([n (clamp64 (field lf count))])
+              (let ([n (field lf count)])
                 (cond
                   [(= n 0) (KLeafBatchRes 0 0 2)]
                   [(>= start-i n) (KLeafBatchRes 0 0 1)]
@@ -6033,7 +6045,7 @@
          (with-view ([bn sh -> shared-deref])
            (match bn
              [(KBLeaf lf)
-              (let ([n (clamp64 (field lf count))])
+              (let ([n (field lf count)])
                 (cond
                   [(= n 0) (KLeafBatchRes 0 0 2)]
                   [(>= start-i n) (KLeafBatchRes 0 n 1)]
@@ -6097,7 +6109,7 @@
          (with-view ([bn sh -> shared-deref])
            (match bn
              [(KBLeaf lf)
-              (let ([n (clamp64 (field lf count))])
+              (let ([n (field lf count)])
                 (cond
                   [(= n 0) (KLeafBatchRes 0 0 2)]
                   [(>= start-i n) (KLeafBatchRes 0 0 1)]

@@ -110,13 +110,18 @@
       [(or (= mode WIN_FRAME_GROUPS) (not (or (sql-window-offset? start) (sql-window-offset? end))))
        (let ([bounds (rows-frame spec g ng)])
          (group-rows groups ng (field bounds lo) (field bounds hi)))]
-      [(not (field p numeric)) (Bounds (field p lo) (field p hi))]
+      ;; An offset only reaches numeric keys, and from a NULL, TEXT or BLOB key
+      ;; it reaches just the peers. An unbounded side takes every row.
       [else
-       (let* ([v (field p key)]
+       (let* ([v (field p key)] [num (field p numeric)]
               [l (boundary v start (field spec start-value))]
               [h (boundary v end (field spec end-value))]
-              [lo (if (= start WIN_BOUND_UNBOUNDED_PRECEDING) from (range-bound groups ng from to l #f))]
-              [hi (if (= end WIN_BOUND_UNBOUNDED_FOLLOWING) to (range-bound groups ng from to h #t))])
+              [lo (cond [(= start WIN_BOUND_UNBOUNDED_PRECEDING) 0]
+                        [num (range-bound groups ng from to l #f)]
+                        [else g])]
+              [hi (cond [(= end WIN_BOUND_UNBOUNDED_FOLLOWING) ng]
+                        [num (range-bound groups ng from to h #t)]
+                        [else (+ g 1)])])
          (group-rows groups ng lo hi))])))
 
 (define-fn (tile [i : u64] [n : u64] [count : u64]) -> u64

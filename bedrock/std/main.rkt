@@ -67,7 +67,7 @@
     with-fixed-random with-seeded-random with-empty-env with-mem-env with-mem-file
     with-mem-object-store)
   (entry "vec.rkt"
-    (opaque Vec) BoxedSlice vec-into-boxed-slice boxed-slice-len boxed-slice-swap!
+    (opaque Vec) BoxedSlice boxed-slice-init vec-into-boxed-slice boxed-slice-len boxed-slice-swap!
     boxed-slice-view boxed-slice-mut-view boxed-slice-at boxed-slice-at-mut VecOutOfBounds
     VecOpt VecNone VecSome vec-new vec-try-with-cap vec-try-zeroed-u8 vec-try-zeroed-i64
     vec-with-cap vec-len vec-cap vec-is-empty vec-ensure-cap! vec-reserve! vec-push! vec-pop!
@@ -77,4 +77,5 @@
     vec-append-repeat-u8! CtrlBuckets ctrl-buckets-new ctrl-buckets-with-cap ctrl-buckets-cap
     ctrl-buckets-ctrl ctrl-buckets-prefetch ctrl-buckets-val-at ctrl-buckets-val-at-mut
     ctrl-buckets-with-key ctrl-buckets-with-kv ctrl-buckets-with-kv-mut ctrl-buckets-insert!
-    ctrl-buckets-replace! ctrl-buckets-remove! ctrl-buckets-move-to! ctrl-buckets-clear!))
+    ctrl-buckets-replace! ctrl-buckets-remove! ctrl-buckets-move-to! ctrl-buckets-drain
+    ctrl-buckets-clear!))

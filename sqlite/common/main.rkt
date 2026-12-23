@@ -32,7 +32,8 @@
       ascii-lower-byte slice-cmp-nocase sql-utf8-next slice-utf8-count slice-utf8-skip
       sql-like? sql-glob? s3-valid-ref-name-slice?)
     (from "aggregate.rkt"
-      SqlSum sum-new sum-add-int! sum-add-real! sum-total sum-repeat-int! sum-repeat-real!)
+      SqlSum sum-new sum-add-int! sum-add-real! sum-total sum-repeat-int! sum-repeat-real!
+      sum-sub-int! sum-sub-real!)
     (from "sql-builtin-ids.rkt"
       FN_ABS FN_LENGTH FN_LOWER FN_UPPER FN_SUBSTR FN_TRIM FN_REPLACE FN_INSTR FN_TYPEOF
       FN_IFNULL FN_COALESCE FN_NULLIF FN_IIF FN_ROUND FN_SIGN FN_HEX FN_UNICODE FN_CHAR FN_MIN
@@ -41,7 +42,8 @@
       sql-fn-id-from-name sql-fn-id-from-slice sql-agg-id-from-name sql-agg-id-from-slice
       sql-agg-id))
   (entry "aggregate.rkt"
-    SqlSum sum-new sum-add-int! sum-add-real! sum-total sum-repeat-int! sum-repeat-real!)
+    SqlSum sum-new sum-add-int! sum-add-real! sum-total sum-repeat-int! sum-repeat-real!
+    sum-sub-int! sum-sub-real!)
   (entry "bytes.rkt"
     Bytes bytes-empty bytes-with-cap bytes-zeroed bytes-from-slice bytes-from-u8
     bytes-from-i64-text bytes-from-u64-text bytes-from-f64-text bytes-append-i64-text!

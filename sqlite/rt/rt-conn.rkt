@@ -27,6 +27,8 @@
          "../sql-core/sql-savepoints.rkt"
          "../sql-core/sql-stats.rkt"
          "../grammar/sql-uri.rkt"
+         (only-in "../grammar/sql-syntax.rkt" rowid-name-bit)
+         (only-in "../sql-core/sql-resolve.rkt" LacksColumn sql-select-lacks?)
          "sql-library.rkt"
          "../sql-exec/sql-control-plane.rkt"
          "../sql-exec/sql-stmt-exec.rkt"
@@ -98,6 +100,8 @@
   rt-db-resolve-object!
   rt-db-resolve-table!
   rt-db-resolve-table-or-view!
+  rt-lacks-column?
+  rt-view-owner
 
   ;; Connection allocation & destruction
   rt-conn-alloc-handle!
@@ -971,6 +975,83 @@
                                          [schema : (Ref (Slice u8 sn))] [sn : u64]
                                          [name : (Ref (Slice u8 nn))] [nn : u64]) -> RtResolvedObj
   (rt-db-resolve-object! db has-schema? schema sn name nn #t))
+
+;; The database in which a view looks up unqualified names. A temporary
+;; view may name any database, so its schema is empty.
+(define-fn (rt-view-owner [db : (Ref RtConn)] [is-temp? : bool] [att-idx : i32]) -> Bytes
+  (cond
+    [is-temp? (bytes-empty)]
+    [(< att-idx 0) (bytes-lit "main")]
+    [else
+     (with-view ([att db -> attached])
+       (vec-with-ref att (zext u64 att-idx)
+         (lambda ([a : (Ref RtAttachedDb)])
+           (with-view ([al a -> alias])
+             (if (cstring-null? al) (bytes-empty)
+                 (let-view ([(p len) (cstring-view al)]) (bytes-from-slice p len)))))
+         (bytes-empty)))]))
+
+;; Certainly no such column: false as well for a missing or unreadable
+;; table or view, whose error is reported when the statement runs.
+(define-fn (rt-lacks-column-in? [dbh : u64] [schema : (Ref Bytes)] [table : (Ref Bytes)]
+                                [col : (Ref Bytes)] [depth : i32] [explicit : bool]) -> bool
+  (let ([sl (rt-bytes-cstr-len schema)] [tl (rt-bytes-cstr-len table)] [cl (rt-bytes-cstr-len col)])
+    (when (or (= dbh 0) (= tl 0) (= cl 0) (> depth 16)) (return #f))
+    (let-view ([(ss sn) (bytes-slice schema)] [(ts tn) (bytes-slice table)] [(cs cn) (bytes-slice col)])
+      (let ([sm (min sl sn)] [tm (min tl tn)] [cm (min cl cn)])
+        (let-view ([s (sub-slice ss 0 sm)] [t (sub-slice ts 0 tm)] [c (sub-slice cs 0 cm)])
+         (let ([rowid (!= (rowid-name-bit c cm (bytes-empty) (span-sql 0 cm)) 0)])
+          (when (slice-match-ci t tm
+                  [("sqlite_master" "sqlite_schema" "sqlite_temp_master" "sqlite_temp_schema") #t]
+                  [else #f])
+            (return (not (or (and rowid (not explicit))
+                             (slice-match-ci c cm [("type" "name" "tbl_name" "rootpage" "sql") #t] [else #f])))))
+          (var [res : RtResolvedObj (rt-resolved-none 0)])
+          (var [owner : Bytes (bytes-empty)])
+          (let-view ([(xs xn) (rt-handle-mut-view #:types (RtConn) dbh)])
+            (when (> xn 0)
+              (let-view #:mut ([db (slice-at xs 0)])
+                (set! res (rt-db-resolve-table-or-view! db (> sm 0) s sm t tm))
+                (set! owner (rt-view-owner db (field res is-temp) (field res att-idx))))))
+          (with-view ([tmo res -> tm])
+            (match tmo
+              [(TmSome tsh)
+               (let-view ([meta (shared-deref tsh)])
+                 (with-view ([ow meta -> owner])
+                   (return (and (< (sql-table-column ow c cm) 0)
+                                (or explicit (not rowid) (!= (field (field ow layout) without-rowid) 0))))))]
+              [(TmNone) (void)]))
+          (when (!= (field res kind) 2) (return #f))
+          (var [body : Bytes (bytes-empty)])
+          (with-view ([snap res -> cat])
+            (match snap
+              [(CatSome csh)
+               (let-view ([cat (shared-deref csh)])
+                 (with-view ([views cat -> views])
+                   (with-view ([entries views -> entries])
+                     (let-view ([(vs vn) (vec-slice entries)])
+                       (let ([slot (zext u64 (field res view-slot))])
+                         (when (< slot vn)
+                           (let-view ([entry (slice-at vs slot)] [view (shared-deref entry)])
+                             (with-view ([cols view -> columns] [sql view -> body-sql])
+                               (let-view ([(names count) (vec-slice cols)])
+                                 (when (> count 0)
+                                   (for-index ([i count])
+                                     (let-view ([name (slice-at names i)])
+                                       (when (schema-identifier=? name c cm) (return #f))))
+                                   (return #t)))
+                               (set! body (schema-contents sql))))))))))]
+              [(CatNone) (void)]))
+          (let-view ([(p len) (bytes-slice body)])
+            (handle (sql-select-lacks? p len c cm)
+              [(LacksColumn inner name column exp)
+               (if (> (bytes-len inner) 0)
+                   (rt-lacks-column-in? dbh inner name column (+ depth 1) exp)
+                   (rt-lacks-column-in? dbh owner name column (+ depth 1) exp))]))))))))
+
+(define-fn (rt-lacks-column? [dbh : u64] [schema : (Ref Bytes)] [table : (Ref Bytes)]
+                             [col : (Ref Bytes)] [explicit : bool]) -> bool
+  (rt-lacks-column-in? dbh schema table col 0 explicit))
 
 ;; ============================================================================
 ;; Connection Allocation & Destruction

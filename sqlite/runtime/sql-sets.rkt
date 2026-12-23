@@ -5,7 +5,7 @@
 (require bedrock/std/vec bedrock/std/hashmap "../common/bytes.rkt" "../format/log-index.rkt"
          "volcano-expr.rkt" "sql-rows.rkt")
 
-(provide SqlRowids sql-rowids-new sql-rowids-insert!
+(provide SqlRowids sql-rowids-new sql-rowids-insert! sql-rowids-has?
          SqlUniqueKeys sql-unique-keys-new sql-duplicate-key!
          SqlBuckets sql-buckets-new sql-bucket-add! sql-bucket-next!
          SqlRowSet sql-rowset-new sql-rowset-rules sql-rowset-one sql-rowset-key! sql-rowset-finish!
@@ -24,6 +24,12 @@
       (hashmap-insert! seen id one
         (lambda ([k : (Ref i64)]) (hash-i64 k))
         (lambda ([a : (Ref i64)] [b : (Ref i64)]) (eq-i64 a b))))))
+
+(define-fn (sql-rowids-has? [set : (Ref SqlRowids)] [id : i64]) -> bool #:inline always
+  (with-view ([seen set -> seen])
+    (hashmap-contains? seen id
+      (lambda ([k : (Ref i64)]) (hash-i64 k))
+      (lambda ([a : (Ref i64)] [b : (Ref i64)]) (eq-i64 a b)))))
 
 ;; Use a packed log for UNIQUE keys. Its directory stores offsets so that
 ;; growing the log never invalidates a key. Prefixing each entry with the

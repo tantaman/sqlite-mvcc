@@ -464,6 +464,8 @@
               '()
               (let ([head (car lst)] [args (cdr lst)])
                 (case (and (identifier? head) (syntax-e head))
+                  [(field)
+                   (list 'field (expand-ix (car args) ctx) (syntax-e (cadr args)))]
                   [(sizeof)
                    (list 'sizeof (expand-type (car args) ctx))]
                   [(zext sext trunc)
@@ -950,12 +952,15 @@
      (define bind-stxs (or (syntax->list (car rest-after-lbl)) '()))
      (define-values (bs loop-ctx0) (expand-let-bindings bind-stxs #f ctx))
      (define loop-ctx (ectx-add-loop-label loop-ctx0 lbl))
-     (define-values (inv-part rest-body)
-       (if (and (>= (length (cdr rest-after-lbl)) 2) (kw=? (cadr rest-after-lbl) '#:invariant))
-           (values (list '#:invariant (expand-ip (caddr rest-after-lbl) loop-ctx))
-                   (cdddr rest-after-lbl))
-           (values '() (cdr rest-after-lbl))))
-     `(loop ,@(if lbl (list lbl) '()) ,bs ,@inv-part ,@(expand-body rest-body loop-ctx))]
+     (define-values (clause-part rest-body)
+       (let loop ([xs (cdr rest-after-lbl)] [acc '()])
+         (cond
+           [(and (>= (length xs) 2) (kw=? (car xs) '#:invariant))
+            (loop (cddr xs) (append acc (list '#:invariant (expand-ip (cadr xs) loop-ctx))))]
+           [(and (>= (length xs) 2) (kw=? (car xs) '#:decreases))
+            (loop (cddr xs) (append acc (list '#:decreases (expand-ix (cadr xs) loop-ctx))))]
+           [else (values acc xs)])))
+     `(loop ,@(if lbl (list lbl) '()) ,bs ,@clause-part ,@(expand-body rest-body loop-ctx))]
     [(while)
      (define-values (lbl rest1)
        (if (and (>= (length args) 2) (kw=? (car args) '#:label))
@@ -963,12 +968,15 @@
            (values #f args)))
      (define cond-d (expand-expr (car rest1) ctx))
      (define loop-ctx (ectx-add-loop-label ctx lbl))
-     (define-values (inv-part rest-body)
-       (if (and (>= (length (cdr rest1)) 2) (kw=? (cadr rest1) '#:invariant))
-           (values (list '#:invariant (expand-ip (caddr rest1) loop-ctx))
-                   (cdddr rest1))
-           (values '() (cdr rest1))))
-     `(while ,@(if lbl (list '#:label lbl) '()) ,cond-d ,@inv-part ,@(expand-body rest-body loop-ctx))]
+     (define-values (clause-part rest-body)
+       (let loop ([xs (cdr rest1)] [acc '()])
+         (cond
+           [(and (>= (length xs) 2) (kw=? (car xs) '#:invariant))
+            (loop (cddr xs) (append acc (list '#:invariant (expand-ip (cadr xs) loop-ctx))))]
+           [(and (>= (length xs) 2) (kw=? (car xs) '#:decreases))
+            (loop (cddr xs) (append acc (list '#:decreases (expand-ix (cadr xs) loop-ctx))))]
+           [else (values acc xs)])))
+     `(while ,@(if lbl (list '#:label lbl) '()) ,cond-d ,@clause-part ,@(expand-body rest-body loop-ctx))]
     [(recur continue break)
      (define-values (lbl-part arg-stxs)
        (cond
@@ -1190,24 +1198,35 @@
   (case head
     [(define-struct)
      (define name (syntax-e (cadr lst)))
-     (let loop ([xs (cddr lst)] [opts '()])
+     (let loop ([xs (cddr lst)] [opts '()] [inv-stx #f])
        (cond
-         [(null? xs) `(define-struct ,name ,@(reverse opts))]
+         [(null? xs)
+          (define inv-part (if inv-stx (list '#:invariant (expand-ip inv-stx ctx)) '()))
+          `(define-struct ,name ,@(reverse opts) ,@inv-part)]
          [(kw=? (car xs) '#:layout)
-          (loop (cddr xs) (cons (syntax-e (cadr xs)) (cons '#:layout opts)))]
+          (loop (cddr xs) (cons (syntax-e (cadr xs)) (cons '#:layout opts)) inv-stx)]
          [(kw=? (car xs) '#:forall)
-          (loop (cddr xs) (cons (map syntax-e (syntax->list (cadr xs))) (cons '#:forall opts)))]
+          (loop (cddr xs) (cons (map syntax-e (syntax->list (cadr xs))) (cons '#:forall opts)) inv-stx)]
          [(kw=? (car xs) '#:drop)
           (record-implicit-dep! (cadr xs) state)
-          (loop (cddr xs) (cons (syntax-e (cadr xs)) (cons '#:drop opts)))]
+          (loop (cddr xs) (cons (syntax-e (cadr xs)) (cons '#:drop opts)) inv-stx)]
          [(kw=? (car xs) '#:send)
-          (loop (cdr xs) (cons '#:send opts))]
+          (loop (cdr xs) (cons '#:send opts) inv-stx)]
          [(kw=? (car xs) '#:static-zero)
-          (loop (cdr xs) (cons '#:static-zero opts))]
+          (loop (cdr xs) (cons '#:static-zero opts) inv-stx)]
          [(kw=? (car xs) '#:align)
-          (loop (cddr xs) (cons (syntax->datum (cadr xs)) (cons '#:align opts)))]
+          (loop (cddr xs) (cons (syntax->datum (cadr xs)) (cons '#:align opts)) inv-stx)]
+         [(kw=? (car xs) '#:invariant)
+          (loop (cddr xs) opts (cadr xs))]
          [else
-          `(define-struct ,name ,@(reverse opts) ,@(map (lambda (f) (expand-field-stx f ctx)) xs))]))]
+          (define inv-ctx
+            (for/fold ([ic ctx]) ([f (in-list xs)])
+              (define fl (syntax->list f))
+              (if (and fl (pair? fl) (identifier? (car fl)))
+                  (ectx-bind-local-exact ic (car fl))
+                  ic)))
+          (define inv-part (if inv-stx (list '#:invariant (expand-ip inv-stx inv-ctx)) '()))
+          `(define-struct ,name ,@(reverse opts) ,@inv-part ,@(map (lambda (f) (expand-field-stx f ctx)) xs))]))]
 
     [(define-union)
      (define name (syntax-e (cadr lst)))
@@ -1244,6 +1263,8 @@
               [(null? xs) (reverse acc)]
               [(sym=? (car xs) '->)
                (loop (cddr xs) (cons (expand-type (cadr xs) pctx) (cons '-> acc)))]
+              [(kw=? (car xs) '#:requires)
+               (loop (cddr xs) (cons (expand-ip (cadr xs) pctx) (cons '#:requires acc)))]
               [else (loop (cdr xs) (cons (syntax->datum (car xs)) acc))])))
         `(define-effect ,hdr-d ,@tail-d)])]
 
@@ -1327,6 +1348,8 @@
           (loop (cddr xs) (cons (map syntax-e es) (cons '#:effects clauses)))]
          [(kw=? (car xs) '#:requires)
           (loop (cddr xs) (cons (expand-ip (cadr xs) ctx3) (cons '#:requires clauses)))]
+         [(kw=? (car xs) '#:ensures)
+          (loop (cddr xs) (cons (expand-ip (cadr xs) out-ctx) (cons '#:ensures clauses)))]
          [(kw=? (car xs) '#:inline)
           (loop (cddr xs) (cons (syntax->datum (cadr xs)) (cons '#:inline clauses)))]
          [(kw=? (car xs) '#:cold)

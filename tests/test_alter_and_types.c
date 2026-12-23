@@ -1724,6 +1724,29 @@ static void test_concurrency_and_tsan_stress(void) {
     unlink(path); unlink("/tmp/test_rich_mt.db-shm");
 }
 
+/* Stored numbers follow the new column type, on STRICT tables too. */
+static void test_alter_number_type(void) {
+    printf("[13] ALTER COLUMN TYPE between INTEGER and REAL\n");
+    sqlite3 *db = NULL;
+    CHECK(sqlite3_open(":memory:", &db) == SQLITE_OK, "open db");
+    CHECK_OK(db,
+        "CREATE TABLE n(id INTEGER PRIMARY KEY, a INTEGER);"
+        "CREATE INDEX n_a ON n(a);"
+        "INSERT INTO n VALUES(1,5),(2,NULL),(3,'abc'),(4,x'01');"
+        "ALTER TABLE n ALTER COLUMN a TYPE REAL;", "INTEGER to REAL");
+    CHECK_ROWS(db, "SELECT typeof(a) FROM n ORDER BY id", "real;null;text;blob");
+    CHECK_ROWS(db, "SELECT id FROM n INDEXED BY n_a WHERE a=5", "1");
+    CHECK_OK(db, "INSERT INTO n VALUES(5,2.5);"
+                 "ALTER TABLE n ALTER COLUMN a TYPE INTEGER;", "REAL to INTEGER");
+    CHECK_ROWS(db, "SELECT typeof(a) FROM n ORDER BY id", "integer;null;text;blob;real");
+    CHECK_ROWS(db, "PRAGMA integrity_check", "ok");
+    CHECK_OK(db,
+        "CREATE TABLE s(a INTEGER) STRICT; INSERT INTO s VALUES(5);"
+        "ALTER TABLE s ALTER COLUMN a TYPE REAL;", "STRICT INTEGER to REAL");
+    CHECK_ROWS(db, "SELECT typeof(a), a FROM s", "real,5.0");
+    CHECK(sqlite3_close(db) == SQLITE_OK, "close db");
+}
+
 int main(void) {
     printf("=== Extended ALTER TABLE & Rich Types Suite ===\n");
     test_alter_drop_column();
@@ -1738,6 +1761,7 @@ int main(void) {
     test_cross_feature_matrix();
     test_edge_cases_and_adversarial();
     test_concurrency_and_tsan_stress();
+    test_alter_number_type();
     printf("===============================================\n");
     printf("Summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

@@ -200,6 +200,10 @@ racket tests/test-sqlite-sim.rkt --seeds 100000
 ./build/fuzz_diff --only-diff --seed 0x7a915e2 --diff-rounds 5000 --queries-per-round 64
 ```
 
+`make fuzz-seeds` runs twelve seeds of 150 databases each, four at a time, and CI does the same on Linux x64. Set `FUZZ_SEEDS="8 9 10"` to try others.
+
+When the engines disagree, the driver asks again before it reports a mismatch. It lists the difference as `excused` if SQLite gives our answer on plain copies of the tables, without indexes, constraints or its optimizer; if a sum agrees once rows with numbers beyond 1e15 are gone; or if a `UNION`, `INTERSECT` or `EXCEPT` differs only in `0` and `0.0`.
+
 The 30,000 workloads used the first command with seeds `0x77eda3`, `0x20261212`, `0x93b536ac`, and `0x5ead54e1`, and the second with `0x7a915e2`, `0xcab22178`, `0x38a11ce`, and `0x4f8dd90a`.
 
 ## Hybrid Search Benchmarks & Feature Torture Suites

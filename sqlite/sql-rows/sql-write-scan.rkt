@@ -56,10 +56,8 @@
   (handle
     (tx-get-span tx (field tm table-id) id)
     [(EmitValSpan buf off len)
-     (let ([cap (bytes-len buf)])
-       (unless (and (<= off cap) (<= len (- cap off))
-                    (= (bv-decode-table-row! tm id buf off len mask #t row) 0))
-         (perform Corrupt)))]))
+     (unless (= (bv-decode-table-row! tm id buf off len mask #t row) 0)
+       (perform Corrupt))]))
 
 (define-fn (sql-write-point-pk! [tx : (Mut TxState)] [tm : (Ref BvTableMeta)]
                                 [pk : (Ref Bytes)] [mask : u64] [row : (Mut BvRowBuf)]) -> bool
@@ -69,13 +67,11 @@
     (handle
       (tx-idx-get-span tx (zext u32 cid) pk)
       [(KEmitValSpan buf off len)
-       (let ([cap (bytes-len buf)])
-         (unless (and (<= off cap) (<= len (- cap off))
-                      (= (bv-decode-table-row! tm 0 buf off len mask #t row) 0))
-           (perform Corrupt))
-         (with-view #:mut ([rpk row -> pk])
-           (bytes-clear! rpk)
-           (bytes-append! rpk pk)))])))
+       (unless (= (bv-decode-table-row! tm 0 buf off len mask #t row) 0)
+         (perform Corrupt))
+       (with-view #:mut ([rpk row -> pk])
+         (bytes-clear! rpk)
+         (bytes-append! rpk pk))])))
 
 ;; A trigger can move the private log or replace the same record. Publish
 ;; the entire decoded row, including ALTER defaults, before releasing it
@@ -139,12 +135,10 @@
                           (tx-table-cursor-next-batch! tc 256)
                           [(EmitKvSpan id src off len)
                            (when (= rc 0)
-                             (let ([cap (bytes-len src)])
-                               (set! rc
-                                 (if (and (<= off cap) (<= len (- cap off))
-                                          (= 0 (bv-decode-table-row! table id src off len mask #t row)))
-                                     (perform WriteRow row)
-                                     -11))))])])
+                             (set! rc
+                               (if (= 0 (bv-decode-table-row! table id src off len mask #t row))
+                                   (perform WriteRow row)
+                                   -11)))])])
                    (if (= count 0) -1 (recur)))])))
           (with-view #:mut ([ic cur -> icur])
             (loop ()
@@ -159,13 +153,11 @@
                           (tx-index-cursor-next-kv! ic 256)
                           [(KEmitKvSpan kbuf koff klen vbuf voff vlen)
                            (when (= rc 0)
-                             (let ([vcap (bytes-len vbuf)])
-                               (set! rc
-                                 (if (and (<= voff vcap) (<= vlen (- vcap voff))
-                                          (= 0 (bv-decode-table-row! table 0 vbuf voff vlen mask #t row))
-                                          (bv-rowbuf-set-pk-slice! row kbuf koff klen))
-                                     (perform WriteRow row)
-                                     -11))))])])
+                             (set! rc
+                               (if (and (= 0 (bv-decode-table-row! table 0 vbuf voff vlen mask #t row))
+                                        (bv-rowbuf-set-pk-slice! row kbuf koff klen))
+                                   (perform WriteRow row)
+                                   -11)))])])
                    (if (= count 0) -1 (recur)))])))))))
 
 (define-fn (sql-snapshot-target? [rows : (Ref SqlWriteRows)] [table : (Ref BvTableMeta)]) -> bool
@@ -203,12 +195,10 @@
                 (tx-table-cursor-scan! tc)
                 [(ScanKvSpan id src off len)
                  (set-field! view id id)
-                 (let ([cap (bytes-len src)])
-                   (set! rc
-                     (if (and (<= off cap) (<= len (- cap off))
-                              (= 0 (bv-decode-table-row! table id src off len mask #t row))
-                              (sql-write-publish! view row))
-                         1 -11)))
+                 (set! rc
+                   (if (and (= 0 (bv-decode-table-row! table id src off len mask #t row))
+                            (sql-write-publish! view row))
+                       1 -11))
                  #f])))
           (with-view #:mut ([ic cur -> icur])
             (ignore
@@ -216,12 +206,10 @@
                 (tx-index-cursor-scan-kv! ic)
                 [(KScanKvSpan kbuf koff klen vbuf voff vlen)
                  (set-field! view id 0)
-                 (let ([vcap (bytes-len vbuf)])
-                   (set! rc
-                     (if (and (<= voff vcap) (<= vlen (- vcap voff))
-                              (= 0 (bv-decode-table-row! table 0 vbuf voff vlen mask #t row))
-                              (bv-rowbuf-set-pk-slice! row kbuf koff klen)
-                              (sql-write-publish! view row))
-                         1 -11)))
+                 (set! rc
+                   (if (and (= 0 (bv-decode-table-row! table 0 vbuf voff vlen mask #t row))
+                            (bv-rowbuf-set-pk-slice! row kbuf koff klen)
+                            (sql-write-publish! view row))
+                       1 -11))
                  #f])))))
     (if (= (sqlite_io_peek_page_err) 0) rc -1)))

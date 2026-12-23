@@ -937,6 +937,373 @@ static int test_8_without_rowid_structural_diff(void) {
     return 0;
 }
 
+/* =========================================================================
+ * Test 9: USE / RESET / PROMOTE / MERGE BRANCH vs a transaction another connection
+ *         already has open, on :memory:, a local file and object storage.
+ *
+ * A write transaction may only commit onto a root that descends from its snapshot. Each case
+ * opens one on `c2`, replaces the root from `c1`, and requires the commit to fail with
+ * DB_CONFLICT and leave nothing behind, then requires the retry to succeed.
+ * (tests/test_multiprocess.c Test 8 covers a transaction open in another process.)
+ * ========================================================================= */
+#define T9_FILE "/tmp/br_t9.db"
+
+typedef struct T9Op {
+    const char *sql;
+    int main_writes;     /* commits on main between the fork and the open transaction */
+    int64_t bal1_after;  /* acct[1].bal once `sql` has run */
+} T9Op;
+
+static const T9Op T9_OPS[] = {
+    { "RESET BRANCH main TO SNAPSHOT s0",   3, 100 },  /* back to a lower commit number */
+    { "USE BRANCH b",                       3, 500 },
+    { "PROMOTE BRANCH b TO main FORCE",     3, 500 },
+    { "PROMOTE BRANCH b TO main",           0, 500 },
+    { "MERGE BRANCH b INTO main",           0, 500 },  /* fast-forward, so a promote */
+};
+#define T9_NOPS (int)(sizeof(T9_OPS) / sizeof(T9_OPS[0]))
+
+static void t9_unlink_file(void) {
+    unlink(T9_FILE);
+    unlink(T9_FILE "-shm");
+}
+
+/* backend: 0 = :memory:, 1 = local file, 2 = object storage (a fresh database each time). */
+static const char *t9_uri(int backend, char *buf, size_t cap) {
+    static int seq = 0;
+    if (backend == 0) return ":memory:";
+    if (backend == 1) { t9_unlink_file(); return T9_FILE; }
+    snprintf(buf, cap, "mem://br_t9_%d/app", seq++);
+    return buf;
+}
+
+/* main: acct = (1,100),(2,200) at snapshot s0; branch b has acct[1] = 500; main then moves
+ * acct[1] to 999 when `main_writes` > 0. */
+static int t9_seed(db_conn *c, int main_writes) {
+    if (!conn_exec_ok(c, "CREATE TABLE acct (id INTEGER PRIMARY KEY, bal INT)")) return 0;
+    if (!conn_exec_ok(c, "CREATE INDEX acct_bal ON acct(bal)")) return 0;
+    if (!conn_exec_ok(c, "INSERT INTO acct VALUES (1, 100), (2, 200)")) return 0;
+    if (!conn_exec_ok(c, "CREATE SNAPSHOT s0")) return 0;
+    if (!conn_exec_ok(c, "CREATE BRANCH b")) return 0;
+    if (!conn_exec_ok(c, "USE BRANCH b")) return 0;
+    if (!conn_exec_ok(c, "UPDATE acct SET bal = 500 WHERE id = 1")) return 0;
+    if (!conn_exec_ok(c, "USE BRANCH main")) return 0;
+    for (int i = 0; i < main_writes; i++) {
+        if (!conn_exec_ok(c, "UPDATE acct SET bal = 999 WHERE id = 1")) return 0;
+    }
+    return 1;
+}
+
+static int t9_open(int backend, int main_writes, db_engine **eng, db_conn **c1, db_conn **c2) {
+    char ub[64];
+    const char *uri = t9_uri(backend, ub, sizeof(ub));
+    if (db_engine_open(uri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, eng) != DB_OK) return 0;
+    if (db_conn_open(*eng, NULL, c1) != DB_OK || db_conn_open(*eng, NULL, c2) != DB_OK) return 0;
+    return t9_seed(*c1, main_writes);
+}
+
+static int test_9_branch_ops_fence_open_transactions(void) {
+    printf("[Test 9] Branch switch/reset/promote/merge fence other connections' open transactions...\n");
+    static const char *BACKENDS[] = { ":memory:", "file", "mem://" };
+    /* Writes a value read from another row, writes blind, and stages DDL only. */
+    static const char *WRITES[] = {
+        "UPDATE acct SET bal = (SELECT bal FROM acct WHERE id = 1) WHERE id = 2",
+        "INSERT INTO acct VALUES (3, 300)",
+        "CREATE TABLE extra (x INT)",
+    };
+    const char *q1 = "SELECT bal FROM acct WHERE id = 1";
+    const char *q2 = "SELECT bal FROM acct WHERE id = 2";
+    const char *qn = "SELECT (SELECT count(*) FROM acct) * 10 + "
+                     "(SELECT count(*) FROM sqlite_master WHERE name = 'extra')";
+    int64_t v = 0;
+
+    for (int be = 0; be < 3; be++) {
+        for (int oi = 0; oi < T9_NOPS; oi++) {
+            const T9Op *op = &T9_OPS[oi];
+            for (int w = 0; w < 3; w++) {
+                db_engine *eng = NULL;
+                db_conn *c1 = NULL, *c2 = NULL;
+                REQUIRE(t9_open(be, op->main_writes, &eng, &c1, &c2), "[%s] setup", BACKENDS[be]);
+
+                REQUIRE(db_begin(c2, DB_READ_WRITE) == DB_OK, "begin");
+                REQUIRE(conn_exec_ok(c2, WRITES[w]), "stage write %d", w);
+                REQUIRE(conn_exec_ok(c1, op->sql), "[%s] %s", BACKENDS[be], op->sql);
+                int rc = db_commit(c2);
+                REQUIRE(rc == DB_CONFLICT, "[%s] write %d open across `%s`: expected DB_CONFLICT, got %d",
+                        BACKENDS[be], w, op->sql, rc);
+
+                REQUIRE(conn_query_i64(c1, q1, &v) && v == op->bal1_after,
+                        "[%s] %s: acct[1] = %" PRId64, BACKENDS[be], op->sql, v);
+                REQUIRE(conn_query_i64(c1, q2, &v) && v == 200,
+                        "[%s] %s: acct[2] = %" PRId64, BACKENDS[be], op->sql, v);
+                REQUIRE(conn_query_i64(c1, qn, &v) && v == 20,
+                        "[%s] %s: aborted write %d left rows or tables (%" PRId64 ")",
+                        BACKENDS[be], op->sql, w, v);
+
+                /* The retry runs against the new root and commits. */
+                REQUIRE(db_begin(c2, DB_READ_WRITE) == DB_OK, "begin retry");
+                REQUIRE(conn_exec_ok(c2, WRITES[w]), "retry write %d", w);
+                rc = db_commit(c2);
+                REQUIRE(rc == DB_OK, "[%s] retry after `%s`: got %d", BACKENDS[be], op->sql, rc);
+                REQUIRE(conn_query_i64(c1, q2, &v) && v == (w == 0 ? op->bal1_after : 200),
+                        "[%s] %s: acct[2] after retry = %" PRId64, BACKENDS[be], op->sql, v);
+
+                db_conn_close(c2); db_conn_close(c1); db_engine_close(eng);
+            }
+        }
+
+        /* A reader keeps its snapshot across a switch, and a switch does not disturb
+         * transactions that begin after it. */
+        db_engine *eng = NULL;
+        db_conn *c1 = NULL, *c2 = NULL;
+        REQUIRE(t9_open(be, 3, &eng, &c1, &c2), "[%s] setup", BACKENDS[be]);
+        REQUIRE(db_begin(c2, DB_READ_ONLY) == DB_OK, "begin reader");
+        REQUIRE(conn_query_i64(c2, q1, &v) && v == 999, "reader before switch: %" PRId64, v);
+        REQUIRE(conn_exec_ok(c1, "USE BRANCH b"), "use b");
+        REQUIRE(conn_query_i64(c2, q1, &v) && v == 999, "reader after switch: %" PRId64, v);
+        REQUIRE(db_commit(c2) == DB_OK, "[%s] reader commit", BACKENDS[be]);
+
+        REQUIRE(db_begin(c2, DB_READ_WRITE) == DB_OK, "begin on b");
+        REQUIRE(conn_exec_ok(c2, WRITES[0]), "write on b");
+        REQUIRE(conn_exec_ok(c1, WRITES[1]), "disjoint write on b");
+        REQUIRE(db_commit(c2) == DB_OK, "[%s] disjoint transactions on b", BACKENDS[be]);
+        REQUIRE(conn_query_i64(c1, q2, &v) && v == 500, "b acct[2] = %" PRId64, v);
+        REQUIRE(conn_exec_ok(c1, "USE BRANCH main"), "use main");
+        REQUIRE(conn_query_i64(c1, q2, &v) && v == 200, "main acct[2] = %" PRId64, v);
+        REQUIRE(conn_query_i64(c1, "SELECT count(*) FROM acct", &v) && v == 2, "main rows = %" PRId64, v);
+        db_conn_close(c2); db_conn_close(c1); db_engine_close(eng);
+    }
+
+    t9_unlink_file();
+    printf("  PASS Test 9\n");
+    return 0;
+}
+
+/* =========================================================================
+ * Test 10: A USE BRANCH that fails while loading the target leaves the engine on its
+ *          old branch, including the head object its next commit is written to.
+ * ========================================================================= */
+typedef struct T10Store {
+    void *mem;
+    const db_object_store_ops *ops;
+    int fail_segments;
+    int injected;
+} T10Store;
+
+static int t10_get_range(void *ctx, const char *key, uint64_t off, uint64_t len,
+                         db_obj_complete_cb cb, void *cb_ctx) {
+    T10Store *s = (T10Store *)ctx;
+    if (s->fail_segments && strstr(key, "seg")) { s->injected++; return -1; }
+    return s->ops->get_range_async(s->mem, key, off, len, cb, cb_ctx);
+}
+static int t10_get_head(void *ctx, const char *key, db_obj_complete_cb cb, void *cb_ctx) {
+    T10Store *s = (T10Store *)ctx;
+    return s->ops->get_head_async(s->mem, key, cb, cb_ctx);
+}
+static int t10_put(void *ctx, const char *key, const uint8_t *data, uint64_t len,
+                   db_obj_complete_cb cb, void *cb_ctx) {
+    T10Store *s = (T10Store *)ctx;
+    return s->ops->put_async(s->mem, key, data, len, cb, cb_ctx);
+}
+static int t10_put_cas(void *ctx, const char *key, const char *etag, uint64_t etag_len,
+                       const uint8_t *data, uint64_t len, db_obj_complete_cb cb, void *cb_ctx) {
+    T10Store *s = (T10Store *)ctx;
+    return s->ops->put_cas_async(s->mem, key, etag, etag_len, data, len, cb, cb_ctx);
+}
+static int t10_delete(void *ctx, const char *key, db_obj_complete_cb cb, void *cb_ctx) {
+    T10Store *s = (T10Store *)ctx;
+    return s->ops->delete_async(s->mem, key, cb, cb_ctx);
+}
+
+static int test_10_failed_switch_stays_on_old_branch(void) {
+    printf("[Test 10] USE BRANCH that fails to load leaves the engine on its old branch...\n");
+    static const db_object_store_ops FAULTY = {
+        .get_range_async = t10_get_range, .get_head_async = t10_get_head, .put_async = t10_put,
+        .put_cas_async = t10_put_cas, .delete_async = t10_delete,
+    };
+    T10Store store = { 0 };
+    store.mem = db_object_store_mem_create(0, &store.ops);
+    REQUIRE(store.mem != NULL, "mem store");
+
+    db_engine *em = NULL, *eb = NULL;
+    db_conn *c1 = NULL, *c2 = NULL, *cb = NULL;
+    REQUIRE(db_engine_open_object_ex("br_t10", &FAULTY, &store, 0, NULL, 0, 4, DB_REF_BRANCH, "main",
+                                     SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &em) == DB_OK, "open main");
+    REQUIRE(db_conn_open(em, NULL, &c1) == DB_OK && db_conn_open(em, NULL, &c2) == DB_OK, "conns main");
+    REQUIRE(conn_exec_ok(c1, "CREATE TABLE acct (id INTEGER PRIMARY KEY, bal INT, pad TEXT)"), "create");
+    REQUIRE(conn_exec_ok(c1, "INSERT INTO acct VALUES (1, 100, ''), (2, 200, '')"), "seed");
+    REQUIRE(conn_exec_ok(c1, "CREATE BRANCH b"), "fork b");
+
+    /* Grow b past an inline delta from another engine, so switching to it must fetch a segment. */
+    REQUIRE(db_engine_open_object_ex("br_t10", &FAULTY, &store, 0, NULL, 0, 4, DB_REF_BRANCH, "b",
+                                     SQLITE_OPEN_READWRITE, &eb) == DB_OK, "open b");
+    REQUIRE(db_conn_open(eb, NULL, &cb) == DB_OK, "conn b");
+    REQUIRE(conn_exec_ok(cb, "WITH RECURSIVE n(i) AS (SELECT 10 UNION ALL SELECT i + 1 FROM n WHERE i < 409) "
+                             "INSERT INTO acct SELECT i, i, 'padding-padding-padding-' || i FROM n"), "grow b");
+
+    REQUIRE(db_begin(c2, DB_READ_WRITE) == DB_OK, "begin on main");
+    REQUIRE(conn_exec_ok(c2, "INSERT INTO acct VALUES (3, 300, '')"), "stage on main");
+
+    store.fail_segments = 1;
+    REQUIRE(db_exec(c1, "USE BRANCH b", NULL) != DB_OK && store.injected > 0,
+            "switch must fail on the injected segment error (injected=%d)", store.injected);
+    store.fail_segments = 0;
+
+    char cur[64] = {0};
+    int64_t v = 0;
+    REQUIRE(conn_query_text(c1, "SELECT name FROM db_branches() WHERE is_current = 1", cur, sizeof(cur)) &&
+            strcmp(cur, "main") == 0, "current branch after failed switch: %s", cur);
+    int rc = db_commit(c2);
+    REQUIRE(rc == DB_OK, "the engine never left main, so this commit is valid: got %d", rc);
+    REQUIRE(conn_query_i64(c1, "SELECT count(*) FROM acct", &v) && v == 3, "main rows: %" PRId64, v);
+    REQUIRE(db_engine_sync_remote(eb, NULL) == DB_OK, "sync b");
+    REQUIRE(conn_query_i64(cb, "SELECT count(*) FROM acct WHERE id = 3", &v) && v == 0,
+            "main's commit was written to b");
+
+    REQUIRE(conn_exec_ok(c1, "USE BRANCH b"), "switch once the store recovers");
+    REQUIRE(conn_query_i64(c1, "SELECT count(*) FROM acct", &v) && v == 402, "b rows: %" PRId64, v);
+    REQUIRE(conn_exec_ok(c1, "USE BRANCH main"), "switch back");
+    REQUIRE(conn_query_i64(c1, "SELECT count(*) FROM acct", &v) && v == 3, "main rows: %" PRId64, v);
+
+    db_conn_close(cb); db_engine_close(eb);
+    db_conn_close(c2); db_conn_close(c1); db_engine_close(em);
+    db_object_store_mem_destroy(store.mem);
+    printf("  PASS Test 10\n");
+    return 0;
+}
+
+/* =========================================================================
+ * Test 11: Sync-vs-switch lineage race and Tier-3 deferred-flush branch ops
+ *
+ * (a) `db_engine_sync_remote` racing with `USE BRANCH b` during `GET meta/head`
+ *     must not overwrite `b` with `main`'s head once the GET completes.
+ * (b) On a Tier-3 deferred-flush engine (`flush_ms > 0`), SQL `RESET`/`PROMOTE`
+ *     and `USE BRANCH` must flush dirty RAM commits, install the new root under
+ *     a fresh lineage, and fence open write transactions.
+ * ========================================================================= */
+typedef struct T11Store {
+    void *mem;
+    const db_object_store_ops *ops;
+    int arm_switch;
+    int fired;
+    db_conn *c_switch;
+} T11Store;
+
+static int t11_get_range(void *ctx, const char *key, uint64_t off, uint64_t len,
+                         db_obj_complete_cb cb, void *cb_ctx) {
+    T11Store *s = (T11Store *)ctx;
+    return s->ops->get_range_async(s->mem, key, off, len, cb, cb_ctx);
+}
+static int t11_get_head(void *ctx, const char *key, db_obj_complete_cb cb, void *cb_ctx) {
+    T11Store *s = (T11Store *)ctx;
+    if (s->arm_switch && strcmp(key, "br_t11/meta/head") == 0) {
+        s->arm_switch = 0;
+        s->fired = 1;
+        if (db_exec(s->c_switch, "USE BRANCH b", NULL) != DB_OK) return -1;
+    }
+    return s->ops->get_head_async(s->mem, key, cb, cb_ctx);
+}
+static int t11_put(void *ctx, const char *key, const uint8_t *data, uint64_t len,
+                   db_obj_complete_cb cb, void *cb_ctx) {
+    T11Store *s = (T11Store *)ctx;
+    return s->ops->put_async(s->mem, key, data, len, cb, cb_ctx);
+}
+static int t11_put_cas(void *ctx, const char *key, const char *etag, uint64_t etag_len,
+                       const uint8_t *data, uint64_t len, db_obj_complete_cb cb, void *cb_ctx) {
+    T11Store *s = (T11Store *)ctx;
+    return s->ops->put_cas_async(s->mem, key, etag, etag_len, data, len, cb, cb_ctx);
+}
+static int t11_delete(void *ctx, const char *key, db_obj_complete_cb cb, void *cb_ctx) {
+    T11Store *s = (T11Store *)ctx;
+    return s->ops->delete_async(s->mem, key, cb, cb_ctx);
+}
+
+static int test_11_sync_race_and_deferred_flush_fencing(void) {
+    printf("[Test 11] Remote sync vs USE BRANCH race and Tier-3 deferred-flush fencing...\n");
+    /* (a) USE BRANCH completing mid-GET during db_engine_sync_remote */
+    static const db_object_store_ops HOOKED = {
+        .get_range_async = t11_get_range, .get_head_async = t11_get_head, .put_async = t11_put,
+        .put_cas_async = t11_put_cas, .delete_async = t11_delete,
+    };
+    T11Store store = { 0 };
+    store.mem = db_object_store_mem_create(0, &store.ops);
+    REQUIRE(store.mem != NULL, "mem store");
+
+    db_engine *e1 = NULL, *e2 = NULL;
+    db_conn *c1 = NULL, *c2 = NULL;
+    REQUIRE(db_engine_open_object_ex("br_t11", &HOOKED, &store, 0, NULL, 0, 4, DB_REF_BRANCH, "main",
+                                     SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &e1) == DB_OK, "open e1");
+    REQUIRE(db_conn_open(e1, NULL, &c1) == DB_OK, "conn c1");
+    REQUIRE(conn_exec_ok(c1, "CREATE TABLE acct (id INTEGER PRIMARY KEY, bal INT)"), "create");
+    REQUIRE(conn_exec_ok(c1, "INSERT INTO acct VALUES (1, 100)"), "seed");
+    REQUIRE(conn_exec_ok(c1, "CREATE BRANCH b"), "fork b");
+
+    REQUIRE(db_engine_open_object_ex("br_t11", &HOOKED, &store, 0, NULL, 0, 4, DB_REF_BRANCH, "main",
+                                     SQLITE_OPEN_READWRITE, &e2) == DB_OK, "open e2");
+    REQUIRE(db_conn_open(e2, NULL, &c2) == DB_OK, "conn c2");
+    REQUIRE(conn_exec_ok(c2, "UPDATE acct SET bal = 999 WHERE id = 1"), "advance main 1");
+    REQUIRE(conn_exec_ok(c2, "UPDATE acct SET bal = 999 WHERE id = 1"), "advance main 2");
+
+    store.c_switch = c1;
+    store.arm_switch = 1;
+    int updated = 0;
+    REQUIRE(db_engine_sync_remote(e1, &updated) == DB_OK && store.fired == 1,
+            "sync_remote with mid-GET switch");
+    REQUIRE(updated == 0, "stale main head must not apply over switched branch b (updated=%d)", updated);
+
+    char cur[64] = {0};
+    int64_t v = 0;
+    REQUIRE(conn_query_text(c1, "SELECT name FROM db_branches() WHERE is_current = 1", cur, sizeof(cur)) &&
+            strcmp(cur, "b") == 0, "current branch must remain b: %s", cur);
+    REQUIRE(conn_query_i64(c1, "SELECT bal FROM acct WHERE id = 1", &v) && v == 100,
+            "branch b root was clobbered by main: bal=%" PRId64, v);
+    REQUIRE(conn_exec_ok(c1, "USE BRANCH main"), "switch back to main");
+    REQUIRE(conn_query_i64(c1, "SELECT bal FROM acct WHERE id = 1", &v) && v == 999,
+            "main bal=%" PRId64, v);
+
+    db_conn_close(c2); db_engine_close(e2);
+    db_conn_close(c1); db_engine_close(e1);
+    db_object_store_mem_destroy(store.mem);
+
+    /* (b) Tier-3 deferred flush (flush_ms=5000): RESET/PROMOTE/USE must flush and fence. */
+    db_engine *ed = NULL;
+    db_conn *d1 = NULL, *d2 = NULL;
+    REQUIRE(db_engine_open("mem://br_t11_def/app?flush_ms=5000",
+                           SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &ed) == DB_OK, "open deferred");
+    REQUIRE(db_conn_open(ed, NULL, &d1) == DB_OK && db_conn_open(ed, NULL, &d2) == DB_OK, "conns deferred");
+    REQUIRE(conn_exec_ok(d1, "CREATE TABLE acct (id INTEGER PRIMARY KEY, bal INT)"), "create def");
+    REQUIRE(conn_exec_ok(d1, "INSERT INTO acct VALUES (1, 100), (2, 200)"), "seed def");
+    REQUIRE(db_engine_flush(ed) == DB_OK, "flush seed");
+    REQUIRE(conn_exec_ok(d1, "CREATE SNAPSHOT s0"), "snap s0");
+    REQUIRE(conn_exec_ok(d1, "CREATE BRANCH b"), "branch b");
+
+    /* Unflushed deferred write on main, then open tx on d2, then RESET BRANCH main. */
+    REQUIRE(conn_exec_ok(d1, "UPDATE acct SET bal = 999 WHERE id = 1"), "deferred update main");
+    REQUIRE(db_begin(d2, DB_READ_WRITE) == DB_OK, "begin d2");
+    REQUIRE(conn_exec_ok(d2, "UPDATE acct SET bal = (SELECT bal FROM acct WHERE id = 1) WHERE id = 2"),
+            "stage d2");
+    REQUIRE(conn_exec_ok(d1, "RESET BRANCH main TO SNAPSHOT s0"), "reset main");
+    int rc = db_commit(d2);
+    REQUIRE(rc == DB_CONFLICT, "deferred-flush RESET must fence open writer: got %d", rc);
+    REQUIRE(conn_query_i64(d1, "SELECT bal FROM acct WHERE id = 1", &v) && v == 100,
+            "main[1] after reset: %" PRId64, v);
+    REQUIRE(conn_query_i64(d1, "SELECT bal FROM acct WHERE id = 2", &v) && v == 200,
+            "main[2] after reset: %" PRId64, v);
+
+    /* Deferred write on main, then USE BRANCH b must persist main's write before switching. */
+    REQUIRE(conn_exec_ok(d1, "UPDATE acct SET bal = 777 WHERE id = 1"), "deferred update before switch");
+    REQUIRE(conn_exec_ok(d1, "USE BRANCH b"), "switch to b");
+    REQUIRE(conn_query_i64(d1, "SELECT bal FROM acct WHERE id = 1", &v) && v == 100,
+            "b[1]=%" PRId64, v);
+    REQUIRE(conn_exec_ok(d1, "USE BRANCH main"), "switch back to main");
+    REQUIRE(conn_query_i64(d1, "SELECT bal FROM acct WHERE id = 1", &v) && v == 777,
+            "main's deferred write lost across USE BRANCH: bal=%" PRId64, v);
+
+    db_conn_close(d2); db_conn_close(d1); db_engine_close(ed);
+    printf("  PASS Test 11\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== MVCC SQLite Object-Storage Persistent Branching Test Suite ===\n");
     if (test_1_branch_lifecycle() != 0) return 1;
@@ -947,6 +1314,9 @@ int main(void) {
     if (test_6_branch_safe_compact_and_sweep() != 0) return 1;
     if (test_7_cache_sharing_and_concurrent_branches() != 0) return 1;
     if (test_8_without_rowid_structural_diff() != 0) return 1;
-    printf("\nALL 8 BRANCHING TESTS PASSED (failures=%d)!\n", g_failures);
+    if (test_9_branch_ops_fence_open_transactions() != 0) return 1;
+    if (test_10_failed_switch_stays_on_old_branch() != 0) return 1;
+    if (test_11_sync_race_and_deferred_flush_fencing() != 0) return 1;
+    printf("\nALL 11 BRANCHING TESTS PASSED (failures=%d)!\n", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

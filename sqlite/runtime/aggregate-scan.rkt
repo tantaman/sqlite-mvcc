@@ -6,6 +6,7 @@
 (require "../common/aggregate.rkt"
          "../common/bytes.rkt"
          "../storage/kbtree.rkt"
+         "record-layout.rkt"
          "volcano-expr.rkt")
 
 (provide ScanExtreme ScanAggregate IndexCorrupt IndexInterrupt SqlAggInterrupt
@@ -32,7 +33,8 @@
   [sum            : SqlSum]
   [constant       : BvCell]
   [minimum        : ScanExtreme]
-  [maximum        : ScanExtreme])
+  [maximum        : ScanExtreme]
+  [layouts        : RecordLayouts])
 
 (define-effect IndexCorrupt #:abort)
 (define-effect IndexInterrupt #:abort)
@@ -43,7 +45,8 @@
   (let ([empty (bv-cell-null)])
     (set-field! empty tag 0)
     (ScanAggregate -1 0 0 #f #f #f 0 #f #f 0 0 (sum-new) (bv-cell-null)
-                   (ScanExtreme empty (bytes-empty)) (ScanExtreme empty (bytes-empty)))))
+                   (ScanExtreme empty (bytes-empty)) (ScanExtreme empty (bytes-empty))
+                   (record-layouts-new))))
 
 (define-fn (take-extreme! [dst : (Mut ScanExtreme)] [v : BvCell] [want-max : bool]
                           [payload : (Ref Bytes)] [scratch : (Ref Bytes)]) -> Unit #:inline always
@@ -110,7 +113,27 @@
                (lambda ([p : (Ref (Slice u8 n))] [n : u64])
                  (if (and (<= off n) (<= len (- n off)))
                      (let-view ([rec (sub-slice p off len)])
-                       (let ([v (bv-decode-table-column! rec len off (zext u64 column) scratch)])
+                       (let* ([mask (record-column-mask column)]
+                              [steady (and (!= mask 0)
+                                           (with-view ([ls a -> layouts]) (record-layouts-steady? ls)))]
+                              [base (if steady
+                                        (with-view #:mut ([ls a -> layouts])
+                                          (record-locate! ls mask rec len))
+                                        NO_LAYOUT)]
+                              [c (with-view ([ls a -> layouts]) (record-column ls base (zext u64 column)))]
+                              [kind (field c kind)]
+                              [v (cond
+                                   [(= kind COLUMN_INT) (bv-cell-int (record-int rec len c))]
+                                   [(= kind COLUMN_REAL) (bv-cell-real (record-real rec len c))]
+                                   [(or (= kind COLUMN_NULL) (and (!= base NO_LAYOUT) (= kind COLUMN_MISSING)))
+                                    (bv-cell-null)]
+                                   [(!= base NO_LAYOUT)
+                                    (let ([cell (record-cell rec len c scratch)])
+                                      (if (or (= (field cell tag) 3) (= (field cell tag) 4))
+                                          (BvCell (field cell tag) (field cell slab-id) (field cell subtype) 0
+                                                  (field cell num) (+ off (field cell off)) (field cell len))
+                                          cell))]
+                                   [else (bv-decode-table-column! rec len off (zext u64 column) scratch)])])
                          (if (= (field v tag) 0)
                              (set-field! a rows -11)
                              (aggregate-cell! a v payload scratch))))

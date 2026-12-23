@@ -2559,6 +2559,57 @@ static int test_object_branching_diff_gc_sweep_and_disk_cache(void) {
     return 1;
 }
 
+/* =========================================================================
+ * Test 18b: Local-File PROMOTE BRANCH with an Active Replication Slot
+ *
+ * Promoting onto a file's main gives every table a new epoch (it fences transactions open
+ * in other processes). Log records name their table's schema by epoch, so rows logged
+ * before and after the promote must both still decode.
+ * ========================================================================= */
+static int test_local_file_promote_with_active_slot(void) {
+    char path[256], shm[264];
+    snprintf(path, sizeof(path), "/tmp/test_repl_promote_%d.db", (int)getpid());
+    snprintf(shm, sizeof(shm), "%s-shm", path);
+    unlink(path); unlink(shm);
+
+    db_worker *w = db_worker_create(0);
+    db_engine *eng = NULL, *sub = NULL;
+    db_conn *c = NULL, *cs = NULL;
+    CHECK(db_engine_open(path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &eng) == DB_OK, "open file");
+    CHECK(db_conn_open(eng, w, &c) == DB_OK, "conn file");
+    db_repl_slot_info si;
+    CHECK(db_repl_slot_create(eng, "file_slot", NULL, &si) == DB_OK, "slot create");
+    uint64_t cur = si.snapshot_lsn;
+
+    CHECK(exec_sql(c,
+        "CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT);"
+        "CREATE INDEX docs_body ON docs(body);"
+        "INSERT INTO docs VALUES(1, 'main_v1');"
+        "CREATE BRANCH feat; USE BRANCH feat;"
+        "INSERT INTO docs VALUES(2, 'feat_v2');"
+        "USE BRANCH main; PROMOTE BRANCH feat TO main;"
+        "INSERT INTO docs VALUES(3, 'post_promote');"
+        "UPDATE docs SET body = 'main_v1b' WHERE id = 1;") == DB_OK, "promote with slot");
+
+    CHECK(db_engine_open(":memory:", SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &sub) == DB_OK, "open sub");
+    CHECK(db_conn_open(sub, w, &cs) == DB_OK, "conn sub");
+    CHECK(stream_and_apply_all(eng, sub, &cur, 0, NULL, NULL) == DB_OK, "stream across promote");
+    char *p = dump_query(c, "SELECT id, body FROM docs ORDER BY id;");
+    char *s = dump_query(cs, "SELECT id, body FROM docs ORDER BY id;");
+    CHECK(p && s && strcmp(p, s) == 0, "file promote parity mismatch:\nP:%s\nR:%s", p ? p : "", s ? s : "");
+    free(p); free(s);
+    int64_t cnt = 0;
+    CHECK(query_int64(cs, "SELECT count(*) FROM docs;", &cnt) == DB_OK && cnt == 3,
+          "expected 3 docs after promote, got %" PRId64, cnt);
+    CHECK(check_integrity_ok(c) && check_integrity_ok(cs), "file promote integrity");
+
+    db_conn_close(cs); db_engine_close(sub);
+    db_conn_close(c); db_engine_close(eng);
+    db_worker_destroy(w);
+    unlink(path); unlink(shm);
+    return 1;
+}
+
 /* ============================================================================
  * Test 19: Clustered WITHOUT ROWID Multi-Batch Snapshot Pagination + Full CDC
  * ============================================================================ */
@@ -2701,6 +2752,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_nvme_io_fault_injection_atomicity);
     RUN_TEST(test_nvme_multiprocess_fork_and_sigkill);
     RUN_TEST(test_object_branching_diff_gc_sweep_and_disk_cache);
+    RUN_TEST(test_local_file_promote_with_active_slot);
     RUN_TEST(test_multithreaded_writers_and_live_reader);
     RUN_TEST(test_without_rowid_snapshot_pagination_and_full_cdc);
 

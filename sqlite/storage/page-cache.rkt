@@ -145,10 +145,16 @@
 ;; `writes` seqlock counter; `hit-stripes` shards hit increments across 16 cache lines.
 ;; Automatic drop on `(AtomicPtr (Shared CachedPage))` retires every slot via EBR.
 (define-struct PageCache #:layout c #:align 128
+  #:invariant (and (>= num-sets 4)
+                   (<= num-sets 65536)
+                   (= set-mask (- num-sets 1))
+                   (= (bitand num-sets set-mask) 0)
+                   (= (field slots len) (* num-sets 4))
+                   (= (field clock-hands len) num-sets))
   [num-sets    : u64]
   [set-mask    : u64]
-  [slots       : (Vec CacheSlot)]
-  [clock-hands : (Vec AtomicU64)]
+  [slots       : (BoxedSlice CacheSlot)]
+  [clock-hands : (BoxedSlice AtomicU64)]
   [misses      : AtomicU64 #:align 128]
   [evictions   : AtomicU64]
   [writes      : AtomicU64 #:align 128]
@@ -165,7 +171,9 @@
 
 ;; Normalize requested set count to a power of two in [4 .. 65536] via O(1) `clz`.
 (define-fn (normalize-num-sets [req : u64]) -> u64
-  #:ensures (and (>= result 4) (<= result 65536))
+  #:ensures (and (>= result 4)
+                 (<= result 65536)
+                 (= (bitand result (- result 1)) 0))
   (cond
     [(<= req 4) 4]
     [(>= req 65536) 65536]
@@ -190,12 +198,10 @@
          [mask        (- n-sets 1)]
          [total-slots (* n-sets 4)]
          [sent        (empty-sentinel-page)]
-         [slots       (vec-with-cap #:types (CacheSlot) total-slots)]
-         [hands       (vec-with-cap #:types (AtomicU64) n-sets)])
-    (for-index ([_i total-slots])
-      (vec-push! slots (empty-cache-slot sent)))
-    (for-index ([_s n-sets])
-      (vec-push! hands (atomic-u64-new 0)))
+         [slots       (boxed-slice-init #:types (CacheSlot) total-slots
+                        (lambda ([_i : u64]) (empty-cache-slot sent)))]
+         [hands       (boxed-slice-init #:types (AtomicU64) n-sets
+                        (lambda ([_s : u64]) (atomic-u64-new 0)))])
     (PageCache n-sets
                mask
                slots
@@ -227,7 +233,7 @@
 ;; Total resident slot capacity (`num-sets * 4`).
 (define-fn (page-cache-capacity [cache : (Ref PageCache)]) -> u64
   (let-view ([sv (field cache slots)])
-    (vec-len sv)))
+    (boxed-slice-len sv)))
 
 ;; ============================================================================
 ;; Page-Sized Buffer & Positional Disk I/O Helpers
@@ -245,15 +251,15 @@
 ;; Mixing bits [16..47] via XOR leaves every POSIX `page-id < 65536` bit-for-bit identical
 ;; while preventing set-0 conflict storms for object-mode `(seg_id << 16) | page_idx` IDs.
 (define-fn (page-set-idx [cache : (Ref PageCache)] [page-id : u64]) -> u64
-  #:ensures (<= result 65535)
-  (let* ([mixed (bitxor page-id (bitxor (shr page-id 16) (shr page-id 32)))]
-         [raw   (bitand mixed (field cache set-mask))]
-         [s     (bitand raw 65535)])
-    s))
+  #:inline always
+  #:ensures (and (< result (field cache num-sets)) (<= result 65535))
+  (let ([mixed (bitxor page-id (bitxor (shr page-id 16) (shr page-id 32)))])
+    (bitand mixed (field cache set-mask))))
 
 ;; Map `page-id` to the base slot index of its 4-way set: `set-idx * 4` in [0 .. 262140].
 (define-fn (page-set-base [cache : (Ref PageCache)] [page-id : u64]) -> u64
-  #:ensures (<= result 262140)
+  #:inline always
+  #:ensures (and (<= (+ result 4) (* (field cache num-sets) 4)) (<= result 262140))
   (let ([idx (page-set-idx cache page-id)])
     (* idx 4)))
 
@@ -317,38 +323,34 @@
                                 [record-hit? : bool]) -> OptCachedPage
   (let ([set-base (page-set-base cache page-id)])
     (let-view ([sv (field cache slots)])
-      (vec-with-slice #:types (CacheSlot OptCachedPage) sv
-        (lambda ([sl : (Ref (Slice CacheSlot n))] [n : u64])
-          (if (likely (<= (+ set-base 4) n))
-              (begin
-                (prefetch sl set-base)
-                (with-epoch
-                  (loop ([way : u64 0]) #:invariant (<= way 4)
-                    (if (< way 4)
-                        (let ([found
-                               (with-view ([slot sl -> (slice-at (+! set-base way))])
-                                 (let ([cur (epoch-load (field slot page-ptr))])
-                                   (let ([matched
-                                          (with-view ([pg cur -> shared-deref])
-                                            (and (field pg valid)
-                                                 (= (field pg page-id) page-id)
-                                                 (or (= expected-ver 0)
-                                                     (= (field pg version) expected-ver))))])
-                                     (if matched
-                                         (begin
-                                           (when (= (atomic-load (field slot ref-bit) #:order relaxed) 0)
-                                             (atomic-store! (field slot ref-bit) 1 #:order relaxed))
-                                           (when record-hit?
-                                             (let ([si (sqlite-thread-stripe)])
-                                               (with-view ([st cache -> (field hit-stripes) array-slice (slice-at si)])
-                                                 (atomic-inc-relaxed! (field st count)))))
-                                           (SomeCachedPage (retain cur)))
-                                         (NoCachedPage)))))])
-                          (match found
-                            [(SomeCachedPage p) (SomeCachedPage p)]
-                            [(NoCachedPage)     (recur (+! way 1))]))
-                        (NoCachedPage)))))
-              (NoCachedPage)))))))
+      (let-view ([(sl _n) (boxed-slice-view #:types (CacheSlot) sv)])
+        (prefetch sl set-base)
+        (with-epoch
+          (loop ([way : u64 0]) #:invariant (<= way 4)
+            (if (< way 4)
+                (let ([found
+                       (with-view ([slot sl -> (slice-at (+! set-base way))])
+                         (let ([cur (epoch-load (field slot page-ptr))])
+                           (let ([matched
+                                  (with-view ([pg cur -> shared-deref])
+                                    (and (field pg valid)
+                                         (= (field pg page-id) page-id)
+                                         (or (= expected-ver 0)
+                                             (= (field pg version) expected-ver))))])
+                             (if matched
+                                 (begin
+                                   (when (= (atomic-load (field slot ref-bit) #:order relaxed) 0)
+                                     (atomic-store! (field slot ref-bit) 1 #:order relaxed))
+                                   (when record-hit?
+                                     (let ([si (sqlite-thread-stripe)])
+                                       (with-view ([st cache -> (field hit-stripes) array-slice (slice-at si)])
+                                         (atomic-inc-relaxed! (field st count)))))
+                                   (SomeCachedPage (retain cur)))
+                                 (NoCachedPage)))))])
+                  (match found
+                    [(SomeCachedPage p) (SomeCachedPage p)]
+                    [(NoCachedPage)     (recur (+! way 1))]))
+                (NoCachedPage))))))))
 
 ;; Find the first way (0..3) holding `page-id` (any version), or 4 if absent.
 (define-fn (cache-slice-find-matching-way [sl : (Ref (Slice CacheSlot n))]
@@ -391,25 +393,24 @@
           4))))
 
 ;; Atomically advance per-set Clock hand `clock-hands[set-idx]` by `delta`.
-(define-fn (atomic-vec-fetch-add! [hv : (Ref (Vec AtomicU64))]
-                                  [set-idx : u64]
-                                  [delta : u64]) -> u64
-  (vec-with-slice #:types (AtomicU64 u64) hv
-    (lambda ([sl : (Ref (Slice AtomicU64 n))] [n : u64])
-      (if (< set-idx n)
-          (with-view ([hand sl -> (slice-at set-idx)])
-            (atomic-fetch-add! hand delta #:order relaxed))
-          0))))
+(define-fn (atomic-slice-fetch-add! [hv : (Ref (BoxedSlice AtomicU64))]
+                                    [set-idx : u64]
+                                    [delta : u64]) -> u64
+  #:inline always
+  #:requires (< set-idx (field hv len))
+  (let-view ([(sl _n) (boxed-slice-view #:types (AtomicU64) hv)])
+    (with-view ([hand sl -> (slice-at set-idx)])
+      (atomic-fetch-add! hand delta #:order relaxed))))
 
 ;; Bounded wait-free Clock sweep over the 4 ways in `set-base .. set-base+3`.
 (define-fn (cache-slice-select-clock-victim [sl : (Ref (Slice CacheSlot n))]
                                             [n : u64]
-                                            [hv : (Ref (Vec AtomicU64))]
+                                            [hv : (Ref (BoxedSlice AtomicU64))]
                                             [set-idx : u64]
                                             [set-base : u64]) -> u64
-  #:requires (and (<= set-idx 65535) (<= set-base 262140) (<= (+ set-base 4) n))
+  #:requires (and (<= set-idx 65535) (< set-idx (field hv len)) (<= set-base 262140) (<= (+ set-base 4) n))
   #:ensures (< result 4)
-  (let* ([raw   (atomic-vec-fetch-add! hv set-idx 1)]
+  (let* ([raw   (atomic-slice-fetch-add! hv set-idx 1)]
          [start (bitand raw 3)]
          [chosen
           (loop ([step : u64 0]) #:invariant (and (<= step 8) (< start 4))
@@ -421,7 +422,7 @@
                   (if (= rbit 0)
                       (begin
                         (when (> step 0)
-                          (let ([_adv (atomic-vec-fetch-add! hv set-idx step)])
+                          (let ([_adv (atomic-slice-fetch-add! hv set-idx step)])
                             (void)))
                         way)
                       (begin
@@ -480,11 +481,11 @@
 ;; Pick the existing matching way for `page-id`, else an empty way, else a Clock victim.
 (define-fn (cache-slice-pick-write-way [sl : (Ref (Slice CacheSlot n))]
                                        [n : u64]
-                                       [hv : (Ref (Vec AtomicU64))]
+                                       [hv : (Ref (BoxedSlice AtomicU64))]
                                        [set-idx : u64]
                                        [set-base : u64]
                                        [page-id : u64]) -> u64
-  #:requires (and (<= set-idx 65535) (<= set-base 262140) (<= (+ set-base 4) n))
+  #:requires (and (<= set-idx 65535) (< set-idx (field hv len)) (<= set-base 262140) (<= (+ set-base 4) n))
   #:ensures (< result 4)
   (let ([hit-w (cache-slice-find-matching-way sl n set-base page-id)])
     (if (< hit-w 4)
@@ -495,7 +496,7 @@
               (let ([w (cache-slice-select-clock-victim sl n hv set-idx set-base)])
                 w))))))
 
-;; Install `new-pg` for `page-id` into its 4-way set in a single `vec-with-slice` pass.
+;; Install `new-pg` for `page-id` into its 4-way set in a single pass.
 (define-fn (cache-install-page! [cache : (Ref PageCache)]
                                 [page-id : u64]
                                 [new-pg : (Ref (Shared CachedPage))]) -> Unit
@@ -504,12 +505,10 @@
     (let-view ([sv (field cache slots)]
                [hv (field cache clock-hands)]
                [ev (field cache evictions)])
-      (vec-with-slice #:types (CacheSlot Unit) sv
-        (lambda ([sl : (Ref (Slice CacheSlot n))] [n : u64])
-          (when (<= (+ set-base 4) n)
-            (let ([target-w (cache-slice-pick-write-way sl n hv set-idx set-base page-id)])
-              (cache-slice-swap-into-way! sl n ev set-base target-w page-id new-pg)
-              (cache-slice-invalidate-other-ways! sl n set-base target-w page-id))))))))
+      (let-view ([(sl n) (boxed-slice-view #:types (CacheSlot) sv)])
+        (let ([target-w (cache-slice-pick-write-way sl n hv set-idx set-base page-id)])
+          (cache-slice-swap-into-way! sl n ev set-base target-w page-id new-pg)
+          (cache-slice-invalidate-other-ways! sl n set-base target-w page-id))))))
 
 ;; ============================================================================
 ;; Public Concurrent Page Cache Operations (Ref PageCache — Zero Locks!)
@@ -530,11 +529,8 @@
   (let* ([set-idx  (page-set-idx cache page-id)]
          [set-base (*! set-idx 4)])
     (let-view ([sv (field cache slots)])
-      (vec-with-slice #:types (CacheSlot bool) sv
-        (lambda ([sl : (Ref (Slice CacheSlot n))] [n : u64])
-          (if (and (<= set-base 262140) (<= (+ set-base 4) n))
-              (< (cache-slice-find-matching-way sl n set-base page-id) 4)
-              #f))))))
+      (let-view ([(sl n) (boxed-slice-view #:types (CacheSlot) sv)])
+        (< (cache-slice-find-matching-way sl n set-base page-id) 4)))))
 
 (define-fn (page-cache-write-gen [cache : (Ref PageCache)]) -> u64
   (atomic-load (field cache writes)))
@@ -671,47 +667,44 @@
                                    [page-id : u64]) -> Unit
   (let ([set-base (page-set-base cache page-id)])
     (let-view ([sv (field cache slots)])
-      (vec-with-slice #:types (CacheSlot Unit) sv
-        (lambda ([sl : (Ref (Slice CacheSlot n))] [n : u64])
-          (when (<= (+ set-base 4) n)
-            (for-index ([way 4])
-              (let ([idx (+ set-base way)])
-                (let ([matched?
-                       (with-epoch
-                         (with-view ([slot sl -> (slice-at idx)])
-                           (let ([cur (epoch-load (field slot page-ptr))])
-                             (with-view ([pg cur -> shared-deref])
-                               (and (field pg valid)
-                                    (= (field pg page-id) page-id))))))])
-                  (when matched?
-                    (with-view ([slot sl -> (slice-at idx)])
-                      (let ([old (atomic-shared-swap! (field slot page-ptr) (empty-sentinel-page))])
-                        (atomic-store! (field slot ref-bit) 0 #:order relaxed)
-                        (epoch-retire old)))))))))))))
+      (let-view ([(sl _n) (boxed-slice-view #:types (CacheSlot) sv)])
+        (for-index ([way 4])
+          (let ([idx (+ set-base way)])
+            (let ([matched?
+                   (with-epoch
+                     (with-view ([slot sl -> (slice-at idx)])
+                       (let ([cur (epoch-load (field slot page-ptr))])
+                         (with-view ([pg cur -> shared-deref])
+                           (and (field pg valid)
+                                (= (field pg page-id) page-id))))))])
+              (when matched?
+                (with-view ([slot sl -> (slice-at idx)])
+                  (let ([old (atomic-shared-swap! (field slot page-ptr) (empty-sentinel-page))])
+                    (atomic-store! (field slot ref-bit) 0 #:order relaxed)
+                    (epoch-retire old)))))))))))
 
 ;; Evict all resident pages, replacing every slot with an invalid sentinel and retiring
 ;; all displaced handles via EBR. Returns the number of valid pages evicted.
 (define-fn (page-cache-evict-all! [cache : (Ref PageCache)]) -> u64
   (let ([sent (empty-sentinel-page)])
     (let-view ([sv (field cache slots)])
-      (vec-with-slice #:types (CacheSlot u64) sv
-        (lambda ([sl : (Ref (Slice CacheSlot n))] [n : u64])
-          (loop ([i : u64 0] [count : u64 0]) #:invariant (and (<= i n) (<= count i))
-            (if (< i n)
-                (let ([evicted?
-                       (with-view ([slot sl -> (slice-at i)])
-                         (let ([old (atomic-shared-swap! (field slot page-ptr) (shared-clone sent))])
-                           (atomic-store! (field slot ref-bit) 0 #:order relaxed)
-                           (let ([was-valid (with-view ([op old -> shared-deref])
-                                              (field op valid))])
-                             (epoch-retire old)
-                             was-valid)))])
-                  (if evicted?
-                      (begin
-                        (atomic-inc-relaxed! (field cache evictions))
-                        (recur (+ i 1) (+ count 1)))
-                      (recur (+ i 1) count)))
-                count)))))))
+      (let-view ([(sl n) (boxed-slice-view #:types (CacheSlot) sv)])
+        (loop ([i : u64 0] [count : u64 0]) #:invariant (and (<= i n) (<= count i))
+          (if (< i n)
+              (let ([evicted?
+                     (with-view ([slot sl -> (slice-at i)])
+                       (let ([old (atomic-shared-swap! (field slot page-ptr) (shared-clone sent))])
+                         (atomic-store! (field slot ref-bit) 0 #:order relaxed)
+                         (let ([was-valid (with-view ([op old -> shared-deref])
+                                            (field op valid))])
+                           (epoch-retire old)
+                           was-valid)))])
+                (if evicted?
+                    (begin
+                      (atomic-inc-relaxed! (field cache evictions))
+                      (recur (+ i 1) (+ count 1)))
+                    (recur (+ i 1) count)))
+              count))))))
 
 ;; ============================================================================
 ;; Safe Read Helpers & Wait-Free Statistics Accessors
@@ -771,20 +764,19 @@
 
 (define-fn (page-cache-resident-count [cache : (Ref PageCache)]) -> u64
   (let-view ([sv (field cache slots)])
-    (vec-with-slice #:types (CacheSlot u64) sv
-      (lambda ([sl : (Ref (Slice CacheSlot n))] [n : u64])
-        (with-epoch
-          (loop ([i : u64 0] [cnt : u64 0]) #:invariant (and (<= i n) (<= cnt i))
-            (if (< i n)
-                (let ([is-valid
-                       (with-view ([slot sl -> (slice-at i)])
-                         (let ([cur (epoch-load (field slot page-ptr))])
-                           (with-view ([pg cur -> shared-deref])
-                             (field pg valid))))])
-                  (if is-valid
-                      (recur (+ i 1) (+ cnt 1))
-                      (recur (+ i 1) cnt)))
-                cnt)))))))
+    (let-view ([(sl n) (boxed-slice-view #:types (CacheSlot) sv)])
+      (with-epoch
+        (loop ([i : u64 0] [cnt : u64 0]) #:invariant (and (<= i n) (<= cnt i))
+          (if (< i n)
+              (let ([is-valid
+                     (with-view ([slot sl -> (slice-at i)])
+                       (let ([cur (epoch-load (field slot page-ptr))])
+                         (with-view ([pg cur -> shared-deref])
+                           (field pg valid))))])
+                (if is-valid
+                    (recur (+ i 1) (+ cnt 1))
+                    (recur (+ i 1) cnt)))
+              cnt))))))
 
 ;; ============================================================================
 ;; Generic Wait-Free 4-Way Set-Associative EBR Decoded-Node Cache (`NodeCache T`)
@@ -810,10 +802,16 @@
 ;; Wait-free scalable 4-way set-associative decoded-node cache (`num-sets * 4` slots).
 ;; Automatic drop on `(AtomicPtr (Shared (CachedNode T)))` retires every slot & sentinel via EBR.
 (define-struct NodeCache #:forall (T) #:layout c
+  #:invariant (and (>= num-sets 4)
+                   (<= num-sets 65536)
+                   (= set-mask (- num-sets 1))
+                   (= (bitand num-sets set-mask) 0)
+                   (= (field slots len) (* num-sets 4))
+                   (= (field clock-hands len) num-sets))
   [num-sets    : u64]
   [set-mask    : u64]
-  [slots       : (Vec (NodeSlot T))]
-  [clock-hands : (Vec AtomicU64)]
+  [slots       : (BoxedSlice (NodeSlot T))]
+  [clock-hands : (BoxedSlice AtomicU64)]
   [sentinel    : (AtomicPtr (Shared (CachedNode T)))])
 
 (define-fn (empty-node-slot #:forall (T) [sent : (Ref (Shared (CachedNode T)))]) -> (NodeSlot T)
@@ -827,28 +825,26 @@
          [mask        (- n-sets 1)]
          [total-slots (* n-sets 4)]
          [sent        (share (CachedNode #f 0 0 dummy-val))]
-         [slots       (vec-with-cap #:types ((NodeSlot T)) total-slots)]
-         [hands       (vec-with-cap #:types (AtomicU64) n-sets)])
-    (for-index ([_i total-slots])
-      (vec-push! slots (empty-node-slot sent)))
-    (for-index ([_s n-sets])
-      (vec-push! hands (atomic-u64-new 0)))
+         [slots       (boxed-slice-init #:types ((NodeSlot T)) total-slots
+                        (lambda ([_i : u64]) (empty-node-slot sent)))]
+         [hands       (boxed-slice-init #:types (AtomicU64) n-sets
+                        (lambda ([_s : u64]) (atomic-u64-new 0)))])
     (NodeCache n-sets mask slots hands (atomic-ptr-new sent))))
 
 (define-fn (node-cache-capacity #:forall (T) [nc : (Ref (NodeCache T))]) -> u64
   (let-view ([sv (field nc slots)])
-    (vec-len sv)))
+    (boxed-slice-len sv)))
 
 (define-fn (node-set-idx #:forall (T) [nc : (Ref (NodeCache T))] [pid : u64]) -> u64
-  #:ensures (<= result 65535)
+  #:inline always
+  #:ensures (and (< result (field nc num-sets)) (<= result 65535))
   (let* ([raw-pid (bitand pid #x000FFFFFFFFFFFFF)]
-         [mixed   (bitxor raw-pid (bitxor (shr raw-pid 16) (shr raw-pid 32)))]
-         [raw     (bitand mixed (field nc set-mask))]
-         [s       (bitand raw 65535)])
-    s))
+         [mixed   (bitxor raw-pid (bitxor (shr raw-pid 16) (shr raw-pid 32)))])
+    (bitand mixed (field nc set-mask))))
 
 (define-fn (node-set-base #:forall (T) [nc : (Ref (NodeCache T))] [pid : u64]) -> u64
-  #:ensures (<= result 262140)
+  #:inline always
+  #:ensures (and (<= (+ result 4) (* (field nc num-sets) 4)) (<= result 262140))
   (let ([idx (node-set-idx nc pid)])
     (* idx 4)))
 
@@ -856,8 +852,9 @@
                                        [nc : (Ref (NodeCache T))]
                                        [set-idx : u64]
                                        [delta : u64]) -> u64
+  #:requires (< set-idx (field nc num-sets))
   (let-view ([hv (field nc clock-hands)])
-    (atomic-vec-fetch-add! hv set-idx delta)))
+    (atomic-slice-fetch-add! hv set-idx delta)))
 
 (define-fn (node-cached-match? #:forall (T)
                                [cur : (Ref (Shared (CachedNode T)))]
@@ -885,42 +882,38 @@
                                 [on-miss : (Fn #:no-suspend () -> R)]) -> R
   (let ([set-base (node-set-base nc pid)])
     (let-view ([sv (field nc slots)])
-      (vec-with-slice #:types ((NodeSlot T) R) sv
-        (lambda ([sl : (Ref (Slice (NodeSlot T) n))] [n : u64])
-          (if (likely (<= (+ set-base 4) n))
-              (begin
-                (prefetch sl set-base)
-                (with-epoch
-                  (with-view ([s0 sl -> (slice-at set-base)])
-                    (let ([c0 (epoch-load (field s0 ptr))])
-                      (if (node-cached-match? #:types (T) c0 pid expected-ver)
+      (let-view ([(sl _n) (boxed-slice-view #:types ((NodeSlot T)) sv)])
+        (prefetch sl set-base)
+        (with-epoch
+          (with-view ([s0 sl -> (slice-at set-base)])
+            (let ([c0 (epoch-load (field s0 ptr))])
+              (if (node-cached-match? #:types (T) c0 pid expected-ver)
+                  (begin
+                    (node-slot-mark-ref! #:types (T) s0)
+                    (with-view ([v c0 -> shared-deref val shared-deref])
+                      (on-hit v)))
+                  (with-view ([s1 sl -> (slice-at (+! set-base 1))])
+                    (let ([c1 (epoch-load (field s1 ptr))])
+                      (if (node-cached-match? #:types (T) c1 pid expected-ver)
                           (begin
-                            (node-slot-mark-ref! #:types (T) s0)
-                            (with-view ([v c0 -> shared-deref val shared-deref])
+                            (node-slot-mark-ref! #:types (T) s1)
+                            (with-view ([v c1 -> shared-deref val shared-deref])
                               (on-hit v)))
-                          (with-view ([s1 sl -> (slice-at (+! set-base 1))])
-                            (let ([c1 (epoch-load (field s1 ptr))])
-                              (if (node-cached-match? #:types (T) c1 pid expected-ver)
+                          (with-view ([s2 sl -> (slice-at (+! set-base 2))])
+                            (let ([c2 (epoch-load (field s2 ptr))])
+                              (if (node-cached-match? #:types (T) c2 pid expected-ver)
                                   (begin
-                                    (node-slot-mark-ref! #:types (T) s1)
-                                    (with-view ([v c1 -> shared-deref val shared-deref])
+                                    (node-slot-mark-ref! #:types (T) s2)
+                                    (with-view ([v c2 -> shared-deref val shared-deref])
                                       (on-hit v)))
-                                  (with-view ([s2 sl -> (slice-at (+! set-base 2))])
-                                    (let ([c2 (epoch-load (field s2 ptr))])
-                                      (if (node-cached-match? #:types (T) c2 pid expected-ver)
+                                  (with-view ([s3 sl -> (slice-at (+! set-base 3))])
+                                    (let ([c3 (epoch-load (field s3 ptr))])
+                                      (if (node-cached-match? #:types (T) c3 pid expected-ver)
                                           (begin
-                                            (node-slot-mark-ref! #:types (T) s2)
-                                            (with-view ([v c2 -> shared-deref val shared-deref])
+                                            (node-slot-mark-ref! #:types (T) s3)
+                                            (with-view ([v c3 -> shared-deref val shared-deref])
                                               (on-hit v)))
-                                          (with-view ([s3 sl -> (slice-at (+! set-base 3))])
-                                            (let ([c3 (epoch-load (field s3 ptr))])
-                                              (if (node-cached-match? #:types (T) c3 pid expected-ver)
-                                                  (begin
-                                                    (node-slot-mark-ref! #:types (T) s3)
-                                                    (with-view ([v c3 -> shared-deref val shared-deref])
-                                                      (on-hit v)))
-                                                  (on-miss)))))))))))))))
-              (on-miss)))))))
+                                          (on-miss))))))))))))))))))
 
 ;; Wait-free 4-way lookup for `(pid, expected-ver)` — ZERO global counters, ZERO malloc,
 ;; ZERO cache-line bouncing on hot hits (read-before-write `ref-bit`).
@@ -930,34 +923,30 @@
                            [expected-ver : u64]) -> (OptNodeVal T)
   (let ([set-base (node-set-base nc pid)])
     (let-view ([sv (field nc slots)])
-      (vec-with-slice #:types ((NodeSlot T) (OptNodeVal T)) sv
-        (lambda ([sl : (Ref (Slice (NodeSlot T) n))] [n : u64])
-          (if (likely (<= (+ set-base 4) n))
-              (begin
-                (prefetch sl set-base)
-                (with-epoch
-                  (loop ([way : u64 0]) #:invariant (<= way 4)
-                    (if (< way 4)
-                        (let ([found : (OptNodeVal T)
-                               (with-view ([slot sl -> (slice-at (+! set-base way))])
-                                 (let ([cur (epoch-load (field slot ptr))])
-                                   (let ([matched
-                                          (with-view ([item cur -> shared-deref])
-                                            (and (field item valid)
-                                                 (= (field item pid) pid)
-                                                 (= (field item ver) expected-ver)))])
-                                     (if matched
-                                         (begin
-                                           (when (= (atomic-load (field slot ref-bit) #:order relaxed) 0)
-                                             (atomic-store! (field slot ref-bit) 1 #:order relaxed))
-                                           (with-view ([v cur -> shared-deref val])
-                                             (SomeNodeVal (shared-clone v))))
-                                         (NoNodeVal)))))])
-                          (match found
-                            [(SomeNodeVal v) (SomeNodeVal v)]
-                            [(NoNodeVal)     (recur (+! way 1))]))
-                        (NoNodeVal)))))
-              (NoNodeVal)))))))
+      (let-view ([(sl _n) (boxed-slice-view #:types ((NodeSlot T)) sv)])
+        (prefetch sl set-base)
+        (with-epoch
+          (loop ([way : u64 0]) #:invariant (<= way 4)
+            (if (< way 4)
+                (let ([found : (OptNodeVal T)
+                       (with-view ([slot sl -> (slice-at (+! set-base way))])
+                         (let ([cur (epoch-load (field slot ptr))])
+                           (let ([matched
+                                  (with-view ([item cur -> shared-deref])
+                                    (and (field item valid)
+                                         (= (field item pid) pid)
+                                         (= (field item ver) expected-ver)))])
+                             (if matched
+                                 (begin
+                                   (when (= (atomic-load (field slot ref-bit) #:order relaxed) 0)
+                                     (atomic-store! (field slot ref-bit) 1 #:order relaxed))
+                                   (with-view ([v cur -> shared-deref val])
+                                     (SomeNodeVal (shared-clone v))))
+                                 (NoNodeVal)))))])
+                  (match found
+                    [(SomeNodeVal v) (SomeNodeVal v)]
+                    [(NoNodeVal)     (recur (+! way 1))]))
+                (NoNodeVal))))))))
 
 (define-fn (node-slice-find-matching-way #:forall (T)
                                          [sl : (Ref (Slice (NodeSlot T) n))]
@@ -1003,12 +992,12 @@
 (define-fn (node-slice-select-clock-victim #:forall (T)
                                            [sl : (Ref (Slice (NodeSlot T) n))]
                                            [n : u64]
-                                           [hv : (Ref (Vec AtomicU64))]
+                                           [hv : (Ref (BoxedSlice AtomicU64))]
                                            [set-idx : u64]
                                            [set-base : u64]) -> u64
-  #:requires (and (<= set-idx 65535) (<= set-base 262140) (<= (+ set-base 4) n))
+  #:requires (and (<= set-idx 65535) (< set-idx (field hv len)) (<= set-base 262140) (<= (+ set-base 4) n))
   #:ensures (< result 4)
-  (let* ([raw   (atomic-vec-fetch-add! hv set-idx 1)]
+  (let* ([raw   (atomic-slice-fetch-add! hv set-idx 1)]
          [start (bitand raw 3)]
          [chosen
           (loop ([step : u64 0]) #:invariant (and (<= step 8) (< start 4))
@@ -1020,7 +1009,7 @@
                   (if (= rbit 0)
                       (begin
                         (when (> step 0)
-                          (let ([_adv (atomic-vec-fetch-add! hv set-idx step)])
+                          (let ([_adv (atomic-slice-fetch-add! hv set-idx step)])
                             (void)))
                         way)
                       (begin
@@ -1084,11 +1073,11 @@
 (define-fn (node-slice-pick-write-way #:forall (T)
                                       [sl : (Ref (Slice (NodeSlot T) n))]
                                       [n : u64]
-                                      [hv : (Ref (Vec AtomicU64))]
+                                      [hv : (Ref (BoxedSlice AtomicU64))]
                                       [set-idx : u64]
                                       [set-base : u64]
                                       [pid : u64]) -> u64
-  #:requires (and (<= set-idx 65535) (<= set-base 262140) (<= (+ set-base 4) n))
+  #:requires (and (<= set-idx 65535) (< set-idx (field hv len)) (<= set-base 262140) (<= (+ set-base 4) n))
   #:ensures (< result 4)
   (let ([hit-w (node-slice-find-matching-way sl n set-base pid)])
     (if (< hit-w 4)
@@ -1099,7 +1088,7 @@
               (let ([w (node-slice-select-clock-victim sl n hv set-idx set-base)])
                 w))))))
 
-;; Insert `(pid, ver, val)` into the 4-way set in a single `vec-with-slice` pass,
+;; Insert `(pid, ver, val)` into the 4-way set in a single pass,
 ;; replacing matching `pid` in-place or evicting a bounded per-set Clock victim.
 (define-fn (node-cache-put! #:forall (T)
                             [nc : (Ref (NodeCache T))]
@@ -1112,12 +1101,10 @@
          [sent     (with-epoch (retain (epoch-load (field nc sentinel))))])
     (let-view ([sv (field nc slots)]
                [hv (field nc clock-hands)])
-      (vec-with-slice #:types ((NodeSlot T) Unit) sv
-        (lambda ([sl : (Ref (Slice (NodeSlot T) n))] [n : u64])
-          (when (<= (+ set-base 4) n)
-            (let ([target-w (node-slice-pick-write-way sl n hv set-idx set-base pid)])
-              (node-slice-swap-into-way! sl n set-base target-w new-item)
-              (node-slice-invalidate-other-ways! sl n set-base target-w pid sent))))))))
+      (let-view ([(sl n) (boxed-slice-view #:types ((NodeSlot T)) sv)])
+        (let ([target-w (node-slice-pick-write-way sl n hv set-idx set-base pid)])
+          (node-slice-swap-into-way! sl n set-base target-w new-item)
+          (node-slice-invalidate-other-ways! sl n set-base target-w pid sent))))))
 
 ;; Evict any slot matching the untagged physical page ID of `pid` back to `sentinel`.
 ;; Wait-free and allocation-free on misses (only retains `sentinel` when a matching slot exists).
@@ -1127,63 +1114,59 @@
   (let ([set-base (node-set-base nc pid)]
         [raw-pid  (bitand pid #x000FFFFFFFFFFFFF)])
     (let-view ([sv (field nc slots)])
-      (vec-with-slice #:types ((NodeSlot T) Unit) sv
-        (lambda ([sl : (Ref (Slice (NodeSlot T) n))] [n : u64])
-          (when (<= (+ set-base 4) n)
-            (for-index ([way 4])
-              (let ([idx (+ set-base way)])
-                (let ([matched?
-                       (with-epoch
-                         (with-view ([slot sl -> (slice-at idx)])
-                           (let ([cur (epoch-load (field slot ptr))])
-                             (with-view ([item cur -> shared-deref])
-                               (and (field item valid)
-                                    (= (bitand (field item pid) #x000FFFFFFFFFFFFF) raw-pid))))))])
-                  (when matched?
-                    (let ([sent (with-epoch (retain (epoch-load (field nc sentinel))))])
-                      (with-view ([slot sl -> (slice-at idx)])
-                        (let ([old (atomic-shared-swap! (field slot ptr) sent)])
-                          (atomic-store! (field slot ref-bit) 0 #:order relaxed)
-                          (let ([was-sentinel (with-view ([o old -> shared-deref]) (not (field o valid)))])
-                            (if was-sentinel
-                                (node-drop-now old)
-                                (epoch-retire old))))))))))))))))
+      (let-view ([(sl _n) (boxed-slice-view #:types ((NodeSlot T)) sv)])
+        (for-index ([way 4])
+          (let ([idx (+ set-base way)])
+            (let ([matched?
+                   (with-epoch
+                     (with-view ([slot sl -> (slice-at idx)])
+                       (let ([cur (epoch-load (field slot ptr))])
+                         (with-view ([item cur -> shared-deref])
+                           (and (field item valid)
+                                (= (bitand (field item pid) #x000FFFFFFFFFFFFF) raw-pid))))))])
+              (when matched?
+                (let ([sent (with-epoch (retain (epoch-load (field nc sentinel))))])
+                  (with-view ([slot sl -> (slice-at idx)])
+                    (let ([old (atomic-shared-swap! (field slot ptr) sent)])
+                      (atomic-store! (field slot ref-bit) 0 #:order relaxed)
+                      (let ([was-sentinel (with-view ([o old -> shared-deref]) (not (field o valid)))])
+                        (if was-sentinel
+                            (node-drop-now old)
+                            (epoch-retire old))))))))))))))
 
 ;; Evict every slot back to `sentinel` and retire displaced handles under EBR.
 (define-fn (node-cache-evict-all! #:forall (T) [nc : (Ref (NodeCache T))]) -> Unit
   (let ([sent (with-epoch (retain (epoch-load (field nc sentinel))))])
     (let-view ([sv (field nc slots)])
-      (vec-with-slice #:types ((NodeSlot T) Unit) sv
-        (lambda ([sl : (Ref (Slice (NodeSlot T) n))] [n : u64])
-          (for-index ([i n])
-            (let ([valid?
-                   (with-epoch
-                     (with-view ([slot sl -> (slice-at i)])
-                       (let ([cur (epoch-load (field slot ptr))])
-                         (with-view ([item cur -> shared-deref])
-                           (field item valid)))))])
-              (when valid?
-                (with-view ([slot sl -> (slice-at i)])
-                  (let ([old (atomic-shared-swap! (field slot ptr) (shared-clone sent))])
-                    (atomic-store! (field slot ref-bit) 0 #:order relaxed)
-                    (let ([was-sentinel (with-view ([o old -> shared-deref]) (not (field o valid)))])
-                      (if was-sentinel
-                          (node-drop-now old)
-                          (epoch-retire old)))))))))))))
+      (let-view ([(sl n) (boxed-slice-view #:types ((NodeSlot T)) sv)])
+        (for-index ([i n])
+          (let ([valid?
+                 (with-epoch
+                   (with-view ([slot sl -> (slice-at i)])
+                     (let ([cur (epoch-load (field slot ptr))])
+                       (with-view ([item cur -> shared-deref])
+                         (field item valid)))))])
+            (when valid?
+              (with-view ([slot sl -> (slice-at i)])
+                (let ([old (atomic-shared-swap! (field slot ptr) (shared-clone sent))])
+                  (atomic-store! (field slot ref-bit) 0 #:order relaxed)
+                  (let ([was-sentinel (with-view ([o old -> shared-deref]) (not (field o valid)))])
+                    (if was-sentinel
+                        (node-drop-now old)
+                        (epoch-retire old))))))))))))
 
 (define-fn (node-cache-resident-count #:forall (T) [nc : (Ref (NodeCache T))]) -> u64
   (let-view ([sv (field nc slots)])
-    (vec-with-slice #:types ((NodeSlot T) u64) sv
-      (lambda ([sl : (Ref (Slice (NodeSlot T) n))] [n : u64])
-        (with-epoch
-          (loop ([i : u64 0] [cnt : u64 0]) #:invariant (and (<= i n) (<= cnt i))
-            (if (< i n)
-                (let ([is-valid
-                       (with-view ([slot sl -> (slice-at i)])
-                         (let ([cur (epoch-load (field slot ptr))])
-                           (with-view ([item cur -> shared-deref])
-                             (field item valid))))])
-                  (if is-valid
-                      (recur (+ i 1) (+ cnt 1))
-                      (recur (+ i 1) cnt)))
-                cnt)))))))
+    (let-view ([(sl n) (boxed-slice-view #:types ((NodeSlot T)) sv)])
+      (with-epoch
+        (loop ([i : u64 0] [cnt : u64 0]) #:invariant (and (<= i n) (<= cnt i))
+          (if (< i n)
+              (let ([is-valid
+                     (with-view ([slot sl -> (slice-at i)])
+                       (let ([cur (epoch-load (field slot ptr))])
+                         (with-view ([item cur -> shared-deref])
+                           (field item valid))))])
+                (if is-valid
+                    (recur (+ i 1) (+ cnt 1))
+                    (recur (+ i 1) cnt)))
+              cnt))))))

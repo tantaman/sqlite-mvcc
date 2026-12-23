@@ -21,7 +21,8 @@ CREATE BRANCH [IF NOT EXISTS] <name>
 
 DROP BRANCH [IF EXISTS] <name>;
 
--- Switch active branch on this connection (cannot run inside an open transaction)
+-- Switch the active branch for every connection sharing this engine
+-- (cannot run inside an open transaction)
 USE BRANCH <name>;
 
 -- Immutable named snapshots
@@ -38,6 +39,7 @@ MERGE BRANCH <src> [INTO <target>] [ON CONFLICT ABORT | OURS | THEIRS];
 
 - Mutating or switching statements (`CREATE`/`DROP`/`USE`/`RESET`/`PROMOTE`/`MERGE` and `PRAGMA branch_sweep`) return `SQLITE_READONLY` on read-only or `?snapshot=` connections.
 - `USE BRANCH`, `RESET BRANCH`, `PROMOTE BRANCH`, and `MERGE BRANCH` return `SQLITE_ERROR` if called inside an active transaction.
+- Other connections may have transactions open while the active branch is switched, reset, promoted onto, or fast-forwarded by `MERGE`. Explicit read-only transactions (`BEGIN READ ONLY` / `DB_READ_ONLY`) keep their snapshot and commit cleanly; a transaction that wrote gets `SQLITE_BUSY_SNAPSHOT` (`DB_CONFLICT`) at `COMMIT` and must be retried, because its reads came from a history the engine is no longer on. On a database file or object storage, `RESET`/`PROMOTE`/fast-forward `MERGE` also bump table and index epochs to fence transactions open in other processes or nodes, so a default read-write `BEGIN` transaction that only read tables may also get `SQLITE_BUSY_SNAPSHOT` at `COMMIT`.
 - `MERGE BRANCH <src> INTO <target>` requires `<target>` to be the active branch (defaults to current branch) and cannot merge a branch into itself.
 
 ### `AS OF` Time-Travel & Cross-Branch Joins

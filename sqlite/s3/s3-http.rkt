@@ -251,7 +251,7 @@
   (if (< len 4)
       -1
       (let ([limit (- len 3)])
-        (loop ([i : u64 0]) #:invariant (<= i limit)
+        (loop ([i : u64 0]) #:invariant (<= i limit) #:decreases (- limit i)
           (cond
             [(= i limit) -1]
             [(and (= (slice-ref buf i) 13)
@@ -262,6 +262,7 @@
             [else (recur (+ i 1))])))))
 
 (define-struct S3HttpRespParser #:layout c
+  #:invariant (or (!= chunk-state CHUNK_DATA) (> chunk-rem 0))
   [state              : i32]
   [http-status        : i64]
   [is-http10          : i32]
@@ -407,12 +408,14 @@
     (with-view #:mut ([eb (field p etag-buf)]) (bytes-clear! eb))
 
     ;; 3. Parse header lines after status line
-    (loop ([cur0 : u64 eol]) #:invariant (<= cur0 hdr-end)
+    (loop ([cur0 : u64 eol]) #:invariant (<= cur0 hdr-end) #:decreases (- hdr-end cur0)
       (let ([cur (scan-while-crlf hdr hlen cur0 hdr-end)])
         (if (>= cur hdr-end)
             0
             (let* ([line-end (scan-until-crlf hdr hlen cur hdr-end)]
+                   [next-cur (if (> line-end cur0) line-end (+ cur 1))]
                    [colon    (scan-until-byte hdr hlen cur line-end 58)])
+              (assert (and (> next-cur cur0) (<= next-cur hdr-end)))
               (if (< colon line-end)
                   (let* ([name-len  (- colon cur)]
                          [val-start (scan-while-hws hdr hlen (+ colon 1) line-end)]
@@ -458,9 +461,9 @@
                                 #t]
                                [else #t]))])
                       (if hdr-ok
-                          (recur line-end)
+                          (recur next-cur)
                           -1)))
-                  (recur line-end))))))))
+                  (recur next-cur))))))))
 
 ;; ============================================================================
 ;; Incremental Chunked Transfer-Encoding Decoder (Hex Overflow-Checked)
@@ -477,7 +480,7 @@
              [start (scan-while-hws s raw-len 0 llen)])
         (var [sz : u64 0])
         (var [digits : i32 0])
-        (let ([ok (loop ([i : u64 start]) #:invariant (<= i llen)
+        (let ([ok (loop ([i : u64 start]) #:invariant (<= i llen) #:decreases (- llen i)
                     (if (= i llen)
                         (!= digits 0)
                         (let ([hv (s3-hex-val (slice-ref s i))])
@@ -495,7 +498,7 @@
 ;; Feed chunked bytes. Returns 1 done, 0 need more, -1 protocol error.
 (define-fn (http-feed-chunked! [p : (Mut S3HttpRespParser)]
                                [buf : (Ref (Slice u8 len))] [len : u64]) -> i32
-  (loop ([i : u64 0]) #:invariant (<= i len)
+  (loop ([i : u64 0]) #:invariant (<= i len) #:decreases (- len i)
     (if (= i len)
         0
         (let ([cs (field p chunk-state)])
@@ -513,11 +516,11 @@
                              (set-field! p chunk-state CHUNK_ERROR)
                              (set-field! p state RESP_ERROR)
                              -1)
-                           (begin
-                             (if (= sz 0)
+                           (let ([chunk-sz sz])
+                             (if (= chunk-sz 0)
                                  (set-field! p chunk-state CHUNK_TRAILERS)
                                  (begin
-                                   (set-field! p chunk-rem sz)
+                                   (set-field! p chunk-rem chunk-sz)
                                    (set-field! p chunk-state CHUNK_DATA)))
                              (recur (+ i 1))))))
                    (let ([clen (with-view ([cl (field p chunk-line)]) (bytes-len cl))])
@@ -533,10 +536,10 @@
              (let* ([avail (- len i)]
                     [rem   (field p chunk-rem)]
                     [take  (if (< avail rem) avail rem)])
-               (when (> take 0)
-                 (with-view ([sub (sub-slice buf i take)])
-                   (with-view #:mut ([bb (field p body-buf)])
-                     (bytes-append-slice! bb sub take))))
+               (assert (and (> take 0) (<= take avail)))
+               (with-view ([sub (sub-slice buf i take)])
+                 (with-view #:mut ([bb (field p body-buf)])
+                   (bytes-append-slice! bb sub take)))
                (let ([nrem (- rem take)])
                  (set-field! p chunk-rem nrem)
                  (when (= nrem 0)

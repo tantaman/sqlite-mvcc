@@ -168,10 +168,13 @@
          table-chunk-flush-cow!
          index-chunk-flush-cow!
          db-root-clone-struct
-         db-engine-publish-root!
+         table-chunk-bump-epochs!
+         index-chunk-bump-epochs!
+         db-engine-publish-diverged-root!
          db-engine-local-branch-active?
-         db-engine-set-local-branch-active!
+         db-engine-switch-local-branch!
          db-engine-switch-object-snap!
+         db-engine-object-install-diverged!
          db-engine-posix-publish-root!
          cow-vec-load-bnode
          db-root-compact-cow
@@ -498,7 +501,13 @@
   [indexes     : IndexChunk]
   ;; Disk pages displaced by committed deltas are still part of the base
   ;; catalog used on reopen. Retire them only on the next physical flush.
-  [deferred    : (Vec u64)])
+  [deferred    : (Vec u64)]
+  ;; The history this root belongs to. A root derived from another one (commit,
+  ;; DDL, vacuum, flush, reload) keeps its lineage. A root installed over one it
+  ;; does not descend from (branch switch, reset, promote) gets a new lineage.
+  ;; `ver > snap-ver` only means "changed since my snapshot" within one lineage,
+  ;; so SSI validation requires equal lineages (`tx-snapshot-diverged?`).
+  [lineage     : u64])
 
 ;; Primary write-log entry with `prev-idx` back-link (-1 if first write to (tid, key) in tx).
 (define-struct WriteEntry #:layout c
@@ -823,6 +832,7 @@
   ;; Cache line 3 (read-mostly DDL schema epochs)
   [next-table-epoch    : AtomicU64 #:align 128]
   [next-index-epoch    : AtomicU64]
+  [next-lineage        : AtomicU64]
   ;; Cache line 4 (commit/conflict stats)
   [total-commits       : AtomicU64 #:align 128]
   [total-conflicts     : AtomicU64]
@@ -3687,7 +3697,8 @@
             (table-chunk-clone tc)
             (field r index-count)
             (index-chunk-clone ic)
-            (clone-deferred r))))
+            (clone-deferred r)
+            (field r lineage))))
 
 (define-fn (db-root-clone-ref [r : (Ref DbRoot)]) -> DbRoot
   (with-view ([tc (field r tables)]
@@ -3698,14 +3709,22 @@
             (table-chunk-clone tc)
             (field r index-count)
             (index-chunk-clone ic)
-            (clone-deferred r))))
+            (clone-deferred r)
+            (field r lineage))))
 
 (define-fn (db-root-empty) -> (Shared DbRoot)
-  (share (DbRoot 0 1 0 (table-chunk-empty) 0 (index-chunk-empty) (vec-new #:types (u64)))))
+  (share (DbRoot 0 1 0 (table-chunk-empty) 0 (index-chunk-empty) (vec-new #:types (u64)) (LINEAGE_INITIAL))))
 
 (define-fn (db-root-commit-seq [root : (Ref (Shared DbRoot))]) -> u64
   (let-view ([r (shared-deref root)])
     (field r commit-seq)))
+
+;; Lineage of the root an engine opens with (`DbEngine.next-lineage` starts just above it).
+(define-fn (LINEAGE_INITIAL) -> u64 1)
+
+(define-fn (db-root-lineage [root : (Ref (Shared DbRoot))]) -> u64
+  (let-view ([r (shared-deref root)])
+    (field r lineage)))
 
 (define-fn (db-root-table-count [root : (Ref (Shared DbRoot))]) -> u32
   (let-view ([r (shared-deref root)])
@@ -4518,8 +4537,11 @@
     (set-field! dst deferred rp)))
 
 ;; Reconstruct the lazy catalog, loading only paths touched by its delta.
+;; `lineage` is the caller's claim about where the root belongs: the live root's
+;; lineage when reloading the branch the engine is on, a new one when switching.
 (define-fn (db-root-from-cow-catalog [cp : (Ref CowPager)] [hdr : (Ref CowMetaHdr)]
-                                     [cat : (Ref CowCatalogData)]) -> (Shared DbRoot)
+                                     [cat : (Ref CowCatalogData)]
+                                     [lineage : u64]) -> (Shared DbRoot)
   #:effects (DiskIO Corrupt)
   (let* ([tcnt (with-view ([ts cat -> tables])  (vec-len ts))]
          [icnt (with-view ([is cat -> indexes]) (vec-len is))]
@@ -4529,7 +4551,8 @@
                        (table-chunk-empty)
                        (trunc u32 icnt)
                        (index-chunk-empty)
-                       (vec-new #:types (u64)))])
+                       (vec-new #:types (u64))
+                       lineage)])
     (with-view ([ts cat -> tables])
       (vec-with-slice #:types (CowCatalogTable Unit) ts
         (lambda ([s : (Ref (Slice CowCatalogTable n))] [n : u64])
@@ -4602,6 +4625,7 @@
             (atomic-u64-new 1)
             (atomic-u64-new 1)
             (atomic-u64-new 1)
+            (atomic-u64-new (+ (LINEAGE_INITIAL) 1))
             (atomic-u64-new 0)
             (atomic-u64-new 0)
             (atomic-u64-new 0)
@@ -4627,7 +4651,7 @@
                    (cow-pager-load-catalog cp (field hdr catalog-pid) (field hdr catalog-txid))
                    [(PageDiskIO) (perform DiskIO)]))]
          [root (with-view ([hdr (field meta hdr)])
-                 (db-root-from-cow-catalog cp hdr cat))]
+                 (db-root-from-cow-catalog cp hdr cat (LINEAGE_INITIAL)))]
          [nrid (with-view ([hdr (field meta hdr)])
                  (if (> (field hdr next-rowid) 0) (field hdr next-rowid) 1))]
          [ntep (with-view ([hdr (field meta hdr)])
@@ -4648,6 +4672,7 @@
                 (atomic-u64-new nrid)
                 (atomic-u64-new ntep)
                 (atomic-u64-new niep)
+                (atomic-u64-new (+ (LINEAGE_INITIAL) 1))
                 (atomic-u64-new 0)
                 (atomic-u64-new 0)
                 (atomic-u64-new 0)
@@ -4675,7 +4700,7 @@
                    (cow-pager-load-catalog-obj cp (cow-pager-catalog-pid cp) (cow-pager-catalog-txid cp))
                    [(PageDiskIO) (perform DiskIO)])]
            [hdr  (let-view ([cm (field cp cur-meta)]) (cow-meta-atoms-load cm))]
-           [root (db-root-from-cow-catalog cp hdr cat)]
+           [root (db-root-from-cow-catalog cp hdr cat (LINEAGE_INITIAL))]
            [nrid (if (> (field hdr next-rowid) 0) (field hdr next-rowid) 1)]
            [ntep (if (> (field hdr next-table-epoch) 0) (field hdr next-table-epoch) 1)]
            [niep (if (> (field hdr next-index-epoch) 0) (field hdr next-index-epoch) 1)])
@@ -4691,6 +4716,7 @@
                   (atomic-u64-new nrid)
                   (atomic-u64-new ntep)
                   (atomic-u64-new niep)
+                  (atomic-u64-new (+ (LINEAGE_INITIAL) 1))
                   (atomic-u64-new 0)
                   (atomic-u64-new 0)
                   (atomic-u64-new 0)
@@ -4717,6 +4743,8 @@
 ;; Internal helper: atomically publish a new `(Shared DbRoot)`, sync `repl-active`, and retire the old root.
 ;; Swaps `root-ptr` BEFORE updating `local-commit-seq` (release) so readers seeing `ver`
 ;; via acquire are guaranteed to see the corresponding (or newer) `DbRoot`.
+;; `new-root` must descend from the live root or carry a newly allocated lineage. Other
+;; modules only get `db-engine-publish-diverged-root!`, which is why this is not exported.
 (define-fn (db-engine-publish-root! [eng : (Ref DbEngine)] [new-root : (Shared DbRoot)]) -> Unit
   (let* ([ver  (db-root-commit-seq new-root)]
          [ract (db-root-repl-active-flag new-root)]
@@ -4725,15 +4753,69 @@
     (atomic-store! (field eng local-commit-seq) ver #:order release)
     (epoch-retire old)))
 
+(define-fn (db-engine-alloc-lineage! [eng : (Ref DbEngine)]) -> u64
+  (atomic-fetch-add! (field eng next-lineage) 1))
+
+(define-fn (db-engine-root-lineage [eng : (Ref DbEngine)]) -> u64
+  (let ([cur (db-engine-snapshot-clone eng)])
+    (db-root-lineage cur)))
+
+;; Publish a root that need not descend from the live one (branch switch, reset,
+;; promote). The new lineage makes every write transaction already open on this
+;; engine fail validation instead of comparing versions across two histories.
+(define-fn (db-engine-publish-diverged-root! [eng : (Ref DbEngine)]
+                                             [root : (Ref (Shared DbRoot))]) -> Unit
+  (let ([dst (with-view ([r (shared-deref root)])
+               (db-root-clone-struct root (field r commit-seq) (field r next-rowid)))])
+    (set-field! dst lineage (db-engine-alloc-lineage! eng))
+    (db-engine-publish-root! eng (share dst))))
+
 (define-fn (db-engine-local-branch-active? [eng : (Ref DbEngine)]) -> bool
   (!= (atomic-load (field eng local-branch-active) #:order acquire) 0))
 
 (define-fn (db-engine-set-local-branch-active! [eng : (Ref DbEngine)] [active? : bool]) -> Unit
   (atomic-store! (field eng local-branch-active) (if active? 1 0) #:order release))
 
+;; Atomically update `local-branch-active` and publish a diverged root, serialized under
+;; `cp.sync-lock` when a `CowPager` is attached so an in-flight cross-process reload
+;; (`db-engine-reload-cow-pinned!`) cannot clobber the switched branch or adopt its lineage.
+(define-fn (db-engine-switch-local-branch! [eng : (Ref DbEngine)]
+                                           [active? : bool]
+                                           [root : (Ref OptDbRoot)]) -> bool
+  (match (let-view ([cv (field eng cow-pager)]) (cow-vec-opt cv))
+    [(NoCowPager)
+     (db-engine-set-local-branch-active! eng active?)
+     (match root
+       [(NoDbRoot)     (void)]
+       [(SomeDbRoot r) (db-engine-publish-diverged-root! eng r)])
+     #t]
+    [(SomeCowPager cp-sh)
+     (let-view ([cp (shared-deref cp-sh)])
+       (if (not (cow-pager-try-lock-sync! cp))
+           #f
+           (begin
+             (if active?
+                 (begin
+                   (db-engine-set-local-branch-active! eng #t)
+                   (match root
+                     [(NoDbRoot)     (void)]
+                     [(SomeDbRoot r) (db-engine-publish-diverged-root! eng r)]))
+                 (begin
+                   (match root
+                     [(NoDbRoot)     (void)]
+                     [(SomeDbRoot r) (db-engine-publish-diverged-root! eng r)])
+                   (db-engine-set-local-branch-active! eng #f)))
+             (cow-pager-unlock-sync! cp)
+             #t)))]))
+
 ;; Unconditionally install a target branch's verified object-storage manifest + catalog (`USE BRANCH`).
+;; `rel` and `name` are the branch's head key and name. The pager is pointed at them only once
+;; the catalog is loaded, together with the root: a load that fails must leave the engine
+;; entirely on its old branch, or the next commit would go to a branch it never read.
 (define-fn (db-engine-switch-object-snap! [eng : (Ref DbEngine)]
                                           [cp : (Ref CowPager)]
+                                          [rel : (Ref Bytes)]
+                                          [name : (Ref Bytes)]
                                           [snap : (Ref CowObjHeadSnap)]) -> bool
   #:effects (DiskIO Corrupt SuspendWait)
   (cow-pager-obj-pin-reader! cp)
@@ -4743,7 +4825,7 @@
                               (cow-pager-load-catalog-obj cp (field h catalog-pid) (field h catalog-txid))
                               [(PageDiskIO) (perform DiskIO)]))]
                      [r   (with-view ([h (field snap hdr)])
-                            (db-root-from-cow-catalog cp h cat))])
+                            (db-root-from-cow-catalog cp h cat (db-engine-alloc-lineage! eng)))])
                 (cow-pager-obj-unpin-reader! cp)
                 r)
               [(DiskIO)
@@ -4754,47 +4836,163 @@
                (perform Corrupt)])])
     (if (not (cow-pager-try-lock-sync! cp))
         #f
-        (begin
-          (cow-pager-sync-object-meta! cp snap)
-          (with-view ([h (field snap hdr)])
-            (atomic-sync-max! (field eng rowid-seq) (field h next-rowid))
-            (atomic-sync-max! (field eng next-table-epoch) (field h next-table-epoch))
-            (atomic-sync-max! (field eng next-index-epoch) (field h next-index-epoch)))
-          (db-engine-publish-root! eng nr)
+        (let ([ok (and (cow-pager-set-head-rel-key! cp rel)
+                       (cow-pager-set-ref-info! cp (DB_REF_BRANCH) name))])
+          (when ok
+            (cow-pager-sync-object-meta! cp snap)
+            (with-view ([h (field snap hdr)])
+              (atomic-sync-max! (field eng rowid-seq) (field h next-rowid))
+              (atomic-sync-max! (field eng next-table-epoch) (field h next-table-epoch))
+              (atomic-sync-max! (field eng next-index-epoch) (field h next-index-epoch)))
+            (db-engine-publish-root! eng nr))
           (cow-pager-unlock-sync! cp)
-          #t))))
+          ok))))
+
+;; Install a diverged root published onto the current object branch (`RESET`/`PROMOTE`
+;; / fast-forward `MERGE`), allocating a new lineage unconditionally so open write
+;; transactions on this engine always fail validation even if dirty Tier-3 RAM commits
+;; were present or a concurrent remote sync already installed a newer root.
+(define-fn (db-engine-object-install-diverged! [eng : (Ref DbEngine)]
+                                               [cp : (Ref CowPager)]
+                                               [new-hdr : (Ref CowMetaHdr)]
+                                               [new-etag : (Ref Bytes)]
+                                               [root : (Shared DbRoot)]) -> Unit
+  (let ([locked (cow-pager-try-lock-sync! cp)]
+        [ntx    (field new-hdr txid)])
+    (atomic-sync-max! (field eng rowid-seq) (field new-hdr next-rowid))
+    (atomic-sync-max! (field eng next-table-epoch) (field new-hdr next-table-epoch))
+    (atomic-sync-max! (field eng next-index-epoch) (field new-hdr next-index-epoch))
+    (if (> ntx (cow-pager-txid cp))
+        (begin
+          (cow-pager-apply-object-meta-locked! cp new-hdr new-etag)
+          (db-engine-publish-diverged-root! eng root))
+        (let ([cur (db-engine-snapshot-clone eng)])
+          (db-engine-publish-diverged-root! eng cur)))
+    (when locked
+      (cow-pager-unlock-sync! cp))))
+
+;; Bump every active table's `table-epoch` strictly above `cur-ep`, returning the last one used.
+(define-fn (table-chunk-bump-epochs! [ch : (Mut TableChunk)] [cur-ep : u64]) -> u64
+  (var [ep : u64 cur-ep])
+  (let-view #:mut ([slots (field ch slots)])
+    (for-index ([i 16])
+      (with-view #:mut ([sl slots -> array-slice (slice-at i)])
+        (when (field sl active)
+          (set! ep (+ ep 1))
+          (set-field! sl table-epoch ep)))))
+  (let-view #:mut ([nx (field ch next)])
+    (match nx
+      [(NoTableChunk) ep]
+      [(SomeTableChunk nbox)
+       (let-view #:mut ([nch (box-deref nbox)])
+         (table-chunk-bump-epochs! nch ep))])))
+
+;; Bump every active index's `index-epoch` strictly above `cur-ep`, returning the last one used.
+(define-fn (index-chunk-bump-epochs! [ch : (Mut IndexChunk)] [cur-ep : u64]) -> u64
+  (var [ep : u64 cur-ep])
+  (let-view #:mut ([slots (field ch slots)])
+    (for-index ([i 16])
+      (with-view #:mut ([sl slots -> array-slice (slice-at i)])
+        (when (field sl active)
+          (set! ep (+ ep 1))
+          (set-field! sl index-epoch ep)))))
+  (let-view #:mut ([nx (field ch next)])
+    (match nx
+      [(NoIndexChunk) ep]
+      [(SomeIndexChunk nbox)
+       (let-view #:mut ([nch (box-deref nbox)])
+         (index-chunk-bump-epochs! nch ep))])))
+
+;; Give every active table and index of the unpublished `dst` an epoch no root of `eng` has
+;; used, so any transaction that touched one conflicts, in this process or another.
+(define-fn (db-engine-bump-root-epochs! [eng : (Ref DbEngine)] [dst : (Mut DbRoot)]) -> Unit
+  (let ([last-tep (let-view #:mut ([tc (field dst tables)])
+                    (table-chunk-bump-epochs! tc (atomic-load (field eng next-table-epoch))))]
+        [last-iep (let-view #:mut ([ic (field dst indexes)])
+                    (index-chunk-bump-epochs! ic (atomic-load (field eng next-index-epoch))))])
+    (atomic-sync-max! (field eng next-table-epoch) (+ last-tep 1))
+    (atomic-sync-max! (field eng next-index-epoch) (+ last-iep 1))))
 
 ;; Durably publish a target `(Shared DbRoot)` onto the POSIX disk primary branch (`main`),
 ;; detaching all `BOnDisk`/`KBOnDisk` pointers via `db-root-compact-cow` so zero freelist
 ;; aliasing can ever occur even when resetting backward to an older snapshot.
+;; Syncs `cp` and schema/rowid counters against `.shm` directly under `WRITER_LOCK` (even
+;; when the engine is on a local scratch branch whose `commit-seq` exceeds `shm.commit_seq`).
+;; When `publish-to-engine?` is `#t`, installs the new root into `eng.root-ptr` under a fresh
+;; lineage before publishing `.shm`; when `#f`, leaves the active scratch branch untouched in
+;; `eng.root-ptr`. Lineages are not stored on disk, so the bumped table/index epochs fence
+;; transactions open in other processes.
 (define-fn (db-engine-posix-publish-root! [eng : (Ref DbEngine)]
-                                          [src-root : (Ref (Shared DbRoot))]) -> bool
+                                          [src-root : (Ref (Shared DbRoot))]
+                                          [publish-to-engine? : bool]) -> OptDbRoot
   (match (let-view ([cv (field eng cow-pager)]) (cow-vec-opt cv))
-    [(NoCowPager) #f]
+    [(NoCowPager) (NoDbRoot)]
     [(SomeCowPager cp-sh)
      (let-view ([cp (shared-deref cp-sh)])
        (if (or (cow-pager-is-object? cp) (cow-pager-read-only? cp))
-           #f
+           (NoDbRoot)
            (let* ([shm  (cow-pager-shm-handle cp)]
                   [lrc  (sqlite_shm_lock_writer shm)]
                   [lock (cow-writer-lock-guard-new shm (= lrc 0))])
              (if (!= lrc 0)
-                 #f
-                 (begin
-                   (let ([_sy (db-engine-sync-cow! eng)]) (void))
-                   (let* ([cur      (db-engine-snapshot-clone eng)]
-                          [new-ver  (+ (db-root-commit-seq cur) 1)]
-                          [next-rid (atomic-load (field eng rowid-seq) #:order relaxed)]
-                          [ok : bool
-                           (handle
-                             (let* ([comp   (db-root-compact-cow src-root cp)]
-                                    [dst    (db-root-clone-struct comp new-ver next-rid)]
-                                    [empty-ret (vec-new #:types (u64))])
-                               (let ([_pub (cow-flush-and-publish-root! eng cp dst empty-ret)])
-                                 #t))
-                             [(DiskIO) #f])])
-                     (cow-writer-lock-unlock! lock)
-                     ok))))))]))
+                 (NoDbRoot)
+                 (let ([sync-ok : bool
+                        (if (or (= shm 0)
+                                (<= (sqlite_shm_commit_seq shm) (cow-pager-txid cp)))
+                            #t
+                            (if (not (cow-pager-try-lock-sync! cp))
+                                #f
+                                (let ([ok : bool
+                                       (handle
+                                         (let ([meta (cow-pager-read-latest-meta cp)])
+                                           (with-view ([h (field meta hdr)])
+                                             (atomic-sync-max! (field eng rowid-seq) (field h next-rowid))
+                                             (atomic-sync-max! (field eng next-table-epoch) (field h next-table-epoch))
+                                             (atomic-sync-max! (field eng next-index-epoch) (field h next-index-epoch)))
+                                           (cow-pager-sync-meta! cp meta)
+                                           #t)
+                                         [(DiskIO)  #f]
+                                         [(Corrupt) #f])])
+                                  (cow-pager-unlock-sync! cp)
+                                  ok)))])
+                   (if (or (not sync-ok)
+                           (and (!= shm 0)
+                                (!= (cow-pager-txid cp) (sqlite_shm_commit_seq shm))))
+                       (begin
+                         (cow-writer-lock-unlock! lock)
+                         (NoDbRoot))
+                       (let* ([disk-ver (cow-pager-txid cp)]
+                              [src-ver  (db-root-commit-seq src-root)]
+                              [base-ver (if (> disk-ver src-ver) disk-ver src-ver)]
+                              [new-ver  (+ base-ver 1)]
+                              [src-rid  (with-view ([sr (shared-deref src-root)]) (field sr next-rowid))]
+                              [_srid    (atomic-sync-max! (field eng rowid-seq) src-rid)]
+                              [next-rid (atomic-load (field eng rowid-seq) #:order relaxed)]
+                              [res : OptDbRoot
+                               (handle
+                                 (let* ([comp      (db-root-compact-cow src-root cp)]
+                                        [dst       (db-root-clone-struct comp new-ver next-rid)]
+                                        [empty-ret (vec-new #:types (u64))])
+                                   (set-field! dst lineage (db-engine-alloc-lineage! eng))
+                                   (db-engine-bump-root-epochs! eng dst)
+                                   (handle
+                                     (db-root-sync-repl-schemas-for-epoch-bump! cp comp dst new-ver)
+                                     [(SuspendWait _tok) 0])
+                                   (let ([staged
+                                          (handle
+                                            (cow-flush-root-locked! eng cp dst empty-ret)
+                                            [(DiskIO)
+                                             (let ([_n (cow-pager-evict-all! cp)]) (void))
+                                             (perform DiskIO)])])
+                                     (let ([pub (share dst)])
+                                       (when publish-to-engine?
+                                         (db-engine-publish-root! eng (shared-clone pub)))
+                                       (cow-pager-finish-publish! cp staged)
+                                       (SomeDbRoot pub))))
+                                 [(DiskIO)  (NoDbRoot)]
+                                 [(Corrupt) (NoDbRoot)])])
+                         (cow-writer-lock-unlock! lock)
+                         res)))))))]))
 
 ;; The pager is opened under WRITER_LOCK, but another process may advance
 ;; the file before the catalog is loaded. Pin *before* fetching the published
@@ -4832,22 +5030,29 @@
                                                 [new-root : (Shared DbRoot)]) -> Unit
   (let ([locked (cow-pager-try-lock-sync! cp)]
         [ntx    (field new-hdr txid)])
-    (when (> ntx (cow-pager-txid cp))
-      (cow-pager-apply-object-meta-locked! cp new-hdr new-etag))
-    (when (> ntx (db-engine-commit-seq eng))
-      (db-engine-publish-root! eng new-root))
+    (when (= (db-root-lineage new-root) (db-engine-root-lineage eng))
+      (when (> ntx (cow-pager-txid cp))
+        (cow-pager-apply-object-meta-locked! cp new-hdr new-etag))
+      (when (> ntx (db-engine-commit-seq eng))
+        (db-engine-publish-root! eng new-root)))
     (when locked
       (cow-pager-unlock-sync! cp))))
 
-;; Apply a verified remote `CowObjHeadSnap` to `eng` if it advances past local state.
+;; Apply a verified remote `CowObjHeadSnap` to `eng` if it advances past local state and
+;; belongs to `expected-lineage`. Callers doing a remote `GET meta/head` capture `lineage`
+;; before the GET so a `USE BRANCH` finishing during the GET or catalog load cannot be
+;; overwritten by the old branch's head.
 ;; Safe to call from fibers: all I/O (`SuspendWait`) happens outside locks while pinning
 ;; `cp.obj-readers` against concurrent local compaction/GC, and the ~50 ns final atomic
 ;; install is serialized by `cp.sync-lock` so concurrent reloads or local publishes cannot
 ;; tear `(head-etag, root-ptr)` or regress `eng.root-ptr`.
-(define-fn (db-engine-apply-object-snap! [eng : (Ref DbEngine)]
-                                         [cp : (Ref CowPager)]
-                                         [snap : (Ref CowObjHeadSnap)]) -> bool
+(define-fn (db-engine-apply-object-snap-for-lineage! [eng : (Ref DbEngine)]
+                                                     [cp : (Ref CowPager)]
+                                                     [snap : (Ref CowObjHeadSnap)]
+                                                     [lineage : u64]) -> bool
   #:effects (DiskIO Corrupt SuspendWait)
+  (when (!= lineage (db-engine-root-lineage eng))
+    (return #f))
   (let* ([local-seq (db-engine-commit-seq eng)]
          [local-ptx (cow-pager-txid cp)]
          [dirty-ram (> local-seq local-ptx)]
@@ -4868,7 +5073,7 @@
                                       (cow-pager-load-catalog-obj cp (field h catalog-pid) (field h catalog-txid))
                                       [(PageDiskIO) (perform DiskIO)]))]
                              [r   (with-view ([h (field snap hdr)])
-                                    (db-root-from-cow-catalog cp h cat))])
+                                    (db-root-from-cow-catalog cp h cat lineage))])
                         (cow-pager-obj-unpin-reader! cp)
                         r)
                       [(DiskIO)
@@ -4888,7 +5093,9 @@
                                    #f
                                    (with-view ([re (field snap etag)])
                                      (not (cow-etag-eq-normalized cetag re))))]
+                       ;; A `USE BRANCH` that finished during the load owns the root now.
                        [apply? (and (not dirty2)
+                                    (= lineage (db-engine-root-lineage eng))
                                     (or (> rem-txid cmax) (and (= rem-txid cmax) ediff2)))])
                   (when apply?
                     (cow-pager-sync-object-meta! cp snap)
@@ -4900,14 +5107,22 @@
                   (cow-pager-unlock-sync! cp)
                   apply?)))))))
 
+(define-fn (db-engine-apply-object-snap! [eng : (Ref DbEngine)]
+                                         [cp : (Ref CowPager)]
+                                         [snap : (Ref CowObjHeadSnap)]) -> bool
+  #:effects (DiskIO Corrupt SuspendWait)
+  (db-engine-apply-object-snap-for-lineage! eng cp snap (db-engine-root-lineage eng)))
+
 ;; Conditionally fetch remote `meta/head` (`If-None-Match` -> 304) and advance local root if newer.
+;; Captures `lineage` before the GET so a racing `USE BRANCH` is never overwritten by the old branch.
 ;; Safe to call from fibers (suspends via `SuspendWait`, never holds OS locks).
 (define-fn (db-engine-reload-object! [eng : (Ref DbEngine)] [cp : (Ref CowPager)]) -> bool
   #:effects (DiskIO Corrupt SuspendWait)
-  (match (cow-pager-read-object-head-if-changed cp)
-    [(ObjHeadNotModified) #f]
-    [(ObjHeadMissing)     (perform DiskIO)]
-    [(ObjHeadFound snap)  (db-engine-apply-object-snap! eng cp snap)]))
+  (let ([lineage (db-engine-root-lineage eng)])
+    (match (cow-pager-read-object-head-if-changed cp)
+      [(ObjHeadNotModified) #f]
+      [(ObjHeadMissing)     (perform DiskIO)]
+      [(ObjHeadFound snap)  (db-engine-apply-object-snap-for-lineage! eng cp snap lineage)])))
 
 ;; Explicit remote sync returning: 1 = updated, 0 = unchanged/304, -1 = DiskIO, -2 = Corrupt.
 (define-fn (db-engine-sync-remote-ex! [eng : (Ref DbEngine)]) -> i32
@@ -4988,20 +5203,22 @@
        (cow-pager-obj-stats cp))]))
 
 ;; Reload latest published meta & catalog into `eng` while caller ALREADY holds a verified
-;; SHM reader pin protecting all pages `>= pin-ver` (and `!is_vacuum_active()`).
+;; SHM reader pin protecting all pages `>= pin-ver` (and `!is_vacuum_active()`) and `cp.sync-lock`.
 ;; Installs `eng.root-ptr` BEFORE syncing `cp.txid` so same-process readers never observe
 ;; `cp.txid > db-engine-commit-seq(eng)`.
 (define-fn (db-engine-reload-cow-pinned! [eng : (Ref DbEngine)] [cp : (Ref CowPager)]) -> bool
   #:effects (DiskIO Corrupt)
-  (let* ([local (db-engine-commit-seq eng)]
-         [meta  (cow-pager-read-latest-meta cp)])
+  (when (db-engine-local-branch-active? eng) (return #f))
+  (let* ([lineage (db-engine-root-lineage eng)]
+         [local   (db-engine-commit-seq eng)]
+         [meta    (cow-pager-read-latest-meta cp)])
     (let-view ([h (field meta hdr)])
       (if (<= (field h txid) local)
           #f
           (let* ([cat (handle
                         (cow-pager-load-catalog cp (field h catalog-pid) (field h catalog-txid))
                         [(PageDiskIO) (perform DiskIO)])]
-                 [nr  (db-root-from-cow-catalog cp h cat)])
+                 [nr  (db-root-from-cow-catalog cp h cat lineage)])
             (atomic-sync-max! (field eng rowid-seq) (field h next-rowid))
             (atomic-sync-max! (field eng next-table-epoch) (field h next-table-epoch))
             (atomic-sync-max! (field eng next-index-epoch) (field h next-index-epoch))
@@ -5014,6 +5231,7 @@
 ;; Fails closed (sets `page_err = 3` BUSY) if retries are exhausted.
 (define-fn (db-engine-reload-cow! [eng : (Ref DbEngine)] [cp : (Ref CowPager)]) -> bool
   #:effects (DiskIO Corrupt)
+  (when (db-engine-local-branch-active? eng) (return #f))
   (let ([shm (cow-pager-shm-handle cp)])
     (loop ([attempt : u64 0]) #:invariant (<= attempt 64)
       (if (>= attempt 64)
@@ -5687,10 +5905,12 @@
                                      (db-root-clone-struct r snap-ver next-rid))]
                               [res (let-view ([be (field base etag)])
                                      (cow-flush-root-object-etag! eng cp dst flushed-ver be))])
-                         (let ([locked (cow-pager-try-lock-sync! cp)])
+                         (let ([locked   (cow-pager-try-lock-sync! cp)]
+                               [base-lin (with-view ([r (field base root)]) (db-root-lineage r))])
                            (with-view ([nh (field res hdr)]
                                        [ne (field res etag)])
-                             (when (> (field nh txid) (cow-pager-txid cp))
+                             (when (and (= base-lin (db-engine-root-lineage eng))
+                                        (> (field nh txid) (cow-pager-txid cp)))
                                (cow-pager-apply-object-meta-locked! cp nh ne)))
                            (when locked
                              (cow-pager-unlock-sync! cp)))
@@ -5700,11 +5920,14 @@
                      [(DiskIO)      (ObjFlushStaged -1 snap-ver (let-view ([r (field base root)]) (shared-clone r)))]))))))] ))
 
 ;; Install the dehydrated root produced by `db-engine-flush-object-stage!` ONLY if `eng` is
-;; still at `staged.snap-ver` (so newer deferred RAM commits are never overwritten).
+;; still at the same `(commit-seq, lineage)` (so neither newer deferred RAM commits nor a
+;; switched branch sharing `snap-ver` are ever overwritten).
 (define-fn (db-engine-flush-object-install! [eng : (Ref DbEngine)]
                                             [staged : (Ref ObjFlushStaged)]) -> Unit
   (when (and (= (field staged status) 1)
-             (= (db-engine-commit-seq eng) (field staged snap-ver)))
+             (= (db-engine-commit-seq eng) (field staged snap-ver))
+             (= (db-engine-root-lineage eng)
+                (let-view ([sr (field staged root)]) (db-root-lineage sr))))
     (let ([r (let-view ([sr (field staged root)]) (shared-clone sr))])
       (db-engine-publish-root! eng r))))
 
@@ -6212,7 +6435,8 @@
                      ctc
                      (field r index-count)
                      cic
-                     (vec-new #:types (u64)))))))
+                     (vec-new #:types (u64))
+                     (field r lineage))))))
 
 ;; Sequentially flush all pages of `compacted` (all nodes have `disk-pid == 0`) starting at
 ;; `start-pid` with an empty freelist, returning `(VacuumFlushRes cat-pid end-pid dehydrated-root)`.
@@ -6498,7 +6722,7 @@
       (retain cur))))
 
 (define-fn (db-engine-restore-root! [eng : (Ref DbEngine)] [root : (Shared DbRoot)]) -> Unit
-  (db-engine-publish-root! eng root))
+  (db-engine-publish-diverged-root! eng root))
 
 ;; Wait-free untracked point lookup directly under epoch protection (zero retain!).
 (define-fn (db-engine-get-untracked [eng : (Ref DbEngine)] [table-id : u32] [key : i64]) -> OptBytes
@@ -14355,6 +14579,12 @@
                         [ci (field cr indexes)])
               (index-chunk-schema-changed? si ci))))))
 
+;; #t when `cur` does not descend from `tx`'s snapshot. The per-key and per-range checks
+;; below compare `ver` with `snap-ver`, which says nothing across two histories.
+(define-fn (tx-snapshot-diverged? [tx : (Ref TxState)] [cur : (Ref (Shared DbRoot))]) -> bool
+  (let-view ([sn (field tx snapshot)])
+    (!= (db-root-lineage sn) (db-root-lineage cur))))
+
 ;; Validate `tx` against `cur` root under `max-lag` policy.
 ;; Returns #t if there is ANY conflict (staleness, DDL table/index epoch, WW, RW, or phantom).
 (define-fn (tx-conflicts-with-root? [tx : (Ref TxState)]
@@ -14376,6 +14606,10 @@
       ;; 2. Explicit read-only transactions never conflict on DML/DDL
       [(field tx read-only)
        #f]
+
+      ;; A branch switch/reset/promote replaced the root since `tx` began.
+      [(and (or has-ddl has-w) (tx-snapshot-diverged? tx cur))
+       #t]
 
       ;; 3. Staged DDL transaction: requires exact snapshot match (cur-ver == snap-ver).
       ;;    Any concurrent commit aborts with Conflict; when cur-ver == snap-ver there are
@@ -14662,6 +14896,8 @@
        #t]
       [(field tx read-only)
        #f]
+      [(and (or has-ddl has-w) (tx-snapshot-diverged? tx cur))
+       #t]
       [has-ddl
        (!= cur-ver snap-ver)]
       [(not has-w)

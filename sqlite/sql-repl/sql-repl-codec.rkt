@@ -709,6 +709,7 @@
           (use-view [hdr-sub (sub-slice rec 0 hdr-size)])
           (loop ([p : u64 pos0] [body-off : u64 hdr-size])
             #:invariant (and (<= p hdr-size) (and (<= hdr-size rlen) (<= body-off rlen)))
+            #:decreases (- hdr-size p)
             (if (< p hdr-size)
                 (begin
                   (set-field! pos pos p)
@@ -752,6 +753,7 @@
         (use-view [hdr-sub (sub-slice rec 0 hdr-size)])
         (loop ([p : u64 pos0] [body-off : u64 hdr-size] [c : u64 0])
           #:invariant (and (<= p hdr-size) (and (<= hdr-size rlen) (<= body-off rlen)))
+          #:decreases (- hdr-size p)
           (when (< p hdr-size)
             (set-field! pos pos p)
             (let ([st (begin

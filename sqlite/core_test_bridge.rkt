@@ -240,13 +240,29 @@
                             [out : (Mut Bytes)]) -> i32
   (sql-tx-point! tx tid key out))
 
-(export-c (mvcc_agg_filter [out : (Mut SqlAggFilter)] [column : i32] [affinity : u8]
-                           [lt : i32] [li : i64] [lf : f64] [ht : i32] [hi : i64] [hf : f64]) -> Unit
-  (sql-agg-filter! out column affinity lt li lf ht hi hf))
+(export-c (mvcc_agg_filter_new) -> (Box SqlAggFilter)
+  (box-new (sql-agg-filter-new)))
+
+(export-c (mvcc_agg_filter_clear [f : (Mut SqlAggFilter)]) -> Unit
+  (sql-agg-filter-clear! f))
+
+(export-c (mvcc_agg_filter_free [f : (Box SqlAggFilter)]) -> Unit (void))
+
+(export-c (mvcc_agg_filter_range [out : (Mut SqlAggFilter)] [column : i32] [affinity : u8]
+                                 [negated : bool] [has-default : bool]
+                                 [low-open : bool] [lt : i32] [li : i64] [lf : f64]
+                                 [high-open : bool] [ht : i32] [hi : i64] [hf : f64]) -> bool
+  (sql-agg-filter-range! out column affinity negated has-default low-open lt li lf high-open ht hi hf))
+
+(export-c (mvcc_agg_filter_in [out : (Mut SqlAggFilter)] [column : i32] [affinity : u8]
+                              [negated : bool] [has-default : bool] [s : (Ref SqlInSet)]) -> bool
+  (var [members : SqlNumbers (sql-numbers-new)])
+  (sql-in-numbers! s members)
+  (sql-agg-filter-members! out column affinity negated has-default members))
 
 (export-c (mvcc_agg_match [filter : (Ref SqlAggFilter)] [rowid : i64] [pk : i32]
                           [rec : (Ref (Slice u8 n))] [n : u64]) -> i32
-  (sql-agg-match filter rowid pk rec n))
+  (let ([s (sql-aggs-begin 0)]) (sql-agg-match-record filter s rowid pk rec n)))
 
 (export-c (mvcc_engine_column [eng : (Ref DbEngine)] [spec : (Ref SqlColumn)]
                               [rowid : i64] [out : (Mut SqlAggResult)]) -> i32

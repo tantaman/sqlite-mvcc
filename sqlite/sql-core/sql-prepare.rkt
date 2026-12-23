@@ -90,12 +90,13 @@
   [statement : (OptionalBox SqlStatement)] [literals : (OptionalBox SqlLiterals)]
   [next : u64] [eof : i32] [error-offset : i32] [info : SqlStatementInfo])
 
-;; Public preparation checks rowid references before building a statement.
-;; Trigger bodies and backup DDL instead resolve against their execution scope.
+;; Column aliases are replaced before building a statement. Only public
+;; preparation also checks rowid references: trigger bodies and backup DDL
+;; resolve them against their execution scope.
 (define-fn (sql-prepare! [a : (Mut SqlAstArena)] [sql : (Ref (Slice u8 n))] [n : u64]
                          [off : u64] [public : bool] [out : (Mut SqlPrepared)]
                          [err : (Mut (Slice u8 cap))] [cap : u64]) -> Unit
-  #:effects (NoImplicitRowid)
+  #:effects (LacksColumn)
   (var [eof : i32 0] [start : u64 0] [end : u64 0] [next : u64 n])
   (let ([root (sql-parse-stmt! sql n (min off n) a eof start end next)])
     (set-field! out statement (box-empty #:types (SqlStatement)))
@@ -108,7 +109,7 @@
       [(= eof 0)
        (unless (and public (with-view #:mut ([stmt out -> literals])
                              (sql-literal-statement! a sql n root stmt)))
-         (if (or (not public) (sql-check-rowids! a sql n root err cap))
+         (if (sql-resolve! a sql n root public err cap)
              (set-field! out statement (sql-statement a sql n root #t))
              (set-field! out error-offset -1)))]
       [else (void)])
@@ -123,8 +124,10 @@
 
 (define-fn (sql-prepare-select! [a : (Mut SqlAstArena)] [sql : (Ref (Slice u8 n))] [n : u64]
                                 [err : (Mut (Slice u8 cap))] [cap : u64]) -> (OptionalBox SqlSelect)
+  #:effects (LacksColumn)
   (let ([root (sql-parse-select! sql n a)])
-    (if (= (field a err) 0) (sql-select a sql n root)
+    (if (= (field a err) 0)
+        (begin (sql-resolve-select! a sql n root) (sql-select a sql n root))
         (begin (schema-error! a err cap) (box-empty #:types (SqlSelect))))))
 
 (define-fn (sql-prepare-table! [sql : (Ref (Slice u8 n))] [n : u64]

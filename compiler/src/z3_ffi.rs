@@ -348,6 +348,7 @@ fn lit_fits_width(v: i128, w: u32, signed: bool) -> bool {
 fn ix_is_signed(ix: &Ix) -> bool {
     match ix {
         Ix::Var(_, _, s) => *s,
+        Ix::Field(f) => f.signed,
         Ix::Lit(v, _) => *v < 0,
         Ix::Cast(IxCastOp::Sext, _, _, _) => true,
         Ix::Cast(_, _, _, _) => false,
@@ -576,6 +577,21 @@ impl LibZ3Session {
                     let sort = self.bv_sort(*w, sorts);
                     let cname =
                         CString::new(name.as_str()).unwrap_or_else(|_| CString::new("v").unwrap());
+                    let sym = (self.api.Z3_mk_string_symbol)(self.ctx, cname.as_ptr());
+                    let c = (self.api.Z3_mk_const)(self.ctx, sym, sort);
+                    vars.insert(key, c);
+                    c
+                }
+            }
+            Ix::Field(f) => {
+                let fname = format!("__fld_{}_{}", f.root, f.fields.join("_"));
+                let key = (fname.clone(), f.width);
+                if let Some(&existing) = vars.get(&key) {
+                    existing
+                } else {
+                    let sort = self.bv_sort(f.width, sorts);
+                    let cname =
+                        CString::new(fname.as_str()).unwrap_or_else(|_| CString::new("v").unwrap());
                     let sym = (self.api.Z3_mk_string_symbol)(self.ctx, cname.as_ptr());
                     let c = (self.api.Z3_mk_const)(self.ctx, sym, sort);
                     vars.insert(key, c);
@@ -875,6 +891,17 @@ fn smt2_ix(
                 sym.clone()
             } else {
                 let sym = alloc_smt_sym(name, *w, used_syms);
+                decls.insert(key, sym.clone());
+                sym
+            }
+        }
+        Ix::Field(f) => {
+            let fname = format!("__fld_{}_{}", f.root, f.fields.join("_"));
+            let key = (fname.clone(), f.width);
+            if let Some(sym) = decls.get(&key) {
+                sym.clone()
+            } else {
+                let sym = alloc_smt_sym(&fname, f.width, used_syms);
                 decls.insert(key, sym.clone());
                 sym
             }

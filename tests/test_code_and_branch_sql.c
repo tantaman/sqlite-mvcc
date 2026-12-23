@@ -535,6 +535,37 @@ static void test_5_object_storage_sql_branching_and_ttl(void) {
     printf("  PASS Test 5\n");
 }
 
+static void expect_error(sqlite3 *db, const char *sql, const char *text) {
+    char *err = NULL;
+    int rc = sqlite3_exec(db, sql, NULL, NULL, &err);
+    CHECK(rc != SQLITE_OK && err && strstr(err, text), sql);
+    sqlite3_free(err);
+}
+
+static void test_6_quoted_names_and_errors(void) {
+    printf("[Test 6] Merge drops of names with quotes; branch error messages...\n");
+    sqlite3 *db = NULL;
+    CHECK(sqlite3_open(":memory:", &db) == SQLITE_OK, "open memory");
+    EXEC_OK(db, "CREATE TABLE \"a\"\"b\"(x); CREATE TABLE keep(x);"
+                "CREATE INDEX \"i\"\"x\" ON keep(x); CREATE VIEW \"v\"\"w\" AS SELECT 1;"
+                "CREATE BRANCH q; USE BRANCH q;"
+                "DROP TABLE \"a\"\"b\"; DROP INDEX \"i\"\"x\"; DROP VIEW \"v\"\"w\";"
+                "USE BRANCH main; INSERT INTO keep VALUES(1)");
+    char st_buf[64] = {0};
+    CHECK(query_text(db, "MERGE BRANCH q", st_buf, sizeof(st_buf)) &&
+          strcmp(st_buf, "merged") == 0, "merge drops quoted names");
+    CHECK(query_i64(db, "SELECT count(*) FROM sqlite_master") == 1, "only keep remains");
+
+    expect_error(db, "CREATE BRANCH main", "invalid branch or snapshot name");
+    expect_error(db, "CREATE BRANCH q", "already exists");
+    expect_error(db, "DROP BRANCH missing", "not found");
+    EXEC_OK(db, "USE BRANCH q");
+    expect_error(db, "DROP BRANCH q", "currently active");
+    sqlite3_close(db);
+    g_pass++;
+    printf("  PASS Test 6\n");
+}
+
 int main(void) {
     printf("=== Code-Aware FTS + SQL-Native Branching / AS OF / 3-Way Merge Suite ===\n");
     test_1_code_fts_and_hybrid();
@@ -542,6 +573,7 @@ int main(void) {
     test_3_three_way_merge_comprehensive();
     test_4_posix_disk_swarm_and_persistence();
     test_5_object_storage_sql_branching_and_ttl();
+    test_6_quoted_names_and_errors();
     printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

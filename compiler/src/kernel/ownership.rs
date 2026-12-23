@@ -2704,7 +2704,7 @@ impl<'a> OwnChecker<'a> {
                 ))
             }
 
-            ExprKind::Loop { label, bindings, invariant, body } => {
+            ExprKind::Loop { label, bindings, invariant, decreases, body } => {
                 if matches!(ty, Type::Fn(_, _, _)) {
                     return Err(format!(
                         "bedrock [ownership]: {}: cannot return closure of type `{}` from `loop` (closures are second-class)",
@@ -2846,6 +2846,7 @@ impl<'a> OwnChecker<'a> {
                             label: label.clone(),
                             bindings: bs2,
                             invariant: invariant.clone(),
+                            decreases: decreases.clone(),
                             body: Box::new(body2),
                         },
                         Some(ty),

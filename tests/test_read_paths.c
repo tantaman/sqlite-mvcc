@@ -225,6 +225,363 @@ static void index_intervals(sqlite3 *db) {
     expect_text(st, "-Inf");
     CHECK(sqlite3_finalize(st) == SQLITE_OK);
     query(db, "SELECT k FROM infinity_text INDEXED BY infinity_key WHERE k=(1e999+0)", "Inf");
+    exec(db, "CREATE TABLE infinity_real(v REAL,s TEXT);"
+             "INSERT INTO infinity_real VALUES(9e999,9e999),(-9e999,-9e999)");
+    query(db, "SELECT CAST(v AS TEXT)||' '||v FROM infinity_real WHERE v>0", "Inf Inf");
+    query(db, "SELECT CAST(v AS TEXT)||' '||v FROM infinity_real WHERE v<0", "-Inf -Inf");
+    query(db, "SELECT count(*) FROM infinity_real WHERE v||''=s", "2");
+}
+
+static int coll_cs_cmp(void *ctx, int la, const void *va, int lb, const void *vb) {
+    (void)ctx;
+    int m = la < lb ? la : lb;
+    int r = memcmp(va, vb, (size_t)m);
+    return r ? r : (la - lb);
+}
+
+static int coll_ci_cmp(void *ctx, int la, const void *va, int lb, const void *vb) {
+    (void)ctx;
+    const unsigned char *a = va, *b = vb;
+    int m = la < lb ? la : lb;
+    for (int i = 0; i < m; i++) {
+        unsigned char ca = (a[i] >= 'A' && a[i] <= 'Z') ? (unsigned char)(a[i] + 32) : a[i];
+        unsigned char cb = (b[i] >= 'A' && b[i] <= 'Z') ? (unsigned char)(b[i] + 32) : b[i];
+        if (ca != cb) return (int)ca - (int)cb;
+    }
+    return la - lb;
+}
+
+/* COLLATE inside an expression changes its value, so the expression is
+ * not the same as a group key without it. */
+static void grouped_collations(sqlite3 *db) {
+    exec(db, "CREATE TABLE group_case(a TEXT,n INTEGER);"
+             "INSERT INTO group_case VALUES('x',1),('X',2)");
+    CHECK(sqlite3_create_collation(db, "custom_cs", SQLITE_UTF8, NULL, coll_cs_cmp) == SQLITE_OK);
+    CHECK(sqlite3_create_collation(db, "custom_ci", SQLITE_UTF8, NULL, coll_ci_cmp) == SQLITE_OK);
+    query(db, "SELECT a='X' COLLATE NOCASE FROM group_case WHERE n=1 GROUP BY a='X'", "1");
+    query(db, "SELECT a='X' FROM group_case WHERE n=1 GROUP BY a='X' COLLATE NOCASE", "0");
+    query(db, "SELECT a='X' COLLATE NOCASE FROM group_case GROUP BY a='X' COLLATE NOCASE", "1");
+    query(db, "SELECT a COLLATE NOCASE='X' FROM group_case WHERE n=1 GROUP BY a", "1");
+    query(db, "SELECT count(*) FROM group_case GROUP BY a COLLATE NOCASE", "2");
+    query(db, "SELECT a='X' COLLATE custom_cs FROM group_case WHERE n=1 GROUP BY a='X' COLLATE custom_ci", "0");
+    query(db, "SELECT a='X' COLLATE custom_ci FROM group_case WHERE n=1 GROUP BY a='X' COLLATE custom_cs", "1");
+    CHECK(sqlite3_create_collation(db, "custom_cs", SQLITE_UTF8, NULL, NULL) == SQLITE_OK);
+    CHECK(sqlite3_create_collation(db, "custom_ci", SQLITE_UTF8, NULL, NULL) == SQLITE_OK);
+    exec(db, "DROP TABLE group_case");
+}
+
+/* A COLLATE anywhere in an operand applies to the whole operand. */
+static void nested_collations(sqlite3 *db) {
+    exec(db, "CREATE TABLE nested_case(a TEXT,b TEXT COLLATE NOCASE,n INTEGER);"
+             "CREATE INDEX nested_case_a ON nested_case(a);"
+             "INSERT INTO nested_case VALUES('x','Q',1),('X','q',2),('y','r',3)");
+    const char *sql[][2] = {
+        {"SELECT max(c) FROM (SELECT count(*) AS c FROM nested_case GROUP BY a||'k' COLLATE NOCASE)", "2"},
+        {"SELECT max(c) FROM (SELECT count(*) AS c FROM nested_case GROUP BY a||'k')", "1"},
+        {"SELECT max(c) FROM (SELECT count(*) AS c FROM nested_case GROUP BY CAST(b AS TEXT))", "2"},
+        {"SELECT max(c) FROM (SELECT count(*) AS c FROM nested_case GROUP BY +b)", "2"},
+        {"SELECT max(c) FROM (SELECT count(*) AS c FROM nested_case GROUP BY b||'k')", "1"},
+        {"SELECT max(c) FROM (SELECT count(*) AS c FROM nested_case"
+         " GROUP BY CASE WHEN n>0 THEN a COLLATE NOCASE END)", "2"},
+        {"SELECT count(*) FROM nested_case WHERE a||'k' COLLATE NOCASE='XK'", "2"},
+        {"SELECT count(*) FROM nested_case WHERE a=''||('X' COLLATE NOCASE)", "2"},
+        {"SELECT count(*) FROM nested_case WHERE a||'k' COLLATE NOCASE IN('XK')", "2"},
+        {"SELECT count(*) FROM nested_case WHERE a||'k' COLLATE NOCASE BETWEEN 'XK' AND 'XK'", "2"},
+        {"SELECT count(*) FROM nested_case WHERE CAST(b AS TEXT)='Q'", "2"},
+        {"SELECT count(DISTINCT a||'k' COLLATE NOCASE) FROM nested_case", "2"},
+        {"SELECT count(*) FROM (SELECT DISTINCT a||'k' COLLATE NOCASE FROM nested_case)", "2"},
+        {"SELECT count(*) FROM (SELECT a||'k' COLLATE NOCASE AS z FROM nested_case) WHERE z='XK'", "2"},
+        {"SELECT count(*) FROM nested_case p JOIN nested_case q ON p.a||'k' COLLATE NOCASE=q.a||'k'", "5"},
+        {"SELECT CASE a||'k' COLLATE NOCASE WHEN 'XK' THEN 'same' END FROM nested_case WHERE n=1", "same"},
+        {"SELECT n FROM nested_case ORDER BY a||'k' COLLATE NOCASE DESC,n DESC LIMIT 1 OFFSET 1", "2"},
+        {"SELECT (a||'k' COLLATE NOCASE) COLLATE BINARY='XK' FROM nested_case WHERE n=1", "0"},
+        {"SELECT (first_value(a COLLATE NOCASE) OVER ())='X' FROM nested_case WHERE n=1", "1"},
+        {"SELECT ((first_value(a) OVER (ORDER BY a COLLATE NOCASE))||'')='X' FROM nested_case WHERE n=1", "0"},
+        {"SELECT ((first_value(a) OVER (PARTITION BY a COLLATE NOCASE))||'')='X' FROM nested_case WHERE n=1", "0"},
+        {"SELECT count(*) FROM (SELECT row_number() OVER (PARTITION BY a||'k' COLLATE NOCASE) AS r"
+         " FROM nested_case) WHERE r=2", "1"},
+        {"SELECT z='XK' FROM (SELECT min(a||'k' COLLATE NOCASE) AS z FROM nested_case)", "1"},
+        {"SELECT count(*) FROM (SELECT DISTINCT min(a||'k' COLLATE NOCASE) FROM nested_case GROUP BY n)", "2"},
+    };
+    for (size_t i = 0; i < sizeof(sql)/sizeof(*sql); i++) query(db, sql[i][0], sql[i][1]);
+    exec(db, "DROP TABLE nested_case");
+}
+
+/* WHERE, GROUP BY and HAVING may name a result column. A column of the
+ * table takes precedence, wherever the table comes from. */
+static void clause_aliases(sqlite3 *db) {
+    exec(db, "CREATE TABLE aliased(a TEXT,n INTEGER);"
+             "INSERT INTO aliased VALUES('x',1),('X',2),('y',3);"
+             "CREATE VIEW alias_view AS SELECT n%2 AS odd,count(*) AS c FROM aliased GROUP BY odd;"
+             "CREATE VIEW alias_names(p,q) AS SELECT a,n FROM aliased;"
+             "CREATE VIEW alias_star AS SELECT * FROM aliased;"
+             "CREATE TABLE alias_explicit_rid(rowid INTEGER,x INTEGER);"
+             "INSERT INTO alias_explicit_rid VALUES(7,10);"
+             "CREATE VIEW alias_explicit_rid_v AS SELECT * FROM alias_explicit_rid;"
+             "CREATE TABLE alias_inner_cte(other INTEGER);"
+             "INSERT INTO alias_inner_cte VALUES(1);"
+             "CREATE TABLE alias_log(odd,c);"
+             "CREATE TRIGGER alias_fire AFTER UPDATE ON aliased BEGIN"
+             " INSERT INTO alias_log SELECT n%2 AS odd,count(*) FROM aliased GROUP BY odd HAVING odd=1; END;"
+             "ATTACH ':memory:' AS alias_other;"
+             "CREATE TABLE alias_other.aliased(k INTEGER);"
+             "INSERT INTO alias_other.aliased VALUES(5),(7);"
+             "CREATE VIEW alias_other.other_view AS SELECT k%2 AS n,count(*) AS c FROM aliased GROUP BY n");
+    const char *sql[][2] = {
+        {"SELECT a='X' COLLATE NOCASE AS z FROM aliased GROUP BY z HAVING count(*)=2", "1"},
+        {"SELECT count(*) FROM aliased GROUP BY n%2 HAVING n%2=1", "2"},
+        {"SELECT count(*) AS c FROM aliased GROUP BY n%2 HAVING c>1", "2"},
+        {"SELECT n%2 AS odd FROM aliased GROUP BY odd HAVING odd+count(*)=3", "1"},
+        {"SELECT max(n) AS m,n%2 AS odd FROM aliased GROUP BY odd HAVING odd=0", "2"},
+        {"SELECT n+10 AS z FROM aliased WHERE z=12", "12"},
+        {"SELECT count(*),2 AS z FROM aliased GROUP BY z", "3"},
+        {"SELECT count(*),upper(a) AS \"my name\" FROM aliased GROUP BY \"my name\" HAVING \"my name\"='X'", "2"},
+        /* The table's own columns win over an alias. */
+        {"SELECT a AS n FROM aliased WHERE n=2", "X"},
+        {"SELECT upper(a) AS n FROM aliased GROUP BY n HAVING n=1", "X"},
+        {"SELECT upper(p) AS q FROM alias_names GROUP BY q HAVING q=1", "X"},
+        {"SELECT count(*),upper(p) AS n FROM alias_names GROUP BY n HAVING n='X'", "2"},
+        {"WITH w(p,q) AS (SELECT a,n FROM aliased)"
+         " SELECT count(*),upper(p) AS a FROM w GROUP BY a HAVING a='X'", "2"},
+        {"SELECT count(*),upper(p) AS a FROM (SELECT a AS p FROM aliased) GROUP BY a HAVING a='X'", "2"},
+        {"SELECT c FROM alias_view WHERE odd=1", "2"},
+        {"SELECT odd AS rowid FROM alias_view WHERE rowid=1", "1"},
+        {"SELECT odd AS oid FROM alias_view GROUP BY oid HAVING oid=1", "1"},
+        {"SELECT 99 AS rowid FROM alias_star WHERE rowid=99 LIMIT 1", "99"},
+        {"SELECT 99 AS rowid FROM (SELECT * FROM aliased) WHERE rowid=99 LIMIT 1", "99"},
+        {"SELECT 99 AS rowid FROM alias_explicit_rid_v WHERE rowid=7", "99"},
+        {"SELECT 99 AS rowid FROM (SELECT * FROM alias_explicit_rid) WHERE rowid=7", "99"},
+        {"SELECT 99 AS k FROM (WITH alias_inner_cte(k) AS (SELECT 1) SELECT * FROM alias_inner_cte) WHERE k=1", "99"},
+        {"SELECT (SELECT count(rowid) FROM alias_view) FROM aliased", "3"},
+        {"SELECT c FROM alias_other.other_view", "2"},
+        {"SELECT count(*),type AS k FROM alias_other.sqlite_master GROUP BY k HAVING k='view'", "1"},
+    };
+    for (size_t i = 0; i < sizeof(sql)/sizeof(*sql); i++) query(db, sql[i][0], sql[i][1]);
+    exec(db, "UPDATE aliased SET n=5 WHERE n=3");
+    query(db, "SELECT c FROM alias_log", "2");
+    const char *bad[] = {
+        "SELECT n AS z FROM aliased GROUP BY aliased.z",
+        "SELECT count(*) AS z FROM aliased GROUP BY z",
+        "SELECT n AS z,z+1 FROM aliased",
+        "SELECT rowid FROM alias_view",
+    };
+    for (size_t i = 0; i < sizeof(bad)/sizeof(*bad); i++)
+        CHECK(sqlite3_exec(db, bad[i], NULL, NULL, NULL) == SQLITE_ERROR);
+    exec(db, "DETACH alias_other;"
+             "DROP VIEW alias_view;DROP VIEW alias_names;DROP VIEW alias_star;"
+             "DROP VIEW alias_explicit_rid_v;DROP TABLE alias_explicit_rid;"
+             "DROP TABLE alias_inner_cte;DROP TABLE aliased;DROP TABLE alias_log");
+}
+
+/* A subquery may name an alias of the query around it. The alias keeps the
+ * value that it has in the outer query. */
+static void outer_aliases(sqlite3 *db) {
+    exec(db, "CREATE TABLE outer_t(n INTEGER);INSERT INTO outer_t VALUES(1),(2),(3);"
+             "CREATE TABLE outer_u(z INTEGER);INSERT INTO outer_u VALUES(1),(2),(10)");
+    const char *sql[][2] = {
+        {"SELECT n+1 AS k FROM outer_t WHERE EXISTS (SELECT 1 FROM outer_u WHERE z=k)", "2"},
+        {"SELECT sum(n) FROM outer_t WHERE n IN (SELECT n+0 AS k FROM outer_t p"
+         " WHERE EXISTS (SELECT 1 FROM outer_t WHERE n>k))", "3"},
+        {"SELECT n%2 AS k FROM outer_t p GROUP BY k HAVING (SELECT count(*) FROM outer_t WHERE n>k)=3", "0"},
+        {"SELECT CASE WHEN n>2 THEN n ELSE 9 END AS k FROM outer_t p"
+         " WHERE (SELECT count(*) FROM outer_t WHERE n>=k)=1", "3"},
+        /* The subquery's own columns and aliases win. */
+        {"SELECT n AS z FROM outer_t WHERE NOT EXISTS (SELECT 1 FROM outer_u WHERE z=10)", NULL},
+        {"SELECT n AS k FROM outer_t WHERE (SELECT z AS k FROM outer_u WHERE k=10)=10 AND n=2", "2"},
+        /* Both queries read the same table by the same name. */
+        {"SELECT sum(n) FROM outer_t WHERE n IN (SELECT n+0 AS k FROM outer_t"
+         " WHERE EXISTS (SELECT 1 FROM outer_t WHERE n>k))", "3"},
+        /* An aggregate belongs to the outer query's group. */
+        {"SELECT count(*) AS c FROM outer_t GROUP BY n%2 HAVING EXISTS (SELECT 1 FROM outer_u WHERE z<c)", "2"},
+        {"SELECT sum(n)+1 AS c FROM outer_t GROUP BY n%2 HAVING (SELECT count(*) FROM outer_u WHERE z<c)=2"
+         " AND c>3", "5"},
+        {"SELECT max(n) AS c FROM outer_t GROUP BY n%2 HAVING (SELECT count(*) FROM outer_t WHERE n>c)=1", "2"},
+        {"SELECT count(*) AS c FROM outer_t GROUP BY n%2 HAVING EXISTS"
+         " (SELECT 1 FROM outer_u GROUP BY z HAVING count(*)<c)", "2"},
+        {"SELECT sum(n) FROM outer_t GROUP BY n%2 HAVING sum(n) IN (SELECT z*2 FROM outer_u WHERE z=2)", "4"},
+        {"SELECT (SELECT max(z) FROM outer_u) AS k FROM outer_t"
+         " WHERE n=1 AND EXISTS (SELECT 1 FROM outer_u WHERE z=k)", "10"},
+        /* A column behind an alias compares as itself, other values do not. */
+        {"SELECT CAST(n AS TEXT) AS k FROM outer_t WHERE EXISTS (SELECT 1 FROM (SELECT '2' AS s) WHERE s=k)", "2"},
+        {"SELECT count(*) FROM (SELECT 'A' COLLATE NOCASE AS k FROM outer_t WHERE (SELECT 'a'=k))", "3"},
+        /* An alias for an alias, two levels down. */
+        {"SELECT n AS k FROM outer_t WHERE n>1 AND EXISTS (SELECT k AS w FROM outer_u"
+         " WHERE EXISTS (SELECT 1 FROM outer_t WHERE n>w))", "2"},
+        {"SELECT n+0 AS k FROM outer_t p WHERE n>1 AND EXISTS (SELECT 1 FROM outer_u"
+         " WHERE EXISTS (SELECT 1 FROM outer_t WHERE n>k))", "2"},
+    };
+    for (size_t i = 0; i < sizeof(sql)/sizeof(*sql); i++) {
+        if (sql[i][1]) query(db, sql[i][0], sql[i][1]);
+        else {
+            sqlite3_stmt *st = prepare(db, sql[i][0]);
+            CHECK(sqlite3_step(st) == SQLITE_DONE);
+            CHECK(sqlite3_finalize(st) == SQLITE_OK);
+        }
+    }
+    /* An aggregate has no value yet in WHERE. */
+    CHECK(sqlite3_exec(db, "SELECT count(*) AS k FROM outer_t WHERE EXISTS"
+                           " (SELECT 1 FROM outer_u WHERE z<k)", NULL, NULL, NULL) == SQLITE_ERROR);
+    exec(db, "DROP TABLE outer_t;DROP TABLE outer_u");
+}
+
+/* An aggregate belongs to the innermost query whose columns it reads, even
+ * if it is written in a subquery of that query. */
+static void outer_aggregates(sqlite3 *db) {
+    exec(db, "CREATE TABLE agg_t(a TEXT,n INTEGER);INSERT INTO agg_t VALUES('x',1),('X',2),('y',3);"
+             "CREATE TABLE agg_u(z INTEGER);INSERT INTO agg_u VALUES(1),(2),(10)");
+    const char *sql[][2] = {
+        {"SELECT (SELECT sum(n) FROM agg_u) FROM agg_t", "6"},
+        {"SELECT (SELECT count(agg_t.n)) FROM agg_t WHERE n>50", "0"},
+        {"SELECT (SELECT sum(agg_t.n)+count(*) FROM agg_u) FROM agg_t", "9"},
+        {"SELECT (SELECT max(n)||'-'||max(z) FROM agg_u) FROM agg_t", "3-10"},
+        {"SELECT n%2 FROM agg_t GROUP BY n%2 HAVING (SELECT count(agg_t.n))>1", "1"},
+        {"SELECT n%2 FROM agg_t GROUP BY n%2 HAVING (SELECT (SELECT count(agg_t.n)))>1", "1"},
+        {"SELECT n%2 AS k FROM agg_t GROUP BY k HAVING (SELECT count(k))>1", "1"},
+        {"SELECT n%2 FROM agg_t GROUP BY n%2 HAVING (SELECT group_concat(agg_t.a,'+'))='x+y'", "1"},
+        {"SELECT n%2 FROM agg_t GROUP BY n%2 ORDER BY (SELECT -sum(agg_t.n)) LIMIT 1", "1"},
+        {"SELECT n%2 FROM agg_t GROUP BY n%2 HAVING EXISTS"
+         " (SELECT 1 FROM agg_u GROUP BY z HAVING count(z)<count(agg_t.n))", "1"},
+        {"WITH c AS (SELECT n FROM agg_t) SELECT (SELECT sum(c.n)) FROM c", "6"},
+        /* These read the subquery's own columns, or none. */
+        {"SELECT (SELECT sum(n+z) FROM agg_u) FROM agg_t WHERE n=3", "22"},
+        {"SELECT (SELECT count(*) FROM agg_u) FROM agg_t WHERE n=3", "3"},
+        {"SELECT (SELECT max(n) FROM agg_t WHERE n<3) FROM agg_t WHERE n=3", "2"},
+    };
+    for (size_t i = 0; i < sizeof(sql)/sizeof(*sql); i++) query(db, sql[i][0], sql[i][1]);
+    /* The outer query has no aggregates in these places. */
+    const char *bad[] = {
+        "SELECT n FROM agg_t WHERE (SELECT count(agg_t.n))>0",
+        "UPDATE agg_t SET n=(SELECT count(agg_t.n) FROM agg_u)",
+        "DELETE FROM agg_t WHERE (SELECT count(agg_t.n))=1",
+    };
+    for (size_t i = 0; i < sizeof(bad)/sizeof(*bad); i++)
+        CHECK(sqlite3_exec(db, bad[i], NULL, NULL, NULL) == SQLITE_ERROR);
+    exec(db, "DROP TABLE agg_t;DROP TABLE agg_u");
+}
+
+static void filter_step(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    (void)argc;
+    int *digits = sqlite3_aggregate_context(ctx, sizeof(int));
+    *digits = *digits * 10 + sqlite3_value_int(argv[0]);
+}
+
+static void filter_final(sqlite3_context *ctx) {
+    sqlite3_result_int(ctx, *(int *)sqlite3_aggregate_context(ctx, sizeof(int)));
+}
+
+static void filter_scalar(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    (void)argc;
+    sqlite3_result_value(ctx, argv[0]);
+}
+
+/* FILTER chooses the rows that one aggregate sees. The fast paths for
+ * indexed and range aggregates have to leave it to the general one. */
+static void filtered_aggregates(sqlite3 *db) {
+    exec(db, "CREATE TABLE filter_t(id INTEGER PRIMARY KEY,a TEXT COLLATE NOCASE,n INTEGER);"
+             "CREATE INDEX filter_n ON filter_t(n);"
+             "INSERT INTO filter_t VALUES(1,'x',1),(2,'X',2),(3,'y',3);"
+             "CREATE TABLE filter_u(z INTEGER);INSERT INTO filter_u VALUES(1),(2),(10)");
+    const char *sql[][2] = {
+        {"SELECT count(*) FILTER (WHERE n>1) FROM filter_t", "2"},
+        {"SELECT count(*) filter (where n>1)+count(*) FROM filter_t", "5"},
+        {"SELECT max(n) FILTER (WHERE n<3) FROM filter_t", "2"},
+        {"SELECT min(n) FILTER (WHERE n>1) FROM filter_t", "2"},
+        {"SELECT sum(n) FILTER (WHERE n<>2) FROM filter_t WHERE id BETWEEN 1 AND 3", "4"},
+        {"SELECT count(*) FILTER (WHERE a='x') FROM filter_t WHERE n>=1", "2"},
+        {"SELECT ifnull(sum(n) FILTER (WHERE n>9),'none') FROM filter_t", "none"},
+        {"SELECT count(*) FILTER (WHERE NULL) FROM filter_t", "0"},
+        {"SELECT count(DISTINCT a) FILTER (WHERE n<3) FROM filter_t", "1"},
+        {"SELECT min(a) FILTER (WHERE n<3) FROM filter_t", "x"},
+        {"SELECT array_agg(n) FILTER (WHERE n>1) FROM filter_t", "[2,3]"},
+        {"SELECT group_concat(a,'+') FILTER (WHERE n<>2) FROM filter_t", "x+y"},
+        /* Different filters make different aggregates. */
+        {"SELECT sum(n) FILTER (WHERE n>1)||' '||sum(n) FILTER (WHERE n<3)||' '||sum(n) FROM filter_t", "5 3 6"},
+        {"SELECT n%2 FROM filter_t GROUP BY n%2 HAVING count(*) FILTER (WHERE n>1)<count(*)", "1"},
+        {"SELECT n%2 FROM filter_t GROUP BY n%2 ORDER BY sum(n) FILTER (WHERE n<3) LIMIT 1", "1"},
+        {"SELECT count(*) FILTER (WHERE n IN (SELECT z FROM filter_u)) FROM filter_t", "2"},
+        {"SELECT count(*) FILTER (WHERE EXISTS (SELECT 1 FROM filter_u WHERE z=n)) FROM filter_t", "2"},
+        {"SELECT sum(n) FILTER (WHERE z>1) FROM filter_t JOIN filter_u ON z=n", "2"},
+        /* The filter counts when choosing the query that owns an aggregate. */
+        {"SELECT (SELECT count(*) FILTER (WHERE filter_t.n>1) FROM filter_u) FROM filter_t", "2"},
+        {"SELECT (SELECT count(z) FILTER (WHERE filter_t.n>1) FROM filter_u) FROM filter_t WHERE n=3", "3"},
+        /* A window sees only the rows of its frame that pass. */
+        {"SELECT group_concat(s) FROM (SELECT ifnull(sum(n) FILTER (WHERE n<>2) OVER (ORDER BY n),'-') AS s"
+         " FROM filter_t ORDER BY n)", "1,1,4"},
+        {"SELECT group_concat(s) FROM (SELECT count(*) FILTER (WHERE n<>2) OVER"
+         " (ORDER BY n ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM filter_t ORDER BY n)", "1,1,1"},
+        {"SELECT DISTINCT array_agg(n) FILTER (WHERE n>1) OVER () FROM filter_t", "[2,3]"},
+        /* FILTER stays an ordinary name everywhere else. */
+        {"SELECT n AS filter FROM filter_t WHERE filter>2", "3"},
+        {"SELECT max(n) filter FROM filter_t", "3"},
+    };
+    for (size_t i = 0; i < sizeof(sql)/sizeof(*sql); i++) query(db, sql[i][0], sql[i][1]);
+    const char *bad[] = {
+        "SELECT abs(n) FILTER (WHERE n>1) FROM filter_t",
+        "SELECT max(n,2) FILTER (WHERE n>1) FROM filter_t",
+        "SELECT row_number() FILTER (WHERE n>1) OVER (ORDER BY n) FROM filter_t",
+        "SELECT count(*) FILTER (WHERE count(*)>1) FROM filter_t",
+        "SELECT count(*) FILTER (WHERE nosuch) FROM filter_t",
+        "SELECT count(*) FILTER (n>1) FROM filter_t",
+    };
+    for (size_t i = 0; i < sizeof(bad)/sizeof(*bad); i++)
+        CHECK(sqlite3_exec(db, bad[i], NULL, NULL, NULL) == SQLITE_ERROR);
+    /* Application-defined aggregates take a FILTER; scalar functions do not. */
+    CHECK(sqlite3_create_function(db, "filter_digits", 1, SQLITE_UTF8, NULL, NULL,
+                                  filter_step, filter_final) == SQLITE_OK);
+    CHECK(sqlite3_create_function(db, "filter_same", 1, SQLITE_UTF8, NULL, filter_scalar,
+                                  NULL, NULL) == SQLITE_OK);
+    query(db, "SELECT filter_digits(n) FILTER (WHERE n<>2) FROM filter_t", "13");
+    query(db, "SELECT count(*) FILTER (WHERE n>1) FROM filter_t", "2");
+    CHECK(sqlite3_exec(db, "SELECT filter_same(n) FILTER (WHERE n>1) FROM filter_t",
+                       NULL, NULL, NULL) == SQLITE_ERROR);
+    CHECK(sqlite3_create_function(db, "filter_digits", 1, SQLITE_UTF8, NULL, NULL, NULL, NULL) == SQLITE_OK);
+    CHECK(sqlite3_create_function(db, "filter_same", 1, SQLITE_UTF8, NULL, NULL, NULL, NULL) == SQLITE_OK);
+    exec(db, "DROP TABLE filter_t;DROP TABLE filter_u");
+}
+
+/* EXISTS over an outer column, in each shape that the single-table fast
+ * path does not handle. */
+static void correlated_exists(sqlite3 *db) {
+    exec(db, "CREATE TABLE exists_t(n INTEGER);INSERT INTO exists_t VALUES(1),(2),(3);"
+             "CREATE TABLE exists_u(z INTEGER);INSERT INTO exists_u VALUES(1),(2),(10)");
+    const char *sql[][2] = {
+        {"EXISTS (SELECT 1 FROM exists_t q,exists_u WHERE q.n>p.n)", "2"},
+        {"NOT EXISTS (SELECT 1 FROM exists_t q,exists_u WHERE q.n>p.n)", "1"},
+        {"EXISTS (SELECT 1 FROM (SELECT n FROM exists_t) WHERE n>p.n)", "2"},
+        {"EXISTS (SELECT 1 FROM exists_u WHERE EXISTS (SELECT 1 FROM exists_t WHERE n>p.n))", "2"},
+        {"EXISTS (WITH d AS (SELECT p.n AS k) SELECT 1 FROM d WHERE k>1)", "2"},
+        {"EXISTS (SELECT 1 FROM exists_u GROUP BY z HAVING max(z)=p.n)", "2"},
+        {"EXISTS (SELECT count(*) FROM exists_u WHERE z>99+p.n)", "3"},
+        {"EXISTS (SELECT 1 FROM exists_u WHERE z>=p.n LIMIT 1 OFFSET 2)", "1"},
+        {"EXISTS (VALUES(p.n))", "3"},
+    };
+    for (size_t i = 0; i < sizeof(sql)/sizeof(*sql); i++) {
+        char q[256];
+        snprintf(q, sizeof(q), "SELECT count(*) FROM exists_t p WHERE %s", sql[i][0]);
+        query(db, q, sql[i][1]);
+    }
+    CHECK(sqlite3_exec(db, "SELECT 1 FROM exists_t p WHERE EXISTS (VALUES(p.nosuch))",
+                       NULL, NULL, NULL) == SQLITE_ERROR);
+    exec(db, "DROP TABLE exists_t;DROP TABLE exists_u");
+}
+
+/* A loose index scan names its columns like any other SELECT. */
+static void distinct_names(sqlite3 *db) {
+    exec(db, "CREATE TABLE distinct_name(a INTEGER);"
+             "CREATE INDEX distinct_name_a ON distinct_name(a);"
+             "INSERT INTO distinct_name VALUES(1),(1)");
+    const char *sql[][2] = {
+        {"SELECT DISTINCT t.a FROM distinct_name t", "a"},
+        {"SELECT DISTINCT t.a AS z FROM distinct_name t", "z"},
+        {"SELECT max(t.a) FROM distinct_name t", "max(t.a)"},
+    };
+    for (size_t i = 0; i < sizeof(sql)/sizeof(*sql); i++) {
+        sqlite3_stmt *st = prepare(db, sql[i][0]);
+        CHECK(sqlite3_step(st) == SQLITE_ROW);
+        CHECK(!strcmp(sqlite3_column_name(st, 0), sql[i][1]));
+        CHECK(sqlite3_finalize(st) == SQLITE_OK);
+    }
+    exec(db, "DROP TABLE distinct_name");
 }
 
 static void order_positions(sqlite3 *db) {
@@ -1280,6 +1637,85 @@ static void formatted_aggregates(sqlite3 *db) {
     CHECK(sqlite3_finalize(rounds) == SQLITE_OK);
 }
 
+/* SQLite takes the other columns of a query with one MIN or MAX from the
+ * row that holds the extreme. */
+static void bare_columns_follow_extreme(sqlite3 *db) {
+    exec(db, "CREATE TABLE ext(id INTEGER PRIMARY KEY, g, n, label TEXT);"
+             "INSERT INTO ext VALUES(1,'x',5,'five'),(2,'x',9,'nine'),(3,'x',2,'two'),"
+             "(4,'y',NULL,'none'),(5,'y',7,'seven'),(6,'y',8,'eight'),(7,'z',NULL,'null')");
+    static const struct { const char *sql, *expected; } cases[] = {
+        {"SELECT label FROM (SELECT max(n), label FROM ext)", "nine"},
+        {"SELECT label FROM (SELECT min(n), label FROM ext)", "two"},
+        {"SELECT label FROM (SELECT count(*), max(n), sum(n), label FROM ext)", "nine"},
+        {"SELECT label FROM (SELECT max(n+0), label FROM ext WHERE n < 9)", "eight"},
+        {"SELECT group_concat(label,'|') FROM (SELECT max(n), label FROM ext "
+         "WHERE n IS NOT NULL GROUP BY g ORDER BY g)", "nine|eight"},
+        {"SELECT group_concat(label,'|') FROM (SELECT min(n), label FROM ext "
+         "GROUP BY g ORDER BY g)", "two|seven|null"},
+        {"SELECT group_concat(label,'|') FROM (SELECT max(n) FILTER (WHERE n < 9), label "
+         "FROM ext WHERE g < 'z' GROUP BY g ORDER BY g)", "five|eight"},
+        {"SELECT group_concat(label,'|') FROM (SELECT label FROM ext WHERE g < 'z' "
+         "GROUP BY g HAVING max(n) > 0 ORDER BY label)", "eight|nine"},
+        {"SELECT label FROM (SELECT max(a.n), b.label FROM ext a JOIN ext b ON b.id = a.id)", "nine"},
+        {"SELECT label FROM (SELECT max(DISTINCT n), upper(label) AS label FROM ext)", "NINE"},
+        {"SELECT count(*) || ifnull(l,'-') FROM (SELECT max(n), label AS l FROM ext WHERE n > 99)", "1-"},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) query(db, cases[i].sql, cases[i].expected);
+
+    /* So does the spelling of a key that groups values which differ. */
+    exec(db, "CREATE TABLE keys(id INTEGER PRIMARY KEY, a TEXT COLLATE NOCASE, x);"
+             "INSERT INTO keys VALUES(1,'b',1),(2,'B',1.0),(3,'b',1),(4,'C',2.0),(5,'c',2)");
+    query(db, "SELECT group_concat(a,'|') FROM (SELECT max(id), a FROM keys GROUP BY a ORDER BY a)", "b|c");
+    query(db, "SELECT group_concat(a,'|') FROM (SELECT max(-abs(id-2)), a FROM keys GROUP BY a ORDER BY a)", "B|C");
+    query(db, "SELECT group_concat(x,'|') FROM (SELECT max(-abs(id-2)), x FROM keys GROUP BY x ORDER BY x)", "1.0|2.0");
+
+    /* Ascending rows replace every group's row each time. The bytes of the
+     * replaced ones are dropped along the way, so the live ones must move. */
+    exec(db, "CREATE TABLE log(id INTEGER PRIMARY KEY, who TEXT, body TEXT);"
+             "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i < 4000) "
+             "INSERT INTO log SELECT i, 'user' || (i % 7), printf('%d:%0100d', i, i) FROM c");
+    query(db, "SELECT group_concat(who || '=' || substr(body,1,5),'|') FROM "
+              "(SELECT who, max(id), body FROM log GROUP BY who ORDER BY who)",
+          "user0=3997:|user1=3998:|user2=3999:|user3=4000:|user4=3994:|user5=3995:|user6=3996:");
+    query(db, "SELECT substr(body,1,5) FROM (SELECT max(id), body FROM log)", "4000:");
+}
+
+static void in_list_with_other_terms(sqlite3 *db) {
+    /* WITHOUT ROWID tables checked the listed column a second time without
+     * having read it, and so lost every row. */
+    exec(db, "CREATE TABLE wr(k INTEGER, n INTEGER, g INTEGER, u INTEGER UNIQUE, PRIMARY KEY(k)) WITHOUT ROWID;"
+             "INSERT INTO wr VALUES(1,5,7,10),(2,6,8,20),(3,0,9,30),(4,7,4,40)");
+    static const struct { const char *sql, *expected; } cases[] = {
+        {"SELECT group_concat(g,'|') FROM (SELECT g FROM wr WHERE k IN (1,3,4,5) AND n > 0 ORDER BY g)", "4|7"},
+        {"SELECT g FROM wr WHERE k IN (1,3) AND n > 0", "7"},
+        {"SELECT group_concat(g,'|') FROM (SELECT g FROM wr WHERE u IN (10,30,40) AND n IS NOT NULL ORDER BY g)", "4|7|9"},
+        {"SELECT group_concat(g,'|') FROM (SELECT g FROM wr WHERE (k = 1 OR k = 4) AND n > 0 ORDER BY g)", "4|7"},
+        {"SELECT g FROM wr WHERE k IN (1,3,4) AND n > 0 ORDER BY k DESC LIMIT 1", "4"},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) query(db, cases[i].sql, cases[i].expected);
+}
+
+static void exists_compares_current_row(sqlite3 *db) {
+    /* The plan kept the first outer row's value for the comparison that the
+     * index does not cover. */
+    exec(db, "CREATE TABLE eo(id INTEGER PRIMARY KEY, n INTEGER);"
+             "CREATE TABLE ei(fk INTEGER, tag TEXT, n INTEGER);"
+             "CREATE INDEX ei_tag ON ei(tag);"
+             "INSERT INTO eo VALUES(1,1),(2,2),(3,3),(4,4);"
+             "INSERT INTO ei VALUES(2,'2',20),(4,'2',40),(1,'9',10)");
+    query(db, "SELECT group_concat(id,'|') FROM (SELECT id FROM eo WHERE EXISTS "
+              "(SELECT 1 FROM ei WHERE ei.fk = eo.id AND ei.tag = '2') ORDER BY id)", "2|4");
+    query(db, "SELECT group_concat(id,'|') FROM (SELECT id FROM eo WHERE NOT EXISTS "
+              "(SELECT 1 FROM ei WHERE ei.tag = '2' AND ei.fk = eo.id) ORDER BY id)", "1|3");
+    sqlite3_stmt *st = prepare(db, "SELECT count(*) FROM eo WHERE EXISTS "
+                                   "(SELECT 1 FROM ei WHERE ei.tag = '2' AND ei.n = ?1)");
+    CHECK(sqlite3_bind_int(st, 1, 20) == SQLITE_OK);
+    expect_text(st, "4");
+    CHECK(sqlite3_bind_int(st, 1, 21) == SQLITE_OK);
+    expect_text(st, "0");
+    CHECK(sqlite3_finalize(st) == SQLITE_OK);
+}
+
 static void numeric_aggregates(sqlite3 *db) {
     exec(db, "CREATE TABLE samples(a INTEGER, b REAL, label);"
              "INSERT INTO samples VALUES(1,1.5,'aé'),(2,2.5,x'0077'),"
@@ -1350,6 +1786,14 @@ int main(void) {
     disjunctive_reads(db, writer);
     typed_index_reads(db, writer);
     index_intervals(db);
+    grouped_collations(db);
+    nested_collations(db);
+    clause_aliases(db);
+    outer_aliases(db);
+    outer_aggregates(db);
+    filtered_aggregates(db);
+    correlated_exists(db);
+    distinct_names(db);
     order_positions(db);
     ordered_filters(db);
     base_scan_filters(db, writer);
@@ -1371,6 +1815,9 @@ int main(void) {
     literal_rows(db);
     decimal_rounding(db);
     formatted_aggregates(db);
+    bare_columns_follow_extreme(db);
+    in_list_with_other_terms(db);
+    exists_compares_current_row(db);
     numeric_aggregates(db);
     CHECK(sqlite3_close(writer) == SQLITE_OK);
     CHECK(sqlite3_close(db) == SQLITE_OK);

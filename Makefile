@@ -177,6 +177,7 @@ BEDROCK_SRCS := sqlite/core_bridge.rkt bedrock/std/cstring.rkt bedrock/std/optio
                 sqlite/storage/branch.rkt \
                 sqlite/common/aggregate.rkt \
                 sqlite/runtime/aggregate-scan.rkt \
+                sqlite/runtime/record-layout.rkt \
                 sqlite/runtime/volcano-expr.rkt \
                 sqlite/runtime/volcano.rkt \
                 bedrock/std/hashmap.rkt \
@@ -725,6 +726,15 @@ fuzz-diff: $(STATIC_LIB) tests/fuzz_diff.c | $(BUILD_DIR)
 
 fuzz-concurrent: $(STATIC_LIB) tests/fuzz_concurrent.c | $(BUILD_DIR)
 	$(CC) -O2 -std=c11 -Wall -Wextra -Iinclude tests/fuzz_concurrent.c $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/fuzz_concurrent
+
+# Each seed is its own run of 150 random databases. Fails if any seed finds a
+# mismatch, and prints it.
+FUZZ_SEEDS ?= 1 2 3 4 5 6 177 277 377 477 577 677
+FUZZ_JOBS  ?= 4
+
+.PHONY: fuzz-seeds
+fuzz-seeds: fuzz-diff
+	@printf '%s\n' $(FUZZ_SEEDS) | xargs -P $(FUZZ_JOBS) -n 1 sh tests/fuzz_seed.sh $(BUILD_DIR)
 
 .PHONY: fuzz-object
 fuzz-object: $(STATIC_LIB) tests/fuzz_object_store.c | $(BUILD_DIR)

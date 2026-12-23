@@ -1693,9 +1693,588 @@ struct FnEmitter<'a> {
     used_trap: bool,
     used_memcpy: bool,
     used_intrinsics: BTreeMap<String, String>,
+
+    nibble_vars: HashSet<String>,
+    nibble_masked_vars: HashSet<String>,
+    nibble_sub1_of: HashMap<String, String>,
+}
+
+const ARM64_NIBBLE_MASK: u64 = 0x1111_1111_1111_1111;
+
+fn is_zero_int_atom(e: &CoreExpr) -> bool {
+    matches!(e, CoreExpr::Atom(CoreAtom::Int(0, _)))
+}
+
+fn is_sub1_of_var<'a>(e: &'a CoreExpr) -> Option<&'a str> {
+    match e {
+        CoreExpr::BinOp {
+            op: CoreBinOp::Sub | CoreBinOp::SubNuw | CoreBinOp::SubNsw,
+            lhs,
+            rhs,
+            ..
+        } if matches!(rhs.as_ref(), CoreExpr::Atom(CoreAtom::Int(1, _))) => {
+            if let CoreExpr::Atom(CoreAtom::Var(v, _)) = lhs.as_ref() {
+                Some(v.as_str())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Matches `(bitand x (- x 1))` (either operand order, inline or via a 1-use `sub1` temp).
+fn match_bit_clear<'a>(
+    e: &'a CoreExpr,
+    sub1_of: &'a HashMap<String, String>,
+) -> Option<(&'a str, Option<&'a str>)> {
+    let CoreExpr::BinOp {
+        op: CoreBinOp::And,
+        lhs,
+        rhs,
+        ..
+    } = e
+    else {
+        return None;
+    };
+    let check_pair = |a: &'a CoreExpr, b: &'a CoreExpr| -> Option<(&'a str, Option<&'a str>)> {
+        let CoreExpr::Atom(CoreAtom::Var(v, _)) = a else {
+            return None;
+        };
+        if is_sub1_of_var(b) == Some(v.as_str()) {
+            return Some((v.as_str(), None));
+        }
+        if let CoreExpr::Atom(CoreAtom::Var(sv, _)) = b {
+            if sub1_of.get(sv).map(|s| s.as_str()) == Some(v.as_str()) {
+                return Some((v.as_str(), Some(sv.as_str())));
+            }
+        }
+        None
+    };
+    check_pair(lhs, rhs).or_else(|| check_pair(rhs, lhs))
+}
+
+fn expr_uses_any_var(e: &CoreExpr, vars: &HashSet<String>) -> bool {
+    if vars.is_empty() {
+        return false;
+    }
+    let mut found = false;
+    walk_core_expr(e, &mut |sub| {
+        if let CoreExpr::Atom(CoreAtom::Var(v, _)) = sub {
+            if vars.contains(v) {
+                found = true;
+            }
+        }
+    });
+    found
+}
+
+/// Sound closed-world Core IR analysis for ARM64 16-lane `VMovemask` nibble lowering:
+/// identifies uniquely-bound `i64` variables originating from `<16 x i1>` `VMovemask` whose
+/// every use is strictly in `{ == 0, != 0, ctz, popcnt, x & (x - 1) }` (including across
+/// `Let` and `Loop`/`Continue`). Returns `(nibble_vars, nibble_masked_roots, sub1_of)`.
+fn compute_arm64_nibble_vars(
+    f: &CoreFn,
+) -> (HashSet<String>, HashSet<String>, HashMap<String, String>) {
+    let mut bind_count: HashMap<String, usize> = HashMap::new();
+    for (p, _) in &f.params {
+        *bind_count.entry(p.clone()).or_insert(0) += 1;
+    }
+    walk_core_expr(&f.body, &mut |e| match e {
+        CoreExpr::Let { name, .. } | CoreExpr::ScopedSlot { name, .. } => {
+            *bind_count.entry(name.clone()).or_insert(0) += 1;
+        }
+        CoreExpr::LetValues { names, .. } => {
+            for n in names {
+                *bind_count.entry(n.clone()).or_insert(0) += 1;
+            }
+        }
+        CoreExpr::Loop { bindings, .. } => {
+            for (n, _, _) in bindings {
+                *bind_count.entry(n.clone()).or_insert(0) += 1;
+            }
+        }
+        _ => {}
+    });
+
+    let is_unique = |name: &str| bind_count.get(name).copied().unwrap_or(0) == 1;
+
+    let mut roots: HashSet<String> = HashSet::new();
+    let mut sub1_of: HashMap<String, String> = HashMap::new();
+    let mut edges: Vec<(String, String, bool)> = Vec::new(); // (src, dst, via_bit_clear)
+
+    walk_core_expr(&f.body, &mut |e| {
+        if let CoreExpr::Let { name, ty, rhs, .. } = e {
+            if *ty == CoreType::I64 && is_unique(name) {
+                if let CoreExpr::UnOp {
+                    op: CoreUnOp::VMovemask,
+                    from_ty,
+                    ..
+                } = rhs.as_ref()
+                {
+                    if from_ty.vec_info() == Some((CoreType::I1, 16)) {
+                        roots.insert(name.clone());
+                    }
+                } else if let Some(src) = is_sub1_of_var(rhs) {
+                    sub1_of.insert(name.clone(), src.to_string());
+                }
+            }
+        }
+    });
+
+    if roots.is_empty() {
+        return (HashSet::new(), HashSet::new(), HashMap::new());
+    }
+
+    // Collect derivation edges (`Let` copy/bit-clear and `Loop` init).
+    walk_core_expr(&f.body, &mut |e| match e {
+        CoreExpr::Let { name, ty, rhs, .. } if *ty == CoreType::I64 && is_unique(name) => {
+            if let CoreExpr::Atom(CoreAtom::Var(src, _)) = rhs.as_ref() {
+                edges.push((src.clone(), name.clone(), false));
+            } else if let Some((src, _)) = match_bit_clear(rhs, &sub1_of) {
+                edges.push((src.to_string(), name.clone(), true));
+            }
+        }
+        CoreExpr::Loop { bindings, .. } => {
+            for (bname, bty, init) in bindings {
+                if *bty == CoreType::I64 && is_unique(bname) {
+                    if let CoreExpr::Atom(CoreAtom::Var(src, _)) = init {
+                        edges.push((src.clone(), bname.clone(), false));
+                    } else if let Some((src, _)) = match_bit_clear(init, &sub1_of) {
+                        edges.push((src.to_string(), bname.clone(), true));
+                    }
+                }
+            }
+        }
+        _ => {}
+    });
+
+    // Transitively close `good` starting from `roots`.
+    let mut good: HashSet<String> = roots.clone();
+    loop {
+        let mut added = false;
+        for (src, dst, _) in &edges {
+            if good.contains(src) && !good.contains(dst) && is_unique(dst) {
+                good.insert(dst.clone());
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    // Build undirected adjacency for component invalidation and mask propagation.
+    let mut adj: HashMap<String, Vec<String>> = HashMap::new();
+    for (src, dst, _) in &edges {
+        if good.contains(src) && good.contains(dst) {
+            adj.entry(src.clone()).or_default().push(dst.clone());
+            adj.entry(dst.clone()).or_default().push(src.clone());
+        }
+    }
+
+    // Iteratively validate all uses of `good` variables (and any `sub1` temps feeding them).
+    let mut needs_mask: HashSet<String> = HashSet::new();
+    loop {
+        needs_mask.clear();
+        for (src, dst, via_bc) in &edges {
+            if *via_bc && good.contains(src) && good.contains(dst) {
+                needs_mask.insert(src.clone());
+                needs_mask.insert(dst.clone());
+            }
+        }
+
+        // Track which `sub1_of` temps are used inside valid `match_bit_clear` of `good` vars.
+        let mut bad: HashSet<String> = HashSet::new();
+        let mut loop_stack: Vec<(Option<String>, Vec<String>)> = Vec::new();
+        let mut continue_edges: Vec<(String, String)> = Vec::new();
+
+        #[allow(clippy::too_many_arguments)]
+        fn validate_expr(
+            e: &CoreExpr,
+            good: &HashSet<String>,
+            roots: &HashSet<String>,
+            sub1_of: &HashMap<String, String>,
+            bad: &mut HashSet<String>,
+            needs_mask: &mut HashSet<String>,
+            loop_stack: &mut Vec<(Option<String>, Vec<String>)>,
+            continue_edges: &mut Vec<(String, String)>,
+        ) {
+            match e {
+                CoreExpr::Atom(CoreAtom::Var(v, _)) => {
+                    if good.contains(v) {
+                        bad.insert(v.clone());
+                    } else if let Some(src) = sub1_of.get(v) {
+                        if good.contains(src) {
+                            bad.insert(src.clone());
+                        }
+                    }
+                }
+                CoreExpr::Atom(_)
+                | CoreExpr::Trap { .. }
+                | CoreExpr::Unreachable { .. }
+                | CoreExpr::StackSlot { .. }
+                | CoreExpr::Storage { .. }
+                | CoreExpr::Assume { .. } => {}
+
+                CoreExpr::Let { name, rhs, body, .. } => {
+                    if good.contains(name) {
+                        if roots.contains(name) {
+                            if let CoreExpr::UnOp { arg, .. } = rhs.as_ref() {
+                                validate_expr(arg, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                            }
+                        } else if let CoreExpr::Atom(CoreAtom::Var(src, _)) = rhs.as_ref() {
+                            if !good.contains(src) {
+                                bad.insert(name.clone());
+                            }
+                        } else if let Some((src, _)) = match_bit_clear(rhs, sub1_of) {
+                            if !good.contains(src) {
+                                bad.insert(name.clone());
+                            } else {
+                                needs_mask.insert(src.to_string());
+                                needs_mask.insert(name.clone());
+                            }
+                        } else {
+                            bad.insert(name.clone());
+                        }
+                    } else if let Some(src) = sub1_of.get(name) {
+                        if !good.contains(src) {
+                            validate_expr(rhs, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                        }
+                        // If `src` IS in `good`, `rhs` is `(sub src 1)`; any invalid use of `name`
+                        // outside `match_bit_clear` will mark `src` bad above.
+                    } else {
+                        validate_expr(rhs, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                    }
+                    validate_expr(body, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                }
+
+                CoreExpr::LetValues { rhs, body, .. } => {
+                    validate_expr(rhs, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                    validate_expr(body, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                }
+
+                CoreExpr::ScopedSlot { body, .. } => {
+                    validate_expr(body, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                }
+
+                CoreExpr::Begin { exprs, .. } => {
+                    let last = exprs.len().saturating_sub(1);
+                    for (idx, x) in exprs.iter().enumerate() {
+                        if idx < last {
+                            if let CoreExpr::Atom(CoreAtom::Var(v, _)) = x {
+                                if good.contains(v) {
+                                    continue;
+                                }
+                            }
+                        }
+                        validate_expr(x, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                    }
+                }
+
+                CoreExpr::BinOp {
+                    op: CoreBinOp::Eq | CoreBinOp::Ne,
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    let ok_side = |a: &CoreExpr, b: &CoreExpr, nm: &mut HashSet<String>| -> bool {
+                        if !is_zero_int_atom(b) {
+                            return false;
+                        }
+                        if let CoreExpr::Atom(CoreAtom::Var(v, _)) = a {
+                            return good.contains(v);
+                        }
+                        if let Some((v, _)) = match_bit_clear(a, sub1_of) {
+                            if good.contains(v) {
+                                nm.insert(v.to_string());
+                                return true;
+                            }
+                        }
+                        false
+                    };
+                    if ok_side(lhs, rhs, needs_mask) || ok_side(rhs, lhs, needs_mask) {
+                        return;
+                    }
+                    validate_expr(lhs, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                    validate_expr(rhs, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                }
+
+                CoreExpr::UnOp {
+                    op: CoreUnOp::Ctz | CoreUnOp::CtzNz | CoreUnOp::Popcnt,
+                    arg,
+                    ..
+                } => {
+                    let is_pop = matches!(e, CoreExpr::UnOp { op: CoreUnOp::Popcnt, .. });
+                    if let CoreExpr::Atom(CoreAtom::Var(v, _)) = arg.as_ref() {
+                        if good.contains(v) {
+                            if is_pop {
+                                needs_mask.insert(v.clone());
+                            }
+                            return;
+                        }
+                    }
+                    if let Some((v, _)) = match_bit_clear(arg, sub1_of) {
+                        if good.contains(v) {
+                            needs_mask.insert(v.to_string());
+                            return;
+                        }
+                    }
+                    validate_expr(arg, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                }
+
+                CoreExpr::Loop {
+                    label,
+                    bindings,
+                    body,
+                    ..
+                } => {
+                    let mut bnames = Vec::with_capacity(bindings.len());
+                    for (bname, _, init) in bindings {
+                        bnames.push(bname.clone());
+                        if good.contains(bname) {
+                            if let CoreExpr::Atom(CoreAtom::Var(src, _)) = init {
+                                if !good.contains(src) {
+                                    bad.insert(bname.clone());
+                                }
+                            } else if let Some((src, _)) = match_bit_clear(init, sub1_of) {
+                                if !good.contains(src) {
+                                    bad.insert(bname.clone());
+                                } else {
+                                    needs_mask.insert(src.to_string());
+                                    needs_mask.insert(bname.clone());
+                                }
+                            } else {
+                                bad.insert(bname.clone());
+                                validate_expr(init, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                            }
+                        } else {
+                            validate_expr(init, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                        }
+                    }
+                    loop_stack.push((label.clone(), bnames));
+                    validate_expr(body, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                    loop_stack.pop();
+                }
+
+                CoreExpr::Continue { label, args, .. } => {
+                    let target_bnames = loop_stack
+                        .iter()
+                        .rev()
+                        .find(|(lbl, _)| match label {
+                            Some(want) => lbl.as_deref() == Some(want.as_str()),
+                            None => true,
+                        })
+                        .map(|(_, bs)| bs.clone());
+                    if let Some(bs) = target_bnames {
+                        for (idx, arg) in args.iter().enumerate() {
+                            if let Some(bname) = bs.get(idx) {
+                                if good.contains(bname) {
+                                    if let CoreExpr::Atom(CoreAtom::Var(src, _)) = arg {
+                                        if good.contains(src) {
+                                            continue_edges.push((src.clone(), bname.clone()));
+                                            continue;
+                                        }
+                                    } else if let Some((src, _)) = match_bit_clear(arg, sub1_of) {
+                                        if good.contains(src) {
+                                            needs_mask.insert(src.to_string());
+                                            needs_mask.insert(bname.clone());
+                                            continue_edges.push((src.to_string(), bname.clone()));
+                                            continue;
+                                        }
+                                    }
+                                    bad.insert(bname.clone());
+                                }
+                            }
+                            validate_expr(arg, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                        }
+                    } else {
+                        for arg in args {
+                            validate_expr(arg, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                        }
+                    }
+                }
+
+                // All other CoreExpr variants: recurse into children (any `Var` in `good` will fail).
+                CoreExpr::If { cond, then_br, else_br, .. } => {
+                    validate_expr(cond, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                    validate_expr(then_br, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                    validate_expr(else_br, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                }
+                CoreExpr::Switch { val, cases, default, .. } => {
+                    validate_expr(val, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                    for (_, body) in cases {
+                        validate_expr(body, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                    }
+                    validate_expr(default, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                }
+                CoreExpr::Break { vals, .. } | CoreExpr::Return { vals, .. } => {
+                    for v in vals {
+                        validate_expr(v, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                    }
+                }
+                CoreExpr::BinOp { lhs, rhs, .. } => {
+                    validate_expr(lhs, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                    validate_expr(rhs, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                }
+                CoreExpr::UnOp { arg, .. }
+                | CoreExpr::Load { addr: arg, .. }
+                | CoreExpr::LoadRange { addr: arg, .. }
+                | CoreExpr::TableRef { idx: arg, .. }
+                | CoreExpr::Prefetch { addr: arg, .. }
+                | CoreExpr::AtomicLoad { addr: arg, .. } => {
+                    validate_expr(arg, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                }
+                CoreExpr::VSelect { mask, a, b, .. } => {
+                    validate_expr(mask, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                    validate_expr(a, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                    validate_expr(b, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                }
+                CoreExpr::VExtract { vec: a, idx: b, .. }
+                | CoreExpr::VShuffle { v1: a, v2: b, .. }
+                | CoreExpr::PtrAdd { base: a, offset: b, .. }
+                | CoreExpr::ElemAddr { base: a, idx: b, .. }
+                | CoreExpr::Store { addr: a, val: b, .. }
+                | CoreExpr::AtomicStore { addr: a, val: b, .. }
+                | CoreExpr::AtomicRmw { addr: a, delta: b, .. }
+                | CoreExpr::AtomicXchg { addr: a, val: b, .. } => {
+                    validate_expr(a, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                    validate_expr(b, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                }
+                CoreExpr::VInsert { vec: a, idx: b, val: c, .. }
+                | CoreExpr::Memcpy { dst: a, src: b, nbytes: c, .. }
+                | CoreExpr::Memmove { dst: a, src: b, nbytes: c, .. }
+                | CoreExpr::Memset { dst: a, val: b, nbytes: c, .. }
+                | CoreExpr::Memcmp { a, b, nbytes: c, .. }
+                | CoreExpr::AtomicCas { addr: a, expected: b, desired: c, .. } => {
+                    validate_expr(a, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                    validate_expr(b, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                    validate_expr(c, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                }
+                CoreExpr::Call { args, .. } | CoreExpr::CallC { args, .. } => {
+                    for a in args {
+                        validate_expr(a, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                    }
+                }
+                CoreExpr::CallIndirect { callee, args, .. } => {
+                    validate_expr(callee, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                    for a in args {
+                        validate_expr(a, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                    }
+                }
+                CoreExpr::Dispatch { idx, args, .. } => {
+                    validate_expr(idx, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                    for a in args {
+                        validate_expr(a, good, roots, sub1_of, bad, needs_mask, loop_stack, continue_edges);
+                    }
+                }
+            }
+        }
+
+        validate_expr(
+            &f.body,
+            &good,
+            &roots,
+            &sub1_of,
+            &mut bad,
+            &mut needs_mask,
+            &mut loop_stack,
+            &mut continue_edges,
+        );
+
+        for (s, d) in &continue_edges {
+            adj.entry(s.clone()).or_default().push(d.clone());
+            adj.entry(d.clone()).or_default().push(s.clone());
+        }
+
+        if bad.is_empty() {
+            // Propagate `needs_mask` across connected components so every root feeding a masked loop gets masked.
+            let mut q: Vec<String> = needs_mask.iter().cloned().collect();
+            while let Some(v) = q.pop() {
+                if let Some(ns) = adj.get(&v) {
+                    for nb in ns {
+                        if good.contains(nb) && needs_mask.insert(nb.clone()) {
+                            q.push(nb.clone());
+                        }
+                    }
+                }
+            }
+            break;
+        }
+
+        // Remove bad variables and their entire connected components from `good`.
+        let mut q: Vec<String> = bad.into_iter().collect();
+        while let Some(v) = q.pop() {
+            if good.remove(&v) {
+                if let Some(ns) = adj.get(&v) {
+                    for nb in ns {
+                        if good.contains(nb) {
+                            q.push(nb.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if good.is_empty() {
+            return (HashSet::new(), HashSet::new(), HashMap::new());
+        }
+    }
+
+    let masked_roots: HashSet<String> = roots
+        .into_iter()
+        .filter(|r| good.contains(r) && needs_mask.contains(r))
+        .collect();
+    (good, masked_roots, sub1_of)
 }
 
 impl<'a> FnEmitter<'a> {
+    fn is_nibble_arg(&self, arg: &CoreExpr) -> bool {
+        if let CoreExpr::Atom(CoreAtom::Var(v, _)) = arg {
+            return self.nibble_vars.contains(v);
+        }
+        if let Some((v, _)) = match_bit_clear(arg, &self.nibble_sub1_of) {
+            return self.nibble_vars.contains(v);
+        }
+        false
+    }
+
+    fn emit_arm64_nibble_movemask(
+        &mut self,
+        arg: &CoreExpr,
+        masked: bool,
+        loc: &Loc,
+    ) -> Result<Vec<String>, String> {
+        let Some(av) = self.emit_scalar(arg)? else {
+            return Ok(Vec::new());
+        };
+        let ms = self.fresh_reg("nibs");
+        let mw = self.fresh_reg("nibw");
+        let sh = self.fresh_reg("nibsh");
+        let tr = self.fresh_reg("nibtr");
+        let nib = self.fresh_reg("nib");
+        self.emit(format!("{} = sext <16 x i1> {} to <16 x i8>", ms, av), Some(loc));
+        self.emit(format!("{} = bitcast <16 x i8> {} to <8 x i16>", mw, ms), Some(loc));
+        self.emit(
+            format!(
+                "{} = lshr <8 x i16> {}, <i16 4, i16 4, i16 4, i16 4, i16 4, i16 4, i16 4, i16 4>",
+                sh, mw
+            ),
+            Some(loc),
+        );
+        self.emit(format!("{} = trunc <8 x i16> {} to <8 x i8>", tr, sh), Some(loc));
+        self.emit(format!("{} = bitcast <8 x i8> {} to i64", nib, tr), Some(loc));
+        if masked {
+            let m4 = self.fresh_reg("nib4");
+            self.emit(
+                format!("{} = and i64 {}, {}", m4, nib, ARM64_NIBBLE_MASK),
+                Some(loc),
+            );
+            Ok(vec![m4])
+        } else {
+            Ok(vec![nib])
+        }
+    }
+
     fn fresh_reg(&mut self, prefix: &str) -> String {
         let n = self.reg_counter;
         self.reg_counter += 1;
@@ -1936,9 +2515,33 @@ impl<'a> FnEmitter<'a> {
                     body,
                     ..
                 } => {
-                    let rvals = match self.emit_expr(rhs) {
-                        Ok(v) => v,
-                        Err(e) => break Err(e),
+                    let rvals = if self.is_arm64 && self.nibble_vars.contains(name) {
+                        if let CoreExpr::UnOp {
+                            op: CoreUnOp::VMovemask,
+                            arg,
+                            loc,
+                            ..
+                        } = rhs.as_ref()
+                        {
+                            match self.emit_arm64_nibble_movemask(
+                                arg,
+                                self.nibble_masked_vars.contains(name),
+                                loc,
+                            ) {
+                                Ok(v) => v,
+                                Err(e) => break Err(e),
+                            }
+                        } else {
+                            match self.emit_expr(rhs) {
+                                Ok(v) => v,
+                                Err(e) => break Err(e),
+                            }
+                        }
+                    } else {
+                        match self.emit_expr(rhs) {
+                            Ok(v) => v,
+                            Err(e) => break Err(e),
+                        }
                     };
                     if self.cur_terminated() {
                         break Ok(Vec::new());
@@ -2432,7 +3035,7 @@ impl<'a> FnEmitter<'a> {
             }
 
             CoreExpr::Assume { cond, loc } => {
-                if self.opts.ub_attrs {
+                if self.opts.ub_attrs && !expr_uses_any_var(cond, &self.nibble_vars) {
                     if let Some(cv) = self.emit_scalar(cond)? {
                         self.use_intrinsic("@llvm.assume", "declare void @llvm.assume(i1)");
                         self.emit(format!("call void @llvm.assume(i1 {})", cv), Some(loc));
@@ -4063,24 +4666,53 @@ impl<'a> FnEmitter<'a> {
             CoreUnOp::Ctz | CoreUnOp::Clz | CoreUnOp::CtzNz | CoreUnOp::ClzNz => {
                 let is_ctz = matches!(op, CoreUnOp::Ctz | CoreUnOp::CtzNz);
                 let is_nz = self.opts.ub_attrs && matches!(op, CoreUnOp::CtzNz | CoreUnOp::ClzNz);
+                let is_nibble_ctz = is_ctz && self.is_arm64 && self.is_nibble_arg(arg);
                 let suf = core_type_intrinsic_suffix(from_ty);
                 let iname = format!("@llvm.{}.{}", if is_ctz { "cttz" } else { "ctlz" }, suf);
                 self.use_intrinsic(
                     iname.clone(),
                     format!("declare {} {}({}, i1)", flt, iname, flt),
                 );
-                self.emit(
-                    format!(
-                        "{} = call {} {}({} {}, i1 {})",
-                        r,
-                        flt,
-                        iname,
-                        flt,
-                        av,
-                        if is_nz { "true" } else { "false" }
-                    ),
-                    Some(loc),
-                );
+                if is_nibble_ctz {
+                    let raw = self.fresh_reg("nctz");
+                    self.emit(
+                        format!(
+                            "{} = call {} {}({} {}, i1 {})",
+                            raw,
+                            flt,
+                            iname,
+                            flt,
+                            av,
+                            if is_nz { "true" } else { "false" }
+                        ),
+                        Some(loc),
+                    );
+                    if is_nz {
+                        self.emit(format!("{} = lshr exact {} {}, 2", r, flt, raw), Some(loc));
+                    } else {
+                        let isz = self.fresh_reg("nctzz");
+                        let shr = self.fresh_reg("nctzs");
+                        self.emit(format!("{} = icmp eq {} {}, 0", isz, flt, av), Some(loc));
+                        self.emit(format!("{} = lshr {} {}, 2", shr, flt, raw), Some(loc));
+                        self.emit(
+                            format!("{} = select i1 {}, {} 64, {} {}", r, isz, flt, flt, shr),
+                            Some(loc),
+                        );
+                    }
+                } else {
+                    self.emit(
+                        format!(
+                            "{} = call {} {}({} {}, i1 {})",
+                            r,
+                            flt,
+                            iname,
+                            flt,
+                            av,
+                            if is_nz { "true" } else { "false" }
+                        ),
+                        Some(loc),
+                    );
+                }
             }
 
             CoreUnOp::Popcnt => {
@@ -4157,18 +4789,85 @@ impl<'a> FnEmitter<'a> {
                         from_ty, self.cur_fn.name
                     )
                 })?;
-                let bty = format!("i{}", lanes);
-                let bits = self.fresh_reg("mmask");
-                self.emit(format!("{} = bitcast {} {} to {}", bits, flt, av, bty), Some(loc));
-                self.emit(format!("{} = zext {} {} to i64", r, bty, bits), Some(loc));
+                if self.is_arm64 && lanes == 16 {
+                    // ARM64 NEON: `bitcast <16 x i1> to i16` lowers to `umaxv` + branch + `zip1`/`ext`/`addv`.
+                    // Instead emit branchless weighted `and` + 3x `addp.16b` -> 16-bit bitmask.
+                    let iname = "@llvm.aarch64.neon.addp.v16i8";
+                    self.use_intrinsic(
+                        iname.to_string(),
+                        format!("declare <16 x i8> {}(<16 x i8>, <16 x i8>)", iname),
+                    );
+                    let ms = self.fresh_reg("mms");
+                    let ma = self.fresh_reg("mma");
+                    let p0 = self.fresh_reg("mmp0");
+                    let p1 = self.fresh_reg("mmp1");
+                    let p2 = self.fresh_reg("mmp2");
+                    let v16 = self.fresh_reg("mmv");
+                    let e16 = self.fresh_reg("mme");
+                    self.emit(format!("{} = sext <16 x i1> {} to <16 x i8>", ms, av), Some(loc));
+                    self.emit(
+                        format!(
+                            "{} = and <16 x i8> {}, <i8 1, i8 2, i8 4, i8 8, i8 16, i8 32, i8 64, i8 -128, i8 1, i8 2, i8 4, i8 8, i8 16, i8 32, i8 64, i8 -128>",
+                            ma, ms
+                        ),
+                        Some(loc),
+                    );
+                    self.emit(
+                        format!("{} = call <16 x i8> {}(<16 x i8> {}, <16 x i8> zeroinitializer)", p0, iname, ma),
+                        Some(loc),
+                    );
+                    self.emit(
+                        format!("{} = call <16 x i8> {}(<16 x i8> {}, <16 x i8> {})", p1, iname, p0, p0),
+                        Some(loc),
+                    );
+                    self.emit(
+                        format!("{} = call <16 x i8> {}(<16 x i8> {}, <16 x i8> {})", p2, iname, p1, p1),
+                        Some(loc),
+                    );
+                    self.emit(format!("{} = bitcast <16 x i8> {} to <8 x i16>", v16, p2), Some(loc));
+                    self.emit(format!("{} = extractelement <8 x i16> {}, i32 0", e16, v16), Some(loc));
+                    self.emit(format!("{} = zext i16 {} to i64", r, e16), Some(loc));
+                } else {
+                    let bty = format!("i{}", lanes);
+                    let bits = self.fresh_reg("mmask");
+                    self.emit(format!("{} = bitcast {} {} to {}", bits, flt, av, bty), Some(loc));
+                    self.emit(format!("{} = zext {} {} to i64", r, bty, bits), Some(loc));
+                }
             }
 
             CoreUnOp::VAny | CoreUnOp::VAll => {
-                let red = if op == CoreUnOp::VAny { "or" } else { "and" };
-                let suf = core_type_intrinsic_suffix(from_ty);
-                let iname = format!("@llvm.vector.reduce.{}.{}", red, suf);
-                self.use_intrinsic(iname.clone(), format!("declare i1 {}({})", iname, flt));
-                self.emit(format!("{} = call i1 {}({} {})", r, iname, flt, av), Some(loc));
+                let (_, lanes) = from_ty.vec_info().unwrap_or((CoreType::I1, 0));
+                if self.is_arm64 && lanes == 16 {
+                    // ARM64 NEON: `sext <16 x i1> -> <16 x i8>`, `lshr <8 x i16> 4`, `trunc <8 x i8>`,
+                    // `bitcast i64` lowers to `shrn.8b` + `fmov` (no `umaxv`/`uminv` horizontal stall).
+                    let ms = self.fresh_reg("nibs");
+                    let mw = self.fresh_reg("nibw");
+                    let sh = self.fresh_reg("nibsh");
+                    let tr = self.fresh_reg("nibtr");
+                    let nib = self.fresh_reg("nib");
+                    self.emit(format!("{} = sext <16 x i1> {} to <16 x i8>", ms, av), Some(loc));
+                    self.emit(format!("{} = bitcast <16 x i8> {} to <8 x i16>", mw, ms), Some(loc));
+                    self.emit(
+                        format!(
+                            "{} = lshr <8 x i16> {}, <i16 4, i16 4, i16 4, i16 4, i16 4, i16 4, i16 4, i16 4>",
+                            sh, mw
+                        ),
+                        Some(loc),
+                    );
+                    self.emit(format!("{} = trunc <8 x i16> {} to <8 x i8>", tr, sh), Some(loc));
+                    self.emit(format!("{} = bitcast <8 x i8> {} to i64", nib, tr), Some(loc));
+                    if op == CoreUnOp::VAny {
+                        self.emit(format!("{} = icmp ne i64 {}, 0", r, nib), Some(loc));
+                    } else {
+                        self.emit(format!("{} = icmp eq i64 {}, -1", r, nib), Some(loc));
+                    }
+                } else {
+                    let red = if op == CoreUnOp::VAny { "or" } else { "and" };
+                    let suf = core_type_intrinsic_suffix(from_ty);
+                    let iname = format!("@llvm.vector.reduce.{}.{}", red, suf);
+                    self.use_intrinsic(iname.clone(), format!("declare i1 {}({})", iname, flt));
+                    self.emit(format!("{} = call i1 {}({} {})", r, iname, flt, av), Some(loc));
+                }
             }
 
             CoreUnOp::VMaskCount => {
@@ -4310,6 +5009,12 @@ fn emit_single_fn(
         init_env.insert(pname.clone(), preg);
     }
 
+    let (nibble_vars, nibble_masked_vars, nibble_sub1_of) = if is_arm64 {
+        compute_arm64_nibble_vars(f)
+    } else {
+        (HashSet::new(), HashSet::new(), HashMap::new())
+    };
+
     let mut emitter = FnEmitter {
         prog,
         tables,
@@ -4336,6 +5041,9 @@ fn emit_single_fn(
         used_trap: false,
         used_memcpy: false,
         used_intrinsics: BTreeMap::new(),
+        nibble_vars,
+        nibble_masked_vars,
+        nibble_sub1_of,
     };
 
     // Emit function body and handle implicit tail return.
@@ -4433,6 +5141,7 @@ fn emit_single_fn(
     let mut fn_attrs: Vec<String> = Vec::with_capacity(8);
     fn_attrs.push("nounwind".to_string());
     if opts.ub_attrs {
+        fn_attrs.push("mustprogress".to_string());
         if let Some(mem) = f.attrs.memory {
             fn_attrs.push(memory_attr_to_llvm(mem).to_string());
         }

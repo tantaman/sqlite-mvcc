@@ -42,6 +42,7 @@
          ExIndexFanout ExConstIntBound ExEvalOuterExpr ExEvalRowExpr ExEvalRowWhere
          ExAnalyzePkIdx ExInitProjCols ExSetError
          ExGetRow ExIdxFirst ExIdxKeysBatch ExIdxScanRowsOffset ExTableScanOffset
+         ex-flip-cmp-op ex-is-cmp-op?
          sql-exec-exists-fast!
          sql-try-exec-exists-semijoin!)
 
@@ -553,6 +554,8 @@
   (if need-all #xffffffffffffffff mask))
 
 ;; Try compiling a single residual conjunct (`n-res == 1`) into `inner_col op const_int`.
+;; The value is cached with the plan and reused for every outer row, so a
+;; column, which here can only be an outer one, does not count as constant.
 (define-fn (ex-compile-fast-int! [where-slot : (Ref (OptionalBox SqlExpr))] [res-mask : u32]
                                  [tm : (Ref SqlTable)] [lbl : (Ref CString)] [is-inner : bool]
                                  [out-col : (Mut i32)] [out-op : (Mut i32)] [out-val : (Mut i64)]) -> bool
@@ -580,10 +583,10 @@
                        (when (and (> an 0) (> bn 0))
                          (let-view ([ea (slice-at ax 0)] [eb (slice-at bx 0)])
                            (let ([ci-a (ex-inner-col-idx ea tm lbl)])
-                             (if (and (>= ci-a 0) (perform ExConstIntBound eb is-inner rval))
+                             (if (and (>= ci-a 0) (not (sql-column? eb)) (perform ExConstIntBound eb is-inner rval))
                                  (begin (set! rci ci-a) (set! ok #t))
                                  (let ([ci-b (ex-inner-col-idx eb tm lbl)])
-                                   (when (and (>= ci-b 0) (perform ExConstIntBound ea is-inner rval))
+                                   (when (and (>= ci-b 0) (not (sql-column? ea)) (perform ExConstIntBound ea is-inner rval))
                                      (set! rci ci-b)
                                      (set! rop (ex-flip-cmp-op rop))
                                      (set! ok #t))))))))
