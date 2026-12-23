@@ -218,7 +218,7 @@ export const EXAMPLES = [
     label: "scoped threads",
     expect: "does not outlive scope",
     fix: [
-      "  (let ([base : u64 x])\n    (os-thread-scope\n      (lambda ([sc : (Mut OsScope)])\n        (let ([inner : u64 y])\n          (match (os-scope-fork! sc (lambda () (combine base inner))) ; refused: `inner` is inside `sc`\n            [(Ok task) (match (os-task-join task) [(Ok v) v] [(Err _e) 0])]\n            [(Err _e) 0]))))))",
+      "  (let ([base : u64 x])\n    (os-thread-scope\n      (lambda ([sc : (Mut OsScope)])\n        (let ([inner : u64 y])\n          (match (os-scope-fork! sc (lambda () (combine base inner))) ; refused: inside sc\n            [(Ok task) (match (os-task-join task) [(Ok v) v] [(Err _e) 0])]\n            [(Err _e) 0]))))))",
       "  (let ([base : u64 x]\n        [inner : u64 y])\n    (os-thread-scope\n      (lambda ([sc : (Mut OsScope)])\n        (match (os-scope-fork! sc (lambda () (combine base inner)))\n          [(Ok task) (match (os-task-join task) [(Ok v) v] [(Err _e) 0])]\n          [(Err _e) 0])))))",
     ],
     source: `#lang bedrock
@@ -238,7 +238,7 @@ export const EXAMPLES = [
     (os-thread-scope
       (lambda ([sc : (Mut OsScope)])
         (let ([inner : u64 y])
-          (match (os-scope-fork! sc (lambda () (combine base inner))) ; refused: \`inner\` is inside \`sc\`
+          (match (os-scope-fork! sc (lambda () (combine base inner))) ; refused: inside sc
             [(Ok task) (match (os-task-join task) [(Ok v) v] [(Err _e) 0])]
             [(Err _e) 0]))))))
 
@@ -254,7 +254,7 @@ export const EXAMPLES = [
     label: "dst",
     expect: "deterministic DST test",
     fix: [
-      "         [out (with-os (#:clock) (kv-step v))])       ; refused: OsClock taint inside define-dst",
+      "         [out (with-os (#:clock) (kv-step v))])       ; refused: OsClock taint",
       "         [out (with-sys ([#:clock-nanos (prop-u64 t)]) (kv-step v))])",
     ],
     source: `#lang bedrock
@@ -273,12 +273,12 @@ export const EXAMPLES = [
 (export-c (lib_kv_step [v : i64]) -> i64
   (with-os (#:clock) (kv-step v)))
 
-;; \`define-dst\` statically rejects \`#:taint\` OS effects and impure FFI so
-;; simulations stay reproducible. Swap \`with-os\` for \`with-sys\` to run
-;; 100 deterministic trials checked by the Wing-Gong linearizability oracle.
+;; \`define-dst\` rejects \`#:taint\` OS effects and impure FFI so simulations stay
+;; reproducible. Swap \`with-os\` for \`(with-sys ([#:clock-nanos (prop-u64 t)]) ...)\`
+;; (or click \`fix\`) to run 100 trials checked by the linearizability oracle.
 (define-dst (kv-linearizable [t : (Mut Tape)])
   (let* ([v   (sext i64 (prop-range-u64 t 1 100))]
-         [out (with-os (#:clock) (kv-step v))])       ; refused: OsClock taint inside define-dst
+         [out (with-os (#:clock) (kv-step v))])       ; refused: OsClock taint
     (var ([hist : LinHistory (lin-history-new)])
       (lin-record-write! hist 0 1 v 1 2)
       (lin-record-read!  hist 1 1 #t out 3 4)

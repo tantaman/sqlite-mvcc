@@ -21,6 +21,8 @@ const $src = $("bk-src");
 const $code = $("bk-code");
 const $gutter = $("bk-gutter");
 const $mark = $("bk-mark");
+const $lineFixWrap = $("bk-line-fix-wrap");
+const $lineFix = $("bk-line-fix");
 const $out = $("bk-out");
 const $dot = $("bk-dot");
 const $ver = $("bk-ver");
@@ -36,9 +38,20 @@ let nextId = 1;
 let running = null; // { id, action, timer }
 let queued = false;
 let typingTimer = null;
+let markedLine = 0;
 
 function setDot(state) {
   $dot.className = `live-dot ${state}`;
+}
+
+function canFix(src = $src.value) {
+  return Boolean(example.fix && src.includes(example.fix[0]));
+}
+
+function syncFix() {
+  const fixable = canFix();
+  $fix.hidden = !fixable;
+  $lineFixWrap.hidden = !(fixable && markedLine > 0);
 }
 
 function paint() {
@@ -46,13 +59,19 @@ function paint() {
   // The trailing space keeps the last line's height when the text ends in "\n".
   $code.innerHTML = `${highlightBedrock(src)} `;
   $gutter.textContent = Array.from({ length: src.split("\n").length }, (_, i) => i + 1).join("\n");
-  $fix.hidden = !(example.fix && src.includes(example.fix[0]));
+  syncFix();
   $reset.disabled = src === example.source;
 }
 
 function markLine(line) {
+  markedLine = line;
   $mark.hidden = !line;
-  if (line) $mark.style.setProperty("--line", String(line - 1));
+  if (line) {
+    const idx = String(line - 1);
+    $mark.style.setProperty("--line", idx);
+    $lineFixWrap.style.setProperty("--line", idx);
+  }
+  syncFix();
 }
 
 function run() {
@@ -141,6 +160,7 @@ function load(next) {
   for (const chip of $("bk-chips").children) {
     chip.setAttribute("aria-pressed", String(chip.dataset.example === next.id));
   }
+  markLine(0);
   paint();
   run();
 }
@@ -180,11 +200,16 @@ $src.addEventListener("input", () => {
   typingTimer = setTimeout(run, TYPING_DELAY_MS);
 });
 
-$fix.addEventListener("click", () => {
+function applyFix() {
+  if (!canFix()) return;
   $src.value = $src.value.replace(example.fix[0], () => example.fix[1]);
+  markLine(0);
   paint();
   run();
-});
+}
+
+$fix.addEventListener("click", applyFix);
+$lineFix.addEventListener("click", applyFix);
 
 $reset.addEventListener("click", () => load(example));
 
