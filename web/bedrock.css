@@ -1,0 +1,133 @@
+/* ==========================================================================
+   bedrock(7): the live checker. Everything else comes from ./styles.css.
+   ========================================================================== */
+
+/* The checker is dark in both color schemes, so its code needs the dark palette. */
+.bk-box {
+  --tok-comment: #7d827b;
+  --tok-kw: #df7d74;
+  --tok-type: #d9a85b;
+  --tok-fn: #7fb3df;
+  --tok-str: #7ec79b;
+  --tok-const: #ba96dc;
+  --tok-punct: #80857e;
+}
+
+.bk-box .cli-chip[aria-pressed="true"] {
+  background: #232623;
+  color: #ffffff;
+  border-color: #414541;
+}
+
+.bk-box button:focus-visible,
+.bk-editor:focus-within {
+  outline: 1px solid #6d716b;
+  outline-offset: -1px;
+}
+
+/* The text area is transparent and lies exactly on top of the highlighted copy.
+   Both are as large as the text, and this element scrolls them together. */
+.bk-editor {
+  --line-height: 19px;
+  --pad: 12px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  max-height: 440px;
+  overflow: auto;
+  font-size: 12.5px;
+  line-height: var(--line-height);
+  border-bottom: 1px solid var(--term-rule);
+}
+
+.bk-gutter {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  margin: 0;
+  padding: var(--pad) 10px var(--pad) 14px;
+  background: var(--term-bg);
+  color: var(--term-dim);
+  text-align: right;
+  user-select: none;
+}
+
+.bk-text {
+  position: relative;
+  display: grid;
+  min-width: max-content;
+}
+
+.bk-text > pre,
+.bk-text > textarea {
+  grid-area: 1 / 1;
+  margin: 0;
+  padding: var(--pad) 14px var(--pad) 4px;
+  border: 0;
+  font: inherit;
+  letter-spacing: normal;
+  tab-size: 8;
+  white-space: pre;
+}
+
+.bk-text > pre {
+  color: var(--term-ink);
+  pointer-events: none;
+}
+
+.bk-text > textarea {
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  resize: none;
+  overflow: hidden;
+  outline: none;
+  background: transparent;
+  color: transparent;
+  caret-color: #ffffff;
+}
+
+.bk-text > textarea::selection {
+  background: rgba(127, 179, 223, 0.32);
+}
+
+.bk-mark {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(var(--pad) + var(--line) * var(--line-height));
+  height: var(--line-height);
+  background: rgba(217, 100, 100, 0.2);
+  box-shadow: inset 2px 0 0 var(--dot-err);
+}
+
+.bk-out {
+  height: 168px;
+  overflow: auto;
+  padding: 8px 14px 12px;
+  font-size: 12.5px;
+  line-height: 1.52;
+}
+
+.bk-out .cmd {
+  margin-top: 0;
+  margin-bottom: 4px;
+}
+
+#bk-fix {
+  color: #8fd1a8;
+}
+
+#bk-fix:hover {
+  color: #ffffff;
+}
+
+.bk-abi td:not(.desc) {
+  white-space: nowrap;
+  padding-right: 20px;
+}
+
+@media (max-width: 640px) {
+  .bk-out {
+    height: 230px;
+  }
+}

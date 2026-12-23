@@ -43,7 +43,9 @@ jobs:
           if ! command -v cargo >/dev/null 2>&1; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
           fi
+          rustup target add wasm32-wasip1
 
       - name: Verify toolchain versions
         run: |
@@ -64,11 +66,12 @@ jobs:
           restore-keys: |
             bedrock-proof-cache-
 
-      - name: Build and verify wasm32 MVCC SQLite CLI
+      - name: Build and verify wasm32 MVCC SQLite CLI and Bedrock checker
         run: |
           make wasm
           make test-wasm-sqlite
-          ls -lh build/wasm/sqlite_mvcc.wasm
+          make test-wasm-bedrock
+          ls -lh build/wasm/*.wasm
 
       - name: Stage GitHub Pages site
         run: |

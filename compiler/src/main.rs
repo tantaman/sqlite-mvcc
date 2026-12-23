@@ -1,9 +1,11 @@
 //! bedrockc: Fast native compiler for `#lang bedrock` and `#lang bedrock/abi`.
 
 mod abi;
+mod bitblast;
 mod cache;
 mod codedb;
 mod diag;
+mod dl;
 mod expand;
 mod fmt;
 mod inspect;
@@ -1272,7 +1274,7 @@ fn print_checked(
     }
     let unchanged = if unchanged > 0 { format!(" ({unchanged} unchanged)") } else { String::new() };
     println!(
-        "Checked {} (bedrockc, {} modules{}, {} spec fns, {} obls: {} T1 / {} cache / {} Z3 / trapped: {}, {:.1} ms)",
+        "Checked {} (bedrockc, {} modules{}, {} spec fns, {} obls: {} T1 / {} cache / {} {} / trapped: {}, {:.1} ms)",
         a.entry.display(),
         modules,
         unchanged,
@@ -1281,6 +1283,7 @@ fn print_checked(
         smt.tier1_proven,
         smt.tier2_cache_hits,
         smt.tier3_z3_calls,
+        crate::z3_ffi::SOLVER_NAME,
         smt.trapped,
         start.elapsed().as_secs_f64() * 1000.0
     );
@@ -3515,6 +3518,18 @@ fn run_main() -> Result<(), String> {
 
 fn main() {
     let json_flag = std::env::args().skip(1).any(|a| a == "--json");
+    // WebAssembly has no threads; its stack size is set when the module is linked.
+    if cfg!(target_family = "wasm") {
+        if let Err(e) = run_main() {
+            if json_flag {
+                println!("{}", crate::diag::render_error_envelope(&e));
+            } else {
+                eprintln!("bedrockc: {}", e);
+            }
+            std::process::exit(1);
+        }
+        return;
+    }
     let handle = std::thread::Builder::new()
         .name("bedrockc-main".to_string())
         .stack_size(128 * 1024 * 1024)

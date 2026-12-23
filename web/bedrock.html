@@ -1,0 +1,381 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>bedrock(7) — Systems Language with Proved Bounds &amp; Ownership</title>
+  <meta name="description" content="Man-page reference for Bedrock: a typed systems language that proves every index, slice bound, shift and division at build time with Z3, tracks ownership and effects, and compiles through LLVM to native objects or WebAssembly with a C ABI." />
+  <meta name="theme-color" content="#fdfdfc" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#0f100f" media="(prefers-color-scheme: dark)" />
+  <link rel="canonical" href="https://kvistdb.org/bedrock" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Bedrock" />
+  <meta property="og:title" content="bedrock(7) — Systems Language with Proved Bounds &amp; Ownership" />
+  <meta property="og:description" content="Every index, slice bound, shift and division is proved at build time, or the build fails with a counterexample. No garbage collector, no hidden checks, C ABI. Try the compiler in your browser." />
+  <meta property="og:url" content="https://kvistdb.org/bedrock" />
+  <meta property="og:image" content="https://kvistdb.org/og-bedrock.png" />
+  <meta property="og:image:type" content="image/png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="BEDROCK(7) manual card: a function whose precondition can wrap, and the compiler's counterexample and hint." />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="bedrock(7) — Systems Language with Proved Bounds &amp; Ownership" />
+  <meta name="twitter:description" content="Every index, slice bound, shift and division is proved at build time, or the build fails with a counterexample. No garbage collector, no hidden checks, C ABI. Try the compiler in your browser." />
+  <meta name="twitter:image" content="https://kvistdb.org/og-bedrock.png" />
+  <meta name="twitter:image:alt" content="BEDROCK(7) manual card: a function whose precondition can wrap, and the compiler's counterexample and hint." />
+  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./bedrock.css" />
+</head>
+<body>
+
+  <div id="top" class="page">
+    <header class="man-banner">
+      <span>BEDROCK(7)</span>
+      <span class="mid">Miscellaneous Information Manual</span>
+      <span>BEDROCK(7)</span>
+    </header>
+
+    <aside class="sidenav" aria-label="Page navigation">
+      <nav class="toc">
+        <div class="toc-group toc-sections">
+          <div class="toc-label">contents</div>
+          <ul class="toc-list">
+            <li><a href="#name" class="is-active" aria-current="location">name</a></li>
+            <li><a href="#synopsis">synopsis</a></li>
+            <li><a href="#problem">problem</a></li>
+            <li><a href="#try">try it</a></li>
+            <li><a href="#design">how it works</a></li>
+            <li><a href="#usage">usage</a></li>
+            <li><a href="#verification">verification</a></li>
+            <li><a href="#caveats">caveats</a></li>
+            <li><a href="#see-also">see also</a></li>
+          </ul>
+        </div>
+        <div class="toc-group toc-links">
+          <div class="toc-label">links</div>
+          <ul class="toc-list">
+            <li><a href="./index.html">kvist(3)<span class="toc-arrow" aria-hidden="true">&#8599;</span></a></li>
+            <li><a href="https://github.com/tantaman/sqlite-mvcc/blob/main/eval/lang-guides/bedrock.md" target="_blank" rel="noopener noreferrer">guide<span class="toc-arrow" aria-hidden="true">&#8599;</span></a></li>
+            <li><a href="https://github.com/tantaman/sqlite-mvcc/" target="_blank" rel="noopener noreferrer">github<span class="toc-arrow" aria-hidden="true">&#8599;</span></a></li>
+          </ul>
+        </div>
+      </nav>
+    </aside>
+
+    <main class="man">
+
+    <!-- NAME -->
+    <section id="name" class="man-section">
+      <h2>NAME</h2>
+      <div class="man-body">
+        <p class="name-line">
+          <strong>bedrock</strong> &mdash; typed systems language that proves bounds and ownership at build time, and compiles to native objects or WebAssembly with a C ABI
+        </p>
+      </div>
+    </section>
+
+    <!-- SYNOPSIS -->
+    <section id="synopsis" class="man-section">
+      <h2>SYNOPSIS</h2>
+      <div class="man-body">
+        <div class="code-block">
+          <button type="button" class="copy-btn" data-copy-block>copy</button>
+          <pre><code data-lang="synopsis">./bin/lang-maker check  &lt;file.rkt&gt;                  # types, ownership, effects, proofs
+./bin/lang-maker build  &lt;file.rkt&gt; -o &lt;file.o&gt; [--emit-h &lt;file.h&gt;] [--target wasm32]
+./bin/lang-maker test   &lt;file.rkt&gt; [--mode &lt;native | interp | both | model&gt;]
+./bin/lang-maker audit  &lt;file.rkt&gt;                  # everything taken on trust
+./bin/lang-maker fmt | lint | show | map | lsp      # formatting, lints, inspection, editor LSP</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- THE PROBLEM -->
+    <section id="problem" class="man-section">
+      <h2>THE PROBLEM</h2>
+      <div class="man-body">
+        <p>
+          Code that parses packets, walks pages or hashes buffers is mostly index arithmetic. Three things go wrong with it:
+        </p>
+        <ul class="man-list">
+          <li>
+            <strong>An index can be wrong, and nobody says so until it runs.</strong> C reads whatever is there. Languages that check the index stop the program instead. Either way you find out in production, or in a fuzzer if you are lucky.
+          </li>
+          <li>
+            <strong>The check itself can be wrong.</strong> <code>off + 2 &lt;= n</code> looks like a bounds check. When <code>off</code> is close to 2<sup>64</sup> the sum wraps to a small number and the check passes.
+          </li>
+          <li>
+            <strong>Trust is invisible.</strong> A binary rests on pointer casts, foreign functions and promises made by callers. Few toolchains can list them.
+          </li>
+        </ul>
+        <p>
+          Bedrock turns the first two into build errors and shows the input that breaks the code. It prints the third on request.
+        </p>
+      </div>
+    </section>
+
+    <!-- LIVE CHECKER -->
+    <section id="try" class="man-section">
+      <h2>TRY IT (THE COMPILER, IN WASM32)</h2>
+      <div class="man-body">
+        <p>
+          This is the real compiler, <code>bedrockc</code>, built for <code>wasm32</code> and running in a Web Worker. It checks as you type, and nothing you type leaves the page. The first example has the wrapping check described above.
+        </p>
+
+        <div class="cli-box bk-box">
+          <div class="cli-bar">
+            <div class="cli-bar-left">
+              <span id="bk-dot" class="live-dot" aria-hidden="true"></span>
+              <span id="bk-ver">bedrockc &middot; wasm32</span>
+            </div>
+            <div class="cli-sources" role="group" aria-label="Command to run">
+              <button type="button" class="cli-src active" data-action="check" aria-pressed="true">check</button>
+              <button type="button" class="cli-src" data-action="test" aria-pressed="false">test</button>
+              <button type="button" class="cli-src" data-action="ir" aria-pressed="false">llvm ir</button>
+              <button type="button" class="cli-src" data-action="audit" aria-pressed="false">audit</button>
+            </div>
+          </div>
+
+          <div class="cli-subbar">
+            <div class="cli-chips" id="bk-chips" role="group" aria-label="Example programs"></div>
+          </div>
+
+          <div class="bk-editor">
+            <pre id="bk-gutter" class="bk-gutter" aria-hidden="true"></pre>
+            <div class="bk-text">
+              <div id="bk-mark" class="bk-mark" hidden></div>
+              <pre id="bk-code" aria-hidden="true"></pre>
+              <textarea id="bk-src" aria-label="Bedrock program" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" wrap="off"></textarea>
+            </div>
+          </div>
+
+          <div id="bk-out" class="bk-out" role="region" aria-label="Compiler output" tabindex="0"></div>
+
+          <div class="cli-foot">
+            <div id="bk-status" role="status">loading bedrockc.wasm...</div>
+            <div class="cli-foot-btns">
+              <button type="button" class="cli-text-btn" id="bk-fix" hidden>apply the fix</button>
+              <button type="button" class="cli-text-btn" id="bk-reset" disabled>reset</button>
+            </div>
+          </div>
+        </div>
+        <noscript><p class="note">The live checker needs JavaScript.</p></noscript>
+
+        <p class="note">
+          Three things differ from the native compiler. A small bit-vector solver built into <code>bedrockc</code> stands in for Z3. The target is <code>wasm32</code>, so <code>llvm ir</code> shows 32-bit pointers. Modules that use procedural Racket macros cannot be loaded.
+        </p>
+      </div>
+    </section>
+
+    <!-- HOW IT WORKS -->
+    <section id="design" class="man-section">
+      <h2>HOW IT WORKS</h2>
+      <div class="man-body">
+        <h3>1. Every risky operation is a proof obligation</h3>
+        <p>
+          An index, slice range, shift amount, divisor or checked addition (<code>+!</code>) produces a statement that must hold for every input. The compiler collects what is known at that point (preconditions, enclosing <code>if</code> conditions, mutable <code>var</code> updates, inferred or written loop invariants, and the contracts of functions already called) and tries to prove the statement over 64-bit machine integers, wrapping included. Fast built-in rules and a difference-bound solver come first; Z3 (<code>QF_BV</code>) gets what they leave, and check/proof/test results are cached incrementally across runs. If a statement is false, the build fails with values that break it and, for common mistakes, a rewrite. A proved operation compiles to the bare instruction, with no check.
+        </p>
+
+        <h3>2. Ownership, borrows and linear types</h3>
+        <p>
+          Heap values have one owner. Passing one by value moves it, and using it afterwards is an error. Values are freed where their owner goes out of scope; there is no garbage collector. Structs marked <code>#:linear</code> cannot be silently dropped at all&mdash;every path must consume them. <code>(Ref T)</code> is a shared borrow and nothing can be written through it; <code>(Mut T)</code> is exclusive. Functions can return borrows (including 8-byte null-niche <code>(Option (Ref T))</code>) tied to a parameter with <code>#:from</code>, with no lifetime polymorphism to write.
+        </p>
+
+        <h3>3. Effects and capabilities are part of the signature</h3>
+        <p>
+          A function that can fail, read the clock or touch a file says so in <code>#:effects</code>, and its callers must handle the effect or declare it too. The compiler specializes each handler into the code that performs the effect, so an abort is an ordinary branch and there is no unwinder. Async suspension is colourless by default, with opt-in <code>#:no-suspend</code> barriers where suspension is forbidden. Capability effects marked <code>#:taint</code> (such as OS filesystem or network access) cannot be silently swallowed, and packages can enforce effect and C-import ceilings.
+        </p>
+
+        <h3>4. Specialize, then LLVM</h3>
+        <p>
+          Generic functions and closures are specialized for each use. The result is lowered to a small core language and then to LLVM IR that carries the proved facts: <code>inbounds</code>, <code>noalias</code> and no-wrap flags. The output is an object file that needs only <code>malloc</code> and <code>free</code>, or a freestanding <code>wasm32</code> module that needs neither. Fixed-width vectors (<code>(Simd u8 16)</code>) go through the same proofs as scalar code.
+        </p>
+
+        <h3>5. An escape hatch with a paper trail</h3>
+        <p>
+          Raw pointers need <code>(require bedrock/unsafe)</code> and an <code>unsafe</code> block. <code>audit</code> lists every one, together with foreign imports and what each export assumes about its C callers, with file and line.
+        </p>
+      </div>
+    </section>
+
+    <!-- USAGE -->
+    <section id="usage" class="man-section">
+      <h2>USAGE</h2>
+      <div class="man-body">
+        <h3>A function, its contract and a C export</h3>
+        <p>
+          <code>n</code> in the type <code>(Slice u8 n)</code> is the parameter of the same name, so the pointer and its length cannot drift apart.
+        </p>
+        <div class="code-block">
+          <button type="button" class="copy-btn" data-copy-block>copy</button>
+          <pre><code data-lang="bedrock">#lang bedrock
+
+(define-fn (u16-at [buf : (Ref (Slice u8 n))] [n : u64] [off : u64]) -&gt; u16
+  #:requires (and (&gt;= n 2) (&lt;= off (- n 2)))     ; every caller must prove this
+  (let* ([lo (zext u16 (slice-ref buf off))]
+         [hi (zext u16 (slice-ref buf (+ off 1)))])
+    (bitor lo (shl hi 8))))
+
+;; C callers can't be made to prove anything, so the export checks.
+(export-c (lib_u16_at [buf : (Ref (Slice u8 n))] [n : u64] [off : u64]) -&gt; i64
+  (if (and (&gt;= n 2) (&lt;= off (- n 2)))
+      (zext i64 (u16-at buf n off))
+      -1))</code></pre>
+        </div>
+        <div class="code-block">
+          <button type="button" class="copy-btn" data-copy-block>copy</button>
+          <pre><code data-lang="sh">./bin/lang-maker build u16.rkt -o u16.o --emit-h u16.h
+cc main.c u16.o -o main</code></pre>
+        </div>
+        <div class="code-block">
+          <button type="button" class="copy-btn" data-copy-block>copy</button>
+          <pre><code data-lang="c">/* u16.h, generated */
+int64_t lib_u16_at(const uint8_t *buf, uint64_t n, uint64_t off);</code></pre>
+        </div>
+
+        <h3>C ABI</h3>
+        <div class="table-wrap bk-abi">
+          <table class="man-table">
+            <thead>
+              <tr>
+                <th>bedrock</th>
+                <th>C</th>
+                <th>meaning</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>[x : u64]</code></td>
+                <td><code>uint64_t x</code></td>
+                <td class="desc">Likewise <code>u8</code>&ndash;<code>u64</code>, <code>i8</code>&ndash;<code>i64</code>, <code>bool</code>.</td>
+              </tr>
+              <tr>
+                <td><code>(Ref (Slice T n))</code></td>
+                <td><code>const T *p</code></td>
+                <td class="desc">Read-only buffer; its length is the parameter <code>n</code>.</td>
+              </tr>
+              <tr>
+                <td><code>(Mut (Slice T n))</code></td>
+                <td><code>T *p</code></td>
+                <td class="desc">Writable buffer.</td>
+              </tr>
+              <tr>
+                <td><code>(Ref Obj)</code></td>
+                <td><code>const Obj *h</code></td>
+                <td class="desc">Shared handle. Several threads may hold it; only atomics can change.</td>
+              </tr>
+              <tr>
+                <td><code>(Mut Obj)</code></td>
+                <td><code>Obj *h</code></td>
+                <td class="desc">Exclusive handle for one call.</td>
+              </tr>
+              <tr>
+                <td><code>(Box Obj)</code></td>
+                <td><code>Obj *h</code></td>
+                <td class="desc">Ownership crosses the ABI: returned by a constructor, taken back by the function that frees it.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>Handles and threads</h3>
+        <p>
+          The freestanding core starts no threads and pulls in no locks; opt-in <code>bedrock/std/sync</code> (<code>Mutex</code>, <code>RwLock</code>, <code>Condvar</code>) and <code>bedrock/std/os</code> (<code>#:send</code>-checked threads and scoped threads) are available when needed. A C program can also share a handle directly between its threads because nothing but an atomic can change behind a <code>Ref</code>.
+        </p>
+        <div class="code-block">
+          <button type="button" class="copy-btn" data-copy-block>copy</button>
+          <pre><code data-lang="bedrock">#lang bedrock
+
+(define-struct Stats #:layout c [total : AtomicU64] [limit : u64])
+
+;; Stats *stats_new(uint64_t limit);
+(export-c (stats_new [limit : u64]) -&gt; (Box Stats)
+  (box-new (Stats (atomic-u64-new 0) limit)))
+
+;; bool stats_hit(const Stats *s);        any number of threads at once
+(export-c (stats_hit [s : (Ref Stats)]) -&gt; bool
+  (&lt; (atomic-fetch-add! (field s total) 1) (field s limit)))
+
+;; void stats_free(Stats *s);             the box is freed on return
+(export-c (stats_free [s : (Box Stats)]) -&gt; Unit
+  (void))</code></pre>
+        </div>
+
+        <h3>Standard library</h3>
+        <p>
+          <code>bedrock/std</code> has growable vectors, a hash map, byte buffers, UTF-8 strings (<code>str</code>), options and results, once-initialized cells, nullable boxes, C strings, fibers, locks (<code>sync</code>), choice-sequence property testing (<code>prop</code>, alongside <code>#:max-allocs</code> / <code>#:max-bytes</code> test budgets), and native <code>syntax-rules</code> macros. System effects (<code>Clock</code>, <code>Random</code>, files) are in <code>bedrock/std/sys</code>, and opt-in capability-gated OS files, sockets, pipes and threads are in <code>bedrock/std/os</code>. The <a href="https://github.com/tantaman/sqlite-mvcc/blob/main/eval/lang-guides/bedrock.md" target="_blank" rel="noopener noreferrer">language guide</a> covers the whole language in one sitting.
+        </p>
+      </div>
+    </section>
+
+    <!-- VERIFICATION -->
+    <section id="verification" class="man-section">
+      <h2>VERIFICATION</h2>
+      <div class="man-body">
+        <p>
+          The largest Bedrock program is <a href="./index.html">Kvist</a>, a SQLite-compatible database engine. Its counts, from <code>check</code> and <code>audit</code> on <code>sqlite/core_bridge.rkt</code>:
+        </p>
+        <dl class="man-dl">
+          <dt>22,848 obligations in 199 modules, none skipped</dt>
+          <dd>The built-in rules prove 22,407 of them (98.1%) and Z3 proves 295. The other 146 repeat one of those.</dd>
+          <dt>183 of the 199 modules contain no unsafe code</dt>
+          <dd><code>audit</code> lists the 16 that do, with all 538 <code>unsafe</code> blocks and 168 C imports, enforced by 20 package ceilings.</dd>
+        </dl>
+
+        <h3>What a passing build means</h3>
+        <dl class="man-dl">
+          <dt>Proved</dt>
+          <dd>Every index, slice range, shift, division and checked operation is valid for every input that meets the preconditions. Callers in Bedrock meet them. Safe code has no use after free, no double free, and no writes through a shared borrow. Contracts you wrote with <code>#:ensures</code> hold.</dd>
+          <dt>Trusted</dt>
+          <dd>C callers pass real buffers of the length they claim. <code>unsafe</code> blocks and C imports do what they say. The compiler, Z3 and LLVM are correct.</dd>
+          <dt>Not claimed</dt>
+          <dd>That the program does what you meant, beyond the contracts you wrote. That a loop ends, unless you give it a <code>#:decreases</code> measure. Running out of memory traps.</dd>
+        </dl>
+
+        <h3>How the compiler itself is tested</h3>
+        <p>
+          The same program can run as native code, in an interpreter for the core language, and in a separate Racket model of the semantics, and the test suite compares them. The solver on this page is tested by comparing its answers with Z3&rsquo;s on random obligations and having Z3 confirm each counterexample.
+        </p>
+      </div>
+    </section>
+
+    <!-- CAVEATS -->
+    <section id="caveats" class="man-section">
+      <h2>CAVEATS</h2>
+      <div class="man-body">
+        <p>
+          Status is <strong>alpha</strong>. The syntax and the standard library still change.
+        </p>
+        <ul class="man-list">
+          <li><strong>Proofs take work.</strong> The compiler refuses correct code when it cannot see why it is correct. You then add a precondition, a loop invariant or a name for an intermediate value. In our own comparison, coding agents had 22 failed builds on fresh tasks in Bedrock, 2 in C and 4 in Rust.</li>
+          <li><strong>No measured gain in correctness yet.</strong> In that comparison (eight tasks, December 2026) the solutions in all three languages passed every hidden test.</li>
+          <li><strong>C and Rust were faster.</strong> On six of those tasks Bedrock solutions ran at 2.35&times; the speed of an optimized C reference, C solutions at 5.60&times; and Rust at 5.33&times;, mostly through wide SIMD. Bedrock has since gained portable vectors and per-function CPU targets. The comparison has not been rerun. <a href="https://github.com/tantaman/sqlite-mvcc/blob/main/eval/findings/2026-12-11-bedrock-vs-c-rust.md" target="_blank" rel="noopener noreferrer">Full write-up</a>.</li>
+          <li><strong>Effects stop at the C ABI.</strong> An export must handle every effect inside.</li>
+          <li><strong>Small toolbox.</strong> There is no package registry and no debugger integration beyond <code>-g</code>; <code>fmt</code>, <code>lint</code>, <code>show</code>, <code>map</code> and an <code>lsp</code> server are built in. Building and running native or interpreter tests need Rust, clang and Z3; only the reference semantics model (<code>--mode model</code>), procedural Racket macros and DSLs need Racket.</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- SEE ALSO -->
+    <section id="see-also" class="man-section">
+      <h2>SEE ALSO</h2>
+      <div class="man-body">
+        <p class="name-line">
+          <a href="./index.html">kvist(3)</a> (SQLite-compatible database written in Bedrock),
+          <a href="./codedb.html">codedb.html</a> (branchable database of Bedrock code and proofs),
+          <a href="https://github.com/tantaman/sqlite-mvcc/blob/main/eval/lang-guides/bedrock.md" target="_blank" rel="noopener noreferrer">language guide</a>,
+          <a href="https://github.com/tantaman/sqlite-mvcc/" target="_blank" rel="noopener noreferrer">github.com/tantaman/sqlite-mvcc</a> (compiler, standard library and Kvist source)
+        </p>
+      </div>
+    </section>
+
+    <footer class="man-banner foot">
+      <span>MIT License</span>
+      <span class="mid">kvistdb.org/bedrock</span>
+      <span>BEDROCK(7)</span>
+    </footer>
+    </main>
+  </div>
+
+  <script type="module" src="./bedrock.js"></script>
+</body>
+</html>

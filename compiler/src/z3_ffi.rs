@@ -4,6 +4,8 @@
 //!
 //! `libz3` (or `z3`) is loaded lazily on the first Tier-3 obligation miss, so builds with
 //! 100% Tier-1/Tier-2 hits (and all `#lang bedrock/abi` builds) pay 0ms for Z3!
+//!
+//! `bedrockc` compiled to WebAssembly can do neither, so it uses `bitblast.rs` instead.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CStr, CString};
@@ -49,10 +51,7 @@ const Z3_L_TRUE: c_int = 1;
 
 const RTLD_LAZY: c_int = 0x1;
 
-extern "C" {
-    fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
-    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-}
+use crate::dl::{dlopen, dlsym};
 
 extern "C" fn silent_z3_error_handler(_ctx: Z3Context, _code: c_int) {
     // Prevent Z3's default error handler from calling exit(1); we check Z3_get_error_code instead.
@@ -128,6 +127,8 @@ unsafe impl Sync for Z3Api {}
 enum Z3Backend {
     Lib(Z3Api),
     Cli { exe: PathBuf, version: String },
+    /// `bitblast.rs`, for `bedrockc` compiled to WebAssembly.
+    Builtin,
 }
 
 static Z3_BACKEND: OnceLock<Result<Z3Backend, String>> = OnceLock::new();
@@ -282,6 +283,9 @@ fn try_load_z3_api() -> Result<Z3Api, String> {
 
 fn load_backend() -> Result<&'static Z3Backend, String> {
     let res = Z3_BACKEND.get_or_init(|| {
+        if cfg!(target_family = "wasm") {
+            return Ok(Z3Backend::Builtin);
+        }
         if let Ok(api) = try_load_z3_api() {
             return Ok(Z3Backend::Lib(api));
         }
@@ -322,8 +326,12 @@ pub fn z3_version_string() -> Result<String, String> {
             Ok(format!("Z3 version {}.{}.{}", maj, min, bld))
         }
         Z3Backend::Cli { version, .. } => Ok(version.clone()),
+        Z3Backend::Builtin => Ok("bedrockc built-in QF_BV solver".to_string()),
     }
 }
+
+/// Short solver name for summaries.
+pub const SOLVER_NAME: &str = if cfg!(target_family = "wasm") { "built-in solver" } else { "Z3" };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Z3Verdict {
@@ -345,7 +353,7 @@ fn lit_fits_width(v: i128, w: u32, signed: bool) -> bool {
     }
 }
 
-fn ix_is_signed(ix: &Ix) -> bool {
+pub fn ix_is_signed(ix: &Ix) -> bool {
     match ix {
         Ix::Var(_, _, s) => *s,
         Ix::Field(f) => f.signed,
@@ -358,7 +366,7 @@ fn ix_is_signed(ix: &Ix) -> bool {
     }
 }
 
-fn cmp_width(l: &Ix, r: &Ix, signed: bool) -> u32 {
+pub fn cmp_width(l: &Ix, r: &Ix, signed: bool) -> u32 {
     let lw = l.width();
     let rw = r.width();
     if lw == rw {
@@ -381,6 +389,7 @@ fn cmp_width(l: &Ix, r: &Ix, signed: bool) -> u32 {
 pub enum Z3Worker {
     Lib(LibZ3Worker),
     Cli(CliZ3Worker),
+    Builtin { rlimit: u32 },
 }
 
 pub struct LibZ3Worker {
@@ -406,6 +415,7 @@ impl Z3Worker {
         match load_backend()? {
             Z3Backend::Lib(api) => Ok(Z3Worker::Lib(LibZ3Worker::new(api, rlimit))),
             Z3Backend::Cli { exe, .. } => Ok(Z3Worker::Cli(CliZ3Worker::new(exe, rlimit)?)),
+            Z3Backend::Builtin => Ok(Z3Worker::Builtin { rlimit }),
         }
     }
 
@@ -413,6 +423,9 @@ impl Z3Worker {
         match self {
             Z3Worker::Lib(w) => w.check_obligation(facts, goal),
             Z3Worker::Cli(w) => w.check_obligation(facts, goal),
+            Z3Worker::Builtin { rlimit } => {
+                crate::bitblast::check_obligation(facts, goal, *rlimit)
+            }
         }
     }
 }

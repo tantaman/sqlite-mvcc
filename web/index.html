@@ -57,6 +57,7 @@
             <li><a href="./agents.html">agents<span class="toc-arrow" aria-hidden="true">&#8599;</span></a></li>
             <li><a href="./codedb.html">codedb<span class="toc-arrow" aria-hidden="true">&#8599;</span></a></li>
             <li><a href="./playground.html">cli<span class="toc-arrow" aria-hidden="true">&#8599;</span></a></li>
+            <li><a href="./bedrock.html">bedrock(7)<span class="toc-arrow" aria-hidden="true">&#8599;</span></a></li>
             <li><a href="https://github.com/tantaman/sqlite-mvcc/" target="_blank" rel="noopener noreferrer">github<span class="toc-arrow" aria-hidden="true">&#8599;</span></a></li>
           </ul>
         </div>
@@ -157,7 +158,7 @@ cc -O2 -Iinclude app.c build/libsqlite_mvcc.a -lpthread -lm -o app
 
         <h3>6. Static verification (#lang bedrock + Z3)</h3>
         <p>
-          The library is compiled from two typed layers in <a href="https://github.com/tantaman/sqlite-mvcc/" target="_blank" rel="noopener noreferrer"><code>sqlite-mvcc</code></a>. The storage core (<code>mvcc.rkt</code>, <code>btree.rkt</code>, <code>kbtree.rkt</code>, <code>cow-pager.rkt</code>, <code>branch.rkt</code>, <code>format.rkt</code>, <code>crc32.rkt</code>), SQL lexer/parser, S3 SigV4/HTTP/cache modules, and <code>sqlite-mvccd</code> HTTP/JSON/baton parsers are written in <code>#lang bedrock</code> with zero <code>unsafe</code> blocks; affine ownership, effects, and array/arithmetic bounds are proved by Z3 <code>QF_BV</code> before LLVM codegen. Query planning, execution, replication, and the C entry points live in <code>#lang bedrock/abi</code> with unsafe pointer ops audited in <code>build/sqlite_engine.audit</code>. Thin C11 adapters handle POSIX I/O, <code>kqueue</code>/<code>epoll</code>, sockets, and dynamic <code>dlopen(libcurl)</code> HTTPS/HTTP2.
+          The library is compiled from two typed layers in <a href="https://github.com/tantaman/sqlite-mvcc/" target="_blank" rel="noopener noreferrer"><code>sqlite-mvcc</code></a>. The storage core (<code>mvcc.rkt</code>, <code>btree.rkt</code>, <code>kbtree.rkt</code>, <code>cow-pager.rkt</code>, <code>branch.rkt</code>, <code>format.rkt</code>, <code>crc32.rkt</code>), SQL lexer/parser, S3 SigV4/HTTP/cache modules, and <code>sqlite-mvccd</code> HTTP/JSON/baton parsers are written in <a href="./bedrock.html"><code>#lang bedrock</code></a> with zero <code>unsafe</code> blocks; affine ownership, effects, and array/arithmetic bounds are proved by Z3 <code>QF_BV</code> before LLVM codegen. Query planning, execution, replication, and the C entry points live in <code>#lang bedrock/abi</code> with unsafe pointer ops audited in <code>build/sqlite_engine.audit</code>. Thin C11 adapters handle POSIX I/O, <code>kqueue</code>/<code>epoll</code>, sockets, and dynamic <code>dlopen(libcurl)</code> HTTPS/HTTP2.
         </p>
       </div>
     </section>
@@ -495,7 +496,8 @@ python3 benchmarks/compare.py --verify -n 5</code></pre>
           <a href="./agents.html">agents.html</a> (branching CLI DAG),
           <a href="./playground.html">playground.html</a> (full-screen WASM CLI),
           <a href="./playground.html?source=r2-5g">5.5 GiB R2 OSS issue tracker</a>,
-          <a href="./playground.html?source=r2-rw">live R2 RW CAS sandbox</a>
+          <a href="./playground.html?source=r2-rw">live R2 RW CAS sandbox</a>,
+          <a href="./bedrock.html">bedrock(7)</a> (the language Kvist is written in, with a live checker)
         </p>
       </div>
     </section>
@@ -508,6 +510,6 @@ python3 benchmarks/compare.py --verify -n 5</code></pre>
     </main>
   </div>
 
-  <script type="module" src="./site.js?v=6"></script>
+  <script type="module" src="./site.js?v=7"></script>
 </body>
 </html>

@@ -14,6 +14,7 @@ MVCC SQLite (`sqlite_mvcc.wasm`) compiles from `#lang bedrock` sources to freest
 | :-- | :-- | :-- |
 | `make wasm` | `build/wasm/sqlite_mvcc.wasm` | Size-optimized (`-Oz` + `wasm-opt`) MVCC SQLite CLI + C API module |
 | `make wasm-lib` | `build/wasm/sqlite_mvcc_lib.wasm` | Size-optimized MVCC SQLite C API library without the CLI shim |
+| `make wasm-bedrockc` | `build/wasm/bedrockc.wasm` | The Bedrock compiler itself, for the live checker on `web/bedrock.html` ([details](#bedrockc-in-the-browser-webbedrock-workerjs)) |
 | `make wasm-fast` | `build/wasm-o3/sqlite_mvcc.wasm` | Speed-optimized (`-O3`) build |
 | `make wasm-bench` | — | Runs `benchmarks/wasm_bench.mjs` comparing `-Oz` and `-O3` builds vs `@sqlite.org/sqlite-wasm` |
 | `make test-wasm-sqlite` | — | Runs Node suites (`tests/wasm/sqlite-cli-test.mjs` and `tests/wasm/agents-demo-test.mjs`) |
@@ -49,9 +50,20 @@ For async JS/TS runtimes that cannot block a synchronous WASM import on `await` 
 | Page & Route | Description |
 | :-- | :-- |
 | [`web/index.html`](../../web/index.html) (`/`) | `kvist(3)` man-page site + embedded `sqlite_mvcc.wasm` CLI (local OPFS, 5.5 GiB R2 OSS dataset RO, live R2 RW CAS sandbox, hybrid search & branching chips) |
+| [`web/bedrock.html`](../../web/bedrock.html) (`/bedrock`) | `bedrock(7)` man-page site for the language + live checker: `bedrockc.wasm` runs `check`, `test`, LLVM IR output and `audit` on the program in the editor |
 | [`web/playground.html`](../../web/playground.html) (`/playground`) | Full-screen `sqlite_mvcc.wasm` SQL REPL with OPFS / R2 sources and session controls |
 | [`web/agents.html`](../../web/agents.html) (`/agents`) | Spatial vertical DAG of live `sqlite_mvcc.wasm` CLI panes with zero-copy branching, snapshot history, and inline 3-way `MERGE BRANCH` conflict resolution |
 | [`web/codedb.html`](../../web/codedb.html) (`/codedb`) | Branchable Codebase & Z3 Proof Studio over a real Bedrock AST seed (`codedb-seed.json`) with code-aware FTS + vector hybrid search, semantic diffs, and 3-way merge |
+
+### `bedrockc` in the Browser (`web/bedrock-worker.js`)
+
+`make wasm-bedrockc` compiles the Rust compiler itself for `wasm32-wasip1` (1,268 KiB Brotli; needs `rustup target add wasm32-wasip1`). [`web/bedrock-wasi.js`](../../web/bedrock-wasi.js) runs it over an in-memory filesystem, and also works in Node. This build differs from the native one in three ways:
+
+- **Solver:** WebAssembly cannot load `libz3`, so [`compiler/src/bitblast.rs`](../../compiler/src/bitblast.rs) decides the obligations that the Tier-1 rules leave. Native builds never use it. `cargo test bitblast` compares its verdicts and counterexamples with Z3's.
+- **Target:** it checks and emits LLVM IR for `wasm32` only, because it cannot run `clang`.
+- **Macros:** modules that need Racket's expander (`#lang db/*`, procedural Racket macros) are rejected.
+
+`make test-wasm-bedrock` runs every example on the page through it. A new `bedrock/std` module must be added to `STD_FILES` in `web/bedrock-worker.js`; the test fails until it is.
 
 ### Browser Storage Backends (`web/worker.js`)
 

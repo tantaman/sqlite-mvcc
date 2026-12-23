@@ -484,6 +484,12 @@ jobs:
         run: |
           make wasm test-wasm-sqlite
 
+      - name: Build bedrockc for the browser & test the Bedrock page's examples (Linux)
+        if: matrix.platform == 'linux'
+        run: |
+          rustup target add wasm32-wasip1
+          make test-wasm-bedrock
+
       - name: Check epoch cache cleanup on shared library unload (LSan)
         if: matrix.platform == 'linux'
         run: |

@@ -52,6 +52,9 @@ impl BuildTarget {
 }
 
 pub fn find_clang() -> Result<PathBuf, String> {
+    if cfg!(target_family = "wasm") {
+        return Ok(PathBuf::from("clang")); // never run: see `wasm_host_probe`
+    }
     if let Ok(env_c) = std::env::var("CLANG") {
         let p = PathBuf::from(env_c.trim());
         if p.exists() {
@@ -242,7 +245,10 @@ pub fn resolve_target(
         return Err("empty --target".to_string());
     }
     let (target_name, explicit_triple): (String, Option<String>) = match raw_name {
-        "native" | "host" => ("native".to_string(), None),
+        "native" | "host" => (
+            "native".to_string(),
+            cfg!(target_family = "wasm").then(|| "wasm32-unknown-unknown".to_string()),
+        ),
         "wasm32" => (
             "wasm32".to_string(),
             Some("wasm32-unknown-unknown".to_string()),
@@ -316,7 +322,24 @@ fn parse_pointer_size(datalayout: &str, triple: &str) -> Result<usize, String> {
     }
 }
 
+/// What clang reports for wasm32, for `bedrockc` compiled to WebAssembly: it cannot run
+/// clang, so it can check, interpret and emit LLVM IR for wasm32 only.
+fn wasm_host_probe(flags: &[String]) -> Result<ClangTargetProbe, String> {
+    if !flags.iter().any(|f| f == "--target=wasm32-unknown-unknown") {
+        return Err("this build of bedrockc runs in WebAssembly and only targets wasm32".to_string());
+    }
+    Ok(ClangTargetProbe {
+        triple: "wasm32-unknown-unknown".to_string(),
+        datalayout: "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20".to_string(),
+        static_cpu_features: Some(0),
+        preserve_none: false,
+    })
+}
+
 fn cached_probe_target(clang: &Path, flags: &[String]) -> Result<ClangTargetProbe, String> {
+    if cfg!(target_family = "wasm") {
+        return wasm_host_probe(flags);
+    }
     let mtime = std::fs::metadata(clang)
         .and_then(|m| m.modified())
         .ok()

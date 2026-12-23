@@ -31,11 +31,7 @@ pub const SQLITE_OPEN_URI: c_int = 0x0000_0040;
 #[allow(dead_code)]
 pub const SQLITE_OPEN_PRIVATECACHE: c_int = 0x0004_0000;
 
-extern "C" {
-    fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
-    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    fn dlerror() -> *const c_char;
-}
+use crate::dl::{dlerror, dlopen, dlsym};
 
 type Sqlite3 = c_void;
 type Sqlite3Stmt = c_void;

@@ -1166,6 +1166,26 @@ endif
 
 wasm: $(WASM_BIN)
 
+# bedrockc itself, compiled to WebAssembly for the live checker on web/bedrock.html.
+# It has its own cargo directory so that it never replaces the native bin/lang-maker build.
+# Not run through wasm-opt: that makes the compressed download larger.
+WASM_BEDROCKC     := $(WASM_DIR)/bedrockc.wasm
+WASM_BEDROCKC_DIR := $(abspath $(BUILD_DIR))/bedrockc-wasm
+
+.PHONY: wasm-bedrockc test-wasm-bedrock
+wasm-bedrockc: $(WASM_BEDROCKC)
+
+$(WASM_BEDROCKC): $(wildcard compiler/src/*.rs compiler/src/*/*.rs compiler/src/*/*/*.rs) compiler/build.rs compiler/Cargo.toml | $(WASM_DIR)
+	@[ -d "$$(rustc --print target-libdir --target wasm32-wasip1)" ] || \
+		{ echo "$@ needs Rust's wasm32-wasip1 target. Run: rustup target add wasm32-wasip1" >&2; exit 1; }
+	CARGO_TARGET_DIR=$(WASM_BEDROCKC_DIR) CARGO_PROFILE_RELEASE_OPT_LEVEL=s \
+		RUSTFLAGS="-Cstrip=symbols -Clink-arg=-zstack-size=33554432 -Clink-arg=--stack-first" \
+		cargo build --release --target wasm32-wasip1 --manifest-path compiler/Cargo.toml
+	cp $(WASM_BEDROCKC_DIR)/wasm32-wasip1/release/bedrockc.wasm $@
+
+test-wasm-bedrock: $(WASM_BEDROCKC)
+	node tests/wasm/bedrock-site-test.mjs $(WASM_BEDROCKC)
+
 wasm-lib: $(WASM_LIB_BIN)
 
 wasm-fast:
@@ -1175,11 +1195,15 @@ wasm-bench: wasm wasm-fast
 	node benchmarks/wasm_bench.mjs --mvcc-oz $(WASM_BIN) --mvcc-o3 $(WASM_FAST_BIN)
 
 PAGES_SITE_EXTRA_STAGE ?=
+BEDROCK_PAGE := web/bedrock.html web/bedrock.css web/bedrock.js web/bedrock-worker.js web/bedrock-wasi.js web/bedrock-examples.js web/og-bedrock.png
 
-pages-site: $(WASM_BIN) web/index.html web/playground.html web/agents.html web/agents.js web/agents-worker.js web/codedb.html web/codedb.js web/codedb-seed.json web/styles.css web/site.js web/worker.js web/og.png web/og-cli.png web/og-agents.png
+pages-site: $(WASM_BIN) $(WASM_BEDROCKC) $(BEDROCK_PAGE) web/man.js web/index.html web/playground.html web/agents.html web/agents.js web/agents-worker.js web/codedb.html web/codedb.js web/codedb-seed.json web/styles.css web/site.js web/worker.js web/og.png web/og-cli.png web/og-agents.png
 	@rm -rf $(BUILD_DIR)/site
 	@mkdir -p $(BUILD_DIR)/site
 	cp web/index.html web/playground.html web/agents.html web/agents.js web/agents-worker.js web/codedb.html web/codedb.js web/codedb-seed.json web/styles.css web/site.js web/worker.js web/og.png web/og-cli.png web/og-agents.png $(WASM_BIN) $(BUILD_DIR)/site/
+	cp $(BEDROCK_PAGE) web/man.js $(WASM_BEDROCKC) $(BUILD_DIR)/site/
+	mkdir -p $(BUILD_DIR)/site/bedrock-std
+	cp bedrock/std/*.rkt $(BUILD_DIR)/site/bedrock-std/
 	$(if $(PAGES_SITE_EXTRA_STAGE),$(PAGES_SITE_EXTRA_STAGE))
 	touch $(BUILD_DIR)/site/.nojekyll
 
@@ -1190,7 +1214,7 @@ test-wasm-sqlite: $(WASM_BIN)
 	node tests/wasm/sqlite-cli-test.mjs $(WASM_BIN)
 	node tests/wasm/agents-demo-test.mjs $(WASM_BIN)
 
-web: $(WASM_BIN)
+web: $(WASM_BIN) $(WASM_BEDROCKC)
 	node web/serve.mjs
 
 clean:

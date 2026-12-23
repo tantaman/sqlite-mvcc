@@ -367,7 +367,7 @@ pub fn emit_core_prog_llvm(
     let num_plans = plans.len();
     let max_threads = std::thread::available_parallelism()
         .map(|n| n.get())
-        .unwrap_or(4)
+        .unwrap_or(if cfg!(target_family = "wasm") { 1 } else { 4 })
         .min(12)
         .min(num_plans)
         .max(1);
@@ -5484,7 +5484,8 @@ fn emit_llvm_unit(
     };
 
     // Emit functions — parallelize across threads when emitting a large monolithic unit!
-    let fn_results: Vec<FnEmitResult> = if monolithic && unit_fns.len() >= 32 {
+    let has_threads = !cfg!(target_family = "wasm");
+    let fn_results: Vec<FnEmitResult> = if has_threads && monolithic && unit_fns.len() >= 32 {
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)

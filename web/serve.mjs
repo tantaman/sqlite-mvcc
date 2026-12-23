@@ -12,6 +12,8 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
 const wasmFile = path.join(repoRoot, "build", "wasm", "sqlite_mvcc.wasm");
+const bedrockcFile = path.join(repoRoot, "build", "wasm", "bedrockc.wasm");
+const bedrockStdDir = path.join(repoRoot, "bedrock", "std");
 const host = process.env.HOST || "127.0.0.1";
 const port = Number(process.argv[2] || process.env.PORT || 8080);
 
@@ -24,6 +26,7 @@ const MIME = {
   ".json": "application/json; charset=utf-8",
   ".txt": "text/plain; charset=utf-8",
   ".md": "text/markdown; charset=utf-8",
+  ".rkt": "text/plain; charset=utf-8",
   ".png": "image/png",
 };
 
@@ -40,12 +43,27 @@ const ROUTES = {
   "/codedb.html": path.join(__dirname, "codedb.html"),
   "/codedb.js": path.join(__dirname, "codedb.js"),
   "/codedb-seed.json": path.join(__dirname, "codedb-seed.json"),
+  "/bedrock": path.join(__dirname, "bedrock.html"),
+  "/bedrock.html": path.join(__dirname, "bedrock.html"),
+  "/bedrock.css": path.join(__dirname, "bedrock.css"),
+  "/bedrock.js": path.join(__dirname, "bedrock.js"),
+  "/bedrock-worker.js": path.join(__dirname, "bedrock-worker.js"),
+  "/bedrock-wasi.js": path.join(__dirname, "bedrock-wasi.js"),
+  "/bedrock-examples.js": path.join(__dirname, "bedrock-examples.js"),
+  "/bedrockc.wasm": bedrockcFile,
+  ...Object.fromEntries(
+    fs.readdirSync(bedrockStdDir)
+      .filter((f) => f.endsWith(".rkt"))
+      .map((f) => [`/bedrock-std/${f}`, path.join(bedrockStdDir, f)])
+  ),
   "/styles.css": path.join(__dirname, "styles.css"),
+  "/man.js": path.join(__dirname, "man.js"),
   "/site.js": path.join(__dirname, "site.js"),
   "/worker.js": path.join(__dirname, "worker.js"),
   "/og.png": path.join(__dirname, "og.png"),
   "/og-cli.png": path.join(__dirname, "og-cli.png"),
   "/og-agents.png": path.join(__dirname, "og-agents.png"),
+  "/og-bedrock.png": path.join(__dirname, "og-bedrock.png"),
   "/sqlite_mvcc.wasm": wasmFile,
 };
 
@@ -58,7 +76,7 @@ const extraConfig = fs.existsSync(localConfigPath)
   : { routes: {}, wasmFiles: [], logs: () => [] };
 
 Object.assign(ROUTES, extraConfig.routes || {});
-const extraWasmFiles = extraConfig.wasmFiles || [];
+const extraWasmFiles = [bedrockcFile, ...(extraConfig.wasmFiles || [])];
 const wasmFileSet = new Set([wasmFile, ...extraWasmFiles]);
 
 if (!fs.existsSync(wasmFile)) {
@@ -139,6 +157,7 @@ server.listen(port, host, () => {
   }
   console.log(`Full-screen WASM CLI:     http://${host}:${port}/playground.html`);
   console.log(`Branching CLI Graph:      http://${host}:${port}/agents.html`);
+  console.log(`Bedrock language man-page: http://${host}:${port}/bedrock.html`);
   console.log(`CodeDB Proof Studio:      http://${host}:${port}/codedb.html`);
   console.log(
     `Serving ${path.relative(repoRoot, wasmFile)}: ` +

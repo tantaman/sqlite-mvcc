@@ -11,8 +11,10 @@ the work of writing bedrock is shaping code so that facts the solver needs are v
 rules for that are short and are listed under [Proofs](#proofs-what-the-solver-can-see).
 
 ```
-lang-maker build src/solution.rkt -o out/solution.o [--audit report.txt] [-O0..3] [-g]
-lang-maker daemon start     # optional warm compile daemon (preloads compiler & Z3 pool)
+lang-maker check src/solution.rkt [--importers] [--json]
+lang-maker build src/solution.rkt -o out/solution.o [--emit-h out/solution.h] [--audit report.txt] [-O0..3] [-g]
+lang-maker test  src/solution.rkt [--mode native|interp|both|model] [--seeds N] [--fuzz N] [--replay tape:<hex>]
+lang-maker fmt | lint | show | map | lsp
 ```
 
 ## A complete module
@@ -63,25 +65,33 @@ put shared logic in a `define-fn` and call that from each export.
 | `Unit` | What `when`, `slice-set!`, `for-index` return. `(void)` makes one. |
 | `(Array T k)` | `k` elements inline, `k` a literal. A plain value (copied). |
 | `(Slice T n)` | `n` elements elsewhere; only behind `Ref`/`Mut`. `n` is a variable in scope. |
-| `(Ref T)` / `(Mut T)` | Shared / exclusive borrow. Only on parameters and scoped bindings. |
-| struct, union | `define-struct`, `define-union` (below) |
-| `(Fn ([x : T] ...) -> R)` | A closure parameter. Can be passed down, never stored or returned. |
+| `(Ref T)` / `(Mut T)` | Shared / exclusive borrow. Allowed in parameters, scoped bindings, and `#:from` borrow returns (including 8-byte null-niche `(Option (Ref T))` / `(Option (Mut T))`). |
+| struct, union | `define-struct` (optional `#:linear`), `define-union` (below) |
+| `(Fn ([x : T] ...) -> R)` | A closure parameter (optional `#:no-suspend`, `#:send`). Can be passed down, never stored or returned. |
 | `(OptionalBox T)` | Nullable, owned pointer from `bedrock/std/optional-box`. Drops its child automatically. |
 | `(Vec T)` | Growable owned array from `bedrock/std/vec`, freed automatically. |
+| `StrBuf` | Owned UTF-8 string buffer from `bedrock/std/str`, freed automatically. |
 | `(Box T)` | An owned heap object, `(box-new v)`. Used for handles given to C (below). |
 | `AtomicU64` | An atomic 64-bit cell, for state shared between threads (below). |
 
-**Integer literals default to `i64`.** Annotate bindings that should have another type:
-`(loop ([i : u64 0]) ...)`, `(let ([x : u32 7]) ...)`. A literal in a position whose type is
-known (an argument, a comparison with a typed value, a declared return) takes that type.
+**Integer literals use bidirectional contextual typing and default to `i64` when unconstrained.**
+A literal in a position whose integer type is known (`let`/`var`/`loop` with a typed expression or
+annotation, binary/comparison ops against a typed value, function arguments, `return`, `array-make`,
+slice/array index positions) adopts that type automatically and is range-checked at compile time.
+Annotate bindings when no outer context fixes the width (e.g. `(loop ([i : u64 0]) ...)`).
 
 ## Expressions
 
 ```racket
 (let ([x e] [y : u32 e]) body ...)      ; parallel immutable; optional type annotation
 (let* ([a e] [b (f a)]) body ...)       ; sequential immutable
+(let-else ([(Some x) opt]) (return 0))  ; bind refutable pattern or diverge (statement or block form; optional #:ref/#:mut)
+(if-let ([(Some x) opt]) then else)     ; conditional pattern binding (also `when-let`)
+(try? expr)                             ; propagate None / Err via early return
+(try-or expr AbortEff)                  ; unwrap Option / Result or perform AbortEff
 (var [x : u64 0] [y : u64 1])           ; statement-style mutable locals (or `(var ([x : u64 0]) body ...)`)
 (set! x (+ x 1))                        ; mutate a `var` binding (drops old owned value; rejected while borrowed)
+(defer expr ...)                        ; run cleanup on scope exit (including early return and abort)
 (return expr)                           ; early return from current function (runs drops & checks #:ensures)
 (if c then else)
 (cond [c1 e ...] [c2 e ...] [else e ...])
@@ -92,7 +102,9 @@ known (an argument, a comparison with a typed value, a declared return) takes th
 (while cond #:invariant p body ...)     ; desugars to loop; supports optional `#:label name`
 (loop [lbl] ([x : T init] ...) #:invariant p body) ; `(recur [lbl] e ...)` / `(continue [lbl] e ...)` / `(break [lbl] [val])`
 (for-index ([i n]) body ...)            ; i from 0 below n (u64); body knows (< i n); returns Unit
+(switch expr [(k1 k2) body ...] [else body ...]) ; integer jump-table dispatch
 (lambda (x y) body)                     ; param types inferred from expected `(Fn ...)`, or annotated `[x : T]`
+(define-syntax-rule (pat ...) tmpl)     ; native hygienic macro (also `define-syntax` with `syntax-rules` & `let-syntax`)
 ```
 
 `loop` accepts an optional label (`(loop outer ([i : u64 0]) ...)`) so `(break outer val)` and
@@ -201,6 +213,34 @@ Custom containers can define zero-overhead scoped borrow projections using `defi
 
 A struct is a convenient way to return two or three values from a helper.
 
+Structs marked `#:linear` cannot be silently dropped on any exit path (including branches,
+overwrites, `return`, and `#:abort` unwinds); they must be explicitly consumed by a function
+in their defining module via `(destruct-struct (Tx id acc) tx body ...)`:
+
+```racket
+(define-struct Tx #:linear [id : u64] [acc : u64])
+
+(define-fn (tx-commit [tx : Tx]) -> u64
+  (destruct-struct (Tx id acc) tx (+ id acc)))
+```
+
+### Signature-local borrow returns (`#:from`)
+
+Functions can return `(Ref U)`, `(Mut U)`, `(Option (Ref U))`, `(Option (Mut U))`,
+`(Result (Ref U) E)`, or `(Ref (Slice U k))` tied to one or more borrowed parameters with
+`#:from (param ...)` (omittable when there is only one borrowed parameter). `(Option (Ref T))`
+and `(Option (Mut T))` use an 8-byte null-pointer niche layout with zero tag overhead:
+
+```racket
+(define-fn (first-elem [v : (Ref (Vec u64))]) -> (Option (Ref u64))
+  #:from (v)
+  (vec-get v 0))
+
+;; At the call site, `v` stays borrowed until `r` is no longer live:
+(let-else ([(Some r) (first-elem v)]) (return 0))
+(deref r)
+```
+
 ### Functions, contracts, generics, closures
 
 ```racket
@@ -249,18 +289,33 @@ After `(unless c (perform E))` or `(when c (return ...))` the solver knows the r
 Abort payloads support scalars and owned aggregates (not `Ref`/`Mut`/`Slice`/`Fn`) and drop
 unwound locals deterministically. Aborts compile to plain branches.
 
+### Colourless async suspension and `#:taint` capabilities
+
+- **Colourless suspension:** `Suspend`, `SuspendWait`, and `actor-ask!` do not need to be
+  declared in `#:effects` of every intermediate helper. The compiler infers transitive
+  suspension across modules and enforces opt-in `#:no-suspend` barriers on `define-fn`,
+  `export-c`, `define-actor` handlers, `with-epoch`, `#:drop`, and dispatch tables.
+- **`#:taint` capability effects:** `(define-effect OsFs #:taint)` declares an un-swallowable
+  capability effect (used by `bedrock/std/os` for `OsClock`, `OsRandom`, `OsEnv`, `OsFs`,
+  `OsStdio`, `OsThread`, `OsNet`). Unlike regular effects, a `#:taint` effect cannot be caught
+  or silenced by `handle`; it propagates to the entry point and is checked against `#lang bedrock/package`
+  effect and `import-c` ceilings.
+
 ## Proofs: what the solver can see
 
-The solver reasons about **index terms**: literals, immutable integer variables, `+`, `-`,
-multiplication, bitwise operations, shifts, `min`/`max`/`clamp`, and nested expressions (including
-nested loads, `if` expressions, and `#:ensures` of nested calls). It knows:
+The solver combines fast Tier-1 rules (including a difference-bound matrix solver, mutable `var`
+SSA tracking, and automatic loop-invariant inference) with Z3 `QF_BV` for remaining obligations,
+and caches check/proof/test results incrementally across runs. It reasons about **index terms**:
+literals, integer variables (including SSA-tracked `var` updates), `+`, `-`, multiplication,
+bitwise operations, shifts, `min`/`max`/`clamp`, and nested expressions (including nested loads,
+`if` expressions, and `#:ensures` of nested calls). It knows:
 
 - the function's `#:requires`;
 - the conditions of enclosing `if`/`cond`/`when` (negated in the else branch), and of `and`
   operands to the left;
-- `let` bindings and nested subexpressions (including `min`/`max`/`clamp` and pure `if` results);
+- `let` bindings, SSA-tracked `var` assignments, and nested subexpressions (including `min`/`max`/`clamp` and pure `if` results);
 - the `#:ensures` of calls (both `let`-bound and nested);
-- loop invariants and `for-index` bounds;
+- written or inferred loop invariants and `for-index` bounds;
 - the negation of a condition after a branch that always aborts or returns early.
 
 Practical rules:
@@ -268,13 +323,15 @@ Practical rules:
 1. **Write bounds so they cannot wrap.** Arithmetic is on 64-bit bitvectors, so
    `(<= (+ off 4) n)` is refuted by `off = 2^64 - 2`. Write `(and (<= off n) (>= (- n off) 4))`.
    Products wrap too: `(< (+ (* k 3) 2) cap)` needs an upper bound on `k` such as `(< k 65536)`.
-2. **Invariants must carry every bound used after `recur`.** A loop with a read position and a
-   write position needs both, e.g. `#:invariant (and (<= i n) (<= o cap))`. Inside the loop,
-   check room before writing: `(if (>= (- cap o) 4) ... -1)`.
+2. **Invariants must carry every bound used after `recur`.** Simple monotonicity/bounds invariants
+   are often inferred automatically; when a loop tracks multiple related positions (e.g. a read
+   position and a write position), write both explicitly, e.g. `#:invariant (and (<= i n) (<= o cap))`,
+   and check room before writing: `(if (>= (- cap o) 4) ... -1)`.
 3. **Masks give bounds.** `(bitand x 255)` is below 256, and `(bitand h (- m 1))` is below
    `m` when `m > 0` is known.
-4. **Mutable `var` locals are opaque in contracts.** Snapshot a `var` into `let` before using it
-   as a slice index bound or in `#:requires`/`#:invariant`.
+4. **Snapshot `var` locals for contracts and slice lengths.** While `var` assignments are tracked
+   by SSA inside expressions and loops, slice length indices and `#:requires`/`#:invariant`
+   clauses still refer to immutable bindings (`let`).
 5. **Read the counterexample and hint.** A refuted obligation prints the goal, active relevant
    facts, concrete counterexample values, and targeted fix hints (wrap, shift, ctz/clz, loop
    invariant).
@@ -284,15 +341,37 @@ length that exists only for checking (no runtime parameter).
 
 ## The standard library
 
-- `bedrock/std/vec`: `(Vec T)` — owned growable array with automatic drop, `(let-view ([(s n) (vec-slice v)]) ...)`, `(let-view ([(s n) (vec-mut-slice v)]) ...)`, `vec-push!`, `vec-pop!`, `vec-set!`, `vec-reserve!`, `vec-with-ref`, `vec-with-mut`, `vec-with-slice`, `vec-with-mut-slice`.
-- `bedrock/std/hashmap`: `(HashMap K V)` — open-addressed generic hash map (`hashmap-new`, `hashmap-insert!`, `hashmap-contains?`, `hashmap-with-ref`, `hashmap-with-mut`, `hashmap-remove!`, `hashmap-for-each`, `hash-u64`, `eq-u64`, ...). Pass `hash-u64` / `eq-u64` directly (auto eta-expansion!).
-- `bedrock/std/optional-box` provides pointer-sized ownership for recursive structures. Construct a slot with `(box-empty #:types (Node))` or `(box-present node)`. A present slot consumes the node. Check with `box-empty?` or borrow with `(box-with-ref slot (lambda (node) (field node id)) -1)`. The last argument is the result for an empty slot. Use `box-with-mut` for exclusive access. For effectful code, `optional-box-view` and `optional-box-mut-view` lend a slice of zero or one element inside `let-view`. Dropping a chain visits its children recursively, so bound its depth or use a vector for unbounded input.
-- `bedrock/std/option`: `(Option T)` (`None`, `Some`, `option-is-some?`, `option-is-none?`, `option-unwrap-or`, `option-unwrap-or-else`, `option-map`, `option-and-then`, `option-with-ref`, `option-with-mut`). Zero `unsafe`.
+All `bedrock/std/*` modules load with zero Racket (native `syntax-rules` expansion):
+
+- `bedrock/std/vec`: `(Vec T)` — owned growable array with automatic drop, `(let-view ([(s n) (vec-slice v)]) ...)`, `(let-view ([(s n) (vec-mut-slice v)]) ...)`, `vec-get` / `vec-get-mut` (`#:from` returning 8-byte niche `(Option (Ref/Mut T))`), `vec-push!`, `vec-pop!`, `vec-set!`, `vec-reserve!`, `vec-with-ref`, `vec-with-mut`, `vec-with-slice`, `vec-with-mut-slice`.
+- `bedrock/std/hashmap`: `(HashMap K V)` — open-addressed generic hash map (`hashmap-new`, `hashmap-insert!`, `hashmap-contains?`, `hashmap-get-ref`, `hashmap-get-mut`, `hashmap-with-ref`, `hashmap-with-mut`, `hashmap-remove!`, `hashmap-for-each`, `hash-u64`, `eq-u64`, ...). Pass `hash-u64` / `eq-u64` directly (auto eta-expansion!).
+- `bedrock/std/optional-box`: pointer-sized ownership for recursive structures (`box-empty`, `box-present`, `box-empty?`, `box-as-ref`, `box-as-mut`, `box-with-ref`, `box-with-mut`, `optional-box-view`, `optional-box-mut-view`). Dropping a chain visits its children recursively, so bound its depth or use a vector for unbounded input.
+- `bedrock/std/option`: `(Option T)` (`None`, `Some`, `option-is-some?`, `option-is-none?`, `option-as-ref`, `option-as-mut`, `option-unwrap-or`, `option-unwrap-or-else`, `option-map`, `option-and-then`, `option-with-ref`, `option-with-mut`). Zero `unsafe`.
 - `bedrock/std/result`: `(Result T E)` (`Ok`, `Err`, `result-is-ok?`, `result-is-err?`, `result-unwrap-or`, `result-unwrap-or-else`, `result-map`, `result-map-err`, `result-and-then`). Zero `unsafe`.
 - `bedrock/std/bytes`: `ByteBuf` (`bytebuf-new`, `bytebuf-push!`, `bytebuf-push-u16-le!`, `bytebuf-push-u32-le!`, `bytebuf-push-u64-le!`, `bytebuf-append-slice!`, `bytebuf-clear!`, `bytebuf-slice`, `bytebuf-mut-slice`) + `bytes-eq?`, `bytes-cmp`, `bytes-starts-with?`, `bytes-find-byte`. Zero `unsafe`.
-- `bedrock/std/once`: `(OnceBox T)` — thread-safe once-initialized heap cell (`once-box-new`, `once-box-is-init?`, `once-box-set!`, `once-box-get-or-init` scoped view, `once-box-with-ref`, `once-box-with-mut`), TSan-clean and ASan-clean with zero `unsafe` for callers.
+- `bedrock/std/str`: safe freestanding UTF-8 string buffer `StrBuf` (`strbuf-new`, `strbuf-from-utf8`, `strbuf-push-char!`, `strbuf-push-str!`, `strbuf-slice`) and UTF-8 / ASCII slice utilities (`str-utf8-validate`, `str-decode-char`, `str-find`, `str-trim-view`, `str-parse-i64`, `str-parse-u64`). Zero `unsafe`.
+- `bedrock/std/once`: `(OnceBox T)` — thread-safe once-initialized heap cell (`once-box-new`, `once-box-is-init?`, `once-box-set!`, `once-box-as-ref`, `once-box-as-mut`, `once-box-get-or-init` scoped view, `once-box-with-ref`, `once-box-with-mut`), TSan-clean and ASan-clean with zero `unsafe` for callers.
+- `bedrock/std/sync`: safe OS synchronization primitives (`Mutex`, `ReentrantMutex`, `RwLock`, `Condvar`) with `#:send` bounds and non-`#:send` RAII lock tokens.
+- `bedrock/std/sys`: standard `Clock`, `ClockNanos`, `Random`, `EnvGet`, `Fs*`, and `Obj*` system effects plus deterministic in-memory handlers and hygienic `with-*` handler macros.
+- `bedrock/std/os`: opt-in `#:taint` capability-gated OS files (`OsFile`), TCP/Unix sockets (`TcpListener`, `TcpStream`, `UnixListener`, `UnixStream`), pipes (`OsPipe`), `OsPoller`, threads (`OsThread`), and scoped threads (`os-thread-scope` / `os-scope-spawn!`). Pulls in zero OS runtime symbols unless required.
+- `bedrock/std/prop`: pure-Bedrock choice-sequence property testing (`Tape`, `prop-u64`, `prop-range-u64`, `prop-bytes`, `prop-vec-u64`, `prop-assume!`, `with-prop-tape`) with deterministic 3-stage shrinking and `--replay tape:<hex> --trace`.
 - `bedrock/std/bytes-sugar`: byte-string literal helpers.
-- `bedrock/std/sys`: standard `Clock`, `Random`, and `Fs*` system effects.
+
+### Testing, allocation budgets and property tests
+
+`lang-maker test` runs `define-test` blocks natively (`--mode native`), in the Core IR interpreter
+(`--mode interp`), in both (`--mode both`), or against the Racket semantics model (`--mode model`),
+caching passing pure test verdicts across runs. Tests can assert exact heap allocation budgets
+with `#:max-allocs` and `#:max-bytes`, or take `[t : (Mut Tape)]` for shrinking property tests:
+
+```racket
+(define-test zero-alloc-fast-path #:max-allocs 0 #:max-bytes 0
+  (= (sum-stack 5) 105))
+
+(define-test (prop-roundtrip [t : (Mut Tape)])
+  (let ([x (prop-range-u64 t 0 1000)])
+    (= (decode (encode x)) x)))
+```
 
 ```racket
 (vec-new #:types (u64))   (vec-with-cap #:types (u64) n)
@@ -424,10 +503,12 @@ bedrock defines the struct. Ownership crosses the ABI with the pointer:
 - a `(Box Obj)` parameter takes it back. When the function returns, the box and everything it
   owns (vectors, maps, their elements) are freed. A free function's body is just `(void)`.
 
-Bedrock has no threads and no locks: the C caller creates threads. What makes sharing safe is
-the borrow type. Through a `(Ref Obj)` nothing can be written (the checker rejects
-`set-field!`, `vec-set!` and the like), so state that changes while being shared must be
-atomic. `AtomicU64` can be a struct field or a vector element:
+The freestanding core pulls in no threads and no locks: a C caller can create threads directly,
+or Bedrock programs can opt into `bedrock/std/sync` (`Mutex`, `ReentrantMutex`, `RwLock`,
+`Condvar`) and `bedrock/std/os` (`OsThread`, scoped `os-thread-scope` with `#:send` checks). What
+makes sharing safe across threads is the borrow type. Through a `(Ref Obj)` nothing can be written
+(the checker rejects `set-field!`, `vec-set!` and the like), so state that changes while being
+shared must be atomic. `AtomicU64` can be a struct field or a vector element:
 
 | Operation | Meaning |
 |---|---|

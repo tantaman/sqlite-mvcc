@@ -4805,49 +4805,54 @@ pub fn discharge_obligations_with_store(
         let results_mtx = Mutex::new(Vec::with_capacity(jobs.len()));
         let cache_dir_ref = cache_dir.as_deref();
 
-        std::thread::scope(|s| {
-            for _ in 0..worker_count {
-                s.spawn(|| {
-                    let mut worker = match Z3Worker::new(effective_rlimit) {
-                        Ok(w) => w,
-                        Err(e) => {
-                            let mut r = results_mtx.lock().unwrap();
-                            loop {
-                                let idx = next.fetch_add(1, Ordering::Relaxed);
-                                if idx >= jobs.len() {
-                                    break;
-                                }
-                                r.push((idx, Err(e.clone()), 0.0));
-                            }
-                            return;
-                        }
-                    };
+        let run_worker = || {
+            let mut worker = match Z3Worker::new(effective_rlimit) {
+                Ok(w) => w,
+                Err(e) => {
+                    let mut r = results_mtx.lock().unwrap();
                     loop {
                         let idx = next.fetch_add(1, Ordering::Relaxed);
                         if idx >= jobs.len() {
                             break;
                         }
-                        let j = &jobs[idx];
-                        let t0 = Instant::now();
-                        let verdict = run_z3_job(&mut worker, j);
-                        let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                        if let Ok((Z3Verdict::Proven, proved_by_sliced)) = &verdict {
-                            proof_cache_store(cache_dir_ref, &j.full_key);
-                            if *proved_by_sliced {
-                                if let Some(ref sk) = j.sliced_key {
-                                    proof_cache_store(cache_dir_ref, sk);
-                                }
-                            }
-                        }
-                        results_mtx.lock().unwrap().push((idx, verdict, ms));
+                        r.push((idx, Err(e.clone()), 0.0));
                     }
-                });
+                    return;
+                }
+            };
+            loop {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                if idx >= jobs.len() {
+                    break;
+                }
+                let j = &jobs[idx];
+                let t0 = Instant::now();
+                let verdict = run_z3_job(&mut worker, j);
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                if let Ok((Z3Verdict::Proven, proved_by_sliced)) = &verdict {
+                    proof_cache_store(cache_dir_ref, &j.full_key);
+                    if *proved_by_sliced {
+                        if let Some(ref sk) = j.sliced_key {
+                            proof_cache_store(cache_dir_ref, sk);
+                        }
+                    }
+                }
+                results_mtx.lock().unwrap().push((idx, verdict, ms));
             }
-        });
+        };
+        if cfg!(target_family = "wasm") {
+            run_worker(); // no threads
+        } else {
+            std::thread::scope(|s| {
+                for _ in 0..worker_count {
+                    s.spawn(&run_worker);
+                }
+            });
+        }
         for (idx, v, ms) in results_mtx.into_inner().unwrap() {
             if let Ok((Z3Verdict::Proven, proved_by_sliced)) = &v {
                 if let Some(ps) = proof_store.as_deref_mut() {
-                    let sv = solver_ver.as_deref().unwrap_or("Z3 (in-process)");
+                    let sv = solver_ver.as_deref().unwrap_or(crate::z3_ffi::SOLVER_NAME);
                     let j = &jobs[idx];
                     if ps.known_keys.insert(j.full_key.clone()) {
                         ps.newly_proven.push(ProvenRecord {
@@ -4992,7 +4997,7 @@ pub fn discharge_obligations_with_store(
     Ok((
         trapped_audits,
         stats,
-        solver_ver.unwrap_or_else(|| "Z3 (in-process)".to_string()),
+        solver_ver.unwrap_or_else(|| format!("{} (in-process)", crate::z3_ffi::SOLVER_NAME)),
     ))
 }
 
