@@ -5,6 +5,11 @@
   (deps bedrock/std sqlite/common sqlite/format sqlite/grammar sqlite/storage sqlite/runtime sqlite/sql-core sqlite/sql-rows)
   (cone-excludes sqlite/s3 sqlite/search sqlite/sql-search sqlite/sql-plan sqlite/sql-exec sqlite/sql-branch sqlite/sql-repl sqlite/rt sqlite/ext-abi sqlite daemon)
   (unsafe none)
+  (effects (allow
+    AutoIndex Conflict Corrupt EmitKvSpan EmitValSpan KScanKvSpan LacksColumn LegacyChoice NoImplicitRowid
+    RichEnumFindByName RichEnumGetInfo RichEnumLookup ScanKvSpan ScopeColBind SqlCollate
+    TableNotFound WriteExpression WriteInterrupted WriteRow))
+  (import-c none)
   (exports
     (from "sql-dml-engine.rkt"
       DmlSetError DmlCheckPageErr DmlCheckInterrupt DmlAllocScopeId DmlHasTriggers

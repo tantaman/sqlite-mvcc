@@ -18,6 +18,7 @@
 
 (require bedrock/std/vec
          bedrock/std/hashmap
+         bedrock/std/option
          "../common/bytes.rkt"
          "../storage/kbtree.rkt"
          "../storage/mvcc.rkt"
@@ -183,23 +184,22 @@
     out))
 
 (define-fn (ivf-decode-centroid-blob [raw : (Ref Bytes)]) -> IvfCentroids
-  (bytes-with-slice #:types (IvfCentroids) raw
-    (lambda ([s : (Ref (Slice u8 n))] [n : u64])
-      (if (< n 16)
-          (ivf-centroids-empty)
-          (let* ([magic  (load-le u32 s 0)]
-                 [dims   (load-le u32 s 4)]
-                 [nlists (load-le u32 s 8)]
-                 [metric (slice-ref s 12)]
-                 [quant  (slice-ref s 13)]
-                 [expect (* (* (zext u64 nlists) (zext u64 dims)) 4)])
-            (if (or (!= magic VEC_IVF_MAGIC)
-                    (= dims 0)
-                    (= nlists 0)
-                    (!= (- n 16) expect))
-                (ivf-centroids-empty)
-                (let ([data (bytes-sub-copy raw 16 expect)])
-                  (IvfCentroids #t metric quant dims nlists data))))))))
+  (let-view ([(s n) (bytes-slice raw)])
+    (if (< n 16)
+        (ivf-centroids-empty)
+        (let* ([magic  (load-le u32 s 0)]
+               [dims   (load-le u32 s 4)]
+               [nlists (load-le u32 s 8)]
+               [metric (slice-ref s 12)]
+               [quant  (slice-ref s 13)]
+               [expect (* (* (zext u64 nlists) (zext u64 dims)) 4)])
+          (if (or (!= magic VEC_IVF_MAGIC)
+                  (= dims 0)
+                  (= nlists 0)
+                  (!= (- n 16) expect))
+              (ivf-centroids-empty)
+              (let ([data (bytes-sub-copy raw 16 expect)])
+                (IvfCentroids #t metric quant dims nlists data)))))))
 
 (define-fn (ivf-load-centroids-kbtree [tree : (Ref (Shared KBNode))]) -> IvfCentroids
   (let ([lo  (ivf-make-centroid-lo)]
@@ -246,24 +246,23 @@
          [metric (field ct metric)])
     (if (or (= dims 0) (= nlists 0) (< qn stride))
         0
-        (with-view ([cd (field ct data)])
-          (bytes-with-slice #:types (u32) cd
-            (lambda ([cs : (Ref (Slice u8 cn))] [cn : u64])
-              (let ([max-c (min nlists (if (> stride 0) (/ cn stride) 0))])
-                (if (= max-c 0)
-                    0
-                    (loop ([c : u64 0] [best-c : u64 0] [best-d : f64 1.0e308])
-                          #:invariant (<= c max-c)
-                      (if (< c max-c)
-                          (let* ([off (* c stride)]
-                                 [d   (if (and (<= off cn) (>= (- cn off) stride))
-                                          (let-view ([cv (sub-slice cs off stride)])
-                                            (vec-f32-dist q qn cv stride metric))
-                                          1.0e308)])
-                            (if (f< d best-d)
-                                (recur (+ c 1) c d)
-                                (recur (+ c 1) best-c best-d)))
-                          (trunc u32 best-c)))))))))))
+        (let-view ([cd (field ct data)]
+                   [(cs cn) (bytes-slice cd)])
+          (let ([max-c (min nlists (if (> stride 0) (/ cn stride) 0))])
+            (if (= max-c 0)
+                0
+                (loop ([c : u64 0] [best-c : u64 0] [best-d : f64 1.0e308])
+                      #:invariant (<= c max-c)
+                  (if (< c max-c)
+                      (let* ([off (* c stride)]
+                             [d   (if (and (<= off cn) (>= (- cn off) stride))
+                                      (let-view ([cv (sub-slice cs off stride)])
+                                        (vec-f32-dist q qn cv stride metric))
+                                      1.0e308)])
+                        (if (f< d best-d)
+                            (recur (+ c 1) c d)
+                            (recur (+ c 1) best-c best-d)))
+                      (trunc u32 best-c)))))))))
 
 ;; Select top `nprobe` closest centroid IDs (ordered closest-first) using `VecHit` max-heap.
 (define-fn (ivf-top-nprobe-centroids [ct : (Ref IvfCentroids)]
@@ -277,30 +276,27 @@
     (if (or (= dims 0) (= np 0) (< (bytes-len q) stride))
         (vec-new #:types (u32))
         (let ([heap (vec-with-cap #:types (VecHit) np)])
-          (bytes-with-slice #:types (Unit) q
-            (lambda ([qs : (Ref (Slice u8 qn))] [qn : u64])
-              (with-view ([cd (field ct data)])
-                (bytes-with-slice #:types (Unit) cd
-                  (lambda ([cs : (Ref (Slice u8 cn))] [cn : u64])
-                    (let ([max-c (min nlists (if (> stride 0) (/ cn stride) 0))])
-                      (loop ([c : u64 0]) #:invariant (<= c max-c)
-                        (when (< c max-c)
-                          (let ([off (* c stride)])
-                            (when (and (<= off cn) (>= (- cn off) stride))
-                              (let ([d (let-view ([cv (sub-slice cs off stride)])
-                                         (vec-f32-dist qs qn cv stride metric))])
-                                (vec-heap-push! heap np (zext i64 c) d))))
-                          (recur (+ c 1))))))))))
+          (let-view ([(qs qn) (bytes-slice q)]
+                     [cd (field ct data)]
+                     [(cs cn) (bytes-slice cd)])
+            (let ([max-c (min nlists (if (> stride 0) (/ cn stride) 0))])
+              (loop ([c : u64 0]) #:invariant (<= c max-c)
+                (when (< c max-c)
+                  (let ([off (* c stride)])
+                    (when (and (<= off cn) (>= (- cn off) stride))
+                      (let ([d (let-view ([cv (sub-slice cs off stride)])
+                                 (vec-f32-dist qs qn cv stride metric))])
+                        (vec-heap-push! heap np (zext i64 c) d))))
+                  (recur (+ c 1))))))
           (vec-heap-sort-asc! heap)
           (let* ([m   (vec-len heap)]
                  [out (vec-with-cap #:types (u32) m)])
-            (vec-with-slice #:types (VecHit Unit) heap
-              (lambda ([hs : (Ref (Slice VecHit hn))] [hn : u64])
-                (loop ([i : u64 0]) #:invariant (<= i hn)
-                  (when (< i hn)
-                    (let ([cid (with-view ([h hs -> (slice-at i)]) (trunc u32 (field h rowid)))])
-                      (vec-push! out cid))
-                    (recur (+ i 1))))))
+            (let-view ([(hs hn) (vec-slice heap)])
+              (loop ([i : u64 0]) #:invariant (<= i hn)
+                (when (< i hn)
+                  (let ([cid (with-view ([h hs -> (slice-at i)]) (trunc u32 (field h rowid)))])
+                    (vec-push! out cid))
+                  (recur (+ i 1)))))
             out)))))
 
 (define-fn (ivf-default-nprobe [n-lists : u32] [req-nprobe : u32]) -> u64
@@ -359,29 +355,27 @@
                           [dims : u64] [norm? : bool]) -> Unit
   (when (and (> dims 0) (<= dims 65536))
     (let ([stride (* dims 4)])
-      (bytes-with-slice #:types (Unit) src
-        (lambda ([ss : (Ref (Slice u8 sn))] [sn : u64])
-          (when (and (<= src-off sn) (>= (- sn src-off) stride))
-            (let-view ([src-sub (sub-slice ss src-off stride)])
-              (let ([inv (if norm?
-                             (let* ([nsq (loop ([bo : u64 0] [acc : f64 0.0]) #:invariant (<= bo stride)
-                                           (if (>= (- stride bo) 4)
-                                               (let ([v (vec-finite-f64 (vec-f32-bits->f64 (load-le u32 src-sub bo)))])
-                                                 (recur (+ bo 4) (f+ acc (f* v v))))
-                                               acc))]
-                                    [nm  (vec-sqrt nsq)])
-                               (if (and (vec-f64-finite? nm) (f> nm 0.0)) (f/ 1.0 nm) 0.0))
-                             1.0)])
-                (bytes-with-mut-slice #:types (Unit) dst
-                  (lambda ([ds : (Mut (Slice u8 dn))] [dn : u64])
-                    (when (and (<= dst-off dn) (>= (- dn dst-off) stride))
-                      (let-view #:mut ([dst-sub (sub-slice ds dst-off stride)])
-                        (loop ([bo : u64 0]) #:invariant (<= bo stride)
-                          (when (>= (- stride bo) 4)
-                            (let ([v (vec-finite-f64 (vec-f32-bits->f64 (load-le u32 src-sub bo)))])
-                              (store-le! u32 dst-sub bo
-                                         (vec-f64->f32-bits (if norm? (f* v inv) v))))
-                            (recur (+ bo 4))))))))))))))))
+      (let-view ([(ss sn) (bytes-slice src)])
+        (when (and (<= src-off sn) (>= (- sn src-off) stride))
+          (let-view ([src-sub (sub-slice ss src-off stride)])
+            (let ([inv (if norm?
+                           (let* ([nsq (loop ([bo : u64 0] [acc : f64 0.0]) #:invariant (<= bo stride)
+                                         (if (>= (- stride bo) 4)
+                                             (let ([v (vec-finite-f64 (vec-f32-bits->f64 (load-le u32 src-sub bo)))])
+                                               (recur (+ bo 4) (f+ acc (f* v v))))
+                                             acc))]
+                                  [nm  (vec-sqrt nsq)])
+                             (if (and (vec-f64-finite? nm) (f> nm 0.0)) (f/ 1.0 nm) 0.0))
+                           1.0)])
+              (let-view ([(ds dn) (bytes-mut-slice dst)])
+                (when (and (<= dst-off dn) (>= (- dn dst-off) stride))
+                  (let-view #:mut ([dst-sub (sub-slice ds dst-off stride)])
+                    (loop ([bo : u64 0]) #:invariant (<= bo stride)
+                      (when (>= (- stride bo) 4)
+                        (let ([v (vec-finite-f64 (vec-f32-bits->f64 (load-le u32 src-sub bo)))])
+                          (store-le! u32 dst-sub bo
+                                     (vec-f64->f32-bits (if norm? (f* v inv) v))))
+                        (recur (+ bo 4))))))))))))))
 
 (define-fn (ivf-auto-lists [n : u64] [req : u32]) -> u32
   (cond
@@ -447,27 +441,24 @@
                 ;; Update min_d2 against centroid `c - 1`
                 (let* ([prev-off (* (- c 1) stride)]
                        [tot-d2 : f64
-                       (bytes-with-slice #:types (f64) train-buf
-                         (lambda ([ts : (Ref (Slice u8 tn))] [tn : u64])
-                           (bytes-with-slice #:types (f64) cents
-                             (lambda ([cs : (Ref (Slice u8 cn))] [cn : u64])
-                               (vec-with-mut-slice #:types (f64 f64) min-d2
-                                 (lambda ([ds : (Mut (Slice f64 dn))] [dn : u64])
-                                   (let ([lim (min ntrain dn)])
-                                     (loop ([s : u64 0] [sum : f64 0.0]) #:invariant (<= s lim)
-                                       (if (< s lim)
-                                           (let* ([soff (* s stride)]
-                                                  [oldd (slice-ref ds s)]
-                                                  [d2   (if (and (<= soff tn) (>= (- tn soff) stride)
-                                                                 (<= prev-off cn) (>= (- cn prev-off) stride))
-                                                            (let-view ([tv (sub-slice ts soff stride)]
-                                                                       [cv (sub-slice cs prev-off stride)])
-                                                              (ivf-f32-l2-sq tv stride cv stride))
-                                                            oldd)]
-                                                  [nd   (if (f< d2 oldd) d2 oldd)])
-                                             (slice-set! ds s nd)
-                                             (recur (+ s 1) (f+ sum nd)))
-                                           sum)))))))))])
+                        (let-view ([(ts tn) (bytes-slice train-buf)]
+                                   [(cs cn) (bytes-slice cents)]
+                                   [(ds dn) (vec-mut-slice min-d2)])
+                          (let ([lim (min ntrain dn)])
+                            (loop ([s : u64 0] [sum : f64 0.0]) #:invariant (<= s lim)
+                              (if (< s lim)
+                                  (let* ([soff (* s stride)]
+                                         [oldd (slice-ref ds s)]
+                                         [d2   (if (and (<= soff tn) (>= (- tn soff) stride)
+                                                        (<= prev-off cn) (>= (- cn prev-off) stride))
+                                                   (let-view ([tv (sub-slice ts soff stride)]
+                                                              [cv (sub-slice cs prev-off stride)])
+                                                     (ivf-f32-l2-sq tv stride cv stride))
+                                                   oldd)]
+                                         [nd   (if (f< d2 oldd) d2 oldd)])
+                                    (slice-set! ds s nd)
+                                    (recur (+ s 1) (f+ sum nd)))
+                                  sum))))])
                   ;; Draw next centroid proportional to D^2
                   (set! rng (ivf-xorshift64 rng))
                   (let* ([u01    (f/ (u64->f64 (shr rng 11)) 9007199254740992.0)]
@@ -475,14 +466,13 @@
                          [pick : u64
                           (if (or (not (vec-f64-finite? tot-d2)) (f<= tot-d2 0.0))
                               (rem c ntrain)
-                              (vec-with-slice #:types (f64 u64) min-d2
-                                (lambda ([ds : (Ref (Slice f64 dn))] [dn : u64])
-                                  (let ([lim (min ntrain dn)])
-                                    (loop ([s : u64 0] [acc : f64 0.0]) #:invariant (<= s lim)
-                                      (if (< s lim)
-                                          (let ([a2 (f+ acc (slice-ref ds s))])
-                                            (if (f>= a2 target) s (recur (+ s 1) a2)))
-                                          (if (> lim 0) (- lim 1) 0)))))))])
+                              (let-view ([(ds dn) (vec-slice min-d2)])
+                                (let ([lim (min ntrain dn)])
+                                  (loop ([s : u64 0] [acc : f64 0.0]) #:invariant (<= s lim)
+                                    (if (< s lim)
+                                        (let ([a2 (f+ acc (slice-ref ds s))])
+                                          (if (f>= a2 target) s (recur (+ s 1) a2)))
+                                        (if (> lim 0) (- lim 1) 0))))))])
                     (ivf-copy-vec! cents (* c stride) train-buf (* pick stride) dims #f)))
                 (recur (+ c 1))))
 
@@ -510,124 +500,111 @@
                 (when (< iter 10)
                   ;; E-step: assign each sample to nearest centroid
                   (let ([changed : u64
-                         (bytes-with-slice #:types (u64) train-buf
-                           (lambda ([ts : (Ref (Slice u8 tn))] [tn : u64])
-                             (bytes-with-slice #:types (u64) cents
-                               (lambda ([cs : (Ref (Slice u8 cn))] [cn : u64])
-                                 (vec-with-mut-slice #:types (u32 u64) assign
-                                   (lambda ([as : (Mut (Slice u32 an))] [an : u64])
-                                     (vec-with-mut-slice #:types (f64 u64) adist
-                                       (lambda ([ds : (Mut (Slice f64 dn))] [dn : u64])
-                                         (let ([lim (min ntrain (min an dn))])
-                                           (loop ([s : u64 0] [ch : u64 0]) #:invariant (<= s lim)
-                                             (if (< s lim)
-                                                 (let ([soff (* s stride)])
-                                                   (if (and (<= soff tn) (>= (- tn soff) stride))
-                                                       (let-view ([tv (sub-slice ts soff stride)])
-                                                         (var [bc : u64 0])
-                                                         (var [bd : f64 1.0e308])
-                                                         (loop ([c : u64 0]) #:invariant (<= c nl)
-                                                           (when (< c nl)
-                                                             (let ([coff (* c stride)])
-                                                               (when (and (<= coff cn) (>= (- cn coff) stride))
-                                                                 (let ([d (let-view ([cv (sub-slice cs coff stride)])
-                                                                            (ivf-f32-l2-sq tv stride cv stride))])
-                                                                   (when (f< d bd)
-                                                                     (set! bd d)
-                                                                     (set! bc c)))))
-                                                             (recur (+ c 1))))
-                                                         (let* ([old-a (slice-ref as s)]
-                                                                [bc32  (trunc u32 bc)]
-                                                                [ch2   (if (!= old-a bc32) (+ ch 1) ch)])
-                                                           (slice-set! as s bc32)
-                                                           (slice-set! ds s bd)
-                                                           (recur (+ s 1) ch2)))
-                                                       (recur (+ s 1) ch)))
-                                                 ch)))))))))))])
+                         (let-view ([(ts tn) (bytes-slice train-buf)]
+                                    [(cs cn) (bytes-slice cents)]
+                                    [(as an) (vec-mut-slice assign)]
+                                    [(ds dn) (vec-mut-slice adist)])
+                           (let ([lim (min ntrain (min an dn))])
+                             (loop ([s : u64 0] [ch : u64 0]) #:invariant (<= s lim)
+                               (if (< s lim)
+                                   (let ([soff (* s stride)])
+                                     (if (and (<= soff tn) (>= (- tn soff) stride))
+                                         (let-view ([tv (sub-slice ts soff stride)])
+                                           (var [bc : u64 0])
+                                           (var [bd : f64 1.0e308])
+                                           (loop ([c : u64 0]) #:invariant (<= c nl)
+                                             (when (< c nl)
+                                               (let ([coff (* c stride)])
+                                                 (when (and (<= coff cn) (>= (- cn coff) stride))
+                                                   (let ([d (let-view ([cv (sub-slice cs coff stride)])
+                                                              (ivf-f32-l2-sq tv stride cv stride))])
+                                                     (when (f< d bd)
+                                                       (set! bd d)
+                                                       (set! bc c)))))
+                                               (recur (+ c 1))))
+                                           (let* ([old-a (slice-ref as s)]
+                                                  [bc32  (trunc u32 bc)]
+                                                  [ch2   (if (!= old-a bc32) (+ ch 1) ch)])
+                                             (slice-set! as s bc32)
+                                             (slice-set! ds s bd)
+                                             (recur (+ s 1) ch2)))
+                                         (recur (+ s 1) ch)))
+                                   ch))))])
                     ;; Zero sums & counts
-                    (vec-with-mut-slice #:types (u64 Unit) counts
-                      (lambda ([ks : (Mut (Slice u64 kn))] [kn : u64])
-                        (loop ([c : u64 0]) #:invariant (<= c kn)
-                          (when (< c kn) (slice-set! ks c 0) (recur (+ c 1))))))
-                    (vec-with-mut-slice #:types (f64 Unit) sums
-                      (lambda ([ss : (Mut (Slice f64 sn))] [sn : u64])
-                        (loop ([k : u64 0]) #:invariant (<= k sn)
-                          (when (< k sn) (slice-set! ss k 0.0) (recur (+ k 1))))))
+                    (let-view ([(ks kn) (vec-mut-slice counts)])
+                      (loop ([c : u64 0]) #:invariant (<= c kn)
+                        (when (< c kn) (slice-set! ks c 0) (recur (+ c 1)))))
+                    (let-view ([(ss sn) (vec-mut-slice sums)])
+                      (loop ([k : u64 0]) #:invariant (<= k sn)
+                        (when (< k sn) (slice-set! ss k 0.0) (recur (+ k 1)))))
                     ;; M-step accumulate
-                    (bytes-with-slice #:types (Unit) train-buf
-                      (lambda ([ts : (Ref (Slice u8 tn))] [tn : u64])
-                        (vec-with-slice #:types (u32 Unit) assign
-                          (lambda ([as : (Ref (Slice u32 an))] [an : u64])
-                            (vec-with-mut-slice #:types (u64 Unit) counts
-                              (lambda ([ks : (Mut (Slice u64 kn))] [kn : u64])
-                                (vec-with-mut-slice #:types (f64 Unit) sums
-                                  (lambda ([ss : (Mut (Slice f64 sn))] [sn : u64])
-                                    (let ([lim (min ntrain an)])
-                                      (loop ([s : u64 0]) #:invariant (<= s lim)
-                                        (when (< s lim)
-                                          (let ([cid  (zext u64 (slice-ref as s))]
-                                                [soff (* s stride)])
-                                            (when (and (< cid kn)
-                                                       (<= soff tn) (>= (- tn soff) stride))
-                                              (slice-set! ks cid (+ (slice-ref ks cid) 1))
-                                              (let ([base (* cid dims)])
-                                                (when (and (<= base sn) (>= (- sn base) dims))
-                                                  (let-view ([t-sub (sub-slice ts soff stride)])
-                                                    (let-view #:mut ([s-sub (sub-slice ss base dims)])
-                                                      (loop ([d : u64 0] [bo : u64 0])
-                                                            #:invariant (and (<= d dims) (<= bo stride))
-                                                        (when (and (< d dims) (>= (- stride bo) 4))
-                                                          (let ([v (vec-f32-bits->f64 (load-le u32 t-sub bo))])
-                                                            (slice-set! s-sub d (f+ (slice-ref s-sub d) v)))
-                                                          (recur (+ d 1) (+ bo 4))))))))))
-                                          (recur (+ s 1)))))))))))))
+                    (let-view ([(ts tn) (bytes-slice train-buf)]
+                               [(as an) (vec-slice assign)]
+                               [(ks kn) (vec-mut-slice counts)]
+                               [(ss sn) (vec-mut-slice sums)])
+                      (let ([lim (min ntrain an)])
+                        (loop ([s : u64 0]) #:invariant (<= s lim)
+                          (when (< s lim)
+                            (let ([cid  (zext u64 (slice-ref as s))]
+                                  [soff (* s stride)])
+                              (when (and (< cid kn)
+                                         (<= soff tn) (>= (- tn soff) stride))
+                                (slice-set! ks cid (+ (slice-ref ks cid) 1))
+                                (let ([base (* cid dims)])
+                                  (when (and (<= base sn) (>= (- sn base) dims))
+                                    (let-view ([t-sub (sub-slice ts soff stride)])
+                                      (let-view #:mut ([s-sub (sub-slice ss base dims)])
+                                        (loop ([d : u64 0] [bo : u64 0])
+                                              #:invariant (and (<= d dims) (<= bo stride))
+                                          (when (and (< d dims) (>= (- stride bo) 4))
+                                            (let ([v (vec-f32-bits->f64 (load-le u32 t-sub bo))])
+                                              (slice-set! s-sub d (f+ (slice-ref s-sub d) v)))
+                                            (recur (+ d 1) (+ bo 4))))))))))
+                            (recur (+ s 1))))))
                     ;; M-step write new centroids (+ empty-cluster recovery + optional cosine normalization)
                     (loop ([c : u64 0]) #:invariant (<= c nl)
                       (when (< c nl)
-                        (let ([cnt (vec-with-ref #:types (u64 u64) counts c (lambda ([r : (Ref u64)]) (deref r)) 0)])
+                        (let ([cnt (if-let ([(Some r) (vec-get counts c)]) (deref r) 0)])
                           (if (= cnt 0)
                               ;; Re-seed empty cluster to farthest training sample
                               (let ([far-s : u64
-                                     (vec-with-mut-slice #:types (f64 u64) adist
-                                       (lambda ([ds : (Mut (Slice f64 dn))] [dn : u64])
-                                         (let ([lim (min ntrain dn)])
-                                           (var [bi : u64 0])
-                                           (var [bd : f64 -1.0])
-                                           (loop ([s : u64 0]) #:invariant (<= s lim)
-                                             (when (< s lim)
-                                               (let ([d (slice-ref ds s)])
-                                                 (when (f> d bd) (set! bd d) (set! bi s)))
-                                               (recur (+ s 1))))
-                                           (let ([pick (if (< bi lim) bi 0)])
-                                             (when (< pick lim) (slice-set! ds pick 0.0))
-                                             pick))))])
+                                     (let-view ([(ds dn) (vec-mut-slice adist)])
+                                       (let ([lim (min ntrain dn)])
+                                         (var [bi : u64 0])
+                                         (var [bd : f64 -1.0])
+                                         (loop ([s : u64 0]) #:invariant (<= s lim)
+                                           (when (< s lim)
+                                             (let ([d (slice-ref ds s)])
+                                               (when (f> d bd) (set! bd d) (set! bi s)))
+                                             (recur (+ s 1))))
+                                         (let ([pick (if (< bi lim) bi 0)])
+                                           (when (< pick lim) (slice-set! ds pick 0.0))
+                                           pick)))])
                                 (ivf-copy-vec! cents (* c stride) train-buf (* far-s stride) dims #f))
                               (let ([inv-cnt (f/ 1.0 (u64->f64 cnt))]
                                     [base    (* c dims)]
                                     [coff    (* c stride)])
-                                (vec-with-slice #:types (f64 Unit) sums
-                                  (lambda ([ss : (Ref (Slice f64 sn))] [sn : u64])
-                                    (bytes-with-mut-slice #:types (Unit) cents
-                                      (lambda ([cs : (Mut (Slice u8 cn))] [cn : u64])
-                                        (when (and (<= base sn) (>= (- sn base) dims)
-                                                   (<= coff cn) (>= (- cn coff) stride))
-                                          (let-view ([s-sub (sub-slice ss base dims)])
-                                            (let-view #:mut ([c-sub (sub-slice cs coff stride)])
-                                              (let ([nsq : f64
-                                                     (loop ([d : u64 0] [bo : u64 0] [acc : f64 0.0])
-                                                           #:invariant (and (<= d dims) (<= bo stride))
-                                                       (if (and (< d dims) (>= (- stride bo) 4))
-                                                           (let ([v (f* (slice-ref s-sub d) inv-cnt)])
-                                                             (store-le! u32 c-sub bo (vec-f64->f32-bits v))
-                                                             (recur (+ d 1) (+ bo 4) (f+ acc (f* v v))))
-                                                           acc))])
-                                                (when (and norm? (f> nsq 0.0))
-                                                  (let ([inv-n (f/ 1.0 (vec-sqrt nsq))])
-                                                    (loop ([bo : u64 0]) #:invariant (<= bo stride)
-                                                      (when (>= (- stride bo) 4)
-                                                        (let ([v (vec-f32-bits->f64 (load-le u32 c-sub bo))])
-                                                          (store-le! u32 c-sub bo (vec-f64->f32-bits (f* v inv-n))))
-                                                        (recur (+ bo 4)))))))))))))))))
+                                (let-view ([(ss sn) (vec-slice sums)]
+                                           [(cs cn) (bytes-mut-slice cents)])
+                                  (when (and (<= base sn) (>= (- sn base) dims)
+                                             (<= coff cn) (>= (- cn coff) stride))
+                                    (let-view ([s-sub (sub-slice ss base dims)])
+                                      (let-view #:mut ([c-sub (sub-slice cs coff stride)])
+                                        (let ([nsq : f64
+                                               (loop ([d : u64 0] [bo : u64 0] [acc : f64 0.0])
+                                                     #:invariant (and (<= d dims) (<= bo stride))
+                                                 (if (and (< d dims) (>= (- stride bo) 4))
+                                                     (let ([v (f* (slice-ref s-sub d) inv-cnt)])
+                                                       (store-le! u32 c-sub bo (vec-f64->f32-bits v))
+                                                       (recur (+ d 1) (+ bo 4) (f+ acc (f* v v))))
+                                                     acc))])
+                                          (when (and norm? (f> nsq 0.0))
+                                            (let ([inv-n (f/ 1.0 (vec-sqrt nsq))])
+                                              (loop ([bo : u64 0]) #:invariant (<= bo stride)
+                                                (when (>= (- stride bo) 4)
+                                                  (let ([v (vec-f32-bits->f64 (load-le u32 c-sub bo))])
+                                                    (store-le! u32 c-sub bo (vec-f64->f32-bits (f* v inv-n))))
+                                                  (recur (+ bo 4))))))))))))))
                         (recur (+ c 1))))
                     (when (> changed 0)
                       (recur (+ iter 1)))))))
@@ -677,52 +654,39 @@
             (loop ([i : u64 0]) #:invariant (<= i n)
               (when (< i n)
                 (let* ([rid  (with-view ([rids (field b rowids)])
-                               (vec-with-ref #:types (i64 i64) rids i (lambda ([r : (Ref i64)]) (deref r)) 0))]
+                               (if-let ([(Some r) (vec-get rids i)]) (deref r) 0))]
                        [voff (* i stride)]
                        [raw  (with-view ([rv (field b raw-vecs)])
                                (bytes-sub-copy rv voff stride))]
-                       [cid  (bytes-with-slice #:types (u32) raw
-                               (lambda ([rs : (Ref (Slice u8 rn))] [rn : u64])
-                                 (ivf-nearest-centroid-slice ct rs rn)))]
+                       [cid  (let-view ([(rs rn) (bytes-slice raw)])
+                               (ivf-nearest-centroid-slice ct rs rn))]
                        [cu   (zext u64 cid)]
                        [code (vec-encode-for-quant raw quant)]
                        [need (+ 12 (bytes-len code))])
                   (when (< cu nl)
                     ;; Flush block if full
-                    (let ([cur-cnt (vec-with-ref #:types (u32 u32) blk-cnts cu
-                                     (lambda ([r : (Ref u32)]) (deref r)) 0)]
-                          [cur-len (vec-with-ref #:types (Bytes u64) blk-bufs cu
-                                     (lambda ([bb : (Ref Bytes)]) (bytes-len bb)) 0)])
+                    (let ([cur-cnt (if-let ([(Some r) (vec-get blk-cnts cu)]) (deref r) 0)]
+                          [cur-len (if-let ([(Some bb) (vec-get blk-bufs cu)]) (bytes-len bb) 0)])
                       (when (and (> cur-cnt 0) (> (+ cur-len need) VEC_IVF_CHUNK_MAX))
-                        (let ([bid (vec-with-ref #:types (u32 u32) blk-ids cu
-                                     (lambda ([r : (Ref u32)]) (deref r)) 0)]
-                              [pay (vec-with-ref #:types (Bytes Bytes) blk-bufs cu
-                                     (lambda ([bb : (Ref Bytes)]) (bytes-clone bb)) (bytes-empty))])
+                        (let ([bid (if-let ([(Some r) (vec-get blk-ids cu)]) (deref r) 0)]
+                              [pay (if-let ([(Some bb) (vec-get blk-bufs cu)]) (bytes-clone bb) (bytes-empty))])
                           (tx-idx-put-val tx index-id (ivf-make-blk-key cid bid) (zext i64 cur-cnt) pay)
-                          (vec-with-mut #:types (Bytes Unit) blk-bufs cu
-                            (lambda ([bb : (Mut Bytes)]) (bytes-clear! bb)) (void))
-                          (vec-with-mut #:types (u32 Unit) blk-cnts cu
-                            (lambda ([r : (Mut u32)]) (mut-set! r 0)) (void))
-                          (vec-with-mut #:types (u32 Unit) blk-ids cu
-                            (lambda ([r : (Mut u32)]) (mut-set! r (+ bid 1))) (void)))))
+                          (when-let ([(Some bb) (vec-get-mut blk-bufs cu)]) (bytes-clear! bb))
+                          (when-let ([(Some r) (vec-get-mut blk-cnts cu)]) (mut-set! r 0))
+                          (when-let ([(Some r) (vec-get-mut blk-ids cu)]) (mut-set! r (+ bid 1))))))
                     ;; Append entry to active block & write reverse map (`packed_bit = 1`)
-                    (vec-with-mut #:types (Bytes Unit) blk-bufs cu
-                      (lambda ([bb : (Mut Bytes)]) (ivf-block-append! bb rid code)) (void))
-                    (vec-with-mut #:types (u32 Unit) blk-cnts cu
-                      (lambda ([r : (Mut u32)]) (mut-set! r (+ (deref r) 1))) (void))
+                    (when-let ([(Some bb) (vec-get-mut blk-bufs cu)]) (ivf-block-append! bb rid code))
+                    (when-let ([(Some r) (vec-get-mut blk-cnts cu)]) (mut-set! r (+ (deref r) 1)))
                     (tx-idx-put tx index-id (ivf-make-rev-key rid)
                                 (zext i64 (bitor (shl cu 1) 1)))))
                 (recur (+ i 1))))
             ;; Flush remaining non-empty blocks
             (loop ([c : u64 0]) #:invariant (<= c nl)
               (when (< c nl)
-                (let ([cur-cnt (vec-with-ref #:types (u32 u32) blk-cnts c
-                                 (lambda ([r : (Ref u32)]) (deref r)) 0)])
+                (let ([cur-cnt (if-let ([(Some r) (vec-get blk-cnts c)]) (deref r) 0)])
                   (when (> cur-cnt 0)
-                    (let ([bid (vec-with-ref #:types (u32 u32) blk-ids c
-                                 (lambda ([r : (Ref u32)]) (deref r)) 0)]
-                          [pay (vec-with-ref #:types (Bytes Bytes) blk-bufs c
-                                 (lambda ([bb : (Ref Bytes)]) (bytes-clone bb)) (bytes-empty))])
+                    (let ([bid (if-let ([(Some r) (vec-get blk-ids c)]) (deref r) 0)]
+                          [pay (if-let ([(Some bb) (vec-get blk-bufs c)]) (bytes-clone bb) (bytes-empty))])
                       (tx-idx-put-val tx index-id (ivf-make-blk-key (trunc u32 c) bid)
                                       (zext i64 cur-cnt) pay))))
                 (recur (+ c 1))))))))))
@@ -768,49 +732,36 @@
               (loop ([i : u64 0]) #:invariant (<= i n)
                 (when (< i n)
                   (let* ([rid  (with-view ([rids (field b rowids)])
-                                 (vec-with-ref #:types (i64 i64) rids i (lambda ([r : (Ref i64)]) (deref r)) 0))]
+                                 (if-let ([(Some r) (vec-get rids i)]) (deref r) 0))]
                          [raw  (with-view ([rv (field b raw-vecs)])
                                  (bytes-sub-copy rv (* i stride) stride))]
-                         [cid  (bytes-with-slice #:types (u32) raw
-                                 (lambda ([rs : (Ref (Slice u8 rn))] [rn : u64])
-                                   (ivf-nearest-centroid-slice ct rs rn)))]
+                         [cid  (let-view ([(rs rn) (bytes-slice raw)])
+                                 (ivf-nearest-centroid-slice ct rs rn))]
                          [cu   (zext u64 cid)]
                          [code (vec-encode-for-quant raw quant)]
                          [need (+ 12 (bytes-len code))])
                     (when (< cu nl)
-                      (let ([cur-cnt (vec-with-ref #:types (u32 u32) blk-cnts cu
-                                       (lambda ([r : (Ref u32)]) (deref r)) 0)]
-                            [cur-len (vec-with-ref #:types (Bytes u64) blk-bufs cu
-                                       (lambda ([bb : (Ref Bytes)]) (bytes-len bb)) 0)])
+                      (let ([cur-cnt (if-let ([(Some r) (vec-get blk-cnts cu)]) (deref r) 0)]
+                            [cur-len (if-let ([(Some bb) (vec-get blk-bufs cu)]) (bytes-len bb) 0)])
                         (when (and (> cur-cnt 0) (> (+ cur-len need) VEC_IVF_CHUNK_MAX))
-                          (let* ([bid (vec-with-ref #:types (u32 u32) blk-ids cu
-                                        (lambda ([r : (Ref u32)]) (deref r)) 0)]
-                                 [pay (vec-with-ref #:types (Bytes Bytes) blk-bufs cu
-                                        (lambda ([bb : (Ref Bytes)]) (bytes-clone bb)) (bytes-empty))]
+                          (let* ([bid (if-let ([(Some r) (vec-get blk-ids cu)]) (deref r) 0)]
+                                 [pay (if-let ([(Some bb) (vec-get blk-bufs cu)]) (bytes-clone bb) (bytes-empty))]
                                  [bk  (ivf-make-blk-key cid bid)])
                             (ivf-tree-put! acc bk (zext i64 cur-cnt) pay)
-                            (vec-with-mut #:types (Bytes Unit) blk-bufs cu
-                              (lambda ([bb : (Mut Bytes)]) (bytes-clear! bb)) (void))
-                            (vec-with-mut #:types (u32 Unit) blk-cnts cu
-                              (lambda ([r : (Mut u32)]) (mut-set! r 0)) (void))
-                            (vec-with-mut #:types (u32 Unit) blk-ids cu
-                              (lambda ([r : (Mut u32)]) (mut-set! r (+ bid 1))) (void)))))
-                      (vec-with-mut #:types (Bytes Unit) blk-bufs cu
-                        (lambda ([bb : (Mut Bytes)]) (ivf-block-append! bb rid code)) (void))
-                      (vec-with-mut #:types (u32 Unit) blk-cnts cu
-                        (lambda ([r : (Mut u32)]) (mut-set! r (+ (deref r) 1))) (void))
+                            (when-let ([(Some bb) (vec-get-mut blk-bufs cu)]) (bytes-clear! bb))
+                            (when-let ([(Some r) (vec-get-mut blk-cnts cu)]) (mut-set! r 0))
+                            (when-let ([(Some r) (vec-get-mut blk-ids cu)]) (mut-set! r (+ bid 1))))))
+                      (when-let ([(Some bb) (vec-get-mut blk-bufs cu)]) (ivf-block-append! bb rid code))
+                      (when-let ([(Some r) (vec-get-mut blk-cnts cu)]) (mut-set! r (+ (deref r) 1)))
                       (let ([rk (ivf-make-rev-key rid)])
                         (ivf-tree-put! acc rk (zext i64 (bitor (shl cu 1) 1)) eb))))
                   (recur (+ i 1))))
               (loop ([c : u64 0]) #:invariant (<= c nl)
                 (when (< c nl)
-                  (let ([cur-cnt (vec-with-ref #:types (u32 u32) blk-cnts c
-                                   (lambda ([r : (Ref u32)]) (deref r)) 0)])
+                  (let ([cur-cnt (if-let ([(Some r) (vec-get blk-cnts c)]) (deref r) 0)])
                     (when (> cur-cnt 0)
-                      (let* ([bid (vec-with-ref #:types (u32 u32) blk-ids c
-                                    (lambda ([r : (Ref u32)]) (deref r)) 0)]
-                             [pay (vec-with-ref #:types (Bytes Bytes) blk-bufs c
-                                    (lambda ([bb : (Ref Bytes)]) (bytes-clone bb)) (bytes-empty))]
+                      (let* ([bid (if-let ([(Some r) (vec-get blk-ids c)]) (deref r) 0)]
+                             [pay (if-let ([(Some bb) (vec-get blk-bufs c)]) (bytes-clone bb) (bytes-empty))]
                              [bk  (ivf-make-blk-key (trunc u32 c) bid)])
                         (ivf-tree-put! acc bk (zext i64 cur-cnt) pay))))
                   (recur (+ c 1)))))))))
@@ -841,9 +792,8 @@
                 (tx-idx-put-val tx index-id (vec-make-delta-key rowid) rowid enc)
                 #t)
               ;; Trained index: route to nearest centroid `cid`
-              (let* ([cid     (bytes-with-slice #:types (u32) raw-f32
-                                (lambda ([rs : (Ref (Slice u8 rn))] [rn : u64])
-                                  (ivf-nearest-centroid-slice ct rs rn)))]
+              (let* ([cid     (let-view ([(rs rn) (bytes-slice raw-f32)])
+                                (ivf-nearest-centroid-slice ct rs rn))]
                      [inc-key (ivf-make-inc-key cid rowid)]
                      ;; Check whether a `0x11` tombstone exists for this `(cid, rowid)` (from a deleted `0x12` row)
                      [probe   (handle (tx-idx-first-in-range tx index-id inc-key inc-key)
@@ -896,25 +846,23 @@
                                     [quant : u8]
                                     [overrides : (Ref (HashMap i64 u8))]
                                     [has-ov : bool]) -> Unit
-  (bytes-with-slice #:types (Unit) qenc
-    (lambda ([qs : (Ref (Slice u8 qn))] [qn : u64])
-      (bytes-with-slice #:types (Unit) blk
-        (lambda ([bs : (Ref (Slice u8 bn))] [bn : u64])
-          (loop ([off : u64 0]) #:invariant (<= off bn)
-            (when (>= (- bn off) 12)
-              (let* ([rid  (zext i64 (load-le u64 bs off))]
-                     [clen (zext u64 (load-le u32 bs (+ off 8)))]
-                     [coff (+ off 12)])
-                (when (and (> clen 0) (<= coff bn) (<= clen (- bn coff)))
-                  (let ([next-off (+ coff clen)])
-                    (when (<= next-off bn)
-                      (let ([skip (and has-ov
-                                       (hashmap-contains? overrides rid ivf-hash-i64 ivf-eq-i64))])
-                        (unless skip
-                          (let ([d (let-view ([cs (sub-slice bs coff clen)])
-                                     (vec-encoded-dist-slices qs qn cs clen metric quant))])
-                            (vec-heap-push! heap k rid d))))
-                      (recur next-off))))))))))))
+  (let-view ([(qs qn) (bytes-slice qenc)]
+             [(bs bn) (bytes-slice blk)])
+    (loop ([off : u64 0]) #:invariant (<= off bn)
+      (when (>= (- bn off) 12)
+        (let* ([rid  (zext i64 (load-le u64 bs off))]
+               [clen (zext u64 (load-le u32 bs (+ off 8)))]
+               [coff (+ off 12)])
+          (when (and (> clen 0) (<= coff bn) (<= clen (- bn coff)))
+            (let ([next-off (+ coff clen)])
+              (when (<= next-off bn)
+                (let ([skip (and has-ov
+                                 (hashmap-contains? overrides rid ivf-hash-i64 ivf-eq-i64))])
+                  (unless skip
+                    (let ([d (let-view ([cs (sub-slice bs coff clen)])
+                               (vec-encoded-dist-slices qs qn cs clen metric quant))])
+                      (vec-heap-push! heap k rid d))))
+                (recur next-off)))))))))
 
 ;; Helper: insert `rid` into per-cluster `overrides` map.
 (define-fn (ivf-override-add! [ov : (Mut (HashMap i64 u8))] [rid : i64]) -> Unit
@@ -925,32 +873,30 @@
 ;; Helper: prefetch `[0x11|cid]` and `[0x12|cid]` for `cids[start..n)` on `DbEngine`.
 (define-fn (ivf-prefetch-clusters-engine! [eng : (Ref DbEngine)] [index-id : u32]
                                           [cids : (Ref (Vec u32))] [start : u64]) -> Unit
-  (vec-with-slice #:types (u32 Unit) cids
-    (lambda ([cs : (Ref (Slice u32 n))] [n : u64])
-      (when (< start n)
-        (loop ([i : u64 start]) #:invariant (<= i n)
-          (when (< i n)
-            (let ([cid (slice-ref cs i)])
-              (let ([ilo (ivf-make-inc-lo cid)] [ihi (ivf-make-inc-hi cid)]
-                    [blo (ivf-make-blk-lo cid)] [bhi (ivf-make-blk-hi cid)])
-                (db-engine-idx-prefetch-range! eng index-id ilo ihi)
-                (db-engine-idx-prefetch-range! eng index-id blo bhi)))
-            (recur (+ i 1))))))))
+  (let-view ([(cs n) (vec-slice cids)])
+    (when (< start n)
+      (loop ([i : u64 start]) #:invariant (<= i n)
+        (when (< i n)
+          (let ([cid (slice-ref cs i)])
+            (let ([ilo (ivf-make-inc-lo cid)] [ihi (ivf-make-inc-hi cid)]
+                  [blo (ivf-make-blk-lo cid)] [bhi (ivf-make-blk-hi cid)])
+              (db-engine-idx-prefetch-range! eng index-id ilo ihi)
+              (db-engine-idx-prefetch-range! eng index-id blo bhi)))
+          (recur (+ i 1)))))))
 
 ;; Helper: prefetch `[0x11|cid]` and `[0x12|cid]` for `cids[start..n)` on `TxState`.
 (define-fn (ivf-prefetch-clusters-tx! [tx : (Ref TxState)] [index-id : u32]
                                       [cids : (Ref (Vec u32))] [start : u64]) -> Unit
-  (vec-with-slice #:types (u32 Unit) cids
-    (lambda ([cs : (Ref (Slice u32 n))] [n : u64])
-      (when (< start n)
-        (loop ([i : u64 start]) #:invariant (<= i n)
-          (when (< i n)
-            (let ([cid (slice-ref cs i)])
-              (let ([ilo (ivf-make-inc-lo cid)] [ihi (ivf-make-inc-hi cid)]
-                    [blo (ivf-make-blk-lo cid)] [bhi (ivf-make-blk-hi cid)])
-                (tx-idx-prefetch-range! tx index-id ilo ihi)
-                (tx-idx-prefetch-range! tx index-id blo bhi)))
-            (recur (+ i 1))))))))
+  (let-view ([(cs n) (vec-slice cids)])
+    (when (< start n)
+      (loop ([i : u64 start]) #:invariant (<= i n)
+        (when (< i n)
+          (let ([cid (slice-ref cs i)])
+            (let ([ilo (ivf-make-inc-lo cid)] [ihi (ivf-make-inc-hi cid)]
+                  [blo (ivf-make-blk-lo cid)] [bhi (ivf-make-blk-hi cid)])
+              (tx-idx-prefetch-range! tx index-id ilo ihi)
+              (tx-idx-prefetch-range! tx index-id blo bhi)))
+          (recur (+ i 1)))))))
 
 ;; In-memory `kbtree` IVF search (for standalone kernel unit tests).
 (define-fn (vec-search-ivf-kbtree [tree : (Ref (Shared KBNode))]
@@ -973,7 +919,7 @@
                    [nc   (vec-len cids)])
               (loop ([ci : u64 0]) #:invariant (<= ci nc)
                 (when (< ci nc)
-                  (let* ([cid (vec-with-ref #:types (u32 u32) cids ci (lambda ([r : (Ref u32)]) (deref r)) 0)]
+                  (let* ([cid (if-let ([(Some r) (vec-get cids ci)]) (deref r) 0)]
                          [ov  (hashmap-new #:types (i64 u8))]
                          [ilo (ivf-make-inc-lo cid)]
                          [ihi (ivf-make-inc-hi cid)]
@@ -1033,7 +979,7 @@
               (tx-idx-prefetch-range! tx index-id dlo dhi)
               (loop ([ci : u64 0]) #:invariant (<= ci nc)
                 (when (< ci nc)
-                  (let* ([cid (vec-with-ref #:types (u32 u32) cids ci (lambda ([r : (Ref u32)]) (deref r)) 0)]
+                  (let* ([cid (if-let ([(Some r) (vec-get cids ci)]) (deref r) 0)]
                          [ov  (hashmap-new #:types (i64 u8))]
                          [ilo (ivf-make-inc-lo cid)]
                          [ihi (ivf-make-inc-hi cid)]
@@ -1092,7 +1038,7 @@
               (db-engine-idx-prefetch-range! eng index-id dlo dhi)
               (loop ([ci : u64 0]) #:invariant (<= ci nc)
                 (when (< ci nc)
-                  (let* ([cid (vec-with-ref #:types (u32 u32) cids ci (lambda ([r : (Ref u32)]) (deref r)) 0)]
+                  (let* ([cid (if-let ([(Some r) (vec-get cids ci)]) (deref r) 0)]
                          [ov  (hashmap-new #:types (i64 u8))]
                          [ilo (ivf-make-inc-lo cid)]
                          [ihi (ivf-make-inc-hi cid)]
@@ -1181,4 +1127,4 @@
         (and (field ct valid)
              (= (field ct n-lists) 4)
              (= (vec-len hs) 5)
-             (= (vec-with-ref #:types (VecHit i64) hs 0 (lambda ([h : (Ref VecHit)]) (field h rowid)) -1) 11))))))
+             (= (if-let ([(Some h) (vec-get hs 0)]) (field h rowid) -1) 11))))))

@@ -19,6 +19,7 @@
 
 (require bedrock/std/vec
          bedrock/std/hashmap
+         bedrock/std/option
          bedrock/std/bytes-sugar
          "../common/bytes.rkt"
          "../storage/kbtree.rkt"
@@ -213,15 +214,14 @@
 (define-fn (fts-decode-posting-rowid [kbuf : (Ref Bytes)] [koff : u64] [klen : u64]) -> i64
   (if (< klen 8)
       0
-      (bytes-with-slice #:types (i64) kbuf
-        (lambda ([s : (Ref (Slice u8 slen))] [slen : u64])
-          (if (and (<= koff slen) (<= klen (- slen koff)))
-              (let ([pos (+ koff (- klen 8))])
-                (if (and (<= pos slen) (<= 8 (- slen pos)))
-                    (let-view ([tail (sub-slice s pos 8)])
-                      (fts-unorder-rowid (load-be u64 tail 0)))
-                    0))
-              0)))))
+      (let-view ([(s slen) (bytes-slice kbuf)])
+        (if (and (<= koff slen) (<= klen (- slen koff)))
+            (let ([pos (+ koff (- klen 8))])
+              (if (and (<= pos slen) (<= 8 (- slen pos)))
+                  (let-view ([tail (sub-slice s pos 8)])
+                    (fts-unorder-rowid (load-be u64 tail 0)))
+                  0))
+            0))))
 
 (define-fn (fts-encode-doclen-key [rowid : i64]) -> Bytes
   (let ([out (bytes-with-cap 9)])
@@ -435,16 +435,15 @@
     (if (> sl len)
         #f
         (let ([off (- len sl)])
-          (bytes-with-slice #:types (bool) suf
-            (lambda ([ss : (Ref (Slice u8 sn))] [sn : u64])
-              (if (!= sn sl)
-                  #f
-                  (loop ([i : u64 0]) #:invariant (<= i sl)
-                    (if (< i sl)
-                        (if (= (array-ref w (+ off i)) (slice-ref ss i))
-                            (recur (+! i 1))
-                            #f)
-                        #t)))))))))
+          (let-view ([(ss sn) (bytes-slice suf)])
+            (if (!= sn sl)
+                #f
+                (loop ([i : u64 0]) #:invariant (<= i sl)
+                  (if (< i sl)
+                      (if (= (array-ref w (+ off i)) (slice-ref ss i))
+                          (recur (+! i 1))
+                          #f)
+                      #t))))))))
 
 (define-fn (porter-set-suffix! [w : (Mut (Array u8 64))] [stem-len : u64]
                                [rep : (Ref Bytes)]) -> u64
@@ -454,13 +453,12 @@
     (if (> rl (- 64 stem-len))
         stem-len
         (begin
-          (bytes-with-slice #:types (Unit) rep
-            (lambda ([rs : (Ref (Slice u8 rn))] [rn : u64])
-              (when (= rn rl)
-                (loop ([i : u64 0]) #:invariant (<= i rl)
-                  (when (< i rl)
-                    (array-set! w (+ stem-len i) (slice-ref rs i))
-                    (recur (+! i 1)))))))
+          (let-view ([(rs rn) (bytes-slice rep)])
+            (when (= rn rl)
+              (loop ([i : u64 0]) #:invariant (<= i rl)
+                (when (< i rl)
+                  (array-set! w (+ stem-len i) (slice-ref rs i))
+                  (recur (+! i 1))))))
           (+ stem-len rl)))))
 
 ;; Try replacing `suf` with `rep` if `w[0..len)` ends with `suf` and `m(stem) > min-m`.
@@ -709,17 +707,16 @@
     (if (or (< n 3) (> n 64))
         (bytes-clone tok)
         (let ([buf (array-repeat (trunc u8 0) 64)])
-          (bytes-with-slice #:types (Unit) tok
-            (lambda ([s : (Ref (Slice u8 sn))] [sn : u64])
-              (let ([lim (min sn 64)])
-                (loop ([i : u64 0]) #:invariant (<= i lim)
-                  (when (< i lim)
-                    (array-set! buf i (fts-lower-byte (slice-ref s i)))
-                    (recur (+! i 1)))))))
+          (let-view ([(s sn) (bytes-slice tok)])
+            (let ([lim (min sn 64)])
+              (loop ([i : u64 0]) #:invariant (<= i lim)
+                (when (< i lim)
+                  (array-set! buf i (fts-lower-byte (slice-ref s i)))
+                  (recur (+! i 1))))))
           (let ([nlen (porter-stem-buf! buf n)])
-            (let-view ([as (array-slice buf)])
-              (let-view ([sub (sub-slice as 0 nlen)])
-                (bytes-from-slice sub nlen))))))))
+            (let-view ([as (array-slice buf)]
+                       [sub (sub-slice as 0 nlen)])
+              (bytes-from-slice sub nlen)))))))
 
 ;; Normalize a raw token slice `s[start..end)` into a `Bytes` (with optional Porter stemming).
 (define-fn (fts-normalize-token [s : (Ref (Slice u8 n))] [n : u64]
@@ -856,14 +853,13 @@
 (define-fn (fts-tokens-string [s : (Ref (Slice u8 n))] [n : u64] [stemmer : u8]) -> Bytes
   (let ([toks (fts-tokenize-slice s n stemmer)]
         [out  (bytes-with-cap n)])
-    (vec-with-slice #:types (Bytes Unit) toks
-      (lambda ([ts : (Ref (Slice Bytes tn))] [tn : u64])
-        (loop ([i : u64 0]) #:invariant (<= i tn)
-          (when (< i tn)
-            (when (> i 0) (bytes-push! out 32))
-            (with-view ([t ts -> (slice-at i)])
-              (bytes-append! out t))
-            (recur (+! i 1))))))
+    (let-view ([(ts tn) (vec-slice toks)])
+      (loop ([i : u64 0]) #:invariant (<= i tn)
+        (when (< i tn)
+          (when (> i 0) (bytes-push! out 32))
+          (with-view ([t ts -> (slice-at i)])
+            (bytes-append! out t))
+          (recur (+! i 1)))))
     out))
 
 ;; ============================================================================
@@ -901,19 +897,18 @@
   (when (= (bytes-len tok) 0) (return))
   (when (< (field b doc-len) #xFFFFFFFF)
     (set-field! b doc-len (+ (field b doc-len) 1)))
-  (var [updated : bool #f])
   (with-view #:mut ([m (field b terms)])
-    (set! updated
-      (hashmap-with-mut #:types (Bytes FtsTermAcc bool) m tok fts-bytes-hash fts-bytes-eq
-        (lambda ([acc : (Mut FtsTermAcc)])
-          (when (< (field acc tf) #xFFFF)
-            (set-field! acc tf (+ (field acc tf) 1)))
-          (set-field! acc col-mask (bitor (field acc col-mask) bit))
-          #t)
-        #f))
-    (unless updated
-      (let ([_prev (hashmap-insert! m tok (FtsTermAcc 1 bit) fts-bytes-hash fts-bytes-eq)])
-        (void)))))
+    (let ([updated
+           (if-let ([(Some acc) (hashmap-get-mut m tok fts-bytes-hash fts-bytes-eq)])
+             (begin
+               (when (< (field acc tf) #xFFFF)
+                 (set-field! acc tf (+ (field acc tf) 1)))
+               (set-field! acc col-mask (bitor (field acc col-mask) bit))
+               #t)
+             #f)])
+      (unless updated
+        (let ([_prev (hashmap-insert! m tok (FtsTermAcc 1 bit) fts-bytes-hash fts-bytes-eq)])
+          (void))))))
 
 (define-fn (fts-doc-builder-add-col! [b : (Mut FtsDocBuilder)] [col-idx : u8]
                                      [s : (Ref (Slice u8 n))] [n : u64]) -> Unit
@@ -924,10 +919,8 @@
           (let ([nt (vec-len toks)])
             (loop ([i : u64 0]) #:invariant (<= i nt)
               (when (< i nt)
-                (let ([tb (vec-with-ref #:types (Bytes Bytes) toks i
-                            (lambda ([x : (Ref Bytes)]) (bytes-clone x))
-                            (bytes-empty))])
-                  (fts-doc-builder-push-tok! b bit tb))
+                (when-let ([(Some x) (vec-get toks i)])
+                  (fts-doc-builder-push-tok! b bit (bytes-clone x)))
                 (recur (+! i 1))))))
         (loop ([i : u64 0]) #:invariant (<= i n)
           (let ([start (fts-skip-non-tok s n i)])
@@ -952,17 +945,16 @@
   (let ([dl (field doc doc-len)])
     (when (> dl 0)
       (tx-idx-put tx index-id (fts-encode-doclen-key rowid) (zext i64 dl))
-      (with-view ([ts (field doc terms)])
-        (vec-with-slice #:types (FtsDocTerm Unit) ts
-          (lambda ([s : (Ref (Slice FtsDocTerm n))] [n : u64])
-            (loop ([i : u64 0]) #:invariant (<= i n)
-              (when (< i n)
-                (with-view ([dt s -> (slice-at i)]
-                            [tb dt -> term])
-                  (let ([key (fts-encode-posting-key tb rowid)]
-                        [pay (fts-pack-payload (field dt tf) (field dt col-mask) dl)])
-                    (tx-idx-put tx index-id key pay)))
-                (recur (+! i 1)))))))
+      (let-view ([ts (field doc terms)]
+                 [(s n) (vec-slice ts)])
+        (loop ([i : u64 0]) #:invariant (<= i n)
+          (when (< i n)
+            (with-view ([dt s -> (slice-at i)]
+                        [tb dt -> term])
+              (let ([key (fts-encode-posting-key tb rowid)]
+                    [pay (fts-pack-payload (field dt tf) (field dt col-mask) dl)])
+                (tx-idx-put tx index-id key pay)))
+            (recur (+! i 1)))))
       ;; Contention-free WAND soundness: only mark `0x05 | 0x00 | rowid` if `0x04` watermark exists
       ;; AND `rowid <= watermark` (auto-incrementing inserts with `rowid > watermark` need 0 writes!).
       (let* ([wmk   (fts-encode-wm-key)]
@@ -980,15 +972,14 @@
   (let ([dl (field doc doc-len)])
     (when (> dl 0)
       (tx-idx-delete tx index-id (fts-encode-doclen-key rowid))
-      (with-view ([ts (field doc terms)])
-        (vec-with-slice #:types (FtsDocTerm Unit) ts
-          (lambda ([s : (Ref (Slice FtsDocTerm n))] [n : u64])
-            (loop ([i : u64 0]) #:invariant (<= i n)
-              (when (< i n)
-                (with-view ([dt s -> (slice-at i)]
-                            [tb dt -> term])
-                  (tx-idx-delete tx index-id (fts-encode-posting-key tb rowid)))
-                (recur (+! i 1))))))))))
+      (let-view ([ts (field doc terms)]
+                 [(s n) (vec-slice ts)])
+        (loop ([i : u64 0]) #:invariant (<= i n)
+          (when (< i n)
+            (with-view ([dt s -> (slice-at i)]
+                        [tb dt -> term])
+              (tx-idx-delete tx index-id (fts-encode-posting-key tb rowid)))
+            (recur (+! i 1))))))))
 
 ;; Bulk-populate an FTS document into `IndexBuild` during `CREATE INDEX ... USING fts(...)`.
 (define-fn (fts-build-add-doc! [build : (Mut IndexBuild)] [rowid : i64]
@@ -996,25 +987,22 @@
   (let ([dl (field doc doc-len)])
     (when (= dl 0) (return #t))
     (let ([dk (fts-encode-doclen-key rowid)])
-      (let ([ok0 (bytes-with-slice #:types (bool) dk
-                   (lambda ([ks : (Ref (Slice u8 kn))] [kn : u64])
-                     (index-build-add! build ks kn (zext i64 dl))))])
+      (let ([ok0 (let-view ([(ks kn) (bytes-slice dk)])
+                   (index-build-add! build ks kn (zext i64 dl)))])
         (unless ok0 (return #f))))
     (var [all-ok : bool #t])
-    (with-view ([ts (field doc terms)])
-      (vec-with-slice #:types (FtsDocTerm Unit) ts
-        (lambda ([s : (Ref (Slice FtsDocTerm n))] [n : u64])
-          (loop ([i : u64 0]) #:invariant (<= i n)
-            (when (and (< i n) all-ok)
-              (with-view ([dt s -> (slice-at i)]
-                          [tb dt -> term])
-                (let ([key (fts-encode-posting-key tb rowid)]
-                      [pay (fts-pack-payload (field dt tf) (field dt col-mask) dl)])
-                  (let ([ok (bytes-with-slice #:types (bool) key
-                              (lambda ([ks : (Ref (Slice u8 kn))] [kn : u64])
-                                (index-build-add! build ks kn pay)))])
-                    (unless ok (set! all-ok #f)))))
-              (recur (+! i 1)))))))
+    (let-view ([ts (field doc terms)]
+               [(s n) (vec-slice ts)])
+      (loop ([i : u64 0]) #:invariant (<= i n)
+        (when (and (< i n) all-ok)
+          (with-view ([dt s -> (slice-at i)]
+                      [tb dt -> term])
+            (let ([key (fts-encode-posting-key tb rowid)]
+                  [pay (fts-pack-payload (field dt tf) (field dt col-mask) dl)])
+              (let ([ok (let-view ([(ks kn) (bytes-slice key)])
+                          (index-build-add! build ks kn pay))])
+                (unless ok (set! all-ok #f)))))
+          (recur (+! i 1)))))
     all-ok))
 
 ;; ============================================================================
@@ -1060,16 +1048,15 @@
   [has-phrases  : bool])
 
 (define-fn (fts-resolve-col [col-names : (Ref (Vec Bytes))] [want : (Ref Bytes)]) -> i32
-  (vec-with-slice #:types (Bytes i32) col-names
-    (lambda ([cs : (Ref (Slice Bytes cn))] [cn : u64])
-      (loop ([i : u64 0]) #:invariant (<= i cn)
-        (if (< i cn)
-            (let ([hit (with-view ([c cs -> (slice-at i)])
-                         (= (bytes-cmp-nocase c want) 0))])
-              (if hit
-                  (if (< i 16) (trunc i32 i) -2)
-                  (recur (+! i 1))))
-            -2)))))
+  (let-view ([(cs cn) (vec-slice col-names)])
+    (loop ([i : u64 0]) #:invariant (<= i cn)
+      (if (< i cn)
+          (let ([hit (with-view ([c cs -> (slice-at i)])
+                       (= (bytes-cmp-nocase c want) 0))])
+            (if hit
+                (if (< i 16) (trunc i32 i) -2)
+                (recur (+! i 1))))
+          -2))))
 
 (define-fn (fts-skip-q-sep [s : (Ref (Slice u8 n))] [n : u64] [start : u64] [code? : bool]) -> u64
   #:requires (<= start n)
@@ -1167,8 +1154,8 @@
     out))
 
 (define-fn (qtok-kind [toks : (Ref (Vec FtsQTok))] [pos : u64]) -> u8
-  (vec-with-ref #:types (FtsQTok u8) toks pos
-    (lambda ([t : (Ref FtsQTok)]) (field t kind))
+  (if-let ([(Some t) (vec-get toks pos)])
+    (field t kind)
     FTK_EOF))
 
 (define-fn (fts-add-qnode! [q : (Mut FtsQuery)] [nd : FtsQNode]) -> i32
@@ -1200,20 +1187,17 @@
          (var [is-pfx : bool #f])
          (var [cf     : i32  -1])
          (var [norm   : Bytes (bytes-empty)])
-         (vec-with-ref #:types (FtsQTok Unit) toks cur
-           (lambda ([t : (Ref FtsQTok)])
-             (set! is-pfx (field t prefix))
-             (when (field t has-col)
-               (with-view ([cn (field t col-name)])
-                 (set! cf (fts-resolve-col col-names cn))))
-             ;; Do not stem prefix queries (`snap*` must match `snapshot` before stemming)
-             (let ([st (if is-pfx FTS_STEM_NONE stemmer)])
-               (with-view ([tx (field t text)])
-                 (bytes-with-slice #:types (Unit) tx
-                   (lambda ([ts : (Ref (Slice u8 tn))] [tn : u64])
-                     (when (> tn 0)
-                       (set! norm (fts-normalize-token ts tn 0 tn st))))))))
-           (void))
+         (when-let ([(Some t) (vec-get toks cur)])
+           (set! is-pfx (field t prefix))
+           (when (field t has-col)
+             (with-view ([cn (field t col-name)])
+               (set! cf (fts-resolve-col col-names cn))))
+           ;; Do not stem prefix queries (`snap*` must match `snapshot` before stemming)
+           (let ([st (if is-pfx FTS_STEM_NONE stemmer)])
+             (let-view ([tx (field t text)]
+                        [(ts tn) (bytes-slice tx)])
+               (when (> tn 0)
+                 (set! norm (fts-normalize-token ts tn 0 tn st))))))
          (if (= (bytes-len norm) 0)
              -1
              (fts-add-qnode! q (FtsQNode FTS_Q_TERM is-pfx cf norm 0 0 -1 -1))))]
@@ -1222,35 +1206,29 @@
          (mut-set! pos (+ cur 1))
          (var [cf : i32 -1])
          (var [ptoks : (Vec Bytes) (vec-new #:types (Bytes))])
-         (vec-with-ref #:types (FtsQTok Unit) toks cur
-           (lambda ([t : (Ref FtsQTok)])
-             (when (field t has-col)
-               (with-view ([cn (field t col-name)])
-                 (set! cf (fts-resolve-col col-names cn))))
-             (with-view ([tx (field t text)])
-               (bytes-with-slice #:types (Unit) tx
-                 (lambda ([ts : (Ref (Slice u8 tn))] [tn : u64])
-                   (set! ptoks (fts-tokenize-slice ts tn stemmer))))))
-           (void))
+         (when-let ([(Some t) (vec-get toks cur)])
+           (when (field t has-col)
+             (with-view ([cn (field t col-name)])
+               (set! cf (fts-resolve-col col-names cn))))
+           (let-view ([tx (field t text)]
+                      [(ts tn) (bytes-slice tx)])
+             (set! ptoks (fts-tokenize-slice ts tn stemmer))))
          (let ([plen (vec-len ptoks)])
            (cond
              [(= plen 0) -1]
              [(= plen 1)
               ;; Single-word phrase degrades to exact term
-              (let ([only (vec-with-ref #:types (Bytes Bytes) ptoks 0
-                            (lambda ([b : (Ref Bytes)]) (bytes-clone b))
-                            (bytes-empty))])
+              (let ([only (if-let ([(Some b) (vec-get ptoks 0)]) (bytes-clone b) (bytes-empty))])
                 (fts-add-qnode! q (FtsQNode FTS_Q_TERM #f cf only 0 0 -1 -1)))]
              [else
               (let ([start (with-view ([pt (field q phrase-terms)]) (vec-len pt))])
                 (with-view #:mut ([pt (field q phrase-terms)])
-                  (vec-with-slice #:types (Bytes Unit) ptoks
-                    (lambda ([ps : (Ref (Slice Bytes pn))] [pn : u64])
-                      (loop ([i : u64 0]) #:invariant (<= i pn)
-                        (when (< i pn)
-                          (with-view ([b ps -> (slice-at i)])
-                            (vec-push! pt (bytes-clone b)))
-                          (recur (+! i 1)))))))
+                  (let-view ([(ps pn) (vec-slice ptoks)])
+                    (loop ([i : u64 0]) #:invariant (<= i pn)
+                      (when (< i pn)
+                        (with-view ([b ps -> (slice-at i)])
+                          (vec-push! pt (bytes-clone b)))
+                        (recur (+! i 1))))))
                 (set-field! q has-phrases #t)
                 (fts-add-qnode! q (FtsQNode FTS_Q_PHRASE #f cf (bytes-empty) start plen -1 -1)))])))]
       [else -1])))
@@ -1369,8 +1347,8 @@
           (if any best 1.0)))))
 
 (define-fn (fts-map-add-score! [m : (Mut (HashMap i64 f64))] [rid : i64] [delta : f64]) -> Unit
-  (let ([hit (hashmap-with-mut #:types (i64 f64 bool) m rid hash-i64 eq-i64
-               (lambda ([cur : (Mut f64)])
+  (let ([hit (if-let ([(Some cur) (hashmap-get-mut m rid hash-i64 eq-i64)])
+               (begin
                  (mut-set! cur (f+ (deref cur) delta))
                  #t)
                #f)])
@@ -1392,28 +1370,27 @@
             [k1  (field opts k1)]
             [b   (field opts b)]
             [ps  (perform FtsScanPostings lo hi)])
-        (vec-with-slice #:types (FtsPosting Unit) ps
-          (lambda ([s : (Ref (Slice FtsPosting pn))] [pn : u64])
-            (loop ([i : u64 0]) #:invariant (<= i pn)
-              (when (< i pn)
-                (with-view ([p s -> (slice-at i)])
-                  (let* ([rid (field p rowid)]
-                         [pay (field p payload)]
-                         [tf  (fts-unpack-tf pay)]
-                         [cm  (fts-unpack-col-mask pay)]
-                         [dl  (fts-unpack-doc-len pay)]
-                         [col-ok (if (< col-filter 0)
-                                     #t
-                                     (and (< col-filter 16)
-                                          (!= (bitand (zext u64 cm)
-                                                      (shl (trunc u64 1) (zext u64 col-filter)))
-                                              0)))])
-                    (when col-ok
-                      (let* ([w   (fts-col-weight opts cm)]
-                             [sc  (fts-bm25-term-score idf (f* (u64->f64 (zext u64 tf)) w)
-                                                       (u64->f64 (zext u64 dl)) avgdl k1 b)])
-                        (fts-map-add-score! out rid sc)))))
-                (recur (+! i 1))))))))
+        (let-view ([(s pn) (vec-slice ps)])
+          (loop ([i : u64 0]) #:invariant (<= i pn)
+            (when (< i pn)
+              (with-view ([p s -> (slice-at i)])
+                (let* ([rid (field p rowid)]
+                       [pay (field p payload)]
+                       [tf  (fts-unpack-tf pay)]
+                       [cm  (fts-unpack-col-mask pay)]
+                       [dl  (fts-unpack-doc-len pay)]
+                       [col-ok (if (< col-filter 0)
+                                   #t
+                                   (and (< col-filter 16)
+                                        (!= (bitand (zext u64 cm)
+                                                    (shl (trunc u64 1) (zext u64 col-filter)))
+                                            0)))])
+                  (when col-ok
+                    (let* ([w   (fts-col-weight opts cm)]
+                           [sc  (fts-bm25-term-score idf (f* (u64->f64 (zext u64 tf)) w)
+                                                     (u64->f64 (zext u64 dl)) avgdl k1 b)])
+                      (fts-map-add-score! out rid sc)))))
+              (recur (+! i 1)))))))
     out))
 
 (define-fn (fts-prefix-group-end [s : (Ref (Slice FtsPrefixPosting pn))] [pn : u64]
@@ -1436,35 +1413,34 @@
            [k1 (field opts k1)]
            [b  (field opts b)]
            [ps (perform FtsScanPrefixPostings lo hi)])
-      (vec-with-slice #:types (FtsPrefixPosting Unit) ps
-        (lambda ([s : (Ref (Slice FtsPrefixPosting pn))] [pn : u64])
-          (loop ([start : u64 0]) #:invariant (<= start pn)
-            (when (< start pn)
-              (let* ([grp (with-view ([p s -> (slice-at start)]) (field p term-group))]
-                     [end (fts-prefix-group-end s pn (+! start 1) grp)]
-                     [df  (- end start)]
-                     [idf (fts-bm25-idf n-docs df)])
-                (loop ([j : u64 start]) #:invariant (<= j end)
-                  (when (< j end)
-                    (with-view ([p s -> (slice-at j)])
-                      (let* ([rid (field p rowid)]
-                             [pay (field p payload)]
-                             [tf  (fts-unpack-tf pay)]
-                             [cm  (fts-unpack-col-mask pay)]
-                             [dl  (fts-unpack-doc-len pay)]
-                             [col-ok (if (< col-filter 0)
-                                         #t
-                                         (and (< col-filter 16)
-                                              (!= (bitand (zext u64 cm)
-                                                          (shl (trunc u64 1) (zext u64 col-filter)))
-                                                  0)))])
-                        (when col-ok
-                          (let* ([w  (fts-col-weight opts cm)]
-                                 [sc (fts-bm25-term-score idf (f* (u64->f64 (zext u64 tf)) w)
-                                                          (u64->f64 (zext u64 dl)) avgdl k1 b)])
-                            (fts-map-add-score! out rid sc)))))
-                    (recur (+! j 1))))
-                (recur end)))))))
+      (let-view ([(s pn) (vec-slice ps)])
+        (loop ([start : u64 0]) #:invariant (<= start pn)
+          (when (< start pn)
+            (let* ([grp (with-view ([p s -> (slice-at start)]) (field p term-group))]
+                   [end (fts-prefix-group-end s pn (+! start 1) grp)]
+                   [df  (- end start)]
+                   [idf (fts-bm25-idf n-docs df)])
+              (loop ([j : u64 start]) #:invariant (<= j end)
+                (when (< j end)
+                  (with-view ([p s -> (slice-at j)])
+                    (let* ([rid (field p rowid)]
+                           [pay (field p payload)]
+                           [tf  (fts-unpack-tf pay)]
+                           [cm  (fts-unpack-col-mask pay)]
+                           [dl  (fts-unpack-doc-len pay)]
+                           [col-ok (if (< col-filter 0)
+                                       #t
+                                       (and (< col-filter 16)
+                                            (!= (bitand (zext u64 cm)
+                                                        (shl (trunc u64 1) (zext u64 col-filter)))
+                                                0)))])
+                      (when col-ok
+                        (let* ([w  (fts-col-weight opts cm)]
+                               [sc (fts-bm25-term-score idf (f* (u64->f64 (zext u64 tf)) w)
+                                                        (u64->f64 (zext u64 dl)) avgdl k1 b)])
+                          (fts-map-add-score! out rid sc)))))
+                  (recur (+! j 1))))
+              (recur end))))))
     out))
 
 (define-fn (fts-intersect-maps [a : (Ref (HashMap i64 f64))]
@@ -1475,20 +1451,16 @@
           (lambda ([k : (Ref i64)] [sa : (Ref f64)])
             (let ([rid (deref k)]
                   [va  (deref sa)])
-              (hashmap-with-ref #:types (i64 f64 Unit) b rid hash-i64 eq-i64
-                (lambda ([sb : (Ref f64)])
-                  (let ([_p (hashmap-insert! out rid (f+ va (deref sb)) hash-i64 eq-i64)])
-                    (void)))
-                (void)))))
+              (when-let ([(Some sb) (hashmap-get b rid hash-i64 eq-i64)])
+                (let ([_p (hashmap-insert! out rid (f+ va (deref sb)) hash-i64 eq-i64)])
+                  (void))))))
         (hashmap-for-each b
           (lambda ([k : (Ref i64)] [sb : (Ref f64)])
             (let ([rid (deref k)]
                   [vb  (deref sb)])
-              (hashmap-with-ref #:types (i64 f64 Unit) a rid hash-i64 eq-i64
-                (lambda ([sa : (Ref f64)])
-                  (let ([_p (hashmap-insert! out rid (f+ (deref sa) vb) hash-i64 eq-i64)])
-                    (void)))
-                (void))))))
+              (when-let ([(Some sa) (hashmap-get a rid hash-i64 eq-i64)])
+                (let ([_p (hashmap-insert! out rid (f+ (deref sa) vb) hash-i64 eq-i64)])
+                  (void)))))))
     out))
 
 (define-fn (fts-eval-node [q : (Ref FtsQuery)] [idx : i32]
@@ -1508,17 +1480,15 @@
   (var [lidx : i32 -1])
   (var [ridx : i32 -1])
   (with-view ([ns (field q nodes)])
-    (vec-with-ref #:types (FtsQNode Unit) ns (zext u64 idx)
-      (lambda ([nd : (Ref FtsQNode)])
-        (set! kind (field nd kind))
-        (set! pfx  (field nd prefix))
-        (set! cf   (field nd col-filter))
-        (set! term (with-view ([t (field nd term)]) (bytes-clone t)))
-        (set! ps   (field nd phrase-start))
-        (set! pl   (field nd phrase-len))
-        (set! lidx (field nd left))
-        (set! ridx (field nd right)))
-      (void)))
+    (when-let ([(Some nd) (vec-get ns (zext u64 idx))])
+      (set! kind (field nd kind))
+      (set! pfx  (field nd prefix))
+      (set! cf   (field nd col-filter))
+      (set! term (with-view ([t (field nd term)]) (bytes-clone t)))
+      (set! ps   (field nd phrase-start))
+      (set! pl   (field nd phrase-len))
+      (set! lidx (field nd left))
+      (set! ridx (field nd right))))
   (cond
     [(= kind FTS_Q_TERM)
      (if pfx
@@ -1536,8 +1506,8 @@
              (loop ([i : u64 0]) #:invariant (<= i plv)
                (when (and (< i plv) (not empty))
                  (let ([pt (with-view ([pts (field q phrase-terms)])
-                             (vec-with-ref #:types (Bytes Bytes) pts (+ psv i)
-                               (lambda ([b : (Ref Bytes)]) (bytes-clone b))
+                             (if-let ([(Some b) (vec-get pts (+ psv i))])
+                               (bytes-clone b)
                                (bytes-empty)))])
                    (let ([cur (fts-eval-exact-term pt cf n-docs avgdl opts)])
                      (if first
@@ -1589,24 +1559,22 @@
       (var [worst : u64 root])
       (let ([left-worse
              (let ([w worst])
-               (vec-with-slice #:types (FtsHit bool) v
-                 (lambda ([s : (Ref (Slice FtsHit n))] [n : u64])
-                   (if (and (< left n) (< w n))
-                       (with-view ([a s -> (slice-at w)]
-                                   [b s -> (slice-at left)])
-                         (fts-hit-better? a b))
-                       #f))))])
+               (let-view ([(s n) (vec-slice v)])
+                 (if (and (< left n) (< w n))
+                     (with-view ([a s -> (slice-at w)]
+                                 [b s -> (slice-at left)])
+                       (fts-hit-better? a b))
+                     #f)))])
         (when left-worse (set! worst left)))
       (when (< right end)
         (let ([right-worse
                (let ([w worst])
-                 (vec-with-slice #:types (FtsHit bool) v
-                   (lambda ([s : (Ref (Slice FtsHit n))] [n : u64])
-                     (if (and (< right n) (< w n))
-                         (with-view ([a s -> (slice-at w)]
-                                     [b s -> (slice-at right)])
-                           (fts-hit-better? a b))
-                         #f))))])
+                 (let-view ([(s n) (vec-slice v)])
+                   (if (and (< right n) (< w n))
+                       (with-view ([a s -> (slice-at w)]
+                                   [b s -> (slice-at right)])
+                         (fts-hit-better? a b))
+                       #f)))])
           (when right-worse (set! worst right))))
       (if (= worst root)
           (break)
@@ -1636,14 +1604,13 @@
       (let ([dls (perform FtsScanAllDocLens)])
         (var [sum : u64 0])
         (var [cnt : u64 0])
-        (vec-with-slice #:types (i64 Unit) dls
-          (lambda ([s : (Ref (Slice i64 m))] [m : u64])
-            (loop ([i : u64 0]) #:invariant (<= i m)
-              (when (< i m)
-                (let ([v (slice-ref s i)])
-                  (when (> v 0) (set! sum (+ sum (zext u64 v))))
-                  (set! cnt (+ cnt 1)))
-                (recur (+! i 1))))))
+        (let-view ([(s m) (vec-slice dls)])
+          (loop ([i : u64 0]) #:invariant (<= i m)
+            (when (< i m)
+              (let ([v (slice-ref s i)])
+                (when (> v 0) (set! sum (+ sum (zext u64 v))))
+                (set! cnt (+ cnt 1)))
+              (recur (+! i 1)))))
         (if (or (= cnt 0) (= sum 0)) 1.0 (f/ (u64->f64 sum) (u64->f64 cnt))))
       ;; Deterministic 8-point stratified sample across [0..n-docs) (keeps cold S3/R2 GETs low)
       (begin
@@ -1685,15 +1652,13 @@
   (var [lidx : i32 -1])
   (var [ridx : i32 -1])
   (with-view ([ns (field q nodes)])
-    (vec-with-ref #:types (FtsQNode Unit) ns (zext u64 idx)
-      (lambda ([nd : (Ref FtsQNode)])
-        (set! kind (field nd kind))
-        (set! pfx  (field nd prefix))
-        (set! cf   (field nd col-filter))
-        (set! term (with-view ([t (field nd term)]) (bytes-clone t)))
-        (set! lidx (field nd left))
-        (set! ridx (field nd right)))
-      (void)))
+    (when-let ([(Some nd) (vec-get ns (zext u64 idx))])
+      (set! kind (field nd kind))
+      (set! pfx  (field nd prefix))
+      (set! cf   (field nd col-filter))
+      (set! term (with-view ([t (field nd term)]) (bytes-clone t)))
+      (set! lidx (field nd left))
+      (set! ridx (field nd right))))
   (cond
     [(and (= kind FTS_Q_TERM) (not pfx) (!= cf -2))
      (vec-push! out (FtsWandTerm term cf))
@@ -1708,20 +1673,19 @@
                                 [lo-rid : i64] [hi-rid : i64]) -> bool
   (if (= (vec-len dirty) 0)
       #f
-      (vec-with-slice #:types (FtsPosting bool) dirty
-        (lambda ([s : (Ref (Slice FtsPosting n))] [n : u64])
-          ;; Binary search for first dirty entry with `rowid >= lo-rid`
-          (let ([pos (loop ([lo : u64 0] [hi : u64 n]) #:invariant (and (<= lo hi) (<= hi n))
-                       (if (< lo hi)
-                           (let* ([mid (+ lo (shr (- hi lo) 1))]
-                                  [mr  (with-view ([p s -> (slice-at mid)]) (field p rowid))])
-                             (if (< mr lo-rid)
-                                 (recur (+ mid 1) hi)
-                                 (recur lo mid)))
-                           lo))])
-            (if (< pos n)
-                (with-view ([p s -> (slice-at pos)]) (<= (field p rowid) hi-rid))
-                #f))))))
+      (let-view ([(s n) (vec-slice dirty)])
+        ;; Binary search for first dirty entry with `rowid >= lo-rid`
+        (let ([pos (loop ([lo : u64 0] [hi : u64 n]) #:invariant (and (<= lo hi) (<= hi n))
+                     (if (< lo hi)
+                         (let* ([mid (+ lo (shr (- hi lo) 1))]
+                                [mr  (with-view ([p s -> (slice-at mid)]) (field p rowid))])
+                           (if (< mr lo-rid)
+                               (recur (+ mid 1) hi)
+                               (recur lo mid)))
+                         lo))])
+          (if (< pos n)
+              (with-view ([p s -> (slice-at pos)]) (<= (field p rowid) hi-rid))
+              #f)))))
 
 ;; Sort `FtsBmwBlock` descending by `ub` (highest upper-bound blocks first!).
 (define-fn (fts-sort-bmw-blocks-desc! [v : (Mut (Vec FtsBmwBlock))]) -> Unit
@@ -1731,13 +1695,12 @@
       (when (< i n)
         (loop ([j : u64 i]) #:invariant (<= j i)
           (when (> j 0)
-            (let ([swap? (vec-with-slice #:types (FtsBmwBlock bool) v
-                           (lambda ([s : (Ref (Slice FtsBmwBlock vn))] [vn : u64])
-                             (if (and (< j vn) (< (- j 1) vn))
-                                 (with-view ([a s -> (slice-at (- j 1))]
-                                             [b s -> (slice-at j)])
-                                   (f< (field a ub) (field b ub)))
-                                 #f)))])
+            (let ([swap? (let-view ([(s vn) (vec-slice v)])
+                           (if (and (< j vn) (< (- j 1) vn))
+                               (with-view ([a s -> (slice-at (- j 1))]
+                                           [b s -> (slice-at j)])
+                                 (f< (field a ub) (field b ub)))
+                               #f))])
               (when swap?
                 (let ([_sw (vec-swap! v (- j 1) j)]) (void))
                 (recur (- j 1))))))
@@ -1750,13 +1713,12 @@
       (loop ([idx : u64 start]) #:invariant (< idx n)
         (when (> idx 0)
           (let ([par (shr (- idx 1) 1)])
-            (let ([worse? (vec-with-slice #:types (FtsHit bool) heap
-                            (lambda ([s : (Ref (Slice FtsHit hn))] [hn : u64])
-                              (if (and (< idx hn) (< par hn))
-                                  (with-view ([ci s -> (slice-at idx)]
-                                              [cp s -> (slice-at par)])
-                                    (fts-hit-better? cp ci))
-                                  #f)))])
+            (let ([worse? (let-view ([(s hn) (vec-slice heap)])
+                            (if (and (< idx hn) (< par hn))
+                                (with-view ([ci s -> (slice-at idx)]
+                                            [cp s -> (slice-at par)])
+                                  (fts-hit-better? cp ci))
+                                #f))])
               (when worse?
                 (let ([_sw (vec-swap! heap idx par)]) (void))
                 (recur par)))))))))
@@ -1771,8 +1733,8 @@
          (fts-topk-sift-up! heap len)]
         [(> len 0)
          (let ([cand (FtsHit rid sc)])
-           (let ([better? (vec-with-ref #:types (FtsHit bool) heap 0
-                            (lambda ([top : (Ref FtsHit)]) (fts-hit-better? cand top))
+           (let ([better? (if-let ([(Some top) (vec-get heap 0)])
+                            (fts-hit-better? cand top)
                             #f)])
              (when better?
                (let ([_ov (vec-set! heap 0 (FtsHit rid sc))]) (void))
@@ -1782,8 +1744,8 @@
 (define-fn (fts-topk-threshold [heap : (Ref (Vec FtsHit))] [k : u64]) -> f64
   (if (or (= k 0) (< (vec-len heap) k))
       -1.0
-      (vec-with-ref #:types (FtsHit f64) heap 0
-        (lambda ([top : (Ref FtsHit)]) (field top score))
+      (if-let ([(Some top) (vec-get heap 0)])
+        (field top score)
         -1.0)))
 
 ;; Helper: score a posting slice for one term into a top-K heap (for single-term WAND).
@@ -1796,25 +1758,24 @@
   (let* ([klo (fts-encode-posting-key term lo-r)]
          [khi (fts-encode-posting-key term hi-r)]
          [ps  (perform FtsScanPostings klo khi)])
-    (vec-with-slice #:types (FtsPosting Unit) ps
-      (lambda ([pps : (Ref (Slice FtsPosting pn))] [pn : u64])
-        (loop ([j : u64 0]) #:invariant (<= j pn)
-          (when (< j pn)
-            (with-view ([p pps -> (slice-at j)])
-              (let* ([rid (field p rowid)]
-                     [pay (field p payload)]
-                     [tf  (fts-unpack-tf pay)]
-                     [cm  (fts-unpack-col-mask pay)]
-                     [dl  (fts-unpack-doc-len pay)]
-                     [col-ok (or (< cf 0)
-                                 (and (< cf 16)
-                                      (!= (bitand (zext u64 cm) (shl (trunc u64 1) (zext u64 cf))) 0)))])
-                (when col-ok
-                  (let* ([w  (fts-col-weight opts cm)]
-                         [sc (fts-bm25-term-score idf (f* (u64->f64 (zext u64 tf)) w)
-                                                  (u64->f64 (zext u64 dl)) avgdl k1 b)])
-                    (fts-topk-push! out-hits k rid sc)))))
-            (recur (+! j 1))))))))
+    (let-view ([(pps pn) (vec-slice ps)])
+      (loop ([j : u64 0]) #:invariant (<= j pn)
+        (when (< j pn)
+          (with-view ([p pps -> (slice-at j)])
+            (let* ([rid (field p rowid)]
+                   [pay (field p payload)]
+                   [tf  (fts-unpack-tf pay)]
+                   [cm  (fts-unpack-col-mask pay)]
+                   [dl  (fts-unpack-doc-len pay)]
+                   [col-ok (or (< cf 0)
+                               (and (< cf 16)
+                                    (!= (bitand (zext u64 cm) (shl (trunc u64 1) (zext u64 cf))) 0)))])
+              (when col-ok
+                (let* ([w  (fts-col-weight opts cm)]
+                       [sc (fts-bm25-term-score idf (f* (u64->f64 (zext u64 tf)) w)
+                                                (u64->f64 (zext u64 dl)) avgdl k1 b)])
+                  (fts-topk-push! out-hits k rid sc)))))
+          (recur (+! j 1)))))))
 
 ;; Helper: score a posting slice for one term into a window score accumulator map (multi-term OR WAND).
 (define-fn (fts-wand-score-postings-map! [term : (Ref Bytes)] [cf : i32]
@@ -1826,25 +1787,24 @@
   (let* ([klo (fts-encode-posting-key term lo-r)]
          [khi (fts-encode-posting-key term hi-r)]
          [ps  (perform FtsScanPostings klo khi)])
-    (vec-with-slice #:types (FtsPosting Unit) ps
-      (lambda ([pps : (Ref (Slice FtsPosting pn))] [pn : u64])
-        (loop ([j : u64 0]) #:invariant (<= j pn)
-          (when (< j pn)
-            (with-view ([p pps -> (slice-at j)])
-              (let* ([rid (field p rowid)]
-                     [pay (field p payload)]
-                     [tf  (fts-unpack-tf pay)]
-                     [cm  (fts-unpack-col-mask pay)]
-                     [dl  (fts-unpack-doc-len pay)]
-                     [col-ok (or (< cf 0)
-                                 (and (< cf 16)
-                                      (!= (bitand (zext u64 cm) (shl (trunc u64 1) (zext u64 cf))) 0)))])
-                (when col-ok
-                  (let* ([w  (fts-col-weight opts cm)]
-                         [sc (fts-bm25-term-score idf (f* (u64->f64 (zext u64 tf)) w)
-                                                  (u64->f64 (zext u64 dl)) avgdl k1 b)])
-                    (fts-map-add-score! acc rid sc)))))
-            (recur (+! j 1))))))))
+    (let-view ([(pps pn) (vec-slice ps)])
+      (loop ([j : u64 0]) #:invariant (<= j pn)
+        (when (< j pn)
+          (with-view ([p pps -> (slice-at j)])
+            (let* ([rid (field p rowid)]
+                   [pay (field p payload)]
+                   [tf  (fts-unpack-tf pay)]
+                   [cm  (fts-unpack-col-mask pay)]
+                   [dl  (fts-unpack-doc-len pay)]
+                   [col-ok (or (< cf 0)
+                               (and (< cf 16)
+                                    (!= (bitand (zext u64 cm) (shl (trunc u64 1) (zext u64 cf))) 0)))])
+              (when col-ok
+                (let* ([w  (fts-col-weight opts cm)]
+                       [sc (fts-bm25-term-score idf (f* (u64->f64 (zext u64 tf)) w)
+                                                (u64->f64 (zext u64 dl)) avgdl k1 b)])
+                  (fts-map-add-score! acc rid sc)))))
+          (recur (+! j 1)))))))
 
 ;; Single-term exact Block-Max WAND top-K evaluator.
 ;; Returns `#t` if WAND ran (populating `hits`, `scanned`, `skipped`), `#f` if < 2 blocks exist.
@@ -1874,31 +1834,30 @@
              [blks   (vec-with-cap #:types (FtsBmwBlock) nb)])
         (var [prev-hi : i64 -9223372036854775808])
         (var [has-prev : bool #f])
-        (vec-with-slice #:types (FtsPosting Unit) raw
-          (lambda ([s : (Ref (Slice FtsPosting rn))] [rn : u64])
-            (loop ([i : u64 0]) #:invariant (<= i rn)
-              (when (< i rn)
-                (with-view ([p s -> (slice-at i)])
-                  (let* ([hi-r   (field p rowid)]
-                         [pay    (field p payload)]
-                         [mtf    (fts-unpack-tf pay)]
-                         [mcm    (fts-unpack-col-mask pay)]
-                         [mdl    (fts-unpack-doc-len pay)]
-                         [lo-r   (if has-prev (if (< prev-hi 9223372036854775807) (+ prev-hi 1) prev-hi) -9223372036854775808)]
-                         [col-ok (or (< cf 0)
-                                     (and (< cf 16)
-                                          (!= (bitand (zext u64 mcm) (shl (trunc u64 1) (zext u64 cf))) 0)))]
-                         [w      (fts-col-weight opts mcm)]
-                         [base-ub (if col-ok
-                                      (fts-bm25-term-score idf (f* (u64->f64 (zext u64 mtf)) w)
-                                                           (u64->f64 (zext u64 (if (> mdl 0) mdl 1)))
-                                                           avgdl k1 b)
-                                      0.0)]
-                         [ub     (if (fts-dirty-in-range? dirty lo-r hi-r) max-ub base-ub)])
-                    (vec-push! blks (FtsBmwBlock lo-r hi-r ub))
-                    (set! prev-hi hi-r)
-                    (set! has-prev #t)))
-                (recur (+! i 1))))))
+        (let-view ([(s rn) (vec-slice raw)])
+          (loop ([i : u64 0]) #:invariant (<= i rn)
+            (when (< i rn)
+              (with-view ([p s -> (slice-at i)])
+                (let* ([hi-r   (field p rowid)]
+                       [pay    (field p payload)]
+                       [mtf    (fts-unpack-tf pay)]
+                       [mcm    (fts-unpack-col-mask pay)]
+                       [mdl    (fts-unpack-doc-len pay)]
+                       [lo-r   (if has-prev (if (< prev-hi 9223372036854775807) (+ prev-hi 1) prev-hi) -9223372036854775808)]
+                       [col-ok (or (< cf 0)
+                                   (and (< cf 16)
+                                        (!= (bitand (zext u64 mcm) (shl (trunc u64 1) (zext u64 cf))) 0)))]
+                       [w      (fts-col-weight opts mcm)]
+                       [base-ub (if col-ok
+                                    (fts-bm25-term-score idf (f* (u64->f64 (zext u64 mtf)) w)
+                                                         (u64->f64 (zext u64 (if (> mdl 0) mdl 1)))
+                                                         avgdl k1 b)
+                                    0.0)]
+                       [ub     (if (fts-dirty-in-range? dirty lo-r hi-r) max-ub base-ub)])
+                  (vec-push! blks (FtsBmwBlock lo-r hi-r ub))
+                  (set! prev-hi hi-r)
+                  (set! has-prev #t)))
+              (recur (+! i 1)))))
         ;; 1. Scan trailing unblocked tail `(prev-hi, INT64_MAX]` first to seed threshold
         (when (and has-prev (< prev-hi 9223372036854775807))
           (fts-wand-score-postings-topk! term cf idf avgdl k1 b opts k
@@ -1907,23 +1866,22 @@
         (fts-sort-bmw-blocks-desc! blks)
         (var [scanned : u64 0])
         (var [skipped : u64 0])
-        (vec-with-slice #:types (FtsBmwBlock Unit) blks
-          (lambda ([bs : (Ref (Slice FtsBmwBlock bn))] [bn : u64])
-            (loop ([i : u64 0]) #:invariant (<= i bn)
-              (when (< i bn)
-                (let ([lo-r (with-view ([bk bs -> (slice-at i)]) (field bk lo-rid))]
-                      [hi-r (with-view ([bk bs -> (slice-at i)]) (field bk hi-rid))]
-                      [ub   (with-view ([bk bs -> (slice-at i)]) (field bk ub))])
-                  (let ([thresh (fts-topk-threshold out-hits k)])
-                    (if (or (f<= ub 0.0)
-                            (and (f>= thresh 0.0) (f< ub thresh)))
-                        ;; Exact skip: sorted descending by ub, so ALL remaining blocks skip!
-                        (set! skipped (+ skipped (- bn i)))
-                        (begin
-                          (set! scanned (+ scanned 1))
-                          (fts-wand-score-postings-topk! term cf idf avgdl k1 b opts k
-                                                         lo-r hi-r out-hits)
-                          (recur (+! i 1))))))))))
+        (let-view ([(bs bn) (vec-slice blks)])
+          (loop ([i : u64 0]) #:invariant (<= i bn)
+            (when (< i bn)
+              (let ([lo-r (with-view ([bk bs -> (slice-at i)]) (field bk lo-rid))]
+                    [hi-r (with-view ([bk bs -> (slice-at i)]) (field bk hi-rid))]
+                    [ub   (with-view ([bk bs -> (slice-at i)]) (field bk ub))])
+                (let ([thresh (fts-topk-threshold out-hits k)])
+                  (if (or (f<= ub 0.0)
+                          (and (f>= thresh 0.0) (f< ub thresh)))
+                      ;; Exact skip: sorted descending by ub, so ALL remaining blocks skip!
+                      (set! skipped (+ skipped (- bn i)))
+                      (begin
+                        (set! scanned (+ scanned 1))
+                        (fts-wand-score-postings-topk! term cf idf avgdl k1 b opts k
+                                                       lo-r hi-r out-hits)
+                        (recur (+! i 1)))))))))
         (fts-sort-hits! out-hits)
         (mut-set! out-scanned scanned)
         (mut-set! out-skipped skipped)
@@ -1958,13 +1916,10 @@
       (var [ok : bool #t])
       (loop ([ti : u64 0]) #:invariant (<= ti nw)
         (when (and (< ti nw) ok)
-          (let ([tb (vec-with-ref #:types (FtsWandTerm Bytes) wterms ti
-                      (lambda ([wt : (Ref FtsWandTerm)]) (with-view ([t wt -> term]) (bytes-clone t)))
-                      (bytes-empty))]
-                [cf (vec-with-ref #:types (FtsWandTerm i32) wterms ti
-                      (lambda ([wt : (Ref FtsWandTerm)]) (field wt col-filter))
-                      -1)])
-            (let* ([tlo    (fts-encode-term-lo tb)]
+          (when-let ([(Some wt) (vec-get wterms ti)])
+            (let* ([tb     (with-view ([t wt -> term]) (bytes-clone t))]
+                   [cf     (field wt col-filter)]
+                   [tlo    (fts-encode-term-lo tb)]
                    [thi    (fts-encode-term-hi tb)]
                    [df-raw (perform FtsRangeCount tlo thi)])
               (when (> df-raw 0)
@@ -1979,31 +1934,30 @@
                              [blks   (vec-with-cap #:types (FtsBmwBlock) (+ nb 1))])
                         (var [prev-hi  : i64 -9223372036854775808])
                         (var [has-prev : bool #f])
-                        (vec-with-slice #:types (FtsPosting Unit) raw
-                          (lambda ([s : (Ref (Slice FtsPosting rn))] [rn : u64])
-                            (loop ([i : u64 0]) #:invariant (<= i rn)
-                              (when (< i rn)
-                                (with-view ([p s -> (slice-at i)])
-                                  (let* ([hi-r   (field p rowid)]
-                                         [pay    (field p payload)]
-                                         [mtf    (fts-unpack-tf pay)]
-                                         [mcm    (fts-unpack-col-mask pay)]
-                                         [mdl    (fts-unpack-doc-len pay)]
-                                         [lo-r   (if has-prev (if (< prev-hi 9223372036854775807) (+ prev-hi 1) prev-hi) -9223372036854775808)]
-                                         [col-ok (or (< cf 0)
-                                                     (and (< cf 16)
-                                                          (!= (bitand (zext u64 mcm) (shl (trunc u64 1) (zext u64 cf))) 0)))]
-                                         [w      (fts-col-weight opts mcm)]
-                                         [base-ub (if col-ok
-                                                      (fts-bm25-term-score idf (f* (u64->f64 (zext u64 mtf)) w)
-                                                                           (u64->f64 (zext u64 (if (> mdl 0) mdl 1)))
-                                                                           avgdl k1 b)
-                                                      0.0)]
-                                         [ub     (if (fts-dirty-in-range? dirty lo-r hi-r) max-ub base-ub)])
-                                    (vec-push! blks (FtsBmwBlock lo-r hi-r ub))
-                                    (set! prev-hi hi-r)
-                                    (set! has-prev #t)))
-                                (recur (+! i 1))))))
+                        (let-view ([(s rn) (vec-slice raw)])
+                          (loop ([i : u64 0]) #:invariant (<= i rn)
+                            (when (< i rn)
+                              (with-view ([p s -> (slice-at i)])
+                                (let* ([hi-r   (field p rowid)]
+                                       [pay    (field p payload)]
+                                       [mtf    (fts-unpack-tf pay)]
+                                       [mcm    (fts-unpack-col-mask pay)]
+                                       [mdl    (fts-unpack-doc-len pay)]
+                                       [lo-r   (if has-prev (if (< prev-hi 9223372036854775807) (+ prev-hi 1) prev-hi) -9223372036854775808)]
+                                       [col-ok (or (< cf 0)
+                                                   (and (< cf 16)
+                                                        (!= (bitand (zext u64 mcm) (shl (trunc u64 1) (zext u64 cf))) 0)))]
+                                       [w      (fts-col-weight opts mcm)]
+                                       [base-ub (if col-ok
+                                                    (fts-bm25-term-score idf (f* (u64->f64 (zext u64 mtf)) w)
+                                                                         (u64->f64 (zext u64 (if (> mdl 0) mdl 1)))
+                                                                         avgdl k1 b)
+                                                    0.0)]
+                                       [ub     (if (fts-dirty-in-range? dirty lo-r hi-r) max-ub base-ub)])
+                                  (vec-push! blks (FtsBmwBlock lo-r hi-r ub))
+                                  (set! prev-hi hi-r)
+                                  (set! has-prev #t)))
+                              (recur (+! i 1)))))
                         (when (or (not has-any) (> prev-hi global-hi))
                           (set! global-hi prev-hi)
                           (set! has-any #t))
@@ -2015,14 +1969,12 @@
         ;; 2. Append a bridging tail block `(last-hi, global-hi]` for any term ending earlier than `global-hi`
         (loop ([ti : u64 0]) #:invariant (<= ti ns)
           (when (< ti ns)
-            (vec-with-mut #:types (FtsWandTermState Unit) states ti
-              (lambda ([st : (Mut FtsWandTermState)])
-                (let ([lh (field st last-hi)]
-                      [mu (field st max-ub)])
-                  (when (< lh global-hi)
-                    (with-view #:mut ([bs (field st blks)])
-                      (vec-push! bs (FtsBmwBlock (+ lh 1) global-hi mu))))))
-              (void))
+            (when-let ([(Some st) (vec-get-mut states ti)])
+              (let ([lh (field st last-hi)]
+                    [mu (field st max-ub)])
+                (when (< lh global-hi)
+                  (with-view #:mut ([bs (field st blks)])
+                    (vec-push! bs (FtsBmwBlock (+ lh 1) global-hi mu))))))
             (recur (+! ti 1))))
         ;; 3. Score trailing unblocked tail `(global-hi, INT64_MAX]` across all terms to seed threshold
         (when (and has-any (< global-hi 9223372036854775807))
@@ -2030,12 +1982,10 @@
                 [tlo-r (+ global-hi 1)])
             (loop ([ti : u64 0]) #:invariant (<= ti ns)
               (when (< ti ns)
-                (vec-with-ref #:types (FtsWandTermState Unit) states ti
-                  (lambda ([st : (Ref FtsWandTermState)])
-                    (with-view ([tb st -> term])
-                      (fts-wand-score-postings-map! tb (field st cf) (field st idf)
-                                                    avgdl k1 b opts tlo-r 9223372036854775807 tail-acc)))
-                  (void))
+                (when-let ([(Some st) (vec-get states ti)])
+                  (with-view ([tb st -> term])
+                    (fts-wand-score-postings-map! tb (field st cf) (field st idf)
+                                                  avgdl k1 b opts tlo-r 9223372036854775807 tail-acc)))
                 (recur (+! ti 1))))
             (hashmap-for-each tail-acc
               (lambda ([rk : (Ref i64)] [sc : (Ref f64)])
@@ -2056,20 +2006,15 @@
             (var [win-ub  : f64 0.0])
             (loop ([ti : u64 0]) #:invariant (<= ti ns)
               (when (< ti ns)
-                (let ([ci (vec-with-ref #:types (u64 u64) cur-idx ti (lambda ([r : (Ref u64)]) (deref r)) 0)])
-                  (vec-with-ref #:types (FtsWandTermState Unit) states ti
-                    (lambda ([st : (Ref FtsWandTermState)])
-                      (with-view ([bs st -> blks])
-                        (when (< ci (vec-len bs))
-                          (vec-with-ref #:types (FtsBmwBlock Unit) bs ci
-                            (lambda ([bk : (Ref FtsBmwBlock)])
-                              (let ([bh (field bk hi-rid)])
-                                (when (or (not any-act) (< bh win-hi))
-                                  (set! win-hi bh)
-                                  (set! any-act #t)))
-                              (set! win-ub (f+ win-ub (field bk ub))))
-                            (void)))))
-                    (void)))
+                (let ([ci (if-let ([(Some r) (vec-get cur-idx ti)]) (deref r) 0)])
+                  (when-let ([(Some st) (vec-get states ti)])
+                    (with-view ([bs st -> blks])
+                      (when-let ([(Some bk) (vec-get bs ci)])
+                        (let ([bh (field bk hi-rid)])
+                          (when (or (not any-act) (< bh win-hi))
+                            (set! win-hi bh)
+                            (set! any-act #t)))
+                        (set! win-ub (f+ win-ub (field bk ub)))))))
                 (recur (+! ti 1))))
             (if (not any-act)
                 (set! done #t)
@@ -2078,13 +2023,12 @@
                   ;; Advance terms whose current block ends at `win-hi`
                   (loop ([ti : u64 0]) #:invariant (<= ti ns)
                     (when (< ti ns)
-                      (let ([ci (vec-with-ref #:types (u64 u64) cur-idx ti (lambda ([r : (Ref u64)]) (deref r)) 0)])
-                        (let ([adv (vec-with-ref #:types (FtsWandTermState bool) states ti
-                                     (lambda ([st : (Ref FtsWandTermState)])
-                                       (with-view ([bs st -> blks])
-                                         (vec-with-ref #:types (FtsBmwBlock bool) bs ci
-                                           (lambda ([bk : (Ref FtsBmwBlock)]) (= (field bk hi-rid) win-hi))
-                                           #f)))
+                      (let ([ci (if-let ([(Some r) (vec-get cur-idx ti)]) (deref r) 0)])
+                        (let ([adv (if-let ([(Some st) (vec-get states ti)])
+                                     (with-view ([bs st -> blks])
+                                       (if-let ([(Some bk) (vec-get bs ci)])
+                                         (= (field bk hi-rid) win-hi)
+                                         #f))
                                      #f)])
                           (when adv
                             (let ([_ov (vec-set! cur-idx ti (+ ci 1))]) (void)))))
@@ -2096,33 +2040,30 @@
           (fts-sort-bmw-blocks-desc! windows)
           (var [scanned : u64 0])
           (var [skipped : u64 0])
-          (vec-with-slice #:types (FtsBmwBlock Unit) windows
-            (lambda ([ws : (Ref (Slice FtsBmwBlock wn))] [wn : u64])
-              (loop ([i : u64 0]) #:invariant (<= i wn)
-                (when (< i wn)
-                  (let ([lo-r (with-view ([bk ws -> (slice-at i)]) (field bk lo-rid))]
-                        [hi-r (with-view ([bk ws -> (slice-at i)]) (field bk hi-rid))]
-                        [ub   (with-view ([bk ws -> (slice-at i)]) (field bk ub))])
-                    (let ([thresh (fts-topk-threshold out-hits k)])
-                      (if (or (f<= ub 0.0)
-                              (and (f>= thresh 0.0) (f< ub thresh)))
-                          (set! skipped (+ skipped (- wn i)))
-                          (begin
-                            (set! scanned (+ scanned 1))
-                            (let ([acc (hashmap-new #:types (i64 f64))])
-                              (loop ([ti : u64 0]) #:invariant (<= ti ns)
-                                (when (< ti ns)
-                                  (vec-with-ref #:types (FtsWandTermState Unit) states ti
-                                    (lambda ([st : (Ref FtsWandTermState)])
-                                      (with-view ([tb st -> term])
-                                        (fts-wand-score-postings-map! tb (field st cf) (field st idf)
-                                                                      avgdl k1 b opts lo-r hi-r acc)))
-                                    (void))
-                                  (recur (+! ti 1))))
-                              (hashmap-for-each acc
-                                (lambda ([rk : (Ref i64)] [sc : (Ref f64)])
-                                  (fts-topk-push! out-hits k (deref rk) (deref sc)))))
-                            (recur (+! i 1))))))))))
+          (let-view ([(ws wn) (vec-slice windows)])
+            (loop ([i : u64 0]) #:invariant (<= i wn)
+              (when (< i wn)
+                (let ([lo-r (with-view ([bk ws -> (slice-at i)]) (field bk lo-rid))]
+                      [hi-r (with-view ([bk ws -> (slice-at i)]) (field bk hi-rid))]
+                      [ub   (with-view ([bk ws -> (slice-at i)]) (field bk ub))])
+                  (let ([thresh (fts-topk-threshold out-hits k)])
+                    (if (or (f<= ub 0.0)
+                            (and (f>= thresh 0.0) (f< ub thresh)))
+                        (set! skipped (+ skipped (- wn i)))
+                        (begin
+                          (set! scanned (+ scanned 1))
+                          (let ([acc (hashmap-new #:types (i64 f64))])
+                            (loop ([ti : u64 0]) #:invariant (<= ti ns)
+                              (when (< ti ns)
+                                (when-let ([(Some st) (vec-get states ti)])
+                                  (with-view ([tb st -> term])
+                                    (fts-wand-score-postings-map! tb (field st cf) (field st idf)
+                                                                  avgdl k1 b opts lo-r hi-r acc)))
+                                (recur (+! ti 1))))
+                            (hashmap-for-each acc
+                              (lambda ([rk : (Ref i64)] [sc : (Ref f64)])
+                                (fts-topk-push! out-hits k (deref rk) (deref sc)))))
+                          (recur (+! i 1)))))))))
           (fts-sort-hits! out-hits)
           (mut-set! out-scanned scanned)
           (mut-set! out-skipped skipped)
@@ -2150,11 +2091,10 @@
               (var [scanned : u64 0])
               (var [skipped : u64 0])
               (let ([ran (if (= (vec-len wterms) 1)
-                             (vec-with-ref #:types (FtsWandTerm bool) wterms 0
-                               (lambda ([wt : (Ref FtsWandTerm)])
-                                 (with-view ([tb wt -> term])
-                                   (fts-try-wand-single tb (field wt col-filter) n-docs avgdl opts lim
-                                                        hits scanned skipped)))
+                             (if-let ([(Some wt) (vec-get wterms 0)])
+                               (with-view ([tb wt -> term])
+                                 (fts-try-wand-single tb (field wt col-filter) n-docs avgdl opts lim
+                                                      hits scanned skipped))
                                #f)
                              (fts-try-wand-or wterms n-docs avgdl opts lim hits scanned skipped))])
                 (when ran
@@ -2184,9 +2124,8 @@
     (let ([nk (vec-len old-keys)])
       (loop ([i : u64 0]) #:invariant (<= i nk)
         (when (< i nk)
-          (let ([dk (vec-with-ref #:types (Bytes Bytes) old-keys i
-                      (lambda ([b : (Ref Bytes)]) (bytes-clone b)) (bytes-empty))])
-            (tx-idx-delete tx index-id dk))
+          (when-let ([(Some b) (vec-get old-keys i)])
+            (tx-idx-delete tx index-id (bytes-clone b)))
           (recur (+ i 1))))))
   ;; 2. Stream all `[0x01, 0x01|0xFF]` postings in sorted `(term, rowid)` order and emit 64-posting blocks
   (let ([plo (bytes-from-u8 FTS_TAG_POSTING)]
@@ -2247,10 +2186,8 @@
     (let ([nb (vec-len out-keys)])
       (loop ([i : u64 0]) #:invariant (<= i nb)
         (when (< i nb)
-          (let ([k (vec-with-ref #:types (Bytes Bytes) out-keys i
-                     (lambda ([b : (Ref Bytes)]) (bytes-clone b)) (bytes-empty))]
-                [p (vec-with-ref #:types (i64 i64) out-pays i
-                     (lambda ([r : (Ref i64)]) (deref r)) 0)])
+          (let ([k (if-let ([(Some b) (vec-get out-keys i)]) (bytes-clone b) (bytes-empty))]
+                [p (if-let ([(Some r) (vec-get out-pays i)]) (deref r) 0)])
             (tx-idx-put tx index-id k p))
           (recur (+ i 1))))
       (when (and (> nb 0) has-any)
@@ -2287,26 +2224,21 @@
       (let ([tlen (- klen 10)])
         (if (!= tlen (bytes-len prev))
             #f
-            (bytes-with-slice #:types (bool) kbuf
-              (lambda ([ks : (Ref (Slice u8 kn))] [kn : u64])
-                (if (and (<= (+ koff 1) kn) (<= tlen (- kn (+ koff 1))))
-                    (bytes-with-slice #:types (bool) prev
-                      (lambda ([ps : (Ref (Slice u8 pn))] [pn : u64])
-                        (if (!= pn tlen)
-                            #f
-                            (slice-equal? ks (+ koff 1) ps 0 tlen))))
-                    #f)))))))
+            (let-view ([(ks kn) (bytes-slice kbuf)]
+                       [(ps pn) (bytes-slice prev)])
+              (if (and (<= (+ koff 1) kn) (<= tlen (- kn (+ koff 1))) (= pn tlen))
+                  (slice-equal? ks (+ koff 1) ps 0 tlen)
+                  #f))))))
 
 (define-fn (fts-term-span-copy! [dst : (Mut Bytes)] [kbuf : (Ref Bytes)]
                                 [koff : u64] [klen : u64]) -> Unit
   (bytes-clear! dst)
   (when (>= klen 10)
     (let ([tlen (- klen 10)])
-      (bytes-with-slice #:types (Unit) kbuf
-        (lambda ([ks : (Ref (Slice u8 kn))] [kn : u64])
-          (when (and (<= (+ koff 1) kn) (<= tlen (- kn (+ koff 1))))
-            (let-view ([sub (sub-slice ks (+ koff 1) tlen)])
-              (bytes-append-slice! dst sub tlen))))))))
+      (let-view ([(ks kn) (bytes-slice kbuf)])
+        (when (and (<= (+ koff 1) kn) (<= tlen (- kn (+ koff 1))))
+          (let-view ([sub (sub-slice ks (+ koff 1) tlen)])
+            (bytes-append-slice! dst sub tlen)))))))
 
 ;; Execute FTS query inside an active MVCC transaction (sees uncommitted writes + records SSI reads).
 (define-fn (fts-search-tx [tx : (Mut TxState)] [index-id : u32]
@@ -2437,11 +2369,10 @@
                   (let ([matched
                          (loop ([j : u64 0]) #:invariant (<= j plen)
                            (if (< j plen)
-                               (let ([ok (vec-with-ref #:types (Bytes bool) toks (+ i j)
-                                           (lambda ([tb : (Ref Bytes)])
-                                             (vec-with-ref #:types (Bytes bool) phrase-terms (+ pstart j)
-                                               (lambda ([pb : (Ref Bytes)]) (bytes-eq tb pb))
-                                               #f))
+                               (let ([ok (if-let ([(Some tb) (vec-get toks (+ i j))])
+                                           (if-let ([(Some pb) (vec-get phrase-terms (+ pstart j))])
+                                             (bytes-eq tb pb)
+                                             #f)
                                            #f)])
                                  (if ok (recur (+! j 1)) #f))
                                #t))])
@@ -2464,16 +2395,14 @@
   (var [lidx : i32 -1])
   (var [ridx : i32 -1])
   (with-view ([ns (field q nodes)])
-    (vec-with-ref #:types (FtsQNode Unit) ns (zext u64 idx)
-      (lambda ([nd : (Ref FtsQNode)])
-        (set! kind (field nd kind))
-        (set! pfx  (field nd prefix))
-        (set! term (with-view ([t (field nd term)]) (bytes-clone t)))
-        (set! ps   (field nd phrase-start))
-        (set! pl   (field nd phrase-len))
-        (set! lidx (field nd left))
-        (set! ridx (field nd right)))
-      (void)))
+    (when-let ([(Some nd) (vec-get ns (zext u64 idx))])
+      (set! kind (field nd kind))
+      (set! pfx  (field nd prefix))
+      (set! term (with-view ([t (field nd term)]) (bytes-clone t)))
+      (set! ps   (field nd phrase-start))
+      (set! pl   (field nd phrase-len))
+      (set! lidx (field nd left))
+      (set! ridx (field nd right))))
   (cond
     [(= kind FTS_Q_TERM)
      (when (> (bytes-len term) 0)
@@ -2483,8 +2412,8 @@
        (loop ([i : u64 0]) #:invariant (<= i plv)
          (when (< i plv)
            (let ([pt (with-view ([pts (field q phrase-terms)])
-                       (vec-with-ref #:types (Bytes Bytes) pts (+ psv i)
-                         (lambda ([b : (Ref Bytes)]) (bytes-clone b))
+                       (if-let ([(Some b) (vec-get pts (+ psv i))])
+                         (bytes-clone b)
                          (bytes-empty)))])
              (when (> (bytes-len pt) 0)
                (vec-push! out (FtsMatchTerm pt #f))))
@@ -2501,28 +2430,25 @@
   (let ([hl (bytes-len hay)] [pl (bytes-len pfx)])
     (if (< hl pl)
         #f
-        (bytes-with-slice #:types (bool) hay
-          (lambda ([hs : (Ref (Slice u8 hn))] [hn : u64])
-            (if (< hn pl)
-                #f
-                (bytes-with-slice #:types (bool) pfx
-                  (lambda ([ps : (Ref (Slice u8 pn))] [pn : u64])
-                    (if (!= pn pl) #f (slice-equal? hs 0 ps 0 pl))))))))))
+        (let-view ([(hs hn) (bytes-slice hay)]
+                   [(ps pn) (bytes-slice pfx)])
+          (if (and (>= hn pl) (= pn pl))
+              (slice-equal? hs 0 ps 0 pl)
+              #f)))))
 
 ;; Returns index of matching query term in `terms` or -1.
 (define-fn (fts-match-term-idx [tok-raw : (Ref Bytes)] [tok-stem : (Ref Bytes)]
                                [terms : (Ref (Vec FtsMatchTerm))]) -> i32
-  (vec-with-slice #:types (FtsMatchTerm i32) terms
-    (lambda ([ts : (Ref (Slice FtsMatchTerm tn))] [tn : u64])
-      (loop ([i : u64 0]) #:invariant (<= i tn)
-        (if (< i tn)
-            (let ([hit (with-view ([mt ts -> (slice-at i)]
-                                   [tb mt -> term])
-                         (if (field mt prefix)
-                             (fts-bytes-starts-with? tok-raw tb)
-                             (bytes-eq tok-stem tb)))])
-              (if hit (trunc i32 i) (recur (+! i 1))))
-            -1)))))
+  (let-view ([(ts tn) (vec-slice terms)])
+    (loop ([i : u64 0]) #:invariant (<= i tn)
+      (if (< i tn)
+          (let ([hit (with-view ([mt ts -> (slice-at i)]
+                                 [tb mt -> term])
+                       (if (field mt prefix)
+                           (fts-bytes-starts-with? tok-raw tb)
+                           (bytes-eq tok-stem tb)))])
+            (if hit (trunc i32 i) (recur (+! i 1))))
+          -1))))
 
 (define-struct FtsTokSpan #:layout c
   [start     : u64]
@@ -2546,8 +2472,8 @@
                       (loop ([k : u64 0]) #:invariant (<= k nc)
                         (when (and (< k nc) (< midx 0))
                           (set! midx
-                            (vec-with-ref #:types (Bytes i32) ctoks k
-                              (lambda ([ct : (Ref Bytes)]) (fts-match-term-idx ct ct terms))
+                            (if-let ([(Some ct) (vec-get ctoks k)])
+                              (fts-match-term-idx ct ct terms)
                               -1))
                           (recur (+! k 1)))))
                     (vec-push! spans (FtsTokSpan start end midx))))
@@ -2578,32 +2504,25 @@
     (let ([nspans (vec-len spans)])
       (when (and (< tok-start tok-end) (<= tok-end nspans))
         (var [cursor : u64
-              (vec-with-ref #:types (FtsTokSpan u64) spans tok-start
-                (lambda ([sp : (Ref FtsTokSpan)]) (field sp start))
-                0)])
+              (if-let ([(Some sp) (vec-get spans tok-start)]) (field sp start) 0)])
         (loop ([i : u64 tok-start]) #:invariant (<= i tok-end)
           (when (< i tok-end)
-            (var [s0 : u64 0])
-            (var [e0 : u64 0])
-            (var [mi : i32 -1])
-            (vec-with-ref #:types (FtsTokSpan Unit) spans i
-              (lambda ([sp : (Ref FtsTokSpan)])
-                (set! s0 (field sp start))
-                (set! e0 (field sp end))
-                (set! mi (field sp match-idx)))
-              (void))
-            (let ([cur cursor] [sv s0] [ev e0])
-              (when (and (<= cur sv) (<= sv n))
-                (let ([glen (- sv cur)])
-                  (let-view ([gap (sub-slice text cur glen)])
-                    (bytes-append-slice! out gap glen))))
-              (when (and (<= sv ev) (<= ev n))
-                (when (>= mi 0) (bytes-append! out open-tag))
-                (let ([tlen (- ev sv)])
-                  (let-view ([tok (sub-slice text sv tlen)])
-                    (bytes-append-slice! out tok tlen)))
-                (when (>= mi 0) (bytes-append! out close-tag)))
-              (set! cursor ev))
+            (when-let ([(Some sp) (vec-get spans i)])
+              (let ([cur cursor]
+                    [sv  (field sp start)]
+                    [ev  (field sp end)]
+                    [mi  (field sp match-idx)])
+                (when (and (<= cur sv) (<= sv n))
+                  (let ([glen (- sv cur)])
+                    (let-view ([gap (sub-slice text cur glen)])
+                      (bytes-append-slice! out gap glen))))
+                (when (and (<= sv ev) (<= ev n))
+                  (when (>= mi 0) (bytes-append! out open-tag))
+                  (let ([tlen (- ev sv)])
+                    (let-view ([tok (sub-slice text sv tlen)])
+                      (bytes-append-slice! out tok tlen)))
+                  (when (>= mi 0) (bytes-append! out close-tag)))
+                (set! cursor ev)))
             (recur (+! i 1))))))
     (when (and suffix-ell (> (bytes-len ellipsis) 0))
       (bytes-append! out ellipsis))
@@ -2623,27 +2542,22 @@
       (var [cursor : u64 0])
       (loop ([i : u64 0]) #:invariant (<= i ns)
         (when (< i ns)
-          (var [s0 : u64 0])
-          (var [e0 : u64 0])
-          (var [mi : i32 -1])
-          (vec-with-ref #:types (FtsTokSpan Unit) spans i
-            (lambda ([sp : (Ref FtsTokSpan)])
-              (set! s0 (field sp start))
-              (set! e0 (field sp end))
-              (set! mi (field sp match-idx)))
-            (void))
-          (let ([cur cursor] [sv s0] [ev e0])
-            (when (and (<= cur sv) (<= sv n))
-              (let ([glen (- sv cur)])
-                (let-view ([gap (sub-slice text cur glen)])
-                  (bytes-append-slice! out gap glen))))
-            (when (and (<= sv ev) (<= ev n))
-              (when (>= mi 0) (bytes-append! out open-tag))
-              (let ([tlen (- ev sv)])
-                (let-view ([tok (sub-slice text sv tlen)])
-                  (bytes-append-slice! out tok tlen)))
-              (when (>= mi 0) (bytes-append! out close-tag)))
-            (set! cursor ev))
+          (when-let ([(Some sp) (vec-get spans i)])
+            (let ([cur cursor]
+                  [sv  (field sp start)]
+                  [ev  (field sp end)]
+                  [mi  (field sp match-idx)])
+              (when (and (<= cur sv) (<= sv n))
+                (let ([glen (- sv cur)])
+                  (let-view ([gap (sub-slice text cur glen)])
+                    (bytes-append-slice! out gap glen))))
+              (when (and (<= sv ev) (<= ev n))
+                (when (>= mi 0) (bytes-append! out open-tag))
+                (let ([tlen (- ev sv)])
+                  (let-view ([tok (sub-slice text sv tlen)])
+                    (bytes-append-slice! out tok tlen)))
+                (when (>= mi 0) (bytes-append! out close-tag)))
+              (set! cursor ev)))
           (recur (+! i 1))))
       (let ([cur cursor])
         (when (<= cur n)
@@ -2678,9 +2592,7 @@
             (var [hits : u64 0])
             (loop ([j : u64 0]) #:invariant (<= j win)
               (when (< j win)
-                (let ([mi (vec-with-ref #:types (FtsTokSpan i32) spans (+ s0 j)
-                            (lambda ([sp : (Ref FtsTokSpan)]) (field sp match-idx))
-                            -1)])
+                (let ([mi (if-let ([(Some sp) (vec-get spans (+ s0 j))]) (field sp match-idx) -1)])
                   (when (>= mi 0)
                     (set! hits (+ hits 1))
                     (when (< mi 64)
@@ -2746,66 +2658,56 @@
         [op  (bytes-lit "[")]
         [cl  (bytes-lit "]")]
         [el  (bytes-lit "...")])
-    (let ([hi (bytes-with-slice #:types (Bytes) txt
-                (lambda ([ts : (Ref (Slice u8 tn))] [tn : u64])
-                  (bytes-with-slice #:types (Bytes) qry
-                    (lambda ([qs : (Ref (Slice u8 qn))] [qn : u64])
-                      (fts-highlight ts tn qs qn FTS_STEM_PORTER op cl)))))]
+    (let ([hi (let-view ([(ts tn) (bytes-slice txt)]
+                         [(qs qn) (bytes-slice qry)])
+                (fts-highlight ts tn qs qn FTS_STEM_PORTER op cl))]
           [exp (bytes-lit "Copy-on-write [MVCC] databases support concurrent writers and instant [branching].")]
-          [sn (bytes-with-slice #:types (Bytes) txt
-                (lambda ([ts : (Ref (Slice u8 tn))] [tn : u64])
-                  (bytes-with-slice #:types (Bytes) qry
-                    (lambda ([qs : (Ref (Slice u8 qn))] [qn : u64])
-                      (fts-snippet ts tn qs qn FTS_STEM_PORTER op cl el 4)))))])
+          [sn (let-view ([(ts tn) (bytes-slice txt)]
+                         [(qs qn) (bytes-slice qry)])
+                (fts-snippet ts tn qs qn FTS_STEM_PORTER op cl el 4))])
       (and (bytes-eq hi exp)
            (> (bytes-len sn) 0)))))
 
 (define-fn (fts-test-kbtree-insert [tr0 : (Shared KBNode)] [rid : i64]
                                    [title : (Ref Bytes)] [body : (Ref Bytes)]) -> (Shared KBNode)
   (let ([b (fts-doc-builder-new FTS_STEM_PORTER)])
-    (bytes-with-slice #:types (Unit) title
-      (lambda ([s : (Ref (Slice u8 n))] [n : u64])
-        (fts-doc-builder-add-col! b 0 s n)))
-    (bytes-with-slice #:types (Unit) body
-      (lambda ([s : (Ref (Slice u8 n))] [n : u64])
-        (fts-doc-builder-add-col! b 1 s n)))
+    (let-view ([(s n) (bytes-slice title)])
+      (fts-doc-builder-add-col! b 0 s n))
+    (let-view ([(s n) (bytes-slice body)])
+      (fts-doc-builder-add-col! b 1 s n))
     (let* ([doc (fts-doc-builder-finish b)]
            [dl  (field doc doc-len)]
            [eb  (bytes-empty)])
       (var [tr : (Shared KBNode) (kbtree-put-ref tr0 (fts-encode-doclen-key rid) (zext i64 dl) eb 1)])
-      (with-view ([ts (field doc terms)])
-        (vec-with-slice #:types (FtsDocTerm Unit) ts
-          (lambda ([s : (Ref (Slice FtsDocTerm n))] [n : u64])
-            (loop ([i : u64 0]) #:invariant (<= i n)
-              (when (< i n)
-                (with-view ([dt s -> (slice-at i)]
-                            [tb dt -> term])
-                  (let ([key (fts-encode-posting-key tb rid)]
-                        [pay (fts-pack-payload (field dt tf) (field dt col-mask) dl)])
-                    (set! tr (kbtree-put-ref tr key pay eb 1))))
-                (recur (+! i 1)))))))
+      (let-view ([ts (field doc terms)]
+                 [(s n) (vec-slice ts)])
+        (loop ([i : u64 0]) #:invariant (<= i n)
+          (when (< i n)
+            (with-view ([dt s -> (slice-at i)]
+                        [tb dt -> term])
+              (let ([key (fts-encode-posting-key tb rid)]
+                    [pay (fts-pack-payload (field dt tf) (field dt col-mask) dl)])
+                (set! tr (kbtree-put-ref tr key pay eb 1))))
+            (recur (+! i 1)))))
       tr)))
 
 (define-fn (fts-test-kbtree-delete [tr0 : (Shared KBNode)] [rid : i64]
                                    [title : (Ref Bytes)] [body : (Ref Bytes)]) -> (Shared KBNode)
   (let ([b (fts-doc-builder-new FTS_STEM_PORTER)])
-    (bytes-with-slice #:types (Unit) title
-      (lambda ([s : (Ref (Slice u8 n))] [n : u64])
-        (fts-doc-builder-add-col! b 0 s n)))
-    (bytes-with-slice #:types (Unit) body
-      (lambda ([s : (Ref (Slice u8 n))] [n : u64])
-        (fts-doc-builder-add-col! b 1 s n)))
+    (let-view ([(s n) (bytes-slice title)])
+      (fts-doc-builder-add-col! b 0 s n))
+    (let-view ([(s n) (bytes-slice body)])
+      (fts-doc-builder-add-col! b 1 s n))
     (let ([doc (fts-doc-builder-finish b)])
       (var [tr : (Shared KBNode) (kbtree-delete tr0 (fts-encode-doclen-key rid) 2)])
-      (with-view ([ts (field doc terms)])
-        (vec-with-slice #:types (FtsDocTerm Unit) ts
-          (lambda ([s : (Ref (Slice FtsDocTerm n))] [n : u64])
-            (loop ([i : u64 0]) #:invariant (<= i n)
-              (when (< i n)
-                (with-view ([dt s -> (slice-at i)]
-                            [tb dt -> term])
-                  (set! tr (kbtree-delete tr (fts-encode-posting-key tb rid) 2)))
-                (recur (+! i 1)))))))
+      (let-view ([ts (field doc terms)]
+                 [(s n) (vec-slice ts)])
+        (loop ([i : u64 0]) #:invariant (<= i n)
+          (when (< i n)
+            (with-view ([dt s -> (slice-at i)]
+                        [tb dt -> term])
+              (set! tr (kbtree-delete tr (fts-encode-posting-key tb rid) 2)))
+            (recur (+! i 1)))))
       tr)))
 
 (define-fn (fts-test-search-kbtree [tr : (Ref (Shared KBNode))]
@@ -2875,57 +2777,46 @@
     (let* ([opts (fts-search-opts-default FTS_STEM_PORTER 10)]
            ;; Query 1: "mvcc" -> doc 3 (tf=3) should outrank doc 1 (tf=2)
            [q1s  (bytes-lit "mvcc")]
-           [q1   (bytes-with-slice #:types (FtsQuery) q1s
-                   (lambda ([s : (Ref (Slice u8 n))] [n : u64])
-                     (fts-parse-query s n cols FTS_STEM_PORTER)))]
+           [q1   (let-view ([(s n) (bytes-slice q1s)])
+                   (fts-parse-query s n cols FTS_STEM_PORTER))]
            [r1   (fts-test-search-kbtree tr3 q1 opts)]
            [n1   (with-view ([h (field r1 hits)]) (vec-len h))]
            [top1 (with-view ([h (field r1 hits)])
-                   (vec-with-ref #:types (FtsHit i64) h 0
-                     (lambda ([x : (Ref FtsHit)]) (field x rowid)) -1))]
+                   (if-let ([(Some x) (vec-get h 0)]) (field x rowid) -1))]
            [sec1 (with-view ([h (field r1 hits)])
-                   (vec-with-ref #:types (FtsHit i64) h 1
-                     (lambda ([x : (Ref FtsHit)]) (field x rowid)) -1))]
+                   (if-let ([(Some x) (vec-get h 1)]) (field x rowid) -1))]
            ;; Query 2: column filter `title:mvcc` -> only doc 1
            [q2s  (bytes-lit "title:mvcc")]
-           [q2   (bytes-with-slice #:types (FtsQuery) q2s
-                   (lambda ([s : (Ref (Slice u8 n))] [n : u64])
-                     (fts-parse-query s n cols FTS_STEM_PORTER)))]
+           [q2   (let-view ([(s n) (bytes-slice q2s)])
+                   (fts-parse-query s n cols FTS_STEM_PORTER))]
            [r2   (fts-test-search-kbtree tr3 q2 opts)]
            [n2   (with-view ([h (field r2 hits)]) (vec-len h))]
            [top2 (with-view ([h (field r2 hits)])
-                   (vec-with-ref #:types (FtsHit i64) h 0
-                     (lambda ([x : (Ref FtsHit)]) (field x rowid)) -1))]
+                   (if-let ([(Some x) (vec-get h 0)]) (field x rowid) -1))]
            ;; Query 3: prefix + NOT `branch* NOT vector` -> only doc 3
            [q3s  (bytes-lit "branch* NOT vector")]
-           [q3   (bytes-with-slice #:types (FtsQuery) q3s
-                   (lambda ([s : (Ref (Slice u8 n))] [n : u64])
-                     (fts-parse-query s n cols FTS_STEM_PORTER)))]
+           [q3   (let-view ([(s n) (bytes-slice q3s)])
+                   (fts-parse-query s n cols FTS_STEM_PORTER))]
            [r3   (fts-test-search-kbtree tr3 q3 opts)]
            [n3   (with-view ([h (field r3 hits)]) (vec-len h))]
            [top3 (with-view ([h (field r3 hits)])
-                   (vec-with-ref #:types (FtsHit i64) h 0
-                     (lambda ([x : (Ref FtsHit)]) (field x rowid)) -1))]
+                   (if-let ([(Some x) (vec-get h 0)]) (field x rowid) -1))]
            ;; Query 4: phrase `"copy on write"` -> matches b1, not b2
            [q4s  (bytes-lit "\"copy on write\"")]
-           [q4   (bytes-with-slice #:types (FtsQuery) q4s
-                   (lambda ([s : (Ref (Slice u8 n))] [n : u64])
-                     (fts-parse-query s n cols FTS_STEM_PORTER)))]
-           [p-ok1 (with-view ([pts (field q4 phrase-terms)])
-                    (bytes-with-slice #:types (bool) b1
-                      (lambda ([s : (Ref (Slice u8 n))] [n : u64])
-                        (fts-text-matches-phrase? s n pts 0 3 FTS_STEM_PORTER))))]
-           [p-ok2 (with-view ([pts (field q4 phrase-terms)])
-                    (bytes-with-slice #:types (bool) b2
-                      (lambda ([s : (Ref (Slice u8 n))] [n : u64])
-                        (fts-text-matches-phrase? s n pts 0 3 FTS_STEM_PORTER))))]
+           [q4   (let-view ([(s n) (bytes-slice q4s)])
+                   (fts-parse-query s n cols FTS_STEM_PORTER))]
+           [p-ok1 (let-view ([pts (field q4 phrase-terms)]
+                             [(s n) (bytes-slice b1)])
+                    (fts-text-matches-phrase? s n pts 0 3 FTS_STEM_PORTER))]
+           [p-ok2 (let-view ([pts (field q4 phrase-terms)]
+                             [(s n) (bytes-slice b2)])
+                    (fts-text-matches-phrase? s n pts 0 3 FTS_STEM_PORTER))]
            ;; Delete doc 3 and re-query "mvcc" -> only doc 1 remains
            [tr4  (fts-test-kbtree-delete tr3 3 t3 b3)]
            [r4   (fts-test-search-kbtree tr4 q1 opts)]
            [n4   (with-view ([h (field r4 hits)]) (vec-len h))]
            [top4 (with-view ([h (field r4 hits)])
-                   (vec-with-ref #:types (FtsHit i64) h 0
-                     (lambda ([x : (Ref FtsHit)]) (field x rowid)) -1))])
+                   (if-let ([(Some x) (vec-get h 0)]) (field x rowid) -1))])
       (and (= n1 2) (= top1 3) (= sec1 1)
            (= n2 1) (= top2 1)
            (= n3 1) (= top3 3)
@@ -2991,10 +2882,8 @@
     (let ([nb (vec-len out-keys)])
       (let ([tr1 (loop ([i : u64 0] [tr : (Shared KBNode) tr0]) #:invariant (<= i nb)
                    (if (< i nb)
-                       (let ([k (vec-with-ref #:types (Bytes Bytes) out-keys i
-                                  (lambda ([b : (Ref Bytes)]) (bytes-clone b)) (bytes-empty))]
-                             [p (vec-with-ref #:types (i64 i64) out-pays i
-                                  (lambda ([r : (Ref i64)]) (deref r)) 0)])
+                       (let ([k (if-let ([(Some b) (vec-get out-keys i)]) (bytes-clone b) (bytes-empty))]
+                             [p (if-let ([(Some r) (vec-get out-pays i)]) (deref r) 0)])
                          (recur (+ i 1) (kbtree-put-ref tr k p eb 1)))
                        tr))])
         (if (and (> nb 0) has-any)
@@ -3006,14 +2895,15 @@
       #f
       (loop ([i : u64 0]) #:invariant (<= i k)
         (if (< i k)
-            (let ([ra (vec-with-ref #:types (FtsHit i64) a i (lambda ([x : (Ref FtsHit)]) (field x rowid)) -1)]
-                  [rb (vec-with-ref #:types (FtsHit i64) b i (lambda ([x : (Ref FtsHit)]) (field x rowid)) -2)]
-                  [sa (vec-with-ref #:types (FtsHit f64) a i (lambda ([x : (Ref FtsHit)]) (field x score)) 0.0)]
-                  [sb (vec-with-ref #:types (FtsHit f64) b i (lambda ([x : (Ref FtsHit)]) (field x score)) 1.0)])
-              (let ([diff (f- sa sb)])
-                (if (and (= ra rb) (f> diff -1e-12) (f< diff 1e-12))
-                    (recur (+! i 1))
-                    #f)))
+            (if-let ([(Some xa) (vec-get a i)])
+              (if-let ([(Some xb) (vec-get b i)])
+                (let ([diff (f- (field xa score) (field xb score))])
+                  (if (and (= (field xa rowid) (field xb rowid))
+                           (f> diff -1e-12) (f< diff 1e-12))
+                      (recur (+! i 1))
+                      #f))
+                #f)
+              #f)
             #t))))
 
 (define-test fts-wand-block-skip-exact-parity
@@ -3036,11 +2926,9 @@
            ;; Build 0x03 WAND blocks (10 blocks for `common`, 10 blocks for `alpha`)
            [tr1 (fts-test-optimize-wand-kbtree tr0)]
            [q1s (bytes-lit "common")]
-           [q1  (bytes-with-slice #:types (FtsQuery) q1s
-                  (lambda ([s : (Ref (Slice u8 n))] [n : u64]) (fts-parse-query s n cols FTS_STEM_PORTER)))]
+           [q1  (let-view ([(s n) (bytes-slice q1s)]) (fts-parse-query s n cols FTS_STEM_PORTER))]
            [q2s (bytes-lit "common OR alpha")]
-           [q2  (bytes-with-slice #:types (FtsQuery) q2s
-                  (lambda ([s : (Ref (Slice u8 n))] [n : u64]) (fts-parse-query s n cols FTS_STEM_PORTER)))]
+           [q2  (let-view ([(s n) (bytes-slice q2s)]) (fts-parse-query s n cols FTS_STEM_PORTER))]
            [opts-wand (fts-search-opts-default FTS_STEM_PORTER 5)]
            [opts-full (fts-search-opts-default FTS_STEM_PORTER 0)]
            [r1w (fts-test-search-kbtree tr1 q1 opts-wand)]
@@ -3065,11 +2953,9 @@
              [eq3 (with-view ([hw r3w -> hits] [hf r3f -> hits])
                     (fts-test-hits-prefix-eq? hw hf 5))]
              [top3 (with-view ([hw r3w -> hits])
-                     (vec-with-ref #:types (FtsHit i64) hw 0
-                       (lambda ([x : (Ref FtsHit)]) (field x rowid)) -1))]
+                     (if-let ([(Some x) (vec-get hw 0)]) (field x rowid) -1))]
              [sec3 (with-view ([hw r3w -> hits])
-                     (vec-with-ref #:types (FtsHit i64) hw 1
-                       (lambda ([x : (Ref FtsHit)]) (field x rowid)) -1))])
+                     (if-let ([(Some x) (vec-get hw 1)]) (field x rowid) -1))])
         (and eq1 eq2 eq3
              (>= sk1 5)
              (>= sk2 4)
@@ -3078,16 +2964,13 @@
 
 (define-test fts-code-tokenizer-and-search
   (let* ([src (bytes-lit "parseHTTPRequest_v2 sqlite/engine/vec.brk std::vec::Vec kbtree_scan_range")]
-         [out (bytes-with-slice #:types (Bytes) src
-                (lambda ([s : (Ref (Slice u8 n))] [n : u64])
-                  (fts-tokens-string s n FTS_STEM_CODE)))]
+         [out (let-view ([(s n) (bytes-slice src)])
+                (fts-tokens-string s n FTS_STEM_CODE))]
          [exp (bytes-lit "parsehttprequest_v2 parse http request v2 sqlite engine vec brk std vec vec kbtree_scan_range kbtree scan range")]
          [hi-q (bytes-lit "http kbtree_scan*")]
-         [hi   (bytes-with-slice #:types (Bytes) src
-                 (lambda ([s : (Ref (Slice u8 n))] [n : u64])
-                   (bytes-with-slice #:types (Bytes) hi-q
-                     (lambda ([qs : (Ref (Slice u8 qn))] [qn : u64])
-                       (fts-highlight s n qs qn FTS_STEM_CODE (bytes-lit "[") (bytes-lit "]"))))))]
+         [hi   (let-view ([(s n) (bytes-slice src)]
+                          [(qs qn) (bytes-slice hi-q)])
+                 (fts-highlight s n qs qn FTS_STEM_CODE (bytes-lit "[") (bytes-lit "]")))]
          [hi-exp (bytes-lit "[parseHTTPRequest_v2] sqlite/engine/vec.brk std::vec::Vec [kbtree_scan_range]")])
     (and (bytes-eq out exp)
          (bytes-eq hi hi-exp))))

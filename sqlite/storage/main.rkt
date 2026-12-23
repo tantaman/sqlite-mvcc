@@ -5,6 +5,10 @@
   (deps bedrock/std sqlite/common sqlite/format)
   (cone-excludes sqlite/s3 sqlite/json sqlite/grammar sqlite/search sqlite/ext sqlite/runtime sqlite/sql-core sqlite/sql-rows sqlite/sql-search sqlite/sql-plan sqlite/sql-exec sqlite/sql-write sqlite/sql-branch sqlite/sql-repl sqlite/rt sqlite/ext-abi sqlite daemon)
   (unsafe (allow "storage-io.rkt"))
+  (effects (allow
+    Corrupt DiskIO FsClose FsFsync FsOpen FsPread FsPwrite FsSize FsTruncate ReplayDelta
+    SqliteFormat Suspend SuspendWait))
+  (import-c (allow ("storage-io.rkt" "sqlite_io_*" "sqlite_shm_*" "sqlite_obj_*" "sqlite_os_backoff" "sqlite_thread_stripe")))
   (exports
     (from "btree.rkt"
       Track TrackRange EmitKv EmitValSpan EmitKvSpan ScanKvSpan LoadBNode StoreBPage

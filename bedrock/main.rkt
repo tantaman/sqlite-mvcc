@@ -21,7 +21,9 @@
  for-syntax for-template for-label for-meta
  quote submod
  begin begin-for-syntax
- define-syntax define-syntaxes
+ define-syntax define-syntaxes define-syntax-rule let-syntax
+ ...
+ (for-syntax syntax-rules ... _)
  module module+ module*
 
  ;; Standard forms shared with racket/base (intercepted by surface-parse in bedrock bodies,
@@ -53,14 +55,14 @@
 
  ;; Kernel control, view, and concurrency forms
  var return while break continue
- let-view with-view use-view for-index for-slice for-vec loop recur perform handle match switch if-let when-let
+ let-view with-view use-view for-index for-slice for-vec loop recur perform handle match switch if-let when-let let-else try? try-or
  dispatch tail-dispatch tail-call
  static-ref tls-get tls-set!
  cfn-null cfn-null? cfn-ref
  defer assert ignore with-arena with-epoch on @ sizeof
 
  ;; Struct, array, slice, and view operations
- field set-field! replace-field!
+ field set-field! replace-field! destruct-struct
  array-make array-repeat array-ref array-set!
  slice-ref slice-set!
  slice-at sub-slice split-at array-slice slice-lit box-deref shared-deref in-deref
@@ -108,12 +110,12 @@
   -> :
   Suspend SuspendWait
   var return while break continue
-  let-view use-view for-index loop recur perform handle match switch
+  let-view use-view for-index loop recur perform handle match switch let-else try? try-or
   dispatch tail-dispatch tail-call
   static-ref tls-get tls-set!
   cfn-null cfn-null? cfn-ref
   defer assert ignore with-arena with-epoch on @ sizeof
-  field set-field! replace-field!
+  field set-field! replace-field! destruct-struct
   array-make array-repeat array-ref array-set!
   slice-ref slice-set!
   slice-at sub-slice split-at array-slice slice-lit box-deref shared-deref in-deref
@@ -337,9 +339,15 @@
       [else (values '() (cdr lst))]))
   (unless (= (length rest) 3)
     (raise-syntax-error 'if-let "expected `(if-let [#:ref|#:mut] (pat expr) then else)`" stx))
-  (define bind (syntax->list (car rest)))
-  (unless (and bind (= (length bind) 2))
-    (raise-syntax-error 'if-let "expected `(pat expr)` binding" stx (car rest)))
+  (define raw-bind (syntax->list (car rest)))
+  (define bind
+    (cond
+      [(and raw-bind (= (length raw-bind) 2)) raw-bind]
+      [(and raw-bind (= (length raw-bind) 1)
+            (let ([inner (syntax->list (car raw-bind))])
+              (and inner (= (length inner) 2))))
+       (syntax->list (car raw-bind))]
+      [else (raise-syntax-error 'if-let "expected `(pat expr)` or `([pat expr])` binding" stx (car rest))]))
   (quasisyntax/loc stx
     (match #,@mode-stxs #,(cadr bind)
       [#,(car bind) #,(cadr rest)]
@@ -357,9 +365,15 @@
       [else (values '() (cdr lst))]))
   (unless (>= (length rest) 2)
     (raise-syntax-error 'when-let "expected `(when-let [#:ref|#:mut] (pat expr) body ...)`" stx))
-  (define bind (syntax->list (car rest)))
-  (unless (and bind (= (length bind) 2))
-    (raise-syntax-error 'when-let "expected `(pat expr)` binding" stx (car rest)))
+  (define raw-bind (syntax->list (car rest)))
+  (define bind
+    (cond
+      [(and raw-bind (= (length raw-bind) 2)) raw-bind]
+      [(and raw-bind (= (length raw-bind) 1)
+            (let ([inner (syntax->list (car raw-bind))])
+              (and inner (= (length inner) 2))))
+       (syntax->list (car raw-bind))]
+      [else (raise-syntax-error 'when-let "expected `(pat expr)` or `([pat expr])` binding" stx (car rest))]))
   (quasisyntax/loc stx
     (match #,@mode-stxs #,(cadr bind)
       [#,(car bind) #,@(cdr rest) (void)]

@@ -7,7 +7,7 @@
 //! escapes, and quote `'x`.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Loc {
@@ -18,8 +18,9 @@ pub struct Loc {
 
 impl Loc {
     pub fn unknown() -> Self {
+        static UNKNOWN: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("<unknown>"));
         Self {
-            file: Arc::from("<unknown>"),
+            file: Arc::clone(&UNKNOWN),
             line: 0,
             col: 0,
         }
@@ -40,6 +41,8 @@ impl fmt::Display for Loc {
 pub enum SExprKind {
     List(Vec<SExpr>),
     Symbol(String),
+    /// Hygienically pre-resolved symbol emitted by native macro expansion from a defining module.
+    ResolvedSym(String, crate::macros::DefRef),
     Keyword(String), // without leading "#:"
     Int(i128),
     Float(f64),
@@ -62,7 +65,7 @@ pub struct SExpr {
 impl SExpr {
     pub fn as_sym(&self) -> Option<&str> {
         match &self.kind {
-            SExprKind::Symbol(s) => Some(s.as_str()),
+            SExprKind::Symbol(s) | SExprKind::ResolvedSym(s, _) => Some(s.as_str()),
             _ => None,
         }
     }
@@ -104,7 +107,7 @@ impl SExpr {
                     "()".to_string()
                 }
             }
-            SExprKind::Symbol(s) => s.clone(),
+            SExprKind::Symbol(s) | SExprKind::ResolvedSym(s, _) => s.clone(),
             SExprKind::Keyword(k) => format!("#:{}", k),
             SExprKind::Int(n) => n.to_string(),
             SExprKind::Float(v) => v.to_string(),
@@ -123,8 +126,14 @@ pub struct ParsedFile {
 }
 
 pub fn parse_file(file: &str, src: &str) -> Result<ParsedFile, String> {
-    let mut p = Parser::new(file, src);
-    p.parse_all()
+    Parser::new(file, src).parse_all(Parser::parse_expr)
+}
+
+/// Like `parse_file`, but keeps only what says how modules depend on each other: `require`,
+/// `provide`, `begin` and `package` forms in full, the first two elements of a syntax
+/// definition, and the head of any other form. Accepts and rejects the same files.
+pub fn parse_file_outline(file: &str, src: &str) -> Result<ParsedFile, String> {
+    Parser::new(file, src).parse_all(Parser::parse_form_outline)
 }
 
 struct Parser<'a> {
@@ -233,7 +242,10 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_all(&mut self) -> Result<ParsedFile, String> {
+    fn parse_all(
+        &mut self,
+        parse_form: fn(&mut Self) -> Result<SExpr, String>,
+    ) -> Result<ParsedFile, String> {
         // Optional `#lang <name>` at start of file (after leading whitespace/comments)
         self.skip_ws_and_comments()?;
         let mut lang = None;
@@ -278,9 +290,158 @@ impl<'a> Parser<'a> {
             if self.peek().is_none() {
                 break;
             }
-            forms.push(self.parse_expr()?);
+            forms.push(parse_form(self)?);
         }
         Ok(ParsedFile { lang, forms })
+    }
+
+    fn parse_form_outline(&mut self) -> Result<SExpr, String> {
+        let start = (self.pos, self.line, self.col);
+        let rewind = |p: &mut Self| (p.pos, p.line, p.col) = start;
+        let loc = self.loc();
+        let head = self.peek_list_head();
+        let is_syntax = matches!(
+            head,
+            "define-syntaxes" | "define-for-syntax" | "begin-for-syntax"
+        );
+        if matches!(
+            head,
+            "" | "require"
+                | "provide"
+                | "begin"
+                | "package"
+                | "define-syntax"
+                | "define-syntax-rule"
+        ) {
+            return self.parse_expr();
+        }
+        let mut items = vec![SExpr {
+            kind: SExprKind::Symbol(head.to_string()),
+            loc: loc.clone(),
+        }];
+        if is_syntax {
+            self.bump();
+            if self.parse_expr().is_ok() {
+                items.extend(self.parse_expr());
+            }
+            rewind(self);
+        }
+        if self.skip_list() {
+            let kind = SExprKind::List(items);
+            Ok(SExpr { kind, loc })
+        } else {
+            self.parse_expr()
+        }
+    }
+
+    /// The symbol that starts the list here, or "" for anything less plain.
+    fn peek_list_head(&self) -> &'a str {
+        if !matches!(self.peek(), Some(b'(' | b'[' | b'{')) {
+            return "";
+        }
+        let rest = self.src[self.pos + 1..].trim_ascii_start();
+        let len = rest.bytes().position(is_delim).unwrap_or(rest.len());
+        let head = &rest[..len];
+        if head.starts_with(|c: char| c.is_ascii_alphabetic()) && !head.contains('|') {
+            head
+        } else {
+            ""
+        }
+    }
+
+    /// Step over the list here without building it. Where that takes more than counting
+    /// brackets and plain tokens, returns false without moving, and `parse_expr` must decide.
+    fn skip_list(&mut self) -> bool {
+        let b = self.bytes;
+        let at = |i: usize| b.get(i).copied().unwrap_or(b' ');
+        let token_end = |i: usize| b[i..].iter().position(|&c| is_delim(c)).map_or(b.len(), |n| i + n);
+        let mut open: Vec<u8> = Vec::new();
+        // After a quote or another prefix, which needs a datum.
+        let mut prefixed = false;
+        let mut i = self.pos;
+        while i < b.len() {
+            let c = b[i];
+            if c.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            let mut datum = true;
+            match c {
+                b';' => {
+                    i = b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |n| i + n);
+                    continue;
+                }
+                b'(' => open.push(b')'),
+                b'[' => open.push(b']'),
+                b'{' => open.push(b'}'),
+                b')' | b']' | b'}' => {
+                    if prefixed || open.pop() != Some(c) {
+                        return false;
+                    }
+                    if open.is_empty() {
+                        self.advance_to(i + 1);
+                        return true;
+                    }
+                }
+                b'"' => match skip_plain_string(b, i) {
+                    Some(end) => i = end - 1,
+                    None => return false,
+                },
+                b'\'' | b'`' => datum = false,
+                b',' => {
+                    datum = false;
+                    i += usize::from(at(i + 1) == b'@');
+                }
+                b'#' => match at(i + 1) {
+                    b':' if !is_delim(at(i + 2)) => i = token_end(i) - 1,
+                    b't' | b'f' if is_delim(at(i + 2)) => i += 1,
+                    b'x' => {
+                        let end = token_end(i);
+                        let digits = &b[i + 2..end];
+                        if !(1..=31).contains(&digits.len())
+                            || !digits.iter().all(u8::is_ascii_hexdigit)
+                        {
+                            return false;
+                        }
+                        i = end - 1;
+                    }
+                    b'\\' if at(i + 2).is_ascii() && is_delim(at(i + 3)) && i + 2 < b.len() => i += 2,
+                    b'"' => match skip_plain_string(b, i + 1) {
+                        Some(end) => i = end - 1,
+                        None => return false,
+                    },
+                    b'\'' | b'`' => {
+                        datum = false;
+                        i += 1;
+                    }
+                    b',' => {
+                        datum = false;
+                        i += 1 + usize::from(at(i + 2) == b'@');
+                    }
+                    _ => return false,
+                },
+                _ => {
+                    let end = token_end(i);
+                    if b[i..end] == *b"." || b[i..end].contains(&b'|') {
+                        return false;
+                    }
+                    i = end - 1;
+                }
+            }
+            prefixed = !datum;
+            i += 1;
+        }
+        false
+    }
+
+    fn advance_to(&mut self, end: usize) {
+        let passed = &self.bytes[self.pos..end];
+        self.line += passed.iter().filter(|&&c| c == b'\n').count() as u32;
+        match passed.iter().rposition(|&c| c == b'\n') {
+            Some(newline) => self.col = (passed.len() - newline) as u32,
+            None => self.col += passed.len() as u32,
+        }
+        self.pos = end;
     }
 
     fn parse_expr(&mut self) -> Result<SExpr, String> {
@@ -962,6 +1123,22 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// The end of the string or byte string whose opening quote is at `start`, or None if it is
+/// unterminated or has more than the common escapes.
+fn skip_plain_string(b: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    loop {
+        match b.get(i)? {
+            b'"' => return Some(i + 1),
+            b'\\' => match b.get(i + 1)? {
+                b'n' | b'r' | b't' | b'\\' | b'"' | b'\'' | b'\n' => i += 2,
+                _ => return None,
+            },
+            _ => i += 1,
+        }
+    }
+}
+
 fn is_delim(b: u8) -> bool {
     b.is_ascii_whitespace()
         || matches!(
@@ -1023,4 +1200,92 @@ fn looks_like_float(tok: &str) -> bool {
         return false;
     }
     rest.iter().any(|&b| b == b'.' || b == b'e' || b == b'E')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn describe(e: &SExpr) -> String {
+        format!("{:?}", e)
+    }
+
+    /// Checks an outline against the full parse of the same text.
+    fn check_outline(name: &str, src: &str) {
+        let (full, outline) = match (parse_file(name, src), parse_file_outline(name, src)) {
+            (Ok(full), Ok(outline)) => (full, outline),
+            (Err(full), Err(outline)) => return assert_eq!(full, outline, "{name}"),
+            (full, outline) => panic!("{name}: full {:?}, outline {:?}", full.err(), outline.err()),
+        };
+        assert_eq!(full.lang, outline.lang, "{name}");
+        assert_eq!(full.forms.len(), outline.forms.len(), "{name}");
+        for (f, o) in full.forms.iter().zip(&outline.forms) {
+            assert_eq!(f.loc, o.loc, "{name}");
+            let (Some(fs), Some(os)) = (f.as_list(), o.as_list()) else {
+                assert_eq!(describe(f), describe(o), "{name}");
+                continue;
+            };
+            let head = fs.first().and_then(SExpr::as_sym);
+            assert_eq!(head, os.first().and_then(SExpr::as_sym), "{name}: {}", f.loc);
+            match head {
+                Some("require" | "provide" | "begin" | "package") | None => {
+                    assert_eq!(describe(f), describe(o), "{name}")
+                }
+                Some(h) if h.contains("syntax") && h != "define-syntax-parameter" => {
+                    assert_eq!(fs.get(1).map(describe), os.get(1).map(describe), "{name}: {}", f.loc)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn rkt_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if path.is_dir() && !name.starts_with('.') && name != "target" && name != "compiled" {
+                rkt_files(&path, out);
+            } else if name.ends_with(".rkt") {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn outline_agrees_with_full_parse_on_every_source_file() {
+        let mut files = Vec::new();
+        rkt_files(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap(), &mut files);
+        assert!(files.len() > 100);
+        for f in files {
+            if let Ok(src) = std::fs::read_to_string(&f) {
+                check_outline(&f.to_string_lossy(), &src);
+            }
+        }
+    }
+
+    #[test]
+    fn outline_agrees_with_full_parse_on_edge_cases() {
+        let forms = [
+            "(f 'a `(b ,c ,@d) #'e #`(g #,h #,@i))",
+            "(f ')", "(f #')", "(f ,)", "(f ,@)", "(f '; c\n a)", "(f ' )",
+            "(f . a)", "(f a . b)", "(f a.b ... .5 -1.5e3)",
+            "(f #\\( #\\) #\\; #\\a #\\space #\\\" #\\bogus)", "(f #\\", "(f #\\ )", "(f #\\\u{e9})",
+            "(f \"a(b\\\"]\\n\" #\"x\\0y\" \"\\u41\" \"\\q\")", "(f \"open)", "(f \"\\", "(f \"\\\n\")",
+            "(f #| ( #| nested |# |# a)", "(f #;(skipped]) a)", "(f #;(skipped) a)", "(f ; )\n)",
+            "(f #x1F #xZZ)", "(f #x)", "(f #xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF)", "(f #b101 #o17 #d9 #x-1)",
+            "(f #t #f #true #false #tx)", "(f #:k #:)", "(f #:)", "(f #(1 2) #hash((a . b)) #rx\"(\" #px\"[\")",
+            "(f #<void>)", "(f a|b c|d |(|)", "(f |open)", "(f [a {b}])", "(f [a)]", "(f (a)", "(f))", "[f a]",
+            "(define-syntax (m stx) #'(a))", "(define-syntax-rule (m) .)", "(define-syntax)", "(define-syntaxes (a b) (values))",
+            "(  begin (require \"a.rkt\"))", "(#| c |# require \"a.rkt\")", "(; c\n require \"a.rkt\")",
+            "(|require| \"a.rkt\")", "(require \"a.rkt\" (only-in b/c d))", "()", "(\"s\" a)", "((a) b)", "(#:k a)", "a", "'a", "#;a",
+            "(f \r\n a\n  b) (g)", "(f \u{3bb} \"\u{3bb}\n\") (g)",
+        ];
+        for a in forms {
+            for b in ["", "\n(define-fn (g) -> Unit 1)\n", " (provide z)"] {
+                check_outline("t.rkt", &format!("#lang bedrock\n{a}{b}"));
+                check_outline("t.rkt", &format!("{b}{a}"));
+            }
+        }
+    }
 }

@@ -64,10 +64,11 @@
 (define kernel-expr-heads
   (seteq 'let 'let* 'var 'set! 'return 'if 'when 'unless 'cond 'begin 'void 'lambda
          'let-view 'use-view 'for-index 'loop 'while 'recur 'continue 'break 'perform 'handle 'match 'switch
+         'let-else 'try? 'try-or
          'dispatch 'tail-dispatch 'tail-call
          'static-ref 'tls-get 'tls-set! 'cfn-ref
          'defer 'assert 'ignore 'with-arena 'with-epoch 'sizeof
-         'field 'set-field! 'replace-field!
+         'field 'set-field! 'replace-field! 'destruct-struct
          'array-make 'array-repeat 'array-ref 'array-set!
          'slice-ref 'slice-set!
          'actor-spawn 'actor-send! 'actor-ask!
@@ -404,26 +405,25 @@
                                  (expand-type (cadr rest) ctx))
                            (syntax->datum ty-stx))]
                       [(Fn)
-                       ;; (Fn [#:no-suspend] (param ...) -> ret)
-                       (define-values (no-susp? fn-rest)
-                         (if (and (pair? rest) (kw=? (car rest) '#:no-suspend))
-                             (values #t (cdr rest))
-                             (values #f rest)))
-                       (if (= (length fn-rest) 3)
-                           (let* ([p-stxs (or (syntax->list (car fn-rest)) '())]
-                                  [fn-ctx
-                                   (for/fold ([pc ctx]) ([ps (in-list p-stxs)])
-                                     (define pl (syntax->list ps))
-                                     (if (and pl (= (length pl) 3) (identifier? (car pl)) (sym=? (cadr pl) ':))
-                                         (ectx-bind-local-exact pc (car pl))
-                                         pc))]
-                                  [out-ps
-                                   (for/list ([ps (in-list p-stxs)])
-                                     (expand-param-spec ps fn-ctx))])
-                             (if no-susp?
-                                 (list 'Fn '#:no-suspend out-ps '-> (expand-type (caddr fn-rest) fn-ctx))
-                                 (list 'Fn out-ps '-> (expand-type (caddr fn-rest) fn-ctx))))
-                           (syntax->datum ty-stx))]
+                       ;; (Fn [#:no-suspend] [#:send] (param ...) -> ret)
+                       (let loop ([xs rest] [quals '()])
+                         (cond
+                           [(and (pair? xs) (or (kw=? (car xs) '#:no-suspend)
+                                                (kw=? (car xs) '#:send)))
+                            (loop (cdr xs) (cons (syntax->datum (car xs)) quals))]
+                           [(= (length xs) 3)
+                            (let* ([p-stxs (or (syntax->list (car xs)) '())]
+                                   [fn-ctx
+                                    (for/fold ([pc ctx]) ([ps (in-list p-stxs)])
+                                      (define pl (syntax->list ps))
+                                      (if (and pl (= (length pl) 3) (identifier? (car pl)) (sym=? (cadr pl) ':))
+                                          (ectx-bind-local-exact pc (car pl))
+                                          pc))]
+                                   [out-ps
+                                    (for/list ([ps (in-list p-stxs)])
+                                      (expand-param-spec ps fn-ctx))])
+                              `(Fn ,@(reverse quals) ,out-ps -> ,(expand-type (caddr xs) fn-ctx)))]
+                           [else (syntax->datum ty-stx)]))]
                       [(CFn)
                        ;; (CFn (T1 ...) -> R)
                        (if (= (length rest) 3)
@@ -567,6 +567,58 @@
        (eq? (syntax-e (car lst)) 'use-view)
        (not (ectx-lookup-local ctx (car lst)))))
 
+(define (statement-let-else-form? stx ctx)
+  (define lst (syntax->list stx))
+  (and lst
+       (>= (length lst) 3)
+       (identifier? (car lst))
+       (eq? (syntax-e (car lst)) 'let-else)
+       (not (ectx-lookup-local ctx (car lst)))
+       (let ([rest (if (or (kw=? (cadr lst) '#:ref) (kw=? (cadr lst) '#:mut))
+                       (cddr lst)
+                       (cdr lst))])
+         (= (length rest) 2))))
+
+(define (expand-let-else-form args trailing-stxs ctx stx)
+  (define state (ectx-state ctx))
+  (define-values (mode-kw rest)
+    (cond
+      [(and (pair? args) (kw=? (car args) '#:ref)) (values (list '#:ref) (cdr args))]
+      [(and (pair? args) (kw=? (car args) '#:mut)) (values (list '#:mut) (cdr args))]
+      [else (values '() args)]))
+  (when (< (length rest) 2)
+    (raise-syntax-error 'let-else "expected `([pat expr]) else-expr [body ...]`" stx))
+  (define raw-bind (syntax->list (car rest)))
+  (define bind
+    (cond
+      [(and raw-bind (= (length raw-bind) 2)) raw-bind]
+      [(and raw-bind (= (length raw-bind) 1)
+            (let ([inner (syntax->list (car raw-bind))])
+              (and inner (= (length inner) 2))))
+       (syntax->list (car raw-bind))]
+      [else (raise-syntax-error 'let-else "expected `([pat expr])` or `(pat expr)` binding" stx (car rest))]))
+  (define pat (car bind))
+  (define target-d (expand-expr (cadr bind) ctx))
+  (define else-d (expand-expr (cadr rest) ctx))
+  (define-values (pat-d body-ctx)
+    (cond
+      [(identifier? pat)
+       (record-implicit-dep! pat state)
+       (values (syntax-e pat) ctx)]
+      [else
+       (define pl (syntax->list pat))
+       (define tag-id (car pl))
+       (record-implicit-dep! tag-id state)
+       (define var-ids (cdr pl))
+       (define-values (rev-vars b-ctx)
+         (for/fold ([acc '()] [pc ctx]) ([vid (in-list var-ids)])
+           (define-values (sym pc2) (ectx-bind-local pc vid))
+           (values (cons sym acc) pc2)))
+       (values `(,(syntax-e tag-id) ,@(reverse rev-vars)) b-ctx)]))
+  (define body-stxs (or trailing-stxs (cddr rest)))
+  (define body-ds (if (null? body-stxs) (list '(void)) (expand-body body-stxs body-ctx)))
+  `(let-else ,@mode-kw ([,pat-d ,target-d]) ,else-d ,@body-ds))
+
 (define (desugar-use-view-to-let-view stx body-stxs)
   (define lst (syntax->list stx))
   (define-values (mut? binds)
@@ -684,6 +736,10 @@
           (define rest-stxs (if (null? (cdr es)) (list #'(void)) (cdr es)))
           (define lv-stx (desugar-use-view-to-let-view cur-expanded rest-stxs))
           (append (reverse acc) (list (expand-expr lv-stx ctx)))]
+         [(statement-let-else-form? cur-expanded ctx)
+          (define le-args (cdr (syntax->list cur-expanded)))
+          (define le-form (expand-let-else-form le-args (cdr es) ctx cur-expanded))
+          (append (reverse acc) (list le-form))]
          [(statement-var-form? cur-expanded ctx)
           (define vargs (cdr (syntax->list cur-expanded)))
           (define-values (bs next-ctx) (expand-let-bindings vargs #t ctx))
@@ -1033,6 +1089,13 @@
                 (values (cons sym acc) pc2)))
             `((,(syntax-e tag-id) ,@(reverse rev-vars)) ,@(expand-body (cdr al) a-ctx))])))
      `(match ,@mode-kw ,target-d ,@arms)]
+    [(let-else)
+     (expand-let-else-form args #f ctx stx)]
+    [(try?)
+     (list 'try? (expand-expr (car args) ctx))]
+    [(try-or)
+     (record-implicit-dep! (cadr args) state)
+     (list 'try-or (expand-expr (car args) ctx) (syntax-e (cadr args)))]
     [(switch)
      (define (expand-sw-key kstx)
        (cond
@@ -1105,6 +1168,17 @@
      (list 'field (expand-expr (car args) ctx) (syntax-e (cadr args)))]
     [(set-field! replace-field!)
      (list hsym (expand-expr (car args) ctx) (syntax-e (cadr args)) (expand-expr (caddr args) ctx))]
+    [(destruct-struct)
+     (define pat (syntax->list (car args)))
+     (define sid (car pat))
+     (record-implicit-dep! sid state)
+     (define var-ids (cdr pat))
+     (define target-d (expand-expr (cadr args) ctx))
+     (define-values (rev-vars d-ctx)
+       (for/fold ([acc '()] [pc ctx]) ([vid (in-list var-ids)])
+         (define-values (sym pc2) (ectx-bind-local pc vid))
+         (values (cons sym acc) pc2)))
+     `(destruct-struct (,(syntax-e sid) ,@(reverse rev-vars)) ,target-d ,@(expand-body (cddr args) d-ctx))]
     [(array-make)
      `(array-make ,@(map (lambda (a) (expand-expr a ctx)) args))]
     [(array-repeat)
@@ -1154,7 +1228,12 @@
          (append-map
           (lambda (opt)
             (match opt
-              [(list '#:forall vs) (list '#:forall (map syntax-e vs))]
+              [(list '#:forall vs)
+               (list '#:forall
+                     (for/list ([v (in-list vs)])
+                       (if (identifier? v)
+                           (syntax-e v)
+                           (syntax->datum v))))]
               [(list '#:region rs) (list '#:region (map syntax-e rs))]
               [(list '#:ghost gs)
                (list '#:ghost
@@ -1210,6 +1289,8 @@
          [(kw=? (car xs) '#:drop)
           (record-implicit-dep! (cadr xs) state)
           (loop (cddr xs) (cons (syntax-e (cadr xs)) (cons '#:drop opts)) inv-stx)]
+         [(kw=? (car xs) '#:linear)
+          (loop (cdr xs) (cons '#:linear opts) inv-stx)]
          [(kw=? (car xs) '#:send)
           (loop (cdr xs) (cons '#:send opts) inv-stx)]
          [(kw=? (car xs) '#:static-zero)
@@ -1308,6 +1389,11 @@
           (define es (syntax->list (cadr xs)))
           (for ([e (in-list es)]) (record-implicit-dep! e state))
           (loop (cddr xs) (cons (map syntax-e es) (cons '#:effects clauses)))]
+         [(kw=? (car xs) '#:from)
+          (define ps (or (syntax->list (cadr xs)) '()))
+          (loop (cddr xs)
+                (cons (map (lambda (p) (or (ectx-lookup-local ctx2 p) (syntax-e p))) ps)
+                      (cons '#:from clauses)))]
          [(kw=? (car xs) '#:requires)
           (loop (cddr xs) (cons (expand-ip (cadr xs) ctx2) (cons '#:requires clauses)))]
          [(kw=? (car xs) '#:ensures)
@@ -1316,6 +1402,8 @@
           (loop (cddr xs) (cons (syntax->datum (cadr xs)) (cons '#:inline clauses)))]
          [(kw=? (car xs) '#:cold)
           (loop (cdr xs) (cons '#:cold clauses))]
+         [(kw=? (car xs) '#:no-suspend)
+          (loop (cdr xs) (cons '#:no-suspend clauses))]
          [(kw=? (car xs) '#:cc)
           (loop (cddr xs) (cons (syntax->datum (cadr xs)) (cons '#:cc clauses)))]
          [(kw=? (car xs) '#:target)
@@ -1346,6 +1434,11 @@
           (define es (syntax->list (cadr xs)))
           (for ([e (in-list es)]) (record-implicit-dep! e state))
           (loop (cddr xs) (cons (map syntax-e es) (cons '#:effects clauses)))]
+         [(kw=? (car xs) '#:from)
+          (define ps (or (syntax->list (cadr xs)) '()))
+          (loop (cddr xs)
+                (cons (map (lambda (p) (or (ectx-lookup-local ctx2 p) (syntax-e p))) ps)
+                      (cons '#:from clauses)))]
          [(kw=? (car xs) '#:requires)
           (loop (cddr xs) (cons (expand-ip (cadr xs) ctx3) (cons '#:requires clauses)))]
          [(kw=? (car xs) '#:ensures)
@@ -1354,6 +1447,8 @@
           (loop (cddr xs) (cons (syntax->datum (cadr xs)) (cons '#:inline clauses)))]
          [(kw=? (car xs) '#:cold)
           (loop (cdr xs) (cons '#:cold clauses))]
+         [(kw=? (car xs) '#:no-suspend)
+          (loop (cdr xs) (cons '#:no-suspend clauses))]
          [(kw=? (car xs) '#:cc)
           (loop (cddr xs) (cons (syntax->datum (cadr xs)) (cons '#:cc clauses)))]
          [(kw=? (car xs) '#:target)
@@ -1367,11 +1462,15 @@
        (if (and (>= (length (cddr lst)) 2) (sym=? (caddr lst) '->))
            (values (list '-> (expand-type (cadddr lst) ctx2)) (cddddr lst))
            (values '() (cddr lst))))
-     (define-values (inl-part body-stxs)
-       (if (and (pair? after-ret) (kw=? (car after-ret) '#:inline))
-           (values (list '#:inline (syntax->datum (cadr after-ret))) (cddr after-ret))
-           (values '() after-ret)))
-     `(export-c ,hdr-d ,@ret-part ,@inl-part ,@(expand-body body-stxs ctx2))]
+     (define-values (opts-part body-stxs)
+       (let loop ([xs after-ret] [opts '()])
+         (cond
+           [(and (pair? xs) (kw=? (car xs) '#:inline) (pair? (cdr xs)))
+            (loop (cddr xs) (cons (syntax->datum (cadr xs)) (cons '#:inline opts)))]
+           [(and (pair? xs) (kw=? (car xs) '#:no-suspend))
+            (loop (cdr xs) (cons '#:no-suspend opts))]
+           [else (values (reverse opts) xs)])))
+     `(export-c ,hdr-d ,@ret-part ,@opts-part ,@(expand-body body-stxs ctx2))]
 
     [(import-c)
      ;; Preserve import-c verbatim, just recording implicit deps on effects/types
@@ -1401,12 +1500,16 @@
            (if (and (>= (length (cddr hl)) 2) (sym=? (caddr hl) '->))
                (values (list '-> (expand-type (cadddr hl) hctx2)) (cddddr hl))
                (values '() (cddr hl))))
-         (define-values (eff-part body-stxs)
-           (if (and (>= (length rest0) 2) (kw=? (car rest0) '#:effects))
-               (let ([es (syntax->list (cadr rest0))])
-                 (for ([e (in-list es)]) (record-implicit-dep! e state))
-                 (values (list '#:effects (map syntax-e es)) (cddr rest0)))
-               (values '() rest0)))
+         (define-values (opts-part body-stxs)
+           (let loop ([xs rest0] [opts '()])
+             (cond
+               [(and (pair? xs) (kw=? (car xs) '#:effects) (pair? (cdr xs)))
+                (let ([es (syntax->list (cadr xs))])
+                  (for ([e (in-list es)]) (record-implicit-dep! e state))
+                  (loop (cddr xs) (cons (map syntax-e es) (cons '#:effects opts))))]
+               [(and (pair? xs) (kw=? (car xs) '#:no-suspend))
+                (loop (cdr xs) (cons '#:no-suspend opts))]
+               [else (values (reverse opts) xs)])))
          (define pnames (for/seteq ([p (in-list (cdr hdr-d))] #:when (pair? p)) (car p)))
          (define hctx3
            (let ([p1 (ectx-bind-local-exact hctx2 (datum->syntax msg-id 'self))])
@@ -1414,11 +1517,31 @@
                (if (set-member? pnames fn)
                    pc
                    (ectx-bind-local-exact pc (datum->syntax msg-id fn))))))
-         `(on ,hdr-d ,@ret-part ,@eff-part ,@(expand-body body-stxs hctx3))))
+         `(on ,hdr-d ,@ret-part ,@opts-part ,@(expand-body body-stxs hctx3))))
      `(define-actor ,name ,@fields-d ,@handlers-d)]
 
     [(define-test)
-     `(define-test ,(syntax->datum (cadr lst)) ,@(expand-body (cddr lst) ctx))]
+     (define hdr (cadr lst))
+     (define-values (hdr-d ctx2)
+       (cond
+         [(identifier? hdr) (values (syntax->datum hdr) ctx)]
+         [(syntax->list hdr)
+          => (lambda (hl)
+               (if (> (length hl) 1)
+                   (let-values ([(_name-id hd c2) (expand-fn-header hdr ctx)])
+                     (values hd c2))
+                   (values (syntax->datum hdr) ctx)))]
+         [else (values (syntax->datum hdr) ctx)]))
+     (let loop ([xs (cddr lst)] [clauses '()])
+       (cond
+         [(and (>= (length xs) 2)
+               (or (kw=? (car xs) '#:max-allocs)
+                   (kw=? (car xs) '#:max-bytes)))
+          (loop (cddr xs)
+                (cons (syntax->datum (cadr xs))
+                      (cons (syntax->datum (car xs)) clauses)))]
+         [else
+          `(define-test ,hdr-d ,@(reverse clauses) ,@(expand-body xs ctx2))]))]
 
     [else (syntax->datum stx)]))
 

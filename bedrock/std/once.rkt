@@ -12,7 +12,8 @@
 ;;   - `once-box-with-ref`    : borrow `(Ref T)` if initialized, else return `default`
 ;;   - `once-box-with-mut`    : exclusively borrow `(Mut T)` if initialized, else `default`
 
-(require bedrock/unsafe)
+(require bedrock/unsafe
+         bedrock/std/option)
 
 (provide OnceBox
          once-box-new
@@ -20,7 +21,9 @@
          once-box-set!
          once-box-get-or-init
          once-box-with-ref
-         once-box-with-mut)
+         once-box-with-mut
+         once-box-as-ref
+         once-box-as-mut)
 
 (define-struct OnceBox #:forall (T) #:layout c #:drop once-box-drop #:send #:static-zero
   [ptr : (AtomicPtr T)])
@@ -109,3 +112,29 @@
           (let ([s (slice-from-raw-parts p 1)])
             (let-view #:mut ([r (slice-at s 0)])
               (f r)))))))
+
+;; Non-CPS borrow of `(Ref T)` if initialized, else `(None)` (8-byte niche layout).
+(define-fn (once-box-as-ref #:forall (T) [cell : (Ref (OnceBox T))]) -> (Option (Ref T))
+  #:from (cell)
+  #:inline always
+  (unsafe
+    (let ([p (let-view ([ap (field cell ptr)])
+               (atomic-ptr-load ap #:order acquire))])
+      (if (ptr-null? p)
+          (None)
+          (let ([s (slice-from-raw-parts p 1)])
+            (let-view ([r (slice-at s 0)])
+              (Some r)))))))
+
+;; Non-CPS exclusive borrow of `(Mut T)` if initialized, else `(None)` (8-byte niche layout).
+(define-fn (once-box-as-mut #:forall (T) [cell : (Mut (OnceBox T))]) -> (Option (Mut T))
+  #:from (cell)
+  #:inline always
+  (unsafe
+    (let ([p (let-view ([ap (field cell ptr)])
+               (atomic-ptr-load ap #:order acquire))])
+      (if (ptr-null? p)
+          (None)
+          (let ([s (slice-from-raw-parts p 1)])
+            (let-view #:mut ([r (slice-at s 0)])
+              (Some r)))))))

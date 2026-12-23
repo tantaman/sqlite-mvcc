@@ -26,6 +26,7 @@
 
 (require bedrock/std/vec
          bedrock/std/hashmap
+         bedrock/std/option
          bedrock/std/sync
          bedrock/std/bytes-sugar
          "../format/log-index.rkt"
@@ -991,12 +992,9 @@
   (> (vec-len cv) 0))
 
 (define-fn (cow-vec-opt [cv : (Ref (Vec (Shared CowPager)))]) -> OptCowPager
-  (if (= (vec-len cv) 0)
-      (NoCowPager)
-      (vec-with-ref #:types ((Shared CowPager) OptCowPager) cv 0
-        (lambda ([cp-sh : (Ref (Shared CowPager))])
-          (SomeCowPager (shared-clone cp-sh)))
-        (NoCowPager))))
+  (if-let ([(Some cp-sh) (vec-get cv 0)])
+    (SomeCowPager (shared-clone cp-sh))
+    (NoCowPager)))
 
 (define-fn (cow-vec-clone [cv : (Ref (Vec (Shared CowPager)))]) -> (Vec (Shared CowPager))
   (match (cow-vec-opt cv)
@@ -1004,63 +1002,43 @@
     [(SomeCowPager cp-sh) (cow-vec-some cp-sh)]))
 
 (define-fn (cow-vec-shm [cv : (Ref (Vec (Shared CowPager)))]) -> i64
-  (if (= (vec-len cv) 0)
-      0
-      (vec-with-ref #:types ((Shared CowPager) i64) cv 0
-        (lambda ([cp-sh : (Ref (Shared CowPager))])
-          (let-view ([cp (shared-deref cp-sh)])
-            (cow-pager-shm-handle cp)))
-        0)))
+  (if-let ([(Some cp-sh) (vec-get cv 0)])
+    (let-view ([cp (shared-deref cp-sh)])
+      (cow-pager-shm-handle cp))
+    0))
 
 (define-fn (cow-vec-is-object? [cv : (Ref (Vec (Shared CowPager)))]) -> bool
-  (if (= (vec-len cv) 0)
-      #f
-      (vec-with-ref #:types ((Shared CowPager) bool) cv 0
-        (lambda ([cp-sh : (Ref (Shared CowPager))])
-          (let-view ([cp (shared-deref cp-sh)])
-            (cow-pager-is-object? cp)))
-        #f)))
+  (if-let ([(Some cp-sh) (vec-get cv 0)])
+    (let-view ([cp (shared-deref cp-sh)])
+      (cow-pager-is-object? cp))
+    #f))
 
 (define-fn (cow-vec-read-only? [cv : (Ref (Vec (Shared CowPager)))]) -> bool
-  (if (= (vec-len cv) 0)
-      #f
-      (vec-with-ref #:types ((Shared CowPager) bool) cv 0
-        (lambda ([cp-sh : (Ref (Shared CowPager))])
-          (let-view ([cp (shared-deref cp-sh)])
-            (cow-pager-read-only? cp)))
-        #f)))
+  (if-let ([(Some cp-sh) (vec-get cv 0)])
+    (let-view ([cp (shared-deref cp-sh)])
+      (cow-pager-read-only? cp))
+    #f))
 
 (define-fn (cow-vec-prefetch-page! [cv : (Ref (Vec (Shared CowPager)))] [pid : u64]) -> Unit
-  (when (> (vec-len cv) 0)
-    (let ([_r (vec-with-ref #:types ((Shared CowPager) i32) cv 0
-                (lambda ([cp-sh : (Ref (Shared CowPager))])
-                  (let-view ([cp (shared-deref cp-sh)])
-                    (cow-pager-prefetch-page! cp pid)
-                    0))
-                0)])
-      (void))))
+  (when-let ([(Some cp-sh) (vec-get cv 0)])
+    (let-view ([cp (shared-deref cp-sh)])
+      (cow-pager-prefetch-page! cp pid))))
 
 (define-fn (cow-vec-peek-bnode [cv : (Ref (Vec (Shared CowPager)))]
                                [pid : u64]
                                [txid : u64]) -> OptNode
-  (if (= (vec-len cv) 0)
-      (NoNode)
-      (vec-with-ref #:types ((Shared CowPager) OptNode) cv 0
-        (lambda ([cp-sh : (Ref (Shared CowPager))])
-          (let-view ([cp (shared-deref cp-sh)])
-            (cow-pager-peek-bnode cp pid txid)))
-        (NoNode))))
+  (if-let ([(Some cp-sh) (vec-get cv 0)])
+    (let-view ([cp (shared-deref cp-sh)])
+      (cow-pager-peek-bnode cp pid txid))
+    (NoNode)))
 
 (define-fn (cow-vec-peek-kbnode [cv : (Ref (Vec (Shared CowPager)))]
                                 [pid : u64]
                                 [txid : u64]) -> KOptNode
-  (if (= (vec-len cv) 0)
-      (KNoNode)
-      (vec-with-ref #:types ((Shared CowPager) KOptNode) cv 0
-        (lambda ([cp-sh : (Ref (Shared CowPager))])
-          (let-view ([cp (shared-deref cp-sh)])
-            (cow-pager-peek-kbnode cp pid txid)))
-        (KNoNode))))
+  (if-let ([(Some cp-sh) (vec-get cv 0)])
+    (let-view ([cp (shared-deref cp-sh)])
+      (cow-pager-peek-kbnode cp pid txid))
+    (KNoNode)))
 
 ;; POSIX-only loaders (statically non-suspending so `with-epoch` fast paths keep zero-retain speed).
 (define-fn (cow-pager-load-bnode-posix-safe [cp : (Ref CowPager)]
@@ -1090,77 +1068,62 @@
 (define-fn (cow-vec-load-bnode-posix [cv : (Ref (Vec (Shared CowPager)))]
                                      [pid : u64]
                                      [txid : u64]) -> (Shared BNode)
-  (let ([res (vec-with-ref #:types ((Shared CowPager) OptNode) cv 0
-               (lambda ([cp-sh : (Ref (Shared CowPager))])
-                 (let-view ([cp (shared-deref cp-sh)])
-                   (handle
-                     (SomeNode (cow-pager-load-bnode-posix cp pid txid))
-                     [(PageDiskIO)
-                      (sqlite_io_set_page_err 2)
-                      (NoNode)]
-                     [(Corrupt)
-                      (sqlite_io_set_page_err 1)
-                      (NoNode)])))
-               (NoNode))])
-    (match res
-      [(SomeNode n) n]
-      [(NoNode)     (btree-empty)])))
+  (if-let ([(Some cp-sh) (vec-get cv 0)])
+    (let-view ([cp (shared-deref cp-sh)])
+      (handle
+        (cow-pager-load-bnode-posix cp pid txid)
+        [(PageDiskIO)
+         (sqlite_io_set_page_err 2)
+         (btree-empty)]
+        [(Corrupt)
+         (sqlite_io_set_page_err 1)
+         (btree-empty)]))
+    (btree-empty)))
 
 (define-fn (cow-vec-load-kbnode-posix [cv : (Ref (Vec (Shared CowPager)))]
                                       [pid : u64]
                                       [txid : u64]) -> (Shared KBNode)
-  (let ([res (vec-with-ref #:types ((Shared CowPager) KOptNode) cv 0
-               (lambda ([cp-sh : (Ref (Shared CowPager))])
-                 (let-view ([cp (shared-deref cp-sh)])
-                   (handle
-                     (KSomeNode (cow-pager-load-kbnode-posix cp pid txid))
-                     [(PageDiskIO)
-                      (sqlite_io_set_page_err 2)
-                      (KNoNode)]
-                     [(Corrupt)
-                      (sqlite_io_set_page_err 1)
-                      (KNoNode)])))
-               (KNoNode))])
-    (match res
-      [(KSomeNode n) n]
-      [(KNoNode)     (kbtree-empty)])))
+  (if-let ([(Some cp-sh) (vec-get cv 0)])
+    (let-view ([cp (shared-deref cp-sh)])
+      (handle
+        (cow-pager-load-kbnode-posix cp pid txid)
+        [(PageDiskIO)
+         (sqlite_io_set_page_err 2)
+         (kbtree-empty)]
+        [(Corrupt)
+         (sqlite_io_set_page_err 1)
+         (kbtree-empty)]))
+    (kbtree-empty)))
+
 (define-fn (cow-vec-load-bnode [cv : (Ref (Vec (Shared CowPager)))]
                                [pid : u64]
                                [txid : u64]) -> (Shared BNode)
-  (let ([res (vec-with-ref #:types ((Shared CowPager) OptNode) cv 0
-               (lambda ([cp-sh : (Ref (Shared CowPager))])
-                 (let-view ([cp (shared-deref cp-sh)])
-                   (handle
-                     (SomeNode (cow-pager-load-bnode cp pid txid))
-                     [(PageDiskIO)
-                      (sqlite_io_set_page_err 2)
-                      (NoNode)]
-                     [(Corrupt)
-                      (sqlite_io_set_page_err 1)
-                      (NoNode)])))
-               (NoNode))])
-    (match res
-      [(SomeNode n) n]
-      [(NoNode)     (btree-empty)])))
+  (if-let ([(Some cp-sh) (vec-get cv 0)])
+    (let-view ([cp (shared-deref cp-sh)])
+      (handle
+        (cow-pager-load-bnode cp pid txid)
+        [(PageDiskIO)
+         (sqlite_io_set_page_err 2)
+         (btree-empty)]
+        [(Corrupt)
+         (sqlite_io_set_page_err 1)
+         (btree-empty)]))
+    (btree-empty)))
 
 (define-fn (cow-vec-load-kbnode [cv : (Ref (Vec (Shared CowPager)))]
                                 [pid : u64]
                                 [txid : u64]) -> (Shared KBNode)
-  (let ([res (vec-with-ref #:types ((Shared CowPager) KOptNode) cv 0
-               (lambda ([cp-sh : (Ref (Shared CowPager))])
-                 (let-view ([cp (shared-deref cp-sh)])
-                   (handle
-                     (KSomeNode (cow-pager-load-kbnode cp pid txid))
-                     [(PageDiskIO)
-                      (sqlite_io_set_page_err 2)
-                      (KNoNode)]
-                     [(Corrupt)
-                      (sqlite_io_set_page_err 1)
-                      (KNoNode)])))
-               (KNoNode))])
-    (match res
-      [(KSomeNode n) n]
-      [(KNoNode)     (kbtree-empty)])))
+  (if-let ([(Some cp-sh) (vec-get cv 0)])
+    (let-view ([cp (shared-deref cp-sh)])
+      (handle
+        (cow-pager-load-kbnode cp pid txid)
+        [(PageDiskIO)
+         (sqlite_io_set_page_err 2)
+         (kbtree-empty)]
+        [(Corrupt)
+         (sqlite_io_set_page_err 1)
+         (kbtree-empty)]))
+    (kbtree-empty)))
 
 (define-fn (hash-tx-key [tid : u32] [key : i64]) -> u64
   #:inline always
@@ -1177,29 +1140,26 @@
 (define-fn (write-matches? [ws : (Ref (Vec WriteEntry))] [pos : u64]
                             [tid : u32] [key : i64]) -> bool
   #:inline always
-  (vec-with-ref ws pos
-    (lambda ([e : (Ref WriteEntry)])
-      (and (= (field e table-id) tid) (= (field e key) key)))
+  (if-let ([(Some e) (vec-get ws pos)])
+    (and (= (field e table-id) tid) (= (field e key) key))
     #f))
 
 (define-fn (idx-write-matches? [ws : (Ref (Vec IdxWriteEntry))] [pos : u64]
                                 [iid : u32] [key : (Ref Bytes)]) -> bool
   #:inline always
-  (vec-with-ref ws pos
-    (lambda ([e : (Ref IdxWriteEntry)])
-      (and (= (field e index-id) iid)
-           (let-view ([k (field e key)]) (bytes-eq k key))))
+  (if-let ([(Some e) (vec-get ws pos)])
+    (and (= (field e index-id) iid)
+         (let-view ([k (field e key)]) (bytes-eq k key)))
     #f))
 
 (define-fn (idx-write-matches-span? [ws : (Ref (Vec IdxWriteEntry))] [pos : u64]
                                     [iid : u32] [kbuf : (Ref Bytes)] [koff : u64] [klen : u64]) -> bool
   #:inline always
-  (vec-with-ref ws pos
-    (lambda ([e : (Ref IdxWriteEntry)])
-      (and (= (field e index-id) iid)
-           (let-view ([k (field e key)])
-             (and (= (bytes-len k) klen)
-                  (or (= klen 0) (= (bytes-cmp-sub-vs-bytes kbuf koff klen k 0) 0))))))
+  (if-let ([(Some e) (vec-get ws pos)])
+    (and (= (field e index-id) iid)
+         (let-view ([k (field e key)])
+           (and (= (bytes-len k) klen)
+                (or (= klen 0) (= (bytes-cmp-sub-vs-bytes kbuf koff klen k 0) 0)))))
     #f))
 
 ;; Hash of (index, key without its trailing 8-byte rowid), the form every index key the C API
@@ -1229,10 +1189,10 @@
 
 ;; Dirty-table / dirty-index reference-count helpers
 (define-fn (dirty-count-inc! [m : (Mut (HashMap u32 u64))] [id : u32]) -> Unit
-  (let ([found (hashmap-with-mut m id
-                 (lambda ([k : (Ref u32)]) (hash-u32 k))
-                 (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b))
-                 (lambda ([v : (Mut u64)])
+  (let ([found (if-let ([(Some v) (hashmap-get-mut m id
+                                    (lambda ([k : (Ref u32)]) (hash-u32 k))
+                                    (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b)))])
+                 (begin
                    (mut-set! v (+ (deref v) 1))
                    #t)
                  #f)])
@@ -1244,24 +1204,19 @@
           (void))))))
 
 (define-fn (dirty-count-dec! [m : (Mut (HashMap u32 u64))] [id : u32]) -> Unit
-  (let ([_found (hashmap-with-mut m id
-                  (lambda ([k : (Ref u32)]) (hash-u32 k))
-                  (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b))
-                  (lambda ([v : (Mut u64)])
-                    (let ([cur (deref v)])
-                      (when (> cur 0)
-                        (mut-set! v (- cur 1))))
-                    #t)
-                  #f)])
-    (void)))
+  (when-let ([(Some v) (hashmap-get-mut m id
+                         (lambda ([k : (Ref u32)]) (hash-u32 k))
+                         (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b)))])
+    (let ([cur (deref v)])
+      (when (> cur 0)
+        (mut-set! v (- cur 1))))))
 
 (define-fn (dirty-count-get [m : (Ref (HashMap u32 u64))] [id : u32]) -> u64
-  (let ([z0 : u64 0])
-    (hashmap-with-ref m id
-      (lambda ([k : (Ref u32)]) (hash-u32 k))
-      (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b))
-      (lambda ([v : (Ref u64)]) (deref v))
-      z0)))
+  (if-let ([(Some v) (hashmap-get m id
+                       (lambda ([k : (Ref u32)]) (hash-u32 k))
+                       (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b)))])
+    (deref v)
+    0))
 
 ;; ============================================================================
 ;; Clamping & Chunk Constructors (TableChunk & IndexChunk)
@@ -3675,9 +3630,8 @@
 ;; ============================================================================
 
 (define-fn (append-pids! [out : (Mut (Vec u64))] [src : (Ref (Vec u64))]) -> Unit
-  (vec-with-slice #:types (u64 Unit) src
-    (lambda ([s : (Ref (Slice u64 n))] [n : u64])
-      (for-index ([i n]) (vec-push! out (slice-ref s i))))))
+  (let-view ([(s n) (vec-slice src)])
+    (for-index ([i n]) (vec-push! out (slice-ref s i)))))
 
 (define-fn (clone-deferred [r : (Ref DbRoot)]) -> (Vec u64)
   (let-view ([pids (field r deferred)])
@@ -4553,46 +4507,44 @@
                        (index-chunk-empty)
                        (vec-new #:types (u64))
                        lineage)])
-    (with-view ([ts cat -> tables])
-      (vec-with-slice #:types (CowCatalogTable Unit) ts
-        (lambda ([s : (Ref (Slice CowCatalogTable n))] [n : u64])
-          (for-index ([i n])
-            (with-view ([t s -> (slice-at i)])
-              (let* ([tid   (field t table-id)]
-                     [tep   (field t table-epoch)]
-                     [rpid  (field t root-pid)]
-                     [rtxid (field t root-txid)]
-                     [rcnt  (field t root-count)]
-                     [rmver (field t root-max-ver)]
-                     [nm    (let-view ([nb (field t name)]) (bytes-clone nb))]
-                     [sc    (let-view ([sb (field t schema-blob)]) (bytes-clone sb))]
-                     [tr    (if (>= rpid 2)
-                                (btree-make-ondisk rpid rtxid rcnt rmver)
-                                (btree-empty-with-ver rmver))])
-                (let-view #:mut ([tc (field dst tables)])
-                  (table-chunk-set-slot! tc (zext u64 tid)
-                                         (TableSlot #t tid (if (= tep 0) 1 tep) nm sc tr)))))))))
-    (with-view ([is cat -> indexes])
-      (vec-with-slice #:types (CowCatalogIndex Unit) is
-        (lambda ([s : (Ref (Slice CowCatalogIndex n))] [n : u64])
-          (for-index ([i n])
-            (with-view ([ix s -> (slice-at i)])
-              (let* ([iid   (field ix index-id)]
-                     [iep   (field ix index-epoch)]
-                     [tid   (field ix table-id)]
-                     [flg   (field ix flags)]
-                     [rpid  (field ix root-pid)]
-                     [rtxid (field ix root-txid)]
-                     [rcnt  (field ix root-count)]
-                     [rmver (field ix root-max-ver)]
-                     [nm    (let-view ([nb (field ix name)]) (bytes-clone nb))]
-                     [sq    (let-view ([sb (field ix sql)]) (bytes-clone sb))]
-                     [tr    (if (>= rpid 2)
-                                (kbtree-make-ondisk rpid rtxid rcnt rmver)
-                                (kbtree-empty-with-ver rmver))])
-                (let-view #:mut ([ic (field dst indexes)])
-                  (index-chunk-set-slot! ic (zext u64 iid)
-                                         (IndexSlot #t iid (if (= iep 0) 1 iep) tid flg nm sq tr)))))))))
+    (let-view ([ts (field cat tables)]
+               [(s n) (vec-slice ts)])
+      (for-index ([i n])
+        (with-view ([t s -> (slice-at i)])
+          (let* ([tid   (field t table-id)]
+                 [tep   (field t table-epoch)]
+                 [rpid  (field t root-pid)]
+                 [rtxid (field t root-txid)]
+                 [rcnt  (field t root-count)]
+                 [rmver (field t root-max-ver)]
+                 [nm    (let-view ([nb (field t name)]) (bytes-clone nb))]
+                 [sc    (let-view ([sb (field t schema-blob)]) (bytes-clone sb))]
+                 [tr    (if (>= rpid 2)
+                            (btree-make-ondisk rpid rtxid rcnt rmver)
+                            (btree-empty-with-ver rmver))])
+            (let-view #:mut ([tc (field dst tables)])
+              (table-chunk-set-slot! tc (zext u64 tid)
+                                     (TableSlot #t tid (if (= tep 0) 1 tep) nm sc tr)))))))
+    (let-view ([is (field cat indexes)]
+               [(s n) (vec-slice is)])
+      (for-index ([i n])
+        (with-view ([ix s -> (slice-at i)])
+          (let* ([iid   (field ix index-id)]
+                 [iep   (field ix index-epoch)]
+                 [tid   (field ix table-id)]
+                 [flg   (field ix flags)]
+                 [rpid  (field ix root-pid)]
+                 [rtxid (field ix root-txid)]
+                 [rcnt  (field ix root-count)]
+                 [rmver (field ix root-max-ver)]
+                 [nm    (let-view ([nb (field ix name)]) (bytes-clone nb))]
+                 [sq    (let-view ([sb (field ix sql)]) (bytes-clone sb))]
+                 [tr    (if (>= rpid 2)
+                            (kbtree-make-ondisk rpid rtxid rcnt rmver)
+                            (kbtree-empty-with-ver rmver))])
+            (let-view #:mut ([ic (field dst indexes)])
+              (index-chunk-set-slot! ic (zext u64 iid)
+                                     (IndexSlot #t iid (if (= iep 0) 1 iep) tid flg nm sq tr)))))))
     (when (let-view ([d (field hdr delta)]) (> (bytes-len d) 0))
       (db-root-replay-delta! cp dst hdr))
     (share dst)))
@@ -4694,35 +4646,33 @@
 ;; Open or initialize a `DbEngine` backed by a pre-opened `sqlite_obj_*` handle (takes ownership).
 (define-fn (db-engine-open-object-handle [obj-handle : i64] [cache-sets : u64]) -> DbEngine
   #:effects (DiskIO Corrupt)
-  (handle
-    (let* ([cp   (cow-pager-open-object-handle obj-handle cache-sets)]
-           [cat  (handle
-                   (cow-pager-load-catalog-obj cp (cow-pager-catalog-pid cp) (cow-pager-catalog-txid cp))
-                   [(PageDiskIO) (perform DiskIO)])]
-           [hdr  (let-view ([cm (field cp cur-meta)]) (cow-meta-atoms-load cm))]
-           [root (db-root-from-cow-catalog cp hdr cat (LINEAGE_INITIAL))]
-           [nrid (if (> (field hdr next-rowid) 0) (field hdr next-rowid) 1)]
-           [ntep (if (> (field hdr next-table-epoch) 0) (field hdr next-table-epoch) 1)]
-           [niep (if (> (field hdr next-index-epoch) 0) (field hdr next-index-epoch) 1)])
-      (let ([root-ver (db-root-commit-seq root)]
-            [ract     (db-root-repl-active-flag root)])
-        (DbEngine (atomic-ptr-new root)
-                  (atomic-u64-new root-ver)
-                  (atomic-u64-new 0)
-                  (cow-vec-some (share cp))
-                  (atomic-u64-new ract)
-                  (atomic-u64-new 0)
-                  (atomic-u64-new 1)
-                  (atomic-u64-new nrid)
-                  (atomic-u64-new ntep)
-                  (atomic-u64-new niep)
-                  (atomic-u64-new (+ (LINEAGE_INITIAL) 1))
-                  (atomic-u64-new 0)
-                  (atomic-u64-new 0)
-                  (atomic-u64-new 0)
-                  (atomic-u64-new 0)
-                  (mutex-new (local-branch-store-empty)))))
-    [(SuspendWait _tok) 0]))
+  (let* ([cp   (cow-pager-open-object-handle obj-handle cache-sets)]
+         [cat  (handle
+                 (cow-pager-load-catalog-obj cp (cow-pager-catalog-pid cp) (cow-pager-catalog-txid cp))
+                 [(PageDiskIO) (perform DiskIO)])]
+         [hdr  (let-view ([cm (field cp cur-meta)]) (cow-meta-atoms-load cm))]
+         [root (db-root-from-cow-catalog cp hdr cat (LINEAGE_INITIAL))]
+         [nrid (if (> (field hdr next-rowid) 0) (field hdr next-rowid) 1)]
+         [ntep (if (> (field hdr next-table-epoch) 0) (field hdr next-table-epoch) 1)]
+         [niep (if (> (field hdr next-index-epoch) 0) (field hdr next-index-epoch) 1)])
+    (let ([root-ver (db-root-commit-seq root)]
+          [ract     (db-root-repl-active-flag root)])
+      (DbEngine (atomic-ptr-new root)
+                (atomic-u64-new root-ver)
+                (atomic-u64-new 0)
+                (cow-vec-some (share cp))
+                (atomic-u64-new ract)
+                (atomic-u64-new 0)
+                (atomic-u64-new 1)
+                (atomic-u64-new nrid)
+                (atomic-u64-new ntep)
+                (atomic-u64-new niep)
+                (atomic-u64-new (+ (LINEAGE_INITIAL) 1))
+                (atomic-u64-new 0)
+                (atomic-u64-new 0)
+                (atomic-u64-new 0)
+                (atomic-u64-new 0)
+                (mutex-new (local-branch-store-empty))))))
 
 ;; Open or initialize a `DbEngine` backed by an `s3://...` or `mem://...` object-storage URI.
 (define-fn (db-engine-open-object-uri [uri : (Ref Bytes)] [cache-sets : u64]) -> DbEngine
@@ -4817,7 +4767,7 @@
                                           [rel : (Ref Bytes)]
                                           [name : (Ref Bytes)]
                                           [snap : (Ref CowObjHeadSnap)]) -> bool
-  #:effects (DiskIO Corrupt SuspendWait)
+  #:effects (DiskIO Corrupt)
   (cow-pager-obj-pin-reader! cp)
   (let ([nr (handle
               (let* ([cat (with-view ([h (field snap hdr)])
@@ -4975,9 +4925,7 @@
                                         [empty-ret (vec-new #:types (u64))])
                                    (set-field! dst lineage (db-engine-alloc-lineage! eng))
                                    (db-engine-bump-root-epochs! eng dst)
-                                   (handle
-                                     (db-root-sync-repl-schemas-for-epoch-bump! cp comp dst new-ver)
-                                     [(SuspendWait _tok) 0])
+                                   (db-root-sync-repl-schemas-for-epoch-bump! cp comp dst new-ver)
                                    (let ([staged
                                           (handle
                                             (cow-flush-root-locked! eng cp dst empty-ret)
@@ -5050,7 +4998,7 @@
                                                      [cp : (Ref CowPager)]
                                                      [snap : (Ref CowObjHeadSnap)]
                                                      [lineage : u64]) -> bool
-  #:effects (DiskIO Corrupt SuspendWait)
+  #:effects (DiskIO Corrupt)
   (when (!= lineage (db-engine-root-lineage eng))
     (return #f))
   (let* ([local-seq (db-engine-commit-seq eng)]
@@ -5110,14 +5058,14 @@
 (define-fn (db-engine-apply-object-snap! [eng : (Ref DbEngine)]
                                          [cp : (Ref CowPager)]
                                          [snap : (Ref CowObjHeadSnap)]) -> bool
-  #:effects (DiskIO Corrupt SuspendWait)
+  #:effects (DiskIO Corrupt)
   (db-engine-apply-object-snap-for-lineage! eng cp snap (db-engine-root-lineage eng)))
 
 ;; Conditionally fetch remote `meta/head` (`If-None-Match` -> 304) and advance local root if newer.
 ;; Captures `lineage` before the GET so a racing `USE BRANCH` is never overwritten by the old branch.
 ;; Safe to call from fibers (suspends via `SuspendWait`, never holds OS locks).
 (define-fn (db-engine-reload-object! [eng : (Ref DbEngine)] [cp : (Ref CowPager)]) -> bool
-  #:effects (DiskIO Corrupt SuspendWait)
+  #:effects (DiskIO Corrupt)
   (let ([lineage (db-engine-root-lineage eng)])
     (match (cow-pager-read-object-head-if-changed cp)
       [(ObjHeadNotModified) #f]
@@ -5134,9 +5082,7 @@
            (if (cow-pager-read-only? cp)
                0
                (handle
-                 (handle
-                   (if (db-engine-reload-object! eng cp) 1 0)
-                   [(SuspendWait _tok) 0])
+                 (if (db-engine-reload-object! eng cp) 1 0)
                  [(DiskIO)  (sqlite_io_set_page_err 2) -1]
                  [(Corrupt) (sqlite_io_set_page_err 1) -2]))
            (if (db-engine-sync-cow! eng) 1 0)))]))
@@ -5188,10 +5134,8 @@
        (if (not (cow-pager-is-object? cp))
            0
            (handle
-             (handle
-               (let ([snap (cow-pager-decode-object-head head-bytes etag)])
-                 (if (db-engine-apply-object-snap! eng cp snap) 1 0))
-               [(SuspendWait _tok) 0])
+             (let ([snap (cow-pager-decode-object-head head-bytes etag)])
+               (if (db-engine-apply-object-snap! eng cp snap) 1 0))
              [(DiskIO)  (sqlite_io_set_page_err 2) -1]
              [(Corrupt) (sqlite_io_set_page_err 1) -2])))]))
 
@@ -5259,22 +5203,21 @@
 (define-fn (db-engine-sync-cow-pinned! [eng : (Ref DbEngine)]) -> bool
   (when (db-engine-local-branch-active? eng) (return #f))
   (let-view ([cv (field eng cow-pager)])
-    (vec-with-ref #:types ((Shared CowPager) bool) cv 0
-      (lambda ([cp-sh : (Ref (Shared CowPager))])
-        (let-view ([cp (shared-deref cp-sh)])
-          (let ([shm (cow-pager-shm-handle cp)])
-            (if (or (cow-pager-is-object? cp)
-                    (= shm 0)
-                    (<= (sqlite_shm_commit_seq shm) (db-engine-commit-seq eng)))
-                #f
-                (if (not (cow-pager-try-lock-sync! cp))
-                    (begin (sqlite_io_set_page_err 2) #f)
-                    (let ([updated (handle
-                                     (db-engine-reload-cow-pinned! eng cp)
-                                     [(DiskIO)  (sqlite_io_set_page_err 2) #f]
-                                     [(Corrupt) (sqlite_io_set_page_err 1) #f])])
-                      (cow-pager-unlock-sync! cp)
-                      updated))))))
+    (if-let ([(Some cp-sh) (vec-get cv 0)])
+      (let-view ([cp (shared-deref cp-sh)])
+        (let ([shm (cow-pager-shm-handle cp)])
+          (if (or (cow-pager-is-object? cp)
+                  (= shm 0)
+                  (<= (sqlite_shm_commit_seq shm) (db-engine-commit-seq eng)))
+              #f
+              (if (not (cow-pager-try-lock-sync! cp))
+                  (begin (sqlite_io_set_page_err 2) #f)
+                  (let ([updated (handle
+                                   (db-engine-reload-cow-pinned! eng cp)
+                                   [(DiskIO)  (sqlite_io_set_page_err 2) #f]
+                                   [(Corrupt) (sqlite_io_set_page_err 1) #f])])
+                    (cow-pager-unlock-sync! cp)
+                    updated)))))
       #f)))
 
 ;; Common case: the local root is up to date. Only cross-process reloads
@@ -5282,22 +5225,21 @@
 (define-fn (db-engine-sync-cow! [eng : (Ref DbEngine)]) -> bool
   (when (db-engine-local-branch-active? eng) (return #f))
   (let-view ([cv (field eng cow-pager)])
-    (vec-with-ref #:types ((Shared CowPager) bool) cv 0
-      (lambda ([cp-sh : (Ref (Shared CowPager))])
-        (let-view ([cp (shared-deref cp-sh)])
-          (let ([shm (cow-pager-shm-handle cp)])
-            (if (or (cow-pager-is-object? cp)
-                    (= shm 0)
-                    (<= (sqlite_shm_commit_seq shm) (db-engine-commit-seq eng)))
-                #f
-                (if (not (cow-pager-try-lock-sync! cp))
-                    (begin (sqlite_io_set_page_err 2) #f)
-                    (let ([updated (handle
-                                     (db-engine-reload-cow! eng cp)
-                                     [(DiskIO)  (sqlite_io_set_page_err 2) #f]
-                                     [(Corrupt) (sqlite_io_set_page_err 1) #f])])
-                      (cow-pager-unlock-sync! cp)
-                      updated))))))
+    (if-let ([(Some cp-sh) (vec-get cv 0)])
+      (let-view ([cp (shared-deref cp-sh)])
+        (let ([shm (cow-pager-shm-handle cp)])
+          (if (or (cow-pager-is-object? cp)
+                  (= shm 0)
+                  (<= (sqlite_shm_commit_seq shm) (db-engine-commit-seq eng)))
+              #f
+              (if (not (cow-pager-try-lock-sync! cp))
+                  (begin (sqlite_io_set_page_err 2) #f)
+                  (let ([updated (handle
+                                   (db-engine-reload-cow! eng cp)
+                                   [(DiskIO)  (sqlite_io_set_page_err 2) #f]
+                                   [(Corrupt) (sqlite_io_set_page_err 1) #f])])
+                    (cow-pager-unlock-sync! cp)
+                    updated)))))
       #f)))
 
 ;; Wait-free CoW pager & PageCache stats snapshot.
@@ -5453,11 +5395,7 @@
     (lambda ([a : (Ref u64)] [b : (Ref u64)]) (eq-u64 a b))))
 
 (define-fn (vec-u64-get [v : (Ref (Vec u64))] [idx : u64]) -> u64
-  (vec-with-slice #:types (u64 u64) v
-    (lambda ([s : (Ref (Slice u64 n))] [n : u64])
-      (if (< idx n)
-          (slice-ref s idx)
-          0))))
+  (if-let ([(Some r) (vec-get v idx)]) (deref r) 0))
 
 (define-fn (seen-u64-remove! [m : (Mut (HashMap u64 u64))] [k : u64]) -> Unit
   (let ([_rem (hashmap-remove! m k
@@ -5485,13 +5423,12 @@
 ;; freelist. A single-frame reference already gives us the entire chain.
 (define-fn (cow-expand-retired-nodes! [cp : (Ref CowPager)] [refs : (Ref (Vec u64))]
                                      [out : (Mut (Vec u64))]) -> Unit
-  (vec-with-slice #:types (u64 Unit) refs
-    (lambda ([s : (Ref (Slice u64 n))] [n : u64])
-      (for-index ([i n])
-        (let* ([r (slice-ref s i)] [pid (cow-node-pid r)])
-          (if (cow-node-single? r)
-              (vec-push! out pid)
-              (cow-pager-collect-chain-pids! cp pid out)))))))
+  (let-view ([(s n) (vec-slice refs)])
+    (for-index ([i n])
+      (let* ([r (slice-ref s i)] [pid (cow-node-pid r)])
+        (if (cow-node-single? r)
+            (vec-push! out pid)
+            (cow-pager-collect-chain-pids! cp pid out))))))
 
 ;; Build the new freelist in `alloc.kept-freelist` and choose the pages of its own chain,
 ;; returned in chain order (empty when the freelist is empty). The new entries are:
@@ -5535,13 +5472,12 @@
           (recur (+ i 1)))))
     ;; Drop candidates already listed, as kept or as unused reusable pages.
     (when (> (vec-len expanded) 0)
-      (let-view ([kf (field alloc kept-freelist)])
-        (vec-with-slice #:types (CowFreedPage Unit) kf
-          (lambda ([s : (Ref (Slice CowFreedPage n))] [n : u64])
-            (for-index ([i n])
-              (let ([p (with-view ([e s -> (slice-at i)]) (field e pid))])
-                (when (seen-u64-contains? fresh p)
-                  (seen-u64-remove! fresh p)))))))
+      (let-view ([kf (field alloc kept-freelist)]
+                 [(s n) (vec-slice kf)])
+        (for-index ([i n])
+          (let ([p (with-view ([e s -> (slice-at i)]) (field e pid))])
+            (when (seen-u64-contains? fresh p)
+              (seen-u64-remove! fresh p)))))
       (let ([nl (vec-len leftover)])
         (loop ([i : u64 0]) #:invariant (<= i nl)
           (when (< i nl)
@@ -5573,28 +5509,25 @@
             (loop ([k : u64 0]) #:invariant (<= k npages)
               (when (< k npages)
                 (if (< k reuse)
-                    (let ([p (vec-with-slice #:types (CowFreedPage u64) spare
-                               (lambda ([s : (Ref (Slice CowFreedPage n))] [n : u64])
-                                 (if (< k n) (with-view ([e s -> (slice-at k)]) (field e pid)) 0)))])
+                    (let ([p (if-let ([(Some e) (vec-get spare k)]) (field e pid) 0)])
                       (vec-push! chain p)
                       (set-field! alloc recycled-count (+ (field alloc recycled-count) 1)))
                     (vec-push! chain (cow-alloc-page! alloc)))
                 (recur (+ k 1))))
             ;; The spare pages not used by the chain stay free (retired-at 0).
-            (vec-with-slice #:types (CowFreedPage Unit) spare
-              (lambda ([s : (Ref (Slice CowFreedPage n))] [n : u64])
-                (for-index ([i n])
-                  (when (>= i reuse)
-                    (let ([p (with-view ([e s -> (slice-at i)]) (field e pid))])
-                      (let-view #:mut ([kf (field alloc kept-freelist)])
-                        (vec-push! kf (CowFreedPage p 0))))))))))
+            (let-view ([(s n) (vec-slice spare)])
+              (for-index ([i n])
+                (when (>= i reuse)
+                  (let ([p (with-view ([e s -> (slice-at i)]) (field e pid))])
+                    (let-view #:mut ([kf (field alloc kept-freelist)])
+                      (vec-push! kf (CowFreedPage p 0)))))))))
         chain))))
 
 ;; Load the object-store segment directory stored in `COW_PT_FREELIST`.
 ;; Entries use `CowFreedPage(pid = seg_id, retired-at = 0 for active | compact_txid for retired)`.
 ;; Never silently wipes the segment directory on corruption: surfaces `DiskIO` with page_err=1.
 (define-fn (cow-obj-load-seg-list [cp : (Ref CowPager)]) -> (Vec CowFreedPage)
-  #:effects (DiskIO SuspendWait)
+  #:effects (DiskIO)
   (let ([fl-pid  (cow-pager-freelist-pid cp)]
         [fl-txid (cow-pager-freelist-txid cp)])
     (if (< fl-pid 2)
@@ -5610,14 +5543,13 @@
            (perform DiskIO)]))))
 
 (define-fn (cow-obj-seg-list-has-seg? [segs : (Ref (Vec CowFreedPage))] [sid : u64]) -> bool
-  (vec-with-slice #:types (CowFreedPage bool) segs
-    (lambda ([es : (Ref (Slice CowFreedPage n))] [n : u64])
-      (loop ([j : u64 0]) #:invariant (<= j n)
-        (if (< j n)
-            (if (= (with-view ([e es -> (slice-at j)]) (field e pid)) sid)
-                #t
-                (recur (+ j 1)))
-            #f)))))
+  (let-view ([(es n) (vec-slice segs)])
+    (loop ([j : u64 0]) #:invariant (<= j n)
+      (if (< j n)
+          (if (= (with-view ([e es -> (slice-at j)]) (field e pid)) sid)
+              #t
+              (recur (+ j 1)))
+          #f))))
 
 (define-fn (cow-obj-u64-vec-has? [vs : (Ref (Vec u64))] [sid : u64]) -> bool
   (let ([n (vec-len vs)])
@@ -5643,7 +5575,6 @@
 (define-fn (cow-obj-delete-segs! [cp : (Ref CowPager)]
                                  [segs : (Ref (Vec u64))]
                                  [retry-ret : u64]) -> u64
-  #:effects (SuspendWait)
   (let ([n (vec-len segs)])
     (loop ([i : u64 0] [deleted : u64 0]) #:invariant (and (<= i n) (<= deleted i))
       (if (< i n)
@@ -5672,7 +5603,6 @@
                                             [live-or-kept : (Ref (Vec CowFreedPage))]
                                             [already-deleted : (Ref (Vec u64))]
                                             [max-ret : u64]) -> u64
-  #:effects (SuspendWait)
   (let ([n (cow-pager-obj-deferred-gc-count cp)])
     (if (= n 0)
         0
@@ -5690,7 +5620,6 @@
               (cow-obj-delete-segs! cp batch max-ret))))))
 
 (define-fn (cow-obj-flush-deferred-to-registry! [cp : (Ref CowPager)]) -> Unit
-  #:effects (SuspendWait)
   (let ([n (cow-pager-obj-deferred-gc-count cp)])
     (when (> n 0)
       (let ([batch (vec-new #:types (u64))])
@@ -5743,7 +5672,7 @@
                                         [new-root : (Mut DbRoot)]
                                         [cur-txid : u64]
                                         [exp-etag : (Ref Bytes)]) -> ObjCasResult
-  #:effects (DiskIO CasConflict SuspendWait)
+  #:effects (DiskIO CasConflict)
   (let* ([new-txid     (field new-root commit-seq)]
          [seg-list     (cow-obj-load-seg-list cp)]
          [_md          (cow-obj-merge-deferred-gc! cp seg-list)]
@@ -5811,7 +5740,7 @@
                                                     [new-root : DbRoot]
                                                     [cur-txid : u64]
                                                     [exp-etag : (Ref Bytes)]) -> u64
-  #:effects (DiskIO CasConflict SuspendWait)
+  #:effects (DiskIO CasConflict)
   (let* ([new-txid (field new-root commit-seq)]
          [res      (cow-flush-root-object-etag! eng cp new-root cur-txid exp-etag)])
     (with-view ([nh (field res hdr)]
@@ -5823,7 +5752,7 @@
 (define-fn (cow-flush-and-publish-object-root! [eng : (Ref DbEngine)]
                                                [cp : (Ref CowPager)]
                                                [new-root : DbRoot]) -> u64
-  #:effects (DiskIO CasConflict SuspendWait)
+  #:effects (DiskIO CasConflict)
   (let ([exp-etag (cow-pager-head-etag cp)]
         [cur-txid (cow-pager-txid cp)])
     (cow-flush-and-publish-object-root-etag! eng cp new-root cur-txid exp-etag)))
@@ -5839,7 +5768,7 @@
                                             [base-ver : u64]
                                             [delta : (Ref CowDelta)]
                                             [exp-etag : (Ref Bytes)]) -> u64
-  #:effects (DiskIO CasConflict SuspendWait)
+  #:effects (DiskIO CasConflict)
   (when (!= (sqlite_io_peek_page_err) 0)
     (perform DiskIO))
   (let ([ver (field new-root commit-seq)])
@@ -5900,22 +5829,20 @@
                  (ObjFlushStaged 0 snap-ver (let-view ([r (field base root)]) (shared-clone r)))
                  (let ([next-rid (db-engine-get-next-rowid eng)])
                    (handle
-                     (handle
-                       (let* ([dst (let-view ([r (field base root)])
-                                     (db-root-clone-struct r snap-ver next-rid))]
-                              [res (let-view ([be (field base etag)])
-                                     (cow-flush-root-object-etag! eng cp dst flushed-ver be))])
-                         (let ([locked   (cow-pager-try-lock-sync! cp)]
-                               [base-lin (with-view ([r (field base root)]) (db-root-lineage r))])
-                           (with-view ([nh (field res hdr)]
-                                       [ne (field res etag)])
-                             (when (and (= base-lin (db-engine-root-lineage eng))
-                                        (> (field nh txid) (cow-pager-txid cp)))
-                               (cow-pager-apply-object-meta-locked! cp nh ne)))
-                           (when locked
-                             (cow-pager-unlock-sync! cp)))
-                         (ObjFlushStaged 1 snap-ver (share dst)))
-                       [(SuspendWait _tok) 0])
+                     (let* ([dst (let-view ([r (field base root)])
+                                   (db-root-clone-struct r snap-ver next-rid))]
+                            [res (let-view ([be (field base etag)])
+                                   (cow-flush-root-object-etag! eng cp dst flushed-ver be))])
+                       (let ([locked   (cow-pager-try-lock-sync! cp)]
+                             [base-lin (with-view ([r (field base root)]) (db-root-lineage r))])
+                         (with-view ([nh (field res hdr)]
+                                     [ne (field res etag)])
+                           (when (and (= base-lin (db-engine-root-lineage eng))
+                                      (> (field nh txid) (cow-pager-txid cp)))
+                             (cow-pager-apply-object-meta-locked! cp nh ne)))
+                         (when locked
+                           (cow-pager-unlock-sync! cp)))
+                       (ObjFlushStaged 1 snap-ver (share dst)))
                      [(CasConflict) (ObjFlushStaged -2 snap-ver (let-view ([r (field base root)]) (shared-clone r)))]
                      [(DiskIO)      (ObjFlushStaged -1 snap-ver (let-view ([r (field base root)]) (shared-clone r)))]))))))] ))
 
@@ -5938,23 +5865,22 @@
     (db-engine-flush-object-install! eng staged)
     (field staged status)))
 
-;; Helper for `db-engine-gc-objects!`: partition segment directory entries without `handle` inside `vec-with-slice`.
+;; Helper for `db-engine-gc-objects!`: partition segment directory entries.
 (define-fn (cow-obj-partition-gc-segs! [entries : (Ref (Vec CowFreedPage))]
                                        [retire-active-at : u64]
                                        [eff-keep : u64]
                                        [to-delete : (Mut (Vec u64))]
                                        [kept : (Mut (Vec CowFreedPage))]) -> Unit
-  (vec-with-slice #:types (CowFreedPage Unit) entries
-    (lambda ([es : (Ref (Slice CowFreedPage n))] [n : u64])
-      (for-index ([i n])
-        (with-view ([e es -> (slice-at i)])
-          (let* ([sid (field e pid)]
-                 [ret0 (field e retired-at)]
-                 [ret  (if (and (= ret0 0) (> retire-active-at 0)) retire-active-at ret0)])
-            (when (> sid 0)
-              (if (and (> ret 0) (<= ret eff-keep))
-                  (vec-push! to-delete sid)
-                  (vec-push! kept (CowFreedPage sid ret))))))))))
+  (let-view ([(es n) (vec-slice entries)])
+    (for-index ([i n])
+      (with-view ([e es -> (slice-at i)])
+        (let* ([sid (field e pid)]
+               [ret0 (field e retired-at)]
+               [ret  (if (and (= ret0 0) (> retire-active-at 0)) retire-active-at ret0)])
+          (when (> sid 0)
+            (if (and (> ret 0) (<= ret eff-keep))
+                (vec-push! to-delete sid)
+                (vec-push! kept (CowFreedPage sid ret)))))))))
 
 ;; Compact live B+Trees (if `compact?`) into a fresh segment and delete unreachable retired segments
 ;; whose `retired-at <= eff-keep` (snapshot-safe GC!).
@@ -5965,7 +5891,6 @@
                                         [compact? : bool]
                                         [min-keep-txid : u64]
                                         [extra-active-snaps : u64]) -> i64
-  #:effects (SuspendWait)
   (if (cow-pager-read-only? cp)
       -1
       (let ([sy (db-engine-sync-remote-ex! eng)])
@@ -6202,9 +6127,7 @@
      (let-view ([cp (shared-deref cp-sh)])
        (if (not (cow-pager-is-object? cp))
            0
-           (handle
-             (db-engine-gc-objects-inner! eng cp compact? min-keep-txid extra-active-snaps)
-             [(SuspendWait _tok) 0])))]))
+           (db-engine-gc-objects-inner! eng cp compact? min-keep-txid extra-active-snaps)))]))
 
 (define-fn (db-engine-gc-objects! [eng : (Ref DbEngine)]
                                   [compact? : bool]
@@ -6221,9 +6144,7 @@
   #:effects (DiskIO)
   (if (cow-pager-is-object? cp)
       (handle
-        (handle
-          (cow-flush-and-publish-object-root! eng cp new-root)
-          [(SuspendWait _tok) 0])
+        (cow-flush-and-publish-object-root! eng cp new-root)
         [(CasConflict) (perform DiskIO)])
       ;; A successful frame write warms the cache before the catalog and meta
       ;; writes. If publication fails, a different process can reuse both the
@@ -6764,13 +6685,12 @@
      (with-epoch
        (let-view ([cv (field eng cow-pager)])
          (let ([cur (epoch-load (field eng root-ptr))])
-           (vec-with-ref #:types ((Shared CowPager) bool) cv 0
-             (lambda ([cp-sh : (Ref (Shared CowPager))])
-               (with-view ([cp (shared-deref cp-sh)]
-                           [bn (cow-pager-with-bnodes cp)])
-                 (handle
-                   (db-root-get-span-untracked-cow-fast cur bn table-id key)
-                   [(LoadBNode pid txid) (cow-pager-load-bnode-posix-safe cp pid txid)])))
+           (if-let ([(Some cp-sh) (vec-get cv 0)])
+             (with-view ([cp (shared-deref cp-sh)]
+                         [bn (cow-pager-with-bnodes cp)])
+               (handle
+                 (db-root-get-span-untracked-cow-fast cur bn table-id key)
+                 [(LoadBNode pid txid) (cow-pager-load-bnode-posix-safe cp pid txid)]))
              #f))))]))
 
 ;; Zero-write, zero-retain, zero-shared-clone, zero-malloc epoch-scoped point lookup!
@@ -6829,14 +6749,12 @@
          (with-epoch
            (let-view ([cv (field eng cow-pager)])
              (let ([cur (epoch-load (field eng root-ptr))])
-               (vec-with-ref #:types ((Shared CowPager) Unit) cv 0
-                 (lambda ([cp-sh : (Ref (Shared CowPager))])
-                   (with-view ([cp (shared-deref cp-sh)]
-                               [bn (cow-pager-with-bnodes cp)])
-                     (handle
-                       (db-root-scan-range-span-untracked-cow-fast cur bn table-id lo hi)
-                       [(LoadBNode pid txid) (cow-pager-load-bnode-posix-safe cp pid txid)])))
-                 (void)))))))]))
+               (when-let ([(Some cp-sh) (vec-get cv 0)])
+                 (with-view ([cp (shared-deref cp-sh)]
+                             [bn (cow-pager-with-bnodes cp)])
+                   (handle
+                     (db-root-scan-range-span-untracked-cow-fast cur bn table-id lo hi)
+                     [(LoadBNode pid txid) (cow-pager-load-bnode-posix-safe cp pid txid)]))))))))]))
 
 ;; PRAGMA integrity_check keeps a single read-only transaction open across
 ;; verification and data scans, so even a concurrent commit cannot change
@@ -7174,24 +7092,23 @@
                  (unless (db-root-table-active? cur table-id)
                    (perform TableNotFound))
                  (let ([acc (EmitCountAcc 0)])
-                   (vec-with-ref #:types ((Shared CowPager) u64) cv 0
-                     (lambda ([cp-sh : (Ref (Shared CowPager))])
-                       (with-view ([cp (shared-deref cp-sh)]
-                                   [bn (cow-pager-with-bnodes cp)])
-                         (let ([_n
-                                (handle
-                                  (db-root-idx-scan-range-offset-span-paged cur index-id lo hi offset limit)
-                                  [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)]
-                                  [(KEmitKeySpan _kb _ko _kl rid)
-                                   (let ([_found
-                                          (handle
-                                            (db-root-get-span-untracked-cow-fast cur bn table-id rid)
-                                            [(LoadBNode pid txid) (cow-pager-load-bnode-posix-safe cp pid txid)]
-                                            [(EmitValSpan buf off len)
-                                             (set-field! acc count (+ (field acc count) 1))
-                                             (perform EmitKvSpan rid buf off len)])])
-                                     (void))])])
-                           (field acc count))))
+                   (if-let ([(Some cp-sh) (vec-get cv 0)])
+                     (with-view ([cp (shared-deref cp-sh)]
+                                 [bn (cow-pager-with-bnodes cp)])
+                       (let ([_n
+                              (handle
+                                (db-root-idx-scan-range-offset-span-paged cur index-id lo hi offset limit)
+                                [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)]
+                                [(KEmitKeySpan _kb _ko _kl rid)
+                                 (let ([_found
+                                        (handle
+                                          (db-root-get-span-untracked-cow-fast cur bn table-id rid)
+                                          [(LoadBNode pid txid) (cow-pager-load-bnode-posix-safe cp pid txid)]
+                                          [(EmitValSpan buf off len)
+                                           (set-field! acc count (+ (field acc count) 1))
+                                           (perform EmitKvSpan rid buf off len)])])
+                                   (void))])])
+                         (field acc count)))
                      0)))))))]
     [else
      (db-engine-idx-scan-rows-offset-span-obj eng index-id table-id lo hi offset limit)]))
@@ -7260,24 +7177,23 @@
                  (unless (db-root-table-active? cur table-id)
                    (perform TableNotFound))
                  (let ([acc (EmitCountAcc 0)])
-                   (vec-with-ref #:types ((Shared CowPager) u64) cv 0
-                     (lambda ([cp-sh : (Ref (Shared CowPager))])
-                       (with-view ([cp (shared-deref cp-sh)]
-                                   [bn (cow-pager-with-bnodes cp)])
-                         (let ([_n
-                                (handle
-                                  (db-root-idx-scan-range-offset-desc-span-paged cur index-id lo hi offset limit)
-                                  [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)]
-                                  [(KEmitKeySpan _kb _ko _kl rid)
-                                   (let ([_found
-                                          (handle
-                                            (db-root-get-span-untracked-cow-fast cur bn table-id rid)
-                                            [(LoadBNode pid txid) (cow-pager-load-bnode-posix-safe cp pid txid)]
-                                            [(EmitValSpan buf off len)
-                                             (set-field! acc count (+ (field acc count) 1))
-                                             (perform EmitKvSpan rid buf off len)])])
-                                     (void))])])
-                           (field acc count))))
+                   (if-let ([(Some cp-sh) (vec-get cv 0)])
+                     (with-view ([cp (shared-deref cp-sh)]
+                                 [bn (cow-pager-with-bnodes cp)])
+                       (let ([_n
+                              (handle
+                                (db-root-idx-scan-range-offset-desc-span-paged cur index-id lo hi offset limit)
+                                [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)]
+                                [(KEmitKeySpan _kb _ko _kl rid)
+                                 (let ([_found
+                                        (handle
+                                          (db-root-get-span-untracked-cow-fast cur bn table-id rid)
+                                          [(LoadBNode pid txid) (cow-pager-load-bnode-posix-safe cp pid txid)]
+                                          [(EmitValSpan buf off len)
+                                           (set-field! acc count (+ (field acc count) 1))
+                                           (perform EmitKvSpan rid buf off len)])])
+                                   (void))])])
+                         (field acc count)))
                      0)))))))]
     [else
      (db-engine-idx-scan-rows-offset-desc-span-obj eng index-id table-id lo hi offset limit)]))
@@ -7502,17 +7418,16 @@
                                         [index-id : u32]
                                         [keys : (Ref (Vec Bytes))]
                                         [start : u64]) -> Unit
-  (vec-with-slice #:types (Bytes Unit) keys
-    (lambda ([s : (Ref (Slice Bytes m))] [m : u64])
-      (when (< start m)
-        (loop ([i : u64 start]) #:invariant (<= i m)
-          (when (< i m)
-            (with-view ([k s -> (slice-at i)])
-              (handle
-                (db-root-idx-prefetch-key-cached cur index-id k)
-                [(PeekKBNode pid txid) (cow-vec-peek-kbnode cv pid txid)]
-                [(PrefetchKBPage pid)  (cow-vec-prefetch-page! cv pid)]))
-            (recur (+ i 1))))))))
+  (let-view ([(s m) (vec-slice keys)])
+    (when (< start m)
+      (loop ([i : u64 start]) #:invariant (<= i m)
+        (when (< i m)
+          (with-view ([k s -> (slice-at i)])
+            (handle
+              (db-root-idx-prefetch-key-cached cur index-id k)
+              [(PeekKBNode pid txid) (cow-vec-peek-kbnode cv pid txid)]
+              [(PrefetchKBPage pid)  (cow-vec-prefetch-page! cv pid)]))
+          (recur (+ i 1)))))))
 
 (define-fn (db-engine-prefetch-idx-keys! [eng : (Ref DbEngine)]
                                          [index-id : u32]
@@ -7576,14 +7491,12 @@
          (with-epoch
            (let-view ([cv (field eng cow-pager)])
              (let ([cur (epoch-load (field eng root-ptr))])
-               (vec-with-ref #:types ((Shared CowPager) Unit) cv 0
-                 (lambda ([cp-sh : (Ref (Shared CowPager))])
-                   (with-view ([cp (shared-deref cp-sh)]
-                               [kn (cow-pager-with-kbnodes cp)])
-                     (handle
-                       (db-root-idx-scan-range-span-untracked-cow-fast cur kn index-id lo hi)
-                       [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)])))
-                 (void)))))))]
+               (when-let ([(Some cp-sh) (vec-get cv 0)])
+                 (with-view ([cp (shared-deref cp-sh)]
+                             [kn (cow-pager-with-kbnodes cp)])
+                   (handle
+                     (db-root-idx-scan-range-span-untracked-cow-fast cur kn index-id lo hi)
+                     [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)]))))))))]
     [else
      (let* ([_pin (db-engine-cow-pin-fast eng)]
             [cur  (with-epoch (retain (epoch-load (field eng root-ptr))))])
@@ -7599,17 +7512,16 @@
                                       [table-id : u32]
                                       [rids : (Ref (Vec i64))]
                                       [start : u64]) -> Unit
-  (vec-with-slice #:types (i64 Unit) rids
-    (lambda ([s : (Ref (Slice i64 m))] [m : u64])
-      (when (< start m)
-        (loop ([i : u64 start]) #:invariant (<= i m)
-          (when (< i m)
-            (let ([rid (slice-ref s i)])
-              (handle
-                (db-root-prefetch-key-cached cur table-id rid)
-                [(PeekBNode pid txid) (cow-vec-peek-bnode cv pid txid)]
-                [(PrefetchBPage pid)  (cow-vec-prefetch-page! cv pid)]))
-            (recur (+ i 1))))))))
+  (let-view ([(s m) (vec-slice rids)])
+    (when (< start m)
+      (loop ([i : u64 start]) #:invariant (<= i m)
+        (when (< i m)
+          (let ([rid (slice-ref s i)])
+            (handle
+              (db-root-prefetch-key-cached cur table-id rid)
+              [(PeekBNode pid txid) (cow-vec-peek-bnode cv pid txid)]
+              [(PrefetchBPage pid)  (cow-vec-prefetch-page! cv pid)]))
+          (recur (+ i 1)))))))
 
 (define-fn (obj-flush-idx-rowid-batch! [cur : (Ref (Shared DbRoot))]
                                        [cv : (Ref (Vec (Shared CowPager)))]
@@ -7623,9 +7535,7 @@
         (obj-prefetch-rowid-slice! cur cv table-id rids 0))
       (loop ([i : u64 0]) #:invariant (<= i n)
         (when (< i n)
-          (let ([rid (vec-with-slice #:types (i64 i64) rids
-                       (lambda ([s : (Ref (Slice i64 m))] [m : u64])
-                         (if (< i m) (slice-ref s i) 0)))])
+          (let ([rid (if-let ([(Some r) (vec-get rids i)]) (deref r) 0)])
             (let ([_found
                    (handle
                      (db-root-get-span-untracked-paged cur table-id rid)
@@ -7669,22 +7579,20 @@
          (let ([cur (epoch-load (field eng root-ptr))])
            (unless (db-root-table-active? cur table-id)
              (perform TableNotFound))
-           (vec-with-ref #:types ((Shared CowPager) Unit) cv 0
-             (lambda ([cp-sh : (Ref (Shared CowPager))])
-               (with-view ([cp (shared-deref cp-sh)]
-                           [(bn kn) (cow-pager-with-caches cp)])
-                 (handle
-                   (db-root-idx-scan-range-span-untracked-cow-fast cur kn index-id lo hi)
-                   [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)]
-                   [(KEmitKeySpan _kb _ko _kl rid)
-                    (let ([_found
-                           (handle
-                             (db-root-get-span-untracked-cow-fast cur bn table-id rid)
-                             [(LoadBNode pid txid) (cow-pager-load-bnode-posix-safe cp pid txid)]
-                             [(EmitValSpan buf off len)
-                              (perform EmitKvSpan rid buf off len)])])
-                      (void))])))
-             (void)))))]))
+           (when-let ([(Some cp-sh) (vec-get cv 0)])
+             (with-view ([cp (shared-deref cp-sh)]
+                         [(bn kn) (cow-pager-with-caches cp)])
+               (handle
+                 (db-root-idx-scan-range-span-untracked-cow-fast cur kn index-id lo hi)
+                 [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)]
+                 [(KEmitKeySpan _kb _ko _kl rid)
+                  (let ([_found
+                         (handle
+                           (db-root-get-span-untracked-cow-fast cur bn table-id rid)
+                           [(LoadBNode pid txid) (cow-pager-load-bnode-posix-safe cp pid txid)]
+                           [(EmitValSpan buf off len)
+                            (perform EmitKvSpan rid buf off len)])])
+                    (void))]))))))]))
 
 (define-fn (db-engine-idx-scan-rows-span-obj [eng : (Ref DbEngine)]
                                              [index-id : u32]
@@ -7742,13 +7650,12 @@
            (with-epoch
              (let-view ([cv (field eng cow-pager)])
                (let ([cur (epoch-load (field eng root-ptr))])
-                 (vec-with-ref #:types ((Shared CowPager) KOptEntry) cv 0
-                   (lambda ([cp-sh : (Ref (Shared CowPager))])
-                     (with-view ([cp (shared-deref cp-sh)]
-                                 [kn (cow-pager-with-kbnodes cp)])
-                       (handle
-                         (db-root-idx-first-in-range-cow-fast cur kn index-id lo hi)
-                         [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)])))
+                 (if-let ([(Some cp-sh) (vec-get cv 0)])
+                   (with-view ([cp (shared-deref cp-sh)]
+                               [kn (cow-pager-with-kbnodes cp)])
+                     (handle
+                       (db-root-idx-first-in-range-cow-fast cur kn index-id lo hi)
+                       [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)]))
                    (KNoEntry)))))))]
     [else
      (let* ([_pin (db-engine-cow-pin-fast eng)]
@@ -7772,13 +7679,12 @@
      (with-epoch
        (let-view ([cv (field eng cow-pager)])
          (let ([cur (epoch-load (field eng root-ptr))])
-           (vec-with-ref #:types ((Shared CowPager) bool) cv 0
-             (lambda ([cp-sh : (Ref (Shared CowPager))])
-               (with-view ([cp (shared-deref cp-sh)]
-                           [kn (cow-pager-with-kbnodes cp)])
-                 (handle
-                   (db-root-idx-get-span-untracked-cow-fast cur kn index-id key)
-                   [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)])))
+           (if-let ([(Some cp-sh) (vec-get cv 0)])
+             (with-view ([cp (shared-deref cp-sh)]
+                         [kn (cow-pager-with-kbnodes cp)])
+               (handle
+                 (db-root-idx-get-span-untracked-cow-fast cur kn index-id key)
+                 [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)]))
              #f))))]))
 
 (define-fn (db-engine-idx-get-span-fast [eng : (Ref DbEngine)]
@@ -7815,14 +7721,12 @@
      (with-epoch
        (let-view ([cv (field eng cow-pager)])
          (let ([cur (epoch-load (field eng root-ptr))])
-           (vec-with-ref #:types ((Shared CowPager) Unit) cv 0
-             (lambda ([cp-sh : (Ref (Shared CowPager))])
-               (with-view ([cp (shared-deref cp-sh)]
-                           [kn (cow-pager-with-kbnodes cp)])
-                 (handle
-                   (db-root-idx-scan-kv-span-untracked-cow-fast cur kn index-id lo hi)
-                   [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)])))
-             (void)))))]))
+           (when-let ([(Some cp-sh) (vec-get cv 0)])
+             (with-view ([cp (shared-deref cp-sh)]
+                         [kn (cow-pager-with-kbnodes cp)])
+               (handle
+                 (db-root-idx-scan-kv-span-untracked-cow-fast cur kn index-id lo hi)
+                 [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)]))))))]))
 
 (define-fn (db-engine-idx-scan-kv-span-obj [eng : (Ref DbEngine)]
                                            [index-id : u32]
@@ -7877,14 +7781,12 @@
          (with-epoch
            (let-view ([cv (field eng cow-pager)])
              (let ([cur (epoch-load (field eng root-ptr))])
-               (vec-with-ref #:types ((Shared CowPager) Unit) cv 0
-                 (lambda ([cp-sh : (Ref (Shared CowPager))])
-                   (with-view ([cp (shared-deref cp-sh)]
-                               [kn (cow-pager-with-kbnodes cp)])
-                     (handle
-                       (db-root-idx-scan-all-kv-span-untracked-cow-fast cur kn index-id)
-                       [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)])))
-                 (void)))))))]
+               (when-let ([(Some cp-sh) (vec-get cv 0)])
+                 (with-view ([cp (shared-deref cp-sh)]
+                             [kn (cow-pager-with-kbnodes cp)])
+                   (handle
+                     (db-root-idx-scan-all-kv-span-untracked-cow-fast cur kn index-id)
+                     [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)]))))))))]
     [else
      (db-engine-idx-scan-all-kv-span-obj eng index-id)]))
 
@@ -8104,16 +8006,14 @@
         (obj-prefetch-idx-key-slice! cur cv clustered-idx-id pks 0))
       (loop ([i : u64 0]) #:invariant (<= i n)
         (when (< i n)
-          (vec-with-ref #:types (Bytes Unit) pks i
-            (lambda ([pk : (Ref Bytes)])
-              (let ([_found
-                     (handle
-                       (db-root-idx-get-span-untracked-paged cur clustered-idx-id pk)
-                       [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)]
-                       [(KEmitValSpan vbuf voff vlen)
-                        (perform KEmitKvSpan pk 0 (bytes-len pk) vbuf voff vlen)])])
-                (void)))
-            (void))
+          (when-let ([(Some pk) (vec-get pks i)])
+            (let ([_found
+                   (handle
+                     (db-root-idx-get-span-untracked-paged cur clustered-idx-id pk)
+                     [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)]
+                     [(KEmitValSpan vbuf voff vlen)
+                      (perform KEmitKvSpan pk 0 (bytes-len pk) vbuf voff vlen)])])
+              (void)))
           (when (and (= i 0) (> n 1))
             (obj-prefetch-idx-key-slice! cur cv clustered-idx-id pks 1))
           (recur (+ i 1))))
@@ -8152,26 +8052,24 @@
                [pk  (bytes-with-cap 64)])
            (unless (db-root-index-active? cur clustered-idx-id)
              (perform TableNotFound))
-           (vec-with-ref #:types ((Shared CowPager) Unit) cv 0
-             (lambda ([cp-sh : (Ref (Shared CowPager))])
-               (with-view ([cp (shared-deref cp-sh)]
-                           [kn (cow-pager-with-kbnodes cp)])
-                 (handle
-                   (db-root-idx-scan-range-span-untracked-cow-fast cur kn index-id lo hi)
-                   [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)]
-                   [(KEmitKeySpan kb ko kl rid)
-                    (when (and (>= rid 0) (<= (zext u64 rid) kl))
-                      (let ([pko (zext u64 rid)])
-                        (bytes-clear! pk)
-                        (bytes-append-sub! pk kb (+ ko pko) (- kl pko))
-                        (let ([_found
-                               (handle
-                                 (db-root-idx-get-span-untracked-cow-fast cur kn clustered-idx-id pk)
-                                 [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)]
-                                 [(KEmitValSpan vbuf voff vlen)
-                                  (perform KEmitKvSpan pk 0 (bytes-len pk) vbuf voff vlen)])])
-                          (void))))])))
-             (void)))))]))
+           (when-let ([(Some cp-sh) (vec-get cv 0)])
+             (with-view ([cp (shared-deref cp-sh)]
+                         [kn (cow-pager-with-kbnodes cp)])
+               (handle
+                 (db-root-idx-scan-range-span-untracked-cow-fast cur kn index-id lo hi)
+                 [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)]
+                 [(KEmitKeySpan kb ko kl rid)
+                  (when (and (>= rid 0) (<= (zext u64 rid) kl))
+                    (let ([pko (zext u64 rid)])
+                      (bytes-clear! pk)
+                      (bytes-append-sub! pk kb (+ ko pko) (- kl pko))
+                      (let ([_found
+                             (handle
+                               (db-root-idx-get-span-untracked-cow-fast cur kn clustered-idx-id pk)
+                               [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)]
+                               [(KEmitValSpan vbuf voff vlen)
+                                (perform KEmitKvSpan pk 0 (bytes-len pk) vbuf voff vlen)])])
+                        (void))))]))))))]))
 
 (define-fn (db-engine-idx-scan-clustered-rows-span-obj [eng : (Ref DbEngine)]
                                                        [index-id : u32]
@@ -8293,28 +8191,27 @@
                      [acc (EmitCountAcc 0)])
                  (unless (db-root-index-active? cur clustered-idx-id)
                    (perform TableNotFound))
-                 (vec-with-ref #:types ((Shared CowPager) u64) cv 0
-                   (lambda ([cp-sh : (Ref (Shared CowPager))])
-                     (with-view ([cp (shared-deref cp-sh)]
-                                 [kn (cow-pager-with-kbnodes cp)])
-                       (let ([_n
-                              (handle
-                                (db-root-idx-scan-range-offset-span-paged cur index-id lo hi offset limit)
-                                [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)]
-                                [(KEmitKeySpan kb ko kl rid)
-                                 (when (and (>= rid 0) (<= (zext u64 rid) kl))
-                                   (let ([pko (zext u64 rid)])
-                                     (bytes-clear! pk)
-                                     (bytes-append-sub! pk kb (+ ko pko) (- kl pko))
-                                     (let ([_found
-                                            (handle
-                                              (db-root-idx-get-span-untracked-cow-fast cur kn clustered-idx-id pk)
-                                              [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)]
-                                              [(KEmitValSpan vbuf voff vlen)
-                                               (set-field! acc count (+ (field acc count) 1))
-                                               (perform KEmitKvSpan pk 0 (bytes-len pk) vbuf voff vlen)])])
-                                       (void))))])])
-                         (field acc count))))
+                 (if-let ([(Some cp-sh) (vec-get cv 0)])
+                   (with-view ([cp (shared-deref cp-sh)]
+                               [kn (cow-pager-with-kbnodes cp)])
+                     (let ([_n
+                            (handle
+                              (db-root-idx-scan-range-offset-span-paged cur index-id lo hi offset limit)
+                              [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)]
+                              [(KEmitKeySpan kb ko kl rid)
+                               (when (and (>= rid 0) (<= (zext u64 rid) kl))
+                                 (let ([pko (zext u64 rid)])
+                                   (bytes-clear! pk)
+                                   (bytes-append-sub! pk kb (+ ko pko) (- kl pko))
+                                   (let ([_found
+                                          (handle
+                                            (db-root-idx-get-span-untracked-cow-fast cur kn clustered-idx-id pk)
+                                            [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)]
+                                            [(KEmitValSpan vbuf voff vlen)
+                                             (set-field! acc count (+ (field acc count) 1))
+                                             (perform KEmitKvSpan pk 0 (bytes-len pk) vbuf voff vlen)])])
+                                     (void))))])])
+                       (field acc count)))
                    0))))))]
     [else
      (db-engine-idx-scan-clustered-rows-offset-span-obj eng index-id clustered-idx-id lo hi offset limit)]))
@@ -8399,28 +8296,27 @@
                      [acc (EmitCountAcc 0)])
                  (unless (db-root-index-active? cur clustered-idx-id)
                    (perform TableNotFound))
-                 (vec-with-ref #:types ((Shared CowPager) u64) cv 0
-                   (lambda ([cp-sh : (Ref (Shared CowPager))])
-                     (with-view ([cp (shared-deref cp-sh)]
-                                 [kn (cow-pager-with-kbnodes cp)])
-                       (let ([_n
-                              (handle
-                                (db-root-idx-scan-range-offset-desc-span-paged cur index-id lo hi offset limit)
-                                [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)]
-                                [(KEmitKeySpan kb ko kl rid)
-                                 (when (and (>= rid 0) (<= (zext u64 rid) kl))
-                                   (let ([pko (zext u64 rid)])
-                                     (bytes-clear! pk)
-                                     (bytes-append-sub! pk kb (+ ko pko) (- kl pko))
-                                     (let ([_found
-                                            (handle
-                                              (db-root-idx-get-span-untracked-cow-fast cur kn clustered-idx-id pk)
-                                              [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)]
-                                              [(KEmitValSpan vbuf voff vlen)
-                                               (set-field! acc count (+ (field acc count) 1))
-                                               (perform KEmitKvSpan pk 0 (bytes-len pk) vbuf voff vlen)])])
-                                       (void))))])])
-                         (field acc count))))
+                 (if-let ([(Some cp-sh) (vec-get cv 0)])
+                   (with-view ([cp (shared-deref cp-sh)]
+                               [kn (cow-pager-with-kbnodes cp)])
+                     (let ([_n
+                            (handle
+                              (db-root-idx-scan-range-offset-desc-span-paged cur index-id lo hi offset limit)
+                              [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)]
+                              [(KEmitKeySpan kb ko kl rid)
+                               (when (and (>= rid 0) (<= (zext u64 rid) kl))
+                                 (let ([pko (zext u64 rid)])
+                                   (bytes-clear! pk)
+                                   (bytes-append-sub! pk kb (+ ko pko) (- kl pko))
+                                   (let ([_found
+                                          (handle
+                                            (db-root-idx-get-span-untracked-cow-fast cur kn clustered-idx-id pk)
+                                            [(LoadKBNode pid txid) (cow-pager-load-kbnode-posix-safe cp pid txid)]
+                                            [(KEmitValSpan vbuf voff vlen)
+                                             (set-field! acc count (+ (field acc count) 1))
+                                             (perform KEmitKvSpan pk 0 (bytes-len pk) vbuf voff vlen)])])
+                                     (void))))])])
+                       (field acc count)))
                    0))))))]
     [else
      (db-engine-idx-scan-clustered-rows-offset-desc-span-obj eng index-id clustered-idx-id lo hi offset limit)]))
@@ -8593,13 +8489,11 @@
          [(cow-pager-read-only? cp) -1]
          [(cow-pager-is-object? cp)
           (handle
-            (handle
-              (begin
-                (when (!= (sqlite_io_peek_page_err) 0) (perform DiskIO))
-                (let ([owned-dst (db-root-clone-ref dst)])
-                  (let ([_nv (cow-flush-and-publish-object-root-etag! eng cp owned-dst cur-txid exp-etag)])
-                    0)))
-              [(SuspendWait _tok) 0])
+            (begin
+              (when (!= (sqlite_io_peek_page_err) 0) (perform DiskIO))
+              (let ([owned-dst (db-root-clone-ref dst)])
+                (let ([_nv (cow-flush-and-publish-object-root-etag! eng cp owned-dst cur-txid exp-etag)])
+                  0)))
             [(CasConflict)
              (let ([_sy (db-engine-sync-remote! eng)]) (void))
              1]
@@ -9340,24 +9234,17 @@
   (field tx idx-read-range-count))
 
 (define-fn (vec-u32-get [v : (Ref (Vec u32))] [idx : u64]) -> u32
-  (vec-with-slice v
-    (lambda ([s : (Ref (Slice u32 n))] [n : u64])
-      (if (< idx n)
-          (slice-ref s idx)
-          0))))
+  (if-let ([(Some r) (vec-get v idx)]) (deref r) 0))
 
 (define-fn (tx-trunc-count [tx : (Ref TxState)]) -> u64
   (field tx trunc-count))
 
 (define-fn (trunc-vec-get [tt : (Ref (Vec TruncEntry))] [idx : u64]) -> TruncEntry
-  (vec-with-slice #:types (TruncEntry TruncEntry) tt
-    (lambda ([s : (Ref (Slice TruncEntry n))] [n : u64])
-      (if (< idx n)
-          (with-view ([e s -> (slice-at idx)])
-            (TruncEntry (field e table-id) (field e table-epoch)
-                        (field e at-data-mark) (field e at-idx-mark)
-                        (field e repl-seq) (field e repl-skey)))
-          (TruncEntry 0 0 0 0 0 0)))))
+  (if-let ([(Some e) (vec-get tt idx)])
+    (TruncEntry (field e table-id) (field e table-epoch)
+                (field e at-data-mark) (field e at-idx-mark)
+                (field e repl-seq) (field e repl-skey))
+    (TruncEntry 0 0 0 0 0 0)))
 
 (define-fn (tx-get-trunc-table-id [tx : (Ref TxState)] [idx : u64]) -> i32
   (let-view ([tt (field tx truncated-tables)])
@@ -9367,26 +9254,37 @@
         -1)))
 
 ;; O(1) lookup of truncation state for `table-id` (zero hashmap probe when trunc-count == 0!).
+;; Cold path for `tx-get-table-trunc` when `tx.trunc-count != 0`.
+(define-fn (tx-get-table-trunc-slow [tx : (Ref TxState)] [table-id : u32]) -> TruncMarks
+  #:inline never
+  (let-view ([tm (field tx truncated-table-map)])
+    (if-let ([(Some v) (hashmap-get tm table-id
+                         (lambda ([k : (Ref u32)]) (hash-u32 k))
+                         (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b)))])
+      (TruncMarks (field v truncated) (field v data-mark) (field v idx-mark))
+      (TruncMarks #f 0 0))))
+
 (define-fn (tx-get-table-trunc [tx : (Ref TxState)] [table-id : u32]) -> TruncMarks
+  #:inline always
   (if (= (field tx trunc-count) 0)
       (TruncMarks #f 0 0)
-      (let-view ([tm (field tx truncated-table-map)])
-        (hashmap-with-ref tm table-id
-          (lambda ([k : (Ref u32)]) (hash-u32 k))
-          (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b))
-          (lambda ([v : (Ref TruncMarks)])
-            (TruncMarks (field v truncated) (field v data-mark) (field v idx-mark)))
-          (TruncMarks #f 0 0)))))
+      (tx-get-table-trunc-slow tx table-id)))
+
+;; Cold path for `tx-get-index-trunc` when `tx.trunc-count != 0`.
+(define-fn (tx-get-index-trunc-slow [tx : (Ref TxState)] [index-id : u32]) -> TruncMarks
+  #:inline never
+  (let ([tid (let-view ([sn (field tx snapshot)])
+               (db-root-index-table-id sn index-id))])
+    (if (< tid 0)
+        (TruncMarks #f 0 0)
+        (tx-get-table-trunc-slow tx (trunc u32 (zext u64 tid))))))
 
 ;; O(1) lookup of truncation state for `index-id` via its owning `table-id`.
 (define-fn (tx-get-index-trunc [tx : (Ref TxState)] [index-id : u32]) -> TruncMarks
+  #:inline always
   (if (= (field tx trunc-count) 0)
       (TruncMarks #f 0 0)
-      (let ([tid (let-view ([sn (field tx snapshot)])
-                   (db-root-index-table-id sn index-id))])
-        (if (< tid 0)
-            (TruncMarks #f 0 0)
-            (tx-get-table-trunc tx (trunc u32 (zext u64 tid)))))))
+      (tx-get-index-trunc-slow tx index-id)))
 
 (define-fn (tx-set-repl-suppress! [tx : (Mut TxState)] [suppress? : bool]) -> bool
   (let ([prev (field tx repl-suppress)])
@@ -9400,10 +9298,10 @@
   (let-view ([m (field tx repl-skey-map)])
     (if (= (hashmap-len m) 0)
         0
-        (hashmap-with-ref m tid
-          (lambda ([k : (Ref u32)]) (hash-u32 k))
-          (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b))
-          (lambda ([v : (Ref u64)]) (deref v))
+        (if-let ([(Some v) (hashmap-get m tid
+                             (lambda ([k : (Ref u32)]) (hash-u32 k))
+                             (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b)))])
+          (deref v)
           0))))
 
 (define-fn (tx-repl-set-skey! [tx : (Mut TxState)] [tid : u32] [skey : u64]) -> Unit
@@ -9419,20 +9317,22 @@
   (let ([n (let-view ([ds (field tx repl-ddls)]) (vec-len ds))])
     (loop ([i : u64 0]) #:invariant (<= i n)
       (when (< i n)
-        (let* ([tid (let-view ([ds (field tx repl-ddls)])
-                      (vec-with-ref ds i (lambda ([d : (Ref TxReplDdl)]) (field d table-id)) (trunc u32 0)))]
-               [sk  (let-view ([ds (field tx repl-ddls)])
-                      (vec-with-ref ds i (lambda ([d : (Ref TxReplDdl)]) (field d schema-key)) 0))]
-               [k   (let-view ([ds (field tx repl-ddls)])
-                      (vec-with-ref ds i (lambda ([d : (Ref TxReplDdl)]) (field d ddl-kind)) (trunc u8 0)))]
-               [otid (let-view ([ds (field tx repl-ddls)])
-                       (vec-with-ref ds i (lambda ([d : (Ref TxReplDdl)]) (field d old-table-id)) (trunc u32 0)))])
-          (when (> sk 0)
-            (tx-repl-set-skey! tx tid sk))
-          (when (= k (REPL_DDL_DROP_TABLE))
-            (tx-repl-set-skey! tx tid 0))
-          (when (= k (REPL_DDL_ALTER_RENAME_TBL))
-            (tx-repl-set-skey! tx otid 0)))
+        (var [tid  : u32 (trunc u32 0)])
+        (var [sk   : u64 0])
+        (var [k    : u8  (trunc u8 0)])
+        (var [otid : u32 (trunc u32 0)])
+        (let-view ([ds (field tx repl-ddls)])
+          (when-let ([(Some d) (vec-get ds i)])
+            (set! tid (field d table-id))
+            (set! sk (field d schema-key))
+            (set! k (field d ddl-kind))
+            (set! otid (field d old-table-id))))
+        (when (> sk 0)
+          (tx-repl-set-skey! tx tid sk))
+        (when (= k (REPL_DDL_DROP_TABLE))
+          (tx-repl-set-skey! tx tid 0))
+        (when (= k (REPL_DDL_ALTER_RENAME_TBL))
+          (tx-repl-set-skey! tx otid 0))
         (recur (+ i 1))))))
 
 ;; Stage a structured DDL event into `tx.repl-ddls`, allocating a fresh tx-local `schema-key`
@@ -9542,8 +9442,8 @@
       [(KSomeNode tree) (shared-clone tree)])))
 
 (define-fn (ddl-ops-get [ops : (Ref (Vec TxDdlOp))] [idx : u64]) -> TxDdlOp
-  (vec-with-ref #:types (TxDdlOp TxDdlOp) ops idx
-    (lambda ([op : (Ref TxDdlOp)]) (ddl-op-clone op))
+  (if-let ([(Some op) (vec-get ops idx)])
+    (ddl-op-clone op)
     (TxDdlOp (trunc u8 0) (trunc u32 0) (trunc u32 0) (trunc u8 0) (bytes-empty) (bytes-empty) (KNoNode))))
 
 (define-fn (ddl-ops-uses-slot? [ops : (Ref (Vec TxDdlOp))]
@@ -9886,9 +9786,7 @@
           (loop ([rem : u64 rlen]) #:invariant (<= rem rlen)
             (when (> rem 0)
               (let ([top-mark (let-view ([rds (field tx repl-ddls)])
-                                (vec-with-ref rds (- rem 1)
-                                  (lambda ([d : (Ref TxReplDdl)]) (field d at-ddl-len))
-                                  0))])
+                                (if-let ([(Some d) (vec-get rds (- rem 1))]) (field d at-ddl-len) 0))])
                 (when (> top-mark saved-len)
                   (let ([_p (let-view #:mut ([rds (field tx repl-ddls)]) (vec-pop! rds))])
                     (set! popped-any #t)
@@ -9938,9 +9836,8 @@
                      (with-view #:mut ([wm (field tx write-map)] [ws (field tx writes)])
                        (log-index-undo! wm (hash-tx-key tid key) (vec-len ws) prev)
                        (when (>= prev 0)
-                         (vec-with-mut ws (zext u64 prev)
-                           (lambda ([pe : (Mut WriteEntry)]) (set-field! pe active #t))
-                           (void)))))
+                         (when-let ([(Some pe) (vec-get-mut ws (zext u64 prev))])
+                           (set-field! pe active #t)))))
                    (let-view #:mut ([dt (field tx dirty-tables)])
                      (dirty-count-dec! dt tid)))]))
             (recur (- rem 1)))))
@@ -9963,9 +9860,8 @@
                      (let-view ([k (field e key)])
                        (log-index-undo! wm (hash-idx-key iid k) (vec-len ws) prev))
                      (when (>= prev 0)
-                       (vec-with-mut ws (zext u64 prev)
-                         (lambda ([pe : (Mut IdxWriteEntry)]) (set-field! pe active #t))
-                         (void))))
+                       (when-let ([(Some pe) (vec-get-mut ws (zext u64 prev))])
+                         (set-field! pe active #t))))
                    (let-view #:mut ([di (field tx dirty-indexes)])
                      (dirty-count-dec! di iid))
                    (unless (field e is-delete)
@@ -9979,9 +9875,7 @@
           (let ([tn (let-view ([irt (field tx idx-repl-tags)]) (vec-len irt))])
             (when (> tn 0)
               (let ([pos (let-view ([irt (field tx idx-repl-tags)])
-                           (vec-with-ref irt (- tn 1)
-                             (lambda ([t : (Ref IdxReplTag)]) (field t idx-write-pos))
-                             0))])
+                           (if-let ([(Some t) (vec-get irt (- tn 1))]) (field t idx-write-pos) 0))])
                 (when (>= pos new-ic)
                   (let ([_p (let-view #:mut ([irt (field tx idx-repl-tags)]) (vec-pop! irt))])
                     (void))
@@ -10025,12 +9919,11 @@
 ;; O(1) indexed write-log lookup (skips entries shadowed by a subsequent truncate of the same table)
 (define-fn (tx-get-write-at [tx : (Ref TxState)] [idx : u64]) -> OptWriteEntry
   (let-view ([ws (field tx writes)])
-    (vec-with-ref ws idx
-      (lambda ([e : (Ref WriteEntry)])
-        (let ([tm (tx-get-table-trunc tx (field e table-id))])
-          (if (and (field tm truncated) (< idx (field tm data-mark)))
-              (NoWriteEntry)
-              (SomeWriteEntry (write-entry-clone e)))))
+    (if-let ([(Some e) (vec-get ws idx)])
+      (let ([tm (tx-get-table-trunc tx (field e table-id))])
+        (if (and (field tm truncated) (< idx (field tm data-mark)))
+            (NoWriteEntry)
+            (SomeWriteEntry (write-entry-clone e))))
       (NoWriteEntry))))
 
 ;; O(1) single-probe dedup + append for primary range read-set (capturing `table-epoch`).
@@ -10042,9 +9935,8 @@
          [prev (with-view #:mut ([m (field tx read-range-set)] [rs (field tx read-ranges)])
                  (log-index-set! m h (vec-len rs) #f
                    (lambda ([i : u64])
-                     (vec-with-ref rs i
-                       (lambda ([e : (Ref ReadRangeEntry)])
-                         (and (= (field e table-id) table-id) (= (field e lo) lo) (= (field e hi) hi)))
+                     (if-let ([(Some e) (vec-get rs i)])
+                       (and (= (field e table-id) table-id) (= (field e lo) lo) (= (field e hi) hi))
                        #f))))])
     (when (< prev 0)
       (let ([ep (let-view ([sn (field tx snapshot)])
@@ -10058,9 +9950,8 @@
   (let ([prev (with-view #:mut ([m (field tx read-key-set)] [rs (field tx read-keys)])
                 (log-index-set! m (hash-tx-key table-id key) (vec-len rs) #f
                   (lambda ([i : u64])
-                    (vec-with-ref rs i
-                      (lambda ([e : (Ref ReadKeyEntry)])
-                        (and (= (field e table-id) table-id) (= (field e key) key)))
+                    (if-let ([(Some e) (vec-get rs i)])
+                      (and (= (field e table-id) table-id) (= (field e key) key))
                       #f))))])
     (when (< prev 0)
       (let ([ep (let-view ([sn (field tx snapshot)])
@@ -10079,12 +9970,11 @@
                               [i : u64] [index-id : u32]
                               [lo : (Ref Bytes)] [hi : (Ref Bytes)] [unbounded : bool]) -> bool
   #:inline always
-  (vec-with-ref rs i
-    (lambda ([e : (Ref IdxReadRangeEntry)])
-      (and (= (field e index-id) index-id)
-           (= (field e unbounded-hi) unbounded)
-           (idx-read-arena-eq? arena (field e lo-off) (field e lo-len) lo)
-           (or unbounded (idx-read-arena-eq? arena (field e hi-off) (field e hi-len) hi))))
+  (if-let ([(Some e) (vec-get rs i)])
+    (and (= (field e index-id) index-id)
+         (= (field e unbounded-hi) unbounded)
+         (idx-read-arena-eq? arena (field e lo-off) (field e lo-len) lo)
+         (or unbounded (idx-read-arena-eq? arena (field e hi-off) (field e hi-len) hi)))
     #f))
 
 ;; O(1) single-probe dedup + append for secondary index range read-set (capturing `index-epoch`).
@@ -10145,10 +10035,9 @@
 ;; Subtract unsigned so a range crossing zero also works at the i64 limits.
 (define-fn (dense-write-position [ws : (Ref (Vec WriteEntry))] [tid : u32] [key : i64]) -> i64
   (let ([n (vec-len ws)])
-    (vec-with-ref ws 0
-      (lambda ([first : (Ref WriteEntry)])
-        (let ([pos (- (zext u64 key) (zext u64 (field first key)))])
-          (if (and (= (field first table-id) tid) (< pos n)) (zext i64 pos) -1)))
+    (if-let ([(Some first) (vec-get ws 0)])
+      (let ([pos (- (zext u64 key) (zext u64 (field first key)))])
+        (if (and (= (field first table-id) tid) (< pos n)) (zext i64 pos) -1))
       -1)))
 
 ;; At the first discontinuity, index all earlier writes once. Every key is
@@ -10156,13 +10045,12 @@
 (define-fn (tx-index-dense-writes! [tx : (Mut TxState)]) -> Unit
   #:inline never
   (with-view #:mut ([wm (field tx write-map)] [ws (field tx writes)])
-    (vec-with-slice #:types (WriteEntry Unit) ws
-      (lambda ([s : (Ref (Slice WriteEntry n))] [n : u64])
-        (for-index ([i n])
-          (with-view ([e s -> (slice-at i)])
-            (let ([_pos (log-index-set! wm (hash-tx-key (field e table-id) (field e key)) i #f
-                          (lambda ([_p : u64]) #f))])
-              (void)))))))
+    (let-view ([(s n) (vec-slice ws)])
+      (for-index ([i n])
+        (with-view ([e s -> (slice-at i)])
+          (let ([_pos (log-index-set! wm (hash-tx-key (field e table-id) (field e key)) i #f
+                        (lambda ([_p : u64]) #f))])
+            (void))))))
   (set-field! tx dense-writes #f))
 
 ;; Private write-set lookup, respecting transactional truncation.
@@ -10181,13 +10069,12 @@
                 (if (and (field tm truncated) (< uidx (field tm data-mark)))
                     (WriteHitDeleted)
                     (let-view ([ws (field tx writes)])
-                      (vec-with-ref ws uidx
-                        (lambda ([e : (Ref WriteEntry)])
-                          (if (not (field e active))
-                              (if (field tm truncated) (WriteHitDeleted) (WriteMiss))
-                              (if (field e is-delete)
-                                  (WriteHitDeleted)
-                                  (WriteHitPos uidx))))
+                      (if-let ([(Some e) (vec-get ws uidx)])
+                        (if (not (field e active))
+                            (if (field tm truncated) (WriteHitDeleted) (WriteMiss))
+                            (if (field e is-delete)
+                                (WriteHitDeleted)
+                                (WriteHitPos uidx)))
                         (if (field tm truncated) (WriteHitDeleted) (WriteMiss)))))))))))
 
 ;; Append and shadow the previous write to this table/key, if any.
@@ -10221,11 +10108,8 @@
     (set-field! tx repl-seq (+ rseq 1))
     (when (>= prev 0)
       (let-view #:mut ([ws (field tx writes)])
-        (vec-with-mut ws (zext u64 prev)
-          (lambda ([pe : (Mut WriteEntry)])
-            (set-field! pe active #f)
-            (void))
-          (void))))
+        (when-let ([(Some pe) (vec-get-mut ws (zext u64 prev))])
+          (set-field! pe active #f))))
     (let-view #:mut ([ws (field tx writes)])
       (vec-push! ws (WriteEntry #t table-id ep is-del key val prev eff-op rseq rskey old-pk)))
     (let-view #:mut ([dt (field tx dirty-tables)])
@@ -10264,13 +10148,10 @@
   (let ([n (field tx write-count)])
     (when (and (> n 0) (not (field tx repl-suppress)))
       (let-view #:mut ([ws (field tx writes)])
-        (vec-with-mut ws (- n 1)
-          (lambda ([e : (Mut WriteEntry)])
-            (set-field! e repl-op repl-op)
-            (when (> (bytes-len old-pk) 0)
-              (set-field! e old-pk (bytes-clone old-pk)))
-            (void))
-          (void))))))
+        (when-let ([(Some e) (vec-get-mut ws (- n 1))])
+          (set-field! e repl-op repl-op)
+          (when (> (bytes-len old-pk) 0)
+            (set-field! e old-pk (bytes-clone old-pk))))))))
 
 ;; Secondary writes own the only copy of each key (and optional val payload).
 (define-fn (tx-append-idx-write! [tx : (Mut TxState)]
@@ -10292,11 +10173,8 @@
                    (lambda ([i : u64]) (idx-write-matches? ws i index-id key))))])
     (when (>= prev 0)
       (let-view #:mut ([iws (field tx idx-writes)])
-        (vec-with-mut iws (zext u64 prev)
-          (lambda ([pe : (Mut IdxWriteEntry)])
-            (set-field! pe active #f)
-            (void))
-          (void))))
+        (when-let ([(Some pe) (vec-get-mut iws (zext u64 prev))])
+          (set-field! pe active #f))))
     (let-view #:mut ([iws (field tx idx-writes)])
       (vec-push! iws (IdxWriteEntry #t #f is-del index-id ep key val rowid prev)))
     (let-view #:mut ([di (field tx dirty-indexes)])
@@ -10335,8 +10213,8 @@
     (let ([pos (log-index-find wm (hash-idx-key-span iid kbuf koff klen)
                  (lambda ([i : u64]) (idx-write-matches-span? ws i iid kbuf koff klen)))])
       (and (>= pos 0)
-           (vec-with-ref ws (zext u64 pos)
-             (lambda ([e : (Ref IdxWriteEntry)]) (and (field e active) (field e is-delete)))
+           (if-let ([(Some e) (vec-get ws (zext u64 pos))])
+             (and (field e active) (field e is-delete))
              #f)))))
 
 (define-fn (tx-idx-put [tx : (Mut TxState)] [index-id : u32] [key : Bytes] [rowid : i64]) -> Unit
@@ -10364,15 +10242,14 @@
                (let-view #:mut ([irt (field tx idx-repl-tags)])
                  (let ([tn (vec-len irt)])
                    (if (> tn 0)
-                       (vec-with-mut irt (- tn 1)
-                         (lambda ([tag : (Mut IdxReplTag)])
-                           (if (= (field tag idx-write-pos) target)
-                               (begin
-                                 (set-field! tag repl-op repl-op)
-                                 (when (> (bytes-len old-pk) 0)
-                                   (set-field! tag old-pk (bytes-clone old-pk)))
-                                 #t)
-                               #f))
+                       (if-let ([(Some tag) (vec-get-mut irt (- tn 1))])
+                         (if (= (field tag idx-write-pos) target)
+                             (begin
+                               (set-field! tag repl-op repl-op)
+                               (when (> (bytes-len old-pk) 0)
+                                 (set-field! tag old-pk (bytes-clone old-pk)))
+                               #t)
+                             #f)
                          #f)
                        #f)))])
         (unless updated
@@ -10387,7 +10264,7 @@
     (loop ([lo : u64 0] [hi : u64 n]) #:invariant (and (<= lo hi) (<= hi n))
       (if (< lo hi)
           (let* ([mid (+ lo (shr (- hi lo) 1))]
-                 [mp  (vec-with-ref tags mid (lambda ([t : (Ref IdxReplTag)]) (field t idx-write-pos)) 0)])
+                 [mp  (if-let ([(Some t) (vec-get tags mid)]) (field t idx-write-pos) 0)])
             (cond
               [(= mp pos) (zext i64 mid)]
               [(< mp pos) (recur (+ mid 1) hi)]
@@ -10411,43 +10288,32 @@
           (let* ([del-ti  (- tn 2)]
                  [put-ti  (- tn 1)]
                  [del-ok  (let-view ([irt (field tx idx-repl-tags)])
-                            (vec-with-ref irt del-ti
-                              (lambda ([t : (Ref IdxReplTag)])
-                                (and (= (field t idx-write-pos) del-pos)
-                                     (= (field t repl-op) (REPL_OP_DELETE))))
+                            (if-let ([(Some t) (vec-get irt del-ti)])
+                              (and (= (field t idx-write-pos) del-pos)
+                                   (= (field t repl-op) (REPL_OP_DELETE)))
                               #f))]
                  [put-ok  (let-view ([irt (field tx idx-repl-tags)])
-                            (vec-with-ref irt put-ti
-                              (lambda ([t : (Ref IdxReplTag)])
-                                (= (field t idx-write-pos) put-pos))
+                            (if-let ([(Some t) (vec-get irt put-ti)])
+                              (= (field t idx-write-pos) put-pos)
                               #f))])
             (when (and del-ok put-ok)
               (let ([put-prev (let-view ([iws (field tx idx-writes)])
-                                (vec-with-ref iws put-pos
-                                  (lambda ([e : (Ref IdxWriteEntry)]) (field e prev-idx))
-                                  -1))])
+                                (if-let ([(Some e) (vec-get iws put-pos)]) (field e prev-idx) -1))])
                 (if (>= put-prev 0)
                     ;; `new-pk` already had a write in this tx (e.g. OR REPLACE): keep DELETE(old-pk) + PUT(new-pk)
                     (let-view #:mut ([irt (field tx idx-repl-tags)])
-                      (vec-with-mut irt del-ti
-                        (lambda ([t : (Mut IdxReplTag)])
-                          (when (> (bytes-len old-pk) 0)
-                            (set-field! t old-pk (bytes-clone old-pk)))
-                          (void))
-                        (void)))
+                      (when-let ([(Some t) (vec-get-mut irt del-ti)])
+                        (when (> (bytes-len old-pk) 0)
+                          (set-field! t old-pk (bytes-clone old-pk)))))
                     ;; Merge into a single event on `put-ti` and suppress `del-ti`.
                     (let* ([tm      (tx-get-table-trunc tx table-id)]
                            [min-i   (if (field tm truncated) (field tm idx-mark) 0)]
                            [del-seq (let-view ([irt (field tx idx-repl-tags)])
-                                      (vec-with-ref irt del-ti
-                                        (lambda ([t : (Ref IdxReplTag)]) (field t repl-seq))
-                                        0))]
+                                      (if-let ([(Some t) (vec-get irt del-ti)]) (field t repl-seq) 0))]
                            [drop-s  (let-view ([rds (field tx repl-ddls)])
                                       (repl-last-drop-seq-before rds table-id del-seq))]
                            [del-prev (let-view ([iws (field tx idx-writes)])
-                                       (vec-with-ref iws del-pos
-                                         (lambda ([e : (Ref IdxWriteEntry)]) (field e prev-idx))
-                                         -1))])
+                                       (if-let ([(Some e) (vec-get iws del-pos)]) (field e prev-idx) -1))])
                       (var ([orig-op : u8 (trunc u8 0)])
                         (var ([orig-pk : Bytes (bytes-empty)])
                           (var ([steps : u64 0])
@@ -10456,39 +10322,28 @@
                                 (let ([up (zext u64 p)])
                                   (when (>= up min-i)
                                     (let ([next-p (let-view ([iws (field tx idx-writes)])
-                                                    (vec-with-ref iws up
-                                                      (lambda ([e : (Ref IdxWriteEntry)]) (field e prev-idx))
-                                                      -1))]
+                                                    (if-let ([(Some e) (vec-get iws up)]) (field e prev-idx) -1))]
                                           [ti     (let-view ([irt (field tx idx-repl-tags)])
                                                     (tx-idx-find-repl-tag-by-pos irt up))])
                                       (when (>= ti 0)
-                                        (let* ([uti  (zext u64 ti)]
-                                               [pseq (let-view ([irt (field tx idx-repl-tags)])
-                                                       (vec-with-ref irt uti
-                                                         (lambda ([t : (Ref IdxReplTag)]) (zext i64 (field t repl-seq)))
-                                                         -1))]
-                                               [pop  (let-view ([irt (field tx idx-repl-tags)])
-                                                       (vec-with-ref irt uti
-                                                         (lambda ([t : (Ref IdxReplTag)]) (field t repl-op))
-                                                         (trunc u8 0)))])
-                                          (when (and (> pseq drop-s) (> pop (trunc u8 0)))
-                                            (set! orig-op pop)
-                                            (let ([ppk (let-view ([irt (field tx idx-repl-tags)])
-                                                         (vec-with-ref irt uti
-                                                           (lambda ([t : (Ref IdxReplTag)])
-                                                             (let-view ([pk (field t old-pk)]) (bytes-clone pk)))
-                                                           (bytes-empty)))])
-                                              (when (> (bytes-len ppk) 0)
-                                                (set! orig-pk ppk)))
-                                            (set! steps (+ steps 1))
-                                            (recur next-p))))))))))
+                                        (var [cont? : bool #f])
+                                        (let-view ([irt (field tx idx-repl-tags)])
+                                          (when-let ([(Some t) (vec-get irt (zext u64 ti))])
+                                            (let ([pseq (zext i64 (field t repl-seq))]
+                                                  [pop  (field t repl-op)])
+                                              (when (and (> pseq drop-s) (> pop (trunc u8 0)))
+                                                (set! orig-op pop)
+                                                (let-view ([pk (field t old-pk)])
+                                                  (when (> (bytes-len pk) 0)
+                                                    (set! orig-pk (bytes-clone pk))))
+                                                (set! steps (+ steps 1))
+                                                (set! cont? #t)))))
+                                        (when cont?
+                                          (recur next-p)))))))))
                           ;; Suppress `del-ti`
                           (let-view #:mut ([irt (field tx idx-repl-tags)])
-                            (vec-with-mut irt del-ti
-                              (lambda ([t : (Mut IdxReplTag)])
-                                (set-field! t repl-op (trunc u8 0))
-                                (void))
-                              (void)))
+                            (when-let ([(Some t) (vec-get-mut irt del-ti)])
+                              (set-field! t repl-op (trunc u8 0))))
                           ;; Update `put-ti`: INSERT if row originated as INSERT in this tx, else UPDATE(orig_pk or old_pk)
                           (let ([eff-op (if (= orig-op (REPL_OP_INSERT))
                                             (REPL_OP_INSERT)
@@ -10499,12 +10354,9 @@
                                                 orig-pk
                                                 (bytes-clone old-pk)))])
                             (let-view #:mut ([irt (field tx idx-repl-tags)])
-                              (vec-with-mut irt put-ti
-                                (lambda ([t : (Mut IdxReplTag)])
-                                  (set-field! t repl-op eff-op)
-                                  (set-field! t old-pk (bytes-clone eff-pk))
-                                  (void))
-                                (void))))))))))))))))
+                              (when-let ([(Some t) (vec-get-mut irt put-ti)])
+                                (set-field! t repl-op eff-op)
+                                (set-field! t old-pk (bytes-clone eff-pk)))))))))))))))))
 
 (define-fn (tx-idx-put-val-repl! [tx : (Mut TxState)]
                                  [table-id : u32]
@@ -10540,13 +10392,12 @@
                 (if (and (field tm truncated) (< uidx (field tm idx-mark)))
                     (WriteHitDeleted)
                     (let-view ([ws (field tx idx-writes)])
-                      (vec-with-ref ws uidx
-                        (lambda ([e : (Ref IdxWriteEntry)])
-                          (if (not (field e active))
-                              (if (field tm truncated) (WriteHitDeleted) (WriteMiss))
-                              (if (field e is-delete)
-                                  (WriteHitDeleted)
-                                  (WriteHitPos uidx))))
+                      (if-let ([(Some e) (vec-get ws uidx)])
+                        (if (not (field e active))
+                            (if (field tm truncated) (WriteHitDeleted) (WriteMiss))
+                            (if (field e is-delete)
+                                (WriteHitDeleted)
+                                (WriteHitPos uidx)))
                         (if (field tm truncated) (WriteHitDeleted) (WriteMiss)))))))))))
 
 ;; O(1) transactional table truncation (`DELETE FROM t;` with no WHERE):
@@ -10626,26 +10477,27 @@
                           [head : (Fn ([item : (Ref T)]) -> u64)]
                           [finish : (Fn ([s : (Mut (Slice T n))] [n : u64]) -> Unit)]) -> Unit
   (when (and (< lo hi) (<= hi (vec-len v)) (> (- hi lo) 1))
-    (let* ([first (vec-with-ref v lo head 0)]
+    (let* ([first (if-let ([(Some r) (vec-get v lo)]) (head r) 0)]
            [diff (if (< (- hi lo) 256)
                      0
                      (loop ([i : u64 lo] [d : u64 0]) #:invariant (<= i hi)
                        (if (< i hi)
-                           (recur (+! i 1) (bitor d (bitxor first (vec-with-ref v i head 0))))
+                           (let ([h (if-let ([(Some r) (vec-get v i)]) (head r) 0)])
+                             (recur (+! i 1) (bitor d (bitxor first h))))
                            d)))])
       (if (= diff 0)
-          (vec-with-mut-slice #:types (T Unit) v
-            (lambda ([s : (Mut (Slice T n))] [n : u64])
-              (when (<= hi n)
-                (let ([len (- hi lo)])
-                  (let-view #:mut ([run (sub-slice s lo len)])
-                    (finish run len))))))
+          (let-view ([(s n) (vec-mut-slice v)])
+            (when (<= hi n)
+              (let ([len (- hi lo)])
+                (let-view #:mut ([run (sub-slice s lo len)])
+                  (finish run len)))))
           (let* ([shift (radix-shift diff)]
                  [ends : (Array u64 256) (array-repeat 0 256)]
                  [next : (Array u64 256) (array-repeat 0 256)])
             (loop ([i : u64 lo]) #:invariant (<= i hi)
               (when (< i hi)
-                (let ([b (radix-digit (vec-with-ref v i head 0) shift)])
+                (let* ([h (if-let ([(Some r) (vec-get v i)]) (head r) 0)]
+                       [b (radix-digit h shift)])
                   (array-set! ends b (+ (array-ref ends b) 1)))
                 (recur (+! i 1))))
             (loop ([b : u64 0] [start : u64 lo]) #:invariant (<= b 256)
@@ -10659,7 +10511,8 @@
               (when (< b 256)
                 (let ([i (array-ref next b)])
                   (if (< i (array-ref ends b))
-                      (let* ([d (radix-digit (vec-with-ref v i head 0) shift)]
+                      (let* ([h   (if-let ([(Some r) (vec-get v i)]) (head r) 0)]
+                             [d   (radix-digit h shift)]
                              [dst (array-ref next d)])
                         (when (!= b d)
                           (let ([_swapped (vec-swap! v i dst)]) (void)))
@@ -10709,12 +10562,11 @@
               (slice-set! s hole val)))))))
 
 (define-fn (bpacked-sort! [v : (Mut (Vec BPackedItem))]) -> Unit
-  (unless (vec-with-slice v
-            (lambda ([s : (Ref (Slice BPackedItem n))] [n : u64])
-              (loop ([i : u64 1]) #:invariant (>= i 1)
-                (or (>= i n)
-                    (and (<= (field (slice-ref s (- i 1)) key) (field (slice-ref s i) key))
-                         (recur (+! i 1)))))))
+  (unless (let-view ([(s n) (vec-slice v)])
+            (loop ([i : u64 1]) #:invariant (>= i 1)
+              (or (>= i n)
+                  (and (<= (field (slice-ref s (- i 1)) key) (field (slice-ref s i) key))
+                       (recur (+! i 1))))))
     (packed-radix! v 0 (vec-len v)
       (lambda ([e : (Ref BPackedItem)]) (bitxor (zext u64 (field e key)) #x8000000000000000))
       (lambda ([s : (Mut (Slice BPackedItem n))] [n : u64])
@@ -10789,13 +10641,12 @@
               (slice-set! s hole val)))))))
 
 (define-fn (kpacked-sort! [arena : (Ref Bytes)] [v : (Mut (Vec KPackedItem))]) -> Unit
-  (unless (vec-with-slice v
-            (lambda ([s : (Ref (Slice KPackedItem n))] [n : u64])
-              (loop ([i : u64 1]) #:invariant (>= i 1)
-                (or (>= i n)
-                    (and (<= (with-view ([a s -> (slice-at (- i 1))] [b s -> (slice-at i)])
-                               (kpacked-item-cmp arena a b)) 0)
-                         (recur (+! i 1)))))))
+  (unless (let-view ([(s n) (vec-slice v)])
+            (loop ([i : u64 1]) #:invariant (>= i 1)
+              (or (>= i n)
+                  (and (<= (with-view ([a s -> (slice-at (- i 1))] [b s -> (slice-at i)])
+                             (kpacked-item-cmp arena a b)) 0)
+                       (recur (+! i 1))))))
     (packed-radix! v 0 (vec-len v)
       (lambda ([e : (Ref KPackedItem)]) (field e head))
       (lambda ([s : (Mut (Slice KPackedItem n))] [n : u64])
@@ -10868,13 +10719,12 @@
               (slice-set! s hole val)))))))
 
 (define-fn (kpacked-kv-sort! [arena : (Ref Bytes)] [v : (Mut (Vec KPackedKvItem))]) -> Unit
-  (unless (vec-with-slice v
-            (lambda ([s : (Ref (Slice KPackedKvItem n))] [n : u64])
-              (loop ([i : u64 1]) #:invariant (>= i 1)
-                (or (>= i n)
-                    (and (<= (with-view ([a s -> (slice-at (- i 1))] [b s -> (slice-at i)])
-                               (kpacked-kv-item-cmp arena a b)) 0)
-                         (recur (+! i 1)))))))
+  (unless (let-view ([(s n) (vec-slice v)])
+            (loop ([i : u64 1]) #:invariant (>= i 1)
+              (or (>= i n)
+                  (and (<= (with-view ([a s -> (slice-at (- i 1))] [b s -> (slice-at i)])
+                             (kpacked-kv-item-cmp arena a b)) 0)
+                       (recur (+! i 1))))))
     (packed-radix! v 0 (vec-len v)
       (lambda ([e : (Ref KPackedKvItem)]) (field e head))
       (lambda ([s : (Mut (Slice KPackedKvItem n))] [n : u64])
@@ -10940,49 +10790,48 @@
                                   [table-id : u32]
                                   [min-idx : u64]
                                   [ver : u64]) -> (Shared BNode)
-  (vec-with-slice ws
-    (lambda ([s : (Ref (Slice WriteEntry wlen))] [wlen : u64])
-      (if (>= min-idx wlen)
-          (btree-empty-with-ver ver)
-          (let ([cnt (loop ([i : u64 min-idx] [c : u64 0]) #:invariant (and (>= i min-idx) (<= i wlen))
-                       (if (< i wlen)
-                           (let ([hit (with-view ([e s -> (slice-at i)])
-                                        (and (field e active)
-                                             (not (field e is-delete))
-                                             (= (field e table-id) table-id)))])
-                             (recur (+ i 1) (if hit (+ c 1) c)))
-                           c))]
-                [tot (loop ([i : u64 min-idx] [b : u64 0]) #:invariant (and (>= i min-idx) (<= i wlen))
-                       (if (< i wlen)
-                           (let ([add (with-view ([e s -> (slice-at i)])
-                                        (if (and (field e active)
-                                                 (not (field e is-delete))
-                                                 (= (field e table-id) table-id))
-                                            (let-view ([v (field e val)]) (bytes-len v))
-                                            0))])
-                             (recur (+ i 1) (+ b add)))
-                           b))])
-            (if (= cnt 0)
-                (btree-empty-with-ver ver)
-                (let ([arena (bytes-with-cap tot)]
-                      [items (vec-with-cap #:types (BPackedItem) cnt)])
-                  (loop ([i : u64 min-idx]) #:invariant (and (>= i min-idx) (<= i wlen))
-                    (when (< i wlen)
-                      (with-view ([e s -> (slice-at i)])
-                        (when (and (field e active)
-                                   (not (field e is-delete))
-                                   (= (field e table-id) table-id))
-                          (let-view ([v (field e val)])
-                            (let ([voff (bytes-len arena)]
-                                  [vlen (bytes-len v)])
-                              (when (> vlen 0)
-                                (bytes-append! arena v))
-                              (vec-push! items (BPackedItem (field e key)
-                                                            (trunc u32 voff)
-                                                            (trunc u32 vlen)))))))
-                      (recur (+ i 1))))
-                  (bpacked-sort! items)
-                  (btree-from-sorted-packed arena items ver))))))))
+  (let-view ([(s wlen) (vec-slice ws)])
+    (if (>= min-idx wlen)
+        (btree-empty-with-ver ver)
+        (let ([cnt (loop ([i : u64 min-idx] [c : u64 0]) #:invariant (and (>= i min-idx) (<= i wlen))
+                     (if (< i wlen)
+                         (let ([hit (with-view ([e s -> (slice-at i)])
+                                      (and (field e active)
+                                           (not (field e is-delete))
+                                           (= (field e table-id) table-id)))])
+                           (recur (+ i 1) (if hit (+ c 1) c)))
+                         c))]
+              [tot (loop ([i : u64 min-idx] [b : u64 0]) #:invariant (and (>= i min-idx) (<= i wlen))
+                     (if (< i wlen)
+                         (let ([add (with-view ([e s -> (slice-at i)])
+                                      (if (and (field e active)
+                                               (not (field e is-delete))
+                                               (= (field e table-id) table-id))
+                                          (let-view ([v (field e val)]) (bytes-len v))
+                                          0))])
+                           (recur (+ i 1) (+ b add)))
+                         b))])
+          (if (= cnt 0)
+              (btree-empty-with-ver ver)
+              (let ([arena (bytes-with-cap tot)]
+                    [items (vec-with-cap #:types (BPackedItem) cnt)])
+                (loop ([i : u64 min-idx]) #:invariant (and (>= i min-idx) (<= i wlen))
+                  (when (< i wlen)
+                    (with-view ([e s -> (slice-at i)])
+                      (when (and (field e active)
+                                 (not (field e is-delete))
+                                 (= (field e table-id) table-id))
+                        (let-view ([v (field e val)])
+                          (let ([voff (bytes-len arena)]
+                                [vlen (bytes-len v)])
+                            (when (> vlen 0)
+                              (bytes-append! arena v))
+                            (vec-push! items (BPackedItem (field e key)
+                                                          (trunc u32 voff)
+                                                          (trunc u32 vlen)))))))
+                    (recur (+ i 1))))
+                (bpacked-sort! items)
+                (btree-from-sorted-packed arena items ver)))))))
 
 ;; Collect active non-delete secondary index writes for `index-id` at index >= `min-idx`,
 ;; sort in-place using 8-byte `head` fast path, and bottom-up bulk-load a balanced `KBNode`!
@@ -10990,113 +10839,112 @@
                                 [index-id : u32]
                                 [min-idx : u64]
                                 [ver : u64]) -> (Shared KBNode)
-  (vec-with-slice iws
-    (lambda ([s : (Ref (Slice IdxWriteEntry iwlen))] [iwlen : u64])
-      (if (>= min-idx iwlen)
-          (kbtree-empty-with-ver ver)
-          (let ([cnt (loop ([i : u64 min-idx] [c : u64 0]) #:invariant (and (>= i min-idx) (<= i iwlen))
-                       (if (< i iwlen)
-                           (let ([hit (with-view ([e s -> (slice-at i)])
-                                        (and (field e active)
-                                             (not (field e is-delete))
-                                             (= (field e index-id) index-id)))])
-                             (recur (+ i 1) (if hit (+ c 1) c)))
-                           c))]
-                [has-val (loop ([i : u64 min-idx] [hv : bool #f]) #:invariant (and (>= i min-idx) (<= i iwlen))
+  (let-view ([(s iwlen) (vec-slice iws)])
+    (if (>= min-idx iwlen)
+        (kbtree-empty-with-ver ver)
+        (let ([cnt (loop ([i : u64 min-idx] [c : u64 0]) #:invariant (and (>= i min-idx) (<= i iwlen))
+                     (if (< i iwlen)
+                         (let ([hit (with-view ([e s -> (slice-at i)])
+                                      (and (field e active)
+                                           (not (field e is-delete))
+                                           (= (field e index-id) index-id)))])
+                           (recur (+ i 1) (if hit (+ c 1) c)))
+                         c))]
+              [has-val (loop ([i : u64 min-idx] [hv : bool #f]) #:invariant (and (>= i min-idx) (<= i iwlen))
+                         (if (< i iwlen)
+                             (let ([hit (with-view ([e s -> (slice-at i)])
+                                          (and (field e active)
+                                               (not (field e is-delete))
+                                               (= (field e index-id) index-id)
+                                               (let-view ([v (field e val)]) (> (bytes-len v) 0))))])
+                               (recur (+ i 1) (or hv hit)))
+                             hv))]
+              [tot (loop ([i : u64 min-idx] [b : u64 0]) #:invariant (and (>= i min-idx) (<= i iwlen))
+                     (if (< i iwlen)
+                         (let ([add (with-view ([e s -> (slice-at i)])
+                                      (if (and (field e active)
+                                               (not (field e is-delete))
+                                               (= (field e index-id) index-id))
+                                          (let-view ([k (field e key)]) (bytes-len k))
+                                          0))])
+                           (recur (+ i 1) (+ b add)))
+                         b))])
+          (cond
+            [(= cnt 0)
+             (kbtree-empty-with-ver ver)]
+            [has-val
+             (let ([vtot (loop ([i : u64 min-idx] [b : u64 0]) #:invariant (and (>= i min-idx) (<= i iwlen))
                            (if (< i iwlen)
-                               (let ([hit (with-view ([e s -> (slice-at i)])
-                                            (and (field e active)
-                                                 (not (field e is-delete))
-                                                 (= (field e index-id) index-id)
-                                                 (let-view ([v (field e val)]) (> (bytes-len v) 0))))])
-                                 (recur (+ i 1) (or hv hit)))
-                               hv))]
-                [tot (loop ([i : u64 min-idx] [b : u64 0]) #:invariant (and (>= i min-idx) (<= i iwlen))
-                       (if (< i iwlen)
-                           (let ([add (with-view ([e s -> (slice-at i)])
-                                        (if (and (field e active)
-                                                 (not (field e is-delete))
-                                                 (= (field e index-id) index-id))
-                                            (let-view ([k (field e key)]) (bytes-len k))
-                                            0))])
-                             (recur (+ i 1) (+ b add)))
-                           b))])
-            (cond
-              [(= cnt 0)
-               (kbtree-empty-with-ver ver)]
-              [has-val
-               (let ([vtot (loop ([i : u64 min-idx] [b : u64 0]) #:invariant (and (>= i min-idx) (<= i iwlen))
-                             (if (< i iwlen)
-                                 (let ([add (with-view ([e s -> (slice-at i)])
-                                              (if (and (field e active)
-                                                       (not (field e is-delete))
-                                                       (= (field e index-id) index-id))
-                                                  (let-view ([v (field e val)]) (bytes-len v))
-                                                  0))])
-                                   (recur (+ i 1) (+ b add)))
-                                 b))])
-                 (if (and (< tot #xFFFFFFF0) (< vtot #xFFFFFFF0))
-                     (let ([karena (bytes-with-cap tot)]
-                           [varena (bytes-with-cap vtot)]
-                           [items  (vec-with-cap #:types (KPackedKvItem) cnt)])
-                       (loop ([i : u64 min-idx]) #:invariant (and (>= i min-idx) (<= i iwlen))
-                         (when (< i iwlen)
-                           (with-view ([e s -> (slice-at i)])
-                             (when (and (field e active)
-                                        (not (field e is-delete))
-                                        (= (field e index-id) index-id))
-                               (with-view ([k (field e key)]
-                                           [v (field e val)])
-                                 (let ([koff (bytes-len karena)]
-                                       [klen (bytes-len k)]
-                                       [voff (bytes-len varena)]
-                                       [vlen (bytes-len v)]
-                                       [hd   (bytes-window-u64 k 0)])
-                                   (when (> klen 0) (bytes-append! karena k))
-                                   (when (> vlen 0) (bytes-append! varena v))
-                                   (vec-push! items (KPackedKvItem hd
-                                                                   (trunc u32 koff) (trunc u32 klen)
-                                                                   (trunc u32 voff) (trunc u32 vlen)
-                                                                   (field e rowid)))))))
-                           (recur (+ i 1))))
-                       (kpacked-kv-sort! karena items)
-                       (kbtree-from-sorted-packed-kv karena varena items ver))
-                     (let ([acc (KTreeAcc (kbtree-empty-with-ver ver))])
-                       (loop ([i : u64 min-idx]) #:invariant (and (>= i min-idx) (<= i iwlen))
-                         (when (< i iwlen)
-                           (with-view ([e s -> (slice-at i)])
-                             (when (and (field e active)
-                                        (not (field e is-delete))
-                                        (= (field e index-id) index-id))
-                               (let ([nt (with-view ([cur-tr (field acc tree)]
-                                                     [k e -> (field key)]
-                                                     [v e -> (field val)])
-                                           (kbtree-put-ref cur-tr k (field e rowid) v ver))])
-                                 (set-field! acc tree nt))))
-                           (recur (+ i 1))))
-                       (let-view ([tr (field acc tree)]) (shared-clone tr)))))]
-              [else
-               (let ([arena (bytes-with-cap tot)]
-                     [items (vec-with-cap #:types (KPackedItem) cnt)])
-                 (loop ([i : u64 min-idx]) #:invariant (and (>= i min-idx) (<= i iwlen))
-                   (when (< i iwlen)
-                     (with-view ([e s -> (slice-at i)])
-                       (when (and (field e active)
-                                  (not (field e is-delete))
-                                  (= (field e index-id) index-id))
-                         (let-view ([k (field e key)])
-                           (let ([koff (bytes-len arena)]
-                                 [klen (bytes-len k)]
-                                 [hd   (bytes-window-u64 k 0)])
-                             (when (> klen 0)
-                               (bytes-append! arena k))
-                             (vec-push! items (KPackedItem hd
-                                                           (trunc u32 koff)
-                                                           (trunc u32 klen)
-                                                           (field e rowid)))))))
-                     (recur (+ i 1))))
-                 (kpacked-sort! arena items)
-                 (kbtree-from-sorted-packed arena items ver))]))))))
+                               (let ([add (with-view ([e s -> (slice-at i)])
+                                            (if (and (field e active)
+                                                     (not (field e is-delete))
+                                                     (= (field e index-id) index-id))
+                                                (let-view ([v (field e val)]) (bytes-len v))
+                                                0))])
+                                 (recur (+ i 1) (+ b add)))
+                               b))])
+               (if (and (< tot #xFFFFFFF0) (< vtot #xFFFFFFF0))
+                   (let ([karena (bytes-with-cap tot)]
+                         [varena (bytes-with-cap vtot)]
+                         [items  (vec-with-cap #:types (KPackedKvItem) cnt)])
+                     (loop ([i : u64 min-idx]) #:invariant (and (>= i min-idx) (<= i iwlen))
+                       (when (< i iwlen)
+                         (with-view ([e s -> (slice-at i)])
+                           (when (and (field e active)
+                                      (not (field e is-delete))
+                                      (= (field e index-id) index-id))
+                             (with-view ([k (field e key)]
+                                         [v (field e val)])
+                               (let ([koff (bytes-len karena)]
+                                     [klen (bytes-len k)]
+                                     [voff (bytes-len varena)]
+                                     [vlen (bytes-len v)]
+                                     [hd   (bytes-window-u64 k 0)])
+                                 (when (> klen 0) (bytes-append! karena k))
+                                 (when (> vlen 0) (bytes-append! varena v))
+                                 (vec-push! items (KPackedKvItem hd
+                                                                 (trunc u32 koff) (trunc u32 klen)
+                                                                 (trunc u32 voff) (trunc u32 vlen)
+                                                                 (field e rowid)))))))
+                         (recur (+ i 1))))
+                     (kpacked-kv-sort! karena items)
+                     (kbtree-from-sorted-packed-kv karena varena items ver))
+                   (let ([acc (KTreeAcc (kbtree-empty-with-ver ver))])
+                     (loop ([i : u64 min-idx]) #:invariant (and (>= i min-idx) (<= i iwlen))
+                       (when (< i iwlen)
+                         (with-view ([e s -> (slice-at i)])
+                           (when (and (field e active)
+                                      (not (field e is-delete))
+                                      (= (field e index-id) index-id))
+                             (let ([nt (with-view ([cur-tr (field acc tree)]
+                                                   [k e -> (field key)]
+                                                   [v e -> (field val)])
+                                         (kbtree-put-ref cur-tr k (field e rowid) v ver))])
+                               (set-field! acc tree nt))))
+                         (recur (+ i 1))))
+                     (let-view ([tr (field acc tree)]) (shared-clone tr)))))]
+            [else
+             (let ([arena (bytes-with-cap tot)]
+                   [items (vec-with-cap #:types (KPackedItem) cnt)])
+               (loop ([i : u64 min-idx]) #:invariant (and (>= i min-idx) (<= i iwlen))
+                 (when (< i iwlen)
+                   (with-view ([e s -> (slice-at i)])
+                     (when (and (field e active)
+                                (not (field e is-delete))
+                                (= (field e index-id) index-id))
+                       (let-view ([k (field e key)])
+                         (let ([koff (bytes-len arena)]
+                               [klen (bytes-len k)]
+                               [hd   (bytes-window-u64 k 0)])
+                           (when (> klen 0)
+                             (bytes-append! arena k))
+                           (vec-push! items (KPackedItem hd
+                                                         (trunc u32 koff)
+                                                         (trunc u32 klen)
+                                                         (field e rowid)))))))
+                   (recur (+ i 1))))
+               (kpacked-sort! arena items)
+               (kbtree-from-sorted-packed arena items ver))])))))
 
 ;; ============================================================================
 ;; Incremental Per-Table & Per-Index CoW Overlays (With Truncate & Bulk-Load!)
@@ -11109,35 +10957,34 @@
                                         [table-id : u32]
                                         [start-idx : u64]
                                         [acc : (Mut TreeAcc)]) -> Unit
-  (vec-with-slice #:types (WriteEntry Unit) ws
-    (lambda ([s : (Ref (Slice WriteEntry n))] [n : u64])
-      (when (< start-idx n)
-        (if (not (cow-vec-is-cow? cv))
-            (loop ([i : u64 start-idx]) #:invariant (<= i n)
-              (when (< i n)
-                (with-view ([e s -> (slice-at i)])
-                  (when (and (field e active) (= (field e table-id) table-id))
-                    (let ([nt (with-view ([cur-tr (field acc tree)]
-                                          [v      e -> (field val)])
+  (let-view ([(s n) (vec-slice ws)])
+    (when (< start-idx n)
+      (if (not (cow-vec-is-cow? cv))
+          (loop ([i : u64 start-idx]) #:invariant (<= i n)
+            (when (< i n)
+              (with-view ([e s -> (slice-at i)])
+                (when (and (field e active) (= (field e table-id) table-id))
+                  (let ([nt (with-view ([cur-tr (field acc tree)]
+                                        [v      e -> (field val)])
+                              (if (field e is-delete)
+                                  (btree-delete cur-tr (field e key) 0)
+                                  (btree-put cur-tr (field e key) (bytes-clone v) 0)))])
+                    (set-field! acc tree nt))))
+              (recur (+ i 1))))
+          (loop ([i : u64 start-idx]) #:invariant (<= i n)
+            (when (< i n)
+              (with-view ([e s -> (slice-at i)])
+                (when (and (field e active) (= (field e table-id) table-id))
+                  (let ([nt (with-view ([cur-tr (field acc tree)]
+                                        [v      e -> (field val)])
+                              (handle
                                 (if (field e is-delete)
-                                    (btree-delete cur-tr (field e key) 0)
-                                    (btree-put cur-tr (field e key) (bytes-clone v) 0)))])
-                      (set-field! acc tree nt))))
-                (recur (+ i 1))))
-            (loop ([i : u64 start-idx]) #:invariant (<= i n)
-              (when (< i n)
-                (with-view ([e s -> (slice-at i)])
-                  (when (and (field e active) (= (field e table-id) table-id))
-                    (let ([nt (with-view ([cur-tr (field acc tree)]
-                                          [v      e -> (field val)])
-                                (handle
-                                  (if (field e is-delete)
-                                      (btree-delete-paged cur-tr (field e key) 0)
-                                      (btree-put-paged cur-tr (field e key) (bytes-clone v) 0))
-                                  [(LoadBNode pid txid) (cow-vec-load-bnode cv pid txid)]
-                                  [(RetireBPage _p)     (void)]))])
-                      (set-field! acc tree nt))))
-                (recur (+ i 1)))))))))
+                                    (btree-delete-paged cur-tr (field e key) 0)
+                                    (btree-put-paged cur-tr (field e key) (bytes-clone v) 0))
+                                [(LoadBNode pid txid) (cow-vec-load-bnode cv pid txid)]
+                                [(RetireBPage _p)     (void)]))])
+                    (set-field! acc tree nt))))
+              (recur (+ i 1))))))))
 
 ;; Non-effectful helper: apply index writes in `[start-idx .. iwlen)` onto `acc.tree`.
 (define-fn (overlay-apply-idx-writes! [iws : (Ref (Vec IdxWriteEntry))]
@@ -11145,39 +10992,38 @@
                                       [index-id : u32]
                                       [start-idx : u64]
                                       [acc : (Mut KTreeAcc)]) -> Unit
-  (vec-with-slice #:types (IdxWriteEntry Unit) iws
-    (lambda ([s : (Ref (Slice IdxWriteEntry n))] [n : u64])
-      (when (< start-idx n)
-        (if (not (cow-vec-is-cow? cv))
-            (loop ([i : u64 start-idx]) #:invariant (<= i n)
-              (when (< i n)
-                (with-view ([e s -> (slice-at i)])
-                  (when (and (field e active) (= (field e index-id) index-id))
-                    (let ([nt (with-view ([cur-tr (field acc tree)]
-                                          [k      e -> (field key)]
-                                          [v      e -> (field val)])
+  (let-view ([(s n) (vec-slice iws)])
+    (when (< start-idx n)
+      (if (not (cow-vec-is-cow? cv))
+          (loop ([i : u64 start-idx]) #:invariant (<= i n)
+            (when (< i n)
+              (with-view ([e s -> (slice-at i)])
+                (when (and (field e active) (= (field e index-id) index-id))
+                  (let ([nt (with-view ([cur-tr (field acc tree)]
+                                        [k      e -> (field key)]
+                                        [v      e -> (field val)])
+                              (if (field e is-delete)
+                                  (kbtree-delete cur-tr k 0)
+                                  (kbtree-put-ref cur-tr k (field e rowid) v 0)))])
+                    (set-field! acc tree nt))))
+              (recur (+ i 1))))
+          (loop ([i : u64 start-idx]) #:invariant (<= i n)
+            (when (< i n)
+              (with-view ([e s -> (slice-at i)])
+                (when (and (field e active) (= (field e index-id) index-id))
+                  (let ([nt (with-view ([cur-tr (field acc tree)]
+                                        [k      e -> (field key)]
+                                        [v      e -> (field val)])
+                              (handle
                                 (if (field e is-delete)
-                                    (kbtree-delete cur-tr k 0)
-                                    (kbtree-put-ref cur-tr k (field e rowid) v 0)))])
-                      (set-field! acc tree nt))))
-                (recur (+ i 1))))
-            (loop ([i : u64 start-idx]) #:invariant (<= i n)
-              (when (< i n)
-                (with-view ([e s -> (slice-at i)])
-                  (when (and (field e active) (= (field e index-id) index-id))
-                    (let ([nt (with-view ([cur-tr (field acc tree)]
-                                          [k      e -> (field key)]
-                                          [v      e -> (field val)])
-                                (handle
-                                  (if (field e is-delete)
-                                      (kbtree-delete-paged cur-tr k 0)
-                                      (kbtree-put-ref-paged cur-tr k (field e rowid) v 0))
-                                  [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)]
-                                  [(RetireKBPage _p)     (void)]))])
-                      (set-field! acc tree nt))))
-                (recur (+ i 1)))))))))
+                                    (kbtree-delete-paged cur-tr k 0)
+                                    (kbtree-put-ref-paged cur-tr k (field e rowid) v 0))
+                                [(LoadKBNode pid txid) (cow-vec-load-kbnode cv pid txid)]
+                                [(RetireKBPage _p)     (void)]))])
+                    (set-field! acc tree nt))))
+              (recur (+ i 1))))))))
 
-;; Shared HashMap helpers for `TableOverlay` / `IdxOverlay` (avoid duplicate `vec-with-ref` specializations!).
+;; Shared HashMap helpers for `TableOverlay` / `IdxOverlay`.
 (define-fn (table-ov-insert! [ovs : (Mut (HashMap u32 TableOverlay))]
                              [tid : u32]
                              [ov : TableOverlay]) -> Unit
@@ -11188,11 +11034,10 @@
 
 (define-fn (table-ov-tree [ovs : (Ref (HashMap u32 TableOverlay))]
                           [tid : u32]) -> (Shared BNode)
-  (hashmap-with-ref ovs tid
-    (lambda ([k : (Ref u32)]) (hash-u32 k))
-    (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b))
-    (lambda ([ov : (Ref TableOverlay)])
-      (let-view ([tr (field ov tree)]) (shared-clone tr)))
+  (if-let ([(Some ov) (hashmap-get ovs tid
+                        (lambda ([k : (Ref u32)]) (hash-u32 k))
+                        (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b)))])
+    (let-view ([tr (field ov tree)]) (shared-clone tr))
     (btree-empty)))
 
 (define-fn (idx-ov-insert! [ovs : (Mut (HashMap u32 IdxOverlay))]
@@ -11205,11 +11050,10 @@
 
 (define-fn (idx-ov-tree [ovs : (Ref (HashMap u32 IdxOverlay))]
                         [iid : u32]) -> (Shared KBNode)
-  (hashmap-with-ref ovs iid
-    (lambda ([k : (Ref u32)]) (hash-u32 k))
-    (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b))
-    (lambda ([ov : (Ref IdxOverlay)])
-      (let-view ([tr (field ov tree)]) (shared-clone tr)))
+  (if-let ([(Some ov) (hashmap-get ovs iid
+                        (lambda ([k : (Ref u32)]) (hash-u32 k))
+                        (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b)))])
+    (let-view ([tr (field ov tree)]) (shared-clone tr))
     (kbtree-empty)))
 
 ;; Obtain an up-to-date CoW B+Tree overlay for dirty/truncated `table-id`, incrementally
@@ -11234,14 +11078,13 @@
                           (db-root-clone-table-tree sn table-id))])
               (let-view #:mut ([ovs (field tx table-overlays)])
                 (table-ov-insert! ovs table-id (TableOverlay 0 base 0 #f #f 0 0)))))))
-    (let* ([z0 : u64 0]
-           [start-idx : u64
-            (let-view ([ovs (field tx table-overlays)])
-              (hashmap-with-ref ovs table-id
-                (lambda ([k : (Ref u32)]) (hash-u32 k))
-                (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b))
-                (lambda ([ov : (Ref TableOverlay)]) (field ov applied-up-to))
-                z0))])
+    (let ([start-idx : u64
+           (let-view ([ovs (field tx table-overlays)])
+             (if-let ([(Some ov) (hashmap-get ovs table-id
+                                   (lambda ([k : (Ref u32)]) (hash-u32 k))
+                                   (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b)))])
+               (field ov applied-up-to)
+               0))])
       (if (>= start-idx wlen)
           (let-view ([ovs (field tx table-overlays)])
             (table-ov-tree ovs table-id))
@@ -11258,16 +11101,12 @@
             (let ([final-tr (let-view ([tr (field acc tree)]) (shared-clone tr))]
                   [dcnt     (let-view ([dt (field tx dirty-tables)]) (dirty-count-get dt table-id))])
               (let-view #:mut ([ovs (field tx table-overlays)])
-                (let ([_upd (hashmap-with-mut ovs table-id
-                              (lambda ([k : (Ref u32)]) (hash-u32 k))
-                              (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b))
-                              (lambda ([ov : (Mut TableOverlay)])
-                                (set-field! ov applied-up-to wlen)
-                                (set-field! ov dirty-at dcnt)
-                                (set-field! ov tree (shared-clone final-tr))
-                                #t)
-                              #f)])
-                  (void)))
+                (when-let ([(Some ov) (hashmap-get-mut ovs table-id
+                                        (lambda ([k : (Ref u32)]) (hash-u32 k))
+                                        (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b)))])
+                  (set-field! ov applied-up-to wlen)
+                  (set-field! ov dirty-at dcnt)
+                  (set-field! ov tree (shared-clone final-tr))))
               final-tr))))))
 
 ;; Obtain an up-to-date CoW KBTree overlay for dirty/truncated `index-id`, incrementally
@@ -11292,14 +11131,13 @@
                           (db-root-clone-index-tree sn index-id))])
               (let-view #:mut ([ovs (field tx idx-overlays)])
                 (idx-ov-insert! ovs index-id (IdxOverlay 0 base 0)))))))
-    (let* ([z0 : u64 0]
-           [start-idx : u64
-            (let-view ([ovs (field tx idx-overlays)])
-              (hashmap-with-ref ovs index-id
-                (lambda ([k : (Ref u32)]) (hash-u32 k))
-                (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b))
-                (lambda ([ov : (Ref IdxOverlay)]) (field ov applied-up-to))
-                z0))])
+    (let ([start-idx : u64
+           (let-view ([ovs (field tx idx-overlays)])
+             (if-let ([(Some ov) (hashmap-get ovs index-id
+                                   (lambda ([k : (Ref u32)]) (hash-u32 k))
+                                   (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b)))])
+               (field ov applied-up-to)
+               0))])
       (if (>= start-idx iwlen)
           (let-view ([ovs (field tx idx-overlays)])
             (idx-ov-tree ovs index-id))
@@ -11316,16 +11154,12 @@
             (let ([final-tr (let-view ([tr (field acc tree)]) (shared-clone tr))]
                   [dcnt     (let-view ([di (field tx dirty-indexes)]) (dirty-count-get di index-id))])
               (let-view #:mut ([ovs (field tx idx-overlays)])
-                (let ([_upd (hashmap-with-mut ovs index-id
-                              (lambda ([k : (Ref u32)]) (hash-u32 k))
-                              (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b))
-                              (lambda ([ov : (Mut IdxOverlay)])
-                                (set-field! ov applied-up-to iwlen)
-                                (set-field! ov dirty-at dcnt)
-                                (set-field! ov tree (shared-clone final-tr))
-                                #t)
-                              #f)])
-                  (void)))
+                (when-let ([(Some ov) (hashmap-get-mut ovs index-id
+                                        (lambda ([k : (Ref u32)]) (hash-u32 k))
+                                        (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b)))])
+                  (set-field! ov applied-up-to iwlen)
+                  (set-field! ov dirty-at dcnt)
+                  (set-field! ov tree (shared-clone final-tr))))
               final-tr))))))
 
 ;; Fast row count for `table-id` inside `tx` (O(1) via counted `btree-count`; untracked).
@@ -11623,21 +11457,20 @@
                                  [table-id : u32]
                                  [start : u64]
                                  [acc : (Mut MaxKeyRes)]) -> Unit
-  (vec-with-slice #:types (WriteEntry Unit) ws
-    (lambda ([s : (Ref (Slice WriteEntry n))] [n : u64])
-      (when (<= start n)
-        (loop ([i : u64 start]) #:invariant (<= i n)
-          (when (and (< i n) (field acc valid))
-            (with-view ([e s -> (slice-at i)])
-              (when (= (field e table-id) table-id)
-                (let ([k (field e key)])
-                  (if (field e is-delete)
-                      (when (and (field acc has) (= k (field acc key)))
-                        (set-field! acc valid #f))
-                      (when (or (not (field acc has)) (> k (field acc key)))
-                        (set-field! acc has #t)
-                        (set-field! acc key k))))))
-            (recur (+ i 1))))))))
+  (let-view ([(s n) (vec-slice ws)])
+    (when (<= start n)
+      (loop ([i : u64 start]) #:invariant (<= i n)
+        (when (and (< i n) (field acc valid))
+          (with-view ([e s -> (slice-at i)])
+            (when (= (field e table-id) table-id)
+              (let ([k (field e key)])
+                (if (field e is-delete)
+                    (when (and (field acc has) (= k (field acc key)))
+                      (set-field! acc valid #f))
+                    (when (or (not (field acc has)) (> k (field acc key)))
+                      (set-field! acc has #t)
+                      (set-field! acc key k))))))
+          (recur (+ i 1)))))))
 
 ;; On a dirty table the overlay holds a maximum and a cursor into the
 ;; write log. Creating that cache also registered the full-table SSI range.
@@ -11649,20 +11482,19 @@
     (if (= n 0)
         (MaxKeyRes #f #f 0 0)
         (with-view #:mut ([ovs (field tx table-overlays)] [ws (field tx writes)])
-          (hashmap-with-mut ovs table-id
-            (lambda ([k : (Ref u32)]) (hash-u32 k))
-            (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b))
-            (lambda ([ov : (Mut TableOverlay)])
-              (let* ([start (field ov mk-upto)]
-                     [res (MaxKeyRes (and (field ov mk-valid) (<= start n))
-                                     (field ov mk-has) (field ov mk-key) 0)])
-                (when (and (field res valid) (< start n))
-                  (max-key-fold-writes! ws table-id start res)
-                  (set-field! ov mk-valid (field res valid))
-                  (set-field! ov mk-has (field res has))
-                  (set-field! ov mk-key (field res key))
-                  (set-field! ov mk-upto n))
-                res))
+          (if-let ([(Some ov) (hashmap-get-mut ovs table-id
+                                (lambda ([k : (Ref u32)]) (hash-u32 k))
+                                (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b)))])
+            (let* ([start (field ov mk-upto)]
+                   [res (MaxKeyRes (and (field ov mk-valid) (<= start n))
+                                   (field ov mk-has) (field ov mk-key) 0)])
+              (when (and (field res valid) (< start n))
+                (max-key-fold-writes! ws table-id start res)
+                (set-field! ov mk-valid (field res valid))
+                (set-field! ov mk-has (field res has))
+                (set-field! ov mk-key (field res key))
+                (set-field! ov mk-upto n))
+              res)
             (MaxKeyRes #f #f 0 0))))))
 
 ;; Resolve a cold edge from the snapshot or from a merged overlay when
@@ -11709,17 +11541,13 @@
           (let ([mh  (field res has)]
                 [mk  (field res key)])
             (let-view #:mut ([ovs (field tx table-overlays)])
-              (let ([_upd (hashmap-with-mut ovs table-id
-                            (lambda ([k : (Ref u32)]) (hash-u32 k))
-                            (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b))
-                            (lambda ([ov : (Mut TableOverlay)])
-                              (set-field! ov mk-valid #t)
-                              (set-field! ov mk-has mh)
-                              (set-field! ov mk-key mk)
-                              (set-field! ov mk-upto wlen)
-                              #t)
-                            #f)])
-                (void))))))
+              (when-let ([(Some ov) (hashmap-get-mut ovs table-id
+                                      (lambda ([k : (Ref u32)]) (hash-u32 k))
+                                      (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b)))])
+                (set-field! ov mk-valid #t)
+                (set-field! ov mk-has mh)
+                (set-field! ov mk-key mk)
+                (set-field! ov mk-upto wlen))))))
     (unless (field tx read-only)
       (tx-record-read-range! tx table-id lo hi))
     res))
@@ -12382,16 +12210,14 @@
                           (obj-prefetch-idx-key-slice! sn cv cid batch 0)))
                       (loop ([i : u64 0]) #:invariant (<= i bn)
                         (when (< i bn)
-                          (vec-with-ref #:types (Bytes Unit) batch i
-                            (lambda ([pk : (Ref Bytes)])
-                              (let ([_found
-                                     (handle
-                                       (tx-idx-get-span tx cid pk)
-                                       [(KEmitValSpan vbuf voff vlen)
-                                        (set-field! acc count (+ (field acc count) 1))
-                                        (perform KEmitKvSpan pk 0 (bytes-len pk) vbuf voff vlen)])])
-                                (void)))
-                            (void))
+                          (when-let ([(Some pk) (vec-get batch i)])
+                            (let ([_found
+                                   (handle
+                                     (tx-idx-get-span tx cid pk)
+                                     [(KEmitValSpan vbuf voff vlen)
+                                      (set-field! acc count (+ (field acc count) 1))
+                                      (perform KEmitKvSpan pk 0 (bytes-len pk) vbuf voff vlen)])])
+                              (void)))
                           (when (and (= i 0) (> bn 1))
                             (let-view ([sn (field tx snapshot)])
                               (obj-prefetch-idx-key-slice! sn cv cid batch 1)))
@@ -12537,9 +12363,9 @@
                           (obj-prefetch-rowid-slice! sn cv tid batch 0)))
                       (loop ([i : u64 0]) #:invariant (<= i bn)
                         (when (< i bn)
-                          (let ([rid (vec-with-slice #:types (i64 i64) batch
-                                       (lambda ([s : (Ref (Slice i64 m))] [m : u64])
-                                         (if (< i m) (slice-ref s i) 0)))])
+                          (let ([rid (if-let ([(Some r) (vec-get batch i)])
+                                       (deref r)
+                                       0)])
                             (let ([_found
                                    (handle
                                      (tx-get-span tx tid rid)
@@ -12724,10 +12550,9 @@
     [(WriteHitDeleted) (NoBytes)]
     [(WriteHitPos idx)
      (let-view ([ws (field tx writes)])
-       (vec-with-ref ws idx
-         (lambda ([e : (Ref WriteEntry)])
-           (with-view ([v e -> (field val)])
-             (SomeBytes (bytes-clone v))))
+       (if-let ([(Some e) (vec-get ws idx)])
+         (with-view ([v e -> (field val)])
+           (SomeBytes (bytes-clone v)))
          (NoBytes)))]
     [(WriteMiss)
      (let ([tree (let-view ([sn (field tx snapshot)])
@@ -12838,8 +12663,8 @@
       [(WriteHitDeleted) #f]
       [(WriteHitPos idx)
        (let-view ([ws (field tx writes)])
-         (vec-with-ref ws idx
-           (lambda ([e : (Ref WriteEntry)])
+         (if-let ([(Some e) (vec-get ws idx)])
+           (begin
              (with-view ([v e -> (field val)])
                (perform EmitValSpan v 0 (bytes-len v)))
              #t)
@@ -12906,8 +12731,8 @@
       [(WriteHitDeleted) 0]
       [(WriteHitPos idx)
        (let-view ([ws (field tx writes)])
-         (vec-with-ref ws idx
-           (lambda ([e : (Ref WriteEntry)])
+         (if-let ([(Some e) (vec-get ws idx)])
+           (begin
              (with-view ([v e -> (field val)])
                (perform EmitValSpan v 0 (bytes-len v)))
              2)
@@ -12943,8 +12768,8 @@
       [(WriteHitDeleted) #f]
       [(WriteHitPos idx)
        (let-view ([iws (field tx idx-writes)])
-         (vec-with-ref iws idx
-           (lambda ([e : (Ref IdxWriteEntry)])
+         (if-let ([(Some e) (vec-get iws idx)])
+           (begin
              (with-view ([v e -> (field val)])
                (perform KEmitValSpan v 0 (bytes-len v)))
              #t)
@@ -12990,8 +12815,8 @@
       [(WriteHitDeleted) 0]
       [(WriteHitPos idx)
        (let-view ([iws (field tx idx-writes)])
-         (vec-with-ref iws idx
-           (lambda ([e : (Ref IdxWriteEntry)])
+         (if-let ([(Some e) (vec-get iws idx)])
+           (begin
              (with-view ([v e -> (field val)])
                (perform KEmitValSpan v 0 (bytes-len v)))
              2)
@@ -13905,41 +13730,41 @@
 (define-fn (tx-advance-prefixes! [tx : (Mut TxState)] [iid : u32] [flags : u8]) -> Unit
   (let* ([end (field tx idx-write-count)]
          [start (let-view ([tracked (field tx idx-prefix-tracked)])
-                  (hashmap-with-ref #:types (u32 u64 u64) tracked iid
-                    (lambda ([k : (Ref u32)]) (hash-u32 k))
-                    (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b))
-                    (lambda ([p : (Ref u64)]) (deref p)) 0))]
+                  (if-let ([(Some p) (hashmap-get tracked iid
+                                       (lambda ([k : (Ref u32)]) (hash-u32 k))
+                                       (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b)))])
+                    (deref p)
+                    0))]
          [var-pk? (!= (bitand flags (COW_IDX_FLAG_WITHOUT_ROWID_SEC)) 0)]
          [clust?  (!= (bitand flags (COW_IDX_FLAG_CLUSTERED_PK)) 0)])
     (when (< start end)
       (with-view #:mut ([dir (field tx idx-put-prefixes)] [log (field tx idx-writes)])
-        (vec-with-mut-slice #:types (IdxWriteEntry Unit) log
-          (lambda ([s : (Mut (Slice IdxWriteEntry n))] [n : u64])
-            (when (< start n)
-              (loop ([i : u64 start]) #:invariant (<= i n)
-                (when (< i n)
-                  (let ([prev : i64
-                         (with-view ([e s -> (slice-at i)])
-                           (if (and (= (field e index-id) iid) (field e active) (not (field e is-delete)))
-                               (with-view ([k e -> (field key)])
-                                 (let ([ph (cond
-                                             [clust? (idx-short-key-marker iid)]
-                                             [var-pk?
-                                              (let ([rid (field e rowid)])
-                                                (if (< rid 0)
-                                                    (idx-short-key-marker iid)
-                                                    (idx-put-prefix-hash-len iid k (zext u64 rid))))]
-                                             [else (idx-put-prefix-hash iid k)])])
-                                   (log-index-set! dir ph i #t
-                                     (lambda ([_p : u64]) #t))))
-                               -1))])
-                    (let ([many (and (>= prev 0) (< (zext u64 prev) n)
-                                     (with-view ([p s -> (slice-at (zext u64 prev))])
-                                       (or (field p active) (field p prefix-many))))])
-                      (with-view #:mut ([e s -> (slice-at i)])
-                        (when (= (field e index-id) iid)
-                          (set-field! e prefix-many many)))))
-                  (recur (+! i 1))))))))
+        (let-view ([(s n) (vec-mut-slice log)])
+          (when (< start n)
+            (loop ([i : u64 start]) #:invariant (<= i n)
+              (when (< i n)
+                (let ([prev : i64
+                       (with-view ([e s -> (slice-at i)])
+                         (if (and (= (field e index-id) iid) (field e active) (not (field e is-delete)))
+                             (with-view ([k e -> (field key)])
+                               (let ([ph (cond
+                                           [clust? (idx-short-key-marker iid)]
+                                           [var-pk?
+                                            (let ([rid (field e rowid)])
+                                              (if (< rid 0)
+                                                  (idx-short-key-marker iid)
+                                                  (idx-put-prefix-hash-len iid k (zext u64 rid))))]
+                                           [else (idx-put-prefix-hash iid k)])])
+                                 (log-index-set! dir ph i #t
+                                   (lambda ([_p : u64]) #t))))
+                             -1))])
+                  (let ([many (and (>= prev 0) (< (zext u64 prev) n)
+                                   (with-view ([p s -> (slice-at (zext u64 prev))])
+                                     (or (field p active) (field p prefix-many))))])
+                    (with-view #:mut ([e s -> (slice-at i)])
+                      (when (= (field e index-id) iid)
+                        (set-field! e prefix-many many)))))
+                (recur (+! i 1)))))))
       (let-view #:mut ([tracked (field tx idx-prefix-tracked)])
         (let ([_added (hashmap-insert! tracked iid end
                         (lambda ([k : (Ref u32)]) (hash-u32 k))
@@ -13959,21 +13784,20 @@
         (if (< pos 0)
             pos
             (let-view ([log (field tx idx-writes)])
-              (vec-with-ref #:types (IdxWriteEntry i64) log (zext u64 pos)
-                (lambda ([e : (Ref IdxWriteEntry)])
-                  (cond
-                    [(field e prefix-many) -2]
-                    [(or (not (field e active)) (< (zext u64 pos) start)) -1]
-                    [(and (= (field e index-id) iid)
-                          (let-view ([k (field e key)])
-                            (if var-pk?
-                                (and (>= (field e rowid) 0)
-                                     (= (zext u64 (field e rowid)) (bytes-len lo))
-                                     (<= (bytes-len lo) (bytes-len k))
-                                     (= (bytes-cmp-prefix lo k (bytes-len lo)) 0))
-                                (and (= (bytes-len k) (+ (bytes-len lo) 8))
-                                     (= (bytes-cmp-prefix lo k (bytes-len lo)) 0))))) pos]
-                    [else -2]))
+              (if-let ([(Some e) (vec-get log (zext u64 pos))])
+                (cond
+                  [(field e prefix-many) -2]
+                  [(or (not (field e active)) (< (zext u64 pos) start)) -1]
+                  [(and (= (field e index-id) iid)
+                        (let-view ([k (field e key)])
+                          (if var-pk?
+                              (and (>= (field e rowid) 0)
+                                   (= (zext u64 (field e rowid)) (bytes-len lo))
+                                   (<= (bytes-len lo) (bytes-len k))
+                                   (= (bytes-cmp-prefix lo k (bytes-len lo)) 0))
+                              (and (= (bytes-len k) (+ (bytes-len lo) 8))
+                                   (= (bytes-cmp-prefix lo k (bytes-len lo)) 0))))) pos]
+                  [else -2])
                 -2))))))
 
 ;; A UNIQUE check covers [lo, lo || 9 x FF]. If the snapshot has no entry
@@ -14018,10 +13842,9 @@
              (if (< pos 0)
                  (KNoEntry)
                  (let-view ([log (field tx idx-writes)])
-                   (vec-with-ref log (zext u64 pos)
-                     (lambda ([e : (Ref IdxWriteEntry)])
-                       (let-view ([k (field e key)])
-                         (KSomeEntry (field e rowid) (bytes-clone k))))
+                   (if-let ([(Some e) (vec-get log (zext u64 pos))])
+                     (let-view ([k (field e key)])
+                       (KSomeEntry (field e rowid) (bytes-clone k)))
                      (KNoEntry))))]
             [(KSomeEntry r k)
              (if (or (>= pos 0)
@@ -14043,19 +13866,19 @@
 (define-fn (tx-table-ov-dirty-at [tx : (Ref TxState)] [table-id : u32]) -> i64
   (let ([neg1 : i64 -1])
     (let-view ([ovs (field tx table-overlays)])
-      (hashmap-with-ref ovs table-id
-        (lambda ([k : (Ref u32)]) (hash-u32 k))
-        (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b))
-        (lambda ([ov : (Ref TableOverlay)]) (zext i64 (field ov dirty-at)))
+      (if-let ([(Some ov) (hashmap-get ovs table-id
+                            (lambda ([k : (Ref u32)]) (hash-u32 k))
+                            (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b)))])
+        (zext i64 (field ov dirty-at))
         neg1))))
 
 (define-fn (tx-idx-ov-dirty-at [tx : (Ref TxState)] [index-id : u32]) -> i64
   (let ([neg1 : i64 -1])
     (let-view ([ovs (field tx idx-overlays)])
-      (hashmap-with-ref ovs index-id
-        (lambda ([k : (Ref u32)]) (hash-u32 k))
-        (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b))
-        (lambda ([ov : (Ref IdxOverlay)]) (zext i64 (field ov dirty-at)))
+      (if-let ([(Some ov) (hashmap-get ovs index-id
+                            (lambda ([k : (Ref u32)]) (hash-u32 k))
+                            (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b)))])
+        (zext i64 (field ov dirty-at))
         neg1))))
 
 ;; Writes since the overlay was brought up to date (all of them without an overlay).
@@ -14317,17 +14140,16 @@
   (let ([n (vec-len ws)])
     (loop ([i : u64 0]) #:invariant (<= i n)
       (if (< i n)
-          (let ([bad (vec-with-ref ws i
-                       (lambda ([e : (Ref WriteEntry)])
-                         (and (field e active)
-                              (if (> cur-ver snap-ver)
-                                  (check-key-conflict snap cur snap-ver
-                                                      (field e table-id)
-                                                      (field e table-epoch)
-                                                      (field e key))
-                                  (check-table-epoch-mismatch cur
-                                                              (field e table-id)
-                                                              (field e table-epoch)))))
+          (let ([bad (if-let ([(Some e) (vec-get ws i)])
+                       (and (field e active)
+                            (if (> cur-ver snap-ver)
+                                (check-key-conflict snap cur snap-ver
+                                                    (field e table-id)
+                                                    (field e table-epoch)
+                                                    (field e key))
+                                (check-table-epoch-mismatch cur
+                                                            (field e table-id)
+                                                            (field e table-epoch))))
                        #f)])
             (if bad #t (recur (+ i 1))))
           #f))))
@@ -14340,18 +14162,17 @@
   (let ([n (vec-len iws)])
     (loop ([i : u64 0]) #:invariant (<= i n)
       (if (< i n)
-          (let ([bad (vec-with-ref iws i
-                       (lambda ([e : (Ref IdxWriteEntry)])
-                         (and (field e active)
-                              (if (> cur-ver snap-ver)
-                                  (let-view ([ek (field e key)])
-                                    (check-idx-key-conflict snap cur snap-ver
+          (let ([bad (if-let ([(Some e) (vec-get iws i)])
+                       (and (field e active)
+                            (if (> cur-ver snap-ver)
+                                (let-view ([ek (field e key)])
+                                  (check-idx-key-conflict snap cur snap-ver
+                                                          (field e index-id)
+                                                          (field e index-epoch)
+                                                          ek))
+                                (check-index-epoch-mismatch cur
                                                             (field e index-id)
-                                                            (field e index-epoch)
-                                                            ek))
-                                  (check-index-epoch-mismatch cur
-                                                              (field e index-id)
-                                                              (field e index-epoch)))))
+                                                            (field e index-epoch))))
                        #f)])
             (if bad #t (recur (+ i 1))))
           #f))))
@@ -14364,16 +14185,15 @@
   (let ([n (vec-len rks)])
     (loop ([i : u64 0]) #:invariant (<= i n)
       (if (< i n)
-          (let ([bad (vec-with-ref rks i
-                       (lambda ([e : (Ref ReadKeyEntry)])
-                         (if epoch-only
-                             (check-table-epoch-mismatch cur
-                                                         (field e table-id)
-                                                         (field e table-epoch))
-                             (check-key-conflict snap cur snap-ver
-                                                 (field e table-id)
-                                                 (field e table-epoch)
-                                                 (field e key))))
+          (let ([bad (if-let ([(Some e) (vec-get rks i)])
+                       (if epoch-only
+                           (check-table-epoch-mismatch cur
+                                                       (field e table-id)
+                                                       (field e table-epoch))
+                           (check-key-conflict snap cur snap-ver
+                                               (field e table-id)
+                                               (field e table-epoch)
+                                               (field e key)))
                        #f)])
             (if bad #t (recur (+ i 1))))
           #f))))
@@ -14386,17 +14206,16 @@
   (let ([n (vec-len rrs)])
     (loop ([i : u64 0]) #:invariant (<= i n)
       (if (< i n)
-          (let ([bad (vec-with-ref rrs i
-                       (lambda ([e : (Ref ReadRangeEntry)])
-                         (if epoch-only
-                             (check-table-epoch-mismatch cur
-                                                         (field e table-id)
-                                                         (field e table-epoch))
-                             (check-range-conflict snap cur snap-ver
-                                                   (field e table-id)
-                                                   (field e table-epoch)
-                                                   (field e lo)
-                                                   (field e hi))))
+          (let ([bad (if-let ([(Some e) (vec-get rrs i)])
+                       (if epoch-only
+                           (check-table-epoch-mismatch cur
+                                                       (field e table-id)
+                                                       (field e table-epoch))
+                           (check-range-conflict snap cur snap-ver
+                                                 (field e table-id)
+                                                 (field e table-epoch)
+                                                 (field e lo)
+                                                 (field e hi)))
                        #f)])
             (if bad #t (recur (+ i 1))))
           #f))))
@@ -14410,22 +14229,21 @@
   (let ([n (vec-len irrs)])
     (loop ([i : u64 0]) #:invariant (<= i n)
       (if (< i n)
-          (let ([bad (vec-with-ref irrs i
-                       (lambda ([e : (Ref IdxReadRangeEntry)])
-                         (if epoch-only
-                             (check-index-epoch-mismatch cur
-                                                         (field e index-id)
-                                                         (field e index-epoch))
-                             (if (field e unbounded-hi)
-                                 (check-idx-all-conflict snap cur snap-ver
-                                                         (field e index-id)
-                                                         (field e index-epoch))
-                                 (let ([lo (bytes-sub-copy arena (field e lo-off) (field e lo-len))]
-                                       [hi (bytes-sub-copy arena (field e hi-off) (field e hi-len))])
-                                   (check-idx-range-conflict snap cur snap-ver
-                                                             (field e index-id)
-                                                             (field e index-epoch)
-                                                             lo hi)))))
+          (let ([bad (if-let ([(Some e) (vec-get irrs i)])
+                       (if epoch-only
+                           (check-index-epoch-mismatch cur
+                                                       (field e index-id)
+                                                       (field e index-epoch))
+                           (if (field e unbounded-hi)
+                               (check-idx-all-conflict snap cur snap-ver
+                                                       (field e index-id)
+                                                       (field e index-epoch))
+                               (let ([lo (bytes-sub-copy arena (field e lo-off) (field e lo-len))]
+                                     [hi (bytes-sub-copy arena (field e hi-off) (field e hi-len))])
+                                 (check-idx-range-conflict snap cur snap-ver
+                                                           (field e index-id)
+                                                           (field e index-epoch)
+                                                           lo hi))))
                        #f)])
             (if bad #t (recur (+ i 1))))
           #f))))
@@ -14742,22 +14560,21 @@
                                            [snap-ver : u64]
                                            [cur-ver  : u64]) -> bool
   #:effects (LoadBNode)
-  (vec-with-slice #:types (WriteEntry bool) ws
-    (lambda ([s : (Ref (Slice WriteEntry n))] [n : u64])
-      (loop ([i : u64 0]) #:invariant (<= i n)
-        (if (< i n)
-            (let ([bad (with-view ([e s -> (slice-at i)])
-                         (and (field e active)
-                              (if (> cur-ver snap-ver)
-                                  (check-key-conflict-paged snap cur snap-ver
+  (let-view ([(s n) (vec-slice ws)])
+    (loop ([i : u64 0]) #:invariant (<= i n)
+      (if (< i n)
+          (let ([bad (with-view ([e s -> (slice-at i)])
+                       (and (field e active)
+                            (if (> cur-ver snap-ver)
+                                (check-key-conflict-paged snap cur snap-ver
+                                                          (field e table-id)
+                                                          (field e table-epoch)
+                                                          (field e key))
+                                (check-table-epoch-mismatch cur
                                                             (field e table-id)
-                                                            (field e table-epoch)
-                                                            (field e key))
-                                  (check-table-epoch-mismatch cur
-                                                              (field e table-id)
-                                                              (field e table-epoch)))))])
-              (if bad #t (recur (+ i 1))))
-            #f)))))
+                                                            (field e table-epoch)))))])
+            (if bad #t (recur (+ i 1))))
+          #f))))
 
 (define-fn (idx-writes-vec-has-conflict-paged? [iws : (Ref (Vec IdxWriteEntry))]
                                                [snap : (Ref (Shared DbRoot))]
@@ -14765,23 +14582,22 @@
                                                [snap-ver : u64]
                                                [cur-ver  : u64]) -> bool
   #:effects (LoadKBNode)
-  (vec-with-slice #:types (IdxWriteEntry bool) iws
-    (lambda ([s : (Ref (Slice IdxWriteEntry n))] [n : u64])
-      (loop ([i : u64 0]) #:invariant (<= i n)
-        (if (< i n)
-            (let ([bad (with-view ([e s -> (slice-at i)])
-                         (and (field e active)
-                              (if (> cur-ver snap-ver)
-                                  (let-view ([ek (field e key)])
-                                    (check-idx-key-conflict-paged snap cur snap-ver
-                                                                  (field e index-id)
-                                                                  (field e index-epoch)
-                                                                  ek))
-                                  (check-index-epoch-mismatch cur
-                                                              (field e index-id)
-                                                              (field e index-epoch)))))])
-              (if bad #t (recur (+ i 1))))
-            #f)))))
+  (let-view ([(s n) (vec-slice iws)])
+    (loop ([i : u64 0]) #:invariant (<= i n)
+      (if (< i n)
+          (let ([bad (with-view ([e s -> (slice-at i)])
+                       (and (field e active)
+                            (if (> cur-ver snap-ver)
+                                (let-view ([ek (field e key)])
+                                  (check-idx-key-conflict-paged snap cur snap-ver
+                                                                (field e index-id)
+                                                                (field e index-epoch)
+                                                                ek))
+                                (check-index-epoch-mismatch cur
+                                                            (field e index-id)
+                                                            (field e index-epoch)))))])
+            (if bad #t (recur (+ i 1))))
+          #f))))
 
 (define-fn (read-keys-vec-has-conflict-paged? [rks : (Ref (Vec ReadKeyEntry))]
                                               [snap : (Ref (Shared DbRoot))]
@@ -14789,21 +14605,20 @@
                                               [snap-ver : u64]
                                               [epoch-only : bool]) -> bool
   #:effects (LoadBNode)
-  (vec-with-slice #:types (ReadKeyEntry bool) rks
-    (lambda ([s : (Ref (Slice ReadKeyEntry n))] [n : u64])
-      (loop ([i : u64 0]) #:invariant (<= i n)
-        (if (< i n)
-            (let ([bad (with-view ([e s -> (slice-at i)])
-                         (if epoch-only
-                             (check-table-epoch-mismatch cur
-                                                         (field e table-id)
-                                                         (field e table-epoch))
-                             (check-key-conflict-paged snap cur snap-ver
+  (let-view ([(s n) (vec-slice rks)])
+    (loop ([i : u64 0]) #:invariant (<= i n)
+      (if (< i n)
+          (let ([bad (with-view ([e s -> (slice-at i)])
+                       (if epoch-only
+                           (check-table-epoch-mismatch cur
                                                        (field e table-id)
-                                                       (field e table-epoch)
-                                                       (field e key))))])
-              (if bad #t (recur (+ i 1))))
-            #f)))))
+                                                       (field e table-epoch))
+                           (check-key-conflict-paged snap cur snap-ver
+                                                     (field e table-id)
+                                                     (field e table-epoch)
+                                                     (field e key))))])
+            (if bad #t (recur (+ i 1))))
+          #f))))
 
 (define-fn (read-ranges-vec-has-conflict-paged? [rrs : (Ref (Vec ReadRangeEntry))]
                                                 [snap : (Ref (Shared DbRoot))]
@@ -14811,22 +14626,21 @@
                                                 [snap-ver : u64]
                                                 [epoch-only : bool]) -> bool
   #:effects (LoadBNode)
-  (vec-with-slice #:types (ReadRangeEntry bool) rrs
-    (lambda ([s : (Ref (Slice ReadRangeEntry n))] [n : u64])
-      (loop ([i : u64 0]) #:invariant (<= i n)
-        (if (< i n)
-            (let ([bad (with-view ([e s -> (slice-at i)])
-                         (if epoch-only
-                             (check-table-epoch-mismatch cur
-                                                         (field e table-id)
-                                                         (field e table-epoch))
-                             (check-range-conflict-paged snap cur snap-ver
-                                                         (field e table-id)
-                                                         (field e table-epoch)
-                                                         (field e lo)
-                                                         (field e hi))))])
-              (if bad #t (recur (+ i 1))))
-            #f)))))
+  (let-view ([(s n) (vec-slice rrs)])
+    (loop ([i : u64 0]) #:invariant (<= i n)
+      (if (< i n)
+          (let ([bad (with-view ([e s -> (slice-at i)])
+                       (if epoch-only
+                           (check-table-epoch-mismatch cur
+                                                       (field e table-id)
+                                                       (field e table-epoch))
+                           (check-range-conflict-paged snap cur snap-ver
+                                                       (field e table-id)
+                                                       (field e table-epoch)
+                                                       (field e lo)
+                                                       (field e hi))))])
+            (if bad #t (recur (+ i 1))))
+          #f))))
 
 (define-fn (idx-read-ranges-vec-has-conflict-paged? [irrs : (Ref (Vec IdxReadRangeEntry))]
                                                     [arena : (Ref Bytes)]
@@ -14835,27 +14649,26 @@
                                                     [snap-ver : u64]
                                                     [epoch-only : bool]) -> bool
   #:effects (LoadKBNode)
-  (vec-with-slice #:types (IdxReadRangeEntry bool) irrs
-    (lambda ([s : (Ref (Slice IdxReadRangeEntry n))] [n : u64])
-      (loop ([i : u64 0]) #:invariant (<= i n)
-        (if (< i n)
-            (let ([bad (with-view ([e s -> (slice-at i)])
-                         (if epoch-only
-                             (check-index-epoch-mismatch cur
-                                                         (field e index-id)
-                                                         (field e index-epoch))
-                             (if (field e unbounded-hi)
-                                 (check-idx-all-conflict snap cur snap-ver
-                                                         (field e index-id)
-                                                         (field e index-epoch))
-                                 (let ([lo (bytes-sub-copy arena (field e lo-off) (field e lo-len))]
-                                       [hi (bytes-sub-copy arena (field e hi-off) (field e hi-len))])
-                                   (check-idx-range-conflict-paged snap cur snap-ver
-                                                                   (field e index-id)
-                                                                   (field e index-epoch)
-                                                                   lo hi)))))])
-              (if bad #t (recur (+ i 1))))
-            #f)))))
+  (let-view ([(s n) (vec-slice irrs)])
+    (loop ([i : u64 0]) #:invariant (<= i n)
+      (if (< i n)
+          (let ([bad (with-view ([e s -> (slice-at i)])
+                       (if epoch-only
+                           (check-index-epoch-mismatch cur
+                                                       (field e index-id)
+                                                       (field e index-epoch))
+                           (if (field e unbounded-hi)
+                               (check-idx-all-conflict snap cur snap-ver
+                                                       (field e index-id)
+                                                       (field e index-epoch))
+                               (let ([lo (bytes-sub-copy arena (field e lo-off) (field e lo-len))]
+                                     [hi (bytes-sub-copy arena (field e hi-off) (field e hi-len))])
+                                 (check-idx-range-conflict-paged snap cur snap-ver
+                                                                 (field e index-id)
+                                                                 (field e index-epoch)
+                                                                 lo hi)))))])
+            (if bad #t (recur (+ i 1))))
+          #f))))
 
 (define-fn (truncs-vec-has-conflict-paged? [tt : (Ref (Vec TruncEntry))]
                                            [snap : (Ref (Shared DbRoot))]
@@ -15176,24 +14989,21 @@
                 (let-view ([ws (field tx writes)])
                   (loop ([i : u64 0]) #:invariant (<= i wlen)
                     (when (< i wlen)
-                      (vec-with-ref ws i
-                        (lambda ([w : (Ref WriteEntry)])
-                          (when (field w active)
-                            (let ([tid (field w table-id)])
-                              (let ([skip-bulk (and (> (hashmap-len bulk-done) 0) (u32-set-contains? bulk-done tid))]
-                                    [tm (tx-get-table-trunc tx tid)])
-                                (unless (or skip-bulk
-                                            (and (field tm truncated) (< i (field tm data-mark))))
-                                  (let-view ([wv (field w val)])
-                                    (let-view #:mut ([tc (field new-root tables)])
-                                      (table-chunk-apply-write! tc
-                                                                (zext u64 tid)
-                                                                (field w is-delete)
-                                                                (field w key)
-                                                                wv
-                                                                new-ver)))))))
-                          (void))
-                        (void))
+                      (when-let ([(Some w) (vec-get ws i)])
+                        (when (field w active)
+                          (let ([tid (field w table-id)])
+                            (let ([skip-bulk (and (> (hashmap-len bulk-done) 0) (u32-set-contains? bulk-done tid))]
+                                  [tm (tx-get-table-trunc tx tid)])
+                              (unless (or skip-bulk
+                                          (and (field tm truncated) (< i (field tm data-mark))))
+                                (let-view ([wv (field w val)])
+                                  (let-view #:mut ([tc (field new-root tables)])
+                                    (table-chunk-apply-write! tc
+                                                              (zext u64 tid)
+                                                              (field w is-delete)
+                                                              (field w key)
+                                                              wv
+                                                              new-ver))))))))
                       (recur (+ i 1)))))))))))
 
     ;; 3. Secondary index writes (bulk-load fast path for empty indexes with >= 16 writes!)
@@ -15246,26 +15056,23 @@
                 (let-view ([iws (field tx idx-writes)])
                   (loop ([i : u64 0]) #:invariant (<= i iwlen)
                     (when (< i iwlen)
-                      (vec-with-ref iws i
-                        (lambda ([w : (Ref IdxWriteEntry)])
-                          (when (field w active)
-                            (let ([iid (field w index-id)])
-                              (let ([skip-bulk (and (> (hashmap-len bulk-done) 0) (u32-set-contains? bulk-done iid))]
-                                    [tm (tx-get-index-trunc tx iid)])
-                                (unless (or skip-bulk
-                                            (and (field tm truncated) (< i (field tm idx-mark))))
-                                  (with-view ([wk (field w key)]
-                                              [wv (field w val)])
-                                    (let-view #:mut ([ic (field new-root indexes)])
-                                      (index-chunk-apply-write! ic
-                                                                (zext u64 iid)
-                                                                (field w is-delete)
-                                                                wk
-                                                                (field w rowid)
-                                                                wv
-                                                                new-ver)))))))
-                          (void))
-                        (void))
+                      (when-let ([(Some w) (vec-get iws i)])
+                        (when (field w active)
+                          (let ([iid (field w index-id)])
+                            (let ([skip-bulk (and (> (hashmap-len bulk-done) 0) (u32-set-contains? bulk-done iid))]
+                                  [tm (tx-get-index-trunc tx iid)])
+                              (unless (or skip-bulk
+                                          (and (field tm truncated) (< i (field tm idx-mark))))
+                                (with-view ([wk (field w key)]
+                                            [wv (field w val)])
+                                  (let-view #:mut ([ic (field new-root indexes)])
+                                    (index-chunk-apply-write! ic
+                                                              (zext u64 iid)
+                                                              (field w is-delete)
+                                                              wk
+                                                              (field w rowid)
+                                                              wv
+                                                              new-ver))))))))
                       (recur (+ i 1)))))))))))
     ;; 4. Logical replication log capture (0 overhead when no slots active)
     (let ([dummy-delta (CowDelta #f (bytes-empty))])
@@ -15350,31 +15157,30 @@
 ;; The active writes to `table-id` as merge items (`BMERGE_DELETE_LEN` marks a delete), in
 ;; log order; `ok` is #f when the values overflow the items' u32 offsets.
 (define-fn (collect-merge-writes [ws : (Ref (Vec WriteEntry))] [table-id : u32]) -> MergeWrites
-  (vec-with-slice #:types (WriteEntry MergeWrites) ws
-    (lambda ([s : (Ref (Slice WriteEntry n))] [n : u64])
-      (let ([mw (MergeWrites #t (bytes-with-cap 0) (vec-new #:types (BPackedItem)))])
-        (loop ([i : u64 0]) #:invariant (<= i n)
-          (when (< i n)
-            (with-view ([e s -> (slice-at i)])
-              (when (and (field e active) (= (field e table-id) table-id))
-                (if (field e is-delete)
-                    (with-view #:mut ([its (field mw items)])
-                      (vec-push! its (BPackedItem (field e key) 0 (BMERGE_DELETE_LEN))))
-                    (let-view ([v (field e val)])
-                      (let ([voff (with-view ([a (field mw arena)]) (bytes-len a))]
-                            [vlen (bytes-len v)])
-                        (if (and (< vlen #x7FFFFFFF) (< voff (- #xFFFFFFF0 vlen)))
-                            (begin
-                              (when (> vlen 0)
-                                (with-view #:mut ([a (field mw arena)])
-                                  (bytes-append! a v)))
-                              (with-view #:mut ([its (field mw items)])
-                                (vec-push! its (BPackedItem (field e key)
-                                                            (trunc u32 voff)
-                                                            (trunc u32 vlen)))))
-                            (set-field! mw ok #f)))))))
-            (recur (+ i 1))))
-        mw))))
+  (let-view ([(s n) (vec-slice ws)])
+    (let ([mw (MergeWrites #t (bytes-with-cap 0) (vec-new #:types (BPackedItem)))])
+      (loop ([i : u64 0]) #:invariant (<= i n)
+        (when (< i n)
+          (with-view ([e s -> (slice-at i)])
+            (when (and (field e active) (= (field e table-id) table-id))
+              (if (field e is-delete)
+                  (with-view #:mut ([its (field mw items)])
+                    (vec-push! its (BPackedItem (field e key) 0 (BMERGE_DELETE_LEN))))
+                  (let-view ([v (field e val)])
+                    (let ([voff (with-view ([a (field mw arena)]) (bytes-len a))]
+                          [vlen (bytes-len v)])
+                      (if (and (< vlen #x7FFFFFFF) (< voff (- #xFFFFFFF0 vlen)))
+                          (begin
+                            (when (> vlen 0)
+                              (with-view #:mut ([a (field mw arena)])
+                                (bytes-append! a v)))
+                            (with-view #:mut ([its (field mw items)])
+                              (vec-push! its (BPackedItem (field e key)
+                                                          (trunc u32 voff)
+                                                          (trunc u32 vlen)))))
+                          (set-field! mw ok #f)))))))
+          (recur (+ i 1))))
+      mw)))
 
 ;; Commits the writes to `table-id` (not truncated in this tx) as one merge rebuild of its
 ;; tree. Returns #f, changing nothing, when they do not fit `collect-merge-writes`.
@@ -15428,50 +15234,48 @@
 ;; The active writes to `index-id` as key-sorted merge items; `ok` is #f when the keys
 ;; overflow the items' u32 offsets.
 (define-fn (collect-merge-idx-writes [iws : (Ref (Vec IdxWriteEntry))] [index-id : u32]) -> MergeIdxWrites
-  (vec-with-slice #:types (IdxWriteEntry MergeIdxWrites) iws
-    (lambda ([s : (Ref (Slice IdxWriteEntry n))] [n : u64])
-      (let ([arena (bytes-with-cap 0)]
-            [byidx (vec-new #:types (KPackedItem))])   ; `rowid` = index of the write
-        (let ([ok (loop ([i : u64 0] [ok : bool #t]) #:invariant (<= i n)
-                    (if (< i n)
-                        (let ([ok2
-                               (with-view ([e s -> (slice-at i)])
-                                 (if (and (field e active) (= (field e index-id) index-id))
-                                     (with-view ([k e -> (field key)]
-                                                 [v e -> (field val)])
-                                       (let ([koff (bytes-len arena)]
-                                             [klen (bytes-len k)]
-                                             [vlen (bytes-len v)])
-                                         (if (and (= vlen 0) (< klen #x7FFFFFFF) (< koff (- #xFFFFFFF0 klen)))
-                                             (begin
-                                               (when (> klen 0)
-                                                 (bytes-append! arena k))
-                                               (vec-push! byidx (KPackedItem (bytes-window-u64 k 0)
-                                                                             (trunc u32 koff)
-                                                                             (trunc u32 klen)
-                                                                             (zext i64 i)))
-                                               ok)
-                                             #f)))
-                                     ok))])
-                          (recur (+ i 1) ok2))
-                        ok))])
-          (kpacked-sort! arena byidx)
-          (let* ([m     (vec-len byidx)]
-                 [items (vec-with-cap #:types (KPackedItem) m)]
-                 [dels  (vec-with-cap #:types (u8) m)])
-            (vec-with-slice #:types (KPackedItem Unit) byidx
-              (lambda ([bs : (Ref (Slice KPackedItem bn))] [bn : u64])
-                (loop ([j : u64 0]) #:invariant (<= j bn)
-                  (when (< j bn)
-                    (with-view ([it bs -> (slice-at j)])
-                      (let ([wi (zext u64 (field it rowid))])
-                        (when (< wi n)
-                          (with-view ([e s -> (slice-at wi)])
-                            (vec-push! items (KPackedItem (field it head) (field it koff)
-                                                          (field it klen) (field e rowid)))
-                            (vec-push! dels (if (field e is-delete) 1 0))))))
-                    (recur (+ j 1))))))
-            (MergeIdxWrites ok arena items dels)))))))
+  (let-view ([(s n) (vec-slice iws)])
+    (let ([arena (bytes-with-cap 0)]
+          [byidx (vec-new #:types (KPackedItem))])   ; `rowid` = index of the write
+      (let ([ok (loop ([i : u64 0] [ok : bool #t]) #:invariant (<= i n)
+                  (if (< i n)
+                      (let ([ok2
+                             (with-view ([e s -> (slice-at i)])
+                               (if (and (field e active) (= (field e index-id) index-id))
+                                   (with-view ([k e -> (field key)]
+                                               [v e -> (field val)])
+                                     (let ([koff (bytes-len arena)]
+                                           [klen (bytes-len k)]
+                                           [vlen (bytes-len v)])
+                                       (if (and (= vlen 0) (< klen #x7FFFFFFF) (< koff (- #xFFFFFFF0 klen)))
+                                           (begin
+                                             (when (> klen 0)
+                                               (bytes-append! arena k))
+                                             (vec-push! byidx (KPackedItem (bytes-window-u64 k 0)
+                                                                           (trunc u32 koff)
+                                                                           (trunc u32 klen)
+                                                                           (zext i64 i)))
+                                             ok)
+                                           #f)))
+                                   ok))])
+                        (recur (+ i 1) ok2))
+                      ok))])
+        (kpacked-sort! arena byidx)
+        (let* ([m     (vec-len byidx)]
+               [items (vec-with-cap #:types (KPackedItem) m)]
+               [dels  (vec-with-cap #:types (u8) m)])
+          (let-view ([(bs bn) (vec-slice byidx)])
+            (loop ([j : u64 0]) #:invariant (<= j bn)
+              (when (< j bn)
+                (with-view ([it bs -> (slice-at j)])
+                  (let ([wi (zext u64 (field it rowid))])
+                    (when (< wi n)
+                      (with-view ([e s -> (slice-at wi)])
+                        (vec-push! items (KPackedItem (field it head) (field it koff)
+                                                      (field it klen) (field e rowid)))
+                        (vec-push! dels (if (field e is-delete) 1 0))))))
+                (recur (+ j 1)))))
+          (MergeIdxWrites ok arena items dels))))))
 
 (define-struct MergeIdxKvWrites #:layout c
   [ok     : bool]
@@ -15481,55 +15285,53 @@
   [dels   : (Vec u8)])
 
 (define-fn (collect-merge-idx-kv-writes [iws : (Ref (Vec IdxWriteEntry))] [index-id : u32]) -> MergeIdxKvWrites
-  (vec-with-slice #:types (IdxWriteEntry MergeIdxKvWrites) iws
-    (lambda ([s : (Ref (Slice IdxWriteEntry n))] [n : u64])
-      (let ([karena (bytes-with-cap 0)]
-            [varena (bytes-with-cap 0)]
-            [byidx  (vec-new #:types (KPackedKvItem))])
-        (let ([ok (loop ([i : u64 0] [ok : bool #t]) #:invariant (<= i n)
-                    (if (< i n)
-                        (let ([ok2
-                               (with-view ([e s -> (slice-at i)])
-                                 (if (and (field e active) (= (field e index-id) index-id))
-                                     (with-view ([k e -> (field key)]
-                                                 [v e -> (field val)])
-                                       (let ([koff (bytes-len karena)]
-                                             [klen (bytes-len k)]
-                                             [voff (bytes-len varena)]
-                                             [vlen (bytes-len v)])
-                                         (if (and (< klen #x7FFFFFFF) (< koff (- #xFFFFFFF0 klen))
-                                                  (< vlen #x7FFFFFFF) (< voff (- #xFFFFFFF0 vlen)))
-                                             (begin
-                                               (when (> klen 0) (bytes-append! karena k))
-                                               (when (> vlen 0) (bytes-append! varena v))
-                                               (vec-push! byidx (KPackedKvItem (bytes-window-u64 k 0)
-                                                                               (trunc u32 koff) (trunc u32 klen)
-                                                                               (trunc u32 voff) (trunc u32 vlen)
-                                                                               (zext i64 i)))
-                                               ok)
-                                             #f)))
-                                     ok))])
-                          (recur (+ i 1) ok2))
-                        ok))])
-          (kpacked-kv-sort! karena byidx)
-          (let* ([m     (vec-len byidx)]
-                 [items (vec-with-cap #:types (KPackedKvItem) m)]
-                 [dels  (vec-with-cap #:types (u8) m)])
-            (vec-with-slice #:types (KPackedKvItem Unit) byidx
-              (lambda ([bs : (Ref (Slice KPackedKvItem bn))] [bn : u64])
-                (loop ([j : u64 0]) #:invariant (<= j bn)
-                  (when (< j bn)
-                    (with-view ([it bs -> (slice-at j)])
-                      (let ([wi (zext u64 (field it rowid))])
-                        (when (< wi n)
-                          (with-view ([e s -> (slice-at wi)])
-                            (vec-push! items (KPackedKvItem (field it head)
-                                                            (field it koff) (field it klen)
-                                                            (field it voff) (field it vlen)
-                                                            (field e rowid)))
-                            (vec-push! dels (if (field e is-delete) 1 0))))))
-                    (recur (+ j 1))))))
-            (MergeIdxKvWrites ok karena varena items dels)))))))
+  (let-view ([(s n) (vec-slice iws)])
+    (let ([karena (bytes-with-cap 0)]
+          [varena (bytes-with-cap 0)]
+          [byidx  (vec-new #:types (KPackedKvItem))])
+      (let ([ok (loop ([i : u64 0] [ok : bool #t]) #:invariant (<= i n)
+                  (if (< i n)
+                      (let ([ok2
+                             (with-view ([e s -> (slice-at i)])
+                               (if (and (field e active) (= (field e index-id) index-id))
+                                   (with-view ([k e -> (field key)]
+                                               [v e -> (field val)])
+                                     (let ([koff (bytes-len karena)]
+                                           [klen (bytes-len k)]
+                                           [voff (bytes-len varena)]
+                                           [vlen (bytes-len v)])
+                                       (if (and (< klen #x7FFFFFFF) (< koff (- #xFFFFFFF0 klen))
+                                                (< vlen #x7FFFFFFF) (< voff (- #xFFFFFFF0 vlen)))
+                                           (begin
+                                             (when (> klen 0) (bytes-append! karena k))
+                                             (when (> vlen 0) (bytes-append! varena v))
+                                             (vec-push! byidx (KPackedKvItem (bytes-window-u64 k 0)
+                                                                             (trunc u32 koff) (trunc u32 klen)
+                                                                             (trunc u32 voff) (trunc u32 vlen)
+                                                                             (zext i64 i)))
+                                             ok)
+                                           #f)))
+                                   ok))])
+                        (recur (+ i 1) ok2))
+                      ok))])
+        (kpacked-kv-sort! karena byidx)
+        (let* ([m     (vec-len byidx)]
+               [items (vec-with-cap #:types (KPackedKvItem) m)]
+               [dels  (vec-with-cap #:types (u8) m)])
+          (let-view ([(bs bn) (vec-slice byidx)])
+            (loop ([j : u64 0]) #:invariant (<= j bn)
+              (when (< j bn)
+                (with-view ([it bs -> (slice-at j)])
+                  (let ([wi (zext u64 (field it rowid))])
+                    (when (< wi n)
+                      (with-view ([e s -> (slice-at wi)])
+                        (vec-push! items (KPackedKvItem (field it head)
+                                                        (field it koff) (field it klen)
+                                                        (field it voff) (field it vlen)
+                                                        (field e rowid)))
+                        (vec-push! dels (if (field e is-delete) 1 0))))))
+                (recur (+ j 1)))))
+          (MergeIdxKvWrites ok karena varena items dels))))))
 
 ;; Commits the writes to `index-id` (not truncated in this tx) as one merge rebuild of its
 ;; tree. Uses value-aware `kbtree-merge-rebuild-kv-paged` for clustered PK slots (`flags & 1 != 0`).
@@ -15589,10 +15391,10 @@
 (define-fn (repl-u64-map-get [m : (Ref (HashMap u64 u64))] [k : u64]) -> u64
   (if (= (hashmap-len m) 0)
       0
-      (hashmap-with-ref m k
-        (lambda ([x : (Ref u64)]) (hash-u64 x))
-        (lambda ([a : (Ref u64)] [b : (Ref u64)]) (eq-u64 a b))
-        (lambda ([v : (Ref u64)]) (deref v))
+      (if-let ([(Some v) (hashmap-get m k
+                           (lambda ([x : (Ref u64)]) (hash-u64 x))
+                           (lambda ([a : (Ref u64)] [b : (Ref u64)]) (eq-u64 a b)))])
+        (deref v)
         0)))
 
 (define-fn (repl-u32-map-set! [m : (Mut (HashMap u32 u64))] [k : u32] [v : u64]) -> Unit
@@ -15604,10 +15406,10 @@
 (define-fn (repl-u32-map-get [m : (Ref (HashMap u32 u64))] [k : u32]) -> u64
   (if (= (hashmap-len m) 0)
       0
-      (hashmap-with-ref m k
-        (lambda ([x : (Ref u32)]) (hash-u32 x))
-        (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b))
-        (lambda ([v : (Ref u64)]) (deref v))
+      (if-let ([(Some v) (hashmap-get m k
+                           (lambda ([x : (Ref u32)]) (hash-u32 x))
+                           (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b)))])
+        (deref v)
         0)))
 
 ;; Check if `name` starts with "__mvcc_" (covers __mvcc_repl_*, __mvcc_trig_*, __mvcc_view_*).
@@ -15617,17 +15419,16 @@
       (let ([n (bytes-len name)])
         (if (< n 7)
             #f
-            (bytes-with-slice #:types (bool) name
-              (lambda ([s : (Ref (Slice u8 len))] [len : u64])
-                (if (< len 7)
-                    #f
-                    (and (= (slice-ref s 0) (trunc u8 95))   ;; '_'
-                         (= (slice-ref s 1) (trunc u8 95))   ;; '_'
-                         (= (slice-ref s 2) (trunc u8 109))  ;; 'm'
-                         (= (slice-ref s 3) (trunc u8 118))  ;; 'v'
-                         (= (slice-ref s 4) (trunc u8 99))   ;; 'c'
-                         (= (slice-ref s 5) (trunc u8 99))   ;; 'c'
-                         (= (slice-ref s 6) (trunc u8 95)))))))))) ;; '_'
+            (let-view ([(s len) (bytes-slice name)])
+              (if (< len 7)
+                  #f
+                  (and (= (slice-ref s 0) (trunc u8 95))   ;; '_'
+                       (= (slice-ref s 1) (trunc u8 95))   ;; '_'
+                       (= (slice-ref s 2) (trunc u8 109))  ;; 'm'
+                       (= (slice-ref s 3) (trunc u8 118))  ;; 'v'
+                       (= (slice-ref s 4) (trunc u8 99))   ;; 'c'
+                       (= (slice-ref s 5) (trunc u8 99))   ;; 'c'
+                       (= (slice-ref s 6) (trunc u8 95))))))))) ;; '_'
 
 (define-fn (repl-table-hidden? [cur : (Ref (Shared DbRoot))]
                                [new-tc : (Ref TableChunk)]
@@ -15660,15 +15461,14 @@
   (let ([n (vec-len rds)])
     (loop ([i : u64 0] [best : i64 -1]) #:invariant (<= i n)
       (if (< i n)
-          (let ([hit (vec-with-ref rds i
-                       (lambda ([d : (Ref TxReplDdl)])
-                         (if (and (< (field d seq) max-seq)
-                                  (or (and (= (field d ddl-kind) (REPL_DDL_DROP_TABLE))
-                                           (= (field d table-id) tid))
-                                      (and (= (field d ddl-kind) (REPL_DDL_ALTER_RENAME_TBL))
-                                           (= (field d old-table-id) tid))))
-                             (zext i64 (field d seq))
-                             -1))
+          (let ([hit (if-let ([(Some d) (vec-get rds i)])
+                       (if (and (< (field d seq) max-seq)
+                                (or (and (= (field d ddl-kind) (REPL_DDL_DROP_TABLE))
+                                         (= (field d table-id) tid))
+                                    (and (= (field d ddl-kind) (REPL_DDL_ALTER_RENAME_TBL))
+                                         (= (field d old-table-id) tid))))
+                           (zext i64 (field d seq))
+                           -1)
                        -1)])
             (recur (+ i 1) (if (> hit best) hit best)))
           best))))
@@ -15686,30 +15486,28 @@
   (var ([first-op : u8 final-op])
     (var ([first-pk : Bytes (bytes-clone final-pk)])
       (var ([steps : u64 0])
-        (let ([start-prev (vec-with-ref ws wi (lambda ([e : (Ref WriteEntry)]) (field e prev-idx)) -1)])
+        (let ([start-prev (if-let ([(Some e) (vec-get ws wi)]) (field e prev-idx) -1)])
           (loop ([p : i64 start-prev])
             (when (and (>= p 0) (< steps 4096))
               (let ([up (zext u64 p)])
                 (when (>= up min-idx)
-                  (let ([pseq    (vec-with-ref ws up
-                                   (lambda ([e : (Ref WriteEntry)]) (zext i64 (field e repl-seq)))
-                                   -1)]
-                        [pop     (vec-with-ref ws up
-                                   (lambda ([e : (Ref WriteEntry)]) (field e repl-op))
-                                   (trunc u8 0))]
-                        [next-p  (vec-with-ref ws up
-                                   (lambda ([e : (Ref WriteEntry)]) (field e prev-idx))
-                                   -1)])
-                    (when (and (> pseq drop-seq) (> pop (trunc u8 0)))
-                      (set! first-op pop)
-                      (let ([ppk (vec-with-ref ws up
-                                   (lambda ([e : (Ref WriteEntry)])
-                                     (let-view ([pk (field e old-pk)]) (bytes-clone pk)))
-                                   (bytes-empty))])
-                        (when (> (bytes-len ppk) 0)
-                          (set! first-pk ppk)))
-                      (set! steps (+ steps 1))
-                      (recur next-p))))))))
+                  (let ([cont-next
+                         (if-let ([(Some e) (vec-get ws up)])
+                           (let ([pseq   (zext i64 (field e repl-seq))]
+                                 [pop    (field e repl-op)]
+                                 [next-p (field e prev-idx)])
+                             (if (and (> pseq drop-seq) (> pop (trunc u8 0)))
+                                 (begin
+                                   (set! first-op pop)
+                                   (let-view ([pk (field e old-pk)])
+                                     (when (> (bytes-len pk) 0)
+                                       (set! first-pk (bytes-clone pk))))
+                                   (set! steps (+ steps 1))
+                                   next-p)
+                                 -1))
+                           -1)])
+                    (when (>= cont-next 0)
+                      (recur cont-next))))))))
         (cond
           [(and (= first-op (REPL_OP_INSERT)) (= final-op (REPL_OP_DELETE)))
            (ReplCollapsedWrite (trunc u8 0) (bytes-empty))]
@@ -15728,24 +15526,23 @@
         #t
         (loop ([j : u64 (+ idx 1)]) #:invariant (<= j n)
           (if (< j n)
-              (let ([same-tid (vec-with-ref rds j
-                                (lambda ([d : (Ref TxReplDdl)])
-                                  (and (= (field d table-id) tid) (> (field d schema-key) 0)))
+              (let ([same-tid (if-let ([(Some d) (vec-get rds j)])
+                                (and (= (field d table-id) tid) (> (field d schema-key) 0))
                                 #f)])
                 (if same-tid #f (recur (+ j 1))))
               #t)))))
 
 (define-fn (repl-ddl-get-seq [rds : (Ref (Vec TxReplDdl))] [idx : u64]) -> u64
-  (vec-with-ref rds idx (lambda ([d : (Ref TxReplDdl)]) (field d seq)) #xFFFFFFFFFFFFFFFF))
+  (if-let ([(Some d) (vec-get rds idx)]) (field d seq) #xFFFFFFFFFFFFFFFF))
 
 (define-fn (repl-trunc-get-seq [tt : (Ref (Vec TruncEntry))] [idx : u64]) -> u64
-  (vec-with-ref tt idx (lambda ([t : (Ref TruncEntry)]) (field t repl-seq)) #xFFFFFFFFFFFFFFFF))
+  (if-let ([(Some t) (vec-get tt idx)]) (field t repl-seq) #xFFFFFFFFFFFFFFFF))
 
 (define-fn (repl-write-get-seq [ws : (Ref (Vec WriteEntry))] [idx : u64]) -> u64
-  (vec-with-ref ws idx (lambda ([w : (Ref WriteEntry)]) (field w repl-seq)) #xFFFFFFFFFFFFFFFF))
+  (if-let ([(Some w) (vec-get ws idx)]) (field w repl-seq) #xFFFFFFFFFFFFFFFF))
 
 (define-fn (repl-idx-tag-get-seq [tags : (Ref (Vec IdxReplTag))] [idx : u64]) -> u64
-  (vec-with-ref tags idx (lambda ([t : (Ref IdxReplTag)]) (field t repl-seq)) #xFFFFFFFFFFFFFFFF))
+  (if-let ([(Some t) (vec-get tags idx)]) (field t repl-seq) #xFFFFFFFFFFFFFFFF))
 
 ;; Collapse same-tx `prev-idx` chain on a clustered PK `(iid, key)` after `min-idx` (truncate)
 ;; and `drop-seq` (drop), matching `repl-collapse-write-chain`.
@@ -15760,32 +15557,29 @@
   (var ([first-op : u8 final-op])
     (var ([first-pk : Bytes (bytes-clone final-pk)])
       (var ([steps : u64 0])
-        (let ([start-prev (vec-with-ref iws wpos (lambda ([e : (Ref IdxWriteEntry)]) (field e prev-idx)) -1)])
+        (let ([start-prev (if-let ([(Some e) (vec-get iws wpos)]) (field e prev-idx) -1)])
           (loop ([p : i64 start-prev])
             (when (and (>= p 0) (< steps 4096))
               (let ([up (zext u64 p)])
                 (when (>= up min-idx)
-                  (let ([next-p (vec-with-ref iws up
-                                  (lambda ([e : (Ref IdxWriteEntry)]) (field e prev-idx))
-                                  -1)]
+                  (let ([next-p (if-let ([(Some e) (vec-get iws up)]) (field e prev-idx) -1)]
                         [t1     (repl-u64-map-get tag-map up)])
                     (when (> t1 0)
-                      (let* ([ti   (- t1 1)]
-                             [pseq (vec-with-ref tags ti
-                                     (lambda ([t : (Ref IdxReplTag)]) (zext i64 (field t repl-seq)))
-                                     -1)]
-                             [pop  (vec-with-ref tags ti
-                                     (lambda ([t : (Ref IdxReplTag)]) (field t repl-op))
-                                     (trunc u8 0))])
-                        (when (and (> pseq drop-seq) (> pop (trunc u8 0)))
-                          (set! first-op pop)
-                          (let ([ppk (vec-with-ref tags ti
-                                       (lambda ([t : (Ref IdxReplTag)])
-                                         (let-view ([pk (field t old-pk)]) (bytes-clone pk)))
-                                       (bytes-empty))])
-                            (when (> (bytes-len ppk) 0)
-                              (set! first-pk ppk)))
-                          (set! steps (+ steps 1))
+                      (let ([keep-going
+                             (if-let ([(Some t) (vec-get tags (- t1 1))])
+                               (let ([pseq (zext i64 (field t repl-seq))]
+                                     [pop  (field t repl-op)])
+                                 (if (and (> pseq drop-seq) (> pop (trunc u8 0)))
+                                     (begin
+                                       (set! first-op pop)
+                                       (let-view ([pk (field t old-pk)])
+                                         (when (> (bytes-len pk) 0)
+                                           (set! first-pk (bytes-clone pk))))
+                                       (set! steps (+ steps 1))
+                                       #t)
+                                     #f))
+                               #f)])
+                        (when (and keep-going (>= next-p 0))
                           (recur next-p))))))))))
         (cond
           [(and (= first-op (REPL_OP_INSERT)) (= final-op (REPL_OP_DELETE)))
@@ -15828,32 +15622,31 @@
                [idx-tag-map (hashmap-new #:types (u64 u64))])
           ;; 0. Map clustered `idx-write-pos -> (+ tag-idx 1)` for O(1) chain collapse.
           (when (> ni 0)
-            (loop ([i : u64 0]) #:invariant (<= i ni)
-              (when (< i ni)
-                (let ([wpos (let-view ([irt (field tx idx-repl-tags)])
-                              (vec-with-ref irt i (lambda ([t : (Ref IdxReplTag)]) (field t idx-write-pos)) 0))])
-                  (repl-u64-map-set! idx-tag-map wpos (+ i 1)))
-                (recur (+ i 1)))))
+            (let-view ([irt (field tx idx-repl-tags)])
+              (loop ([i : u64 0]) #:invariant (<= i ni)
+                (when (< i ni)
+                  (let ([wpos (if-let ([(Some t) (vec-get irt i)]) (field t idx-write-pos) 0)])
+                    (repl-u64-map-set! idx-tag-map wpos (+ i 1)))
+                  (recur (+ i 1))))))
           ;; 1. Map every tx-local `schema-key` (> 0) to its committed `table_epoch`.
           ;;    The final schema-producing DDL for an active table gets `new-root`'s exact
           ;;    `table-epoch`; any earlier intermediate DDL in the same tx gets a fresh epoch.
           (loop ([i : u64 0]) #:invariant (<= i nd)
             (when (< i nd)
-              (let* ([tid (let-view ([rds (field tx repl-ddls)])
-                            (vec-with-ref rds i (lambda ([d : (Ref TxReplDdl)]) (field d table-id)) (trunc u32 0)))]
-                     [sk  (let-view ([rds (field tx repl-ddls)])
-                            (vec-with-ref rds i (lambda ([d : (Ref TxReplDdl)]) (field d schema-key)) 0))])
-                (when (> sk 0)
-                  (let* ([active? (let-view ([tc (field new-root tables)])
-                                    (table-chunk-active? tc (zext u64 tid)))]
-                         [is-last (let-view ([rds (field tx repl-ddls)])
-                                    (repl-ddl-is-last-schema-for-tid? rds i tid))]
-                         [ep      (if (and active? is-last)
-                                      (let-view ([tc (field new-root tables)])
-                                        (table-chunk-epoch tc (zext u64 tid)))
-                                      (let ([e0 (atomic-fetch-add! (field eng next-table-epoch) 1)])
-                                        (if (= e0 0) 1 e0)))])
-                    (repl-u64-map-set! skey-map sk ep))))
+              (let-view ([rds (field tx repl-ddls)])
+                (when-let ([(Some d) (vec-get rds i)])
+                  (let ([tid (field d table-id)]
+                        [sk  (field d schema-key)])
+                    (when (> sk 0)
+                      (let* ([active? (let-view ([tc (field new-root tables)])
+                                        (table-chunk-active? tc (zext u64 tid)))]
+                             [is-last (repl-ddl-is-last-schema-for-tid? rds i tid)]
+                             [ep      (if (and active? is-last)
+                                          (let-view ([tc (field new-root tables)])
+                                            (table-chunk-epoch tc (zext u64 tid)))
+                                          (let ([e0 (atomic-fetch-add! (field eng next-table-epoch) 1)])
+                                            (if (= e0 0) 1 e0)))])
+                        (repl-u64-map-set! skey-map sk ep))))))
               (recur (+ i 1))))
 
           ;; 2. Chronological 4-way merge of `repl-ddls`, `truncated-tables`, `writes`,
@@ -15879,72 +15672,63 @@
                                      #xFFFFFFFFFFFFFFFF)])
                       (cond
                         [(and (< di nd) (<= dseq tseq) (<= dseq wseq) (<= dseq iseq))
-                         (let* ([dk     (let-view ([rds (field tx repl-ddls)])
-                                          (vec-with-ref rds di (lambda ([d : (Ref TxReplDdl)]) (field d ddl-kind)) (trunc u8 0)))]
-                                [tid    (let-view ([rds (field tx repl-ddls)])
-                                          (vec-with-ref rds di (lambda ([d : (Ref TxReplDdl)]) (field d table-id)) (trunc u32 0)))]
-                                [otid   (let-view ([rds (field tx repl-ddls)])
-                                          (vec-with-ref rds di (lambda ([d : (Ref TxReplDdl)]) (field d old-table-id)) (trunc u32 0)))]
-                                [sk     (let-view ([rds (field tx repl-ddls)])
-                                          (vec-with-ref rds di (lambda ([d : (Ref TxReplDdl)]) (field d schema-key)) 0))]
-                                [osk    (let-view ([rds (field tx repl-ddls)])
-                                          (vec-with-ref rds di (lambda ([d : (Ref TxReplDdl)]) (field d old-schema-key)) 0))]
-                                [sblob  (let-view ([rds (field tx repl-ddls)])
-                                          (vec-with-ref rds di
-                                            (lambda ([d : (Ref TxReplDdl)]) (let-view ([b (field d schema-blob)]) (bytes-clone b)))
-                                            (bytes-empty)))]
-                                [eblob  (let-view ([rds (field tx repl-ddls)])
-                                          (vec-with-ref rds di
-                                            (lambda ([d : (Ref TxReplDdl)]) (let-view ([b (field d event-blob)]) (bytes-clone b)))
-                                            (bytes-empty)))]
-                                [ref-tid (if (= dk (REPL_DDL_ALTER_RENAME_TBL)) otid tid)]
-                                [old-ep (if (> osk 0)
-                                            (repl-u64-map-get skey-map osk)
-                                            (db-root-table-epoch cur ref-tid))]
-                                [new-ep (if (> sk 0)
-                                            (repl-u64-map-get skey-map sk)
-                                            old-ep)])
-                           ;; Retire superseded schema entry in `__mvcc_repl_schemas`
-                           (when (and (> old-ep 0)
-                                      (or (= dk (REPL_DDL_DROP_TABLE))
-                                          (= dk (REPL_DDL_ALTER_ADD_COL))
-                                          (= dk (REPL_DDL_ALTER_RENAME_COL))
-                                          (= dk (REPL_DDL_ALTER_RENAME_TBL))
-                                          (= dk (REPL_DDL_ALTER_TABLE))
-                                          (= dk (REPL_DDL_CREATE_INDEX))
-                                          (= dk (REPL_DDL_DROP_INDEX))))
-                             (let ([old-ent (let-view ([tc (field new-root tables)])
-                                              (table-chunk-get-untracked-paged tc (zext u64 sch-u32) (zext i64 old-ep)))])
-                               (match old-ent
-                                 [(NoBytes) (void)]
-                                 [(SomeBytes eb)
-                                  (let ([ret-eb (bytes-clone eb)])
-                                    (repl-schema-entry-retire! ret-eb new-ver)
-                                    (let-view #:mut ([tc (field new-root tables)])
-                                      (table-chunk-apply-write-paged! tc (zext u64 sch-u32) #f (zext i64 old-ep) ret-eb new-ver))
-                                    (set! did-schema-write #t)
-                                    (when (and (or (= dk (REPL_DDL_CREATE_INDEX)) (= dk (REPL_DDL_DROP_INDEX)))
-                                               (= (bytes-len sblob) 0)
-                                               (> new-ep 0)
-                                               (!= new-ep old-ep))
-                                      (let ([cloned (repl-schema-entry-clone-with-epoch eb tid new-ep)])
+                         (let-view ([rds (field tx repl-ddls)])
+                           (when-let ([(Some d) (vec-get rds di)])
+                             (let* ([dk     (field d ddl-kind)]
+                                    [tid    (field d table-id)]
+                                    [otid   (field d old-table-id)]
+                                    [sk     (field d schema-key)]
+                                    [osk    (field d old-schema-key)]
+                                    [sblob  (let-view ([b (field d schema-blob)]) (bytes-clone b))]
+                                    [eblob  (let-view ([b (field d event-blob)]) (bytes-clone b))]
+                                    [ref-tid (if (= dk (REPL_DDL_ALTER_RENAME_TBL)) otid tid)]
+                                    [old-ep (if (> osk 0)
+                                                (repl-u64-map-get skey-map osk)
+                                                (db-root-table-epoch cur ref-tid))]
+                                    [new-ep (if (> sk 0)
+                                                (repl-u64-map-get skey-map sk)
+                                                old-ep)])
+                               ;; Retire superseded schema entry in `__mvcc_repl_schemas`
+                               (when (and (> old-ep 0)
+                                          (or (= dk (REPL_DDL_DROP_TABLE))
+                                              (= dk (REPL_DDL_ALTER_ADD_COL))
+                                              (= dk (REPL_DDL_ALTER_RENAME_COL))
+                                              (= dk (REPL_DDL_ALTER_RENAME_TBL))
+                                              (= dk (REPL_DDL_ALTER_TABLE))
+                                              (= dk (REPL_DDL_CREATE_INDEX))
+                                              (= dk (REPL_DDL_DROP_INDEX))))
+                                 (let ([old-ent (let-view ([tc (field new-root tables)])
+                                                  (table-chunk-get-untracked-paged tc (zext u64 sch-u32) (zext i64 old-ep)))])
+                                   (match old-ent
+                                     [(NoBytes) (void)]
+                                     [(SomeBytes eb)
+                                      (let ([ret-eb (bytes-clone eb)])
+                                        (repl-schema-entry-retire! ret-eb new-ver)
                                         (let-view #:mut ([tc (field new-root tables)])
-                                          (table-chunk-apply-write-paged! tc (zext u64 sch-u32) #f (zext i64 new-ep) cloned new-ver)))))])))
-                           ;; Insert new structured `TableSchema` into `__mvcc_repl_schemas`
-                           (when (and (> (bytes-len sblob) 0) (> new-ep 0))
-                             (repl-schema-patch-id-epoch! sblob tid new-ep)
-                             (let* ([still-live (let-view ([tc (field new-root tables)])
-                                                  (and (table-chunk-active? tc (zext u64 tid))
-                                                       (= (table-chunk-epoch tc (zext u64 tid)) new-ep)))]
-                                    [ret-at     (if still-live 0 new-ver)]
-                                    [ent        (repl-schema-entry-encode ret-at sblob)])
-                               (let-view #:mut ([tc (field new-root tables)])
-                                 (table-chunk-apply-write-paged! tc (zext u64 sch-u32) #f (zext i64 new-ep) ent new-ver))
-                               (set! did-schema-write #t)))
-                           ;; Patch committed epochs into DDL event and append to stream
-                           (repl-ddl-patch-epochs! eblob tid old-ep new-ep)
-                           (repl-append-ddl! tx-stream eblob)
-                           (set! events-emitted (+ events-emitted 1)))
+                                          (table-chunk-apply-write-paged! tc (zext u64 sch-u32) #f (zext i64 old-ep) ret-eb new-ver))
+                                        (set! did-schema-write #t)
+                                        (when (and (or (= dk (REPL_DDL_CREATE_INDEX)) (= dk (REPL_DDL_DROP_INDEX)))
+                                                   (= (bytes-len sblob) 0)
+                                                   (> new-ep 0)
+                                                   (!= new-ep old-ep))
+                                          (let ([cloned (repl-schema-entry-clone-with-epoch eb tid new-ep)])
+                                            (let-view #:mut ([tc (field new-root tables)])
+                                              (table-chunk-apply-write-paged! tc (zext u64 sch-u32) #f (zext i64 new-ep) cloned new-ver)))))])))
+                               ;; Insert new structured `TableSchema` into `__mvcc_repl_schemas`
+                               (when (and (> (bytes-len sblob) 0) (> new-ep 0))
+                                 (repl-schema-patch-id-epoch! sblob tid new-ep)
+                                 (let* ([still-live (let-view ([tc (field new-root tables)])
+                                                      (and (table-chunk-active? tc (zext u64 tid))
+                                                           (= (table-chunk-epoch tc (zext u64 tid)) new-ep)))]
+                                        [ret-at     (if still-live 0 new-ver)]
+                                        [ent        (repl-schema-entry-encode ret-at sblob)])
+                                   (let-view #:mut ([tc (field new-root tables)])
+                                     (table-chunk-apply-write-paged! tc (zext u64 sch-u32) #f (zext i64 new-ep) ent new-ver))
+                                   (set! did-schema-write #t)))
+                               ;; Patch committed epochs into DDL event and append to stream
+                               (repl-ddl-patch-epochs! eblob tid old-ep new-ep)
+                               (repl-append-ddl! tx-stream eblob)
+                               (set! events-emitted (+ events-emitted 1)))))
                          (recur (+ di 1) ti wi ii)]
 
                         [(and (< ti nt) (<= tseq wseq) (<= tseq iseq))
@@ -15962,86 +15746,65 @@
                          (recur di (+ ti 1) wi ii)]
 
                         [(and (< wi nw) (<= wseq iseq))
-                         (let* ([w-act  (let-view ([ws (field tx writes)])
-                                          (vec-with-ref ws wi (lambda ([w : (Ref WriteEntry)]) (field w active)) #f))]
-                                [w-op   (let-view ([ws (field tx writes)])
-                                          (vec-with-ref ws wi (lambda ([w : (Ref WriteEntry)]) (field w repl-op)) (trunc u8 0)))])
-                           (when (and w-act (> w-op (trunc u8 0)))
-                             (let* ([tid     (let-view ([ws (field tx writes)])
-                                               (vec-with-ref ws wi (lambda ([w : (Ref WriteEntry)]) (field w table-id)) (trunc u32 0)))]
-                                    [tm      (tx-get-table-trunc tx tid)]
-                                    [shad?   (and (field tm truncated) (< wi (field tm data-mark)))]
-                                    [hidden? (let-view ([tc (field new-root tables)])
-                                               (repl-table-hidden? cur tc tid))])
-                               (unless (or shad? hidden?)
-                                 (let* ([wsk     (let-view ([ws (field tx writes)])
-                                                   (vec-with-ref ws wi (lambda ([w : (Ref WriteEntry)]) (field w repl-skey)) 0))]
-                                        [wkey    (let-view ([ws (field tx writes)])
-                                                   (vec-with-ref ws wi (lambda ([w : (Ref WriteEntry)]) (field w key)) 0))]
-                                        [min-i   (if (field tm truncated) (field tm data-mark) 0)]
-                                        [wval    (let-view ([ws (field tx writes)])
-                                                   (vec-with-ref ws wi
-                                                     (lambda ([w : (Ref WriteEntry)]) (let-view ([v (field w val)]) (bytes-clone v)))
-                                                     (bytes-empty)))]
-                                        [wpk     (let-view ([ws (field tx writes)])
-                                                   (vec-with-ref ws wi
-                                                     (lambda ([w : (Ref WriteEntry)]) (let-view ([pk (field w old-pk)]) (bytes-clone pk)))
-                                                     (bytes-empty)))]
-                                        [drop-s  (let-view ([rds (field tx repl-ddls)])
-                                                   (repl-last-drop-seq-before rds tid wseq))]
-                                        [col     (let-view ([ws (field tx writes)])
-                                                   (repl-collapse-write-chain ws wi min-i drop-s w-op wpk))]
-                                        [net-op  (field col op)])
-                                   (when (> net-op (trunc u8 0))
-                                     (let ([ep (if (> wsk 0)
-                                                   (repl-u64-map-get skey-map wsk)
-                                                   (db-root-table-epoch cur tid))])
-                                       (let-view ([epk (field col old-pk)])
-                                         (repl-append-row! tx-stream net-op tid ep wkey epk wval))
-                                       (set! events-emitted (+ events-emitted 1)))))))))
+                         (let-view ([ws (field tx writes)])
+                           (when-let ([(Some w) (vec-get ws wi)])
+                             (let ([w-op (field w repl-op)])
+                               (when (and (field w active) (> w-op (trunc u8 0)))
+                                 (let* ([tid     (field w table-id)]
+                                        [tm      (tx-get-table-trunc tx tid)]
+                                        [shad?   (and (field tm truncated) (< wi (field tm data-mark)))]
+                                        [hidden? (let-view ([tc (field new-root tables)])
+                                                   (repl-table-hidden? cur tc tid))])
+                                   (unless (or shad? hidden?)
+                                     (let* ([wsk     (field w repl-skey)]
+                                            [wkey    (field w key)]
+                                            [min-i   (if (field tm truncated) (field tm data-mark) 0)]
+                                            [wval    (let-view ([v (field w val)]) (bytes-clone v))]
+                                            [drop-s  (let-view ([rds (field tx repl-ddls)])
+                                                       (repl-last-drop-seq-before rds tid wseq))]
+                                            [col     (let-view ([wpk (field w old-pk)])
+                                                       (repl-collapse-write-chain ws wi min-i drop-s w-op wpk))]
+                                            [net-op  (field col op)])
+                                       (when (> net-op (trunc u8 0))
+                                         (let ([ep (if (> wsk 0)
+                                                       (repl-u64-map-get skey-map wsk)
+                                                       (db-root-table-epoch cur tid))])
+                                           (let-view ([epk (field col old-pk)])
+                                             (repl-append-row! tx-stream net-op tid ep wkey epk wval))
+                                           (set! events-emitted (+ events-emitted 1)))))))))))
                          (recur di ti (+ wi 1) ii)]
 
                         [(< ii ni)
-                         (let* ([wpos  (let-view ([irt (field tx idx-repl-tags)])
-                                         (vec-with-ref irt ii (lambda ([t : (Ref IdxReplTag)]) (field t idx-write-pos)) 0))]
-                                [w-op  (let-view ([irt (field tx idx-repl-tags)])
-                                         (vec-with-ref irt ii (lambda ([t : (Ref IdxReplTag)]) (field t repl-op)) (trunc u8 0)))]
-                                [w-act (let-view ([iws (field tx idx-writes)])
-                                         (vec-with-ref iws wpos (lambda ([e : (Ref IdxWriteEntry)]) (field e active)) #f))])
-                           (when (and w-act (> w-op (trunc u8 0)))
-                             (let* ([tid     (let-view ([irt (field tx idx-repl-tags)])
-                                               (vec-with-ref irt ii (lambda ([t : (Ref IdxReplTag)]) (field t table-id)) (trunc u32 0)))]
-                                    [tm      (tx-get-table-trunc tx tid)]
-                                    [shad?   (and (field tm truncated) (< wpos (field tm idx-mark)))]
-                                    [hidden? (let-view ([tc (field new-root tables)])
-                                               (repl-table-hidden? cur tc tid))])
-                               (unless (or shad? hidden?)
-                                 (let* ([wsk     (let-view ([irt (field tx idx-repl-tags)])
-                                                   (vec-with-ref irt ii (lambda ([t : (Ref IdxReplTag)]) (field t repl-skey)) 0))]
-                                        [min-i   (if (field tm truncated) (field tm idx-mark) 0)]
-                                        [wpk     (let-view ([irt (field tx idx-repl-tags)])
-                                                   (vec-with-ref irt ii
-                                                     (lambda ([t : (Ref IdxReplTag)]) (let-view ([pk (field t old-pk)]) (bytes-clone pk)))
-                                                     (bytes-empty)))]
-                                        [drop-s  (let-view ([rds (field tx repl-ddls)])
-                                                   (repl-last-drop-seq-before rds tid iseq))]
-                                        [col     (with-view ([iws (field tx idx-writes)]
-                                                             [irt (field tx idx-repl-tags)])
-                                                   (repl-collapse-idx-write-chain iws irt idx-tag-map wpos min-i drop-s w-op wpk))]
-                                        [net-op  (field col op)])
-                                   (when (> net-op (trunc u8 0))
-                                     (let ([ep   (if (> wsk 0)
-                                                     (repl-u64-map-get skey-map wsk)
-                                                     (db-root-table-epoch cur tid))]
-                                           [wval (if (= net-op (REPL_OP_DELETE))
-                                                     (bytes-empty)
-                                                     (let-view ([iws (field tx idx-writes)])
-                                                       (vec-with-ref iws wpos
-                                                         (lambda ([e : (Ref IdxWriteEntry)]) (let-view ([v (field e val)]) (bytes-clone v)))
-                                                         (bytes-empty))))])
-                                       (let-view ([epk (field col old-pk)])
-                                         (repl-append-row! tx-stream net-op tid ep 0 epk wval))
-                                       (set! events-emitted (+ events-emitted 1)))))))))
+                         (with-view ([irt (field tx idx-repl-tags)]
+                                     [iws (field tx idx-writes)])
+                           (when-let ([(Some t) (vec-get irt ii)])
+                             (let ([wpos (field t idx-write-pos)]
+                                   [w-op (field t repl-op)])
+                               (when-let ([(Some e) (vec-get iws wpos)])
+                                 (when (and (field e active) (> w-op (trunc u8 0)))
+                                   (let* ([tid     (field t table-id)]
+                                          [tm      (tx-get-table-trunc tx tid)]
+                                          [shad?   (and (field tm truncated) (< wpos (field tm idx-mark)))]
+                                          [hidden? (let-view ([tc (field new-root tables)])
+                                                     (repl-table-hidden? cur tc tid))])
+                                     (unless (or shad? hidden?)
+                                       (let* ([wsk     (field t repl-skey)]
+                                              [min-i   (if (field tm truncated) (field tm idx-mark) 0)]
+                                              [drop-s  (let-view ([rds (field tx repl-ddls)])
+                                                         (repl-last-drop-seq-before rds tid iseq))]
+                                              [col     (let-view ([wpk (field t old-pk)])
+                                                         (repl-collapse-idx-write-chain iws irt idx-tag-map wpos min-i drop-s w-op wpk))]
+                                              [net-op  (field col op)])
+                                         (when (> net-op (trunc u8 0))
+                                           (let ([ep   (if (> wsk 0)
+                                                           (repl-u64-map-get skey-map wsk)
+                                                           (db-root-table-epoch cur tid))]
+                                                 [wval (if (= net-op (REPL_OP_DELETE))
+                                                           (bytes-empty)
+                                                           (let-view ([v (field e val)]) (bytes-clone v)))])
+                                             (let-view ([epk (field col old-pk)])
+                                               (repl-append-row! tx-stream net-op tid ep 0 epk wval))
+                                             (set! events-emitted (+ events-emitted 1))))))))))))
                          (recur di ti wi (+ ii 1))]
 
                         [else (void)]))))
@@ -16094,18 +15857,14 @@
                     (loop ([ci : u64 0]) #:invariant (<= ci nc)
                       (when (< ci nc)
                         (let ([lkey (repl-log-key new-ver ci)])
-                          (vec-with-ref #:types (Bytes Unit) chunks ci
-                            (lambda ([ch : (Ref Bytes)])
-                              (let-view #:mut ([tc (field new-root tables)])
-                                (table-chunk-apply-write-paged! tc (zext u64 log-u32) #f lkey ch new-ver)))
-                            (void)))
+                          (when-let ([(Some ch) (vec-get chunks ci)])
+                            (let-view #:mut ([tc (field new-root tables)])
+                              (table-chunk-apply-write-paged! tc (zext u64 log-u32) #f lkey ch new-ver))))
                         (recur (+ ci 1))))
                     (if (and (field delta enabled) (= nc 1) (not did-schema-write))
                         (let ([lkey0 (repl-log-key new-ver 0)])
-                          (vec-with-ref #:types (Bytes Unit) chunks 0
-                            (lambda ([ch0 : (Ref Bytes)])
-                              (cow-delta-push! delta #f #f log-u32 lkey0 ch0 new-ver))
-                            (void)))
+                          (when-let ([(Some ch0) (vec-get chunks 0)])
+                            (cow-delta-push! delta #f #f log-u32 lkey0 ch0 new-ver)))
                         (set-field! delta enabled #f))))))))))))
 
 (define-fn (db-root-append-repl-log-mem! [eng : (Ref DbEngine)]
@@ -16126,7 +15885,7 @@
                                                       [src-root : (Ref (Shared DbRoot))]
                                                       [dst : (Mut DbRoot)]
                                                       [new-txid : u64]) -> Unit
-  #:effects (DiskIO Corrupt SuspendWait)
+  #:effects (DiskIO Corrupt)
   (let* ([sch-nm  (repl-name-schemas)]
          [sch-tid (db-root-find-table src-root sch-nm)])
     (when (>= sch-tid 0)
@@ -16252,28 +16011,27 @@
                                applied)))
                        0)])
               (when (< (+ bulk-applied rebuilt) wlen)
-                (let-view ([ws (field tx writes)])
-                  (vec-with-slice #:types (WriteEntry Unit) ws
-                    (lambda ([s : (Ref (Slice WriteEntry n))] [n : u64])
-                      (loop ([i : u64 0]) #:invariant (<= i n)
-                        (when (< i n)
-                          (with-view ([w s -> (slice-at i)])
-                            (when (field w active)
-                              (let ([tid (field w table-id)])
-                                (let ([skip-bulk (and (> (hashmap-len bulk-done) 0)
-                                                      (u32-set-contains? bulk-done tid))]
-                                      [tm (tx-get-table-trunc tx tid)])
-                                  (unless (or skip-bulk
-                                              (and (field tm truncated) (< i (field tm data-mark))))
-                                    (let-view ([wv (field w val)])
-                                      (let-view #:mut ([tc (field new-root tables)])
-                                        (table-chunk-apply-write-paged! tc
-                                                                        (zext u64 tid)
-                                                                        (field w is-delete)
-                                                                        (field w key)
-                                                                        wv
-                                                                        new-ver))))))))
-                          (recur (+ i 1)))))))))))))
+                (let-view ([ws (field tx writes)]
+                           [(s n) (vec-slice ws)])
+                  (loop ([i : u64 0]) #:invariant (<= i n)
+                    (when (< i n)
+                      (with-view ([w s -> (slice-at i)])
+                        (when (field w active)
+                          (let ([tid (field w table-id)])
+                            (let ([skip-bulk (and (> (hashmap-len bulk-done) 0)
+                                                  (u32-set-contains? bulk-done tid))]
+                                  [tm (tx-get-table-trunc tx tid)])
+                              (unless (or skip-bulk
+                                          (and (field tm truncated) (< i (field tm data-mark))))
+                                (let-view ([wv (field w val)])
+                                  (let-view #:mut ([tc (field new-root tables)])
+                                    (table-chunk-apply-write-paged! tc
+                                                                    (zext u64 tid)
+                                                                    (field w is-delete)
+                                                                    (field w key)
+                                                                    wv
+                                                                    new-ver))))))))
+                      (recur (+ i 1)))))))))))
 
     ;; 3. Secondary index writes (bulk-load fast path for empty indexes with >= 16 writes!)
     (let ([iwlen (let-view ([iws (field tx idx-writes)]) (vec-len iws))])
@@ -16324,30 +16082,29 @@
                                applied)))
                        0)])
               (when (< (+ bulk-applied rebuilt) iwlen)
-                (let-view ([iws (field tx idx-writes)])
-                  (vec-with-slice #:types (IdxWriteEntry Unit) iws
-                    (lambda ([s : (Ref (Slice IdxWriteEntry n))] [n : u64])
-                      (loop ([i : u64 0]) #:invariant (<= i n)
-                        (when (< i n)
-                          (with-view ([w s -> (slice-at i)])
-                            (when (field w active)
-                              (let ([iid (field w index-id)])
-                                (let ([skip-bulk (and (> (hashmap-len bulk-done) 0)
-                                                      (u32-set-contains? bulk-done iid))]
-                                      [tm (tx-get-index-trunc tx iid)])
-                                  (unless (or skip-bulk
-                                              (and (field tm truncated) (< i (field tm idx-mark))))
-                                    (with-view ([wk (field w key)]
-                                                [wv (field w val)])
-                                      (let-view #:mut ([ic (field new-root indexes)])
-                                        (index-chunk-apply-write-paged! ic
-                                                                        (zext u64 iid)
-                                                                        (field w is-delete)
-                                                                        wk
-                                                                        (field w rowid)
-                                                                        wv
-                                                                        new-ver))))))))
-                          (recur (+ i 1)))))))))))))
+                (let-view ([iws (field tx idx-writes)]
+                           [(s n) (vec-slice iws)])
+                  (loop ([i : u64 0]) #:invariant (<= i n)
+                    (when (< i n)
+                      (with-view ([w s -> (slice-at i)])
+                        (when (field w active)
+                          (let ([iid (field w index-id)])
+                            (let ([skip-bulk (and (> (hashmap-len bulk-done) 0)
+                                                  (u32-set-contains? bulk-done iid))]
+                                  [tm (tx-get-index-trunc tx iid)])
+                              (unless (or skip-bulk
+                                          (and (field tm truncated) (< i (field tm idx-mark))))
+                                (with-view ([wk (field w key)]
+                                            [wv (field w val)])
+                                  (let-view #:mut ([ic (field new-root indexes)])
+                                    (index-chunk-apply-write-paged! ic
+                                                                    (zext u64 iid)
+                                                                    (field w is-delete)
+                                                                    wk
+                                                                    (field w rowid)
+                                                                    wv
+                                                                    new-ver))))))))
+                      (recur (+ i 1)))))))))))
     ;; 4. Logical replication log capture (0 overhead when no slots active)
     (db-root-append-repl-log-paged! eng cur new-root tx new-ver delta)
     new-root))
@@ -16402,15 +16159,14 @@
 (define-fn (tx-has-idx-val-writes? [tx : (Ref TxState)]) -> bool
   (if (= (field tx idx-write-count) 0)
       #f
-      (let-view ([ws (field tx idx-writes)])
-        (vec-with-slice #:types (IdxWriteEntry bool) ws
-          (lambda ([s : (Ref (Slice IdxWriteEntry n))] [n : u64])
-            (loop ([i : u64 0]) #:invariant (<= i n)
-              (if (< i n)
-                  (let ([has (with-view ([w s -> (slice-at i)] [v w -> (field val)])
-                               (and (field w active) (not (field w is-delete)) (> (bytes-len v) 0)))])
-                    (if has #t (recur (+ i 1))))
-                  #f)))))))
+      (let-view ([ws (field tx idx-writes)]
+                 [(s n) (vec-slice ws)])
+        (loop ([i : u64 0]) #:invariant (<= i n)
+          (if (< i n)
+              (let ([has (with-view ([w s -> (slice-at i)] [v w -> (field val)])
+                           (and (field w active) (not (field w is-delete)) (> (bytes-len v) 0)))])
+                (if has #t (recur (+ i 1))))
+              #f)))))
 
 ;; Only use deltas when the normal commit applies each point mutation in
 ;; log order. DDL, truncation, and bulk builds use the physical flush path;
@@ -16423,24 +16179,22 @@
             (let-view ([ops (field tx ddl-ops)]) (> (vec-len ops) 0)))
         (set-field! batch enabled #f)
         (let ([before (let-view ([b (field batch data)]) (bytes-len b))])
-          (let-view ([ws (field tx writes)])
-            (vec-with-slice #:types (WriteEntry Unit) ws
-              (lambda ([s : (Ref (Slice WriteEntry n))] [n : u64])
-                (for-index ([i n])
-                  (with-view ([w s -> (slice-at i)] [v w -> (field val)])
-                    (when (field w active)
-                      (cow-delta-push! batch #f (field w is-delete) (field w table-id)
-                                       (field w key) v ver)))))))
-          (let-view ([ws (field tx idx-writes)])
-            (vec-with-slice #:types (IdxWriteEntry Unit) ws
-              (lambda ([s : (Ref (Slice IdxWriteEntry n))] [n : u64])
-                (for-index ([i n])
-                  (with-view ([w s -> (slice-at i)] [k w -> (field key)] [v w -> (field val)])
-                    (when (field w active)
-                      (if (and (not (field w is-delete)) (> (bytes-len v) 0))
-                          (cow-delta-push-kv! batch (field w index-id) (field w rowid) k v ver)
-                          (cow-delta-push! batch #t (field w is-delete) (field w index-id)
-                                           (field w rowid) k ver))))))))
+          (let-view ([ws (field tx writes)]
+                     [(s n) (vec-slice ws)])
+            (for-index ([i n])
+              (with-view ([w s -> (slice-at i)] [v w -> (field val)])
+                (when (field w active)
+                  (cow-delta-push! batch #f (field w is-delete) (field w table-id)
+                                   (field w key) v ver)))))
+          (let-view ([ws (field tx idx-writes)]
+                     [(s n) (vec-slice ws)])
+            (for-index ([i n])
+              (with-view ([w s -> (slice-at i)] [k w -> (field key)] [v w -> (field val)])
+                (when (field w active)
+                  (if (and (not (field w is-delete)) (> (bytes-len v) 0))
+                      (cow-delta-push-kv! batch (field w index-id) (field w rowid) k v ver)
+                      (cow-delta-push! batch #t (field w is-delete) (field w index-id)
+                                       (field w rowid) k ver))))))
           (when (= before (let-view ([b (field batch data)]) (bytes-len b)))
             (set-field! batch enabled #f))))))
 
@@ -16514,10 +16268,8 @@
                       (perform DiskIO))
                     (let ([pub-ver
                            (handle
-                             (handle
-                               (let-view ([be (field base etag)])
-                                 (cow-publish-object-commit-etag! eng cp new-root base-ver delta be))
-                               [(SuspendWait _tok) 0])
+                             (let-view ([be (field base etag)])
+                               (cow-publish-object-commit-etag! eng cp new-root base-ver delta be))
                              [(CasConflict)
                               (set-field! cas-hit failed #t)
                               0])])
@@ -16881,19 +16633,17 @@
                         [next-rid (atomic-load (field eng rowid-seq) #:order relaxed)])
                    (if is-obj
                        (handle
-                         (handle
-                           (let* ([new-root (let-view ([wr (field batch working-root)])
-                                              (db-root-clone-struct wr new-ver next-rid))]
-                                  [pub-ver  (with-view ([cp (shared-deref cp-sh)]
-                                                        [d  (field batch delta)]
-                                                        [be (field batch base-etag)])
-                                              (cow-publish-object-commit-etag! eng cp new-root base-ver d be))])
-                             (let ([_gc (atomic-fetch-add! (field eng total-group-commits) 1 #:order relaxed)])
-                               (void))
-                             (let-view #:mut ([lk (field batch writer-lock)])
-                               (cow-writer-lock-unlock! lk))
-                             pub-ver)
-                           [(SuspendWait _tok) 0])
+                         (let* ([new-root (let-view ([wr (field batch working-root)])
+                                            (db-root-clone-struct wr new-ver next-rid))]
+                                [pub-ver  (with-view ([cp (shared-deref cp-sh)]
+                                                      [d  (field batch delta)]
+                                                      [be (field batch base-etag)])
+                                            (cow-publish-object-commit-etag! eng cp new-root base-ver d be))])
+                           (let ([_gc (atomic-fetch-add! (field eng total-group-commits) 1 #:order relaxed)])
+                             (void))
+                           (let-view #:mut ([lk (field batch writer-lock)])
+                             (cow-writer-lock-unlock! lk))
+                           pub-ver)
                          [(CasConflict)
                           (let ([_rb (atomic-fetch-sub! (field eng total-commits) dc #:order relaxed)])
                             (let-view #:mut ([lk (field batch writer-lock)])

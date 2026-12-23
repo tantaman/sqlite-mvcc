@@ -5,6 +5,10 @@
   (deps bedrock/std sqlite/common sqlite/json sqlite/format sqlite/grammar sqlite/storage sqlite/ext sqlite/runtime)
   (cone-excludes sqlite/s3 sqlite/search sqlite/sql-rows sqlite/sql-search sqlite/sql-plan sqlite/sql-exec sqlite/sql-write sqlite/sql-branch sqlite/sql-repl sqlite/rt sqlite/ext-abi sqlite daemon)
   (unsafe none)
+  (effects (allow
+    EmitKvSpan EmitValSpan IndexCorrupt IndexInterrupt KEmitKeySpan KEmitKvSpan KEmitValSpan
+    SqlAggInterrupt SqlCollate TableNotFound))
+  (import-c none)
   (exports
     (from "sql-catalog.rkt"
       SqlDefinition SqlDefinitions sql-parse-definition sql-definitions-new

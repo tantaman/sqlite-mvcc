@@ -5,6 +5,8 @@
   (deps bedrock/std sqlite/common)
   (cone-excludes sqlite/json sqlite/format sqlite/grammar sqlite/storage sqlite/search sqlite/ext sqlite/runtime sqlite/sql-core sqlite/sql-rows sqlite/sql-search sqlite/sql-plan sqlite/sql-exec sqlite/sql-write sqlite/sql-branch sqlite/sql-repl sqlite/rt sqlite/ext-abi sqlite daemon)
   (unsafe none)
+  (effects (allow VecOutOfBounds))
+  (import-c none)
   (exports
     (from "s3-crypto.rkt"
       S3Sha256Ctx s3-sha256-ctx-new s3-sha256-update! s3-sha256-final-into! s3-sha256-bytes

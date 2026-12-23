@@ -5,6 +5,10 @@
   (deps bedrock/std sqlite/common sqlite/format sqlite/storage)
   (cone-excludes sqlite/s3 sqlite/json sqlite/grammar sqlite/search sqlite/ext sqlite/sql-core sqlite/sql-rows sqlite/sql-search sqlite/sql-plan sqlite/sql-exec sqlite/sql-write sqlite/sql-branch sqlite/sql-repl sqlite/rt sqlite/ext-abi sqlite daemon)
   (unsafe (allow "os-runtime.rkt"))
+  (effects (allow
+    Clock Corrupt EmitKv EmitValSpan KEmitKeySpan KEmitKvSpan KEmitValSpan KScanKeySpan
+    KScanKvSpan Random ScanKvSpan Suspend TableNotFound Track))
+  (import-c (allow ("os-runtime.rkt" "sqlite_os_*")))
   (exports
     (from "funcs.rkt"
       Clock Random sql-abs sql-length sql-lower sql-upper sql-substr sql-substr2 sql-trim

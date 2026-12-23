@@ -24,7 +24,8 @@
 ;; Works for BOTH copyable keys/values (e.g. `u64`, `i64`) AND non-copyable owned
 ;; resource keys/values (e.g. `Bytes`, `(Box T)`, `(Vec T)`, structs with `#:drop`).
 
-(require bedrock/std/vec)
+(require bedrock/std/vec
+         bedrock/std/option)
 
 (provide HashMap
          MapSlot
@@ -45,6 +46,8 @@
          hashmap-contains?
          hashmap-with-ref
          hashmap-with-mut
+         hashmap-get
+         hashmap-get-mut
          hashmap-remove!
          hashmap-for-each
          hashmap-for-each-mut
@@ -478,6 +481,38 @@
                   (perform MapMissing))))))
     [(MapMissing) default]
     [(VecOutOfBounds) default]))
+
+;; Non-CPS immutable lookup returning niche-optimized `(Option (Ref V))` borrowing only from `m`.
+(define-fn (hashmap-get #:forall (K V)
+                        [m : (Ref (HashMap K V))]
+                        [key : (Ref K)]
+                        [hash-fn : (Fn ([k : (Ref K)]) -> u64)]
+                        [eq-fn : (Fn ([a : (Ref K)] [b : (Ref K)]) -> bool)]) -> (Option (Ref V))
+  #:from (m)
+  (let-view ([b (field m buckets)])
+    (let ([cap (ctrl-buckets-cap b)])
+      (if (= cap 0)
+          (None)
+          (let ([idx (hashmap-find-slot b (hash-fn key) key eq-fn)])
+            (if (< idx cap)
+                (ctrl-buckets-val-get b idx)
+                (None)))))))
+
+;; Non-CPS mutable lookup returning niche-optimized `(Option (Mut V))` borrowing only from `m`.
+(define-fn (hashmap-get-mut #:forall (K V)
+                            [m : (Mut (HashMap K V))]
+                            [key : (Ref K)]
+                            [hash-fn : (Fn ([k : (Ref K)]) -> u64)]
+                            [eq-fn : (Fn ([a : (Ref K)] [b : (Ref K)]) -> bool)]) -> (Option (Mut V))
+  #:from (m)
+  (let-view #:mut ([b (field m buckets)])
+    (let ([cap (ctrl-buckets-cap b)])
+      (if (= cap 0)
+          (None)
+          (let ([idx (hashmap-find-slot b (hash-fn key) key eq-fn)])
+            (if (< idx cap)
+                (ctrl-buckets-val-get-mut b idx)
+                (None)))))))
 
 ;; Remove `key` from `m`, returning `(MapSome old-val)` if present (dropping the removed key)
 ;; or `(MapNone)` if absent. Clears directly to `EMPTY` when the 16-byte probe window

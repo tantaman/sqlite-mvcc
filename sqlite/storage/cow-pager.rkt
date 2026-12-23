@@ -1286,9 +1286,7 @@
                                  [expected-type : u8]) -> Bytes
   #:effects (PageDiskIO Corrupt)
   (if (!= (field cp obj-store) 0)
-      (handle
-        (cow-pager-read-chain-obj cp head-pid expected-ver expected-type)
-        [(SuspendWait _tok) 0])
+      (cow-pager-read-chain-obj cp head-pid expected-ver expected-type)
       (with-sqlite-os-fs
         (cow-pager-read-chain-io cp head-pid expected-ver expected-type))))
 
@@ -1551,7 +1549,7 @@
 (define-fn (cow-pager-flush-object-seg! [cp : (Ref CowPager)]
                                         [alloc : (Mut CowPageAlloc)]
                                         [txid : u64]) -> u64
-  #:effects (DiskIO CasConflict SuspendWait)
+  #:effects (DiskIO CasConflict)
   (let ([npages (let-view ([buf (field alloc pending)]) (/ (bytes-len buf) 4096))])
     (when (> npages 0)
       (let ([seg-id (field alloc obj-seg-id)])
@@ -1594,7 +1592,7 @@
                                           [page-type : u8]
                                           [txid : u64]
                                           [payload : (Ref Bytes)]) -> u64
-  #:effects (PageDiskIO SuspendWait)
+  #:effects (PageDiskIO)
   (let ([np (cow-frame-pages-needed (bytes-len payload))])
     (when (or (= np 0) (>= np 65536))
       (perform PageDiskIO))
@@ -1628,9 +1626,7 @@
                                    [payload : (Ref Bytes)]) -> u64
   #:effects (PageDiskIO)
   (if (field alloc is-object)
-      (handle
-        (cow-pager-stage-chain-object! cp alloc page-type txid payload)
-        [(SuspendWait _tok) 0])
+      (cow-pager-stage-chain-object! cp alloc page-type txid payload)
       (with-sqlite-os-fs
         (cow-pager-write-chain-io! cp alloc page-type txid payload))))
 
@@ -1684,9 +1680,7 @@
                                    [payload : (Ref Bytes)]) -> u64
   #:effects (PageDiskIO)
   (if (field alloc is-object)
-      (handle
-        (cow-pager-stage-chain-object! cp alloc page-type txid payload)
-        [(SuspendWait _tok) 0])
+      (cow-pager-stage-chain-object! cp alloc page-type txid payload)
       (let ([limit (field alloc end-exclusive)]
             [start (field alloc next-pid)])
         (if (and (= limit 0) (< (field alloc recycled-count) 8)
@@ -1893,9 +1887,7 @@
                                  [txid : u64]) -> (Shared BNode)
   #:effects (PageDiskIO Corrupt)
   (if (!= (field cp obj-store) 0)
-      (handle
-        (cow-pager-load-bnode-obj cp pid txid)
-        [(SuspendWait _tok) 0])
+      (cow-pager-load-bnode-obj cp pid txid)
       (cow-pager-load-bnode-posix cp pid txid)))
 
 ;; Load & materialize a secondary KB+Tree node (`KBLeaf` or lazy `KBInternal`) from `(pid, txid)`.
@@ -1958,9 +1950,7 @@
                                   [txid : u64]) -> (Shared KBNode)
   #:effects (PageDiskIO Corrupt)
   (if (!= (field cp obj-store) 0)
-      (handle
-        (cow-pager-load-kbnode-obj cp pid txid)
-        [(SuspendWait _tok) 0])
+      (cow-pager-load-kbnode-obj cp pid txid)
       (cow-pager-load-kbnode-posix cp pid txid)))
 
 ;; Load `CowCatalogData` from `(cat-pid, cat-txid)` (returns empty catalog when `cat-pid < 2`).
@@ -1978,9 +1968,7 @@
                                    [cat-txid : u64]) -> CowCatalogData
   #:effects (PageDiskIO Corrupt)
   (if (!= (field cp obj-store) 0)
-      (handle
-        (cow-pager-load-catalog-obj cp cat-pid cat-txid)
-        [(SuspendWait _tok) 0])
+      (cow-pager-load-catalog-obj cp cat-pid cat-txid)
       (with-sqlite-os-fs
         (cow-pager-load-catalog-io cp cat-pid cat-txid))))
 
@@ -2421,7 +2409,7 @@
 ;; Async 4 KiB page read from object storage, suspending the fiber via `SuspendWait` on S3 miss.
 ;; NEVER called inside `with-epoch` (statically verified by Bedrock's effect checker).
 (define-fn (cow-obj-read-page-uncached [obj : i64] [pid : u64]) -> Bytes
-  #:effects (PageDiskIO SuspendWait)
+  #:effects (PageDiskIO)
   (let ([seg (obj-pid-seg pid)]
         [pg  (obj-pid-page pid)])
     (when (or (= obj 0) (= seg 0))
@@ -2461,7 +2449,7 @@
                                     [obj : i64]
                                     [pid : u64]
                                     [expected-ver : u64]) -> (Shared CachedPage)
-  #:effects (PageDiskIO SuspendWait)
+  #:effects (PageDiskIO)
   (match (page-cache-probe-ver! c pid expected-ver)
     [(SomeCachedPage pg) pg]
     [(NoCachedPage)
@@ -2473,7 +2461,7 @@
                                        [c : (Ref PageCache)] [obj : i64] [pg0 : (Ref (Shared CachedPage))]
                                        [head-ref : u64] [expected-ver : u64] [type1 : u8] [type2 : u8]
                                        [k : (Fn ([pt : u8] [s : (Ref (Slice u8 n))] [n : u64]) -> R)]) -> R
-  #:effects (PageDiskIO Corrupt SuspendWait)
+  #:effects (PageDiskIO Corrupt)
   (let* ([node?    (!= type1 type2)]
          [head-pid (cow-node-pid head-ref)]
          [hdr0     (handle
@@ -2533,7 +2521,7 @@
                                      [type1 : u8]
                                      [type2 : u8]
                                      [k : (Fn ([pt : u8] [s : (Ref (Slice u8 n))] [n : u64]) -> R)]) -> R
-  #:effects (PageDiskIO Corrupt SuspendWait)
+  #:effects (PageDiskIO Corrupt)
   (let* ([node?  (!= type1 type2)]
          [pid    (cow-node-pid head-ref)]
          [obj    (field cp obj-store)]
@@ -2556,7 +2544,7 @@
                                      [head-pid : u64]
                                      [expected-ver : u64]
                                      [expected-type : u8]) -> Bytes
-  #:effects (PageDiskIO Corrupt SuspendWait)
+  #:effects (PageDiskIO Corrupt)
   (cow-pager-with-chain-obj #:types (Bytes) cp head-pid expected-ver expected-type expected-type
     (lambda ([_pt : u8] [s : (Ref (Slice u8 n))] [n : u64])
       (bytes-from-slice s n))))
@@ -2564,7 +2552,7 @@
 (define-fn (cow-pager-load-bnode-obj [cp : (Ref CowPager)]
                                      [pid : u64]
                                      [txid : u64]) -> (Shared BNode)
-  #:effects (PageDiskIO Corrupt SuspendWait)
+  #:effects (PageDiskIO Corrupt)
   (let* ([cacheable? (cow-node-single? pid)]
          [hit : (OptNodeVal BNode)
               (if cacheable?
@@ -2609,6 +2597,7 @@
 (define-fn (cow-pager-peek-bnode [cp : (Ref CowPager)]
                                  [pid : u64]
                                  [txid : u64]) -> OptNode
+  #:no-suspend
   (if (cow-node-single? pid)
       (let ([hit (with-epoch
                    (let ([cc-ref (epoch-load (field cp caches-ptr))])
@@ -2624,6 +2613,7 @@
 (define-fn (cow-pager-peek-kbnode [cp : (Ref CowPager)]
                                   [pid : u64]
                                   [txid : u64]) -> KOptNode
+  #:no-suspend
   (if (cow-node-single? pid)
       (let ([hit (with-epoch
                    (let ([cc-ref (epoch-load (field cp caches-ptr))])
@@ -2638,7 +2628,7 @@
 (define-fn (cow-pager-load-kbnode-obj [cp : (Ref CowPager)]
                                       [pid : u64]
                                       [txid : u64]) -> (Shared KBNode)
-  #:effects (PageDiskIO Corrupt SuspendWait)
+  #:effects (PageDiskIO Corrupt)
   (let* ([cacheable? (cow-node-single? pid)]
          [hit : (OptNodeVal KBNode)
               (if cacheable?
@@ -2682,7 +2672,7 @@
 (define-fn (cow-pager-load-catalog-obj [cp : (Ref CowPager)]
                                        [cat-pid : u64]
                                        [cat-txid : u64]) -> CowCatalogData
-  #:effects (PageDiskIO Corrupt SuspendWait)
+  #:effects (PageDiskIO Corrupt)
   (if (< cat-pid 2)
       (CowCatalogData 0 0 (vec-new #:types (CowCatalogTable)) (vec-new #:types (CowCatalogIndex)))
       (let ([raw (cow-pager-read-chain-obj cp cat-pid cat-txid (COW_PT_CATALOG))])
@@ -2691,7 +2681,7 @@
 ;; Fetch `meta/head` from object storage with optional `If-None-Match` ETag, returning
 ;; `(ObjHeadNotModified)` on HTTP 304 and `(ObjHeadMissing)` on HTTP 404.
 (define-fn (cow-obj-wait-get-head-cond! [obj : i64] [inm-etag : (Ref Bytes)]) -> OptObjHead
-  #:effects (DiskIO Corrupt SuspendWait)
+  #:effects (DiskIO Corrupt)
   (when (= obj 0)
     (perform DiskIO))
   (var ([req-id : u64 0])
@@ -2722,14 +2712,14 @@
 
 ;; Fetch `meta/head` unconditionally from object storage, returning `(ObjHeadMissing)` on HTTP 404.
 (define-fn (cow-obj-wait-get-head! [obj : i64]) -> OptObjHead
-  #:effects (DiskIO Corrupt SuspendWait)
+  #:effects (DiskIO Corrupt)
   (let ([empty (bytes-empty)])
     (cow-obj-wait-get-head-cond! obj empty)))
 
 ;; Async immutable segment PUT (`seg/<seg_id>.cow`, `If-None-Match: *`), suspending via `SuspendWait`.
 ;; Raises `CasConflict` on HTTP 412 (`-2`, cross-branch seg_id collision) so caller retries with a fresh ID.
 (define-fn (cow-obj-put-seg! [cp : (Ref CowPager)] [seg-id : u64] [data : (Ref Bytes)]) -> Unit
-  #:effects (DiskIO CasConflict SuspendWait)
+  #:effects (DiskIO CasConflict)
   (let ([obj (field cp obj-store)])
     (when (or (= obj 0) (= seg-id 0))
       (perform DiskIO))
@@ -2750,7 +2740,7 @@
 (define-fn (cow-obj-cas-head! [obj : i64]
                               [exp-etag : (Ref Bytes)]
                               [meta-bytes : (Ref Bytes)]) -> Bytes
-  #:effects (DiskIO CasConflict SuspendWait)
+  #:effects (DiskIO CasConflict)
   (when (= obj 0)
     (perform DiskIO))
   (var ([req-id : u64 0])
@@ -2773,7 +2763,6 @@
 
 ;; Async segment DELETE (`seg/<seg_id>.cow`), returning `#t` on success or already-absent (404).
 (define-fn (cow-pager-delete-object-seg! [cp : (Ref CowPager)] [seg-id : u64]) -> bool
-  #:effects (SuspendWait)
   (let ([obj (field cp obj-store)])
     (if (or (= obj 0) (= seg-id 0))
         #f
@@ -2877,7 +2866,7 @@
 
 ;; Fetch arbitrary `<prefix>/<rel-key>` meta object (up to 16 MiB) + ETag.
 (define-fn (cow-obj-get-meta-raw! [obj : i64] [rel-key : (Ref Bytes)]) -> OptObjMetaBytes
-  #:effects (DiskIO Corrupt SuspendWait)
+  #:effects (DiskIO Corrupt)
   (when (= obj 0)
     (perform DiskIO))
   (var ([req-id : u64 0])
@@ -2939,14 +2928,14 @@
                     (ObjMetaFound data-buf etag-buf)]))))])))))
 
 (define-fn (cow-pager-get-meta-raw! [cp : (Ref CowPager)] [rel-key : (Ref Bytes)]) -> OptObjMetaBytes
-  #:effects (DiskIO Corrupt SuspendWait)
+  #:effects (DiskIO Corrupt)
   (cow-obj-get-meta-raw! (field cp obj-store) rel-key))
 
 (define-fn (cow-obj-cas-meta-raw! [obj : i64]
                                   [rel-key : (Ref Bytes)]
                                   [exp-etag : (Ref Bytes)]
                                   [data : (Ref Bytes)]) -> Bytes
-  #:effects (DiskIO CasConflict SuspendWait)
+  #:effects (DiskIO CasConflict)
   (when (= obj 0)
     (perform DiskIO))
   (var ([req-id : u64 0])
@@ -2971,11 +2960,10 @@
                                     [rel-key : (Ref Bytes)]
                                     [exp-etag : (Ref Bytes)]
                                     [data : (Ref Bytes)]) -> Bytes
-  #:effects (DiskIO CasConflict SuspendWait)
+  #:effects (DiskIO CasConflict)
   (cow-obj-cas-meta-raw! (field cp obj-store) rel-key exp-etag data))
 
 (define-fn (cow-obj-delete-meta-raw! [obj : i64] [rel-key : (Ref Bytes)]) -> bool
-  #:effects (SuspendWait)
   (if (= obj 0)
       #f
       (var ([req-id : u64 0])
@@ -2989,11 +2977,10 @@
                (or (>= frc 0) (= frc -3)))])))))
 
 (define-fn (cow-pager-delete-meta-raw! [cp : (Ref CowPager)] [rel-key : (Ref Bytes)]) -> bool
-  #:effects (SuspendWait)
   (cow-obj-delete-meta-raw! (field cp obj-store) rel-key))
 
 (define-fn (cow-pager-get-head-at-rel-key! [cp : (Ref CowPager)] [rel-key : (Ref Bytes)]) -> OptObjHead
-  #:effects (DiskIO Corrupt SuspendWait)
+  #:effects (DiskIO Corrupt)
   (match (cow-pager-get-meta-raw! cp rel-key)
     [(ObjMetaMissing) (ObjHeadMissing)]
     [(ObjMetaFound data etag)
@@ -3004,7 +2991,7 @@
        (ObjHeadFound (CowObjHeadSnap hdr anc etag)))]))
 
 (define-fn (cow-obj-load-registry [obj : i64]) -> OptBranchReg
-  #:effects (DiskIO Corrupt SuspendWait)
+  #:effects (DiskIO Corrupt)
   (let ([rkey (branch-format-registry-rel-key)])
     (match (cow-obj-get-meta-raw! obj rkey)
       [(ObjMetaMissing) (NoBranchReg)]
@@ -3013,13 +3000,13 @@
          (SomeBranchReg reg etag))])))
 
 (define-fn (cow-pager-load-registry [cp : (Ref CowPager)]) -> OptBranchReg
-  #:effects (DiskIO Corrupt SuspendWait)
+  #:effects (DiskIO Corrupt)
   (cow-obj-load-registry (field cp obj-store)))
 
 (define-fn (cow-pager-cas-registry! [cp : (Ref CowPager)]
                                     [reg : (Ref BranchRegistry)]
                                     [exp-etag : (Ref Bytes)]) -> Bytes
-  #:effects (DiskIO CasConflict SuspendWait)
+  #:effects (DiskIO CasConflict)
   (let ([rkey (branch-format-registry-rel-key)]
         [data (branch-registry-encode reg)])
     (cow-pager-cas-meta-raw! cp rkey exp-etag data)))
@@ -3031,7 +3018,7 @@
                                            [etag : (Ref Bytes)]
                                            [segs : (Ref (Vec u64))]
                                            [now-ms : u64]) -> bool
-  #:effects (DiskIO SuspendWait)
+  #:effects (DiskIO)
   (vec-with-slice #:types (u64 Unit) segs
     (lambda ([s : (Ref (Slice u64 slen))] [slen : u64])
       (for-index ([i slen])
@@ -3047,7 +3034,7 @@
 ;; there is no registry.
 (define-fn (cow-pager-registry-retire-segs! [cp : (Ref CowPager)]
                                             [segs : (Ref (Vec u64))]) -> bool
-  #:effects (DiskIO Corrupt SuspendWait)
+  #:effects (DiskIO Corrupt)
   (let ([now-ms (sqlite_obj_wall_ms)]
         [n      (vec-len segs)])
     (loop ([attempt : u64 0]) #:invariant (<= attempt 16)
@@ -3071,7 +3058,7 @@
 
 ;; Load the segment directory (`COW_PT_FREELIST`) referenced by an arbitrary `CowMetaHdr`.
 (define-fn (cow-pager-load-seg-list-for-hdr [cp : (Ref CowPager)] [hdr : (Ref CowMetaHdr)]) -> (Vec CowFreedPage)
-  #:effects (DiskIO Corrupt SuspendWait)
+  #:effects (DiskIO Corrupt)
   (let ([fl-pid  (field hdr freelist-pid)]
         [fl-txid (field hdr freelist-txid)])
     (if (< fl-pid 2)
@@ -3128,7 +3115,7 @@
 ;; Named branches (`?branch=name`) and snapshots (`?snapshot=name`) resolve their `head_uid`/`snap_uid`
 ;; via `meta/registry`, failing cleanly with `DiskIO` if unregistered; snapshots open read-only.
 (define-fn (cow-pager-open-object-handle [obj-handle : i64] [cache-sets : u64]) -> CowPager
-  #:effects (DiskIO Corrupt SuspendWait)
+  #:effects (DiskIO Corrupt)
   (when (= obj-handle 0)
     (perform DiskIO))
   (let* ([io-guard (CowIoGuard -1 0 obj-handle #t #t (atomic-u64-new 0))]
@@ -3194,7 +3181,7 @@
 
 ;; Open or initialize a `CowPager` from an `s3://...` or `mem://...` URI.
 (define-fn (cow-pager-open-object-uri [uri : (Ref Bytes)] [cache-sets : u64]) -> CowPager
-  #:effects (DiskIO Corrupt SuspendWait)
+  #:effects (DiskIO Corrupt)
   (let ([h (sqlite-obj-open-uri uri)])
     (when (<= h 0)
       (perform DiskIO))
@@ -3227,7 +3214,7 @@
 
 ;; Fetch latest remote `meta/head` manifest + ETag from object storage.
 (define-fn (cow-pager-read-object-head [cp : (Ref CowPager)]) -> CowObjHeadSnap
-  #:effects (DiskIO Corrupt SuspendWait)
+  #:effects (DiskIO Corrupt)
   (match (cow-obj-wait-get-head! (field cp obj-store))
     [(ObjHeadFound snap) snap]
     [(ObjHeadNotModified) (perform DiskIO)]
@@ -3236,7 +3223,7 @@
 ;; Conditionally fetch remote `meta/head` using `If-None-Match: <current-etag>`.
 ;; Returns `(ObjHeadNotModified)` on HTTP 304 (0 body bytes downloaded) or `(ObjHeadFound snap)`.
 (define-fn (cow-pager-read-object-head-if-changed [cp : (Ref CowPager)]) -> OptObjHead
-  #:effects (DiskIO Corrupt SuspendWait)
+  #:effects (DiskIO Corrupt)
   (let ([cur-etag (cow-pager-head-etag cp)])
     (match (cow-obj-wait-get-head-cond! (field cp obj-store) cur-etag)
       [(ObjHeadMissing) (perform DiskIO)]
@@ -3271,7 +3258,7 @@
 (define-fn (cow-pager-cas-object-meta-only! [cp : (Ref CowPager)]
                                             [new-hdr : (Ref CowMetaHdr)]
                                             [exp-etag : (Ref Bytes)]) -> Bytes
-  #:effects (DiskIO CasConflict SuspendWait)
+  #:effects (DiskIO CasConflict)
   (let ([meta-bytes (cow-meta-encode new-hdr)])
     (cow-obj-cas-head! (field cp obj-store) exp-etag meta-bytes)))
 
@@ -3303,7 +3290,7 @@
 (define-fn (cow-pager-publish-object-meta-etag! [cp : (Ref CowPager)]
                                                 [new-hdr : (Ref CowMetaHdr)]
                                                 [exp-etag : (Ref Bytes)]) -> Unit
-  #:effects (DiskIO CasConflict SuspendWait)
+  #:effects (DiskIO CasConflict)
   (let ([new-etag (cow-pager-cas-object-meta-only! cp new-hdr exp-etag)])
     (if (cow-pager-try-lock-sync! cp)
         (begin
@@ -3316,7 +3303,7 @@
 ;; Publish a new manifest to `meta/head` using the pager's current `head-etag`.
 (define-fn (cow-pager-publish-object-meta! [cp : (Ref CowPager)]
                                            [new-hdr : (Ref CowMetaHdr)]) -> Unit
-  #:effects (DiskIO CasConflict SuspendWait)
+  #:effects (DiskIO CasConflict)
   (let ([exp-etag (cow-pager-head-etag cp)])
     (cow-pager-publish-object-meta-etag! cp new-hdr exp-etag)))
 
@@ -3335,7 +3322,7 @@
                                             [next-table : u64]
                                             [next-index : u64]
                                             [exp-etag : (Ref Bytes)]) -> OptObjDeltaPub
-  #:effects (DiskIO CasConflict SuspendWait)
+  #:effects (DiskIO CasConflict)
   (if (or (not (cow-pager-is-object? cp))
           (not (field batch enabled)))
       (NoObjDelta)
@@ -3384,7 +3371,7 @@
                                         [next-table : u64]
                                         [next-index : u64]
                                         [exp-etag : (Ref Bytes)]) -> bool
-  #:effects (DiskIO CasConflict SuspendWait)
+  #:effects (DiskIO CasConflict)
   (if (or (not (cow-pager-is-object? cp))
           (not (field batch enabled)))
       #f

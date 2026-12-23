@@ -1110,13 +1110,23 @@ BEDROCK
 BEDROCK
        '("Ref"))
 
+      (call-with-output-file (build-path tmp "foreign_drop_mod.rkt") #:exists 'replace
+        (lambda (out)
+          (display
+           #<<BEDROCK
+#lang bedrock
+(provide OwnedDrop)
+(define-struct OwnedDrop #:drop owned-drop [a : u64] [b : u64])
+(define-fn (owned-drop [_x : (Mut OwnedDrop)]) -> Unit (void))
+BEDROCK
+           out)))
       (check-temp-module-error
        tmp "neg_swap_foreign_drop.rkt"
        #<<BEDROCK
 #lang bedrock
-(require bedrock/std/vec)
-(define-fn (bad [a : (Mut (Vec u64))] [b : (Mut (Vec u64))]) -> Unit
-  (swap! (field a len) (field b len)))
+(require "foreign_drop_mod.rkt")
+(define-fn (bad [a : (Mut OwnedDrop)] [b : (Mut OwnedDrop)]) -> Unit
+  (swap! (field a a) (field b a)))
 BEDROCK
        '("foreign #:drop"))
 

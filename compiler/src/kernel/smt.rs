@@ -1,5 +1,5 @@
 //! Pass 5: 3-Tier SMT Obligation Discharge.
-//!   Tier 1: Constant evaluation + unsigned inequality/equality/bitmask/slack closure
+//!   Tier 1: Constant evaluation + signed/unsigned Interval & DBM abstract domain + unsigned closure
 //!   Tier 2: Content-addressed disk proof cache (`.bedrock-proof-cache/`, alpha-canonicalized)
 //!   Tier 3: Parallel in-process `libz3` (`QF_BV` direct AST calls, zero subprocess spawning!)
 
@@ -368,6 +368,2321 @@ struct FactIndex {
     ult_out: HashMap<Ix, HashSet<Ix>>,
     nonzero: HashSet<Ix>,
     branch_choices: HashMap<Ix, Vec<(Ix, Ix)>>,
+    dbm: IntervalDbm,
+}
+
+// ============================================================================
+// Tier 1b: Sound Signed + Unsigned Interval & Difference-Bound Matrix (DBM)
+// ============================================================================
+
+const MAX_DBM_NODES: usize = 64;
+const MAX_DBM_WIDTH: u32 = 120;
+const DBM_INF: i128 = i128::MAX / 4;
+
+fn dbm_min_val(w: u32, signed: bool) -> i128 {
+    if signed {
+        -(1i128 << (w - 1))
+    } else {
+        0
+    }
+}
+
+fn dbm_max_val(w: u32, signed: bool) -> i128 {
+    if signed {
+        (1i128 << (w - 1)) - 1
+    } else {
+        (1i128 << w) - 1
+    }
+}
+
+fn dbm_half_max(w: u32) -> i128 {
+    (1i128 << (w - 1)) - 1
+}
+
+fn dbm_cmp_width(l: &Ix, r: &Ix, signed: bool) -> u32 {
+    let lw = l.width();
+    let rw = r.width();
+    if lw == rw {
+        return lw;
+    }
+    if let Ix::Lit(v, _) = r {
+        if lit_fits_width(*v, lw, signed) {
+            return lw;
+        }
+    }
+    if let Ix::Lit(v, _) = l {
+        if lit_fits_width(*v, rw, signed) {
+            return rw;
+        }
+    }
+    lw.max(rw)
+}
+
+fn ix_widths_match(ix: &Ix, expected_w: u32) -> bool {
+    if expected_w == 0 || expected_w > MAX_DBM_WIDTH {
+        return false;
+    }
+    match ix {
+        Ix::Lit(_, w) => *w == expected_w,
+        Ix::Var(_, w, _) => *w == expected_w,
+        Ix::Field(f) => f.width == expected_w,
+        Ix::SizeOf(_) => false,
+        Ix::UnOp(_, a, w) => *w == expected_w && ix_widths_match(a, *w),
+        Ix::BinOp(_, l, r, w) => {
+            *w == expected_w && ix_widths_match(l, *w) && ix_widths_match(r, *w)
+        }
+        Ix::Cast(_, a, fw, tw) => {
+            *tw == expected_w && *fw > 0 && *fw <= MAX_DBM_WIDTH && ix_widths_match(a, *fw)
+        }
+    }
+}
+
+fn eval_const_at(ix: &Ix, w: u32, signed: bool) -> Option<i128> {
+    if w == 0 || w > MAX_DBM_WIDTH {
+        return None;
+    }
+    if let Ix::Lit(v, lw) = ix {
+        if *lw == w || (lit_fits_width(*v, *lw, signed) && lit_fits_width(*v, w, signed)) {
+            return Some(if signed {
+                bv_signed(*v, w)
+            } else {
+                bv_unsigned(*v, w) as i128
+            });
+        }
+        return None;
+    }
+    if !ix_widths_match(ix, w) {
+        return None;
+    }
+    let (u, iw) = eval_const_ix(ix)?;
+    if iw != w {
+        return None;
+    }
+    Some(if signed {
+        bv_signed(u as i128, w)
+    } else {
+        (u & bv_mask(w)) as i128
+    })
+}
+
+fn coerce_for_dbm(ix: &Ix, cw: u32, signed: bool) -> Option<Ix> {
+    if cw == 0 || cw > MAX_DBM_WIDTH {
+        return None;
+    }
+    if let Ix::Lit(v, lw) = ix {
+        if *lw == cw || (lit_fits_width(*v, *lw, signed) && lit_fits_width(*v, cw, signed)) {
+            return Some(Ix::Lit(*v, cw));
+        }
+        return None;
+    }
+    let raw_w = ix.width();
+    if raw_w == cw && ix_widths_match(ix, cw) {
+        return Some(ix.clone());
+    }
+    if raw_w < cw && ix_widths_match(ix, raw_w) {
+        if !signed && !ix_signed(ix) {
+            return Some(Ix::Cast(IxCastOp::Zext, Box::new(ix.clone()), raw_w, cw));
+        }
+        if signed && ix_signed(ix) {
+            return Some(Ix::Cast(IxCastOp::Sext, Box::new(ix.clone()), raw_w, cw));
+        }
+    }
+    None
+}
+
+fn normalize_fact_into(ip: &Ip, out: &mut Vec<Ip>) {
+    match ip {
+        Ip::Bool(true) => {}
+        Ip::And(ps) => {
+            for p in ps {
+                normalize_fact_into(p, out);
+            }
+        }
+        Ip::Not(inner) => match inner.as_ref() {
+            Ip::Bool(b) => out.push(Ip::Bool(!b)),
+            Ip::Not(p) => normalize_fact_into(p, out),
+            Ip::Cmp(op, l, r, s) => out.push(Ip::Cmp(op.negate(), l.clone(), r.clone(), *s)),
+            Ip::Or(ps) => {
+                for p in ps {
+                    normalize_fact_into(&Ip::Not(Box::new(p.clone())), out);
+                }
+            }
+            _ => out.push(ip.clone()),
+        },
+        _ => out.push(ip.clone()),
+    }
+}
+
+struct DbmPartition {
+    width: u32,
+    signed: bool,
+    min_val: i128,
+    max_val: i128,
+    /// `terms[0]` is `None` (zero sentinel); `terms[1..]` are non-constant `Ix` terms.
+    terms: Vec<Option<Ix>>,
+    term_to_id: HashMap<Ix, usize>,
+    /// `dist[u][v] = c` represents exact mathematical `val(u) - val(v) <= c`.
+    dist: Vec<Vec<i128>>,
+    ne_pairs: Vec<(usize, usize)>,
+    ne_consts: Vec<(usize, i128)>,
+    branch_choices: Vec<(usize, Ix, Ix)>,
+    unsat: bool,
+    dirty: bool,
+}
+
+impl DbmPartition {
+    fn new(width: u32, signed: bool) -> Self {
+        Self {
+            width,
+            signed,
+            min_val: dbm_min_val(width, signed),
+            max_val: dbm_max_val(width, signed),
+            terms: vec![None],
+            term_to_id: HashMap::new(),
+            dist: vec![vec![0]],
+            ne_pairs: Vec::new(),
+            ne_consts: Vec::new(),
+            branch_choices: Vec::new(),
+            unsat: false,
+            dirty: false,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.terms.len()
+    }
+
+    fn get_node(&self, ix: &Ix) -> Option<usize> {
+        self.term_to_id.get(ix).copied()
+    }
+
+    fn ensure_node(&mut self, ix: &Ix) -> Option<usize> {
+        if let Some(&id) = self.term_to_id.get(ix) {
+            return Some(id);
+        }
+        let n = self.terms.len();
+        if n >= MAX_DBM_NODES {
+            return None;
+        }
+        self.terms.push(Some(ix.clone()));
+        self.term_to_id.insert(ix.clone(), n);
+        for row in &mut self.dist {
+            row.push(DBM_INF);
+        }
+        let mut new_row = vec![DBM_INF; n + 1];
+        new_row[n] = 0;
+        new_row[0] = self.max_val;
+        self.dist.push(new_row);
+        self.dist[0][n] = -self.min_val;
+        self.dirty = true;
+        Some(n)
+    }
+
+    fn add_edge(&mut self, u: usize, v: usize, c: i128) -> bool {
+        if self.unsat || c >= DBM_INF {
+            return false;
+        }
+        if u == v {
+            if c < 0 {
+                self.unsat = true;
+                return true;
+            }
+            return false;
+        }
+        if c < self.dist[u][v] {
+            self.dist[u][v] = c;
+            self.dirty = true;
+            if let Some(cycle) = c.checked_add(self.dist[v][u]) {
+                if self.dist[v][u] < DBM_INF && cycle < 0 {
+                    self.unsat = true;
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    fn lo(&self, u: usize) -> i128 {
+        if u == 0 {
+            0
+        } else {
+            -self.dist[0][u]
+        }
+    }
+
+    fn hi(&self, u: usize) -> i128 {
+        if u == 0 {
+            0
+        } else {
+            self.dist[u][0]
+        }
+    }
+
+    fn tighten_lo(&mut self, u: usize, lo: i128) -> bool {
+        if lo > self.max_val {
+            self.unsat = true;
+            return true;
+        }
+        if lo <= self.min_val {
+            return false;
+        }
+        self.add_edge(0, u, -lo)
+    }
+
+    fn tighten_hi(&mut self, u: usize, hi: i128) -> bool {
+        if hi < self.min_val {
+            self.unsat = true;
+            return true;
+        }
+        if hi >= self.max_val {
+            return false;
+        }
+        self.add_edge(u, 0, hi)
+    }
+
+    fn floyd_warshall(&mut self) {
+        if self.unsat || !self.dirty {
+            return;
+        }
+        let n = self.dist.len();
+        for k in 0..n {
+            for i in 0..n {
+                let d_ik = self.dist[i][k];
+                if d_ik >= DBM_INF {
+                    continue;
+                }
+                for j in 0..n {
+                    let d_kj = self.dist[k][j];
+                    if d_kj >= DBM_INF {
+                        continue;
+                    }
+                    if let Some(cand) = d_ik.checked_add(d_kj) {
+                        if cand < self.dist[i][j] {
+                            self.dist[i][j] = cand;
+                            if i == j && cand < 0 {
+                                self.unsat = true;
+                                self.dirty = false;
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for u in 1..n {
+            if self.lo(u) > self.hi(u) {
+                self.unsat = true;
+                break;
+            }
+        }
+        self.dirty = false;
+    }
+
+    fn term_interval(&self, ix: &Ix) -> (i128, i128) {
+        if let Some(c) = eval_const_at(ix, self.width, self.signed) {
+            return (c, c);
+        }
+        if let Some(u) = self.get_node(ix) {
+            return (self.lo(u), self.hi(u));
+        }
+        (self.min_val, self.max_val)
+    }
+
+    fn same_eq_nodes(&self, u: usize, v: usize) -> bool {
+        u == v || (self.dist[u][v] <= 0 && self.dist[v][u] <= 0)
+    }
+
+    fn propagate_ne(&mut self) -> bool {
+        if self.unsat {
+            return false;
+        }
+        let mut changed = false;
+        let ne_pairs = self.ne_pairs.clone();
+        for (u, v) in ne_pairs {
+            if self.unsat {
+                return true;
+            }
+            let u_le_v = self.dist[u][v] <= 0;
+            let v_le_u = self.dist[v][u] <= 0;
+            if u_le_v && v_le_u {
+                self.unsat = true;
+                return true;
+            }
+            if u_le_v && self.add_edge(u, v, -1) {
+                changed = true;
+            }
+            if v_le_u && self.add_edge(v, u, -1) {
+                changed = true;
+            }
+        }
+        let ne_consts = self.ne_consts.clone();
+        for (u, c) in ne_consts {
+            if self.unsat {
+                return true;
+            }
+            let lo = self.lo(u);
+            let hi = self.hi(u);
+            if lo == c && hi == c {
+                self.unsat = true;
+                return true;
+            }
+            if lo == c && self.tighten_lo(u, c + 1) {
+                changed = true;
+            }
+            if hi == c && self.tighten_hi(u, c - 1) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn propagate_branches(&mut self) -> bool {
+        if self.unsat || self.branch_choices.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let choices = self.branch_choices.clone();
+        let n = self.len();
+        for (v, t_ix, f_ix) in choices {
+            if self.unsat {
+                return true;
+            }
+            let (lt, ht) = self.term_interval(&t_ix);
+            let (lf, hf) = self.term_interval(&f_ix);
+            if self.tighten_lo(v, lt.min(lf)) {
+                changed = true;
+            }
+            if self.tighten_hi(v, ht.max(hf)) {
+                changed = true;
+            }
+            let t_node = if let Some(c) = eval_const_at(&t_ix, self.width, self.signed) {
+                Some((0usize, c))
+            } else {
+                self.get_node(&t_ix).map(|id| (id, 0))
+            };
+            let f_node = if let Some(c) = eval_const_at(&f_ix, self.width, self.signed) {
+                Some((0usize, c))
+            } else {
+                self.get_node(&f_ix).map(|id| (id, 0))
+            };
+            if let (Some((tn, toff)), Some((fn_, foff))) = (t_node, f_node) {
+                for u in 0..n {
+                    if u == v {
+                        continue;
+                    }
+                    let d_tu = self.dist[tn][u];
+                    let d_fu = self.dist[fn_][u];
+                    if d_tu < DBM_INF && d_fu < DBM_INF {
+                        if let (Some(a), Some(b)) = (d_tu.checked_add(toff), d_fu.checked_add(foff)) {
+                            if self.add_edge(v, u, a.max(b)) {
+                                changed = true;
+                            }
+                        }
+                    }
+                    let d_ut = self.dist[u][tn];
+                    let d_uf = self.dist[u][fn_];
+                    if d_ut < DBM_INF && d_uf < DBM_INF {
+                        if let (Some(a), Some(b)) = (d_ut.checked_sub(toff), d_uf.checked_sub(foff)) {
+                            if self.add_edge(u, v, a.max(b)) {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    fn has_diff_le_neg_k(&self, u_x: usize, k: i128) -> bool {
+        // k > 0: if exists u with val(x) - val(u) <= -k, then val(x) + k <= val(u) <= max_val.
+        let target = -k;
+        for u in 0..self.len() {
+            if self.dist[u_x][u] <= target {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn has_rev_diff_le(&self, u_x: usize, bound: i128) -> bool {
+        // bound < 0: if exists u with val(u) - val(x) <= bound, then val(x) + bound >= val(u) >= min_val.
+        for u in 0..self.len() {
+            if self.dist[u][u_x] <= bound {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn propagate_arithmetic(&mut self, no_ovf_facts: &HashSet<(NoOvfOp, Ix, Ix, u32, bool)>) -> bool {
+        if self.unsat {
+            return false;
+        }
+        let mut changed = false;
+        let n = self.len();
+        let w = self.width;
+        let signed = self.signed;
+        let min_v = self.min_val;
+        let max_v = self.max_val;
+
+        for u_e in 1..n {
+            if self.unsat {
+                return true;
+            }
+            let Some(term) = self.terms[u_e].clone() else {
+                continue;
+            };
+            match &term {
+                Ix::BinOp(IxBinOp::Add, l, r, bw) if *bw == w => {
+                    let (ll, lh) = self.term_interval(l);
+                    let (rl, rh) = self.term_interval(r);
+                    let u_l = self.get_node(l);
+                    let u_r = self.get_node(r);
+                    let explicit_no_ovf = no_ovf_facts.contains(&(
+                        NoOvfOp::Add,
+                        (**l).clone(),
+                        (**r).clone(),
+                        w,
+                        signed,
+                    )) || no_ovf_facts.contains(&(
+                        NoOvfOp::Add,
+                        (**r).clone(),
+                        (**l).clone(),
+                        w,
+                        signed,
+                    ));
+                    let interval_no_wrap = ll
+                        .checked_add(rl)
+                        .zip(lh.checked_add(rh))
+                        .map_or(false, |(slo, shi)| slo >= min_v && shi <= max_v);
+
+                    let mut non_wrap = explicit_no_ovf || interval_no_wrap;
+
+                    // Constant-step non-wrapping gate: Add(x, Lit(k)) or Add(Lit(k), x)
+                    let mut const_step: Option<(usize, i128)> = None;
+                    if let (Some(ux), Some(k)) = (u_l, eval_const_at(r, w, signed)) {
+                        const_step = Some((ux, k));
+                    } else if let (Some(ux), Some(k)) = (u_r, eval_const_at(l, w, signed)) {
+                        const_step = Some((ux, k));
+                    }
+                    if let Some((ux, k)) = const_step {
+                        let step_ok = non_wrap
+                            || k == 0
+                            || (k > 0 && self.has_diff_le_neg_k(ux, k))
+                            || (k < 0 && self.has_rev_diff_le(ux, k));
+                        if step_ok {
+                            non_wrap = true;
+                            if self.add_edge(u_e, ux, k) {
+                                changed = true;
+                            }
+                            if self.add_edge(ux, u_e, -k) {
+                                changed = true;
+                            }
+                        }
+                    }
+
+                    if non_wrap {
+                        if let Some(slo) = ll.checked_add(rl) {
+                            if self.tighten_lo(u_e, slo.max(min_v)) {
+                                changed = true;
+                            }
+                        }
+                        if let Some(shi) = lh.checked_add(rh) {
+                            if self.tighten_hi(u_e, shi.min(max_v)) {
+                                changed = true;
+                            }
+                        }
+                        if let Some(ul) = u_l {
+                            if self.add_edge(u_e, ul, rh) {
+                                changed = true;
+                            }
+                            if self.add_edge(ul, u_e, -rl) {
+                                changed = true;
+                            }
+                        }
+                        if let Some(ur) = u_r {
+                            if self.add_edge(u_e, ur, lh) {
+                                changed = true;
+                            }
+                            if self.add_edge(ur, u_e, -ll) {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+
+                Ix::BinOp(IxBinOp::Sub, l, r, bw) if *bw == w => {
+                    let (ll, lh) = self.term_interval(l);
+                    let (rl, rh) = self.term_interval(r);
+                    let u_l = self.get_node(l);
+                    let u_r = self.get_node(r);
+                    let explicit_no_ovf = no_ovf_facts.contains(&(
+                        NoOvfOp::Sub,
+                        (**l).clone(),
+                        (**r).clone(),
+                        w,
+                        signed,
+                    ));
+                    let interval_no_wrap = ll
+                        .checked_sub(rh)
+                        .zip(lh.checked_sub(rl))
+                        .map_or(false, |(dlo, dhi)| dlo >= min_v && dhi <= max_v);
+
+                    let mut non_wrap = explicit_no_ovf || interval_no_wrap;
+
+                    // Constant RHS: Sub(x, Lit(k))
+                    if let (Some(ux), Some(k)) = (u_l, eval_const_at(r, w, signed)) {
+                        let step_ok = non_wrap
+                            || k == 0
+                            || (k > 0 && self.has_rev_diff_le(ux, -k))
+                            || (k < 0 && self.has_diff_le_neg_k(ux, -k));
+                        if step_ok {
+                            non_wrap = true;
+                            if self.add_edge(u_e, ux, -k) {
+                                changed = true;
+                            }
+                            if self.add_edge(ux, u_e, k) {
+                                changed = true;
+                            }
+                        }
+                    }
+
+                    // Unsigned Sub(n, x): non-wrapping once x <=u n (dist[u_r][u_l] <= 0)
+                    if !signed {
+                        if let (Some(un), Some(ux)) = (u_l, u_r) {
+                            if self.dist[ux][un] <= 0 {
+                                non_wrap = true;
+                            }
+                        }
+                    }
+
+                    if non_wrap {
+                        if let Some(dlo) = ll.checked_sub(rh) {
+                            if self.tighten_lo(u_e, dlo.max(min_v)) {
+                                changed = true;
+                            }
+                        }
+                        if let Some(dhi) = lh.checked_sub(rl) {
+                            if self.tighten_hi(u_e, dhi.min(max_v)) {
+                                changed = true;
+                            }
+                        }
+                        if let Some(un) = u_l {
+                            if self.add_edge(u_e, un, -rl) {
+                                changed = true;
+                            }
+                            if self.add_edge(un, u_e, rh) {
+                                changed = true;
+                            }
+                        }
+                        if let (Some(un), Some(ux)) = (u_l, u_r) {
+                            // Exact identity val(e) == val(n) - val(x):
+                            // Bidirectional slack propagation between e and (n - x).
+                            let lo_e = self.lo(u_e);
+                            let hi_e = self.hi(u_e);
+                            if self.add_edge(ux, un, -lo_e) {
+                                changed = true;
+                            }
+                            if self.add_edge(un, ux, hi_e) {
+                                changed = true;
+                            }
+                            let d_xn = self.dist[ux][un];
+                            if d_xn < DBM_INF {
+                                if self.tighten_lo(u_e, (-d_xn).max(min_v)) {
+                                    changed = true;
+                                }
+                            }
+                            let d_nx = self.dist[un][ux];
+                            if d_nx < DBM_INF {
+                                if self.tighten_hi(u_e, d_nx.min(max_v)) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Ix::BinOp(IxBinOp::Mul, l, r, bw) if *bw == w => {
+                    let (ll, lh) = self.term_interval(l);
+                    let (rl, rh) = self.term_interval(r);
+                    if let (Some(p1), Some(p2), Some(p3), Some(p4)) = (
+                        ll.checked_mul(rl),
+                        ll.checked_mul(rh),
+                        lh.checked_mul(rl),
+                        lh.checked_mul(rh),
+                    ) {
+                        let plo = p1.min(p2).min(p3).min(p4);
+                        let phi = p1.max(p2).max(p3).max(p4);
+                        if plo >= min_v && phi <= max_v {
+                            if self.tighten_lo(u_e, plo) {
+                                changed = true;
+                            }
+                            if self.tighten_hi(u_e, phi) {
+                                changed = true;
+                            }
+                        }
+                    }
+                    if rl == 1 && rh == 1 {
+                        if let Some(ul) = self.get_node(l) {
+                            if self.add_edge(u_e, ul, 0) | self.add_edge(ul, u_e, 0) {
+                                changed = true;
+                            }
+                        }
+                    } else if ll == 1 && lh == 1 {
+                        if let Some(ur) = self.get_node(r) {
+                            if self.add_edge(u_e, ur, 0) | self.add_edge(ur, u_e, 0) {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+
+                Ix::UnOp(IxUnOp::Neg, a, bw) if *bw == w => {
+                    let (al, ah) = self.term_interval(a);
+                    if signed {
+                        if al > min_v {
+                            if self.tighten_lo(u_e, -ah) {
+                                changed = true;
+                            }
+                            if self.tighten_hi(u_e, -al) {
+                                changed = true;
+                            }
+                        }
+                    } else if al == 0 && ah == 0 {
+                        if self.tighten_hi(u_e, 0) {
+                            changed = true;
+                        }
+                    }
+                }
+
+                Ix::BinOp(IxBinOp::Shl, l, r, bw) if *bw == w => {
+                    if let Some(ku) = eval_const_at(r, w, false) {
+                        if ku >= w as i128 {
+                            if self.tighten_lo(u_e, 0) | self.tighten_hi(u_e, 0) {
+                                changed = true;
+                            }
+                        } else if ku >= 0 {
+                            let sh = ku as u32;
+                            if sh == 0 {
+                                if let Some(ul) = self.get_node(l) {
+                                    if self.add_edge(u_e, ul, 0) | self.add_edge(ul, u_e, 0) {
+                                        changed = true;
+                                    }
+                                }
+                            } else {
+                                let (ll, lh) = self.term_interval(l);
+                                let factor = 1i128 << sh;
+                                if let (Some(slo), Some(shi)) =
+                                    (ll.checked_mul(factor), lh.checked_mul(factor))
+                                {
+                                    if slo >= min_v && shi <= max_v {
+                                        if self.tighten_lo(u_e, slo) {
+                                            changed = true;
+                                        }
+                                        if self.tighten_hi(u_e, shi) {
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Ix::BinOp(IxBinOp::BitAnd, l, r, bw) if *bw == w => {
+                    let (ll, lh) = self.term_interval(l);
+                    let (rl, rh) = self.term_interval(r);
+                    if !signed {
+                        if self.tighten_hi(u_e, lh.min(rh)) {
+                            changed = true;
+                        }
+                        if let Some(ul) = self.get_node(l) {
+                            if self.add_edge(u_e, ul, 0) {
+                                changed = true;
+                            }
+                        }
+                        if let Some(ur) = self.get_node(r) {
+                            if self.add_edge(u_e, ur, 0) {
+                                changed = true;
+                            }
+                        }
+                    } else {
+                        if ll >= 0 {
+                            if self.tighten_lo(u_e, 0) | self.tighten_hi(u_e, lh) {
+                                changed = true;
+                            }
+                            if let Some(ul) = self.get_node(l) {
+                                if self.add_edge(u_e, ul, 0) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if rl >= 0 {
+                            if self.tighten_lo(u_e, 0) | self.tighten_hi(u_e, rh) {
+                                changed = true;
+                            }
+                            if let Some(ur) = self.get_node(r) {
+                                if self.add_edge(u_e, ur, 0) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Ix::BinOp(IxBinOp::LShr, l, r, bw) if *bw == w && !signed => {
+                    let (ll, lh) = self.term_interval(l);
+                    if let Some(ul) = self.get_node(l) {
+                        if self.add_edge(u_e, ul, 0) {
+                            changed = true;
+                        }
+                    }
+                    if let Some(ku) = eval_const_at(r, w, false) {
+                        if ku >= w as i128 {
+                            if self.tighten_hi(u_e, 0) {
+                                changed = true;
+                            }
+                        } else if ku >= 0 {
+                            let sh = ku as u32;
+                            if self.tighten_lo(u_e, ll >> sh) {
+                                changed = true;
+                            }
+                            if self.tighten_hi(u_e, lh >> sh) {
+                                changed = true;
+                            }
+                            if sh == 0 {
+                                if let Some(ul) = self.get_node(l) {
+                                    if self.add_edge(ul, u_e, 0) {
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    } else if self.tighten_hi(u_e, lh) {
+                        changed = true;
+                    }
+                }
+
+                Ix::BinOp(IxBinOp::AShr, l, r, bw) if *bw == w && signed => {
+                    let (ll, lh) = self.term_interval(l);
+                    if let Some(ku) = eval_const_at(r, w, false) {
+                        if ku >= 0 {
+                            let sh = (ku as u32).min(w - 1);
+                            if self.tighten_lo(u_e, ll >> sh) {
+                                changed = true;
+                            }
+                            if self.tighten_hi(u_e, lh >> sh) {
+                                changed = true;
+                            }
+                            if let Some(ul) = self.get_node(l) {
+                                if sh == 0 {
+                                    if self.add_edge(u_e, ul, 0) | self.add_edge(ul, u_e, 0) {
+                                        changed = true;
+                                    }
+                                } else if ll >= 0 {
+                                    if self.add_edge(u_e, ul, 0) {
+                                        changed = true;
+                                    }
+                                } else if lh <= 0 {
+                                    if self.add_edge(ul, u_e, 0) {
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Ix::Cast(IxCastOp::Zext, _, fw, tw) if *tw == w && *fw > 0 && *fw < *tw => {
+                    let ub = (1i128 << *fw) - 1;
+                    if self.tighten_lo(u_e, 0) {
+                        changed = true;
+                    }
+                    if self.tighten_hi(u_e, ub) {
+                        changed = true;
+                    }
+                }
+
+                Ix::Cast(IxCastOp::Sext, _, fw, tw)
+                    if *tw == w && signed && *fw > 0 && *fw < *tw =>
+                {
+                    let lb = -(1i128 << (*fw - 1));
+                    let ub = (1i128 << (*fw - 1)) - 1;
+                    if self.tighten_lo(u_e, lb) {
+                        changed = true;
+                    }
+                    if self.tighten_hi(u_e, ub) {
+                        changed = true;
+                    }
+                }
+
+                _ => {}
+            }
+        }
+        changed
+    }
+}
+
+struct IntervalDbm {
+    partitions: HashMap<(u32, bool), DbmPartition>,
+    no_ovf_facts: HashSet<(NoOvfOp, Ix, Ix, u32, bool)>,
+    or_facts: Vec<Vec<Ip>>,
+    unsat: bool,
+}
+
+impl IntervalDbm {
+    fn build(flat: &[Ip]) -> Self {
+        let mut dbm = Self {
+            partitions: HashMap::new(),
+            no_ovf_facts: HashSet::new(),
+            or_facts: Vec::new(),
+            unsat: false,
+        };
+        let mut norm = Vec::with_capacity(flat.len());
+        for f in flat {
+            normalize_fact_into(f, &mut norm);
+        }
+
+        let mut bit_eqs: Vec<(Ix, Ix, u32)> = Vec::new();
+        let mut bit_nes: Vec<(Ix, Ix, u32)> = Vec::new();
+        let mut guarded_eqs: HashMap<(Ix, u32, bool), Vec<(Ip, Ix)>> = HashMap::new();
+
+        for f in &norm {
+            if dbm.unsat {
+                break;
+            }
+            match f {
+                Ip::Bool(false) => {
+                    dbm.unsat = true;
+                    break;
+                }
+                Ip::NoOvf(op, l, r, w, s) => {
+                    if *w > 0 && *w <= MAX_DBM_WIDTH {
+                        if let (Some(lc), Some(rc)) =
+                            (coerce_for_dbm(l, *w, *s), coerce_for_dbm(r, *w, *s))
+                        {
+                            dbm.no_ovf_facts.insert((*op, lc.clone(), rc.clone(), *w, *s));
+                            dbm.register_term(&lc, *w, *s);
+                            dbm.register_term(&rc, *w, *s);
+                        }
+                    }
+                }
+                Ip::Cmp(op, l, r, s) => {
+                    let cw = dbm_cmp_width(l, r, *s);
+                    if cw > 0 && cw <= MAX_DBM_WIDTH {
+                        dbm.seed_cmp(*op, l, r, *s);
+                        if matches!(op, IxCmpOp::Eq | IxCmpOp::Ne)
+                            && l.width() == cw
+                            && r.width() == cw
+                            && ix_widths_match(l, cw)
+                            && ix_widths_match(r, cw)
+                        {
+                            if *op == IxCmpOp::Eq {
+                                bit_eqs.push((l.clone(), r.clone(), cw));
+                            } else {
+                                bit_nes.push((l.clone(), r.clone(), cw));
+                            }
+                        }
+                    }
+                }
+                Ip::Or(ps) => {
+                    if ps.is_empty() {
+                        dbm.unsat = true;
+                        break;
+                    }
+                    dbm.or_facts.push(ps.clone());
+                    if ps.len() == 2 {
+                        match (&ps[0], &ps[1]) {
+                            (
+                                Ip::Cmp(IxCmpOp::Eq, v1, t, s1),
+                                Ip::Cmp(IxCmpOp::Eq, v2, f_ix, s2),
+                            ) if v1 == v2 && s1 == s2 => {
+                                let w = v1.width();
+                                if w > 0
+                                    && w <= MAX_DBM_WIDTH
+                                    && ix_widths_match(v1, w)
+                                    && coerce_for_dbm(t, w, *s1).is_some()
+                                    && coerce_for_dbm(f_ix, w, *s1).is_some()
+                                {
+                                    let tc = coerce_for_dbm(t, w, *s1).unwrap();
+                                    let fc = coerce_for_dbm(f_ix, w, *s1).unwrap();
+                                    dbm.add_branch_choice(v1, tc, fc, w, *s1);
+                                }
+                            }
+                            (g, Ip::Cmp(IxCmpOp::Eq, v, val, s))
+                            | (Ip::Cmp(IxCmpOp::Eq, v, val, s), g) => {
+                                let w = dbm_cmp_width(v, val, *s);
+                                if w > 0 && w <= MAX_DBM_WIDTH {
+                                    if let (Some(vc), Some(valc)) =
+                                        (coerce_for_dbm(v, w, *s), coerce_for_dbm(val, w, *s))
+                                    {
+                                        if eval_const_at(&vc, w, *s).is_none() {
+                                            guarded_eqs
+                                                .entry((vc.clone(), w, *s))
+                                                .or_default()
+                                                .push((g.clone(), valc.clone()));
+                                        }
+                                        if eval_const_at(&valc, w, *s).is_none()
+                                            && matches!(valc, Ix::Var(_, _, _) | Ix::Field(_))
+                                        {
+                                            guarded_eqs
+                                                .entry((valc, w, *s))
+                                                .or_default()
+                                                .push((g.clone(), vc));
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Complementary guarded equalities: (or ~c (= v t)) /\ (or c (= v f)) => v = ite(c, t, f)
+        // Handles both signed and unsigned partitions!
+        for ((v, w, s), gvs) in &guarded_eqs {
+            if dbm.unsat {
+                break;
+            }
+            for i in 0..gvs.len() {
+                let (ref g1, ref val1) = gvs[i];
+                for (g2, val2) in &gvs[i + 1..] {
+                    if complementary_guards(g1, g2) {
+                        dbm.add_branch_choice(v, val1.clone(), val2.clone(), *w, *s);
+                        let mut add_ite_bounds = |cond: &Ip, tval: &Ix, fval: &Ix| {
+                            if let Ip::Cmp(op, a, b, cs) = cond {
+                                if *cs == *s {
+                                    let cw = dbm_cmp_width(a, b, *s);
+                                    if cw == *w {
+                                        if let (Some(ac), Some(bc)) =
+                                            (coerce_for_dbm(a, *w, *s), coerce_for_dbm(b, *w, *s))
+                                        {
+                                            match op {
+                                                IxCmpOp::Lt | IxCmpOp::Le => {
+                                                    if tval == &ac && fval == &bc {
+                                                        dbm.seed_cmp(IxCmpOp::Le, v, &ac, *s);
+                                                        dbm.seed_cmp(IxCmpOp::Le, v, &bc, *s);
+                                                    } else if tval == &bc && fval == &ac {
+                                                        dbm.seed_cmp(IxCmpOp::Le, &ac, v, *s);
+                                                        dbm.seed_cmp(IxCmpOp::Le, &bc, v, *s);
+                                                    }
+                                                }
+                                                IxCmpOp::Gt | IxCmpOp::Ge => {
+                                                    if tval == &bc && fval == &ac {
+                                                        dbm.seed_cmp(IxCmpOp::Le, v, &ac, *s);
+                                                        dbm.seed_cmp(IxCmpOp::Le, v, &bc, *s);
+                                                    } else if tval == &ac && fval == &bc {
+                                                        dbm.seed_cmp(IxCmpOp::Le, &ac, v, *s);
+                                                        dbm.seed_cmp(IxCmpOp::Le, &bc, v, *s);
+                                                    }
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        add_ite_bounds(g2, val1, val2);
+                        add_ite_bounds(g1, val2, val1);
+                    }
+                }
+            }
+        }
+
+        // Mirror bit-level equalities and inequalities into any existing opposite-signedness partition.
+        for (a, b, cw) in &bit_eqs {
+            if dbm.unsat {
+                break;
+            }
+            for s in [false, true] {
+                if dbm.partitions.contains_key(&(*cw, s)) {
+                    dbm.seed_cmp(IxCmpOp::Eq, a, b, s);
+                }
+            }
+        }
+        for (a, b, cw) in &bit_nes {
+            if dbm.unsat {
+                break;
+            }
+            for s in [false, true] {
+                if dbm.partitions.contains_key(&(*cw, s)) {
+                    dbm.seed_cmp(IxCmpOp::Ne, a, b, s);
+                }
+            }
+        }
+
+        // Iterative closure: up to 3 rounds of Floyd-Warshall + arithmetic + bridges + unit prop.
+        for _round in 0..3 {
+            if dbm.unsat {
+                break;
+            }
+            dbm.close_all();
+            if dbm.unsat {
+                break;
+            }
+            let mut changed = false;
+            let keys: Vec<(u32, bool)> = dbm.partitions.keys().copied().collect();
+            for key in &keys {
+                if dbm.unsat {
+                    break;
+                }
+                if let Some(p) = dbm.partitions.get_mut(key) {
+                    if p.propagate_ne() {
+                        changed = true;
+                    }
+                    if p.propagate_branches() {
+                        changed = true;
+                    }
+                    if p.propagate_arithmetic(&dbm.no_ovf_facts) {
+                        changed = true;
+                    }
+                    if p.unsat {
+                        dbm.unsat = true;
+                    }
+                }
+            }
+            if dbm.unsat {
+                break;
+            }
+            if dbm.propagate_signed_unsigned_bridge() {
+                changed = true;
+            }
+            if dbm.unsat {
+                break;
+            }
+            if dbm.propagate_casts() {
+                changed = true;
+            }
+            if dbm.unsat {
+                break;
+            }
+            if dbm.propagate_unit_ors() {
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+        }
+        if !dbm.unsat {
+            dbm.close_all();
+        }
+        dbm
+    }
+
+    fn is_unsat(&self) -> bool {
+        self.unsat
+    }
+
+    fn close_all(&mut self) {
+        for p in self.partitions.values_mut() {
+            p.floyd_warshall();
+            if p.unsat {
+                self.unsat = true;
+                return;
+            }
+        }
+    }
+
+    fn partition_mut(&mut self, w: u32, signed: bool) -> &mut DbmPartition {
+        self.partitions
+            .entry((w, signed))
+            .or_insert_with(|| DbmPartition::new(w, signed))
+    }
+
+    fn register_term(&mut self, ix: &Ix, w: u32, signed: bool) -> Option<usize> {
+        if w == 0 || w > MAX_DBM_WIDTH {
+            return None;
+        }
+        if eval_const_at(ix, w, signed).is_some() {
+            return None;
+        }
+        let id = self.partition_mut(w, signed).ensure_node(ix)?;
+        match ix {
+            Ix::BinOp(_, l, r, bw) if *bw == w => {
+                if ix_widths_match(l, w) {
+                    self.register_term(l, w, signed);
+                }
+                if ix_widths_match(r, w) {
+                    self.register_term(r, w, signed);
+                }
+            }
+            Ix::UnOp(_, a, bw) if *bw == w => {
+                if ix_widths_match(a, w) {
+                    self.register_term(a, w, signed);
+                }
+            }
+            Ix::Cast(IxCastOp::Zext, a, fw, tw) if *tw == w && *fw > 0 && *fw <= MAX_DBM_WIDTH => {
+                if ix_widths_match(a, *fw) {
+                    self.register_term(a, *fw, false);
+                }
+            }
+            Ix::Cast(IxCastOp::Sext, a, fw, tw) if *tw == w && *fw > 0 && *fw <= MAX_DBM_WIDTH => {
+                if ix_widths_match(a, *fw) {
+                    self.register_term(a, *fw, true);
+                }
+            }
+            Ix::Cast(IxCastOp::Trunc, a, fw, tw) if *tw == w && *fw > 0 && *fw <= MAX_DBM_WIDTH => {
+                if ix_widths_match(a, *fw) {
+                    self.register_term(a, *fw, signed);
+                }
+            }
+            _ => {}
+        }
+        Some(id)
+    }
+
+    fn add_branch_choice(&mut self, v: &Ix, t: Ix, f: Ix, w: u32, signed: bool) {
+        if let Some(uv) = self.register_term(v, w, signed) {
+            self.register_term(&t, w, signed);
+            self.register_term(&f, w, signed);
+            let p = self.partition_mut(w, signed);
+            if !p
+                .branch_choices
+                .iter()
+                .any(|(u, t0, f0)| *u == uv && t0 == &t && f0 == &f)
+            {
+                p.branch_choices.push((uv, t, f));
+            }
+        }
+    }
+
+    fn seed_cmp(&mut self, op: IxCmpOp, l: &Ix, r: &Ix, signed: bool) -> bool {
+        if self.unsat {
+            return false;
+        }
+        let cw = dbm_cmp_width(l, r, signed);
+        let (Some(lc), Some(rc)) = (coerce_for_dbm(l, cw, signed), coerce_for_dbm(r, cw, signed))
+        else {
+            return false;
+        };
+        let c_l = eval_const_at(&lc, cw, signed);
+        let c_r = eval_const_at(&rc, cw, signed);
+        match (c_l, c_r) {
+            (Some(lv), Some(rv)) => {
+                let holds = match op {
+                    IxCmpOp::Eq => lv == rv,
+                    IxCmpOp::Ne => lv != rv,
+                    IxCmpOp::Lt => lv < rv,
+                    IxCmpOp::Le => lv <= rv,
+                    IxCmpOp::Gt => lv > rv,
+                    IxCmpOp::Ge => lv >= rv,
+                };
+                if !holds {
+                    self.unsat = true;
+                    return true;
+                }
+                false
+            }
+            (None, Some(rv)) => {
+                let Some(ul) = self.register_term(&lc, cw, signed) else {
+                    return false;
+                };
+                let p = self.partition_mut(cw, signed);
+                let ch = match op {
+                    IxCmpOp::Eq => p.tighten_lo(ul, rv) | p.tighten_hi(ul, rv),
+                    IxCmpOp::Ne => {
+                        if !p.ne_consts.contains(&(ul, rv)) {
+                            p.ne_consts.push((ul, rv));
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    IxCmpOp::Le => p.tighten_hi(ul, rv),
+                    IxCmpOp::Lt => p.tighten_hi(ul, rv - 1),
+                    IxCmpOp::Ge => p.tighten_lo(ul, rv),
+                    IxCmpOp::Gt => p.tighten_lo(ul, rv + 1),
+                };
+                if p.unsat {
+                    self.unsat = true;
+                }
+                ch
+            }
+            (Some(lv), None) => {
+                let Some(ur) = self.register_term(&rc, cw, signed) else {
+                    return false;
+                };
+                let p = self.partition_mut(cw, signed);
+                let ch = match op {
+                    IxCmpOp::Eq => p.tighten_lo(ur, lv) | p.tighten_hi(ur, lv),
+                    IxCmpOp::Ne => {
+                        if !p.ne_consts.contains(&(ur, lv)) {
+                            p.ne_consts.push((ur, lv));
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    IxCmpOp::Le => p.tighten_lo(ur, lv),
+                    IxCmpOp::Lt => p.tighten_lo(ur, lv + 1),
+                    IxCmpOp::Ge => p.tighten_hi(ur, lv),
+                    IxCmpOp::Gt => p.tighten_hi(ur, lv - 1),
+                };
+                if p.unsat {
+                    self.unsat = true;
+                }
+                ch
+            }
+            (None, None) => {
+                let Some(ul) = self.register_term(&lc, cw, signed) else {
+                    return false;
+                };
+                let Some(ur) = self.register_term(&rc, cw, signed) else {
+                    return false;
+                };
+                let p = self.partition_mut(cw, signed);
+                let ch = match op {
+                    IxCmpOp::Eq => p.add_edge(ul, ur, 0) | p.add_edge(ur, ul, 0),
+                    IxCmpOp::Ne => {
+                        if ul == ur {
+                            p.unsat = true;
+                            true
+                        } else if !p.ne_pairs.contains(&(ul, ur)) && !p.ne_pairs.contains(&(ur, ul)) {
+                            p.ne_pairs.push((ul, ur));
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    IxCmpOp::Le => p.add_edge(ul, ur, 0),
+                    IxCmpOp::Lt => p.add_edge(ul, ur, -1),
+                    IxCmpOp::Ge => p.add_edge(ur, ul, 0),
+                    IxCmpOp::Gt => p.add_edge(ur, ul, -1),
+                };
+                if p.unsat {
+                    self.unsat = true;
+                }
+                ch
+            }
+        }
+    }
+
+    /// Mirror non-negative (and contiguous negative) bounds and equalities/differences
+    /// between `(w, true)` and `(w, false)` whenever both partitions exist.
+    fn propagate_signed_unsigned_bridge(&mut self) -> bool {
+        let mut widths: Vec<u32> = self
+            .partitions
+            .keys()
+            .filter(|(w, s)| *s && self.partitions.contains_key(&(*w, false)))
+            .map(|(w, _)| *w)
+            .collect();
+        widths.sort_unstable();
+        widths.dedup();
+        let mut changed = false;
+
+        for w in widths {
+            if self.unsat {
+                return true;
+            }
+            let half = dbm_half_max(w);
+            let full = 1i128 << w;
+
+            for src_signed in [true, false] {
+                let dst_signed = !src_signed;
+                let mut interval_updates: Vec<(Ix, i128, i128)> = Vec::new();
+                let mut nonneg_nodes: Vec<(Ix, usize)> = Vec::new();
+                let mut diff_updates: Vec<(Ix, Ix, i128)> = Vec::new();
+
+                if let Some(src) = self.partitions.get(&(w, src_signed)) {
+                    if src.unsat {
+                        self.unsat = true;
+                        return true;
+                    }
+                    for u in 1..src.len() {
+                        let Some(ref t) = src.terms[u] else {
+                            continue;
+                        };
+                        if !ix_widths_match(t, w) {
+                            continue;
+                        }
+                        let lo = src.lo(u);
+                        let hi = src.hi(u);
+                        if src_signed {
+                            if lo >= 0 {
+                                interval_updates.push((t.clone(), lo, hi));
+                                nonneg_nodes.push((t.clone(), u));
+                            } else if hi < 0 {
+                                interval_updates.push((t.clone(), lo + full, hi + full));
+                            }
+                        } else if hi <= half {
+                            interval_updates.push((t.clone(), lo, hi));
+                            nonneg_nodes.push((t.clone(), u));
+                        } else if lo > half {
+                            interval_updates.push((t.clone(), lo - full, hi - full));
+                        }
+                    }
+                    for (t1, u1) in &nonneg_nodes {
+                        for (t2, u2) in &nonneg_nodes {
+                            if u1 == u2 {
+                                continue;
+                            }
+                            let d = src.dist[*u1][*u2];
+                            if d < DBM_INF {
+                                diff_updates.push((t1.clone(), t2.clone(), d));
+                            }
+                        }
+                    }
+                }
+
+                if let Some(dst) = self.partitions.get_mut(&(w, dst_signed)) {
+                    for (t, lo, hi) in interval_updates {
+                        if let Some(du) = dst.get_node(&t) {
+                            if dst.tighten_lo(du, lo) | dst.tighten_hi(du, hi) {
+                                changed = true;
+                            }
+                        }
+                    }
+                    for (t1, t2, d) in diff_updates {
+                        if let (Some(u1), Some(u2)) = (dst.get_node(&t1), dst.get_node(&t2)) {
+                            if dst.add_edge(u1, u2, d) {
+                                changed = true;
+                            }
+                        }
+                    }
+                    if dst.unsat {
+                        self.unsat = true;
+                        return true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    /// Cross-width Zext/Sext/Trunc interval and monotonicity propagation.
+    fn propagate_casts(&mut self) -> bool {
+        let mut changed = false;
+        let keys: Vec<(u32, bool)> = self.partitions.keys().copied().collect();
+
+        // Collect all cast nodes per destination partition.
+        let mut zext_groups: HashMap<(u32, u32, bool), Vec<(usize, Ix)>> = HashMap::new();
+        let mut sext_groups: HashMap<(u32, u32), Vec<(usize, Ix)>> = HashMap::new();
+        let mut trunc_items: Vec<(u32, bool, usize, u32, Ix)> = Vec::new();
+
+        for (tw, ts) in &keys {
+            if let Some(p) = self.partitions.get(&(*tw, *ts)) {
+                for u in 1..p.len() {
+                    let Some(ref t) = p.terms[u] else {
+                        continue;
+                    };
+                    match t {
+                        Ix::Cast(IxCastOp::Zext, a, fw, ctw)
+                            if *ctw == *tw && *fw > 0 && *fw < *tw =>
+                        {
+                            zext_groups
+                                .entry((*fw, *tw, *ts))
+                                .or_default()
+                                .push((u, (**a).clone()));
+                        }
+                        Ix::Cast(IxCastOp::Sext, a, fw, ctw)
+                            if *ctw == *tw && *ts && *fw > 0 && *fw < *tw =>
+                        {
+                            sext_groups
+                                .entry((*fw, *tw))
+                                .or_default()
+                                .push((u, (**a).clone()));
+                        }
+                        Ix::Cast(IxCastOp::Trunc, a, fw, ctw)
+                            if *ctw == *tw && *fw > *tw && *fw <= MAX_DBM_WIDTH =>
+                        {
+                            trunc_items.push((*tw, *ts, u, *fw, (**a).clone()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Zext: fw (unsigned) <-> tw (unsigned or signed, since 2^fw - 1 <= 2^(tw-1) - 1)
+        for ((fw, tw, ts), items) in zext_groups {
+            let mut dst_intervals: Vec<(usize, i128, i128)> = Vec::new();
+            let mut dst_diffs: Vec<(usize, usize, i128)> = Vec::new();
+            let mut src_intervals: Vec<(Ix, i128, i128)> = Vec::new();
+            let mut src_diffs: Vec<(Ix, Ix, i128)> = Vec::new();
+
+            if let Some(src) = self.partitions.get(&(fw, false)) {
+                for (u_dst, a) in &items {
+                    let (la, ha) = src.term_interval(a);
+                    dst_intervals.push((*u_dst, la, ha));
+                }
+                for i in 0..items.len() {
+                    let (u1, ref a1) = items[i];
+                    let Some(s1) = src.get_node(a1) else { continue };
+                    for j in 0..items.len() {
+                        if i == j {
+                            continue;
+                        }
+                        let (u2, ref a2) = items[j];
+                        let Some(s2) = src.get_node(a2) else { continue };
+                        let d = src.dist[s1][s2];
+                        if d < DBM_INF {
+                            dst_diffs.push((u1, u2, d));
+                        }
+                    }
+                }
+            }
+            if let Some(dst) = self.partitions.get_mut(&(tw, ts)) {
+                for (u_dst, la, ha) in dst_intervals {
+                    if dst.tighten_lo(u_dst, la) | dst.tighten_hi(u_dst, ha) {
+                        changed = true;
+                    }
+                }
+                for (u1, u2, d) in dst_diffs {
+                    if dst.add_edge(u1, u2, d) {
+                        changed = true;
+                    }
+                }
+                if dst.unsat {
+                    self.unsat = true;
+                    return true;
+                }
+                for (u_dst, a) in &items {
+                    src_intervals.push((a.clone(), dst.lo(*u_dst), dst.hi(*u_dst)));
+                }
+                for i in 0..items.len() {
+                    let (u1, ref a1) = items[i];
+                    for j in 0..items.len() {
+                        if i == j {
+                            continue;
+                        }
+                        let (u2, ref a2) = items[j];
+                        let d = dst.dist[u1][u2];
+                        if d < DBM_INF {
+                            src_diffs.push((a1.clone(), a2.clone(), d));
+                        }
+                    }
+                }
+            }
+            if let Some(src) = self.partitions.get_mut(&(fw, false)) {
+                for (a, lo, hi) in src_intervals {
+                    if let Some(sa) = src.get_node(&a) {
+                        if src.tighten_lo(sa, lo) | src.tighten_hi(sa, hi) {
+                            changed = true;
+                        }
+                    }
+                }
+                for (a1, a2, d) in src_diffs {
+                    if let (Some(s1), Some(s2)) = (src.get_node(&a1), src.get_node(&a2)) {
+                        if src.add_edge(s1, s2, d) {
+                            changed = true;
+                        }
+                    }
+                }
+                if src.unsat {
+                    self.unsat = true;
+                    return true;
+                }
+            }
+        }
+
+        // Sext: fw (signed) <-> tw (signed)
+        for ((fw, tw), items) in sext_groups {
+            let mut dst_intervals: Vec<(usize, i128, i128)> = Vec::new();
+            let mut dst_diffs: Vec<(usize, usize, i128)> = Vec::new();
+            let mut src_intervals: Vec<(Ix, i128, i128)> = Vec::new();
+            let mut src_diffs: Vec<(Ix, Ix, i128)> = Vec::new();
+
+            if let Some(src) = self.partitions.get(&(fw, true)) {
+                for (u_dst, a) in &items {
+                    let (la, ha) = src.term_interval(a);
+                    dst_intervals.push((*u_dst, la, ha));
+                }
+                for i in 0..items.len() {
+                    let (u1, ref a1) = items[i];
+                    let Some(s1) = src.get_node(a1) else { continue };
+                    for j in 0..items.len() {
+                        if i == j {
+                            continue;
+                        }
+                        let (u2, ref a2) = items[j];
+                        let Some(s2) = src.get_node(a2) else { continue };
+                        let d = src.dist[s1][s2];
+                        if d < DBM_INF {
+                            dst_diffs.push((u1, u2, d));
+                        }
+                    }
+                }
+            }
+            if let Some(dst) = self.partitions.get_mut(&(tw, true)) {
+                for (u_dst, la, ha) in dst_intervals {
+                    if dst.tighten_lo(u_dst, la) | dst.tighten_hi(u_dst, ha) {
+                        changed = true;
+                    }
+                }
+                for (u1, u2, d) in dst_diffs {
+                    if dst.add_edge(u1, u2, d) {
+                        changed = true;
+                    }
+                }
+                if dst.unsat {
+                    self.unsat = true;
+                    return true;
+                }
+                for (u_dst, a) in &items {
+                    src_intervals.push((a.clone(), dst.lo(*u_dst), dst.hi(*u_dst)));
+                }
+                for i in 0..items.len() {
+                    let (u1, ref a1) = items[i];
+                    for j in 0..items.len() {
+                        if i == j {
+                            continue;
+                        }
+                        let (u2, ref a2) = items[j];
+                        let d = dst.dist[u1][u2];
+                        if d < DBM_INF {
+                            src_diffs.push((a1.clone(), a2.clone(), d));
+                        }
+                    }
+                }
+            }
+            if let Some(src) = self.partitions.get_mut(&(fw, true)) {
+                for (a, lo, hi) in src_intervals {
+                    if let Some(sa) = src.get_node(&a) {
+                        if src.tighten_lo(sa, lo) | src.tighten_hi(sa, hi) {
+                            changed = true;
+                        }
+                    }
+                }
+                for (a1, a2, d) in src_diffs {
+                    if let (Some(s1), Some(s2)) = (src.get_node(&a1), src.get_node(&a2)) {
+                        if src.add_edge(s1, s2, d) {
+                            changed = true;
+                        }
+                    }
+                }
+                if src.unsat {
+                    self.unsat = true;
+                    return true;
+                }
+            }
+        }
+
+        // Trunc: exact only when source interval fits in target [min, max]
+        for (tw, ts, u_dst, fw, a) in trunc_items {
+            let tmin = dbm_min_val(tw, ts);
+            let tmax = dbm_max_val(tw, ts);
+            let bounds = self.partitions.get(&(fw, ts)).map(|src| src.term_interval(&a));
+            if let Some((la, ha)) = bounds {
+                if la >= tmin && ha <= tmax {
+                    if let Some(dst) = self.partitions.get_mut(&(tw, ts)) {
+                        if dst.tighten_lo(u_dst, la) | dst.tighten_hi(u_dst, ha) {
+                            changed = true;
+                        }
+                        if dst.unsat {
+                            self.unsat = true;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
+        changed
+    }
+
+    /// Unit propagation on disjunctive facts: if all disjuncts except one are refuted by the DBM,
+    /// assert the surviving disjunct (e.g., `(or (= b 0) (< rem b))` with `b != 0` => `rem < b`).
+    fn propagate_unit_ors(&mut self) -> bool {
+        if self.unsat || self.or_facts.is_empty() {
+            return false;
+        }
+        let mut to_assert: Vec<Ip> = Vec::new();
+        for ps in &self.or_facts {
+            let mut surviving: Option<&Ip> = None;
+            let mut count = 0usize;
+            for p in ps {
+                if self.is_refuted(p) {
+                    continue;
+                }
+                surviving = Some(p);
+                count += 1;
+                if count > 1 {
+                    break;
+                }
+            }
+            if count == 0 {
+                self.unsat = true;
+                return true;
+            }
+            if count == 1 {
+                if let Some(s) = surviving {
+                    to_assert.push(s.clone());
+                }
+            }
+        }
+        let mut changed = false;
+        for fact in to_assert {
+            let mut norm = Vec::new();
+            normalize_fact_into(&fact, &mut norm);
+            for nf in norm {
+                if let Ip::Cmp(op, l, r, s) = nf {
+                    if self.seed_cmp(op, &l, &r, s) {
+                        changed = true;
+                    }
+                    if matches!(op, IxCmpOp::Eq | IxCmpOp::Ne) {
+                        let cw = dbm_cmp_width(&l, &r, s);
+                        if cw > 0
+                            && cw <= MAX_DBM_WIDTH
+                            && l.width() == cw
+                            && r.width() == cw
+                            && ix_widths_match(&l, cw)
+                            && ix_widths_match(&r, cw)
+                            && self.partitions.contains_key(&(cw, !s))
+                        {
+                            if self.seed_cmp(op, &l, &r, !s) {
+                                changed = true;
+                            }
+                        }
+                    }
+                } else if matches!(nf, Ip::Bool(false)) {
+                    self.unsat = true;
+                    return true;
+                }
+            }
+        }
+        changed
+    }
+
+    fn is_refuted(&self, ip: &Ip) -> bool {
+        match ip {
+            Ip::Bool(false) => true,
+            Ip::Bool(true) => false,
+            Ip::Not(p) => self.is_implied(p, 0),
+            Ip::Cmp(op, l, r, s) => self.is_implied(&Ip::Cmp(op.negate(), l.clone(), r.clone(), *s), 0),
+            Ip::And(ps) => ps.iter().any(|p| self.is_refuted(p)),
+            Ip::Or(ps) => ps.iter().all(|p| self.is_refuted(p)),
+            Ip::NoOvf(_, _, _, _, _) => false,
+        }
+    }
+
+    fn eval_interval(&self, ix: &Ix, w: u32, signed: bool, depth: usize, allow_bridge: bool) -> (i128, i128) {
+        if w == 0 || w > MAX_DBM_WIDTH {
+            return (i128::MIN / 4, i128::MAX / 4);
+        }
+        let min_v = dbm_min_val(w, signed);
+        let max_v = dbm_max_val(w, signed);
+        if let Some(c) = eval_const_at(ix, w, signed) {
+            return (c, c);
+        }
+        let mut lo = min_v;
+        let mut hi = max_v;
+        if let Some(p) = self.partitions.get(&(w, signed)) {
+            if let Some(u) = p.get_node(ix) {
+                lo = lo.max(p.lo(u));
+                hi = hi.min(p.hi(u));
+            }
+        }
+        if allow_bridge && ix_widths_match(ix, w) && self.partitions.contains_key(&(w, !signed)) {
+            let (alo, ahi) = self.eval_interval(ix, w, !signed, depth, false);
+            let half = dbm_half_max(w);
+            let full = 1i128 << w;
+            if signed {
+                if ahi <= half {
+                    lo = lo.max(alo);
+                    hi = hi.min(ahi);
+                } else if alo > half {
+                    lo = lo.max(alo - full);
+                    hi = hi.min(ahi - full);
+                }
+            } else if alo >= 0 {
+                lo = lo.max(alo);
+                hi = hi.min(ahi);
+            } else if ahi < 0 {
+                lo = lo.max(alo + full);
+                hi = hi.min(ahi + full);
+            }
+        }
+        if depth >= 4 {
+            return (lo, hi);
+        }
+        match ix {
+            Ix::BinOp(IxBinOp::Add, l, r, bw) if *bw == w => {
+                if ix_widths_match(l, w) && ix_widths_match(r, w) {
+                    let (ll, lh) = self.eval_interval(l, w, signed, depth + 1, allow_bridge);
+                    let (rl, rh) = self.eval_interval(r, w, signed, depth + 1, allow_bridge);
+                    if let (Some(slo), Some(shi)) = (ll.checked_add(rl), lh.checked_add(rh)) {
+                        if slo >= min_v && shi <= max_v {
+                            lo = lo.max(slo);
+                            hi = hi.min(shi);
+                        }
+                    }
+                }
+            }
+            Ix::BinOp(IxBinOp::Sub, l, r, bw) if *bw == w => {
+                if ix_widths_match(l, w) && ix_widths_match(r, w) {
+                    let (ll, lh) = self.eval_interval(l, w, signed, depth + 1, allow_bridge);
+                    let (rl, rh) = self.eval_interval(r, w, signed, depth + 1, allow_bridge);
+                    if let (Some(dlo), Some(dhi)) = (ll.checked_sub(rh), lh.checked_sub(rl)) {
+                        if dlo >= min_v && dhi <= max_v {
+                            lo = lo.max(dlo);
+                            hi = hi.min(dhi);
+                        }
+                    }
+                    let d_rl = self.query_diff_bound(r, l, w, signed, depth + 1, allow_bridge);
+                    let d_lr = self.query_diff_bound(l, r, w, signed, depth + 1, allow_bridge);
+                    let diff_no_wrap = if !signed {
+                        d_rl.map_or(false, |d| d <= 0)
+                    } else {
+                        d_lr.map_or(false, |d| d <= max_v) && d_rl.map_or(false, |d| d <= -min_v)
+                    };
+                    if diff_no_wrap {
+                        if let Some(d) = d_rl {
+                            lo = lo.max((-d).max(min_v));
+                        }
+                        if let Some(d) = d_lr {
+                            hi = hi.min(d.min(max_v));
+                        }
+                    }
+                }
+            }
+            Ix::BinOp(IxBinOp::Mul, l, r, bw) if *bw == w => {
+                if ix_widths_match(l, w) && ix_widths_match(r, w) {
+                    let (ll, lh) = self.eval_interval(l, w, signed, depth + 1, allow_bridge);
+                    let (rl, rh) = self.eval_interval(r, w, signed, depth + 1, allow_bridge);
+                    if let (Some(p1), Some(p2), Some(p3), Some(p4)) = (
+                        ll.checked_mul(rl),
+                        ll.checked_mul(rh),
+                        lh.checked_mul(rl),
+                        lh.checked_mul(rh),
+                    ) {
+                        let plo = p1.min(p2).min(p3).min(p4);
+                        let phi = p1.max(p2).max(p3).max(p4);
+                        if plo >= min_v && phi <= max_v {
+                            lo = lo.max(plo);
+                            hi = hi.min(phi);
+                        }
+                    }
+                }
+            }
+            Ix::UnOp(IxUnOp::Neg, a, bw) if *bw == w => {
+                if ix_widths_match(a, w) {
+                    let (al, ah) = self.eval_interval(a, w, signed, depth + 1, allow_bridge);
+                    if signed && al > min_v {
+                        lo = lo.max(-ah);
+                        hi = hi.min(-al);
+                    } else if !signed && al == 0 && ah == 0 {
+                        hi = hi.min(0);
+                    }
+                }
+            }
+            Ix::BinOp(IxBinOp::Shl, l, r, bw) if *bw == w => {
+                if ix_widths_match(l, w) {
+                    if let Some(ku) = eval_const_at(r, w, false) {
+                        if ku >= w as i128 {
+                            lo = lo.max(0);
+                            hi = hi.min(0);
+                        } else if ku >= 0 {
+                            let (ll, lh) = self.eval_interval(l, w, signed, depth + 1, allow_bridge);
+                            let factor = 1i128 << (ku as u32);
+                            if let (Some(slo), Some(shi)) =
+                                (ll.checked_mul(factor), lh.checked_mul(factor))
+                            {
+                                if slo >= min_v && shi <= max_v {
+                                    lo = lo.max(slo);
+                                    hi = hi.min(shi);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ix::BinOp(IxBinOp::BitAnd, l, r, bw) if *bw == w => {
+                if ix_widths_match(l, w) && ix_widths_match(r, w) {
+                    let (ll, lh) = self.eval_interval(l, w, signed, depth + 1, allow_bridge);
+                    let (rl, rh) = self.eval_interval(r, w, signed, depth + 1, allow_bridge);
+                    if !signed {
+                        hi = hi.min(lh.min(rh));
+                    } else {
+                        if ll >= 0 {
+                            lo = lo.max(0);
+                            hi = hi.min(lh);
+                        }
+                        if rl >= 0 {
+                            lo = lo.max(0);
+                            hi = hi.min(rh);
+                        }
+                    }
+                }
+            }
+            Ix::BinOp(IxBinOp::LShr, l, r, bw) if *bw == w && !signed => {
+                if ix_widths_match(l, w) {
+                    let (ll, lh) = self.eval_interval(l, w, false, depth + 1, allow_bridge);
+                    if let Some(ku) = eval_const_at(r, w, false) {
+                        if ku >= w as i128 {
+                            hi = hi.min(0);
+                        } else if ku >= 0 {
+                            let sh = ku as u32;
+                            lo = lo.max(ll >> sh);
+                            hi = hi.min(lh >> sh);
+                        }
+                    } else {
+                        hi = hi.min(lh);
+                    }
+                }
+            }
+            Ix::BinOp(IxBinOp::AShr, l, r, bw) if *bw == w && signed => {
+                if ix_widths_match(l, w) {
+                    if let Some(ku) = eval_const_at(r, w, false) {
+                        if ku >= 0 {
+                            let sh = (ku as u32).min(w - 1);
+                            let (ll, lh) = self.eval_interval(l, w, true, depth + 1, allow_bridge);
+                            lo = lo.max(ll >> sh);
+                            hi = hi.min(lh >> sh);
+                        }
+                    }
+                }
+            }
+            Ix::Cast(IxCastOp::Zext, a, fw, tw) if *tw == w && *fw > 0 && *fw < *tw => {
+                let (la, ha) = self.eval_interval(a, *fw, false, depth + 1, true);
+                lo = lo.max(la.max(0));
+                hi = hi.min(ha.min((1i128 << *fw) - 1));
+            }
+            Ix::Cast(IxCastOp::Sext, a, fw, tw) if *tw == w && signed && *fw > 0 && *fw < *tw => {
+                let (la, ha) = self.eval_interval(a, *fw, true, depth + 1, true);
+                lo = lo.max(la.max(-(1i128 << (*fw - 1))));
+                hi = hi.min(ha.min((1i128 << (*fw - 1)) - 1));
+            }
+            Ix::Cast(IxCastOp::Trunc, a, fw, tw)
+                if *tw == w && *fw > *tw && *fw <= MAX_DBM_WIDTH =>
+            {
+                let (la, ha) = self.eval_interval(a, *fw, signed, depth + 1, true);
+                if la >= min_v && ha <= max_v {
+                    lo = lo.max(la);
+                    hi = hi.min(ha);
+                }
+            }
+            _ => {}
+        }
+        (lo, hi)
+    }
+
+    /// Decompose `ix` into exact mathematical `(node_id, offset)` (`val(ix) == val(node) + offset`)
+    /// in partition `(w, signed)`, strictly gating all arithmetic on non-wrapping!
+    fn affine_form(&self, ix: &Ix, w: u32, signed: bool, depth: usize) -> Option<(usize, i128)> {
+        if depth > 4 || w == 0 || w > MAX_DBM_WIDTH {
+            return None;
+        }
+        if let Some(c) = eval_const_at(ix, w, signed) {
+            return Some((0, c));
+        }
+        let p = self.partitions.get(&(w, signed))?;
+        if let Some(u) = p.get_node(ix) {
+            return Some((u, 0));
+        }
+        let min_v = p.min_val;
+        let max_v = p.max_val;
+        match ix {
+            Ix::BinOp(IxBinOp::Add, l, r, bw) if *bw == w => {
+                let try_step = |base: &Ix, k_ix: &Ix| -> Option<(usize, i128)> {
+                    let k = eval_const_at(k_ix, w, signed)?;
+                    let (u, off) = self.affine_form(base, w, signed, depth + 1)?;
+                    let (bl, bh) = self.eval_interval(base, w, signed, depth + 1, true);
+                    let no_wrap = k == 0
+                        || bl
+                            .checked_add(k)
+                            .zip(bh.checked_add(k))
+                            .map_or(false, |(slo, shi)| slo >= min_v && shi <= max_v)
+                        || self.no_ovf_facts.contains(&(
+                            NoOvfOp::Add,
+                            base.clone(),
+                            k_ix.clone(),
+                            w,
+                            signed,
+                        ))
+                        || self.no_ovf_facts.contains(&(
+                            NoOvfOp::Add,
+                            k_ix.clone(),
+                            base.clone(),
+                            w,
+                            signed,
+                        ));
+                    if no_wrap {
+                        off.checked_add(k).map(|no| (u, no))
+                    } else {
+                        None
+                    }
+                };
+                try_step(l, r).or_else(|| try_step(r, l))
+            }
+            Ix::BinOp(IxBinOp::Sub, l, r, bw) if *bw == w => {
+                let k = eval_const_at(r, w, signed)?;
+                let (u, off) = self.affine_form(l, w, signed, depth + 1)?;
+                let (bl, bh) = self.eval_interval(l, w, signed, depth + 1, true);
+                let no_wrap = k == 0
+                    || bl
+                        .checked_sub(k)
+                        .zip(bh.checked_sub(k))
+                        .map_or(false, |(dlo, dhi)| dlo >= min_v && dhi <= max_v)
+                    || self.no_ovf_facts.contains(&(
+                        NoOvfOp::Sub,
+                        (**l).clone(),
+                        (**r).clone(),
+                        w,
+                        signed,
+                    ));
+                if no_wrap {
+                    off.checked_sub(k).map(|no| (u, no))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Sound upper bound `d` such that `val(a) - val(b) <= d` in partition `(w, signed)`.
+    fn query_diff_bound(
+        &self,
+        a: &Ix,
+        b: &Ix,
+        w: u32,
+        signed: bool,
+        depth: usize,
+        allow_bridge: bool,
+    ) -> Option<i128> {
+        if w == 0 || w > MAX_DBM_WIDTH {
+            return None;
+        }
+        if a == b {
+            return Some(0);
+        }
+        let mut best: Option<i128> = None;
+        let mut update = |cand: i128| {
+            best = Some(match best {
+                Some(cur) => cur.min(cand),
+                None => cand,
+            });
+        };
+
+        // 1. Interval difference bound: val(a) - val(b) <= hi(a) - lo(b)
+        let (la, ha) = self.eval_interval(a, w, signed, depth, allow_bridge);
+        let (lb, hb) = self.eval_interval(b, w, signed, depth, allow_bridge);
+        if la > ha || lb > hb {
+            return Some(i128::MIN / 4);
+        }
+        if let Some(d) = ha.checked_sub(lb) {
+            update(d);
+        }
+
+        // 2. Affine DBM query
+        if let Some(p) = self.partitions.get(&(w, signed)) {
+            if let (Some((ua, oa)), Some((ub, ob))) =
+                (self.affine_form(a, w, signed, depth), self.affine_form(b, w, signed, depth))
+            {
+                let d_ab = p.dist[ua][ub];
+                if d_ab < DBM_INF {
+                    if let Some(cand) = d_ab.checked_add(oa).and_then(|x| x.checked_sub(ob)) {
+                        update(cand);
+                    }
+                }
+            }
+        }
+
+        if depth >= 4 {
+            return best;
+        }
+
+        // 3. Cross-width Zext / Sext monotonicity
+        match (a, b) {
+            (Ix::Cast(IxCastOp::Zext, a0, fw1, tw1), Ix::Cast(IxCastOp::Zext, b0, fw2, tw2))
+                if *tw1 == w && *tw2 == w && *fw1 == *fw2 && *fw1 > 0 && *fw1 < w =>
+            {
+                if let Some(d) = self.query_diff_bound(a0, b0, *fw1, false, depth + 1, true) {
+                    update(d);
+                }
+            }
+            (Ix::Cast(IxCastOp::Sext, a0, fw1, tw1), Ix::Cast(IxCastOp::Sext, b0, fw2, tw2))
+                if signed && *tw1 == w && *tw2 == w && *fw1 == *fw2 && *fw1 > 0 && *fw1 < w =>
+            {
+                if let Some(d) = self.query_diff_bound(a0, b0, *fw1, true, depth + 1, true) {
+                    update(d);
+                }
+            }
+            _ => {}
+        }
+
+        // 4. Signed <-> Unsigned non-negative (or both-negative) bridge
+        if allow_bridge
+            && ix_widths_match(a, w)
+            && ix_widths_match(b, w)
+            && self.partitions.contains_key(&(w, !signed))
+        {
+            let (alo, ahi) = self.eval_interval(a, w, !signed, depth + 1, false);
+            let (blo, bhi) = self.eval_interval(b, w, !signed, depth + 1, false);
+            let half = dbm_half_max(w);
+            let same_region = if signed {
+                (ahi <= half && bhi <= half) || (alo > half && blo > half)
+            } else {
+                (alo >= 0 && blo >= 0) || (ahi < 0 && bhi < 0)
+            };
+            if same_region {
+                if let Some(d) = self.query_diff_bound(a, b, w, !signed, depth + 1, false) {
+                    update(d);
+                }
+            }
+        }
+
+        best
+    }
+
+    fn proves_ne_direct(&self, a: &Ix, b: &Ix, w: u32, signed: bool) -> bool {
+        let Some(p) = self.partitions.get(&(w, signed)) else {
+            return false;
+        };
+        let ca = eval_const_at(a, w, signed);
+        let cb = eval_const_at(b, w, signed);
+        match (ca, cb) {
+            (Some(av), Some(bv)) => av != bv,
+            (None, Some(bv)) => {
+                if let Some((ua, oa)) = self.affine_form(a, w, signed, 0) {
+                    if let Some(target) = bv.checked_sub(oa) {
+                        for &(u, c) in &p.ne_consts {
+                            if c == target && p.same_eq_nodes(ua, u) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                false
+            }
+            (Some(_av), None) => self.proves_ne_direct(b, a, w, signed),
+            (None, None) => {
+                if let (Some((ua, oa)), Some((ub, ob))) =
+                    (self.affine_form(a, w, signed, 0), self.affine_form(b, w, signed, 0))
+                {
+                    if oa == ob {
+                        for &(u, v) in &p.ne_pairs {
+                            if (p.same_eq_nodes(ua, u) && p.same_eq_nodes(ub, v))
+                                || (p.same_eq_nodes(ua, v) && p.same_eq_nodes(ub, u))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    fn is_implied(&self, goal: &Ip, depth: usize) -> bool {
+        if self.unsat {
+            return true;
+        }
+        if depth > 6 {
+            return false;
+        }
+        if eval_const_ip(goal) == Some(true) {
+            return true;
+        }
+        match goal {
+            Ip::Bool(b) => *b,
+            Ip::And(ps) => ps.iter().all(|p| self.is_implied(p, depth + 1)),
+            Ip::Or(ps) => ps.iter().any(|p| self.is_implied(p, depth + 1)),
+            Ip::Not(inner) => match inner.as_ref() {
+                Ip::Bool(b) => !*b,
+                Ip::Not(p) => self.is_implied(p, depth + 1),
+                Ip::Cmp(op, l, r, s) => {
+                    self.is_implied(&Ip::Cmp(op.negate(), l.clone(), r.clone(), *s), depth + 1)
+                }
+                Ip::Or(ps) => ps
+                    .iter()
+                    .all(|p| self.is_implied(&Ip::Not(Box::new(p.clone())), depth + 1)),
+                Ip::And(ps) => {
+                    if ps
+                        .iter()
+                        .any(|p| self.is_implied(&Ip::Not(Box::new(p.clone())), depth + 1))
+                    {
+                        return true;
+                    }
+                    // Signed division MIN / -1 (and general impossible joint equalities):
+                    // Not(And([Eq(a, c1), Eq(b, c2)])) holds if a - b cannot equal c1 - c2.
+                    if ps.len() == 2 {
+                        if let (
+                            Ip::Cmp(IxCmpOp::Eq, a1, a2, s1),
+                            Ip::Cmp(IxCmpOp::Eq, b1, b2, s2),
+                        ) = (&ps[0], &ps[1])
+                        {
+                            if s1 == s2 {
+                                let w1 = dbm_cmp_width(a1, a2, *s1);
+                                let w2 = dbm_cmp_width(b1, b2, *s2);
+                                if w1 == w2 && w1 > 0 && w1 <= MAX_DBM_WIDTH {
+                                    let split = |x: &Ix, y: &Ix| -> Option<(Ix, i128)> {
+                                        let xc = coerce_for_dbm(x, w1, *s1)?;
+                                        let yc = coerce_for_dbm(y, w1, *s1)?;
+                                        if let Some(c) = eval_const_at(&yc, w1, *s1) {
+                                            Some((xc, c))
+                                        } else if let Some(c) = eval_const_at(&xc, w1, *s1) {
+                                            Some((yc, c))
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let (Some((va, ca)), Some((vb, cb))) =
+                                        (split(a1, a2), split(b1, b2))
+                                    {
+                                        if let Some(d_ab) =
+                                            self.query_diff_bound(&va, &vb, w1, *s1, 0, true)
+                                        {
+                                            if let Some(target) = ca.checked_sub(cb) {
+                                                if d_ab < target {
+                                                    return true;
+                                                }
+                                            }
+                                        }
+                                        if let Some(d_ba) =
+                                            self.query_diff_bound(&vb, &va, w1, *s1, 0, true)
+                                        {
+                                            if let Some(target) = cb.checked_sub(ca) {
+                                                if d_ba < target {
+                                                    return true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    false
+                }
+                Ip::NoOvf(_, _, _, _, _) => false,
+            },
+            Ip::Cmp(op, l, r, s) => {
+                let cw = dbm_cmp_width(l, r, *s);
+                let (Some(lc), Some(rc)) =
+                    (coerce_for_dbm(l, cw, *s), coerce_for_dbm(r, cw, *s))
+                else {
+                    return false;
+                };
+                match op {
+                    IxCmpOp::Le => self
+                        .query_diff_bound(&lc, &rc, cw, *s, 0, true)
+                        .map_or(false, |d| d <= 0),
+                    IxCmpOp::Lt => self
+                        .query_diff_bound(&lc, &rc, cw, *s, 0, true)
+                        .map_or(false, |d| d <= -1),
+                    IxCmpOp::Ge => self
+                        .query_diff_bound(&rc, &lc, cw, *s, 0, true)
+                        .map_or(false, |d| d <= 0),
+                    IxCmpOp::Gt => self
+                        .query_diff_bound(&rc, &lc, cw, *s, 0, true)
+                        .map_or(false, |d| d <= -1),
+                    IxCmpOp::Eq => {
+                        if lc == rc {
+                            return true;
+                        }
+                        let check_eq = |signed: bool| -> bool {
+                            self.query_diff_bound(&lc, &rc, cw, signed, 0, true)
+                                .map_or(false, |d| d <= 0)
+                                && self
+                                    .query_diff_bound(&rc, &lc, cw, signed, 0, true)
+                                    .map_or(false, |d| d <= 0)
+                        };
+                        if check_eq(*s) {
+                            return true;
+                        }
+                        if ix_widths_match(&lc, cw) && ix_widths_match(&rc, cw) {
+                            return check_eq(!*s);
+                        }
+                        false
+                    }
+                    IxCmpOp::Ne => {
+                        let check_ne = |signed: bool| -> bool {
+                            self.query_diff_bound(&lc, &rc, cw, signed, 0, true)
+                                .map_or(false, |d| d <= -1)
+                                || self
+                                    .query_diff_bound(&rc, &lc, cw, signed, 0, true)
+                                    .map_or(false, |d| d <= -1)
+                                || self.proves_ne_direct(&lc, &rc, cw, signed)
+                        };
+                        if check_ne(*s) {
+                            return true;
+                        }
+                        if ix_widths_match(&lc, cw) && ix_widths_match(&rc, cw) {
+                            return check_ne(!*s);
+                        }
+                        false
+                    }
+                }
+            }
+            Ip::NoOvf(op, l, r, w, signed) => {
+                if *w == 0 || *w > MAX_DBM_WIDTH {
+                    return false;
+                }
+                let (Some(lc), Some(rc)) =
+                    (coerce_for_dbm(l, *w, *signed), coerce_for_dbm(r, *w, *signed))
+                else {
+                    return false;
+                };
+                if self
+                    .no_ovf_facts
+                    .contains(&(*op, lc.clone(), rc.clone(), *w, *signed))
+                {
+                    return true;
+                }
+                if matches!(op, NoOvfOp::Add | NoOvfOp::Mul)
+                    && self
+                        .no_ovf_facts
+                        .contains(&(*op, rc.clone(), lc.clone(), *w, *signed))
+                {
+                    return true;
+                }
+                let min_v = dbm_min_val(*w, *signed);
+                let max_v = dbm_max_val(*w, *signed);
+                let (ll, lh) = self.eval_interval(&lc, *w, *signed, 0, true);
+                let (rl, rh) = self.eval_interval(&rc, *w, *signed, 0, true);
+                if ll > lh || rl > rh {
+                    return true;
+                }
+                match op {
+                    NoOvfOp::Add => ll
+                        .checked_add(rl)
+                        .zip(lh.checked_add(rh))
+                        .map_or(false, |(slo, shi)| slo >= min_v && shi <= max_v),
+                    NoOvfOp::Sub => {
+                        if ll
+                            .checked_sub(rh)
+                            .zip(lh.checked_sub(rl))
+                            .map_or(false, |(dlo, dhi)| dlo >= min_v && dhi <= max_v)
+                        {
+                            return true;
+                        }
+                        if !*signed {
+                            return self
+                                .query_diff_bound(&rc, &lc, *w, false, 0, true)
+                                .map_or(false, |d| d <= 0);
+                        }
+                        // Signed l - r does not overflow iff min_v <= l - r <= max_v.
+                        self.query_diff_bound(&lc, &rc, *w, true, 0, true)
+                            .map_or(false, |d| d <= max_v)
+                            && self
+                                .query_diff_bound(&rc, &lc, *w, true, 0, true)
+                                .map_or(false, |d| d <= -min_v)
+                    }
+                    NoOvfOp::Mul => {
+                        if let (Some(p1), Some(p2), Some(p3), Some(p4)) = (
+                            ll.checked_mul(rl),
+                            ll.checked_mul(rh),
+                            lh.checked_mul(rl),
+                            lh.checked_mul(rh),
+                        ) {
+                            let plo = p1.min(p2).min(p3).min(p4);
+                            let phi = p1.max(p2).max(p3).max(p4);
+                            plo >= min_v && phi <= max_v
+                        } else {
+                            false
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl FactIndex {
@@ -533,6 +2848,7 @@ impl FactIndex {
                 }
             }
         }
+        let dbm = IntervalDbm::build(flat);
         Self {
             fact_set,
             eqs,
@@ -540,6 +2856,7 @@ impl FactIndex {
             ult_out,
             nonzero,
             branch_choices,
+            dbm,
         }
     }
 
@@ -1115,10 +3432,16 @@ impl FactIndex {
     }
 
     fn is_implied(&self, goal: &Ip, depth: usize) -> bool {
+        if self.dbm.is_unsat() {
+            return true;
+        }
         if depth > 6 {
             return false;
         }
         if eval_const_ip(goal) == Some(true) || self.fact_set.contains(goal) {
+            return true;
+        }
+        if self.dbm.is_implied(goal, depth) {
             return true;
         }
         match goal {
@@ -1836,6 +4159,18 @@ pub fn tier1_filter_proven(facts: &[Ip], goals: &[Ip]) -> Vec<bool> {
 
 fn tier1_check(obl: &Obligation) -> Tier1Result {
     let flat = flatten_facts(&obl.facts);
+    if facts_contradictory(&flat) {
+        return Tier1Result::Proven;
+    }
+    if flat.len() > 24 {
+        let sliced = slice_relevant_facts_flat(&flat, &obl.goal);
+        if sliced.len() < flat.len() {
+            let res = tier1_check_flat(&sliced, &obl.goal);
+            if matches!(res, Tier1Result::Proven) {
+                return res;
+            }
+        }
+    }
     tier1_check_flat(&flat, &obl.goal)
 }
 
@@ -2237,6 +4572,25 @@ pub fn discharge_obligations(
     discharge_obligations_with_store(obls, cache_path, unknown_trap, rlimit, None)
 }
 
+/// The solver's resource limit and whether an unproven obligation becomes a trap, after the
+/// environment variables that can override their defaults.
+pub fn effective_settings(rlimit: u32, unknown_trap: bool) -> (u32, bool) {
+    let rlimit = if rlimit == 0 || rlimit == 5_000_000 {
+        std::env::var("BEDROCK_RLIMIT")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(5_000_000)
+    } else {
+        rlimit
+    };
+    let unknown_trap = unknown_trap
+        || std::env::var("BEDROCK_UNKNOWN_MODE")
+            .map(|v| v.trim().eq_ignore_ascii_case("trap"))
+            .unwrap_or(false);
+    (rlimit, unknown_trap)
+}
+
 pub fn discharge_obligations_with_store(
     obls: &mut [Obligation],
     cache_path: Option<&Path>,
@@ -2244,19 +4598,7 @@ pub fn discharge_obligations_with_store(
     rlimit: u32,
     mut proof_store: Option<&mut ProofStore>,
 ) -> Result<(Vec<AuditEntry>, SmtStats, String), String> {
-    let effective_rlimit = if rlimit == 0 || rlimit == 5_000_000 {
-        std::env::var("BEDROCK_RLIMIT")
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(if rlimit == 0 { 5_000_000 } else { rlimit })
-    } else {
-        rlimit
-    };
-    let effective_unknown_trap = unknown_trap
-        || std::env::var("BEDROCK_UNKNOWN_MODE")
-            .map(|v| v.trim().eq_ignore_ascii_case("trap"))
-            .unwrap_or(false);
+    let (effective_rlimit, effective_unknown_trap) = effective_settings(rlimit, unknown_trap);
 
     let mut stats = SmtStats {
         rlimit: effective_rlimit,

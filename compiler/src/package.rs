@@ -73,6 +73,149 @@ impl UnsafePolicy {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EffectPolicy {
+    None,
+    Any,
+    Allow(BTreeSet<String>),
+}
+
+impl EffectPolicy {
+    pub fn allows(&self, eff_name: &str, owner_pkg: Option<&str>) -> bool {
+        match self {
+            EffectPolicy::None => false,
+            EffectPolicy::Any => true,
+            EffectPolicy::Allow(set) => {
+                if set.contains(eff_name) {
+                    return true;
+                }
+                if let Some(pkg) = owner_pkg {
+                    if set.contains(&format!("{}:{}", pkg, eff_name)) {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// True if every effect permitted by `self` is also permitted by `ceiling`.
+    pub fn is_subset_of(&self, ceiling: &EffectPolicy) -> bool {
+        match (self, ceiling) {
+            (_, EffectPolicy::Any) => true,
+            (EffectPolicy::None, _) => true,
+            (EffectPolicy::Any, _) => false,
+            (EffectPolicy::Allow(a), EffectPolicy::None) => a.is_empty(),
+            (EffectPolicy::Allow(a), EffectPolicy::Allow(b)) => a.is_subset(b),
+        }
+    }
+}
+
+pub fn sym_pattern_matches(pattern: &str, sym: &str) -> bool {
+    if pattern == "*" {
+        true
+    } else if let Some(prefix) = pattern.strip_suffix('*') {
+        sym.starts_with(prefix)
+    } else {
+        sym == pattern
+    }
+}
+
+fn sym_pattern_covered_by(sub: &str, sup: &str) -> bool {
+    if sup == "*" {
+        return true;
+    }
+    if sub == "*" {
+        return false;
+    }
+    match (sub.strip_suffix('*'), sup.strip_suffix('*')) {
+        (Some(sub_p), Some(sup_p)) => sub_p.starts_with(sup_p),
+        (None, Some(sup_p)) => sub.starts_with(sup_p),
+        (None, None) => sub == sup,
+        (Some(_), None) => false,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportCFileRule {
+    /// Entire file allowed for any `import-c` symbol.
+    All,
+    /// Only symbols matching one of these exact/prefix-wildcard patterns are allowed.
+    Symbols(BTreeSet<String>),
+}
+
+impl ImportCFileRule {
+    pub fn allows_sym(&self, sym: &str) -> bool {
+        match self {
+            ImportCFileRule::All => true,
+            ImportCFileRule::Symbols(pats) => pats.iter().any(|p| sym_pattern_matches(p, sym)),
+        }
+    }
+
+    fn is_subset_of(&self, ceiling: &ImportCFileRule) -> bool {
+        match (self, ceiling) {
+            (_, ImportCFileRule::All) => true,
+            (ImportCFileRule::All, ImportCFileRule::Symbols(sup)) => sup.contains("*"),
+            (ImportCFileRule::Symbols(sub), ImportCFileRule::Symbols(sup)) => {
+                sub.iter().all(|p| sup.iter().any(|q| sym_pattern_covered_by(p, q)))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportCPolicy {
+    None,
+    Any,
+    /// File-keyed rules (`"file.rkt"` -> All/Symbols). Inside `(grant ...)`, the special
+    /// file key `"*"` matches any file in the dependency cone.
+    Allow(BTreeMap<String, ImportCFileRule>),
+}
+
+impl ImportCPolicy {
+    pub fn allows(&self, rel_path: &str, c_sym: &str) -> bool {
+        match self {
+            ImportCPolicy::None => false,
+            ImportCPolicy::Any => true,
+            ImportCPolicy::Allow(rules) => {
+                if let Some(r) = rules.get(rel_path) {
+                    if r.allows_sym(c_sym) {
+                        return true;
+                    }
+                }
+                if let Some(r) = rules.get("*") {
+                    if r.allows_sym(c_sym) {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    pub fn is_subset_of(&self, ceiling: &ImportCPolicy) -> bool {
+        match (self, ceiling) {
+            (_, ImportCPolicy::Any) => true,
+            (ImportCPolicy::None, _) => true,
+            (ImportCPolicy::Any, _) => false,
+            (ImportCPolicy::Allow(a), ImportCPolicy::None) => a.is_empty(),
+            (ImportCPolicy::Allow(a), ImportCPolicy::Allow(b)) => a.iter().all(|(file, rule)| {
+                let by_file = b.get(file).is_some_and(|cr| rule.is_subset_of(cr));
+                let by_any = b.get("*").is_some_and(|cr| rule.is_subset_of(cr));
+                by_file || by_any
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrantClause {
+    pub via: String,
+    pub effects: Option<EffectPolicy>,
+    pub import_c: Option<ImportCPolicy>,
+    pub loc: Loc,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportItem {
     pub orig_name: String,
     pub public_name: String,
@@ -105,6 +248,11 @@ pub struct PackageDef {
     pub deps: Vec<String>,
     pub cone_excludes: Vec<String>,
     pub unsafe_policy: UnsafePolicy,
+    pub effect_policy: EffectPolicy,
+    pub effect_policy_explicit: bool,
+    pub import_c_policy: ImportCPolicy,
+    pub import_c_policy_explicit: bool,
+    pub grants: Vec<GrantClause>,
     pub roots: Vec<String>,
     pub abi_roots: Vec<String>,
     pub exports: Vec<ExportFrom>,
@@ -150,6 +298,18 @@ impl PackageDef {
         match self.rel_path_of(canon_file) {
             Some(rel) => self.unsafe_policy.allows(&rel),
             None => false,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn allows_effect(&self, eff_name: &str, owner_pkg: Option<&str>) -> bool {
+        self.effect_policy.allows(eff_name, owner_pkg)
+    }
+
+    pub fn allows_import_c(&self, canon_file: &Path, c_sym: &str) -> bool {
+        match self.rel_path_of(canon_file) {
+            Some(rel) => self.import_c_policy.allows(&rel, c_sym),
+            None => matches!(self.import_c_policy, ImportCPolicy::Any),
         }
     }
 }
@@ -295,6 +455,159 @@ fn parse_export_items(forms: &[SExpr], ctx: &str) -> Result<Vec<ExportItem>, Str
     Ok(items)
 }
 
+fn parse_effect_policy_clause(cl: &[SExpr], clause_loc: &Loc) -> Result<EffectPolicy, String> {
+    if cl.len() != 2 {
+        return Err(format!(
+            "bedrock [package]: {}: `(effects ...)` expects `none`, `any`, or `(allow Eff ...)`",
+            clause_loc
+        ));
+    }
+    match &cl[1].kind {
+        SExprKind::Symbol(s) if s == "none" => Ok(EffectPolicy::None),
+        SExprKind::Symbol(s) if s == "any" => Ok(EffectPolicy::Any),
+        SExprKind::List(al) if al.first().and_then(|x| x.as_sym()) == Some("allow") => {
+            let mut allowed = BTreeSet::new();
+            for item in &al[1..] {
+                let eff = item
+                    .as_sym()
+                    .map(|s| s.to_string())
+                    .or_else(|| item.as_str().map(|s| s.to_string()))
+                    .ok_or_else(|| {
+                        format!(
+                            "bedrock [package]: {}: `(effects (allow ...))` expects effect name symbols",
+                            item.loc
+                        )
+                    })?;
+                allowed.insert(eff);
+            }
+            Ok(EffectPolicy::Allow(allowed))
+        }
+        _ => Err(format!(
+            "bedrock [package]: {}: `(effects ...)` expects `none`, `any`, or `(allow Eff ...)`",
+            cl[1].loc
+        )),
+    }
+}
+
+fn parse_import_c_policy_clause(
+    cl: &[SExpr],
+    clause_loc: &Loc,
+    pkg_name: &str,
+    validate_files_in_dir: Option<&Path>,
+) -> Result<ImportCPolicy, String> {
+    if cl.len() != 2 {
+        return Err(format!(
+            "bedrock [package]: {}: `(import-c ...)` expects `none`, `any`, or `(allow ...)`",
+            clause_loc
+        ));
+    }
+    match &cl[1].kind {
+        SExprKind::Symbol(s) if s == "none" => Ok(ImportCPolicy::None),
+        SExprKind::Symbol(s) if s == "any" => Ok(ImportCPolicy::Any),
+        SExprKind::List(al) if al.first().and_then(|x| x.as_sym()) == Some("allow") => {
+            let mut rules: BTreeMap<String, ImportCFileRule> = BTreeMap::new();
+            for item in &al[1..] {
+                match &item.kind {
+                    SExprKind::Str(raw) => {
+                        if let Some(pkg_dir) = validate_files_in_dir {
+                            let (norm, canon) = normalize_rel_path(
+                                raw,
+                                pkg_dir,
+                                &item.loc,
+                                "import-c allowlist",
+                            )?;
+                            if !canon.is_file() {
+                                return Err(format!(
+                                    "bedrock [package]: {}: import-c allowlist file `{}` does not exist in package `{}`",
+                                    item.loc, norm, pkg_name
+                                ));
+                            }
+                            rules.insert(norm, ImportCFileRule::All);
+                        } else if raw.ends_with(".rkt") {
+                            rules.insert(raw.clone(), ImportCFileRule::All);
+                        } else {
+                            match rules.entry("*".to_string()) {
+                                std::collections::btree_map::Entry::Occupied(mut e) => {
+                                    if let ImportCFileRule::Symbols(ref mut set) = e.get_mut() {
+                                        set.insert(raw.clone());
+                                    }
+                                }
+                                std::collections::btree_map::Entry::Vacant(e) => {
+                                    let mut set = BTreeSet::new();
+                                    set.insert(raw.clone());
+                                    e.insert(ImportCFileRule::Symbols(set));
+                                }
+                            }
+                        }
+                    }
+                    SExprKind::List(fl) if fl.len() >= 2 => {
+                        let raw_file = fl[0].as_str().ok_or_else(|| {
+                            format!(
+                                "bedrock [package]: {}: `(import-c (allow (\"file.rkt\" \"sym\" ...)))` expects a file path string first",
+                                fl[0].loc
+                            )
+                        })?;
+                        let file_key = if let Some(pkg_dir) = validate_files_in_dir {
+                            let (norm, canon) = normalize_rel_path(
+                                raw_file,
+                                pkg_dir,
+                                &fl[0].loc,
+                                "import-c allowlist",
+                            )?;
+                            if !canon.is_file() {
+                                return Err(format!(
+                                    "bedrock [package]: {}: import-c allowlist file `{}` does not exist in package `{}`",
+                                    fl[0].loc, norm, pkg_name
+                                ));
+                            }
+                            norm
+                        } else {
+                            raw_file.to_string()
+                        };
+                        let mut syms = BTreeSet::new();
+                        for s in &fl[1..] {
+                            let pat = s.as_str().ok_or_else(|| {
+                                format!(
+                                    "bedrock [package]: {}: import-c symbol pattern must be a string literal",
+                                    s.loc
+                                )
+                            })?;
+                            if pat.is_empty() {
+                                return Err(format!(
+                                    "bedrock [package]: {}: import-c symbol pattern cannot be empty",
+                                    s.loc
+                                ));
+                            }
+                            syms.insert(pat.to_string());
+                        }
+                        match rules.entry(file_key) {
+                            std::collections::btree_map::Entry::Occupied(mut e) => {
+                                if let ImportCFileRule::Symbols(ref mut prev) = e.get_mut() {
+                                    prev.extend(syms);
+                                }
+                            }
+                            std::collections::btree_map::Entry::Vacant(e) => {
+                                e.insert(ImportCFileRule::Symbols(syms));
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(format!(
+                            "bedrock [package]: {}: `(import-c (allow ...))` expects `\"file.rkt\"` or `(\"file.rkt\" \"sym\" ...)`",
+                            item.loc
+                        ));
+                    }
+                }
+            }
+            Ok(ImportCPolicy::Allow(rules))
+        }
+        _ => Err(format!(
+            "bedrock [package]: {}: `(import-c ...)` expects `none`, `any`, or `(allow ...)`",
+            cl[1].loc
+        )),
+    }
+}
+
 pub fn parse_package_manifest(manifest_path: &Path) -> Result<PackageDef, String> {
     let canon_manifest =
         std::fs::canonicalize(manifest_path).unwrap_or_else(|_| manifest_path.to_path_buf());
@@ -355,6 +668,12 @@ pub fn parse_package_manifest_str(canon_manifest: &Path, src: &str) -> Result<Pa
     let mut seen_excludes: HashSet<String> = HashSet::new();
     let mut unsafe_policy = UnsafePolicy::None;
     let mut seen_unsafe_clause = false;
+    let mut effect_policy = EffectPolicy::Any;
+    let mut seen_effects_clause = false;
+    let mut import_c_policy = ImportCPolicy::Any;
+    let mut seen_import_c_clause = false;
+    let mut grants: Vec<GrantClause> = Vec::new();
+    let mut seen_grant_vias: HashSet<String> = HashSet::new();
     let mut roots: Vec<String> = Vec::new();
     let mut abi_roots: Vec<String> = Vec::new();
     let mut exports: Vec<ExportFrom> = Vec::new();
@@ -521,6 +840,110 @@ pub fn parse_package_manifest_str(canon_manifest: &Path, src: &str) -> Result<Pa
                     }
                 }
             }
+            "effects" => {
+                if seen_effects_clause {
+                    return Err(format!(
+                        "bedrock [package]: {}: duplicate `(effects ...)` clause in package `{}`",
+                        clause.loc, pkg_name
+                    ));
+                }
+                seen_effects_clause = true;
+                effect_policy = parse_effect_policy_clause(cl, &clause.loc)?;
+            }
+            "import-c" => {
+                if seen_import_c_clause {
+                    return Err(format!(
+                        "bedrock [package]: {}: duplicate `(import-c ...)` clause in package `{}`",
+                        clause.loc, pkg_name
+                    ));
+                }
+                seen_import_c_clause = true;
+                import_c_policy =
+                    parse_import_c_policy_clause(cl, &clause.loc, &pkg_name, Some(&pkg_dir))?;
+            }
+            "grant" => {
+                if cl.len() < 3 {
+                    return Err(format!(
+                        "bedrock [package]: {}: `(grant (via dep) ...)` expects `(via dep)` and at least one of `(effects ...)` or `(import-c ...)`",
+                        clause.loc
+                    ));
+                }
+                let via_list = cl[1].as_list().ok_or_else(|| {
+                    format!(
+                        "bedrock [package]: {}: `(grant ...)` expects `(via <dep-pkg>)` as its first clause",
+                        cl[1].loc
+                    )
+                })?;
+                if via_list.len() != 2 || via_list[0].as_sym() != Some("via") {
+                    return Err(format!(
+                        "bedrock [package]: {}: `(grant ...)` expects `(via <dep-pkg>)`",
+                        cl[1].loc
+                    ));
+                }
+                let via_pkg = via_list[1]
+                    .as_sym()
+                    .map(|s| s.to_string())
+                    .or_else(|| via_list[1].as_str().map(|s| s.to_string()))
+                    .ok_or_else(|| {
+                        format!(
+                            "bedrock [package]: {}: `(via ...)` expects a package name symbol",
+                            via_list[1].loc
+                        )
+                    })?;
+                if !seen_grant_vias.insert(via_pkg.clone()) {
+                    return Err(format!(
+                        "bedrock [package]: {}: duplicate `(grant (via {}) ...)` in package `{}`",
+                        clause.loc, via_pkg, pkg_name
+                    ));
+                }
+                let mut g_effects: Option<EffectPolicy> = None;
+                let mut g_import_c: Option<ImportCPolicy> = None;
+                for sub in &cl[2..] {
+                    let sl = sub.as_list().ok_or_else(|| {
+                        format!(
+                            "bedrock [package]: {}: `(grant ...)` expects `(effects ...)` or `(import-c ...)` clauses",
+                            sub.loc
+                        )
+                    })?;
+                    match sl.first().and_then(|x| x.as_sym()) {
+                        Some("effects") => {
+                            if g_effects.is_some() {
+                                return Err(format!(
+                                    "bedrock [package]: {}: duplicate `(effects ...)` in `(grant (via {}) ...)`",
+                                    sub.loc, via_pkg
+                                ));
+                            }
+                            g_effects = Some(parse_effect_policy_clause(sl, &sub.loc)?);
+                        }
+                        Some("import-c") => {
+                            if g_import_c.is_some() {
+                                return Err(format!(
+                                    "bedrock [package]: {}: duplicate `(import-c ...)` in `(grant (via {}) ...)`",
+                                    sub.loc, via_pkg
+                                ));
+                            }
+                            g_import_c = Some(parse_import_c_policy_clause(
+                                sl,
+                                &sub.loc,
+                                &pkg_name,
+                                None,
+                            )?);
+                        }
+                        _ => {
+                            return Err(format!(
+                                "bedrock [package]: {}: unsupported clause inside `(grant (via {}) ...)` (expected `effects` or `import-c`)",
+                                sub.loc, via_pkg
+                            ));
+                        }
+                    }
+                }
+                grants.push(GrantClause {
+                    via: via_pkg,
+                    effects: g_effects,
+                    import_c: g_import_c,
+                    loc: clause.loc.clone(),
+                });
+            }
             "root" => {
                 for r in &cl[1..] {
                     let raw = r.as_str().ok_or_else(|| {
@@ -645,6 +1068,11 @@ pub fn parse_package_manifest_str(canon_manifest: &Path, src: &str) -> Result<Pa
         deps,
         cone_excludes,
         unsafe_policy,
+        effect_policy,
+        effect_policy_explicit: seen_effects_clause,
+        import_c_policy,
+        import_c_policy_explicit: seen_import_c_clause,
+        grants,
         roots,
         abi_roots,
         exports,
@@ -876,6 +1304,54 @@ impl PackageRegistry {
         Ok(())
     }
 
+    pub fn check_import_c_allowed(
+        &mut self,
+        file: &Path,
+        c_sym: &str,
+        loc: &Loc,
+        repo_root: &Path,
+    ) -> Result<(), String> {
+        let canon = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+        let Some(pkg_name) = self.owner_of_file(&canon, repo_root)? else {
+            return Ok(());
+        };
+        let pkg = self.packages.get(&pkg_name).unwrap();
+        if !pkg.allows_import_c(&canon, c_sym) {
+            let rel = pkg
+                .rel_path_of(&canon)
+                .unwrap_or_else(|| canon.display().to_string());
+            return Err(format!(
+                "bedrock [package]: {}: `(import-c ...)` of C symbol `{}` is disallowed in `{}` by package `{}`'s `(import-c ...)` policy in {}",
+                loc,
+                c_sym,
+                rel,
+                pkg_name,
+                pkg.manifest_path.display()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Return the set of packages transitively reachable from `root_pkg` (including `root_pkg`).
+    pub fn transitive_cone(&self, root_pkg: &str) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let mut q = VecDeque::new();
+        if self.packages.contains_key(root_pkg) {
+            out.insert(root_pkg.to_string());
+            q.push_back(root_pkg.to_string());
+        }
+        while let Some(cur) = q.pop_front() {
+            if let Some(p) = self.packages.get(&cur) {
+                for d in &p.deps {
+                    if out.insert(d.clone()) {
+                        q.push_back(d.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Ensure all transitive `deps` of currently loaded packages are loaded, then verify
     /// package-level acyclicity and `cone-excludes` rules.
     pub fn validate_loaded_graph(&mut self, repo_root: &Path, require_known_excludes: bool) -> Result<(), String> {
@@ -984,6 +1460,48 @@ impl PackageRegistry {
                         excluded,
                         path.join(" -> ")
                     ));
+                }
+            }
+        }
+
+        // 4. Verify `(grant (via dep) ...)` clauses:
+        //    - `via` must be declared in `(deps ...)`
+        //    - any package in `via`'s transitive cone that EXPLICITLY declares a wider
+        //      `(effects ...)` or `(import-c ...)` policy is rejected immediately!
+        for name in &names {
+            let p = self.packages.get(name).unwrap();
+            for g in &p.grants {
+                if !p.deps.iter().any(|d| d == &g.via) {
+                    return Err(format!(
+                        "bedrock [package]: {}: package `{}` declares `(grant (via {}) ...)`, but `{}` is not in `(deps ...)`",
+                        g.loc, name, g.via, g.via
+                    ));
+                }
+                let cone = self.transitive_cone(&g.via);
+                for dep_pkg_name in &cone {
+                    let Some(dep_pkg) = self.packages.get(dep_pkg_name) else {
+                        continue;
+                    };
+                    if let Some(ref ceiling_eff) = g.effects {
+                        if dep_pkg.effect_policy_explicit
+                            && !dep_pkg.effect_policy.is_subset_of(ceiling_eff)
+                        {
+                            return Err(format!(
+                                "bedrock [package]: {}: package `{}` grants `(via {})` effects {:?}, which does not permit package `{}`'s declared `(effects ...)` policy {:?}",
+                                g.loc, name, g.via, ceiling_eff, dep_pkg_name, dep_pkg.effect_policy
+                            ));
+                        }
+                    }
+                    if let Some(ref ceiling_ic) = g.import_c {
+                        if dep_pkg.import_c_policy_explicit
+                            && !dep_pkg.import_c_policy.is_subset_of(ceiling_ic)
+                        {
+                            return Err(format!(
+                                "bedrock [package]: {}: package `{}` grants `(via {})` import-c {:?}, which does not permit package `{}`'s declared `(import-c ...)` policy {:?}",
+                                g.loc, name, g.via, ceiling_ic, dep_pkg_name, dep_pkg.import_c_policy
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -1127,6 +1645,7 @@ pub struct PackageMetrics {
     pub export_count: usize,
     pub opaque_count: usize,
     pub unsafe_modules: Vec<String>,
+    pub import_c_modules: Vec<String>,
     pub max_fn_branches: usize,
     pub max_fn_lines: usize,
     pub offenders: Vec<FnComplexityOffender>,
@@ -1369,6 +1888,7 @@ pub fn collect_workspace_metadata(repo_root: &Path) -> Result<WorkspaceMetadata,
             export_count,
             opaque_count,
             unsafe_modules: Vec::new(),
+            import_c_modules: Vec::new(),
             max_fn_branches: 0,
             max_fn_lines: 0,
             offenders: Vec::new(),
@@ -1415,18 +1935,35 @@ pub fn collect_workspace_metadata(repo_root: &Path) -> Result<WorkspaceMetadata,
             if let Ok(parsed) = parse_file(&rf.to_string_lossy(), &src) {
                 let mut req_files = Vec::new();
                 let mut has_unsafe = false;
+                let mut has_import_c = false;
                 for form in &parsed.forms {
                     let Some(xs) = form.as_list() else { continue };
-                    if xs.first().and_then(|x| x.as_sym()) == Some("require") {
-                        for spec in &xs[1..] {
-                            collect_raw_requires_from_spec(
-                                spec,
-                                rf,
-                                &repo_canon,
-                                &mut req_files,
-                                &mut has_unsafe,
-                            );
+                    match xs.first().and_then(|x| x.as_sym()) {
+                        Some("require") => {
+                            for spec in &xs[1..] {
+                                collect_raw_requires_from_spec(
+                                    spec,
+                                    rf,
+                                    &repo_canon,
+                                    &mut req_files,
+                                    &mut has_unsafe,
+                                );
+                            }
                         }
+                        Some("import-c") => {
+                            has_import_c = true;
+                            if let Some(csym) = extract_raw_import_c_sym(xs) {
+                                if let Err(e) = reg.check_import_c_allowed(
+                                    rf,
+                                    &csym,
+                                    &form.loc,
+                                    &repo_canon,
+                                ) {
+                                    violations.push(e);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 if has_unsafe {
@@ -1434,6 +1971,9 @@ pub fn collect_workspace_metadata(repo_root: &Path) -> Result<WorkspaceMetadata,
                     if let Err(e) = reg.check_unsafe_allowed(rf, &repo_canon) {
                         violations.push(e);
                     }
+                }
+                if has_import_c {
+                    m.import_c_modules.push(rel_in_pkg.clone());
                 }
                 for dep_file in req_files {
                     if let Err(e) = reg.check_require_access(rf, &dep_file, &repo_canon) {
@@ -1444,6 +1984,7 @@ pub fn collect_workspace_metadata(repo_root: &Path) -> Result<WorkspaceMetadata,
         }
 
         m.unsafe_modules.sort();
+        m.import_c_modules.sort();
         m.offenders.sort_by(|a, b| {
             b.branches
                 .cmp(&a.branches)
@@ -1464,6 +2005,55 @@ pub fn collect_workspace_metadata(repo_root: &Path) -> Result<WorkspaceMetadata,
         packages,
         metrics: metrics_map,
     })
+}
+
+fn extract_raw_import_c_sym(xs: &[SExpr]) -> Option<String> {
+    // Check explicit `#:c-name "sym"` first.
+    for i in 1..xs.len() {
+        if xs[i].as_kw() == Some("c-name") {
+            if let Some(s) = xs.get(i + 1).and_then(|x| x.as_str()) {
+                return Some(s.to_string());
+            }
+        }
+    }
+    if let Some(sym) = xs.get(1).and_then(|x| x.as_sym()) {
+        Some(sym.to_string())
+    } else if let Some(hdr) = xs.get(1).and_then(|x| x.as_list()) {
+        hdr.first().and_then(|x| x.as_sym()).map(|s| s.to_string())
+    } else {
+        None
+    }
+}
+
+fn format_effect_policy_json(pol: &EffectPolicy) -> String {
+    match pol {
+        EffectPolicy::None => "\"none\"".to_string(),
+        EffectPolicy::Any => "\"any\"".to_string(),
+        EffectPolicy::Allow(set) => {
+            let items: Vec<String> = set.iter().map(|s| json_str(s)).collect();
+            format!("[{}]", items.join(", "))
+        }
+    }
+}
+
+fn format_import_c_policy_json(pol: &ImportCPolicy) -> String {
+    match pol {
+        ImportCPolicy::None => "\"none\"".to_string(),
+        ImportCPolicy::Any => "\"any\"".to_string(),
+        ImportCPolicy::Allow(map) => {
+            let items: Vec<String> = map
+                .iter()
+                .map(|(file, rule)| match rule {
+                    ImportCFileRule::All => json_str(file),
+                    ImportCFileRule::Symbols(pats) => {
+                        let ps: Vec<String> = pats.iter().map(|p| json_str(p)).collect();
+                        format!("{{\"file\": {}, \"symbols\": [{}]}}", json_str(file), ps.join(", "))
+                    }
+                })
+                .collect();
+            format!("[{}]", items.join(", "))
+        }
+    }
 }
 
 fn json_str(s: &str) -> String {
@@ -1539,6 +2129,37 @@ pub fn format_workspace_metadata_json(meta: &WorkspaceMetadata) -> String {
                 ));
             }
         }
+        out.push_str(&format!(
+            "      \"effectPolicy\": {},\n",
+            format_effect_policy_json(&pkg.effect_policy)
+        ));
+        out.push_str(&format!(
+            "      \"importCPolicy\": {},\n",
+            format_import_c_policy_json(&pkg.import_c_policy)
+        ));
+        let grants_json: Vec<String> = pkg
+            .grants
+            .iter()
+            .map(|g| {
+                let eff_s = g
+                    .effects
+                    .as_ref()
+                    .map(format_effect_policy_json)
+                    .unwrap_or_else(|| "null".to_string());
+                let ic_s = g
+                    .import_c
+                    .as_ref()
+                    .map(format_import_c_policy_json)
+                    .unwrap_or_else(|| "null".to_string());
+                format!(
+                    "{{\"via\": {}, \"effects\": {}, \"importC\": {}}}",
+                    json_str(&g.via),
+                    eff_s,
+                    ic_s
+                )
+            })
+            .collect();
+        out.push_str(&format!("      \"grants\": [{}],\n", grants_json.join(", ")));
         let entries_json: Vec<String> = pkg
             .entries
             .iter()
@@ -1556,6 +2177,7 @@ pub fn format_workspace_metadata_json(meta: &WorkspaceMetadata) -> String {
             .collect();
         out.push_str(&format!("      \"roots\": [{}],\n", roots_json.join(", ")));
         let unsafe_json: Vec<String> = m.unsafe_modules.iter().map(|u| json_str(u)).collect();
+        let import_c_json: Vec<String> = m.import_c_modules.iter().map(|u| json_str(u)).collect();
         out.push_str("      \"stats\": {\n");
         out.push_str(&format!("        \"modules\": {},\n", m.module_count));
         out.push_str(&format!(
@@ -1571,6 +2193,10 @@ pub fn format_workspace_metadata_json(meta: &WorkspaceMetadata) -> String {
         out.push_str(&format!(
             "        \"unsafeModules\": [{}],\n",
             unsafe_json.join(", ")
+        ));
+        out.push_str(&format!(
+            "        \"importCModules\": [{}],\n",
+            import_c_json.join(", ")
         ));
         out.push_str(&format!(
             "        \"maxFnBranches\": {},\n",

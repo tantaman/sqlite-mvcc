@@ -5,6 +5,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 ensure_bedrockc() {
+  if [ -n "${BEDROCKC:-}" ] && [ -x "$BEDROCKC" ]; then
+    return 0
+  fi
   BEDROCKC="$REPO_ROOT/compiler/target/release/bedrockc"
   local need_build=0
   if [ ! -x "$BEDROCKC" ]; then
@@ -19,10 +22,90 @@ ensure_bedrockc() {
   fi
 }
 
+detect_file_lang() {
+  local f="$1"
+  local line n=0
+  while IFS= read -r line && [ "$n" -lt 64 ]; do
+    n=$((n + 1))
+    line="${line#"${line%%[![:space:]]*}"}"
+    case "$line" in
+      ""|";"*) continue ;;
+      "#lang "[![:space:]]*|"#lang	"[![:space:]]*)
+        line="${line#\#lang}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        printf '%s\n' "${line%%[[:space:]]*}"
+        return 0
+        ;;
+      *)
+        return 1
+        ;;
+    esac
+  done < "$f"
+  return 1
+}
+
+should_route_test_to_bedrockc() {
+  local has_files=0
+  local use_bedrockc=1
+  local skip_next=0
+  local prev_flag=""
+  local arg lang
+  for arg in "$@"; do
+    if [ "$skip_next" -eq 1 ]; then
+      if [ "$prev_flag" = "--mode" ] && [ "$arg" = "model" ]; then
+        use_bedrockc=0
+      fi
+      skip_next=0
+      prev_flag=""
+      continue
+    fi
+    case "$arg" in
+      --mode=model)
+        use_bedrockc=0
+        ;;
+      --mode)
+        skip_next=1
+        prev_flag="--mode"
+        ;;
+      --state)
+        use_bedrockc=0
+        skip_next=1
+        ;;
+      --state=*)
+        use_bedrockc=0
+        ;;
+      --filter|--extra-c|--sanitize|--rlimit|--target|--march|--cpu|--opt|-O|--jobs|-j|--unknown|--step-limit|--max-specializations)
+        skip_next=1
+        ;;
+      -*)
+        ;;
+      *)
+        has_files=1
+        if [ ! -f "$arg" ]; then
+          use_bedrockc=0
+        else
+          lang="$(detect_file_lang "$arg" || true)"
+          case "$lang" in
+            bedrock|db/*|actor)
+              ;;
+            *)
+              use_bedrockc=0
+              ;;
+          esac
+        fi
+        ;;
+    esac
+  done
+  [ "$has_files" -eq 1 ] && [ "$use_bedrockc" -eq 1 ]
+}
+
 case "${1:-}" in
   test)
     shift
     ensure_bedrockc
+    if should_route_test_to_bedrockc "$@"; then
+      exec "$BEDROCKC" test "$@"
+    fi
     RACKET="${RACKET:-/opt/homebrew/bin/racket}"
     if ! command -v "$RACKET" >/dev/null 2>&1; then
       RACKET="$(command -v racket)"

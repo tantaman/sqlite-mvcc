@@ -411,11 +411,14 @@
       (append-map (lambda (r) (list #'#:requires r)) reqs-stxs))
     (define ens-clauses
       (append-map (lambda (e) (list #'#:ensures e)) enss-stxs))
+    (define ns-clauses
+      (if deterministic? (list #'#:no-suspend) '()))
 
     (syntax-property
      (quasisyntax/loc stx
        (define-fn (#,name-id #,@hdr-prefix #,@param-stxs) -> #,ret-stx
          #:effects (#,@effects-stxs)
+         #,@ns-clauses
          #,@req-clauses
          #,@ens-clauses
          #,final-body))
@@ -569,18 +572,22 @@
                            (syntax-local-introduce final-id)))
 
     (define def-struct-id (datum->syntax name-id 'define-struct))
+    (define ns-clauses (if det? (list #'#:no-suspend) '()))
     (quasisyntax/loc stx
       (begin
         (#,def-struct-id #,state-id #:layout c
           #,@ordered-fields)
         (define-fn (#,init-id) -> #,state-id
           #:effects (#,@effs)
+          #,@ns-clauses
           (#,state-id #,@ordered-inits))
         (define-fn (#,step-id #,step-st-param #,@step-val-params) -> Unit
           #:effects (#,@effs)
+          #,@ns-clauses
           #,@step-body-stxs)
         (define-fn (#,final-id #,final-st-param) -> #,final-ret-stx
           #:effects (#,@effs)
+          #,@ns-clauses
           #,@final-body-stxs)))))
 
 ;; ============================================================================

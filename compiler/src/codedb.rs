@@ -742,9 +742,14 @@ fn walk_expr_signals(
         | ExprKind::Unit
         | ExprKind::SizeOf(_)
         | ExprKind::StructMakeNamed { .. }
+        | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
         | ExprKind::StaticRef { .. }
         | ExprKind::TlsGet { .. } => {}
         ExprKind::TlsSet { val, .. } => walk_expr_signals(val, cur_rel_mod, repo_root, sig),
+        ExprKind::DestructStruct { target, body, .. } => {
+            walk_expr_signals(target, cur_rel_mod, repo_root, sig);
+            walk_expr_signals(body, cur_rel_mod, repo_root, sig);
+        }
         ExprKind::Let { bindings, body, .. } => {
             for b in bindings {
                 walk_expr_signals(&b.init, cur_rel_mod, repo_root, sig);
@@ -921,7 +926,7 @@ fn walk_expr_signals(
         }
         ExprKind::Break { expr, .. } => walk_expr_signals(expr, cur_rel_mod, repo_root, sig),
         ExprKind::Perform { eff_ref, args } => {
-            sig.effects_performed.insert(eff_ref.name.clone());
+            sig.effects_performed.insert(eff_ref.name.to_string());
             sig.calls
                 .insert(resolve_kref_qname(eff_ref, cur_rel_mod, repo_root));
             for a in args {
@@ -1256,7 +1261,7 @@ fn strip_sexpr_locs(s: &SExpr) -> String {
             "({})",
             xs.iter().map(strip_sexpr_locs).collect::<Vec<_>>().join(" ")
         ),
-        SExprKind::Symbol(x) => x.clone(),
+        SExprKind::Symbol(x) | SExprKind::ResolvedSym(x, _) => x.clone(),
         SExprKind::Keyword(k) => format!("#:{}", k),
         SExprKind::Int(n) => n.to_string(),
         SExprKind::Float(f) => format!("{:e}", f),

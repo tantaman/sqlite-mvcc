@@ -14,9 +14,17 @@
 ;; Expands all top-level and expression-level Racket macros in each <file.rkt> and
 ;; prints a clean, macro-free, hygienically renamed `#lang bedrock` module to
 ;; stdout — WITHOUT running `check-module`, Z3, or the Racket reference model.
+;;
+;; Imported modules stay compiled between runs (see `expand-stub-cache.rkt`), unless
+;; `BEDROCK_EXPAND_STUB_CACHE=0`.
 
 (require racket/path
-         syntax/modread)
+         syntax/modread
+         "expand-stub-cache.rkt")
+
+(define stubs
+  (and (not (equal? (getenv "BEDROCK_EXPAND_STUB_CACHE") "0"))
+       (make-stub-cache)))
 
 (define (expand-one! raw-path)
   (define canon-path (simplify-path (path->complete-path (string->path raw-path))))
@@ -36,10 +44,25 @@
     (eprintf "expand-to-core: empty file ~a\n" canon-str)
     (exit 1))
 
-  (define ns (make-base-namespace))
-  (parameterize ([current-namespace ns]
-                 [current-load-relative-directory mod-dir])
-    (void (expand stx))))
+  ;; Expanding the module prints it, so hold the output until expansion succeeds.
+  (define (expand-to-string)
+    (define out (open-output-string))
+    (parameterize ([current-namespace (make-base-namespace)]
+                   [current-load-relative-directory mod-dir]
+                   [current-output-port out])
+      (void (expand stx)))
+    (get-output-string out))
+
+  (define expanded
+    (if stubs
+        ;; Mistakes in the program are syntax or read errors. Report those as they are, but
+        ;; retry any other failure without the cache in case a stub caused it.
+        (with-handlers ([(lambda (e)
+                           (and (exn:fail? e) (not (exn:fail:syntax? e)) (not (exn:fail:read? e))))
+                         (lambda (_) (expand-to-string))])
+          (call-with-stub-cache stubs canon-path expand-to-string))
+        (expand-to-string)))
+  (void (write-string expanded)))
 
 (define (main)
   (define args (vector->list (current-command-line-arguments)))

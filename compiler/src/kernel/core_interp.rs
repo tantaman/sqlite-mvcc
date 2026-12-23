@@ -46,6 +46,14 @@ pub enum InterpResult {
     Trap(String),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InterpStats {
+    pub heap_allocs: u64,
+    pub heap_frees: u64,
+    pub heap_bytes: u64,
+    pub live_heap_allocs: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct InterpOptions {
     pub step_limit: usize,
@@ -219,6 +227,15 @@ impl<'a> InterpSession<'a> {
         Ok(self.interp.mem.blocks[idx].data[off..off + len].to_vec())
     }
 
+    pub fn stats(&self) -> InterpStats {
+        InterpStats {
+            heap_allocs: self.interp.mem.heap_allocs,
+            heap_frees: self.interp.mem.heap_frees,
+            heap_bytes: self.interp.mem.heap_bytes,
+            live_heap_allocs: self.interp.mem.live_heap_allocs,
+        }
+    }
+
     pub fn call(&mut self, entry_fn: &str, args: &[InterpVal]) -> Result<InterpResult, String> {
         self.interp.steps_remaining = self.interp.opts.step_limit;
         self.interp.call_depth = 0;
@@ -245,6 +262,20 @@ pub fn interp_core_prog(
 ) -> Result<InterpResult, String> {
     let mut sess = InterpSession::new(prog, opts)?;
     sess.call(entry_fn, args)
+}
+
+/// Execute `entry_fn` in `prog` with `args` under `opts`, returning both the
+/// result and exact heap allocation statistics (excluding stack/scoped slots).
+pub fn interp_core_prog_with_stats(
+    prog: &CoreProg,
+    entry_fn: &str,
+    args: &[InterpVal],
+    opts: &InterpOptions,
+) -> Result<(InterpResult, InterpStats), String> {
+    let mut sess = InterpSession::new(prog, opts)?;
+    let res = sess.call(entry_fn, args)?;
+    let stats = sess.stats();
+    Ok((res, stats))
 }
 
 // ============================================================================
@@ -493,6 +524,10 @@ struct InterpMem {
     in_fiber_depth: usize,
     next_sync_id: i64,
     mpsc_queues: HashMap<u64, VecDeque<u64>>,
+    heap_allocs: u64,
+    heap_frees: u64,
+    heap_bytes: u64,
+    live_heap_allocs: u64,
 }
 
 impl InterpMem {
@@ -512,7 +547,24 @@ impl InterpMem {
             in_fiber_depth: 0,
             next_sync_id: 1,
             mpsc_queues: HashMap::new(),
+            heap_allocs: 0,
+            heap_frees: 0,
+            heap_bytes: 0,
+            live_heap_allocs: 0,
         }
+    }
+
+    #[inline]
+    fn record_heap_alloc(&mut self, bytes: u64) {
+        self.heap_allocs = self.heap_allocs.saturating_add(1);
+        self.heap_bytes = self.heap_bytes.saturating_add(bytes);
+        self.live_heap_allocs = self.live_heap_allocs.saturating_add(1);
+    }
+
+    #[inline]
+    fn record_heap_free(&mut self) {
+        self.heap_frees = self.heap_frees.saturating_add(1);
+        self.live_heap_allocs = self.live_heap_allocs.saturating_sub(1);
     }
 
     #[inline]
@@ -2953,6 +3005,7 @@ impl<'a> Interpreter<'a> {
         }
         call_res?;
         self.mem.free_block(env_ptr)?;
+        self.mem.record_heap_free();
         Ok(())
     }
 
@@ -3007,12 +3060,38 @@ impl<'a> Interpreter<'a> {
         };
 
         match fn_name {
+            // -- Allocation stats hooks (for test/property runner) --
+            "bedrock_alloc_stats_reset" => {
+                check_arity(0)?;
+                self.mem.heap_allocs = 0;
+                self.mem.heap_frees = 0;
+                self.mem.heap_bytes = 0;
+                self.mem.live_heap_allocs = 0;
+                Ok(InterpVal::Void)
+            }
+            "bedrock_alloc_stats_count" => {
+                check_arity(0)?;
+                Ok(InterpVal::Int(self.mem.heap_allocs as i128, CoreType::I64))
+            }
+            "bedrock_alloc_stats_bytes" => {
+                check_arity(0)?;
+                Ok(InterpVal::Int(self.mem.heap_bytes as i128, CoreType::I64))
+            }
+            "bedrock_alloc_stats_live" => {
+                check_arity(0)?;
+                Ok(InterpVal::Int(
+                    self.mem.live_heap_allocs as i128,
+                    CoreType::I64,
+                ))
+            }
+
             // -- Heap allocation --
             "bedrock_alloc" | "bedrock_alloc_uninit" | "bedrock_alloc_zeroed" => {
                 check_arity(2)?;
                 let sz = int_to_usize_checked(extract_int(&args[0])?, fn_name)?;
                 let al = int_to_usize_checked(extract_int(&args[1])?, fn_name)?;
                 let p = self.mem.alloc_block(sz, al, true)?;
+                self.mem.record_heap_alloc(sz.max(1) as u64);
                 Ok(InterpVal::Ptr(p))
             }
             "bedrock_try_alloc" => {
@@ -3034,7 +3113,10 @@ impl<'a> Interpreter<'a> {
                     }
                 };
                 match self.mem.alloc_block(sz, al as usize, true) {
-                    Ok(p) => Ok(InterpVal::Ptr(p)),
+                    Ok(p) => {
+                        self.mem.record_heap_alloc(sz.max(1) as u64);
+                        Ok(InterpVal::Ptr(p))
+                    }
                     Err(_) => Ok(InterpVal::Ptr(0)),
                 }
             }
@@ -3046,6 +3128,7 @@ impl<'a> Interpreter<'a> {
                 let al = int_to_usize_checked(extract_int(&args[3])?, fn_name)?;
                 if ptr == 0 {
                     let p = self.mem.alloc_block(new_sz, al, true)?;
+                    self.mem.record_heap_alloc(new_sz.max(1) as u64);
                     return Ok(InterpVal::Ptr(p));
                 }
                 let Some(&idx) = self.mem.base_index.get(&ptr) else {
@@ -3073,12 +3156,17 @@ impl<'a> Interpreter<'a> {
                     self.mem.write_bytes(new_ptr, &bs)?;
                 }
                 self.mem.free_block(ptr)?;
+                self.mem.record_heap_alloc(new_sz.max(1) as u64);
+                self.mem.record_heap_free();
                 Ok(InterpVal::Ptr(new_ptr))
             }
             "bedrock_free" => {
                 check_arity(1)?;
                 let ptr = extract_ptr(&args[0])?;
                 self.mem.free_block(ptr)?;
+                if ptr != 0 {
+                    self.mem.record_heap_free();
+                }
                 Ok(InterpVal::Void)
             }
 
@@ -3087,6 +3175,7 @@ impl<'a> Interpreter<'a> {
                 check_arity(0)?;
                 let handle = self.mem.alloc_block(8, 8, true)?;
                 self.mem.arenas.insert(handle, Vec::new());
+                self.mem.record_heap_alloc(4096);
                 Ok(InterpVal::Ptr(handle))
             }
             "bedrock_arena_alloc" | "bedrock_arena_alloc_uninit" => {
@@ -3131,6 +3220,7 @@ impl<'a> Interpreter<'a> {
                     self.mem.free_block(p)?;
                 }
                 self.mem.free_block(arena)?;
+                self.mem.record_heap_free();
                 Ok(InterpVal::Void)
             }
 
@@ -3154,6 +3244,7 @@ impl<'a> Interpreter<'a> {
                 };
                 let p = self.mem.alloc_block(sz, al, true)?;
                 self.mem.shared_rc.insert(p, 1);
+                self.mem.record_heap_alloc(sz.max(1) as u64);
                 Ok(InterpVal::Ptr(p))
             }
             "bedrock_shared_inc" => {
@@ -3205,6 +3296,7 @@ impl<'a> Interpreter<'a> {
                         )?;
                     } else {
                         self.mem.free_block(p)?;
+                        self.mem.record_heap_free();
                     }
                 }
                 if ret_type == CoreType::Void {
@@ -3229,6 +3321,9 @@ impl<'a> Interpreter<'a> {
                 let p = extract_ptr(&args[0])?;
                 self.mem.shared_rc.remove(&p);
                 self.mem.free_block(p)?;
+                if p != 0 {
+                    self.mem.record_heap_free();
+                }
                 Ok(InterpVal::Void)
             }
 
@@ -3316,6 +3411,7 @@ impl<'a> Interpreter<'a> {
                 let sz = int_to_usize_checked(extract_int(&args[0])?, fn_name)?;
                 let al = int_to_usize_checked(extract_int(&args[1])?, fn_name)?;
                 let p = self.mem.alloc_block(sz.max(1), al.max(16), true)?;
+                self.mem.record_heap_alloc(sz.max(1) as u64);
                 Ok(InterpVal::Ptr(p))
             }
             "bedrock_actor_post" => {
@@ -3409,6 +3505,7 @@ impl<'a> Interpreter<'a> {
                 let arg_addr = extract_ptr(&args[1])?;
                 let h = self.mem.alloc_block(8, 8, true)?;
                 self.mem.fibers.insert(h, (fn_addr, arg_addr, false));
+                self.mem.record_heap_alloc(8);
                 Ok(InterpVal::Ptr(h))
             }
             "bedrock_fiber_reset" => {
@@ -3427,6 +3524,7 @@ impl<'a> Interpreter<'a> {
                 if h != 0 {
                     self.mem.fibers.remove(&h);
                     let _ = self.mem.free_block(h);
+                    self.mem.record_heap_free();
                 }
                 Ok(InterpVal::Void)
             }
@@ -3479,6 +3577,7 @@ impl<'a> Interpreter<'a> {
                 let id = self.mem.next_sync_id;
                 self.mem.next_sync_id += 1;
                 self.mem.mutexes.insert(id, false);
+                self.mem.record_heap_alloc(64);
                 Ok(InterpVal::Int(id as i128, CoreType::I64))
             }
             "bedrock_mutex_free" => {
@@ -3486,6 +3585,7 @@ impl<'a> Interpreter<'a> {
                 let h = to_signed(64, extract_int(&args[0])?) as i64;
                 if h != 0 {
                     self.mem.mutexes.remove(&h);
+                    self.mem.record_heap_free();
                 }
                 Ok(InterpVal::Void)
             }
@@ -3532,10 +3632,18 @@ impl<'a> Interpreter<'a> {
                 check_arity(0)?;
                 let id = self.mem.next_sync_id;
                 self.mem.next_sync_id += 1;
+                self.mem.record_heap_alloc(64);
                 Ok(InterpVal::Int(id as i128, CoreType::I64))
             }
-            "bedrock_cond_free"
-            | "bedrock_cond_wait"
+            "bedrock_cond_free" => {
+                check_arity(1)?;
+                let h = to_signed(64, extract_int(&args[0])?) as i64;
+                if h != 0 {
+                    self.mem.record_heap_free();
+                }
+                Ok(InterpVal::Void)
+            }
+            "bedrock_cond_wait"
             | "bedrock_cond_signal"
             | "bedrock_cond_broadcast" => Ok(InterpVal::Void),
             "bedrock_cond_timedwait_ns" => Ok(InterpVal::Int(0, CoreType::I32)),
@@ -3544,6 +3652,7 @@ impl<'a> Interpreter<'a> {
                 let id = self.mem.next_sync_id;
                 self.mem.next_sync_id += 1;
                 self.mem.rmutexes.insert(id, 0);
+                self.mem.record_heap_alloc(64);
                 Ok(InterpVal::Int(id as i128, CoreType::I64))
             }
             "bedrock_rmutex_free" => {
@@ -3551,6 +3660,7 @@ impl<'a> Interpreter<'a> {
                 let h = to_signed(64, extract_int(&args[0])?) as i64;
                 if h != 0 {
                     self.mem.rmutexes.remove(&h);
+                    self.mem.record_heap_free();
                 }
                 Ok(InterpVal::Void)
             }
@@ -3594,6 +3704,7 @@ impl<'a> Interpreter<'a> {
                 let id = self.mem.next_sync_id;
                 self.mem.next_sync_id += 1;
                 self.mem.rwlocks.insert(id, 0);
+                self.mem.record_heap_alloc(64);
                 Ok(InterpVal::Int(id as i128, CoreType::I64))
             }
             "bedrock_rwlock_free" => {
@@ -3601,6 +3712,7 @@ impl<'a> Interpreter<'a> {
                 let h = to_signed(64, extract_int(&args[0])?) as i64;
                 if h != 0 {
                     self.mem.rwlocks.remove(&h);
+                    self.mem.record_heap_free();
                 }
                 Ok(InterpVal::Void)
             }
@@ -3692,6 +3804,7 @@ impl<'a> Interpreter<'a> {
                 check_arity(0)?;
                 let h = self.mem.alloc_block(8, 8, true)?;
                 self.mem.mpsc_queues.insert(h, VecDeque::new());
+                self.mem.record_heap_alloc(8);
                 Ok(InterpVal::Ptr(h))
             }
             "bedrock_mpsc_push" => {
@@ -3729,6 +3842,7 @@ impl<'a> Interpreter<'a> {
                         )));
                     }
                     self.mem.free_block(q)?;
+                    self.mem.record_heap_free();
                 }
                 Ok(InterpVal::Void)
             }

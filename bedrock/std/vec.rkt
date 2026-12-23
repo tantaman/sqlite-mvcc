@@ -9,7 +9,8 @@
 ;; borrows (`vec-with-ref`, `vec-with-mut`, `vec-with-slice`, `vec-with-mut-slice`),
 ;; and move-safe extraction (`vec-pop!`, `vec-replace!`).
 
-(require bedrock/unsafe)
+(require bedrock/unsafe
+         bedrock/std/option)
 
 (provide Vec
          BoxedSlice
@@ -21,6 +22,8 @@
          boxed-slice-mut-view
          boxed-slice-at
          boxed-slice-at-mut
+         boxed-slice-get
+         boxed-slice-get-mut
          VecOutOfBounds
          VecOpt
          VecNone
@@ -52,6 +55,8 @@
          vec-mut-slice
          vec-at
          vec-at-mut
+         vec-get
+         vec-get-mut
          vec-repeat-u8
          vec-append-slice-u8!
          vec-append-slice-u8-nul!
@@ -64,6 +69,8 @@
          ctrl-buckets-prefetch
          ctrl-buckets-val-at
          ctrl-buckets-val-at-mut
+         ctrl-buckets-val-get
+         ctrl-buckets-val-get-mut
          ctrl-buckets-with-key
          ctrl-buckets-with-kv
          ctrl-buckets-with-kv-mut
@@ -546,6 +553,54 @@
               (yield elem))))
         (perform VecOutOfBounds))))
 
+;; Bounds-checked non-CPS immutable borrow of element `idx` (8-byte niche Option).
+(define-fn (vec-get #:forall (T) [v : (Ref (Vec T))] [idx : u64]) -> (Option (Ref T))
+  #:from (v)
+  #:inline always
+  (let ([n (field v len)])
+    (if (< idx n)
+        (unsafe
+          (let ([s (slice-from-raw-parts (field v ptr) n)])
+            (let-view ([elem (slice-at s idx)])
+              (Some elem))))
+        (None))))
+
+;; Bounds-checked non-CPS mutable borrow of element `idx` (8-byte niche Option).
+(define-fn (vec-get-mut #:forall (T) [v : (Mut (Vec T))] [idx : u64]) -> (Option (Mut T))
+  #:from (v)
+  #:inline always
+  (let ([n (field v len)])
+    (if (< idx n)
+        (unsafe
+          (let ([s (slice-from-raw-parts (field v ptr) n)])
+            (let-view #:mut ([elem (slice-at s idx)])
+              (Some elem))))
+        (None))))
+
+;; Bounds-checked non-CPS immutable borrow of BoxedSlice element `idx`.
+(define-fn (boxed-slice-get #:forall (T) [v : (Ref (BoxedSlice T))] [idx : u64]) -> (Option (Ref T))
+  #:from (v)
+  #:inline always
+  (let ([n (field v len)])
+    (if (< idx n)
+        (unsafe
+          (let ([s (slice-from-raw-parts (field v ptr) n)])
+            (let-view ([elem (slice-at s idx)])
+              (Some elem))))
+        (None))))
+
+;; Bounds-checked non-CPS mutable borrow of BoxedSlice element `idx`.
+(define-fn (boxed-slice-get-mut #:forall (T) [v : (Mut (BoxedSlice T))] [idx : u64]) -> (Option (Mut T))
+  #:from (v)
+  #:inline always
+  (let ([n (field v len)])
+    (if (< idx n)
+        (unsafe
+          (let ([s (slice-from-raw-parts (field v ptr) n)])
+            (let-view #:mut ([elem (slice-at s idx)])
+              (Some elem))))
+        (None))))
+
 ;; ============================================================================
 ;; Control-Byte Indexed Uninitialized Bucket Table (`CtrlBuckets<K, V>`)
 ;; ============================================================================
@@ -693,6 +748,32 @@
                              [v    (maybe-uninit-deref vmu)])
               (yield v))))
         (perform VecOutOfBounds))))
+
+(define-fn (ctrl-buckets-val-get #:forall (K V) [cb : (Ref (CtrlBuckets K V))] [idx : u64]) -> (Option (Ref V))
+  #:from (cb)
+  #:inline always
+  (let ([cap (field cb cap)])
+    (if (and (< idx cap) (>= (ctrl-byte-at cb idx) #x80))
+        (unsafe
+          (let ([ds (slice-from-raw-parts (field cb data) cap)])
+            (let-view ([slot (slice-at ds idx)]
+                       [vmu  (field slot val)]
+                       [v    (maybe-uninit-deref vmu)])
+              (Some v))))
+        (None))))
+
+(define-fn (ctrl-buckets-val-get-mut #:forall (K V) [cb : (Mut (CtrlBuckets K V))] [idx : u64]) -> (Option (Mut V))
+  #:from (cb)
+  #:inline always
+  (let ([cap (field cb cap)])
+    (if (and (< idx cap) (>= (ctrl-byte-at cb idx) #x80))
+        (unsafe
+          (let ([ds (slice-from-raw-parts (field cb data) cap)])
+            (let-view #:mut ([slot (slice-at ds idx)]
+                             [vmu  (field slot val)]
+                             [v    (maybe-uninit-deref vmu)])
+              (Some v))))
+        (None))))
 
 (define-fn (ctrl-buckets-with-key #:forall (K V R)
                                   [cb : (Ref (CtrlBuckets K V))]

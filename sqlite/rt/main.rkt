@@ -5,6 +5,93 @@
   (deps bedrock/std sqlite/common sqlite/s3 sqlite/json sqlite/format sqlite/grammar sqlite/storage sqlite/search sqlite/ext sqlite/runtime sqlite/sql-core sqlite/sql-rows sqlite/sql-search sqlite/sql-plan sqlite/sql-exec sqlite/sql-write sqlite/sql-branch sqlite/sql-repl)
   (cone-excludes sqlite/ext-abi sqlite daemon)
   (unsafe (allow "rt-ffi.rkt" "sql-library.rkt" "sql-worker.rkt"))
+  (effects (allow
+    AggAnalyzeCountIdx AggBaseCount AggBaseFallback AggBindIndexBounds AggBoundLeaf
+    AggCheckUdfMatch AggCteFallback AggDetectSearch AggHasUdf AggIdxScanBlocks AggImportMembers AggIndexStats
+    AggOuterHasCol AggPrepareBound AggRecordConjunct AggResolveColFast AggRunCountedSkip
+    AggRunKeys AggRunProduct AggRunRange AggRunRecords AggRunSkip AggRunTableReduction AggSetError
+    AggregatePrefix BackupBeginDest BackupCommitDest BackupCopyRows BackupDdl BackupDestErrmsg
+    BaseEmit BoundValue BrApplyRowOp BrCommitLock BrEvalArgText BrExecSql BrGetDbErrmsg
+    BrReloadCatalog BrWallMs CacheMiss CheckScalar CheckViolation CommitBatchBeginApply
+    CommitBatchPublish CommitDdlCowOnce CommitDdlPublish CommitHasObjMiss CommitIoTakeErr
+    CommitLockSlot CommitNotifyObj CommitObjLockSlot CommitOrderLess CommitSingleFast
+    CommitSlotInfo Conflict CorrResolveFrom CorrTableHasCol Corrupt CpBatchOp CpCommitSideOp
+    CpEvalBoundExpr CpLookupColumn CpLookupKColumn CteCheckInterrupt CteCollation CteDropDirect
+    CteEnqueueScope CteEvalLimitOffset CteExecCore CtePrepareDirect CtePriority CteRunDirect
+    CteScopeBegin CteScopeClearView CteScopePop CteScopePublish CteScopePush CteScopeSetView
+    CteSetAllowHoist CteSetEarlyStop CteSetError CteSortCompound DdlBackfillVirtualCol
+    DdlBridgeAddCheck DdlBridgeAddSource DdlBridgeAlterDeps DdlBridgeCheckDropColChecks
+    DdlBridgeCheckDropColLocal DdlBridgeCheckDropColParentFk DdlBridgeCreateIndex
+    DdlBridgeCreateTable DdlBridgeDropCascadeTrigs DdlBridgeDropCollectIndexes DdlBridgeDropDef
+    DdlBridgeDropIndex DdlBridgeDropTable DdlBridgeDropTableFk DdlBridgeEnumAlter
+    DdlBridgeEnumColMask DdlBridgeEnumCreate DdlBridgeEnumDropCat DdlBridgeEnumDropDep
+    DdlBridgeEnumDropStage DdlBridgeEnumFind DdlBridgeEnumRewriteDefaults DdlBridgeEnumRewriteRows
+    DdlBridgeMatIntPk DdlBridgeMissingColl DdlBridgePutDef DdlBridgeRebuildAutoindexes
+    DdlBridgeRebuildIndexes DdlBridgeRekeyIntPk DdlBridgeReplStage DdlBridgeRewriteAlterCol
+    DdlBridgeRewriteDropCol DdlBridgeSchemaCopy DdlBridgeUpdateTable DdlBridgeValidateRows
+    DdlCatClone DdlCatFindIndex DdlCatFindTable DdlCatFindTrigger DdlCatFindView
+    DdlCatFindViewSlot DdlCatRelease DdlCatSetTable DdlCatTableAt DdlCatTableCount DdlCheckFkView
+    DdlEvalChecks DdlEvalGenCols DdlEvalUsing DdlMissingCollation DdlOp DdlParseTable
+    DdlReleaseTable DdlResolve DdlSetError DdlSetTableId DdlStagePopIndex DdlTempFindTable
+    DdlTempFindView DdlTmColMeta DdlTmColUniqDiff DdlTmFindCol DdlTmInfo DiskIO DmlAllocScopeId
+    DmlCatRelease DmlCatRetain DmlCheckInterrupt DmlCheckPageErr DmlCoerceRichCol
+    DmlEvalDefaultExpr DmlEvalGenExpr DmlEvalGenExprCells DmlEvalRowExpr DmlEvalRowWhere
+    DmlEvalTableChecks DmlExecSelect DmlFindSeqTid DmlFireTriggers DmlFkHasChildRefs DmlFkLookup
+    DmlFkParentActions DmlGetErr DmlHasTriggers DmlNonBtreeDelete DmlNonBtreeInsert DmlReplTag
+    DmlScanTable DmlSetError DmlSetHasDeferredFk DmlSetLastInsertRowid DmlStageValues
+    DmlTryInsertSelectSrc DmlUpdateAssign DmlUpdateHook DmlUpsertAssign DmlUpsertTargetWhere
+    DmlUpsertUpdateWhere EmitKvSpan EmitValSpan EstTableCols EvSubqEvalLhs EvSubqExecSelect
+    EvSubqExistsProbe EvSubqInCache EvSubqScalarEarlyStop EvSubqScalarHoist EvSubqSetAff
+    EvalAggOrWin EvalCallSpecial EvalCallSpecial2 EvalResolveCol EvalSetError EvalSubq
+    ExAllocScopeId ExAnalyzePkIdx ExConstIntBound ExEvalOuterExpr ExEvalRowExpr ExEvalRowWhere
+    ExGetRow ExIdxFirst ExIdxKeysBatch ExIdxScanRowsOffset ExIndexFanout ExInitProjCols
+    ExOuterHasCol ExPreHoist ExSelectCorrelated ExSetError ExTableScanOffset ExtClockMillis
+    ExtLocalOffset HoistExecSubq HoistExistsFind HoistExistsPut HoistExprKey HoistGetErr
+    HoistInHas HoistInPutRows HoistScalarHas HoistScalarPut HoistSetError HoistSetSubqAff
+    IcCheckOneDb IcCheckRow IcResolveTable IcSetDbError IndexRows JoinCombine JoinEstimate
+    JoinFacts JoinFilter JoinIndex JoinKey JoinMerge JoinOrder JoinPrimary JoinProjected
+    JoinProjection JoinRemap JoinRows JoinScan KEmitKeySpan KEmitKvSpan LacksColumn MetaExpandView
+    MetaLookupTableCol MetaPushTableStar MetaResolve NoImplicitRowid OrderedEmit OrderedLimits
+    PlanHasUdf PlanHoisted PlanOuter PragmaDbIntOp PragmaDbList PragmaFkList PragmaIndexList
+    PragmaSearchInfo PragmaSetErr PragmaSpecial PragmaTableInfo PredicateId PrimaryInteger
+    PrimaryRows ProbeImport ProbeInfo PullOp QpDescribeSingle QpDetectSearchAt QpOpenBaseScan
+    QpPreHoist QpProbeSearchRel QpRunDpJoin QpTryMinmaxOrBestEst QpTryOrderedExplain ReadContinue
+    ReadIndexSample RecordAggregate RecordConjunct RecordWindow ReplAbortTx ReplAdminOp
+    ReplApplyDdl ReplApplyRow ReplBeginTx ReplCommitTx ReplReadApplied ReplTruncateTable
+    RichEnumFindByName RichEnumGetInfo RichEnumLookup ScanShadow ScopeColBind SeCheckInterrupt
+    SeEvalExpr SeIdxStats SearchCheckPageErr SearchDetectPredAt SearchEvalExpr SearchEvalPredArgAt
+    SearchEvalWhere SearchFuncRunFts SearchFuncRunVec SearchGetRow SearchIndexMetaName
+    SearchLookupIndex SearchPredMaskAt SearchPrefetchRowids SearchPrefilterScore
+    SearchProbeRelPlan SearchRunFts SearchRunPrefilterScan SearchRunVec SearchRunVecRaw
+    SearchSetError SearchVecInfo SelAllocScopeId SelBoundLeaf SelCheckInterrupt SelCoreCleanup
+    SelCoreDpFinish SelCoreDpSetup SelCoreEmptySchema SelCoreFastPath SelCoreInitSrcs
+    SelCoreLoadSrc SelCorePushWhere SelCoreSeqFinish SelCoreSeqSetup SelDpEmptySchema SelDpEndStep
+    SelDpEvalDriveKey SelDpEvalResPair SelDpGetRow SelDpIdxScanOne SelDpPkMatchRow SelDpPrepStep
+    SelDpScanCand SelDpStreamHashScan SelEvalExpr SelEvalRemWhere SelEvalWhere SelExprMeta
+    SelGetErr SelRunPostBound SelSeqBindEquiOn SelSeqEvalHashKeys SelSeqEvalResOn SelSeqEvalTvf
+    SelSeqTakeRight SelSetError SelViewExecBody SelViewHasCycle SourceOuterType SpReleaseCat
+    SqlAggInterrupt SqlAuthorize SqlCollate SqlCollateSlices SqlFinalize SqlTempView SqliteFormat
+    StmtAnalyzeHas StmtCheckInterrupt StmtDmlBeginAuto StmtDmlBeginExplicit StmtDmlCheckIoErr
+    StmtDmlCommitAuto StmtDmlFinish StmtDmlFreeAutoTxs StmtDmlResolveTarget StmtDmlRetryCleanup
+    StmtDmlRollbackMarks StmtDmlRunBody StmtDmlSetErrFromEnv StmtExecDelegate StmtInvokeBusy
+    StmtReadBeginPin StmtReadExecRun StmtReadFinish StmtReadInitState StmtReadPipeCheck
+    StmtReadPipeRun StmtReadPostSeq StmtReadRetryPin StmtSetDbError StmtSyncCow StmtTxBegin
+    StmtTxOp StmtTxSpFind StmtTxSpIsImplicit StmtTxSpPopFrom StmtTxSpPush StmtTxSpRollbackAll
+    StmtVacuumOnce TableNotFound TableRows TriggerStatement TriggerSyntax TriggerWhen
+    VCompoundSrcWidth VJoinBindHash VJoinBindLookup VJoinBindNested VJoinChild VJoinUsingErr
+    VcBindOutput VcBindProj VcBuildTableCols VcCheckPageErr VcClearErr VcEvalOuterExpr VcExecSubq
+    VcExprMask VcFreeProj VcGetErr VcGroupFinish VcGroupLoose VcJoinBuildCols VcJoinCleanup
+    VcJoinEmpty VcJoinMasks VcJoinReset VcJoinRunStream VcJoinSetBase VcJoinSetSubq
+    VcMaterializeCore VcOpenBaseScan VcPreHoist VcProjMask VcProjOrderOk VcProjectJoin
+    VcResolveTable VcSetError VcTermPush VcTermReset VcTryLooseSkip VcTryOrderedOffset
+    VcTrySingleOrderScan WriteExpression WriteInterrupted XsAllocScopeId XsBoundLeaf
+    XsCheckInterrupt XsCmpExprAff XsEvalExpr XsEvalWhere XsGetPoint XsMarkIdxRowLookup
+    XsPipeCoerceBounds XsPipeDecodeStep XsSetError XsTxIdxCollect))
+  (import-c (allow
+    ("rt-ffi.rkt" "access" "getenv" "os_*" "sqlite_os_*" "sqlite_io_restore_page_err"
+                  "sqlite_obj_*" "bedrock_epoch_reclaim" "bedrock_set_wait_hook" "bedrock_rmutex_*")
+    ("sql-library.rkt" "malloc" "free" "memmove" "os_*")
+    ("sql-worker.rkt" "bedrock_set_yield_hook" "sqlite_obj_*")))
   (exports
     (from "rt-conn.rkt"
       rt-db-errmsg-ptr rt-db-errcode rt-db-extended-errcode rt-db-extended-result-codes!

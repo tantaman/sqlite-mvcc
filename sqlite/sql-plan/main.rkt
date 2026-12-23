@@ -5,6 +5,8 @@
   (deps bedrock/std sqlite/common sqlite/grammar sqlite/storage sqlite/runtime sqlite/sql-core sqlite/sql-rows)
   (cone-excludes sqlite/s3 sqlite/search sqlite/sql-search sqlite/sql-exec sqlite/sql-write sqlite/sql-branch sqlite/sql-repl sqlite/rt sqlite/ext-abi sqlite daemon)
   (unsafe none)
+  (effects (allow PlanColumn PlanHoisted PlanOuter ScopeColBind SqlCollate))
+  (import-c none)
   (exports
     (from "sql-plan-base.rkt"
       SqlBaseRequest SqlBasePlan BaseEmit sql-base! SCAN_MODE_COUNT)

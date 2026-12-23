@@ -36,8 +36,7 @@
 ;;   - `(with-mem-env env-var body ...)`
 ;;   - `(with-mem-file mf-var body ...)`
 
-(require (for-syntax racket/base)
-         bedrock/std/vec)
+(require bedrock/std/vec)
 
 (provide
  ;; Standard system effects
@@ -705,80 +704,53 @@
 ;; 6. Hygienic Bedrock Handler Macros
 ;; ============================================================================
 
-(define-syntax (with-fixed-clock stx)
-  (syntax-case stx ()
-    [(_ t-expr body0 body ...)
-     (syntax/loc stx
-       (handle (begin body0 body ...)
-         [(Clock) t-expr]))]))
+(define-syntax-rule (with-fixed-clock t-expr body0 body ...)
+  (handle (begin body0 body ...)
+    [(Clock) t-expr]))
 
-(define-syntax (with-fixed-clock-nanos stx)
-  (syntax-case stx ()
-    [(_ ns-expr body0 body ...)
-     (syntax/loc stx
-       (handle (begin body0 body ...)
-         [(ClockNanos) ns-expr]))]))
+(define-syntax-rule (with-fixed-clock-nanos ns-expr body0 body ...)
+  (handle (begin body0 body ...)
+    [(ClockNanos) ns-expr]))
 
-(define-syntax (with-step-clock stx)
-  (syntax-case stx ()
-    [(_ clk-var body0 body ...)
-     (syntax/loc stx
-       (handle (begin body0 body ...)
-         [(Clock) (step-clock-next! clk-var)]))]))
+(define-syntax-rule (with-step-clock clk-var body0 body ...)
+  (handle (begin body0 body ...)
+    [(Clock) (step-clock-next! clk-var)]))
 
-(define-syntax (with-fixed-random stx)
-  (syntax-case stx ()
-    [(_ val-expr body0 body ...)
-     (syntax/loc stx
-       (handle (begin body0 body ...)
-         [(Random) val-expr]))]))
+(define-syntax-rule (with-fixed-random val-expr body0 body ...)
+  (handle (begin body0 body ...)
+    [(Random) val-expr]))
 
-(define-syntax (with-seeded-random stx)
-  (syntax-case stx ()
-    [(_ rng-var body0 body ...)
-     (syntax/loc stx
-       (handle (begin body0 body ...)
-         [(Random) (seeded-rng-next! rng-var)]))]))
+(define-syntax-rule (with-seeded-random rng-var body0 body ...)
+  (handle (begin body0 body ...)
+    [(Random) (seeded-rng-next! rng-var)]))
 
-(define-syntax (with-empty-env stx)
-  (syntax-case stx ()
-    [(_ body0 body ...)
-     (syntax/loc stx
-       (handle (begin body0 body ...)
-         [(EnvGet _k _klen _out _cap) -1]))]))
+(define-syntax-rule (with-empty-env body0 body ...)
+  (handle (begin body0 body ...)
+    [(EnvGet _k _klen _out _cap) -1]))
 
-(define-syntax (with-mem-env stx)
-  (syntax-case stx ()
-    [(_ env-var body0 body ...)
-     (syntax/loc stx
-       (handle (begin body0 body ...)
-         [(EnvGet k klen out cap) (mem-env-get env-var k klen out cap)]))]))
+(define-syntax-rule (with-mem-env env-var body0 body ...)
+  (handle (begin body0 body ...)
+    [(EnvGet k klen out cap) (mem-env-get env-var k klen out cap)]))
 
-(define-syntax (with-mem-file stx)
-  (syntax-case stx ()
-    [(_ mf-var body0 body ...)
-     (syntax/loc stx
-       (handle (begin body0 body ...)
-         [(FsOpen _path _plen) (mem-file-open! mf-var)]
-         [(FsClose fd)         (mem-file-close! mf-var fd)]
-         [(FsPread _fd buf n off)  (mem-file-pread mf-var buf n off)]
-         [(FsPwrite _fd buf n off) (mem-file-pwrite! mf-var buf n off)]
-         [(FsFsync _fd)        (mem-file-fsync! mf-var)]
-         [(FsSize _fd)         (mem-file-size mf-var)]
-         [(FsTruncate _fd sz)  (mem-file-truncate! mf-var sz)]))]))
+(define-syntax-rule (with-mem-file mf-var body0 body ...)
+  (handle (begin body0 body ...)
+    [(FsOpen _path _plen) (mem-file-open! mf-var)]
+    [(FsClose fd)         (mem-file-close! mf-var fd)]
+    [(FsPread _fd buf n off)  (mem-file-pread mf-var buf n off)]
+    [(FsPwrite _fd buf n off) (mem-file-pwrite! mf-var buf n off)]
+    [(FsFsync _fd)        (mem-file-fsync! mf-var)]
+    [(FsSize _fd)         (mem-file-size mf-var)]
+    [(FsTruncate _fd sz)  (mem-file-truncate! mf-var sz)]))
 
-(define-syntax (with-mem-object-store stx)
-  (syntax-case stx ()
-    [(_ os-var body0 body ...)
-     (syntax/loc stx
-       (handle (begin body0 body ...)
-         [(ObjGetRange k klen off len out cap)
-          (mem-obj-store-get-range os-var k klen off len out cap)]
-         [(ObjGetHead k klen out dcap oet ecap oetlen)
-          (mem-obj-store-get-head os-var k klen out dcap oet ecap oetlen)]
-         [(ObjPut k klen data dlen)
-          (mem-obj-store-put! os-var k klen data dlen)]
-         [(ObjCasPut k klen exp elen data dlen oet ecap)
-          (mem-obj-store-cas-put! os-var k klen exp elen data dlen oet ecap)]
-         [(ObjDelete k klen)
-          (mem-obj-store-delete! os-var k klen)]))]))
+(define-syntax-rule (with-mem-object-store os-var body0 body ...)
+  (handle (begin body0 body ...)
+    [(ObjGetRange k klen off len out cap)
+     (mem-obj-store-get-range os-var k klen off len out cap)]
+    [(ObjGetHead k klen out dcap oet ecap oetlen)
+     (mem-obj-store-get-head os-var k klen out dcap oet ecap oetlen)]
+    [(ObjPut k klen data dlen)
+     (mem-obj-store-put! os-var k klen data dlen)]
+    [(ObjCasPut k klen exp elen data dlen oet ecap)
+     (mem-obj-store-cas-put! os-var k klen exp elen data dlen oet ecap)]
+    [(ObjDelete k klen)
+     (mem-obj-store-delete! os-var k klen)]))

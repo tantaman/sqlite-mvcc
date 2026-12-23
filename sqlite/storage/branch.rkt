@@ -13,6 +13,7 @@
 
 (require bedrock/std/vec
          bedrock/std/hashmap
+         bedrock/std/option
          bedrock/std/sync
          bedrock/std/bytes-sugar
          "../common/bytes.rkt"
@@ -148,27 +149,25 @@
                     (SomeRefKey (branch-format-head-rel-key uid) uid (bytes-clone ref-name))))))))
 
 (define-fn (br-uid-in-registry? [reg : (Ref BranchRegistry)] [uid : u64]) -> bool
-  (let ([in-b (with-view ([bs reg -> branches])
-                (vec-with-slice #:types (BranchEntry bool) bs
-                  (lambda ([s : (Ref (Slice BranchEntry n))] [n : u64])
-                    (loop ([i : u64 0]) #:invariant (<= i n)
-                      (cond
-                        [(= i n) #f]
-                        [(with-view ([e s -> (slice-at i)])
-                           (or (= (field e head-uid) uid)
-                               (= (field e base-uid) uid)))
-                         #t]
-                        [else (recur (+ i 1))])))))])
+  (let ([in-b (let-view ([bs (field reg branches)]
+                         [(s n) (vec-slice bs)])
+                (loop ([i : u64 0]) #:invariant (<= i n)
+                  (cond
+                    [(= i n) #f]
+                    [(with-view ([e s -> (slice-at i)])
+                       (or (= (field e head-uid) uid)
+                           (= (field e base-uid) uid)))
+                     #t]
+                    [else (recur (+ i 1))])))])
     (if in-b
         #t
-        (with-view ([ss reg -> snapshots])
-          (vec-with-slice #:types (SnapshotEntry bool) ss
-            (lambda ([s : (Ref (Slice SnapshotEntry n))] [n : u64])
-              (loop ([i : u64 0]) #:invariant (<= i n)
-                (cond
-                  [(= i n) #f]
-                  [(= (with-view ([e s -> (slice-at i)]) (field e snap-uid)) uid) #t]
-                  [else (recur (+ i 1))]))))))))
+        (let-view ([ss (field reg snapshots)]
+                   [(s n) (vec-slice ss)])
+          (loop ([i : u64 0]) #:invariant (<= i n)
+            (cond
+              [(= i n) #f]
+              [(= (with-view ([e s -> (slice-at i)]) (field e snap-uid)) uid) #t]
+              [else (recur (+ i 1))]))))))
 
 (define-fn (br-alloc-uid [reg : (Ref BranchRegistry)]) -> u64
   (loop ([try : u64 0]) #:invariant (<= try 16)
@@ -179,7 +178,7 @@
 
 (define-fn (br-load-reg-or-empty [cp : (Ref CowPager)]
                                  [out-etag : (Mut Bytes)]) -> BranchRegistry
-  #:effects (DiskIO Corrupt SuspendWait)
+  #:effects (DiskIO Corrupt)
   (match (cow-pager-load-registry cp)
     [(NoBranchReg)
      (bytes-clear! out-etag)
@@ -203,69 +202,64 @@
 
 (define-fn (br-seg-list-to-map! [segs : (Ref (Vec CowFreedPage))]
                                 [live : (Mut (HashMap u64 u64))]) -> Unit
-  (vec-with-slice #:types (CowFreedPage Unit) segs
-    (lambda ([s : (Ref (Slice CowFreedPage n))] [n : u64])
-      (for-index ([i n])
-        (let ([sid (with-view ([e s -> (slice-at i)]) (field e pid))])
-          (when (> sid 0)
-            (br-u64set-insert! live sid)))))))
+  (let-view ([(s n) (vec-slice segs)])
+    (for-index ([i n])
+      (let ([sid (with-view ([e s -> (slice-at i)]) (field e pid))])
+        (when (> sid 0)
+          (br-u64set-insert! live sid))))))
 
 (define-fn (br-retire-seg-list! [reg : (Mut BranchRegistry)]
                                 [segs : (Ref (Vec CowFreedPage))]
                                 [now-ms : u64]) -> Unit
-  (vec-with-slice #:types (CowFreedPage Unit) segs
-    (lambda ([s : (Ref (Slice CowFreedPage n))] [n : u64])
-      (for-index ([i n])
-        (let ([sid (with-view ([e s -> (slice-at i)]) (field e pid))])
-          (when (> sid 0)
-            (branch-registry-add-retired-seg! reg sid now-ms)))))))
+  (let-view ([(s n) (vec-slice segs)])
+    (for-index ([i n])
+      (let ([sid (with-view ([e s -> (slice-at i)]) (field e pid))])
+        (when (> sid 0)
+          (branch-registry-add-retired-seg! reg sid now-ms))))))
 
 (define-fn (br-retire-seg-diff! [target-segs : (Ref (Vec CowFreedPage))]
                                 [keep-segs : (Ref (Vec CowFreedPage))]
                                 [out : (Mut (Vec u64))]) -> Unit
   (let ([keep-map (hashmap-new #:types (u64 u64))])
     (br-seg-list-to-map! keep-segs keep-map)
-    (vec-with-slice #:types (CowFreedPage Unit) target-segs
-      (lambda ([s : (Ref (Slice CowFreedPage n))] [n : u64])
-        (for-index ([i n])
-          (let ([sid (with-view ([e s -> (slice-at i)]) (field e pid))])
-            (when (and (> sid 0) (not (br-u64set-contains? keep-map sid)))
-              (vec-push! out sid))))))))
+    (let-view ([(s n) (vec-slice target-segs)])
+      (for-index ([i n])
+        (let ([sid (with-view ([e s -> (slice-at i)]) (field e pid))])
+          (when (and (> sid 0) (not (br-u64set-contains? keep-map sid)))
+            (vec-push! out sid)))))))
 
 ;; Filter helpers to remove one entry by index from Vecs (preserving order).
 (define-fn (br-branches-remove-idx [src : (Ref (Vec BranchEntry))] [drop-i : u64]) -> (Vec BranchEntry)
   (let* ([n   (vec-len src)]
          [out (vec-with-cap #:types (BranchEntry) (if (> n 0) (- n 1) 0))])
-    (vec-with-slice #:types (BranchEntry Unit) src
-      (lambda ([s : (Ref (Slice BranchEntry slen))] [slen : u64])
-        (for-index ([i slen])
-          (when (!= i drop-i)
-            (let-view ([e (slice-at s i)])
-              (with-view ([nm e -> name] [pn e -> parent-name])
-                (vec-push! out (BranchEntry (bytes-clone nm)
-                                            (field e head-uid)
-                                            (bytes-clone pn)
-                                            (field e parent-is-snap)
-                                            (field e fork-txid)
-                                            (field e created-at-ms)
-                                            (field e base-uid)
-                                            (field e expires-at-ms)))))))))
+    (let-view ([(s slen) (vec-slice src)])
+      (for-index ([i slen])
+        (when (!= i drop-i)
+          (let-view ([e (slice-at s i)])
+            (with-view ([nm e -> name] [pn e -> parent-name])
+              (vec-push! out (BranchEntry (bytes-clone nm)
+                                          (field e head-uid)
+                                          (bytes-clone pn)
+                                          (field e parent-is-snap)
+                                          (field e fork-txid)
+                                          (field e created-at-ms)
+                                          (field e base-uid)
+                                          (field e expires-at-ms))))))))
     out))
 
 (define-fn (br-snaps-remove-idx [src : (Ref (Vec SnapshotEntry))] [drop-i : u64]) -> (Vec SnapshotEntry)
   (let* ([n   (vec-len src)]
          [out (vec-with-cap #:types (SnapshotEntry) (if (> n 0) (- n 1) 0))])
-    (vec-with-slice #:types (SnapshotEntry Unit) src
-      (lambda ([s : (Ref (Slice SnapshotEntry slen))] [slen : u64])
-        (for-index ([i slen])
-          (when (!= i drop-i)
-            (let-view ([e (slice-at s i)])
-              (with-view ([nm e -> name] [sb e -> source-branch])
-                (vec-push! out (SnapshotEntry (bytes-clone nm)
-                                              (field e snap-uid)
-                                              (bytes-clone sb)
-                                              (field e txid)
-                                              (field e created-at-ms)))))))))
+    (let-view ([(s slen) (vec-slice src)])
+      (for-index ([i slen])
+        (when (!= i drop-i)
+          (let-view ([e (slice-at s i)])
+            (with-view ([nm e -> name] [sb e -> source-branch])
+              (vec-push! out (SnapshotEntry (bytes-clone nm)
+                                            (field e snap-uid)
+                                            (bytes-clone sb)
+                                            (field e txid)
+                                            (field e created-at-ms))))))))
     out))
 
 ;; ============================================================================
@@ -273,7 +267,6 @@
 ;; ============================================================================
 
 (define-fn (br-delete-meta-retry! [cp : (Ref CowPager)] [rel : (Ref Bytes)]) -> Unit
-  #:effects (SuspendWait)
   (loop ([i : u64 0]) #:invariant (<= i 3)
     (when (< i 3)
       (when (not (cow-pager-delete-meta-raw! cp rel))
@@ -291,7 +284,6 @@
                                  [src-kind0 : i32]
                                  [src-name0 : (Ref Bytes)]
                                  [expires-at-ms : u64]) -> i32
-  #:effects (SuspendWait)
   (when (or (not (branch-valid-ref-name? new-name))
             (branch-is-main? new-name))
     (return (BR_INVALID)))
@@ -405,9 +397,7 @@
      (let-view ([cp (shared-deref cp-sh)])
        (if (not (cow-pager-is-object? cp))
            (local-branch-create-ex! eng new-name src-kind src-name expires-at-ms)
-           (handle
-             (branch-create-inner! cp new-name src-kind src-name expires-at-ms)
-             [(SuspendWait _tok) 0])))]))
+           (branch-create-inner! cp new-name src-kind src-name expires-at-ms)))]))
 
 (define-fn (db-engine-branch-create! [eng : (Ref DbEngine)]
                                      [new-name : (Ref Bytes)]
@@ -418,7 +408,6 @@
 (define-fn (snapshot-create-inner! [cp : (Ref CowPager)]
                                    [snap-name : (Ref Bytes)]
                                    [src-branch0 : (Ref Bytes)]) -> i32
-  #:effects (SuspendWait)
   (when (not (branch-valid-ref-name? snap-name))
     (return (BR_INVALID)))
   (let* ([use-cur?  (= (bytes-len src-branch0) 0)]
@@ -506,16 +495,13 @@
      (let-view ([cp (shared-deref cp-sh)])
        (if (not (cow-pager-is-object? cp))
            (local-snapshot-create! eng snap-name src-branch)
-           (handle
-             (snapshot-create-inner! cp snap-name src-branch)
-             [(SuspendWait _tok) 0])))]))
+           (snapshot-create-inner! cp snap-name src-branch)))]))
 
 ;; ============================================================================
 ;; 2. Branch & Snapshot Deletion (Queues Segments & Head for Grace-TTL Sweep)
 ;; ============================================================================
 
 (define-fn (branch-delete-inner! [cp : (Ref CowPager)] [name : (Ref Bytes)]) -> i32
-  #:effects (SuspendWait)
   (when (or (not (branch-valid-ref-name? name))
             (branch-is-main? name))
     (return (BR_INVALID)))
@@ -581,12 +567,9 @@
      (let-view ([cp (shared-deref cp-sh)])
        (if (not (cow-pager-is-object? cp))
            (local-branch-delete! eng name)
-           (handle
-             (branch-delete-inner! cp name)
-             [(SuspendWait _tok) 0])))]))
+           (branch-delete-inner! cp name)))]))
 
 (define-fn (snapshot-delete-inner! [cp : (Ref CowPager)] [name : (Ref Bytes)]) -> i32
-  #:effects (SuspendWait)
   (when (not (branch-valid-ref-name? name))
     (return (BR_INVALID)))
   (handle
@@ -635,9 +618,7 @@
      (let-view ([cp (shared-deref cp-sh)])
        (if (not (cow-pager-is-object? cp))
            (local-snapshot-delete! eng name)
-           (handle
-             (snapshot-delete-inner! cp name)
-             [(SuspendWait _tok) 0])))]))
+           (snapshot-delete-inner! cp name)))]))
 
 ;; ============================================================================
 ;; 3. Registry Inspection (for List Branches / Snapshots & PRAGMAs)
@@ -655,15 +636,13 @@
              (mut-set! out-rc (BR_OK))
              (local-load-registry-copy eng))
            (handle
-             (handle
-               (match (cow-pager-load-registry cp)
-                 [(NoBranchReg)
-                  (mut-set! out-rc (BR_OK))
-                  (branch-registry-empty)]
-                 [(SomeBranchReg reg _etag)
-                  (mut-set! out-rc (BR_OK))
-                  reg])
-               [(SuspendWait _tok) 0])
+             (match (cow-pager-load-registry cp)
+               [(NoBranchReg)
+                (mut-set! out-rc (BR_OK))
+                (branch-registry-empty)]
+               [(SomeBranchReg reg _etag)
+                (mut-set! out-rc (BR_OK))
+                reg])
              [(DiskIO)
               (mut-set! out-rc (BR_ERR))
               (branch-registry-empty)]
@@ -679,25 +658,23 @@
                                   [src-name : (Ref Bytes)]
                                   [target-canon : (Ref Bytes)]
                                   [target-txid : u64]) -> bool
-  (with-view ([bs reg -> branches])
-    (vec-with-slice #:types (BranchEntry bool) bs
-      (lambda ([s : (Ref (Slice BranchEntry n))] [n : u64])
-        (loop ([i : u64 0]) #:invariant (<= i n)
-          (cond
-            [(= i n) #f]
-            [(with-view ([e s -> (slice-at i)] [en e -> name])
-               (bytes-eq en src-name))
-             (with-view ([e s -> (slice-at i)] [pn e -> parent-name])
-               (and (= (field e parent-is-snap) 0)
-                    (bytes-eq pn target-canon)
-                    (= (field e fork-txid) target-txid)))]
-            [else (recur (+ i 1))]))))))
+  (let-view ([bs (field reg branches)]
+             [(s n) (vec-slice bs)])
+    (loop ([i : u64 0]) #:invariant (<= i n)
+      (cond
+        [(= i n) #f]
+        [(with-view ([e s -> (slice-at i)] [en e -> name])
+           (bytes-eq en src-name))
+         (with-view ([e s -> (slice-at i)] [pn e -> parent-name])
+           (and (= (field e parent-is-snap) 0)
+                (bytes-eq pn target-canon)
+                (= (field e fork-txid) target-txid)))]
+        [else (recur (+ i 1))]))))
 
 (define-fn (br-update-branch-fork-txid! [cp : (Ref CowPager)]
                                         [src-name : (Ref Bytes)]
                                         [target-canon : (Ref Bytes)]
                                         [new-fork-txid : u64]) -> Unit
-  #:effects (SuspendWait)
   (handle
     (loop ([attempt : u64 0]) #:invariant (<= attempt 8)
       (when (< attempt 8)
@@ -706,19 +683,18 @@
           [(SomeBranchReg reg reg-etag)
            (let ([changed : bool
                   (with-view #:mut ([bs reg -> branches])
-                    (vec-with-mut-slice #:types (BranchEntry bool) bs
-                      (lambda ([s : (Mut (Slice BranchEntry n))] [n : u64])
-                        (loop ([i : u64 0]) #:invariant (<= i n)
-                          (cond
-                            [(= i n) #f]
-                            [(with-view ([e s -> (slice-at i)] [en e -> name] [pn e -> parent-name])
-                               (and (bytes-eq en src-name)
-                                    (= (field e parent-is-snap) 0)
-                                    (bytes-eq pn target-canon)))
-                             (with-view #:mut ([e s -> (slice-at i)])
-                               (set-field! e fork-txid new-fork-txid))
-                             #t]
-                            [else (recur (+ i 1))])))))])
+                    (let-view ([(s n) (vec-mut-slice bs)])
+                      (loop ([i : u64 0]) #:invariant (<= i n)
+                        (cond
+                          [(= i n) #f]
+                          [(with-view ([e s -> (slice-at i)] [en e -> name] [pn e -> parent-name])
+                             (and (bytes-eq en src-name)
+                                  (= (field e parent-is-snap) 0)
+                                  (bytes-eq pn target-canon)))
+                           (with-view #:mut ([e s -> (slice-at i)])
+                             (set-field! e fork-txid new-fork-txid))
+                           #t]
+                          [else (recur (+ i 1))]))))])
              (when changed
                (set-field! reg gen (+ (field reg gen) 1))
                (let ([ok : bool
@@ -740,7 +716,6 @@
                                            [src-name : (Ref Bytes)]
                                            [is-promote? : bool]
                                            [force? : bool]) -> i32
-  #:effects (SuspendWait)
   (let* ([target-empty? (= (bytes-len target-name0) 0)]
          [target-name   (if target-empty? (bytes-lit #"main") (bytes-clone target-name0))])
     (when (and (not (branch-is-main? target-name))
@@ -900,9 +875,7 @@
      (let-view ([cp (shared-deref cp-sh)])
        (if (not (cow-pager-is-object? cp))
            (local-branch-reset-or-promote! eng target-branch src-kind src-name #f #t)
-           (handle
-             (branch-reset-or-promote-inner! eng cp target-branch src-kind src-name #f #t)
-             [(SuspendWait _tok) 0])))]))
+           (branch-reset-or-promote-inner! eng cp target-branch src-kind src-name #f #t)))]))
 
 (define-fn (db-engine-branch-promote! [eng : (Ref DbEngine)]
                                       [src-branch : (Ref Bytes)]
@@ -915,9 +888,7 @@
      (let-view ([cp (shared-deref cp-sh)])
        (if (not (cow-pager-is-object? cp))
            (local-branch-reset-or-promote! eng target-branch (DB_REF_BRANCH) src-branch #t force?)
-           (handle
-             (branch-reset-or-promote-inner! eng cp target-branch (DB_REF_BRANCH) src-branch #t force?)
-             [(SuspendWait _tok) 0])))]))
+           (branch-reset-or-promote-inner! eng cp target-branch (DB_REF_BRANCH) src-branch #t force?)))]))
 
 ;; ============================================================================
 ;; 5. Branch-Safe Two-Phase Segment & Head Sweep
@@ -926,37 +897,34 @@
 (define-fn (br-head-is-live? [reg : (Ref BranchRegistry)] [kind : u8] [uid : u64]) -> bool
   (cond
     [(= kind (RETIRED_HEAD_BRANCH))
-     (with-view ([bs reg -> branches])
-       (vec-with-slice #:types (BranchEntry bool) bs
-         (lambda ([s : (Ref (Slice BranchEntry n))] [n : u64])
-           (loop ([i : u64 0]) #:invariant (<= i n)
-             (cond
-               [(= i n) #f]
-               [(= (with-view ([e s -> (slice-at i)]) (field e head-uid)) uid) #t]
-               [else (recur (+ i 1))])))))]
+     (let-view ([bs (field reg branches)]
+                [(s n) (vec-slice bs)])
+       (loop ([i : u64 0]) #:invariant (<= i n)
+         (cond
+           [(= i n) #f]
+           [(= (with-view ([e s -> (slice-at i)]) (field e head-uid)) uid) #t]
+           [else (recur (+ i 1))])))]
     [(= kind (RETIRED_HEAD_BASE))
-     (with-view ([bs reg -> branches])
-       (vec-with-slice #:types (BranchEntry bool) bs
-         (lambda ([s : (Ref (Slice BranchEntry n))] [n : u64])
-           (loop ([i : u64 0]) #:invariant (<= i n)
-             (cond
-               [(= i n) #f]
-               [(= (with-view ([e s -> (slice-at i)]) (field e base-uid)) uid) #t]
-               [else (recur (+ i 1))])))))]
+     (let-view ([bs (field reg branches)]
+                [(s n) (vec-slice bs)])
+       (loop ([i : u64 0]) #:invariant (<= i n)
+         (cond
+           [(= i n) #f]
+           [(= (with-view ([e s -> (slice-at i)]) (field e base-uid)) uid) #t]
+           [else (recur (+ i 1))])))]
     [else
-     (with-view ([ss reg -> snapshots])
-       (vec-with-slice #:types (SnapshotEntry bool) ss
-         (lambda ([s : (Ref (Slice SnapshotEntry n))] [n : u64])
-           (loop ([i : u64 0]) #:invariant (<= i n)
-             (cond
-               [(= i n) #f]
-               [(= (with-view ([e s -> (slice-at i)]) (field e snap-uid)) uid) #t]
-               [else (recur (+ i 1))])))))]))
+     (let-view ([ss (field reg snapshots)]
+                [(s n) (vec-slice ss)])
+       (loop ([i : u64 0]) #:invariant (<= i n)
+         (cond
+           [(= i n) #f]
+           [(= (with-view ([e s -> (slice-at i)]) (field e snap-uid)) uid) #t]
+           [else (recur (+ i 1))])))]))
 
 (define-fn (br-scan-head-live-segs! [cp : (Ref CowPager)]
                                     [rel : (Ref Bytes)]
                                     [live : (Mut (HashMap u64 u64))]) -> bool
-  #:effects (DiskIO Corrupt SuspendWait)
+  #:effects (DiskIO Corrupt)
   (match (cow-pager-get-head-at-rel-key! cp rel)
     [(ObjHeadFound snap)
      (let ([segs (with-view ([h (field snap hdr)])
@@ -968,7 +936,6 @@
 
 (define-fn (sweep-objects-inner! [cp : (Ref CowPager)]
                                  [grace-override : i64]) -> SweepStats
-  #:effects (SuspendWait)
   (handle
     (loop ([attempt : u64 0]) #:invariant (<= attempt 16)
       (if (>= attempt 16)
@@ -990,61 +957,54 @@
                      [nb0     (with-view ([bs reg -> branches]) (vec-len bs))])
                  (loop ([i : u64 0]) #:invariant (<= i nb0)
                    (when (< i nb0)
-                     (let ([exp-ms (with-view ([bs reg -> branches])
-                                     (vec-with-slice #:types (BranchEntry u64) bs
-                                       (lambda ([s : (Ref (Slice BranchEntry n))] [n : u64])
-                                         (if (< i n) (with-view ([e s -> (slice-at i)]) (field e expires-at-ms)) 0))))]
-                           [uid    (with-view ([bs reg -> branches])
-                                     (vec-with-slice #:types (BranchEntry u64) bs
-                                       (lambda ([s : (Ref (Slice BranchEntry n))] [n : u64])
-                                         (if (< i n) (with-view ([e s -> (slice-at i)]) (field e head-uid)) 0))))]
-                           [buid   (with-view ([bs reg -> branches])
-                                     (vec-with-slice #:types (BranchEntry u64) bs
-                                       (lambda ([s : (Ref (Slice BranchEntry n))] [n : u64])
-                                         (if (< i n) (with-view ([e s -> (slice-at i)]) (field e base-uid)) 0))))])
-                       (if (and (> exp-ms 0) (>= now-ms exp-ms))
-                           (begin
-                             (set! reaped-exp (+ reaped-exp 1))
-                             (when (> uid 0)
-                               (let* ([rel  (branch-format-head-rel-key uid)]
-                                      [segs : (Vec CowFreedPage)
-                                       (handle
-                                         (match (cow-pager-get-head-at-rel-key! cp rel)
-                                           [(ObjHeadFound snap)
-                                            (with-view ([h (field snap hdr)])
-                                              (cow-pager-load-seg-list-for-hdr cp h))]
-                                           [(ObjHeadMissing)     (vec-new #:types (CowFreedPage))]
-                                           [(ObjHeadNotModified) (vec-new #:types (CowFreedPage))])
-                                         [(Corrupt) (vec-new #:types (CowFreedPage))])])
-                                 (br-retire-seg-list! reg segs now-ms)
-                                 (branch-registry-add-retired-head! reg (RETIRED_HEAD_BRANCH) uid now-ms)))
-                             (when (> buid 0)
-                               (let* ([brel  (branch-format-snap-rel-key buid)]
-                                      [bsegs : (Vec CowFreedPage)
-                                       (handle
-                                         (match (cow-pager-get-head-at-rel-key! cp brel)
-                                           [(ObjHeadFound snap)
-                                            (with-view ([h (field snap hdr)])
-                                              (cow-pager-load-seg-list-for-hdr cp h))]
-                                           [(ObjHeadMissing)     (vec-new #:types (CowFreedPage))]
-                                           [(ObjHeadNotModified) (vec-new #:types (CowFreedPage))])
-                                         [(Corrupt) (vec-new #:types (CowFreedPage))])])
-                                 (br-retire-seg-list! reg bsegs now-ms)
-                                 (branch-registry-add-retired-head! reg (RETIRED_HEAD_BASE) buid now-ms))))
-                           (with-view ([bs reg -> branches])
-                             (vec-with-slice #:types (BranchEntry Unit) bs
-                               (lambda ([s : (Ref (Slice BranchEntry n))] [n : u64])
-                                 (when (< i n)
-                                   (let-view ([e (slice-at s i)])
-                                     (with-view ([nm e -> name] [pn e -> parent-name])
-                                       (vec-push! kept-bs (BranchEntry (bytes-clone nm)
-                                                                       (field e head-uid)
-                                                                       (bytes-clone pn)
-                                                                       (field e parent-is-snap)
-                                                                       (field e fork-txid)
-                                                                       (field e created-at-ms)
-                                                                       (field e base-uid)
-                                                                       (field e expires-at-ms)))))))))))
+                     (var [exp-ms : u64 0])
+                     (var [uid : u64 0])
+                     (var [buid : u64 0])
+                     (with-view ([bs reg -> branches])
+                       (when-let ([(Some e) (vec-get bs i)])
+                         (set! exp-ms (field e expires-at-ms))
+                         (set! uid (field e head-uid))
+                         (set! buid (field e base-uid))))
+                     (if (and (> exp-ms 0) (>= now-ms exp-ms))
+                         (begin
+                           (set! reaped-exp (+ reaped-exp 1))
+                           (when (> uid 0)
+                             (let* ([rel  (branch-format-head-rel-key uid)]
+                                    [segs : (Vec CowFreedPage)
+                                     (handle
+                                       (match (cow-pager-get-head-at-rel-key! cp rel)
+                                         [(ObjHeadFound snap)
+                                          (with-view ([h (field snap hdr)])
+                                            (cow-pager-load-seg-list-for-hdr cp h))]
+                                         [(ObjHeadMissing)     (vec-new #:types (CowFreedPage))]
+                                         [(ObjHeadNotModified) (vec-new #:types (CowFreedPage))])
+                                       [(Corrupt) (vec-new #:types (CowFreedPage))])])
+                               (br-retire-seg-list! reg segs now-ms)
+                               (branch-registry-add-retired-head! reg (RETIRED_HEAD_BRANCH) uid now-ms)))
+                           (when (> buid 0)
+                             (let* ([brel  (branch-format-snap-rel-key buid)]
+                                    [bsegs : (Vec CowFreedPage)
+                                     (handle
+                                       (match (cow-pager-get-head-at-rel-key! cp brel)
+                                         [(ObjHeadFound snap)
+                                          (with-view ([h (field snap hdr)])
+                                            (cow-pager-load-seg-list-for-hdr cp h))]
+                                         [(ObjHeadMissing)     (vec-new #:types (CowFreedPage))]
+                                         [(ObjHeadNotModified) (vec-new #:types (CowFreedPage))])
+                                       [(Corrupt) (vec-new #:types (CowFreedPage))])])
+                               (br-retire-seg-list! reg bsegs now-ms)
+                               (branch-registry-add-retired-head! reg (RETIRED_HEAD_BASE) buid now-ms))))
+                         (with-view ([bs reg -> branches])
+                           (when-let ([(Some e) (vec-get bs i)])
+                             (with-view ([nm e -> name] [pn e -> parent-name])
+                               (vec-push! kept-bs (BranchEntry (bytes-clone nm)
+                                                               (field e head-uid)
+                                                               (bytes-clone pn)
+                                                               (field e parent-is-snap)
+                                                               (field e fork-txid)
+                                                               (field e created-at-ms)
+                                                               (field e base-uid)
+                                                               (field e expires-at-ms)))))))
                      (recur (+ i 1))))
                  (when (> reaped-exp 0)
                    (set-field! reg branches kept-bs)))
@@ -1056,15 +1016,13 @@
                (let ([nb (with-view ([bs reg -> branches]) (vec-len bs))])
                  (loop ([i : u64 0]) #:invariant (<= i nb)
                    (when (< i nb)
-                     (let* ([uid  (with-view ([bs reg -> branches])
-                                    (vec-with-slice #:types (BranchEntry u64) bs
-                                      (lambda ([s : (Ref (Slice BranchEntry n))] [n : u64])
-                                        (if (< i n) (with-view ([e s -> (slice-at i)]) (field e head-uid)) 0))))]
-                            [buid (with-view ([bs reg -> branches])
-                                    (vec-with-slice #:types (BranchEntry u64) bs
-                                      (lambda ([s : (Ref (Slice BranchEntry n))] [n : u64])
-                                        (if (< i n) (with-view ([e s -> (slice-at i)]) (field e base-uid)) 0))))]
-                            [rel  (branch-format-head-rel-key uid)])
+                     (var [uid : u64 0])
+                     (var [buid : u64 0])
+                     (with-view ([bs reg -> branches])
+                       (when-let ([(Some e) (vec-get bs i)])
+                         (set! uid (field e head-uid))
+                         (set! buid (field e base-uid))))
+                     (let ([rel (branch-format-head-rel-key uid)])
                        (when (> uid 0)
                          (if (br-scan-head-live-segs! cp rel live)
                              (set! b-scanned (+ b-scanned 1))
@@ -1078,9 +1036,7 @@
                  (loop ([i : u64 0]) #:invariant (<= i ns)
                    (when (< i ns)
                      (let* ([uid (with-view ([ss reg -> snapshots])
-                                   (vec-with-slice #:types (SnapshotEntry u64) ss
-                                     (lambda ([s : (Ref (Slice SnapshotEntry n))] [n : u64])
-                                       (if (< i n) (with-view ([e s -> (slice-at i)]) (field e snap-uid)) 0))))]
+                                   (if-let ([(Some e) (vec-get ss i)]) (field e snap-uid) 0))]
                             [rel (branch-format-snap-rel-key uid)])
                        (when (> uid 0)
                          (if (br-scan-head-live-segs! cp rel live)
@@ -1094,38 +1050,36 @@
                      [new-rheads (vec-new #:types (RetiredHeadEntry))])
                  (var [kept-grace : u64 0])
                  (var [drop-live  : u64 0])
-                 (with-view ([rs reg -> retired-segs])
-                   (vec-with-slice #:types (RetiredSegEntry Unit) rs
-                     (lambda ([s : (Ref (Slice RetiredSegEntry n))] [n : u64])
-                       (for-index ([i n])
-                         (let-view ([e (slice-at s i)])
-                           (let ([sid (field e seg-id)]
-                                 [rat (field e retired-at-ms)])
-                             (cond
-                               [(br-u64set-contains? live sid)
-                                (set! drop-live (+ drop-live 1))]
-                               [(or (= eff-grace 0)
-                                    (and (>= now-ms rat) (>= (- now-ms rat) eff-grace)))
-                                (vec-push! segs-del (RetiredSegEntry sid rat))]
-                               [else
-                                (set! kept-grace (+ kept-grace 1))
-                                (vec-push! new-rsegs (RetiredSegEntry sid rat))])))))))
+                 (let-view ([rs (field reg retired-segs)]
+                            [(s n) (vec-slice rs)])
+                   (for-index ([i n])
+                     (let-view ([e (slice-at s i)])
+                       (let ([sid (field e seg-id)]
+                             [rat (field e retired-at-ms)])
+                         (cond
+                           [(br-u64set-contains? live sid)
+                            (set! drop-live (+ drop-live 1))]
+                           [(or (= eff-grace 0)
+                                (and (>= now-ms rat) (>= (- now-ms rat) eff-grace)))
+                            (vec-push! segs-del (RetiredSegEntry sid rat))]
+                           [else
+                            (set! kept-grace (+ kept-grace 1))
+                            (vec-push! new-rsegs (RetiredSegEntry sid rat))])))))
                  ;; 5. Partition retired heads
-                 (with-view ([hs reg -> retired-heads])
-                   (vec-with-slice #:types (RetiredHeadEntry Unit) hs
-                     (lambda ([s : (Ref (Slice RetiredHeadEntry n))] [n : u64])
-                       (for-index ([i n])
-                         (let-view ([e (slice-at s i)])
-                           (let ([knd (field e kind)]
-                                 [uid (field e uid)]
-                                 [rat (field e retired-at-ms)])
-                             (cond
-                               [(br-head-is-live? reg knd uid) (void)]
-                               [(or (= eff-grace 0)
-                                    (and (>= now-ms rat) (>= (- now-ms rat) eff-grace)))
-                                (vec-push! heads-del (RetiredHeadEntry knd uid rat))]
-                               [else
-                                (vec-push! new-rheads (RetiredHeadEntry knd uid rat))])))))))
+                 (let-view ([hs (field reg retired-heads)]
+                            [(s n) (vec-slice hs)])
+                   (for-index ([i n])
+                     (let-view ([e (slice-at s i)])
+                       (let ([knd (field e kind)]
+                             [uid (field e uid)]
+                             [rat (field e retired-at-ms)])
+                         (cond
+                           [(br-head-is-live? reg knd uid) (void)]
+                           [(or (= eff-grace 0)
+                                (and (>= now-ms rat) (>= (- now-ms rat) eff-grace)))
+                            (vec-push! heads-del (RetiredHeadEntry knd uid rat))]
+                           [else
+                            (vec-push! new-rheads (RetiredHeadEntry knd uid rat))])))))
                  (let ([nd-seg  (vec-len segs-del)]
                        [nd-head (vec-len heads-del)]
                        [live-n  (hashmap-len live)])
@@ -1138,39 +1092,31 @@
                          (var [del-s : u64 0])
                          (loop ([i : u64 0]) #:invariant (<= i nd-seg)
                            (when (< i nd-seg)
-                             (let ([sid (vec-with-slice #:types (RetiredSegEntry u64) segs-del
-                                          (lambda ([s : (Ref (Slice RetiredSegEntry n))] [n : u64])
-                                            (if (< i n) (with-view ([e s -> (slice-at i)]) (field e seg-id)) 0)))]
-                                   [rat (vec-with-slice #:types (RetiredSegEntry u64) segs-del
-                                          (lambda ([s : (Ref (Slice RetiredSegEntry n))] [n : u64])
-                                            (if (< i n) (with-view ([e s -> (slice-at i)]) (field e retired-at-ms)) 0)))])
-                               (when (> sid 0)
-                                 (if (cow-pager-delete-object-seg! cp sid)
-                                     (set! del-s (+ del-s 1))
-                                     (vec-push! new-rsegs (RetiredSegEntry sid rat)))))
+                             (when-let ([(Some e) (vec-get segs-del i)])
+                               (let ([sid (field e seg-id)]
+                                     [rat (field e retired-at-ms)])
+                                 (when (> sid 0)
+                                   (if (cow-pager-delete-object-seg! cp sid)
+                                       (set! del-s (+ del-s 1))
+                                       (vec-push! new-rsegs (RetiredSegEntry sid rat))))))
                              (recur (+ i 1))))
                          (var [del-h : u64 0])
                          (var [del-b : u64 0])
                          (loop ([j : u64 0]) #:invariant (<= j nd-head)
                            (when (< j nd-head)
-                             (let* ([knd (vec-with-slice #:types (RetiredHeadEntry u8) heads-del
-                                           (lambda ([s : (Ref (Slice RetiredHeadEntry n))] [n : u64])
-                                             (if (< j n) (with-view ([e s -> (slice-at j)]) (field e kind)) (trunc u8 0))))]
-                                    [uid (vec-with-slice #:types (RetiredHeadEntry u64) heads-del
-                                           (lambda ([s : (Ref (Slice RetiredHeadEntry n))] [n : u64])
-                                             (if (< j n) (with-view ([e s -> (slice-at j)]) (field e uid)) 0)))]
-                                    [rat (vec-with-slice #:types (RetiredHeadEntry u64) heads-del
-                                           (lambda ([s : (Ref (Slice RetiredHeadEntry n))] [n : u64])
-                                             (if (< j n) (with-view ([e s -> (slice-at j)]) (field e retired-at-ms)) 0)))]
-                                    [rel (if (or (= knd (RETIRED_HEAD_SNAPSHOT)) (= knd (RETIRED_HEAD_BASE)))
-                                             (branch-format-snap-rel-key uid)
-                                             (branch-format-head-rel-key uid))])
-                               (when (> uid 0)
-                                 (if (cow-pager-delete-meta-raw! cp rel)
-                                     (if (= knd (RETIRED_HEAD_BASE))
-                                         (set! del-b (+ del-b 1))
-                                         (set! del-h (+ del-h 1)))
-                                     (vec-push! new-rheads (RetiredHeadEntry knd uid rat)))))
+                             (when-let ([(Some e) (vec-get heads-del j)])
+                               (let* ([knd (field e kind)]
+                                      [uid (field e uid)]
+                                      [rat (field e retired-at-ms)]
+                                      [rel (if (or (= knd (RETIRED_HEAD_SNAPSHOT)) (= knd (RETIRED_HEAD_BASE)))
+                                               (branch-format-snap-rel-key uid)
+                                               (branch-format-head-rel-key uid))])
+                                 (when (> uid 0)
+                                   (if (cow-pager-delete-meta-raw! cp rel)
+                                       (if (= knd (RETIRED_HEAD_BASE))
+                                           (set! del-b (+ del-b 1))
+                                           (set! del-h (+ del-h 1)))
+                                       (vec-push! new-rheads (RetiredHeadEntry knd uid rat))))))
                              (recur (+ j 1))))
                          (if (and (= del-s 0) (= del-h 0) (= del-b 0) (= drop-live 0) (= reaped-exp 0))
                              (SweepStats (BR_OK) b-scanned s-scanned live-n 0 0 kept-grace 0)
@@ -1195,9 +1141,7 @@
      (let-view ([cp (shared-deref cp-sh)])
        (if (not (cow-pager-is-object? cp))
            (local-sweep! eng)
-           (handle
-             (sweep-objects-inner! cp grace-override)
-             [(SuspendWait _tok) 0])))]))
+           (sweep-objects-inner! cp grace-override)))]))
 
 ;; Run after a GC/VACUUM. On a store with remote readers that GC only retires segments, so this
 ;; deletes what earlier GCs retired longer than the registry's grace period ago; otherwise nothing
@@ -1220,7 +1164,6 @@
 (define-fn (branch-switch-object-inner! [eng : (Ref DbEngine)]
                                         [cp : (Ref CowPager)]
                                         [name : (Ref Bytes)]) -> i32
-  #:effects (SuspendWait)
   (when (cow-pager-read-only? cp)
     (return (BR_CONFLICT)))
   (when (and (not (branch-is-main? name)) (not (branch-valid-ref-name? name)))
@@ -1245,7 +1188,6 @@
 (define-fn (branch-update-base-object-inner! [cp : (Ref CowPager)]
                                              [branch-name : (Ref Bytes)]
                                              [target-name0 : (Ref Bytes)]) -> i32
-  #:effects (SuspendWait)
   (when (or (not (branch-valid-ref-name? branch-name)) (branch-is-main? branch-name))
     (return (BR_INVALID)))
   (let ([target-name (if (= (bytes-len target-name0) 0) (bytes-lit #"main") (bytes-clone target-name0))])
@@ -1279,13 +1221,9 @@
                                   (let ([old-buid (branch-registry-find-branch-base-uid reg branch-name)]
                                         [now-ms   (sqlite_obj_wall_ms)])
                                     (with-view #:mut ([bs reg -> branches])
-                                      (vec-with-mut-slice #:types (BranchEntry Unit) bs
-                                        (lambda ([s : (Mut (Slice BranchEntry n))] [n : u64])
-                                          (let ([bi (zext u64 bidx)])
-                                            (when (< bi n)
-                                              (with-view #:mut ([e s -> (slice-at bi)])
-                                                (set-field! e base-uid new-buid)
-                                                (set-field! e fork-txid new-txid)))))))
+                                      (when-let ([(Some e) (vec-get-mut bs (zext u64 bidx))])
+                                        (set-field! e base-uid new-buid)
+                                        (set-field! e fork-txid new-txid)))
                                     (when (> old-buid 0)
                                       (branch-registry-add-retired-head! reg (RETIRED_HEAD_BASE) old-buid now-ms))
                                     (set-field! reg gen (+ (field reg gen) 1))
@@ -1304,58 +1242,54 @@
 ;; --- Local Branching (`:memory:` and POSIX disk / OPFS) ---
 
 (define-fn (local-find-branch-idx [bs : (Ref (Vec LocalBranchEntry))] [name : (Ref Bytes)]) -> i64
-  (vec-with-slice #:types (LocalBranchEntry i64) bs
-    (lambda ([s : (Ref (Slice LocalBranchEntry n))] [n : u64])
-      (loop ([i : u64 0]) #:invariant (<= i n)
-        (cond
-          [(= i n) -1]
-          [(with-view ([e s -> (slice-at i)] [en e -> name]) (bytes-eq en name))
-           (zext i64 i)]
-          [else (recur (+ i 1))])))))
+  (let-view ([(s n) (vec-slice bs)])
+    (loop ([i : u64 0]) #:invariant (<= i n)
+      (cond
+        [(= i n) -1]
+        [(with-view ([e s -> (slice-at i)] [en e -> name]) (bytes-eq en name))
+         (zext i64 i)]
+        [else (recur (+ i 1))]))))
 
 (define-fn (local-find-snap-idx [ss : (Ref (Vec LocalSnapshotEntry))] [name : (Ref Bytes)]) -> i64
-  (vec-with-slice #:types (LocalSnapshotEntry i64) ss
-    (lambda ([s : (Ref (Slice LocalSnapshotEntry n))] [n : u64])
-      (loop ([i : u64 0]) #:invariant (<= i n)
-        (cond
-          [(= i n) -1]
-          [(with-view ([e s -> (slice-at i)] [en e -> name]) (bytes-eq en name))
-           (zext i64 i)]
-          [else (recur (+ i 1))])))))
+  (let-view ([(s n) (vec-slice ss)])
+    (loop ([i : u64 0]) #:invariant (<= i n)
+      (cond
+        [(= i n) -1]
+        [(with-view ([e s -> (slice-at i)] [en e -> name]) (bytes-eq en name))
+         (zext i64 i)]
+        [else (recur (+ i 1))]))))
 
 (define-fn (local-branches-remove-idx [src : (Ref (Vec LocalBranchEntry))] [drop-i : u64]) -> (Vec LocalBranchEntry)
   (let* ([n   (vec-len src)]
          [out (vec-with-cap #:types (LocalBranchEntry) (if (> n 0) (- n 1) 0))])
-    (vec-with-slice #:types (LocalBranchEntry Unit) src
-      (lambda ([s : (Ref (Slice LocalBranchEntry slen))] [slen : u64])
-        (for-index ([i slen])
-          (when (!= i drop-i)
-            (let-view ([e (slice-at s i)])
-              (with-view ([nm e -> name] [rt e -> root] [br e -> base-root] [pn e -> parent-name])
-                (vec-push! out (LocalBranchEntry (bytes-clone nm)
-                                                 (shared-clone rt)
-                                                 (shared-clone br)
-                                                 (bytes-clone pn)
-                                                 (field e parent-is-snap)
-                                                 (field e fork-txid)
-                                                 (field e created-at-ms)
-                                                 (field e expires-at-ms)))))))))
+    (let-view ([(s slen) (vec-slice src)])
+      (for-index ([i slen])
+        (when (!= i drop-i)
+          (let-view ([e (slice-at s i)])
+            (with-view ([nm e -> name] [rt e -> root] [br e -> base-root] [pn e -> parent-name])
+              (vec-push! out (LocalBranchEntry (bytes-clone nm)
+                                               (shared-clone rt)
+                                               (shared-clone br)
+                                               (bytes-clone pn)
+                                               (field e parent-is-snap)
+                                               (field e fork-txid)
+                                               (field e created-at-ms)
+                                               (field e expires-at-ms))))))))
     out))
 
 (define-fn (local-snaps-remove-idx [src : (Ref (Vec LocalSnapshotEntry))] [drop-i : u64]) -> (Vec LocalSnapshotEntry)
   (let* ([n   (vec-len src)]
          [out (vec-with-cap #:types (LocalSnapshotEntry) (if (> n 0) (- n 1) 0))])
-    (vec-with-slice #:types (LocalSnapshotEntry Unit) src
-      (lambda ([s : (Ref (Slice LocalSnapshotEntry slen))] [slen : u64])
-        (for-index ([i slen])
-          (when (!= i drop-i)
-            (let-view ([e (slice-at s i)])
-              (with-view ([nm e -> name] [rt e -> root] [sb e -> source-branch])
-                (vec-push! out (LocalSnapshotEntry (bytes-clone nm)
-                                                   (shared-clone rt)
-                                                   (bytes-clone sb)
-                                                   (field e txid)
-                                                   (field e created-at-ms)))))))))
+    (let-view ([(s slen) (vec-slice src)])
+      (for-index ([i slen])
+        (when (!= i drop-i)
+          (let-view ([e (slice-at s i)])
+            (with-view ([nm e -> name] [rt e -> root] [sb e -> source-branch])
+              (vec-push! out (LocalSnapshotEntry (bytes-clone nm)
+                                                 (shared-clone rt)
+                                                 (bytes-clone sb)
+                                                 (field e txid)
+                                                 (field e created-at-ms))))))))
     out))
 
 ;; Pin `.shm` at `txid` on POSIX disk while any local branch/snapshot exists so no on-disk
@@ -1391,13 +1325,9 @@
         (let ([bidx (with-view ([bs st -> branches] [cb st -> current-branch])
                       (local-find-branch-idx bs cb))])
           (when (>= bidx 0)
-            (let ([bi (zext u64 bidx)])
-              (with-view #:mut ([bs st -> branches])
-                (vec-with-mut-slice #:types (LocalBranchEntry Unit) bs
-                  (lambda ([s : (Mut (Slice LocalBranchEntry n))] [n : u64])
-                    (when (< bi n)
-                      (with-view #:mut ([e s -> (slice-at bi)])
-                        (set-field! e root (shared-clone live)))))))))))))
+            (with-view #:mut ([bs st -> branches])
+              (when-let ([(Some e) (vec-get-mut bs (zext u64 bidx))])
+                (set-field! e root (shared-clone live)))))))))
 
 (define-fn (local-resolve-root-locked [eng : (Ref DbEngine)]
                                       [st : (Mut LocalBranchStore)]
@@ -1408,14 +1338,10 @@
       (let ([sidx (with-view ([ss st -> snapshots]) (local-find-snap-idx ss ref-name))])
         (if (< sidx 0)
             (NoDbRoot)
-            (let ([si (zext u64 sidx)])
-              (with-view ([ss st -> snapshots])
-                (vec-with-slice #:types (LocalSnapshotEntry OptDbRoot) ss
-                  (lambda ([s : (Ref (Slice LocalSnapshotEntry n))] [n : u64])
-                    (if (< si n)
-                        (with-view ([e s -> (slice-at si)] [rt e -> root])
-                          (SomeDbRoot (shared-clone rt)))
-                        (NoDbRoot))))))))
+            (with-view ([ss st -> snapshots])
+              (if-let ([(Some e) (vec-get ss (zext u64 sidx))])
+                (with-view ([rt e -> root]) (SomeDbRoot (shared-clone rt)))
+                (NoDbRoot)))))
       (if (branch-is-main? ref-name)
           (with-view ([mr st -> main-root])
             (match mr
@@ -1424,14 +1350,10 @@
           (let ([bidx (with-view ([bs st -> branches]) (local-find-branch-idx bs ref-name))])
             (if (< bidx 0)
                 (NoDbRoot)
-                (let ([bi (zext u64 bidx)])
-                  (with-view ([bs st -> branches])
-                    (vec-with-slice #:types (LocalBranchEntry OptDbRoot) bs
-                      (lambda ([s : (Ref (Slice LocalBranchEntry n))] [n : u64])
-                        (if (< bi n)
-                            (with-view ([e s -> (slice-at bi)] [rt e -> root])
-                              (SomeDbRoot (shared-clone rt)))
-                            (NoDbRoot)))))))))))
+                (with-view ([bs st -> branches])
+                  (if-let ([(Some e) (vec-get bs (zext u64 bidx))])
+                    (with-view ([rt e -> root]) (SomeDbRoot (shared-clone rt)))
+                    (NoDbRoot))))))))
 
 (define-fn (local-branch-create-ex! [eng : (Ref DbEngine)]
                                     [new-name : (Ref Bytes)]
@@ -1550,23 +1472,19 @@
                          (let ([bidx (with-view ([bs st -> branches]) (local-find-branch-idx bs name))])
                            (if (< bidx 0)
                                (BR_NOT_FOUND)
-                               (let ([bi (zext u64 bidx)])
-                                 (let ([ropt (with-view ([bs st -> branches])
-                                               (vec-with-slice #:types (LocalBranchEntry OptDbRoot) bs
-                                                 (lambda ([s : (Ref (Slice LocalBranchEntry n))] [n : u64])
-                                                   (if (< bi n)
-                                                       (with-view ([e s -> (slice-at bi)] [rt e -> root])
-                                                         (SomeDbRoot (shared-clone rt)))
-                                                       (NoDbRoot)))))])
-                                   (match ropt
-                                     [(NoDbRoot) (BR_NOT_FOUND)]
-                                     [(SomeDbRoot r)
-                                      (let ([opt (SomeDbRoot r)])
-                                        (if (not (db-engine-switch-local-branch! eng #t opt))
-                                            (BR_ERR)
-                                            (begin
-                                              (set-field! st current-branch (bytes-clone name))
-                                              (BR_OK))))]))))))))))])
+                               (let ([ropt (with-view ([bs st -> branches])
+                                             (if-let ([(Some e) (vec-get bs (zext u64 bidx))])
+                                               (with-view ([rt e -> root]) (SomeDbRoot (shared-clone rt)))
+                                               (NoDbRoot)))])
+                                 (match ropt
+                                   [(NoDbRoot) (BR_NOT_FOUND)]
+                                   [(SomeDbRoot r)
+                                    (let ([opt (SomeDbRoot r)])
+                                      (if (not (db-engine-switch-local-branch! eng #t opt))
+                                          (BR_ERR)
+                                          (begin
+                                            (set-field! st current-branch (bytes-clone name))
+                                            (BR_OK))))])))))))))])
       (when (and (= rc (BR_OK)) need-sync-main)
         (let ([_sy (db-engine-sync-cow! eng)]) (void)))
       rc)))
@@ -1607,16 +1525,13 @@
                                        (let ([sidx (with-view ([bs st -> branches]) (local-find-branch-idx bs src-name))])
                                          (if (< sidx 0)
                                              #f
-                                             (let ([si (zext u64 sidx)])
-                                               (with-view ([bs st -> branches])
-                                                 (vec-with-slice #:types (LocalBranchEntry bool) bs
-                                                   (lambda ([s : (Ref (Slice LocalBranchEntry n))] [n : u64])
-                                                     (if (< si n)
-                                                         (with-view ([e s -> (slice-at si)] [pn e -> parent-name])
-                                                           (and (= (field e parent-is-snap) 0)
-                                                                (bytes-eq pn target-name)
-                                                                (= (field e fork-txid) tgt-txid)))
-                                                         #f)))))))))])
+                                             (with-view ([bs st -> branches])
+                                               (if-let ([(Some e) (vec-get bs (zext u64 sidx))])
+                                                 (with-view ([pn e -> parent-name])
+                                                   (and (= (field e parent-is-snap) 0)
+                                                        (bytes-eq pn target-name)
+                                                        (= (field e fork-txid) tgt-txid)))
+                                                 #f))))))])
                          (if (not ff-ok)
                              (BR_CONFLICT)
                              (let ([cur-is-tgt (with-view ([cb st -> current-branch]) (bytes-eq cb target-name))])
@@ -1632,27 +1547,19 @@
                                          (set-field! st main-root (SomeDbRoot (shared-clone src-root)))
                                          (let ([tidx (with-view ([bs st -> branches]) (local-find-branch-idx bs target-name))])
                                            (when (>= tidx 0)
-                                             (let ([ti (zext u64 tidx)])
-                                               (with-view #:mut ([bs st -> branches])
-                                                 (vec-with-mut-slice #:types (LocalBranchEntry Unit) bs
-                                                   (lambda ([s : (Mut (Slice LocalBranchEntry n))] [n : u64])
-                                                     (when (< ti n)
-                                                       (with-view #:mut ([e s -> (slice-at ti)])
-                                                         (set-field! e root (shared-clone src-root)))))))))))
+                                             (with-view #:mut ([bs st -> branches])
+                                               (when-let ([(Some e) (vec-get-mut bs (zext u64 tidx))])
+                                                 (set-field! e root (shared-clone src-root)))))))
                                      (when cur-is-tgt
                                        (db-engine-publish-diverged-root! eng src-root))
                                      (when (and is-promote? (= src-kind (DB_REF_BRANCH)))
                                        (let ([sidx (with-view ([bs st -> branches]) (local-find-branch-idx bs src-name))]
                                              [ntx  (db-root-commit-seq src-root)])
                                          (when (>= sidx 0)
-                                           (let ([si (zext u64 sidx)])
-                                             (with-view #:mut ([bs st -> branches])
-                                               (vec-with-mut-slice #:types (LocalBranchEntry Unit) bs
-                                                 (lambda ([s : (Mut (Slice LocalBranchEntry n))] [n : u64])
-                                                   (when (< si n)
-                                                     (with-view #:mut ([e s -> (slice-at si)])
-                                                       (set-field! e base-root (shared-clone src-root))
-                                                       (set-field! e fork-txid ntx))))))))))
+                                           (with-view #:mut ([bs st -> branches])
+                                             (when-let ([(Some e) (vec-get-mut bs (zext u64 sidx))])
+                                               (set-field! e base-root (shared-clone src-root))
+                                               (set-field! e fork-txid ntx))))))
                                      (BR_OK))))))]))])))])
       (when (!= rc (BR_OK)) (return rc))
       (match posix-flush-root
@@ -1667,14 +1574,10 @@
                 (let ([sidx (with-view ([bs st -> branches]) (local-find-branch-idx bs src-name))]
                       [ntx  (db-root-commit-seq new-main)])
                   (when (>= sidx 0)
-                    (let ([si (zext u64 sidx)])
-                      (with-view #:mut ([bs st -> branches])
-                        (vec-with-mut-slice #:types (LocalBranchEntry Unit) bs
-                          (lambda ([s : (Mut (Slice LocalBranchEntry n))] [n : u64])
-                            (when (< si n)
-                              (with-view #:mut ([e s -> (slice-at si)])
-                                (set-field! e base-root (shared-clone new-main))
-                                (set-field! e fork-txid ntx)))))))))))
+                    (with-view #:mut ([bs st -> branches])
+                      (when-let ([(Some e) (vec-get-mut bs (zext u64 sidx))])
+                        (set-field! e base-root (shared-clone new-main))
+                        (set-field! e fork-txid ntx)))))))
             (BR_OK)])]) )))
 
 (define-fn (local-branch-update-base! [eng : (Ref DbEngine)]
@@ -1689,47 +1592,41 @@
            (let ([sidx (with-view ([bs st -> branches]) (local-find-branch-idx bs src-branch))])
              (if (< sidx 0)
                  (BR_NOT_FOUND)
-                 (let ([si (zext u64 sidx)]
-                       [ntx (db-root-commit-seq tgt-root)])
+                 (let ([ntx (db-root-commit-seq tgt-root)])
                    (with-view #:mut ([bs st -> branches])
-                     (vec-with-mut-slice #:types (LocalBranchEntry Unit) bs
-                       (lambda ([s : (Mut (Slice LocalBranchEntry n))] [n : u64])
-                         (when (< si n)
-                           (with-view #:mut ([e s -> (slice-at si)])
-                             (set-field! e base-root (shared-clone tgt-root))
-                             (set-field! e fork-txid ntx))))))
+                     (when-let ([(Some e) (vec-get-mut bs (zext u64 sidx))])
+                       (set-field! e base-root (shared-clone tgt-root))
+                       (set-field! e fork-txid ntx)))
                    (BR_OK))))])))))
 
 (define-fn (local-load-registry-copy [eng : (Ref DbEngine)]) -> BranchRegistry
   (let ([reg (branch-registry-empty)])
     (with-view ([st (mutex-lock-view (field eng local-branches))])
-      (with-view ([lbs st -> branches])
-        (vec-with-slice #:types (LocalBranchEntry Unit) lbs
-          (lambda ([s : (Ref (Slice LocalBranchEntry n))] [n : u64])
-            (for-index ([i n])
-              (let-view ([e (slice-at s i)])
-                (with-view ([nm e -> name] [pn e -> parent-name])
-                  (with-view #:mut ([rbs reg -> branches])
-                    (vec-push! rbs (BranchEntry (bytes-clone nm)
-                                                (+ i 1)
-                                                (bytes-clone pn)
-                                                (field e parent-is-snap)
-                                                (field e fork-txid)
-                                                (field e created-at-ms)
-                                                0
-                                                (field e expires-at-ms))))))))))
-      (with-view ([lss st -> snapshots])
-        (vec-with-slice #:types (LocalSnapshotEntry Unit) lss
-          (lambda ([s : (Ref (Slice LocalSnapshotEntry n))] [n : u64])
-            (for-index ([i n])
-              (let-view ([e (slice-at s i)])
-                (with-view ([nm e -> name] [sb e -> source-branch])
-                  (with-view #:mut ([rss reg -> snapshots])
-                    (vec-push! rss (SnapshotEntry (bytes-clone nm)
-                                                  (+ i 1)
-                                                  (bytes-clone sb)
-                                                  (field e txid)
-                                                  (field e created-at-ms)))))))))))
+      (let-view ([lbs (field st branches)]
+                 [(s n) (vec-slice lbs)])
+        (for-index ([i n])
+          (let-view ([e (slice-at s i)])
+            (with-view ([nm e -> name] [pn e -> parent-name])
+              (with-view #:mut ([rbs reg -> branches])
+                (vec-push! rbs (BranchEntry (bytes-clone nm)
+                                            (+ i 1)
+                                            (bytes-clone pn)
+                                            (field e parent-is-snap)
+                                            (field e fork-txid)
+                                            (field e created-at-ms)
+                                            0
+                                            (field e expires-at-ms))))))))
+      (let-view ([lss (field st snapshots)]
+                 [(s n) (vec-slice lss)])
+        (for-index ([i n])
+          (let-view ([e (slice-at s i)])
+            (with-view ([nm e -> name] [sb e -> source-branch])
+              (with-view #:mut ([rss reg -> snapshots])
+                (vec-push! rss (SnapshotEntry (bytes-clone nm)
+                                              (+ i 1)
+                                              (bytes-clone sb)
+                                              (field e txid)
+                                              (field e created-at-ms)))))))))
     reg))
 
 (define-fn (local-sweep! [eng : (Ref DbEngine)]) -> SweepStats
@@ -1740,26 +1637,25 @@
     (with-view ([st (mutex-lock-view (field eng local-branches))])
       (let ([kept (vec-new #:types (LocalBranchEntry))]
             [cur  (with-view ([cb st -> current-branch]) (bytes-clone cb))])
-        (with-view ([bs st -> branches])
-          (vec-with-slice #:types (LocalBranchEntry Unit) bs
-            (lambda ([s : (Ref (Slice LocalBranchEntry n))] [n : u64])
-              (for-index ([i n])
-                (let-view ([e (slice-at s i)])
-                  (let ([exp (field e expires-at-ms)]
-                        [is-cur (with-view ([nm e -> name]) (bytes-eq nm cur))])
-                    (if (and (not is-cur) (> exp 0) (>= now-ms exp))
-                        (set! reaped (+ reaped 1))
-                        (begin
-                          (set! b-scanned (+ b-scanned 1))
-                          (with-view ([nm e -> name] [rt e -> root] [br e -> base-root] [pn e -> parent-name])
-                            (vec-push! kept (LocalBranchEntry (bytes-clone nm)
-                                                              (shared-clone rt)
-                                                              (shared-clone br)
-                                                              (bytes-clone pn)
-                                                              (field e parent-is-snap)
-                                                              (field e fork-txid)
-                                                              (field e created-at-ms)
-                                                              (field e expires-at-ms))))))))))))
+        (let-view ([bs (field st branches)]
+                   [(s n) (vec-slice bs)])
+          (for-index ([i n])
+            (let-view ([e (slice-at s i)])
+              (let ([exp (field e expires-at-ms)]
+                    [is-cur (with-view ([nm e -> name]) (bytes-eq nm cur))])
+                (if (and (not is-cur) (> exp 0) (>= now-ms exp))
+                    (set! reaped (+ reaped 1))
+                    (begin
+                      (set! b-scanned (+ b-scanned 1))
+                      (with-view ([nm e -> name] [rt e -> root] [br e -> base-root] [pn e -> parent-name])
+                        (vec-push! kept (LocalBranchEntry (bytes-clone nm)
+                                                          (shared-clone rt)
+                                                          (shared-clone br)
+                                                          (bytes-clone pn)
+                                                          (field e parent-is-snap)
+                                                          (field e fork-txid)
+                                                          (field e created-at-ms)
+                                                          (field e expires-at-ms))))))))))
         (when (> reaped 0)
           (set-field! st branches kept)
           (local-maybe-release-shm-pin! st)))
@@ -1774,9 +1670,7 @@
      (let-view ([cp (shared-deref cp-sh)])
        (if (not (cow-pager-is-object? cp))
            (local-branch-switch! eng name)
-           (handle
-             (branch-switch-object-inner! eng cp name)
-             [(SuspendWait _tok) 0])))]))
+           (branch-switch-object-inner! eng cp name)))]))
 
 (define-fn (db-engine-branch-current [eng : (Ref DbEngine)]) -> Bytes
   (match (let-view ([cv (field eng cow-pager)]) (cow-vec-opt cv))
@@ -1800,9 +1694,7 @@
      (let-view ([cp (shared-deref cp-sh)])
        (if (not (cow-pager-is-object? cp))
            (local-branch-update-base! eng src-branch target-branch)
-           (handle
-             (branch-update-base-object-inner! cp src-branch target-branch)
-             [(SuspendWait _tok) 0])))]))
+           (branch-update-base-object-inner! cp src-branch target-branch)))]))
 
 ;; ============================================================================
 ;; 6. Streaming O(Changed-Pages) Structural CoW B+Tree Diff
@@ -1830,7 +1722,7 @@
 (define-fn (diff-resolve-node [cv : (Ref (Vec (Shared CowPager)))]
                               [node : (Ref (Shared BNode))]
                               [ctrs : (Mut DiffCounters)]) -> (Shared BNode)
-  #:effects (DiskIO Corrupt SuspendWait)
+  #:effects (DiskIO Corrupt)
   (let-view ([bn (shared-deref node)])
     (match bn
       [(BOnDisk pid txid _cnt _mver)
@@ -1897,7 +1789,7 @@
                                 [is-insert? : bool]
                                 [ctrs : (Mut DiffCounters)]
                                 [out : (Mut (Vec DiffEntry))]) -> Unit
-  #:effects (DiskIO Corrupt SuspendWait)
+  #:effects (DiskIO Corrupt)
   (let ([st (vec-new #:types (DiffFrame))])
     (vec-push! st (DiffFrame root #f 0 #f 0 start-idx))
     (loop ()
@@ -2005,7 +1897,7 @@
                          [tname : (Ref Bytes)]
                          [ctrs : (Mut DiffCounters)]
                          [out : (Mut (Vec DiffEntry))]) -> Unit
-  #:effects (DiskIO Corrupt SuspendWait)
+  #:effects (DiskIO Corrupt)
   (when (diff-bnode-same-disk? root-a root-b)
     (set-field! ctrs pruned (+ (field ctrs pruned) 1))
     (return (void)))
@@ -2125,7 +2017,7 @@
 (define-fn (diff-resolve-knode [cv : (Ref (Vec (Shared CowPager)))]
                                [node : (Ref (Shared KBNode))]
                                [ctrs : (Mut DiffCounters)]) -> (Shared KBNode)
-  #:effects (DiskIO Corrupt SuspendWait)
+  #:effects (DiskIO Corrupt)
   (let-view ([bn (shared-deref node)])
     (match bn
       [(KBOnDisk pid txid _cnt _mver)
@@ -2192,7 +2084,7 @@
                                  [is-insert? : bool]
                                  [ctrs : (Mut DiffCounters)]
                                  [out : (Mut (Vec DiffEntry))]) -> Unit
-  #:effects (DiskIO Corrupt SuspendWait)
+  #:effects (DiskIO Corrupt)
   (let ([st (vec-new #:types (KDiffFrame))])
     (vec-push! st (KDiffFrame root #f (bytes-empty) #f (bytes-empty) start-idx))
     (loop ()
@@ -2305,7 +2197,7 @@
                           [tname : (Ref Bytes)]
                           [ctrs : (Mut DiffCounters)]
                           [out : (Mut (Vec DiffEntry))]) -> Unit
-  #:effects (DiskIO Corrupt SuspendWait)
+  #:effects (DiskIO Corrupt)
   (when (diff-kbnode-same-disk? root-a root-b)
     (set-field! ctrs pruned (+ (field ctrs pruned) 1))
     (return (void)))
@@ -2513,27 +2405,25 @@
          (diff-collect-indexes! nch out))])))
 
 (define-fn (diff-find-table-idx [ts : (Ref (Vec DiffTableMeta))] [name : (Ref Bytes)]) -> i64
-  (vec-with-slice #:types (DiffTableMeta i64) ts
-    (lambda ([s : (Ref (Slice DiffTableMeta n))] [n : u64])
-      (loop ([i : u64 0]) #:invariant (<= i n)
-        (cond
-          [(= i n) -1]
-          [(with-view ([e s -> (slice-at i)] [en e -> name]) (bytes-eq en name))
-           (zext i64 i)]
-          [else (recur (+ i 1))])))))
+  (let-view ([(s n) (vec-slice ts)])
+    (loop ([i : u64 0]) #:invariant (<= i n)
+      (cond
+        [(= i n) -1]
+        [(with-view ([e s -> (slice-at i)] [en e -> name]) (bytes-eq en name))
+         (zext i64 i)]
+        [else (recur (+ i 1))]))))
 
 (define-fn (diff-find-index-idx [is : (Ref (Vec DiffIndexMeta))] [name : (Ref Bytes)]) -> i64
-  (vec-with-slice #:types (DiffIndexMeta i64) is
-    (lambda ([s : (Ref (Slice DiffIndexMeta n))] [n : u64])
-      (loop ([i : u64 0]) #:invariant (<= i n)
-        (cond
-          [(= i n) -1]
-          [(with-view ([e s -> (slice-at i)] [en e -> name]) (bytes-eq en name))
-           (zext i64 i)]
-          [else (recur (+ i 1))])))))
+  (let-view ([(s n) (vec-slice is)])
+    (loop ([i : u64 0]) #:invariant (<= i n)
+      (cond
+        [(= i n) -1]
+        [(with-view ([e s -> (slice-at i)] [en e -> name]) (bytes-eq en name))
+         (zext i64 i)]
+        [else (recur (+ i 1))]))))
 
 (define-fn (diff-load-root-at-rel! [cp : (Ref CowPager)] [rel : (Ref Bytes)]) -> (Shared DbRoot)
-  #:effects (DiskIO Corrupt SuspendWait)
+  #:effects (DiskIO Corrupt)
   (match (cow-pager-get-head-at-rel-key! cp rel)
     [(ObjHeadMissing)     (perform DiskIO)]
     [(ObjHeadNotModified) (perform DiskIO)]
@@ -2549,7 +2439,7 @@
                         [root-a : (Ref (Shared DbRoot))]
                         [root-b : (Ref (Shared DbRoot))]
                         [include-add-drop-rows? : bool]) -> DiffResult
-  #:effects (DiskIO Corrupt SuspendWait)
+  #:effects (DiskIO Corrupt)
   (let ([entries (vec-new #:types (DiffEntry))]
         [ctrs    (DiffCounters 0 0)]
         [tabs-a  (vec-new #:types (DiffTableMeta))]
@@ -2568,25 +2458,14 @@
     (let ([na (vec-len tabs-a)])
       (loop ([i : u64 0]) #:invariant (<= i na)
         (when (< i na)
-          (let ([tname (vec-with-slice #:types (DiffTableMeta Bytes) tabs-a
-                         (lambda ([s : (Ref (Slice DiffTableMeta n))] [n : u64])
-                           (if (< i n) (with-view ([e s -> (slice-at i)] [nm e -> name]) (bytes-clone nm)) (bytes-empty))))]
-                [tida  (vec-with-slice #:types (DiffTableMeta u32) tabs-a
-                         (lambda ([s : (Ref (Slice DiffTableMeta n))] [n : u64])
-                           (if (< i n) (with-view ([e s -> (slice-at i)]) (field e tid)) (trunc u32 0))))]
-                [sba   (vec-with-slice #:types (DiffTableMeta Bytes) tabs-a
-                         (lambda ([s : (Ref (Slice DiffTableMeta n))] [n : u64])
-                           (if (< i n) (with-view ([e s -> (slice-at i)] [sb e -> schema]) (bytes-clone sb)) (bytes-empty))))]
-                [tra   (vec-with-slice #:types (DiffTableMeta (Shared BNode)) tabs-a
-                         (lambda ([s : (Ref (Slice DiffTableMeta n))] [n : u64])
-                           (if (< i n) (with-view ([e s -> (slice-at i)] [tr e -> tree]) (shared-clone tr)) (btree-empty))))]
-                [clua  (vec-with-slice #:types (DiffTableMeta bool) tabs-a
-                         (lambda ([s : (Ref (Slice DiffTableMeta n))] [n : u64])
-                           (if (< i n) (with-view ([e s -> (slice-at i)]) (field e is-clustered)) #f)))]
-                [ktra  (vec-with-slice #:types (DiffTableMeta (Shared KBNode)) tabs-a
-                         (lambda ([s : (Ref (Slice DiffTableMeta n))] [n : u64])
-                           (if (< i n) (with-view ([e s -> (slice-at i)] [kt e -> ktree]) (shared-clone kt)) (kbtree-empty))))])
-            (let ([j (diff-find-table-idx tabs-b tname)])
+          (when-let ([(Some ea) (vec-get tabs-a i)])
+            (let* ([tname (with-view ([nm ea -> name]) (bytes-clone nm))]
+                   [tida  (field ea tid)]
+                   [sba   (with-view ([sb ea -> schema]) (bytes-clone sb))]
+                   [tra   (with-view ([tr ea -> tree]) (shared-clone tr))]
+                   [clua  (field ea is-clustered)]
+                   [ktra  (with-view ([kt ea -> ktree]) (shared-clone kt))]
+                   [j     (diff-find-table-idx tabs-b tname)])
               (if (< j 0)
                   (begin
                     (vec-push! entries (DiffEntry (DIFF_TABLE_DROP) tida 0 (bytes-clone tname) sba (bytes-empty) (bytes-empty)))
@@ -2594,94 +2473,63 @@
                       (if clua
                           (diff-drain-ksubtree! cv ktra 0 tida tname #f ctrs entries)
                           (diff-drain-subtree! cv tra 0 tida tname #f ctrs entries))))
-                  (let* ([ju   (zext u64 j)]
-                         [tidb (vec-with-slice #:types (DiffTableMeta u32) tabs-b
-                                 (lambda ([s : (Ref (Slice DiffTableMeta n))] [n : u64])
-                                   (if (< ju n) (with-view ([e s -> (slice-at ju)]) (field e tid)) (trunc u32 0))))]
-                         [sbb  (vec-with-slice #:types (DiffTableMeta Bytes) tabs-b
-                                 (lambda ([s : (Ref (Slice DiffTableMeta n))] [n : u64])
-                                   (if (< ju n) (with-view ([e s -> (slice-at ju)] [sb e -> schema]) (bytes-clone sb)) (bytes-empty))))]
-                         [trb  (vec-with-slice #:types (DiffTableMeta (Shared BNode)) tabs-b
-                                 (lambda ([s : (Ref (Slice DiffTableMeta n))] [n : u64])
-                                   (if (< ju n) (with-view ([e s -> (slice-at ju)] [tr e -> tree]) (shared-clone tr)) (btree-empty))))]
-                         [club (vec-with-slice #:types (DiffTableMeta bool) tabs-b
-                                 (lambda ([s : (Ref (Slice DiffTableMeta n))] [n : u64])
-                                   (if (< ju n) (with-view ([e s -> (slice-at ju)]) (field e is-clustered)) #f)))]
-                         [ktrb (vec-with-slice #:types (DiffTableMeta (Shared KBNode)) tabs-b
-                                 (lambda ([s : (Ref (Slice DiffTableMeta n))] [n : u64])
-                                   (if (< ju n) (with-view ([e s -> (slice-at ju)] [kt e -> ktree]) (shared-clone kt)) (kbtree-empty))))])
-                    (when (not (bytes-eq sba sbb))
-                      (vec-push! entries (DiffEntry (DIFF_TABLE_SCHEMA) tidb 0 (bytes-clone tname) sba sbb (bytes-empty))))
-                    (cond
-                      [(and clua club) (diff-kbtrees! cv ktra ktrb tidb tname ctrs entries)]
-                      [(and (not clua) (not club)) (diff-btrees! cv tra trb tidb tname ctrs entries)]
-                      [else
-                       (if clua
-                           (diff-drain-ksubtree! cv ktra 0 tida tname #f ctrs entries)
-                           (diff-drain-subtree! cv tra 0 tida tname #f ctrs entries))
-                       (if club
-                           (diff-drain-ksubtree! cv ktrb 0 tidb tname #t ctrs entries)
-                           (diff-drain-subtree! cv trb 0 tidb tname #t ctrs entries))])))))
+                  (when-let ([(Some eb) (vec-get tabs-b (zext u64 j))])
+                    (let ([tidb (field eb tid)]
+                          [sbb  (with-view ([sb eb -> schema]) (bytes-clone sb))]
+                          [trb  (with-view ([tr eb -> tree]) (shared-clone tr))]
+                          [club (field eb is-clustered)]
+                          [ktrb (with-view ([kt eb -> ktree]) (shared-clone kt))])
+                      (when (not (bytes-eq sba sbb))
+                        (vec-push! entries (DiffEntry (DIFF_TABLE_SCHEMA) tidb 0 (bytes-clone tname) sba sbb (bytes-empty))))
+                      (cond
+                        [(and clua club) (diff-kbtrees! cv ktra ktrb tidb tname ctrs entries)]
+                        [(and (not clua) (not club)) (diff-btrees! cv tra trb tidb tname ctrs entries)]
+                        [else
+                         (if clua
+                             (diff-drain-ksubtree! cv ktra 0 tida tname #f ctrs entries)
+                             (diff-drain-subtree! cv tra 0 tida tname #f ctrs entries))
+                         (if club
+                             (diff-drain-ksubtree! cv ktrb 0 tidb tname #t ctrs entries)
+                             (diff-drain-subtree! cv trb 0 tidb tname #t ctrs entries))]))))))
           (recur (+ i 1)))))
     ;; 2. Tables only in B (added)
     (let ([nb (vec-len tabs-b)])
       (loop ([j : u64 0]) #:invariant (<= j nb)
         (when (< j nb)
-          (let ([tname (vec-with-slice #:types (DiffTableMeta Bytes) tabs-b
-                         (lambda ([s : (Ref (Slice DiffTableMeta n))] [n : u64])
-                           (if (< j n) (with-view ([e s -> (slice-at j)] [nm e -> name]) (bytes-clone nm)) (bytes-empty))))]
-                [tidb  (vec-with-slice #:types (DiffTableMeta u32) tabs-b
-                         (lambda ([s : (Ref (Slice DiffTableMeta n))] [n : u64])
-                           (if (< j n) (with-view ([e s -> (slice-at j)]) (field e tid)) (trunc u32 0))))]
-                [sbb   (vec-with-slice #:types (DiffTableMeta Bytes) tabs-b
-                         (lambda ([s : (Ref (Slice DiffTableMeta n))] [n : u64])
-                           (if (< j n) (with-view ([e s -> (slice-at j)] [sb e -> schema]) (bytes-clone sb)) (bytes-empty))))]
-                [trb   (vec-with-slice #:types (DiffTableMeta (Shared BNode)) tabs-b
-                         (lambda ([s : (Ref (Slice DiffTableMeta n))] [n : u64])
-                           (if (< j n) (with-view ([e s -> (slice-at j)] [tr e -> tree]) (shared-clone tr)) (btree-empty))))]
-                [club  (vec-with-slice #:types (DiffTableMeta bool) tabs-b
-                         (lambda ([s : (Ref (Slice DiffTableMeta n))] [n : u64])
-                           (if (< j n) (with-view ([e s -> (slice-at j)]) (field e is-clustered)) #f)))]
-                [ktrb  (vec-with-slice #:types (DiffTableMeta (Shared KBNode)) tabs-b
-                         (lambda ([s : (Ref (Slice DiffTableMeta n))] [n : u64])
-                           (if (< j n) (with-view ([e s -> (slice-at j)] [kt e -> ktree]) (shared-clone kt)) (kbtree-empty))))])
-            (when (< (diff-find-table-idx tabs-a tname) 0)
-              (vec-push! entries (DiffEntry (DIFF_TABLE_ADD) tidb 0 (bytes-clone tname) (bytes-empty) sbb (bytes-empty)))
-              (when include-add-drop-rows?
-                (if club
-                    (diff-drain-ksubtree! cv ktrb 0 tidb tname #t ctrs entries)
-                    (diff-drain-subtree! cv trb 0 tidb tname #t ctrs entries)))))
+          (when-let ([(Some eb) (vec-get tabs-b j)])
+            (let ([tname (with-view ([nm eb -> name]) (bytes-clone nm))]
+                  [tidb  (field eb tid)]
+                  [sbb   (with-view ([sb eb -> schema]) (bytes-clone sb))]
+                  [trb   (with-view ([tr eb -> tree]) (shared-clone tr))]
+                  [club  (field eb is-clustered)]
+                  [ktrb  (with-view ([kt eb -> ktree]) (shared-clone kt))])
+              (when (< (diff-find-table-idx tabs-a tname) 0)
+                (vec-push! entries (DiffEntry (DIFF_TABLE_ADD) tidb 0 (bytes-clone tname) (bytes-empty) sbb (bytes-empty)))
+                (when include-add-drop-rows?
+                  (if club
+                      (diff-drain-ksubtree! cv ktrb 0 tidb tname #t ctrs entries)
+                      (diff-drain-subtree! cv trb 0 tidb tname #t ctrs entries))))))
           (recur (+ j 1)))))
     ;; 3. Index additions & drops
     (let ([nia (vec-len idxs-a)])
       (loop ([i : u64 0]) #:invariant (<= i nia)
         (when (< i nia)
-          (let ([iname (vec-with-slice #:types (DiffIndexMeta Bytes) idxs-a
-                         (lambda ([s : (Ref (Slice DiffIndexMeta n))] [n : u64])
-                           (if (< i n) (with-view ([e s -> (slice-at i)] [nm e -> name]) (bytes-clone nm)) (bytes-empty))))]
-                [iida  (vec-with-slice #:types (DiffIndexMeta u32) idxs-a
-                         (lambda ([s : (Ref (Slice DiffIndexMeta n))] [n : u64])
-                           (if (< i n) (with-view ([e s -> (slice-at i)]) (field e iid)) (trunc u32 0))))]
-                [sqla  (vec-with-slice #:types (DiffIndexMeta Bytes) idxs-a
-                         (lambda ([s : (Ref (Slice DiffIndexMeta n))] [n : u64])
-                           (if (< i n) (with-view ([e s -> (slice-at i)] [sq e -> sql]) (bytes-clone sq)) (bytes-empty))))])
-            (when (< (diff-find-index-idx idxs-b iname) 0)
-              (vec-push! entries (DiffEntry (DIFF_INDEX_DROP) iida 0 iname sqla (bytes-empty) (bytes-empty)))))
+          (when-let ([(Some ea) (vec-get idxs-a i)])
+            (let ([iname (with-view ([nm ea -> name]) (bytes-clone nm))]
+                  [iida  (field ea iid)]
+                  [sqla  (with-view ([sq ea -> sql]) (bytes-clone sq))])
+              (when (< (diff-find-index-idx idxs-b iname) 0)
+                (vec-push! entries (DiffEntry (DIFF_INDEX_DROP) iida 0 iname sqla (bytes-empty) (bytes-empty))))))
           (recur (+ i 1)))))
     (let ([nib (vec-len idxs-b)])
       (loop ([j : u64 0]) #:invariant (<= j nib)
         (when (< j nib)
-          (let ([iname (vec-with-slice #:types (DiffIndexMeta Bytes) idxs-b
-                         (lambda ([s : (Ref (Slice DiffIndexMeta n))] [n : u64])
-                           (if (< j n) (with-view ([e s -> (slice-at j)] [nm e -> name]) (bytes-clone nm)) (bytes-empty))))]
-                [iidb  (vec-with-slice #:types (DiffIndexMeta u32) idxs-b
-                         (lambda ([s : (Ref (Slice DiffIndexMeta n))] [n : u64])
-                           (if (< j n) (with-view ([e s -> (slice-at j)]) (field e iid)) (trunc u32 0))))]
-                [sqlb  (vec-with-slice #:types (DiffIndexMeta Bytes) idxs-b
-                         (lambda ([s : (Ref (Slice DiffIndexMeta n))] [n : u64])
-                           (if (< j n) (with-view ([e s -> (slice-at j)] [sq e -> sql]) (bytes-clone sq)) (bytes-empty))))])
-            (when (< (diff-find-index-idx idxs-a iname) 0)
-              (vec-push! entries (DiffEntry (DIFF_INDEX_ADD) iidb 0 iname (bytes-empty) sqlb (bytes-empty)))))
+          (when-let ([(Some eb) (vec-get idxs-b j)])
+            (let ([iname (with-view ([nm eb -> name]) (bytes-clone nm))]
+                  [iidb  (field eb iid)]
+                  [sqlb  (with-view ([sq eb -> sql]) (bytes-clone sq))])
+              (when (< (diff-find-index-idx idxs-a iname) 0)
+                (vec-push! entries (DiffEntry (DIFF_INDEX_ADD) iidb 0 iname (bytes-empty) sqlb (bytes-empty))))))
           (recur (+ j 1)))))
     (DiffResult (BR_OK) (field ctrs pruned) (field ctrs loaded) entries)))
 
@@ -2690,7 +2538,6 @@
                              [a-kind : i32] [a-name : (Ref Bytes)]
                              [b-kind : i32] [b-name : (Ref Bytes)]
                              [include-add-drop-rows? : bool]) -> DiffResult
-  #:effects (SuspendWait)
   (handle
     (let ([reg-etag (bytes-empty)])
       (let ([reg (br-load-reg-or-empty cp reg-etag)])
@@ -2717,9 +2564,7 @@
       [(SomeCowPager cp-sh)
        (let-view ([cp (shared-deref cp-sh)])
          (if (cow-pager-is-object? cp)
-             (handle
-               (diff-refs-inner! cv cp a-kind a-name b-kind b-name include-add-drop-rows?)
-               [(SuspendWait _tok) 0])
+             (diff-refs-inner! cv cp a-kind a-name b-kind b-name include-add-drop-rows?)
              (begin
                (var [ra-opt : OptDbRoot (NoDbRoot)])
                (var [rb-opt : OptDbRoot (NoDbRoot)])
@@ -2733,9 +2578,7 @@
                     [(NoDbRoot) (DiffResult (BR_NOT_FOUND) 0 0 (vec-new #:types (DiffEntry)))]
                     [(SomeDbRoot rb)
                      (handle
-                       (handle
-                         (diff-roots! cv ra rb include-add-drop-rows?)
-                         [(SuspendWait _tok) 0])
+                       (diff-roots! cv ra rb include-add-drop-rows?)
                        [(DiskIO)  (DiffResult (BR_ERR) 0 0 (vec-new #:types (DiffEntry)))]
                        [(Corrupt) (DiffResult (BR_CORRUPT) 0 0 (vec-new #:types (DiffEntry)))])])]))))]
       [(NoCowPager)
@@ -2751,9 +2594,7 @@
             [(NoDbRoot) (DiffResult (BR_NOT_FOUND) 0 0 (vec-new #:types (DiffEntry)))]
             [(SomeDbRoot rb)
              (handle
-               (handle
-                 (diff-roots! cv ra rb include-add-drop-rows?)
-                 [(SuspendWait _tok) 0])
+               (diff-roots! cv ra rb include-add-drop-rows?)
                [(DiskIO)  (DiffResult (BR_ERR) 0 0 (vec-new #:types (DiffEntry)))]
                [(Corrupt) (DiffResult (BR_CORRUPT) 0 0 (vec-new #:types (DiffEntry)))])])])])))
 
@@ -2774,21 +2615,19 @@
             [(SomeCowPager cp-sh)
              (let-view ([cp (shared-deref cp-sh)])
                (handle
-                 (handle
-                   (let ([reg-etag (bytes-empty)])
-                     (let ([reg (br-load-reg-or-empty cp reg-etag)])
-                       (let ([huid (branch-registry-find-branch-uid reg src-branch)]
-                             [buid (branch-registry-find-branch-base-uid reg src-branch)])
-                         (cond
-                           [(= huid 0) (DiffResult (BR_NOT_FOUND) 0 0 (vec-new #:types (DiffEntry)))]
-                           [(= buid 0) (DiffResult (BR_ERR) 0 0 (vec-new #:types (DiffEntry)))]
-                           [else
-                            (let* ([brel   (branch-format-snap-rel-key buid)]
-                                   [hrel   (branch-format-head-rel-key huid)]
-                                   [root-a (diff-load-root-at-rel! cp brel)]
-                                   [root-b (diff-load-root-at-rel! cp hrel)])
-                              (diff-roots! cv root-a root-b include-add-drop-rows?))]))))
-                   [(SuspendWait _tok) 0])
+                 (let ([reg-etag (bytes-empty)])
+                   (let ([reg (br-load-reg-or-empty cp reg-etag)])
+                     (let ([huid (branch-registry-find-branch-uid reg src-branch)]
+                           [buid (branch-registry-find-branch-base-uid reg src-branch)])
+                       (cond
+                         [(= huid 0) (DiffResult (BR_NOT_FOUND) 0 0 (vec-new #:types (DiffEntry)))]
+                         [(= buid 0) (DiffResult (BR_ERR) 0 0 (vec-new #:types (DiffEntry)))]
+                         [else
+                          (let* ([brel   (branch-format-snap-rel-key buid)]
+                                 [hrel   (branch-format-head-rel-key huid)]
+                                 [root-a (diff-load-root-at-rel! cp brel)]
+                                 [root-b (diff-load-root-at-rel! cp hrel)])
+                            (diff-roots! cv root-a root-b include-add-drop-rows?))]))))
                  [(DiskIO)  (DiffResult (BR_ERR) 0 0 (vec-new #:types (DiffEntry)))]
                  [(Corrupt) (DiffResult (BR_CORRUPT) 0 0 (vec-new #:types (DiffEntry)))]))])
           (begin
@@ -2798,14 +2637,11 @@
               (local-sync-cur-root! eng st)
               (let ([bidx (with-view ([bs st -> branches]) (local-find-branch-idx bs src-branch))])
                 (when (>= bidx 0)
-                  (let ([bi (zext u64 bidx)])
-                    (with-view ([bs st -> branches])
-                      (vec-with-slice #:types (LocalBranchEntry Unit) bs
-                        (lambda ([s : (Ref (Slice LocalBranchEntry n))] [n : u64])
-                          (when (< bi n)
-                            (with-view ([e s -> (slice-at bi)] [br e -> base-root] [rt e -> root])
-                              (set! base-opt (SomeDbRoot (shared-clone br)))
-                              (set! head-opt (SomeDbRoot (shared-clone rt))))))))))))
+                  (with-view ([bs st -> branches])
+                    (when-let ([(Some e) (vec-get bs (zext u64 bidx))])
+                      (with-view ([br e -> base-root] [rt e -> root])
+                        (set! base-opt (SomeDbRoot (shared-clone br)))
+                        (set! head-opt (SomeDbRoot (shared-clone rt)))))))))
             (match base-opt
               [(NoDbRoot) (DiffResult (BR_NOT_FOUND) 0 0 (vec-new #:types (DiffEntry)))]
               [(SomeDbRoot ra)
@@ -2813,9 +2649,7 @@
                  [(NoDbRoot) (DiffResult (BR_NOT_FOUND) 0 0 (vec-new #:types (DiffEntry)))]
                  [(SomeDbRoot rb)
                   (handle
-                    (handle
-                      (diff-roots! cv ra rb include-add-drop-rows?)
-                      [(SuspendWait _tok) 0])
+                    (diff-roots! cv ra rb include-add-drop-rows?)
                     [(DiskIO)  (DiffResult (BR_ERR) 0 0 (vec-new #:types (DiffEntry)))]
                     [(Corrupt) (DiffResult (BR_CORRUPT) 0 0 (vec-new #:types (DiffEntry)))])])]))))))
 
@@ -2838,22 +2672,20 @@
               [(SomeCowPager cp-sh)
                (let-view ([cp (shared-deref cp-sh)])
                  (handle
-                   (handle
-                     (let ([reg-etag (bytes-empty)])
-                       (let ([reg (br-load-reg-or-empty cp reg-etag)])
-                         (let ([buid (branch-registry-find-branch-base-uid reg src-branch)])
-                           (if (= buid 0)
-                               (if (= (branch-registry-find-branch-uid reg src-branch) 0)
-                                   (DiffResult (BR_NOT_FOUND) 0 0 (vec-new #:types (DiffEntry)))
-                                   (DiffResult (BR_ERR) 0 0 (vec-new #:types (DiffEntry))))
-                               (match (br-resolve-ref reg (DB_REF_BRANCH) target-branch)
-                                 [(NoRefKey) (DiffResult (BR_NOT_FOUND) 0 0 (vec-new #:types (DiffEntry)))]
-                                 [(SomeRefKey trel _tuid _tc)
-                                  (let* ([brel   (branch-format-snap-rel-key buid)]
-                                         [root-a (diff-load-root-at-rel! cp brel)]
-                                         [root-b (diff-load-root-at-rel! cp trel)])
-                                    (diff-roots! cv root-a root-b include-add-drop-rows?))])))))
-                     [(SuspendWait _tok) 0])
+                   (let ([reg-etag (bytes-empty)])
+                     (let ([reg (br-load-reg-or-empty cp reg-etag)])
+                       (let ([buid (branch-registry-find-branch-base-uid reg src-branch)])
+                         (if (= buid 0)
+                             (if (= (branch-registry-find-branch-uid reg src-branch) 0)
+                                 (DiffResult (BR_NOT_FOUND) 0 0 (vec-new #:types (DiffEntry)))
+                                 (DiffResult (BR_ERR) 0 0 (vec-new #:types (DiffEntry))))
+                             (match (br-resolve-ref reg (DB_REF_BRANCH) target-branch)
+                               [(NoRefKey) (DiffResult (BR_NOT_FOUND) 0 0 (vec-new #:types (DiffEntry)))]
+                               [(SomeRefKey trel _tuid _tc)
+                                (let* ([brel   (branch-format-snap-rel-key buid)]
+                                       [root-a (diff-load-root-at-rel! cp brel)]
+                                       [root-b (diff-load-root-at-rel! cp trel)])
+                                  (diff-roots! cv root-a root-b include-add-drop-rows?))])))))
                    [(DiskIO)  (DiffResult (BR_ERR) 0 0 (vec-new #:types (DiffEntry)))]
                    [(Corrupt) (DiffResult (BR_CORRUPT) 0 0 (vec-new #:types (DiffEntry)))]))])
             (begin
@@ -2863,13 +2695,10 @@
                 (local-sync-cur-root! eng st)
                 (let ([bidx (with-view ([bs st -> branches]) (local-find-branch-idx bs src-branch))])
                   (when (>= bidx 0)
-                    (let ([bi (zext u64 bidx)])
-                      (with-view ([bs st -> branches])
-                        (vec-with-slice #:types (LocalBranchEntry Unit) bs
-                          (lambda ([s : (Ref (Slice LocalBranchEntry n))] [n : u64])
-                            (when (< bi n)
-                              (with-view ([e s -> (slice-at bi)] [br e -> base-root])
-                                (set! base-opt (SomeDbRoot (shared-clone br)))))))))))
+                    (with-view ([bs st -> branches])
+                      (when-let ([(Some e) (vec-get bs (zext u64 bidx))])
+                        (with-view ([br e -> base-root])
+                          (set! base-opt (SomeDbRoot (shared-clone br))))))))
                 (set! tgt-opt (local-resolve-root-locked eng st (DB_REF_BRANCH) target-branch)))
               (match base-opt
                 [(NoDbRoot) (DiffResult (BR_NOT_FOUND) 0 0 (vec-new #:types (DiffEntry)))]
@@ -2878,9 +2707,7 @@
                    [(NoDbRoot) (DiffResult (BR_NOT_FOUND) 0 0 (vec-new #:types (DiffEntry)))]
                    [(SomeDbRoot rb)
                     (handle
-                      (handle
-                        (diff-roots! cv ra rb include-add-drop-rows?)
-                        [(SuspendWait _tok) 0])
+                      (diff-roots! cv ra rb include-add-drop-rows?)
                       [(DiskIO)  (DiffResult (BR_ERR) 0 0 (vec-new #:types (DiffEntry)))]
                       [(Corrupt) (DiffResult (BR_CORRUPT) 0 0 (vec-new #:types (DiffEntry)))])])])))))))
 
@@ -2920,14 +2747,12 @@
             [(SomeCowPager cp-sh)
              (let-view ([cp (shared-deref cp-sh)])
                (handle
-                 (handle
-                   (let ([reg-etag (bytes-empty)])
-                     (let ([reg (br-load-reg-or-empty cp reg-etag)])
-                       (match (br-resolve-ref reg ref-kind ref-name)
-                         [(NoRefKey) (set! rc-val (BR_NOT_FOUND))]
-                         [(SomeRefKey rel _uid _c)
-                          (set! ropt (SomeDbRoot (diff-load-root-at-rel! cp rel)))])))
-                   [(SuspendWait _tok) 0])
+                 (let ([reg-etag (bytes-empty)])
+                   (let ([reg (br-load-reg-or-empty cp reg-etag)])
+                     (match (br-resolve-ref reg ref-kind ref-name)
+                       [(NoRefKey) (set! rc-val (BR_NOT_FOUND))]
+                       [(SomeRefKey rel _uid _c)
+                        (set! ropt (SomeDbRoot (diff-load-root-at-rel! cp rel)))])))
                  [(DiskIO)  (set! rc-val (BR_ERR))]
                  [(Corrupt) (set! rc-val (BR_CORRUPT))]))])
           (with-view ([st (mutex-lock-view (field eng local-branches))])
@@ -2949,91 +2774,80 @@
 
 (define-fn (ref-view-scan-table! [rv : (Ref RefView)] [table-idx : u64]) -> i32
   #:effects (RefEmitRow)
-  (let ([found : bool
-         (with-view ([ts rv -> tables]) (< table-idx (vec-len ts)))]
-        [is-clu : bool
-         (with-view ([ts rv -> tables])
-           (vec-with-slice #:types (DiffTableMeta bool) ts
-             (lambda ([s : (Ref (Slice DiffTableMeta n))] [n : u64])
-               (if (< table-idx n)
-                   (with-view ([e s -> (slice-at table-idx)]) (field e is-clustered))
-                   #f))))])
-    (unless found (return (BR_NOT_FOUND)))
-    (if is-clu
-        (let ([kroot : (Shared KBNode)
-               (with-view ([ts rv -> tables])
-                 (vec-with-slice #:types (DiffTableMeta (Shared KBNode)) ts
-                   (lambda ([s : (Ref (Slice DiffTableMeta n))] [n : u64])
-                     (if (< table-idx n)
-                         (with-view ([e s -> (slice-at table-idx)] [kt e -> ktree]) (shared-clone kt))
-                         (kbtree-empty)))))])
-          (with-view ([cv rv -> cv])
-            (let ([ctrs (DiffCounters 0 0)]
-                  [st   (vec-new #:types (KDiffFrame))])
-              (vec-push! st (KDiffFrame kroot #f (bytes-empty) #f (bytes-empty) 0))
-              (handle
-                (handle
-                  (begin
-                    (loop ()
-                      (match (vec-pop! st)
-                        [(VecNone) (void)]
-                        [(VecSome fr)
-                         (let ([res (with-view ([nd fr -> node]) (diff-resolve-knode cv nd ctrs))])
-                           (let-view ([rn (shared-deref res)])
-                             (match rn
-                               [(KBLeaf lf)
-                                (let ([cnt (field lf count)])
-                                  (when (<= cnt 64)
-                                    (loop ([i : u64 0]) #:invariant (<= i cnt)
-                                      (when (< i cnt)
-                                        (let ([v (kleaf-clone-val lf i)])
-                                          (perform RefEmitRow 0 v))
-                                        (recur (+ i 1))))))]
-                               [(KBInternal _in)
-                                (let ([eb (bytes-empty)])
-                                  (diff-push-kinternal-children! st res #f eb #f eb))]
-                               [(KBOnDisk _p _t _c _m) (void)])))
-                         (recur)]))
-                    (BR_OK))
-                  [(SuspendWait _tok) 0])
+  (var [found : bool #f])
+  (var [is-clu : bool #f])
+  (with-view ([ts rv -> tables])
+    (when-let ([(Some e) (vec-get ts table-idx)])
+      (set! found #t)
+      (set! is-clu (field e is-clustered))))
+  (unless found (return (BR_NOT_FOUND)))
+  (if is-clu
+      (let ([kroot : (Shared KBNode)
+             (with-view ([ts rv -> tables])
+               (if-let ([(Some e) (vec-get ts table-idx)])
+                 (with-view ([kt e -> ktree]) (shared-clone kt))
+                 (kbtree-empty)))])
+        (with-view ([cv rv -> cv])
+          (let ([ctrs (DiffCounters 0 0)]
+                [st   (vec-new #:types (KDiffFrame))])
+            (vec-push! st (KDiffFrame kroot #f (bytes-empty) #f (bytes-empty) 0))
+            (handle
+              (begin
+                  (loop ()
+                    (match (vec-pop! st)
+                      [(VecNone) (void)]
+                      [(VecSome fr)
+                       (let ([res (with-view ([nd fr -> node]) (diff-resolve-knode cv nd ctrs))])
+                         (let-view ([rn (shared-deref res)])
+                           (match rn
+                             [(KBLeaf lf)
+                              (let ([cnt (field lf count)])
+                                (when (<= cnt 64)
+                                  (loop ([i : u64 0]) #:invariant (<= i cnt)
+                                    (when (< i cnt)
+                                      (let ([v (kleaf-clone-val lf i)])
+                                        (perform RefEmitRow 0 v))
+                                      (recur (+ i 1))))))]
+                             [(KBInternal _in)
+                              (let ([eb (bytes-empty)])
+                                (diff-push-kinternal-children! st res #f eb #f eb))]
+                             [(KBOnDisk _p _t _c _m) (void)])))
+                       (recur)]))
+                  (BR_OK))
                 [(DiskIO)  (BR_ERR)]
                 [(Corrupt) (BR_CORRUPT)]))))
         (let ([root : (Shared BNode)
                (with-view ([ts rv -> tables])
-                 (vec-with-slice #:types (DiffTableMeta (Shared BNode)) ts
-                   (lambda ([s : (Ref (Slice DiffTableMeta n))] [n : u64])
-                     (if (< table-idx n)
-                         (with-view ([e s -> (slice-at table-idx)] [tr e -> tree]) (shared-clone tr))
-                         (btree-empty)))))])
+                 (if-let ([(Some e) (vec-get ts table-idx)])
+                   (with-view ([tr e -> tree]) (shared-clone tr))
+                   (btree-empty)))])
           (with-view ([cv rv -> cv])
             (let ([ctrs (DiffCounters 0 0)]
                   [st   (vec-new #:types (DiffFrame))])
               (vec-push! st (DiffFrame root #f 0 #f 0 0))
               (handle
-                (handle
-                  (begin
-                    (loop ()
-                      (match (vec-pop! st)
-                        [(VecNone) (void)]
-                        [(VecSome fr)
-                         (let ([res (with-view ([nd fr -> node]) (diff-resolve-node cv nd ctrs))])
-                           (let-view ([rn (shared-deref res)])
-                             (match rn
-                               [(BLeaf lf)
-                                (let ([cnt (field lf count)])
-                                  (when (<= cnt 64)
-                                    (with-view ([ks lf -> keys])
-                                      (loop ([i : u64 0]) #:invariant (<= i cnt)
-                                        (when (< i cnt)
-                                          (let ([k (array-ref ks i)]
-                                                [v (leaf-val-copy lf i)])
-                                            (perform RefEmitRow k v))
-                                          (recur (+ i 1)))))))]
-                               [(BInternal _in)
-                                (diff-push-internal-children! st res #f 0 #f 0)]
-                               [(BOnDisk _p _t _c _m) (void)])))
-                         (recur)]))
-                    (BR_OK))
-                  [(SuspendWait _tok) 0])
+                (begin
+                  (loop ()
+                    (match (vec-pop! st)
+                      [(VecNone) (void)]
+                      [(VecSome fr)
+                       (let ([res (with-view ([nd fr -> node]) (diff-resolve-node cv nd ctrs))])
+                         (let-view ([rn (shared-deref res)])
+                           (match rn
+                             [(BLeaf lf)
+                              (let ([cnt (field lf count)])
+                                (when (<= cnt 64)
+                                  (with-view ([ks lf -> keys])
+                                    (loop ([i : u64 0]) #:invariant (<= i cnt)
+                                      (when (< i cnt)
+                                        (let ([k (array-ref ks i)]
+                                              [v (leaf-val-copy lf i)])
+                                          (perform RefEmitRow k v))
+                                        (recur (+ i 1)))))))]
+                             [(BInternal _in)
+                              (diff-push-internal-children! st res #f 0 #f 0)]
+                             [(BOnDisk _p _t _c _m) (void)])))
+                       (recur)]))
+                  (BR_OK))
                 [(DiskIO)  (BR_ERR)]
-                [(Corrupt) (BR_CORRUPT)])))))))
+                [(Corrupt) (BR_CORRUPT)]))))))

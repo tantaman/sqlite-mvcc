@@ -5,6 +5,14 @@
   (deps bedrock/std sqlite/common sqlite/format sqlite/grammar sqlite/storage sqlite/search sqlite/ext sqlite/runtime sqlite/sql-core sqlite/sql-rows sqlite/sql-search sqlite/sql-plan)
   (cone-excludes sqlite/s3 sqlite/sql-write sqlite/sql-branch sqlite/sql-repl sqlite/rt sqlite/ext-abi sqlite daemon)
   (unsafe none)
+  (effects (allow
+    CasConflict Conflict CorrResolveFrom CorrTableHasCol DiskIO EmitKvSpan EmitValSpan
+    ExtClockMillis ExtLocalOffset IndexCorrupt IndexInterrupt KEmitKeyBlock KEmitKeySpan
+    KEmitKvSpan KEmitValSpan KScanKeySpan LacksColumn PlanHoisted PlanOuter ReadIndexSample RecordAggregate
+    RichEnumFindByName RichEnumGetInfo RichEnumLookup ScalarCompare ScanTerm ScopeColBind
+    SearchIndexMetaName SearchVecInfo SourceOuterType SqlAggInterrupt SqlCollate SqlCollateSlices
+    SqlFinalize TableNotFound VisitBranch WriteInterrupted WriteRow))
+  (import-c none)
   (exports
     (from "sql-stmt-exec.rkt"
       CommitHasObjMiss CommitIoTakeErr CommitSlotInfo CommitOrderLess CommitLockSlot

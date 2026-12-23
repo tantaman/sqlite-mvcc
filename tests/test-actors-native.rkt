@@ -13,9 +13,10 @@
 ;;   4. The same program on wasm32 under Node (single-threaded, freestanding
 ;;      runtime), when node and wasm-ld are installed.
 ;;   5. The native build runs clean under AddressSanitizer.
-;;   6. Checker: ask! performs Suspend (so it needs `#:effects (Suspend)` and is
-;;      rejected inside with-epoch), actor fields are reachable only through
-;;      `self`, and a message whose handler can abort is a clear build error.
+;;   6. Checker: `ask!` is colourless by default, rejected inside `with-epoch`
+;;      and `#:no-suspend`, non-recursive even without `#:effects (Suspend)`,
+;;      actor fields are reachable only through `self`, and a message whose
+;;      handler can abort is a clear build error.
 
 (require racket/file
          racket/list
@@ -80,7 +81,7 @@
               (format "(got error: ~v)" msg)))
 
 ;; ============================================================================
-;; The program: every entry point handles Suspend at its root, as `ask!` needs.
+;; The program: `ask!` is colourless (no `#:effects (Suspend)` or root handle).
 ;; ============================================================================
 
 (define program-src #<<RKT
@@ -105,20 +106,17 @@
 (define-actor Kicker
   [n : i64]
   (on (SendThenAsk [c : (Actor Counter)]) -> i64
-    #:effects (Suspend)
     (begin (send! c Add 5) (ask! c Get)))
   (on (Start [me : (Actor Kicker)]) -> i64
     (begin (send! me Inc) (field self n)))
   (on (Inc) -> Unit (set-field! self n (+ (field self n) 1)))
   (on (Get) -> i64 (field self n))
   (on (AskSelf [me : (Actor Kicker)]) -> i64
-    #:effects (Suspend)
     (ask! me Get)))
 
 (define-actor Pinger
   [k : i64]
   (on (Ping [a : (Actor Ponger)]) -> i64
-    #:effects (Suspend)
     (ask! a Bump)))
 
 (define-actor Ponger
@@ -127,83 +125,64 @@
   (on (Bump) -> i64
     (begin (set-field! self n (+ (field self n) 1)) (field self n)))
   (on (Run [me : (Actor Ponger)] [b : (Actor Pinger)]) -> i64
-    #:effects (Suspend)
     (let ([before (field self n)])
       (let ([_r (ask! b Ping me)])
         (- (field self n) before)))))
 
 (export-c (counter_ask [k : i64]) -> i64
-  (handle
-    (let ([c (spawn Counter 0)])
-      (begin (ask! c Add k) (ask! c Add k) (ask! c Get)))
-    [(Suspend) (void)]))
+  (let ([c (spawn Counter 0)])
+    (begin (ask! c Add k) (ask! c Add k) (ask! c Get))))
 
 (export-c (send_external [k : i64]) -> i64
-  (handle
-    (let ([c (spawn Counter 0)])
-      (begin (send! c Add k) (send! c Add 1) (ask! c Get)))
-    [(Suspend) (void)]))
+  (let ([c (spawn Counter 0)])
+    (begin (send! c Add k) (send! c Add 1) (ask! c Get))))
 
 ;; Kicker's send! to the counter is queued; its ask! runs that message first.
 (export-c (queued_before_ask) -> i64
-  (handle
-    (let ([c (spawn Counter 0)]
-          [kk (spawn Kicker 0)])
-      (ask! kk SendThenAsk c))
-    [(Suspend) (void)]))
+  (let ([c (spawn Counter 0)]
+        [kk (spawn Kicker 0)])
+    (ask! kk SendThenAsk c)))
 
 ;; Start's send! to itself runs after Start returns, not inside it: Start sees
 ;; n = 0 and the later Get sees 1, so 0 * 10 + 1 = 1.
 (export-c (self_send) -> i64
-  (handle
-    (let ([kk (spawn Kicker 0)])
-      (let ([s (ask! kk Start kk)])
-        (+ (* s 10) (ask! kk Get))))
-    [(Suspend) (void)]))
+  (let ([kk (spawn Kicker 0)])
+    (let ([s (ask! kk Start kk)])
+      (+ (* s 10) (ask! kk Get)))))
 
 (export-c (struct_msg) -> i64
-  (handle
-    (let ([c (spawn Counter 0)])
-      (begin (send! c AddPair (Pair 3 4))
-             (ask! c AddPair (Pair 10 20))
-             (ask! c Get)))
-    [(Suspend) (void)]))
+  (let ([c (spawn Counter 0)])
+    (begin (send! c AddPair (Pair 3 4))
+           (ask! c AddPair (Pair 10 20))
+           (ask! c Get))))
 
 (export-c (box_msg) -> i64
-  (handle
-    (let ([c (spawn Counter 0)])
-      (begin (send! c AddBox (box-new 40))
-             (ask! c AddBox (box-new 2))
-             (ask! c Get)))
-    [(Suspend) (void)]))
+  (let ([c (spawn Counter 0)])
+    (begin (send! c AddBox (box-new 40))
+           (ask! c AddBox (box-new 2))
+           (ask! c Get))))
 
 ;; A send! drops the Box its handler returns; an ask! hands it back.
 (export-c (box_reply_dropped) -> i64
-  (handle
-    (let ([c (spawn Counter 0)])
-      (begin (send! c MakeBox 7)
-             (box-unbox (ask! c MakeBox 9))))
-    [(Suspend) (void)]))
+  (let ([c (spawn Counter 0)])
+    (begin (send! c MakeBox 7)
+           (box-unbox (ask! c MakeBox 9)))))
 
 ;; Ponger.Run asks Pinger.Ping, which asks Ponger.Bump while Run is still running.
 (export-c (reenter_deadlock) -> i64
-  (handle
-    (let ([a (spawn Ponger 0)]
-          [b (spawn Pinger 0)])
-      (let ([d (ask! a Run a b)]) (+ (* d 100) (ask! a Get))))
-    [(Suspend) (void)]))
+  (let ([a (spawn Ponger 0)]
+        [b (spawn Pinger 0)])
+    (let ([d (ask! a Run a b)]) (+ (* d 100) (ask! a Get)))))
 
 (export-c (self_ask_deadlock) -> i64
-  (handle
-    (let ([kk (spawn Kicker 0)])
-      (ask! kk AskSelf kk))
-    [(Suspend) (void)]))
+  (let ([kk (spawn Kicker 0)])
+    (ask! kk AskSelf kk)))
 
 (export-c (make_counter) -> (Actor Counter)
   (spawn Counter 0))
 
 (export-c (counter_get [c : (Actor Counter)]) -> i64
-  (handle (ask! c Get) [(Suspend) (void)]))
+  (ask! c Get))
 RKT
   )
 
@@ -410,30 +389,30 @@ C
        "#lang actor
         (define-actor C [n : i64] (on (Get) -> i64 (field self n)))
         (define-actor D [c : (Actor C)]
-          (on (Run) -> i64 #:effects (Suspend)
+          (on (Run) -> i64
             (with-epoch (ask! (field self c) Get))))"
        "cannot perform `actor-ask!` (`Suspend`) inside `with-epoch`")
       (expect-compile-error
-       "ask! in a handler without #:effects (Suspend) is rejected"
+       "ask! in a #:no-suspend handler is rejected"
        tmp "ask_no_suspend.rkt"
        "#lang actor
         (define-actor C [n : i64] (on (Get) -> i64 (field self n)))
         (define-actor D [c : (Actor C)]
-          (on (Run) -> i64 (ask! (field self c) Get)))"
-       "unhandled effect `Suspend` performed in actor handler `D.Run`")
+          (on (Run) -> i64 #:no-suspend (ask! (field self c) Get)))"
+       "cannot perform `actor-ask!` (`Suspend`) inside `#:no-suspend` `D.Run`")
       (expect-compile-error
-       "ask! in an export-c without handling Suspend is rejected"
+       "ask! in a #:no-suspend export-c is rejected"
        tmp "ask_export.rkt"
        "#lang actor
         (define-actor C [n : i64] (on (Get) -> i64 (field self n)))
-        (export-c (go) -> i64 (let ([c (spawn C 1)]) (ask! c Get)))"
-       "unhandled effect `Suspend` performed in export-c `go`")
+        (export-c (go) -> i64 #:no-suspend (let ([c (spawn C 1)]) (ask! c Get)))"
+       "cannot perform `actor-ask!` (`Suspend`) inside `#:no-suspend` `go`")
       (expect-compile-error
-       "a function that asks must declare Suspend, so it cannot recurse"
+       "a function that asks cannot recurse even without #:effects (Suspend)"
        tmp "ask_recursive.rkt"
        "#lang actor
         (define-actor C [n : i64] (on (Get) -> i64 (field self n)))
-        (define-fn (spin [c : (Actor C)] [k : i64]) -> i64 #:effects (Suspend)
+        (define-fn (spin [c : (Actor C)] [k : i64]) -> i64
           (if (= k 0) (ask! c Get) (spin c (- k 1))))"
        "recursive call through suspending function")
       (expect-compile-error
@@ -459,8 +438,7 @@ C
         (define-actor A [n : i64]
           (on (Get) -> i64 #:effects (Oops) (if (> (field self n) 0) (perform Oops) 7)))
         (export-c (go) -> i64
-          (handle (let ([a (spawn A 1)]) (handle (ask! a Get) [(Oops) -1]))
-                  [(Suspend) (void)]))"
+          (let ([a (spawn A 1)]) (handle (ask! a Get) [(Oops) -1])))"
        "can end in an abort effect (Oops)")
 
       (printf "\nNative Actors Summary: ~a passed, ~a failed\n" pass-count fail-count)

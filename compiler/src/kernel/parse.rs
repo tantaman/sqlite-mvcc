@@ -5,22 +5,33 @@
 //! `cond`/`when`/`unless`/`ignore`/`min`/`max`/`clamp`), unsafe gating, and
 //! recursive `require` module loading.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use crate::expand::{
-    expand_batch_via_racket_cached, expand_via_racket_cached, extract_lang_from_source,
-    find_repo_root, needs_racket_expansion_memo, raw_source_needs_racket, resolve_collection_path,
+    expand_batch_via_racket_cached, expand_via_racket_cached, find_repo_root,
+    needs_racket_expansion, raw_source_needs_racket, resolve_collection_path, SourceFile,
+    SourceIndex,
 };
 use crate::kernel::ast::*;
-use crate::package::{ExportItem, ImportAccess, PackageRegistry};
-use crate::sexpr::{parse_file, Loc, SExpr, SExprKind};
+use crate::kernel::name::Name;
+use crate::macros::{
+    is_kernel_keyword, is_native_syntax_def, parse_macro_def, parse_syntax_rules,
+    populate_macro_def_macros, populate_macro_def_refs, DefRef, MacroDef, MacroExpander,
+    MAX_EXPANSION_DEPTH,
+};
+use crate::package::{
+    EffectPolicy, ExportFrom, ExportItem, ImportAccess, PackageDef, PackageRegistry,
+};
+use crate::sexpr::{parse_file, Loc, ParsedFile, SExpr, SExprKind};
 
 #[derive(Clone, Debug)]
 pub struct ParsedModule {
     pub mod_path: String,
     pub pkg_name: Option<String>,
+    pub effect_policy: Option<EffectPolicy>,
     pub opaque_types: HashSet<String>,
     pub public_effects: HashSet<String>,
     pub raw_provides: HashSet<String>,
@@ -42,6 +53,13 @@ pub struct ParsedModule {
     pub imports_c: Vec<DImportC>,
     pub actors: Vec<DActor>,
     pub tests: Vec<DTest>,
+}
+
+impl ParsedModule {
+    #[allow(dead_code)]
+    pub fn exported_macros(&self) -> &HashMap<String, MacroDef> {
+        &self.reexports.macros
+    }
 }
 
 const UNSAFE_FORMS: &[&str] = &[
@@ -71,6 +89,7 @@ const UNSAFE_FORMS: &[&str] = &[
     "maybe-uninit-take!",
     "maybe-uninit-drop-in-place!",
     "cfn-call",
+    "closure-pack-cfn",
 ];
 
 const TYPED_PRIMS: &[&str] = &[
@@ -316,151 +335,665 @@ pub fn load_program_modules_with_overrides(
     overrides: &HashMap<PathBuf, String>,
     use_cache: bool,
 ) -> Result<(String, Vec<ParsedModule>), String> {
-    let repo_root = find_repo_root(entry_path);
-    let canon = std::fs::canonicalize(entry_path).unwrap_or_else(|_| entry_path.to_path_buf());
-    let root_key = canon.to_string_lossy().to_string();
-
-    let mut pkg_reg = PackageRegistry::new();
-
-    // Fast pre-scan: find all reachable files needing Racket expansion and batch them
-    // into ONE Racket VM startup instead of N sequential subprocesses, while retaining
-    // already-parsed pure Bedrock files so `load_recursive` parses each file once. Also checks
-    // raw cross-package require boundaries (including macro helpers stripped during expansion).
-    let (to_expand, mut pre_parsed) =
-        prescan_files_needing_racket(&canon, &repo_root, overrides, &mut pkg_reg)?;
-    let mut pre_expanded: HashMap<PathBuf, (String, bool)> = if !to_expand.is_empty() {
-        expand_batch_via_racket_cached(&to_expand, &repo_root, use_cache)?
-            .into_iter()
-            .map(|(k, v)| (k, (v, true)))
-            .collect()
-    } else {
-        HashMap::new()
-    };
-    for (p, src) in overrides {
-        let pc = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-        pre_parsed.remove(&pc);
-        pre_expanded.insert(pc, (src.clone(), false));
-    }
-
-    let mut loaded: HashMap<String, ParsedModule> = HashMap::new();
-    let mut order: Vec<String> = Vec::new();
-    let mut visiting: HashSet<String> = HashSet::new();
-    let mut macro_memo: HashMap<PathBuf, bool> = HashMap::new();
-
-    load_recursive(
-        &canon,
-        &repo_root,
-        use_cache,
-        &mut pkg_reg,
-        &mut pre_expanded,
-        &mut pre_parsed,
-        &mut macro_memo,
-        &mut loaded,
-        &mut order,
-        &mut visiting,
-    )?;
-
-    // Validate package-level acyclicity and `cone-excludes` across all loaded packages.
-    pkg_reg.validate_loaded_graph(&repo_root, false)?;
-
-    let ordered_mods = order
-        .into_iter()
-        .map(|k| loaded.remove(&k).unwrap())
-        .collect();
+    let (root_key, ordered_mods, _pkg_reg) =
+        load_program_modules_with_overrides_and_pkgs(entry_path, overrides, use_cache)?;
     Ok((root_key, ordered_mods))
 }
 
-fn prescan_files_needing_racket(
-    entry: &Path,
-    repo_root: &Path,
+/// Like `load_program_modules_with_overrides`, also returning the loaded `PackageRegistry`
+/// so whole-program post-checks (such as transitive `(grant ...)` verification) can inspect
+/// package manifests.
+pub fn load_program_modules_with_overrides_and_pkgs(
+    entry_path: &Path,
     overrides: &HashMap<PathBuf, String>,
-    pkg_reg: &mut PackageRegistry,
-) -> Result<(Vec<PathBuf>, HashMap<PathBuf, (crate::sexpr::ParsedFile, String)>), String> {
-    let entry_canon = std::fs::canonicalize(entry).unwrap_or_else(|_| entry.to_path_buf());
-    let mut norm_overrides: HashMap<PathBuf, &str> = HashMap::with_capacity(overrides.len());
-    for (p, s) in overrides {
-        let pc = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-        norm_overrides.insert(pc, s.as_str());
-    }
-    let mut visited: HashSet<PathBuf> = HashSet::new();
-    let mut queue: Vec<PathBuf> = vec![entry_canon];
-    let mut need_racket: Vec<PathBuf> = Vec::new();
-    let mut pre_parsed: HashMap<PathBuf, (crate::sexpr::ParsedFile, String)> = HashMap::new();
-    let mut macro_memo: HashMap<PathBuf, bool> = HashMap::new();
+    use_cache: bool,
+) -> Result<(String, Vec<ParsedModule>, PackageRegistry), String> {
+    let mut loader = ModuleLoader::new(find_repo_root(entry_path), use_cache);
+    let canon = loader.sources.canonical(entry_path);
+    loader.expand_reachable(std::slice::from_ref(&canon), overrides)?;
+    let root_key = loader.load(&canon)?;
 
-    while let Some(p) = queue.pop() {
-        let canon = std::fs::canonicalize(&p).unwrap_or(p);
-        if !visited.insert(canon.clone()) {
-            continue;
+    // Validate package-level acyclicity, `cone-excludes`, and manifest `(grant ...)` bounds.
+    loader.pkg_reg.validate_loaded_graph(&loader.repo_root, false)?;
+
+    let mut loaded = loader.loaded;
+    let ordered_mods = loader
+        .order
+        .into_iter()
+        .map(|k| loaded.remove(&k).unwrap())
+        .collect();
+    Ok((root_key, ordered_mods, loader.pkg_reg))
+}
+
+/// Loads modules and everything they import, dependencies first.
+pub struct ModuleLoader {
+    pub repo_root: PathBuf,
+    use_cache: bool,
+    pub pkg_reg: PackageRegistry,
+    pub sources: SourceIndex,
+    /// Text to load in place of a file's own, and whether macro expansion produced it.
+    expanded: HashMap<PathBuf, (Rc<SourceFile>, bool)>,
+    pub loaded: HashMap<String, ParsedModule>,
+    pub order: Vec<String>,
+    visiting: HashSet<String>,
+    /// Structs and unions that each loaded module exports.
+    exported_types: HashMap<String, (HashMap<String, KRef>, HashMap<String, KRef>)>,
+}
+
+impl ModuleLoader {
+    pub fn new(repo_root: PathBuf, use_cache: bool) -> Self {
+        Self {
+            repo_root,
+            use_cache,
+            pkg_reg: PackageRegistry::new(),
+            sources: SourceIndex::default(),
+            expanded: HashMap::new(),
+            loaded: HashMap::new(),
+            order: Vec::new(),
+            visiting: HashSet::new(),
+            exported_types: HashMap::new(),
         }
-        let override_src = norm_overrides.get(&canon).copied();
-        let is_overridden = override_src.is_some();
-        let raw_src = if let Some(s) = override_src {
-            s.to_string()
-        } else {
-            match std::fs::read_to_string(&canon) {
-                Ok(s) => s,
-                Err(_) => continue,
+    }
+
+    /// Find all files reachable from `entries` that need Racket expansion and expand them in ONE
+    /// Racket VM startup instead of N sequential subprocesses. Also checks raw cross-package
+    /// require boundaries (including macro helpers stripped during expansion).
+    pub fn expand_reachable(
+        &mut self,
+        entries: &[PathBuf],
+        overrides: &HashMap<PathBuf, String>,
+    ) -> Result<(), String> {
+        let overrides: HashMap<PathBuf, &String> = overrides
+            .iter()
+            .map(|(p, src)| (self.sources.canonical(p), src))
+            .collect();
+        let mut to_expand = self.files_needing_racket(entries, &overrides)?;
+        to_expand.retain(|p| !self.expanded.contains_key(p));
+        if !to_expand.is_empty() {
+            let expanded = expand_batch_via_racket_cached(
+                &to_expand,
+                &self.repo_root,
+                self.use_cache,
+                &mut self.sources,
+            )?;
+            for (canon, text) in expanded {
+                let source = Rc::new(SourceFile::from_text(&canon, text));
+                self.expanded.insert(canon, (source, true));
             }
-        };
-        if extract_lang_from_source(&raw_src).as_deref() == Some("bedrock/package") {
-            let pkg_name = pkg_reg.load_manifest(&canon)?;
-            let export_paths: Vec<PathBuf> = pkg_reg
-                .get(&pkg_name)
-                .map(|pkg| pkg.exports.iter().map(|ef| pkg.dir.join(&ef.rel_path)).collect())
-                .unwrap_or_default();
-            for ep in export_paths {
-                if ep.is_file() {
-                    queue.push(ep);
-                }
+        }
+        for (p, src) in overrides {
+            let source = Rc::new(SourceFile::from_text(&p, src.clone()));
+            self.expanded.insert(p, (source, false));
+        }
+        Ok(())
+    }
+
+    fn files_needing_racket(
+        &mut self,
+        entries: &[PathBuf],
+        overrides: &HashMap<PathBuf, &String>,
+    ) -> Result<Vec<PathBuf>, String> {
+        let mut visited: HashSet<PathBuf> = HashSet::new();
+        let mut queue: Vec<PathBuf> = entries.to_vec();
+        let mut need_racket: Vec<PathBuf> = Vec::new();
+
+        while let Some(p) = queue.pop() {
+            let canon = self.sources.canonical(&p);
+            if !visited.insert(canon.clone()) {
+                continue;
             }
-            continue;
-        }
-        let raw_needs_rkt = !is_overridden && raw_source_needs_racket(&raw_src);
-        if raw_needs_rkt {
-            need_racket.push(canon.clone());
-        }
-        match parse_file(&canon.to_string_lossy(), &raw_src) {
-            Ok(parsed) => {
-                let mut needs_rkt = raw_needs_rkt;
-                if !is_overridden
-                    && !raw_needs_rkt
-                    && needs_racket_expansion_memo(&parsed, &canon, repo_root, &mut macro_memo)
-                {
-                    need_racket.push(canon.clone());
-                    needs_rkt = true;
+            let overridden = overrides.get(&canon);
+            let file = match overridden {
+                Some(src) => Rc::new(SourceFile::from_text(&canon, src.to_string())),
+                None => match self.sources.get(&canon).filter(|f| f.is_utf8) {
+                    Some(f) => f,
+                    None => continue,
+                },
+            };
+            if file.lang.as_deref() == Some("bedrock/package") {
+                let pkg_name = self.pkg_reg.load_manifest(&canon)?;
+                if let Some(pkg) = self.pkg_reg.get(&pkg_name) {
+                    let exports = pkg.exports.iter().map(|ef| pkg.dir.join(&ef.rel_path));
+                    queue.extend(exports.filter(|p| p.is_file()));
                 }
-                for f in &parsed.forms {
+                continue;
+            }
+            let mut needs_racket = raw_source_needs_racket(&file.text);
+            if let Some(outline) = file.outline() {
+                needs_racket = needs_racket
+                    || needs_racket_expansion(outline, &canon, &self.repo_root, &mut self.sources);
+                for f in &outline.forms {
                     let Some(xs) = f.as_list() else { continue };
                     let Some("require") = xs.first().and_then(|x| x.as_sym()) else {
                         continue;
                     };
                     let mut reqs = Vec::new();
                     for spec in &xs[1..] {
-                        collect_req_paths(spec, &canon, repo_root, &mut reqs);
+                        collect_requirements(spec, &canon, &self.repo_root, &mut reqs);
                     }
-                    for dep in reqs {
+                    for req in reqs {
+                        let Requirement::Module(dep) = req else { continue };
                         // Enforce cross-package boundaries on raw requires too (catches private
                         // Racket macro helpers before expansion strips their `require`).
-                        let _ = pkg_reg.check_require_access(&canon, &dep, repo_root)?;
+                        self.pkg_reg.check_require_access(&canon, &dep, &self.repo_root)?;
                         queue.push(dep);
                     }
                 }
-                if !needs_rkt && !is_overridden {
-                    pre_parsed.insert(canon, (parsed, raw_src));
+            } else {
+                needs_racket = needs_racket || mentions_syntax(&file.text);
+            }
+            if needs_racket && overridden.is_none() {
+                need_racket.push(canon);
+            }
+        }
+        Ok(need_racket)
+    }
+
+    /// The text to check for a module, and whether macro expansion produced it.
+    pub fn effective_source(&mut self, canon: &Path) -> Result<(Rc<SourceFile>, bool), String> {
+        if let Some((source, was_expanded)) = self.expanded.get(canon) {
+            return Ok((Rc::clone(source), *was_expanded));
+        }
+        let Some(file) = self.sources.get(canon).filter(|f| f.is_utf8) else {
+            let e = std::fs::read_to_string(canon).err().map(|e| e.to_string());
+            return Err(format!("failed to read {}: {}", canon.display(), e.unwrap_or_default()));
+        };
+        let needs_racket = raw_source_needs_racket(&file.text)
+            || match file.outline() {
+                Some(outline) => needs_racket_expansion(outline, canon, &self.repo_root, &mut self.sources),
+                None => mentions_syntax(&file.text),
+            };
+        if !needs_racket {
+            return Ok((file, false));
+        }
+        let text = expand_via_racket_cached(canon, &self.repo_root, self.use_cache, &mut self.sources)?;
+        let source = Rc::new(SourceFile::from_text(canon, text));
+        self.expanded.insert(canon.to_path_buf(), (Rc::clone(&source), true));
+        Ok((source, true))
+    }
+
+    /// The modules that `load` would visit for this one, in order.
+    pub fn requirements(&mut self, canon: &Path, outline: &ParsedFile) -> Result<Vec<Requirement>, String> {
+        let mut out = Vec::new();
+        if outline.lang.as_deref() == Some("bedrock/package") {
+            let name = self.pkg_reg.load_manifest(canon)?;
+            let pkg = self.pkg_reg.get(&name).expect("manifest was just loaded");
+            let files: Result<Vec<PathBuf>, String> =
+                pkg.exports.iter().map(|ef| exported_file(pkg, ef)).collect();
+            for file in files? {
+                if !self.is_racket_module(&file) {
+                    out.push(Requirement::Module(file));
                 }
             }
-            Err(_) => {
-                if !is_overridden
-                    && !raw_needs_rkt
-                    && (raw_src.contains("define-syntax") || raw_src.contains("for-syntax"))
-                {
-                    need_racket.push(canon.clone());
+            return Ok(out);
+        }
+        fn visit(forms: &[SExpr], canon: &Path, repo_root: &Path, out: &mut Vec<Requirement>) {
+            for xs in forms.iter().filter_map(SExpr::as_list) {
+                match xs.first().and_then(SExpr::as_sym) {
+                    Some("begin") => visit(&xs[1..], canon, repo_root, out),
+                    Some("require") => {
+                        for spec in &xs[1..] {
+                            collect_requirements(spec, canon, repo_root, out);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
+        visit(&outline.forms, canon, &self.repo_root, &mut out);
+        Ok(out)
     }
-    Ok((need_racket, pre_parsed))
+
+    /// True for a module that only macro expansion uses.
+    pub fn is_racket_module(&mut self, path: &Path) -> bool {
+        let canon = self.sources.canonical(path);
+        let file = self.sources.get(&canon);
+        let lang = file.as_ref().and_then(|f| f.lang.as_deref()).unwrap_or("");
+        lang == "racket" || lang.starts_with("racket/")
+    }
+
+    /// Load a module after everything it imports, unless it is loaded already. Returns its key.
+    pub fn load(&mut self, path: &Path) -> Result<String, String> {
+        let canon = self.sources.canonical(path);
+        let key = canon.to_string_lossy().to_string();
+        if self.loaded.contains_key(&key) {
+            return Ok(key);
+        }
+        if !self.visiting.insert(key.clone()) {
+            return Err(format!("cyclic module require involving {}", key));
+        }
+
+        let (source, was_expanded) = self.effective_source(&canon)?;
+        let parsed = parse_file(&key, &source.text)?;
+
+        // `#lang bedrock/package`: load all exported source modules and synthesize a re-export facade!
+        if parsed.lang.as_deref() == Some("bedrock/package") {
+            let pkg_name = self.pkg_reg.load_manifest(&canon)?;
+            let pkg = self.pkg_reg.get(&pkg_name).unwrap().clone();
+            let mut direct_imports = Vec::new();
+            let mut reexports = ImportedSymbols::new();
+            let mut provides_set = HashSet::new();
+
+            for ef in &pkg.exports {
+                let src_path = exported_file(&pkg, ef)?;
+                // Skip pure Racket macro modules (expanded away at phase 1)
+                if self.is_racket_module(&src_path) {
+                    continue;
+                }
+                let dep_key = self.load(&src_path)?;
+                if !direct_imports.contains(&dep_key) {
+                    direct_imports.push(dep_key.clone());
+                }
+                if let Some(dep_mod) = self.loaded.get(&dep_key) {
+                    let filtered = filter_by_export_items(&pkg.name, &ef.rel_path, dep_mod, &ef.items)?;
+                    for k in filtered.structs.keys() {
+                        provides_set.insert(k.clone());
+                    }
+                    for k in filtered.unions.keys() {
+                        provides_set.insert(k.clone());
+                    }
+                    for k in filtered.variants.keys() {
+                        provides_set.insert(k.clone());
+                    }
+                    for k in filtered.effects.keys() {
+                        provides_set.insert(k.clone());
+                    }
+                    for k in filtered.consts.keys() {
+                        provides_set.insert(k.clone());
+                    }
+                    for k in filtered.globals.keys() {
+                        provides_set.insert(k.clone());
+                    }
+                    for k in filtered.dispatch_tables.keys() {
+                        provides_set.insert(k.clone());
+                    }
+                    for k in filtered.fns.keys() {
+                        provides_set.insert(k.clone());
+                    }
+                    for k in filtered.actors.keys() {
+                        provides_set.insert(k.clone());
+                    }
+                    for k in filtered.macros.keys() {
+                        provides_set.insert(k.clone());
+                    }
+                    reexports.merge(&filtered);
+                }
+            }
+            let mut provides: Vec<String> = provides_set.into_iter().collect();
+            provides.sort();
+            let pm = ParsedModule {
+                mod_path: key.clone(),
+                pkg_name: Some(pkg.name),
+                effect_policy: Some(pkg.effect_policy),
+                opaque_types: HashSet::new(),
+                public_effects: HashSet::new(),
+                raw_provides: HashSet::new(),
+                source_text: source.text.clone(),
+                was_expanded: false,
+                direct_imports,
+                provides,
+                provide_all: false,
+                has_unsafe_import: false,
+                reexports,
+                structs: Vec::new(),
+                unions: Vec::new(),
+                effects: Vec::new(),
+                consts: Vec::new(),
+                globals: Vec::new(),
+                dispatch_tables: Vec::new(),
+                fns: Vec::new(),
+                exports_c: Vec::new(),
+                imports_c: Vec::new(),
+                actors: Vec::new(),
+                tests: Vec::new(),
+            };
+            self.visiting.remove(&key);
+            self.loaded.insert(key.clone(), pm);
+            self.order.push(key.clone());
+            return Ok(key);
+        }
+
+        // Flatten top-level `(begin ...)` forms
+        let mut flat_forms = Vec::new();
+        fn flatten_top(f: SExpr, out: &mut Vec<SExpr>) {
+            if let SExprKind::List(ref xs) = f.kind {
+                if xs.first().and_then(|x| x.as_sym()) == Some("begin") {
+                    if let SExprKind::List(mut items) = f.kind {
+                        for sub in items.drain(1..) {
+                            flatten_top(sub, out);
+                        }
+                    }
+                    return;
+                }
+            }
+            out.push(f);
+        }
+        for f in parsed.forms {
+            flatten_top(f, &mut flat_forms);
+        }
+
+        // Collect requires and provides, and recursively load required bedrock modules
+        let mut direct_imports = Vec::new();
+        let mut has_unsafe = false;
+        let mut has_bytes_sugar = false;
+        let mut provide_specs = Vec::new();
+        let mut imp_syms = ImportedSymbols::new();
+        let mut imp_by_mod: HashMap<String, ImportedSymbols> = HashMap::new();
+        let mut decl_forms = Vec::new();
+
+        for f in flat_forms {
+            let Some(xs) = f.as_list() else { continue };
+            let Some(head) = xs.first().and_then(|x| x.as_sym()) else {
+                continue;
+            };
+            match head {
+                "require" => {
+                    for spec in &xs[1..] {
+                        if spec_imports_bytes_sugar(spec) {
+                            has_bytes_sugar = true;
+                        }
+                        let req_map = self.load_req_spec(spec, &canon, &mut direct_imports, &mut has_unsafe)?;
+                        for (dep_key, syms) in req_map {
+                            imp_syms.merge(&syms);
+                            imp_by_mod.entry(dep_key).or_default().merge(&syms);
+                        }
+                    }
+                }
+                "provide" => {
+                    for ps in &xs[1..] {
+                        provide_specs.push(ps.clone());
+                    }
+                }
+                "module+" | "module*" | "module" => {
+                    // Skip Racket test submodules (e.g. `module+ test`) during native compilation
+                }
+                _ => decl_forms.push(f),
+            }
+        }
+
+        // Collect transitively provided structs/unions from all reachable dependencies
+        // as a fallback so callers can spell types mentioned in imported function signatures
+        // (matching legacy Bedrock's check-env behavior; local & direct imports always win).
+        let mut trans_types = ImportedSymbols::new();
+        {
+            let mut seen_deps: HashSet<String> = HashSet::new();
+            let mut work: Vec<String> = direct_imports.clone();
+            while let Some(dk) = work.pop() {
+                if !seen_deps.insert(dk.clone()) {
+                    continue;
+                }
+                let Some(m) = self.loaded.get(&dk) else { continue };
+                let types = self.exported_types.entry(dk).or_insert_with(|| {
+                    let syms = ImportedSymbols::from_module(m);
+                    (syms.structs, syms.unions)
+                });
+                for (k, v) in &types.0 {
+                    if !trans_types.structs.contains_key(k) {
+                        trans_types.structs.insert(k.clone(), *v);
+                    }
+                }
+                for (k, v) in &types.1 {
+                    if !trans_types.unions.contains_key(k) {
+                        trans_types.unions.insert(k.clone(), *v);
+                    }
+                }
+                work.extend(m.direct_imports.iter().filter(|d| !seen_deps.contains(*d)).cloned());
+            }
+        }
+
+        if has_unsafe {
+            self.pkg_reg.check_unsafe_allowed(&canon, &self.repo_root)?;
+        }
+        let owner_pkg_name = self.pkg_reg.owner_of_file(&canon, &self.repo_root)?;
+
+        let mut pm = parse_module_decls(
+            &key,
+            &canon,
+            &self.repo_root,
+            direct_imports,
+            &provide_specs,
+            has_unsafe,
+            has_bytes_sugar,
+            &imp_syms,
+            &trans_types,
+            &imp_by_mod,
+            &decl_forms,
+        )?;
+        pm.pkg_name = owner_pkg_name.clone();
+        for im in &pm.imports_c {
+            self.pkg_reg
+                .check_import_c_allowed(&canon, &im.c_name, &im.loc, &self.repo_root)?;
+        }
+        if let Some(ref pname) = owner_pkg_name {
+            if let Some(pkg) = self.pkg_reg.get(pname) {
+                pm.effect_policy = Some(pkg.effect_policy.clone());
+                for s in &pm.structs {
+                    if !pkg.is_type_transparent(&canon, &s.name) {
+                        pm.opaque_types.insert(s.name.clone());
+                    }
+                }
+                for u in &pm.unions {
+                    if !pkg.is_type_transparent(&canon, &u.name) {
+                        pm.opaque_types.insert(u.name.clone());
+                    }
+                }
+                for e in &pm.effects {
+                    if pkg.is_symbol_exported(&canon, &e.name) {
+                        pm.public_effects.insert(e.name.clone());
+                    }
+                }
+            }
+        }
+        pm.source_text = source.text.clone();
+        pm.was_expanded = was_expanded;
+
+        self.visiting.remove(&key);
+        self.loaded.insert(key.clone(), pm);
+        self.order.push(key.clone());
+        Ok(key)
+    }
+
+    fn load_leaf_req(
+        &mut self,
+        caller_file: &Path,
+        dep_path: &Path,
+        direct_imports: &mut Vec<String>,
+    ) -> Result<HashMap<String, ImportedSymbols>, String> {
+        let mut out = HashMap::new();
+        let dep_canon = self.sources.canonical(dep_path);
+        if !dep_path.is_file() && !self.expanded.contains_key(&dep_canon) {
+            return Ok(out);
+        }
+        let access = self.pkg_reg.check_require_access(caller_file, &dep_canon, &self.repo_root)?;
+        let dep_key = self.load(dep_path)?;
+        if !direct_imports.contains(&dep_key) {
+            direct_imports.push(dep_key.clone());
+        }
+        if let Some(dep_mod) = self.loaded.get(&dep_key) {
+            let syms = match access {
+                ImportAccess::Internal | ImportAccess::PackageRoot => {
+                    ImportedSymbols::from_module(dep_mod)
+                }
+                ImportAccess::PublicEntry(items) => {
+                    let tp_name = dep_mod.pkg_name.as_deref().unwrap_or("<pkg>");
+                    let rel = self.pkg_reg
+                        .get(tp_name)
+                        .and_then(|p| p.rel_path_of(&dep_canon))
+                        .unwrap_or_else(|| dep_canon.display().to_string());
+                    filter_by_export_items(tp_name, &rel, dep_mod, &items)?
+                }
+            };
+            out.insert(dep_key, syms);
+        }
+        Ok(out)
+    }
+
+    fn load_req_spec(
+        &mut self,
+        spec: &SExpr,
+        cur_file: &Path,
+        direct_imports: &mut Vec<String>,
+        has_unsafe: &mut bool,
+    ) -> Result<HashMap<String, ImportedSymbols>, String> {
+        match &spec.kind {
+            SExprKind::Str(rel) => {
+                if is_unsafe_str(rel) {
+                    *has_unsafe = true;
+                    return Ok(HashMap::new());
+                }
+                if is_bytes_sugar_str(rel) {
+                    return Ok(HashMap::new());
+                }
+                let dir = cur_file.parent().unwrap_or_else(|| Path::new("."));
+                let p = dir.join(rel);
+                self.load_leaf_req(cur_file, &p, direct_imports)
+            }
+            SExprKind::Symbol(sym) => {
+                if sym == "bedrock/unsafe" {
+                    *has_unsafe = true;
+                    return Ok(HashMap::new());
+                }
+                if sym == "bedrock/testing"
+                    || sym == "bedrock/std/bytes-sugar"
+                    || sym.starts_with("racket")
+                {
+                    return Ok(HashMap::new());
+                }
+                if let Some(p) = resolve_collection_path(sym, &self.repo_root) {
+                    self.load_leaf_req(cur_file, &p, direct_imports)
+                } else {
+                    Ok(HashMap::new())
+                }
+            }
+            SExprKind::List(xs) => {
+                let Some(head) = xs.first().and_then(|x| x.as_sym()) else {
+                    return Ok(HashMap::new());
+                };
+                match head {
+                    "only-in" => {
+                        let Some(inner) = xs.get(1) else {
+                            return Ok(HashMap::new());
+                        };
+                        let base = self.load_req_spec(inner, cur_file, direct_imports, has_unsafe)?;
+                        let mut specs = Vec::new();
+                        for item in &xs[2..] {
+                            if let Some(s) = item.as_sym() {
+                                specs.push((s.to_string(), s.to_string()));
+                            } else if let Some(pair) = item.as_list() {
+                                if pair.len() == 2 {
+                                    if let (Some(orig), Some(local)) =
+                                        (pair[0].as_sym(), pair[1].as_sym())
+                                    {
+                                        specs.push((orig.to_string(), local.to_string()));
+                                    }
+                                }
+                            }
+                        }
+                        let mut out = HashMap::new();
+                        for (k, syms) in base {
+                            out.insert(k, syms.apply_only(&specs));
+                        }
+                        Ok(out)
+                    }
+                    "except-in" => {
+                        let Some(inner) = xs.get(1) else {
+                            return Ok(HashMap::new());
+                        };
+                        let base = self.load_req_spec(inner, cur_file, direct_imports, has_unsafe)?;
+                        let excluded: HashSet<String> = xs[2..]
+                            .iter()
+                            .filter_map(|x| x.as_sym().map(|s| s.to_string()))
+                            .collect();
+                        let mut out = HashMap::new();
+                        for (k, syms) in base {
+                            out.insert(k, syms.apply_except(&excluded));
+                        }
+                        Ok(out)
+                    }
+                    "rename-in" => {
+                        let Some(inner) = xs.get(1) else {
+                            return Ok(HashMap::new());
+                        };
+                        let base = self.load_req_spec(inner, cur_file, direct_imports, has_unsafe)?;
+                        let mut pairs = Vec::new();
+                        for item in &xs[2..] {
+                            if let Some(pair) = item.as_list() {
+                                if pair.len() == 2 {
+                                    if let (Some(orig), Some(local)) =
+                                        (pair[0].as_sym(), pair[1].as_sym())
+                                    {
+                                        pairs.push((orig.to_string(), local.to_string()));
+                                    }
+                                }
+                            }
+                        }
+                        let mut out = HashMap::new();
+                        for (k, syms) in base {
+                            out.insert(k, syms.apply_rename(&pairs));
+                        }
+                        Ok(out)
+                    }
+                    "prefix-in" => {
+                        let (Some(pfx), Some(inner)) =
+                            (xs.get(1).and_then(|x| x.as_sym()), xs.get(2))
+                        else {
+                            return Ok(HashMap::new());
+                        };
+                        let base = self.load_req_spec(inner, cur_file, direct_imports, has_unsafe)?;
+                        let mut out = HashMap::new();
+                        for (k, syms) in base {
+                            out.insert(k, syms.apply_prefix(pfx));
+                        }
+                        Ok(out)
+                    }
+                    "combine-in" => {
+                        let mut acc: HashMap<String, ImportedSymbols> = HashMap::new();
+                        for s in &xs[1..] {
+                            let sub = self.load_req_spec(s, cur_file, direct_imports, has_unsafe)?;
+                            for (k, syms) in sub {
+                                acc.entry(k).or_default().merge(&syms);
+                            }
+                        }
+                        Ok(acc)
+                    }
+                    "file" => {
+                        if let Some(s) = xs.get(1).and_then(|x| x.as_str()) {
+                            let p = PathBuf::from(s);
+                            self.load_leaf_req(cur_file, &p, direct_imports)
+                        } else {
+                            Ok(HashMap::new())
+                        }
+                    }
+                    "submod" => {
+                        if let Some(inner) = xs.get(1) {
+                            if !matches!(inner.as_str(), Some(".") | Some("..")) {
+                                return self.load_req_spec(inner, cur_file, direct_imports, has_unsafe);
+                            }
+                        }
+                        Ok(HashMap::new())
+                    }
+                    "for-syntax" | "for-template" | "for-label" | "for-meta" => Ok(HashMap::new()),
+                    _ => Ok(HashMap::new()),
+                }
+            }
+            _ => Ok(HashMap::new()),
+        }
+    }
+}
+
+fn exported_file(pkg: &PackageDef, ef: &ExportFrom) -> Result<PathBuf, String> {
+    let file = pkg.dir.join(&ef.rel_path);
+    if !file.is_file() {
+        return Err(format!(
+            "bedrock [package]: {}: exported source file `{}` not found in package `{}`",
+            ef.loc, ef.rel_path, pkg.name
+        ));
+    }
+    Ok(file)
+}
+
+fn mentions_syntax(src: &str) -> bool {
+    src.contains("define-syntax") || src.contains("for-syntax")
 }
 
 #[derive(Clone, Debug, Default)]
@@ -474,6 +1007,7 @@ pub struct ImportedSymbols {
     pub dispatch_tables: HashMap<String, KRef>,
     pub fns: HashMap<String, KRef>,
     pub actors: HashMap<String, KRef>,
+    pub macros: HashMap<String, MacroDef>,
 }
 
 impl ImportedSymbols {
@@ -488,6 +1022,7 @@ impl ImportedSymbols {
             dispatch_tables: HashMap::new(),
             fns: HashMap::new(),
             actors: HashMap::new(),
+            macros: HashMap::new(),
         }
     }
 
@@ -525,6 +1060,9 @@ impl ImportedSymbols {
         for (k, v) in &other.actors {
             self.actors.insert(k.clone(), v.clone());
         }
+        for (k, v) in &other.macros {
+            self.macros.insert(k.clone(), v.clone());
+        }
     }
 
     fn apply_only(&self, specs: &[(String, String)]) -> ImportedSymbols {
@@ -557,6 +1095,9 @@ impl ImportedSymbols {
             if let Some(r) = self.actors.get(orig) {
                 out.actors.insert(local.clone(), r.clone());
             }
+            if let Some(m) = self.macros.get(orig) {
+                out.macros.insert(local.clone(), m.clone());
+            }
         }
         out
     }
@@ -572,6 +1113,7 @@ impl ImportedSymbols {
         out.dispatch_tables.retain(|k, _| !excluded.contains(k));
         out.fns.retain(|k, _| !excluded.contains(k));
         out.actors.retain(|k, _| !excluded.contains(k));
+        out.macros.retain(|k, _| !excluded.contains(k));
         out
     }
 
@@ -605,6 +1147,9 @@ impl ImportedSymbols {
         for (k, v) in &self.actors {
             out.actors.insert(format!("{}{}", prefix, k), v.clone());
         }
+        for (k, v) in &self.macros {
+            out.macros.insert(format!("{}{}", prefix, k), v.clone());
+        }
         out
     }
 
@@ -620,6 +1165,7 @@ impl ImportedSymbols {
             out.dispatch_tables.remove(orig);
             out.fns.remove(orig);
             out.actors.remove(orig);
+            out.macros.remove(orig);
         }
         for (orig, local) in pairs {
             if let Some(r) = self.structs.get(orig) {
@@ -649,22 +1195,25 @@ impl ImportedSymbols {
             if let Some(r) = self.actors.get(orig) {
                 out.actors.insert(local.clone(), r.clone());
             }
+            if let Some(m) = self.macros.get(orig) {
+                out.macros.insert(local.clone(), m.clone());
+            }
         }
         out
     }
 
     fn absorb(&mut self, m: &ParsedModule) {
-        let exported = |name: &str| {
-            m.provide_all || m.provides.iter().any(|p| p == name)
-        };
+        let mod_path = Name::new(&m.mod_path);
+        let provided: HashSet<&str> = m.provides.iter().map(|p| p.as_str()).collect();
+        let exported = |name: &str| m.provide_all || provided.contains(name);
         for s in &m.structs {
             if exported(&s.name) {
                 self.structs
-                    .insert(s.name.clone(), KRef::qualified(&m.mod_path, &s.name));
+                    .insert(s.name.clone(), KRef::qualified(mod_path, &s.name));
             }
         }
         for u in &m.unions {
-            let uref = KRef::qualified(&m.mod_path, &u.name);
+            let uref = KRef::qualified(mod_path, &u.name);
             if exported(&u.name) {
                 self.unions.insert(u.name.clone(), uref.clone());
             }
@@ -678,49 +1227,49 @@ impl ImportedSymbols {
         for e in &m.effects {
             if exported(&e.name) {
                 self.effects
-                    .insert(e.name.clone(), KRef::qualified(&m.mod_path, &e.name));
+                    .insert(e.name.clone(), KRef::qualified(mod_path, &e.name));
             }
         }
         for c in &m.consts {
             if exported(&c.name) {
                 self.consts
-                    .insert(c.name.clone(), KRef::qualified(&m.mod_path, &c.name));
+                    .insert(c.name.clone(), KRef::qualified(mod_path, &c.name));
             }
         }
         for g in &m.globals {
             if exported(&g.name) {
                 self.globals
-                    .insert(g.name.clone(), KRef::qualified(&m.mod_path, &g.name));
+                    .insert(g.name.clone(), KRef::qualified(mod_path, &g.name));
             }
         }
         for dt in &m.dispatch_tables {
             if exported(&dt.name) {
                 self.dispatch_tables
-                    .insert(dt.name.clone(), KRef::qualified(&m.mod_path, &dt.name));
+                    .insert(dt.name.clone(), KRef::qualified(mod_path, &dt.name));
             }
         }
         for f in &m.fns {
             if exported(&f.name) {
                 self.fns
-                    .insert(f.name.clone(), KRef::qualified(&m.mod_path, &f.name));
+                    .insert(f.name.clone(), KRef::qualified(mod_path, &f.name));
             }
         }
         for ex in &m.exports_c {
             if exported(&ex.name) {
                 self.fns
-                    .insert(ex.name.clone(), KRef::qualified(&m.mod_path, &ex.name));
+                    .insert(ex.name.clone(), KRef::qualified(mod_path, &ex.name));
             }
         }
         for im in &m.imports_c {
             if exported(&im.name) {
                 self.fns
-                    .insert(im.name.clone(), KRef::qualified(&m.mod_path, &im.name));
+                    .insert(im.name.clone(), KRef::qualified(mod_path, &im.name));
             }
         }
         for a in &m.actors {
             if exported(&a.name) {
                 self.actors
-                    .insert(a.name.clone(), KRef::qualified(&m.mod_path, &a.name));
+                    .insert(a.name.clone(), KRef::qualified(mod_path, &a.name));
             }
         }
         // Also absorb any symbols explicitly re-exported or aliased by `m` via `(provide ...)`
@@ -783,6 +1332,10 @@ fn filter_by_export_items(
             out.actors.insert(pub_n.to_string(), r.clone());
             found = true;
         }
+        if let Some(m) = full.macros.get(orig) {
+            out.macros.insert(pub_n.to_string(), m.clone());
+            found = true;
+        }
         if !found {
             // Phase-1 Racket macros (`define-syntax`) are listed in `(provide ...)` but expanded
             // away before `bedrockc` sees the core module; allow them when genuinely provided by
@@ -797,318 +1350,6 @@ fn filter_by_export_items(
         }
     }
     Ok(out)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn load_recursive(
-    path: &Path,
-    repo_root: &Path,
-    use_cache: bool,
-    pkg_reg: &mut PackageRegistry,
-    pre_expanded: &mut HashMap<PathBuf, (String, bool)>,
-    pre_parsed: &mut HashMap<PathBuf, (crate::sexpr::ParsedFile, String)>,
-    macro_memo: &mut HashMap<PathBuf, bool>,
-    loaded: &mut HashMap<String, ParsedModule>,
-    order: &mut Vec<String>,
-    visiting: &mut HashSet<String>,
-) -> Result<String, String> {
-    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let key = canon.to_string_lossy().to_string();
-    if loaded.contains_key(&key) {
-        return Ok(key);
-    }
-    if !visiting.insert(key.clone()) {
-        return Err(format!("cyclic module require involving {}", key));
-    }
-
-    let (parsed, effective_source, was_expanded) = if let Some((p, raw_src)) =
-        pre_parsed.remove(&canon)
-    {
-        (p, raw_src, false)
-    } else if let Some((expanded_src, we)) = pre_expanded.remove(&canon) {
-        let p = parse_file(&key, &expanded_src)?;
-        (p, expanded_src, we)
-    } else {
-        let raw_src = std::fs::read_to_string(&canon)
-            .map_err(|e| format!("failed to read {}: {}", canon.display(), e))?;
-        if raw_source_needs_racket(&raw_src) {
-            let expanded_src = expand_via_racket_cached(&canon, repo_root, use_cache)?;
-            let p = parse_file(&key, &expanded_src)?;
-            (p, expanded_src, true)
-        } else {
-            match parse_file(&key, &raw_src) {
-                Ok(p) => {
-                    if needs_racket_expansion_memo(&p, &canon, repo_root, macro_memo) {
-                        let expanded_src = expand_via_racket_cached(&canon, repo_root, use_cache)?;
-                        let p2 = parse_file(&key, &expanded_src)?;
-                        (p2, expanded_src, true)
-                    } else {
-                        (p, raw_src, false)
-                    }
-                }
-                Err(e) => {
-                    if raw_src.contains("define-syntax") || raw_src.contains("for-syntax") {
-                        let expanded_src = expand_via_racket_cached(&canon, repo_root, use_cache)?;
-                        let p2 = parse_file(&key, &expanded_src)?;
-                        (p2, expanded_src, true)
-                    } else {
-                        return Err(e);
-                    }
-                }
-            }
-        }
-    };
-
-    // `#lang bedrock/package`: load all exported source modules and synthesize a re-export facade!
-    if parsed.lang.as_deref() == Some("bedrock/package") {
-        let pkg_name = pkg_reg.load_manifest(&canon)?;
-        let pkg = pkg_reg.get(&pkg_name).unwrap().clone();
-        let mut direct_imports = Vec::new();
-        let mut reexports = ImportedSymbols::new();
-        let mut provides_set = HashSet::new();
-
-        for ef in &pkg.exports {
-            let src_path = pkg.dir.join(&ef.rel_path);
-            if !src_path.is_file() {
-                return Err(format!(
-                    "bedrock [package]: {}: exported source file `{}` not found in package `{}`",
-                    ef.loc, ef.rel_path, pkg.name
-                ));
-            }
-            // Skip pure Racket macro modules (expanded away at phase 1)
-            if let Ok(raw) = std::fs::read_to_string(&src_path) {
-                if let Some(lang) = extract_lang_from_source(&raw) {
-                    if lang == "racket" || lang.starts_with("racket/") {
-                        continue;
-                    }
-                }
-            }
-            let dep_key = load_recursive(
-                &src_path,
-                repo_root,
-                use_cache,
-                pkg_reg,
-                pre_expanded,
-                pre_parsed,
-                macro_memo,
-                loaded,
-                order,
-                visiting,
-            )?;
-            if !direct_imports.contains(&dep_key) {
-                direct_imports.push(dep_key.clone());
-            }
-            if let Some(dep_mod) = loaded.get(&dep_key) {
-                let filtered = filter_by_export_items(&pkg.name, &ef.rel_path, dep_mod, &ef.items)?;
-                for k in filtered.structs.keys() {
-                    provides_set.insert(k.clone());
-                }
-                for k in filtered.unions.keys() {
-                    provides_set.insert(k.clone());
-                }
-                for k in filtered.variants.keys() {
-                    provides_set.insert(k.clone());
-                }
-                for k in filtered.effects.keys() {
-                    provides_set.insert(k.clone());
-                }
-                for k in filtered.consts.keys() {
-                    provides_set.insert(k.clone());
-                }
-                for k in filtered.globals.keys() {
-                    provides_set.insert(k.clone());
-                }
-                for k in filtered.dispatch_tables.keys() {
-                    provides_set.insert(k.clone());
-                }
-                for k in filtered.fns.keys() {
-                    provides_set.insert(k.clone());
-                }
-                for k in filtered.actors.keys() {
-                    provides_set.insert(k.clone());
-                }
-                reexports.merge(&filtered);
-            }
-        }
-        let mut provides: Vec<String> = provides_set.into_iter().collect();
-        provides.sort();
-        let pm = ParsedModule {
-            mod_path: key.clone(),
-            pkg_name: Some(pkg.name),
-            opaque_types: HashSet::new(),
-            public_effects: HashSet::new(),
-            raw_provides: HashSet::new(),
-            source_text: effective_source,
-            was_expanded: false,
-            direct_imports,
-            provides,
-            provide_all: false,
-            has_unsafe_import: false,
-            reexports,
-            structs: Vec::new(),
-            unions: Vec::new(),
-            effects: Vec::new(),
-            consts: Vec::new(),
-            globals: Vec::new(),
-            dispatch_tables: Vec::new(),
-            fns: Vec::new(),
-            exports_c: Vec::new(),
-            imports_c: Vec::new(),
-            actors: Vec::new(),
-            tests: Vec::new(),
-        };
-        visiting.remove(&key);
-        loaded.insert(key.clone(), pm);
-        order.push(key.clone());
-        return Ok(key);
-    }
-
-    // Flatten top-level `(begin ...)` forms
-    let mut flat_forms = Vec::new();
-    fn flatten_top(f: SExpr, out: &mut Vec<SExpr>) {
-        if let SExprKind::List(ref xs) = f.kind {
-            if xs.first().and_then(|x| x.as_sym()) == Some("begin") {
-                if let SExprKind::List(mut items) = f.kind {
-                    for sub in items.drain(1..) {
-                        flatten_top(sub, out);
-                    }
-                }
-                return;
-            }
-        }
-        out.push(f);
-    }
-    for f in parsed.forms {
-        flatten_top(f, &mut flat_forms);
-    }
-
-    // Collect requires and provides, and recursively load required bedrock modules
-    let mut direct_imports = Vec::new();
-    let mut has_unsafe = false;
-    let mut has_bytes_sugar = false;
-    let mut provide_specs = Vec::new();
-    let mut imp_syms = ImportedSymbols::new();
-    let mut imp_by_mod: HashMap<String, ImportedSymbols> = HashMap::new();
-    let mut decl_forms = Vec::new();
-
-    for f in flat_forms {
-        let Some(xs) = f.as_list() else { continue };
-        let Some(head) = xs.first().and_then(|x| x.as_sym()) else {
-            continue;
-        };
-        match head {
-            "require" => {
-                for spec in &xs[1..] {
-                    if spec_imports_bytes_sugar(spec) {
-                        has_bytes_sugar = true;
-                    }
-                    let req_map = load_req_spec(
-                        spec,
-                        &canon,
-                        repo_root,
-                        use_cache,
-                        pkg_reg,
-                        pre_expanded,
-                        pre_parsed,
-                        macro_memo,
-                        loaded,
-                        order,
-                        visiting,
-                        &mut direct_imports,
-                        &mut has_unsafe,
-                    )?;
-                    for (dep_key, syms) in req_map {
-                        imp_syms.merge(&syms);
-                        imp_by_mod.entry(dep_key).or_default().merge(&syms);
-                    }
-                }
-            }
-            "provide" => {
-                for ps in &xs[1..] {
-                    provide_specs.push(ps.clone());
-                }
-            }
-            "module+" | "module*" | "module" => {
-                // Skip Racket test submodules (e.g. `module+ test`) during native compilation
-            }
-            _ => decl_forms.push(f),
-        }
-    }
-
-    // Collect transitively provided structs/unions from all reachable dependencies
-    // as a fallback so callers can spell types mentioned in imported function signatures
-    // (matching legacy Bedrock's check-env behavior; local & direct imports always win).
-    let mut trans_types = ImportedSymbols::new();
-    {
-        let mut seen_deps: HashSet<String> = HashSet::new();
-        let mut work: Vec<String> = direct_imports.clone();
-        while let Some(dk) = work.pop() {
-            if !seen_deps.insert(dk.clone()) {
-                continue;
-            }
-            if let Some(m) = loaded.get(&dk) {
-                let mut msyms = ImportedSymbols::new();
-                msyms.absorb(m);
-                for (k, v) in msyms.structs {
-                    trans_types.structs.entry(k).or_insert(v);
-                }
-                for (k, v) in msyms.unions {
-                    trans_types.unions.entry(k).or_insert(v);
-                }
-                for sub in &m.direct_imports {
-                    if !seen_deps.contains(sub) {
-                        work.push(sub.clone());
-                    }
-                }
-            }
-        }
-    }
-
-    if has_unsafe {
-        pkg_reg.check_unsafe_allowed(&canon, repo_root)?;
-    }
-    let owner_pkg_name = pkg_reg.owner_of_file(&canon, repo_root)?;
-
-    let mut pm = parse_module_decls(
-        &key,
-        &canon,
-        repo_root,
-        direct_imports,
-        &provide_specs,
-        has_unsafe,
-        has_bytes_sugar,
-        &imp_syms,
-        &trans_types,
-        &imp_by_mod,
-        &decl_forms,
-    )?;
-    pm.pkg_name = owner_pkg_name.clone();
-    if let Some(ref pname) = owner_pkg_name {
-        if let Some(pkg) = pkg_reg.get(pname) {
-            for s in &pm.structs {
-                if !pkg.is_type_transparent(&canon, &s.name) {
-                    pm.opaque_types.insert(s.name.clone());
-                }
-            }
-            for u in &pm.unions {
-                if !pkg.is_type_transparent(&canon, &u.name) {
-                    pm.opaque_types.insert(u.name.clone());
-                }
-            }
-            for e in &pm.effects {
-                if pkg.is_symbol_exported(&canon, &e.name) {
-                    pm.public_effects.insert(e.name.clone());
-                }
-            }
-        }
-    }
-    pm.source_text = effective_source;
-    pm.was_expanded = was_expanded;
-
-    visiting.remove(&key);
-    loaded.insert(key.clone(), pm);
-    order.push(key.clone());
-    Ok(key)
 }
 
 fn is_bytes_sugar_str(rel: &str) -> bool {
@@ -1134,417 +1375,69 @@ fn spec_imports_bytes_sugar(spec: &SExpr) -> bool {
     }
 }
 
-fn collect_req_paths(spec: &SExpr, cur_file: &Path, repo_root: &Path, out: &mut Vec<PathBuf>) {
+/// What one module path in a `require` form refers to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Requirement {
+    Module(PathBuf),
+    /// No such file. The loader ignores these: Racket reports them, if it runs.
+    Missing,
+    Unsafe,
+}
+
+/// The module paths in a `require` spec, in the order the loader visits them. Leaves out
+/// those that only Racket uses.
+fn collect_requirements(spec: &SExpr, cur_file: &Path, repo_root: &Path, out: &mut Vec<Requirement>) {
+    let mut file = |p: PathBuf| {
+        out.push(if p.is_file() { Requirement::Module(p) } else { Requirement::Missing })
+    };
     match &spec.kind {
         SExprKind::Str(rel) => {
-            if is_bytes_sugar_str(rel) {
-                return;
-            }
-            let dir = cur_file.parent().unwrap_or_else(|| Path::new("."));
-            let p = dir.join(rel);
-            if p.is_file() {
-                out.push(p);
+            if is_unsafe_str(rel) {
+                out.push(Requirement::Unsafe);
+            } else if !is_bytes_sugar_str(rel) {
+                file(cur_file.parent().unwrap_or_else(|| Path::new(".")).join(rel));
             }
         }
         SExprKind::Symbol(sym) => {
-            if sym == "bedrock/unsafe"
-                || sym == "bedrock/testing"
-                || sym == "bedrock/std/bytes-sugar"
-                || sym.starts_with("racket")
+            if sym == "bedrock/unsafe" {
+                out.push(Requirement::Unsafe);
+            } else if sym != "bedrock/testing"
+                && sym != "bedrock/std/bytes-sugar"
+                && !sym.starts_with("racket")
             {
-                return;
-            }
-            if let Some(p) = resolve_collection_path(sym, repo_root) {
-                out.push(p);
+                let found = resolve_collection_path(sym, repo_root);
+                out.push(found.map_or(Requirement::Missing, Requirement::Module));
             }
         }
         SExprKind::List(xs) => {
-            let Some(head) = xs.first().and_then(|x| x.as_sym()) else {
-                return;
-            };
-            match head {
-                "prefix-in" => {
-                    if let Some(inner) = xs.get(2) {
-                        collect_req_paths(inner, cur_file, repo_root, out);
-                    }
-                }
-                "only-in" | "except-in" | "rename-in" => {
-                    if let Some(inner) = xs.get(1) {
-                        collect_req_paths(inner, cur_file, repo_root, out);
-                    }
-                }
-                "file" => {
+            let inner = match xs.first().and_then(|x| x.as_sym()) {
+                Some("prefix-in") => xs.get(2..3),
+                Some("only-in" | "except-in" | "rename-in") => xs.get(1..2),
+                Some("combine-in") => xs.get(1..),
+                Some("submod") => xs
+                    .get(1..2)
+                    .filter(|inner| !matches!(inner[0].as_str(), Some("." | ".."))),
+                Some("file") => {
                     if let Some(s) = xs.get(1).and_then(|x| x.as_str()) {
-                        let p = PathBuf::from(s);
-                        if p.is_file() {
-                            out.push(p);
-                        }
+                        file(PathBuf::from(s));
                     }
+                    None
                 }
-                "combine-in" => {
-                    for s in &xs[1..] {
-                        collect_req_paths(s, cur_file, repo_root, out);
-                    }
-                }
-                "submod" => {
-                    if let Some(inner) = xs.get(1) {
-                        if !matches!(inner.as_str(), Some(".") | Some("..")) {
-                            collect_req_paths(inner, cur_file, repo_root, out);
-                        }
-                    }
-                }
-                "for-syntax" | "for-template" | "for-label" | "for-meta" => {}
-                _ => {}
+                _ => None,
+            };
+            for spec in inner.into_iter().flatten() {
+                collect_requirements(spec, cur_file, repo_root, out);
             }
         }
         _ => {}
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn load_leaf_req(
-    caller_file: &Path,
-    dep_path: &Path,
-    repo_root: &Path,
-    use_cache: bool,
-    pkg_reg: &mut PackageRegistry,
-    pre_expanded: &mut HashMap<PathBuf, (String, bool)>,
-    pre_parsed: &mut HashMap<PathBuf, (crate::sexpr::ParsedFile, String)>,
-    macro_memo: &mut HashMap<PathBuf, bool>,
-    loaded: &mut HashMap<String, ParsedModule>,
-    order: &mut Vec<String>,
-    visiting: &mut HashSet<String>,
-    direct_imports: &mut Vec<String>,
-) -> Result<HashMap<String, ImportedSymbols>, String> {
-    let mut out = HashMap::new();
-    let dep_canon = std::fs::canonicalize(dep_path).unwrap_or_else(|_| dep_path.to_path_buf());
-    if !dep_path.is_file()
-        && !pre_expanded.contains_key(&dep_canon)
-        && !pre_parsed.contains_key(&dep_canon)
-    {
-        return Ok(out);
-    }
-    let access = pkg_reg.check_require_access(caller_file, &dep_canon, repo_root)?;
-    let dep_key = load_recursive(
-        dep_path,
-        repo_root,
-        use_cache,
-        pkg_reg,
-        pre_expanded,
-        pre_parsed,
-        macro_memo,
-        loaded,
-        order,
-        visiting,
-    )?;
-    if !direct_imports.contains(&dep_key) {
-        direct_imports.push(dep_key.clone());
-    }
-    if let Some(dep_mod) = loaded.get(&dep_key) {
-        let syms = match access {
-            ImportAccess::Internal | ImportAccess::PackageRoot => {
-                ImportedSymbols::from_module(dep_mod)
-            }
-            ImportAccess::PublicEntry(items) => {
-                let tp_name = dep_mod.pkg_name.as_deref().unwrap_or("<pkg>");
-                let rel = pkg_reg
-                    .get(tp_name)
-                    .and_then(|p| p.rel_path_of(&dep_canon))
-                    .unwrap_or_else(|| dep_canon.display().to_string());
-                filter_by_export_items(tp_name, &rel, dep_mod, &items)?
-            }
-        };
-        out.insert(dep_key, syms);
-    }
-    Ok(out)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn load_req_spec(
-    spec: &SExpr,
-    cur_file: &Path,
-    repo_root: &Path,
-    use_cache: bool,
-    pkg_reg: &mut PackageRegistry,
-    pre_expanded: &mut HashMap<PathBuf, (String, bool)>,
-    pre_parsed: &mut HashMap<PathBuf, (crate::sexpr::ParsedFile, String)>,
-    macro_memo: &mut HashMap<PathBuf, bool>,
-    loaded: &mut HashMap<String, ParsedModule>,
-    order: &mut Vec<String>,
-    visiting: &mut HashSet<String>,
-    direct_imports: &mut Vec<String>,
-    has_unsafe: &mut bool,
-) -> Result<HashMap<String, ImportedSymbols>, String> {
-    match &spec.kind {
-        SExprKind::Str(rel) => {
-            if rel == "bedrock/unsafe"
-                || rel == "bedrock/unsafe.rkt"
-                || rel.ends_with("/bedrock/unsafe")
-                || rel.ends_with("/bedrock/unsafe.rkt")
-            {
-                *has_unsafe = true;
-                return Ok(HashMap::new());
-            }
-            if is_bytes_sugar_str(rel) {
-                return Ok(HashMap::new());
-            }
-            let dir = cur_file.parent().unwrap_or_else(|| Path::new("."));
-            let p = dir.join(rel);
-            load_leaf_req(
-                cur_file,
-                &p,
-                repo_root,
-                use_cache,
-                pkg_reg,
-                pre_expanded,
-                pre_parsed,
-                macro_memo,
-                loaded,
-                order,
-                visiting,
-                direct_imports,
-            )
-        }
-        SExprKind::Symbol(sym) => {
-            if sym == "bedrock/unsafe" {
-                *has_unsafe = true;
-                return Ok(HashMap::new());
-            }
-            if sym == "bedrock/testing"
-                || sym == "bedrock/std/bytes-sugar"
-                || sym.starts_with("racket")
-            {
-                return Ok(HashMap::new());
-            }
-            if let Some(p) = resolve_collection_path(sym, repo_root) {
-                load_leaf_req(
-                    cur_file,
-                    &p,
-                    repo_root,
-                    use_cache,
-                    pkg_reg,
-                    pre_expanded,
-                    pre_parsed,
-                    macro_memo,
-                    loaded,
-                    order,
-                    visiting,
-                    direct_imports,
-                )
-            } else {
-                Ok(HashMap::new())
-            }
-        }
-        SExprKind::List(xs) => {
-            let Some(head) = xs.first().and_then(|x| x.as_sym()) else {
-                return Ok(HashMap::new());
-            };
-            match head {
-                "only-in" => {
-                    let Some(inner) = xs.get(1) else {
-                        return Ok(HashMap::new());
-                    };
-                    let base = load_req_spec(
-                        inner,
-                        cur_file,
-                        repo_root,
-                        use_cache,
-                        pkg_reg,
-                        pre_expanded,
-                        pre_parsed,
-                        macro_memo,
-                        loaded,
-                        order,
-                        visiting,
-                        direct_imports,
-                        has_unsafe,
-                    )?;
-                    let mut specs = Vec::new();
-                    for item in &xs[2..] {
-                        if let Some(s) = item.as_sym() {
-                            specs.push((s.to_string(), s.to_string()));
-                        } else if let Some(pair) = item.as_list() {
-                            if pair.len() == 2 {
-                                if let (Some(orig), Some(local)) =
-                                    (pair[0].as_sym(), pair[1].as_sym())
-                                {
-                                    specs.push((orig.to_string(), local.to_string()));
-                                }
-                            }
-                        }
-                    }
-                    let mut out = HashMap::new();
-                    for (k, syms) in base {
-                        out.insert(k, syms.apply_only(&specs));
-                    }
-                    Ok(out)
-                }
-                "except-in" => {
-                    let Some(inner) = xs.get(1) else {
-                        return Ok(HashMap::new());
-                    };
-                    let base = load_req_spec(
-                        inner,
-                        cur_file,
-                        repo_root,
-                        use_cache,
-                        pkg_reg,
-                        pre_expanded,
-                        pre_parsed,
-                        macro_memo,
-                        loaded,
-                        order,
-                        visiting,
-                        direct_imports,
-                        has_unsafe,
-                    )?;
-                    let excluded: HashSet<String> = xs[2..]
-                        .iter()
-                        .filter_map(|x| x.as_sym().map(|s| s.to_string()))
-                        .collect();
-                    let mut out = HashMap::new();
-                    for (k, syms) in base {
-                        out.insert(k, syms.apply_except(&excluded));
-                    }
-                    Ok(out)
-                }
-                "rename-in" => {
-                    let Some(inner) = xs.get(1) else {
-                        return Ok(HashMap::new());
-                    };
-                    let base = load_req_spec(
-                        inner,
-                        cur_file,
-                        repo_root,
-                        use_cache,
-                        pkg_reg,
-                        pre_expanded,
-                        pre_parsed,
-                        macro_memo,
-                        loaded,
-                        order,
-                        visiting,
-                        direct_imports,
-                        has_unsafe,
-                    )?;
-                    let mut pairs = Vec::new();
-                    for item in &xs[2..] {
-                        if let Some(pair) = item.as_list() {
-                            if pair.len() == 2 {
-                                if let (Some(orig), Some(local)) =
-                                    (pair[0].as_sym(), pair[1].as_sym())
-                                {
-                                    pairs.push((orig.to_string(), local.to_string()));
-                                }
-                            }
-                        }
-                    }
-                    let mut out = HashMap::new();
-                    for (k, syms) in base {
-                        out.insert(k, syms.apply_rename(&pairs));
-                    }
-                    Ok(out)
-                }
-                "prefix-in" => {
-                    let (Some(pfx), Some(inner)) =
-                        (xs.get(1).and_then(|x| x.as_sym()), xs.get(2))
-                    else {
-                        return Ok(HashMap::new());
-                    };
-                    let base = load_req_spec(
-                        inner,
-                        cur_file,
-                        repo_root,
-                        use_cache,
-                        pkg_reg,
-                        pre_expanded,
-                        pre_parsed,
-                        macro_memo,
-                        loaded,
-                        order,
-                        visiting,
-                        direct_imports,
-                        has_unsafe,
-                    )?;
-                    let mut out = HashMap::new();
-                    for (k, syms) in base {
-                        out.insert(k, syms.apply_prefix(pfx));
-                    }
-                    Ok(out)
-                }
-                "combine-in" => {
-                    let mut acc: HashMap<String, ImportedSymbols> = HashMap::new();
-                    for s in &xs[1..] {
-                        let sub = load_req_spec(
-                            s,
-                            cur_file,
-                            repo_root,
-                            use_cache,
-                            pkg_reg,
-                            pre_expanded,
-                            pre_parsed,
-                            macro_memo,
-                            loaded,
-                            order,
-                            visiting,
-                            direct_imports,
-                            has_unsafe,
-                        )?;
-                        for (k, syms) in sub {
-                            acc.entry(k).or_default().merge(&syms);
-                        }
-                    }
-                    Ok(acc)
-                }
-                "file" => {
-                    if let Some(s) = xs.get(1).and_then(|x| x.as_str()) {
-                        let p = PathBuf::from(s);
-                        load_leaf_req(
-                            cur_file,
-                            &p,
-                            repo_root,
-                            use_cache,
-                            pkg_reg,
-                            pre_expanded,
-                            pre_parsed,
-                            macro_memo,
-                            loaded,
-                            order,
-                            visiting,
-                            direct_imports,
-                        )
-                    } else {
-                        Ok(HashMap::new())
-                    }
-                }
-                "submod" => {
-                    if let Some(inner) = xs.get(1) {
-                        if !matches!(inner.as_str(), Some(".") | Some("..")) {
-                            return load_req_spec(
-                                inner,
-                                cur_file,
-                                repo_root,
-                                use_cache,
-                                pkg_reg,
-                                pre_expanded,
-                                pre_parsed,
-                                macro_memo,
-                                loaded,
-                                order,
-                                visiting,
-                                direct_imports,
-                                has_unsafe,
-                            );
-                        }
-                    }
-                    Ok(HashMap::new())
-                }
-                "for-syntax" | "for-template" | "for-label" | "for-meta" => Ok(HashMap::new()),
-                _ => Ok(HashMap::new()),
-            }
-        }
-        _ => Ok(HashMap::new()),
-    }
+fn is_unsafe_str(rel: &str) -> bool {
+    rel == "bedrock/unsafe"
+        || rel == "bedrock/unsafe.rkt"
+        || rel.ends_with("/bedrock/unsafe")
+        || rel.ends_with("/bedrock/unsafe.rkt")
 }
 
 fn resolve_mod_spec_key(spec: &SExpr, cur_file: &Path, repo_root: &Path) -> Option<String> {
@@ -1604,6 +1497,9 @@ fn insert_named_from_scope(
     }
     if let Some(r) = in_scope.actors.get(orig) {
         out.actors.insert(ext.to_string(), r.clone());
+    }
+    if let Some(m) = in_scope.macros.get(orig) {
+        out.macros.insert(ext.to_string(), m.clone());
     }
 }
 
@@ -1704,6 +1600,10 @@ struct ModParser<'a> {
     local_dispatch_tables: HashSet<String>,
     local_fns: HashSet<String>,
     local_actors: HashSet<String>,
+    macros: HashMap<String, MacroDef>,
+    in_scope_refs: HashMap<String, DefRef>,
+    macro_expander: RefCell<MacroExpander>,
+    macro_depth: Cell<usize>,
 }
 
 #[derive(Clone)]
@@ -1713,6 +1613,7 @@ struct PCtx {
     type_vars: HashSet<String>,
     regions: HashSet<String>,
     loop_labels: HashSet<String>,
+    local_macros: Option<Rc<HashMap<String, MacroDef>>>,
 }
 
 impl PCtx {
@@ -1723,6 +1624,7 @@ impl PCtx {
             type_vars: HashSet::new(),
             regions: HashSet::new(),
             loop_labels: HashSet::new(),
+            local_macros: None,
         }
     }
 
@@ -1764,6 +1666,165 @@ fn parse_module_decls(
     imp_by_mod: &HashMap<String, ImportedSymbols>,
     forms: &[SExpr],
 ) -> Result<ParsedModule, String> {
+    // Collect native `syntax-rules` / `define-syntax-rule` definitions and expand top-level
+    // macro invocations BEFORE Pass 0 declaration collection.
+    let mut local_macros: HashMap<String, MacroDef> = HashMap::new();
+    let mut top_macro_env: HashMap<String, MacroDef> = imp.macros.clone();
+    for f in forms {
+        let Some(xs) = f.as_list() else { continue };
+        let Some(head) = xs.first().and_then(|x| x.as_sym()) else {
+            continue;
+        };
+        if matches!(head, "define-syntax" | "define-syntax-rule") {
+            if !is_native_syntax_def(f) {
+                return Err(format!(
+                    "bedrock [macro]: {}: non-syntax-rules `{}` requires Racket expansion",
+                    f.loc, head
+                ));
+            }
+            let mdef = parse_macro_def(f, mod_path)?;
+            top_macro_env.insert(mdef.name.clone(), mdef.clone());
+            local_macros.insert(mdef.name.clone(), mdef);
+        }
+    }
+
+    let mut macro_expander = MacroExpander::new();
+    let mut expanded_decls: Vec<SExpr> = Vec::with_capacity(forms.len());
+    let mut extra_provides: Vec<SExpr> = Vec::new();
+    #[allow(clippy::too_many_arguments)]
+    fn expand_top_form(
+        form: SExpr,
+        depth: usize,
+        mod_path: &str,
+        expander: &mut MacroExpander,
+        active_macros: &mut HashMap<String, MacroDef>,
+        top_macros: &mut HashMap<String, MacroDef>,
+        local_macros: &mut HashMap<String, MacroDef>,
+        extra_provides: &mut Vec<SExpr>,
+        out_decls: &mut Vec<SExpr>,
+    ) -> Result<(), String> {
+        let Some(xs) = form.as_list() else {
+            return Ok(());
+        };
+        let Some(head) = xs.first().and_then(|x| x.as_sym()) else {
+            return Ok(());
+        };
+        match head {
+            "begin" => {
+                if let SExprKind::List(mut items) = form.kind {
+                    for sub in items.drain(1..) {
+                        expand_top_form(
+                            sub,
+                            depth,
+                            mod_path,
+                            expander,
+                            active_macros,
+                            top_macros,
+                            local_macros,
+                            extra_provides,
+                            out_decls,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            "define-syntax" | "define-syntax-rule" => {
+                if depth > 0 {
+                    let mdef = parse_macro_def(&form, mod_path)?;
+                    active_macros.insert(mdef.name.clone(), mdef.clone());
+                    top_macros.insert(mdef.name.clone(), mdef.clone());
+                    local_macros.insert(mdef.name.clone(), mdef);
+                }
+                Ok(())
+            }
+            "provide" => {
+                for ps in &xs[1..] {
+                    extra_provides.push(ps.clone());
+                }
+                Ok(())
+            }
+            "module" | "module+" | "module*" => Ok(()),
+            "define-struct"
+            | "define-union"
+            | "define-effect"
+            | "define-const"
+            | "define-enum"
+            | "define-static"
+            | "define-thread-local"
+            | "define-dispatch-table"
+            | "define-fn"
+            | "define-view"
+            | "export-c"
+            | "import-c"
+            | "define-actor"
+            | "define-test" => {
+                out_decls.push(form);
+                Ok(())
+            }
+            _ => {
+                if !matches!(xs[0].kind, SExprKind::ResolvedSym(_, _)) {
+                    if let Some(mdef) = active_macros.get(head).cloned() {
+                        if depth >= MAX_EXPANSION_DEPTH {
+                            return Err(format!(
+                                "bedrock [macro]: {}: macro expansion depth limit ({}) exceeded while expanding `{}` (possible infinite recursion)",
+                                form.loc, MAX_EXPANSION_DEPTH, mdef.name
+                            ));
+                        }
+                        let expanded = expander.expand_once(&mdef, &form)?;
+                        if mdef.def_macros.is_empty() && !mdef.is_self_recursive() {
+                            return expand_top_form(
+                                expanded,
+                                depth + 1,
+                                mod_path,
+                                expander,
+                                active_macros,
+                                top_macros,
+                                local_macros,
+                                extra_provides,
+                                out_decls,
+                            );
+                        }
+                        let mut child_macros = active_macros.clone();
+                        if mdef.is_self_recursive() {
+                            child_macros.insert(mdef.name.clone(), mdef.clone());
+                        }
+                        for (k, v) in &mdef.def_macros {
+                            child_macros.insert(k.clone(), v.clone());
+                        }
+                        return expand_top_form(
+                            expanded,
+                            depth + 1,
+                            mod_path,
+                            expander,
+                            &mut child_macros,
+                            top_macros,
+                            local_macros,
+                            extra_provides,
+                            out_decls,
+                        );
+                    }
+                }
+                out_decls.push(form);
+                Ok(())
+            }
+        }
+    }
+
+    for f in forms {
+        let mut active = top_macro_env.clone();
+        expand_top_form(
+            f.clone(),
+            0,
+            mod_path,
+            &mut macro_expander,
+            &mut active,
+            &mut top_macro_env,
+            &mut local_macros,
+            &mut extra_provides,
+            &mut expanded_decls,
+        )?;
+    }
+
     let mut mp = ModParser {
         mod_path,
         has_unsafe: has_unsafe_import,
@@ -1780,10 +1841,14 @@ fn parse_module_decls(
         local_dispatch_tables: HashSet::new(),
         local_fns: HashSet::new(),
         local_actors: HashSet::new(),
+        macros: HashMap::new(),
+        in_scope_refs: HashMap::new(),
+        macro_expander: RefCell::new(macro_expander),
+        macro_depth: Cell::new(0),
     };
 
     // Pre-pass: register local declaration names for forward references
-    for f in forms {
+    for f in &expanded_decls {
         let Some(xs) = f.as_list() else { continue };
         let Some(head) = xs.first().and_then(|x| x.as_sym()) else {
             continue;
@@ -1887,6 +1952,80 @@ fn parse_module_decls(
         }
     }
 
+    // Populate definition-site `def_refs` and `def_macros` on all locally defined macros
+    // using the complete module symbol table (imports + local declarations).
+    let mut in_scope_refs: HashMap<String, DefRef> = HashMap::new();
+    for (k, r) in &imp.structs {
+        in_scope_refs.insert(k.clone(), DefRef::Struct(*r));
+    }
+    for (k, r) in &imp.unions {
+        in_scope_refs.insert(k.clone(), DefRef::Union(*r));
+    }
+    for (k, (u, tag)) in &imp.variants {
+        in_scope_refs.insert(k.clone(), DefRef::Variant(*u, tag.clone()));
+    }
+    for (k, r) in &imp.effects {
+        in_scope_refs.insert(k.clone(), DefRef::Effect(*r));
+    }
+    for (k, r) in &imp.consts {
+        in_scope_refs.insert(k.clone(), DefRef::Const(*r));
+    }
+    for (k, r) in &imp.globals {
+        in_scope_refs.insert(k.clone(), DefRef::Global(*r));
+    }
+    for (k, r) in &imp.dispatch_tables {
+        in_scope_refs.insert(k.clone(), DefRef::DispatchTable(*r));
+    }
+    for (k, r) in &imp.fns {
+        in_scope_refs.insert(k.clone(), DefRef::Fn(*r));
+    }
+    for (k, r) in &imp.actors {
+        in_scope_refs.insert(k.clone(), DefRef::Actor(*r));
+    }
+    for s in &mp.local_structs {
+        in_scope_refs.insert(s.clone(), DefRef::Struct(KRef::qualified(mod_path, s)));
+    }
+    for u in &mp.local_unions {
+        in_scope_refs.insert(u.clone(), DefRef::Union(KRef::qualified(mod_path, u)));
+    }
+    for (tag, uref) in &mp.local_variants {
+        in_scope_refs.insert(tag.clone(), DefRef::Variant(*uref, tag.clone()));
+    }
+    for e in &mp.local_effects {
+        in_scope_refs.insert(e.clone(), DefRef::Effect(KRef::qualified(mod_path, e)));
+    }
+    for c in &mp.local_consts {
+        in_scope_refs.insert(c.clone(), DefRef::Const(KRef::qualified(mod_path, c)));
+    }
+    for g in &mp.local_globals {
+        in_scope_refs.insert(g.clone(), DefRef::Global(KRef::qualified(mod_path, g)));
+    }
+    for dt in &mp.local_dispatch_tables {
+        in_scope_refs.insert(dt.clone(), DefRef::DispatchTable(KRef::qualified(mod_path, dt)));
+    }
+    for f in &mp.local_fns {
+        in_scope_refs.insert(f.clone(), DefRef::Fn(KRef::qualified(mod_path, f)));
+    }
+    for a in &mp.local_actors {
+        in_scope_refs.insert(a.clone(), DefRef::Actor(KRef::qualified(mod_path, a)));
+    }
+    for mdef in local_macros.values_mut() {
+        populate_macro_def_refs(mdef, &in_scope_refs);
+    }
+    let mut all_macros_snap = imp.macros.clone();
+    for (k, v) in &local_macros {
+        all_macros_snap.insert(k.clone(), v.clone());
+    }
+    for mdef in local_macros.values_mut() {
+        populate_macro_def_macros(mdef, &all_macros_snap);
+    }
+    let mut final_macros = imp.macros.clone();
+    for (k, v) in &local_macros {
+        final_macros.insert(k.clone(), v.clone());
+    }
+    mp.macros = final_macros;
+    mp.in_scope_refs = in_scope_refs;
+
     let mut structs = Vec::new();
     let mut unions = Vec::new();
     let mut effects = Vec::new();
@@ -1899,7 +2038,7 @@ fn parse_module_decls(
     let mut actors = Vec::new();
     let mut tests = Vec::new();
 
-    for f in forms {
+    for f in &expanded_decls {
         let Some(xs) = f.as_list() else { continue };
         let Some(head) = xs.first().and_then(|x| x.as_sym()) else {
             continue;
@@ -1980,13 +2119,16 @@ fn parse_module_decls(
             .actors
             .insert(a.clone(), KRef::qualified(mod_path, a));
     }
+    for (name, mdef) in &local_macros {
+        local_all.macros.insert(name.clone(), mdef.clone());
+    }
 
     let mut in_scope = imp.clone();
     in_scope.merge(&local_all);
 
     let mut exported_syms = ImportedSymbols::new();
     let mut provide_all = false;
-    for ps in provide_specs {
+    for ps in provide_specs.iter().chain(extra_provides.iter()) {
         if ps
             .as_list()
             .and_then(|pl| pl.first())
@@ -2064,12 +2206,18 @@ fn parse_module_decls(
             reexports.actors.insert(ext.clone(), r.clone());
         }
     }
+    for (ext, mdef) in &exported_syms.macros {
+        if mdef.def_mod == mod_path && ext == &mdef.name {
+            provides_set.insert(ext.clone());
+        }
+        reexports.macros.insert(ext.clone(), mdef.clone());
+    }
     let mut provides: Vec<String> = provides_set.into_iter().collect();
     provides.sort();
     let mut raw_provides: HashSet<String> = HashSet::new();
     fn collect_raw_provide_syms(ps: &SExpr, out: &mut HashSet<String>) {
         match &ps.kind {
-            SExprKind::Symbol(s) => {
+            SExprKind::Symbol(s) | SExprKind::ResolvedSym(s, _) => {
                 out.insert(s.clone());
             }
             SExprKind::List(pl) => match pl.first().and_then(|x| x.as_sym()) {
@@ -2099,13 +2247,14 @@ fn parse_module_decls(
             _ => {}
         }
     }
-    for ps in provide_specs {
+    for ps in provide_specs.iter().chain(extra_provides.iter()) {
         collect_raw_provide_syms(ps, &mut raw_provides);
     }
 
     Ok(ParsedModule {
         mod_path: mod_path.to_string(),
         pkg_name: None,
+        effect_policy: None,
         opaque_types: HashSet::new(),
         public_effects: HashSet::new(),
         raw_provides,
@@ -2131,6 +2280,427 @@ fn parse_module_decls(
 }
 
 impl<'a> ModParser<'a> {
+    fn lookup_macro(&self, head_sexpr: &SExpr, pctx: &PCtx) -> Option<MacroDef> {
+        if matches!(head_sexpr.kind, SExprKind::ResolvedSym(_, _)) {
+            return None;
+        }
+        let name = head_sexpr.as_sym()?;
+        if pctx.locals.contains_key(name) || is_kernel_keyword(name) {
+            return None;
+        }
+        if let Some(ref lm) = pctx.local_macros {
+            if let Some(m) = lm.get(name) {
+                return Some(m.clone());
+            }
+        }
+        self.macros.get(name).cloned()
+    }
+
+    #[inline(never)]
+    fn expand_macro_step(
+        &self,
+        mdef: &MacroDef,
+        call: &SExpr,
+        pctx: &PCtx,
+    ) -> Result<(SExpr, PCtx), String> {
+        let depth = self.macro_depth.get();
+        if depth >= MAX_EXPANSION_DEPTH {
+            return Err(format!(
+                "bedrock [macro]: {}: macro expansion depth limit ({}) exceeded while expanding `{}` (possible infinite recursion)",
+                call.loc, MAX_EXPANSION_DEPTH, mdef.name
+            ));
+        }
+        let expanded = self.macro_expander.borrow_mut().expand_once(mdef, call)?;
+        let mut child_ctx = pctx.clone();
+        let needs_overlay = mdef.is_self_recursive() || !mdef.def_macros.is_empty();
+        if needs_overlay {
+            let mut next_lm = pctx
+                .local_macros
+                .as_ref()
+                .map(|m| (**m).clone())
+                .unwrap_or_default();
+            if mdef.is_self_recursive() {
+                next_lm.insert(mdef.name.clone(), mdef.clone());
+            }
+            for (k, v) in &mdef.def_macros {
+                next_lm.insert(k.clone(), v.clone());
+            }
+            child_ctx.local_macros = Some(Rc::new(next_lm));
+        }
+        Ok((expanded, child_ctx))
+    }
+
+    fn with_macro_depth<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        self.with_macro_depth_add(1, f)
+    }
+
+    fn with_macro_depth_add<T>(
+        &self,
+        delta: usize,
+        f: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let d = self.macro_depth.get();
+        self.macro_depth.set(d + delta);
+        let res = f();
+        self.macro_depth.set(d);
+        res
+    }
+
+    #[inline(never)]
+    fn parse_let_syntax_bindings(&self, bind_list: &[SExpr], pctx: &PCtx) -> Result<PCtx, String> {
+        let mut lctx = pctx.clone();
+        let mut local_refs = self.in_scope_refs.clone();
+        for (src_name, unique_name) in &pctx.locals {
+            local_refs.insert(src_name.clone(), DefRef::Local(unique_name.clone()));
+        }
+        let mut all_macs = self.macros.clone();
+        if let Some(ref lm) = pctx.local_macros {
+            for (k, v) in lm.iter() {
+                all_macs.insert(k.clone(), v.clone());
+            }
+        }
+        let mut next_lm = pctx
+            .local_macros
+            .as_ref()
+            .map(|m| (**m).clone())
+            .unwrap_or_default();
+        for b in bind_list {
+            let bl = b.as_list().ok_or_else(|| {
+                format!(
+                    "bedrock [macro]: {}: `let-syntax` expects `[name (syntax-rules ...)]` binding",
+                    b.loc
+                )
+            })?;
+            if bl.len() != 2 {
+                return Err(format!(
+                    "bedrock [macro]: {}: `let-syntax` binding must have 2 elements `[name (syntax-rules ...)]`",
+                    b.loc
+                ));
+            }
+            let mname = bl[0].as_sym().ok_or_else(|| {
+                format!(
+                    "bedrock [macro]: {}: `let-syntax` binding name must be a symbol",
+                    bl[0].loc
+                )
+            })?;
+            let mut mdef = parse_syntax_rules(mname, self.mod_path, &bl[1], &b.loc)?;
+            populate_macro_def_refs(&mut mdef, &local_refs);
+            populate_macro_def_macros(&mut mdef, &all_macs);
+            lctx.locals.remove(mname);
+            next_lm.insert(mname.to_string(), mdef);
+        }
+        lctx.local_macros = Some(Rc::new(next_lm));
+        Ok(lctx)
+    }
+
+    #[inline(never)]
+    fn parse_macro_call_expr(
+        &self,
+        mdef: MacroDef,
+        call: &SExpr,
+        pctx: &PCtx,
+    ) -> Result<Expr, String> {
+        let (expanded, mut child_ctx) = self.expand_macro_step(&mdef, call, pctx)?;
+        self.with_macro_depth(|| self.parse_expr(&expanded, &mut child_ctx))
+    }
+
+    #[inline(never)]
+    fn parse_let_syntax_expr(
+        &self,
+        args: &[SExpr],
+        pctx: &PCtx,
+        loc: &Loc,
+    ) -> Result<Expr, String> {
+        if args.len() < 2 {
+            return Err(format!(
+                "bedrock [macro]: {}: `let-syntax` expects binding list and body",
+                loc
+            ));
+        }
+        let binds = args[0].as_list().ok_or_else(|| {
+            format!(
+                "bedrock [macro]: {}: `let-syntax` expects binding list",
+                args[0].loc
+            )
+        })?;
+        let mut lctx = self.parse_let_syntax_bindings(binds, pctx)?;
+        self.parse_body(&args[1..], &mut lctx, loc)
+    }
+
+    #[inline(never)]
+    fn parse_resolved_call(
+        &self,
+        head: &str,
+        dref: &DefRef,
+        args: &[SExpr],
+        pctx: &mut PCtx,
+        loc: &Loc,
+    ) -> Result<Option<Expr>, String> {
+        if let DefRef::Local(local_fn) = dref {
+            let mut pargs = Vec::with_capacity(args.len());
+            for a in args {
+                pargs.push(self.parse_expr(a, pctx)?);
+            }
+            return Ok(Some(Expr::new(
+                ExprKind::Call {
+                    callee: Callee::Local(local_fn.clone()),
+                    type_args: Vec::new(),
+                    ghost_args: Vec::new(),
+                    args: pargs,
+                },
+                None,
+                loc.clone(),
+            )));
+        }
+        let (explicit_targs, actual_args) = if args.len() >= 2 && args[0].as_kw() == Some("types") {
+            let tl = args[1].as_list().ok_or_else(|| {
+                format!("bedrock [parse]: {}: #:types expects list", args[1].loc)
+            })?;
+            let mut ts = Vec::with_capacity(tl.len());
+            for t in tl {
+                ts.push(self.parse_type(t, pctx)?);
+            }
+            (ts, &args[2..])
+        } else {
+            (Vec::new(), args)
+        };
+        match dref {
+            DefRef::Struct(sref) => {
+                let has_kw = actual_args.iter().any(|a| a.as_kw().is_some());
+                if has_kw {
+                    let mut named_fields: Vec<(String, Expr)> = Vec::new();
+                    let mut zero_rest = false;
+                    let mut i = 0;
+                    while i < actual_args.len() {
+                        let Some(kw) = actual_args[i].as_kw() else {
+                            return Err(format!(
+                                "bedrock [parse]: {}: cannot mix positional and named arguments in struct `{}` constructor",
+                                actual_args[i].loc, head
+                            ));
+                        };
+                        if kw == ".." {
+                            if zero_rest {
+                                return Err(format!(
+                                    "bedrock [parse]: {}: duplicate `#:..` in struct `{}` constructor",
+                                    actual_args[i].loc, head
+                                ));
+                            }
+                            zero_rest = true;
+                            i += 1;
+                        } else {
+                            if i + 1 >= actual_args.len() {
+                                return Err(format!(
+                                    "bedrock [parse]: {}: missing value expression for `#{}` in struct `{}` constructor",
+                                    actual_args[i].loc, kw, head
+                                ));
+                            }
+                            let val_expr = self.parse_expr(&actual_args[i + 1], pctx)?;
+                            named_fields.push((kw.to_string(), val_expr));
+                            i += 2;
+                        }
+                    }
+                    return Ok(Some(Expr::new(
+                        ExprKind::StructMakeNamed {
+                            struct_ref: *sref,
+                            type_args: explicit_targs,
+                            named_fields,
+                            zero_rest,
+                        },
+                        None,
+                        loc.clone(),
+                    )));
+                }
+                let mut pargs = Vec::with_capacity(actual_args.len());
+                for a in actual_args {
+                    pargs.push(self.parse_expr(a, pctx)?);
+                }
+                Ok(Some(Expr::new(
+                    ExprKind::StructMake {
+                        struct_ref: *sref,
+                        type_args: explicit_targs,
+                        field_exprs: pargs,
+                        union_field: None,
+                    },
+                    None,
+                    loc.clone(),
+                )))
+            }
+            DefRef::Variant(uref, tag) => {
+                let mut pargs = Vec::with_capacity(actual_args.len());
+                for a in actual_args {
+                    pargs.push(self.parse_expr(a, pctx)?);
+                }
+                Ok(Some(Expr::new(
+                    ExprKind::UnionMake {
+                        union_ref: *uref,
+                        type_args: explicit_targs,
+                        tag: tag.clone(),
+                        field_exprs: pargs,
+                    },
+                    None,
+                    loc.clone(),
+                )))
+            }
+            DefRef::Fn(fref) => {
+                let mut pargs = Vec::with_capacity(actual_args.len());
+                for a in actual_args {
+                    pargs.push(self.parse_expr(a, pctx)?);
+                }
+                Ok(Some(Expr::new(
+                    ExprKind::Call {
+                        callee: Callee::TopLevel(*fref),
+                        type_args: explicit_targs,
+                        ghost_args: Vec::new(),
+                        args: pargs,
+                    },
+                    None,
+                    loc.clone(),
+                )))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_body_macro_stmt(
+        &self,
+        forms: &[SExpr],
+        i: usize,
+        pctx: &PCtx,
+        loc: &Loc,
+    ) -> Result<(Expr, bool), String> {
+        fn is_stmt_form(x: &SExpr, pctx: &PCtx) -> bool {
+            let Some(xs) = x.as_list() else { return false };
+            let Some(h) = xs.first().and_then(SExpr::as_sym) else {
+                return false;
+            };
+            if pctx.locals.contains_key(h) || xs.len() < 2 {
+                return false;
+            }
+            if h == "use-view" {
+                return true;
+            }
+            if h == "let-else" && xs.len() >= 3 {
+                let rest_len = match xs[1].as_kw() {
+                    Some("ref" | "mut") => xs.len() - 2,
+                    _ => xs.len() - 1,
+                };
+                if rest_len == 2 {
+                    return true;
+                }
+            }
+            matches!(h, "var" | "let" | "let*")
+                && xs[1]
+                    .as_list()
+                    .and_then(|b| b.first())
+                    .and_then(SExpr::as_sym)
+                    .is_some()
+        }
+        let mut cur = forms[i].clone();
+        let mut cur_ctx = pctx.clone();
+        let mut steps = 0usize;
+        while let Some(cxs) = cur.as_list() {
+            if let Some(cfirst) = cxs.first() {
+                if let Some(mdef) = self.lookup_macro(cfirst, &cur_ctx) {
+                    if self.macro_depth.get() + steps >= MAX_EXPANSION_DEPTH {
+                        return Err(format!(
+                            "bedrock [macro]: {}: macro expansion depth limit ({}) exceeded while expanding `{}` (possible infinite recursion)",
+                            cur.loc, MAX_EXPANSION_DEPTH, mdef.name
+                        ));
+                    }
+                    let (next_expr, next_ctx) = self.expand_macro_step(&mdef, &cur, &cur_ctx)?;
+                    cur = next_expr;
+                    cur_ctx = next_ctx;
+                    steps += 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        if is_stmt_form(&cur, &cur_ctx) {
+            let mut spliced = Vec::with_capacity(forms.len() - i);
+            spliced.push(cur);
+            spliced.extend_from_slice(&forms[i + 1..]);
+            let tail = self.with_macro_depth_add(steps, || {
+                self.parse_body(&spliced, &mut cur_ctx, loc)
+            })?;
+            return Ok((tail, true));
+        }
+        if let Some(bxs) = cur.as_list() {
+            if bxs.first().and_then(SExpr::as_sym) == Some("begin")
+                && !cur_ctx.locals.contains_key("begin")
+                && bxs[1..].iter().any(|sub| is_stmt_form(sub, &cur_ctx))
+            {
+                let mut spliced = Vec::with_capacity(bxs.len() - 1 + forms.len() - i - 1);
+                spliced.extend_from_slice(&bxs[1..]);
+                spliced.extend_from_slice(&forms[i + 1..]);
+                let tail = self.with_macro_depth_add(steps, || {
+                    self.parse_body(&spliced, &mut cur_ctx, loc)
+                })?;
+                return Ok((tail, true));
+            }
+        }
+        let e = self.with_macro_depth_add(steps, || self.parse_expr(&cur, &mut cur_ctx))?;
+        Ok((e, false))
+    }
+
+    fn resolve_struct_sexpr(&self, x: &SExpr) -> Option<KRef> {
+        match &x.kind {
+            SExprKind::ResolvedSym(_, DefRef::Struct(r)) => Some(*r),
+            SExprKind::ResolvedSym(_, _) => None,
+            SExprKind::Symbol(s) => self.resolve_struct(s),
+            _ => None,
+        }
+    }
+
+    fn resolve_union_sexpr(&self, x: &SExpr) -> Option<KRef> {
+        match &x.kind {
+            SExprKind::ResolvedSym(_, DefRef::Union(r)) => Some(*r),
+            SExprKind::ResolvedSym(_, _) => None,
+            SExprKind::Symbol(s) => self.resolve_union(s),
+            _ => None,
+        }
+    }
+
+    fn resolve_effect_sexpr(&self, x: &SExpr) -> Option<KRef> {
+        match &x.kind {
+            SExprKind::ResolvedSym(_, DefRef::Effect(r)) => Some(*r),
+            _ => x.as_sym().map(|s| self.resolve_effect(s)),
+        }
+    }
+
+    fn resolve_actor_sexpr(&self, x: &SExpr) -> Option<KRef> {
+        match &x.kind {
+            SExprKind::ResolvedSym(_, DefRef::Actor(r)) => Some(*r),
+            _ => x.as_sym().map(|s| self.resolve_actor(s)),
+        }
+    }
+
+    fn resolve_fn_sexpr(&self, x: &SExpr) -> Option<KRef> {
+        match &x.kind {
+            SExprKind::ResolvedSym(_, DefRef::Fn(r)) => Some(*r),
+            _ => x.as_sym().map(|s| self.resolve_fn(s)),
+        }
+    }
+
+    fn resolve_global_sexpr(&self, x: &SExpr) -> Option<KRef> {
+        match &x.kind {
+            SExprKind::ResolvedSym(_, DefRef::Global(r)) => Some(*r),
+            SExprKind::ResolvedSym(_, _) => None,
+            SExprKind::Symbol(s) => self.resolve_global(s),
+            _ => None,
+        }
+    }
+
+    fn resolve_dispatch_table_sexpr(&self, x: &SExpr) -> Option<KRef> {
+        match &x.kind {
+            SExprKind::ResolvedSym(_, DefRef::DispatchTable(r)) => Some(*r),
+            SExprKind::ResolvedSym(_, _) => None,
+            SExprKind::Symbol(s) => self.resolve_dispatch_table(s),
+            _ => None,
+        }
+    }
+
     fn resolve_struct(&self, name: &str) -> Option<KRef> {
         if self.local_structs.contains(name) {
             Some(KRef::qualified(self.mod_path, name))
@@ -2286,13 +2856,13 @@ impl<'a> ModParser<'a> {
         }
         let mut entries = Vec::with_capacity(entry_list.len());
         for item in entry_list {
-            let fn_sym = item.as_sym().ok_or_else(|| {
+            let fref = self.resolve_fn_sexpr(item).ok_or_else(|| {
                 format!(
                     "bedrock [parse]: {}: dispatch table entry must be a function name",
                     item.loc
                 )
             })?;
-            entries.push(self.resolve_fn(fn_sym));
+            entries.push(fref);
         }
         Ok(DDispatchTable {
             name,
@@ -2373,6 +2943,11 @@ impl<'a> ModParser<'a> {
 
     fn parse_type(&self, x: &SExpr, pctx: &PCtx) -> Result<Type, String> {
         match &x.kind {
+            SExprKind::ResolvedSym(s, dref) => match dref {
+                DefRef::Struct(r) => Ok(Type::Struct(*r, Vec::new())),
+                DefRef::Union(r) => Ok(Type::Union(*r, Vec::new())),
+                _ => Err(format!("bedrock [parse]: {}: unknown type `{}`", x.loc, s)),
+            },
             SExprKind::Symbol(s) => {
                 if let Some(p) = Type::from_prim_name(s) {
                     return Ok(p);
@@ -2392,6 +2967,12 @@ impl<'a> ModParser<'a> {
                 Err(format!("bedrock [parse]: {}: unknown type `{}`", x.loc, s))
             }
             SExprKind::List(xs) => {
+                if let Some(first) = xs.first() {
+                    if let Some(mdef) = self.lookup_macro(first, pctx) {
+                        let (expanded, child_ctx) = self.expand_macro_step(&mdef, x, pctx)?;
+                        return self.with_macro_depth(|| self.parse_type(&expanded, &child_ctx));
+                    }
+                }
                 let head = xs.first().and_then(|e| e.as_sym()).ok_or_else(|| {
                     format!("bedrock [parse]: {}: invalid type {}", x.loc, x.short_desc())
                 })?;
@@ -2452,22 +3033,55 @@ impl<'a> ModParser<'a> {
                     "MaybeUninit" if xs.len() == 2 => {
                         Ok(Type::MaybeUninit(Box::new(self.parse_type(&xs[1], pctx)?)))
                     }
+                    "Ref" if xs.len() == 2 => {
+                        Ok(Type::Ref(Box::new(self.parse_type(&xs[1], pctx)?)))
+                    }
+                    "Mut" if xs.len() == 2 => {
+                        Ok(Type::Mut(Box::new(self.parse_type(&xs[1], pctx)?)))
+                    }
                     "Actor" if xs.len() == 2 => {
-                        let a = xs[1].as_sym().ok_or_else(|| {
+                        let aref = self.resolve_actor_sexpr(&xs[1]).ok_or_else(|| {
                             format!("bedrock [parse]: {}: Actor expects actor name", xs[1].loc)
                         })?;
-                        Ok(Type::Actor(self.resolve_actor(a)))
+                        Ok(Type::Actor(aref))
                     }
                     "Fn" => {
-                        let (no_suspend, fn_rest) =
-                            if xs.get(1).and_then(|e| e.as_kw()) == Some("no-suspend") {
-                                (true, &xs[2..])
-                            } else {
-                                (false, &xs[1..])
-                            };
+                        let mut qual = FnQual::NONE;
+                        let mut idx = 1usize;
+                        while let Some(kw) = xs.get(idx).and_then(|e| e.as_kw()) {
+                            match kw {
+                                "no-suspend" => {
+                                    if qual.no_suspend {
+                                        return Err(format!(
+                                            "bedrock [parse]: {}: duplicate `#:no-suspend` in `Fn` type",
+                                            xs[idx].loc
+                                        ));
+                                    }
+                                    qual.no_suspend = true;
+                                    idx += 1;
+                                }
+                                "send" => {
+                                    if qual.send {
+                                        return Err(format!(
+                                            "bedrock [parse]: {}: duplicate `#:send` in `Fn` type",
+                                            xs[idx].loc
+                                        ));
+                                    }
+                                    qual.send = true;
+                                    idx += 1;
+                                }
+                                other => {
+                                    return Err(format!(
+                                        "bedrock [parse]: {}: unknown qualifier `#:{} ` in `Fn` type (expected `#:no-suspend` or `#:send`)",
+                                        xs[idx].loc, other
+                                    ));
+                                }
+                            }
+                        }
+                        let fn_rest = &xs[idx..];
                         if fn_rest.len() != 3 || fn_rest[1].as_sym() != Some("->") {
                             return Err(format!(
-                                "bedrock [parse]: {}: expected `(Fn [#:no-suspend] (param ...) -> ret)`, got {}",
+                                "bedrock [parse]: {}: expected `(Fn [#:no-suspend] [#:send] (param ...) -> ret)`, got {}",
                                 x.loc,
                                 x.short_desc()
                             ));
@@ -2501,7 +3115,7 @@ impl<'a> ModParser<'a> {
                             });
                         }
                         let ret = self.parse_type(&fn_rest[2], &fctx)?;
-                        Ok(Type::Fn(params, Box::new(ret), no_suspend))
+                        Ok(Type::Fn(params, Box::new(ret), qual))
                     }
                     "CFn" => {
                         if xs.len() != 4 || xs[2].as_sym() != Some("->") {
@@ -2529,10 +3143,10 @@ impl<'a> ModParser<'a> {
                         for a in &xs[1..] {
                             targs.push(self.parse_type(a, pctx)?);
                         }
-                        if let Some(r) = self.resolve_struct(other) {
+                        if let Some(r) = self.resolve_struct_sexpr(&xs[0]) {
                             return Ok(Type::Struct(r, targs));
                         }
-                        if let Some(r) = self.resolve_union(other) {
+                        if let Some(r) = self.resolve_union_sexpr(&xs[0]) {
                             return Ok(Type::Union(r, targs));
                         }
                         Err(format!(
@@ -2607,17 +3221,31 @@ impl<'a> ModParser<'a> {
     fn parse_ix(&self, x: &SExpr, pctx: &PCtx) -> Result<Ix, String> {
         match &x.kind {
             SExprKind::Int(n) => Ok(Ix::Lit(*n, 64)),
+            SExprKind::ResolvedSym(s, dref) => {
+                let name = match dref {
+                    DefRef::Local(u) => u.clone(),
+                    DefRef::Const(cref) => cref.name.to_string(),
+                    _ => s.clone(),
+                };
+                Ok(Ix::Var(name, 64, false))
+            }
             SExprKind::Symbol(s) => {
                 let name = if let Some(local) = pctx.locals.get(s) {
                     local.clone()
                 } else if let Some(cref) = self.resolve_const(s) {
-                    cref.name
+                    cref.name.to_string()
                 } else {
                     s.clone()
                 };
                 Ok(Ix::Var(name, 64, false))
             }
             SExprKind::List(xs) => {
+                if let Some(first) = xs.first() {
+                    if let Some(mdef) = self.lookup_macro(first, pctx) {
+                        let (expanded, child_ctx) = self.expand_macro_step(&mdef, x, pctx)?;
+                        return self.with_macro_depth(|| self.parse_ix(&expanded, &child_ctx));
+                    }
+                }
                 let head = xs.first().and_then(|e| e.as_sym()).ok_or_else(|| {
                     format!("bedrock [parse]: {}: invalid index expression", x.loc)
                 })?;
@@ -2716,6 +3344,12 @@ impl<'a> ModParser<'a> {
             SExprKind::Symbol(s) if s == "true" => Ok(Ip::Bool(true)),
             SExprKind::Symbol(s) if s == "false" => Ok(Ip::Bool(false)),
             SExprKind::List(xs) => {
+                if let Some(first) = xs.first() {
+                    if let Some(mdef) = self.lookup_macro(first, pctx) {
+                        let (expanded, child_ctx) = self.expand_macro_step(&mdef, x, pctx)?;
+                        return self.with_macro_depth(|| self.parse_ip(&expanded, &child_ctx));
+                    }
+                }
                 let head = xs.first().and_then(|e| e.as_sym()).ok_or_else(|| {
                     format!("bedrock [parse]: {}: invalid index predicate", x.loc)
                 })?;
@@ -2823,6 +3457,7 @@ impl<'a> ModParser<'a> {
         let mut forall = Vec::new();
         let mut layout = StructLayoutKind::C;
         let mut drop_fn = None;
+        let mut linear = false;
         let mut send = false;
         let mut static_zero = false;
         let mut align = None;
@@ -2863,11 +3498,18 @@ impl<'a> ModParser<'a> {
                     i += 2;
                 }
                 Some("drop") => {
-                    let d = xs.get(i + 1).and_then(|x| x.as_sym()).ok_or_else(|| {
-                        format!("bedrock [parse]: {}: #:drop expects fn name", loc)
-                    })?;
-                    drop_fn = Some(self.resolve_fn(d));
+                    let dref = xs
+                        .get(i + 1)
+                        .and_then(|x| self.resolve_fn_sexpr(x))
+                        .ok_or_else(|| {
+                            format!("bedrock [parse]: {}: #:drop expects fn name", loc)
+                        })?;
+                    drop_fn = Some(dref);
                     i += 2;
+                }
+                Some("linear") => {
+                    linear = true;
+                    i += 1;
                 }
                 Some("send") => {
                     if !self.has_unsafe {
@@ -2957,11 +3599,37 @@ impl<'a> ModParser<'a> {
                 loc, name
             ));
         }
+        if linear {
+            if drop_fn.is_some() {
+                return Err(format!(
+                    "bedrock [parse]: {}: #:linear struct `{}` cannot also have `#:drop` (linear types must be explicitly consumed via `destruct-struct`)",
+                    loc, name
+                ));
+            }
+            if matches!(layout, StructLayoutKind::Union | StructLayoutKind::Opaque) {
+                let lay_str = match layout {
+                    StructLayoutKind::Union => "union",
+                    StructLayoutKind::Opaque => "opaque",
+                    _ => unreachable!(),
+                };
+                return Err(format!(
+                    "bedrock [parse]: {}: #:linear is not allowed on #:layout {} struct `{}`",
+                    loc, lay_str, name
+                ));
+            }
+            if static_zero {
+                return Err(format!(
+                    "bedrock [parse]: {}: #:linear struct `{}` cannot be marked `#:static-zero`",
+                    loc, name
+                ));
+            }
+        }
         Ok(DStruct {
             name,
             forall,
             layout,
             drop_fn,
+            linear,
             fields,
             invariant,
             send,
@@ -3030,18 +3698,31 @@ impl<'a> ModParser<'a> {
 
     fn parse_define_effect(&self, xs: &[SExpr], loc: &Loc) -> Result<DEffect, String> {
         let pctx = PCtx::new();
-        // Form 1: (define-effect Name #:abort)
+        // Form 1a: (define-effect Name #:abort)
         if xs.len() == 3 && xs[1].as_sym().is_some() && xs[2].as_kw() == Some("abort") {
             return Ok(DEffect {
                 name: xs[1].as_sym().unwrap().to_string(),
                 kind: EffectKind::Abort,
+                is_taint: false,
                 params: Vec::new(),
                 ret_ty: Type::Never,
                 requires: Vec::new(),
                 loc: loc.clone(),
             });
         }
-        // Form 2: (define-effect (Name [p : T] ...) [-> Ret] #:abort|#:call|#:resumable)
+        // Form 1b: (define-effect Name #:taint)
+        if xs.len() == 3 && xs[1].as_sym().is_some() && xs[2].as_kw() == Some("taint") {
+            return Ok(DEffect {
+                name: xs[1].as_sym().unwrap().to_string(),
+                kind: EffectKind::Call,
+                is_taint: true,
+                params: Vec::new(),
+                ret_ty: Type::Unit,
+                requires: Vec::new(),
+                loc: loc.clone(),
+            });
+        }
+        // Form 2: (define-effect (Name [p : T] ...) [-> Ret] #:abort|#:call|#:resumable|#:taint)
         let hdr = xs
             .get(1)
             .and_then(|x| x.as_list())
@@ -3069,6 +3750,7 @@ impl<'a> ModParser<'a> {
         let mut i = 2;
         let mut ret_ty = None;
         let mut kind = None;
+        let mut is_taint = false;
         let mut requires = Vec::new();
         while i < xs.len() {
             if xs[i].as_sym() == Some("->") {
@@ -3089,6 +3771,10 @@ impl<'a> ModParser<'a> {
                     }
                     "resumable" => {
                         kind = Some(EffectKind::Resumable);
+                        i += 1;
+                    }
+                    "taint" => {
+                        is_taint = true;
                         i += 1;
                     }
                     "requires" => {
@@ -3112,9 +3798,40 @@ impl<'a> ModParser<'a> {
                 ));
             }
         }
+        if is_taint {
+            if kind.is_some() {
+                return Err(format!(
+                    "bedrock [parse]: {}: `#:taint` effect `{}` cannot be combined with `#:abort`/`#:call`/`#:resumable`",
+                    loc, name
+                ));
+            }
+            if !params.is_empty() {
+                return Err(format!(
+                    "bedrock [parse]: {}: `#:taint` effect `{}` cannot take parameters",
+                    loc, name
+                ));
+            }
+            if let Some(ref r) = ret_ty {
+                if *r != Type::Unit {
+                    return Err(format!(
+                        "bedrock [parse]: {}: `#:taint` effect `{}` must return `Unit`",
+                        loc, name
+                    ));
+                }
+            }
+            return Ok(DEffect {
+                name,
+                kind: EffectKind::Call,
+                is_taint: true,
+                params: Vec::new(),
+                ret_ty: Type::Unit,
+                requires,
+                loc: loc.clone(),
+            });
+        }
         let kind = kind.ok_or_else(|| {
             format!(
-                "bedrock [parse]: {}: define-effect requires #:abort, #:call, or #:resumable",
+                "bedrock [parse]: {}: define-effect requires #:abort, #:call, #:resumable, or #:taint",
                 loc
             )
         })?;
@@ -3131,6 +3848,7 @@ impl<'a> ModParser<'a> {
         Ok(DEffect {
             name,
             kind,
+            is_taint: false,
             params,
             ret_ty,
             requires,
@@ -3314,7 +4032,7 @@ impl<'a> ModParser<'a> {
         &self,
         hdr: &[SExpr],
         loc: &Loc,
-    ) -> Result<(String, Vec<String>, Vec<String>, Vec<KGhost>, Vec<KParam>, PCtx), String> {
+    ) -> Result<(String, Vec<String>, Vec<String>, Vec<String>, Vec<KGhost>, Vec<KParam>, PCtx), String> {
         let name = hdr
             .first()
             .and_then(|x| x.as_sym())
@@ -3322,6 +4040,7 @@ impl<'a> ModParser<'a> {
             .to_string();
         let mut pctx = PCtx::new();
         let mut forall = Vec::new();
+        let mut send_tyvars = Vec::new();
         let mut regions = Vec::new();
         let mut raw_ghosts = Vec::new();
         let mut raw_params = Vec::new();
@@ -3334,11 +4053,29 @@ impl<'a> ModParser<'a> {
                         .and_then(|x| x.as_list())
                         .ok_or_else(|| format!("bedrock [parse]: {}: #:forall expects list", loc))?;
                     for v in fl {
-                        let s = v.as_sym().ok_or_else(|| {
-                            format!("bedrock [parse]: {}: type var must be symbol", v.loc)
-                        })?;
-                        forall.push(s.to_string());
-                        pctx.type_vars.insert(s.to_string());
+                        if let Some(s) = v.as_sym() {
+                            forall.push(s.to_string());
+                            pctx.type_vars.insert(s.to_string());
+                        } else if let Some(vl) = v.as_list() {
+                            if vl.len() == 2 && vl[1].as_kw() == Some("send") {
+                                let s = vl[0].as_sym().ok_or_else(|| {
+                                    format!("bedrock [parse]: {}: type var must be symbol", vl[0].loc)
+                                })?;
+                                forall.push(s.to_string());
+                                send_tyvars.push(s.to_string());
+                                pctx.type_vars.insert(s.to_string());
+                            } else {
+                                return Err(format!(
+                                    "bedrock [parse]: {}: expected type var `T` or `[T #:send]` in #:forall",
+                                    v.loc
+                                ));
+                            }
+                        } else {
+                            return Err(format!(
+                                "bedrock [parse]: {}: type var must be symbol or `[T #:send]`",
+                                v.loc
+                            ));
+                        }
                     }
                     i += 2;
                 }
@@ -3391,7 +4128,7 @@ impl<'a> ModParser<'a> {
                 ty: self.parse_type(ts, &pctx)?,
             });
         }
-        Ok((name, forall, regions, ghosts, params, pctx))
+        Ok((name, forall, send_tyvars, regions, ghosts, params, pctx))
     }
 
     fn parse_fn_clauses(
@@ -3399,24 +4136,54 @@ impl<'a> ModParser<'a> {
         rest: &[SExpr],
         pctx: &PCtx,
         loc: &Loc,
-    ) -> Result<(Vec<KRef>, Vec<Ip>, Vec<Ip>, FnAttrs, usize), String> {
+    ) -> Result<(Vec<KRef>, Vec<Ip>, Vec<Ip>, Option<Vec<String>>, FnAttrs, usize), String> {
         let mut effects = Vec::new();
         let mut requires = Vec::new();
         let mut ensures = Vec::new();
+        let mut borrow_from: Option<Vec<String>> = None;
         let mut attrs = FnAttrs::default();
         let mut i = 0;
         while i < rest.len() {
             match rest[i].as_kw() {
+                Some("from") => {
+                    if borrow_from.is_some() {
+                        return Err(format!(
+                            "bedrock [parse]: {}: duplicate `#:from` clause",
+                            rest[i].loc
+                        ));
+                    }
+                    let fl = rest
+                        .get(i + 1)
+                        .and_then(|x| x.as_list())
+                        .ok_or_else(|| {
+                            format!(
+                                "bedrock [parse]: {}: #:from expects parameter name list `(p1 ...)`",
+                                rest[i].loc
+                            )
+                        })?;
+                    let mut names = Vec::with_capacity(fl.len());
+                    for p in fl {
+                        let s = p.as_sym().ok_or_else(|| {
+                            format!(
+                                "bedrock [parse]: {}: #:from entry must be a parameter name",
+                                p.loc
+                            )
+                        })?;
+                        names.push(s.to_string());
+                    }
+                    borrow_from = Some(names);
+                    i += 2;
+                }
                 Some("effects") => {
                     let el = rest
                         .get(i + 1)
                         .and_then(|x| x.as_list())
                         .ok_or_else(|| format!("bedrock [parse]: {}: #:effects expects list", loc))?;
                     for e in el {
-                        let s = e.as_sym().ok_or_else(|| {
+                        let eref = self.resolve_effect_sexpr(e).ok_or_else(|| {
                             format!("bedrock [parse]: {}: effect name must be symbol", e.loc)
                         })?;
-                        effects.push(self.resolve_effect(s));
+                        effects.push(eref);
                     }
                     i += 2;
                 }
@@ -3455,6 +4222,10 @@ impl<'a> ModParser<'a> {
                 }
                 Some("cold") => {
                     attrs.cold = true;
+                    i += 1;
+                }
+                Some("no-suspend") => {
+                    attrs.no_suspend = true;
                     i += 1;
                 }
                 Some("cc") => {
@@ -3518,7 +4289,7 @@ impl<'a> ModParser<'a> {
                 _ => break,
             }
         }
-        Ok((effects, requires, ensures, attrs, i))
+        Ok((effects, requires, ensures, borrow_from, attrs, i))
     }
 
     fn parse_define_fn(&self, xs: &[SExpr], loc: &Loc) -> Result<DFn, String> {
@@ -3528,7 +4299,8 @@ impl<'a> ModParser<'a> {
         let hdr = xs[1]
             .as_list()
             .ok_or_else(|| format!("bedrock [parse]: {}: define-fn expects header list", loc))?;
-        let (name, forall, regions, ghosts, params, mut pctx) = self.parse_fn_header(hdr, loc)?;
+        let (name, forall, send_tyvars, regions, ghosts, params, mut pctx) =
+            self.parse_fn_header(hdr, loc)?;
         let (ret_ty, rest_idx) = if xs.len() >= 4 && xs[2].as_sym() == Some("->") {
             (self.parse_type(&xs[3], &pctx)?, 4)
         } else if xs.get(2).and_then(|x| x.as_sym()) == Some("->") {
@@ -3539,7 +4311,7 @@ impl<'a> ModParser<'a> {
         } else {
             (Type::Unit, 2)
         };
-        let (effects, requires, ensures, attrs, used) =
+        let (effects, requires, ensures, borrow_from, attrs, used) =
             self.parse_fn_clauses(&xs[rest_idx..], &pctx, loc)?;
         let body_forms = &xs[rest_idx + used..];
         if body_forms.is_empty() {
@@ -3552,10 +4324,12 @@ impl<'a> ModParser<'a> {
         Ok(DFn {
             name,
             forall,
+            send_tyvars,
             regions,
             ghosts,
             params,
             ret_ty,
+            borrow_from,
             requires,
             ensures,
             effects,
@@ -3574,7 +4348,7 @@ impl<'a> ModParser<'a> {
         let hdr = xs[1]
             .as_list()
             .ok_or_else(|| format!("bedrock [parse]: {}: define-view expects header list", loc))?;
-        let (name, mut forall, regions, ghosts, mut params, mut pctx) =
+        let (name, mut forall, send_tyvars, regions, ghosts, mut params, mut pctx) =
             self.parse_fn_header(hdr, loc)?;
         if params.iter().any(|p| p.name == "yield") {
             return Err(format!(
@@ -3633,6 +4407,7 @@ impl<'a> ModParser<'a> {
             match xs[i].as_kw() {
                 Some("no-suspend") => {
                     no_suspend = true;
+                    attrs.no_suspend = true;
                     i += 1;
                 }
                 Some("effects") => {
@@ -3641,10 +4416,10 @@ impl<'a> ModParser<'a> {
                         .and_then(|x| x.as_list())
                         .ok_or_else(|| format!("bedrock [parse]: {}: #:effects expects list", loc))?;
                     for e in el {
-                        let s = e.as_sym().ok_or_else(|| {
+                        let eref = self.resolve_effect_sexpr(e).ok_or_else(|| {
                             format!("bedrock [parse]: {}: effect name must be symbol", e.loc)
                         })?;
-                        effects.push(self.resolve_effect(s));
+                        effects.push(eref);
                     }
                     i += 2;
                 }
@@ -3731,7 +4506,14 @@ impl<'a> ModParser<'a> {
         params.push(KParam {
             name: "yield".to_string(),
             mode: Mode::Owned,
-            ty: Type::Fn(yps, Box::new(Type::Var(ret_var.clone())), no_suspend),
+            ty: Type::Fn(
+                yps,
+                Box::new(Type::Var(ret_var.clone())),
+                FnQual {
+                    no_suspend,
+                    send: false,
+                },
+            ),
         });
         let body_forms = &xs[i..];
         if body_forms.is_empty() {
@@ -3744,10 +4526,12 @@ impl<'a> ModParser<'a> {
         Ok(DFn {
             name,
             forall,
+            send_tyvars,
             regions,
             ghosts,
             params,
             ret_ty: Type::Var(ret_var),
+            borrow_from: None,
             requires,
             ensures,
             effects,
@@ -3764,7 +4548,8 @@ impl<'a> ModParser<'a> {
         let hdr = xs[1]
             .as_list()
             .ok_or_else(|| format!("bedrock [parse]: {}: export-c expects header list", loc))?;
-        let (name, _forall, _regions, _ghosts, params, mut pctx) = self.parse_fn_header(hdr, loc)?;
+        let (name, _forall, _send_tyvars, _regions, _ghosts, params, mut pctx) =
+            self.parse_fn_header(hdr, loc)?;
         let (ret_ty, rest_idx) = if xs.len() >= 4 && xs[2].as_sym() == Some("->") {
             (self.parse_type(&xs[3], &pctx)?, 4)
         } else if xs.get(2).and_then(|x| x.as_sym()) == Some("->") {
@@ -3775,37 +4560,45 @@ impl<'a> ModParser<'a> {
         } else {
             (Type::Unit, 2)
         };
-        // Only `#:inline` is accepted on `export-c`; C callers cannot satisfy
+        // `#:inline` and `#:no-suspend` are accepted on `export-c`; C callers cannot satisfy
         // `#:effects`, `#:requires`, `#:ensures`, or `#:target` contracts.
         let mut attrs = FnAttrs::default();
         let mut body_idx = rest_idx;
-        if xs.get(body_idx).and_then(|x| x.as_kw()) == Some("inline") {
-            let pol = xs
-                .get(body_idx + 1)
-                .and_then(|x| x.as_sym())
-                .ok_or_else(|| {
-                    format!(
-                        "bedrock [parse]: {}: #:inline requires `always` or `never`",
-                        loc
-                    )
-                })?;
-            attrs.inline = Some(match pol {
-                "always" => InlineAttr::Always,
-                "never" => InlineAttr::Never,
+        while let Some(kw) = xs.get(body_idx).and_then(|x| x.as_kw()) {
+            match kw {
+                "inline" => {
+                    let pol = xs
+                        .get(body_idx + 1)
+                        .and_then(|x| x.as_sym())
+                        .ok_or_else(|| {
+                            format!(
+                                "bedrock [parse]: {}: #:inline requires `always` or `never`",
+                                loc
+                            )
+                        })?;
+                    attrs.inline = Some(match pol {
+                        "always" => InlineAttr::Always,
+                        "never" => InlineAttr::Never,
+                        _ => {
+                            return Err(format!(
+                                "bedrock [parse]: {}: #:inline expects `always` or `never`, got `{}`",
+                                xs[body_idx + 1].loc, pol
+                            ))
+                        }
+                    });
+                    body_idx += 2;
+                }
+                "no-suspend" => {
+                    attrs.no_suspend = true;
+                    body_idx += 1;
+                }
                 _ => {
                     return Err(format!(
-                        "bedrock [parse]: {}: #:inline expects `always` or `never`, got `{}`",
-                        xs[body_idx + 1].loc, pol
-                    ))
+                        "bedrock [parse]: {}: `#:{}` is not allowed on `export-c` `{}`",
+                        xs[body_idx].loc, kw, name
+                    ));
                 }
-            });
-            body_idx += 2;
-        }
-        if let Some(kw) = xs.get(body_idx).and_then(|x| x.as_kw()) {
-            return Err(format!(
-                "bedrock [parse]: {}: `#:{}` is not allowed on `export-c` `{}`",
-                xs[body_idx].loc, kw, name
-            ));
+            }
         }
         let body_forms = &xs[body_idx..];
         if body_forms.is_empty() {
@@ -3877,10 +4670,10 @@ impl<'a> ModParser<'a> {
                                 format!("bedrock [parse]: {}: #:effects expects list", loc)
                             })?;
                         for e in el {
-                            let s = e.as_sym().ok_or_else(|| {
+                            let eref = self.resolve_effect_sexpr(e).ok_or_else(|| {
                                 format!("bedrock [parse]: {}: effect name must be symbol", e.loc)
                             })?;
-                            effects.push(self.resolve_effect(s));
+                            effects.push(eref);
                         }
                         i += 2;
                     }
@@ -3999,7 +4792,8 @@ impl<'a> ModParser<'a> {
             let hdr = xs[1]
                 .as_list()
                 .ok_or_else(|| format!("bedrock [parse]: {}: import-c expects header list", loc))?;
-            let (name, _forall, _regions, _ghosts, params, pctx) = self.parse_fn_header(hdr, loc)?;
+            let (name, _forall, _send_tyvars, _regions, _ghosts, params, pctx) =
+                self.parse_fn_header(hdr, loc)?;
             let (ret_ty, c_name, effects, attrs) = self.parse_import_c_options(
                 &xs[2..],
                 name.clone(),
@@ -4050,7 +4844,7 @@ impl<'a> ModParser<'a> {
             let hdr = il[1].as_list().ok_or_else(|| {
                 format!("bedrock [parse]: {}: actor `on` needs header", il[1].loc)
             })?;
-            let (msg_name, _, _, _, params, mut hctx) = self.parse_fn_header(hdr, &item.loc)?;
+            let (msg_name, _, _, _, _, params, mut hctx) = self.parse_fn_header(hdr, &item.loc)?;
             hctx.bind_exact("self");
             for f in &fields {
                 if !params.iter().any(|p| p.name == f.name) {
@@ -4067,14 +4861,21 @@ impl<'a> ModParser<'a> {
             } else {
                 (Type::Unit, 2)
             };
-            let (effects, _, _, _, used) =
+            let (effects, _, _, borrow_from, attrs, used) =
                 self.parse_fn_clauses(&il[rest_idx..], &hctx, &item.loc)?;
+            if borrow_from.is_some() {
+                return Err(format!(
+                    "bedrock [parse]: {}: `#:from` is not allowed on actor `on` handler `{}`",
+                    item.loc, msg_name
+                ));
+            }
             let body = self.parse_body(&il[rest_idx + used..], &mut hctx, &item.loc)?;
             handlers.push(DActorOn {
                 msg_name,
                 params,
                 ret_ty,
                 effects,
+                no_suspend: attrs.no_suspend,
                 body,
                 loc: item.loc.clone(),
             });
@@ -4091,35 +4892,120 @@ impl<'a> ModParser<'a> {
         if xs.len() < 3 {
             return Err(format!("bedrock [parse]: {}: malformed define-test", loc));
         }
-        let name = if let Some(s) = xs[1].as_sym() {
-            s.to_string()
+        let mut pctx = PCtx::new();
+        let (name, prop_param) = if let Some(s) = xs[1].as_sym() {
+            (s.to_string(), None)
         } else if let Some(hl) = xs[1].as_list() {
             if hl.len() == 1 {
-                hl[0]
+                let nm = hl[0]
                     .as_sym()
                     .ok_or_else(|| {
                         format!(
-                            "bedrock [parse]: {}: define-test expects a test name identifier (or `(name)`)",
+                            "bedrock [parse]: {}: define-test expects a test name identifier, `(name)`, or `(name [t : (Mut Tape)])`",
                             xs[1].loc
                         )
                     })?
-                    .to_string()
+                    .to_string();
+                (nm, None)
+            } else if hl.len() == 2 {
+                let nm = hl[0]
+                    .as_sym()
+                    .ok_or_else(|| {
+                        format!(
+                            "bedrock [parse]: {}: define-test expects a test name identifier, `(name)`, or `(name [t : (Mut Tape)])`",
+                            xs[1].loc
+                        )
+                    })?
+                    .to_string();
+                let (pn, mode, ty_stx) = self.split_param(&hl[1])?;
+                let ty = self.parse_type(ty_stx, &pctx)?;
+                pctx.bind_exact(&pn);
+                (nm, Some(KParam { name: pn, mode, ty }))
             } else {
                 return Err(format!(
-                    "bedrock [parse]: {}: define-test expects a test name identifier (or `(name)`)",
+                    "bedrock [parse]: {}: define-test expects a test name identifier, `(name)`, or `(name [t : (Mut Tape)])`",
                     xs[1].loc
                 ));
             }
         } else {
             return Err(format!(
-                "bedrock [parse]: {}: define-test expects a test name identifier (or `(name)`)",
+                "bedrock [parse]: {}: define-test expects a test name identifier, `(name)`, or `(name [t : (Mut Tape)])`",
                 xs[1].loc
             ));
         };
-        let mut pctx = PCtx::new();
-        let body = self.parse_body(&xs[2..], &mut pctx, loc)?;
+
+        let mut max_allocs: Option<u64> = None;
+        let mut max_bytes: Option<u64> = None;
+        let mut idx = 2usize;
+        while idx < xs.len() {
+            match xs[idx].as_kw() {
+                Some("max-allocs") => {
+                    let v = xs.get(idx + 1).ok_or_else(|| {
+                        format!(
+                            "bedrock [parse]: {}: #:max-allocs requires a non-negative integer",
+                            xs[idx].loc
+                        )
+                    })?;
+                    let n = v.as_int().ok_or_else(|| {
+                        format!(
+                            "bedrock [parse]: {}: #:max-allocs expects an integer literal",
+                            v.loc
+                        )
+                    })?;
+                    if n < 0 || n > u64::MAX as i128 {
+                        return Err(format!(
+                            "bedrock [parse]: {}: #:max-allocs out of range (expected 0..={})",
+                            v.loc,
+                            u64::MAX
+                        ));
+                    }
+                    max_allocs = Some(n as u64);
+                    idx += 2;
+                }
+                Some("max-bytes") => {
+                    let v = xs.get(idx + 1).ok_or_else(|| {
+                        format!(
+                            "bedrock [parse]: {}: #:max-bytes requires a non-negative integer",
+                            xs[idx].loc
+                        )
+                    })?;
+                    let n = v.as_int().ok_or_else(|| {
+                        format!(
+                            "bedrock [parse]: {}: #:max-bytes expects an integer literal",
+                            v.loc
+                        )
+                    })?;
+                    if n < 0 || n > u64::MAX as i128 {
+                        return Err(format!(
+                            "bedrock [parse]: {}: #:max-bytes out of range (expected 0..={})",
+                            v.loc,
+                            u64::MAX
+                        ));
+                    }
+                    max_bytes = Some(n as u64);
+                    idx += 2;
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "bedrock [parse]: {}: unknown define-test option `#:{} ` (expected #:max-allocs or #:max-bytes)",
+                        xs[idx].loc, other
+                    ));
+                }
+                None => break,
+            }
+        }
+        if idx >= xs.len() {
+            return Err(format!(
+                "bedrock [parse]: {}: define-test `{}` has an empty body",
+                loc, name
+            ));
+        }
+        let body = self.parse_body(&xs[idx..], &mut pctx, loc)?;
         Ok(DTest {
             name,
+            prop_param,
+            max_allocs,
+            max_bytes,
             body,
             loc: loc.clone(),
         })
@@ -4133,6 +5019,18 @@ impl<'a> ModParser<'a> {
         }
         let mut exprs = Vec::new();
         for (i, f) in forms.iter().enumerate() {
+            if let Some(xs) = f.as_list() {
+                if let Some(first) = xs.first() {
+                    if self.lookup_macro(first, pctx).is_some() {
+                        let (e, consumed_rest) = self.parse_body_macro_stmt(forms, i, pctx, loc)?;
+                        exprs.push(e);
+                        if consumed_rest {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
             // Check for statement-style `(var [x : T init] ...)` followed by remaining forms
             // (only when `var` is not shadowed by a local binding)
             if let Some(xs) = f.as_list() {
@@ -4178,6 +5076,30 @@ impl<'a> ModParser<'a> {
                     break;
                 }
                 if let Some(h) = xs.first().and_then(|x| x.as_sym()) {
+                    if h == "let-else"
+                        && !pctx.locals.contains_key("let-else")
+                        && xs.len() >= 3
+                    {
+                        let rest_len = match xs[1].as_kw() {
+                            Some("ref" | "mut") => xs.len() - 2,
+                            _ => xs.len() - 1,
+                        };
+                        if rest_len == 2 {
+                            let trailing = if i + 1 < forms.len() {
+                                &forms[i + 1..]
+                            } else {
+                                &[]
+                            };
+                            let le = self.parse_let_else_expr(
+                                &xs[1..],
+                                Some(trailing),
+                                pctx,
+                                &f.loc,
+                            )?;
+                            exprs.push(le);
+                            break;
+                        }
+                    }
                     if matches!(h, "var" | "let" | "let*")
                         && !pctx.locals.contains_key(h)
                         && xs.len() >= 2
@@ -4349,7 +5271,7 @@ impl<'a> ModParser<'a> {
                 let gname = vl[1].as_sym().ok_or_else(|| {
                     format!("bedrock [parse]: {}: `static-ref` expects a static global name", vl[1].loc)
                 })?;
-                let gref = self.resolve_global(gname).ok_or_else(|| {
+                let gref = self.resolve_global_sexpr(&vl[1]).ok_or_else(|| {
                     format!("bedrock [parse]: {}: unknown static `{}`", vl[1].loc, gname)
                 })?;
                 Ok(ViewExpr::StaticRef(gref))
@@ -4916,6 +5838,42 @@ impl<'a> ModParser<'a> {
             SExprKind::Float(f) => Ok(Expr::new(ExprKind::Float(*f), None, loc.clone())),
             SExprKind::Bool(b) => Ok(Expr::new(ExprKind::Bool(*b), None, loc.clone())),
             SExprKind::Char(c) => Ok(Expr::new(ExprKind::Int(*c as u32 as i128), None, loc.clone())),
+            SExprKind::ResolvedSym(sym, dref) => match dref {
+                DefRef::Local(u) => Ok(Expr::new(
+                    ExprKind::Var {
+                        name: u.clone(),
+                        top_ref: None,
+                    },
+                    None,
+                    loc.clone(),
+                )),
+                DefRef::Const(r) | DefRef::Fn(r) => Ok(Expr::new(
+                    ExprKind::Var {
+                        name: sym.clone(),
+                        top_ref: Some(*r),
+                    },
+                    None,
+                    loc.clone(),
+                )),
+                DefRef::Variant(uref, tag) => Ok(Expr::new(
+                    ExprKind::UnionMake {
+                        union_ref: *uref,
+                        type_args: Vec::new(),
+                        tag: tag.clone(),
+                        field_exprs: Vec::new(),
+                    },
+                    None,
+                    loc.clone(),
+                )),
+                _ => Ok(Expr::new(
+                    ExprKind::Var {
+                        name: sym.clone(),
+                        top_ref: None,
+                    },
+                    None,
+                    loc.clone(),
+                )),
+            },
             SExprKind::Symbol(sym) => {
                 if let Some(local) = pctx.locals.get(sym) {
                     return Ok(Expr::new(
@@ -4961,6 +5919,15 @@ impl<'a> ModParser<'a> {
                 if xs.is_empty() {
                     return Err(format!("bedrock [parse]: {}: empty application ()", loc));
                 }
+                let args = &xs[1..];
+
+                // 0. Hygienically pre-resolved symbol from a defining module (never shadowed by caller locals!)
+                if let SExprKind::ResolvedSym(head, dref) = &xs[0].kind {
+                    if let Some(e) = self.parse_resolved_call(head, dref, args, pctx, loc)? {
+                        return Ok(e);
+                    }
+                }
+
                 let head = xs[0].as_sym().ok_or_else(|| {
                     format!(
                         "bedrock [parse]: {}: expected identifier in operator position, got {}",
@@ -4968,7 +5935,6 @@ impl<'a> ModParser<'a> {
                         xs[0].short_desc()
                     )
                 })?;
-                let args = &xs[1..];
 
                 // 1. Local variable in operator position -> local Fn closure call!
                 if let Some(local_fn) = pctx.locals.get(head).cloned() {
@@ -4986,6 +5952,14 @@ impl<'a> ModParser<'a> {
                         None,
                         loc.clone(),
                     ));
+                }
+
+                // 1b. Local `let-syntax` macro scope & user `syntax-rules` macro invocation
+                if head == "let-syntax" {
+                    return self.parse_let_syntax_expr(args, pctx, loc);
+                }
+                if let Some(mdef) = self.lookup_macro(&xs[0], pctx) {
+                    return self.parse_macro_call_expr(mdef, x, pctx);
                 }
 
                 // 2. Unsafe forms gated by `(require bedrock/unsafe)`
@@ -5436,10 +6410,9 @@ impl<'a> ModParser<'a> {
                         ))
                     }
                     "perform" if !args.is_empty() => {
-                        let ename = args[0].as_sym().ok_or_else(|| {
+                        let eref = self.resolve_effect_sexpr(&args[0]).ok_or_else(|| {
                             format!("bedrock [parse]: {}: perform expects effect name", loc)
                         })?;
-                        let eref = self.resolve_effect(ename);
                         let mut pargs = Vec::new();
                         for a in &args[1..] {
                             pargs.push(self.parse_expr(a, pctx)?);
@@ -5455,6 +6428,42 @@ impl<'a> ModParser<'a> {
                     }
                     "handle" if args.len() >= 2 => self.parse_handle_expr(args, pctx, loc),
                     "match" if args.len() >= 2 => self.parse_match_expr(args, pctx, loc),
+                    "let-else" => self.parse_let_else_expr(args, None, pctx, loc),
+                    "try?" => {
+                        if args.len() != 1 {
+                            return Err(format!(
+                                "bedrock [parse]: {}: `try?` expects exactly 1 argument, got {}",
+                                loc,
+                                args.len()
+                            ));
+                        }
+                        let inner = self.parse_expr(&args[0], pctx)?;
+                        Ok(Expr::new(ExprKind::Try(Box::new(inner)), None, loc.clone()))
+                    }
+                    "try-or" => {
+                        if args.len() != 2 {
+                            return Err(format!(
+                                "bedrock [parse]: {}: `try-or` expects `(try-or expr AbortEff)`, got {} arguments",
+                                loc,
+                                args.len()
+                            ));
+                        }
+                        let inner = self.parse_expr(&args[0], pctx)?;
+                        let eref = self.resolve_effect_sexpr(&args[1]).ok_or_else(|| {
+                            format!(
+                                "bedrock [parse]: {}: `try-or` expects an effect name as second argument",
+                                args[1].loc
+                            )
+                        })?;
+                        Ok(Expr::new(
+                            ExprKind::TryOr {
+                                expr: Box::new(inner),
+                                eff_ref: eref,
+                            },
+                            None,
+                            loc.clone(),
+                        ))
+                    }
                     "switch" if args.len() >= 2 => self.parse_switch_expr(args, pctx, loc),
                     "dispatch" | "tail-dispatch" if args.len() >= 2 => {
                         let tail = head == "tail-dispatch";
@@ -5464,7 +6473,7 @@ impl<'a> ModParser<'a> {
                                 args[0].loc, head
                             )
                         })?;
-                        let table = self.resolve_dispatch_table(tname).ok_or_else(|| {
+                        let table = self.resolve_dispatch_table_sexpr(&args[0]).ok_or_else(|| {
                             format!(
                                 "bedrock [parse]: {}: unknown dispatch table `{}`",
                                 args[0].loc, tname
@@ -5493,12 +6502,18 @@ impl<'a> ModParser<'a> {
                                 args[0].loc
                             )
                         })?;
-                        if pctx.locals.contains_key(fname) {
-                            return Err(format!(
-                                "bedrock [parse]: {}: `tail-call` target `{}` must be a top-level function, not a local variable",
-                                args[0].loc, fname
-                            ));
-                        }
+                        let callee = if let SExprKind::ResolvedSym(_, DefRef::Fn(r)) = &args[0].kind
+                        {
+                            *r
+                        } else {
+                            if pctx.locals.contains_key(fname) {
+                                return Err(format!(
+                                    "bedrock [parse]: {}: `tail-call` target `{}` must be a top-level function, not a local variable",
+                                    args[0].loc, fname
+                                ));
+                            }
+                            self.resolve_fn(fname)
+                        };
                         let rest = &args[1..];
                         let (type_args, actual) =
                             if rest.len() >= 2 && rest[0].as_kw() == Some("types") {
@@ -5522,7 +6537,7 @@ impl<'a> ModParser<'a> {
                         }
                         Ok(Expr::new(
                             ExprKind::TailCall {
-                                callee: self.resolve_fn(fname),
+                                callee,
                                 type_args,
                                 args: pargs,
                             },
@@ -5582,7 +6597,7 @@ impl<'a> ModParser<'a> {
                         let gname = args[0].as_sym().ok_or_else(|| {
                             format!("bedrock [parse]: {}: `static-ref` expects a static global name", args[0].loc)
                         })?;
-                        let gref = self.resolve_global(gname).ok_or_else(|| {
+                        let gref = self.resolve_global_sexpr(&args[0]).ok_or_else(|| {
                             format!("bedrock [parse]: {}: unknown static `{}`", args[0].loc, gname)
                         })?;
                         Ok(Expr::new(
@@ -5595,7 +6610,7 @@ impl<'a> ModParser<'a> {
                         let gname = args[0].as_sym().ok_or_else(|| {
                             format!("bedrock [parse]: {}: `tls-get` expects a thread-local name", args[0].loc)
                         })?;
-                        let gref = self.resolve_global(gname).ok_or_else(|| {
+                        let gref = self.resolve_global_sexpr(&args[0]).ok_or_else(|| {
                             format!("bedrock [parse]: {}: unknown thread-local `{}`", args[0].loc, gname)
                         })?;
                         Ok(Expr::new(
@@ -5608,7 +6623,7 @@ impl<'a> ModParser<'a> {
                         let gname = args[0].as_sym().ok_or_else(|| {
                             format!("bedrock [parse]: {}: `tls-set!` expects a thread-local name", args[0].loc)
                         })?;
-                        let gref = self.resolve_global(gname).ok_or_else(|| {
+                        let gref = self.resolve_global_sexpr(&args[0]).ok_or_else(|| {
                             format!("bedrock [parse]: {}: unknown thread-local `{}`", args[0].loc, gname)
                         })?;
                         let val = self.parse_expr(&args[1], pctx)?;
@@ -5622,13 +6637,11 @@ impl<'a> ModParser<'a> {
                         ))
                     }
                     "cfn-ref" if args.len() == 1 => {
-                        let fname = args[0].as_sym().ok_or_else(|| {
+                        let callee = self.resolve_fn_sexpr(&args[0]).ok_or_else(|| {
                             format!("bedrock [parse]: {}: `cfn-ref` expects a top-level function name", args[0].loc)
                         })?;
                         Ok(Expr::new(
-                            ExprKind::CfnRef {
-                                callee: self.resolve_fn(fname),
-                            },
+                            ExprKind::CfnRef { callee },
                             None,
                             loc.clone(),
                         ))
@@ -5659,6 +6672,58 @@ impl<'a> ModParser<'a> {
                                 field_name: f.to_string(),
                                 val: Box::new(v),
                                 return_old: head == "replace-field!",
+                            },
+                            None,
+                            loc.clone(),
+                        ))
+                    }
+                    "destruct-struct" if args.len() >= 3 => {
+                        let pat = args[0].as_list().ok_or_else(|| {
+                            format!(
+                                "bedrock [parse]: {}: `destruct-struct` expects pattern `(StructName f1 f2 ...)`",
+                                args[0].loc
+                            )
+                        })?;
+                        if pat.is_empty() {
+                            return Err(format!(
+                                "bedrock [parse]: {}: `destruct-struct` pattern cannot be empty",
+                                args[0].loc
+                            ));
+                        }
+                        let sname = pat[0].as_sym().ok_or_else(|| {
+                            format!(
+                                "bedrock [parse]: {}: `destruct-struct` expects struct name",
+                                pat[0].loc
+                            )
+                        })?;
+                        let struct_ref = self.resolve_struct_sexpr(&pat[0]).ok_or_else(|| {
+                            format!(
+                                "bedrock [parse]: {}: unknown struct `{}` in `destruct-struct`",
+                                pat[0].loc, sname
+                            )
+                        })?;
+                        let target = self.parse_expr(&args[1], pctx)?;
+                        let mut bctx = pctx.clone();
+                        let mut fields = Vec::with_capacity(pat.len() - 1);
+                        for fv in &pat[1..] {
+                            let fnm = fv.as_sym().ok_or_else(|| {
+                                format!(
+                                    "bedrock [parse]: {}: `destruct-struct` field binding must be a symbol",
+                                    fv.loc
+                                )
+                            })?;
+                            fields.push(bctx.bind_fresh(fnm));
+                        }
+                        let body = self.parse_body(&args[2..], &mut bctx, loc)?;
+                        Ok(Expr::new(
+                            ExprKind::DestructStruct {
+                                struct_ref,
+                                type_args: Vec::new(),
+                                fields,
+                                field_types: Vec::new(),
+                                target: Box::new(target),
+                                body: Box::new(body),
+                                drops: Vec::new(),
                             },
                             None,
                             loc.clone(),
@@ -5723,7 +6788,7 @@ impl<'a> ModParser<'a> {
                         loc.clone(),
                     )),
                     "actor-spawn" if !args.is_empty() => {
-                        let aname = args[0].as_sym().ok_or_else(|| {
+                        let aref = self.resolve_actor_sexpr(&args[0]).ok_or_else(|| {
                             format!("bedrock [parse]: {}: actor-spawn needs actor name", loc)
                         })?;
                         let mut inits = Vec::new();
@@ -5732,7 +6797,7 @@ impl<'a> ModParser<'a> {
                         }
                         Ok(Expr::new(
                             ExprKind::ActorSpawn {
-                                actor_ref: self.resolve_actor(aname),
+                                actor_ref: aref,
                                 inits,
                             },
                             None,
@@ -5918,13 +6983,34 @@ impl<'a> ModParser<'a> {
         let vl = bl[1].as_list().ok_or_else(|| {
             format!("bedrock [parse]: {}: expected view expression", bl[1].loc)
         })?;
+        if let Some(first) = vl.first() {
+            if let Some(mdef) = self.lookup_macro(first, pctx) {
+                let (expanded, mut child_ctx) = self.expand_macro_step(&mdef, &bl[1], pctx)?;
+                let mut new_binds = binds.to_vec();
+                new_binds[0] = SExpr {
+                    kind: SExprKind::List(vec![bl[0].clone(), expanded]),
+                    loc: binds[0].loc.clone(),
+                };
+                return self.with_macro_depth(|| {
+                    self.parse_let_view_chain(is_mut, &new_binds, body_forms, &mut child_ctx, loc)
+                });
+            }
+        }
         let vhead = vl
             .first()
             .and_then(|x| x.as_sym())
             .ok_or_else(|| format!("bedrock [parse]: {}: empty view form", bl[1].loc))?;
 
-        let local_fn = pctx.locals.get(vhead).cloned();
-        if local_fn.is_none() && BUILTIN_VIEWS.contains(&vhead) {
+        let resolved_view_fn = match &vl[0].kind {
+            SExprKind::ResolvedSym(_, DefRef::Fn(r)) => Some(*r),
+            _ => None,
+        };
+        let local_fn = if resolved_view_fn.is_some() {
+            None
+        } else {
+            pctx.locals.get(vhead).cloned()
+        };
+        if resolved_view_fn.is_none() && local_fn.is_none() && BUILTIN_VIEWS.contains(&vhead) {
             let view = self.parse_view(&bl[1], pctx)?;
             if let ViewExpr::SliceLit(ref bs) = view {
                 if raw_names.len() == 2 {
@@ -6041,7 +7127,7 @@ impl<'a> ModParser<'a> {
             let inner = self.parse_let_view_chain(is_mut, &binds[1..], body_forms, &mut next_ctx, loc)?;
             Ok(Expr::new(
                 ExprKind::LetViewCall {
-                    callee: self.resolve_fn(vhead),
+                    callee: resolved_view_fn.unwrap_or_else(|| self.resolve_fn(vhead)),
                     type_args: explicit_targs,
                     args: pargs,
                     names,
@@ -6206,10 +7292,10 @@ impl<'a> ModParser<'a> {
             let pat = cl[0].as_list().ok_or_else(|| {
                 format!("bedrock [parse]: {}: handle pattern must be list", cl[0].loc)
             })?;
-            let ename = pat.first().and_then(|x| x.as_sym()).ok_or_else(|| {
-                format!("bedrock [parse]: {}: empty handle pattern", cl[0].loc)
-            })?;
-            let eref = self.resolve_effect(ename);
+            let eref = pat
+                .first()
+                .and_then(|x| self.resolve_effect_sexpr(x))
+                .ok_or_else(|| format!("bedrock [parse]: {}: empty handle pattern", cl[0].loc))?;
             let mut cctx = pctx.clone();
             let mut vars = Vec::new();
             for v in &pat[1..] {
@@ -6261,20 +7347,9 @@ impl<'a> ModParser<'a> {
                 loc
             ));
         }
-        let bind = rest[0].as_list().ok_or_else(|| {
-            format!(
-                "bedrock [parse]: {}: `{}` expects `(pat expr)` binding",
-                rest[0].loc, form
-            )
-        })?;
-        if bind.len() != 2 {
-            return Err(format!(
-                "bedrock [parse]: {}: `{}` binding expects `(pat expr)`",
-                rest[0].loc, form
-            ));
-        }
-        let pat = bind[0].clone();
-        let target = bind[1].clone();
+        let (pat_s, target_s) = Self::unwrap_pat_binding(&rest[0], form)?;
+        let pat = pat_s.clone();
+        let target = target_s.clone();
         let void_expr = SExpr {
             kind: SExprKind::List(vec![SExpr {
                 kind: SExprKind::Symbol("void".into()),
@@ -6323,6 +7398,131 @@ impl<'a> ModParser<'a> {
             kind: SExprKind::List(match_items),
             loc: loc.clone(),
         })
+    }
+
+    fn unwrap_pat_binding<'b>(
+        binding: &'b SExpr,
+        form: &str,
+    ) -> Result<(&'b SExpr, &'b SExpr), String> {
+        let bl = binding.as_list().ok_or_else(|| {
+            format!(
+                "bedrock [parse]: {}: `{}` expects `([pat expr])` or `(pat expr)` binding",
+                binding.loc, form
+            )
+        })?;
+        if bl.len() == 2 {
+            Ok((&bl[0], &bl[1]))
+        } else if bl.len() == 1 {
+            let inner = bl[0].as_list().ok_or_else(|| {
+                format!(
+                    "bedrock [parse]: {}: `{}` expects `([pat expr])` or `(pat expr)` binding",
+                    bl[0].loc, form
+                )
+            })?;
+            if inner.len() == 2 {
+                Ok((&inner[0], &inner[1]))
+            } else {
+                Err(format!(
+                    "bedrock [parse]: {}: `{}` binding expects `[pat expr]`",
+                    bl[0].loc, form
+                ))
+            }
+        } else {
+            Err(format!(
+                "bedrock [parse]: {}: `{}` binding expects `([pat expr])` or `(pat expr)`",
+                binding.loc, form
+            ))
+        }
+    }
+
+    fn parse_let_else_expr(
+        &self,
+        args: &[SExpr],
+        trailing_forms: Option<&[SExpr]>,
+        pctx: &mut PCtx,
+        loc: &Loc,
+    ) -> Result<Expr, String> {
+        let (target_mode, rest) = match args.first().and_then(|x| x.as_kw()) {
+            Some("ref") => (Mode::Ref, &args[1..]),
+            Some("mut") => (Mode::Mut, &args[1..]),
+            _ => (Mode::Owned, args),
+        };
+        if rest.len() < 2 {
+            return Err(format!(
+                "bedrock [parse]: {}: `let-else` expects `([pat expr]) else-expr [body ...]`",
+                loc
+            ));
+        }
+        let (pat_s, target_s) = Self::unwrap_pat_binding(&rest[0], "let-else")?;
+        let target = self.parse_expr(target_s, pctx)?;
+        let else_br = self.parse_expr(&rest[1], pctx)?;
+        let (tag, vars, mut bctx) = match &pat_s.kind {
+            SExprKind::Symbol(s) if s == "_" || s == "else" => {
+                return Err(format!(
+                    "bedrock [parse]: {}: `let-else` requires a variant pattern, not wildcard `{}`",
+                    pat_s.loc, s
+                ));
+            }
+            SExprKind::ResolvedSym(s, dref) => {
+                let orig_tag = match dref {
+                    DefRef::Variant(_, t) => t.clone(),
+                    _ => s.clone(),
+                };
+                (orig_tag, Vec::new(), pctx.clone())
+            }
+            SExprKind::Symbol(s) => {
+                let orig_tag = self
+                    .resolve_variant(s)
+                    .map(|(_, t)| t)
+                    .unwrap_or_else(|| s.clone());
+                (orig_tag, Vec::new(), pctx.clone())
+            }
+            SExprKind::List(pl) if !pl.is_empty() => {
+                let orig_tag = match &pl[0].kind {
+                    SExprKind::ResolvedSym(_, DefRef::Variant(_, t)) => t.clone(),
+                    _ => {
+                        let t = pl[0].as_sym().ok_or_else(|| {
+                            format!("bedrock [parse]: {}: invalid `let-else` pattern tag", pl[0].loc)
+                        })?;
+                        self.resolve_variant(t)
+                            .map(|(_, orig)| orig)
+                            .unwrap_or_else(|| t.to_string())
+                    }
+                };
+                let mut bc = pctx.clone();
+                let mut vs = Vec::new();
+                for v in &pl[1..] {
+                    let vn = v.as_sym().ok_or_else(|| {
+                        format!(
+                            "bedrock [parse]: {}: `let-else` pattern var must be symbol",
+                            v.loc
+                        )
+                    })?;
+                    vs.push(bc.bind_fresh(vn));
+                }
+                (orig_tag, vs, bc)
+            }
+            _ => {
+                return Err(format!(
+                    "bedrock [parse]: {}: invalid `let-else` pattern",
+                    pat_s.loc
+                ));
+            }
+        };
+        let body_forms = trailing_forms.unwrap_or(&rest[2..]);
+        let body = self.parse_body(body_forms, &mut bctx, loc)?;
+        Ok(Expr::new(
+            ExprKind::LetElse {
+                target: Box::new(target),
+                target_mode,
+                tag,
+                vars,
+                body: Box::new(body),
+                else_br: Box::new(else_br),
+            },
+            None,
+            loc.clone(),
+        ))
     }
 
     fn desugar_for_slice_vec(
@@ -6606,6 +7806,13 @@ impl<'a> ModParser<'a> {
                 SExprKind::Symbol(s) if s == "_" || s == "else" => {
                     (None, Vec::new(), pctx.clone())
                 }
+                SExprKind::ResolvedSym(s, dref) => {
+                    let orig_tag = match dref {
+                        DefRef::Variant(_, t) => t.clone(),
+                        _ => s.clone(),
+                    };
+                    (Some(orig_tag), Vec::new(), pctx.clone())
+                }
                 SExprKind::Symbol(s) => {
                     let orig_tag = self
                         .resolve_variant(s)
@@ -6614,13 +7821,17 @@ impl<'a> ModParser<'a> {
                     (Some(orig_tag), Vec::new(), pctx.clone())
                 }
                 SExprKind::List(pl) if !pl.is_empty() => {
-                    let t = pl[0].as_sym().ok_or_else(|| {
-                        format!("bedrock [parse]: {}: invalid match tag", pl[0].loc)
-                    })?;
-                    let orig_tag = self
-                        .resolve_variant(t)
-                        .map(|(_, orig)| orig)
-                        .unwrap_or_else(|| t.to_string());
+                    let orig_tag = match &pl[0].kind {
+                        SExprKind::ResolvedSym(_, DefRef::Variant(_, t)) => t.clone(),
+                        _ => {
+                            let t = pl[0].as_sym().ok_or_else(|| {
+                                format!("bedrock [parse]: {}: invalid match tag", pl[0].loc)
+                            })?;
+                            self.resolve_variant(t)
+                                .map(|(_, orig)| orig)
+                                .unwrap_or_else(|| t.to_string())
+                        }
+                    };
                     let mut ac = pctx.clone();
                     let mut vs = Vec::new();
                     for v in &pl[1..] {
@@ -6663,6 +7874,13 @@ impl<'a> ModParser<'a> {
     fn parse_switch_key(&self, s: &SExpr) -> Result<SwitchKey, String> {
         match &s.kind {
             SExprKind::Int(n) => Ok(SwitchKey::Lit(*n)),
+            SExprKind::ResolvedSym(sym, dref) => match dref {
+                DefRef::Const(cref) => Ok(SwitchKey::Const(*cref)),
+                _ => Err(format!(
+                    "bedrock [parse]: {}: unknown switch case constant `{}` (must be an integer literal or define-const)",
+                    s.loc, sym
+                )),
+            },
             SExprKind::Symbol(sym) => {
                 if let Some(cref) = self.resolve_const(sym) {
                     Ok(SwitchKey::Const(cref))
@@ -6974,5 +8192,87 @@ impl<'a> ModParser<'a> {
             None,
             loc.clone(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn std_sys_loads_with_zero_racket_and_exports_all_handler_macros() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+                let sys_path = repo_root.join("bedrock/std/sys.rkt");
+                let (root_key, mods) = load_program_modules_with_opts(&sys_path, false)
+                    .expect("load bedrock/std/sys.rkt");
+                for m in &mods {
+                    assert!(
+                        !m.was_expanded,
+                        "expected zero-Racket load (`was_expanded == false`) for {}, got was_expanded == true",
+                        m.mod_path
+                    );
+                }
+                let sys_mod = mods
+                    .iter()
+                    .find(|m| m.mod_path == root_key)
+                    .expect("sys.rkt module present");
+                let exported = sys_mod.exported_macros();
+                for name in [
+                    "with-fixed-clock",
+                    "with-fixed-clock-nanos",
+                    "with-step-clock",
+                    "with-fixed-random",
+                    "with-seeded-random",
+                    "with-empty-env",
+                    "with-mem-env",
+                    "with-mem-file",
+                    "with-mem-object-store",
+                ] {
+                    assert!(
+                        exported.contains_key(name),
+                        "expected bedrock/std/sys.rkt to export native macro `{}`",
+                        name
+                    );
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn all_bedrock_std_modules_load_with_zero_racket() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+                let std_dir = repo_root.join("bedrock/std");
+                let mut checked = 0usize;
+                for entry in std::fs::read_dir(&std_dir).unwrap().flatten() {
+                    let p = entry.path();
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if !name.ends_with(".rkt") || name == "bytes-sugar.rkt" || name == "sys-test.rkt" {
+                        continue;
+                    }
+                    let (_, mods) = load_program_modules_with_opts(&p, false)
+                        .unwrap_or_else(|e| panic!("failed to load {}: {}", p.display(), e));
+                    for m in &mods {
+                        assert!(
+                            !m.was_expanded,
+                            "expected `was_expanded == false` while loading {} (dep {})",
+                            p.display(),
+                            m.mod_path
+                        );
+                    }
+                    checked += 1;
+                }
+                assert!(checked >= 10, "expected >=10 stdlib modules, checked {}", checked);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

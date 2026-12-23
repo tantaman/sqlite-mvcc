@@ -158,7 +158,7 @@
                 (and (not ok?) (regexp-match? #rx"no-suspend|expected" out))
                 out))
 
-  ;; 1e. Reject actor-ask! inside with-epoch and without #:effects (Suspend)
+  ;; 1e. actor-ask! is rejected inside with-epoch and #:no-suspend, and colourless by default
   (let-values ([(ok? out)
                 (compile-temp-module
                  "#lang actor
@@ -166,9 +166,8 @@
                     (on (Ping) -> i64 (field self n)))
                   (define-actor Caller [w : (Actor Worker)]
                     (on (BadAskEpoch) -> i64
-                      #:effects (Suspend)
                       (with-epoch (ask! (field self w) Ping))))")])
-    (check-true "with-epoch statically rejects actor-ask!"
+    (check-true "with-epoch statically rejects colourless actor-ask!"
                 (and (not ok?) (regexp-match? #rx"actor-ask!.*with-epoch" out))
                 out))
 
@@ -178,10 +177,23 @@
                   (define-actor Worker [n : i64]
                     (on (Ping) -> i64 (field self n)))
                   (define-actor Caller [w : (Actor Worker)]
-                    (on (MissingSuspend) -> i64
+                    (on (ColorlessAsk) -> i64
                       (ask! (field self w) Ping)))")])
-    (check-true "actor-ask! requires #:effects (Suspend)"
-                (and (not ok?) (regexp-match? #rx"unhandled effect `Suspend`" out))
+    (check-true "actor-ask! is colourless (succeeds without #:effects (Suspend))"
+                ok?
+                out))
+
+  (let-values ([(ok? out)
+                (compile-temp-module
+                 "#lang actor
+                  (define-actor Worker [n : i64]
+                    (on (Ping) -> i64 (field self n)))
+                  (define-actor Caller [w : (Actor Worker)]
+                    (on (NoSuspAsk) -> i64
+                      #:no-suspend
+                      (ask! (field self w) Ping)))")])
+    (check-true "actor handler #:no-suspend rejects actor-ask!"
+                (and (not ok?) (regexp-match? #rx"actor-ask!.*#:no-suspend" out))
                 out))
 
   ;; 1f. Whole-program specializer rejects #:call handler performing Suspend inside with-epoch
@@ -336,7 +348,182 @@
                          (if (> len 0)
                              (zext i64 (slice-ref b 0))
                              0)])))")])
-    (check-true "e-handle clause renaming dependent slice length var (`n` -> `len`) verifies in Z3" ok? out)))
+    (check-true "e-handle clause renaming dependent slice length var (`n` -> `len`) verifies in Z3" ok? out))
+
+  ;; 1k. Colourless async suspension, opt-in #:no-suspend, #:drop, recursion, & sync/async specialization
+  (let-values ([(ok? out)
+                (compile-temp-module
+                 "#lang actor
+                  (define-fn (may-yield [x : i64]) -> i64
+                    (yield)
+                    (+ x (perform SuspendWait 7)))
+                  (define-actor Worker [n : i64]
+                    (on (Bump) -> i64
+                      (let ([v (may-yield (field self n))])
+                        (set-field! self n (+ v 1))
+                        (field self n))))
+                  (export-c (run_colorless [x : i64]) -> i64
+                    (let ([w (spawn Worker x)])
+                      (let ([_w (perform SuspendWait 9)])
+                        (yield)
+                        (ask! w Bump))))
+                  (define-test colorless-test
+                    (let ([w (spawn Worker 10)])
+                      (= (ask! w Bump) 11)))")])
+    (check-true "colourless Suspend/SuspendWait/ask! compile without #:effects or dummy handle wrappers" ok? out))
+
+  (let-values ([(ok? out)
+                (compile-temp-module
+                 "#lang bedrock
+                  (define-fn (helper) -> i64 (perform Suspend) 1)
+                  (define-fn (bad-ns) -> i64 #:no-suspend (helper))")])
+    (check-true "define-fn #:no-suspend rejects transitive colourless Suspend callee"
+                (and (not ok?) (regexp-match? #rx"cannot call suspending function `helper`.*#:no-suspend" out))
+                out))
+
+  (let-values ([(ok? out)
+                (compile-temp-module
+                 "#lang bedrock
+                  (define-fn (helper) -> i64 (perform SuspendWait 1))
+                  (export-c (bad_export_ns) -> i64 #:no-suspend (helper))")])
+    (check-true "export-c #:no-suspend rejects transitive colourless SuspendWait callee"
+                (and (not ok?) (regexp-match? #rx"cannot call suspending function `helper`.*#:no-suspend" out))
+                out))
+
+  (let-values ([(ok? out)
+                (compile-temp-module
+                 "#lang bedrock
+                  (define-fn (dt-susp [x : i64]) -> i64 (perform SuspendWait 3) x)
+                  (define-dispatch-table SuspOps (dt-susp))
+                  (define-fn (bad-dt) -> i64 #:no-suspend (dispatch SuspOps 0 42))")])
+    (check-true "define-fn #:no-suspend rejects dispatching suspending dispatch table"
+                (and (not ok?) (regexp-match? #rx"cannot dispatch suspending table `SuspOps`.*#:no-suspend" out))
+                out))
+
+  (let-values ([(ok? out)
+                (compile-temp-module
+                 "#lang bedrock
+                  (define-fn (hidden-susp) -> Unit (perform SuspendWait 5) (void))
+                  (define-struct Res #:layout c #:drop drop-susp [x : i64])
+                  (define-fn (drop-susp [r : (Mut Res)]) -> Unit (hidden-susp))")])
+    (check-true "effects rejects #:drop function calling colourless suspending helper"
+                (and (not ok?) (regexp-match? #rx"#:drop function `drop-susp`.*may not suspend" out))
+                out))
+
+  (let-values ([(ok? out)
+                (compile-temp-module
+                 "#lang actor
+                  (define-actor C [n : i64] (on (Get) -> i64 (field self n)))
+                  (define-fn (rec-ask [c : (Actor C)] [k : i64]) -> i64
+                    (if (= k 0) (ask! c Get) (rec-ask c (- k 1))))")])
+    (check-true "recursion through colourless actor-ask! is still rejected without #:effects (Suspend)"
+                (and (not ok?) (regexp-match? #rx"recursive call through suspending function" out))
+                out))
+
+  (let-values ([(ok? out)
+                (compile-temp-module
+                 "#lang db/func
+                  (define-sql-fn (bad-det-susp [x : i64]) -> i64 #:deterministic
+                    (perform Suspend)
+                    x)")])
+    (check-true "db/func #:deterministic rejects unannotated Suspend via #:no-suspend"
+                (and (not ok?) (regexp-match? #rx"cannot perform `Suspend` inside `#:no-suspend`" out))
+                out))
+
+  (let-values ([(ok? out)
+                (compile-temp-module
+                 "#lang db/func
+                  (define-sql-agg bad-agg-susp #:deterministic
+                    #:state ([s : i64 0])
+                    #:step (st [x : i64]) (begin (let ([_w (perform SuspendWait 1)]) (void)) (set-field! st s (+ (field st s) x)))
+                    #:final (st) -> i64 (field st s))")])
+    (check-true "db/func define-sql-agg #:deterministic rejects unannotated SuspendWait via #:no-suspend"
+                (and (not ok?) (regexp-match? #rx"cannot perform `SuspendWait` inside `#:no-suspend`" out))
+                out))
+
+  ;; 1k2. Cross-module colourless may_suspend propagation into with-epoch and #:no-suspend
+  (let ([tmp-dir (make-temporary-directory "eff-xmod-susp-~a")])
+    (dynamic-wind
+      void
+      (lambda ()
+        (define helper-p (build-path tmp-dir "susp_helper.rkt"))
+        (define caller-epoch-p (build-path tmp-dir "bad_epoch_xmod.rkt"))
+        (define caller-ns-p (build-path tmp-dir "bad_ns_xmod.rkt"))
+        (display-to-file
+         "#lang bedrock
+          (provide remote-wait)
+          (define-fn (remote-wait [tok : u64]) -> i64
+            (perform SuspendWait tok))"
+         helper-p #:exists 'replace)
+        (display-to-file
+         "#lang bedrock
+          (require \"susp_helper.rkt\")
+          (export-c (bad_ep) -> i64
+            (with-epoch (remote-wait 7)))"
+         caller-epoch-p #:exists 'replace)
+        (display-to-file
+         "#lang bedrock
+          (require \"susp_helper.rkt\")
+          (export-c (bad_ns) -> i64 #:no-suspend
+            (remote-wait 7))"
+         caller-ns-p #:exists 'replace)
+        (define-values (ok1? out1)
+          (run-cmd-capture lang-maker-exe (list "check" (path->string caller-epoch-p))))
+        (check-true "cross-module colourless SuspendWait rejected inside with-epoch"
+                    (and (not ok1?) (regexp-match? #rx"cannot call suspending function `remote-wait`.*with-epoch" out1))
+                    out1)
+        (define-values (ok2? out2)
+          (run-cmd-capture lang-maker-exe (list "check" (path->string caller-ns-p))))
+        (check-true "cross-module colourless SuspendWait rejected inside #:no-suspend export-c"
+                    (and (not ok2?) (regexp-match? #rx"cannot call suspending function `remote-wait`.*#:no-suspend" out2))
+                    out2))
+      (lambda () (delete-directory/files tmp-dir #:must-exist? #f))))
+
+  ;; 1k3. Handler-polymorphic sync/async specialization:
+  ;; ONE `#:call` function compiles BOTH in `with-epoch`/`#:no-suspend` (sync handler)
+  ;; AND outside `with-epoch` (colourless suspending handler), while a suspending handler
+  ;; inside `#:no-suspend` is rejected post-specialization.
+  (let ([tmp-dir (make-temporary-directory "eff-poly-sync-async-~a")])
+    (dynamic-wind
+      void
+      (lambda ()
+        (define ok-p (build-path tmp-dir "poly_ok.rkt"))
+        (define bad-p (build-path tmp-dir "poly_bad_ns.rkt"))
+        (display-to-file
+         "#lang bedrock
+          (define-effect (Fetch [k : u64]) -> i64 #:call)
+          (define-fn (sum-two [a : u64] [b : u64]) -> i64
+            #:effects (Fetch)
+            (+ (perform Fetch a) (perform Fetch b)))
+          (export-c (sync_fast [x : u64]) -> i64 #:no-suspend
+            (with-epoch
+              (handle (sum-two x (+ x 1))
+                [(Fetch k) (zext i64 k)])))
+          (export-c (async_io [x : u64]) -> i64
+            (handle (sum-two x (+ x 1))
+              [(Fetch k) (+ (zext i64 k) (perform SuspendWait k))]))"
+         ok-p #:exists 'replace)
+        (display-to-file
+         "#lang bedrock
+          (define-effect (Fetch [k : u64]) -> i64 #:call)
+          (define-fn (no-susp-fetch [x : u64]) -> i64
+            #:no-suspend
+            #:effects (Fetch)
+            (perform Fetch x))
+          (export-c (bad_ns_spec [x : u64]) -> i64
+            (handle (no-susp-fetch x)
+              [(Fetch k) (perform SuspendWait k)]))"
+         bad-p #:exists 'replace)
+        (define-values (ok1? out1)
+          (run-cmd-capture lang-maker-exe (list "check" (path->string ok-p))))
+        (check-true "handler-polymorphic sync (#:no-suspend + with-epoch) & async (SuspendWait) specialize cleanly"
+                    ok1? out1)
+        (define-values (ok2? out2)
+          (run-cmd-capture lang-maker-exe (list "check" (path->string bad-p))))
+        (check-true "specializer rejects suspending #:call handler supplied to #:no-suspend callee"
+                    (and (not ok2?) (regexp-match? #rx"#:no-suspend.*may reach Suspend" out2))
+                    out2))
+      (lambda () (delete-directory/files tmp-dir #:must-exist? #f)))))
 
 ;; ============================================================================
 ;; 2. Actionable Unhandled-Effect Diagnostics & FFI Taint Audit Note
@@ -790,7 +977,6 @@
     (perform FailOwned (DropRec x v))))
 
 (define-fn (recursive-wait-sum [n : u64]) -> i64
-  #:effects (SuspendWait)
   (if (= n 0)
       0
       (let ([v (perform SuspendWait n)])
@@ -820,11 +1006,7 @@
     (= res 44)))
 
 (define-test test-recursive-suspend-wait-root
-  (let ([res
-         (handle
-           (recursive-wait-sum 5)
-           [(SuspendWait _tok) 0])])
-    (= res 0)))
+  (= (recursive-wait-sum 5) 0))
 
 (define-test test-mem-object-store-cas-and-range
   (let ([os (mem-obj-store-new)])
@@ -879,9 +1061,7 @@
       (and ok (= (mem-obj-store-cas-conflicts os) 1)))))
 
 (export-c (fiber_recursive_sum [n : u64]) -> i64
-  (handle
-    (recursive-wait-sum n)
-    [(SuspendWait _t) 0]))
+  (recursive-wait-sum n))
 RKT
        mod-p #:exists 'replace)
       (define res (run-bedrock-tests (path->string mod-p) #:mode 'both #:checked? #t #:sanitize 'address #:quiet? #t))

@@ -88,9 +88,10 @@
 (import-c (bedrock_cond_signal [cv : i64]) -> Unit)
 (import-c (bedrock_cond_broadcast [cv : i64]) -> Unit)
 
-;; RAII unlock guard — NOT `#:send`, private constructor.
+;; RAII unlock guard — NOT `#:send` (enforced by raw `(Ptr u8)` marker field), private constructor.
 (define-struct MutexLockToken #:layout c #:drop mutex-lock-token-drop
-  [raw : i64])
+  [raw      : i64]
+  [not-send : (Ptr u8)])
 
 (define-fn (mutex-lock-token-drop [tok : (Mut MutexLockToken)]) -> Unit
   (let ([h (field tok raw)])
@@ -128,7 +129,7 @@
   (unsafe
     (let ([h (field mu raw)])
       (bedrock_mutex_lock h)
-      (let ([_tok (MutexLockToken h)]
+      (let ([_tok (MutexLockToken h (null-ptr u8))]
             [s    (slice-from-raw-parts (field mu val) 1)])
         (let-view #:mut ([r (slice-at s 0)])
           (yield r))))))
@@ -138,7 +139,7 @@
   (unsafe
     (let ([h (field mu raw)])
       (bedrock_mutex_lock h)
-      (let ([t (MutexLockToken h)]
+      (let ([t (MutexLockToken h (null-ptr u8))]
             [s (slice-from-raw-parts (field mu val) 1)])
         (let-view #:mut ([r (slice-at s 0)])
           (yield r t))))))
@@ -149,7 +150,7 @@
   (unsafe
     (let ([h (field mu raw)])
       (bedrock_mutex_lock h)
-      (let ([_tok (MutexLockToken h)]
+      (let ([_tok (MutexLockToken h (null-ptr u8))]
             [s    (slice-from-raw-parts (field mu val) 1)])
         (let-view #:mut ([r (slice-at s 0)])
           (f r))))))
@@ -160,7 +161,7 @@
   (unsafe
     (let ([h (field mu raw)])
       (bedrock_mutex_lock h)
-      (let ([t (MutexLockToken h)]
+      (let ([t (MutexLockToken h (null-ptr u8))]
             [s (slice-from-raw-parts (field mu val) 1)])
         (let-view #:mut ([r (slice-at s 0)])
           (f r t))))))
@@ -173,7 +174,7 @@
     (let ([h (field mu raw)])
       (if (= (bedrock_mutex_trylock h) 0)
           default
-          (let ([_tok (MutexLockToken h)]
+          (let ([_tok (MutexLockToken h (null-ptr u8))]
                 [s    (slice-from-raw-parts (field mu val) 1)])
             (let-view #:mut ([r (slice-at s 0)])
               (f r)))))))
@@ -403,9 +404,10 @@
 ;; RwLock<T> — Multi-reader / exclusive-writer OS read-write lock
 ;; ============================================================================
 
-;; RAII unlock guard — NOT `#:send`, private constructor.
+;; RAII unlock guard — NOT `#:send` (enforced by raw `(Ptr u8)` marker field), private constructor.
 (define-struct RwLockToken #:layout c #:drop rwlock-token-drop
-  [raw : i64])
+  [raw      : i64]
+  [not-send : (Ptr u8)])
 
 (define-fn (rwlock-token-drop [tok : (Mut RwLockToken)]) -> Unit
   (let ([h (field tok raw)])
@@ -441,7 +443,7 @@
   (unsafe
     (let ([h (field rw raw)])
       (bedrock_rwlock_rdlock h)
-      (let ([_tok (RwLockToken h)]
+      (let ([_tok (RwLockToken h (null-ptr u8))]
             [s    (slice-from-raw-parts (field rw val) 1)])
         (let-view ([r (slice-at s 0)])
           (yield r))))))
@@ -451,7 +453,7 @@
   (unsafe
     (let ([h (field rw raw)])
       (bedrock_rwlock_wrlock h)
-      (let ([_tok (RwLockToken h)]
+      (let ([_tok (RwLockToken h (null-ptr u8))]
             [s    (slice-from-raw-parts (field rw val) 1)])
         (let-view #:mut ([r (slice-at s 0)])
           (yield r))))))
@@ -462,7 +464,7 @@
   (unsafe
     (let ([h (field rw raw)])
       (bedrock_rwlock_rdlock h)
-      (let ([_tok (RwLockToken h)]
+      (let ([_tok (RwLockToken h (null-ptr u8))]
             [s    (slice-from-raw-parts (field rw val) 1)])
         (let-view ([r (slice-at s 0)])
           (f r))))))
@@ -473,7 +475,7 @@
   (unsafe
     (let ([h (field rw raw)])
       (bedrock_rwlock_wrlock h)
-      (let ([_tok (RwLockToken h)]
+      (let ([_tok (RwLockToken h (null-ptr u8))]
             [s    (slice-from-raw-parts (field rw val) 1)])
         (let-view #:mut ([r (slice-at s 0)])
           (f r))))))
@@ -486,7 +488,7 @@
     (let ([h (field rw raw)])
       (if (= (bedrock_rwlock_tryrdlock h) 0)
           default
-          (let ([_tok (RwLockToken h)]
+          (let ([_tok (RwLockToken h (null-ptr u8))]
                 [s    (slice-from-raw-parts (field rw val) 1)])
             (let-view ([r (slice-at s 0)])
               (f r)))))))
@@ -499,7 +501,7 @@
     (let ([h (field rw raw)])
       (if (= (bedrock_rwlock_trywrlock h) 0)
           default
-          (let ([_tok (RwLockToken h)]
+          (let ([_tok (RwLockToken h (null-ptr u8))]
                 [s    (slice-from-raw-parts (field rw val) 1)])
             (let-view #:mut ([r (slice-at s 0)])
               (f r)))))))

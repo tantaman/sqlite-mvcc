@@ -4,26 +4,27 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+use crate::kernel::name::Name;
 use crate::sexpr::Loc;
 
 // ============================================================================
 // Qualified references
 // ============================================================================
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct KRef {
-    pub mod_path: Option<String>,
-    pub name: String,
+    pub mod_path: Option<Name>,
+    pub name: Name,
 }
 
 impl KRef {
-    pub fn local(name: impl Into<String>) -> Self {
+    pub fn local(name: impl Into<Name>) -> Self {
         Self {
             mod_path: None,
             name: name.into(),
         }
     }
-    pub fn qualified(mod_path: impl Into<String>, name: impl Into<String>) -> Self {
+    pub fn qualified(mod_path: impl Into<Name>, name: impl Into<Name>) -> Self {
         Self {
             mod_path: Some(mod_path.into()),
             name: name.into(),
@@ -403,6 +404,29 @@ pub enum Mode {
     Mut,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FnQual {
+    pub no_suspend: bool,
+    pub send: bool,
+}
+
+impl FnQual {
+    pub const NONE: Self = Self {
+        no_suspend: false,
+        send: false,
+    };
+    #[allow(dead_code)]
+    pub const NO_SUSPEND: Self = Self {
+        no_suspend: true,
+        send: false,
+    };
+    #[allow(dead_code)]
+    pub const SEND: Self = Self {
+        no_suspend: false,
+        send: true,
+    };
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
     Int(u32, bool), // width (8/16/32/64), signed
@@ -425,8 +449,10 @@ pub enum Type {
     AtomicPtr(Box<Type>),
     MaybeUninit(Box<Type>),
     Actor(KRef),
-    Fn(Vec<KParam>, Box<Type>, bool), // params, ret, no_suspend
-    CFn(Vec<Type>, Box<Type>),        // nullable C-ABI function pointer: (CFn (T1 ...) -> R)
+    Fn(Vec<KParam>, Box<Type>, FnQual), // params, ret, qualifiers (no_suspend, send)
+    CFn(Vec<Type>, Box<Type>),          // nullable C-ABI function pointer: (CFn (T1 ...) -> R)
+    Ref(Box<Type>),                     // first-class returned/union-embedded shared borrow (Ref T)
+    Mut(Box<Type>),                     // first-class returned/union-embedded exclusive borrow (Mut T)
 }
 
 impl Type {
@@ -524,6 +550,8 @@ impl Type {
             Type::In(reg, e) => Type::In(reg.clone(), Box::new(e.subst_types(tenv))),
             Type::AtomicPtr(e) => Type::AtomicPtr(Box::new(e.subst_types(tenv))),
             Type::MaybeUninit(e) => Type::MaybeUninit(Box::new(e.subst_types(tenv))),
+            Type::Ref(e) => Type::Ref(Box::new(e.subst_types(tenv))),
+            Type::Mut(e) => Type::Mut(Box::new(e.subst_types(tenv))),
             Type::Fn(ps, ret, no_susp) => Type::Fn(
                 ps.iter()
                     .map(|p| KParam {
@@ -555,7 +583,9 @@ impl Type {
             | Type::Shared(e)
             | Type::In(_, e)
             | Type::AtomicPtr(e)
-            | Type::MaybeUninit(e) => e.collect_ix_names(out),
+            | Type::MaybeUninit(e)
+            | Type::Ref(e)
+            | Type::Mut(e) => e.collect_ix_names(out),
             Type::Struct(_, args) | Type::Union(_, args) => {
                 for a in args {
                     a.collect_ix_names(out);
@@ -599,6 +629,8 @@ impl Type {
             Type::In(r, e) => Type::In(r.clone(), Box::new(e.subst_ix(env))),
             Type::AtomicPtr(e) => Type::AtomicPtr(Box::new(e.subst_ix(env))),
             Type::MaybeUninit(e) => Type::MaybeUninit(Box::new(e.subst_ix(env))),
+            Type::Ref(e) => Type::Ref(Box::new(e.subst_ix(env))),
+            Type::Mut(e) => Type::Mut(Box::new(e.subst_ix(env))),
             Type::Fn(ps, ret, no_susp) => {
                 // Bound parameters shadow the caller's substitutions. Also
                 // freshen a binder if it would capture a substituted length.
@@ -668,6 +700,8 @@ impl Type {
             Type::Shared(e) => Type::Shared(Box::new(e.subst_regions(renv))),
             Type::AtomicPtr(e) => Type::AtomicPtr(Box::new(e.subst_regions(renv))),
             Type::MaybeUninit(e) => Type::MaybeUninit(Box::new(e.subst_regions(renv))),
+            Type::Ref(e) => Type::Ref(Box::new(e.subst_regions(renv))),
+            Type::Mut(e) => Type::Mut(Box::new(e.subst_regions(renv))),
             Type::Fn(ps, ret, no_susp) => Type::Fn(
                 ps.iter()
                     .map(|p| KParam {
@@ -697,7 +731,9 @@ impl Type {
             | Type::Box(e)
             | Type::Shared(e)
             | Type::AtomicPtr(e)
-            | Type::MaybeUninit(e) => e.mentions_region(reg),
+            | Type::MaybeUninit(e)
+            | Type::Ref(e)
+            | Type::Mut(e) => e.mentions_region(reg),
             Type::Struct(_, args) | Type::Union(_, args) => {
                 args.iter().any(|a| a.mentions_region(reg))
             }
@@ -742,8 +778,15 @@ impl fmt::Display for Type {
             Type::AtomicPtr(e) => write!(f, "(AtomicPtr {})", e),
             Type::MaybeUninit(e) => write!(f, "(MaybeUninit {})", e),
             Type::Actor(r) => write!(f, "(Actor {})", r.name),
-            Type::Fn(ps, ret, no_susp) => {
-                write!(f, "(Fn{} (", if *no_susp { " #:no-suspend" } else { "" })?;
+            Type::Fn(ps, ret, qual) => {
+                write!(f, "(Fn")?;
+                if qual.no_suspend {
+                    write!(f, " #:no-suspend")?;
+                }
+                if qual.send {
+                    write!(f, " #:send")?;
+                }
+                write!(f, " (")?;
                 for (i, p) in ps.iter().enumerate() {
                     if i > 0 {
                         write!(f, " ")?;
@@ -762,6 +805,8 @@ impl fmt::Display for Type {
                 }
                 write!(f, ") -> {})", ret)
             }
+            Type::Ref(e) => write!(f, "(Ref {})", e),
+            Type::Mut(e) => write!(f, "(Mut {})", e),
         }
     }
 }
@@ -821,6 +866,7 @@ pub struct FnAttrs {
     pub cold: bool,
     pub target: Vec<String>,
     pub cc: CallConv,
+    pub no_suspend: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -839,6 +885,7 @@ pub struct DStruct {
     pub forall: Vec<String>,
     pub layout: StructLayoutKind,
     pub drop_fn: Option<KRef>,
+    pub linear: bool,
     pub fields: Vec<KField>,
     pub invariant: Option<Ip>,
     pub send: bool,
@@ -882,6 +929,7 @@ pub struct DUnion {
 pub struct DEffect {
     pub name: String,
     pub kind: EffectKind,
+    pub is_taint: bool,
     pub params: Vec<KParam>,
     pub ret_ty: Type,
     pub requires: Vec<Ip>,
@@ -931,10 +979,12 @@ pub struct DDispatchTable {
 pub struct DFn {
     pub name: String,
     pub forall: Vec<String>,
+    pub send_tyvars: Vec<String>,
     pub regions: Vec<String>,
     pub ghosts: Vec<KGhost>,
     pub params: Vec<KParam>,
     pub ret_ty: Type,
+    pub borrow_from: Option<Vec<String>>,
     pub requires: Vec<Ip>,
     pub ensures: Vec<Ip>,
     pub effects: Vec<KRef>,
@@ -950,12 +1000,12 @@ impl DFn {
         if last.name != "yield" || last.mode != Mode::Owned {
             return None;
         }
-        let Type::Fn(ref yps, ref rty, no_suspend) = last.ty else {
+        let Type::Fn(ref yps, ref rty, qual) = last.ty else {
             return None;
         };
         if let Type::Var(ref rv) = **rty {
             if rv.starts_with("__view_R") && self.ret_ty == **rty {
-                return Some((&self.params[..self.params.len() - 1], yps.as_slice(), no_suspend));
+                return Some((&self.params[..self.params.len() - 1], yps.as_slice(), qual.no_suspend));
             }
         }
         None
@@ -994,6 +1044,9 @@ pub struct DImportC {
 #[derive(Clone, Debug)]
 pub struct DTest {
     pub name: String,
+    pub prop_param: Option<KParam>,
+    pub max_allocs: Option<u64>,
+    pub max_bytes: Option<u64>,
     pub body: Expr,
     pub loc: Loc,
 }
@@ -1004,6 +1057,7 @@ pub struct DActorOn {
     pub params: Vec<KParam>,
     pub ret_ty: Type,
     pub effects: Vec<KRef>,
+    pub no_suspend: bool,
     pub body: Expr,
     pub loc: Loc,
 }
@@ -1330,6 +1384,33 @@ pub enum ExprKind {
         global_ref: KRef,
         val: Box<Expr>,
     },
+    /// Safe defining-module struct destructuring (`(destruct-struct (S f1 f2 ...) expr body ...)`).
+    DestructStruct {
+        struct_ref: KRef,
+        type_args: Vec<Type>,
+        fields: Vec<String>,
+        field_types: Vec<Type>,
+        target: Box<Expr>,
+        body: Box<Expr>,
+        drops: Vec<KDrop>,
+    },
+    /// Parse-only `(let-else [#:ref|#:mut] ([pat expr]) else-expr body ...)`.
+    /// Desugared by `elaborate.rs` into canonical `ExprKind::Match` after checking `else_br : Never`.
+    LetElse {
+        target: Box<Expr>,
+        target_mode: Mode,
+        tag: String,
+        vars: Vec<String>,
+        body: Box<Expr>,
+        else_br: Box<Expr>,
+    },
+    /// Parse-only `(try? expr)`. Desugared by `elaborate.rs` into `ExprKind::Match` with early `return`.
+    Try(Box<Expr>),
+    /// Parse-only `(try-or expr AbortEff)`. Desugared by `elaborate.rs` into `ExprKind::Match` with `perform`.
+    TryOr {
+        expr: Box<Expr>,
+        eff_ref: KRef,
+    },
 }
 
 // ============================================================================
@@ -1542,4 +1623,9 @@ pub struct ModuleArtifact {
     pub checked_obls: Vec<Obligation>,
     pub audits: Vec<AuditEntry>,
     pub solver_version: Option<String>,
+    /// Functions / C exports in this module inferred to transitively suspend
+    /// (maps local fn name -> kind `"Suspend"` or `"SuspendWait"`).
+    pub may_suspend_fns: std::collections::HashMap<String, String>,
+    /// Functions in this module inferred to transitively perform actor `Suspend` / `actor-ask!`.
+    pub may_actor_suspend_fns: std::collections::HashSet<String>,
 }

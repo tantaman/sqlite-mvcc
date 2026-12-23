@@ -5,6 +5,8 @@
   (deps bedrock/std)
   (cone-excludes sqlite/s3 sqlite/json sqlite/format sqlite/grammar sqlite/storage sqlite/search sqlite/ext sqlite/runtime sqlite/sql-core sqlite/sql-rows sqlite/sql-search sqlite/sql-plan sqlite/sql-exec sqlite/sql-write sqlite/sql-branch sqlite/sql-repl sqlite/rt sqlite/ext-abi sqlite daemon)
   (unsafe none)
+  (effects none)
+  (import-c none)
   (exports
     (from "bytes.rkt"
       Bytes bytes-empty bytes-with-cap bytes-zeroed bytes-from-slice bytes-from-u8

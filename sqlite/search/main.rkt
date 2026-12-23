@@ -5,6 +5,8 @@
   (deps bedrock/std sqlite/common sqlite/storage)
   (cone-excludes sqlite/s3 sqlite/json sqlite/grammar sqlite/ext sqlite/runtime sqlite/sql-core sqlite/sql-rows sqlite/sql-search sqlite/sql-plan sqlite/sql-exec sqlite/sql-write sqlite/sql-branch sqlite/sql-repl sqlite/rt sqlite/ext-abi sqlite daemon)
   (unsafe none)
+  (effects (allow Conflict KEmitKeySpan KEmitKv KTrackRange TableNotFound))
+  (import-c none)
   (exports
     (from "fts.rkt"
       FTS_STEM_NONE FTS_STEM_PORTER FTS_STEM_CODE FtsDocTerm (opaque FtsDocPostings)

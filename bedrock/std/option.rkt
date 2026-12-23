@@ -16,7 +16,9 @@
          option-map
          option-and-then
          option-with-ref
-         option-with-mut)
+         option-with-mut
+         option-as-ref
+         option-as-mut)
 
 (define-union Option #:forall (T)
   (None)
@@ -73,3 +75,17 @@
   (match opt
     [(Some v) (f v)]
     [(None) default]))
+
+(define-fn (option-as-ref #:forall (T) [opt : (Ref (Option T))]) -> (Option (Ref T))
+  #:from (opt)
+  #:inline always
+  (match opt
+    [(Some v) (Some v)]
+    [(None) (None)]))
+
+(define-fn (option-as-mut #:forall (T) [opt : (Mut (Option T))]) -> (Option (Mut T))
+  #:from (opt)
+  #:inline always
+  (match opt
+    [(Some v) (Some v)]
+    [(None) (None)]))

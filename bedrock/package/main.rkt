@@ -41,6 +41,10 @@
          deps
          cone-excludes
          unsafe
+         effects
+         import-c
+         grant
+         via
          none
          any
          allow
@@ -63,7 +67,7 @@
          ...)]))
 
 (define-pkg-stubs
-  package description kind deps cone-excludes unsafe none any allow
+  package description kind deps cone-excludes unsafe effects import-c grant via none any allow
   root abi-root exports from entry opaque rename-out)
 
 (begin-for-syntax

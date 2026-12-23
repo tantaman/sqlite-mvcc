@@ -3,10 +3,18 @@
 mod abi;
 mod cache;
 mod codedb;
+mod diag;
 mod expand;
+mod fmt;
+mod inspect;
+mod json;
 mod kernel;
+mod lint;
+mod lsp;
+mod macros;
 mod mvcc_ffi;
 mod package;
+mod prop_runner;
 mod sexpr;
 mod sha256;
 mod target;
@@ -23,19 +31,23 @@ use crate::cache::{
     cached_clang_version, compile_objects_parallel, hash_c_file_with_includes, object_cache_key,
     resolve_cache_dir, CompileJob, CompileSource,
 };
+use crate::kernel::check_cache::CheckSession;
 use crate::kernel::runtime::{emit_all_c_runtime_source, is_runtime_symbol};
+use crate::kernel::smt::SmtStats;
 use crate::target::{find_clang, find_exe, resolve_target, BuildTarget};
 
 #[derive(Default)]
 struct BuildArgs {
     cmd: String,
     entry: PathBuf,
+    entries: Vec<PathBuf>,
     output: Option<PathBuf>,
     emit_ll: Option<PathBuf>,
     emit_h: Option<PathBuf>,
     audit: Option<PathBuf>,
     extra_c: Vec<PathBuf>,
     shared: bool,
+    exe: bool,
     dev: bool,
     opt_level: Option<String>,
     whole_program: bool,
@@ -66,21 +78,41 @@ struct BuildArgs {
     sexpr_out: bool,
     test_mode: String,
     test_filter: Option<String>,
+    test_all: bool,
+    dry_run: bool,
+    verbose: bool,
     quiet: bool,
     interp_batch: bool,
     list_spec_fns: bool,
+    importers: Importers,
     emit_cgus_dir: Option<PathBuf>,
     emit_rt_syms: Option<PathBuf>,
     max_fns_per_cgu: Option<usize>,
     inline_small_limit: Option<usize>,
     runtime_syms: Option<Vec<String>>,
+    json: bool,
+    prop_seed: Option<u64>,
+    prop_seeds: Option<u64>,
+    prop_fuzz: Option<prop_runner::PropFuzzMode>,
+    prop_replay: Option<prop_runner::PropReplay>,
+    prop_trace: bool,
+}
+
+/// Which importers of the checked module `check` goes on to check.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Importers {
+    /// Those that last passed against an interface that has since changed.
+    #[default]
+    Affected,
+    All,
+    None,
 }
 
 fn print_usage(subcmd: Option<&str>) {
     match subcmd {
         Some("build") => {
             println!("Usage: lang-maker build <entry.rkt> -o <out> [options]");
-            println!("  --emit-ll <f> --emit-h <f> --audit <f> --shared --checked");
+            println!("  --emit-ll <f> --emit-h <f> --audit <f> --shared --exe --checked");
             println!("  --unknown=error|trap -O0|-O1|-O2|-O3|-Os|-Oz --dev --whole-program");
             println!("  --external-runtime --lto[=thin|full|off] --no-cache -j <N> -g");
             println!("  --sanitize=thread|address --rlimit <N> --profile --extra-c <f>");
@@ -89,7 +121,12 @@ fn print_usage(subcmd: Option<&str>) {
             println!("  --pgo-generate[=<dir>] --pgo-use <profdata>");
         }
         Some("check") => {
-            println!("Usage: lang-maker check <entry.rkt> [--target native|wasm32|wasm64|<triple>] [--rlimit <N>] [--unknown=error|trap] [--no-cache]");
+            println!("Usage: lang-maker check <entry.rkt> [--target native|wasm32|wasm64|<triple>] [--rlimit <N>] [--unknown=error|trap] [--importers|--no-importers] [--profile] [--no-cache]");
+            println!("  Skips modules that have not changed since they last passed. If the interface of a");
+            println!("  module changed, also checks the modules that passed with the old one.");
+            println!("  --importers     check every module in the repository that uses <entry.rkt>");
+            println!("  --no-importers  check only <entry.rkt> and what it imports");
+            println!("  --no-cache      check everything from scratch, and keep no results");
         }
         Some("audit") => {
             println!("Usage: lang-maker audit <entry.rkt> [--audit <f>]");
@@ -107,13 +144,34 @@ fn print_usage(subcmd: Option<&str>) {
             println!("Usage: bedrockc interp <entry.rkt> --fn <name> [--arg <v> ...] [--checked] [--target <t>] [--rlimit <N>] [--unknown=error|trap] [--step-limit <N>] [--sexpr] [--no-cache]");
         }
         Some("test") => {
-            println!("Usage: lang-maker test <entry.rkt> [--mode native|interp|both] [--checked] [--sanitize=thread|address] [--filter <substr>] [--extra-c <f>] [--rlimit <N>] [--unknown=error|trap] [--no-cache] [--quiet]");
+            println!("Usage: lang-maker test <entry.rkt>... [--mode native|interp|both] [--all] [--dry-run] [--verbose|-v] [--checked] [--sanitize=thread|address] [--filter <substr>] [--extra-c <f>] [--rlimit <N>] [--unknown=error|trap] [--no-cache] [--quiet]");
+            println!("  Property testing options:");
+            println!("    --seed <u64>                  deterministic root seed (decimal or 0xHEX)");
+            println!("    --seeds <N>                   random trials per property test (default: 100)");
+            println!("    --fuzz <Ns|N>                 time-bounded (e.g. 2s) or iteration-bounded fuzz loop");
+            println!("    --replay <seed:HEX|tape:HEX>  replay a failing seed or shrunk choice tape");
+            println!("    --trace                       print each choice drawn on replay or minimal counterexample");
         }
         Some("metadata") => {
             println!("Usage: lang-maker metadata [--json] [--check] [--root <dir>]");
         }
+        Some("fmt") => {
+            println!("Usage: bedrockc fmt [--check] [--stdout] [--width N] [--json] <file|dir>...");
+        }
+        Some("show") => {
+            println!("Usage: bedrockc show <file.rkt> [<symbol>] [--layout] [--proofs] [--calls] [--json]");
+        }
+        Some("map") => {
+            println!("Usage: bedrockc map [<dir|entry.rkt>] [--deps] [--symbols] [--unsafe] [--json]");
+        }
+        Some("lint") => {
+            println!("Usage: bedrockc lint <file.rkt|dir> [--json] [--deny-warnings]");
+        }
+        Some("lsp") => {
+            println!("Usage: bedrockc lsp");
+        }
         _ => {
-            println!("Usage: bedrockc <build|check|audit|profile|test|interp|codedb|metadata|emit-runtime|emit-artifact> [args...]");
+            println!("Usage: bedrockc <build|check|audit|profile|test|interp|fmt|show|map|lint|lsp|codedb|metadata|emit-runtime|emit-artifact> [args...]");
         }
     }
 }
@@ -261,6 +319,8 @@ fn parse_cli() -> Result<Option<BuildArgs>, String> {
             a.extra_c.push(PathBuf::from(next(&mut i, arg)?));
         } else if arg == "--shared" {
             a.shared = true;
+        } else if arg == "--exe" {
+            a.exe = true;
         } else if arg == "--dev" {
             a.dev = true;
         } else if arg == "-O" || arg == "--opt" {
@@ -415,12 +475,42 @@ fn parse_cli() -> Result<Option<BuildArgs>, String> {
             }
         } else if arg == "--filter" {
             a.test_filter = Some(next(&mut i, arg)?);
+        } else if arg == "--seed" {
+            let v = next(&mut i, arg)?;
+            a.prop_seed = Some(prop_runner::parse_u64_dec_or_hex(&v, "--seed")?);
+        } else if arg == "--seeds" {
+            let v = next(&mut i, arg)?;
+            let n = prop_runner::parse_u64_dec_or_hex(&v, "--seeds")?;
+            if n == 0 {
+                return Err("--seeds expects a positive integer".to_string());
+            }
+            a.prop_seeds = Some(n);
+        } else if arg == "--fuzz" {
+            let v = next(&mut i, arg)?;
+            a.prop_fuzz = Some(prop_runner::parse_fuzz_mode(&v)?);
+        } else if arg == "--replay" {
+            let v = next(&mut i, arg)?;
+            a.prop_replay = Some(prop_runner::parse_replay_spec(&v)?);
+        } else if arg == "--trace" {
+            a.prop_trace = true;
+        } else if arg == "--all" {
+            a.test_all = true;
+        } else if arg == "--dry-run" {
+            a.dry_run = true;
+        } else if arg == "--verbose" || arg == "-v" {
+            a.verbose = true;
         } else if arg == "--quiet" || arg == "-q" {
             a.quiet = true;
+        } else if arg == "--json" {
+            a.json = true;
         } else if arg == "--batch" {
             a.interp_batch = true;
         } else if arg == "--list-spec-fns" {
             a.list_spec_fns = true;
+        } else if arg == "--importers" {
+            a.importers = Importers::All;
+        } else if arg == "--no-importers" {
+            a.importers = Importers::None;
         } else if arg == "--emit-cgus-dir" {
             a.emit_cgus_dir = Some(PathBuf::from(next(&mut i, arg)?));
         } else if arg == "--emit-rt-syms" {
@@ -481,6 +571,11 @@ fn parse_cli() -> Result<Option<BuildArgs>, String> {
     if positional.is_empty() {
         return Err("missing input source file".to_string());
     }
+    if a.cmd == "test" {
+        a.entries = positional.iter().map(PathBuf::from).collect();
+        a.entry = a.entries[0].clone();
+        return Ok(Some(a));
+    }
     if positional.len() > 1 {
         return Err(format!(
             "expected 1 input source file, got {} ({:?})",
@@ -489,6 +584,7 @@ fn parse_cli() -> Result<Option<BuildArgs>, String> {
         ));
     }
     a.entry = PathBuf::from(&positional[0]);
+    a.entries.push(a.entry.clone());
     Ok(Some(a))
 }
 
@@ -551,10 +647,19 @@ fn validate_build_flags(a: &BuildArgs, tgt: &BuildTarget) -> Result<(), String> 
     if a.pgo_generate.is_some() && a.pgo_use.is_some() {
         return Err("cannot combine --pgo-generate and --pgo-use".to_string());
     }
+    if a.shared && a.exe {
+        return Err("cannot combine --shared and --exe".to_string());
+    }
     if tgt.wasm {
         if a.shared {
             return Err(format!(
                 "--shared is not supported for {}; use -o <file>.wasm to link a module",
+                tgt.name
+            ));
+        }
+        if a.exe {
+            return Err(format!(
+                "--exe is not supported for {}; use -o <file>.wasm to link a module",
                 tgt.name
             ));
         }
@@ -651,9 +756,19 @@ fn link_native_output(
     has_external_c_imports: bool,
 ) -> Result<(), String> {
     let out_str = out_full.to_string_lossy().to_string();
-    let archive_out = !a.shared && out_str.ends_with(".a");
+    let archive_out = !a.shared && !a.exe && out_str.ends_with(".a");
 
-    if a.shared {
+    if a.exe {
+        let mut args = base_flags.to_vec();
+        for p in obj_paths {
+            args.push(p.to_string_lossy().to_string());
+        }
+        args.push("-lpthread".to_string());
+        args.push("-lm".to_string());
+        args.push("-o".to_string());
+        args.push(out_str);
+        run_tool(clang, &args)
+    } else if a.shared {
         let mut args = base_flags.to_vec();
         args.push("-shared".to_string());
         args.push("-fPIC".to_string());
@@ -811,13 +926,34 @@ fn run_abi_command(a: &BuildArgs) -> Result<(), String> {
     let parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
 
     if a.cmd == "check" {
-        println!(
-            "OK: {} (bedrockc ABI, {} fns, {} structs, {:.2} ms)",
-            a.entry.display(),
-            prog.fns.len(),
-            prog.structs.len(),
-            parse_ms
-        );
+        if a.json {
+            let out = crate::json::Json::obj(vec![
+                ("ok", crate::json::Json::Bool(true)),
+                ("entry", crate::json::Json::str(a.entry.display().to_string())),
+                ("modules", crate::json::Json::Int(prog.units_order.len() as i64)),
+                (
+                    "obligations",
+                    crate::json::Json::obj(vec![
+                        ("total", crate::json::Json::Int(0)),
+                        ("tier1", crate::json::Json::Int(0)),
+                        ("cache", crate::json::Json::Int(0)),
+                        ("z3", crate::json::Json::Int(0)),
+                        ("trapped", crate::json::Json::Int(0)),
+                        ("rlimit", crate::json::Json::Int(0)),
+                    ]),
+                ),
+                ("diagnostics", crate::json::Json::arr(Vec::new())),
+            ]);
+            println!("{}", out);
+        } else {
+            println!(
+                "OK: {} (bedrockc ABI, {} fns, {} structs, {:.2} ms)",
+                a.entry.display(),
+                prog.fns.len(),
+                prog.structs.len(),
+                parse_ms
+            );
+        }
         return Ok(());
     }
 
@@ -1017,15 +1153,26 @@ fn run_abi_command(a: &BuildArgs) -> Result<(), String> {
     let clang_ms = t_clang.elapsed().as_secs_f64() * 1000.0;
     let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
-    println!(
-        "Built {} (bedrockc ABI, {} fns, {} CGUs, cache: {} hits / {} compiled, {:.1} ms)",
-        out_path.display(),
-        prog.fns.len(),
-        jobs.len(),
-        hits,
-        misses,
-        total_ms
-    );
+    if a.json {
+        let out = crate::json::Json::obj(vec![
+            ("ok", crate::json::Json::Bool(true)),
+            ("output", crate::json::Json::str(out_path.display().to_string())),
+            ("fns", crate::json::Json::Int(prog.fns.len() as i64)),
+            ("cgus", crate::json::Json::Int(jobs.len() as i64)),
+            ("diagnostics", crate::json::Json::arr(Vec::new())),
+        ]);
+        println!("{}", out);
+    } else {
+        println!(
+            "Built {} (bedrockc ABI, {} fns, {} CGUs, cache: {} hits / {} compiled, {:.1} ms)",
+            out_path.display(),
+            prog.fns.len(),
+            jobs.len(),
+            hits,
+            misses,
+            total_ms
+        );
+    }
 
     if a.profile {
         println!("\nbedrockc Profile: {}", a.entry.display());
@@ -1070,7 +1217,139 @@ fn resolve_proof_cache_dir(entry: &Path, enabled: bool) -> Option<PathBuf> {
     Some(root.join(".bedrock-proof-cache"))
 }
 
+fn print_check_timings(t: &crate::kernel::CheckTimings, spec_ms: f64) {
+    println!("  parse:       {:.2} ms", t.parse_ms);
+    println!("  elaborate:   {:.2} ms", t.elaborate_ms);
+    println!("  ownership:   {:.2} ms", t.ownership_ms);
+    println!("  effects:     {:.2} ms", t.effects_ms);
+    println!("  obligations: {:.2} ms", t.obligations_ms);
+    println!("  smt-check:   {:.2} ms", t.smt_ms);
+    println!("  specialize:  {:.2} ms", spec_ms);
+    if t.cached_modules > 0 || t.checked_modules > 0 {
+        println!(
+            "  modules:     {} checked, {} cached",
+            t.checked_modules, t.cached_modules
+        );
+    }
+}
+
+fn print_checked(
+    a: &BuildArgs,
+    modules: usize,
+    unchanged: usize,
+    spec_fns: usize,
+    smt: &SmtStats,
+    start: Instant,
+) {
+    if a.json {
+        let out = crate::json::Json::obj(vec![
+            ("ok", crate::json::Json::Bool(true)),
+            ("entry", crate::json::Json::str(a.entry.display().to_string())),
+            ("modules", crate::json::Json::Int(modules as i64)),
+            ("unchanged", crate::json::Json::Int(unchanged as i64)),
+            ("spec_fns", crate::json::Json::Int(spec_fns as i64)),
+            (
+                "obligations",
+                crate::json::Json::obj(vec![
+                    ("total", crate::json::Json::Int(smt.total as i64)),
+                    ("tier1", crate::json::Json::Int(smt.tier1_proven as i64)),
+                    ("cache", crate::json::Json::Int(smt.tier2_cache_hits as i64)),
+                    ("z3", crate::json::Json::Int(smt.tier3_z3_calls as i64)),
+                    ("trapped", crate::json::Json::Int(smt.trapped as i64)),
+                    ("rlimit", crate::json::Json::Int(smt.rlimit as i64)),
+                ]),
+            ),
+            (
+                "elapsed_ms",
+                crate::json::Json::Num(
+                    (start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+                ),
+            ),
+            ("diagnostics", crate::json::Json::arr(Vec::new())),
+        ]);
+        println!("{}", out);
+        return;
+    }
+    let unchanged = if unchanged > 0 { format!(" ({unchanged} unchanged)") } else { String::new() };
+    println!(
+        "Checked {} (bedrockc, {} modules{}, {} spec fns, {} obls: {} T1 / {} cache / {} Z3 / trapped: {}, {:.1} ms)",
+        a.entry.display(),
+        modules,
+        unchanged,
+        spec_fns,
+        smt.total,
+        smt.tier1_proven,
+        smt.tier2_cache_hits,
+        smt.tier3_z3_calls,
+        smt.trapped,
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+}
+
+/// Check the modules that use the entry, and say what that found. Fails if any of them does.
+fn check_importers(a: &BuildArgs, session: &mut CheckSession) -> Result<(), String> {
+    if a.importers == Importers::None {
+        return Ok(());
+    }
+    let start = Instant::now();
+    let report = session.check_importers(a.importers == Importers::All);
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let list = |paths: Vec<&String>| {
+        let shown = paths.iter().take(5).map(|p| {
+            Path::new(p).strip_prefix(&cwd).unwrap_or(Path::new(p)).display().to_string()
+        });
+        let mut shown = shown.collect::<Vec<_>>().join(", ");
+        if paths.len() > 5 {
+            shown += &format!(" and {} more", paths.len() - 5);
+        }
+        shown
+    };
+    let changed = list(report.changed.iter().collect());
+    let unknown = if report.unknown > 0 {
+        format!(
+            "\n  {} modules that use it have never passed a check here, so they were not checked; --importers checks them",
+            report.unknown
+        )
+    } else {
+        String::new()
+    };
+    if report.failures.is_empty() {
+        if !a.json {
+            if a.importers == Importers::All && report.passed == 0 {
+                println!("  No module in the repository uses it");
+            }
+            if !changed.is_empty() {
+                println!("  Interface changed: {changed}{unknown}");
+            }
+            if report.passed > 0 {
+                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                println!("  {} modules that use it pass too ({ms:.1} ms)", report.passed);
+            }
+        }
+        return Ok(());
+    }
+    let errors: Vec<&str> = report.failures.iter().map(|(_, e)| e.trim_end()).collect();
+    let mut summary = format!(
+        "{} passes, but {} of the modules that use it {} not: {}",
+        a.entry.display(),
+        errors.len(),
+        if errors.len() == 1 { "does" } else { "do" },
+        list(report.failures.iter().map(|(p, _)| p).collect()),
+    );
+    if !changed.is_empty() {
+        summary += &format!("\n  Interface changed: {changed}{unknown}");
+    }
+    if report.passed > 0 {
+        summary += &format!("\n  {} others pass", report.passed);
+    }
+    if report.blocked > 0 {
+        summary += &format!("\n  {} not checked because they import one that fails", report.blocked);
+    }
+    Err(format!("{}\n{}", errors.join("\n"), summary))
+}
+
 fn run_kernel_command(a: &BuildArgs) -> Result<(), String> {
+    use crate::kernel::check_cache::{CheckReport, EntryCheck, ProgramSettings};
     use crate::kernel::llvm_emit::{emit_core_prog_llvm, LlvmEmitOptions};
     use crate::kernel::lower::{lower_to_core_ir, LowerOptions};
     use crate::kernel::runtime::{emit_c_runtime_source, generate_audit_report, generate_c_header};
@@ -1091,30 +1370,79 @@ fn run_kernel_command(a: &BuildArgs) -> Result<(), String> {
         rlimit,
     };
 
-    let (entry_mod_path, arts, ctimings) = if a.cache {
-        if let Ok(proof_db_uri) = std::env::var("BEDROCK_PROOF_DB") {
-            let trimmed = proof_db_uri.trim();
-            if !trimmed.is_empty() {
-                let pdb = crate::codedb::open_shared_proof_db(trimmed)?;
-                let mut store = crate::codedb::load_proof_store_from_db(&pdb, false)?;
-                let empty = std::collections::HashMap::new();
-                let (ep, _mods, arts, ct) = crate::kernel::check_program_full(
-                    &a.entry,
-                    &empty,
-                    &check_opts,
-                    Some(&mut store),
-                )?;
-                let _ = crate::codedb::flush_proof_store_to_db(&pdb, &store);
-                (ep, arts, ct)
+    let uses_proof_db = std::env::var("BEDROCK_PROOF_DB").is_ok_and(|v| !v.trim().is_empty());
+    let mut session = None;
+    if a.cmd == "check" && a.cache && !a.list_spec_fns && !uses_proof_db {
+        let program = ProgramSettings {
+            pointer_size: tgt.pointer_size,
+            checked: a.checked,
+            max_specializations: a.max_specializations,
+            unlimited_specializations: a.unlimited_specializations,
+        };
+        session = CheckSession::new(&a.entry, &check_opts, program);
+    }
+    let mut session_artifacts = None;
+    if let Some(s) = &mut session {
+        match s.check_entry()? {
+            EntryCheck::Passed(report) => {
+                let CheckReport { modules, unchanged, spec_fns, stats } = report;
+                if a.json {
+                    check_importers(a, s)?;
+                    print_checked(a, modules, unchanged, spec_fns, &stats, t_total);
+                    return Ok(());
+                }
+                print_checked(a, modules, unchanged, spec_fns, &stats, t_total);
+                if a.profile {
+                    println!("Phase Timings:");
+                    print_check_timings(&s.timings, 0.0);
+                }
+                return check_importers(a, s);
+            }
+            EntryCheck::NeedsWholeProgram => {
+                if let Some((ep, arts, unchanged)) = s.take_artifacts() {
+                    session_artifacts = Some((ep, arts, unchanged, s.timings.clone()));
+                }
+            }
+            EntryCheck::Unsupported => session = None,
+        }
+    }
+
+    let (entry_mod_path, arts, ctimings, unchanged_count) =
+        if let Some((ep, arts, unchanged, ct)) = session_artifacts {
+            (ep, arts, ct, unchanged)
+        } else if a.cache {
+            if let Ok(proof_db_uri) = std::env::var("BEDROCK_PROOF_DB") {
+                let trimmed = proof_db_uri.trim();
+                if !trimmed.is_empty() {
+                    let pdb = crate::codedb::open_shared_proof_db(trimmed)?;
+                    let mut store = crate::codedb::load_proof_store_from_db(&pdb, false)?;
+                    let (ep, arts, ct) = crate::kernel::check_program_with_store(
+                        &a.entry,
+                        &check_opts,
+                        Some(&mut store),
+                    )?;
+                    let _ = crate::codedb::flush_proof_store_to_db(&pdb, &store);
+                    let unchanged = ct.cached_modules;
+                    (ep, arts, ct, unchanged)
+                } else {
+                    let (ep, arts, ct) = check_program(&a.entry, &check_opts)?;
+                    let unchanged = ct.cached_modules;
+                    (ep, arts, ct, unchanged)
+                }
             } else {
-                check_program(&a.entry, &check_opts)?
+                let (ep, arts, ct) = check_program(&a.entry, &check_opts)?;
+                let unchanged = ct.cached_modules;
+                (ep, arts, ct, unchanged)
             }
         } else {
-            check_program(&a.entry, &check_opts)?
-        }
-    } else {
-        check_program(&a.entry, &check_opts)?
-    };
+            let (ep, arts, ct) = check_program(&a.entry, &check_opts)?;
+            let unchanged = ct.cached_modules;
+            (ep, arts, ct, unchanged)
+        };
+
+    // The process exits soon after this function returns, so don't spend a second or more
+    // freeing the whole program's trees one node at a time.
+    let arts = std::mem::ManuallyDrop::new(arts);
 
     // Always run specialization so `check` ALSO verifies deferred `sizeof` obligations
     // (target pointer size!), polymorphic recursion, and whole-program `with-epoch` safety!
@@ -1130,12 +1458,13 @@ fn run_kernel_command(a: &BuildArgs) -> Result<(), String> {
         a.max_specializations,
         a.unlimited_specializations,
     )?;
+    let spec_prog = std::mem::ManuallyDrop::new(spec_prog);
     let spec_ms = t_spec.elapsed().as_secs_f64() * 1000.0;
     let mut all_smt = ctimings.smt_stats.clone();
     all_smt.merge(&def_stats);
 
     let mut trapped_obls = Vec::new();
-    for art in &arts {
+    for art in arts.iter() {
         for o in &art.checked_obls {
             if o.outcome == crate::kernel::ast::ObligationOutcome::Trapped {
                 trapped_obls.push(o.clone());
@@ -1151,19 +1480,23 @@ fn run_kernel_command(a: &BuildArgs) -> Result<(), String> {
             }
             return Ok(());
         }
-        let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
-        println!(
-            "Checked {} (bedrockc, {} modules, {} spec fns, {} obls: {} T1 / {} cache / {} Z3 / trapped: {}, {:.1} ms)",
-            a.entry.display(),
-            arts.len(),
-            spec_prog.fns.len(),
-            all_smt.total,
-            all_smt.tier1_proven,
-            all_smt.tier2_cache_hits,
-            all_smt.tier3_z3_calls,
-            all_smt.trapped,
-            total_ms
-        );
+        if a.json {
+            if let Some(s) = &mut session {
+                s.record_program(spec_prog.fns.len(), &def_stats);
+                check_importers(a, s)?;
+            }
+            print_checked(a, arts.len(), unchanged_count, spec_prog.fns.len(), &all_smt, t_total);
+            return Ok(());
+        }
+        print_checked(a, arts.len(), unchanged_count, spec_prog.fns.len(), &all_smt, t_total);
+        if a.profile {
+            println!("Phase Timings:");
+            print_check_timings(&ctimings, spec_ms);
+        }
+        if let Some(s) = &mut session {
+            s.record_program(spec_prog.fns.len(), &def_stats);
+            check_importers(a, s)?;
+        }
         return Ok(());
     }
 
@@ -1256,21 +1589,17 @@ fn run_kernel_command(a: &BuildArgs) -> Result<(), String> {
         println!("bedrockc Profile: {}", a.entry.display());
         println!("==============================================");
         println!("Phase Timings:");
-        println!("  parse:       {:.2} ms", ctimings.parse_ms);
-        println!("  elaborate:   {:.2} ms", ctimings.elaborate_ms);
-        println!("  ownership:   {:.2} ms", ctimings.ownership_ms);
-        println!("  effects:     {:.2} ms", ctimings.effects_ms);
-        println!("  obligations: {:.2} ms", ctimings.obligations_ms);
-        println!("  smt-check:   {:.2} ms", ctimings.smt_ms);
-        println!("  specialize:  {:.2} ms", spec_ms);
+        print_check_timings(&ctimings, spec_ms);
         println!("  lower:       {:.2} ms", lower_ms);
         println!("  llvm-emit:   {:.2} ms", emit_ms);
         println!("  total:       {:.2} ms", total_ms);
         println!();
         println!("Program Scale:");
         println!(
-            "  modules: {} | spec fns: {} | core fns: {} | CGUs: {} | LLVM IR lines: {}",
+            "  modules: {} ({} checked, {} cached) | spec fns: {} | core fns: {} | CGUs: {} | LLVM IR lines: {}",
             arts.len(),
+            ctimings.checked_modules,
+            ctimings.cached_modules,
             spec_prog.fns.len(),
             core_prog.fns.len(),
             emitted.cgus.len(),
@@ -1457,6 +1786,28 @@ fn run_kernel_command(a: &BuildArgs) -> Result<(), String> {
     let clang_ms = t_clang.elapsed().as_secs_f64() * 1000.0;
     let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
+    if a.json {
+        let out = crate::json::Json::obj(vec![
+            ("ok", crate::json::Json::Bool(true)),
+            ("output", crate::json::Json::str(out_path.display().to_string())),
+            ("spec_fns", crate::json::Json::Int(spec_prog.fns.len() as i64)),
+            ("cgus", crate::json::Json::Int(emitted_cgu_count as i64)),
+            (
+                "obligations",
+                crate::json::Json::obj(vec![
+                    ("total", crate::json::Json::Int(all_smt.total as i64)),
+                    ("tier1", crate::json::Json::Int(all_smt.tier1_proven as i64)),
+                    ("cache", crate::json::Json::Int(all_smt.tier2_cache_hits as i64)),
+                    ("z3", crate::json::Json::Int(all_smt.tier3_z3_calls as i64)),
+                    ("trapped", crate::json::Json::Int(all_smt.trapped as i64)),
+                ]),
+            ),
+            ("diagnostics", crate::json::Json::arr(Vec::new())),
+        ]);
+        println!("{}", out);
+        return Ok(());
+    }
+
     println!(
         "Built {} (bedrockc, {} fns, {} CGUs, cache: {} hits / {} compiled, obls: {} T1 / {} cache / {} Z3, {:.1} ms)",
         out_path.display(),
@@ -1474,13 +1825,7 @@ fn run_kernel_command(a: &BuildArgs) -> Result<(), String> {
         println!("\nbedrockc Profile: {}", a.entry.display());
         println!("==============================================");
         println!("Phase Timings:");
-        println!("  parse:       {:.2} ms", ctimings.parse_ms);
-        println!("  elaborate:   {:.2} ms", ctimings.elaborate_ms);
-        println!("  ownership:   {:.2} ms", ctimings.ownership_ms);
-        println!("  effects:     {:.2} ms", ctimings.effects_ms);
-        println!("  obligations: {:.2} ms", ctimings.obligations_ms);
-        println!("  smt-check:   {:.2} ms", ctimings.smt_ms);
-        println!("  specialize:  {:.2} ms", spec_ms);
+        print_check_timings(&ctimings, spec_ms);
         println!("  lower:       {:.2} ms", lower_ms);
         println!("  llvm-emit:   {:.2} ms", emit_ms);
         println!("  clang+link:  {:.2} ms", clang_ms);
@@ -2070,19 +2415,89 @@ fn c_escape_str(s: &str) -> String {
     out
 }
 
+fn native_test_tags(a: &BuildArgs) -> String {
+    let mut tags = String::new();
+    if a.checked {
+        tags.push_str(", --checked");
+    }
+    if let Some(ref san) = a.sanitize {
+        tags.push_str(&format!(", --sanitize={}", san));
+    }
+    tags
+}
+
 fn run_test_command(a: &BuildArgs) -> Result<(), String> {
-    use crate::kernel::ast::{DExportC, Expr, ExprKind, FnAttrs, ObligationOutcome, Type};
-    use crate::kernel::core_interp::{interp_core_prog, InterpOptions, InterpResult, InterpVal};
+    let clang = find_clang()?;
+    let tgt = resolve_target(&clang, a.target.as_deref(), a.march.as_deref())?;
+    let need_native = a.test_mode == "native" || a.test_mode == "both";
+    let clang_ver = if need_native {
+        Some(cached_clang_version(&clang)?)
+    } else {
+        None
+    };
+
+    let mut total_passed = 0usize;
+    let mut total_failures = 0usize;
+    let mut total_defined = 0usize;
+    let mut total_cached = 0usize;
+    let files: Vec<PathBuf> = if a.entries.is_empty() {
+        vec![a.entry.clone()]
+    } else {
+        a.entries.clone()
+    };
+    for entry in &files {
+        let (p, f, d, c) = run_test_one_file(a, entry, &clang, &tgt, clang_ver.as_deref())?;
+        total_passed += p;
+        total_failures += f;
+        total_defined += d;
+        total_cached += c;
+    }
+    if total_failures > 0 {
+        return Err(format!("{} test(s) failed", total_failures));
+    }
+    if a.json {
+        let out = crate::json::Json::obj(vec![
+            ("ok", crate::json::Json::Bool(true)),
+            ("passed", crate::json::Json::Int(total_passed as i64)),
+            ("failed", crate::json::Json::Int(0)),
+            ("defined", crate::json::Json::Int(total_defined as i64)),
+            ("cached", crate::json::Json::Int(total_cached as i64)),
+            ("diagnostics", crate::json::Json::arr(Vec::new())),
+        ]);
+        println!("{}", out);
+    }
+    Ok(())
+}
+
+fn run_test_one_file(
+    a: &BuildArgs,
+    entry: &Path,
+    clang: &Path,
+    tgt: &BuildTarget,
+    clang_ver: Option<&str>,
+) -> Result<(usize, usize, usize, usize), String> {
+    use crate::kernel::ast::{DExportC, DTest, Expr, ExprKind, FnAttrs, ObligationOutcome, Type};
+    use crate::kernel::core_interp::{
+        interp_core_prog_with_stats, InterpOptions, InterpResult, InterpVal,
+    };
     use crate::kernel::llvm_emit::{emit_core_prog_llvm, LlvmEmitOptions};
     use crate::kernel::lower::{lower_to_core_ir, LowerOptions};
     use crate::kernel::runtime::emit_c_runtime_source;
     use crate::kernel::specialize::specialize_program_with_limits;
+    use crate::kernel::test_cache::{
+        analyze_test, decide_test, load_file_state, make_test_record, save_file_state,
+        save_passing_verdict, ProgramIndex, TestAnalysis, TestDecision, TestVerdictConfig,
+    };
     use crate::kernel::{check_program, CheckOptions};
+    use crate::prop_runner::{
+        effective_root_seed, make_alloc_stats_imports, run_prop_test_interp,
+        synthesize_prop_test_wrapper, PropFuzzMode, PropReplay, PropRunConfig,
+        C_PROP_HARNESS_PRELUDE,
+    };
 
     let t_total = Instant::now();
-    let clang = find_clang()?;
-    let tgt = resolve_target(&clang, a.target.as_deref(), a.march.as_deref())?;
-    let proof_cache = resolve_proof_cache_dir(&a.entry, a.cache);
+    let proof_cache = resolve_proof_cache_dir(entry, a.cache);
+    let cache_dir = resolve_cache_dir(Some(entry), a.cache);
     let rlimit = a.rlimit.unwrap_or(5_000_000);
     let unknown_trap = a.unknown_mode == "trap";
     let check_opts = CheckOptions {
@@ -2091,13 +2506,13 @@ fn run_test_command(a: &BuildArgs) -> Result<(), String> {
         checked_mode: unknown_trap,
         rlimit,
     };
-    let (entry_mod_path, mut arts, _) = check_program(&a.entry, &check_opts)?;
+    let (entry_mod_path, mut arts, ctimings) = check_program(entry, &check_opts)?;
     let root_idx = arts
         .iter()
         .position(|art| art.mod_path == entry_mod_path)
         .ok_or_else(|| format!("internal error: root artifact `{}` not found", entry_mod_path))?;
 
-    let selected_tests: Vec<_> = arts[root_idx]
+    let selected_tests: Vec<DTest> = arts[root_idx]
         .tests
         .iter()
         .filter(|t| match &a.test_filter {
@@ -2107,47 +2522,218 @@ fn run_test_command(a: &BuildArgs) -> Result<(), String> {
         .cloned()
         .collect();
 
+    let quiet = a.quiet || a.json;
     if selected_tests.is_empty() {
-        if !a.quiet {
-            println!("No define-test declarations matched in {}", a.entry.display());
+        if !quiet {
+            println!("No define-test declarations matched in {}", entry.display());
         }
-        return Ok(());
+        return Ok((0, 0, 0, 0));
     }
 
+    let need_interp = a.test_mode == "interp" || a.test_mode == "both";
+    let need_native = a.test_mode == "native" || a.test_mode == "both";
+    let opt_level = a.opt_level.as_deref().unwrap_or("-O2");
+    let step_limit = a.step_limit.unwrap_or(5_000_000);
+    let eff_ub_attrs = a.ub_attrs && !unknown_trap;
+    let prop_seeds = a.prop_seeds.unwrap_or(100);
+    let prop_cfg = PropRunConfig {
+        root_seed_override: a.prop_seed,
+        seeds: prop_seeds,
+        fuzz: a.prop_fuzz.clone(),
+        replay: a.prop_replay.clone(),
+        trace: a.prop_trace,
+    };
+
+    let verdict_cfg = TestVerdictConfig {
+        test_mode: a.test_mode.clone(),
+        target_triple: tgt.triple.clone(),
+        pointer_size: tgt.pointer_size,
+        static_cpu_features: tgt.static_cpu_features,
+        checked: a.checked,
+        unknown_mode: a.unknown_mode.clone(),
+        sanitize: a.sanitize.clone(),
+        ub_attrs: eff_ub_attrs,
+        debug: a.debug,
+        frame_pointers: a.frame_pointers,
+        opt_level: need_native.then(|| opt_level.to_string()),
+        clang_ver: need_native.then(|| clang_ver.unwrap_or("").to_string()),
+        step_limit: need_interp.then_some(step_limit),
+        has_extra_c: !a.extra_c.is_empty(),
+        max_specializations: a.max_specializations,
+        unlimited_specializations: a.unlimited_specializations,
+        prop_seed: a.prop_seed,
+        prop_seeds,
+        prop_uncached: a.prop_fuzz.is_some() || a.prop_replay.is_some() || a.prop_trace,
+    };
+
+    struct TestPlan {
+        test: DTest,
+        analysis: TestAnalysis,
+        cached: bool,
+        reason: String,
+        run_idx: Option<usize>,
+    }
+
+    let mut file_state = cache_dir
+        .as_deref()
+        .map(|d| load_file_state(d, &entry_mod_path));
+
+    let (plans, to_run_indices, cached_count) = {
+        let index = ProgramIndex::new(&arts);
+        let mut plans = Vec::with_capacity(selected_tests.len());
+        let mut to_run_indices = Vec::new();
+        let mut cached_count = 0usize;
+
+        for t in selected_tests {
+            let analysis = analyze_test(&index, &entry_mod_path, &t, &verdict_cfg);
+            let prev = file_state
+                .as_ref()
+                .and_then(|st| st.tests.get(&t.name));
+            let decision = decide_test(&analysis, cache_dir.as_deref(), prev, a.test_all);
+            match decision {
+                TestDecision::CachedPass => {
+                    cached_count += 1;
+                    plans.push(TestPlan {
+                        test: t,
+                        analysis,
+                        cached: true,
+                        reason: "cached".to_string(),
+                        run_idx: None,
+                    });
+                }
+                TestDecision::Run { reason } => {
+                    let run_idx = to_run_indices.len();
+                    to_run_indices.push(plans.len());
+                    plans.push(TestPlan {
+                        test: t,
+                        analysis,
+                        cached: false,
+                        reason,
+                        run_idx: Some(run_idx),
+                    });
+                }
+            }
+        }
+        (plans, to_run_indices, cached_count)
+    };
+
+    if a.dry_run {
+        if !quiet {
+            println!(
+                "Dry run ({}): {} to run, {} cached ({} defined)",
+                entry.display(),
+                to_run_indices.len(),
+                cached_count,
+                plans.len()
+            );
+            for plan in &plans {
+                if plan.cached {
+                    if a.verbose {
+                        println!("  [CACHED] {}", plan.test.name);
+                    }
+                } else {
+                    println!("  [RUN]    {} ({})", plan.test.name, plan.reason);
+                }
+            }
+        }
+        return Ok((0, 0, plans.len(), cached_count));
+    }
+
+    if to_run_indices.is_empty() {
+        let mode_count = usize::from(need_interp) + usize::from(need_native);
+        let total_pass = plans.len() * mode_count;
+        if !quiet {
+            if need_interp {
+                println!("=== Core IR interpreter tests ({}) ===", entry.display());
+                for plan in &plans {
+                    println!("  [PASS] (interp) {}", plan.test.name);
+                    if a.verbose {
+                        println!("    (cached)");
+                    }
+                }
+            }
+            if need_native {
+                println!(
+                    "=== Native tests ({}{}) ===",
+                    entry.display(),
+                    native_test_tags(a)
+                );
+                for plan in &plans {
+                    println!("  [PASS] (native) {}", plan.test.name);
+                    if a.verbose {
+                        println!("    (cached)");
+                    }
+                }
+            }
+            println!(
+                "Tests: {} passed, 0 failed ({} defined) ({} cached)",
+                total_pass,
+                plans.len(),
+                cached_count
+            );
+            if a.verbose {
+                println!(
+                    "  (modules: {} checked, {} cached)",
+                    ctimings.checked_modules, ctimings.cached_modules
+                );
+            }
+        }
+        return Ok((total_pass, 0, plans.len(), cached_count));
+    }
+
+    // Wrap ONLY tests in `to_run_indices` as synthetic C entrypoints for specialization/lowering.
     let mut test_name_map: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
-    let mut test_exports: Vec<DExportC> = Vec::with_capacity(selected_tests.len());
-    for (idx, t) in selected_tests.iter().enumerate() {
-        let cname = format!("__bedrock_test_{}", idx);
-        test_name_map.insert(t.name.clone(), cname.clone());
-        let ty_i32 = Type::Int(32, true);
-        let one = Expr::new(ExprKind::Int(1), Some(ty_i32.clone()), t.loc.clone());
-        let zero = Expr::new(ExprKind::Int(0), Some(ty_i32.clone()), t.loc.clone());
-        let wrapped_body = if t.body.ty_ref() == &Type::Bool {
-            Expr::new(
-                ExprKind::If {
-                    cond: Box::new(t.body.clone()),
-                    then_br: Box::new(one),
-                    else_br: Box::new(zero),
-                },
-                Some(ty_i32.clone()),
-                t.loc.clone(),
-            )
+    let mut test_exports: Vec<DExportC> = Vec::with_capacity(to_run_indices.len());
+    let mut any_prop_tests = false;
+    let mut added_alloc_stats_imports = false;
+    for (run_idx, &plan_idx) in to_run_indices.iter().enumerate() {
+        let t = &plans[plan_idx].test;
+        if let Some(ref prop_param) = t.prop_param {
+            any_prop_tests = true;
+            if !added_alloc_stats_imports {
+                arts[root_idx]
+                    .imports_c
+                    .extend(make_alloc_stats_imports(&t.loc));
+                added_alloc_stats_imports = true;
+            }
+            let (body_fn, export_c, body_fn_name) =
+                synthesize_prop_test_wrapper(&entry_mod_path, run_idx, t, prop_param)?;
+            test_name_map.insert(t.name.clone(), body_fn_name);
+            arts[root_idx].fns.push(body_fn);
+            test_exports.push(export_c);
         } else {
-            Expr::new(
-                ExprKind::Begin(vec![t.body.clone(), one]),
-                Some(ty_i32.clone()),
-                t.loc.clone(),
-            )
-        };
-        test_exports.push(DExportC {
-            name: cname,
-            params: Vec::new(),
-            ret_ty: ty_i32,
-            body: wrapped_body,
-            loc: t.loc.clone(),
-            attrs: FnAttrs::default(),
-        });
+            let cname = format!("__bedrock_test_{}", run_idx);
+            test_name_map.insert(t.name.clone(), cname.clone());
+            let ty_i32 = Type::Int(32, true);
+            let one = Expr::new(ExprKind::Int(1), Some(ty_i32.clone()), t.loc.clone());
+            let zero = Expr::new(ExprKind::Int(0), Some(ty_i32.clone()), t.loc.clone());
+            let wrapped_body = if t.body.ty_ref() == &Type::Bool {
+                Expr::new(
+                    ExprKind::If {
+                        cond: Box::new(t.body.clone()),
+                        then_br: Box::new(one),
+                        else_br: Box::new(zero),
+                    },
+                    Some(ty_i32.clone()),
+                    t.loc.clone(),
+                )
+            } else {
+                Expr::new(
+                    ExprKind::Begin(vec![t.body.clone(), one]),
+                    Some(ty_i32.clone()),
+                    t.loc.clone(),
+                )
+            };
+            test_exports.push(DExportC {
+                name: cname,
+                params: Vec::new(),
+                ret_ty: ty_i32,
+                body: wrapped_body,
+                loc: t.loc.clone(),
+                attrs: FnAttrs::default(),
+            });
+        }
     }
 
     // Move any existing export-c declarations into internal fns so define-test bodies
@@ -2157,10 +2743,12 @@ fn run_test_command(a: &BuildArgs) -> Result<(), String> {
         arts[root_idx].fns.push(crate::kernel::ast::DFn {
             name: ex.name,
             forall: Vec::new(),
+            send_tyvars: Vec::new(),
             regions: Vec::new(),
             ghosts: Vec::new(),
             params: ex.params,
             ret_ty: ex.ret_ty,
+            borrow_from: None,
             requires: Vec::new(),
             ensures: Vec::new(),
             effects: Vec::new(),
@@ -2204,63 +2792,169 @@ fn run_test_command(a: &BuildArgs) -> Result<(), String> {
         possible_cpu_features: Some(tgt.possible_cpu_features),
         trapped_obls,
     };
-    let core_prog = lower_to_core_ir(&spec_prog, &tgt, &lower_opts)?;
+    let core_prog = lower_to_core_ir(&spec_prog, tgt, &lower_opts)?;
 
     let mut total_pass = 0usize;
     let mut total_fail = 0usize;
+    let mut interp_ok = vec![true; to_run_indices.len()];
+    let mut native_ok = vec![true; to_run_indices.len()];
 
-    if a.test_mode == "interp" || a.test_mode == "both" {
-        if !a.quiet {
-            println!("=== Core IR interpreter tests ({}) ===", a.entry.display());
+    if need_interp {
+        if !quiet {
+            println!("=== Core IR interpreter tests ({}) ===", entry.display());
         }
         let iopts = InterpOptions {
-            step_limit: a.step_limit.unwrap_or(5_000_000),
+            step_limit,
             ptr_size: tgt.pointer_size,
             static_cpu_features: tgt.static_cpu_features.unwrap_or(0),
         };
-        for (idx, t) in selected_tests.iter().enumerate() {
-            let cname = format!("__bedrock_test_{}", idx);
-            match interp_core_prog(&core_prog, &cname, &[], &iopts) {
-                Ok(InterpResult::Values(vs)) => {
-                    let ok = matches!(vs.first(), Some(InterpVal::Int(n, _)) if *n != 0);
-                    if ok {
-                        total_pass += 1;
-                        if !a.quiet {
-                            println!("  [PASS] (interp) {}", t.name);
+        for plan in &plans {
+            if plan.cached {
+                total_pass += 1;
+                if !quiet {
+                    println!("  [PASS] (interp) {}", plan.test.name);
+                    if a.verbose {
+                        println!("    (cached)");
+                    }
+                }
+                continue;
+            }
+            let run_idx = plan.run_idx.expect("uncached test has run_idx");
+            let cname = format!("__bedrock_test_{}", run_idx);
+            if plan.test.prop_param.is_some() {
+                match run_prop_test_interp(&core_prog, &iopts, &cname, entry, &plan.test, &prop_cfg)
+                {
+                    Ok(rep) => {
+                        interp_ok[run_idx] = rep.passed;
+                        if rep.passed {
+                            total_pass += 1;
+                            if !quiet {
+                                println!("  [PASS] (interp) {}", plan.test.name);
+                                for l in &rep.info_lines {
+                                    println!("{}", l);
+                                }
+                                if a.verbose {
+                                    println!("    (reason: {})", plan.reason);
+                                }
+                            }
+                        } else {
+                            total_fail += 1;
+                            if !quiet {
+                                println!(
+                                    "  [FAIL] (interp) {}: {}",
+                                    plan.test.name,
+                                    rep.fail_msg.as_deref().unwrap_or("property failed")
+                                );
+                                for l in &rep.info_lines {
+                                    println!("{}", l);
+                                }
+                                if a.verbose {
+                                    println!("    (reason: {})", plan.reason);
+                                }
+                            }
                         }
-                    } else {
+                    }
+                    Err(e) => {
+                        interp_ok[run_idx] = false;
                         total_fail += 1;
-                        if !a.quiet {
-                            println!("  [FAIL] (interp) {}: test returned #f", t.name);
+                        if !quiet {
+                            println!("  [FAIL] (interp) {}: {}", plan.test.name, e);
+                            if a.verbose {
+                                println!("    (reason: {})", plan.reason);
+                            }
                         }
                     }
                 }
-                Ok(InterpResult::Trap(msg)) => {
+                continue;
+            }
+
+            match interp_core_prog_with_stats(&core_prog, &cname, &[], &iopts) {
+                Ok((InterpResult::Values(vs), stats)) => {
+                    let val_ok = matches!(vs.first(), Some(InterpVal::Int(n, _)) if *n != 0);
+                    let fail_reason = if !val_ok {
+                        Some("test returned #f".to_string())
+                    } else if let Some(lim) = plan.test.max_allocs {
+                        if stats.heap_allocs > lim {
+                            Some(format!(
+                                "ALLOC_FAIL (got {} allocs, limit {})",
+                                stats.heap_allocs, lim
+                            ))
+                        } else if let Some(blim) = plan.test.max_bytes {
+                            if stats.heap_bytes > blim {
+                                Some(format!(
+                                    "ALLOC_FAIL (got {} bytes, limit {})",
+                                    stats.heap_bytes, blim
+                                ))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else if let Some(blim) = plan.test.max_bytes {
+                        if stats.heap_bytes > blim {
+                            Some(format!(
+                                "ALLOC_FAIL (got {} bytes, limit {})",
+                                stats.heap_bytes, blim
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    if let Some(reason) = fail_reason {
+                        interp_ok[run_idx] = false;
+                        total_fail += 1;
+                        if !quiet {
+                            println!("  [FAIL] (interp) {}: {}", plan.test.name, reason);
+                            if a.verbose {
+                                println!("    (reason: {})", plan.reason);
+                            }
+                        }
+                    } else {
+                        interp_ok[run_idx] = true;
+                        total_pass += 1;
+                        if !quiet {
+                            println!("  [PASS] (interp) {}", plan.test.name);
+                            if a.verbose {
+                                println!("    (reason: {})", plan.reason);
+                            }
+                        }
+                    }
+                }
+                Ok((InterpResult::Trap(msg), _)) => {
+                    interp_ok[run_idx] = false;
                     total_fail += 1;
-                    if !a.quiet {
-                        println!("  [FAIL] (interp) {}: TRAP: {}", t.name, msg);
+                    if !quiet {
+                        println!("  [FAIL] (interp) {}: TRAP: {}", plan.test.name, msg);
+                        if a.verbose {
+                            println!("    (reason: {})", plan.reason);
+                        }
                     }
                 }
                 Err(e) => {
+                    interp_ok[run_idx] = false;
                     total_fail += 1;
-                    if !a.quiet {
-                        println!("  [FAIL] (interp) {}: {}", t.name, e);
+                    if !quiet {
+                        println!("  [FAIL] (interp) {}: {}", plan.test.name, e);
+                        if a.verbose {
+                            println!("    (reason: {})", plan.reason);
+                        }
                     }
                 }
             }
         }
     }
 
-    if a.test_mode == "native" || a.test_mode == "both" {
-        if !a.quiet {
-            let mut tags = String::new();
-            if a.checked {
-                tags.push_str(", --checked");
-            }
-            if let Some(ref san) = a.sanitize {
-                tags.push_str(&format!(", --sanitize={}", san));
-            }
-            println!("=== Native tests ({}{}) ===", a.entry.display(), tags);
+    if need_native {
+        if !quiet {
+            println!(
+                "=== Native tests ({}{}) ===",
+                entry.display(),
+                native_test_tags(a)
+            );
         }
         let emit_opts = LlvmEmitOptions {
             debug: a.debug,
@@ -2273,19 +2967,18 @@ fn run_test_command(a: &BuildArgs) -> Result<(), String> {
             inline_small_limit: 28,
             symbol_prefix: None,
         };
-        let emitted = emit_core_prog_llvm(&core_prog, &tgt, &emit_opts)?;
-        let clang_ver = cached_clang_version(&clang)?;
-        let cache_dir = resolve_cache_dir(Some(&a.entry), a.cache);
-        let opt_level = a.opt_level.as_deref().unwrap_or("-O2");
-        let (base_flags, obj_flags, cache_key_flags) = build_clang_flags(a, &tgt, opt_level)?;
+        let emitted = emit_core_prog_llvm(&core_prog, tgt, &emit_opts)?;
+        let cver = clang_ver.expect("clang_ver computed for native mode");
+        let (base_flags, obj_flags, cache_key_flags) = build_clang_flags(a, tgt, opt_level)?;
 
         let rt_c = emit_c_runtime_source(&emitted.needed_runtime_syms);
+        let has_rt = rt_c.is_some();
         let emitted_cgu_count = emitted.cgus.len();
-    let mut jobs = Vec::with_capacity(emitted_cgu_count + a.extra_c.len() + 1);
+        let mut jobs = Vec::with_capacity(emitted_cgu_count + a.extra_c.len() + 1);
         for cgu in emitted.cgus {
             let key = cache_dir
                 .as_ref()
-                .map(|_| object_cache_key(&clang_ver, "ll", &cache_key_flags, cgu.ir.as_bytes()));
+                .map(|_| object_cache_key(cver, "ll", &cache_key_flags, cgu.ir.as_bytes()));
             jobs.push(CompileJob {
                 key,
                 source: CompileSource::InMemory {
@@ -2296,22 +2989,28 @@ fn run_test_command(a: &BuildArgs) -> Result<(), String> {
             });
         }
         if let Some(rt_src) = rt_c {
+            // Enable allocation tracking ONLY for native test runtime builds, using a distinct
+            // object cache key so production `bedrockc build` objects stay untouched & zero-overhead.
+            let mut rt_obj_flags = obj_flags.clone();
+            rt_obj_flags.push("-DBEDROCK_ALLOC_TRACKING".to_string());
+            let mut rt_cache_flags = cache_key_flags.clone();
+            rt_cache_flags.push("-DBEDROCK_ALLOC_TRACKING".to_string());
             let key = cache_dir
                 .as_ref()
-                .map(|_| object_cache_key(&clang_ver, "c", &cache_key_flags, rt_src.as_bytes()));
+                .map(|_| object_cache_key(cver, "c", &rt_cache_flags, rt_src.as_bytes()));
             jobs.push(CompileJob {
                 key,
                 source: CompileSource::InMemory {
                     ext: "c",
                     content: rt_src,
                 },
-                flags: obj_flags.clone(),
+                flags: rt_obj_flags,
             });
         }
         for cf in &a.extra_c {
             let key = cache_dir.as_ref().and_then(|_| {
                 hash_c_file_with_includes(cf)
-                    .map(|h| object_cache_key(&clang_ver, "c-inc", &cache_key_flags, h.as_bytes()))
+                    .map(|h| object_cache_key(cver, "c-inc", &cache_key_flags, h.as_bytes()))
             });
             jobs.push(CompileJob {
                 key,
@@ -2328,30 +3027,144 @@ fn run_test_command(a: &BuildArgs) -> Result<(), String> {
         std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
         let run_res = (|| -> Result<(usize, usize), String> {
             let (obj_paths, _, _) = compile_objects_parallel(
-                &clang,
+                clang,
                 &jobs,
                 &tmp_dir,
                 cache_dir.as_deref(),
                 a.jobs,
             )?;
-            let mut c_main = String::from("#include <stdio.h>\n#include <stdint.h>\n");
-            for idx in 0..selected_tests.len() {
-                c_main.push_str(&format!("extern int32_t __bedrock_test_{}(void);\n", idx));
+            let mut c_main = String::from(
+                "#if !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE) && !defined(_DARWIN_C_SOURCE)\n\
+                 #if defined(__APPLE__)\n#define _DARWIN_C_SOURCE\n#else\n#define _POSIX_C_SOURCE 200809L\n#endif\n#endif\n\
+                 #include <stdio.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <time.h>\n",
+            );
+            if has_rt {
+                c_main.push_str(
+                    "extern void bedrock_alloc_stats_reset(void);\n\
+                     extern uint64_t bedrock_alloc_stats_count(void);\n\
+                     extern uint64_t bedrock_alloc_stats_bytes(void);\n\
+                     extern uint64_t bedrock_alloc_stats_live(void);\n",
+                );
+            } else {
+                c_main.push_str(
+                    "void bedrock_alloc_stats_reset(void) {}\n\
+                     uint64_t bedrock_alloc_stats_count(void) { return 0; }\n\
+                     uint64_t bedrock_alloc_stats_bytes(void) { return 0; }\n\
+                     uint64_t bedrock_alloc_stats_live(void) { return 0; }\n",
+                );
             }
+            if any_prop_tests {
+                c_main.push_str(C_PROP_HARNESS_PRELUDE);
+                c_main.push('\n');
+            }
+            for (run_idx, &plan_idx) in to_run_indices.iter().enumerate() {
+                if plans[plan_idx].test.prop_param.is_some() {
+                    c_main.push_str(&format!(
+                        "extern int32_t __bedrock_test_{}(uint64_t, uint64_t, const uint64_t *, uint64_t, uint64_t, uint64_t *, uint64_t *, uint64_t *, uint64_t, uint64_t *, uint64_t *, uint64_t *, uint64_t *);\n",
+                        run_idx
+                    ));
+                } else {
+                    c_main.push_str(&format!("extern int32_t __bedrock_test_{}(void);\n", run_idx));
+                }
+            }
+            if let Some(PropReplay::Tape(ref words)) = prop_cfg.replay {
+                if any_prop_tests {
+                    c_main.push_str("static const uint64_t g_cli_replay_words[] = {");
+                    if words.is_empty() {
+                        c_main.push_str("0ULL");
+                    } else {
+                        for (wi, &w) in words.iter().enumerate() {
+                            if wi > 0 {
+                                c_main.push_str(", ");
+                            }
+                            c_main.push_str(&format!("{}ULL", w));
+                        }
+                    }
+                    c_main.push_str("};\n");
+                }
+            }
+            let entry_esc = c_escape_str(&entry.display().to_string());
             c_main.push_str("int main(void) {\n  int failed = 0;\n");
-            for (idx, t) in selected_tests.iter().enumerate() {
+            for (run_idx, &plan_idx) in to_run_indices.iter().enumerate() {
+                let t = &plans[plan_idx].test;
                 let esc = c_escape_str(&t.name);
-                c_main.push_str(&format!(
-                    "  {{ int32_t r = __bedrock_test_{}(); if (r != 0) {{ printf(\"PASS\\t%s\\n\", \"{}\"); fflush(stdout); }} else {{ printf(\"FAIL\\t%s\\n\", \"{}\"); fflush(stdout); failed++; }} }}\n",
-                    idx, esc, esc
-                ));
+                let has_ma = i32::from(t.max_allocs.is_some());
+                let ma_val = t.max_allocs.unwrap_or(0);
+                let has_mb = i32::from(t.max_bytes.is_some());
+                let mb_val = t.max_bytes.unwrap_or(0);
+                if t.prop_param.is_some() {
+                    let root_seed = effective_root_seed(&prop_cfg, &t.name);
+                    let (mode_id, mode_val, rptr, rlen) = match (&prop_cfg.replay, &prop_cfg.fuzz) {
+                        (Some(PropReplay::Seed(s)), _) => (3, *s, "NULL", 0usize),
+                        (Some(PropReplay::Tape(ws)), _) => {
+                            (4, 0u64, "g_cli_replay_words", ws.len())
+                        }
+                        (None, Some(PropFuzzMode::Iters(n))) => (1, *n, "NULL", 0usize),
+                        (None, Some(PropFuzzMode::DurationMs(ms))) => (2, *ms, "NULL", 0usize),
+                        (None, None) => (0, 0u64, "NULL", 0usize),
+                    };
+                    let trace_i = i32::from(prop_cfg.trace);
+                    c_main.push_str(&format!(
+                        "  if (!prop_run_test(\"{}\", \"{}\", __bedrock_test_{}, {}ULL, {}ULL, {}, {}ULL, {}, {}ULL, {}, {}, {}ULL, {}, {}ULL)) {{ failed++; }}\n",
+                        esc,
+                        entry_esc,
+                        run_idx,
+                        root_seed,
+                        prop_cfg.seeds,
+                        mode_id,
+                        mode_val,
+                        rptr,
+                        rlen,
+                        trace_i,
+                        has_ma,
+                        ma_val,
+                        has_mb,
+                        mb_val
+                    ));
+                } else {
+                    c_main.push_str(&format!(
+                        "  {{\n\
+                           bedrock_alloc_stats_reset();\n\
+                           int32_t r = __bedrock_test_{}();\n\
+                           uint64_t allocs = bedrock_alloc_stats_count();\n\
+                           uint64_t bytes = bedrock_alloc_stats_bytes();\n\
+                           if (r == 0) {{\n\
+                             printf(\"FAIL\\t%s\\ttest returned #f\\n\", \"{}\");\n\
+                             fflush(stdout);\n\
+                             failed++;\n\
+                           }} else if ({} && allocs > {}ULL) {{\n\
+                             printf(\"ALLOC_FAIL\\t%s\\tgot %llu allocs, limit %llu\\n\", \"{}\", (unsigned long long)allocs, (unsigned long long){}ULL);\n\
+                             fflush(stdout);\n\
+                             failed++;\n\
+                           }} else if ({} && bytes > {}ULL) {{\n\
+                             printf(\"ALLOC_FAIL\\t%s\\tgot %llu bytes, limit %llu\\n\", \"{}\", (unsigned long long)bytes, (unsigned long long){}ULL);\n\
+                             fflush(stdout);\n\
+                             failed++;\n\
+                           }} else {{\n\
+                             printf(\"PASS\\t%s\\n\", \"{}\");\n\
+                             fflush(stdout);\n\
+                           }}\n\
+                         }}\n",
+                        run_idx,
+                        esc,
+                        has_ma,
+                        ma_val,
+                        esc,
+                        ma_val,
+                        has_mb,
+                        mb_val,
+                        esc,
+                        mb_val,
+                        esc
+                    ));
+                }
             }
             c_main.push_str("  return failed == 0 ? 0 : 1;\n}\n");
             let c_path = tmp_dir.join("test_main.c");
             let exe_path = tmp_dir.join("test_runner");
             std::fs::write(&c_path, c_main).map_err(|e| e.to_string())?;
 
-            let mut link_cmd = Command::new(&clang);
+            let mut link_cmd = Command::new(clang);
             link_cmd.args(&base_flags);
             link_cmd.arg(&c_path);
             for obj in &obj_paths {
@@ -2374,45 +3187,131 @@ fn run_test_command(a: &BuildArgs) -> Result<(), String> {
                 .map_err(|e| format!("failed to run test runner: {}", e))?;
             let stdout_s = String::from_utf8_lossy(&out.stdout);
             let stderr_s = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let mut seen: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
+            enum NativeOutcome {
+                Pass,
+                Fail(String),
+                AllocFail(String),
+            }
+            let mut seen: std::collections::HashMap<&str, NativeOutcome> =
+                std::collections::HashMap::new();
+            let mut info_by_test: std::collections::HashMap<&str, Vec<&str>> =
+                std::collections::HashMap::new();
             for line in stdout_s.lines() {
-                if let Some((st, nm)) = line.split_once('\t') {
-                    seen.insert(nm, st == "PASS");
+                if let Some((tag, rest)) = line.split_once('\t') {
+                    match tag {
+                        "INFO" => {
+                            if let Some((nm, msg)) = rest.split_once('\t') {
+                                info_by_test.entry(nm).or_default().push(msg);
+                            }
+                        }
+                        "PASS" => {
+                            let nm = rest.split('\t').next().unwrap_or(rest);
+                            seen.insert(nm, NativeOutcome::Pass);
+                        }
+                        "ALLOC_FAIL" => {
+                            let (nm, detail) = rest.split_once('\t').unwrap_or((rest, ""));
+                            seen.insert(nm, NativeOutcome::AllocFail(detail.to_string()));
+                        }
+                        "FAIL" => {
+                            let (nm, detail) =
+                                rest.split_once('\t').unwrap_or((rest, "test returned #f"));
+                            seen.insert(nm, NativeOutcome::Fail(detail.to_string()));
+                        }
+                        _ => {}
+                    }
                 }
             }
             let mut npass = 0usize;
             let mut nfail = 0usize;
-            for t in &selected_tests {
-                match seen.get(t.name.as_str()) {
-                    Some(true) => {
-                        npass += 1;
-                        if !a.quiet {
-                            println!("  [PASS] (native) {}", t.name);
+            for plan in &plans {
+                if plan.cached {
+                    npass += 1;
+                    if !quiet {
+                        println!("  [PASS] (native) {}", plan.test.name);
+                        if a.verbose {
+                            println!("    (cached)");
                         }
                     }
-                    Some(false) => {
+                    continue;
+                }
+                let run_idx = plan.run_idx.expect("uncached test has run_idx");
+                let info = info_by_test
+                    .get(plan.test.name.as_str())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                match seen.get(plan.test.name.as_str()) {
+                    Some(NativeOutcome::Pass) => {
+                        npass += 1;
+                        native_ok[run_idx] = true;
+                        if !quiet {
+                            println!("  [PASS] (native) {}", plan.test.name);
+                            for l in info {
+                                println!("{}", l);
+                            }
+                            if a.verbose {
+                                println!("    (reason: {})", plan.reason);
+                            }
+                        }
+                    }
+                    Some(NativeOutcome::AllocFail(detail)) => {
                         nfail += 1;
-                        if !a.quiet {
-                            println!("  [FAIL] (native) {}: test returned #f", t.name);
+                        native_ok[run_idx] = false;
+                        if !quiet {
+                            println!(
+                                "  [FAIL] (native) {}: ALLOC_FAIL ({})",
+                                plan.test.name, detail
+                            );
+                            for l in info {
+                                println!("{}", l);
+                            }
+                            if a.verbose {
+                                println!("    (reason: {})", plan.reason);
+                            }
+                        }
+                    }
+                    Some(NativeOutcome::Fail(detail)) => {
+                        nfail += 1;
+                        native_ok[run_idx] = false;
+                        if !quiet {
+                            println!("  [FAIL] (native) {}: {}", plan.test.name, detail);
+                            for l in info {
+                                println!("{}", l);
+                            }
+                            if a.verbose {
+                                println!("    (reason: {})", plan.reason);
+                            }
                         }
                     }
                     None => {
                         nfail += 1;
+                        native_ok[run_idx] = false;
                         let msg = if stderr_s.is_empty() {
                             "native test runner aborted/trapped before completing".to_string()
                         } else {
                             stderr_s.clone()
                         };
-                        if !a.quiet {
-                            println!("  [FAIL] (native) {}: {}", t.name, msg);
+                        if !quiet {
+                            println!("  [FAIL] (native) {}: {}", plan.test.name, msg);
+                            if a.verbose {
+                                println!("    (reason: {})", plan.reason);
+                            }
                         }
                     }
                 }
             }
-            if !out.status.success() && nfail == 0 {
-                nfail += 1;
-                if !a.quiet {
-                    println!("  [FAIL] (native) runner exited with non-zero status: {}", stderr_s);
+            // If the process terminated abnormally (e.g., sanitizer error at exit), never cache
+            // any test from this process as passing.
+            let clean_exit = out.status.success() || (nfail > 0 && out.status.code() == Some(1));
+            if !clean_exit {
+                native_ok.fill(false);
+                if nfail == 0 {
+                    nfail += 1;
+                    if !quiet {
+                        println!(
+                            "  [FAIL] (native) runner exited with non-zero status: {}",
+                            stderr_s
+                        );
+                    }
                 }
             }
             Ok((npass, nfail))
@@ -2423,18 +3322,49 @@ fn run_test_command(a: &BuildArgs) -> Result<(), String> {
         total_fail += nfail;
     }
 
-    if !a.quiet {
-        println!(
-            "Tests: {} passed, {} failed ({} defined)",
-            total_pass,
-            total_fail,
-            selected_tests.len()
-        );
+    if let (Some(cdir), Some(mut state)) = (cache_dir.as_deref(), file_state.take()) {
+        for (run_idx, &plan_idx) in to_run_indices.iter().enumerate() {
+            let plan = &plans[plan_idx];
+            let passed = interp_ok[run_idx] && native_ok[run_idx];
+            if passed && !plan.analysis.purity.always_run {
+                save_passing_verdict(cdir, &plan.analysis.verdict_key);
+            }
+            state
+                .tests
+                .insert(plan.test.name.clone(), make_test_record(&plan.analysis, passed));
+        }
+        if a.test_filter.is_none() {
+            let live_names: HashSet<&str> = plans.iter().map(|p| p.test.name.as_str()).collect();
+            state.tests.retain(|name, _| live_names.contains(name.as_str()));
+        }
+        save_file_state(cdir, &state);
     }
-    if total_fail > 0 {
-        return Err(format!("{} test(s) failed", total_fail));
+
+    if !quiet {
+        if cached_count > 0 {
+            println!(
+                "Tests: {} passed, {} failed ({} defined) ({} cached)",
+                total_pass,
+                total_fail,
+                plans.len(),
+                cached_count
+            );
+        } else {
+            println!(
+                "Tests: {} passed, {} failed ({} defined)",
+                total_pass,
+                total_fail,
+                plans.len()
+            );
+        }
+        if a.verbose {
+            println!(
+                "  (modules: {} checked, {} cached)",
+                ctimings.checked_modules, ctimings.cached_modules
+            );
+        }
     }
-    Ok(())
+    Ok((total_pass, total_fail, plans.len(), cached_count))
 }
 
 fn run_emit_artifact_command(a: &BuildArgs) -> Result<(), String> {
@@ -2525,11 +3455,15 @@ fn run_metadata_cli(args: &[String]) -> Result<(), String> {
 
 fn run_main() -> Result<(), String> {
     let raw_args: Vec<String> = std::env::args().collect();
-    if raw_args.get(1).map(|s| s.as_str()) == Some("codedb") {
-        return crate::codedb::run_codedb_cli(&raw_args[2..]);
-    }
-    if raw_args.get(1).map(|s| s.as_str()) == Some("metadata") {
-        return run_metadata_cli(&raw_args[2..]);
+    match raw_args.get(1).map(|s| s.as_str()) {
+        Some("codedb") => return crate::codedb::run_codedb_cli(&raw_args[2..]),
+        Some("metadata") => return run_metadata_cli(&raw_args[2..]),
+        Some("fmt") => return crate::fmt::run_fmt_cli(&raw_args[2..]),
+        Some("show") => return crate::inspect::run_show_cli(&raw_args[2..]),
+        Some("map") => return crate::inspect::run_map_cli(&raw_args[2..]),
+        Some("lint") => return crate::lint::run_lint_cli(&raw_args[2..]),
+        Some("lsp") => return crate::lsp::run_lsp_stdio(),
+        _ => {}
     }
     let Some(args) = parse_cli()? else {
         return Ok(());
@@ -2580,6 +3514,7 @@ fn run_main() -> Result<(), String> {
 }
 
 fn main() {
+    let json_flag = std::env::args().skip(1).any(|a| a == "--json");
     let handle = std::thread::Builder::new()
         .name("bedrockc-main".to_string())
         .stack_size(128 * 1024 * 1024)
@@ -2588,11 +3523,22 @@ fn main() {
     match handle.join() {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
-            eprintln!("bedrockc: {}", e);
+            if json_flag {
+                println!("{}", crate::diag::render_error_envelope(&e));
+            } else {
+                eprintln!("bedrockc: {}", e);
+            }
             std::process::exit(1);
         }
         Err(_) => {
-            eprintln!("bedrockc: internal compiler panic");
+            if json_flag {
+                println!(
+                    "{}",
+                    crate::diag::render_error_envelope("internal compiler panic")
+                );
+            } else {
+                eprintln!("bedrockc: internal compiler panic");
+            }
             std::process::exit(101);
         }
     }

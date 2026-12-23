@@ -4,9 +4,11 @@
 ;; A present slot owns exactly one initialized element. Only this module
 ;; constructs slots. Borrowing is scoped, and no borrowed pointer can be
 ;; adopted by an owner.
-(require bedrock/unsafe)
+(require bedrock/unsafe
+         bedrock/std/option)
 
 (provide OptionalBox box-empty box-present box-empty? box-with-ref box-with-mut
+         box-as-ref box-as-mut
          optional-box-view optional-box-mut-view)
 
 (define-struct OptionalBox #:forall (T) #:layout c #:drop optional-box-drop #:send
@@ -63,3 +65,25 @@
       (if (ptr-null? p) default
           (let ([s (slice-from-raw-parts p 1)])
             (let-view #:mut ([elem (slice-at s 0)]) (f elem)))))))
+
+(define-fn (box-as-ref #:forall (T) [box : (Ref (OptionalBox T))]) -> (Option (Ref T))
+  #:from (box)
+  #:inline always
+  (unsafe
+    (let ([p (field box ptr)])
+      (if (ptr-null? p)
+          (None)
+          (let ([s (slice-from-raw-parts p 1)])
+            (let-view ([elem (slice-at s 0)])
+              (Some elem)))))))
+
+(define-fn (box-as-mut #:forall (T) [box : (Mut (OptionalBox T))]) -> (Option (Mut T))
+  #:from (box)
+  #:inline always
+  (unsafe
+    (let ([p (field box ptr)])
+      (if (ptr-null? p)
+          (None)
+          (let ([s (slice-from-raw-parts p 1)])
+            (let-view #:mut ([elem (slice-at s 0)])
+              (Some elem)))))))

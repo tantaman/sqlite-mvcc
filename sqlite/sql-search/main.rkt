@@ -5,6 +5,8 @@
   (deps bedrock/std sqlite/common sqlite/json sqlite/grammar sqlite/storage sqlite/search sqlite/runtime sqlite/sql-core)
   (cone-excludes sqlite/s3 sqlite/sql-rows sqlite/sql-plan sqlite/sql-exec sqlite/sql-write sqlite/sql-branch sqlite/sql-repl sqlite/rt sqlite/ext-abi sqlite daemon)
   (unsafe none)
+  (effects (allow Conflict PlanHoisted TableNotFound))
+  (import-c none)
   (exports
     (from "sql-search-engine.rkt"
       (opaque SqlSearchCache) SqlVecHitList sql-search-cache-new sql-search-cat-find-index

@@ -5,6 +5,8 @@
   (deps bedrock/std sqlite/common sqlite/format sqlite/grammar sqlite/storage sqlite/runtime sqlite/sql-core sqlite/sql-rows sqlite/sql-search)
   (cone-excludes sqlite/s3 sqlite/sql-plan sqlite/sql-exec sqlite/sql-write sqlite/sql-branch sqlite/rt sqlite/ext-abi sqlite daemon)
   (unsafe (allow "sql-repl-decode.rkt"))
+  (effects (allow Conflict Corrupt EmitKvSpan KEmitKvSpan ReplCorrupt TableNotFound))
+  (import-c none)
   (exports
     (from "sql-repl-codec.rkt"
       SqlReplVal SqlReplColDef SqlReplIndexCol SqlReplSchema SqlReplSchemaCache SqlReplDdlEvent

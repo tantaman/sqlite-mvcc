@@ -148,6 +148,8 @@
 (struct t-actor (ref) #:prefab)
 (struct t-fn (params ret no-suspend?) #:prefab)
 (struct t-cfn (params ret) #:prefab)
+(struct t-ref (elem) #:prefab)
+(struct t-mut (elem) #:prefab)
 
 ;; Convenience type constants
 (define ty-u8   (t-int 8  #f))
@@ -265,6 +267,8 @@
                          (apply string-append
                                 (add-between-spaces (map type->string (t-cfn-params ty))))
                          (type->string (t-cfn-ret ty)))]
+    [(t-ref? ty) (format "(Ref ~a)" (type->string (t-ref-elem ty)))]
+    [(t-mut? ty) (format "(Mut ~a)" (type->string (t-mut-elem ty)))]
     [else (format "~a" ty)]))
 
 (define (add-between-spaces strs)
@@ -493,6 +497,7 @@
 
 ;; Struct & array & slice operations:
 (struct e-struct-make (struct-ref type-args field-exprs ty loc) #:prefab)
+(struct e-destruct-struct (struct-ref type-args fields field-types target body drops ty loc) #:prefab)
 (struct e-cunion-make (struct-ref type-args field-name val-expr ty loc) #:prefab)
 (struct e-field (target field-name ty loc) #:prefab)
 ;; set-field! drops the previous value. replace-field! returns it to the caller.
@@ -611,6 +616,7 @@
     [(e-prim? e) (e-prim-ty e)]
     [(e-lambda? e) (e-lambda-ty e)]
     [(e-struct-make? e) (e-struct-make-ty e)]
+    [(e-destruct-struct? e) (e-destruct-struct-ty e)]
     [(e-cunion-make? e) (e-cunion-make-ty e)]
     [(e-field? e) (e-field-ty e)]
     [(e-set-field? e) (e-set-field-ty e)]
@@ -661,6 +667,7 @@
     [(e-prim? e) (e-prim-loc e)]
     [(e-lambda? e) (e-lambda-loc e)]
     [(e-struct-make? e) (e-struct-make-loc e)]
+    [(e-destruct-struct? e) (e-destruct-struct-loc e)]
     [(e-cunion-make? e) (e-cunion-make-loc e)]
     [(e-field? e) (e-field-loc e)]
     [(e-set-field? e) (e-set-field-loc e)]
@@ -759,6 +766,8 @@
     [(t-in? ty) (t-in (t-in-region ty) (subst-type (t-in-elem ty) env))]
     [(t-atomic-ptr? ty) (t-atomic-ptr (subst-type (t-atomic-ptr-elem ty) env))]
     [(t-maybe-uninit? ty) (t-maybe-uninit (subst-type (t-maybe-uninit-elem ty) env))]
+    [(t-ref? ty) (t-ref (subst-type (t-ref-elem ty) env))]
+    [(t-mut? ty) (t-mut (subst-type (t-mut-elem ty) env))]
     [(t-fn? ty) (t-fn (map (lambda (p) (k-param (k-param-name p)
                                                 (k-param-mode p)
                                                 (subst-type (k-param-type p) env)))
@@ -814,6 +823,8 @@
     [(t-in? ty) (t-in (t-in-region ty) (subst-type-ix-vars (t-in-elem ty) var-env))]
     [(t-atomic-ptr? ty) (t-atomic-ptr (subst-type-ix-vars (t-atomic-ptr-elem ty) var-env))]
     [(t-maybe-uninit? ty) (t-maybe-uninit (subst-type-ix-vars (t-maybe-uninit-elem ty) var-env))]
+    [(t-ref? ty) (t-ref (subst-type-ix-vars (t-ref-elem ty) var-env))]
+    [(t-mut? ty) (t-mut (subst-type-ix-vars (t-mut-elem ty) var-env))]
     [(t-fn? ty) (t-fn (map (lambda (p) (k-param (k-param-name p)
                                                 (k-param-mode p)
                                                 (subst-type-ix-vars (k-param-type p) var-env)))

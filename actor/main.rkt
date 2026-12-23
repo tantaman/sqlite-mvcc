@@ -9,12 +9,14 @@
 ;;   - `(ask! actor Msg arg ...)`     -> `(actor-ask! actor Msg arg ...)`
 ;;
 ;; All actor declarations, handlers, message sendability, epoch-pinning
-;; (no `yield`/`Suspend` inside `with-epoch`), and non-recursive `Suspend`
-;; constraints are enforced by Bedrock's single trusted kernel checker.
-;; `ask!` waits for the reply, so it performs `Suspend`: a handler that asks
-;; declares `#:effects (Suspend)`, and an `export-c` that asks handles it at its
-;; root with `(handle ... [(Suspend) (void)])`. An actor's fields are reachable
-;; only through `self` in its own handlers.
+;; (no `yield`/`ask!`/`Suspend` inside `with-epoch`, `#:no-suspend`, or `#:drop`),
+;; and non-recursive `Suspend` constraints are enforced by Bedrock's single
+;; trusted kernel checker.
+;; Suspension is colourless: functions, actor handlers, tests, and `export-c`
+;; entry points may `yield` or `ask!` without declaring `#:effects (Suspend)` or
+;; installing root `handle` wrappers, while `#:no-suspend` opts into a static
+;; no-suspension guarantee. An actor's fields are reachable only through `self`
+;; in its own handlers.
 ;;
 ;; Native code runs actors on the thread that spawned them, each handler to
 ;; completion: `send!` queues, `ask!` runs the target in place after the messages

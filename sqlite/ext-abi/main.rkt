@@ -6,6 +6,8 @@
   (deps bedrock/std sqlite/common sqlite/json sqlite/ext)
   (cone-excludes sqlite/s3 sqlite/format sqlite/grammar sqlite/storage sqlite/search sqlite/runtime sqlite/sql-core sqlite/sql-rows sqlite/sql-search sqlite/sql-plan sqlite/sql-exec sqlite/sql-write sqlite/sql-branch sqlite/sql-repl sqlite/rt sqlite daemon)
   (unsafe (allow "ext-abi.rkt" "ext.rkt"))
+  (effects (allow ExtClockMillis ExtLocalOffset))
+  (import-c (allow ("ext.rkt" "sqlite_os_unix_millis" "sqlite_os_local_offset_seconds")))
   (root "ext.rkt")
   (exports
     (from "ext-abi.rkt"

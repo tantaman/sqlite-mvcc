@@ -13,6 +13,7 @@
 
 (require bedrock/std/vec
          bedrock/std/hashmap
+         bedrock/std/option
          bedrock/std/sync
          bedrock/std/once
          bedrock/std/bytes-sugar
@@ -333,127 +334,102 @@
 (define-fn (store-acquire-ref! [handle : i64]) -> bool
   (when (<= handle 0) (return #f))
   (var [ok : bool #f])
-  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)])
-    (let ([sidx (store-shard-idx handle)])
-      (with-view ([shards tbl -> shards])
-        (vec-with-ref #:types (StoreShard Unit) shards sidx
-          (lambda ([sh : (Ref StoreShard)])
-            (with-view ([mu sh -> mu])
-              (let-view ([m (mutex-lock-view mu)])
-                (hashmap-with-mut #:types (i64 ObjStore Unit) m handle hash-i64 eq-i64
-                  (lambda ([s : (Mut ObjStore)])
-                    (unless (field s closing)
-                      (set-field! s handle-refs (+ (field s handle-refs) 1))
-                      (set! ok #t)))
-                  (void)))))
-          (void)))))
+  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)]
+             [shards (field tbl shards)])
+    (when-let ([(Some sh) (vec-get shards (store-shard-idx handle))])
+      (let-view ([mu (field sh mu)]
+                 [m (mutex-lock-view mu)])
+        (when-let ([(Some s) (hashmap-get-mut m handle hash-i64 eq-i64)])
+          (unless (field s closing)
+            (set-field! s handle-refs (+ (field s handle-refs) 1))
+            (set! ok #t))))))
   ok)
 
 (define-fn (store-release-ref! [handle : i64]) -> Unit
   (when (<= handle 0) (return (void)))
-  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)])
-    (let ([sidx (store-shard-idx handle)])
-      (with-view ([shards tbl -> shards])
-        (vec-with-ref #:types (StoreShard Unit) shards sidx
-          (lambda ([sh : (Ref StoreShard)])
-            (with-view ([mu sh -> mu] [cv sh -> drain-cv])
-              (var [bcast : bool #f])
-              (let-view ([m (mutex-lock-view mu)])
-                (hashmap-with-mut #:types (i64 ObjStore Unit) m handle hash-i64 eq-i64
-                  (lambda ([s : (Mut ObjStore)])
-                    (let ([hr (field s handle-refs)])
-                      (when (> hr 0) (set-field! s handle-refs (- hr 1))))
-                    (when (and (field s closing)
-                               (= (field s handle-refs) 0)
-                               (= (field s in-flight-ops) 0))
-                      (set! bcast #t)))
-                  (void)))
-              (when bcast (condvar-broadcast! cv))))
-          (void))))))
+  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)]
+             [shards (field tbl shards)])
+    (when-let ([(Some sh) (vec-get shards (store-shard-idx handle))])
+      (let-view ([mu (field sh mu)]
+                 [cv (field sh drain-cv)])
+        (var [bcast : bool #f])
+        (let-view ([m (mutex-lock-view mu)])
+          (when-let ([(Some s) (hashmap-get-mut m handle hash-i64 eq-i64)])
+            (let ([hr (field s handle-refs)])
+              (when (> hr 0) (set-field! s handle-refs (- hr 1))))
+            (when (and (field s closing)
+                       (= (field s handle-refs) 0)
+                       (= (field s in-flight-ops) 0))
+              (set! bcast #t))))
+        (when bcast (condvar-broadcast! cv))))))
 
 (define-fn (store-dec-inflight! [handle : i64]) -> Unit
   (when (<= handle 0) (return (void)))
-  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)])
-    (let ([sidx (store-shard-idx handle)])
-      (with-view ([shards tbl -> shards])
-        (vec-with-ref #:types (StoreShard Unit) shards sidx
-          (lambda ([sh : (Ref StoreShard)])
-            (with-view ([mu sh -> mu] [cv sh -> drain-cv])
-              (var [bcast : bool #f])
-              (let-view ([m (mutex-lock-view mu)])
-                (hashmap-with-mut #:types (i64 ObjStore Unit) m handle hash-i64 eq-i64
-                  (lambda ([s : (Mut ObjStore)])
-                    (let ([inf (field s in-flight-ops)])
-                      (when (> inf 0) (set-field! s in-flight-ops (- inf 1))))
-                    (when (and (field s closing)
-                               (= (field s handle-refs) 0)
-                               (= (field s in-flight-ops) 0))
-                      (set! bcast #t)))
-                  (void)))
-              (when bcast (condvar-broadcast! cv))))
-          (void))))))
+  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)]
+             [shards (field tbl shards)])
+    (when-let ([(Some sh) (vec-get shards (store-shard-idx handle))])
+      (let-view ([mu (field sh mu)]
+                 [cv (field sh drain-cv)])
+        (var [bcast : bool #f])
+        (let-view ([m (mutex-lock-view mu)])
+          (when-let ([(Some s) (hashmap-get-mut m handle hash-i64 eq-i64)])
+            (let ([inf (field s in-flight-ops)])
+              (when (> inf 0) (set-field! s in-flight-ops (- inf 1))))
+            (when (and (field s closing)
+                       (= (field s handle-refs) 0)
+                       (= (field s in-flight-ops) 0))
+              (set! bcast #t))))
+        (when bcast (condvar-broadcast! cv))))))
 
 (define-fn (store-get-disk-cfg [handle : i64]) -> StoreDiskCfg
   (var [cfg : StoreDiskCfg (StoreDiskCfg #f (bytes-empty) 0 OBJ_DEFAULT_CHUNKPAGES 0)])
   (when (<= handle 0) (return cfg))
-  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)])
-    (let ([sidx (store-shard-idx handle)])
-      (with-view ([shards tbl -> shards])
-        (vec-with-ref #:types (StoreShard Unit) shards sidx
-          (lambda ([sh : (Ref StoreShard)])
-            (with-view ([mu sh -> mu])
-              (let-view ([m (mutex-lock-view mu)])
-                (hashmap-with-ref #:types (i64 ObjStore Unit) m handle hash-i64 eq-i64
-                  (lambda ([s : (Ref ObjStore)])
-                    (let ([en (field s disk-cache-enabled)])
-                      (set! cfg (StoreDiskCfg
-                                  en
-                                  (if en (with-view ([cd s -> cache-dir]) (bytes-clone cd)) (bytes-empty))
-                                  (field s prefix-hash)
-                                  (field s chunk-pages)
-                                  (field s disk-budget-bytes)))))
-                  (void)))))
-          (void)))))
+  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)]
+             [shards (field tbl shards)])
+    (when-let ([(Some sh) (vec-get shards (store-shard-idx handle))])
+      (let-view ([mu (field sh mu)]
+                 [m (mutex-lock-view mu)])
+        (when-let ([(Some s) (hashmap-get m handle hash-i64 eq-i64)])
+          (let ([en (field s disk-cache-enabled)])
+            (set! cfg (StoreDiskCfg
+                        en
+                        (if en (with-view ([cd s -> cache-dir]) (bytes-clone cd)) (bytes-empty))
+                        (field s prefix-hash)
+                        (field s chunk-pages)
+                        (field s disk-budget-bytes))))))))
   cfg)
 
 (define-fn (disk-record-and-evict! [hid : i64] [cache-dir : (Ref Bytes)]
                                    [fname : (Ref Bytes)] [size : u64]) -> Unit
   #:effects (ObjDiskUnlink)
   (var [to-unlink : (Vec Bytes) (vec-new #:types (Bytes))])
-  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)])
-    (let ([sidx (store-shard-idx hid)])
-      (with-view ([shards tbl -> shards])
-        (vec-with-ref #:types (StoreShard Unit) shards sidx
-          (lambda ([sh : (Ref StoreShard)])
-            (with-view ([mu sh -> mu])
-              (let-view ([m (mutex-lock-view mu)])
-                (hashmap-with-mut #:types (i64 ObjStore Unit) m hid hash-i64 eq-i64
-                  (lambda ([s : (Mut ObjStore)])
-                    (when (field s disk-cache-enabled)
-                      (with-view #:mut ([c s -> cache])
-                        (let ([ev-cnt (let-view ([(fs fl) (bytes-slice fname)])
-                                        (s3-cache-disk-record-and-evict! c fs fl size))])
-                          (when (> ev-cnt 0)
-                            (var [ev-buf : (Array u8 256) (array-repeat (trunc u8 0) 256)])
-                            (loop ()
-                              (let ([elen (let-view #:mut ([es (array-slice ev-buf)])
-                                            (s3-cache-disk-pop-evicted! c es 256))])
-                                (when (and (> elen 0) (<= elen 256))
-                                  (let ([ev-name (let-view ([es (array-slice ev-buf)])
-                                                   (let-view ([sub (sub-slice es 0 elen)])
-                                                     (bytes-from-slice sub elen)))])
-                                    (vec-push! to-unlink (format-disk-path cache-dir ev-name)))
-                                  (recur)))))))))
-                  (void)))))
-          (void)))))
+  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)]
+             [shards (field tbl shards)])
+    (when-let ([(Some sh) (vec-get shards (store-shard-idx hid))])
+      (let-view ([mu (field sh mu)]
+                 [m (mutex-lock-view mu)])
+        (when-let ([(Some s) (hashmap-get-mut m hid hash-i64 eq-i64)])
+          (when (field s disk-cache-enabled)
+            (with-view #:mut ([c s -> cache])
+              (let ([ev-cnt (let-view ([(fs fl) (bytes-slice fname)])
+                              (s3-cache-disk-record-and-evict! c fs fl size))])
+                (when (> ev-cnt 0)
+                  (var [ev-buf : (Array u8 256) (array-repeat (trunc u8 0) 256)])
+                  (loop ()
+                    (let ([elen (let-view #:mut ([es (array-slice ev-buf)])
+                                  (s3-cache-disk-pop-evicted! c es 256))])
+                      (when (and (> elen 0) (<= elen 256))
+                        (let ([ev-name (let-view ([es (array-slice ev-buf)]
+                                                  [sub (sub-slice es 0 elen)])
+                                         (bytes-from-slice sub elen))])
+                          (vec-push! to-unlink (format-disk-path cache-dir ev-name)))
+                        (recur))))))))))))
   (let ([n (vec-len to-unlink)])
     (loop ([i : u64 0]) #:invariant (<= i n)
       (when (< i n)
-        (handle
-          (let-view ([p (vec-at to-unlink i)])
-            (let-view ([(ps pl) (bytes-slice p)])
-              (perform ObjDiskUnlink ps pl)))
-          [(VecOutOfBounds) (void)])
+        (when-let ([(Some p) (vec-get to-unlink i)])
+          (let-view ([(ps pl) (bytes-slice p)])
+            (perform ObjDiskUnlink ps pl)))
         (recur (+ i 1))))))
 
 (define-fn (disk-write-chunk! [handle : i64] [cfg : (Ref StoreDiskCfg)]
@@ -482,20 +458,15 @@
                (perform ObjDiskRead ps pl max-len out-data))])
     (unless ok (return #f))
     ;; Touch MRU position in disk LRU index under store shard lock
-    (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)])
-      (let ([sidx (store-shard-idx handle)])
-        (with-view ([shards tbl -> shards])
-          (vec-with-ref #:types (StoreShard Unit) shards sidx
-            (lambda ([sh : (Ref StoreShard)])
-              (with-view ([mu sh -> mu])
-                (let-view ([m (mutex-lock-view mu)])
-                  (hashmap-with-mut #:types (i64 ObjStore Unit) m handle hash-i64 eq-i64
-                    (lambda ([s : (Mut ObjStore)])
-                      (with-view #:mut ([c s -> cache])
-                        (let-view ([(fs fl) (bytes-slice fname)])
-                          (s3-cache-disk-touch! c fs fl))))
-                    (void)))))
-            (void)))))
+    (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)]
+               [shards (field tbl shards)])
+      (when-let ([(Some sh) (vec-get shards (store-shard-idx handle))])
+        (let-view ([mu (field sh mu)]
+                   [m (mutex-lock-view mu)])
+          (when-let ([(Some s) (hashmap-get-mut m handle hash-i64 eq-i64)])
+            (with-view #:mut ([c s -> cache])
+              (let-view ([(fs fl) (bytes-slice fname)])
+                (s3-cache-disk-touch! c fs fl)))))))
     #t))
 
 ;; ============================================================================
@@ -554,78 +525,73 @@
                        (recur (+ ci 1)))))))))])
 
       ;; 2. Update store ring cache, single-flight map & stats under store shard lock
-      (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)])
-        (let ([sidx (store-shard-idx handle)])
-          (with-view ([shards tbl -> shards])
-            (vec-with-ref #:types (StoreShard Unit) shards sidx
-              (lambda ([sh : (Ref StoreShard)])
-                (with-view ([mu sh -> mu])
-                  (let-view ([m (mutex-lock-view mu)])
-                    (hashmap-with-mut #:types (i64 ObjStore Unit) m handle hash-i64 eq-i64
-                      (lambda ([s : (Mut ObjStore)])
-                        (cond
-                          [(= kind REQ_READ_CHUNK)
-                           (if (and (= status S3_OBJ_OK) (> resp-len 0))
-                               (begin
-                                 (with-view #:mut ([c s -> cache])
-                                   (let-view ([(rs rl) (bytes-slice resp-data)])
-                                     (s3-cache-ring-put! c seg-id chunk-idx rs rl)))
-                                 (with-view #:mut ([st s -> stats])
-                                   (set-field! st bytes-read (+ (field st bytes-read) resp-len)))
-                                 (when (< resp-len (* chunk-pages OBJ_PAGE_SIZE))
-                                   (with-view #:mut ([c s -> cache])
-                                     (s3-cache-ra-note-eof! c seg-id chunk-idx))))
-                               (when (and (!= status S3_OBJ_OK) (> chunk-idx 0))
-                                 (with-view #:mut ([c s -> cache])
-                                   (s3-cache-ra-note-eof! c seg-id (- chunk-idx 1)))))
-                           (with-view #:mut ([c s -> cache])
-                             (s3-cache-sf-remove-if! c seg-id chunk-idx req-id))]
-                          [(= kind REQ_GET_HEAD)
-                           (when (= status S3_OBJ_OK)
-                             (with-view #:mut ([st s -> stats])
-                               (set-field! st bytes-read (+ (field st bytes-read) resp-len))))]
-                          [(= kind REQ_PUT_SEG)
-                           (cond
-                             [(= status S3_OBJ_OK)
-                              (with-view ([pd info -> put-data])
-                                (let ([plen (bytes-len pd)])
-                                  (when (> plen 0)
-                                    (let* ([cp (clamp-chunk-pages (field s chunk-pages))]
-                                           [cbytes (* cp OBJ_PAGE_SIZE)]
-                                           [nchunks (/ (+ plen (- cbytes 1)) cbytes)])
-                                      (let-view ([(ps pl) (bytes-slice pd)])
-                                        (loop ([ci : u64 0]) #:invariant (<= ci nchunks)
-                                          (when (< ci nchunks)
-                                            (let ([off (* ci cbytes)])
-                                              (when (< off pl)
-                                                (let* ([rem (- pl off)]
-                                                       [clen (if (> rem cbytes) cbytes rem)])
-                                                  (let-view ([sub (sub-slice ps off clen)])
-                                                    (with-view #:mut ([c s -> cache])
-                                                      (s3-cache-ring-put! c seg-id ci sub clen))))))
-                                            (recur (+ ci 1)))))
-                                      (when (> nchunks 0)
-                                        (with-view #:mut ([c s -> cache])
-                                          (s3-cache-ra-note-eof! c seg-id (- nchunks 1))))
-                                      (with-view #:mut ([st s -> stats])
-                                        (set-field! st bytes-written (+ (field st bytes-written) plen)))))))]
-                             [(= status S3_OBJ_CAS_CONFLICT)
-                              (with-view #:mut ([st s -> stats])
-                                (set-field! st cas-conflicts (+ (field st cas-conflicts) 1)))])]
-                          [(= kind REQ_CAS_HEAD)
-                           (cond
-                             [(= status S3_OBJ_OK)
-                              (with-view #:mut ([st s -> stats])
-                                (set-field! st bytes-written (+ (field st bytes-written) req-write-len)))]
-                             [(= status S3_OBJ_CAS_CONFLICT)
-                              (with-view #:mut ([st s -> stats])
-                                (set-field! st cas-conflicts (+ (field st cas-conflicts) 1)))])]
-                          [(= kind REQ_DELETE_SEG)
-                           (when (= status S3_OBJ_OK)
-                             (with-view #:mut ([c s -> cache])
-                               (s3-cache-ring-evict-seg! c seg-id)))]))
-                      (void)))))
-              (void)))))
+      (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)]
+                 [shards (field tbl shards)])
+        (when-let ([(Some sh) (vec-get shards (store-shard-idx handle))])
+          (let-view ([mu (field sh mu)]
+                     [m (mutex-lock-view mu)])
+            (when-let ([(Some s) (hashmap-get-mut m handle hash-i64 eq-i64)])
+              (cond
+                [(= kind REQ_READ_CHUNK)
+                 (if (and (= status S3_OBJ_OK) (> resp-len 0))
+                     (begin
+                       (with-view #:mut ([c s -> cache])
+                         (let-view ([(rs rl) (bytes-slice resp-data)])
+                           (s3-cache-ring-put! c seg-id chunk-idx rs rl)))
+                       (with-view #:mut ([st s -> stats])
+                         (set-field! st bytes-read (+ (field st bytes-read) resp-len)))
+                       (when (< resp-len (* chunk-pages OBJ_PAGE_SIZE))
+                         (with-view #:mut ([c s -> cache])
+                           (s3-cache-ra-note-eof! c seg-id chunk-idx))))
+                     (when (and (!= status S3_OBJ_OK) (> chunk-idx 0))
+                       (with-view #:mut ([c s -> cache])
+                         (s3-cache-ra-note-eof! c seg-id (- chunk-idx 1)))))
+                 (with-view #:mut ([c s -> cache])
+                   (s3-cache-sf-remove-if! c seg-id chunk-idx req-id))]
+                [(= kind REQ_GET_HEAD)
+                 (when (= status S3_OBJ_OK)
+                   (with-view #:mut ([st s -> stats])
+                     (set-field! st bytes-read (+ (field st bytes-read) resp-len))))]
+                [(= kind REQ_PUT_SEG)
+                 (cond
+                   [(= status S3_OBJ_OK)
+                    (with-view ([pd info -> put-data])
+                      (let ([plen (bytes-len pd)])
+                        (when (> plen 0)
+                          (let* ([cp (clamp-chunk-pages (field s chunk-pages))]
+                                 [cbytes (* cp OBJ_PAGE_SIZE)]
+                                 [nchunks (/ (+ plen (- cbytes 1)) cbytes)])
+                            (let-view ([(ps pl) (bytes-slice pd)])
+                              (loop ([ci : u64 0]) #:invariant (<= ci nchunks)
+                                (when (< ci nchunks)
+                                  (let ([off (* ci cbytes)])
+                                    (when (< off pl)
+                                      (let* ([rem (- pl off)]
+                                             [clen (if (> rem cbytes) cbytes rem)])
+                                        (let-view ([sub (sub-slice ps off clen)])
+                                          (with-view #:mut ([c s -> cache])
+                                            (s3-cache-ring-put! c seg-id ci sub clen))))))
+                                  (recur (+ ci 1)))))
+                            (when (> nchunks 0)
+                              (with-view #:mut ([c s -> cache])
+                                (s3-cache-ra-note-eof! c seg-id (- nchunks 1))))
+                            (with-view #:mut ([st s -> stats])
+                              (set-field! st bytes-written (+ (field st bytes-written) plen)))))))]
+                   [(= status S3_OBJ_CAS_CONFLICT)
+                    (with-view #:mut ([st s -> stats])
+                      (set-field! st cas-conflicts (+ (field st cas-conflicts) 1)))])]
+                [(= kind REQ_CAS_HEAD)
+                 (cond
+                   [(= status S3_OBJ_OK)
+                    (with-view #:mut ([st s -> stats])
+                      (set-field! st bytes-written (+ (field st bytes-written) req-write-len)))]
+                   [(= status S3_OBJ_CAS_CONFLICT)
+                    (with-view #:mut ([st s -> stats])
+                      (set-field! st cas-conflicts (+ (field st cas-conflicts) 1)))])]
+                [(= kind REQ_DELETE_SEG)
+                 (when (= status S3_OBJ_OK)
+                   (with-view #:mut ([c s -> cache])
+                     (s3-cache-ring-evict-seg! c seg-id)))])))))
 
       ;; 3. Unlink deleted segment's disk cache chunks OUTSIDE locks
       (when (and (= kind REQ_DELETE_SEG) (= status S3_OBJ_OK) (field dcfg enabled))
@@ -688,16 +654,13 @@
                             (obj-stats-zero)
                             (s3-cache-new cp budget)
                             (vec-new #:types (ObjDeferredSeg)))])
-      (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)])
-        (let ([sidx (store-shard-idx hid)])
-          (with-view ([shards tbl -> shards])
-            (handle
-              (let-view ([sh (vec-at shards sidx)])
-                (with-view ([mu sh -> mu])
-                  (let-view ([m (mutex-lock-view mu)])
-                    (let ([_ins (hashmap-insert! m hid store hash-i64 eq-i64)])
-                      (void)))))
-              [(VecOutOfBounds) (void)]))))
+      (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)]
+                 [shards (field tbl shards)])
+        (when-let ([(Some sh) (vec-get shards (store-shard-idx hid))])
+          (let-view ([mu (field sh mu)]
+                     [m (mutex-lock-view mu)])
+            (let ([_ins (hashmap-insert! m hid store hash-i64 eq-i64)])
+              (void)))))
       (when disk-en
         (var [names : (Vec Bytes) (vec-new #:types (Bytes))])
         (var [sizes : (Vec u64) (vec-new #:types (u64))])
@@ -706,12 +669,9 @@
         (let ([n (let ([nl (vec-len names)] [sl (vec-len sizes)]) (if (< nl sl) nl sl))])
           (loop ([i : u64 0]) #:invariant (<= i n)
             (when (< i n)
-              (let ([sz (vec-with-ref #:types (u64 u64) sizes i
-                          (lambda ([r : (Ref u64)]) (deref r)) 0)])
-                (handle
-                  (let-view ([nm (vec-at names i)])
-                    (disk-record-and-evict! hid cdir-copy nm sz))
-                  [(VecOutOfBounds) (void)]))
+              (let ([sz (if-let ([(Some r) (vec-get sizes i)]) (deref r) 0)])
+                (when-let ([(Some nm) (vec-get names i)])
+                  (disk-record-and-evict! hid cdir-copy nm sz)))
               (recur (+ i 1))))))
       hid)))
 
@@ -871,39 +831,34 @@
   (var [take-own : bool #f])
   (var [d-ops : u64 0])
   (var [d-ctx : u64 0])
-  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)])
-    (let ([sidx (store-shard-idx handle)])
-      (with-view ([shards tbl -> shards])
-        (vec-with-ref #:types (StoreShard Unit) shards sidx
-          (lambda ([sh : (Ref StoreShard)])
-            (with-view ([mu sh -> mu] [cv sh -> drain-cv])
-              (let-view ([(m tok) (mutex-lock-cond-view mu)])
-                (var [claimed : bool #f])
-                (hashmap-with-mut #:types (i64 ObjStore Unit) m handle hash-i64 eq-i64
-                  (lambda ([s : (Mut ObjStore)])
-                    (unless (field s closing)
-                      (set-field! s closing #t)
-                      (set! claimed #t)))
-                  (void))
-                (when claimed
-                  (loop ()
-                    (let ([busy : bool
-                           (hashmap-with-ref #:types (i64 ObjStore bool) m handle hash-i64 eq-i64
-                             (lambda ([s : (Ref ObjStore)])
-                               (or (> (field s handle-refs) 0)
-                                   (> (field s in-flight-ops) 0)))
-                             #f)])
-                      (when busy
-                        (condvar-wait! cv tok m)
-                        (recur))))
-                  (match (hashmap-remove! m handle hash-i64 eq-i64)
-                    [(MapSome owned)
-                     (set! shared-id (field owned shared-client-id))
-                     (set! take-own (field owned take-ownership))
-                     (set! d-ops (field owned ops))
-                     (set! d-ctx (field owned ops-ctx))]
-                    [(MapNone) (void)])))))
-          (void)))))
+  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)]
+             [shards (field tbl shards)])
+    (when-let ([(Some sh) (vec-get shards (store-shard-idx handle))])
+      (let-view ([mu (field sh mu)]
+                 [cv (field sh drain-cv)]
+                 [(m tok) (mutex-lock-cond-view mu)])
+        (var [claimed : bool #f])
+        (when-let ([(Some s) (hashmap-get-mut m handle hash-i64 eq-i64)])
+          (unless (field s closing)
+            (set-field! s closing #t)
+            (set! claimed #t)))
+        (when claimed
+          (loop ()
+            (let ([busy : bool
+                   (if-let ([(Some s) (hashmap-get m handle hash-i64 eq-i64)])
+                     (or (> (field s handle-refs) 0)
+                         (> (field s in-flight-ops) 0))
+                     #f)])
+              (when busy
+                (condvar-wait! cv tok m)
+                (recur))))
+          (match (hashmap-remove! m handle hash-i64 eq-i64)
+            [(MapSome owned)
+             (set! shared-id (field owned shared-client-id))
+             (set! take-own (field owned take-ownership))
+             (set! d-ops (field owned ops))
+             (set! d-ctx (field owned ops-ctx))]
+            [(MapNone) (void)])))))
   (cond
     [(!= shared-id 0) (s3-shared-client-release! shared-id)]
     [(and take-own (!= d-ops 0)) (perform S3DestroyBackendClient d-ops d-ctx)]))
@@ -922,22 +877,18 @@
 
       ;; 1. Fast check: already closing / in ring / in single-flight
       (var [skip : bool #f])
-      (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)])
-        (let ([sidx (store-shard-idx handle)])
-          (with-view ([shards tbl -> shards])
-            (vec-with-ref #:types (StoreShard Unit) shards sidx
-              (lambda ([sh : (Ref StoreShard)])
-                (with-view ([mu sh -> mu])
-                  (let-view ([m (mutex-lock-view mu)])
-                    (set! skip
-                      (hashmap-with-ref #:types (i64 ObjStore bool) m handle hash-i64 eq-i64
-                        (lambda ([s : (Ref ObjStore)])
-                          (or (field s closing)
-                              (with-view ([c s -> cache])
-                                (or (s3-cache-ring-contains? c seg-id chunk-idx)
-                                    (!= (s3-cache-sf-find c seg-id chunk-idx) 0)))))
-                        #t)))))
-              (void)))))
+      (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)]
+                 [shards (field tbl shards)])
+        (when-let ([(Some sh) (vec-get shards (store-shard-idx handle))])
+          (let-view ([mu (field sh mu)]
+                     [m (mutex-lock-view mu)])
+            (set! skip
+              (if-let ([(Some s) (hashmap-get m handle hash-i64 eq-i64)])
+                (or (field s closing)
+                    (with-view ([c s -> cache])
+                      (or (s3-cache-ring-contains? c seg-id chunk-idx)
+                          (!= (s3-cache-sf-find c seg-id chunk-idx) 0))))
+                #t)))))
       (when skip (return (void)))
 
       ;; 2. Check Tier-2 disk cache OUTSIDE lock
@@ -945,24 +896,19 @@
         (var [ddata : Bytes (bytes-empty)])
         (when (disk-read-chunk! handle dcfg seg-id chunk-idx ddata)
           (let ([dlen (bytes-len ddata)])
-            (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)])
-              (let ([sidx (store-shard-idx handle)])
-                (with-view ([shards tbl -> shards])
-                  (vec-with-ref #:types (StoreShard Unit) shards sidx
-                    (lambda ([sh : (Ref StoreShard)])
-                      (with-view ([mu sh -> mu])
-                        (let-view ([m (mutex-lock-view mu)])
-                          (hashmap-with-mut #:types (i64 ObjStore Unit) m handle hash-i64 eq-i64
-                            (lambda ([s : (Mut ObjStore)])
-                              (with-view #:mut ([c s -> cache])
-                                (let-view ([(ds dl) (bytes-slice ddata)])
-                                  (s3-cache-ring-put! c seg-id chunk-idx ds dl))
-                                (when (< dlen (* cp OBJ_PAGE_SIZE))
-                                  (s3-cache-ra-note-eof! c seg-id chunk-idx)))
-                              (with-view #:mut ([st s -> stats])
-                                (set-field! st disk-cache-hits (+ (field st disk-cache-hits) 1))))
-                            (void)))))
-                    (void))))))
+            (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)]
+                       [shards (field tbl shards)])
+              (when-let ([(Some sh) (vec-get shards (store-shard-idx handle))])
+                (let-view ([mu (field sh mu)]
+                           [m (mutex-lock-view mu)])
+                  (when-let ([(Some s) (hashmap-get-mut m handle hash-i64 eq-i64)])
+                    (with-view #:mut ([c s -> cache])
+                      (let-view ([(ds dl) (bytes-slice ddata)])
+                        (s3-cache-ring-put! c seg-id chunk-idx ds dl))
+                      (when (< dlen (* cp OBJ_PAGE_SIZE))
+                        (s3-cache-ra-note-eof! c seg-id chunk-idx)))
+                    (with-view #:mut ([st s -> stats])
+                      (set-field! st disk-cache-hits (+ (field st disk-cache-hits) 1))))))))
           (return (void))))
 
       ;; 3. Re-check under lock and submit async Range GET
@@ -971,40 +917,35 @@
       (var [vops : u64 0])
       (var [vctx : u64 0])
       (var [key : Bytes (bytes-empty)])
-      (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)])
-        (let ([sidx (store-shard-idx handle)])
-          (with-view ([shards tbl -> shards])
-            (vec-with-ref #:types (StoreShard Unit) shards sidx
-              (lambda ([sh : (Ref StoreShard)])
-                (with-view ([mu sh -> mu])
-                  (let-view ([m (mutex-lock-view mu)])
-                    (hashmap-with-mut #:types (i64 ObjStore Unit) m handle hash-i64 eq-i64
-                      (lambda ([s : (Mut ObjStore)])
-                        (let ([already (or (field s closing)
-                                           (with-view ([c s -> cache])
-                                             (or (s3-cache-ring-contains? c seg-id chunk-idx)
-                                                 (!= (s3-cache-sf-find c seg-id chunk-idx) 0))))])
-                          (unless already
-                            (let* ([id (s3-req-alloc-id!)]
-                                   [req (s3-req-new id REQ_READ_CHUNK handle seg-id chunk-idx
-                                                    start-page cp 0 (bytes-empty) 2)])
-                              (with-view #:mut ([c s -> cache])
-                                (s3-cache-sf-insert! c seg-id chunk-idx id))
-                              (s3-req-insert! req)
-                              (let ([inf (+ (field s in-flight-ops) 1)])
-                                (set-field! s in-flight-ops inf)
-                                (with-view #:mut ([st s -> stats])
-                                  (when (> inf (field st peak-in-flight))
-                                    (set-field! st peak-in-flight inf))
-                                  (set-field! st gets (+ (field st gets) 1))
-                                  (set-field! st prefetches (+ (field st prefetches) 1))))
-                              (set! rid id)
-                              (set! vops (field s ops))
-                              (set! vctx (field s ops-ctx))
-                              (set! key (with-view ([pfx s -> prefix]) (format-seg-key pfx seg-id)))
-                              (set! launched #t)))))
-                      (void)))))
-              (void)))))
+      (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)]
+                 [shards (field tbl shards)])
+        (when-let ([(Some sh) (vec-get shards (store-shard-idx handle))])
+          (let-view ([mu (field sh mu)]
+                     [m (mutex-lock-view mu)])
+            (when-let ([(Some s) (hashmap-get-mut m handle hash-i64 eq-i64)])
+              (let ([already (or (field s closing)
+                                 (with-view ([c s -> cache])
+                                   (or (s3-cache-ring-contains? c seg-id chunk-idx)
+                                       (!= (s3-cache-sf-find c seg-id chunk-idx) 0))))])
+                (unless already
+                  (let* ([id (s3-req-alloc-id!)]
+                         [req (s3-req-new id REQ_READ_CHUNK handle seg-id chunk-idx
+                                          start-page cp 0 (bytes-empty) 2)])
+                    (with-view #:mut ([c s -> cache])
+                      (s3-cache-sf-insert! c seg-id chunk-idx id))
+                    (s3-req-insert! req)
+                    (let ([inf (+ (field s in-flight-ops) 1)])
+                      (set-field! s in-flight-ops inf)
+                      (with-view #:mut ([st s -> stats])
+                        (when (> inf (field st peak-in-flight))
+                          (set-field! st peak-in-flight inf))
+                        (set-field! st gets (+ (field st gets) 1))
+                        (set-field! st prefetches (+ (field st prefetches) 1))))
+                    (set! rid id)
+                    (set! vops (field s ops))
+                    (set! vctx (field s ops-ctx))
+                    (set! key (with-view ([pfx s -> prefix]) (format-seg-key pfx seg-id)))
+                    (set! launched #t))))))))
       (when launched
         (let ([rc (let-view ([(ks kl) (bytes-slice key)])
                     (perform ObjVtableGetRange vops vctx ks kl
@@ -1047,43 +988,38 @@
     (var [hit-kind : i32 0]) ;; 0 = miss, 1 = ring hit, 2 = coalesced SF hit
     (var [hit-rn : i64 0])
     (var [hit-rid : u64 0])
-    (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)])
-      (let ([sidx (store-shard-idx handle)])
-        (with-view ([shards tbl -> shards])
-          (vec-with-ref #:types (StoreShard Unit) shards sidx
-            (lambda ([sh : (Ref StoreShard)])
-              (with-view ([mu sh -> mu])
-                (let-view ([m (mutex-lock-view mu)])
-                  (hashmap-with-mut #:types (i64 ObjStore Unit) m handle hash-i64 eq-i64
-                    (lambda ([s : (Mut ObjStore)])
-                      (let ([rn (with-view #:mut ([c s -> cache])
-                                  (s3-cache-ring-get-page! c seg-id chunk-idx chunk-start-page
-                                                           page-idx out-buf ocap))])
-                        (if (!= rn -2)
-                            (begin
-                              (with-view #:mut ([st s -> stats])
-                                (set-field! st ring-cache-hits (+ (field st ring-cache-hits) 1)))
-                              (when (and (!= seg-id 0) (not (field s closing)))
-                                (let ([inf (field s in-flight-ops)])
-                                  (with-view #:mut ([c s -> cache])
-                                    (set! ra-n (let-view #:mut ([ras (array-slice ra-chunks)])
-                                                 (s3-cache-ra-plan! c seg-id chunk-idx inf ras 12))))))
-                              (set! hit-kind 1)
-                              (set! hit-rn rn))
-                            (let ([existing (with-view ([c s -> cache])
-                                              (s3-cache-sf-find c seg-id chunk-idx))])
-                              (when (and (!= existing 0) (s3-req-inc-ref! existing))
-                                (with-view #:mut ([st s -> stats])
-                                  (set-field! st coalesced-hits (+ (field st coalesced-hits) 1)))
-                                (when (and (!= seg-id 0) (not (field s closing)))
-                                  (let ([inf (field s in-flight-ops)])
-                                    (with-view #:mut ([c s -> cache])
-                                      (set! ra-n (let-view #:mut ([ras (array-slice ra-chunks)])
-                                                   (s3-cache-ra-plan! c seg-id chunk-idx inf ras 12))))))
-                                (set! hit-kind 2)
-                                (set! hit-rid existing))))))
-                    (void)))))
-            (void)))))
+    (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)]
+               [shards (field tbl shards)])
+      (when-let ([(Some sh) (vec-get shards (store-shard-idx handle))])
+        (let-view ([mu (field sh mu)]
+                   [m (mutex-lock-view mu)])
+          (when-let ([(Some s) (hashmap-get-mut m handle hash-i64 eq-i64)])
+            (let ([rn (with-view #:mut ([c s -> cache])
+                        (s3-cache-ring-get-page! c seg-id chunk-idx chunk-start-page
+                                                 page-idx out-buf ocap))])
+              (if (!= rn -2)
+                  (begin
+                    (with-view #:mut ([st s -> stats])
+                      (set-field! st ring-cache-hits (+ (field st ring-cache-hits) 1)))
+                    (when (and (!= seg-id 0) (not (field s closing)))
+                      (let ([inf (field s in-flight-ops)])
+                        (with-view #:mut ([c s -> cache])
+                          (set! ra-n (let-view #:mut ([ras (array-slice ra-chunks)])
+                                       (s3-cache-ra-plan! c seg-id chunk-idx inf ras 12))))))
+                    (set! hit-kind 1)
+                    (set! hit-rn rn))
+                  (let ([existing (with-view ([c s -> cache])
+                                    (s3-cache-sf-find c seg-id chunk-idx))])
+                    (when (and (!= existing 0) (s3-req-inc-ref! existing))
+                      (with-view #:mut ([st s -> stats])
+                        (set-field! st coalesced-hits (+ (field st coalesced-hits) 1)))
+                      (when (and (!= seg-id 0) (not (field s closing)))
+                        (let ([inf (field s in-flight-ops)])
+                          (with-view #:mut ([c s -> cache])
+                            (set! ra-n (let-view #:mut ([ras (array-slice ra-chunks)])
+                                         (s3-cache-ra-plan! c seg-id chunk-idx inf ras 12))))))
+                      (set! hit-kind 2)
+                      (set! hit-rid existing)))))))))
     (when (= hit-kind 1)
       (when (> ra-n 0) (obj-dispatch-ra! handle seg-id ra-chunks ra-n))
       (store-release-ref! handle)
@@ -1102,29 +1038,24 @@
         (let* ([dlen (bytes-len ddata)]
                [n (let-view ([(ds dl) (bytes-slice ddata)])
                     (s3-req-extract-page! ds dl chunk-start-page page-idx out-buf ocap))])
-          (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)])
-            (let ([sidx (store-shard-idx handle)])
-              (with-view ([shards tbl -> shards])
-                (vec-with-ref #:types (StoreShard Unit) shards sidx
-                  (lambda ([sh : (Ref StoreShard)])
-                    (with-view ([mu sh -> mu])
-                      (let-view ([m (mutex-lock-view mu)])
-                        (hashmap-with-mut #:types (i64 ObjStore Unit) m handle hash-i64 eq-i64
-                          (lambda ([s : (Mut ObjStore)])
-                            (with-view #:mut ([c s -> cache])
-                              (let-view ([(ds dl) (bytes-slice ddata)])
-                                (s3-cache-ring-put! c seg-id chunk-idx ds dl))
-                              (when (< dlen (* cp OBJ_PAGE_SIZE))
-                                (s3-cache-ra-note-eof! c seg-id chunk-idx)))
-                            (with-view #:mut ([st s -> stats])
-                              (set-field! st disk-cache-hits (+ (field st disk-cache-hits) 1)))
-                            (when (and (!= seg-id 0) (not (field s closing)))
-                              (let ([inf (field s in-flight-ops)])
-                                (with-view #:mut ([c s -> cache])
-                                  (set! ra-n (let-view #:mut ([ras (array-slice ra-chunks)])
-                                               (s3-cache-ra-plan! c seg-id chunk-idx inf ras 12)))))))
-                          (void)))))
-                  (void)))))
+          (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)]
+                     [shards (field tbl shards)])
+            (when-let ([(Some sh) (vec-get shards (store-shard-idx handle))])
+              (let-view ([mu (field sh mu)]
+                         [m (mutex-lock-view mu)])
+                (when-let ([(Some s) (hashmap-get-mut m handle hash-i64 eq-i64)])
+                  (with-view #:mut ([c s -> cache])
+                    (let-view ([(ds dl) (bytes-slice ddata)])
+                      (s3-cache-ring-put! c seg-id chunk-idx ds dl))
+                    (when (< dlen (* cp OBJ_PAGE_SIZE))
+                      (s3-cache-ra-note-eof! c seg-id chunk-idx)))
+                  (with-view #:mut ([st s -> stats])
+                    (set-field! st disk-cache-hits (+ (field st disk-cache-hits) 1)))
+                  (when (and (!= seg-id 0) (not (field s closing)))
+                    (let ([inf (field s in-flight-ops)])
+                      (with-view #:mut ([c s -> cache])
+                        (set! ra-n (let-view #:mut ([ras (array-slice ra-chunks)])
+                                     (s3-cache-ra-plan! c seg-id chunk-idx inf ras 12))))))))))
           (when (> ra-n 0) (obj-dispatch-ra! handle seg-id ra-chunks ra-n))
           (store-release-ref! handle)
           (mut-set! out-req-id 0)
@@ -1134,66 +1065,61 @@
     (var [vops : u64 0])
     (var [vctx : u64 0])
     (var [key : Bytes (bytes-empty)])
-    (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)])
-      (let ([sidx (store-shard-idx handle)])
-        (with-view ([shards tbl -> shards])
-          (vec-with-ref #:types (StoreShard Unit) shards sidx
-            (lambda ([sh : (Ref StoreShard)])
-              (with-view ([mu sh -> mu])
-                (let-view ([m (mutex-lock-view mu)])
-                  (hashmap-with-mut #:types (i64 ObjStore Unit) m handle hash-i64 eq-i64
-                    (lambda ([s : (Mut ObjStore)])
-                      (let ([rn (with-view #:mut ([c s -> cache])
-                                  (s3-cache-ring-get-page! c seg-id chunk-idx chunk-start-page
-                                                           page-idx out-buf ocap))])
-                        (if (!= rn -2)
-                            (begin
-                              (with-view #:mut ([st s -> stats])
-                                (set-field! st ring-cache-hits (+ (field st ring-cache-hits) 1)))
-                              (when (and (!= seg-id 0) (not (field s closing)))
-                                (let ([inf (field s in-flight-ops)])
-                                  (with-view #:mut ([c s -> cache])
-                                    (set! ra-n (let-view #:mut ([ras (array-slice ra-chunks)])
-                                                 (s3-cache-ra-plan! c seg-id chunk-idx inf ras 12))))))
-                              (set! hit-kind 1)
-                              (set! hit-rn rn))
-                            (let ([existing (with-view ([c s -> cache])
-                                              (s3-cache-sf-find c seg-id chunk-idx))])
-                              (if (and (!= existing 0) (s3-req-inc-ref! existing))
-                                  (begin
-                                    (with-view #:mut ([st s -> stats])
-                                      (set-field! st coalesced-hits (+ (field st coalesced-hits) 1)))
-                                    (when (and (!= seg-id 0) (not (field s closing)))
-                                      (let ([inf (field s in-flight-ops)])
-                                        (with-view #:mut ([c s -> cache])
-                                          (set! ra-n (let-view #:mut ([ras (array-slice ra-chunks)])
-                                                       (s3-cache-ra-plan! c seg-id chunk-idx inf ras 12))))))
-                                    (set! hit-kind 2)
-                                    (set! hit-rid existing))
-                                  (let* ([id (s3-req-alloc-id!)]
-                                         [req (s3-req-new id REQ_READ_CHUNK handle seg-id chunk-idx
-                                                          chunk-start-page cp 0 (bytes-empty) 2)])
-                                    (with-view #:mut ([c s -> cache])
-                                      (s3-cache-sf-insert! c seg-id chunk-idx id))
-                                    (s3-req-insert! req)
-                                    (let ([inf (+ (field s in-flight-ops) 1)])
-                                      (set-field! s in-flight-ops inf)
-                                      (with-view #:mut ([st s -> stats])
-                                        (when (> inf (field st peak-in-flight))
-                                          (set-field! st peak-in-flight inf))
-                                        (set-field! st gets (+ (field st gets) 1))))
-                                    (when (and (!= seg-id 0) (not (field s closing)))
-                                      (let ([inf (field s in-flight-ops)])
-                                        (with-view #:mut ([c s -> cache])
-                                          (set! ra-n (let-view #:mut ([ras (array-slice ra-chunks)])
-                                                       (s3-cache-ra-plan! c seg-id chunk-idx inf ras 12))))))
-                                    (set! hit-kind 3)
-                                    (set! hit-rid id)
-                                    (set! vops (field s ops))
-                                    (set! vctx (field s ops-ctx))
-                                    (set! key (with-view ([pfx s -> prefix]) (format-seg-key pfx seg-id)))))))))
-                    (void)))))
-            (void)))))
+    (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)]
+               [shards (field tbl shards)])
+      (when-let ([(Some sh) (vec-get shards (store-shard-idx handle))])
+        (let-view ([mu (field sh mu)]
+                   [m (mutex-lock-view mu)])
+          (when-let ([(Some s) (hashmap-get-mut m handle hash-i64 eq-i64)])
+            (let ([rn (with-view #:mut ([c s -> cache])
+                        (s3-cache-ring-get-page! c seg-id chunk-idx chunk-start-page
+                                                 page-idx out-buf ocap))])
+              (if (!= rn -2)
+                  (begin
+                    (with-view #:mut ([st s -> stats])
+                      (set-field! st ring-cache-hits (+ (field st ring-cache-hits) 1)))
+                    (when (and (!= seg-id 0) (not (field s closing)))
+                      (let ([inf (field s in-flight-ops)])
+                        (with-view #:mut ([c s -> cache])
+                          (set! ra-n (let-view #:mut ([ras (array-slice ra-chunks)])
+                                       (s3-cache-ra-plan! c seg-id chunk-idx inf ras 12))))))
+                    (set! hit-kind 1)
+                    (set! hit-rn rn))
+                  (let ([existing (with-view ([c s -> cache])
+                                    (s3-cache-sf-find c seg-id chunk-idx))])
+                    (if (and (!= existing 0) (s3-req-inc-ref! existing))
+                        (begin
+                          (with-view #:mut ([st s -> stats])
+                            (set-field! st coalesced-hits (+ (field st coalesced-hits) 1)))
+                          (when (and (!= seg-id 0) (not (field s closing)))
+                            (let ([inf (field s in-flight-ops)])
+                              (with-view #:mut ([c s -> cache])
+                                (set! ra-n (let-view #:mut ([ras (array-slice ra-chunks)])
+                                             (s3-cache-ra-plan! c seg-id chunk-idx inf ras 12))))))
+                          (set! hit-kind 2)
+                          (set! hit-rid existing))
+                        (let* ([id (s3-req-alloc-id!)]
+                               [req (s3-req-new id REQ_READ_CHUNK handle seg-id chunk-idx
+                                                chunk-start-page cp 0 (bytes-empty) 2)])
+                          (with-view #:mut ([c s -> cache])
+                            (s3-cache-sf-insert! c seg-id chunk-idx id))
+                          (s3-req-insert! req)
+                          (let ([inf (+ (field s in-flight-ops) 1)])
+                            (set-field! s in-flight-ops inf)
+                            (with-view #:mut ([st s -> stats])
+                              (when (> inf (field st peak-in-flight))
+                                (set-field! st peak-in-flight inf))
+                              (set-field! st gets (+ (field st gets) 1))))
+                          (when (and (!= seg-id 0) (not (field s closing)))
+                            (let ([inf (field s in-flight-ops)])
+                              (with-view #:mut ([c s -> cache])
+                                (set! ra-n (let-view #:mut ([ras (array-slice ra-chunks)])
+                                             (s3-cache-ra-plan! c seg-id chunk-idx inf ras 12))))))
+                          (set! hit-kind 3)
+                          (set! hit-rid id)
+                          (set! vops (field s ops))
+                          (set! vctx (field s ops-ctx))
+                          (set! key (with-view ([pfx s -> prefix]) (format-seg-key pfx seg-id))))))))))))
 
     (when (= hit-kind 1)
       (when (> ra-n 0) (obj-dispatch-ra! handle seg-id ra-chunks ra-n))
@@ -1251,39 +1177,34 @@
          [req (s3-req-new rid kind handle seg-id 0 0 0 req-write-len put-data 2)])
     (s3-req-insert! req)
     (var [ok : bool #f])
-    (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)])
-      (let ([sidx (store-shard-idx handle)])
-        (with-view ([shards tbl -> shards])
-          (vec-with-ref #:types (StoreShard Unit) shards sidx
-            (lambda ([sh : (Ref StoreShard)])
-              (with-view ([mu sh -> mu])
-                (let-view ([m (mutex-lock-view mu)])
-                  (hashmap-with-mut #:types (i64 ObjStore Unit) m handle hash-i64 eq-i64
-                    (lambda ([s : (Mut ObjStore)])
-                      (let ([inf (+ (field s in-flight-ops) 1)])
-                        (set-field! s in-flight-ops inf)
-                        (with-view #:mut ([st s -> stats])
-                          (when (> inf (field st peak-in-flight))
-                            (set-field! st peak-in-flight inf))
-                          (cond
-                            [(= stat-kind 0) (set-field! st gets (+ (field st gets) 1))]
-                            [(= stat-kind 1) (set-field! st puts (+ (field st puts) 1))]
-                            [(= stat-kind 2) (set-field! st cas-puts (+ (field st cas-puts) 1))]
-                            [else            (set-field! st deletes (+ (field st deletes) 1))])))
-                      (mut-set! out-ops (field s ops))
-                      (mut-set! out-ctx (field s ops-ctx))
-                      (cond
-                        [(= key-mode 0)
-                         (mut-set! out-key (with-view ([pfx s -> prefix]) (format-seg-key pfx seg-id)))]
-                        [(= key-mode 1)
-                         (mut-set! out-key (with-view ([pfx s -> prefix] [hr s -> head-rel-key])
-                                             (format-head-key pfx hr)))]
-                        [else
-                         (mut-set! out-key (with-view ([pfx s -> prefix])
-                                             (format-meta-key-slice pfx rel rlen)))])
-                      (set! ok #t))
-                    (void)))))
-            (void)))))
+    (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)]
+               [shards (field tbl shards)])
+      (when-let ([(Some sh) (vec-get shards (store-shard-idx handle))])
+        (let-view ([mu (field sh mu)]
+                   [m (mutex-lock-view mu)])
+          (when-let ([(Some s) (hashmap-get-mut m handle hash-i64 eq-i64)])
+            (let ([inf (+ (field s in-flight-ops) 1)])
+              (set-field! s in-flight-ops inf)
+              (with-view #:mut ([st s -> stats])
+                (when (> inf (field st peak-in-flight))
+                  (set-field! st peak-in-flight inf))
+                (cond
+                  [(= stat-kind 0) (set-field! st gets (+ (field st gets) 1))]
+                  [(= stat-kind 1) (set-field! st puts (+ (field st puts) 1))]
+                  [(= stat-kind 2) (set-field! st cas-puts (+ (field st cas-puts) 1))]
+                  [else            (set-field! st deletes (+ (field st deletes) 1))])))
+            (mut-set! out-ops (field s ops))
+            (mut-set! out-ctx (field s ops-ctx))
+            (cond
+              [(= key-mode 0)
+               (mut-set! out-key (with-view ([pfx s -> prefix]) (format-seg-key pfx seg-id)))]
+              [(= key-mode 1)
+               (mut-set! out-key (with-view ([pfx s -> prefix] [hr s -> head-rel-key])
+                                   (format-head-key pfx hr)))]
+              [else
+               (mut-set! out-key (with-view ([pfx s -> prefix])
+                                   (format-meta-key-slice pfx rel rlen)))])
+            (set! ok #t)))))
     (if ok
         rid
         (begin
@@ -1509,19 +1430,14 @@
                                  [ref-name : (Ref (Slice u8 rlen))] [rlen : u64]) -> i32
   (unless (store-acquire-ref! handle) (return S3_OBJ_ERR))
   (var [copy : Bytes (if (> rlen 0) (bytes-from-slice ref-name rlen) (bytes-empty))])
-  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)])
-    (let ([sidx (store-shard-idx handle)])
-      (with-view ([shards tbl -> shards])
-        (vec-with-ref #:types (StoreShard Unit) shards sidx
-          (lambda ([sh : (Ref StoreShard)])
-            (with-view ([mu sh -> mu])
-              (let-view ([m (mutex-lock-view mu)])
-                (hashmap-with-mut #:types (i64 ObjStore Unit) m handle hash-i64 eq-i64
-                  (lambda ([s : (Mut ObjStore)])
-                    (with-view #:mut ([rn s -> ref-name]) (swap! copy rn))
-                    (set-field! s ref-kind (if (!= ref-kind 0) 1 0)))
-                  (void)))))
-          (void)))))
+  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)]
+             [shards (field tbl shards)])
+    (when-let ([(Some sh) (vec-get shards (store-shard-idx handle))])
+      (let-view ([mu (field sh mu)]
+                 [m (mutex-lock-view mu)])
+        (when-let ([(Some s) (hashmap-get-mut m handle hash-i64 eq-i64)])
+          (with-view #:mut ([rn s -> ref-name]) (swap! copy rn))
+          (set-field! s ref-kind (if (!= ref-kind 0) 1 0))))))
   (store-release-ref! handle)
   S3_OBJ_OK)
 
@@ -1533,25 +1449,20 @@
   (mut-set! out-len 0)
   (when (> cap 0) (slice-set! out-name 0 0))
   (unless (store-acquire-ref! handle) (return S3_OBJ_ERR))
-  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)])
-    (let ([sidx (store-shard-idx handle)])
-      (with-view ([shards tbl -> shards])
-        (vec-with-ref #:types (StoreShard Unit) shards sidx
-          (lambda ([sh : (Ref StoreShard)])
-            (with-view ([mu sh -> mu])
-              (let-view ([m (mutex-lock-view mu)])
-                (hashmap-with-ref #:types (i64 ObjStore Unit) m handle hash-i64 eq-i64
-                  (lambda ([s : (Ref ObjStore)])
-                    (mut-set! out-ref-kind (field s ref-kind))
-                    (with-view ([rn s -> ref-name])
-                      (let-view ([(ns nl) (bytes-slice rn)])
-                        (mut-set! out-len nl)
-                        (when (> cap 0)
-                          (let ([cp (if (< nl cap) nl cap)])
-                            (when (> cp 0) (slice-copy! out-name 0 ns 0 cp))
-                            (when (< cp cap) (slice-set! out-name cp 0)))))))
-                  (void)))))
-          (void)))))
+  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)]
+             [shards (field tbl shards)])
+    (when-let ([(Some sh) (vec-get shards (store-shard-idx handle))])
+      (let-view ([mu (field sh mu)]
+                 [m (mutex-lock-view mu)])
+        (when-let ([(Some s) (hashmap-get m handle hash-i64 eq-i64)])
+          (mut-set! out-ref-kind (field s ref-kind))
+          (let-view ([rn (field s ref-name)]
+                     [(ns nl) (bytes-slice rn)])
+            (mut-set! out-len nl)
+            (when (> cap 0)
+              (let ([cp (if (< nl cap) nl cap)])
+                (when (> cp 0) (slice-copy! out-name 0 ns 0 cp))
+                (when (< cp cap) (slice-set! out-name cp 0)))))))))
   (store-release-ref! handle)
   S3_OBJ_OK)
 
@@ -1560,68 +1471,51 @@
   (when (or (= rlen 0) (>= rlen 256)) (return S3_OBJ_ERR))
   (unless (store-acquire-ref! handle) (return S3_OBJ_ERR))
   (var [copy : Bytes (bytes-from-slice rel-key rlen)])
-  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)])
-    (let ([sidx (store-shard-idx handle)])
-      (with-view ([shards tbl -> shards])
-        (vec-with-ref #:types (StoreShard Unit) shards sidx
-          (lambda ([sh : (Ref StoreShard)])
-            (with-view ([mu sh -> mu])
-              (let-view ([m (mutex-lock-view mu)])
-                (hashmap-with-mut #:types (i64 ObjStore Unit) m handle hash-i64 eq-i64
-                  (lambda ([s : (Mut ObjStore)])
-                    (with-view #:mut ([hr s -> head-rel-key]) (swap! copy hr)))
-                  (void)))))
-          (void)))))
+  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)]
+             [shards (field tbl shards)])
+    (when-let ([(Some sh) (vec-get shards (store-shard-idx handle))])
+      (let-view ([mu (field sh mu)]
+                 [m (mutex-lock-view mu)])
+        (when-let ([(Some s) (hashmap-get-mut m handle hash-i64 eq-i64)])
+          (with-view #:mut ([hr s -> head-rel-key]) (swap! copy hr))))))
   (store-release-ref! handle)
   S3_OBJ_OK)
 
 (define-fn (s3-obj-defer-gc-seg! [handle : i64] [seg-id : u64] [retired-at : u64]) -> Unit
   (when (or (<= handle 0) (= seg-id 0)) (return (void)))
   (unless (store-acquire-ref! handle) (return (void)))
-  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)])
-    (let ([sidx (store-shard-idx handle)])
-      (with-view ([shards tbl -> shards])
-        (vec-with-ref #:types (StoreShard Unit) shards sidx
-          (lambda ([sh : (Ref StoreShard)])
-            (with-view ([mu sh -> mu])
-              (let-view ([m (mutex-lock-view mu)])
-                (hashmap-with-mut #:types (i64 ObjStore Unit) m handle hash-i64 eq-i64
-                  (lambda ([s : (Mut ObjStore)])
-                    (with-view #:mut ([dq s -> deferred-gc])
-                      (let ([n (vec-len dq)])
-                        (var [found : bool #f])
-                        (loop ([i : u64 0]) #:invariant (<= i n)
-                          (when (and (< i n) (not found))
-                            (vec-with-mut #:types (ObjDeferredSeg Unit) dq i
-                              (lambda ([e : (Mut ObjDeferredSeg)])
-                                (when (= (field e seg-id) seg-id)
-                                  (set! found #t)
-                                  (when (< retired-at (field e retired-at))
-                                    (set-field! e retired-at retired-at))))
-                              (void))
-                            (recur (+ i 1))))
-                        (unless found
-                          (vec-push! dq (ObjDeferredSeg seg-id retired-at))))))
-                  (void)))))
-          (void)))))
+  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)]
+             [shards (field tbl shards)])
+    (when-let ([(Some sh) (vec-get shards (store-shard-idx handle))])
+      (let-view ([mu (field sh mu)]
+                 [m (mutex-lock-view mu)])
+        (when-let ([(Some s) (hashmap-get-mut m handle hash-i64 eq-i64)])
+          (with-view #:mut ([dq s -> deferred-gc])
+            (let ([n (vec-len dq)])
+              (var [found : bool #f])
+              (loop ([i : u64 0]) #:invariant (<= i n)
+                (when (and (< i n) (not found))
+                  (when-let ([(Some e) (vec-get-mut dq i)])
+                    (when (= (field e seg-id) seg-id)
+                      (set! found #t)
+                      (when (< retired-at (field e retired-at))
+                        (set-field! e retired-at retired-at))))
+                  (recur (+ i 1))))
+              (unless found
+                (vec-push! dq (ObjDeferredSeg seg-id retired-at)))))))))
   (store-release-ref! handle))
 
 (define-fn (s3-obj-deferred-gc-count [handle : i64]) -> u64
   (when (<= handle 0) (return 0))
   (unless (store-acquire-ref! handle) (return 0))
   (var [cnt : u64 0])
-  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)])
-    (let ([sidx (store-shard-idx handle)])
-      (with-view ([shards tbl -> shards])
-        (vec-with-ref #:types (StoreShard Unit) shards sidx
-          (lambda ([sh : (Ref StoreShard)])
-            (with-view ([mu sh -> mu])
-              (let-view ([m (mutex-lock-view mu)])
-                (hashmap-with-ref #:types (i64 ObjStore Unit) m handle hash-i64 eq-i64
-                  (lambda ([s : (Ref ObjStore)])
-                    (with-view ([dq s -> deferred-gc]) (set! cnt (vec-len dq))))
-                  (void)))))
-          (void)))))
+  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)]
+             [shards (field tbl shards)])
+    (when-let ([(Some sh) (vec-get shards (store-shard-idx handle))])
+      (let-view ([mu (field sh mu)]
+                 [m (mutex-lock-view mu)])
+        (when-let ([(Some s) (hashmap-get m handle hash-i64 eq-i64)])
+          (with-view ([dq s -> deferred-gc]) (set! cnt (vec-len dq)))))))
   (store-release-ref! handle)
   cnt)
 
@@ -1630,18 +1524,13 @@
   (when (<= handle 0) (return 0))
   (unless (store-acquire-ref! handle) (return 0))
   (var [ops : u64 0])
-  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)])
-    (let ([sidx (store-shard-idx handle)])
-      (with-view ([shards tbl -> shards])
-        (vec-with-ref #:types (StoreShard Unit) shards sidx
-          (lambda ([sh : (Ref StoreShard)])
-            (with-view ([mu sh -> mu])
-              (let-view ([m (mutex-lock-view mu)])
-                (hashmap-with-ref #:types (i64 ObjStore Unit) m handle hash-i64 eq-i64
-                  (lambda ([s : (Ref ObjStore)])
-                    (set! ops (field s ops)))
-                  (void)))))
-          (void)))))
+  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)]
+             [shards (field tbl shards)])
+    (when-let ([(Some sh) (vec-get shards (store-shard-idx handle))])
+      (let-view ([mu (field sh mu)]
+                 [m (mutex-lock-view mu)])
+        (when-let ([(Some s) (hashmap-get m handle hash-i64 eq-i64)])
+          (set! ops (field s ops))))))
   (store-release-ref! handle)
   ops)
 
@@ -1649,34 +1538,27 @@
   (when (<= handle 0) (return 0))
   (unless (store-acquire-ref! handle) (return 0))
   (var [sid : u64 0])
-  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)])
-    (let ([sidx (store-shard-idx handle)])
-      (with-view ([shards tbl -> shards])
-        (vec-with-ref #:types (StoreShard Unit) shards sidx
-          (lambda ([sh : (Ref StoreShard)])
-            (with-view ([mu sh -> mu])
-              (let-view ([m (mutex-lock-view mu)])
-                (hashmap-with-mut #:types (i64 ObjStore Unit) m handle hash-i64 eq-i64
-                  (lambda ([s : (Mut ObjStore)])
-                    (with-view #:mut ([dq s -> deferred-gc])
-                      (let ([n (vec-len dq)])
-                        (loop ([i : u64 0]) #:invariant (<= i n)
-                          (when (< i n)
-                            (var [hit : bool #f])
-                            (var [hsid : u64 0])
-                            (vec-with-ref #:types (ObjDeferredSeg Unit) dq i
-                              (lambda ([e : (Ref ObjDeferredSeg)])
-                                (when (<= (field e retired-at) max-retired-at)
-                                  (set! hit #t)
-                                  (set! hsid (field e seg-id))))
-                              (void))
-                            (if hit
-                                (begin
-                                  (let ([_rm (vec-swap-remove! dq i)]) (void))
-                                  (set! sid hsid))
-                                (recur (+ i 1))))))))
-                  (void)))))
-          (void)))))
+  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)]
+             [shards (field tbl shards)])
+    (when-let ([(Some sh) (vec-get shards (store-shard-idx handle))])
+      (let-view ([mu (field sh mu)]
+                 [m (mutex-lock-view mu)])
+        (when-let ([(Some s) (hashmap-get-mut m handle hash-i64 eq-i64)])
+          (with-view #:mut ([dq s -> deferred-gc])
+            (let ([n (vec-len dq)])
+              (loop ([i : u64 0]) #:invariant (<= i n)
+                (when (< i n)
+                  (var [hit : bool #f])
+                  (var [hsid : u64 0])
+                  (when-let ([(Some e) (vec-get dq i)])
+                    (when (<= (field e retired-at) max-retired-at)
+                      (set! hit #t)
+                      (set! hsid (field e seg-id))))
+                  (if hit
+                      (begin
+                        (let ([_rm (vec-swap-remove! dq i)]) (void))
+                        (set! sid hsid))
+                      (recur (+ i 1)))))))))))
   (store-release-ref! handle)
   sid)
 
@@ -1686,24 +1568,16 @@
   (when (<= handle 0) (return 0))
   (unless (store-acquire-ref! handle) (return 0))
   (var [sid : u64 0])
-  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)])
-    (let ([sidx (store-shard-idx handle)])
-      (with-view ([shards tbl -> shards])
-        (vec-with-ref #:types (StoreShard Unit) shards sidx
-          (lambda ([sh : (Ref StoreShard)])
-            (with-view ([mu sh -> mu])
-              (let-view ([m (mutex-lock-view mu)])
-                (hashmap-with-ref #:types (i64 ObjStore Unit) m handle hash-i64 eq-i64
-                  (lambda ([s : (Ref ObjStore)])
-                    (with-view ([dq s -> deferred-gc])
-                      (when (< idx (vec-len dq))
-                        (vec-with-ref #:types (ObjDeferredSeg Unit) dq idx
-                          (lambda ([e : (Ref ObjDeferredSeg)])
-                            (set! sid (field e seg-id))
-                            (mut-set! out-retired-at (field e retired-at)))
-                          (void)))))
-                  (void)))))
-          (void)))))
+  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)]
+             [shards (field tbl shards)])
+    (when-let ([(Some sh) (vec-get shards (store-shard-idx handle))])
+      (let-view ([mu (field sh mu)]
+                 [m (mutex-lock-view mu)])
+        (when-let ([(Some s) (hashmap-get m handle hash-i64 eq-i64)])
+          (with-view ([dq s -> deferred-gc])
+            (when-let ([(Some e) (vec-get dq idx)])
+              (set! sid (field e seg-id))
+              (mut-set! out-retired-at (field e retired-at))))))))
   (store-release-ref! handle)
   sid)
 
@@ -1714,17 +1588,13 @@
   (unless (store-acquire-ref! handle)
     (let ([r (perform ObjCsprngU64)]) (return (if (= r 0) 1 r))))
   (var [salt : u64 0])
-  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)])
-    (let ([sidx (store-shard-idx handle)])
-      (with-view ([shards tbl -> shards])
-        (vec-with-ref #:types (StoreShard Unit) shards sidx
-          (lambda ([sh : (Ref StoreShard)])
-            (with-view ([mu sh -> mu])
-              (let-view ([m (mutex-lock-view mu)])
-                (hashmap-with-ref #:types (i64 ObjStore Unit) m handle hash-i64 eq-i64
-                  (lambda ([s : (Ref ObjStore)]) (set! salt (field s seg-salt)))
-                  (void)))))
-          (void)))))
+  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)]
+             [shards (field tbl shards)])
+    (when-let ([(Some sh) (vec-get shards (store-shard-idx handle))])
+      (let-view ([mu (field sh mu)]
+                 [m (mutex-lock-view mu)])
+        (when-let ([(Some s) (hashmap-get m handle hash-i64 eq-i64)])
+          (set! salt (field s seg-salt))))))
   (store-release-ref! handle)
   (if (= salt 0) 1 salt))
 
@@ -1735,18 +1605,13 @@
   (let* ([dcfg (store-get-disk-cfg handle)]
          [cp (clamp-chunk-pages (field dcfg chunk-pages))]
          [chunk-idx (/ page-idx cp)])
-    (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)])
-      (let ([sidx (store-shard-idx handle)])
-        (with-view ([shards tbl -> shards])
-          (vec-with-ref #:types (StoreShard Unit) shards sidx
-            (lambda ([sh : (Ref StoreShard)])
-              (with-view ([mu sh -> mu])
-                (let-view ([m (mutex-lock-view mu)])
-                  (hashmap-with-mut #:types (i64 ObjStore Unit) m handle hash-i64 eq-i64
-                    (lambda ([s : (Mut ObjStore)])
-                      (with-view #:mut ([c s -> cache]) (s3-cache-ring-evict-seg! c seg-id)))
-                    (void)))))
-            (void)))))
+    (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)]
+               [shards (field tbl shards)])
+      (when-let ([(Some sh) (vec-get shards (store-shard-idx handle))])
+        (let-view ([mu (field sh mu)]
+                   [m (mutex-lock-view mu)])
+          (when-let ([(Some s) (hashmap-get-mut m handle hash-i64 eq-i64)])
+            (with-view #:mut ([c s -> cache]) (s3-cache-ring-evict-seg! c seg-id))))))
     (when (field dcfg enabled)
       (let* ([fname (format-disk-filename (field dcfg prefix-hash) seg-id chunk-idx cp)]
              [fpath (with-view ([cdir dcfg -> cache-dir]) (format-disk-path cdir fname))])
@@ -1757,16 +1622,12 @@
 (define-fn (s3-obj-get-stats [handle : i64]) -> ObjStats
   (var [out : ObjStats (obj-stats-zero)])
   (unless (store-acquire-ref! handle) (return out))
-  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)])
-    (let ([sidx (store-shard-idx handle)])
-      (with-view ([shards tbl -> shards])
-        (vec-with-ref #:types (StoreShard Unit) shards sidx
-          (lambda ([sh : (Ref StoreShard)])
-            (with-view ([mu sh -> mu])
-              (let-view ([m (mutex-lock-view mu)])
-                (hashmap-with-ref #:types (i64 ObjStore Unit) m handle hash-i64 eq-i64
-                  (lambda ([s : (Ref ObjStore)]) (set! out (field s stats)))
-                  (void)))))
-          (void)))))
+  (let-view ([tbl (once-box-get-or-init (static-ref G_STORE_TABLE) store-init-table)]
+             [shards (field tbl shards)])
+    (when-let ([(Some sh) (vec-get shards (store-shard-idx handle))])
+      (let-view ([mu (field sh mu)]
+                 [m (mutex-lock-view mu)])
+        (when-let ([(Some s) (hashmap-get m handle hash-i64 eq-i64)])
+          (set! out (field s stats))))))
   (store-release-ref! handle)
   out)

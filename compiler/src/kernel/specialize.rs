@@ -11,11 +11,14 @@
 //!   7. Resolves `sizeof` in deferred obligations for the build target's `ptr_size` and
 //!      discharges them via in-process `libz3`.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::rc::Rc;
 
 use crate::kernel::ast::*;
-use crate::kernel::layout::LayoutEnv;
+use crate::kernel::layout::{LayoutCache, LayoutEnv};
+use crate::kernel::persist::ScopeMap;
 use crate::kernel::smt::{discharge_obligations, SmtStats};
 use crate::sexpr::Loc;
 use crate::sha256::sha256_hex;
@@ -232,9 +235,26 @@ fn format_type_qualified(ty: &Type) -> String {
                 go(e, out);
                 out.push(')');
             }
+            Type::Ref(e) => {
+                out.push_str("Ref(");
+                go(e, out);
+                out.push(')');
+            }
+            Type::Mut(e) => {
+                out.push_str("Mut(");
+                go(e, out);
+                out.push(')');
+            }
             Type::Actor(r) => out.push_str(&format!("Actor({})", ref_sort_key(r))),
-            Type::Fn(ps, r, no_susp) => {
-                out.push_str(if *no_susp { "FnNS(" } else { "Fn(" });
+            Type::Fn(ps, r, qual) => {
+                out.push_str("Fn");
+                if qual.no_suspend {
+                    out.push_str("NS");
+                }
+                if qual.send {
+                    out.push_str("S");
+                }
+                out.push('(');
                 for p in ps {
                     out.push_str(&format!("{:?}:", p.mode));
                     go(&p.ty, out);
@@ -305,7 +325,7 @@ fn resolve_ref_key<V>(
         if by_ref.contains_key(r) {
             return r.clone();
         }
-        if let Some(k) = by_name.get(&r.name) {
+        if let Some(k) = by_name.get(r.name.as_str()) {
             return k.clone();
         }
         return r.clone();
@@ -320,7 +340,7 @@ fn resolve_ref_key<V>(
     if by_ref.contains_key(&loc_cand) {
         return loc_cand;
     }
-    if let Some(k) = by_name.get(&r.name) {
+    if let Some(k) = by_name.get(r.name.as_str()) {
         return k.clone();
     }
     if let Some(mp) = cur_mod {
@@ -437,6 +457,7 @@ fn rename_vars_in_expr(e: &Expr, ren: &HashMap<String, String>) -> Expr {
         | ExprKind::Unit
         | ExprKind::SizeOf(_)
         | ExprKind::StructMakeNamed { .. }
+        | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
         | ExprKind::StaticRef { .. }
         | ExprKind::TlsGet { .. }
         | ExprKind::CfnRef { .. } => e.kind.clone(),
@@ -546,6 +567,21 @@ fn rename_vars_in_expr(e: &Expr, ren: &HashMap<String, String>) -> Expr {
             field_exprs: field_exprs.iter().map(|x| rename_vars_in_expr(x, ren)).collect(),
             union_field: union_field.clone(),
         },
+        ExprKind::DestructStruct { struct_ref, type_args, fields, field_types, target, body, drops } => {
+            let mut r = ren.clone();
+            for f in fields {
+                r.remove(f);
+            }
+            ExprKind::DestructStruct {
+                struct_ref: struct_ref.clone(),
+                type_args: type_args.clone(),
+                fields: fields.clone(),
+                field_types: field_types.clone(),
+                target: Box::new(rename_vars_in_expr(target, ren)),
+                body: Box::new(rename_vars_in_expr(body, &r)),
+                drops: drops.iter().map(|d| rename_drop(d, &r)).collect(),
+            }
+        }
         ExprKind::Field { target, field_name } => ExprKind::Field {
             target: Box::new(rename_vars_in_expr(target, ren)),
             field_name: field_name.clone(),
@@ -825,6 +861,7 @@ fn free_vars_ordered(e: &Expr, bound: &HashSet<String>) -> Vec<String> {
             | ExprKind::Assert(_)
             | ExprKind::SizeOf(_)
             | ExprKind::StructMakeNamed { .. }
+            | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
             | ExprKind::StaticRef { .. }
             | ExprKind::TlsGet { .. }
             | ExprKind::CfnRef { .. } => {}
@@ -902,6 +939,14 @@ fn free_vars_ordered(e: &Expr, bound: &HashSet<String>) -> Vec<String> {
                     }
                     walk(&arm.body, &b2, seen, acc);
                 }
+            }
+            ExprKind::DestructStruct { fields, target, body, .. } => {
+                walk(target, bnd, seen, acc);
+                let mut b2 = bnd.clone();
+                for f in fields {
+                    b2.insert(f.clone());
+                }
+                walk(body, &b2, seen, acc);
             }
             ExprKind::Switch { target, arms, default } => {
                 walk(target, bnd, seen, acc);
@@ -1062,7 +1107,10 @@ fn unify_type_var(pat: &Type, conc: &Type, env: &mut HashMap<String, Type>) {
         | (Type::Shared(pe), Type::Shared(ce))
         | (Type::In(_, pe), Type::In(_, ce))
         | (Type::AtomicPtr(pe), Type::AtomicPtr(ce))
-        | (Type::MaybeUninit(pe), Type::MaybeUninit(ce)) => unify_type_var(pe, ce, env),
+        | (Type::MaybeUninit(pe), Type::MaybeUninit(ce))
+        | (Type::Ref(pe), Type::Ref(ce))
+        | (Type::Mut(pe), Type::Mut(ce))
+        | (Type::Mut(pe), Type::Ref(ce)) => unify_type_var(pe, ce, env),
         (Type::Struct(_, pas), Type::Struct(_, cas))
         | (Type::Union(_, pas), Type::Union(_, cas)) => {
             for (p, c) in pas.iter().zip(cas.iter()) {
@@ -1077,21 +1125,89 @@ fn unify_type_var(pat: &Type, conc: &Type, env: &mut HashMap<String, Type>) {
 // Main Specializer State
 // ============================================================================
 
-#[derive(Clone)]
+/// Interns abort-effect refs (user effects and the synthetic retags made per lifted closure)
+/// so abort sets hold small integers instead of path-qualified strings.
+#[derive(Default)]
+struct AbortIds {
+    by_ref: HashMap<KRef, u32>,
+    refs: Vec<KRef>,
+}
+
+impl AbortIds {
+    fn id(&mut self, r: &KRef) -> u32 {
+        if let Some(&id) = self.by_ref.get(r) {
+            return id;
+        }
+        let id = self.refs.len() as u32;
+        self.refs.push(r.clone());
+        self.by_ref.insert(r.clone(), id);
+        id
+    }
+}
+
+/// A sorted set of `AbortIds` ids with O(1) `clone`; the storage is shared until modified.
+#[derive(Clone, Debug, Default)]
+struct AbortSet(Option<Rc<Vec<u32>>>);
+
+impl AbortSet {
+    fn ids(&self) -> &[u32] {
+        self.0.as_deref().map_or(&[], |v| v.as_slice())
+    }
+
+    fn len(&self) -> usize {
+        self.ids().len()
+    }
+
+    fn contains(&self, id: u32) -> bool {
+        self.ids().binary_search(&id).is_ok()
+    }
+
+    fn insert(&mut self, id: u32) {
+        if let Err(at) = self.ids().binary_search(&id) {
+            Rc::make_mut(self.0.get_or_insert_with(Default::default)).insert(at, id);
+        }
+    }
+
+    fn union(&mut self, other: &AbortSet) {
+        let (a, b) = (self.ids(), other.ids());
+        if b.is_empty() {
+            return;
+        }
+        if a.is_empty() {
+            *self = other.clone();
+            return;
+        }
+        let mut merged = Vec::with_capacity(a.len() + b.len());
+        let (mut i, mut j) = (0, 0);
+        while i < a.len() && j < b.len() {
+            let next = a[i].min(b[j]);
+            i += usize::from(a[i] == next);
+            j += usize::from(b[j] == next);
+            merged.push(next);
+        }
+        merged.extend_from_slice(&a[i..]);
+        merged.extend_from_slice(&b[j..]);
+        if merged.len() != a.len() {
+            self.0 = Some(Rc::new(merged));
+        }
+    }
+}
+
 struct ActiveFrame {
     fn_ref: KRef,
     type_args: Vec<Type>,
     closure_key: Vec<(String, String)>,
     handler_key: Vec<(KRef, String)>,
     handler_sharing: Vec<Vec<usize>>,
-    callee_active_retags: HashSet<KRef>,
+    callee_active_retags: AbortSet,
 }
 
-struct Specializer {
+struct Specializer<'a> {
     ptr_size: usize,
     checked: bool,
 
     struct_by_ref: HashMap<KRef, DStruct>,
+    layout_cache: LayoutCache,
     struct_by_name: HashMap<String, KRef>,
     union_by_ref: HashMap<KRef, DUnion>,
     union_by_name: HashMap<String, KRef>,
@@ -1103,7 +1219,7 @@ struct Specializer {
     global_by_name: HashMap<String, KRef>,
     dispatch_table_by_ref: HashMap<KRef, (String, DDispatchTable)>,
     dispatch_table_by_name: HashMap<String, KRef>,
-    fn_by_ref: HashMap<KRef, (String, DFn)>,
+    fn_by_ref: HashMap<KRef, (&'a str, &'a DFn)>,
     fn_by_name: HashMap<String, KRef>,
     root_export_c_by_ref: HashMap<KRef, DExportC>,
     root_export_c_by_name: HashMap<String, KRef>,
@@ -1114,16 +1230,17 @@ struct Specializer {
     deferred_by_fn: HashMap<(String, String), Vec<Obligation>>,
 
     abort_effect_refs: Vec<KRef>,
-    all_abort_effects_set: HashSet<KRef>,
+    abort_ids: RefCell<AbortIds>,
+    all_abort_effects_set: AbortSet,
     fn_call_effs_cache: HashMap<KRef, HashSet<KRef>>,
     plain_name_counts: HashMap<String, usize>,
 
     used_names: HashSet<String>,
-    synth_retag_set: HashSet<KRef>,
+    synth_retag_set: AbortSet,
     spec_memo: HashMap<String, String>, // canonical spec-key string -> spec_fn_name
     callable_memo: HashMap<String, Vec<(String, Vec<(KRef, KRef)>)>>,
-    spec_fn_may_abort_map: HashMap<String, HashSet<KRef>>,
-    spec_fn_retags_map: HashMap<String, HashSet<KRef>>,
+    spec_fn_may_abort_map: HashMap<String, AbortSet>,
+    spec_fn_retags_map: HashMap<String, AbortSet>,
     spec_fns: Vec<SpecFn>,
     dispatch_table_memo: HashMap<String, String>,
     spec_dispatch_tables: Vec<SpecDispatchTable>,
@@ -1147,7 +1264,7 @@ struct Specializer {
     view_inline_counter: usize,
 }
 
-impl Specializer {
+impl<'a> Specializer<'a> {
     fn collect_deferred_for(
         &mut self,
         cur_mod: &str,
@@ -1201,7 +1318,7 @@ impl Specializer {
         if let Some(g) = self.global_by_ref.get(gref) {
             return Ok((gref.clone(), g.clone()));
         }
-        if let Some(cr) = self.global_by_name.get(&gref.name) {
+        if let Some(cr) = self.global_by_name.get(gref.name.as_str()) {
             if let Some(g) = self.global_by_ref.get(cr) {
                 return Ok((cr.clone(), g.clone()));
             }
@@ -1214,10 +1331,10 @@ impl Specializer {
 
     fn layout(&self) -> LayoutEnv<'_> {
         LayoutEnv {
-            structs: &self.struct_by_ref,
-            unions: &self.union_by_ref,
+            structs: (&self.struct_by_ref).into(),
+            unions: (&self.union_by_ref).into(),
             ptr_size: self.ptr_size,
-            cache: None,
+            cache: Some(&self.layout_cache),
         }
     }
 
@@ -1252,15 +1369,17 @@ impl Specializer {
     fn make_callable_abort_ref(&mut self, orig_ref: &KRef, lifted_name: &str) -> KRef {
         let r = KRef {
             mod_path: orig_ref.mod_path.clone(),
-            name: format!("{}__retag_{}", orig_ref.name, lifted_name),
+            name: format!("{}__retag_{}", orig_ref.name, lifted_name).into(),
         };
-        self.synth_retag_set.insert(r.clone());
+        let id = self.abort_id(&r);
+        self.synth_retag_set.insert(id);
         if let Some(orig_decl) = self.effect_by_ref.get(orig_ref).cloned() {
             self.effect_by_ref.insert(
                 r.clone(),
                 DEffect {
-                    name: r.name.clone(),
+                    name: r.name.to_string(),
                     kind: EffectKind::Abort,
+                    is_taint: false,
                     params: orig_decl.params,
                     ret_ty: Type::Never,
                     requires: orig_decl.requires,
@@ -1335,35 +1454,38 @@ impl Specializer {
         self.retag_aborts(e, &rev, ty, loc)
     }
 
-    fn expr_may_aborts(
-        &self,
-        e: &Expr,
-        handled: &HashSet<KRef>,
-        active_stack: &[ActiveFrame],
-        self_fn: Option<&str>,
-    ) -> HashSet<KRef> {
-        let mut out = HashSet::new();
+    fn abort_id(&self, r: &KRef) -> u32 {
+        self.abort_ids.borrow_mut().id(r)
+    }
+
+    /// Abort effects that evaluating `e` may raise past `e` itself.
+    fn expr_may_aborts(&self, e: &Expr, active_stack: &[Rc<ActiveFrame>], self_fn: Option<&str>) -> AbortSet {
+        let mut out = AbortSet::default();
+        self.add_may_aborts(e, active_stack, self_fn, &mut out);
+        out
+    }
+
+    fn add_may_aborts(&self, e: &Expr, active_stack: &[Rc<ActiveFrame>], self_fn: Option<&str>, out: &mut AbortSet) {
         match &e.kind {
             ExprKind::Perform { eff_ref, args } => {
-                if !handled.contains(eff_ref) && !eff_ref.is_suspend() {
-                    out.insert(eff_ref.clone());
+                if !eff_ref.is_suspend() {
+                    out.insert(self.abort_id(eff_ref));
                 }
                 for a in args {
-                    out.extend(self.expr_may_aborts(a, handled, active_stack, self_fn));
+                    self.add_may_aborts(a, active_stack, self_fn, out);
                 }
             }
             ExprKind::Handle { body, clauses } => {
-                let empty = HashSet::new();
-                let raised = self.expr_may_aborts(body, &empty, active_stack, self_fn);
-                let caught: HashSet<KRef> = clauses.iter().map(|c| c.eff_ref.clone()).collect();
-                for r in &raised {
-                    if !caught.contains(r) && !handled.contains(r) {
-                        out.insert(r.clone());
+                let raised = self.expr_may_aborts(body, active_stack, self_fn);
+                let caught: Vec<u32> = clauses.iter().map(|c| self.abort_id(&c.eff_ref)).collect();
+                for &r in raised.ids() {
+                    if !caught.contains(&r) {
+                        out.insert(r);
                     }
                 }
-                for cl in clauses {
-                    if raised.contains(&cl.eff_ref) {
-                        out.extend(self.expr_may_aborts(&cl.body, handled, active_stack, self_fn));
+                for (cl, &id) in clauses.iter().zip(&caught) {
+                    if raised.contains(id) {
+                        self.add_may_aborts(&cl.body, active_stack, self_fn, out);
                     }
                 }
             }
@@ -1371,42 +1493,34 @@ impl Specializer {
                 if let Callee::Local(name) = callee {
                     if self_fn != Some(name.as_str()) && !self.used_imports_c.contains_key(name) {
                         if let Some(ab) = self.spec_fn_may_abort_map.get(name) {
-                            for r in ab {
-                                if !handled.contains(r) {
-                                    out.insert(r.clone());
-                                }
-                            }
+                            out.union(ab);
                         } else {
                             // Unfinished ancestor: over-approximate soundly
-                            for r in &self.all_abort_effects_set {
-                                if !handled.contains(r) {
-                                    out.insert(r.clone());
-                                }
-                            }
+                            out.union(&self.all_abort_effects_set);
                             for f in active_stack {
-                                for r in &f.callee_active_retags {
-                                    if !handled.contains(r) {
-                                        out.insert(r.clone());
-                                    }
-                                }
+                                out.union(&f.callee_active_retags);
                             }
                         }
                     }
                 }
                 for a in args {
-                    out.extend(self.expr_may_aborts(a, handled, active_stack, self_fn));
+                    self.add_may_aborts(a, active_stack, self_fn, out);
                 }
             }
             ExprKind::Let { bindings, body, .. } | ExprKind::Loop { bindings, body, .. } => {
                 for b in bindings {
-                    out.extend(self.expr_may_aborts(&b.init, handled, active_stack, self_fn));
+                    self.add_may_aborts(&b.init, active_stack, self_fn, out);
                 }
-                out.extend(self.expr_may_aborts(body, handled, active_stack, self_fn));
+                self.add_may_aborts(body, active_stack, self_fn, out);
+            }
+            ExprKind::DestructStruct { target, body, .. } => {
+                self.add_may_aborts(target, active_stack, self_fn, out);
+                self.add_may_aborts(body, active_stack, self_fn, out);
             }
             ExprKind::If { cond, then_br, else_br } => {
-                out.extend(self.expr_may_aborts(cond, handled, active_stack, self_fn));
-                out.extend(self.expr_may_aborts(then_br, handled, active_stack, self_fn));
-                out.extend(self.expr_may_aborts(else_br, handled, active_stack, self_fn));
+                self.add_may_aborts(cond, active_stack, self_fn, out);
+                self.add_may_aborts(then_br, active_stack, self_fn, out);
+                self.add_may_aborts(else_br, active_stack, self_fn, out);
             }
             ExprKind::Begin(es)
             | ExprKind::ArrayMake(es)
@@ -1416,7 +1530,7 @@ impl Specializer {
             | ExprKind::UnionMake { field_exprs: es, .. }
             | ExprKind::ActorSpawn { inits: es, .. } => {
                 for x in es {
-                    out.extend(self.expr_may_aborts(x, handled, active_stack, self_fn));
+                    self.add_may_aborts(x, active_stack, self_fn, out);
                 }
             }
             ExprKind::Field { target, .. }
@@ -1426,43 +1540,43 @@ impl Specializer {
             | ExprKind::Unsafe(target)
             | ExprKind::WithArena { body: target, .. }
             | ExprKind::WithEpoch(target) => {
-                out.extend(self.expr_may_aborts(target, handled, active_stack, self_fn));
+                self.add_may_aborts(target, active_stack, self_fn, out);
             }
             ExprKind::SetField { target, val, .. } => {
-                out.extend(self.expr_may_aborts(target, handled, active_stack, self_fn));
-                out.extend(self.expr_may_aborts(val, handled, active_stack, self_fn));
+                self.add_may_aborts(target, active_stack, self_fn, out);
+                self.add_may_aborts(val, active_stack, self_fn, out);
             }
             ExprKind::ArrayRef { target, index } | ExprKind::SliceRef { target, index } => {
-                out.extend(self.expr_may_aborts(target, handled, active_stack, self_fn));
-                out.extend(self.expr_may_aborts(index, handled, active_stack, self_fn));
+                self.add_may_aborts(target, active_stack, self_fn, out);
+                self.add_may_aborts(index, active_stack, self_fn, out);
             }
             ExprKind::ArraySet { target, index, val } | ExprKind::SliceSet { target, index, val } => {
-                out.extend(self.expr_may_aborts(target, handled, active_stack, self_fn));
-                out.extend(self.expr_may_aborts(index, handled, active_stack, self_fn));
-                out.extend(self.expr_may_aborts(val, handled, active_stack, self_fn));
+                self.add_may_aborts(target, active_stack, self_fn, out);
+                self.add_may_aborts(index, active_stack, self_fn, out);
+                self.add_may_aborts(val, active_stack, self_fn, out);
             }
             ExprKind::Match { target, arms, .. } => {
-                out.extend(self.expr_may_aborts(target, handled, active_stack, self_fn));
+                self.add_may_aborts(target, active_stack, self_fn, out);
                 for arm in arms {
-                    out.extend(self.expr_may_aborts(&arm.body, handled, active_stack, self_fn));
+                    self.add_may_aborts(&arm.body, active_stack, self_fn, out);
                 }
             }
             ExprKind::Switch { target, arms, default } => {
-                out.extend(self.expr_may_aborts(target, handled, active_stack, self_fn));
+                self.add_may_aborts(target, active_stack, self_fn, out);
                 for arm in arms {
-                    out.extend(self.expr_may_aborts(&arm.body, handled, active_stack, self_fn));
+                    self.add_may_aborts(&arm.body, active_stack, self_fn, out);
                 }
-                out.extend(self.expr_may_aborts(default, handled, active_stack, self_fn));
+                self.add_may_aborts(default, active_stack, self_fn, out);
             }
             ExprKind::TailCall { args, .. } => {
                 for a in args {
-                    out.extend(self.expr_may_aborts(a, handled, active_stack, self_fn));
+                    self.add_may_aborts(a, active_stack, self_fn, out);
                 }
             }
             ExprKind::Dispatch { index, args, .. } => {
-                out.extend(self.expr_may_aborts(index, handled, active_stack, self_fn));
+                self.add_may_aborts(index, active_stack, self_fn, out);
                 for a in args {
-                    out.extend(self.expr_may_aborts(a, handled, active_stack, self_fn));
+                    self.add_may_aborts(a, active_stack, self_fn, out);
                 }
             }
             ExprKind::LetView { view, body, .. } => {
@@ -1473,49 +1587,48 @@ impl Specializer {
                     | ViewExpr::SharedDeref(t)
                     | ViewExpr::InDeref(t)
                     | ViewExpr::MaybeUninitDeref(t)
-                    | ViewExpr::Alias(t) => out.extend(self.expr_may_aborts(t, handled, active_stack, self_fn)),
+                    | ViewExpr::Alias(t) => self.add_may_aborts(t, active_stack, self_fn, out),
                     ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => {}
                     ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
-                        out.extend(self.expr_may_aborts(t, handled, active_stack, self_fn));
-                        out.extend(self.expr_may_aborts(i, handled, active_stack, self_fn));
+                        self.add_may_aborts(t, active_stack, self_fn, out);
+                        self.add_may_aborts(i, active_stack, self_fn, out);
                     }
                     ViewExpr::SubSlice(t, s, l) => {
-                        out.extend(self.expr_may_aborts(t, handled, active_stack, self_fn));
-                        out.extend(self.expr_may_aborts(s, handled, active_stack, self_fn));
-                        out.extend(self.expr_may_aborts(l, handled, active_stack, self_fn));
+                        self.add_may_aborts(t, active_stack, self_fn, out);
+                        self.add_may_aborts(s, active_stack, self_fn, out);
+                        self.add_may_aborts(l, active_stack, self_fn, out);
                     }
                 }
-                out.extend(self.expr_may_aborts(body, handled, active_stack, self_fn));
+                self.add_may_aborts(body, active_stack, self_fn, out);
             }
             ExprKind::ViewJoin { view_body, cont_body, .. } => {
-                out.extend(self.expr_may_aborts(view_body, handled, active_stack, self_fn));
-                out.extend(self.expr_may_aborts(cont_body, handled, active_stack, self_fn));
+                self.add_may_aborts(view_body, active_stack, self_fn, out);
+                self.add_may_aborts(cont_body, active_stack, self_fn, out);
             }
             ExprKind::ViewYield { args, .. } => {
                 for a in args {
-                    out.extend(self.expr_may_aborts(a, handled, active_stack, self_fn));
+                    self.add_may_aborts(a, active_stack, self_fn, out);
                 }
             }
             ExprKind::ForIndex { bound, body, .. } => {
-                out.extend(self.expr_may_aborts(bound, handled, active_stack, self_fn));
-                out.extend(self.expr_may_aborts(body, handled, active_stack, self_fn));
+                self.add_may_aborts(bound, active_stack, self_fn, out);
+                self.add_may_aborts(body, active_stack, self_fn, out);
             }
             ExprKind::Defer { cleanup, body } => {
-                out.extend(self.expr_may_aborts(cleanup, handled, active_stack, self_fn));
-                out.extend(self.expr_may_aborts(body, handled, active_stack, self_fn));
+                self.add_may_aborts(cleanup, active_stack, self_fn, out);
+                self.add_may_aborts(body, active_stack, self_fn, out);
             }
             ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
-                out.extend(self.expr_may_aborts(actor, handled, active_stack, self_fn));
+                self.add_may_aborts(actor, active_stack, self_fn, out);
                 for a in args {
-                    out.extend(self.expr_may_aborts(a, handled, active_stack, self_fn));
+                    self.add_may_aborts(a, active_stack, self_fn, out);
                 }
             }
             _ => {}
         }
-        out
     }
 
-    fn register_concrete_type(&mut self, ty: &Type, active_stack: &[ActiveFrame]) -> Result<(), String> {
+    fn register_concrete_type(&mut self, ty: &Type, active_stack: &[Rc<ActiveFrame>]) -> Result<(), String> {
         let mut pending_drops: Vec<(KRef, Vec<Type>, KRef, KRef)> = Vec::new();
         self.walk_concrete_type(ty, &mut pending_drops)?;
         for (skey, targs, dfn, dfn_key) in pending_drops {
@@ -1636,7 +1749,9 @@ impl Specializer {
             | Type::Shared(e)
             | Type::In(_, e)
             | Type::AtomicPtr(e)
-            | Type::MaybeUninit(e) => self.walk_concrete_type(e, pending_drops)?,
+            | Type::MaybeUninit(e)
+            | Type::Ref(e)
+            | Type::Mut(e) => self.walk_concrete_type(e, pending_drops)?,
             _ => {}
         }
         Ok(())
@@ -1650,9 +1765,15 @@ impl Specializer {
         tenv: &HashMap<String, Type>,
     ) -> Result<Vec<(Mode, Type)>, String> {
         let mode = if is_mut { Mode::Mut } else { Mode::Ref };
+        let unwrap_ref = |t: Type| -> Type {
+            match t {
+                Type::Ref(inner) | Type::Mut(inner) => *inner,
+                other => other,
+            }
+        };
         match v {
             ViewExpr::Field(target, fname) => {
-                let tty = target.ty_ref().subst_types(tenv);
+                let tty = unwrap_ref(target.ty_ref().subst_types(tenv));
                 let Type::Struct(sref, targs) = tty else {
                     return Err(format!("bedrock [specialize]: field view on non-struct {}", tty));
                 };
@@ -1664,14 +1785,14 @@ impl Specializer {
                 Ok(vec![(mode, fty)])
             }
             ViewExpr::SliceAt(target, _) => {
-                let tty = target.ty_ref().subst_types(tenv);
+                let tty = unwrap_ref(target.ty_ref().subst_types(tenv));
                 match tty {
                     Type::Slice(elem, _) | Type::Array(elem, _) => Ok(vec![(mode, *elem)]),
                     _ => Err(format!("bedrock [specialize]: slice-at on non-slice {}", tty)),
                 }
             }
             ViewExpr::SubSlice(target, _, _) => {
-                let tty = target.ty_ref().subst_types(tenv);
+                let tty = unwrap_ref(target.ty_ref().subst_types(tenv));
                 match tty {
                     Type::Slice(elem, _) | Type::Array(elem, _) => {
                         Ok(vec![(mode, Type::Slice(elem, Box::new(Ix::Lit(0, 64))))])
@@ -1680,7 +1801,7 @@ impl Specializer {
                 }
             }
             ViewExpr::SplitAt(target, _) => {
-                let tty = target.ty_ref().subst_types(tenv);
+                let tty = unwrap_ref(target.ty_ref().subst_types(tenv));
                 match tty {
                     Type::Slice(elem, _) => {
                         let st = Type::Slice(elem, Box::new(Ix::Lit(0, 64)));
@@ -1690,35 +1811,35 @@ impl Specializer {
                 }
             }
             ViewExpr::ArraySlice(target) => {
-                let tty = target.ty_ref().subst_types(tenv);
+                let tty = unwrap_ref(target.ty_ref().subst_types(tenv));
                 let Type::Array(elem, len) = tty else {
                     return Err(format!("bedrock [specialize]: array-slice on non-array {}", tty));
                 };
                 Ok(vec![(mode, Type::Slice(elem, Box::new(Ix::Lit(len as i128, 64))))])
             }
             ViewExpr::BoxDeref(target) => {
-                let tty = target.ty_ref().subst_types(tenv);
+                let tty = unwrap_ref(target.ty_ref().subst_types(tenv));
                 let Type::Box(elem) = tty else {
                     return Err(format!("bedrock [specialize]: box-deref on non-Box {}", tty));
                 };
                 Ok(vec![(mode, *elem)])
             }
             ViewExpr::SharedDeref(target) => {
-                let tty = target.ty_ref().subst_types(tenv);
+                let tty = unwrap_ref(target.ty_ref().subst_types(tenv));
                 let Type::Shared(elem) = tty else {
                     return Err(format!("bedrock [specialize]: shared-deref on non-Shared {}", tty));
                 };
                 Ok(vec![(Mode::Ref, *elem)])
             }
             ViewExpr::InDeref(target) => {
-                let tty = target.ty_ref().subst_types(tenv);
+                let tty = unwrap_ref(target.ty_ref().subst_types(tenv));
                 let Type::In(_, elem) = tty else {
                     return Err(format!("bedrock [specialize]: in-deref on non-In {}", tty));
                 };
                 Ok(vec![(mode, *elem)])
             }
             ViewExpr::MaybeUninitDeref(target) => {
-                let tty = target.ty_ref().subst_types(tenv);
+                let tty = unwrap_ref(target.ty_ref().subst_types(tenv));
                 let Type::MaybeUninit(elem) = tty else {
                     return Err(format!(
                         "bedrock [specialize]: maybe-uninit-deref on non-MaybeUninit {}",
@@ -1736,7 +1857,7 @@ impl Specializer {
                 Type::Slice(Box::new(Type::U8), Box::new(Ix::Lit(bs.len() as i128, 64))),
             )]),
             ViewExpr::Alias(target) => {
-                let tty = target.ty_ref().subst_types(tenv);
+                let tty = unwrap_ref(target.ty_ref().subst_types(tenv));
                 Ok(vec![(mode, tty)])
             }
         }
@@ -1815,12 +1936,21 @@ impl Specializer {
             Type::In(_, e) => { out.push_str("In("); self.canon_ty(e, cur_mod, out); out.push(')'); }
             Type::AtomicPtr(e) => { out.push_str("Ap("); self.canon_ty(e, cur_mod, out); out.push(')'); }
             Type::MaybeUninit(e) => { out.push_str("Mu("); self.canon_ty(e, cur_mod, out); out.push(')'); }
+            Type::Ref(e) => { out.push_str("Rf("); self.canon_ty(e, cur_mod, out); out.push(')'); }
+            Type::Mut(e) => { out.push_str("Mt("); self.canon_ty(e, cur_mod, out); out.push(')'); }
             Type::Actor(r) => {
                 let k = resolve_ref_key(r, Some(cur_mod), &self.actor_by_ref, &self.actor_by_name);
                 out.push_str(&format!("Ac({})", ref_sort_key(&k)));
             }
-            Type::Fn(ps, r, no_susp) => {
-                out.push_str(if *no_susp { "FnNS(" } else { "Fn(" });
+            Type::Fn(ps, r, qual) => {
+                out.push_str("Fn");
+                if qual.no_suspend {
+                    out.push_str("NS");
+                }
+                if qual.send {
+                    out.push_str("S");
+                }
+                out.push('(');
                 for p in ps {
                     out.push_str(&format!("{:?}:", p.mode));
                     self.canon_ty(&p.ty, cur_mod, out);
@@ -1972,6 +2102,24 @@ impl Specializer {
                     self.canon_expr(f, env, next_id, cur_mod, out);
                     out.push(',');
                 }
+                out.push(')');
+            }
+            ExprKind::DestructStruct { struct_ref, type_args, fields, target, body, .. } => {
+                out.push_str(&format!("Ds({}[", ref_sort_key(struct_ref)));
+                for t in type_args {
+                    self.canon_ty(t, cur_mod, out);
+                    out.push(',');
+                }
+                out.push_str("];");
+                self.canon_expr(target, env, next_id, cur_mod, out);
+                out.push(';');
+                let mut e2 = env.clone();
+                for f in fields {
+                    let id = *next_id;
+                    *next_id += 1;
+                    e2.insert(f.clone(), id);
+                }
+                self.canon_expr(body, &e2, next_id, cur_mod, out);
                 out.push(')');
             }
             ExprKind::Field { target, field_name } => {
@@ -2305,7 +2453,8 @@ impl Specializer {
                 }
                 out.push(')');
             }
-            ExprKind::Lambda { .. } | ExprKind::SizeOf(_) | ExprKind::StructMakeNamed { .. } => {}
+            ExprKind::Lambda { .. } | ExprKind::SizeOf(_) | ExprKind::StructMakeNamed { .. }
+            | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. } => {}
             ExprKind::StaticRef { global_ref } => {
                 out.push_str("SR:");
                 out.push_str(global_ref.mod_path.as_deref().unwrap_or(""));
@@ -2350,11 +2499,11 @@ impl Specializer {
         loc: &Loc,
         cur_mod: &str,
         tenv: &HashMap<String, Type>,
-        var_env: &HashMap<String, KParam>,
-        fn_env: &HashMap<String, ClosureBinding>,
+        var_env: &ScopeMap<KParam>,
+        fn_env: &ScopeMap<ClosureBinding>,
         call_env: &BTreeMap<KRef, HandlerBinding>,
-        active_stack: &[ActiveFrame],
-        active_retags: &HashSet<KRef>,
+        active_stack: &[Rc<ActiveFrame>],
+        active_retags: &AbortSet,
     ) -> Result<(String, Vec<KParam>, Vec<Expr>, Vec<(KRef, KRef)>), String> {
         let mut shadow_idx = 0usize;
         let mut clean_params = Vec::with_capacity(own_params.len());
@@ -2446,19 +2595,19 @@ impl Specializer {
         let mut all_params = cap_params.clone();
         all_params.extend(clean_params);
 
-        let empty = HashSet::new();
-        let body_aborts = self.expr_may_aborts(&spec_body, &empty, active_stack, None);
+        let body_aborts = self.expr_may_aborts(&spec_body, active_stack, None);
         let user_aborts: Vec<KRef> = self
             .abort_effect_refs
             .iter()
-            .filter(|ek| body_aborts.contains(*ek))
+            .filter(|ek| body_aborts.contains(self.abort_id(ek)))
             .cloned()
             .collect();
-        let outer_retags: HashSet<KRef> = body_aborts
-            .iter()
-            .filter(|ek| self.synth_retag_set.contains(*ek))
-            .cloned()
-            .collect();
+        let mut outer_retags = AbortSet::default();
+        for &id in body_aborts.ids() {
+            if self.synth_retag_set.contains(id) {
+                outer_retags.insert(id);
+            }
+        }
 
         let ckey = self.canonicalize_callable(&all_params, &conc_ret, &spec_body, cur_mod);
         if let Some(existing) = self.callable_memo.get(&ckey).cloned() {
@@ -2468,17 +2617,17 @@ impl Specializer {
                     .all(|ek| cand_retags.iter().any(|(a, _)| a == ek));
                 let no_conflict = cand_retags
                     .iter()
-                    .all(|(_, synth)| !active_retags.contains(synth));
+                    .all(|(_, synth)| !active_retags.contains(self.abort_id(synth)));
                 if covers_all && no_conflict {
-                    if !outer_retags.is_empty() {
+                    if outer_retags.len() != 0 {
                         self.spec_fn_retags_map
                             .entry(cand_name.clone())
                             .or_default()
-                            .extend(outer_retags.iter().cloned());
+                            .union(&outer_retags);
                         self.spec_fn_may_abort_map
                             .entry(cand_name.clone())
                             .or_default()
-                            .extend(outer_retags.iter().cloned());
+                            .union(&outer_retags);
                     }
                     return Ok((cand_name, cap_params, cap_arg_exprs, cand_retags));
                 }
@@ -2492,7 +2641,7 @@ impl Specializer {
         let mut propagated = outer_retags;
         for ek in &user_aborts {
             let synth = self.make_callable_abort_ref(ek, &lifted_name);
-            propagated.insert(synth.clone());
+            propagated.insert(self.abort_id(&synth));
             retags.push((ek.clone(), synth));
         }
         self.spec_fn_may_abort_map
@@ -2524,10 +2673,10 @@ impl Specializer {
         type_args: &[Type],
         closure_map: &HashMap<String, ClosureBinding>,
         handler_map: &BTreeMap<KRef, HandlerBinding>,
-        active_stack: &[ActiveFrame],
+        active_stack: &[Rc<ActiveFrame>],
         forced_name: Option<&str>,
     ) -> Result<String, String> {
-        let (cur_mod, decl) = self.fn_by_ref.get(fn_ref).cloned().ok_or_else(|| {
+        let (cur_mod, decl) = self.fn_by_ref.get(fn_ref).copied().ok_or_else(|| {
             format!("bedrock [specialize]: unknown function `{}`", fn_ref.name)
         })?;
         let closure_key: Vec<(String, String)> = decl
@@ -2601,7 +2750,7 @@ impl Specializer {
             desc_parts.push(format!("closures [{}]", cs.join(", ")));
         }
         if !handler_key.is_empty() {
-            let hs: Vec<String> = handler_key.iter().map(|(k, _)| k.name.clone()).collect();
+            let hs: Vec<String> = handler_key.iter().map(|(k, _)| k.name.to_string()).collect();
             desc_parts.push(format!("handlers [{}]", hs.join(", ")));
         }
         let this_desc = if desc_parts.is_empty() {
@@ -2681,29 +2830,35 @@ impl Specializer {
         };
         self.spec_memo.insert(spec_key, spec_name.clone());
 
-        let mut callee_active_retags: HashSet<KRef> = HashSet::new();
+        let mut callee_active_retags = AbortSet::default();
         for cb in closure_map.values() {
             if let Some(rs) = self.spec_fn_retags_map.get(&cb.lifted_fn_name) {
-                callee_active_retags.extend(rs.iter().cloned());
+                callee_active_retags.union(rs);
             }
         }
         for hb in handler_map.values() {
             if let Some(rs) = self.spec_fn_retags_map.get(&hb.lifted_fn_name) {
-                callee_active_retags.extend(rs.iter().cloned());
+                callee_active_retags.union(rs);
             }
         }
         let mut next_stack = active_stack.to_vec();
-        next_stack.push(ActiveFrame {
+        next_stack.push(Rc::new(ActiveFrame {
             fn_ref: fn_ref.clone(),
             type_args: type_args.to_vec(),
             closure_key,
             handler_key,
             handler_sharing: cap_sharing.clone(),
             callee_active_retags: callee_active_retags.clone(),
-        });
+        }));
 
         let mut tenv: HashMap<String, Type> = HashMap::new();
         for (tv, ta) in decl.forall.iter().zip(type_args.iter()) {
+            if decl.send_tyvars.contains(tv) && !self.layout().is_sendable(ta) {
+                return Err(format!(
+                    "bedrock [specialize]: {}: type argument `{}` for type parameter `{}` of `{}` does not satisfy `#:send` bound",
+                    decl.loc, ta, tv, decl.name
+                ));
+            }
             self.register_concrete_type(ta, &next_stack)?;
             tenv.insert(tv.clone(), ta.clone());
         }
@@ -2732,7 +2887,7 @@ impl Specializer {
             }
         }
 
-        let mut inner_fn_env: HashMap<String, ClosureBinding> = HashMap::new();
+        let mut inner_fn_env: ScopeMap<ClosureBinding> = ScopeMap::new();
         for p in &decl.params {
             if matches!(p.ty, Type::Fn(_, _, _)) {
                 let cb = &closure_map[&p.name];
@@ -2804,7 +2959,7 @@ impl Specializer {
             );
         }
 
-        let inner_var_env: HashMap<String, KParam> = all_params
+        let inner_var_env: ScopeMap<KParam> = all_params
             .iter()
             .map(|p| (p.name.clone(), p.clone()))
             .collect();
@@ -2846,8 +3001,7 @@ impl Specializer {
             }
         }
 
-        let empty = HashSet::new();
-        let may_ab = self.expr_may_aborts(&spec_body, &empty, &next_stack, Some(&spec_name));
+        let may_ab = self.expr_may_aborts(&spec_body, &next_stack, Some(&spec_name));
         self.spec_fn_may_abort_map.insert(spec_name.clone(), may_ab);
         self.spec_fns.push(SpecFn {
             name: spec_name.clone(),
@@ -2857,8 +3011,8 @@ impl Specializer {
             ret_ty: conc_ret,
             abort_effects: Vec::new(),
             body: spec_body,
-            loc: decl.loc,
-            attrs: decl.attrs,
+            loc: decl.loc.clone(),
+            attrs: decl.attrs.clone(),
             requires: spec_requires,
         });
         Ok(spec_name)
@@ -2870,11 +3024,11 @@ impl Specializer {
         v: &ViewExpr,
         cur_mod: &str,
         tenv: &HashMap<String, Type>,
-        var_env: &HashMap<String, KParam>,
-        fn_env: &HashMap<String, ClosureBinding>,
+        var_env: &ScopeMap<KParam>,
+        fn_env: &ScopeMap<ClosureBinding>,
         call_env: &BTreeMap<KRef, HandlerBinding>,
-        active_stack: &[ActiveFrame],
-        active_retags: &HashSet<KRef>,
+        active_stack: &[Rc<ActiveFrame>],
+        active_retags: &AbortSet,
     ) -> Result<ViewExpr, String> {
         macro_rules! rec {
             ($x:expr) => {
@@ -2908,11 +3062,11 @@ impl Specializer {
         e: &Expr,
         cur_mod: &str,
         tenv: &HashMap<String, Type>,
-        var_env: &HashMap<String, KParam>,
-        fn_env: &HashMap<String, ClosureBinding>,
+        var_env: &ScopeMap<KParam>,
+        fn_env: &ScopeMap<ClosureBinding>,
         call_env: &BTreeMap<KRef, HandlerBinding>,
-        active_stack: &[ActiveFrame],
-        active_retags: &HashSet<KRef>,
+        active_stack: &[Rc<ActiveFrame>],
+        active_retags: &AbortSet,
     ) -> Result<Expr, String> {
         let loc = &e.loc;
         let sty = |this: &mut Self, t: &Type| -> Result<Type, String> {
@@ -2960,8 +3114,9 @@ impl Specializer {
                 let sz = self.layout().type_size(&t2)? as i128;
                 Ok(Expr::new(ExprKind::Int(sz), Some(Type::U64), loc.clone()))
             }
-            ExprKind::StructMakeNamed { .. } => {
-                unreachable!("StructMakeNamed must be desugared in elaborate")
+            ExprKind::StructMakeNamed { .. }
+            | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. } => {
+                unreachable!("parse-only form must be desugared in elaborate")
             }
             ExprKind::StaticRef { global_ref } => {
                 let (cr, g) = self.resolve_global_ref(global_ref)?;
@@ -3081,7 +3236,7 @@ impl Specializer {
                                 &aretags,
                             )?;
                             for (_, s) in &rts {
-                                aretags.insert(s.clone());
+                                aretags.insert(self.abort_id(s));
                             }
                             retags.extend(rts);
                             fenv.insert(
@@ -3107,12 +3262,17 @@ impl Specializer {
                                 Some(ann) => sty(self, ann)?,
                                 None => sinit.ty_ref().clone(),
                             };
+                            let (vmode, vty) = match &bty {
+                                Type::Ref(inner) => (Mode::Ref, (**inner).clone()),
+                                Type::Mut(inner) => (Mode::Mut, (**inner).clone()),
+                                _ => (Mode::Owned, bty.clone()),
+                            };
                             venv.insert(
                                 b.name.clone(),
                                 KParam {
                                     name: b.name.clone(),
-                                    mode: Mode::Owned,
-                                    ty: bty.clone(),
+                                    mode: vmode,
+                                    ty: vty,
                                 },
                             );
                             acc.push(LetBinding {
@@ -3194,7 +3354,7 @@ impl Specializer {
                     }
                     let mut inner_aretags = active_retags.clone();
                     for (_, s) in &retags {
-                        inner_aretags.insert(s.clone());
+                        inner_aretags.insert(self.abort_id(s));
                     }
                     let mut val_bs = Vec::new();
                     for b in bindings {
@@ -3223,12 +3383,18 @@ impl Specializer {
                     }
                     let mut venv2 = var_env.clone();
                     for b in &val_bs {
+                        let bty = b.ty_ann.clone().unwrap();
+                        let (vmode, vty) = match &bty {
+                            Type::Ref(inner) => (Mode::Ref, (**inner).clone()),
+                            Type::Mut(inner) => (Mode::Mut, (**inner).clone()),
+                            _ => (Mode::Owned, bty),
+                        };
                         venv2.insert(
                             b.name.clone(),
                             KParam {
                                 name: b.name.clone(),
-                                mode: Mode::Owned,
-                                ty: b.ty_ann.clone().unwrap(),
+                                mode: vmode,
+                                ty: vty,
                             },
                         );
                     }
@@ -3364,7 +3530,7 @@ impl Specializer {
 
                 // Case 3: top-level Bedrock function
                 let fkey = resolve_ref_key(cref, Some(cur_mod), &self.fn_by_ref, &self.fn_by_name);
-                let (_, fdecl) = self.fn_by_ref.get(&fkey).cloned().ok_or_else(|| {
+                let (_, fdecl) = self.fn_by_ref.get(&fkey).copied().ok_or_else(|| {
                     format!("bedrock [specialize]: {}: unresolved call target `{}`", loc, cref.name)
                 })?;
 
@@ -3376,7 +3542,7 @@ impl Specializer {
                     if matches!(p.ty, Type::Fn(_, _, _)) {
                         match &a.kind {
                             ExprKind::Var { name, top_ref: None } if fn_env.contains_key(name) => {
-                                let cb = fn_env[name].clone();
+                                let cb = fn_env.get(name).unwrap().clone();
                                 closure_cap_args.extend(cb.cap_arg_exprs.clone());
                                 closure_map.insert(p.name.clone(), cb);
                             }
@@ -3426,7 +3592,7 @@ impl Specializer {
 
                 let mut call_val_aretags = active_retags.clone();
                 for (_, s) in &lambda_retags {
-                    call_val_aretags.insert(s.clone());
+                    call_val_aretags.insert(self.abort_id(s));
                 }
                 let mut val_args = Vec::new();
                 for (p, a) in fdecl.params.iter().zip(args.iter()) {
@@ -3517,7 +3683,7 @@ impl Specializer {
 
             ExprKind::TailCall { callee, type_args, args } => {
                 let fkey = resolve_ref_key(callee, Some(cur_mod), &self.fn_by_ref, &self.fn_by_name);
-                let (_, fdecl) = self.fn_by_ref.get(&fkey).cloned().ok_or_else(|| {
+                let (_, fdecl) = self.fn_by_ref.get(&fkey).copied().ok_or_else(|| {
                     format!(
                         "bedrock [specialize]: {}: unknown function `{}` in `tail-call`",
                         loc, callee.name
@@ -3706,6 +3872,568 @@ impl Specializer {
                 ))
             }
 
+            ExprKind::Prim { op, type_arg, order, args } if op == "closure-pack-cfn" => {
+                // Lower `(closure-pack-cfn thunk k)` into a synthesized C-ABI trampoline
+                // `fn(raw_env: *mut u8) -> Unit` + heap-packed capture env struct (when
+                // captures are non-empty) and invoke `k(cfn_ref(tramp), ctx_ptr)`.
+                let (thunk_fn, cap_params, cap_arg_exprs) = match &args[0].kind {
+                    ExprKind::Var { name, top_ref: None } if fn_env.contains_key(name) => {
+                        let cb = fn_env.get(name).unwrap().clone();
+                        (cb.lifted_fn_name, cb.cap_params, cb.cap_arg_exprs)
+                    }
+                    ExprKind::Lambda { params, body: lbody, captures } => {
+                        let (lname, cps, cexprs, rts) = self.lift_callable(
+                            "thread_thunk",
+                            params,
+                            lbody,
+                            &Type::Unit,
+                            captures,
+                            &args[0].loc,
+                            cur_mod,
+                            tenv,
+                            var_env,
+                            fn_env,
+                            call_env,
+                            active_stack,
+                            active_retags,
+                        )?;
+                        if !rts.is_empty() {
+                            return Err(format!(
+                                "bedrock [specialize]: {}: `closure-pack-cfn` thunk cannot perform `#:abort` effects across thread boundary",
+                                args[0].loc
+                            ));
+                        }
+                        (lname, cps, cexprs)
+                    }
+                    _ => {
+                        return Err(format!(
+                            "bedrock [specialize]: {}: `closure-pack-cfn` expects a closure as its first argument",
+                            args[0].loc
+                        ));
+                    }
+                };
+                if self
+                    .spec_fn_may_abort_map
+                    .get(&thunk_fn)
+                    .is_some_and(|s| s.len() != 0)
+                {
+                    return Err(format!(
+                        "bedrock [specialize]: {}: `closure-pack-cfn` thunk `{}` cannot perform `#:abort` effects across thread boundary",
+                        args[0].loc, thunk_fn
+                    ));
+                }
+
+                let (k_fn, k_cap_args) = match &args[1].kind {
+                    ExprKind::Var { name, top_ref: None } if fn_env.contains_key(name) => {
+                        let kb = fn_env.get(name).unwrap().clone();
+                        (kb.lifted_fn_name, kb.cap_arg_exprs)
+                    }
+                    ExprKind::Lambda { params, body: lbody, captures } => {
+                        let (lname, _cps, cexprs, _rts) = self.lift_callable(
+                            "closure_pack_k",
+                            params,
+                            lbody,
+                            &Type::I64,
+                            captures,
+                            &args[1].loc,
+                            cur_mod,
+                            tenv,
+                            var_env,
+                            fn_env,
+                            call_env,
+                            active_stack,
+                            active_retags,
+                        )?;
+                        (lname, cexprs)
+                    }
+                    _ => {
+                        return Err(format!(
+                            "bedrock [specialize]: {}: `closure-pack-cfn` expects a continuation closure as its second argument",
+                            args[1].loc
+                        ));
+                    }
+                };
+
+                let tramp_id = self.view_inline_counter;
+                self.view_inline_counter += 1;
+                let tramp_name = self.content_named(
+                    &format!("__bedrock_thread_tramp_{}", tramp_id),
+                    &format!("tramp:{}:{}", thunk_fn, tramp_id),
+                    true,
+                );
+                let u8_ptr_ty = Type::Ptr(Box::new(Type::U8));
+                let entry_cfn_ty = Type::CFn(vec![u8_ptr_ty.clone()], Box::new(Type::Unit));
+                let entry_ref_expr = Expr::new(
+                    ExprKind::CfnRef {
+                        callee: KRef::local(&tramp_name),
+                    },
+                    Some(entry_cfn_ty),
+                    loc.clone(),
+                );
+
+                if cap_params.is_empty() {
+                    let tramp_body = Expr::new(
+                        ExprKind::Call {
+                            callee: Callee::Local(thunk_fn.clone()),
+                            type_args: Vec::new(),
+                            ghost_args: Vec::new(),
+                            args: Vec::new(),
+                        },
+                        Some(Type::Unit),
+                        loc.clone(),
+                    );
+                    self.spec_fn_may_abort_map
+                        .insert(tramp_name.clone(), AbortSet::default());
+                    self.spec_fns.push(SpecFn {
+                        name: tramp_name,
+                        is_export: false,
+                        is_lifted_callable: true,
+                        params: vec![KParam {
+                            name: "__raw_env".into(),
+                            mode: Mode::Owned,
+                            ty: u8_ptr_ty.clone(),
+                        }],
+                        ret_ty: Type::Unit,
+                        abort_effects: Vec::new(),
+                        body: tramp_body,
+                        loc: loc.clone(),
+                        attrs: FnAttrs::default(),
+                        requires: Vec::new(),
+                    });
+                    let null_ctx = Expr::new(
+                        ExprKind::Prim {
+                            op: "null-ptr".into(),
+                            type_arg: Some(Type::U8),
+                            order: None,
+                            args: Vec::new(),
+                        },
+                        Some(u8_ptr_ty),
+                        loc.clone(),
+                    );
+                    let mut all_k_args = k_cap_args;
+                    all_k_args.push(entry_ref_expr);
+                    all_k_args.push(null_ctx);
+                    return Ok(Expr::new(
+                        ExprKind::Call {
+                            callee: Callee::Local(k_fn),
+                            type_args: Vec::new(),
+                            ghost_args: Vec::new(),
+                            args: all_k_args,
+                        },
+                        Some(Type::I64),
+                        loc.clone(),
+                    ));
+                }
+
+                // Non-empty captures: synthesize env struct + heap pack + trampoline unpack.
+                let env_struct_name = format!("__BedrockThreadEnv_{}", tramp_id);
+                let env_struct_ref = KRef::local(&env_struct_name);
+                let env_struct_ty = Type::Struct(env_struct_ref, Vec::new());
+                let env_ptr_ty = Type::Ptr(Box::new(env_struct_ty.clone()));
+                let mut fields = Vec::with_capacity(cap_params.len());
+                for (i, cp) in cap_params.iter().enumerate() {
+                    let fty = match cp.mode {
+                        Mode::Owned => cp.ty.clone(),
+                        Mode::Ref | Mode::Mut => match &cp.ty {
+                            Type::Slice(elem, _) => Type::Ptr(elem.clone()),
+                            other => Type::Ptr(Box::new(other.clone())),
+                        },
+                    };
+                    fields.push(KField {
+                        name: format!("f{}", i),
+                        ty: fty,
+                        align: None,
+                        inline: false,
+                    });
+                }
+                let env_decl = DStruct {
+                    name: env_struct_name.clone(),
+                    forall: Vec::new(),
+                    layout: StructLayoutKind::C,
+                    drop_fn: None,
+                    fields: fields.clone(),
+                    invariant: None,
+                    send: true,
+                    static_zero: false,
+                    linear: false,
+                    align: None,
+                    loc: loc.clone(),
+                };
+                self.struct_by_ref.insert(env_struct_ref, env_decl);
+                self.struct_by_name.insert(env_struct_name, env_struct_ref);
+                self.register_concrete_type(&env_struct_ty, active_stack)?;
+
+                // Build trampoline body:
+                //   let __ep = (ptr-cast Env __raw_env);
+                //   let __env = (ptr-read __ep);
+                //   (ptr-free! __ep);
+                //   <unpack refs via let-view> (thunk_fn args...)
+                let env_var = Expr::new(
+                    ExprKind::Var {
+                        name: "__env".into(),
+                        top_ref: None,
+                    },
+                    Some(env_struct_ty.clone()),
+                    loc.clone(),
+                );
+                let mut call_args = Vec::with_capacity(cap_params.len());
+                let mut view_wrappers: Vec<(bool, String, Expr, Type)> = Vec::new();
+                for (i, (cp, fld)) in cap_params.iter().zip(fields.iter()).enumerate() {
+                    let fexpr = Expr::new(
+                        ExprKind::Field {
+                            target: Box::new(env_var.clone()),
+                            field_name: fld.name.clone(),
+                        },
+                        Some(fld.ty.clone()),
+                        loc.clone(),
+                    );
+                    match cp.mode {
+                        Mode::Owned => call_args.push(fexpr),
+                        Mode::Ref | Mode::Mut => {
+                            if matches!(cp.ty, Type::Slice(_, _)) {
+                                call_args.push(Expr::new(
+                                    ExprKind::Prim {
+                                        op: "slice-from-raw-parts".into(),
+                                        type_arg: None,
+                                        order: None,
+                                        args: vec![
+                                            fexpr,
+                                            Expr::new(
+                                                ExprKind::Int(0),
+                                                Some(Type::U64),
+                                                loc.clone(),
+                                            ),
+                                        ],
+                                    },
+                                    Some(cp.ty.clone()),
+                                    loc.clone(),
+                                ));
+                            } else {
+                                let rname = format!("__cap_ref_{}", i);
+                                call_args.push(Expr::new(
+                                    ExprKind::Var {
+                                        name: rname.clone(),
+                                        top_ref: None,
+                                    },
+                                    Some(cp.ty.clone()),
+                                    loc.clone(),
+                                ));
+                                view_wrappers.push((
+                                    cp.mode == Mode::Mut,
+                                    rname,
+                                    fexpr,
+                                    cp.ty.clone(),
+                                ));
+                            }
+                        }
+                    }
+                }
+                let mut inner_call = Expr::new(
+                    ExprKind::Call {
+                        callee: Callee::Local(thunk_fn.clone()),
+                        type_args: Vec::new(),
+                        ghost_args: Vec::new(),
+                        args: call_args,
+                    },
+                    Some(Type::Unit),
+                    loc.clone(),
+                );
+                for (is_mut, rname, ptr_expr, elem_ty) in view_wrappers.into_iter().rev() {
+                    let s1 = Expr::new(
+                        ExprKind::Prim {
+                            op: "slice-from-raw-parts".into(),
+                            type_arg: None,
+                            order: None,
+                            args: vec![
+                                ptr_expr,
+                                Expr::new(ExprKind::Int(1), Some(Type::U64), loc.clone()),
+                            ],
+                        },
+                        Some(Type::Slice(Box::new(elem_ty), Box::new(Ix::Lit(1, 64)))),
+                        loc.clone(),
+                    );
+                    inner_call = Expr::new(
+                        ExprKind::LetView {
+                            is_mut,
+                            names: vec![rname],
+                            view: ViewExpr::SliceAt(
+                                Box::new(s1),
+                                Box::new(Expr::new(ExprKind::Int(0), Some(Type::U64), loc.clone())),
+                            ),
+                            body: Box::new(inner_call),
+                        },
+                        Some(Type::Unit),
+                        loc.clone(),
+                    );
+                }
+                let ep_var = Expr::new(
+                    ExprKind::Var {
+                        name: "__ep".into(),
+                        top_ref: None,
+                    },
+                    Some(env_ptr_ty.clone()),
+                    loc.clone(),
+                );
+                let free_ep = Expr::new(
+                    ExprKind::Prim {
+                        op: "ptr-free!".into(),
+                        type_arg: None,
+                        order: None,
+                        args: vec![ep_var.clone()],
+                    },
+                    Some(Type::Unit),
+                    loc.clone(),
+                );
+                let tramp_body = Expr::new(
+                    ExprKind::Let {
+                        bindings: vec![
+                            LetBinding {
+                                name: "__ep".into(),
+                                mode: Mode::Owned,
+                                ty_ann: Some(env_ptr_ty.clone()),
+                                init: Expr::new(
+                                    ExprKind::Prim {
+                                        op: "ptr-cast".into(),
+                                        type_arg: Some(env_struct_ty.clone()),
+                                        order: None,
+                                        args: vec![Expr::new(
+                                            ExprKind::Var {
+                                                name: "__raw_env".into(),
+                                                top_ref: None,
+                                            },
+                                            Some(u8_ptr_ty.clone()),
+                                            loc.clone(),
+                                        )],
+                                    },
+                                    Some(env_ptr_ty.clone()),
+                                    loc.clone(),
+                                ),
+                            },
+                            LetBinding {
+                                name: "__env".into(),
+                                mode: Mode::Owned,
+                                ty_ann: Some(env_struct_ty.clone()),
+                                init: Expr::new(
+                                    ExprKind::Prim {
+                                        op: "ptr-read".into(),
+                                        type_arg: None,
+                                        order: None,
+                                        args: vec![ep_var.clone()],
+                                    },
+                                    Some(env_struct_ty.clone()),
+                                    loc.clone(),
+                                ),
+                            },
+                        ],
+                        kind: LetKind::Sequential,
+                        body: Box::new(Expr::new(
+                            ExprKind::Begin(vec![free_ep, inner_call]),
+                            Some(Type::Unit),
+                            loc.clone(),
+                        )),
+                        drops: Vec::new(),
+                    },
+                    Some(Type::Unit),
+                    loc.clone(),
+                );
+                self.spec_fn_may_abort_map
+                    .insert(tramp_name.clone(), AbortSet::default());
+                self.spec_fns.push(SpecFn {
+                    name: tramp_name,
+                    is_export: false,
+                    is_lifted_callable: true,
+                    params: vec![KParam {
+                        name: "__raw_env".into(),
+                        mode: Mode::Owned,
+                        ty: u8_ptr_ty.clone(),
+                    }],
+                    ret_ty: Type::Unit,
+                    abort_effects: Vec::new(),
+                    body: tramp_body,
+                    loc: loc.clone(),
+                    attrs: FnAttrs::default(),
+                    requires: Vec::new(),
+                });
+
+                // Build call-site pack + call k + free on error (`< 0`).
+                let mut packed_fields = Vec::with_capacity(cap_params.len());
+                for ((cp, carg), fld) in cap_params
+                    .iter()
+                    .zip(cap_arg_exprs.iter())
+                    .zip(fields.iter())
+                {
+                    let packed = match cp.mode {
+                        Mode::Owned => carg.clone(),
+                        Mode::Ref | Mode::Mut => {
+                            let prim_op = if matches!(cp.ty, Type::Slice(_, _)) {
+                                "slice-as-ptr"
+                            } else if cp.mode == Mode::Mut {
+                                "mut-as-ptr"
+                            } else {
+                                "ref-as-ptr"
+                            };
+                            Expr::new(
+                                ExprKind::Prim {
+                                    op: prim_op.into(),
+                                    type_arg: None,
+                                    order: None,
+                                    args: vec![carg.clone()],
+                                },
+                                Some(fld.ty.clone()),
+                                loc.clone(),
+                            )
+                        }
+                    };
+                    packed_fields.push(packed);
+                }
+                let ep_name = format!("__pack_ep_{}", tramp_id);
+                let rc_name = format!("__pack_rc_{}", tramp_id);
+                let caller_ep_var = Expr::new(
+                    ExprKind::Var {
+                        name: ep_name.clone(),
+                        top_ref: None,
+                    },
+                    Some(env_ptr_ty.clone()),
+                    loc.clone(),
+                );
+                let alloc_ep = Expr::new(
+                    ExprKind::Prim {
+                        op: "ptr-alloc".into(),
+                        type_arg: Some(env_struct_ty.clone()),
+                        order: None,
+                        args: vec![Expr::new(ExprKind::Int(1), Some(Type::U64), loc.clone())],
+                    },
+                    Some(env_ptr_ty.clone()),
+                    loc.clone(),
+                );
+                let write_ep = Expr::new(
+                    ExprKind::Prim {
+                        op: "ptr-write!".into(),
+                        type_arg: None,
+                        order: None,
+                        args: vec![
+                            caller_ep_var.clone(),
+                            Expr::new(
+                                ExprKind::StructMake {
+                                    struct_ref: env_struct_ref,
+                                    type_args: Vec::new(),
+                                    field_exprs: packed_fields,
+                                    union_field: None,
+                                },
+                                Some(env_struct_ty),
+                                loc.clone(),
+                            ),
+                        ],
+                    },
+                    Some(Type::Unit),
+                    loc.clone(),
+                );
+                let cast_ctx = Expr::new(
+                    ExprKind::Prim {
+                        op: "ptr-cast".into(),
+                        type_arg: Some(Type::U8),
+                        order: None,
+                        args: vec![caller_ep_var.clone()],
+                    },
+                    Some(u8_ptr_ty),
+                    loc.clone(),
+                );
+                let mut all_k_args = k_cap_args;
+                all_k_args.push(entry_ref_expr);
+                all_k_args.push(cast_ctx);
+                let call_k = Expr::new(
+                    ExprKind::Call {
+                        callee: Callee::Local(k_fn),
+                        type_args: Vec::new(),
+                        ghost_args: Vec::new(),
+                        args: all_k_args,
+                    },
+                    Some(Type::I64),
+                    loc.clone(),
+                );
+                let rc_var = Expr::new(
+                    ExprKind::Var {
+                        name: rc_name.clone(),
+                        top_ref: None,
+                    },
+                    Some(Type::I64),
+                    loc.clone(),
+                );
+                let free_on_err = Expr::new(
+                    ExprKind::If {
+                        cond: Box::new(Expr::new(
+                            ExprKind::Prim {
+                                op: "<".into(),
+                                type_arg: None,
+                                order: None,
+                                args: vec![
+                                    rc_var.clone(),
+                                    Expr::new(ExprKind::Int(0), Some(Type::I64), loc.clone()),
+                                ],
+                            },
+                            Some(Type::Bool),
+                            loc.clone(),
+                        )),
+                        then_br: Box::new(Expr::new(
+                            ExprKind::Begin(vec![
+                                Expr::new(
+                                    ExprKind::Prim {
+                                        op: "ptr-free!".into(),
+                                        type_arg: None,
+                                        order: None,
+                                        args: vec![caller_ep_var],
+                                    },
+                                    Some(Type::Unit),
+                                    loc.clone(),
+                                ),
+                                rc_var.clone(),
+                            ]),
+                            Some(Type::I64),
+                            loc.clone(),
+                        )),
+                        else_br: Box::new(rc_var),
+                    },
+                    Some(Type::I64),
+                    loc.clone(),
+                );
+                Ok(Expr::new(
+                    ExprKind::Let {
+                        bindings: vec![LetBinding {
+                            name: ep_name,
+                            mode: Mode::Owned,
+                            ty_ann: Some(env_ptr_ty),
+                            init: alloc_ep,
+                        }],
+                        kind: LetKind::Sequential,
+                        body: Box::new(Expr::new(
+                            ExprKind::Begin(vec![
+                                write_ep,
+                                Expr::new(
+                                    ExprKind::Let {
+                                        bindings: vec![LetBinding {
+                                            name: rc_name,
+                                            mode: Mode::Owned,
+                                            ty_ann: Some(Type::I64),
+                                            init: call_k,
+                                        }],
+                                        kind: LetKind::Sequential,
+                                        body: Box::new(free_on_err),
+                                        drops: Vec::new(),
+                                    },
+                                    Some(Type::I64),
+                                    loc.clone(),
+                                ),
+                            ]),
+                            Some(Type::I64),
+                            loc.clone(),
+                        )),
+                        drops: Vec::new(),
+                    },
+                    Some(Type::I64),
+                    loc.clone(),
+                ))
+            }
+
             ExprKind::Prim { op, type_arg, order, args } => {
                 let targ2 = match type_arg {
                     Some(t) => Some(sty(self, t)?),
@@ -3749,6 +4477,54 @@ impl Specializer {
                         type_args: conc_targs,
                         field_exprs: fs2,
                         union_field: union_field.clone(),
+                    },
+                    Some(conc_ty),
+                    loc.clone(),
+                ))
+            }
+
+            ExprKind::DestructStruct { struct_ref, type_args, fields, field_types, target, body, drops } => {
+                let mut conc_targs = Vec::with_capacity(type_args.len());
+                for ta in type_args {
+                    conc_targs.push(sty(self, ta)?);
+                }
+                let skey = resolve_ref_key(struct_ref, Some(cur_mod), &self.struct_by_ref, &self.struct_by_name);
+                self.register_concrete_type(&Type::Struct(skey.clone(), conc_targs.clone()), active_stack)?;
+                let starget = self.specialize_expr(target, cur_mod, tenv, var_env, fn_env, call_env, active_stack, active_retags)?;
+                let mut conc_ftys = Vec::with_capacity(field_types.len());
+                for ft in field_types {
+                    conc_ftys.push(sty(self, ft)?);
+                }
+                let mut venv2 = var_env.clone();
+                for (fn_name, fty) in fields.iter().zip(conc_ftys.iter()) {
+                    venv2.insert(
+                        fn_name.clone(),
+                        KParam {
+                            name: fn_name.clone(),
+                            mode: Mode::Owned,
+                            ty: fty.clone(),
+                        },
+                    );
+                }
+                let sbody = self.specialize_expr(body, cur_mod, tenv, &venv2, fn_env, call_env, active_stack, active_retags)?;
+                let mut sdrops = Vec::with_capacity(drops.len());
+                for d in drops {
+                    let dty = sty(self, &d.ty)?;
+                    sdrops.push(KDrop {
+                        var_name: d.var_name.clone(),
+                        ty: dty,
+                        loc: d.loc.clone(),
+                    });
+                }
+                Ok(Expr::new(
+                    ExprKind::DestructStruct {
+                        struct_ref: skey,
+                        type_args: conc_targs,
+                        fields: fields.clone(),
+                        field_types: conc_ftys,
+                        target: Box::new(starget),
+                        body: Box::new(sbody),
+                        drops: sdrops,
                     },
                     Some(conc_ty),
                     loc.clone(),
@@ -3891,12 +4667,17 @@ impl Specializer {
                     }
                     let mut venv2 = var_env.clone();
                     for ((vn, &vm), vt) in arm.vars.iter().zip(arm.var_modes.iter()).zip(vtypes.iter()) {
+                        let (eff_mode, eff_ty) = match vt {
+                            Type::Ref(inner) => (Mode::Ref, (**inner).clone()),
+                            Type::Mut(inner) => (Mode::Mut, (**inner).clone()),
+                            _ => (vm, vt.clone()),
+                        };
                         venv2.insert(
                             vn.clone(),
                             KParam {
                                 name: vn.clone(),
-                                mode: vm,
-                                ty: vt.clone(),
+                                mode: eff_mode,
+                                ty: eff_ty,
                             },
                         );
                     }
@@ -4113,6 +4894,9 @@ impl Specializer {
 
             ExprKind::Perform { eff_ref, args } => {
                 let (ek, ed) = self.resolve_effect(eff_ref, cur_mod);
+                if ed.as_ref().is_some_and(|d| d.is_taint) {
+                    return Ok(Expr::new(ExprKind::Unit, Some(Type::Unit), loc.clone()));
+                }
                 let kind = ed.as_ref().map(|d| d.kind).unwrap_or(EffectKind::Abort);
                 let mut sargs = Vec::with_capacity(args.len());
                 for a in args {
@@ -4216,7 +5000,7 @@ impl Specializer {
 
                 let mut inner_aretags = active_retags.clone();
                 for (_, s) in &handler_retags {
-                    inner_aretags.insert(s.clone());
+                    inner_aretags.insert(self.abort_id(s));
                 }
 
                 let mut spec_abort_clauses = Vec::with_capacity(abort_clauses.len());
@@ -4416,7 +5200,7 @@ impl Specializer {
                 self.register_concrete_type(&p.ty, &[])?;
             }
             self.register_concrete_type(&h.ret_ty, &[])?;
-            let venv: HashMap<String, KParam> = hparams
+            let venv: ScopeMap<KParam> = hparams
                 .iter()
                 .map(|p| (p.name.clone(), p.clone()))
                 .collect();
@@ -4425,10 +5209,10 @@ impl Specializer {
                 &cur_mod,
                 &HashMap::new(),
                 &venv,
-                &HashMap::new(),
+                &ScopeMap::new(),
                 &BTreeMap::new(),
                 &[],
-                &HashSet::new(),
+                &AbortSet::default(),
             )?;
             self.spec_fns.push(SpecFn {
                 name: hname,
@@ -4439,7 +5223,10 @@ impl Specializer {
                 abort_effects: Vec::new(),
                 body: sbody,
                 loc: h.loc.clone(),
-                attrs: FnAttrs::default(),
+                attrs: FnAttrs {
+                    no_suspend: h.no_suspend,
+                    ..FnAttrs::default()
+                },
                 requires: Vec::new(),
             });
         }
@@ -4461,14 +5248,14 @@ impl Specializer {
         loc: &Loc,
         cur_mod: &str,
         tenv: &HashMap<String, Type>,
-        var_env: &HashMap<String, KParam>,
-        fn_env: &HashMap<String, ClosureBinding>,
+        var_env: &ScopeMap<KParam>,
+        fn_env: &ScopeMap<ClosureBinding>,
         call_env: &BTreeMap<KRef, HandlerBinding>,
-        active_stack: &[ActiveFrame],
-        active_retags: &HashSet<KRef>,
+        active_stack: &[Rc<ActiveFrame>],
+        active_retags: &AbortSet,
     ) -> Result<Expr, String> {
         let fkey = resolve_ref_key(callee, Some(cur_mod), &self.fn_by_ref, &self.fn_by_name);
-        let (view_mod, vdecl) = self.fn_by_ref.get(&fkey).cloned().ok_or_else(|| {
+        let (view_mod, vdecl) = self.fn_by_ref.get(&fkey).copied().ok_or_else(|| {
             format!("bedrock [specialize]: {}: unresolved view `{}`", loc, callee.name)
         })?;
         let Some((in_params_slice, _out_params_slice, _no_suspend)) = vdecl.view_sig() else {
@@ -4502,7 +5289,7 @@ impl Specializer {
             self.collect_deferred_for(&view_mod, &vdecl.name, &obl_key_suffix, &view_tenv)?;
 
             // 2. Lift any Fn-typed input args & specialize value input args in caller context
-            let mut view_fenv: HashMap<String, ClosureBinding> = HashMap::new();
+            let mut view_fenv: ScopeMap<ClosureBinding> = ScopeMap::new();
             let mut lambda_retags: Vec<(KRef, KRef)> = Vec::new();
             let mut raw_fn_bindings: Vec<(String, ClosureBinding)> = Vec::new();
 
@@ -4510,7 +5297,7 @@ impl Specializer {
                 if matches!(p.ty, Type::Fn(_, _, _)) {
                     match &a.kind {
                         ExprKind::Var { name, top_ref: None } if fn_env.contains_key(name) => {
-                            raw_fn_bindings.push((p.name.clone(), fn_env[name].clone()));
+                            raw_fn_bindings.push((p.name.clone(), fn_env.get(name).unwrap().clone()));
                         }
                         ExprKind::Lambda { params, body: lbody, captures } => {
                             let lret = match a.ty_ref() {
@@ -4557,7 +5344,7 @@ impl Specializer {
 
             let mut inner_aretags = active_retags.clone();
             for (_, s) in &lambda_retags {
-                inner_aretags.insert(s.clone());
+                inner_aretags.insert(self.abort_id(s));
             }
 
             let mut val_param_args: Vec<(KParam, Expr)> = Vec::new();
@@ -4630,7 +5417,7 @@ impl Specializer {
             let prefix = format!("__vi{}_", vid);
             let mut param_ren: HashMap<String, String> = HashMap::new();
             let mut renamed_val_params: Vec<(KParam, Expr)> = Vec::with_capacity(val_param_args.len());
-            let mut view_venv: HashMap<String, KParam> = HashMap::new();
+            let mut view_venv: ScopeMap<KParam> = ScopeMap::new();
             for (p, sa) in val_param_args {
                 let rname = format!("{}{}", prefix, p.name);
                 param_ren.insert(p.name.clone(), rname.clone());
@@ -4802,7 +5589,8 @@ fn expr_has_return(e: &Expr) -> bool {
         | ExprKind::ArrayRef { target, index: val }
         | ExprKind::SliceRef { target, index: val }
         | ExprKind::ForIndex { bound: target, body: val, .. }
-        | ExprKind::Defer { cleanup: target, body: val } => {
+        | ExprKind::Defer { cleanup: target, body: val }
+        | ExprKind::DestructStruct { target, body: val, .. } => {
             expr_has_return(target) || expr_has_return(val)
         }
         ExprKind::ArraySet { target, index, val }
@@ -4879,6 +5667,7 @@ fn alpha_prefix_view_expr(
         | ExprKind::Assert(_)
         | ExprKind::SizeOf(_)
         | ExprKind::StructMakeNamed { .. }
+        | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
         | ExprKind::StaticRef { .. }
         | ExprKind::TlsGet { .. }
         | ExprKind::CfnRef { .. } => e.kind.clone(),
@@ -5001,6 +5790,25 @@ fn alpha_prefix_view_expr(
                 .collect(),
             union_field: union_field.clone(),
         },
+        ExprKind::DestructStruct { struct_ref, type_args, fields, field_types, target, body, drops } => {
+            let target2 = alpha_prefix_view_expr(target, prefix, ren, lbl_ren, view_ctrl, loop_seq);
+            let mut r = ren.clone();
+            let mut fs2 = Vec::with_capacity(fields.len());
+            for f in fields {
+                let nn = format!("{}{}", prefix, f);
+                r.insert(f.clone(), nn.clone());
+                fs2.push(nn);
+            }
+            ExprKind::DestructStruct {
+                struct_ref: struct_ref.clone(),
+                type_args: type_args.clone(),
+                fields: fs2,
+                field_types: field_types.clone(),
+                target: Box::new(target2),
+                body: Box::new(alpha_prefix_view_expr(body, prefix, &r, lbl_ren, view_ctrl, loop_seq)),
+                drops: drops.iter().map(|d| rename_drop(d, &r)).collect(),
+            }
+        }
         ExprKind::Field { target, field_name } => ExprKind::Field {
             target: Box::new(alpha_prefix_view_expr(target, prefix, ren, lbl_ren, view_ctrl, loop_seq)),
             field_name: field_name.clone(),
@@ -5443,6 +6251,15 @@ fn analyze_view_yields(
             }
             analyze_view_yields(body, ym, var_modes, cl2, in_loop, &lv2, out);
         }
+        ExprKind::DestructStruct { fields, target, body, drops, .. } => {
+            analyze_view_yields(target, ym, var_modes, in_cleanup, in_loop, local_stack_vars, out);
+            let cl2 = in_cleanup || !drops.is_empty();
+            let mut lv2 = local_stack_vars.clone();
+            for f in fields {
+                lv2.insert(f.clone());
+            }
+            analyze_view_yields(body, ym, var_modes, cl2, in_loop, &lv2, out);
+        }
         ExprKind::If { cond, then_br, else_br } => {
             analyze_view_yields(cond, ym, var_modes, in_cleanup, in_loop, local_stack_vars, out);
             analyze_view_yields(then_br, ym, var_modes, in_cleanup, in_loop, local_stack_vars, out);
@@ -5679,6 +6496,15 @@ fn replace_yield_inline(
             body: Box::new(replace_yield_inline(*body, ym, names, var_modes, var_types, drops, sbody)),
             drops: ldrops,
         },
+        ExprKind::DestructStruct { struct_ref, type_args, fields, field_types, target, body, drops: ddrops } => ExprKind::DestructStruct {
+            struct_ref,
+            type_args,
+            fields,
+            field_types,
+            target: Box::new(replace_yield_inline(*target, ym, names, var_modes, var_types, drops, sbody)),
+            body: Box::new(replace_yield_inline(*body, ym, names, var_modes, var_types, drops, sbody)),
+            drops: ddrops,
+        },
         ExprKind::If { cond, then_br, else_br } => ExprKind::If {
             cond: Box::new(replace_yield_inline(*cond, ym, names, var_modes, var_types, drops, sbody)),
             then_br: Box::new(replace_yield_inline(*then_br, ym, names, var_modes, var_types, drops, sbody)),
@@ -5820,6 +6646,23 @@ fn replace_yield_with_break(
                 ExprKind::Let {
                     bindings,
                     kind,
+                    body: Box::new(b2),
+                    drops,
+                },
+                rty,
+                loc,
+            )
+        }
+        ExprKind::DestructStruct { struct_ref, type_args, fields, field_types, target, body, drops } => {
+            let b2 = replace_yield_with_break(*body, ym, join_label, var_modes);
+            let rty = b2.ty.clone();
+            Expr::new(
+                ExprKind::DestructStruct {
+                    struct_ref,
+                    type_args,
+                    fields,
+                    field_types,
+                    target,
                     body: Box::new(b2),
                     drops,
                 },
@@ -6055,60 +6898,68 @@ fn replace_yield_with_break(
 // Post-specialization fixed points (aborts, dead-clause pruning, epoch safety)
 // ============================================================================
 
-fn collect_expr_aborts(
-    e: &Expr,
-    handled: &HashSet<KRef>,
-    aborts_by_fn: &HashMap<String, HashSet<KRef>>,
-) -> HashSet<KRef> {
-    let mut out = HashSet::new();
+/// Final per-function abort effects, computed over the specialized program.
+struct FnAborts {
+    ids: RefCell<AbortIds>,
+    by_fn: HashMap<String, AbortSet>,
+}
+
+impl FnAborts {
+    fn id(&self, r: &KRef) -> u32 {
+        self.ids.borrow_mut().id(r)
+    }
+}
+
+fn collect_expr_aborts(e: &Expr, aborts: &FnAborts) -> AbortSet {
+    let mut out = AbortSet::default();
+    add_expr_aborts(e, aborts, &mut out);
+    out
+}
+
+fn add_expr_aborts(e: &Expr, aborts: &FnAborts, out: &mut AbortSet) {
     match &e.kind {
         ExprKind::Perform { eff_ref, args } => {
-            if !handled.contains(eff_ref) && !eff_ref.is_suspend() {
-                out.insert(eff_ref.clone());
+            if !eff_ref.is_suspend() {
+                out.insert(aborts.id(eff_ref));
             }
             for a in args {
-                out.extend(collect_expr_aborts(a, handled, aborts_by_fn));
+                add_expr_aborts(a, aborts, out);
             }
         }
         ExprKind::Handle { body, clauses } => {
-            let empty = HashSet::new();
-            let raised = collect_expr_aborts(body, &empty, aborts_by_fn);
-            let caught: HashSet<KRef> = clauses.iter().map(|c| c.eff_ref.clone()).collect();
-            for r in &raised {
-                if !caught.contains(r) && !handled.contains(r) {
-                    out.insert(r.clone());
+            let raised = collect_expr_aborts(body, aborts);
+            let caught: Vec<u32> = clauses.iter().map(|c| aborts.id(&c.eff_ref)).collect();
+            for &r in raised.ids() {
+                if !caught.contains(&r) {
+                    out.insert(r);
                 }
             }
-            for cl in clauses {
-                if raised.contains(&cl.eff_ref) {
-                    out.extend(collect_expr_aborts(&cl.body, handled, aborts_by_fn));
+            for (cl, &id) in clauses.iter().zip(&caught) {
+                if raised.contains(id) {
+                    add_expr_aborts(&cl.body, aborts, out);
                 }
             }
         }
         ExprKind::Call { callee, args, .. } => {
             if let Callee::Local(name) = callee {
-                if let Some(ab) = aborts_by_fn.get(name) {
-                    for r in ab {
-                        if !handled.contains(r) {
-                            out.insert(r.clone());
-                        }
-                    }
+                if let Some(ab) = aborts.by_fn.get(name) {
+                    out.union(ab);
                 }
             }
             for a in args {
-                out.extend(collect_expr_aborts(a, handled, aborts_by_fn));
+                add_expr_aborts(a, aborts, out);
             }
         }
         ExprKind::Let { bindings, body, .. } | ExprKind::Loop { bindings, body, .. } => {
             for b in bindings {
-                out.extend(collect_expr_aborts(&b.init, handled, aborts_by_fn));
+                add_expr_aborts(&b.init, aborts, out);
             }
-            out.extend(collect_expr_aborts(body, handled, aborts_by_fn));
+            add_expr_aborts(body, aborts, out);
         }
         ExprKind::If { cond, then_br, else_br } => {
-            out.extend(collect_expr_aborts(cond, handled, aborts_by_fn));
-            out.extend(collect_expr_aborts(then_br, handled, aborts_by_fn));
-            out.extend(collect_expr_aborts(else_br, handled, aborts_by_fn));
+            add_expr_aborts(cond, aborts, out);
+            add_expr_aborts(then_br, aborts, out);
+            add_expr_aborts(else_br, aborts, out);
         }
         ExprKind::Begin(es)
         | ExprKind::ArrayMake(es)
@@ -6118,7 +6969,7 @@ fn collect_expr_aborts(
         | ExprKind::UnionMake { field_exprs: es, .. }
         | ExprKind::ActorSpawn { inits: es, .. } => {
             for x in es {
-                out.extend(collect_expr_aborts(x, handled, aborts_by_fn));
+                add_expr_aborts(x, aborts, out);
             }
         }
         ExprKind::Field { target, .. }
@@ -6129,43 +6980,43 @@ fn collect_expr_aborts(
         | ExprKind::WithArena { body: target, .. }
         | ExprKind::WithEpoch(target)
         | ExprKind::TlsSet { val: target, .. } => {
-            out.extend(collect_expr_aborts(target, handled, aborts_by_fn));
+            add_expr_aborts(target, aborts, out);
         }
         ExprKind::SetField { target, val, .. } => {
-            out.extend(collect_expr_aborts(target, handled, aborts_by_fn));
-            out.extend(collect_expr_aborts(val, handled, aborts_by_fn));
+            add_expr_aborts(target, aborts, out);
+            add_expr_aborts(val, aborts, out);
         }
         ExprKind::ArrayRef { target, index } | ExprKind::SliceRef { target, index } => {
-            out.extend(collect_expr_aborts(target, handled, aborts_by_fn));
-            out.extend(collect_expr_aborts(index, handled, aborts_by_fn));
+            add_expr_aborts(target, aborts, out);
+            add_expr_aborts(index, aborts, out);
         }
         ExprKind::ArraySet { target, index, val } | ExprKind::SliceSet { target, index, val } => {
-            out.extend(collect_expr_aborts(target, handled, aborts_by_fn));
-            out.extend(collect_expr_aborts(index, handled, aborts_by_fn));
-            out.extend(collect_expr_aborts(val, handled, aborts_by_fn));
+            add_expr_aborts(target, aborts, out);
+            add_expr_aborts(index, aborts, out);
+            add_expr_aborts(val, aborts, out);
         }
         ExprKind::Match { target, arms, .. } => {
-            out.extend(collect_expr_aborts(target, handled, aborts_by_fn));
+            add_expr_aborts(target, aborts, out);
             for arm in arms {
-                out.extend(collect_expr_aborts(&arm.body, handled, aborts_by_fn));
+                add_expr_aborts(&arm.body, aborts, out);
             }
         }
         ExprKind::Switch { target, arms, default } => {
-            out.extend(collect_expr_aborts(target, handled, aborts_by_fn));
+            add_expr_aborts(target, aborts, out);
             for arm in arms {
-                out.extend(collect_expr_aborts(&arm.body, handled, aborts_by_fn));
+                add_expr_aborts(&arm.body, aborts, out);
             }
-            out.extend(collect_expr_aborts(default, handled, aborts_by_fn));
+            add_expr_aborts(default, aborts, out);
         }
         ExprKind::TailCall { args, .. } => {
             for a in args {
-                out.extend(collect_expr_aborts(a, handled, aborts_by_fn));
+                add_expr_aborts(a, aborts, out);
             }
         }
         ExprKind::Dispatch { index, args, .. } => {
-            out.extend(collect_expr_aborts(index, handled, aborts_by_fn));
+            add_expr_aborts(index, aborts, out);
             for a in args {
-                out.extend(collect_expr_aborts(a, handled, aborts_by_fn));
+                add_expr_aborts(a, aborts, out);
             }
         }
         ExprKind::LetView { view, body, .. } => {
@@ -6176,63 +7027,65 @@ fn collect_expr_aborts(
                 | ViewExpr::SharedDeref(t)
                 | ViewExpr::InDeref(t)
                 | ViewExpr::MaybeUninitDeref(t)
-                | ViewExpr::Alias(t) => out.extend(collect_expr_aborts(t, handled, aborts_by_fn)),
+                | ViewExpr::Alias(t) => add_expr_aborts(t, aborts, out),
                 ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => {}
                 ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
-                    out.extend(collect_expr_aborts(t, handled, aborts_by_fn));
-                    out.extend(collect_expr_aborts(i, handled, aborts_by_fn));
+                    add_expr_aborts(t, aborts, out);
+                    add_expr_aborts(i, aborts, out);
                 }
                 ViewExpr::SubSlice(t, s, l) => {
-                    out.extend(collect_expr_aborts(t, handled, aborts_by_fn));
-                    out.extend(collect_expr_aborts(s, handled, aborts_by_fn));
-                    out.extend(collect_expr_aborts(l, handled, aborts_by_fn));
+                    add_expr_aborts(t, aborts, out);
+                    add_expr_aborts(s, aborts, out);
+                    add_expr_aborts(l, aborts, out);
                 }
             }
-            out.extend(collect_expr_aborts(body, handled, aborts_by_fn));
+            add_expr_aborts(body, aborts, out);
         }
         ExprKind::ViewJoin { view_body, cont_body, .. } => {
-            out.extend(collect_expr_aborts(view_body, handled, aborts_by_fn));
-            out.extend(collect_expr_aborts(cont_body, handled, aborts_by_fn));
+            add_expr_aborts(view_body, aborts, out);
+            add_expr_aborts(cont_body, aborts, out);
         }
         ExprKind::ViewYield { args, .. } => {
             for a in args {
-                out.extend(collect_expr_aborts(a, handled, aborts_by_fn));
+                add_expr_aborts(a, aborts, out);
             }
         }
         ExprKind::ForIndex { bound, body, .. } => {
-            out.extend(collect_expr_aborts(bound, handled, aborts_by_fn));
-            out.extend(collect_expr_aborts(body, handled, aborts_by_fn));
+            add_expr_aborts(bound, aborts, out);
+            add_expr_aborts(body, aborts, out);
         }
         ExprKind::Defer { cleanup, body } => {
-            out.extend(collect_expr_aborts(cleanup, handled, aborts_by_fn));
-            out.extend(collect_expr_aborts(body, handled, aborts_by_fn));
+            add_expr_aborts(cleanup, aborts, out);
+            add_expr_aborts(body, aborts, out);
+        }
+        ExprKind::DestructStruct { target, body, .. } => {
+            add_expr_aborts(target, aborts, out);
+            add_expr_aborts(body, aborts, out);
         }
         ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
-            out.extend(collect_expr_aborts(actor, handled, aborts_by_fn));
+            add_expr_aborts(actor, aborts, out);
             for a in args {
-                out.extend(collect_expr_aborts(a, handled, aborts_by_fn));
+                add_expr_aborts(a, aborts, out);
             }
         }
         _ => {}
     }
-    out
 }
 
-fn prune_dead_abort_clauses(e: Expr, aborts_by_fn: &HashMap<String, HashSet<KRef>>) -> Expr {
+fn prune_dead_abort_clauses(e: Expr, aborts: &FnAborts) -> Expr {
     let ty = e.ty.clone();
     let loc = e.loc.clone();
     let kind = match e.kind {
         ExprKind::Handle { body, clauses } => {
-            let b2 = prune_dead_abort_clauses(*body, aborts_by_fn);
-            let empty = HashSet::new();
-            let raised = collect_expr_aborts(&b2, &empty, aborts_by_fn);
+            let b2 = prune_dead_abort_clauses(*body, aborts);
+            let raised = collect_expr_aborts(&b2, aborts);
             let live: Vec<HandleClause> = clauses
                 .into_iter()
-                .filter(|cl| raised.contains(&cl.eff_ref))
+                .filter(|cl| raised.contains(aborts.id(&cl.eff_ref)))
                 .map(|cl| HandleClause {
                     eff_ref: cl.eff_ref,
                     vars: cl.vars,
-                    body: prune_dead_abort_clauses(cl.body, aborts_by_fn),
+                    body: prune_dead_abort_clauses(cl.body, aborts),
                     captures: cl.captures,
                     loc: cl.loc,
                 })
@@ -6252,89 +7105,98 @@ fn prune_dead_abort_clauses(e: Expr, aborts_by_fn: &HashMap<String, HashSet<KRef
                     name: b.name,
                     mode: b.mode,
                     ty_ann: b.ty_ann,
-                    init: prune_dead_abort_clauses(b.init, aborts_by_fn),
+                    init: prune_dead_abort_clauses(b.init, aborts),
                 })
                 .collect(),
             kind,
-            body: Box::new(prune_dead_abort_clauses(*body, aborts_by_fn)),
+            body: Box::new(prune_dead_abort_clauses(*body, aborts)),
             drops,
         },
         ExprKind::If { cond, then_br, else_br } => ExprKind::If {
-            cond: Box::new(prune_dead_abort_clauses(*cond, aborts_by_fn)),
-            then_br: Box::new(prune_dead_abort_clauses(*then_br, aborts_by_fn)),
-            else_br: Box::new(prune_dead_abort_clauses(*else_br, aborts_by_fn)),
+            cond: Box::new(prune_dead_abort_clauses(*cond, aborts)),
+            then_br: Box::new(prune_dead_abort_clauses(*then_br, aborts)),
+            else_br: Box::new(prune_dead_abort_clauses(*else_br, aborts)),
         },
-        ExprKind::Begin(es) => ExprKind::Begin(es.into_iter().map(|x| prune_dead_abort_clauses(x, aborts_by_fn)).collect()),
+        ExprKind::Begin(es) => ExprKind::Begin(es.into_iter().map(|x| prune_dead_abort_clauses(x, aborts)).collect()),
         ExprKind::Call { callee, type_args, ghost_args, args } => ExprKind::Call {
             callee,
             type_args,
             ghost_args,
-            args: args.into_iter().map(|x| prune_dead_abort_clauses(x, aborts_by_fn)).collect(),
+            args: args.into_iter().map(|x| prune_dead_abort_clauses(x, aborts)).collect(),
         },
         ExprKind::TailCall { callee, type_args, args } => ExprKind::TailCall {
             callee,
             type_args,
-            args: args.into_iter().map(|x| prune_dead_abort_clauses(x, aborts_by_fn)).collect(),
+            args: args.into_iter().map(|x| prune_dead_abort_clauses(x, aborts)).collect(),
         },
         ExprKind::Dispatch { table, index, args, tail } => ExprKind::Dispatch {
             table,
-            index: Box::new(prune_dead_abort_clauses(*index, aborts_by_fn)),
-            args: args.into_iter().map(|x| prune_dead_abort_clauses(x, aborts_by_fn)).collect(),
+            index: Box::new(prune_dead_abort_clauses(*index, aborts)),
+            args: args.into_iter().map(|x| prune_dead_abort_clauses(x, aborts)).collect(),
             tail,
         },
         ExprKind::Prim { op, type_arg, order, args } => ExprKind::Prim {
             op,
             type_arg,
             order,
-            args: args.into_iter().map(|x| prune_dead_abort_clauses(x, aborts_by_fn)).collect(),
+            args: args.into_iter().map(|x| prune_dead_abort_clauses(x, aborts)).collect(),
         },
         ExprKind::StructMake { struct_ref, type_args, field_exprs, union_field } => ExprKind::StructMake {
             struct_ref,
             type_args,
-            field_exprs: field_exprs.into_iter().map(|x| prune_dead_abort_clauses(x, aborts_by_fn)).collect(),
+            field_exprs: field_exprs.into_iter().map(|x| prune_dead_abort_clauses(x, aborts)).collect(),
             union_field,
         },
+        ExprKind::DestructStruct { struct_ref, type_args, fields, field_types, target, body, drops } => ExprKind::DestructStruct {
+            struct_ref,
+            type_args,
+            fields,
+            field_types,
+            target: Box::new(prune_dead_abort_clauses(*target, aborts)),
+            body: Box::new(prune_dead_abort_clauses(*body, aborts)),
+            drops,
+        },
         ExprKind::Field { target, field_name } => ExprKind::Field {
-            target: Box::new(prune_dead_abort_clauses(*target, aborts_by_fn)),
+            target: Box::new(prune_dead_abort_clauses(*target, aborts)),
             field_name,
         },
         ExprKind::SetField { target, field_name, val, return_old } => ExprKind::SetField {
-            target: Box::new(prune_dead_abort_clauses(*target, aborts_by_fn)),
+            target: Box::new(prune_dead_abort_clauses(*target, aborts)),
             field_name,
-            val: Box::new(prune_dead_abort_clauses(*val, aborts_by_fn)),
+            val: Box::new(prune_dead_abort_clauses(*val, aborts)),
             return_old,
         },
-        ExprKind::ArrayMake(es) => ExprKind::ArrayMake(es.into_iter().map(|x| prune_dead_abort_clauses(x, aborts_by_fn)).collect()),
+        ExprKind::ArrayMake(es) => ExprKind::ArrayMake(es.into_iter().map(|x| prune_dead_abort_clauses(x, aborts)).collect()),
         ExprKind::ArrayRepeat { val, count } => ExprKind::ArrayRepeat {
-            val: Box::new(prune_dead_abort_clauses(*val, aborts_by_fn)),
+            val: Box::new(prune_dead_abort_clauses(*val, aborts)),
             count,
         },
         ExprKind::ArrayRef { target, index } => ExprKind::ArrayRef {
-            target: Box::new(prune_dead_abort_clauses(*target, aborts_by_fn)),
-            index: Box::new(prune_dead_abort_clauses(*index, aborts_by_fn)),
+            target: Box::new(prune_dead_abort_clauses(*target, aborts)),
+            index: Box::new(prune_dead_abort_clauses(*index, aborts)),
         },
         ExprKind::ArraySet { target, index, val } => ExprKind::ArraySet {
-            target: Box::new(prune_dead_abort_clauses(*target, aborts_by_fn)),
-            index: Box::new(prune_dead_abort_clauses(*index, aborts_by_fn)),
-            val: Box::new(prune_dead_abort_clauses(*val, aborts_by_fn)),
+            target: Box::new(prune_dead_abort_clauses(*target, aborts)),
+            index: Box::new(prune_dead_abort_clauses(*index, aborts)),
+            val: Box::new(prune_dead_abort_clauses(*val, aborts)),
         },
         ExprKind::SliceRef { target, index } => ExprKind::SliceRef {
-            target: Box::new(prune_dead_abort_clauses(*target, aborts_by_fn)),
-            index: Box::new(prune_dead_abort_clauses(*index, aborts_by_fn)),
+            target: Box::new(prune_dead_abort_clauses(*target, aborts)),
+            index: Box::new(prune_dead_abort_clauses(*index, aborts)),
         },
         ExprKind::SliceSet { target, index, val } => ExprKind::SliceSet {
-            target: Box::new(prune_dead_abort_clauses(*target, aborts_by_fn)),
-            index: Box::new(prune_dead_abort_clauses(*index, aborts_by_fn)),
-            val: Box::new(prune_dead_abort_clauses(*val, aborts_by_fn)),
+            target: Box::new(prune_dead_abort_clauses(*target, aborts)),
+            index: Box::new(prune_dead_abort_clauses(*index, aborts)),
+            val: Box::new(prune_dead_abort_clauses(*val, aborts)),
         },
         ExprKind::UnionMake { union_ref, type_args, tag, field_exprs } => ExprKind::UnionMake {
             union_ref,
             type_args,
             tag,
-            field_exprs: field_exprs.into_iter().map(|x| prune_dead_abort_clauses(x, aborts_by_fn)).collect(),
+            field_exprs: field_exprs.into_iter().map(|x| prune_dead_abort_clauses(x, aborts)).collect(),
         },
         ExprKind::Match { target, target_mode, arms } => ExprKind::Match {
-            target: Box::new(prune_dead_abort_clauses(*target, aborts_by_fn)),
+            target: Box::new(prune_dead_abort_clauses(*target, aborts)),
             target_mode,
             arms: arms
                 .into_iter()
@@ -6343,44 +7205,44 @@ fn prune_dead_abort_clauses(e: Expr, aborts_by_fn: &HashMap<String, HashSet<KRef
                     vars: arm.vars,
                     var_modes: arm.var_modes,
                     var_types: arm.var_types,
-                    body: prune_dead_abort_clauses(arm.body, aborts_by_fn),
+                    body: prune_dead_abort_clauses(arm.body, aborts),
                     drops: arm.drops,
                     loc: arm.loc,
                 })
                 .collect(),
         },
         ExprKind::Switch { target, arms, default } => ExprKind::Switch {
-            target: Box::new(prune_dead_abort_clauses(*target, aborts_by_fn)),
+            target: Box::new(prune_dead_abort_clauses(*target, aborts)),
             arms: arms
                 .into_iter()
                 .map(|arm| SwitchArm {
                     keys: arm.keys,
-                    body: prune_dead_abort_clauses(arm.body, aborts_by_fn),
+                    body: prune_dead_abort_clauses(arm.body, aborts),
                     loc: arm.loc,
                 })
                 .collect(),
-            default: Box::new(prune_dead_abort_clauses(*default, aborts_by_fn)),
+            default: Box::new(prune_dead_abort_clauses(*default, aborts)),
         },
         ExprKind::LetView { is_mut, names, view, body } => {
             let v2 = match view {
-                ViewExpr::Field(t, f) => ViewExpr::Field(Box::new(prune_dead_abort_clauses(*t, aborts_by_fn)), f),
-                ViewExpr::SliceAt(t, i) => ViewExpr::SliceAt(Box::new(prune_dead_abort_clauses(*t, aborts_by_fn)), Box::new(prune_dead_abort_clauses(*i, aborts_by_fn))),
-                ViewExpr::SubSlice(t, s, l) => ViewExpr::SubSlice(Box::new(prune_dead_abort_clauses(*t, aborts_by_fn)), Box::new(prune_dead_abort_clauses(*s, aborts_by_fn)), Box::new(prune_dead_abort_clauses(*l, aborts_by_fn))),
-                ViewExpr::SplitAt(t, k) => ViewExpr::SplitAt(Box::new(prune_dead_abort_clauses(*t, aborts_by_fn)), Box::new(prune_dead_abort_clauses(*k, aborts_by_fn))),
-                ViewExpr::ArraySlice(t) => ViewExpr::ArraySlice(Box::new(prune_dead_abort_clauses(*t, aborts_by_fn))),
-                ViewExpr::BoxDeref(t) => ViewExpr::BoxDeref(Box::new(prune_dead_abort_clauses(*t, aborts_by_fn))),
-                ViewExpr::SharedDeref(t) => ViewExpr::SharedDeref(Box::new(prune_dead_abort_clauses(*t, aborts_by_fn))),
-                ViewExpr::InDeref(t) => ViewExpr::InDeref(Box::new(prune_dead_abort_clauses(*t, aborts_by_fn))),
-                ViewExpr::MaybeUninitDeref(t) => ViewExpr::MaybeUninitDeref(Box::new(prune_dead_abort_clauses(*t, aborts_by_fn))),
+                ViewExpr::Field(t, f) => ViewExpr::Field(Box::new(prune_dead_abort_clauses(*t, aborts)), f),
+                ViewExpr::SliceAt(t, i) => ViewExpr::SliceAt(Box::new(prune_dead_abort_clauses(*t, aborts)), Box::new(prune_dead_abort_clauses(*i, aborts))),
+                ViewExpr::SubSlice(t, s, l) => ViewExpr::SubSlice(Box::new(prune_dead_abort_clauses(*t, aborts)), Box::new(prune_dead_abort_clauses(*s, aborts)), Box::new(prune_dead_abort_clauses(*l, aborts))),
+                ViewExpr::SplitAt(t, k) => ViewExpr::SplitAt(Box::new(prune_dead_abort_clauses(*t, aborts)), Box::new(prune_dead_abort_clauses(*k, aborts))),
+                ViewExpr::ArraySlice(t) => ViewExpr::ArraySlice(Box::new(prune_dead_abort_clauses(*t, aborts))),
+                ViewExpr::BoxDeref(t) => ViewExpr::BoxDeref(Box::new(prune_dead_abort_clauses(*t, aborts))),
+                ViewExpr::SharedDeref(t) => ViewExpr::SharedDeref(Box::new(prune_dead_abort_clauses(*t, aborts))),
+                ViewExpr::InDeref(t) => ViewExpr::InDeref(Box::new(prune_dead_abort_clauses(*t, aborts))),
+                ViewExpr::MaybeUninitDeref(t) => ViewExpr::MaybeUninitDeref(Box::new(prune_dead_abort_clauses(*t, aborts))),
                 ViewExpr::StaticRef(r) => ViewExpr::StaticRef(r),
                 ViewExpr::SliceLit(bs) => ViewExpr::SliceLit(bs),
-                ViewExpr::Alias(t) => ViewExpr::Alias(Box::new(prune_dead_abort_clauses(*t, aborts_by_fn))),
+                ViewExpr::Alias(t) => ViewExpr::Alias(Box::new(prune_dead_abort_clauses(*t, aborts))),
             };
             ExprKind::LetView {
                 is_mut,
                 names,
                 view: v2,
-                body: Box::new(prune_dead_abort_clauses(*body, aborts_by_fn)),
+                body: Box::new(prune_dead_abort_clauses(*body, aborts)),
             }
         }
         ExprKind::ViewJoin {
@@ -6392,22 +7254,22 @@ fn prune_dead_abort_clauses(e: Expr, aborts_by_fn: &HashMap<String, HashSet<KRef
             cont_body,
         } => ExprKind::ViewJoin {
             label,
-            view_body: Box::new(prune_dead_abort_clauses(*view_body, aborts_by_fn)),
+            view_body: Box::new(prune_dead_abort_clauses(*view_body, aborts)),
             names,
             var_modes,
             var_types,
-            cont_body: Box::new(prune_dead_abort_clauses(*cont_body, aborts_by_fn)),
+            cont_body: Box::new(prune_dead_abort_clauses(*cont_body, aborts)),
         },
         ExprKind::ViewYield { label, args, arg_modes } => ExprKind::ViewYield {
             label,
-            args: args.into_iter().map(|a| prune_dead_abort_clauses(a, aborts_by_fn)).collect(),
+            args: args.into_iter().map(|a| prune_dead_abort_clauses(a, aborts)).collect(),
             arg_modes,
         },
         ExprKind::LetViewCall { .. } => unreachable!("LetViewCall should be eliminated during specialization"),
         ExprKind::ForIndex { var, bound, body } => ExprKind::ForIndex {
             var,
-            bound: Box::new(prune_dead_abort_clauses(*bound, aborts_by_fn)),
-            body: Box::new(prune_dead_abort_clauses(*body, aborts_by_fn)),
+            bound: Box::new(prune_dead_abort_clauses(*bound, aborts)),
+            body: Box::new(prune_dead_abort_clauses(*body, aborts)),
         },
         ExprKind::Loop { label, bindings, invariant, decreases, body } => ExprKind::Loop {
             label,
@@ -6417,59 +7279,85 @@ fn prune_dead_abort_clauses(e: Expr, aborts_by_fn: &HashMap<String, HashSet<KRef
                     name: b.name,
                     mode: b.mode,
                     ty_ann: b.ty_ann,
-                    init: prune_dead_abort_clauses(b.init, aborts_by_fn),
+                    init: prune_dead_abort_clauses(b.init, aborts),
                 })
                 .collect(),
             invariant,
             decreases,
-            body: Box::new(prune_dead_abort_clauses(*body, aborts_by_fn)),
+            body: Box::new(prune_dead_abort_clauses(*body, aborts)),
         },
         ExprKind::Recur { label, args } => ExprKind::Recur {
             label,
-            args: args.into_iter().map(|x| prune_dead_abort_clauses(x, aborts_by_fn)).collect(),
+            args: args.into_iter().map(|x| prune_dead_abort_clauses(x, aborts)).collect(),
         },
         ExprKind::Break { label, expr } => ExprKind::Break {
             label,
-            expr: Box::new(prune_dead_abort_clauses(*expr, aborts_by_fn)),
+            expr: Box::new(prune_dead_abort_clauses(*expr, aborts)),
         },
-        ExprKind::Return(ex) => ExprKind::Return(Box::new(prune_dead_abort_clauses(*ex, aborts_by_fn))),
+        ExprKind::Return(ex) => ExprKind::Return(Box::new(prune_dead_abort_clauses(*ex, aborts))),
         ExprKind::Perform { eff_ref, args } => ExprKind::Perform {
             eff_ref,
-            args: args.into_iter().map(|x| prune_dead_abort_clauses(x, aborts_by_fn)).collect(),
+            args: args.into_iter().map(|x| prune_dead_abort_clauses(x, aborts)).collect(),
         },
         ExprKind::Defer { cleanup, body } => ExprKind::Defer {
-            cleanup: Box::new(prune_dead_abort_clauses(*cleanup, aborts_by_fn)),
-            body: Box::new(prune_dead_abort_clauses(*body, aborts_by_fn)),
+            cleanup: Box::new(prune_dead_abort_clauses(*cleanup, aborts)),
+            body: Box::new(prune_dead_abort_clauses(*body, aborts)),
         },
-        ExprKind::Unsafe(b) => ExprKind::Unsafe(Box::new(prune_dead_abort_clauses(*b, aborts_by_fn))),
+        ExprKind::Unsafe(b) => ExprKind::Unsafe(Box::new(prune_dead_abort_clauses(*b, aborts))),
         ExprKind::WithArena { region, body } => ExprKind::WithArena {
             region,
-            body: Box::new(prune_dead_abort_clauses(*body, aborts_by_fn)),
+            body: Box::new(prune_dead_abort_clauses(*body, aborts)),
         },
-        ExprKind::WithEpoch(b) => ExprKind::WithEpoch(Box::new(prune_dead_abort_clauses(*b, aborts_by_fn))),
+        ExprKind::WithEpoch(b) => ExprKind::WithEpoch(Box::new(prune_dead_abort_clauses(*b, aborts))),
         ExprKind::ActorSpawn { actor_ref, inits } => ExprKind::ActorSpawn {
             actor_ref,
-            inits: inits.into_iter().map(|x| prune_dead_abort_clauses(x, aborts_by_fn)).collect(),
+            inits: inits.into_iter().map(|x| prune_dead_abort_clauses(x, aborts)).collect(),
         },
         ExprKind::ActorSend { actor, msg, args } => ExprKind::ActorSend {
-            actor: Box::new(prune_dead_abort_clauses(*actor, aborts_by_fn)),
+            actor: Box::new(prune_dead_abort_clauses(*actor, aborts)),
             msg,
-            args: args.into_iter().map(|x| prune_dead_abort_clauses(x, aborts_by_fn)).collect(),
+            args: args.into_iter().map(|x| prune_dead_abort_clauses(x, aborts)).collect(),
         },
         ExprKind::ActorAsk { actor, msg, args } => ExprKind::ActorAsk {
-            actor: Box::new(prune_dead_abort_clauses(*actor, aborts_by_fn)),
+            actor: Box::new(prune_dead_abort_clauses(*actor, aborts)),
             msg,
-            args: args.into_iter().map(|x| prune_dead_abort_clauses(x, aborts_by_fn)).collect(),
+            args: args.into_iter().map(|x| prune_dead_abort_clauses(x, aborts)).collect(),
         },
         other => other,
     };
     Expr::new(kind, ty, loc)
 }
 
+/// Which specialized functions may suspend, as known so far.
+#[derive(Default)]
+struct SuspendMap {
+    by_fn: HashMap<String, bool>,
+    /// Functions asked about and not (yet) known to suspend, since the last `take_asked`.
+    asked: RefCell<Vec<String>>,
+}
+
+impl SuspendMap {
+    fn may_suspend(&self, name: &str) -> bool {
+        match self.by_fn.get_key_value(name) {
+            Some((_, true)) => true,
+            Some((key, false)) => {
+                self.asked.borrow_mut().push(key.clone());
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn take_asked(&self) -> Vec<String> {
+        self.asked.take()
+    }
+}
+
 fn view_suspend_witness(
     v: &ViewExpr,
-    susp_by_fn: &HashMap<String, bool>,
+    susp_by_fn: &SuspendMap,
     used_imports_c: &HashMap<String, DImportC>,
+    dt_entries: &HashMap<String, Vec<String>>,
 ) -> Option<String> {
     match v {
         ViewExpr::Field(t, _)
@@ -6478,22 +7366,25 @@ fn view_suspend_witness(
         | ViewExpr::SharedDeref(t)
         | ViewExpr::InDeref(t)
         | ViewExpr::MaybeUninitDeref(t)
-        | ViewExpr::Alias(t) => expr_suspend_witness(t, susp_by_fn, used_imports_c),
+        | ViewExpr::Alias(t) => expr_suspend_witness(t, susp_by_fn, used_imports_c, dt_entries),
         ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => None,
         ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
-            expr_suspend_witness(t, susp_by_fn, used_imports_c)
-                .or_else(|| expr_suspend_witness(i, susp_by_fn, used_imports_c))
+            expr_suspend_witness(t, susp_by_fn, used_imports_c, dt_entries)
+                .or_else(|| expr_suspend_witness(i, susp_by_fn, used_imports_c, dt_entries))
         }
-        ViewExpr::SubSlice(t, s, l) => expr_suspend_witness(t, susp_by_fn, used_imports_c)
-            .or_else(|| expr_suspend_witness(s, susp_by_fn, used_imports_c))
-            .or_else(|| expr_suspend_witness(l, susp_by_fn, used_imports_c)),
+        ViewExpr::SubSlice(t, s, l) => {
+            expr_suspend_witness(t, susp_by_fn, used_imports_c, dt_entries)
+                .or_else(|| expr_suspend_witness(s, susp_by_fn, used_imports_c, dt_entries))
+                .or_else(|| expr_suspend_witness(l, susp_by_fn, used_imports_c, dt_entries))
+        }
     }
 }
 
 fn expr_suspend_witness(
     e: &Expr,
-    susp_by_fn: &HashMap<String, bool>,
+    susp_by_fn: &SuspendMap,
     used_imports_c: &HashMap<String, DImportC>,
+    dt_entries: &HashMap<String, Vec<String>>,
 ) -> Option<String> {
     match &e.kind {
         ExprKind::Perform { eff_ref, args } => {
@@ -6501,11 +7392,11 @@ fn expr_suspend_witness(
                 return Some(format!("perform {}", eff_ref.name));
             }
             args.iter()
-                .find_map(|a| expr_suspend_witness(a, susp_by_fn, used_imports_c))
+                .find_map(|a| expr_suspend_witness(a, susp_by_fn, used_imports_c, dt_entries))
         }
         ExprKind::Call { callee, args, .. } => {
             if let Callee::Local(name) = callee {
-                if susp_by_fn.get(name).copied().unwrap_or(false) {
+                if susp_by_fn.may_suspend(name) {
                     return Some(name.clone());
                 }
                 if used_imports_c.get(name).map_or(false, |im| {
@@ -6517,20 +7408,20 @@ fn expr_suspend_witness(
                 }
             }
             args.iter()
-                .find_map(|a| expr_suspend_witness(a, susp_by_fn, used_imports_c))
+                .find_map(|a| expr_suspend_witness(a, susp_by_fn, used_imports_c, dt_entries))
         }
         ExprKind::ActorAsk { .. } => Some("actor-ask!".to_string()),
         ExprKind::Let { bindings, body, .. } | ExprKind::Loop { bindings, body, .. } => bindings
             .iter()
-            .find_map(|b| expr_suspend_witness(&b.init, susp_by_fn, used_imports_c))
-            .or_else(|| expr_suspend_witness(body, susp_by_fn, used_imports_c)),
+            .find_map(|b| expr_suspend_witness(&b.init, susp_by_fn, used_imports_c, dt_entries))
+            .or_else(|| expr_suspend_witness(body, susp_by_fn, used_imports_c, dt_entries)),
         ExprKind::If {
             cond,
             then_br,
             else_br,
-        } => expr_suspend_witness(cond, susp_by_fn, used_imports_c)
-            .or_else(|| expr_suspend_witness(then_br, susp_by_fn, used_imports_c))
-            .or_else(|| expr_suspend_witness(else_br, susp_by_fn, used_imports_c)),
+        } => expr_suspend_witness(cond, susp_by_fn, used_imports_c, dt_entries)
+            .or_else(|| expr_suspend_witness(then_br, susp_by_fn, used_imports_c, dt_entries))
+            .or_else(|| expr_suspend_witness(else_br, susp_by_fn, used_imports_c, dt_entries)),
         ExprKind::Begin(es)
         | ExprKind::ArrayMake(es)
         | ExprKind::Prim { args: es, .. }
@@ -6543,7 +7434,7 @@ fn expr_suspend_witness(
         | ExprKind::Recur { args: es, .. }
         | ExprKind::ActorSpawn { inits: es, .. } => es
             .iter()
-            .find_map(|x| expr_suspend_witness(x, susp_by_fn, used_imports_c)),
+            .find_map(|x| expr_suspend_witness(x, susp_by_fn, used_imports_c, dt_entries)),
         ExprKind::Field { target, .. }
         | ExprKind::ArrayRepeat { val: target, .. }
         | ExprKind::Break { expr: target, .. }
@@ -6553,7 +7444,7 @@ fn expr_suspend_witness(
         | ExprKind::WithEpoch(target)
         | ExprKind::Lambda { body: target, .. }
         | ExprKind::TlsSet { val: target, .. } => {
-            expr_suspend_witness(target, susp_by_fn, used_imports_c)
+            expr_suspend_witness(target, susp_by_fn, used_imports_c, dt_entries)
         }
         ExprKind::SetField { target, val, .. }
         | ExprKind::ArrayRef { target, index: val }
@@ -6566,70 +7457,86 @@ fn expr_suspend_witness(
         | ExprKind::Defer {
             cleanup: target,
             body: val,
-        } => expr_suspend_witness(target, susp_by_fn, used_imports_c)
-            .or_else(|| expr_suspend_witness(val, susp_by_fn, used_imports_c)),
+        }
+        | ExprKind::DestructStruct {
+            target,
+            body: val,
+            ..
+        } => expr_suspend_witness(target, susp_by_fn, used_imports_c, dt_entries)
+            .or_else(|| expr_suspend_witness(val, susp_by_fn, used_imports_c, dt_entries)),
         ExprKind::ArraySet { target, index, val } | ExprKind::SliceSet { target, index, val } => {
-            expr_suspend_witness(target, susp_by_fn, used_imports_c)
-                .or_else(|| expr_suspend_witness(index, susp_by_fn, used_imports_c))
-                .or_else(|| expr_suspend_witness(val, susp_by_fn, used_imports_c))
+            expr_suspend_witness(target, susp_by_fn, used_imports_c, dt_entries)
+                .or_else(|| expr_suspend_witness(index, susp_by_fn, used_imports_c, dt_entries))
+                .or_else(|| expr_suspend_witness(val, susp_by_fn, used_imports_c, dt_entries))
         }
         ExprKind::Match { target, arms, .. } => {
-            expr_suspend_witness(target, susp_by_fn, used_imports_c).or_else(|| {
-                arms.iter()
-                    .find_map(|arm| expr_suspend_witness(&arm.body, susp_by_fn, used_imports_c))
+            expr_suspend_witness(target, susp_by_fn, used_imports_c, dt_entries).or_else(|| {
+                arms.iter().find_map(|arm| {
+                    expr_suspend_witness(&arm.body, susp_by_fn, used_imports_c, dt_entries)
+                })
             })
         }
         ExprKind::Switch {
             target,
             arms,
             default,
-        } => expr_suspend_witness(target, susp_by_fn, used_imports_c)
+        } => expr_suspend_witness(target, susp_by_fn, used_imports_c, dt_entries)
             .or_else(|| {
-                arms.iter()
-                    .find_map(|arm| expr_suspend_witness(&arm.body, susp_by_fn, used_imports_c))
+                arms.iter().find_map(|arm| {
+                    expr_suspend_witness(&arm.body, susp_by_fn, used_imports_c, dt_entries)
+                })
             })
-            .or_else(|| expr_suspend_witness(default, susp_by_fn, used_imports_c)),
+            .or_else(|| expr_suspend_witness(default, susp_by_fn, used_imports_c, dt_entries)),
         ExprKind::TailCall { callee, args, .. } => {
-            if susp_by_fn.get(&callee.name).copied().unwrap_or(false) {
-                return Some(callee.name.clone());
+            if susp_by_fn.may_suspend(&callee.name) {
+                return Some(callee.name.to_string());
             }
             args.iter()
-                .find_map(|a| expr_suspend_witness(a, susp_by_fn, used_imports_c))
+                .find_map(|a| expr_suspend_witness(a, susp_by_fn, used_imports_c, dt_entries))
         }
-        ExprKind::Dispatch { index, args, .. } => {
-            expr_suspend_witness(index, susp_by_fn, used_imports_c).or_else(|| {
+        ExprKind::Dispatch {
+            table, index, args, ..
+        } => {
+            if let Some(entries) = dt_entries.get(table.name.as_str()) {
+                for ent in entries {
+                    if susp_by_fn.may_suspend(ent) {
+                        return Some(ent.clone());
+                    }
+                }
+            }
+            expr_suspend_witness(index, susp_by_fn, used_imports_c, dt_entries).or_else(|| {
                 args.iter()
-                    .find_map(|a| expr_suspend_witness(a, susp_by_fn, used_imports_c))
+                    .find_map(|a| expr_suspend_witness(a, susp_by_fn, used_imports_c, dt_entries))
             })
         }
         ExprKind::LetView { view, body, .. } => {
-            view_suspend_witness(view, susp_by_fn, used_imports_c)
-                .or_else(|| expr_suspend_witness(body, susp_by_fn, used_imports_c))
+            view_suspend_witness(view, susp_by_fn, used_imports_c, dt_entries)
+                .or_else(|| expr_suspend_witness(body, susp_by_fn, used_imports_c, dt_entries))
         }
         ExprKind::LetViewCall { args, body, .. } => args
             .iter()
-            .find_map(|a| expr_suspend_witness(a, susp_by_fn, used_imports_c))
-            .or_else(|| expr_suspend_witness(body, susp_by_fn, used_imports_c)),
+            .find_map(|a| expr_suspend_witness(a, susp_by_fn, used_imports_c, dt_entries))
+            .or_else(|| expr_suspend_witness(body, susp_by_fn, used_imports_c, dt_entries)),
         ExprKind::ViewJoin {
             view_body,
             cont_body,
             ..
-        } => expr_suspend_witness(view_body, susp_by_fn, used_imports_c)
-            .or_else(|| expr_suspend_witness(cont_body, susp_by_fn, used_imports_c)),
+        } => expr_suspend_witness(view_body, susp_by_fn, used_imports_c, dt_entries)
+            .or_else(|| expr_suspend_witness(cont_body, susp_by_fn, used_imports_c, dt_entries)),
         ExprKind::ViewYield { args, .. } => args
             .iter()
-            .find_map(|a| expr_suspend_witness(a, susp_by_fn, used_imports_c)),
+            .find_map(|a| expr_suspend_witness(a, susp_by_fn, used_imports_c, dt_entries)),
         ExprKind::Handle { body, clauses } => {
-            expr_suspend_witness(body, susp_by_fn, used_imports_c).or_else(|| {
-                clauses
-                    .iter()
-                    .find_map(|cl| expr_suspend_witness(&cl.body, susp_by_fn, used_imports_c))
+            expr_suspend_witness(body, susp_by_fn, used_imports_c, dt_entries).or_else(|| {
+                clauses.iter().find_map(|cl| {
+                    expr_suspend_witness(&cl.body, susp_by_fn, used_imports_c, dt_entries)
+                })
             })
         }
         ExprKind::ActorSend { actor, args, .. } => {
-            expr_suspend_witness(actor, susp_by_fn, used_imports_c).or_else(|| {
+            expr_suspend_witness(actor, susp_by_fn, used_imports_c, dt_entries).or_else(|| {
                 args.iter()
-                    .find_map(|x| expr_suspend_witness(x, susp_by_fn, used_imports_c))
+                    .find_map(|x| expr_suspend_witness(x, susp_by_fn, used_imports_c, dt_entries))
             })
         }
         ExprKind::Var { .. }
@@ -6640,6 +7547,7 @@ fn expr_suspend_witness(
         | ExprKind::Assert(_)
         | ExprKind::SizeOf(_)
         | ExprKind::StructMakeNamed { .. }
+        | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
         | ExprKind::StaticRef { .. }
         | ExprKind::TlsGet { .. }
         | ExprKind::CfnRef { .. } => None,
@@ -6666,9 +7574,10 @@ fn format_suspend_chain(
 fn check_view_no_suspend_in_epoch(
     v: &ViewExpr,
     fn_name: &str,
-    susp_map: &HashMap<String, bool>,
+    susp_map: &SuspendMap,
     susp_why: &HashMap<String, String>,
     used_imports_c: &HashMap<String, DImportC>,
+    dt_entries: &HashMap<String, Vec<String>>,
 ) -> Result<(), String> {
     match v {
         ViewExpr::Field(t, _)
@@ -6677,16 +7586,18 @@ fn check_view_no_suspend_in_epoch(
         | ViewExpr::SharedDeref(t)
         | ViewExpr::InDeref(t)
         | ViewExpr::MaybeUninitDeref(t)
-        | ViewExpr::Alias(t) => check_no_suspend_in_epoch(t, fn_name, susp_map, susp_why, used_imports_c),
+        | ViewExpr::Alias(t) => {
+            check_no_suspend_in_epoch(t, fn_name, susp_map, susp_why, used_imports_c, dt_entries)
+        }
         ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => Ok(()),
         ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
-            check_no_suspend_in_epoch(t, fn_name, susp_map, susp_why, used_imports_c)?;
-            check_no_suspend_in_epoch(i, fn_name, susp_map, susp_why, used_imports_c)
+            check_no_suspend_in_epoch(t, fn_name, susp_map, susp_why, used_imports_c, dt_entries)?;
+            check_no_suspend_in_epoch(i, fn_name, susp_map, susp_why, used_imports_c, dt_entries)
         }
         ViewExpr::SubSlice(t, s, l) => {
-            check_no_suspend_in_epoch(t, fn_name, susp_map, susp_why, used_imports_c)?;
-            check_no_suspend_in_epoch(s, fn_name, susp_map, susp_why, used_imports_c)?;
-            check_no_suspend_in_epoch(l, fn_name, susp_map, susp_why, used_imports_c)
+            check_no_suspend_in_epoch(t, fn_name, susp_map, susp_why, used_imports_c, dt_entries)?;
+            check_no_suspend_in_epoch(s, fn_name, susp_map, susp_why, used_imports_c, dt_entries)?;
+            check_no_suspend_in_epoch(l, fn_name, susp_map, susp_why, used_imports_c, dt_entries)
         }
     }
 }
@@ -6694,35 +7605,57 @@ fn check_view_no_suspend_in_epoch(
 fn check_no_suspend_in_epoch(
     e: &Expr,
     fn_name: &str,
-    susp_map: &HashMap<String, bool>,
+    susp_map: &SuspendMap,
     susp_why: &HashMap<String, String>,
     used_imports_c: &HashMap<String, DImportC>,
+    dt_entries: &HashMap<String, Vec<String>>,
 ) -> Result<(), String> {
     match &e.kind {
         ExprKind::WithEpoch(body) => {
-            if let Some(w) = expr_suspend_witness(body, susp_map, used_imports_c) {
+            if let Some(w) = expr_suspend_witness(body, susp_map, used_imports_c, dt_entries) {
                 let chain = format_suspend_chain(&w, susp_why);
                 return Err(format!(
                     "bedrock [specialize]: {}: with-epoch in `{}` may reach Suspend through a specialized handler or closure (via {})",
                     e.loc, fn_name, chain
                 ));
             }
-            check_no_suspend_in_epoch(body, fn_name, susp_map, susp_why, used_imports_c)
+            check_no_suspend_in_epoch(body, fn_name, susp_map, susp_why, used_imports_c, dt_entries)
         }
         ExprKind::Let { bindings, body, .. } | ExprKind::Loop { bindings, body, .. } => {
             for b in bindings {
-                check_no_suspend_in_epoch(&b.init, fn_name, susp_map, susp_why, used_imports_c)?;
+                check_no_suspend_in_epoch(
+                    &b.init,
+                    fn_name,
+                    susp_map,
+                    susp_why,
+                    used_imports_c,
+                    dt_entries,
+                )?;
             }
-            check_no_suspend_in_epoch(body, fn_name, susp_map, susp_why, used_imports_c)
+            check_no_suspend_in_epoch(body, fn_name, susp_map, susp_why, used_imports_c, dt_entries)
         }
         ExprKind::If {
             cond,
             then_br,
             else_br,
         } => {
-            check_no_suspend_in_epoch(cond, fn_name, susp_map, susp_why, used_imports_c)?;
-            check_no_suspend_in_epoch(then_br, fn_name, susp_map, susp_why, used_imports_c)?;
-            check_no_suspend_in_epoch(else_br, fn_name, susp_map, susp_why, used_imports_c)
+            check_no_suspend_in_epoch(cond, fn_name, susp_map, susp_why, used_imports_c, dt_entries)?;
+            check_no_suspend_in_epoch(
+                then_br,
+                fn_name,
+                susp_map,
+                susp_why,
+                used_imports_c,
+                dt_entries,
+            )?;
+            check_no_suspend_in_epoch(
+                else_br,
+                fn_name,
+                susp_map,
+                susp_why,
+                used_imports_c,
+                dt_entries,
+            )
         }
         ExprKind::Begin(es)
         | ExprKind::ArrayMake(es)
@@ -6739,7 +7672,7 @@ fn check_no_suspend_in_epoch(
         | ExprKind::Perform { args: es, .. }
         | ExprKind::ActorSpawn { inits: es, .. } => {
             for x in es {
-                check_no_suspend_in_epoch(x, fn_name, susp_map, susp_why, used_imports_c)?;
+                check_no_suspend_in_epoch(x, fn_name, susp_map, susp_why, used_imports_c, dt_entries)?;
             }
             Ok(())
         }
@@ -6750,7 +7683,7 @@ fn check_no_suspend_in_epoch(
         | ExprKind::Unsafe(target)
         | ExprKind::WithArena { body: target, .. }
         | ExprKind::Lambda { body: target, .. } => {
-            check_no_suspend_in_epoch(target, fn_name, susp_map, susp_why, used_imports_c)
+            check_no_suspend_in_epoch(target, fn_name, susp_map, susp_why, used_imports_c, dt_entries)
         }
         ExprKind::SetField { target, val, .. }
         | ExprKind::ArrayRef { target, index: val }
@@ -6763,67 +7696,129 @@ fn check_no_suspend_in_epoch(
         | ExprKind::Defer {
             cleanup: target,
             body: val,
+        }
+        | ExprKind::DestructStruct {
+            target,
+            body: val,
+            ..
         } => {
-            check_no_suspend_in_epoch(target, fn_name, susp_map, susp_why, used_imports_c)?;
-            check_no_suspend_in_epoch(val, fn_name, susp_map, susp_why, used_imports_c)
+            check_no_suspend_in_epoch(target, fn_name, susp_map, susp_why, used_imports_c, dt_entries)?;
+            check_no_suspend_in_epoch(val, fn_name, susp_map, susp_why, used_imports_c, dt_entries)
         }
         ExprKind::ArraySet { target, index, val } | ExprKind::SliceSet { target, index, val } => {
-            check_no_suspend_in_epoch(target, fn_name, susp_map, susp_why, used_imports_c)?;
-            check_no_suspend_in_epoch(index, fn_name, susp_map, susp_why, used_imports_c)?;
-            check_no_suspend_in_epoch(val, fn_name, susp_map, susp_why, used_imports_c)
+            check_no_suspend_in_epoch(target, fn_name, susp_map, susp_why, used_imports_c, dt_entries)?;
+            check_no_suspend_in_epoch(index, fn_name, susp_map, susp_why, used_imports_c, dt_entries)?;
+            check_no_suspend_in_epoch(val, fn_name, susp_map, susp_why, used_imports_c, dt_entries)
         }
         ExprKind::Match { target, arms, .. } => {
-            check_no_suspend_in_epoch(target, fn_name, susp_map, susp_why, used_imports_c)?;
+            check_no_suspend_in_epoch(target, fn_name, susp_map, susp_why, used_imports_c, dt_entries)?;
             for arm in arms {
-                check_no_suspend_in_epoch(&arm.body, fn_name, susp_map, susp_why, used_imports_c)?;
+                check_no_suspend_in_epoch(
+                    &arm.body,
+                    fn_name,
+                    susp_map,
+                    susp_why,
+                    used_imports_c,
+                    dt_entries,
+                )?;
             }
             Ok(())
         }
-        ExprKind::Switch { target, arms, default } => {
-            check_no_suspend_in_epoch(target, fn_name, susp_map, susp_why, used_imports_c)?;
+        ExprKind::Switch {
+            target,
+            arms,
+            default,
+        } => {
+            check_no_suspend_in_epoch(target, fn_name, susp_map, susp_why, used_imports_c, dt_entries)?;
             for arm in arms {
-                check_no_suspend_in_epoch(&arm.body, fn_name, susp_map, susp_why, used_imports_c)?;
+                check_no_suspend_in_epoch(
+                    &arm.body,
+                    fn_name,
+                    susp_map,
+                    susp_why,
+                    used_imports_c,
+                    dt_entries,
+                )?;
             }
-            check_no_suspend_in_epoch(default, fn_name, susp_map, susp_why, used_imports_c)
+            check_no_suspend_in_epoch(
+                default,
+                fn_name,
+                susp_map,
+                susp_why,
+                used_imports_c,
+                dt_entries,
+            )
         }
         ExprKind::Dispatch { index, args, .. } => {
-            check_no_suspend_in_epoch(index, fn_name, susp_map, susp_why, used_imports_c)?;
+            check_no_suspend_in_epoch(index, fn_name, susp_map, susp_why, used_imports_c, dt_entries)?;
             for a in args {
-                check_no_suspend_in_epoch(a, fn_name, susp_map, susp_why, used_imports_c)?;
+                check_no_suspend_in_epoch(a, fn_name, susp_map, susp_why, used_imports_c, dt_entries)?;
             }
             Ok(())
         }
         ExprKind::LetView { view, body, .. } => {
-            check_view_no_suspend_in_epoch(view, fn_name, susp_map, susp_why, used_imports_c)?;
-            check_no_suspend_in_epoch(body, fn_name, susp_map, susp_why, used_imports_c)
+            check_view_no_suspend_in_epoch(
+                view,
+                fn_name,
+                susp_map,
+                susp_why,
+                used_imports_c,
+                dt_entries,
+            )?;
+            check_no_suspend_in_epoch(body, fn_name, susp_map, susp_why, used_imports_c, dt_entries)
         }
         ExprKind::LetViewCall { args, body, .. } => {
             for a in args {
-                check_no_suspend_in_epoch(a, fn_name, susp_map, susp_why, used_imports_c)?;
+                check_no_suspend_in_epoch(a, fn_name, susp_map, susp_why, used_imports_c, dt_entries)?;
             }
-            check_no_suspend_in_epoch(body, fn_name, susp_map, susp_why, used_imports_c)
+            check_no_suspend_in_epoch(body, fn_name, susp_map, susp_why, used_imports_c, dt_entries)
         }
-        ExprKind::ViewJoin { view_body, cont_body, .. } => {
-            check_no_suspend_in_epoch(view_body, fn_name, susp_map, susp_why, used_imports_c)?;
-            check_no_suspend_in_epoch(cont_body, fn_name, susp_map, susp_why, used_imports_c)
+        ExprKind::ViewJoin {
+            view_body,
+            cont_body,
+            ..
+        } => {
+            check_no_suspend_in_epoch(
+                view_body,
+                fn_name,
+                susp_map,
+                susp_why,
+                used_imports_c,
+                dt_entries,
+            )?;
+            check_no_suspend_in_epoch(
+                cont_body,
+                fn_name,
+                susp_map,
+                susp_why,
+                used_imports_c,
+                dt_entries,
+            )
         }
         ExprKind::ViewYield { args, .. } => {
             for a in args {
-                check_no_suspend_in_epoch(a, fn_name, susp_map, susp_why, used_imports_c)?;
+                check_no_suspend_in_epoch(a, fn_name, susp_map, susp_why, used_imports_c, dt_entries)?;
             }
             Ok(())
         }
         ExprKind::Handle { body, clauses } => {
-            check_no_suspend_in_epoch(body, fn_name, susp_map, susp_why, used_imports_c)?;
+            check_no_suspend_in_epoch(body, fn_name, susp_map, susp_why, used_imports_c, dt_entries)?;
             for cl in clauses {
-                check_no_suspend_in_epoch(&cl.body, fn_name, susp_map, susp_why, used_imports_c)?;
+                check_no_suspend_in_epoch(
+                    &cl.body,
+                    fn_name,
+                    susp_map,
+                    susp_why,
+                    used_imports_c,
+                    dt_entries,
+                )?;
             }
             Ok(())
         }
         ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
-            check_no_suspend_in_epoch(actor, fn_name, susp_map, susp_why, used_imports_c)?;
+            check_no_suspend_in_epoch(actor, fn_name, susp_map, susp_why, used_imports_c, dt_entries)?;
             for x in args {
-                check_no_suspend_in_epoch(x, fn_name, susp_map, susp_why, used_imports_c)?;
+                check_no_suspend_in_epoch(x, fn_name, susp_map, susp_why, used_imports_c, dt_entries)?;
             }
             Ok(())
         }
@@ -6835,10 +7830,13 @@ fn check_no_suspend_in_epoch(
         | ExprKind::Assert(_)
         | ExprKind::SizeOf(_)
         | ExprKind::StructMakeNamed { .. }
+        | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
         | ExprKind::StaticRef { .. }
         | ExprKind::TlsGet { .. }
         | ExprKind::CfnRef { .. } => Ok(()),
-        ExprKind::TlsSet { val, .. } => check_no_suspend_in_epoch(val, fn_name, susp_map, susp_why, used_imports_c),
+        ExprKind::TlsSet { val, .. } => {
+            check_no_suspend_in_epoch(val, fn_name, susp_map, susp_why, used_imports_c, dt_entries)
+        }
     }
 }
 
@@ -6849,7 +7847,7 @@ fn scan_direct_call_effs(
     handled: &HashSet<KRef>,
     effect_by_ref: &HashMap<KRef, DEffect>,
     effect_by_name: &HashMap<String, KRef>,
-    fn_by_ref: &HashMap<KRef, (String, DFn)>,
+    fn_by_ref: &HashMap<KRef, (&str, &DFn)>,
     fn_by_name: &HashMap<String, KRef>,
     effs: &mut HashSet<KRef>,
     callees: &mut Vec<(KRef, HashSet<KRef>)>,
@@ -6859,7 +7857,7 @@ fn scan_direct_call_effs(
         ExprKind::Perform { eff_ref, args } => {
             let ek = resolve_ref_key(eff_ref, Some(cur_mod), effect_by_ref, effect_by_name);
             if let Some(ed) = effect_by_ref.get(&ek) {
-                if ed.kind == EffectKind::Call && !handled.contains(&ek) {
+                if ed.kind == EffectKind::Call && !ed.is_taint && !handled.contains(&ek) {
                     effs.insert(ek);
                 }
             }
@@ -6932,7 +7930,8 @@ fn scan_direct_call_effs(
         | ExprKind::WithEpoch(body) => {
             scan_direct_call_effs(body, cur_mod, handled, effect_by_ref, effect_by_name, fn_by_ref, fn_by_name, effs, callees, total_source_sites);
         }
-        ExprKind::SetField { target, val, .. } => {
+        ExprKind::SetField { target, val, .. }
+        | ExprKind::DestructStruct { target, body: val, .. } => {
             scan_direct_call_effs(target, cur_mod, handled, effect_by_ref, effect_by_name, fn_by_ref, fn_by_name, effs, callees, total_source_sites);
             scan_direct_call_effs(val, cur_mod, handled, effect_by_ref, effect_by_name, fn_by_ref, fn_by_name, effs, callees, total_source_sites);
         }
@@ -7079,10 +8078,40 @@ pub fn specialize_program_with_limits(
         (None, false) => (None, false),
     };
 
+    // Non-root `export-c` functions are ordinary call targets. The specializer borrows every
+    // declaration, so build theirs first.
+    let export_fns: HashMap<KRef, DFn> = all_arts
+        .iter()
+        .filter(|art| art.mod_path != root_art.mod_path)
+        .flat_map(|art| art.exports_c.iter().map(move |ex| (art, ex)))
+        .map(|(art, ex)| {
+            (
+                KRef::qualified(&art.mod_path, &ex.name),
+                DFn {
+                    name: ex.name.clone(),
+                    forall: Vec::new(),
+                    send_tyvars: Vec::new(),
+                    regions: Vec::new(),
+                    ghosts: Vec::new(),
+                    params: ex.params.clone(),
+                    ret_ty: ex.ret_ty.clone(),
+                    borrow_from: None,
+                    effects: Vec::new(),
+                    requires: Vec::new(),
+                    ensures: Vec::new(),
+                    attrs: ex.attrs.clone(),
+                    body: ex.body.clone(),
+                    loc: ex.loc.clone(),
+                },
+            )
+        })
+        .collect();
+
     let mut sp = Specializer {
         ptr_size,
         checked,
         struct_by_ref: HashMap::new(),
+        layout_cache: LayoutCache::default(),
         struct_by_name: HashMap::new(),
         union_by_ref: HashMap::new(),
         union_by_name: HashMap::new(),
@@ -7104,11 +8133,12 @@ pub fn specialize_program_with_limits(
         actor_by_name: HashMap::new(),
         deferred_by_fn: HashMap::new(),
         abort_effect_refs: Vec::new(),
-        all_abort_effects_set: HashSet::new(),
+        abort_ids: RefCell::default(),
+        all_abort_effects_set: AbortSet::default(),
         fn_call_effs_cache: HashMap::new(),
         plain_name_counts: HashMap::new(),
         used_names: HashSet::new(),
-        synth_retag_set: HashSet::new(),
+        synth_retag_set: AbortSet::default(),
         spec_memo: HashMap::new(),
         callable_memo: HashMap::new(),
         spec_fn_may_abort_map: HashMap::new(),
@@ -7142,6 +8172,7 @@ pub fn specialize_program_with_limits(
         DEffect {
             name: "Suspend".into(),
             kind: EffectKind::Resumable,
+            is_taint: false,
             params: Vec::new(),
             ret_ty: Type::Unit,
             requires: Vec::new(),
@@ -7155,6 +8186,7 @@ pub fn specialize_program_with_limits(
         DEffect {
             name: "SuspendWait".into(),
             kind: EffectKind::Resumable,
+            is_taint: false,
             params: vec![KParam {
                 name: "token".into(),
                 mode: Mode::Owned,
@@ -7202,7 +8234,7 @@ pub fn specialize_program_with_limits(
         }
         for f in &art.fns {
             let r = KRef::qualified(mp, &f.name);
-            sp.fn_by_ref.insert(r.clone(), (mp.clone(), f.clone()));
+            sp.fn_by_ref.insert(r.clone(), (mp.as_str(), f));
             sp.fn_by_name.insert(f.name.clone(), r);
             *sp.plain_name_counts.entry(f.name.clone()).or_insert(0) += 1;
         }
@@ -7212,21 +8244,8 @@ pub fn specialize_program_with_limits(
                 sp.root_export_c_by_ref.insert(r.clone(), ex.clone());
                 sp.root_export_c_by_name.insert(ex.name.clone(), r);
             } else {
-                let dfn = DFn {
-                    name: ex.name.clone(),
-                    forall: Vec::new(),
-                    regions: Vec::new(),
-                    ghosts: Vec::new(),
-                    params: ex.params.clone(),
-                    ret_ty: ex.ret_ty.clone(),
-                    effects: Vec::new(),
-                    requires: Vec::new(),
-                    ensures: Vec::new(),
-                    attrs: ex.attrs.clone(),
-                    body: ex.body.clone(),
-                    loc: ex.loc.clone(),
-                };
-                sp.fn_by_ref.insert(r.clone(), (mp.clone(), dfn));
+                let dfn = &export_fns[&r];
+                sp.fn_by_ref.insert(r.clone(), (mp.as_str(), dfn));
                 sp.fn_by_name.insert(ex.name.clone(), r);
                 *sp.plain_name_counts.entry(ex.name.clone()).or_insert(0) += 1;
             }
@@ -7246,6 +8265,7 @@ pub fn specialize_program_with_limits(
                     forall: Vec::new(),
                     layout: StructLayoutKind::C,
                     drop_fn: None,
+                    linear: false,
                     fields: ac.fields.clone(),
                     send: false,
                     static_zero: false,
@@ -7269,11 +8289,14 @@ pub fn specialize_program_with_limits(
     sp.abort_effect_refs = sp
         .effect_by_ref
         .iter()
-        .filter(|(_, d)| d.kind == EffectKind::Abort)
+        .filter(|(_, d)| d.kind == EffectKind::Abort && !d.is_taint)
         .map(|(r, _)| r.clone())
         .collect();
     sp.abort_effect_refs.sort_by_key(ref_sort_key);
-    sp.all_abort_effects_set = sp.abort_effect_refs.iter().cloned().collect();
+    for r in &sp.abort_effect_refs {
+        let id = sp.abort_id(r);
+        sp.all_abort_effects_set.insert(id);
+    }
 
     // Fixed-point: transitive unhandled #:call effects per function (also counts total source sites)
     let mut fn_direct_callees: HashMap<KRef, Vec<(KRef, HashSet<KRef>)>> = HashMap::new();
@@ -7283,7 +8306,7 @@ pub fn specialize_program_with_limits(
         for ef in &decl.effects {
             let ek = resolve_ref_key(ef, Some(cur_mod), &sp.effect_by_ref, &sp.effect_by_name);
             if let Some(ed) = sp.effect_by_ref.get(&ek) {
-                if ed.kind == EffectKind::Call {
+                if ed.kind == EffectKind::Call && !ed.is_taint {
                     effs.insert(ek);
                 }
             }
@@ -7389,7 +8412,7 @@ pub fn specialize_program_with_limits(
             sp.register_concrete_type(&p.ty, &[])?;
         }
         sp.register_concrete_type(&ex.ret_ty, &[])?;
-        let venv: HashMap<String, KParam> = ex
+        let venv: ScopeMap<KParam> = ex
             .params
             .iter()
             .map(|p| (p.name.clone(), p.clone()))
@@ -7399,10 +8422,10 @@ pub fn specialize_program_with_limits(
             &root_mod,
             &HashMap::new(),
             &venv,
-            &HashMap::new(),
+            &ScopeMap::new(),
             &BTreeMap::new(),
             &[],
-            &HashSet::new(),
+            &AbortSet::default(),
         )?;
         sp.spec_fns.push(SpecFn {
             name: ex.name.clone(),
@@ -7440,22 +8463,22 @@ pub fn specialize_program_with_limits(
     }
 
     // Fixed-point: transitive abort effects across all specialized functions
-    let mut aborts_map: HashMap<String, HashSet<KRef>> = sp
-        .spec_fns
-        .iter()
-        .map(|f| (f.name.clone(), HashSet::new()))
-        .collect();
+    let mut aborts = FnAborts {
+        ids: RefCell::new(sp.abort_ids.take()),
+        by_fn: sp
+            .spec_fns
+            .iter()
+            .map(|f| (f.name.clone(), AbortSet::default()))
+            .collect(),
+    };
     loop {
         let mut changed = false;
-        let empty = HashSet::new();
         for f in &sp.spec_fns {
-            let cur = collect_expr_aborts(&f.body, &empty, &aborts_map);
-            let entry = aborts_map.get_mut(&f.name).unwrap();
+            let cur = collect_expr_aborts(&f.body, &aborts);
+            let entry = aborts.by_fn.get_mut(&f.name).unwrap();
             let old_len = entry.len();
-            entry.extend(cur);
-            if entry.len() != old_len {
-                changed = true;
-            }
+            entry.union(&cur);
+            changed |= entry.len() != old_len;
         }
         if !changed {
             break;
@@ -7464,10 +8487,14 @@ pub fn specialize_program_with_limits(
 
     let mut final_fns: Vec<SpecFn> = Vec::with_capacity(sp.spec_fns.len());
     for f in sp.spec_fns {
-        let mut ab: Vec<KRef> = aborts_map
-            .get(&f.name)
-            .map(|s| s.iter().cloned().collect())
-            .unwrap_or_default();
+        let mut ab: Vec<KRef> = {
+            let ids = aborts.ids.borrow();
+            aborts.by_fn[&f.name]
+                .ids()
+                .iter()
+                .map(|&id| ids.refs[id as usize].clone())
+                .collect()
+        };
         ab.sort_by_key(ref_sort_key);
         if f.is_export && !ab.is_empty() {
             return Err(format!(
@@ -7475,7 +8502,7 @@ pub fn specialize_program_with_limits(
                 f.loc, f.name
             ));
         }
-        let body2 = prune_dead_abort_clauses(f.body, &aborts_map);
+        let body2 = prune_dead_abort_clauses(f.body, &aborts);
         final_fns.push(SpecFn {
             name: f.name,
             is_export: f.is_export,
@@ -7491,21 +8518,45 @@ pub fn specialize_program_with_limits(
     }
     final_fns.sort_by(|a, b| a.name.cmp(&b.name));
 
-    // Whole-program safety check: verify no `with-epoch` block can reach `Suspend`
-    // (even transitively through specialized `#:call` handlers or closures!).
-    let mut susp_map: HashMap<String, bool> = final_fns
+    // Whole-program safety check: verify no `with-epoch` block, `#:no-suspend` function,
+    // or `#:drop` function can reach `Suspend` / `SuspendWait` (even transitively through
+    // specialized `#:call` handlers, closures, or dispatch tables!).
+    let dt_entries_map: HashMap<String, Vec<String>> = sp
+        .spec_dispatch_tables
         .iter()
-        .map(|f| (f.name.clone(), false))
+        .map(|dt| (dt.name.clone(), dt.entries.clone()))
         .collect();
+    let mut susp_map = SuspendMap {
+        by_fn: final_fns.iter().map(|f| (f.name.clone(), false)).collect(),
+        ..Default::default()
+    };
     let mut susp_why: HashMap<String, String> = HashMap::new();
+    // A body without a witness was walked in full, so its answer can only change once one of
+    // the functions it asked about does. Later rounds revisit just those callers, in the same
+    // order, which keeps the reported witness chains the same as re-walking every body.
+    let mut callers: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut pending = vec![true; final_fns.len()];
+    let mut first_visit = vec![true; final_fns.len()];
     loop {
         let mut changed = false;
-        for f in &final_fns {
-            if !susp_map[&f.name] {
-                if let Some(w) = expr_suspend_witness(&f.body, &susp_map, &sp.used_imports_c) {
-                    susp_map.insert(f.name.clone(), true);
-                    susp_why.insert(f.name.clone(), w);
-                    changed = true;
+        for (i, f) in final_fns.iter().enumerate() {
+            if !std::mem::take(&mut pending[i]) || susp_map.by_fn[&f.name] {
+                continue;
+            }
+            let witness = expr_suspend_witness(&f.body, &susp_map, &sp.used_imports_c, &dt_entries_map);
+            let mut asked = susp_map.take_asked();
+            if let Some(w) = witness {
+                susp_map.by_fn.insert(f.name.clone(), true);
+                susp_why.insert(f.name.clone(), w);
+                changed = true;
+                for &c in callers.get(&f.name).into_iter().flatten() {
+                    pending[c] = true;
+                }
+            } else if std::mem::take(&mut first_visit[i]) {
+                asked.sort_unstable();
+                asked.dedup();
+                for name in asked {
+                    callers.entry(name).or_default().push(i);
                 }
             }
         }
@@ -7514,7 +8565,21 @@ pub fn specialize_program_with_limits(
         }
     }
     for f in &final_fns {
-        check_no_suspend_in_epoch(&f.body, &f.name, &susp_map, &susp_why, &sp.used_imports_c)?;
+        check_no_suspend_in_epoch(
+            &f.body,
+            &f.name,
+            &susp_map,
+            &susp_why,
+            &sp.used_imports_c,
+            &dt_entries_map,
+        )?;
+        if f.attrs.no_suspend && susp_map.by_fn.get(&f.name).copied().unwrap_or(false) {
+            let chain = format_suspend_chain(&f.name, &susp_why);
+            return Err(format!(
+                "bedrock [specialize]: {}: #:no-suspend function `{}` may reach Suspend through a specialized handler or closure (via {})",
+                f.loc, f.name, chain
+            ));
+        }
     }
 
     // Update monomorphic struct drop_fn refs to specialized names
@@ -7522,6 +8587,17 @@ pub fn specialize_program_with_limits(
     for (k, drop_name) in sp.updated_struct_drops {
         if let Some(s) = final_structs.get_mut(&k) {
             s.drop_fn = Some(KRef::local(drop_name));
+        }
+    }
+    for s in final_structs.values() {
+        if let Some(ref dr) = s.drop_fn {
+            if susp_map.by_fn.get(dr.name.as_str()).copied().unwrap_or(false) {
+                let chain = format_suspend_chain(&dr.name, &susp_why);
+                return Err(format!(
+                    "bedrock [specialize]: {}: #:drop function `{}` for struct `{}` may reach Suspend (via {})",
+                    s.loc, dr.name, s.name, chain
+                ));
+            }
         }
     }
 

@@ -2647,10 +2647,7 @@
       fiber-prompt-tag)]
     [(current-suspend-wait-hook)
      => (lambda (hook) (hook token))]
-    [(current-suspend-root?) 0]
-    [else
-     (br:trap 'no-fiber-scheduler
-              "SuspendWait performed outside a fiber scheduler or root handle")]))
+    [else 0]))
 
 ;; Run a list of thunks cooperatively using Racket delimited continuations.
 ;; `poll-fn` takes `(pending-tokens)` and returns `(listof (cons token resume-val))`
@@ -3343,9 +3340,7 @@
         (abort-current-continuation actor-prompt-tag 'yield reason k))
       actor-prompt-tag)
      (void)]
-    [(current-suspend-root?) (void)]
-    [else
-     (br:trap 'no-actor-sim "Suspend performed outside an active actor in an actor simulator")]))
+    [else (void)]))
 
 (define (finish-actor-msg! sim act result failed? exn)
   (define msg (sim-actor-current-msg act))

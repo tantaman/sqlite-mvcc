@@ -15,7 +15,8 @@
 ;;   - Direct operator construction by the checked sql-plan.rkt builder
 ;; ============================================================================
 
-(require bedrock/std/vec
+(require bedrock/std/option
+         bedrock/std/vec
          "../common/bytes.rkt"
          "../storage/storage-io.rkt"
          "../common/aggregate.rkt"
@@ -570,15 +571,19 @@
          [bits (f64->bits d)])
     (bv-hash-mix64 (bitxor bits #x1111111111111111))))
 
+;; Non-CPS bounds-checked copyable Vec element lookup with fallback.
+(define-syntax-rule (bv-vec-get-or v idx default)
+  (if-let ([(Some r) (vec-get v idx)])
+    (deref r)
+    default))
+
 ;; Inspect a compiled `BvExprProg`: if it is a single `BVOP_COL1 idx`, return `idx`, else -1.
 (define-fn (bv-prog-single-col1 [prog : (Ref BvExprProg)]) -> i32
-  (with-view ([ops prog -> ops])
-    (vec-with-slice #:types (BvInstr i32) ops
-      (lambda ([s : (Ref (Slice BvInstr n))] [n : u64])
-        (if (= n 1)
-            (let ([ins (slice-ref s 0)])
-              (if (= (field ins op) (BVOP_COL1)) (field ins imm) -1))
-            -1)))))
+  (with-view ([(s n) prog -> ops (vec-slice)])
+    (if (= n 1)
+        (let ([ins (slice-ref s 0)])
+          (if (= (field ins op) (BVOP_COL1)) (field ins imm) -1))
+        -1)))
 
 ;; Evaluate all conjunctive 2-row predicates in `preds`.
 (define-fn (bv-eval-preds-2! [preds : (Ref (Vec BvExprProg))]
@@ -586,18 +591,17 @@
                              [r1-cells : (Ref (Vec BvCell))] [r1-slab : (Ref Bytes)]
                              [r1-rowid : i64] [r1-has-rowid : bool]
                              [r2-cells : (Ref (Vec BvCell))] [r2-slab : (Ref Bytes)]) -> i32
-  (let ([n (vec-len preds)])
+  #:inline always
+  (with-view ([(ps n) (vec-slice preds)])
     (loop ([i : u64 0]) #:invariant (<= i n)
       (if (< i n)
           (let ([ok
-                 (vec-with-ref #:types (BvExprProg i32) preds i
-                   (lambda ([p : (Ref BvExprProg)])
-                     (with-view #:mut ([est ctx -> eval-st]
-                                       [stk ctx -> eval-stk array-slice])
-                       (let ([t (bv-eval-truthy! p est stk 32 r1-cells r1-slab r1-rowid r1-has-rowid
-                                                 r2-cells r2-slab 0 #f)])
-                         (if (!= (field est err) 0) -1 (if t 1 0)))))
-                   1)])
+                 (with-view ([p ps -> (slice-at i)])
+                   (with-view #:mut ([est ctx -> eval-st]
+                                     [stk ctx -> eval-stk array-slice])
+                     (let ([t (bv-eval-truthy! p est stk 32 r1-cells r1-slab r1-rowid r1-has-rowid
+                                               r2-cells r2-slab 0 #f)])
+                       (if (!= (field est err) 0) -1 (if t 1 0)))))])
             (cond
               [(< ok 0)
                (let ([ec (with-view ([est ctx -> eval-st]) (field est err))])
@@ -612,20 +616,19 @@
                              [ctx : (Mut BvExecCtx)]
                              [r1-cells : (Ref (Vec BvCell))] [r1-slab : (Ref Bytes)]
                              [r1-rowid : i64] [r1-has-rowid : bool]) -> i32
-  (let ([n (vec-len preds)])
+  #:inline always
+  (with-view ([(ps n) (vec-slice preds)])
     (loop ([i : u64 0]) #:invariant (<= i n)
       (if (< i n)
           (let ([ok
-                 (vec-with-ref #:types (BvExprProg i32) preds i
-                   (lambda ([p : (Ref BvExprProg)])
-                     (with-view #:mut ([est ctx -> eval-st]
-                                       [stk ctx -> eval-stk array-slice])
-                       (with-view ([ec ctx -> empty-cells]
-                                   [es ctx -> empty-slab])
-                         (let ([t (bv-eval-truthy! p est stk 32 r1-cells r1-slab r1-rowid r1-has-rowid
-                                                   ec es 0 #f)])
-                           (if (!= (field est err) 0) -1 (if t 1 0))))))
-                   1)])
+                 (with-view ([p ps -> (slice-at i)])
+                   (with-view #:mut ([est ctx -> eval-st]
+                                     [stk ctx -> eval-stk array-slice])
+                     (with-view ([ec ctx -> empty-cells]
+                                 [es ctx -> empty-slab])
+                       (let ([t (bv-eval-truthy! p est stk 32 r1-cells r1-slab r1-rowid r1-has-rowid
+                                                 ec es 0 #f)])
+                         (if (!= (field est err) 0) -1 (if t 1 0))))))])
             (cond
               [(< ok 0)
                (let ([ec (with-view ([est ctx -> eval-st]) (field est err))])
@@ -657,9 +660,7 @@
 (define-fn (bv-eval-one-1! [prog : (Ref BvExprProg)]
                            [ctx : (Mut BvExecCtx)]
                            [r1 : (Ref BvRowBuf)]) -> BvCell
-  (bv-rowbuf-with-slab #:types (BvCell) r1
-    (lambda ([s1 : (Ref Bytes)])
-      (bv-eval-one-1-slab! prog ctx r1 s1))))
+  (bv-eval-one-1-slab! prog ctx r1 (bv-rowbuf-slab r1)))
 
 ;; Avoid dispatching a bytecode program just to copy a single outer column.
 ;; Affinity conversion below may still append to the expression scratch slab.
@@ -708,20 +709,17 @@
   (set-field! out uses-pinned #f)
   (set-field! out rowid (field src rowid))
   (set-field! out has-rowid (field src has-rowid))
-  (with-view ([scs src -> cells])
-    (vec-with-slice #:types (i32 Unit) proj-cols
-      (lambda ([ps : (Ref (Slice i32 np))] [np : u64])
-        (vec-with-slice #:types (BvCell Unit) scs
-          (lambda ([sa : (Ref (Slice BvCell snc))] [snc : u64])
-            (for-index ([p np])
-              (let ([dc (slice-ref ps p)])
-                (cond
-                  [(and (>= dc 0) (< (zext u64 dc) snc))
-                   (bv-rowbuf-set! out p (slice-ref sa (zext u64 dc)))]
-                  [(= dc -2)
-                   (bv-rowbuf-set! out p (bv-cell-int (field src rowid)))]
-                  [else
-                   (bv-rowbuf-set! out p (bv-cell-null))])))))))))
+  (with-view ([(ps np) (vec-slice proj-cols)]
+              [(sa snc) src -> cells (vec-slice)])
+    (for-index ([p np])
+      (let ([dc (slice-ref ps p)])
+        (cond
+          [(and (>= dc 0) (< (zext u64 dc) snc))
+           (bv-rowbuf-set! out p (slice-ref sa (zext u64 dc)))]
+          [(= dc -2)
+           (bv-rowbuf-set! out p (bv-cell-int (field src rowid)))]
+          [else
+           (bv-rowbuf-set! out p (bv-cell-null))])))))
 
 ;; Zero-copy full-row transfer (copies `BvCell` structs only; caller pins leaf if needed!).
 (define-fn (bv-emit-cells-only! [src : (Ref BvRowBuf)]
@@ -729,11 +727,9 @@
   (set-field! out uses-pinned #f)
   (set-field! out rowid (field src rowid))
   (set-field! out has-rowid (field src has-rowid))
-  (with-view ([scs src -> cells])
-    (vec-with-slice #:types (BvCell Unit) scs
-      (lambda ([sa : (Ref (Slice BvCell snc))] [snc : u64])
-        (for-index ([i snc])
-          (bv-rowbuf-set! out i (slice-ref sa i)))))))
+  (with-view ([(sa snc) src -> cells (vec-slice)])
+    (for-index ([i snc])
+      (bv-rowbuf-set! out i (slice-ref sa i)))))
 
 ;; Materialize direct-column projection `proj-cols` from `src` (whose TEXT/BLOB slab is `src-slab`) into `out`.
 (define-fn (bv-emit-direct-proj! [proj-cols : (Ref (Vec i32))]
@@ -743,20 +739,17 @@
   (bv-rowbuf-reset! out)
   (set-field! out rowid (field src rowid))
   (set-field! out has-rowid (field src has-rowid))
-  (with-view ([scs src -> cells])
-    (vec-with-slice #:types (i32 Unit) proj-cols
-      (lambda ([ps : (Ref (Slice i32 np))] [np : u64])
-        (vec-with-slice #:types (BvCell Unit) scs
-          (lambda ([sa : (Ref (Slice BvCell snc))] [snc : u64])
-            (for-index ([p np])
-              (let ([dc (slice-ref ps p)])
-                (cond
-                  [(and (>= dc 0) (< (zext u64 dc) snc))
-                   (bv-cell-copy-into-row! out p (slice-ref sa (zext u64 dc)) src-slab)]
-                  [(= dc -2)
-                   (bv-rowbuf-set! out p (bv-cell-int (field src rowid)))]
-                  [else
-                   (bv-rowbuf-set! out p (bv-cell-null))])))))))))
+  (with-view ([(ps np) (vec-slice proj-cols)]
+              [(sa snc) src -> cells (vec-slice)])
+    (for-index ([p np])
+      (let ([dc (slice-ref ps p)])
+        (cond
+          [(and (>= dc 0) (< (zext u64 dc) snc))
+           (bv-cell-copy-into-row! out p (slice-ref sa (zext u64 dc)) src-slab)]
+          [(= dc -2)
+           (bv-rowbuf-set! out p (bv-cell-int (field src rowid)))]
+          [else
+           (bv-rowbuf-set! out p (bv-cell-null))])))))
 
 ;; Materialize all `ncols` cells from `src` (whose TEXT/BLOB slab is `src-slab`) into `out`.
 (define-fn (bv-emit-full-row! [src : (Ref BvRowBuf)]
@@ -765,11 +758,9 @@
   (bv-rowbuf-reset! out)
   (set-field! out rowid (field src rowid))
   (set-field! out has-rowid (field src has-rowid))
-  (with-view ([scs src -> cells])
-    (vec-with-slice #:types (BvCell Unit) scs
-      (lambda ([sa : (Ref (Slice BvCell snc))] [snc : u64])
-        (for-index ([i snc])
-          (bv-cell-copy-into-row! out i (slice-ref sa i) src-slab))))))
+  (with-view ([(sa snc) src -> cells (vec-slice)])
+    (for-index ([i snc])
+      (bv-cell-copy-into-row! out i (slice-ref sa i) src-slab))))
 
 ;; Evaluate a general projection (`direct-col` + `projs`) from `(in-r, isl)` into `out`.
 ;; Accepts explicit `isl` so fused scans can project directly from a pinned B+Tree leaf buffer with ZERO copy!
@@ -789,9 +780,7 @@
     (with-view ([ics in-r -> cells])
       (loop ([p : u64 0]) #:invariant (<= p np)
         (if (< p np)
-            (let ([dc (vec-with-slice #:types (i32 i32) direct-col
-                        (lambda ([ds : (Ref (Slice i32 dn))] [dn : u64])
-                          (if (< p dn) (slice-ref ds p) -1)))])
+            (let ([dc (bv-vec-get-or direct-col p -1)])
               (cond
                 [(>= dc 0)
                  (let ([c (bv-rowbuf-get in-r (zext u64 dc))])
@@ -802,29 +791,28 @@
                  (recur (+! p 1))]
                 [else
                  (let ([rc
-                        (vec-with-ref #:types (BvExprProg i32) projs p
-                          (lambda ([prog : (Ref BvExprProg)])
-                            (with-view #:mut ([est ctx -> eval-st]
-                                              [stk ctx -> eval-stk array-slice])
-                              (with-view ([ec    ctx -> empty-cells]
-                                          [es    ctx -> empty-slab]
-                                          [lslab prog -> lit-slab])
-                                (with-view #:mut ([sc est -> scratch])
-                                  (bytes-clear! sc))
-                                (let ([v (bv-eval-expr! prog est stk 32 ics isl
-                                                        (field in-r rowid) (field in-r has-rowid)
-                                                        ec es 0 #f)])
-                                  (if (!= (field est err) 0)
-                                      (field est err)
-                                      (begin
-                                        (let ([vt (field v tag)])
-                                          (if (or (= vt 3) (= vt 4))
-                                              (with-view ([sc est -> scratch])
-                                                (let ([mat (with-view #:mut ([osl out -> slab])
-                                                             (bv-cell-materialize! v osl isl lslab sc es))])
-                                                  (bv-rowbuf-set! out p mat)))
-                                              (bv-rowbuf-set! out p v)))
-                                        0))))))
+                        (if-let ([(Some prog) (vec-get projs p)])
+                          (with-view #:mut ([est ctx -> eval-st]
+                                            [stk ctx -> eval-stk array-slice])
+                            (with-view ([ec    ctx -> empty-cells]
+                                        [es    ctx -> empty-slab]
+                                        [lslab prog -> lit-slab])
+                              (with-view #:mut ([sc est -> scratch])
+                                (bytes-clear! sc))
+                              (let ([v (bv-eval-expr! prog est stk 32 ics isl
+                                                      (field in-r rowid) (field in-r has-rowid)
+                                                      ec es 0 #f)])
+                                (if (!= (field est err) 0)
+                                    (field est err)
+                                    (begin
+                                      (let ([vt (field v tag)])
+                                        (if (or (= vt 3) (= vt 4))
+                                            (with-view ([sc est -> scratch])
+                                              (let ([mat (with-view #:mut ([osl out -> slab])
+                                                           (bv-cell-materialize! v osl isl lslab sc es))])
+                                                (bv-rowbuf-set! out p mat)))
+                                            (bv-rowbuf-set! out p v)))
+                                      0)))))
                           0)])
                    (if (!= rc 0)
                        (begin (set-field! ctx err-code rc) -1)
@@ -839,9 +827,7 @@
                              [ctx : (Mut BvExecCtx)]
                              [in-r : (Ref BvRowBuf)]
                              [out : (Mut BvRowBuf)]) -> i32 #:inline always
-  (bv-rowbuf-with-slab #:types (i32) in-r
-    (lambda ([isl : (Ref Bytes)])
-      (bv-eval-project-slab! direct-col projs preserves-rowid ctx in-r isl out))))
+  (bv-eval-project-slab! direct-col projs preserves-rowid ctx in-r (bv-rowbuf-slab in-r) out))
 
 (define-fn (bv-col-kept? [mask : u64] [k : u64]) -> bool #:inline always
   (let ([one : u64 1])
@@ -858,30 +844,24 @@
                              [out : (Mut BvRowBuf)]) -> Unit
   (bv-rowbuf-reset! out)
   (when (!= keep-left 0)
-    (bv-rowbuf-with-slab #:types (Unit) left
-      (lambda ([lsl : (Ref Bytes)])
-        (with-view ([lcs left -> cells])
-          (vec-with-slice #:types (BvCell Unit) lcs
-            (lambda ([la : (Ref (Slice BvCell ln))] [ln : u64])
-              (let ([llim (bv-u64-min lnc ln)])
-                (for-index ([k llim])
-                  (when (bv-col-kept? keep-left k)
-                    (bv-cell-copy-into-row! out k (slice-ref la k) lsl))))))))))
+    (let ([lsl (bv-rowbuf-slab left)])
+      (with-view ([(la ln) left -> cells (vec-slice)])
+        (let ([llim (bv-u64-min lnc ln)])
+          (for-index ([k llim])
+            (when (bv-col-kept? keep-left k)
+              (bv-cell-copy-into-row! out k (slice-ref la k) lsl)))))))
   (when (!= keep-right 0)
-    (bv-rowbuf-with-slab #:types (Unit) right
-      (lambda ([rsl : (Ref Bytes)])
-        (with-view ([rcs right -> cells])
-          (vec-with-slice #:types (BvCell Unit) rcs
-            (lambda ([ra : (Ref (Slice BvCell rn))] [rn : u64])
-              (let ([rlim (bv-u64-min rnc rn)])
-                (loop ([k : u64 0] [wi : u64 lnc]) #:invariant (<= k rlim)
-                  (when (< k rlim)
-                    (if (and (< k 64) (!= (bitand skip-right-mask (shl 1 k)) 0))
-                        (recur (+! k 1) wi)
-                        (begin
-                          (when (bv-col-kept? keep-right k)
-                            (bv-cell-copy-into-row! out wi (slice-ref ra k) rsl))
-                          (recur (+! k 1) (+ wi 1))))))))))))))
+    (let ([rsl (bv-rowbuf-slab right)])
+      (with-view ([(ra rn) right -> cells (vec-slice)])
+        (let ([rlim (bv-u64-min rnc rn)])
+          (loop ([k : u64 0] [wi : u64 lnc]) #:invariant (<= k rlim)
+            (when (< k rlim)
+              (if (and (< k 64) (!= (bitand skip-right-mask (shl 1 k)) 0))
+                  (recur (+! k 1) wi)
+                  (begin
+                    (when (bv-col-kept? keep-right k)
+                      (bv-cell-copy-into-row! out wi (slice-ref ra k) rsl))
+                    (recur (+! k 1) (+ wi 1)))))))))))
 
 ;; Helper: emit LEFT JOIN NULL-padded row `(left-row, NULL...)` into `out`.
 (define-fn (bv-combine-left-null-pad! [left : (Ref BvRowBuf)] [lnc : u64]
@@ -890,15 +870,12 @@
                                       [out : (Mut BvRowBuf)]) -> Unit
   (bv-rowbuf-reset! out)
   (when (!= keep-left 0)
-    (bv-rowbuf-with-slab #:types (Unit) left
-      (lambda ([lsl : (Ref Bytes)])
-        (with-view ([lcs left -> cells])
-          (vec-with-slice #:types (BvCell Unit) lcs
-            (lambda ([la : (Ref (Slice BvCell ln))] [ln : u64])
-              (let ([llim (bv-u64-min lnc ln)])
-                (for-index ([k llim])
-                  (when (bv-col-kept? keep-left k)
-                    (bv-cell-copy-into-row! out k (slice-ref la k) lsl))))))))))
+    (let ([lsl (bv-rowbuf-slab left)])
+      (with-view ([(la ln) left -> cells (vec-slice)])
+        (let ([llim (bv-u64-min lnc ln)])
+          (for-index ([k llim])
+            (when (bv-col-kept? keep-left k)
+              (bv-cell-copy-into-row! out k (slice-ref la k) lsl)))))))
   (when (!= keep-right 0)
     (loop ([k : u64 0] [wi : u64 lnc]) #:invariant (<= k rnc)
       (when (< k rnc)
@@ -921,43 +898,38 @@
                                   [pi : (Ref (Vec BvExprProg))]
                                   [ep : (Ref (Vec BvExprProg))]
                                   [out : (Mut BvRowBuf)]) -> i32
-  (bv-rowbuf-with-slab #:types (i32) orow
-    (lambda ([osl : (Ref Bytes)])
-      (let* ([null-drv (and (>= drv-ci 0)
-                            (= (field (bv-rowbuf-get irow (zext u64 drv-ci)) tag) 5))]
-             [ok1 : i32 (if null-drv
-                      0
-                      (if (= (vec-len pi) 0)
-                          1
-                          (with-view ([ics irow -> cells])
-                            (bv-eval-preds-1! pi ctx ics isl irid (field irow has-rowid)))))]
-             [ok2 : i32 (if (<= ok1 0)
-                      ok1
-                      (if (= (vec-len ep) 0)
-                          1
-                          (with-view ([ocs orow -> cells] [ics irow -> cells])
-                            (bv-eval-preds-2! ep ctx ocs osl 0 #f ics isl))))])
-        (if (<= ok2 0)
-            ok2
-            (begin
-              (bv-rowbuf-reset! out)
-              (when (!= keep-left 0)
-                (with-view ([ocs orow -> cells])
-                  (vec-with-slice #:types (BvCell Unit) ocs
-                    (lambda ([oa : (Ref (Slice BvCell on))] [on : u64])
-                      (let ([lim (bv-u64-min lnc on)])
-                        (for-index ([k lim])
-                          (when (bv-col-kept? keep-left k)
-                            (bv-cell-copy-into-row! out k (slice-ref oa k) osl))))))))
-              (when (!= keep-right 0)
-                (with-view ([ics irow -> cells])
-                  (vec-with-slice #:types (BvCell Unit) ics
-                    (lambda ([ia : (Ref (Slice BvCell in))] [in : u64])
-                      (let ([lim (bv-u64-min rnc in)])
-                        (for-index ([k lim])
-                          (when (bv-col-kept? keep-right k)
-                            (bv-cell-copy-into-row! out (+ lnc k) (slice-ref ia k) isl))))))))
-              1))))))
+  (let* ([osl (bv-rowbuf-slab orow)]
+         [null-drv (and (>= drv-ci 0)
+                        (= (field (bv-rowbuf-get irow (zext u64 drv-ci)) tag) 5))]
+         [ok1 : i32 (if null-drv
+                        0
+                        (if (= (vec-len pi) 0)
+                            1
+                            (with-view ([ics irow -> cells])
+                              (bv-eval-preds-1! pi ctx ics isl irid (field irow has-rowid)))))]
+         [ok2 : i32 (if (<= ok1 0)
+                        ok1
+                        (if (= (vec-len ep) 0)
+                            1
+                            (with-view ([ocs orow -> cells] [ics irow -> cells])
+                              (bv-eval-preds-2! ep ctx ocs osl 0 #f ics isl))))])
+    (if (<= ok2 0)
+        ok2
+        (begin
+          (bv-rowbuf-reset! out)
+          (when (!= keep-left 0)
+            (with-view ([(oa on) orow -> cells (vec-slice)])
+              (let ([lim (bv-u64-min lnc on)])
+                (for-index ([k lim])
+                  (when (bv-col-kept? keep-left k)
+                    (bv-cell-copy-into-row! out k (slice-ref oa k) osl))))))
+          (when (!= keep-right 0)
+            (with-view ([(ia in) irow -> cells (vec-slice)])
+              (let ([lim (bv-u64-min rnc in)])
+                (for-index ([k lim])
+                  (when (bv-col-kept? keep-right k)
+                    (bv-cell-copy-into-row! out (+ lnc k) (slice-ref ia k) isl))))))
+          1))))
 
 (define-fn (bv-probe-save! [memo : (Mut BvProbeMemo)] [id : u64] [rid : i64] [hit : bool]
                           [buf : (Ref Bytes)] [off : u64] [len : u64]) -> Unit
@@ -1024,9 +996,7 @@
     (with-view ([im n -> im] [tm n -> tm] [key n -> lo-k] [orow n -> outer-row]
                 [slots ctx -> memo slots] [data ctx -> memo data])
       (let* ([kl (bytes-len key)]
-             [s (vec-with-slice #:types (BvProbeSlot BvProbeSlot) slots
-                  (lambda ([a : (Ref (Slice BvProbeSlot count))] [count : u64])
-                    (if (< id count) (slice-ref a id) (BvProbeSlot 0 0 0))))]
+             [s (bv-vec-get-or slots id (BvProbeSlot 0 0 0))]
              [off (zext u64 (field s off))] [len (zext u64 (field s len))]
              [rid (field s rid)])
         (cond
@@ -1384,169 +1354,182 @@
                   [else (void)])
                 rc))))))
 
+;; Emit a matched scan row into `out` (after optional extra-column re-decode).
+;; Returns `BV_RC_ROW` or `BV_RC_ERROR`.
+(define-fn (bv-scan-emit-matched! [tm : (Ref BvTableMeta)] [k : i64]
+                                  [buf : (Ref Bytes)] [off : u64] [len : u64]
+                                  [cmask : u64] [has-filt : bool] [need-extra : bool]
+                                  [has-proj : bool] [has-eprj : bool] [pres-rid : bool]
+                                  [copy-f : bool] [sparse : bool] [pin-cells : bool]
+                                  [pcols : (Ref (Vec i32))] [pprogs : (Ref (Vec BvExprProg))]
+                                  [ctx : (Mut BvExecCtx)] [tr : (Mut BvRowBuf)]
+                                  [out : (Mut BvRowBuf)]) -> i32 #:inline always
+  #:requires (and (<= off (field (field buf data) len))
+                  (<= len (- (field (field buf data) len) off)))
+  (when (not has-proj)
+    (when (and has-filt need-extra)
+      (let ([d2 (bv-decode-table-row! tm k buf off len cmask (if pin-cells copy-f #t) out)])
+        (if (!= d2 0)
+            (begin (set-field! ctx err-code 11) (return (BV_RC_ERROR)))
+            (return (BV_RC_ROW)))))
+    (if pin-cells
+        (if copy-f
+            (with-view ([tsl tr -> slab]) (bv-emit-full-row! tr tsl out))
+            (bv-emit-cells-only! tr out))
+        (with-view ([tsl tr -> slab])
+          (if copy-f
+              (bv-emit-full-row! tr tsl out)
+              (bv-emit-full-row! tr buf out))))
+    (return (BV_RC_ROW)))
+  (when (and has-filt need-extra)
+    (let ([d2 (if pin-cells
+                  (if sparse
+                      (bv-decode-projected-row! tm k buf off len cmask tr)
+                      (bv-decode-table-row! tm k buf off len cmask copy-f tr))
+                  (bv-decode-private! tm k buf off len cmask tr))])
+      (when (!= d2 0)
+        (set-field! ctx err-code 11)
+        (return (BV_RC_ERROR)))))
+  (if (not has-eprj)
+      (begin
+        (if pin-cells
+            (if copy-f
+                (with-view ([tsl tr -> slab]) (bv-emit-direct-proj! pcols tr tsl out))
+                (bv-emit-direct-proj-cells-only! pcols tr out))
+            (with-view ([tsl tr -> slab])
+              (if copy-f
+                  (bv-emit-direct-proj! pcols tr tsl out)
+                  (bv-emit-direct-proj! pcols tr buf out))))
+        (unless pres-rid
+          (set-field! out rowid 0)
+          (set-field! out has-rowid #f))
+        (BV_RC_ROW))
+      (let ([prc (with-view ([tsl tr -> slab])
+                   (if copy-f
+                       (bv-eval-project-slab! pcols pprogs pres-rid ctx tr tsl out)
+                       (bv-eval-project-slab! pcols pprogs pres-rid ctx tr buf out)))])
+        (if (= prc 0) (BV_RC_ROW) (BV_RC_ERROR)))))
+
 ;; --- 4b. BvTableScan (Fused Pinned-Leaf Zero-Copy Scan + Filter + Direct Proj!) ---
 (define-fn (bv-table-scan-next! [n : (Mut BvTableScanState)]
                                 [tx : (Mut TxState)]
                                 [ctx : (Mut BvExecCtx)]
                                 [out : (Mut BvRowBuf)] [private : bool]) -> i32 #:inline never
-  (if (field n eof)
-      (BV_RC_DONE)
-      (cond
-        [(bv-ctx-check-interrupt-now! ctx) (BV_RC_ERROR)]
-        [(bv-ctx-budget-exhausted? ctx)    (BV_RC_YIELD)]
-        [else
-         (let ([open-ok (bv-table-scan-ensure-open! n tx ctx)])
-           (cond
-             [(not open-ok) (BV_RC_ERROR)]
-             [(field n eof) (BV_RC_DONE)]
-             [(with-view ([tm n -> tm]) (field tm without-rowid))
-              (bv-table-scan-clustered-next! n ctx out private)]
-             [else
-              (let ([has-filt (field n has-filter)]
-                    [has-proj (field n has-proj)]
-                    [has-eprj (field n has-expr-proj)]
-                    [pres-rid (field n proj-preserves-rowid)]
-                    [cmask    (field n col-mask)]
-                    [fmask    (field n filter-mask)]
-                    [has-def  (with-view ([tm n -> tm]) (field tm has-defaults))]
-                    [sres     (ScanResultBox (BV_RC_DONE) 0)])
-                (if (and (not has-filt) (not has-proj))
-                    ;; Fast Path A: Unfiltered direct scan straight into `out` (0-copy pinned leaf when `!has-def`!)
-                    (begin
-                      (let ([_got
-                             (with-view #:mut ([cr n -> cur])
-                               (with-view ([tm n -> tm])
-                                 (handle
-                                   (tx-table-cursor-scan! cr)
-                                   [(ScanKvSpan k buf off len)
-                                    (set-field! ctx fullscan-steps (+ (field ctx fullscan-steps) 1))
-                                    (bv-ctx-budget-consume! ctx 1)
-                                    (let ([drc (if private
-                                                   (bv-decode-private! tm k buf off len cmask out)
-                                                   (bv-decode-table-row! tm k buf off len cmask has-def out))])
-                                      (if (!= drc 0)
-                                          (begin (set-field! ctx err-code 11) (set-field! sres rc (BV_RC_ERROR)))
-                                          (set-field! sres rc (BV_RC_ROW))))
-                                    #f])))])
-                        (void))
-                      (if (bv-ctx-check-page-err! ctx)
-                          (BV_RC_ERROR)
-                          (let ([rc (field sres rc)])
+  (when (field n eof) (return (BV_RC_DONE)))
+  (when (bv-ctx-check-interrupt-now! ctx) (return (BV_RC_ERROR)))
+  (when (bv-ctx-budget-exhausted? ctx) (return (BV_RC_YIELD)))
+  (unless (bv-table-scan-ensure-open! n tx ctx) (return (BV_RC_ERROR)))
+  (when (field n eof) (return (BV_RC_DONE)))
+  (when (with-view ([tm n -> tm]) (field tm without-rowid))
+    (return (bv-table-scan-clustered-next! n ctx out private)))
+  (let ([has-filt (field n has-filter)]
+        [has-proj (field n has-proj)]
+        [has-eprj (field n has-expr-proj)]
+        [pres-rid (field n proj-preserves-rowid)]
+        [cmask    (field n col-mask)]
+        [fmask    (field n filter-mask)]
+        [has-def  (with-view ([tm n -> tm]) (field tm has-defaults))]
+        [sres     (ScanResultBox (BV_RC_DONE) 0)])
+    (when (and (not has-filt) (not has-proj))
+      ;; Fast Path A: Unfiltered direct scan straight into `out` (0-copy pinned leaf when `!has-def`!)
+      (let ([_got
+             (with-view #:mut ([cr n -> cur])
+               (with-view ([tm n -> tm])
+                 (handle
+                   (tx-table-cursor-scan! cr)
+                   [(ScanKvSpan k buf off len)
+                    (set-field! ctx fullscan-steps (+ (field ctx fullscan-steps) 1))
+                    (bv-ctx-budget-consume! ctx 1)
+                    (let ([drc (if private
+                                   (bv-decode-private! tm k buf off len cmask out)
+                                   (bv-decode-table-row! tm k buf off len cmask has-def out))])
+                      (if (!= drc 0)
+                          (begin (set-field! ctx err-code 11) (set-field! sres rc (BV_RC_ERROR)))
+                          (set-field! sres rc (BV_RC_ROW))))
+                    #f])))])
+        (void))
+      (when (bv-ctx-check-page-err! ctx) (return (BV_RC_ERROR)))
+      (let ([rc (field sres rc)])
+        (cond
+          [(= rc (BV_RC_ROW))
+           (when (and (not has-def) (bv-rowbuf-has-bytes? out))
+             (with-view ([cr n -> cur])
+               (bv-rowbuf-pin-from-cursor! out cr (field n scan-id))))]
+          [(= rc (BV_RC_DONE)) (set-field! n eof #t)]
+          [else (void)])
+        (return rc)))
+    ;; Fast Path B: Fused Zero-Copy Filter &/or Direct/Expr Projection inside pinned leaf!
+    (let* ([need-extra (!= (bitand cmask (bitnot fmask)) 0)]
+           [copy-f     has-def]
+           [dmask      (if has-filt fmask cmask)]
+           [single     (with-view ([tm n -> tm]) (bv-single-scan-column tm dmask))]
+           [sparse     (and has-proj (not has-def)
+                            (with-view ([tm n -> tm]) (<= (field tm ncols) 64)))])
+      (let ([_got
+             (with-view #:mut ([cr n -> cur]
+                               [tr n -> tmp-row])
+               (with-view ([tm     n -> tm]
+                           [preds  n -> preds]
+                           [pcols  n -> proj-cols]
+                           [pprogs n -> proj-progs])
+                 (handle
+                   (tx-table-cursor-scan! cr)
+                   [(ScanKvSpan k buf off len)
+                    (set-field! ctx fullscan-steps (+ (field ctx fullscan-steps) 1))
+                    (bv-ctx-budget-consume! ctx 1)
+                    (let ([drc (cond
+                                 [(< single 64)
+                                  (bv-decode-scan-column! tm k buf off len single tr)]
+                                 [sparse
+                                  (bv-decode-projected-row! tm k buf off len dmask tr)]
+                                 [else
+                                  (bv-decode-table-row! tm k buf off len dmask copy-f tr)])])
+                      (if (!= drc 0)
+                          (begin
+                            (set-field! ctx err-code 11)
+                            (set-field! sres rc (BV_RC_ERROR))
+                            #f)
+                          (let ([keep : i32
+                                 (if has-filt
+                                     (with-view ([tcs tr -> cells]
+                                                 [tsl tr -> slab])
+                                       (if copy-f
+                                           (bv-eval-preds-1! preds ctx tcs tsl k #t)
+                                           (bv-eval-preds-1! preds ctx tcs buf k #t)))
+                                     1)])
                             (cond
-                              [(= rc (BV_RC_ROW))
-                               (when (and (not has-def) (bv-rowbuf-has-bytes? out))
-                                 (with-view ([cr n -> cur])
-                                   (bv-rowbuf-pin-from-cursor! out cr (field n scan-id))))]
-                              [(= rc (BV_RC_DONE))
-                               (set-field! n eof #t)]
-                              [else (void)])
-                            rc)))
-                    ;; Fast Path B: Fused Zero-Copy Filter &/or Direct/Expr Projection inside pinned leaf!
-                    (let* ([need-extra (!= (bitand cmask (bitnot fmask)) 0)]
-                           [copy-f     has-def]
-                           [dmask      (if has-filt fmask cmask)]
-                           [single     (with-view ([tm n -> tm]) (bv-single-scan-column tm dmask))]
-                           [sparse     (and has-proj (not has-def)
-                                            (with-view ([tm n -> tm]) (<= (field tm ncols) 64)))])
-                      (let ([_got
-                             (with-view #:mut ([cr n -> cur]
-                                               [tr n -> tmp-row])
-                               (with-view ([tm     n -> tm]
-                                           [preds  n -> preds]
-                                           [pcols  n -> proj-cols]
-                                           [pprogs n -> proj-progs])
-                                 (handle
-                                   (tx-table-cursor-scan! cr)
-                                   [(ScanKvSpan k buf off len)
-                                    (set-field! ctx fullscan-steps (+ (field ctx fullscan-steps) 1))
-                                    (bv-ctx-budget-consume! ctx 1)
-                                    (let ([drc (cond
-                                                 [(< single 64)
-                                                  (bv-decode-scan-column! tm k buf off len single tr)]
-                                                 [sparse
-                                                  (bv-decode-projected-row! tm k buf off len dmask tr)]
-                                                 [else
-                                                  (bv-decode-table-row! tm k buf off len dmask copy-f tr)])])
-                                        (if (!= drc 0)
-                                            (begin
-                                              (set-field! ctx err-code 11)
-                                              (set-field! sres rc (BV_RC_ERROR))
-                                              #f)
-                                            (let ([keep : i32
-                                                   (if has-filt
-                                                       (with-view ([tcs tr -> cells]
-                                                                   [tsl tr -> slab])
-                                                         (if copy-f
-                                                             (bv-eval-preds-1! preds ctx tcs tsl k #t)
-                                                             (bv-eval-preds-1! preds ctx tcs buf k #t)))
-                                                       1)])
-                                              (cond
-                                                [(< keep 0)
-                                                 (set-field! sres rc (BV_RC_ERROR))
-                                                 #f]
-                                                [(= keep 0)
-                                                 ;; Rejected! Stay inside leaf loop unless interrupted or out of budget!
-                                                 (cond
-                                                   [(bv-ctx-check-interrupt-tick! ctx)
-                                                    (set-field! sres rc (BV_RC_ERROR))
-                                                    #f]
-                                                   [(bv-ctx-budget-exhausted? ctx)
-                                                    (set-field! sres rc (BV_RC_YIELD))
-                                                    #f]
-                                                   [else #t])]
-                                                [else
-                                                 ;; Matched! Emit into `out` (0-copy pinned leaf when `!copy-f && !has-eprj`!)
-                                                 (if (not has-proj)
-                                                     (if (and has-filt need-extra)
-                                                         (let ([d2 (bv-decode-table-row! tm k buf off len cmask copy-f out)])
-                                                           (if (!= d2 0)
-                                                               (begin (set-field! ctx err-code 11)
-                                                                      (set-field! sres rc (BV_RC_ERROR)))
-                                                               (set-field! sres rc (BV_RC_ROW))))
-                                                         (begin
-                                                           (if copy-f
-                                                               (with-view ([tsl tr -> slab])
-                                                                 (bv-emit-full-row! tr tsl out))
-                                                               (bv-emit-cells-only! tr out))
-                                                           (set-field! sres rc (BV_RC_ROW))))
-                                                     (let ([ok2
-                                                            (if (and has-filt need-extra)
-                                                                (= (if sparse
-                                                                       (bv-decode-projected-row! tm k buf off len cmask tr)
-                                                                       (bv-decode-table-row! tm k buf off len cmask copy-f tr)) 0)
-                                                                #t)])
-                                                       (if (not ok2)
-                                                           (begin (set-field! ctx err-code 11)
-                                                                  (set-field! sres rc (BV_RC_ERROR)))
-                                                           (if (not has-eprj)
-                                                               (begin
-                                                                 (if copy-f
-                                                                     (with-view ([tsl tr -> slab])
-                                                                       (bv-emit-direct-proj! pcols tr tsl out))
-                                                                     (bv-emit-direct-proj-cells-only! pcols tr out))
-                                                                 (unless pres-rid
-                                                                   (set-field! out rowid 0)
-                                                                   (set-field! out has-rowid #f))
-                                                                 (set-field! sres rc (BV_RC_ROW)))
-                                                               (let ([prc (with-view ([tsl tr -> slab])
-                                                                            (if copy-f
-                                                                                (bv-eval-project-slab! pcols pprogs pres-rid ctx tr tsl out)
-                                                                                (bv-eval-project-slab! pcols pprogs pres-rid ctx tr buf out)))])
-                                                                 (set-field! sres rc (if (= prc 0) (BV_RC_ROW) (BV_RC_ERROR))))))))
-                                                 #f]))))])))])
-                        (void))
-                      (if (bv-ctx-check-page-err! ctx)
-                          (BV_RC_ERROR)
-                          (let ([rc (field sres rc)])
-                            (cond
-                              [(= rc (BV_RC_ROW))
-                               (when (and (not copy-f) (not has-eprj) (bv-rowbuf-has-bytes? out))
-                                 (with-view ([cr n -> cur])
-                                   (bv-rowbuf-pin-from-cursor! out cr (field n scan-id))))]
-                              [(= rc (BV_RC_DONE))
-                               (set-field! n eof #t)]
-                              [else (void)])
-                            rc)))))]))])))
+                              [(< keep 0)
+                               (set-field! sres rc (BV_RC_ERROR))
+                               #f]
+                              [(= keep 0)
+                               ;; Rejected! Stay inside leaf loop unless interrupted or out of budget!
+                               (cond
+                                 [(bv-ctx-check-interrupt-tick! ctx)
+                                  (set-field! sres rc (BV_RC_ERROR))
+                                  #f]
+                                 [(bv-ctx-budget-exhausted? ctx)
+                                  (set-field! sres rc (BV_RC_YIELD))
+                                  #f]
+                                 [else #t])]
+                              [else
+                               ;; Matched! Emit into `out` (0-copy pinned leaf when `!copy-f && !has-eprj`!)
+                               (set-field! sres rc
+                                           (bv-scan-emit-matched! tm k buf off len cmask has-filt need-extra
+                                                                  has-proj has-eprj pres-rid copy-f sparse #t
+                                                                  pcols pprogs ctx tr out))
+                               #f]))))])))])
+        (void))
+      (when (bv-ctx-check-page-err! ctx) (return (BV_RC_ERROR)))
+      (let ([rc (field sres rc)])
+        (cond
+          [(= rc (BV_RC_ROW))
+           (when (and (not copy-f) (not has-eprj) (bv-rowbuf-has-bytes? out))
+             (with-view ([cr n -> cur])
+               (bv-rowbuf-pin-from-cursor! out cr (field n scan-id))))]
+          [(= rc (BV_RC_DONE))
+           (set-field! n eof #t)]
+          [else (void)])
+        rc))))
 
 (define-fn (bv-table-scan-rewind! [n : (Mut BvTableScanState)]
                                   [tx : (Mut TxState)]
@@ -1576,298 +1559,200 @@
               (set-field! n eof #t))))
         (if (bv-ctx-check-page-err! ctx) -1 0))))
 
+;; Handle one decoded row in a non-covering `BvIdxScan` (`WITHOUT ROWID` or rowid table).
+;; Returns `#t` to continue scanning, `#f` to stop (with `sres.rc` populated).
+(define-fn (bv-idx-noncov-handle-row! [tm : (Ref BvTableMeta)] [k : i64] [has-rid : bool]
+                                      [buf : (Ref Bytes)] [off : u64] [len : u64]
+                                      [cmask : u64] [fmask : u64]
+                                      [has-filt : bool] [need-extra : bool]
+                                      [has-proj : bool] [has-eprj : bool]
+                                      [pres-rid : bool] [copy-f : bool]
+                                      [preds : (Ref (Vec BvExprProg))]
+                                      [pcols : (Ref (Vec i32))] [pprogs : (Ref (Vec BvExprProg))]
+                                      [ctx : (Mut BvExecCtx)] [tr : (Mut BvRowBuf)]
+                                      [out : (Mut BvRowBuf)] [sres : (Mut ScanResultBox)]) -> bool #:inline always
+  #:requires (and (<= off (field (field buf data) len))
+                  (<= len (- (field (field buf data) len) off)))
+  (set-field! ctx fullscan-steps (+ (field ctx fullscan-steps) 1))
+  (bv-ctx-budget-consume! ctx 1)
+  (when (and (not has-filt) (not has-proj))
+    (let ([drc (bv-decode-table-row! tm k buf off len cmask #t out)])
+      (if (!= drc 0)
+          (begin (set-field! ctx err-code 11) (set-field! sres rc (BV_RC_ERROR)))
+          (set-field! sres rc (BV_RC_ROW))))
+    (return #f))
+  (let ([drc (bv-decode-private! tm k buf off len (if has-filt fmask cmask) tr)])
+    (when (!= drc 0)
+      (set-field! ctx err-code 11)
+      (set-field! sres rc (BV_RC_ERROR))
+      (return #f)))
+  (let ([keep : i32
+         (if has-filt
+             (with-view ([tcs tr -> cells] [tsl tr -> slab])
+               (if copy-f
+                   (bv-eval-preds-1! preds ctx tcs tsl k has-rid)
+                   (bv-eval-preds-1! preds ctx tcs buf k has-rid)))
+             1)])
+    (cond
+      [(< keep 0) (set-field! sres rc (BV_RC_ERROR)) #f]
+      [(= keep 0)
+       (cond
+         [(bv-ctx-check-interrupt-tick! ctx) (set-field! sres rc (BV_RC_ERROR)) #f]
+         [(bv-ctx-budget-exhausted? ctx)     (set-field! sres rc (BV_RC_YIELD)) #f]
+         [else #t])]
+      [else
+       (set-field! sres rc
+                   (bv-scan-emit-matched! tm k buf off len cmask has-filt need-extra
+                                          has-proj has-eprj pres-rid copy-f #f #f
+                                          pcols pprogs ctx tr out))
+       #f])))
+
 ;; --- 4c. BvIdxScan (Covering & Non-Covering, Fused Filter + Direct Proj) ---
 (define-fn (bv-idx-scan-next! [n : (Mut BvIdxScanState)]
                               [tx : (Mut TxState)]
                               [ctx : (Mut BvExecCtx)]
                               [out : (Mut BvRowBuf)]) -> i32 #:inline never
-  (if (field n eof)
-      (BV_RC_DONE)
-      (cond
-        [(bv-ctx-check-interrupt-now! ctx) (BV_RC_ERROR)]
-        [(bv-ctx-budget-exhausted? ctx)    (BV_RC_YIELD)]
-        [else
-         (let ([open-ok
-                (if (field n cur-opened)
-                    #t
-                    (let ([iid (with-view ([im n -> im]) (field im index-id))]
-                          [tid (if (or (field n is-covering)
-                                       (with-view ([im n -> im]) (field im is-clustered-pk)))
-                                   4294967295
-                                   (with-view ([tm n -> tm]) (field tm table-id)))])
-                      (handle
-                        (let ([c (with-view ([lo n -> idx-lo]
-                                             [hi n -> idx-hi])
-                                   (tx-index-cursor-open tx iid tid lo hi
-                                                         (field n skip-offset) (field n scan-desc)))])
-                          (set-field! n cur c)
-                          (set-field! n cur-opened #t)
-                          (if (bv-ctx-check-page-err! ctx)
-                              #f
-                              (begin
-                                (unless (with-view ([cr n -> cur]) (tx-index-cursor-valid? cr))
-                                  (set-field! n eof #t))
-                                #t)))
-                        [(TableNotFound)
-                         (set-field! ctx err-code 1)
-                         #f])))])
-           (cond
-             [(not open-ok) (BV_RC_ERROR)]
-             [(field n eof) (BV_RC_DONE)]
-             [else
-              (let ([is-cov   (field n is-covering)]
-                    [without  (with-view ([tm n -> tm]) (field tm without-rowid))]
-                    [is-cpk   (with-view ([im n -> im]) (field im is-clustered-pk))]
-                    [need-pk  (field n need-pk)]
-                    [has-filt (field n has-filter)]
-                    [has-proj (field n has-proj)]
-                    [has-eprj (field n has-expr-proj)]
-                    [pres-rid (field n proj-preserves-rowid)]
-                    [cmask    (field n col-mask)]
-                    [fmask    (field n filter-mask)]
-                    [has-def  (with-view ([tm n -> tm]) (field tm has-defaults))]
-                    [sres     (ScanResultBox (BV_RC_DONE) 0)])
-                (if is-cov
-                    ;; Covering index scan (`KScanKeySpan`)
-                    (begin
-                      (let ([_got
-                             (with-view #:mut ([cr n -> cur]
-                                               [tr n -> tmp-row])
-                               (with-view ([tm     n -> tm]
-                                           [im     n -> im]
-                                           [preds  n -> preds]
-                                           [pcols  n -> proj-cols]
-                                           [pprogs n -> proj-progs])
-                                 (handle
-                                   (tx-index-cursor-scan-keys! cr)
-                                   [(KScanKeySpan kbuf koff klen rid)
-                                    (set-field! ctx fullscan-steps (+ (field ctx fullscan-steps) 1))
-                                    (bv-ctx-budget-consume! ctx 1)
-                                    (if (and (not has-filt) (not has-proj))
-                                        (let ([drc (with-view #:mut ([est ctx -> eval-st])
-                                                     (with-view #:mut ([sc est -> scratch])
-                                                       (bv-read-covered! tx tm im rid kbuf koff klen cmask out sc)))])
-                                          (if (!= drc 0)
-                                              (begin (set-field! ctx err-code 11) (set-field! sres rc (BV_RC_ERROR)))
-                                              (if (and need-pk without
-                                                       (not (and (>= rid 0) (<= (zext u64 rid) klen)
-                                                                 (bv-rowbuf-set-pk-slice! out kbuf (+ koff (zext u64 rid)) (- klen (zext u64 rid))))))
-                                                  (begin (set-field! ctx err-code 11) (set-field! sres rc (BV_RC_ERROR)))
-                                                  (set-field! sres rc (BV_RC_ROW))))
-                                          #f)
-                                        (let ([drc (with-view #:mut ([est ctx -> eval-st])
-                                                     (with-view #:mut ([sc est -> scratch])
-                                                       (bv-read-covered! tx tm im rid kbuf koff klen cmask tr sc)))])
-                                          (if (!= drc 0)
-                                              (begin (set-field! ctx err-code 11) (set-field! sres rc (BV_RC_ERROR)) #f)
-                                              (let ([keep : i32
-                                                     (if has-filt
-                                                         (with-view ([tcs tr -> cells]
-                                                                     [tsl tr -> slab])
-                                                           (bv-eval-preds-1! preds ctx tcs tsl rid (not without)))
-                                                         1)])
-                                                (cond
-                                                  [(< keep 0) (set-field! sres rc (BV_RC_ERROR)) #f]
-                                                  [(= keep 0)
-                                                   (cond
-                                                     [(bv-ctx-check-interrupt-tick! ctx)
-                                                      (set-field! sres rc (BV_RC_ERROR)) #f]
-                                                     [(bv-ctx-budget-exhausted? ctx)
-                                                      (set-field! sres rc (BV_RC_YIELD)) #f]
-                                                     [else #t])]
-                                                  [else
-                                                   (if has-proj
-                                                       (if (not has-eprj)
-                                                           (begin
-                                                             (with-view ([tsl tr -> slab])
-                                                               (bv-emit-direct-proj! pcols tr tsl out))
-                                                             (unless pres-rid
-                                                               (set-field! out rowid 0)
-                                                               (set-field! out has-rowid #f))
-                                                             (set-field! sres rc (BV_RC_ROW)))
-                                                           (let ([prc (with-view ([tsl tr -> slab])
-                                                                        (bv-eval-project-slab! pcols pprogs pres-rid ctx tr tsl out))])
-                                                             (set-field! sres rc (if (= prc 0) (BV_RC_ROW) (BV_RC_ERROR)))))
-                                                       (begin
-                                                         (with-view ([tsl tr -> slab])
-                                                           (bv-emit-full-row! tr tsl out))
-                                                         (set-field! sres rc (BV_RC_ROW))))
-                                                   (when (and (= (field sres rc) (BV_RC_ROW)) need-pk without)
-                                                     (unless (and (>= rid 0) (<= (zext u64 rid) klen)
-                                                                  (bv-rowbuf-set-pk-slice! out kbuf (+ koff (zext u64 rid)) (- klen (zext u64 rid))))
-                                                       (set-field! ctx err-code 11)
-                                                       (set-field! sres rc (BV_RC_ERROR))))
-                                                   #f])))))])))])
-                        (void))
-                      (if (bv-ctx-check-page-err! ctx)
-                          (BV_RC_ERROR)
-                          (let ([rc (field sres rc)])
-                            (when (= rc (BV_RC_DONE)) (set-field! n eof #t))
-                            rc)))
-                    ;; Non-covering index scan (clustered PK / WITHOUT ROWID secondary / rowid secondary)
-                    (let ([need-extra (!= (bitand cmask (bitnot fmask)) 0)]
-                          [copy-f     has-def])
-                      (handle
-                        (let ([_got
-                               (with-view #:mut ([cr n -> cur]
-                                                 [tr n -> tmp-row])
-                                 (with-view ([tm     n -> tm]
-                                             [preds  n -> preds]
-                                             [pcols  n -> proj-cols]
-                                             [pprogs n -> proj-progs])
-                                   (if without
-                                       (handle
-                                         (if is-cpk
-                                             (tx-index-cursor-scan-kv! cr)
-                                             (tx-index-cursor-scan-clustered-rows! cr tx))
-                                         [(KScanKvSpan kbuf koff klen buf off len)
-                                          (set-field! ctx fullscan-steps (+ (field ctx fullscan-steps) 1))
-                                          (bv-ctx-budget-consume! ctx 1)
-                                          (if (and (not has-filt) (not has-proj))
-                                              (let ([drc (bv-decode-table-row! tm 0 buf off len cmask #t out)])
-                                                (if (!= drc 0)
-                                                    (begin (set-field! ctx err-code 11) (set-field! sres rc (BV_RC_ERROR)))
-                                                    (if (and need-pk (not (bv-rowbuf-set-pk-slice! out kbuf koff klen)))
-                                                        (begin (set-field! ctx err-code 11) (set-field! sres rc (BV_RC_ERROR)))
-                                                        (set-field! sres rc (BV_RC_ROW))))
-                                                #f)
-                                              (let ([dmask (if has-filt fmask cmask)])
-                                                (let ([drc (bv-decode-private! tm 0 buf off len dmask tr)])
-                                                  (if (!= drc 0)
-                                                      (begin (set-field! ctx err-code 11) (set-field! sres rc (BV_RC_ERROR)) #f)
-                                                      (let ([keep : i32
-                                                             (if has-filt
-                                                                 (with-view ([tcs tr -> cells]
-                                                                             [tsl tr -> slab])
-                                                                   (if copy-f
-                                                                       (bv-eval-preds-1! preds ctx tcs tsl 0 #f)
-                                                                       (bv-eval-preds-1! preds ctx tcs buf 0 #f)))
-                                                                 1)])
-                                                        (cond
-                                                          [(< keep 0) (set-field! sres rc (BV_RC_ERROR)) #f]
-                                                          [(= keep 0)
-                                                           (cond
-                                                             [(bv-ctx-check-interrupt-tick! ctx)
-                                                              (set-field! sres rc (BV_RC_ERROR)) #f]
-                                                             [(bv-ctx-budget-exhausted? ctx)
-                                                              (set-field! sres rc (BV_RC_YIELD)) #f]
-                                                             [else #t])]
-                                                          [else
-                                                           (if (not has-proj)
-                                                               (if (and has-filt need-extra)
-                                                                   (let ([d2 (bv-decode-table-row! tm 0 buf off len cmask #t out)])
-                                                                     (if (!= d2 0)
-                                                                         (begin (set-field! ctx err-code 11)
-                                                                                (set-field! sres rc (BV_RC_ERROR)))
-                                                                         (set-field! sres rc (BV_RC_ROW))))
-                                                                   (begin
-                                                                     (with-view ([tsl tr -> slab])
-                                                                       (if copy-f
-                                                                           (bv-emit-full-row! tr tsl out)
-                                                                           (bv-emit-full-row! tr buf out)))
-                                                                     (set-field! sres rc (BV_RC_ROW))))
-                                                               (let ([ok2 (if (and has-filt need-extra)
-                                                                              (= (bv-decode-private! tm 0 buf off len cmask tr) 0)
-                                                                              #t)])
-                                                                 (if (not ok2)
-                                                                     (begin (set-field! ctx err-code 11)
-                                                                            (set-field! sres rc (BV_RC_ERROR)))
-                                                                     (if (not has-eprj)
-                                                                         (begin
-                                                                           (with-view ([tsl tr -> slab])
-                                                                             (if copy-f
-                                                                                 (bv-emit-direct-proj! pcols tr tsl out)
-                                                                                 (bv-emit-direct-proj! pcols tr buf out)))
-                                                                           (unless pres-rid
-                                                                             (set-field! out rowid 0)
-                                                                             (set-field! out has-rowid #f))
-                                                                           (set-field! sres rc (BV_RC_ROW)))
-                                                                         (let ([prc (with-view ([tsl tr -> slab])
-                                                                                      (if copy-f
-                                                                                          (bv-eval-project-slab! pcols pprogs pres-rid ctx tr tsl out)
-                                                                                          (bv-eval-project-slab! pcols pprogs pres-rid ctx tr buf out)))])
-                                                                           (set-field! sres rc (if (= prc 0) (BV_RC_ROW) (BV_RC_ERROR))))))))
-                                                           (when (and (= (field sres rc) (BV_RC_ROW)) need-pk)
-                                                             (unless (bv-rowbuf-set-pk-slice! out kbuf koff klen)
-                                                               (set-field! ctx err-code 11)
-                                                               (set-field! sres rc (BV_RC_ERROR))))
-                                                           #f]))))))])
-                                       (handle
-                                         (tx-index-cursor-scan-rows! cr tx)
-                                         [(ScanKvSpan k buf off len)
-                                          (set-field! ctx fullscan-steps (+ (field ctx fullscan-steps) 1))
-                                          (bv-ctx-budget-consume! ctx 1)
-                                          (if (and (not has-filt) (not has-proj))
-                                              (let ([drc (bv-decode-table-row! tm k buf off len cmask #t out)])
-                                                (if (!= drc 0)
-                                                    (begin (set-field! ctx err-code 11) (set-field! sres rc (BV_RC_ERROR)))
-                                                    (set-field! sres rc (BV_RC_ROW)))
-                                                #f)
-                                              (let ([dmask (if has-filt fmask cmask)])
-                                                (let ([drc (bv-decode-private! tm k buf off len dmask tr)])
-                                                  (if (!= drc 0)
-                                                      (begin (set-field! ctx err-code 11) (set-field! sres rc (BV_RC_ERROR)) #f)
-                                                      (let ([keep : i32
-                                                             (if has-filt
-                                                                 (with-view ([tcs tr -> cells]
-                                                                             [tsl tr -> slab])
-                                                                   (if copy-f
-                                                                       (bv-eval-preds-1! preds ctx tcs tsl k #t)
-                                                                       (bv-eval-preds-1! preds ctx tcs buf k #t)))
-                                                                 1)])
-                                                        (cond
-                                                          [(< keep 0) (set-field! sres rc (BV_RC_ERROR)) #f]
-                                                          [(= keep 0)
-                                                           (cond
-                                                             [(bv-ctx-check-interrupt-tick! ctx)
-                                                              (set-field! sres rc (BV_RC_ERROR)) #f]
-                                                             [(bv-ctx-budget-exhausted? ctx)
-                                                              (set-field! sres rc (BV_RC_YIELD)) #f]
-                                                             [else #t])]
-                                                          [else
-                                                           (if (not has-proj)
-                                                               (if (and has-filt need-extra)
-                                                                   (let ([d2 (bv-decode-table-row! tm k buf off len cmask #t out)])
-                                                                     (if (!= d2 0)
-                                                                         (begin (set-field! ctx err-code 11)
-                                                                                (set-field! sres rc (BV_RC_ERROR)))
-                                                                         (set-field! sres rc (BV_RC_ROW))))
-                                                                   (begin
-                                                                     (with-view ([tsl tr -> slab])
-                                                                       (if copy-f
-                                                                           (bv-emit-full-row! tr tsl out)
-                                                                           (bv-emit-full-row! tr buf out)))
-                                                                     (set-field! sres rc (BV_RC_ROW))))
-                                                               (let ([ok2 (if (and has-filt need-extra)
-                                                                              (= (bv-decode-private! tm k buf off len cmask tr) 0)
-                                                                              #t)])
-                                                                 (if (not ok2)
-                                                                     (begin (set-field! ctx err-code 11)
-                                                                            (set-field! sres rc (BV_RC_ERROR)))
-                                                                     (if (not has-eprj)
-                                                                         (begin
-                                                                           (with-view ([tsl tr -> slab])
-                                                                             (if copy-f
-                                                                                 (bv-emit-direct-proj! pcols tr tsl out)
-                                                                                 (bv-emit-direct-proj! pcols tr buf out)))
-                                                                           (unless pres-rid
-                                                                             (set-field! out rowid 0)
-                                                                             (set-field! out has-rowid #f))
-                                                                           (set-field! sres rc (BV_RC_ROW)))
-                                                                         (let ([prc (with-view ([tsl tr -> slab])
-                                                                                      (if copy-f
-                                                                                          (bv-eval-project-slab! pcols pprogs pres-rid ctx tr tsl out)
-                                                                                          (bv-eval-project-slab! pcols pprogs pres-rid ctx tr buf out)))])
-                                                                           (set-field! sres rc (if (= prc 0) (BV_RC_ROW) (BV_RC_ERROR))))))))
-                                                           #f]))))))]))))])
-                          (if (bv-ctx-check-page-err! ctx)
-                              (BV_RC_ERROR)
-                              (let ([rc (field sres rc)])
-                                (when (= rc (BV_RC_DONE)) (set-field! n eof #t))
-                                rc)))
-                        [(TableNotFound)
-                         (set-field! ctx err-code 1)
-                         (BV_RC_ERROR)]))))]))])))
+  (when (field n eof) (return (BV_RC_DONE)))
+  (when (bv-ctx-check-interrupt-now! ctx) (return (BV_RC_ERROR)))
+  (when (bv-ctx-budget-exhausted? ctx) (return (BV_RC_YIELD)))
+  (unless (field n cur-opened)
+    (let ([iid (with-view ([im n -> im]) (field im index-id))]
+          [tid (if (or (field n is-covering)
+                       (with-view ([im n -> im]) (field im is-clustered-pk)))
+                   4294967295
+                   (with-view ([tm n -> tm]) (field tm table-id)))])
+      (let ([open-ok
+             (handle
+               (let ([c (with-view ([lo n -> idx-lo] [hi n -> idx-hi])
+                          (tx-index-cursor-open tx iid tid lo hi
+                                                (field n skip-offset) (field n scan-desc)))])
+                 (set-field! n cur c)
+                 (set-field! n cur-opened #t)
+                 (if (bv-ctx-check-page-err! ctx)
+                     #f
+                     (begin
+                       (unless (with-view ([cr n -> cur]) (tx-index-cursor-valid? cr))
+                         (set-field! n eof #t))
+                       #t)))
+               [(TableNotFound)
+                (set-field! ctx err-code 1)
+                #f])])
+        (unless open-ok (return (BV_RC_ERROR))))))
+  (when (field n eof) (return (BV_RC_DONE)))
+  (let ([is-cov   (field n is-covering)]
+        [without  (with-view ([tm n -> tm]) (field tm without-rowid))]
+        [is-cpk   (with-view ([im n -> im]) (field im is-clustered-pk))]
+        [need-pk  (field n need-pk)]
+        [has-filt (field n has-filter)]
+        [has-proj (field n has-proj)]
+        [has-eprj (field n has-expr-proj)]
+        [pres-rid (field n proj-preserves-rowid)]
+        [cmask    (field n col-mask)]
+        [fmask    (field n filter-mask)]
+        [has-def  (with-view ([tm n -> tm]) (field tm has-defaults))]
+        [sres     (ScanResultBox (BV_RC_DONE) 0)])
+    (when is-cov
+      ;; Covering index scan (`KScanKeySpan`)
+      (let ([_got
+             (with-view #:mut ([cr n -> cur] [tr n -> tmp-row])
+               (with-view ([tm n -> tm] [im n -> im] [preds n -> preds]
+                           [pcols n -> proj-cols] [pprogs n -> proj-progs])
+                 (handle
+                   (tx-index-cursor-scan-keys! cr)
+                   [(KScanKeySpan kbuf koff klen rid)
+                    (set-field! ctx fullscan-steps (+ (field ctx fullscan-steps) 1))
+                    (bv-ctx-budget-consume! ctx 1)
+                    (if (and (not has-filt) (not has-proj))
+                        (let ([drc (with-view #:mut ([sc ctx -> eval-st scratch])
+                                     (bv-read-covered! tx tm im rid kbuf koff klen cmask out sc))])
+                          (if (!= drc 0)
+                              (begin (set-field! ctx err-code 11) (set-field! sres rc (BV_RC_ERROR)))
+                              (if (and need-pk without
+                                       (not (and (>= rid 0) (<= (zext u64 rid) klen)
+                                                 (bv-rowbuf-set-pk-slice! out kbuf (+ koff (zext u64 rid)) (- klen (zext u64 rid))))))
+                                  (begin (set-field! ctx err-code 11) (set-field! sres rc (BV_RC_ERROR)))
+                                  (set-field! sres rc (BV_RC_ROW))))
+                          #f)
+                        (let ([drc (with-view #:mut ([sc ctx -> eval-st scratch])
+                                     (bv-read-covered! tx tm im rid kbuf koff klen cmask tr sc))])
+                          (if (!= drc 0)
+                              (begin (set-field! ctx err-code 11) (set-field! sres rc (BV_RC_ERROR)) #f)
+                              (let ([keep : i32
+                                     (if has-filt
+                                         (with-view ([tcs tr -> cells] [tsl tr -> slab])
+                                           (bv-eval-preds-1! preds ctx tcs tsl rid (not without)))
+                                         1)])
+                                (cond
+                                  [(< keep 0) (set-field! sres rc (BV_RC_ERROR)) #f]
+                                  [(= keep 0)
+                                   (cond
+                                     [(bv-ctx-check-interrupt-tick! ctx) (set-field! sres rc (BV_RC_ERROR)) #f]
+                                     [(bv-ctx-budget-exhausted? ctx)     (set-field! sres rc (BV_RC_YIELD)) #f]
+                                     [else #t])]
+                                  [else
+                                   (if has-proj
+                                       (if (not has-eprj)
+                                           (begin
+                                             (with-view ([tsl tr -> slab])
+                                               (bv-emit-direct-proj! pcols tr tsl out))
+                                             (unless pres-rid
+                                               (set-field! out rowid 0)
+                                               (set-field! out has-rowid #f))
+                                             (set-field! sres rc (BV_RC_ROW)))
+                                           (let ([prc (with-view ([tsl tr -> slab])
+                                                        (bv-eval-project-slab! pcols pprogs pres-rid ctx tr tsl out))])
+                                             (set-field! sres rc (if (= prc 0) (BV_RC_ROW) (BV_RC_ERROR)))))
+                                       (begin
+                                         (with-view ([tsl tr -> slab])
+                                           (bv-emit-full-row! tr tsl out))
+                                         (set-field! sres rc (BV_RC_ROW))))
+                                   (when (and (= (field sres rc) (BV_RC_ROW)) need-pk without)
+                                     (unless (and (>= rid 0) (<= (zext u64 rid) klen)
+                                                  (bv-rowbuf-set-pk-slice! out kbuf (+ koff (zext u64 rid)) (- klen (zext u64 rid))))
+                                       (set-field! ctx err-code 11)
+                                       (set-field! sres rc (BV_RC_ERROR))))
+                                   #f])))))])))])
+        (void))
+      (when (bv-ctx-check-page-err! ctx) (return (BV_RC_ERROR)))
+      (let ([rc (field sres rc)])
+        (when (= rc (BV_RC_DONE)) (set-field! n eof #t))
+        (return rc)))
+    ;; Non-covering index scan (clustered PK / WITHOUT ROWID secondary / rowid secondary)
+    (let ([need-extra (!= (bitand cmask (bitnot fmask)) 0)]
+          [copy-f     has-def])
+      (handle
+        (let ([_got
+               (with-view #:mut ([cr n -> cur] [tr n -> tmp-row])
+                 (with-view ([tm n -> tm] [preds n -> preds]
+                             [pcols n -> proj-cols] [pprogs n -> proj-progs])
+                   (if without
+                       (handle
+                         (if is-cpk
+                             (tx-index-cursor-scan-kv! cr)
+                             (tx-index-cursor-scan-clustered-rows! cr tx))
+                         [(KScanKvSpan kbuf koff klen buf off len)
+                          (let ([cont (bv-idx-noncov-handle-row! tm 0 #f buf off len cmask fmask
+                                                                 has-filt need-extra has-proj has-eprj pres-rid copy-f
+                                                                 preds pcols pprogs ctx tr out sres)])
+                            (when (and (not cont) (= (field sres rc) (BV_RC_ROW)) need-pk)
+                              (unless (bv-rowbuf-set-pk-slice! out kbuf koff klen)
+                                (set-field! ctx err-code 11)
+                                (set-field! sres rc (BV_RC_ERROR))))
+                            cont)])
+                       (handle
+                         (tx-index-cursor-scan-rows! cr tx)
+                         [(ScanKvSpan k buf off len)
+                          (bv-idx-noncov-handle-row! tm k #t buf off len cmask fmask
+                                                     has-filt need-extra has-proj has-eprj pres-rid copy-f
+                                                     preds pcols pprogs ctx tr out sres)]))))])
+          (if (bv-ctx-check-page-err! ctx)
+              (BV_RC_ERROR)
+              (let ([rc (field sres rc)])
+                (when (= rc (BV_RC_DONE)) (set-field! n eof #t))
+                rc)))
+        [(TableNotFound)
+         (set-field! ctx err-code 1)
+         (BV_RC_ERROR)]))))
 
 (define-fn (bv-idx-scan-rewind! [n : (Mut BvIdxScanState)]
                                 [tx : (Mut TxState)]
@@ -1910,9 +1795,7 @@
                      (set-field! ctx fullscan-steps (+ (field ctx fullscan-steps) 1))
                      (bv-ctx-budget-consume! ctx 1)
                      (let ([pk (with-view ([pks n -> pk-keys])
-                                 (vec-with-slice #:types (i64 i64) pks
-                                   (lambda ([s : (Ref (Slice i64 m))] [m : u64])
-                                     (if (< ki m) (slice-ref s ki) 0))))]
+                                 (bv-vec-get-or pks ki 0))]
                            [sres (ScanResultBox (BV_RC_DONE) 0)])
                        (let ([rc
                               (with-view #:mut ([tr n -> tmp-row])
@@ -1992,9 +1875,7 @@
                      (begin
                        (set-field! n key-idx (+ ki 1))
                        (let ([kv (with-view ([ivs n -> idx-vals])
-                                   (vec-with-slice #:types (BvCell BvCell) ivs
-                                     (lambda ([s : (Ref (Slice BvCell m))] [m : u64])
-                                       (if (< ki m) (slice-ref s ki) (bv-cell-null)))))])
+                                   (bv-vec-get-or ivs ki (bv-cell-null)))])
                          (with-view #:mut ([lok n -> lo-k]
                                            [hik n -> hi-k])
                            (with-view ([vsl n -> idx-val-slab])
@@ -2156,31 +2037,25 @@
       (vec-push! nkeys 0)
       (vec-push! nused (trunc u8 0)))
     (when (> old-cap 0)
-      (with-view ([oks n -> dedup-keys]
-                  [ous n -> dedup-used])
-        (vec-with-slice #:types (i64 Unit) oks
-          (lambda ([ka : (Ref (Slice i64 kn))] [kn : u64])
-            (vec-with-slice #:types (u8 Unit) ous
-              (lambda ([ua : (Ref (Slice u8 un))] [un : u64])
-                (vec-with-mut-slice #:types (i64 Unit) nkeys
-                  (lambda ([nk : (Mut (Slice i64 nkn))] [nkn : u64])
-                    (vec-with-mut-slice #:types (u8 Unit) nused
-                      (lambda ([nu : (Mut (Slice u8 nun))] [nun : u64])
-                        (let ([lim (bv-u64-min kn un)])
-                          (when (and (= nkn new-cap) (= nun new-cap) (> new-cap 0))
-                            (for-index ([i lim])
-                              (when (!= (slice-ref ua i) 0)
-                                (let* ([k  (slice-ref ka i)]
-                                       [h0 (bv-mask-idx (bv-rowid-hash k) new-cap)])
-                                  (loop ([slot : u64 h0] [steps : u64 0]) #:invariant (and (< slot new-cap) (<= steps new-cap))
-                                    (if (= (slice-ref nu slot) 0)
-                                        (begin
-                                          (slice-set! nu slot (trunc u8 1))
-                                          (slice-set! nk slot k))
-                                        (if (< steps new-cap)
-                                            (let ([ns (bv-mask-idx (+ slot 1) new-cap)])
-                                              (recur ns (+! steps 1)))
-                                            (void)))))))))))))))))))
+      (with-view ([(ka kn) n -> dedup-keys (vec-slice)]
+                  [(ua un) n -> dedup-used (vec-slice)])
+        (let-view #:mut ([(nk nkn) (vec-mut-slice nkeys)]
+                         [(nu nun) (vec-mut-slice nused)])
+          (let ([lim (bv-u64-min kn un)])
+            (when (and (= nkn new-cap) (= nun new-cap) (> new-cap 0))
+              (for-index ([i lim])
+                (when (!= (slice-ref ua i) 0)
+                  (let* ([k  (slice-ref ka i)]
+                         [h0 (bv-mask-idx (bv-rowid-hash k) new-cap)])
+                    (loop ([slot : u64 h0] [steps : u64 0]) #:invariant (and (< slot new-cap) (<= steps new-cap))
+                      (if (= (slice-ref nu slot) 0)
+                          (begin
+                            (slice-set! nu slot (trunc u8 1))
+                            (slice-set! nk slot k))
+                          (if (< steps new-cap)
+                              (let ([ns (bv-mask-idx (+ slot 1) new-cap)])
+                                (recur ns (+! steps 1)))
+                              (void))))))))))))
     (set-field! n dedup-keys nkeys)
     (set-field! n dedup-used nused)
     (set-field! n dedup-cap new-cap)))
@@ -2192,27 +2067,23 @@
     (bv-or-dedup-grow! n))
   (let ([cap (field n dedup-cap)])
     (let ([ins
-           (with-view #:mut ([dks n -> dedup-keys]
-                             [dus n -> dedup-used])
-             (vec-with-mut-slice #:types (i64 bool) dks
-               (lambda ([ka : (Mut (Slice i64 kn))] [kn : u64])
-                 (vec-with-mut-slice #:types (u8 bool) dus
-                   (lambda ([ua : (Mut (Slice u8 un))] [un : u64])
-                     (if (or (= cap 0) (!= kn cap) (!= un cap))
-                         #t
-                         (let ([h0 (bv-mask-idx (bv-rowid-hash k) cap)])
-                           (loop ([slot : u64 h0] [steps : u64 0]) #:invariant (and (< slot cap) (<= steps cap))
-                             (if (= (slice-ref ua slot) 0)
-                                 (begin
-                                   (slice-set! ua slot (trunc u8 1))
-                                   (slice-set! ka slot k)
-                                   #t)
-                                 (if (= (slice-ref ka slot) k)
-                                     #f
-                                     (if (< steps cap)
-                                         (let ([ns (bv-mask-idx (+ slot 1) cap)])
-                                           (recur ns (+! steps 1)))
-                                         #t)))))))))))])
+           (with-view #:mut ([(ka kn) n -> dedup-keys (vec-mut-slice)]
+                             [(ua un) n -> dedup-used (vec-mut-slice)])
+             (if (or (= cap 0) (!= kn cap) (!= un cap))
+                 #t
+                 (let ([h0 (bv-mask-idx (bv-rowid-hash k) cap)])
+                   (loop ([slot : u64 h0] [steps : u64 0]) #:invariant (and (< slot cap) (<= steps cap))
+                     (if (= (slice-ref ua slot) 0)
+                         (begin
+                           (slice-set! ua slot (trunc u8 1))
+                           (slice-set! ka slot k)
+                           #t)
+                         (if (= (slice-ref ka slot) k)
+                             #f
+                             (if (< steps cap)
+                                 (let ([ns (bv-mask-idx (+ slot 1) cap)])
+                                   (recur ns (+! steps 1)))
+                                 #t)))))))])
       (when ins
         (set-field! n dedup-count (+ (field n dedup-count) 1)))
       ins)))
@@ -2301,11 +2172,9 @@
                                         (if (= fl 0)
                                             (begin (set-field! ctx err-code 11) (set-field! sres rc (BV_RC_ERROR)))
                                             (if lossless
-                                                (let ([dec
-                                                       (bytes-with-slice #:types (IdxColDec) tsl
-                                                         (lambda ([ks : (Ref (Slice u8 kl))] [kl : u64])
-                                                           (with-view #:mut ([osl out -> slab])
-                                                             (bv-decode-idx-col-at! ks kl 0 0 idx-desc col-aff #t osl))))])
+                                                (let ([dec (let-view ([(ks kl) (bytes-slice tsl)])
+                                                             (with-view #:mut ([osl out -> slab])
+                                                               (bv-decode-idx-col-at! ks kl 0 0 idx-desc col-aff #t osl)))])
                                                   (if (not (field dec ok))
                                                       (begin (set-field! ctx err-code 11) (set-field! sres rc (BV_RC_ERROR)))
                                                       (begin
@@ -2423,12 +2292,10 @@
            (let* ([nc   (zext u64 (field n ncols))]
                   [base (* p nc)])
              (bv-rowbuf-reset! out)
-             (with-view ([cs n -> cells] [sl n -> slab])
-               (vec-with-slice #:types (BvCell Unit) cs
-                 (lambda ([ca : (Ref (Slice BvCell cn))] [cn : u64])
-                   (when (and (<= base cn) (>= (- cn base) nc))
-                     (for-index ([k nc])
-                       (bv-cell-copy-into-row! out k (slice-ref ca (+ base k)) sl))))))
+             (with-view ([(ca cn) n -> cells (vec-slice)] [sl n -> slab])
+               (when (and (<= base cn) (>= (- cn base) nc))
+                 (for-index ([k nc])
+                   (bv-cell-copy-into-row! out k (slice-ref ca (+ base k)) sl))))
              (set-field! n pos (+ p 1))
              (bv-ctx-budget-consume! ctx 1)
              (BV_RC_ROW))]))))
@@ -2447,22 +2314,17 @@
   (let ([nh (vec-with-cap #:types (i64) nb)])
     (for-index ([_i nb]) (vec-push! nh -1))
     (let ([ns (field n n-seen)])
-      (with-view #:mut ([nx n -> next])
-        (with-view ([hs n -> hashes])
-          (vec-with-slice #:types (u64 Unit) hs
-            (lambda ([ha : (Ref (Slice u64 hn))] [hn : u64])
-              (vec-with-mut-slice #:types (i64 Unit) nx
-                (lambda ([na : (Mut (Slice i64 nn))] [nn : u64])
-                  (vec-with-mut-slice #:types (i64 Unit) nh
-                    (lambda ([hd : (Mut (Slice i64 hdn))] [hdn : u64])
-                      (let* ([m0  (bv-u64-min hn nn)]
-                             [lim (bv-u64-min ns m0)])
-                        (when (and (= hdn nb) (> nb 0))
-                          (for-index ([j lim])
-                            (let* ([h (slice-ref ha j)]
-                                   [b (bv-mask-idx h nb)])
-                              (slice-set! na j (slice-ref hd b))
-                              (slice-set! hd b (sext i64 j)))))))))))))))
+      (with-view #:mut ([(na nn) n -> next (vec-mut-slice)])
+        (with-view ([(ha hn) n -> hashes (vec-slice)])
+          (let-view #:mut ([(hd hdn) (vec-mut-slice nh)])
+            (let* ([m0  (bv-u64-min hn nn)]
+                   [lim (bv-u64-min ns m0)])
+              (when (and (= hdn nb) (> nb 0))
+                (for-index ([j lim])
+                  (let* ([h (slice-ref ha j)]
+                         [b (bv-mask-idx h nb)])
+                    (slice-set! na j (slice-ref hd b))
+                    (slice-set! hd b (sext i64 j))))))))))
     (set-field! n head nh)
     (set-field! n nbuckets nb)))
 
@@ -2478,45 +2340,40 @@
                              [onulls : (Ref (Vec u8))]
                              [ocolls : (Ref (Vec u8))]
                              [nob : u64]) -> i32
-  (vec-with-slice #:types (BvCell i32) ka
-    (lambda ([as : (Ref (Slice BvCell an))] [an : u64])
-      (vec-with-slice #:types (BvCell i32) kb
-        (lambda ([bs : (Ref (Slice BvCell bn))] [bn : u64])
-          (vec-with-slice #:types (u8 i32) odesc
-            (lambda ([ds : (Ref (Slice u8 dn))] [dn : u64])
-              (vec-with-slice #:types (u8 i32) onulls
-                (lambda ([ns : (Ref (Slice u8 nn))] [nn : u64])
-                  (vec-with-slice #:types (u8 i32) ocolls
-                    (lambda ([cs : (Ref (Slice u8 cn))] [cn : u64])
-                      (let* ([m0  (bv-u64-min an bn)]
-                             [lim (bv-u64-min nob m0)])
-                        (loop ([i : u64 0]) #:invariant (<= i lim)
-                          (if (< i lim)
-                              (let* ([va    (slice-ref as i)]
-                                     [vb0   (slice-ref bs i)]
-                                     [vb    (if (or (= (field vb0 tag) 3) (= (field vb0 tag) 4))
-                                                (BvCell (field vb0 tag) 3 0 0 (BvNum #:ival 0) (field vb0 off) (field vb0 len))
-                                                vb0)]
-                                     [na    (= (field va tag) 5)]
-                                     [nb    (= (field vb tag) 5)]
-                                     [desc  (and (< i dn) (!= (slice-ref ds i) 0))]
-                                     [nord  (if (< i nn) (slice-ref ns i) (trunc u8 0))]
-                                     [coll  (if (< i cn) (slice-ref cs i) (trunc u8 0))])
-                                (if (or (and na (not nb)) (and (not na) nb))
-                                    (cond
-                                      [(= nord 1) (if na -1 1)]
-                                      [(= nord 2) (if na 1 -1)]
-                                      [else
-                                       (let ([r : i32 (if na -1 1)])
-                                         (if desc (- 0 r) r))])
-                                    (let ([c (bv-cell-cmp va vb coll ksa ksa ksa ksb)])
-                                      (if (!= c 0)
-                                          (if desc (- 0 c) c)
-                                          (recur (+! i 1))))))
-                              (cond
-                                [(< orig-a orig-b) -1]
-                                [(> orig-a orig-b)  1]
-                                [else 0])))))))))))))))
+  (let-view ([(as an) (vec-slice ka)]
+             [(bs bn) (vec-slice kb)]
+             [(ds dn) (vec-slice odesc)]
+             [(ns nn) (vec-slice onulls)]
+             [(cs cn) (vec-slice ocolls)])
+    (let* ([m0  (bv-u64-min an bn)]
+           [lim (bv-u64-min nob m0)])
+      (loop ([i : u64 0]) #:invariant (<= i lim)
+        (if (< i lim)
+            (let* ([va    (slice-ref as i)]
+                   [vb0   (slice-ref bs i)]
+                   [vb    (if (or (= (field vb0 tag) 3) (= (field vb0 tag) 4))
+                              (BvCell (field vb0 tag) 3 0 0 (BvNum #:ival 0) (field vb0 off) (field vb0 len))
+                              vb0)]
+                   [na    (= (field va tag) 5)]
+                   [nb    (= (field vb tag) 5)]
+                   [desc  (and (< i dn) (!= (slice-ref ds i) 0))]
+                   [nord  (if (< i nn) (slice-ref ns i) (trunc u8 0))]
+                   [coll  (if (< i cn) (slice-ref cs i) (trunc u8 0))])
+              (if (or (and na (not nb)) (and (not na) nb))
+                  (cond
+                    [(= nord 1) (if na -1 1)]
+                    [(= nord 2) (if na 1 -1)]
+                    [else
+                     (let ([r : i32 (if na -1 1)])
+                       (if desc (- 0 r) r))])
+                  (let ([c (bv-cell-cmp va vb coll ksa ksa ksa ksb)])
+                    (if (!= c 0)
+                        (if desc (- 0 c) c)
+                        (recur (+! i 1))))))
+            (cond
+              [(< orig-a orig-b) -1]
+              [(> orig-a orig-b)  1]
+              [else 0]))))))
 
 (define-fn (bv-topk-cmp-entries [a : (Ref BvTopKEntry)] [b : (Ref BvTopKEntry)]
                                 [odesc : (Ref (Vec u8))]
@@ -2532,13 +2389,9 @@
                            [onulls : (Ref (Vec u8))]
                            [ocolls : (Ref (Vec u8))]
                            [nob : u64]) -> i32
-  (vec-with-ref #:types (BvTopKEntry i32) heap ia
-    (lambda ([ea : (Ref BvTopKEntry)])
-      (vec-with-ref #:types (BvTopKEntry i32) heap ib
-        (lambda ([eb : (Ref BvTopKEntry)])
-          (bv-topk-cmp-entries ea eb odesc onulls ocolls nob))
-        0))
-    0))
+  (let-else ([(Some ea) (vec-get heap ia)]) (return 0))
+  (let-else ([(Some eb) (vec-get heap ib)]) (return 0))
+  (bv-topk-cmp-entries ea eb odesc onulls ocolls nob))
 
 (define-fn (bv-topk-sift-up! [heap : (Mut (Vec BvTopKEntry))] [start-idx : u64]
                              [odesc : (Ref (Vec u8))]
@@ -2594,27 +2447,23 @@
   (with-view #:mut ([rc e -> row-cells] [rs e -> row-slab])
     (vec-clear! rc)
     (bytes-clear! rs)
-    (with-view ([src-c row-src -> cells])
-      (vec-with-slice #:types (BvCell Unit) src-c
-        (lambda ([sa : (Ref (Slice BvCell sn))] [sn : u64])
-          (for-index ([i sn])
-            (let ([c (slice-ref sa i)])
-              (if (or (= (field c tag) 3) (= (field c tag) 4))
-                  (let ([noff (bytes-append-sub-nul! rs row-slab (field c off) (field c len))])
-                    (vec-push! rc (BvCell (field c tag) 0 0 0 (BvNum #:ival 0) noff (field c len))))
-                  (vec-push! rc c))))))))
+    (with-view ([(sa sn) row-src -> cells (vec-slice)])
+      (for-index ([i sn])
+        (let ([c (slice-ref sa i)])
+          (if (or (= (field c tag) 3) (= (field c tag) 4))
+              (let ([noff (bytes-append-sub-nul! rs row-slab (field c off) (field c len))])
+                (vec-push! rc (BvCell (field c tag) 0 0 0 (BvNum #:ival 0) noff (field c len))))
+              (vec-push! rc c))))))
   (with-view #:mut ([kc e -> key-cells] [ks e -> key-slab])
     (vec-clear! kc)
     (bytes-clear! ks)
-    (with-view ([src-c key-src -> cells] [src-s key-src -> slab])
-      (vec-with-slice #:types (BvCell Unit) src-c
-        (lambda ([sa : (Ref (Slice BvCell sn))] [sn : u64])
-          (for-index ([i sn])
-            (let ([c (slice-ref sa i)])
-              (if (or (= (field c tag) 3) (= (field c tag) 4))
-                  (let ([noff (bytes-append-sub-nul! ks src-s (field c off) (field c len))])
-                    (vec-push! kc (BvCell (field c tag) 0 0 0 (BvNum #:ival 0) noff (field c len))))
-                  (vec-push! kc c)))))))))
+    (with-view ([(sa sn) key-src -> cells (vec-slice)] [src-s key-src -> slab])
+      (for-index ([i sn])
+        (let ([c (slice-ref sa i)])
+          (if (or (= (field c tag) 3) (= (field c tag) 4))
+              (let ([noff (bytes-append-sub-nul! ks src-s (field c off) (field c len))])
+                (vec-push! kc (BvCell (field c tag) 0 0 0 (BvNum #:ival 0) noff (field c len))))
+              (vec-push! kc c)))))))
 
 (define-fn (bv-topk-make-entry-slab [row-src : (Ref BvRowBuf)]
                                     [row-slab : (Ref Bytes)]
@@ -2632,9 +2481,7 @@
                                      [row-src : (Ref BvRowBuf)]
                                      [key-src : (Ref BvRowBuf)]
                                      [orig : u64]) -> Unit
-  (bv-rowbuf-with-slab #:types (Unit) row-src
-    (lambda ([src-s : (Ref Bytes)])
-      (bv-topk-overwrite-entry-slab! e row-src src-s key-src orig))))
+  (bv-topk-overwrite-entry-slab! e row-src (bv-rowbuf-slab row-src) key-src orig))
 
 (define-fn (bv-topk-make-entry [row-src : (Ref BvRowBuf)]
                                [key-src : (Ref BvRowBuf)]
@@ -2686,38 +2533,35 @@
                                [r2 : (Ref BvRowBuf)]
                                [cand-keys : (Mut BvRowBuf)]) -> i32
   (bv-rowbuf-reset! cand-keys)
-  (let ([nob (vec-len order-progs)])
-    (bv-rowbuf-with-slab #:types (i32) r1
-      (lambda ([s1 : (Ref Bytes)])
-        (bv-rowbuf-with-slab #:types (i32) r2
-          (lambda ([s2 : (Ref Bytes)])
-            (with-view ([c1 r1 -> cells]
-                        [c2 r2 -> cells])
-              (loop ([oi : u64 0]) #:invariant (<= oi nob)
-                (if (< oi nob)
-                    (let ([rc
-                           (vec-with-ref #:types (BvExprProg i32) order-progs oi
-                             (lambda ([prog : (Ref BvExprProg)])
-                               (with-view #:mut ([est ctx -> eval-st]
-                                                 [stk ctx -> eval-stk array-slice])
-                                 (with-view ([lslab prog -> lit-slab])
-                                   (with-view #:mut ([sc est -> scratch])
-                                     (bytes-clear! sc))
-                                   (let ([v (bv-eval-expr! prog est stk 32 c1 s1 (field r1 rowid) (field r1 has-rowid)
-                                                           c2 s2 (field r2 rowid) (field r2 has-rowid))])
-                                     (if (!= (field est err) 0)
-                                         (field est err)
-                                         (begin
-                                           (with-view ([sc est -> scratch])
-                                             (let ([mat (with-view #:mut ([ksl cand-keys -> slab])
-                                                          (bv-cell-materialize! v ksl s1 lslab sc s2))])
-                                               (bv-rowbuf-set! cand-keys oi mat)))
-                                           0))))))
-                             0)])
-                      (if (!= rc 0)
-                          (begin (set-field! ctx err-code rc) -1)
-                          (recur (+! oi 1))))
-                    0)))))))))
+  (let ([nob (vec-len order-progs)]
+        [s1  (bv-rowbuf-slab r1)]
+        [s2  (bv-rowbuf-slab r2)])
+    (with-view ([c1 r1 -> cells]
+                [c2 r2 -> cells])
+      (loop ([oi : u64 0]) #:invariant (<= oi nob)
+        (if (< oi nob)
+            (let ([rc
+                   (if-let ([(Some prog) (vec-get order-progs oi)])
+                     (with-view #:mut ([est ctx -> eval-st]
+                                       [stk ctx -> eval-stk array-slice])
+                       (with-view ([lslab prog -> lit-slab])
+                         (with-view #:mut ([sc est -> scratch])
+                           (bytes-clear! sc))
+                         (let ([v (bv-eval-expr! prog est stk 32 c1 s1 (field r1 rowid) (field r1 has-rowid)
+                                                 c2 s2 (field r2 rowid) (field r2 has-rowid))])
+                           (if (!= (field est err) 0)
+                               (field est err)
+                               (begin
+                                 (with-view ([sc est -> scratch])
+                                   (let ([mat (with-view #:mut ([ksl cand-keys -> slab])
+                                                (bv-cell-materialize! v ksl s1 lslab sc s2))])
+                                     (bv-rowbuf-set! cand-keys oi mat)))
+                                 0)))))
+                     0)])
+              (if (!= rc 0)
+                  (begin (set-field! ctx err-code rc) -1)
+                  (recur (+! oi 1))))
+            0)))))
 
 ;; ============================================================================
 ;; 7. HashJoin Build Helper
@@ -2729,15 +2573,12 @@
                                     [br : u64] [bnc : u64]
                                     [tmp : (Mut BvRowBuf)]) -> Unit
   (let ([base (* br bnc)])
-    (vec-with-slice #:types (BvCell Unit) build-cells
-      (lambda ([ba : (Ref (Slice BvCell bn))] [bn : u64])
-        (when (and (<= base bn) (>= (- bn base) bnc))
-          (with-view #:mut ([tcs tmp -> cells])
-            (vec-with-mut-slice #:types (BvCell Unit) tcs
-              (lambda ([ta : (Mut (Slice BvCell tn))] [tn : u64])
-                (let ([lim (bv-u64-min bnc tn)])
-                  (for-index ([k lim])
-                    (slice-set! ta k (slice-ref ba (+ base k)))))))))))))
+    (let-view ([(ba bn) (vec-slice build-cells)])
+      (when (and (<= base bn) (>= (- bn base) bnc))
+        (with-view #:mut ([(ta tn) tmp -> cells (vec-mut-slice)])
+          (let ([lim (bv-u64-min bnc tn)])
+            (for-index ([k lim])
+              (slice-set! ta k (slice-ref ba (+ base k))))))))))
 
 ;; Emit live combined `(left, right)` where one side is in `probe-row` and the other is row `br` in `build-cells`/`build-slab`.
 (define-fn (bv-hj-emit-match! [build-is-right : bool]
@@ -2755,46 +2596,115 @@
         ;; left = probe-row, right = build[br]
         (begin
           (when (!= keep-left 0)
-            (bv-rowbuf-with-slab #:types (Unit) probe-row
-              (lambda ([psl : (Ref Bytes)])
-                (with-view ([pcs probe-row -> cells])
-                  (vec-with-slice #:types (BvCell Unit) pcs
-                    (lambda ([pa : (Ref (Slice BvCell pn))] [pn : u64])
-                      (let ([lim (bv-u64-min lnc pn)])
-                        (for-index ([k lim])
-                          (when (bv-col-kept? keep-left k)
-                            (bv-cell-copy-into-row! out k (slice-ref pa k) psl))))))))))
+            (let ([psl (bv-rowbuf-slab probe-row)])
+              (with-view ([(pa pn) probe-row -> cells (vec-slice)])
+                (let ([lim (bv-u64-min lnc pn)])
+                  (for-index ([k lim])
+                    (when (bv-col-kept? keep-left k)
+                      (bv-cell-copy-into-row! out k (slice-ref pa k) psl)))))))
           (when (!= keep-right 0)
-            (vec-with-slice #:types (BvCell Unit) build-cells
-              (lambda ([ba : (Ref (Slice BvCell bn))] [bn : u64])
-                (when (and (<= base bn) (>= (- bn base) rnc))
-                  (for-index ([k rnc])
-                    (when (bv-col-kept? keep-right k)
-                      (bv-cell-copy-into-row! out (+ lnc k) (slice-ref ba (+ base k)) build-slab))))))))
+            (let-view ([(ba bn) (vec-slice build-cells)])
+              (when (and (<= base bn) (>= (- bn base) rnc))
+                (for-index ([k rnc])
+                  (when (bv-col-kept? keep-right k)
+                    (bv-cell-copy-into-row! out (+ lnc k) (slice-ref ba (+ base k)) build-slab)))))))
         ;; left = build[br], right = probe-row
         (begin
           (when (!= keep-left 0)
-            (vec-with-slice #:types (BvCell Unit) build-cells
-              (lambda ([ba : (Ref (Slice BvCell bn))] [bn : u64])
-                (when (and (<= base bn) (>= (- bn base) lnc))
-                  (for-index ([k lnc])
-                    (when (bv-col-kept? keep-left k)
-                      (bv-cell-copy-into-row! out k (slice-ref ba (+ base k)) build-slab)))))))
+            (let-view ([(ba bn) (vec-slice build-cells)])
+              (when (and (<= base bn) (>= (- bn base) lnc))
+                (for-index ([k lnc])
+                  (when (bv-col-kept? keep-left k)
+                    (bv-cell-copy-into-row! out k (slice-ref ba (+ base k)) build-slab))))))
           (when (!= keep-right 0)
-            (bv-rowbuf-with-slab #:types (Unit) probe-row
-              (lambda ([psl : (Ref Bytes)])
-                (with-view ([pcs probe-row -> cells])
-                  (vec-with-slice #:types (BvCell Unit) pcs
-                    (lambda ([pa : (Ref (Slice BvCell pn))] [pn : u64])
-                      (let ([lim (bv-u64-min rnc pn)])
-                        (for-index ([k lim])
-                          (when (bv-col-kept? keep-right k)
-                            (bv-cell-copy-into-row! out (+ lnc k) (slice-ref pa k) psl))))))))))))))
+            (let ([psl (bv-rowbuf-slab probe-row)])
+              (with-view ([(pa pn) probe-row -> cells (vec-slice)])
+                (let ([lim (bv-u64-min rnc pn)])
+                  (for-index ([k lim])
+                    (when (bv-col-kept? keep-right k)
+                      (bv-cell-copy-into-row! out (+ lnc k) (slice-ref pa k) psl)))))))))))
 
 (define-struct HjProbeHit #:layout c
   [rc  : i32]
   [h   : u64]
   [bkt : i64])
+
+(define-fn (bv-hj-probe-handle-span! [tm : (Ref BvTableMeta)] [preds : (Ref (Vec BvExprProg))]
+                                     [hda : (Ref (Slice i64 hdn))] [hdn : u64]
+                                     [nxa : (Ref (Slice i64 nxn))] [nxn : u64]
+                                     [ha : (Ref (Slice u64 hn))] [hn : u64]
+                                     [k : i64] [buf : (Ref Bytes)] [off : u64] [len : u64]
+                                     [has-filt : bool] [cmask : u64] [pmask : u64]
+                                     [need-ext : bool] [need-p2 : bool]
+                                     [fpc : u64] [fpn : u8] [fco : u8] [nb : u64]
+                                     [ctx : (Mut BvExecCtx)] [tr : (Mut BvRowBuf)]
+                                     [pr : (Mut BvRowBuf)] [pk : (Mut BvRowBuf)]
+                                     [hit : (Mut HjProbeHit)]) -> bool #:inline always
+  #:requires (and (<= off (field (field buf data) len))
+                  (<= len (- (field (field buf data) len) off)))
+  (set-field! ctx fullscan-steps (+ (field ctx fullscan-steps) 1))
+  (bv-ctx-budget-consume! ctx 1)
+  (let ([drc (if has-filt
+                 (bv-decode-private! tm k buf off len pmask tr)
+                 (bv-decode-private! tm k buf off len pmask pr))])
+    (when (!= drc 0)
+      (set-field! ctx err-code 11)
+      (set-field! hit rc (BV_RC_ERROR))
+      (return #f)))
+  (when has-filt
+    (let ([keep : i32 (with-view ([tcs tr -> cells]) (bv-eval-preds-1! preds ctx tcs buf k #t))])
+      (when (< keep 0) (set-field! hit rc (BV_RC_ERROR)) (return #f))
+      (when (= keep 0)
+        (return (cond
+                  [(bv-ctx-check-interrupt-tick! ctx) (set-field! hit rc (BV_RC_ERROR)) #f]
+                  [(bv-ctx-budget-exhausted? ctx)     (set-field! hit rc (BV_RC_YIELD)) #f]
+                  [else #t])))))
+  (let ([kc (if has-filt (bv-rowbuf-get tr fpc) (bv-rowbuf-get pr fpc))])
+    (when (= (field kc tag) 5)
+      (return (cond
+                [(bv-ctx-check-interrupt-tick! ctx) (set-field! hit rc (BV_RC_ERROR)) #f]
+                [(bv-ctx-budget-exhausted? ctx)     (set-field! hit rc (BV_RC_YIELD)) #f]
+                [else #t])))
+    (let* ([fast-int (and (= (field kc tag) 1) (!= fpn 1))]
+           [h (if fast-int
+                  (bv-hash-mix64 (bitxor #x9E3779B97F4A7C15
+                                         (bv-hash-i64-canonical (field kc ival))))
+                  (let ([kh (with-view #:mut ([sc ctx -> eval-st scratch])
+                              (bytes-clear! sc)
+                              (bv-cell-hash-norm kc fpn fco sc buf buf buf))])
+                    (bv-hash-mix64 (bitxor #x9E3779B97F4A7C15 kh))))]
+           [bkt (if (> nb 0) (bv-mask-idx h nb) 0)]
+           [hd0 (if (< bkt hdn) (slice-ref hda bkt) -1)]
+           [miss (or (< hd0 0)
+                     (let ([u0 (zext u64 hd0)])
+                       (and (< u0 hn) (< u0 nxn)
+                            (!= (slice-ref ha u0) h)
+                            (< (slice-ref nxa u0) 0))))])
+      (when miss
+        (return (cond
+                  [(bv-ctx-check-interrupt-tick! ctx) (set-field! hit rc (BV_RC_ERROR)) #f]
+                  [(bv-ctx-budget-exhausted? ctx)     (set-field! hit rc (BV_RC_YIELD)) #f]
+                  [else #t])))
+      ;; Bucket hit! Finish decoding probe row + save hit info
+      (let ([ok2 (cond
+                   [(or (and has-filt need-ext) need-p2)
+                    (= (bv-decode-private! tm k buf off len cmask pr) 0)]
+                   [has-filt
+                    (bv-emit-cells-only! tr pr) #t]
+                   [else #t])])
+        (unless ok2
+          (set-field! ctx err-code 11)
+          (set-field! hit rc (BV_RC_ERROR))
+          (return #f))
+        (if fast-int
+            (bv-rowbuf-set! pk 0 kc)
+            (begin
+              (bv-rowbuf-reset! pk)
+              (bv-cell-copy-into-row! pk 0 kc buf)))
+        (set-field! hit rc (BV_RC_ROW))
+        (set-field! hit h h)
+        (set-field! hit bkt hd0)
+        #f))))
 
 ;; Fused pinned-leaf probe scan for inner `NHashJoin` over `NTableScan` (1 direct probe key, `!has-proj`, `!has-defaults`).
 ;; Skips NULL keys, empty buckets, and single-entry hash mismatches directly inside the B+Tree leaf loop!
@@ -2804,242 +2714,149 @@
                                     [n : (Mut BvHashJoinState)]
                                     [tx : (Mut TxState)]
                                     [ctx : (Mut BvExecCtx)]) -> i32 #:inline never
-  (cond
-    [(field s eof) (BV_RC_DONE)]
-    [(bv-ctx-check-interrupt-now! ctx) (BV_RC_ERROR)]
-    [(bv-ctx-budget-exhausted? ctx)    (BV_RC_YIELD)]
-    [(not (bv-table-scan-ensure-open! s tx ctx)) (BV_RC_ERROR)]
-    [(field s eof) (BV_RC_DONE)]
-    [else
-     (let* ([has-filt (field s has-filter)]
-            [cmask    (field s col-mask)]
-            [fmask    (field s filter-mask)]
-            [need-ext (!= (bitand cmask (bitnot fmask)) 0)]
-            [fpc      (zext u64 (field n fast-probe-col))]
-            [fpn      (field n fast-probe-norm)]
-            [fco      (field n fast-coll)]
-            [nb       (field n nbuckets)]
-            [one : u64 1]
-            [pmask    (if (< fpc 64) (bitor (if has-filt fmask 0) (shl one fpc)) cmask)]
-            [need-p2  (!= (bitand cmask (bitnot pmask)) 0)]
-            [hit      (HjProbeHit (BV_RC_DONE) 0 -1)])
-       (let ([_got
-              (with-view #:mut ([cr s -> cur] [tr s -> tmp-row]
-                                [pr n -> probe-row] [pk n -> probe-keys])
-                (with-view ([tm s -> tm] [preds s -> preds]
-                            [hd n -> ht-head] [nx n -> ht-next] [hs n -> ht-hashes])
-                  (vec-with-slice #:types (i64 Unit) hd
-                    (lambda ([hda : (Ref (Slice i64 hdn))] [hdn : u64])
-                      (vec-with-slice #:types (i64 Unit) nx
-                        (lambda ([nxa : (Ref (Slice i64 nxn))] [nxn : u64])
-                          (vec-with-slice #:types (u64 Unit) hs
-                            (lambda ([ha : (Ref (Slice u64 hn))] [hn : u64])
-                              (let ([_g2
-                                     (handle
-                                       (tx-table-cursor-scan! cr)
-                                       [(ScanKvSpan k buf off len)
-                                        (set-field! ctx fullscan-steps (+ (field ctx fullscan-steps) 1))
-                                        (bv-ctx-budget-consume! ctx 1)
-                                        (let ([drc (if has-filt
-                                                       (bv-decode-private! tm k buf off len pmask tr)
-                                                       (bv-decode-private! tm k buf off len pmask pr))])
-                                          (if (!= drc 0)
-                                              (begin (set-field! ctx err-code 11) (set-field! hit rc (BV_RC_ERROR)) #f)
-                                              (let ([keep : i32
-                                                     (if has-filt
-                                                         (with-view ([tcs tr -> cells])
-                                                           (bv-eval-preds-1! preds ctx tcs buf k #t))
-                                                         1)])
-                                                (cond
-                                                  [(< keep 0) (set-field! hit rc (BV_RC_ERROR)) #f]
-                                                  [(= keep 0)
-                                                   (cond
-                                                     [(bv-ctx-check-interrupt-tick! ctx) (set-field! hit rc (BV_RC_ERROR)) #f]
-                                                     [(bv-ctx-budget-exhausted? ctx)     (set-field! hit rc (BV_RC_YIELD)) #f]
-                                                     [else #t])]
-                                                  [else
-                                                   (let ([kc (if has-filt (bv-rowbuf-get tr fpc) (bv-rowbuf-get pr fpc))])
-                                                     (if (= (field kc tag) 5)
-                                                         (cond
-                                                           [(bv-ctx-check-interrupt-tick! ctx) (set-field! hit rc (BV_RC_ERROR)) #f]
-                                                           [(bv-ctx-budget-exhausted? ctx)     (set-field! hit rc (BV_RC_YIELD)) #f]
-                                                           [else #t])
-                                                         (let* ([fast-int (and (= (field kc tag) 1) (!= fpn 1))]
-                                                                [h (if fast-int
-                                                                       (bv-hash-mix64 (bitxor #x9E3779B97F4A7C15
-                                                                                              (bv-hash-i64-canonical (field kc ival))))
-                                                                       (let ([kh (with-view #:mut ([est ctx -> eval-st])
-                                                                                   (with-view #:mut ([sc est -> scratch])
-                                                                                     (bytes-clear! sc)
-                                                                                     (bv-cell-hash-norm kc fpn fco sc buf buf buf)))])
-                                                                         (bv-hash-mix64 (bitxor #x9E3779B97F4A7C15 kh))))]
-                                                                [bkt (if (> nb 0) (bv-mask-idx h nb) 0)]
-                                                                [hd0 (if (< bkt hdn) (slice-ref hda bkt) -1)]
-                                                                [miss (or (< hd0 0)
-                                                                          (let ([u0 (zext u64 hd0)])
-                                                                            (and (< u0 hn) (< u0 nxn)
-                                                                                 (!= (slice-ref ha u0) h)
-                                                                                 (< (slice-ref nxa u0) 0))))])
-                                                           (if miss
-                                                               (cond
-                                                                 [(bv-ctx-check-interrupt-tick! ctx) (set-field! hit rc (BV_RC_ERROR)) #f]
-                                                                 [(bv-ctx-budget-exhausted? ctx)     (set-field! hit rc (BV_RC_YIELD)) #f]
-                                                                 [else #t])
-                                                               ;; Bucket hit! Finish decoding probe row + save hit info
-                                                               (let ([ok2 (cond
-                                                                            [(or (and has-filt need-ext) need-p2)
-                                                                             (= (bv-decode-private! tm k buf off len cmask pr) 0)]
-                                                                            [has-filt
-                                                                             (bv-emit-cells-only! tr pr) #t]
-                                                                            [else #t])])
-                                                                 (if (not ok2)
-                                                                     (begin (set-field! ctx err-code 11) (set-field! hit rc (BV_RC_ERROR)) #f)
-                                                                     (begin
-                                                                       (if fast-int
-                                                                           (bv-rowbuf-set! pk 0 kc)
-                                                                           (begin
-                                                                             (bv-rowbuf-reset! pk)
-                                                                             (bv-cell-copy-into-row! pk 0 kc buf)))
-                                                                       (set-field! hit rc (BV_RC_ROW))
-                                                                       (set-field! hit h h)
-                                                                       (set-field! hit bkt hd0)
-                                                                       #f)))))))]))))])])
-                                (void))))))))))])
-         (void))
-       (if (bv-ctx-check-page-err! ctx)
-           (BV_RC_ERROR)
-           (let ([rc (field hit rc)])
-             (cond
-               [(= rc (BV_RC_ROW))
-                (set-field! n has-probe #t)
-                (set-field! n probe-matched #f)
-                (set-field! n has-probe-keys #t)
-                (set-field! n probe-hash (field hit h))
-                (set-field! n bucket-idx (field hit bkt))
-                (bv-ctx-buf-add! ctx 1)
-                (with-view #:mut ([pr n -> probe-row])
-                  (when (bv-rowbuf-has-bytes? pr)
-                    (with-view ([cr s -> cur])
-                      (bv-rowbuf-pin-from-cursor! pr cr (field s scan-id)))))]
-               [(= rc (BV_RC_DONE))
-                (set-field! s eof #t)]
-               [else (void)])
-             rc)))]))
+  (when (field s eof) (return (BV_RC_DONE)))
+  (when (bv-ctx-check-interrupt-now! ctx) (return (BV_RC_ERROR)))
+  (when (bv-ctx-budget-exhausted? ctx) (return (BV_RC_YIELD)))
+  (unless (bv-table-scan-ensure-open! s tx ctx) (return (BV_RC_ERROR)))
+  (when (field s eof) (return (BV_RC_DONE)))
+  (let* ([has-filt (field s has-filter)]
+         [cmask    (field s col-mask)]
+         [fmask    (field s filter-mask)]
+         [need-ext (!= (bitand cmask (bitnot fmask)) 0)]
+         [fpc      (zext u64 (field n fast-probe-col))]
+         [fpn      (field n fast-probe-norm)]
+         [fco      (field n fast-coll)]
+         [nb       (field n nbuckets)]
+         [one : u64 1]
+         [pmask    (if (< fpc 64) (bitor (if has-filt fmask 0) (shl one fpc)) cmask)]
+         [need-p2  (!= (bitand cmask (bitnot pmask)) 0)]
+         [hit      (HjProbeHit (BV_RC_DONE) 0 -1)])
+    (let ([_got
+           (with-view #:mut ([cr s -> cur] [tr s -> tmp-row]
+                             [pr n -> probe-row] [pk n -> probe-keys])
+             (with-view ([tm s -> tm] [preds s -> preds]
+                         [(hda hdn) n -> ht-head (vec-slice)]
+                         [(nxa nxn) n -> ht-next (vec-slice)]
+                         [(ha hn)   n -> ht-hashes (vec-slice)])
+               (handle
+                 (tx-table-cursor-scan! cr)
+                 [(ScanKvSpan k buf off len)
+                  (bv-hj-probe-handle-span! tm preds hda hdn nxa nxn ha hn
+                                            k buf off len has-filt cmask pmask need-ext need-p2
+                                            fpc fpn fco nb ctx tr pr pk hit)])))])
+      (void))
+    (when (bv-ctx-check-page-err! ctx) (return (BV_RC_ERROR)))
+    (let ([rc (field hit rc)])
+      (cond
+        [(= rc (BV_RC_ROW))
+         (set-field! n has-probe #t)
+         (set-field! n probe-matched #f)
+         (set-field! n has-probe-keys #t)
+         (set-field! n probe-hash (field hit h))
+         (set-field! n bucket-idx (field hit bkt))
+         (bv-ctx-buf-add! ctx 1)
+         (with-view #:mut ([pr n -> probe-row])
+           (when (bv-rowbuf-has-bytes? pr)
+             (with-view ([cr s -> cur])
+               (bv-rowbuf-pin-from-cursor! pr cr (field s scan-id)))))]
+        [(= rc (BV_RC_DONE))
+         (set-field! s eof #t)]
+        [else (void)])
+      rc)))
+
+(define-fn (bv-hj-eval-build-key! [n : (Mut BvHashJoinState)] [ctx : (Mut BvExecCtx)]
+                                  [r : u64] [k : u64] [nequi : u64]) -> i32 #:inline always
+  (with-view #:mut ([ksl n -> ht-key-slab] [ks n -> ht-keys])
+    (with-view ([bprogs n -> equi-build-progs] [bsl n -> build-slab] [btmp n -> build-tmp])
+      (if-let ([(Some prog) (vec-get bprogs k)])
+        (let ([ev-rc : i32
+               (with-view #:mut ([est ctx -> eval-st] [stk ctx -> eval-stk array-slice])
+                 (with-view ([ec ctx -> empty-cells] [es ctx -> empty-slab]
+                             [btcs btmp -> cells] [lslab prog -> lit-slab])
+                   (with-view #:mut ([sc est -> scratch]) (bytes-clear! sc))
+                   (let ([v (bv-eval-expr! prog est stk 32 btcs bsl 0 #f ec es 0 #f)])
+                     (if (!= (field est err) 0)
+                         (- 0 (field est err))
+                         (begin
+                           ;; Store materialized key into ht-keys[r*nequi + k]
+                           (let ([mat (with-view ([sc est -> scratch])
+                                        (bv-cell-materialize! v ksl bsl lslab sc es))])
+                             (let ([_ok (vec-set! ks (+ (* r nequi) k) mat)]) (void)))
+                           (if (= (field v tag) 5) 2 1))))))])
+          (if (< ev-rc 0)
+              (begin (set-field! ctx err-code (- 0 ev-rc)) -1)
+              ev-rc))
+        1))))
 
 ;; Build the chained hash table from `n.build-cells[0 .. nrows*bnc)`. Returns 0 on OK, -1 on error.
 (define-fn (bv-hj-build-table! [n : (Mut BvHashJoinState)] [ctx : (Mut BvExecCtx)]) -> i32
   (let* ([nrows (field n build-nrows)]
          [nequi (zext u64 (field n n-equi))]
          [bnc   (zext u64 (if (field n build-is-right) (field n rnc) (field n lnc)))])
-    (if (= nrows 0)
-        0
-        (let* ([nb (loop ([sz : u64 16])
-                     (if (and (< sz (* nrows 2)) (< sz #x10000000))
-                         (recur (* sz 2))
-                         sz))]
-               [mask (- nb 1)]
-               [tot-keys (* nrows nequi)]
-               [head (vec-with-cap #:types (i64) nb)]
-               [nxt  (vec-with-cap #:types (i64) nrows)]
-               [hsh  (vec-with-cap #:types (u64) nrows)]
-               [keys (vec-with-cap #:types (BvCell) tot-keys)])
-          (for-index ([_i nb]) (vec-push! head -1))
-          (for-index ([_i nrows]) (vec-push! nxt -1) (vec-push! hsh 0))
-          (for-index ([_i tot-keys]) (vec-push! keys (bv-cell-null)))
-          (set-field! n ht-head head)
-          (set-field! n ht-next nxt)
-          (set-field! n ht-hashes hsh)
-          (set-field! n ht-keys keys)
-          (set-field! n nbuckets nb)
-          (with-view #:mut ([ksl n -> ht-key-slab]) (bytes-clear! ksl))
-          ;; Insert rows from `nrows - 1` down to `0` so bucket chains preserve original build order!
-          (let ([rc : i32
-                 (loop ([rem : u64 nrows]) #:invariant (<= rem nrows)
-                   (if (> rem 0)
-                       (let ([r (- rem 1)])
-                         (with-view #:mut ([btmp n -> build-tmp])
-                           (with-view ([bcs n -> build-cells])
-                             (bv-hj-load-build-cells! bcs r bnc btmp)))
-                         ;; Evaluate `nequi` build key exprs
-                         (let ([row-ok : i32
-                                (loop ([k : u64 0] [h : u64 #x9E3779B97F4A7C15] [has-null : bool #f])
-                                  #:invariant (<= k nequi)
-                                  (if (< k nequi)
-                                      (let ([kv-rc
-                                             (with-view #:mut ([ksl n -> ht-key-slab]
-                                                               [ks  n -> ht-keys])
-                                               (with-view ([bprogs n -> equi-build-progs]
-                                                           [bsl    n -> build-slab]
-                                                           [btmp   n -> build-tmp])
-                                                 (vec-with-ref #:types (BvExprProg i32) bprogs k
-                                                   (lambda ([prog : (Ref BvExprProg)])
-                                                     (let ([ev-rc : i32
-                                                            (with-view #:mut ([est ctx -> eval-st]
-                                                                              [stk ctx -> eval-stk array-slice])
-                                                              (with-view ([ec    ctx -> empty-cells]
-                                                                          [es    ctx -> empty-slab]
-                                                                          [btcs  btmp -> cells]
-                                                                          [lslab prog -> lit-slab])
-                                                                (with-view #:mut ([sc est -> scratch])
-                                                                  (bytes-clear! sc))
-                                                                (let ([v (bv-eval-expr! prog est stk 32 btcs bsl 0 #f ec es 0 #f)])
-                                                                  (if (!= (field est err) 0)
-                                                                      (- 0 (field est err))
-                                                                      (begin
-                                                                        ;; Store materialized key into ht-keys[r*nequi + k]
-                                                                        (let ([mat (with-view ([sc est -> scratch])
-                                                                                     (bv-cell-materialize! v ksl bsl lslab sc es))])
-                                                                          (let ([_ok (vec-set! ks (+ (* r nequi) k) mat)]) (void)))
-                                                                        (if (= (field v tag) 5) 2 1))))))])
-                                                       (if (< ev-rc 0)
-                                                           (begin (set-field! ctx err-code (- 0 ev-rc)) -1)
-                                                           ev-rc)))
-                                                   1)))])
-                                        (cond
-                                          [(< kv-rc 0) -1]
-                                          [(= kv-rc 2) (recur (+! k 1) h #t)]
-                                          [else
-                                           (let* ([na (with-view ([nb-v n -> equi-norm-build])
-                                                        (vec-with-slice #:types (u8 u8) nb-v
-                                                          (lambda ([s : (Ref (Slice u8 m))] [m : u64])
-                                                            (if (< k m) (slice-ref s k) (trunc u8 0)))))]
-                                                  [co (with-view ([cl-v n -> equi-coll])
-                                                        (vec-with-slice #:types (u8 u8) cl-v
-                                                          (lambda ([s : (Ref (Slice u8 m))] [m : u64])
-                                                            (if (< k m) (slice-ref s k) (trunc u8 0)))))]
-                                                  [kc (with-view ([ks n -> ht-keys])
-                                                        (vec-with-slice #:types (BvCell BvCell) ks
-                                                          (lambda ([s : (Ref (Slice BvCell m))] [m : u64])
-                                                            (let ([idx (+ (* r nequi) k)])
-                                                              (if (< idx m) (slice-ref s idx) (bv-cell-null))))))]
-                                                  [kh (with-view #:mut ([est ctx -> eval-st])
-                                                        (with-view #:mut ([sc est -> scratch])
-                                                          (with-view ([ksl n -> ht-key-slab])
-                                                            (bytes-clear! sc)
-                                                            (bv-cell-hash-norm kc na co sc ksl ksl ksl))))])
-                                             (recur (+! k 1) (bv-hash-mix64 (bitxor h kh)) has-null))]))
-                                      (begin
-                                        (when (and (not has-null) (> nb 0))
-                                          (let ([b (bv-mask-idx h nb)])
-                                            (with-view #:mut ([hs n -> ht-hashes]
-                                                              [nx n -> ht-next]
-                                                              [hd n -> ht-head])
-                                              (vec-with-mut-slice #:types (u64 Unit) hs
-                                                (lambda ([ha : (Mut (Slice u64 hn))] [hn : u64])
-                                                  (when (< r hn) (slice-set! ha r h))))
-                                              (vec-with-mut-slice #:types (i64 Unit) hd
-                                                (lambda ([hda : (Mut (Slice i64 hdn))] [hdn : u64])
-                                                  (vec-with-mut-slice #:types (i64 Unit) nx
-                                                    (lambda ([nxa : (Mut (Slice i64 nxn))] [nxn : u64])
-                                                      (when (and (< b hdn) (< r nxn))
-                                                        (slice-set! nxa r (slice-ref hda b))
-                                                        (slice-set! hda b (sext i64 r))))))))))
-                                        0)))])
-                           (if (< row-ok 0) -1 (recur r))))
-                       0))])
-            (when (= rc 0)
-              (set-field! n ht-valid #t))
-            rc)))))
+    (when (= nrows 0) (return 0))
+    (let* ([nb (loop ([sz : u64 16])
+                 (if (and (< sz (* nrows 2)) (< sz #x10000000))
+                     (recur (* sz 2))
+                     sz))]
+           [tot-keys (* nrows nequi)]
+           [head (vec-with-cap #:types (i64) nb)]
+           [nxt  (vec-with-cap #:types (i64) nrows)]
+           [hsh  (vec-with-cap #:types (u64) nrows)]
+           [keys (vec-with-cap #:types (BvCell) tot-keys)])
+      (for-index ([_i nb]) (vec-push! head -1))
+      (for-index ([_i nrows]) (vec-push! nxt -1) (vec-push! hsh 0))
+      (for-index ([_i tot-keys]) (vec-push! keys (bv-cell-null)))
+      (set-field! n ht-head head)
+      (set-field! n ht-next nxt)
+      (set-field! n ht-hashes hsh)
+      (set-field! n ht-keys keys)
+      (set-field! n nbuckets nb)
+      (with-view #:mut ([ksl n -> ht-key-slab]) (bytes-clear! ksl))
+      ;; Insert rows from `nrows - 1` down to `0` so bucket chains preserve original build order!
+      (let ([rc : i32
+             (loop ([rem : u64 nrows]) #:invariant (<= rem nrows)
+               (if (= rem 0)
+                   0
+                   (let ([r (- rem 1)])
+                     (with-view #:mut ([btmp n -> build-tmp])
+                       (with-view ([bcs n -> build-cells])
+                         (bv-hj-load-build-cells! bcs r bnc btmp)))
+                     ;; Evaluate `nequi` build key exprs
+                     (let ([row-ok : i32
+                            (loop ([k : u64 0] [h : u64 #x9E3779B97F4A7C15] [has-null : bool #f])
+                              #:invariant (<= k nequi)
+                              (if (< k nequi)
+                                  (let ([kv-rc (bv-hj-eval-build-key! n ctx r k nequi)])
+                                    (cond
+                                      [(< kv-rc 0) -1]
+                                      [(= kv-rc 2) (recur (+! k 1) h #t)]
+                                      [else
+                                       (let* ([na (with-view ([nb-v n -> equi-norm-build])
+                                                    (bv-vec-get-or nb-v k (trunc u8 0)))]
+                                              [co (with-view ([cl-v n -> equi-coll])
+                                                    (bv-vec-get-or cl-v k (trunc u8 0)))]
+                                              [kc (with-view ([ks n -> ht-keys])
+                                                    (bv-vec-get-or ks (+ (* r nequi) k) (bv-cell-null)))]
+                                              [kh (with-view #:mut ([sc ctx -> eval-st scratch])
+                                                    (with-view ([ksl n -> ht-key-slab])
+                                                      (bytes-clear! sc)
+                                                      (bv-cell-hash-norm kc na co sc ksl ksl ksl)))])
+                                         (recur (+! k 1) (bv-hash-mix64 (bitxor h kh)) has-null))]))
+                                  (begin
+                                    (when (and (not has-null) (> nb 0))
+                                      (let ([b (bv-mask-idx h nb)])
+                                        (with-view #:mut ([hs n -> ht-hashes] [nx n -> ht-next] [hd n -> ht-head])
+                                          (when-let ([(Some hslot) (vec-get-mut hs r)])
+                                            (mut-set! hslot h))
+                                          (when-let ([(Some hd-slot) (vec-get-mut hd b)])
+                                            (when-let ([(Some nx-slot) (vec-get-mut nx r)])
+                                              (mut-set! nx-slot (deref hd-slot))
+                                              (mut-set! hd-slot (sext i64 r)))))))
+                                    0)))])
+                       (if (< row-ok 0) -1 (recur r))))))])
+        (when (= rc 0)
+          (set-field! n ht-valid #t))
+        rc))))
 
 ;; ============================================================================
 ;; 7b. Fused Pinned-Leaf TableScan Helpers for `NDistinct` & `NTopK`
@@ -3093,6 +2910,194 @@
                (set-field! ctx err-code 1)
                #f])))))
 
+;; Check whether `(out, osl)` with hash `h` already exists in distinct bucket chain.
+(define-fn (bv-distinct-bucket-dup? [out : (Ref BvRowBuf)] [osl : (Ref Bytes)]
+                                    [nc : u64] [nb : u64] [h : u64]
+                                    [hda : (Ref (Slice i64 hdn))] [hdn : u64]
+                                    [nxa : (Ref (Slice i64 nxn))] [nxn : u64]
+                                    [ha : (Ref (Slice u64 hn))] [hn : u64]
+                                    [sc : (Ref (Vec BvCell))] [ss : (Ref Bytes)]
+                                    [cl : (Ref (Vec u8))]) -> bool #:inline always
+  (if (= nb 0)
+      #f
+      (let ([bkt (bv-mask-idx h nb)])
+        (if (>= bkt hdn)
+            #f
+            (loop ([j : i64 (slice-ref hda bkt)])
+              (if (< j 0)
+                  #f
+                  (let ([ju (zext u64 j)])
+                    (if (and (< ju hn) (= (slice-ref ha ju) h)
+                             (bv-rows-equal-colls-slab? out osl sc ss (* ju nc) cl))
+                        #t
+                        (if (< ju nxn)
+                            (recur (slice-ref nxa ju))
+                            #f)))))))))
+
+;; Check whether a 1-column integer row `c0` (`iv1`) with hash `h` already exists in bucket chain.
+(define-fn (bv-distinct-int1-dup? [c0 : BvCell] [iv1 : i64] [coll0 : u8]
+                                  [buf : (Ref Bytes)] [nb : u64] [h : u64]
+                                  [hda : (Ref (Slice i64 hdn))] [hdn : u64]
+                                  [nxa : (Ref (Slice i64 nxn))] [nxn : u64]
+                                  [ha : (Ref (Slice u64 hn))] [hn : u64]
+                                  [sca : (Ref (Slice BvCell scn))] [scn : u64]
+                                  [ss : (Ref Bytes)]) -> bool #:inline always
+  (if (= nb 0)
+      #f
+      (let ([bkt (bv-mask-idx h nb)])
+        (if (>= bkt hdn)
+            #f
+            (loop ([j : i64 (slice-ref hda bkt)])
+              (if (< j 0)
+                  #f
+                  (let ([ju (zext u64 j)])
+                    (if (and (< ju hn) (= (slice-ref ha ju) h) (< ju scn))
+                        (let ([scv (slice-ref sca ju)])
+                          (if (= (field scv tag) 1)
+                              (if (= (field scv ival) iv1)
+                                  #t
+                                  (if (< ju nxn) (recur (slice-ref nxa ju)) #f))
+                              (let ([cb (BvCell (field scv tag) 3 0 0 (field scv num) (field scv off) (field scv len))])
+                                (if (= (bv-cell-cmp c0 cb coll0 buf buf buf ss) 0)
+                                    #t
+                                    (if (< ju nxn) (recur (slice-ref nxa ju)) #f)))))
+                        (if (< ju nxn)
+                            (recur (slice-ref nxa ju))
+                            #f)))))))))
+
+(define-fn (bv-distinct-scan-handle-span! [tm : (Ref BvTableMeta)]
+                                          [preds : (Ref (Vec BvExprProg))]
+                                          [pcols : (Ref (Vec i32))] [pprogs : (Ref (Vec BvExprProg))]
+                                          [k : i64] [buf : (Ref Bytes)] [off : u64] [len : u64]
+                                          [nc : u64] [nb : u64] [dc0 : i32] [coll0 : u8]
+                                          [has-filt : bool] [has-proj : bool] [has-eprj : bool]
+                                          [cmask : u64] [fmask : u64] [need-ext : bool]
+                                          [hda : (Ref (Slice i64 hdn))] [hdn : u64]
+                                          [nxa : (Ref (Slice i64 nxn))] [nxn : u64]
+                                          [ha : (Ref (Slice u64 hn))] [hn : u64]
+                                          [sca : (Ref (Slice BvCell scn))] [scn : u64]
+                                          [sc : (Ref (Vec BvCell))] [ss : (Ref Bytes)] [cl : (Ref (Vec u8))]
+                                          [seen : (Mut (Array u64 32))]
+                                          [ctx : (Mut BvExecCtx)] [tr : (Mut BvRowBuf)]
+                                          [out : (Mut BvRowBuf)] [dres : (Mut DistinctScanRes)]) -> bool #:inline always
+  #:requires (and (<= off (field (field buf data) len))
+                  (<= len (- (field (field buf data) len) off)))
+  (set-field! ctx fullscan-steps (+ (field ctx fullscan-steps) 1))
+  (bv-ctx-budget-consume! ctx 1)
+  (when (and (not has-filt) (not has-proj))
+    ;; Unfiltered, unprojected (`SELECT DISTINCT * FROM t`): decode straight into `out`!
+    (let ([drc (bv-decode-table-row! tm k buf off len cmask #f out)])
+      (when (!= drc 0)
+        (set-field! ctx err-code 11)
+        (set-field! dres rc (BV_RC_ERROR))
+        (return #f))
+      (let* ([h   (bv-row-hash-colls-slab out buf cl)]
+             [dup (bv-distinct-bucket-dup? out buf nc nb h hda hdn nxa nxn ha hn sc ss cl)])
+        (when dup
+          (return (cond
+                    [(bv-ctx-check-interrupt-tick! ctx) (set-field! dres rc (BV_RC_ERROR)) #f]
+                    [(bv-ctx-budget-exhausted? ctx)     (set-field! dres rc (BV_RC_YIELD)) #f]
+                    [else #t])))
+        (set-field! out rowid 0)
+        (set-field! out has-rowid #f)
+        (set-field! dres rc (BV_RC_ROW))
+        (set-field! dres hash h)
+        (return #f))))
+  ;; Decode into `tr` (zero-copy against pinned `buf`)
+  (let ([drc (bv-decode-table-row! tm k buf off len (if has-filt fmask cmask) #f tr)])
+    (when (!= drc 0)
+      (set-field! ctx err-code 11)
+      (set-field! dres rc (BV_RC_ERROR))
+      (return #f)))
+  (when has-filt
+    (let ([keep : i32 (with-view ([tcs tr -> cells]) (bv-eval-preds-1! preds ctx tcs buf k #t))])
+      (when (< keep 0) (set-field! dres rc (BV_RC_ERROR)) (return #f))
+      (when (= keep 0)
+        (return (cond
+                  [(bv-ctx-check-interrupt-tick! ctx) (set-field! dres rc (BV_RC_ERROR)) #f]
+                  [(bv-ctx-budget-exhausted? ctx)     (set-field! dres rc (BV_RC_YIELD)) #f]
+                  [else #t])))))
+  (when (and has-filt need-ext)
+    (when (!= (bv-decode-table-row! tm k buf off len cmask #f tr) 0)
+      (set-field! ctx err-code 11)
+      (set-field! dres rc (BV_RC_ERROR))
+      (return #f)))
+  (let* ([c0 (cond
+               [(and (= nc 1) (>= dc0 0)) (bv-rowbuf-get tr (zext u64 dc0))]
+               [(and (= nc 1) (= dc0 -2)) (bv-cell-int k)]
+               [(and (= nc 1) has-eprj)
+                (if-let ([(Some prog) (vec-get pprogs 0)])
+                  (with-view #:mut ([est ctx -> eval-st] [stk ctx -> eval-stk array-slice])
+                    (with-view ([ec ctx -> empty-cells] [es ctx -> empty-slab] [tcs tr -> cells])
+                      (let ([v (bv-eval-expr! prog est stk 32 tcs buf k #t ec es 0 #f)])
+                        (when (!= (field est err) 0)
+                          (set-field! ctx err-code (field est err)))
+                        v)))
+                  (bv-cell-null))]
+               [else (bv-cell-null)])]
+         [eval-err (!= (field ctx err-code) 0)]
+         [int1?    (and (not eval-err) (= nc 1) (= (field c0 tag) 1))])
+    (when eval-err
+      (set-field! dres rc (BV_RC_ERROR))
+      (return #f))
+    (when int1?
+      ;; Duplicate small integer keys need no hash or bucket traversal.
+      (let* ([iv1  (field c0 ival)]
+             [key  (sext u64 (+ iv1 1024))]
+             [word (shr key 6)]
+             [bit : u64 (shl 1 (bitand key 63))]
+             [hit  (and (< word 32) (!= (bitand (array-ref seen word) bit) 0))]
+             [h    (if hit 0 (bv-hash-mix64 (bitxor #x243F6A8885A308D3 (bv-hash-i64-canonical iv1))))]
+             [dup  (or hit (bv-distinct-int1-dup? c0 iv1 coll0 buf nb h hda hdn nxa nxn ha hn sca scn ss))])
+        (when dup
+          (return (cond
+                    [(bv-ctx-check-interrupt-tick! ctx) (set-field! dres rc (BV_RC_ERROR)) #f]
+                    [(bv-ctx-budget-exhausted? ctx)     (set-field! dres rc (BV_RC_YIELD)) #f]
+                    [else #t])))
+        (when (< word 32)
+          (array-set! seen word (bitor (array-ref seen word) bit)))
+        (set-field! out uses-pinned #f)
+        (set-field! out rowid 0)
+        (set-field! out has-rowid #f)
+        (bv-rowbuf-set! out 0 c0)
+        (set-field! dres rc (BV_RC_ROW))
+        (set-field! dres hash h)
+        (return #f)))
+    (when has-eprj
+      ;; General expression projection inside pinned leaf!
+      (when (!= (bv-eval-project-slab! pcols pprogs #f ctx tr buf out) 0)
+        (set-field! dres rc (BV_RC_ERROR))
+        (return #f))
+      (let* ([h   (with-view ([osl out -> slab]) (bv-row-hash-colls-slab out osl cl))]
+             [dup (with-view ([osl out -> slab])
+                    (bv-distinct-bucket-dup? out osl nc nb h hda hdn nxa nxn ha hn sc ss cl))])
+        (when dup
+          (return (cond
+                    [(bv-ctx-check-interrupt-tick! ctx) (set-field! dres rc (BV_RC_ERROR)) #f]
+                    [(bv-ctx-budget-exhausted? ctx)     (set-field! dres rc (BV_RC_YIELD)) #f]
+                    [else #t])))
+        (set-field! out rowid 0)
+        (set-field! out has-rowid #f)
+        (set-field! dres rc (BV_RC_ROW))
+        (set-field! dres hash h)
+        (return #f)))
+    ;; General direct multi-col / TEXT / BLOB / REAL / NULL path (0-copy on `buf`!)
+    (if has-proj
+        (bv-emit-direct-proj-cells-only! pcols tr out)
+        (bv-emit-cells-only! tr out))
+    (let* ([h   (bv-row-hash-colls-slab out buf cl)]
+           [dup (bv-distinct-bucket-dup? out buf nc nb h hda hdn nxa nxn ha hn sc ss cl)])
+      (when dup
+        (return (cond
+                  [(bv-ctx-check-interrupt-tick! ctx) (set-field! dres rc (BV_RC_ERROR)) #f]
+                  [(bv-ctx-budget-exhausted? ctx)     (set-field! dres rc (BV_RC_YIELD)) #f]
+                  [else #t])))
+      (set-field! out rowid 0)
+      (set-field! out has-rowid #f)
+      (set-field! dres rc (BV_RC_ROW))
+      (set-field! dres hash h)
+      #f)))
+
 ;; Fused pinned-leaf `NDistinct` over `NTableScan` (`!has-defaults && !has-expr-proj`):
 ;; Stays inside `BLeaf` loop across ALL duplicate rows (zero cursor re-entry, zero copies!).
 ;; Returns `DistinctScanRes(BV_RC_ROW, hash)` with projected row in `out` when a NEW row is found.
@@ -3104,247 +3109,53 @@
                                     [seen : (Mut (Array u64 32))]
                                     [tx : (Mut TxState)] [ctx : (Mut BvExecCtx)]
                                     [out : (Mut BvRowBuf)]) -> DistinctScanRes
-  (cond
-    [(field s eof) (DistinctScanRes (BV_RC_DONE) 0)]
-    [(bv-ctx-check-interrupt-now! ctx) (DistinctScanRes (BV_RC_ERROR) 0)]
-    [(bv-ctx-budget-exhausted? ctx)    (DistinctScanRes (BV_RC_YIELD) 0)]
-    [(not (bv-table-scan-ensure-open! s tx ctx)) (DistinctScanRes (BV_RC_ERROR) 0)]
-    [(field s eof) (DistinctScanRes (BV_RC_DONE) 0)]
-    [else
-     (let* ([has-filt (field s has-filter)]
-            [has-proj (field s has-proj)]
-            [has-eprj (field s has-expr-proj)]
-            [cmask    (field s col-mask)]
-            [fmask    (field s filter-mask)]
-            [need-ext (!= (bitand cmask (bitnot fmask)) 0)]
-            [dc0 : i32 (if (= nc 1)
-                           (if has-proj
-                               (with-view ([pcols s -> proj-cols])
-                                 (vec-with-slice #:types (i32 i32) pcols
-                                   (lambda ([ps : (Ref (Slice i32 pn))] [pn : u64])
-                                     (if (> pn 0) (slice-ref ps 0) -1))))
-                               0)
-                           -1)]
-            [coll0 : u8 (vec-with-slice #:types (u8 u8) cl
-                          (lambda ([ca : (Ref (Slice u8 cn))] [cn : u64])
-                            (if (> cn 0) (slice-ref ca 0) (trunc u8 0))))]
-            [dres     (DistinctScanRes (BV_RC_DONE) 0)])
-       (let ([_got
-              (with-view #:mut ([cr s -> cur] [tr s -> tmp-row])
-                (with-view ([tm s -> tm] [preds s -> preds] [pcols s -> proj-cols] [pprogs s -> proj-progs])
-                  (vec-with-slice #:types (i64 Unit) hd
-                    (lambda ([hda : (Ref (Slice i64 hdn))] [hdn : u64])
-                      (vec-with-slice #:types (i64 Unit) nx
-                        (lambda ([nxa : (Ref (Slice i64 nxn))] [nxn : u64])
-                          (vec-with-slice #:types (u64 Unit) hs
-                            (lambda ([ha : (Ref (Slice u64 hn))] [hn : u64])
-                              (vec-with-slice #:types (BvCell Unit) sc
-                                (lambda ([sca : (Ref (Slice BvCell scn))] [scn : u64])
-                  (let ([_g2
-                         (handle
-                           (tx-table-cursor-scan! cr)
-                           [(ScanKvSpan k buf off len)
-                            (set-field! ctx fullscan-steps (+ (field ctx fullscan-steps) 1))
-                            (bv-ctx-budget-consume! ctx 1)
-                            (let ([dmask (if has-filt fmask cmask)])
-                              (if (or has-filt has-proj)
-                                  ;; Decode into `tr` (zero-copy against pinned `buf`)
-                                  (let ([drc (bv-decode-table-row! tm k buf off len dmask #f tr)])
-                                    (if (!= drc 0)
-                                        (begin (set-field! ctx err-code 11) (set-field! dres rc (BV_RC_ERROR)) #f)
-                                        (let ([keep : i32 (if has-filt
-                                                              (with-view ([tcs tr -> cells])
-                                                                (bv-eval-preds-1! preds ctx tcs buf k #t))
-                                                              1)])
-                                          (cond
-                                            [(< keep 0) (set-field! dres rc (BV_RC_ERROR)) #f]
-                                            [(= keep 0)
-                                             (cond
-                                               [(bv-ctx-check-interrupt-tick! ctx) (set-field! dres rc (BV_RC_ERROR)) #f]
-                                               [(bv-ctx-budget-exhausted? ctx)     (set-field! dres rc (BV_RC_YIELD)) #f]
-                                               [else #t])]
-                                            [else
-                                             (let ([ok2 (if (and has-filt need-ext)
-                                                            (= (bv-decode-table-row! tm k buf off len cmask #f tr) 0)
-                                                            #t)])
-                                               (if (not ok2)
-                                                   (begin (set-field! ctx err-code 11) (set-field! dres rc (BV_RC_ERROR)) #f)
-                                                   (let* ([c0    (cond
-                                                                   [(and (= nc 1) (>= dc0 0)) (bv-rowbuf-get tr (zext u64 dc0))]
-                                                                   [(and (= nc 1) (= dc0 -2)) (bv-cell-int k)]
-                                                                   [(and (= nc 1) has-eprj)
-                                                                    (vec-with-ref #:types (BvExprProg BvCell) pprogs 0
-                                                                      (lambda ([prog : (Ref BvExprProg)])
-                                                                        (with-view #:mut ([est ctx -> eval-st]
-                                                                                          [stk ctx -> eval-stk array-slice])
-                                                                          (with-view ([ec ctx -> empty-cells] [es ctx -> empty-slab] [tcs tr -> cells])
-                                                                            (let ([v (bv-eval-expr! prog est stk 32 tcs buf k #t ec es 0 #f)])
-                                                                              (when (!= (field est err) 0)
-                                                                                (set-field! ctx err-code (field est err)))
-                                                                              v))))
-                                                                      (bv-cell-null))]
-                                                                   [else (bv-cell-null)])]
-                                                          [eval-err (!= (field ctx err-code) 0)]
-                                                          [int1? (and (not eval-err) (= nc 1) (= (field c0 tag) 1))])
-                                                     (cond
-                                                       [eval-err
-                                                        (set-field! dres rc (BV_RC_ERROR))
-                                                        #f]
-                                                       [int1?
-                                                        ;; Duplicate small integer keys need no hash or bucket traversal.
-                                                        (let* ([iv1 (field c0 ival)]
-                                                               [key (sext u64 (+ iv1 1024))]
-                                                               [word (shr key 6)]
-                                                               [bit : u64 (shl 1 (bitand key 63))]
-                                                               [hit (and (< word 32) (!= (bitand (array-ref seen word) bit) 0))]
-                                                               [h   (if hit 0 (bv-hash-mix64 (bitxor #x243F6A8885A308D3 (bv-hash-i64-canonical iv1))))]
-                                                               [dup (if (or hit (= nb 0))
-                                                                        hit
-                                                                        (let ([bkt (bv-mask-idx h nb)])
-                                                                          (if (>= bkt hdn)
-                                                                              #f
-                                                                              (loop ([j : i64 (slice-ref hda bkt)])
-                                                                                (if (< j 0)
-                                                                                    #f
-                                                                                    (let ([ju (zext u64 j)])
-                                                                                      (if (and (< ju hn) (= (slice-ref ha ju) h) (< ju scn))
-                                                                                          (let ([scv (slice-ref sca ju)])
-                                                                                            (if (= (field scv tag) 1)
-                                                                                                (if (= (field scv ival) iv1)
-                                                                                                    #t
-                                                                                                    (if (< ju nxn) (recur (slice-ref nxa ju)) #f))
-                                                                                                (let ([cb (BvCell (field scv tag) 3 0 0 (field scv num) (field scv off) (field scv len))])
-                                                                                                  (if (= (bv-cell-cmp c0 cb coll0 buf buf buf ss) 0)
-                                                                                                      #t
-                                                                                                      (if (< ju nxn) (recur (slice-ref nxa ju)) #f)))))
-                                                                                          (if (< ju nxn)
-                                                                                              (recur (slice-ref nxa ju))
-                                                                                              #f))))))))])
-                                                          (if dup
-                                                              (cond
-                                                                [(bv-ctx-check-interrupt-tick! ctx) (set-field! dres rc (BV_RC_ERROR)) #f]
-                                                                [(bv-ctx-budget-exhausted? ctx)     (set-field! dres rc (BV_RC_YIELD)) #f]
-                                                                [else #t])
-                                                              (begin
-                                                                (when (< word 32)
-                                                                  (array-set! seen word (bitor (array-ref seen word) bit)))
-                                                                (set-field! out uses-pinned #f)
-                                                                (set-field! out rowid 0)
-                                                                (set-field! out has-rowid #f)
-                                                                (bv-rowbuf-set! out 0 c0)
-                                                                (set-field! dres rc (BV_RC_ROW))
-                                                                (set-field! dres hash h)
-                                                                #f)))]
-                                                       [has-eprj
-                                                        ;; General expression projection inside pinned leaf!
-                                                        (let ([prc (bv-eval-project-slab! pcols pprogs #f ctx tr buf out)])
-                                                          (if (!= prc 0)
-                                                              (begin (set-field! dres rc (BV_RC_ERROR)) #f)
-                                                              (let* ([h   (with-view ([osl out -> slab]) (bv-row-hash-colls-slab out osl cl))]
-                                                                     [dup (if (= nb 0)
-                                                                              #f
-                                                                              (let ([bkt (bv-mask-idx h nb)])
-                                                                                (if (>= bkt hdn)
-                                                                                    #f
-                                                                                    (with-view ([osl out -> slab])
-                                                                                      (loop ([j : i64 (slice-ref hda bkt)])
-                                                                                        (if (< j 0)
-                                                                                            #f
-                                                                                            (let ([ju (zext u64 j)])
-                                                                                              (if (and (< ju hn) (= (slice-ref ha ju) h)
-                                                                                                       (bv-rows-equal-colls-slab? out osl sc ss (* ju nc) cl))
-                                                                                                  #t
-                                                                                                  (if (< ju nxn)
-                                                                                                      (recur (slice-ref nxa ju))
-                                                                                                      #f)))))))))])
-                                                                (if dup
-                                                                    (cond
-                                                                      [(bv-ctx-check-interrupt-tick! ctx) (set-field! dres rc (BV_RC_ERROR)) #f]
-                                                                      [(bv-ctx-budget-exhausted? ctx)     (set-field! dres rc (BV_RC_YIELD)) #f]
-                                                                      [else #t])
-                                                                    (begin
-                                                                      (set-field! out rowid 0)
-                                                                      (set-field! out has-rowid #f)
-                                                                      (set-field! dres rc (BV_RC_ROW))
-                                                                      (set-field! dres hash h)
-                                                                      #f)))))]
-                                                       [else
-                                                        ;; General direct multi-col / TEXT / BLOB / REAL / NULL path (0-copy on `buf`!)
-                                                        (if has-proj
-                                                            (bv-emit-direct-proj-cells-only! pcols tr out)
-                                                            (bv-emit-cells-only! tr out))
-                                                        (let* ([h   (bv-row-hash-colls-slab out buf cl)]
-                                                               [dup (if (= nb 0)
-                                                                        #f
-                                                                        (let ([bkt (bv-mask-idx h nb)])
-                                                                          (if (>= bkt hdn)
-                                                                              #f
-                                                                              (loop ([j : i64 (slice-ref hda bkt)])
-                                                                                (if (< j 0)
-                                                                                    #f
-                                                                                    (let ([ju (zext u64 j)])
-                                                                                      (if (and (< ju hn) (= (slice-ref ha ju) h)
-                                                                                               (bv-rows-equal-colls-slab? out buf sc ss (* ju nc) cl))
-                                                                                          #t
-                                                                                          (if (< ju nxn)
-                                                                                              (recur (slice-ref nxa ju))
-                                                                                              #f))))))))])
-                                                          (if dup
-                                                              (cond
-                                                                [(bv-ctx-check-interrupt-tick! ctx) (set-field! dres rc (BV_RC_ERROR)) #f]
-                                                                [(bv-ctx-budget-exhausted? ctx)     (set-field! dres rc (BV_RC_YIELD)) #f]
-                                                                [else #t])
-                                                              (begin
-                                                                (set-field! out rowid 0)
-                                                                (set-field! out has-rowid #f)
-                                                                (set-field! dres rc (BV_RC_ROW))
-                                                                (set-field! dres hash h)
-                                                                #f)))]))))]))))
-                                  ;; Unfiltered, unprojected (`SELECT DISTINCT * FROM t`): decode straight into `out`!
-                                  (let ([drc (bv-decode-table-row! tm k buf off len cmask #f out)])
-                                    (if (!= drc 0)
-                                        (begin (set-field! ctx err-code 11) (set-field! dres rc (BV_RC_ERROR)) #f)
-                                        (let* ([h   (bv-row-hash-colls-slab out buf cl)]
-                                               [dup (if (= nb 0)
-                                                        #f
-                                                        (let ([bkt (bv-mask-idx h nb)])
-                                                          (if (>= bkt hdn)
-                                                              #f
-                                                              (loop ([j : i64 (slice-ref hda bkt)])
-                                                                (if (< j 0)
-                                                                    #f
-                                                                    (let ([ju (zext u64 j)])
-                                                                      (if (and (< ju hn) (= (slice-ref ha ju) h)
-                                                                               (bv-rows-equal-colls-slab? out buf sc ss (* ju nc) cl))
-                                                                          #t
-                                                                          (if (< ju nxn)
-                                                                              (recur (slice-ref nxa ju))
-                                                                              #f))))))))])
-                                          (if dup
-                                              (cond
-                                                [(bv-ctx-check-interrupt-tick! ctx) (set-field! dres rc (BV_RC_ERROR)) #f]
-                                                [(bv-ctx-budget-exhausted? ctx)     (set-field! dres rc (BV_RC_YIELD)) #f]
-                                                [else #t])
-                                              (begin
-                                                (set-field! out rowid 0)
-                                                (set-field! out has-rowid #f)
-                                                (set-field! dres rc (BV_RC_ROW))
-                                                (set-field! dres hash h)
-                                                #f)))))))])])
-                    (void))))))))))))])
-         (void))
-       (if (bv-ctx-check-page-err! ctx)
-           (DistinctScanRes (BV_RC_ERROR) 0)
-           (let ([rc (field dres rc)])
-             (cond
-               [(= rc (BV_RC_ROW))
-                (when (and (not has-eprj) (bv-rowbuf-has-bytes? out))
-                  (with-view ([cr s -> cur])
-                    (bv-rowbuf-pin-from-cursor! out cr (field s scan-id))))]
-               [(= rc (BV_RC_DONE))
-                (set-field! s eof #t)]
-               [else (void)])
-             dres)))]))
+  (when (field s eof) (return (DistinctScanRes (BV_RC_DONE) 0)))
+  (when (bv-ctx-check-interrupt-now! ctx) (return (DistinctScanRes (BV_RC_ERROR) 0)))
+  (when (bv-ctx-budget-exhausted? ctx) (return (DistinctScanRes (BV_RC_YIELD) 0)))
+  (unless (bv-table-scan-ensure-open! s tx ctx) (return (DistinctScanRes (BV_RC_ERROR) 0)))
+  (when (field s eof) (return (DistinctScanRes (BV_RC_DONE) 0)))
+  (let* ([has-filt (field s has-filter)]
+         [has-proj (field s has-proj)]
+         [has-eprj (field s has-expr-proj)]
+         [cmask    (field s col-mask)]
+         [fmask    (field s filter-mask)]
+         [need-ext (!= (bitand cmask (bitnot fmask)) 0)]
+         [dc0 : i32 (if (= nc 1)
+                        (if has-proj
+                            (with-view ([pcols s -> proj-cols])
+                              (bv-vec-get-or pcols 0 -1))
+                            0)
+                        -1)]
+         [coll0 : u8 (bv-vec-get-or cl 0 (trunc u8 0))]
+         [dres     (DistinctScanRes (BV_RC_DONE) 0)])
+    (let ([_got
+           (with-view #:mut ([cr s -> cur] [tr s -> tmp-row])
+             (with-view ([tm s -> tm] [preds s -> preds] [pcols s -> proj-cols] [pprogs s -> proj-progs])
+               (let-view ([(hda hdn) (vec-slice hd)]
+                          [(nxa nxn) (vec-slice nx)]
+                          [(ha hn)   (vec-slice hs)]
+                          [(sca scn) (vec-slice sc)])
+                 (handle
+                   (tx-table-cursor-scan! cr)
+                   [(ScanKvSpan k buf off len)
+                    (bv-distinct-scan-handle-span! tm preds pcols pprogs k buf off len
+                                                   nc nb dc0 coll0 has-filt has-proj has-eprj
+                                                   cmask fmask need-ext
+                                                   hda hdn nxa nxn ha hn sca scn sc ss cl
+                                                   seen ctx tr out dres)]))))])
+      (void))
+    (when (bv-ctx-check-page-err! ctx)
+      (return (DistinctScanRes (BV_RC_ERROR) 0)))
+    (let ([rc (field dres rc)])
+      (cond
+        [(= rc (BV_RC_ROW))
+         (when (and (not has-eprj) (bv-rowbuf-has-bytes? out))
+           (with-view ([cr s -> cur])
+             (bv-rowbuf-pin-from-cursor! out cr (field s scan-id))))]
+        [(= rc (BV_RC_DONE))
+         (set-field! s eof #t)]
+        [else (void)])
+      dres)))
 
 ;; Fused pinned-leaf `NTopK` build loop over `NTableScan` (`!has-proj && !has-defaults && fast-key-col >= 0`):
 ;; Decodes ONLY `(filter_mask | (1 << fast_key_col))` zero-copy against pinned `BLeaf.payload` and compares
@@ -3433,13 +3244,10 @@
                                                       [else #t]))))))
                                       ;; Heap FULL -> inline 1-key compare directly on pinned `buf`!
                                       (let ([better
-                                             (vec-with-ref #:types (BvTopKEntry bool) hp 0
-                                               (lambda ([top : (Ref BvTopKEntry)])
-                                                 (with-view ([tkc top -> key-cells] [tks top -> key-slab])
-                                                   (let ([vb (vec-with-slice #:types (BvCell BvCell) tkc
-                                                               (lambda ([sa : (Ref (Slice BvCell m))] [m : u64])
-                                                                 (if (> m 0) (slice-ref sa 0) (bv-cell-null))))])
-                                                     (bv-topk-better-1key? va buf vb tks fdesc fnord fcoll))))
+                                             (if-let ([(Some top) (vec-get hp 0)])
+                                               (with-view ([tkc top -> key-cells] [tks top -> key-slab])
+                                                 (let ([vb (bv-vec-get-or tkc 0 (bv-cell-null))])
+                                                   (bv-topk-better-1key? va buf vb tks fdesc fnord fcoll)))
                                                #f)])
                                         (if (not better)
                                             (cond
@@ -3460,15 +3268,12 @@
                                                         (begin
                                                           (bv-rowbuf-reset! ck)
                                                           (bv-cell-copy-into-row! ck 0 va buf)
-                                                          (let ([_ok (vec-with-mut #:types (BvTopKEntry i32) hp 0
-                                                                       (lambda ([top : (Mut BvTopKEntry)])
-                                                                         (if hpj
-                                                                             (with-view ([psl prow -> slab])
-                                                                               (bv-topk-overwrite-entry-slab! top prow psl ck orig))
-                                                                             (bv-topk-overwrite-entry-slab! top cr buf ck orig))
-                                                                         0)
-                                                                       0)])
-                                                            (bv-topk-sift-down! hp hlen 0 od on oc nob))
+                                                          (when-let ([(Some top) (vec-get-mut hp 0)])
+                                                            (if hpj
+                                                                (with-view ([psl prow -> slab])
+                                                                  (bv-topk-overwrite-entry-slab! top prow psl ck orig))
+                                                                (bv-topk-overwrite-entry-slab! top cr buf ck orig)))
+                                                          (bv-topk-sift-down! hp hlen 0 od on oc nob)
                                                           (cond
                                                             [(bv-ctx-check-interrupt-tick! ctx) (set-field! acc rc (BV_RC_ERROR)) #f]
                                                             [(bv-ctx-budget-exhausted? ctx)     (set-field! acc rc (BV_RC_YIELD)) #f]
@@ -3573,23 +3378,19 @@
 (define-fn (bv-agg-rehash! [n : (Mut BvAggState)] [new-nb : u64]) -> Unit
   #:requires (> new-nb 0)
   (let ([ng (field n n-groups)])
-    (with-view #:mut ([hd n -> head] [nx n -> next])
-      (with-view ([hs n -> hashes])
-        (vec-clear! hd)
-        (for-index ([_i new-nb]) (vec-push! hd -1))
-        (vec-with-slice #:types (u64 Unit) hs
-          (lambda ([ha : (Ref (Slice u64 hn))] [hn : u64])
-            (vec-with-mut-slice #:types (i64 Unit) hd
-              (lambda ([hda : (Mut (Slice i64 hdn))] [hdn : u64])
-                (vec-with-mut-slice #:types (i64 Unit) nx
-                  (lambda ([nxa : (Mut (Slice i64 nxn))] [nxn : u64])
-                    (let* ([lim0 (bv-u64-min ng hn)]
-                           [lim  (bv-u64-min lim0 nxn)])
-                      (for-index ([g lim])
-                        (let ([b (bv-mask-idx (slice-ref ha g) new-nb)])
-                          (when (< b hdn)
-                            (slice-set! nxa g (slice-ref hda b))
-                            (slice-set! hda b (sext i64 g))))))))))))))
+    (with-view #:mut ([hd n -> head])
+      (vec-clear! hd)
+      (for-index ([_i new-nb]) (vec-push! hd -1)))
+    (with-view #:mut ([(hda hdn) n -> head (vec-mut-slice)]
+                      [(nxa nxn) n -> next (vec-mut-slice)])
+      (with-view ([(ha hn) n -> hashes (vec-slice)])
+        (let* ([lim0 (bv-u64-min ng hn)]
+               [lim  (bv-u64-min lim0 nxn)])
+          (for-index ([g lim])
+            (let ([b (bv-mask-idx (slice-ref ha g) new-nb)])
+              (when (< b hdn)
+                (slice-set! nxa g (slice-ref hda b))
+                (slice-set! hda b (sext i64 g))))))))
     (set-field! n nbuckets new-nb)))
 
 ;; Ingest row `cr` (whose TEXT/BLOB slab is `csl`) into `BvAggState`.
@@ -3612,16 +3413,14 @@
                      (for-index ([_a na]) (vec-push! slots (bv-agg-slot-new))))
                    (when nrep
                      (with-view #:mut ([rc n -> grp-rep-cells] [gs n -> grp-slab])
-                       (with-view ([ccs cr -> cells])
-                         (vec-with-slice #:types (BvCell Unit) ccs
-                           (lambda ([ca : (Ref (Slice BvCell cn))] [cn : u64])
-                             (let ([lim (bv-u64-min cnc cn)])
-                               (for-index ([k lim])
-                                 (let ([c (slice-ref ca k)])
-                                   (if (or (= (field c tag) 3) (= (field c tag) 4))
-                                       (let ([noff (bytes-append-sub-nul! gs csl (field c off) (field c len))])
-                                         (vec-push! rc (BvCell (field c tag) 0 0 0 (BvNum #:ival 0) noff (field c len))))
-                                       (vec-push! rc c))))))))))
+                       (with-view ([(ca cn) cr -> cells (vec-slice)])
+                         (let ([lim (bv-u64-min cnc cn)])
+                           (for-index ([k lim])
+                             (let ([c (slice-ref ca k)])
+                               (if (or (= (field c tag) 3) (= (field c tag) 4))
+                                   (let ([noff (bytes-append-sub-nul! gs csl (field c off) (field c len))])
+                                     (vec-push! rc (BvCell (field c tag) 0 0 0 (BvNum #:ival 0) noff (field c len))))
+                                   (vec-push! rc c))))))))
                    (set-field! n n-groups 1)
                    (bv-ctx-buf-add! ctx 1))
                  0)
@@ -3640,18 +3439,16 @@
                                   (let ([erc
                                          (with-view #:mut ([kt n -> key-tmp])
                                            (with-view ([gprogs n -> group-progs])
-                                             (vec-with-ref #:types (BvExprProg i32) gprogs g
-                                               (lambda ([prog : (Ref BvExprProg)])
-                                                 (let ([v (bv-eval-one-1-slab! prog ctx cr csl)])
-                                                   (if (!= (field ctx err-code) 0)
-                                                       -1
-                                                       (begin
-                                                         (let ([mat (with-view ([lsl prog -> lit-slab] [est ctx -> eval-st])
-                                                                      (with-view ([sc est -> scratch])
-                                                                        (with-view #:mut ([ksl kt -> slab])
-                                                                          (bv-cell-materialize! v ksl csl lsl sc csl))))])
-                                                           (bv-rowbuf-set! kt g mat))
-                                                         0))))
+                                             (if-let ([(Some prog) (vec-get gprogs g)])
+                                               (let ([v (bv-eval-one-1-slab! prog ctx cr csl)])
+                                                 (if (!= (field ctx err-code) 0)
+                                                     -1
+                                                     (begin
+                                                       (let ([mat (with-view ([lsl prog -> lit-slab] [sc ctx -> eval-st scratch])
+                                                                    (with-view #:mut ([ksl kt -> slab])
+                                                                      (bv-cell-materialize! v ksl csl lsl sc csl)))])
+                                                         (bv-rowbuf-set! kt g mat))
+                                                       0)))
                                                0)))])
                                     (if (!= erc 0) -1 (recur (+! g 1))))
                                   0))))])
@@ -3664,27 +3461,23 @@
                                    (if (= nb 0)
                                        -1
                                        (let ([bkt (bv-mask-idx h nb)])
-                                         (with-view ([hd n -> head] [nx n -> next] [hs n -> hashes]
+                                         (with-view ([(hda hdn) n -> head (vec-slice)]
+                                                     [(nxa nxn) n -> next (vec-slice)]
+                                                     [(ha hn)   n -> hashes (vec-slice)]
                                                      [gkc n -> grp-key-cells] [gs n -> grp-slab]
                                                      [cl n -> group-colls] [kt n -> key-tmp])
-                                           (vec-with-slice #:types (i64 i64) hd
-                                             (lambda ([hda : (Ref (Slice i64 hdn))] [hdn : u64])
-                                               (vec-with-slice #:types (i64 i64) nx
-                                                 (lambda ([nxa : (Ref (Slice i64 nxn))] [nxn : u64])
-                                                   (vec-with-slice #:types (u64 i64) hs
-                                                     (lambda ([ha : (Ref (Slice u64 hn))] [hn : u64])
-                                                       (if (>= bkt hdn)
-                                                           -1
-                                                           (loop ([j : i64 (slice-ref hda bkt)])
-                                                             (if (< j 0)
-                                                                 -1
-                                                                 (let ([ju (zext u64 j)])
-                                                                   (if (and (< ju hn) (= (slice-ref ha ju) h)
-                                                                            (bv-rows-equal-colls? kt gkc gs (* ju ng) cl))
-                                                                       j
-                                                                       (if (< ju nxn)
-                                                                           (recur (slice-ref nxa ju))
-                                                                           -1)))))))))))))))])
+                                           (if (>= bkt hdn)
+                                               -1
+                                               (loop ([j : i64 (slice-ref hda bkt)])
+                                                 (if (< j 0)
+                                                     -1
+                                                     (let ([ju (zext u64 j)])
+                                                       (if (and (< ju hn) (= (slice-ref ha ju) h)
+                                                                (bv-rows-equal-colls? kt gkc gs (* ju ng) cl))
+                                                           j
+                                                           (if (< ju nxn)
+                                                               (recur (slice-ref nxa ju))
+                                                               -1)))))))))])
                        (if (>= found 0)
                            found
                            (begin
@@ -3704,37 +3497,30 @@
                                (with-view #:mut ([gkc n -> grp-key-cells] [gs n -> grp-slab]
                                                  [rc n -> grp-rep-cells] [slots n -> agg-slots]
                                                  [hs n -> hashes] [nx n -> next] [hd n -> head])
-                                 (with-view ([kt n -> key-tmp])
-                                   (with-view ([kcs kt -> cells] [ksl kt -> slab])
-                                     (vec-with-slice #:types (BvCell Unit) kcs
-                                       (lambda ([ka : (Ref (Slice BvCell kn))] [kn : u64])
-                                         (let ([lim (bv-u64-min ng kn)])
-                                           (for-index ([k lim])
-                                             (let ([c (slice-ref ka k)])
-                                               (if (or (= (field c tag) 3) (= (field c tag) 4))
-                                                   (let ([noff (bytes-append-sub-nul! gs ksl (field c off) (field c len))])
-                                                     (vec-push! gkc (BvCell (field c tag) 0 0 0 (BvNum #:ival 0) noff (field c len))))
-                                                   (vec-push! gkc c)))))))))
+                                 (with-view ([(ka kn) n -> key-tmp cells (vec-slice)]
+                                             [ksl n -> key-tmp slab])
+                                   (let ([lim (bv-u64-min ng kn)])
+                                     (for-index ([k lim])
+                                       (let ([c (slice-ref ka k)])
+                                         (if (or (= (field c tag) 3) (= (field c tag) 4))
+                                             (let ([noff (bytes-append-sub-nul! gs ksl (field c off) (field c len))])
+                                               (vec-push! gkc (BvCell (field c tag) 0 0 0 (BvNum #:ival 0) noff (field c len))))
+                                             (vec-push! gkc c))))))
                                  (when nrep
-                                   (with-view ([ccs cr -> cells])
-                                     (vec-with-slice #:types (BvCell Unit) ccs
-                                       (lambda ([ca : (Ref (Slice BvCell cn))] [cn : u64])
-                                         (let ([lim (bv-u64-min cnc cn)])
-                                           (for-index ([k lim])
-                                             (let ([c (slice-ref ca k)])
-                                               (if (or (= (field c tag) 3) (= (field c tag) 4))
-                                                   (let ([noff (bytes-append-sub-nul! gs csl (field c off) (field c len))])
-                                                     (vec-push! rc (BvCell (field c tag) 0 0 0 (BvNum #:ival 0) noff (field c len))))
-                                                   (vec-push! rc c)))))))))
+                                   (with-view ([(ca cn) cr -> cells (vec-slice)])
+                                     (let ([lim (bv-u64-min cnc cn)])
+                                       (for-index ([k lim])
+                                         (let ([c (slice-ref ca k)])
+                                           (if (or (= (field c tag) 3) (= (field c tag) 4))
+                                               (let ([noff (bytes-append-sub-nul! gs csl (field c off) (field c len))])
+                                                 (vec-push! rc (BvCell (field c tag) 0 0 0 (BvNum #:ival 0) noff (field c len))))
+                                               (vec-push! rc c)))))))
                                  (for-index ([_a na]) (vec-push! slots (bv-agg-slot-new)))
                                  (vec-push! hs h)
-                                 (let ([prev-h (vec-with-slice #:types (i64 i64) hd
-                                                 (lambda ([hda : (Ref (Slice i64 hdn))] [hdn : u64])
-                                                   (if (< bkt hdn) (slice-ref hda bkt) -1)))])
+                                 (let ([prev-h (bv-vec-get-or hd bkt -1)])
                                    (vec-push! nx prev-h)
-                                   (vec-with-mut-slice #:types (i64 Unit) hd
-                                     (lambda ([hda : (Mut (Slice i64 hdn))] [hdn : u64])
-                                       (when (< bkt hdn) (slice-set! hda bkt (sext i64 idx)))))))
+                                   (when-let ([(Some slot) (vec-get-mut hd bkt)])
+                                     (mut-set! slot (sext i64 idx)))))
                                (set-field! n n-groups (+ idx 1))
                                (set! fresh #t)
                                (bv-ctx-buf-add! ctx 1)
@@ -3746,55 +3532,35 @@
             (var [pick : i32 0])
             (loop ([a : u64 0]) #:invariant (<= a na)
               (if (< a na)
-                  (let* ([kind (with-view ([aks n -> agg-kinds])
-                                 (vec-with-slice #:types (u8 u8) aks
-                                   (lambda ([s : (Ref (Slice u8 m))] [m : u64])
-                                     (if (< a m) (slice-ref s a) (trunc u8 0)))))]
-                         [coll (with-view ([acl n -> agg-colls])
-                                 (vec-with-slice #:types (u8 u8) acl
-                                   (lambda ([s : (Ref (Slice u8 m))] [m : u64])
-                                     (if (< a m) (slice-ref s a) (trunc u8 0)))))]
-                         [fc   (with-view ([fac n -> fast-agg-cols])
-                                 (vec-with-slice #:types (i32 i32) fac
-                                   (lambda ([s : (Ref (Slice i32 m))] [m : u64])
-                                     (if (< a m) (slice-ref s a) -1))))]
+                  (let* ([kind (with-view ([aks n -> agg-kinds]) (bv-vec-get-or aks a (trunc u8 0)))]
+                         [coll (with-view ([acl n -> agg-colls]) (bv-vec-get-or acl a (trunc u8 0)))]
+                         [fc   (with-view ([fac n -> fast-agg-cols]) (bv-vec-get-or fac a -1))]
                          [sidx (+ base a)])
                     (cond
                       [(= kind 0) ; COUNT(*) fast path
                        (with-view #:mut ([slots n -> agg-slots])
-                         (let ([_ok (vec-with-mut #:types (BvAggSlot i32) slots sidx
-                                      (lambda ([sl : (Mut BvAggSlot)])
-                                        (set-field! sl cnt (+ (field sl cnt) 1))
-                                        0)
-                                      0)])
-                           (void)))
+                         (when-let ([(Some sl) (vec-get-mut slots sidx)])
+                           (set-field! sl cnt (+ (field sl cnt) 1))))
                        (recur (+! a 1))]
                       [(>= fc 0) ; Direct child column fast path (zero expr-VM overhead!)
                        (with-view #:mut ([slots n -> agg-slots] [aslab n -> agg-slab])
                          (let ([v (bv-rowbuf-get cr (zext u64 fc))])
-                           (let ([took (vec-with-mut #:types (BvAggSlot i32) slots sidx
-                                        (lambda ([sl : (Mut BvAggSlot)])
-                                          (bv-agg-slot-step! sl kind coll v aslab csl csl csl csl))
-                                        0)])
-                             (when (!= took 0) (set! pick took)))))
+                           (when-let ([(Some sl) (vec-get-mut slots sidx)])
+                             (let ([took (bv-agg-slot-step! sl kind coll v aslab csl csl csl csl)])
+                               (when (!= took 0) (set! pick took))))))
                        (recur (+! a 1))]
                       [else
                        (let ([erc
                               (with-view #:mut ([slots n -> agg-slots] [aslab n -> agg-slab])
                                 (with-view ([aprogs n -> agg-arg-progs])
-                                  (vec-with-ref #:types (BvExprProg i32) aprogs a
-                                    (lambda ([prog : (Ref BvExprProg)])
-                                      (let ([v (bv-eval-one-1-slab! prog ctx cr csl)])
-                                        (if (!= (field ctx err-code) 0)
-                                            -1
-                                            (begin
-                                              (with-view ([lsl prog -> lit-slab] [est ctx -> eval-st])
-                                                (with-view ([sc est -> scratch])
-                                                  (let ([took (vec-with-mut #:types (BvAggSlot i32) slots sidx
-                                                               (lambda ([sl : (Mut BvAggSlot)])
-                                                                 (bv-agg-slot-step! sl kind coll v aslab csl lsl sc csl))
-                                                               0)])
-                                                    took)))))))
+                                  (if-let ([(Some prog) (vec-get aprogs a)])
+                                    (let ([v (bv-eval-one-1-slab! prog ctx cr csl)])
+                                      (if (!= (field ctx err-code) 0)
+                                          -1
+                                          (with-view ([lsl prog -> lit-slab] [sc ctx -> eval-st scratch])
+                                            (if-let ([(Some sl) (vec-get-mut slots sidx)])
+                                              (bv-agg-slot-step! sl kind coll v aslab csl lsl sc csl)
+                                              0))))
                                     0)))])
                          (when (> erc 0) (set! pick erc))
                          (if (< erc 0) -1 (recur (+! a 1))))]))
@@ -3805,9 +3571,7 @@
 ;; Ingest `n.child-row` into `BvAggState`. Returns 0 on OK, -1 on error (`ctx.err-code` set).
 (define-fn (bv-agg-ingest-row! [n : (Mut BvAggState)] [ctx : (Mut BvExecCtx)]) -> i32
   (let ([ch (replace-field! n child-row (bv-rowbuf-new 0))])
-    (let ([rc (bv-rowbuf-with-slab #:types (i32) ch
-                (lambda ([csl : (Ref Bytes)])
-                  (bv-agg-ingest-row-slab! n ctx ch csl)))])
+    (let ([rc (bv-agg-ingest-row-slab! n ctx ch (bv-rowbuf-slab ch))])
       (set-field! n child-row ch)
       rc)))
 
@@ -3896,108 +3660,94 @@
     (let ([fin-rc : i32
            (loop ([a : u64 0]) #:invariant (<= a na)
              (if (< a na)
-                 (let ([kind (with-view ([aks n -> agg-kinds])
-                               (vec-with-slice #:types (u8 u8) aks
-                                 (lambda ([s : (Ref (Slice u8 m))] [m : u64])
-                                   (if (< a m) (slice-ref s a) (trunc u8 0)))))]
+                 (let ([kind (with-view ([aks n -> agg-kinds]) (bv-vec-get-or aks a (trunc u8 0)))]
                        [sidx (+ abase a)])
                    (let ([erc
                           (with-view #:mut ([r1 n -> eval-row1])
                             (with-view ([slots n -> agg-slots] [aslab n -> agg-slab])
-                              (vec-with-ref #:types (BvAggSlot i32) slots sidx
-                                (lambda ([sl : (Ref BvAggSlot)])
-                                  (cond
-                                    [(or (= kind 0) (= kind 1))
-                                     (bv-rowbuf-set! r1 a (bv-cell-int (field sl cnt))) 0]
-                                    [(or (= kind 2) (= kind 3) (= kind 4))
-                                     (with-view ([sum sl -> sum])
-                                       (cond
-                                         [(= kind 3) ; TOTAL, even on an empty group
-                                          (bv-rowbuf-set! r1 a (bv-cell-real (sum-total sum))) 0]
-                                         [(= (field sl cnt) 0)
-                                          (bv-rowbuf-set! r1 a (bv-cell-null)) 0]
-                                         [(= kind 4) ; AVG
-                                          (bv-rowbuf-set! r1 a (bv-cell-real (f/ (sum-total sum) (i64->f64 (field sl cnt))))) 0]
-                                         [(field sum is-float)
-                                          (bv-rowbuf-set! r1 a (bv-cell-real (sum-total sum))) 0]
-                                         [(field sum overflow)
-                                          (set-field! ctx err-code 20) -1]
-                                         [else (bv-rowbuf-set! r1 a (bv-cell-int (field sum isum))) 0]))]
-                                    [(or (= kind 5) (= kind 6)) ; MIN / MAX
-                                     (if (field sl has-best)
-                                         (bv-cell-copy-into-row! r1 a (field sl best) aslab)
-                                         (bv-rowbuf-set! r1 a (bv-cell-null)))
-                                     0]
-                                    [else (bv-rowbuf-set! r1 a (bv-cell-null)) 0]))
+                              (if-let ([(Some sl) (vec-get slots sidx)])
+                                (cond
+                                  [(or (= kind 0) (= kind 1))
+                                   (bv-rowbuf-set! r1 a (bv-cell-int (field sl cnt))) 0]
+                                  [(or (= kind 2) (= kind 3) (= kind 4))
+                                   (with-view ([sum sl -> sum])
+                                     (cond
+                                       [(= kind 3) ; TOTAL, even on an empty group
+                                        (bv-rowbuf-set! r1 a (bv-cell-real (sum-total sum))) 0]
+                                       [(= (field sl cnt) 0)
+                                        (bv-rowbuf-set! r1 a (bv-cell-null)) 0]
+                                       [(= kind 4) ; AVG
+                                        (bv-rowbuf-set! r1 a (bv-cell-real (f/ (sum-total sum) (i64->f64 (field sl cnt))))) 0]
+                                       [(field sum is-float)
+                                        (bv-rowbuf-set! r1 a (bv-cell-real (sum-total sum))) 0]
+                                       [(field sum overflow)
+                                        (set-field! ctx err-code 20) -1]
+                                       [else (bv-rowbuf-set! r1 a (bv-cell-int (field sum isum))) 0]))]
+                                  [(or (= kind 5) (= kind 6)) ; MIN / MAX
+                                   (if (field sl has-best)
+                                       (bv-cell-copy-into-row! r1 a (field sl best) aslab)
+                                       (bv-rowbuf-set! r1 a (bv-cell-null)))
+                                   0]
+                                  [else (bv-rowbuf-set! r1 a (bv-cell-null)) 0])
                                 0)))])
                      (if (!= erc 0) -1 (recur (+! a 1)))))
                  0))])
-      (if (!= fin-rc 0)
-          -1
-          (begin
-            (when (> ng 0)
-              (with-view #:mut ([r1 n -> eval-row1])
-                (with-view ([gkc n -> grp-key-cells] [gs n -> grp-slab])
-                  (vec-with-slice #:types (BvCell Unit) gkc
-                    (lambda ([ga : (Ref (Slice BvCell gn))] [gn : u64])
-                      (when (and (<= gbase gn) (>= (- gn gbase) ng))
-                        (for-index ([k ng])
-                          (bv-cell-copy-into-row! r1 (+ na k) (slice-ref ga (+ gbase k)) gs))))))))
-            ;; 2. Populate `eval-row2` = representative child row (if `needs-rep`)
-            (when nrep
-              (with-view #:mut ([r2 n -> eval-row2])
-                (bv-rowbuf-reset! r2)
-                (with-view ([rc n -> grp-rep-cells] [gs n -> grp-slab])
-                  (vec-with-slice #:types (BvCell Unit) rc
-                    (lambda ([ra : (Ref (Slice BvCell rn))] [rn : u64])
-                      (if (and (<= rbase rn) (>= (- rn rbase) cnc))
-                          (for-index ([k cnc])
-                            (bv-cell-copy-into-row! r2 k (slice-ref ra (+ rbase k)) gs))
-                          (for-index ([k cnc])
-                            (bv-rowbuf-set! r2 k (bv-cell-null)))))))))
-            ;; 3. Optional HAVING filter
-            (let ([hav-rc : i32
-                   (if (not hhav)
-                       1
-                       (with-view ([hp n -> having-prog] [r1 n -> eval-row1] [r2 n -> eval-row2])
-                         (with-view ([c1 r1 -> cells] [s1 r1 -> slab] [c2 r2 -> cells] [s2 r2 -> slab])
-                           (with-view #:mut ([est ctx -> eval-st] [stk ctx -> eval-stk array-slice])
-                             (let ([ok (bv-eval-truthy! hp est stk 32 c1 s1 0 #f c2 s2 0 #f)])
-                               (if (!= (field est err) 0)
-                                   (begin (set-field! ctx err-code (field est err)) -1)
-                                   (if ok 1 0)))))))])
-              (if (<= hav-rc 0)
-                  hav-rc
-                  ;; 4. Evaluate `out-progs[0..nout-1]` into `out`
-                  (begin
-                    (bv-rowbuf-reset! out)
-                    (let ([prc : i32
-                           (loop ([p : u64 0]) #:invariant (<= p nout)
-                             (if (< p nout)
-                                 (let ([erc
-                                        (with-view ([oprogs n -> out-progs] [r1 n -> eval-row1] [r2 n -> eval-row2])
-                                          (with-view ([c1 r1 -> cells] [s1 r1 -> slab] [c2 r2 -> cells] [s2 r2 -> slab])
-                                            (vec-with-ref #:types (BvExprProg i32) oprogs p
-                                              (lambda ([prog : (Ref BvExprProg)])
-                                                (with-view #:mut ([est ctx -> eval-st] [stk ctx -> eval-stk array-slice])
-                                                  (with-view ([lsl prog -> lit-slab])
-                                                    (with-view #:mut ([sc est -> scratch]) (bytes-clear! sc))
-                                                    (let ([v (bv-eval-expr! prog est stk 32 c1 s1 0 #f c2 s2 0 #f)])
-                                                      (if (!= (field est err) 0)
-                                                          (begin (set-field! ctx err-code (field est err)) -1)
-                                                          (begin
-                                                            (let ([vt (field v tag)])
-                                                              (if (or (= vt 3) (= vt 4))
-                                                                  (with-view ([sc est -> scratch])
-                                                                    (let ([mat (with-view #:mut ([osl out -> slab])
-                                                                                 (bv-cell-materialize! v osl s1 lsl sc s2))])
-                                                                      (bv-rowbuf-set! out p mat)))
-                                                                  (bv-rowbuf-set! out p v)))
-                                                            0))))))
-                                              0)))])
-                                   (if (!= erc 0) -1 (recur (+! p 1))))
-                                 0))])
-                      (if (!= prc 0) -1 1))))))))))
+      (when (!= fin-rc 0) (return -1))
+      (when (> ng 0)
+        (with-view #:mut ([r1 n -> eval-row1])
+          (with-view ([(ga gn) n -> grp-key-cells (vec-slice)] [gs n -> grp-slab])
+            (when (and (<= gbase gn) (>= (- gn gbase) ng))
+              (for-index ([k ng])
+                (bv-cell-copy-into-row! r1 (+ na k) (slice-ref ga (+ gbase k)) gs))))))
+      ;; 2. Populate `eval-row2` = representative child row (if `needs-rep`)
+      (when nrep
+        (with-view #:mut ([r2 n -> eval-row2])
+          (bv-rowbuf-reset! r2)
+          (with-view ([(ra rn) n -> grp-rep-cells (vec-slice)] [gs n -> grp-slab])
+            (if (and (<= rbase rn) (>= (- rn rbase) cnc))
+                (for-index ([k cnc])
+                  (bv-cell-copy-into-row! r2 k (slice-ref ra (+ rbase k)) gs))
+                (for-index ([k cnc])
+                  (bv-rowbuf-set! r2 k (bv-cell-null)))))))
+      ;; 3. Optional HAVING filter
+      (when hhav
+        (let ([hav-rc : i32
+               (with-view ([hp n -> having-prog] [r1 n -> eval-row1] [r2 n -> eval-row2])
+                 (with-view ([c1 r1 -> cells] [s1 r1 -> slab] [c2 r2 -> cells] [s2 r2 -> slab])
+                   (with-view #:mut ([est ctx -> eval-st] [stk ctx -> eval-stk array-slice])
+                     (let ([ok (bv-eval-truthy! hp est stk 32 c1 s1 0 #f c2 s2 0 #f)])
+                       (if (!= (field est err) 0)
+                           (begin (set-field! ctx err-code (field est err)) -1)
+                           (if ok 1 0))))))])
+          (when (<= hav-rc 0) (return hav-rc))))
+      ;; 4. Evaluate `out-progs[0..nout-1]` into `out`
+      (bv-rowbuf-reset! out)
+      (let ([prc : i32
+             (loop ([p : u64 0]) #:invariant (<= p nout)
+               (if (< p nout)
+                   (let ([erc
+                          (with-view ([oprogs n -> out-progs] [r1 n -> eval-row1] [r2 n -> eval-row2])
+                            (with-view ([c1 r1 -> cells] [s1 r1 -> slab] [c2 r2 -> cells] [s2 r2 -> slab])
+                              (if-let ([(Some prog) (vec-get oprogs p)])
+                                (with-view #:mut ([est ctx -> eval-st] [stk ctx -> eval-stk array-slice])
+                                  (with-view ([lsl prog -> lit-slab])
+                                    (with-view #:mut ([sc est -> scratch]) (bytes-clear! sc))
+                                    (let ([v (bv-eval-expr! prog est stk 32 c1 s1 0 #f c2 s2 0 #f)])
+                                      (if (!= (field est err) 0)
+                                          (begin (set-field! ctx err-code (field est err)) -1)
+                                          (begin
+                                            (let ([vt (field v tag)])
+                                              (if (or (= vt 3) (= vt 4))
+                                                  (with-view ([sc est -> scratch])
+                                                    (let ([mat (with-view #:mut ([osl out -> slab])
+                                                                 (bv-cell-materialize! v osl s1 lsl sc s2))])
+                                                      (bv-rowbuf-set! out p mat)))
+                                                  (bv-rowbuf-set! out p v)))
+                                            0)))))
+                                0)))])
+                     (if (!= erc 0) -1 (recur (+! p 1))))
+                   0))])
+        (if (!= prc 0) -1 1)))))
 
 ;; ============================================================================
 ;; 8. Recursive Pull Dispatch (`bv-node-next!` & `bv-node-rewind!`)
@@ -4029,16 +3779,14 @@
        (set-field! n dedup-count 0)
        (when (field n without-rowid)
          (set-field! n dedup-pks (sql-unique-keys-new)))
-       (with-view #:mut ([dus n -> dedup-used])
-         (vec-with-mut-slice #:types (u8 Unit) dus
-           (lambda ([s : (Mut (Slice u8 m))] [m : u64])
-             (when (> m 0) (slice-fill! s 0 m (trunc u8 0))))))
+       (with-view #:mut ([(s m) n -> dedup-used (vec-mut-slice)])
+         (when (> m 0) (slice-fill! s 0 m (trunc u8 0))))
        (let ([nb (with-view ([brs n -> branches]) (vec-len brs))])
          (loop ([i : u64 0]) #:invariant (<= i nb)
            (if (< i nb)
                (let ([rc (with-view #:mut ([brs n -> branches])
-                           (vec-with-mut #:types (BvNode i32) brs i
-                             (lambda ([ch : (Mut BvNode)]) (bv-node-rewind! ch tx ctx))
+                           (if-let ([(Some ch) (vec-get-mut brs i)])
+                             (bv-node-rewind! ch tx ctx)
                              0))])
                  (if (!= rc 0) rc (recur (+! i 1))))
                0))))]
@@ -4080,9 +3828,8 @@
              (bytes-clear! ss)
              (vec-clear! hs)
              (vec-clear! nx)
-             (vec-with-mut-slice #:types (i64 Unit) hd
-               (lambda ([s : (Mut (Slice i64 m))] [m : u64])
-                 (when (> m 0) (slice-fill! s 0 m -1)))))))
+             (let-view #:mut ([(s m) (vec-mut-slice hd)])
+               (when (> m 0) (slice-fill! s 0 m -1))))))
        (with-view #:mut ([chb n -> child])
          (let-view #:mut ([ch (box-deref chb)])
            (bv-node-rewind! ch tx ctx))))]
@@ -4109,8 +3856,8 @@
          (loop ([i : u64 0]) #:invariant (<= i nb)
            (if (< i nb)
                (let ([rc (with-view #:mut ([brs n -> branches])
-                           (vec-with-mut #:types (BvNode i32) brs i
-                             (lambda ([ch : (Mut BvNode)]) (bv-node-rewind! ch tx ctx))
+                           (if-let ([(Some ch) (vec-get-mut brs i)])
+                             (bv-node-rewind! ch tx ctx)
                              0))])
                  (if (!= rc 0) rc (recur (+! i 1))))
                0))))]
@@ -4233,8 +3980,8 @@
              (if (>= bi nb)
                  (BV_RC_DONE)
                  (let ([rc (with-view #:mut ([brs n -> branches])
-                             (vec-with-mut #:types (BvNode i32) brs bi
-                               (lambda ([ch : (Mut BvNode)]) (bv-node-next! ch tx ctx out))
+                             (if-let ([(Some ch) (vec-get-mut brs bi)])
+                               (bv-node-next! ch tx ctx out)
                                (BV_RC_DONE)))])
                    (cond
                      [(= rc (BV_RC_ROW))
@@ -4272,9 +4019,8 @@
                rc
                (let ([keep (with-view ([preds n -> preds]
                                        [ocs   out -> cells])
-                             (bv-rowbuf-with-slab #:types (i32) out
-                               (lambda ([osl : (Ref Bytes)])
-                                 (bv-eval-preds-1! preds ctx ocs osl (field out rowid) (field out has-rowid)))))])
+                             (bv-eval-preds-1! preds ctx ocs (bv-rowbuf-slab out)
+                                               (field out rowid) (field out has-rowid)))])
                  (cond
                    [(< keep 0) (BV_RC_ERROR)]
                    [(> keep 0) (BV_RC_ROW)]
@@ -4353,495 +4099,337 @@
                            (set-field! n limit (- (field n limit) 1)))
                          (BV_RC_ROW))))))))
 
+;; Grow `BvDistinctState` bucket table if needed and append unique row `out` (hash `h`).
+(define-fn (bv-distinct-record-row! [n : (Mut BvDistinctState)]
+                                    [ctx : (Mut BvExecCtx)]
+                                    [out : (Mut BvRowBuf)]
+                                    [nc : u64] [h : u64]) -> i32
+  (let ([ns (field n n-seen)])
+    (when (or (= (field n nbuckets) 0)
+              (> (* (+ ns 1) 2) (field n nbuckets)))
+      (let ([nnb (loop ([sz : u64 (if (= (field n nbuckets) 0) 32 (* (field n nbuckets) 2))])
+                   (if (and (< sz (* (+ ns 1) 2)) (< sz #x10000000))
+                       (recur (* sz 2))
+                       sz))])
+        (bv-distinct-rehash! n nnb))))
+  (let* ([idx (field n n-seen)]
+         [nb2 (field n nbuckets)]
+         [bkt (if (> nb2 0) (bv-mask-idx h nb2) 0)])
+    (with-view #:mut ([sc n -> seen-cells] [ss n -> seen-slab]
+                      [hs n -> hashes] [nx n -> next] [hd n -> head])
+      (let ([osl (bv-rowbuf-slab out)])
+        (with-view ([(oa on) out -> cells (vec-slice)])
+          (let ([lim (bv-u64-min nc on)])
+            (for-index ([k lim])
+              (let ([c (slice-ref oa k)])
+                (if (or (= (field c tag) 3) (= (field c tag) 4))
+                    (let ([noff (bytes-append-sub-nul! ss osl (field c off) (field c len))])
+                      (vec-push! sc (BvCell (field c tag) 0 0 0 (BvNum #:ival 0) noff (field c len))))
+                    (vec-push! sc c)))))))
+      (vec-push! hs h)
+      (let ([prev-h (bv-vec-get-or hd bkt -1)])
+        (vec-push! nx prev-h)
+        (when-let ([(Some slot) (vec-get-mut hd bkt)])
+          (mut-set! slot (sext i64 idx)))))
+    (set-field! n n-seen (+ idx 1))
+    (bv-ctx-buf-add! ctx 1)
+    (set-field! out rowid 0)
+    (set-field! out has-rowid #f)
+    (BV_RC_ROW)))
+
 (define-fn (bv-distinct-next! [n : (Mut BvDistinctState)]
                               [tx : (Mut TxState)]
                               [ctx : (Mut BvExecCtx)]
                               [out : (Mut BvRowBuf)]) -> i32 #:inline never
-       (let* ([nc  (zext u64 (field n ncols))]
-              [use-fused
-               (with-view ([chb n -> child])
-                 (let-view ([ch (box-deref chb)])
-                   (match ch
-                     [(NTableScan sb)
-                      (let-view ([s (box-deref sb)])
-                        (with-view ([tm s -> tm])
-                          (and (not (field tm has-defaults))
-                               (not (field tm without-rowid)))))]
-                     [_ #f])))])
-         (if use-fused
-             ;; Fused pinned-leaf Distinct over TableScan (e.g. V12 SELECT DISTINCT a FROM t!)
-             (let* ([nb   (field n nbuckets)]
-                    [dres (with-view #:mut ([chb n -> child] [seen n -> small-ints])
-                            (with-view ([hd n -> head] [nx n -> next] [hs n -> hashes]
-                                        [sc n -> seen-cells] [ss n -> seen-slab] [cl n -> colls])
-                              (let-view #:mut ([ch (box-deref chb)])
-                                (match ch
-                                  [(NTableScan sb)
-                                   (let-view #:mut ([s (box-deref sb)])
-                                     (bv-distinct-scan-table! s nc nb hd nx hs sc ss cl seen tx ctx out))]
-                                  [_ (DistinctScanRes (BV_RC_DONE) 0)]))))]
-                    [rc   (field dres rc)]
-                    [h    (field dres hash)])
-               (if (!= rc (BV_RC_ROW))
-                   rc
-                   (begin
-                     ;; Grow bucket table if load > 50%
-                     (let ([ns (field n n-seen)])
-                       (when (or (= (field n nbuckets) 0)
-                                 (> (* (+ ns 1) 2) (field n nbuckets)))
-                         (let ([nnb (loop ([sz : u64 (if (= (field n nbuckets) 0) 32 (* (field n nbuckets) 2))])
-                                      (if (and (< sz (* (+ ns 1) 2)) (< sz #x10000000))
-                                          (recur (* sz 2))
-                                          sz))])
-                           (bv-distinct-rehash! n nnb))))
-                     ;; Append unique row into `seen-cells` / `seen-slab`
-                     (let* ([idx (field n n-seen)]
-                            [nb2 (field n nbuckets)]
-                            [bkt (if (> nb2 0) (bv-mask-idx h nb2) 0)])
-                       (with-view #:mut ([sc n -> seen-cells] [ss n -> seen-slab]
-                                         [hs n -> hashes] [nx n -> next] [hd n -> head])
-                         (bv-rowbuf-with-slab #:types (Unit) out
-                           (lambda ([osl : (Ref Bytes)])
-                             (with-view ([ocs out -> cells])
-                               (vec-with-slice #:types (BvCell Unit) ocs
-                                 (lambda ([oa : (Ref (Slice BvCell on))] [on : u64])
-                                   (let ([lim (bv-u64-min nc on)])
-                                     (for-index ([k lim])
-                                       (let ([c (slice-ref oa k)])
-                                         (if (or (= (field c tag) 3) (= (field c tag) 4))
-                                             (let ([noff (bytes-append-sub-nul! ss osl (field c off) (field c len))])
-                                               (vec-push! sc (BvCell (field c tag) 0 0 0 (BvNum #:ival 0) noff (field c len))))
-                                             (vec-push! sc c))))))))))
-                         (vec-push! hs h)
-                         (let ([prev-h (vec-with-slice #:types (i64 i64) hd
-                                         (lambda ([hda : (Ref (Slice i64 hdn))] [hdn : u64])
-                                           (if (< bkt hdn) (slice-ref hda bkt) -1)))])
-                           (vec-push! nx prev-h)
-                           (vec-with-mut-slice #:types (i64 Unit) hd
-                             (lambda ([hda : (Mut (Slice i64 hdn))] [hdn : u64])
-                               (when (< bkt hdn) (slice-set! hda bkt (sext i64 idx)))))))
-                       (set-field! n n-seen (+ idx 1))
-                       (bv-ctx-buf-add! ctx 1)
-                       (set-field! out rowid 0)
-                       (set-field! out has-rowid #f)
-                       (BV_RC_ROW)))))
-             (loop ()
-           (let ([rc (with-view #:mut ([chb n -> child])
-                       (let-view #:mut ([ch (box-deref chb)])
-                         (bv-node-next! ch tx ctx out)))])
-             (if (!= rc (BV_RC_ROW))
-                 rc
-                 (let* ([c0     (if (= nc 1) (bv-rowbuf-get out 0) (bv-cell-null))]
-                        [int1?  (and (= nc 1) (= (field c0 tag) 1))]
-                        [iv1    (field c0 ival)]
-                        [h      (if int1?
-                                    (bv-hash-mix64 (bitxor #x243F6A8885A308D3 (bv-hash-i64-canonical iv1)))
-                                    (with-view ([cl n -> colls]) (bv-row-hash-colls out cl)))]
-                        [nb     (field n nbuckets)]
-                        [dup    (if (= nb 0)
-                                    #f
-                                    (let ([bkt (bv-mask-idx h nb)])
-                                      (with-view ([hd n -> head] [nx n -> next] [hs n -> hashes]
-                                                  [sc n -> seen-cells] [ss n -> seen-slab] [cl n -> colls])
-                                        (vec-with-slice #:types (i64 bool) hd
-                                          (lambda ([hda : (Ref (Slice i64 hdn))] [hdn : u64])
-                                            (vec-with-slice #:types (i64 bool) nx
-                                              (lambda ([nxa : (Ref (Slice i64 nxn))] [nxn : u64])
-                                                (vec-with-slice #:types (u64 bool) hs
-                                                  (lambda ([ha : (Ref (Slice u64 hn))] [hn : u64])
-                                                    (if (>= bkt hdn)
-                                                        #f
-                                                        (if int1?
-                                                            (vec-with-slice #:types (BvCell bool) sc
-                                                              (lambda ([sca : (Ref (Slice BvCell scn))] [scn : u64])
-                                                                (loop ([j : i64 (slice-ref hda bkt)])
-                                                                  (if (< j 0)
-                                                                      #f
-                                                                      (let ([ju (zext u64 j)])
-                                                                        (if (and (< ju hn) (= (slice-ref ha ju) h) (< ju scn))
-                                                                            (let ([scv (slice-ref sca ju)])
-                                                                              (if (= (field scv tag) 1)
-                                                                                  (if (= (field scv ival) iv1)
-                                                                                      #t
-                                                                                      (if (< ju nxn) (recur (slice-ref nxa ju)) #f))
-                                                                                  (if (bv-rows-equal-colls? out sc ss ju cl)
-                                                                                      #t
-                                                                                      (if (< ju nxn) (recur (slice-ref nxa ju)) #f))))
-                                                                            (if (< ju nxn)
-                                                                                (recur (slice-ref nxa ju))
-                                                                                #f)))))))
-                                                            (loop ([j : i64 (slice-ref hda bkt)])
-                                                              (if (< j 0)
-                                                                  #f
-                                                                  (let ([ju (zext u64 j)])
-                                                                    (if (and (< ju hn) (= (slice-ref ha ju) h)
-                                                                             (bv-rows-equal-colls? out sc ss (* ju nc) cl))
-                                                                        #t
-                                                                        (if (< ju nxn)
-                                                                            (recur (slice-ref nxa ju))
-                                                                            #f))))))))))))))))])
-                   (if dup
-                       (cond
-                         [(bv-ctx-check-interrupt-tick! ctx) (BV_RC_ERROR)]
-                         [(bv-ctx-budget-exhausted? ctx)     (BV_RC_YIELD)]
-                         [else (recur)])
-                       (begin
-                         ;; Grow bucket table if load > 50%
-                         (let ([ns (field n n-seen)])
-                           (when (or (= (field n nbuckets) 0)
-                                     (> (* (+ ns 1) 2) (field n nbuckets)))
-                             (let ([nnb (loop ([sz : u64 (if (= (field n nbuckets) 0) 32 (* (field n nbuckets) 2))])
-                                          (if (and (< sz (* (+ ns 1) 2)) (< sz #x10000000))
-                                              (recur (* sz 2))
-                                              sz))])
-                               (bv-distinct-rehash! n nnb))))
-                         ;; Append unique row into `seen-cells` / `seen-slab`
-                         (let* ([idx (field n n-seen)]
-                                [nb2 (field n nbuckets)]
-                                [bkt (if (> nb2 0) (bv-mask-idx h nb2) 0)])
-                           (with-view #:mut ([sc n -> seen-cells] [ss n -> seen-slab]
-                                             [hs n -> hashes] [nx n -> next] [hd n -> head])
-                             (bv-rowbuf-with-slab #:types (Unit) out
-                               (lambda ([osl : (Ref Bytes)])
-                                 (with-view ([ocs out -> cells])
-                                   (vec-with-slice #:types (BvCell Unit) ocs
-                                     (lambda ([oa : (Ref (Slice BvCell on))] [on : u64])
-                                       (let ([lim (bv-u64-min nc on)])
-                                         (for-index ([k lim])
-                                           (let ([c (slice-ref oa k)])
-                                             (if (or (= (field c tag) 3) (= (field c tag) 4))
-                                                 (let ([noff (bytes-append-sub-nul! ss osl (field c off) (field c len))])
-                                                   (vec-push! sc (BvCell (field c tag) 0 0 0 (BvNum #:ival 0) noff (field c len))))
-                                                 (vec-push! sc c))))))))))
-                             (vec-push! hs h)
-                             (let ([prev-h (vec-with-slice #:types (i64 i64) hd
-                                             (lambda ([hda : (Ref (Slice i64 hdn))] [hdn : u64])
-                                               (if (< bkt hdn) (slice-ref hda bkt) -1)))])
-                               (vec-push! nx prev-h)
-                               (vec-with-mut-slice #:types (i64 Unit) hd
-                                 (lambda ([hda : (Mut (Slice i64 hdn))] [hdn : u64])
-                                   (when (< bkt hdn) (slice-set! hda bkt (sext i64 idx)))))))
-                           (set-field! n n-seen (+ idx 1))
-                           (bv-ctx-buf-add! ctx 1)
-                           (set-field! out rowid 0)
-                           (set-field! out has-rowid #f)
-                           (BV_RC_ROW)))))))))))
+  (let* ([nc  (zext u64 (field n ncols))]
+         [use-fused
+          (with-view ([chb n -> child])
+            (let-view ([ch (box-deref chb)])
+              (match ch
+                [(NTableScan sb)
+                 (let-view ([s (box-deref sb)])
+                   (with-view ([tm s -> tm])
+                     (and (not (field tm has-defaults))
+                          (not (field tm without-rowid)))))]
+                [_ #f])))])
+    (if use-fused
+        ;; Fused pinned-leaf Distinct over TableScan (e.g. V12 SELECT DISTINCT a FROM t!)
+        (let* ([nb   (field n nbuckets)]
+               [dres (with-view #:mut ([chb n -> child] [seen n -> small-ints])
+                       (with-view ([hd n -> head] [nx n -> next] [hs n -> hashes]
+                                   [sc n -> seen-cells] [ss n -> seen-slab] [cl n -> colls])
+                         (let-view #:mut ([ch (box-deref chb)])
+                           (match ch
+                             [(NTableScan sb)
+                              (let-view #:mut ([s (box-deref sb)])
+                                (bv-distinct-scan-table! s nc nb hd nx hs sc ss cl seen tx ctx out))]
+                             [_ (DistinctScanRes (BV_RC_DONE) 0)]))))]
+               [rc   (field dres rc)]
+               [h    (field dres hash)])
+          (if (!= rc (BV_RC_ROW))
+              rc
+              (bv-distinct-record-row! n ctx out nc h)))
+        (loop ()
+          (let ([rc (with-view #:mut ([chb n -> child])
+                      (let-view #:mut ([ch (box-deref chb)])
+                        (bv-node-next! ch tx ctx out)))])
+            (if (!= rc (BV_RC_ROW))
+                rc
+                (let* ([c0    (if (= nc 1) (bv-rowbuf-get out 0) (bv-cell-null))]
+                       [int1? (and (= nc 1) (= (field c0 tag) 1))]
+                       [iv1   (field c0 ival)]
+                       [h     (if int1?
+                                  (bv-hash-mix64 (bitxor #x243F6A8885A308D3 (bv-hash-i64-canonical iv1)))
+                                  (with-view ([cl n -> colls]) (bv-row-hash-colls out cl)))]
+                       [nb    (field n nbuckets)]
+                       [dup   (if (= nb 0)
+                                  #f
+                                  (with-view ([(hda hdn) n -> head (vec-slice)]
+                                              [(nxa nxn) n -> next (vec-slice)]
+                                              [(ha hn)   n -> hashes (vec-slice)]
+                                              [sc n -> seen-cells] [ss n -> seen-slab] [cl n -> colls])
+                                    (if int1?
+                                        (let-view ([(sca scn) (vec-slice sc)])
+                                          (let ([coll0 (bv-vec-get-or cl 0 (trunc u8 0))]
+                                                [osl   (bv-rowbuf-slab out)])
+                                            (bv-distinct-int1-dup? c0 iv1 coll0 osl nb h hda hdn nxa nxn ha hn sca scn ss)))
+                                        (bv-distinct-bucket-dup? out (bv-rowbuf-slab out) nc nb h hda hdn nxa nxn ha hn sc ss cl))))])
+                  (if dup
+                      (cond
+                        [(bv-ctx-check-interrupt-tick! ctx) (BV_RC_ERROR)]
+                        [(bv-ctx-budget-exhausted? ctx)     (BV_RC_YIELD)]
+                        [else (recur)])
+                      (bv-distinct-record-row! n ctx out nc h)))))))))
+
+(define-fn (bv-topk-eval-proj! [n : (Mut BvTopKState)] [ctx : (Mut BvExecCtx)]) -> i32 #:inline always
+  (with-view #:mut ([prow n -> proj-row])
+    (with-view ([dc n -> direct-col] [pr n -> projs] [cr n -> child-row])
+      (bv-eval-project! dc pr (field n preserves-rowid) ctx cr prow))))
+
+(define-fn (bv-topk-heap-push! [n : (Mut BvTopKState)] [ctx : (Mut BvExecCtx)]
+                               [hpj : bool] [orig : u64] [hlen : u64] [nob : u64]) -> Unit #:inline always
+  (let ([ent (with-view ([prow n -> proj-row] [cr n -> child-row] [ck n -> cand-keys])
+               (if hpj
+                   (bv-topk-make-entry prow ck orig)
+                   (bv-topk-make-entry cr ck orig)))])
+    (with-view #:mut ([hp n -> heap])
+      (with-view ([od n -> order-desc] [on n -> order-nulls] [oc n -> order-colls])
+        (vec-push! hp ent)
+        (bv-topk-sift-up! hp hlen od on oc nob))))
+  (bv-ctx-buf-add! ctx 1))
+
+(define-fn (bv-topk-heap-replace! [n : (Mut BvTopKState)]
+                                  [hpj : bool] [orig : u64] [hlen : u64] [nob : u64]) -> Unit #:inline always
+  (with-view #:mut ([hp n -> heap])
+    (with-view ([prow n -> proj-row] [cr n -> child-row] [ck n -> cand-keys]
+                [od n -> order-desc] [on n -> order-nulls] [oc n -> order-colls])
+      (when-let ([(Some top) (vec-get-mut hp 0)])
+        (if hpj
+            (bv-topk-overwrite-entry! top prow ck orig)
+            (bv-topk-overwrite-entry! top cr ck orig)))
+      (bv-topk-sift-down! hp hlen 0 od on oc nob))))
+
+(define-fn (bv-topk-cand-better? [n : (Ref BvTopKState)] [orig : u64] [nob : u64]) -> bool #:inline always
+  (with-view ([hp n -> heap] [ck n -> cand-keys]
+              [od n -> order-desc] [on n -> order-nulls] [oc n -> order-colls])
+    (if-let ([(Some top) (vec-get hp 0)])
+      (with-view ([cka ck -> cells] [ksa ck -> slab]
+                  [tkc top -> key-cells] [tks top -> key-slab])
+        (< (bv-topk-cmp-keys cka ksa orig tkc tks (field top orig-idx) od on oc nob) 0))
+      #f)))
+
+(define-fn (bv-topk-finish-build! [n : (Mut BvTopKState)] [ctx : (Mut BvExecCtx)] [nob : u64]) -> Unit #:inline always
+  (set-field! n built #t)
+  (set-field! ctx sort-count (+ (field ctx sort-count) 1))
+  (let ([hlen (with-view ([hp n -> heap]) (vec-len hp))])
+    (when (> hlen 1)
+      (with-view #:mut ([hp n -> heap])
+        (with-view ([od n -> order-desc] [on n -> order-nulls] [oc n -> order-colls])
+          (bv-topk-heapsort! hp hlen od on oc nob))))
+    (let ([skip (bv-u64-min (field n offset) hlen)])
+      (bv-ctx-buf-sub! ctx skip)
+      (set-field! n emit-pos skip)
+      (set-field! n emit-end hlen))))
 
 (define-fn (bv-topk-next! [n : (Mut BvTopKState)]
                           [tx : (Mut TxState)]
                           [ctx : (Mut BvExecCtx)]
                           [out : (Mut BvRowBuf)]) -> i32 #:inline never
-       (if (or (= (field n cap) 0) (= (field n limit) 0))
-           (BV_RC_DONE)
-           (let ([build-rc : i32
-                  (let* ([cap   (field n cap)]
-                         [nob   (zext u64 (field n n-order-by))]
-                         [hpj   (field n has-projs)]
-                         [konc  (field n keys-on-child)]
-                         [fkc   (field n fast-key-col)]
-                         [fdesc (field n fast-desc)]
-                         [fnord (field n fast-nulls)]
-                         [fcoll (field n fast-coll)]
-                         [use-fused
-                          (and (not (field n built))
-                               (>= fkc 0)
-                               (or (not hpj) konc)
-                               (with-view ([chb n -> child])
-                                 (let-view ([ch (box-deref chb)])
-                                   (match ch
-                                     [(NTableScan sb)
-                                      (let-view ([s (box-deref sb)])
-                                        (and (not (field s has-proj))
-                                             (with-view ([tm s -> tm])
-                                               (and (not (field tm has-defaults))
-                                                    (not (field tm without-rowid))))))]
-                                     [_ #f]))))])
-                    (if use-fused
-                        ;; Fused pinned-leaf TopK over TableScan (e.g. V10, V11!)
-                        (let* ([pres-rid (field n preserves-rowid)]
-                               [acc      (TopKScanAcc (BV_RC_DONE) (field n next-orig-idx))]
-                               [src      (with-view #:mut ([chb n -> child] [hp n -> heap]
-                                                           [cr n -> child-row] [prow n -> proj-row]
-                                                           [ck n -> cand-keys])
-                                           (with-view ([dc n -> direct-col] [pr n -> projs]
-                                                       [od n -> order-desc] [on n -> order-nulls] [oc n -> order-colls])
-                                             (let-view #:mut ([ch (box-deref chb)])
-                                               (match ch
-                                                 [(NTableScan sb)
-                                                  (let-view #:mut ([s (box-deref sb)])
-                                                    (bv-topk-scan-table! s hp cr prow ck dc pr od on oc
-                                                                         cap nob (zext u64 fkc)
-                                                                         hpj pres-rid fdesc fnord fcoll
-                                                                         acc tx ctx))]
-                                                 [_ (BV_RC_DONE)]))))])
-                          (set-field! n next-orig-idx (field acc orig))
+  (when (or (= (field n cap) 0) (= (field n limit) 0))
+    (return (BV_RC_DONE)))
+  (let* ([cap   (field n cap)]
+         [nob   (zext u64 (field n n-order-by))]
+         [hpj   (field n has-projs)]
+         [konc  (field n keys-on-child)]
+         [fkc   (field n fast-key-col)]
+         [fdesc (field n fast-desc)]
+         [fnord (field n fast-nulls)]
+         [fcoll (field n fast-coll)]
+         [use-fused
+          (and (not (field n built))
+               (>= fkc 0)
+               (or (not hpj) konc)
+               (with-view ([chb n -> child])
+                 (let-view ([ch (box-deref chb)])
+                   (match ch
+                     [(NTableScan sb)
+                      (let-view ([s (box-deref sb)])
+                        (and (not (field s has-proj))
+                             (with-view ([tm s -> tm])
+                               (and (not (field tm has-defaults))
+                                    (not (field tm without-rowid))))))]
+                     [_ #f]))))]
+         [build-rc : i32
+          (if use-fused
+              ;; Fused pinned-leaf TopK over TableScan (e.g. V10, V11!)
+              (let* ([pres-rid (field n preserves-rowid)]
+                     [acc      (TopKScanAcc (BV_RC_DONE) (field n next-orig-idx))]
+                     [src      (with-view #:mut ([chb n -> child] [hp n -> heap]
+                                                 [cr n -> child-row] [prow n -> proj-row]
+                                                 [ck n -> cand-keys])
+                                 (with-view ([dc n -> direct-col] [pr n -> projs]
+                                             [od n -> order-desc] [on n -> order-nulls] [oc n -> order-colls])
+                                   (let-view #:mut ([ch (box-deref chb)])
+                                     (match ch
+                                       [(NTableScan sb)
+                                        (let-view #:mut ([s (box-deref sb)])
+                                          (bv-topk-scan-table! s hp cr prow ck dc pr od on oc
+                                                               cap nob (zext u64 fkc)
+                                                               hpj pres-rid fdesc fnord fcoll
+                                                               acc tx ctx))]
+                                       [_ (BV_RC_DONE)]))))])
+                (set-field! n next-orig-idx (field acc orig))
+                (cond
+                  [(= src (BV_RC_YIELD)) (BV_RC_YIELD)]
+                  [(= src (BV_RC_ERROR)) (BV_RC_ERROR)]
+                  [else (bv-topk-finish-build! n ctx nob) 0]))
+              (loop ()
+                (cond
+                  [(field n built) 0]
+                  [(bv-ctx-check-interrupt-now! ctx) (BV_RC_ERROR)]
+                  [(bv-ctx-budget-exhausted? ctx)    (BV_RC_YIELD)]
+                  [else
+                   (let ([rc (with-view #:mut ([chb n -> child] [cr n -> child-row])
+                               (let-view #:mut ([ch (box-deref chb)])
+                                 (bv-node-next! ch tx ctx cr)))])
+                     (cond
+                       [(= rc (BV_RC_YIELD)) (BV_RC_YIELD)]
+                       [(= rc (BV_RC_ERROR)) (BV_RC_ERROR)]
+                       [(= rc (BV_RC_DONE)) (bv-topk-finish-build! n ctx nob) 0]
+                       [else
+                        ;; Got child row!
+                        (let ([orig (field n next-orig-idx)])
+                          (set-field! n next-orig-idx (+ orig 1))
                           (cond
-                            [(= src (BV_RC_YIELD)) (BV_RC_YIELD)]
-                            [(= src (BV_RC_ERROR)) (BV_RC_ERROR)]
+                            [(and (>= fkc 0) (or (not hpj) konc))
+                             ;; ULTRA-FAST 1-KEY DIRECT COLUMN PATH (e.g. V10, V11)!
+                             ;; Zero expr-VM dispatch & zero key slab copy on 99% rejected rows!
+                             (let ([hlen (with-view ([hp n -> heap]) (vec-len hp))]
+                                   [fk-u (zext u64 fkc)])
+                               (if (< hlen cap)
+                                   (if (and hpj (!= (bv-topk-eval-proj! n ctx) 0))
+                                       (BV_RC_ERROR)
+                                       (begin
+                                         (with-view #:mut ([ck n -> cand-keys])
+                                           (with-view ([cr n -> child-row])
+                                             (bv-rowbuf-reset! ck)
+                                             (bv-cell-copy-into-row! ck 0 (bv-rowbuf-get cr fk-u) (bv-rowbuf-slab cr))))
+                                         (bv-topk-heap-push! n ctx hpj orig hlen nob)
+                                         (recur)))
+                                   ;; Heap FULL -> direct 1-key compare against heap[0] with ZERO alloc/eval!
+                                   (let ([better
+                                          (with-view ([hp n -> heap] [cr n -> child-row])
+                                            (let ([va  (bv-rowbuf-get cr fk-u)]
+                                                  [csl (bv-rowbuf-slab cr)])
+                                              (if-let ([(Some top) (vec-get hp 0)])
+                                                (with-view ([tkc top -> key-cells] [tks top -> key-slab])
+                                                  (bv-topk-better-1key? va csl (bv-vec-get-or tkc 0 (bv-cell-null)) tks fdesc fnord fcoll))
+                                                #f)))])
+                                     (cond
+                                       [(not better) (recur)]
+                                       [(and hpj (!= (bv-topk-eval-proj! n ctx) 0)) (BV_RC_ERROR)]
+                                       [else
+                                        (with-view #:mut ([ck n -> cand-keys])
+                                          (with-view ([cr n -> child-row])
+                                            (bv-rowbuf-reset! ck)
+                                            (bv-cell-copy-into-row! ck 0 (bv-rowbuf-get cr fk-u) (bv-rowbuf-slab cr))))
+                                        (bv-topk-heap-replace! n hpj orig hlen nob)
+                                        (recur)]))))]
+                            [(and hpj konc)
+                             ;; General Filter-Before-Project path (multi-key or expression ORDER BY)
+                             (let ([krc (with-view #:mut ([ck n -> cand-keys])
+                                          (with-view ([ops n -> order-progs] [cr n -> child-row])
+                                            (bv-topk-eval-keys! ops ctx cr cr ck)))])
+                               (if (!= krc 0)
+                                   (BV_RC_ERROR)
+                                   (let ([hlen (with-view ([hp n -> heap]) (vec-len hp))])
+                                     (if (< hlen cap)
+                                         (if (!= (bv-topk-eval-proj! n ctx) 0)
+                                             (BV_RC_ERROR)
+                                             (begin
+                                               (bv-topk-heap-push! n ctx #t orig hlen nob)
+                                               (recur)))
+                                         (cond
+                                           [(not (bv-topk-cand-better? n orig nob)) (recur)]
+                                           [(!= (bv-topk-eval-proj! n ctx) 0) (BV_RC_ERROR)]
+                                           [else
+                                            (bv-topk-heap-replace! n #t orig hlen nob)
+                                            (recur)])))))]
                             [else
-                             (set-field! n built #t)
-                             (set-field! ctx sort-count (+ (field ctx sort-count) 1))
-                             (let ([hlen (with-view ([hp n -> heap]) (vec-len hp))])
-                               (when (> hlen 1)
-                                 (with-view #:mut ([hp n -> heap])
-                                   (with-view ([od n -> order-desc] [on n -> order-nulls] [oc n -> order-colls])
-                                     (bv-topk-heapsort! hp hlen od on oc nob))))
-                               (let ([skip (bv-u64-min (field n offset) hlen)])
-                                 (bv-ctx-buf-sub! ctx skip)
-                                 (set-field! n emit-pos skip)
-                                 (set-field! n emit-end hlen)))
-                             0]))
-                        (loop ()
-                      (if (field n built)
-                          0
-                          (cond
-                            [(bv-ctx-check-interrupt-now! ctx) (BV_RC_ERROR)]
-                            [(bv-ctx-budget-exhausted? ctx)    (BV_RC_YIELD)]
-                            [else
-                             (let ([rc (with-view #:mut ([chb n -> child] [cr n -> child-row])
-                                         (let-view #:mut ([ch (box-deref chb)])
-                                           (bv-node-next! ch tx ctx cr)))])
-                               (cond
-                                 [(= rc (BV_RC_YIELD)) (BV_RC_YIELD)]
-                                 [(= rc (BV_RC_ERROR)) (BV_RC_ERROR)]
-                                 [(= rc (BV_RC_DONE))
-                                  (set-field! n built #t)
-                                  (set-field! ctx sort-count (+ (field ctx sort-count) 1))
-                                  (let ([hlen (with-view ([hp n -> heap]) (vec-len hp))])
-                                    (when (> hlen 1)
-                                      (with-view #:mut ([hp n -> heap])
-                                        (with-view ([od n -> order-desc] [on n -> order-nulls] [oc n -> order-colls])
-                                          (bv-topk-heapsort! hp hlen od on oc nob))))
-                                    (let ([skip (bv-u64-min (field n offset) hlen)])
-                                      (bv-ctx-buf-sub! ctx skip)
-                                      (set-field! n emit-pos skip)
-                                      (set-field! n emit-end hlen)))
-                                  0]
-                                 [else
-                                  ;; Got child row!
-                                  (let ([orig (field n next-orig-idx)])
-                                    (set-field! n next-orig-idx (+ orig 1))
-                                    (cond
-                                      [(and (>= fkc 0) (or (not hpj) konc))
-                                       ;; ULTRA-FAST 1-KEY DIRECT COLUMN PATH (e.g. V10, V11)!
-                                       ;; Zero expr-VM dispatch & zero key slab copy on 99% rejected rows!
-                                       (let ([hlen (with-view ([hp n -> heap]) (vec-len hp))]
-                                             [fk-u (zext u64 fkc)])
+                             ;; General path: Mode A (alias/positional ORDER BY -> proj first into `proj-row`)
+                             ;; or Mode B (`!has-projs` -> `child-row` IS output row!)
+                             (if (and hpj (!= (bv-topk-eval-proj! n ctx) 0))
+                                 (BV_RC_ERROR)
+                                 (let ([krc (with-view #:mut ([ck n -> cand-keys])
+                                              (with-view ([ops n -> order-progs] [cr n -> child-row] [prow n -> proj-row])
+                                                (if hpj
+                                                    (bv-topk-eval-keys! ops ctx prow cr ck)
+                                                    (bv-topk-eval-keys! ops ctx cr cr ck))))])
+                                   (if (!= krc 0)
+                                       (BV_RC_ERROR)
+                                       (let ([hlen (with-view ([hp n -> heap]) (vec-len hp))])
                                          (if (< hlen cap)
-                                             (let ([prc (if hpj
-                                                            (with-view #:mut ([prow n -> proj-row])
-                                                              (with-view ([dc n -> direct-col] [pr n -> projs] [cr n -> child-row])
-                                                                (bv-eval-project! dc pr (field n preserves-rowid) ctx cr prow)))
-                                                            0)])
-                                               (if (!= prc 0)
-                                                   (BV_RC_ERROR)
-                                                   (begin
-                                                     (with-view #:mut ([ck n -> cand-keys])
-                                                       (with-view ([cr n -> child-row])
-                                                         (bv-rowbuf-reset! ck)
-                                                         (bv-rowbuf-with-slab #:types (Unit) cr
-                                                           (lambda ([csl : (Ref Bytes)])
-                                                             (bv-cell-copy-into-row! ck 0 (bv-rowbuf-get cr fk-u) csl)))))
-                                                     (let ([ent (with-view ([prow n -> proj-row] [cr n -> child-row] [ck n -> cand-keys])
-                                                                  (if hpj
-                                                                      (bv-topk-make-entry prow ck orig)
-                                                                      (bv-topk-make-entry cr ck orig)))])
-                                                       (with-view #:mut ([hp n -> heap])
-                                                         (with-view ([od n -> order-desc] [on n -> order-nulls] [oc n -> order-colls])
-                                                           (vec-push! hp ent)
-                                                           (bv-topk-sift-up! hp hlen od on oc nob))))
-                                                     (bv-ctx-buf-add! ctx 1)
-                                                     (recur))))
-                                             ;; Heap FULL -> direct 1-key compare against heap[0] with ZERO alloc/eval!
-                                             (let ([better
-                                                    (with-view ([hp n -> heap] [cr n -> child-row])
-                                                      (let ([va (bv-rowbuf-get cr fk-u)])
-                                                        (bv-rowbuf-with-slab #:types (bool) cr
-                                                          (lambda ([csl : (Ref Bytes)])
-                                                            (vec-with-ref #:types (BvTopKEntry bool) hp 0
-                                                              (lambda ([top : (Ref BvTopKEntry)])
-                                                                (with-view ([tkc top -> key-cells] [tks top -> key-slab])
-                                                                  (let ([vb (vec-with-slice #:types (BvCell BvCell) tkc
-                                                                              (lambda ([s : (Ref (Slice BvCell m))] [m : u64])
-                                                                                (if (> m 0) (slice-ref s 0) (bv-cell-null))))])
-                                                                    (bv-topk-better-1key? va csl vb tks fdesc fnord fcoll))))
-                                                              #f)))))])
-                                               (if (not better)
-                                                   (recur)
-                                                   (let ([prc (if hpj
-                                                                  (with-view #:mut ([prow n -> proj-row])
-                                                                    (with-view ([dc n -> direct-col] [pr n -> projs] [cr n -> child-row])
-                                                                      (bv-eval-project! dc pr (field n preserves-rowid) ctx cr prow)))
-                                                                  0)])
-                                                     (if (!= prc 0)
-                                                         (BV_RC_ERROR)
-                                                         (begin
-                                                           (with-view #:mut ([ck n -> cand-keys])
-                                                             (with-view ([cr n -> child-row])
-                                                               (bv-rowbuf-reset! ck)
-                                                               (bv-rowbuf-with-slab #:types (Unit) cr
-                                                                 (lambda ([csl : (Ref Bytes)])
-                                                                   (bv-cell-copy-into-row! ck 0 (bv-rowbuf-get cr fk-u) csl)))))
-                                                           (with-view #:mut ([hp n -> heap])
-                                                             (with-view ([prow n -> proj-row] [cr n -> child-row] [ck n -> cand-keys]
-                                                                         [od n -> order-desc] [on n -> order-nulls] [oc n -> order-colls])
-                                                               (let ([_ok (vec-with-mut #:types (BvTopKEntry i32) hp 0
-                                                                            (lambda ([top : (Mut BvTopKEntry)])
-                                                                              (if hpj
-                                                                                  (bv-topk-overwrite-entry! top prow ck orig)
-                                                                                  (bv-topk-overwrite-entry! top cr ck orig))
-                                                                              0)
-                                                                            0)])
-                                                                 (bv-topk-sift-down! hp hlen 0 od on oc nob))))
-                                                           (recur))))))))]
-                                      [(and hpj konc)
-                                       ;; General Filter-Before-Project path (multi-key or expression ORDER BY)
-                                       (let ([krc (with-view #:mut ([ck n -> cand-keys])
-                                                    (with-view ([ops n -> order-progs] [cr n -> child-row])
-                                                      (bv-topk-eval-keys! ops ctx cr cr ck)))])
-                                         (if (!= krc 0)
-                                             (BV_RC_ERROR)
-                                             (let ([hlen (with-view ([hp n -> heap]) (vec-len hp))])
-                                               (if (< hlen cap)
-                                                   (let ([prc (with-view #:mut ([prow n -> proj-row])
-                                                                (with-view ([dc n -> direct-col] [pr n -> projs] [cr n -> child-row])
-                                                                  (bv-eval-project! dc pr (field n preserves-rowid) ctx cr prow)))])
-                                                     (if (!= prc 0)
-                                                         (BV_RC_ERROR)
-                                                         (begin
-                                                           (let ([ent (with-view ([prow n -> proj-row] [ck n -> cand-keys])
-                                                                        (bv-topk-make-entry prow ck orig))])
-                                                             (with-view #:mut ([hp n -> heap])
-                                                               (with-view ([od n -> order-desc] [on n -> order-nulls] [oc n -> order-colls])
-                                                                 (vec-push! hp ent)
-                                                                 (bv-topk-sift-up! hp hlen od on oc nob))))
-                                                           (bv-ctx-buf-add! ctx 1)
-                                                           (recur))))
-                                                   (let ([better
-                                                          (with-view ([hp n -> heap] [ck n -> cand-keys]
-                                                                      [od n -> order-desc] [on n -> order-nulls] [oc n -> order-colls])
-                                                            (vec-with-ref #:types (BvTopKEntry bool) hp 0
-                                                              (lambda ([top : (Ref BvTopKEntry)])
-                                                                (with-view ([cka ck -> cells] [ksa ck -> slab]
-                                                                            [tkc top -> key-cells] [tks top -> key-slab])
-                                                                  (< (bv-topk-cmp-keys cka ksa orig tkc tks (field top orig-idx)
-                                                                                       od on oc nob)
-                                                                     0)))
-                                                              #f))])
-                                                     (if (not better)
-                                                         (recur)
-                                                         (let ([prc (with-view #:mut ([prow n -> proj-row])
-                                                                      (with-view ([dc n -> direct-col] [pr n -> projs] [cr n -> child-row])
-                                                                        (bv-eval-project! dc pr (field n preserves-rowid) ctx cr prow)))])
-                                                           (if (!= prc 0)
-                                                               (BV_RC_ERROR)
-                                                               (begin
-                                                                 (with-view #:mut ([hp n -> heap])
-                                                                   (with-view ([prow n -> proj-row] [ck n -> cand-keys]
-                                                                               [od n -> order-desc] [on n -> order-nulls] [oc n -> order-colls])
-                                                                     (let ([_ok (vec-with-mut #:types (BvTopKEntry i32) hp 0
-                                                                                  (lambda ([top : (Mut BvTopKEntry)])
-                                                                                    (bv-topk-overwrite-entry! top prow ck orig)
-                                                                                    0)
-                                                                                  0)])
-                                                                       (bv-topk-sift-down! hp hlen 0 od on oc nob))))
-                                                                 (recur))))))))))]
-                                      [else
-                                       ;; General path: Mode A (alias/positional ORDER BY -> proj first into `proj-row`)
-                                       ;; or Mode B (`!has-projs` -> `child-row` IS output row!)
-                                       (let ([prc (if hpj
-                                                      (with-view #:mut ([prow n -> proj-row])
-                                                        (with-view ([dc n -> direct-col] [pr n -> projs] [cr n -> child-row])
-                                                          (bv-eval-project! dc pr (field n preserves-rowid) ctx cr prow)))
-                                                      0)])
-                                         (if (!= prc 0)
-                                             (BV_RC_ERROR)
-                                             (let ([krc (with-view #:mut ([ck n -> cand-keys])
-                                                          (with-view ([ops n -> order-progs] [cr n -> child-row] [prow n -> proj-row])
-                                                            (if hpj
-                                                                (bv-topk-eval-keys! ops ctx prow cr ck)
-                                                                (bv-topk-eval-keys! ops ctx cr cr ck))))])
-                                               (if (!= krc 0)
-                                                   (BV_RC_ERROR)
-                                                   (let ([hlen (with-view ([hp n -> heap]) (vec-len hp))])
-                                                     (if (< hlen cap)
-                                                         (begin
-                                                           (let ([ent (with-view ([prow n -> proj-row] [cr n -> child-row] [ck n -> cand-keys])
-                                                                        (if hpj
-                                                                            (bv-topk-make-entry prow ck orig)
-                                                                            (bv-topk-make-entry cr ck orig)))])
-                                                             (with-view #:mut ([hp n -> heap])
-                                                               (with-view ([od n -> order-desc] [on n -> order-nulls] [oc n -> order-colls])
-                                                                 (vec-push! hp ent)
-                                                                 (bv-topk-sift-up! hp hlen od on oc nob))))
-                                                           (bv-ctx-buf-add! ctx 1)
-                                                           (recur))
-                                                         (let ([better
-                                                                (with-view ([hp n -> heap] [ck n -> cand-keys]
-                                                                            [od n -> order-desc] [on n -> order-nulls] [oc n -> order-colls])
-                                                                  (vec-with-ref #:types (BvTopKEntry bool) hp 0
-                                                                    (lambda ([top : (Ref BvTopKEntry)])
-                                                                      (with-view ([cka ck -> cells] [ksa ck -> slab]
-                                                                                  [tkc top -> key-cells] [tks top -> key-slab])
-                                                                        (< (bv-topk-cmp-keys cka ksa orig tkc tks (field top orig-idx)
-                                                                                             od on oc nob)
-                                                                           0)))
-                                                                    #f))])
-                                                           (when better
-                                                             (with-view #:mut ([hp n -> heap])
-                                                               (with-view ([prow n -> proj-row] [cr n -> child-row] [ck n -> cand-keys]
-                                                                           [od n -> order-desc] [on n -> order-nulls] [oc n -> order-colls])
-                                                                 (let ([_ok (vec-with-mut #:types (BvTopKEntry i32) hp 0
-                                                                              (lambda ([top : (Mut BvTopKEntry)])
-                                                                                (if hpj
-                                                                                    (bv-topk-overwrite-entry! top prow ck orig)
-                                                                                    (bv-topk-overwrite-entry! top cr ck orig))
-                                                                                0)
-                                                                              0)])
-                                                                   (bv-topk-sift-down! hp hlen 0 od on oc nob)))))
-                                                           (recur))))))))]))]))])))))])
-             (if (!= build-rc 0)
-                 build-rc
-                 (let ([ep (field n emit-pos)]
-                       [ee (field n emit-end)])
-                   (if (< ep ee)
-                       (begin
-                         (with-view ([hp n -> heap])
-                           (let ([_ok
-                                  (vec-with-ref #:types (BvTopKEntry i32) hp ep
-                                    (lambda ([ent : (Ref BvTopKEntry)])
-                                      (bv-rowbuf-reset! out)
-                                      (set-field! out rowid (field ent rowid))
-                                      (set-field! out has-rowid (field ent has-rowid))
-                                      (with-view ([rc ent -> row-cells] [rs ent -> row-slab])
-                                        (vec-with-slice #:types (BvCell Unit) rc
-                                          (lambda ([sa : (Ref (Slice BvCell sn))] [sn : u64])
-                                            (for-index ([i sn])
-                                              (bv-cell-copy-into-row! out i (slice-ref sa i) rs)))))
-                                      0)
-                                    0)])
-                             (void)))
-                         (set-field! n emit-pos (+ ep 1))
-                         (bv-ctx-buf-sub! ctx 1)
-                         (BV_RC_ROW))
-                       (BV_RC_DONE)))))))
+                                             (begin
+                                               (bv-topk-heap-push! n ctx hpj orig hlen nob)
+                                               (recur))
+                                             (begin
+                                               (when (bv-topk-cand-better? n orig nob)
+                                                 (bv-topk-heap-replace! n hpj orig hlen nob))
+                                               (recur)))))))]))]))])))])
+    (when (!= build-rc 0) (return build-rc))
+    (let ([ep (field n emit-pos)]
+          [ee (field n emit-end)])
+      (if (< ep ee)
+          (begin
+            (with-view ([hp n -> heap])
+              (when-let ([(Some ent) (vec-get hp ep)])
+                (bv-rowbuf-reset! out)
+                (set-field! out rowid (field ent rowid))
+                (set-field! out has-rowid (field ent has-rowid))
+                (with-view ([(sa sn) ent -> row-cells (vec-slice)] [rs ent -> row-slab])
+                  (for-index ([i sn])
+                    (bv-cell-copy-into-row! out i (slice-ref sa i) rs)))))
+            (set-field! n emit-pos (+ ep 1))
+            (bv-ctx-buf-sub! ctx 1)
+            (BV_RC_ROW))
+          (BV_RC_DONE)))))
 
 (define-fn (bv-union-all-next! [n : (Mut BvUnionAllState)]
                                [tx : (Mut TxState)]
                                [ctx : (Mut BvExecCtx)]
                                [out : (Mut BvRowBuf)]) -> i32 #:inline never
-       (let ([nb (with-view ([brs n -> branches]) (vec-len brs))])
-         (loop ()
-           (let ([ci (field n cur-idx)])
-             (if (>= ci nb)
-                 (BV_RC_DONE)
-                 (let ([rc (with-view #:mut ([brs n -> branches])
-                             (vec-with-mut #:types (BvNode i32) brs ci
-                               (lambda ([ch : (Mut BvNode)]) (bv-node-next! ch tx ctx out))
-                               (BV_RC_DONE)))])
-                   (if (= rc (BV_RC_DONE))
-                       (begin (set-field! n cur-idx (+ ci 1)) (recur))
-                       rc)))))))
+  (let ([nb (with-view ([brs n -> branches]) (vec-len brs))])
+    (loop ()
+      (let ([ci (field n cur-idx)])
+        (if (>= ci nb)
+            (BV_RC_DONE)
+            (let ([rc (with-view #:mut ([brs n -> branches])
+                        (if-let ([(Some ch) (vec-get-mut brs ci)])
+                          (bv-node-next! ch tx ctx out)
+                          (BV_RC_DONE)))])
+              (if (= rc (BV_RC_DONE))
+                  (begin (set-field! n cur-idx (+ ci 1)) (recur))
+                  rc)))))))
 
 (define-fn (bv-nlj-next! [n : (Mut BvNljState)]
                          [tx : (Mut TxState)]
@@ -4896,45 +4484,36 @@
                       (let ([m-ok
                              (if (= nm 0)
                                  #t
-                                 (with-view ([ml n -> match-l] [mr n -> match-r] [mc n -> match-coll]
+                                 (with-view ([(mla mln) n -> match-l (vec-slice)]
+                                             [(mra mrn) n -> match-r (vec-slice)]
+                                             [(mca mcn) n -> match-coll (vec-slice)]
                                              [orow n -> outer-row] [irow n -> inner-row])
-                                   (bv-rowbuf-with-slab #:types (bool) orow
-                                     (lambda ([osl : (Ref Bytes)])
-                                       (bv-rowbuf-with-slab #:types (bool) irow
-                                         (lambda ([isl : (Ref Bytes)])
-                                           (vec-with-slice #:types (u32 bool) ml
-                                             (lambda ([mla : (Ref (Slice u32 mln))] [mln : u64])
-                                               (vec-with-slice #:types (u32 bool) mr
-                                                 (lambda ([mra : (Ref (Slice u32 mrn))] [mrn : u64])
-                                                   (vec-with-slice #:types (u8 bool) mc
-                                                     (lambda ([mca : (Ref (Slice u8 mcn))] [mcn : u64])
-                                                       (let* ([m0  (bv-u64-min mln mrn)]
-                                                              [lim (bv-u64-min nm m0)])
-                                                         (loop ([m : u64 0]) #:invariant (<= m lim)
-                                                           (if (< m lim)
-                                                               (let* ([lv   (bv-rowbuf-get orow (zext u64 (slice-ref mla m)))]
-                                                                      [rv0  (bv-rowbuf-get irow (zext u64 (slice-ref mra m)))]
-                                                                      [rv   (if (or (= (field rv0 tag) 3) (= (field rv0 tag) 4))
-                                                                                (BvCell (field rv0 tag) 3 0 0 (BvNum #:ival 0) (field rv0 off) (field rv0 len))
-                                                                                rv0)]
-                                                                      [coll (if (< m mcn) (slice-ref mca m) (trunc u8 0))])
-                                                                 (if (or (= (field lv tag) 5) (= (field rv tag) 5)
-                                                                         (!= (bv-cell-cmp lv rv coll osl osl osl isl) 0))
-                                                                     #f
-                                                                     (recur (+! m 1))))
-                                                               #t)))))))))))))))])
+                                   (let* ([osl (bv-rowbuf-slab orow)]
+                                          [isl (bv-rowbuf-slab irow)]
+                                          [m0  (bv-u64-min mln mrn)]
+                                          [lim (bv-u64-min nm m0)])
+                                     (loop ([m : u64 0]) #:invariant (<= m lim)
+                                       (if (< m lim)
+                                           (let* ([lv   (bv-rowbuf-get orow (zext u64 (slice-ref mla m)))]
+                                                  [rv0  (bv-rowbuf-get irow (zext u64 (slice-ref mra m)))]
+                                                  [rv   (if (or (= (field rv0 tag) 3) (= (field rv0 tag) 4))
+                                                            (BvCell (field rv0 tag) 3 0 0 (BvNum #:ival 0) (field rv0 off) (field rv0 len))
+                                                            rv0)]
+                                                  [coll (if (< m mcn) (slice-ref mca m) (trunc u8 0))])
+                                             (if (or (= (field lv tag) 5) (= (field rv tag) 5)
+                                                     (!= (bv-cell-cmp lv rv coll osl osl osl isl) 0))
+                                                 #f
+                                                 (recur (+! m 1))))
+                                           #t)))))])
                         (let ([ok : i32
                                (if (not m-ok)
                                    0
                                    (with-view ([preds n -> preds] [orow n -> outer-row] [irow n -> inner-row])
                                      (if (= (vec-len preds) 0)
                                          1
-                                         (bv-rowbuf-with-slab #:types (i32) orow
-                                           (lambda ([osl : (Ref Bytes)])
-                                             (bv-rowbuf-with-slab #:types (i32) irow
-                                               (lambda ([isl : (Ref Bytes)])
-                                                 (with-view ([ocs orow -> cells] [ics irow -> cells])
-                                                   (bv-eval-preds-2! preds ctx ocs osl 0 #f ics isl)))))))))])
+                                         (with-view ([ocs orow -> cells] [ics irow -> cells])
+                                           (bv-eval-preds-2! preds ctx ocs (bv-rowbuf-slab orow) 0 #f
+                                                             ics (bv-rowbuf-slab irow))))))])
                           (cond
                             [(< ok 0) (BV_RC_ERROR)]
                             [(> ok 0)
@@ -4946,685 +4525,624 @@
                             [(bv-ctx-budget-exhausted? ctx)     (BV_RC_YIELD)]
                             [else (recur)]))))]))))))
 
+(define-fn (bv-pk-inlj-lookup! [n : (Mut BvPkInljState)] [tx : (Mut TxState)]
+                               [ctx : (Mut BvExecCtx)] [out : (Mut BvRowBuf)]
+                               [tid : u32] [pk : i64] [lnc : u64] [rnc : u64]
+                               [cmask : u64] [klm : u64] [krm : u64]) -> i32 #:inline always
+  (let ([sres (ScanResultBox 0 0)] ; 0=miss, 1=matched, -1=err
+        [has-def (with-view ([tm n -> tm]) (field tm has-defaults))])
+    (set-field! ctx fullscan-steps (+ (field ctx fullscan-steps) 1))
+    (bv-ctx-budget-consume! ctx 1)
+    (with-view #:mut ([irow n -> inner-row])
+      (with-view ([fr n -> fast-root] [tm n -> tm] [orow n -> outer-row]
+                  [pi n -> pushed-inner] [ep n -> extra-preds])
+        (match fr
+          [(SomeNode troot)
+           (let ([_f (handle
+                       (btree-get-span-untracked troot pk)
+                       [(EmitValSpan buf off len)
+                        (if (!= (bv-decode-private! tm pk buf off len cmask irow) 0)
+                            (begin (set-field! ctx err-code 11) (set-field! sres rc -1))
+                            (let ([m (if has-def
+                                         (with-view ([s irow -> slab])
+                                           (bv-inlj-finish-match! ctx orow lnc irow rnc s pk -1 klm krm pi ep out))
+                                         (bv-inlj-finish-match! ctx orow lnc irow rnc buf pk -1 klm krm pi ep out))])
+                              (set-field! sres rc m)))])])
+             (field sres rc))]
+          [(NoNode)
+           (handle
+             (let ([_f (handle
+                         (tx-get-span tx tid pk)
+                         [(EmitValSpan buf off len)
+                          (if (!= (bv-decode-table-row! tm pk buf off len cmask #t irow) 0)
+                              (begin (set-field! ctx err-code 11) (set-field! sres rc -1))
+                              (let ([m (with-view ([s irow -> slab])
+                                         (bv-inlj-finish-match! ctx orow lnc irow rnc s pk -1 klm krm pi ep out))])
+                                (set-field! sres rc m)))])])
+               (if (bv-ctx-check-page-err! ctx) -1 (field sres rc)))
+             [(TableNotFound)
+              (set-field! ctx err-code 1)
+              -1])])))))
+
 (define-fn (bv-pk-inlj-next! [n : (Mut BvPkInljState)]
                              [tx : (Mut TxState)]
                              [ctx : (Mut BvExecCtx)]
                              [out : (Mut BvRowBuf)]) -> i32 #:inline never
-       (let ([lnc   (zext u64 (field n lnc))]
-             [rnc   (zext u64 (field n rnc))]
-             [jkind (field n join-kind)]
-             [tid   (with-view ([tm n -> tm]) (field tm table-id))]
-             [cmask (field n col-mask)]
-             [klm   (field n keep-left)]
-             [krm   (field n keep-right)]
-             [aff-l (field n drv-aff-l)])
-         (unless (field n fast-root-init)
-           (set-field! n fast-root (tx-table-fast-root tx tid))
-           (set-field! n fast-root-init #t))
-         (loop ()
+  (let ([lnc   (zext u64 (field n lnc))]
+        [rnc   (zext u64 (field n rnc))]
+        [jkind (field n join-kind)]
+        [tid   (with-view ([tm n -> tm]) (field tm table-id))]
+        [cmask (field n col-mask)]
+        [klm   (field n keep-left)]
+        [krm   (field n keep-right)]
+        [aff-l (field n drv-aff-l)])
+    (unless (field n fast-root-init)
+      (set-field! n fast-root (tx-table-fast-root tx tid))
+      (set-field! n fast-root-init #t))
+    (loop ()
+      (cond
+        [(field n outer-eof) (BV_RC_DONE)]
+        [(bv-ctx-check-interrupt-now! ctx) (BV_RC_ERROR)]
+        [(bv-ctx-budget-exhausted? ctx)    (BV_RC_YIELD)]
+        [else
+         (let ([orc (with-view #:mut ([ob n -> outer] [orow n -> outer-row])
+                      (let-view #:mut ([o (box-deref ob)])
+                        (bv-pull! o tx ctx orow #t)))])
            (cond
-             [(field n outer-eof) (BV_RC_DONE)]
-             [(bv-ctx-check-interrupt-now! ctx) (BV_RC_ERROR)]
-             [(bv-ctx-budget-exhausted? ctx)    (BV_RC_YIELD)]
+             [(= orc (BV_RC_DONE)) (set-field! n outer-eof #t) (BV_RC_DONE)]
+             [(!= orc (BV_RC_ROW)) orc]
              [else
-              (let ([orc (with-view #:mut ([ob n -> outer] [orow n -> outer-row])
-                           (let-view #:mut ([o (box-deref ob)])
-                             (bv-pull! o tx ctx orow #t)))])
-                (cond
-                  [(= orc (BV_RC_DONE)) (set-field! n outer-eof #t) (BV_RC_DONE)]
-                  [(!= orc (BV_RC_ROW)) orc]
-                  [else
-                   ;; Evaluate driving left key -> exact i64 PK
-                   (let ([pk-res
-                          (with-view ([dp n -> drv-prog] [orow n -> outer-row])
-                            (let ([lv (bv-inlj-key! dp (field n drv-col) ctx orow)])
-                              (if (!= (field ctx err-code) 0)
-                                  (StrictIntRes #f -1)
-                                  (if (= (field lv tag) 5)
-                                      (StrictIntRes #f 0)
-                                      (with-view #:mut ([est ctx -> eval-st])
-                                        (with-view #:mut ([sc est -> scratch])
-                                          (bv-rowbuf-with-slab #:types (StrictIntRes) orow
-                                            (lambda ([osl : (Ref Bytes)])
-                                              (with-view ([lsl dp -> lit-slab])
-                                                (bv-cell-to-exact-pk lv aff-l sc osl lsl osl))))))))))])
-                     (if (!= (field ctx err-code) 0)
-                         (BV_RC_ERROR)
-                         (let ([match-rc : i32
-                                (if (not (field pk-res ok))
-                                    0
-                                    (let ([pk   (field pk-res val)]
-                                          [sres (ScanResultBox 0 0)]) ; 0=miss, 1=matched, -1=err
-                                      (set-field! ctx fullscan-steps (+ (field ctx fullscan-steps) 1))
-                                      (bv-ctx-budget-consume! ctx 1)
-                                      (let ([has-def (with-view ([tm n -> tm]) (field tm has-defaults))])
-                                        (with-view #:mut ([irow n -> inner-row])
-                                          (with-view ([fr n -> fast-root] [tm n -> tm] [orow n -> outer-row]
-                                                      [pi n -> pushed-inner] [ep n -> extra-preds])
-                                            (match fr
-                                              [(SomeNode troot)
-                                               (let ([_f (handle
-                                                           (btree-get-span-untracked troot pk)
-                                                           [(EmitValSpan buf off len)
-                                                            (if (!= (bv-decode-private! tm pk buf off len cmask irow) 0)
-                                                                (begin (set-field! ctx err-code 11) (set-field! sres rc -1))
-                                                                (let ([m (if has-def
-                                                                             (with-view ([s irow -> slab])
-                                                                               (bv-inlj-finish-match! ctx orow lnc irow rnc s pk -1 klm krm pi ep out))
-                                                                             (bv-inlj-finish-match! ctx orow lnc irow rnc buf pk -1 klm krm pi ep out))])
-                                                                  (set-field! sres rc m)))])])
-                                                 (field sres rc))]
-                                              [(NoNode)
-                                               (handle
-                                                 (let ([_f (handle
-                                                             (tx-get-span tx tid pk)
-                                                             [(EmitValSpan buf off len)
-                                                              (if (!= (bv-decode-table-row! tm pk buf off len cmask #t irow) 0)
-                                                                  (begin (set-field! ctx err-code 11) (set-field! sres rc -1))
-                                                                  (let ([m (with-view ([s irow -> slab])
-                                                                             (bv-inlj-finish-match! ctx orow lnc irow rnc s pk -1 klm krm pi ep out))])
-                                                                    (set-field! sres rc m)))])])
-                                                   (if (bv-ctx-check-page-err! ctx) -1 (field sres rc)))
-                                                 [(TableNotFound)
-                                                  (set-field! ctx err-code 1)
-                                                  -1])]))))))])
-                           (cond
-                             [(< match-rc 0) (BV_RC_ERROR)]
-                             [(= match-rc 1) (BV_RC_ROW)]
-                             [(= jkind 2)
-                              (with-view ([orow n -> outer-row])
-                                (bv-combine-left-null-pad! orow lnc rnc 0 klm krm out))
-                              (BV_RC_ROW)]
-                             [else (recur)]))))]))]))))
+              ;; Evaluate driving left key -> exact i64 PK
+              (let ([pk-res
+                     (with-view ([dp n -> drv-prog] [orow n -> outer-row])
+                       (let ([lv (bv-inlj-key! dp (field n drv-col) ctx orow)])
+                         (if (or (!= (field ctx err-code) 0) (= (field lv tag) 5))
+                             (StrictIntRes #f 0)
+                             (with-view #:mut ([sc ctx -> eval-st scratch])
+                               (with-view ([lsl dp -> lit-slab])
+                                 (let ([osl (bv-rowbuf-slab orow)])
+                                   (bv-cell-to-exact-pk lv aff-l sc osl lsl osl)))))))])
+                (if (!= (field ctx err-code) 0)
+                    (BV_RC_ERROR)
+                    (let ([match-rc : i32
+                           (if (field pk-res ok)
+                               (bv-pk-inlj-lookup! n tx ctx out tid (field pk-res val) lnc rnc cmask klm krm)
+                               0)])
+                      (cond
+                        [(< match-rc 0) (BV_RC_ERROR)]
+                        [(= match-rc 1) (BV_RC_ROW)]
+                        [(= jkind 2)
+                         (with-view ([orow n -> outer-row])
+                           (bv-combine-left-null-pad! orow lnc rnc 0 klm krm out))
+                         (BV_RC_ROW)]
+                        [else (recur)]))))]))]))))
+
+(define-fn (bv-idx-inlj-noncov-row! [tm : (Ref BvTableMeta)] [k : i64]
+                                    [buf : (Ref Bytes)] [off : u64] [len : u64]
+                                    [cmask : u64] [has-def : bool] [drv-ci : i32]
+                                    [lnc : u64] [rnc : u64] [klm : u64] [krm : u64]
+                                    [orow : (Ref BvRowBuf)] [pi : (Ref (Vec BvExprProg))]
+                                    [ep : (Ref (Vec BvExprProg))]
+                                    [ctx : (Mut BvExecCtx)] [irow : (Mut BvRowBuf)]
+                                    [out : (Mut BvRowBuf)] [sres : (Mut ScanResultBox)]) -> bool #:inline always
+  #:requires (and (<= off (field (field buf data) len))
+                  (<= len (- (field (field buf data) len) off)))
+  (set-field! ctx fullscan-steps (+ (field ctx fullscan-steps) 1))
+  (bv-ctx-budget-consume! ctx 1)
+  (when (!= (bv-decode-private! tm k buf off len cmask irow) 0)
+    (set-field! ctx err-code 11)
+    (set-field! sres rc (BV_RC_ERROR))
+    (return #f))
+  (let ([m (if has-def
+               (with-view ([s irow -> slab])
+                 (bv-inlj-finish-match! ctx orow lnc irow rnc s k drv-ci klm krm pi ep out))
+               (bv-inlj-finish-match! ctx orow lnc irow rnc buf k drv-ci klm krm pi ep out))])
+    (cond
+      [(< m 0) (set-field! sres rc (BV_RC_ERROR)) #f]
+      [(> m 0) (set-field! sres rc (BV_RC_ROW)) #f]
+      [(bv-ctx-check-interrupt-tick! ctx) (set-field! sres rc (BV_RC_ERROR)) #f]
+      [(bv-ctx-budget-exhausted? ctx)     (set-field! sres rc (BV_RC_YIELD)) #f]
+      [else #t])))
 
 (define-fn (bv-idx-inlj-next! [n : (Mut BvIdxInljState)]
                               [tx : (Mut TxState)]
                               [ctx : (Mut BvExecCtx)]
                               [out : (Mut BvRowBuf)]) -> i32 #:inline never
-       (let* ([lnc    (zext u64 (field n lnc))]
-              [rnc    (zext u64 (field n rnc))]
-              [jkind  (field n join-kind)]
-              [is-cov (field n is-covering)]
-              [cmask  (field n col-mask)]
-              [klm    (field n keep-left)]
-              [krm    (field n keep-right)]
-              [drv-ci (field n drv-r-ci)]
-              [drv-l  (field n drv-col)]
-              [aff-l  (field n drv-aff-l)]
-              [aff-r  (field n drv-aff-r)]
-              [l-num  (bv-aff-is-num? aff-l)]
-              [r-num  (bv-aff-is-num? aff-r)]
-              [iid     (with-view ([im n -> im]) (field im index-id))]
-              [without (with-view ([tm n -> tm]) (field tm without-rowid))]
-              [is-cpk  (with-view ([im n -> im]) (field im is-clustered-pk))]
-              [tid     (if (or is-cov is-cpk) 4294967295 (with-view ([tm n -> tm]) (field tm table-id)))]
-              [coll0   (with-view ([im n -> im colls array-slice]) (slice-ref im 0))]
-              [desc0   (!= (with-view ([im n -> im desc array-slice]) (slice-ref im 0)) 0)]
-              [has-def (with-view ([tm n -> tm]) (field tm has-defaults))])
-         (loop ()
+  (let* ([lnc    (zext u64 (field n lnc))]
+         [rnc    (zext u64 (field n rnc))]
+         [jkind  (field n join-kind)]
+         [is-cov (field n is-covering)]
+         [cmask  (field n col-mask)]
+         [klm    (field n keep-left)]
+         [krm    (field n keep-right)]
+         [drv-ci (field n drv-r-ci)]
+         [drv-l  (field n drv-col)]
+         [aff-l  (field n drv-aff-l)]
+         [aff-r  (field n drv-aff-r)]
+         [l-num  (bv-aff-is-num? aff-l)]
+         [r-num  (bv-aff-is-num? aff-r)]
+         [iid     (with-view ([im n -> im]) (field im index-id))]
+         [without (with-view ([tm n -> tm]) (field tm without-rowid))]
+         [is-cpk  (with-view ([im n -> im]) (field im is-clustered-pk))]
+         [tid     (if (or is-cov is-cpk) 4294967295 (with-view ([tm n -> tm]) (field tm table-id)))]
+         [coll0   (with-view ([im n -> im colls array-slice]) (slice-ref im 0))]
+         [desc0   (!= (with-view ([im n -> im desc array-slice]) (slice-ref im 0)) 0)]
+         [has-def (with-view ([tm n -> tm]) (field tm has-defaults))])
+    (loop ()
+      (cond
+        ;; 1. Active inner index cursor for current outer_row -> pull next matching inner row!
+        [(and (field n has-outer) (field n cur-active))
+         (cond
+           [(bv-ctx-check-interrupt-now! ctx) (BV_RC_ERROR)]
+           [(bv-ctx-budget-exhausted? ctx)    (BV_RC_YIELD)]
+           [else
+            (let ([sres (ScanResultBox (BV_RC_DONE) 0)])
+              (if is-cov
+                  (let ([_g (with-view #:mut ([cr n -> cur] [irow n -> inner-row])
+                              (with-view ([tm n -> tm] [im n -> im] [orow n -> outer-row]
+                                          [pi n -> pushed-inner] [ep n -> extra-preds])
+                                (handle
+                                  (tx-index-cursor-scan-keys! cr)
+                                  [(KScanKeySpan kbuf koff klen rid)
+                                   (set-field! ctx fullscan-steps (+ (field ctx fullscan-steps) 1))
+                                   (bv-ctx-budget-consume! ctx 1)
+                                   (let ([drc (with-view #:mut ([sc ctx -> eval-st scratch])
+                                                (bv-read-covered! tx tm im rid kbuf koff klen cmask irow sc))])
+                                     (if (!= drc 0)
+                                         (begin (set-field! ctx err-code 11) (set-field! sres rc (BV_RC_ERROR)) #f)
+                                         (let* ([null-drv (and (>= drv-ci 0)
+                                                               (= (field (bv-rowbuf-get irow (zext u64 drv-ci)) tag) 5))]
+                                                [ok1 : i32 (if null-drv
+                                                         0
+                                                         (if (= (vec-len pi) 0)
+                                                             1
+                                                             (with-view ([ics irow -> cells] [isl irow -> slab])
+                                                               (bv-eval-preds-1! pi ctx ics isl rid (not without)))))]
+                                                [ok2 : i32 (if (<= ok1 0)
+                                                         ok1
+                                                         (if (= (vec-len ep) 0)
+                                                             1
+                                                             (with-view ([ocs orow -> cells]
+                                                                         [ics irow -> cells] [isl irow -> slab])
+                                                               (bv-eval-preds-2! ep ctx ocs (bv-rowbuf-slab orow) 0 #f ics isl))))])
+                                           (cond
+                                             [(< ok2 0) (set-field! sres rc (BV_RC_ERROR)) #f]
+                                             [(> ok2 0)
+                                              (bv-combine-rows! orow lnc irow rnc 0 klm krm out)
+                                              (set-field! sres rc (BV_RC_ROW))
+                                              #f]
+                                             [(bv-ctx-check-interrupt-tick! ctx) (set-field! sres rc (BV_RC_ERROR)) #f]
+                                             [(bv-ctx-budget-exhausted? ctx)     (set-field! sres rc (BV_RC_YIELD)) #f]
+                                             [else #t]))))])))])
+                    (void))
+                  (handle
+                    (let ([_g (with-view #:mut ([cr n -> cur] [irow n -> inner-row])
+                                (with-view ([tm n -> tm] [orow n -> outer-row]
+                                            [pi n -> pushed-inner] [ep n -> extra-preds])
+                                  (if without
+                                      (handle
+                                        (if is-cpk
+                                            (tx-index-cursor-scan-kv! cr)
+                                            (tx-index-cursor-scan-clustered-rows! cr tx))
+                                        [(KScanKvSpan _kb _ko _kl buf off len)
+                                         (bv-idx-inlj-noncov-row! tm 0 buf off len cmask has-def drv-ci
+                                                                  lnc rnc klm krm orow pi ep ctx irow out sres)])
+                                      (handle
+                                        (tx-index-cursor-scan-rows! cr tx)
+                                        [(ScanKvSpan k buf off len)
+                                         (bv-idx-inlj-noncov-row! tm k buf off len cmask has-def drv-ci
+                                                                  lnc rnc klm krm orow pi ep ctx irow out sres)]))))])
+                      (void))
+                    [(TableNotFound)
+                     (set-field! ctx err-code 1)
+                     (set-field! sres rc (BV_RC_ERROR))]))
+              (if (bv-ctx-check-page-err! ctx)
+                  (BV_RC_ERROR)
+                  (let ([rc (field sres rc)])
+                    (cond
+                      [(= rc (BV_RC_ROW))
+                       (set-field! n single-match (and is-cov (not without) (field ctx memo-enabled) (not (field n outer-matched))))
+                       (set-field! n outer-matched #t)
+                       (BV_RC_ROW)]
+                      [(= rc (BV_RC_DONE))
+                       ;; The cursor must be exhausted before publishing:
+                       ;; a second match or an early reset cancels it.
+                       (when (and (field n single-match) (field ctx memo-enabled)
+                                  (with-view ([im n -> im]) (= (field im ncols) 1)))
+                         (with-view #:mut ([memo ctx -> memo])
+                           (with-view ([lo n -> lo-k] [ir n -> inner-row])
+                             (bv-probe-save! memo (field n probe-id) (field ir rowid) #t lo 0 0))))
+                       (set-field! n single-match #f)
+                       (set-field! n cur-active #f)
+                       (recur)]
+                      [else rc]))))])]
+
+        ;; 2. Finish current outer_row (emit NULL pad if LEFT JOIN && !outer-matched)
+        [(field n has-outer)
+         (let ([pad (and (= jkind 2) (not (field n outer-matched)))])
+           (set-field! n has-outer #f)
+           (bv-ctx-buf-sub! ctx 1)
+           (if pad
+               (begin
+                 (with-view ([orow n -> outer-row])
+                   (bv-combine-left-null-pad! orow lnc rnc 0 klm krm out))
+                 (BV_RC_ROW))
+               (recur)))]
+
+        ;; 3. Pull next outer row and seek index cursor
+        [(field n outer-eof) (BV_RC_DONE)]
+        [(bv-ctx-check-interrupt-now! ctx) (BV_RC_ERROR)]
+        [(bv-ctx-budget-exhausted? ctx)    (BV_RC_YIELD)]
+        [else
+         (let ([orc (with-view #:mut ([ob n -> outer] [orow n -> outer-row])
+                      (let-view #:mut ([o (box-deref ob)])
+                        (bv-pull! o tx ctx orow #t)))])
            (cond
-             ;; 1. Active inner index cursor for current outer_row -> pull next matching inner row!
-             [(and (field n has-outer) (field n cur-active))
-              (cond
-                [(bv-ctx-check-interrupt-now! ctx) (BV_RC_ERROR)]
-                [(bv-ctx-budget-exhausted? ctx)    (BV_RC_YIELD)]
-                [else
-                 (let ([sres (ScanResultBox (BV_RC_DONE) 0)])
-                   (if is-cov
-                       (let ([_g (with-view #:mut ([cr n -> cur] [irow n -> inner-row])
-                                   (with-view ([tm n -> tm] [im n -> im] [orow n -> outer-row]
-                                               [pi n -> pushed-inner] [ep n -> extra-preds])
-                                     (handle
-                                       (tx-index-cursor-scan-keys! cr)
-                                       [(KScanKeySpan kbuf koff klen rid)
-                                        (set-field! ctx fullscan-steps (+ (field ctx fullscan-steps) 1))
-                                        (bv-ctx-budget-consume! ctx 1)
-                                        (let ([drc (with-view #:mut ([est ctx -> eval-st])
-                                                     (with-view #:mut ([sc est -> scratch])
-                                                       (bv-read-covered! tx tm im rid kbuf koff klen cmask irow sc)))])
-                                          (if (!= drc 0)
-                                              (begin (set-field! ctx err-code 11) (set-field! sres rc (BV_RC_ERROR)) #f)
-                                              (let* ([null-drv (and (>= drv-ci 0)
-                                                                    (= (field (bv-rowbuf-get irow (zext u64 drv-ci)) tag) 5))]
-                                                     [ok1 : i32 (if null-drv
-                                                              0
-                                                              (if (= (vec-len pi) 0)
-                                                                  1
-                                                                  (with-view ([ics irow -> cells] [isl irow -> slab])
-                                                                    (bv-eval-preds-1! pi ctx ics isl rid (not without)))))]
-                                                     [ok2 : i32 (if (<= ok1 0)
-                                                              ok1
-                                                              (if (= (vec-len ep) 0)
-                                                                  1
-                                                                  (bv-rowbuf-with-slab #:types (i32) orow
-                                                                    (lambda ([osl : (Ref Bytes)])
-                                                                      (with-view ([ocs orow -> cells]
-                                                                                  [ics irow -> cells] [isl irow -> slab])
-                                                                        (bv-eval-preds-2! ep ctx ocs osl 0 #f ics isl))))))])
-                                                (cond
-                                                  [(< ok2 0) (set-field! sres rc (BV_RC_ERROR)) #f]
-                                                  [(> ok2 0)
-                                                   (bv-combine-rows! orow lnc irow rnc 0 klm krm out)
-                                                   (set-field! sres rc (BV_RC_ROW))
-                                                   #f]
-                                                  [(bv-ctx-check-interrupt-tick! ctx) (set-field! sres rc (BV_RC_ERROR)) #f]
-                                                  [(bv-ctx-budget-exhausted? ctx)     (set-field! sres rc (BV_RC_YIELD)) #f]
-                                                  [else #t]))))])))])
-                         (void))
-                       (handle
-                         (let ([_g (with-view #:mut ([cr n -> cur] [irow n -> inner-row])
-                                     (with-view ([tm n -> tm] [orow n -> outer-row]
-                                                 [pi n -> pushed-inner] [ep n -> extra-preds])
-                                       (if without
-                                           (handle
-                                             (if is-cpk
-                                                 (tx-index-cursor-scan-kv! cr)
-                                                 (tx-index-cursor-scan-clustered-rows! cr tx))
-                                             [(KScanKvSpan _kb _ko _kl buf off len)
-                                              (set-field! ctx fullscan-steps (+ (field ctx fullscan-steps) 1))
-                                              (bv-ctx-budget-consume! ctx 1)
-                                              (if (!= (bv-decode-private! tm 0 buf off len cmask irow) 0)
-                                                  (begin (set-field! ctx err-code 11) (set-field! sres rc (BV_RC_ERROR)) #f)
-                                                  (let ([m (if has-def
-                                                               (with-view ([s irow -> slab])
-                                                                 (bv-inlj-finish-match! ctx orow lnc irow rnc s 0 drv-ci klm krm pi ep out))
-                                                               (bv-inlj-finish-match! ctx orow lnc irow rnc buf 0 drv-ci klm krm pi ep out))])
-                                                    (cond
-                                                      [(< m 0) (set-field! sres rc (BV_RC_ERROR)) #f]
-                                                      [(> m 0) (set-field! sres rc (BV_RC_ROW)) #f]
-                                                      [(bv-ctx-check-interrupt-tick! ctx) (set-field! sres rc (BV_RC_ERROR)) #f]
-                                                      [(bv-ctx-budget-exhausted? ctx)     (set-field! sres rc (BV_RC_YIELD)) #f]
-                                                      [else #t])))])
-                                           (handle
-                                             (tx-index-cursor-scan-rows! cr tx)
-                                             [(ScanKvSpan k buf off len)
-                                              (set-field! ctx fullscan-steps (+ (field ctx fullscan-steps) 1))
-                                              (bv-ctx-budget-consume! ctx 1)
-                                              (if (!= (bv-decode-private! tm k buf off len cmask irow) 0)
-                                                  (begin (set-field! ctx err-code 11) (set-field! sres rc (BV_RC_ERROR)) #f)
-                                                  (let ([m (if has-def
-                                                               (with-view ([s irow -> slab])
-                                                                 (bv-inlj-finish-match! ctx orow lnc irow rnc s k drv-ci klm krm pi ep out))
-                                                               (bv-inlj-finish-match! ctx orow lnc irow rnc buf k drv-ci klm krm pi ep out))])
-                                                    (cond
-                                                      [(< m 0) (set-field! sres rc (BV_RC_ERROR)) #f]
-                                                      [(> m 0) (set-field! sres rc (BV_RC_ROW)) #f]
-                                                      [(bv-ctx-check-interrupt-tick! ctx) (set-field! sres rc (BV_RC_ERROR)) #f]
-                                                      [(bv-ctx-budget-exhausted? ctx)     (set-field! sres rc (BV_RC_YIELD)) #f]
-                                                      [else #t])))]))))])
-                           (void))
-                         [(TableNotFound)
-                          (set-field! ctx err-code 1)
-                          (set-field! sres rc (BV_RC_ERROR))]))
-                   (if (bv-ctx-check-page-err! ctx)
-                       (BV_RC_ERROR)
-                       (let ([rc (field sres rc)])
-                         (cond
-                           [(= rc (BV_RC_ROW))
-                            (set-field! n single-match (and is-cov (not without) (field ctx memo-enabled) (not (field n outer-matched))))
-                            (set-field! n outer-matched #t)
-                            (BV_RC_ROW)]
-                           [(= rc (BV_RC_DONE))
-                            ;; The cursor must be exhausted before publishing:
-                            ;; a second match or an early reset cancels it.
-                            (when (and (field n single-match) (field ctx memo-enabled)
-                                       (with-view ([im n -> im]) (= (field im ncols) 1)))
-                              (with-view #:mut ([memo ctx -> memo])
-                                (with-view ([lo n -> lo-k] [ir n -> inner-row])
-                                  (bv-probe-save! memo (field n probe-id) (field ir rowid) #t lo 0 0))))
-                            (set-field! n single-match #f)
-                            (set-field! n cur-active #f)
-                            (recur)]
-                           [else rc]))))])]
-
-             ;; 2. Finish current outer_row (emit NULL pad if LEFT JOIN && !outer-matched)
-             [(field n has-outer)
-              (let ([pad (and (= jkind 2) (not (field n outer-matched)))])
-                (set-field! n has-outer #f)
-                (bv-ctx-buf-sub! ctx 1)
-                (if pad
-                    (begin
-                      (with-view ([orow n -> outer-row])
-                        (bv-combine-left-null-pad! orow lnc rnc 0 klm krm out))
-                      (BV_RC_ROW))
-                    (recur)))]
-
-             ;; 3. Pull next outer row and seek index cursor
-             [(field n outer-eof) (BV_RC_DONE)]
-             [(bv-ctx-check-interrupt-now! ctx) (BV_RC_ERROR)]
-             [(bv-ctx-budget-exhausted? ctx)    (BV_RC_YIELD)]
+             [(= orc (BV_RC_DONE)) (set-field! n outer-eof #t) (BV_RC_DONE)]
+             [(!= orc (BV_RC_ROW)) orc]
              [else
-              (let ([orc (with-view #:mut ([ob n -> outer] [orow n -> outer-row])
-                           (let-view #:mut ([o (box-deref ob)])
-                             (bv-pull! o tx ctx orow #t)))])
+              ;; A caller may switch from a budgeted step to an ordinary
+              ;; one between seek and fetch. Do not publish an untracked
+              ;; result under the id of the preceding probe.
+              (set-field! n probe-id #xFFFFFFFFFFFFFFFF)
+              ;; Evaluate driving key, apply affinity if needed, encode lo-k / hi-k
+              (let* ([is-null
+                      (with-view #:mut ([lok n -> lo-k] [hik n -> hi-k])
+                        (with-view ([dp n -> drv-prog] [orow n -> outer-row])
+                          (let ([lv (bv-inlj-key! dp drv-l ctx orow)])
+                            (if (or (!= (field ctx err-code) 0) (= (field lv tag) 5))
+                                #t
+                                (begin
+                                  (with-view #:mut ([sc ctx -> eval-st scratch])
+                                    (with-view ([lsl dp -> lit-slab])
+                                      (let* ([osl (bv-rowbuf-slab orow)]
+                                             [pv  (cond
+                                                    [(and r-num (not l-num) (bv-aff-needs-conv? lv aff-r))
+                                                     (bv-cell-apply-affinity! lv aff-r sc osl lsl osl)]
+                                                    [(and (= aff-r 1) (= aff-l 5) (bv-aff-needs-conv? lv 1))
+                                                     (bv-cell-apply-affinity! lv 1 sc osl lsl osl)]
+                                                    [else lv])])
+                                        (bytes-clear! lok)
+                                        (bv-key-encode-cell! lok pv coll0 desc0 osl lsl sc osl)
+                                        (bytes-clear! hik)
+                                        (bytes-append! hik lok)
+                                        (bv-key-append-ff9! hik))))
+                                  #f)))))]
+                     [cached (if (and (not is-null) (not without) (field ctx memo-enabled))
+                                 (bv-probe-replay! n tx ctx out)
+                                 -1)])
                 (cond
-                  [(= orc (BV_RC_DONE)) (set-field! n outer-eof #t) (BV_RC_DONE)]
-                  [(!= orc (BV_RC_ROW)) orc]
-                  [else
-                   ;; A caller may switch from a budgeted step to an ordinary
-                   ;; one between seek and fetch. Do not publish an untracked
-                   ;; result under the id of the preceding probe.
-                   (set-field! n probe-id #xFFFFFFFFFFFFFFFF)
-                   ;; Evaluate driving key, apply affinity if needed, encode lo-k / hi-k
-                   (let* ([is-null
-                          (with-view #:mut ([lok n -> lo-k] [hik n -> hi-k])
-                            (with-view ([dp n -> drv-prog] [orow n -> outer-row])
-                              (let ([lv (bv-inlj-key! dp drv-l ctx orow)])
-                                (if (or (!= (field ctx err-code) 0) (= (field lv tag) 5))
-                                    #t
-                                    (begin
-                                      (with-view #:mut ([est ctx -> eval-st])
-                                        (with-view #:mut ([sc est -> scratch])
-                                          (bv-rowbuf-with-slab #:types (Unit) orow
-                                            (lambda ([osl : (Ref Bytes)])
-                                              (with-view ([lsl dp -> lit-slab])
-                                                (let ([pv (cond
-                                                            [(and r-num (not l-num) (bv-aff-needs-conv? lv aff-r))
-                                                             (bv-cell-apply-affinity! lv aff-r sc osl lsl osl)]
-                                                            [(and (= aff-r 1) (= aff-l 5) (bv-aff-needs-conv? lv 1))
-                                                             (bv-cell-apply-affinity! lv 1 sc osl lsl osl)]
-                                                            [else lv])])
-                                                  (bytes-clear! lok)
-                                                  (bv-key-encode-cell! lok pv coll0 desc0 osl lsl sc osl)
-                                                  (bytes-clear! hik)
-                                                  (bytes-append! hik lok)
-                                                  (bv-key-append-ff9! hik)))))))
-                                      #f)))))]
-                          [cached (if (and (not is-null) (not without) (field ctx memo-enabled))
-                                      (bv-probe-replay! n tx ctx out)
-                                      -1)])
+                  [(!= (field ctx err-code) 0) (BV_RC_ERROR)]
+                  [(or is-null (= cached 0))
+                   (if (= jkind 2)
+                       (begin
+                         (with-view ([orow n -> outer-row])
+                           (bv-combine-left-null-pad! orow lnc rnc 0 klm krm out))
+                         (BV_RC_ROW))
+                       (recur))]
+                  [(= cached 1)
+                   (set-field! ctx fullscan-steps (+ (field ctx fullscan-steps) 1))
+                   (BV_RC_ROW)]
+                  [(and (field n unique-probe) (not (field ctx has-budget)))
+                   (let ([m (bv-inlj-probe-one! n tx ctx out)])
                      (cond
-                       [(!= (field ctx err-code) 0) (BV_RC_ERROR)]
-                       [(or is-null (= cached 0))
-                        (if (= jkind 2)
-                            (begin
-                              (with-view ([orow n -> outer-row])
-                                (bv-combine-left-null-pad! orow lnc rnc 0 klm krm out))
-                              (BV_RC_ROW))
-                            (recur))]
-                       [(= cached 1)
-                        (set-field! ctx fullscan-steps (+ (field ctx fullscan-steps) 1))
+                       [(< m 0) (BV_RC_ERROR)]
+                       [(= m 1) (BV_RC_ROW)]
+                       [(= jkind 2)
+                        (with-view ([orow n -> outer-row])
+                          (bv-combine-left-null-pad! orow lnc rnc 0 klm krm out))
                         (BV_RC_ROW)]
-                       [(and (field n unique-probe) (not (field ctx has-budget)))
-                        (let ([m (bv-inlj-probe-one! n tx ctx out)])
-                          (cond
-                            [(< m 0) (BV_RC_ERROR)]
-                            [(= m 1) (BV_RC_ROW)]
-                            [(= jkind 2)
-                             (with-view ([orow n -> outer-row])
-                               (bv-combine-left-null-pad! orow lnc rnc 0 klm krm out))
-                             (BV_RC_ROW)]
-                            [else (recur)]))]
-                       [else
-                        (let ([seek-ok
-                               (if (not (field n cur-opened))
-                                   (handle
-                                     (let ([c (with-view ([lok n -> lo-k] [hik n -> hi-k])
-                                                (tx-index-cursor-open tx iid tid lok hik 0 #f))])
-                                       (set-field! n cur c)
-                                       (set-field! n cur-opened #t)
-                                       (not (bv-ctx-check-page-err! ctx)))
-                                     [(TableNotFound)
-                                      (set-field! ctx err-code 1)
-                                      #f])
-                                   (let ([id (if (field ctx memo-enabled) (field n probe-id) #xFFFFFFFFFFFFFFFF)])
-                                     (with-view #:mut ([cr n -> cur])
-                                       (with-view ([lok n -> lo-k] [hik n -> hi-k])
-                                         (tx-index-cursor-reseek-id! cr tx iid lok hik 0 #f id)))
-                                     (not (bv-ctx-check-page-err! ctx))))])
-                          (if (not seek-ok)
-                              (BV_RC_ERROR)
-                              (if (not (with-view ([cr n -> cur]) (tx-index-cursor-valid? cr)))
-                                  (begin
-                                    (bv-ctx-budget-consume! ctx 1)
-                                    (if (= jkind 2)
-                                        (begin
-                                          (with-view ([orow n -> outer-row])
-                                            (bv-combine-left-null-pad! orow lnc rnc 0 klm krm out))
-                                          (BV_RC_ROW))
-                                        (recur)))
-                                  (begin
-                                    (set-field! n has-outer #t)
-                                    (set-field! n outer-matched #f)
-                                    (set-field! n cur-active #t)
-                                    (bv-ctx-buf-add! ctx 1)
-                                    (recur)))))]))]))]))))
+                       [else (recur)]))]
+                  [else
+                   (let ([seek-ok
+                          (if (not (field n cur-opened))
+                              (handle
+                                (let ([c (with-view ([lok n -> lo-k] [hik n -> hi-k])
+                                           (tx-index-cursor-open tx iid tid lok hik 0 #f))])
+                                  (set-field! n cur c)
+                                  (set-field! n cur-opened #t)
+                                  (not (bv-ctx-check-page-err! ctx)))
+                                [(TableNotFound)
+                                 (set-field! ctx err-code 1)
+                                 #f])
+                              (let ([id (if (field ctx memo-enabled) (field n probe-id) #xFFFFFFFFFFFFFFFF)])
+                                (with-view #:mut ([cr n -> cur])
+                                  (with-view ([lok n -> lo-k] [hik n -> hi-k])
+                                    (tx-index-cursor-reseek-id! cr tx iid lok hik 0 #f id)))
+                                (not (bv-ctx-check-page-err! ctx))))])
+                     (if (not seek-ok)
+                         (BV_RC_ERROR)
+                         (if (not (with-view ([cr n -> cur]) (tx-index-cursor-valid? cr)))
+                             (begin
+                               (bv-ctx-budget-consume! ctx 1)
+                               (if (= jkind 2)
+                                   (begin
+                                     (with-view ([orow n -> outer-row])
+                                       (bv-combine-left-null-pad! orow lnc rnc 0 klm krm out))
+                                     (BV_RC_ROW))
+                                   (recur)))
+                             (begin
+                               (set-field! n has-outer #t)
+                               (set-field! n outer-matched #f)
+                               (set-field! n cur-active #t)
+                               (bv-ctx-buf-add! ctx 1)
+                               (recur)))))]))]))]))))
+
+(define-fn (bv-hj-node-fusible-scan? [nb : (Ref (Box BvNode))]) -> bool #:inline always
+  (let-view ([ch (box-deref nb)])
+    (match ch
+      [(NTableScan sb)
+       (let-view ([s (box-deref sb)])
+         (and (not (field s has-proj))
+              (with-view ([tm s -> tm])
+                (and (not (field tm has-defaults))
+                     (not (field tm without-rowid))))))]
+      [_ #f])))
+
+(define-fn (bv-hj-eval-probe-keys! [n : (Mut BvHashJoinState)] [ctx : (Mut BvExecCtx)]
+                                   [nequi : u64] [fpc : i32] [fpn : u8] [fco : u8]) -> i32 #:inline always
+  (when (and (= nequi 1) (>= fpc 0))
+    ;; Ultra-fast 1-key direct column probe path (e.g. V15 t.e = u.k2!)
+    (let ([kc (with-view ([pr n -> probe-row]) (bv-rowbuf-get pr (zext u64 fpc)))])
+      (when (= (field kc tag) 5) (return 2))
+      (let ([h (if (and (= (field kc tag) 1) (!= fpn 1))
+                   (begin
+                     (with-view #:mut ([pk n -> probe-keys]) (bv-rowbuf-set! pk 0 kc))
+                     (bv-hash-mix64 (bitxor #x9E3779B97F4A7C15 (bv-hash-i64-canonical (field kc ival)))))
+                   (begin
+                     (with-view #:mut ([pk n -> probe-keys])
+                       (bv-rowbuf-reset! pk)
+                       (with-view ([pr n -> probe-row])
+                         (bv-cell-copy-into-row! pk 0 kc (bv-rowbuf-slab pr))))
+                     (let ([kh (with-view #:mut ([sc ctx -> eval-st scratch])
+                                 (with-view ([pk n -> probe-keys] [pksl n -> probe-keys slab])
+                                   (bytes-clear! sc)
+                                   (bv-cell-hash-norm (bv-rowbuf-get pk 0) fpn fco sc pksl pksl pksl)))])
+                       (bv-hash-mix64 (bitxor #x9E3779B97F4A7C15 kh)))))])
+        (set-field! n has-probe-keys #t)
+        (set-field! n probe-hash h)
+        (let* ([nb  (field n nbuckets)]
+               [bkt (if (> nb 0) (bv-mask-idx h nb) 0)]
+               [hd0 (with-view ([hd n -> ht-head]) (bv-vec-get-or hd bkt -1))])
+          (set-field! n bucket-idx hd0))
+        (return 0))))
+  (with-view #:mut ([pk n -> probe-keys]) (bv-rowbuf-reset! pk))
+  (loop ([k : u64 0] [h : u64 #x9E3779B97F4A7C15]) #:invariant (<= k nequi)
+    (if (< k nequi)
+        (let ([step-st
+               (with-view #:mut ([pk n -> probe-keys])
+                 (with-view ([pprogs n -> equi-probe-progs] [pr n -> probe-row])
+                   (if-let ([(Some prog) (vec-get pprogs k)])
+                     (let ([v (bv-eval-one-1! prog ctx pr)])
+                       (cond
+                         [(!= (field ctx err-code) 0) -1]
+                         [(= (field v tag) 5) 2]
+                         [else
+                          (let ([mat (with-view ([lsl prog -> lit-slab] [sc ctx -> eval-st scratch])
+                                       (with-view #:mut ([pksl pk -> slab])
+                                         (let ([psl (bv-rowbuf-slab pr)])
+                                           (bv-cell-materialize! v pksl psl lsl sc psl))))])
+                            (bv-rowbuf-set! pk k mat))
+                          1]))
+                     2)))])
+          (cond
+            [(< step-st 0) -1]
+            [(= step-st 2) 2] ; NULL key -> no matches
+            [else
+             (let* ([na (with-view ([np-v n -> equi-norm-probe]) (bv-vec-get-or np-v k (trunc u8 0)))]
+                    [co (with-view ([cl-v n -> equi-coll]) (bv-vec-get-or cl-v k (trunc u8 0)))]
+                    [kc (with-view ([pk n -> probe-keys]) (bv-rowbuf-get pk k))]
+                    [kh (with-view #:mut ([sc ctx -> eval-st scratch])
+                          (with-view ([pksl n -> probe-keys slab])
+                            (bytes-clear! sc)
+                            (bv-cell-hash-norm kc na co sc pksl pksl pksl)))])
+               (recur (+! k 1) (bv-hash-mix64 (bitxor h kh))))]))
+        (begin
+          (set-field! n has-probe-keys #t)
+          (set-field! n probe-hash h)
+          (let* ([nb  (field n nbuckets)]
+                 [bkt (if (> nb 0) (bv-mask-idx h nb) 0)]
+                 [hd0 (with-view ([hd n -> ht-head]) (bv-vec-get-or hd bkt -1))])
+            (set-field! n bucket-idx hd0))
+          0))))
+
+(define-fn (bv-hj-bucket-keys-match? [n : (Ref BvHashJoinState)] [ctx : (Mut BvExecCtx)]
+                                     [br : u64] [nequi : u64] [bir : bool]
+                                     [fal : u8] [far : u8] [fco : u8]) -> bool #:inline always
+  (if (= nequi 1)
+      (with-view ([hks n -> ht-keys] [hksl n -> ht-key-slab] [pks n -> probe-keys])
+        (let ([bk0 (bv-vec-get-or hks br (bv-cell-null))]
+              [pk0 (bv-rowbuf-get pks 0)])
+          (if (and (= (field pk0 tag) 1) (= (field bk0 tag) 1) (!= fal 1) (!= far 1))
+              (= (field pk0 ival) (field bk0 ival))
+              (let* ([bk (if (or (= (field bk0 tag) 3) (= (field bk0 tag) 4))
+                             (BvCell (field bk0 tag) 3 0 0 (BvNum #:ival 0) (field bk0 off) (field bk0 len))
+                             bk0)]
+                     [lk (if bir pk0 bk)]
+                     [rk (if bir bk pk0)])
+                (with-view ([pksl pks -> slab])
+                  (with-view #:mut ([sc ctx -> eval-st scratch])
+                    (bytes-clear! sc)
+                    (= (bv-cell-cmp-aff lk fal rk far fco sc pksl pksl hksl) 0)))))))
+      (with-view ([hks n -> ht-keys] [hksl n -> ht-key-slab]
+                  [pks n -> probe-keys] [pksl n -> probe-keys slab]
+                  [al-v n -> equi-aff-l] [ar-v n -> equi-aff-r] [cl-v n -> equi-coll])
+        (with-view #:mut ([sc ctx -> eval-st scratch])
+          (loop ([k : u64 0]) #:invariant (<= k nequi)
+            (if (< k nequi)
+                (let* ([bk0 (bv-vec-get-or hks (+ (* br nequi) k) (bv-cell-null))]
+                       [pk0 (bv-rowbuf-get pks k)]
+                       ;; slab-id=0 => pksl, slab-id=3 => hksl!
+                       [bk  (if (or (= (field bk0 tag) 3) (= (field bk0 tag) 4))
+                                (BvCell (field bk0 tag) 3 0 0 (BvNum #:ival 0) (field bk0 off) (field bk0 len))
+                                bk0)]
+                       [al  (bv-vec-get-or al-v k (trunc u8 0))]
+                       [ar  (bv-vec-get-or ar-v k (trunc u8 0))]
+                       [co  (bv-vec-get-or cl-v k (trunc u8 0))]
+                       [lk  (if bir pk0 bk)]
+                       [rk  (if bir bk pk0)])
+                  (bytes-clear! sc)
+                  (if (= (bv-cell-cmp-aff lk al rk ar co sc pksl pksl hksl) 0)
+                      (recur (+! k 1))
+                      #f))
+                #t))))))
 
 (define-fn (bv-hash-join-next! [n : (Mut BvHashJoinState)]
                                [tx : (Mut TxState)]
                                [ctx : (Mut BvExecCtx)]
                                [out : (Mut BvRowBuf)]) -> i32 #:inline never
-       (let* ([bir   (field n build-is-right)]
-              [lnc   (zext u64 (field n lnc))]
-              [rnc   (zext u64 (field n rnc))]
-              [bnc   (if bir rnc lnc)]
-              [klm   (field n keep-left)]
-              [krm   (field n keep-right)]
-              [kbm   (field n keep-build)]
-              [jkind (field n join-kind)]
-              [nequi (zext u64 (field n n-equi))]
-              [fpc   (field n fast-probe-col)]
-              [fpn   (field n fast-probe-norm)]
-              [fal   (field n fast-aff-l)]
-              [far   (field n fast-aff-r)]
-              [fco   (field n fast-coll)])
-         ;; Phase 1: Pull all rows from build child into flat `build-cells` / `build-slab`
-         (let ([build-rc : i32
-                (loop ()
-                  (if (field n built)
-                      0
-                      (cond
-                        [(bv-ctx-check-interrupt-now! ctx) (BV_RC_ERROR)]
-                        [(bv-ctx-budget-exhausted? ctx)    (BV_RC_YIELD)]
-                        [else
-                         (let ([brc (if bir
-                                        (with-view #:mut ([rb n -> right] [bt n -> build-tmp])
-                                          (let-view #:mut ([r (box-deref rb)]) (bv-pull! r tx ctx bt #t)))
-                                        (with-view #:mut ([lb n -> left] [bt n -> build-tmp])
-                                          (let-view #:mut ([l (box-deref lb)]) (bv-pull! l tx ctx bt #t))))])
-                           (cond
-                             [(= brc (BV_RC_YIELD)) (BV_RC_YIELD)]
-                             [(= brc (BV_RC_ERROR)) (BV_RC_ERROR)]
-                             [(= brc (BV_RC_DONE))
-                              (set-field! n built #t)
-                              (if (!= (bv-hj-build-table! n ctx) 0) (BV_RC_ERROR) 0)]
-                             [else
-                              ;; Append build-tmp into flat build-cells / build-slab!
-                              (with-view #:mut ([bcs n -> build-cells] [bsl n -> build-slab])
-                                (with-view ([bt n -> build-tmp])
-                                  (bv-rowbuf-with-slab #:types (Unit) bt
-                                    (lambda ([tsl : (Ref Bytes)])
-                                      (with-view ([tcs bt -> cells])
-                                        (vec-with-slice #:types (BvCell Unit) tcs
-                                          (lambda ([ta : (Ref (Slice BvCell tn))] [tn : u64])
-                                            (let ([lim (bv-u64-min bnc tn)])
-                                              (for-index ([k lim])
-                                                (if (bv-col-kept? kbm k)
-                                                    (let ([c (slice-ref ta k)])
-                                                      (if (or (= (field c tag) 3) (= (field c tag) 4))
-                                                          (let ([noff (bytes-append-sub-nul! bsl tsl (field c off) (field c len))])
-                                                            (vec-push! bcs (BvCell (field c tag) 0 0 0 (BvNum #:ival 0) noff (field c len))))
-                                                          (vec-push! bcs c)))
-                                                    (vec-push! bcs (bv-cell-null))))))))))))
-                              (set-field! n build-nrows (+ (field n build-nrows) 1))
-                              (bv-ctx-buf-add! ctx 1)
-                              (recur)]))])))])
-           (cond
-             [(!= build-rc 0) build-rc]
-             [(and (= jkind 1) (not (field n ht-valid))) (BV_RC_DONE)]
-             [else
-              ;; Phase 2: Streaming probe (with fused pinned-leaf scan when inner 1-key direct probe over NTableScan)
-              (let ([use-fused-probe
-                     (and (= jkind 1) (= nequi 1) (>= fpc 0) (field n ht-valid)
-                          (if bir
-                              (with-view ([lb n -> left])
-                                (let-view ([l (box-deref lb)])
-                                  (match l
-                                    [(NTableScan sb)
-                                     (let-view ([s (box-deref sb)])
-                                       (and (not (field s has-proj))
-                                            (with-view ([tm s -> tm])
-                                              (and (not (field tm has-defaults))
-                                                   (not (field tm without-rowid))))))]
-                                    [_ #f])))
-                              (with-view ([rb n -> right])
-                                (let-view ([r (box-deref rb)])
-                                  (match r
-                                    [(NTableScan sb)
-                                     (let-view ([s (box-deref sb)])
-                                       (and (not (field s has-proj))
-                                            (with-view ([tm s -> tm])
-                                              (and (not (field tm has-defaults))
-                                                   (not (field tm without-rowid))))))]
-                                    [_ #f])))))])
-              (loop ()
-                (if (not (field n has-probe))
-                    (cond
-                      [(field n probe-eof) (BV_RC_DONE)]
-                      [(bv-ctx-check-interrupt-now! ctx) (BV_RC_ERROR)]
-                      [(bv-ctx-budget-exhausted? ctx)    (BV_RC_YIELD)]
-                      [use-fused-probe
-                       (let* ([pb (if bir
-                                      (replace-field! n left (box-new (NEmpty (BvEmptyState 0))))
-                                      (replace-field! n right (box-new (NEmpty (BvEmptyState 0)))))]
-                              [prc (let-view #:mut ([p (box-deref pb)])
-                                     (match p
-                                       [(NTableScan sb)
-                                        (let-view #:mut ([s (box-deref sb)])
-                                          (bv-hj-probe-scan-table! s n tx ctx))]
-                                       [_ (BV_RC_DONE)]))])
-                         (if bir (set-field! n left pb) (set-field! n right pb))
-                         (cond
-                           [(= prc (BV_RC_DONE)) (set-field! n probe-eof #t) (BV_RC_DONE)]
-                           [(= prc (BV_RC_ROW)) (recur)]
-                           [else prc]))]
-                      [else
-                       (let ([prc (if bir
-                                      (with-view #:mut ([lb n -> left] [pr n -> probe-row])
-                                        (let-view #:mut ([l (box-deref lb)]) (bv-pull! l tx ctx pr #t)))
-                                      (with-view #:mut ([rb n -> right] [pr n -> probe-row])
-                                        (let-view #:mut ([r (box-deref rb)]) (bv-pull! r tx ctx pr #t))))])
-                         (cond
-                           [(= prc (BV_RC_DONE)) (set-field! n probe-eof #t) (BV_RC_DONE)]
-                           [(!= prc (BV_RC_ROW)) prc]
-                           [else
-                            (set-field! n has-probe #t)
-                            (set-field! n probe-matched #f)
-                            (set-field! n has-probe-keys #f)
-                            (set-field! n bucket-idx -1)
-                            (bv-ctx-buf-add! ctx 1)
-                            (if (not (field n ht-valid))
-                                (recur)
-                                ;; Evaluate `nequi` probe keys & compute hash
-                                (let ([pk-rc : i32
-                                       (if (and (= nequi 1) (>= fpc 0))
-                                           ;; Ultra-fast 1-key direct column probe path (e.g. V15 t.e = u.k2!)
-                                           (let ([kc (with-view ([pr n -> probe-row]) (bv-rowbuf-get pr (zext u64 fpc)))])
-                                             (if (= (field kc tag) 5)
-                                                 2
-                                                 (let ([h (if (and (= (field kc tag) 1) (!= fpn 1))
-                                                              (begin
-                                                                (with-view #:mut ([pk n -> probe-keys])
-                                                                  (bv-rowbuf-set! pk 0 kc))
-                                                                (bv-hash-mix64 (bitxor #x9E3779B97F4A7C15
-                                                                                       (bv-hash-i64-canonical (field kc ival)))))
-                                                              (begin
-                                                                (with-view #:mut ([pk n -> probe-keys])
-                                                                  (bv-rowbuf-reset! pk)
-                                                                  (with-view ([pr n -> probe-row])
-                                                                    (bv-rowbuf-with-slab #:types (Unit) pr
-                                                                      (lambda ([psl : (Ref Bytes)])
-                                                                        (bv-cell-copy-into-row! pk 0 kc psl)))))
-                                                                (let ([kh (with-view #:mut ([est ctx -> eval-st])
-                                                                            (with-view #:mut ([sc est -> scratch])
-                                                                              (with-view ([pk n -> probe-keys])
-                                                                                (with-view ([pksl pk -> slab])
-                                                                                  (bytes-clear! sc)
-                                                                                  (bv-cell-hash-norm (bv-rowbuf-get pk 0) fpn fco sc pksl pksl pksl)))))])
-                                                                  (bv-hash-mix64 (bitxor #x9E3779B97F4A7C15 kh)))))])
-                                                   (set-field! n has-probe-keys #t)
-                                                   (set-field! n probe-hash h)
-                                                   (let* ([nb  (field n nbuckets)]
-                                                          [bkt (if (> nb 0) (bv-mask-idx h nb) 0)]
-                                                          [hd0 (with-view ([hd n -> ht-head])
-                                                                 (vec-with-slice #:types (i64 i64) hd
-                                                                   (lambda ([s : (Ref (Slice i64 m))] [m : u64])
-                                                                     (if (< bkt m) (slice-ref s bkt) -1))))])
-                                                     (set-field! n bucket-idx hd0))
-                                                   0)))
-                                           (begin
-                                             (with-view #:mut ([pk n -> probe-keys]) (bv-rowbuf-reset! pk))
-                                             (loop ([k : u64 0] [h : u64 #x9E3779B97F4A7C15]) #:invariant (<= k nequi)
-                                               (if (< k nequi)
-                                                   (let ([step-st
-                                                          (with-view #:mut ([pk n -> probe-keys])
-                                                            (with-view ([pprogs n -> equi-probe-progs] [pr n -> probe-row])
-                                                              (vec-with-ref #:types (BvExprProg i32) pprogs k
-                                                                (lambda ([prog : (Ref BvExprProg)])
-                                                                  (let ([v (bv-eval-one-1! prog ctx pr)])
-                                                                    (if (!= (field ctx err-code) 0)
-                                                                        -1
-                                                                        (if (= (field v tag) 5)
-                                                                            2
-                                                                            (begin
-                                                                              (let ([mat
-                                                                                     (bv-rowbuf-with-slab #:types (BvCell) pr
-                                                                                       (lambda ([psl : (Ref Bytes)])
-                                                                                         (with-view ([lsl prog -> lit-slab]
-                                                                                                     [est ctx -> eval-st])
-                                                                                           (with-view ([sc est -> scratch])
-                                                                                             (with-view #:mut ([pksl pk -> slab])
-                                                                                               (bv-cell-materialize! v pksl psl lsl sc psl))))))])
-                                                                                (bv-rowbuf-set! pk k mat))
-                                                                              1)))))
-                                                                2)))])
-                                                     (cond
-                                                       [(< step-st 0) -1]
-                                                       [(= step-st 2) 2] ; NULL key -> no matches
-                                                       [else
-                                                        (let* ([na (with-view ([np-v n -> equi-norm-probe])
-                                                                     (vec-with-slice #:types (u8 u8) np-v
-                                                                       (lambda ([s : (Ref (Slice u8 m))] [m : u64])
-                                                                         (if (< k m) (slice-ref s k) (trunc u8 0)))))]
-                                                               [co (with-view ([cl-v n -> equi-coll])
-                                                                     (vec-with-slice #:types (u8 u8) cl-v
-                                                                       (lambda ([s : (Ref (Slice u8 m))] [m : u64])
-                                                                         (if (< k m) (slice-ref s k) (trunc u8 0)))))]
-                                                               [kc (with-view ([pk n -> probe-keys]) (bv-rowbuf-get pk k))]
-                                                               [kh (with-view #:mut ([est ctx -> eval-st])
-                                                                     (with-view #:mut ([sc est -> scratch])
-                                                                       (with-view ([pksl n -> probe-keys slab])
-                                                                         (bytes-clear! sc)
-                                                                         (bv-cell-hash-norm kc na co sc pksl pksl pksl))))])
-                                                          (recur (+! k 1) (bv-hash-mix64 (bitxor h kh))))]))
-                                                   (begin
-                                                     (set-field! n has-probe-keys #t)
-                                                     (set-field! n probe-hash h)
-                                                     (let* ([nb  (field n nbuckets)]
-                                                            [bkt (if (> nb 0) (bv-mask-idx h nb) 0)]
-                                                            [hd0 (with-view ([hd n -> ht-head])
-                                                                   (vec-with-slice #:types (i64 i64) hd
-                                                                     (lambda ([s : (Ref (Slice i64 m))] [m : u64])
-                                                                       (if (< bkt m) (slice-ref s bkt) -1))))])
-                                                       (set-field! n bucket-idx hd0))
-                                                     0)))))])
-                                  (if (< pk-rc 0)
-                                      (begin
-                                        (set-field! n has-probe #f)
-                                        (bv-ctx-buf-sub! ctx 1)
-                                        (BV_RC_ERROR))
-                                      (recur))))]))])
-                    ;; Walk saved bucket chain for current probe row
-                    (let ([bidx (field n bucket-idx)])
-                      (if (>= bidx 0)
-                          (let* ([br (zext u64 bidx)]
-                                 [nxt (with-view ([nx n -> ht-next])
-                                        (vec-with-slice #:types (i64 i64) nx
-                                          (lambda ([s : (Ref (Slice i64 m))] [m : u64])
-                                            (if (< br m) (slice-ref s br) -1))))]
-                                 [bh  (with-view ([hs n -> ht-hashes])
-                                        (vec-with-slice #:types (u64 u64) hs
-                                          (lambda ([s : (Ref (Slice u64 m))] [m : u64])
-                                            (if (< br m) (slice-ref s br) 0))))])
-                            (set-field! n bucket-idx nxt)
-                            (if (!= bh (field n probe-hash))
-                                (recur)
-                                ;; Verify exact equi-key match with SQLite affinity & collation
-                                (let ([eq-ok
-                                       (if (= nequi 1)
-                                           (with-view ([hks n -> ht-keys] [hksl n -> ht-key-slab] [pks n -> probe-keys])
-                                             (let ([bk0 (vec-with-slice #:types (BvCell BvCell) hks
-                                                          (lambda ([s : (Ref (Slice BvCell m))] [m : u64])
-                                                            (if (< br m) (slice-ref s br) (bv-cell-null))))]
-                                                   [pk0 (bv-rowbuf-get pks 0)])
-                                               (if (and (= (field pk0 tag) 1) (= (field bk0 tag) 1)
-                                                        (!= fal 1) (!= far 1))
-                                                   (= (field pk0 ival) (field bk0 ival))
-                                                   (let ([bk (if (or (= (field bk0 tag) 3) (= (field bk0 tag) 4))
-                                                                 (BvCell (field bk0 tag) 3 0 0 (BvNum #:ival 0) (field bk0 off) (field bk0 len))
-                                                                 bk0)])
-                                                     (let ([lk (if bir pk0 bk)]
-                                                           [rk (if bir bk pk0)])
-                                                       (with-view ([pksl pks -> slab])
-                                                         (with-view #:mut ([est ctx -> eval-st])
-                                                           (with-view #:mut ([sc est -> scratch])
-                                                             (bytes-clear! sc)
-                                                             (= (bv-cell-cmp-aff lk fal rk far fco sc pksl pksl hksl) 0)))))))))
-                                           (with-view ([hks n -> ht-keys] [hksl n -> ht-key-slab]
-                                                       [pks n -> probe-keys]
-                                                       [al-v n -> equi-aff-l] [ar-v n -> equi-aff-r] [cl-v n -> equi-coll])
-                                             (with-view ([pksl pks -> slab])
-                                               (with-view #:mut ([est ctx -> eval-st])
-                                                 (with-view #:mut ([sc est -> scratch])
-                                                   (loop ([k : u64 0]) #:invariant (<= k nequi)
-                                                     (if (< k nequi)
-                                                         (let* ([bk0 (vec-with-slice #:types (BvCell BvCell) hks
-                                                                       (lambda ([s : (Ref (Slice BvCell m))] [m : u64])
-                                                                         (let ([idx (+ (* br nequi) k)])
-                                                                           (if (< idx m) (slice-ref s idx) (bv-cell-null)))))]
-                                                                [pk0 (bv-rowbuf-get pks k)]
-                                                                ;; slab-id=0 => pksl, slab-id=3 => hksl!
-                                                                [bk  (if (or (= (field bk0 tag) 3) (= (field bk0 tag) 4))
-                                                                         (BvCell (field bk0 tag) 3 0 0 (BvNum #:ival 0) (field bk0 off) (field bk0 len))
-                                                                         bk0)]
-                                                                [al  (vec-with-slice #:types (u8 u8) al-v
-                                                                       (lambda ([s : (Ref (Slice u8 m))] [m : u64])
-                                                                         (if (< k m) (slice-ref s k) (trunc u8 0))))]
-                                                                [ar  (vec-with-slice #:types (u8 u8) ar-v
-                                                                       (lambda ([s : (Ref (Slice u8 m))] [m : u64])
-                                                                         (if (< k m) (slice-ref s k) (trunc u8 0))))]
-                                                                [co  (vec-with-slice #:types (u8 u8) cl-v
-                                                                       (lambda ([s : (Ref (Slice u8 m))] [m : u64])
-                                                                         (if (< k m) (slice-ref s k) (trunc u8 0))))]
-                                                                [lk  (if bir pk0 bk)]
-                                                                [rk  (if bir bk pk0)])
-                                                           (bytes-clear! sc)
-                                                           (if (= (bv-cell-cmp-aff lk al rk ar co sc pksl pksl hksl) 0)
-                                                               (recur (+! k 1))
-                                                               #f))
-                                                         #t)))))))])
-                                  (let ([res-ok : i32
-                                         (if (not eq-ok)
-                                             0
-                                             (let ([nsr (with-view ([sr n -> step-res]) (vec-len sr))])
-                                               (if (= nsr 0)
-                                                   1
-                                                   (begin
-                                                     (with-view #:mut ([btmp n -> build-tmp])
-                                                       (with-view ([bcs n -> build-cells])
-                                                         (bv-hj-load-build-cells! bcs br bnc btmp)))
-                                                     (with-view ([sr n -> step-res] [pr n -> probe-row]
-                                                                 [btmp n -> build-tmp] [bsl n -> build-slab])
-                                                       (bv-rowbuf-with-slab #:types (i32) pr
-                                                         (lambda ([psl : (Ref Bytes)])
-                                                           (with-view ([pcs pr -> cells] [btcs btmp -> cells])
-                                                             (if bir
-                                                                 (bv-eval-preds-2! sr ctx pcs psl 0 #f btcs bsl)
-                                                                 (bv-eval-preds-2! sr ctx btcs bsl 0 #f pcs psl))))))))))])
-                                    (cond
-                                      [(< res-ok 0) (BV_RC_ERROR)]
-                                      [(> res-ok 0)
-                                       (set-field! n probe-matched #t)
-                                       (with-view ([pr n -> probe-row] [bcs n -> build-cells] [bsl n -> build-slab])
-                                         (bv-hj-emit-match! bir lnc rnc klm krm pr bcs bsl br out))
-                                       (BV_RC_ROW)]
-                                      [else
-                                       (bv-ctx-budget-consume! ctx 1)
-                                       (cond
-                                         [(bv-ctx-check-interrupt-tick! ctx) (BV_RC_ERROR)]
-                                         [(bv-ctx-budget-exhausted? ctx)     (BV_RC_YIELD)]
-                                         [else (recur)])])))))
-                          ;; Bucket exhausted -> emit LEFT pad if unmatched, else pull next probe row
-                          (let ([pad (and (= jkind 2) (not (field n probe-matched)))])
+  (let* ([bir   (field n build-is-right)]
+         [lnc   (zext u64 (field n lnc))]
+         [rnc   (zext u64 (field n rnc))]
+         [bnc   (if bir rnc lnc)]
+         [klm   (field n keep-left)]
+         [krm   (field n keep-right)]
+         [kbm   (field n keep-build)]
+         [jkind (field n join-kind)]
+         [nequi (zext u64 (field n n-equi))]
+         [fpc   (field n fast-probe-col)]
+         [fpn   (field n fast-probe-norm)]
+         [fal   (field n fast-aff-l)]
+         [far   (field n fast-aff-r)]
+         [fco   (field n fast-coll)])
+    ;; Phase 1: Pull all rows from build child into flat `build-cells` / `build-slab`
+    (let ([build-rc : i32
+           (loop ()
+             (cond
+               [(field n built) 0]
+               [(bv-ctx-check-interrupt-now! ctx) (BV_RC_ERROR)]
+               [(bv-ctx-budget-exhausted? ctx)    (BV_RC_YIELD)]
+               [else
+                (let ([brc (if bir
+                               (with-view #:mut ([rb n -> right] [bt n -> build-tmp])
+                                 (let-view #:mut ([r (box-deref rb)]) (bv-pull! r tx ctx bt #t)))
+                               (with-view #:mut ([lb n -> left] [bt n -> build-tmp])
+                                 (let-view #:mut ([l (box-deref lb)]) (bv-pull! l tx ctx bt #t))))])
+                  (cond
+                    [(= brc (BV_RC_YIELD)) (BV_RC_YIELD)]
+                    [(= brc (BV_RC_ERROR)) (BV_RC_ERROR)]
+                    [(= brc (BV_RC_DONE))
+                     (set-field! n built #t)
+                     (if (!= (bv-hj-build-table! n ctx) 0) (BV_RC_ERROR) 0)]
+                    [else
+                     ;; Append build-tmp into flat build-cells / build-slab!
+                     (with-view #:mut ([bcs n -> build-cells] [bsl n -> build-slab])
+                       (with-view ([bt n -> build-tmp])
+                         (let ([tsl (bv-rowbuf-slab bt)])
+                           (with-view ([(ta tn) bt -> cells (vec-slice)])
+                             (let ([lim (bv-u64-min bnc tn)])
+                               (for-index ([k lim])
+                                 (if (bv-col-kept? kbm k)
+                                     (let ([c (slice-ref ta k)])
+                                       (if (or (= (field c tag) 3) (= (field c tag) 4))
+                                           (let ([noff (bytes-append-sub-nul! bsl tsl (field c off) (field c len))])
+                                             (vec-push! bcs (BvCell (field c tag) 0 0 0 (BvNum #:ival 0) noff (field c len))))
+                                           (vec-push! bcs c)))
+                                     (vec-push! bcs (bv-cell-null)))))))))
+                     (set-field! n build-nrows (+ (field n build-nrows) 1))
+                     (bv-ctx-buf-add! ctx 1)
+                     (recur)]))]))])
+      (when (!= build-rc 0) (return build-rc))
+      (when (and (= jkind 1) (not (field n ht-valid))) (return (BV_RC_DONE)))
+      ;; Phase 2: Streaming probe (with fused pinned-leaf scan when inner 1-key direct probe over NTableScan)
+      (let ([use-fused-probe
+             (and (= jkind 1) (= nequi 1) (>= fpc 0) (field n ht-valid)
+                  (if bir
+                      (with-view ([lb n -> left]) (bv-hj-node-fusible-scan? lb))
+                      (with-view ([rb n -> right]) (bv-hj-node-fusible-scan? rb))))])
+        (loop ()
+          (if (not (field n has-probe))
+              (cond
+                [(field n probe-eof) (BV_RC_DONE)]
+                [(bv-ctx-check-interrupt-now! ctx) (BV_RC_ERROR)]
+                [(bv-ctx-budget-exhausted? ctx)    (BV_RC_YIELD)]
+                [use-fused-probe
+                 (let* ([pb (if bir
+                                (replace-field! n left (box-new (NEmpty (BvEmptyState 0))))
+                                (replace-field! n right (box-new (NEmpty (BvEmptyState 0)))))]
+                        [prc (let-view #:mut ([p (box-deref pb)])
+                               (match p
+                                 [(NTableScan sb)
+                                  (let-view #:mut ([s (box-deref sb)])
+                                    (bv-hj-probe-scan-table! s n tx ctx))]
+                                 [_ (BV_RC_DONE)]))])
+                   (if bir (set-field! n left pb) (set-field! n right pb))
+                   (cond
+                     [(= prc (BV_RC_DONE)) (set-field! n probe-eof #t) (BV_RC_DONE)]
+                     [(= prc (BV_RC_ROW)) (recur)]
+                     [else prc]))]
+                [else
+                 (let ([prc (if bir
+                                (with-view #:mut ([lb n -> left] [pr n -> probe-row])
+                                  (let-view #:mut ([l (box-deref lb)]) (bv-pull! l tx ctx pr #t)))
+                                (with-view #:mut ([rb n -> right] [pr n -> probe-row])
+                                  (let-view #:mut ([r (box-deref rb)]) (bv-pull! r tx ctx pr #t))))])
+                   (cond
+                     [(= prc (BV_RC_DONE)) (set-field! n probe-eof #t) (BV_RC_DONE)]
+                     [(!= prc (BV_RC_ROW)) prc]
+                     [else
+                      (set-field! n has-probe #t)
+                      (set-field! n probe-matched #f)
+                      (set-field! n has-probe-keys #f)
+                      (set-field! n bucket-idx -1)
+                      (bv-ctx-buf-add! ctx 1)
+                      (if (and (field n ht-valid)
+                               (< (bv-hj-eval-probe-keys! n ctx nequi fpc fpn fco) 0))
+                          (begin
                             (set-field! n has-probe #f)
-                            (set-field! n has-probe-keys #f)
                             (bv-ctx-buf-sub! ctx 1)
-                            (if pad
-                                (begin
-                                  (with-view ([pr n -> probe-row])
-                                    (bv-combine-left-null-pad! pr lnc rnc 0 klm krm out))
-                                  (BV_RC_ROW))
-                                (recur)))))))) ]))))
+                            (BV_RC_ERROR))
+                          (recur))]))])
+              ;; Walk saved bucket chain for current probe row
+              (let ([bidx (field n bucket-idx)])
+                (if (< bidx 0)
+                    ;; Bucket exhausted -> emit LEFT pad if unmatched, else pull next probe row
+                    (let ([pad (and (= jkind 2) (not (field n probe-matched)))])
+                      (set-field! n has-probe #f)
+                      (set-field! n has-probe-keys #f)
+                      (bv-ctx-buf-sub! ctx 1)
+                      (if pad
+                          (begin
+                            (with-view ([pr n -> probe-row])
+                              (bv-combine-left-null-pad! pr lnc rnc 0 klm krm out))
+                            (BV_RC_ROW))
+                          (recur)))
+                    (let* ([br  (zext u64 bidx)]
+                           [nxt (with-view ([nx n -> ht-next]) (bv-vec-get-or nx br -1))]
+                           [bh  (with-view ([hs n -> ht-hashes]) (bv-vec-get-or hs br 0))])
+                      (set-field! n bucket-idx nxt)
+                      (if (!= bh (field n probe-hash))
+                          (recur)
+                          (let* ([eq-ok (bv-hj-bucket-keys-match? n ctx br nequi bir fal far fco)]
+                                 [res-ok : i32
+                                  (if (not eq-ok)
+                                      0
+                                      (if (= (with-view ([sr n -> step-res]) (vec-len sr)) 0)
+                                          1
+                                          (begin
+                                            (with-view #:mut ([btmp n -> build-tmp])
+                                              (with-view ([bcs n -> build-cells])
+                                                (bv-hj-load-build-cells! bcs br bnc btmp)))
+                                            (with-view ([sr n -> step-res] [pr n -> probe-row]
+                                                        [btmp n -> build-tmp] [bsl n -> build-slab])
+                                              (let ([psl (bv-rowbuf-slab pr)])
+                                                (with-view ([pcs pr -> cells] [btcs btmp -> cells])
+                                                  (if bir
+                                                      (bv-eval-preds-2! sr ctx pcs psl 0 #f btcs bsl)
+                                                      (bv-eval-preds-2! sr ctx btcs bsl 0 #f pcs psl))))))))])
+                            (cond
+                              [(< res-ok 0) (BV_RC_ERROR)]
+                              [(> res-ok 0)
+                               (set-field! n probe-matched #t)
+                               (with-view ([pr n -> probe-row] [bcs n -> build-cells] [bsl n -> build-slab])
+                                 (bv-hj-emit-match! bir lnc rnc klm krm pr bcs bsl br out))
+                               (BV_RC_ROW)]
+                              [else
+                               (bv-ctx-budget-consume! ctx 1)
+                               (cond
+                                 [(bv-ctx-check-interrupt-tick! ctx) (BV_RC_ERROR)]
+                                 [(bv-ctx-budget-exhausted? ctx)     (BV_RC_YIELD)]
+                                 [else (recur)])]))))))))))))
 
 (define-fn (bv-agg-next! [n : (Mut BvAggState)]
                          [tx : (Mut TxState)]

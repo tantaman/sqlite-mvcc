@@ -436,13 +436,13 @@ impl SExprWriter {
                 self.write_kref(r);
                 self.out.push(')');
             }
-            Type::Fn(params, ret, no_suspend) => {
+            Type::Fn(params, ret, qual) => {
                 self.out.push_str("#s(t-fn ");
                 self.write_list(params, Self::write_param);
                 self.out.push(' ');
                 self.write_type(ret);
                 self.out.push(' ');
-                self.write_bool(*no_suspend);
+                self.write_bool(qual.no_suspend);
                 self.out.push(')');
             }
             Type::CFn(params, ret) => {
@@ -450,6 +450,16 @@ impl SExprWriter {
                 self.write_list(params, Self::write_type);
                 self.out.push(' ');
                 self.write_type(ret);
+                self.out.push(')');
+            }
+            Type::Ref(elem) => {
+                self.out.push_str("#s(t-ref ");
+                self.write_type(elem);
+                self.out.push(')');
+            }
+            Type::Mut(elem) => {
+                self.out.push_str("#s(t-mut ");
+                self.write_type(elem);
                 self.out.push(')');
             }
         }
@@ -1411,8 +1421,9 @@ impl SExprWriter {
                 self.out.push_str(" ()");
                 self.write_expr_tail(e);
             }
-            ExprKind::StructMakeNamed { .. } => {
-                unreachable!("StructMakeNamed must be desugared in elaborate")
+            ExprKind::StructMakeNamed { .. }
+            | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. } => {
+                unreachable!("parse-only form must be desugared in elaborate")
             }
             ExprKind::StaticRef { global_ref } => {
                 self.out.push_str("#s(e-static-ref ");
@@ -1429,6 +1440,31 @@ impl SExprWriter {
                 self.write_kref(global_ref);
                 self.out.push(' ');
                 self.write_expr(val);
+                self.write_expr_tail(e);
+            }
+            ExprKind::DestructStruct {
+                struct_ref,
+                type_args,
+                fields,
+                field_types,
+                target,
+                body,
+                drops,
+            } => {
+                self.out.push_str("#s(e-destruct-struct ");
+                self.write_kref(struct_ref);
+                self.out.push(' ');
+                self.write_list(type_args, Self::write_type);
+                self.out.push(' ');
+                self.write_list(fields, |w, s| w.write_sym(s));
+                self.out.push(' ');
+                self.write_list(field_types, Self::write_type);
+                self.out.push(' ');
+                self.write_expr(target);
+                self.out.push(' ');
+                self.write_expr(body);
+                self.out.push(' ');
+                self.write_list(drops, Self::write_drop);
                 self.write_expr_tail(e);
             }
             ExprKind::CfnRef { callee } => {
@@ -1743,6 +1779,8 @@ mod tests {
             checked_obls: Vec::new(),
             audits: Vec::new(),
             solver_version: None,
+            may_suspend_fns: std::collections::HashMap::new(),
+            may_actor_suspend_fns: std::collections::HashSet::new(),
         }
     }
 
@@ -1933,7 +1971,7 @@ mod tests {
                     ty: Type::I64,
                 }],
                 Box::new(Type::Bool),
-                true,
+                FnQual::NO_SUSPEND,
             )),
             "#s(t-fn (#s(k-param x ref #s(t-int 64 #t))) #s(t-bool) #t)"
         );
@@ -2104,6 +2142,7 @@ mod tests {
             forall: vec!["T".into()],
             layout: StructLayoutKind::C,
             drop_fn: Some(KRef::local("drop-point")),
+            linear: false,
             fields: vec![KField {
                 name: "x".into(),
                 ty: Type::Var("T".into()),
@@ -2141,6 +2180,7 @@ mod tests {
         art.effects.push(DEffect {
             name: "Fail".into(),
             kind: EffectKind::Abort,
+            is_taint: false,
             params: vec![KParam {
                 name: "code".into(),
                 mode: Mode::Owned,
@@ -2237,7 +2277,7 @@ mod tests {
                             ty: Type::I64,
                         }],
                         Box::new(Type::I64),
-                        false,
+                        FnQual::NONE,
                     )),
                     loc.clone(),
                 ),
@@ -2493,6 +2533,7 @@ mod tests {
         art.fns.push(DFn {
             name: "add".into(),
             forall: vec!["T".into()],
+            send_tyvars: Vec::new(),
             regions: vec!["r".into()],
             ghosts: vec![KGhost {
                 name: "n".into(),
@@ -2504,6 +2545,7 @@ mod tests {
                 ty: Type::I64,
             }],
             ret_ty: Type::I64,
+            borrow_from: None,
             requires: vec![Ip::Bool(true)],
             ensures: vec![Ip::Bool(true)],
             effects: vec![KRef::local("Fail")],
@@ -2514,6 +2556,7 @@ mod tests {
                 cold: true,
                 target: vec!["avx2".into()],
                 cc: CallConv::Default,
+                no_suspend: false,
             },
         });
 
@@ -2532,6 +2575,7 @@ mod tests {
                 cold: false,
                 target: Vec::new(),
                 cc: CallConv::Default,
+                no_suspend: false,
             },
         });
 
@@ -2567,6 +2611,7 @@ mod tests {
                 params: Vec::new(),
                 ret_ty: Type::I64,
                 effects: Vec::new(),
+                no_suspend: false,
                 body: var_e("n"),
                 loc: loc.clone(),
             }],
@@ -2575,6 +2620,9 @@ mod tests {
 
         art.tests.push(DTest {
             name: "t1".into(),
+            prop_param: None,
+            max_allocs: None,
+            max_bytes: None,
             body: Expr::new(ExprKind::Bool(true), Some(Type::Bool), loc.clone()),
             loc: loc.clone(),
         });

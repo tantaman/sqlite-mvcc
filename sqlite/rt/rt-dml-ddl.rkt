@@ -10,7 +10,7 @@
 ;; Bedrock ownership and local token tables (zero raw pointers, zero UAFs, zero
 ;; concurrent mutation of shared catalogs).
 
-(require (for-syntax racket/base)
+(require bedrock/std/option
          bedrock/std/vec
          bedrock/std/cstring
          bedrock/std/optional-box
@@ -100,6 +100,54 @@
 ;; ============================================================================
 ;; 1. Small Helpers, WriteView -> Owned Cells & Logical Replication Tagging
 ;; ============================================================================
+
+(define-fn (rt-dml-exec-subq! [sub-env : (Mut RtExecEnv)] [subq : (Ref SqlSelect)]
+                              [esl : i32] [sub-out : (Mut RtResultSet)]) -> i32
+  (let ([saved-esl (field sub-env early-stop-limit)])
+    (set-field! sub-env early-stop-limit esl)
+    (var [no-pipe : (OptionalBox SqlPipeline) (box-empty #:types (SqlPipeline))])
+    (let ([rc (rt-exec-select-stmt-with-cache! sub-env subq no-pipe sub-out)])
+      (set-field! sub-env early-stop-limit saved-esl)
+      rc)))
+
+(define-syntax-rule (with-subq-handler body)
+  (handle
+    body
+    [(RtExecSubq sub-env subq esl sub-out)
+     (rt-dml-exec-subq! sub-env subq esl sub-out)]))
+
+(define-syntax-rule (with-cat-table cat-expr tok-expr tbl-id fallback body0 body ...)
+  (match (rt-dml-cat-tm-at cat-expr tok-expr)
+    [(TmNone) fallback]
+    [(TmSome sh2)
+     (let-view ([tm2 (shared-deref sh2)])
+       (with-view ([tbl-id tm2 -> owner])
+         body0 body ...))]))
+
+(define-fn (rt-tx-box-readonly? [tb : (Ref (OptionalBox TxState))]) -> bool #:inline always
+  (if-let ([(Some tx) (box-as-ref tb)])
+    (field tx read-only)
+    #f))
+
+(define-fn (rt-conn-target-tx-readonly? [db : (Ref RtConn)] [is-temp : bool]
+                                        [att-idx : i32] [check-main? : bool]) -> bool
+  (cond
+    [is-temp
+     (if-let ([(Some tdb) (box-as-ref (field db temp-db))])
+       (rt-tx-box-readonly? (field tdb tx))
+       #f)]
+    [(>= att-idx 0)
+     (if-let ([(Some adb) (vec-get (field db attached) (zext u64 att-idx))])
+       (rt-tx-box-readonly? (field adb tx))
+       #f)]
+    [check-main? (rt-tx-box-readonly? (field db tx))]
+    [else #f]))
+
+(define-fn (rt-dml-append-cstr-slice! [dst : (Mut Bytes)] [src : (Ref (Slice u8 n))] [n : u64]) -> Unit
+  (loop ([k : u64 0]) #:invariant (<= k n)
+    (when (< k n)
+      (let ([ch (slice-ref src k)])
+        (when (!= ch 0) (bytes-push! dst ch) (recur (+! k 1)))))))
 
 (define-fn (rt-dml-append-cstr-bytes! [dst : (Mut Bytes)] [src : (Ref Bytes)]) -> Unit
   (let ([cl (rt-bytes-cstr-len src)])
@@ -230,15 +278,8 @@
                                [out : (Mut SqlResultCell)]) -> i32
   (let ([saved (field env exec-id)])
     (set-field! env exec-id 0)
-    (handle
-      (rt-eval-expr! env expr has-cols cols nc has-row row nr rowid has-rowid 0 out)
-      [(RtExecSubq sub-env subq esl sub-out)
-       (let ([saved-esl (field sub-env early-stop-limit)])
-         (set-field! sub-env early-stop-limit esl)
-         (var [no-pipe : (OptionalBox SqlPipeline) (box-empty #:types (SqlPipeline))])
-         (let ([rc (rt-exec-select-stmt-with-cache! sub-env subq no-pipe sub-out)])
-           (set-field! sub-env early-stop-limit saved-esl)
-           rc))])
+    (with-subq-handler
+      (rt-eval-expr! env expr has-cols cols nc has-row row nr rowid has-rowid 0 out))
     (set-field! env exec-id saved)
     (field env err)))
 
@@ -334,15 +375,8 @@
                     [(CheckScalar ex out)
                      (rt-dml-eval-owned! env ex (> cn 0) cs cn #t row nc rowid hr out)]
                     [(WriteExpression ex out)
-                     (handle
-                       (rt-eval-expr! env ex (> cn 0) cs cn #t row nc rowid hr 0 out)
-                       [(RtExecSubq sub-env subq esl sub-out)
-                        (let ([saved-esl (field sub-env early-stop-limit)])
-                          (set-field! sub-env early-stop-limit esl)
-                          (var [no-pipe : (OptionalBox SqlPipeline) (box-empty #:types (SqlPipeline))])
-                          (let ([rc2 (rt-exec-select-stmt-with-cache! sub-env subq no-pipe sub-out)])
-                            (set-field! sub-env early-stop-limit saved-esl)
-                            rc2))])
+                     (with-subq-handler
+                       (rt-eval-expr! env ex (> cn 0) cs cn #t row nc rowid hr 0 out))
                      (field env err)]
                     [(CheckViolation _err) #f])))])
       (when (and (= rc RT_SQLITE_CONSTRAINT_CHECK) (= (field env err) RT_SQLITE_OK))
@@ -533,14 +567,11 @@
           (when has-main-tx
             (set! main-sdb (rt-db-main-sdb db))
             (set! main-cat (CatSome (rt-db-get-catalog! db))))
-          (with-view #:mut ([tb db -> temp-db])
-            (let-view #:mut ([(ts tn) (optional-box-mut-view tb)])
-              (when (> tn 0)
-                (let-view #:mut ([tdb (slice-at ts 0)])
-                  (when (with-view ([t tdb -> tx]) (not (box-empty? t)))
-                    (set! has-temp-tx #t)
-                    (set! temp-sdb (SdbSome (shared-clone (field tdb sdb))))
-                    (set! temp-cat (CatSome (rt-adb-get-catalog! tdb))))))))
+          (when-let ([(Some tdb) (box-as-mut (field db temp-db))])
+            (when (not (box-empty? (field tdb tx)))
+              (set! has-temp-tx #t)
+              (set! temp-sdb (SdbSome (shared-clone (field tdb sdb))))
+              (set! temp-cat (CatSome (rt-adb-get-catalog! tdb)))))
           (set! n-att (with-view ([att db -> attached]) (vec-len att)))))))
   (when (not need) (return RT_SQLITE_OK))
   (when has-main-tx
@@ -568,14 +599,11 @@
     (let-view ([(xs xn) (rt-handle-mut-view #:types (RtConn) dbh)])
       (when (> xn 0)
         (let-view #:mut ([db (slice-at xs 0)])
-          (with-view #:mut ([att db -> attached])
-            (let-view #:mut ([(as an) (vec-mut-slice att)])
-              (when (< ai an)
-                (let-view #:mut ([adb (slice-at as ai)])
-                  (when (with-view ([t adb -> tx]) (not (box-empty? t)))
-                    (set! has-atx #t)
-                    (set! asdb (SdbSome (shared-clone (field adb sdb))))
-                    (set! acat (CatSome (rt-adb-get-catalog! adb)))))))))))
+          (when-let ([(Some adb) (vec-get-mut (field db attached) ai)])
+            (when (not (box-empty? (field adb tx)))
+              (set! has-atx #t)
+              (set! asdb (SdbSome (shared-clone (field adb sdb))))
+              (set! acat (CatSome (rt-adb-get-catalog! adb))))))))
     (when has-atx
       (match asdb
         [(SdbSome ssh)
@@ -601,14 +629,11 @@
       (let-view ([(xs xn) (rt-handle-mut-view #:types (RtConn) dbh)])
         (when (> xn 0)
           (let-view #:mut ([db (slice-at xs 0)])
-            (with-view #:mut ([tb db -> temp-db])
-              (let-view #:mut ([(ts tn) (optional-box-mut-view tb)])
-                (when (> tn 0)
-                  (let-view #:mut ([tdb (slice-at ts 0)])
-                    (let* ([tcat (rt-adb-get-catalog! tdb)]
-                           [tid (let-view ([c (shared-deref tcat)]) (rt-ref-id c))])
-                      (when (!= tid cur-id)
-                        (set! out (CatSome tcat)))))))))))
+            (when-let ([(Some tdb) (box-as-mut (field db temp-db))])
+              (let* ([tcat (rt-adb-get-catalog! tdb)]
+                     [tid (let-view ([c (shared-deref tcat)]) (rt-ref-id c))])
+                (when (!= tid cur-id)
+                  (set! out (CatSome tcat))))))))
       out)))
 
 (define-fn (rt-table-has-triggers? [env : (Ref RtExecEnv)] [t : (Ref SqlTable)] [ev : i32]) -> bool
@@ -710,39 +735,18 @@
                          (rt-env-push-outer-scope! env cs cn #t old-row on old-rowid hr 0)))
                      (with-view ([nv new-cols -> values])
                        (let-view ([(ncs ncn) (boxed-slice-view nv)])
-                         (set! w (handle
-                                   (rt-eval-where-truthy! env ex (> ncn 0) ncs ncn #t new-row nn new-rowid hr 0)
-                                   [(RtExecSubq sub-env subq esl sub-out)
-                                    (let ([saved-esl (field sub-env early-stop-limit)])
-                                      (set-field! sub-env early-stop-limit esl)
-                                      (var [no-pipe : (OptionalBox SqlPipeline) (box-empty #:types (SqlPipeline))])
-                                      (let ([rc2 (rt-exec-select-stmt-with-cache! sub-env subq no-pipe sub-out)])
-                                        (set-field! sub-env early-stop-limit saved-esl)
-                                        rc2))]))))]
+                         (set! w (with-subq-handler
+                                   (rt-eval-where-truthy! env ex (> ncn 0) ncs ncn #t new-row nn new-rowid hr 0)))))]
                     [has-new
                      (with-view ([nv new-cols -> values])
                        (let-view ([(ncs ncn) (boxed-slice-view nv)])
-                         (set! w (handle
-                                   (rt-eval-where-truthy! env ex (> ncn 0) ncs ncn #t new-row nn new-rowid hr 0)
-                                   [(RtExecSubq sub-env subq esl sub-out)
-                                    (let ([saved-esl (field sub-env early-stop-limit)])
-                                      (set-field! sub-env early-stop-limit esl)
-                                      (var [no-pipe : (OptionalBox SqlPipeline) (box-empty #:types (SqlPipeline))])
-                                      (let ([rc2 (rt-exec-select-stmt-with-cache! sub-env subq no-pipe sub-out)])
-                                        (set-field! sub-env early-stop-limit saved-esl)
-                                        rc2))]))))]
+                         (set! w (with-subq-handler
+                                   (rt-eval-where-truthy! env ex (> ncn 0) ncs ncn #t new-row nn new-rowid hr 0)))))]
                     [has-old
                      (with-view ([ov old-cols -> values])
                        (let-view ([(ocs ocn) (boxed-slice-view ov)])
-                         (set! w (handle
-                                   (rt-eval-where-truthy! env ex (> ocn 0) ocs ocn #t old-row on old-rowid hr 0)
-                                   [(RtExecSubq sub-env subq esl sub-out)
-                                    (let ([saved-esl (field sub-env early-stop-limit)])
-                                      (set-field! sub-env early-stop-limit esl)
-                                      (var [no-pipe : (OptionalBox SqlPipeline) (box-empty #:types (SqlPipeline))])
-                                      (let ([rc2 (rt-exec-select-stmt-with-cache! sub-env subq no-pipe sub-out)])
-                                        (set-field! sub-env early-stop-limit saved-esl)
-                                        rc2))]))))]
+                         (set! w (with-subq-handler
+                                   (rt-eval-where-truthy! env ex (> ocn 0) ocs ocn #t old-row on old-rowid hr 0)))))]
                     [else (set! w 0)])
                   (set-field! env outer-scopes saved-outer)
                   (mut-set! pass (!= w 0))
@@ -796,12 +800,9 @@
     (var [dummy-rs : RtResultSet (rt-result-set-empty)])
     (let ([kind (field bst kind)])
       (cond
-        [(and (= kind STMT_SELECT) (with-view ([sb bst -> select]) (not (box-empty? sb))))
-         (with-view ([sb bst -> select])
-           (let-view ([(ss sn) (optional-box-view sb)])
-             (when (> sn 0)
-               (let-view ([sel (slice-at ss 0)])
-                 (set! sub-rc (rt-exec-select-stmt! sub-env sel dummy-rs))))))]
+        [(= kind STMT_SELECT)
+         (when-let ([(Some sel) (box-as-ref (field bst select))])
+           (set! sub-rc (rt-exec-select-stmt! sub-env sel dummy-rs)))]
         [(or (= kind STMT_INSERT) (= kind STMT_UPDATE) (= kind STMT_DELETE))
          (var [t-sdb : OptSharedDb (rt-env-sdb-clone env)])
          (var [t-cat : OptCatalogSnap (rt-env-cat-clone env)])
@@ -1107,102 +1108,79 @@
           [repl-active (rt-repl-env-active? env)]
           [int-p (rt-conn-interrupt-ptr dbh)]
           [emp-cl (sql-collations)])
-      (match cat-opt
-        [(CatNone) RT_SQLITE_OK]
-        [(CatSome csh)
-         (match (rt-dml-cat-tm-at (CatSome (shared-clone csh)) ptm-tok)
-           [(TmNone) RT_SQLITE_OK]
-           [(TmSome ptsh)
-            (let ([nt (let-view ([c (shared-deref csh)]) (rt-catalog-table-count c))])
-              (var [rc : i32 RT_SQLITE_OK])
-              (loop ([ti : i32 0])
-                (when (and (= rc RT_SQLITE_OK) (< ti nt))
-                  (let ([ctm-opt (let-view ([c (shared-deref csh)]) (rt-catalog-table-at c ti))])
-                    (match ctm-opt
-                      [(TmNone) (void)]
-                      [(TmSome ctsh)
-                       (let ([nfks (let-view ([ctm (shared-deref ctsh)])
-                                     (with-view ([ct ctm -> owner])
-                                       (field (field ct layout) n-fks)))])
-                         (when (> nfks 0)
-                           (let ([nfku (zext u64 nfks)])
-                             (for-index ([fi nfku])
-                               (when (= rc RT_SQLITE_OK)
-                                 (let ([matches
-                                        (let-view ([ptm (shared-deref ptsh)] [ctm (shared-deref ctsh)])
-                                          (with-view ([pt ptm -> owner] [ct ctm -> owner])
-                                            (with-view ([fks ct -> fks])
-                                              (let-view ([(fs fn) (vec-slice fks)])
-                                                (and (< fi fn)
-                                                     (let-view ([fk (slice-at fs fi)])
-                                                       (with-view ([pl fk -> parent-lower] [pl2 pt -> lower-name])
-                                                         (bytes-eq pl pl2))))))))])
-                                   (when matches
-                                     (let-view ([cat (shared-deref csh)]
-                                                [ptm (shared-deref ptsh)]
-                                                [ctm (shared-deref ctsh)]
-                                                [colls (rt-opt-colls-view dbh emp-cl)])
-                                       (with-view ([pt ptm -> owner] [ct ctm -> owner] [cat-ix cat -> indexes])
-                                         (let ([ptid (zext u32 (field ptm table-id))]
-                                               [ctid (zext u32 (field ctm table-id))]
-                                               [ctok (+ 1 (zext u64 (field ctm table-id)))])
-                                           (set! rc
-                                             (handle
-                                               (sql-dml-fk-exec-one-fk!
-                                                 eng tx0 pt ptid ct ctok ctid fi cat-ix colls
-                                                 source src-len nr has-old old has-next next has-rows rows
-                                                 depth deleting in-tx defer-all repl-active)
-                                               [(DmlSetError code msg n) (rt-exec-set-error-slice! env code msg n)]
-                                               [(DmlCheckPageErr) (if (rt-exec-check-page-err! env) (field env err) RT_SQLITE_OK)]
-                                               [(DmlHasTriggers tok ev)
-                                                (match (rt-dml-cat-tm-at (rt-env-cat-clone env) tok)
-                                                  [(TmNone) #f]
-                                                  [(TmSome sh2) (let-view ([tm2 (shared-deref sh2)])
-                                                                  (with-view ([t2 tm2 -> owner]) (rt-table-has-triggers? env t2 ev)))])]
-                                               [(DmlFkHasChildRefs tok)
-                                                (match (rt-dml-cat-tm-at (rt-env-cat-clone env) tok)
-                                                  [(TmNone) #f]
-                                                  [(TmSome sh2) (let-view ([tm2 (shared-deref sh2)])
-                                                                  (with-view ([t2 tm2 -> owner]) (rt-fk-has-child-refs? (rt-env-cat-clone env) t2)))])]
-                                               [(DmlSetHasDeferredFk) (rt-db-set-has-deferred-fk! dbh)]
-                                               [(DmlSetLastInsertRowid rid) (rt-dml-set-last-insert-rowid! dbh rid)]
-                                               [(DmlCoerceRichCol tok ci iv ov eb)
-                                                (match (rt-dml-cat-tm-at (rt-env-cat-clone env) tok)
-                                                  [(TmNone) RT_SQLITE_CORRUPT]
-                                                  [(TmSome sh2) (let-view ([tm2 (shared-deref sh2)])
-                                                                  (with-view ([t2 tm2 -> owner]) (rt-dml-coerce-rich-col! env t2 ci iv ov eb)))])]
-                                               [(DmlEvalDefaultExpr _tx ex ov)
-                                                (let ([ec (vec-new #:types (SqlResultColumn))]
-                                                      [er (vec-new #:types (SqlResultCell))])
-                                                  (let-view ([(ecs ecn) (vec-slice ec)] [(ers ern) (vec-slice er)])
-                                                    (rt-dml-eval-owned! env ex #f ecs ecn #f ers ern 0 #f ov)))]
-                                               [(DmlEvalGenExpr _tx tok ex vw hrid ov)
-                                                (match (rt-dml-cat-tm-at (rt-env-cat-clone env) tok)
-                                                  [(TmNone) RT_SQLITE_CORRUPT]
-                                                  [(TmSome sh2) (let-view ([tm2 (shared-deref sh2)])
-                                                                  (with-view ([t2 tm2 -> owner]) (rt-dml-eval-gen-expr-view! env t2 ex vw hrid ov)))])]
-                                               [(DmlEvalTableChecks _tx tok vw cm)
-                                                (match (rt-dml-cat-tm-at (rt-env-cat-clone env) tok)
-                                                  [(TmNone) RT_SQLITE_OK]
-                                                  [(TmSome sh2) (let-view ([tm2 (shared-deref sh2)])
-                                                                  (with-view ([t2 tm2 -> owner]) (rt-eval-table-checks-view! env t2 vw cm)))])]
-                                               [(DmlFireTriggers _tx tok tmng ev msk hov ov hor orw orid hnv nv nrid)
-                                                (rt-dml-fire-triggers-cb! env tok tmng ev msk hov ov hor orw orid hnv nv nrid)]
-                                               [(DmlNonBtreeInsert tx ixs vw) (rt-dml-non-btree-insert! env tx ixs vw)]
-                                               [(DmlNonBtreeDelete tx ixs hv vw hr rw) (rt-dml-non-btree-delete! env tx ixs hv vw hr rw)]
-                                               [(DmlReplTag tok mode hov ov hor orw hnv nv)
-                                                (rt-dml-repl-tag-cb! env tok mode hov ov hor orw hnv nv)]
-                                               [(DmlFkLookup ctok2 fk2 tgt prnt need)
-                                                (match (rt-dml-cat-tm-at (rt-env-cat-clone env) ctok2)
-                                                  [(TmNone) RT_SQLITE_CORRUPT]
-                                                  [(TmSome sh2) (let-view ([tm2 (shared-deref sh2)])
-                                                                  (with-view ([t2 tm2 -> owner]) (rt-fk-lookup-with-child! env t2 fk2 tgt prnt need)))])]
-                                               [(DmlFkParentActions tx ptok s2 sl2 nr2 ho2 o2 hn2 n2 hr2 r2 dep2 del2)
-                                                (rt-dml-fk-parent-actions! env eng tx ptok s2 sl2 nr2 ho2 o2 hn2 n2 hr2 r2 dep2 del2)]
-                                               [(WriteInterrupted) (sqlite-interrupted? int-p)]
-                                               [(SqlCollate a ao an b bo bn coll) (rt-custom-collate-bytes a ao an b bo bn coll)]))))))))))))]))
-                  (recur (+ ti 1))))
-              rc)])]))))
+      (let-else ([(CatSome csh) cat-opt]) (return RT_SQLITE_OK))
+      (let-else ([(TmSome ptsh) (rt-dml-cat-tm-at (CatSome (shared-clone csh)) ptm-tok)]) (return RT_SQLITE_OK))
+      (let ([nt (let-view ([c (shared-deref csh)]) (rt-catalog-table-count c))])
+        (var [rc : i32 RT_SQLITE_OK])
+        (loop ([ti : i32 0])
+          (when (and (= rc RT_SQLITE_OK) (< ti nt))
+            (when-let ([(TmSome ctsh) (let-view ([c (shared-deref csh)]) (rt-catalog-table-at c ti))])
+              (let ([nfks (let-view ([ctm (shared-deref ctsh)])
+                            (with-view ([ct ctm -> owner])
+                              (field (field ct layout) n-fks)))])
+                (when (> nfks 0)
+                  (for-index ([fi (zext u64 nfks)])
+                    (when (= rc RT_SQLITE_OK)
+                      (let ([matches
+                             (let-view ([ptm (shared-deref ptsh)] [ctm (shared-deref ctsh)])
+                               (with-view ([pt ptm -> owner] [ct ctm -> owner])
+                                 (if-let ([(Some fk) (vec-get (field ct fks) fi)])
+                                   (bytes-eq (field fk parent-lower) (field pt lower-name))
+                                   #f)))])
+                        (when matches
+                          (let-view ([cat (shared-deref csh)]
+                                     [ptm (shared-deref ptsh)]
+                                     [ctm (shared-deref ctsh)]
+                                     [colls (rt-opt-colls-view dbh emp-cl)])
+                            (with-view ([pt ptm -> owner] [ct ctm -> owner] [cat-ix cat -> indexes])
+                              (let ([ptid (zext u32 (field ptm table-id))]
+                                    [ctid (zext u32 (field ctm table-id))]
+                                    [ctok (+ 1 (zext u64 (field ctm table-id)))])
+                                (set! rc
+                                  (handle
+                                    (sql-dml-fk-exec-one-fk!
+                                      eng tx0 pt ptid ct ctok ctid fi cat-ix colls
+                                      source src-len nr has-old old has-next next has-rows rows
+                                      depth deleting in-tx defer-all repl-active)
+                                    [(DmlSetError code msg n) (rt-exec-set-error-slice! env code msg n)]
+                                    [(DmlCheckPageErr) (if (rt-exec-check-page-err! env) (field env err) RT_SQLITE_OK)]
+                                    [(DmlHasTriggers tok ev)
+                                     (with-cat-table (rt-env-cat-clone env) tok t2 #f
+                                       (rt-table-has-triggers? env t2 ev))]
+                                    [(DmlFkHasChildRefs tok)
+                                     (with-cat-table (rt-env-cat-clone env) tok t2 #f
+                                       (rt-fk-has-child-refs? (rt-env-cat-clone env) t2))]
+                                    [(DmlSetHasDeferredFk) (rt-db-set-has-deferred-fk! dbh)]
+                                    [(DmlSetLastInsertRowid rid) (rt-dml-set-last-insert-rowid! dbh rid)]
+                                    [(DmlCoerceRichCol tok ci iv ov eb)
+                                     (with-cat-table (rt-env-cat-clone env) tok t2 RT_SQLITE_CORRUPT
+                                       (rt-dml-coerce-rich-col! env t2 ci iv ov eb))]
+                                    [(DmlEvalDefaultExpr _tx ex ov)
+                                     (let ([ec (vec-new #:types (SqlResultColumn))]
+                                           [er (vec-new #:types (SqlResultCell))])
+                                       (let-view ([(ecs ecn) (vec-slice ec)] [(ers ern) (vec-slice er)])
+                                         (rt-dml-eval-owned! env ex #f ecs ecn #f ers ern 0 #f ov)))]
+                                    [(DmlEvalGenExpr _tx tok ex vw hrid ov)
+                                     (with-cat-table (rt-env-cat-clone env) tok t2 RT_SQLITE_CORRUPT
+                                       (rt-dml-eval-gen-expr-view! env t2 ex vw hrid ov))]
+                                    [(DmlEvalTableChecks _tx tok vw cm)
+                                     (with-cat-table (rt-env-cat-clone env) tok t2 RT_SQLITE_OK
+                                       (rt-eval-table-checks-view! env t2 vw cm))]
+                                    [(DmlFireTriggers _tx tok tmng ev msk hov ov hor orw orid hnv nv nrid)
+                                     (rt-dml-fire-triggers-cb! env tok tmng ev msk hov ov hor orw orid hnv nv nrid)]
+                                    [(DmlNonBtreeInsert tx ixs vw) (rt-dml-non-btree-insert! env tx ixs vw)]
+                                    [(DmlNonBtreeDelete tx ixs hv vw hr rw) (rt-dml-non-btree-delete! env tx ixs hv vw hr rw)]
+                                    [(DmlReplTag tok mode hov ov hor orw hnv nv)
+                                     (rt-dml-repl-tag-cb! env tok mode hov ov hor orw hnv nv)]
+                                    [(DmlFkLookup ctok2 fk2 tgt prnt need)
+                                     (with-cat-table (rt-env-cat-clone env) ctok2 t2 RT_SQLITE_CORRUPT
+                                       (rt-fk-lookup-with-child! env t2 fk2 tgt prnt need))]
+                                    [(DmlFkParentActions tx ptok s2 sl2 nr2 ho2 o2 hn2 n2 hr2 r2 dep2 del2)
+                                     (rt-dml-fk-parent-actions! env eng tx ptok s2 sl2 nr2 ho2 o2 hn2 n2 hr2 r2 dep2 del2)]
+                                    [(WriteInterrupted) (sqlite-interrupted? int-p)]
+                                    [(SqlCollate a ao an b bo bn coll) (rt-custom-collate-bytes a ao an b bo bn coll)]))))))))))))
+            (recur (+ ti 1))))
+        rc))))
 
 ;; Clear cached `SqlWritePlan` (owner clears `write-plan-cat` via RAII).
 (define-fn (rt-write-plan-clear! [wp : (Mut SqlWritePlan)]) -> Unit
@@ -1394,93 +1372,76 @@
         [int-p (rt-conn-interrupt-ptr (field env db-handle))]
         [emp-tm (rt-empty-sql-table)]
         [emp-cl (sql-collations)])
-    (match cat-opt
-      [(CatNone) RT_SQLITE_OK]
-      [(CatSome csh)
-       (match sdb-opt
-         [(SdbNone) RT_SQLITE_OK]
-         [(SdbSome ssh)
-          (var [has-update-cb : bool #f])
-          (var [has-temp-db : bool #f])
-          (var [has-progress-cb : bool #f])
-          (when (!= dbh 0)
-            (let-view ([(xs xn) (rt-handle-view #:types (RtConn) dbh)])
-              (when (> xn 0)
-                (let-view ([db (slice-at xs 0)])
-                  (set! has-update-cb (with-view ([uh db -> update-hook]) (rt-update-present? uh)))
-                  (set! has-temp-db (with-view ([tb db -> temp-db]) (not (box-empty? tb))))
-                  (set! has-progress-cb (with-view ([ph db -> progress-hook]) (rt-progress-present? ph)))))))
-          (let* ([cur-cat-id (let-view ([c (shared-deref csh)]) (rt-ref-id c))]
-                 [ptm-opt (let-view ([cat (shared-deref csh)])
-                            (with-view ([tn st -> table-name])
-                              (if (cstring-null? tn)
-                                  (TmNone)
-                                  (let-view ([(ts tlen) (cstring-view tn)])
-                                    (rt-catalog-find-table cat ts tlen)))))]
-                 [has-tm (rt-opt-tm-some? ptm-opt)]
-                 [tid (if has-tm (zext u32 (rt-opt-tm-tid ptm-opt)) 0)]
-                 [tm-tok (if has-tm (+ 1 (zext u64 tid)) 0)])
-            ;; Use the stable `Shared RtCatalogSnap` identity (`cur-cat-id`) as `cat-tok` and
-            ;; pin its lifetime in `wp-cat` (`OptCatalogSnap`) via RAII — zero manual free!
-            (let-view ([cat (shared-deref csh)]
-                       [sdb (shared-deref ssh)]
-                       [pv (shared-deref pars-sh)]
-                       [tm (rt-opt-table-view ptm-opt emp-tm)]
-                       [colls (rt-opt-colls-view dbh emp-cl)])
-              (let-view ([(ps np) (vec-slice pv)])
-                (with-view ([all-idxs cat -> indexes] [eng sdb -> engine])
-                  (let ([tx-addr (rt-env-tx-addr env)])
-                    (if (= tx-addr 0)
-                        RT_SQLITE_OK
-                        (let-view ([(txs txn) (rt-handle-mut-view #:types (TxState) tx-addr)])
-                          (if (= txn 0)
-                              RT_SQLITE_OK
-                              (let-view #:mut ([tx0 (slice-at txs 0)])
-                                (let ([dm (tx-write-count tx0)]
-                                      [im (tx-idx-write-count tx0)]
-                                      [tm-m (tx-trunc-count tx0)])
-                                  (let ([rc2
-                                         (handle
-                                           (sql-dml-try-prepared-write!
-                                             wp cur-cat-id has-tm tm tm-tok tid all-idxs colls eng tx0 st ps np
-                                             has-update-cb has-temp-db has-progress-cb repl-active
-                                             out-changes out-used)
-                                           [(DmlSetError code msg n) (rt-exec-set-error-slice! env code msg n)]
-                                           [(DmlCheckPageErr) (if (rt-exec-check-page-err! env) (field env err) RT_SQLITE_OK)]
-                                           [(DmlAllocScopeId) (rt-alloc-scope-id)]
-                                           [(DmlCatRetain _tok) (mut-set! wp-cat (CatSome (shared-clone csh)))]
-                                           [(DmlCatRelease _tok) (mut-set! wp-cat (CatNone))]
-                                           [(DmlHasTriggers tok ev)
-                                            (match (rt-dml-cat-tm-at (CatSome (shared-clone csh)) tok)
-                                              [(TmNone) #f]
-                                              [(TmSome sh2) (let-view ([tm2 (shared-deref sh2)])
-                                                              (with-view ([t2 tm2 -> owner]) (rt-table-has-triggers? env t2 ev)))])]
-                                           [(DmlFkHasChildRefs tok)
-                                            (match (rt-dml-cat-tm-at (CatSome (shared-clone csh)) tok)
-                                              [(TmNone) #f]
-                                              [(TmSome sh2) (let-view ([tm2 (shared-deref sh2)])
-                                                              (with-view ([t2 tm2 -> owner]) (rt-fk-has-child-refs? (CatSome (shared-clone csh)) t2)))])]
-                                           [(DmlFindSeqTid) (rt-dml-find-seq-tid (CatSome (shared-clone csh)))]
-                                           [(DmlSetLastInsertRowid rid) (mut-set! out-lid rid) (mut-set! out-set-lid #t)]
-                                           [(DmlEvalRowExpr ex cols row nc rid hr sid out)
-                                            (with-view ([cv cols -> values])
-                                              (let-view ([(cs cn) (boxed-slice-view cv)])
-                                                (handle
-                                                  (rt-eval-expr! env ex (> cn 0) cs cn #t row nc rid hr sid out)
-                                                  [(RtExecSubq sub-env subq esl sub-out)
-                                                   (let ([saved-esl (field sub-env early-stop-limit)])
-                                                     (set-field! sub-env early-stop-limit esl)
-                                                     (var [no-pipe : (OptionalBox SqlPipeline) (box-empty #:types (SqlPipeline))])
-                                                     (let ([rc3 (rt-exec-select-stmt-with-cache! sub-env subq no-pipe sub-out)])
-                                                       (set-field! sub-env early-stop-limit saved-esl)
-                                                       rc3))])))
-                                            (= (field env err) RT_SQLITE_OK)]
-                                           [(DmlGetErr) (field env err)]
-                                           [(WriteInterrupted) (sqlite-interrupted? int-p)]
-                                           [(SqlCollate a ao an b bo bn coll) (rt-custom-collate-bytes a ao an b bo bn coll)])])
-                                    (when (and (deref out-used) (!= rc2 RT_SQLITE_OK))
-                                      (tx-rollback-to-with-trunc! tx0 dm im tm-m))
-                                    rc2)))))))))))])])))
+    (let-else ([(CatSome csh) cat-opt]) (return RT_SQLITE_OK))
+    (let-else ([(SdbSome ssh) sdb-opt]) (return RT_SQLITE_OK))
+    (var [has-update-cb : bool #f])
+    (var [has-temp-db : bool #f])
+    (var [has-progress-cb : bool #f])
+    (when (!= dbh 0)
+      (let-view ([(xs xn) (rt-handle-view #:types (RtConn) dbh)])
+        (when (> xn 0)
+          (let-view ([db (slice-at xs 0)])
+            (set! has-update-cb (with-view ([uh db -> update-hook]) (rt-update-present? uh)))
+            (set! has-temp-db (with-view ([tb db -> temp-db]) (not (box-empty? tb))))
+            (set! has-progress-cb (with-view ([ph db -> progress-hook]) (rt-progress-present? ph)))))))
+    (let* ([cur-cat-id (let-view ([c (shared-deref csh)]) (rt-ref-id c))]
+           [ptm-opt (let-view ([cat (shared-deref csh)])
+                      (with-view ([tn st -> table-name])
+                        (if (cstring-null? tn)
+                            (TmNone)
+                            (let-view ([(ts tlen) (cstring-view tn)])
+                              (rt-catalog-find-table cat ts tlen)))))]
+           [has-tm (rt-opt-tm-some? ptm-opt)]
+           [tid (if has-tm (zext u32 (rt-opt-tm-tid ptm-opt)) 0)]
+           [tm-tok (if has-tm (+ 1 (zext u64 tid)) 0)])
+      ;; Use the stable `Shared RtCatalogSnap` identity (`cur-cat-id`) as `cat-tok` and
+      ;; pin its lifetime in `wp-cat` (`OptCatalogSnap`) via RAII — zero manual free!
+      (let-view ([cat (shared-deref csh)]
+                 [sdb (shared-deref ssh)]
+                 [pv (shared-deref pars-sh)]
+                 [tm (rt-opt-table-view ptm-opt emp-tm)]
+                 [colls (rt-opt-colls-view dbh emp-cl)])
+        (let-view ([(ps np) (vec-slice pv)])
+          (with-view ([all-idxs cat -> indexes] [eng sdb -> engine])
+            (let ([tx-addr (rt-env-tx-addr env)])
+              (when (= tx-addr 0) (return RT_SQLITE_OK))
+              (let-view ([(txs txn) (rt-handle-mut-view #:types (TxState) tx-addr)])
+                (when (= txn 0) (return RT_SQLITE_OK))
+                (let-view #:mut ([tx0 (slice-at txs 0)])
+                  (let ([dm (tx-write-count tx0)]
+                        [im (tx-idx-write-count tx0)]
+                        [tm-m (tx-trunc-count tx0)])
+                    (let ([rc2
+                           (handle
+                             (sql-dml-try-prepared-write!
+                               wp cur-cat-id has-tm tm tm-tok tid all-idxs colls eng tx0 st ps np
+                               has-update-cb has-temp-db has-progress-cb repl-active
+                               out-changes out-used)
+                             [(DmlSetError code msg n) (rt-exec-set-error-slice! env code msg n)]
+                             [(DmlCheckPageErr) (if (rt-exec-check-page-err! env) (field env err) RT_SQLITE_OK)]
+                             [(DmlAllocScopeId) (rt-alloc-scope-id)]
+                             [(DmlCatRetain _tok) (mut-set! wp-cat (CatSome (shared-clone csh)))]
+                             [(DmlCatRelease _tok) (mut-set! wp-cat (CatNone))]
+                             [(DmlHasTriggers tok ev)
+                              (with-cat-table (CatSome (shared-clone csh)) tok t2 #f
+                                (rt-table-has-triggers? env t2 ev))]
+                             [(DmlFkHasChildRefs tok)
+                              (with-cat-table (CatSome (shared-clone csh)) tok t2 #f
+                                (rt-fk-has-child-refs? (CatSome (shared-clone csh)) t2))]
+                             [(DmlFindSeqTid) (rt-dml-find-seq-tid (CatSome (shared-clone csh)))]
+                             [(DmlSetLastInsertRowid rid) (mut-set! out-lid rid) (mut-set! out-set-lid #t)]
+                             [(DmlEvalRowExpr ex cols row nc rid hr sid out)
+                              (with-view ([cv cols -> values])
+                                (let-view ([(cs cn) (boxed-slice-view cv)])
+                                  (with-subq-handler
+                                    (rt-eval-expr! env ex (> cn 0) cs cn #t row nc rid hr sid out))))
+                              (= (field env err) RT_SQLITE_OK)]
+                             [(DmlGetErr) (field env err)]
+                             [(WriteInterrupted) (sqlite-interrupted? int-p)]
+                             [(SqlCollate a ao an b bo bn coll) (rt-custom-collate-bytes a ao an b bo bn coll)])])
+                      (when (and (deref out-used) (!= rc2 RT_SQLITE_OK))
+                        (tx-rollback-to-with-trunc! tx0 dm im tm-m))
+                      rc2)))))))))))
 
 ;; Build concatenated existing+excluded scope for UPSERT `WHERE` and `DO UPDATE SET`.
 (define-fn (rt-dml-upsert-cols [dbh : u64] [t : (Ref SqlTable)] [out : (Mut SqlResultColumns)]) -> Unit
@@ -1529,6 +1490,46 @@
     (for-index ([i n1]) (let-view ([c (slice-at s1 i)]) (vec-push! out (sql-cell-clone c))))
     (for-index ([j n2]) (let-view ([c (slice-at s2 j)]) (vec-push! out (sql-cell-clone c))))))
 
+(define-fn (rt-dml-try-insert-select-src! [env : (Mut RtExecEnv)] [eng : (Ref DbEngine)]
+                                          [cat : (Ref RtCatalogSnap)] [colls : (Ref SqlCollations)]
+                                          [st : (Ref SqlStatement)] [tx : (Mut TxState)]
+                                          [src-name : (Ref CString)] [src-alias : (Ref CString)]
+                                          [dst : (Ref SqlTable)] [dst-tok : u64] [dst-tid : u32]
+                                          [dst-idxs : (Ref SqlIndexes)] [tgts : (Ref SqlWriteTargets)]
+                                          [ps : (Ref (Slice SqlResultCell np))] [np : u64]
+                                          [seq-tid : i32] [int-p : (Ptr u8)]
+                                          [ochg : (Mut i32)] [olid : (Mut i64)] [oslid : (Mut bool)]) -> i32
+  (when (cstring-null? src-name) (return 0))
+  (let ([src-opt (let-view ([(sn sl) (cstring-view src-name)])
+                   (rt-catalog-find-table cat sn sl))])
+    (let-else ([(TmSome stsh) src-opt]) (return 0))
+    (let-view ([stm (shared-deref stsh)])
+      (let ([src-tid (field stm table-id)])
+        (when (or (< src-tid 0) (= (+ 1 (zext u64 src-tid)) dst-tok)) (return 0))
+        (with-view ([src stm -> owner])
+          (when (or (> (field (field src layout) ncols) 64)
+                    (> (field (field dst layout) ncols) 64))
+            (return 0))
+          (let ([lbl (if (not (cstring-null? src-alias))
+                         (cstring-clone src-alias)
+                         (cstring-clone src-name))])
+            (handle
+              (sql-dml-try-insert-select!
+                eng tx st dst dst-tid dst-idxs colls
+                src (zext u32 src-tid) lbl tgts
+                ps np seq-tid ochg olid oslid)
+              [(DmlSetError code msg n) (rt-exec-set-error-slice! env code msg n)]
+              [(DmlCheckPageErr) (if (rt-exec-check-page-err! env) (field env err) RT_SQLITE_OK)]
+              [(DmlAllocScopeId) (rt-alloc-scope-id)]
+              [(DmlEvalRowWhere ex cols row nc rid hr sid)
+               (let ([w (with-view ([(cs cn) cols -> values (boxed-slice-view)])
+                          (with-subq-handler
+                            (rt-eval-where-truthy! env ex (> cn 0) cs cn #t row nc rid hr sid)))])
+                 (if (!= (field env err) RT_SQLITE_OK) -1 w))]
+              [(DmlGetErr) (field env err)]
+              [(WriteInterrupted) (sqlite-interrupted? int-p)]
+              [(SqlCollate a ao an b bo bn coll) (rt-custom-collate-bytes a ao an b bo bn coll)])))))))
+
 (define-fn (rt-exec-write! [env : (Mut RtExecEnv)] [st : (Ref SqlStatement)]
                            [has-out : bool] [out-changes : (Mut i32)]
                            [out : (Mut RtResultSet)]) -> i32
@@ -1540,349 +1541,221 @@
         [repl-active (rt-repl-env-active? env)]
         [int-p (rt-conn-interrupt-ptr (field env db-handle))]
         [emp-cl (sql-collations)])
-    (match cat-opt
-      [(CatNone)
-       (rt-exec-set-error! env RT_SQLITE_ERROR (bytes-lit "no such table"))
-       RT_SQLITE_ERROR]
-      [(CatSome csh)
-       (match sdb-opt
-         [(SdbNone)
-          (rt-exec-set-error! env RT_SQLITE_ERROR (bytes-lit "database not open"))
-          RT_SQLITE_ERROR]
-         [(SdbSome ssh)
-          (let ([tm-opt (let-view ([cat (shared-deref csh)])
-                          (with-view ([tn st -> table-name])
-                            (if (cstring-null? tn)
-                                (TmNone)
-                                (let-view ([(ts tlen) (cstring-view tn)])
-                                  (rt-catalog-find-table cat ts tlen)))))])
-            (match tm-opt
-              [(TmNone)
-               (let ([is-view (let-view ([cat (shared-deref csh)])
-                                (with-view ([tn st -> table-name])
-                                  (and (not (cstring-null? tn))
-                                       (let-view ([(ts tlen) (cstring-view tn)])
-                                         (>= (rt-catalog-find-view-slot cat ts tlen) 0)))))])
-                 (var [msg : Bytes (if is-view (bytes-lit "cannot modify ") (bytes-lit "no such table: "))])
-                 (with-view ([tn st -> table-name]) (rt-dml-append-cstr! msg tn))
-                 (when is-view
-                   (let ([sf (bytes-lit " because it is a view")])
-                     (let-view ([(s n) (bytes-slice sf)]) (bytes-append-slice! msg s n))))
-                 (rt-exec-set-error! env RT_SQLITE_ERROR msg)
-                 RT_SQLITE_ERROR)]
-              [(TmSome tsh)
-               (var [has-multi-db : bool #f])
-               (var [has-update-cb : bool #f])
-               (var [has-progress-cb : bool #f])
-               (var [fk-enabled : bool #f])
-               (var [in-tx : bool #f])
-               (var [defer-all : bool #f])
-               (when (!= dbh 0)
-                 (let-view ([(xs xn) (rt-handle-view #:types (RtConn) dbh)])
-                   (when (> xn 0)
-                     (let-view ([db (slice-at xs 0)])
-                       (set! has-multi-db (or (with-view ([tb db -> temp-db]) (not (box-empty? tb)))
-                                              (> (with-view ([att db -> attached]) (vec-len att)) 0)))
-                       (set! has-update-cb (with-view ([uh db -> update-hook]) (rt-update-present? uh)))
-                       (set! has-progress-cb (with-view ([ph db -> progress-hook]) (rt-progress-present? ph)))
-                       (set! fk-enabled (field db foreign-keys-enabled))
-                       (set! in-tx (with-view ([dt db -> tx]) (not (box-empty? dt))))
-                       (set! defer-all (field db defer-foreign-keys))))))
-               (let ([has-trig-scope (> (with-view ([os env -> outer-scopes]) (vec-len os)) 0)])
-                 (var [ocols : SqlResultColumns (rt-empty-cols)])
-                 (var [orows : SqlResultRows (rt-empty-rows)])
-                 (when has-out (rt-result-set-clear! out))
-                 (let-view ([cat (shared-deref csh)]
-                            [sdb (shared-deref ssh)]
-                            [tm (shared-deref tsh)]
-                            [pv (shared-deref pars-sh)]
-                            [colls (rt-opt-colls-view dbh emp-cl)])
-                   (let-view ([(ps np) (vec-slice pv)])
-                     (with-view ([eng sdb -> engine] [t tm -> owner] [all-idxs cat -> indexes])
-                       (let ([tid (zext u32 (field tm table-id))]
-                             [tm-tok (+ 1 (zext u64 (field tm table-id)))]
-                             [tx-addr (rt-env-tx-addr env)])
-                         (let ([rc
-                                (if (= tx-addr 0)
-                                    RT_SQLITE_ERROR
-                                    (let-view ([(txs txn) (rt-handle-mut-view #:types (TxState) tx-addr)])
-                                      (if (= txn 0)
-                                          RT_SQLITE_ERROR
-                                          (let-view #:mut ([tx0 (slice-at txs 0)])
+    (let-else ([(CatSome csh) cat-opt])
+      (begin
+        (rt-exec-set-error! env RT_SQLITE_ERROR (bytes-lit "no such table"))
+        (return RT_SQLITE_ERROR)))
+    (let-else ([(SdbSome ssh) sdb-opt])
+      (begin
+        (rt-exec-set-error! env RT_SQLITE_ERROR (bytes-lit "database not open"))
+        (return RT_SQLITE_ERROR)))
+    (let ([tm-opt (let-view ([cat (shared-deref csh)])
+                    (with-view ([tn st -> table-name])
+                      (if (cstring-null? tn)
+                          (TmNone)
+                          (let-view ([(ts tlen) (cstring-view tn)])
+                            (rt-catalog-find-table cat ts tlen)))))])
+      (let-else ([(TmSome tsh) tm-opt])
+        (begin
+          (let ([is-view (let-view ([cat (shared-deref csh)])
+                           (with-view ([tn st -> table-name])
+                             (and (not (cstring-null? tn))
+                                  (let-view ([(ts tlen) (cstring-view tn)])
+                                    (>= (rt-catalog-find-view-slot cat ts tlen) 0)))))])
+            (var [msg : Bytes (if is-view (bytes-lit "cannot modify ") (bytes-lit "no such table: "))])
+            (with-view ([tn st -> table-name]) (rt-dml-append-cstr! msg tn))
+            (when is-view
+              (let ([sf (bytes-lit " because it is a view")])
+                (let-view ([(s n) (bytes-slice sf)]) (bytes-append-slice! msg s n))))
+            (rt-exec-set-error! env RT_SQLITE_ERROR msg)
+            (return RT_SQLITE_ERROR))))
+      (var [has-multi-db : bool #f])
+      (var [has-update-cb : bool #f])
+      (var [has-progress-cb : bool #f])
+      (var [fk-enabled : bool #f])
+      (var [in-tx : bool #f])
+      (var [defer-all : bool #f])
+      (when (!= dbh 0)
+        (let-view ([(xs xn) (rt-handle-view #:types (RtConn) dbh)])
+          (when (> xn 0)
+            (let-view ([db (slice-at xs 0)])
+              (set! has-multi-db (or (with-view ([tb db -> temp-db]) (not (box-empty? tb)))
+                                     (> (with-view ([att db -> attached]) (vec-len att)) 0)))
+              (set! has-update-cb (with-view ([uh db -> update-hook]) (rt-update-present? uh)))
+              (set! has-progress-cb (with-view ([ph db -> progress-hook]) (rt-progress-present? ph)))
+              (set! fk-enabled (field db foreign-keys-enabled))
+              (set! in-tx (with-view ([dt db -> tx]) (not (box-empty? dt))))
+              (set! defer-all (field db defer-foreign-keys))))))
+      (let ([has-trig-scope (> (with-view ([os env -> outer-scopes]) (vec-len os)) 0)])
+        (var [ocols : SqlResultColumns (rt-empty-cols)])
+        (var [orows : SqlResultRows (rt-empty-rows)])
+        (when has-out (rt-result-set-clear! out))
+        (let-view ([cat (shared-deref csh)]
+                   [sdb (shared-deref ssh)]
+                   [tm (shared-deref tsh)]
+                   [pv (shared-deref pars-sh)]
+                   [colls (rt-opt-colls-view dbh emp-cl)])
+          (let-view ([(ps np) (vec-slice pv)])
+            (with-view ([eng sdb -> engine] [t tm -> owner] [all-idxs cat -> indexes])
+              (let ([tid (zext u32 (field tm table-id))]
+                    [tm-tok (+ 1 (zext u64 (field tm table-id)))]
+                    [tx-addr (rt-env-tx-addr env)])
+                (let ([rc
+                       (if (= tx-addr 0)
+                           RT_SQLITE_ERROR
+                           (let-view ([(txs txn) (rt-handle-mut-view #:types (TxState) tx-addr)])
+                             (if (= txn 0)
+                                 RT_SQLITE_ERROR
+                                 (let-view #:mut ([tx0 (slice-at txs 0)])
+                                   (handle
+                                     (sql-dml-exec-write!
+                                       eng tx0 st t tm-tok tid all-idxs colls
+                                       has-out has-trig-scope has-multi-db has-update-cb has-progress-cb
+                                       fk-enabled in-tx defer-all repl-active
+                                       out-changes ocols orows)
+                                     [(DmlSetError code msg n) (rt-exec-set-error-slice! env code msg n)]
+                                     [(DmlCheckPageErr) (if (rt-exec-check-page-err! env) (field env err) RT_SQLITE_OK)]
+                                     [(DmlAllocScopeId) (rt-alloc-scope-id)]
+                                     [(DmlHasTriggers tok ev)
+                                      (with-cat-table (CatSome (shared-clone csh)) tok t2 #f
+                                        (rt-table-has-triggers? env t2 ev))]
+                                     [(DmlFkHasChildRefs tok)
+                                      (with-cat-table (CatSome (shared-clone csh)) tok t2 #f
+                                        (rt-fk-has-child-refs? (CatSome (shared-clone csh)) t2))]
+                                     [(DmlSetHasDeferredFk) (rt-db-set-has-deferred-fk! dbh)]
+                                     [(DmlSetLastInsertRowid rid) (rt-dml-set-last-insert-rowid! dbh rid)]
+                                     [(DmlUpdateHook tok op rid) (rt-dml-update-hook-cb! env tok op rid)]
+                                     [(DmlCoerceRichCol tok ci iv ov eb)
+                                      (with-cat-table (CatSome (shared-clone csh)) tok t2 RT_SQLITE_CORRUPT
+                                        (rt-dml-coerce-rich-col! env t2 ci iv ov eb))]
+                                     [(DmlEvalDefaultExpr _tx ex ov)
+                                      (let ([ec (vec-new #:types (SqlResultColumn))]
+                                            [er (vec-new #:types (SqlResultCell))])
+                                        (let-view ([(ecs ecn) (vec-slice ec)] [(ers ern) (vec-slice er)])
+                                          (rt-dml-eval-owned! env ex #f ecs ecn #f ers ern 0 #f ov)))]
+                                     [(DmlEvalGenExpr _tx tok ex vw hrid ov)
+                                      (with-cat-table (CatSome (shared-clone csh)) tok t2 RT_SQLITE_CORRUPT
+                                        (rt-dml-eval-gen-expr-view! env t2 ex vw hrid ov))]
+                                     [(DmlEvalTableChecks _tx tok vw cm)
+                                      (with-cat-table (CatSome (shared-clone csh)) tok t2 RT_SQLITE_OK
+                                        (rt-eval-table-checks-view! env t2 vw cm))]
+                                     [(DmlFireTriggers _tx tok tmng ev msk hov ov hor orw orid hnv nv nrid)
+                                      (rt-dml-fire-triggers-cb! env tok tmng ev msk hov ov hor orw orid hnv nv nrid)]
+                                     [(DmlNonBtreeInsert tx ixs vw) (rt-dml-non-btree-insert! env tx ixs vw)]
+                                     [(DmlNonBtreeDelete tx ixs hv vw hr rw) (rt-dml-non-btree-delete! env tx ixs hv vw hr rw)]
+                                     [(DmlReplTag tok mode hov ov hor orw hnv nv)
+                                      (rt-dml-repl-tag-cb! env tok mode hov ov hor orw hnv nv)]
+                                     [(DmlFkLookup ctok fk tgt prnt need)
+                                      (with-cat-table (CatSome (shared-clone csh)) ctok t2 RT_SQLITE_CORRUPT
+                                        (rt-fk-lookup-with-child! env t2 fk tgt prnt need))]
+                                     [(DmlFkParentActions tx ptok s2 sl2 nr2 ho2 o2 hn2 n2 hr2 r2 dep2 del2)
+                                      (rt-dml-fk-parent-actions! env eng tx ptok s2 sl2 nr2 ho2 o2 hn2 n2 hr2 r2 dep2 del2)]
+                                     [(DmlUpsertTargetWhere _tx tok ex vw)
+                                      (with-cat-table (CatSome (shared-clone csh)) tok t2 -1
+                                        (var [erow : (Vec SqlResultCell) (vec-with-cap #:types (SqlResultCell) 64)])
+                                        (rt-write-view-to-cells! vw erow)
+                                        (var [ecols : SqlResultColumns (rt-empty-cols)])
+                                        (let ([al (cstring-null)]
+                                              [hr (= (field (field t2 layout) without-rowid) 0)])
+                                          (ignore (rt-fill-table-cols! dbh t2 al #f ecols))
+                                          (with-view ([cv ecols -> values])
+                                            (let-view ([(cs cn) (boxed-slice-view cv)] [(rs rn) (vec-slice erow)])
+                                              (let ([w (with-subq-handler
+                                                         (rt-eval-where-truthy! env ex (> cn 0) cs cn #t rs rn (field vw id) hr (rt-alloc-scope-id)))])
+                                                (if (!= (field env err) RT_SQLITE_OK) -1 (if (!= w 0) 1 0)))))))]
+                                     [(DmlUpsertUpdateWhere _tx tok ex exv exc sid)
+                                      (with-cat-table (CatSome (shared-clone csh)) tok t2 -1
+                                        (var [ucols : SqlResultColumns (rt-empty-cols)])
+                                        (var [ucells : (Vec SqlResultCell) (vec-with-cap #:types (SqlResultCell) 128)])
+                                        (rt-dml-upsert-cols dbh t2 ucols)
+                                        (rt-dml-upsert-cells! exv exc ucells)
+                                        (let ([hr (= (field (field t2 layout) without-rowid) 0)])
+                                          (with-view ([cv ucols -> values])
+                                            (let-view ([(cs cn) (boxed-slice-view cv)] [(rs rn) (vec-slice ucells)])
+                                              (let ([keep (with-subq-handler
+                                                            (rt-eval-where-truthy! env ex (> cn 0) cs cn #t rs rn (field exv id) hr sid))])
+                                                (if (!= (field env err) RT_SQLITE_OK) (- 0 (field env err)) keep))))))]
+                                     [(DmlUpsertAssign _tx tok cand uci exv exc sid)
+                                      (with-cat-table (CatSome (shared-clone csh)) tok t2 RT_SQLITE_CORRUPT
+                                        (var [ucols : SqlResultColumns (rt-empty-cols)])
+                                        (var [ucells : (Vec SqlResultCell) (vec-with-cap #:types (SqlResultCell) 128)])
+                                        (rt-dml-upsert-cols dbh t2 ucols)
+                                        (rt-dml-upsert-cells! exv exc ucells)
+                                        (let ([hr (= (field (field t2 layout) without-rowid) 0)])
+                                          (with-view ([cv ucols -> values])
+                                            (let-view ([(cs cn) (boxed-slice-view cv)] [(rs rn) (vec-slice ucells)])
+                                              (let-view #:mut ([mst (rt-stmt-mut-view st)])
+                                                (if-let ([(Some uc) (boxed-slice-get-mut (field mst upserts) uci)])
+                                                  (with-view #:mut ([(exs exn) uc -> set-exprs (boxed-slice-mut-view)])
+                                                    (handle
+                                                      (sql-candidate-assign! cand exs exn)
+                                                      [(WriteExpression ex out-v)
+                                                       (with-subq-handler
+                                                         (rt-eval-expr! env ex (> cn 0) cs cn #t rs rn (field exv id) hr sid out-v))
+                                                       (field env err)]))
+                                                  RT_SQLITE_CORRUPT))))))]
+                                     [(DmlUpdateAssign _tx cand old ucols unc hrid sid)
+                                      (with-view ([(rs rn) old -> values (boxed-slice-view)])
+                                        (let-view #:mut ([mst (rt-stmt-mut-view st)])
+                                          (with-view #:mut ([(exs exn) mst -> set-exprs (boxed-slice-mut-view)])
                                             (handle
-                                              (sql-dml-exec-write!
-                                                eng tx0 st t tm-tok tid all-idxs colls
-                                                has-out has-trig-scope has-multi-db has-update-cb has-progress-cb
-                                        fk-enabled in-tx defer-all repl-active
-                                        out-changes ocols orows)
-                                      [(DmlSetError code msg n) (rt-exec-set-error-slice! env code msg n)]
-                                      [(DmlCheckPageErr) (if (rt-exec-check-page-err! env) (field env err) RT_SQLITE_OK)]
-                                      [(DmlAllocScopeId) (rt-alloc-scope-id)]
-                                      [(DmlHasTriggers tok ev)
-                                       (match (rt-dml-cat-tm-at (CatSome (shared-clone csh)) tok)
-                                         [(TmNone) #f]
-                                         [(TmSome sh2) (let-view ([tm2 (shared-deref sh2)])
-                                                         (with-view ([t2 tm2 -> owner]) (rt-table-has-triggers? env t2 ev)))])]
-                                      [(DmlFkHasChildRefs tok)
-                                       (match (rt-dml-cat-tm-at (CatSome (shared-clone csh)) tok)
-                                         [(TmNone) #f]
-                                         [(TmSome sh2) (let-view ([tm2 (shared-deref sh2)])
-                                                         (with-view ([t2 tm2 -> owner]) (rt-fk-has-child-refs? (CatSome (shared-clone csh)) t2)))])]
-                                      [(DmlSetHasDeferredFk) (rt-db-set-has-deferred-fk! dbh)]
-                                      [(DmlSetLastInsertRowid rid) (rt-dml-set-last-insert-rowid! dbh rid)]
-                                      [(DmlUpdateHook tok op rid) (rt-dml-update-hook-cb! env tok op rid)]
-                                      [(DmlCoerceRichCol tok ci iv ov eb)
-                                       (match (rt-dml-cat-tm-at (CatSome (shared-clone csh)) tok)
-                                         [(TmNone) RT_SQLITE_CORRUPT]
-                                         [(TmSome sh2) (let-view ([tm2 (shared-deref sh2)])
-                                                         (with-view ([t2 tm2 -> owner]) (rt-dml-coerce-rich-col! env t2 ci iv ov eb)))])]
-                                      [(DmlEvalDefaultExpr _tx ex ov)
-                                       (let ([ec (vec-new #:types (SqlResultColumn))]
-                                             [er (vec-new #:types (SqlResultCell))])
-                                         (let-view ([(ecs ecn) (vec-slice ec)] [(ers ern) (vec-slice er)])
-                                           (rt-dml-eval-owned! env ex #f ecs ecn #f ers ern 0 #f ov)))]
-                                      [(DmlEvalGenExpr _tx tok ex vw hrid ov)
-                                       (match (rt-dml-cat-tm-at (CatSome (shared-clone csh)) tok)
-                                         [(TmNone) RT_SQLITE_CORRUPT]
-                                         [(TmSome sh2) (let-view ([tm2 (shared-deref sh2)])
-                                                         (with-view ([t2 tm2 -> owner]) (rt-dml-eval-gen-expr-view! env t2 ex vw hrid ov)))])]
-                                      [(DmlEvalTableChecks _tx tok vw cm)
-                                       (match (rt-dml-cat-tm-at (CatSome (shared-clone csh)) tok)
-                                         [(TmNone) RT_SQLITE_OK]
-                                         [(TmSome sh2) (let-view ([tm2 (shared-deref sh2)])
-                                                         (with-view ([t2 tm2 -> owner]) (rt-eval-table-checks-view! env t2 vw cm)))])]
-                                      [(DmlFireTriggers _tx tok tmng ev msk hov ov hor orw orid hnv nv nrid)
-                                       (rt-dml-fire-triggers-cb! env tok tmng ev msk hov ov hor orw orid hnv nv nrid)]
-                                      [(DmlNonBtreeInsert tx ixs vw) (rt-dml-non-btree-insert! env tx ixs vw)]
-                                      [(DmlNonBtreeDelete tx ixs hv vw hr rw) (rt-dml-non-btree-delete! env tx ixs hv vw hr rw)]
-                                      [(DmlReplTag tok mode hov ov hor orw hnv nv)
-                                       (rt-dml-repl-tag-cb! env tok mode hov ov hor orw hnv nv)]
-                                      [(DmlFkLookup ctok fk tgt prnt need)
-                                       (match (rt-dml-cat-tm-at (CatSome (shared-clone csh)) ctok)
-                                         [(TmNone) RT_SQLITE_CORRUPT]
-                                         [(TmSome sh2) (let-view ([tm2 (shared-deref sh2)])
-                                                         (with-view ([t2 tm2 -> owner]) (rt-fk-lookup-with-child! env t2 fk tgt prnt need)))])]
-                                      [(DmlFkParentActions tx ptok s2 sl2 nr2 ho2 o2 hn2 n2 hr2 r2 dep2 del2)
-                                       (rt-dml-fk-parent-actions! env eng tx ptok s2 sl2 nr2 ho2 o2 hn2 n2 hr2 r2 dep2 del2)]
-                                      [(DmlUpsertTargetWhere _tx tok ex vw)
-                                       (match (rt-dml-cat-tm-at (CatSome (shared-clone csh)) tok)
-                                         [(TmNone) -1]
-                                         [(TmSome sh2)
-                                          (let-view ([tm2 (shared-deref sh2)])
-                                            (with-view ([t2 tm2 -> owner])
-                                              (var [erow : (Vec SqlResultCell) (vec-with-cap #:types (SqlResultCell) 64)])
-                                              (rt-write-view-to-cells! vw erow)
-                                              (var [ecols : SqlResultColumns (rt-empty-cols)])
-                                              (let ([al (cstring-null)]
-                                                    [hr (= (field (field t2 layout) without-rowid) 0)])
-                                                (ignore (rt-fill-table-cols! dbh t2 al #f ecols))
-                                                (with-view ([cv ecols -> values])
-                                                  (let-view ([(cs cn) (boxed-slice-view cv)] [(rs rn) (vec-slice erow)])
-                                                    (let ([w (handle
-                                                               (rt-eval-where-truthy! env ex (> cn 0) cs cn #t rs rn (field vw id) hr (rt-alloc-scope-id))
-                                                               [(RtExecSubq sub-env subq esl sub-out)
-                                                                (let ([saved-esl (field sub-env early-stop-limit)])
-                                                                  (set-field! sub-env early-stop-limit esl)
-                                                                  (var [no-pipe : (OptionalBox SqlPipeline) (box-empty #:types (SqlPipeline))])
-                                                                  (let ([rc3 (rt-exec-select-stmt-with-cache! sub-env subq no-pipe sub-out)])
-                                                                    (set-field! sub-env early-stop-limit saved-esl)
-                                                                    rc3))])])
-                                                      (if (!= (field env err) RT_SQLITE_OK) -1 (if (!= w 0) 1 0))))))))])]
-                                      [(DmlUpsertUpdateWhere _tx tok ex exv exc sid)
-                                       (match (rt-dml-cat-tm-at (CatSome (shared-clone csh)) tok)
-                                         [(TmNone) -1]
-                                         [(TmSome sh2)
-                                          (let-view ([tm2 (shared-deref sh2)])
-                                            (with-view ([t2 tm2 -> owner])
-                                              (var [ucols : SqlResultColumns (rt-empty-cols)])
-                                              (var [ucells : (Vec SqlResultCell) (vec-with-cap #:types (SqlResultCell) 128)])
-                                              (rt-dml-upsert-cols dbh t2 ucols)
-                                              (rt-dml-upsert-cells! exv exc ucells)
-                                              (let ([hr (= (field (field t2 layout) without-rowid) 0)])
-                                                (with-view ([cv ucols -> values])
-                                                  (let-view ([(cs cn) (boxed-slice-view cv)] [(rs rn) (vec-slice ucells)])
-                                                    (let ([keep (handle
-                                                                  (rt-eval-where-truthy! env ex (> cn 0) cs cn #t rs rn (field exv id) hr sid)
-                                                                  [(RtExecSubq sub-env subq esl sub-out)
-                                                                   (let ([saved-esl (field sub-env early-stop-limit)])
-                                                                     (set-field! sub-env early-stop-limit esl)
-                                                                     (var [no-pipe : (OptionalBox SqlPipeline) (box-empty #:types (SqlPipeline))])
-                                                                     (let ([rc3 (rt-exec-select-stmt-with-cache! sub-env subq no-pipe sub-out)])
-                                                                       (set-field! sub-env early-stop-limit saved-esl)
-                                                                       rc3))])])
-                                                      (if (!= (field env err) RT_SQLITE_OK) (- 0 (field env err)) keep)))))))])]
-                                      [(DmlUpsertAssign _tx tok cand uci exv exc sid)
-                                       (match (rt-dml-cat-tm-at (CatSome (shared-clone csh)) tok)
-                                         [(TmNone) RT_SQLITE_CORRUPT]
-                                         [(TmSome sh2)
-                                          (let-view ([tm2 (shared-deref sh2)])
-                                            (with-view ([t2 tm2 -> owner])
-                                              (var [ucols : SqlResultColumns (rt-empty-cols)])
-                                              (var [ucells : (Vec SqlResultCell) (vec-with-cap #:types (SqlResultCell) 128)])
-                                              (rt-dml-upsert-cols dbh t2 ucols)
-                                              (rt-dml-upsert-cells! exv exc ucells)
-                                              (let ([hr (= (field (field t2 layout) without-rowid) 0)])
-                                                (with-view ([cv ucols -> values])
-                                                  (let-view ([(cs cn) (boxed-slice-view cv)] [(rs rn) (vec-slice ucells)])
-                                                    (let-view #:mut ([mst (rt-stmt-mut-view st)])
-                                                      (with-view #:mut ([ups mst -> upserts])
-                                                        (let-view #:mut ([(us un) (boxed-slice-mut-view ups)])
-                                                          (if (< uci un)
-                                                              (let-view #:mut ([uc (slice-at us uci)])
-                                                                (with-view #:mut ([ses uc -> set-exprs])
-                                                                  (let-view #:mut ([(exs exn) (boxed-slice-mut-view ses)])
-                                                                    (handle
-                                                                      (sql-candidate-assign! cand exs exn)
-                                                                      [(WriteExpression ex out-v)
-                                                                       (handle
-                                                                         (rt-eval-expr! env ex (> cn 0) cs cn #t rs rn (field exv id) hr sid out-v)
-                                                                         [(RtExecSubq sub-env subq esl sub-out)
-                                                                          (let ([saved-esl (field sub-env early-stop-limit)])
-                                                                            (set-field! sub-env early-stop-limit esl)
-                                                                            (var [no-pipe : (OptionalBox SqlPipeline) (box-empty #:types (SqlPipeline))])
-                                                                            (let ([rc3 (rt-exec-select-stmt-with-cache! sub-env subq no-pipe sub-out)])
-                                                                              (set-field! sub-env early-stop-limit saved-esl)
-                                                                              rc3))])
-                                                                       (field env err)]))))
-                                                              RT_SQLITE_CORRUPT)))))))))])]
-                                      [(DmlUpdateAssign _tx cand old ucols unc hrid sid)
-                                       (with-view ([rvs old -> values])
-                                         (let-view ([(rs rn) (boxed-slice-view rvs)])
-                                           (let-view #:mut ([mst (rt-stmt-mut-view st)])
-                                             (with-view #:mut ([ses mst -> set-exprs])
-                                               (let-view #:mut ([(exs exn) (boxed-slice-mut-view ses)])
-                                                 (handle
-                                                   (sql-candidate-assign! cand exs exn)
-                                                   [(WriteExpression ex out-v)
-                                                    (handle
-                                                      (rt-eval-expr! env ex (> unc 0) ucols unc #t rs rn (field old rowid) hrid sid out-v)
-                                                      [(RtExecSubq sub-env subq esl sub-out)
-                                                       (let ([saved-esl (field sub-env early-stop-limit)])
-                                                         (set-field! sub-env early-stop-limit esl)
-                                                         (var [no-pipe : (OptionalBox SqlPipeline) (box-empty #:types (SqlPipeline))])
-                                                         (let ([rc3 (rt-exec-select-stmt-with-cache! sub-env subq no-pipe sub-out)])
-                                                           (set-field! sub-env early-stop-limit saved-esl)
-                                                           rc3))])
-                                                    (field env err)]))))))]
-                                      [(DmlScanTable _tx dmask oc orw)
-                                       (var [preds : (Vec RtExprRef) (vec-new #:types (RtExprRef))])
-                                       (with-view ([we st -> where-expr])
-                                         (let-view ([(ws wn) (optional-box-view we)])
-                                           (when (> wn 0)
-                                             (let-view ([w0 (slice-at ws 0)])
-                                               (rt-collect-conjuncts! w0 preds)))))
-                                       (var [matches : RtResultSet (rt-result-set-empty)])
-                                       (let ([al (cstring-null)] [ib (cstring-null)])
-                                         (let ([src (let-view ([(ps2 pn2) (vec-slice preds)])
-                                                      (handle
-                                                        (rt-scan-base-table! env tm al ps2 pn2 dmask #f ib matches)
-                                                        [(RtExecSubq sub-env subq esl sub-out)
-                                                         (let ([saved-esl (field sub-env early-stop-limit)])
-                                                           (set-field! sub-env early-stop-limit esl)
-                                                           (var [no-pipe : (OptionalBox SqlPipeline) (box-empty #:types (SqlPipeline))])
-                                                           (let ([rc3 (rt-exec-select-stmt-with-cache! sub-env subq no-pipe sub-out)])
-                                                             (set-field! sub-env early-stop-limit saved-esl)
-                                                             rc3))]))])
-                                           (when (= src RT_SQLITE_OK)
-                                             (mut-set! oc (replace-field! matches cols (rt-empty-cols)))
-                                             (mut-set! orw (replace-field! matches rows (rt-empty-rows))))
-                                           src))]
-                                      [(DmlExecSelect _tx oc orw)
-                                       (with-view ([isb st -> insert-select])
-                                         (let-view ([(ss sn) (optional-box-view isb)])
-                                           (if (= sn 0)
-                                               RT_SQLITE_ERROR
-                                               (let-view ([sel (slice-at ss 0)])
-                                                 (var [tmp : RtResultSet (rt-result-set-empty)])
-                                                 (let ([src (rt-exec-select-stmt! env sel tmp)])
-                                                   (when (= src RT_SQLITE_OK)
-                                                     (mut-set! oc (replace-field! tmp cols (rt-empty-cols)))
-                                                     (mut-set! orw (replace-field! tmp rows (rt-empty-rows))))
-                                                   src)))))]
-                                      [(DmlStageValues _tx rws vw act)
-                                       (let ([ec (vec-new #:types (SqlResultColumn))]
-                                             [er (vec-new #:types (SqlResultCell))])
-                                         (let-view ([(ecs ecn) (vec-slice ec)] [(ers ern) (vec-slice er)])
-                                           (let-view #:mut ([mst (rt-stmt-mut-view st)])
-                                             (with-view #:mut ([irs mst -> insert-rows])
-                                               (let-view #:mut ([(rs rn) (boxed-slice-mut-view irs)])
-                                                 (handle
-                                                   (sql-stage-values! rws vw rs rn act)
-                                                   [(WriteExpression ex out-v)
-                                                    (handle
-                                                      (rt-eval-expr! env ex #f ecs ecn #f ers ern 0 #f 0 out-v)
-                                                      [(RtExecSubq sub-env subq esl sub-out)
-                                                       (let ([saved-esl (field sub-env early-stop-limit)])
-                                                         (set-field! sub-env early-stop-limit esl)
-                                                         (var [no-pipe : (OptionalBox SqlPipeline) (box-empty #:types (SqlPipeline))])
-                                                         (let ([rc3 (rt-exec-select-stmt-with-cache! sub-env subq no-pipe sub-out)])
-                                                           (set-field! sub-env early-stop-limit saved-esl)
-                                                           rc3))])
-                                                    (field env err)]))))))]
-                                      [(DmlEvalRowExpr ex cols row nc rid hr sid out-v)
-                                       (with-view ([cv cols -> values])
-                                         (let-view ([(cs cn) (boxed-slice-view cv)])
-                                           (handle
-                                             (rt-eval-expr! env ex (> cn 0) cs cn #t row nc rid hr sid out-v)
-                                             [(RtExecSubq sub-env subq esl sub-out)
-                                              (let ([saved-esl (field sub-env early-stop-limit)])
-                                                (set-field! sub-env early-stop-limit esl)
-                                                (var [no-pipe : (OptionalBox SqlPipeline) (box-empty #:types (SqlPipeline))])
-                                                (let ([rc3 (rt-exec-select-stmt-with-cache! sub-env subq no-pipe sub-out)])
-                                                  (set-field! sub-env early-stop-limit saved-esl)
-                                                  rc3))])))
-                                       (= (field env err) RT_SQLITE_OK)]
-                                      [(DmlFindSeqTid) (rt-dml-find-seq-tid (CatSome (shared-clone csh)))]
-                                      [(DmlTryInsertSelectSrc tx src-name src-alias dst dst-tok dst-tid dst-idxs tgts seq-tid ochg olid oslid)
-                                       (if (cstring-null? src-name)
-                                           0
-                                           (let ([src-opt (let-view ([(sn sl) (cstring-view src-name)])
-                                                            (rt-catalog-find-table cat sn sl))])
-                                             (match src-opt
-                                               [(TmNone) 0]
-                                               [(TmSome stsh)
-                                                (let-view ([stm (shared-deref stsh)])
-                                                  (let ([src-tid (field stm table-id)])
-                                                    (if (or (< src-tid 0) (= (+ 1 (zext u64 src-tid)) dst-tok))
-                                                        0
-                                                        (with-view ([src stm -> owner])
-                                                          (if (or (> (field (field src layout) ncols) 64)
-                                                                  (> (field (field dst layout) ncols) 64))
-                                                              0
-                                                              (let ([lbl (if (not (cstring-null? src-alias))
-                                                                             (cstring-clone src-alias)
-                                                                             (cstring-clone src-name))])
-                                                                (handle
-                                                                  (sql-dml-try-insert-select!
-                                                                    eng tx st dst dst-tid dst-idxs colls
-                                                                    src (zext u32 src-tid) lbl tgts
-                                                                    ps np seq-tid ochg olid oslid)
-                                                                  [(DmlSetError code msg n) (rt-exec-set-error-slice! env code msg n)]
-                                                                  [(DmlCheckPageErr) (if (rt-exec-check-page-err! env) (field env err) RT_SQLITE_OK)]
-                                                                  [(DmlAllocScopeId) (rt-alloc-scope-id)]
-                                                                  [(DmlEvalRowWhere ex cols row nc rid hr sid)
-                                                                   (let ([w (with-view ([cv cols -> values])
-                                                                              (let-view ([(cs cn) (boxed-slice-view cv)])
-                                                                                (handle
-                                                                                  (rt-eval-where-truthy! env ex (> cn 0) cs cn #t row nc rid hr sid)
-                                                                                  [(RtExecSubq sub-env subq esl sub-out)
-                                                                                   (let ([saved-esl (field sub-env early-stop-limit)])
-                                                                                     (set-field! sub-env early-stop-limit esl)
-                                                                                     (var [no-pipe : (OptionalBox SqlPipeline) (box-empty #:types (SqlPipeline))])
-                                                                                     (let ([rc3 (rt-exec-select-stmt-with-cache! sub-env subq no-pipe sub-out)])
-                                                                                       (set-field! sub-env early-stop-limit saved-esl)
-                                                                                       rc3))])))])
-                                                                     (if (!= (field env err) RT_SQLITE_OK) -1 w))]
-                                                                  [(DmlGetErr) (field env err)]
-                                                                  [(WriteInterrupted) (sqlite-interrupted? int-p)]
-                                                                  [(SqlCollate a ao an b bo bn coll) (rt-custom-collate-bytes a ao an b bo bn coll)])))))))])))]
-                                      [(DmlGetErr) (field env err)]
-                                      [(WriteInterrupted) (sqlite-interrupted? int-p)]
-                                      [(SqlCollate a ao an b bo bn coll) (rt-custom-collate-bytes a ao an b bo bn coll)])))))])
-                           (when has-out
-                             (set-field! out cols ocols)
-                             (set-field! out rows orows))
-                           (if (!= (field env err) RT_SQLITE_OK) (field env err) rc)))))))]))])])))
+                                              (sql-candidate-assign! cand exs exn)
+                                              [(WriteExpression ex out-v)
+                                               (with-subq-handler
+                                                 (rt-eval-expr! env ex (> unc 0) ucols unc #t rs rn (field old rowid) hrid sid out-v))
+                                               (field env err)]))))]
+                                     [(DmlScanTable _tx dmask oc orw)
+                                      (var [preds : (Vec RtExprRef) (vec-new #:types (RtExprRef))])
+                                      (when-let ([(Some w0) (box-as-ref (field st where-expr))])
+                                        (rt-collect-conjuncts! w0 preds))
+                                      (var [matches : RtResultSet (rt-result-set-empty)])
+                                      (let ([al (cstring-null)] [ib (cstring-null)])
+                                        (let ([src (let-view ([(ps2 pn2) (vec-slice preds)])
+                                                     (with-subq-handler
+                                                       (rt-scan-base-table! env tm al ps2 pn2 dmask #f ib matches)))])
+                                          (when (= src RT_SQLITE_OK)
+                                            (mut-set! oc (replace-field! matches cols (rt-empty-cols)))
+                                            (mut-set! orw (replace-field! matches rows (rt-empty-rows))))
+                                          src))]
+                                     [(DmlExecSelect _tx oc orw)
+                                      (if-let ([(Some sel) (box-as-ref (field st insert-select))])
+                                        (begin
+                                          (var [tmp : RtResultSet (rt-result-set-empty)])
+                                          (let ([src (rt-exec-select-stmt! env sel tmp)])
+                                            (when (= src RT_SQLITE_OK)
+                                              (mut-set! oc (replace-field! tmp cols (rt-empty-cols)))
+                                              (mut-set! orw (replace-field! tmp rows (rt-empty-rows))))
+                                            src))
+                                        RT_SQLITE_ERROR)]
+                                     [(DmlStageValues _tx rws vw act)
+                                      (let ([ec (vec-new #:types (SqlResultColumn))]
+                                            [er (vec-new #:types (SqlResultCell))])
+                                        (let-view ([(ecs ecn) (vec-slice ec)] [(ers ern) (vec-slice er)])
+                                          (let-view #:mut ([mst (rt-stmt-mut-view st)])
+                                            (with-view #:mut ([(rs rn) mst -> insert-rows (boxed-slice-mut-view)])
+                                              (handle
+                                                (sql-stage-values! rws vw rs rn act)
+                                                [(WriteExpression ex out-v)
+                                                 (with-subq-handler
+                                                   (rt-eval-expr! env ex #f ecs ecn #f ers ern 0 #f 0 out-v))
+                                                 (field env err)])))))]
+                                     [(DmlEvalRowExpr ex cols row nc rid hr sid out-v)
+                                      (with-view ([(cs cn) cols -> values (boxed-slice-view)])
+                                        (with-subq-handler
+                                          (rt-eval-expr! env ex (> cn 0) cs cn #t row nc rid hr sid out-v)))
+                                      (= (field env err) RT_SQLITE_OK)]
+                                     [(DmlFindSeqTid) (rt-dml-find-seq-tid (CatSome (shared-clone csh)))]
+                                     [(DmlTryInsertSelectSrc tx src-name src-alias dst dst-tok dst-tid dst-idxs tgts seq-tid ochg olid oslid)
+                                      (rt-dml-try-insert-select-src!
+                                        env eng cat colls st tx src-name src-alias
+                                        dst dst-tok dst-tid dst-idxs tgts ps np seq-tid int-p ochg olid oslid)]
+                                     [(DmlGetErr) (field env err)]
+                                     [(WriteInterrupted) (sqlite-interrupted? int-p)]
+                                     [(SqlCollate a ao an b bo bn coll) (rt-custom-collate-bytes a ao an b bo bn coll)])))))])
+                  (when has-out
+                    (set-field! out cols ocols)
+                    (set-field! out rows orows))
+                  (if (!= (field env err) RT_SQLITE_OK) (field env err) rc))))))))))
 
 ;; ============================================================================
 ;; 5. ATTACH / DETACH Execution
@@ -1944,21 +1817,11 @@
     (var [env : RtExecEnv (rt-exec-env-new dbh sdb-opt cat-opt RT_TX_SRC_NONE params-sh)])
     (set-field! env exec-id (rt-alloc-scope-id))
     (var [fv : SqlResultCell (sql-null-cell)])
-    (with-view ([fe st -> attach-file-expr])
-      (let-view ([(es en) (optional-box-view fe)])
-        (when (> en 0)
-          (let-view ([e0 (slice-at es 0)])
-            (let ([ec (vec-new #:types (SqlResultColumn))] [er (vec-new #:types (SqlResultCell))])
-              (let-view ([(ecs ecn) (vec-slice ec)] [(ers ern) (vec-slice er)])
-                (handle
-                  (rt-eval-expr! env e0 #f ecs ecn #f ers ern 0 #f 0 fv)
-                  [(RtExecSubq sub-env subq esl sub-out)
-                   (let ([saved-esl (field sub-env early-stop-limit)])
-                     (set-field! sub-env early-stop-limit esl)
-                     (var [no-pipe : (OptionalBox SqlPipeline) (box-empty #:types (SqlPipeline))])
-                     (let ([rc3 (rt-exec-select-stmt-with-cache! sub-env subq no-pipe sub-out)])
-                       (set-field! sub-env early-stop-limit saved-esl)
-                       rc3))])))))))
+    (when-let ([(Some e0) (box-as-ref (field st attach-file-expr))])
+      (let ([ec (vec-new #:types (SqlResultColumn))] [er (vec-new #:types (SqlResultCell))])
+        (let-view ([(ecs ecn) (vec-slice ec)] [(ers ern) (vec-slice er)])
+          (with-subq-handler
+            (rt-eval-expr! env e0 #f ecs ecn #f ers ern 0 #f 0 fv)))))
     (when (!= (field env err) RT_SQLITE_OK)
       (let ([erc (field env err)])
         (let-view ([(xs xn) (rt-handle-mut-view #:types (RtConn) dbh)])
@@ -2073,56 +1936,50 @@
   (DdlTmShared [sh : (Shared RtTableMeta)])
   (DdlTmOwned  [ob : (OptionalBox RtTableMeta)]))
 
-(define-view (ddl-cat-ref-view [cats : (Ref (Vec DdlCatSlot))] [tok : u64]
-                               [emp : (Ref RtCatalogSnap)])
-  -> ([c : (Ref RtCatalogSnap)] [ok : bool])
-  (if (= tok 0)
-      (yield emp #f)
-      (let-view ([(cs cn) (vec-slice cats)])
-        (let ([idx (- tok 1)])
-          (if (>= idx cn)
-              (yield emp #f)
-              (let-view ([sl (slice-at cs idx)])
-                (match sl
-                  [(DdlCatShared sh) (let-view ([c (shared-deref sh)]) (yield c #t))]
-                  [(DdlCatOwned ob)
-                   (let-view ([(os on) (optional-box-view ob)])
-                     (if (> on 0) (let-view ([c (slice-at os 0)]) (yield c #t)) (yield emp #f)))]
-                  [(DdlCatEmpty) (yield emp #f)])))))))
+(define-fn (ddl-cat-ref [cats : (Ref (Vec DdlCatSlot))] [tok : u64]) -> (Option (Ref RtCatalogSnap))
+  #:from (cats)
+  (when (= tok 0) (return (None)))
+  (let-else ([(Some sl) (vec-get cats (- tok 1))]) (return (None)))
+  (match sl
+    [(DdlCatShared sh) (Some (shared-deref sh))]
+    [(DdlCatOwned ob)  (box-as-ref ob)]
+    [(DdlCatEmpty)     (None)]))
 
-(define-view (ddl-cat-mut-view [cats : (Mut (Vec DdlCatSlot))] [tok : u64]
-                               [emp : (Mut RtCatalogSnap)])
-  -> ([c : (Mut RtCatalogSnap)] [ok : bool])
-  (if (= tok 0)
-      (yield emp #f)
-      (let-view #:mut ([(cs cn) (vec-mut-slice cats)])
-        (let ([idx (- tok 1)])
-          (if (>= idx cn)
-              (yield emp #f)
-              (let-view #:mut ([sl (slice-at cs idx)])
-                (match sl
-                  [(DdlCatOwned ob)
-                   (let-view #:mut ([(os on) (optional-box-mut-view ob)])
-                     (if (> on 0) (let-view #:mut ([c (slice-at os 0)]) (yield c #t)) (yield emp #f)))]
-                  [(DdlCatShared _) (yield emp #f)]
-                  [(DdlCatEmpty) (yield emp #f)])))))))
+(define-fn (ddl-cat-mut [cats : (Mut (Vec DdlCatSlot))] [tok : u64]) -> (Option (Mut RtCatalogSnap))
+  #:from (cats)
+  (when (= tok 0) (return (None)))
+  (let-else ([(Some sl) (vec-get-mut cats (- tok 1))]) (return (None)))
+  (match sl
+    [(DdlCatOwned ob)  (box-as-mut ob)]
+    [(DdlCatShared _)  (None)]
+    [(DdlCatEmpty)     (None)]))
 
-(define-view (ddl-tm-ref-view [tms : (Ref (Vec DdlTmSlot))] [tok : u64]
-                              [emp : (Ref RtTableMeta)])
-  -> ([t : (Ref RtTableMeta)] [ok : bool])
-  (if (= tok 0)
-      (yield emp #f)
-      (let-view ([(ts tn) (vec-slice tms)])
-        (let ([idx (- tok 1)])
-          (if (>= idx tn)
-              (yield emp #f)
-              (let-view ([sl (slice-at ts idx)])
-                (match sl
-                  [(DdlTmShared sh) (let-view ([t (shared-deref sh)]) (yield t #t))]
-                  [(DdlTmOwned ob)
-                   (let-view ([(os on) (optional-box-view ob)])
-                     (if (> on 0) (let-view ([t (slice-at os 0)]) (yield t #t)) (yield emp #f)))]
-                  [(DdlTmEmpty) (yield emp #f)])))))))
+(define-fn (ddl-tm-ref [tms : (Ref (Vec DdlTmSlot))] [tok : u64]) -> (Option (Ref RtTableMeta))
+  #:from (tms)
+  (when (= tok 0) (return (None)))
+  (let-else ([(Some sl) (vec-get tms (- tok 1))]) (return (None)))
+  (match sl
+    [(DdlTmShared sh) (Some (shared-deref sh))]
+    [(DdlTmOwned ob)  (box-as-ref ob)]
+    [(DdlTmEmpty)     (None)]))
+
+(define-fn (ddl-cat-enums-or [cats : (Ref (Vec DdlCatSlot))] [tok : u64]
+                             [fallback : (Ref SqlEnums)]) -> (Ref SqlEnums)
+  #:from (cats fallback)
+  (if-let ([(Some cc) (ddl-cat-ref cats tok)])
+    (field cc enums)
+    fallback))
+
+(define-syntax-rule (with-ddl-eval-env env-id dbh sdb-sh cats ctok body0 body ...)
+  (let ([ecat (rt-ddl-clone-cat-for-env cats ctok)]
+        [ep   (share (vec-new #:types (SqlResultCell)))])
+    (var [env-id : RtExecEnv (rt-exec-env-new dbh (SdbSome (shared-clone sdb-sh)) ecat RT_TX_SRC_NONE ep)])
+    (set-field! env-id exec-id (rt-alloc-scope-id))
+    (let ([erc (begin body0 body ...)])
+      (when (!= erc RT_SQLITE_OK)
+        (with-view ([em env-id -> errmsg])
+          (when (> (bytes-len em) 0) (rt-ddl-set-db-err-bytes! dbh erc em))))
+      erc)))
 
 (define-fn (rt-empty-table-meta) -> RtTableMeta
   (RtTableMeta -1 -1 (rt-empty-sql-table)))
@@ -2174,17 +2031,14 @@
                     #t
                     (let-view #:mut ([db (slice-at xs 0)])
                       (rt-db-get-ast-arena! db)
-                      (with-view #:mut ([ab db -> ast-arena])
-                        (let-view #:mut ([(as an) (optional-box-mut-view ab)])
-                          (if (= an 0)
-                              #t
-                              (let-view #:mut ([a (slice-at as 0)])
-                                (with-view ([bs vm -> body-sql])
-                                  (let-view ([(s sn) (bytes-slice bs)] [(os on) (bytes-slice own-sc)])
-                                    (let ([k (min bs-len sn)])
-                                      (let-view ([sub (sub-slice s 0 k)])
-                                        (let ([root (sql-parse-select! sub k a)])
-                                          (sql-view-source! a sub k root os on bad)))))))))))))])
+                      (if-let ([(Some a) (box-as-mut (field db ast-arena))])
+                        (with-view ([bs vm -> body-sql])
+                          (let-view ([(s sn) (bytes-slice bs)] [(os on) (bytes-slice own-sc)])
+                            (let ([k (min bs-len sn)])
+                              (let-view ([sub (sub-slice s 0 k)])
+                                (let ([root (sql-parse-select! sub k a)])
+                                  (sql-view-source! a sub k root os on bad))))))
+                        #t))))])
       (when ok (return RT_SQLITE_OK))
       (var [msg : Bytes (bytes-lit "view ")])
       (with-view ([vn vm -> name]) (rt-dml-append-cstr-bytes! msg vn))
@@ -2208,22 +2062,62 @@
               (sql-table-set-col-default! dst ci dv))))))))
 
 (define-fn (rt-ddl-clone-cat-for-env [cats : (Ref (Vec DdlCatSlot))] [tok : u64]) -> OptCatalogSnap
-  (if (= tok 0)
-      (CatNone)
-      (let-view ([(cs cn) (vec-slice cats)])
-        (let ([idx (- tok 1)])
-          (if (>= idx cn)
-              (CatNone)
-              (let-view ([sl (slice-at cs idx)])
-                (match sl
-                  [(DdlCatShared sh) (CatSome (shared-clone sh))]
-                  [(DdlCatOwned ob)
-                   (let-view ([(os on) (optional-box-view ob)])
-                     (if (> on 0)
-                         (let-view ([c (slice-at os 0)])
-                           (CatSome (share (rt-catalog-clone c 0))))
-                         (CatNone)))]
-                  [(DdlCatEmpty) (CatNone)])))))))
+  (when (= tok 0) (return (CatNone)))
+  (let-else ([(Some sl) (vec-get cats (- tok 1))]) (return (CatNone)))
+  (match sl
+    [(DdlCatShared sh) (CatSome (shared-clone sh))]
+    [(DdlCatOwned ob)
+     (if-let ([(Some c) (box-as-ref ob)])
+       (CatSome (share (rt-catalog-clone c 0)))
+       (CatNone))]
+    [(DdlCatEmpty) (CatNone)]))
+
+(define-fn (rt-ddl-create-index! [dbh : u64] [eng : (Ref DbEngine)] [colls : (Ref SqlCollations)]
+                                 [int-p : (Ptr u8)] [tx : (Mut TxState)] [t : (Ref SqlTable)]
+                                 [idxs : (Mut SqlIndexes)] [tid : u32]
+                                 [rs : (Ref (Slice u8 rn))] [rn : u64] [repl : bool]) -> i32
+  (var [ebuf : (Array u8 256) (array-repeat (trunc u8 0) 256)])
+  (var [im : SqlIndex (let-view #:mut ([es (array-slice ebuf)]) (sql-index-parse rs rn es 256))])
+  (when (= (field im ncols) 0)
+    (let-view ([es (array-slice ebuf)])
+      (rt-ddl-set-db-err-cstr-buf! dbh RT_SQLITE_ERROR es 256 (bytes-lit "invalid CREATE INDEX")))
+    (return RT_SQLITE_ERROR))
+  (var [mcol : (Array u8 128) (array-repeat (trunc u8 0) 128)])
+  (when (not (let-view #:mut ([ms (array-slice mcol)]) (sql-index-bind! im t ms 128)))
+    (var [msg : Bytes (bytes-lit "no such column: ")])
+    (let-view ([ms (array-slice mcol)]) (rt-dml-append-cstr-slice! msg ms 128))
+    (rt-ddl-set-db-err-bytes! dbh RT_SQLITE_ERROR msg)
+    (return RT_SQLITE_ERROR))
+  (when (and (!= (field (field t layout) without-rowid) 0) (!= (field im index-kind) 0))
+    (rt-ddl-set-db-err-bytes! dbh RT_SQLITE_ERROR
+      (bytes-lit "FTS/vector indexes are not supported on WITHOUT ROWID tables"))
+    (return RT_SQLITE_ERROR))
+  (let ([prc (handle
+               (rt-stage-populated-index! eng tx tid t im colls)
+               [(WriteInterrupted) (sqlite-interrupted? int-p)]
+               [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)])])
+    (cond
+      [(< prc 0) (rt-ddl-report-missing-coll! dbh t (- -1 prc))]
+      [(!= prc 0)
+       (if (= (bitand prc #xFF) RT_SQLITE_CONSTRAINT)
+           (if (or (= (field im index-kind) 2) (= (field im index-kind) 3))
+               (rt-ddl-set-db-err-bytes! dbh RT_SQLITE_CONSTRAINT
+                 (bytes-lit "vector dimension or format mismatch"))
+               (begin
+                 (var [ucols : (Array u8 512) (array-repeat (trunc u8 0) 512)])
+                 (let-view #:mut ([us (array-slice ucols)]) (sql-unique-columns! im t us 512))
+                 (var [msg : Bytes (bytes-lit "UNIQUE constraint failed: ")])
+                 (let-view ([us (array-slice ucols)]) (rt-dml-append-cstr-slice! msg us 512))
+                 (rt-ddl-set-db-err-bytes! dbh RT_SQLITE_CONSTRAINT_UNIQUE msg)))
+           (begin
+             (var [msg : Bytes (bytes-lit "failed to populate index ")])
+             (with-view ([inm im -> name]) (rt-dml-append-cstr-bytes! msg inm))
+             (rt-ddl-set-db-err-bytes! dbh prc msg)))
+       prc]
+      [else
+       (when repl (sql-repl-stage-ddl-create-index! tx tid im))
+       (sql-index-put! idxs im)
+       RT_SQLITE_OK])))
 
 ;; Stage a single DDL statement onto `tx0` starting from `cur-cat` (0 unsafe).
 ;; Sets `out-new-cat` to `(CatSome ...)` if a new catalog was produced, or `(CatNone)` on no-op / error.
@@ -2235,9 +2129,7 @@
                                     [out-new-cat : (Mut OptCatalogSnap)]) -> i32
   (mut-set! out-new-cat (CatNone))
   (let ([int-p (rt-conn-interrupt-ptr dbh)]
-        [emp-cl (sql-collations)]
-        [emp-cat (rt-catalog-new-empty)]
-        [emp-tm  (rt-empty-table-meta)])
+        [emp-cl (sql-collations)])
     (var [fk-enabled : bool #f])
     (var [explicit-tx : bool in-explicit-tx])
     (var [defer-fks : bool #f])
@@ -2263,21 +2155,20 @@
                    [(DdlSetError code msg n) (rt-ddl-set-db-err-slice! dbh code msg n)]
                    [(DdlCatClone src mc)
                     (var [cloned : (OptionalBox RtCatalogSnap) (box-empty #:types (RtCatalogSnap))])
-                    (let-view ([(c ok) (ddl-cat-ref-view cats src emp-cat)])
-                      (when ok (set! cloned (box-present (rt-catalog-clone c mc)))))
+                    (when-let ([(Some c) (ddl-cat-ref cats src)])
+                      (set! cloned (box-present (rt-catalog-clone c mc))))
                     (if (box-empty? cloned)
                         0
                         (begin (vec-push! cats (DdlCatOwned cloned)) (vec-len cats)))]
                    [(DdlCatRelease tok)
                     (when (> tok 0)
-                      (let ([idx (- tok 1)])
-                        (let-view #:mut ([(cs cn) (vec-mut-slice cats)])
-                          (when (< idx cn) (slice-set! cs idx (DdlCatEmpty))))))]
+                      (when-let ([(Some sl) (vec-get-mut cats (- tok 1))])
+                        (mut-set! sl (DdlCatEmpty))))]
                    [(DdlCatFindTable ctok nm n otid)
                     (mut-set! otid -1)
                     (var [found : OptTableMeta (TmNone)])
-                    (let-view ([(c ok) (ddl-cat-ref-view cats ctok emp-cat)])
-                      (when ok (set! found (rt-catalog-find-table c nm n))))
+                    (when-let ([(Some c) (ddl-cat-ref cats ctok)])
+                      (set! found (rt-catalog-find-table c nm n)))
                     (match found
                       [(TmNone) 0]
                       [(TmSome tsh)
@@ -2287,85 +2178,80 @@
                    [(DdlCatFindView ctok nm n onm)
                     (bytes-clear! onm)
                     (var [vslot : i32 -1])
-                    (let-view ([(c ok) (ddl-cat-ref-view cats ctok emp-cat)])
-                      (when ok
-                        (set! vslot (rt-catalog-find-view-slot c nm n))
-                        (when (>= vslot 0)
-                          (with-view ([vws c -> views])
-                            (with-view ([es vws -> entries])
-                              (let-view ([(vs vn) (vec-slice es)])
-                                (let ([vu (zext u64 vslot)])
-                                  (when (< vu vn)
-                                    (let-view ([vsh (slice-at vs vu)] [vd (shared-deref vsh)])
-                                      (with-view ([dnm vd -> name]) (rt-dml-append-cstr-bytes! onm dnm)))))))))))
+                    (when-let ([(Some c) (ddl-cat-ref cats ctok)])
+                      (set! vslot (rt-catalog-find-view-slot c nm n))
+                      (when (>= vslot 0)
+                        (when-let ([(Some vsh) (vec-get (field (field c views) entries) (zext u64 vslot))])
+                          (let-view ([vd (shared-deref vsh)])
+                            (with-view ([dnm vd -> name]) (rt-dml-append-cstr-bytes! onm dnm))))))
                     (if (>= vslot 0) (+ 1 (zext u64 vslot)) 0)]
                    [(DdlCatFindViewSlot ctok nm n)
-                    (let-view ([(c ok) (ddl-cat-ref-view cats ctok emp-cat)])
-                      (if ok (rt-catalog-find-view-slot c nm n) -1))]
+                    (if-let ([(Some c) (ddl-cat-ref cats ctok)])
+                      (rt-catalog-find-view-slot c nm n)
+                      -1)]
                    [(DdlCatFindIndex ctok nm n)
-                    (let-view ([(c ok) (ddl-cat-ref-view cats ctok emp-cat)])
-                      (if ok (rt-catalog-find-index-slot c nm n) -1))]
+                    (if-let ([(Some c) (ddl-cat-ref cats ctok)])
+                      (rt-catalog-find-index-slot c nm n)
+                      -1)]
                    [(DdlCatFindTrigger ctok nm n)
-                    (let-view ([(c ok) (ddl-cat-ref-view cats ctok emp-cat)])
-                      (if ok (rt-catalog-find-trigger-slot c nm n) -1))]
+                    (if-let ([(Some c) (ddl-cat-ref cats ctok)])
+                      (rt-catalog-find-trigger-slot c nm n)
+                      -1)]
                    [(DdlCatTableCount ctok)
-                    (let-view ([(c ok) (ddl-cat-ref-view cats ctok emp-cat)])
-                      (if ok (rt-catalog-table-count c) 0))]
+                    (if-let ([(Some c) (ddl-cat-ref cats ctok)])
+                      (rt-catalog-table-count c)
+                      0)]
                    [(DdlCatTableAt ctok tid)
                     (var [found : OptTableMeta (TmNone)])
-                    (let-view ([(c ok) (ddl-cat-ref-view cats ctok emp-cat)])
-                      (when ok (set! found (rt-catalog-table-at c tid))))
+                    (when-let ([(Some c) (ddl-cat-ref cats ctok)])
+                      (set! found (rt-catalog-table-at c tid)))
                     (match found
                       [(TmNone) 0]
                       [(TmSome tsh) (vec-push! tms (DdlTmShared tsh)) (vec-len tms)])]
                    [(DdlCatSetTable ctok tid tm-tok)
                     (var [tm-opt : OptTableMeta (TmNone)])
                     (when (> tm-tok 0)
-                      (let ([tidx (- tm-tok 1)])
-                        (let-view #:mut ([(ts tn) (vec-mut-slice tms)])
-                          (when (< tidx tn)
-                            (var [old-sl : DdlTmSlot (DdlTmEmpty)])
-                            (let-view #:mut ([slp (slice-at ts tidx)])
-                              (swap! old-sl slp))
-                            (match old-sl
-                              [(DdlTmShared sh)
-                               (set! tm-opt (TmSome (shared-clone sh)))
-                               (slice-set! ts tidx (DdlTmShared sh))]
-                              [(DdlTmOwned ob)
-                               (if (box-empty? ob)
-                                   (slice-set! ts tidx (DdlTmEmpty))
-                                   (begin
-                                     (var [tm-v : RtTableMeta (rt-empty-table-meta)])
-                                     (var [ob-m : (OptionalBox RtTableMeta) ob])
-                                     (let-view ([(os on) (optional-box-mut-view ob-m)])
-                                       (when (> on 0) (let-view #:mut ([v (slice-at os 0)]) (swap! tm-v v))))
-                                     (when (and (!= (field (field (field tm-v owner) layout) without-rowid) 0)
-                                                (< (field tm-v clustered-idx-id) 0))
-                                       (let-view ([(dc-r ok-r) (ddl-cat-ref-view cats ctok emp-cat)])
-                                         (when ok-r
-                                           (let* ([cid0 (with-view ([idxs dc-r -> indexes] [t tm-v -> owner])
-                                                          (sql-table-clustered-idx idxs t))]
-                                                  [cid (if (>= cid0 0)
-                                                           cid0
-                                                           (match (rt-catalog-table-at dc-r tid)
-                                                             [(TmSome psh) (let-view ([ptm (shared-deref psh)]) (field ptm clustered-idx-id))]
-                                                             [(TmNone) -1]))])
-                                             (set-field! tm-v clustered-idx-id cid)))))
-                                     (let ([sh (share tm-v)])
-                                       (set! tm-opt (TmSome (shared-clone sh)))
-                                       (slice-set! ts tidx (DdlTmShared sh)))))]
-                              [(DdlTmEmpty) (slice-set! ts tidx (DdlTmEmpty))])))))
-                    (var [emp-mut : RtCatalogSnap (rt-catalog-new-empty)])
-                    (let-view #:mut ([(dc ok) (ddl-cat-mut-view cats ctok emp-mut)])
-                      (when ok (rt-catalog-set-table! dc tid tm-opt)))]
+                      (when-let ([(Some slp) (vec-get-mut tms (- tm-tok 1))])
+                        (var [old-sl : DdlTmSlot (DdlTmEmpty)])
+                        (swap! old-sl slp)
+                        (match old-sl
+                          [(DdlTmShared sh)
+                           (set! tm-opt (TmSome (shared-clone sh)))
+                           (mut-set! slp (DdlTmShared sh))]
+                          [(DdlTmOwned ob)
+                           (var [ob-m : (OptionalBox RtTableMeta) ob])
+                           (if-let ([(Some v) (box-as-mut ob-m)])
+                             (begin
+                               (var [tm-v : RtTableMeta (rt-empty-table-meta)])
+                               (swap! tm-v v)
+                               (when (and (!= (field (field (field tm-v owner) layout) without-rowid) 0)
+                                          (< (field tm-v clustered-idx-id) 0))
+                                 (when-let ([(Some dc-r) (ddl-cat-ref cats ctok)])
+                                   (let* ([cid0 (with-view ([idxs dc-r -> indexes] [t tm-v -> owner])
+                                                  (sql-table-clustered-idx idxs t))]
+                                          [cid (if (>= cid0 0)
+                                                   cid0
+                                                   (match (rt-catalog-table-at dc-r tid)
+                                                     [(TmSome psh) (let-view ([ptm (shared-deref psh)]) (field ptm clustered-idx-id))]
+                                                     [(TmNone) -1]))])
+                                     (set-field! tm-v clustered-idx-id cid))))
+                               (let ([sh (share tm-v)])
+                                 (set! tm-opt (TmSome (shared-clone sh)))
+                                 (mut-set! slp (DdlTmShared sh))))
+                             (mut-set! slp (DdlTmEmpty)))]
+                          [(DdlTmEmpty) (mut-set! slp (DdlTmEmpty))])))
+                    (when-let ([(Some dc) (ddl-cat-mut cats ctok)])
+                      (rt-catalog-set-table! dc tid tm-opt))]
                    [(DdlParseTable ctok tid sq n oerr)
                     (bytes-clear! oerr)
                     (var [ebuf : (Array u8 256) (array-repeat (trunc u8 0) 256)])
                     (var [parsed : (OptionalBox RtTableMeta) (box-empty #:types (RtTableMeta))])
-                    (let-view ([(c ok) (ddl-cat-ref-view cats ctok emp-cat)])
-                      (with-view ([ens c -> enums])
-                        (let-view #:mut ([es (array-slice ebuf)])
-                          (set! parsed (rt-parse-table-schema-cat tid sq n ens ok es 256)))))
+                    (let-view #:mut ([es (array-slice ebuf)])
+                      (if-let ([(Some c) (ddl-cat-ref cats ctok)])
+                        (with-view ([ens c -> enums])
+                          (set! parsed (rt-parse-table-schema-cat tid sq n ens #t es 256)))
+                        (let ([emp-en (sql-enums-new)])
+                          (set! parsed (rt-parse-table-schema-cat tid sq n emp-en #f es 256)))))
                     (if (box-empty? parsed)
                         (begin
                           (loop ([k : u64 0]) #:invariant (<= k 256)
@@ -2376,23 +2262,17 @@
                         (begin (vec-push! tms (DdlTmOwned parsed)) (vec-len tms)))]
                    [(DdlReleaseTable tm-tok)
                     (when (> tm-tok 0)
-                      (let ([idx (- tm-tok 1)])
-                        (let-view #:mut ([(ts tn) (vec-mut-slice tms)])
-                          (when (< idx tn) (slice-set! ts idx (DdlTmEmpty))))))]
+                      (when-let ([(Some sl) (vec-get-mut tms (- tm-tok 1))])
+                        (mut-set! sl (DdlTmEmpty))))]
                    [(DdlSetTableId tm-tok tid)
                     (when (> tm-tok 0)
-                      (let ([idx (- tm-tok 1)])
-                        (let-view #:mut ([(ts tn) (vec-mut-slice tms)])
-                          (when (< idx tn)
-                            (let-view #:mut ([sl (slice-at ts idx)])
-                              (match sl
-                                [(DdlTmOwned ob)
-                                 (let-view #:mut ([(os on) (optional-box-mut-view ob)])
-                                   (when (> on 0)
-                                     (let-view #:mut ([tm (slice-at os 0)])
-                                       (set-field! tm table-id tid))))]
-                                [(DdlTmShared _) (void)]
-                                [(DdlTmEmpty) (void)]))))))]
+                      (when-let ([(Some sl) (vec-get-mut tms (- tm-tok 1))])
+                        (match sl
+                          [(DdlTmOwned ob)
+                           (when-let ([(Some tm) (box-as-mut ob)])
+                             (set-field! tm table-id tid))]
+                          [(DdlTmShared _) (void)]
+                          [(DdlTmEmpty) (void)])))]
                    [(DdlTempFindTable nm n)
                     (if (= dbh 0)
                         #f
@@ -2412,367 +2292,283 @@
                                    (let-view ([mc (shared-deref mcat)])
                                      (>= (rt-catalog-find-view-slot mc nm n) 0)))))))]
                    [(DdlTmInfo tm-tok out)
-                    (let-view ([(tm ok) (ddl-tm-ref-view tms tm-tok emp-tm)])
-                      (when ok (with-view ([t tm -> owner]) (sql-ddl-tm-info! t out))))]
+                    (when-let ([(Some tm) (ddl-tm-ref tms tm-tok)])
+                      (with-view ([t tm -> owner]) (sql-ddl-tm-info! t out)))]
                    [(DdlTmFindCol tm-tok nm n)
-                    (let-view ([(tm ok) (ddl-tm-ref-view tms tm-tok emp-tm)])
-                      (if ok (with-view ([t tm -> owner]) (sql-table-column t nm n)) -1))]
+                    (if-let ([(Some tm) (ddl-tm-ref tms tm-tok)])
+                      (with-view ([t tm -> owner]) (sql-table-column t nm n))
+                      -1)]
                    [(DdlTmColMeta tm-tok ci og opk onm)
                     (bytes-clear! onm)
                     (when (>= ci 0)
-                      (let-view ([(tm ok) (ddl-tm-ref-view tms tm-tok emp-tm)])
-                        (when ok
-                          (with-view ([t tm -> owner])
-                            (with-view ([tcols t -> cols])
-                              (let-view ([(cs cn) (vec-slice tcols)])
-                                (let ([u (zext u64 ci)])
-                                  (when (< u cn)
-                                    (let-view ([cm (slice-at cs u)])
-                                      (mut-set! og (field cm gen-kind))
-                                      (mut-set! opk (field cm is-pk))
-                                      (with-view ([cnm cm -> name]) (rt-dml-append-cstr-bytes! onm cnm)))))))))))]
+                      (when-let ([(Some tm) (ddl-tm-ref tms tm-tok)])
+                        (when-let ([(Some cm) (vec-get (field (field tm owner) cols) (zext u64 ci))])
+                          (mut-set! og (field cm gen-kind))
+                          (mut-set! opk (field cm is-pk))
+                          (with-view ([cnm cm -> name]) (rt-dml-append-cstr-bytes! onm cnm)))))]
                    [(DdlTmColUniqDiff t1 t2)
-                    (let-view ([(m1 ok1) (ddl-tm-ref-view tms t1 emp-tm)]
-                               [(m2 ok2) (ddl-tm-ref-view tms t2 emp-tm)])
-                      (if (and ok1 ok2)
-                          (with-view ([r1 m1 -> owner] [r2 m2 -> owner])
-                            (sql-ddl-cols-uniq-diff? r1 r2))
-                          #f))]
+                    (if-let ([(Some m1) (ddl-tm-ref tms t1)])
+                      (if-let ([(Some m2) (ddl-tm-ref tms t2)])
+                        (with-view ([r1 m1 -> owner] [r2 m2 -> owner])
+                          (sql-ddl-cols-uniq-diff? r1 r2))
+                        #f)
+                      #f)]
                    [(DdlBackfillVirtualCol tx ctok ot-tok nt-tok)
-                    (let-view ([(otm ok1) (ddl-tm-ref-view tms ot-tok emp-tm)]
-                               [(ntm ok2) (ddl-tm-ref-view tms nt-tok emp-tm)])
-                      (if (or (not ok1) (not ok2))
-                          RT_SQLITE_ERROR
-                          (let ([ecat (rt-ddl-clone-cat-for-env cats ctok)]
-                                [ep (share (vec-new #:types (SqlResultCell)))])
-                            (var [env : RtExecEnv (rt-exec-env-new dbh (SdbSome (shared-clone sdb-sh)) ecat RT_TX_SRC_NONE ep)])
-                            (set-field! env exec-id (rt-alloc-scope-id))
-                            (with-view ([ot otm -> owner] [nt ntm -> owner])
-                              (let ([brc (handle
-                                           (sql-dml-backfill-virtual-col! eng tx ot (zext u32 (field otm table-id))
-                                                                          nt nt-tok (zext u32 (field ntm table-id)))
-                                           [(DmlSetError code msg n) (rt-exec-set-error-slice! env code msg n)]
-                                           [(DmlCheckPageErr) (if (rt-exec-check-page-err! env) (field env err) RT_SQLITE_OK)]
-                                           [(DmlCheckInterrupt) (rt-env-check-interrupt! env)]
-                                           [(DmlCoerceRichCol _tok ci iv ov eb) (rt-dml-coerce-rich-col! env nt ci iv ov eb)]
-                                           [(DmlEvalDefaultExpr _tx ex ov)
-                                            (let ([ec (vec-new #:types (SqlResultColumn))] [er (vec-new #:types (SqlResultCell))])
-                                              (let-view ([(ecs ecn) (vec-slice ec)] [(ers ern) (vec-slice er)])
-                                                (rt-dml-eval-owned! env ex #f ecs ecn #f ers ern 0 #f ov)))]
-                                           [(DmlEvalGenExpr _tx _tok ex vw hrid ov)
-                                            (rt-dml-eval-gen-expr-view! env nt ex vw hrid ov)]
-                                           [(DmlEvalTableChecks _tx _tok vw cm)
-                                            (rt-eval-table-checks-view! env nt vw cm)]
-                                           [(DmlSetLastInsertRowid rid) (rt-dml-set-last-insert-rowid! dbh rid)])])
-                                (when (!= brc RT_SQLITE_OK)
-                                  (with-view ([em env -> errmsg])
-                                    (when (> (bytes-len em) 0) (rt-ddl-set-db-err-bytes! dbh brc em))))
-                                brc)))))]
+                    (if-let ([(Some otm) (ddl-tm-ref tms ot-tok)])
+                      (if-let ([(Some ntm) (ddl-tm-ref tms nt-tok)])
+                        (with-ddl-eval-env env dbh sdb-sh cats ctok
+                          (with-view ([ot otm -> owner] [nt ntm -> owner])
+                            (handle
+                              (sql-dml-backfill-virtual-col! eng tx ot (zext u32 (field otm table-id))
+                                                             nt nt-tok (zext u32 (field ntm table-id)))
+                              [(DmlSetError code msg n) (rt-exec-set-error-slice! env code msg n)]
+                              [(DmlCheckPageErr) (if (rt-exec-check-page-err! env) (field env err) RT_SQLITE_OK)]
+                              [(DmlCheckInterrupt) (rt-env-check-interrupt! env)]
+                              [(DmlCoerceRichCol _tok ci iv ov eb) (rt-dml-coerce-rich-col! env nt ci iv ov eb)]
+                              [(DmlEvalDefaultExpr _tx ex ov)
+                               (let ([ec (vec-new #:types (SqlResultColumn))] [er (vec-new #:types (SqlResultCell))])
+                                 (let-view ([(ecs ecn) (vec-slice ec)] [(ers ern) (vec-slice er)])
+                                   (rt-dml-eval-owned! env ex #f ecs ecn #f ers ern 0 #f ov)))]
+                              [(DmlEvalGenExpr _tx _tok ex vw hrid ov)
+                               (rt-dml-eval-gen-expr-view! env nt ex vw hrid ov)]
+                              [(DmlEvalTableChecks _tx _tok vw cm)
+                               (rt-eval-table-checks-view! env nt vw cm)]
+                              [(DmlSetLastInsertRowid rid) (rt-dml-set-last-insert-rowid! dbh rid)])))
+                        RT_SQLITE_ERROR)
+                      RT_SQLITE_ERROR)]
                    [(DdlBridgeCreateTable tx ctok tm-tok repl out-tid)
-                    (var [emp-mut : RtCatalogSnap (rt-catalog-new-empty)])
                     (let ([tid
-                           (let-view ([(tm ok-t) (ddl-tm-ref-view tms tm-tok emp-tm)])
-                             (let-view #:mut ([(dc ok-c) (ddl-cat-mut-view cats ctok emp-mut)])
-                               (if (or (not ok-t) (not ok-c))
-                                   -2
-                                   (with-view ([t tm -> owner])
-                                     (with-view #:mut ([idxs dc -> indexes])
-                                       (sql-ddl-create! eng tx t idxs))))))])
+                           (if-let ([(Some tm) (ddl-tm-ref tms tm-tok)])
+                             (if-let ([(Some dc) (ddl-cat-mut cats ctok)])
+                               (with-view ([t tm -> owner])
+                                 (with-view #:mut ([idxs dc -> indexes])
+                                   (sql-ddl-create! eng tx t idxs)))
+                               -2)
+                             -2)])
                       (if (< tid 0)
                           (let ([erc (if (= tid -2) RT_SQLITE_ERROR RT_SQLITE_FULL)])
                             (var [msg : Bytes (bytes-lit "failed to create table ")])
-                            (let-view ([(tm ok-t) (ddl-tm-ref-view tms tm-tok emp-tm)])
-                              (when ok-t (with-view ([t tm -> owner]) (with-view ([tn t -> name]) (rt-dml-append-cstr-bytes! msg tn)))))
+                            (when-let ([(Some tm) (ddl-tm-ref tms tm-tok)])
+                              (with-view ([tn tm -> owner name]) (rt-dml-append-cstr-bytes! msg tn)))
                             (let ([sf (bytes-lit " or its indexes")])
                               (let-view ([(s n) (bytes-slice sf)]) (bytes-append-slice! msg s n)))
                             (rt-ddl-set-db-err-bytes! dbh erc msg)
                             (when (> tm-tok 0)
-                              (let ([idx (- tm-tok 1)])
-                                (let-view #:mut ([(ts tn) (vec-mut-slice tms)])
-                                  (when (< idx tn) (slice-set! ts idx (DdlTmEmpty))))))
+                              (when-let ([(Some sl) (vec-get-mut tms (- tm-tok 1))])
+                                (mut-set! sl (DdlTmEmpty))))
                             erc)
                           (begin
                             ;; Set table-id on owned tm, move into Shared, install into `dc`
                             (var [tm-opt : OptTableMeta (TmNone)])
                             (when (> tm-tok 0)
-                              (let ([tidx (- tm-tok 1)])
-                                (let-view #:mut ([(ts tn) (vec-mut-slice tms)])
-                                  (when (< tidx tn)
-                                    (var [old-sl : DdlTmSlot (DdlTmEmpty)])
-                                    (let-view #:mut ([slp (slice-at ts tidx)])
-                                      (swap! old-sl slp))
-                                    (match old-sl
-                                      [(DdlTmOwned ob)
-                                       (if (box-empty? ob)
-                                           (slice-set! ts tidx (DdlTmEmpty))
-                                           (begin
-                                             (var [tm-m : RtTableMeta (rt-empty-table-meta)])
-                                             (var [ob-m : (OptionalBox RtTableMeta) ob])
-                                             (let-view ([(os on) (optional-box-mut-view ob-m)])
-                                               (when (> on 0) (let-view #:mut ([v (slice-at os 0)]) (swap! tm-m v))))
-                                             (set-field! tm-m table-id tid)
-                                             (when (and (!= (field (field (field tm-m owner) layout) without-rowid) 0)
-                                                        (< (field tm-m clustered-idx-id) 0))
-                                               (let-view ([(dc-r ok-r) (ddl-cat-ref-view cats ctok emp-cat)])
-                                                 (when ok-r
-                                                   (let ([cid (with-view ([idxs dc-r -> indexes] [t tm-m -> owner])
-                                                                (sql-table-clustered-idx idxs t))])
-                                                     (set-field! tm-m clustered-idx-id cid)))))
-                                             (let ([sh (share tm-m)])
-                                               (set! tm-opt (TmSome (shared-clone sh)))
-                                               (slice-set! ts tidx (DdlTmShared sh)))))]
-                                      [(DdlTmShared sh)
-                                       (set! tm-opt (TmSome (shared-clone sh)))
-                                       (slice-set! ts tidx (DdlTmShared sh))]
-                                      [(DdlTmEmpty) (slice-set! ts tidx (DdlTmEmpty))])))))
-                            (let-view #:mut ([(dc ok-c) (ddl-cat-mut-view cats ctok emp-mut)])
-                              (when ok-c (rt-catalog-set-table! dc tid tm-opt)))
+                              (when-let ([(Some slp) (vec-get-mut tms (- tm-tok 1))])
+                                (var [old-sl : DdlTmSlot (DdlTmEmpty)])
+                                (swap! old-sl slp)
+                                (match old-sl
+                                  [(DdlTmOwned ob)
+                                   (var [ob-m : (OptionalBox RtTableMeta) ob])
+                                   (if-let ([(Some v) (box-as-mut ob-m)])
+                                     (begin
+                                       (var [tm-m : RtTableMeta (rt-empty-table-meta)])
+                                       (swap! tm-m v)
+                                       (set-field! tm-m table-id tid)
+                                       (when (and (!= (field (field (field tm-m owner) layout) without-rowid) 0)
+                                                  (< (field tm-m clustered-idx-id) 0))
+                                         (when-let ([(Some dc-r) (ddl-cat-ref cats ctok)])
+                                           (let ([cid (with-view ([idxs dc-r -> indexes] [t tm-m -> owner])
+                                                        (sql-table-clustered-idx idxs t))])
+                                             (set-field! tm-m clustered-idx-id cid))))
+                                       (let ([sh (share tm-m)])
+                                         (set! tm-opt (TmSome (shared-clone sh)))
+                                         (mut-set! slp (DdlTmShared sh))))
+                                     (mut-set! slp (DdlTmEmpty)))]
+                                  [(DdlTmShared sh)
+                                   (set! tm-opt (TmSome (shared-clone sh)))
+                                   (mut-set! slp (DdlTmShared sh))]
+                                  [(DdlTmEmpty) (mut-set! slp (DdlTmEmpty))])))
+                            (when-let ([(Some dc) (ddl-cat-mut cats ctok)])
+                              (rt-catalog-set-table! dc tid tm-opt))
                             (mut-set! out-tid tid)
                             (when repl
-                              (let-view ([(tm ok-t) (ddl-tm-ref-view tms tm-tok emp-tm)])
-                                (when ok-t
-                                  (with-view ([t tm -> owner])
-                                    (sql-repl-stage-ddl-create-table! tx t (zext u32 tid))))))
+                              (when-let ([(Some tm) (ddl-tm-ref tms tm-tok)])
+                                (with-view ([t tm -> owner])
+                                  (sql-repl-stage-ddl-create-table! tx t (zext u32 tid)))))
                             RT_SQLITE_OK)))]
                    [(DdlBridgeUpdateTable tx tid tm-tok)
-                    (let-view ([(tm ok) (ddl-tm-ref-view tms tm-tok emp-tm)])
-                      (if ok (with-view ([t tm -> owner]) (sql-ddl-update! tx tid t)) #f))]
+                    (if-let ([(Some tm) (ddl-tm-ref tms tm-tok)])
+                      (with-view ([t tm -> owner]) (sql-ddl-update! tx tid t))
+                      #f)]
                    [(DdlBridgeDropTable tx ctok tm-tok tid seq-tid repl)
-                    (var [emp-mut : RtCatalogSnap (rt-catalog-new-empty)])
-                    (let-view ([(tm ok-t) (ddl-tm-ref-view tms tm-tok emp-tm)])
-                      (let-view #:mut ([(dc ok-c) (ddl-cat-mut-view cats ctok emp-mut)])
-                        (if (or (not ok-t) (not ok-c))
-                            #f
-                            (with-view ([t tm -> owner])
-                              (let ([ok (with-view #:mut ([idxs dc -> indexes] [trigs dc -> triggers])
-                                          (let* ([prev-supp (tx-set-repl-suppress! tx #t)]
-                                                 [res (sql-ddl-drop! tx t idxs trigs seq-tid)])
-                                            (ignore (tx-set-repl-suppress! tx prev-supp))
-                                            res))])
-                                (when ok
-                                  (rt-catalog-set-table! dc (trunc i32 tid) (TmNone))
-                                  (when repl
-                                    (with-view ([tn t -> name])
-                                      (let ([tl (rt-bytes-cstr-len tn)])
-                                        (let-view ([(ts2 tn2) (bytes-slice tn)])
-                                          (let ([tk (min tl tn2)])
-                                            (let-view ([sub (sub-slice ts2 0 tk)])
-                                              (sql-repl-stage-ddl-drop-table! tx tid sub tk))))))))
-                                ok)))))]
+                    (if-let ([(Some tm) (ddl-tm-ref tms tm-tok)])
+                      (if-let ([(Some dc) (ddl-cat-mut cats ctok)])
+                        (with-view ([t tm -> owner])
+                          (let ([ok (with-view #:mut ([idxs dc -> indexes] [trigs dc -> triggers])
+                                      (let* ([prev-supp (tx-set-repl-suppress! tx #t)]
+                                             [res (sql-ddl-drop! tx t idxs trigs seq-tid)])
+                                        (ignore (tx-set-repl-suppress! tx prev-supp))
+                                        res))])
+                            (when ok
+                              (rt-catalog-set-table! dc (trunc i32 tid) (TmNone))
+                              (when repl
+                                (with-view ([tn t -> name])
+                                  (let ([tl (rt-bytes-cstr-len tn)])
+                                    (let-view ([(ts2 tn2) (bytes-slice tn)])
+                                      (let ([tk (min tl tn2)])
+                                        (let-view ([sub (sub-slice ts2 0 tk)])
+                                          (sql-repl-stage-ddl-drop-table! tx tid sub tk))))))))
+                            ok))
+                        #f)
+                      #f)]
                    [(DdlBridgeDropTableFk tx cur-c tm-tok tid)
                     (if (not fk-enabled)
                         RT_SQLITE_OK
-                        (let-view ([(etm-m ok-e) (ddl-tm-ref-view tms tm-tok emp-tm)]
-                                   [(cc ok-c) (ddl-cat-ref-view cats cur-c emp-cat)])
-                          (if (or (not ok-e) (not ok-c))
-                              RT_SQLITE_OK
-                              (with-view ([etm etm-m -> owner])
-                                (let ([nt (rt-catalog-table-count cc)])
-                                  (var [fk-rc : i32 RT_SQLITE_OK])
-                                  (loop ([ti : i32 0])
-                                    (when (and (= fk-rc RT_SQLITE_OK) (< ti nt))
-                                      (when (!= (zext u32 ti) tid)
-                                        (match (rt-catalog-table-at cc ti)
-                                          [(TmNone) (void)]
-                                          [(TmSome ctsh)
-                                           (let-view ([ctm-m (shared-deref ctsh)])
-                                             (with-view ([ctm ctm-m -> owner])
-                                               (when (> (field (field ctm layout) n-fks) 0)
-                                                 (var [deferred : bool #f])
-                                                 (set! fk-rc
-                                                   (handle
-                                                     (sql-schema-check-drop! tx (zext u32 ti) ctm etm explicit-tx defer-fks deferred)
-                                                     [(WriteInterrupted) (sqlite-interrupted? int-p)]))
-                                                 (when deferred (rt-db-set-has-deferred-fk! dbh))
-                                                 (when (!= fk-rc RT_SQLITE_OK)
-                                                   (let ([perr (sqlite_io_take_page_err)])
-                                                     (if (!= perr 0)
-                                                         (begin
-                                                           (set! fk-rc (rt-page-err-to-rc perr))
-                                                           (rt-ddl-set-db-err-bytes! dbh fk-rc (rt-page-err-to-msg perr)))
-                                                         (rt-ddl-set-db-err-bytes! dbh fk-rc
-                                                           (cond [(= fk-rc RT_SQLITE_CONSTRAINT_FOREIGNKEY) (bytes-lit "FOREIGN KEY constraint failed")]
-                                                                 [(= fk-rc RT_SQLITE_CORRUPT) (bytes-lit "corrupt record")]
-                                                                 [(= fk-rc RT_SQLITE_INTERRUPT) (bytes-lit "interrupted")]
-                                                                 [else (bytes-lit "table scan error")]))))))))]))
-                                      (recur (+ ti 1))))
-                                  fk-rc)))))]
+                        (if-let ([(Some etm-m) (ddl-tm-ref tms tm-tok)])
+                          (if-let ([(Some cc) (ddl-cat-ref cats cur-c)])
+                            (with-view ([etm etm-m -> owner])
+                              (let ([nt (rt-catalog-table-count cc)])
+                                (var [fk-rc : i32 RT_SQLITE_OK])
+                                (loop ([ti : i32 0])
+                                  (when (and (= fk-rc RT_SQLITE_OK) (< ti nt))
+                                    (when (!= (zext u32 ti) tid)
+                                      (when-let ([(TmSome ctsh) (rt-catalog-table-at cc ti)])
+                                        (let-view ([ctm-m (shared-deref ctsh)])
+                                          (with-view ([ctm ctm-m -> owner])
+                                            (when (> (field (field ctm layout) n-fks) 0)
+                                              (var [deferred : bool #f])
+                                              (set! fk-rc
+                                                (handle
+                                                  (sql-schema-check-drop! tx (zext u32 ti) ctm etm explicit-tx defer-fks deferred)
+                                                  [(WriteInterrupted) (sqlite-interrupted? int-p)]))
+                                              (when deferred (rt-db-set-has-deferred-fk! dbh))
+                                              (when (!= fk-rc RT_SQLITE_OK)
+                                                (let ([perr (sqlite_io_take_page_err)])
+                                                  (if (!= perr 0)
+                                                      (begin
+                                                        (set! fk-rc (rt-page-err-to-rc perr))
+                                                        (rt-ddl-set-db-err-bytes! dbh fk-rc (rt-page-err-to-msg perr)))
+                                                      (rt-ddl-set-db-err-bytes! dbh fk-rc
+                                                        (cond [(= fk-rc RT_SQLITE_CONSTRAINT_FOREIGNKEY) (bytes-lit "FOREIGN KEY constraint failed")]
+                                                              [(= fk-rc RT_SQLITE_CORRUPT) (bytes-lit "corrupt record")]
+                                                              [(= fk-rc RT_SQLITE_INTERRUPT) (bytes-lit "interrupted")]
+                                                              [else (bytes-lit "table scan error")]))))))))))
+                                    (recur (+ ti 1))))
+                                fk-rc))
+                            RT_SQLITE_OK)
+                          RT_SQLITE_OK))]
                    [(DdlBridgeMissingColl tm-tok start)
-                    (let-view ([(tm ok) (ddl-tm-ref-view tms tm-tok emp-tm)])
-                      (if (not ok)
-                          RT_SQLITE_OK
-                          (with-view ([t tm -> owner])
-                            (let ([m (sql-missing-collation colls t start)])
-                              (if (>= m 0) (rt-ddl-report-missing-coll! dbh t m) RT_SQLITE_OK)))))]
+                    (if-let ([(Some tm) (ddl-tm-ref tms tm-tok)])
+                      (with-view ([t tm -> owner])
+                        (let ([m (sql-missing-collation colls t start)])
+                          (if (>= m 0) (rt-ddl-report-missing-coll! dbh t m) RT_SQLITE_OK)))
+                      RT_SQLITE_OK)]
                    [(DdlBridgeAddCheck tx t1-tok t2-tok tid why)
-                    (let-view ([(m1 ok1) (ddl-tm-ref-view tms t1-tok emp-tm)]
-                               [(m2 ok2) (ddl-tm-ref-view tms t2-tok emp-tm)])
-                      (if (and ok1 ok2)
-                          (with-view ([t1 m1 -> owner] [t2 m2 -> owner])
-                            (sql-add-check! tx tid t1 t2 why))
-                          -1))]
+                    (if-let ([(Some m1) (ddl-tm-ref tms t1-tok)])
+                      (if-let ([(Some m2) (ddl-tm-ref tms t2-tok)])
+                        (with-view ([t1 m1 -> owner] [t2 m2 -> owner])
+                          (sql-add-check! tx tid t1 t2 why))
+                        -1)
+                      -1)]
                    [(DdlBridgeAddSource tm-tok cs cn out)
-                    (let-view ([(tm ok) (ddl-tm-ref-view tms tm-tok emp-tm)])
-                      (if ok (with-view ([t tm -> owner]) (sql-add-source! t cs cn out)) #f))]
+                    (if-let ([(Some tm) (ddl-tm-ref tms tm-tok)])
+                      (with-view ([t tm -> owner]) (sql-add-source! t cs cn out))
+                      #f)]
                    [(DdlBridgeSchemaCopy tx old-tid new-tid ntm-tok nc-tok)
-                    (let-view ([(tm ok-t) (ddl-tm-ref-view tms ntm-tok emp-tm)]
-                               [(nc ok-c) (ddl-cat-ref-view cats nc-tok emp-cat)])
-                      (if (or (not ok-t) (not ok-c))
-                          RT_SQLITE_ERROR
-                          (with-view ([t tm -> owner] [idxs nc -> indexes])
-                            (let* ([prev-supp (tx-set-repl-suppress! tx #t)]
-                                   [crc (sql-schema-copy! eng tx old-tid new-tid t idxs)])
-                              (ignore (tx-set-repl-suppress! tx prev-supp))
-                              crc))))]
+                    (if-let ([(Some tm) (ddl-tm-ref tms ntm-tok)])
+                      (if-let ([(Some nc) (ddl-cat-ref cats nc-tok)])
+                        (with-view ([t tm -> owner] [idxs nc -> indexes])
+                          (let* ([prev-supp (tx-set-repl-suppress! tx #t)]
+                                 [crc (sql-schema-copy! eng tx old-tid new-tid t idxs)])
+                            (ignore (tx-set-repl-suppress! tx prev-supp))
+                            crc))
+                        RT_SQLITE_ERROR)
+                      RT_SQLITE_ERROR)]
                    [(DdlBridgeAlterDeps tx ot-tok nt-tok tid col sc-tok dc-tok ocs ocn nns nnn)
                     ;; Clone `src-cat` indexes/triggers first so we can borrow `dc` mutably without aliasing `cats`!
                     (var [sidxs : SqlIndexes (sql-schema-indexes-new)])
                     (var [strigs : SqlDefinitions (sql-definitions-new)])
-                    (let-view ([(sc ok-s) (ddl-cat-ref-view cats sc-tok emp-cat)])
-                      (when ok-s
-                        (with-view ([six sc -> indexes] [str sc -> triggers])
-                          (sql-schema-indexes-copy! sidxs six)
-                          (sql-definitions-copy! strigs str))))
-                    (var [emp-mut : RtCatalogSnap (rt-catalog-new-empty)])
-                    (let-view ([(otm ok1) (ddl-tm-ref-view tms ot-tok emp-tm)]
-                               [(ntm ok2) (ddl-tm-ref-view tms nt-tok emp-tm)])
-                      (let-view #:mut ([(dc ok-d) (ddl-cat-mut-view cats dc-tok emp-mut)])
-                        (if (or (not ok1) (not ok2) (not ok-d))
-                            RT_SQLITE_ERROR
-                            (with-view ([ot otm -> owner] [nt ntm -> owner])
-                              (with-view #:mut ([didxs dc -> indexes] [dtrigs dc -> triggers])
-                                (var [ebuf : (Array u8 256) (array-repeat (trunc u8 0) 256)])
-                                (let ([arc (let-view #:mut ([es (array-slice ebuf)])
-                                             (handle
-                                               (sql-alter-dependencies! eng tx ot nt tid col sidxs strigs didxs dtrigs colls es 256)
-                                               [(WriteInterrupted) (sqlite-interrupted? int-p)]
-                                               [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)]))])
-                                  (cond
-                                    [(< arc 0) (rt-ddl-report-missing-coll! dbh nt (- -1 arc))]
-                                    [(!= arc 0)
-                                     (let-view ([es (array-slice ebuf)])
-                                       (rt-ddl-set-db-err-cstr-buf! dbh arc es 256 (bytes-lit "failed to rebuild dependencies during RENAME")))
-                                     arc]
-                                    [else
-                                     (handle
-                                       (sql-ddl-rename-non-btree-indexes! tx sidxs didxs ot nt-tok nt col ocs ocn nns nnn)
-                                       [(DdlSetError code msg mn) (rt-ddl-set-db-err-slice! dbh code msg mn)]
-                                       [(DdlStagePopIndex tx2 _ttok im)
-                                        (handle
-                                          (rt-stage-populated-index! eng tx2 tid nt im colls)
-                                          [(WriteInterrupted) (sqlite-interrupted? int-p)]
-                                          [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)])])])))))))]
+                    (when-let ([(Some sc) (ddl-cat-ref cats sc-tok)])
+                      (with-view ([six sc -> indexes] [str sc -> triggers])
+                        (sql-schema-indexes-copy! sidxs six)
+                        (sql-definitions-copy! strigs str)))
+                    (if-let ([(Some otm) (ddl-tm-ref tms ot-tok)])
+                      (if-let ([(Some ntm) (ddl-tm-ref tms nt-tok)])
+                        (if-let ([(Some dc) (ddl-cat-mut cats dc-tok)])
+                          (with-view ([ot otm -> owner] [nt ntm -> owner])
+                            (with-view #:mut ([didxs dc -> indexes] [dtrigs dc -> triggers])
+                              (var [ebuf : (Array u8 256) (array-repeat (trunc u8 0) 256)])
+                              (let ([arc (let-view #:mut ([es (array-slice ebuf)])
+                                           (handle
+                                             (sql-alter-dependencies! eng tx ot nt tid col sidxs strigs didxs dtrigs colls es 256)
+                                             [(WriteInterrupted) (sqlite-interrupted? int-p)]
+                                             [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)]))])
+                                (cond
+                                  [(< arc 0) (rt-ddl-report-missing-coll! dbh nt (- -1 arc))]
+                                  [(!= arc 0)
+                                   (let-view ([es (array-slice ebuf)])
+                                     (rt-ddl-set-db-err-cstr-buf! dbh arc es 256 (bytes-lit "failed to rebuild dependencies during RENAME")))
+                                   arc]
+                                  [else
+                                   (handle
+                                     (sql-ddl-rename-non-btree-indexes! tx sidxs didxs ot nt-tok nt col ocs ocn nns nnn)
+                                     [(DdlSetError code msg mn) (rt-ddl-set-db-err-slice! dbh code msg mn)]
+                                     [(DdlStagePopIndex tx2 _ttok im)
+                                      (handle
+                                        (rt-stage-populated-index! eng tx2 tid nt im colls)
+                                        [(WriteInterrupted) (sqlite-interrupted? int-p)]
+                                        [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)])])]))))
+                          RT_SQLITE_ERROR)
+                        RT_SQLITE_ERROR)
+                      RT_SQLITE_ERROR)]
                    [(DdlBridgeCreateIndex tx nc-tok tm-tok tid rs rn repl)
-                    (var [emp-mut : RtCatalogSnap (rt-catalog-new-empty)])
-                    (let-view ([(tm ok-t) (ddl-tm-ref-view tms tm-tok emp-tm)])
-                      (let-view #:mut ([(dc ok-c) (ddl-cat-mut-view cats nc-tok emp-mut)])
-                        (if (or (not ok-t) (not ok-c))
-                            RT_SQLITE_ERROR
-                            (with-view ([t tm -> owner])
-                              (with-view #:mut ([idxs dc -> indexes])
-                                (var [ebuf : (Array u8 256) (array-repeat (trunc u8 0) 256)])
-                                (var [im : SqlIndex (let-view #:mut ([es (array-slice ebuf)]) (sql-index-parse rs rn es 256))])
-                                (if (= (field im ncols) 0)
-                                    (begin
-                                      (let-view ([es (array-slice ebuf)])
-                                        (rt-ddl-set-db-err-cstr-buf! dbh RT_SQLITE_ERROR es 256 (bytes-lit "invalid CREATE INDEX")))
-                                      RT_SQLITE_ERROR)
-                                    (begin
-                                      (var [mcol : (Array u8 128) (array-repeat (trunc u8 0) 128)])
-                                      (if (not (let-view #:mut ([ms (array-slice mcol)]) (sql-index-bind! im t ms 128)))
-                                          (begin
-                                            (var [msg : Bytes (bytes-lit "no such column: ")])
-                                            (loop ([k : u64 0]) #:invariant (<= k 128)
-                                              (when (< k 128)
-                                                (let ([ch (array-ref mcol k)])
-                                                  (when (!= ch 0) (bytes-push! msg ch) (recur (+! k 1))))))
-                                            (rt-ddl-set-db-err-bytes! dbh RT_SQLITE_ERROR msg)
-                                            RT_SQLITE_ERROR)
-                                          (if (and (!= (field (field t layout) without-rowid) 0) (!= (field im index-kind) 0))
-                                              (begin
-                                                (rt-ddl-set-db-err-bytes! dbh RT_SQLITE_ERROR
-                                                  (bytes-lit "FTS/vector indexes are not supported on WITHOUT ROWID tables"))
-                                                RT_SQLITE_ERROR)
-                                              (let ([prc (handle
-                                                           (rt-stage-populated-index! eng tx tid t im colls)
-                                                           [(WriteInterrupted) (sqlite-interrupted? int-p)]
-                                                           [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)])])
-                                                (cond
-                                                  [(< prc 0) (rt-ddl-report-missing-coll! dbh t (- -1 prc))]
-                                                  [(!= prc 0)
-                                                   (if (= (bitand prc #xFF) RT_SQLITE_CONSTRAINT)
-                                                       (if (or (= (field im index-kind) 2) (= (field im index-kind) 3))
-                                                           (rt-ddl-set-db-err-bytes! dbh RT_SQLITE_CONSTRAINT
-                                                             (bytes-lit "vector dimension or format mismatch"))
-                                                           (begin
-                                                             (var [ucols : (Array u8 512) (array-repeat (trunc u8 0) 512)])
-                                                             (let-view #:mut ([us (array-slice ucols)]) (sql-unique-columns! im t us 512))
-                                                             (var [msg : Bytes (bytes-lit "UNIQUE constraint failed: ")])
-                                                             (loop ([k : u64 0]) #:invariant (<= k 512)
-                                                               (when (< k 512)
-                                                                 (let ([ch (array-ref ucols k)])
-                                                                   (when (!= ch 0) (bytes-push! msg ch) (recur (+! k 1))))))
-                                                             (rt-ddl-set-db-err-bytes! dbh RT_SQLITE_CONSTRAINT_UNIQUE msg)))
-                                                       (begin
-                                                         (var [msg : Bytes (bytes-lit "failed to populate index ")])
-                                                         (with-view ([inm im -> name]) (rt-dml-append-cstr-bytes! msg inm))
-                                                         (rt-ddl-set-db-err-bytes! dbh prc msg)))
-                                                   prc]
-                                                  [else
-                                                   (when repl (sql-repl-stage-ddl-create-index! tx tid im))
-                                                   (sql-index-put! idxs im)
-                                                   RT_SQLITE_OK])))))))))))]
+                    (if-let ([(Some tm) (ddl-tm-ref tms tm-tok)])
+                      (if-let ([(Some dc) (ddl-cat-mut cats nc-tok)])
+                        (with-view ([t tm -> owner])
+                          (with-view #:mut ([idxs dc -> indexes])
+                            (rt-ddl-create-index! dbh eng colls int-p tx t idxs tid rs rn repl)))
+                        RT_SQLITE_ERROR)
+                      RT_SQLITE_ERROR)]
                    [(DdlBridgeDropIndex tx sc-tok dc-tok slot repl)
                     (if (< slot 0)
                         RT_SQLITE_ERROR
                         (begin
                           (var [im-sh : (OptionalBox (Shared SqlIndex)) (box-empty #:types ((Shared SqlIndex)))])
                           (var [ptid : i32 -1])
-                          (let-view ([(sc ok-s) (ddl-cat-ref-view cats sc-tok emp-cat)])
-                            (when ok-s
-                              (with-view ([six sc -> indexes])
-                                (with-view ([ies six -> entries])
-                                  (let-view ([(ixs nix) (vec-slice ies)])
-                                    (let ([su (zext u64 slot)])
-                                      (when (< su nix)
-                                        (let-view ([sh (slice-at ixs su)])
-                                          (set! im-sh (box-present (shared-clone sh)))
-                                          (let-view ([im (shared-deref sh)])
-                                            (with-view ([tnm im -> tbl-name])
-                                              (let ([tl (rt-bytes-cstr-len tnm)])
-                                                (let-view ([(ts2 tbn) (bytes-slice tnm)])
-                                                  (let ([ttk (min tl tbn)])
-                                                    (let-view ([tsub (sub-slice ts2 0 ttk)])
-                                                      (set! ptid (rt-catalog-find-table-id sc tsub ttk))))))))))))))))
-                          (let-view ([(ims imn) (optional-box-view im-sh)])
-                            (if (= imn 0)
-                                RT_SQLITE_ERROR
-                                (let-view ([sh (slice-at ims 0)] [im (shared-deref sh)])
-                                  (if (field im is-autoindex)
-                                      (begin
-                                        (rt-ddl-set-db-err-bytes! dbh RT_SQLITE_ERROR
-                                          (bytes-lit "index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped"))
-                                        RT_SQLITE_ERROR)
-                                      (begin
-                                        (var [emp-mut : RtCatalogSnap (rt-catalog-new-empty)])
-                                        (let ([ok-d (let-view #:mut ([(dc ok-c) (ddl-cat-mut-view cats dc-tok emp-mut)])
-                                                      (and ok-c
-                                                           (with-view #:mut ([didxs dc -> indexes])
-                                                             (sql-ddl-drop-index! tx didxs im))))])
-                                          (if (not ok-d)
-                                              (begin
-                                                (rt-ddl-set-db-err-bytes! dbh RT_SQLITE_FULL (bytes-lit "failed to stage DROP INDEX"))
-                                                RT_SQLITE_FULL)
-                                              (begin
-                                                (when repl
-                                                  (with-view ([inm im -> name] [tnm im -> tbl-name])
-                                                    (let ([il (rt-bytes-cstr-len inm)] [tl (rt-bytes-cstr-len tnm)])
-                                                      (let-view ([(is2 ibn) (bytes-slice inm)] [(ts2 tbn) (bytes-slice tnm)])
-                                                        (let ([itk (min il ibn)] [ttk (min tl tbn)])
-                                                          (let-view ([isub (sub-slice is2 0 itk)] [tsub (sub-slice ts2 0 ttk)])
-                                                            (sql-repl-stage-ddl-drop-index! tx
-                                                              (if (>= ptid 0) (zext u32 ptid) 0) isub itk tsub ttk)))))))
-                                                RT_SQLITE_OK))))))))))]
+                          (when-let ([(Some sc) (ddl-cat-ref cats sc-tok)])
+                            (when-let ([(Some sh) (vec-get (field (field sc indexes) entries) (zext u64 slot))])
+                              (set! im-sh (box-present (shared-clone sh)))
+                              (let-view ([im (shared-deref sh)])
+                                (with-view ([tnm im -> tbl-name])
+                                  (let ([tl (rt-bytes-cstr-len tnm)])
+                                    (let-view ([(ts2 tbn) (bytes-slice tnm)])
+                                      (let ([ttk (min tl tbn)])
+                                        (let-view ([tsub (sub-slice ts2 0 ttk)])
+                                          (set! ptid (rt-catalog-find-table-id sc tsub ttk))))))))))
+                          (if-let ([(Some sh) (box-as-ref im-sh)])
+                            (let-view ([im (shared-deref sh)])
+                              (if (field im is-autoindex)
+                                  (begin
+                                    (rt-ddl-set-db-err-bytes! dbh RT_SQLITE_ERROR
+                                      (bytes-lit "index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped"))
+                                    RT_SQLITE_ERROR)
+                                  (let ([ok-d (if-let ([(Some dc) (ddl-cat-mut cats dc-tok)])
+                                                (with-view #:mut ([didxs dc -> indexes])
+                                                  (sql-ddl-drop-index! tx didxs im))
+                                                #f)])
+                                    (if (not ok-d)
+                                        (begin
+                                          (rt-ddl-set-db-err-bytes! dbh RT_SQLITE_FULL (bytes-lit "failed to stage DROP INDEX"))
+                                          RT_SQLITE_FULL)
+                                        (begin
+                                          (when repl
+                                            (with-view ([inm im -> name] [tnm im -> tbl-name])
+                                              (let ([il (rt-bytes-cstr-len inm)] [tl (rt-bytes-cstr-len tnm)])
+                                                (let-view ([(is2 ibn) (bytes-slice inm)] [(ts2 tbn) (bytes-slice tnm)])
+                                                  (let ([itk (min il ibn)] [ttk (min tl tbn)])
+                                                    (let-view ([isub (sub-slice is2 0 itk)] [tsub (sub-slice ts2 0 ttk)])
+                                                      (sql-repl-stage-ddl-drop-index! tx
+                                                        (if (>= ptid 0) (zext u32 ptid) 0) isub itk tsub ttk)))))))
+                                          RT_SQLITE_OK)))))
+                            RT_SQLITE_ERROR)))]
                    [(DdlBridgePutDef tx nc-tok is-view check-foreign rs rn repl)
                     (var [ebuf : (Array u8 256) (array-repeat (trunc u8 0) 256)])
                     (var [def : SqlDefinition (let-view #:mut ([es (array-slice ebuf)])
@@ -2791,431 +2587,338 @@
                               (begin
                                 (var [dname : Bytes (bytes-empty)])
                                 (with-view ([nm def -> name]) (rt-dml-append-cstr-bytes! dname nm))
-                                (var [emp-mut : RtCatalogSnap (rt-catalog-new-empty)])
-                                (let-view #:mut ([(dc ok-c) (ddl-cat-mut-view cats nc-tok emp-mut)])
-                                  (if (not ok-c)
-                                      RT_SQLITE_ERROR
-                                      (let ([prc (if is-view
-                                                     (with-view #:mut ([vws dc -> views]) (sql-ddl-put-definition! eng tx vws def))
-                                                     (with-view #:mut ([trs dc -> triggers]) (sql-ddl-put-definition! eng tx trs def)))])
-                                        (if (!= prc RT_SQLITE_OK)
-                                            (begin
-                                              (rt-ddl-set-db-err-bytes! dbh prc
-                                                (if is-view (bytes-lit "failed to stage CREATE VIEW") (bytes-lit "failed to stage CREATE TRIGGER")))
-                                              prc)
-                                            (begin
-                                              (when repl
-                                                (if is-view
-                                                    (with-view ([defs dc -> views])
-                                                      (let ([slot (let-view ([(ns nn) (bytes-slice dname)]) (sql-definition-find defs ns nn))])
-                                                        (when (>= slot 0)
-                                                          (with-view ([ents defs -> entries])
-                                                            (let-view ([(exs enx) (vec-slice ents)])
-                                                              (let ([su (zext u64 slot)])
-                                                                (when (< su enx)
-                                                                  (let-view ([sh (slice-at exs su)] [stored (shared-deref sh)])
-                                                                    (sql-repl-stage-ddl-create-view! tx stored)))))))))
-                                                    (with-view ([defs dc -> triggers])
-                                                      (let ([slot (let-view ([(ns nn) (bytes-slice dname)]) (sql-definition-find defs ns nn))])
-                                                        (when (>= slot 0)
-                                                          (with-view ([ents defs -> entries])
-                                                            (let-view ([(exs enx) (vec-slice ents)])
-                                                              (let ([su (zext u64 slot)])
-                                                                (when (< su enx)
-                                                                  (let-view ([sh (slice-at exs su)] [stored (shared-deref sh)])
-                                                                    (sql-repl-stage-ddl-create-trigger! tx stored)))))))))))
-                                              RT_SQLITE_OK)))))))))]
+                                (if-let ([(Some dc) (ddl-cat-mut cats nc-tok)])
+                                  (let ([prc (if is-view
+                                                 (with-view #:mut ([vws dc -> views]) (sql-ddl-put-definition! eng tx vws def))
+                                                 (with-view #:mut ([trs dc -> triggers]) (sql-ddl-put-definition! eng tx trs def)))])
+                                    (if (!= prc RT_SQLITE_OK)
+                                        (begin
+                                          (rt-ddl-set-db-err-bytes! dbh prc
+                                            (if is-view (bytes-lit "failed to stage CREATE VIEW") (bytes-lit "failed to stage CREATE TRIGGER")))
+                                          prc)
+                                        (begin
+                                          (when repl
+                                            (if is-view
+                                                (with-view ([defs dc -> views])
+                                                  (let ([slot (let-view ([(ns nn) (bytes-slice dname)]) (sql-definition-find defs ns nn))])
+                                                    (when (>= slot 0)
+                                                      (when-let ([(Some sh) (vec-get (field defs entries) (zext u64 slot))])
+                                                        (let-view ([stored (shared-deref sh)])
+                                                          (sql-repl-stage-ddl-create-view! tx stored))))))
+                                                (with-view ([defs dc -> triggers])
+                                                  (let ([slot (let-view ([(ns nn) (bytes-slice dname)]) (sql-definition-find defs ns nn))])
+                                                    (when (>= slot 0)
+                                                      (when-let ([(Some sh) (vec-get (field defs entries) (zext u64 slot))])
+                                                        (let-view ([stored (shared-deref sh)])
+                                                          (sql-repl-stage-ddl-create-trigger! tx stored))))))))
+                                          RT_SQLITE_OK)))
+                                  RT_SQLITE_ERROR)))))]
                    [(DdlBridgeDropDef tx sc-tok dc-tok is-view slot repl)
                     (if (< slot 0)
                         RT_SQLITE_ERROR
                         (begin
                           (var [def-sh : (OptionalBox (Shared SqlDefinition)) (box-empty #:types ((Shared SqlDefinition)))])
-                          (let-view ([(sc ok-s) (ddl-cat-ref-view cats sc-tok emp-cat)])
-                            (when ok-s
+                          (when-let ([(Some sc) (ddl-cat-ref cats sc-tok)])
+                            (let ([su (zext u64 slot)])
                               (if is-view
-                                  (with-view ([sdefs sc -> views])
-                                    (with-view ([ents sdefs -> entries])
-                                      (let-view ([(exs enx) (vec-slice ents)])
-                                        (let ([su (zext u64 slot)])
-                                          (when (< su enx) (let-view ([sh (slice-at exs su)]) (set! def-sh (box-present (shared-clone sh)))))))))
-                                  (with-view ([sdefs sc -> triggers])
-                                    (with-view ([ents sdefs -> entries])
-                                      (let-view ([(exs enx) (vec-slice ents)])
-                                        (let ([su (zext u64 slot)])
-                                          (when (< su enx) (let-view ([sh (slice-at exs su)]) (set! def-sh (box-present (shared-clone sh))))))))))))
-                          (let-view ([(ds dn) (optional-box-view def-sh)])
-                            (if (= dn 0)
-                                RT_SQLITE_ERROR
-                                (let-view ([sh (slice-at ds 0)] [ex (shared-deref sh)])
-                                  (var [emp-mut : RtCatalogSnap (rt-catalog-new-empty)])
-                                  (let ([ok-d (let-view #:mut ([(dc ok-c) (ddl-cat-mut-view cats dc-tok emp-mut)])
-                                                (and ok-c
-                                                     (if is-view
-                                                         (with-view #:mut ([ddefs dc -> views]) (sql-ddl-drop-definition! tx ddefs ex))
-                                                         (with-view #:mut ([ddefs dc -> triggers]) (sql-ddl-drop-definition! tx ddefs ex)))))])
-                                    (if (not ok-d)
-                                        (begin
-                                          (rt-ddl-set-db-err-bytes! dbh RT_SQLITE_FULL
-                                            (if is-view (bytes-lit "failed to stage DROP VIEW") (bytes-lit "failed to stage DROP TRIGGER")))
-                                          RT_SQLITE_FULL)
-                                        (begin
-                                          (when repl
-                                            (with-view ([nm ex -> name] [tnm ex -> tbl-name])
-                                              (let ([nl (rt-bytes-cstr-len nm)] [tl (rt-bytes-cstr-len tnm)])
-                                                (let-view ([(ns nb) (bytes-slice nm)] [(ts tb) (bytes-slice tnm)])
-                                                  (let ([ntk (min nl nb)] [ttk (min tl tb)])
-                                                    (let-view ([nsub (sub-slice ns 0 ntk)] [tsub (sub-slice ts 0 ttk)])
-                                                      (if is-view
-                                                          (sql-repl-stage-ddl-drop-view! tx nsub ntk)
-                                                          (sql-repl-stage-ddl-drop-trigger! tx nsub ntk tsub ttk))))))))
-                                          RT_SQLITE_OK))))))))]
+                                  (when-let ([(Some sh) (vec-get (field (field sc views) entries) su)])
+                                    (set! def-sh (box-present (shared-clone sh))))
+                                  (when-let ([(Some sh) (vec-get (field (field sc triggers) entries) su)])
+                                    (set! def-sh (box-present (shared-clone sh)))))))
+                          (if-let ([(Some sh) (box-as-ref def-sh)])
+                            (let-view ([ex (shared-deref sh)])
+                              (let ([ok-d (if-let ([(Some dc) (ddl-cat-mut cats dc-tok)])
+                                            (if is-view
+                                                (with-view #:mut ([ddefs dc -> views]) (sql-ddl-drop-definition! tx ddefs ex))
+                                                (with-view #:mut ([ddefs dc -> triggers]) (sql-ddl-drop-definition! tx ddefs ex)))
+                                            #f)])
+                                (if (not ok-d)
+                                    (begin
+                                      (rt-ddl-set-db-err-bytes! dbh RT_SQLITE_FULL
+                                        (if is-view (bytes-lit "failed to stage DROP VIEW") (bytes-lit "failed to stage DROP TRIGGER")))
+                                      RT_SQLITE_FULL)
+                                    (begin
+                                      (when repl
+                                        (with-view ([nm ex -> name] [tnm ex -> tbl-name])
+                                          (let ([nl (rt-bytes-cstr-len nm)] [tl (rt-bytes-cstr-len tnm)])
+                                            (let-view ([(ns nb) (bytes-slice nm)] [(ts tb) (bytes-slice tnm)])
+                                              (let ([ntk (min nl nb)] [ttk (min tl tb)])
+                                                (let-view ([nsub (sub-slice ns 0 ntk)] [tsub (sub-slice ts 0 ttk)])
+                                                  (if is-view
+                                                      (sql-repl-stage-ddl-drop-view! tx nsub ntk)
+                                                      (sql-repl-stage-ddl-drop-trigger! tx nsub ntk tsub ttk))))))))
+                                      RT_SQLITE_OK))))
+                            RT_SQLITE_ERROR)))]
                    [(DdlBridgeValidateRows tx ctok tm-tok tid nnci do-strict do-checks do-fks)
-                    (let-view ([(tm ok-t) (ddl-tm-ref-view tms tm-tok emp-tm)]
-                               [(cc ok-c) (ddl-cat-ref-view cats ctok emp-cat)])
-                      (if (not ok-t)
-                          RT_SQLITE_OK
-                          (with-view ([t tm -> owner] [enums cc -> enums])
+                    (if-let ([(Some tm) (ddl-tm-ref tms tm-tok)])
+                      (let ([emp-en (sql-enums-new)])
+                        (with-view ([t tm -> owner])
+                          (let ([enums (ddl-cat-enums-or cats ctok emp-en)])
                             (handle
                               (sql-ddl-validate-table-rows! tx tid ctok tm-tok t enums nnci do-strict do-checks do-fks fk-enabled)
                               [(DdlSetError code msg mn) (rt-ddl-set-db-err-slice! dbh code msg mn)]
                               [(DdlEvalChecks c2 _ttok rid row nc)
-                               (let ([ecat (rt-ddl-clone-cat-for-env cats c2)]
-                                     [ep (share (vec-new #:types (SqlResultCell)))])
-                                 (var [env : RtExecEnv (rt-exec-env-new dbh (SdbSome (shared-clone sdb-sh)) ecat RT_TX_SRC_NONE ep)])
-                                 (set-field! env exec-id (rt-alloc-scope-id))
-                                 (let ([crc (rt-eval-table-checks! env t row nc rid 0)])
-                                   (when (!= crc RT_SQLITE_OK)
-                                     (with-view ([em env -> errmsg])
-                                       (when (> (bytes-len em) 0) (rt-ddl-set-db-err-bytes! dbh crc em))))
-                                   crc))]
+                               (with-ddl-eval-env env dbh sdb-sh cats c2
+                                 (rt-eval-table-checks! env t row nc rid 0))]
                               [(DdlCheckFkView tx2 c2 _ttok vw)
-                               (let ([ecat (rt-ddl-clone-cat-for-env cats c2)]
-                                     [ep (share (vec-new #:types (SqlResultCell)))])
-                                 (var [env : RtExecEnv (rt-exec-env-new dbh (SdbSome (shared-clone sdb-sh)) ecat RT_TX_SRC_NONE ep)])
-                                 (set-field! env exec-id (rt-alloc-scope-id))
-                                 (let ([frc (rt-fk-check-child-row! env tx2 t tid vw #f)])
-                                   (when (!= frc RT_SQLITE_OK)
-                                     (with-view ([em env -> errmsg])
-                                       (when (> (bytes-len em) 0) (rt-ddl-set-db-err-bytes! dbh frc em))))
-                                   frc))]))))]
+                               (with-ddl-eval-env env dbh sdb-sh cats c2
+                                 (rt-fk-check-child-row! env tx2 t tid vw #f))]))))
+                      RT_SQLITE_OK)]
                    [(DdlBridgeDropCollectIndexes tx sc-tok dc-tok tm-tok has-dc dc dcl out-sqls)
                     (var [sidxs : SqlIndexes (sql-schema-indexes-new)])
-                    (let-view ([(sc ok-s) (ddl-cat-ref-view cats sc-tok emp-cat)])
-                      (when ok-s (with-view ([six sc -> indexes]) (sql-schema-indexes-copy! sidxs six))))
-                    (var [emp-mut : RtCatalogSnap (rt-catalog-new-empty)])
-                    (let-view ([(tm ok-t) (ddl-tm-ref-view tms tm-tok emp-tm)])
-                      (let-view #:mut ([(dc-m ok-d) (ddl-cat-mut-view cats dc-tok emp-mut)])
-                        (if (or (not ok-t) (not ok-d))
-                            RT_SQLITE_ERROR
-                            (with-view ([t tm -> owner])
-                              (with-view #:mut ([didxs dc-m -> indexes])
-                                (sql-ddl-drop-collect-indexes! tx sidxs didxs t has-dc dc dcl out-sqls))))))]
+                    (when-let ([(Some sc) (ddl-cat-ref cats sc-tok)])
+                      (with-view ([six sc -> indexes]) (sql-schema-indexes-copy! sidxs six)))
+                    (if-let ([(Some tm) (ddl-tm-ref tms tm-tok)])
+                      (if-let ([(Some dc-m) (ddl-cat-mut cats dc-tok)])
+                        (with-view ([t tm -> owner])
+                          (with-view #:mut ([didxs dc-m -> indexes])
+                            (sql-ddl-drop-collect-indexes! tx sidxs didxs t has-dc dc dcl out-sqls)))
+                        RT_SQLITE_ERROR)
+                      RT_SQLITE_ERROR)]
                    [(DdlBridgeRebuildIndexes tx nc-tok ntm-tok tid idx-sqls)
-                    (var [emp-mut : RtCatalogSnap (rt-catalog-new-empty)])
-                    (let-view ([(tm ok-t) (ddl-tm-ref-view tms ntm-tok emp-tm)])
-                      (let-view #:mut ([(dc ok-c) (ddl-cat-mut-view cats nc-tok emp-mut)])
-                        (if (or (not ok-t) (not ok-c))
-                            RT_SQLITE_ERROR
-                            (with-view ([t tm -> owner])
-                              (with-view #:mut ([idxs dc -> indexes])
-                                (handle
-                                  (sql-ddl-rebuild-indexes! eng tx tid ntm-tok t idxs colls idx-sqls)
-                                  [(WriteInterrupted) (sqlite-interrupted? int-p)]
-                                  [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)]
-                                  [(DdlSetError code msg mn) (rt-ddl-set-db-err-slice! dbh code msg mn)]
-                                  [(DdlMissingCollation nm nn)
-                                   (var [msg : Bytes (bytes-lit "no such collation sequence: ")])
-                                   (when (> nn 0) (bytes-append-slice! msg nm nn))
-                                   (rt-ddl-set-db-err-bytes! dbh RT_SQLITE_ERROR msg)
-                                   RT_SQLITE_ERROR]
-                                  [(DdlStagePopIndex tx2 _ttok im)
-                                   (handle
-                                     (rt-stage-populated-index! eng tx2 tid t im colls)
-                                     [(WriteInterrupted) (sqlite-interrupted? int-p)]
-                                     [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)])]))))))]
+                    (if-let ([(Some tm) (ddl-tm-ref tms ntm-tok)])
+                      (if-let ([(Some dc) (ddl-cat-mut cats nc-tok)])
+                        (with-view ([t tm -> owner])
+                          (with-view #:mut ([idxs dc -> indexes])
+                            (handle
+                              (sql-ddl-rebuild-indexes! eng tx tid ntm-tok t idxs colls idx-sqls)
+                              [(WriteInterrupted) (sqlite-interrupted? int-p)]
+                              [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)]
+                              [(DdlSetError code msg mn) (rt-ddl-set-db-err-slice! dbh code msg mn)]
+                              [(DdlMissingCollation nm nn)
+                               (var [msg : Bytes (bytes-lit "no such collation sequence: ")])
+                               (when (> nn 0) (bytes-append-slice! msg nm nn))
+                               (rt-ddl-set-db-err-bytes! dbh RT_SQLITE_ERROR msg)
+                               RT_SQLITE_ERROR]
+                              [(DdlStagePopIndex tx2 _ttok im)
+                               (handle
+                                 (rt-stage-populated-index! eng tx2 tid t im colls)
+                                 [(WriteInterrupted) (sqlite-interrupted? int-p)]
+                                 [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)])])))
+                        RT_SQLITE_ERROR)
+                      RT_SQLITE_ERROR)]
                    [(DdlBridgeRebuildAutoindexes tx nc-tok ntm-tok tid)
-                    (var [emp-mut : RtCatalogSnap (rt-catalog-new-empty)])
-                    (let-view ([(tm ok-t) (ddl-tm-ref-view tms ntm-tok emp-tm)])
-                      (let-view #:mut ([(dc ok-c) (ddl-cat-mut-view cats nc-tok emp-mut)])
-                        (if (or (not ok-t) (not ok-c))
-                            RT_SQLITE_ERROR
-                            (with-view ([t tm -> owner])
-                              (with-view #:mut ([idxs dc -> indexes])
-                                (let ([arc (handle (sql-ddl-rebuild-autoindexes! eng tx tid t idxs colls)
-                                             [(WriteInterrupted) (sqlite-interrupted? int-p)]
-                                             [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)])])
-                                  (cond
-                                    [(< arc 0) (rt-ddl-report-missing-coll! dbh t (- -1 arc))]
-                                    [(!= arc 0)
-                                     (var [msg : Bytes (if (= arc RT_SQLITE_CONSTRAINT_PRIMARYKEY)
-                                                           (bytes-lit "PRIMARY KEY constraint failed: ")
-                                                           (bytes-lit "UNIQUE constraint failed: "))])
-                                     (with-view ([tn t -> name]) (rt-dml-append-cstr-bytes! msg tn))
-                                     (rt-ddl-set-db-err-bytes! dbh arc msg)
-                                     arc]
-                                    [else RT_SQLITE_OK])))))))]
+                    (if-let ([(Some tm) (ddl-tm-ref tms ntm-tok)])
+                      (if-let ([(Some dc) (ddl-cat-mut cats nc-tok)])
+                        (with-view ([t tm -> owner])
+                          (with-view #:mut ([idxs dc -> indexes])
+                            (let ([arc (handle (sql-ddl-rebuild-autoindexes! eng tx tid t idxs colls)
+                                         [(WriteInterrupted) (sqlite-interrupted? int-p)]
+                                         [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)])])
+                              (cond
+                                [(< arc 0) (rt-ddl-report-missing-coll! dbh t (- -1 arc))]
+                                [(!= arc 0)
+                                 (var [msg : Bytes (if (= arc RT_SQLITE_CONSTRAINT_PRIMARYKEY)
+                                                       (bytes-lit "PRIMARY KEY constraint failed: ")
+                                                       (bytes-lit "UNIQUE constraint failed: "))])
+                                 (with-view ([tn t -> name]) (rt-dml-append-cstr-bytes! msg tn))
+                                 (rt-ddl-set-db-err-bytes! dbh arc msg)
+                                 arc]
+                                [else RT_SQLITE_OK]))))
+                        RT_SQLITE_ERROR)
+                      RT_SQLITE_ERROR)]
                    [(DdlBridgeRekeyIntPk tx ot-tok nt-tok tid)
-                    (let-view ([(m1 ok1) (ddl-tm-ref-view tms ot-tok emp-tm)]
-                               [(m2 ok2) (ddl-tm-ref-view tms nt-tok emp-tm)])
-                      (if (or (not ok1) (not ok2))
-                          RT_SQLITE_ERROR
-                          (with-view ([t1 m1 -> owner] [t2 m2 -> owner])
-                            (handle (sql-ddl-rekey-rows-for-int-pk! eng tx tid t1 t2)
-                              [(DdlSetError code msg mn) (rt-ddl-set-db-err-slice! dbh code msg mn)]))))]
+                    (if-let ([(Some m1) (ddl-tm-ref tms ot-tok)])
+                      (if-let ([(Some m2) (ddl-tm-ref tms nt-tok)])
+                        (with-view ([t1 m1 -> owner] [t2 m2 -> owner])
+                          (handle (sql-ddl-rekey-rows-for-int-pk! eng tx tid t1 t2)
+                            [(DdlSetError code msg mn) (rt-ddl-set-db-err-slice! dbh code msg mn)]))
+                        RT_SQLITE_ERROR)
+                      RT_SQLITE_ERROR)]
                    [(DdlBridgeMatIntPk tx ot-tok tid)
-                    (let-view ([(m1 ok1) (ddl-tm-ref-view tms ot-tok emp-tm)])
-                      (if (not ok1)
-                          RT_SQLITE_ERROR
-                          (with-view ([t1 m1 -> owner])
-                            (handle (sql-ddl-materialize-int-pk-rows! tx tid t1)
-                              [(DdlSetError code msg mn) (rt-ddl-set-db-err-slice! dbh code msg mn)]))))]
+                    (if-let ([(Some m1) (ddl-tm-ref tms ot-tok)])
+                      (with-view ([t1 m1 -> owner])
+                        (handle (sql-ddl-materialize-int-pk-rows! tx tid t1)
+                          [(DdlSetError code msg mn) (rt-ddl-set-db-err-slice! dbh code msg mn)]))
+                      RT_SQLITE_ERROR)]
                    [(DdlBridgeRewriteDropCol tx ot-tok tid drop-ci)
-                    (let-view ([(m1 ok1) (ddl-tm-ref-view tms ot-tok emp-tm)])
-                      (if (not ok1)
-                          RT_SQLITE_ERROR
-                          (with-view ([t1 m1 -> owner])
-                            (handle (sql-ddl-rewrite-drop-col-rows! tx tid t1 drop-ci)
-                              [(DdlSetError code msg mn) (rt-ddl-set-db-err-slice! dbh code msg mn)]))))]
+                    (if-let ([(Some m1) (ddl-tm-ref tms ot-tok)])
+                      (with-view ([t1 m1 -> owner])
+                        (handle (sql-ddl-rewrite-drop-col-rows! tx tid t1 drop-ci)
+                          [(DdlSetError code msg mn) (rt-ddl-set-db-err-slice! dbh code msg mn)]))
+                      RT_SQLITE_ERROR)]
                    [(DdlBridgeRewriteAlterCol tx cc-tok nc-tok ot-tok nt-tok tid ci using-slot)
-                    (let ([usid (if (not (box-empty? using-slot)) (rt-alloc-scope-id) 0)])
-                      (let-view ([(m1 ok1) (ddl-tm-ref-view tms ot-tok emp-tm)]
-                                 [(m2 ok2) (ddl-tm-ref-view tms nt-tok emp-tm)]
-                                 [(cc _okc) (ddl-cat-ref-view cats cc-tok emp-cat)]
-                                 [(nc _okn) (ddl-cat-ref-view cats nc-tok emp-cat)])
-                        (if (or (not ok1) (not ok2))
-                            RT_SQLITE_ERROR
-                            (with-view ([t1 m1 -> owner] [t2 m2 -> owner] [ce cc -> enums] [ne nc -> enums])
+                    (let ([usid (if (not (box-empty? using-slot)) (rt-alloc-scope-id) 0)]
+                          [emp-en (sql-enums-new)])
+                      (if-let ([(Some m1) (ddl-tm-ref tms ot-tok)])
+                        (if-let ([(Some m2) (ddl-tm-ref tms nt-tok)])
+                          (let ([ce (ddl-cat-enums-or cats cc-tok emp-en)]
+                                [ne (ddl-cat-enums-or cats nc-tok emp-en)])
+                            (with-view ([t1 m1 -> owner] [t2 m2 -> owner])
                               (handle
                                 (sql-ddl-rewrite-alter-col-rows! eng tx tid nc-tok ot-tok nt-tok t1 t2 ce ne ci using-slot usid fk-enabled)
                                 [(DdlSetError code msg mn) (rt-ddl-set-db-err-slice! dbh code msg mn)]
                                 [(DdlEvalUsing c2 _ttok rid row rnc ex sid out-v)
-                                 (let ([ecat (rt-ddl-clone-cat-for-env cats c2)]
-                                       [ep (share (vec-new #:types (SqlResultCell)))])
-                                   (var [env : RtExecEnv (rt-exec-env-new dbh (SdbSome (shared-clone sdb-sh)) ecat RT_TX_SRC_NONE ep)])
-                                   (set-field! env exec-id (rt-alloc-scope-id))
+                                 (with-ddl-eval-env env dbh sdb-sh cats c2
                                    (var [ucols : SqlResultColumns (rt-empty-cols)])
                                    (let ([al (cstring-null)] [hr (= (field (field t1 layout) without-rowid) 0)])
                                      (ignore (rt-fill-table-cols! dbh t1 al #f ucols))
-                                     (with-view ([cv ucols -> values])
-                                       (let-view ([(cs cn) (boxed-slice-view cv)])
-                                         (handle
-                                           (rt-eval-expr! env ex (> cn 0) cs cn #t row rnc rid hr sid out-v)
-                                           [(RtExecSubq sub-env subq esl sub-out)
-                                            (let ([saved-esl (field sub-env early-stop-limit)])
-                                              (set-field! sub-env early-stop-limit esl)
-                                              (var [no-pipe : (OptionalBox SqlPipeline) (box-empty #:types (SqlPipeline))])
-                                              (let ([rc3 (rt-exec-select-stmt-with-cache! sub-env subq no-pipe sub-out)])
-                                                (set-field! sub-env early-stop-limit saved-esl)
-                                                rc3))]))))
-                                   (when (!= (field env err) RT_SQLITE_OK)
-                                     (with-view ([em env -> errmsg])
-                                       (when (> (bytes-len em) 0) (rt-ddl-set-db-err-bytes! dbh (field env err) em))))
+                                     (with-view ([(cs cn) ucols -> values (boxed-slice-view)])
+                                       (with-subq-handler
+                                         (rt-eval-expr! env ex (> cn 0) cs cn #t row rnc rid hr sid out-v))))
                                    (field env err))]
                                 [(DdlEvalGenCols tx2 c2 _ttok rid row rnc)
-                                 (let ([ecat (rt-ddl-clone-cat-for-env cats c2)]
-                                       [ep (share (vec-new #:types (SqlResultCell)))])
-                                   (var [env : RtExecEnv (rt-exec-env-new dbh (SdbSome (shared-clone sdb-sh)) ecat RT_TX_SRC_NONE ep)])
-                                   (set-field! env exec-id (rt-alloc-scope-id))
-                                   (let ([grc (rt-eval-generated-cols! env tx2 t2 row rnc rid (= (field (field t2 layout) without-rowid) 0))])
-                                     (when (!= grc RT_SQLITE_OK)
-                                       (with-view ([em env -> errmsg])
-                                         (when (> (bytes-len em) 0) (rt-ddl-set-db-err-bytes! dbh grc em))))
-                                     grc))]
+                                 (with-ddl-eval-env env dbh sdb-sh cats c2
+                                   (rt-eval-generated-cols! env tx2 t2 row rnc rid (= (field (field t2 layout) without-rowid) 0)))]
                                 [(DdlEvalChecks c2 _ttok rid row rnc)
-                                 (let ([ecat (rt-ddl-clone-cat-for-env cats c2)]
-                                       [ep (share (vec-new #:types (SqlResultCell)))])
-                                   (var [env : RtExecEnv (rt-exec-env-new dbh (SdbSome (shared-clone sdb-sh)) ecat RT_TX_SRC_NONE ep)])
-                                   (set-field! env exec-id (rt-alloc-scope-id))
-                                   (let ([crc (rt-eval-table-checks! env t2 row rnc rid 0)])
-                                     (when (!= crc RT_SQLITE_OK)
-                                       (with-view ([em env -> errmsg])
-                                         (when (> (bytes-len em) 0) (rt-ddl-set-db-err-bytes! dbh crc em))))
-                                     crc))]
+                                 (with-ddl-eval-env env dbh sdb-sh cats c2
+                                   (rt-eval-table-checks! env t2 row rnc rid 0))]
                                 [(DdlCheckFkView tx2 c2 _ttok vw)
-                                 (let ([ecat (rt-ddl-clone-cat-for-env cats c2)]
-                                       [ep (share (vec-new #:types (SqlResultCell)))])
-                                   (var [env : RtExecEnv (rt-exec-env-new dbh (SdbSome (shared-clone sdb-sh)) ecat RT_TX_SRC_NONE ep)])
-                                   (set-field! env exec-id (rt-alloc-scope-id))
-                                   (let ([frc (rt-fk-check-child-row! env tx2 t2 tid vw #f)])
-                                     (when (!= frc RT_SQLITE_OK)
-                                       (with-view ([em env -> errmsg])
-                                         (when (> (bytes-len em) 0) (rt-ddl-set-db-err-bytes! dbh frc em))))
-                                     frc))])))))]
+                                 (with-ddl-eval-env env dbh sdb-sh cats c2
+                                   (rt-fk-check-child-row! env tx2 t2 tid vw #f))])))
+                          RT_SQLITE_ERROR)
+                        RT_SQLITE_ERROR))]
                    [(DdlBridgeCheckDropColLocal cc-tok tm-tok drop-ci cs cn is-casc)
-                    (let-view ([(tm ok-t) (ddl-tm-ref-view tms tm-tok emp-tm)]
-                               [(cc ok-c) (ddl-cat-ref-view cats cc-tok emp-cat)])
-                      (if (or (not ok-t) (not ok-c))
-                          RT_SQLITE_ERROR
-                          (with-view ([t tm -> owner] [idxs cc -> indexes] [trigs cc -> triggers])
-                            (handle (sql-ddl-check-drop-col-local! t drop-ci cs cn idxs trigs is-casc)
-                              [(DdlSetError code msg mn) (rt-ddl-set-db-err-slice! dbh code msg mn)]))))]
+                    (if-let ([(Some tm) (ddl-tm-ref tms tm-tok)])
+                      (if-let ([(Some cc) (ddl-cat-ref cats cc-tok)])
+                        (with-view ([t tm -> owner] [idxs cc -> indexes] [trigs cc -> triggers])
+                          (handle (sql-ddl-check-drop-col-local! t drop-ci cs cn idxs trigs is-casc)
+                            [(DdlSetError code msg mn) (rt-ddl-set-db-err-slice! dbh code msg mn)]))
+                        RT_SQLITE_ERROR)
+                      RT_SQLITE_ERROR)]
                    [(DdlBridgeCheckDropColParentFk tm-tok ctm-tok cs cn)
-                    (let-view ([(m1 ok1) (ddl-tm-ref-view tms tm-tok emp-tm)]
-                               [(m2 ok2) (ddl-tm-ref-view tms ctm-tok emp-tm)])
-                      (if (or (not ok1) (not ok2))
-                          RT_SQLITE_OK
-                          (with-view ([t1 m1 -> owner] [t2 m2 -> owner])
-                            (handle (sql-ddl-check-drop-col-parent-fk! t1 t2 cs cn)
-                              [(DdlSetError code msg mn) (rt-ddl-set-db-err-slice! dbh code msg mn)]))))]
+                    (if-let ([(Some m1) (ddl-tm-ref tms tm-tok)])
+                      (if-let ([(Some m2) (ddl-tm-ref tms ctm-tok)])
+                        (with-view ([t1 m1 -> owner] [t2 m2 -> owner])
+                          (handle (sql-ddl-check-drop-col-parent-fk! t1 t2 cs cn)
+                            [(DdlSetError code msg mn) (rt-ddl-set-db-err-slice! dbh code msg mn)]))
+                        RT_SQLITE_OK)
+                      RT_SQLITE_OK)]
                    [(DdlBridgeCheckDropColChecks ntm-tok cs cn)
-                    (let-view ([(m1 ok1) (ddl-tm-ref-view tms ntm-tok emp-tm)])
-                      (if (not ok1)
-                          RT_SQLITE_OK
-                          (with-view ([t1 m1 -> owner])
-                            (handle (sql-ddl-check-drop-col-surviving-checks! t1 cs cn)
-                              [(DdlSetError code msg mn) (rt-ddl-set-db-err-slice! dbh code msg mn)]))))]
+                    (if-let ([(Some m1) (ddl-tm-ref tms ntm-tok)])
+                      (with-view ([t1 m1 -> owner])
+                        (handle (sql-ddl-check-drop-col-surviving-checks! t1 cs cn)
+                          [(DdlSetError code msg mn) (rt-ddl-set-db-err-slice! dbh code msg mn)]))
+                      RT_SQLITE_OK)]
                    [(DdlBridgeDropCascadeTrigs tx sc-tok dc-tok tm-tok cs cn)
                     (var [strigs : SqlDefinitions (sql-definitions-new)])
-                    (let-view ([(sc ok-s) (ddl-cat-ref-view cats sc-tok emp-cat)])
-                      (when ok-s (with-view ([str sc -> triggers]) (sql-definitions-copy! strigs str))))
-                    (var [emp-mut : RtCatalogSnap (rt-catalog-new-empty)])
-                    (let-view ([(tm ok-t) (ddl-tm-ref-view tms tm-tok emp-tm)])
-                      (let-view #:mut ([(dc ok-d) (ddl-cat-mut-view cats dc-tok emp-mut)])
-                        (when (and ok-t ok-d)
-                          (with-view ([t tm -> owner])
-                            (with-view #:mut ([dtrigs dc -> triggers])
-                              (sql-ddl-drop-cascade-triggers! tx strigs dtrigs t cs cn))))))]
+                    (when-let ([(Some sc) (ddl-cat-ref cats sc-tok)])
+                      (with-view ([str sc -> triggers]) (sql-definitions-copy! strigs str)))
+                    (when-let ([(Some tm) (ddl-tm-ref tms tm-tok)])
+                      (when-let ([(Some dc) (ddl-cat-mut cats dc-tok)])
+                        (with-view ([t tm -> owner])
+                          (with-view #:mut ([dtrigs dc -> triggers])
+                            (sql-ddl-drop-cascade-triggers! tx strigs dtrigs t cs cn)))))]
                    [(DdlBridgeEnumCreate tx sc-tok dc-tok rs rn repl out-changed)
                     (var [ce : SqlEnums (sql-enums-new)])
-                    (let-view ([(sc ok-s) (ddl-cat-ref-view cats sc-tok emp-cat)])
-                      (when ok-s (with-view ([sen sc -> enums]) (sql-enums-copy! ce sen))))
-                    (var [emp-mut : RtCatalogSnap (rt-catalog-new-empty)])
-                    (let-view #:mut ([(dc ok-d) (ddl-cat-mut-view cats dc-tok emp-mut)])
-                      (if (not ok-d)
-                          RT_SQLITE_ERROR
-                          (with-view #:mut ([ne dc -> enums])
-                            (var [ebuf : (Array u8 256) (array-repeat (trunc u8 0) 256)])
-                            (let ([erc (let-view #:mut ([es (array-slice ebuf)])
-                                         (sql-enum-create-from-sql-tx! eng tx ce ne rs rn repl out-changed es 256))])
-                              (when (!= erc RT_SQLITE_OK)
-                                (let-view ([es (array-slice ebuf)])
-                                  (rt-ddl-set-db-err-cstr-buf! dbh erc es 256 (bytes-lit "failed to create enum type"))))
-                              erc))))]
+                    (when-let ([(Some sc) (ddl-cat-ref cats sc-tok)])
+                      (with-view ([sen sc -> enums]) (sql-enums-copy! ce sen)))
+                    (if-let ([(Some dc) (ddl-cat-mut cats dc-tok)])
+                      (with-view #:mut ([ne dc -> enums])
+                        (var [ebuf : (Array u8 256) (array-repeat (trunc u8 0) 256)])
+                        (let ([erc (let-view #:mut ([es (array-slice ebuf)])
+                                     (sql-enum-create-from-sql-tx! eng tx ce ne rs rn repl out-changed es 256))])
+                          (when (!= erc RT_SQLITE_OK)
+                            (let-view ([es (array-slice ebuf)])
+                              (rt-ddl-set-db-err-cstr-buf! dbh erc es 256 (bytes-lit "failed to create enum type"))))
+                          erc))
+                      RT_SQLITE_ERROR)]
                    [(DdlBridgeEnumFind ctok nm n out-name)
                     (bytes-clear! out-name)
-                    (let-view ([(cc ok-c) (ddl-cat-ref-view cats ctok emp-cat)])
-                      (if (not ok-c)
-                          0
-                          (with-view ([enums cc -> enums])
-                            (let ([etid (sql-enums-find-id enums nm n)])
-                              (when (!= etid 0)
-                                (var [nbuf : (Array u8 256) (array-repeat (trunc u8 0) 256)])
-                                (let-view #:mut ([ns (array-slice nbuf)])
-                                  (ignore (sql-enums-copy-name-by-id! enums etid ns 256)))
-                                (loop ([k : u64 0]) #:invariant (<= k 256)
-                                  (when (< k 256)
-                                    (let ([ch (array-ref nbuf k)])
-                                      (when (!= ch 0) (bytes-push! out-name ch) (recur (+! k 1)))))))
-                              etid))))]
+                    (if-let ([(Some cc) (ddl-cat-ref cats ctok)])
+                      (with-view ([enums cc -> enums])
+                        (let ([etid (sql-enums-find-id enums nm n)])
+                          (when (!= etid 0)
+                            (var [nbuf : (Array u8 256) (array-repeat (trunc u8 0) 256)])
+                            (let-view #:mut ([ns (array-slice nbuf)])
+                              (ignore (sql-enums-copy-name-by-id! enums etid ns 256)))
+                            (loop ([k : u64 0]) #:invariant (<= k 256)
+                              (when (< k 256)
+                                (let ([ch (array-ref nbuf k)])
+                                  (when (!= ch 0) (bytes-push! out-name ch) (recur (+! k 1)))))))
+                          etid))
+                      0)]
                    [(DdlBridgeEnumDropDep tm-tok etid out-col)
                     (bytes-clear! out-col)
-                    (let-view ([(tm ok) (ddl-tm-ref-view tms tm-tok emp-tm)])
-                      (if (not ok)
-                          -1
-                          (with-view ([t tm -> owner])
-                            (let ([ci (sql-ddl-enum-drop-has-dep t etid)])
-                              (when (>= ci 0)
-                                (with-view ([tcols t -> cols])
-                                  (let-view ([(cs cn) (vec-slice tcols)])
-                                    (let ([u (zext u64 ci)])
-                                      (when (< u cn)
-                                        (let-view ([cm (slice-at cs u)])
-                                          (with-view ([cnm cm -> name]) (rt-dml-append-cstr-bytes! out-col cnm))))))))
-                              ci))))]
+                    (if-let ([(Some tm) (ddl-tm-ref tms tm-tok)])
+                      (with-view ([t tm -> owner])
+                        (let ([ci (sql-ddl-enum-drop-has-dep t etid)])
+                          (when (>= ci 0)
+                            (when-let ([(Some cm) (vec-get (field t cols) (zext u64 ci))])
+                              (with-view ([cnm cm -> name]) (rt-dml-append-cstr-bytes! out-col cnm))))
+                          ci))
+                      -1)]
                    [(DdlBridgeEnumDropCat nc-tok nm n)
-                    (var [emp-mut : RtCatalogSnap (rt-catalog-new-empty)])
-                    (let-view #:mut ([(dc ok-c) (ddl-cat-mut-view cats nc-tok emp-mut)])
-                      (when ok-c
-                        (with-view #:mut ([enums dc -> enums])
-                          (ignore (sql-enums-drop! enums nm n)))))]
+                    (when-let ([(Some dc) (ddl-cat-mut cats nc-tok)])
+                      (with-view #:mut ([enums dc -> enums])
+                        (ignore (sql-enums-drop! enums nm n))))]
                    [(DdlBridgeEnumDropStage tx cc-tok etid)
-                    (let-view ([(cc ok-c) (ddl-cat-ref-view cats cc-tok emp-cat)])
-                      (if (not ok-c)
-                          RT_SQLITE_ERROR
-                          (with-view ([enums cc -> enums])
-                            (sql-enum-drop-stage-tx! tx enums etid))))]
+                    (if-let ([(Some cc) (ddl-cat-ref cats cc-tok)])
+                      (with-view ([enums cc -> enums])
+                        (sql-enum-drop-stage-tx! tx enums etid))
+                      RT_SQLITE_ERROR)]
                    [(DdlBridgeEnumAlter tx sc-tok dc-tok est out-changed out-rewrite out-etid)
                     (var [ce : SqlEnums (sql-enums-new)])
-                    (let-view ([(sc ok-s) (ddl-cat-ref-view cats sc-tok emp-cat)])
-                      (when ok-s (with-view ([sen sc -> enums]) (sql-enums-copy! ce sen))))
-                    (var [emp-mut : RtCatalogSnap (rt-catalog-new-empty)])
-                    (let-view #:mut ([(dc ok-d) (ddl-cat-mut-view cats dc-tok emp-mut)])
-                      (if (not ok-d)
-                          RT_SQLITE_ERROR
-                          (with-view #:mut ([ne dc -> enums])
-                            (let ([tnb (with-view ([tn est -> table-name])
-                                         (if (cstring-null? tn) (bytes-empty)
-                                             (let-view ([(s n) (cstring-view tn)]) (bytes-from-slice s n))))]
-                                  [olb (with-view ([oc est -> alter-old-col])
-                                         (if (cstring-null? oc) (bytes-empty)
-                                             (let-view ([(s n) (cstring-view oc)]) (bytes-from-slice s n))))]
-                                  [nlb (with-view ([nc2 est -> alter-new-col])
-                                         (if (cstring-null? nc2) (bytes-empty)
-                                             (let-view ([(s n) (cstring-view nc2)]) (bytes-from-slice s n))))])
-                              (var [ebuf : (Array u8 256) (array-repeat (trunc u8 0) 256)])
-                              (let ([erc (let-view ([(ts tn) (bytes-slice tnb)] [(os on) (bytes-slice olb)] [(ns nn) (bytes-slice nlb)])
-                                           (let-view #:mut ([es (array-slice ebuf)])
-                                             (sql-enum-alter-tx! tx ce ne ts tn (field est alter-subkind)
-                                                                 (field est if-not-exists) (field est enum-before) (field est enum-after)
-                                                                 os on (not (cstring-null? (field est alter-old-col)))
-                                                                 ns nn (not (cstring-null? (field est alter-new-col)))
-                                                                 out-changed out-rewrite out-etid es 256)))])
-                                (when (!= erc RT_SQLITE_OK)
-                                  (let-view ([es (array-slice ebuf)])
-                                    (rt-ddl-set-db-err-cstr-buf! dbh erc es 256 (bytes-lit "failed to alter enum type"))))
-                                erc)))))]
+                    (when-let ([(Some sc) (ddl-cat-ref cats sc-tok)])
+                      (with-view ([sen sc -> enums]) (sql-enums-copy! ce sen)))
+                    (if-let ([(Some dc) (ddl-cat-mut cats dc-tok)])
+                      (with-view #:mut ([ne dc -> enums])
+                        (let ([tnb (with-view ([tn est -> table-name])
+                                     (if (cstring-null? tn) (bytes-empty)
+                                         (let-view ([(s n) (cstring-view tn)]) (bytes-from-slice s n))))]
+                              [olb (with-view ([oc est -> alter-old-col])
+                                     (if (cstring-null? oc) (bytes-empty)
+                                         (let-view ([(s n) (cstring-view oc)]) (bytes-from-slice s n))))]
+                              [nlb (with-view ([nc2 est -> alter-new-col])
+                                     (if (cstring-null? nc2) (bytes-empty)
+                                         (let-view ([(s n) (cstring-view nc2)]) (bytes-from-slice s n))))])
+                          (var [ebuf : (Array u8 256) (array-repeat (trunc u8 0) 256)])
+                          (let ([erc (let-view ([(ts tn) (bytes-slice tnb)] [(os on) (bytes-slice olb)] [(ns nn) (bytes-slice nlb)])
+                                       (let-view #:mut ([es (array-slice ebuf)])
+                                         (sql-enum-alter-tx! tx ce ne ts tn (field est alter-subkind)
+                                                             (field est if-not-exists) (field est enum-before) (field est enum-after)
+                                                             os on (not (cstring-null? (field est alter-old-col)))
+                                                             ns nn (not (cstring-null? (field est alter-new-col)))
+                                                             out-changed out-rewrite out-etid es 256)))])
+                            (when (!= erc RT_SQLITE_OK)
+                              (let-view ([es (array-slice ebuf)])
+                                (rt-ddl-set-db-err-cstr-buf! dbh erc es 256 (bytes-lit "failed to alter enum type"))))
+                            erc)))
+                      RT_SQLITE_ERROR)]
                    [(DdlBridgeEnumColMask tm-tok etid out-arr-mask)
-                    (let-view ([(tm ok) (ddl-tm-ref-view tms tm-tok emp-tm)])
-                      (if (not ok)
-                          (begin (mut-set! out-arr-mask 0) 0)
-                          (with-view ([t tm -> owner])
-                            (mut-set! out-arr-mask (sql-ddl-table-enum-arr-mask t etid))
-                            (sql-ddl-table-enum-col-mask t etid))))]
+                    (if-let ([(Some tm) (ddl-tm-ref tms tm-tok)])
+                      (with-view ([t tm -> owner])
+                        (mut-set! out-arr-mask (sql-ddl-table-enum-arr-mask t etid))
+                        (sql-ddl-table-enum-col-mask t etid))
+                      (begin (mut-set! out-arr-mask 0) 0))]
                    [(DdlBridgeEnumRewriteDefaults work-tok nc-tok etid col-mask ro rn has-ren)
                     ;; Copy-on-write if `work-tok` is a shared table from `cur-cat` (ZERO data race on concurrent readers!)
                     (when (> work-tok 0)
                       (var [ne-copy : SqlEnums (sql-enums-new)])
                       (var [has-ne : bool #f])
-                      (let-view ([(nc ok-c) (ddl-cat-ref-view cats nc-tok emp-cat)])
-                        (when ok-c
-                          (set! has-ne #t)
-                          (with-view ([ne nc -> enums]) (sql-enums-copy! ne-copy ne))))
+                      (when-let ([(Some nc) (ddl-cat-ref cats nc-tok)])
+                        (set! has-ne #t)
+                        (with-view ([ne nc -> enums]) (sql-enums-copy! ne-copy ne)))
                       (when has-ne
                         (var [sql-copy : Bytes (bytes-empty)])
                         (var [tid-copy : i32 -1])
                         (var [cid-copy : i32 -1])
                         (var [need-cow : bool #f])
                         (let ([widx (- work-tok 1)])
-                          (let-view #:mut ([(ts tn) (vec-mut-slice tms)])
-                            (when (< widx tn)
-                              (let-view #:mut ([sl (slice-at ts widx)])
-                                (match sl
-                                  [(DdlTmOwned ob)
-                                   (let-view #:mut ([(os on) (optional-box-mut-view ob)])
-                                     (when (> on 0)
-                                       (let-view #:mut ([tm (slice-at os 0)])
-                                         (with-view #:mut ([t tm -> owner])
-                                           (let ([rol (rt-bytes-cstr-len ro)] [rnl (rt-bytes-cstr-len rn)])
-                                             (let-view ([(ros ron) (bytes-slice ro)] [(rns rnn) (bytes-slice rn)])
-                                               (let ([rotk (min rol ron)] [rntk (min rnl rnn)])
-                                                 (let-view ([rosub (sub-slice ros 0 rotk)] [rnsub (sub-slice rns 0 rntk)])
-                                                   (sql-table-rewrite-enum-defaults! t ne-copy etid col-mask rosub rotk rnsub rntk has-ren)))))))))]
-                                  [(DdlTmShared sh)
-                                   (set! need-cow #t)
-                                   (let-view ([tm (shared-deref sh)])
-                                     (set! tid-copy (field tm table-id))
-                                     (set! cid-copy (field tm clustered-idx-id))
-                                     (with-view ([t tm -> owner])
-                                       (with-view ([sq t -> sql]) (rt-dml-append-cstr-bytes! sql-copy sq))))]
-                                  [(DdlTmEmpty) (void)]))))
+                          (when-let ([(Some sl) (vec-get-mut tms widx)])
+                            (match sl
+                              [(DdlTmOwned ob)
+                               (when-let ([(Some tm) (box-as-mut ob)])
+                                 (with-view #:mut ([t tm -> owner])
+                                   (let ([rol (rt-bytes-cstr-len ro)] [rnl (rt-bytes-cstr-len rn)])
+                                     (let-view ([(ros ron) (bytes-slice ro)] [(rns rnn) (bytes-slice rn)])
+                                       (let ([rotk (min rol ron)] [rntk (min rnl rnn)])
+                                         (let-view ([rosub (sub-slice ros 0 rotk)] [rnsub (sub-slice rns 0 rntk)])
+                                           (sql-table-rewrite-enum-defaults! t ne-copy etid col-mask rosub rotk rnsub rntk has-ren)))))))]
+                              [(DdlTmShared sh)
+                               (set! need-cow #t)
+                               (let-view ([tm (shared-deref sh)])
+                                 (set! tid-copy (field tm table-id))
+                                 (set! cid-copy (field tm clustered-idx-id))
+                                 (with-view ([sq tm -> owner sql]) (rt-dml-append-cstr-bytes! sql-copy sq)))]
+                              [(DdlTmEmpty) (void)]))
                           (when (and need-cow (>= tid-copy 0) (> (bytes-len sql-copy) 0))
                             ;; Parse using pre-ALTER enums (`cats[0]` / token 1) so renamed default literals parse cleanly!
                             (var [old-en : SqlEnums (sql-enums-new)])
                             (var [has-old-en : bool #f])
-                            (let-view ([(oc ok-o) (ddl-cat-ref-view cats 1 emp-cat)])
-                              (when ok-o
-                                (set! has-old-en #t)
-                                (with-view ([oe oc -> enums]) (sql-enums-copy! old-en oe))))
+                            (when-let ([(Some oc) (ddl-cat-ref cats 1)])
+                              (set! has-old-en #t)
+                              (with-view ([oe oc -> enums]) (sql-enums-copy! old-en oe)))
                             (var [ebuf : (Array u8 256) (array-repeat (trunc u8 0) 256)])
                             (var [fresh : (OptionalBox RtTableMeta)
                                    (let-view ([(ss sn) (bytes-slice sql-copy)])
@@ -3223,25 +2926,21 @@
                                        (rt-parse-table-schema-cat tid-copy ss sn old-en has-old-en es 256)))])
                             (var [ftm : RtTableMeta (rt-empty-table-meta)])
                             (var [got-f : bool #f])
-                            (let-view #:mut ([(fs fn) (optional-box-mut-view fresh)])
-                              (when (> fn 0)
-                                (let-view #:mut ([f0 (slice-at fs 0)])
-                                  (swap! ftm f0)
-                                  (set! got-f #t))))
+                            (when-let ([(Some f0) (box-as-mut fresh)])
+                              (swap! ftm f0)
+                              (set! got-f #t))
                             (when got-f
                               (set-field! ftm clustered-idx-id cid-copy)
                               ;; Preserve any already-rewritten enum defaults from the prior TableMeta slot
-                              (let-view ([(ts tn) (vec-slice tms)])
-                                (when (< widx tn)
-                                  (let-view ([sl (slice-at ts widx)])
-                                    (match sl
-                                      [(DdlTmShared old-sh)
-                                       (let-view ([otm (shared-deref old-sh)])
-                                         (with-view ([ot otm -> owner])
-                                           (with-view #:mut ([nt ftm -> owner])
-                                             (rt-copy-enum-defaults-from-table! ot nt))))]
-                                      [(DdlTmOwned _) (void)]
-                                      [(DdlTmEmpty) (void)]))))
+                              (when-let ([(Some sl) (vec-get tms widx)])
+                                (match sl
+                                  [(DdlTmShared old-sh)
+                                   (let-view ([otm (shared-deref old-sh)])
+                                     (with-view ([ot otm -> owner])
+                                       (with-view #:mut ([nt ftm -> owner])
+                                         (rt-copy-enum-defaults-from-table! ot nt))))]
+                                  [(DdlTmOwned _) (void)]
+                                  [(DdlTmEmpty) (void)]))
                               (with-view #:mut ([t ftm -> owner])
                                 (let ([rol (rt-bytes-cstr-len ro)] [rnl (rt-bytes-cstr-len rn)])
                                   (let-view ([(ros ron) (bytes-slice ro)] [(rns rnn) (bytes-slice rn)])
@@ -3249,20 +2948,20 @@
                                       (let-view ([rosub (sub-slice ros 0 rotk)] [rnsub (sub-slice rns 0 rntk)])
                                         (sql-table-rewrite-enum-defaults! t ne-copy etid col-mask rosub rotk rnsub rntk has-ren))))))
                               (let ([sh-new (share ftm)])
-                                (var [emp-mut : RtCatalogSnap (rt-catalog-new-empty)])
-                                (let-view #:mut ([(dc ok-d) (ddl-cat-mut-view cats nc-tok emp-mut)])
-                                  (when ok-d (rt-catalog-set-table! dc tid-copy (TmSome (shared-clone sh-new)))))
-                                (let-view #:mut ([(ts tn) (vec-mut-slice tms)])
-                                  (when (< widx tn) (slice-set! ts widx (DdlTmShared sh-new))))))))))]
+                                (when-let ([(Some dc) (ddl-cat-mut cats nc-tok)])
+                                  (rt-catalog-set-table! dc tid-copy (TmSome (shared-clone sh-new))))
+                                (when-let ([(Some sl) (vec-get-mut tms widx)])
+                                  (mut-set! sl (DdlTmShared sh-new)))))))))]
                    [(DdlBridgeEnumRewriteRows tx ot-tok wt-tok nc-tok tid etid col-mask is-drop ro rn has-ren)
-                    (let-view ([(m1 ok1) (ddl-tm-ref-view tms ot-tok emp-tm)]
-                               [(m2 ok2) (ddl-tm-ref-view tms wt-tok emp-tm)]
-                               [(nc ok-c) (ddl-cat-ref-view cats nc-tok emp-cat)])
-                      (if (or (not ok1) (not ok2) (not ok-c))
-                          RT_SQLITE_ERROR
+                    (if-let ([(Some m1) (ddl-tm-ref tms ot-tok)])
+                      (if-let ([(Some m2) (ddl-tm-ref tms wt-tok)])
+                        (if-let ([(Some nc) (ddl-cat-ref cats nc-tok)])
                           (with-view ([t1 m1 -> owner] [t2 m2 -> owner] [ne nc -> enums])
                             (handle (sql-ddl-rewrite-enum-rows! tx tid t1 t2 ne etid col-mask is-drop ro rn has-ren)
-                              [(DdlSetError code msg mn) (rt-ddl-set-db-err-slice! dbh code msg mn)]))))]
+                              [(DdlSetError code msg mn) (rt-ddl-set-db-err-slice! dbh code msg mn)]))
+                          RT_SQLITE_ERROR)
+                        RT_SQLITE_ERROR)
+                      RT_SQLITE_ERROR)]
                    [(DdlBridgeReplStage tx kind tm-tok tid i2 s1 s2)
                     (let ([l1 (rt-bytes-cstr-len s1)] [l2 (rt-bytes-cstr-len s2)])
                       (let-view ([(p1 n1) (bytes-slice s1)] [(p2 n2) (bytes-slice s2)])
@@ -3272,33 +2971,28 @@
                               [(= kind 5) (sql-repl-stage-ddl-type! tx (REPL_DDL_DROP_TYPE) sub1 k1 sub2 k2)]
                               [(= kind 6) (sql-repl-stage-ddl-type! tx (REPL_DDL_ALTER_TYPE) sub1 k1 sub2 k2)]
                               [else
-                               (let-view ([(tm ok) (ddl-tm-ref-view tms tm-tok emp-tm)])
-                                 (when ok
-                                   (with-view ([t tm -> owner])
-                                     (cond
-                                       [(= kind 1) (sql-repl-stage-ddl-add-col! tx t tid (trunc u16 i2))]
-                                       [(= kind 2) (sql-repl-stage-ddl-rename-col! tx t tid (trunc u16 i2) sub1 k1 sub2 k2)]
-                                       [(= kind 3) (sql-repl-stage-ddl-rename-table! tx (zext u32 i2) tid sub1 k1 t)]
-                                       [(= kind 4) (sql-repl-stage-ddl-alter-table! tx t tid sub1 k1)]))))])))))])))])
+                               (when-let ([(Some tm) (ddl-tm-ref tms tm-tok)])
+                                 (with-view ([t tm -> owner])
+                                   (cond
+                                     [(= kind 1) (sql-repl-stage-ddl-add-col! tx t tid (trunc u16 i2))]
+                                     [(= kind 2) (sql-repl-stage-ddl-rename-col! tx t tid (trunc u16 i2) sub1 k1 sub2 k2)]
+                                     [(= kind 3) (sql-repl-stage-ddl-rename-table! tx (zext u32 i2) tid sub1 k1 t)]
+                                     [(= kind 4) (sql-repl-stage-ddl-alter-table! tx t tid sub1 k1)])))])))))])))])
         ;; Extract resulting staged catalog (if any) when `rc == RT_SQLITE_OK`
         (when (and (= rc RT_SQLITE_OK) (> out-tok 0))
-          (let ([idx (- out-tok 1)])
-            (let-view #:mut ([(cs cn) (vec-mut-slice cats)])
-              (when (< idx cn)
-                (var [sl : DdlCatSlot (DdlCatEmpty)])
-                (let-view #:mut ([slp (slice-at cs idx)])
-                  (swap! sl slp))
-                (match sl
-                  [(DdlCatOwned ob)
-                   (when (not (box-empty? ob))
-                     (var [cv : RtCatalogSnap (rt-catalog-new-empty)])
-                     (var [ob-m : (OptionalBox RtCatalogSnap) ob])
-                     (let-view ([(os on) (optional-box-mut-view ob-m)])
-                       (when (> on 0) (let-view #:mut ([v (slice-at os 0)]) (swap! cv v))))
-                     (mut-set! out-new-cat (CatSome (share cv))))]
-                  [(DdlCatShared sh)
-                   (mut-set! out-new-cat (CatSome sh))]
-                  [(DdlCatEmpty) (void)])))))
+          (when-let ([(Some slp) (vec-get-mut cats (- out-tok 1))])
+            (var [sl : DdlCatSlot (DdlCatEmpty)])
+            (swap! sl slp)
+            (match sl
+              [(DdlCatOwned ob)
+               (var [ob-m : (OptionalBox RtCatalogSnap) ob])
+               (when-let ([(Some v) (box-as-mut ob-m)])
+                 (var [cv : RtCatalogSnap (rt-catalog-new-empty)])
+                 (swap! cv v)
+                 (mut-set! out-new-cat (CatSome (share cv))))]
+              [(DdlCatShared sh)
+               (mut-set! out-new-cat (CatSome sh))]
+              [(DdlCatEmpty) (void)])))
         rc))))
 
 (define-fn (rt-exec-ddl-on-tx! [dbh : u64] [sdb-sh : (Shared RtSharedDb)]
@@ -3370,28 +3064,7 @@
         (let ([is-ro (let-view ([(xs xn) (rt-handle-view #:types (RtConn) dbh)])
                        (and (> xn 0)
                             (let-view ([db (slice-at xs 0)])
-                              (cond
-                                [is-temp
-                                 (with-view ([tb db -> temp-db])
-                                   (let-view ([(ts tn) (optional-box-view tb)])
-                                     (and (> tn 0)
-                                          (let-view ([tdb (slice-at ts 0)])
-                                            (with-view ([t tdb -> tx])
-                                              (let-view ([(txs txn) (optional-box-view t)])
-                                                (and (> txn 0) (let-view ([tx (slice-at txs 0)]) (field tx read-only)))))))))]
-                                [(>= att-idx 0)
-                                 (with-view ([att db -> attached])
-                                   (let-view ([(as an) (vec-slice att)])
-                                     (let ([au (zext u64 att-idx)])
-                                       (and (< au an)
-                                            (let-view ([adb (slice-at as au)])
-                                              (with-view ([t adb -> tx])
-                                                (let-view ([(txs txn) (optional-box-view t)])
-                                                  (and (> txn 0) (let-view ([tx (slice-at txs 0)]) (field tx read-only))))))))))]
-                                [else
-                                 (with-view ([t db -> tx])
-                                   (let-view ([(txs txn) (optional-box-view t)])
-                                     (and (> txn 0) (let-view ([tx (slice-at txs 0)]) (field tx read-only)))))]))))])
+                              (rt-conn-target-tx-readonly? db is-temp att-idx #t))))])
           (when is-ro
             (rt-ddl-set-db-err-bytes! dbh RT_SQLITE_READONLY (bytes-lit "attempt to write a readonly database"))
             (return RT_SQLITE_READONLY)))
@@ -3406,74 +3079,54 @@
               (set! sfk (field db has-deferred-fk))
               (cond
                 [is-temp
-                 (with-view #:mut ([tb db -> temp-db])
-                   (let-view #:mut ([(ts tn) (optional-box-mut-view tb)])
-                     (when (> tn 0)
-                       (let-view #:mut ([tdb (slice-at ts 0)])
-                         (set! cur-cat-opt (CatSome (rt-adb-get-catalog! tdb)))
-                         (set! tx-box (replace-field! tdb tx (box-empty #:types (TxState))))))))]
+                 (when-let ([(Some tdb) (box-as-mut (field db temp-db))])
+                   (set! cur-cat-opt (CatSome (rt-adb-get-catalog! tdb)))
+                   (set! tx-box (replace-field! tdb tx (box-empty #:types (TxState)))))]
                 [(>= att-idx 0)
-                 (with-view #:mut ([att db -> attached])
-                   (let-view #:mut ([(as an) (vec-mut-slice att)])
-                     (let ([au (zext u64 att-idx)])
-                       (when (< au an)
-                         (let-view #:mut ([adb (slice-at as au)])
-                           (set! cur-cat-opt (CatSome (rt-adb-get-catalog! adb)))
-                           (set! tx-box (replace-field! adb tx (box-empty #:types (TxState)))))))))]
+                 (when-let ([(Some adb) (vec-get-mut (field db attached) (zext u64 att-idx))])
+                   (set! cur-cat-opt (CatSome (rt-adb-get-catalog! adb)))
+                   (set! tx-box (replace-field! adb tx (box-empty #:types (TxState)))))]
                 [else
                  (set! cur-cat-opt (CatSome (rt-db-get-catalog! db)))
                  (set! tx-box (replace-field! db tx (box-empty #:types (TxState))))]))))
         (var [rc : i32 RT_SQLITE_ERROR])
         (var [new-cat-opt : OptCatalogSnap (CatNone)])
         (let ([own-sc (rt-ddl-own-schema-bytes dbh is-temp att-idx)])
-          (match cur-cat-opt
-            [(CatNone) (void)]
-            [(CatSome ccsh)
-             (let-view #:mut ([(txs txn) (optional-box-mut-view tx-box)])
-               (when (> txn 0)
-                 (let-view #:mut ([tx (slice-at txs 0)])
-                   (let ([sddl (tx-ddl-savepoint tx)]
-                         [sdw (tx-write-count tx)]
-                         [siw (tx-idx-write-count tx)]
-                         [stw (tx-trunc-count tx)])
-                     (ignore (sqlite_io_take_page_err))
-                     (set! rc (rt-stage-schema-change! dbh (shared-clone ssh) is-temp own-sc st tx ccsh #t new-cat-opt))
-                     (let ([perr (sqlite_io_take_page_err)])
-                       (when (!= perr 0)
-                         (set! rc (rt-page-err-to-rc perr))
-                         (rt-ddl-set-db-err-bytes! dbh rc (rt-page-err-to-msg perr))))
-                     (when (!= rc RT_SQLITE_OK)
-                       (tx-rollback-to-with-trunc! tx sdw siw stw)
-                       (let-view ([sdb (shared-deref ssh)])
-                         (with-view ([eng sdb -> engine]) (tx-ddl-rollback-to! eng tx sddl)))
-                       (set! new-cat-opt (CatNone)))))))]))
+          (when-let ([(CatSome ccsh) cur-cat-opt])
+            (when-let ([(Some tx) (box-as-mut tx-box)])
+              (let ([sddl (tx-ddl-savepoint tx)]
+                    [sdw (tx-write-count tx)]
+                    [siw (tx-idx-write-count tx)]
+                    [stw (tx-trunc-count tx)])
+                (ignore (sqlite_io_take_page_err))
+                (set! rc (rt-stage-schema-change! dbh (shared-clone ssh) is-temp own-sc st tx ccsh #t new-cat-opt))
+                (let ([perr (sqlite_io_take_page_err)])
+                  (when (!= perr 0)
+                    (set! rc (rt-page-err-to-rc perr))
+                    (rt-ddl-set-db-err-bytes! dbh rc (rt-page-err-to-msg perr))))
+                (when (!= rc RT_SQLITE_OK)
+                  (tx-rollback-to-with-trunc! tx sdw siw stw)
+                  (let-view ([sdb (shared-deref ssh)])
+                    (with-view ([eng sdb -> engine]) (tx-ddl-rollback-to! eng tx sddl)))
+                  (set! new-cat-opt (CatNone)))))))
         ;; Restore `tx-box` back into `db`, restore `has-deferred-fk` on error, or install `new-cat-opt` on success!
         (let-view ([(xs xn) (rt-handle-mut-view #:types (RtConn) dbh)])
           (when (> xn 0)
             (let-view #:mut ([db (slice-at xs 0)])
               (cond
                 [is-temp
-                 (with-view #:mut ([tb db -> temp-db])
-                   (let-view #:mut ([(ts tn) (optional-box-mut-view tb)])
-                     (when (> tn 0)
-                       (let-view #:mut ([tdb (slice-at ts 0)])
-                         (set-field! tdb tx tx-box)))))]
+                 (when-let ([(Some tdb) (box-as-mut (field db temp-db))])
+                   (set-field! tdb tx tx-box))]
                 [(>= att-idx 0)
-                 (with-view #:mut ([att db -> attached])
-                   (let-view #:mut ([(as an) (vec-mut-slice att)])
-                     (let ([au (zext u64 att-idx)])
-                       (when (< au an)
-                         (let-view #:mut ([adb (slice-at as au)])
-                           (set-field! adb tx tx-box))))))]
+                 (when-let ([(Some adb) (vec-get-mut (field db attached) (zext u64 att-idx))])
+                   (set-field! adb tx tx-box))]
                 [else (set-field! db tx tx-box)])
               (if (!= rc RT_SQLITE_OK)
                   (set-field! db has-deferred-fk sfk)
-                  (match new-cat-opt
-                    [(CatNone) (void)]
-                    [(CatSome ncsh)
-                     (if (or is-temp (>= att-idx 0))
-                         (rt-adb-set-tx-cat! db is-temp att-idx (CatSome ncsh))
-                         (rt-db-set-tx-cat! db (CatSome ncsh)))])))))
+                  (when-let ([(CatSome ncsh) new-cat-opt])
+                    (if (or is-temp (>= att-idx 0))
+                        (rt-adb-set-tx-cat! db is-temp att-idx (CatSome ncsh))
+                        (rt-db-set-tx-cat! db (CatSome ncsh))))))))
         rc]
        [(= op 1)
         (perform RtMaterializeCursors dbh)
@@ -3515,14 +3168,12 @@
             (match cur-cat-opt
               [(CatNone) (set! rc RT_SQLITE_ERROR)]
               [(CatSome ccsh)
-               (let-view #:mut ([(txs txn) (optional-box-mut-view tx-box)])
-                 (when (> txn 0)
-                   (let-view #:mut ([tx (slice-at txs 0)])
-                     (set! rc (rt-stage-schema-change! dbh (shared-clone ssh) is-temp own-sc st tx ccsh #f new-cat-opt))
-                     (let ([perr (sqlite_io_take_page_err)])
-                       (when (!= perr 0)
-                         (set! rc (rt-page-err-to-rc perr))
-                         (rt-ddl-set-db-err-bytes! dbh rc (rt-page-err-to-msg perr)))))))])))
+               (when-let ([(Some tx) (box-as-mut tx-box)])
+                 (set! rc (rt-stage-schema-change! dbh (shared-clone ssh) is-temp own-sc st tx ccsh #f new-cat-opt))
+                 (let ([perr (sqlite_io_take_page_err)])
+                   (when (!= perr 0)
+                     (set! rc (rt-page-err-to-rc perr))
+                     (rt-ddl-set-db-err-bytes! dbh rc (rt-page-err-to-msg perr)))))])))
         (when (and (= rc RT_SQLITE_OK) (rt-dml-cat-some? new-cat-opt))
           (let-view ([(xs xn) (rt-handle-mut-view #:types (RtConn) dbh)])
             (when (> xn 0)
@@ -3546,25 +3197,7 @@
         (let ([t-ro (let-view ([(xs xn) (rt-handle-view #:types (RtConn) dbh)])
                       (and (> xn 0)
                            (let-view ([db (slice-at xs 0)])
-                             (cond
-                               [is-temp
-                                (with-view ([tb db -> temp-db])
-                                  (let-view ([(ts tn) (optional-box-view tb)])
-                                    (and (> tn 0)
-                                         (let-view ([tdb (slice-at ts 0)])
-                                           (with-view ([t tdb -> tx])
-                                             (let-view ([(txs txn) (optional-box-view t)])
-                                               (and (> txn 0) (let-view ([tx (slice-at txs 0)]) (field tx read-only)))))))))]
-                               [(>= att-idx 0)
-                                (with-view ([att db -> attached])
-                                  (let-view ([(as an) (vec-slice att)])
-                                    (let ([au (zext u64 att-idx)])
-                                      (and (< au an)
-                                           (let-view ([adb (slice-at as au)])
-                                             (with-view ([t adb -> tx])
-                                               (let-view ([(txs txn) (optional-box-view t)])
-                                                 (and (> txn 0) (let-view ([tx (slice-at txs 0)]) (field tx read-only))))))))))]
-                               [else #f]))))])
+                             (rt-conn-target-tx-readonly? db is-temp att-idx #f))))])
           (mut-set! ob4 t-ro))
         0]
        [(= op 8)
@@ -3584,11 +3217,9 @@
     (let-view ([(xs xn) (rt-handle-view #:types (RtConn) dbh)])
       (when (> xn 0)
         (let-view ([db (slice-at xs 0)])
-          (with-view ([t db -> tx])
-            (let-view ([(txs txn) (optional-box-view t)])
-              (when (> txn 0)
-                (set! has-db-tx #t)
-                (set! db-tx-ro (let-view ([tx (slice-at txs 0)]) (field tx read-only))))))))))
+          (when-let ([(Some tx) (box-as-ref (field db tx))])
+            (set! has-db-tx #t)
+            (set! db-tx-ro (field tx read-only)))))))
   (let ([tgt-sdb (SdbSome sdb-sh)])
     (handle
       (sql-ddl-exec-staged! has-db-tx db-tx-ro)
@@ -3609,11 +3240,9 @@
       (let-view ([db (slice-at xs 0)])
         (set! tgt-sdb (rt-db-main-sdb db))
         (set! db-ro (!= (bitand (field db open-flags) RT_SQLITE_OPEN_READONLY) 0))
-        (with-view ([t db -> tx])
-          (let-view ([(txs txn) (optional-box-view t)])
-            (when (> txn 0)
-              (set! has-db-tx #t)
-              (set! db-tx-ro (let-view ([tx (slice-at txs 0)]) (field tx read-only)))))))))
+        (when-let ([(Some tx) (box-as-ref (field db tx))])
+          (set! has-db-tx #t)
+          (set! db-tx-ro (field tx read-only))))))
   (handle
     (sql-ddl-exec! st has-db-tx db-ro db-tx-ro)
     [(StmtSetDbError code msg n) (rt-ddl-set-db-err-slice! dbh code msg n)]
@@ -3653,16 +3282,13 @@
                 (let ([is-idx (= mode 2)])
                   (let-view ([(ns nn) (rt-opt-cstr-view (not (cstring-null? nm)) nm eb)])
                     (var [found : bool #f])
-                    (with-view #:mut ([tb db -> temp-db])
-                      (let-view #:mut ([(ts tn) (optional-box-mut-view tb)])
-                        (when (> tn 0)
-                          (let-view #:mut ([tdb (slice-at ts 0)])
-                            (let ([tc (rt-adb-get-catalog! tdb)])
-                              (when (let-view ([c (shared-deref tc)]) (rt-ddl-cat-has-idx-or-trig? c ns nn is-idx))
-                                (set! tgt-sdb (SdbSome (shared-clone (field tdb sdb))))
-                                (set! tgt-is-temp #t)
-                                (set! tgt-att-idx -1)
-                                (set! found #t)))))))
+                    (when-let ([(Some tdb) (box-as-mut (field db temp-db))])
+                      (let ([tc (rt-adb-get-catalog! tdb)])
+                        (when (let-view ([c (shared-deref tc)]) (rt-ddl-cat-has-idx-or-trig? c ns nn is-idx))
+                          (set! tgt-sdb (SdbSome (shared-clone (field tdb sdb))))
+                          (set! tgt-is-temp #t)
+                          (set! tgt-att-idx -1)
+                          (set! found #t))))
                     (when (not found)
                       (let ([mc (rt-db-get-catalog! db)])
                         (when (let-view ([c (shared-deref mc)]) (rt-ddl-cat-has-idx-or-trig? c ns nn is-idx))

@@ -900,14 +900,12 @@
             [out  (YieldOut -1)])
         (let-view ([ps (array-slice prog)])
           (handle
-            (handle
-              (let ([_ok (verify-SqlYieldVdbe ps 9)])
-                (let ([res (handle
-                             (run-SqlYieldVdbe ps 9)
-                             [(Track _k) (void)])])
-                  (set-field! out val (vdbe-to-i64 res))))
-              [(VmErr) (set-field! out val -1)])
-            [(Suspend) (void)]))
+            (let ([_ok (verify-SqlYieldVdbe ps 9)])
+              (let ([res (handle
+                           (run-SqlYieldVdbe ps 9)
+                           [(Track _k) (void)])])
+                (set-field! out val (vdbe-to-i64 res))))
+            [(VmErr) (set-field! out val -1)]))
         (field out val))))
 
 (export-c (db_worker_run_yield_vdbe [worker : (Ptr u8)] [iterations : u64]

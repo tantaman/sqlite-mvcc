@@ -1,32 +1,40 @@
 pub mod artifact_emit;
 pub mod ast;
+pub mod check_cache;
+pub mod codec;
 pub mod core_interp;
 pub mod core_ir;
+pub mod decls;
 pub mod effects;
 pub mod elaborate;
 pub mod layout;
 pub mod llvm_emit;
 pub mod lower;
+pub mod name;
 pub mod obligations;
 pub mod ownership;
 pub mod parse;
+pub mod persist;
 pub mod runtime;
 pub mod smt;
 pub mod specialize;
+pub mod test_cache;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::kernel::ast::{ModuleArtifact, Obligation};
+use crate::kernel::ast::{Callee, Expr, ExprKind, KRef, ModuleArtifact, Obligation, ViewExpr};
+use crate::kernel::decls::DeclStore;
 use crate::kernel::effects::check_effects_module;
 use crate::kernel::elaborate::elaborate_module;
 use crate::kernel::obligations::collect_obligations_module;
 use crate::kernel::ownership::check_ownership_module;
 use crate::kernel::parse::{
-    load_program_modules_with_overrides, load_program_modules_with_root_override, ParsedModule,
+    load_program_modules_with_overrides_and_pkgs, ParsedModule,
 };
 use crate::kernel::smt::{discharge_obligations_with_store, ProofStore, SmtStats};
+use crate::package::PackageRegistry;
 
 #[derive(Clone, Debug)]
 pub struct CheckOptions {
@@ -56,12 +64,16 @@ pub struct CheckTimings {
     pub obligations_ms: f64,
     pub smt_ms: f64,
     pub smt_stats: SmtStats,
+    pub cached_modules: usize,
+    pub checked_modules: usize,
 }
 
-/// Run all 5 Bedrock checker passes on a single parsed module given its checked dependencies.
+/// Run all 5 Bedrock checker passes on a single parsed module, given the declarations of the
+/// modules checked before it.
+#[allow(dead_code)]
 pub fn check_module(
     m: &ParsedModule,
-    imported: &[ModuleArtifact],
+    imported: &DeclStore,
     opts: &CheckOptions,
     timings: &mut CheckTimings,
 ) -> Result<ModuleArtifact, String> {
@@ -71,7 +83,7 @@ pub fn check_module(
 /// Like `check_module`, with an optional external `ProofStore` (e.g., backed by `sqlite-mvcc`).
 pub fn check_module_with_store(
     m: &ParsedModule,
-    imported: &[ModuleArtifact],
+    imported: &DeclStore,
     opts: &CheckOptions,
     timings: &mut CheckTimings,
     proof_store: Option<&mut ProofStore>,
@@ -81,11 +93,11 @@ pub fn check_module_with_store(
     timings.elaborate_ms += t0.elapsed().as_secs_f64() * 1000.0;
 
     let t1 = Instant::now();
-    let own_m = check_ownership_module(&elab_m, &env)?;
+    let own_m = check_ownership_module(elab_m, &env)?;
     timings.ownership_ms += t1.elapsed().as_secs_f64() * 1000.0;
 
     let t2 = Instant::now();
-    check_effects_module(&own_m, &env)?;
+    let suspend_summary = check_effects_module(&own_m, &env)?;
     timings.effects_ms += t2.elapsed().as_secs_f64() * 1000.0;
 
     let t3 = Instant::now();
@@ -142,15 +154,47 @@ pub fn check_module_with_store(
         } else {
             Some(solver_ver)
         },
+        may_suspend_fns: suspend_summary.may_suspend_fns,
+        may_actor_suspend_fns: suspend_summary.may_actor_suspend_fns,
     })
 }
 
-/// Load and fully check an entry `#lang bedrock` file and all its transitive dependencies.
+/// Load and fully check an entry `#lang bedrock` file and all its transitive dependencies,
+/// reusing cached full `ModuleArtifact`s when `opts.proof_cache_dir` is enabled.
 pub fn check_program(
     entry_path: &Path,
     opts: &CheckOptions,
 ) -> Result<(String, Vec<ModuleArtifact>, CheckTimings), String> {
-    check_program_with_root_override(entry_path, None, opts)
+    check_program_with_store(entry_path, opts, None)
+}
+
+/// Like `check_program`, with an optional external `ProofStore` (e.g., backed by `sqlite-mvcc`).
+pub fn check_program_with_store(
+    entry_path: &Path,
+    opts: &CheckOptions,
+    mut proof_store: Option<&mut ProofStore>,
+) -> Result<(String, Vec<ModuleArtifact>, CheckTimings), String> {
+    if opts.proof_cache_dir.is_some() {
+        let empty = HashMap::new();
+        if let Some(res) = check_cache::check_program_cached(
+            entry_path,
+            &empty,
+            opts,
+            proof_store.as_deref_mut(),
+        )? {
+            return Ok(res);
+        }
+    }
+    check_program_uncached(entry_path, opts, proof_store)
+}
+
+/// Uncached fallback that loads and checks every module from scratch.
+pub fn check_program_uncached(
+    entry_path: &Path,
+    opts: &CheckOptions,
+    proof_store: Option<&mut ProofStore>,
+) -> Result<(String, Vec<ModuleArtifact>, CheckTimings), String> {
+    check_program_with_root_override_uncached(entry_path, None, opts, proof_store)
 }
 
 /// Like `check_program`, but allows supplying already-expanded `#lang bedrock` source for the
@@ -160,20 +204,366 @@ pub fn check_program_with_root_override(
     expanded_root_src: Option<String>,
     opts: &CheckOptions,
 ) -> Result<(String, Vec<ModuleArtifact>, CheckTimings), String> {
+    if opts.proof_cache_dir.is_some() {
+        let mut overrides = HashMap::new();
+        if let Some(ref src) = expanded_root_src {
+            let canon =
+                std::fs::canonicalize(entry_path).unwrap_or_else(|_| entry_path.to_path_buf());
+            overrides.insert(canon, src.clone());
+        }
+        if let Some(res) = check_cache::check_program_cached(entry_path, &overrides, opts, None)? {
+            return Ok(res);
+        }
+    }
+    check_program_with_root_override_uncached(entry_path, expanded_root_src, opts, None)
+}
+
+fn collect_expr_used_effects(
+    e: &Expr,
+    fn_effs: &HashMap<KRef, Vec<KRef>>,
+    dt_effs: &HashMap<KRef, Vec<KRef>>,
+    out: &mut Vec<KRef>,
+) {
+    match &e.kind {
+        ExprKind::Perform { eff_ref, args } => {
+            out.push(*eff_ref);
+            for a in args {
+                collect_expr_used_effects(a, fn_effs, dt_effs, out);
+            }
+        }
+        ExprKind::Call { callee, args, .. } => {
+            for a in args {
+                collect_expr_used_effects(a, fn_effs, dt_effs, out);
+            }
+            if let Callee::TopLevel(r) = callee {
+                if let Some(es) = fn_effs.get(r) {
+                    out.extend(es.iter().copied());
+                }
+            }
+        }
+        ExprKind::TailCall { callee, args, .. } => {
+            for a in args {
+                collect_expr_used_effects(a, fn_effs, dt_effs, out);
+            }
+            if let Some(es) = fn_effs.get(callee) {
+                out.extend(es.iter().copied());
+            }
+        }
+        ExprKind::Dispatch { table, index, args, .. } => {
+            collect_expr_used_effects(index, fn_effs, dt_effs, out);
+            for a in args {
+                collect_expr_used_effects(a, fn_effs, dt_effs, out);
+            }
+            if let Some(es) = dt_effs.get(table) {
+                out.extend(es.iter().copied());
+            }
+        }
+        ExprKind::LetViewCall { callee, args, body, .. } => {
+            for a in args {
+                collect_expr_used_effects(a, fn_effs, dt_effs, out);
+            }
+            if let Some(es) = fn_effs.get(callee) {
+                out.extend(es.iter().copied());
+            }
+            collect_expr_used_effects(body, fn_effs, dt_effs, out);
+        }
+        ExprKind::Let { bindings, body, .. } | ExprKind::Loop { bindings, body, .. } => {
+            for b in bindings {
+                collect_expr_used_effects(&b.init, fn_effs, dt_effs, out);
+            }
+            collect_expr_used_effects(body, fn_effs, dt_effs, out);
+        }
+        ExprKind::If { cond, then_br, else_br } => {
+            collect_expr_used_effects(cond, fn_effs, dt_effs, out);
+            collect_expr_used_effects(then_br, fn_effs, dt_effs, out);
+            collect_expr_used_effects(else_br, fn_effs, dt_effs, out);
+        }
+        ExprKind::Begin(es)
+        | ExprKind::ArrayMake(es)
+        | ExprKind::Prim { args: es, .. }
+        | ExprKind::StructMake { field_exprs: es, .. }
+        | ExprKind::UnionMake { field_exprs: es, .. }
+        | ExprKind::Recur { args: es, .. }
+        | ExprKind::ActorSpawn { inits: es, .. }
+        | ExprKind::ViewYield { args: es, .. } => {
+            for x in es {
+                collect_expr_used_effects(x, fn_effs, dt_effs, out);
+            }
+        }
+        ExprKind::Lambda { body, .. }
+        | ExprKind::Field { target: body, .. }
+        | ExprKind::ArrayRepeat { val: body, .. }
+        | ExprKind::Break { expr: body, .. }
+        | ExprKind::Return(body)
+        | ExprKind::Unsafe(body)
+        | ExprKind::WithArena { body, .. }
+        | ExprKind::WithEpoch(body)
+        | ExprKind::TlsSet { val: body, .. } => {
+            collect_expr_used_effects(body, fn_effs, dt_effs, out);
+        }
+        ExprKind::SetField { target, val, .. }
+        | ExprKind::ArrayRef { target, index: val }
+        | ExprKind::SliceRef { target, index: val }
+        | ExprKind::ForIndex { bound: target, body: val, .. }
+        | ExprKind::Defer { cleanup: target, body: val }
+        | ExprKind::ViewJoin { view_body: target, cont_body: val, .. } => {
+            collect_expr_used_effects(target, fn_effs, dt_effs, out);
+            collect_expr_used_effects(val, fn_effs, dt_effs, out);
+        }
+        ExprKind::ArraySet { target, index, val }
+        | ExprKind::SliceSet { target, index, val } => {
+            collect_expr_used_effects(target, fn_effs, dt_effs, out);
+            collect_expr_used_effects(index, fn_effs, dt_effs, out);
+            collect_expr_used_effects(val, fn_effs, dt_effs, out);
+        }
+        ExprKind::Match { target, arms, .. } => {
+            collect_expr_used_effects(target, fn_effs, dt_effs, out);
+            for a in arms {
+                collect_expr_used_effects(&a.body, fn_effs, dt_effs, out);
+            }
+        }
+        ExprKind::Switch { target, arms, default } => {
+            collect_expr_used_effects(target, fn_effs, dt_effs, out);
+            for a in arms {
+                collect_expr_used_effects(&a.body, fn_effs, dt_effs, out);
+            }
+            collect_expr_used_effects(default, fn_effs, dt_effs, out);
+        }
+        ExprKind::LetView { view, body, .. } => {
+            match view {
+                ViewExpr::Field(t, _)
+                | ViewExpr::ArraySlice(t)
+                | ViewExpr::BoxDeref(t)
+                | ViewExpr::SharedDeref(t)
+                | ViewExpr::InDeref(t)
+                | ViewExpr::MaybeUninitDeref(t)
+                | ViewExpr::Alias(t) => collect_expr_used_effects(t, fn_effs, dt_effs, out),
+                ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => {}
+                ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
+                    collect_expr_used_effects(t, fn_effs, dt_effs, out);
+                    collect_expr_used_effects(i, fn_effs, dt_effs, out);
+                }
+                ViewExpr::SubSlice(t, s, l) => {
+                    collect_expr_used_effects(t, fn_effs, dt_effs, out);
+                    collect_expr_used_effects(s, fn_effs, dt_effs, out);
+                    collect_expr_used_effects(l, fn_effs, dt_effs, out);
+                }
+            }
+            collect_expr_used_effects(body, fn_effs, dt_effs, out);
+        }
+        ExprKind::Handle { body, clauses } => {
+            collect_expr_used_effects(body, fn_effs, dt_effs, out);
+            for cl in clauses {
+                collect_expr_used_effects(&cl.body, fn_effs, dt_effs, out);
+            }
+        }
+        ExprKind::ActorSend { actor, args, .. } => {
+            collect_expr_used_effects(actor, fn_effs, dt_effs, out);
+            for a in args {
+                collect_expr_used_effects(a, fn_effs, dt_effs, out);
+            }
+        }
+        ExprKind::ActorAsk { actor, args, .. } => {
+            out.push(KRef::local("Suspend"));
+            collect_expr_used_effects(actor, fn_effs, dt_effs, out);
+            for a in args {
+                collect_expr_used_effects(a, fn_effs, dt_effs, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Summarize the external/taint effects and C imports used by a single module, for
+/// whole-program `(grant (via dep) ...)` verification and incremental check caching.
+pub fn summarize_module_capabilities(
+    art: &ModuleArtifact,
+    env_effects: &HashMap<KRef, (Option<String>, bool)>,
+    fn_effs: &HashMap<KRef, Vec<KRef>>,
+    dt_effs: &HashMap<KRef, Vec<KRef>>,
+    pkg_reg: &PackageRegistry,
+) -> (Vec<(String, Option<String>)>, Vec<(String, String)>) {
+    let mut raw_effs = Vec::new();
+    for f in &art.fns {
+        raw_effs.extend(f.effects.iter().copied());
+        collect_expr_used_effects(&f.body, fn_effs, dt_effs, &mut raw_effs);
+    }
+    for im in &art.imports_c {
+        raw_effs.extend(im.effects.iter().copied());
+    }
+    for dt in &art.dispatch_tables {
+        raw_effs.extend(dt.effects.iter().copied());
+    }
+    for ex in &art.exports_c {
+        collect_expr_used_effects(&ex.body, fn_effs, dt_effs, &mut raw_effs);
+    }
+    for t in &art.tests {
+        collect_expr_used_effects(&t.body, fn_effs, dt_effs, &mut raw_effs);
+    }
+    for a in &art.actors {
+        for h in &a.handlers {
+            raw_effs.extend(h.effects.iter().copied());
+            collect_expr_used_effects(&h.body, fn_effs, dt_effs, &mut raw_effs);
+        }
+    }
+
+    let mut ext_effs: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+    for er in raw_effs {
+        let info = env_effects.get(&er).cloned().or_else(|| {
+            if er.is_suspend() {
+                Some((None, false))
+            } else {
+                None
+            }
+        });
+        let (owner_pkg, is_taint) = info.unwrap_or((None, false));
+        let is_local_non_taint = !is_taint
+            && owner_pkg.is_some()
+            && owner_pkg.as_deref() == art.pkg_name.as_deref();
+        if !is_local_non_taint {
+            ext_effs.insert((er.name.to_string(), owner_pkg));
+        }
+    }
+
+    let rel_path = art
+        .pkg_name
+        .as_deref()
+        .and_then(|pn| pkg_reg.get(pn))
+        .and_then(|pkg| pkg.rel_path_of(Path::new(&art.mod_path)))
+        .unwrap_or_else(|| art.mod_path.clone());
+    let mut imp_cs: BTreeSet<(String, String)> = BTreeSet::new();
+    for im in &art.imports_c {
+        imp_cs.insert((rel_path.clone(), im.c_name.clone()));
+    }
+    (ext_effs.into_iter().collect(), imp_cs.into_iter().collect())
+}
+
+/// Verify transitive supply-chain `(grant (via dep) ...)` ceilings across every module in `arts`.
+pub fn verify_program_grants(
+    arts: &[ModuleArtifact],
+    pkg_reg: &PackageRegistry,
+) -> Result<(), String> {
+    let mut env_effects: HashMap<KRef, (Option<String>, bool)> = HashMap::new();
+    let mut fn_effs: HashMap<KRef, Vec<KRef>> = HashMap::new();
+    let mut dt_effs: HashMap<KRef, Vec<KRef>> = HashMap::new();
+    let mut present_pkgs: HashSet<&str> = HashSet::new();
+
+    for art in arts {
+        if let Some(ref pn) = art.pkg_name {
+            present_pkgs.insert(pn.as_str());
+        }
+        for e in &art.effects {
+            env_effects.insert(
+                KRef::qualified(&art.mod_path, &e.name),
+                (art.pkg_name.clone(), e.is_taint),
+            );
+        }
+        for f in &art.fns {
+            if !f.effects.is_empty() {
+                fn_effs.insert(KRef::qualified(&art.mod_path, &f.name), f.effects.clone());
+            }
+        }
+        for im in &art.imports_c {
+            if !im.effects.is_empty() {
+                fn_effs.insert(KRef::qualified(&art.mod_path, &im.name), im.effects.clone());
+            }
+        }
+        for dt in &art.dispatch_tables {
+            if !dt.effects.is_empty() {
+                dt_effs.insert(KRef::qualified(&art.mod_path, &dt.name), dt.effects.clone());
+            }
+        }
+    }
+
+    let mut caps_by_mod: Vec<(&str, &str, Vec<(String, Option<String>)>, Vec<(String, String)>)> =
+        Vec::new();
+    for art in arts {
+        let Some(ref pn) = art.pkg_name else {
+            continue;
+        };
+        let (effs, ics) =
+            summarize_module_capabilities(art, &env_effects, &fn_effs, &dt_effs, pkg_reg);
+        if !effs.is_empty() || !ics.is_empty() {
+            caps_by_mod.push((pn.as_str(), art.mod_path.as_str(), effs, ics));
+        }
+    }
+
+    verify_grant_summaries(&present_pkgs, &caps_by_mod, pkg_reg)
+}
+
+/// Shared verifier used by both `verify_program_grants` and cached `CheckSession::check_entry`.
+pub fn verify_grant_summaries(
+    present_pkgs: &HashSet<&str>,
+    caps_by_mod: &[(&str, &str, Vec<(String, Option<String>)>, Vec<(String, String)>)],
+    pkg_reg: &PackageRegistry,
+) -> Result<(), String> {
+    let mut sorted_pkgs: Vec<&str> = present_pkgs.iter().copied().collect();
+    sorted_pkgs.sort_unstable();
+    for pname in sorted_pkgs {
+        let Some(pkg) = pkg_reg.get(pname) else {
+            continue;
+        };
+        for g in &pkg.grants {
+            let cone = pkg_reg.transitive_cone(&g.via);
+            for (dep_pkg, mod_path, effs, ics) in caps_by_mod {
+                if !cone.contains(*dep_pkg) {
+                    continue;
+                }
+                if let Some(ref eff_ceiling) = g.effects {
+                    for (eff_name, owner_pkg) in effs {
+                        if !eff_ceiling.allows(eff_name, owner_pkg.as_deref()) {
+                            return Err(format!(
+                                "bedrock [package]: {}: package `{}` grants `(via {})` effects {:?}, which disallows effect `{}` used in dependency package `{}` ({})",
+                                g.loc, pname, g.via, eff_ceiling, eff_name, dep_pkg, mod_path
+                            ));
+                        }
+                    }
+                }
+                if let Some(ref ic_ceiling) = g.import_c {
+                    for (rel_path, c_sym) in ics {
+                        if !ic_ceiling.allows(rel_path, c_sym) {
+                            return Err(format!(
+                                "bedrock [package]: {}: package `{}` grants `(via {})` import-c {:?}, which disallows `(import-c ...)` of `{}` in dependency package `{}` ({})",
+                                g.loc, pname, g.via, ic_ceiling, c_sym, dep_pkg, rel_path
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_program_with_root_override_uncached(
+    entry_path: &Path,
+    expanded_root_src: Option<String>,
+    opts: &CheckOptions,
+    mut proof_store: Option<&mut ProofStore>,
+) -> Result<(String, Vec<ModuleArtifact>, CheckTimings), String> {
     let mut timings = CheckTimings::default();
     let t0 = Instant::now();
-    let (entry_mod_path, mods) = load_program_modules_with_root_override(
+    let mut overrides = HashMap::new();
+    if let Some(src) = expanded_root_src {
+        let canon = std::fs::canonicalize(entry_path).unwrap_or_else(|_| entry_path.to_path_buf());
+        overrides.insert(canon, src);
+    }
+    let (entry_mod_path, mods, pkg_reg) = load_program_modules_with_overrides_and_pkgs(
         entry_path,
-        expanded_root_src,
+        &overrides,
         opts.use_expand_cache,
     )?;
     timings.parse_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
+    let mut decls = DeclStore::default();
     let mut arts: Vec<ModuleArtifact> = Vec::with_capacity(mods.len());
     for m in &mods {
-        let art = check_module(m, &arts, opts, &mut timings)?;
+        let art = check_module_with_store(m, &decls, opts, &mut timings, proof_store.as_deref_mut())?;
+        timings.checked_modules += 1;
+        decls.add(&art);
         arts.push(art);
     }
+    verify_program_grants(&arts, &pkg_reg)?;
     Ok((entry_mod_path, arts, timings))
 }
 
@@ -187,15 +577,19 @@ pub fn check_program_full(
 ) -> Result<(String, Vec<ParsedModule>, Vec<ModuleArtifact>, CheckTimings), String> {
     let mut timings = CheckTimings::default();
     let t0 = Instant::now();
-    let (entry_mod_path, mods) =
-        load_program_modules_with_overrides(entry_path, overrides, opts.use_expand_cache)?;
+    let (entry_mod_path, mods, pkg_reg) =
+        load_program_modules_with_overrides_and_pkgs(entry_path, overrides, opts.use_expand_cache)?;
     timings.parse_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
+    let mut decls = DeclStore::default();
     let mut arts: Vec<ModuleArtifact> = Vec::with_capacity(mods.len());
     for m in &mods {
-        let art = check_module_with_store(m, &arts, opts, &mut timings, proof_store.as_deref_mut())?;
+        let art = check_module_with_store(m, &decls, opts, &mut timings, proof_store.as_deref_mut())?;
+        timings.checked_modules += 1;
+        decls.add(&art);
         arts.push(art);
     }
+    verify_program_grants(&arts, &pkg_reg)?;
     Ok((entry_mod_path, mods, arts, timings))
 }
 
@@ -1133,6 +1527,458 @@ mod tests {
 "#,
             )
             .expect_err("mutating aliased #:mut view inside if must invalidate cached field_ix");
+            assert!(err.contains("obligation refuted"), "got: {}", err);
+        });
+    }
+
+    fn check_src_with_timings(
+        src: &str,
+    ) -> Result<(String, Vec<super::ast::ModuleArtifact>, super::CheckTimings), String> {
+        let opts = CheckOptions {
+            proof_cache_dir: None,
+            use_expand_cache: false,
+            checked_mode: false,
+            rlimit: 5_000_000,
+        };
+        super::check_program_with_root_override(
+            Path::new("/tmp/bedrock_test_proof_ergonomics.rkt"),
+            Some(src.to_string()),
+            &opts,
+        )
+    }
+
+    #[test]
+    fn test_var_ssa_and_loop_inference_positive() {
+        run_with_stack(|| {
+            let src = r#"#lang bedrock
+
+;; 1. Zero-annotation while loop over unsigned `var` (zero manual snapshots or invariants!)
+(define-fn (while-sum-u64 [buf : (Ref (Slice u8 n))] [n : u64]) -> u64
+  (var [i : u64 0]
+       [acc : u64 0])
+  (while (< i n)
+    (set! acc (+ acc (zext u64 (slice-ref buf i))))
+    (set! i (+ i 1)))
+  acc)
+
+;; 2. Post-while exit invariant + negated guard propagation: i == n after loop!
+(define-fn (while-exit-eq-n [n : u64]) -> u64
+  #:ensures (= result n)
+  (var [i : u64 0])
+  (while (< i n)
+    (set! i (+ i 1)))
+  i)
+
+;; 3. while with break: surviving loop invariant (<= i n) propagates past break!
+(define-fn (while-find-zero [buf : (Ref (Slice u8 n))] [n : u64]) -> u64
+  #:ensures (<= result n)
+  (var [i : u64 0])
+  (while (< i n)
+    (if (= (slice-ref buf i) (trunc u8 0))
+        (break)
+        (set! i (+ i 1))))
+  i)
+
+;; 4. Filter/compact while loop: w <= i <= n inferred automatically with branch phi!
+(define-fn (while-compact [src : (Ref (Slice u8 n))] [dst : (Mut (Slice u8 n))] [n : u64]) -> u64
+  #:ensures (<= result n)
+  (var [i : u64 0]
+       [w : u64 0])
+  (while (< i n)
+    (let ([b (slice-ref src i)])
+      (if (!= b (trunc u8 0))
+          (begin
+            (slice-set! dst w b)
+            (set! w (+ w 1)))
+          (void)))
+    (set! i (+ i 1)))
+  w)
+
+;; 5. Signed while loop counter: (>= i 0) and (<= i lim) inferred automatically!
+(define-fn (signed-while-array [a : (Ref (Array u64 16))] [lim : i64]) -> u64
+  #:requires (and (>= lim 0) (<= lim 16))
+  (var [i : i64 0]
+       [sum : u64 0])
+  (while (< i lim)
+    (set! sum (+ sum (array-ref a i)))
+    (set! i (+ i 1)))
+  sum)
+
+;; 6. Signed explicit loop counter: (>= i 0) and (<= i lim) inferred!
+(define-fn (signed-loop-counter [lim : i64]) -> i64
+  #:requires (>= lim 0)
+  #:ensures (and (>= result 0) (= result lim))
+  (loop ([i : i64 0])
+    (if (< i lim)
+        (recur (+ i 1))
+        i)))
+
+;; 7. Partial #:invariant supplemented by Houdini!
+;;    User only writes (<= w i); Houdini infers (<= i n) too!
+(define-fn (partial-inv-compact [src : (Ref (Slice u8 n))] [dst : (Mut (Slice u8 n))] [n : u64]) -> u64
+  #:ensures (<= result n)
+  (loop ([i : u64 0] [w : u64 0])
+    #:invariant (<= w i)
+    (if (< i n)
+        (let ([b (slice-ref src i)])
+          (if (!= b (trunc u8 0))
+              (begin
+                (slice-set! dst w b)
+                (recur (+ i 1) (+ w 1)))
+              (recur (+ i 1) w)))
+        w)))
+
+;; 8. Relaxed guard bounds: (>= (- n i) 4) and (<= i (- n 4)) with stride +4
+(define-fn (while-stride4-slack [buf : (Ref (Slice u8 n))] [n : u64]) -> u64
+  #:ensures (<= result n)
+  (var [i : u64 0] [acc : u64 0])
+  (while (and (<= i n) (>= (- n i) 4))
+    (set! acc (+ acc (zext u64 (load-le u32 buf i))))
+    (set! i (+ i 4)))
+  i)
+
+(define-fn (while-stride4-sub [buf : (Ref (Slice u8 n))] [n : u64]) -> u64
+  #:requires (>= n 4)
+  #:ensures (<= result n)
+  (var [i : u64 0])
+  (while (<= i (- n 4))
+    (let ([_ (load-le u32 buf i)]) (void))
+    (set! i (+ i 4)))
+  i)
+
+;; 9. Snapshot preservation across mutation (old SSA symbol facts never dropped!)
+(define-fn (var-snapshot-ok [buf : (Ref (Slice u8 n))] [n : u64]) -> u8
+  (var [i : u64 0])
+  (if (< i n)
+      (let ([old i])
+        (set! i 999)
+        (slice-ref buf old))
+      (trunc u8 0)))
+
+;; 10. swap! preserves bounds across tracked vars, if-join min pattern, Never early exit,
+;;     let-scoped mutation propagation, signed MIN/-1 and signed checked arithmetic in Tier-1!
+(define-fn (var-swap-and-phi [buf : (Ref (Slice u8 n))] [n : u64] [a : u64] [b : u64]) -> u8
+  #:requires (and (< a n) (< b n))
+  (var [x : u64 a] [y : u64 b])
+  (swap! x y)
+  (var [m : u64 0])
+  (if (< x y)
+      (set! m x)
+      (set! m y))
+  (let ([_ (slice-ref buf m)]) (void))
+  (var [k : u64 0])
+  (if (>= k n) (return (trunc u8 0)) (void))
+  (slice-ref buf k))
+
+(define-fn (signed-arith-tier1 [a : i32] [b : i32]) -> i32
+  #:requires (and (>= a 0) (<= a 1000) (>= b 1) (<= b 1000))
+  #:ensures (and (>= result 0) (<= result 2000))
+  (let* ([s (+! a b)]
+         [d (-! s a)]
+         [q (/ s b)])
+    (let ([_ q])
+      (+! a d))))
+"#;
+            let (_mp, _arts, timings) =
+                check_src_with_timings(src).expect("all positive proof ergonomics cases must prove");
+            assert_eq!(
+                timings.smt_stats.tier3_z3_calls, 0,
+                "expected ALL positive proof ergonomics obligations to discharge in Tier-1 (got {} Z3 calls out of {} total)",
+                timings.smt_stats.tier3_z3_calls, timings.smt_stats.total
+            );
+            assert!(
+                timings.smt_stats.tier1_proven >= 20,
+                "expected >= 20 Tier-1 proven obligations, got {}",
+                timings.smt_stats.tier1_proven
+            );
+        });
+    }
+
+    #[test]
+    fn test_var_ssa_and_loop_inference_negative_soundness() {
+        run_with_stack(|| {
+            // 1. Shadowing outer var inside loop MUST NOT produce unsound invariant!
+            let err = check_src(
+                r#"#lang bedrock
+(define-fn (bad-loop-shadow [buf : (Ref (Slice u8 n))] [n : u64]) -> u8
+  (loop ([i : u64 0])
+    (if (< i 100)
+        (let ([n : u64 200])
+          (recur (+ i 1)))
+        (slice-ref buf i))))
+"#,
+            )
+            .expect_err("shadowing outer n inside loop must not produce unsound invariant");
+            assert!(err.contains("obligation refuted"), "got: {}", err);
+
+            // 2. Contradictory shadow of outer var inside loop MUST NOT trigger UNSAT!
+            let err = check_src(
+                r#"#lang bedrock
+(define-fn (bad-loop-shadow-unsat [buf : (Ref (Slice u8 n))] [n : u64]) -> u8
+  #:requires (>= n 10)
+  (loop ([i : u64 0])
+    (if (< i 100)
+        (let ([n : u64 0])
+          (recur (+ i 1)))
+        (slice-ref buf i))))
+"#,
+            )
+            .expect_err("contradictory shadow of outer n must not make Houdini see UNSAT");
+            assert!(err.contains("obligation refuted"), "got: {}", err);
+
+            // 3. Duplicate local shadow inside sequential let* in loop MUST NOT trigger UNSAT!
+            let err = check_src(
+                r#"#lang bedrock
+(define-fn (bad-loop-rebind-unsat [buf : (Ref (Slice u8 n))] [n : u64]) -> u8
+  (loop ([i : u64 0])
+    (if (< i 100)
+        (let* ([t (+ i 1)]
+               [t (+ t 1)])
+          (recur t))
+        (slice-ref buf i))))
+"#,
+            )
+            .expect_err("duplicate local shadow inside loop let* must not trigger UNSAT");
+            assert!(err.contains("obligation refuted"), "got: {}", err);
+
+            // 4. var TOCTOU still refuted
+            let err = check_src(
+                r#"#lang bedrock
+(define-fn (bad-toctou [s : (Ref (Slice u8 n))] [n : u64]) -> u8
+  (var [i : u64 0])
+  (if (< i n)
+      (begin
+        (set! i 999)
+        (slice-ref s i))
+      (trunc u8 0)))
+"#,
+            )
+            .expect_err("var TOCTOU must still refute");
+            assert!(err.contains("obligation refuted"), "got: {}", err);
+
+            // 5. var inside surface contract still rejected by elaborate
+            let err = check_src(
+                r#"#lang bedrock
+(define-fn (bad-var-contract) -> u64
+  (var [x : u64 5])
+  (assert (= x 5))
+  x)
+"#,
+            )
+            .expect_err("var inside surface assert must still be rejected");
+            assert!(
+                err.contains("mutable variable `x` cannot appear in an index expression or contract"),
+                "got: {}",
+                err
+            );
+
+            // 6. Condition-mutation TOCTOU in `if` + `and` refuted!
+            let err = check_src(
+                r#"#lang bedrock
+(define-fn (bad-cond-mut [s : (Ref (Slice u8 n))] [n : u64]) -> u8
+  (var [i : u64 0])
+  (if (and (< i n) (begin (set! i 999) #t))
+      (slice-ref s i)
+      (trunc u8 0)))
+"#,
+            )
+            .expect_err("condition-mutation TOCTOU must refute");
+            assert!(err.contains("obligation refuted"), "got: {}", err);
+
+            // 7. Surviving branch mutating var after Never branch MUST NOT re-apply negated cond to new SSA!
+            let err = check_src(
+                r#"#lang bedrock
+(define-fn (bad-never-branch-mut [n : u64]) -> u64
+  #:ensures (>= result n)
+  (var [i : u64 10])
+  (if (< i n)
+      (return n)
+      (set! i 0))
+  i)
+"#,
+            )
+            .expect_err("mutating var in surviving branch after Never must not assert cond on new value");
+            assert!(err.contains("obligation refuted"), "got: {}", err);
+
+            // 8. Break after violating invariant MUST NOT assume invariant after loop!
+            let err = check_src(
+                r#"#lang bedrock
+(define-fn (bad-break-mut [n : u64] [flag : bool]) -> u64
+  #:ensures (<= result n)
+  (var [i : u64 0])
+  (while (< i n)
+    (if flag
+        (begin (set! i 999) (break))
+        (set! i (+ i 1))))
+  i)
+"#,
+            )
+            .expect_err("break after set! i 999 must not assume i <= n after loop");
+            assert!(err.contains("obligation refuted"), "got: {}", err);
+
+            // 9. Break inside shadowing let MUST NOT fool break invariant check!
+            let err = check_src(
+                r#"#lang bedrock
+(define-fn (bad-break-shadow [n : u64] [flag : bool]) -> u64
+  #:ensures (<= result n)
+  (var [i : u64 0])
+  (while (< i n)
+    (if flag
+        (let ([n : u64 999])
+          (set! i n)
+          (break))
+        (set! i (+ i 1))))
+  i)
+"#,
+            )
+            .expect_err("break inside shadowed n must not fool break invariant check");
+            assert!(err.contains("obligation refuted"), "got: {}", err);
+
+            // 10. Pointer-escaped var (`mut-as-ptr`) MUST NOT retain stale SSA value!
+            let err = check_src(
+                r#"#lang bedrock
+(require bedrock/unsafe)
+(define-fn (bad-escaped-ptr [buf : (Ref (Slice u8 n))] [n : u64]) -> u8
+  #:requires (> n 0)
+  (var [i : u64 0])
+  (unsafe
+    (let ([p (mut-as-ptr i)])
+      (ptr-write! p 999)))
+  (slice-ref buf i))
+"#,
+            )
+            .expect_err("mut-as-ptr escaped var must not keep stale SSA value");
+            assert!(err.contains("obligation refuted"), "got: {}", err);
+
+            // 10b. Escaped var stays escaped even after a later pure `set!` -> `mut-as-ptr` -> read!
+            let err = check_src(
+                r#"#lang bedrock
+(require bedrock/unsafe)
+(define-fn (bad-escaped-ptr-direct [buf : (Ref (Slice u8 n))] [n : u64]) -> u8
+  #:requires (> n 0)
+  (var [i : u64 0])
+  (let ([p (unsafe (mut-as-ptr i))])
+    (set! i 0)
+    (unsafe (ptr-write! p 999))
+    (slice-ref buf i)))
+"#,
+            )
+            .expect_err("escaped var must not re-enable SSA after mut-as-ptr");
+            assert!(err.contains("obligation refuted"), "got: {}", err);
+
+            // 11. Mut parameter call on var MUST havoc SSA!
+            let err = check_src(
+                r#"#lang bedrock
+(define-fn (clobber-u64 [x : (Mut u64)]) -> Unit (mut-set! x 999))
+(define-fn (bad-mut-call [buf : (Ref (Slice u8 n))] [n : u64]) -> u8
+  #:requires (> n 0)
+  (var [i : u64 0])
+  (clobber-u64 i)
+  (slice-ref buf i))
+"#,
+            )
+            .expect_err("Mut call on var must havoc SSA");
+            assert!(err.contains("obligation refuted"), "got: {}", err);
+
+            // 12. Unsigned wraparound in while guard MUST still refute!
+            let err = check_src(
+                r#"#lang bedrock
+(define-fn (bad-while-wrap [buf : (Ref (Slice u8 n))] [n : u64]) -> u8
+  (var [i : u64 0])
+  (while (<= (+ i 4) n)
+    (let ([_ (load-le u32 buf i)]) (void))
+    (set! i (+ i 4)))
+  (trunc u8 0))
+"#,
+            )
+            .expect_err("wrapping (+ i 4) <= n while guard must still refute");
+            assert!(err.contains("obligation refuted"), "got: {}", err);
+
+            // 13. Parallel let order: earlier init mutating var affects later init!
+            let err = check_src(
+                r#"#lang bedrock
+(define-fn (bad-parallel-let-order [buf : (Ref (Slice u8 n))] [n : u64]) -> u8
+  #:requires (> n 0)
+  (var [i : u64 0])
+  (let ([a (begin (set! i 999) (trunc u64 0))]
+        [b i])
+    (let ([_ a])
+      (slice-ref buf b))))
+"#,
+            )
+            .expect_err("parallel let earlier init mutating var must be seen by later init");
+            assert!(err.contains("obligation refuted"), "got: {}", err);
+
+            // 14. Signed loop counter starting from unconstrained signed var MUST NOT infer (>= i 0)!
+            let err = check_src(
+                r#"#lang bedrock
+(define-fn (bad-signed-start [a : (Ref (Array u64 16))] [start : i64]) -> u64
+  (var [i : i64 start] [sum : u64 0])
+  (while (< i 16)
+    (set! sum (+ sum (array-ref a i)))
+    (set! i (+ i 1)))
+  sum)
+"#,
+            )
+            .expect_err("signed counter starting from arbitrary start must refute non-negative bound");
+            assert!(err.contains("obligation refuted"), "got: {}", err);
+
+            // 15. Sequential let*/var init mutating outer var before shadowing it MUST NOT leave stale outer SSA!
+            let err = check_src(
+                r#"#lang bedrock
+(define-fn (bad-shadow-init-mut [buf : (Ref (Slice u8 n))] [n : u64]) -> u8
+  #:requires (> n 0)
+  (var [i : u64 0])
+  (let* ([i (begin (set! i 999) (trunc u64 1))])
+    (let ([_ i]) (void)))
+  (slice-ref buf i))
+"#,
+            )
+            .expect_err("let* init mutating outer var before shadowing must havoc outer var");
+            assert!(err.contains("obligation refuted"), "got: {}", err);
+
+            // 16. for-index mutating outer var MUST havoc it inside and after the loop!
+            let err = check_src(
+                r#"#lang bedrock
+(define-fn (bad-for-index-mut [buf : (Ref (Slice u8 n))] [n : u64]) -> u8
+  #:requires (> n 0)
+  (var [i : u64 0])
+  (for-index ([k 4])
+    (let ([_ k])
+      (set! i 999)))
+  (slice-ref buf i))
+"#,
+            )
+            .expect_err("for-index mutating outer var must havoc it after loop");
+            assert!(err.contains("obligation refuted"), "got: {}", err);
+
+            // 17. defer cleanup mutating outer var MUST havoc it after defer!
+            let err = check_src(
+                r#"#lang bedrock
+(define-fn (bad-defer-cleanup-mut [buf : (Ref (Slice u8 n))] [n : u64]) -> u8
+  #:requires (> n 0)
+  (var [i : u64 0])
+  (defer (set! i 999)
+    (void))
+  (slice-ref buf i))
+"#,
+            )
+            .expect_err("defer cleanup mutating outer var must havoc it after defer");
+            assert!(err.contains("obligation refuted"), "got: {}", err);
+
+            // 18. Effect handler mutating outer var MUST havoc it after perform / handle!
+            let err = check_src(
+                r#"#lang bedrock
+(define-effect (Ping) -> Unit #:call)
+(define-fn (bad-handle-mut [buf : (Ref (Slice u8 n))] [n : u64]) -> u8
+  #:requires (> n 0)
+  (var [i : u64 0])
+  (handle (perform Ping)
+    [(Ping) (set! i 999)])
+  (slice-ref buf i))
+"#,
+            )
+            .expect_err("handle clause mutating outer var must havoc it");
             assert!(err.contains("obligation refuted"), "got: {}", err);
         });
     }

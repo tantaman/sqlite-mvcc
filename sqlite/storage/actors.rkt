@@ -167,7 +167,6 @@
                         [from-k   : i64]
                         [to-k     : i64]
                         [delta    : i64]) -> bool
-    #:effects (Suspend)
     (let ([snap (ask! (field self commit) BeginSnapshot)])
       (let ([tx (tx-begin-from-snapshot (field self conn-id) snap #f)])
         (yield)
@@ -209,7 +208,6 @@
                          [read-k   : i64]
                          [write-k  : i64]
                          [delta    : i64]) -> bool
-    #:effects (Suspend)
     (let ([snap (ask! (field self commit) BeginSnapshot)])
       (let ([tx (tx-begin-from-snapshot (field self conn-id) snap #f)])
         (yield)
@@ -248,7 +246,6 @@
                            [hi       : i64]
                            [ins-key  : i64]
                            [ins-val  : Bytes]) -> bool
-    #:effects (Suspend)
     (let ([snap (ask! (field self commit) BeginSnapshot)])
       (let ([tx (tx-begin-from-snapshot (field self conn-id) snap #f)])
         (yield)
@@ -276,7 +273,6 @@
   ;; Execute a pure read-only range scan 100% LOCALLY on own `(Shared DbRoot)` with
   ;; ZERO `Track` / `TrackRange` overhead and ZERO `DbCommitActor` calls at commit!
   (on (RunLocalReadOnly [table-id : u32] [lo : i64] [hi : i64]) -> u64
-    #:effects (Suspend)
     (let ([snap (ask! (field self commit) BeginSnapshot)])
       (let ([tx  (tx-begin-from-snapshot (field self conn-id) snap #t)]
             [acc (CountAcc 0)])
@@ -291,7 +287,6 @@
   ;; Execute a pure read-only point read 100% LOCALLY on own `(Shared DbRoot)` (arbitrary-size Bytes)
   ;; with ZERO `Track` overhead and ZERO `DbCommitActor` calls at commit!
   (on (RunLocalReadPoint [table-id : u32] [key : i64]) -> OptBytes
-    #:effects (Suspend)
     (let ([snap (ask! (field self commit) BeginSnapshot)])
       (yield)
       (db-root-get-untracked snap table-id key))))

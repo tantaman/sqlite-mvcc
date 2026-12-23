@@ -335,6 +335,10 @@
       [(e-prim _ _ args _ _) (for/fold ([m h]) ([a (in-list args)]) (walk a m))]
       [(e-lambda _ body _ _ _) (walk body h)]
       [(e-struct-make _ _ fs _ _) (for/fold ([m h]) ([f (in-list fs)]) (walk f m))]
+      [(e-destruct-struct _ _ _ _ tgt body drops _ _)
+       (define h1 (walk tgt h))
+       (define h2 (for/fold ([m h1]) ([d (in-list drops)]) (hash-set m (k-drop-var-name d) #t)))
+       (walk body h2)]
       [(e-cunion-make _ _ _ v _ _) (walk v h)]
       [(e-field t _ _ _) (walk t h)]
       [(e-set-field t _ v _ _ _) (walk v (walk t h))]
@@ -433,6 +437,9 @@
        (and (not (member sym (map k-param-name params)))
             (walk body #t))]
       [(e-struct-make _ _ fs _ _) (for/or ([f (in-list fs)]) (walk f #t))]
+      [(e-destruct-struct _ _ fields _ tgt body _ _ _)
+       (or (walk tgt #t)
+           (and (not (memq sym fields)) (walk body in-consume?)))]
       [(e-cunion-make _ _ _ v _ _) (walk v #t)]
       [(e-field t _ _ _) (walk t #f)]
       [(e-set-field t _ v _ _ _) (or (walk t #f) (walk v #t))]
@@ -486,8 +493,14 @@
       [_ #f]))
   (walk e #t))
 
+(define (ty-has-borrow? ty)
+  (cond
+    [(or (t-ref? ty) (t-mut? ty)) #t]
+    [(t-union? ty) (for/or ([a (in-list (t-union-type-args ty))]) (ty-has-borrow? a))]
+    [else #f]))
+
 ;; Emit function body with parameter mode bindings and optional param drops.
-(define (emit-fn-body params body ectx #:fn-name [fn-name #f])
+(define (emit-fn-body params body ectx #:fn-name [fn-name #f] #:ret-type [ret-type #f])
   (define raw-pids (map (lambda (p) (fresh-id (k-param-name p))) params))
   (define-values (bind-clauses lenv local-pids)
     (for/fold ([clauses '()] [env empty-lex-env] [lids '()])
@@ -528,7 +541,10 @@
        lid)))
 
   (define body-stx (emit-expr body lenv ectx))
-  (define ret-stx #`(br:copy-if-plain (br:read-val #,body-stx)))
+  (define ret-stx
+    (if (and ret-type (ty-has-borrow? ret-type))
+        body-stx
+        #`(br:copy-if-plain (br:read-val #,body-stx))))
   (define wrapped-body
     (let ([core
            (if (null? auto-drop-ids)
@@ -548,7 +564,7 @@
   (define fname (d-fn-name f))
   (define fid (top-id ectx fname))
   (define-values (raw-pids body-stx)
-    (emit-fn-body (d-fn-params f) (d-fn-body f) ectx #:fn-name fname))
+    (emit-fn-body (d-fn-params f) (d-fn-body f) ectx #:fn-name fname #:ret-type (d-fn-ret-type f)))
   (opaque-define fid raw-pids
                  #`(begin (br:note-reach! #,(reach-key ectx fname))
                           #,body-stx)))
@@ -668,7 +684,9 @@
   (define arg-ty (expr-ty arg))
   (case mode
     [(owned)
-     #`(br:copy-if-plain (br:read-val #,(emit-expr arg lenv ectx)))]
+     (if (and arg-ty (ty-has-borrow? arg-ty))
+         (emit-expr arg lenv ectx)
+         #`(br:copy-if-plain (br:read-val #,(emit-expr arg lenv ectx))))]
     [(ref)
      (if (t-slice? arg-ty)
          (emit-expr arg lenv ectx)
@@ -750,6 +768,32 @@
       val))
 
 (define (emit-expr e lenv ectx)
+  (define ety (expr-ty e))
+  (cond
+    [(and (t-mut? ety)
+          (or (e-var? e)
+              (e-field? e)
+              (and (e-prim? e) (memq (e-prim-op e) '(box-deref in-deref)))))
+     (emit-arg (match e
+                 [(e-var n r _ l) (e-var n r (t-mut-elem ety) l)]
+                 [(e-field t fn _ l) (e-field t fn (t-mut-elem ety) l)]
+                 [(e-prim op ta as _ l) (e-prim op ta as (t-mut-elem ety) l)])
+               'mut lenv ectx)]
+    [(and (t-ref? ety)
+          (or (e-var? e)
+              (e-field? e)
+              (e-static-ref? e)
+              (and (e-prim? e) (memq (e-prim-op e) '(box-deref shared-deref in-deref)))))
+     (emit-arg (match e
+                 [(e-var n r _ l) (e-var n r (t-ref-elem ety) l)]
+                 [(e-field t fn _ l) (e-field t fn (t-ref-elem ety) l)]
+                 [(e-static-ref gr _ l) (e-static-ref gr (t-ref-elem ety) l)]
+                 [(e-prim op ta as _ l) (e-prim op ta as (t-ref-elem ety) l)])
+               'ref lenv ectx)]
+    [else
+     (emit-expr-core e lenv ectx)]))
+
+(define (emit-expr-core e lenv ectx)
   (match e
     [(e-var name ref _ _)
      (cond
@@ -869,6 +913,34 @@
                              #,(quote-datum (k-ref-name sref))
                              #,@arg-stxs))]
 
+    [(e-destruct-struct _ _ fields field-types target body drops _ _)
+     (define s-id (fresh-id 'dstruct))
+     (define vals-id (fresh-id 'dvals))
+     (define-values (bind-clauses body-env)
+       (for/fold ([clauses '()] [env lenv])
+                 ([f (in-list fields)]
+                  [i (in-naturals)])
+         (define fty (if (< i (length field-types)) (list-ref field-types i) #f))
+         (define fid (fresh-id f))
+         (values (cons #`[#,fid (br:copy-if-plain (vector-ref #,vals-id #,(quote-datum i)))] clauses)
+                 (lex-bind env f fid #:mut? #f #:ty fty))))
+     (define body-stx (emit-expr body body-env ectx))
+     (define wrapped-body
+       (if (null? drops)
+           body-stx
+           (let ([drop-exprs
+                  (for/list ([d (in-list drops)])
+                    (define nm (k-drop-var-name d))
+                    (define vid (or (hash-ref (lex-env-vars body-env) nm #f)
+                                    (top-id ectx nm)))
+                    #`(br:drop-local! #,vid))])
+             #`(br:with-cleanup (lambda () #,@drop-exprs)
+                                (lambda () #,body-stx)))))
+     #`(let* ([#,s-id (br:read-val #,(emit-expr target lenv ectx))]
+              [#,vals-id (br:struct-values #,s-id)]
+              #,@(reverse bind-clauses))
+         #,wrapped-body)]
+
     [(e-cunion-make sref _ fname val-expr _ _)
      (define v-stx (emit-arg val-expr 'owned lenv ectx))
      (if (local-ref? sref ectx)
@@ -914,12 +986,32 @@
                       #,(emit-expr val lenv ectx))]
 
     [(e-union-make uref _ tag field-exprs _ _)
-     (define arg-stxs (map (lambda (a) (emit-arg a 'owned lenv ectx)) field-exprs))
-     (if (local-ref? uref ectx)
-         #`(#,(top-id ectx tag) #,@arg-stxs)
-         #`(br:call-imported #,(quote-datum (k-ref-mod-path uref))
-                             #,(quote-datum tag)
-                             #,@arg-stxs))]
+     (define has-borrow?
+       (for/or ([a (in-list field-exprs)])
+         (ty-has-borrow? (expr-ty a))))
+     (define arg-stxs
+       (map (lambda (a)
+              (if (ty-has-borrow? (expr-ty a))
+                  (emit-expr a lenv ectx)
+                  (emit-arg a 'owned lenv ectx)))
+            field-exprs))
+     (cond
+       [has-borrow?
+        (define fnames
+          (for/list ([i (in-range (length field-exprs))])
+            (string->symbol (format "f~a" i))))
+        #`(br:union #,(quote-datum (k-ref-name uref))
+                    #,(quote-datum tag)
+                    #,(quote-datum fnames)
+                    (vector #,@arg-stxs)
+                    #f
+                    #f)]
+       [(local-ref? uref ectx)
+        #`(#,(top-id ectx tag) #,@arg-stxs)]
+       [else
+        #`(br:call-imported #,(quote-datum (k-ref-mod-path uref))
+                            #,(quote-datum tag)
+                            #,@arg-stxs)])]
 
     [(e-match target target-mode arms _ _)
      (emit-match target target-mode arms lenv ectx)]
@@ -1097,10 +1189,21 @@
           (define init-e (caddr b))
           (define bid (fresh-id bname))
           (define init-stx
-            (if is-var?
-                #`(br:make-mut #,(emit-expr init-e cur-env ectx))
-                #`(br:copy-if-plain (br:read-val #,(emit-expr init-e cur-env ectx)))))
-          (define next-env (lex-bind cur-env bname bid #:mut? is-var? #:ty bty))
+            (cond
+              [is-var? #`(br:make-mut #,(emit-expr init-e cur-env ectx))]
+              [(ty-has-borrow? bty) (emit-expr init-e cur-env ectx)]
+              [else #`(br:copy-if-plain (br:read-val #,(emit-expr init-e cur-env ectx)))]))
+          (define bind-mut?
+            (cond
+              [is-var? #t]
+              [(t-mut? bty) (not (t-slice? (t-mut-elem bty)))]
+              [else #f]))
+          (define bind-ty
+            (cond
+              [(t-mut? bty) (t-mut-elem bty)]
+              [(t-ref? bty) (t-ref-elem bty)]
+              [else bty]))
+          (define next-env (lex-bind cur-env bname bid #:mut? bind-mut? #:ty bind-ty))
           ;; If shadowing occurs within same let*, attach drop to the last occurrence
           ;; or decrement count if multiple drops exist for the same name.
           (define rem-same (count (lambda (x) (eq? (car x) bname)) (cdr bs)))
@@ -1123,7 +1226,14 @@
          [(null? bs)
           (define body-env
             (for/fold ([env outer-env]) ([ab (in-list (reverse acc-binds))])
-              (lex-bind env (car ab) (cadr ab) #:mut? #f #:ty (caddr ab))))
+              (define bty (caddr ab))
+              (define bmut? (and (t-mut? bty) (not (t-slice? (t-mut-elem bty)))))
+              (define inner-ty
+                (cond
+                  [(t-mut? bty) (t-mut-elem bty)]
+                  [(t-ref? bty) (t-ref-elem bty)]
+                  [else bty]))
+              (lex-bind env (car ab) (cadr ab) #:mut? bmut? #:ty inner-ty)))
           (wrap-extra-drops (emit-expr body body-env ectx) body-env)]
          [else
           (define b (car bs))
@@ -1131,7 +1241,10 @@
           (define bty (or (cadr b) (expr-ty (caddr b))))
           (define init-e (caddr b))
           (define tid (fresh-id bname))
-          (define init-stx #`(br:copy-if-plain (br:read-val #,(emit-expr init-e outer-env ectx))))
+          (define init-stx
+            (if (ty-has-borrow? bty)
+                (emit-expr init-e outer-env ectx)
+                #`(br:copy-if-plain (br:read-val #,(emit-expr init-e outer-env ectx)))))
           (define cnt (hash-ref counts bname 0))
           (define drop-this? (> cnt 0))
           (define next-counts (if drop-this? (hash-set counts bname (- cnt 1)) counts))
@@ -1675,19 +1788,37 @@
           (define vid (fresh-id v))
           (define idx-stx (quote-datum i))
           (define init-stx
-            (case mode
-              [(mut)
-               (define nv-id (fresh-id 'nv))
-               #`(br:mut (lambda () (vector-ref #,vals-id #,idx-stx))
-                         (lambda (#,nv-id)
-                           (vector-set! #,vals-id #,idx-stx
-                                        (br:copy-if-plain (br:read-val #,nv-id)))))]
-              [(ref)
+            (cond
+              [(t-mut? vty)
+               #`(vector-ref #,vals-id #,idx-stx)]
+              [(t-ref? vty)
+               #`(vector-ref #,vals-id #,idx-stx)]
+              [(and vty (ty-has-borrow? vty))
                #`(vector-ref #,vals-id #,idx-stx)]
               [else
-               #`(br:copy-if-plain (vector-ref #,vals-id #,idx-stx))]))
+               (case mode
+                 [(mut)
+                  (define nv-id (fresh-id 'nv))
+                  #`(br:mut (lambda () (vector-ref #,vals-id #,idx-stx))
+                            (lambda (#,nv-id)
+                              (vector-set! #,vals-id #,idx-stx
+                                           (br:copy-if-plain (br:read-val #,nv-id)))))]
+                 [(ref)
+                  #`(vector-ref #,vals-id #,idx-stx)]
+                 [else
+                  #`(br:copy-if-plain (vector-ref #,vals-id #,idx-stx))])]))
+          (define bind-mut?
+            (cond
+              [(t-mut? vty) (and (not (eq? target-mode 'ref)) (not (t-slice? (t-mut-elem vty))))]
+              [(t-ref? vty) #f]
+              [else (eq? mode 'mut)]))
+          (define bind-ty
+            (cond
+              [(t-mut? vty) (t-mut-elem vty)]
+              [(t-ref? vty) (t-ref-elem vty)]
+              [else vty]))
           (values (cons #`[#,vid #,init-stx] clauses)
-                  (lex-bind env v vid #:mut? (eq? mode 'mut) #:ty vty))))
+                  (lex-bind env v vid #:mut? bind-mut? #:ty bind-ty))))
 
       (define body-stx (emit-expr arm-body arm-env ectx))
       (define wrapped-body
@@ -1843,7 +1974,10 @@
                  #`(br:drop-local! #,vid))])
           #`(br:with-cleanup (lambda () #,@drop-exprs)
                              (lambda () #,raw-body-stx)))))
-  (define ret-stx #`(br:copy-if-plain (br:read-val #,body-stx)))
+  (define ret-stx
+    (if (ty-has-borrow? (expr-ty body))
+        body-stx
+        #`(br:copy-if-plain (br:read-val #,body-stx))))
   (define cont-stx
     #`(br:make-closure
        (lambda (#,@raw-pids)
