@@ -790,6 +790,34 @@ fn std_sys_zero_racket_and_test_sys() {
                       (and (= d 0)
                            (and (= (slice-ref outs 0) (trunc u8 20))
                                 (= (slice-ref outs 1) (trunc u8 30))))))))))))
+
+(define-test test-with-sys-and-fs-write-atomic
+  (let ([fs (mem-file-new)])
+    (let-view ([(p plen) (slice-lit "/a.txt")]
+               [(b1 b1len) (slice-lit "hi")]
+               [(b2 b2len) (slice-lit "ignored")])
+      (let ([ok-anon
+             (with-sys ([#:mem-file] [#:clock-nanos 0])
+               (handle (begin (fs-write-atomic! p plen b1 b1len)
+                              (= (perform ClockNanos) 0))
+                 [(IoError) #f]))]
+            [ok-named
+             (with-sys ([#:mem-file fs] [#:clock-nanos 42])
+               (handle (begin (fs-write-atomic! p plen b1 b1len)
+                              (= (perform ClockNanos) 42))
+                 [(IoError) #f]))])
+        (mem-file-set-fail-on-fsync! fs #t)
+        (let ([ok-fault
+               (with-sys ([#:mem-file fs] [#:clock-nanos 99])
+                 (handle (begin (fs-write-atomic! p plen b2 b2len) #f)
+                   [(IoError) #t]))])
+          (and ok-anon
+               ok-named
+               ok-fault
+               (= (mem-file-size fs) 2)
+               (= (mem-file-byte-at fs 0) 104)
+               (= (mem-file-byte-at fs 1) 105)
+               (= (mem-file-fsync-count fs) 1)))))))
 "#,
     );
 
@@ -806,8 +834,8 @@ fn std_sys_zero_racket_and_test_sys() {
     assert_ok(&out, "bedrockc test --mode interp test_sys.rkt (zero Racket)");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("6 passed, 0 failed"),
-        "expected all 6 test-sys tests to pass, got:\n{}",
+        stdout.contains("7 passed, 0 failed"),
+        "expected all 7 test-sys tests to pass, got:\n{}",
         stdout
     );
 

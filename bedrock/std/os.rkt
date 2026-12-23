@@ -78,6 +78,7 @@
  os-sys-fs-fsync
  os-sys-fs-size
  os-sys-fs-truncate
+ os-sys-fs-write-atomic
 
  ;; Sockets, pipes & poller (RAII handles)
  TcpListener
@@ -124,7 +125,8 @@
  with-os-clock
  with-os-random
  with-os-env
- with-os-fs)
+ with-os-fs
+ with-os)
 
 ;; ============================================================================
 ;; 1. Un-swallowable `#:taint` Capability Effects
@@ -479,6 +481,53 @@
 (define-fn (os-sys-fs-truncate [fd : i32] [size : u64]) -> i32
   #:effects (OsFs)
   (bedrock_os_ftruncate fd size))
+
+(define-fn (os-sys-fs-write-atomic [path : (Ref (Slice u8 plen))] [plen : u64]
+                                   [data : (Ref (Slice u8 dlen))] [dlen : u64]) -> i32
+  #:effects (OsFs)
+  (if (or (= plen 0) (> plen #xFFFFFFFFFFFFFFFB))
+      -22
+      (let ([tmp : (Vec u8) (vec-with-cap (+! plen 4))])
+        (vec-append-slice-u8! tmp path plen)
+        (vec-push! tmp 46)
+        (vec-push! tmp 116)
+        (vec-push! tmp 109)
+        (vec-push! tmp 112)
+        (let-view ([(tp tlen) (vec-slice tmp)])
+          (let ([flags (bitor (bitor OS_O_WRITE OS_O_CREATE) OS_O_TRUNC)])
+            (match (os-file-open tp tlen flags 420)
+              [(Err e) (- 0 (field e code))]
+              [(Ok f)
+               (let* ([wrc
+                       (loop ([off : u64 0]) #:invariant (<= off dlen)
+                         (if (= off dlen)
+                             0
+                             (let ([rem-len (- dlen off)])
+                               (let ([w (let-view ([sub (sub-slice data off rem-len)])
+                                          (unsafe
+                                            (bedrock_os_write (field f fd) (slice-as-ptr sub) rem-len)))])
+                                 (cond
+                                   [(< w 0) (- 0 (field (os-err-from-neg64 w) code))]
+                                   [(= w 0) -5]
+                                   [else
+                                    (let ([step (zext u64 w)])
+                                      (if (<= step rem-len)
+                                          (recur (+! off step))
+                                          0))])))))]
+                      [frc (if (< wrc 0) wrc (bedrock_os_fsync (field f fd)))]
+                      [crc (match (os-file-close! f)
+                             [(Err e) (- 0 (field e code))]
+                             [(Ok _u) 0])]
+                      [rc (if (< frc 0) frc crc)])
+                 (if (< rc 0)
+                     (begin
+                       (ignore (os-unlink tp tlen))
+                       rc)
+                     (match (os-rename tp tlen path plen)
+                       [(Ok _u) 0]
+                       [(Err e)
+                        (ignore (os-unlink tp tlen))
+                        (- 0 (field e code))])))]))))))
 
 ;; ============================================================================
 ;; 6. TCP / Unix Sockets, Pipes & Poller (`kqueue` / `epoll`)
@@ -856,4 +905,18 @@
     [(FsPwrite fd buf n off) (os-sys-fs-pwrite fd buf n off)]
     [(FsFsync fd) (os-sys-fs-fsync fd)]
     [(FsSize fd) (os-sys-fs-size fd)]
-    [(FsTruncate fd sz) (os-sys-fs-truncate fd sz)]))
+    [(FsTruncate fd sz) (os-sys-fs-truncate fd sz)]
+    [(FsWriteAtomic path plen buf n) (os-sys-fs-write-atomic path plen buf n)]))
+
+(define-syntax with-os
+  (syntax-rules ()
+    [(_ () body0 body ...)
+     (begin body0 body ...)]
+    [(_ (#:clock rest ...) body0 body ...)
+     (with-os-clock (with-os (rest ...) body0 body ...))]
+    [(_ (#:random rest ...) body0 body ...)
+     (with-os-random (with-os (rest ...) body0 body ...))]
+    [(_ (#:env rest ...) body0 body ...)
+     (with-os-env (with-os (rest ...) body0 body ...))]
+    [(_ (#:fs rest ...) body0 body ...)
+     (with-os-fs (with-os (rest ...) body0 body ...))]))

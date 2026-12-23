@@ -185,6 +185,35 @@ export const EXAMPLES = [
 `,
   },
   {
+    id: "sys-effects",
+    label: "sys effects",
+    source: `#lang bedrock
+
+(require bedrock/std/sys
+         bedrock/std/os)
+
+;; Writes the note and returns when it was saved.
+(define-fn (save-note [path : (Ref (Slice u8 plen))] [plen : u64]
+                      [body : (Ref (Slice u8 blen))] [blen : u64]) -> u64
+  #:effects (ClockNanos FsWriteAtomic IoError)
+  (let ([ts (perform ClockNanos)])
+    (fs-write-atomic! path plen body blen)
+    ts))
+
+;; C export: wires sys effects to #:taint OS capabilities (OsFs, OsClock).
+(export-c (lib_save_note [path : (Ref (Slice u8 plen))] [plen : u64]
+                         [body : (Ref (Slice u8 blen))] [blen : u64]) -> i64
+  (handle (with-os (#:fs #:clock) (sext i64 (save-note path plen body blen)))
+    [(IoError) -1]))
+
+;; Test swaps in deterministic in-memory handlers (no OS calls).
+(define-test saves-a-note
+  (with-sys ([#:mem-file] [#:clock-nanos 0])
+    (let-view ([(p plen) (slice-lit "/a.txt")] [(b blen) (slice-lit "hi")])
+      (handle (= (save-note p plen b blen) 0) [(IoError) #f]))))
+`,
+  },
+  {
     id: "hashmap",
     label: "hash map",
     source: `#lang bedrock

@@ -19,6 +19,8 @@
 ;;   - `FsFsync`     : (fd) -> i32
 ;;   - `FsSize`      : (fd) -> i64
 ;;   - `FsTruncate`  : (fd, size) -> i32
+;;   - `FsWriteAtomic` : (path, plen, buf, n) -> i32
+;;   - `IoError`     : abort effect for I/O failures (used by `fs-write-atomic!`)
 ;;
 ;; Deterministic Pure-Bedrock Handler States (for unit tests, simulation & native builds):
 ;;   - `StepClock`   : monotonically advancing clock (`step-clock-new`, `step-clock-next!`)
@@ -35,6 +37,7 @@
 ;;   - `(with-empty-env body ...)`
 ;;   - `(with-mem-env env-var body ...)`
 ;;   - `(with-mem-file mf-var body ...)`
+;;   - `(with-sys ([#:mem-file] [#:clock-nanos 0] ...) body ...)`
 
 (require bedrock/std/vec)
 
@@ -51,6 +54,9 @@
  FsFsync
  FsSize
  FsTruncate
+ FsWriteAtomic
+ IoError
+ fs-write-atomic!
  ObjGetRange
  ObjGetHead
  ObjPut
@@ -85,6 +91,7 @@
  mem-file-fsync!
  mem-file-size
  mem-file-truncate!
+ mem-file-write-atomic!
  mem-file-set-fail-after!
  mem-file-set-partial-fail!
  mem-file-set-fail-on-fsync!
@@ -120,7 +127,8 @@
  with-empty-env
  with-mem-env
  with-mem-file
- with-mem-object-store)
+ with-mem-object-store
+ with-sys)
 
 ;; ============================================================================
 ;; 1. Standard System Effects
@@ -142,6 +150,15 @@
 (define-effect (FsFsync [fd : i32]) -> i32 #:call)
 (define-effect (FsSize [fd : i32]) -> i64 #:call)
 (define-effect (FsTruncate [fd : i32] [size : u64]) -> i32 #:call)
+(define-effect (FsWriteAtomic [path : (Ref (Slice u8 plen))] [plen : u64]
+                              [buf : (Ref (Slice u8 n))] [n : u64]) -> i32 #:call)
+(define-effect IoError #:abort)
+
+(define-fn (fs-write-atomic! [path : (Ref (Slice u8 plen))] [plen : u64]
+                             [buf : (Ref (Slice u8 n))] [n : u64]) -> Unit
+  #:effects (FsWriteAtomic IoError)
+  (when (< (perform FsWriteAtomic path plen buf n) 0)
+    (perform IoError)))
 
 (define-effect (ObjGetRange [key : (Ref (Slice u8 klen))] [klen : u64]
                             [off : u64] [len : u64]
@@ -452,6 +469,22 @@
                 [else (void)])))
           0))))
 
+(define-fn (mem-file-write-atomic! [mf : (Mut MemFile)]
+                                   [buf : (Ref (Slice u8 n))]
+                                   [n : u64]) -> i32
+  (let ([limit (field mf fail-after-writes)]
+        [wc    (field mf write-count)])
+    (cond
+      [(and (>= limit 0) (>= wc (zext u64 limit))) -1]
+      [(field mf fail-on-fsync) -1]
+      [(> n #x7FFFFFFFFFFFFFFF) -1]
+      [else
+       (let ([next (vec-u8-from-slice buf n)])
+         (set-field! mf data next)
+         (set-field! mf write-count (+ wc 1))
+         (set-field! mf fsync-count (+ (field mf fsync-count) 1))
+         0)])))
+
 ;; ============================================================================
 ;; 5b. In-Memory S3-Compatible Object Store (`MemObjectStore`)
 ;; ============================================================================
@@ -740,7 +773,8 @@
     [(FsPwrite _fd buf n off) (mem-file-pwrite! mf-var buf n off)]
     [(FsFsync _fd)        (mem-file-fsync! mf-var)]
     [(FsSize _fd)         (mem-file-size mf-var)]
-    [(FsTruncate _fd sz)  (mem-file-truncate! mf-var sz)]))
+    [(FsTruncate _fd sz)  (mem-file-truncate! mf-var sz)]
+    [(FsWriteAtomic _path _plen buf n) (mem-file-write-atomic! mf-var buf n)]))
 
 (define-syntax-rule (with-mem-object-store os-var body0 body ...)
   (handle (begin body0 body ...)
@@ -754,3 +788,32 @@
      (mem-obj-store-cas-put! os-var k klen exp elen data dlen oet ecap)]
     [(ObjDelete k klen)
      (mem-obj-store-delete! os-var k klen)]))
+
+(define-syntax with-sys
+  (syntax-rules ()
+    [(_ () body0 body ...)
+     (begin body0 body ...)]
+    [(_ ([#:mem-file] rest ...) body0 body ...)
+     (let ([mf (mem-file-new)])
+       (with-mem-file mf (with-sys (rest ...) body0 body ...)))]
+    [(_ ([#:mem-file mf] rest ...) body0 body ...)
+     (with-mem-file mf (with-sys (rest ...) body0 body ...))]
+    [(_ ([#:clock t] rest ...) body0 body ...)
+     (with-fixed-clock t (with-sys (rest ...) body0 body ...))]
+    [(_ ([#:clock-nanos ns] rest ...) body0 body ...)
+     (with-fixed-clock-nanos ns (with-sys (rest ...) body0 body ...))]
+    [(_ ([#:step-clock clk] rest ...) body0 body ...)
+     (with-step-clock clk (with-sys (rest ...) body0 body ...))]
+    [(_ ([#:random v] rest ...) body0 body ...)
+     (with-fixed-random v (with-sys (rest ...) body0 body ...))]
+    [(_ ([#:seeded-random rng] rest ...) body0 body ...)
+     (with-seeded-random rng (with-sys (rest ...) body0 body ...))]
+    [(_ ([#:empty-env] rest ...) body0 body ...)
+     (with-empty-env (with-sys (rest ...) body0 body ...))]
+    [(_ ([#:mem-env env] rest ...) body0 body ...)
+     (with-mem-env env (with-sys (rest ...) body0 body ...))]
+    [(_ ([#:mem-object-store] rest ...) body0 body ...)
+     (let ([os (mem-obj-store-new)])
+       (with-mem-object-store os (with-sys (rest ...) body0 body ...)))]
+    [(_ ([#:mem-object-store os] rest ...) body0 body ...)
+     (with-mem-object-store os (with-sys (rest ...) body0 body ...))]))

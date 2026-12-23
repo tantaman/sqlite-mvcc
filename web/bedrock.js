@@ -155,6 +155,13 @@ for (const ex of EXAMPLES) {
   $("bk-chips").append(chip);
 }
 
+for (const link of document.querySelectorAll("[data-example-link]")) {
+  link.addEventListener("click", () => {
+    const next = EXAMPLES.find((e) => e.id === link.dataset.exampleLink);
+    if (next) load(next);
+  });
+}
+
 for (const tab of $tabs) {
   tab.addEventListener("click", () => {
     action = tab.dataset.action;

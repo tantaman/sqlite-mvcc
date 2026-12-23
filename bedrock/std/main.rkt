@@ -73,7 +73,7 @@
     os-file-pwrite! os-file-fsync! os-file-size os-file-truncate! os-file-fd
     os-read-file os-write-file! os-file-exists? os-mkdir os-unlink os-rename
     os-sys-fs-open os-sys-fs-close os-sys-fs-pread os-sys-fs-pwrite os-sys-fs-fsync
-    os-sys-fs-size os-sys-fs-truncate
+    os-sys-fs-size os-sys-fs-truncate os-sys-fs-write-atomic
     (opaque TcpListener) (opaque TcpStream) (opaque UnixListener) (opaque UnixStream)
     (opaque OsPipe) (opaque OsPoller)
     tcp-listen tcp-local-port tcp-accept tcp-listener-fd
@@ -84,7 +84,7 @@
     os-poller-new os-poller-add! os-poller-del! os-poller-wait!
     (opaque OsScope)
     os-cpu-count os-thread-spawn os-thread-join os-thread-scope os-scope-spawn!
-    with-os-clock with-os-random with-os-env with-os-fs)
+    with-os-clock with-os-random with-os-env with-os-fs with-os)
   (entry "sync.rkt"
     (opaque Mutex) MutexLockToken (opaque ReentrantMutex) (opaque RwLock) (opaque Condvar)
     mutex-new mutex-lock-view mutex-lock-cond-view mutex-with-lock mutex-with-lock-cond
@@ -95,10 +95,12 @@
     condvar-broadcast!)
   (entry "sys.rkt"
     Clock ClockNanos Random EnvGet FsOpen FsClose FsPread FsPwrite FsFsync FsSize FsTruncate
+    FsWriteAtomic IoError fs-write-atomic!
     ObjGetRange ObjGetHead ObjPut ObjCasPut ObjDelete StepClock step-clock-new step-clock-now
     step-clock-next! SeededRng seeded-rng-new seeded-rng-next! MemEnv mem-env-new mem-env-set!
     mem-env-get mem-env-count (opaque MemFile) mem-file-new mem-file-open! mem-file-close!
     mem-file-pread mem-file-pwrite! mem-file-fsync! mem-file-size mem-file-truncate!
+    mem-file-write-atomic!
     mem-file-set-fail-after! mem-file-set-partial-fail! mem-file-set-fail-on-fsync!
     mem-file-clear-faults! mem-file-write-count mem-file-fsync-count mem-file-byte-at
     mem-file-set-byte! (opaque MemObjectStore) mem-obj-store-new mem-obj-store-get-range
@@ -107,7 +109,7 @@
     mem-obj-store-cas-conflicts mem-obj-store-deletes mem-obj-store-set-fail-after!
     mem-obj-store-clear-faults! with-fixed-clock with-fixed-clock-nanos with-step-clock
     with-fixed-random with-seeded-random with-empty-env with-mem-env with-mem-file
-    with-mem-object-store)
+    with-mem-object-store with-sys)
   (entry "vec.rkt"
     (opaque Vec) BoxedSlice boxed-slice-init vec-into-boxed-slice boxed-slice-len boxed-slice-swap!
     boxed-slice-view boxed-slice-mut-view boxed-slice-at boxed-slice-at-mut

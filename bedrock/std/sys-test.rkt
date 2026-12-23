@@ -56,4 +56,5 @@
                    (cons FsPwrite   (lambda (_fd buf n off) (mem-file-pwrite! mf-mut buf n off)))
                    (cons FsFsync    (lambda (_fd) (mem-file-fsync! mf-mut)))
                    (cons FsSize     (lambda (_fd) (mem-file-size mf-mut)))
-                   (cons FsTruncate (lambda (_fd sz) (mem-file-truncate! mf-mut sz))))))
+                   (cons FsTruncate (lambda (_fd sz) (mem-file-truncate! mf-mut sz)))
+                   (cons FsWriteAtomic (lambda (_path _plen buf n) (mem-file-write-atomic! mf-mut buf n))))))

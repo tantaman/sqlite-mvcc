@@ -300,6 +300,38 @@ int64_t lib_u16_at(const uint8_t *buf, uint64_t n, uint64_t off);</code></pre>
   (void))</code></pre>
         </div>
 
+        <h3>System effects, capabilities and tests</h3>
+        <p>
+          <code>save-note</code> declares its clock, file and abort effects in <code>#:effects</code> and knows nothing about the OS. The C export wires them through <code>with-os</code>, which carries un-swallowable <code>#:taint</code> capabilities (<code>OsFs</code>, <code>OsClock</code>) that <code>audit</code> reports and packages can restrict; the test swaps in deterministic in-memory handlers via <code>with-sys</code>. Every handler specializes to direct calls and branches&mdash;try it under <a href="#try" data-example-link="sys-effects">sys effects</a> above.
+        </p>
+        <div class="code-block">
+          <button type="button" class="copy-btn" data-copy-block>copy</button>
+          <pre><code data-lang="bedrock">#lang bedrock
+
+(require bedrock/std/sys
+         bedrock/std/os)
+
+;; Writes the note and returns when it was saved.
+(define-fn (save-note [path : (Ref (Slice u8 plen))] [plen : u64]
+                      [body : (Ref (Slice u8 blen))] [blen : u64]) -&gt; u64
+  #:effects (ClockNanos FsWriteAtomic IoError)
+  (let ([ts (perform ClockNanos)])
+    (fs-write-atomic! path plen body blen)
+    ts))
+
+;; C export: wires sys effects to #:taint OS capabilities (OsFs, OsClock).
+(export-c (lib_save_note [path : (Ref (Slice u8 plen))] [plen : u64]
+                         [body : (Ref (Slice u8 blen))] [blen : u64]) -&gt; i64
+  (handle (with-os (#:fs #:clock) (sext i64 (save-note path plen body blen)))
+    [(IoError) -1]))
+
+;; Test swaps in deterministic in-memory handlers (no OS calls).
+(define-test saves-a-note
+  (with-sys ([#:mem-file] [#:clock-nanos 0])
+    (let-view ([(p plen) (slice-lit "/a.txt")] [(b blen) (slice-lit "hi")])
+      (handle (= (save-note p plen b blen) 0) [(IoError) #f]))))</code></pre>
+        </div>
+
         <h3>Standard library</h3>
         <p>
           <code>bedrock/std</code> has growable vectors, a hash map, byte buffers, UTF-8 strings (<code>str</code>), options and results, once-initialized cells, nullable boxes, C strings, fibers, locks (<code>sync</code>), choice-sequence property testing (<code>prop</code>, alongside <code>#:max-allocs</code> / <code>#:max-bytes</code> test budgets), and native <code>syntax-rules</code> macros. System effects (<code>Clock</code>, <code>Random</code>, files) are in <code>bedrock/std/sys</code>, and opt-in capability-gated OS files, sockets, pipes and threads are in <code>bedrock/std/os</code>. The <a href="https://github.com/tantaman/sqlite-mvcc/blob/main/eval/lang-guides/bedrock.md" target="_blank" rel="noopener noreferrer">language guide</a> covers the whole language in one sitting.
@@ -349,7 +381,7 @@ int64_t lib_u16_at(const uint8_t *buf, uint64_t n, uint64_t off);</code></pre>
           <li><strong>Proofs take work.</strong> The compiler refuses correct code when it cannot see why it is correct. You then add a precondition, a loop invariant or a name for an intermediate value. In our own comparison, coding agents had 22 failed builds on fresh tasks in Bedrock, 2 in C and 4 in Rust.</li>
           <li><strong>No measured gain in correctness yet.</strong> In that comparison (eight tasks, December 2026) the solutions in all three languages passed every hidden test.</li>
           <li><strong>C and Rust were faster.</strong> On six of those tasks Bedrock solutions ran at 2.35&times; the speed of an optimized C reference, C solutions at 5.60&times; and Rust at 5.33&times;, mostly through wide SIMD. Bedrock has since gained portable vectors and per-function CPU targets. The comparison has not been rerun. <a href="https://github.com/tantaman/sqlite-mvcc/blob/main/eval/findings/2026-12-11-bedrock-vs-c-rust.md" target="_blank" rel="noopener noreferrer">Full write-up</a>.</li>
-          <li><strong>Effects stop at the C ABI.</strong> An export must handle every effect inside.</li>
+          <li><strong>Effects stop at the C ABI.</strong> An export must handle every call and abort effect inside (only <code>#:taint</code> capabilities propagate to the boundary for <code>audit</code> and package ceilings).</li>
           <li><strong>Small toolbox.</strong> There is no package registry and no debugger integration beyond <code>-g</code>; <code>fmt</code>, <code>lint</code>, <code>show</code>, <code>map</code> and an <code>lsp</code> server are built in. Building and running native or interpreter tests need Rust, clang and Z3; only the reference semantics model (<code>--mode model</code>), procedural Racket macros and DSLs need Racket.</li>
         </ul>
       </div>
