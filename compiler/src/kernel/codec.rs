@@ -346,8 +346,8 @@ macro_rules! codec_enum {
 pub(crate) use {codec_enum, codec_struct};
 
 codec_struct! {
-    FnQual { no_suspend, send }
-    KParam { name, mode, ty }
+    FnQual { no_suspend, send, static_cap }
+    KParam { name, mode, ty, scoped_to }
     KGhost { name, ty }
     KField { name, ty, align, inline }
     KVariant { tag, fields }
@@ -363,13 +363,13 @@ codec_struct! {
         name, cc, cc_explicit, entries, params, ret_ty, requires, ensures, effects, target, loc,
     }
     DFn {
-        name, forall, send_tyvars, regions, ghosts, params, ret_ty, borrow_from, requires, ensures, effects, body, loc, attrs,
+        name, forall, send_tyvars, linear_tyvars, regions, ghosts, params, ret_ty, borrow_from, requires, ensures, effects, body, loc, attrs,
     }
     DExportC { name, params, ret_ty, body, loc, attrs }
     DImportC { name, c_name, params, ret_ty, effects, loc, attrs }
     DActorOn { msg_name, params, ret_ty, effects, no_suspend, body, loc }
     DActor { name, fields, handlers, loc }
-    DTest { name, prop_param, max_allocs, max_bytes, body, loc }
+    DTest { name, prop_param, deterministic, max_allocs, max_bytes, body, loc }
     Obligation {
         goal, facts, reason, fn_name, loc, deferred, outcome, canon_key, tier, z3_ms,
     }
@@ -378,7 +378,7 @@ codec_struct! {
         mod_path, pkg_name, opaque_types, public_effects, imports, provides, provide_all,
         structs, unions, effects, consts, globals, dispatch_tables, fns, exports_c, imports_c,
         actors, tests, deferred_obls, checked_obls, audits, solver_version,
-        may_suspend_fns, may_actor_suspend_fns,
+        may_suspend_fns, may_actor_suspend_fns, may_impure_c_fns,
     }
     KDrop { var_name, ty, loc }
     LetBinding { name, mode, ty_ann, init }

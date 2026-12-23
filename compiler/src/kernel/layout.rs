@@ -741,17 +741,32 @@ impl<'a> LayoutEnv<'a> {
             }
         }
         let mut seen = HashSet::new();
-        let res = self.is_linear_rec(ty, &mut seen);
+        let empty = HashSet::new();
+        let res = self.is_linear_rec(ty, &mut seen, &empty);
         if let Some(c) = self.cache {
             c.is_linear.borrow_mut().insert(ty.clone(), res);
         }
         res
     }
 
-    fn is_linear_rec(&self, ty: &Type, seen: &mut HashSet<(KRef, Vec<Type>)>) -> bool {
+    pub fn is_linear_with_tyvars(&self, ty: &Type, linear_tyvars: &HashSet<String>) -> bool {
+        if linear_tyvars.is_empty() {
+            return self.is_linear(ty);
+        }
+        let mut seen = HashSet::new();
+        self.is_linear_rec(ty, &mut seen, linear_tyvars)
+    }
+
+    fn is_linear_rec(
+        &self,
+        ty: &Type,
+        seen: &mut HashSet<(KRef, Vec<Type>)>,
+        linear_tyvars: &HashSet<String>,
+    ) -> bool {
         match ty {
-            Type::Box(e) => self.is_linear_rec(e, seen),
-            Type::Array(e, len) => *len > 0 && self.is_linear_rec(e, seen),
+            Type::Var(n) => linear_tyvars.contains(n),
+            Type::Box(e) => self.is_linear_rec(e, seen, linear_tyvars),
+            Type::Array(e, len) => *len > 0 && self.is_linear_rec(e, seen, linear_tyvars),
             Type::Struct(r, targs) => {
                 let key = (r.clone(), targs.clone());
                 if !seen.insert(key) {
@@ -762,7 +777,9 @@ impl<'a> LayoutEnv<'a> {
                         if d.linear {
                             true
                         } else if d.forall.is_empty() || targs.is_empty() {
-                            d.fields.iter().any(|f| self.is_linear_rec(&f.ty, seen))
+                            d.fields
+                                .iter()
+                                .any(|f| self.is_linear_rec(&f.ty, seen, linear_tyvars))
                         } else {
                             let tenv: HashMap<String, Type> = d
                                 .forall
@@ -770,9 +787,9 @@ impl<'a> LayoutEnv<'a> {
                                 .cloned()
                                 .zip(targs.iter().cloned())
                                 .collect();
-                            d.fields
-                                .iter()
-                                .any(|f| self.is_linear_rec(&f.ty.subst_types(&tenv), seen))
+                            d.fields.iter().any(|f| {
+                                self.is_linear_rec(&f.ty.subst_types(&tenv), seen, linear_tyvars)
+                            })
                         }
                     }
                     Err(_) => false,
@@ -786,9 +803,11 @@ impl<'a> LayoutEnv<'a> {
                 match self.resolve_union(r) {
                     Ok(d) => {
                         if d.forall.is_empty() || targs.is_empty() {
-                            d.variants
-                                .iter()
-                                .any(|v| v.fields.iter().any(|f| self.is_linear_rec(&f.ty, seen)))
+                            d.variants.iter().any(|v| {
+                                v.fields
+                                    .iter()
+                                    .any(|f| self.is_linear_rec(&f.ty, seen, linear_tyvars))
+                            })
                         } else {
                             let tenv: HashMap<String, Type> = d
                                 .forall
@@ -797,9 +816,13 @@ impl<'a> LayoutEnv<'a> {
                                 .zip(targs.iter().cloned())
                                 .collect();
                             d.variants.iter().any(|v| {
-                                v.fields
-                                    .iter()
-                                    .any(|f| self.is_linear_rec(&f.ty.subst_types(&tenv), seen))
+                                v.fields.iter().any(|f| {
+                                    self.is_linear_rec(
+                                        &f.ty.subst_types(&tenv),
+                                        seen,
+                                        linear_tyvars,
+                                    )
+                                })
                             })
                         }
                     }

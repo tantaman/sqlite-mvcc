@@ -92,6 +92,7 @@ impl<'a> CheckEnv<'a> {
                     name: "token".into(),
                     mode: Mode::Owned,
                     ty: Type::U64,
+                    scoped_to: None,
                 }],
                 ret_ty: Type::I64,
                 requires: Vec::new(),
@@ -179,6 +180,15 @@ impl<'a> CheckEnv<'a> {
             .iter()
             .filter(|(_, s)| self.access[s.module] != Access::None)
             .map(|(k, _)| *k)
+            .collect()
+    }
+
+    pub fn visible_may_impure_c_fns(&self) -> HashMap<KRef, String> {
+        self.store
+            .may_impure_c_fns
+            .iter()
+            .filter(|(_, s)| self.access[s.module] != Access::None)
+            .map(|(k, s)| (*k, s.decl.clone()))
             .collect()
     }
 
@@ -454,6 +464,7 @@ struct ElabCtx<'a> {
     vars: HashMap<String, VarBinding>,
     type_vars: HashSet<String>,
     send_tyvars: HashSet<String>,
+    linear_tyvars: HashSet<String>,
     regions: HashSet<String>,
     in_unsafe: bool,
     current_actor: Option<KRef>,
@@ -471,6 +482,7 @@ impl<'a> ElabCtx<'a> {
             vars: HashMap::new(),
             type_vars: HashSet::new(),
             send_tyvars: HashSet::new(),
+            linear_tyvars: HashSet::new(),
             regions: HashSet::new(),
             in_unsafe: false,
             current_actor: None,
@@ -1438,7 +1450,7 @@ impl<'a> ElabCtx<'a> {
     }
 
     fn check_not_linear(&self, ty: &Type, loc: &Loc, what: &str) -> Result<(), String> {
-        if self.env.layout(8).is_linear(ty) {
+        if self.env.layout(8).is_linear_with_tyvars(ty, &self.linear_tyvars) {
             return Err(format!(
                 "bedrock [elaborate]: {}: {} cannot contain linear type `{}`",
                 loc, what, ty
@@ -2035,6 +2047,7 @@ impl<'a> ElabCtx<'a> {
                             name: p.name.clone(),
                             mode: p.mode,
                             ty: self.elab_type_inner(&p.ty, true, loc)?,
+                            scoped_to: p.scoped_to.clone(),
                         });
                     }
                     let ret2 = self.elab_type_inner(ret, true, loc)?;
@@ -2110,6 +2123,7 @@ impl<'a> ElabCtx<'a> {
                 name: p.name.clone(),
                 mode: p.mode,
                 ty,
+                scoped_to: p.scoped_to.clone(),
             });
         }
         for p in &pre_params {
@@ -2141,6 +2155,7 @@ impl<'a> ElabCtx<'a> {
                 name: p.name.clone(),
                 mode: p.mode,
                 ty: ty2,
+                scoped_to: p.scoped_to.clone(),
             });
         }
         for p in &final_params {
@@ -6741,6 +6756,7 @@ impl<'a> ElabCtx<'a> {
                 let out_params = out_params_slice.to_vec();
                 let view_forall: Vec<String> = vfn.forall[..vfn.forall.len().saturating_sub(1)].to_vec();
                 let view_send_tyvars = vfn.send_tyvars.clone();
+                let view_linear_tyvars = vfn.linear_tyvars.clone();
                 let regions = vfn.regions.clone();
                 let ghosts = vfn.ghosts.clone();
 
@@ -6956,11 +6972,13 @@ impl<'a> ElabCtx<'a> {
                         )
                     })?;
                     self.check_type_arg_storable(&ta, loc, &format!("view `{}`", cr.name))?;
-                    self.check_not_linear(
-                        &ta,
-                        loc,
-                        &format!("generic view `{}` type argument", cr.name),
-                    )?;
+                    if !view_linear_tyvars.contains(tv) {
+                        self.check_not_linear(
+                            &ta,
+                            loc,
+                            &format!("generic view `{}` type argument", cr.name),
+                        )?;
+                    }
                     if view_send_tyvars.contains(tv)
                         && !self
                             .env
@@ -7634,6 +7652,7 @@ impl<'a> ElabCtx<'a> {
                                 name: p.name.clone(),
                                 mode: exp_p.mode,
                                 ty: rty,
+                                scoped_to: None,
                             },
                         ));
                     } else {
@@ -7644,6 +7663,7 @@ impl<'a> ElabCtx<'a> {
                                 name: p.name.clone(),
                                 mode: p.mode,
                                 ty,
+                                scoped_to: None,
                             },
                         ));
                     }
@@ -7671,6 +7691,7 @@ impl<'a> ElabCtx<'a> {
                             name: p.name,
                             mode: p.mode,
                             ty: ty2,
+                            scoped_to: None,
                         }
                     } else {
                         p
@@ -7756,6 +7777,12 @@ impl<'a> ElabCtx<'a> {
             FnCalleeDecl::ExportC(e) => (e.params.clone(), true),
             FnCalleeDecl::ImportC(i) => (i.params.clone(), true),
         };
+        if fparams.iter().any(|p| p.scoped_to.is_some()) {
+            return Err(format!(
+                "bedrock [elaborate]: {}: function `{}` has `#:scoped-to` parameters and cannot be eta-expanded into a `(Fn ...)` closure",
+                loc, cr.name
+            ));
+        }
         if fparams.len() != exp_ps.len() {
             return Err(format!(
                 "bedrock [elaborate]: {}: function `{}` expects {} parameter(s), but closure type expects {}",
@@ -7822,6 +7849,7 @@ impl<'a> ElabCtx<'a> {
                 name: en.clone(),
                 mode: ep.mode,
                 ty: pty,
+                scoped_to: None,
             });
         }
         let saved_vars = self.vars.clone();
@@ -7945,6 +7973,12 @@ impl<'a> ElabCtx<'a> {
                 return Err(format!(
                     "bedrock [elaborate]: {}: `{}` parameter #{} must match caller `{}` signature (caller has `{:?} {}`, callee has `{:?} {}`)",
                     loc, ctx_label, i, cur.name, cp.mode, cp.ty, tp.mode, tp.ty
+                ));
+            }
+            if tp.scoped_to.is_some() && cp.scoped_to != tp.scoped_to {
+                return Err(format!(
+                    "bedrock [elaborate]: {}: `{}` parameter #{} `#:scoped-to` constraint does not match caller `{}`",
+                    loc, ctx_label, i, cur.name
                 ));
             }
         }
@@ -8096,6 +8130,7 @@ impl<'a> ElabCtx<'a> {
                 name: p.name.clone(),
                 mode: p.mode,
                 ty: p.ty.subst_types(&tenv),
+                scoped_to: p.scoped_to.clone(),
             })
             .collect();
         let sub_ret = f.ret_ty.subst_types(&tenv);
@@ -8194,10 +8229,11 @@ impl<'a> ElabCtx<'a> {
                         loc, fref.name
                     )
                 })?;
-                let (forall, send_tyvars, regions, ghosts, params, ret_ty) = match decl {
+                let (forall, send_tyvars, linear_tyvars, regions, ghosts, params, ret_ty) = match decl {
                     FnCalleeDecl::Fn(f) => (
                         f.forall.clone(),
                         f.send_tyvars.clone(),
+                        f.linear_tyvars.clone(),
                         f.regions.clone(),
                         f.ghosts.clone(),
                         f.params.clone(),
@@ -8208,10 +8244,12 @@ impl<'a> ElabCtx<'a> {
                         Vec::new(),
                         Vec::new(),
                         Vec::new(),
+                        Vec::new(),
                         e.params.clone(),
                         e.ret_ty.clone(),
                     ),
                     FnCalleeDecl::ImportC(i) => (
+                        Vec::new(),
                         Vec::new(),
                         Vec::new(),
                         Vec::new(),
@@ -8477,17 +8515,19 @@ impl<'a> ElabCtx<'a> {
                         Ok(ta)
                     })
                     .collect::<Result<_, _>>()?;
-                for ta in &final_targs {
+                for (tv, ta) in forall.iter().zip(final_targs.iter()) {
                     self.check_type_arg_storable(
                         ta,
                         loc,
                         &format!("generic function `{}` type argument", cr.name),
                     )?;
-                    self.check_not_linear(
-                        ta,
-                        loc,
-                        &format!("generic function `{}` type argument", cr.name),
-                    )?;
+                    if !linear_tyvars.contains(tv) {
+                        self.check_not_linear(
+                            ta,
+                            loc,
+                            &format!("generic function `{}` type argument", cr.name),
+                        )?;
+                    }
                 }
                 let final_ghosts: Vec<Ix> = ghosts
                     .iter()
@@ -10607,11 +10647,13 @@ impl<'a> ElabCtx<'a> {
                             name: "entry".into(),
                             mode: Mode::Owned,
                             ty: entry_ty,
+                            scoped_to: None,
                         },
                         KParam {
                             name: "ctx".into(),
                             mode: Mode::Owned,
                             ty: Type::Ptr(Box::new(Type::U8)),
+                            scoped_to: None,
                         },
                     ],
                     Box::new(Type::I64),
@@ -10831,9 +10873,11 @@ fn types_compatible(actual: &Type, expected: &Type) -> bool {
         return true;
     }
     match (actual, expected) {
-        // Subtyping: a `#:no-suspend` and/or `#:send` closure may be passed where a less-qualified `(Fn ...)` is expected.
+        // Subtyping: a `#:no-suspend`, `#:send`, and/or `#:static` closure may be passed where a less-qualified `(Fn ...)` is expected.
         (Type::Fn(pa, ra, qa), Type::Fn(pb, rb, qb))
-            if (!qb.no_suspend || qa.no_suspend) && (!qb.send || qa.send) =>
+            if (!qb.no_suspend || qa.no_suspend)
+                && (!qb.send || qa.send)
+                && (!qb.static_cap || qa.static_cap) =>
         {
             pa.len() == pb.len()
                 && pa
@@ -12217,10 +12261,41 @@ pub fn elaborate_module<'a>(
         for tv in &f.send_tyvars {
             ctx.send_tyvars.insert(tv.clone());
         }
+        for tv in &f.linear_tyvars {
+            ctx.linear_tyvars.insert(tv.clone());
+        }
         for r in &f.regions {
             ctx.regions.insert(r.clone());
         }
         let (ghosts2, elab_params) = ctx.elab_params(&f.params, &f.ghosts, &f.loc)?;
+        for p in &elab_params {
+            if let Some(ref target_name) = p.scoped_to {
+                if !matches!(p.ty, Type::Fn(_, _, _)) {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: `#:scoped-to {}` is only allowed on closure (`(Fn ...)`) parameters, but `{}` has type `{}`",
+                        f.loc, target_name, p.name, p.ty
+                    ));
+                }
+                if target_name == &p.name {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: parameter `{}` of `{}` cannot be `#:scoped-to` itself",
+                        f.loc, p.name, f.name
+                    ));
+                }
+                let Some(target_p) = elab_params.iter().find(|tp| tp.name == *target_name) else {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: `#:scoped-to` target `{}` on parameter `{}` is not a parameter of `{}`",
+                        f.loc, target_name, p.name, f.name
+                    ));
+                };
+                if target_p.mode == Mode::Owned {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: `#:scoped-to` target `{}` on parameter `{}` of `{}` must be borrowed (`Ref` or `Mut`), not `Owned`",
+                        f.loc, target_name, p.name, f.name
+                    ));
+                }
+            }
+        }
         let ret_ty = ctx.elab_type(&f.ret_ty, &f.loc)?;
         let fn_lay = env0_c.layout(8);
         if fn_lay.type_contains_second_class(&ret_ty, true) {
@@ -12332,6 +12407,7 @@ pub fn elaborate_module<'a>(
             name: f.name.clone(),
             forall: f.forall.clone(),
             send_tyvars: f.send_tyvars.clone(),
+            linear_tyvars: f.linear_tyvars.clone(),
             regions: f.regions.clone(),
             ghosts: ghosts2,
             params: elab_params,
@@ -12643,6 +12719,9 @@ pub fn elaborate_module<'a>(
         }
         for tv in &f.send_tyvars {
             ctx.send_tyvars.insert(tv.clone());
+        }
+        for tv in &f.linear_tyvars {
+            ctx.linear_tyvars.insert(tv.clone());
         }
         for r in &f.regions {
             ctx.regions.insert(r.clone());

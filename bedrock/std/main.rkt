@@ -1,10 +1,10 @@
 #lang bedrock/package
 
 (package bedrock/std
-  (description "Bedrock standard library: Vec, HashMap, Option, Result, Bytes, Str, CString, Sync, OnceBox, Fiber, Sys, Os")
+  (description "Bedrock standard library: Vec, HashMap, Option, Result, Bytes, Str, CString, Sync, Channel, Pool, OnceBox, Fiber, Task, Dst, Oracle, Sys, Os")
   (deps)
   (cone-excludes sqlite/common sqlite/s3 sqlite/json sqlite/format sqlite/grammar sqlite/storage sqlite/search sqlite/ext sqlite/runtime sqlite/sql-core sqlite/sql-rows sqlite/sql-search sqlite/sql-plan sqlite/sql-exec sqlite/sql-write sqlite/sql-branch sqlite/sql-repl sqlite/rt sqlite/ext-abi sqlite daemon)
-  (unsafe (allow "vec.rkt" "cstring.rkt" "fiber.rkt" "once.rkt" "optional-box.rkt" "sync.rkt" "os.rkt"))
+  (unsafe (allow "vec.rkt" "cstring.rkt" "fiber.rkt" "once.rkt" "optional-box.rkt" "sync.rkt" "os.rkt" "task.rkt" "pool.rkt" "dst.rkt"))
   (exports
     (from "option.rkt"
       Option None Some option-is-some? option-is-none? option-unwrap-or option-unwrap-or-else
@@ -82,9 +82,25 @@
     unix-listen unix-accept unix-connect unix-read! unix-write!
     os-pipe os-pipe-read! os-pipe-write! os-pipe-read-fd os-pipe-write-fd
     os-poller-new os-poller-add! os-poller-del! os-poller-wait!
-    (opaque OsScope)
+    (opaque OsScope) (opaque ScopedTask)
     os-cpu-count os-thread-spawn os-thread-join os-thread-scope os-scope-spawn!
+    os-scope-fork! os-task-join os-task-detach!
     with-os-clock with-os-random with-os-env with-os-fs with-os)
+  (entry "channel.rkt"
+    ChanPair (opaque Sender) (opaque Receiver)
+    ChanTrySendErr ChanFull ChanSendClosed ChanTryRecvErr ChanEmpty ChanRecvClosed
+    channel-bounded channel-unbounded chan-pair-split
+    sender-clone receiver-clone
+    sender-send! sender-try-send! sender-send-timeout-ns! sender-close!
+    receiver-recv! receiver-try-recv! receiver-recv-timeout-ns! receiver-close!
+    sender-len sender-is-closed? receiver-len receiver-is-closed?)
+  (entry "pool.rkt"
+    (opaque ThreadPool) (opaque PoolFuture) (opaque PoolScope)
+    thread-pool-new thread-pool-default thread-pool-size thread-pool-shutdown!
+    thread-pool-execute! thread-pool-submit!
+    pool-future-wait pool-future-is-ready?
+    thread-pool-scope pool-scope-spawn!
+    par-for par-for-chunks par-for-chunks-mut par-map)
   (entry "sync.rkt"
     (opaque Mutex) MutexLockToken (opaque ReentrantMutex) (opaque RwLock) (opaque Condvar)
     mutex-new mutex-lock-view mutex-lock-cond-view mutex-with-lock mutex-with-lock-cond
@@ -92,7 +108,75 @@
     rmutex-lock-mut-view rmutex-with-mut rmutex-try-with-mut rwlock-new rwlock-read-view
     rwlock-write-view rwlock-with-read rwlock-with-write rwlock-try-with-read
     rwlock-try-with-write condvar-new condvar-wait! condvar-timedwait-ns! condvar-signal!
-    condvar-broadcast!)
+    condvar-broadcast!
+    (opaque Semaphore) semaphore-new semaphore-acquire! semaphore-try-acquire!
+    semaphore-acquire-timeout-ns! semaphore-release! semaphore-available
+    (opaque Barrier) barrier-new barrier-wait! barrier-parties
+    (opaque Latch) latch-new latch-count-down! latch-wait! latch-wait-timeout-ns!
+    latch-is-ready? latch-count
+    (opaque WaitFlag) wait-flag-new wait-flag-set! wait-flag-reset! wait-flag-is-set?
+    wait-flag-wait! wait-flag-wait-timeout-ns!)
+  (entry "task.rkt"
+    TaskYield TaskNowNs TaskSleepNs
+    task-os-yield! task-os-now-ns task-os-sleep-ns!
+    with-os-tasks with-sim-tasks
+    SIM_DONE SIM_DEADLOCK SIM_STEP_LIMIT SimStats
+    (opaque SimSched) sim-sched-new sim-sched-with-stack
+    sim-spawn! sim-spawn-arg! sim-yield! sim-now-ns sim-sleep-ns! sim-current-task
+    sim-run-rr! sim-run-seeded! sim-run-with-tape!
+    (opaque SimChan) sim-chan-new sim-chan-send! sim-chan-try-send!
+    sim-chan-recv! sim-chan-try-recv! sim-chan-close! sim-chan-len sim-chan-is-closed?
+    (opaque SimMutex) sim-mutex-new sim-mutex-with-lock sim-mutex-try-with-lock)
+  (entry "dst.rkt"
+    DST_ASSERT_ALWAYS DST_ASSERT_SOMETIMES DST_ASSERT_REACHABLE DST_ASSERT_UNREACHABLE
+    dst-site-id dst-always! dst-never! dst-sometimes! dst-expect-sometimes!
+    dst-reachable! dst-expect-reachable! dst-unreachable!
+    dst-state! dst-maximize! dst-minimize! dst-event! dst-swarm-mask
+    SWARM_BIT_DROP SWARM_BIT_DUP SWARM_BIT_REORDER SWARM_BIT_CRASH
+    SWARM_BIT_PARTITION SWARM_BIT_TEAR SWARM_BIT_SKEW SWARM_BIT_IO_FAIL
+    SwarmProfile swarm-from-tape swarm-from-mask swarm-all-enabled swarm-bit?
+    SimNetFaults sim-net-faults-clean sim-net-faults-harsh sim-net-faults-from-swarm
+    SimPacket sim-packet-from sim-packet-to sim-packet-deliver-ns sim-packet-seq
+    sim-packet-payload-len sim-packet-payload-slice
+    SimNet sim-net-new sim-net-node-count sim-net-set-faults!
+    sim-net-partition! sim-net-partition-both! sim-net-isolate!
+    sim-net-heal-pair! sim-net-heal-all! sim-net-is-blocked?
+    sim-net-send! sim-net-send-slice! sim-net-deliver-due! sim-net-deliver-next!
+    sim-net-pop-inbox! sim-net-drop-node-packets! sim-net-next-delivery-ns
+    sim-net-in-flight sim-net-inbox-len
+    sim-net-sent-count sim-net-delivered-count sim-net-dropped-count
+    sim-net-dup-count sim-net-reordered-count sim-net-partition-drop-count
+    SimDiskFaults sim-disk-faults-clean sim-disk-faults-harsh sim-disk-faults-from-swarm
+    SimPendingWrite SimDisk sim-disk-new sim-disk-with-sector-size sim-disk-set-faults!
+    sim-disk-size sim-disk-durable-size sim-disk-dirty-count
+    sim-disk-pread sim-disk-pwrite! sim-disk-pwrite-nofail!
+    sim-disk-truncate! sim-disk-fsync! sim-disk-fsync-nofail! sim-disk-crash!
+    sim-disk-writes sim-disk-fsyncs sim-disk-crashes
+    sim-disk-torn-writes sim-disk-dropped-writes sim-disk-io-errors
+    sim-disk-fs-open! sim-disk-fs-close! sim-disk-fs-pread sim-disk-fs-pwrite!
+    sim-disk-fs-fsync! sim-disk-fs-size sim-disk-fs-truncate!
+    with-sim-disk-fs
+    SimCluster sim-cluster-new sim-cluster-from-swarm
+    sim-cluster-node-count sim-cluster-now-ns sim-cluster-node-now-ns
+    sim-cluster-advance-ns! sim-cluster-clock-skew sim-cluster-set-clock-skew!
+    sim-cluster-is-alive? sim-cluster-generation
+    sim-cluster-crash-node! sim-cluster-restart-node!
+    sim-cluster-net sim-cluster-net-mut sim-cluster-net-view sim-cluster-net-mut-view
+    sim-cluster-disk sim-cluster-disk-mut sim-cluster-disk-view sim-cluster-disk-mut-view
+    sim-cluster-with-disk sim-cluster-with-disk-mut
+    sim-cluster-heal-all! sim-cluster-crash-count sim-cluster-restart-count)
+  (entry "oracle.rkt"
+    LIN_OP_READ LIN_OP_WRITE LIN_OP_CAS LIN_OP_DELETE
+    LIN_OK LIN_VIOLATION LIN_MALFORMED LIN_BUDGET_EXCEEDED
+    LinOp LinResult LinHistory
+    lin-history-new lin-history-with-default lin-history-len lin-history-clear!
+    lin-record-read! lin-record-write! lin-record-cas! lin-record-delete!
+    lin-record-indeterminate! lin-check-kv
+    SER_OK SER_VIOLATION SER_RYW_VIOLATION SER_MALFORMED SER_BUDGET_EXCEEDED
+    SerKv SerTx SerResult SerHistory
+    ser-history-new ser-set-initial!
+    ser-tx-begin! ser-tx-read! ser-tx-write! ser-tx-commit! ser-tx-abort!
+    ser-check-strict ser-check-strict-final)
   (entry "sys.rkt"
     Clock ClockNanos Random EnvGet FsOpen FsClose FsPread FsPwrite FsFsync FsSize FsTruncate
     FsWriteAtomic IoError fs-write-atomic!

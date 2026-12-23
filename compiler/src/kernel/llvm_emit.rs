@@ -52,6 +52,9 @@ pub struct LlvmEmitOptions {
     /// Optional prefix applied to non-exported internal/hidden LLVM symbol names
     /// (used by `--external-runtime` multi-CGU roots to prevent cross-root hidden collisions).
     pub symbol_prefix: Option<String>,
+    /// Emit fast AFL++-style edge-hit + comparison-distance coverage instrumentation
+    /// (used by `bedrockc test --fuzz`). Default `false` produces zero IR change.
+    pub coverage_guided: bool,
 }
 
 impl Default for LlvmEmitOptions {
@@ -66,8 +69,43 @@ impl Default for LlvmEmitOptions {
             max_fns_per_cgu: 240,
             inline_small_limit: 0,
             symbol_prefix: None,
+            coverage_guided: false,
         }
     }
+}
+
+/// Deterministic 16-bit coverage site hash from `(fn_name, local_idx)`.
+pub fn cov_hash_id(fn_name: &str, counter: u32) -> u32 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in fn_name.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h ^= counter as u64;
+    h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    (h as u32) & 0xFFFF
+}
+
+/// Returns `true` if `f` should receive coverage-guided instrumentation (skipping synthetic
+/// test-runner wrappers and `bedrock/std/prop.rkt` / `bedrock/std/dst.rkt` internals).
+pub fn should_instrument_core_fn(f: &CoreFn) -> bool {
+    if f.name.starts_with("__bedrock_test_") || f.name.starts_with("tape-") {
+        return false;
+    }
+    let file = f.loc.file.as_ref();
+    if file.ends_with("/bedrock/std/prop.rkt")
+        || file.ends_with("\\bedrock\\std\\prop.rkt")
+        || file == "bedrock/std/prop.rkt"
+        || file.ends_with("/bedrock/std/dst.rkt")
+        || file.ends_with("\\bedrock\\std\\dst.rkt")
+        || file == "bedrock/std/dst.rkt"
+    {
+        return false;
+    }
+    true
 }
 
 #[allow(dead_code)]
@@ -1694,6 +1732,10 @@ struct FnEmitter<'a> {
     used_memcpy: bool,
     used_intrinsics: BTreeMap<String, String>,
 
+    cov_instrument: bool,
+    cov_bb_counter: u32,
+    cov_cmp_counter: u32,
+
     nibble_vars: HashSet<String>,
     nibble_masked_vars: HashSet<String>,
     nibble_sub1_of: HashMap<String, String>,
@@ -2369,6 +2411,56 @@ impl<'a> FnEmitter<'a> {
         self.used_intrinsics.entry(name.into()).or_insert_with(|| decl.into());
     }
 
+    fn emit_cov_edge(&mut self, loc: &Loc) {
+        if !self.cov_instrument || self.cur_terminated() {
+            return;
+        }
+        let local_idx = self.cov_bb_counter;
+        self.cov_bb_counter = self.cov_bb_counter.wrapping_add(1);
+        let bb_id = cov_hash_id(&self.cur_fn.name, local_idx);
+        let shifted = bb_id >> 1;
+        self.use_intrinsic(
+            "@llvm.uadd.sat.i8",
+            "declare i8 @llvm.uadd.sat.i8(i8, i8)",
+        );
+        let r_prev = self.fresh_reg("cov.prev");
+        let r_idx = self.fresh_reg("cov.idx");
+        let r_gep = self.fresh_reg("cov.gep");
+        let r_c = self.fresh_reg("cov.c");
+        let r_c1 = self.fresh_reg("cov.c1");
+        self.emit(
+            format!("{} = load i32, ptr @__bedrock_cov_prev, align 4", r_prev),
+            Some(loc),
+        );
+        self.emit(
+            format!("{} = xor i32 {}, {}", r_idx, r_prev, bb_id),
+            Some(loc),
+        );
+        self.emit(
+            format!(
+                "{} = getelementptr inbounds [65536 x i8], ptr @__bedrock_cov_map, i64 0, i32 {}",
+                r_gep, r_idx
+            ),
+            Some(loc),
+        );
+        self.emit(
+            format!("{} = load i8, ptr {}, align 1", r_c, r_gep),
+            Some(loc),
+        );
+        self.emit_call_inst(
+            format!("{} = call i8 @llvm.uadd.sat.i8(i8 {}, i8 1)", r_c1, r_c),
+            loc,
+        );
+        self.emit(
+            format!("store i8 {}, ptr {}, align 1", r_c1, r_gep),
+            Some(loc),
+        );
+        self.emit(
+            format!("store i32 {}, ptr @__bedrock_cov_prev, align 4", shifted),
+            Some(loc),
+        );
+    }
+
     fn emit_lifetime_start(&mut self, eff_sz: usize, slot_reg: &str, loc: &Loc) {
         if self.opts.ub_attrs {
             self.use_intrinsic(
@@ -2660,6 +2752,7 @@ impl<'a> FnEmitter<'a> {
 
                 // Emit then branch
                 self.start_bb(then_lbl);
+                self.emit_cov_edge(loc);
                 let tvals = self.emit_expr(then_br)?;
                 let then_alive = !self.cur_terminated();
                 let then_end_lbl = self.cur_label();
@@ -2669,6 +2762,7 @@ impl<'a> FnEmitter<'a> {
 
                 // Emit else branch
                 self.start_bb(else_lbl);
+                self.emit_cov_edge(loc);
                 let evals = self.emit_expr(else_br)?;
                 let else_alive = !self.cur_terminated();
                 let else_end_lbl = self.cur_label();
@@ -2767,6 +2861,7 @@ impl<'a> FnEmitter<'a> {
                 let mut alive: Vec<(String, Vec<String>)> = Vec::new();
                 for ((_, cbody), lbl) in cases.iter().zip(case_lbls.into_iter()) {
                     self.start_bb(lbl);
+                    self.emit_cov_edge(loc);
                     let cvals = self.emit_expr(cbody)?;
                     if !self.cur_terminated() {
                         let end_lbl = self.cur_label();
@@ -2776,6 +2871,7 @@ impl<'a> FnEmitter<'a> {
                 }
 
                 self.start_bb(def_lbl);
+                self.emit_cov_edge(loc);
                 let dvals = self.emit_expr(default)?;
                 if !self.cur_terminated() {
                     let end_lbl = self.cur_label();
@@ -2849,6 +2945,7 @@ impl<'a> FnEmitter<'a> {
                 self.emit_term(format!("br label %{}", hdr_lbl), Some(loc));
 
                 let hdr_bb_idx = self.start_bb(hdr_lbl.clone());
+                self.emit_cov_edge(loc);
 
                 // Bind loop variables to their header phi SSA registers.
                 let mut phi_regs: Vec<String> = Vec::with_capacity(bindings.len());
@@ -4517,6 +4614,32 @@ impl<'a> FnEmitter<'a> {
             | CoreBinOp::SLe
             | CoreBinOp::SGt
             | CoreBinOp::SGe => {
+                if self.cov_instrument
+                    && matches!(
+                        ty,
+                        CoreType::I8 | CoreType::I16 | CoreType::I32 | CoreType::I64
+                    )
+                {
+                    let local_cmp = self.cov_cmp_counter;
+                    self.cov_cmp_counter = self.cov_cmp_counter.wrapping_add(1);
+                    let site_id = cov_hash_id(&self.cur_fn.name, local_cmp ^ 0x5A5A_0000);
+                    let (l64, r64) = if ty == CoreType::I64 {
+                        (lv.clone(), rv.clone())
+                    } else {
+                        let zl = self.fresh_reg("cov.cl");
+                        let zr = self.fresh_reg("cov.cr");
+                        self.emit(format!("{} = zext {} {} to i64", zl, lt, lv), Some(loc));
+                        self.emit(format!("{} = zext {} {} to i64", zr, lt, rv), Some(loc));
+                        (zl, zr)
+                    };
+                    self.emit_call_inst(
+                        format!(
+                            "call void @bedrock_cov_cmp(i32 {}, i64 {}, i64 {})",
+                            site_id, l64, r64
+                        ),
+                        loc,
+                    );
+                }
                 self.emit(
                     format!("{} = icmp {} {} {}, {}", r, prefix, lt, lv, rv),
                     Some(loc),
@@ -5015,6 +5138,8 @@ fn emit_single_fn(
         (HashSet::new(), HashSet::new(), HashMap::new())
     };
 
+    let cov_instrument = opts.coverage_guided && should_instrument_core_fn(f);
+
     let mut emitter = FnEmitter {
         prog,
         tables,
@@ -5041,10 +5166,16 @@ fn emit_single_fn(
         used_trap: false,
         used_memcpy: false,
         used_intrinsics: BTreeMap::new(),
+        cov_instrument,
+        cov_bb_counter: 0,
+        cov_cmp_counter: 0,
         nibble_vars,
         nibble_masked_vars,
         nibble_sub1_of,
     };
+
+    // Emit function entry coverage edge (if enabled for this function).
+    emitter.emit_cov_edge(&f.loc);
 
     // Emit function body and handle implicit tail return.
     let tail_vals = emitter.emit_expr(&f.body)?;
@@ -5142,8 +5273,10 @@ fn emit_single_fn(
     fn_attrs.push("nounwind".to_string());
     if opts.ub_attrs {
         fn_attrs.push("mustprogress".to_string());
-        if let Some(mem) = f.attrs.memory {
-            fn_attrs.push(memory_attr_to_llvm(mem).to_string());
+        if !emitter.cov_instrument {
+            if let Some(mem) = f.attrs.memory {
+                fn_attrs.push(memory_attr_to_llvm(mem).to_string());
+            }
         }
     }
     if is_wasm {
@@ -5268,6 +5401,13 @@ fn is_rt_nounwind(name: &str) -> bool {
             | "bedrock_actor_post"
             | "bedrock_actor_enter"
             | "bedrock_actor_exit"
+            | "bedrock_dst_state"
+            | "bedrock_dst_maximize"
+            | "bedrock_dst_minimize"
+            | "bedrock_dst_assert"
+            | "bedrock_dst_expect"
+            | "bedrock_dst_event"
+            | "bedrock_dst_swarm_mask"
     )
 }
 
@@ -5377,6 +5517,7 @@ fn format_extern_fn_decl(
     is_wasm: bool,
     ub_attrs: bool,
     use_c_ext: bool,
+    coverage_guided: bool,
 ) -> String {
     let is_c_abi = tables.c_abi_fns.contains(ef.name.as_str());
     let mut ptys: Vec<String> = Vec::with_capacity(ef.params.len());
@@ -5402,7 +5543,7 @@ fn format_extern_fn_decl(
         ""
     };
     let ef_cc = tables.fn_cc_prefix(ef, tgt);
-    let ef_fn_attrs = if ub_attrs {
+    let ef_fn_attrs = if ub_attrs && !(coverage_guided && should_instrument_core_fn(ef)) {
         match ef.attrs.memory {
             Some(mem) => format!("nounwind {}", memory_attr_to_llvm(mem)),
             None => "nounwind".to_string(),
@@ -5618,9 +5759,16 @@ fn emit_llvm_unit(
             is_wasm,
             opts.ub_attrs,
             use_c_ext,
+            opts.coverage_guided,
         );
         ir.push_str(&decl);
         ir.push('\n');
+    }
+
+    if opts.coverage_guided {
+        ir.push_str("@__bedrock_cov_map = external global [65536 x i8]\n");
+        ir.push_str("@__bedrock_cov_prev = external global i32\n");
+        ir.push_str("declare void @bedrock_cov_cmp(i32, i64, i64) nounwind\n");
     }
 
     // Used LLVM intrinsics and private scalar fallback helpers.
@@ -7290,5 +7438,270 @@ mod tests {
 
         let old_clang = BuildTarget { preserve_none: false, ..arm64_target(None) };
         assert_eq!(cc(&old_clang, None), "fastcc ");
+    }
+
+    #[test]
+    fn test_coverage_guided_ir_and_runtime_link_with_clang() {
+        let loc_sut = test_loc("sut.rkt", 10, 1);
+        let loc_prop = test_loc("bedrock/std/prop.rkt", 20, 1);
+        let loc_dst = test_loc("bedrock/std/dst.rkt", 30, 1);
+
+        let mut pure_attrs = CoreFnAttrs::default();
+        pure_attrs.memory = Some(MemoryAttr::None);
+
+        let prog = CoreProg {
+            dispatch_tables: vec![],
+            imports: vec![
+                CoreImport {
+                    name: "bedrock_dst_state".into(),
+                    params: vec![("tag".into(), CoreType::I64), ("h".into(), CoreType::I64)],
+                    ret_type: CoreType::Void,
+                    attrs: ImportCAttrs::default(),
+                    c_ret_ext: None,
+                    c_param_ext: BTreeMap::new(),
+                },
+                CoreImport {
+                    name: "bedrock_dst_assert".into(),
+                    params: vec![
+                        ("sid".into(), CoreType::I64),
+                        ("kind".into(), CoreType::I32),
+                        ("cond".into(), CoreType::I32),
+                        ("name".into(), CoreType::Ptr),
+                        ("nlen".into(), CoreType::I64),
+                    ],
+                    ret_type: CoreType::Void,
+                    attrs: ImportCAttrs::default(),
+                    c_ret_ext: None,
+                    c_param_ext: BTreeMap::new(),
+                },
+            ],
+            fns: vec![
+                // SUT function with If, Switch, Loop, and integer comparison + memory(none)
+                CoreFn {
+                    name: "sut_check".into(),
+                    export: true,
+                    params: vec![("x".into(), CoreType::I64), ("y".into(), CoreType::I32)],
+                    ret_types: vec![CoreType::I64],
+                    body: CoreExpr::Loop {
+                        label: Some("outer".into()),
+                        bindings: vec![("i".into(), CoreType::I64, CoreExpr::Atom(CoreAtom::Int(0, CoreType::I64)))],
+                        body: Box::new(CoreExpr::If {
+                            cond: Box::new(CoreExpr::BinOp {
+                                op: CoreBinOp::ULt,
+                                ty: CoreType::I64,
+                                lhs: Box::new(CoreExpr::Atom(CoreAtom::Var("i".into(), CoreType::I64))),
+                                rhs: Box::new(CoreExpr::Atom(CoreAtom::Int(4, CoreType::I64))),
+                                loc: loc_sut.clone(),
+                            }),
+                            then_br: Box::new(CoreExpr::Switch {
+                                ty: CoreType::I32,
+                                val: Box::new(CoreExpr::Atom(CoreAtom::Var("y".into(), CoreType::I32))),
+                                cases: vec![(
+                                    vec![1],
+                                    CoreExpr::Continue {
+                                        label: Some("outer".into()),
+                                        args: vec![CoreExpr::BinOp {
+                                            op: CoreBinOp::Add,
+                                            ty: CoreType::I64,
+                                            lhs: Box::new(CoreExpr::Atom(CoreAtom::Var("i".into(), CoreType::I64))),
+                                            rhs: Box::new(CoreExpr::Atom(CoreAtom::Int(1, CoreType::I64))),
+                                            loc: loc_sut.clone(),
+                                        }],
+                                        loc: loc_sut.clone(),
+                                    },
+                                )],
+                                default: Box::new(CoreExpr::Break {
+                                    label: Some("outer".into()),
+                                    vals: vec![CoreExpr::If {
+                                        cond: Box::new(CoreExpr::BinOp {
+                                            op: CoreBinOp::Eq,
+                                            ty: CoreType::I64,
+                                            lhs: Box::new(CoreExpr::Atom(CoreAtom::Var("x".into(), CoreType::I64))),
+                                            rhs: Box::new(CoreExpr::Atom(CoreAtom::Int(0x1337, CoreType::I64))),
+                                            loc: loc_sut.clone(),
+                                        }),
+                                        then_br: Box::new(CoreExpr::Atom(CoreAtom::Int(1, CoreType::I64))),
+                                        else_br: Box::new(CoreExpr::Atom(CoreAtom::Int(0, CoreType::I64))),
+                                        tys: vec![CoreType::I64],
+                                        loc: loc_sut.clone(),
+                                    }],
+                                    loc: loc_sut.clone(),
+                                }),
+                                res_tys: vec![CoreType::I64],
+                                loc: loc_sut.clone(),
+                            }),
+                            else_br: Box::new(CoreExpr::Begin {
+                                exprs: vec![
+                                    CoreExpr::CallC {
+                                        fn_name: "bedrock_dst_state".into(),
+                                        args: vec![
+                                            CoreExpr::Atom(CoreAtom::Int(1, CoreType::I64)),
+                                            CoreExpr::Atom(CoreAtom::Var("x".into(), CoreType::I64)),
+                                        ],
+                                        ret_type: CoreType::Void,
+                                        loc: loc_sut.clone(),
+                                    },
+                                    CoreExpr::Atom(CoreAtom::Var("i".into(), CoreType::I64)),
+                                ],
+                                loc: loc_sut.clone(),
+                            }),
+                            tys: vec![CoreType::I64],
+                            loc: loc_sut.clone(),
+                        }),
+                        res_tys: vec![CoreType::I64],
+                        loc: loc_sut.clone(),
+                    },
+                    loc: loc_sut.clone(),
+                    attrs: pure_attrs,
+                },
+                // Skipped synthetic wrapper & stdlib prop/dst helpers
+                CoreFn {
+                    name: "__bedrock_test_0".into(),
+                    export: true,
+                    params: vec![],
+                    ret_types: vec![CoreType::I32],
+                    body: CoreExpr::Atom(CoreAtom::Int(1, CoreType::I32)),
+                    loc: loc_sut,
+                    attrs: CoreFnAttrs::default(),
+                },
+                CoreFn {
+                    name: "prop_internal".into(),
+                    export: false,
+                    params: vec![("v".into(), CoreType::I64)],
+                    ret_types: vec![CoreType::I64],
+                    body: CoreExpr::Atom(CoreAtom::Var("v".into(), CoreType::I64)),
+                    loc: loc_prop,
+                    attrs: CoreFnAttrs::default(),
+                },
+                CoreFn {
+                    name: "dst_internal".into(),
+                    export: false,
+                    params: vec![("v".into(), CoreType::I64)],
+                    ret_types: vec![CoreType::I64],
+                    body: CoreExpr::Atom(CoreAtom::Var("v".into(), CoreType::I64)),
+                    loc: loc_dst,
+                    attrs: CoreFnAttrs::default(),
+                },
+            ],
+        };
+
+        let host_tgt = crate::target::find_clang()
+            .and_then(|c| crate::target::resolve_target(&c, None, None))
+            .unwrap_or_else(|_| x86_target());
+
+        // 1. coverage_guided: false => zero coverage IR symbols!
+        let off_opts = LlvmEmitOptions {
+            whole_program: true,
+            coverage_guided: false,
+            ..Default::default()
+        };
+        let out_off = emit_core_prog_llvm(&prog, &host_tgt, &off_opts).unwrap();
+        let ir_off = &out_off.cgus[0].ir;
+        assert!(!ir_off.contains("__bedrock_cov_map"));
+        assert!(!ir_off.contains("__bedrock_cov_prev"));
+        assert!(!ir_off.contains("bedrock_cov_cmp"));
+
+        // 2. coverage_guided: true => instruments sut_check, skips __bedrock_test_0 & prop/dst.rkt,
+        //    suppresses memory(none) on sut_check, and verifies cleanly with clang (with & without -g)!
+        for dbg in [false, true] {
+            let on_opts = LlvmEmitOptions {
+                whole_program: true,
+                debug: dbg,
+                ub_attrs: true,
+                coverage_guided: true,
+                ..Default::default()
+            };
+            let out_on = emit_core_prog_llvm(&prog, &host_tgt, &on_opts).unwrap();
+            let ir_on = &out_on.cgus[0].ir;
+            assert!(ir_on.contains("@__bedrock_cov_map = external global [65536 x i8]"));
+            assert!(ir_on.contains("@__bedrock_cov_prev = external global i32"));
+            assert!(ir_on.contains("declare void @bedrock_cov_cmp(i32, i64, i64)"));
+            assert!(ir_on.contains("declare i8 @llvm.uadd.sat.i8(i8, i8)"));
+            assert!(ir_on.contains("call void @bedrock_cov_cmp("));
+            // Instrumented sut_check must NOT retain `memory(none)`!
+            let sut_hdr = ir_on
+                .lines()
+                .find(|l| l.contains("@sut_check("))
+                .expect("sut_check header");
+            assert!(
+                !sut_hdr.contains("memory(none)"),
+                "instrumented function must not carry memory(none): {}",
+                sut_hdr
+            );
+            // Skipped wrapper __bedrock_test_0 must NOT touch __bedrock_cov_map
+            let wrap_body = ir_on
+                .split("@__bedrock_test_0(")
+                .nth(1)
+                .unwrap()
+                .split("\n}\n")
+                .next()
+                .unwrap();
+            assert!(!wrap_body.contains("__bedrock_cov_map"));
+
+            verify_ir_with_clang(ir_on, &[]);
+        }
+
+        // 3. Verify linking instrumented LLVM IR + runtime.rs weak DST_C + prop_runner strong
+        //    C_DST_RUNTIME_PRELUDE via real clang succeeds with zero duplicate symbol errors!
+        if let Ok(clang) = crate::target::find_clang() {
+            let on_opts = LlvmEmitOptions {
+                whole_program: true,
+                coverage_guided: true,
+                ..Default::default()
+            };
+            let out_on = emit_core_prog_llvm(&prog, &host_tgt, &on_opts).unwrap();
+            let rt_src = crate::kernel::runtime::emit_c_runtime_source(&out_on.needed_runtime_syms)
+                .expect("runtime source for bedrock_dst_state");
+            let tmp = std::env::temp_dir().join(format!(
+                "bedrock-cov-link-test-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp);
+            std::fs::create_dir_all(&tmp).unwrap();
+            let ll_p = tmp.join("sut.ll");
+            let rt_p = tmp.join("rt.c");
+            let main_p = tmp.join("main.c");
+            let exe_p = tmp.join("cov_test");
+            std::fs::write(&ll_p, &out_on.cgus[0].ir).unwrap();
+            std::fs::write(&rt_p, &rt_src).unwrap();
+            let main_c = format!(
+                "#include <stdio.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n{}\n\
+                 extern int64_t sut_check(int64_t, int32_t);\n\
+                 int main(void) {{\n\
+                   dst_reset_campaign();\n\
+                   dst_reset_trial(~0ULL, 0, 1);\n\
+                   int64_t r = sut_check(0x1337, 1);\n\
+                   int edges = 0;\n\
+                   for (int i = 0; i < 65536; i++) if (__bedrock_cov_map[i]) edges++;\n\
+                   int states = 0;\n\
+                   for (int i = 0; i < 16384; i++) if (g_dst_state_map[i]) states++;\n\
+                   return (r == 4 && edges >= 2 && g_cov_cmp_dirty && states == 1) ? 0 : 1;\n\
+                 }}\n",
+                crate::prop_runner::C_DST_RUNTIME_PRELUDE
+            );
+            std::fs::write(&main_p, main_c).unwrap();
+            let link_out = std::process::Command::new(&clang)
+                .args(["-O1", "-Wno-override-module"])
+                .arg(&ll_p)
+                .arg(&rt_p)
+                .arg(&main_p)
+                .arg("-o")
+                .arg(&exe_p)
+                .output()
+                .expect("run clang link");
+            assert!(
+                link_out.status.success(),
+                "clang link failed:\n{}",
+                String::from_utf8_lossy(&link_out.stderr)
+            );
+            let run_out = std::process::Command::new(&exe_p)
+                .output()
+                .expect("run cov_test");
+            let _ = std::fs::remove_dir_all(&tmp);
+            assert!(
+                run_out.status.success(),
+                "cov_test returned non-zero (expected live edge + cmp + dst_state signals)"
+            );
+        }
     }
 }

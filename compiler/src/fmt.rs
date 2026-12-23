@@ -666,6 +666,7 @@ fn is_standalone_keyword(kw: &str) -> bool {
         kw,
         "#:cold"
             | "#:send"
+            | "#:static"
             | "#:static-zero"
             | "#:mut"
             | "#:abort"
@@ -792,7 +793,7 @@ fn should_force_break(elems: &[CstNode]) -> bool {
             has_inv || member_count >= 2
         }
         "define-actor" | "package" | "match" | "switch" | "cond" | "handle" | "loop" => true,
-        "define-test" => {
+        "define-test" | "define-dst" => {
             elems.len() > 3 || elems.get(2).map_or(false, |e| matches!(e.kind, CstKind::List { .. }))
         }
         "let" | "let*" | "let-view" | "with-view" => {
@@ -1319,7 +1320,7 @@ impl Printer {
             Some("define-struct" | "define-union") => {
                 self.format_type_decl_list(delim, elems, trailing_trivia, body_indent);
             }
-            Some("define-actor" | "package" | "define-test" | "define-dispatch-table") => {
+            Some("define-actor" | "package" | "define-test" | "define-dst" | "define-dispatch-table") => {
                 self.format_header1_body_list(delim, elems, trailing_trivia, body_indent);
             }
             Some("let" | "let*" | "for-index") => {

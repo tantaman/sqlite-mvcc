@@ -55,6 +55,13 @@ pub fn is_pure_runtime_symbol(c_name: &str) -> bool {
             | "bedrock_epoch_retire"
             | "bedrock_epoch_stats"
             | "bedrock_epoch_reclaim"
+            | "bedrock_dst_state"
+            | "bedrock_dst_maximize"
+            | "bedrock_dst_minimize"
+            | "bedrock_dst_assert"
+            | "bedrock_dst_expect"
+            | "bedrock_dst_event"
+            | "bedrock_dst_swarm_mask"
     )
 }
 
@@ -442,15 +449,17 @@ struct ReachWalker<'a> {
     idx: &'a ProgramIndex<'a>,
     reachable: BTreeSet<DeclId>,
     worklist: Vec<DeclId>,
+    deterministic_test: bool,
     impure_reason: Option<String>,
 }
 
 impl<'a> ReachWalker<'a> {
-    fn new(idx: &'a ProgramIndex<'a>, has_extra_c: bool) -> Self {
+    fn new(idx: &'a ProgramIndex<'a>, has_extra_c: bool, deterministic_test: bool) -> Self {
         Self {
             idx,
             reachable: BTreeSet::new(),
             worklist: Vec::new(),
+            deterministic_test,
             impure_reason: if has_extra_c {
                 Some("uses --extra-c".to_string())
             } else {
@@ -491,7 +500,9 @@ impl<'a> ReachWalker<'a> {
 
     fn enqueue_effect(&mut self, r: &KRef, cur_mod: &str) {
         if r.is_suspend() {
-            self.mark_impure(format!("uses {}", r.name));
+            if !self.deterministic_test {
+                self.mark_impure(format!("uses {}", r.name));
+            }
             return;
         }
         if let Some(k) = ProgramIndex::resolve(r, cur_mod, &self.idx.effects, &self.idx.effect_by_name) {
@@ -1174,7 +1185,13 @@ impl<'a> ReachWalker<'a> {
                 }
                 DeclKind::ImportC => {
                     if let Some(&(mp, im)) = self.idx.imports_c.get(&id.kref) {
-                        if !is_pure_runtime_symbol(&im.c_name) {
+                        let allowed = is_pure_runtime_symbol(&im.c_name)
+                            || (self.deterministic_test
+                                && (im.attrs.pure
+                                    || crate::kernel::effects::is_deterministic_runtime_symbol(
+                                        &im.c_name,
+                                    )));
+                        if !allowed {
                             self.mark_impure(format!("calls C import `{}`", im.c_name));
                         }
                         for p in &im.params {
@@ -1250,7 +1267,7 @@ pub fn analyze_test(
     test: &DTest,
     config: &TestVerdictConfig,
 ) -> TestAnalysis {
-    let mut walker = ReachWalker::new(idx, config.has_extra_c);
+    let mut walker = ReachWalker::new(idx, config.has_extra_c, test.deterministic);
     if let Some(ref p) = test.prop_param {
         walker.visit_type(&p.ty, entry_mod_path);
         if config.prop_uncached {
@@ -1269,6 +1286,7 @@ pub fn analyze_test(
 
     let mut body_w = Writer::for_hash();
     test.prop_param.put(&mut body_w);
+    test.deterministic.put(&mut body_w);
     test.max_allocs.put(&mut body_w);
     test.max_bytes.put(&mut body_w);
     test.body.put(&mut body_w);
@@ -1280,6 +1298,7 @@ pub fn analyze_test(
     config_hash.put(&mut verdict_w);
     verdict_w.str(&test.name);
     test.prop_param.put(&mut verdict_w);
+    test.deterministic.put(&mut verdict_w);
     test.max_allocs.put(&mut verdict_w);
     test.max_bytes.put(&mut verdict_w);
     if test.prop_param.is_some() {

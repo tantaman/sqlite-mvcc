@@ -45,6 +45,13 @@ struct OwnVar {
     borrow_root_ids: HashSet<usize>,
     mutable_scalar: bool,
     fn_caps: Vec<(OwnVar, Mode)>,
+    /// Captured closure parameters (from enclosing `define-fn` / `lambda`) whose
+    /// own captures are opaque at this function boundary.
+    fn_param_caps: Vec<OwnVar>,
+    /// True if this binding is a parameter of a `define-fn`, `export-c`, `lambda`, or handler.
+    is_param: bool,
+    /// For a `define-fn` parameter `[f : (Fn ...) #:scoped-to sc]`, the `OwnVar::id` of `sc`.
+    scoped_to_var_id: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -141,6 +148,11 @@ struct OwnChecker<'a> {
     borrow_param_roots: HashSet<String>,
     /// VarIds of enclosing `define-fn` / `export-c` immutable `Ref` parameters (valid loop `Ref` borrow roots).
     fn_ref_param_ids: HashSet<usize>,
+    /// VarIds of all parameters of the enclosing `define-fn` / `export-c` / actor handler.
+    fn_param_ids: HashSet<usize>,
+    /// Pinned `Mode::Ref` loans installed by `#:scoped-to <scope>` calls, keyed by the scope
+    /// variable's root `OwnVar::id`. Removed when that scope variable exits its lexical scope.
+    pinned_loans: HashMap<usize, Vec<Rc<Loan>>>,
     /// Stack of active `loop` ownership scopes (innermost last).
     loop_scopes: Vec<LoopOwnScope>,
     /// Borrow-return policy for the enclosing `define-fn`, if its return type contains borrows.
@@ -153,6 +165,8 @@ struct OwnChecker<'a> {
     epoch_root_scopes: Vec<Vec<usize>>,
     /// Type parameters of the enclosing `define-fn` constrained by `[T #:send]`.
     send_tyvars: HashSet<String>,
+    /// Type parameters of the enclosing `define-fn` permitting linear instantiation (`[T #:linear]`).
+    linear_tyvars: HashSet<String>,
 }
 
 impl<'a> OwnChecker<'a> {
@@ -165,7 +179,10 @@ impl<'a> OwnChecker<'a> {
             exit_scopes: Vec::new(),
             borrow_param_roots: HashSet::new(),
             fn_ref_param_ids: HashSet::new(),
+            fn_param_ids: HashSet::new(),
+            pinned_loans: HashMap::new(),
             send_tyvars: HashSet::new(),
+            linear_tyvars: HashSet::new(),
             loop_scopes: Vec::new(),
             ret_borrow_mode: None,
             allowed_ret_roots: HashSet::new(),
@@ -196,7 +213,7 @@ impl<'a> OwnChecker<'a> {
     }
 
     fn is_linear(&self, ty: &Type) -> bool {
-        self.env.layout(8).is_linear(ty)
+        self.env.layout(8).is_linear_with_tyvars(ty, &self.linear_tyvars)
     }
 
     fn type_borrow_mode(&self, ty: &Type) -> Option<Mode> {
@@ -205,6 +222,113 @@ impl<'a> OwnChecker<'a> {
 
     fn is_sendable(&self, ty: &Type) -> bool {
         self.env.layout(8).is_sendable_with_tyvars(ty, &self.send_tyvars)
+    }
+
+    fn remove_pinned_loans(&mut self, ids: &[usize]) {
+        for id in ids {
+            self.pinned_loans.remove(id);
+        }
+    }
+
+    fn merge_pinned_loans(
+        base: &HashMap<usize, Vec<Rc<Loan>>>,
+        branches: Vec<HashMap<usize, Vec<Rc<Loan>>>>,
+    ) -> HashMap<usize, Vec<Rc<Loan>>> {
+        let mut out = base.clone();
+        for br in branches {
+            for (k, loans) in br {
+                let entry = out.entry(k).or_default();
+                for ln in loans {
+                    if !entry.iter().any(|existing| existing.id == ln.id) {
+                        entry.push(ln);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn check_static_captures(
+        &self,
+        ov_caps: &[(OwnVar, Mode)],
+        fn_param_caps: &[OwnVar],
+        loc: &Loc,
+    ) -> Result<(), String> {
+        if let Some((cap_ov, _)) = ov_caps.first() {
+            return Err(format!(
+                "bedrock [ownership]: {}: `#:static` closure cannot capture local variable `{}`; pass owned data via parameter or `(Shared T)`",
+                loc, cap_ov.name
+            ));
+        }
+        for fp_ov in fn_param_caps {
+            if !matches!(fp_ov.ty, Type::Fn(_, _, q) if q.static_cap) {
+                return Err(format!(
+                    "bedrock [ownership]: {}: `#:static` closure cannot capture non-`#:static` closure `{}`; pass owned data via parameter or `(Shared T)`",
+                    loc, fp_ov.name
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_scoped_to_captures(
+        &mut self,
+        sc_roots: &HashSet<usize>,
+        sc_display_name: &str,
+        ov_caps: &[(OwnVar, Mode)],
+        fn_param_caps: &[OwnVar],
+        loc: &Loc,
+    ) -> Result<(), String> {
+        if sc_roots.is_empty() {
+            return Err(format!(
+                "bedrock [ownership]: {}: `#:scoped-to` scope argument `{}` must be a bound variable or borrowed place",
+                loc, sc_display_name
+            ));
+        }
+        for (cap_ov, _cmode) in ov_caps {
+            for &sc_rid in sc_roots {
+                let outlives = if sc_rid == STATIC_BORROW_ROOT_ID || self.fn_param_ids.contains(&sc_rid) {
+                    false
+                } else {
+                    cap_ov.id < sc_rid
+                        && cap_ov.borrow_root_ids.iter().all(|&rid| rid < sc_rid)
+                };
+                if !outlives {
+                    return Err(format!(
+                        "bedrock [ownership]: {}: scoped closure cannot capture `{}` because it does not outlive scope `{}` (`#:scoped-to`)",
+                        loc, cap_ov.name, sc_display_name
+                    ));
+                }
+                let lid = self.fresh_id();
+                self.pinned_loans.entry(sc_rid).or_default().push(Rc::new(Loan {
+                    id: lid,
+                    kind: Mode::Ref,
+                    place: cap_ov.place.clone(),
+                    loc: loc.clone(),
+                }));
+            }
+        }
+        for fp_ov in fn_param_caps {
+            if matches!(fp_ov.ty, Type::Fn(_, _, q) if q.static_cap) {
+                continue;
+            }
+            for &sc_rid in sc_roots {
+                let ok = if fp_ov.scoped_to_var_id == Some(sc_rid) {
+                    true
+                } else if sc_rid == STATIC_BORROW_ROOT_ID || self.fn_param_ids.contains(&sc_rid) {
+                    false
+                } else {
+                    fp_ov.id < sc_rid
+                };
+                if !ok {
+                    return Err(format!(
+                        "bedrock [ownership]: {}: scoped closure cannot capture closure `{}` because it does not outlive scope `{}` (`#:scoped-to`)",
+                        loc, fp_ov.name, sc_display_name
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn check_send_captures(&self, ov_caps: &[(OwnVar, Mode)], loc: &Loc) -> Result<(), String> {
@@ -260,6 +384,9 @@ impl<'a> OwnChecker<'a> {
             borrow_root_ids,
             mutable_scalar,
             fn_caps,
+            fn_param_caps: Vec::new(),
+            is_param: false,
+            scoped_to_var_id: None,
         }
     }
 
@@ -745,7 +872,7 @@ impl<'a> OwnChecker<'a> {
                 ));
             }
         }
-        for ln in &ctx.loans {
+        for ln in ctx.loans.iter().chain(self.pinned_loans.values().flatten()) {
             if derived_from.contains(&ln.id) {
                 continue;
             }
@@ -796,7 +923,7 @@ impl<'a> OwnChecker<'a> {
                 }
             }
         }
-        for ln in &ctx.loans {
+        for ln in ctx.loans.iter().chain(self.pinned_loans.values().flatten()) {
             if ov.derived_from.contains(&ln.id) {
                 continue;
             }
@@ -942,7 +1069,7 @@ impl<'a> OwnChecker<'a> {
         expr: &Expr,
         bound: &HashSet<String>,
         oenv: &ScopeMap<OwnVar>,
-    ) -> (Vec<KParam>, Vec<(OwnVar, Mode)>) {
+    ) -> (Vec<KParam>, Vec<(OwnVar, Mode)>, Vec<OwnVar>) {
         let mut caps: HashMap<String, Mode> = HashMap::new();
         let mut ov_caps: HashMap<usize, (OwnVar, Mode)> = HashMap::new();
         self.walk_captures(expr, bound, oenv, &mut caps, &mut ov_caps);
@@ -956,15 +1083,22 @@ impl<'a> OwnChecker<'a> {
                     name: n.clone(),
                     mode: caps[&n],
                     ty: ov.ty.clone(),
+                    scoped_to: None,
                 }
             })
             .collect();
+        let mut fn_param_list: Vec<OwnVar> = ov_caps
+            .values()
+            .filter(|(ov, _)| ov.is_param && matches!(ov.ty, Type::Fn(_, _, _)))
+            .map(|(ov, _)| ov.clone())
+            .collect();
+        fn_param_list.sort_by_key(|ov| ov.id);
         let mut ov_list: Vec<(OwnVar, Mode)> = ov_caps
             .into_values()
             .filter(|(ov, _)| !matches!(ov.ty, Type::Fn(_, _, _)))
             .collect();
         ov_list.sort_by_key(|(ov, _)| ov.id);
-        (kparams, ov_list)
+        (kparams, ov_list, fn_param_list)
     }
 
     fn record_ov_cap(
@@ -1000,6 +1134,9 @@ impl<'a> OwnChecker<'a> {
                 // Transitively inherit captures of any referenced local closure variable!
                 for (inner_ov, inner_mode) in &ov.fn_caps {
                     Self::record_ov_cap(inner_ov, *inner_mode, oenv, caps, ov_caps);
+                }
+                for inner_fp in &ov.fn_param_caps {
+                    Self::record_ov_cap(inner_fp, Mode::Ref, oenv, caps, ov_caps);
                 }
             }
         }
@@ -1758,28 +1895,34 @@ impl<'a> OwnChecker<'a> {
                 if matches!(kind, LetKind::Sequential | LetKind::Var) {
                     for b in bindings {
                         let ep_borrow = is_epoch_load(&b.init);
-                        let (init2, mv2, b_fn_caps, init_prov) = if ep_borrow {
+                        let (init2, mv2, b_fn_caps, b_fn_param_caps, init_prov) = if ep_borrow {
                             let (i2, m2) = self.check_expr_borrowed(&b.init, Mode::Ref, &ctx2, mv)?;
-                            (i2, m2, Vec::new(), BorrowProv::default())
+                            (i2, m2, Vec::new(), Vec::new(), BorrowProv::default())
                         } else if matches!(b.init.kind, ExprKind::Lambda { .. }) {
-                            let (i2, m2, _, ov_caps) = self.check_lambda_with_caps(&b.init, &ctx2, mv)?;
-                            (i2, m2, ov_caps, BorrowProv::default())
+                            let (i2, m2, _, ov_caps, fp_caps) = self.check_lambda_with_caps(&b.init, &ctx2, mv)?;
+                            (i2, m2, ov_caps, fp_caps, BorrowProv::default())
                         } else if matches!(&b.init.kind, ExprKind::Var { top_ref: None, .. })
                             && matches!(b.init.ty_ref(), Type::Fn(_, _, _))
                         {
                             let (i2, m2) = self.check_expr_borrowed(&b.init, Mode::Ref, &ctx2, mv)?;
-                            let fcaps = if let ExprKind::Var { name, .. } = &b.init.kind {
+                            let (fcaps, fpcaps) = if let ExprKind::Var { name, .. } = &b.init.kind {
                                 ctx2.oenv
                                     .get(name)
-                                    .map(|ov| ov.fn_caps.clone())
+                                    .map(|ov| {
+                                        let mut fps = ov.fn_param_caps.clone();
+                                        if ov.is_param {
+                                            fps.push(ov.clone());
+                                        }
+                                        (ov.fn_caps.clone(), fps)
+                                    })
                                     .unwrap_or_default()
                             } else {
-                                Vec::new()
+                                (Vec::new(), Vec::new())
                             };
-                            (i2, m2, fcaps, BorrowProv::default())
+                            (i2, m2, fcaps, fpcaps, BorrowProv::default())
                         } else {
                             let (i2, m2, prov) = self.check_expr_prov(&b.init, &ctx2, mv)?;
-                            (i2, m2, Vec::new(), prov)
+                            (i2, m2, Vec::new(), Vec::new(), prov)
                         };
                         mv = mv2;
                         let bty = b.ty_ann.clone().unwrap_or_else(|| init2.ty_ref().clone());
@@ -1859,6 +2002,7 @@ impl<'a> OwnChecker<'a> {
                                 is_var,
                                 b_fn_caps,
                             );
+                            ov.fn_param_caps = b_fn_param_caps;
                             if matches!(bty, Type::Ptr(_) | Type::Slice(_, _)) {
                                 let prs = if !init_prov.roots.is_empty() {
                                     init_prov.roots
@@ -1884,34 +2028,40 @@ impl<'a> OwnChecker<'a> {
                         });
                     }
                 } else {
-                    let mut all_fcaps: Vec<Vec<(OwnVar, Mode)>> = Vec::with_capacity(bindings.len());
+                    let mut all_fcaps: Vec<(Vec<(OwnVar, Mode)>, Vec<OwnVar>)> = Vec::with_capacity(bindings.len());
                     let mut all_provs: Vec<BorrowProv> = Vec::with_capacity(bindings.len());
                     let mut eval_ctx = ctx.clone();
                     for b in bindings {
                         let ep_borrow = is_epoch_load(&b.init);
-                        let (init2, mv2, b_fn_caps, init_prov) = if ep_borrow {
+                        let (init2, mv2, b_fn_caps, b_fn_param_caps, init_prov) = if ep_borrow {
                             let (i2, m2) = self.check_expr_borrowed(&b.init, Mode::Ref, &eval_ctx, mv)?;
-                            (i2, m2, Vec::new(), BorrowProv::default())
+                            (i2, m2, Vec::new(), Vec::new(), BorrowProv::default())
                         } else if matches!(b.init.kind, ExprKind::Lambda { .. }) {
-                            let (i2, m2, _, ov_caps) = self.check_lambda_with_caps(&b.init, &eval_ctx, mv)?;
-                            (i2, m2, ov_caps, BorrowProv::default())
+                            let (i2, m2, _, ov_caps, fp_caps) = self.check_lambda_with_caps(&b.init, &eval_ctx, mv)?;
+                            (i2, m2, ov_caps, fp_caps, BorrowProv::default())
                         } else if matches!(&b.init.kind, ExprKind::Var { top_ref: None, .. })
                             && matches!(b.init.ty_ref(), Type::Fn(_, _, _))
                         {
                             let (i2, m2) = self.check_expr_borrowed(&b.init, Mode::Ref, &eval_ctx, mv)?;
-                            let fcaps = if let ExprKind::Var { name, .. } = &b.init.kind {
+                            let (fcaps, fpcaps) = if let ExprKind::Var { name, .. } = &b.init.kind {
                                 eval_ctx
                                     .oenv
                                     .get(name)
-                                    .map(|ov| ov.fn_caps.clone())
+                                    .map(|ov| {
+                                        let mut fps = ov.fn_param_caps.clone();
+                                        if ov.is_param {
+                                            fps.push(ov.clone());
+                                        }
+                                        (ov.fn_caps.clone(), fps)
+                                    })
                                     .unwrap_or_default()
                             } else {
-                                Vec::new()
+                                (Vec::new(), Vec::new())
                             };
-                            (i2, m2, fcaps, BorrowProv::default())
+                            (i2, m2, fcaps, fpcaps, BorrowProv::default())
                         } else {
                             let (i2, m2, prov) = self.check_expr_prov(&b.init, &eval_ctx, mv)?;
-                            (i2, m2, Vec::new(), prov)
+                            (i2, m2, Vec::new(), Vec::new(), prov)
                         };
                         for (lmode, lpl, _, lloc) in &init_prov.loans {
                             eval_ctx.loans.push(Rc::new(Loan {
@@ -1923,7 +2073,7 @@ impl<'a> OwnChecker<'a> {
                         }
                         mv = mv2;
                         let bty = b.ty_ann.clone().unwrap_or_else(|| init2.ty_ref().clone());
-                        all_fcaps.push(b_fn_caps);
+                        all_fcaps.push((b_fn_caps, b_fn_param_caps));
                         all_provs.push(init_prov);
                         bs2.push(LetBinding {
                             name: b.name.clone(),
@@ -1932,7 +2082,7 @@ impl<'a> OwnChecker<'a> {
                             init: init2,
                         });
                     }
-                    for ((b, fcaps), init_prov) in bs2
+                    for ((b, (fcaps, fpcaps)), init_prov) in bs2
                         .iter()
                         .zip(all_fcaps.into_iter())
                         .zip(all_provs.into_iter())
@@ -2015,6 +2165,7 @@ impl<'a> OwnChecker<'a> {
                                 false,
                                 fcaps,
                             );
+                            ov.fn_param_caps = fpcaps;
                             if matches!(bty, Type::Ptr(_) | Type::Slice(_, _)) {
                                 let prs = if !init_prov.roots.is_empty() {
                                     init_prov.roots
@@ -2033,7 +2184,9 @@ impl<'a> OwnChecker<'a> {
                     }
                 }
 
-                let (body2, mut mv_after, body_prov) = self.check_expr_prov(body, &ctx2, mv)?;
+                let body_res = self.check_expr_prov(body, &ctx2, mv);
+                self.remove_pinned_loans(&binding_ids);
+                let (body2, mut mv_after, body_prov) = body_res?;
                 self.check_no_escape_scope(&ty, &body_prov, &scope_local_ids, "let", loc)?;
                 let body_is_never = *body2.ty_ref() == Type::Never;
                 // Enforce linearity & compute drops in REVERSE order of bindings
@@ -2084,8 +2237,12 @@ impl<'a> OwnChecker<'a> {
                 }
                 let (c2, mv1) = self.check_expr(cond, ctx, moved)?;
                 let outer_linear = self.live_linear_vars(ctx, &mv1);
+                let saved_pinned = self.pinned_loans.clone();
                 let (t2, mv_t, prov_t) = self.check_expr_prov(then_br, ctx, mv1.clone())?;
+                let pinned_t = std::mem::replace(&mut self.pinned_loans, saved_pinned.clone());
                 let (f2, mv_f, prov_f) = self.check_expr_prov(else_br, ctx, mv1)?;
+                let pinned_f = std::mem::take(&mut self.pinned_loans);
+                self.pinned_loans = Self::merge_pinned_loans(&saved_pinned, vec![pinned_t, pinned_f]);
                 let t_never = *t2.ty_ref() == Type::Never;
                 let f_never = *f2.ty_ref() == Type::Never;
                 self.check_linear_branch_agreement(
@@ -2205,11 +2362,20 @@ impl<'a> OwnChecker<'a> {
 
                 let mut mv = moved;
                 let mut args2 = Vec::with_capacity(args.len());
+                let mut arg_roots: Vec<HashSet<usize>> = Vec::with_capacity(args.len());
+                let mut arg_names: Vec<String> = Vec::with_capacity(args.len());
+                let mut pending_scoped: Vec<(String, Loc, Vec<(OwnVar, Mode)>, Vec<OwnVar>)> = Vec::new();
                 for (idx, (a, p)) in args.iter().zip(fparams.iter()).enumerate() {
                     let i_idx = idx as isize;
                     let is_from_arg = ret_bmode.is_some() && from_set.contains(&p.name);
                     if matches!(a.kind, ExprKind::Lambda { .. }) {
-                        let (a2, mv2, _, lam_ov_caps) = self.check_lambda_with_caps(a, &cur_ctx, mv)?;
+                        let (a2, mv2, _, lam_ov_caps, lam_fp_caps) = self.check_lambda_with_caps(a, &cur_ctx, mv)?;
+                        if matches!(p.ty, Type::Fn(_, _, q) if q.static_cap) {
+                            self.check_static_captures(&lam_ov_caps, &lam_fp_caps, &a.loc)?;
+                        }
+                        if matches!(p.ty, Type::Fn(_, _, q) if q.send) {
+                            self.check_send_captures(&lam_ov_caps, &a.loc)?;
+                        }
                         for (cap_ov, cmode) in &lam_ov_caps {
                             if *cmode == Mode::Mut && cap_ov.mode == Mode::Ref {
                                 return Err(format!(
@@ -2225,6 +2391,16 @@ impl<'a> OwnChecker<'a> {
                             accesses.push((i_idx, *cmode, cap_ov.place.clone(), cap_ov.name.clone()));
                             cur_ctx = self.ctx_with_loan(&cur_ctx, Mode::Ref, Some(cap_ov.place.clone()), &a.loc);
                         }
+                        if let Some(ref sc_param) = p.scoped_to {
+                            pending_scoped.push((
+                                sc_param.clone(),
+                                a.loc.clone(),
+                                lam_ov_caps,
+                                lam_fp_caps,
+                            ));
+                        }
+                        arg_roots.push(HashSet::new());
+                        arg_names.push(p.name.clone());
                         mv = mv2;
                         args2.push(a2);
                     } else if matches!(&a.kind, ExprKind::Var { top_ref: None, .. })
@@ -2235,11 +2411,20 @@ impl<'a> OwnChecker<'a> {
                             ExprKind::Var { name, .. } => name.as_str(),
                             _ => "",
                         };
-                        let fcaps = ctx
+                        let (fcaps, fpcaps) = ctx
                             .oenv
                             .get(aname)
-                            .map(|ov| ov.fn_caps.clone())
+                            .map(|ov| {
+                                let mut fps = ov.fn_param_caps.clone();
+                                if ov.is_param {
+                                    fps.push(ov.clone());
+                                }
+                                (ov.fn_caps.clone(), fps)
+                            })
                             .unwrap_or_default();
+                        if matches!(p.ty, Type::Fn(_, _, q) if q.static_cap) {
+                            self.check_static_captures(&fcaps, &fpcaps, &a.loc)?;
+                        }
                         if matches!(p.ty, Type::Fn(_, _, q) if q.send) {
                             self.check_send_captures(&fcaps, &a.loc)?;
                         }
@@ -2263,6 +2448,16 @@ impl<'a> OwnChecker<'a> {
                             accesses.push((i_idx, *cmode, cap_ov.place.clone(), cap_ov.name.clone()));
                             cur_ctx = self.ctx_with_loan(&cur_ctx, Mode::Ref, Some(cap_ov.place.clone()), &a.loc);
                         }
+                        if let Some(ref sc_param) = p.scoped_to {
+                            pending_scoped.push((
+                                sc_param.clone(),
+                                a.loc.clone(),
+                                fcaps,
+                                fpcaps,
+                            ));
+                        }
+                        arg_roots.push(HashSet::new());
+                        arg_names.push(aname.to_string());
                         mv = mv2;
                         args2.push(a2);
                     } else {
@@ -2272,6 +2467,8 @@ impl<'a> OwnChecker<'a> {
                             Mode::Mut => {
                                 if a_is_borrow_expr {
                                     let (a2, mv2, a_prov) = self.check_expr_prov(a, &cur_ctx, mv)?;
+                                    arg_roots.push(a_prov.roots.clone());
+                                    arg_names.push(p.name.clone());
                                     for (_, lpl, _, lloc) in &a_prov.loans {
                                         cur_ctx = self.ctx_with_loan(&cur_ctx, Mode::Ref, Some(lpl.clone()), lloc);
                                         accesses.push((i_idx, Mode::Mut, lpl.clone(), p.name.clone()));
@@ -2287,8 +2484,10 @@ impl<'a> OwnChecker<'a> {
                                     args2.push(a2);
                                 } else {
                                     let pinfo = self.require_mut_place(a, &cur_ctx, &mv, &a.loc, "Mut argument")?;
+                                    let rs = self.expr_borrow_roots(a, &cur_ctx.oenv);
+                                    arg_roots.push(rs.clone());
+                                    arg_names.push(pinfo.0.clone());
                                     if is_from_arg {
-                                        let rs = self.expr_borrow_roots(a, &cur_ctx.oenv);
                                         if rs.is_empty() {
                                             call_prov.roots.insert(self.fresh_id());
                                         } else {
@@ -2307,6 +2506,8 @@ impl<'a> OwnChecker<'a> {
                             Mode::Ref => {
                                 if a_is_borrow_expr {
                                     let (a2, mv2, a_prov) = self.check_expr_prov(a, &cur_ctx, mv)?;
+                                    arg_roots.push(a_prov.roots.clone());
+                                    arg_names.push(p.name.clone());
                                     for (_, lpl, _, lloc) in &a_prov.loans {
                                         cur_ctx = self.ctx_with_loan(&cur_ctx, Mode::Ref, Some(lpl.clone()), lloc);
                                         accesses.push((i_idx, Mode::Ref, lpl.clone(), p.name.clone()));
@@ -2321,6 +2522,14 @@ impl<'a> OwnChecker<'a> {
                                     args2.push(a2);
                                 } else {
                                     let pinfo = self.expr_place(a, &cur_ctx.oenv);
+                                    let rs = self.expr_borrow_roots(a, &cur_ctx.oenv);
+                                    arg_roots.push(rs.clone());
+                                    arg_names.push(
+                                        pinfo
+                                            .as_ref()
+                                            .map(|pi| pi.0.clone())
+                                            .unwrap_or_else(|| p.name.clone()),
+                                    );
                                     if is_from_arg {
                                         let Some(ref pi) = pinfo else {
                                             return Err(format!(
@@ -2328,7 +2537,6 @@ impl<'a> OwnChecker<'a> {
                                                 a.loc, p.name, callee_name
                                             ));
                                         };
-                                        let rs = self.expr_borrow_roots(a, &cur_ctx.oenv);
                                         if rs.is_empty() {
                                             call_prov.roots.insert(self.fresh_id());
                                         } else {
@@ -2348,6 +2556,8 @@ impl<'a> OwnChecker<'a> {
                             Mode::Owned => {
                                 let pinfo = self.expr_place(a, &cur_ctx.oenv);
                                 let (a2, mv2) = self.check_expr(a, &cur_ctx, mv)?;
+                                arg_roots.push(HashSet::new());
+                                arg_names.push(p.name.clone());
                                 if let Some(pi) = pinfo {
                                     accesses.push((i_idx, Mode::Ref, pi.1, pi.0));
                                 }
@@ -2358,6 +2568,20 @@ impl<'a> OwnChecker<'a> {
                     }
                 }
                 check_pairwise_exclusivity(&accesses, loc)?;
+                for (sc_param_name, aloc, ov_caps, fp_caps) in pending_scoped {
+                    let Some(sc_idx) = fparams.iter().position(|fp| fp.name == sc_param_name) else {
+                        return Err(format!(
+                            "bedrock [ownership]: {}: `#:scoped-to` target `{}` not found on callee `{}`",
+                            aloc, sc_param_name, callee_name
+                        ));
+                    };
+                    let sc_roots = arg_roots.get(sc_idx).cloned().unwrap_or_default();
+                    let sc_disp = arg_names
+                        .get(sc_idx)
+                        .map(|s| s.as_str())
+                        .unwrap_or(&sc_param_name);
+                    self.check_scoped_to_captures(&sc_roots, sc_disp, &ov_caps, &fp_caps, &aloc)?;
+                }
                 for eff in &effects {
                     self.record_abort(Some(eff), &mv, ctx, loc)?;
                 }
@@ -2490,7 +2714,7 @@ impl<'a> OwnChecker<'a> {
             }
 
             ExprKind::Lambda { .. } => {
-                let (lam2, mv2, _, _) = self.check_lambda_with_caps(e, ctx, moved)?;
+                let (lam2, mv2, _, _, _) = self.check_lambda_with_caps(e, ctx, moved)?;
                 Ok((lam2, mv2, BorrowProv::default()))
             }
 
@@ -2655,7 +2879,9 @@ impl<'a> OwnChecker<'a> {
                     field_ids.push(ov.id);
                     ctx2.oenv.insert(fnm.clone(), ov);
                 }
-                let (body2, mut mv_end, body_prov) = self.check_expr_prov(body, &ctx2, mv1)?;
+                let body_res = self.check_expr_prov(body, &ctx2, mv1);
+                self.remove_pinned_loans(&field_ids);
+                let (body2, mut mv_end, body_prov) = body_res?;
                 self.check_no_escape_scope(&ty, &body_prov, &field_ids, "destruct-struct", loc)?;
                 let body_is_never = *body2.ty_ref() == Type::Never;
                 let mut drops = Vec::new();
@@ -2952,10 +3178,13 @@ impl<'a> OwnChecker<'a> {
                     HashSet::new()
                 };
                 let outer_linear = self.live_linear_vars(ctx, &mv1);
+                let saved_pinned = self.pinned_loans.clone();
+                let mut arm_pinned_states: Vec<HashMap<usize, Vec<Rc<Loan>>>> = Vec::with_capacity(arms.len());
                 let mut arms2 = Vec::with_capacity(arms.len());
                 let mut arm_mvs: Vec<(bool, HashSet<usize>)> = Vec::with_capacity(arms.len());
                 let mut out_prov = BorrowProv::default();
                 for arm in arms {
+                    self.pinned_loans = saved_pinned.clone();
                     if arm.tag.is_none() && target_is_linear {
                         return Err(format!(
                             "bedrock [ownership]: {}: wildcard `_` arm cannot discard owned linear union `{}`; match all variants explicitly",
@@ -3058,7 +3287,15 @@ impl<'a> OwnChecker<'a> {
                         };
                         arm_ctx.oenv.insert(vn.clone(), ov);
                     }
-                    let (ab2, mut mv_end, arm_prov) = self.check_expr_prov(&arm.body, &arm_ctx, mv1.clone())?;
+                    let arm_all_ids: Vec<usize> = arm
+                        .vars
+                        .iter()
+                        .filter_map(|vn| arm_ctx.oenv.get(vn).map(|ov| ov.id))
+                        .collect();
+                    let arm_res = self.check_expr_prov(&arm.body, &arm_ctx, mv1.clone());
+                    self.remove_pinned_loans(&arm_all_ids);
+                    let (ab2, mut mv_end, arm_prov) = arm_res?;
+                    arm_pinned_states.push(std::mem::take(&mut self.pinned_loans));
                     self.check_no_escape_scope(&ty, &arm_prov, &arm_local_ids, "match", &arm.loc)?;
                     let is_never = *ab2.ty_ref() == Type::Never;
                     let mut drops = Vec::new();
@@ -3099,6 +3336,7 @@ impl<'a> OwnChecker<'a> {
                         loc: arm.loc.clone(),
                     });
                 }
+                self.pinned_loans = Self::merge_pinned_loans(&saved_pinned, arm_pinned_states);
                 self.check_linear_branch_agreement(&outer_linear, &arm_mvs, "match", loc)?;
                 let has_non_abort = arm_mvs.iter().any(|(n, _)| !n);
                 let mut mv_out = if has_non_abort { HashSet::new() } else { mv1 };
@@ -3131,11 +3369,15 @@ impl<'a> OwnChecker<'a> {
                 }
                 let (t2, mv1) = self.check_expr(target, ctx, moved)?;
                 let outer_linear = self.live_linear_vars(ctx, &mv1);
+                let saved_pinned = self.pinned_loans.clone();
+                let mut sw_pinned_states: Vec<HashMap<usize, Vec<Rc<Loan>>>> = Vec::with_capacity(arms.len() + 1);
                 let mut arms2 = Vec::with_capacity(arms.len());
                 let mut arm_mvs: Vec<(bool, HashSet<usize>)> = Vec::with_capacity(arms.len() + 1);
                 let mut out_prov = BorrowProv::default();
                 for arm in arms {
+                    self.pinned_loans = saved_pinned.clone();
                     let (ab2, mv_end, ap) = self.check_expr_prov(&arm.body, ctx, mv1.clone())?;
+                    sw_pinned_states.push(std::mem::take(&mut self.pinned_loans));
                     let is_never = *ab2.ty_ref() == Type::Never;
                     if !is_never {
                         out_prov.merge(ap);
@@ -3147,7 +3389,10 @@ impl<'a> OwnChecker<'a> {
                         loc: arm.loc.clone(),
                     });
                 }
+                self.pinned_loans = saved_pinned.clone();
                 let (def2, mv_def, dp) = self.check_expr_prov(default, ctx, mv1.clone())?;
+                sw_pinned_states.push(std::mem::take(&mut self.pinned_loans));
+                self.pinned_loans = Self::merge_pinned_loans(&saved_pinned, sw_pinned_states);
                 let def_never = *def2.ty_ref() == Type::Never;
                 if !def_never {
                     out_prov.merge(dp);
@@ -3484,11 +3729,15 @@ impl<'a> OwnChecker<'a> {
                     place: src_place,
                     loc: loc.clone(),
                 }));
+                let mut view_ids = Vec::with_capacity(new_bindings.len());
                 for (n, ov) in new_bindings {
+                    view_ids.push(ov.id);
                     ctx2.oenv
                         .insert(n, Self::with_borrow_roots(ov, view_roots.clone()));
                 }
-                let (body2, mv2, body_prov) = self.check_expr_prov(body, &ctx2, mv1)?;
+                let body_res = self.check_expr_prov(body, &ctx2, mv1);
+                self.remove_pinned_loans(&view_ids);
+                let (body2, mv2, body_prov) = body_res?;
                 Ok((
                     Expr::new(
                         ExprKind::LetView {
@@ -3545,7 +3794,13 @@ impl<'a> OwnChecker<'a> {
                 for (idx, (a, p)) in args.iter().zip(in_params.iter()).enumerate() {
                     let i_idx = idx as isize;
                     if matches!(a.kind, ExprKind::Lambda { .. }) {
-                        let (a2, mv2, _, lam_ov_caps) = self.check_lambda_with_caps(a, &cur_ctx, mv)?;
+                        let (a2, mv2, _, lam_ov_caps, lam_fp_caps) = self.check_lambda_with_caps(a, &cur_ctx, mv)?;
+                        if matches!(p.ty, Type::Fn(_, _, q) if q.static_cap) {
+                            self.check_static_captures(&lam_ov_caps, &lam_fp_caps, &a.loc)?;
+                        }
+                        if matches!(p.ty, Type::Fn(_, _, q) if q.send) {
+                            self.check_send_captures(&lam_ov_caps, &a.loc)?;
+                        }
                         for (cap_ov, cmode) in &lam_ov_caps {
                             if *cmode == Mode::Mut && cap_ov.mode == Mode::Ref {
                                 return Err(format!(
@@ -3571,11 +3826,20 @@ impl<'a> OwnChecker<'a> {
                             ExprKind::Var { name, .. } => name.as_str(),
                             _ => "",
                         };
-                        let fcaps = ctx
+                        let (fcaps, fpcaps) = ctx
                             .oenv
                             .get(aname)
-                            .map(|ov| ov.fn_caps.clone())
+                            .map(|ov| {
+                                let mut fps = ov.fn_param_caps.clone();
+                                if ov.is_param {
+                                    fps.push(ov.clone());
+                                }
+                                (ov.fn_caps.clone(), fps)
+                            })
                             .unwrap_or_default();
+                        if matches!(p.ty, Type::Fn(_, _, q) if q.static_cap) {
+                            self.check_static_captures(&fcaps, &fpcaps, &a.loc)?;
+                        }
                         if matches!(p.ty, Type::Fn(_, _, q) if q.send) {
                             self.check_send_captures(&fcaps, &a.loc)?;
                         }
@@ -3692,7 +3956,9 @@ impl<'a> OwnChecker<'a> {
                     bound_ids.push((vn.clone(), id, vm, vt.clone()));
                 }
 
-                let (body2, mut mv_end, body_prov) = self.check_expr_prov(body, &body_ctx, mv)?;
+                let body_res = self.check_expr_prov(body, &body_ctx, mv);
+                self.remove_pinned_loans(&all_view_ids);
+                let (body2, mut mv_end, body_prov) = body_res?;
                 self.check_no_escape_scope(&ty, &body_prov, &all_view_ids, "let-view", loc)?;
                 let body_is_never = *body2.ty_ref() == Type::Never;
                 let mut drops = Vec::new();
@@ -3738,13 +4004,42 @@ impl<'a> OwnChecker<'a> {
 
             ExprKind::ForIndex { var, bound, body } => {
                 let (b2, mv1) = self.check_expr(bound, ctx, moved)?;
+                let outer_var_ids: HashSet<usize> = ctx.oenv.values().map(|ov| ov.id).collect();
                 let mut ctx2 = ctx.clone();
                 for k in ctx.oenv.keys() {
                     Rc::make_mut(&mut ctx2.no_move).insert(k.to_string());
                 }
                 let ov = self.mk_var(var, Mode::Owned, b2.ty_ref().clone(), vec![PlaceSeg::Root(var.clone())], HashSet::new());
+                let var_id = ov.id;
                 ctx2.oenv.insert(var.clone(), ov);
-                let (body2, mv2) = self.check_expr(body, &ctx2, mv1)?;
+                let outer_pinned_before: usize = self
+                    .pinned_loans
+                    .iter()
+                    .filter(|(k, _)| outer_var_ids.contains(k))
+                    .map(|(_, v)| v.len())
+                    .sum();
+                let body_res = self.check_expr(body, &ctx2, mv1.clone());
+                self.remove_pinned_loans(&[var_id]);
+                let (body2, mv2) = body_res?;
+                let outer_pinned_after: usize = self
+                    .pinned_loans
+                    .iter()
+                    .filter(|(k, _)| outer_var_ids.contains(k))
+                    .map(|(_, v)| v.len())
+                    .sum();
+                if outer_pinned_after > outer_pinned_before {
+                    // Re-check a second iteration with the new outer pinned loans active so
+                    // mutating a variable earlier in the loop after spawning a scoped thread
+                    // later in the loop is caught!
+                    let saved_abort = self.abort_scopes.clone();
+                    let saved_exit = self.exit_scopes.clone();
+                    let saved_pinned = self.pinned_loans.clone();
+                    let recheck_res = self.check_expr(body, &ctx2, mv1);
+                    self.abort_scopes = saved_abort;
+                    self.exit_scopes = saved_exit;
+                    self.pinned_loans = saved_pinned;
+                    let _ = recheck_res?;
+                }
                 let body3 = self.maybe_wrap_discard(body2)?;
                 Ok((
                     Expr::new(
@@ -3954,10 +4249,40 @@ impl<'a> OwnChecker<'a> {
                     bind_modes,
                     allowed_ref_root_ids,
                     allowed_mut_root_ids,
-                    outer_var_ids,
+                    outer_var_ids: outer_var_ids.clone(),
                 });
-                let body_res = self.check_expr_prov(body, &ctx2, mv);
+                let all_loop_ids: Vec<usize> = bs2
+                    .iter()
+                    .filter_map(|b| ctx2.oenv.get(&b.name).map(|ov| ov.id))
+                    .collect();
+                let outer_pinned_before: usize = self
+                    .pinned_loans
+                    .iter()
+                    .filter(|(k, _)| outer_var_ids.contains(k))
+                    .map(|(_, v)| v.len())
+                    .sum();
+                let body_res = self.check_expr_prov(body, &ctx2, mv.clone());
+                self.remove_pinned_loans(&all_loop_ids);
+                let outer_pinned_after: usize = self
+                    .pinned_loans
+                    .iter()
+                    .filter(|(k, _)| outer_var_ids.contains(k))
+                    .map(|(_, v)| v.len())
+                    .sum();
+                let recheck_res = if body_res.is_ok() && outer_pinned_after > outer_pinned_before {
+                    let saved_abort = self.abort_scopes.clone();
+                    let saved_exit = self.exit_scopes.clone();
+                    let saved_pinned = self.pinned_loans.clone();
+                    let rr = self.check_expr_prov(body, &ctx2, mv);
+                    self.abort_scopes = saved_abort;
+                    self.exit_scopes = saved_exit;
+                    self.pinned_loans = saved_pinned;
+                    rr.map(|_| ())
+                } else {
+                    Ok(())
+                };
                 self.loop_scopes.pop();
+                recheck_res?;
                 let (body2, mut mv2, body_prov) = body_res?;
                 let body_is_never = *body2.ty_ref() == Type::Never;
                 let loop_local_ids: Vec<usize> = owned_loop_ids.iter().map(|(_, id, _)| *id).collect();
@@ -4186,7 +4511,7 @@ impl<'a> OwnChecker<'a> {
                     let ename = edecl.name.clone();
                     if matches!(ekind, EffectKind::Call | EffectKind::Resumable) {
                         let bound: HashSet<String> = c.vars.iter().cloned().collect();
-                        let (cap_params, ov_caps) = self.analyze_captures(&c.body, &bound, &ctx.oenv);
+                        let (cap_params, ov_caps, _) = self.analyze_captures(&c.body, &bound, &ctx.oenv);
                         for (cap_ov, cmode) in &ov_caps {
                             if *cmode == Mode::Mut && cap_ov.mode == Mode::Ref {
                                 return Err(format!(
@@ -4218,8 +4543,11 @@ impl<'a> OwnChecker<'a> {
                             }
                         }
                         let mut clause_lin_params: Vec<(String, usize, Type)> = Vec::new();
+                        let mut clause_all_ids: Vec<usize> = Vec::with_capacity(c.vars.len());
                         for (vn, ep) in c.vars.iter().zip(eparams.iter()) {
-                            let ov = self.mk_var(vn, ep.mode, ep.ty.clone(), vec![PlaceSeg::Root(vn.clone())], HashSet::new());
+                            let mut ov = self.mk_var(vn, ep.mode, ep.ty.clone(), vec![PlaceSeg::Root(vn.clone())], HashSet::new());
+                            ov.is_param = true;
+                            clause_all_ids.push(ov.id);
                             if ep.mode == Mode::Owned && self.is_linear(&ep.ty) {
                                 clause_lin_params.push((vn.clone(), ov.id, ep.ty.clone()));
                             }
@@ -4228,6 +4556,7 @@ impl<'a> OwnChecker<'a> {
                         let saved_ret_bm = self.ret_borrow_mode.take();
                         let cb_res = self.check_expr(&c.body, &cctx, moved.clone());
                         self.ret_borrow_mode = saved_ret_bm;
+                        self.remove_pinned_loans(&clause_all_ids);
                         let (cb2, mv_cb) = cb_res?;
                         if *cb2.ty_ref() != Type::Never {
                             for (vn, id, vty) in &clause_lin_params {
@@ -4269,14 +4598,17 @@ impl<'a> OwnChecker<'a> {
                     outer_linear_ids: outer_linear_ids.clone(),
                     defer_depth,
                 });
+                let saved_pinned_handle = self.pinned_loans.clone();
                 let body_res = self.check_expr_prov(body, &body_ctx, moved.clone());
                 let popped_scope = self.abort_scopes.pop().unwrap();
                 let (b2, mv_body, body_prov) = body_res?;
+                let body_pinned = std::mem::take(&mut self.pinned_loans);
                 let body_is_never = *b2.ty_ref() == Type::Never;
 
                 // Step 3: check #:abort clauses and verify linear agreement
                 let mut clauses2 = Vec::with_capacity(clauses.len());
                 let mut branch_mvs: Vec<(bool, HashSet<usize>)> = vec![(body_is_never, mv_body.clone())];
+                let mut handle_pinned_states = vec![body_pinned];
                 let mut out_prov = if body_is_never { BorrowProv::default() } else { body_prov };
                 for (cidx, c) in clauses.iter().enumerate() {
                     if let Some(checked) = call_checked.remove(&cidx) {
@@ -4285,7 +4617,7 @@ impl<'a> OwnChecker<'a> {
                         let (eref_canon, edecl) = self.env.lookup_effect(&c.eff_ref).unwrap();
                         let eparams = edecl.params.clone();
                         let bound: HashSet<String> = c.vars.iter().cloned().collect();
-                        let (cap_params, _) = self.analyze_captures(&c.body, &bound, &ctx.oenv);
+                        let (cap_params, _, _) = self.analyze_captures(&c.body, &bound, &ctx.oenv);
                         let mut cctx = ctx.clone();
                         let mut payload_ids: Vec<(String, usize, Type)> = Vec::new();
                         for (vn, ep) in c.vars.iter().zip(eparams.iter()) {
@@ -4298,9 +4630,13 @@ impl<'a> OwnChecker<'a> {
                             .get(&eref_canon)
                             .map(|st| st.moved_union.clone())
                             .unwrap_or_else(|| moved.clone());
-                        let (cb2, mut mv_c, cb_prov) = self.check_expr_prov(&c.body, &cctx, edge_mv)?;
-                        let cb_never = *cb2.ty_ref() == Type::Never;
+                        self.pinned_loans = saved_pinned_handle.clone();
                         let p_id_vec: Vec<usize> = payload_ids.iter().map(|(_, id, _)| *id).collect();
+                        let cb_res = self.check_expr_prov(&c.body, &cctx, edge_mv);
+                        self.remove_pinned_loans(&p_id_vec);
+                        let (cb2, mut mv_c, cb_prov) = cb_res?;
+                        handle_pinned_states.push(std::mem::take(&mut self.pinned_loans));
+                        let cb_never = *cb2.ty_ref() == Type::Never;
                         self.check_no_escape_scope(&ty, &cb_prov, &p_id_vec, "handle", &c.loc)?;
                         for (vn, id, pty) in &payload_ids {
                             if !cb_never && self.is_linear(pty) && !mv_c.contains(id) {
@@ -4324,6 +4660,7 @@ impl<'a> OwnChecker<'a> {
                         });
                     }
                 }
+                self.pinned_loans = Self::merge_pinned_loans(&saved_pinned_handle, handle_pinned_states);
                 self.check_linear_branch_agreement(&outer_linear, &branch_mvs, "handle", loc)?;
                 let has_non_never = branch_mvs.iter().any(|(n, _)| !*n);
                 let mut mv_final = if has_non_never { HashSet::new() } else { mv_body };
@@ -4447,7 +4784,9 @@ impl<'a> OwnChecker<'a> {
                 );
                 let reg_id = ov.id;
                 ctx2.oenv.insert(region.clone(), ov);
-                let (b2, mut mv2, prov) = self.check_expr_prov(body, &ctx2, moved)?;
+                let body_res = self.check_expr_prov(body, &ctx2, moved);
+                self.remove_pinned_loans(&[reg_id]);
+                let (b2, mut mv2, prov) = body_res?;
                 self.check_no_escape_scope(&ty, &prov, &[reg_id], "with-arena", loc)?;
                 mv2.remove(&reg_id);
                 Ok((
@@ -4558,12 +4897,15 @@ impl<'a> OwnChecker<'a> {
         lam: &Expr,
         ctx: &OwnCtx,
         moved: HashSet<usize>,
-    ) -> Result<(Expr, HashSet<usize>, Vec<KParam>, Vec<(OwnVar, Mode)>), String> {
+    ) -> Result<(Expr, HashSet<usize>, Vec<KParam>, Vec<(OwnVar, Mode)>, Vec<OwnVar>), String> {
         let ExprKind::Lambda { params, body, .. } = &lam.kind else {
             unreachable!();
         };
         let bound: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
-        let (cap_params, ov_caps) = self.analyze_captures(body, &bound, &ctx.oenv);
+        let (cap_params, ov_caps, fn_param_caps) = self.analyze_captures(body, &bound, &ctx.oenv);
+        if matches!(lam.ty_ref(), Type::Fn(_, _, q) if q.static_cap) {
+            self.check_static_captures(&ov_caps, &fn_param_caps, &lam.loc)?;
+        }
         if matches!(lam.ty_ref(), Type::Fn(_, _, q) if q.send) {
             self.check_send_captures(&ov_caps, &lam.loc)?;
         }
@@ -4574,8 +4916,11 @@ impl<'a> OwnChecker<'a> {
             }
         }
         let mut lin_params: Vec<(String, usize, Type)> = Vec::new();
+        let mut lam_param_ids: Vec<usize> = Vec::with_capacity(params.len());
         for p in params {
-            let ov = self.mk_var(&p.name, p.mode, p.ty.clone(), vec![PlaceSeg::Root(p.name.clone())], HashSet::new());
+            let mut ov = self.mk_var(&p.name, p.mode, p.ty.clone(), vec![PlaceSeg::Root(p.name.clone())], HashSet::new());
+            ov.is_param = true;
+            lam_param_ids.push(ov.id);
             if p.mode == Mode::Owned && self.is_linear(&p.ty) {
                 lin_params.push((p.name.clone(), ov.id, p.ty.clone()));
             }
@@ -4584,6 +4929,7 @@ impl<'a> OwnChecker<'a> {
         let saved_ret_bm = self.ret_borrow_mode.take();
         let b_res = self.check_expr(body, &lctx, moved.clone());
         self.ret_borrow_mode = saved_ret_bm;
+        self.remove_pinned_loans(&lam_param_ids);
         let (b2, mv_lam) = b_res?;
         if *b2.ty_ref() != Type::Never {
             for (pname, id, pty) in &lin_params {
@@ -4608,6 +4954,7 @@ impl<'a> OwnChecker<'a> {
             moved,
             cap_params,
             ov_caps,
+            fn_param_caps,
         ))
     }
 
@@ -4865,7 +5212,7 @@ impl<'a> OwnChecker<'a> {
                 let mut out = Vec::with_capacity(args.len());
                 for a in args {
                     if matches!(a.kind, ExprKind::Lambda { .. }) {
-                        let (a2, mv2, _, lam_ov_caps) =
+                        let (a2, mv2, _, lam_ov_caps, _) =
                             self.check_lambda_with_caps(a, &cur_ctx, mv)?;
                         for (cap_ov, cmode) in &lam_ov_caps {
                             if *cmode == Mode::Mut && cap_ov.mode == Mode::Ref {
@@ -4947,6 +5294,9 @@ pub fn check_ownership_module(mut m: ParsedModule, env: &CheckEnv<'_>) -> Result
         for tv in &f.send_tyvars {
             chk.send_tyvars.insert(tv.clone());
         }
+        for tv in &f.linear_tyvars {
+            chk.linear_tyvars.insert(tv.clone());
+        }
         let mut oenv = ScopeMap::new();
         let mut param_ids: Vec<(String, usize, Mode, Type)> = Vec::with_capacity(f.params.len());
         chk.ret_borrow_mode = chk.type_borrow_mode(&f.ret_ty);
@@ -4962,8 +5312,12 @@ pub fn check_ownership_module(mut m: ParsedModule, env: &CheckEnv<'_>) -> Result
             .as_ref()
             .map(|v| v.iter().map(|s| s.as_str()).collect())
             .unwrap_or_default();
+        let mut param_id_by_name: HashMap<String, usize> = HashMap::with_capacity(f.params.len());
+        let mut param_ovs: Vec<OwnVar> = Vec::with_capacity(f.params.len());
         for p in &f.params {
-            let ov = chk.mk_var(&p.name, p.mode, p.ty.clone(), vec![PlaceSeg::Root(p.name.clone())], HashSet::new());
+            let mut ov = chk.mk_var(&p.name, p.mode, p.ty.clone(), vec![PlaceSeg::Root(p.name.clone())], HashSet::new());
+            ov.is_param = true;
+            chk.fn_param_ids.insert(ov.id);
             if p.mode == Mode::Ref {
                 chk.fn_ref_param_ids.insert(ov.id);
             }
@@ -4974,10 +5328,17 @@ pub fn check_ownership_module(mut m: ParsedModule, env: &CheckEnv<'_>) -> Result
                 }
             }
             param_ids.push((p.name.clone(), ov.id, p.mode, p.ty.clone()));
-            oenv.insert(p.name.clone(), ov);
+            param_id_by_name.insert(p.name.clone(), ov.id);
+            param_ovs.push(ov);
             if p.mode != Mode::Owned {
                 chk.borrow_param_roots.insert(p.name.clone());
             }
+        }
+        for (p, mut ov) in f.params.iter().zip(param_ovs.into_iter()) {
+            if let Some(ref sc_name) = p.scoped_to {
+                ov.scoped_to_var_id = param_id_by_name.get(sc_name).copied();
+            }
+            oenv.insert(p.name.clone(), ov);
         }
         let ctx = OwnCtx {
             oenv,
@@ -5005,7 +5366,9 @@ pub fn check_ownership_module(mut m: ParsedModule, env: &CheckEnv<'_>) -> Result
         let mut oenv = ScopeMap::new();
         let mut param_ids: Vec<(String, usize, Mode, Type)> = Vec::with_capacity(ex.params.len());
         for p in &ex.params {
-            let ov = chk.mk_var(&p.name, p.mode, p.ty.clone(), vec![PlaceSeg::Root(p.name.clone())], HashSet::new());
+            let mut ov = chk.mk_var(&p.name, p.mode, p.ty.clone(), vec![PlaceSeg::Root(p.name.clone())], HashSet::new());
+            ov.is_param = true;
+            chk.fn_param_ids.insert(ov.id);
             if p.mode == Mode::Ref {
                 chk.fn_ref_param_ids.insert(ov.id);
             }
@@ -5036,13 +5399,15 @@ pub fn check_ownership_module(mut m: ParsedModule, env: &CheckEnv<'_>) -> Result
         let mut chk = OwnChecker::new(env);
         let mut oenv = ScopeMap::new();
         if let Some(p) = &t.prop_param {
-            let ov = chk.mk_var(
+            let mut ov = chk.mk_var(
                 &p.name,
                 p.mode,
                 p.ty.clone(),
                 vec![PlaceSeg::Root(p.name.clone())],
                 HashSet::new(),
             );
+            ov.is_param = true;
+            chk.fn_param_ids.insert(ov.id);
             if p.mode == Mode::Ref {
                 chk.fn_ref_param_ids.insert(ov.id);
             }
@@ -5103,7 +5468,9 @@ pub fn check_ownership_module(mut m: ParsedModule, env: &CheckEnv<'_>) -> Result
             }
             let mut param_ids: Vec<(String, usize, Type)> = Vec::with_capacity(h.params.len());
             for p in &h.params {
-                let ov = chk.mk_var(&p.name, p.mode, p.ty.clone(), vec![PlaceSeg::Root(p.name.clone())], HashSet::new());
+                let mut ov = chk.mk_var(&p.name, p.mode, p.ty.clone(), vec![PlaceSeg::Root(p.name.clone())], HashSet::new());
+                ov.is_param = true;
+                chk.fn_param_ids.insert(ov.id);
                 param_ids.push((p.name.clone(), ov.id, p.ty.clone()));
                 oenv.insert(p.name.clone(), ov);
             }

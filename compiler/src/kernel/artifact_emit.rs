@@ -1781,6 +1781,7 @@ mod tests {
             solver_version: None,
             may_suspend_fns: std::collections::HashMap::new(),
             may_actor_suspend_fns: std::collections::HashSet::new(),
+            may_impure_c_fns: std::collections::HashMap::new(),
         }
     }
 
@@ -1969,6 +1970,7 @@ mod tests {
                     name: "x".into(),
                     mode: Mode::Ref,
                     ty: Type::I64,
+                    scoped_to: None,
                 }],
                 Box::new(Type::Bool),
                 FnQual::NO_SUSPEND,
@@ -2185,6 +2187,7 @@ mod tests {
                 name: "code".into(),
                 mode: Mode::Owned,
                 ty: Type::I64,
+                scoped_to: None,
             }],
             ret_ty: Type::Never,
             requires: Vec::new(),
@@ -2262,12 +2265,14 @@ mod tests {
                             name: "p".into(),
                             mode: Mode::Owned,
                             ty: Type::I64,
+                            scoped_to: None,
                         }],
                         body: Box::new(var_e("p")),
                         captures: vec![KParam {
                             name: "c".into(),
                             mode: Mode::Ref,
                             ty: Type::I64,
+                            scoped_to: None,
                         }],
                     },
                     Some(Type::Fn(
@@ -2275,6 +2280,7 @@ mod tests {
                             name: "p".into(),
                             mode: Mode::Owned,
                             ty: Type::I64,
+                            scoped_to: None,
                         }],
                         Box::new(Type::I64),
                         FnQual::NONE,
@@ -2534,6 +2540,7 @@ mod tests {
             name: "add".into(),
             forall: vec!["T".into()],
             send_tyvars: Vec::new(),
+            linear_tyvars: Vec::new(),
             regions: vec!["r".into()],
             ghosts: vec![KGhost {
                 name: "n".into(),
@@ -2543,6 +2550,7 @@ mod tests {
                 name: "x".into(),
                 mode: Mode::Owned,
                 ty: Type::I64,
+                scoped_to: None,
             }],
             ret_ty: Type::I64,
             borrow_from: None,
@@ -2566,6 +2574,7 @@ mod tests {
                 name: "x".into(),
                 mode: Mode::Owned,
                 ty: Type::I64,
+                scoped_to: None,
             }],
             ret_ty: Type::I64,
             body: var_e("x"),
@@ -2586,6 +2595,7 @@ mod tests {
                 name: "p".into(),
                 mode: Mode::Owned,
                 ty: Type::Ptr(Box::new(Type::U8)),
+                scoped_to: None,
             }],
             ret_ty: Type::U64,
             effects: Vec::new(),
@@ -2621,6 +2631,7 @@ mod tests {
         art.tests.push(DTest {
             name: "t1".into(),
             prop_param: None,
+            deterministic: false,
             max_allocs: None,
             max_bytes: None,
             body: Expr::new(ExprKind::Bool(true), Some(Type::Bool), loc.clone()),

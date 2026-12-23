@@ -3663,6 +3663,7 @@ pub fn is_kernel_keyword(sym: &str) -> bool {
             | "import-c"
             | "define-actor"
             | "define-test"
+            | "define-dst"
             // Special expression forms & syntax keywords
             | "begin"
             | "void"

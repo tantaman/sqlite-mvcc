@@ -1718,6 +1718,9 @@ fn check_unused_requires(
         }
     }
     for t in &root_art.tests {
+        if let Some(ref p) = t.prop_param {
+            collect_type_krefs(&p.ty, mp, &mut used_refs);
+        }
         collect_expr_krefs(&t.body, mp, &mut used_refs);
     }
 
@@ -1729,6 +1732,9 @@ fn check_unused_requires(
         collect_expr_krefs(&ex.body, mp, &mut used_refs);
     }
     for t in &root_mod.tests {
+        if let Some(ref p) = t.prop_param {
+            collect_type_krefs(&p.ty, mp, &mut used_refs);
+        }
         collect_expr_krefs(&t.body, mp, &mut used_refs);
     }
     for c in &root_mod.consts {

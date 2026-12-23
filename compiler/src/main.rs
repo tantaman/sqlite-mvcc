@@ -98,6 +98,8 @@ struct BuildArgs {
     prop_fuzz: Option<prop_runner::PropFuzzMode>,
     prop_replay: Option<prop_runner::PropReplay>,
     prop_trace: bool,
+    prop_corpus_dir: Option<PathBuf>,
+    fuzz_jobs: Option<usize>,
 }
 
 /// Which importers of the checked module `check` goes on to check.
@@ -147,12 +149,14 @@ fn print_usage(subcmd: Option<&str>) {
         }
         Some("test") => {
             println!("Usage: lang-maker test <entry.rkt>... [--mode native|interp|both] [--all] [--dry-run] [--verbose|-v] [--checked] [--sanitize=thread|address] [--filter <substr>] [--extra-c <f>] [--rlimit <N>] [--unknown=error|trap] [--no-cache] [--quiet]");
-            println!("  Property testing options:");
+            println!("  Property & DST testing options:");
             println!("    --seed <u64>                  deterministic root seed (decimal or 0xHEX)");
-            println!("    --seeds <N>                   random trials per property test (default: 100)");
-            println!("    --fuzz <Ns|N>                 time-bounded (e.g. 2s) or iteration-bounded fuzz loop");
+            println!("    --seeds <N>                   random trials per property/DST test (default: 100)");
+            println!("    --fuzz <Ns|N>                 time-bounded (e.g. 2s) or iteration-bounded coverage-guided fuzz loop");
+            println!("    --corpus-dir <dir>            load initial .tape seeds and save coverage-improving/failing .tape files");
+            println!("    -j <N> / --fuzz-jobs <N>      parallel native fuzz worker count (default: 1)");
             println!("    --replay <seed:HEX|tape:HEX>  replay a failing seed or shrunk choice tape");
-            println!("    --trace                       print each choice drawn on replay or minimal counterexample");
+            println!("    --trace                       print each choice & DST event timeline on replay or counterexample");
         }
         Some("metadata") => {
             println!("Usage: lang-maker metadata [--json] [--check] [--root <dir>]");
@@ -495,6 +499,18 @@ fn parse_cli() -> Result<Option<BuildArgs>, String> {
             a.prop_replay = Some(prop_runner::parse_replay_spec(&v)?);
         } else if arg == "--trace" {
             a.prop_trace = true;
+        } else if arg == "--corpus-dir" {
+            a.prop_corpus_dir = Some(PathBuf::from(next(&mut i, arg)?));
+        } else if arg == "--fuzz-jobs" {
+            let v = next(&mut i, arg)?;
+            let n = v
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| format!("invalid --fuzz-jobs value: {}", v))?;
+            if n == 0 {
+                return Err("--fuzz-jobs expects a positive integer".to_string());
+            }
+            a.fuzz_jobs = Some(n);
         } else if arg == "--all" {
             a.test_all = true;
         } else if arg == "--dry-run" {
@@ -1565,6 +1581,7 @@ fn run_kernel_command(a: &BuildArgs) -> Result<(), String> {
         max_fns_per_cgu: a.max_fns_per_cgu.unwrap_or(240).max(1),
         inline_small_limit,
         symbol_prefix,
+        coverage_guided: false,
     };
 
     let t_emit = Instant::now();
@@ -2480,9 +2497,7 @@ fn run_test_one_file(
     clang_ver: Option<&str>,
 ) -> Result<(usize, usize, usize, usize), String> {
     use crate::kernel::ast::{DExportC, DTest, Expr, ExprKind, FnAttrs, ObligationOutcome, Type};
-    use crate::kernel::core_interp::{
-        interp_core_prog_with_stats, InterpOptions, InterpResult, InterpVal,
-    };
+    use crate::kernel::core_interp::{InterpOptions, InterpResult, InterpSession, InterpVal};
     use crate::kernel::llvm_emit::{emit_core_prog_llvm, LlvmEmitOptions};
     use crate::kernel::lower::{lower_to_core_ir, LowerOptions};
     use crate::kernel::runtime::emit_c_runtime_source;
@@ -2495,7 +2510,7 @@ fn run_test_one_file(
     use crate::prop_runner::{
         effective_root_seed, make_alloc_stats_imports, run_prop_test_interp,
         synthesize_prop_test_wrapper, PropFuzzMode, PropReplay, PropRunConfig,
-        C_PROP_HARNESS_PRELUDE,
+        C_DST_RUNTIME_PRELUDE, C_PROP_HARNESS_PRELUDE,
     };
 
     let t_total = Instant::now();
@@ -2539,12 +2554,16 @@ fn run_test_one_file(
     let step_limit = a.step_limit.unwrap_or(5_000_000);
     let eff_ub_attrs = a.ub_attrs && !unknown_trap;
     let prop_seeds = a.prop_seeds.unwrap_or(100);
+    let fuzz_jobs = a.fuzz_jobs.or(a.jobs).unwrap_or(1);
     let prop_cfg = PropRunConfig {
         root_seed_override: a.prop_seed,
         seeds: prop_seeds,
         fuzz: a.prop_fuzz.clone(),
         replay: a.prop_replay.clone(),
         trace: a.prop_trace,
+        corpus_dir: a.prop_corpus_dir.clone(),
+        fuzz_jobs,
+        verbose: a.verbose,
     };
 
     let verdict_cfg = TestVerdictConfig {
@@ -2566,7 +2585,10 @@ fn run_test_one_file(
         unlimited_specializations: a.unlimited_specializations,
         prop_seed: a.prop_seed,
         prop_seeds,
-        prop_uncached: a.prop_fuzz.is_some() || a.prop_replay.is_some() || a.prop_trace,
+        prop_uncached: a.prop_fuzz.is_some()
+            || a.prop_replay.is_some()
+            || a.prop_trace
+            || a.prop_corpus_dir.is_some(),
     };
 
     struct TestPlan {
@@ -2747,6 +2769,7 @@ fn run_test_one_file(
             name: ex.name,
             forall: Vec::new(),
             send_tyvars: Vec::new(),
+            linear_tyvars: Vec::new(),
             regions: Vec::new(),
             ghosts: Vec::new(),
             params: ex.params,
@@ -2871,10 +2894,47 @@ fn run_test_one_file(
                 continue;
             }
 
-            match interp_core_prog_with_stats(&core_prog, &cname, &[], &iopts) {
-                Ok((InterpResult::Values(vs), stats)) => {
+            let mut sess = match InterpSession::new(&core_prog, &iopts) {
+                Ok(s) => s,
+                Err(e) => {
+                    interp_ok[run_idx] = false;
+                    total_fail += 1;
+                    if !quiet {
+                        println!("  [FAIL] (interp) {}: {}", plan.test.name, e);
+                        if a.verbose {
+                            println!("    (reason: {})", plan.reason);
+                        }
+                    }
+                    continue;
+                }
+            };
+            sess.reset_dst_campaign();
+            sess.set_dst_trace(a.prop_trace);
+            match sess.call(&cname, &[]) {
+                Ok(InterpResult::Values(vs)) => {
+                    let stats = sess.stats();
                     let val_ok = matches!(vs.first(), Some(InterpVal::Int(n, _)) if *n != 0);
-                    let fail_reason = if !val_ok {
+                    let dst_fail = sess.take_dst_assert_fail().or_else(|| {
+                        let mut unreached: Vec<(u64, &str)> = sess
+                            .dst_expected()
+                            .iter()
+                            .filter(|(id, _)| !sess.dst_seen_true().contains(id))
+                            .map(|(&id, (_, nm))| (id, nm.as_str()))
+                            .collect();
+                        if unreached.is_empty() {
+                            None
+                        } else {
+                            unreached.sort_by(|a, b| a.1.cmp(b.1).then(a.0.cmp(&b.0)));
+                            let names: Vec<&str> = unreached.into_iter().map(|(_, n)| n).collect();
+                            Some(format!(
+                                "dst vacuity failure: unreached sometimes/reachable site(s): {}",
+                                names.join(", ")
+                            ))
+                        }
+                    });
+                    let fail_reason = if let Some(df) = dst_fail {
+                        Some(df)
+                    } else if !val_ok {
                         Some("test returned #f".to_string())
                     } else if let Some(lim) = plan.test.max_allocs {
                         if stats.heap_allocs > lim {
@@ -2927,11 +2987,12 @@ fn run_test_one_file(
                         }
                     }
                 }
-                Ok((InterpResult::Trap(msg), _)) => {
+                Ok(InterpResult::Trap(msg)) => {
+                    let msg = sess.take_dst_assert_fail().unwrap_or_else(|| format!("TRAP: {}", msg));
                     interp_ok[run_idx] = false;
                     total_fail += 1;
                     if !quiet {
-                        println!("  [FAIL] (interp) {}: TRAP: {}", plan.test.name, msg);
+                        println!("  [FAIL] (interp) {}: {}", plan.test.name, msg);
                         if a.verbose {
                             println!("    (reason: {})", plan.reason);
                         }
@@ -2969,6 +3030,7 @@ fn run_test_one_file(
             max_fns_per_cgu: 240,
             inline_small_limit: 28,
             symbol_prefix: None,
+            coverage_guided: prop_cfg.fuzz.is_some() && any_prop_tests,
         };
         let emitted = emit_core_prog_llvm(&core_prog, tgt, &emit_opts)?;
         let cver = clang_ver.expect("clang_ver computed for native mode");
@@ -3039,7 +3101,8 @@ fn run_test_one_file(
             let mut c_main = String::from(
                 "#if !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE) && !defined(_DARWIN_C_SOURCE)\n\
                  #if defined(__APPLE__)\n#define _DARWIN_C_SOURCE\n#else\n#define _POSIX_C_SOURCE 200809L\n#endif\n#endif\n\
-                 #include <stdio.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <time.h>\n",
+                 #include <stdio.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n\
+                 #include <time.h>\n#include <dirent.h>\n#include <sys/stat.h>\n#include <unistd.h>\n",
             );
             if has_rt {
                 c_main.push_str(
@@ -3056,6 +3119,8 @@ fn run_test_one_file(
                      uint64_t bedrock_alloc_stats_live(void) { return 0; }\n",
                 );
             }
+            c_main.push_str(C_DST_RUNTIME_PRELUDE);
+            c_main.push('\n');
             if any_prop_tests {
                 c_main.push_str(C_PROP_HARNESS_PRELUDE);
                 c_main.push('\n');
@@ -3087,7 +3152,14 @@ fn run_test_one_file(
                 }
             }
             let entry_esc = c_escape_str(&entry.display().to_string());
-            c_main.push_str("int main(void) {\n  int failed = 0;\n");
+            let corpus_dir_c = match prop_cfg.corpus_dir {
+                Some(ref p) => format!("\"{}\"", c_escape_str(&p.display().to_string())),
+                None => "NULL".to_string(),
+            };
+            let verbose_i = i32::from(prop_cfg.verbose);
+            c_main.push_str(
+                "int main(void) {\n  int failed = 0;\n  const char *env_wid = getenv(\"BEDROCK_FUZZ_WORKER_ID\");\n  int is_primary_worker = (!env_wid || atoi(env_wid) == 0);\n",
+            );
             for (run_idx, &plan_idx) in to_run_indices.iter().enumerate() {
                 let t = &plans[plan_idx].test;
                 let esc = c_escape_str(&t.name);
@@ -3108,7 +3180,7 @@ fn run_test_one_file(
                     };
                     let trace_i = i32::from(prop_cfg.trace);
                     c_main.push_str(&format!(
-                        "  if (!prop_run_test(\"{}\", \"{}\", __bedrock_test_{}, {}ULL, {}ULL, {}, {}ULL, {}, {}ULL, {}, {}, {}ULL, {}, {}ULL)) {{ failed++; }}\n",
+                        "  if (!prop_run_test(\"{}\", \"{}\", __bedrock_test_{}, {}ULL, {}ULL, {}, {}ULL, {}, {}ULL, {}, {}, {}, {}, {}ULL, {}, {}ULL)) {{ failed++; }}\n",
                         esc,
                         entry_esc,
                         run_idx,
@@ -3119,6 +3191,8 @@ fn run_test_one_file(
                         rptr,
                         rlen,
                         trace_i,
+                        verbose_i,
+                        corpus_dir_c,
                         has_ma,
                         ma_val,
                         has_mb,
@@ -3126,12 +3200,19 @@ fn run_test_one_file(
                     ));
                 } else {
                     c_main.push_str(&format!(
-                        "  {{\n\
+                        "  if (is_primary_worker) {{\n\
+                           dst_reset_campaign();\n\
+                           dst_reset_trial(~0ULL, 0, 0);\n\
                            bedrock_alloc_stats_reset();\n\
                            int32_t r = __bedrock_test_{}();\n\
                            uint64_t allocs = bedrock_alloc_stats_count();\n\
                            uint64_t bytes = bedrock_alloc_stats_bytes();\n\
-                           if (r == 0) {{\n\
+                           char vac_buf[512];\n\
+                           if (g_dst_assert_failed) {{\n\
+                             printf(\"FAIL\\t%s\\t%s\\n\", \"{}\", g_dst_assert_reason);\n\
+                             fflush(stdout);\n\
+                             failed++;\n\
+                           }} else if (r == 0) {{\n\
                              printf(\"FAIL\\t%s\\ttest returned #f\\n\", \"{}\");\n\
                              fflush(stdout);\n\
                              failed++;\n\
@@ -3143,12 +3224,17 @@ fn run_test_one_file(
                              printf(\"ALLOC_FAIL\\t%s\\tgot %llu bytes, limit %llu\\n\", \"{}\", (unsigned long long)bytes, (unsigned long long){}ULL);\n\
                              fflush(stdout);\n\
                              failed++;\n\
+                           }} else if (dst_check_vacuity(vac_buf, sizeof(vac_buf))) {{\n\
+                             printf(\"FAIL\\t%s\\t%s\\n\", \"{}\", vac_buf);\n\
+                             fflush(stdout);\n\
+                             failed++;\n\
                            }} else {{\n\
                              printf(\"PASS\\t%s\\n\", \"{}\");\n\
                              fflush(stdout);\n\
                            }}\n\
                          }}\n",
                         run_idx,
+                        esc,
                         esc,
                         has_ma,
                         ma_val,
@@ -3158,6 +3244,7 @@ fn run_test_one_file(
                         mb_val,
                         esc,
                         mb_val,
+                        esc,
                         esc
                     ));
                 }
@@ -3185,45 +3272,252 @@ fn run_test_one_file(
                 ));
             }
 
-            let out = Command::new(&exe_path)
-                .output()
-                .map_err(|e| format!("failed to run test runner: {}", e))?;
-            let stdout_s = String::from_utf8_lossy(&out.stdout);
-            let stderr_s = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let parallel_fuzz = prop_cfg.fuzz.is_some()
+                && prop_cfg.replay.is_none()
+                && any_prop_tests
+                && prop_cfg.fuzz_jobs > 1;
+
             enum NativeOutcome {
                 Pass,
                 Fail(String),
                 AllocFail(String),
             }
-            let mut seen: std::collections::HashMap<&str, NativeOutcome> =
+            let mut seen: std::collections::HashMap<String, NativeOutcome> =
                 std::collections::HashMap::new();
-            let mut info_by_test: std::collections::HashMap<&str, Vec<&str>> =
+            let mut info_by_test: std::collections::HashMap<String, Vec<String>> =
                 std::collections::HashMap::new();
-            for line in stdout_s.lines() {
-                if let Some((tag, rest)) = line.split_once('\t') {
-                    match tag {
-                        "INFO" => {
-                            if let Some((nm, msg)) = rest.split_once('\t') {
-                                info_by_test.entry(nm).or_default().push(msg);
+            let mut stderr_s = String::new();
+            let mut all_clean_exit = true;
+
+            if parallel_fuzz {
+                let nworkers = prop_cfg.fuzz_jobs;
+                let sync_dir = match prop_cfg.corpus_dir {
+                    Some(ref d) => {
+                        let _ = std::fs::create_dir_all(d);
+                        d.clone()
+                    }
+                    None => {
+                        let sd = tmp_dir.join("fuzz_sync");
+                        let _ = std::fs::create_dir_all(&sd);
+                        sd
+                    }
+                };
+                let stop_file = tmp_dir.join("fuzz_stop");
+                let mut worker_outs: Vec<Result<std::process::Output, String>> =
+                    Vec::with_capacity(nworkers);
+                std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(nworkers);
+                    for wid in 0..nworkers {
+                        let exe_ref = &exe_path;
+                        let sync_ref = &sync_dir;
+                        let stop_ref = &stop_file;
+                        handles.push(s.spawn(move || {
+                            Command::new(exe_ref)
+                                .env("BEDROCK_FUZZ_WORKER_ID", wid.to_string())
+                                .env("BEDROCK_FUZZ_WORKERS", nworkers.to_string())
+                                .env("BEDROCK_FUZZ_SYNC_DIR", sync_ref)
+                                .env("BEDROCK_FUZZ_STOP_FILE", stop_ref)
+                                .output()
+                                .map_err(|e| format!("failed to run fuzz worker {}: {}", wid, e))
+                        }));
+                    }
+                    for h in handles {
+                        worker_outs.push(
+                            h.join()
+                                .map_err(|_| "fuzz worker thread panicked".to_string())
+                                .and_then(|r| r),
+                        );
+                    }
+                });
+
+                #[derive(Default)]
+                struct MergedStats {
+                    edges: u64,
+                    cmp: u64,
+                    states: u64,
+                    corpus: u64,
+                    execs: u64,
+                    sites: std::collections::HashMap<u64, (bool, String)>,
+                }
+                let mut merged_stats: std::collections::HashMap<String, MergedStats> =
+                    std::collections::HashMap::new();
+
+                for wres in worker_outs {
+                    let wout = wres?;
+                    let w_stdout = String::from_utf8_lossy(&wout.stdout);
+                    let w_stderr = String::from_utf8_lossy(&wout.stderr).trim().to_string();
+                    if !w_stderr.is_empty() && stderr_s.is_empty() {
+                        stderr_s = w_stderr;
+                    }
+                    let mut w_info: std::collections::HashMap<String, Vec<String>> =
+                        std::collections::HashMap::new();
+                    let mut w_had_fail = false;
+                    for line in w_stdout.lines() {
+                        if let Some((tag, rest)) = line.split_once('\t') {
+                            match tag {
+                                "INFO" => {
+                                    if let Some((nm, msg)) = rest.split_once('\t') {
+                                        w_info
+                                            .entry(nm.to_string())
+                                            .or_default()
+                                            .push(msg.to_string());
+                                    }
+                                }
+                                "DST_STATS" => {
+                                    let parts: Vec<&str> = rest.split('\t').collect();
+                                    if parts.len() == 6 {
+                                        let st =
+                                            merged_stats.entry(parts[0].to_string()).or_default();
+                                        st.edges =
+                                            st.edges.max(parts[1].parse::<u64>().unwrap_or(0));
+                                        st.cmp = st.cmp.max(parts[2].parse::<u64>().unwrap_or(0));
+                                        st.states =
+                                            st.states.max(parts[3].parse::<u64>().unwrap_or(0));
+                                        st.corpus =
+                                            st.corpus.max(parts[4].parse::<u64>().unwrap_or(0));
+                                        st.execs = st
+                                            .execs
+                                            .saturating_add(parts[5].parse::<u64>().unwrap_or(0));
+                                    }
+                                }
+                                "DST_SITE" => {
+                                    let parts: Vec<&str> = rest.splitn(5, '\t').collect();
+                                    if parts.len() == 5 {
+                                        let st =
+                                            merged_stats.entry(parts[0].to_string()).or_default();
+                                        let sid = parts[1].parse::<u64>().unwrap_or(0);
+                                        let hit = parts[3].parse::<i32>().unwrap_or(0) != 0;
+                                        let name = parts[4].to_string();
+                                        let entry =
+                                            st.sites.entry(sid).or_insert((false, name));
+                                        if hit {
+                                            entry.0 = true;
+                                        }
+                                    }
+                                }
+                                "PASS" => {
+                                    let nm = rest.split('\t').next().unwrap_or(rest).to_string();
+                                    seen.entry(nm).or_insert(NativeOutcome::Pass);
+                                }
+                                "ALLOC_FAIL" => {
+                                    w_had_fail = true;
+                                    let (nm, detail) = rest.split_once('\t').unwrap_or((rest, ""));
+                                    let nm_s = nm.to_string();
+                                    if !matches!(
+                                        seen.get(&nm_s),
+                                        Some(NativeOutcome::Fail(_) | NativeOutcome::AllocFail(_))
+                                    ) {
+                                        seen.insert(
+                                            nm_s.clone(),
+                                            NativeOutcome::AllocFail(detail.to_string()),
+                                        );
+                                        if let Some(ls) = w_info.remove(&nm_s) {
+                                            info_by_test.insert(nm_s, ls);
+                                        }
+                                    }
+                                }
+                                "FAIL" => {
+                                    w_had_fail = true;
+                                    let (nm, detail) = rest
+                                        .split_once('\t')
+                                        .unwrap_or((rest, "test returned #f"));
+                                    let nm_s = nm.to_string();
+                                    if !matches!(
+                                        seen.get(&nm_s),
+                                        Some(NativeOutcome::Fail(_) | NativeOutcome::AllocFail(_))
+                                    ) {
+                                        seen.insert(
+                                            nm_s.clone(),
+                                            NativeOutcome::Fail(detail.to_string()),
+                                        );
+                                        if let Some(ls) = w_info.remove(&nm_s) {
+                                            info_by_test.insert(nm_s, ls);
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
-                        "PASS" => {
-                            let nm = rest.split('\t').next().unwrap_or(rest);
-                            seen.insert(nm, NativeOutcome::Pass);
-                        }
-                        "ALLOC_FAIL" => {
-                            let (nm, detail) = rest.split_once('\t').unwrap_or((rest, ""));
-                            seen.insert(nm, NativeOutcome::AllocFail(detail.to_string()));
-                        }
-                        "FAIL" => {
-                            let (nm, detail) =
-                                rest.split_once('\t').unwrap_or((rest, "test returned #f"));
-                            seen.insert(nm, NativeOutcome::Fail(detail.to_string()));
-                        }
-                        _ => {}
+                    }
+                    if !(wout.status.success() || (w_had_fail && wout.status.code() == Some(1))) {
+                        all_clean_exit = false;
                     }
                 }
+
+                // Finalize campaign-wide vacuity check & merged coverage summary across all workers.
+                for (tname, st) in merged_stats {
+                    let total_sites = st.sites.len();
+                    let hit_sites = st.sites.values().filter(|(h, _)| *h).count();
+                    let summary = format!(
+                        "  Coverage: edges={} cmp={} states={} corpus={} execs={} sometimes={}/{} (workers={})",
+                        st.edges, st.cmp, st.states, st.corpus, st.execs, hit_sites, total_sites, nworkers
+                    );
+                    if matches!(seen.get(&tname), Some(NativeOutcome::Pass)) {
+                        info_by_test.entry(tname.clone()).or_default().push(summary);
+                        let mut unreached: Vec<(u64, &str)> = st
+                            .sites
+                            .iter()
+                            .filter(|(_, (h, _))| !*h)
+                            .map(|(&sid, (_, nm))| (sid, nm.as_str()))
+                            .collect();
+                        if !unreached.is_empty() {
+                            unreached.sort_by(|a, b| a.1.cmp(b.1).then(a.0.cmp(&b.0)));
+                            let names: Vec<&str> = unreached.into_iter().map(|(_, n)| n).collect();
+                            seen.insert(
+                                tname,
+                                NativeOutcome::Fail(format!(
+                                    "dst vacuity failure: unreached sometimes/reachable site(s): {}",
+                                    names.join(", ")
+                                )),
+                            );
+                        }
+                    }
+                }
+            } else {
+                let out = Command::new(&exe_path)
+                    .output()
+                    .map_err(|e| format!("failed to run test runner: {}", e))?;
+                let stdout_s = String::from_utf8_lossy(&out.stdout);
+                stderr_s = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let mut had_fail = false;
+                for line in stdout_s.lines() {
+                    if let Some((tag, rest)) = line.split_once('\t') {
+                        match tag {
+                            "INFO" => {
+                                if let Some((nm, msg)) = rest.split_once('\t') {
+                                    info_by_test
+                                        .entry(nm.to_string())
+                                        .or_default()
+                                        .push(msg.to_string());
+                                }
+                            }
+                            "PASS" => {
+                                let nm = rest.split('\t').next().unwrap_or(rest);
+                                seen.insert(nm.to_string(), NativeOutcome::Pass);
+                            }
+                            "ALLOC_FAIL" => {
+                                had_fail = true;
+                                let (nm, detail) = rest.split_once('\t').unwrap_or((rest, ""));
+                                seen.insert(
+                                    nm.to_string(),
+                                    NativeOutcome::AllocFail(detail.to_string()),
+                                );
+                            }
+                            "FAIL" => {
+                                had_fail = true;
+                                let (nm, detail) = rest
+                                    .split_once('\t')
+                                    .unwrap_or((rest, "test returned #f"));
+                                seen.insert(nm.to_string(), NativeOutcome::Fail(detail.to_string()));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                all_clean_exit =
+                    out.status.success() || (had_fail && out.status.code() == Some(1));
             }
+
             let mut npass = 0usize;
             let mut nfail = 0usize;
             for plan in &plans {
@@ -3304,7 +3598,7 @@ fn run_test_one_file(
             }
             // If the process terminated abnormally (e.g., sanitizer error at exit), never cache
             // any test from this process as passing.
-            let clean_exit = out.status.success() || (nfail > 0 && out.status.code() == Some(1));
+            let clean_exit = all_clean_exit;
             if !clean_exit {
                 native_ok.fill(false);
                 if nfail == 0 {

@@ -113,13 +113,17 @@
  os-poller-del!
  os-poller-wait!
 
- ;; Threads & scoped threads (RAII OsThread<R> & non-Send OsScope; OsThread provided above)
+ ;; Threads & scoped threads (RAII OsThread<R>, linear ScopedTask<R> & non-Send OsScope; OsThread provided above)
  OsScope
+ ScopedTask
  os-cpu-count
  os-thread-spawn
  os-thread-join
  os-thread-scope
  os-scope-spawn!
+ os-scope-fork!
+ os-task-join
+ os-task-detach!
 
  ;; Native bridge macros from `bedrock/std/sys` effects to OS capabilities
  with-os-clock
@@ -797,7 +801,7 @@
 
 (define-fn (os-thread-spawn #:forall ([A #:send] [R #:send])
                             [arg : A]
-                            [f : (Fn #:send ([a : A]) -> R)]) -> (Result (OsThread R) OsError)
+                            [f : (Fn #:send #:static ([a : A]) -> R)]) -> (Result (OsThread R) OsError)
   #:effects (OsThread)
   (unsafe
     (let ([arg-ptr (ptr-alloc-uninit A 1)]
@@ -841,11 +845,79 @@
                   (ptr-free! p)
                   (Ok val))))))))
 
+;; Coordination states for a 2-owner `ScopedTask<R>` slot shared between `OsScope` and `ScopedTask<R>`.
+(define-const SCOPE_SLOT_RUNNING      : u64 0)
+(define-const SCOPE_SLOT_JOINING      : u64 1)
+(define-const SCOPE_SLOT_JOINED_READY : u64 2)
+(define-const SCOPE_SLOT_JOINED_TAKEN : u64 3)
+(define-const SCOPE_SLOT_JOIN_FAILED  : u64 4)
+
+;; Heap-allocated 2-owner coordination header for a forked scoped task.
+;; Owned jointly by `OsScope` (1 ref) and `ScopedTask<R>` (1 ref); whichever
+;; releases the final reference invokes `drop-entry(drop-ctx)` (which drops `R`
+;; iff `state == SCOPE_SLOT_JOINED_READY` and frees the result buffer) and frees this header.
+(define-struct ScopeSlotHdr #:layout c
+  [handle     : i64]
+  [join-rc    : AtomicU64]
+  [state      : AtomicU64]
+  [refs       : AtomicU64]
+  [drop-entry : (CFn ((Ptr u8)) -> Unit)]
+  [drop-ctx   : (Ptr u8)])
+
+;; Linear, sendable handle to a scoped thread computing `R`.
+;; Must be explicitly consumed via `os-task-join` or `os-task-detach!`.
+;; Even if returned out of `os-thread-scope`, `os-scope-drop` joins the OS thread
+;; BEFORE `os-thread-scope` returns, guaranteeing stack borrows never dangle.
+(define-struct ScopedTask #:forall (R) #:layout c #:linear #:send
+  [hdr     : (Ptr ScopeSlotHdr)]
+  [res-ptr : (Ptr R)])
+
+(define-fn (scope-slot-release! [hdr : (Ptr ScopeSlotHdr)]) -> Unit
+  (unsafe
+    (unless (ptr-null? hdr)
+      (let ([prev
+             (let ([sl (slice-from-raw-parts hdr 1)])
+               (let-view ([s (slice-at sl 0)])
+                 (let-view ([rc (field s refs)])
+                   (atomic-fetch-sub! rc 1 #:order acq-rel))))])
+        (when (= prev 1)
+          (let ([sl (slice-from-raw-parts hdr 1)])
+            (let ([de (let-view ([s (slice-at sl 0)]) (field s drop-entry))]
+                  [dc (let-view ([s (slice-at sl 0)]) (field s drop-ctx))])
+              (unless (cfn-null? de)
+                (cfn-call de dc))))
+          (ptr-free! hdr))))))
+
+(define-fn (scope-slot-ensure-joined! [hdr : (Ptr ScopeSlotHdr)]) -> u64
+  (unsafe
+    (let ([sl (slice-from-raw-parts hdr 1)])
+      (let-view ([s (slice-at sl 0)])
+        (let-view ([st (field s state)]
+                   [jrc (field s join-rc)])
+          (if (atomic-cas! st SCOPE_SLOT_RUNNING SCOPE_SLOT_JOINING #:order acq-rel)
+              (let* ([h (field s handle)]
+                     [rc (bedrock_os_thread_join h)])
+                (if (< rc 0)
+                    (begin
+                      (atomic-store! jrc (zext u64 (- 0 rc)) #:order relaxed)
+                      (atomic-store! st SCOPE_SLOT_JOIN_FAILED #:order release)
+                      SCOPE_SLOT_JOIN_FAILED)
+                    (begin
+                      (atomic-store! jrc 0 #:order relaxed)
+                      (atomic-store! st SCOPE_SLOT_JOINED_READY #:order release)
+                      SCOPE_SLOT_JOINED_READY)))
+              (loop ()
+                (let ([cur (atomic-load st #:order acquire)])
+                  (if (= cur SCOPE_SLOT_JOINING)
+                      (recur)
+                      cur)))))))))
+
 ;; Scoped thread joiner — intentionally NOT `#:send` (enforced by raw `(Ptr u8)` marker field)!
 ;; `#:drop` deterministically joins every child thread before `os-thread-scope` returns,
 ;; ensuring borrowed stack references passed into scoped closures always outlive children.
 (define-struct OsScope #:layout c #:drop os-scope-drop
   [handles  : (Vec i64)]
+  [tasks    : (Vec (Ptr ScopeSlotHdr))]
   [not-send : (Ptr u8)])
 
 (define-fn (os-scope-drop [s : (Mut OsScope)]) -> Unit
@@ -856,17 +928,29 @@
           (when (> h 0)
             (let ([_rc (bedrock_os_thread_join h)])
               (void)))))
-      (vec-clear! hs))))
+      (vec-clear! hs)))
+  (let-view #:mut ([ts (field s tasks)])
+    (let ([n (vec-len ts)])
+      (for-index ([i n])
+        (let ([hdr (vec-with-ref ts i
+                     (lambda ([hp : (Ref (Ptr ScopeSlotHdr))]) (deref hp))
+                     (unsafe (null-ptr ScopeSlotHdr)))])
+          (unless (unsafe (ptr-null? hdr))
+            (let ([_st (scope-slot-ensure-joined! hdr)])
+              (scope-slot-release! hdr)))))
+      (vec-clear! ts))))
 
-(define-fn (os-thread-scope #:forall (R)
+(define-fn (os-thread-scope #:forall ([R #:linear])
                             [body : (Fn ([scope : (Mut OsScope)]) -> R)]) -> R
   #:effects (OsThread)
   (perform OsThread)
-  (let ([sc (unsafe (OsScope (vec-new #:types (i64)) (null-ptr u8)))])
+  (let ([sc (unsafe (OsScope (vec-new #:types (i64))
+                             (vec-new #:types ((Ptr ScopeSlotHdr)))
+                             (null-ptr u8)))])
     (body sc)))
 
 (define-fn (os-scope-spawn! [scope : (Mut OsScope)]
-                            [f : (Fn #:send () -> Unit)]) -> (Result Unit OsError)
+                            [f : (Fn #:send () -> Unit) #:scoped-to scope]) -> (Result Unit OsError)
   #:effects (OsThread)
   (unsafe
     (let ([h (closure-pack-cfn
@@ -879,6 +963,74 @@
             (let-view #:mut ([hs (field scope handles)])
               (vec-push! hs h))
             (Ok (void)))))))
+
+(define-fn (os-scope-fork! #:forall ([R #:send])
+                           [scope : (Mut OsScope)]
+                           [f : (Fn #:send () -> R) #:scoped-to scope]) -> (Result (ScopedTask R) OsError)
+  #:effects (OsThread)
+  (unsafe
+    (let ([res-ptr (ptr-alloc-uninit R 1)])
+      (let ([h (closure-pack-cfn
+                 (lambda ()
+                   (let ([val (f)])
+                     (ptr-write! res-ptr val)))
+                 (lambda ([entry : (CFn ((Ptr u8)) -> Unit)] [ctx : (Ptr u8)])
+                   (bedrock_os_thread_spawn entry ctx)))])
+        (if (< h 0)
+            (begin
+              (ptr-free! res-ptr)
+              (Err (os-err-from-neg64 h)))
+            (let ([hdr (ptr-alloc-uninit ScopeSlotHdr 1)])
+              (let ([_init
+                     (closure-pack-cfn
+                       (lambda ()
+                         (let ([st-val
+                                (let ([sl (slice-from-raw-parts hdr 1)])
+                                  (let-view ([s (slice-at sl 0)])
+                                    (let-view ([st (field s state)])
+                                      (atomic-load st #:order acquire))))])
+                           (when (= st-val SCOPE_SLOT_JOINED_READY)
+                             (ptr-drop! res-ptr))
+                           (ptr-free! res-ptr)))
+                       (lambda ([drop-entry : (CFn ((Ptr u8)) -> Unit)] [drop-ctx : (Ptr u8)])
+                         (ptr-write! hdr
+                           (ScopeSlotHdr h
+                                         (atomic-u64-new 0)
+                                         (atomic-u64-new SCOPE_SLOT_RUNNING)
+                                         (atomic-u64-new 2)
+                                         drop-entry
+                                         drop-ctx))
+                         (trunc i64 0)))])
+                (let-view #:mut ([ts (field scope tasks)])
+                  (vec-push! ts hdr))
+                (Ok (ScopedTask hdr res-ptr)))))))))
+
+(define-fn (os-task-join #:forall (R) [t : (ScopedTask R)]) -> (Result R OsError)
+  #:effects (OsThread)
+  (perform OsThread)
+  (destruct-struct (ScopedTask hdr res-ptr) t
+    (unsafe
+      (let ([st-val (scope-slot-ensure-joined! hdr)])
+        (if (= st-val SCOPE_SLOT_JOIN_FAILED)
+            (let ([err-code
+                   (let ([sl (slice-from-raw-parts hdr 1)])
+                     (let-view ([s (slice-at sl 0)])
+                       (let-view ([jrc (field s join-rc)])
+                         (trunc i32 (atomic-load jrc #:order relaxed)))))])
+              (scope-slot-release! hdr)
+              (Err (OsError err-code)))
+            (begin
+              (let ([sl (slice-from-raw-parts hdr 1)])
+                (let-view ([s (slice-at sl 0)])
+                  (let-view ([st (field s state)])
+                    (atomic-store! st SCOPE_SLOT_JOINED_TAKEN #:order release))))
+              (let ([val (ptr-read res-ptr)])
+                (scope-slot-release! hdr)
+                (Ok val))))))))
+
+(define-fn (os-task-detach! #:forall (R) [t : (ScopedTask R)]) -> Unit
+  (destruct-struct (ScopedTask hdr _res-ptr) t
+    (scope-slot-release! hdr)))
 
 ;; ============================================================================
 ;; 8. Native `define-syntax-rule` Bridge Macros from `bedrock/std/sys`

@@ -1179,3 +1179,716 @@ fn std_os_fs_tcp_threads_scope_send_bounds_exe_and_zero_cost() {
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+// ============================================================================
+// 7. Pillar 1 Concurrency Soundness: `#:static`, `#:scoped-to`, and Linear
+//    `ScopedTask<R>` (Negative Compile-Time Rejections + Positive Native/ASan/TSan)
+// ============================================================================
+
+#[test]
+fn thread_static_and_scoped_to_negative_soundness() {
+    let ws = make_tmp_workspace("thread-soundness-neg");
+
+    // 1a. `os-thread-spawn` capturing stack scalar `u64` -> rejected by `#:static`
+    let bad_static_u64 = write_file(
+        &ws,
+        "bad_static_u64.rkt",
+        r#"#lang bedrock
+(require bedrock/std/os)
+(define-fn (bad) -> i64
+  #:effects (OsThread)
+  (let ([x : u64 42])
+    (match (os-thread-spawn (trunc u64 1) (lambda ([a : u64]) (+ a x)))
+      [(Ok _t) 1]
+      [(Err _e) 0])))
+"#,
+    );
+    assert_err_contains(
+        &check_no_cache(&bad_static_u64),
+        "`#:static` closure cannot capture local variable `x`",
+        "os-thread-spawn rejects capturing local u64",
+    );
+
+    // 1b. `os-thread-spawn` capturing stack `Mutex` -> rejected by `#:static`
+    let bad_static_mutex = write_file(
+        &ws,
+        "bad_static_mutex.rkt",
+        r#"#lang bedrock
+(require bedrock/std/os bedrock/std/sync)
+(define-fn (bad) -> i64
+  #:effects (OsThread)
+  (let ([mu (mutex-new (trunc i64 7))])
+    (match (os-thread-spawn (trunc i64 1)
+             (lambda ([a : i64])
+               (+ a (mutex-with-lock mu (lambda ([v : (Mut i64)]) (deref v))))))
+      [(Ok _t) 1]
+      [(Err _e) 0])))
+"#,
+    );
+    assert_err_contains(
+        &check_no_cache(&bad_static_mutex),
+        "`#:static` closure cannot capture local variable `mu`",
+        "os-thread-spawn rejects capturing stack Mutex",
+    );
+
+    // 1c. `os-thread-spawn` capturing stack `Array` -> rejected by `#:static`
+    let bad_static_arr = write_file(
+        &ws,
+        "bad_static_arr.rkt",
+        r#"#lang bedrock
+(require bedrock/std/os)
+(define-fn (bad) -> i64
+  #:effects (OsThread)
+  (let ([arr : (Array i64 4) (array-make 1 2 3 4)])
+    (match (os-thread-spawn (trunc i64 0) (lambda ([_a : i64]) (array-ref arr 0)))
+      [(Ok _t) 1]
+      [(Err _e) 0])))
+"#,
+    );
+    assert_err_contains(
+        &check_no_cache(&bad_static_arr),
+        "`#:static` closure cannot capture local variable `arr`",
+        "os-thread-spawn rejects capturing stack Array",
+    );
+
+    // 1d. `os-thread-spawn` capturing non-`#:static` closure param -> rejected by `#:static`
+    let bad_static_fn_param = write_file(
+        &ws,
+        "bad_static_fn_param.rkt",
+        r#"#lang bedrock
+(require bedrock/std/os)
+(define-fn (bad [g : (Fn #:send () -> i64)]) -> i64
+  #:effects (OsThread)
+  (match (os-thread-spawn (trunc i64 0) (lambda ([_a : i64]) (g)))
+    [(Ok _t) 1]
+    [(Err _e) 0]))
+"#,
+    );
+    assert_err_contains(
+        &check_no_cache(&bad_static_fn_param),
+        "`#:static` closure cannot capture non-`#:static` closure `g`",
+        "os-thread-spawn rejects capturing non-static fn param",
+    );
+
+    // 1e. Duplicate `#:static` qualifier -> parse error
+    let bad_dup_static = write_file(
+        &ws,
+        "bad_dup_static.rkt",
+        r#"#lang bedrock
+(define-fn (bad [f : (Fn #:static #:static () -> i64)]) -> i64 (f))
+"#,
+    );
+    assert_err_contains(
+        &check_no_cache(&bad_dup_static),
+        "duplicate `#:static`",
+        "duplicate #:static rejected",
+    );
+
+    // 2a. `os-scope-spawn!` capturing a local declared *inside* `os-thread-scope` -> rejected
+    let bad_inner_local = write_file(
+        &ws,
+        "bad_inner_local.rkt",
+        r#"#lang bedrock
+(require bedrock/std/os bedrock/std/vec)
+(define-fn (bad) -> Unit
+  #:effects (OsThread)
+  (os-thread-scope
+    (lambda ([sc : (Mut OsScope)])
+      (let ([inner : (Vec u64) (vec-new)])
+        (let ([_r (os-scope-spawn! sc (lambda ()
+                    (let ([_n (vec-len inner)]) (void))))])
+          (void))))))
+"#,
+    );
+    assert_err_contains(
+        &check_no_cache(&bad_inner_local),
+        "does not outlive scope `sc`",
+        "os-scope-spawn! rejects capturing local declared inside os-thread-scope",
+    );
+
+    // 2b. `os-scope-fork!` capturing a local declared *inside* `os-thread-scope` -> rejected
+    let bad_fork_inner = write_file(
+        &ws,
+        "bad_fork_inner.rkt",
+        r#"#lang bedrock
+(require bedrock/std/os bedrock/std/result)
+(define-fn (bad) -> i64
+  #:effects (OsThread)
+  (os-thread-scope
+    (lambda ([sc : (Mut OsScope)])
+      (let ([inner : i64 99])
+        (match (os-scope-fork! sc (lambda () (+ inner 1)))
+          [(Ok t) (match (os-task-join t) [(Ok v) v] [(Err _e) 0])]
+          [(Err _e) 0])))))
+"#,
+    );
+    assert_err_contains(
+        &check_no_cache(&bad_fork_inner),
+        "does not outlive scope `sc`",
+        "os-scope-fork! rejects capturing inner local",
+    );
+
+    // 2c. Helper smuggling sibling borrowed param into `#:scoped-to` -> rejected
+    let bad_helper_sibling = write_file(
+        &ws,
+        "bad_helper_sibling.rkt",
+        r#"#lang bedrock
+(require bedrock/std/os bedrock/std/vec)
+(define-fn (bad-helper [sc : (Mut OsScope)] [v : (Ref (Vec u64))]) -> Unit
+  #:effects (OsThread)
+  (let ([_r (os-scope-spawn! sc (lambda ()
+              (let ([_n (vec-len v)]) (void))))])
+    (void)))
+"#,
+    );
+    assert_err_contains(
+        &check_no_cache(&bad_helper_sibling),
+        "does not outlive scope `sc`",
+        "helper rejects smuggling sibling Ref param into OsScope param",
+    );
+
+    // 2d. Helper smuggling non-`#:scoped-to` closure param into `os-scope-spawn!` -> rejected
+    let bad_helper_fn = write_file(
+        &ws,
+        "bad_helper_fn.rkt",
+        r#"#lang bedrock
+(require bedrock/std/os)
+(define-fn (bad-helper [sc : (Mut OsScope)] [g : (Fn #:send () -> Unit)]) -> Unit
+  #:effects (OsThread)
+  (let ([_r (os-scope-spawn! sc g)])
+    (void)))
+"#,
+    );
+    assert_err_contains(
+        &check_no_cache(&bad_helper_fn),
+        "does not outlive scope `sc`",
+        "helper rejects forwarding un-scoped closure param to os-scope-spawn!",
+    );
+
+    // 2e. Validation of `#:scoped-to` declarations (non-Fn param, owned target, eta-expansion)
+    let bad_scoped_non_fn = write_file(
+        &ws,
+        "bad_scoped_non_fn.rkt",
+        r#"#lang bedrock
+(define-fn (bad [sc : (Mut i64)] [x : i64 #:scoped-to sc]) -> i64 x)
+"#,
+    );
+    assert_err_contains(
+        &check_no_cache(&bad_scoped_non_fn),
+        "only allowed on closure",
+        "#:scoped-to on non-Fn param rejected",
+    );
+
+    let bad_scoped_owned = write_file(
+        &ws,
+        "bad_scoped_owned.rkt",
+        r#"#lang bedrock
+(define-fn (bad [sc : i64] [f : (Fn () -> i64) #:scoped-to sc]) -> i64 (f))
+"#,
+    );
+    assert_err_contains(
+        &check_no_cache(&bad_scoped_owned),
+        "must be borrowed (`Ref` or `Mut`), not `Owned`",
+        "#:scoped-to owned target rejected",
+    );
+
+    let bad_eta_scoped = write_file(
+        &ws,
+        "bad_eta_scoped.rkt",
+        r#"#lang bedrock
+(require bedrock/std/os bedrock/std/result)
+(define-fn (take-fn [g : (Fn ([s : (Mut OsScope)] [f : (Fn #:send () -> Unit)]) -> (Result Unit OsError))]) -> Unit
+  (void))
+(define-fn (bad) -> Unit
+  (take-fn os-scope-spawn!))
+"#,
+    );
+    assert_err_contains(
+        &check_no_cache(&bad_eta_scoped),
+        "cannot be eta-expanded",
+        "eta-expanding #:scoped-to fn rejected",
+    );
+
+    // 3a. Mutating outer `var` *later inside* `os-thread-scope` after `os-scope-spawn!` -> rejected
+    let bad_mut_var_in_scope = write_file(
+        &ws,
+        "bad_mut_var_in_scope.rkt",
+        r#"#lang bedrock
+(require bedrock/std/os)
+(define-fn (bad) -> i64
+  #:effects (OsThread)
+  (var ([x : i64 10])
+    (os-thread-scope
+      (lambda ([sc : (Mut OsScope)])
+        (let ([_r (os-scope-spawn! sc (lambda ()
+                    (let ([_y (+ x 1)]) (void))))])
+          (set! x 20))))
+    x))
+"#,
+    );
+    assert_err_contains(
+        &check_no_cache(&bad_mut_var_in_scope),
+        "borrowed",
+        "mutating captured outer var inside os-thread-scope rejected",
+    );
+
+    // 3b. Mutating outer `Vec` (`vec-push!`) *later inside* `os-thread-scope` -> rejected
+    let bad_mut_vec_in_scope = write_file(
+        &ws,
+        "bad_mut_vec_in_scope.rkt",
+        r#"#lang bedrock
+(require bedrock/std/os bedrock/std/vec)
+(define-fn (bad) -> u64
+  #:effects (OsThread)
+  (let ([v : (Vec u64) (vec-new)])
+    (os-thread-scope
+      (lambda ([sc : (Mut OsScope)])
+        (let ([_r (os-scope-spawn! sc (lambda ()
+                    (let ([_n (vec-len v)]) (void))))])
+          (vec-push! v 99))))
+    (vec-len v)))
+"#,
+    );
+    assert_err_contains(
+        &check_no_cache(&bad_mut_vec_in_scope),
+        "borrowed",
+        "mutating captured outer Vec inside os-thread-scope rejected",
+    );
+
+    // 3c. Moving outer `Vec` *later inside* `os-thread-scope` -> rejected
+    let bad_move_vec_in_scope = write_file(
+        &ws,
+        "bad_move_vec_in_scope.rkt",
+        r#"#lang bedrock
+(require bedrock/std/os bedrock/std/vec)
+(define-fn (consume-vec [v : (Vec u64)]) -> u64 (vec-len v))
+(define-fn (bad) -> u64
+  #:effects (OsThread)
+  (let ([v : (Vec u64) (vec-new)])
+    (os-thread-scope
+      (lambda ([sc : (Mut OsScope)])
+        (let ([_r (os-scope-spawn! sc (lambda ()
+                    (let ([_n (vec-len v)]) (void))))])
+          (consume-vec v))))))
+"#,
+    );
+    assert_err_contains(
+        &check_no_cache(&bad_move_vec_in_scope),
+        "cannot move",
+        "moving captured outer Vec inside os-thread-scope rejected",
+    );
+
+    // 3d. Loop-carried mutation race: mutating `x` BEFORE `os-scope-spawn!` inside a `for-index` loop -> rejected!
+    let bad_loop_mut = write_file(
+        &ws,
+        "bad_loop_mut.rkt",
+        r#"#lang bedrock
+(require bedrock/std/os)
+(define-fn (bad) -> i64
+  #:effects (OsThread)
+  (var ([x : i64 0])
+    (os-thread-scope
+      (lambda ([sc : (Mut OsScope)])
+        (for-index ([_i (trunc u64 4)])
+          (set! x (+ x 1))
+          (let ([_r (os-scope-spawn! sc (lambda ()
+                      (let ([_y (+ x 1)]) (void))))])
+            (void)))))
+    x))
+"#,
+    );
+    assert_err_contains(
+        &check_no_cache(&bad_loop_mut),
+        "borrowed",
+        "loop-carried mutation race on scoped capture rejected",
+    );
+
+    // 6a. Dropping linear `ScopedTask<R>` without `os-task-join` or `os-task-detach!` -> rejected!
+    let bad_drop_task = write_file(
+        &ws,
+        "bad_drop_task.rkt",
+        r#"#lang bedrock
+(require bedrock/std/os bedrock/std/result)
+(define-fn (bad) -> i64
+  #:effects (OsThread)
+  (os-thread-scope
+    (lambda ([sc : (Mut OsScope)])
+      (match (os-scope-fork! sc (lambda () (trunc i64 42)))
+        [(Ok t) 1]
+        [(Err _e) 0]))))
+"#,
+    );
+    assert_err_contains(
+        &check_no_cache(&bad_drop_task),
+        "linear pattern binding `t` of type `(ScopedTask i64)` must be consumed",
+        "unconsumed linear ScopedTask rejected",
+    );
+
+    // 6b. Ignoring linear `ScopedTask<R>` in a `let` binding -> rejected!
+    let bad_let_task = write_file(
+        &ws,
+        "bad_let_task.rkt",
+        r#"#lang bedrock
+(require bedrock/std/os bedrock/std/result)
+(define-fn (bad [t : (ScopedTask i64)]) -> i64
+  (let ([x t]) 0))
+"#,
+    );
+    assert_err_contains(
+        &check_no_cache(&bad_let_task),
+        "linear variable `x` of type `(ScopedTask i64)` must be consumed",
+        "unconsumed linear ScopedTask let binding rejected",
+    );
+
+    // 6c. `defer` inside `os-thread-scope` mutating captured outer var -> rejected!
+    let bad_defer_mut = write_file(
+        &ws,
+        "bad_defer_mut.rkt",
+        r#"#lang bedrock
+(require bedrock/std/os)
+(define-fn (bad) -> i64
+  #:effects (OsThread)
+  (var ([x : i64 10])
+    (os-thread-scope
+      (lambda ([sc : (Mut OsScope)])
+        (defer (set! x 20)
+          (let ([_r (os-scope-spawn! sc (lambda ()
+                      (let ([_y (+ x 1)]) (void))))])
+            (void)))))
+    x))
+"#,
+    );
+    assert_err_contains(
+        &check_no_cache(&bad_defer_mut),
+        "borrowed",
+        "defer inside os-thread-scope mutating captured var rejected",
+    );
+
+    // 6d. Local `let`-bound `#:send` closure passed to `os-scope-spawn!` pins loan & enforces outlives
+    let bad_let_closure_mut = write_file(
+        &ws,
+        "bad_let_closure_mut.rkt",
+        r#"#lang bedrock
+(require bedrock/std/os)
+(define-fn (bad) -> i64
+  #:effects (OsThread)
+  (var ([x : i64 10])
+    (let ([g : (Fn #:send () -> Unit) (lambda () (let ([_y (+ x 1)]) (void)))])
+      (os-thread-scope
+        (lambda ([sc : (Mut OsScope)])
+          (let ([_r (os-scope-spawn! sc g)])
+            (set! x 20)))))
+    x))
+"#,
+    );
+    assert_err_contains(
+        &check_no_cache(&bad_let_closure_mut),
+        "borrowed",
+        "let-bound closure passed to os-scope-spawn! pins loan",
+    );
+
+    let bad_let_closure_inner = write_file(
+        &ws,
+        "bad_let_closure_inner.rkt",
+        r#"#lang bedrock
+(require bedrock/std/os)
+(define-fn (bad) -> Unit
+  #:effects (OsThread)
+  (os-thread-scope
+    (lambda ([sc : (Mut OsScope)])
+      (let ([inner : i64 10])
+        (let ([g : (Fn #:send () -> Unit) (lambda () (let ([_y (+ inner 1)]) (void)))])
+          (let ([_r (os-scope-spawn! sc g)])
+            (void)))))))
+"#,
+    );
+    assert_err_contains(
+        &check_no_cache(&bad_let_closure_inner),
+        "does not outlive scope `sc`",
+        "let-bound closure capturing inner local rejected by #:scoped-to",
+    );
+
+    // 6e. `[T #:linear]` generic body MUST treat `T` linearly (cannot drop/store in Shared/pass to non-linear generic)
+    let bad_linear_tyvar_drop = write_file(
+        &ws,
+        "bad_linear_tyvar_drop.rkt",
+        r#"#lang bedrock
+(define-fn (bad-drop #:forall ([T #:linear]) [x : T]) -> u64 0)
+"#,
+    );
+    assert_err_contains(
+        &check_no_cache(&bad_linear_tyvar_drop),
+        "linear parameter `x` of `bad-drop` (type `T`) must be consumed",
+        "#:linear type param cannot be dropped inside generic fn",
+    );
+
+    let bad_linear_tyvar_share = write_file(
+        &ws,
+        "bad_linear_tyvar_share.rkt",
+        r#"#lang bedrock
+(define-fn (bad-share #:forall ([T #:linear]) [x : T]) -> (Shared T) (share x))
+"#,
+    );
+    assert_err_contains(
+        &check_no_cache(&bad_linear_tyvar_share),
+        "cannot contain linear type `T`",
+        "#:linear type param cannot be placed into Shared",
+    );
+
+    let bad_linear_tyvar_fwd = write_file(
+        &ws,
+        "bad_linear_tyvar_fwd.rkt",
+        r#"#lang bedrock
+(define-fn (drop-any #:forall (U) [u : U]) -> u64 0)
+(define-fn (bad-fwd #:forall ([T #:linear]) [x : T]) -> u64 (drop-any x))
+"#,
+    );
+    assert_err_contains(
+        &check_no_cache(&bad_linear_tyvar_fwd),
+        "cannot contain linear type `T`",
+        "#:linear type param cannot be passed to unconstrained generic fn",
+    );
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn scoped_threads_and_linear_scoped_task_native_asan_and_tsan() {
+    let ws = make_tmp_workspace("scoped-task-exec");
+
+    let src = r#"#lang bedrock
+(require bedrock/std/os
+         bedrock/std/sync
+         bedrock/std/vec
+         bedrock/std/result)
+
+;; Composable helper using `#:scoped-to` forwarding!
+(define-fn (spawn-helper [sc : (Mut OsScope)]
+                         [f : (Fn #:send () -> Unit) #:scoped-to sc]) -> (Result Unit OsError)
+  #:effects (OsThread)
+  (os-scope-spawn! sc f))
+
+;; Test 4: Borrow outer `var` and `Vec` across 4 scoped threads, then mutate BOTH *after* `os-thread-scope` returns!
+(define-test scope-borrow-then-mutate-after-exit
+  (var ([base : u64 100])
+    (let ([v : (Vec u64) (vec-new)]
+          [total (mutex-new (trunc u64 0))])
+      (vec-push! v 10)
+      (vec-push! v 20)
+      (vec-push! v 30)
+      (vec-push! v 40)
+      (let ([ok
+             (os-thread-scope
+               (lambda ([sc : (Mut OsScope)])
+                 (let* ([r0 (spawn-helper sc (lambda ()
+                              (let ([x (+ base (vec-with-ref v 0 (lambda ([p : (Ref u64)]) (deref p)) 0))])
+                                (mutex-with-lock total (lambda ([t : (Mut u64)]) (mut-set! t (+ (deref t) x)))))))]
+                        [r1 (os-scope-spawn! sc (lambda ()
+                              (let ([x (+ base (vec-with-ref v 1 (lambda ([p : (Ref u64)]) (deref p)) 0))])
+                                (mutex-with-lock total (lambda ([t : (Mut u64)]) (mut-set! t (+ (deref t) x)))))))]
+                        [r2 (os-scope-spawn! sc (lambda ()
+                              (let ([x (+ base (vec-with-ref v 2 (lambda ([p : (Ref u64)]) (deref p)) 0))])
+                                (mutex-with-lock total (lambda ([t : (Mut u64)]) (mut-set! t (+ (deref t) x)))))))]
+                        [r3 (os-scope-spawn! sc (lambda ()
+                              (let ([x (+ base (vec-with-ref v 3 (lambda ([p : (Ref u64)]) (deref p)) 0))])
+                                (mutex-with-lock total (lambda ([t : (Mut u64)]) (mut-set! t (+ (deref t) x)))))))])
+                   (and (result-is-ok? r0) (result-is-ok? r1) (result-is-ok? r2) (result-is-ok? r3)))))])
+        ;; Mutate BOTH `base` and `v` AFTER `os-thread-scope` has returned & joined all 4 threads!
+        (set! base 999)
+        (vec-push! v 50)
+        (let ([sum (mutex-with-lock total (lambda ([t : (Mut u64)]) (deref t)))])
+          (and ok (= sum 500) (= base 999) (= (vec-len v) 5)))))))
+
+;; Test 5a: `os-scope-fork!` returning `ScopedTask<i64>` and `ScopedTask<(Vec u64)>`,
+;; joined via `os-task-join` AND detached via `os-task-detach!` (zero leaks!).
+(define-test scoped-task-join-and-detach-i64-and-vec
+  (let ([seed : (Vec u64) (vec-new)])
+    (vec-push! seed 3)
+    (vec-push! seed 5)
+    (vec-push! seed 7)
+    (os-thread-scope
+      (lambda ([sc : (Mut OsScope)])
+        ;; 1. Fork scalar i64 and join inside scope
+        (let ([ok-i64
+               (match (os-scope-fork! sc (lambda ()
+                        (let ([n (zext i64 (vec-len seed))])
+                          (* n 14))))
+                 [(Err _e) #f]
+                 [(Ok t)
+                  (match (os-task-join t)
+                    [(Ok val) (= val 42)]
+                    [(Err _e) #f])])])
+          ;; 2. Fork heap-owned (Vec u64) and join inside scope
+          (let ([ok-vec
+                 (match (os-scope-fork! sc (lambda ()
+                          (let ([out : (Vec u64) (vec-new)])
+                            (vec-push! out (+ 1 (vec-with-ref seed 0 (lambda ([p : (Ref u64)]) (deref p)) 0)))
+                            (vec-push! out (+ 1 (vec-with-ref seed 1 (lambda ([p : (Ref u64)]) (deref p)) 0)))
+                            (vec-push! out (+ 1 (vec-with-ref seed 2 (lambda ([p : (Ref u64)]) (deref p)) 0)))
+                            out)))
+                   [(Err _e) #f]
+                   [(Ok t)
+                    (match (os-task-join t)
+                      [(Err _e) #f]
+                      [(Ok v)
+                       (and (= (vec-len v) 3)
+                            (= (vec-with-ref v 0 (lambda ([p : (Ref u64)]) (deref p)) 0) 4)
+                            (= (vec-with-ref v 1 (lambda ([p : (Ref u64)]) (deref p)) 0) 6)
+                            (= (vec-with-ref v 2 (lambda ([p : (Ref u64)]) (deref p)) 0) 8))])])])
+            ;; 3. Fork heap-owned (Vec u64) and DETACH inside scope -> `os-scope-drop` must join AND drop the Vec (zero ASan leak!)
+            (let ([ok-det
+                   (match (os-scope-fork! sc (lambda ()
+                            (let ([tmp : (Vec u64) (vec-new)])
+                              (vec-push! tmp 111)
+                              (vec-push! tmp 222)
+                              (vec-push! tmp (vec-len seed))
+                              tmp)))
+                     [(Err _e) #f]
+                     [(Ok t)
+                      (os-task-detach! t)
+                      #t])])
+              (and ok-i64 ok-vec ok-det))))))))
+
+;; Test 5b: Returning `ScopedTask<R>` OUT of `os-thread-scope` and joining/detaching AFTER
+;; `os-thread-scope` exits AND after mutating the borrowed outer `var`!
+;; Sound because `os-scope-drop` joins the OS thread BEFORE `os-thread-scope` returns.
+(define-test scoped-task-returned-out-of-scope-join-and-detach
+  (var ([x : u64 25])
+    (let ([res-join
+           (os-thread-scope
+             (lambda ([sc : (Mut OsScope)])
+               (os-scope-fork! sc (lambda ()
+                 (let ([out : (Vec u64) (vec-new)])
+                   (vec-push! out x)
+                   (vec-push! out (+ x 17))
+                   out)))))])
+      ;; Mutate `x` immediately after `os-thread-scope` returns (worker ALREADY joined!)
+      (set! x 9999)
+      (let ([ok-join
+             (match res-join
+               [(Err _e) #f]
+               [(Ok t)
+                (match (os-task-join t)
+                  [(Err _e) #f]
+                  [(Ok v)
+                   (and (= (vec-len v) 2)
+                        (= (vec-with-ref v 0 (lambda ([p : (Ref u64)]) (deref p)) 0) 25)
+                        (= (vec-with-ref v 1 (lambda ([p : (Ref u64)]) (deref p)) 0) 42))])])])
+        ;; Also return a `ScopedTask<(Vec u64)>` out of scope and DETACH it afterwards (zero ASan leak!)
+        (let ([res-det
+               (os-thread-scope
+                 (lambda ([sc : (Mut OsScope)])
+                   (os-scope-fork! sc (lambda ()
+                     (let ([out : (Vec u64) (vec-new)])
+                       (vec-push! out x)
+                       out)))))])
+          (let ([ok-det
+                 (match res-det
+                   [(Err _e) #f]
+                   [(Ok t)
+                    (os-task-detach! t)
+                    #t])])
+            (and ok-join ok-det (= x 9999))))))))
+
+;; Test 5c: `os-thread-spawn` with `#:static` closure + owned argument under ASan & TSan!
+(define-test static-os-thread-spawn-under-sanitizers
+  (let ([v : (Vec u64) (vec-new)])
+    (vec-push! v 10)
+    (vec-push! v 32)
+    (match (os-thread-spawn v
+             (lambda ([in : (Vec u64)])
+               (let ([a (vec-with-ref in 0 (lambda ([p : (Ref u64)]) (deref p)) 0)]
+                     [b (vec-with-ref in 1 (lambda ([p : (Ref u64)]) (deref p)) 0)])
+                 (+ a b))))
+      [(Err _e) #f]
+      [(Ok th)
+       (match (os-thread-join th)
+         [(Ok sum) (= sum 42)]
+         [(Err _e) #f])])))
+
+;; Test 5d: Sibling `if` branch may mutate `x` when only the other branch spawns a scoped thread borrowing `x`,
+;; plus 4 concurrent `os-scope-fork!` tasks (2 joined, 2 detached) sharing an outer `Vec`.
+(define-test scoped-if-branch-and-concurrent-forks
+  (var ([x : u64 7])
+    (let ([v : (Vec u64) (vec-new)])
+      (vec-push! v 10)
+      (vec-push! v 20)
+      (let ([ok1
+             (os-thread-scope
+               (lambda ([sc : (Mut OsScope)])
+                 (if (= x 7)
+                     (match (os-scope-fork! sc (lambda () (+ x (vec-len v))))
+                       [(Err _e) #f]
+                       [(Ok t1)
+                        (match (os-scope-fork! sc (lambda ()
+                                 (let ([w : (Vec u64) (vec-new)])
+                                   (vec-push! w x)
+                                   (vec-push! w (vec-len v))
+                                   w)))
+                          [(Err _e)
+                           (os-task-detach! t1)
+                           #f]
+                          [(Ok t2)
+                           (match (os-scope-fork! sc (lambda ()
+                                    (let ([d : (Vec u64) (vec-new)])
+                                      (vec-push! d 123)
+                                      d)))
+                             [(Err _e)
+                              (os-task-detach! t1)
+                              (os-task-detach! t2)
+                              #f]
+                             [(Ok t3)
+                              (os-task-detach! t3)
+                              (let ([a (match (os-task-join t1) [(Ok n) n] [(Err _e) 0])]
+                                    [b (match (os-task-join t2) [(Ok w) (vec-len w)] [(Err _e) 0])])
+                                (and (= a 9) (= b 2)))])])])
+                     (begin
+                       ;; Sibling branch did NOT spawn any thread borrowing `x` -> mutation is allowed!
+                       (set! x 99)
+                       #f))))])
+        (set! x 88)
+        (and ok1 (= x 88))))))
+"#;
+
+    let test_file = write_file(&ws, "scoped_task_tests.rkt", src);
+
+    // 1. Native execution
+    let out_native = run_bedrockc_no_racket(&[
+        "test",
+        "--mode",
+        "native",
+        "--no-cache",
+        test_file.to_str().unwrap(),
+    ]);
+    assert_ok(&out_native, "scoped_task tests (native)");
+    let s_nat = String::from_utf8_lossy(&out_native.stdout);
+    assert!(s_nat.contains("5 passed, 0 failed"), "unexpected native output:\n{s_nat}");
+
+    // 2. AddressSanitizer (`--sanitize=address`, verifies zero UAF and zero leaks)
+    let out_asan = run_bedrockc_no_racket(&[
+        "test",
+        "--mode",
+        "native",
+        "--sanitize=address",
+        "--no-cache",
+        test_file.to_str().unwrap(),
+    ]);
+    assert_ok(&out_asan, "scoped_task tests (--sanitize=address)");
+    let s_asan = String::from_utf8_lossy(&out_asan.stdout);
+    assert!(s_asan.contains("5 passed, 0 failed"), "unexpected ASan output:\n{s_asan}");
+
+    // 3. ThreadSanitizer (`--sanitize=thread`, verifies zero data races)
+    let out_tsan = run_bedrockc_no_racket(&[
+        "test",
+        "--mode",
+        "native",
+        "--sanitize=thread",
+        "--no-cache",
+        test_file.to_str().unwrap(),
+    ]);
+    assert_ok(&out_tsan, "scoped_task tests (--sanitize=thread)");
+    let s_tsan = String::from_utf8_lossy(&out_tsan.stdout);
+    assert!(s_tsan.contains("5 passed, 0 failed"), "unexpected TSan output:\n{s_tsan}");
+
+    let _ = fs::remove_dir_all(&ws);
+}

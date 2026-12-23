@@ -1757,7 +1757,8 @@ fn parse_module_decls(
             | "export-c"
             | "import-c"
             | "define-actor"
-            | "define-test" => {
+            | "define-test"
+            | "define-dst" => {
                 out_decls.push(form);
                 Ok(())
             }
@@ -2062,6 +2063,7 @@ fn parse_module_decls(
             "import-c" => imports_c.push(mp.parse_import_c(xs, &f.loc)?),
             "define-actor" => actors.push(mp.parse_define_actor(xs, &f.loc)?),
             "define-test" => tests.push(mp.parse_define_test(xs, &f.loc)?),
+            "define-dst" => tests.push(mp.parse_define_dst(xs, &f.loc)?),
             other => {
                 return Err(format!(
                     "bedrock [parse]: {}: unknown top-level declaration `{}`",
@@ -3070,9 +3072,19 @@ impl<'a> ModParser<'a> {
                                     qual.send = true;
                                     idx += 1;
                                 }
+                                "static" => {
+                                    if qual.static_cap {
+                                        return Err(format!(
+                                            "bedrock [parse]: {}: duplicate `#:static` in `Fn` type",
+                                            xs[idx].loc
+                                        ));
+                                    }
+                                    qual.static_cap = true;
+                                    idx += 1;
+                                }
                                 other => {
                                     return Err(format!(
-                                        "bedrock [parse]: {}: unknown qualifier `#:{} ` in `Fn` type (expected `#:no-suspend` or `#:send`)",
+                                        "bedrock [parse]: {}: unknown qualifier `#:{} ` in `Fn` type (expected `#:no-suspend`, `#:send`, or `#:static`)",
                                         xs[idx].loc, other
                                     ));
                                 }
@@ -3081,7 +3093,7 @@ impl<'a> ModParser<'a> {
                         let fn_rest = &xs[idx..];
                         if fn_rest.len() != 3 || fn_rest[1].as_sym() != Some("->") {
                             return Err(format!(
-                                "bedrock [parse]: {}: expected `(Fn [#:no-suspend] [#:send] (param ...) -> ret)`, got {}",
+                                "bedrock [parse]: {}: expected `(Fn [#:no-suspend] [#:send] [#:static] (param ...) -> ret)`, got {}",
                                 x.loc,
                                 x.short_desc()
                             ));
@@ -3112,6 +3124,7 @@ impl<'a> ModParser<'a> {
                                 name: pname,
                                 mode,
                                 ty,
+                                scoped_to: None,
                             });
                         }
                         let ret = self.parse_type(&fn_rest[2], &fctx)?;
@@ -3216,6 +3229,74 @@ impl<'a> ModParser<'a> {
             .to_string();
         let (mode, inner) = self.split_mode_type(&pl[2]);
         Ok((name, mode, inner))
+    }
+
+    fn split_fn_param<'b>(
+        &self,
+        x: &'b SExpr,
+        allow_scoped_to: bool,
+    ) -> Result<(String, Mode, &'b SExpr, Option<String>), String> {
+        let pl = x
+            .as_list()
+            .ok_or_else(|| format!("bedrock [parse]: {}: expected [name : Type]", x.loc))?;
+        if pl.len() < 3 || pl[1].as_sym() != Some(":") {
+            return Err(format!(
+                "bedrock [parse]: {}: expected [name : Type], got {}",
+                x.loc,
+                x.short_desc()
+            ));
+        }
+        let name = pl[0]
+            .as_sym()
+            .ok_or_else(|| format!("bedrock [parse]: {}: parameter name must be symbol", pl[0].loc))?
+            .to_string();
+        let (mode, inner) = self.split_mode_type(&pl[2]);
+        let mut scoped_to: Option<String> = None;
+        let mut idx = 3usize;
+        while idx < pl.len() {
+            match pl[idx].as_kw() {
+                Some("scoped-to") => {
+                    if !allow_scoped_to {
+                        return Err(format!(
+                            "bedrock [parse]: {}: `#:scoped-to` is only allowed on `define-fn` parameters",
+                            pl[idx].loc
+                        ));
+                    }
+                    if scoped_to.is_some() {
+                        return Err(format!(
+                            "bedrock [parse]: {}: duplicate `#:scoped-to` on parameter `{}`",
+                            pl[idx].loc, name
+                        ));
+                    }
+                    let target = pl
+                        .get(idx + 1)
+                        .and_then(|e| e.as_sym())
+                        .ok_or_else(|| {
+                            format!(
+                                "bedrock [parse]: {}: `#:scoped-to` expects a parameter name identifier",
+                                pl[idx].loc
+                            )
+                        })?;
+                    scoped_to = Some(target.to_string());
+                    idx += 2;
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "bedrock [parse]: {}: unknown parameter option `#:{} ` on parameter `{}`",
+                        pl[idx].loc, other, name
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "bedrock [parse]: {}: unexpected trailing token {} in parameter `{}` (expected `[name : Type]` or `[name : Type #:scoped-to scope]`)",
+                        pl[idx].loc,
+                        pl[idx].short_desc(),
+                        name
+                    ));
+                }
+            }
+        }
+        Ok((name, mode, inner, scoped_to))
     }
 
     fn parse_ix(&self, x: &SExpr, pctx: &PCtx) -> Result<Ix, String> {
@@ -3745,6 +3826,7 @@ impl<'a> ModParser<'a> {
                 name: pn,
                 mode,
                 ty: self.parse_type(ts, &pctx2)?,
+                scoped_to: None,
             });
         }
         let mut i = 2;
@@ -4032,7 +4114,8 @@ impl<'a> ModParser<'a> {
         &self,
         hdr: &[SExpr],
         loc: &Loc,
-    ) -> Result<(String, Vec<String>, Vec<String>, Vec<String>, Vec<KGhost>, Vec<KParam>, PCtx), String> {
+        allow_scoped_to: bool,
+    ) -> Result<(String, Vec<String>, Vec<String>, Vec<String>, Vec<String>, Vec<KGhost>, Vec<KParam>, PCtx), String> {
         let name = hdr
             .first()
             .and_then(|x| x.as_sym())
@@ -4041,6 +4124,7 @@ impl<'a> ModParser<'a> {
         let mut pctx = PCtx::new();
         let mut forall = Vec::new();
         let mut send_tyvars = Vec::new();
+        let mut linear_tyvars = Vec::new();
         let mut regions = Vec::new();
         let mut raw_ghosts = Vec::new();
         let mut raw_params = Vec::new();
@@ -4057,22 +4141,41 @@ impl<'a> ModParser<'a> {
                             forall.push(s.to_string());
                             pctx.type_vars.insert(s.to_string());
                         } else if let Some(vl) = v.as_list() {
-                            if vl.len() == 2 && vl[1].as_kw() == Some("send") {
+                            if vl.len() >= 2 {
                                 let s = vl[0].as_sym().ok_or_else(|| {
                                     format!("bedrock [parse]: {}: type var must be symbol", vl[0].loc)
                                 })?;
+                                let mut is_send = false;
+                                let mut is_linear = false;
+                                for kw_e in &vl[1..] {
+                                    match kw_e.as_kw() {
+                                        Some("send") if !is_send => is_send = true,
+                                        Some("linear") if !is_linear => is_linear = true,
+                                        _ => {
+                                            return Err(format!(
+                                                "bedrock [parse]: {}: expected type var `T`, `[T #:send]`, `[T #:linear]`, or `[T #:send #:linear]` in #:forall",
+                                                kw_e.loc
+                                            ));
+                                        }
+                                    }
+                                }
                                 forall.push(s.to_string());
-                                send_tyvars.push(s.to_string());
+                                if is_send {
+                                    send_tyvars.push(s.to_string());
+                                }
+                                if is_linear {
+                                    linear_tyvars.push(s.to_string());
+                                }
                                 pctx.type_vars.insert(s.to_string());
                             } else {
                                 return Err(format!(
-                                    "bedrock [parse]: {}: expected type var `T` or `[T #:send]` in #:forall",
+                                    "bedrock [parse]: {}: expected type var `T`, `[T #:send]`, or `[T #:linear]` in #:forall",
                                     v.loc
                                 ));
                             }
                         } else {
                             return Err(format!(
-                                "bedrock [parse]: {}: type var must be symbol or `[T #:send]`",
+                                "bedrock [parse]: {}: type var must be symbol or `[T #:send|#:linear]`",
                                 v.loc
                             ));
                         }
@@ -4106,9 +4209,9 @@ impl<'a> ModParser<'a> {
                     i += 2;
                 }
                 _ => {
-                    let (pn, mode, ts) = self.split_param(&hdr[i])?;
+                    let (pn, mode, ts, scoped_to) = self.split_fn_param(&hdr[i], allow_scoped_to)?;
                     pctx.bind_exact(&pn);
-                    raw_params.push((pn, mode, ts));
+                    raw_params.push((pn, mode, ts, scoped_to));
                     i += 1;
                 }
             }
@@ -4121,14 +4224,15 @@ impl<'a> ModParser<'a> {
             });
         }
         let mut params = Vec::with_capacity(raw_params.len());
-        for (pn, mode, ts) in raw_params {
+        for (pn, mode, ts, scoped_to) in raw_params {
             params.push(KParam {
                 name: pn,
                 mode,
                 ty: self.parse_type(ts, &pctx)?,
+                scoped_to,
             });
         }
-        Ok((name, forall, send_tyvars, regions, ghosts, params, pctx))
+        Ok((name, forall, send_tyvars, linear_tyvars, regions, ghosts, params, pctx))
     }
 
     fn parse_fn_clauses(
@@ -4299,8 +4403,8 @@ impl<'a> ModParser<'a> {
         let hdr = xs[1]
             .as_list()
             .ok_or_else(|| format!("bedrock [parse]: {}: define-fn expects header list", loc))?;
-        let (name, forall, send_tyvars, regions, ghosts, params, mut pctx) =
-            self.parse_fn_header(hdr, loc)?;
+        let (name, forall, send_tyvars, linear_tyvars, regions, ghosts, params, mut pctx) =
+            self.parse_fn_header(hdr, loc, true)?;
         let (ret_ty, rest_idx) = if xs.len() >= 4 && xs[2].as_sym() == Some("->") {
             (self.parse_type(&xs[3], &pctx)?, 4)
         } else if xs.get(2).and_then(|x| x.as_sym()) == Some("->") {
@@ -4325,6 +4429,7 @@ impl<'a> ModParser<'a> {
             name,
             forall,
             send_tyvars,
+            linear_tyvars,
             regions,
             ghosts,
             params,
@@ -4348,8 +4453,8 @@ impl<'a> ModParser<'a> {
         let hdr = xs[1]
             .as_list()
             .ok_or_else(|| format!("bedrock [parse]: {}: define-view expects header list", loc))?;
-        let (name, mut forall, send_tyvars, regions, ghosts, mut params, mut pctx) =
-            self.parse_fn_header(hdr, loc)?;
+        let (name, mut forall, send_tyvars, linear_tyvars, regions, ghosts, mut params, mut pctx) =
+            self.parse_fn_header(hdr, loc, false)?;
         if params.iter().any(|p| p.name == "yield") {
             return Err(format!(
                 "bedrock [parse]: {}: `define-view` `{}` parameter cannot be named `yield` (reserved for view continuation)",
@@ -4394,6 +4499,7 @@ impl<'a> ModParser<'a> {
                 name: oname,
                 mode: omode,
                 ty: self.parse_type(oty_stx, &yctx)?,
+                scoped_to: None,
             });
         }
         pctx.bind_exact("yield");
@@ -4512,8 +4618,10 @@ impl<'a> ModParser<'a> {
                 FnQual {
                     no_suspend,
                     send: false,
+                    static_cap: false,
                 },
             ),
+            scoped_to: None,
         });
         let body_forms = &xs[i..];
         if body_forms.is_empty() {
@@ -4527,6 +4635,7 @@ impl<'a> ModParser<'a> {
             name,
             forall,
             send_tyvars,
+            linear_tyvars,
             regions,
             ghosts,
             params,
@@ -4548,8 +4657,8 @@ impl<'a> ModParser<'a> {
         let hdr = xs[1]
             .as_list()
             .ok_or_else(|| format!("bedrock [parse]: {}: export-c expects header list", loc))?;
-        let (name, _forall, _send_tyvars, _regions, _ghosts, params, mut pctx) =
-            self.parse_fn_header(hdr, loc)?;
+        let (name, _forall, _send_tyvars, _linear_tyvars, _regions, _ghosts, params, mut pctx) =
+            self.parse_fn_header(hdr, loc, false)?;
         let (ret_ty, rest_idx) = if xs.len() >= 4 && xs[2].as_sym() == Some("->") {
             (self.parse_type(&xs[3], &pctx)?, 4)
         } else if xs.get(2).and_then(|x| x.as_sym()) == Some("->") {
@@ -4767,6 +4876,7 @@ impl<'a> ModParser<'a> {
                         name: pname,
                         mode,
                         ty: self.parse_type(ty_stx, &pctx2)?,
+                        scoped_to: None,
                     });
                 }
                 let (ret_ty, c_name, effects, attrs) = self.parse_import_c_options(
@@ -4792,8 +4902,8 @@ impl<'a> ModParser<'a> {
             let hdr = xs[1]
                 .as_list()
                 .ok_or_else(|| format!("bedrock [parse]: {}: import-c expects header list", loc))?;
-            let (name, _forall, _send_tyvars, _regions, _ghosts, params, pctx) =
-                self.parse_fn_header(hdr, loc)?;
+            let (name, _forall, _send_tyvars, _linear_tyvars, _regions, _ghosts, params, pctx) =
+                self.parse_fn_header(hdr, loc, false)?;
             let (ret_ty, c_name, effects, attrs) = self.parse_import_c_options(
                 &xs[2..],
                 name.clone(),
@@ -4844,7 +4954,7 @@ impl<'a> ModParser<'a> {
             let hdr = il[1].as_list().ok_or_else(|| {
                 format!("bedrock [parse]: {}: actor `on` needs header", il[1].loc)
             })?;
-            let (msg_name, _, _, _, _, params, mut hctx) = self.parse_fn_header(hdr, &item.loc)?;
+            let (msg_name, _, _, _, _, _, params, mut hctx) = self.parse_fn_header(hdr, &item.loc, false)?;
             hctx.bind_exact("self");
             for f in &fields {
                 if !params.iter().any(|p| p.name == f.name) {
@@ -4920,7 +5030,7 @@ impl<'a> ModParser<'a> {
                 let (pn, mode, ty_stx) = self.split_param(&hl[1])?;
                 let ty = self.parse_type(ty_stx, &pctx)?;
                 pctx.bind_exact(&pn);
-                (nm, Some(KParam { name: pn, mode, ty }))
+                (nm, Some(KParam { name: pn, mode, ty, scoped_to: None }))
             } else {
                 return Err(format!(
                     "bedrock [parse]: {}: define-test expects a test name identifier, `(name)`, or `(name [t : (Mut Tape)])`",
@@ -4934,11 +5044,16 @@ impl<'a> ModParser<'a> {
             ));
         };
 
+        let mut deterministic = false;
         let mut max_allocs: Option<u64> = None;
         let mut max_bytes: Option<u64> = None;
         let mut idx = 2usize;
         while idx < xs.len() {
             match xs[idx].as_kw() {
+                Some("deterministic") => {
+                    deterministic = true;
+                    idx += 1;
+                }
                 Some("max-allocs") => {
                     let v = xs.get(idx + 1).ok_or_else(|| {
                         format!(
@@ -4987,7 +5102,7 @@ impl<'a> ModParser<'a> {
                 }
                 Some(other) => {
                     return Err(format!(
-                        "bedrock [parse]: {}: unknown define-test option `#:{} ` (expected #:max-allocs or #:max-bytes)",
+                        "bedrock [parse]: {}: unknown define-test option `#:{} ` (expected #:deterministic, #:max-allocs, or #:max-bytes)",
                         xs[idx].loc, other
                     ));
                 }
@@ -5004,6 +5119,127 @@ impl<'a> ModParser<'a> {
         Ok(DTest {
             name,
             prop_param,
+            deterministic,
+            max_allocs,
+            max_bytes,
+            body,
+            loc: loc.clone(),
+        })
+    }
+
+    fn parse_define_dst(&self, xs: &[SExpr], loc: &Loc) -> Result<DTest, String> {
+        if xs.len() < 3 {
+            return Err(format!(
+                "bedrock [parse]: {}: malformed define-dst (expected `(define-dst (name [t : (Mut Tape)]) body ...)`)",
+                loc
+            ));
+        }
+        let mut pctx = PCtx::new();
+        let hl = xs[1].as_list().ok_or_else(|| {
+            format!(
+                "bedrock [parse]: {}: define-dst expects a parameterized header `(name [t : (Mut Tape)])`",
+                xs[1].loc
+            )
+        })?;
+        if hl.len() != 2 {
+            return Err(format!(
+                "bedrock [parse]: {}: define-dst requires exactly one tape parameter `(name [t : (Mut Tape)])`",
+                xs[1].loc
+            ));
+        }
+        let name = hl[0]
+            .as_sym()
+            .ok_or_else(|| {
+                format!(
+                    "bedrock [parse]: {}: define-dst expects a test name identifier in `(name [t : (Mut Tape)])`",
+                    hl[0].loc
+                )
+            })?
+            .to_string();
+        let (pn, mode, ty_stx) = self.split_param(&hl[1])?;
+        let ty = self.parse_type(ty_stx, &pctx)?;
+        pctx.bind_exact(&pn);
+        let prop_param = Some(KParam {
+            name: pn,
+            mode,
+            ty,
+            scoped_to: None,
+        });
+
+        let mut max_allocs: Option<u64> = None;
+        let mut max_bytes: Option<u64> = None;
+        let mut idx = 2usize;
+        while idx < xs.len() {
+            match xs[idx].as_kw() {
+                Some("deterministic") => {
+                    idx += 1;
+                }
+                Some("max-allocs") => {
+                    let v = xs.get(idx + 1).ok_or_else(|| {
+                        format!(
+                            "bedrock [parse]: {}: #:max-allocs requires a non-negative integer",
+                            xs[idx].loc
+                        )
+                    })?;
+                    let n = v.as_int().ok_or_else(|| {
+                        format!(
+                            "bedrock [parse]: {}: #:max-allocs expects an integer literal",
+                            v.loc
+                        )
+                    })?;
+                    if n < 0 || n > u64::MAX as i128 {
+                        return Err(format!(
+                            "bedrock [parse]: {}: #:max-allocs out of range (expected 0..={})",
+                            v.loc,
+                            u64::MAX
+                        ));
+                    }
+                    max_allocs = Some(n as u64);
+                    idx += 2;
+                }
+                Some("max-bytes") => {
+                    let v = xs.get(idx + 1).ok_or_else(|| {
+                        format!(
+                            "bedrock [parse]: {}: #:max-bytes requires a non-negative integer",
+                            xs[idx].loc
+                        )
+                    })?;
+                    let n = v.as_int().ok_or_else(|| {
+                        format!(
+                            "bedrock [parse]: {}: #:max-bytes expects an integer literal",
+                            v.loc
+                        )
+                    })?;
+                    if n < 0 || n > u64::MAX as i128 {
+                        return Err(format!(
+                            "bedrock [parse]: {}: #:max-bytes out of range (expected 0..={})",
+                            v.loc,
+                            u64::MAX
+                        ));
+                    }
+                    max_bytes = Some(n as u64);
+                    idx += 2;
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "bedrock [parse]: {}: unknown define-dst option `#:{} ` (expected #:max-allocs or #:max-bytes)",
+                        xs[idx].loc, other
+                    ));
+                }
+                None => break,
+            }
+        }
+        if idx >= xs.len() {
+            return Err(format!(
+                "bedrock [parse]: {}: define-dst `{}` has an empty body",
+                loc, name
+            ));
+        }
+        let body = self.parse_body(&xs[idx..], &mut pctx, loc)?;
+        Ok(DTest {
+            name,
+            prop_param,
+            deterministic: true,
             max_allocs,
             max_bytes,
             body,
@@ -6289,6 +6525,7 @@ impl<'a> ModParser<'a> {
                                 name: sym,
                                 mode,
                                 ty,
+                                scoped_to: None,
                             });
                         }
                         let body = self.parse_body(&args[1..], &mut lctx, loc)?;
@@ -7080,6 +7317,7 @@ impl<'a> ModParser<'a> {
                     name: n,
                     mode: Mode::Owned,
                     ty: Type::Var("__infer".into()),
+                    scoped_to: None,
                 })
                 .collect();
             let lam = Expr::new(

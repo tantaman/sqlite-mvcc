@@ -1091,6 +1091,7 @@ fn hover_markdown_for_symbol(
                 name,
                 mode: m,
                 ty: t,
+                scoped_to: None,
             }),
             (None, Some(t)) => format!("[{} : {}]", name, t),
             (Some(m), None) => format!("[{} : {:?}]", name, m),
@@ -1362,9 +1363,10 @@ fn build_document_symbols(art: &ModuleArtifact) -> Vec<Json> {
         ));
     }
     for t in &art.tests {
+        let detail = if t.deterministic { "define-dst" } else { "define-test" };
         items.push((
             t.loc.line,
-            mk_doc_symbol(&t.name, "define-test", 12, &t.loc, Vec::new()),
+            mk_doc_symbol(&t.name, detail, 12, &t.loc, Vec::new()),
         ));
     }
 
@@ -1383,7 +1385,7 @@ fn build_fallback_sexpr_symbols(uri: &str, src: &str) -> Vec<Json> {
             continue;
         };
         let kind = match head {
-            "define-fn" | "define-view" | "export-c" | "import-c" | "define-test" => 12,
+            "define-fn" | "define-view" | "export-c" | "import-c" | "define-test" | "define-dst" => 12,
             "define-struct" => 23,
             "define-union" => 10,
             "define-effect" => 24,

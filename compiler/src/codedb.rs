@@ -530,7 +530,7 @@ fn classify_decl_sexpr(form: &SExpr) -> Option<(String, String)> {
             };
             Some(("actor".to_string(), name))
         }
-        "define-test" => {
+        "define-test" | "define-dst" => {
             let target = xs.get(1)?;
             let name = if let Some(s) = target.as_sym() {
                 s.to_string()
@@ -1147,7 +1147,10 @@ fn format_params(params: &[KParam]) -> String {
                 Mode::Ref => "ref ",
                 Mode::Mut => "mut ",
             };
-            format!("[{} : {}{}]", p.name, m, p.ty)
+            match &p.scoped_to {
+                Some(t) => format!("[{} : {}{} #:scoped-to {}]", p.name, m, p.ty, t),
+                None => format!("[{} : {}{}]", p.name, m, p.ty),
+            }
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -1840,7 +1843,8 @@ pub fn extract_codebase(
         // 9. Kernel Tests
         for dt in &art.tests {
             let qname = make_qname("test", &dt.name);
-            let sig_text = format!("(define-test {})", dt.name);
+            let head = if dt.deterministic { "define-dst" } else { "define-test" };
+            let sig_text = format!("({} {})", head, dt.name);
             let sig_hash = sha256_hex(format!("test|{}", dt.name).as_bytes());
             let (source, line_start, decl_ord) =
                 pick_span("test", &dt.name, dt.loc.line, sig_text.clone());

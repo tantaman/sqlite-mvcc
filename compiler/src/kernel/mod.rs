@@ -156,6 +156,7 @@ pub fn check_module_with_store(
         },
         may_suspend_fns: suspend_summary.may_suspend_fns,
         may_actor_suspend_fns: suspend_summary.may_actor_suspend_fns,
+        may_impure_c_fns: suspend_summary.may_impure_c_fns,
     })
 }
 
@@ -1980,6 +1981,169 @@ mod tests {
             )
             .expect_err("handle clause mutating outer var must havoc it");
             assert!(err.contains("obligation refuted"), "got: {}", err);
+        });
+    }
+
+    #[test]
+    fn test_define_dst_parse_codec_effects_and_cache() {
+        run_with_stack(|| {
+            use super::codec::{Codec, Reader, Writer};
+            use super::test_cache::{analyze_test, ProgramIndex, TestVerdictConfig};
+            use std::path::PathBuf;
+
+            let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .expect("repo root")
+                .to_path_buf();
+            let virtual_path = repo_root.join("__unit_test_dst_gate.rkt");
+
+            let check_in_repo = |src: &str| {
+                let opts = CheckOptions {
+                    proof_cache_dir: None,
+                    use_expand_cache: false,
+                    checked_mode: false,
+                    rlimit: 5_000_000,
+                };
+                super::check_program_with_root_override(&virtual_path, Some(src.to_string()), &opts)
+            };
+
+            // 1. Valid `define-dst` + `define-test #:deterministic` + pure import-c + deterministic runtime + simulated effect handler
+            let ok_src = r#"#lang bedrock
+(require bedrock/std/prop)
+(import-c (pure_mix [x : u64]) -> u64 #:pure)
+(import-c (bedrock_dst_state [tag : u64] [h : u64]) -> Unit)
+(import-c (bedrock_fiber_in_fiber) -> i32)
+(define-effect (SimClock) -> u64 #:call)
+(define-fn (step-sim [x : u64]) -> u64
+  #:effects (SimClock)
+  (let ([now (perform SimClock)])
+    (bedrock_dst_state 1 (+ x now))
+    (pure_mix (+ x now))))
+(define-dst (dst-good [t : (Mut Tape)])
+  #:max-allocs 1024
+  #:max-bytes 65536
+  (let ([x (prop-u64 t)])
+    (let ([_ (bedrock_fiber_in_fiber)])
+      (handle (= (step-sim x) (step-sim x))
+        [(SimClock) 42]))))
+(define-test (det-flag-ok [t : (Mut Tape)]) #:deterministic
+  (>= (prop-u64 t) 0))
+"#;
+            let (entry_mp, arts, _) = check_in_repo(ok_src).expect("valid define-dst must pass");
+            let root = arts.iter().find(|a| a.mod_path == entry_mp).unwrap();
+            assert_eq!(root.tests.len(), 2);
+            assert!(root.tests[0].deterministic);
+            assert_eq!(root.tests[0].name, "dst-good");
+            assert!(root.tests[0].prop_param.is_some());
+            assert_eq!(root.tests[0].max_allocs, Some(1024));
+            assert_eq!(root.tests[0].max_bytes, Some(65536));
+            assert!(root.tests[1].deterministic);
+            assert_eq!(root.tests[1].name, "det-flag-ok");
+
+            // 2. Codec roundtrip preserves `deterministic: true` on DTest
+            let mut w = Writer::default();
+            root.tests[0].put(&mut w);
+            let mut r = Reader::new(&w.out);
+            let rt_test = super::ast::DTest::get(&mut r).expect("decode DTest");
+            assert_eq!(rt_test.name, "dst-good");
+            assert!(rt_test.deterministic);
+            assert_eq!(rt_test.max_allocs, Some(1024));
+            assert_eq!(rt_test.max_bytes, Some(65536));
+
+            // 3. test_cache classifies deterministic DST tests using bedrock_dst_* & bedrock_fiber_*
+            //    as pure/cacheable when not fuzzing, and impure when fuzz/replay/trace is active!
+            let idx = ProgramIndex::new(&arts);
+            let mut vcfg = TestVerdictConfig {
+                test_mode: "native".into(),
+                target_triple: "x86_64-unknown-linux-gnu".into(),
+                pointer_size: 8,
+                static_cpu_features: None,
+                checked: false,
+                unknown_mode: "error".into(),
+                sanitize: None,
+                ub_attrs: true,
+                debug: false,
+                frame_pointers: false,
+                opt_level: Some("-O2".into()),
+                clang_ver: Some("clang 17".into()),
+                step_limit: None,
+                has_extra_c: false,
+                max_specializations: None,
+                unlimited_specializations: false,
+                prop_seed: Some(1),
+                prop_seeds: 100,
+                prop_uncached: false,
+            };
+            let an_cached = analyze_test(&idx, &entry_mp, &root.tests[0], &vcfg);
+            assert!(
+                !an_cached.purity.always_run,
+                "deterministic DST test should be cacheable when not fuzzing, got: {:?}",
+                an_cached.purity.reason
+            );
+            vcfg.prop_uncached = true;
+            let an_fuzz = analyze_test(&idx, &entry_mp, &root.tests[0], &vcfg);
+            assert!(an_fuzz.purity.always_run);
+
+            // 4. Parse error when `define-dst` omits `[t : (Mut Tape)]`
+            let bad_parse = r#"#lang bedrock
+(define-dst missing-param #t)
+"#;
+            let err = check_in_repo(bad_parse).expect_err("define-dst without param must fail");
+            assert!(
+                err.contains("define-dst"),
+                "expected clear define-dst parse error, got: {}",
+                err
+            );
+
+            // 5. Static rejection of OsClock (`#:taint`) transitively in `define-dst`
+            let bad_clock = r#"#lang bedrock
+(require bedrock/std/prop bedrock/std/os)
+(define-fn (read-real-clock) -> u64
+  #:effects (OsClock)
+  (os-clock-monotonic-ns))
+(define-dst (dst-bad-clock [t : (Mut Tape)])
+  (let ([_ (prop-u64 t)])
+    (>= (read-real-clock) 0)))
+"#;
+            let err = check_in_repo(bad_clock).expect_err("define-dst using OsClock must fail");
+            assert!(
+                err.contains("deterministic DST test `dst-bad-clock`") && err.contains("OsClock"),
+                "unexpected error: {}",
+                err
+            );
+
+            // 6. Static rejection of OsFs (`#:taint`) in `define-test #:deterministic`
+            let bad_fs = r#"#lang bedrock
+(require bedrock/std/prop bedrock/std/os)
+(define-test (det-bad-fs [t : (Mut Tape)]) #:deterministic
+  (let ([_ (prop-u64 t)])
+    (let-view ([p (slice-lit "/tmp")])
+      (let ([_ (os-file-exists? p 4)])
+        #t))))
+"#;
+            let err = check_in_repo(bad_fs).expect_err("#:deterministic test using OsFs must fail");
+            assert!(
+                err.contains("deterministic DST test `det-bad-fs`") && err.contains("OsFs"),
+                "unexpected error: {}",
+                err
+            );
+
+            // 7. Static rejection of impure external `import-c` (both direct and transitive)
+            let bad_ffi = r#"#lang bedrock
+(require bedrock/std/prop)
+(import-c (external_nondet_c) -> u64)
+(define-fn (helper-ffi) -> u64 (external_nondet_c))
+(define-dst (dst-bad-ffi [t : (Mut Tape)])
+  (let ([_ (prop-u64 t)])
+    (>= (helper-ffi) 0)))
+"#;
+            let err = check_in_repo(bad_ffi).expect_err("define-dst calling impure import-c must fail");
+            assert!(
+                err.contains("deterministic DST test `dst-bad-ffi`")
+                    && err.contains("external_nondet_c"),
+                "unexpected error: {}",
+                err
+            );
         });
     }
 }

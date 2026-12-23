@@ -16,10 +16,14 @@ use crate::package::{collect_workspace_metadata, UnsafePolicy};
 // ============================================================================
 
 pub fn format_param(p: &KParam) -> String {
+    let sc = match &p.scoped_to {
+        Some(t) => format!(" #:scoped-to {}", t),
+        None => String::new(),
+    };
     match p.mode {
-        Mode::Owned => format!("[{} : {}]", p.name, p.ty),
-        Mode::Ref => format!("[{} : (Ref {})]", p.name, p.ty),
-        Mode::Mut => format!("[{} : (Mut {})]", p.name, p.ty),
+        Mode::Owned => format!("[{} : {}{}]", p.name, p.ty, sc),
+        Mode::Ref => format!("[{} : (Ref {}){}]", p.name, p.ty, sc),
+        Mode::Mut => format!("[{} : (Mut {}){}]", p.name, p.ty, sc),
     }
 }
 
@@ -1331,12 +1335,15 @@ fn show_file_overview(
     }
 
     for t in &art.tests {
-        lines.push(format!("  [test]    L{:<4} (define-test {})", t.loc.line, t.name));
+        let head = if t.deterministic { "define-dst" } else { "define-test" };
+        let tag = if t.deterministic { "[dst] " } else { "[test]" };
+        lines.push(format!("  {}    L{:<4} ({} {})", tag, t.loc.line, head, t.name));
         decls_json.push(Json::obj(vec![
             ("kind", Json::str("test")),
             ("name", Json::str(t.name.as_str())),
+            ("deterministic", Json::Bool(t.deterministic)),
             ("line", Json::Int(t.loc.line as i64)),
-            ("signature", Json::str(format!("(define-test {})", t.name))),
+            ("signature", Json::str(format!("({} {})", head, t.name))),
         ]));
     }
 

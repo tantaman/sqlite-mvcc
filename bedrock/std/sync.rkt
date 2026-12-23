@@ -1,7 +1,7 @@
 #lang bedrock
 
 ;; Safe OS Synchronization Primitives (`Mutex<T>`, `ReentrantMutex<T>`, `RwLock<T>`,
-;; and `Condvar`) (`bedrock/std/sync`).
+;; `Condvar`, `Semaphore`, `Barrier`, `Latch`, `WaitFlag`) (`bedrock/std/sync`).
 ;;
 ;; Encapsulates POSIX `pthread_mutex_t` / `PTHREAD_MUTEX_RECURSIVE` / `pthread_rwlock_t` /
 ;; `pthread_cond_t` (with single-threaded freestanding WASM stubs and multi-threaded
@@ -21,6 +21,14 @@
 ;;   - `Condvar` (`#:send`, deterministic `#:drop`):
 ;;     `condvar-new`, `condvar-wait!`, `condvar-timedwait-ns!`,
 ;;     `condvar-signal!`, `condvar-broadcast!`
+;;   - 0-`unsafe` coordination primitives (structurally `#:send`, deterministic drop):
+;;     - `Semaphore`: `semaphore-new`, `semaphore-acquire!`, `semaphore-try-acquire!`,
+;;       `semaphore-acquire-timeout-ns!`, `semaphore-release!`, `semaphore-available`
+;;     - `Barrier`: `barrier-new`, `barrier-wait!`, `barrier-parties`
+;;     - `Latch`: `latch-new`, `latch-count-down!`, `latch-wait!`,
+;;       `latch-wait-timeout-ns!`, `latch-is-ready?`, `latch-count`
+;;     - `WaitFlag`: `wait-flag-new`, `wait-flag-set!`, `wait-flag-reset!`,
+;;       `wait-flag-is-set?`, `wait-flag-wait!`, `wait-flag-wait-timeout-ns!`
 ;;
 ;; Note: RAII lock tokens are intentionally NOT `#:send`, and their constructors are private
 ;; to this module — statically preventing `condvar-wait!` from ever being called without
@@ -57,7 +65,32 @@
          condvar-wait!
          condvar-timedwait-ns!
          condvar-signal!
-         condvar-broadcast!)
+         condvar-broadcast!
+         Semaphore
+         semaphore-new
+         semaphore-acquire!
+         semaphore-try-acquire!
+         semaphore-acquire-timeout-ns!
+         semaphore-release!
+         semaphore-available
+         Barrier
+         barrier-new
+         barrier-wait!
+         barrier-parties
+         Latch
+         latch-new
+         latch-count-down!
+         latch-wait!
+         latch-wait-timeout-ns!
+         latch-is-ready?
+         latch-count
+         WaitFlag
+         wait-flag-new
+         wait-flag-set!
+         wait-flag-reset!
+         wait-flag-is-set?
+         wait-flag-wait!
+         wait-flag-wait-timeout-ns!)
 
 (import-c (bedrock_mutex_new) -> i64)
 (import-c (bedrock_mutex_free [h : i64]) -> Unit)
@@ -505,3 +538,203 @@
                 [s    (slice-from-raw-parts (field rw val) 1)])
             (let-view #:mut ([r (slice-at s 0)])
               (f r)))))))
+
+;; ============================================================================
+;; 0-`unsafe` Coordination Primitives (`Semaphore`, `Barrier`, `Latch`, `WaitFlag`)
+;; ============================================================================
+;; Built purely on `Mutex`, `Condvar`, `MutexLockToken`, and safe lock views/combinators.
+;; All four types are structurally `#:send` and deterministically dropped.
+
+;; ----------------------------------------------------------------------------
+;; Semaphore — Counting permit semaphore
+;; ----------------------------------------------------------------------------
+
+(define-struct Semaphore #:layout c
+  [mu : (Mutex u64)]
+  [cv : Condvar])
+
+(define-fn (semaphore-new [initial : u64]) -> Semaphore
+  (Semaphore (mutex-new initial) (condvar-new)))
+
+(define-fn (semaphore-acquire! [s : (Ref Semaphore)]) -> Unit
+  (let-view ([(cnt tok) (mutex-lock-cond-view (field s mu))])
+    (loop ()
+      (let ([cur (deref cnt)])
+        (if (> cur 0)
+            (mut-set! cnt (- cur 1))
+            (begin
+              (condvar-wait! (field s cv) tok cnt)
+              (recur)))))))
+
+(define-fn (semaphore-try-acquire! [s : (Ref Semaphore)]) -> bool
+  (let-view ([cnt (mutex-lock-view (field s mu))])
+    (let ([cur (deref cnt)])
+      (if (> cur 0)
+          (begin
+            (mut-set! cnt (- cur 1))
+            #t)
+          #f))))
+
+(define-fn (semaphore-acquire-timeout-ns! [s : (Ref Semaphore)] [timeout-ns : u64]) -> bool
+  (if (= timeout-ns 0)
+      (semaphore-try-acquire! s)
+      (let-view ([(cnt tok) (mutex-lock-cond-view (field s mu))])
+        (loop ()
+          (let ([cur (deref cnt)])
+            (if (> cur 0)
+                (begin
+                  (mut-set! cnt (- cur 1))
+                  #t)
+                (if (condvar-timedwait-ns! (field s cv) tok cnt timeout-ns)
+                    (recur)
+                    (let ([cur2 (deref cnt)])
+                      (if (> cur2 0)
+                          (begin
+                            (mut-set! cnt (- cur2 1))
+                            #t)
+                          #f)))))))))
+
+(define-fn (semaphore-release! [s : (Ref Semaphore)] [n : u64]) -> Unit
+  (when (> n 0)
+    (let-view ([cnt (mutex-lock-view (field s mu))])
+      (let* ([cur  (deref cnt)]
+             [sum  (+ cur n)]
+             [next (if (< sum cur) #xffffffffffffffff sum)])
+        (mut-set! cnt next)
+        (if (> n 1)
+            (condvar-broadcast! (field s cv))
+            (condvar-signal! (field s cv)))))))
+
+(define-fn (semaphore-available [s : (Ref Semaphore)]) -> u64
+  (let-view ([cnt (mutex-lock-view (field s mu))])
+    (deref cnt)))
+
+;; ----------------------------------------------------------------------------
+;; Barrier — Reusable N-party rendezvous barrier with generation counter
+;; ----------------------------------------------------------------------------
+
+(define-struct BarrierState #:layout c
+  [arrived : u64]
+  [gen     : u64])
+
+(define-struct Barrier #:layout c
+  [parties : u64]
+  [mu      : (Mutex BarrierState)]
+  [cv      : Condvar])
+
+(define-fn (barrier-new [parties : u64]) -> Barrier
+  #:requires (> parties 0)
+  (Barrier parties (mutex-new (BarrierState 0 0)) (condvar-new)))
+
+;; Blocks until `parties` threads arrive. Returns `#t` for the single leader
+;; thread that completes the generation and `#f` for all other participants.
+(define-fn (barrier-wait! [b : (Ref Barrier)]) -> bool
+  (let ([parties (field b parties)])
+    (let-view ([(st tok) (mutex-lock-cond-view (field b mu))])
+      (let* ([my-gen       (field st gen)]
+             [next-arrived (+ (field st arrived) 1)])
+        (if (>= next-arrived parties)
+            (begin
+              (set-field! st arrived 0)
+              (set-field! st gen (+ my-gen 1))
+              (condvar-broadcast! (field b cv))
+              #t)
+            (begin
+              (set-field! st arrived next-arrived)
+              (loop ()
+                (if (= (field st gen) my-gen)
+                    (begin
+                      (condvar-wait! (field b cv) tok st)
+                      (recur))
+                    #f))))))))
+
+(define-fn (barrier-parties [b : (Ref Barrier)]) -> u64
+  (field b parties))
+
+;; ----------------------------------------------------------------------------
+;; Latch — Single-use countdown latch
+;; ----------------------------------------------------------------------------
+
+(define-struct Latch #:layout c
+  [mu : (Mutex u64)]
+  [cv : Condvar])
+
+(define-fn (latch-new [count : u64]) -> Latch
+  (Latch (mutex-new count) (condvar-new)))
+
+(define-fn (latch-count-down! [l : (Ref Latch)]) -> Unit
+  (let-view ([cnt (mutex-lock-view (field l mu))])
+    (let ([cur (deref cnt)])
+      (when (> cur 0)
+        (let ([next (- cur 1)])
+          (mut-set! cnt next)
+          (when (= next 0)
+            (condvar-broadcast! (field l cv))))))))
+
+(define-fn (latch-wait! [l : (Ref Latch)]) -> Unit
+  (let-view ([(cnt tok) (mutex-lock-cond-view (field l mu))])
+    (loop ()
+      (when (> (deref cnt) 0)
+        (condvar-wait! (field l cv) tok cnt)
+        (recur)))))
+
+(define-fn (latch-wait-timeout-ns! [l : (Ref Latch)] [timeout-ns : u64]) -> bool
+  (if (= timeout-ns 0)
+      (latch-is-ready? l)
+      (let-view ([(cnt tok) (mutex-lock-cond-view (field l mu))])
+        (loop ()
+          (if (= (deref cnt) 0)
+              #t
+              (if (condvar-timedwait-ns! (field l cv) tok cnt timeout-ns)
+                  (recur)
+                  (= (deref cnt) 0)))))))
+
+(define-fn (latch-is-ready? [l : (Ref Latch)]) -> bool
+  (let-view ([cnt (mutex-lock-view (field l mu))])
+    (= (deref cnt) 0)))
+
+(define-fn (latch-count [l : (Ref Latch)]) -> u64
+  (let-view ([cnt (mutex-lock-view (field l mu))])
+    (deref cnt)))
+
+;; ----------------------------------------------------------------------------
+;; WaitFlag — Thread-safe resettable signal flag
+;; ----------------------------------------------------------------------------
+
+(define-struct WaitFlag #:layout c
+  [mu : (Mutex bool)]
+  [cv : Condvar])
+
+(define-fn (wait-flag-new) -> WaitFlag
+  (WaitFlag (mutex-new #f) (condvar-new)))
+
+(define-fn (wait-flag-set! [f : (Ref WaitFlag)]) -> Unit
+  (let-view ([flag (mutex-lock-view (field f mu))])
+    (mut-set! flag #t)
+    (condvar-broadcast! (field f cv))))
+
+(define-fn (wait-flag-reset! [f : (Ref WaitFlag)]) -> Unit
+  (let-view ([flag (mutex-lock-view (field f mu))])
+    (mut-set! flag #f)))
+
+(define-fn (wait-flag-is-set? [f : (Ref WaitFlag)]) -> bool
+  (let-view ([flag (mutex-lock-view (field f mu))])
+    (deref flag)))
+
+(define-fn (wait-flag-wait! [f : (Ref WaitFlag)]) -> Unit
+  (let-view ([(flag tok) (mutex-lock-cond-view (field f mu))])
+    (loop ()
+      (unless (deref flag)
+        (condvar-wait! (field f cv) tok flag)
+        (recur)))))
+
+(define-fn (wait-flag-wait-timeout-ns! [f : (Ref WaitFlag)] [timeout-ns : u64]) -> bool
+  (if (= timeout-ns 0)
+      (wait-flag-is-set? f)
+      (let-view ([(flag tok) (mutex-lock-cond-view (field f mu))])
+        (loop ()
+          (if (deref flag)
+              #t
+              (if (condvar-timedwait-ns! (field f cv) tok flag timeout-ns)
+                  (recur)
+                  (deref flag)))))))

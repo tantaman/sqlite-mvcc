@@ -408,22 +408,26 @@ pub enum Mode {
 pub struct FnQual {
     pub no_suspend: bool,
     pub send: bool,
+    pub static_cap: bool,
 }
 
 impl FnQual {
     pub const NONE: Self = Self {
         no_suspend: false,
         send: false,
+        static_cap: false,
     };
     #[allow(dead_code)]
     pub const NO_SUSPEND: Self = Self {
         no_suspend: true,
         send: false,
+        static_cap: false,
     };
     #[allow(dead_code)]
     pub const SEND: Self = Self {
         no_suspend: false,
         send: true,
+        static_cap: false,
     };
 }
 
@@ -558,6 +562,7 @@ impl Type {
                         name: p.name.clone(),
                         mode: p.mode,
                         ty: p.ty.subst_types(tenv),
+                        scoped_to: p.scoped_to.clone(),
                     })
                     .collect(),
                 Box::new(ret.subst_types(tenv)),
@@ -708,6 +713,7 @@ impl Type {
                         name: p.name.clone(),
                         mode: p.mode,
                         ty: p.ty.subst_regions(renv),
+                        scoped_to: p.scoped_to.clone(),
                     })
                     .collect(),
                 Box::new(ret.subst_regions(renv)),
@@ -786,6 +792,9 @@ impl fmt::Display for Type {
                 if qual.send {
                     write!(f, " #:send")?;
                 }
+                if qual.static_cap {
+                    write!(f, " #:static")?;
+                }
                 write!(f, " (")?;
                 for (i, p) in ps.iter().enumerate() {
                     if i > 0 {
@@ -816,6 +825,7 @@ pub struct KParam {
     pub name: String,
     pub mode: Mode,
     pub ty: Type,
+    pub scoped_to: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -980,6 +990,7 @@ pub struct DFn {
     pub name: String,
     pub forall: Vec<String>,
     pub send_tyvars: Vec<String>,
+    pub linear_tyvars: Vec<String>,
     pub regions: Vec<String>,
     pub ghosts: Vec<KGhost>,
     pub params: Vec<KParam>,
@@ -1045,6 +1056,7 @@ pub struct DImportC {
 pub struct DTest {
     pub name: String,
     pub prop_param: Option<KParam>,
+    pub deterministic: bool,
     pub max_allocs: Option<u64>,
     pub max_bytes: Option<u64>,
     pub body: Expr,
@@ -1628,4 +1640,8 @@ pub struct ModuleArtifact {
     pub may_suspend_fns: std::collections::HashMap<String, String>,
     /// Functions in this module inferred to transitively perform actor `Suspend` / `actor-ask!`.
     pub may_actor_suspend_fns: std::collections::HashSet<String>,
+    /// Functions / C exports in this module inferred to transitively call an impure external
+    /// `import-c` (or discharge a `#:taint` effect in an `export-c`), mapped to the offending
+    /// symbol name (prefixed with `"taint:"` for discharged taint effects).
+    pub may_impure_c_fns: std::collections::HashMap<String, String>,
 }

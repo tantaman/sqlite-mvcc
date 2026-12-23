@@ -9,9 +9,10 @@ import { runBedrockc } from "./bedrock-wasi.js";
 
 // All of bedrock/std, because the compiler checks that the package is complete.
 export const STD_FILES = [
-  "bytes-sugar.rkt", "bytes.rkt", "cstring.rkt", "fiber.rkt", "hashmap.rkt", "main.rkt",
-  "once.rkt", "option.rkt", "optional-box.rkt", "os.rkt", "prop.rkt", "result.rkt", "str.rkt",
-  "sync.rkt", "sys-test.rkt", "sys.rkt", "vec.rkt",
+  "bytes-sugar.rkt", "bytes.rkt", "channel.rkt", "cstring.rkt", "dst.rkt", "fiber.rkt",
+  "hashmap.rkt", "main.rkt", "once.rkt", "option.rkt", "optional-box.rkt", "oracle.rkt",
+  "os.rkt", "pool.rkt", "prop.rkt", "result.rkt", "str.rkt", "sync.rkt", "sys-test.rkt",
+  "sys.rkt", "task.rkt", "vec.rkt",
 ];
 
 const PROGRAM = "/work/main.rkt";

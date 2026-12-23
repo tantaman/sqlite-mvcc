@@ -19419,6 +19419,7 @@ impl<'a> LowerCtx<'a> {
                         name: format!("_cfn_arg{}", idx),
                         mode: Mode::Owned,
                         ty: pt.clone(),
+                        scoped_to: None,
                     });
                 }
                 let call_args: &'a [Expr] = &args[1..];

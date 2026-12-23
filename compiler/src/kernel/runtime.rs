@@ -111,6 +111,13 @@ pub const ALL_RUNTIME_SYMBOLS: &[&str] = &[
     "bedrock_os_poller_add",
     "bedrock_os_poller_del",
     "bedrock_os_poller_wait",
+    "bedrock_dst_state",
+    "bedrock_dst_maximize",
+    "bedrock_dst_minimize",
+    "bedrock_dst_assert",
+    "bedrock_dst_expect",
+    "bedrock_dst_event",
+    "bedrock_dst_swarm_mask",
 ];
 
 pub fn is_runtime_symbol(name: &str) -> bool {
@@ -645,6 +652,13 @@ pub fn emit_c_runtime_source(symbols: &HashSet<String>) -> Option<String> {
         || syms.contains("bedrock_os_poller_del")
         || syms.contains("bedrock_os_poller_wait");
     let need_os_cstr = need_os_fs || need_os_env || need_os_net;
+    let need_dst = syms.contains("bedrock_dst_state")
+        || syms.contains("bedrock_dst_maximize")
+        || syms.contains("bedrock_dst_minimize")
+        || syms.contains("bedrock_dst_assert")
+        || syms.contains("bedrock_dst_expect")
+        || syms.contains("bedrock_dst_event")
+        || syms.contains("bedrock_dst_swarm_mask");
 
     let mut out = String::new();
     out.push_str("/* Auto-generated minimal Bedrock runtime (linked only on use) */\n");
@@ -666,7 +680,7 @@ pub fn emit_c_runtime_source(symbols: &HashSet<String>) -> Option<String> {
     if need_sync || need_os_clock {
         out.push_str("#include <time.h>\n");
     }
-    if need_actor || need_os_fs {
+    if need_actor || need_os_fs || need_dst {
         out.push_str("#include <stdio.h>\n");
     }
     if need_os_clock || need_os_fs || need_os_stdio || need_os_thread || need_os_net || need_os_poll {
@@ -773,6 +787,10 @@ pub fn emit_c_runtime_source(symbols: &HashSet<String>) -> Option<String> {
     }
     if need_os_poll {
         out.push_str(OS_POLL_C);
+        out.push('\n');
+    }
+    if need_dst {
+        out.push_str(DST_C);
         out.push('\n');
     }
 
@@ -2870,5 +2888,58 @@ int32_t bedrock_os_poller_close(int32_t pfd) { (void)pfd; return -ENOSYS; }
 int32_t bedrock_os_poller_add(int32_t pfd, int32_t fd, uint32_t interests, uint64_t token) { (void)pfd; (void)fd; (void)interests; (void)token; return -ENOSYS; }
 int32_t bedrock_os_poller_del(int32_t pfd, int32_t fd) { (void)pfd; (void)fd; return -ENOSYS; }
 int32_t bedrock_os_poller_wait(int32_t pfd, uint64_t *out_tokens, uint32_t *out_events, uint32_t max_events, int32_t timeout_ms) { (void)pfd; (void)out_tokens; (void)out_events; (void)max_events; (void)timeout_ms; return -ENOSYS; }
+#endif
+"#;
+
+const DST_C: &str = r#"/* Deterministic Simulation Testing (DST) weak default hooks.
+ * Overridden by strong harness definitions in `bedrockc test` (`prop_runner.rs`). */
+#ifndef BEDROCK_DST_HARNESS_PROVIDED
+#if defined(__GNUC__) || defined(__clang__)
+#define BEDROCK_DST_WEAK __attribute__((weak))
+#else
+#define BEDROCK_DST_WEAK
+#endif
+
+BEDROCK_DST_WEAK void bedrock_dst_state(uint64_t tag, uint64_t state_hash) {
+    (void)tag; (void)state_hash;
+}
+BEDROCK_DST_WEAK void bedrock_dst_maximize(uint64_t site_id, uint64_t val) {
+    (void)site_id; (void)val;
+}
+BEDROCK_DST_WEAK void bedrock_dst_minimize(uint64_t site_id, uint64_t val) {
+    (void)site_id; (void)val;
+}
+BEDROCK_DST_WEAK void bedrock_dst_assert(uint64_t site_id, int32_t kind, int32_t cond,
+                                         const uint8_t *name, uint64_t name_len) {
+    (void)site_id;
+    if ((kind == 0 && cond == 0) || kind == 3) {
+#if !(defined(__wasm__) && !__has_include(<stdlib.h>))
+        if (name && name_len > 0) {
+            int n = (name_len > 256) ? 256 : (int)name_len;
+            fprintf(stderr, "bedrock dst %s failed: %.*s\n",
+                    kind == 0 ? "always" : "unreachable", n, (const char *)name);
+        } else {
+            fprintf(stderr, "bedrock dst %s failed (site %llu)\n",
+                    kind == 0 ? "always" : "unreachable",
+                    (unsigned long long)site_id);
+        }
+        abort();
+#else
+        __builtin_trap();
+#endif
+    }
+}
+BEDROCK_DST_WEAK void bedrock_dst_expect(uint64_t site_id, int32_t kind,
+                                         const uint8_t *name, uint64_t name_len) {
+    (void)site_id; (void)kind; (void)name; (void)name_len;
+}
+BEDROCK_DST_WEAK void bedrock_dst_event(uint64_t ts_ns, uint64_t node,
+                                        const uint8_t *kind, uint64_t kind_len,
+                                        int64_t detail_a, int64_t detail_b) {
+    (void)ts_ns; (void)node; (void)kind; (void)kind_len; (void)detail_a; (void)detail_b;
+}
+BEDROCK_DST_WEAK uint64_t bedrock_dst_swarm_mask(void) {
+    return ~(uint64_t)0;
+}
 #endif
 "#;

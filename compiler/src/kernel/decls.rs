@@ -63,6 +63,9 @@ pub struct DeclStore {
     pub may_suspend_fns: HashMap<KRef, Stored<String>>,
     /// Functions inferred to transitively perform actor `Suspend` / `actor-ask!`.
     pub may_actor_suspend_fns: HashMap<KRef, Stored<()>>,
+    /// Functions / C exports inferred to transitively call an impure external `import-c`
+    /// (or discharge a `#:taint` effect in `export-c`).
+    pub may_impure_c_fns: HashMap<KRef, Stored<String>>,
     pub struct_names: NameTable,
     pub union_names: NameTable,
     pub effect_names: NameTable,
@@ -82,6 +85,7 @@ pub fn fn_signature(d: &DFn) -> DFn {
         name: d.name.clone(),
         forall: d.forall.clone(),
         send_tyvars: d.send_tyvars.clone(),
+        linear_tyvars: d.linear_tyvars.clone(),
         regions: d.regions.clone(),
         ghosts: d.ghosts.clone(),
         params: d.params.clone(),
@@ -234,6 +238,15 @@ impl DeclStore {
             self.may_actor_suspend_fns.insert(
                 KRef::qualified(&art.mod_path, name),
                 Stored { module, decl: () },
+            );
+        }
+        for (name, reason) in &art.may_impure_c_fns {
+            self.may_impure_c_fns.insert(
+                KRef::qualified(&art.mod_path, name),
+                Stored {
+                    module,
+                    decl: reason.clone(),
+                },
             );
         }
     }
@@ -402,6 +415,7 @@ mod tests {
             solver_version: None,
             may_suspend_fns: HashMap::new(),
             may_actor_suspend_fns: HashSet::new(),
+            may_impure_c_fns: HashMap::new(),
         }
     }
 

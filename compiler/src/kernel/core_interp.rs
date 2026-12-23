@@ -23,9 +23,10 @@
 //!   indirect Core IR callback invocation via `FnPtr`.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::kernel::core_ir::*;
+use crate::kernel::llvm_emit::{cov_hash_id, should_instrument_core_fn};
 
 // ============================================================================
 // Public API Types
@@ -188,6 +189,91 @@ impl<'a> InterpSession<'a> {
         self.interp.actors.clear();
         self.interp.actor_depth = 0;
         self.interp.actor_ready.clear();
+        // Reset per-trial coverage and DST signals (preserving campaign-wide `dst_seen_true`
+        // and `dst_expected`, plus `cov_enabled` and `dst_trace`).
+        if !self.interp.cov_map.is_empty() {
+            self.interp.cov_map.fill(0);
+        }
+        self.interp.cov_prev = 0;
+        if !self.interp.cmp_map.is_empty() {
+            self.interp.cmp_map.fill(0);
+        }
+        self.interp.cmp_log.clear();
+        if !self.interp.dst_state_map.is_empty() {
+            self.interp.dst_state_map.fill(0);
+        }
+        self.interp.dst_max_map.clear();
+        self.interp.dst_min_map.clear();
+        self.interp.dst_assert_fail = None;
+        self.interp.dst_new_hit_trial = false;
+        self.interp.dst_events.clear();
+    }
+
+    pub fn set_cov_enabled(&mut self, enabled: bool) {
+        self.interp.set_cov_enabled(enabled);
+    }
+
+    pub fn set_dst_trace(&mut self, enabled: bool) {
+        self.interp.dst_trace = enabled;
+    }
+
+    pub fn set_dst_swarm_mask(&mut self, mask: u64) {
+        self.interp.dst_swarm_mask = mask;
+    }
+
+    pub fn reset_dst_campaign(&mut self) {
+        self.interp.dst_seen_true.clear();
+        self.interp.dst_expected.clear();
+        self.interp.dst_new_hit_trial = false;
+    }
+
+    pub fn cov_map(&self) -> &[u8] {
+        &self.interp.cov_map
+    }
+
+    pub fn cmp_map(&self) -> &[u8] {
+        &self.interp.cmp_map
+    }
+
+    pub fn cmp_log(&self) -> &[(u64, u64)] {
+        &self.interp.cmp_log
+    }
+
+    pub fn dst_state_map(&self) -> &[u8] {
+        &self.interp.dst_state_map
+    }
+
+    pub fn dst_max_map(&self) -> &HashMap<u64, u64> {
+        &self.interp.dst_max_map
+    }
+
+    pub fn dst_min_map(&self) -> &HashMap<u64, u64> {
+        &self.interp.dst_min_map
+    }
+
+    pub fn take_dst_assert_fail(&mut self) -> Option<String> {
+        self.interp.dst_assert_fail.take()
+    }
+
+    #[allow(dead_code)]
+    pub fn dst_assert_fail(&self) -> Option<&str> {
+        self.interp.dst_assert_fail.as_deref()
+    }
+
+    pub fn dst_seen_true(&self) -> &HashSet<u64> {
+        &self.interp.dst_seen_true
+    }
+
+    pub fn dst_expected(&self) -> &HashMap<u64, (i32, String)> {
+        &self.interp.dst_expected
+    }
+
+    pub fn dst_new_hit_trial(&self) -> bool {
+        self.interp.dst_new_hit_trial
+    }
+
+    pub fn dst_events(&self) -> &[(u64, u64, String, i64, i64)] {
+        &self.interp.dst_events
     }
 
     pub fn alloc_bytes(&mut self, size: usize, align: usize, init: &[u8]) -> Result<u64, String> {
@@ -266,6 +352,7 @@ pub fn interp_core_prog(
 
 /// Execute `entry_fn` in `prog` with `args` under `opts`, returning both the
 /// result and exact heap allocation statistics (excluding stack/scoped slots).
+#[allow(dead_code)]
 pub fn interp_core_prog_with_stats(
     prog: &CoreProg,
     entry_fn: &str,
@@ -981,6 +1068,7 @@ struct ActorState {
 // ============================================================================
 
 struct Interpreter<'a> {
+    prog: &'a CoreProg,
     fn_map: HashMap<&'a str, &'a CoreFn>,
     dt_map: HashMap<&'a str, &'a CoreDispatchTable>,
     opts: &'a InterpOptions,
@@ -997,6 +1085,42 @@ struct Interpreter<'a> {
     actor_depth: usize,
     actor_ready: VecDeque<u64>,
     c_import_cb: Option<CImportHandler<'a>>,
+    // Coverage-guided & DST state
+    cov_enabled: bool,
+    cov_map: Vec<u8>,
+    cov_prev: u32,
+    cmp_map: Vec<u8>,
+    cmp_log: Vec<(u64, u64)>,
+    cov_edge_ids: HashMap<usize, u32>,
+    cov_cmp_ids: HashMap<usize, u32>,
+    cur_fn_instrumented: bool,
+    dst_state_map: Vec<u8>,
+    dst_max_map: HashMap<u64, u64>,
+    dst_min_map: HashMap<u64, u64>,
+    dst_assert_fail: Option<String>,
+    dst_seen_true: HashSet<u64>,
+    dst_expected: HashMap<u64, (i32, String)>,
+    dst_new_hit_trial: bool,
+    dst_events: Vec<(u64, u64, String, i64, i64)>,
+    dst_trace: bool,
+    dst_swarm_mask: u64,
+}
+
+/// Comparison-distance proximity score in `1..=128` (`128` for exact match `a == b`),
+/// combining matching bits (`64 - popcount(a ^ b)`), common leading bits (`clz(a ^ b)`),
+/// and arithmetic closeness (`clz(|a - b|)`).
+#[inline]
+pub fn cov_cmp_proximity(a: u64, b: u64) -> u8 {
+    let x = a ^ b;
+    if x == 0 {
+        return 128;
+    }
+    let matching = 64 - x.count_ones();
+    let prefix = x.leading_zeros();
+    let diff = a.abs_diff(b);
+    let close = diff.leading_zeros();
+    let score = matching + prefix.max(close);
+    (score.min(126) + 1) as u8
 }
 
 impl<'a> Interpreter<'a> {
@@ -1010,6 +1134,7 @@ impl<'a> Interpreter<'a> {
             dt_map.insert(dt.name.as_str(), dt);
         }
         Self {
+            prog,
             fn_map,
             dt_map,
             opts,
@@ -1026,6 +1151,154 @@ impl<'a> Interpreter<'a> {
             actor_depth: 0,
             actor_ready: VecDeque::new(),
             c_import_cb: None,
+            cov_enabled: false,
+            cov_map: Vec::new(),
+            cov_prev: 0,
+            cmp_map: Vec::new(),
+            cmp_log: Vec::new(),
+            cov_edge_ids: HashMap::new(),
+            cov_cmp_ids: HashMap::new(),
+            cur_fn_instrumented: false,
+            dst_state_map: Vec::new(),
+            dst_max_map: HashMap::new(),
+            dst_min_map: HashMap::new(),
+            dst_assert_fail: None,
+            dst_seen_true: HashSet::new(),
+            dst_expected: HashMap::new(),
+            dst_new_hit_trial: false,
+            dst_events: Vec::new(),
+            dst_trace: false,
+            dst_swarm_mask: u64::MAX,
+        }
+    }
+
+    fn set_cov_enabled(&mut self, enabled: bool) {
+        self.cov_enabled = enabled;
+        if enabled {
+            if self.cov_map.is_empty() {
+                self.cov_map = vec![0u8; 65536];
+            }
+            if self.cmp_map.is_empty() {
+                self.cmp_map = vec![0u8; 4096];
+            }
+            if self.cov_edge_ids.is_empty() && self.cov_cmp_ids.is_empty() {
+                for f in &self.prog.fns {
+                    if !should_instrument_core_fn(f) {
+                        continue;
+                    }
+                    let mut bb_counter: u32 = 1; // 0 reserved for fn entry
+                    let mut cmp_counter: u32 = 0;
+                    let fn_name = f.name.as_str();
+                    walk_core_expr(&f.body, &mut |e| match e {
+                        CoreExpr::If {
+                            then_br, else_br, ..
+                        } => {
+                            let tid = cov_hash_id(fn_name, bb_counter);
+                            bb_counter = bb_counter.wrapping_add(1);
+                            let eid = cov_hash_id(fn_name, bb_counter);
+                            bb_counter = bb_counter.wrapping_add(1);
+                            self.cov_edge_ids
+                                .insert(then_br.as_ref() as *const CoreExpr as usize, tid);
+                            self.cov_edge_ids
+                                .insert(else_br.as_ref() as *const CoreExpr as usize, eid);
+                        }
+                        CoreExpr::Switch { cases, default, .. } => {
+                            for (_, arm) in cases {
+                                let aid = cov_hash_id(fn_name, bb_counter);
+                                bb_counter = bb_counter.wrapping_add(1);
+                                self.cov_edge_ids
+                                    .insert(arm as *const CoreExpr as usize, aid);
+                            }
+                            let did = cov_hash_id(fn_name, bb_counter);
+                            bb_counter = bb_counter.wrapping_add(1);
+                            self.cov_edge_ids
+                                .insert(default.as_ref() as *const CoreExpr as usize, did);
+                        }
+                        CoreExpr::Loop { body, .. } => {
+                            let lid = cov_hash_id(fn_name, bb_counter);
+                            bb_counter = bb_counter.wrapping_add(1);
+                            self.cov_edge_ids
+                                .insert(body.as_ref() as *const CoreExpr as usize, lid);
+                        }
+                        CoreExpr::BinOp { op, ty, .. } => {
+                            if matches!(
+                                op,
+                                CoreBinOp::Eq
+                                    | CoreBinOp::Ne
+                                    | CoreBinOp::ULt
+                                    | CoreBinOp::ULe
+                                    | CoreBinOp::UGt
+                                    | CoreBinOp::UGe
+                                    | CoreBinOp::SLt
+                                    | CoreBinOp::SLe
+                                    | CoreBinOp::SGt
+                                    | CoreBinOp::SGe
+                            ) && matches!(
+                                ty,
+                                CoreType::I8 | CoreType::I16 | CoreType::I32 | CoreType::I64
+                            ) {
+                                let cid = cov_hash_id(fn_name, cmp_counter ^ 0x5A5A_0000);
+                                cmp_counter = cmp_counter.wrapping_add(1);
+                                self.cov_cmp_ids
+                                    .insert(e as *const CoreExpr as usize, cid);
+                            }
+                        }
+                        _ => {}
+                    });
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn record_cov_edge_id(&mut self, bb_id: u32) {
+        let idx = ((self.cov_prev ^ bb_id) & 0xFFFF) as usize;
+        if let Some(slot) = self.cov_map.get_mut(idx) {
+            *slot = slot.saturating_add(1);
+        }
+        self.cov_prev = bb_id >> 1;
+    }
+
+    #[inline]
+    fn record_cov_expr_edge(&mut self, e: &CoreExpr) {
+        if self.cov_enabled && self.cur_fn_instrumented {
+            let key = e as *const CoreExpr as usize;
+            if let Some(&bb_id) = self.cov_edge_ids.get(&key) {
+                self.record_cov_edge_id(bb_id);
+            }
+        }
+    }
+
+    #[inline]
+    fn record_cov_cmp_site(&mut self, e: &CoreExpr, a: u64, b: u64) {
+        if self.cov_enabled && self.cur_fn_instrumented {
+            let key = e as *const CoreExpr as usize;
+            if let Some(&site_id) = self.cov_cmp_ids.get(&key) {
+                let idx = (site_id as usize) & 4095;
+                let score = cov_cmp_proximity(a, b);
+                if let Some(slot) = self.cmp_map.get_mut(idx) {
+                    if score > *slot {
+                        *slot = score;
+                        if a != b && self.cmp_log.len() < 64 {
+                            self.cmp_log.push((a, b));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn read_dst_utf8(&self, ptr: u64, len: u64, max_len: usize, fallback: String) -> String {
+        if ptr == 0 || len == 0 {
+            return fallback;
+        }
+        let n = (len as usize).min(max_len);
+        match self.mem.find_block(ptr, n, false, "bedrock_dst string") {
+            Ok((idx, off)) => {
+                let slice = &self.mem.blocks[idx].data[off..off + n];
+                String::from_utf8_lossy(slice).into_owned()
+            }
+            Err(_) => fallback,
         }
     }
 
@@ -1211,6 +1484,7 @@ impl<'a> Interpreter<'a> {
             )));
         }
         self.call_depth += 1;
+        let saved_cov_inst = self.cur_fn_instrumented;
         let mut cur_name: String = fn_name.to_string();
         let mut cur_args: Vec<InterpVal> = arg_vals.to_vec();
         let res = loop {
@@ -1223,6 +1497,11 @@ impl<'a> Interpreter<'a> {
                     cur_name
                 )));
             };
+            self.cur_fn_instrumented = self.cov_enabled && should_instrument_core_fn(func);
+            if self.cur_fn_instrumented {
+                let entry_id = cov_hash_id(&func.name, 0);
+                self.record_cov_edge_id(entry_id);
+            }
             if cur_args.len() != func.params.len() {
                 break Err(Flow::Error(format!(
                     "arity mismatch calling `{}`: got {}, expected {}",
@@ -1337,6 +1616,7 @@ impl<'a> Interpreter<'a> {
                 None => Ok(out),
             };
         };
+        self.cur_fn_instrumented = saved_cov_inst;
         self.call_depth -= 1;
         res
     }
@@ -1477,8 +1757,10 @@ impl<'a> Interpreter<'a> {
             } => {
                 let c = self.eval_single(cond, env, frame_slots)?;
                 if extract_int(&c)? != 0 {
+                    self.record_cov_expr_edge(then_br);
                     self.eval_expr(then_br, env, frame_slots)
                 } else {
+                    self.record_cov_expr_edge(else_br);
                     self.eval_expr(else_br, env, frame_slots)
                 }
             }
@@ -1497,9 +1779,11 @@ impl<'a> Interpreter<'a> {
                 let v = extract_int(&self.normalize_val(*ty, raw)?)?;
                 for (ks, arm) in cases {
                     if ks.iter().any(|k| mask_unsigned(w, *k) == v) {
+                        self.record_cov_expr_edge(arm);
                         return self.eval_expr(arm, env, frame_slots);
                     }
                 }
+                self.record_cov_expr_edge(default);
                 self.eval_expr(default, env, frame_slots)
             }
 
@@ -1522,6 +1806,7 @@ impl<'a> Interpreter<'a> {
                 }
 
                 let loop_res = loop {
+                    self.record_cov_expr_edge(body);
                     match self.eval_expr(body, env, frame_slots) {
                         Ok(res) => break Ok(res),
                         Err(Flow::Continue {
@@ -1649,6 +1934,33 @@ impl<'a> Interpreter<'a> {
             } => {
                 let lv = self.eval_single(lhs, env, frame_slots)?;
                 let rv = self.eval_single(rhs, env, frame_slots)?;
+                if self.cov_enabled
+                    && self.cur_fn_instrumented
+                    && matches!(
+                        op,
+                        CoreBinOp::Eq
+                            | CoreBinOp::Ne
+                            | CoreBinOp::ULt
+                            | CoreBinOp::ULe
+                            | CoreBinOp::UGt
+                            | CoreBinOp::UGe
+                            | CoreBinOp::SLt
+                            | CoreBinOp::SLe
+                            | CoreBinOp::SGt
+                            | CoreBinOp::SGe
+                    )
+                    && matches!(
+                        ty,
+                        CoreType::I8 | CoreType::I16 | CoreType::I32 | CoreType::I64
+                    )
+                {
+                    if let (Ok(li), Ok(ri)) = (extract_int(&lv), extract_int(&rv)) {
+                        let w = ty.int_bits().unwrap_or(64);
+                        let lu = mask_unsigned(w, li) as u64;
+                        let ru = mask_unsigned(w, ri) as u64;
+                        self.record_cov_cmp_site(e, lu, ru);
+                    }
+                }
                 Ok(EvalVal::One(self.eval_binop(*op, *ty, &lv, &rv)?))
             }
 
@@ -3083,6 +3395,117 @@ impl<'a> Interpreter<'a> {
                     self.mem.live_heap_allocs as i128,
                     CoreType::I64,
                 ))
+            }
+
+            // -- Deterministic Simulation Testing (DST) coverage, assertion & trace hooks --
+            "bedrock_dst_state" => {
+                check_arity(2)?;
+                let tag = extract_int(&args[0])? as u64;
+                let state_hash = extract_int(&args[1])? as u64;
+                let h = crate::prop_runner::prop_splitmix64(tag.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ state_hash);
+                if self.dst_state_map.is_empty() {
+                    self.dst_state_map = vec![0u8; 16384];
+                }
+                self.dst_state_map[(h as usize) & 16383] = 1;
+                Ok(InterpVal::Void)
+            }
+            "bedrock_dst_maximize" => {
+                check_arity(2)?;
+                let site_id = extract_int(&args[0])? as u64;
+                let val = extract_int(&args[1])? as u64;
+                let entry = self.dst_max_map.entry(site_id).or_insert(val);
+                if val > *entry {
+                    *entry = val;
+                }
+                Ok(InterpVal::Void)
+            }
+            "bedrock_dst_minimize" => {
+                check_arity(2)?;
+                let site_id = extract_int(&args[0])? as u64;
+                let val = extract_int(&args[1])? as u64;
+                let entry = self.dst_min_map.entry(site_id).or_insert(val);
+                if val < *entry {
+                    *entry = val;
+                }
+                Ok(InterpVal::Void)
+            }
+            "bedrock_dst_assert" => {
+                check_arity(5)?;
+                let site_id = extract_int(&args[0])? as u64;
+                let kind = to_signed(32, extract_int(&args[1])?) as i32;
+                let cond = to_signed(32, extract_int(&args[2])?) as i32;
+                let name_ptr = extract_ptr(&args[3])?;
+                let name_len = extract_int(&args[4])? as u64;
+                let name = self.read_dst_utf8(name_ptr, name_len, 256, format!("site#{}", site_id));
+                match kind {
+                    0 => {
+                        // ALWAYS
+                        if cond == 0 && self.dst_assert_fail.is_none() {
+                            self.dst_assert_fail = Some(format!("dst-always failed: {}", name));
+                        }
+                    }
+                    1 => {
+                        // SOMETIMES
+                        self.dst_expected
+                            .entry(site_id)
+                            .or_insert_with(|| (1, name));
+                        if cond != 0 && self.dst_seen_true.insert(site_id) {
+                            self.dst_new_hit_trial = true;
+                        }
+                    }
+                    2 => {
+                        // REACHABLE
+                        self.dst_expected
+                            .entry(site_id)
+                            .or_insert_with(|| (2, name));
+                        if self.dst_seen_true.insert(site_id) {
+                            self.dst_new_hit_trial = true;
+                        }
+                    }
+                    3 => {
+                        // UNREACHABLE
+                        if self.dst_assert_fail.is_none() {
+                            self.dst_assert_fail =
+                                Some(format!("dst-unreachable reached: {}", name));
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(InterpVal::Void)
+            }
+            "bedrock_dst_expect" => {
+                check_arity(4)?;
+                let site_id = extract_int(&args[0])? as u64;
+                let kind = to_signed(32, extract_int(&args[1])?) as i32;
+                let name_ptr = extract_ptr(&args[2])?;
+                let name_len = extract_int(&args[3])? as u64;
+                if kind == 1 || kind == 2 {
+                    let name =
+                        self.read_dst_utf8(name_ptr, name_len, 256, format!("site#{}", site_id));
+                    self.dst_expected
+                        .entry(site_id)
+                        .or_insert_with(|| (kind, name));
+                }
+                Ok(InterpVal::Void)
+            }
+            "bedrock_dst_event" => {
+                check_arity(6)?;
+                if self.dst_trace && self.dst_events.len() < 4096 {
+                    let ts_ns = extract_int(&args[0])? as u64;
+                    let node = extract_int(&args[1])? as u64;
+                    let kind_ptr = extract_ptr(&args[2])?;
+                    let kind_len = extract_int(&args[3])? as u64;
+                    let detail_a = to_signed(64, extract_int(&args[4])?) as i64;
+                    let detail_b = to_signed(64, extract_int(&args[5])?) as i64;
+                    let kind = self.read_dst_utf8(kind_ptr, kind_len, 64, "EVENT".to_string());
+                    self.dst_events
+                        .push((ts_ns, node, kind, detail_a, detail_b));
+                }
+                Ok(InterpVal::Void)
+            }
+            "bedrock_dst_swarm_mask" => {
+                check_arity(0)?;
+                Ok(InterpVal::Int(self.dst_swarm_mask as i128, CoreType::I64))
             }
 
             // -- Heap allocation --

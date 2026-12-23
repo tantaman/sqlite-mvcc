@@ -254,6 +254,9 @@ fn format_type_qualified(ty: &Type) -> String {
                 if qual.send {
                     out.push_str("S");
                 }
+                if qual.static_cap {
+                    out.push_str("St");
+                }
                 out.push('(');
                 for p in ps {
                     out.push_str(&format!("{:?}:", p.mode));
@@ -553,6 +556,7 @@ fn rename_vars_in_expr(e: &Expr, ren: &HashMap<String, String>) -> Expr {
                     name: ren.get(&c.name).cloned().unwrap_or_else(|| c.name.clone()),
                     mode: c.mode,
                     ty: c.ty.clone(),
+                    scoped_to: None,
                 })
                 .collect();
             ExprKind::Lambda {
@@ -778,6 +782,7 @@ fn rename_vars_in_expr(e: &Expr, ren: &HashMap<String, String>) -> Expr {
                             name: ren.get(&c.name).cloned().unwrap_or_else(|| c.name.clone()),
                             mode: c.mode,
                             ty: c.ty.clone(),
+                            scoped_to: None,
                         })
                         .collect();
                     HandleClause {
@@ -1950,6 +1955,9 @@ impl<'a> Specializer<'a> {
                 if qual.send {
                     out.push_str("S");
                 }
+                if qual.static_cap {
+                    out.push_str("St");
+                }
                 out.push('(');
                 for p in ps {
                     out.push_str(&format!("{:?}:", p.mode));
@@ -2519,12 +2527,14 @@ impl<'a> Specializer<'a> {
                     name: gn,
                     mode: p.mode,
                     ty: pty,
+                    scoped_to: None,
                 });
             } else {
                 clean_params.push(KParam {
                     name: p.name.clone(),
                     mode: p.mode,
                     ty: pty,
+                    scoped_to: None,
                 });
             }
         }
@@ -2555,6 +2565,7 @@ impl<'a> Specializer<'a> {
                     name: c.name.clone(),
                     mode: c.mode,
                     ty: cty,
+                    scoped_to: None,
                 },
             );
         }
@@ -2570,6 +2581,7 @@ impl<'a> Specializer<'a> {
                         name: vn.clone(),
                         mode: Mode::Ref,
                         ty: outer_p.ty.clone(),
+                        scoped_to: None,
                     }
                 } else {
                     outer_p.clone()
@@ -2883,6 +2895,7 @@ impl<'a> Specializer<'a> {
                     name: p.name.clone(),
                     mode: p.mode,
                     ty: ty2,
+                    scoped_to: None,
                 });
             }
         }
@@ -2899,6 +2912,7 @@ impl<'a> Specializer<'a> {
                         name: gn.clone(),
                         mode: cp.mode,
                         ty: cp.ty.clone(),
+                        scoped_to: None,
                     });
                     fresh_exprs.push(Expr::new(
                         ExprKind::Var {
@@ -2929,6 +2943,7 @@ impl<'a> Specializer<'a> {
                 name: gn.clone(),
                 mode: cp.mode,
                 ty: cp.ty.clone(),
+                scoped_to: None,
             });
             slot_exprs.push(Expr::new(
                 ExprKind::Var {
@@ -3273,6 +3288,7 @@ impl<'a> Specializer<'a> {
                                     name: b.name.clone(),
                                     mode: vmode,
                                     ty: vty,
+                                    scoped_to: None,
                                 },
                             );
                             acc.push(LetBinding {
@@ -3395,6 +3411,7 @@ impl<'a> Specializer<'a> {
                                 name: b.name.clone(),
                                 mode: vmode,
                                 ty: vty,
+                                scoped_to: None,
                             },
                         );
                     }
@@ -3992,6 +4009,7 @@ impl<'a> Specializer<'a> {
                             name: "__raw_env".into(),
                             mode: Mode::Owned,
                             ty: u8_ptr_ty.clone(),
+                            scoped_to: None,
                         }],
                         ret_ty: Type::Unit,
                         abort_effects: Vec::new(),
@@ -4026,18 +4044,42 @@ impl<'a> Specializer<'a> {
                 }
 
                 // Non-empty captures: synthesize env struct + heap pack + trampoline unpack.
+                // Pack immutable copyable scalar `Ref` captures (e.g., `(Ptr T)`, integers, `bool`,
+                // `f64`, `(CFn ...)`) by VALUE into the env struct rather than taking a stack
+                // pointer via `ref-as-ptr` so frames returning before the trampoline runs never
+                // leave dangling stack pointers (e.g., `os-thread-spawn` / `os-scope-fork!`).
+                let cap_is_copy_scalar: Vec<bool> = cap_params
+                    .iter()
+                    .map(|cp| {
+                        cp.mode == Mode::Ref
+                            && !cp.ty.is_aggregate()
+                            && !self.layout().is_resource(&cp.ty)
+                            && !matches!(
+                                cp.ty,
+                                Type::Slice(_, _)
+                                    | Type::Fn(_, _, _)
+                                    | Type::Var(_)
+                                    | Type::Ref(_)
+                                    | Type::Mut(_)
+                            )
+                    })
+                    .collect();
                 let env_struct_name = format!("__BedrockThreadEnv_{}", tramp_id);
                 let env_struct_ref = KRef::local(&env_struct_name);
                 let env_struct_ty = Type::Struct(env_struct_ref, Vec::new());
                 let env_ptr_ty = Type::Ptr(Box::new(env_struct_ty.clone()));
                 let mut fields = Vec::with_capacity(cap_params.len());
                 for (i, cp) in cap_params.iter().enumerate() {
-                    let fty = match cp.mode {
-                        Mode::Owned => cp.ty.clone(),
-                        Mode::Ref | Mode::Mut => match &cp.ty {
-                            Type::Slice(elem, _) => Type::Ptr(elem.clone()),
-                            other => Type::Ptr(Box::new(other.clone())),
-                        },
+                    let fty = if cap_is_copy_scalar[i] {
+                        cp.ty.clone()
+                    } else {
+                        match cp.mode {
+                            Mode::Owned => cp.ty.clone(),
+                            Mode::Ref | Mode::Mut => match &cp.ty {
+                                Type::Slice(elem, _) => Type::Ptr(elem.clone()),
+                                other => Type::Ptr(Box::new(other.clone())),
+                            },
+                        }
                     };
                     fields.push(KField {
                         name: format!("f{}", i),
@@ -4066,6 +4108,7 @@ impl<'a> Specializer<'a> {
                 // Build trampoline body:
                 //   let __ep = (ptr-cast Env __raw_env);
                 //   let __env = (ptr-read __ep);
+                //   let __cap_val_i = (field __env fi); ... (for copyable scalar Ref captures)
                 //   (ptr-free! __ep);
                 //   <unpack refs via let-view> (thunk_fn args...)
                 let env_var = Expr::new(
@@ -4078,6 +4121,7 @@ impl<'a> Specializer<'a> {
                 );
                 let mut call_args = Vec::with_capacity(cap_params.len());
                 let mut view_wrappers: Vec<(bool, String, Expr, Type)> = Vec::new();
+                let mut scalar_bindings: Vec<LetBinding> = Vec::new();
                 for (i, (cp, fld)) in cap_params.iter().zip(fields.iter()).enumerate() {
                     let fexpr = Expr::new(
                         ExprKind::Field {
@@ -4087,43 +4131,61 @@ impl<'a> Specializer<'a> {
                         Some(fld.ty.clone()),
                         loc.clone(),
                     );
-                    match cp.mode {
-                        Mode::Owned => call_args.push(fexpr),
-                        Mode::Ref | Mode::Mut => {
-                            if matches!(cp.ty, Type::Slice(_, _)) {
-                                call_args.push(Expr::new(
-                                    ExprKind::Prim {
-                                        op: "slice-from-raw-parts".into(),
-                                        type_arg: None,
-                                        order: None,
-                                        args: vec![
-                                            fexpr,
-                                            Expr::new(
-                                                ExprKind::Int(0),
-                                                Some(Type::U64),
-                                                loc.clone(),
-                                            ),
-                                        ],
-                                    },
-                                    Some(cp.ty.clone()),
-                                    loc.clone(),
-                                ));
-                            } else {
-                                let rname = format!("__cap_ref_{}", i);
-                                call_args.push(Expr::new(
-                                    ExprKind::Var {
-                                        name: rname.clone(),
-                                        top_ref: None,
-                                    },
-                                    Some(cp.ty.clone()),
-                                    loc.clone(),
-                                ));
-                                view_wrappers.push((
-                                    cp.mode == Mode::Mut,
-                                    rname,
-                                    fexpr,
-                                    cp.ty.clone(),
-                                ));
+                    if cap_is_copy_scalar[i] {
+                        let sname = format!("__cap_val_{}", i);
+                        scalar_bindings.push(LetBinding {
+                            name: sname.clone(),
+                            mode: Mode::Owned,
+                            ty_ann: Some(cp.ty.clone()),
+                            init: fexpr,
+                        });
+                        call_args.push(Expr::new(
+                            ExprKind::Var {
+                                name: sname,
+                                top_ref: None,
+                            },
+                            Some(cp.ty.clone()),
+                            loc.clone(),
+                        ));
+                    } else {
+                        match cp.mode {
+                            Mode::Owned => call_args.push(fexpr),
+                            Mode::Ref | Mode::Mut => {
+                                if matches!(cp.ty, Type::Slice(_, _)) {
+                                    call_args.push(Expr::new(
+                                        ExprKind::Prim {
+                                            op: "slice-from-raw-parts".into(),
+                                            type_arg: None,
+                                            order: None,
+                                            args: vec![
+                                                fexpr,
+                                                Expr::new(
+                                                    ExprKind::Int(0),
+                                                    Some(Type::U64),
+                                                    loc.clone(),
+                                                ),
+                                            ],
+                                        },
+                                        Some(cp.ty.clone()),
+                                        loc.clone(),
+                                    ));
+                                } else {
+                                    let rname = format!("__cap_ref_{}", i);
+                                    call_args.push(Expr::new(
+                                        ExprKind::Var {
+                                            name: rname.clone(),
+                                            top_ref: None,
+                                        },
+                                        Some(cp.ty.clone()),
+                                        loc.clone(),
+                                    ));
+                                    view_wrappers.push((
+                                        cp.mode == Mode::Mut,
+                                        rname,
+                                        fexpr,
+                                        cp.ty.clone(),
+                                    ));
+                                }
                             }
                         }
                     }
@@ -4184,47 +4246,49 @@ impl<'a> Specializer<'a> {
                     Some(Type::Unit),
                     loc.clone(),
                 );
+                let mut tramp_bindings = vec![
+                    LetBinding {
+                        name: "__ep".into(),
+                        mode: Mode::Owned,
+                        ty_ann: Some(env_ptr_ty.clone()),
+                        init: Expr::new(
+                            ExprKind::Prim {
+                                op: "ptr-cast".into(),
+                                type_arg: Some(env_struct_ty.clone()),
+                                order: None,
+                                args: vec![Expr::new(
+                                    ExprKind::Var {
+                                        name: "__raw_env".into(),
+                                        top_ref: None,
+                                    },
+                                    Some(u8_ptr_ty.clone()),
+                                    loc.clone(),
+                                )],
+                            },
+                            Some(env_ptr_ty.clone()),
+                            loc.clone(),
+                        ),
+                    },
+                    LetBinding {
+                        name: "__env".into(),
+                        mode: Mode::Owned,
+                        ty_ann: Some(env_struct_ty.clone()),
+                        init: Expr::new(
+                            ExprKind::Prim {
+                                op: "ptr-read".into(),
+                                type_arg: None,
+                                order: None,
+                                args: vec![ep_var.clone()],
+                            },
+                            Some(env_struct_ty.clone()),
+                            loc.clone(),
+                        ),
+                    },
+                ];
+                tramp_bindings.extend(scalar_bindings);
                 let tramp_body = Expr::new(
                     ExprKind::Let {
-                        bindings: vec![
-                            LetBinding {
-                                name: "__ep".into(),
-                                mode: Mode::Owned,
-                                ty_ann: Some(env_ptr_ty.clone()),
-                                init: Expr::new(
-                                    ExprKind::Prim {
-                                        op: "ptr-cast".into(),
-                                        type_arg: Some(env_struct_ty.clone()),
-                                        order: None,
-                                        args: vec![Expr::new(
-                                            ExprKind::Var {
-                                                name: "__raw_env".into(),
-                                                top_ref: None,
-                                            },
-                                            Some(u8_ptr_ty.clone()),
-                                            loc.clone(),
-                                        )],
-                                    },
-                                    Some(env_ptr_ty.clone()),
-                                    loc.clone(),
-                                ),
-                            },
-                            LetBinding {
-                                name: "__env".into(),
-                                mode: Mode::Owned,
-                                ty_ann: Some(env_struct_ty.clone()),
-                                init: Expr::new(
-                                    ExprKind::Prim {
-                                        op: "ptr-read".into(),
-                                        type_arg: None,
-                                        order: None,
-                                        args: vec![ep_var.clone()],
-                                    },
-                                    Some(env_struct_ty.clone()),
-                                    loc.clone(),
-                                ),
-                            },
-                        ],
+                        bindings: tramp_bindings,
                         kind: LetKind::Sequential,
                         body: Box::new(Expr::new(
                             ExprKind::Begin(vec![free_ep, inner_call]),
@@ -4246,6 +4310,7 @@ impl<'a> Specializer<'a> {
                         name: "__raw_env".into(),
                         mode: Mode::Owned,
                         ty: u8_ptr_ty.clone(),
+                        scoped_to: None,
                     }],
                     ret_ty: Type::Unit,
                     abort_effects: Vec::new(),
@@ -4257,31 +4322,36 @@ impl<'a> Specializer<'a> {
 
                 // Build call-site pack + call k + free on error (`< 0`).
                 let mut packed_fields = Vec::with_capacity(cap_params.len());
-                for ((cp, carg), fld) in cap_params
+                for (i, ((cp, carg), fld)) in cap_params
                     .iter()
                     .zip(cap_arg_exprs.iter())
                     .zip(fields.iter())
+                    .enumerate()
                 {
-                    let packed = match cp.mode {
-                        Mode::Owned => carg.clone(),
-                        Mode::Ref | Mode::Mut => {
-                            let prim_op = if matches!(cp.ty, Type::Slice(_, _)) {
-                                "slice-as-ptr"
-                            } else if cp.mode == Mode::Mut {
-                                "mut-as-ptr"
-                            } else {
-                                "ref-as-ptr"
-                            };
-                            Expr::new(
-                                ExprKind::Prim {
-                                    op: prim_op.into(),
-                                    type_arg: None,
-                                    order: None,
-                                    args: vec![carg.clone()],
-                                },
-                                Some(fld.ty.clone()),
-                                loc.clone(),
-                            )
+                    let packed = if cap_is_copy_scalar[i] {
+                        carg.clone()
+                    } else {
+                        match cp.mode {
+                            Mode::Owned => carg.clone(),
+                            Mode::Ref | Mode::Mut => {
+                                let prim_op = if matches!(cp.ty, Type::Slice(_, _)) {
+                                    "slice-as-ptr"
+                                } else if cp.mode == Mode::Mut {
+                                    "mut-as-ptr"
+                                } else {
+                                    "ref-as-ptr"
+                                };
+                                Expr::new(
+                                    ExprKind::Prim {
+                                        op: prim_op.into(),
+                                        type_arg: None,
+                                        order: None,
+                                        args: vec![carg.clone()],
+                                    },
+                                    Some(fld.ty.clone()),
+                                    loc.clone(),
+                                )
+                            }
                         }
                     };
                     packed_fields.push(packed);
@@ -4503,6 +4573,7 @@ impl<'a> Specializer<'a> {
                             name: fn_name.clone(),
                             mode: Mode::Owned,
                             ty: fty.clone(),
+                            scoped_to: None,
                         },
                     );
                 }
@@ -4678,6 +4749,7 @@ impl<'a> Specializer<'a> {
                                 name: vn.clone(),
                                 mode: eff_mode,
                                 ty: eff_ty,
+                                scoped_to: None,
                             },
                         );
                     }
@@ -4747,6 +4819,7 @@ impl<'a> Specializer<'a> {
                             name: n.clone(),
                             mode: m,
                             ty: vt,
+                            scoped_to: None,
                         },
                     );
                 }
@@ -4806,6 +4879,7 @@ impl<'a> Specializer<'a> {
                         name: var.clone(),
                         mode: Mode::Owned,
                         ty: bty,
+                        scoped_to: None,
                     },
                 );
                 let sbody = self.specialize_expr(body, cur_mod, tenv, &venv2, fn_env, call_env, active_stack, active_retags)?;
@@ -4843,6 +4917,7 @@ impl<'a> Specializer<'a> {
                             name: b.name.clone(),
                             mode: b.mode,
                             ty: b.ty_ann.clone().unwrap(),
+                            scoped_to: None,
                         },
                     );
                 }
@@ -4970,6 +5045,7 @@ impl<'a> Specializer<'a> {
                             name: vn.clone(),
                             mode: ep.mode,
                             ty: ep.ty.clone(),
+                            scoped_to: None,
                         })
                         .collect();
                     let (lname, cps, cexprs, rts) = self.lift_callable(
@@ -5015,6 +5091,7 @@ impl<'a> Specializer<'a> {
                                     name: vn.clone(),
                                     mode: ep.mode,
                                     ty: cty,
+                                    scoped_to: None,
                                 },
                             );
                         }
@@ -5095,6 +5172,7 @@ impl<'a> Specializer<'a> {
                         name: region.clone(),
                         mode: Mode::Owned,
                         ty: Type::Arena(region.clone()),
+                        scoped_to: None,
                     },
                 );
                 let b2 = self.specialize_expr(body, cur_mod, tenv, &venv2, fn_env, call_env, active_stack, active_retags)?;
@@ -5194,6 +5272,7 @@ impl<'a> Specializer<'a> {
                 name: "self".into(),
                 mode: Mode::Mut,
                 ty: self_ty.clone(),
+                scoped_to: None,
             });
             hparams.extend(h.params.clone());
             for p in &hparams {
@@ -5367,6 +5446,7 @@ impl<'a> Specializer<'a> {
                             name: p.name.clone(),
                             mode: p.mode,
                             ty: pty_conc,
+                            scoped_to: None,
                         },
                         sa,
                     ));
@@ -5385,6 +5465,7 @@ impl<'a> Specializer<'a> {
                         name: vn.clone(),
                         mode: vm,
                         ty: cvt.clone(),
+                        scoped_to: None,
                     },
                 );
                 s_var_types.push(cvt);
@@ -5425,6 +5506,7 @@ impl<'a> Specializer<'a> {
                     name: rname.clone(),
                     mode: p.mode,
                     ty: p.ty,
+                    scoped_to: None,
                 };
                 view_venv.insert(rname, rp.clone());
                 renamed_val_params.push((rp, sa));
@@ -5765,6 +5847,7 @@ fn alpha_prefix_view_expr(
                     name: nn,
                     mode: p.mode,
                     ty: p.ty.clone(),
+                    scoped_to: None,
                 });
             }
             let caps2 = captures
@@ -5773,6 +5856,7 @@ fn alpha_prefix_view_expr(
                     name: ren.get(&c.name).cloned().unwrap_or_else(|| c.name.clone()),
                     mode: c.mode,
                     ty: c.ty.clone(),
+                    scoped_to: None,
                 })
                 .collect();
             ExprKind::Lambda {
@@ -6102,6 +6186,7 @@ fn alpha_prefix_view_expr(
                             name: ren.get(&c.name).cloned().unwrap_or_else(|| c.name.clone()),
                             mode: c.mode,
                             ty: c.ty.clone(),
+                            scoped_to: None,
                         })
                         .collect();
                     HandleClause {
@@ -8091,6 +8176,7 @@ pub fn specialize_program_with_limits(
                     name: ex.name.clone(),
                     forall: Vec::new(),
                     send_tyvars: Vec::new(),
+                    linear_tyvars: Vec::new(),
                     regions: Vec::new(),
                     ghosts: Vec::new(),
                     params: ex.params.clone(),
@@ -8191,6 +8277,7 @@ pub fn specialize_program_with_limits(
                 name: "token".into(),
                 mode: Mode::Owned,
                 ty: Type::U64,
+                scoped_to: None,
             }],
             ret_ty: Type::I64,
             requires: Vec::new(),

@@ -150,6 +150,12 @@ impl Interface {
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect(),
                 may_actor_suspend_fns: named(&art.may_actor_suspend_fns),
+                may_impure_c_fns: art
+                    .may_impure_c_fns
+                    .iter()
+                    .filter(|(n, _)| visible.contains(n.as_str()))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
             },
             raw_provides: m.raw_provides.clone(),
             was_expanded: m.was_expanded,
@@ -203,7 +209,7 @@ impl Codec for Interface {
             mod_path, pkg_name, opaque_types, public_effects, imports, provides, provide_all,
             structs, unions, effects, consts, globals, dispatch_tables, fns, exports_c, imports_c,
             actors, tests: _, deferred_obls: _, checked_obls: _, audits: _, solver_version: _,
-            may_suspend_fns, may_actor_suspend_fns,
+            may_suspend_fns, may_actor_suspend_fns, may_impure_c_fns,
         } = decls;
         raw_provides.put(w);
         was_expanded.put(w);
@@ -230,6 +236,7 @@ impl Codec for Interface {
         actors.put(w);
         may_suspend_fns.put(w);
         may_actor_suspend_fns.put(w);
+        may_impure_c_fns.put(w);
     }
 
     fn get(r: &mut Reader) -> Option<Self> {
@@ -262,6 +269,7 @@ impl Codec for Interface {
                 solver_version: None,
                 may_suspend_fns: Codec::get(r)?,
                 may_actor_suspend_fns: Codec::get(r)?,
+                may_impure_c_fns: Codec::get(r)?,
             },
         })
     }

@@ -24,7 +24,26 @@ use crate::sexpr::Loc;
 struct PolicyCtx<'a> {
     handled_in_fn: &'a HashSet<KRef>,
     allow_taint_discharge: bool,
+    deterministic_test: Option<&'a str>,
     policy: Option<&'a EffectPolicy>,
+}
+
+/// Deterministic Bedrock runtime C symbols allowed inside `define-dst` / `#:deterministic` tests.
+pub fn is_deterministic_runtime_symbol(c_name: &str) -> bool {
+    c_name.starts_with("bedrock_alloc")
+        || c_name == "bedrock_try_alloc"
+        || c_name == "bedrock_realloc"
+        || c_name == "bedrock_free"
+        || c_name.starts_with("bedrock_arena_")
+        || c_name.starts_with("bedrock_epoch_")
+        || c_name.starts_with("bedrock_fiber_")
+        || c_name == "bedrock_suspend_yield"
+        || c_name == "bedrock_set_yield_hook"
+        || c_name == "bedrock_set_wait_hook"
+        || c_name == "bedrock_sync_trap"
+        || c_name.starts_with("bedrock_dst_")
+        || c_name == "bedrock_cpu_features"
+        || c_name.starts_with("bedrock_actor_")
 }
 
 fn effect_is_taint(env: &CheckEnv<'_>, r: &KRef) -> bool {
@@ -66,6 +85,7 @@ fn check_effect_policy(
 pub struct ModuleSuspendSummary {
     pub may_suspend_fns: HashMap<String, String>,
     pub may_actor_suspend_fns: HashSet<String>,
+    pub may_impure_c_fns: HashMap<String, String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -542,6 +562,358 @@ fn compute_suspend_maps(
     (susp_fns, dt_susp, actor_set)
 }
 
+fn view_impure_c_reason(
+    v: &ViewExpr,
+    impure_fns: &HashMap<KRef, String>,
+    dt_impure: &HashMap<KRef, String>,
+    env: &CheckEnv<'_>,
+    check_taint: bool,
+) -> Option<(String, Loc)> {
+    match v {
+        ViewExpr::Field(t, _)
+        | ViewExpr::ArraySlice(t)
+        | ViewExpr::BoxDeref(t)
+        | ViewExpr::SharedDeref(t)
+        | ViewExpr::InDeref(t)
+        | ViewExpr::MaybeUninitDeref(t)
+        | ViewExpr::Alias(t) => expr_impure_c_reason(t, impure_fns, dt_impure, env, check_taint),
+        ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => None,
+        ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
+            expr_impure_c_reason(t, impure_fns, dt_impure, env, check_taint)
+                .or_else(|| expr_impure_c_reason(i, impure_fns, dt_impure, env, check_taint))
+        }
+        ViewExpr::SubSlice(t, s, l) => {
+            expr_impure_c_reason(t, impure_fns, dt_impure, env, check_taint)
+                .or_else(|| expr_impure_c_reason(s, impure_fns, dt_impure, env, check_taint))
+                .or_else(|| expr_impure_c_reason(l, impure_fns, dt_impure, env, check_taint))
+        }
+    }
+}
+
+fn drop_impure_c_reason(
+    drops: &[KDrop],
+    impure_fns: &HashMap<KRef, String>,
+    env: &CheckEnv<'_>,
+) -> Option<(String, Loc)> {
+    for d in drops {
+        if let Type::Struct(ref sr, _) = d.ty {
+            if let Some((_, sdecl)) = env.lookup_struct(sr) {
+                if let Some(ref df) = sdecl.drop_fn {
+                    if let Some((dref, _)) = env.lookup_fn(df) {
+                        if let Some(reason) = impure_fns.get(&dref) {
+                            return Some((reason.clone(), d.loc.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn expr_impure_c_reason(
+    e: &Expr,
+    impure_fns: &HashMap<KRef, String>,
+    dt_impure: &HashMap<KRef, String>,
+    env: &CheckEnv<'_>,
+    check_taint: bool,
+) -> Option<(String, Loc)> {
+    let check_callee = |r: &KRef, loc: &Loc| -> Option<(String, Loc)> {
+        if let Some((cref, decl)) = env.lookup_fn(r) {
+            if check_taint {
+                for eff in decl.effects() {
+                    if effect_is_taint(env, eff) {
+                        return Some((format!("taint:{}", eff.name), loc.clone()));
+                    }
+                }
+            }
+            if let FnCalleeDecl::ImportC(im) = decl {
+                if !im.attrs.pure && !is_deterministic_runtime_symbol(&im.c_name) {
+                    return Some((im.c_name.clone(), loc.clone()));
+                }
+            }
+            if let Some(reason) = impure_fns.get(&cref) {
+                return Some((reason.clone(), loc.clone()));
+            }
+        }
+        None
+    };
+
+    match &e.kind {
+        ExprKind::Perform { eff_ref, args } => {
+            if check_taint && effect_is_taint(env, eff_ref) {
+                return Some((format!("taint:{}", eff_ref.name), e.loc.clone()));
+            }
+            args.iter()
+                .find_map(|a| expr_impure_c_reason(a, impure_fns, dt_impure, env, check_taint))
+        }
+        ExprKind::Call { callee, args, .. } => {
+            if let Callee::TopLevel(r) = callee {
+                if let Some(hit) = check_callee(r, &e.loc) {
+                    return Some(hit);
+                }
+            }
+            args.iter()
+                .find_map(|a| expr_impure_c_reason(a, impure_fns, dt_impure, env, check_taint))
+        }
+        ExprKind::TailCall { callee, args, .. } => {
+            if let Some(hit) = check_callee(callee, &e.loc) {
+                return Some(hit);
+            }
+            args.iter()
+                .find_map(|a| expr_impure_c_reason(a, impure_fns, dt_impure, env, check_taint))
+        }
+        ExprKind::CfnRef { callee } => check_callee(callee, &e.loc),
+        ExprKind::Dispatch {
+            table, index, args, ..
+        } => {
+            if let Some((tref, dt)) = env.lookup_dispatch_table(table) {
+                if check_taint {
+                    for eff in &dt.effects {
+                        if effect_is_taint(env, eff) {
+                            return Some((format!("taint:{}", eff.name), e.loc.clone()));
+                        }
+                    }
+                }
+                if let Some(reason) = dt_impure.get(&tref) {
+                    return Some((reason.clone(), e.loc.clone()));
+                }
+            }
+            expr_impure_c_reason(index, impure_fns, dt_impure, env, check_taint).or_else(|| {
+                args.iter()
+                    .find_map(|a| expr_impure_c_reason(a, impure_fns, dt_impure, env, check_taint))
+            })
+        }
+        ExprKind::LetViewCall {
+            callee, args, body, ..
+        } => check_callee(callee, &e.loc)
+            .or_else(|| {
+                args.iter()
+                    .find_map(|a| expr_impure_c_reason(a, impure_fns, dt_impure, env, check_taint))
+            })
+            .or_else(|| expr_impure_c_reason(body, impure_fns, dt_impure, env, check_taint)),
+        ExprKind::Let {
+            bindings,
+            body,
+            drops,
+            ..
+        } => bindings
+            .iter()
+            .find_map(|b| expr_impure_c_reason(&b.init, impure_fns, dt_impure, env, check_taint))
+            .or_else(|| expr_impure_c_reason(body, impure_fns, dt_impure, env, check_taint))
+            .or_else(|| drop_impure_c_reason(drops, impure_fns, env)),
+        ExprKind::Loop {
+            bindings,
+            body,
+            ..
+        } => bindings
+            .iter()
+            .find_map(|b| expr_impure_c_reason(&b.init, impure_fns, dt_impure, env, check_taint))
+            .or_else(|| expr_impure_c_reason(body, impure_fns, dt_impure, env, check_taint)),
+        ExprKind::If {
+            cond,
+            then_br,
+            else_br,
+        } => expr_impure_c_reason(cond, impure_fns, dt_impure, env, check_taint)
+            .or_else(|| expr_impure_c_reason(then_br, impure_fns, dt_impure, env, check_taint))
+            .or_else(|| expr_impure_c_reason(else_br, impure_fns, dt_impure, env, check_taint)),
+        ExprKind::StructMake {
+            struct_ref,
+            field_exprs,
+            ..
+        } => {
+            if let Some((_, sdecl)) = env.lookup_struct(struct_ref) {
+                if let Some(ref df) = sdecl.drop_fn {
+                    if let Some(hit) = check_callee(df, &e.loc) {
+                        return Some(hit);
+                    }
+                }
+            }
+            field_exprs
+                .iter()
+                .find_map(|a| expr_impure_c_reason(a, impure_fns, dt_impure, env, check_taint))
+        }
+        ExprKind::StructMakeNamed {
+            struct_ref,
+            named_fields,
+            ..
+        } => {
+            if let Some((_, sdecl)) = env.lookup_struct(struct_ref) {
+                if let Some(ref df) = sdecl.drop_fn {
+                    if let Some(hit) = check_callee(df, &e.loc) {
+                        return Some(hit);
+                    }
+                }
+            }
+            named_fields
+                .iter()
+                .find_map(|(_, a)| expr_impure_c_reason(a, impure_fns, dt_impure, env, check_taint))
+        }
+        ExprKind::Begin(es)
+        | ExprKind::Prim { args: es, .. }
+        | ExprKind::Recur { args: es, .. }
+        | ExprKind::UnionMake {
+            field_exprs: es, ..
+        }
+        | ExprKind::ArrayMake(es)
+        | ExprKind::ActorSpawn { inits: es, .. }
+        | ExprKind::ViewYield { args: es, .. } => es
+            .iter()
+            .find_map(|a| expr_impure_c_reason(a, impure_fns, dt_impure, env, check_taint)),
+        ExprKind::Field { target, .. }
+        | ExprKind::ArrayRepeat { val: target, .. }
+        | ExprKind::Break { expr: target, .. }
+        | ExprKind::Return(target)
+        | ExprKind::Unsafe(target)
+        | ExprKind::WithArena { body: target, .. }
+        | ExprKind::WithEpoch(target)
+        | ExprKind::Lambda { body: target, .. }
+        | ExprKind::TlsSet { val: target, .. } => {
+            expr_impure_c_reason(target, impure_fns, dt_impure, env, check_taint)
+        }
+        ExprKind::SetField { target, val, .. }
+        | ExprKind::ArrayRef { target, index: val }
+        | ExprKind::SliceRef { target, index: val }
+        | ExprKind::ForIndex {
+            bound: target,
+            body: val,
+            ..
+        }
+        | ExprKind::Defer {
+            cleanup: target,
+            body: val,
+        }
+        | ExprKind::DestructStruct {
+            target,
+            body: val,
+            ..
+        }
+        | ExprKind::ViewJoin {
+            view_body: target,
+            cont_body: val,
+            ..
+        } => expr_impure_c_reason(target, impure_fns, dt_impure, env, check_taint)
+            .or_else(|| expr_impure_c_reason(val, impure_fns, dt_impure, env, check_taint)),
+        ExprKind::ArraySet { target, index, val } | ExprKind::SliceSet { target, index, val } => {
+            expr_impure_c_reason(target, impure_fns, dt_impure, env, check_taint)
+                .or_else(|| expr_impure_c_reason(index, impure_fns, dt_impure, env, check_taint))
+                .or_else(|| expr_impure_c_reason(val, impure_fns, dt_impure, env, check_taint))
+        }
+        ExprKind::Match { target, arms, .. } => {
+            expr_impure_c_reason(target, impure_fns, dt_impure, env, check_taint).or_else(|| {
+                arms.iter().find_map(|arm| {
+                    expr_impure_c_reason(&arm.body, impure_fns, dt_impure, env, check_taint)
+                        .or_else(|| drop_impure_c_reason(&arm.drops, impure_fns, env))
+                })
+            })
+        }
+        ExprKind::Switch {
+            target,
+            arms,
+            default,
+        } => expr_impure_c_reason(target, impure_fns, dt_impure, env, check_taint)
+            .or_else(|| {
+                arms.iter().find_map(|arm| {
+                    expr_impure_c_reason(&arm.body, impure_fns, dt_impure, env, check_taint)
+                })
+            })
+            .or_else(|| expr_impure_c_reason(default, impure_fns, dt_impure, env, check_taint)),
+        ExprKind::LetView { view, body, .. } => {
+            view_impure_c_reason(view, impure_fns, dt_impure, env, check_taint)
+                .or_else(|| expr_impure_c_reason(body, impure_fns, dt_impure, env, check_taint))
+        }
+        ExprKind::Handle { body, clauses } => {
+            expr_impure_c_reason(body, impure_fns, dt_impure, env, check_taint).or_else(|| {
+                clauses.iter().find_map(|c| {
+                    expr_impure_c_reason(&c.body, impure_fns, dt_impure, env, check_taint)
+                })
+            })
+        }
+        ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
+            expr_impure_c_reason(actor, impure_fns, dt_impure, env, check_taint).or_else(|| {
+                args.iter()
+                    .find_map(|a| expr_impure_c_reason(a, impure_fns, dt_impure, env, check_taint))
+            })
+        }
+        ExprKind::Var { .. }
+        | ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Unit
+        | ExprKind::Assert(_)
+        | ExprKind::SizeOf(_)
+        | ExprKind::LetElse { .. }
+        | ExprKind::Try(_)
+        | ExprKind::TryOr { .. }
+        | ExprKind::StaticRef { .. }
+        | ExprKind::TlsGet { .. } => None,
+    }
+}
+
+fn compute_impure_c_maps(
+    m: &ParsedModule,
+    env: &CheckEnv<'_>,
+) -> (HashMap<KRef, String>, HashMap<KRef, String>) {
+    let mut impure_fns: HashMap<KRef, String> = env.visible_may_impure_c_fns();
+
+    for (kr, im) in env.visible_imports_c() {
+        if !im.attrs.pure && !is_deterministic_runtime_symbol(&im.c_name) {
+            impure_fns.insert(*kr, im.c_name.clone());
+        }
+    }
+
+    let mut dt_impure: HashMap<KRef, String> = HashMap::new();
+
+    loop {
+        let mut changed = false;
+        for (tref, dt) in env.visible_dispatch_tables() {
+            if !dt_impure.contains_key(tref) {
+                for entry in &dt.entries {
+                    if let Some((ecr, _)) = env.lookup_fn(entry) {
+                        if let Some(reason) = impure_fns.get(&ecr) {
+                            dt_impure.insert(*tref, reason.clone());
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        for f in &m.fns {
+            let fref = KRef::qualified(&env.mod_path, &f.name);
+            if !impure_fns.contains_key(&fref) {
+                if let Some((reason, _)) =
+                    expr_impure_c_reason(&f.body, &impure_fns, &dt_impure, env, false)
+                {
+                    impure_fns.insert(fref, reason);
+                    changed = true;
+                }
+            }
+        }
+
+        for ex in &m.exports_c {
+            let eref = KRef::qualified(&env.mod_path, &ex.name);
+            if !impure_fns.contains_key(&eref) {
+                // `export-c` can discharge `#:taint` effects, so track those too so a
+                // `define-dst` test cannot smuggle non-determinism through an `export-c`.
+                if let Some((reason, _)) =
+                    expr_impure_c_reason(&ex.body, &impure_fns, &dt_impure, env, true)
+                {
+                    impure_fns.insert(eref, reason);
+                    changed = true;
+                }
+            }
+        }
+
+        if !changed {
+            break;
+        }
+    }
+
+    (impure_fns, dt_impure)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_expr_effects(
     e: &Expr,
@@ -581,6 +953,14 @@ fn check_expr_effects(
             }
         }
         if !effect_set_has(avail, eff) {
+            if let Some(tname) = pctx.deterministic_test {
+                if effect_is_taint(env, eff) {
+                    return Err(format!(
+                        "bedrock [effects]: {}: deterministic DST test `{}` cannot use non-deterministic `#:taint` effect `{}`; use a simulated handler instead",
+                        eloc, tname, eff.name
+                    ));
+                }
+            }
             if pctx.allow_taint_discharge && effect_is_taint(env, eff) {
                 return Ok(());
             }
@@ -2044,13 +2424,16 @@ pub fn check_effects_module(
     let fn_pctx = PolicyCtx {
         handled_in_fn: &empty_effs,
         allow_taint_discharge: false,
+        deterministic_test: None,
         policy,
     };
     let root_pctx = PolicyCtx {
         handled_in_fn: &empty_effs,
         allow_taint_discharge: true,
+        deterministic_test: None,
         policy,
     };
+    let (impure_fns, dt_impure) = compute_impure_c_maps(m, env);
 
     for f in &m.fns {
         let fref = KRef::qualified(&env.mod_path, &f.name);
@@ -2133,6 +2516,16 @@ pub fn check_effects_module(
             Some(p) => init_safe_lams(std::slice::from_ref(p)),
             None => empty_lams.clone(),
         };
+        let test_pctx = if t.deterministic {
+            PolicyCtx {
+                handled_in_fn: &empty_effs,
+                allow_taint_discharge: false,
+                deterministic_test: Some(&t.name),
+                policy,
+            }
+        } else {
+            root_pctx
+        };
         check_expr_effects(
             &t.body,
             &empty_effs,
@@ -2140,12 +2533,28 @@ pub fn check_effects_module(
             &safe_lams,
             &susp_fns,
             &dt_susp,
-            root_pctx,
+            test_pctx,
             env,
             "test",
             &t.name,
             &mut calls,
         )?;
+        if t.deterministic {
+            if let Some((reason, iloc)) =
+                expr_impure_c_reason(&t.body, &impure_fns, &dt_impure, env, true)
+            {
+                if let Some(taint_eff) = reason.strip_prefix("taint:") {
+                    return Err(format!(
+                        "bedrock [effects]: {}: deterministic DST test `{}` cannot use non-deterministic `#:taint` effect `{}`; use a simulated handler instead",
+                        iloc, t.name, taint_eff
+                    ));
+                }
+                return Err(format!(
+                    "bedrock [effects]: {}: deterministic DST test `{}` cannot call impure `import-c` `{}` (mark it `#:pure` or use a simulated handler instead)",
+                    iloc, t.name, reason
+                ));
+            }
+        }
     }
 
     for a in &m.actors {
@@ -2223,6 +2632,11 @@ pub fn check_effects_module(
         if actor_susp_fns.contains(&fref) {
             summary.may_actor_suspend_fns.insert(f.name.clone());
         }
+        if let Some(reason) = impure_fns.get(&fref) {
+            summary
+                .may_impure_c_fns
+                .insert(f.name.clone(), reason.clone());
+        }
     }
     for ex in &m.exports_c {
         let eref = KRef::qualified(&env.mod_path, &ex.name);
@@ -2233,6 +2647,11 @@ pub fn check_effects_module(
         }
         if actor_susp_fns.contains(&eref) {
             summary.may_actor_suspend_fns.insert(ex.name.clone());
+        }
+        if let Some(reason) = impure_fns.get(&eref) {
+            summary
+                .may_impure_c_fns
+                .insert(ex.name.clone(), reason.clone());
         }
     }
 
