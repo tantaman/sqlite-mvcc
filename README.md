@@ -1,3 +1,6 @@
+see https://kvistdb.org/
+
+
 # lang-maker
 
 A toolkit for defining languages that elaborate into one typed kernel (`#lang bedrock`), pass one trusted checker + Z3 `QF_BV` proof gate, run in a checked Racket reference model, and compile via **`bedrockc`** ([`compiler/`](compiler/) — a zero-dependency Rust compiler emitting Core IR + LLVM IR via `clang`) to standalone native object files or freestanding WebAssembly modules with C-ABI exports and no mandatory runtime. Alongside `#lang bedrock`, it includes `#lang bedrock/abi` for native imperative C-ABI modules with explicit pointers and manual ownership, `#lang actor` for native and simulated cooperative actors, and domain-specific languages under `db/`.
