@@ -242,6 +242,7 @@
 (define-const AUTH_DETACH      : i32 25)
 (define-const AUTH_FUNCTION    : i32 31)
 (define-const AUTH_RECURSIVE   : i32 33)
+(define-const AUTH_MVCC_BRANCH : i32 1000)
 
 ;; ============================================================================
 ;; C-Layout Stats & Callback Structs
@@ -486,6 +487,7 @@
             [out_stats : (Ptr DbDiffStats)]) -> i32)
 
 (import-c (db_worker_create_async [yield_quantum : u32] [fiber_stack_bytes : u64]) -> (Ptr u8))
+(import-c (db_worker_set_time_slice [w : (Ptr u8)] [slice_us : u64]) -> Unit)
 (import-c (db_worker_set_wake_cb [w : (Ptr u8)] [cb : (Ptr u8)] [ud : (Ptr u8)]) -> Unit)
 (import-c (db_worker_destroy [w : (Ptr u8)]) -> Unit)
 (import-c (db_worker_poll [w : (Ptr u8)] [timeout_ms : i32]) -> i32)
@@ -576,12 +578,25 @@
 ;; Native `#lang bedrock` SQL Authorizers (`CFn` + `cfn-ref`)
 ;; ============================================================================
 
-(define-fn (daemon-rw-authorizer-cb [_ctx : (Ptr u8)] [action : i32]
-                                    [_a1 : (Ptr u8)] [_a2 : (Ptr u8)]
-                                    [_dbn : (Ptr u8)] [_trig : (Ptr u8)]) -> i32
-  (if (or (= action AUTH_ATTACH) (= action AUTH_DETACH))
-      AUTH_DENY
-      DSQL_OK))
+;; What HTTP lets only an admin do to branches, as SQL. A read-write token may not.
+(define-fn (admin-only-cstr? [name : (Ptr u8)]) -> bool
+  (unsafe
+    (when (ptr-null? name) (return #f))
+    (let ([nlen (cstr-len-raw name)])
+      (when (= nlen 0) (return #f))
+      (let ([s (slice-from-raw-parts name nlen)])
+        (slice-match-ci s nlen
+          [("drop branch" "reset branch" "promote branch" "merge branch"
+            "drop snapshot" "branch_sweep") #t]
+          [else #f])))))
+
+(define-fn (use-branch-cstr? [name : (Ptr u8)]) -> bool
+  (unsafe
+    (when (ptr-null? name) (return #f))
+    (let ([nlen (cstr-len-raw name)])
+      (when (= nlen 0) (return #f))
+      (let ([s (slice-from-raw-parts name nlen)])
+        (slice-match-ci s nlen ["use branch" #t] [else #f])))))
 
 (define-fn (is-safe-ro-pragma-cstr? [name : (Ptr u8)] [arg : (Ptr u8)]) -> bool
   (unsafe
@@ -589,10 +604,15 @@
     (let ([nlen (cstr-len-raw name)])
       (when (= nlen 0) (return #f))
       (let ([s (slice-from-raw-parts name nlen)])
+        ;; Safe read-only introspection pragmas (note: `database_list` is excluded
+        ;; so remote non-admin tokens cannot inspect server file/URI topology).
         (when (slice-match-ci s nlen
-                [("table_info" "table_xinfo" "index_list" "foreign_key_list"
-                  "database_list" "mvcc_stats" "page_cache_stats"
-                  "integrity_check" "quick_check") #t]
+                [("table_info" "table_xinfo" "index_list" "index_info" "index_xinfo"
+                  "foreign_key_list" "foreign_key_check"
+                  "mvcc_stats" "page_cache_stats"
+                  "integrity_check" "quick_check"
+                  "fts_info" "vec_info" "branches" "snapshots"
+                  "table_list" "compile_options" "collation_list" "function_list") #t]
                 [else #f])
           (return #t))
         ;; Value-query pragmas allowed only when reading (arg == NULL or empty)
@@ -600,9 +620,48 @@
           (return #f))
         (slice-match-ci s nlen
           [("page_size" "encoding" "user_version" "journal_mode"
-            "synchronous" "foreign_keys" "cache_size" "busy_timeout"
-            "sync_ms" "max_stale_ms") #t]
+            "synchronous" "fullfsync" "foreign_keys" "defer_foreign_keys"
+            "cache_size" "busy_timeout" "sync_ms" "max_stale_ms"
+            "case_sensitive_like" "ignore_check_constraints"
+            "recursive_triggers" "temp_store" "query_only") #t]
           [else #f])))))
+
+;; Safe allowlist of pragmas for non-admin read-write tokens: read-only
+;; introspection/value queries (excluding `database_list`) plus harmless
+;; per-session / schema-metadata settings. Engine-wide mutating pragmas
+;; (`wal_checkpoint`, `synchronous`, `fullfsync`, `cache_size`, `shrink_memory`,
+;; `sync_ms`, `max_stale_ms`, `branch_sweep`, `journal_mode`, `page_size`,
+;; `fts_optimize`, `vec_compact`, `vec_rebuild`, `sync_remote`) are denied.
+(define-fn (is-safe-rw-pragma-cstr? [name : (Ptr u8)] [arg : (Ptr u8)]) -> bool
+  (when (is-safe-ro-pragma-cstr? name arg) (return #t))
+  (unsafe
+    (when (ptr-null? name) (return #f))
+    (let ([nlen (cstr-len-raw name)])
+      (when (= nlen 0) (return #f))
+      (let ([s (slice-from-raw-parts name nlen)])
+        (slice-match-ci s nlen
+          [("foreign_keys" "defer_foreign_keys" "busy_timeout"
+            "case_sensitive_like" "ignore_check_constraints"
+            "recursive_triggers" "temp_store" "query_only"
+            "user_version") #t]
+          [else #f])))))
+
+;; `USE BRANCH` moves everyone who shares the engine, and each request says its branch by itself.
+(define-fn (daemon-admin-authorizer-cb [_ctx : (Ptr u8)] [action : i32]
+                                       [a1 : (Ptr u8)] [_a2 : (Ptr u8)]
+                                       [_dbn : (Ptr u8)] [_trig : (Ptr u8)]) -> i32
+  (if (or (= action AUTH_ATTACH) (= action AUTH_DETACH)
+          (and (= action AUTH_MVCC_BRANCH) (use-branch-cstr? a1)))
+      AUTH_DENY
+      DSQL_OK))
+
+(define-fn (daemon-rw-authorizer-cb [ctx : (Ptr u8)] [action : i32]
+                                    [a1 : (Ptr u8)] [a2 : (Ptr u8)]
+                                    [dbn : (Ptr u8)] [trig : (Ptr u8)]) -> i32
+  (cond
+    [(and (= action AUTH_MVCC_BRANCH) (admin-only-cstr? a1)) AUTH_DENY]
+    [(= action AUTH_PRAGMA) (if (is-safe-rw-pragma-cstr? a1 a2) DSQL_OK AUTH_DENY)]
+    [else (daemon-admin-authorizer-cb ctx action a1 a2 dbn trig)]))
 
 (define-fn (daemon-ro-authorizer-cb [_ctx : (Ptr u8)] [action : i32]
                                     [a1 : (Ptr u8)] [a2 : (Ptr u8)]
@@ -1137,8 +1196,12 @@
 ;; Worker, Connection & Statement Operations
 ;; ============================================================================
 
-(define-fn (dsql-worker-create-async [yield-quantum : u32] [stack-bytes : u64]) -> DSqlWorker
-  (unsafe (DSqlWorker (db_worker_create_async yield-quantum stack-bytes))))
+(define-fn (dsql-worker-create-async [yield-quantum : u32] [stack-bytes : u64]
+                                     [time-slice-us : u64]) -> DSqlWorker
+  (unsafe
+    (let ([p (db_worker_create_async yield-quantum stack-bytes)])
+      (db_worker_set_time_slice p time-slice-us)
+      (DSqlWorker p))))
 
 (define-fn (dsql-worker-set-wake-raw! [w : (Ref DSqlWorker)] [cb-u64 : u64] [ctx-u64 : u64]) -> Unit
   (unsafe
@@ -1184,14 +1247,17 @@
     (when (!= raw-db 0)
       (sqlite3_interrupt (int-to-ptr u8 raw-db)))))
 
-(define-fn (dsql-conn-install-authorizer! [c : (Ref DSqlConn)] [readonly? : bool]) -> Unit
+(define-fn (dsql-conn-install-authorizer! [c : (Ref DSqlConn)] [readonly? : bool] [admin? : bool]) -> Unit
   (unsafe
     (let ([p (field c ptr)])
       (unless (ptr-null? p)
         (let ([raw (db_conn_sqlite3 p)])
           (unless (ptr-null? raw)
             (let ([_rc (sqlite3_set_authorizer raw
-                         (if readonly? (cfn-ref daemon-ro-authorizer-cb) (cfn-ref daemon-rw-authorizer-cb))
+                         (cond
+                           [readonly? (cfn-ref daemon-ro-authorizer-cb)]
+                           [admin?    (cfn-ref daemon-admin-authorizer-cb)]
+                           [else      (cfn-ref daemon-rw-authorizer-cb)])
                          (null-ptr u8))])
               (void))))))))
 

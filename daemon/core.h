@@ -114,6 +114,7 @@ typedef struct DaemonConfig {
     /* MVCC & resource guardrails */
     uint64_t idle_tx_ms;
     uint64_t stmt_timeout_ms;
+    uint64_t time_slice_us;         /* a statement pauses for others after this; 0 = never */
     uint64_t max_snapshot_lag;
     uint32_t max_conns;
     uint32_t max_sessions;

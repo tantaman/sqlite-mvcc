@@ -407,12 +407,12 @@ curl -s http://127.0.0.1:8080/v1/dbs/app/pipeline \
               </tr>
             </thead>
             <tbody>
-              <tr><td>600a</td><td>1T point lookups</td><td class="num">1,304,324 /s</td><td class="num">8,217,562 /s</td><td class="num">6.30&times;</td></tr>
-              <tr><td>600c</td><td>4T point lookups</td><td class="num">1,266,018 /s</td><td class="num">7,620,970 /s</td><td class="num">6.02&times;</td></tr>
-              <tr><td>610c</td><td>4T 100-row range scans</td><td class="num">588,316 /s</td><td class="num">2,147,440 /s</td><td class="num">3.65&times;</td></tr>
-              <tr><td>620</td><td>4 readers + 1 writer (reads)</td><td class="num">318,303 /s</td><td class="num">12,152,910 /s</td><td class="num">38.18&times;</td></tr>
-              <tr><td>620</td><td>4 readers + 1 writer (commits)</td><td class="num">41,301 /s</td><td class="num">133,234 /s</td><td class="num">3.23&times;</td></tr>
-              <tr><td>630c</td><td>8T disjoint writers</td><td class="num">120,664 /s</td><td class="num">197,044 /s</td><td class="num">1.63&times;</td></tr>
+              <tr><td>600a</td><td>1T point lookups</td><td class="num">1,294,753 /s</td><td class="num">8,606,781 /s</td><td class="num">6.65&times;</td></tr>
+              <tr><td>600c</td><td>4T point lookups</td><td class="num">1,243,074 /s</td><td class="num">29,726,256 /s</td><td class="num">23.91&times;</td></tr>
+              <tr><td>610c</td><td>4T 100-row range scans</td><td class="num">584,865 /s</td><td class="num">2,984,110 /s</td><td class="num">5.10&times;</td></tr>
+              <tr><td>620</td><td>4 readers + 1 writer (reads)</td><td class="num">321,106 /s</td><td class="num">29,476,318 /s</td><td class="num">91.80&times;</td></tr>
+              <tr><td>620</td><td>4 readers + 1 writer (commits)</td><td class="num">40,216 /s</td><td class="num">161,724 /s</td><td class="num">4.02&times;</td></tr>
+              <tr><td>630c</td><td>8T disjoint writers</td><td class="num">123,077 /s</td><td class="num">206,318 /s</td><td class="num">1.68&times;</td></tr>
             </tbody>
           </table>
         </div>
@@ -430,20 +430,20 @@ curl -s http://127.0.0.1:8080/v1/dbs/app/pipeline \
               </tr>
             </thead>
             <tbody>
-              <tr><td>25</td><td>main (30 tests)</td><td class="num">259 ms</td><td class="num">196 ms</td><td class="num">1.32&times;</td></tr>
-              <tr><td>100</td><td>main (30 tests)</td><td class="num">1,555 ms</td><td class="num">917 ms</td><td class="num">1.70&times;</td></tr>
-              <tr><td>100</td><td>cte (4 tests)</td><td class="num">617 ms</td><td class="num">282 ms</td><td class="num">2.19&times;</td></tr>
-              <tr><td>100</td><td>fp (6 tests)</td><td class="num">941 ms</td><td class="num">400 ms</td><td class="num">2.35&times;</td></tr>
-              <tr><td>100</td><td>parsenumber (4 tests)</td><td class="num">31 ms</td><td class="num">12 ms</td><td class="num">2.58&times;</td></tr>
-              <tr><td>250</td><td>main (30 tests)</td><td class="num">6,347 ms</td><td class="num">3,464 ms</td><td class="num">1.83&times;</td></tr>
-              <tr><td>250</td><td>cte (4 tests)</td><td class="num">2,353 ms</td><td class="num">1,041 ms</td><td class="num">2.26&times;</td></tr>
-              <tr><td>250</td><td>fp (6 tests)</td><td class="num">2,986 ms</td><td class="num">1,538 ms</td><td class="num">1.94&times;</td></tr>
+              <tr><td>25</td><td>main (30 tests)</td><td class="num">268 ms</td><td class="num">169 ms</td><td class="num">1.59&times;</td></tr>
+              <tr><td>100</td><td>main (30 tests)</td><td class="num">1,609 ms</td><td class="num">813 ms</td><td class="num">1.98&times;</td></tr>
+              <tr><td>100</td><td>cte (4 tests)</td><td class="num">632 ms</td><td class="num">277 ms</td><td class="num">2.28&times;</td></tr>
+              <tr><td>100</td><td>fp (6 tests)</td><td class="num">961 ms</td><td class="num">401 ms</td><td class="num">2.40&times;</td></tr>
+              <tr><td>100</td><td>parsenumber (4 tests)</td><td class="num">32 ms</td><td class="num">7 ms</td><td class="num">4.57&times;</td></tr>
+              <tr><td>250</td><td>main (30 tests)</td><td class="num">6,437 ms</td><td class="num">3,007 ms</td><td class="num">2.14&times;</td></tr>
+              <tr><td>250</td><td>cte (4 tests)</td><td class="num">2,357 ms</td><td class="num">881 ms</td><td class="num">2.68&times;</td></tr>
+              <tr><td>250</td><td>fp (6 tests)</td><td class="num">3,014 ms</td><td class="num">1,480 ms</td><td class="num">2.04&times;</td></tr>
             </tbody>
           </table>
         </div>
 
         <p class="note">
-          At size 100, <strong>Kvist</strong> won 41/44 timed workloads and tied 3. Stock SQLite led on a few individual tests at sizes 25 and 250: 4-way join at size 250 (572 ms vs 967 ms), indexed deletes at size 25 (8 ms vs 15 ms), and fp indexed range queries at size 250 (489 ms vs 498 ms). Reproduce with:
+          At size 100, <strong>Kvist</strong> won 42/44 timed workloads, tied 1 (test 260, 1 ms), and trailed by 1 ms on 1 (test 210, 2 ms vs 1 ms). Stock SQLite led on a few individual tests at sizes 25 and 250: 4-way join at size 250 (595 ms vs 821 ms), adding/querying the added column at size 250 (3 ms vs 4 ms each), and indexed numeric range queries at size 25 (160: 3 ms vs 4 ms). Reproduce with:
         </p>
         <div class="code-block">
           <button type="button" class="copy-btn" data-copy-block>copy</button>

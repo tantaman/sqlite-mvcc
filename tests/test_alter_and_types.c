@@ -1201,6 +1201,63 @@ static void test_array_type(void) {
         "SELECT c.v FROM unnest(ARRAY[ARRAY[1, 2], ARRAY[3, 4]]) AS r(arr), unnest(r.arr) AS c(v) ORDER BY c.v",
         "1;2;3;4");
 
+    /* json_each(): every kind of value and key, one value by itself, NULL, a parameter, and in a condition */
+    CHECK_ROWS(db, "SELECT key, value, type, atom, fullkey, path FROM json_each('[1, 2.5, \"a\\u00e9\", null, true, false, [1, 2], {\"a\" : 1}]')",
+               "0,1,integer,1,$[0],$;1,2.5,real,2.5,$[1],$;2,a\xc3\xa9,text,a\xc3\xa9,$[2],$;3,NULL,null,NULL,$[3],$;"
+               "4,1,true,1,$[4],$;5,0,false,0,$[5],$;6,[1,2],array,NULL,$[6],$;7,{\"a\":1},object,NULL,$[7],$");
+    CHECK_ROWS(db, "SELECT key, value, fullkey FROM json_each('{\"a\":1,\"b c\":[2],\"d\\\"e\":3,\"\":4,\"9x\":5,\"x9\":1,\"a_b\":2}')",
+               "a,1,$.a;b c,[2],$.\"b c\";d\"e,3,$.\"d\\\"e\";,4,$.\"\";9x,5,$.\"9x\";x9,1,$.x9;a_b,2,$.\"a_b\"");
+    CHECK_ROWS(db, "SELECT key, value, type, parent, fullkey FROM json_each('\"q\"')", "NULL,q,text,NULL,$");
+    CHECK_ROWS(db, "SELECT count(*) FROM json_each(NULL)", "0");
+    CHECK_ROWS(db, "SELECT count(*) FROM json_each('[]')", "0");
+    CHECK_ROWS(db, "SELECT e.value, count(DISTINCT e.id) FROM json_each(jsonb('[3, 3, 4]')) AS e GROUP BY e.value ORDER BY 1", "3,2;4,1");
+    CHECK_ROWS(db, "SELECT id FROM posts WHERE id IN (SELECT value FROM json_each('[3, 1, 99]')) ORDER BY id", "1;3");
+    CHECK_ROWS(db, "SELECT p.id, j.key FROM posts p JOIN json_each('[2, 1]') AS j ON j.value = p.id ORDER BY p.id", "1,1;2,0");
+    /* One that takes its document from the row outside is read anew for each row */
+    CHECK_ROWS(db, "WITH d(id, doc) AS (VALUES (1, '[1,2]'), (2, '[3]'), (3, '[]')) "
+                   "SELECT id, (SELECT count(*) FROM json_each(d.doc)), EXISTS (SELECT 1 FROM json_each(d.doc) WHERE value = 3), 1 IN (SELECT value FROM json_each(d.doc)) "
+                   "FROM d ORDER BY id", "1,2,0,1;2,1,1,0;3,0,0,0");
+    CHECK_ROWS(db, "SELECT id, 2 IN (SELECT value + posts.id FROM json_each('[1]')) FROM posts WHERE id < 3 ORDER BY id", "1,1;2,0");
+    CHECK_ROWS(db, "SELECT id FROM posts WHERE id IN (SELECT value FROM json_each('[1, 2, 3]') WHERE key = posts.id) ORDER BY id", "");
+    CHECK_ROWS(db, "SELECT id FROM posts WHERE EXISTS (SELECT 1 FROM json_each('[1, 3]') AS j WHERE j.value = posts.id) ORDER BY id", "1;3");
+    CHECK_ERR(db, "SELECT * FROM json_each('[1,')", SQLITE_ERROR, "malformed JSON");
+    CHECK_ERR(db, "SELECT * FROM json_each(X'5b315d')", SQLITE_ERROR, "malformed JSON");
+    CHECK_ERR(db, "SELECT * FROM json_each(X'deadbeef')", SQLITE_ERROR, "malformed JSON");
+    CHECK_ERR(db, "SELECT * FROM json_each('[1]', '$', 2)", SQLITE_ERROR, "1 argument");
+
+    /* Correlated EXISTS over a rich-type CTE must preserve rich subtypes (ENUM/UUID/JSONB/BOOLEAN) */
+    CHECK_OK(db,
+        "CREATE TYPE exists_enum AS ENUM ('low', 'high');"
+        "CREATE TABLE ex_rich(id INT PRIMARY KEY, e exists_enum, u UUID, b BOOLEAN, j JSONB);"
+        "INSERT INTO ex_rich VALUES "
+        "(1, 'low',  '550e8400-e29b-41d4-a716-446655440001', true,  '{\"k\":1}'),"
+        "(2, 'high', '550e8400-e29b-41d4-a716-446655440002', false, '{\"k\":2}');",
+        "create ex_rich table");
+    CHECK_ROWS(db,
+        "WITH c AS (SELECT e, u, b, j FROM ex_rich WHERE id = 2) "
+        "SELECT id FROM ex_rich r WHERE EXISTS (SELECT 1 FROM c WHERE c.e = r.e)", "2");
+    CHECK_ROWS(db,
+        "WITH c AS (SELECT e, u, b, j FROM ex_rich WHERE id = 1) "
+        "SELECT id FROM ex_rich r WHERE EXISTS (SELECT 1 FROM c WHERE c.u = r.u)", "1");
+    CHECK_ROWS(db,
+        "WITH c AS (SELECT e, u, b, j FROM ex_rich WHERE id = 1) "
+        "SELECT id FROM ex_rich r WHERE EXISTS (SELECT 1 FROM c WHERE c.b = r.b)", "1");
+    CHECK_ROWS(db,
+        "WITH c AS (SELECT e, u, b, j FROM ex_rich WHERE id = 2) "
+        "SELECT id FROM ex_rich r WHERE EXISTS (SELECT 1 FROM c WHERE c.j = r.j)", "2");
+    sqlite3_stmt *each = NULL;
+    CHECK(sqlite3_prepare_v2(db, "SELECT count(*), min(id) FROM posts WHERE id IN (SELECT value FROM json_each(?1))", -1, &each, NULL) == SQLITE_OK,
+          "prepare json_each with a parameter");
+    const char *lists[] = {"[2,3]", "[]", "[4]"};
+    const int counts[] = {2, 0, 1}, firsts[] = {2, 0, 4};
+    for (int i = 0; i < 3; i++) {
+        sqlite3_bind_text(each, 1, lists[i], -1, SQLITE_STATIC);
+        CHECK(sqlite3_step(each) == SQLITE_ROW && sqlite3_column_int(each, 0) == counts[i] && sqlite3_column_int(each, 1) == firsts[i],
+              "json_each reads the parameter anew each time");
+        sqlite3_reset(each);
+    }
+    sqlite3_finalize(each);
+
     /* 8. ALTER TYPE & DROP TYPE with ENUM[] columns */
     CHECK_OK(db, "ALTER TYPE tag_kind RENAME VALUE 'docs' TO 'documentation';", "rename enum value inside tag_kind[]");
     CHECK_ROWS(db, "SELECT kinds, enum_ordinal(kinds[1]) FROM posts WHERE id = 1",

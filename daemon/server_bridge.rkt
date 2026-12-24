@@ -12,6 +12,7 @@
 
 (require bedrock/std/bytes-sugar
          "../sqlite/common/bytes.rkt"
+         "../sqlite/s3/s3-crypto.rkt"
          "baton.rkt"
          "http.rkt"
          "json.rkt"
@@ -48,6 +49,13 @@
 ;; 1. Configuration Builder
 ;; ============================================================================
 
+(export-c (daemon_br_sha256 [data : (Ref (Slice u8 len))] [len : u64]
+                            [out : (Mut (Slice u8 outlen))] [outlen : u64]) -> Unit
+  (when (>= outlen 32)
+    (let ([ctx (s3-sha256-ctx-new)])
+      (s3-sha256-update! ctx data len)
+      (s3-sha256-final-into! ctx out outlen))))
+
 (export-c (daemon_br_cfg_new) -> (Box DaemonCoreCfg)
   (box-new (daemon-core-cfg-default)))
 
@@ -82,7 +90,7 @@
 ;;   13=idle_tx_ms, 14=stmt_timeout_ms, 15=max_snapshot_lag, 16=engine_idle_ms,
 ;;   17=max_header_bytes, 18=max_body_bytes, 19=max_rows_per_stmt,
 ;;   20=max_response_bytes, 21=checkpoint_interval_ms, 22=sweep_interval_ms,
-;;   23=raft_enabled, 24=raft_id, 25=raft_no_forward, 26=raft_ptr
+;;   23=raft_enabled, 24=raft_id, 25=raft_no_forward, 26=raft_ptr, 27=time_slice_us
 (export-c (daemon_br_cfg_set_u64 [cfg : (Mut DaemonCoreCfg)] [field_id : i32] [val : u64]) -> Unit
   (switch field_id
     [0  (set-field! cfg storage-mode (trunc i32 val))]
@@ -112,6 +120,7 @@
     [24 (set-field! cfg raft-id val)]
     [25 (set-field! cfg raft-no-forward? (!= val 0))]
     [26 (set-field! cfg raft-ptr val)]
+    [27 (set-field! cfg time-slice-us val)]
     [else (void)]))
 
 ;; ============================================================================
@@ -439,7 +448,7 @@
        (let ([empty-pp (daemon-parse-pipeline-json (bytes-empty))]
              [bi (BatonInfo 0 0 0 0 0 0 0 0)])
          (box-new (DaemonTask 0 0 -1 0 0 empty-pp (bytes-empty) 0 (bytes-empty)
-                              #f #f #f bi
+                              #f #f #f #f bi
                               CONSISTENCY_DEFAULT 0 #f #f #f #f #f
                               #f 0 #f 0 0 0 0 #f #f #f 0 0
                               (bytes-empty) 0 0 0 #f #f #f #f #f #t

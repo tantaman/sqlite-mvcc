@@ -207,20 +207,44 @@
   (let ([v (printf-decimal a 102 p #t)])
     (from-pair (field v sig) (- (+ (field v exp10) 1) (field v digits)))))
 
+(define-fn (decimal-round-mid [a : f64] [p : u64]) -> f64
+  #:inline never
+  ;; Away from `.5` ties with exact `10^p` (p <= 15) and `a * 10^p < 2^40`
+  ;; (max product error <= 2^-13 < 0.001), `m / 10^p` is exact IEEE-754
+  ;; correctly rounded division; ties fall back to `round-fraction`.
+  (if (<= p 15)
+      (let* ([scale (small-pow10 (trunc i32 p))]
+             [scaled (f* a scale)])
+        (if (f< scaled 1099511627776.0)
+            (let* ([lo (f64->i64 scaled)]
+                   [frac (f- scaled (i64->f64 lo))])
+              (cond
+                [(f< frac 0.499) (f/ (i64->f64 lo) scale)]
+                [(f> frac 0.501) (f/ (i64->f64 (+ lo 1)) scale)]
+                [else (round-fraction a (trunc i32 p))]))
+            (round-fraction a (trunc i32 p))))
+      (round-fraction a (trunc i32 p))))
+
 (define-fn (decimal-round [x : f64] [digits : i64]) -> f64
   #:inline always
-  (let ([a (bits->f64 (bitand (f64->bits x) #x7fffffffffffffff))])
-    (cond
-      ;; Values >= 2^52 in magnitude are already integral. Leave NaNs alone.
-      [(not (f< a 4503599627370496.0)) x]
-      [(<= digits 0) (i64->f64 (f64->i64 (f+ x (if (f< x 0.0) -0.5 0.5))))]
-      [else
-       ;; 0.5 * 16^-p is an exact lower bound for 0.5 * 10^-p. Below it
-       ;; the answer is zero. Decimal ties still take the full path.
-       (let* ([p : u64 (if (> digits 30) 30 (zext u64 digits))]
-              [tiny (bits->f64 (shl (- 1022 (* 4 p)) 52))]
-              [r (if (f< a tiny) 0.0 (round-fraction a (trunc i32 p)))])
-         (if (f< x 0.0) (fneg r) r))])))
+  (let* ([bits (f64->bits x)]
+         [abits (bitand bits #x7fffffffffffffff)])
+    (if (<= digits 0)
+        ;; Values >= 2^52 in magnitude are already integral. Leave NaNs/Infs alone.
+        (if (< abits #x4330000000000000)
+            (i64->f64 (f64->i64 (f+ x (if (f< x 0.0) -0.5 0.5))))
+            x)
+        ;; 0.5 * 16^-p is an exact lower bound for 0.5 * 10^-p; >= 2^52 is
+        ;; already integral and NaN/Inf have abits >= #x7ff0000000000000.
+        ;; Test `tiny <= |x| < 2^52` in one unsigned range check so extreme
+        ;; random exponents stay branch-predictable and select branchlessly.
+        (let* ([p : u64 (if (> digits 30) 30 (zext u64 digits))]
+               [tiny-bits (shl (- 1022 (* 4 p)) 52)])
+          (if (< (- abits tiny-bits) (- #x4330000000000000 tiny-bits))
+              (let ([r (decimal-round-mid (bits->f64 abits) p)])
+                (bits->f64 (bitor (f64->bits r) (bitand bits #x8000000000000000))))
+              (let ([zbits (if (= abits 0) 0 (bitand bits #x8000000000000000))])
+                (bits->f64 (if (< abits tiny-bits) zbits bits))))))))
 
 ;; Text input. No temporary NUL terminator: SQL input can be a slice
 ;; embedded in a larger page, and a numeric prefix can be arbitrarily long.

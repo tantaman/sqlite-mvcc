@@ -2127,11 +2127,16 @@
              #f
              (let-view ([pa (slice-at xs i)] [pb (slice-at xs j)])
                (let-view ([sa (shared-deref (field pa sdb))] [sb (shared-deref (field pb sdb))])
-                 (let ([cmp (with-view ([ca sa -> canon-path] [cb sb -> canon-path])
-                              (rt-cstr-lex-less? ca cb))])
-                   (if (!= cmp 0)
-                       (< cmp 0)
-                       (< (field sa id) (field sb id))))))))]
+                 (let ([oa (field sa is-object)] [ob (field sb is-object)])
+                   (cond
+                     [(and oa (not ob)) #t]
+                     [(and (not oa) ob) #f]
+                     [else
+                      (let ([cmp (with-view ([ca sa -> canon-path] [cb sb -> canon-path])
+                                   (rt-cstr-lex-less? ca cb))])
+                        (if (!= cmp 0)
+                            (< cmp 0)
+                            (< (field sa id) (field sb id))))]))))))]
       [(CommitLockSlot idx has-ddl lock?)
        (let-view ([(xs xn) (vec-slice slots)])
          (when (< idx xn)

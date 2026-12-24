@@ -470,6 +470,7 @@
 
 (define-fn (safe-lex-hex-blob! [s : (Ref (Slice u8 n))] [n : u64] [s0 : u64]
                                [pos : (Mut u64)] [slab : (Mut Bytes)] [out : (Mut SafeTok)]) -> Unit
+  #:inline never
   #:requires (and (<= s0 n) (>= (- n s0) 2))
   (let ([slab0 (bytes-len slab)])
     (var [hi : i32 -1])
@@ -506,6 +507,7 @@
 (define-fn (safe-lex-quoted! [s : (Ref (Slice u8 n))] [n : u64] [s0 : u64]
                              [close-c : u8] [allow-double? : bool] [ok-kind : i32] [is-quoted : u8]
                              [pos : (Mut u64)] [slab : (Mut Bytes)] [out : (Mut SafeTok)]) -> Unit
+  #:inline never
   #:requires (< s0 n)
   ;; Fast path: scan to first `close-c`; if not doubled, return zero-copy SQL slice!
   (let ([content-start (+! s0 1)])
@@ -560,6 +562,7 @@
 
 (define-fn (safe-lex-param! [s : (Ref (Slice u8 n))] [n : u64] [s0 : u64] [c : u8]
                             [pos : (Mut u64)] [out : (Mut SafeTok)]) -> Unit
+  #:inline never
   #:requires (< s0 n)
   (if (= c 63)
       (loop ([p : u64 (+! s0 1)]) #:invariant (and (>= p s0) (<= p n))
@@ -720,44 +723,8 @@
     (when (>= pos0 n)
       (return))
     (let ([c (slice-ref s pos0)])
-      ;; 1. Hex blob literal: X'...' or x'...'
-      (when (and (or (= c 88) (= c 120))
-                 (> (- n pos0) 1)
-                 (= (slice-ref s (+! pos0 1)) 39))
-        (safe-lex-hex-blob! s n pos0 pos slab out)
-        (return))
-      ;; 2. String literal '...' with '' escape
-      (when (= c 39)
-        (safe-lex-quoted! s n pos0 39 #t TOK_STRING 0 pos slab out)
-        (return))
-      ;; 2b. Empty array brackets `[]` (never a valid SQLite bracketed identifier)
-      (when (and (= c 91) (> (- n pos0) 1) (= (slice-ref s (+! pos0 1)) 93))
-        (mut-set! pos (+! pos0 2))
-        (set-field! out len 2)
-        (set-field! out text-off pos0)
-        (set-field! out text-len 2)
-        (set-field! out kind TOK_ARRAY_BRACKETS)
-        (return))
-      ;; 3. Quoted identifier: "...", `...`, [...] (no ]] escape for [...])
-      (when (or (= c 34) (= c 96) (= c 91))
-        (let ([close-c (if (= c 91) (trunc u8 93) c)])
-          (safe-lex-quoted! s n pos0 close-c (!= c 91) TOK_IDENT 1 pos slab out)
-          (return)))
-      ;; 4a. Containment operator `@>` (distinct from `@param` because `>` is not an ident char)
-      (when (and (= c 64) (> (- n pos0) 1) (= (slice-ref s (+! pos0 1)) 62))
-        (mut-set! pos (+! pos0 2))
-        (set-field! out len 2)
-        (set-field! out text-off pos0)
-        (set-field! out text-len 2)
-        (set-field! out kind TOK_AT_GT)
-        (return))
-      ;; 4. Bind parameters: ?, ?NNN, :name, @name, $name
-      (when (or (= c 63) (= c 58) (= c 64) (= c 36))
-        (safe-lex-param! s n pos0 c pos out)
-        (return))
-      ;; 5. Number literal (delegated directly to safe decimal-lex-number!)
-      (when (or (ascii-digit? c)
-                (and (= c 46) (> (- n pos0) 1) (ascii-digit? (slice-ref s (+! pos0 1)))))
+      ;; Fast path 1: Number literal starting with a digit (0..9)
+      (when (ascii-digit? c)
         (let* ([rem (- n pos0)]
                [is-int
                 (let-view ([sub (sub-slice s pos0 rem)])
@@ -772,11 +739,70 @@
             (set-field! out text-len nlen)
             (mut-set! pos (+ pos0 nlen))
             (return))))
-      ;; 6. Identifier or keyword
+      ;; Fast path 2: Common single-byte delimiters `,`, `;`, `(`, `)`
+      (when (or (= c 44) (= c 59) (= c 40) (= c 41))
+        (mut-set! pos (+! pos0 1))
+        (set-field! out len 1)
+        (set-field! out text-off pos0)
+        (set-field! out text-len 1)
+        (set-field! out kind
+          (cond [(= c 44) TOK_COMMA] [(= c 59) TOK_SEMI] [(= c 40) TOK_LPAREN] [else TOK_RPAREN]))
+        (return))
+      ;; Fast path 3: Identifier or keyword (except hex blob literal X'...' / x'...')
       (when (or (ascii-alpha? c) (= c 95) (>= c 128))
+        (when (unlikely (and (or (= c 88) (= c 120))
+                             (> (- n pos0) 1)
+                             (= (slice-ref s (+! pos0 1)) 39)))
+          (safe-lex-hex-blob! s n pos0 pos slab out)
+          (return))
         (safe-lex-ident-or-kw! s n pos0 pos out)
         (return))
-      ;; 7. Two-char & single-char operators
+      ;; String literal '...' with '' escape
+      (when (= c 39)
+        (safe-lex-quoted! s n pos0 39 #t TOK_STRING 0 pos slab out)
+        (return))
+      ;; Empty array brackets `[]` (never a valid SQLite bracketed identifier)
+      (when (and (= c 91) (> (- n pos0) 1) (= (slice-ref s (+! pos0 1)) 93))
+        (mut-set! pos (+! pos0 2))
+        (set-field! out len 2)
+        (set-field! out text-off pos0)
+        (set-field! out text-len 2)
+        (set-field! out kind TOK_ARRAY_BRACKETS)
+        (return))
+      ;; Quoted identifier: "...", `...`, [...] (no ]] escape for [...])
+      (when (or (= c 34) (= c 96) (= c 91))
+        (let ([close-c (if (= c 91) (trunc u8 93) c)])
+          (safe-lex-quoted! s n pos0 close-c (!= c 91) TOK_IDENT 1 pos slab out)
+          (return)))
+      ;; Containment operator `@>` (distinct from `@param` because `>` is not an ident char)
+      (when (and (= c 64) (> (- n pos0) 1) (= (slice-ref s (+! pos0 1)) 62))
+        (mut-set! pos (+! pos0 2))
+        (set-field! out len 2)
+        (set-field! out text-off pos0)
+        (set-field! out text-len 2)
+        (set-field! out kind TOK_AT_GT)
+        (return))
+      ;; Bind parameters: ?, ?NNN, :name, @name, $name
+      (when (or (= c 63) (= c 58) (= c 64) (= c 36))
+        (safe-lex-param! s n pos0 c pos out)
+        (return))
+      ;; Leading-dot float literal: .123
+      (when (and (= c 46) (> (- n pos0) 1) (ascii-digit? (slice-ref s (+! pos0 1))))
+        (let* ([rem (- n pos0)]
+               [is-int
+                (let-view ([sub (sub-slice s pos0 rem)])
+                  (let-view #:mut ([olen (field out len)]
+                                   [oiv  (field out ival)]
+                                   [ofv  (field out fval)])
+                    (decimal-lex-number! sub rem olen oiv ofv)))])
+          (let ([nlen (min (field out len) rem)])
+            (set-field! out kind (if (!= is-int 0) TOK_INT TOK_FLOAT))
+            (set-field! out len nlen)
+            (set-field! out text-off pos0)
+            (set-field! out text-len nlen)
+            (mut-set! pos (+ pos0 nlen))
+            (return))))
+      ;; Two-char & single-char operators
       (safe-lex-operator! s n pos0 c pos out))))
 
 ;; sqlite3_complete only needs statement boundaries. It accepts invalid

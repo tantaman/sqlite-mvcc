@@ -7,7 +7,7 @@
   (unsafe none)
   (effects (allow
     EmitKvSpan EmitValSpan IndexCorrupt IndexInterrupt KEmitKeySpan KEmitKvSpan KEmitValSpan
-    SqlAggInterrupt SqlCollate TableNotFound))
+    SqlAggInterrupt SqlCheckInterrupt SqlCollate TableNotFound))
   (import-c none)
   (exports
     (from "sql-catalog.rkt"
@@ -51,11 +51,12 @@
     sql-range-agg-match? sql-range-agg-open sql-range-agg-prepare!)
   (entry "sql-aggregate-product.rkt"
     SqlProduct sql-product-new sql-product-bind! sql-product-value! sql-engine-product!
-    sql-tx-product!)
+    sql-engine-product-obj! sql-tx-product!)
   (entry "sql-aggregate-scan.rkt"
     SqlColumn sql-engine-column! sql-engine-column-nonobj! sql-tx-column! sql-engine-kcolumn!
     sql-engine-kcolumn-nonobj! sql-tx-kcolumn! sql-engine-point! sql-tx-point!
-    sql-engine-records! sql-tx-records! sql-engine-range! sql-tx-range! sql-engine-keys!
+    sql-engine-records! sql-engine-records-obj! sql-tx-records! sql-engine-range!
+    sql-engine-range-obj! sql-tx-range! sql-engine-keys! sql-engine-keys-obj!
     sql-tx-keys! SqlCountPlan sql-count-plan! sql-count-index! sql-engine-count sql-tx-count
     SqlLooseProjection sql-loose-item! sql-loose-column? sql-skip-literal! sql-skip-rows!
     SqlSkipSpec SqlSkip SqlSkipIndex sql-skip-new sql-skip-default! sql-skip-index!
@@ -133,7 +134,7 @@
     index-key-rowid! index-key-ff9! index-key-push! index-key-copy-span!
     index-key-append-prefix! index-key-compare index-key-bytes)
   (entry "sql-order.rkt"
-    SqlOrder sql-order-new sql-order-rule! sql-order-key! sql-order-key-sub! sql-order!
+    SqlOrder SqlCheckInterrupt sql-order-new sql-order-rule! sql-order-key! sql-order-key-sub! sql-order!
     sql-order-output! sql-order-input! sql-order-column sql-order-coll sql-order-keep!
     sql-order-trim! OrderBinding sql-order-row-width SqlOrderMoves SqlRowSwap sql-order-moves
     sql-order-source sql-order-next! sql-window-order! sql-order-project!)
@@ -147,6 +148,7 @@
   (entry "sql-plan-expr.rkt"
     SqlProjected sql-projected-name sql-name=? sql-column? sql-column-index sql-rowid-name?
     sql-integer? sql-explicit-collation sql-keeps-collation? uncollated PlanHoisted PlanOuter PlanColumn
+    ScanTerm sql-walk-terms! sql-exists-terms! SqlLink sql-exists-link!
     sql-source-available? sql-inner-column? sql-scan-constant? sql-unhoisted?
     sql-expression-mask! sql-projected-order? sql-expr-same-group-ref? sql-expr-struct-eq?
     sql-expr-only-refs-table? CorrResolveFrom CorrTableHasCol sql-select-is-correlated?)
@@ -154,7 +156,7 @@
     SqlIndexColumn sql-column-lossless? sql-index-coverage sql-index-coverage-pk
     sql-plan-add-column! sql-plan-add-column-sub!)
   (entry "sql-plan.rkt"
-    SqlPlan sql-plan-new sql-plan-resolve! sql-plan-expr! sql-plan-retry! sql-plan-order-col!
+    SqlPlan sql-plan-know-value! sql-plan-know-set! sql-plan-known! sql-plan-new sql-plan-resolve! sql-plan-expr! sql-plan-retry! sql-plan-order-col!
     sql-plan-table! sql-plan-clustered! sql-plan-index! sql-plan-empty! sql-plan-point!
     sql-plan-scan! sql-plan-seek! sql-plan-probes! sql-plan-loose! sql-plan-values!
     sql-plan-value! sql-plan-values-rows! sql-plan-filter! sql-plan-remap! sql-plan-output!
@@ -166,7 +168,7 @@
     sql-plan-set-top-single-col-schema! sql-plan-set-top-cols-copy! sql-plan-take-top-schema!)
   (entry "sql-prepare.rkt"
     SqlStatementInfo sql-parameter-index SqlAuthorize SqlTempView sql-authorize SqlPrepared
-    sql-prepare! sql-prepare-expression! sql-prepare-select! sql-prepare-table!)
+    sql-prepare! sql-prepare-ex! sql-prepare-expression! sql-prepare-select! sql-prepare-table!)
   (entry "sql-queue.rkt"
     (opaque SqlQueue) sql-queue-new sql-queue-rule! sql-queue-key! sql-queue-len
     sql-queue-push! sql-queue-pop!)

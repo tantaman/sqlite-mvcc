@@ -114,7 +114,7 @@
   rt-idx-plan-empty
   RtEvalScopeFrame
   RtAggBinding
-  RtCteFrame
+  RtCteFrame rt-cte-frame-drop!
   RtTrigTxSlot
   RtViewStackEntry
   RtExecEnv
@@ -352,6 +352,7 @@
   [ddl-state             : (Mutex RtDdlState)]
   [catalog-gen           : AtomicU64]
   [commit-q              : (Mutex RtCommitQueue)]
+  [commit-active         : AtomicU64]
   [commit-exec-mu        : RtManualLock]
   [engine                : DbEngine]
   [is-cow                : bool]
@@ -379,8 +380,12 @@
   [sdb      : (Shared RtSharedDb)]
   [refcount : i64])
 
+;; `opening` holds the keys that a connection is opening right now, without the
+;; registry's mutex. `open-waiters` are completed each time one of them ends.
 (define-struct RtDbRegistry
-  [entries : (Vec RtDbRegEntry)])
+  [entries      : (Vec RtDbRegEntry)]
+  [opening      : (Vec CString)]
+  [open-waiters : (Vec u64)])
 
 (define-struct RtDbEngine
   [sdb        : (Shared RtSharedDb)]
@@ -579,6 +584,21 @@
 ;; One lexical `WITH` CTE scope frame.
 (define-struct RtCteFrame
   [scope : (SqlCteScope OptSharedRs)])
+
+;; Releases the rows of a finished `WITH` scope, letting other statements run in
+;; between if there are many. Rows that are still borrowed stay.
+(define-fn (rt-cte-frame-drop! [fr : (Mut RtCteFrame)]) -> Unit
+  (with-view #:mut ([es fr -> scope entries])
+    (let-view #:mut ([(xs n) (boxed-slice-mut-view es)])
+      (for-index ([i n])
+        (let-view #:mut ([e (slice-at xs i)])
+          (match (replace-field! e view (RsNone))
+            [(RsSome sh)
+             (var [own : (Shared RtResultSet) sh])
+             (let-view #:mut ([(rs rn) (rt-shared-unique-view own)])
+               (when (> rn 0)
+                 (let-view #:mut ([r (slice-at rs 0)]) (rt-result-set-clear! r))))]
+            [(RsNone) (void)]))))))
 
 ;; Autocommit cross-DB trigger sub-transaction slot.
 (define-struct RtTrigTxSlot

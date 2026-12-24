@@ -222,7 +222,7 @@
                                             [col-mask : u64] [pk : i32] [nc : u64]
                                             [cells : (Mut (Slice BvCell cap))] [cap : u64]
                                             [out : (Mut (Slice SqlResultCell w))] [w : u64]) -> bool
-  #:inline always
+  #:inline never
   #:requires (and (<= nc cap) (<= nc w))
   (var [slab : Bytes (bytes-empty)])
   (var [info : RecordInfo (RecordInfo -1 0 0 0 -1)])
@@ -246,6 +246,106 @@
               (xs-clear-cell-if-nonnull! out w c)))))
     #t))
 
+;; Direct zero-stack-array fast path for small numeric/NULL records (`nc <= 8`,
+;; single-byte header & serial types). Returns: 1 = decoded, 0 = use general path, -1 = corrupt.
+(define-fn (xs-decode-fast-numeric! [rowid : i64]
+                                    [raw : (Ref (Slice u8 rlen))] [rlen : u64]
+                                    [col-mask : u64] [pk : i32] [nc : u64]
+                                    [out : (Mut (Slice SqlResultCell w))] [w : u64]) -> i32
+  #:inline always
+  #:requires (and (<= nc 8) (<= nc w))
+  (when (< rlen 2) (return 0))
+  (let ([hlen (zext u64 (slice-ref raw 0))])
+    (when (or (< hlen 2) (>= hlen 128) (> hlen rlen)) (return 0))
+    (let* ([all-mask (if (= nc 0) 0 (- (shl 1 nc) 1))]
+           [clipped (bitand col-mask all-mask)]
+           [pk-u (if (and (>= pk 0) (< (zext u64 pk) nc)) (zext u64 pk) nc)]
+           [phys (if (< pk-u nc) (bitand clipped (bitnot (shl 1 pk-u))) clipped)])
+      (when (and (< pk-u nc) (!= (bitand clipped (shl 1 pk-u)) 0))
+        (let ([plain (let-view ([old (slice-at out pk-u)])
+                       (let ([ot (field old tag)])
+                         (or (= ot SQLITE_NULL) (= ot SQLITE_INTEGER) (= ot SQLITE_FLOAT))))])
+          (unless plain (return 0)))
+        (let-view #:mut ([dst (slice-at out pk-u)])
+          (set-field! dst tag SQLITE_INTEGER)
+          (set-field! dst borrowed #f)
+          (set-field! dst subtype 0)
+          (set-field! dst raw #f)
+          (set-field! dst i rowid)))
+      (let ([rc : i32
+             (loop ([c : u64 0] [hp : u64 1] [body : u64 hlen] [bits : u64 phys])
+               #:invariant (and (<= c nc) (<= hp hlen) (<= body rlen))
+               (cond
+                 [(= bits 0) 1]
+                 [(or (>= c nc) (>= hp hlen)) 0]
+                 [else
+                  (let ([st (zext u64 (slice-ref raw hp))])
+                    (if (or (>= st 128) (= st 10) (= st 11))
+                        0
+                        (let ([sz : u64
+                               (if (< st 10)
+                                   (switch st
+                                     [0 0] [1 1] [2 2] [3 3] [4 4] [5 6] [6 8] [7 8] [else 0])
+                                   (shr (- st 12) 1))])
+                          (if (> sz (- rlen body))
+                              -1
+                              (if (!= (bitand bits 1) 0)
+                                  (if (>= st 10)
+                                      0
+                                      (let ([plain (let-view ([old (slice-at out c)])
+                                                     (let ([ot (field old tag)])
+                                                       (or (= ot SQLITE_NULL) (= ot SQLITE_INTEGER) (= ot SQLITE_FLOAT))))])
+                                        (if (not plain)
+                                            0
+                                            (begin
+                                              (let-view #:mut ([dst (slice-at out c)])
+                                                (set-field! dst borrowed #f)
+                                                (set-field! dst subtype 0)
+                                                (set-field! dst raw #f)
+                                                (switch st
+                                                  [0 (set-field! dst tag SQLITE_NULL)
+                                                     (set-field! dst i 0)]
+                                                  [1 (set-field! dst tag SQLITE_INTEGER)
+                                                     (set-field! dst i (if (>= (- rlen body) 1) (sext i64 (sext i8 (slice-ref raw body))) 0))]
+                                                  [2 (set-field! dst tag SQLITE_INTEGER)
+                                                     (set-field! dst i (if (>= (- rlen body) 2) (sext i64 (sext i16 (load-be u16 raw body))) 0))]
+                                                  [3 (set-field! dst tag SQLITE_INTEGER)
+                                                     (if (>= (- rlen body) 3)
+                                                         (let* ([b0 (zext u32 (slice-ref raw body))]
+                                                                [b1 (zext u32 (slice-ref raw (+! body 1)))]
+                                                                [b2 (zext u32 (slice-ref raw (+! body 2)))]
+                                                                [u0 (bitor (shl b0 16) (bitor (shl b1 8) b2))]
+                                                                [u  (if (!= (bitand u0 #x800000) 0) (bitor u0 #xFF000000) u0)])
+                                                           (set-field! dst i (sext i64 (sext i32 u))))
+                                                         (set-field! dst i 0))]
+                                                  [4 (set-field! dst tag SQLITE_INTEGER)
+                                                     (set-field! dst i (if (>= (- rlen body) 4) (sext i64 (sext i32 (load-be u32 raw body))) 0))]
+                                                  [5 (set-field! dst tag SQLITE_INTEGER)
+                                                     (if (>= (- rlen body) 6)
+                                                         (let* ([hi (zext u64 (load-be u16 raw body))]
+                                                                [lo (zext u64 (load-be u32 raw (+! body 2)))]
+                                                                [u0 (bitor (shl hi 32) lo)]
+                                                                [u  (if (!= (bitand u0 #x800000000000) 0) (bitor u0 #xFFFF000000000000) u0)])
+                                                           (set-field! dst i (sext i64 u)))
+                                                         (set-field! dst i 0))]
+                                                  [6 (set-field! dst tag SQLITE_INTEGER)
+                                                     (set-field! dst i (if (>= (- rlen body) 8) (sext i64 (load-be u64 raw body)) 0))]
+                                                  [7 (set-field! dst tag SQLITE_FLOAT)
+                                                     (set-field! dst f (if (>= (- rlen body) 8) (bits->f64 (load-be u64 raw body)) 0.0))]
+                                                  [8 (set-field! dst tag SQLITE_INTEGER)
+                                                     (set-field! dst i 0)]
+                                                  [else
+                                                     (set-field! dst tag SQLITE_INTEGER)
+                                                     (set-field! dst i 1)]))
+                                              (recur (+! c 1) (+! hp 1) (+! body sz) (shr bits 1))))))
+                                  (recur (+! c 1) (+! hp 1) (+! body sz) (shr bits 1)))))))]))])
+        (when (= rc 1)
+          (when (!= clipped all-mask)
+            (for-index ([c nc])
+              (when (= (bitand clipped (shl 1 c)) 0)
+                (xs-clear-cell-if-nonnull! out w c)))))
+        rc))))
+
 ;; Decode a table record directly into a caller-provided mutable slice `out[0..nc]`.
 (define-fn (xs-decode-table-row-into! [tm : (Ref SqlTable)] [rowid : i64]
                                       [raw : (Ref (Slice u8 rlen))] [rlen : u64]
@@ -256,6 +356,9 @@
     (when (or (< nc-i 0) (> nc-i 64)) (return #f))
     (let ([nc (zext u64 nc-i)])
       (when (> nc w) (return #f))
+      (when (<= nc 8)
+        (let ([frc (xs-decode-fast-numeric! rowid raw rlen col-mask pk nc out w)])
+          (when (!= frc 0) (return (> frc 0)))))
       (cond
         [(<= nc 4)
          (var [cells : (Array BvCell 4) (array-repeat (bv-cell-null) 4)])
@@ -2805,7 +2908,6 @@
                      (with-view ([args-b an -> args])
                        (let-view ([(as argc) (boxed-slice-view args-b)])
                          (var [v0 : SqlResultCell (sql-null-cell)])
-                         (var [v1 : SqlResultCell (sql-null-cell)])
                          (when (>= argc 1)
                            (let-view ([a0b (slice-at as 0)])
                              (let-view ([(a0s a0n) (optional-box-view a0b)])
@@ -2814,15 +2916,18 @@
                                    (unless (xs-eval-agg-arg! udfs accs a e0 0 nc-i key has-rowid rs rn scope-id has-agg-or-win v0)
                                      (mut-set! err XS_SQLITE_ERROR)
                                      (return #f)))))))
-                         (when (>= argc 2)
-                           (let-view ([a1b (slice-at as 1)])
-                             (let-view ([(a1s a1n) (optional-box-view a1b)])
-                               (when (> a1n 0)
-                                 (let-view ([e1 (slice-at a1s 0)])
-                                   (unless (perform XsEvalExpr 0 nc-i e1 key has-rowid rs rn scope-id #t v1)
-                                     (mut-set! err XS_SQLITE_ERROR)
-                                     (return #f)))))))
-                         (xs-agg-step-cell! accs a v0 (>= argc 2) v1)))))))])))))
+                         (if (>= argc 2)
+                             (begin
+                               (var [v1 : SqlResultCell (sql-null-cell)])
+                               (let-view ([a1b (slice-at as 1)])
+                                 (let-view ([(a1s a1n) (optional-box-view a1b)])
+                                   (when (> a1n 0)
+                                     (let-view ([e1 (slice-at a1s 0)])
+                                       (unless (perform XsEvalExpr 0 nc-i e1 key has-rowid rs rn scope-id #t v1)
+                                         (mut-set! err XS_SQLITE_ERROR)
+                                         (return #f))))))
+                               (xs-agg-step-cell! accs a v0 #t v1))
+                             (xs-agg-step-cell! accs a v0 #f null-c))))))))])))))
   #t)
 
 (define-fn (xs-agg-on-idx-key! #:forall (T)
@@ -2851,7 +2956,8 @@
       (xs-err-lit! XS_SQLITE_CORRUPT (bytes-lit "corrupt index key"))
       (return XS_SQLITE_CORRUPT))
     (let-view ([raw (sub-slice bs off len)])
-      (when (and (= n-res 0) has-im (sql-agg-bind-direct! accs tm direct-col na #t im input-state))
+      (when (and (= n-res 0) has-im (>= (deref input-state) 0)
+                 (sql-agg-bind-direct! accs tm direct-col na #t im input-state))
         (let ([rc (sql-aggs-key! accs key raw len)])
           (when (< rc 0)
             (mut-set! err XS_SQLITE_CORRUPT)
@@ -2925,7 +3031,8 @@
                         (xs-eval-indexed-preds preds np ids n-res 0 nc-i key has-rowid rs rn scope-id))])
             (when (< keep 0) (mut-set! err XS_SQLITE_ERROR) (return #f))
             (when (= keep 0) (return #t))))
-        (when (sql-agg-bind-direct! accs tm direct-col na #f emp-im input-state)
+        (when (and (>= (deref input-state) 0)
+                   (sql-agg-bind-direct! accs tm direct-col na #f emp-im input-state))
           (unless (sql-aggs-record! accs key raw len)
             (mut-set! err XS_SQLITE_CORRUPT)
             (xs-err-lit! XS_SQLITE_CORRUPT (bytes-lit "corrupt record"))

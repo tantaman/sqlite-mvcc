@@ -7,7 +7,7 @@
   (unsafe none)
   (effects (allow
     Conflict Corrupt EmitKvSpan EmitValSpan KEmitKvSpan KEmitValSpan KScanKeySpan KScanKvSpan
-    ScanKvSpan SqlCollate TableNotFound))
+    ScanKvSpan SqlCheckInterrupt SqlCollate TableNotFound))
   (import-c none)
   (exports
     (from "sql-schema.rkt"

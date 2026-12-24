@@ -17,7 +17,7 @@
          "sql-plan-meta.rkt" (only-in "../grammar/sql-parser-ast.rkt" EXPR_COL) "sql-compile.rkt" "sql-in.rkt" "../runtime/sql-rows.rkt"
          (only-in "../runtime/sql-sets.rkt" sql-unique-keys-new))
 
-(provide SqlPlan sql-plan-new sql-plan-resolve! sql-plan-expr! sql-plan-retry! sql-plan-order-col!
+(provide SqlPlan sql-plan-know-value! sql-plan-know-set! sql-plan-known! sql-plan-new sql-plan-resolve! sql-plan-expr! sql-plan-retry! sql-plan-order-col!
          sql-plan-table! sql-plan-clustered! sql-plan-index! sql-plan-empty! sql-plan-point!
          sql-plan-scan! sql-plan-seek! sql-plan-probes! sql-plan-loose!
          sql-plan-values! sql-plan-value! sql-plan-values-rows!
@@ -42,8 +42,14 @@
 (define-struct SqlPrograms #:layout c
   [code : (Vec BvExprProg)] [mask : u64] [rowid : bool] [second : bool])
 
+;; A subquery that was evaluated before the plan was built, by its caller's
+;; key: one value, or a set to look an operand up in. `link` is a position
+;; for `sql-exists-link!`, or 0.
+(define-struct SqlKnown #:layout c
+  [key : u64] [set : bool] [link : i32] [members : SqlMembers])
+
 (define-struct SqlPlan #:layout c
-  [stack : (Vec SqlPlanNode)] [scan-id : u32]
+  [stack : (Vec SqlPlanNode)] [known : (Vec SqlKnown)] [scan-id : u32]
   [compiler : SqlCompiler] [preds : SqlPrograms] [outputs : SqlPrograms]
   [left : SqlPrograms] [right : SqlPrograms]
   [table : BvTableMeta] [index : BvIdxMeta] [unique : bool]
@@ -54,10 +60,48 @@
   (SqlPrograms (vec-new #:types (BvExprProg)) 0 #f #f))
 
 (define-fn (sql-plan-new) -> SqlPlan
-  (SqlPlan (vec-new #:types (SqlPlanNode)) 1 (sql-compiler-new)
+  (SqlPlan (vec-new #:types (SqlPlanNode)) (vec-new #:types (SqlKnown)) 1 (sql-compiler-new)
            (programs) (programs) (programs) (programs)
            (bv-table-meta-empty) (bv-idx-meta-empty) #f (sql-keys-new 0)
            (vec-new #:types (OrderRule)) (empty-plan-cols) (empty-plan-cols)))
+
+(define-fn (sql-plan-know-value! [p : (Mut SqlPlan)] [key : u64] [v : (Ref SqlResultCell)]) -> bool
+  (when (!= (field v subtype) 0) (return #f))
+  (let ([keys (sql-keys-new 1)])
+    (let-view ([(s n) (sql-cell-bytes v)])
+      (sql-keys-push! keys (field v tag) (field v i) (field v f) s n))
+    (with-view #:mut ([ks p -> known])
+      (vec-push! ks (SqlKnown key #f 0 (SqlMembers keys 0 0 #f)))))
+  #t)
+
+(define-fn (sql-plan-know-set! [p : (Mut SqlPlan)] [key : u64] [link : i32]
+                               [s : (Ref SqlInSet)]) -> bool
+  (let* ([m (sql-in-members s)] [ok (< (field m coll) 3)])
+    (when ok
+      (with-view #:mut ([ks p -> known]) (vec-push! ks (SqlKnown key #t link m))))
+    ok))
+
+;; Write what is known of a subquery to the expression being compiled.
+;; Returns -1 if nothing is, 0 if the terms are complete, 1 if the left
+;; operand of the IN must follow, or else the link of the operand that must.
+(define-fn (sql-plan-known! [p : (Mut SqlPlan)] [key : u64] [negated : bool]) -> i32
+  (with-view #:mut ([ks p -> known] [c p -> compiler])
+    (let-view ([(xs n) (vec-slice ks)])
+      (for-index ([i n])
+        (let-view ([k (slice-at xs i)])
+          (when (= (field k key) key)
+            (when (field k set)
+              (let ([link (field k link)])
+                (return (if (sql-set! c (field k members) negated (!= link 0))
+                            (if (= link 0) 1 link) -1))))
+            (with-view ([cells k -> members keys cells] [slab k -> members keys slab])
+              (let-view ([(cs m) (vec-slice cells)] [(ss sn) (bytes-slice slab)])
+                (when (= m 0) (return -1))
+                (let* ([v (slice-ref cs 0)] [off (min (field v off) sn)] [len (min (field v len) (- sn off))])
+                  (let-view ([text (sub-slice ss off len)])
+                    (return (if (sql-literal! c (field v tag) (field v ival) (field v fval) text len)
+                                0 -1)))))))))))
+  -1)
 
 (define-fn (add-program! [group : (Mut SqlPrograms)] [c : (Mut SqlCompiler)]) -> Unit
   (set-field! group mask (bitor (field group mask) (field c columns)))

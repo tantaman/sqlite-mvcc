@@ -7,7 +7,7 @@
          "../common/bytes.rkt" "../sql-core/sql-range.rkt" "../sql-core/sql-index.rkt" "../sql-core/sql-table.rkt"
          "../sql-core/sql-key-buffer.rkt" "../sql-core/sql-stats.rkt" "sql-plan-predicate.rkt" "sql-plan-terms.rkt"
          (only-in "../sql-core/sql-tree.rkt" SqlExpr)
-         (only-in "../sql-core/sql-plan-expr.rkt" PlanHoisted)
+         (only-in "../sql-core/sql-plan-expr.rkt" PlanHoisted ScanTerm)
          (only-in "sql-plan-source.rkt" SourceOuterType)
          (only-in "../storage/mvcc.rkt" IdxSampleStats)
          (only-in "../sql-rows/sql-schema.rkt" sql-schema-covers?)

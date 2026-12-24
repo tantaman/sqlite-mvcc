@@ -31,7 +31,6 @@
          "../sql-core/sql-key-buffer.rkt"
          "../sql-core/sql-scope.rkt"
          "../sql-core/sql-plan-expr.rkt"
-         "../sql-plan/sql-plan-terms.rkt"
          "../sql-plan/sql-plan-predicate.rkt"
          "../sql-core/sql-range.rkt"
          (only-in "../sql-core/sql-eval.rkt" sql-cast)

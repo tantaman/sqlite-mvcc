@@ -69,7 +69,7 @@
     #t))
 
 (define-fn (sort-groups! [g : (Mut SqlGroups)]) -> bool
-  #:effects (SqlCollate)
+  #:effects (SqlCollate SqlCheckInterrupt)
   (let ([width (group-width g)] [n (field g count)])
     (when (or (= width 0) (!= n (field (field g keys) count))) (return #f))
     (with-view #:mut ([order g -> order] [keys g -> keys values]
@@ -80,7 +80,7 @@
 
 (define-fn (sql-groups-finish! [g : (Mut SqlGroups)] [s : (Mut SqlAggregates)]
                                [limit : i64] [offset : i64]) -> bool
-  #:effects (SqlCollate)
+  #:effects (SqlCollate SqlCheckInterrupt)
   (when (or (field g ready) (!= (field g count) (group-count s))) (return #f))
   (when (and (= (field g count) 0) (= (group-width g) 0))
     (sql-aggs-add-group! s #xffffffffffffffff)

@@ -113,6 +113,8 @@
   rt-sqlite3-step!
   rt-stmt-pre-yield!
   rt-stmt-resume-row!
+  rt-stmt-cancel-begin!
+  rt-stmt-cancel-end!
   rt-stmt-col-bool
   rt-stmt-col-uuid
 
@@ -308,7 +310,7 @@
       (when (> xn 0)
         (let-view #:mut ([db (slice-at xs 0)])
           (with-view #:mut ([intr db -> interrupted])
-            (atomic-store! intr 0 #:order release)))))))
+            (ignore (atomic-cas! intr RT_INTERRUPT_USER 0 #:order acq-rel))))))))
 
 (define-fn (rt-db-maybe-clear-interrupt! [dbh : u64] [exclude-sh : u64]) -> Unit
   #:inline always
@@ -319,6 +321,47 @@
                          (with-view ([intr db -> interrupted])
                            (!= (atomic-load intr #:order relaxed) 0)))))])
     (when is-int (rt-db-maybe-clear-interrupt-slow! dbh exclude-sh))))
+
+;; Values of a connection's `interrupted` atomic:
+;;   1 (`RT_INTERRUPT_USER`): set by `sqlite3_interrupt`
+;;   2 (`RT_INTERRUPT_CANCEL`): set while `sh` is stopped for reset/finalize
+(define-const RT_INTERRUPT_USER   : u64 1)
+(define-const RT_INTERRUPT_CANCEL : u64 2)
+
+;; Makes the unfinished step of `sh` stop as after `sqlite3_interrupt`, once it
+;; goes on. Follow with `rt-stmt-cancel-end!` when the step has returned.
+(define-fn (rt-stmt-cancel-begin! [sh : u64]) -> Unit
+  (let ([dbh (rt-stmt-db-handle sh)])
+    (when (!= dbh 0)
+      (let-view ([(xs xn) (rt-handle-view #:types (RtConn) dbh)])
+        (when (> xn 0)
+          (let-view ([db (slice-at xs 0)])
+            (with-view ([intr db -> interrupted])
+              (ignore (atomic-cas! intr 0 RT_INTERRUPT_CANCEL #:order acq-rel)))))))))
+
+;; Takes back what `rt-stmt-cancel-begin!` left: nobody saw the step's result.
+;; An interrupt from `sqlite3_interrupt` (`RT_INTERRUPT_USER`) stays intact.
+(define-fn (rt-stmt-cancel-end! [sh : u64]) -> Unit
+  (var [cleared-cancel : bool #f])
+  (let ([dbh (rt-stmt-db-handle sh)])
+    (when (!= dbh 0)
+      (let-view ([(xs xn) (rt-handle-view #:types (RtConn) dbh)])
+        (when (> xn 0)
+          (let-view ([db (slice-at xs 0)])
+            (with-view ([intr db -> interrupted])
+              (set! cleared-cancel (atomic-cas! intr RT_INTERRUPT_CANCEL 0 #:order acq-rel))))))))
+  (when cleared-cancel
+    (let-view ([(ps pn) (rt-handle-mut-view #:types (RtStmt) sh)])
+      (when (> pn 0)
+        (let-view #:mut ([p (slice-at ps 0)])
+          (when (= (field p last-step-rc) RT_SQLITE_INTERRUPT)
+            (set-field! p last-step-rc RT_SQLITE_OK)
+            (rt-stmt-clear-db-err! (field p db-handle))))))))
+
+(define-fn (rt-stmt-db-handle [sh : u64]) -> u64
+  (when (= sh 0) (return 0))
+  (let-view ([(ps pn) (rt-handle-view #:types (RtStmt) sh)])
+    (if (= pn 0) 0 (let-view ([p (slice-at ps 0)]) (field p db-handle)))))
 
 (define-fn (rt-stmt-fail-step! [p : (Mut RtStmt)] [rc : i32]) -> i32
   (set-field! p executed #t)
@@ -521,9 +564,9 @@
 ;; 2. SQL Preparation, Authorizer, Reset, Finalize & Statement Metadata
 ;; ============================================================================
 
-(define-fn (rt-parse-stmt-from-sql! [dbh : u64] [sql : (Ref (Slice u8 len))] [len : u64]
-                                    [start : u64] [is-public : bool]
-                                    [out : (Mut SqlPrepared)] [out-err : (Mut Bytes)]) -> Unit
+(define-fn (rt-parse-stmt-from-sql-ex! [dbh : u64] [sql : (Ref (Slice u8 len))] [len : u64]
+                                       [start : u64] [is-public : bool] [skip-lits : bool]
+                                       [out : (Mut SqlPrepared)] [out-err : (Mut Bytes)]) -> Unit
   (bytes-clear! out-err)
   (var [ebuf : (Array u8 256) (array-repeat (trunc u8 0) 256)])
   (var [arena-opt : (OptionalBox SqlAstArena) (box-empty #:types (SqlAstArena))])
@@ -540,7 +583,7 @@
     (when (> an 0)
       (let-view #:mut ([arena (slice-at as 0)])
         (handle
-          (sql-prepare! arena sql len start is-public out ea 256)
+          (sql-prepare-ex! arena sql len start is-public skip-lits out ea 256)
           [(LacksColumn schema table col exp) (rt-lacks-column? dbh schema table col exp)]))))
   ;; Return reusable AST arena back to `db`
   (when (!= dbh 0)
@@ -548,17 +591,23 @@
       (when (> xn 0)
         (let-view #:mut ([db (slice-at xs 0)])
           (set-field! db ast-arena arena-opt)))))
-  (var [el : u64 0])
-  (loop ([i : u64 0]) #:invariant (<= i 256)
-    (when (< i 256)
-      (if (!= (array-ref ebuf i) 0)
-          (begin (set! el (+! i 1)) (recur (+! i 1)))
-          (void))))
-  (when (> el 0)
-    (let ([el2 (min el 256)])
-      (let-view ([ea (array-slice ebuf)])
-        (let-view ([es (sub-slice ea 0 el2)])
-          (bytes-append-slice! out-err es el2))))))
+  (when (unlikely (!= (array-ref ebuf 0) 0))
+    (var [el : u64 0])
+    (loop ([i : u64 0]) #:invariant (<= i 256)
+      (when (< i 256)
+        (if (!= (array-ref ebuf i) 0)
+            (begin (set! el (+! i 1)) (recur (+! i 1)))
+            (void))))
+    (when (> el 0)
+      (let ([el2 (min el 256)])
+        (let-view ([ea (array-slice ebuf)])
+          (let-view ([es (sub-slice ea 0 el2)])
+            (bytes-append-slice! out-err es el2)))))))
+
+(define-fn (rt-parse-stmt-from-sql! [dbh : u64] [sql : (Ref (Slice u8 len))] [len : u64]
+                                    [start : u64] [is-public : bool]
+                                    [out : (Mut SqlPrepared)] [out-err : (Mut Bytes)]) -> Unit
+  (rt-parse-stmt-from-sql-ex! dbh sql len start is-public #f out out-err))
 
 (define-fn (rt-parse-select-from-sql! [dbh : u64] [sql : (Ref (Slice u8 len))] [len : u64]
                                       [out-sel : (Mut (OptionalBox SqlSelect))]) -> Unit
@@ -646,18 +695,26 @@
       (rt-volcano-plan-empty)
       0 0 0 0 0 0 0)))
 
-(define-fn (rt-prepare-v3-core! [dbh : u64] [z-sql : (Ptr u8)] [n-byte : i32]
-                                [prep-flags : u32] [out-sh : (Mut u64)]
-                                [out-tail : (Mut (Ptr u8))]) -> i32
+(define-fn (rt-prepare-v3-ex! [dbh : u64] [z-sql : (Ptr u8)] [n-byte : i32]
+                              [prep-flags : u32] [allow-skip-lits : bool]
+                              [out-sh : (Mut u64)]
+                              [out-tail : (Mut (Ptr u8))]) -> i32
   (mut-set! out-sh 0)
   (mut-set! out-tail (rt-null-ptr))
   (when (= dbh 0) (return RT_SQLITE_MISUSE))
   (var [has-sdb : bool #f])
+  (var [can-skip-lits : bool #f])
   (let-view ([(xs xn) (rt-handle-mut-view #:types (RtConn) dbh)])
     (when (> xn 0)
       (let-view #:mut ([db (slice-at xs 0)])
         (set! has-sdb (with-view ([s db -> sdb]) (rt-stmt-sdb-some? s)))
-        (when has-sdb (rt-db-clear-error! db)))))
+        (when has-sdb
+          (rt-db-clear-error! db)
+          (when allow-skip-lits
+            (let ([has-auth (with-view ([ah db -> auth-hook]) (rt-auth-present? ah))]
+                  [is-intr (with-view ([intr db -> interrupted])
+                             (!= (atomic-load intr #:order relaxed) 0))])
+              (set! can-skip-lits (and (not has-auth) (not is-intr)))))))))
   (when (not has-sdb) (return RT_SQLITE_MISUSE))
   (when (rt-ptr-null? z-sql)
     (return RT_SQLITE_OK))
@@ -668,9 +725,9 @@
                         0 0 -1 (SqlStatementInfo #f 0 #f))])
     (var [perr : Bytes (bytes-empty)])
     (let-view ([(ss sn) (rt-raw-bytes-view z-sql len)])
-      (rt-parse-stmt-from-sql! dbh ss sn 0 #t parsed perr))
+      (rt-parse-stmt-from-sql-ex! dbh ss sn 0 #t can-skip-lits parsed perr))
     (when (and (!= (field parsed eof) 0) (= (bytes-len perr) 0))
-      (mut-set! out-tail (rt-ptr-add z-sql len))
+      (mut-set! out-tail (rt-ptr-add z-sql (if (= (field parsed eof) 2) (field parsed next) len)))
       (return RT_SQLITE_OK))
     (let ([has-ast (with-view ([ab parsed -> statement]) (not (box-empty? ab)))]
           [has-lit (with-view ([lb parsed -> literals]) (not (box-empty? lb)))])
@@ -710,6 +767,11 @@
                 (with-view #:mut ([sts db -> stmts]) (vec-push! sts sh)))))
           (mut-set! out-sh sh)
           RT_SQLITE_OK)))))
+
+(define-fn (rt-prepare-v3-core! [dbh : u64] [z-sql : (Ptr u8)] [n-byte : i32]
+                                [prep-flags : u32] [out-sh : (Mut u64)]
+                                [out-tail : (Mut (Ptr u8))]) -> i32
+  (rt-prepare-v3-ex! dbh z-sql n-byte prep-flags #f out-sh out-tail))
 
 (define-fn (rt-sqlite3-prepare-v3! [dbh : u64] [z-sql : (Ptr u8)] [n-byte : i32]
                                    [prep-flags : u32] [pp-stmt : (Ptr u8)]
@@ -4480,55 +4542,64 @@
     (var [off : u64 0])
     (loop ()
       (when (>= off slen) (return RT_SQLITE_OK))
-      (let ([cur-p (rt-ptr-add sql off)])
+      (let* ([cur-p (rt-ptr-add sql off)]
+             [rem (- slen off)]
+             [rem-i32 : i32 (if (<= rem #x7fffffff) (trunc i32 rem) -1)])
         (var [sh : u64 0])
         (var [tail-p : (Ptr u8) (rt-null-ptr)])
-        (let ([prc (rt-prepare-v3-core! dbh cur-p -1 0 sh tail-p)])
+        (let ([prc (rt-prepare-v3-ex! dbh cur-p rem-i32 0 (not has-cb) sh tail-p)])
           (when (!= prc RT_SQLITE_OK)
             (rt-exec-set-errmsg-cstr! errmsg-pp (rt-db-errmsg-ptr dbh))
             (return prc))
           (let ([tail-addr (rt-handle-from-ptr tail-p)])
-            (when (= sh 0) (return RT_SQLITE_OK))
-            (var [cb-aborted : bool #f])
-            (let ([step-rc
-                   (loop ()
-                     (let ([rc (rt-sqlite3-step! sh)])
-                       (if (!= rc RT_SQLITE_ROW)
-                           rc
-                           (if (not has-cb)
-                               (recur)
-                               (let ([nc (rt-sqlite3-column-count sh)])
-                                 (vec-clear! vals)
-                                 (vec-clear! cols)
-                                 (for-index ([i (if (> nc 0) (zext u64 nc) 0)])
-                                   (let ([ci (trunc i32 i)])
-                                     (vec-push! cols (rt-sqlite3-column-name sh ci))
-                                     (vec-push! vals
-                                       (if (= (rt-sqlite3-column-type sh ci) SQLITE_NULL)
-                                           (rt-null-ptr)
-                                           (rt-sqlite3-column-text! sh ci)))))
-                                 (let ([cb-rc (let-view ([(vs vn) (vec-slice vals)] [(cs cn) (vec-slice cols)])
-                                                (rt-exec-call-cb! cb arg nc vs vn cs cn))])
-                                   (if (!= cb-rc 0)
-                                       (begin (set! cb-aborted #t) RT_SQLITE_ABORT)
-                                       (recur))))))))])
-              (ignore (rt-sqlite3-finalize! sh))
-              (when cb-aborted
-                (rt-stmt-set-db-err-bytes! dbh RT_SQLITE_ABORT (bytes-lit "query aborted"))
-                (let ([ab-msg (bytes-lit "query aborted")])
-                  (unless (rt-ptr-null? errmsg-pp)
-                    (let-view ([(ms mn) (bytes-slice ab-msg)])
-                      (rt-write-ptr-ptr! errmsg-pp (rt-malloc-cstr ms mn)))))
-                (return RT_SQLITE_ABORT))
-              (when (!= step-rc RT_SQLITE_DONE)
-                (rt-exec-set-errmsg-cstr! errmsg-pp (rt-db-errmsg-ptr dbh))
-                (return step-rc))
-              (let ([cur-addr (rt-handle-from-ptr cur-p)])
-                (when (or (= tail-addr 0) (<= tail-addr cur-addr)) (return RT_SQLITE_OK))
-                (let ([adv (- tail-addr cur-addr)])
-                  (when (or (= adv 0) (> adv (- slen off))) (return RT_SQLITE_OK))
-                  (set! off (+ off adv))
-                  (recur))))))))))
+            (if (= sh 0)
+                (let ([cur-addr (rt-handle-from-ptr cur-p)])
+                  (when (or (= tail-addr 0) (<= tail-addr cur-addr)) (return RT_SQLITE_OK))
+                  (let ([adv (- tail-addr cur-addr)])
+                    (when (or (= adv 0) (>= adv rem)) (return RT_SQLITE_OK))
+                    (set! off (+ off adv))
+                    (recur)))
+                (begin
+                  (var [cb-aborted : bool #f])
+                  (let ([step-rc
+                         (loop ()
+                           (let ([rc (rt-sqlite3-step! sh)])
+                             (if (!= rc RT_SQLITE_ROW)
+                                 rc
+                                 (if (not has-cb)
+                                     (recur)
+                                     (let ([nc (rt-sqlite3-column-count sh)])
+                                       (vec-clear! vals)
+                                       (vec-clear! cols)
+                                       (for-index ([i (if (> nc 0) (zext u64 nc) 0)])
+                                         (let ([ci (trunc i32 i)])
+                                           (vec-push! cols (rt-sqlite3-column-name sh ci))
+                                           (vec-push! vals
+                                             (if (= (rt-sqlite3-column-type sh ci) SQLITE_NULL)
+                                                 (rt-null-ptr)
+                                                 (rt-sqlite3-column-text! sh ci)))))
+                                       (let ([cb-rc (let-view ([(vs vn) (vec-slice vals)] [(cs cn) (vec-slice cols)])
+                                                      (rt-exec-call-cb! cb arg nc vs vn cs cn))])
+                                         (if (!= cb-rc 0)
+                                             (begin (set! cb-aborted #t) RT_SQLITE_ABORT)
+                                             (recur))))))))])
+                    (ignore (rt-sqlite3-finalize! sh))
+                    (when cb-aborted
+                      (rt-stmt-set-db-err-bytes! dbh RT_SQLITE_ABORT (bytes-lit "query aborted"))
+                      (let ([ab-msg (bytes-lit "query aborted")])
+                        (unless (rt-ptr-null? errmsg-pp)
+                          (let-view ([(ms mn) (bytes-slice ab-msg)])
+                            (rt-write-ptr-ptr! errmsg-pp (rt-malloc-cstr ms mn)))))
+                      (return RT_SQLITE_ABORT))
+                    (when (!= step-rc RT_SQLITE_DONE)
+                      (rt-exec-set-errmsg-cstr! errmsg-pp (rt-db-errmsg-ptr dbh))
+                      (return step-rc))
+                    (let ([cur-addr (rt-handle-from-ptr cur-p)])
+                      (when (or (= tail-addr 0) (<= tail-addr cur-addr)) (return RT_SQLITE_OK))
+                      (let ([adv (- tail-addr cur-addr)])
+                        (when (or (= adv 0) (> adv rem)) (return RT_SQLITE_OK))
+                        (set! off (+ off adv))
+                        (recur))))))))))))
 
 (define-fn (rt-exec-internal-sql! [dbh : u64] [sql : (Ref (Slice u8 slen))] [slen : u64]) -> i32
   (when (= dbh 0) (return RT_SQLITE_MISUSE))

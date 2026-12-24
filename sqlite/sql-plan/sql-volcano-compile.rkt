@@ -90,7 +90,9 @@
                              [limit : u64] [offset : u64]) -> bool #:call)
 
 ;; Hoisting & specialized single-table scan openers
-(define-effect (VcPreHoist [e : (Ref SqlExpr)] [cols : (Ref SqlResultColumns)]
+;; Evaluate the subqueries of a condition and note the results in the
+;; plan. Returns 0 to go on, 1 to decline, -1 on an error.
+(define-effect (VcPreHoist [plan : (Mut SqlPlan)] [e : (Ref SqlExpr)] [cols : (Ref SqlResultColumns)]
                            [has-rowid : bool]) -> i32 #:call)
 ;; Returns: 2=matched & emitted, 1=matched & declined, 0=not matched, -1=error
 (define-effect (VcTryLooseSkip [plan : (Mut SqlPlan)] [c : (Ref SqlCore)]
@@ -312,10 +314,11 @@
             (let-view ([(ws wn) (optional-box-view we)])
               (when (> wn 0)
                 (let ([hrc (let-view ([w0 (slice-at ws 0)])
-                             (perform VcPreHoist w0 tcols (not wo-rowid)))])
+                             (perform VcPreHoist plan w0 tcols (not wo-rowid)))])
                   (when (!= hrc 0)
                     (perform VcFreeProj proj-tok)
-                    (return -1)))))))
+                    (when (> hrc 0) (mut-set! out-declined #t))
+                    (return (if (< hrc 0) -1 0))))))))
         ;; Collect WHERE conjuncts & projection column mask
         (perform VcTermReset)
         (let* ([n-conj (with-view ([we c -> where-expr]) (sql-vc-collect-conjuncts! we))]
@@ -485,8 +488,8 @@
                 (with-view ([we c -> where-expr])
                   (let-view ([(ws wn) (optional-box-view we)])
                     (when (> wn 0)
-                      (let ([hrc (let-view ([w0 (slice-at ws 0)]) (perform VcPreHoist w0 hcols #f))])
-                        (when (!= hrc 0) (set! rc -1))))))
+                      (let ([hrc (let-view ([w0 (slice-at ws 0)]) (perform VcPreHoist plan w0 hcols #f))])
+                        (when (!= hrc 0) (set! rc (if (< hrc 0) -1 0)))))))
                 (when (= rc 1)
                   (with-view ([fr c -> from])
                     (let-view ([(fs fn) (boxed-slice-view fr)])
@@ -496,8 +499,8 @@
                             (with-view ([oe fi -> on-expr])
                               (let-view ([(os on2) (optional-box-view oe)])
                                 (when (> on2 0)
-                                  (let ([hrc (let-view ([o0 (slice-at os 0)]) (perform VcPreHoist o0 hcols #f))])
-                                    (when (!= hrc 0) (set! rc -1))))))))))))))))
+                                  (let ([hrc (let-view ([o0 (slice-at os 0)]) (perform VcPreHoist plan o0 hcols #f))])
+                                    (when (!= hrc 0) (set! rc (if (< hrc 0) -1 0)))))))))))))))))
       ;; Compute column masks, collect WHERE + ON conjuncts, run streaming join planner
       (var [decl : bool #f])
       (when (= rc 1)
@@ -590,8 +593,9 @@
               (when (> wn 0)
                 (var [tcols : SqlResultColumns (vc-empty-cols)])
                 (perform VcBuildTableCols tm-tok fi tcols)
-                (let ([hrc (let-view ([w0 (slice-at ws 0)]) (perform VcPreHoist w0 tcols (not wor)))])
-                  (when (!= hrc 0) (return -1)))))))
+                (let ([hrc (let-view ([w0 (slice-at ws 0)]) (perform VcPreHoist plan w0 tcols (not wor)))])
+                  (when (> hrc 0) (mut-set! out-declined #t))
+                  (when (!= hrc 0) (return (if (< hrc 0) -1 0))))))))
         (var [mask : u64 0])
         (var [all : bool #f])
         (with-view ([its c -> items])
@@ -795,7 +799,7 @@
                                    [enums : (Ref SqlEnums)] [has-enums : bool]
                                    [single-db-bound : bool] [allow-hoist : bool]
                                    [out-range-tok : (Mut u64)]) -> i32
-  #:effects (PlanHasUdf VCompoundSrcWidth
+  #:effects (PlanHasUdf PlanExprKey VCompoundSrcWidth
              VcSetError VcCheckPageErr VcClearErr VcGetErr VcEvalOuterExpr
              VcResolveTable VcBuildTableCols
              VcBindProj VcFreeProj VcProjMask VcExprMask VcProjOrderOk VcBindOutput

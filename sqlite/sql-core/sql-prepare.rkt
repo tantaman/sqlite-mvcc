@@ -9,7 +9,7 @@
          (only-in "sql-catalog.rkt" schema-error!))
 
 (provide SqlStatementInfo sql-parameter-index SqlAuthorize SqlTempView sql-authorize
-         SqlPrepared sql-prepare! sql-prepare-expression! sql-prepare-select! sql-prepare-table!)
+         SqlPrepared sql-prepare! sql-prepare-ex! sql-prepare-expression! sql-prepare-select! sql-prepare-table!)
 
 ;; Statement metadata is independent of the active database and does not
 ;; need to inspect syntax again after prepare.
@@ -23,8 +23,10 @@
        (with-view ([name s -> pragma-name] [arg s -> pragma-arg])
          (let-view ([(bs n) (cstring-view name)])
            (slice-match-ci bs n
-             ["wal_checkpoint" #f]
-             [("user_version" "page_size") (= (cstring-len arg) 0)]
+             [("wal_checkpoint" "branch_sweep" "shrink_memory"
+               "fts_optimize" "vec_compact" "vec_rebuild" "sync_remote") #f]
+             [("user_version" "page_size" "synchronous" "fullfsync"
+               "cache_size" "sync_ms" "max_stale_ms" "journal_mode") (= (cstring-len arg) 0)]
              [else #t])))]
       [else (or (= k STMT_SELECT) (= k STMT_EXPLAIN) (= k STMT_EXPLAIN_QP)
                 (= k STMT_BEGIN) (= k STMT_COMMIT) (= k STMT_ROLLBACK)
@@ -84,7 +86,13 @@
 (define-const SQLITE_ATTACH : i32 24)
 (define-const SQLITE_DETACH : i32 25)
 (define-const SQLITE_ALTER_TABLE : i32 26)
+(define-const SQLITE_REINDEX : i32 27)
+(define-const SQLITE_ANALYZE : i32 28)
 (define-const SQLITE_SAVEPOINT : i32 32)
+;; Not one of SQLite's: a statement about a branch or a snapshot. Its names are
+;; the keywords, such as "USE BRANCH", and the branch or snapshot.
+(define-const SQLITE_MVCC_BRANCH : i32 1000)
+(define-const SQLITE_VACUUM : i32 1001)
 
 (define-struct SqlPrepared #:layout c
   [statement : (OptionalBox SqlStatement)] [literals : (OptionalBox SqlLiterals)]
@@ -92,10 +100,13 @@
 
 ;; Column aliases are replaced before building a statement. Only public
 ;; preparation also checks rowid references: trigger bodies and backup DDL
-;; resolve them against their execution scope.
-(define-fn (sql-prepare! [a : (Mut SqlAstArena)] [sql : (Ref (Slice u8 n))] [n : u64]
-                         [off : u64] [public : bool] [out : (Mut SqlPrepared)]
-                         [err : (Mut (Slice u8 cap))] [cap : u64]) -> Unit
+;; resolve them against their execution scope. When `skip-lits` is true (used
+;; by `sqlite3_exec` with a NULL callback and no authorizer), literal-only
+;; SELECTs are still fully lexed and parsed but leave `out.eof = 2` without
+;; boxing `SqlLiterals`.
+(define-fn (sql-prepare-ex! [a : (Mut SqlAstArena)] [sql : (Ref (Slice u8 n))] [n : u64]
+                            [off : u64] [public : bool] [skip-lits : bool] [out : (Mut SqlPrepared)]
+                            [err : (Mut (Slice u8 cap))] [cap : u64]) -> Unit
   #:effects (LacksColumn)
   (var [eof : i32 0] [start : u64 0] [end : u64 0] [next : u64 n])
   (let ([root (sql-parse-stmt! sql n (min off n) a eof start end next)])
@@ -107,14 +118,22 @@
     (cond
       [(!= (field a err) 0) (schema-error! a err cap)]
       [(= eof 0)
-       (unless (and public (with-view #:mut ([stmt out -> literals])
-                             (sql-literal-statement! a sql n root stmt)))
-         (if (sql-resolve! a sql n root public err cap)
-             (set-field! out statement (sql-statement a sql n root #t))
-             (set-field! out error-offset -1)))]
+       (if (and skip-lits public (sql-is-literal-statement? a root))
+           (set-field! out eof 2)
+           (unless (and public (with-view #:mut ([stmt out -> literals])
+                                 (sql-literal-statement! a sql n root stmt)))
+             (if (sql-resolve! a sql n root public err cap)
+                 (set-field! out statement (sql-statement a sql n root #t))
+                 (set-field! out error-offset -1))))]
       [else (void)])
     (let ([info (with-view ([st out -> statement]) (statement-info st))])
       (set-field! out info info))))
+
+(define-fn (sql-prepare! [a : (Mut SqlAstArena)] [sql : (Ref (Slice u8 n))] [n : u64]
+                         [off : u64] [public : bool] [out : (Mut SqlPrepared)]
+                         [err : (Mut (Slice u8 cap))] [cap : u64]) -> Unit
+  #:effects (LacksColumn)
+  (sql-prepare-ex! a sql n off public #f out err cap))
 
 (define-fn (sql-prepare-expression! [a : (Mut SqlAstArena)] [sql : (Ref (Slice u8 n))] [n : u64]
                                     [err : (Mut (Slice u8 cap))] [cap : u64]) -> (OptionalBox SqlExpr)
@@ -187,6 +206,21 @@
            (perform SqlAuthorize SQLITE_PRAGMA name arg db))]
         [(= k STMT_ATTACH) (perform SqlAuthorize SQLITE_ATTACH nil nil db)]
         [(= k STMT_DETACH) (perform SqlAuthorize SQLITE_DETACH nil nil db)]
+        [(= k STMT_ANALYZE) (perform SqlAuthorize SQLITE_ANALYZE table nil db)]
+        [(= k STMT_REINDEX) (perform SqlAuthorize SQLITE_REINDEX table nil db)]
+        [(= k STMT_VACUUM) (perform SqlAuthorize SQLITE_VACUUM nil nil db)]
+        [(and (>= k STMT_CREATE_BRANCH) (<= k STMT_DROP_SNAPSHOT))
+         (let ([op (literal-name
+                     (switch k
+                       [STMT_CREATE_BRANCH (bytes-lit "CREATE BRANCH")]
+                       [STMT_DROP_BRANCH (bytes-lit "DROP BRANCH")]
+                       [STMT_USE_BRANCH (bytes-lit "USE BRANCH")]
+                       [STMT_RESET_BRANCH (bytes-lit "RESET BRANCH")]
+                       [STMT_PROMOTE_BRANCH (bytes-lit "PROMOTE BRANCH")]
+                       [STMT_MERGE_BRANCH (bytes-lit "MERGE BRANCH")]
+                       [STMT_CREATE_SNAPSHOT (bytes-lit "CREATE SNAPSHOT")]
+                       [else (bytes-lit "DROP SNAPSHOT")]))])
+           (perform SqlAuthorize SQLITE_MVCC_BRANCH op table db))]
         [(or (= k STMT_BEGIN) (= k STMT_COMMIT) (= k STMT_ROLLBACK)
              (= k STMT_SAVEPOINT) (= k STMT_RELEASE) (= k STMT_ROLLBACK_TO))
          (let ([op (literal-name

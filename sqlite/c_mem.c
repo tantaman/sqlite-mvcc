@@ -557,6 +557,16 @@ _Static_assert(sizeof(MvccShmRegion) == MVCC_SHM_SIZE, "unexpected MvccShmRegion
  * per (dev, ino) inside a process guarantees both multi-thread and
  * multi-process mutual exclusion with zero fcntl close hazards.
  */
+#define MVCC_SHM_STICKY_MAX     64
+#define SHM_STICKY_COUNT_MASK   0x3FFFFFFFu
+#define SHM_STICKY_DETACHED     0x40000000u
+#define SHM_STICKY_BUSY         0x80000000u
+
+typedef struct {
+  _Atomic uint32_t state; /* bits 0..29: refcount; bit 30: DETACHED; bit 31: BUSY */
+  uint8_t pad[124];       /* isolate each sticky slot to its own 128B cache-line pair */
+} ShmStickyState;
+
 typedef struct MvccShmInode {
   dev_t dev;
   ino_t ino;
@@ -572,6 +582,7 @@ typedef struct MvccShmInode {
   char *shm_path;          /* saved path for reopening a fresh OFD in forked children */
   int inherited_ofd;       /* 1 if post-fork OFD reopen failed (fall back to kill check) */
   struct MvccShmInode *next;
+  ShmStickyState sticky[MVCC_SHM_STICKY_MAX]; /* indexed by even slot >> 1 (slots 0,2,...,126) */
 } MvccShmInode;
 
 /* Guard every dereference of mmap'd `inode->region` against SIGBUS when `-shm`
@@ -1556,12 +1567,19 @@ int32_t sqlite_shm_pin_reader(int64_t handle, uint64_t snap_ver) {
     if (tls) {
       for (int i = 0; i < MVCC_SHM_TLS_MAX; i++) {
         ShmTlsEntry *e = &tls->entries[i];
-        if (e->slot >= 0 && e->slot < MVCC_SHM_SLOTS && e->depth == 0 &&
+        if (e->slot >= 0 && e->slot < (MVCC_SHM_STICKY_MAX * 2) && (e->slot & 1) == 0 &&
             e->dev == inode->dev && e->ino == inode->ino &&
             e->inode_gen == inode->gen && e->owner_pid == my_pid) {
           int32_t sidx = e->slot;
+          _Atomic uint32_t *st_atom = &inode->sticky[sidx >> 1].state;
+          uint32_t exp = 0u;
+          if (!atomic_compare_exchange_strong_explicit(st_atom, &exp, SHM_STICKY_BUSY,
+                                                       memory_order_acq_rel, memory_order_relaxed)) {
+            continue;
+          }
           SHM_GUARD_BEGIN(inode) {
             e->slot = -1;
+            atomic_store_explicit(st_atom, 0u, memory_order_release);
             return -1;
           } SHM_GUARD_BODY {
             MvccShmReaderSlot *s = &reg->readers[sidx];
@@ -1573,6 +1591,7 @@ int32_t sqlite_shm_pin_reader(int64_t handle, uint64_t snap_ver) {
               claimed = sidx;
             }
           } SHM_GUARD_END();
+          atomic_store_explicit(st_atom, 0u, memory_order_release);
           if (claimed >= 0) break;
         }
       }
@@ -1584,6 +1603,21 @@ int32_t sqlite_shm_pin_reader(int64_t handle, uint64_t snap_ver) {
   return claimed;
 }
 
+static inline uint32_t shm_sticky_lock(_Atomic uint32_t *st_atom) {
+  uint32_t st = atomic_load_explicit(st_atom, memory_order_acquire);
+  for (;;) {
+    if (__builtin_expect((st & SHM_STICKY_BUSY) != 0u, 0)) {
+      sched_yield();
+      st = atomic_load_explicit(st_atom, memory_order_acquire);
+      continue;
+    }
+    if (atomic_compare_exchange_weak_explicit(st_atom, &st, st | SHM_STICKY_BUSY,
+                                              memory_order_acq_rel, memory_order_acquire)) {
+      return st;
+    }
+  }
+}
+
 void sqlite_shm_update_reader(int64_t handle, int32_t slot, uint64_t snap_ver) {
   if (handle == 0 || slot < 0) return;
   int32_t idx = slot & ~MVCC_SHM_NONSTICKY_FLAG;
@@ -1591,31 +1625,37 @@ void sqlite_shm_update_reader(int64_t handle, int32_t slot, uint64_t snap_ver) {
   MvccShmInode *inode = (MvccShmInode *)(uintptr_t)handle;
   if (!shm_inode_fast_alive(inode)) return;
   MvccShmRegion *reg = inode->region;
-  int is_nested = 0;
-  /* If this is a nested sticky pin (depth > 1), never raise snap_ver past outer pin. */
-  if (!(slot & MVCC_SHM_NONSTICKY_FLAG)) {
-    ShmTlsState *tls = g_shm_tls;
-    if (tls) {
-      for (int i = 0; i < MVCC_SHM_TLS_MAX; i++) {
-        ShmTlsEntry *e = &tls->entries[i];
-        if (e->slot == idx && e->dev == inode->dev && e->ino == inode->ino &&
-            e->inode_gen == inode->gen && e->depth > 1) {
-          is_nested = 1;
-          break;
+  int is_sticky = (!(slot & MVCC_SHM_NONSTICKY_FLAG)) && ((idx & 1) == 0) && (idx < MVCC_SHM_STICKY_MAX * 2);
+  if (is_sticky) {
+    _Atomic uint32_t *st_atom = &inode->sticky[idx >> 1].state;
+    uint32_t st = shm_sticky_lock(st_atom);
+    int is_nested = (st & SHM_STICKY_COUNT_MASK) > 1u;
+    SHM_GUARD_BEGIN(inode) {
+      atomic_store_explicit(st_atom, st, memory_order_release);
+      return;
+    } SHM_GUARD_BODY {
+      MvccShmReaderSlot *s = &reg->readers[idx];
+      if (is_nested) {
+        uint64_t cur_sv = atomic_load_explicit(&s->snap_ver, memory_order_relaxed);
+        if (snap_ver < cur_sv) {
+          atomic_store_explicit(&s->snap_ver, snap_ver, memory_order_seq_cst);
         }
+      } else if (snap_ver == UINT64_MAX) {
+        atomic_store_explicit(&s->active, 0u, memory_order_seq_cst);
+        atomic_store_explicit(&s->snap_ver, UINT64_MAX, memory_order_seq_cst);
+      } else {
+        atomic_store_explicit(&s->snap_ver, snap_ver, memory_order_seq_cst);
+        atomic_store_explicit(&s->active, 1u, memory_order_seq_cst);
       }
-    }
+    } SHM_GUARD_END();
+    atomic_store_explicit(st_atom, st, memory_order_release);
+    return;
   }
   SHM_GUARD_BEGIN(inode) {
     return;
   } SHM_GUARD_BODY {
     MvccShmReaderSlot *s = &reg->readers[idx];
-    if (is_nested) {
-      uint64_t cur_sv = atomic_load_explicit(&s->snap_ver, memory_order_relaxed);
-      if (snap_ver < cur_sv) {
-        atomic_store_explicit(&s->snap_ver, snap_ver, memory_order_seq_cst);
-      }
-    } else if (snap_ver == UINT64_MAX) {
+    if (snap_ver == UINT64_MAX) {
       atomic_store_explicit(&s->active, 0u, memory_order_seq_cst);
       atomic_store_explicit(&s->snap_ver, UINT64_MAX, memory_order_seq_cst);
     } else {
@@ -1657,19 +1697,29 @@ static void shm_tls_destroy(void *arg) {
     ShmTlsEntry *e = &tls->entries[i];
     if (e->slot >= 0 && e->owner_pid == my_pid) {
       MvccShmInode *inode = shm_table_find_locked(e->dev, e->ino);
-      if (inode && inode->gen == e->inode_gen && e->slot < MVCC_SHM_SLOTS && shm_inode_alive(inode)) {
-        pthread_mutex_lock(&inode->slot_mu);
-        SHM_GUARD_BEGIN(inode) {
-          /* truncated mid-destroy; skip safely */
-        } SHM_GUARD_BODY {
-          MvccShmReaderSlot *s = &inode->region->readers[e->slot];
-          atomic_store_explicit(&s->active, 0u, memory_order_release);
-          atomic_store_explicit(&s->snap_ver, UINT64_MAX, memory_order_release);
-          atomic_store_explicit(&s->pid, 0u, memory_order_release);
-        } SHM_GUARD_END();
-        shm_inode_clr_slot_locked(inode, e->slot);
-        (void)shm_fcntl_lock_slot(inode, e->slot, F_UNLCK);
-        pthread_mutex_unlock(&inode->slot_mu);
+      if (inode && inode->gen == e->inode_gen && e->slot < (MVCC_SHM_STICKY_MAX * 2) &&
+          (e->slot & 1) == 0 && shm_inode_alive(inode)) {
+        _Atomic uint32_t *st_atom = &inode->sticky[e->slot >> 1].state;
+        uint32_t st = shm_sticky_lock(st_atom);
+        if ((st & SHM_STICKY_COUNT_MASK) > 0u) {
+          /* A migrated TxState on another thread still holds this sticky slot;
+           * mark it DETACHED so the last fast_unpin releases it cleanly. */
+          atomic_store_explicit(st_atom, st | SHM_STICKY_DETACHED, memory_order_release);
+        } else {
+          pthread_mutex_lock(&inode->slot_mu);
+          SHM_GUARD_BEGIN(inode) {
+            /* truncated mid-destroy; skip safely */
+          } SHM_GUARD_BODY {
+            MvccShmReaderSlot *s = &inode->region->readers[e->slot];
+            atomic_store_explicit(&s->active, 0u, memory_order_release);
+            atomic_store_explicit(&s->snap_ver, UINT64_MAX, memory_order_release);
+            atomic_store_explicit(&s->pid, 0u, memory_order_release);
+          } SHM_GUARD_END();
+          atomic_store_explicit(st_atom, 0u, memory_order_release);
+          shm_inode_clr_slot_locked(inode, e->slot);
+          (void)shm_fcntl_lock_slot(inode, e->slot, F_UNLCK);
+          pthread_mutex_unlock(&inode->slot_mu);
+        }
       }
     }
     e->slot = -1;
@@ -1698,6 +1748,9 @@ static void shm_atfork_child(void) {
   }
   for (MvccShmInode *it = g_shm_table; it != NULL; it = it->next) {
     memset(it->owned_slots, 0, sizeof(it->owned_slots));
+    for (int i = 0; i < MVCC_SHM_STICKY_MAX; i++) {
+      atomic_store_explicit(&it->sticky[i].state, 0u, memory_order_relaxed);
+    }
     /* Give the forked child its own independent Open File Description so F_OFD_SETLK
      * locks on writer byte 0 and reader slot bytes mutually exclude parent vs child! */
     if (it->fd >= 0 && it->shm_path) {
@@ -1777,6 +1830,7 @@ int32_t sqlite_shm_fast_pin(int64_t handle, uint64_t snap_ver) {
   ino_t ino = inode->ino;
   uint64_t gen = inode->gen;
 
+  int already_has_sticky = 0;
   if (tls) {
     for (int i = 0; i < MVCC_SHM_TLS_MAX; i++) {
       ShmTlsEntry *e = &tls->entries[i];
@@ -1786,32 +1840,45 @@ int32_t sqlite_shm_fast_pin(int64_t handle, uint64_t snap_ver) {
           e->inode_gen == gen &&
           e->owner_pid == my_pid) {
         int32_t slot = e->slot;
+        _Atomic uint32_t *st_atom = &inode->sticky[slot >> 1].state;
+        uint32_t st = shm_sticky_lock(st_atom);
+        if (__builtin_expect((st & SHM_STICKY_DETACHED) != 0u, 0)) {
+          atomic_store_explicit(st_atom, st, memory_order_release);
+          e->slot = -1;
+          e->depth = 0;
+          break;
+        }
+        uint32_t cnt = st & SHM_STICKY_COUNT_MASK;
+        if (__builtin_expect(cnt > 0u, 0)) {
+          /* Sticky slot is already pinned by an active transaction on this thread;
+           * allocate an independent non-sticky slot so overlapping transactions
+           * keep exact snap_ver lifetimes and preserve 254-slot exhaustion bounds. */
+          atomic_store_explicit(st_atom, st, memory_order_release);
+          already_has_sticky = 1;
+          break;
+        }
         int hit = 0;
         SHM_GUARD_BEGIN(inode) {
+          atomic_store_explicit(st_atom, 0u, memory_order_release);
           e->slot = -1;
           e->depth = 0;
           return -1;
         } SHM_GUARD_BODY {
           MvccShmReaderSlot *s = &reg->readers[slot];
           if (atomic_load_explicit(&s->pid, memory_order_relaxed) == my_pid) {
-            if (e->depth > 0) {
-              uint64_t cur_sv = atomic_load_explicit(&s->snap_ver, memory_order_relaxed);
-              if (snap_ver < cur_sv) {
-                atomic_store_explicit(&s->snap_ver, snap_ver, memory_order_seq_cst);
-              }
-              e->depth++;
-            } else {
-              uint64_t prev_sv = atomic_load_explicit(&s->snap_ver, memory_order_relaxed);
-              if (prev_sv != snap_ver) {
-                atomic_store_explicit(&s->snap_ver, snap_ver, memory_order_seq_cst);
-              }
-              atomic_store_explicit(&s->active, (snap_ver != UINT64_MAX) ? 1u : 0u, memory_order_seq_cst);
-              e->depth = 1;
+            uint64_t prev_sv = atomic_load_explicit(&s->snap_ver, memory_order_relaxed);
+            if (prev_sv != snap_ver) {
+              atomic_store_explicit(&s->snap_ver, snap_ver, memory_order_seq_cst);
             }
+            atomic_store_explicit(&s->active, (snap_ver != UINT64_MAX) ? 1u : 0u, memory_order_seq_cst);
             hit = 1;
           }
         } SHM_GUARD_END();
-        if (hit) return slot;
+        if (hit) {
+          atomic_store_explicit(st_atom, 1u, memory_order_release);
+          return slot;
+        }
+        atomic_store_explicit(st_atom, 0u, memory_order_release);
         e->slot = -1;
         e->depth = 0;
       }
@@ -1823,7 +1890,7 @@ int32_t sqlite_shm_fast_pin(int64_t handle, uint64_t snap_ver) {
 
   /* Cap sticky TLS slots to the first 64 even (128B-aligned) slots [0, 2, ..., 126]
    * so idle thread-pool threads can never exhaust the 254-slot SHM reader table. */
-  if (tls && (slot & 1) == 0 && slot < 128) {
+  if (!already_has_sticky && tls && (slot & 1) == 0 && slot < (MVCC_SHM_STICKY_MAX * 2)) {
     int free_idx = -1;
     for (int i = 0; i < MVCC_SHM_TLS_MAX; i++) {
       if (tls->entries[i].slot < 0 || tls->entries[i].owner_pid != my_pid) {
@@ -1845,6 +1912,7 @@ int32_t sqlite_shm_fast_pin(int64_t handle, uint64_t snap_ver) {
       pthread_mutex_unlock(&g_shm_table_mu);
     }
     if (free_idx >= 0) {
+      atomic_store_explicit(&inode->sticky[slot >> 1].state, 1u, memory_order_release);
       tls->entries[free_idx].dev = dev;
       tls->entries[free_idx].ino = ino;
       tls->entries[free_idx].slot = slot;
@@ -1886,46 +1954,50 @@ int32_t sqlite_shm_fast_pin_current(int64_t handle, uint64_t expected_ver) {
           e->inode_gen == gen &&
           e->owner_pid == my_pid) {
         int32_t slot = e->slot;
+        _Atomic uint32_t *st_atom = &inode->sticky[slot >> 1].state;
+        uint32_t st = shm_sticky_lock(st_atom);
+        if (__builtin_expect((st & SHM_STICKY_DETACHED) != 0u, 0)) {
+          atomic_store_explicit(st_atom, st, memory_order_release);
+          e->slot = -1;
+          e->depth = 0;
+          break;
+        }
+        uint32_t cnt = st & SHM_STICKY_COUNT_MASK;
+        if (__builtin_expect(cnt > 0u, 0)) {
+          atomic_store_explicit(st_atom, st, memory_order_release);
+          break;
+        }
         int32_t res = -4; /* -4 = stale slot, fall through */
         SHM_GUARD_BEGIN(inode) {
+          atomic_store_explicit(st_atom, 0u, memory_order_release);
           e->slot = -1;
           e->depth = 0;
           return -1;
         } SHM_GUARD_BODY {
           MvccShmReaderSlot *s = &reg->readers[slot];
           if (atomic_load_explicit(&s->pid, memory_order_relaxed) == my_pid) {
-            if (e->depth > 0) {
-              uint64_t cur_sv = atomic_load_explicit(&s->snap_ver, memory_order_relaxed);
-              if (expected_ver < cur_sv) {
-                atomic_store_explicit(&s->snap_ver, expected_ver, memory_order_seq_cst);
-              }
-              uint64_t cseq = atomic_load_explicit(&reg->commit_seq, memory_order_seq_cst);
-              if (__builtin_expect(cseq == expected_ver, 1)) {
-                e->depth++;
-                res = slot;
-              } else {
-                res = -3;
-              }
+            uint64_t prev_sv = atomic_load_explicit(&s->snap_ver, memory_order_relaxed);
+            if (prev_sv != expected_ver) {
+              atomic_store_explicit(&s->snap_ver, expected_ver, memory_order_seq_cst);
+            }
+            atomic_store_explicit(&s->active, (expected_ver != UINT64_MAX) ? 1u : 0u, memory_order_seq_cst);
+            if (__builtin_expect(shm_check_vacuum_locked_region(reg, my_pid) != 0, 0)) {
+              atomic_store_explicit(&s->active, 0u, memory_order_release);
+              res = -2;
+            } else if (__builtin_expect(
+                atomic_load_explicit(&reg->commit_seq, memory_order_seq_cst) == expected_ver, 1)) {
+              res = slot;
             } else {
-              uint64_t prev_sv = atomic_load_explicit(&s->snap_ver, memory_order_relaxed);
-              if (prev_sv != expected_ver) {
-                atomic_store_explicit(&s->snap_ver, expected_ver, memory_order_seq_cst);
-              }
-              atomic_store_explicit(&s->active, (expected_ver != UINT64_MAX) ? 1u : 0u, memory_order_seq_cst);
-              if (__builtin_expect(shm_check_vacuum_locked_region(reg, my_pid) != 0, 0)) {
-                atomic_store_explicit(&s->active, 0u, memory_order_release);
-                res = -2;
-              } else if (__builtin_expect(
-                  atomic_load_explicit(&reg->commit_seq, memory_order_seq_cst) == expected_ver, 1)) {
-                e->depth = 1;
-                res = slot;
-              } else {
-                atomic_store_explicit(&s->active, 0u, memory_order_release);
-                res = -3;
-              }
+              atomic_store_explicit(&s->active, 0u, memory_order_release);
+              res = -3;
             }
           }
         } SHM_GUARD_END();
+        if (res >= 0) {
+          atomic_store_explicit(st_atom, 1u, memory_order_release);
+          return res;
+        }
+        atomic_store_explicit(st_atom, 0u, memory_order_release);
         if (res != -4) return res;
         e->slot = -1;
         e->depth = 0;
@@ -1953,30 +2025,41 @@ void sqlite_shm_fast_unpin(int64_t handle, int32_t token) {
     sqlite_shm_unpin_reader(handle, token & ~MVCC_SHM_NONSTICKY_FLAG);
     return;
   }
-  if (token >= MVCC_SHM_SLOTS) return;
-  MvccShmInode *inode = (MvccShmInode *)(uintptr_t)handle;
-  ShmTlsState *tls = g_shm_tls;
-  if (tls) {
-    for (int i = 0; i < MVCC_SHM_TLS_MAX; i++) {
-      ShmTlsEntry *e = &tls->entries[i];
-      if (e->slot == token && e->dev == inode->dev && e->ino == inode->ino &&
-          e->inode_gen == inode->gen) {
-        if (e->depth > 1) {
-          e->depth--;
-          return;
-        }
-        e->depth = 0;
-        break;
-      }
-    }
+  if (token >= (MVCC_SHM_STICKY_MAX * 2) || (token & 1) != 0) {
+    sqlite_shm_unpin_reader(handle, token);
+    return;
   }
-  if (!shm_inode_fast_alive(inode)) return;
+  MvccShmInode *inode = (MvccShmInode *)(uintptr_t)handle;
+  _Atomic uint32_t *st_atom = &inode->sticky[token >> 1].state;
+  uint32_t st = shm_sticky_lock(st_atom);
+  uint32_t cnt = st & SHM_STICKY_COUNT_MASK;
+  uint32_t detached = st & SHM_STICKY_DETACHED;
+  if (cnt == 0u) {
+    atomic_store_explicit(st_atom, st, memory_order_release);
+    return;
+  }
+  if (cnt > 1u) {
+    atomic_store_explicit(st_atom, (cnt - 1u) | detached, memory_order_release);
+    return;
+  }
+  if (__builtin_expect(detached != 0u, 0)) {
+    /* Owning thread already exited and transferred ownership to the last holder. */
+    atomic_store_explicit(st_atom, 0u, memory_order_release);
+    sqlite_shm_unpin_reader(handle, token);
+    return;
+  }
+  if (!shm_inode_fast_alive(inode)) {
+    atomic_store_explicit(st_atom, 0u, memory_order_release);
+    return;
+  }
   MvccShmRegion *reg = inode->region;
   SHM_GUARD_BEGIN(inode) {
+    atomic_store_explicit(st_atom, 0u, memory_order_release);
     return;
   } SHM_GUARD_BODY {
     atomic_store_explicit(&reg->readers[token].active, 0u, memory_order_release);
   } SHM_GUARD_END();
+  atomic_store_explicit(st_atom, 0u, memory_order_release);
 }
 
 uint64_t sqlite_shm_min_reader_snap(int64_t handle, uint64_t fallback_ver) {

@@ -18,6 +18,7 @@
          "../storage/kbtree.rkt"
          "../storage/mvcc.rkt"
          "../storage/storage-io.rkt"
+         "../storage/time-slice.rkt"
          "../runtime/volcano-expr.rkt"
          "../runtime/volcano.rkt"
          "../runtime/aggregate-scan.rkt"
@@ -55,6 +56,7 @@
          "../sql-core/sql-join-scratch.rkt"
          "../sql-core/sql-hash-join.rkt"
          "../sql-core/sql-plan-expr.rkt"
+         (only-in "../sql-core/sql-in.rkt" SqlInSet sql-in-new sql-in-add!)
          "../sql-core/sql-plan-columns.rkt"
          "../sql-plan/sql-plan-source.rkt"
          "../sql-plan/sql-plan-predicate.rkt"
@@ -70,6 +72,7 @@
          "../sql-plan/sql-plan-join.rkt"
          "../sql-plan/sql-plan-steps.rkt"
          "../sql-plan/sql-plan-bind.rkt"
+         "../sql-plan/sql-plan-exists.rkt"
          "../sql-core/sql-plan.rkt"
          "../sql-core/sql-stream.rkt"
          "../sql-plan/sql-volcano-plan.rkt"
@@ -97,6 +100,7 @@
          (only-in "../sql-core/sql-rich-types.rkt"
                   SUBTYPE_ENUM RichEnumLookup RichEnumFindByName RichEnumGetInfo
                   rich-val-is-array? rich-array-read-count rich-array-decode-one!)
+         (only-in "../json/ext-json.rkt" json-each! JsonCheckInterrupt)
          "rt-ffi.rkt"
          "rt-types.rkt"
          "rt-shared-db.rkt"
@@ -998,11 +1002,63 @@
            (with-view ([ixs cat -> indexes] [trs cat -> triggers] [vws cat -> views])
              (sql-master-push-schema-objs! orw ixs trs vws add-hr))))])))
 
+;; `json_each(document)`. A second argument, for where in the document to begin, is not supported.
+(define-fn (rt-materialize-json-each! [env : (Mut RtExecEnv)] [fi : (Ref SqlFrom)]
+                                      [label : (Ref (Slice u8 ln))] [ln : u64] [add-hr : bool]
+                                      [out : (Mut RtResultSet)]) -> i32
+  #:effects (RtExecSubq)
+  (var [cells : (Vec SqlResultCell) (vec-new #:types (SqlResultCell))])
+  (with-view ([ta fi -> tvf-args])
+    (let-view ([(as an) (boxed-slice-view ta)])
+      (when (!= an 1)
+        (rt-exec-set-error! env RT_SQLITE_ERROR (bytes-lit "json_each() takes 1 argument"))
+        (return RT_SQLITE_ERROR))
+      (let-view ([ab (slice-at as 0)])
+        (let-view ([(xs xn) (optional-box-view ab)])
+          (when (> xn 0)
+            (let-view ([ae (slice-at xs 0)])
+              (var [doc : SqlResultCell (sql-null-cell)])
+              (rt-eval-expr-outer! env ae doc)
+              (when (!= (field env err) RT_SQLITE_OK) (return (field env err)))
+              (unless (handle (json-each! doc cells)
+                        [(JsonCheckInterrupt) (rt-env-check-pause! env)])
+                (when (!= (field env err) RT_SQLITE_OK) (return (field env err)))
+                (rt-exec-set-error! env RT_SQLITE_ERROR (bytes-lit "malformed JSON"))
+                (return RT_SQLITE_ERROR))))))))
+  (with-view #:mut ([cols out -> cols])
+    (sql-columns-init! cols (if add-hr 9 8))
+    (bm-set-col-lit! cols 0 label ln (bytes-lit "key") AFF_NONE)
+    (bm-set-col-lit! cols 1 label ln (bytes-lit "value") AFF_NONE)
+    (bm-set-col-lit! cols 2 label ln (bytes-lit "type") AFF_NONE)
+    (bm-set-col-lit! cols 3 label ln (bytes-lit "atom") AFF_NONE)
+    (bm-set-col-lit! cols 4 label ln (bytes-lit "id") AFF_NONE)
+    (bm-set-col-lit! cols 5 label ln (bytes-lit "parent") AFF_NONE)
+    (bm-set-col-lit! cols 6 label ln (bytes-lit "fullkey") AFF_NONE)
+    (bm-set-col-lit! cols 7 label ln (bytes-lit "path") AFF_NONE)
+    (when add-hr (bm-set-hidden-rowid! cols 8 label ln)))
+  (let-view ([(cs cn) (vec-slice cells)])
+    (for-index ([r (/ cn 8)])
+      (when (and (= (bitand r 255) 0) (rt-env-check-pause! env))
+        (return (field env err)))
+      (let ([row (vec-with-cap #:types (SqlResultCell) 9)] [rowid (zext i64 r)])
+        (for-index ([c 8])
+          (let ([at (+ (* r 8) c)])
+            (when (< at cn)
+              (let-view ([cell (slice-at cs at)]) (vec-push! row (sql-cell-clone cell))))))
+        (when add-hr (vec-push! row (rt-int-cell rowid)))
+        (var [made : SqlResultRow (SqlResultRow (vec-into-boxed-slice row) rowid #t)])
+        (with-view #:mut ([rows out -> rows]) (sql-results-push! rows made)))))
+  RT_SQLITE_OK)
+
 (define-fn (rt-materialize-tvf! [env : (Mut RtExecEnv)] [fi : (Ref SqlFrom)]
                                 [alias : (Ref CString)] [add-hr : bool]
                                 [out : (Mut RtResultSet)]) -> i32
   #:effects (RtExecSubq)
   (rt-result-set-clear! out)
+  (when (rt-cstr-ci-eq-lit? (field fi table-name) (bytes-lit "json_each"))
+    (let ([label (if (cstring-null? alias) (cstring-clone (field fi table-name)) (cstring-clone alias))])
+      (let-view ([(ls ln) (cstring-view label)])
+        (return (rt-materialize-json-each! env fi ls ln add-hr out)))))
   (match (rt-env-sdb-clone env)
     [(SdbNone)
      (rt-exec-set-error! env RT_SQLITE_ERROR (bytes-lit "TVF evaluation failed"))
@@ -1463,7 +1519,7 @@
           (let-view ([(es en) (rt-expr-ref-view (slice-ref preds i))])
             (when (> en 0)
               (let-view ([e (slice-at es 0)])
-                (rt-pre-hoist-where! env e out-cols (not without)))))))
+                (rt-pre-hoist-where! env e #f out-cols (not without)))))))
       (when (!= (field env err) RT_SQLITE_OK)
         (set-field! out cols out-cols)
         (return (field env err))))
@@ -1532,6 +1588,177 @@
                                          (with-view ([ow tm -> owner])
                                            (rt-catalog-table-has-index? cat ow ibs ibn)))))))])
                   (if ok (TmSome tsh) (TmNone)))])))]))))
+
+;; A set takes a scan of the whole inner table. Beyond this many rows, a
+;; lookup for each outer row can be cheaper.
+(define-const RT_EXISTS_SET_ROWS : i64 4096)
+
+;; Add `value` of every row that satisfies all `terms`.
+;; Returns #f if interrupted, an error occurred, or a rich-typed cell (`subtype != 0`)
+;; is encountered (bailing out to the general executor so subtypes are preserved).
+(define-fn (rt-exists-set-fill! [env : (Mut RtExecEnv)] [members : (Mut SqlInSet)]
+                                [terms : (Ref (Slice RtExprRef n))] [n : u64] [value : RtExprRef]
+                                [cols : (Ref (Slice SqlResultColumn nc))] [nc : u64] [hr : bool]
+                                [rows : (Ref SqlResultRows)]) -> bool
+  #:effects (RtExecSubq)
+  (let ([sid (rt-alloc-scope-id)])
+    (var [v : SqlResultCell (sql-null-cell)])
+    (let-view ([(rs m) (vec-slice (field rows rows))] [(vs vn) (rt-expr-ref-view value)])
+      (for-index ([r m])
+        (when (and (= (bitand r 255) 0) (rt-env-check-pause! env))
+          (return #f))
+        (let-view ([row (slice-at rs r)] [(cells w) (boxed-slice-view (field row values))])
+          (var [keep : bool (= (field env err) RT_SQLITE_OK)])
+          (for-index ([i n])
+            (when keep
+              (let-view ([(ts tn) (rt-expr-ref-view (slice-ref terms i))])
+                (when (> tn 0)
+                  (let-view ([t (slice-at ts 0)])
+                    (set! keep (= (rt-eval-where-truthy! env t #t cols nc #t cells w (field row rowid) hr sid) 1)))))))
+          (when (!= (field env err) RT_SQLITE_OK) (return #f))
+          (when (and keep (> vn 0))
+            (let-view ([e (slice-at vs 0)])
+              (rt-eval-expr! env e #t cols nc #t cells w (field row rowid) hr sid v))
+            (when (!= (field env err) RT_SQLITE_OK) (return #f))
+            (when (!= (field v subtype) 0) (return #f))
+            (when (!= (field v tag) SQLITE_NULL)
+              (let-view ([(s len) (sql-cell-bytes v)])
+                (handle (sql-in-add! members (field v tag) (field v i) (field v f) s len)
+                  [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)])))))))
+    (= (field env err) RT_SQLITE_OK)))
+
+(define-fn (rt-rows-have-rich-subtype? [rows : (Ref SqlResultRows)]) -> bool
+  (let-view ([(rs nr) (vec-slice (field rows rows))])
+    (for-index ([r nr])
+      (let-view ([row (slice-at rs r)] [(cells w) (boxed-slice-view (field row values))])
+        (for-index ([c w])
+          (let-view ([cell (slice-at cells c)])
+            (when (!= (field cell subtype) 0)
+              (return #t)))))))
+  #f)
+
+;; Work out the values that a correlated EXISTS looks its row up in.
+;; Returns #f if the subquery has to run for each row.
+(define-fn (rt-plan-exists! [env : (Mut RtExecEnv)] [cat-opt : (Ref OptCatalogSnap)]
+                            [plan : (Mut SqlPlan)] [e : (Ref SqlExpr)]
+                            [cols : (Ref SqlResultColumns)] [hr : bool]) -> bool
+  #:effects (RtExecSubq)
+  (unless (sql-exists-shape? e) (return #f))
+  (use-view [(qs qn) (optional-box-view (field e subq))])
+  (when (= qn 0) (return #f))
+  (let-view ([q (slice-at qs 0)])
+    (use-view [(cs cn) (boxed-slice-view (field q cores))])
+    (when (= cn 0) (return #f))
+    (let-view ([c (slice-at cs 0)])
+      (use-view [(fs fn) (boxed-slice-view (field c from))])
+      (when (= fn 0) (return #f))
+      (let-view ([fi (slice-at fs 0)] [(ns nn) (cstring-view (field fi table-name))])
+        (let ([dbh (field env db-handle)] [emp-cl (sql-collations)]
+              [tmo (rt-volcano-base-table env cat-opt fi #t #f)])
+          (var [ic : SqlResultColumns (rt-empty-cols)])
+          (var [in-rowid : bool #f])
+          (match (rt-cte-lookup env ns nn)
+            [(RsSome sh)
+             (let-view ([rs (shared-deref sh)])
+               (let ([cte-nr (vec-len (field (field rs rows) rows))])
+                 (when (or (> cte-nr (zext u64 RT_EXISTS_SET_ROWS))
+                           (rt-rows-have-rich-subtype? (field rs rows)))
+                   (return #f)))
+               (let-view ([(ss sn) (boxed-slice-view (field (field rs cols) values))])
+                 (sql-columns-init! ic sn)
+                 (with-view #:mut ([iv ic -> values])
+                   (let-view #:mut ([(ds dn) (boxed-slice-mut-view iv)])
+                     (when (= dn sn)
+                       (if (cstring-null? (field fi alias))
+                           (sql-columns-cte! ds ss sn ns nn)
+                           (let-view ([(as an) (cstring-view (field fi alias))])
+                             (sql-columns-cte! ds ss sn as an))))))))]
+            [(RsNone)
+             (match (rt-opt-tm-clone tmo)
+               [(TmNone) (return #f)]
+               [(TmSome sh)
+                (let-view ([tm (shared-deref sh)])
+                  (when (or (field (field tm owner) has-rich-cols)
+                            (> (rt-env-est-table-rows env tm) RT_EXISTS_SET_ROWS))
+                    (return #f))
+                  (set! in-rowid (= (field (field (field tm owner) layout) without-rowid) 0))
+                  (ignore (rt-fill-table-cols! dbh (field tm owner) (field fi alias) #f ic)))])])
+          (var [set : SqlExistsSet (sql-exists-set-new)])
+          (let-view ([colls (rt-opt-colls-view dbh emp-cl)]
+                     [(is in) (boxed-slice-view (field ic values))] [(os on) (boxed-slice-view (field cols values))])
+            (unless (sql-exists-set! colls e is in in-rowid os on hr set) (return #f)))
+          (when (>= (field set coll) 3) (return #f))
+          (var [terms : (Vec RtExprRef) (vec-new #:types (RtExprRef))])
+          (var [value : RtExprRef (rt-expr-ref-null)])
+          (handle (sql-exists-inner! e (field set at))
+            [(ExistsTerm t is-value)
+             (if is-value (set! value (rt-expr-ref t)) (vec-push! terms (rt-expr-ref t)))])
+          (var [members : SqlInSet (sql-in-new (field set outer) (field set inner) (field set coll) 0)])
+          (var [filled : bool #f])
+          (let-view ([(is in) (boxed-slice-view (field ic values))] [(ts tn) (vec-slice terms)])
+            (match (rt-cte-lookup env ns nn)
+              [(RsSome sh)
+               (let-view ([rs (shared-deref sh)])
+                 (set! filled (rt-exists-set-fill! env members ts tn value is in in-rowid (field rs rows))))]
+              [(RsNone)
+               (match (rt-opt-tm-clone tmo)
+                 [(TmNone) (void)]
+                 [(TmSome sh)
+                  (var [found : RtResultSet (rt-result-set-empty)])
+                  (let-view ([tm (shared-deref sh)] [none (sub-slice ts 0 0)])
+                    (when (= (rt-scan-base-table! env tm (field fi alias) ts tn #xffffffffffffffff
+                                                  (field fi not-indexed) (field fi indexed-by) found)
+                             RT_SQLITE_OK)
+                      (set! filled (rt-exists-set-fill! env members none 0 value is in in-rowid (field found rows)))))])]))
+          (when (or (not filled)
+                    (!= (field env err) RT_SQLITE_OK)
+                    (not (sql-plan-know-set! plan (rt-ref-id e) (field set at) members)))
+            (return #f))
+          (rt-env-ensure-exec-cache! env)
+          (with-view #:mut ([ex env -> exec-cache])
+            (let-view ([(xs xn) (optional-box-mut-view ex)])
+              (when (> xn 0)
+                (let-view #:mut ([cache (slice-at xs 0)])
+                  (sql-hoist-link-put! cache (rt-ref-id e) (field set at))))))
+          #t)))))
+
+;; Note what is known of one subquery in the plan. Answers `PlanHoisted`.
+(define-fn (rt-plan-subquery! [env : (Mut RtExecEnv)] [cat-opt : (Ref OptCatalogSnap)]
+                              [plan : (Mut SqlPlan)] [e : (Ref SqlExpr)]
+                              [cols : (Ref SqlResultColumns)] [hr : bool]) -> i32
+  #:effects (RtExecSubq)
+  (let ([known (rt-plan-hoisted? env e)] [kind (field e kind)])
+    (cond
+      [(and (= known 0) (= kind EXPR_EXISTS))
+       (if (rt-plan-exists! env cat-opt plan e cols hr) (rt-plan-hoisted? env e) 0)]
+      [(!= known 1) known]
+      [(= kind EXPR_IN_SUBQ)
+       (with-view ([ec env -> exec-cache])
+         (let-view ([(xs xn) (optional-box-view ec)])
+           (when (> xn 0)
+             (let-view ([c (slice-at xs 0)]) (ignore (sql-hoist-in-plan! c (rt-ref-id e) plan))))))
+       1]
+      [else
+       (var [v : SqlResultCell (sql-null-cell)])
+       (if (= kind EXPR_EXISTS)
+           (set! v (rt-int-cell (if (= (= (rt-hoist-find-exists env e) 0) (field e negated)) 1 0)))
+           (ignore (rt-hoist-borrow-scalar! env e v)))
+       (ignore (sql-plan-know-value! plan (rt-ref-id e) v))
+       1])))
+
+;; Evaluate the subqueries of a condition before the first row of a
+;; streaming plan. Returns #f if there was an error, or if one of them has
+;; to run for each row.
+(define-fn (rt-plan-subqueries! [env : (Mut RtExecEnv)] [cat-opt : (Ref OptCatalogSnap)]
+                                [plan : (Mut SqlPlan)] [e : (Ref SqlExpr)]
+                                [cols : (Ref SqlResultColumns)] [hr : bool]) -> bool
+  #:effects (RtExecSubq)
+  (unless (field (field e facts) subquery) (return #t))
+  (rt-pre-hoist-where! env e #t cols hr)
+  (and (= (field env err) RT_SQLITE_OK)
+       (not (handle (sql-unhoisted? e)
+              [(PlanHoisted q) (rt-plan-subquery! env cat-opt plan q cols hr)]))
+       (= (field env err) RT_SQLITE_OK)))
 
 (define-fn (rt-materialize-ordered-scan! [env : (Mut RtExecEnv)] [tm : (Ref RtTableMeta)]
                                          [tbl-cols : (Ref SqlResultColumns)]
@@ -1605,7 +1832,7 @@
                                [(XsMarkIdxRowLookup) (set-field! env index-row-lookup #t)]
                                [(XsEvalExpr co nc e rid hr row rn sid2 _raw ov)
                                 (rt-xs-eval-expr! env tcs tcn co nc e rid hr row rn sid2 ov)]
-                               [(XsCheckInterrupt) (rt-env-check-interrupt! env)]
+                               [(XsCheckInterrupt) (rt-env-check-pause! env)]
                                [(XsSetError code msg n) (rt-exec-set-error-slice! env code msg n)]))])
                     (if (and (= rc RT_SQLITE_OK) (= (field env err) RT_SQLITE_OK))
                         (begin (set-field! out rows out-rows) (mut-set! out-applied #t))
@@ -1747,6 +1974,7 @@
                                                                        (field tm clustered-idx-id) ls ln im im-found path low high
                                                                        po nt-u ids cnt #t prs pcn dcs dcn
                                                                        ps pn colls enums has-en)
+                                                                     [(PlanExprKey ke) (rt-ref-id ke)]
                                                                      [(PlanHasUdf nm nlen argc)
                                                                       (if (= dbh 0)
                                                                           #f
@@ -2017,7 +2245,7 @@
        (let-view ([(er ern) (vec-slice emp-r)])
          (rt-eval-expr-nosubq! env ex #t tcs tcn #f er ern 0 #f sid ov)
          (= (field env err) RT_SQLITE_OK)))]
-    [(SeCheckInterrupt) (rt-env-check-interrupt! env)]))
+    [(SeCheckInterrupt) (rt-env-check-pause! env)]))
 
 (define-fn (rt-try-exec-single-table-direct! [env : (Mut RtExecEnv)] [c : (Ref SqlCore)]
                                              [n-order-by : i32] [has-lim : bool] [has-off : bool]
@@ -2067,7 +2295,7 @@
                       (when (> wn 0)
                         (let-view ([w0 (slice-at ws 0)])
                           (when (and (field env allow-hoist) (field (field w0 facts) subquery))
-                            (rt-pre-hoist-where! env w0 tcols #t)
+                            (rt-pre-hoist-where! env w0 #f tcols #t)
                             (when (!= (field env err) RT_SQLITE_OK) (return 1)))
                           (when (and (rt-env-has-tx? env) (rt-expr-has-unhoisted-subquery? env w0))
                             (return 0)))))
@@ -2241,7 +2469,7 @@
                                                                     (rt-xs-eval-expr! env tcs tcn co nc2 e rid hr row rn sid2 ov)]
                                                                    [(XsEvalWhere co nc2 e rid hr row rn sid2)
                                                                     (rt-xs-eval-where! env tcs tcn co nc2 e rid hr row rn sid2)]
-                                                                   [(XsCheckInterrupt) (rt-env-check-interrupt! env)]
+                                                                   [(XsCheckInterrupt) (rt-env-check-pause! env)]
                                                                    [(XsAllocScopeId) (rt-alloc-scope-id)]
                                                                    [(XsSetError code msg n) (rt-exec-set-error-slice! env code msg n)]
                                                                    [(ReadContinue) (= (field env err) RT_SQLITE_OK)]
@@ -2264,7 +2492,7 @@
                                                                       (let-view ([(er ern) (vec-slice emp-r)])
                                                                         (rt-eval-expr! env ex #t tcs tcn #f er ern 0 #f sid ov)
                                                                         (= (field env err) RT_SQLITE_OK)))]
-                                                                   [(SeCheckInterrupt) (rt-env-check-interrupt! env)])))))))))
+                                                                   [(SeCheckInterrupt) (rt-env-check-pause! env)])))))))))
                                            (when allow-sc
                                              (with-view #:mut ([ec env -> exec-cache]) (swap! ec-box ec)))
                                            (if (and (= rc RT_SQLITE_OK) (= (field env err) RT_SQLITE_OK))
@@ -2772,7 +3000,7 @@
         (rt-env-with-tx! env
           (lambda ([tx : (Mut TxState)])
             (handle (sql-tx-records! tx tid lo hi accs flt)
-              [(SqlAggInterrupt) (sqlite-interrupted? int-p)]
+              [(SqlAggInterrupt) (time-slice-interrupted? int-p)]
               [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)]))
           -1)
         (with-view ([sb env -> sdb])
@@ -2781,9 +3009,13 @@
             [(SdbSome ssh)
              (let-view ([sdb (shared-deref ssh)])
                (with-view ([eng sdb -> engine])
-                 (handle (sql-engine-records! eng tid lo hi accs flt)
-                   [(SqlAggInterrupt) (sqlite-interrupted? int-p)]
-                   [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)])))])))))
+                 (if (or (field sdb is-object) (not (field sdb is-cow)))
+                     (handle (sql-engine-records-obj! eng tid lo hi accs flt)
+                       [(SqlAggInterrupt) (time-slice-interrupted? int-p)]
+                       [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)])
+                     (handle (sql-engine-records! eng tid lo hi accs flt)
+                       [(SqlAggInterrupt) (sqlite-interrupted? int-p)]
+                       [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)]))))])))))
 
 (define-fn (rt-ae-run-range! [env : (Mut RtExecEnv)] [iid : u32] [tid : u32]
                              [lo : (Ref Bytes)] [hi : (Ref Bytes)]
@@ -2793,7 +3025,7 @@
         (rt-env-with-tx! env
           (lambda ([tx : (Mut TxState)])
             (handle (sql-tx-range! tx iid tid lo hi accs)
-              [(SqlAggInterrupt) (sqlite-interrupted? int-p)]
+              [(SqlAggInterrupt) (time-slice-interrupted? int-p)]
               [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)]))
           -1)
         (with-view ([sb env -> sdb])
@@ -2802,9 +3034,13 @@
             [(SdbSome ssh)
              (let-view ([sdb (shared-deref ssh)])
                (with-view ([eng sdb -> engine])
-                 (handle (sql-engine-range! eng iid tid lo hi accs)
-                   [(SqlAggInterrupt) (sqlite-interrupted? int-p)]
-                   [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)])))])))))
+                 (if (or (field sdb is-object) (not (field sdb is-cow)))
+                     (handle (sql-engine-range-obj! eng iid tid lo hi accs)
+                       [(SqlAggInterrupt) (time-slice-interrupted? int-p)]
+                       [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)])
+                     (handle (sql-engine-range! eng iid tid lo hi accs)
+                       [(SqlAggInterrupt) (sqlite-interrupted? int-p)]
+                       [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)]))))])))))
 
 (define-fn (rt-ae-run-keys! [env : (Mut RtExecEnv)] [iid : u32]
                             [lo : (Ref Bytes)] [hi : (Ref Bytes)]
@@ -2814,7 +3050,7 @@
         (rt-env-with-tx! env
           (lambda ([tx : (Mut TxState)])
             (handle (sql-tx-keys! tx iid lo hi accs)
-              [(SqlAggInterrupt) (sqlite-interrupted? int-p)]
+              [(SqlAggInterrupt) (time-slice-interrupted? int-p)]
               [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)]))
           -1)
         (with-view ([sb env -> sdb])
@@ -2823,9 +3059,13 @@
             [(SdbSome ssh)
              (let-view ([sdb (shared-deref ssh)])
                (with-view ([eng sdb -> engine])
-                 (handle (sql-engine-keys! eng iid lo hi accs)
-                   [(SqlAggInterrupt) (sqlite-interrupted? int-p)]
-                   [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)])))])))))
+                 (if (or (field sdb is-object) (not (field sdb is-cow)))
+                     (handle (sql-engine-keys-obj! eng iid lo hi accs)
+                       [(SqlAggInterrupt) (time-slice-interrupted? int-p)]
+                       [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)])
+                     (handle (sql-engine-keys! eng iid lo hi accs)
+                       [(SqlAggInterrupt) (sqlite-interrupted? int-p)]
+                       [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)]))))])))))
 
 (define-fn (rt-ae-run-table-reduction! [env : (Mut RtExecEnv)] [tid : u32] [lo : i64] [hi : i64]
                                        [a : (Mut ScanAggregate)]) -> i64
@@ -2839,7 +3079,7 @@
                 (handle (tx-scan-range-span tx tid lo hi)
                   [(EmitKvSpan k buf off len) (table-aggregate-row! a scratch k buf off len)])
                 (field a rows))
-              [(SqlAggInterrupt) (sqlite-interrupted? int-p)]
+              [(SqlAggInterrupt) (time-slice-interrupted? int-p)]
               [(TableNotFound) -1]))
           -1)
         (with-view ([sb env -> sdb])
@@ -2849,16 +3089,27 @@
              (let-view ([sdb (shared-deref ssh)])
                (with-view ([eng sdb -> engine])
                  (let ([ok-r
-                        (handle
-                          (begin
-                            (handle (db-engine-scan-range-span-fast eng tid lo hi)
-                              [(EmitKvSpan k buf off len)
-                               (table-aggregate-row! a scratch k buf off len)
-                               (when (< (field a rows) 0) (perform RtScanStop))])
-                            1)
-                          [(SqlAggInterrupt) (sqlite-interrupted? int-p)]
-                          [(TableNotFound) -1]
-                          [(RtScanStop) 0])])
+                        (if (or (field sdb is-object) (not (field sdb is-cow)))
+                            (handle
+                              (begin
+                                (handle (db-engine-scan-range-span-obj eng tid lo hi)
+                                  [(EmitKvSpan k buf off len)
+                                   (table-aggregate-row! a scratch k buf off len)
+                                   (when (< (field a rows) 0) (perform RtScanStop))])
+                                1)
+                              [(SqlAggInterrupt) (time-slice-interrupted? int-p)]
+                              [(TableNotFound) -1]
+                              [(RtScanStop) 0])
+                            (handle
+                              (begin
+                                (handle (db-engine-scan-range-span-fast eng tid lo hi)
+                                  [(EmitKvSpan k buf off len)
+                                   (table-aggregate-row! a scratch k buf off len)
+                                   (when (< (field a rows) 0) (perform RtScanStop))])
+                                1)
+                              [(SqlAggInterrupt) (sqlite-interrupted? int-p)]
+                              [(TableNotFound) -1]
+                              [(RtScanStop) 0]))])
                    (if (< ok-r 0) -1 (field a rows)))))])))))
 
 (define-fn (rt-ae-run-product! [env : (Mut RtExecEnv)] [p : (Mut SqlProduct)]
@@ -2868,7 +3119,7 @@
         (rt-env-with-tx! env
           (lambda ([tx : (Mut TxState)])
             (handle (sql-tx-product! tx p accs)
-              [(SqlAggInterrupt) (sqlite-interrupted? int-p)]
+              [(SqlAggInterrupt) (time-slice-interrupted? int-p)]
               [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)]))
           -1)
         (with-view ([sb env -> sdb])
@@ -2877,9 +3128,13 @@
             [(SdbSome ssh)
              (let-view ([sdb (shared-deref ssh)])
                (with-view ([eng sdb -> engine])
-                 (handle (sql-engine-product! eng p accs)
-                   [(SqlAggInterrupt) (sqlite-interrupted? int-p)]
-                   [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)])))])))))
+                 (if (or (field sdb is-object) (not (field sdb is-cow)))
+                     (handle (sql-engine-product-obj! eng p accs)
+                       [(SqlAggInterrupt) (time-slice-interrupted? int-p)]
+                       [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)])
+                     (handle (sql-engine-product! eng p accs)
+                       [(SqlAggInterrupt) (sqlite-interrupted? int-p)]
+                       [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)]))))])))))
 
 (define-fn (rt-ae-analyze-count-idx! [env : (Mut RtExecEnv)] [tm : (Ref RtTableMeta)]
                                      [fi : (Ref SqlFrom)]
@@ -3239,11 +3494,11 @@
                                                  (rt-xs-eval-where! env tcs tcn co2 nc2 e rid hr row rn sid2)]
                                                 [(XsBoundLeaf co2 nc2 e rid hr row rn sid2 ov)
                                                  (rt-xs-bound-leaf! env tcs tcn co2 nc2 e rid hr row rn sid2 ov)]
-                                                [(XsCheckInterrupt) (rt-env-check-interrupt! env)]
+                                                [(XsCheckInterrupt) (rt-env-check-pause! env)]
                                                 [(XsSetError code msg n) (rt-exec-set-error-slice! env code msg n)]
                                                 [(SqlCollate a2 ao2 an2 b2 bo2 bn2 coll2)
                                                  (rt-custom-collate-bytes a2 ao2 an2 b2 bo2 bn2 coll2)]
-                                                [(SqlAggInterrupt) (sqlite-interrupted? int-p)])))))]
+                                                [(SqlAggInterrupt) (time-slice-interrupted? int-p)])))))]
                                    [(AggRunCountedSkip s accs2) (rt-ae-run-counted-skip! env s accs2)]
                                    [(AggRunRecords rtid lo hi accs2 flt) (rt-ae-run-records! env rtid lo hi accs2 flt)]
                                    [(AggRunRange iid rtid blo bhi accs2) (rt-ae-run-range! env iid rtid blo bhi accs2)]
@@ -3308,7 +3563,7 @@
                                                  (rt-xs-eval-where! env tcs tcn co2 nc2 e rid hr row rn sid2)]
                                                 [(XsBoundLeaf co2 nc2 e rid hr row rn sid2 ov)
                                                  (rt-xs-bound-leaf! env tcs tcn co2 nc2 e rid hr row rn sid2 ov)]
-                                                [(XsCheckInterrupt) (rt-env-check-interrupt! env)]
+                                                [(XsCheckInterrupt) (rt-env-check-pause! env)]
                                                 [(XsSetError code msg n) (rt-exec-set-error-slice! env code msg n)]
                                                 [(SqlCollate a2 ao2 an2 b2 bo2 bn2 coll2)
                                                  (rt-custom-collate-bytes a2 ao2 an2 b2 bo2 bn2 coll2)]
@@ -3387,7 +3642,7 @@
                         (let-view ([(ws wn) (optional-box-view we)])
                           (when (> wn 0)
                             (let-view ([w0 (slice-at ws 0)])
-                              (rt-pre-hoist-where! env w0 tcols (not without))
+                              (rt-pre-hoist-where! env w0 #f tcols (not without))
                               (when (!= (field env err) RT_SQLITE_OK) (return 1)))))))
                     (var [agg-buf : (Array RtExprRef 32) (array-repeat (rt-expr-ref-null) 32)])
                     (var [specs   : (Array SqlAggSpec 32) (array-repeat (SqlAggSpec 0 0 #f) 32)])
@@ -3660,11 +3915,11 @@
                                                      (rt-xs-eval-expr! env ccs ccn co nc2 e rid hr r2 rn2 sid2 ov)]
                                                     [(XsBoundLeaf co nc2 e rid hr r2 rn2 sid2 ov)
                                                      (rt-xs-bound-leaf! env ccs ccn co nc2 e rid hr r2 rn2 sid2 ov)]
-                                                    [(XsCheckInterrupt) (rt-env-check-interrupt! env)]
+                                                    [(XsCheckInterrupt) (rt-env-check-pause! env)]
                                                     [(XsSetError code msg n) (rt-exec-set-error-slice! env code msg n)]
                                                     [(SqlCollate a2 ao2 an2 b2 bo2 bn2 coll2)
                                                      (rt-custom-collate-bytes a2 ao2 an2 b2 bo2 bn2 coll2)]
-                                                    [(SqlAggInterrupt) (sqlite-interrupted? int-p)]))]
+                                                    [(SqlAggInterrupt) (time-slice-interrupted? int-p)]))]
                                                [(ScopeColBind ch a co)
                                                 (var [dv : SqlResultCell (sql-null-cell)])
                                                 (> (rt-scope-resolve-col-fast! env ch
@@ -4382,7 +4637,7 @@
                                            early-stop has-attached-env
                                            jcols jrows j-borrowed ocols orows lim-app)
                        [(SelSetError code msg n) (rt-exec-set-error-slice! env code msg n)]
-                       [(SelCheckInterrupt) (rt-env-check-interrupt! env)]
+                       [(SelCheckInterrupt) (rt-env-check-pause! env)]
                        [(SelAllocScopeId) (rt-alloc-scope-id)]
                        [(SelEvalExpr c2 hc chr hr rw rn rid rhr sid pc hpc pchr hpr prw prn prid prhr _psid am ar hw wr e _raw ov)
                         (rt-sel-eval-expr! env eu eun eu eun c2 hc chr hr rw rn rid rhr sid pc hpc pchr hpr prw prn prid prhr am ar hw wr e ov)]
@@ -4910,7 +5165,7 @@
                                   (when (= (field env err) RT_SQLITE_OK)
                                     (let-view ([(es en) (rt-expr-ref-view (slice-ref cs ci))])
                                       (when (> en 0)
-                                        (let-view ([e0 (slice-at es 0)]) (rt-pre-hoist-where! env e0 tmp-sch #f)))))))))
+                                        (let-view ([e0 (slice-at es 0)]) (rt-pre-hoist-where! env e0 #f tmp-sch #f)))))))))
                           (if (!= (field env err) RT_SQLITE_OK)
                               (- 0 (field env err))
                               (let ([nf-u (min (vec-len src-tm) (vec-len src-rs))])
@@ -5100,7 +5355,7 @@
                                            [al (if (> fmn 0) (let-view ([f0 (slice-at fms 0)]) (cstring-clone (field f0 alias))) (cstring-null))])
                                        (var [mcols : SqlResultColumns (rt-empty-cols)])
                                        (with-view ([ow tm0 -> owner]) (ignore (rt-fill-table-cols! dbh ow al #f mcols)))
-                                       (rt-pre-hoist-where! env w0 mcols (not wor))))])))
+                                       (rt-pre-hoist-where! env w0 #f mcols (not wor))))])))
                             (if (!= (field env err) RT_SQLITE_OK)
                                 (field env err)
                                 (begin
@@ -5732,7 +5987,7 @@
                                                                  [(SelSetError code msg n)
                                                                   (when (= (atomic-load agg-uerr-atom #:order relaxed) 0)
                                                                     (rt-exec-set-error-slice! env code msg n))]
-                                                                 [(SelCheckInterrupt) (rt-env-check-interrupt! env)]
+                                                                 [(SelCheckInterrupt) (rt-env-check-pause! env)]
                                                                  [(SelAllocScopeId) (rt-alloc-scope-id)]
                                                                  [(SelGetErr)
                                                                   (let ([ae (trunc i32 (atomic-load agg-uerr-atom #:order relaxed))])
@@ -5750,6 +6005,7 @@
                                                           (rt-exec-set-error! env agg-uerr agg-umsg))
                                                         (if (!= agg-uerr RT_SQLITE_OK) agg-uerr pb-rc))))))))))))))]
                        [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)])))))])
+      (sql-results-drop! jrows)
       (unless fast-path-hit
         (when lim-app (mut-set! out-limit-applied #t))
         (set-field! out cols ocols)
@@ -5819,7 +6075,7 @@
                                    [out : (Mut SqlResultRow)]) -> i32
   #:effects (RtExecSubq)
   (for-index ([_c checks])
-    (when (rt-env-check-interrupt! env) (return -1)))
+    (when (rt-env-check-pause! env) (return -1)))
   (with-view ([its rec -> items])
     (with-view ([bcv bcols -> values])
       (let-view ([(cs cn) (boxed-slice-view bcv)] [(ps pn) (vec-slice bpreds)] [(is in) (boxed-slice-view its)])
@@ -5895,7 +6151,7 @@
                     (sql-cte-exec-stmt! udfs sm 32 32 out-cols out-rows)
                     (sql-cte-build-scope! udfs init-scope-tok sm has-lazy lazy-cs budget 32 32 out-inc))
                 [(CteSetError code msg n) (rt-exec-set-error-slice! env code msg n)]
-                [(CteCheckInterrupt) (rt-env-check-interrupt! env)]
+                [(CteCheckInterrupt) (rt-env-check-pause! env)]
                 [(CteSetAllowHoist allow)
                  (let ([prev (field env allow-hoist)]) (set-field! env allow-hoist allow) prev)]
                 [(CteSetEarlyStop val)
@@ -5953,6 +6209,8 @@
                 [(CteSortCompound ord on ocols orows)
                  (handle (sql-sel-sort-compound! ord on ocols orows)
                    [(SelAllocScopeId) (rt-alloc-scope-id)]
+                   [(SelCheckInterrupt) (rt-env-check-pause! env)]
+                   [(SelGetErr) (field env err)]
                    [(SelEvalExpr c2 hc chr hr rw rn rid rhr sid pc hpc pchr hpr prw prn prid prhr _psid am ar hw wr e _raw ov)
                     (rt-sel-eval-expr! env eu eun eu eun c2 hc chr hr rw rn rid rhr sid pc hpc pchr hpr prw prn prid prhr am ar hw wr e ov)]
                    [(SelExprMeta c2 hc chr pc hpc pchr e oa oc)
@@ -5963,10 +6221,13 @@
                    (vec-push! cs (RtCteFrame (sql-cte-scope defs dn (lambda () (RsNone)))))
                    (vec-len cs))]
                 [(CteScopePop tok)
+                 (set! active-self (RsNone))
                  (when (> tok 0)
-                   (with-view #:mut ([cs env -> cte-stack])
-                     (when (> (vec-len cs) 0) (ignore (vec-pop! cs)))))
-                 (set! active-self (RsNone))]
+                   (match (with-view #:mut ([cs env -> cte-stack]) (vec-pop! cs))
+                     [(VecSome fr)
+                      (var [frame : RtCteFrame fr])
+                      (rt-cte-frame-drop! frame)]
+                     [(VecNone) (void)]))]
                 [(CteScopeBegin tok rec)
                  (if (= tok 0)
                      #f
@@ -6205,9 +6466,9 @@
                                                                                   (begin
                                                                                     (set! rem-checks 0)
                                                                                     (for-index ([_c checks])
-                                                                                      (when (and (not int-abort) (rt-env-check-interrupt! env))
+                                                                                      (when (and (not int-abort) (rt-env-check-pause! env))
                                                                                         (set! int-abort #t))))
-                                                                                  (when (and (not (rt-ptr-null? int-p)) (sqlite-interrupted? int-p))
+                                                                                  (when (and (not (rt-ptr-null? int-p)) (time-slice-interrupted? int-p))
                                                                                     (set! int-abort #t))))
                                                                             (if int-abort
                                                                                 (set! fast-r (if has-prog -1 (rt-cte-direct-project! env rec bcols bpreds b-sid row merged m rem-checks out-r)))
@@ -6237,9 +6498,9 @@
                                                                             (begin
                                                                               (set! rem-checks 0)
                                                                               (for-index ([_c checks])
-                                                                                (when (and (not int-abort) (rt-env-check-interrupt! env))
+                                                                                (when (and (not int-abort) (rt-env-check-pause! env))
                                                                                   (set! int-abort #t))))
-                                                                            (when (and (not (rt-ptr-null? int-p)) (sqlite-interrupted? int-p))
+                                                                            (when (and (not (rt-ptr-null? int-p)) (time-slice-interrupted? int-p))
                                                                               (set! int-abort #t))))
                                                                       (if int-abort
                                                                           (set! fast-r (if has-prog -1 (rt-cte-direct-project! env rec bcols bpreds b-sid row merged m rem-checks out-r)))
@@ -6507,6 +6768,7 @@
                                        (field tm clustered-idx-id) ls ln im im-found path low high
                                        po nt ids cnt #f prs epn ei ein
                                        ps pn colls enums has-en)
+                                     [(PlanExprKey ke) (rt-ref-id ke)]
                                      [(PlanHasUdf nm nlen argc) (rt-vc-has-udf? dbh nm nlen argc)])])
                            (if ok
                                (begin
@@ -6537,7 +6799,7 @@
             (let-view ([(es en) (rt-expr-ref-view (slice-ref terms i))])
               (when (> en 0)
                 (let-view ([e0 (slice-at es 0)])
-                  (rt-pre-hoist-where! env e0 mcols hr)))))))
+                  (rt-pre-hoist-where! env e0 #f mcols hr)))))))
       (when (!= (field env err) RT_SQLITE_OK) (return (field env err))))
     (let* ([has-ib (not (cstring-null? (field fi indexed-by)))]
            [tid (zext u32 (field tm table-id))]
@@ -6567,6 +6829,7 @@
                                  plan t (field tm table-id) (field t has-rich-cols)
                                  ls ln ixs has-ix im im-found path po nt ids cnt
                                  ps pn colls enums has-en is-range)
+                               [(PlanExprKey ke) (rt-ref-id ke)]
                                [(PlanHasUdf nm nlen argc) (rt-vc-has-udf? dbh nm nlen argc)])])
                      (if (not ok)
                          (mut-set! out-decl #t)
@@ -7004,6 +7267,7 @@
                                           (= (field op2 method) PK_LOOKUP) tid tm cid lbl ll im has-im
                                           (field op2 column) mask pis pvn elo ero sw-sub ne2
                                           (field (field op2 terms) driver) res2 rvn pars m-par colls enums has-en)
+                                        [(PlanExprKey ke) (rt-ref-id ke)]
                                         [(PlanHasUdf name n2 argc) (rt-vc-has-udf? dbh name n2 argc)]))))))]
                            [(VJoinBindHash p2 op2 rs2 nr2)
                             (var [el-v : (Vec RtExprRef) (vec-with-cap #:types (RtExprRef) 16)])
@@ -7022,6 +7286,7 @@
                                       (handle
                                         (sql-plan-bind-hash! p2 (field op2 kind) (field op2 build-right)
                                           elo ero sw-sub ne2 res2 rvn pars m-par colls enums has-en)
+                                        [(PlanExprKey ke) (rt-ref-id ke)]
                                         [(PlanHasUdf name n2 argc) (rt-vc-has-udf? dbh name n2 argc)]))))))]
                            [(VJoinBindNested p2 op2 pairs np2 rs2 nr2)
                             (let ([rv2 (rt-vc-gather-terms ts m-t rs2 nr2)]
@@ -7037,10 +7302,12 @@
                                               (handle
                                                 (sql-plan-bind-nested! p2 (trunc u8 (field op2 kind))
                                                   pairs np2 oe res2 rvn pars m-par colls enums has-en)
+                                                [(PlanExprKey ke) (rt-ref-id ke)]
                                                 [(PlanHasUdf name n2 argc) (rt-vc-has-udf? dbh name n2 argc)])))
                                           (handle
                                             (sql-plan-bind-nested! p2 (trunc u8 (field op2 kind))
                                               pairs np2 empty-ob res2 rvn pars m-par colls enums has-en)
+                                            [(PlanExprKey ke) (rt-ref-id ke)]
                                             [(PlanHasUdf name n2 argc) (rt-vc-has-udf? dbh name n2 argc)])))))))]))])
                (when (= rc -2) (mut-set! out-decl #t))
                rc)]
@@ -7056,6 +7323,7 @@
                      (let-view ([fs2 (rt-expr-opt-box-view fvs fvn)])
                        (unless (handle
                                  (sql-plan-bind-filter! plan fs2 fvn eis ein #f pars m-par colls enums has-en)
+                                 [(PlanExprKey ke) (rt-ref-id ke)]
                                  [(PlanHasUdf name n2 argc) (rt-vc-has-udf? dbh name n2 argc)])
                          (mut-set! out-decl #t)))))))]))))))
 
@@ -7130,6 +7398,7 @@
                                        (handle
                                          (sql-volcano-group-finish! plan udfs c ords on limits prs pcn
                                            positions ng ans na gsub pars m-par colls enums has-en ks cs gcs)
+                                         [(PlanExprKey ke) (rt-ref-id ke)]
                                          [(PlanHasUdf name n argc) (sql-function? udfs name n argc #f)])))))))])
                     (when (<= rc2 0) (return rc2))
                     (var [grp-ptrs : (Array RtExprRef 64) (array-repeat (rt-expr-ref-null) 64)])
@@ -7165,6 +7434,7 @@
                                              (sql-plan-bind-output! plan eprs epn eis ein (field c distinct)
                                                                     ords on (field limits limit) (field limits offset)
                                                                     pars m-par colls enums has-en))
+                                        [(PlanExprKey ke) (rt-ref-id ke)]
                                         [(PlanHasUdf name n argc) (rt-vc-has-udf? dbh name n argc)]))])
                             (if ok 1 0)))))))))))))))
 
@@ -7215,6 +7485,7 @@
                          (with-view ([udfs db -> udfs])
                            (sql-vc-compile-stream! udfs plan s route def-e pars m-par colls enums has-en
                                                    sdb-b al-h range-tok)))))
+                 [(PlanExprKey ke) (rt-ref-id ke)]
                  [(PlanHasUdf name n argc) (rt-vc-has-udf? dbh name n argc)]
                  [(VCompoundSrcWidth br src)
                   (with-view ([cs s -> cores])
@@ -7255,7 +7526,7 @@
                                                     [(TmNone) -1])))))))))))))]
                  [(VcSetError code msg n) (rt-exec-set-error-slice! env code msg n)]
                  [(VcCheckPageErr) (rt-exec-check-page-err! env)]
-                 [(VcClearErr) (set-field! env err RT_SQLITE_OK) (set-field! env errmsg (bytes-empty))]
+                 [(VcClearErr) (rt-exec-clear-error! env)]
                  [(VcGetErr) (field env err)]
                  [(VcEvalOuterExpr e ov) (rt-eval-expr-outer! env e ov) (field env err)]
                  [(VcResolveTable fi ci as otok otid orich owor onc)
@@ -7366,6 +7637,7 @@
                           (let-view ([prs (rt-proj-cols-view cs cn)])
                             (handle
                               (sql-plan-bind-output! p2 prs cn ds dn dist ord on lim off pars m-par colls enums has-en)
+                              [(PlanExprKey ke) (rt-ref-id ke)]
                               [(PlanHasUdf name n argc) (rt-vc-has-udf? dbh name n argc)]))))
                       (let ([pi (- ptok 1)])
                         (let-view ([(ps pn) (vec-slice projs)])
@@ -7381,8 +7653,13 @@
                                             (let-view ([prs (rt-proj-cols-view cs cn)])
                                               (handle
                                                 (sql-plan-bind-output! p2 prs cn ds dn dist ord on lim off pars m-par colls enums has-en)
+                                                [(PlanExprKey ke) (rt-ref-id ke)]
                                                 [(PlanHasUdf name n argc) (rt-vc-has-udf? dbh name n argc)]))))))))))))]
-                 [(VcPreHoist e cols hr) (rt-pre-hoist-where! env e cols hr) (field env err)]
+                 [(VcPreHoist p2 e cols hr)
+                  ;; An error may belong to an operand that no row needs.
+                  (cond [(rt-plan-subqueries! env cat-opt p2 e cols hr) 0]
+                        [(< (rt-volcano-decline! env) 0) -1]
+                        [else 1])]
                  [(VcTryLooseSkip p2 c ord on lims)
                   (var [ltm-opt : OptTableMeta (TmNone)])
                   (var [lp : SqlLoosePlanOut
@@ -7410,6 +7687,7 @@
                                              (let ([ok (handle
                                                          (sql-volcano-emit-loose-skip! p2 ow (field tm table-id) (field ow has-rich-cols)
                                                                                        cid im (field lp col-ci) c lims pars m-par colls enums has-en)
+                                                         [(PlanExprKey ke) (rt-ref-id ke)]
                                                          [(PlanHasUdf name n argc) (rt-vc-has-udf? dbh name n argc)])])
                                                (if ok 2 1)))))))])
                               0)))]
@@ -7483,6 +7761,9 @@
                             (mut-set! orw (replace-field! rs rows (rt-empty-rows)))
                             RT_SQLITE_OK))))]
                  [(VcMaterializeCore p2 core)
+                  (with-view #:mut ([ex env -> exec-cache])
+                    (let-view ([(xs xn) (optional-box-mut-view ex)])
+                      (when (> xn 0) (let-view #:mut ([c (slice-at xs 0)]) (sql-hoist-links-clear! c)))))
                   (var [rs : RtResultSet (rt-result-set-empty)])
                   (var [dla : bool #f])
                   (let ([emp-t (vec-new #:types (SqlTerm))])
@@ -7639,6 +7920,7 @@
                            (let-view ([prs (rt-proj-cols-view cs cn)])
                              (let ([ok (handle
                                          (sql-plan-bind-output! p2 prs cn ds dn (field c distinct) ord on lim off pars m-par colls enums has-en)
+                                         [(PlanExprKey ke) (rt-ref-id ke)]
                                          [(PlanHasUdf name n argc) (rt-vc-has-udf? dbh name n argc)])])
                                (if ok 1 0)))))]))]
                  [(VcJoinCleanup)
@@ -7736,6 +8018,20 @@
     (set-field! vp live-buffered-rows 0)
     1)))
 
+;; Leave the statement to the general executor, which will find the same
+;; error if the query does need the value that caused it.
+(define-fn (rt-volcano-decline! [env : (Mut RtExecEnv)]) -> i32
+  (when (= (field env err) RT_SQLITE_INTERRUPT) (return -1))
+  (rt-exec-clear-error! env)
+  (ignore (sqlite_io_take_page_err))
+  0)
+
+(define-fn (rt-volcano-build-ctes! [env : (Mut RtExecEnv)] [s : (Ref SqlSelect)]) -> bool
+  #:effects (RtExecSubq)
+  (var [inc : bool #f])
+  (let ([none (cstring-null)])
+    (and (= (rt-cte-build-scope! env s #f none -1 inc) RT_SQLITE_OK) (not inc))))
+
 (define-fn (rt-volcano-try-open-select! [p : (Mut RtStmt)]) -> i32
   (let ([dbh (field p db-handle)])
     (when (= dbh 0) (return 0))
@@ -7765,11 +8061,12 @@
       (with-view #:mut ([vp p -> volcano]) (rt-volcano-plan-close! vp))
       (with-view #:mut ([rs p -> rs]) (rt-result-set-clear! rs))
       (when (< rebind-rc 0) (return -1)))
-    ;; Bail out on extra DBs / missing sdb / CTEs / literal LIMIT 0 / ineligible route
+    ;; Bail out on extra DBs / missing sdb / CTEs read as tables / literal LIMIT 0 / ineligible route
     (when (rt-conn-has-extra-dbs? dbh) (return 0))
     (var [route : SqlPlanRoute (SqlPlanRoute #f #f #f #f #f #f #f)])
     (var [route-ok : bool #f])
     (var [is-compound : bool #f])
+    (var [ctes : i32 1])
     (var [sdb-opt : OptSharedDb (SdbNone)])
     (var [cat-opt : OptCatalogSnap (CatNone)])
     (var [db-has-tx : bool #f])
@@ -7791,15 +8088,15 @@
                     (let-view ([(ss sn) (optional-box-view sb)])
                       (when (> sn 0)
                         (let-view ([s (slice-at ss 0)])
-                          (let ([n-ctes (with-view ([cs s -> ctes]) (boxed-slice-len cs))]
-                                [lim-zero (with-view ([lb s -> limit-expr])
+                          (when (> (boxed-slice-len (field s ctes)) 0) (set! ctes (sql-volcano-ctes s)))
+                          (let ([lim-zero (with-view ([lb s -> limit-expr])
                                             (let-view ([(ls ln) (optional-box-view lb)])
                                               (and (> ln 0)
                                                    (let-view ([le (slice-at ls 0)])
                                                      (and (= (field le kind) EXPR_LIT)
                                                           (= (field (field le lit) tag) SQLITE_INTEGER)
                                                           (= (field (field le lit) i) 0))))))])
-                            (when (and (= n-ctes 0) (not lim-zero))
+                            (when (and (> ctes 0) (not lim-zero))
                               (with-view ([cs s -> cores] [ob s -> order-by] [udfs db -> udfs])
                                 (let-view ([(cxs cn) (boxed-slice-view cs)] [(obs on) (boxed-slice-view ob)])
                                   (when (> cn 0)
@@ -7970,7 +8267,7 @@
         (var [cols : SqlResultColumns (rt-empty-cols)])
         (var [stream-box : (OptionalBox (SqlStream RtVal)) (box-empty #:types ((SqlStream RtVal)))])
         (var [lo : i32 0]) (var [hi : i32 0]) (var [noted : bool #f])
-        (let ([can-note (and (not owns-tx) (not db-has-tx-cat) (!= db-tx-id 0))])
+        (let ([can-note (and (not owns-tx) (not db-has-tx-cat) (!= db-tx-id 0) (= ctes 1))])
           (var [rc : i32 0])
           (with-view ([ab p -> ast])
             (let-view ([(as an) (optional-box-view ab)])
@@ -7982,7 +8279,9 @@
                         (let-view ([s (slice-at ss 0)])
                           (set! rc
                             (handle
-                              (rt-vc-compile-stream! env s route can-note n-params cols stream-box lo hi noted)
+                              (if (or (< ctes 2) (rt-volcano-build-ctes! env s))
+                                  (rt-vc-compile-stream! env s route can-note n-params cols stream-box lo hi noted)
+                                  (rt-volcano-decline! env))
                               [(RtExecSubq sub-env subq esl sub-out)
                                (let ([saved-esl (field sub-env early-stop-limit)])
                                  (set-field! sub-env early-stop-limit esl)
@@ -8538,7 +8837,7 @@
              (var [mcols : SqlResultColumns (rt-empty-cols)])
              (ignore (rt-fill-table-cols! dbh stm (field fi alias) #f mcols))
              (handle
-               (rt-pre-hoist-where! env we mcols (= (field (field stm layout) without-rowid) 0))
+               (rt-pre-hoist-where! env we #f mcols (= (field (field stm layout) without-rowid) 0))
                [(RtExecSubq sub-env subq esl sub-out)
                 (let ([saved-esl (field sub-env early-stop-limit)])
                   (set-field! sub-env early-stop-limit esl)
@@ -8546,8 +8845,7 @@
                   (let ([rc2 (rt-exec-select-stmt-with-cache! sub-env subq no-pipe sub-out)])
                     (set-field! sub-env early-stop-limit saved-esl)
                     rc2))])
-             (set-field! env err RT_SQLITE_OK)
-             (set-field! env errmsg (bytes-empty)))]
+             (rt-exec-clear-error! env))]
           [(QpOpenBaseScan p hc cm fcnt oid orows)
            (match (rt-opt-tm-clone stm-opt)
              [(TmNone) #f]

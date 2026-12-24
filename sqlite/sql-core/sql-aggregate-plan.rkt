@@ -251,7 +251,7 @@
               (or (and negated (field members has-null)) (sql-numbers-has-int? members v)))
             (and (<= (field t first) v) (<= v (field t last)))))))
 
-(define-fn (test-real [t : (Ref SqlAggTest)] [f : f64]) -> i32 #:inline never
+(define-fn (test-real-slow [t : (Ref SqlAggTest)] [f : f64]) -> i32 #:inline never
   (let ([negated (field t negated)] [v (bv-cell-real f)])
     (when (= (field v tag) 5) (return (if (field t null-fails) -1 0)))
     (if (!= negated
@@ -261,6 +261,23 @@
                 (and (above? v (field t low) (field t low-open))
                      (below? v (field t high) (field t high-open)))))
         1 -1)))
+
+;; Fast inline double comparison for non-listed REAL/unbounded intervals; falls
+;; back to `test-real-slow` for IN lists or mixed INTEGER bounds.
+(define-fn (test-real [t : (Ref SqlAggTest)] [f : f64]) -> i32 #:inline always
+  (when (unlikely (not (f= f f))) (return (if (field t null-fails) -1 0)))
+  (let ([ltag (field (field t low) tag)] [htag (field (field t high) tag)])
+    (if (likely (and (not (field t listed))
+                     (or (= ltag 2) (= ltag 5))
+                     (or (= htag 2) (= htag 5))))
+        (let ([ok-lo (or (= ltag 5)
+                         (let ([lf (field (field t low) fval)])
+                           (if (field t low-open) (f> f lf) (f>= f lf))))]
+              [ok-hi (or (= htag 5)
+                         (let ([hf (field (field t high) fval)])
+                           (if (field t high-open) (f< f hf) (f<= f hf))))])
+          (if (!= (field t negated) (and ok-lo ok-hi)) 1 -1))
+        (test-real-slow t f))))
 
 ;; 1 matches, -1 rejects, and 0 asks the evaluator to decide. `columns` is
 ;; the layout of the record, and `pk` the column that stands for its rowid.

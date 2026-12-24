@@ -81,8 +81,8 @@
       (vec-clear! columns)
       (vec-ensure-cap! headers slots)
       (vec-ensure-cap! columns count)
-      ;; No first word has its high bit set, so these match no record.
-      (for-index ([_i slots]) (vec-push! headers (RecordHeader NO_LAYOUT 0 0)))
+      ;; `end == NO_LAYOUT` can never satisfy `(<= end n)`, so empty slots never match.
+      (for-index ([_i slots]) (vec-push! headers (RecordHeader NO_LAYOUT 0 NO_LAYOUT)))
       (for-index ([_i count]) (vec-push! columns (missing-column))))))
 
 (define-fn (layouts-bind! [ls : (Mut RecordLayouts)] [mask : u64]) -> Unit #:inline never
@@ -242,9 +242,14 @@
 
 ;; Headers with longer types cannot be remembered, but count as misses. The
 ;; table costs about as much to make as it saves in 32 hits or more.
-(define-fn (record-miss! [ls : (Mut RecordLayouts)] [first : u64] [second : u64] [long : bool]
+(define-fn (record-miss! [ls : (Mut RecordLayouts)] [first : u64] [second : u64]
+                         [wide : bool] [bytes : u64]
                          [rec : (Ref (Slice u8 n))] [n : u64]) -> u64 #:inline never
-  (let ([misses (+ (field ls misses) 1)])
+  (let ([long (or (!= (bitand (bitor first second) LONG_TYPES) 0)
+                  (and wide (< n bytes))
+                  (has-extended? (bitand first #x00ffffffffffffff))
+                  (and wide (has-extended? second)))]
+        [misses (+ (field ls misses) 1)])
     (set-field! ls misses misses)
     (cond
       [(> (* misses 4) (+ (field ls hits) 512))
@@ -256,7 +261,7 @@
   (let* ([slot (header-slot ls first second)] [end (record-fill! ls slot rec n)])
     (with-view #:mut ([headers ls -> headers])
       (ignore (vec-set! headers slot
-                        (if (= end NO_LAYOUT) (RecordHeader NO_LAYOUT 0 0)
+                        (if (= end NO_LAYOUT) (RecordHeader NO_LAYOUT 0 NO_LAYOUT)
                             (RecordHeader first second end)))))
     (if (= end NO_LAYOUT) (record-walk! ls rec n) (* slot (field ls width)))))
 
@@ -270,32 +275,42 @@
   (when (= mask 0) (return 0))
   (when (unlikely (!= (bitand mask (bitnot (field ls mask))) 0))
     (layouts-bind! ls (bitor mask (field ls mask))))
-  (when (= (field ls slots) 0) (return (record-walk! ls rec n)))
-  (let* ([word (record-word rec n 0)]
-         [bytes (min (shr word 56) (+ (field ls width) 1))] ; at most 16
-         [wide (> bytes 8)]
-         [first (if wide word (bitand word (shl #xffffffffffffffff (bitand (- 64 (* bytes 8)) 63))))]
-         [second (if (and wide (>= n bytes))
-                     (bitand (record-word rec n 8)
-                             (shl #xffffffffffffffff (bitand (- 128 (* bytes 8)) 63)))
-                     0)])
-    (if (or (!= (bitand (bitor first second) LONG_TYPES) 0)
-            (and wide (< n bytes))
-            (has-extended? (bitand first #x00ffffffffffffff))
-            (has-extended? second))
-        (record-miss! ls 0 0 #t rec n)
-        (let* ([slot (header-slot ls first second)]
-               [hit (with-view ([headers ls -> headers])
-                      (let-view ([(xs count) (vec-slice headers)])
-                        (and (< slot count)
-                             (let-view ([h (slice-at xs slot)])
-                               (and (= (field h first) first) (= (field h second) second)
-                                    (<= (field h end) n))))))])
-          (cond
-            [(likely hit)
-             (set-field! ls hits (+ (field ls hits) 1))
-             (* slot (field ls width))]
-            [else (record-miss! ls first second #f rec n)])))))
+  (let ([slots (field ls slots)])
+    (when (unlikely (= slots 0)) (return (record-walk! ls rec n)))
+    (let* ([word (record-word rec n 0)]
+           [bytes (min (shr word 56) (+ (field ls width) 1))] ; at most 16
+           [wide (> bytes 8)]
+           [first (if wide word (bitand word (shl #xffffffffffffffff (bitand (- 64 (* bytes 8)) 63))))]
+           [second (if (and wide (>= n bytes))
+                       (bitand (record-word rec n 8)
+                               (shl #xffffffffffffffff (bitand (- 128 (* bytes 8)) 63)))
+                       0)])
+      ;; Every cached header was validated as non-long with `end <= n` (`NO_LAYOUT` when empty),
+      ;; so an exact match guarantees a valid layout without re-running SWAR checks.
+      (if (= slots 1)
+          (let ([hit (with-view ([headers ls -> headers])
+                       (let-view ([(xs count) (vec-slice headers)])
+                         (and (> count 0)
+                              (let-view ([h (slice-at xs 0)])
+                                (and (= (field h first) first) (= (field h second) second)
+                                     (<= (field h end) n))))))])
+            (if (likely hit)
+                (begin
+                  (set-field! ls hits (+ (field ls hits) 1))
+                  0)
+                (record-miss! ls first second wide bytes rec n)))
+          (let* ([slot (header-slot ls first second)]
+                 [hit (with-view ([headers ls -> headers])
+                        (let-view ([(xs count) (vec-slice headers)])
+                          (and (< slot count)
+                               (let-view ([h (slice-at xs slot)])
+                                 (and (= (field h first) first) (= (field h second) second)
+                                      (<= (field h end) n))))))])
+            (if (likely hit)
+                (begin
+                  (set-field! ls hits (+ (field ls hits) 1))
+                  (* slot (field ls width)))
+                (record-miss! ls first second wide bytes rec n)))))))
 
 ;; One column of a located record. Any other column reads as missing.
 (define-fn (record-column [ls : (Ref RecordLayouts)] [base : u64] [column : u64]) -> RecordColumn

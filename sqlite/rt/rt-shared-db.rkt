@@ -18,6 +18,7 @@
          "../storage/mvcc.rkt"
          (only-in "../storage/branch.rkt" db-engine-sweep-after-gc!)
          "../storage/storage-io.rkt"
+         "../storage/time-slice.rkt"
          "../common/sql-text.rkt"
          "../common/sql-cell.rkt"
          "../sql-core/sql-table.rkt"
@@ -85,7 +86,7 @@
   rt-sdb-obj-flush-unlock!
 
   ;; Catalog rebuild, publication & CoW sync
-  rt-rebuild-catalog-from-cow-engine-locked!
+  rt-rebuild-catalog-from-cow-engine!
   rt-sdb-publish-catalog!
   rt-sdb-force-reload-catalog!
   rt-sdb-sync-catalog-after-change!
@@ -138,10 +139,13 @@
     (atomic-fetch-add! a 1 #:order relaxed)))
 
 (define-fn (rt-init-registry) -> (Mutex RtDbRegistry)
-  (mutex-new (RtDbRegistry (vec-new #:types (RtDbRegEntry)))))
+  (mutex-new (RtDbRegistry (vec-new #:types (RtDbRegEntry))
+                           (vec-new #:types (CString))
+                           (vec-new #:types (u64)))))
 
 ;; ============================================================================
 ;; 0-Unsafe Manual Lock (Mutex + Condvar)
+;; A waiter blocks its thread, so the holder's statement does not take turns.
 ;; ============================================================================
 
 (define-fn (rt-manual-lock-new) -> RtManualLock
@@ -154,13 +158,15 @@
         (when (deref locked)
           (condvar-wait! cv tok locked)
           (recur)))
-      (mut-set! locked #t))))
+      (mut-set! locked #t)))
+  (time-slice-hold!))
 
 (define-fn (rt-manual-unlock! [lk : (Ref RtManualLock)]) -> Unit
   (with-view ([mu lk -> mu] [cv lk -> cv])
     (let-view ([locked (mutex-lock-view mu)])
       (mut-set! locked #f))
-    (condvar-signal! cv)))
+    (condvar-signal! cv))
+  (time-slice-release!))
 
 ;; ============================================================================
 ;; Rich Coercion & Table/Catalog/Index Helpers
@@ -502,6 +508,9 @@
                                [tx-slot : (Mut (OptionalBox TxState))]
                                [stripe : u8]) -> Unit
   (when (not (box-empty? tx-slot))
+    (let-view #:mut ([(xs n) (optional-box-mut-view tx-slot)])
+      (when (> n 0)
+        (let-view #:mut ([tx (slice-at xs 0)]) (tx-drop-writes! tx))))
     (mut-set! tx-slot (box-empty #:types (TxState)))
     (rt-sdb-snap-dec! sdb stripe)))
 
@@ -666,24 +675,31 @@
         (recur)))
     (RebuiltCat (share cat) se)))
 
-;; Precondition: caller holds `ddl-state` lock (`ds : (Mut RtDdlState)`).
-(define-fn (rt-rebuild-catalog-into-locked! [sdb : (Ref RtSharedDb)]
-                                            [ds : (Mut RtDdlState)]) -> Unit
-  (let ([rb (with-view ([eng sdb -> engine]) (rt-build-catalog-from-cow eng))])
-    (let ([sh-cat (shared-clone (field rb cat))]
-          [se (field rb schema-epoch)])
-      (let ([_old (replace-field! ds current-cat sh-cat)])
-        ;; CRITICAL ordering: bump `catalog-gen` (release) BEFORE `last-schema-epoch` (release)!
-        (with-view ([cg sdb -> catalog-gen])
-          (ignore (atomic-fetch-add! cg 1 #:order release)))
-        (with-view ([lse sdb -> last-schema-epoch])
-          (atomic-store! lse se #:order release))))))
+;; Build a catalog from the engine and publish it. Reading pages may suspend,
+;; so `ddl-state` is locked only to publish. Returns #f, having changed
+;; nothing, if another catalog was published in the meantime: that one may
+;; be older than the state that this call has to show.
+(define-fn (rt-try-rebuild-catalog! [sdb : (Ref RtSharedDb)]) -> bool
+  (let* ([gen (with-view ([cg sdb -> catalog-gen]) (atomic-load cg #:order acquire))]
+         [rb (with-view ([eng sdb -> engine]) (rt-build-catalog-from-cow eng))]
+         [sh-cat (shared-clone (field rb cat))]
+         [se (field rb schema-epoch)])
+    (with-view ([dmu sdb -> ddl-state])
+      (let-view ([ds (mutex-lock-view dmu)])
+        (if (!= gen (with-view ([cg sdb -> catalog-gen]) (atomic-load cg #:order acquire)))
+            #f
+            (let ([_old (replace-field! ds current-cat sh-cat)])
+              ;; CRITICAL ordering: bump `catalog-gen` (release) BEFORE `last-schema-epoch` (release)!
+              (with-view ([cg sdb -> catalog-gen])
+                (ignore (atomic-fetch-add! cg 1 #:order release)))
+              (with-view ([lse sdb -> last-schema-epoch])
+                (atomic-store! lse se #:order release))
+              #t))))))
 
-;; Public helper: locks `ddl-state` and rebuilds catalog from `sdb.engine`.
-(define-fn (rt-rebuild-catalog-from-cow-engine-locked! [sdb : (Ref RtSharedDb)]) -> Unit
-  (with-view ([dmu sdb -> ddl-state])
-    (let-view ([ds (mutex-lock-view dmu)])
-      (rt-rebuild-catalog-into-locked! sdb ds))))
+;; Rebuild the catalog from `sdb.engine`, whatever its schema epoch.
+(define-fn (rt-rebuild-catalog-from-cow-engine! [sdb : (Ref RtSharedDb)]) -> Unit
+  (loop ()
+    (unless (rt-try-rebuild-catalog! sdb) (recur))))
 
 (define-fn (rt-sdb-publish-catalog! [sdb : (Ref RtSharedDb)]
                                     [new-cat : (Shared RtCatalogSnap)]) -> Unit
@@ -698,7 +714,7 @@
               (atomic-store! lse se #:order release))))))))
 
 (define-fn (rt-sdb-force-reload-catalog! [sdb : (Ref RtSharedDb)]) -> Unit
-  (rt-rebuild-catalog-from-cow-engine-locked! sdb)
+  (rt-rebuild-catalog-from-cow-engine! sdb)
   (let ([cseq (with-view ([eng sdb -> engine]) (db-engine-commit-seq eng))])
     (with-view ([lcs sdb -> last-commit-seq])
       (atomic-store! lcs cseq #:order release)))
@@ -718,12 +734,11 @@
       (with-view ([ps sdb -> publish-seq])
         (ignore (atomic-fetch-add! ps 2 #:order seq-cst)))
       (when (!= cur-se last-se)
-        (with-view ([dmu sdb -> ddl-state])
-          (let-view ([ds (mutex-lock-view dmu)])
-            (let ([se2 (with-view ([eng sdb -> engine]) (db-engine-schema-epoch eng))]
-                  [lse2 (with-view ([lse sdb -> last-schema-epoch]) (atomic-load lse #:order acquire))])
-              (when (!= se2 lse2)
-                (rt-rebuild-catalog-into-locked! sdb ds)))))))))
+        (loop ()
+          (let ([se2 (with-view ([eng sdb -> engine]) (db-engine-schema-epoch eng))]
+                [lse2 (with-view ([lse sdb -> last-schema-epoch]) (atomic-load lse #:order acquire))])
+            (when (and (!= se2 lse2) (not (rt-try-rebuild-catalog! sdb)))
+              (recur))))))))
 
 (define-fn (rt-sdb-sync-cow-if-needed! [sdb : (Ref RtSharedDb)]) -> Unit
   (when (field sdb is-cow)
@@ -945,6 +960,24 @@
         (when (field sdb is-object)
           (ignore (rt-sdb-flush-object! sdb #f)))))))
 
+;; Applying a transaction reads pages and may suspend, so the leader takes the
+;; transaction out of its slot instead of holding the slot's mutex. The slot's
+;; owner leaves it alone until `done`.
+(define-fn (rt-commit-slot-take-tx! [sl : (Ref RtCommitSlot)]) -> (OptionalBox TxState)
+  (with-view ([smu sl -> mu])
+    (let-view ([inner (mutex-lock-view smu)])
+      (replace-field! inner tx (box-empty #:types (TxState))))))
+
+(define-fn (rt-commit-slot-put-tx! [sl : (Ref RtCommitSlot)] [tx : (OptionalBox TxState)]) -> Unit
+  (with-view ([smu sl -> mu])
+    (let-view ([inner (mutex-lock-view smu)])
+      (set-field! inner tx tx))))
+
+(define-fn (rt-commit-slot-set-status! [sl : (Ref RtCommitSlot)] [st : i32]) -> Unit
+  (with-view ([smu sl -> mu])
+    (let-view ([inner (mutex-lock-view smu)])
+      (set-field! inner status st))))
+
 ;; Helper: apply every `RtCommitSlot` in `batch-slots` to `batch` (`CpBatchOp` op 0 / 1).
 (define-fn (rt-apply-batch-slots! [eng : (Ref DbEngine)]
                                   [slots : (Ref (Vec (Shared RtCommitSlot)))]
@@ -963,23 +996,22 @@
        (var [dirty-added : u64 0])
        (for-index ([i n])
          (let-view ([sh (slice-at xs i)] [sl (shared-deref sh)])
-           (with-view ([smu sl -> mu])
-             (let-view ([inner (mutex-lock-view smu)])
-               (with-view #:mut ([txopt inner -> tx])
-                 (let-view ([(txs txn) (optional-box-mut-view txopt)])
-                   (when (> txn 0)
-                     (let-view #:mut ([tx (slice-at txs 0)])
-                       (let* ([arc (db-batch-try-apply-status! eng batch tx)]
-                              [st : i32 (cond [(= arc 0) RT_SQLITE_OK]
-                                              [(= arc 3) RT_SQLITE_CORRUPT]
-                                              [(= arc 2) RT_SQLITE_IOERR_READ]
-                                              [else RT_SQLITE_BUSY_SNAPSHOT])])
-                         (set-field! inner status st)
-                         (when (and (= arg 1) (= arc 0)
-                                    (or (> (tx-write-count tx) 0)
-                                        (> (tx-idx-write-count tx) 0)
-                                        (> (tx-trunc-count tx) 0)))
-                           (set! dirty-added (+ dirty-added 1))))))))))))
+           (var [txopt : (OptionalBox TxState) (rt-commit-slot-take-tx! sl)])
+           (let-view ([(txs txn) (optional-box-mut-view txopt)])
+             (when (> txn 0)
+               (let-view #:mut ([tx (slice-at txs 0)])
+                 (let* ([arc (db-batch-try-apply-status! eng batch tx)]
+                        [st : i32 (cond [(= arc 0) RT_SQLITE_OK]
+                                        [(= arc 3) RT_SQLITE_CORRUPT]
+                                        [(= arc 2) RT_SQLITE_IOERR_READ]
+                                        [else RT_SQLITE_BUSY_SNAPSHOT])])
+                   (rt-commit-slot-set-status! sl st)
+                   (when (and (= arg 1) (= arc 0)
+                              (or (> (tx-write-count tx) 0)
+                                  (> (tx-idx-write-count tx) 0)
+                                  (> (tx-trunc-count tx) 0)))
+                     (set! dirty-added (+ dirty-added 1)))))))
+           (rt-commit-slot-put-tx! sl txopt)))
        dirty-added]
       [else 0])))
 
@@ -1006,22 +1038,20 @@
      (let-view ([(xs n) (vec-slice slots)])
        (when (> n 0)
          (let-view ([sh (slice-at xs 0)] [sl (shared-deref sh)])
-           (with-view ([smu sl -> mu])
-             (let-view ([inner (mutex-lock-view smu)])
-               (with-view ([txopt inner -> tx])
-                 (let-view ([(txs txn) (optional-box-view txopt)])
-                   (when (> txn 0)
-                     (let-view ([tx (slice-at txs 0)])
-                       (let ([r : i32
-                              (handle
-                                (let ([nv (db-engine-commit-cow eng tx)])
-                                  (mut-set! out-ver nv)
-                                  0)
-                                [(Conflict) 1]
-                                [(DiskIO) -1])])
-                         (set! crc r)
-                         (set-field! inner status
-                           (if (= r 1) RT_SQLITE_BUSY_SNAPSHOT RT_SQLITE_OK))))))))))))
+           (var [txopt : (OptionalBox TxState) (rt-commit-slot-take-tx! sl)])
+           (let-view ([(txs txn) (optional-box-view txopt)])
+             (when (> txn 0)
+               (let-view ([tx (slice-at txs 0)])
+                 (set! crc
+                   (handle
+                     (let ([nv (db-engine-commit-cow eng tx)])
+                       (mut-set! out-ver nv)
+                       0)
+                     [(Conflict) 1]
+                     [(DiskIO) -1]))
+                 (rt-commit-slot-set-status! sl
+                   (if (= crc 1) RT_SQLITE_BUSY_SNAPSHOT RT_SQLITE_OK)))))
+           (rt-commit-slot-put-tx! sl txopt))))
      crc]
     [else 0]))
 
@@ -1231,6 +1261,105 @@
             (mut-set! tx-slot (replace-field! inner tx (box-empty #:types (TxState)))))))
       rc)))
 
+;; Helper: drain queued local/CoW follower batches until `commit-q` is empty,
+;; locking `commit-q` once per batch and signaling each follower's slot condvar.
+(define-fn (rt-sdb-drain-local-commit-queue! [sdb : (Ref RtSharedDb)] [self-id : u64]) -> Unit
+  (loop ()
+    (var [batch-slots : (Vec (Shared RtCommitSlot)) (vec-new #:types ((Shared RtCommitSlot)))])
+    (var [has-batch : bool #f])
+    (with-view ([qmu sdb -> commit-q])
+      (let-view ([q (mutex-lock-view qmu)])
+        (if (with-view ([qu q -> queue]) (> (vec-len qu) 0))
+            (begin
+              (set! batch-slots (replace-field! q queue (vec-new #:types ((Shared RtCommitSlot)))))
+              (set! has-batch #t))
+            (begin
+              (set-field! q leader-active #f)
+              (with-view ([ca sdb -> commit-active])
+                (atomic-store! ca 0 #:order release))))))
+    (when has-batch
+      (let ([bn (vec-len batch-slots)])
+        (when (> bn 0)
+          (var [batch-new-ver : u64 0])
+          (var [io-err-rc : i32 RT_SQLITE_OK])
+          (rt-commit-exec-lock! sdb)
+          (with-view ([eng sdb -> engine])
+            (handle
+              (sql-cp-local-commit-batch! eng (field sdb is-cow) (= bn 1) batch-new-ver io-err-rc)
+              [(CpBatchOp _e op b arg _ov)
+               (rt-apply-batch-slots! eng batch-slots op b arg)]
+              [(CpCommitSideOp _e op arg ov)
+               (rt-commit-side-op! sdb batch-slots eng op arg ov)]))
+          (rt-commit-exec-unlock! sdb)
+          (when (and (field sdb is-cow)
+                     (!= (with-view ([eng sdb -> engine]) (db-engine-schema-epoch eng))
+                         (with-view ([lse sdb -> last-schema-epoch]) (atomic-load lse #:order acquire))))
+            (rt-sdb-sync-cow-if-needed! sdb))
+          (let-view ([(xs n) (vec-slice batch-slots)])
+            (for-index ([i n])
+              (let-view ([sh (slice-at xs i)] [sl (shared-deref sh)])
+                (let ([is-self (= (rt-ref-id sl) self-id)])
+                  (with-view ([smu sl -> mu] [scv sl -> cv])
+                    (let-view ([inner (mutex-lock-view smu)])
+                      (when (and (!= io-err-rc RT_SQLITE_OK) (= (field inner status) RT_SQLITE_OK))
+                        (set-field! inner status io-err-rc))
+                      (set-field! inner new-ver batch-new-ver)
+                      (set-field! inner done #t))
+                    (unless is-self
+                      (condvar-signal! scv)))))))))
+      (recur))))
+
+(define-fn (rt-sdb-commit-local-direct! [sdb : (Ref RtSharedDb)]
+                                        [tx-slot : (Mut (OptionalBox TxState))]
+                                        [out-ver : (Mut u64)]) -> i32
+  (var [rc : i32 RT_SQLITE_OK])
+  (var [new-ver : u64 0])
+  (rt-commit-exec-lock! sdb)
+  (rt-errno-clear!)
+  (sqlite_io_set_page_err 0)
+  (if (field sdb is-cow)
+      (let-view ([(txs txn) (optional-box-view tx-slot)])
+        (when (> txn 0)
+          (let-view ([tx (slice-at txs 0)])
+            (let ([r : i32
+                   (with-view ([eng sdb -> engine])
+                     (handle
+                       (let ([nv (db-engine-commit-cow eng tx)])
+                         (set! new-ver nv)
+                         0)
+                       [(Conflict) 1]
+                       [(DiskIO) -1]))])
+              (cond
+                [(= r 1) (set! rc RT_SQLITE_BUSY_SNAPSHOT)]
+                [(< r 0)
+                 (let ([perr (sqlite_io_take_page_err)]
+                       [enospc (rt-errno-is-enospc?)])
+                   (set! rc (cond
+                              [(= perr 1) RT_SQLITE_CORRUPT]
+                              [(= perr 3) RT_SQLITE_BUSY]
+                              [enospc RT_SQLITE_FULL]
+                              [else RT_SQLITE_IOERR_WRITE])))]
+                [else (void)])))))
+      (with-view ([eng sdb -> engine])
+        (var [batch : CommitBatch (db-batch-begin-mem eng)])
+        (let-view ([(txs txn) (optional-box-mut-view tx-slot)])
+          (when (> txn 0)
+            (let-view #:mut ([tx (slice-at txs 0)])
+              (let ([arc (db-batch-try-apply-status! eng batch tx)])
+                (set! rc (cond
+                           [(= arc 0) RT_SQLITE_OK]
+                           [(= arc 3) RT_SQLITE_CORRUPT]
+                           [(= arc 2) RT_SQLITE_IOERR_READ]
+                           [else RT_SQLITE_BUSY_SNAPSHOT]))))))
+        (set! new-ver (db-batch-publish! eng batch))))
+  (rt-commit-exec-unlock! sdb)
+  (when (and (field sdb is-cow)
+             (!= (with-view ([eng sdb -> engine]) (db-engine-schema-epoch eng))
+                 (with-view ([lse sdb -> last-schema-epoch]) (atomic-load lse #:order acquire))))
+    (rt-sdb-sync-cow-if-needed! sdb))
+  (mut-set! out-ver new-ver)
+  rc)
+
 (define-fn (rt-sdb-commit-tx! [sdb : (Ref RtSharedDb)]
                               [tx-slot : (Mut (OptionalBox TxState))]
                               [out-ver : (Mut u64)]) -> i32
@@ -1251,7 +1380,27 @@
     (return RT_SQLITE_OK))
   (when (field sdb is-object)
     (return (rt-sdb-commit-tx-object! sdb tx-slot out-ver)))
-  ;; Local / CoW group commit via Mutex + Condvar
+  ;; Local / CoW group commit via Mutex + Condvar. Followers block their thread
+  ;; until the leader is done, so nobody pauses here.
+  (time-slice-hold!)
+  ;; Direct uncontended leader fast path: only probe when no leader is active,
+  ;; claiming leadership without allocating a heap `RtCommitSlot` or `Vec`.
+  (when (= (with-view ([ca sdb -> commit-active]) (atomic-load ca #:order relaxed)) 0)
+    (var [became-leader : bool #f])
+    (with-view ([qmu sdb -> commit-q])
+      (let-view ([q (mutex-lock-view qmu)])
+        (when (and (not (field q leader-active))
+                   (with-view ([qu q -> queue]) (= (vec-len qu) 0)))
+          (set-field! q leader-active #t)
+          (with-view ([ca sdb -> commit-active])
+            (atomic-store! ca 1 #:order release))
+          (set! became-leader #t))))
+    (when became-leader
+      (let ([rc (rt-sdb-commit-local-direct! sdb tx-slot out-ver)])
+        (rt-sdb-drain-local-commit-queue! sdb 0)
+        (time-slice-release!)
+        (return rc))))
+  ;; Contended path: enqueue slot with a single `commit-q` lock acquisition.
   (var [moved-tx : (OptionalBox TxState) (box-empty #:types (TxState))])
   (swap! moved-tx tx-slot)
   (let* ([slot (share (RtCommitSlot (mutex-new (RtCommitSlotInner moved-tx RT_SQLITE_OK 0 #f 0))
@@ -1264,67 +1413,31 @@
           (vec-push! qu (shared-clone slot)))
         (when (not (field q leader-active))
           (set-field! q leader-active #t)
+          (with-view ([ca sdb -> commit-active])
+            (atomic-store! ca 1 #:order release))
           (set! is-leader #t))))
-    (if (not is-leader)
-        ;; Follower waits on its own slot condvar
+    (var [rc : i32 RT_SQLITE_OK])
+    (if is-leader
+        (begin
+          (rt-sdb-drain-local-commit-queue! sdb self-id)
+          (let-view ([sl (shared-deref slot)])
+            (with-view ([smu sl -> mu])
+              (let-view ([inner (mutex-lock-view smu)])
+                (set! rc (field inner status))
+                (mut-set! out-ver (field inner new-ver))
+                (mut-set! tx-slot (replace-field! inner tx (box-empty #:types (TxState))))))))
+        ;; Follower waits on its own slot condvar and extracts result under the same lock.
         (let-view ([sl (shared-deref slot)])
           (with-view ([smu sl -> mu] [scv sl -> cv])
             (let-view ([(inner tok) (mutex-lock-cond-view smu)])
               (loop ()
                 (when (not (field inner done))
                   (condvar-wait! scv tok inner)
-                  (recur))))))
-        ;; Leader drains queue until empty
-        (loop ()
-          (var [batch-slots : (Vec (Shared RtCommitSlot)) (vec-new #:types ((Shared RtCommitSlot)))])
-          (with-view ([qmu sdb -> commit-q])
-            (let-view ([q (mutex-lock-view qmu)])
-              (set! batch-slots (replace-field! q queue (vec-new #:types ((Shared RtCommitSlot)))))))
-          (let ([bn (vec-len batch-slots)])
-            (when (> bn 0)
-              (var [batch-new-ver : u64 0])
-              (var [io-err-rc : i32 RT_SQLITE_OK])
-              (rt-commit-exec-lock! sdb)
-              (with-view ([eng sdb -> engine])
-                (handle
-                  (sql-cp-local-commit-batch! eng (field sdb is-cow) (= bn 1) batch-new-ver io-err-rc)
-                  [(CpBatchOp _e op b arg _ov)
-                   (rt-apply-batch-slots! eng batch-slots op b arg)]
-                  [(CpCommitSideOp _e op arg ov)
-                   (rt-commit-side-op! sdb batch-slots eng op arg ov)]))
-              (rt-commit-exec-unlock! sdb)
-              (when (and (field sdb is-cow)
-                         (!= (with-view ([eng sdb -> engine]) (db-engine-schema-epoch eng))
-                             (with-view ([lse sdb -> last-schema-epoch]) (atomic-load lse #:order acquire))))
-                (rt-sdb-sync-cow-if-needed! sdb))
-              (let-view ([(xs n) (vec-slice batch-slots)])
-                (for-index ([i n])
-                  (let-view ([sh (slice-at xs i)] [sl (shared-deref sh)])
-                    (let ([is-self (= (rt-ref-id sl) self-id)])
-                      (with-view ([smu sl -> mu] [scv sl -> cv])
-                        (let-view ([inner (mutex-lock-view smu)])
-                          (when (and (!= io-err-rc RT_SQLITE_OK) (= (field inner status) RT_SQLITE_OK))
-                            (set-field! inner status io-err-rc))
-                          (set-field! inner new-ver batch-new-ver)
-                          (set-field! inner done #t))
-                        (unless is-self
-                          (condvar-signal! scv)))))))))
-          (let ([more (with-view ([qmu sdb -> commit-q])
-                        (let-view ([q (mutex-lock-view qmu)])
-                          (if (with-view ([qu q -> queue]) (> (vec-len qu) 0))
-                              #t
-                              (begin
-                                (set-field! q leader-active #f)
-                                #f))))])
-            (when more (recur)))))
-    ;; Extract result & restore TxState ownership
-    (var [rc : i32 RT_SQLITE_OK])
-    (let-view ([sl (shared-deref slot)])
-      (with-view ([smu sl -> mu])
-        (let-view ([inner (mutex-lock-view smu)])
-          (set! rc (field inner status))
-          (mut-set! out-ver (field inner new-ver))
-          (mut-set! tx-slot (replace-field! inner tx (box-empty #:types (TxState)))))))
+                  (recur)))
+              (set! rc (field inner status))
+              (mut-set! out-ver (field inner new-ver))
+              (mut-set! tx-slot (replace-field! inner tx (box-empty #:types (TxState))))))))
+    (time-slice-release!)
     rc))
 
 (define-fn (rt-sdb-checkpoint! [sdb : (Ref RtSharedDb)]
@@ -1429,6 +1542,7 @@
                   (mutex-new (RtCommitQueue (vec-new #:types ((Shared RtCommitSlot)))
                                             #f (vec-new #:types (u64))
                                             #f (vec-new #:types (u64))))
+                  (atomic-u64-new 0)
                   (rt-manual-lock-new)
                   eng
                   is-cow?
@@ -1457,6 +1571,158 @@
      (let-view ([(sa na) (cstring-view a)] [(sb nb) (cstring-view b)])
        (and (= na nb) (slice-equal? sa 0 sb 0 na)))]))
 
+;; Finds an open database in the registry and takes a reference to it. A
+;; read-only one is used only if `want-ro` and no writable one is there.
+(define-fn (rt-registry-find! [reg : (Mut RtDbRegistry)] [key : (Ref CString)] [want-ro : bool]
+                              [out-sdb : (Mut OptSharedDb)]) -> bool
+  (var [ro-idx : u64 #xffffffffffffffff])
+  (var [hit-idx : u64 #xffffffffffffffff])
+  (with-view ([es reg -> entries])
+    (let ([cnt (vec-len es)])
+      (loop ([i : u64 0]) #:invariant (<= i cnt)
+        (when (< i cnt)
+          (let ([matched
+                 (vec-with-ref es i
+                   (lambda ([e : (Ref RtDbRegEntry)])
+                     (let-view ([sdb (shared-deref (field e sdb))])
+                       (with-view ([rk sdb -> registry-key])
+                         (if (rt-cstr-eq-cstring? rk key)
+                             (if (field sdb is-readonly) 2 1)
+                             0))))
+                   0)])
+            (cond
+              [(= matched 1) (set! hit-idx i)]
+              [(and (= matched 2) (= ro-idx #xffffffffffffffff))
+               (set! ro-idx i)
+               (recur (+! i 1))]
+              [else (recur (+! i 1))]))))))
+  (var [found : bool #f])
+  (let ([chosen (if (!= hit-idx #xffffffffffffffff)
+                    hit-idx
+                    (if want-ro ro-idx #xffffffffffffffff))])
+    (with-view #:mut ([es reg -> entries])
+      (let-view ([(xs xn) (vec-mut-slice es)])
+        (when (< chosen xn)
+          (let-view #:mut ([e (slice-at xs chosen)])
+            (set-field! e refcount (+ (field e refcount) 1))
+            (mut-set! out-sdb (SdbSome (shared-clone (field e sdb))))
+            (set! found #t))))))
+  found)
+
+(define-fn (rt-registry-opening-idx [reg : (Ref RtDbRegistry)] [key : (Ref CString)]) -> i64
+  (var [at : i64 -1])
+  (with-view ([os reg -> opening])
+    (let-view ([(xs n) (vec-slice os)])
+      (for-index ([i n])
+        (let-view ([k (slice-at xs i)])
+          (when (rt-cstr-eq-cstring? k key) (set! at (zext i64 i)))))))
+  at)
+
+;; Returns #t with a reference to the database that is registered under `key`,
+;; or #f: then the caller opens it, without the registry's mutex because that
+;; may suspend, and ends with `rt-registry-finish-open!`. Waits while another
+;; connection opens the same key.
+(define-fn (rt-registry-find-or-claim! [reg-mu : (Ref (Mutex RtDbRegistry))]
+                                       [key : (Ref CString)] [want-ro : bool]
+                                       [out-sdb : (Mut OptSharedDb)]) -> bool
+  (loop ()
+    (var [state : i32 0]) ; 1 = found, 2 = claimed
+    (var [wait-tok : u64 0])
+    (let-view ([reg (mutex-lock-view reg-mu)])
+      (cond
+        [(rt-registry-find! reg key want-ro out-sdb) (set! state 1)]
+        [(< (rt-registry-opening-idx reg key) 0)
+         (with-view #:mut ([os reg -> opening]) (vec-push! os (cstring-clone key)))
+         (set! state 2)]
+        [else
+         (set! wait-tok (rt-obj-barrier-create))
+         (when (!= wait-tok 0)
+           (with-view #:mut ([ws reg -> open-waiters]) (vec-push! ws wait-tok)))]))
+    (when (!= state 0) (return (= state 1)))
+    (if (!= wait-tok 0)
+        (begin
+          (ignore (fiber-park! wait-tok))
+          (rt-obj-barrier-release! wait-tok))
+        (rt-nanosleep-us! 200))
+    (recur)))
+
+;; Registers what the claim opened, if anything, and wakes those who wait.
+(define-fn (rt-registry-finish-open! [reg-mu : (Ref (Mutex RtDbRegistry))]
+                                     [key : (Ref CString)] [opened : (Ref OptSharedDb)]) -> Unit
+  (var [wakes : (Vec u64) (vec-new #:types (u64))])
+  (let-view ([reg (mutex-lock-view reg-mu)])
+    (match opened
+      [(SdbSome sh)
+       (with-view #:mut ([es reg -> entries])
+         (vec-push! es (RtDbRegEntry (shared-clone sh) 1)))]
+      [(SdbNone) (void)])
+    (let ([at (rt-registry-opening-idx reg key)])
+      (when (>= at 0)
+        (with-view #:mut ([os reg -> opening])
+          (ignore (vec-swap-remove! os (zext u64 at))))))
+    (set! wakes (replace-field! reg open-waiters (vec-new #:types (u64)))))
+  (rt-obj-wake-waiters! wakes))
+
+;; Opens a database that is not in the registry, with its catalog, its commit
+;; and its sync policy. Sets `out-sdb` only if it returns RT_SQLITE_OK.
+(define-fn (rt-sdb-open-new! [path : (Ref (Slice u8 n))] [n : u64]
+                             [canon : CString] [reg-key : CString]
+                             [is-obj : bool] [is-mem : bool] [want-ro : bool]
+                             [allow-create : bool]
+                             [out-sdb : (Mut OptSharedDb)]) -> i32
+  (var [open-rc : i32 RT_SQLITE_OK])
+  (var [eng-opt : (OptionalBox DbEngine) (box-empty #:types (DbEngine))])
+  (if is-mem
+      (set! eng-opt (box-present (db-engine-new)))
+      (let ([cache-sets (rt-env-cache-sets)])
+        (if is-obj
+            (let ([uri-b (bytes-from-slice path n)])
+              (handle
+                (set! eng-opt (box-present (db-engine-open-object-uri-ex uri-b cache-sets allow-create)))
+                [(DiskIO)  (set! open-rc RT_SQLITE_CANTOPEN)]
+                [(Corrupt) (set! open-rc RT_SQLITE_CORRUPT)]))
+            (let ([path-b (if (not (cstring-null? canon))
+                              (let-view ([(cs cn) (cstring-view canon)])
+                                (bytes-from-slice cs cn))
+                              (bytes-from-slice path n))])
+              (handle
+                (set! eng-opt (box-present (db-engine-open-cow-ex path-b cache-sets want-ro)))
+                [(DiskIO)       (set! open-rc RT_SQLITE_CANTOPEN)]
+                [(Corrupt)      (set! open-rc RT_SQLITE_CORRUPT)]
+                [(SqliteFormat) (set! open-rc RT_SQLITE_NOTADB)])))))
+  (when (or (!= open-rc RT_SQLITE_OK) (box-empty? eng-opt))
+    (return (if (!= open-rc RT_SQLITE_OK) open-rc RT_SQLITE_CANTOPEN)))
+  ;; Extract DbEngine out of OptionalBox into RtSharedDb
+  (let-view ([(es en) (optional-box-mut-view eng-opt)])
+    (when (= en 0) (return RT_SQLITE_CANTOPEN))
+    (let-view #:mut ([e0 (slice-at es 0)])
+      (let* ([is-cow (not is-mem)]
+             [eng-ro (if is-cow (db-engine-cow-read-only? e0) #f)]
+             [is-ro (or eng-ro (and (not is-obj) (not is-mem) want-ro))])
+        (var [moved-eng : DbEngine (db-engine-new)])
+        (swap! moved-eng e0)
+        (let ([sdb-sh (rt-sdb-alloc canon reg-key moved-eng is-cow is-obj is-ro)])
+          (when is-cow
+            (let-view ([sdb (shared-deref sdb-sh)])
+              (rt-rebuild-catalog-from-cow-engine! sdb)
+              (with-view ([eng sdb -> engine])
+                (db-engine-reset-stats! eng))))
+          (when is-obj
+            (let ([cp (s3-parse-uri-commit-policy path n)])
+              (when (or (> (field cp linger-ms) 0)
+                        (> (field cp flush-ms) 0)
+                        (> (field cp flush-max-commits) 0))
+                (ignore (rt-sdb-set-commit-policy! sdb-sh
+                          (field cp linger-ms) (field cp flush-ms)
+                          (field cp flush-max-commits)))))
+            (let ([sp (s3-parse-uri-sync-policy path n)])
+              (when (or (> (field sp sync-ms) 0)
+                        (!= (zext u64 (field sp max-stale-ms)) RT_DB_SYNC_STALE_DISABLED))
+                (ignore (rt-sdb-set-sync-policy! sdb-sh
+                          (field sp sync-ms) (field sp max-stale-ms))))))
+          (mut-set! out-sdb (SdbSome sdb-sh))
+          RT_SQLITE_OK)))))
+
 (define-fn (rt-sdb-acquire-ex! [path : (Ref (Slice u8 n))] [n : u64]
                                [flags : i32] [shared-mem? : bool]
                                [out-sdb : (Mut OptSharedDb)]) -> i32
@@ -1471,6 +1737,7 @@
                       (or (= n 0) is-mem-lit
                           (!= (bitand flags RT_SQLITE_OPEN_MEMORY) 0)))]
          [want-ro (!= (bitand flags RT_SQLITE_OPEN_READONLY) 0)]
+         [allow-create (!= (bitand flags RT_SQLITE_OPEN_CREATE) 0)]
          [canon : CString
           (cond
             [is-obj (cstring-copy path n)]
@@ -1492,101 +1759,14 @@
                  (cstring-copy ks kn)))]
             [else (cstring-null)])])
     (when is-obj (rt-ensure-object-runtime-hooks!))
+    (when (cstring-null? reg-key)
+      (return (rt-sdb-open-new! path n canon reg-key is-obj is-mem want-ro allow-create out-sdb)))
     (let-view ([reg-mu (once-box-get-or-init (static-ref RT_DB_REGISTRY) rt-init-registry)])
-      (let-view ([reg (mutex-lock-view reg-mu)])
-        ;; 1. Lookup existing registered entry
-        (when (not (cstring-null? reg-key))
-          (var [ro-idx : u64 #xffffffffffffffff])
-          (var [hit-idx : u64 #xffffffffffffffff])
-          (with-view ([es reg -> entries])
-            (let ([cnt (vec-len es)])
-              (loop ([i : u64 0]) #:invariant (<= i cnt)
-                (when (< i cnt)
-                  (let ([matched
-                         (vec-with-ref es i
-                           (lambda ([e : (Ref RtDbRegEntry)])
-                             (let-view ([sdb (shared-deref (field e sdb))])
-                               (with-view ([rk sdb -> registry-key])
-                                 (if (rt-cstr-eq-cstring? rk reg-key)
-                                     (if (field sdb is-readonly) 2 1)
-                                     0))))
-                           0)])
-                    (cond
-                      [(= matched 1) (set! hit-idx i)]
-                      [(and (= matched 2) (= ro-idx #xffffffffffffffff))
-                       (set! ro-idx i)
-                       (recur (+! i 1))]
-                      [else (recur (+! i 1))]))))))
-          (let ([chosen (if (!= hit-idx #xffffffffffffffff)
-                            hit-idx
-                            (if (and want-ro (!= ro-idx #xffffffffffffffff))
-                                ro-idx
-                                #xffffffffffffffff))])
-            (when (!= chosen #xffffffffffffffff)
-              (with-view #:mut ([es reg -> entries])
-                (let-view ([(xs xn) (vec-mut-slice es)])
-                  (when (< chosen xn)
-                    (let-view #:mut ([e (slice-at xs chosen)])
-                      (set-field! e refcount (+ (field e refcount) 1))
-                      (mut-set! out-sdb (SdbSome (shared-clone (field e sdb))))))))
-              (return RT_SQLITE_OK))))
-        ;; 2. Open new DbEngine
-        (var [open-rc : i32 RT_SQLITE_OK])
-        (var [eng-opt : (OptionalBox DbEngine) (box-empty #:types (DbEngine))])
-        (if is-mem
-            (set! eng-opt (box-present (db-engine-new)))
-            (let ([cache-sets (rt-env-cache-sets)])
-              (if is-obj
-                  (let ([uri-b (bytes-from-slice path n)])
-                    (handle
-                      (set! eng-opt (box-present (db-engine-open-object-uri uri-b cache-sets)))
-                      [(DiskIO)  (set! open-rc RT_SQLITE_CANTOPEN)]
-                      [(Corrupt) (set! open-rc RT_SQLITE_CORRUPT)]))
-                  (let ([path-b (if (not (cstring-null? canon))
-                                    (let-view ([(cs cn) (cstring-view canon)])
-                                      (bytes-from-slice cs cn))
-                                    (bytes-from-slice path n))])
-                    (handle
-                      (set! eng-opt (box-present (db-engine-open-cow-ex path-b cache-sets want-ro)))
-                      [(DiskIO)       (set! open-rc RT_SQLITE_CANTOPEN)]
-                      [(Corrupt)      (set! open-rc RT_SQLITE_CORRUPT)]
-                      [(SqliteFormat) (set! open-rc RT_SQLITE_NOTADB)])))))
-        (when (or (!= open-rc RT_SQLITE_OK) (box-empty? eng-opt))
-          (return (if (!= open-rc RT_SQLITE_OK) open-rc RT_SQLITE_CANTOPEN)))
-        ;; Extract DbEngine out of OptionalBox into RtSharedDb
-        (let-view ([(es en) (optional-box-mut-view eng-opt)])
-          (when (= en 0) (return RT_SQLITE_CANTOPEN))
-          (let-view #:mut ([e0 (slice-at es 0)])
-            (let* ([is-cow (not is-mem)]
-                   [eng-ro (if is-cow (db-engine-cow-read-only? e0) #f)]
-                   [is-ro (or eng-ro (and (not is-obj) (not is-mem) want-ro))]
-                   [has-reg (not (cstring-null? reg-key))])
-              (var [moved-eng : DbEngine (db-engine-new)])
-              (swap! moved-eng e0)
-              (let ([sdb-sh (rt-sdb-alloc canon reg-key moved-eng is-cow is-obj is-ro)])
-              (when is-cow
-                (let-view ([sdb (shared-deref sdb-sh)])
-                  (rt-rebuild-catalog-from-cow-engine-locked! sdb)
-                  (with-view ([eng sdb -> engine])
-                    (db-engine-reset-stats! eng))))
-              (when is-obj
-                (let ([cp (s3-parse-uri-commit-policy path n)])
-                  (when (or (> (field cp linger-ms) 0)
-                            (> (field cp flush-ms) 0)
-                            (> (field cp flush-max-commits) 0))
-                    (ignore (rt-sdb-set-commit-policy! sdb-sh
-                              (field cp linger-ms) (field cp flush-ms)
-                              (field cp flush-max-commits)))))
-                (let ([sp (s3-parse-uri-sync-policy path n)])
-                  (when (or (> (field sp sync-ms) 0)
-                            (!= (zext u64 (field sp max-stale-ms)) RT_DB_SYNC_STALE_DISABLED))
-                    (ignore (rt-sdb-set-sync-policy! sdb-sh
-                              (field sp sync-ms) (field sp max-stale-ms))))))
-              (when has-reg
-                (with-view #:mut ([rent reg -> entries])
-                  (vec-push! rent (RtDbRegEntry (shared-clone sdb-sh) 1))))
-              (mut-set! out-sdb (SdbSome sdb-sh))
-              RT_SQLITE_OK))))))))
+      (if (rt-registry-find-or-claim! reg-mu reg-key want-ro out-sdb)
+          RT_SQLITE_OK
+          (let ([rc (rt-sdb-open-new! path n canon (cstring-clone reg-key) is-obj is-mem want-ro allow-create out-sdb)])
+            (rt-registry-finish-open! reg-mu reg-key out-sdb)
+            rc)))))
 
 (define-fn (rt-sdb-acquire! [path : (Ref (Slice u8 n))] [n : u64]
                             [flags : i32] [out-sdb : (Mut OptSharedDb)]) -> i32
@@ -1596,6 +1776,7 @@
                                           [take-ownership : i32] [cache-dir : (Ptr u8)]
                                           [cache-mb : u64] [chunk-pages : u64]
                                           [ref-kind : i32] [ref-name : (Ptr u8)]
+                                          [allow-create : bool]
                                           [out-sdb : (Mut OptSharedDb)]) -> i32
   (mut-set! out-sdb (SdbNone))
   (rt-ensure-object-runtime-hooks!)
@@ -1613,7 +1794,7 @@
     (var [open-rc : i32 RT_SQLITE_OK])
     (var [eng-opt : (OptionalBox DbEngine) (box-empty #:types (DbEngine))])
     (handle
-      (set! eng-opt (box-present (db-engine-open-object-handle obj-h (rt-env-cache-sets))))
+      (set! eng-opt (box-present (db-engine-open-object-handle-ex obj-h (rt-env-cache-sets) allow-create)))
       [(DiskIO)  (set! open-rc RT_SQLITE_CANTOPEN)]
       [(Corrupt) (set! open-rc RT_SQLITE_CORRUPT)])
     (when (or (!= open-rc RT_SQLITE_OK) (box-empty? eng-opt))
@@ -1633,7 +1814,7 @@
                               (let-view ([(ds dn) (bytes-slice d)]) (cstring-copy ds dn))))]
                  [sdb-sh (rt-sdb-alloc canon (cstring-null) moved-eng #t #t is-ro)])
             (let-view ([sdb (shared-deref sdb-sh)])
-              (rt-rebuild-catalog-from-cow-engine-locked! sdb)
+              (rt-rebuild-catalog-from-cow-engine! sdb)
               (with-view ([eng sdb -> engine]) (db-engine-reset-stats! eng)))
             (mut-set! out-sdb (SdbSome sdb-sh))
             RT_SQLITE_OK))))))

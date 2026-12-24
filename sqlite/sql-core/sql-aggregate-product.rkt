@@ -8,7 +8,7 @@
          (only-in "../runtime/aggregate-scan.rkt" SqlAggInterrupt)
          (only-in "../runtime/sql-rows.rkt" SqlCollate))
 (provide SqlProduct sql-product-new sql-product-bind! sql-product-value!
-         sql-engine-product! sql-tx-product!)
+         sql-engine-product! sql-engine-product-obj! sql-tx-product!)
 
 (define-struct SqlProduct #:layout c
   [table : SqlColumn] [rows : u64] [steps : u64] [status : i32]
@@ -105,6 +105,26 @@
                (consume-product! p s 0 buf off len)
                (when (!= (field p status) 0) (perform ProductStop))])
             (handle (db-engine-scan-range-span-fast eng tid -9223372036854775808 9223372036854775807)
+              [(EmitKvSpan key buf off len)
+               (consume-product! p s key buf off len)
+               (when (!= (field p status) 0) (perform ProductStop))]))
+        0)
+      [(ProductStop) (finish-product! s (field p status))]
+      [(TableNotFound) -1])))
+
+(define-fn (sql-engine-product-obj! [eng : (Ref DbEngine)] [p : (Mut SqlProduct)]
+                                    [s : (Mut SqlAggregates)]) -> i32
+  #:effects (SqlAggInterrupt SqlCollate)
+  (let* ([tid (field (field p table) table-id)]
+         [cid (db-engine-table-clustered-idx eng tid)])
+    (handle
+      (begin
+        (if (>= cid 0)
+            (handle (db-engine-idx-scan-all-kv-span-obj eng (zext u32 cid))
+              [(KEmitKvSpan _kb _ko _kl buf off len)
+               (consume-product! p s 0 buf off len)
+               (when (!= (field p status) 0) (perform ProductStop))])
+            (handle (db-engine-scan-range-span-obj eng tid -9223372036854775808 9223372036854775807)
               [(EmitKvSpan key buf off len)
                (consume-product! p s key buf off len)
                (when (!= (field p status) 0) (perform ProductStop))]))

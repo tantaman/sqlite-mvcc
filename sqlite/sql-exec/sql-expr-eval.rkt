@@ -291,9 +291,10 @@
                 (if (< (zext u64 cidx) n1)
                     (begin (mut-set! out-idx (zext u64 cidx)) 4)
                     -1)
-                (begin
-                  (mut-set! tmp (if (field ctx has-rowid1) (cell-int (field ctx rowid1)) (sql-null-cell)))
-                  0))]
+                ;; Without a second row, depth 1 is the row of an outer query.
+                (if (field ctx has-rowid1)
+                    (begin (mut-set! tmp (cell-int (field ctx rowid1))) 0)
+                    -1))]
            [else -1]))]
       [else -1])))
 
@@ -834,9 +835,9 @@
                               (mut-set! out (sql-cell-clone cv)))))
                       #t)
                     #f)
-                (begin
-                  (mut-set! out (if (field ctx has-rowid1) (cell-int (field ctx rowid1)) (sql-null-cell)))
-                  #t))]
+                (if (field ctx has-rowid1)
+                    (begin (mut-set! out (cell-int (field ctx rowid1))) #t)
+                    #f))]
            [else #f]))]
       [EXPR_BIN
        (let ([op (field e op)])

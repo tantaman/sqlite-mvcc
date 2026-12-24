@@ -55,6 +55,7 @@ make daemon
 | `--listen <host:port>` | TCP listen address (`''` for Unix-socket-only) | `127.0.0.1:8080` |
 | `--unix <path>` | Optional Unix domain socket path | Disabled |
 | `--workers <N>` | Reactor + `db_worker` threads (`1..64`) | CPU count |
+| `--time-slice-us <N>` | With `--s3`, a statement that has run for `N` µs lets others on its thread run (`0` = never). See [What takes turns](concurrency.md#what-takes-turns-in-the-daemon) | `1000` |
 | `--idle-tx-ms <N>` | Auto-rollback idle interactive transactions after `N` ms | `30000` |
 | `--stmt-timeout-ms <N>` | Interrupt runaway statements after `N` ms | `30000` |
 | `--max-snapshot-lag <N>` | Abort transactions older than `N` commits (`0` = unlimited) | `0` |
@@ -66,7 +67,7 @@ make daemon
 | `--max-rows <N>` | Max rows returned per statement | `100000` |
 | `--max-response-bytes <N>` | Max response JSON bytes | `33554432` (32 MiB) |
 | `--checkpoint-interval-ms <N>` | Periodic local checkpoint interval (ms) | `0` |
-| `--sweep-interval-ms <N>` | Periodic S3 branch-safe GC sweep interval (ms) | `0` |
+| `--sweep-interval-ms <N>` | Periodic S3 branch-safe GC sweep. `0` is off. Any other value sweeps every open database about every 5 s, whatever the value, and keeps idle ones open | `0` |
 
 ### Auth & routing
 
@@ -140,6 +141,10 @@ curl -s http://127.0.0.1:8080/v1/dbs/default/pipeline -d '{
 Supported pipeline request types: `begin` (`"read_write"` | `"read_only"`), `execute`, `commit`, `rollback`, `close`.
 
 Single-statement shorthand (`POST /v1/dbs/{db}/execute`) accepts `sql`, `args`, `named_args`, `baton`, `begin` (`"read_write"` | `"read_only"` | `true`), `commit`, `rollback`, `close`, and `want_rows`.
+
+### Branch statements in SQL
+
+`CREATE BRANCH`, `DROP SNAPSHOT` and [the others](branching.md#branch--snapshot-ddl) work in `/pipeline` and `/execute`, for the same roles as the routes below. `DROP`, `RESET` and `PROMOTE`, and `PRAGMA branch_sweep`, need Admin. `USE BRANCH` is `FORBIDDEN` for everyone: it would move all who share that database's engine, so each request names its branch with `?branch=`.
 
 ### Branching, snapshots, diff & ops plane
 

@@ -12,98 +12,98 @@ Both builds used the same unmodified upstream `speedtest1.c` (SHA-256 `e071ce555
 
 ## Single-threaded results
 
-At size 100, MVCC SQLite ran faster than stock SQLite on 41 of the [44 timed `speedtest1` workloads](#individual-speedtest1-results) and tied on the other three: adding a column and querying it (210, 1 ms), updating all 50,000 rows in one statement (250, 6 ms), and summing the added column after updates (260, 1 ms). The 30 main workloads include the `WITHOUT ROWID` tests.
+At size 100, MVCC SQLite ran faster than stock SQLite on 42 of the [44 timed `speedtest1` workloads](#individual-speedtest1-results), tied on one (summing the added column after updates: 260, 1 ms), and trailed by 1 ms on one (adding a column and querying it: 210, 2 ms vs 1 ms). The 30 main workloads include the `WITHOUT ROWID` tests.
 
 Times are in milliseconds. Speedup is stock SQLite time divided by MVCC SQLite time. Each engine ran five times at size 100 and three times at sizes 25 and 250.
 
 | Size | Testset | SQLite (ms) | MVCC SQLite (ms) | Speedup |
 |--:|:--|--:|--:|--:|
-| 25 | `main` | 259 | 196 | 1.32× |
-| 25 | `cte` | 147 | 75 | 1.96× |
-| 25 | `fp` | 205 | 66 | 3.11× |
-| 25 | `parsenumber` | 7 | 3 | 2.33× |
-| 100 | `main` | 1555 | 917 | 1.70× |
-| 100 | `cte` | 617 | 282 | 2.19× |
-| 100 | `fp` | 941 | 400 | 2.35× |
-| 100 | `parsenumber` | 31 | 12 | 2.58× |
-| 250 | `main` | 6347 | 3464 | 1.83× |
-| 250 | `cte` | 2353 | 1041 | 2.26× |
-| 250 | `fp` | 2986 | 1538 | 1.94× |
-| 250 | `parsenumber` | 79 | 33 | 2.39× |
+| 25 | `main` | 268 | 169 | 1.59× |
+| 25 | `cte` | 149 | 78 | 1.91× |
+| 25 | `fp` | 210 | 65 | 3.23× |
+| 25 | `parsenumber` | 8 | 2 | 4.00× |
+| 100 | `main` | 1609 | 813 | 1.98× |
+| 100 | `cte` | 632 | 277 | 2.28× |
+| 100 | `fp` | 961 | 401 | 2.40× |
+| 100 | `parsenumber` | 32 | 7 | 4.57× |
+| 250 | `main` | 6437 | 3007 | 2.14× |
+| 250 | `cte` | 2357 | 881 | 2.68× |
+| 250 | `fp` | 3014 | 1480 | 2.04× |
+| 250 | `parsenumber` | 78 | 19 | 4.11× |
 
-Stock SQLite led on some individual workloads at sizes 25 and 250. At size 25, indexed range deletes (270) took 15 ms on MVCC SQLite vs 8 ms on SQLite, single-row deletes (280) took 14 ms vs 8 ms, and three other workloads differed by 1 ms (230, 240, 310). At size 250, the four-way join (310) took 967 ms on MVCC SQLite vs 572 ms on SQLite, indexed floating-point range queries (`fp` 130) took 498 ms vs 489 ms, and querying the added column (260) took 4 ms vs 3 ms.
+Stock SQLite led on a few individual workloads at sizes 25 and 250. At size 25, indexed numeric `BETWEEN` queries (160) took 4 ms on MVCC SQLite vs 3 ms on SQLite. At size 250, the four-way join (310) took 821 ms on MVCC SQLite vs 595 ms on SQLite, and adding or querying the added column (210, 260) took 4 ms vs 3 ms each.
 
 ## Individual `speedtest1` results
 
-Each row shows the median of five runs at `--size 100`. Totals sum the individual medians. The three 1.00× results are ties at the timer's 1 ms resolution.
+Each row shows the median of five runs at `--size 100`. Totals sum the individual medians.
 
 ### Main workloads (`main`)
 
 | Test | Workload | SQLite (ms) | MVCC SQLite (ms) | Speedup |
 |--:|:--|--:|--:|--:|
-| 100 | 50,000 inserts without an index | 15 | 11 | 1.36× |
+| 100 | 50,000 inserts without an index | 16 | 10 | 1.60× |
 | 110 | 50,000 ordered inserts with one index | 28 | 19 | 1.47× |
-| 120 | 50,000 unordered inserts with one index | 28 | 19 | 1.47× |
+| 120 | 50,000 unordered inserts with one index | 30 | 20 | 1.50× |
 | 130 | 25 numeric `BETWEEN` queries without an index | 20 | 7 | 2.86× |
-| 140 | 10 `LIKE` queries without an index | 42 | 18 | 2.33× |
-| 142 | 10 `ORDER BY` queries without an index | 61 | 45 | 1.36× |
-| 145 | 10 `ORDER BY` queries with `LIMIT` and no index | 37 | 35 | 1.06× |
-| 150 | Create five indexes | 63 | 45 | 1.40× |
-| 160 | 10,000 indexed numeric `BETWEEN` queries | 20 | 14 | 1.43× |
-| 161 | 10,000 numeric `BETWEEN` queries on a primary key | 19 | 14 | 1.36× |
-| 170 | 10,000 indexed text `BETWEEN` queries | 56 | 35 | 1.60× |
-| 180 | 50,000 inserts with three indexes | 72 | 35 | 2.06× |
-| 190 | Delete and refill one table | 72 | 35 | 2.06× |
-| 200 | `VACUUM` | 79 | 61 | 1.30× |
-| 210 | Add a column and query it | 1 | 1 | 1.00× |
-| 230 | 10,000 indexed numeric range updates | 28 | 24 | 1.17× |
-| 240 | 50,000 single-row updates | 58 | 27 | 2.15× |
-| 250 | Update all 50,000 rows in one statement | 6 | 6 | 1.00× |
+| 140 | 10 `LIKE` queries without an index | 44 | 16 | 2.75× |
+| 142 | 10 `ORDER BY` queries without an index | 63 | 45 | 1.40× |
+| 145 | 10 `ORDER BY` queries with `LIMIT` and no index | 38 | 14 | 2.71× |
+| 150 | Create five indexes | 65 | 46 | 1.41× |
+| 160 | 10,000 indexed numeric `BETWEEN` queries | 20 | 17 | 1.18× |
+| 161 | 10,000 numeric `BETWEEN` queries on a primary key | 20 | 16 | 1.25× |
+| 170 | 10,000 indexed text `BETWEEN` queries | 58 | 35 | 1.66× |
+| 180 | 50,000 inserts with three indexes | 74 | 39 | 1.90× |
+| 190 | Delete and refill one table | 74 | 39 | 1.90× |
+| 200 | `VACUUM` | 80 | 54 | 1.48× |
+| 210 | Add a column and query it | 1 | 2 | 0.50× |
+| 230 | 10,000 indexed numeric range updates | 29 | 23 | 1.26× |
+| 240 | 50,000 single-row updates | 61 | 25 | 2.44× |
+| 250 | Update all 50,000 rows in one statement | 7 | 5 | 1.40× |
 | 260 | Sum the added column after updates | 1 | 1 | 1.00× |
-| 270 | 10,000 indexed numeric range deletes | 94 | 83 | 1.13× |
-| 280 | 50,000 single-row deletes | 92 | 70 | 1.31× |
-| 290 | Refill two 50,000-row tables with `REPLACE` | 138 | 56 | 2.46× |
-| 300 | Refill 50,000 rows using `(b&1)==(a&1)` | 58 | 43 | 1.35× |
-| 310 | 10,000 four-way joins | 142 | 112 | 1.27× |
-| 320 | Subquery in the result set | 95 | 3 | 31.67× |
-| 400 | 70,000 `REPLACE` operations on an integer primary key | 35 | 13 | 2.69× |
-| 410 | 70,000 lookups by integer primary key | 57 | 14 | 4.07× |
-| 500 | 70,000 `REPLACE` operations on a text primary key (`WITHOUT ROWID`) | 46 | 29 | 1.59× |
-| 510 | 70,000 lookups by text primary key (`WITHOUT ROWID`) | 70 | 36 | 1.94× |
-| 520 | `SELECT DISTINCT` on the integer and text primary-key tables | 22 | 6 | 3.67× |
-| | **Total for 30 tests** | **1555** | **917** | **1.70×** |
+| 270 | 10,000 indexed numeric range deletes | 99 | 45 | 2.20× |
+| 280 | 50,000 single-row deletes | 95 | 39 | 2.44× |
+| 290 | Refill two 50,000-row tables with `REPLACE` | 142 | 64 | 2.22× |
+| 300 | Refill 50,000 rows using `(b&1)==(a&1)` | 60 | 45 | 1.33× |
+| 310 | 10,000 four-way joins | 149 | 94 | 1.59× |
+| 320 | Subquery in the result set | 97 | 5 | 19.40× |
+| 400 | 70,000 `REPLACE` operations on an integer primary key | 36 | 15 | 2.40× |
+| 410 | 70,000 lookups by integer primary key | 59 | 13 | 4.54× |
+| 500 | 70,000 `REPLACE` operations on a text primary key (`WITHOUT ROWID`) | 48 | 29 | 1.66× |
+| 510 | 70,000 lookups by text primary key (`WITHOUT ROWID`) | 72 | 26 | 2.77× |
+| 520 | `SELECT DISTINCT` on the integer and text primary-key tables | 23 | 5 | 4.60× |
+| | **Total for 30 tests** | **1609** | **813** | **1.98×** |
 
 ### Common table expressions (`cte`)
 
 | Test | Workload | SQLite (ms) | MVCC SQLite (ms) | Speedup |
 |--:|:--|--:|--:|--:|
-| 100 | Sudoku with recursive `digits` | 114 | 64 | 1.78× |
-| 200 | Sudoku with `VALUES` for `digits` | 116 | 63 | 1.84× |
-| 300 | Mandelbrot set with spacing 0.05 | 268 | 103 | 2.60× |
-| 400 | `EXCEPT` on two 1,000,000-row tables | 119 | 52 | 2.29× |
-| | **Total for 4 tests** | **617** | **282** | **2.19×** |
+| 100 | Sudoku with recursive `digits` | 118 | 66 | 1.79× |
+| 200 | Sudoku with `VALUES` for `digits` | 119 | 65 | 1.83× |
+| 300 | Mandelbrot set with spacing 0.05 | 277 | 94 | 2.95× |
+| 400 | `EXCEPT` on two 1,000,000-row tables | 118 | 52 | 2.27× |
+| | **Total for 4 tests** | **632** | **277** | **2.28×** |
 
 ### Floating point (`fp`)
 
 | Test | Workload | SQLite (ms) | MVCC SQLite (ms) | Speedup |
 |--:|:--|--:|--:|--:|
-| 100 | Insert 1,000,000 floating-point values | 155 | 83 | 1.87× |
-| 110 | 6 range queries | 120 | 57 | 2.11× |
-| 120 | Create three indexes | 377 | 142 | 2.65× |
-| 130 | 35 indexed range queries | 84 | 65 | 1.29× |
+| 100 | Insert 1,000,000 floating-point values | 161 | 83 | 1.94× |
+| 110 | 6 range queries | 121 | 64 | 1.89× |
+| 120 | Create three indexes | 384 | 136 | 2.82× |
+| 130 | 35 indexed range queries | 86 | 65 | 1.32× |
 | 140 | 500,000 calls to `round()` | 55 | 22 | 2.50× |
-| 150 | 2,000,000 calls to `printf()` | 150 | 31 | 4.84× |
-| | **Total for 6 tests** | **941** | **400** | **2.35×** |
+| 150 | 2,000,000 calls to `printf()` | 154 | 31 | 4.97× |
+| | **Total for 6 tests** | **961** | **401** | **2.40×** |
 
 ### Number parsing (`parsenumber`)
 
 | Test | Workload | SQLite (ms) | MVCC SQLite (ms) | Speedup |
 |--:|:--|--:|--:|--:|
-| 100 | Parse 10,000 small integers | 7 | 3 | 2.33× |
-| 110 | Parse 10,000 large integers | 8 | 3 | 2.67× |
-| 200 | Parse 10,000 small real numbers | 8 | 3 | 2.67× |
-| 210 | Parse 10,000 large real numbers | 8 | 3 | 2.67× |
-| | **Total for 4 tests** | **31** | **12** | **2.58×** |
+| 100 | Parse 10,000 small integers | 7 | 1 | 7.00× |
+| 110 | Parse 10,000 large integers | 8 | 2 | 4.00× |
+| 200 | Parse 10,000 small real numbers | 8 | 2 | 4.00× |
+| 210 | Parse 10,000 large real numbers | 9 | 2 | 4.50× |
+| | **Total for 4 tests** | **32** | **7** | **4.57×** |
 
 ## Concurrency
 
@@ -111,17 +111,17 @@ Each row shows the median of five runs at `--size 100`. Totals sum the individua
 
 | Test | Workload | SQLite (/s) | MVCC SQLite (/s) | Ratio |
 |:--|:--|--:|--:|--:|
-| 600a | 1T point lookups | 1,304,324 | 8,217,562 | 6.30× |
-| 600b | 2T point lookups | 1,223,341 | 6,698,851 | 5.48× |
-| 600c | 4T point lookups | 1,266,018 | 7,620,970 | 6.02× |
-| 610a | 1T 100-row range scans | 422,445 | 891,564 | 2.11× |
-| 610b | 2T 100-row range scans | 614,931 | 1,274,472 | 2.07× |
-| 610c | 4T 100-row range scans | 588,316 | 2,147,440 | 3.65× |
-| 620 | 4 readers and 1 writer, reads/s | 318,303 | 12,152,910 | 38.18× |
-| 620 | 4 readers and 1 writer, writer commits/s | 41,301 | 133,234 | 3.23× |
-| 630a | 1T disjoint writers | 143,885 | 219,780 | 1.53× |
-| 630b | 4T disjoint writers | 116,533 | 169,671 | 1.46× |
-| 630c | 8T disjoint writers | 120,664 | 197,044 | 1.63× |
+| 600a | 1T point lookups | 1,294,753 | 8,606,781 | 6.65× |
+| 600b | 2T point lookups | 1,241,556 | 16,951,347 | 13.65× |
+| 600c | 4T point lookups | 1,243,074 | 29,726,256 | 23.91× |
+| 610a | 1T 100-row range scans | 409,963 | 955,768 | 2.33× |
+| 610b | 2T 100-row range scans | 607,439 | 1,705,369 | 2.81× |
+| 610c | 4T 100-row range scans | 584,865 | 2,984,110 | 5.10× |
+| 620 | 4 readers and 1 writer, reads/s | 321,106 | 29,476,318 | 91.80× |
+| 620 | 4 readers and 1 writer, writer commits/s | 40,216 | 161,724 | 4.02× |
+| 630a | 1T disjoint writers | 139,373 | 227,273 | 1.63× |
+| 630b | 4T disjoint writers | 118,871 | 170,576 | 1.43× |
+| 630c | 8T disjoint writers | 123,077 | 206,318 | 1.68× |
 
 ## Checks and limitations
 

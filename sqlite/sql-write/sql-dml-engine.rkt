@@ -542,6 +542,13 @@
     [(= status -9)  (dml-err! DML_INTERRUPT (bytes-lit "interrupted"))     DML_INTERRUPT]
     [else           (dml-err! DML_ERROR     (bytes-lit "table scan error")) DML_ERROR]))
 
+;; Lets other statements run now and then while a write goes through its rows
+;; `r`, and tells whether the statement was cancelled.
+(define-fn (dml-row-interrupted? [r : u64]) -> bool
+  #:inline always
+  #:effects (WriteInterrupted)
+  (and (= (bitand r 63) 0) (perform WriteInterrupted)))
+
 (define-fn (dml-rowid-status! [rc : i32]) -> i32
   #:effects (DmlSetError)
   (cond
@@ -1758,6 +1765,7 @@
         (var [conflict-pk : Bytes (bytes-empty)])
         (var [changes : i32 0])
         (for-index ([r n-rows])
+          (when (dml-row-interrupted? r) (return (sql-dml-write-scan-error! -9)))
           (var [rowid-alloc : bool #f])
           (unless (sql-candidate-start! candidate proposed r (field st default-values))
             (return (sql-dml-write-scan-error! -11)))
@@ -1940,6 +1948,7 @@
                                        #f emp-v #f emp-r 0 #t proposed rowid)])
                   (when (and (!= atr-rc DML_OK) (!= atr-rc DML_RAISE_IGNORE)) (return atr-rc)))
                 (set! changes (+ changes 1))))))
+        (sql-results-drop! src-rows)
         (mut-set! out-changes changes)
         DML_OK))))
 
@@ -1994,6 +2003,7 @@
           (let-view ([(rxs rn) (vec-slice rs)] [(cxs cn) (boxed-slice-view cs-b)])
             (let ([lim (min nr rn)])
               (for-index ([r lim])
+                (when (dml-row-interrupted? r) (return (sql-dml-write-scan-error! -9)))
                 (let-view ([old-row (slice-at rxs r)])
                   (unless (sql-candidate-update! candidate proposed old-row #t)
                     (return (sql-dml-write-scan-error! -11)))
@@ -2017,6 +2027,7 @@
             (with-view ([rs mrows -> rows])
               (let-view ([(rxs rn) (vec-slice rs)])
                 (for-index ([r rn])
+                  (when (dml-row-interrupted? r) (return (sql-dml-write-scan-error! -9)))
                   (let-view ([sub (sub-slice rxs r 1)] [old-row (slice-at rxs r)])
                     (let ([rm1 (sql-update-remove! plan tx tid sub 1 #t)])
                       (when (< rm1 0) (return (sql-dml-write-scan-error! rm1)))
@@ -2045,6 +2056,7 @@
         ;; Phase 3: check constraints & insert all new rows + new index entries
         (var [changes : i32 0])
         (for-index ([r nr])
+          (when (dml-row-interrupted? r) (return (sql-dml-write-scan-error! -9)))
           (unless (sql-write-rows-get! staged r view) (return DML_CORRUPT))
           (unless (sql-indexes-view! plan view #f #f) (return DML_CORRUPT))
           (var [unused-ro : bool #f])
@@ -2101,6 +2113,7 @@
       (with-view ([rs mrows -> rows] [cs-b mcols -> values])
         (let-view ([(rxs rn) (vec-slice rs)] [(cxs cn) (boxed-slice-view cs-b)])
           (for-index ([r rn])
+            (when (dml-row-interrupted? r) (return (sql-dml-write-scan-error! -9)))
             (let-view ([old-row (slice-at rxs r)])
               (let ([old-rid (field old-row rowid)])
                 (when without-rid
@@ -2214,9 +2227,10 @@
                                                       (field targets mask) #f emp-v #t old-row old-rid
                                                       #t proposed new-rid)])
                                   (when (and (!= au-rc DML_OK) (!= au-rc DML_RAISE_IGNORE)) (return au-rc))))
-                              (set! changes (+ changes 1)))))))))))))
+                              (set! changes (+ changes 1))))))))))))))
+      (sql-results-drop! mrows)
       (mut-set! out-changes changes)
-      DML_OK))))
+      DML_OK)))
 
 (define-fn (sql-dml-exec-delete! [tx : (Mut TxState)] [st : (Ref SqlStatement)]
                                  [tm : (Ref SqlTable)] [tm-tok : u64] [tid : u32]
@@ -2225,7 +2239,7 @@
                                  [repl-active : bool] [needs-old-pk : bool] [has-update-cb : bool]
                                  [out-changes : (Mut i32)]) -> i32
   #:effects (DmlSetError DmlUpdateHook DmlFireTriggers DmlEmitReturning DmlNonBtreeDelete
-             DmlReplTag DmlFkParentActions DmlScanTable)
+             DmlReplTag DmlFkParentActions DmlScanTable DmlCheckPageErr WriteInterrupted)
   ;; O(1) whole-table truncation fast path
   (when (and (box-empty? (field st where-expr)) (not has-ret) (not need-fk-parent)
              (not has-del-trigs) (not has-update-cb))
@@ -2278,6 +2292,7 @@
       (with-view ([rs mrows -> rows])
         (let-view ([(rxs rn) (vec-slice rs)])
           (for-index ([r rn])
+            (when (dml-row-interrupted? r) (return (sql-dml-write-scan-error! -9)))
             (let-view ([old-row (slice-at rxs r)])
               (let ([rid (field old-row rowid)])
                 (when without-rid
@@ -2342,6 +2357,7 @@
                                           #t fresh #f old-row rid #f emp-v 0)])
                       (when (and (!= ad-rc DML_OK) (!= ad-rc DML_RAISE_IGNORE)) (return ad-rc))))
                   (set! changes (+ changes 1))))))))
+      (sql-results-drop! mrows)
       (mut-set! out-changes changes)
       DML_OK)))
 

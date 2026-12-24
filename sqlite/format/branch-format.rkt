@@ -533,4 +533,5 @@
     ["db_snapshots" 4]
     ["branch_diff" 5]
     ["branch_merge_preview" 6]
+    ["json_each" 8]
     [else 0]))

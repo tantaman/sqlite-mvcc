@@ -26,6 +26,7 @@
          bedrock/std/sys
          "../common/bytes.rkt"
          "storage-io.rkt"
+         "time-slice.rkt"
          "../format/format.rkt"
          "../format/cow-format.rkt"
          "../format/branch-format.rkt"
@@ -73,6 +74,7 @@
          cow-pager-open
          cow-pager-open-ex
          cow-pager-open-object-handle
+         cow-pager-open-object-handle-ex
          cow-pager-open-object-uri
          cow-pager-is-object?
          cow-pager-read-only?
@@ -1608,6 +1610,7 @@
       (let ([head (obj-make-pid seg-id base)])
         (loop ([k : u64 0]) #:invariant (<= k np)
           (when (< k np)
+            (time-slice-tick!)
             (let* ([pt  (if (= k 0) page-type (COW_PT_OVERFLOW))]
                    [nxt (if (< (+ k 1) np)
                             (let ([np-idx (+ base (+ k 1))])
@@ -2553,6 +2556,7 @@
                                      [pid : u64]
                                      [txid : u64]) -> (Shared BNode)
   #:effects (PageDiskIO Corrupt)
+  (time-slice-tick!)
   (let* ([cacheable? (cow-node-single? pid)]
          [hit : (OptNodeVal BNode)
               (if cacheable?
@@ -2629,6 +2633,7 @@
                                       [pid : u64]
                                       [txid : u64]) -> (Shared KBNode)
   #:effects (PageDiskIO Corrupt)
+  (time-slice-tick!)
   (let* ([cacheable? (cow-node-single? pid)]
          [hit : (OptNodeVal KBNode)
               (if cacheable?
@@ -3111,10 +3116,12 @@
               (atomic-u64-new 0))))
 
 ;; Open or initialize a `CowPager` over a pre-opened `sqlite_obj_*` handle (takes ownership).
-;; Default (`main`, ref-kind=0) opens `meta/head` with zero registry GETs (creating an empty DB on 404).
+;; Default (`main`, ref-kind=0) opens `meta/head` with zero registry GETs (creating an empty DB on 404
+;; only when `allow-create?` is `#t`).
 ;; Named branches (`?branch=name`) and snapshots (`?snapshot=name`) resolve their `head_uid`/`snap_uid`
 ;; via `meta/registry`, failing cleanly with `DiskIO` if unregistered; snapshots open read-only.
-(define-fn (cow-pager-open-object-handle [obj-handle : i64] [cache-sets : u64]) -> CowPager
+(define-fn (cow-pager-open-object-handle-ex [obj-handle : i64] [cache-sets : u64]
+                                            [allow-create? : bool]) -> CowPager
   #:effects (DiskIO Corrupt)
   (when (= obj-handle 0)
     (perform DiskIO))
@@ -3132,6 +3139,8 @@
              (cow-pager-make-object obj-handle io-guard cache-sets hdr anc etag #f))]
           [(ObjHeadNotModified) (perform DiskIO)]
           [(ObjHeadMissing)
+           (when (not allow-create?)
+             (perform DiskIO))
            ;; Empty bucket/prefix: create initial `txid=0, next-seq=2` manifest via `If-None-Match: *`
            ;; (`cow-meta-decode` requires `next-page-id >= 2`).
            (let* ([hdr0       (CowMetaHdr 0 0 0 0 0 0 2 1 1 1 0 (bytes-empty))]
@@ -3178,6 +3187,10 @@
                       (cow-pager-make-object obj-handle io-guard cache-sets hdr anc etag is-snap?))]
                    [(ObjHeadNotModified) (perform DiskIO)]
                    [(ObjHeadMissing)     (perform DiskIO)])))])))))
+
+(define-fn (cow-pager-open-object-handle [obj-handle : i64] [cache-sets : u64]) -> CowPager
+  #:effects (DiskIO Corrupt)
+  (cow-pager-open-object-handle-ex obj-handle cache-sets #t))
 
 ;; Open or initialize a `CowPager` from an `s3://...` or `mem://...` URI.
 (define-fn (cow-pager-open-object-uri [uri : (Ref Bytes)] [cache-sets : u64]) -> CowPager

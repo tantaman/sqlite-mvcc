@@ -1323,10 +1323,12 @@ int32_t sqlite_shm_pin_reader(int64_t handle, uint64_t snap_ver) {
 }
 
 void sqlite_shm_update_reader(int64_t handle, int32_t slot, uint64_t snap_ver) {
-    if (!handle || slot < 0 || slot >= WASM_SHM_SLOTS) return;
+    if (!handle || slot < 0) return;
+    int32_t idx = slot & ~0x40000000;
+    if (idx < 0 || idx >= WASM_SHM_SLOTS) return;
     WasmShmEntry *e = (WasmShmEntry *)(uintptr_t)handle;
-    e->readers[slot].snap_ver = snap_ver;
-    e->readers[slot].active = (snap_ver != UINT64_MAX) ? 1u : 0u;
+    e->readers[idx].snap_ver = snap_ver;
+    e->readers[idx].active = (snap_ver != UINT64_MAX) ? 1u : 0u;
 }
 
 void sqlite_shm_unpin_reader(int64_t handle, int32_t slot) {
@@ -1351,7 +1353,8 @@ int32_t sqlite_shm_fast_pin_current(int64_t handle, uint64_t expected_ver) {
 }
 
 void sqlite_shm_fast_unpin(int64_t handle, int32_t token) {
-    sqlite_shm_unpin_reader(handle, token);
+    if (!handle || token < 0) return;
+    sqlite_shm_unpin_reader(handle, token & ~0x40000000);
 }
 
 void sqlite_shm_begin_vacuum(int64_t handle) { (void)handle; }
@@ -2089,6 +2092,7 @@ void sqlite_obj_register_waiter(uint64_t req_id, void (*wake_cb)(void *, uint64_
     if (wake_cb) wake_cb(ctx, req_id, 0LL);
 }
 int64_t sqlite_obj_wait_blocking(uint64_t req_id) { (void)req_id; return 0LL; }
+int32_t sqlite_obj_req_is_ready(uint64_t req_id) { (void)req_id; return 1; }
 uint64_t sqlite_obj_barrier_create(void) { return g_barrier_seq++; }
 void sqlite_obj_barrier_complete(uint64_t req_id, int64_t status) { (void)req_id; (void)status; }
 void sqlite_obj_barrier_release(uint64_t req_id) { (void)req_id; }

@@ -335,7 +335,7 @@ BEDROCK_SRCS := sqlite/core_bridge.rkt bedrock/std/cstring.rkt bedrock/std/optio
                 sqlite/runtime/vm.rkt \
                 sqlite/runtime/os-runtime.rkt
 
-.PHONY: all dev pgo sqlite-core lib cli daemon test-daemon-server fuzz-daemon-libfuzzer wasm wasm-lib wasm-fast wasm-bench pages-site test-wasm-sqlite web cf-deploy volcano-bench bakeoff speedtest1 planner-bakeoff slt test-multiprocess test-production test-volcano test-s3 test-branching test-replication test-crash-torture test-power-loss test-drivers fuzz-diff fuzz-concurrent fuzz-libfuzzer test-sql-ext bench tsan asan ubsan clean
+.PHONY: all dev pgo sqlite-core lib cli daemon test-daemon-server fuzz-daemon-libfuzzer wasm wasm-lib wasm-fast wasm-bench pages-site test-wasm-sqlite web cf-deploy volcano-bench bakeoff speedtest1 planner-bakeoff slt test-multiprocess test-production test-volcano test-s3 test-time-slice test-branching test-replication test-crash-torture test-power-loss test-drivers fuzz-diff fuzz-concurrent fuzz-libfuzzer test-sql-ext bench tsan asan ubsan clean
 
 all: sqlite-core lib cli daemon
 
@@ -346,17 +346,21 @@ dev:
 # Profile-Guided Optimization + LTO + native CPU tuning build (override with PGO_LTO=full)
 PGO_LTO ?= thin
 pgo:
-	@rm -rf $(BUILD_DIR)/pgo $(BUILD_DIR)/sqlite_core.o $(BUILD_DIR)/sqlite_core.a $(BUILD_DIR)/c_api.o $(BUILD_DIR)/c_mem.o $(BUILD_DIR)/s3_store.o $(BUILD_DIR)/s3_runtime.o $(BUILD_DIR)/libsqlite_mvcc.a $(BUILD_DIR)/libsqlite_mvcc.dylib $(BUILD_DIR)/libsqlite_mvcc.so $(BUILD_DIR)/daemon_core_br.o $(BUILD_DIR)/daemon_core.o $(BUILD_DIR)/daemon_http_server.o $(BUILD_DIR)/libsqlite_mvccd.a
+	@rm -rf $(BUILD_DIR)/pgo $(BUILD_DIR)/sqlite_core.o $(BUILD_DIR)/sqlite_core.a $(BUILD_DIR)/c_api.o $(BUILD_DIR)/c_mem.o $(BUILD_DIR)/s3_store.o $(BUILD_DIR)/s3_runtime.o $(BUILD_DIR)/libsqlite_mvcc.a $(BUILD_DIR)/libsqlite_mvcc.dylib $(BUILD_DIR)/libsqlite_mvcc.so $(BUILD_DIR)/daemon_core_br.o $(BUILD_DIR)/daemon_core.o $(BUILD_DIR)/daemon_http_server.o $(BUILD_DIR)/libsqlite_mvccd.a $(BUILD_DIR)/raft_core.o $(BUILD_DIR)/raft_runtime.o $(BUILD_DIR)/raft_tls.o $(BUILD_DIR)/raft_s3_http.o $(BUILD_DIR)/libmvcc_raft.a
 	@mkdir -p $(PGO_RAW_DIR)
 	$(MAKE) LTO=$(PGO_LTO) NATIVE=1 PGO=gen all bakeoff speedtest1 volcano-bench
 	./$(BUILD_DIR)/speedtest1_mvcc --size 25 --testset main :memory: >/dev/null
 	./$(BUILD_DIR)/speedtest1_mvcc --size 25 --testset cte :memory: >/dev/null
 	./$(BUILD_DIR)/speedtest1_mvcc --size 25 --testset fp :memory: >/dev/null
 	./$(BUILD_DIR)/speedtest1_mvcc --size 25 --testset parsenumber :memory: >/dev/null
+	@rm -f $(BUILD_DIR)/pgo/train_main.db $(BUILD_DIR)/pgo/train_main.db-shm $(BUILD_DIR)/pgo/train_fp.db $(BUILD_DIR)/pgo/train_fp.db-shm
+	./$(BUILD_DIR)/speedtest1_mvcc --size 25 --journal wal --testset main $(BUILD_DIR)/pgo/train_main.db >/dev/null
+	./$(BUILD_DIR)/speedtest1_mvcc --size 25 --journal wal --testset fp $(BUILD_DIR)/pgo/train_fp.db >/dev/null
+	@rm -f $(BUILD_DIR)/pgo/train_main.db $(BUILD_DIR)/pgo/train_main.db-shm $(BUILD_DIR)/pgo/train_fp.db $(BUILD_DIR)/pgo/train_fp.db-shm
 	./$(BUILD_DIR)/bakeoff_mvcc --mem --scale 50 --speedtest --counted >/dev/null
 	./$(BUILD_DIR)/volcano_bench --runs 1 --scale 25 >/dev/null
 	$(LLVM_PROFDATA) merge -output=$(PGO_PROFDATA) $(PGO_RAW_DIR)/*.profraw
-	@rm -f $(BUILD_DIR)/sqlite_core.o $(BUILD_DIR)/sqlite_core.a $(BUILD_DIR)/c_api.o $(BUILD_DIR)/c_mem.o $(BUILD_DIR)/s3_store.o $(BUILD_DIR)/s3_runtime.o $(BUILD_DIR)/libsqlite_mvcc.a $(BUILD_DIR)/libsqlite_mvcc.dylib $(BUILD_DIR)/libsqlite_mvcc.so $(BUILD_DIR)/daemon_core_br.o $(BUILD_DIR)/daemon_core.o $(BUILD_DIR)/daemon_http_server.o $(BUILD_DIR)/libsqlite_mvccd.a
+	@rm -f $(BUILD_DIR)/sqlite_core.o $(BUILD_DIR)/sqlite_core.a $(BUILD_DIR)/c_api.o $(BUILD_DIR)/c_mem.o $(BUILD_DIR)/s3_store.o $(BUILD_DIR)/s3_runtime.o $(BUILD_DIR)/libsqlite_mvcc.a $(BUILD_DIR)/libsqlite_mvcc.dylib $(BUILD_DIR)/libsqlite_mvcc.so $(BUILD_DIR)/daemon_core_br.o $(BUILD_DIR)/daemon_core.o $(BUILD_DIR)/daemon_http_server.o $(BUILD_DIR)/libsqlite_mvccd.a $(BUILD_DIR)/raft_core.o $(BUILD_DIR)/raft_runtime.o $(BUILD_DIR)/raft_tls.o $(BUILD_DIR)/raft_s3_http.o $(BUILD_DIR)/libmvcc_raft.a
 	$(MAKE) LTO=$(PGO_LTO) NATIVE=1 PGO=use all bakeoff speedtest1 volcano-bench
 
 $(BUILD_DIR):
@@ -599,6 +603,9 @@ test-volcano: $(STATIC_LIB) tests/test_volcano.c | $(BUILD_DIR)
 test-s3: $(STATIC_LIB) tests/test_s3_backend.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) tests/test_s3_backend.c $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_s3_backend
 
+test-time-slice: $(STATIC_LIB) tests/test_time_slice.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) tests/test_time_slice.c $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_time_slice
+
 test-branching: $(STATIC_LIB) tests/test_branching.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) tests/test_branching.c $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_branching
 
@@ -786,6 +793,9 @@ $(BUILD_DIR)/bench_mvcc_tsan: $(TSAN_STATIC_LIB) tests/bench_mvcc.c | $(BUILD_DI
 $(BUILD_DIR)/test_s3_backend_tsan: $(TSAN_STATIC_LIB) tests/test_s3_backend.c | $(BUILD_DIR)
 	$(CC) $(TSAN_CFLAGS) tests/test_s3_backend.c $(TSAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_s3_backend_tsan
 
+$(BUILD_DIR)/test_time_slice_tsan: $(TSAN_STATIC_LIB) tests/test_time_slice.c | $(BUILD_DIR)
+	$(CC) $(TSAN_CFLAGS) tests/test_time_slice.c $(TSAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_time_slice_tsan
+
 $(BUILD_DIR)/test_branching_tsan: $(TSAN_STATIC_LIB) tests/test_branching.c | $(BUILD_DIR)
 	$(CC) $(TSAN_CFLAGS) tests/test_branching.c $(TSAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_branching_tsan
 
@@ -818,7 +828,7 @@ $(BUILD_DIR)/test_daemon_raft_tsan: $(TSAN_DIR)/daemon_core_br.o $(DAEMON_CORE_B
 $(BUILD_DIR)/test_replication_tsan: $(TSAN_STATIC_LIB) tests/test_replication.c | $(BUILD_DIR)
 	$(CC) $(TSAN_CFLAGS) tests/test_replication.c $(TSAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_replication_tsan
 
-tsan: $(TSAN_STATIC_LIB) $(BUILD_DIR)/bench_mvcc_tsan $(BUILD_DIR)/test_s3_backend_tsan $(BUILD_DIR)/test_branching_tsan $(BUILD_DIR)/fuzz_concurrent_tsan $(BUILD_DIR)/fuzz_object_tsan $(BUILD_DIR)/test_correctness_fixes_tsan $(BUILD_DIR)/test_alter_and_types_tsan $(BUILD_DIR)/test_daemon_server_tsan $(BUILD_DIR)/test_replication_tsan
+tsan: $(TSAN_STATIC_LIB) $(BUILD_DIR)/bench_mvcc_tsan $(BUILD_DIR)/test_s3_backend_tsan $(BUILD_DIR)/test_time_slice_tsan $(BUILD_DIR)/test_branching_tsan $(BUILD_DIR)/fuzz_concurrent_tsan $(BUILD_DIR)/fuzz_object_tsan $(BUILD_DIR)/test_correctness_fixes_tsan $(BUILD_DIR)/test_alter_and_types_tsan $(BUILD_DIR)/test_daemon_server_tsan $(BUILD_DIR)/test_replication_tsan
 
 # AddressSanitizer static library (`build/asan/libsqlite_mvcc.a`)
 $(ASAN_CORE_OBJ): $(BEDROCK_SRCS) | $(ASAN_DIR)
@@ -895,6 +905,9 @@ $(BUILD_DIR)/test_crash_torture_asan: $(ASAN_STATIC_LIB) tests/test_crash_tortur
 $(BUILD_DIR)/test_s3_backend_asan: $(ASAN_STATIC_LIB) tests/test_s3_backend.c | $(BUILD_DIR)
 	$(CC) $(ASAN_CFLAGS) tests/test_s3_backend.c $(ASAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_s3_backend_asan
 
+$(BUILD_DIR)/test_time_slice_asan: $(ASAN_STATIC_LIB) tests/test_time_slice.c | $(BUILD_DIR)
+	$(CC) $(ASAN_CFLAGS) tests/test_time_slice.c $(ASAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_time_slice_asan
+
 $(BUILD_DIR)/test_branching_asan: $(ASAN_STATIC_LIB) tests/test_branching.c | $(BUILD_DIR)
 	$(CC) $(ASAN_CFLAGS) tests/test_branching.c $(ASAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_branching_asan
 
@@ -931,7 +944,7 @@ asan: $(ASAN_STATIC_LIB) $(BUILD_DIR)/fuzz_diff_asan $(BUILD_DIR)/fuzz_concurren
       $(BUILD_DIR)/test_safe_sql_asan $(BUILD_DIR)/test_safe_aggregate_asan $(BUILD_DIR)/test_safe_writes_asan \
       $(BUILD_DIR)/test_production_asan $(BUILD_DIR)/test_volcano_asan $(BUILD_DIR)/test_crash_torture_asan \
       $(BUILD_DIR)/test_read_paths_asan $(BUILD_DIR)/test_write_paths_asan $(BUILD_DIR)/test_integrity_asan \
-      $(BUILD_DIR)/test_s3_backend_asan $(BUILD_DIR)/test_branching_asan $(BUILD_DIR)/test_correctness_fixes_asan $(BUILD_DIR)/test_alter_and_types_asan $(BUILD_DIR)/test_daemon_server_asan $(BUILD_DIR)/fuzz_daemon_proto_asan $(BUILD_DIR)/test_replication_asan
+      $(BUILD_DIR)/test_s3_backend_asan $(BUILD_DIR)/test_time_slice_asan $(BUILD_DIR)/test_branching_asan $(BUILD_DIR)/test_correctness_fixes_asan $(BUILD_DIR)/test_alter_and_types_asan $(BUILD_DIR)/test_daemon_server_asan $(BUILD_DIR)/fuzz_daemon_proto_asan $(BUILD_DIR)/test_replication_asan
 
 # UndefinedBehaviorSanitizer static library (`build/ubsan/libsqlite_mvcc.a`)
 $(UBSAN_CORE_OBJ): $(BEDROCK_SRCS) | $(UBSAN_DIR)

@@ -6,7 +6,7 @@
 (require bedrock/std/vec bedrock/std/optional-box
          "../common/bytes.rkt" "../sql-core/sql-range.rkt" "../sql-core/sql-index.rkt" "../sql-core/sql-key-buffer.rkt"
          "sql-plan-predicate.rkt" "sql-plan-terms.rkt" "sql-plan-index.rkt" "sql-plan-probe.rkt"
-         (only-in "../sql-core/sql-plan-expr.rkt" PlanHoisted)
+         (only-in "../sql-core/sql-plan-expr.rkt" PlanHoisted ScanTerm sql-walk-terms!)
          (only-in "sql-plan-source.rkt" SourceOuterType)
          (only-in "../grammar/sql-lexer-safe.rkt" TOK_AND TOK_OR)
          (only-in "../grammar/sql-parser-ast.rkt" EXPR_BIN)

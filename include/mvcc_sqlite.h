@@ -467,6 +467,10 @@ extern "C" {
 #define SQLITE_RECURSIVE           33
 #endif
 
+/* Not one of SQLite's: a statement about a branch or a snapshot. The authorizer gets its keywords,
+ * such as "USE BRANCH", and the name of the branch or snapshot. */
+#define SQLITE_MVCC_BRANCH         1000
+
 /* Global Config Options (sqlite3_config) */
 #ifndef SQLITE_CONFIG_SINGLETHREAD
 #define SQLITE_CONFIG_SINGLETHREAD  1
@@ -918,6 +922,12 @@ db_worker *db_worker_create(uint32_t yield_quantum);
  * statement fiber and return `DB_WAIT_IO` so other queries proceed on the same thread.
  * `fiber_stack_bytes == 0` uses the default 256 KiB stack per concurrent fiber. */
 db_worker *db_worker_create_async(uint32_t yield_quantum, uint64_t fiber_stack_bytes);
+/* Time slice for statements on object databases, in microseconds. A statement that
+ * runs for longer without a row pauses and `db_step` returns `DB_YIELD`, also in the
+ * middle of a sort, an aggregate or a write. Step it again to go on. Until it goes on,
+ * is reset or is finalized, use its connection for nothing else.
+ * 0 (default): never. 1: pause at every chance, for tests. */
+void db_worker_set_time_slice(db_worker *worker, uint64_t slice_us);
 /* Optional event-loop wake hook invoked outside internal worker locks whenever an
  * async object-storage completion wakes a parked statement on `worker`. */
 typedef void (*db_worker_wake_cb)(void *user_data);

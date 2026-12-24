@@ -19,6 +19,7 @@
          "../common/bytes.rkt"
          "../storage/mvcc.rkt"
          "../storage/storage-io.rkt"
+         "../storage/time-slice.rkt"
          "../runtime/volcano-expr.rkt"
          "../grammar/sql-lexer-safe.rkt"
          "../grammar/sql-parser-ast.rkt"
@@ -491,7 +492,7 @@
         [(DmlCheckPageErr) (if (rt-exec-check-page-err! env) (field env err) RT_SQLITE_OK)]
         [(DmlSetHasDeferredFk) (rt-db-set-has-deferred-fk! dbh)]
         [(DmlFkLookup _ctok fk tgt prnt need) (rt-fk-lookup-with-child! env t fk tgt prnt need)]
-        [(WriteInterrupted) (sqlite-interrupted? int-p)]
+        [(WriteInterrupted) (time-slice-interrupted? int-p)]
         [(SqlCollate a ao an b bo bn coll) (rt-custom-collate-bytes a ao an b bo bn coll)]))))
 
 (define-fn (rt-db-verify-deferred-fks-one! [dbh : u64] [sdb : (Shared RtSharedDb)]
@@ -531,10 +532,10 @@
                                        (sql-dml-fk-verify-table! tx t (+ 1 (zext u64 tid)) tid)
                                        [(DmlSetError code msg n) (rt-exec-set-error-slice! env code msg n)]
                                        [(DmlCheckPageErr) (if (rt-exec-check-page-err! env) (field env err) RT_SQLITE_OK)]
-                                       [(DmlCheckInterrupt) (rt-env-check-interrupt! env)]
+                                       [(DmlCheckInterrupt) (rt-env-check-pause! env)]
                                        [(DmlSetHasDeferredFk) (rt-db-set-has-deferred-fk! dbh)]
                                        [(DmlFkLookup _ctok fk tgt prnt need) (rt-fk-lookup-with-child! env t fk tgt prnt need)]
-                                       [(WriteInterrupted) (sqlite-interrupted? int-p)]
+                                       [(WriteInterrupted) (time-slice-interrupted? int-p)]
                                        [(SqlCollate a ao an b bo bn coll) (rt-custom-collate-bytes a ao an b bo bn coll)]))))))))))]))
           (recur (+ ti 1)))))
     (let-view ([(xs xn) (rt-handle-mut-view #:types (RtConn) dbh)])
@@ -1177,7 +1178,7 @@
                                        (rt-fk-lookup-with-child! env t2 fk2 tgt prnt need))]
                                     [(DmlFkParentActions tx ptok s2 sl2 nr2 ho2 o2 hn2 n2 hr2 r2 dep2 del2)
                                      (rt-dml-fk-parent-actions! env eng tx ptok s2 sl2 nr2 ho2 o2 hn2 n2 hr2 r2 dep2 del2)]
-                                    [(WriteInterrupted) (sqlite-interrupted? int-p)]
+                                    [(WriteInterrupted) (time-slice-interrupted? int-p)]
                                     [(SqlCollate a ao an b bo bn coll) (rt-custom-collate-bytes a ao an b bo bn coll)]))))))))))))
             (recur (+ ti 1))))
         rc))))
@@ -1341,7 +1342,7 @@
                                    ex cols row nc rid hr sid params np colls enums udf-mask
                                    out err out-errmsg out-raise-rb need-env)]
                                 [(DmlGetErr) err]
-                                [(WriteInterrupted) (sqlite-interrupted? int-p)]
+                                [(WriteInterrupted) (time-slice-interrupted? int-p)]
                                 [(SqlCollate _a _ao _an _b _bo _bn _coll) 0])])
                          (cond
                            [need-env
@@ -1437,7 +1438,7 @@
                                     (rt-eval-expr! env ex (> cn 0) cs cn #t row nc rid hr sid out))))
                               (= (field env err) RT_SQLITE_OK)]
                              [(DmlGetErr) (field env err)]
-                             [(WriteInterrupted) (sqlite-interrupted? int-p)]
+                             [(WriteInterrupted) (time-slice-interrupted? int-p)]
                              [(SqlCollate a ao an b bo bn coll) (rt-custom-collate-bytes a ao an b bo bn coll)])])
                       (when (and (deref out-used) (!= rc2 RT_SQLITE_OK))
                         (tx-rollback-to-with-trunc! tx0 dm im tm-m))
@@ -1527,7 +1528,7 @@
                             (rt-eval-where-truthy! env ex (> cn 0) cs cn #t row nc rid hr sid)))])
                  (if (!= (field env err) RT_SQLITE_OK) -1 w))]
               [(DmlGetErr) (field env err)]
-              [(WriteInterrupted) (sqlite-interrupted? int-p)]
+              [(WriteInterrupted) (time-slice-interrupted? int-p)]
               [(SqlCollate a ao an b bo bn coll) (rt-custom-collate-bytes a ao an b bo bn coll)])))))))
 
 (define-fn (rt-exec-write! [env : (Mut RtExecEnv)] [st : (Ref SqlStatement)]
@@ -1750,7 +1751,7 @@
                                         env eng cat colls st tx src-name src-alias
                                         dst dst-tok dst-tid dst-idxs tgts ps np seq-tid int-p ochg olid oslid)]
                                      [(DmlGetErr) (field env err)]
-                                     [(WriteInterrupted) (sqlite-interrupted? int-p)]
+                                     [(WriteInterrupted) (time-slice-interrupted? int-p)]
                                      [(SqlCollate a ao an b bo bn coll) (rt-custom-collate-bytes a ao an b bo bn coll)])))))])
                   (when has-out
                     (set-field! out cols ocols)
@@ -2094,7 +2095,7 @@
     (return RT_SQLITE_ERROR))
   (let ([prc (handle
                (rt-stage-populated-index! eng tx tid t im colls)
-               [(WriteInterrupted) (sqlite-interrupted? int-p)]
+               [(WriteInterrupted) (time-slice-interrupted? int-p)]
                [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)])])
     (cond
       [(< prc 0) (rt-ddl-report-missing-coll! dbh t (- -1 prc))]
@@ -2323,7 +2324,7 @@
                                                              nt nt-tok (zext u32 (field ntm table-id)))
                               [(DmlSetError code msg n) (rt-exec-set-error-slice! env code msg n)]
                               [(DmlCheckPageErr) (if (rt-exec-check-page-err! env) (field env err) RT_SQLITE_OK)]
-                              [(DmlCheckInterrupt) (rt-env-check-interrupt! env)]
+                              [(DmlCheckInterrupt) (rt-env-check-pause! env)]
                               [(DmlCoerceRichCol _tok ci iv ov eb) (rt-dml-coerce-rich-col! env nt ci iv ov eb)]
                               [(DmlEvalDefaultExpr _tx ex ov)
                                (let ([ec (vec-new #:types (SqlResultColumn))] [er (vec-new #:types (SqlResultCell))])
@@ -2438,7 +2439,7 @@
                                               (set! fk-rc
                                                 (handle
                                                   (sql-schema-check-drop! tx (zext u32 ti) ctm etm explicit-tx defer-fks deferred)
-                                                  [(WriteInterrupted) (sqlite-interrupted? int-p)]))
+                                                  [(WriteInterrupted) (time-slice-interrupted? int-p)]))
                                               (when deferred (rt-db-set-has-deferred-fk! dbh))
                                               (when (!= fk-rc RT_SQLITE_OK)
                                                 (let ([perr (sqlite_io_take_page_err)])
@@ -2499,7 +2500,7 @@
                               (let ([arc (let-view #:mut ([es (array-slice ebuf)])
                                            (handle
                                              (sql-alter-dependencies! eng tx ot nt tid col sidxs strigs didxs dtrigs colls es 256)
-                                             [(WriteInterrupted) (sqlite-interrupted? int-p)]
+                                             [(WriteInterrupted) (time-slice-interrupted? int-p)]
                                              [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)]))])
                                 (cond
                                   [(< arc 0) (rt-ddl-report-missing-coll! dbh nt (- -1 arc))]
@@ -2514,7 +2515,7 @@
                                      [(DdlStagePopIndex tx2 _ttok im)
                                       (handle
                                         (rt-stage-populated-index! eng tx2 tid nt im colls)
-                                        [(WriteInterrupted) (sqlite-interrupted? int-p)]
+                                        [(WriteInterrupted) (time-slice-interrupted? int-p)]
                                         [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)])])]))))
                           RT_SQLITE_ERROR)
                         RT_SQLITE_ERROR)
@@ -2682,7 +2683,7 @@
                           (with-view #:mut ([idxs dc -> indexes])
                             (handle
                               (sql-ddl-rebuild-indexes! eng tx tid ntm-tok t idxs colls idx-sqls)
-                              [(WriteInterrupted) (sqlite-interrupted? int-p)]
+                              [(WriteInterrupted) (time-slice-interrupted? int-p)]
                               [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)]
                               [(DdlSetError code msg mn) (rt-ddl-set-db-err-slice! dbh code msg mn)]
                               [(DdlMissingCollation nm nn)
@@ -2693,7 +2694,7 @@
                               [(DdlStagePopIndex tx2 _ttok im)
                                (handle
                                  (rt-stage-populated-index! eng tx2 tid t im colls)
-                                 [(WriteInterrupted) (sqlite-interrupted? int-p)]
+                                 [(WriteInterrupted) (time-slice-interrupted? int-p)]
                                  [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)])])))
                         RT_SQLITE_ERROR)
                       RT_SQLITE_ERROR)]
@@ -2703,7 +2704,7 @@
                         (with-view ([t tm -> owner])
                           (with-view #:mut ([idxs dc -> indexes])
                             (let ([arc (handle (sql-ddl-rebuild-autoindexes! eng tx tid t idxs colls)
-                                         [(WriteInterrupted) (sqlite-interrupted? int-p)]
+                                         [(WriteInterrupted) (time-slice-interrupted? int-p)]
                                          [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)])])
                               (cond
                                 [(< arc 0) (rt-ddl-report-missing-coll! dbh t (- -1 arc))]

@@ -4,6 +4,7 @@
 ;; cursors lend storage instead. A cell's byte span has the same
 ;; layout as the SQL ABI value, with a terminator outside its logical length.
 (require bedrock/std/vec "../common/sql-cell.rkt" (only-in bedrock/std/cstring CString) "sql-order.rkt" "../runtime/sql-sets.rkt"
+         (only-in "../storage/time-slice.rkt" time-slice-check! time-slice-tick!)
          (only-in "../runtime/sql-rows.rkt" SqlCollate OrderRule)
          (only-in "../format/value.rkt" sql-cmp-fields)
          (only-in "../runtime/volcano-expr.rkt" BvCell))
@@ -46,7 +47,18 @@
 (define-fn (sql-results-reserve! [s : (Mut SqlResultRows)] [capacity : u64]) -> Unit
   (with-view #:mut ([rows s -> rows]) (vec-ensure-cap! rows capacity)))
 
+;; Releases the rows from `keep` on. Freeing many rows takes long, so other
+;; statements can run in between.
+(define-fn (drop-rows-from! [rows : (Mut (Vec SqlResultRow))] [keep : u64]) -> Unit
+  (loop ()
+    (let ([n (vec-len rows)])
+      (when (> n keep)
+        (vec-truncate! rows (if (> (- n keep) 1024) (- n 1024) keep))
+        (time-slice-check!)
+        (recur)))))
+
 (define-fn (sql-results-drop! [s : (Mut SqlResultRows)]) -> Unit
+  (with-view #:mut ([rows s -> rows]) (drop-rows-from! rows 0))
   (set-field! s rows (vec-new #:types (SqlResultRow))))
 
 (define-fn (move-row! [row : (Mut SqlResultRow)] [keep-id : bool]) -> SqlResultRow
@@ -239,7 +251,7 @@
            (begin
              (when (> off 0)
                (for-index ([i keep]) (ignore (vec-swap! rows i (+ off i)))))
-             (vec-truncate! rows keep)
+             (drop-rows-from! rows keep)
              #t)))))
 
 ;; Positional ORDER BY needs no second copy of the projected keys.
@@ -273,6 +285,7 @@
       0))
 
 (define-fn (projected-moves [s : (Ref SqlResultRows)] [order : (Ref SqlOrder)]) -> SqlOrderMoves
+  #:effects (SqlCheckInterrupt)
   (with-view ([rows s -> rows] [bs order -> bindings] [rs order -> rules])
     (let-view ([(xs n) (vec-slice rows)] [(bindings nb) (vec-slice bs)] [(rules nr) (vec-slice rs)])
       (let ([width (sql-order-row-width order)])
@@ -287,18 +300,21 @@
             (SqlOrderMoves (vec-new #:types (u64)) 0 0 #f))))))
 
 (define-fn (sql-results-sort! [s : (Mut SqlResultRows)] [order : (Ref SqlOrder)]) -> bool
-  #:effects (SqlCollate)
+  #:effects (SqlCollate SqlCheckInterrupt)
   (let ([n (with-view ([rows s -> rows]) (vec-len rows))])
     (when (<= n 1) (return #t))
     (let ([moves (if (> (sql-order-row-width order) 0)
                      (projected-moves s order)
                      (sql-order-moves order n))]
           [pair (SqlRowSwap 0 0)])
-      (loop ()
+      (loop ([step : u64 0])
+        (time-slice-tick!)
+        (when (and (= (bitand step 63) 0) (perform SqlCheckInterrupt))
+          (return #f))
         (let ([rc (sql-order-next! moves pair)])
           (cond [(= rc 0) #t]
                 [(< rc 0) #f]
-                [(sql-results-swap! s (field pair a) (field pair b)) (recur)]
+                [(sql-results-swap! s (field pair a) (field pair b)) (recur (+ step 1))]
                 [else #f]))))))
 
 ;; DISTINCT and compound queries borrow complete rows for key creation.
@@ -336,9 +352,12 @@
 (define-fn (distinct-rows! [rows : (Mut (Vec SqlResultRow))]
                            [cols : (Ref (Slice SqlResultColumn width))] [width : u64]
                            [keep-last : bool] [order : (Mut SqlOrder)] [ordered : bool]) -> bool
-  #:effects (SqlCollate)
+  #:effects (SqlCollate SqlCheckInterrupt)
   (let* ([n (vec-len rows)] [keys (sql-result-rowset cols width n)])
     (loop ([i : u64 0] [w : u64 0])
+      (time-slice-tick!)
+      (when (and (= (bitand i 63) 0) (perform SqlCheckInterrupt))
+        (return #f))
       (if (< i n)
           (let ([id (probe-row! keys rows i #t)])
             (cond
@@ -352,12 +371,12 @@
                     (recur (+ i 1) (+ w 1)))]
               [else #f]))
           (and (or (not ordered) (sql-order-trim! order w))
-               (begin (vec-truncate! rows w) #t))))))
+               (begin (drop-rows-from! rows w) #t))))))
 
 (define-fn (sql-results-distinct! [s : (Mut SqlResultRows)]
                                   [cols : (Ref (Slice SqlResultColumn width))] [width : u64]
                                   [keep-last : bool]) -> bool
-  #:effects (SqlCollate)
+  #:effects (SqlCollate SqlCheckInterrupt)
   (let ([empty (sql-order-new 0 0)])
     (with-view #:mut ([rows s -> rows])
       (distinct-rows! rows cols width keep-last empty #f))))
@@ -365,7 +384,7 @@
 (define-fn (sql-results-ordered-distinct! [s : (Mut SqlResultRows)]
                                           [cols : (Ref (Slice SqlResultColumn width))] [width : u64]
                                           [order : (Mut SqlOrder)]) -> bool
-  #:effects (SqlCollate)
+  #:effects (SqlCollate SqlCheckInterrupt)
   (with-view #:mut ([rows s -> rows])
     (distinct-rows! rows cols width #f order (= (sql-order-row-width order) 0))))
 
@@ -407,8 +426,12 @@
 
 (define-fn (ordered-rows? [rows : (Ref (Vec SqlResultRow))]
                           [cols : (Ref (Slice SqlResultColumn width))] [width : u64]) -> bool
+  #:effects (SqlCheckInterrupt)
   (let-view ([(xs n) (vec-slice rows)])
     (loop ([i : u64 0])
+      (time-slice-tick!)
+      (when (and (= (bitand i 63) 0) (perform SqlCheckInterrupt))
+        (return #f))
       (or (>= i n)
           (and (let-view ([row (slice-at xs i)])
                  (with-view ([vs row -> values]) (= (boxed-slice-len vs) width)))
@@ -417,26 +440,36 @@
 
 (define-fn (merge-rows! [left : (Mut (Vec SqlResultRow))] [right : (Ref (Vec SqlResultRow))]
                         [cols : (Ref (Slice SqlResultColumn width))] [width : u64] [keep-found : bool]) -> bool
+  #:effects (SqlCheckInterrupt)
   (let ([n (vec-len left)] [m (vec-len right)])
-    (loop ([i : u64 0] [j : u64 0] [w : u64 0])
+    (loop ([i : u64 0] [j : u64 0] [w : u64 0] [step : u64 0])
+      (time-slice-tick!)
+      (when (and (= (bitand step 63) 0) (perform SqlCheckInterrupt))
+        (return #f))
       (if (< i n)
           (let ([c (if (< j m) (compare-rows left i right j cols width) -1)])
             (cond
-              [(> c 0) (recur i (+ j 1) w)]
+              [(> c 0) (recur i (+ j 1) w (+ step 1))]
               [(and (= (= c 0) keep-found)
                     (or (= w 0) (!= (compare-rows left (- w 1) left i cols width) 0)))
                (and (or (= w i) (vec-swap! left w i))
-                    (recur (+ i 1) j (+ w 1)))]
-              [else (recur (+ i 1) j w)]))
-          (begin (vec-truncate! left w) #t)))))
+                    (recur (+ i 1) j (+ w 1) (+ step 1)))]
+              [else (recur (+ i 1) j w (+ step 1))]))
+          (begin (drop-rows-from! left w) #t)))))
 
 (define-fn (hash-filter! [left : (Mut (Vec SqlResultRow))] [right : (Ref (Vec SqlResultRow))]
                          [cols : (Ref (Slice SqlResultColumn width))] [width : u64] [keep-found : bool]) -> bool
-  #:effects (SqlCollate)
+  #:effects (SqlCollate SqlCheckInterrupt)
   (let* ([n (vec-len left)] [m (vec-len right)] [keys (sql-result-rowset cols width m)])
     (for-index ([j m])
+      (time-slice-tick!)
+      (when (and (= (bitand j 63) 0) (perform SqlCheckInterrupt))
+        (return #f))
       (when (< (probe-row! keys right j #t) -1) (return #f)))
     (loop ([i : u64 0] [w : u64 0])
+      (time-slice-tick!)
+      (when (and (= (bitand i 63) 0) (perform SqlCheckInterrupt))
+        (return #f))
       (if (< i n)
           (let ([id (probe-row! keys left i #f)])
             (cond
@@ -445,14 +478,14 @@
                (and (or (= w i) (vec-swap! left w i))
                     (recur (+ i 1) (+ w 1)))]
               [else (recur (+ i 1) w)]))
-          (begin (vec-truncate! left w) #t)))))
+          (begin (drop-rows-from! left w) #t)))))
 
 ;; Return 1 for an ordered merge, 0 for a hash filter and -1 for invalid
 ;; row shapes. The caller can omit a redundant ascending positional sort.
 (define-fn (sql-results-filter! [dst : (Mut SqlResultRows)] [src : (Ref SqlResultRows)]
                                 [cols : (Ref (Slice SqlResultColumn width))] [width : u64]
                                 [keep-found : bool]) -> i32
-  #:effects (SqlCollate)
+  #:effects (SqlCollate SqlCheckInterrupt)
   (with-view #:mut ([left dst -> rows])
     (with-view ([right src -> rows])
       (cond

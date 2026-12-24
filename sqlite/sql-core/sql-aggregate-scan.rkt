@@ -15,8 +15,9 @@
          (only-in "../runtime/sql-rows.rkt" SqlCollate)
          (only-in "../runtime/funcs.rkt" AGG_COUNT_STAR) (only-in "sql-range.rkt" PkRange))
 (provide SqlColumn sql-engine-column! sql-engine-column-nonobj! sql-tx-column! sql-engine-kcolumn! sql-engine-kcolumn-nonobj! sql-tx-kcolumn! sql-engine-point! sql-tx-point!
-         sql-engine-records! sql-tx-records! sql-engine-range! sql-tx-range!
-         sql-engine-keys! sql-tx-keys!
+         sql-engine-records! sql-engine-records-obj! sql-tx-records!
+         sql-engine-range! sql-engine-range-obj! sql-tx-range!
+         sql-engine-keys! sql-engine-keys-obj! sql-tx-keys!
          SqlCountPlan sql-count-plan! sql-count-index! sql-engine-count sql-tx-count
          SqlLooseProjection sql-loose-item! sql-loose-column? sql-skip-literal! sql-skip-rows!
          SqlSkipSpec SqlSkip SqlSkipIndex sql-skip-new sql-skip-default!
@@ -776,6 +777,20 @@
 
 ;; A damaged row matters only if the tests need it or pass. `record-locate!`
 ;; already left every column before the damage in `record-partial`.
+(define-fn (filter-malformed-narrow! [s : (Mut SqlAggregates)] [filter : (Ref SqlAggFilter)]
+                                     [key : i64] [row : (Ref (Slice u8 n))] [n : u64]) -> i32 #:inline never
+  (let* ([pk (field (field s inputs) pk)]
+         [m (with-view ([layouts s -> inputs filter-layouts])
+              (let ([base (record-partial layouts)] [width (field layouts width)])
+                (with-view ([columns layouts -> columns])
+                  (let-view ([(all count) (vec-slice columns)])
+                    (if (> base count)
+                        0
+                        (let ([len (min width (- count base))])
+                          (let-view ([cs (sub-slice all base len)])
+                            (sql-agg-match filter cs len key pk row n))))))))])
+    (cond [(< m 0) 0] [(= m 0) 1] [else -11])))
+
 (define-fn (filter-malformed! [s : (Mut SqlAggregates)] [filter : (Ref SqlAggFilter)]
                               [key : i64] [row : (Ref (Slice u8 n))] [n : u64]) -> i32 #:inline never
   (let* ([pk (field (field s inputs) pk)]
@@ -792,19 +807,16 @@
                 1)])
     (cond [(< m 0) 0] [(= m 0) 1] [else -11])))
 
-;; A comparison of numbers needs no SQL callback. If any row requires full
-;; comparison affinity or a missing-field default, return 1 and discard all
-;; tentative steps before the evaluator restarts. The tests and the
-;; accumulators read the same located columns.
-(define-fn (filter-record! [s : (Mut SqlAggregates)] [filter : (Ref SqlAggFilter)]
-                           [key : i64] [row : (Ref (Slice u8 n))] [n : u64]) -> i32
+;; Step accumulators for a row that already passed a narrow filter check,
+;; locating the full input columns out-of-line so rejected rows stay lean.
+(define-fn (step-matched-record! [s : (Mut SqlAggregates)] [key : i64]
+                                 [row : (Ref (Slice u8 n))] [n : u64]) -> i32
+  #:inline never
   #:effects (SqlCollate)
-  (when (> (field (field s inputs) cols) 64) (return -11))
-  (let* ([active (sql-agg-filter-active? filter)] [pk (field (field s inputs) pk)]
-         [fmask (bitand (sql-agg-filter-mask filter) (bitnot (record-column-mask pk)))]
-         [mask (bitor fmask (field (field s inputs) mask))]
-         [base (with-view #:mut ([layouts s -> inputs layouts]) (record-locate! layouts mask row n))])
-    (when (unlikely (= base NO_LAYOUT)) (return (filter-malformed! s filter key row n)))
+  (let* ([pk (field (field s inputs) pk)]
+         [imask (field (field s inputs) mask)]
+         [base (with-view #:mut ([layouts s -> inputs layouts]) (record-locate! layouts imask row n))])
+    (when (unlikely (= base NO_LAYOUT)) (return -11))
     (with-view #:mut ([accs s -> accs] [sets s -> sets])
       (with-view ([sources s -> inputs sources] [layouts s -> inputs layouts])
         (let ([width (field layouts width)])
@@ -814,16 +826,62 @@
                   -11
                   (let ([len (min width (- count base))])
                     (let-view ([cs (sub-slice all base len)])
-                      (let ([m (if active (sql-agg-match filter cs len key pk row n) 1)])
-                        (cond
-                          [(< m 0) 0]
-                          [(= m 0) 1]
-                          [(sql-aggs-located! sources accs sets pk cs len key row n) 0]
-                          [else -11]))))))))))))
+                      (if (sql-aggs-located! sources accs sets pk cs len key row n) 0 -11)))))))))))
+
+;; A comparison of numbers needs no SQL callback. If any row requires full
+;; comparison affinity or a missing-field default, return 1 and discard all
+;; tentative steps before the evaluator restarts. When the filter inspects
+;; strictly earlier columns than the aggregates, locate only the filter
+;; prefix first so variable-length payload columns never touch rejected rows.
+(define-fn (filter-record! [s : (Mut SqlAggregates)] [filter : (Ref SqlAggFilter)]
+                           [key : i64] [row : (Ref (Slice u8 n))] [n : u64]) -> i32
+  #:inline always
+  #:effects (SqlCollate)
+  (when (> (field (field s inputs) cols) 64) (return -11))
+  (let* ([active (sql-agg-filter-active? filter)] [pk (field (field s inputs) pk)]
+         [fmask (bitand (sql-agg-filter-mask filter) (bitnot (record-column-mask pk)))]
+         [imask (field (field s inputs) mask)])
+    (when (and active (or (= fmask 0) (and (!= imask 0) (> (clz fmask) (clz imask)))))
+      (let ([fbase (with-view #:mut ([fl s -> inputs filter-layouts])
+                     (record-locate! fl fmask row n))])
+        (when (unlikely (= fbase NO_LAYOUT))
+          (return (filter-malformed-narrow! s filter key row n)))
+        (let ([m (with-view ([fl s -> inputs filter-layouts])
+                   (let ([width (field fl width)])
+                     (with-view ([columns fl -> columns])
+                       (let-view ([(all count) (vec-slice columns)])
+                         (if (> fbase count)
+                             0
+                             (let ([len (min width (- count fbase))])
+                               (let-view ([cs (sub-slice all fbase len)])
+                                 (sql-agg-match filter cs len key pk row n))))))))])
+          (cond
+            [(< m 0) (return 0)]
+            [(= m 0) (return 1)]
+            [else (return (step-matched-record! s key row n))]))))
+    (let* ([mask (bitor fmask imask)]
+           [base (with-view #:mut ([layouts s -> inputs layouts]) (record-locate! layouts mask row n))])
+      (when (unlikely (= base NO_LAYOUT)) (return (filter-malformed! s filter key row n)))
+      (with-view #:mut ([accs s -> accs] [sets s -> sets])
+        (with-view ([sources s -> inputs sources] [layouts s -> inputs layouts])
+          (let ([width (field layouts width)])
+            (with-view ([columns layouts -> columns])
+              (let-view ([(all count) (vec-slice columns)])
+                (if (> base count)
+                    -11
+                    (let ([len (min width (- count base))])
+                      (let-view ([cs (sub-slice all base len)])
+                        (let ([m (if active (sql-agg-match filter cs len key pk row n) 1)])
+                          (cond
+                            [(< m 0) 0]
+                            [(= m 0) 1]
+                            [(sql-aggs-located! sources accs sets pk cs len key row n) 0]
+                            [else -11])))))))))))))
 
 (define-fn (consume-record! [s : (Mut SqlAggregates)] [status : (Mut ColumnRead)]
                             [filter : (Ref SqlAggFilter)] [key : i64]
                             [buf : (Ref Bytes)] [off : u64] [len : u64]) -> Unit
+  #:inline always
   #:requires (and (<= off (field (field buf data) len))
                   (<= len (- (field (field buf data) len) off)))
   #:effects (SqlAggInterrupt SqlCollate)
@@ -850,6 +908,25 @@
                (consume-record! s r filter 0 buf off len)
                (when (!= (field r code) 0) (perform AggregateStop))])
             (handle (db-engine-scan-range-span-fast eng tid lo hi)
+              [(EmitKvSpan k buf off len)
+               (consume-record! s r filter k buf off len)
+               (when (!= (field r code) 0) (perform AggregateStop))]))
+        0)
+      [(AggregateStop) (finish-records! s (field r code))]
+      [(TableNotFound) -1])))
+
+(define-fn (sql-engine-records-obj! [eng : (Ref DbEngine)] [tid : u32] [lo : i64] [hi : i64]
+                                    [s : (Mut SqlAggregates)] [filter : (Ref SqlAggFilter)]) -> i32
+  #:effects (SqlAggInterrupt SqlCollate)
+  (let ([r (ColumnRead 0)] [cid (db-engine-table-clustered-idx eng tid)])
+    (handle
+      (begin
+        (if (>= cid 0)
+            (handle (db-engine-idx-scan-all-kv-span-obj eng (zext u32 cid))
+              [(KEmitKvSpan _kb _ko _kl buf off len)
+               (consume-record! s r filter 0 buf off len)
+               (when (!= (field r code) 0) (perform AggregateStop))])
+            (handle (db-engine-scan-range-span-obj eng tid lo hi)
               [(EmitKvSpan k buf off len)
                (consume-record! s r filter k buf off len)
                (when (!= (field r code) 0) (perform AggregateStop))]))
@@ -891,6 +968,33 @@
                      (consume-record! s r none 0 buf off len)
                      (when (< (field r code) 0) (perform AggregateStop))])))
             (handle (db-engine-idx-scan-rows-span-fast eng iid tid lo hi)
+              [(EmitKvSpan k buf off len)
+               (consume-record! s r none k buf off len)
+               (when (< (field r code) 0) (perform AggregateStop))]))
+        (field r code))
+      [(AggregateStop) (field r code)]
+      [(TableNotFound) -1])))
+
+(define-fn (sql-engine-range-obj! [eng : (Ref DbEngine)] [iid : u32] [tid : u32]
+                                  [lo : (Ref Bytes)] [hi : (Ref Bytes)]
+                                  [s : (Mut SqlAggregates)]) -> i32
+  #:effects (SqlAggInterrupt SqlCollate)
+  (let ([r (ColumnRead 0)] [none (sql-agg-filter-new)]
+        [cid (db-engine-table-clustered-idx eng tid)])
+    (handle
+      (begin
+        (if (>= cid 0)
+            (let ([cid-u (zext u32 cid)])
+              (if (= iid cid-u)
+                  (handle (db-engine-idx-scan-kv-span-obj eng iid lo hi)
+                    [(KEmitKvSpan _kb _ko _kl buf off len)
+                     (consume-record! s r none 0 buf off len)
+                     (when (< (field r code) 0) (perform AggregateStop))])
+                  (handle (db-engine-idx-scan-clustered-rows-span-obj eng iid cid-u lo hi)
+                    [(KEmitKvSpan _kb _ko _kl buf off len)
+                     (consume-record! s r none 0 buf off len)
+                     (when (< (field r code) 0) (perform AggregateStop))])))
+            (handle (db-engine-idx-scan-rows-span-obj eng iid tid lo hi)
               [(EmitKvSpan k buf off len)
                (consume-record! s r none k buf off len)
                (when (< (field r code) 0) (perform AggregateStop))]))
@@ -943,6 +1047,20 @@
   (handle
     (begin
       (handle (db-engine-idx-scan-range-span-fast eng iid lo hi)
+        [(KEmitKeySpan buf off len rowid) (consume-key! s rowid buf off len)])
+      0)
+    [(AggregateRetry) (sql-aggs-reset! s) 1]
+    [(TableNotFound) -1]
+    [(IndexCorrupt) -11]
+    [(IndexInterrupt) -9]))
+
+(define-fn (sql-engine-keys-obj! [eng : (Ref DbEngine)] [iid : u32]
+                                 [lo : (Ref Bytes)] [hi : (Ref Bytes)]
+                                 [s : (Mut SqlAggregates)]) -> i32
+  #:effects (SqlAggInterrupt SqlCollate)
+  (handle
+    (begin
+      (handle (ignore (db-engine-idx-scan-keys-offset-span-obj eng iid lo hi 0 #xffffffffffffffff #f))
         [(KEmitKeySpan buf off len rowid) (consume-key! s rowid buf off len)])
       0)
     [(AggregateRetry) (sql-aggs-reset! s) 1]

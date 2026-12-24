@@ -8,7 +8,8 @@ use crate::explore::index::{DefId, Index, Kind};
 use crate::json::Json;
 use crate::explore::walk::{walk_workspace, Facts, FileUses, Ref, Use};
 
-const DESCRIPTIONS: &str = "scripts/duplicates/descriptions.json";
+const DESCRIPTIONS_JSONL: &str = "scripts/duplicates/descriptions.jsonl";
+const DESCRIPTIONS_LEGACY: &str = "scripts/duplicates/descriptions.json";
 
 /// Who can use a definition.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -57,15 +58,7 @@ impl Workspace {
                 _ => {}
             }
         }
-        let authored = std::fs::read_to_string(index.root.join(DESCRIPTIONS)).ok();
-        let authored = match authored.map(|text| Json::parse(&text)) {
-            Some(Ok(Json::Object(entries))) => {
-                entries.into_iter().filter_map(|(k, v)| Some((k, v.as_str()?.to_string()))).collect()
-            }
-            Some(Ok(_)) => return Err(format!("{DESCRIPTIONS} is not a JSON object")),
-            Some(Err(e)) => return Err(format!("{DESCRIPTIONS}: {e}")),
-            None => HashMap::new(),
-        };
+        let authored = load_authored_descriptions(&index.root)?;
         Ok(Workspace { index, uses, uses_of, uses_in, visibility, authored })
     }
 
@@ -134,4 +127,38 @@ impl Workspace {
 
 pub fn is_call(how: Use) -> bool {
     matches!(how, Use::Call | Use::Value)
+}
+
+fn load_authored_descriptions(root: &Path) -> Result<HashMap<String, String>, String> {
+    if let Ok(text) = std::fs::read_to_string(root.join(DESCRIPTIONS_JSONL)) {
+        let mut map = HashMap::new();
+        for (i, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match Json::parse(trimmed) {
+                Ok(Json::Array(items)) if items.len() == 2 => {
+                    if let (Some(k), Some(v)) = (items[0].as_str(), items[1].as_str()) {
+                        map.insert(k.to_string(), v.to_string());
+                    } else {
+                        return Err(format!("{DESCRIPTIONS_JSONL}:{}: expected [string, string]", i + 1));
+                    }
+                }
+                Ok(_) => return Err(format!("{DESCRIPTIONS_JSONL}:{}: expected [key, description] array", i + 1)),
+                Err(e) => return Err(format!("{DESCRIPTIONS_JSONL}:{}: {e}", i + 1)),
+            }
+        }
+        return Ok(map);
+    }
+    let Some(text) = std::fs::read_to_string(root.join(DESCRIPTIONS_LEGACY)).ok() else {
+        return Ok(HashMap::new());
+    };
+    match Json::parse(&text) {
+        Ok(Json::Object(entries)) => {
+            Ok(entries.into_iter().filter_map(|(k, v)| Some((k, v.as_str()?.to_string()))).collect())
+        }
+        Ok(_) => Err(format!("{DESCRIPTIONS_LEGACY} is not a JSON object")),
+        Err(e) => Err(format!("{DESCRIPTIONS_LEGACY}: {e}")),
+    }
 }

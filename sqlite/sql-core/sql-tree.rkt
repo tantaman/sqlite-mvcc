@@ -12,7 +12,7 @@
          (only-in "sql-aggregate-plan.rkt" RangeAggPlan))
 (provide SqlExpr SqlItem SqlTerm SqlWindow SqlFrom SqlCore SqlCte SqlSelect SqlUpsert SqlStatement
          sql-expression sql-expression-name sql-select sql-statement SqlLiterals sql-select-zero-limit! sql-column-term
-         sql-literal-statement! sql-literal-offset)
+         sql-literal-statement! sql-is-literal-statement? sql-literal-offset)
 
 ;; Keep boxed slices together at the start of each C layout. In the ABI
 ;; their fields are projected as a pointer followed by an aligned u64.
@@ -172,46 +172,61 @@
                (< (field s limit-expr) 0) (< (field s offset-expr) 0))
           core -1))))
 
-(define-fn (sql-literal-statement! [a : (Ref SqlAstArena)] [sql : (Ref (Slice u8 n))] [n : u64]
-                                  [id : i32] [out : (Mut (OptionalBox SqlLiterals))]) -> bool
+;; Validate whether `id` is a small literal-only SELECT and return the total
+;; label byte size (or -1 if not). Allocates nothing.
+(define-fn (sql-literal-statement-size [a : (Ref SqlAstArena)] [id : i32]) -> i64
   (let ([core (literal-core a id)])
-    (when (< core 0) (return #f))
+    (when (< core 0) (return -1))
     (let* ([c (ast-entry a select-cores core (ast-select-core-empty))]
            [count (field c n-items)] [start (field c items-off)])
       (unless (and (= (field c is-values) 0) (= (field c distinct) 0) (= (field c n-from) 0)
                    (< (field c where-expr) 0) (= (field c n-group) 0) (< (field c having-expr) 0)
                    (< (field c next) 0) (> count 0) (<= count 16))
-        (return #f))
+        (return -1))
       (let* ([width (zext u64 count)] [prefix (* (- width 1) 8)])
         (var [size : u64 prefix])
         (for-index ([i width])
           (let* ([item (ast-entry a sel-items (+ start (trunc i32 i)) (ast-select-item-empty))]
                  [idx (field item expr)])
             (unless (and (= (field item is-star) 0) (span-is-null? (field item alias)) (>= idx 0))
-              (return #f))
+              (return -1))
             (let ([e (ast-entry a exprs idx (ast-expr-empty EXPR_COL))])
-              (unless (= (field e kind) EXPR_LIT) (return #f))
+              (unless (= (field e kind) EXPR_LIT) (return -1))
               (set! size (+ size (+ 1 (field (field e raw-sql) len)))))))
-        (let ([labels (vec-with-cap #:types (u8) size)]
-              [cells (vec-with-cap #:types (SqlResultCell) width)])
-          (vec-append-repeat-u8! labels prefix 0)
-          (for-index ([i width])
-            (let* ([item (ast-entry a sel-items (+ start (trunc i32 i)) (ast-select-item-empty))]
-                   [e (ast-entry a exprs (field item expr) (ast-expr-empty EXPR_COL))])
-              (vec-push! cells (literal a sql n e))
-              (when (> i 0)
-                (let-view ([(dst end) (vec-mut-slice labels)])
-                  (let ([slot (* (- i 1) 8)])
-                    (when (and (<= slot end) (<= 8 (- end slot)))
-                      (store-le! u64 dst slot end)))))
-              (let-view ([(s len) (source-range a sql n (field e raw-sql))])
-                (vec-append-slice-u8! labels s len))
-              (vec-push! labels 0)))
-          (let* ([s (ast-entry a stmts id (ast-stmt-empty))]
-                 [row (SqlResultRow (vec-into-boxed-slice cells) 0 #f)]
-                 [lits (SqlLiterals row (vec-into-boxed-slice labels) (name a sql n (field s raw-sql)))])
-            (mut-set! out (box-present lits)))
-          #t)))))
+        (sext i64 size)))))
+
+(define-fn (sql-is-literal-statement? [a : (Ref SqlAstArena)] [id : i32]) -> bool
+  (>= (sql-literal-statement-size a id) 0))
+
+(define-fn (sql-literal-statement! [a : (Ref SqlAstArena)] [sql : (Ref (Slice u8 n))] [n : u64]
+                                  [id : i32] [out : (Mut (OptionalBox SqlLiterals))]) -> bool
+  (let ([sz (sql-literal-statement-size a id)])
+    (when (< sz 0) (return #f))
+    (let* ([core (literal-core a id)]
+           [c (ast-entry a select-cores core (ast-select-core-empty))]
+           [count (field c n-items)] [start (field c items-off)]
+           [width (zext u64 count)] [prefix (* (- width 1) 8)]
+           [size (zext u64 sz)]
+           [labels (vec-with-cap #:types (u8) size)]
+           [cells (vec-with-cap #:types (SqlResultCell) width)])
+      (vec-append-repeat-u8! labels prefix 0)
+      (for-index ([i width])
+        (let* ([item (ast-entry a sel-items (+ start (trunc i32 i)) (ast-select-item-empty))]
+               [e (ast-entry a exprs (field item expr) (ast-expr-empty EXPR_COL))])
+          (vec-push! cells (literal a sql n e))
+          (when (> i 0)
+            (let-view ([(dst end) (vec-mut-slice labels)])
+              (let ([slot (* (- i 1) 8)])
+                (when (and (<= slot end) (<= 8 (- end slot)))
+                  (store-le! u64 dst slot end)))))
+          (let-view ([(s len) (source-range a sql n (field e raw-sql))])
+            (vec-append-slice-u8! labels s len))
+          (vec-push! labels 0)))
+      (let* ([s (ast-entry a stmts id (ast-stmt-empty))]
+             [row (SqlResultRow (vec-into-boxed-slice cells) 0 #f)]
+             [lits (SqlLiterals row (vec-into-boxed-slice labels) (name a sql n (field s raw-sql)))])
+        (mut-set! out (box-present lits)))
+      #t)))
 
 ;; SQL with an explicit byte length can include NULs. Prefix the labels
 ;; with one offset per subsequent name so those boundaries stay intact.

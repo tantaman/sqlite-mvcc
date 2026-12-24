@@ -9,7 +9,7 @@
          (only-in "../sql-core/sql-plan.rkt" SqlPlan sql-plan-probes!)
          (only-in "../sql-rows/sql-schema.rkt" sql-schema-plan!)
          (only-in "sql-plan-index.rkt" sql-usable-index? TableRows ReadIndexSample IndexRows)
-         (only-in "../sql-core/sql-plan-expr.rkt" PlanHoisted sql-column? sql-column-index)
+         (only-in "../sql-core/sql-plan-expr.rkt" PlanHoisted ScanTerm sql-column? sql-column-index)
          (only-in "sql-plan-source.rkt" SourceOuterType)
          (only-in "../grammar/sql-parser-ast.rkt" EXPR_IN_LIST EXPR_IN_SUBQ EXPR_COLLATE AFF_NONE AFF_BLOB COLL_BINARY)
          (only-in "../sql-core/sql-tree.rkt" SqlExpr)

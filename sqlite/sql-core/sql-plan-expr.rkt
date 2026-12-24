@@ -2,17 +2,18 @@
 
 ;; Read-only views of prepared expressions and expanded projection
 ;; descriptors. The statement and the plan arena keep their storage alive.
-(require bedrock/std/vec bedrock/std/cstring bedrock/std/optional-box "sql-tree.rkt"
+(require bedrock/std/vec bedrock/std/cstring bedrock/std/optional-box (only-in bedrock/std/bytes-sugar slice-match-ci) "sql-tree.rkt"
          "../common/bytes.rkt" (only-in "../common/sql-text.rkt" slice-cmp-nocase)
          (only-in "../common/sql-cell.rkt" sql-cell-bytes)
          (only-in "sql-table.rkt" SqlTable sql-table-column)
          (only-in "../grammar/sql-syntax.rkt" rowid-name-bit)
          (only-in "sql-collation.rkt" SqlCollations sql-find-collation)
-         (only-in "../grammar/sql-lexer-safe.rkt" TOK_PLUS) "../grammar/sql-parser-ast.rkt")
+         (only-in "../grammar/sql-lexer-safe.rkt" TOK_AND TOK_PLUS) "../grammar/sql-parser-ast.rkt")
 
 (provide SqlProjected sql-projected-name sql-name=? sql-column? sql-column-index
          sql-rowid-name? sql-integer? sql-explicit-collation sql-keeps-collation? uncollated
-         PlanHoisted PlanOuter PlanColumn sql-source-available? sql-inner-column? sql-scan-constant?
+         PlanHoisted PlanOuter PlanColumn ScanTerm sql-walk-terms! sql-exists-terms! SqlLink sql-exists-link!
+         sql-source-available? sql-inner-column? sql-scan-constant?
          sql-unhoisted? sql-expression-mask! sql-projected-order?
          sql-expr-same-group-ref? sql-expr-struct-eq?
          sql-expr-only-refs-table?
@@ -73,7 +74,10 @@
 ;; A scan may evaluate a bound only when its columns come from an
 ;; enclosing scope and its subqueries have already been evaluated.
 (define-effect (PlanColumn [e : (Ref SqlExpr)]) -> bool #:call)
-(define-effect (PlanHoisted [e : (Ref SqlExpr)]) -> bool #:call)
+;; 0 if the subquery still has to be evaluated, 1 if its result is known.
+;; From 2 on, it is an EXISTS that became a set to look an operand up in,
+;; and the number is that operand's position for `sql-exists-link!`.
+(define-effect (PlanHoisted [e : (Ref SqlExpr)]) -> i32 #:call)
 (define-effect (PlanOuter [e : (Ref SqlExpr)]) -> bool #:call)
 
 (define-fn (sql-inner-column? [tm : (Ref SqlTable)] [label : (Ref CString)] [e : (Ref SqlExpr)]) -> bool
@@ -91,9 +95,9 @@
              (span-ci-eq-lit? s n slab sp "uuidv4")
              (span-ci-eq-lit? s n slab sp "uuidv7")
              (span-ci-eq-lit? s n slab sp "gen_random_uuid")
-             (and bound (or (span-ci-eq-lit? s n slab sp "changes")
-                            (span-ci-eq-lit? s n slab sp "total_changes")
-                            (span-ci-eq-lit? s n slab sp "last_insert_rowid")))))))
+             (span-ci-eq-lit? s n slab sp "changes")
+             (span-ci-eq-lit? s n slab sp "total_changes")
+             (span-ci-eq-lit? s n slab sp "last_insert_rowid")))))
 
 (define-fn (constant-form? [e : (Ref SqlExpr)]) -> bool
   (let ([k (field e kind)])
@@ -110,6 +114,72 @@
 (define-const WALK_BOUND : i32 1)
 (define-const WALK_PROJECTED : i32 2)
 (define-const WALK_SIDE : i32 3)
+
+;; Return 1 to visit the next term. All other statuses stop this walk
+;; immediately, including when the left branch has proved an empty range.
+(define-effect (ScanTerm [ordinal : i32] [slot : (Ref (OptionalBox SqlExpr))]) -> i32 #:call)
+
+(define-fn (walk-terms! [slot : (Ref (OptionalBox SqlExpr))] [op : i32] [max-n : u64]
+                        [depth : u64] [seen : (Mut u64)]) -> i32
+  #:effects (ScanTerm)
+  (when (>= depth max-n) (return 0))
+  (let-view ([(xs count) (optional-box-view slot)])
+    (if (= count 0) 1
+        (let-view ([e (slice-at xs 0)])
+          (if (and (= (field e kind) EXPR_BIN) (= (field e op) op))
+              (with-view ([a e -> a] [b e -> b])
+                (let ([rc (walk-terms! a op max-n (+! depth 1) seen)])
+                  (if (= rc 1) (walk-terms! b op max-n (+! depth 1) seen) rc)))
+              (let ([i (deref seen)])
+                (if (or (>= i max-n) (> i #x7fffffff)) 0
+                    (begin (mut-set! seen (+! i 1)) (perform ScanTerm (trunc i32 i) slot)))))))))
+
+;; Visit the terms of a chain of ANDs or ORs in syntax order. They stay
+;; borrowed from the statement.
+(define-fn (sql-walk-terms! [root : (Ref (OptionalBox SqlExpr))] [op : i32]
+                            [max-n : u64] [seen : (Mut u64)]) -> i32
+  #:effects (ScanTerm)
+  (mut-set! seen 0)
+  (walk-terms! root op max-n 0 seen))
+
+(define-const EXISTS_TERMS_MAX : u64 64)
+
+;; Visit the AND terms in the WHERE of an EXISTS over one SELECT.
+(define-fn (sql-exists-terms! [e : (Ref SqlExpr)]) -> bool
+  #:effects (ScanTerm)
+  (var [seen : u64 0])
+  (use-view [(qs n) (optional-box-view (field e subq))])
+  (when (= n 0) (return #f))
+  (let-view ([q (slice-at qs 0)])
+    (use-view [(cs m) (boxed-slice-view (field q cores))])
+    (when (!= m 1) (return #f))
+    (let-view ([c (slice-at cs 0)])
+      (= (sql-walk-terms! (field c where-expr) TOK_AND EXISTS_TERMS_MAX seen) 1))))
+
+;; `EXISTS (SELECT … WHERE … AND inner = outer)` asks whether `outer` is
+;; among the values of `inner`. This visits the outer operand. Its position
+;; is 2 + 2 * the AND term of the equality, plus 1 if it is on the left.
+(define-effect (SqlLink [e : (Ref SqlExpr)]) -> bool #:call)
+
+(define-fn (sql-exists-link! [e : (Ref SqlExpr)] [at : i32]) -> bool
+  #:effects (SqlLink)
+  (var [ok : bool #f])
+  (ignore
+    (handle (sql-exists-terms! e)
+      [(ScanTerm i slot)
+       (when (= i (/ (- at 2) 2))
+         (let-view ([(xs n) (optional-box-view slot)])
+           (when (> n 0)
+             (let-view ([t (slice-at xs 0)]
+                        [(as an) (optional-box-view (field t a))] [(bs bn) (optional-box-view (field t b))])
+               (cond
+                 [(and (= (rem at 2) 1) (> an 0))
+                  (let-view ([o (slice-at as 0)]) (set! ok (perform SqlLink o)))]
+                 [(and (= (rem at 2) 0) (> bn 0))
+                  (let-view ([o (slice-at bs 0)]) (set! ok (perform SqlLink o)))]
+                 [else (void)])))))
+       1]))
+  ok)
 
 (define-fn (child? [slot : (Ref (OptionalBox SqlExpr))] [mode : i32]) -> bool
   #:effects (PlanColumn PlanHoisted)
@@ -139,7 +209,8 @@
 
 ;; These analyses visit the same expression children. A hoisted IN
 ;; still needs its left operand. A subquery's own SELECT belongs to a
-;; separate scope and is never walked as part of this expression.
+;; separate scope and is never walked as part of this expression, except
+;; for the outer operand of an EXISTS that became a set.
 (define-fn (available? [e : (Ref SqlExpr)] [mode : i32]) -> bool
   #:effects (PlanColumn PlanHoisted)
   (let ([k (field e kind)])
@@ -147,9 +218,14 @@
                (or (not (box-empty? (field e win)))
                    (and (= k EXPR_FUNC) (not (stable-function? e #f)))))
       (return #f))
-    (when (or (= k EXPR_SUBQ) (= k EXPR_EXISTS)) (return (perform PlanHoisted e)))
+    (when (or (= k EXPR_SUBQ) (= k EXPR_EXISTS))
+      (let ([known (perform PlanHoisted e)])
+        (return (if (< known 2)
+                    (= known 1)
+                    (handle (sql-exists-link! e known)
+                      [(SqlLink outer) (available? outer mode)])))))
     (when (= k EXPR_IN_SUBQ)
-      (return (and (perform PlanHoisted e)
+      (return (and (!= (perform PlanHoisted e) 0)
                    (or (!= mode WALK_BOUND) (not (box-empty? (field e a))))
                    (child? (field e a) mode))))
     (unless (box-empty? (field e subq)) (return #f))
@@ -167,7 +243,7 @@
 (define-fn (sql-source-available? [e : (Ref SqlExpr)] [merged : bool]) -> bool
   #:effects (PlanColumn PlanHoisted)
   (if merged
-      (handle (available? e WALK_SIDE) [(PlanHoisted q) #f])
+      (handle (available? e WALK_SIDE) [(PlanHoisted q) 0])
       (available? e WALK_FULL)))
 
 (define-fn (sql-scan-constant? [tm : (Ref SqlTable)] [label : (Ref CString)]
@@ -198,7 +274,7 @@
     (let ([pos (field (field e lit) i)])
       (return (and (> pos 0) (<= (zext u64 pos) width)))))
   (handle (available? e WALK_PROJECTED)
-    [(PlanHoisted q) #f]
+    [(PlanHoisted q) 0]
     [(PlanColumn c)
      (and (cstring-null? (field c tbl))
           (>= (sql-projected-name projs width (field c col)) 0))]))
@@ -429,7 +505,9 @@
 (define-struct CorrEntry
   [alias : CString]
   [tok : u64]
-  [is-master : bool])
+  [is-master : bool]
+  [is-json-each : bool]
+  [has-rowid : bool])
 
 (define-fn (corr-col-in-scope? [scope : (Ref (Vec CorrEntry))] [e : (Ref SqlExpr)]) -> bool
   #:effects (CorrTableHasCol)
@@ -439,10 +517,11 @@
       (let-view ([ent (slice-at es i)])
         (when (or (cstring-null? (field e tbl))
                   (sql-name=? (field e tbl) (field ent alias)))
-          (when (or (sql-rowid-name? e)
-                    (if (field ent is-master)
-                        (is-master-col-name? (field e col))
-                        (perform CorrTableHasCol (field ent tok) (field e col))))
+          (when (or (and (field ent has-rowid) (sql-rowid-name? e))
+                    (cond
+                      [(field ent is-master) (is-master-col-name? (field e col))]
+                      [(field ent is-json-each) (is-json-each-col-name? (field e col))]
+                      [else (perform CorrTableHasCol (field ent tok) (field e col))]))
             (return #t))))))
   #f)
 
@@ -476,6 +555,22 @@
     (let-view ([slot (slice-at xs i)])
       (when (corr-opt-expr? slot scope ob-items ni has-ob depth) (return #t))))
   #f)
+
+(define-fn (corr-win? [slot : (Ref (OptionalBox SqlWindow))]
+                      [scope : (Mut (Vec CorrEntry))]
+                      [ob-items : (Ref (Slice SqlItem ni))] [ni : u64] [has-ob : bool]
+                      [depth : i32]) -> bool
+  #:effects (CorrResolveFrom CorrTableHasCol)
+  (use-view [(ws wc) (optional-box-view slot)])
+  (when (= wc 0) (return #f))
+  (let-view ([w (slice-at ws 0)])
+    (when (corr-slice-exprs? (field w partition-by) scope ob-items ni has-ob depth) (return #t))
+    (use-view [(obs obn) (boxed-slice-view (field w order-by))])
+    (for-index ([i obn])
+      (let-view ([it (slice-at obs i)])
+        (when (corr-opt-expr? (field it expr) scope ob-items ni has-ob depth) (return #t))))
+    (or (corr-opt-expr? (field w start-expr) scope ob-items ni has-ob depth)
+        (corr-opt-expr? (field w end-expr) scope ob-items ni has-ob depth))))
 
 (define-fn (corr-expr? [e : (Ref SqlExpr)]
                        [scope : (Mut (Vec CorrEntry))]
@@ -511,7 +606,8 @@
       [EXPR_FUNC
        (or (is-volatile-func-name? (field e col))
            (corr-opt-expr? (field e a) scope ob-items ni has-ob d)
-           (corr-slice-exprs? (field e args) scope ob-items ni has-ob d))]
+           (corr-slice-exprs? (field e args) scope ob-items ni has-ob d)
+           (corr-win? (field e win) scope ob-items ni has-ob d))]
       [(EXPR_SUBQ EXPR_EXISTS)
        (use-view [(sx sc) (optional-box-view (field e subq))])
        (if (= sc 0) #t (let-view ([sq (slice-at sx 0)]) (corr-select? sq scope d)))]
@@ -521,20 +617,41 @@
              (if (= sc 0) #t (let-view ([sq (slice-at sx 0)]) (corr-select? sq scope d)))))]
       [else #t])))
 
-(define-fn (push-core-from-scope! [core : (Ref SqlCore)] [scope : (Mut (Vec CorrEntry))]) -> bool
-  #:effects (CorrResolveFrom)
+(define-fn (is-json-each-col-name? [col : (Ref CString)]) -> bool
+  (let-view ([(cs cn) (cstring-view col)])
+    (slice-match-ci cs cn
+      [("key" "value" "type" "atom" "id" "parent" "fullkey" "path") #t]
+      [else #f])))
+
+(define-fn (is-json-each-call? [fi : (Ref SqlFrom)]) -> bool
+  (and (field fi is-tvf)
+       (let-view ([(ns nn) (cstring-view (field fi table-name))])
+         (slice-match-ci ns nn ["json_each" #t] [else #f]))))
+
+(define-fn (push-core-from-scope! [core : (Ref SqlCore)] [scope : (Mut (Vec CorrEntry))]
+                                  [depth : i32]) -> bool
+  #:effects (CorrResolveFrom CorrTableHasCol)
   (use-view [(fs nf) (boxed-slice-view (field core from))])
   (when (> nf 64) (return #f))
   (for-index ([i nf])
     (let-view ([fi (slice-at fs i)])
       (use-view [(sx sc) (optional-box-view (field fi subq))])
       (when (or (> sc 0) (cstring-null? (field fi table-name))) (return #f))
-      (let ([tok (perform CorrResolveFrom (field fi table-name))])
+      (let* ([each (is-json-each-call? fi)]
+             [tok (if each 2 (perform CorrResolveFrom (field fi table-name)))])
         (when (= tok 0) (return #f))
+        ;; Its rows depend on nothing but its argument.
+        (when each
+          (let ([no-items (vec-new #:types (SqlItem))])
+            (let-view ([(is ni) (vec-slice no-items)])
+              (when (corr-slice-exprs? (field fi tvf-args) scope is ni #f (+ depth 1)) (return #f)))))
         (let ([lbl (if (cstring-null? (field fi alias))
                        (cstring-clone (field fi table-name))
-                       (cstring-clone (field fi alias)))])
-          (vec-push! scope (CorrEntry lbl tok (= tok 1)))))))
+                       (cstring-clone (field fi alias)))]
+              [is-master (and (not each) (= tok 1))])
+          ;; `has-rowid` is true for `sqlite_master` (`tok == 1`), false for TVFs like `json_each`,
+          ;; and for regular / `WITHOUT ROWID` / CTE tables `CorrTableHasCol` decides rowid validity.
+          (vec-push! scope (CorrEntry lbl tok is-master each is-master))))))
   #t)
 
 (define-fn (corr-select? [s : (Ref SqlSelect)] [scope : (Mut (Vec CorrEntry))] [depth : i32]) -> bool
@@ -561,7 +678,7 @@
                       (vec-truncate! scope outer-mark)
                       (return #t)))))
               (begin
-                (unless (push-core-from-scope! core scope)
+                (unless (push-core-from-scope! core scope d)
                   (vec-truncate! scope outer-mark)
                   (return #t))
                 (use-view [(fs nf) (boxed-slice-view (field core from))]
@@ -594,7 +711,7 @@
         (let ([fidx first-core-idx])
           (when (and have-first (< fidx ncores))
             (let-view ([fcore (slice-at cores fidx)])
-              (ignore (push-core-from-scope! fcore scope))))
+              (ignore (push-core-from-scope! fcore scope d))))
           (let-view ([core0 (slice-at cores 0)])
             (use-view [(items0 nitems0) (boxed-slice-view (field core0 items))])
             (for-index ([i nords])

@@ -477,7 +477,8 @@
                   (var [task : DaemonTask
                              (daemon-task-create core origin-worker-id tw conn-id req-id
                                                  pp dbn rk ref-name
-                                                 is-exec (or (= role ROLE_READONLY) follower-local) hb bi)])
+                                                 is-exec (or (= role ROLE_READONLY) follower-local)
+                                                 (= role ROLE_ADMIN) hb bi)])
                   (set-field! task consistency eff-cons)
                   (set-field! task min-raft-index eff-min-raft)
                   (set-field! task follower-speculative-ro? spec-ro)

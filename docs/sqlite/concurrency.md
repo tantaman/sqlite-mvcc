@@ -63,9 +63,45 @@ See [`tests/test_multiprocess.c`](../../tests/test_multiprocess.c) (4 readers + 
 When using the `db_*` API, each OS thread owns a `db_worker*` that can multiplex many `db_conn*` handles without blocking the thread:
 
 - **Cooperative CPU yielding (`DB_YIELD`):** `db_worker_create(yield_quantum)` causes `db_step(stmt)` to yield after `yield_quantum` rows/VM steps (default 16), enqueueing the statement on the worker and returning `DB_YIELD` (`102`). Drive queued statements with `db_worker_tick(w)` or `db_worker_run(w, max_ticks)`.
+- **Time slices (`DB_YIELD`):** `db_worker_set_time_slice(w, slice_us)` also pauses a statement that has run for `slice_us` microseconds without a row: in the middle of a sort, an aggregate, a write or a commit. It needs an async worker and a database on object storage. `0`, the default, never does this, and `1` pauses at every chance, for tests.
 - **Async object-storage fibers (`DB_WAIT_IO`):** `db_worker_create_async(yield_quantum, fiber_stack_bytes)` (`0` = default 256 KiB stack per concurrent fiber) parks a statement's fiber on a cold S3/object-storage page miss and returns `DB_WAIT_IO` (`104`) so other queries proceed on the same thread. Wait for completions with `db_worker_poll(w, timeout_ms)`, integrate with an external `kqueue`/`epoll` loop via `db_worker_set_wake_cb(w, cb, user_data)`, and pop woken statements via `db_worker_next_ready(w)`.
 
 Queue depths are available via `db_worker_wait_count`, `db_worker_ready_count`, `db_worker_io_wait_count`, and `db_worker_yield_count`. Use `db_step_blocking(stmt)` to drive yields and I/O waits transparently when multiplexing is not needed.
+
+### What takes turns in the daemon
+
+`sqlite-mvccd` runs every request of one worker thread on such a worker, so a statement that holds the thread holds up the other databases on it. How long that is depends on where the databases are.
+
+**On object storage (`--s3`)** every statement takes turns. One that has run for a millisecond (`--time-slice-us`) pauses at its next chance, and the thread goes on with other requests. This is the longest wait of a small query on another database, on the same thread, while a statement works on 100,000 to 400,000 rows in memory:
+
+| Statement | With time slices | Without |
+|---|---|---|
+| `count`, `sum` over one table | 2–3 ms | 48–60 ms |
+| Window function over 60,000 rows | 3 ms | 77 ms |
+| Recursive `WITH`, 400,000 rows | 4 ms | 62 ms |
+| A subquery that runs for each row | 3 ms | 415 ms |
+| Sort of 400,000 rows, 50,000 returned | 6 ms | 70 ms |
+| `INSERT … SELECT` of 100,000 rows | 8 ms | 169 ms |
+| `UPDATE` of 100,000 rows | 29 ms | 195 ms |
+
+The statement itself takes about as long as before. What still holds the thread for some milliseconds is a single large step, such as moving a sort's rows to a larger buffer or handing a commit's segment to the storage.
+
+- **While a statement is paused**, others can use the same database, but not the same connection. It keeps its snapshot, and a write lands as a whole or not at all.
+- **`db_reset`, `db_finalize` and `sqlite3_interrupt`** stop a paused statement. A write that they stop is undone. A commit that has begun goes through.
+- **Conflicts:** a write of many rows is refused with `DB_CONFLICT` if another transaction changes one of its rows before it commits. This was so with several worker threads, and time slices make it so with one. A table that gets an edit every few milliseconds can keep refusing an `UPDATE` of all its rows. Split such an `UPDATE` into ranges of rows.
+
+**In local files (`--db`, `--data-dir`)** there are no time slices, so only the streaming executor yields. A commit there could not pause anyway: it holds a lock on which another commit blocks its whole thread. So do `VACUUM` and creating a table. A query, or a write before its commit, holds no such lock, so it could take turns, but does not yet. `sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_ENGINE, 0)` is `2` for a statement that it ran.
+
+| Streams, and yields | Runs to its end first |
+|---|---|
+| Scans, index lookups, joins and `UNION ALL` | `INSERT`, `UPDATE` and `DELETE` of many rows |
+| `ORDER BY` with a `LIMIT`, or in the order of an index | Any other `ORDER BY`, `UNION` without `ALL`, window functions |
+| `GROUP BY`, `DISTINCT`, and aggregates over a join | `count`, `sum` and the like over one table without `GROUP BY` |
+| `WITH`, `EXISTS`, `IN (SELECT …)` and scalar subqueries in the conditions of such a `SELECT` | A `WITH` table in `FROM`, a subquery among the result columns, and `SELECT` without `FROM`, such as `SELECT EXISTS (…)` |
+
+A subquery that does not depend on the row, and the body of a `WITH`, are worked out once, before the first row and without yielding. An `EXISTS` that is tied to the row by one equality, such as `EXISTS (SELECT 1 FROM mine WHERE mine.brand = jobs.brand AND …)`, becomes a set of values that is worked out once, and each row is looked up in it. If a subquery cannot be done in either way, the general executor runs the whole statement. For an `ORDER BY` it sorts all rows even where an index has them in order.
+
+`--stmt-timeout-ms` limits how long any statement may take.
 
 ## Snapshot lag and introspection
 

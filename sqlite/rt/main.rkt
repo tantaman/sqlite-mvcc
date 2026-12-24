@@ -45,14 +45,14 @@
     EvalAggOrWin EvalCallSpecial EvalCallSpecial2 EvalResolveCol EvalSetError EvalSubq
     ExAllocScopeId ExAnalyzePkIdx ExConstIntBound ExEvalOuterExpr ExEvalRowExpr ExEvalRowWhere
     ExGetRow ExIdxFirst ExIdxKeysBatch ExIdxScanRowsOffset ExIndexFanout ExInitProjCols
-    ExOuterHasCol ExPreHoist ExSelectCorrelated ExSetError ExTableScanOffset ExtClockMillis
+    ExOuterHasCol ExPreHoist ExSelectCorrelated ExSetError ExTableScanOffset ExistsTerm ExtClockMillis
     ExtLocalOffset HoistExecSubq HoistExistsFind HoistExistsPut HoistExprKey HoistGetErr
     HoistInHas HoistInPutRows HoistScalarHas HoistScalarPut HoistSetError HoistSetSubqAff
     IcCheckOneDb IcCheckRow IcResolveTable IcSetDbError IndexRows JoinCombine JoinEstimate
     JoinFacts JoinFilter JoinIndex JoinKey JoinMerge JoinOrder JoinPrimary JoinProjected
-    JoinProjection JoinRemap JoinRows JoinScan KEmitKeySpan KEmitKvSpan LacksColumn MetaExpandView
+    JoinProjection JoinRemap JoinRows JoinScan JsonCheckInterrupt KEmitKeySpan KEmitKvSpan LacksColumn MetaExpandView
     MetaLookupTableCol MetaPushTableStar MetaResolve NoImplicitRowid OrderedEmit OrderedLimits
-    PlanHasUdf PlanHoisted PlanOuter PragmaDbIntOp PragmaDbList PragmaFkList PragmaIndexList
+    PlanExprKey PlanHasUdf PlanHoisted PlanOuter PragmaDbIntOp PragmaDbList PragmaFkList PragmaIndexList
     PragmaSearchInfo PragmaSetErr PragmaSpecial PragmaTableInfo PredicateId PrimaryInteger
     PrimaryRows ProbeImport ProbeInfo PullOp QpDescribeSingle QpDetectSearchAt QpOpenBaseScan
     QpPreHoist QpProbeSearchRel QpRunDpJoin QpTryMinmaxOrBestEst QpTryOrderedExplain ReadContinue
@@ -91,7 +91,7 @@
     ("rt-ffi.rkt" "access" "getenv" "os_*" "sqlite_os_*" "sqlite_io_restore_page_err"
                   "sqlite_obj_*" "bedrock_epoch_reclaim" "bedrock_set_wait_hook" "bedrock_rmutex_*")
     ("sql-library.rkt" "malloc" "free" "memmove" "os_*")
-    ("sql-worker.rkt" "bedrock_set_yield_hook" "sqlite_obj_*")))
+    ("sql-worker.rkt" "bedrock_set_yield_hook" "bedrock_set_wait_hook" "sqlite_obj_*")))
   (exports
     (from "rt-conn.rkt"
       rt-db-errmsg-ptr rt-db-errcode rt-db-extended-errcode rt-db-extended-result-codes!
@@ -137,7 +137,7 @@
       rt-db-repl-snapshot-open! rt-db-repl-snapshot-lsn rt-db-repl-snapshot-next-batch!
       rt-db-repl-snapshot-close! rt-db-repl-read! rt-db-repl-applied-lsn rt-db-repl-apply!)
     (from "sql-worker.rkt"
-      SqlWorker (opaque SqlWorkerStmt) sql-worker-create sql-worker-create-async
+      SqlWorker (opaque SqlWorkerStmt) sql-worker-create sql-worker-create-async sql-worker-set-time-slice!
       sql-worker-set-wake-cb! sql-worker-destroy! sql-worker-tick! sql-worker-run!
       sql-worker-yield-count sql-worker-poll! sql-worker-next-ready! sql-worker-wait-count
       sql-worker-ready-count sql-worker-io-wait-count sql-worker-run-yield-vdbe! sql-wstmt-new
@@ -227,7 +227,7 @@
     sql-lib-enable-shared-cache sql-lib-stricmp sql-lib-strnicmp sql-lib-complete
     sql-lib-vmprintf sql-lib-vsnprintf sql-lib-errstr)
   (entry "sql-worker.rkt"
-    SqlWorker (opaque SqlWorkerStmt) sql-worker-create sql-worker-create-async
+    SqlWorker (opaque SqlWorkerStmt) sql-worker-create sql-worker-create-async sql-worker-set-time-slice!
     sql-worker-set-wake-cb! sql-worker-destroy! sql-worker-tick! sql-worker-run!
     sql-worker-yield-count sql-worker-poll! sql-worker-next-ready! sql-worker-wait-count
     sql-worker-ready-count sql-worker-io-wait-count sql-worker-run-yield-vdbe! sql-wstmt-new

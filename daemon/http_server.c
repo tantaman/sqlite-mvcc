@@ -1860,9 +1860,20 @@ static void *http_worker_main(void *arg) {
             worker_drain_completed(hw);
             worker_reap_idle_conns(hw);
         }
-        if (hw->worker_id == 0 && now - hw->last_maint_ms >= 5000) {
-            hw->last_maint_ms = now;
-            daemon_registry_maintenance_tick(hw->srv->core);
+        if (hw->worker_id == 0) {
+            const DaemonConfig *mcfg = &hw->srv->core->cfg;
+            uint64_t maint_period = 5000;
+            if (mcfg->engine_idle_ms > 0 && mcfg->engine_idle_ms < maint_period)
+                maint_period = mcfg->engine_idle_ms;
+            if (mcfg->checkpoint_interval_ms > 0 && mcfg->checkpoint_interval_ms < maint_period)
+                maint_period = mcfg->checkpoint_interval_ms;
+            if (mcfg->sweep_interval_ms > 0 && mcfg->sweep_interval_ms < maint_period)
+                maint_period = mcfg->sweep_interval_ms;
+            if (maint_period < 50) maint_period = 50;
+            if (now - hw->last_maint_ms >= maint_period) {
+                hw->last_maint_ms = now;
+                daemon_registry_maintenance_tick(hw->srv->core);
+            }
         }
         worker_sweep_dead_conns(hw);
     }

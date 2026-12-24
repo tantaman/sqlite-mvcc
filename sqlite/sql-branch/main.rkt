@@ -16,7 +16,7 @@
       br-engine-obj-stats! br-engine-head-snapshot-cstr!)
     (from "sql-branch-merge.rkt"
       BrMergeRowOp BrEvalArgText BrExecSql BrCommitLock BrReloadCatalog BrWallMs BrGetDbErrmsg
-      BrApplyRowOp br-materialize-tvf! br-materialize-as-of! br-apply-row-with-table!
+      BrApplyRowOp bm-set-col-lit! bm-set-hidden-rowid! br-materialize-tvf! br-materialize-as-of! br-apply-row-with-table!
       br-exec-stmt!))
   (entry "sql-branch-api.rkt"
     BrAbiBranchInfo BrAbiSnapshotInfo BrAbiDiffEntry br-rc-to-db-rc br-engine-branch-list!
@@ -28,5 +28,5 @@
     br-ours-add-item! br-ours-probe br-ours-row-convergent? br-ours-classify-item!)
   (entry "sql-branch-merge.rkt"
     BrMergeRowOp BrEvalArgText BrExecSql BrCommitLock BrReloadCatalog BrWallMs BrGetDbErrmsg
-    BrApplyRowOp br-materialize-tvf! br-materialize-as-of! br-apply-row-with-table!
+    BrApplyRowOp bm-set-col-lit! bm-set-hidden-rowid! br-materialize-tvf! br-materialize-as-of! br-apply-row-with-table!
     br-exec-stmt!))

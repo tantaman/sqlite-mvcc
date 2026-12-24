@@ -46,13 +46,14 @@
          "sql-plan-steps.rkt"
          "../sql-core/sql-plan.rkt"
          "sql-plan-bind.rkt"
+         "sql-plan-exists.rkt"
          "../sql-core/sql-stream.rkt"
          "../sql-core/sql-aggregate-expressions.rkt"
          (only-in "../runtime/funcs.rkt"
                   AGG_COUNT_STAR AGG_COUNT AGG_SUM AGG_TOTAL AGG_AVG AGG_MIN AGG_MAX))
 
 (provide sql-volcano-schema-table?
-         sql-volcano-select-route!
+         sql-volcano-select-route! sql-volcano-ctes
          sql-volcano-point-probe?
          sql-volcano-note-range!
          sql-volcano-emit-base-node!
@@ -207,6 +208,53 @@
             (and (field (field c facts) aggregate) (= ng 0) (not (field facts having))))
           (set-field! facts outer (field (field c facts) outer))))
     (sql-plan-route! facts out)))
+
+;; What the subqueries of a condition need: 0 if one has to run for each
+;; row, 1 if there is none, or 2 if they can run before the first row.
+(define-fn (condition-reads [slot : (Ref (OptionalBox SqlExpr))]) -> i32
+  (use-view [(xs n) (optional-box-view slot)])
+  (when (or (= n 0) (not (sql-opt-subquery? slot))) (return 1))
+  (let-view ([e (slice-at xs 0)]) (if (sql-subquery-per-row? e) 0 2)))
+
+;; A streaming plan can read a common table only through a subquery in a
+;; condition or in FROM. Returns 0 if the statement uses one elsewhere, 1
+;; if it reads none, or 2 if they must be evaluated before it is planned.
+(define-fn (sql-volcano-ctes [s : (Ref SqlSelect)]) -> i32
+  (var [reads : i32 1])
+  (use-view [(ts nt) (boxed-slice-view (field s ctes))]
+            [(cs nc) (boxed-slice-view (field s cores))]
+            [(os no) (boxed-slice-view (field s order-by))])
+  (when (or (sql-opt-subquery? (field s limit-expr)) (sql-opt-subquery? (field s offset-expr))
+            ;; This sort would need all rows at once.
+            (and (> no 0) (box-empty? (field s limit-expr))))
+    (return 0))
+  (for-index ([i no])
+    (let-view ([o (slice-at os i)])
+      (when (sql-opt-subquery? (field o expr)) (return 0))))
+  (for-index ([i nc])
+    (let-view ([c (slice-at cs i)])
+      (use-view [(is ni) (boxed-slice-view (field c items))]
+                [(fs nf) (boxed-slice-view (field c from))]
+                [(gs ng) (boxed-slice-view (field c group-by))])
+      (when (or (field c is-values) (sql-opt-subquery? (field c having-expr))) (return 0))
+      (for-index ([j ni])
+        (let-view ([it (slice-at is j)])
+          (when (sql-opt-subquery? (field it expr)) (return 0))))
+      (for-index ([j ng])
+        (let-view ([g (slice-at gs j)])
+          (when (sql-opt-subquery? g) (return 0))))
+      (let ([r (condition-reads (field c where-expr))])
+        (when (= r 0) (return 0))
+        (set! reads (max reads r)))
+      (for-index ([j nf])
+        (let-view ([f (slice-at fs j)])
+          (let ([r (condition-reads (field f on-expr))])
+            (when (or (= r 0) (field f is-tvf)) (return 0))
+            (set! reads (if (box-empty? (field f subq)) (max reads r) 2)))
+          (for-index ([t nt])
+            (let-view ([cte (slice-at ts t)])
+              (when (sql-name=? (field f table-name) (field cte name)) (return 0))))))))
+  reads)
 
 (define-fn (sql-volcano-point-probe? [c : (Ref SqlCore)] [tm : (Ref SqlTable)]) -> bool
   (with-view ([we c -> where-expr])
@@ -371,7 +419,7 @@
                                         [colls : (Ref SqlCollations)]
                                         [enums : (Ref SqlEnums)] [has-enums : bool]
                                         [out-is-range : (Mut bool)]) -> bool
-  #:effects (PlanHasUdf)
+  #:effects (PlanHasUdf PlanExprKey)
   (mut-set! out-is-range #f)
   (let ([ncols (field (field tm layout) ncols)]
         [without (!= (field (field tm layout) without-rowid) 0)]
@@ -443,7 +491,7 @@
                                            [params : (Ref (Slice SqlResultCell np))] [np : u64]
                                            [colls : (Ref SqlCollations)]
                                            [enums : (Ref SqlEnums)] [has-enums : bool]) -> bool
-  #:effects (PlanHasUdf)
+  #:effects (PlanHasUdf PlanExprKey)
   (let ([ncols (field (field tm layout) ncols)]
         [without (!= (field (field tm layout) without-rowid) 0)]
         [cid (if (>= clustered-idx 0) clustered-idx (field path clustered-idx))]
@@ -490,7 +538,7 @@
                                          [params : (Ref (Slice SqlResultCell np))] [np : u64]
                                          [colls : (Ref SqlCollations)]
                                          [enums : (Ref SqlEnums)] [has-enums : bool]) -> bool
-  #:effects (PlanHasUdf)
+  #:effects (PlanHasUdf PlanExprKey)
   (let ([ncols (field (field tm layout) ncols)]
         [without (!= (field (field tm layout) without-rowid) 0)]
         [cp (sql-plan-checkpoint plan)])
@@ -943,7 +991,7 @@
                                        [params : (Ref (Slice SqlResultCell np))] [np : u64]
                                        [colls : (Ref SqlCollations)]
                                        [enums : (Ref SqlEnums)] [has-enums : bool]) -> i32
-  #:effects (PlanHasUdf VCompoundOpenBranch VCompoundSrcWidth)
+  #:effects (PlanHasUdf PlanExprKey VCompoundOpenBranch VCompoundSrcWidth)
   (let ([cp (sql-plan-checkpoint plan)])
     (with-view ([ob s -> order-by] [cs s -> cores])
       (let-view ([(os on) (boxed-slice-view ob)] [(cxs ncores) (boxed-slice-view cs)])
@@ -1055,7 +1103,7 @@
                                       [out-kinds : (Mut (Slice u8 64))]
                                       [out-colls : (Mut (Slice u8 64))]
                                       [out-gcolls : (Mut (Slice u8 64))]) -> i32
-  #:effects (PlanHasUdf)
+  #:effects (PlanHasUdf PlanExprKey)
   (when (or (> na 64) (> ng 64) (= npr 0)) (return 0))
   (unless (sql-projected-order? order-by on projs npr) (return 0))
   (let ([hr (sql-plan-node-preserves-rowid? plan 0)]

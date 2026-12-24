@@ -10,7 +10,7 @@
     ExtClockMillis ExtLocalOffset IndexCorrupt IndexInterrupt KEmitKeyBlock KEmitKeySpan
     KEmitKvSpan KEmitValSpan KScanKeySpan LacksColumn PlanHoisted PlanOuter ReadIndexSample RecordAggregate
     RichEnumFindByName RichEnumGetInfo RichEnumLookup ScalarCompare ScanTerm ScopeColBind
-    SearchIndexMetaName SearchVecInfo SourceOuterType SqlAggInterrupt SqlCollate SqlCollateSlices
+    SearchIndexMetaName SearchVecInfo SourceOuterType SqlAggInterrupt SqlCheckInterrupt SqlCollate SqlCollateSlices
     SqlFinalize TableNotFound VisitBranch WriteInterrupted WriteRow))
   (import-c none)
   (exports
@@ -92,7 +92,7 @@
     HoistExistsFind HoistExistsPut sql-exec-cache-new empty-exists-plan sql-hoist-scalar-has?
     sql-hoist-scalar-at sql-hoist-scalar-put! sql-hoist-in-has? sql-hoist-in-from-rows!
     sql-hoist-in-test! sql-hoist-in-probe-info sql-hoist-in-probe-import! sql-hoist-in-numbers!
-    sql-hoist-exists-find
+    sql-hoist-in-plan! sql-hoist-link-find sql-hoist-link-put! sql-hoist-links-clear! sql-hoist-exists-find
     sql-hoist-exists-put! sql-pre-hoist-where! sql-exists-plan-find-idx sql-exists-plan-put!
     sql-exists-plan-set-cte-cols! sql-scalar-index-ready! sql-scalar-index-probe!
     sql-scalar-index-visit! sql-scalar-index-mark-done!)

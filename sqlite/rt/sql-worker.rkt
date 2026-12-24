@@ -16,6 +16,8 @@
          bedrock/std/vec
          bedrock/std/sync
          bedrock/std/fiber
+         bedrock/std/once
+         "../storage/time-slice.rkt"
          "rt-ffi.rkt"
          "rt-stmt.rkt")
 
@@ -23,6 +25,7 @@
          SqlWorkerStmt
          sql-worker-create
          sql-worker-create-async
+         sql-worker-set-time-slice!
          sql-worker-set-wake-cb!
          sql-worker-destroy!
          sql-worker-tick!
@@ -84,6 +87,8 @@
                                       [cb : (CFn ((Ptr u8) u64 i64) -> Unit)]
                                       [ctx : (Ptr u8)]) -> Unit)
 (import-c (sqlite_obj_wait_blocking [req-id : u64]) -> i64)
+(import-c (sqlite_obj_req_is_ready [req-id : u64]) -> i32)
+(import-c (bedrock_set_wait_hook [cb : (CFn (u64 (Ptr u8)) -> i64)] [ctx : (Ptr u8)]) -> Unit)
 
 ;; ============================================================================
 ;; Data Structures (`SqlWorker` + `SqlWorkerStmt`)
@@ -109,7 +114,9 @@
   [wait-count        : u64]
   [ready-count       : u64]
   [io-waits          : u64]
-  [fiber-pool        : (Vec Fiber)])
+  [fiber-pool        : (Vec Fiber)]
+  [time-slice-us     : u64]
+  [id                : u64])
 
 (define-struct SqlWorkerStmt #:layout c
   [ps               : (Ptr u8)]
@@ -134,6 +141,24 @@
   [wake-next        : (Ptr SqlWorkerStmt)]
   [in-wake-list     : bool]
   [wait-done        : bool])
+
+;; The worker whose fiber last stopped on this thread before its end, and the
+;; IDs of all workers that still exist: another thread may have destroyed it.
+(define-thread-local TL_WORKER : u64 0)
+(define-thread-local TL_WORKER_ID : u64 0)
+(define-static G_NEXT_WORKER_ID : AtomicU64)
+(define-static G_LIVE_WORKERS : (OnceBox (Mutex (Vec u64))))
+
+(define-fn (live-workers-init) -> (Mutex (Vec u64))
+  (mutex-new (vec-new #:types (u64))))
+
+(define-fn (live-worker-idx [ids : (Ref (Vec u64))] [id : u64]) -> i64
+  (let-view ([(xs n) (vec-slice ids)])
+    (loop ([i : u64 0]) #:invariant (<= i n)
+      (cond
+        [(>= i n) -1]
+        [(= (slice-ref xs i) id) (zext i64 i)]
+        [else (recur (+ i 1))]))))
 
 (define-struct WorkerVdbeYieldCtx #:layout c
   [worker : (Ptr SqlWorker)]
@@ -327,10 +352,27 @@
             (worker-enqueue-stmt! wp cur))
           (recur nxt))))))
 
+;; Remembers `wp` for `worker-blocking-wait-cb`.
+(define-fn (worker-note-stopped-fiber! [wp : (Ptr SqlWorker)]) -> Unit
+  (unsafe
+    (tls-set! TL_WORKER (ptr-to-int wp))
+    (tls-set! TL_WORKER_ID (with-ptr-ref ([w wp]) (field w id)))))
+
+;; Queue `sp`, whose fiber has used up its time slice, behind the others.
+(define-fn (worker-pause-stmt! [wp : (Ptr SqlWorker)] [sp : (Ptr SqlWorkerStmt)]) -> Unit
+  (unsafe
+    (worker-note-stopped-fiber! wp)
+    (with-ptr-mut ([w wp] [st sp])
+      (set-field! st wait-worker wp)
+      (set-field! st wake-status 0)
+      (set-field! w yield-count (+ (field w yield-count) 1)))
+    (worker-enqueue-stmt! wp sp)))
+
 ;; Park `sp` onto `wp` for async wait token `wtok` and register wake callback.
 (define-fn (worker-park-stmt-io! [wp : (Ptr SqlWorker)] [sp : (Ptr SqlWorkerStmt)]
                                  [wtok : u64]) -> Unit
   (unsafe
+    (worker-note-stopped-fiber! wp)
     (with-ptr-mut ([w wp] [st sp])
       (set-field! st waiting-io #t)
       (set-field! st wait-req-id wtok)
@@ -378,6 +420,8 @@
           (if eligible
               (begin
                 (worker-unlink-stmt! cur)
+                (when (with-ptr-ref ([c cur]) (field c is-object))
+                  (time-slice-begin! (with-ptr-ref ([w wp]) (field w time-slice-us))))
                 (let ([res (with-ptr-mut ([c cur])
                              (let ([rval (field c wake-status)])
                                (with-view #:mut ([sf c -> fiber])
@@ -386,8 +430,11 @@
                                        (let-view #:mut ([f (slice-at fs 0)])
                                          (fiber-resume! f rval))
                                        (FiberResume #f 0))))))])
+                  (time-slice-end!)
                   (if (field res parked)
-                      (worker-park-stmt-io! wp cur (field res wait-token))
+                      (if (= (field res wait-token) TIME_SLICE_TOKEN)
+                          (worker-pause-stmt! wp cur)
+                          (worker-park-stmt-io! wp cur (field res wait-token)))
                       (begin
                         (worker-release-fiber! wp cur)
                         (with-ptr-mut ([c cur])
@@ -398,6 +445,28 @@
                 #t)
               (let ([nxt (with-ptr-ref ([c cur]) (field c q-next))])
                 (recur nxt))))))))
+
+;; Wait hook for code that waits outside a fiber, such as a commit that is not a
+;; statement. What it waits for may be up to a fiber that stopped on this very
+;; thread, so go on with those until the wait is over.
+(define-fn (worker-blocking-wait-cb [req-id : u64] [_ctx : (Ptr u8)]) -> i64
+  (unsafe
+    (let ([wp (int-to-ptr SqlWorker (tls-get TL_WORKER))])
+      (unless (ptr-null? wp)
+        (let ([alive (let-view ([wmu (once-box-get-or-init (static-ref G_LIVE_WORKERS) live-workers-init)])
+                       (let-view ([ids (mutex-lock-view wmu)])
+                         (>= (live-worker-idx ids (tls-get TL_WORKER_ID)) 0)))])
+          (if (not alive)
+              (tls-set! TL_WORKER 0)
+              (loop ()
+                (when (= (sqlite_obj_req_is_ready req-id) 0)
+                  (worker-drain-wakes! wp)
+                  (let ([ran (worker-pump-other-fiber! wp (null-ptr SqlWorkerStmt))])
+                    (when (or ran (with-ptr-ref ([w wp]) (> (field w wait-count) 0)))
+                      (unless ran
+                        (worker-wait-wake! wp (null-ptr SqlWorkerStmt) 1))
+                      (recur))))))))))
+  (sqlite_obj_wait_blocking req-id))
 
 ;; Wait until `sp.waiting-io` clears while pumping other ready fibers on `wp`.
 (define-fn (worker-await-stmt-io! [wp : (Ptr SqlWorker)] [sp : (Ptr SqlWorkerStmt)]) -> Unit
@@ -412,15 +481,21 @@
                 (worker-wait-wake! wp sp 10))
               (recur))))))))
 
-;; Safely drain any parked fiber to completion before reset/finalize so zero Bedrock RAII
-;; locals leak on the fiber stack and zero in-flight completion callbacks can UAF `sp`.
+;; Ends the unfinished step of `sp` before a reset or a finalize, so that nothing on
+;; the fiber's stack leaks and no completion callback can use `sp` after its end. The
+;; step stops at its next interrupt check, and a write that it stops is undone. A
+;; commit that has begun goes through.
 (define-fn (stmt-cancel-parked-fiber! [sp : (Ptr SqlWorkerStmt)]) -> Unit
   (unsafe
     (when (ptr-null? sp) (return))
     (let ([wp (with-ptr-ref ([st sp]) (field st wait-worker))]
           [waiting (with-ptr-ref ([st sp]) (field st waiting-io))])
-      (when (and waiting (not (ptr-null? wp)))
-        (worker-await-stmt-io! wp sp)
+      (when (not (ptr-null? wp))
+        (when waiting
+          (worker-await-stmt-io! wp sp))
+        ;; Unconditionally unlink `sp` from `wp.q-head` (including time-slice yields!)
+        ;; before resuming, so `worker-blocking-wait-cb -> worker-pump-other-fiber!`
+        ;; can never re-entrantly resume the fiber we are canceling.
         (worker-unlink-stmt! sp))
       (let ([active (with-ptr-ref ([st sp])
                       (and (field st fiber-active)
@@ -428,24 +503,33 @@
         (when active
           (var [rval : i64 (with-ptr-ref ([st sp])
                              (field st wake-status))])
-          (loop ()
-            (let ([res (with-ptr-mut ([st sp])
-                         (with-view #:mut ([sf st -> fiber])
-                           (let-view #:mut ([(fs fn) (vec-mut-slice sf)])
-                             (if (> fn 0)
-                                 (let-view #:mut ([f (slice-at fs 0)])
-                                   (fiber-resume! f rval))
-                                 (FiberResume #f 0)))))])
-              (when (field res parked)
-                (if (not (ptr-null? wp))
-                    (begin
-                      (worker-park-stmt-io! wp sp (field res wait-token))
-                      (worker-await-stmt-io! wp sp)
-                      (worker-unlink-stmt! sp)
-                      (set! rval (with-ptr-ref ([st sp])
-                                   (field st wake-status))))
-                    (set! rval (sqlite_obj_wait_blocking (field res wait-token))))
-                (recur))))
+          (let ([saved-ts (time-slice-save-and-clear!)])
+            (rt-stmt-cancel-begin! (rt-handle-from-ptr (with-ptr-ref ([st sp]) (field st ps))))
+            (loop ()
+              (time-slice-end!)
+              (let ([res (with-ptr-mut ([st sp])
+                           (with-view #:mut ([sf st -> fiber])
+                             (let-view #:mut ([(fs fn) (vec-mut-slice sf)])
+                               (if (> fn 0)
+                                   (let-view #:mut ([f (slice-at fs 0)])
+                                     (fiber-resume! f rval))
+                                   (FiberResume #f 0)))))])
+                (when (field res parked)
+                  (let ([wt (field res wait-token)])
+                    (cond
+                      [(= wt TIME_SLICE_TOKEN)
+                       (set! rval 0)]
+                      [(not (ptr-null? wp))
+                       (worker-park-stmt-io! wp sp wt)
+                       (worker-await-stmt-io! wp sp)
+                       (worker-unlink-stmt! sp)
+                       (set! rval (with-ptr-ref ([st sp])
+                                    (field st wake-status)))]
+                      [else
+                       (set! rval (sqlite_obj_wait_blocking wt))]))
+                  (recur))))
+            (rt-stmt-cancel-end! (rt-handle-from-ptr (with-ptr-ref ([st sp]) (field st ps))))
+            (time-slice-restore-end! saved-ts))
           (worker-release-fiber! wp sp)
           (with-ptr-mut ([st sp])
             (set-field! st fiber-active #f))))
@@ -462,7 +546,8 @@
                                 [fiber-stack-bytes : u64]) -> (Ptr SqlWorker)
   (let ([yq : u32 (if (= yield-quantum 0) 16 yield-quantum)]
         [fs : u64 (if (= fiber-stack-bytes 0) 262144
-                      (if (< fiber-stack-bytes 65536) 65536 fiber-stack-bytes))])
+                      (if (< fiber-stack-bytes 65536) 65536 fiber-stack-bytes))]
+        [id : u64 (atomic-fetch-add! (static-ref G_NEXT_WORKER_ID) 1 #:order relaxed)])
     (unsafe
       (let ([p (ptr-alloc SqlWorker 1)])
         (ptr-write! p
@@ -474,7 +559,11 @@
                                                  (null-ptr u8)))
                      (condvar-new)
                      0 0 0
-                     (vec-new #:types (Fiber))))
+                     (vec-new #:types (Fiber))
+                     0 id))
+        (let-view ([wmu (once-box-get-or-init (static-ref G_LIVE_WORKERS) live-workers-init)])
+          (let-view #:mut ([ids (mutex-lock-view wmu)])
+            (vec-push! ids id)))
         p))))
 
 (define-fn (sql-worker-create [yield-quantum : u32]) -> (Ptr SqlWorker)
@@ -482,7 +571,20 @@
 
 (define-fn (sql-worker-create-async [yield-quantum : u32] [fiber-stack-bytes : u64]) -> (Ptr SqlWorker)
   (rt-ensure-object-runtime-hooks!)
+  (unsafe
+    (bedrock_set_wait_hook (cfn-ref worker-blocking-wait-cb) (null-ptr u8)))
   (worker-alloc-common yield-quantum #t fiber-stack-bytes))
+
+;; A statement on an object database that runs for longer than `us` microseconds
+;; pauses, and its step returns `DB_YIELD`. 0, the default, lets it run to its
+;; next row; 1 pauses it at every chance, for tests. The connection of a paused
+;; statement must not be used for anything else until the statement goes on, is
+;; reset or is finalized.
+(define-fn (sql-worker-set-time-slice! [wp : (Ptr SqlWorker)] [us : u64]) -> Unit
+  (unsafe
+    (unless (ptr-null? wp)
+      (with-ptr-mut ([w wp])
+        (set-field! w time-slice-us us)))))
 
 (define-fn (sql-worker-set-wake-cb! [wp : (Ptr SqlWorker)]
                                     [cb : (CFn ((Ptr u8)) -> Unit)]
@@ -513,6 +615,12 @@
             (when (= (ptr-to-int (field st wait-worker)) (ptr-to-int wp))
               (set-field! st wait-worker (null-ptr SqlWorker))))
           (recur))))
+    (let ([id (with-ptr-ref ([w wp]) (field w id))])
+      (let-view ([wmu (once-box-get-or-init (static-ref G_LIVE_WORKERS) live-workers-init)])
+        (let-view #:mut ([ids (mutex-lock-view wmu)])
+          (let ([at (live-worker-idx ids id)])
+            (when (>= at 0)
+              (ignore (vec-swap-remove! ids (zext u64 at))))))))
     (ptr-drop! wp)
     (ptr-free! wp)))
 
@@ -695,6 +803,8 @@
                         (set-field! st fiber-active #t))
                       (set! rc (rt-stmt-step-ex! (rt-handle-from-ptr ps) budget has-budget)))))))
         (when (with-ptr-ref ([st sp]) (field st fiber-active))
+          (when (and (not (ptr-null? wp)) (with-ptr-ref ([st sp]) (field st is-object)))
+            (time-slice-begin! (with-ptr-ref ([w wp]) (field w time-slice-us))))
           (let ([res (with-ptr-mut ([st sp])
                        (let ([rval (field st wake-status)])
                          (with-view #:mut ([sf st -> fiber])
@@ -703,7 +813,11 @@
                                  (let-view #:mut ([f (slice-at fs 0)])
                                    (fiber-resume! f rval))
                                  (FiberResume #f 0))))))])
+            (time-slice-end!)
             (when (field res parked)
+              (when (= (field res wait-token) TIME_SLICE_TOKEN)
+                (worker-pause-stmt! wp sp)
+                (return W_DB_YIELD))
               (worker-park-stmt-io! wp sp (field res wait-token))
               (return W_DB_WAIT_IO))
             (worker-release-fiber! wp sp)

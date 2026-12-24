@@ -39,6 +39,7 @@
 ;;     zero overhead and 100% compatibility for in-memory (`:memory:`) callers.
 
 (require bedrock/std/vec
+         (only-in "time-slice.rkt" time-slice-tick!)
          "../common/bytes.rkt"
          "../format/cow-format.rkt"
          "page-cache.rkt")
@@ -3315,6 +3316,7 @@
              (let ([out (vec-with-cap #:types (BLevelItem) (+ (shr n 5) 2))])
                (loop ([pos : u64 0]) #:invariant (<= pos n)
                  (when (< pos n)
+                   (time-slice-tick!)
                    (let* ([take (bbulk-leaf-take-packed its n pos)]
                           [cap  (loop ([j : u64 0] [acc : u64 0]) #:invariant (<= j take)
                                   (if (< j take)
@@ -3365,6 +3367,7 @@
 (define-fn (BMERGE_DELETE_LEN) -> u32 #xFFFFFFFF)
 
 (define-fn (bmerge-seal! [st : (Mut BMergeState)]) -> Unit
+  (time-slice-tick!)
   (let ([lf (replace-field! st tail (leaf-empty))])
     (when (> (field lf count) 0)
       (set-field! lf max-ver (field st ver))

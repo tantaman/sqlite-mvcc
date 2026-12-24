@@ -270,6 +270,7 @@
   [max-response-bytes     : u64]
   [checkpoint-interval-ms : u64]
   [sweep-interval-ms      : u64]
+  [time-slice-us          : u64]
   [single-db-uri          : Bytes]
   [single-db-alias        : Bytes]
   [data-dir               : Bytes]
@@ -297,7 +298,7 @@
     64
     30000 30000 0 300000
     16384 16777216 100000 33554432
-    0 0
+    0 0 1000
     (bytes-empty) (bytes-empty) (bytes-empty) (bytes-empty) (bytes-empty)
     (bytes-empty) (bytes-empty) (bytes-empty) (bytes-empty) (bytes-empty)
     #f #f 0 0 (bytes-empty)))
@@ -373,6 +374,8 @@
   [engine                 : DSqlEngine]
   [active-sessions        : AtomicU64]
   [last-used-ms           : AtomicU64]
+  [last-checkpoint-ms     : AtomicU64]
+  [last-sweep-ms          : AtomicU64]
   [last-synced-raft-index : AtomicU64]
   [last-synced-term       : AtomicU64])
 
@@ -388,7 +391,8 @@
   (EngSome [val : (Shared ManagedEngine)]))
 
 (define-struct EngineRegistry #:layout c
-  [engines : (Vec (Shared ManagedEngine))])
+  [engines      : (Vec (Shared ManagedEngine))]
+  [maint-cursor : u64])
 
 (define-struct WatchdogSlot #:layout c
   [running-db          : u64]
@@ -427,7 +431,7 @@
         (daemon-metrics-new)
         (dsql-os-now-ms)
         (atomic-u64-new 0)
-        (mutex-new (EngineRegistry (vec-new #:types ((Shared ManagedEngine)))))
+        (mutex-new (EngineRegistry (vec-new #:types ((Shared ManagedEngine))) 0))
         wds))))
 
 (define-fn (daemon-core-begin-shutdown! [core : (Ref DaemonCoreState)]) -> Unit
@@ -940,6 +944,32 @@
   [eng         : OptEng]
   [err-msg     : Bytes])
 
+(define-fn (acquire-err-code [st : i32]) -> Bytes
+  (cond
+    [(= st 404) (bytes-lit "NOT_FOUND")]
+    [(= st 503) (bytes-lit "MAX_OPEN_ENGINES")]
+    [(= st 500) (bytes-lit "INTERNAL")]
+    [else (bytes-lit "BAD_REQUEST")]))
+
+(define-fn (registry-find-evict-idx [engines : (Ref (Vec (Shared ManagedEngine)))]) -> i64
+  (let ([cur-len (vec-len engines)])
+    (var [best-idx : i64 -1])
+    (var [best-ts  : u64 #xFFFFFFFFFFFFFFFF])
+    (for-index ([i cur-len])
+      (vec-with-ref #:types ((Shared ManagedEngine) Unit) engines i
+        (lambda ([sh : (Ref (Shared ManagedEngine))])
+          (when (= (shared-ref-count sh) 1)
+            (let-view ([me (shared-deref sh)])
+              (let ([as (let-view ([a (field me active-sessions)])
+                          (atomic-load a #:order acquire))]
+                    [lu (let-view ([l (field me last-used-ms)])
+                          (atomic-load l #:order relaxed))])
+                (when (and (= as 0) (or (< best-idx 0) (< lu best-ts)))
+                  (set! best-idx (zext i64 i))
+                  (set! best-ts lu))))))
+        (void)))
+    best-idx))
+
 (define-fn (daemon-registry-acquire [core : (Ref DaemonCoreState)]
                                     [db-name : (Ref Bytes)]
                                     [ref-kind : i32]
@@ -951,7 +981,8 @@
                           (let-view ([em (field rt err-msg)]) (bytes-clone em)))))
     (let ([now (dsql-os-now-ms)]
           [canon-rk (field rt ref-kind)])
-      ;; Fast path: hit in registry
+      ;; Fast path: hit in registry, or fail fast if at hard cap with no evictable idle engine
+      (var [cap-full-fast : bool #f])
       (let ([cached : OptEng
               (with-view ([reg (mutex-lock-view (field core registry))])
                 (let ([idx (let-view ([es (field reg engines)]
@@ -965,18 +996,32 @@
                             (registry-touch-engine! sh now)
                             (EngSome (shared-clone sh)))
                           (EngNone)))
-                      (EngNone))))])
+                      (begin
+                        (let ([max-open (zext u64 (field (field core cfg) max-open-engines))]
+                              [cur-len  (let-view ([es (field reg engines)]) (vec-len es))])
+                          (when (and (> max-open 0) (>= cur-len max-open))
+                            (when (< (let-view ([es (field reg engines)]) (registry-find-evict-idx es)) 0)
+                              (set! cap-full-fast #t))))
+                        (EngNone)))))])
         (match cached
           [(EngSome hit)
            (sync-raft-engine-if-needed! core hit #f)
            (return (AcquireRes #t 200 (EngSome hit) (bytes-empty)))]
           [(EngNone) (void)]))
+      (when cap-full-fast
+        (return (AcquireRes #f 503 (EngNone) (bytes-lit "maximum open database engines reached"))))
 
-      ;; Open engine outside lock so slow S3 metadata fetches don't block other DBs
-      (let ([open-flags : i32 (if (= canon-rk DSQL_REF_SNAPSHOT)
-                                  DSQL_OPEN_READONLY
-                                  (bitor DSQL_OPEN_READWRITE DSQL_OPEN_CREATE))]
-            [use-raft (and (daemon-core-raft-enabled? core) (field rt is-object?))])
+      ;; Open engine outside lock so slow S3 metadata fetches don't block other DBs.
+      ;; Honor `readonly-req?` and `--no-auto-create` in S3-prefix multi-DB mode so
+      ;; read-only / disabled-auto-create requests never auto-create missing S3 databases.
+      (let* ([s3-no-create? (and (= (field (field core cfg) storage-mode) STORAGE_S3_PREFIX)
+                                 (or readonly-req?
+                                     (not (field (field core cfg) auto-create-dbs?))))]
+             [open-flags : i32 (cond
+                                 [(= canon-rk DSQL_REF_SNAPSHOT) DSQL_OPEN_READONLY]
+                                 [s3-no-create? DSQL_OPEN_READWRITE]
+                                 [else (bitor DSQL_OPEN_READWRITE DSQL_OPEN_CREATE)])]
+             [use-raft (and (daemon-core-raft-enabled? core) (field rt is-object?))])
         (var [raft-pfx : Bytes (bytes-empty)])
         (var [raft-hk  : Bytes (bytes-empty)])
         (var [rc : i32 DSQL_OK])
@@ -1058,10 +1103,13 @@
                                 raft-hk
                                 eng
                                 (atomic-u64-new 0)
-                                (atomic-u64-new (dsql-os-now-ms))
+                                (atomic-u64-new now2)
+                                (atomic-u64-new now2)
+                                (atomic-u64-new now2)
                                 (atomic-u64-new init-ridx)
                                 (atomic-u64-new init-term)))])
             (var [evicted : (Vec (Shared ManagedEngine)) (vec-new #:types ((Shared ManagedEngine)))])
+            (var [cap-exceeded : bool #f])
             (let ([winner : OptEng
                     (with-view ([reg (mutex-lock-view (field core registry))])
                       (let ([race-idx (let-view ([es (field reg engines)]
@@ -1076,46 +1124,37 @@
                                   (EngSome (shared-clone sh)))
                                 (EngNone)))
                             (begin
-                              ;; Evict LRU idle if at capacity
+                              ;; Evict LRU idle if at capacity; enforce max_open_engines as a hard cap.
                               (let ([max-open (zext u64 (field (field core cfg) max-open-engines))]
                                     [cur-len  (let-view ([es (field reg engines)]) (vec-len es))])
                                 (when (and (> max-open 0) (>= cur-len max-open))
-                                  (var [best-idx : i64 -1])
-                                  (var [best-ts  : u64 #xFFFFFFFFFFFFFFFF])
-                                  (for-index ([i cur-len])
-                                    (let-view ([es (field reg engines)])
-                                      (vec-with-ref #:types ((Shared ManagedEngine) Unit) es i
-                                        (lambda ([sh : (Ref (Shared ManagedEngine))])
-                                          (when (= (shared-ref-count sh) 1)
-                                            (let-view ([me (shared-deref sh)])
-                                              (let ([as (let-view ([a (field me active-sessions)])
-                                                          (atomic-load a #:order acquire))]
-                                                    [lu (let-view ([l (field me last-used-ms)])
-                                                          (atomic-load l #:order relaxed))])
-                                                (when (and (= as 0) (or (< best-idx 0) (< lu best-ts)))
-                                                  (set! best-idx (zext i64 i))
-                                                  (set! best-ts lu))))))
-                                        (void))))
-                                  (when (>= best-idx 0)
-                                    (let ([bidx (zext u64 best-idx)])
-                                      (let-view #:mut ([es (field reg engines)])
-                                        (when (< bidx (vec-len es))
-                                          (match (vec-swap-remove! es bidx)
-                                            [(VecSome popped)
-                                             (vec-push! evicted popped)
-                                             (let-view ([ev (field (field core metrics) engines-evicted)])
-                                               (let ([_p (atomic-fetch-add! ev 1 #:order relaxed)]) (void)))]
-                                            [(VecNone) (void)])))))))
-                              (let-view #:mut ([es (field reg engines)])
-                                (vec-push! es (shared-clone fresh)))
-                              (let ([new-n (let-view ([es (field reg engines)]) (vec-len es))])
-                                (let-view ([eo (field (field core metrics) engines-open)])
-                                  (atomic-store! eo new-n #:order relaxed)))
+                                  (let ([best-idx (let-view ([es (field reg engines)])
+                                                    (registry-find-evict-idx es))])
+                                    (if (>= best-idx 0)
+                                        (let ([bidx (zext u64 best-idx)])
+                                          (let-view #:mut ([es (field reg engines)])
+                                            (when (< bidx (vec-len es))
+                                              (match (vec-swap-remove! es bidx)
+                                                [(VecSome popped)
+                                                 (vec-push! evicted popped)
+                                                 (let-view ([ev (field (field core metrics) engines-evicted)])
+                                                   (let ([_p (atomic-fetch-add! ev 1 #:order relaxed)]) (void)))]
+                                                [(VecNone) (void)]))))
+                                        (set! cap-exceeded #t)))))
+                              (unless cap-exceeded
+                                (let-view #:mut ([es (field reg engines)])
+                                  (vec-push! es (shared-clone fresh)))
+                                (let ([new-n (let-view ([es (field reg engines)]) (vec-len es))])
+                                  (let-view ([eo (field (field core metrics) engines-open)])
+                                    (atomic-store! eo new-n #:order relaxed))))
                               (EngNone)))))])
-              ;; Lock released; `evicted` (and `fresh` if race won) drop cleanly outside mutex!
+              ;; Lock released; `evicted` (and `fresh` if race won or cap exceeded) drop cleanly outside mutex!
               (match winner
                 [(EngSome race-hit) (AcquireRes #t 200 (EngSome race-hit) (bytes-empty))]
-                [(EngNone)          (AcquireRes #t 200 (EngSome fresh) (bytes-empty))]))))))))
+                [(EngNone)
+                 (if cap-exceeded
+                     (AcquireRes #f 503 (EngNone) (bytes-lit "maximum open database engines reached"))
+                     (AcquireRes #t 200 (EngSome fresh) (bytes-empty)))]))))))))
 
 (define-fn (daemon-registry-evict-idle! [core : (Ref DaemonCoreState)]) -> Unit
   (let ([idle-ms (field (field core cfg) engine-idle-ms)])
@@ -1163,34 +1202,49 @@
     (var [refs : (Vec (Shared ManagedEngine)) (vec-new #:types ((Shared ManagedEngine)))])
     (with-view ([reg (mutex-lock-view (field core registry))])
       (let ([n (let-view ([es (field reg engines)]) (vec-len es))])
-        (for-index ([i n])
-          (when (< (vec-len refs) 128)
-            (let-view ([es (field reg engines)])
-              (vec-with-ref #:types ((Shared ManagedEngine) Unit) es i
-                (lambda ([sh : (Ref (Shared ManagedEngine))])
-                  (let ([rw (let-view ([me (shared-deref sh)]) (not (field me is-readonly?)))])
-                    (when rw (vec-push! refs (shared-clone sh)))))
-                (void)))))))
-    (let ([rn (vec-len refs)])
+        (when (> n 0)
+          (let ([start (rem (field reg maint-cursor) n)])
+            (var [scanned : u64 0])
+            (while (and (< scanned n) (< (vec-len refs) 128))
+              (let ([idx (rem (+ start scanned) n)])
+                (let-view ([es (field reg engines)])
+                  (vec-with-ref #:types ((Shared ManagedEngine) Unit) es idx
+                    (lambda ([sh : (Ref (Shared ManagedEngine))])
+                      (let ([rw (let-view ([me (shared-deref sh)]) (not (field me is-readonly?)))])
+                        (when rw (vec-push! refs (shared-clone sh)))))
+                    (void))))
+              (set! scanned (+ scanned 1)))
+            (set-field! reg maint-cursor (rem (+ start scanned) n))))))
+    (let ([rn  (vec-len refs)]
+          [now (dsql-os-now-ms)])
       (for-index ([i rn])
         (vec-with-ref #:types ((Shared ManagedEngine) Unit) refs i
           (lambda ([sh : (Ref (Shared ManagedEngine))])
             (let-view ([me (shared-deref sh)])
               (cond
                 [(and (not (field me is-object?)) (> ckpt-ms 0))
-                 (var [frames : u64 0])
-                 (let-view ([e (field me engine)])
-                   (let ([_rc (dsql-engine-checkpoint! e frames)]) (void)))]
+                 (let ([last-c (let-view ([lc (field me last-checkpoint-ms)])
+                                 (atomic-load lc #:order relaxed))])
+                   (when (and (>= now last-c) (>= (- now last-c) ckpt-ms))
+                     (var [frames : u64 0])
+                     (let-view ([e (field me engine)])
+                       (let ([_rc (dsql-engine-checkpoint! e frames)]) (void)))
+                     (let-view ([lc (field me last-checkpoint-ms)])
+                       (atomic-store! lc now #:order relaxed))))]
                 [(and (field me is-object?) (> sweep-ms 0)
                       (= (field me ref-kind) DSQL_REF_BRANCH)
                       (let-view ([rn2 (field me ref-name)]) (bytes-eq rn2 (bytes-lit "main")))
                       (or (not (daemon-core-raft-enabled? core))
                           (dsql-raft-is-leader? (daemon-core-raft-ptr core))))
-                 (var [ss : DbSweepStats (DbSweepStats 0 0 0 0 0 0 0)])
-                 (let-view ([e (field me engine)])
-                   (let ([_rc (dsql-engine-sweep-objects! e -1 ss)]) (void)))]
-                [else (void)]))
-            (registry-touch-engine! sh (dsql-os-now-ms)))
+                 (let ([last-s (let-view ([ls (field me last-sweep-ms)])
+                                 (atomic-load ls #:order relaxed))])
+                   (when (and (>= now last-s) (>= (- now last-s) sweep-ms))
+                     (var [ss : DbSweepStats (DbSweepStats 0 0 0 0 0 0 0)])
+                     (let-view ([e (field me engine)])
+                       (let ([_rc (dsql-engine-sweep-objects! e -1 ss)]) (void)))
+                     (let-view ([ls (field me last-sweep-ms)])
+                       (atomic-store! ls now #:order relaxed))))]
+                [else (void)])))
           (void))))))
 
 (define-fn (registry-find-cached [core : (Ref DaemonCoreState)]
@@ -1332,6 +1386,7 @@
   [ref-name             : Bytes]
   [is-execute?               : bool]
   [readonly-enforced?        : bool]
+  [admin?                    : bool]
   [has-baton?                : bool]
   [baton-info                : BatonInfo]
   ;; Raft consistency & speculative-RO routing state
@@ -1386,6 +1441,7 @@
                                [ref-name : Bytes]
                                [is-execute? : bool]
                                [readonly-enforced? : bool]
+                               [admin? : bool]
                                [has-baton? : bool]
                                [baton-info : BatonInfo]) -> DaemonTask
   (let ([op-cnt (let-view ([ops (field parsed ops)]) (vec-len ops))]
@@ -1393,7 +1449,7 @@
     (DaemonTask
       origin-worker target-worker -1 conn-id req-id
       parsed db-name ref-kind ref-name
-      is-execute? readonly-enforced? has-baton? baton-info
+      is-execute? readonly-enforced? admin? has-baton? baton-info
       CONSISTENCY_DEFAULT 0 #f #f #f #f #f
       #f 0 #f
       0 op-cnt OP_EXECUTE 0
@@ -1450,7 +1506,8 @@
         slots
         (vec-new #:types (CompletedTask))
         wd
-        (dsql-worker-create-async 16 0)
+        (let-view ([c (shared-deref core-sh)])
+          (dsql-worker-create-async 16 0 (field (field c cfg) time-slice-us)))
         (shared-clone core-sh)))))
 
 (define-fn (daemon-worker-set-wake! [w : (Mut DaemonWorkerState)] [cb-u64 : u64] [ctx-u64 : u64]) -> Unit
@@ -1846,6 +1903,15 @@
         (bbuf-push! r 125)
         (void))
       (cond
+        [(field (field t resp) overflow?)
+         (let-view #:mut ([r (field t resp)])
+           (bbuf-reset! r 0)
+           (daemon-format-error-json! r (bytes-lit "LIMIT_EXCEEDED") 0
+                                      (bytes-lit "response exceeded max_response_bytes limit")))
+         (set-field! t http-status 422)
+         (let-view ([et (field (field core metrics) errors-total)])
+           (atomic-fetch-add! et 1 #:order relaxed)
+           (void))]
         [(field t any-conflict?)
          (set-field! t http-status 409)
          (let-view ([ct (field (field core metrics) conflicts-total)]
@@ -2086,7 +2152,8 @@
                          (let-view #:mut ([st (field t cur-stmt)]) (dsql-stmt-close-now! st))
                          (when (field t stmt-rows-open?)
                            (let-view #:mut ([r (field t resp)])
-                             (bbuf-reset! r 0)
+                             (let ([lim (field r limit)])
+                               (bbuf-reset! r lim))
                              (bbuf-append-bytes! r (bytes-lit "{\"results\":[")))
                            (set-field! t cur-op-has-result 0)
                            (set-field! t stmt-rows-open? #f))
@@ -2220,12 +2287,15 @@
                                                      [errc (let-view ([cn (field t conn)]) (dsql-conn-errcode cn))]
                                                      [emsg (let-view ([cn (field t conn)]) (dsql-conn-errmsg cn))]
                                                      [eff  (if (!= errc 0) errc prc)]
+                                                     [is-auth (or (= prc DSQL_AUTH) (= errc DSQL_AUTH))]
                                                      [is-ro (or (= prc DSQL_READONLY) (= errc DSQL_READONLY)
-                                                                (and (= errc DSQL_AUTH) (field t readonly-enforced?)))])
-                                                (let ([ec (sqlite-rc-error-code eff #f #f)])
-                                                  (task-append-op-error! t ec eff emsg))
+                                                                (and is-auth (field t readonly-enforced?)))]
+                                                     [ec : Bytes (cond [is-ro (bytes-lit "READONLY")]
+                                                                       [is-auth (bytes-lit "FORBIDDEN")]
+                                                                       [else (sqlite-rc-error-code eff #f #f)])])
+                                                (task-append-op-error! t ec eff emsg)
                                                 (set-field! t any-error? #t)
-                                                (when is-ro (set-field! t any-readonly? #t))
+                                                (when (or is-ro is-auth) (set-field! t any-readonly? #t))
                                                 (set-field! t op-idx (field t op-count))
                                                 (set! step-loop #f))]
                                              [(not (let-view ([s2 (field pr stmt)]) (dsql-stmt-valid? s2)))
@@ -2268,17 +2338,21 @@
                                                       (and (or (= rc DSQL_INTERRUPT) (= errc DSQL_INTERRUPT))
                                                            (> timeout-ms 0)
                                                            (>= (dsql-os-now-ms) (+ s0 timeout-ms))))]
+                                     [is-auth (or (= rc DSQL_AUTH) (= errc DSQL_AUTH))]
                                      [is-ro (or (= rc DSQL_READONLY) (= errc DSQL_READONLY)
-                                                (and (= errc DSQL_AUTH) (field t readonly-enforced?)))])
+                                                (and is-auth (field t readonly-enforced?)))])
                                 (set-field! t cur-op-kind OP_EXECUTE)
                                 (let-view #:mut ([st (field t cur-stmt)]) (dsql-stmt-close-now! st))
                                 (when (field t stmt-rows-open?)
                                   (let-view #:mut ([r (field t resp)])
-                                    (bbuf-reset! r 0)
+                                    (let ([lim (field r limit)])
+                                      (bbuf-reset! r lim))
                                     (bbuf-append-bytes! r (bytes-lit "{\"results\":[")))
                                   (set-field! t cur-op-has-result 0)
                                   (set-field! t stmt-rows-open? #f))
-                                (let ([ec (sqlite-rc-error-code eff is-conflict is-timeout)]
+                                (let ([ec : Bytes (cond [is-ro (bytes-lit "READONLY")]
+                                                        [is-auth (bytes-lit "FORBIDDEN")]
+                                                        [else (sqlite-rc-error-code eff is-conflict is-timeout)])]
                                       [sc (if is-conflict DSQL_BUSY_SNAPSHOT eff)]
                                       [em : Bytes (cond
                                                     [is-timeout  (bytes-lit "statement exceeded stmt_timeout_ms")]
@@ -2291,7 +2365,7 @@
                                 (set-field! t any-error? #t)
                                 (when is-conflict (set-field! t any-conflict? #t))
                                 (when is-timeout  (set-field! t any-timeout? #t))
-                                (when is-ro       (set-field! t any-readonly? #t))
+                                (when (or is-ro is-auth) (set-field! t any-readonly? #t))
                                 (set-field! t op-idx (field t op-count))
                                 (set! step-loop #f))])))))])))
 
@@ -2454,9 +2528,9 @@
                              [errc (let-view ([cn (field t conn)]) (dsql-conn-errcode cn))]
                              [emsg (let-view ([cn (field t conn)]) (dsql-conn-errmsg cn))]
                              [eff  (if (!= errc 0) errc prc)]
+                             [is-auth (or (= prc DSQL_AUTH) (= errc DSQL_AUTH))]
                              [is-ro (or (= prc DSQL_READONLY) (= errc DSQL_READONLY)
-                                        (and (= errc DSQL_AUTH) (field t readonly-enforced?)))]
-                             [is-auth (= errc DSQL_AUTH)]
+                                        (and is-auth (field t readonly-enforced?)))]
                              [ec : Bytes (cond [is-ro (bytes-lit "READONLY")]
                                                [is-auth (bytes-lit "FORBIDDEN")]
                                                [else (bytes-lit "SQL_ERROR")])])
@@ -2617,14 +2691,14 @@
                                          [rn (field t ref-name)])
                                 (daemon-registry-acquire core dn (field t ref-kind) rn (field t readonly-enforced?)))])
         (unless (field ar ok?)
-          (when (and (field t follower-speculative-ro?) (!= (field ar http-status) 400))
+          (when (and (field t follower-speculative-ro?)
+                     (!= (field ar http-status) 400)
+                     (!= (field ar http-status) 503))
             (set-field! t needs-leader-forward? #t)
             (task-push-completed! w t)
             (return #f))
           (let* ([st (field ar http-status)]
-                 [code : Bytes (cond [(= st 404) (bytes-lit "NOT_FOUND")]
-                                     [(= st 400) (bytes-lit "BAD_REQUEST")]
-                                     [else (bytes-lit "INTERNAL")])])
+                 [code (acquire-err-code st)])
             (let-view ([em (field ar err-msg)])
               (task-finish-error-envelope! w t st code 0 em))
             (return #f)))
@@ -2646,7 +2720,7 @@
                (task-finish-error-envelope! w t 500 (bytes-lit "INTERNAL") crc
                                             (bytes-lit "failed to open connection"))
                (return #f))
-             (dsql-conn-install-authorizer! conn (field t readonly-enforced?))
+             (dsql-conn-install-authorizer! conn (field t readonly-enforced?) (field t admin?))
              (set-field! t engine (EngSome sh))
              (set-field! t conn conn)
              (set-field! t owns-temp-conn? #t))]
@@ -2666,29 +2740,32 @@
 (define-fn (daemon-worker-pump-ready! [w : (Mut DaemonWorkerState)]) -> bool
   (let-view ([dbw (field w dbw)])
     (let ([_p (dsql-worker-poll! dbw 0)]) (void)))
+  ;; A statement that yields may have used its whole time slice, so also stop
+  ;; for new requests when the millisecond is over.
   (var [budget : i32 256])
   (var [needs-wake : bool #f])
-  (while (> budget 0)
-    (let ([sid (let-view ([dbw (field w dbw)]) (dsql-worker-next-ready-id! dbw))])
-      (if (= sid 0)
-          (set! budget 0)
-          (begin
-            (set! budget (- budget 1))
-            (let ([req-opt (let-view #:mut ([sm (field w stmt-to-req)])
-                             (hashmap-remove! sm sid hash-u64 eq-u64))])
-              (match req-opt
-                [(MapSome rid)
-                 (let ([task-opt (let-view #:mut ([am (field w active)])
-                                   (hashmap-remove! am rid hash-u64 eq-u64))])
-                   (match task-opt
-                     [(MapSome task-in)
-                      (var [t : DaemonTask task-in])
-                      (let ([park (daemon-task-pump! w t)])
-                        (when (= park 2) (set! needs-wake #t))
-                        (when (!= park 0)
-                          (worker-park-task! w t)))]
-                     [(MapNone) (void)]))]
-                [(MapNone) (void)]))))))
+  (let ([start-ms (dsql-os-now-ms)])
+    (while (and (> budget 0) (or (= budget 256) (= (dsql-os-now-ms) start-ms)))
+      (let ([sid (let-view ([dbw (field w dbw)]) (dsql-worker-next-ready-id! dbw))])
+        (if (= sid 0)
+            (set! budget 0)
+            (begin
+              (set! budget (- budget 1))
+              (let ([req-opt (let-view #:mut ([sm (field w stmt-to-req)])
+                               (hashmap-remove! sm sid hash-u64 eq-u64))])
+                (match req-opt
+                  [(MapSome rid)
+                   (let ([task-opt (let-view #:mut ([am (field w active)])
+                                     (hashmap-remove! am rid hash-u64 eq-u64))])
+                     (match task-opt
+                       [(MapSome task-in)
+                        (var [t : DaemonTask task-in])
+                        (let ([park (daemon-task-pump! w t)])
+                          (when (= park 2) (set! needs-wake #t))
+                          (when (!= park 0)
+                            (worker-park-task! w t)))]
+                       [(MapNone) (void)]))]
+                  [(MapNone) (void)])))))))
   (when (> (daemon-worker-ready-count w) 0)
     (set! needs-wake #t))
   needs-wake)
@@ -2852,7 +2929,7 @@
     (unless (field ar ok?)
       (let ([st (field ar http-status)])
         (let-view ([em (field ar err-msg)])
-          (daemon-format-error-json! out (if (= st 404) (bytes-lit "NOT_FOUND") (bytes-lit "BAD_REQUEST")) 0 em))
+          (daemon-format-error-json! out (acquire-err-code st) 0 em))
         (return st)))
     (match (replace-field! ar eng (EngNone))
       [(EngSome sh)
@@ -2914,7 +2991,7 @@
     (unless (field ar ok?)
       (let ([st (field ar http-status)])
         (let-view ([em (field ar err-msg)])
-          (daemon-format-error-json! out (if (= st 404) (bytes-lit "NOT_FOUND") (bytes-lit "BAD_REQUEST")) 0 em))
+          (daemon-format-error-json! out (acquire-err-code st) 0 em))
         (return st)))
     (match (replace-field! ar eng (EngNone))
       [(EngSome sh)
@@ -2959,7 +3036,7 @@
     (unless (field ar ok?)
       (let ([st (field ar http-status)])
         (let-view ([em (field ar err-msg)])
-          (daemon-format-error-json! out (if (= st 404) (bytes-lit "NOT_FOUND") (bytes-lit "BAD_REQUEST")) 0 em))
+          (daemon-format-error-json! out (acquire-err-code st) 0 em))
         (return st)))
     (match (replace-field! ar eng (EngNone))
       [(EngSome sh)
@@ -2991,7 +3068,7 @@
     (unless (field ar ok?)
       (let ([st (field ar http-status)])
         (let-view ([em (field ar err-msg)])
-          (daemon-format-error-json! out (if (= st 404) (bytes-lit "NOT_FOUND") (bytes-lit "BAD_REQUEST")) 0 em))
+          (daemon-format-error-json! out (acquire-err-code st) 0 em))
         (return st)))
     (match (replace-field! ar eng (EngNone))
       [(EngSome sh)
@@ -3029,7 +3106,7 @@
     (unless (field ar ok?)
       (let ([st (field ar http-status)])
         (let-view ([em (field ar err-msg)])
-          (daemon-format-error-json! out (if (= st 404) (bytes-lit "NOT_FOUND") (bytes-lit "BAD_REQUEST")) 0 em))
+          (daemon-format-error-json! out (acquire-err-code st) 0 em))
         (return st)))
     (match (replace-field! ar eng (EngNone))
       [(EngSome sh)
@@ -3084,7 +3161,7 @@
     (unless (field ar ok?)
       (let ([st (field ar http-status)])
         (let-view ([em (field ar err-msg)])
-          (daemon-format-error-json! out (if (= st 404) (bytes-lit "NOT_FOUND") (bytes-lit "BAD_REQUEST")) 0 em))
+          (daemon-format-error-json! out (acquire-err-code st) 0 em))
         (return st)))
     (match (replace-field! ar eng (EngNone))
       [(EngSome sh)
@@ -3138,7 +3215,7 @@
     (unless (field ar ok?)
       (let ([st (field ar http-status)])
         (let-view ([em (field ar err-msg)])
-          (daemon-format-error-json! out (if (= st 404) (bytes-lit "NOT_FOUND") (bytes-lit "BAD_REQUEST")) 0 em))
+          (daemon-format-error-json! out (acquire-err-code st) 0 em))
         (return st)))
     (match (replace-field! ar eng (EngNone))
       [(EngSome sh)
@@ -3241,7 +3318,7 @@
     (unless (field ar ok?)
       (let ([st (field ar http-status)])
         (let-view ([em (field ar err-msg)])
-          (daemon-format-error-json! out (if (= st 404) (bytes-lit "NOT_FOUND") (bytes-lit "BAD_REQUEST")) 0 em))
+          (daemon-format-error-json! out (acquire-err-code st) 0 em))
         (return st)))
     (match (replace-field! ar eng (EngNone))
       [(EngSome sh)
@@ -3285,7 +3362,7 @@
     (unless (field ar ok?)
       (let ([st (field ar http-status)])
         (let-view ([em (field ar err-msg)])
-          (daemon-format-error-json! out (if (= st 404) (bytes-lit "NOT_FOUND") (bytes-lit "BAD_REQUEST")) 0 em))
+          (daemon-format-error-json! out (acquire-err-code st) 0 em))
         (return st)))
     (match (replace-field! ar eng (EngNone))
       [(EngSome sh)
@@ -3338,7 +3415,7 @@
     (unless (field ar ok?)
       (let ([st (field ar http-status)])
         (let-view ([em (field ar err-msg)])
-          (daemon-format-error-json! out (if (= st 404) (bytes-lit "NOT_FOUND") (bytes-lit "BAD_REQUEST")) 0 em))
+          (daemon-format-error-json! out (acquire-err-code st) 0 em))
         (return st)))
     (match (replace-field! ar eng (EngNone))
       [(EngSome sh)
@@ -3389,7 +3466,7 @@
     (unless (field ar ok?)
       (let ([st (field ar http-status)])
         (let-view ([em (field ar err-msg)])
-          (daemon-format-error-json! out (if (= st 404) (bytes-lit "NOT_FOUND") (bytes-lit "BAD_REQUEST")) 0 em))
+          (daemon-format-error-json! out (acquire-err-code st) 0 em))
         (return st)))
     (match (replace-field! ar eng (EngNone))
       [(EngSome sh)
@@ -3458,7 +3535,7 @@
     (unless (field ar ok?)
       (let ([st (field ar http-status)])
         (let-view ([em (field ar err-msg)])
-          (daemon-format-error-json! out (if (= st 404) (bytes-lit "NOT_FOUND") (bytes-lit "BAD_REQUEST")) 0 em))
+          (daemon-format-error-json! out (acquire-err-code st) 0 em))
         (return st)))
     (match (replace-field! ar eng (EngNone))
       [(EngSome sh)

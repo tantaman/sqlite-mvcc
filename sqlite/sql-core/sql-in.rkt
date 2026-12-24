@@ -6,6 +6,7 @@
 (require bedrock/std/vec "../common/bytes.rkt" "../runtime/volcano-expr.rkt" "../runtime/sql-rows.rkt" "../runtime/sql-sets.rkt")
 
 (provide SqlInSet sql-in-new sql-in-add! sql-in-test! sql-in-count
+         SqlMembers sql-in-members
          SqlNumbers sql-numbers-new sql-numbers-add! sql-numbers-has? sql-numbers-has-int?
          sql-in-numbers! SqlProbes sql-probes-new sql-probes-add! sql-probes-import! sql-probes-finish!
          sql-probe-rowid sql-probe-bounds!)
@@ -41,6 +42,55 @@
       (cond [(>= (sql-rowset-finish! idx #f) 0) (if negated 0 1)]
             [missing -1]
             [else (if negated 1 0)]))))
+
+;; The members in comparison order, for a binary search. `left` converts a
+;; probe the way the members were converted.
+(define-struct SqlMembers #:layout c
+  [keys : SqlKeys] [left : u8] [coll : u8] [has-null : bool])
+
+(define-fn (sift-down! [xs : (Mut (Slice BvCell n))] [n : u64] [slab : (Ref Bytes)]
+                       [root : u64] [end : u64] [coll : u8]) -> Unit
+  (loop ([i : u64 root])
+    (let ([l (+ (* i 2) 1)])
+      (when (and (< i n) (< l end) (< l n))
+        (let* ([r (+ l 1)]
+               [big (if (and (< r end) (< r n)
+                             (> (bv-cell-cmp (slice-ref xs r) (slice-ref xs l) coll slab slab slab slab) 0))
+                        r l)])
+          (when (and (< big n)
+                     (> (bv-cell-cmp (slice-ref xs big) (slice-ref xs i) coll slab slab slab slab) 0))
+            (let ([a (slice-ref xs i)])
+              (slice-set! xs i (slice-ref xs big))
+              (slice-set! xs big a))
+            (recur big)))))))
+
+;; The members are distinct, so the sort need not be stable.
+(define-fn (sort-members! [xs : (Mut (Slice BvCell n))] [n : u64] [slab : (Ref Bytes)] [coll : u8]) -> Unit
+  (for-index ([k (/ n 2)])
+    (sift-down! xs n slab (- (- (/ n 2) 1) k) n coll))
+  (for-index ([k n])
+    (let ([end (- (- n 1) k)])
+      (when (and (> end 0) (< end n) (> n 0))
+        (let ([a (slice-ref xs 0)])
+          (slice-set! xs 0 (slice-ref xs end))
+          (slice-set! xs end a))
+        (sift-down! xs n slab 0 end coll)))))
+
+;; Copy a set out of the cache that owns it. Only built-in collations
+;; have an order that the caller can search in.
+(define-fn (sql-in-members [s : (Ref SqlInSet)]) -> SqlMembers
+  (let ([keys (sql-keys-new (sql-in-count s))]
+        [coll (with-view ([rules s -> index rules])
+                (let-view ([(rs n) (vec-slice rules)])
+                  (if (> n 0) (field (slice-ref rs 0) coll) (trunc u8 0))))])
+    (with-view ([src s -> index values cells] [bytes s -> index values slab])
+      (let-view ([(xs n) (vec-slice src)])
+        (with-view #:mut ([cells keys -> cells] [slab keys -> slab])
+          (bytes-append! slab bytes)
+          (for-index ([i n]) (vec-push! cells (slice-ref xs i)))
+          (let-view #:mut ([(ys m) (vec-mut-slice cells)])
+            (sort-members! ys m slab coll)))))
+    (SqlMembers keys (field s left) coll (field s has-null))))
 
 ;; The members a numeric column can equal. An INTEGER and a REAL of the same
 ;; value share one key. Numeric affinity was already applied to the members,

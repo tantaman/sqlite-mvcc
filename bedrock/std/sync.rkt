@@ -30,6 +30,10 @@
 ;;     - `WaitFlag`: `wait-flag-new`, `wait-flag-set!`, `wait-flag-reset!`,
 ;;       `wait-flag-is-set?`, `wait-flag-wait!`, `wait-flag-wait-timeout-ns!`
 ;;
+;; Code that holds a lock from here must not suspend: other fibers of the same thread
+;; may want it, and would block the thread for ever. The lock views and the callbacks of
+;; the `…-with-…` functions are `#:no-suspend`, so the compiler refuses it.
+;;
 ;; Note: RAII lock tokens are intentionally NOT `#:send`, and their constructors are private
 ;; to this module — statically preventing `condvar-wait!` from ever being called without
 ;; holding a locked `Mutex`.
@@ -159,6 +163,7 @@
 
 (define-view (mutex-lock-view #:forall (T) [mu : (Ref (Mutex T))])
   -> [val : (Mut T)]
+  #:no-suspend
   (unsafe
     (let ([h (field mu raw)])
       (bedrock_mutex_lock h)
@@ -169,6 +174,7 @@
 
 (define-view (mutex-lock-cond-view #:forall (T) [mu : (Ref (Mutex T))])
   -> ([val : (Mut T)] [tok : (Mut MutexLockToken)])
+  #:no-suspend
   (unsafe
     (let ([h (field mu raw)])
       (bedrock_mutex_lock h)
@@ -179,7 +185,7 @@
 
 (define-fn (mutex-with-lock #:forall (T R)
                             [mu : (Ref (Mutex T))]
-                            [f  : (Fn ([val : (Mut T)]) -> R)]) -> R
+                            [f  : (Fn #:no-suspend ([val : (Mut T)]) -> R)]) -> R
   (unsafe
     (let ([h (field mu raw)])
       (bedrock_mutex_lock h)
@@ -190,7 +196,7 @@
 
 (define-fn (mutex-with-lock-cond #:forall (T R)
                                  [mu : (Ref (Mutex T))]
-                                 [f  : (Fn ([val : (Mut T)] [tok : (Mut MutexLockToken)]) -> R)]) -> R
+                                 [f  : (Fn #:no-suspend ([val : (Mut T)] [tok : (Mut MutexLockToken)]) -> R)]) -> R
   (unsafe
     (let ([h (field mu raw)])
       (bedrock_mutex_lock h)
@@ -201,7 +207,7 @@
 
 (define-fn (mutex-try-with-lock #:forall (T R)
                                 [mu      : (Ref (Mutex T))]
-                                [f       : (Fn ([val : (Mut T)]) -> R)]
+                                [f       : (Fn #:no-suspend ([val : (Mut T)]) -> R)]
                                 [default : R]) -> R
   (unsafe
     (let ([h (field mu raw)])
@@ -327,6 +333,7 @@
 
 (define-view (rmutex-lock-view #:forall (T) [rm : (Ref (ReentrantMutex T))])
   -> [val : (Ref T)]
+  #:no-suspend
   (unsafe
     (let ([h  (field rm raw)]
           [sp (field rm state)])
@@ -343,7 +350,7 @@
 
 (define-fn (rmutex-with-lock #:forall (T R)
                              [rm : (Ref (ReentrantMutex T))]
-                             [f  : (Fn ([val : (Ref T)]) -> R)]) -> R
+                             [f  : (Fn #:no-suspend ([val : (Ref T)]) -> R)]) -> R
   (unsafe
     (let ([h  (field rm raw)]
           [sp (field rm state)])
@@ -360,7 +367,7 @@
 
 (define-fn (rmutex-try-with-lock #:forall (T R)
                                  [rm      : (Ref (ReentrantMutex T))]
-                                 [f       : (Fn ([val : (Ref T)]) -> R)]
+                                 [f       : (Fn #:no-suspend ([val : (Ref T)]) -> R)]
                                  [default : R]) -> R
   (unsafe
     (let ([h  (field rm raw)]
@@ -381,6 +388,7 @@
 
 (define-view (rmutex-lock-mut-view #:forall (T) [rm : (Ref (ReentrantMutex T))])
   -> [val : (Mut T)]
+  #:no-suspend
   (unsafe
     (let ([h  (field rm raw)]
           [sp (field rm state)])
@@ -397,7 +405,7 @@
 
 (define-fn (rmutex-with-mut #:forall (T R)
                             [rm : (Ref (ReentrantMutex T))]
-                            [f  : (Fn ([val : (Mut T)]) -> R)]) -> R
+                            [f  : (Fn #:no-suspend ([val : (Mut T)]) -> R)]) -> R
   (unsafe
     (let ([h  (field rm raw)]
           [sp (field rm state)])
@@ -414,7 +422,7 @@
 
 (define-fn (rmutex-try-with-mut #:forall (T R)
                                 [rm      : (Ref (ReentrantMutex T))]
-                                [f       : (Fn ([val : (Mut T)]) -> R)]
+                                [f       : (Fn #:no-suspend ([val : (Mut T)]) -> R)]
                                 [default : R]) -> R
   (unsafe
     (let ([h  (field rm raw)]
@@ -473,6 +481,7 @@
 
 (define-view (rwlock-read-view #:forall (T) [rw : (Ref (RwLock T))])
   -> [val : (Ref T)]
+  #:no-suspend
   (unsafe
     (let ([h (field rw raw)])
       (bedrock_rwlock_rdlock h)
@@ -483,6 +492,7 @@
 
 (define-view (rwlock-write-view #:forall (T) [rw : (Ref (RwLock T))])
   -> [val : (Mut T)]
+  #:no-suspend
   (unsafe
     (let ([h (field rw raw)])
       (bedrock_rwlock_wrlock h)
@@ -493,7 +503,7 @@
 
 (define-fn (rwlock-with-read #:forall (T R)
                              [rw : (Ref (RwLock T))]
-                             [f  : (Fn ([val : (Ref T)]) -> R)]) -> R
+                             [f  : (Fn #:no-suspend ([val : (Ref T)]) -> R)]) -> R
   (unsafe
     (let ([h (field rw raw)])
       (bedrock_rwlock_rdlock h)
@@ -504,7 +514,7 @@
 
 (define-fn (rwlock-with-write #:forall (T R)
                               [rw : (Ref (RwLock T))]
-                              [f  : (Fn ([val : (Mut T)]) -> R)]) -> R
+                              [f  : (Fn #:no-suspend ([val : (Mut T)]) -> R)]) -> R
   (unsafe
     (let ([h (field rw raw)])
       (bedrock_rwlock_wrlock h)
@@ -515,7 +525,7 @@
 
 (define-fn (rwlock-try-with-read #:forall (T R)
                                  [rw      : (Ref (RwLock T))]
-                                 [f       : (Fn ([val : (Ref T)]) -> R)]
+                                 [f       : (Fn #:no-suspend ([val : (Ref T)]) -> R)]
                                  [default : R]) -> R
   (unsafe
     (let ([h (field rw raw)])
@@ -528,7 +538,7 @@
 
 (define-fn (rwlock-try-with-write #:forall (T R)
                                   [rw      : (Ref (RwLock T))]
-                                  [f       : (Fn ([val : (Mut T)]) -> R)]
+                                  [f       : (Fn #:no-suspend ([val : (Mut T)]) -> R)]
                                   [default : R]) -> R
   (unsafe
     (let ([h (field rw raw)])

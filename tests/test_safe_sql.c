@@ -3323,8 +3323,8 @@ static void checked_repl_codec(void) {
     CHECK(mvcc_repl_same_storage_val(&a, &b));
     mvcc_value_copy(SQLITE_TEXT, 0, LITERAL("abd"), &b);
     CHECK(!mvcc_repl_same_storage_val(&a, &b));
-    mvcc_value_copy(SQLITE_NULL, 0, LITERAL(""), &a);
-    mvcc_value_copy(SQLITE_NULL, 0, LITERAL(""), &b);
+    mvcc_value_clear(&a);
+    mvcc_value_clear(&b);
 
     /* 2. FNV-1a 63-bit hash & log key round-trip */
     CHECK(mvcc_repl_fnv1a_63(LITERAL("slot_a")) > 0);
@@ -3451,8 +3451,8 @@ static void checked_repl_codec(void) {
     mvcc_buffer_free(&tx_stream);
     mvcc_buffer_free(&pk_rec);
     mvcc_buffer_free(&rec);
-    mvcc_value_copy(SQLITE_NULL, 0, LITERAL(""), &cells[10]);
-    mvcc_value_copy(SQLITE_NULL, 0, LITERAL(""), &cells[11]);
+    mvcc_value_clear(&cells[10]);
+    mvcc_value_clear(&cells[11]);
 }
 
 static void checked_stmt_meta_scan_and_exists_plans(void) {

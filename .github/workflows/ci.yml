@@ -385,14 +385,17 @@ jobs:
       - name: Run object-storage, branching & logical replication suites (ASan & TSan)
         run: |
           ASAN_OPTIONS="halt_on_error=1" ./build/test_s3_backend_asan
+          ASAN_OPTIONS="halt_on_error=1" ./build/test_time_slice_asan
           ASAN_OPTIONS="halt_on_error=1" ./build/test_branching_asan
           ASAN_OPTIONS="halt_on_error=1" ./build/test_replication_asan
           if [ "${{ matrix.platform }}" = "linux" ]; then
             setarch "$(uname -m)" -R env TSAN_OPTIONS="halt_on_error=1" ./build/test_s3_backend_tsan
+            setarch "$(uname -m)" -R env TSAN_OPTIONS="halt_on_error=1" ./build/test_time_slice_tsan
             setarch "$(uname -m)" -R env TSAN_OPTIONS="halt_on_error=1" ./build/test_branching_tsan
             setarch "$(uname -m)" -R env TSAN_OPTIONS="halt_on_error=1" ./build/test_replication_tsan
           else
             TSAN_OPTIONS="halt_on_error=1" ./build/test_s3_backend_tsan
+            TSAN_OPTIONS="halt_on_error=1" ./build/test_time_slice_tsan
             TSAN_OPTIONS="halt_on_error=1" ./build/test_branching_tsan
             TSAN_OPTIONS="halt_on_error=1" ./build/test_replication_tsan
           fi

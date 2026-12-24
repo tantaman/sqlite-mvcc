@@ -2433,7 +2433,7 @@ static void emit_scalar_expr(Rng *r, StrBuf *sb, const TableDef *t, const char *
  * Differential DML + Savepoint / Transaction Workload
  * ========================================================================= */
 
-#define NUM_DIFF_FAMILIES 19
+#define NUM_DIFF_FAMILIES 20
 
 enum {
     FAM_SINGLE_WHERE_ORD  = 0,
@@ -2454,7 +2454,8 @@ enum {
     FAM_OBJ_STORE_BRANCH  = 15,
     FAM_BARE_EXTREME      = 16,
     FAM_INDEXED_RESIDUAL  = 17,
-    FAM_ALIAS_SCOPE       = 18
+    FAM_ALIAS_SCOPE       = 18,
+    FAM_ROW_RULES         = 19
 };
 
 typedef struct {
@@ -2500,7 +2501,8 @@ static const char *const FAMILY_NAMES[NUM_DIFF_FAMILIES] = {
     "OBJ_STORE_BRANCH_PARITY",
     "BARE_COLUMN_MIN_MAX",
     "INDEXED_RESIDUAL",
-    "ALIAS_FILTER_OUTER_AGG"
+    "ALIAS_FILTER_OUTER_AGG",
+    "ROW_RULES_CTE_EXISTS"
 };
 
 static bool exec_dml_both(sqlite3 *mvcc_db, SysSqlite *sys, sys_sqlite3 *sys_db,
@@ -6396,11 +6398,200 @@ static void gen_query_alias_scope(Rng *r, const Schema *sc, StrBuf *sb, QueryMet
     }
 }
 
+/* What a row rule can read: a table, or a common table of the statement. */
+typedef struct {
+    char name[24];
+    char cols[MAX_COLS][16];
+    int ncols;
+    const TableDef *table; /* NULL for a common table */
+} RuleSource;
+
+static const char *rule_col(Rng *r, const RuleSource *s) {
+    return s->cols[rng_u64(r, (uint64_t)s->ncols)];
+}
+
+/* A subquery over `src` that names the row outside by `outer`. */
+static void emit_rule_exists(Rng *r, StrBuf *sb, const RuleSource *srcs, int nsrc, const char *outer,
+                             const TableDef *ot, int depth) {
+    const RuleSource *s = &srcs[rng_u64(r, (uint64_t)nsrc)];
+    char alias[8];
+    snprintf(alias, sizeof(alias), "s%d", depth);
+    bool named = rng_prob(r, 1, 2);
+    const char *q = named ? alias : s->name;
+    static const char *const ops[] = {"=", "=", "=", "=", "=", "==", "IS", "<", ">=", "<>"};
+    static const char *const colls[] = {"", "", "", "", "", "", " COLLATE NOCASE", " COLLATE BINARY"};
+
+    sb_printf(sb, "%sEXISTS (SELECT %s FROM %s", rng_prob(r, 1, 3) ? "NOT " : "",
+              rng_prob(r, 3, 4) ? "1" : "*", s->name);
+    if (named) sb_printf(sb, " AS %s", alias);
+    sb_append(sb, " WHERE ");
+    if (rng_prob(r, 1, 3)) {
+        if (s->table) emit_atom_pred(r, sb, s->table, q);
+        else sb_printf(sb, "%s.%s %s", q, rule_col(r, s), rng_prob(r, 1, 3) ? "IS NULL" : "IS NOT NULL");
+        sb_append(sb, " AND ");
+    }
+    int form = (int)rng_u64(r, 12);
+    const char *in = rule_col(r, s), *oc = ot->cols[rng_int(r, 0, ot->ncols - 1)].name;
+    const char *op = ops[rng_u64(r, 10)], *coll = colls[rng_u64(r, 8)];
+    if (form == 0) {
+        /* No link to the row outside */
+        sb_printf(sb, "%s.%s IS NOT NULL", q, in);
+    } else if (form == 1 && !ot->without_rowid) {
+        sb_printf(sb, "%s.%s = %s.rowid", q, in, outer);
+    } else if (form == 2 && s->table && !s->table->without_rowid) {
+        sb_printf(sb, "%s.rowid = %s.%s", q, outer, oc);
+    } else if (form == 3) {
+        /* One side is not a plain column */
+        if (rng_prob(r, 1, 2)) sb_printf(sb, "%s.%s = +%s.%s", q, in, outer, oc);
+        else sb_printf(sb, "LOWER(%s.%s) = %s.%s", q, in, outer, oc);
+    } else if (form == 4) {
+        /* Two links */
+        sb_printf(sb, "%s.%s = %s.%s AND %s.%s = %s.%s", q, in, outer, oc, q, rule_col(r, s), outer,
+                  ot->cols[rng_int(r, 0, ot->ncols - 1)].name);
+    } else if (rng_prob(r, 1, 2)) {
+        sb_printf(sb, "%s.%s %s %s.%s%s", q, in, op, outer, oc, coll);
+    } else {
+        sb_printf(sb, "%s.%s %s %s.%s%s", outer, oc, op, q, in, coll);
+    }
+    if (s->table && depth < 2 && rng_prob(r, 1, 4)) {
+        sb_append(sb, " AND ");
+        emit_rule_exists(r, sb, srcs, nsrc, q, s->table, depth + 1);
+    }
+    sb_append_ch(sb, ')');
+}
+
+static void emit_rule(Rng *r, StrBuf *sb, const RuleSource *srcs, int nsrc, const char *outer,
+                      const TableDef *ot, int depth) {
+    if (depth > 0 && rng_prob(r, 1, 2)) {
+        sb_append(sb, rng_prob(r, 1, 6) ? "NOT (" : "(");
+        emit_rule(r, sb, srcs, nsrc, outer, ot, depth - 1);
+        sb_append(sb, rng_prob(r, 1, 2) ? " OR " : " AND ");
+        emit_rule(r, sb, srcs, nsrc, outer, ot, depth - 1);
+        sb_append_ch(sb, ')');
+        return;
+    }
+    const RuleSource *s = &srcs[rng_u64(r, (uint64_t)nsrc)];
+    const char *oc = ot->cols[rng_int(r, 0, ot->ncols - 1)].name;
+    int kind = (int)rng_u64(r, 10);
+    if (kind < 6) {
+        emit_rule_exists(r, sb, srcs, nsrc, outer, ot, 0);
+    } else if (kind == 6) {
+        sb_printf(sb, "%s.%s %sIN (SELECT %s FROM %s)", outer, oc, rng_prob(r, 1, 3) ? "NOT " : "",
+                  rule_col(r, s), s->name);
+    } else if (kind == 7) {
+        sb_printf(sb, "%s.%s %s (SELECT MIN(%s) FROM %s)", outer, oc, rng_prob(r, 1, 2) ? "=" : ">=",
+                  rule_col(r, s), s->name);
+    } else {
+        emit_atom_pred(r, sb, ot, outer);
+    }
+}
+
+/* Row rules as an application generates them: common tables that say who
+ * may see what, and EXISTS over them in WHERE and ON. */
+static void gen_query_row_rules(Rng *r, const Schema *sc, StrBuf *sb, QueryMeta *meta) {
+    meta->family = FAM_ROW_RULES;
+    meta->ordered = true;
+    meta->order_key_cols = 0;
+
+    RuleSource srcs[MAX_TABLES + 3];
+    int nsrc = 0;
+    for (int i = 0; i < sc->ntables; i++) {
+        RuleSource *s = &srcs[nsrc++];
+        s->table = &sc->tables[i];
+        s->ncols = s->table->ncols;
+        snprintf(s->name, sizeof(s->name), "%s", s->table->name);
+        for (int c = 0; c < s->ncols; c++) memcpy(s->cols[c], s->table->cols[c].name, sizeof(s->cols[c]));
+    }
+    int nctes = rng_int(r, 0, 3);
+    for (int i = 0; i < nctes; i++) {
+        const TableDef *t = &sc->tables[rng_u64(r, (uint64_t)sc->ntables)];
+        const char *k = t->cols[rng_int(r, 0, t->ncols - 1)].name;
+        const char *v = t->cols[rng_int(r, 0, t->ncols - 1)].name;
+        bool last_is_cte = nsrc > sc->ntables;
+        sb_append(sb, i > 0 ? ", " : rng_prob(r, 1, 2) ? "WITH RECURSIVE " : "WITH ");
+        int kind = (int)rng_u64(r, 6);
+        RuleSource *s = &srcs[nsrc];
+        s->table = NULL;
+        s->ncols = 2;
+        snprintf(s->name, sizeof(s->name), "c%d", i);
+        memcpy(s->cols[0], "k", 2);
+        memcpy(s->cols[1], "v", 2);
+        if (kind == 1 && last_is_cte) {
+            const char *prev = srcs[nsrc - 1].name;
+            sb_printf(sb, "c%d(k, v) AS (SELECT p.v, x.%s FROM %s AS p JOIN %s AS x ON x.%s = p.k)",
+                      i, v, prev, t->name, k);
+        } else if (kind == 2) {
+            sb_printf(sb, "c%d AS (SELECT '' || %s AS k, %s AS v FROM %s)", i, k, v, t->name);
+        } else {
+            sb_printf(sb, "c%d%s AS (SELECT %s%s, %s%s FROM %s", i, kind == 3 ? "(k, v)" : "",
+                      k, kind == 3 ? "" : " AS k", v, kind == 3 ? "" : " AS v", t->name);
+            if (rng_prob(r, 1, 2)) {
+                sb_append(sb, " WHERE ");
+                emit_atom_pred(r, sb, t, NULL);
+            }
+            sb_append_ch(sb, ')');
+        }
+        nsrc++;
+    }
+    /* Rules mostly read the common tables. */
+    const RuleSource *from = srcs;
+    int nfrom = nsrc;
+    if (nsrc > sc->ntables && rng_prob(r, 2, 3)) {
+        from = &srcs[sc->ntables];
+        nfrom = nsrc - sc->ntables;
+    }
+
+    bool two = rng_prob(r, 1, 6), join = !two && rng_prob(r, 1, 3), count = !two && rng_prob(r, 1, 8);
+    for (int b = 0; b <= (two ? 1 : 0); b++) {
+        const TableDef *t = &sc->tables[rng_u64(r, (uint64_t)sc->ntables)];
+        const TableDef *u = &sc->tables[rng_u64(r, (uint64_t)sc->ntables)];
+        const ColDef *c = &t->cols[rng_int(r, 1, t->ncols - 1)];
+        if (nctes > 0 || b > 0) sb_append_ch(sb, ' ');
+        if (b > 0) sb_append(sb, "UNION ALL ");
+        if (count) sb_append(sb, "SELECT COUNT(*)");
+        else sb_printf(sb, "SELECT a.%s AS k, a.%s AS v", t->cols[0].name, c->name);
+        if (join && !count) sb_printf(sb, ", b.%s AS w", u->cols[0].name);
+        sb_printf(sb, " FROM %s AS a", t->name);
+        if (join) {
+            sb_printf(sb, " %sJOIN %s AS b ON a.%s = b.%s", rng_prob(r, 1, 2) ? "LEFT " : "", u->name,
+                      c->name, u->cols[rng_prob(r, 1, 2) ? 0 : rng_int(r, 0, u->ncols - 1)].name);
+            if (rng_prob(r, 1, 2)) {
+                sb_append(sb, " AND ");
+                emit_rule(r, sb, from, nfrom, "b", u, 0);
+            }
+        }
+        sb_append(sb, " WHERE ");
+        emit_rule(r, sb, from, nfrom, "a", t, 2);
+        if (!two && !count && rng_prob(r, 3, 4)) {
+            if (rng_prob(r, 1, 2)) {
+                sb_printf(sb, " ORDER BY a.%s %s, a.%s DESC", c->name, rng_prob(r, 1, 2) ? "DESC" : "ASC",
+                          t->cols[0].name);
+            } else {
+                sb_printf(sb, " ORDER BY a.%s%s", t->cols[0].name, rng_prob(r, 1, 2) ? " DESC" : "");
+            }
+            if (join) sb_printf(sb, ", b.%s", u->cols[0].name);
+            if (rng_prob(r, 2, 3)) {
+                sb_printf(sb, " LIMIT %d", rng_int(r, 0, 20));
+                if (rng_prob(r, 1, 4)) sb_printf(sb, " OFFSET %d", rng_int(r, 0, 4));
+            }
+        } else if (!count) {
+            meta->ordered = false;
+        }
+    }
+}
+
 /* Runs `sql` on the reference with every table hidden behind a plain TEMP
  * copy: no index, key or constraint, and rows inserted in order of id.
- * `optimize` leaves the query optimizer on. */
+ * `optimize` leaves the query optimizer on. A query that reads a rowid needs
+ * one of the last two kinds of copy. */
+typedef enum {
+    COPY_NEW_ROWIDS,
+    COPY_ROWIDS,          /* the rowids of the original rows, which then set the order */
+    COPY_ROWIDS_AS_COLUMN /* the same as an ordinary column, so that SQLite compares instead of looking up */
+} CopyRowids;
+
 static void run_sys_plain_copy(SysSqlite *sys, sys_sqlite3 *db, const Schema *sc, bool desc, bool optimize,
-                               const char *sql, QueryResult *out) {
+                               CopyRowids rowids, const char *sql, QueryResult *out) {
     StrBuf q;
     sb_init(&q);
     sb_append(&q, "SAVEPOINT plain;");
@@ -6412,8 +6603,15 @@ static void run_sys_plain_copy(SysSqlite *sys, sys_sqlite3 *db, const Schema *sc
             sb_printf(&q, "%s%s %s%s", ci ? ", " : "", c->name, col_type_sql(c->type),
                       c->coll == COLL_NOCASE ? " COLLATE NOCASE" : "");
         }
-        sb_printf(&q, ");INSERT INTO temp.%s SELECT * FROM main.%s ORDER BY %s %s;",
-                  t->name, t->name, t->cols[0].name, desc ? "DESC" : "ASC");
+        CopyRowids kind = t->without_rowid ? COPY_NEW_ROWIDS : rowids;
+        /* The real rowid cannot be named once columns have all of its names. */
+        if (kind == COPY_ROWIDS_AS_COLUMN) sb_append(&q, ", rowid INTEGER, _rowid_ INTEGER, oid INTEGER");
+        const char *into = kind == COPY_NEW_ROWIDS ? "" : kind == COPY_ROWIDS ? "rowid, " : "rowid, _rowid_, oid, ";
+        const char *from = kind == COPY_NEW_ROWIDS ? "" : kind == COPY_ROWIDS ? "rowid, " : "rowid, rowid, rowid, ";
+        sb_printf(&q, ");INSERT INTO temp.%s(%s", t->name, into);
+        for (int ci = 0; ci < t->ncols; ci++) sb_printf(&q, "%s%s", ci ? ", " : "", t->cols[ci].name);
+        sb_printf(&q, ") SELECT %s* FROM main.%s ORDER BY %s %s;",
+                  from, t->name, t->cols[0].name, desc ? "DESC" : "ASC");
     }
     bool ok = sys->exec(db, q.data, NULL, NULL, NULL) == SQLITE_OK;
 
@@ -6573,14 +6771,15 @@ static const char *excuse_mismatch(sqlite3 *mvcc_db, SysSqlite *sys, sys_sqlite3
     }
     /* An index, a constraint or the optimizer can change SQLite's answer,
      * through a bug or a free choice between equal values. Skip when the
-     * query references implicit rowid names or disagrees on error status,
-     * since plain copies drop INTEGER PRIMARY KEY and WITHOUT ROWID. */
+     * engines disagree on the error, since plain copies have no constraint. */
     bool uses_rowid = sql_has_word_ci(sql, "rowid") || sql_has_word_ci(sql, "_rowid_") ||
                       sql_has_word_ci(sql, "oid");
-    if (rm->rc == SQLITE_OK && rs->rc == SQLITE_OK && !uses_rowid) {
-        for (int i = 0; i < 4; i++) {
+    if (rm->rc == SQLITE_OK && rs->rc == SQLITE_OK) {
+        for (int i = 0; i < (uses_rowid ? 8 : 4); i++) {
+            /* SQLite 3.45 looks up a REAL rowid of -2^63 and does not find it, though the two are equal. */
+            CopyRowids rowids = !uses_rowid ? COPY_NEW_ROWIDS : i < 4 ? COPY_ROWIDS : COPY_ROWIDS_AS_COLUMN;
             QueryResult plain;
-            run_sys_plain_copy(sys, sys_db, sc, i & 1, i >= 2, sql, &plain);
+            run_sys_plain_copy(sys, sys_db, sc, i & 1, i & 2, rowids, sql, &plain);
             bool same = plain.rc == SQLITE_OK &&
                         compare_results(rm, &plain, meta->ordered, meta->order_key_cols, &at) == CMP_MATCH;
             qr_free(&plain);
@@ -6892,6 +7091,27 @@ static int run_diff_fuzzer(const Config *cfg, SysSqlite *sys) {
             else if (e % 3 == 1) gen_query_indexed_residual(&shapes, &sc, &sql, &meta);
             else gen_query_alias_scope(&shapes, &sc, &sql, &meta);
             ctx_set("diff_shapes", cfg->seed, round, e, meta.family, sql.data, (int)sql.len);
+
+            QueryResult rm, rs;
+            run_mvcc_query(mvcc_db, sql.data, &rm);
+            run_sys_query(sys, sys_db, sql.data, &rs);
+            size_t diff_row = 0;
+            CmpKind kind = compare_query(mvcc_db, sys, sys_db, &sc, sql.data, &meta, &stats, cfg, round, &rm, &rs, &diff_row);
+            record_feature_result(&stats, cfg, round, meta.family,
+                                  state_clean ? "clean" : "post-dml-diff",
+                                  sql.data, kind == CMP_MATCH ? "" : schema_summary.data,
+                                  &rm, &rs, kind, diff_row);
+            qr_free(&rm);
+            qr_free(&rs);
+        }
+
+        /* 5d. ROW_RULES */
+        rng_seed(&shapes, cfg->seed ^ (0x20DE000000000000ULL + (uint64_t)round * 0x9E3779B97F4A7C15ULL));
+        for (int e = 0; e < 40; e++) {
+            QueryMeta meta;
+            sb_reset(&sql);
+            gen_query_row_rules(&shapes, &sc, &sql, &meta);
+            ctx_set("diff_rules", cfg->seed, round, e, meta.family, sql.data, (int)sql.len);
 
             QueryResult rm, rs;
             run_mvcc_query(mvcc_db, sql.data, &rm);

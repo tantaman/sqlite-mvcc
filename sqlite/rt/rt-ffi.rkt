@@ -26,7 +26,9 @@
          "../sql-plan/sql-plan-predicate.rkt"
          "../sql-plan/sql-plan-source.rkt"
          "../sql-core/sql-plan-expr.rkt"
-         "../storage/storage-io.rkt")
+         "../storage/storage-io.rkt"
+         (only-in "../storage/time-slice.rkt"
+                  time-slice-get-holds time-slice-get-held-end time-slice-restore-holds!))
 
 (provide
   ;; Opaque heap handle lifecycle & effect-friendly views
@@ -37,6 +39,7 @@
   rt-handle-view
   rt-handle-mut-view
   rt-shared-opaque-ptr
+  rt-shared-unique-view
   rt-opaque-view
   rt-with-mut-handle
   rt-ref-id
@@ -385,6 +388,17 @@
 (define-fn (rt-shared-opaque-ptr #:forall (T) [s : (Ref (Shared T))]) -> (Ptr u8)
   (let-view ([r (shared-deref s)])
     (unsafe (ptr-cast u8 (ref-as-ptr r)))))
+
+;; Lends the T inside `s` for writing if `s` is its only reference (`n` is 1),
+;; and nothing (`n` is 0) if others can still read it. No reference can appear
+;; meanwhile: cloning needs one, and this is borrowed as `(Mut …)`.
+(define-view (rt-shared-unique-view #:forall (T) [s : (Mut (Shared T))])
+  -> ([xs : (Mut (Slice T n))] [n : u64])
+  (let ([cnt : u64 (if (= (shared-ref-count s) 1) 1 0)])
+    (let-view ([r (shared-deref s)])
+      (unsafe
+        (let ([xs (slice-from-raw-parts (ref-as-ptr r) cnt)])
+          (yield xs cnt))))))
 
 (define-view (rt-opaque-view #:forall (T) [p : (Ptr u8)])
   -> ([s : (Ref (Slice T n))] [n : u64])
@@ -830,24 +844,31 @@
   (unsafe
     (unless (ptr-null? slots4)
       (ptr-write! slots4 (tls-get RT_ACTIVE_COLL_DB))
-      (ptr-write! (ptr-add slots4 1) 0)
+      (ptr-write! (ptr-add slots4 1) (time-slice-get-holds))
       (ptr-write! (ptr-add slots4 2) (zext u64 (sext i64 (sqlite_io_peek_page_err))))
-      (ptr-write! (ptr-add slots4 3) 0))))
+      (ptr-write! (ptr-add slots4 3) (time-slice-get-held-end)))))
 
 (define-fn (rt-fiber-tls-restore-cb [slots4 : (Ptr u64)]) -> Unit
   (unsafe
     (unless (ptr-null? slots4)
       (tls-set! RT_ACTIVE_COLL_DB (ptr-read slots4))
+      (time-slice-restore-holds! (ptr-read (ptr-add slots4 1)) (ptr-read (ptr-add slots4 3)))
       (sqlite_io_restore_page_err (trunc i32 (ptr-read (ptr-add slots4 2)))))))
 
+;; Installs the hooks once. Returns only when they are in place, so that a
+;; caller can put its own hook on top.
 (define-fn (rt-ensure-object-runtime-hooks!) -> Unit
   (let-view ([flag (static-ref RT_OBJ_HOOKS_INIT)])
-    (when (= (atomic-load flag #:order acquire) 0)
-      (unsafe
-        (bedrock_set_wait_hook (cfn-ref rt-obj-blocking-wait-cb) (null-ptr u8)))
-      (fiber-set-tls-hooks! (cfn-ref rt-fiber-tls-save-cb)
-                            (cfn-ref rt-fiber-tls-restore-cb))
-      (atomic-store! flag 1 #:order release))))
+    (when (!= (atomic-load flag #:order acquire) 2)
+      (if (atomic-cas! flag 0 1 #:order acq-rel)
+          (begin
+            (unsafe
+              (bedrock_set_wait_hook (cfn-ref rt-obj-blocking-wait-cb) (null-ptr u8)))
+            (fiber-set-tls-hooks! (cfn-ref rt-fiber-tls-save-cb)
+                                  (cfn-ref rt-fiber-tls-restore-cb))
+            (atomic-store! flag 2 #:order release))
+          (while (!= (atomic-load flag #:order acquire) 2)
+            (rt-nanosleep-us! 10))))))
 
 ;; ============================================================================
 ;; Recursive Mutex for `sqlite3_db_mutex`

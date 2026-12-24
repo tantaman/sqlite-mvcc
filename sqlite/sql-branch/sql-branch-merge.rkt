@@ -49,6 +49,7 @@
          br-as-of-scan!
          br-merge-plan-build!
          br-emit-merge-summary!
+         bm-set-col-lit! bm-set-hidden-rowid!
          br-materialize-tvf!
          br-materialize-as-of!
          br-apply-row-with-table!

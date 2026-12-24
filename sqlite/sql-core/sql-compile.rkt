@@ -5,15 +5,17 @@
 ;; functions and column bindings while the catalog and statement are live.
 ;; No statement, value, or catalog pointer is retained by this compiler.
 (require bedrock/std/vec "../common/bytes.rkt" "../grammar/sql-lexer-safe.rkt"
-         "../grammar/sql-parser-ast.rkt" "../runtime/volcano-expr.rkt")
+         "../grammar/sql-parser-ast.rkt" "../runtime/volcano-expr.rkt"
+         (only-in "../runtime/sql-rows.rkt" SqlKeys) (only-in "sql-in.rkt" SqlMembers))
 
-(provide SqlExprTerm SqlCompiler sql-compiler-new sql-term! sql-literal!
+(provide SqlExprTerm SqlCompiler sql-compiler-new sql-term! sql-literal! sql-set!
          sql-compile! sql-take-program! sql-direct-column! sql-binary-op)
 
 ;; op is a token, scalar function id, column source (0 or 1), or literal
 ;; tag. arg is an argument count, column index (-1 for rowid), or literal
 ;; index. CASE has an optional base, comparison descriptors for simple
-;; WHENs, and an optional ELSE. BETWEEN carries two comparisons.
+;; WHENs, and an optional ELSE. BETWEEN carries two comparisons. A set
+;; keeps its flags in `rhs`, and arg is the literal that counts its members.
 (define-struct SqlExprTerm #:layout c
   [kind : i32] [op : i32] [arg : i32]
   [negated : bool] [has-base : bool] [has-else : bool] [direct : bool]
@@ -54,6 +56,30 @@
                 [else (bv-cell-null)]))))
     (with-view #:mut ([ts c -> terms])
       (vec-push! ts (SqlExprTerm EXPR_LIT tag (trunc i32 idx) #f #f #f #f 0 0 0 0 0 i)))
+    #t))
+
+;; Write a set to the literal pool. The terms of the operand to look up
+;; come next.
+(define-fn (sql-set! [c : (Mut SqlCompiler)] [m : (Ref SqlMembers)] [negated : bool]
+                     [exact : bool]) -> bool
+  (let ([at (literal-count c)] [n (with-view ([ks m -> keys cells]) (vec-len ks))]
+        [flags (bitor (if negated BV_SET_NEGATED 0)
+                      (bitor (if (field m has-null) BV_SET_NULL 0) (if exact BV_SET_EXACT 0)))])
+    (when (or (>= (field m coll) 3) (>= at #x40000000) (>= n #x30000000)) (return #f))
+    (with-view #:mut ([pr c -> program])
+      (with-view #:mut ([ls pr -> lits] [slab pr -> lit-slab])
+        (let ([base (bytes-len slab)])
+          (vec-push! ls (bv-cell-int (sext i64 n)))
+          (with-view ([ks m -> keys cells] [src m -> keys slab])
+            (bytes-append! slab src)
+            (let-view ([(xs k) (vec-slice ks)])
+              (for-index ([i k])
+                (let ([x (slice-ref xs i)])
+                  (vec-push! ls (BvCell (field x tag) 1 (field x subtype) 0 (field x num)
+                                        (+ (field x off) base) (field x len))))))))))
+    (with-view #:mut ([ts c -> terms])
+      (vec-push! ts (SqlExprTerm EXPR_IN_SUBQ 0 (trunc i32 at) negated #f #f #f
+                                 (field m left) flags (field m coll) 0 0 0)))
     #t))
 
 (define-fn (peek [c : (Ref SqlCompiler)] [offset : u64]) -> SqlExprTerm #:inline always
@@ -285,6 +311,9 @@
          (return #f))
        (emit! c (BVOP_LIKE) neg 0 (trunc u8 n) 0)]
       [(= k EXPR_IN_LIST) (return (compile-in! c t base d))]
+      [(= k EXPR_IN_SUBQ)
+       (unless (compile-one! c base d) (return #f))
+       (emit! c (BVOP_IN_SET) (field t lhs) (field t rhs) (field t coll) n)]
       [(= k EXPR_CASE) (return (compile-case! c t base d))]
       [(= k EXPR_CAST)
        (unless (compile-one! c base d) (return #f))

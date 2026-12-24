@@ -41,7 +41,7 @@
 (import-c (bedrock_fiber_resume [f : (Ptr u8)]
                                 [resume-val : i64]
                                 [out-wait-tok : (Ptr u64)]) -> i32)
-(import-c (bedrock_fiber_park [wait-token : u64]) -> i64)
+(import-c (bedrock_fiber_park [wait-token : u64]) -> i64 #:effects (SuspendWait))
 (import-c (bedrock_fiber_in_fiber) -> i32)
 (import-c (bedrock_fiber_set_tls_hooks [save-fn : (CFn ((Ptr u64)) -> Unit)]
                                        [restore-fn : (CFn ((Ptr u64)) -> Unit)]) -> Unit)

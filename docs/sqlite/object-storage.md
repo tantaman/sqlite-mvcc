@@ -96,6 +96,9 @@ Standard `sqlite3_*` calls and `db_step_blocking` wait transparently for object-
 # 15-test native S3 suite (fibers, coalescing, Tier-2 disk cache, ETag CAS + SSI, GC, SigV4 loopback)
 make test-s3 && ./build/test_s3_backend
 
+# Statements that take turns on one thread: same results, and what stops them undoes them
+make test-time-slice && ./build/test_time_slice
+
 # Zero-unsafe Bedrock S3 crypto/HTTP/cache unit tests
 racket -S . tests/run-all.rkt s3-proto sqlite-s3
 

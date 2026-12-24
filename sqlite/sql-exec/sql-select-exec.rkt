@@ -17,6 +17,7 @@
          bedrock/std/cstring
          bedrock/std/optional-box
          "../common/bytes.rkt"
+         (only-in "../storage/time-slice.rkt" time-slice-tick!)
          "../format/value.rkt"
          "../runtime/volcano-expr.rkt"
          "../common/sql-cell.rkt"
@@ -46,7 +47,7 @@
          (only-in "../sql-core/sql-window.rkt" sql-window-id)
          (only-in bedrock/std/bytes-sugar bytes-lit bytes-append-lit! slice-match-ci)
          (only-in "../grammar/sql-parser-ast.rkt" JOIN_LEFT EXPR_LIT EXPR_COL EXPR_FUNC EXPR_COLLATE
-                  EXPR_IN_SUBQ EXPR_EXISTS EXPR_SUBQ COLL_BINARY COLL_CUSTOM_UNRESOLVED))
+                  EXPR_IN_SUBQ EXPR_EXISTS EXPR_SUBQ AFF_NONE COLL_BINARY COLL_CUSTOM_UNRESOLVED))
 
 (provide SelSetError SelCheckInterrupt SelAllocScopeId SelGetErr
          SelEvalExpr SelEvalWhere SelBoundLeaf SelExprMeta
@@ -1268,10 +1269,15 @@
                 (sel-order-key-cell! sorter v)))))))
   SEL_OK)
 
+(define-fn (sel-abort-or-corrupt) -> i32
+  #:effects (SelGetErr)
+  (let ([err (perform SelGetErr)])
+    (if (!= err SEL_OK) err SEL_CORRUPT)))
+
 (define-fn (sql-sel-sort-compound! [order-by : (Ref (Slice SqlTerm on))] [on : u64]
                                    [cols : (Mut SqlResultColumns)]
                                    [rows : (Mut SqlResultRows)]) -> i32
-  #:effects (SelAllocScopeId SelEvalExpr SelExprMeta SqlCollate)
+  #:effects (SelAllocScopeId SelCheckInterrupt SelGetErr SelEvalExpr SelExprMeta SqlCollate)
   (when (= on 0) (return SEL_OK))
   (let ([ec (sel-empty-cols)]
         [er (vec-new #:types (SqlResultCell))]
@@ -1282,13 +1288,17 @@
     (with-view ([rs rows -> rows])
       (let-view ([(rxs rn) (vec-slice rs)] [(ers ern) (vec-slice er)])
         (for-index ([r rn])
+          (when (and (= (bitand r 63) 0) (perform SelCheckInterrupt))
+            (return (sel-abort-or-corrupt)))
           (let-view ([row (slice-at rxs r)])
             (with-view ([vs row -> values])
               (let-view ([(cs cn) (boxed-slice-view vs)])
                 (let ([rc (sel-order-projected-row! sorter order-by on cols cs cn cosid
                                                     ec #f #f #f ers ern 0 #f 0 0 ar #f ar)])
                   (when (!= rc SEL_OK) (return rc)))))))))
-    (unless (sql-results-sort! rows sorter) (return SEL_CORRUPT))
+    (unless (handle (sql-results-sort! rows sorter)
+              [(SqlCheckInterrupt) (perform SelCheckInterrupt)])
+      (return (sel-abort-or-corrupt)))
     SEL_OK))
 
 ;; Direct depth-0 bound column index (returns `>= 0` when `e` is bound to `sid` column `cidx`, else `-1`).
@@ -1461,7 +1471,7 @@
                                   [joined-rows : (Ref SqlResultRows)]
                                   [wsid : u64]
                                   [win-in : (Mut SqlWindows)]) -> i32
-  #:effects (SelSetError SelGetErr SelEvalExpr SelEvalWhere SelExprMeta SqlCollate)
+  #:effects (SelSetError SelCheckInterrupt SelGetErr SelEvalExpr SelEvalWhere SelExprMeta SqlCollate)
   (let ([n-rows (sql-windows-len win-in)]
         [ec (sel-empty-cols)]
         [er (vec-new #:types (SqlResultCell))]
@@ -1539,6 +1549,9 @@
                         (when (> wxn 0)
                           (let-view ([ws (slice-at wxs 0)])
                             (for-index ([r n-rows])
+                              (time-slice-tick!)
+                              (when (and (= rc SEL_OK) (= (bitand r 63) 0) (perform SelCheckInterrupt))
+                                (set! rc (sel-abort-or-corrupt)))
                               (when (= rc SEL_OK)
                                 (when (> n-aggs 0) (ignore (sql-windows-exchange! win-in r entries-row)))
                                 (let ([jr (sql-windows-joined win-in r)])
@@ -1586,7 +1599,9 @@
                                                       (when (= rc SEL_OK) (sel-order-key-cell! wsorter v)))))))))))))
                                 (when (> n-aggs 0) (ignore (sql-windows-exchange! win-in r entries-row))))))))))
                   (when (= rc SEL_OK)
-                    (unless (sql-windows-order! win-in wsorter np) (return SEL_CORRUPT))
+                    (unless (handle (sql-windows-order! win-in wsorter np)
+                              [(SqlCheckInterrupt) (perform SelCheckInterrupt)])
+                      (return (sel-abort-or-corrupt)))
                     (let ([mask (sql-windows-bind! win-in w aid argc fmode skind ekind coll0 (field we distinct))])
                       (when (< mask 0) (return SEL_CORRUPT))
                       (when (!= mask 0)
@@ -1618,10 +1633,14 @@
                             (let ([m (bytes-lit "frame end offset must be a non-negative number")])
                               (sel-err-b! SEL_ERROR m))
                             (set! rc SEL_ERROR))))
-                      (loop ()
+                      (loop ([wstep : u64 0])
                         (when (= rc SEL_OK)
-                          (var [inp : SqlWindowInput (SqlWindowInput 0 0)])
-                          (let ([wrc (sql-windows-next! win-in inp)])
+                          (time-slice-tick!)
+                          (if (and (= (bitand wstep 63) 0) (perform SelCheckInterrupt))
+                              (set! rc (sel-abort-or-corrupt))
+                              (begin
+                                (var [inp : SqlWindowInput (SqlWindowInput 0 0)])
+                                (let ([wrc (sql-windows-next! win-in inp)])
                             (if (or (!= wrc 0) (= (field inp argc) 0))
                                 (when (!= wrc 0)
                                   (sel-win-error! wname aid wrc)
@@ -1670,7 +1689,7 @@
                                                               (sql-windows-argument! win-in (field v tag) (field v subtype) (field v i) (field v f) bs bn))
                                                       (set! rc SEL_CORRUPT)))))))))))
                                   (when (> n-aggs 0) (ignore (sql-windows-exchange! win-in row-i entries-row)))
-                                  (recur)))))))))))))))
+                                  (recur (+ wstep 1))))))))))))))))))
     rc))
 
 (define-fn (sql-sel-exec-post-bound! #:forall (T F D)
@@ -1957,8 +1976,9 @@
               (let ([lrc (sql-sel-eval-limit-offset! #t has-lim lim-expr has-off has-off off-expr group-lim group-off)])
                 (when (!= lrc SEL_OK) (set! rc lrc)))))
           (when (= rc SEL_OK)
-            (unless (sql-groups-finish! g-index groups group-lim group-off)
-              (set! rc SEL_CORRUPT)))
+            (unless (handle (sql-groups-finish! g-index groups group-lim group-off)
+                      [(SqlCheckInterrupt) (perform SelCheckInterrupt)])
+              (set! rc (sel-abort-or-corrupt))))
           ;; Finalize each group -> HAVING -> projection / window input
           (when (= rc SEL_OK)
             (let ([agg-mode : i32 (if (> na 0) 2 1)])
@@ -1967,51 +1987,55 @@
                   (let* ([out-nr (with-view ([orw out-rows -> rows]) (vec-len orw))]
                          [gi (sql-groups-at g-index gpos out-nr)])
                     (when (!= gi #xffffffffffffffff)
-                      (let ([rep (sql-aggs-representative groups gi)])
-                        (unless (handle (sql-aggs-row! groups gi entries-row)
-                                  [(SqlFinalize idx user? ov)
-                                   (if user?
-                                       (ignore (sql-user-visit! cu gi idx
-                                                 (lambda ([f : (Ref F)] [st : (Mut (SqlUserState T))])
-                                                   (call-udf f st er #t ov))))
-                                       (ignore (sel-err-lit! SEL_ERROR (bytes-lit "integer overflow"))))])
-                          (set! rc SEL_CORRUPT))
-                        (when (= rc SEL_OK)
-                          (let ([ferr (perform SelGetErr)])
-                            (when (!= ferr SEL_OK) (set! rc ferr))))
-                        (when (= rc SEL_OK)
-                          (with-view ([jrs joined-rows -> rows])
-                            (let-view ([(jxs jn) (vec-slice jrs)] [(ers ern) (vec-slice er)])
-                              (let ([has-rep (< rep jn)])
-                                (var [pass : i32 1])
-                                (with-view ([hb c -> having-expr])
-                                  (let-view ([(hs hn) (optional-box-view hb)])
-                                    (when (> hn 0)
-                                      (let-view ([he (slice-at hs 0)])
-                                        (set! pass
+                      (time-slice-tick!)
+                      (when (and (= (bitand gpos 63) 0) (perform SelCheckInterrupt))
+                        (set! rc (sel-abort-or-corrupt)))
+                      (when (= rc SEL_OK)
+                        (let ([rep (sql-aggs-representative groups gi)])
+                          (unless (handle (sql-aggs-row! groups gi entries-row)
+                                    [(SqlFinalize idx user? ov)
+                                     (if user?
+                                         (ignore (sql-user-visit! cu gi idx
+                                                   (lambda ([f : (Ref F)] [st : (Mut (SqlUserState T))])
+                                                     (call-udf f st er #t ov))))
+                                         (ignore (sel-err-lit! SEL_ERROR (bytes-lit "integer overflow"))))])
+                            (set! rc SEL_CORRUPT))
+                          (when (= rc SEL_OK)
+                            (let ([ferr (perform SelGetErr)])
+                              (when (!= ferr SEL_OK) (set! rc ferr))))
+                          (when (= rc SEL_OK)
+                            (with-view ([jrs joined-rows -> rows])
+                              (let-view ([(jxs jn) (vec-slice jrs)] [(ers ern) (vec-slice er)])
+                                (let ([has-rep (< rep jn)])
+                                  (var [pass : i32 1])
+                                  (with-view ([hb c -> having-expr])
+                                    (let-view ([(hs hn) (optional-box-view hb)])
+                                      (when (> hn 0)
+                                        (let-view ([he (slice-at hs 0)])
+                                          (set! pass
+                                            (if (< rep jn)
+                                                (let-view ([jrow (slice-at jxs rep)])
+                                                  (with-view ([jvs jrow -> values])
+                                                    (let-view ([(jcs jcn) (boxed-slice-view jvs)])
+                                                      (perform SelEvalWhere joined-cols #t #f #t jcs jcn (field jrow rowid) (field jrow has-rowid) gfinal-sid agg-mode entries-row he))))
+                                                (perform SelEvalWhere joined-cols #t #f #f ers ern 0 #f gfinal-sid agg-mode entries-row he)))
+                                          (when (< pass 0) (set! rc (- 0 pass)))))))
+                                  (when (and (= rc SEL_OK) (> pass 0))
+                                    (if has-wins
+                                        (unless (sql-windows-group! win-in rep entries-row) (set! rc SEL_CORRUPT))
+                                        (set! rc
                                           (if (< rep jn)
                                               (let-view ([jrow (slice-at jxs rep)])
                                                 (with-view ([jvs jrow -> values])
                                                   (let-view ([(jcs jcn) (boxed-slice-view jvs)])
-                                                    (perform SelEvalWhere joined-cols #t #f #t jcs jcn (field jrow rowid) (field jrow has-rowid) gfinal-sid agg-mode entries-row he))))
-                                              (perform SelEvalWhere joined-cols #t #f #f ers ern 0 #f gfinal-sid agg-mode entries-row he)))
-                                        (when (< pass 0) (set! rc (- 0 pass)))))))
-                                (when (and (= rc SEL_OK) (> pass 0))
-                                  (if has-wins
-                                      (unless (sql-windows-group! win-in rep entries-row) (set! rc SEL_CORRUPT))
-                                      (set! rc
-                                        (if (< rep jn)
-                                            (let-view ([jrow (slice-at jxs rep)])
-                                              (with-view ([jvs jrow -> values])
-                                                (let-view ([(jcs jcn) (boxed-slice-view jvs)])
-                                                  (sel-project-final-row! out-cols out-rows projs np
-                                                    joined-cols #f #t jcs jcn (field jrow rowid) (field jrow has-rowid) gfinal-sid
-                                                    #f agg-mode entries-row #f wentries-row
-                                                    has-sorter sorter order-by on gord-sid))))
-                                            (sel-project-final-row! out-cols out-rows projs np
-                                              joined-cols #f #f ers ern 0 #f gfinal-sid
-                                              #f agg-mode entries-row #f wentries-row
-                                              has-sorter sorter order-by on gord-sid))))))))))
+                                                    (sel-project-final-row! out-cols out-rows projs np
+                                                      joined-cols #f #t jcs jcn (field jrow rowid) (field jrow has-rowid) gfinal-sid
+                                                      #f agg-mode entries-row #f wentries-row
+                                                      has-sorter sorter order-by on gord-sid))))
+                                              (sel-project-final-row! out-cols out-rows projs np
+                                                joined-cols #f #f ers ern 0 #f gfinal-sid
+                                                #f agg-mode entries-row #f wentries-row
+                                                has-sorter sorter order-by on gord-sid)))))))))))
                       (recur (+ gpos 1))))))))
           (sql-user-finish! cu udfs))
         ;; Non-aggregate path
@@ -2052,17 +2076,25 @@
                   (with-view ([jrs joined-rows -> rows])
                     (let-view ([(jxs jn) (vec-slice jrs)])
                       (for-index ([r jn])
-                        (let-view ([row (slice-at jxs r)])
-                          (with-view ([vs row -> values])
-                            (let-view ([(cs cn) (boxed-slice-view vs)])
-                              (for-index ([oi on])
-                                (let ([col (sql-order-column sorter oi #t)])
-                                  (when (and (>= col 0) (< (zext u64 col) cn))
-                                    (let-view ([cell (slice-at cs (zext u64 col))])
-                                      (sel-order-key-cell! sorter cell)))))))))))))
-              (var [moves : SqlOrderMoves (if (and limited has-sorter (> jnr 1))
-                                              (sql-order-moves sorter jnr)
-                                              (sql-order-moves (sql-order-new 0 0) 0))])
+                        (time-slice-tick!)
+                        (when (and (= rc SEL_OK) (= (bitand r 63) 0) (perform SelCheckInterrupt))
+                          (set! rc (sel-abort-or-corrupt)))
+                        (when (= rc SEL_OK)
+                          (let-view ([row (slice-at jxs r)])
+                            (with-view ([vs row -> values])
+                              (let-view ([(cs cn) (boxed-slice-view vs)])
+                                (for-index ([oi on])
+                                  (let ([col (sql-order-column sorter oi #t)])
+                                    (when (and (>= col 0) (< (zext u64 col) cn))
+                                      (let-view ([cell (slice-at cs (zext u64 col))])
+                                        (sel-order-key-cell! sorter cell))))))))))))))
+              (var [moves : SqlOrderMoves (if (and (= rc SEL_OK) limited has-sorter (> jnr 1))
+                                              (handle (sql-order-moves sorter jnr)
+                                                [(SqlCheckInterrupt) (perform SelCheckInterrupt)])
+                                              (handle (sql-order-moves (sql-order-new 0 0) 0)
+                                                [(SqlCheckInterrupt) #f]))])
+              (when (and (= rc SEL_OK) limited has-sorter (> jnr 1) (not (field moves valid)))
+                (set! rc (sel-abort-or-corrupt)))
               (when limited
                 (when (and has-sorter (> jnr 1)) (set! has-moves #t))
                 (set! has-sorter #f)
@@ -2110,6 +2142,9 @@
               (let ([n-win-in (sql-windows-len win-in)])
                 (when (> n-win-in 8) (sql-results-reserve! out-rows n-win-in))
                 (for-index ([r n-win-in])
+                  (time-slice-tick!)
+                  (when (and (= rc SEL_OK) (= (bitand r 63) 0) (perform SelCheckInterrupt))
+                    (set! rc (sel-abort-or-corrupt)))
                   (when (= rc SEL_OK)
                     (if (not (sql-windows-project! win-in r entries-row wentries-row))
                         (set! rc SEL_CORRUPT)
@@ -2151,11 +2186,15 @@
         (let ([dok (with-view ([ov out-cols -> values])
                      (let-view ([(cs cn) (boxed-slice-view ov)])
                        (if has-sorter
-                           (sql-results-ordered-distinct! out-rows cs cn sorter)
-                           (sql-results-distinct! out-rows cs cn #f))))])
-          (unless dok (return SEL_CORRUPT))))
+                           (handle (sql-results-ordered-distinct! out-rows cs cn sorter)
+                             [(SqlCheckInterrupt) (perform SelCheckInterrupt)])
+                           (handle (sql-results-distinct! out-rows cs cn #f)
+                             [(SqlCheckInterrupt) (perform SelCheckInterrupt)]))))])
+          (unless dok (return (sel-abort-or-corrupt)))))
       (when has-sorter
-        (unless (sql-results-sort! out-rows sorter) (return SEL_CORRUPT))))
+        (unless (handle (sql-results-sort! out-rows sorter)
+                  [(SqlCheckInterrupt) (perform SelCheckInterrupt)])
+          (return (sel-abort-or-corrupt)))))
     SEL_OK))
 
 (define-fn (sql-sel-exec-post-join! #:forall (T)
@@ -2172,7 +2211,7 @@
                                     [out-cols : (Mut SqlResultColumns)]
                                     [out-rows : (Mut SqlResultRows)]
                                     [out-lim-app : (Mut bool)]) -> i32
-  #:effects (SelAllocScopeId SelEvalRemWhere SelRunPostBound)
+  #:effects (SelCheckInterrupt SelAllocScopeId SelEvalRemWhere SelRunPostBound)
   (let ([n-gb (with-view ([gb c -> group-by]) (boxed-slice-len gb))])
     ;; Step 2: Apply remaining WHERE predicates
     (when (> rem-where-len 0)
@@ -2189,6 +2228,9 @@
              [rem-sid (perform SelAllocScopeId)])
         (var [keep-n : u64 0])
         (for-index ([r jnr])
+          (time-slice-tick!)
+          (when (and (= (bitand r 63) 0) (perform SelCheckInterrupt))
+            (return SEL_ERROR))
           (when (< keep-n stop-at)
             (let ([ok (perform SelEvalRemWhere r rem-sid joined-cols joined-rows)])
               (when (< ok 0) (return (- 0 ok)))
@@ -2528,14 +2570,18 @@
          (when (= (field lhs tag) 5)
            (mut-set! out (sql-null-cell))
            (return #t))
-         (let* ([col-aff (with-view ([sv scols -> values])
-                           (let-view ([(cs cn) (boxed-slice-view sv)])
-                             (if (> cn 0) (let-view ([c0 (slice-at cs 0)]) (field c0 affinity)) 0)))]
-                [col-coll (with-view ([sv scols -> values])
+         (let* ([col0-aff (with-view ([sv scols -> values])
                             (let-view ([(cs cn) (boxed-slice-view sv)])
-                              (if (> cn 0) (let-view ([c0 (slice-at cs 0)]) (field c0 collation)) 0)))]
-                [aff-b (if (= col-aff (AFF_REAL)) (AFF_NUMERIC) col-aff)]
-                [eff-coll (if (>= coll-str 1) coll col-coll)])
+                              (if (> cn 0)
+                                  (let-view ([c0 (slice-at cs 0)]) (field c0 affinity))
+                                  AFF_NONE)))]
+                [col0-coll (with-view ([sv scols -> values])
+                             (let-view ([(cs cn) (boxed-slice-view sv)])
+                               (if (> cn 0)
+                                   (let-view ([c0 (slice-at cs 0)]) (field c0 collation))
+                                   COLL_BINARY)))]
+                [aff-b (sql-cmp-column-affinity col0-aff)]
+                [eff-coll (if (>= coll-str 1) coll col0-coll)])
            (var [members : SqlInSet (sql-in-new aff aff-b eff-coll snr)])
            (with-view ([sr srows -> rows])
              (let-view ([(rxs rn) (vec-slice sr)])

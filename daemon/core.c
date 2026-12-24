@@ -417,6 +417,7 @@ void daemon_config_init_defaults(DaemonConfig *cfg) {
     cfg->max_stale_ms           = DB_SYNC_STALE_DISABLED;
     cfg->idle_tx_ms             = 30000;
     cfg->stmt_timeout_ms        = 30000;
+    cfg->time_slice_us          = 1000;
     cfg->max_snapshot_lag       = 0;
     cfg->max_conns              = 1024;
     cfg->max_sessions           = 1024;
@@ -558,6 +559,7 @@ DaemonCore *daemon_core_create(const DaemonConfig *cfg) {
     daemon_br_cfg_set_u64(bc, 24, cfg_copy.raft_id);
     daemon_br_cfg_set_u64(bc, 25, cfg_copy.raft_no_forward ? 1 : 0);
     daemon_br_cfg_set_u64(bc, 26, (uint64_t)(uintptr_t)raft);
+    daemon_br_cfg_set_u64(bc, 27, cfg_copy.time_slice_us);
 
     cfg_push_cstr(bc, 0, cfg_copy.single_db_uri);
     cfg_push_cstr(bc, 1, cfg_copy.single_db_alias);

@@ -16,6 +16,7 @@
          "../common/bytes.rkt"
          "../storage/mvcc.rkt"
          "../storage/storage-io.rkt"
+         "../storage/time-slice.rkt"
          "../runtime/os-runtime.rkt"
          "../grammar/sql-lexer-safe.rkt"
          "../grammar/sql-parser-ast.rkt"
@@ -425,7 +426,7 @@
                                                   ls ln has-lbl label-done)
                                                 [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)]
                                                 [(WriteInterrupted)
-                                                 (or (sqlite-interrupted? int-p)
+                                                 (or (time-slice-interrupted? int-p)
                                                      (let-view ([(dxs dxn) (rt-handle-mut-view #:types (RtConn) dbh)])
                                                        (and (> dxn 0)
                                                             (let-view #:mut ([db2 (slice-at dxs 0)])
@@ -686,7 +687,7 @@
                                                    (set! pop-rc
                                                      (handle
                                                        (rt-stage-populated-index! eng tx (zext u32 (field tm table-id)) t nim colls)
-                                                       [(WriteInterrupted) (sqlite-interrupted? int-p)]
+                                                       [(WriteInterrupted) (time-slice-interrupted? int-p)]
                                                        [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)]))
                                                    (when (!= pop-rc RT_SQLITE_OK)
                                                      (tx-rollback-to-with-trunc! tx sdw siw stw)
@@ -707,7 +708,7 @@
                                                  (set! pop-rc
                                                    (handle
                                                      (rt-stage-populated-index! eng tx (zext u32 (field tm table-id)) t nim colls)
-                                                     [(WriteInterrupted) (sqlite-interrupted? int-p)]
+                                                     [(WriteInterrupted) (time-slice-interrupted? int-p)]
                                                      [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)]))
                                                  (when (= pop-rc RT_SQLITE_OK)
                                                    (set! pop-rc (rt-admin-pragma-commit-cow sdb tx))))))
@@ -734,6 +735,53 @@
                    (rt-sdb-publish-catalog! sdb cat-sh)
                    (rt-commit-exec-unlock! sdb))))
            RT_SQLITE_OK])))))
+
+(define-fn (rt-redact-db-uri-path [s : (Ref (Slice u8 n))] [n : u64]) -> Bytes
+  (let ([is-file-uri (and (>= n 5)
+                          (let-view ([pfx (sub-slice s 0 5)])
+                            (slice-match-ci pfx 5 ["file:" #t] [else #f])))]
+        [scheme-end : u64
+          (cond
+            [(and (>= n 5) (let-view ([p (sub-slice s 0 5)]) (slice-match-ci p 5 ["s3://" #t] [else #f]))) 5]
+            [(and (>= n 6) (let-view ([p (sub-slice s 0 6)]) (slice-match-ci p 6 ["mem://" #t] [else #f]))) 6]
+            [(and (>= n 7) (let-view ([p (sub-slice s 0 7)]) (slice-match-ci p 7 ["http://" #t] [else #f]))) 7]
+            [(and (>= n 8) (let-view ([p (sub-slice s 0 8)]) (slice-match-ci p 8 ["https://" #t] [else #f]))) 8]
+            [else 0])])
+    (when (and (not is-file-uri) (= scheme-end 0))
+      (return (bytes-from-slice s n)))
+    ;; Strip query string (`?...`) which may carry credentials/tokens.
+    (let ([end0 : u64 (loop ([i : u64 0]) #:invariant (<= i n)
+                        (cond
+                          [(>= i n) n]
+                          [(= (slice-ref s i) 63) i]
+                          [else (recur (+! i 1))]))])
+      (let ([end (min end0 n)])
+        (when (or (= scheme-end 0) (< end scheme-end))
+          (return (let-view ([sub (sub-slice s 0 end)]) (bytes-from-slice sub end))))
+        ;; Strip URL userinfo (`scheme://user:pass@host/...` -> `scheme://host/...`).
+        (let ([auth-end0 : u64 (loop ([i : u64 scheme-end]) #:invariant (<= i end)
+                                 (cond
+                                   [(>= i end) end]
+                                   [(= (slice-ref s i) 47) i]
+                                   [else (recur (+! i 1))]))])
+          (let ([auth-end (max scheme-end (min auth-end0 end))])
+            (var [at-pos : i64 -1])
+            (loop ([i : u64 scheme-end]) #:invariant (<= i auth-end)
+              (when (< i auth-end)
+                (when (= (slice-ref s i) 64) (set! at-pos (zext i64 i)))
+                (recur (+! i 1))))
+            (if (< at-pos 0)
+                (let-view ([sub (sub-slice s 0 end)]) (bytes-from-slice sub end))
+                (let* ([after (+ (zext u64 at-pos) 1)]
+                       [tail-len (if (<= after end) (- end after) 0)]
+                       [out (bytes-with-cap (+ scheme-end tail-len))])
+                  (when (<= scheme-end n)
+                    (let-view ([sp (sub-slice s 0 scheme-end)])
+                      (bytes-append-slice! out sp scheme-end)))
+                  (when (and (> tail-len 0) (<= after end) (<= end n))
+                    (let-view ([tp (sub-slice s after tail-len)])
+                      (bytes-append-slice! out tp tail-len)))
+                  out))))))))
 
 (define-fn (rt-exec-pragma! [dbh : u64] [st : (Ref SqlStatement)] [out : (Mut RtResultSet)]) -> i32
   (rt-result-set-clear! out)
@@ -862,7 +910,7 @@
                                        (let-view ([s (shared-deref sh)])
                                          (with-view ([cp s -> canon-path])
                                            (unless (cstring-null? cp)
-                                             (let-view ([(s2 n2) (cstring-view cp)]) (mut-set! out-file (bytes-from-slice s2 n2))))))]
+                                             (let-view ([(s2 n2) (cstring-view cp)]) (mut-set! out-file (rt-redact-db-uri-path s2 n2))))))]
                                       [(SdbNone) (void)])
                                     #t]
                                    [else
@@ -889,7 +937,7 @@
                                                             (let-view ([asdb (shared-deref (field adb sdb))])
                                                               (with-view ([cp asdb -> canon-path])
                                                                 (unless (cstring-null? cp)
-                                                                  (let-view ([(s n) (cstring-view cp)]) (mut-set! out-file (bytes-from-slice s n)))))))))))
+                                                                  (let-view ([(s n) (cstring-view cp)]) (mut-set! out-file (rt-redact-db-uri-path s n)))))))))))
                                                   #t)))))]))))]
                         [(PragmaTableInfo is-xinfo orows)
                          (if (not has-arg)
@@ -1215,7 +1263,7 @@
                                                              eng op (zext u32 (field tm table-id)) t ixs
                                                              tx colls out-existed err-s ecap)
                                                            [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)]
-                                                           [(WriteInterrupted) (sqlite-interrupted? int-p)]))))))))))]))])]))))))])
+                                                           [(WriteInterrupted) (time-slice-interrupted? int-p)]))))))))))]))])]))))))])
          (set-field! out cols cols)
          (set-field! out rows rows)
          (when (!= rc RT_SQLITE_OK)

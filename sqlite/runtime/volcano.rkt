@@ -19,6 +19,7 @@
          bedrock/std/vec
          "../common/bytes.rkt"
          "../storage/storage-io.rkt"
+         "../storage/time-slice.rkt"
          "../common/aggregate.rkt"
          "../storage/btree.rkt"
          "../format/key-codec.rkt"
@@ -2433,6 +2434,7 @@
       (when (> end 0)
         (let ([_ok (vec-swap! heap 0 end)]) (void))
         (bv-topk-sift-down! heap end 0 odesc onulls ocolls nob)
+        (time-slice-tick!)
         (recur (- end 1))))))
 
 ;; Overwrite an existing `BvTopKEntry` slot in-place from `(row-src, row-slab)` (reusing capacity — ZERO malloc!).
@@ -4238,6 +4240,19 @@
         (< (bv-topk-cmp-keys cka ksa orig tkc tks (field top orig-idx) od on oc nob) 0))
       #f)))
 
+;; Releases the entries, all emitted by now, letting other statements run in
+;; between if there are many.
+(define-fn (bv-topk-drop-entries! [n : (Mut BvTopKState)]) -> Unit
+  (set-field! n emit-pos 0)
+  (set-field! n emit-end 0)
+  (with-view #:mut ([hp n -> heap])
+    (loop ()
+      (let ([len (vec-len hp)])
+        (when (> len 0)
+          (vec-truncate! hp (if (> len 512) (- len 512) 0))
+          (time-slice-check!)
+          (recur))))))
+
 (define-fn (bv-topk-finish-build! [n : (Mut BvTopKState)] [ctx : (Mut BvExecCtx)] [nob : u64]) -> Unit #:inline always
   (set-field! n built #t)
   (set-field! ctx sort-count (+ (field ctx sort-count) 1))
@@ -4412,7 +4427,9 @@
             (set-field! n emit-pos (+ ep 1))
             (bv-ctx-buf-sub! ctx 1)
             (BV_RC_ROW))
-          (BV_RC_DONE)))))
+          (begin
+            (bv-topk-drop-entries! n)
+            (BV_RC_DONE))))))
 
 (define-fn (bv-union-all-next! [n : (Mut BvUnionAllState)]
                                [tx : (Mut TxState)]

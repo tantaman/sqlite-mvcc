@@ -110,7 +110,8 @@
          BVOP_EQ BVOP_NE BVOP_LT BVOP_LE BVOP_GT BVOP_GE BVOP_IS
          BVOP_JMP BVOP_JMP_IF_FALSE BVOP_AND_SC BVOP_AND_FIN BVOP_OR_SC BVOP_OR_FIN
          BVOP_DUP BVOP_POP
-         BVOP_LIKE BVOP_BETWEEN BVOP_IN_START BVOP_IN_CHECK BVOP_IN_END
+         BVOP_LIKE BVOP_BETWEEN BVOP_IN_START BVOP_IN_CHECK BVOP_IN_END BVOP_IN_SET
+         BV_SET_NEGATED BV_SET_NULL BV_SET_EXACT
          BVOP_FUNC
          BVOP_COL1_CMP_LIT BVOP_COL1_LIKE_LIT BVOP_COL1_MOD_EQ_LIT BVOP_COL1_MOD_LIT)
 
@@ -129,7 +130,7 @@
 (define-fn (BV_SLAB_SCRATCH) -> u8 2)
 (define-fn (BV_SLAB_ROW2)    -> u8 3)
 
-;; Dense bytecode opcodes (1..46; 0 reserved for "no op") so `(switch op ...)`
+;; Dense bytecode opcodes (1..47; 0 reserved for "no op") so `(switch op ...)`
 ;; lowers to a compact single-instruction LLVM jump table.
 (define-const OP_LIT              : u8 1)
 (define-const OP_COL1             : u8 2)
@@ -177,6 +178,13 @@
 (define-const OP_COL1_LIKE_LIT    : u8 44)
 (define-const OP_COL1_MOD_EQ_LIT  : u8 45)
 (define-const OP_COL1_MOD_LIT     : u8 46)
+(define-const OP_IN_SET           : u8 47)
+
+;; Flags of OP_IN_SET. An exact set is a yes-or-no question, as in EXISTS:
+;; a NULL probe is simply not a member.
+(define-const BV_SET_NEGATED : u8 1)
+(define-const BV_SET_NULL    : u8 2)
+(define-const BV_SET_EXACT   : u8 4)
 
 (define-fn (BVOP_LIT)          -> u8 OP_LIT)
 (define-fn (BVOP_COL1)         -> u8 OP_COL1)
@@ -224,6 +232,7 @@
 (define-fn (BVOP_COL1_LIKE_LIT)   -> u8 OP_COL1_LIKE_LIT)
 (define-fn (BVOP_COL1_MOD_EQ_LIT) -> u8 OP_COL1_MOD_EQ_LIT)
 (define-fn (BVOP_COL1_MOD_LIT)    -> u8 OP_COL1_MOD_LIT)
+(define-fn (BVOP_IN_SET)          -> u8 OP_IN_SET)
 
 (define-fn (BV_MAX_LEN) -> u64 100000000)
 
@@ -975,6 +984,33 @@
            (let ([v (bv-cell-apply-affinity! a na scratch s0 s1 s3)])
              (bv-cell-cmp v b coll s0 s1 scratch s3))]
           [else (bv-cell-cmp a b coll s0 s1 scratch s3)]))))
+
+;; Test a value against a sorted set of literals. Literal `at` holds the
+;; member count and the members follow it. They already have the affinity of
+;; the comparison, and a NULL member is only a flag.
+(define-fn (bv-in-set [x0 : BvCell] [aff : u8] [flags : u8] [coll : u8]
+                      [lits : (Ref (Slice BvCell n))] [n : u64] [at : u64]
+                      [scratch : (Mut Bytes)]
+                      [s0 : (Ref Bytes)] [s1 : (Ref Bytes)]
+                      [s3 : (Ref Bytes)]) -> BvCell
+  (let* ([no   (bv-cell-int (if (!= (bitand flags BV_SET_NEGATED) 0) 1 0))]
+         [yes  (bv-cell-int (if (!= (bitand flags BV_SET_NEGATED) 0) 0 1))]
+         [miss (if (!= (bitand flags BV_SET_NULL) 0) (bv-cell-null) no)]
+         [count : u64 (if (< at n) (zext u64 (field (slice-ref lits at) ival)) 0)])
+    (when (= count 0) (return miss))
+    (when (= (field x0 tag) 5)
+      (return (if (!= (bitand flags BV_SET_EXACT) 0) no (bv-cell-null))))
+    (let* ([x (if (bv-aff-needs-conv? x0 aff) (bv-cell-apply-affinity! x0 aff scratch s0 s1 s3) x0)]
+           [first (bv-min-u64 (+ at 1) n)]
+           [size (bv-min-u64 count (- n first))])
+      (loop ([lo : u64 first] [hi : u64 (+ first size)]) #:invariant (and (<= lo hi) (<= hi n))
+        (if (< lo hi)
+            (let* ([mid (+ lo (shr (- hi lo) 1))]
+                   [c (bv-cell-cmp x (slice-ref lits mid) coll s0 s1 scratch s3)])
+              (cond [(= c 0) yes]
+                    [(< c 0) (recur lo mid)]
+                    [else (recur (+ mid 1) hi)]))
+            miss)))))
 
 (define-fn (bv-exact-pk [c : BvCell]) -> StrictIntRes
   (when (= (field c tag) 1) (return (StrictIntRes #t (field c ival))))
@@ -2368,7 +2404,7 @@
           (slice-set! stk sp (bv-cell-null))))
     (if (< npc nops)
         (let ([nop (field (slice-ref code npc) op)])
-          (if (< nop 47)
+          (if (< nop 48)
               (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
               (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
         (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
@@ -2394,7 +2430,7 @@
           (slice-set! stk sp (bv-cell-null))))
     (if (< npc nops)
         (let ([nop (field (slice-ref code npc) op)])
-          (if (< nop 47)
+          (if (< nop 48)
               (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
               (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
         (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
@@ -2428,7 +2464,7 @@
         (when (< sp2 32) (slice-set! stk sp2 (bv-cell-null))))
     (if (< npc nops)
         (let ([nop (field (slice-ref code npc) op)])
-          (if (< nop 47)
+          (if (< nop 48)
               (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
               (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
         (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
@@ -2462,7 +2498,7 @@
         (when (< sp2 32) (slice-set! stk sp2 (bv-cell-null))))
     (if (< npc nops)
         (let ([nop (field (slice-ref code npc) op)])
-          (if (< nop 47)
+          (if (< nop 48)
               (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
               (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
         (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
@@ -2496,7 +2532,7 @@
         (when (< sp2 32) (slice-set! stk sp2 (bv-cell-null))))
     (if (< npc nops)
         (let ([nop (field (slice-ref code npc) op)])
-          (if (< nop 47)
+          (if (< nop 48)
               (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
               (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
         (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
@@ -2530,7 +2566,7 @@
         (when (< sp2 32) (slice-set! stk sp2 (bv-cell-null))))
     (if (< npc nops)
         (let ([nop (field (slice-ref code npc) op)])
-          (if (< nop 47)
+          (if (< nop 48)
               (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
               (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
         (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
@@ -2564,7 +2600,7 @@
         (when (< sp2 32) (slice-set! stk sp2 (bv-cell-null))))
     (if (< npc nops)
         (let ([nop (field (slice-ref code npc) op)])
-          (if (< nop 47)
+          (if (< nop 48)
               (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
               (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
         (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
@@ -2618,7 +2654,7 @@
         (when (< sp2 32) (slice-set! stk sp2 (bv-cell-null))))
     (if (< npc nops)
         (let ([nop (field (slice-ref code npc) op)])
-          (if (< nop 47)
+          (if (< nop 48)
               (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
               (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
         (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
@@ -2638,7 +2674,7 @@
          [nt  (bv-min-u64 (zext u64 (field ins imm)) nops)])
     (if (< nt nops)
         (let ([nop (field (slice-ref code nt) op)])
-          (if (< nop 47)
+          (if (< nop 48)
               (tail-dispatch BvVmOps nop nt sp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
               (begin (set-field! st err 1) (if (> sp 0) (slice-ref stk (- sp 1)) (bv-cell-null)))))
         (if (> sp 0) (slice-ref stk (- sp 1)) (bv-cell-null)))))
@@ -2664,7 +2700,7 @@
          [nt  (if ok (+! pc 1) (bv-min-u64 (zext u64 (field ins imm)) nops))])
     (if (< nt nops)
         (let ([nop (field (slice-ref code nt) op)])
-          (if (< nop 47)
+          (if (< nop 48)
               (tail-dispatch BvVmOps nop nt sp1 code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
               (begin (set-field! st err 1) (if (> sp1 0) (slice-ref stk (- sp1 1)) (bv-cell-null)))))
         (if (> sp1 0) (slice-ref stk (- sp1 1)) (bv-cell-null)))))
@@ -2695,7 +2731,7 @@
                       (+! pc 1))])
     (if (< nt nops)
         (let ([nop (field (slice-ref code nt) op)])
-          (if (< nop 47)
+          (if (< nop 48)
               (tail-dispatch BvVmOps nop nt sp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
               (begin (set-field! st err 1) (if (> sp 0) (slice-ref stk (- sp 1)) (bv-cell-null)))))
         (if (> sp 0) (slice-ref stk (- sp 1)) (bv-cell-null)))))
@@ -2731,7 +2767,7 @@
           (slice-set! stk sp2 (bv-cell-int r))))
     (if (< npc nops)
         (let ([nop (field (slice-ref code npc) op)])
-          (if (< nop 47)
+          (if (< nop 48)
               (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
               (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
         (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
@@ -2762,7 +2798,7 @@
                       (+! pc 1))])
     (if (< nt nops)
         (let ([nop (field (slice-ref code nt) op)])
-          (if (< nop 47)
+          (if (< nop 48)
               (tail-dispatch BvVmOps nop nt sp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
               (begin (set-field! st err 1) (if (> sp 0) (slice-ref stk (- sp 1)) (bv-cell-null)))))
         (if (> sp 0) (slice-ref stk (- sp 1)) (bv-cell-null)))))
@@ -2798,7 +2834,7 @@
           (slice-set! stk sp2 (bv-cell-int r))))
     (if (< npc nops)
         (let ([nop (field (slice-ref code npc) op)])
-          (if (< nop 47)
+          (if (< nop 48)
               (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
               (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
         (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
@@ -2823,7 +2859,7 @@
           (slice-set! stk sp (bv-cell-null))))
     (if (< npc nops)
         (let ([nop (field (slice-ref code npc) op)])
-          (if (< nop 47)
+          (if (< nop 48)
               (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
               (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
         (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
@@ -2843,7 +2879,7 @@
          [npc (+! pc 1)])
     (if (< npc nops)
         (let ([nop (field (slice-ref code npc) op)])
-          (if (< nop 47)
+          (if (< nop 48)
               (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
               (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
         (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
@@ -2873,7 +2909,7 @@
     (when (< base 32) (slice-set! stk base res))
     (if (and (< npc nops) (= (field st err) 0))
         (let ([nop (field (slice-ref code npc) op)])
-          (if (< nop 47)
+          (if (< nop 48)
               (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
               (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
         (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
@@ -2901,7 +2937,7 @@
     (when (< sp 32) (slice-set! stk sp res))
     (if (and (< npc nops) (= (field st err) 0))
         (let ([nop (field (slice-ref code npc) op)])
-          (if (< nop 47)
+          (if (< nop 48)
               (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
               (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
         (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
@@ -2938,7 +2974,7 @@
           (slice-set! stk sp (bv-cell-null))))
     (if (< npc nops)
         (let ([nop (field (slice-ref code npc) op)])
-          (if (< nop 47)
+          (if (< nop 48)
               (tail-dispatch BvVmOps nop npc nsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
               (begin (set-field! st err 1) (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
         (if (> nsp 0) (slice-ref stk (- nsp 1)) (bv-cell-null)))))
@@ -3221,18 +3257,25 @@
            (when (< sp2 32) (slice-set! stk sp2 res))
            (set! nsp (bv-sp-inc sp2)))]
 
+        [OP_IN_SET
+         (let* ([top (bv-sp-dec sp)]
+                [x   (if (> sp 0) (slice-ref stk top) (bv-cell-null))]
+                [res (with-view #:mut ([sc st -> scratch])
+                       (bv-in-set x a8 b8 c8 lit-arr nlits (zext u64 imm) sc r1-slab lslab r2-slab))])
+           (when (< top 32) (slice-set! stk top res)))]
+
         [else
          (set-field! st err 1)
          (set! npc nops)])
       (let ([fpc npc] [fsp (bv-min-u64 nsp 32)])
         (if (and (< fpc nops) (= (field st err) 0))
             (let ([nop (field (slice-ref code fpc) op)])
-              (if (< nop 47)
+              (if (< nop 48)
                   (tail-dispatch BvVmOps nop fpc fsp code nops lit-arr nlits c1 nc1 stk sn st lslab r1-slab r2-cells r2-slab rids)
                   (begin (set-field! st err 1) (if (> fsp 0) (slice-ref stk (- fsp 1)) (bv-cell-null)))))
             (if (> fsp 0) (slice-ref stk (- fsp 1)) (bv-cell-null)))))))
 
-;; 47-entry direct-threaded opcode table (indices 0..46 matching OP_* dense constants)
+;; 48-entry direct-threaded opcode table (indices 0..47 matching OP_* dense constants)
 (define-dispatch-table BvVmOps
   #:cc preserve-none
   (bv-op-slow           ;; 0:  invalid
@@ -3281,7 +3324,8 @@
    bv-op-col1-cmp-lit   ;; 43: OP_COL1_CMP_LIT
    bv-op-slow           ;; 44: OP_COL1_LIKE_LIT
    bv-op-slow           ;; 45: OP_COL1_MOD_EQ_LIT
-   bv-op-col1-mod-lit)) ;; 46: OP_COL1_MOD_LIT
+   bv-op-col1-mod-lit   ;; 46: OP_COL1_MOD_LIT
+   bv-op-slow))         ;; 47: OP_IN_SET
 
 (define-fn (bv-eval-vm! [prog : (Ref BvExprProg)]
                         [st : (Mut BvEvalState)]
@@ -3316,7 +3360,7 @@
         (if (or (= nops 0) (!= (field st err) 0))
             (bv-cell-null)
             (let ([op0 (field (slice-ref code 0) op)])
-              (if (< op0 47)
+              (if (< op0 48)
                   (let ([rids (BvRowids r1-rowid r2-rowid r1-has-rowid r2-has-rowid)])
                     (let-view ([(lit-arr nlits) (vec-slice lits)]
                                [(c1 nc1) (vec-slice r1-cells)])

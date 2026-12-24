@@ -105,13 +105,14 @@ Compared against Homebrew SQLite 3.54.1 on Apple M5 Pro (`make pgo PGO_LTO=full`
 
 | Workload | SQLite 3.54.1 | MVCC SQLite | Ratio |
 |:--|--:|--:|--:|
-| `speedtest1` `main` (30 tests, `--size 100`) | 1555 ms | 917 ms | 1.70× faster |
-| `speedtest1` `cte` (4 tests, `--size 100`) | 617 ms | 282 ms | 2.19× faster |
-| `speedtest1` `fp` (6 tests, `--size 100`) | 941 ms | 400 ms | 2.35× faster |
-| `speedtest1` `parsenumber` (4 tests, `--size 100`) | 31 ms | 12 ms | 2.58× faster |
-| 4 readers + 1 writer (`bakeoff` 620, reads/s) | 318,303 /s | 12,152,910 /s | 38.18× |
-| 4 readers + 1 writer (`bakeoff` 620, commits/s) | 41,301 /s | 133,234 /s | 3.23× |
-| 8-thread disjoint writers (`bakeoff` 630c) | 120,664 /s | 197,044 /s | 1.63× |
+| `speedtest1` `main` (30 tests, `--size 100`) | 1609 ms | 813 ms | 1.98× faster |
+| `speedtest1` `cte` (4 tests, `--size 100`) | 632 ms | 277 ms | 2.28× faster |
+| `speedtest1` `fp` (6 tests, `--size 100`) | 961 ms | 401 ms | 2.40× faster |
+| `speedtest1` `parsenumber` (4 tests, `--size 100`) | 32 ms | 7 ms | 4.57× faster |
+| 4T point lookups (`bakeoff` 600c) | 1,243,074 /s | 29,726,256 /s | 23.91× |
+| 4 readers + 1 writer (`bakeoff` 620, reads/s) | 321,106 /s | 29,476,318 /s | 91.80× |
+| 4 readers + 1 writer (`bakeoff` 620, commits/s) | 40,216 /s | 161,724 /s | 4.02× |
+| 8-thread disjoint writers (`bakeoff` 630c) | 123,077 /s | 206,318 /s | 1.68× |
 
 See [Benchmarks & Verification](../docs/sqlite/benchmarks.md) for full per-workload tables, methodology, 30,000-workload SQL differential fuzzing results, 2M-schedule SSI verification, and reproduction steps.
 

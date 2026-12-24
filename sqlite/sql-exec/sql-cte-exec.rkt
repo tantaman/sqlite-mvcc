@@ -18,6 +18,7 @@
          "../common/sql-text.rkt"
          "../common/sql-cell.rkt"
          "../sql-core/sql-results.rkt"
+         (only-in "../sql-core/sql-order.rkt" SqlCheckInterrupt)
          "../sql-core/sql-result-columns.rkt"
          "../sql-core/sql-tree.rkt"
          "../sql-core/sql-table.rkt"
@@ -37,10 +38,11 @@
          sql-cte-exec-body!
          sql-cte-exec-stmt!)
 
-(define-const CTE_OK       : i32 0)
-(define-const CTE_ERROR    : i32 1)
-(define-const CTE_NOMEM    : i32 7)
-(define-const CTE_CORRUPT  : i32 11)
+(define-const CTE_OK        : i32 0)
+(define-const CTE_ERROR     : i32 1)
+(define-const CTE_NOMEM     : i32 7)
+(define-const CTE_INTERRUPT : i32 9)
+(define-const CTE_CORRUPT   : i32 11)
 (define-const CTE_MEM_LIMIT : u64 1073741824) ;; 1 << 30 (1024 MiB)
 
 ;; Effects connecting pure 0-unsafe CTE/compound orchestration to the engine
@@ -371,15 +373,25 @@
                                         (set! rc CTE_CORRUPT)
                                         (when (and (= op COMP_UNION)
                                                    (> (with-view ([rs init-rows -> rows]) (vec-len rs)) 1))
+                                          (var [intr : bool #f])
                                           (let ([dok (with-view ([vs init-cols -> values])
                                                        (let-view ([(cs cn) (boxed-slice-view vs)])
-                                                         (sql-results-distinct! init-rows cs cn #t)))])
-                                            (unless dok (set! rc CTE_CORRUPT)))))]
+                                                         (handle (sql-results-distinct! init-rows cs cn #t)
+                                                           [(SqlCheckInterrupt)
+                                                            (let ([stop (perform CteCheckInterrupt)])
+                                                              (when stop (set! intr #t))
+                                                              stop)])))])
+                                            (unless dok (set! rc (if intr CTE_INTERRUPT CTE_CORRUPT))))))]
                                    [(or (= op COMP_INTERSECT) (= op COMP_EXCEPT))
+                                    (var [intr : bool #f])
                                     (let ([frc (with-view ([vs init-cols -> values])
                                                  (let-view ([(cs cn) (boxed-slice-view vs)])
-                                                   (sql-results-filter! init-rows prows cs cn (= op COMP_INTERSECT))))])
-                                      (when (< frc 0) (set! rc CTE_CORRUPT)))]
+                                                   (handle (sql-results-filter! init-rows prows cs cn (= op COMP_INTERSECT))
+                                                     [(SqlCheckInterrupt)
+                                                      (let ([stop (perform CteCheckInterrupt)])
+                                                        (when stop (set! intr #t))
+                                                        stop)])))])
+                                      (when (< frc 0) (set! rc (if intr CTE_INTERRUPT CTE_CORRUPT))))]
                                    [else
                                     (unless (sql-results-append! init-rows prows 0 #f)
                                       (set! rc CTE_CORRUPT))])))]))))))))))
@@ -626,7 +638,7 @@
                                  [ov-order : (Ref (Slice SqlTerm oon))] [oon : u64]
                                  [out-cols : (Mut SqlResultColumns)]
                                  [out-rows : (Mut SqlResultRows)]) -> i32
-  #:effects (CteSetError CteEvalLimitOffset CteExecCore CteSortCompound SqlCollate)
+  #:effects (CteSetError CteCheckInterrupt CteEvalLimitOffset CteExecCore CteSortCompound SqlCollate)
   (var [limit-applied : bool #f])
   (let ([ncores (with-view ([cs s -> cores]) (boxed-slice-len cs))])
     (when (= ncores 0) (return CTE_OK))
@@ -685,17 +697,29 @@
                  (unless (sql-results-append! out-rows rrows 0 #t)
                    (sql-columns-drop! out-cols) (sql-results-drop! out-rows) (return CTE_CORRUPT))
                  (when (and (= op COMP_UNION) (> (with-view ([rs out-rows -> rows]) (vec-len rs)) 1))
+                   (var [intr : bool #f])
                    (let ([dok (with-view ([vs out-cols -> values])
                                 (let-view ([(cs cn) (boxed-slice-view vs)])
-                                  (sql-results-distinct! out-rows cs cn #t)))])
+                                  (handle (sql-results-distinct! out-rows cs cn #t)
+                                    [(SqlCheckInterrupt)
+                                     (let ([stop (perform CteCheckInterrupt)])
+                                       (when stop (set! intr #t))
+                                       stop)])))])
                      (unless dok
-                       (sql-columns-drop! out-cols) (sql-results-drop! out-rows) (return CTE_CORRUPT))))]
+                       (sql-columns-drop! out-cols) (sql-results-drop! out-rows)
+                       (return (if intr CTE_INTERRUPT CTE_CORRUPT)))))]
                 [(or (= op COMP_INTERSECT) (= op COMP_EXCEPT))
+                 (var [intr : bool #f])
                  (let ([frc (with-view ([vs out-cols -> values])
                               (let-view ([(cs cn) (boxed-slice-view vs)])
-                                (sql-results-filter! out-rows rrows cs cn (= op COMP_INTERSECT))))])
+                                (handle (sql-results-filter! out-rows rrows cs cn (= op COMP_INTERSECT))
+                                  [(SqlCheckInterrupt)
+                                   (let ([stop (perform CteCheckInterrupt)])
+                                     (when stop (set! intr #t))
+                                     stop)])))])
                    (when (< frc 0)
-                     (sql-columns-drop! out-cols) (sql-results-drop! out-rows) (return CTE_CORRUPT))
+                     (sql-columns-drop! out-cols) (sql-results-drop! out-rows)
+                     (return (if intr CTE_INTERRUPT CTE_CORRUPT)))
                    (set! merged (= frc 1)))]
                 [else (void)]))
             ;; Check if merged rows already satisfy an ascending positional ORDER BY prefix
@@ -738,7 +762,7 @@
 (define-fn (sql-cte-exec-body! [s : (Ref SqlSelect)]
                                [out-cols : (Mut SqlResultColumns)]
                                [out-rows : (Mut SqlResultRows)]) -> i32
-  #:effects (CteSetError CteEvalLimitOffset CteExecCore CteSortCompound SqlCollate)
+  #:effects (CteSetError CteCheckInterrupt CteEvalLimitOffset CteExecCore CteSortCompound SqlCollate)
   (let ([emp (vec-new #:types (SqlTerm))])
     (let-view ([(ts tn) (vec-slice emp)])
       (cte-exec-body-inner! s #f ts tn out-cols out-rows))))

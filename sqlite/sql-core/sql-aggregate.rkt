@@ -38,6 +38,7 @@
   [column : i32] [length : bool] [step : u8] [fallback : SqlAggResult])
 (define-struct AggInputs #:layout c
   [cols : i32] [pk : i32] [mask : u64] [sources : (Vec AggSource)] [layouts : RecordLayouts]
+  [filter-layouts : RecordLayouts]
   [cells : (Vec BvCell)] [index : BvIdxMeta] [scratch : Bytes])
 
 ;; Steps that a number can take without the general accumulator.
@@ -72,6 +73,7 @@
                    (vec-new #:types (u64)) (vec-with-cap #:types (Accumulator) n)
                    (vec-new #:types (SqlRowSet)) (vec-new #:types (u32))
                    (AggInputs 0 -1 0 (vec-new #:types (AggSource)) (record-layouts-new)
+                              (record-layouts-new)
                               (vec-new #:types (BvCell)) (bv-idx-meta-empty) (bytes-empty))
                    0)))
 
@@ -651,6 +653,7 @@
               (or (!= (vec-len rows) 1) (!= n (vec-len accs)))))
     (return #f))
   (let ([plan (AggInputs cols pk 0 (vec-with-cap #:types (AggSource) n) (record-layouts-new)
+                         (record-layouts-new)
                          (vec-new #:types (BvCell)) (bv-idx-meta-empty) (bytes-empty))])
     (for-index ([i n])
       (let* ([dc (slice-ref direct i)] [length (<= dc -3)]

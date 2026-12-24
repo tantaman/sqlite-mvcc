@@ -22,6 +22,7 @@
  *            and Mid-Join Interleaving (7A..7C)
  *   Suite 8: Self-Contained C Oracle Differential Parity & Statement Reuse (8A..8D)
  *   Suite 9: Filtered Ordered Scans, Outer-Order Joins & Streaming DISTINCT (9A..9C)
+ *   Suite 10: WITH and Subqueries in Conditions (10A..10C)
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -5088,6 +5089,239 @@ cleanup:
 }
 
 /* =========================================================================
+ * Suite 10: WITH and Subqueries in Conditions
+ * ========================================================================= */
+
+/* What `r` holds: x may see a and b; y may see c, b (through c) and NULL. */
+#define RULE "WITH RECURSIVE r(u, g) AS (SELECT u, g FROM m UNION SELECT r.u, e.c FROM e, r WHERE r.g = e.p) "
+#define OVERFLOW "abs(-9223372036854775807 - 1)"
+
+typedef struct {
+    const char *name;
+    const char *sql;
+    int streams;
+    const char *want; /* the first column of every row, or the error */
+} RuleCase;
+
+static void rule_rows(sqlite3 *db, sqlite3_stmt *st, char *got, size_t cap) {
+    size_t n = 0;
+    int rc;
+    got[0] = '\0';
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW && n + 32 < cap) {
+        const char *v = (const char *)sqlite3_column_text(st, 0);
+        n += (size_t)snprintf(got + n, cap - n, "%s%s", n ? "," : "", v ? v : "NULL");
+    }
+    if (rc != SQLITE_DONE) snprintf(got, cap, "error: %s", sqlite3_errmsg(db));
+}
+
+static int s10a_shapes(sqlite3 *db) {
+    static const RuleCase cases[] = {
+        { "EXISTS over a common table", RULE "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM r WHERE u = 'x' AND g = t.g) ORDER BY id LIMIT 9", 1, "1,2,4" },
+        { "a common table of a common table", RULE ", q AS (SELECT g FROM r WHERE u = 'y') SELECT id FROM t WHERE EXISTS (SELECT 1 FROM q WHERE t.g = q.g)", 1, "2,5" },
+        { "NOT EXISTS keeps NULL", RULE "SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM r WHERE u = 'x' AND g = t.g) ORDER BY id LIMIT 9", 1, "3,5" },
+        { "OR", RULE "SELECT id FROM t WHERE n = 50 OR EXISTS (SELECT 1 FROM r WHERE u = 'x' AND g = t.g) ORDER BY id LIMIT 9", 1, "1,2,4,5" },
+        { "no link to the row", RULE "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM r WHERE u = 'z') OR id = 2 ORDER BY id LIMIT 9", 1, "2" },
+        { "IN", RULE "SELECT id FROM t WHERE g IN (SELECT g FROM r WHERE u = 'y') ORDER BY id LIMIT 9", 1, "2,5" },
+        { "NOT IN with a NULL", RULE "SELECT id FROM t WHERE g NOT IN (SELECT g FROM r WHERE u = 'y') ORDER BY id LIMIT 9", 1, "" },
+        { "a single value", RULE "SELECT id FROM t WHERE g = (SELECT MIN(g) FROM r WHERE u = 'x') ORDER BY id LIMIT 9", 1, "1,4" },
+        { "EXISTS over a table", "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM m WHERE m.u = 'x' AND m.g = t.g) ORDER BY n DESC LIMIT 2", 1, "4,2" },
+        { "the row's own rowid", "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t AS b WHERE b.n = t.rowid * 10 AND b.g = 'a') ORDER BY id LIMIT 9", 1, "1,4" },
+        { "the inner rowid", "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM m WHERE m.rowid = t.id AND m.u = 'y') ORDER BY id LIMIT 9", 1, "3,4" },
+        { "the outer column's collation", "SELECT id FROM nc WHERE EXISTS (SELECT 1 FROM m WHERE nc.g = m.g)", 1, "1" },
+        { "the inner column's collation", "SELECT id FROM nc WHERE EXISTS (SELECT 1 FROM m WHERE m.g = nc.g)", 1, "" },
+        { "text equal to a number", "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM nc WHERE nc.num = t.n)", 1, "1" },
+        { "in ON of a LEFT JOIN", RULE "SELECT t.id || ':' || coalesce(b.id, '-') FROM t LEFT JOIN t AS b ON b.id = t.id AND EXISTS (SELECT 1 FROM r WHERE u = 'x' AND g = b.g) ORDER BY t.id LIMIT 9", 1, "1:1,2:2,3:-,4:4,5:-" },
+        { "in WHERE of a join", RULE "SELECT t.id FROM t JOIN nc ON nc.id = t.id WHERE EXISTS (SELECT 1 FROM r WHERE u = 'x' AND g = t.g)", 1, "1,2" },
+        { "UNION ALL", RULE "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM r WHERE u = 'x' AND g = t.g) UNION ALL SELECT n FROM t WHERE EXISTS (SELECT 1 FROM r WHERE u = 'y' AND g = t.g)", 1, "1,2,4,20,50" },
+        { "a common table that nothing reads", "WITH z AS (SELECT " OVERFLOW ") SELECT id FROM t ORDER BY id LIMIT 2", 1, "1,2" },
+        /* These run in the general executor, which must not change the answer. */
+        { "a link through another table", RULE "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM r WHERE u = 'x' AND g = (SELECT b.g FROM t AS b WHERE b.id = t.id)) ORDER BY id LIMIT 9", 0, "1,2,4" },
+        { "a common table as the source", RULE "SELECT g FROM r WHERE u = 'x' ORDER BY g LIMIT 9", 0, "a,b" },
+        { "an outer rowid two levels up", "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t AS b WHERE b.id <= t.rowid AND EXISTS (SELECT 1 FROM m WHERE m.g = b.g AND m.u = 'y')) ORDER BY id LIMIT 9", 0, "5" },
+        { "an error that no row meets", RULE "SELECT id FROM t WHERE n > 0 OR EXISTS (SELECT 1 FROM r WHERE g = t.g AND " OVERFLOW " = 1) ORDER BY id LIMIT 9", 0, "1,2,3,4,5" },
+        { "an error that a row meets", RULE "SELECT id FROM t WHERE n > 10 OR EXISTS (SELECT 1 FROM r WHERE g = t.g AND " OVERFLOW " = 1) ORDER BY id LIMIT 9", 0, "error: integer overflow" },
+    };
+    int ok = 1;
+    sqlite3_stmt *st = NULL;
+    size_t count = sizeof(cases) / sizeof(cases[0]);
+    for (size_t i = 0; i < count; i++) {
+        char got[256];
+        CHECKF(sqlite3_prepare_v2(db, cases[i].sql, -1, &st, NULL) == SQLITE_OK, "10A prepare %s: %s",
+               cases[i].name, sqlite3_errmsg(db));
+        for (int run = 0; run < 2; run++) {
+            rule_rows(db, st, got, sizeof(got));
+            CHECKF(strcmp(got, cases[i].want) == 0, "10A %s, run %d: got \"%s\", want \"%s\"", cases[i].name,
+                   run, got, cases[i].want);
+            int engine = sqlite3_stmt_status(st, SQLITE_STMTSTATUS_ENGINE, 0);
+            CHECKF((engine == 2) == cases[i].streams, "10A %s: engine %d", cases[i].name, engine);
+            sqlite3_reset(st);
+        }
+        sqlite3_finalize(st);
+        st = NULL;
+    }
+    printf("    [PASS] 10A: %zu shapes: rows, and which executor ran them\n", count);
+cleanup:
+    if (st) sqlite3_finalize(st);
+    return ok;
+}
+
+/* The values of a subquery belong to one run of the statement. */
+static int s10b_rebind(sqlite3 *db) {
+    static const struct { const char *user, *change, *want; } runs[] = {
+        { "x", NULL, "5,4,2,1" },
+        { "y", NULL, "5,2" },
+        { "nobody", NULL, "" },
+        { "y", "INSERT INTO m VALUES ('y', 'a')", "5,4,2,1" },
+        { "y", "DELETE FROM m WHERE u = 'y'", "" },
+        { "x", "INSERT INTO t VALUES (6, 'b', 5)", "4,2,1,6" },
+    };
+    int ok = 1;
+    sqlite3_stmt *st = NULL;
+    CHECK(exec_sql_db(db, "INSERT INTO e VALUES ('b', 'c')") == SQLITE_OK, "10B let x see c");
+    CHECK(sqlite3_prepare_v2(db, RULE "SELECT id FROM t INDEXED BY t_n WHERE EXISTS (SELECT 1 FROM r WHERE u = ?1 AND g = t.g)"
+                             " ORDER BY n DESC, id DESC LIMIT ?2", -1, &st, NULL) == SQLITE_OK, "10B prepare");
+    for (size_t i = 0; i < sizeof(runs) / sizeof(runs[0]); i++) {
+        char got[256];
+        if (i == 5) CHECK(exec_sql_db(db, "DELETE FROM e WHERE p = 'b'") == SQLITE_OK, "10B hide c from x");
+        if (runs[i].change) CHECKF(exec_sql_db(db, runs[i].change) == SQLITE_OK, "10B change %zu", i);
+        sqlite3_bind_text(st, 1, runs[i].user, -1, SQLITE_STATIC);
+        sqlite3_bind_int(st, 2, 9);
+        rule_rows(db, st, got, sizeof(got));
+        CHECKF(strcmp(got, runs[i].want) == 0, "10B run %zu: got \"%s\", want \"%s\"", i, got, runs[i].want);
+        CHECKF(sqlite3_stmt_status(st, SQLITE_STMTSTATUS_ENGINE, 0) == 2, "10B run %zu streams", i);
+        CHECKF(sqlite3_stmt_status(st, SQLITE_STMTSTATUS_SORT, 1) == 0, "10B run %zu follows the index", i);
+        sqlite3_reset(st);
+    }
+    printf("    [PASS] 10B: new parameters and changed rows between runs, in index order\n");
+cleanup:
+    if (st) sqlite3_finalize(st);
+    return ok;
+}
+
+/* A scan that tests every row against a rule still lets others run. */
+static int s10c_yields(void) {
+    int ok = 1;
+    db_engine *eng = NULL;
+    db_worker *w = NULL;
+    db_conn *c = NULL;
+    db_stmt *st = NULL;
+    int in_tx = 0;
+
+    CHECK(db_engine_open(":memory:", SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_MEMORY, &eng) == DB_OK,
+          "10C engine");
+    w = db_worker_create(32);
+    CHECK(w != NULL, "10C worker");
+    CHECK(db_conn_open(eng, w, &c) == DB_OK, "10C connection");
+    CHECK(exec_sql_conn(c,
+        "CREATE TABLE job (id INTEGER PRIMARY KEY, brand TEXT);"
+        "CREATE TABLE sees (u TEXT, brand TEXT);"
+        "INSERT INTO sees VALUES ('x', 'b7'), ('y', 'b1');"
+        "INSERT INTO job WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000)"
+        " SELECT i, CASE WHEN i = 4900 THEN 'b7' ELSE 'b1' END FROM n;") == DB_OK, "10C rows");
+    CHECK(db_begin(c, DB_READ_ONLY) == DB_OK, "10C begin"); in_tx = 1;
+    CHECK(db_prepare(c, "WITH may(u, b) AS (SELECT u, brand FROM sees) SELECT id FROM job"
+                        " WHERE EXISTS (SELECT 1 FROM may WHERE u = 'x' AND b = job.brand) ORDER BY id LIMIT 50",
+                     -1, &st, NULL) == DB_OK, "10C prepare");
+    int rc, rows = 0, yields = 0;
+    int64_t id = 0;
+    while ((rc = db_step(st)) == DB_YIELD || rc == DB_ROW) {
+        if (rc == DB_YIELD) {
+            yields++;
+            (void)db_worker_run(w, 0);
+        } else {
+            rows++;
+            id = db_column_int64(st, 0);
+        }
+    }
+    CHECKF(rc == DB_DONE && rows == 1 && id == 4900, "10C rc=%d rows=%d id=%" PRId64, rc, rows, id);
+    CHECKF(yields >= 100, "10C must yield while it scans, got %d", yields);
+    printf("    [PASS] 10C: a scan under a rule yields (%d times in 5,000 rows)\n", yields);
+cleanup:
+    if (st) db_finalize(st);
+    if (in_tx) (void)db_commit(c);
+    if (c) db_conn_close(c);
+    if (w) db_worker_destroy(w);
+    if (eng) db_engine_close(eng);
+    db_engine_reclaim_epoch();
+    return ok;
+}
+
+static int s10d_large_cte_exists_and_in_affinity(sqlite3 *db) {
+    int ok = 1;
+    sqlite3_stmt *st = NULL;
+
+    /* Correlated EXISTS over a >4096-row CTE must not truncate or drop rows > 4096 */
+    CHECK(exec_sql_db(db,
+        "CREATE TABLE probe_v(x INTEGER PRIMARY KEY);"
+        "INSERT INTO probe_v VALUES (1), (4096), (4097), (5000), (5001);") == SQLITE_OK, "10D probe_v");
+    CHECK(sqlite3_prepare_v2(db,
+        "WITH RECURSIVE big(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM big WHERE n < 5000) "
+        "SELECT count(*) FROM probe_v v "
+        "WHERE EXISTS (SELECT 1 FROM big WHERE big.n = v.x)", -1, &st, NULL) == SQLITE_OK,
+        "10D prep >4096-row CTE EXISTS");
+    CHECK(sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int64(st, 0) == 4,
+          "10D >4096-row CTE EXISTS must match 1, 4096, 4097, 5000 (4 rows)");
+    sqlite3_finalize(st); st = NULL;
+
+    /* IN (SELECT ...) affinity & collation parity across hoisted, lazy-cached, and correlated paths (SQLite 3.51.0) */
+    CHECK(exec_sql_db(db,
+        "CREATE TABLE in_t(id INTEGER PRIMARY KEY, txt TEXT, num INTEGER);"
+        "INSERT INTO in_t VALUES (1, '10', 10), (2, '10.0', 20), (3, 'abc', 30);"
+        "CREATE TABLE in_rhs(id INTEGER PRIMARY KEY, s_nc TEXT COLLATE NOCASE, s_txt TEXT, n_int INTEGER);"
+        "INSERT INTO in_rhs VALUES (1, 'ABC', '10', 10);") == SQLITE_OK, "10D in_t/in_rhs");
+
+    /* LHS TEXT column ('10','10.0') IN (SELECT INTEGER column (10)) -> RHS INTEGER affinity matches BOTH '10' and '10.0' */
+    int64_t cnt = -1;
+    CHECK(query_i64_db(db, "SELECT count(*) FROM in_t WHERE txt IN (SELECT n_int FROM in_rhs);", &cnt) == SQLITE_OK
+          && cnt == 2, "10D txt_col IN (SELECT int_col) -> 2 ('10' and '10.0')");
+    /* LHS INTEGER expression (AFF_NONE) IN (SELECT TEXT expression AFF_NONE) -> no conversion -> 0 */
+    CHECK(query_i64_db(db, "SELECT count(*) FROM in_t WHERE (num + 0) IN (SELECT s_txt || '' FROM in_rhs);", &cnt) == SQLITE_OK
+          && cnt == 0, "10D (num+0) IN (SELECT text_expr) -> 0");
+    /* LHS INTEGER expression (AFF_NONE) IN (SELECT TEXT column '10') -> RHS TEXT affinity converts 10 -> '10' -> 1 */
+    CHECK(query_i64_db(db, "SELECT count(*) FROM in_t WHERE (num + 0) IN (SELECT s_txt FROM in_rhs);", &cnt) == SQLITE_OK
+          && cnt == 1, "10D (num+0) IN (SELECT text_col '10') -> 1");
+    /* LHS BINARY TEXT column ('abc') IN (SELECT NOCASE 'ABC') -> LHS strength 1 beats RHS -> 0 */
+    CHECK(query_i64_db(db, "SELECT count(*) FROM in_t WHERE txt IN (SELECT s_nc FROM in_rhs);", &cnt) == SQLITE_OK
+          && cnt == 0, "10D txt IN (SELECT nocase 'ABC') -> 0");
+    /* LHS expression (strength 0) IN (SELECT NOCASE 'ABC') -> RHS NOCASE applies across hoisted & lazy-cached -> 1 */
+    CHECK(query_i64_db(db, "SELECT count(*) FROM in_t WHERE (txt || '') IN (SELECT s_nc FROM in_rhs);", &cnt) == SQLITE_OK
+          && cnt == 1, "10D (txt||'') IN (SELECT nocase 'ABC') -> 1");
+    CHECK(query_i64_db(db, "SELECT count(*) FROM in_t WHERE CASE WHEN id > 0 THEN (txt || '') IN (SELECT s_nc FROM in_rhs) ELSE 0 END;", &cnt) == SQLITE_OK
+          && cnt == 1, "10D lazy-cached (txt||'') IN (SELECT nocase 'ABC') -> 1");
+    /* LHS has explicit COLLATE NOCASE -> applies -> 1 */
+    CHECK(query_i64_db(db, "SELECT count(*) FROM in_t WHERE txt COLLATE NOCASE IN (SELECT s_nc FROM in_rhs);", &cnt) == SQLITE_OK
+          && cnt == 1, "10D txt COLLATE NOCASE IN (SELECT nocase 'ABC') -> 1");
+
+    printf("    [PASS] 10D: >4096-row CTE correlated EXISTS & IN (SELECT ...) affinity/collation parity\n");
+cleanup:
+    if (st) sqlite3_finalize(st);
+    return ok;
+}
+
+static int suite_10_with_and_subqueries(void) {
+    int ok = 1;
+    sqlite3 *db = NULL;
+    CHECK(sqlite3_open(":memory:", &db) == SQLITE_OK, "10 open");
+    CHECK(exec_sql_db(db,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, n INT);"
+        "CREATE INDEX t_n ON t(n DESC, id DESC);"
+        "INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20), (3, NULL, 30), (4, 'a', 40), (5, 'c', 50);"
+        "CREATE TABLE m (u TEXT, g TEXT);"
+        "INSERT INTO m VALUES ('x', 'a'), ('x', 'b'), ('y', 'c'), ('y', NULL);"
+        "CREATE TABLE e (p TEXT, c TEXT);"
+        "INSERT INTO e VALUES ('c', 'b');"
+        "CREATE TABLE nc (id INTEGER PRIMARY KEY, g TEXT COLLATE NOCASE, num TEXT);"
+        "INSERT INTO nc VALUES (1, 'A', '10'), (2, 'Z', '10.0x');") == SQLITE_OK, "10 schema");
+    if (!s10a_shapes(db)) ok = 0;
+    if (!s10b_rebind(db)) ok = 0;
+    if (!s10c_yields()) ok = 0;
+    if (!s10d_large_cte_exists_and_in_affinity(db)) ok = 0;
+cleanup:
+    if (db) sqlite3_close(db);
+    return ok;
+}
+
+/* =========================================================================
  * Main Entrypoint
  * ========================================================================= */
 
@@ -5098,7 +5332,7 @@ typedef struct {
 } SuiteEntry;
 
 int main(int argc, char **argv) {
-    static const SuiteEntry suites[9] = {
+    static const SuiteEntry suites[10] = {
         { 1, "Suite 1: Single-Table Pull & Early-Exit Scan Parity (50k rows)", suite_1_single_table_pull },
         { 2, "Suite 2: Streaming Joins (PK_INLJ/IDX_INLJ/CROSS/LEFT/NATURAL/USING/HashJoin)", suite_2_streaming_joins },
         { 3, "Suite 3: UNION ALL Lazy Branch Streaming", suite_3_union_all_streaming },
@@ -5107,29 +5341,30 @@ int main(int argc, char **argv) {
         { 6, "Suite 6: On-Disk CoW Database & Page-Cache Eviction + Reopen", suite_6_ondisk_cow_eviction },
         { 7, "Suite 7: sqlite3_interrupt & Cooperative db_worker / DB_YIELD", suite_7_interrupt_and_yield },
         { 8, "Suite 8: Self-Contained C Oracle Differential Parity & Reuse", suite_8_oracle_differential_parity },
-        { 9, "Suite 9: Filtered Ordered Scans, Outer-Order Joins & Streaming DISTINCT", suite_9_ordered_filter_join_distinct }
+        { 9, "Suite 9: Filtered Ordered Scans, Outer-Order Joins & Streaming DISTINCT", suite_9_ordered_filter_join_distinct },
+        { 10, "Suite 10: WITH and Subqueries in Conditions", suite_10_with_and_subqueries }
     };
 
-    int run_mask[10] = { 0, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+    int run_mask[11] = { 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
     if (argc > 1) {
-        for (int i = 1; i <= 9; i++) run_mask[i] = 0;
+        for (int i = 1; i <= 10; i++) run_mask[i] = 0;
         for (int a = 1; a < argc; a++) {
             if (strcmp(argv[a], "--suite") == 0 && a + 1 < argc) {
                 int sid = atoi(argv[++a]);
-                if (sid >= 1 && sid <= 9) run_mask[sid] = 1;
+                if (sid >= 1 && sid <= 10) run_mask[sid] = 1;
             } else {
                 int sid = atoi(argv[a]);
-                if (sid >= 1 && sid <= 9) run_mask[sid] = 1;
+                if (sid >= 1 && sid <= 10) run_mask[sid] = 1;
             }
         }
     }
 
     printf("=== MVCC-Bedrock SQLite Volcano Streaming Engine Test Suite ===\n");
     int total_run = 0;
-    for (int i = 0; i < 9; i++) {
+    for (int i = 0; i < 10; i++) {
         if (!run_mask[suites[i].id]) continue;
         total_run++;
-        printf("\n[%d/9] %s\n", suites[i].id, suites[i].name);
+        printf("\n[%d/10] %s\n", suites[i].id, suites[i].name);
         if (suites[i].fn()) {
             g_suites_passed++;
             printf("  ==> PASS: %s\n", suites[i].name);

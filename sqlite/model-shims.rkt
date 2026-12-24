@@ -684,7 +684,8 @@
                  [else (loop (+ i 1))]))))))
 
    'sqlite_shm_update_reader
-   (lambda (handle slot snap-ver)
+   (lambda (handle raw-slot snap-ver)
+     (define slot (if (>= raw-slot 0) (bitwise-and raw-slot #x3fffffff) raw-slot))
      (define s (lookup-shm handle))
      (when (and s (>= slot 0) (< slot SHM-SLOTS))
        (call-with-semaphore (vshm-sema s)
@@ -732,7 +733,8 @@
                  [else (loop (+ i 1))]))))))
 
    'sqlite_shm_fast_unpin
-   (lambda (handle slot)
+   (lambda (handle raw-slot)
+     (define slot (if (>= raw-slot 0) (bitwise-and raw-slot #x3fffffff) raw-slot))
      (define s (lookup-shm handle))
      (when (and s (>= slot 0) (< slot SHM-SLOTS))
        (call-with-semaphore (vshm-sema s)

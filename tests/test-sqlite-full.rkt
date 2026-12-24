@@ -1236,8 +1236,8 @@ int main(void) {
         (unless (string=? (string-trim volc-out) "")
           (display volc-out)
           (unless (string-suffix? volc-out "\n") (newline)))
-        (check-true "test_volcano (9/9 Volcano streaming suites) PASSED"
-                    (and volc-ok (regexp-match? #rx"9/9 suites passed, 0 failed" volc-out))
+        (check-true "test_volcano (all Volcano streaming suites) PASSED"
+                    (and volc-ok (regexp-match? #px"([0-9]+)/\\1 suites passed, 0 failed" volc-out))
                     (format "out=~v err=~v" volc-out volc-err)))
 
       (define ext-bin (build-path repo-root "build" "test_sql_ext"))

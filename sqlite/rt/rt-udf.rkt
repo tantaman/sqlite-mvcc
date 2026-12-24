@@ -747,7 +747,8 @@
                        (if (= flags 0) (bitor RT_SQLITE_OPEN_READWRITE RT_SQLITE_OPEN_CREATE) flags))])
     (var [out-sdb : OptSharedDb (SdbNone)])
     (let ([rc (rt-sdb-open-object-custom-ex! prefix ops ops-ctx take-ownership cache-dir
-                                             cache-mb chunk-pages ref-kind ref-name out-sdb)])
+                                             cache-mb chunk-pages ref-kind ref-name
+                                             (!= (bitand use-flags RT_SQLITE_OPEN_CREATE) 0) out-sdb)])
       (when (!= rc RT_SQLITE_OK) (return (rt-sqlite-rc-to-db-rc rc)))
       (match out-sdb
         [(SdbNone) RT_DB_ERROR]

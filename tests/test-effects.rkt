@@ -390,6 +390,23 @@
                 (and (not ok?) (regexp-match? #rx"cannot call suspending function `helper`.*#:no-suspend" out))
                 out))
 
+  ;; A fiber that suspends with a lock held would block the next fiber on the
+  ;; same thread that wants the lock, and with it the thread.
+  (for ([body (in-list '("(let-view ([v (mutex-lock-view m)]) (fiber-park! (zext u64 (deref v))))"
+                         "(let-view ([(v tok) (mutex-lock-cond-view m)]) (helper))"
+                         "(mutex-with-lock m (lambda ([v : (Mut i64)]) (helper)))"))])
+    (let-values ([(ok? out)
+                  (compile-temp-module
+                   (string-append
+                    "#lang bedrock
+                    (require bedrock/std/sync bedrock/std/fiber)
+                    (define-fn (helper) -> i64 (perform SuspendWait 1))
+                    (define-fn (bad [m : (Ref (Mutex i64))]) -> i64 " body ")
+                    (export-c (bad_mutex) -> i64 (let ([m (mutex-new 3)]) (bad m)))"))])
+      (check-true (string-append "suspending while holding a mutex is rejected: " body)
+                  (and (not ok?) (regexp-match? #rx"epoch-pinned code may not suspend|may not suspend|no-suspend" out))
+                  out)))
+
   (let-values ([(ok? out)
                 (compile-temp-module
                  "#lang bedrock

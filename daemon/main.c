@@ -64,6 +64,7 @@ static void print_usage(FILE *fp, const char *prog) {
         "MVCC Guardrails & Limits:\n"
         "  --idle-tx-ms <N>                Auto-rollback idle interactive txns after N ms (default: 30000)\n"
         "  --stmt-timeout-ms <N>           Interrupt runaway statements after N ms (default: 30000)\n"
+        "  --time-slice-us <N>             Let other databases' statements run after N us (default: 1000, 0 = never)\n"
         "  --max-snapshot-lag <N>          Abort txns older than N commits (default: 0 = unlimited)\n"
         "  --max-conns <N>                 Max concurrent client connections (default: 1024)\n"
         "  --max-sessions <N>              Max concurrent interactive sessions (default: 1024)\n"
@@ -115,14 +116,14 @@ static bool parse_u64_arg(const char *s, uint64_t *out) {
 static void derive_baton_secret(const char *s, uint8_t out[32], size_t *out_len) {
     size_t len = strlen(s);
     memset(out, 0, 32);
-    if (len <= 32) {
+    if (len == 0) {
+        *out_len = 0;
+    } else if (len <= 32) {
         memcpy(out, s, len);
-        *out_len = len > 0 ? len : 0;
+        *out_len = len;
     } else {
-        /* Fold longer secret deterministically into 32 bytes */
-        for (size_t i = 0; i < len; i++) {
-            out[i % 32] ^= (uint8_t)s[i];
-        }
+        /* Hash longer secret via SHA-256 into a 32-byte signing key */
+        daemon_br_sha256((const uint8_t *)s, (uint64_t)len, out, 32);
         *out_len = 32;
     }
 }
@@ -333,6 +334,8 @@ int main(int argc, char **argv) {
             if (!parse_u64_arg(argv[++i], &cfg.max_response_bytes)) { fprintf(stderr, "Error: invalid --max-response-bytes\n"); return 2; }
         } else if (strcmp(arg, "--checkpoint-interval-ms") == 0 && i + 1 < argc) {
             if (!parse_u64_arg(argv[++i], &cfg.checkpoint_interval_ms)) { fprintf(stderr, "Error: invalid --checkpoint-interval-ms\n"); return 2; }
+        } else if (strcmp(arg, "--time-slice-us") == 0 && i + 1 < argc) {
+            if (!parse_u64_arg(argv[++i], &cfg.time_slice_us)) { fprintf(stderr, "Error: invalid --time-slice-us\n"); return 2; }
         } else if (strcmp(arg, "--sweep-interval-ms") == 0 && i + 1 < argc) {
             if (!parse_u64_arg(argv[++i], &cfg.sweep_interval_ms)) { fprintf(stderr, "Error: invalid --sweep-interval-ms\n"); return 2; }
         } else if (strcmp(arg, "--auth-token") == 0 && i + 1 < argc) {

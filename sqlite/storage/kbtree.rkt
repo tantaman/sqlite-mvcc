@@ -34,6 +34,7 @@
 ;;     with O(1) unchanged-subtree skipping.
 
 (require bedrock/std/vec
+         (only-in "time-slice.rkt" time-slice-tick!)
          "../common/bytes.rkt"
          "../format/cow-format.rkt"
          "page-cache.rkt")
@@ -4634,6 +4635,7 @@
              (let ([out (vec-with-cap #:types (KLevelItem) (+ (shr n 4) 2))])
                (loop ([pos : u64 0]) #:invariant (<= pos n)
                  (when (< pos n)
+                   (time-slice-tick!)
                    (let* ([take (kbulk-leaf-take-packed its n pos)]
                           [kcap (loop ([j : u64 0] [acc : u64 0]) #:invariant (<= j take)
                                   (if (< j take)
@@ -4706,6 +4708,7 @@
       (with-view #:mut ([dvrs dst -> vers])    (array-set! dvrs di ver)))))
 
 (define-fn (kmerge-seal! [st : (Mut KMergeState)]) -> Unit
+  (time-slice-tick!)
   (let ([lf (replace-field! st tail (kleaf-empty))])
     (when (> (field lf count) 0)
       (set-field! lf max-ver (field st ver))
@@ -4862,6 +4865,7 @@
              (let ([out (vec-with-cap #:types (KLevelItem) (+ (shr n 4) 2))])
                (loop ([pos : u64 0]) #:invariant (<= pos n)
                  (when (< pos n)
+                   (time-slice-tick!)
                    (let* ([take (kbulk-leaf-take-packed-kv its n pos)]
                           [kcap (loop ([j : u64 0] [acc : u64 0]) #:invariant (<= j take)
                                   (if (< j take)

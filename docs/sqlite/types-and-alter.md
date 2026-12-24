@@ -76,6 +76,7 @@ All rich types enforce type validation on both normal and `STRICT` tables (retur
 - **Functions & casts:**
   - `CAST(x AS JSON)` and `CAST(x AS JSONB)`.
   - All standard JSON1 functions (`json`, `json_valid` including `json_valid(x, 4)` for JSONB, `json_type`, `json_extract`, `json_object`, `json_array`, `json_array_length`, `json_set`, `json_insert`, `json_replace`, `json_remove`, `json_quote`, `json_patch`) accept `JSONB` inputs and embed `JSON`/`JSONB`/`BOOLEAN`/`UUID`/`ENUM`/`ARRAY` values without double-escaping.
+  - `json_each(x)` as a table: one row for each element of an array or object, or for a single value, with `key`, `value`, `type`, `atom`, `id`, `parent`, `fullkey` and `path`. `WHERE id IN (SELECT value FROM json_each(?))` reads the list once. It takes no path as a second argument, and in a join its argument cannot name a column of the other table (`FROM t, json_each(t.doc)`); a subquery can (`(SELECT count(*) FROM json_each(t.doc))`). There is no `json_tree`.
   - Binary JSONB functions: `jsonb(x)`, `jsonb_array(...)`, `jsonb_object(...)`, `jsonb_extract(x, path...)`, `jsonb_set(...)`, `jsonb_insert(...)`, `jsonb_replace(...)`, `jsonb_remove(...)`, `jsonb_patch(a, b)`, `jsonb_contains(a, b)`, `jsonb_has_key(doc, key)`.
 
 ### `ENUM`

@@ -7,7 +7,7 @@
 (require bedrock/std/vec "../common/bytes.rkt" "../format/key-codec.rkt" "../storage/mvcc.rkt" "../runtime/volcano-expr.rkt" "../runtime/sql-sets.rkt"
          "sql-write-scan.rkt" (only-in "../sql-core/sql-plan-meta.rkt" SqlIndexColumn)
          (only-in "../format/cow-format.rkt" COW_IDX_FLAG_WITHOUT_ROWID_SEC)
-         (only-in "../sql-core/sql-order.rkt" SqlOrder sql-order-new sql-order-rule! sql-order!)
+         (only-in "../sql-core/sql-order.rkt" SqlOrder SqlCheckInterrupt sql-order-new sql-order-rule! sql-order!)
          (only-in "../runtime/sql-rows.rkt" SqlCollate sql-row-compare)
          (only-in "sql-write-bulk.rkt" WriteInterrupted))
 
@@ -74,8 +74,9 @@
   (with-arena (arena)
     (let ([buf (arena-alloc-slice arena n (zext u64 0))])
       (let-view #:mut ([ids (in-deref buf)])
-        (if (not (sql-order! order ids n))
-            -11
+        (if (not (handle (sql-order! order ids n)
+                   [(SqlCheckInterrupt) (perform WriteInterrupted)]))
+            (if (perform WriteInterrupted) -9 -11)
             (with-view ([rs order -> rules] [vs order -> values cells] [slab order -> values slab])
               (let-view ([(rules cols) (vec-slice rs)] [(keys len) (vec-slice vs)])
                 (loop ([i : u64 1]) #:invariant (> i 0)

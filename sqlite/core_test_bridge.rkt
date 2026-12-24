@@ -85,7 +85,6 @@
          "sql-core/sql-plan-expr.rkt"
          "sql-plan/sql-plan-source.rkt"
          "sql-plan/sql-plan-predicate.rkt"
-         "sql-plan/sql-plan-terms.rkt"
          "sql-plan/sql-plan-index.rkt"
          "sql-plan/sql-plan-probe.rkt"
          "sql-plan/sql-plan-or.rkt"
@@ -362,7 +361,8 @@
 (export-c (mvcc_groups_finish [g : (Mut SqlGroups)] [s : (Mut SqlAggregates)]
                                [limit : i64] [offset : i64]) -> bool
   (handle (sql-groups-finish! g s limit offset)
-    [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]))
+    [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]
+    [(SqlCheckInterrupt) #f]))
 
 (export-c (mvcc_groups_at [g : (Ref SqlGroups)] [pos : u64] [emitted : u64]) -> u64
   (sql-groups-at g pos emitted))
@@ -1640,24 +1640,28 @@
                                  [cols : (Ref (Slice SqlResultColumn n))] [n : u64]
                                  [keep-last : bool]) -> bool
   (handle (sql-results-distinct! s cols n keep-last)
-    [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]))
+    [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]
+    [(SqlCheckInterrupt) #f]))
 
 (export-c (mvcc_results_ordered_distinct [s : (Mut SqlResultRows)]
                                          [cols : (Ref (Slice SqlResultColumn n))] [n : u64]
                                          [order : (Mut SqlOrder)]) -> bool
   (handle (sql-results-ordered-distinct! s cols n order)
-    [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]))
+    [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]
+    [(SqlCheckInterrupt) #f]))
 
 (export-c (mvcc_results_filter [dst : (Mut SqlResultRows)] [src : (Ref SqlResultRows)]
                                [cols : (Ref (Slice SqlResultColumn n))] [n : u64]
                                [keep-found : bool]) -> i32
   (handle (sql-results-filter! dst src cols n keep-found)
-    [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]))
+    [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]
+    [(SqlCheckInterrupt) #f]))
 
 (export-c (mvcc_results_sort [s : (Mut SqlResultRows)] [input : (Box SqlOrder)]) -> bool
   (let-view ([order (box-deref input)])
     (handle (sql-results-sort! s order)
-      [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)])))
+      [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]
+      [(SqlCheckInterrupt) #f])))
 
 (export-c (mvcc_order_new [rows : u64] [cols : u64]) -> (Box SqlOrder)
   (box-new (sql-order-new rows cols)))
@@ -1693,7 +1697,8 @@
 (export-c (mvcc_order_moves [input : (Box SqlOrder)] [n : u64]) -> (Box SqlOrderMoves)
   (let-view ([s (box-deref input)])
     (box-new (handle (sql-order-moves s n)
-               [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]))))
+               [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]
+               [(SqlCheckInterrupt) #f]))))
 
 (export-c (mvcc_order_source [s : (Ref SqlOrderMoves)] [index : u64]) -> u64
   (sql-order-source s index))
@@ -1706,13 +1711,15 @@
 (export-c (mvcc_order_finish [input : (Box SqlOrder)] [out : (Mut (Slice u64 n))] [n : u64]) -> bool
   (let-view ([s (box-deref input)])
     (handle (sql-order! s out n)
-      [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)])))
+      [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]
+      [(SqlCheckInterrupt) #f])))
 
 (export-c (mvcc_window_order [input : (Box SqlOrder)] [ok : bool] [np : u64]
                              [rows : (Mut (Slice SqlWindowRow n))] [n : u64]) -> bool
   (let-view ([s (box-deref input)])
     (and ok (handle (sql-window-order! s np rows n)
-              [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]))))
+              [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]
+              [(SqlCheckInterrupt) #f]))))
 
 (export-c (mvcc_win_new [aggs : u64] [wins : u64]) -> (Box SqlWindows)
   (box-new (sql-windows-new aggs wins)))
@@ -1730,7 +1737,8 @@
                           [ok : bool] [np : u64]) -> bool
   (let-view ([order (box-deref input)])
     (and ok (handle (sql-windows-order! s order np)
-              [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]))))
+              [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]
+              [(SqlCheckInterrupt) #f]))))
 
 (export-c (mvcc_win_sequence [s : (Mut SqlWindows)] [n : u64]) -> bool
   (sql-windows-sequence! s n))
@@ -1998,7 +2006,8 @@
     (with-view ([values set -> values] [rules set -> rules])
       (and (= n (field set count))
            (handle (sql-order-project! s values (vec-len rules) indices cols out n)
-             [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)])))))
+             [(SqlCollate a ao an b bo bn coll) (custom-collate a ao an b bo bn coll)]
+             [(SqlCheckInterrupt) #f])))))
 
 (export-c (mvcc_rowset_free [s : (Box SqlRowSet)]) -> Unit (void))
 

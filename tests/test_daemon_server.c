@@ -369,6 +369,62 @@ static void test_auth_and_security(void) {
           && r.status == 200, "Admin token /checkpoint 200");
     http_resp_free(&r);
 
+    /* Branches as SQL: the same roles as the HTTP routes, and nobody moves an engine that others share */
+    static const struct { const char *tok; const char *sql; int status; } branch_sql[] = {
+        {"tok-rw-222",    "CREATE BRANCH b1", 200},
+        {"tok-rw-222",    "create branch b2", 200},
+        {"tok-rw-222",    "CREATE SNAPSHOT s1", 200},
+        {"tok-rw-222",    "USE BRANCH b1", 403},
+        {"tok-admin-333", "use branch b1", 403},
+        {"tok-rw-222",    "DROP BRANCH b1", 403},
+        {"tok-rw-222",    "drop snapshot s1", 403},
+        {"tok-rw-222",    "RESET BRANCH main TO b1", 403},
+        {"tok-rw-222",    "PROMOTE BRANCH b1 TO main FORCE", 403},
+        {"tok-rw-222",    "PRAGMA branch_sweep(0)", 403},
+        {"tok-ro-111",    "CREATE BRANCH b3", 403},
+        {"tok-ro-111",    "DROP BRANCH b1", 403},
+        {"tok-rw-222",    "SELECT count(*) FROM t AS OF BRANCH b1", 200},
+        {"tok-rw-222",    "MERGE BRANCH b1", 403},
+        {"tok-admin-333", "MERGE BRANCH b1", 200},
+        {"tok-admin-333", "RESET BRANCH main TO b1", 200},
+        {"tok-admin-333", "PROMOTE BRANCH b1 TO main FORCE", 200},
+        {"tok-admin-333", "DROP BRANCH b1", 200},
+        {"tok-admin-333", "DROP SNAPSHOT s1", 200},
+        /* Authorizer hardening: ANALYZE, database_list, RW pragma allowlist, compound SQL DSQL_AUTH */
+        {"tok-ro-111",    "ANALYZE", 403},
+        {"tok-rw-222",    "ANALYZE", 200},
+        {"tok-ro-111",    "PRAGMA database_list", 403},
+        {"tok-rw-222",    "PRAGMA database_list", 403},
+        {"tok-admin-333", "PRAGMA database_list", 200},
+        {"tok-rw-222",    "PRAGMA foreign_keys = ON", 200},
+        {"tok-rw-222",    "PRAGMA busy_timeout = 100", 200},
+        {"tok-rw-222",    "PRAGMA user_version = 7", 200},
+        {"tok-rw-222",    "PRAGMA journal_mode", 200},
+        {"tok-rw-222",    "PRAGMA wal_checkpoint", 403},
+        {"tok-rw-222",    "PRAGMA synchronous = OFF", 403},
+        {"tok-rw-222",    "PRAGMA cache_size = 10", 403},
+        {"tok-rw-222",    "PRAGMA shrink_memory", 403},
+        {"tok-rw-222",    "PRAGMA sync_ms = 100", 403},
+        {"tok-rw-222",    "PRAGMA max_stale_ms = 100", 403},
+        {"tok-rw-222",    "PRAGMA journal_mode = WAL", 403},
+        {"tok-rw-222",    "PRAGMA page_size = 4096", 403},
+        {"tok-admin-333", "PRAGMA wal_checkpoint", 200},
+        {"tok-admin-333", "PRAGMA shrink_memory", 200},
+        {"tok-rw-222",    "SELECT 1; ATTACH DATABASE '/tmp/escape2.db' AS x", 403},
+        {"tok-rw-222",    "SELECT 1; PRAGMA synchronous = OFF", 403},
+        {"tok-ro-111",    "SELECT 1; ANALYZE", 403},
+        {"tok-ro-111",    "SELECT 1; VACUUM", 403},
+    };
+    for (size_t i = 0; i < sizeof(branch_sql) / sizeof(branch_sql[0]); i++) {
+        char body[256], what[256];
+        snprintf(body, sizeof(body), "{\"sql\":\"%s\"}", branch_sql[i].sql);
+        int ok = http_req(port, "POST", "/v1/dbs/default/execute", branch_sql[i].tok, body, &r) == 0;
+        snprintf(what, sizeof(what), "%s: %s gives %d (it was %d %.80s)", branch_sql[i].tok, branch_sql[i].sql,
+                 branch_sql[i].status, r.status, r.body ? r.body : "");
+        CHECK(ok && r.status == branch_sql[i].status, what);
+        http_resp_free(&r);
+    }
+
     /* Path traversal & unknown DB */
     CHECK(http_req(port, "POST", "/v1/dbs/..%2fetc/execute", "tok-admin-333",
                    "{\"sql\":\"SELECT 1\"}", &r) == 0 && r.status == 400,
@@ -1886,6 +1942,15 @@ static void test_real_http_s3_and_cache(void) {
           && r.status == 200 && r.body && strstr(r.body, "\"row_insert\"") != NULL,
           "real HTTP S3 structural diff main->staging");
     http_resp_free(&r);
+    /* PRAGMA database_list must redact S3 query secrets (access_key/secret_key) */
+    CHECK(http_req(port, "POST", "/v1/dbs/billing/execute", NULL,
+                   "{\"sql\":\"PRAGMA database_list\"}", &r) == 0
+          && r.status == 200 && r.body
+          && strstr(r.body, "s3://testbkt/prod/billing") != NULL
+          && strstr(r.body, "secret_key") == NULL
+          && strstr(r.body, "access_key") == NULL,
+          "PRAGMA database_list redacts S3 query secrets");
+    http_resp_free(&r);
 
     daemon_http_server_stop(srv);
     daemon_http_server_destroy(srv);
@@ -2055,6 +2120,241 @@ static void test_rich_types_over_http(void) {
     daemon_core_destroy(core);
 }
 
+/* =========================================================================
+ * Test 13: Multi-Tenant Operational Hazards (Hard Cap, Idle Eviction, S3 RO/No-Create, Mid-Stream Limit, SHA-256)
+ * ========================================================================= */
+
+static void test_multitenant_hazards(void) {
+    printf("--- [13/13] Multi-tenant hazards: max_open_engines 503 cap, idle eviction w/ ckpt, S3 RO/no-auto-create, mid-stream limit, SHA-256 ---\n");
+    char dir[128];
+    snprintf(dir, sizeof(dir), "/tmp/mvccd_mt_haz_%d", (int)getpid());
+    mkdir(dir, 0755);
+
+    /* 13a. SHA-256 key derivation helper (`daemon_br_sha256`) matches standard SHA-256("abc") */
+    {
+        static const uint8_t expect_abc[32] = {
+            0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,
+            0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad
+        };
+        uint8_t digest[32] = {0};
+        daemon_br_sha256((const uint8_t *)"abc", 3, digest, 32);
+        CHECK(memcmp(digest, expect_abc, 32) == 0, "daemon_br_sha256 matches SHA-256('abc')");
+    }
+
+    /* 13b. max_open_engines hard cap returns 503 MAX_OPEN_ENGINES when all engines are pinned */
+    {
+        DaemonConfig cfg;
+        daemon_config_init_defaults(&cfg);
+        cfg.storage_mode = DAEMON_STORAGE_DATA_DIR;
+        snprintf(cfg.data_dir, sizeof(cfg.data_dir), "%s", dir);
+        snprintf(cfg.listen_addr, sizeof(cfg.listen_addr), "127.0.0.1:0");
+        cfg.num_workers = 1;
+        cfg.max_open_engines = 2;
+        cfg.quiet = true;
+
+        DaemonCore *core = daemon_core_create(&cfg);
+        char err[256] = {0};
+        DaemonHttpServer *srv = daemon_http_server_create(core, err, sizeof(err));
+        daemon_http_server_start(srv);
+        uint16_t port = daemon_http_server_bound_port(srv);
+
+        HttpResp r;
+        char b1[128] = {0}, b2[128] = {0};
+        CHECK(http_req(port, "POST", "/v1/dbs/cap1/execute", NULL,
+                       "{\"begin\":\"read_write\",\"sql\":\"CREATE TABLE t(x INT)\"}", &r) == 0
+              && r.status == 200 && extract_json_str_field(r.body, "baton", b1, sizeof(b1)),
+              "pin open engine cap1");
+        http_resp_free(&r);
+        CHECK(http_req(port, "POST", "/v1/dbs/cap2/execute", NULL,
+                       "{\"begin\":\"read_write\",\"sql\":\"CREATE TABLE t(x INT)\"}", &r) == 0
+              && r.status == 200 && extract_json_str_field(r.body, "baton", b2, sizeof(b2)),
+              "pin open engine cap2");
+        http_resp_free(&r);
+
+        /* Both open engines have active sessions -> 3rd DB must be rejected with 503 MAX_OPEN_ENGINES */
+        CHECK(http_req(port, "POST", "/v1/dbs/cap3/execute", NULL,
+                       "{\"sql\":\"SELECT 1\"}", &r) == 0
+              && r.status == 503 && r.body && strstr(r.body, "MAX_OPEN_ENGINES") != NULL,
+              "max_open_engines hard cap returns 503 MAX_OPEN_ENGINES when all engines busy");
+        http_resp_free(&r);
+        CHECK(daemon_core_metric_get(core, DAEMON_METRIC_ENGINES_OPEN) == 2,
+              "engines_open stayed strictly at max_open_engines=2");
+
+        /* Release cap1 session -> cap3 can now evict cap1 and succeed (200) */
+        char close_req[256];
+        snprintf(close_req, sizeof(close_req), "{\"baton\":\"%s\",\"commit\":true}", b1);
+        CHECK(http_req(port, "POST", "/v1/dbs/cap1/execute", NULL, close_req, &r) == 0 && r.status == 200,
+              "commit cap1 session");
+        http_resp_free(&r);
+        CHECK(http_req(port, "POST", "/v1/dbs/cap3/execute", NULL,
+                       "{\"sql\":\"SELECT 42\"}", &r) == 0 && r.status == 200,
+              "cap3 succeeds after cap1 became idle and evictable");
+        http_resp_free(&r);
+        snprintf(close_req, sizeof(close_req), "{\"baton\":\"%s\",\"commit\":true}", b2);
+        CHECK(http_req(port, "POST", "/v1/dbs/cap2/execute", NULL, close_req, &r) == 0 && r.status == 200,
+              "commit cap2 session");
+        http_resp_free(&r);
+
+        daemon_http_server_stop(srv);
+        daemon_http_server_destroy(srv);
+        daemon_core_destroy(core);
+    }
+
+    /* 13c. --engine-idle-ms eviction STILL works when --checkpoint-interval-ms is active */
+    {
+        DaemonConfig cfg;
+        daemon_config_init_defaults(&cfg);
+        cfg.storage_mode = DAEMON_STORAGE_DATA_DIR;
+        snprintf(cfg.data_dir, sizeof(cfg.data_dir), "%s", dir);
+        snprintf(cfg.listen_addr, sizeof(cfg.listen_addr), "127.0.0.1:0");
+        cfg.num_workers = 1;
+        cfg.engine_idle_ms = 160;
+        cfg.checkpoint_interval_ms = 70;
+        cfg.quiet = true;
+
+        DaemonCore *core = daemon_core_create(&cfg);
+        char err[256] = {0};
+        DaemonHttpServer *srv = daemon_http_server_create(core, err, sizeof(err));
+        daemon_http_server_start(srv);
+        uint16_t port = daemon_http_server_bound_port(srv);
+
+        HttpResp r;
+        CHECK(http_req(port, "POST", "/v1/dbs/idle_evict/execute", NULL,
+                       "{\"sql\":\"CREATE TABLE t(x INT); INSERT INTO t VALUES (1)\"}", &r) == 0
+              && r.status == 200, "seed idle_evict db");
+        http_resp_free(&r);
+        CHECK(daemon_core_metric_get(core, DAEMON_METRIC_ENGINES_OPEN) == 1, "idle_evict open");
+
+        /* Wait for multiple checkpoint ticks (> engine_idle_ms): maintenance must NOT touch last_used_ms */
+        for (int wait = 0; wait < 20; wait++) {
+            if (daemon_core_metric_get(core, DAEMON_METRIC_ENGINES_OPEN) == 0) break;
+            usleep(50 * 1000);
+        }
+        CHECK(daemon_core_metric_get(core, DAEMON_METRIC_ENGINES_OPEN) == 0,
+              "idle engine evicted despite active checkpoint_interval_ms");
+        CHECK(daemon_core_metric_get(core, DAEMON_METRIC_ENGINES_EVICTED) >= 1,
+              "engines_evicted incremented for idle engine");
+
+        daemon_http_server_stop(srv);
+        daemon_http_server_destroy(srv);
+        daemon_core_destroy(core);
+    }
+
+    /* 13d. --s3 mode honors readonly-req? and --no-auto-create */
+    {
+        char bkt[128];
+        snprintf(bkt, sizeof(bkt), "mem://daemon_s3_nocreate_%d/ns", (int)getpid());
+        DaemonConfig cfg;
+        daemon_config_init_defaults(&cfg);
+        cfg.storage_mode = DAEMON_STORAGE_S3_PREFIX;
+        snprintf(cfg.s3_base_uri, sizeof(cfg.s3_base_uri), "%s", bkt);
+        snprintf(cfg.listen_addr, sizeof(cfg.listen_addr), "127.0.0.1:0");
+        snprintf(cfg.ro_token, sizeof(cfg.ro_token), "ro");
+        snprintf(cfg.auth_token, sizeof(cfg.auth_token), "rw");
+        cfg.auto_create_dbs = true;
+        cfg.num_workers = 2;
+        cfg.quiet = true;
+
+        DaemonCore *core = daemon_core_create(&cfg);
+        char err[256] = {0};
+        DaemonHttpServer *srv = daemon_http_server_create(core, err, sizeof(err));
+        daemon_http_server_start(srv);
+        uint16_t port = daemon_http_server_bound_port(srv);
+
+        HttpResp r;
+        /* RO token on nonexistent S3 DB must return 404 and NOT auto-create it */
+        CHECK(http_req(port, "POST", "/v1/dbs/ghost_s3/execute", "ro",
+                       "{\"sql\":\"SELECT 1\"}", &r) == 0 && r.status == 404,
+              "S3 RO request to nonexistent DB returns 404");
+        http_resp_free(&r);
+        CHECK(http_req(port, "POST", "/v1/dbs/ghost_s3/execute", "ro",
+                       "{\"sql\":\"SELECT 1\"}", &r) == 0 && r.status == 404,
+              "S3 RO request did not auto-create ghost_s3");
+        http_resp_free(&r);
+
+        /* RW creates real_s3 -> RO can then read it */
+        CHECK(http_req(port, "POST", "/v1/dbs/real_s3/execute", "rw",
+                       "{\"sql\":\"CREATE TABLE t(x INT); INSERT INTO t VALUES (77)\"}", &r) == 0
+              && r.status == 200, "S3 RW creates real_s3");
+        http_resp_free(&r);
+        int64_t v = 0;
+        CHECK(http_req(port, "POST", "/v1/dbs/real_s3/execute", "ro",
+                       "{\"sql\":\"SELECT x FROM t\"}", &r) == 0
+              && r.status == 200 && extract_first_tagged_i64(r.body, &v) && v == 77,
+              "S3 RO reads existing real_s3");
+        http_resp_free(&r);
+
+        daemon_http_server_stop(srv);
+        daemon_http_server_destroy(srv);
+        daemon_core_destroy(core);
+
+        /* Restart with auto_create_dbs = false: RW on unknown DB returns 404, existing real_s3 returns 200 */
+        cfg.auto_create_dbs = false;
+        core = daemon_core_create(&cfg);
+        srv = daemon_http_server_create(core, err, sizeof(err));
+        daemon_http_server_start(srv);
+        port = daemon_http_server_bound_port(srv);
+
+        CHECK(http_req(port, "POST", "/v1/dbs/never_created/execute", "rw",
+                       "{\"sql\":\"SELECT 1\"}", &r) == 0 && r.status == 404,
+              "S3 --no-auto-create rejects RW on unknown DB with 404");
+        http_resp_free(&r);
+        v = 0;
+        CHECK(http_req(port, "POST", "/v1/dbs/real_s3/execute", "rw",
+                       "{\"sql\":\"SELECT x FROM t\"}", &r) == 0
+              && r.status == 200 && extract_first_tagged_i64(r.body, &v) && v == 77,
+              "S3 --no-auto-create still opens existing real_s3");
+        http_resp_free(&r);
+
+        daemon_http_server_stop(srv);
+        daemon_http_server_destroy(srv);
+        daemon_core_destroy(core);
+    }
+
+    /* 13e. Mid-stream error buffer reset preserves max_response_bytes limit */
+    {
+        DaemonConfig cfg;
+        daemon_config_init_defaults(&cfg);
+        cfg.storage_mode = DAEMON_STORAGE_SINGLE_DB;
+        snprintf(cfg.single_db_uri, sizeof(cfg.single_db_uri), ":memory:");
+        snprintf(cfg.listen_addr, sizeof(cfg.listen_addr), "127.0.0.1:0");
+        cfg.num_workers = 1;
+        cfg.max_response_bytes = 128;
+        cfg.quiet = true;
+
+        DaemonCore *core = daemon_core_create(&cfg);
+        char err[256] = {0};
+        DaemonHttpServer *srv = daemon_http_server_create(core, err, sizeof(err));
+        daemon_http_server_start(srv);
+        uint16_t port = daemon_http_server_bound_port(srv);
+
+        HttpResp r;
+        /* Branch 1 streams row 1 (`stmt-rows-open?` becomes true, <128 bytes); lazy branch 2 fails
+         * mid-stream -> error reset preserves max_response_bytes (128) -> 422 LIMIT_EXCEEDED! */
+        CHECK(http_req(port, "POST", "/v1/dbs/default/execute", NULL,
+                       "{\"sql\":\"SELECT 1 AS a UNION ALL SELECT json_extract('not_json', '$.a')\"}", &r) == 0
+              && r.status == 422 && r.body && strstr(r.body, "LIMIT_EXCEEDED") != NULL,
+              "mid-stream error reset preserves max_response_bytes and returns 422 LIMIT_EXCEEDED");
+        http_resp_free(&r);
+
+        daemon_http_server_stop(srv);
+        daemon_http_server_destroy(srv);
+        daemon_core_destroy(core);
+    }
+
+    /* Clean up temp dir */
+    const char *cleanup[] = {
+        "cap1.db", "cap1.db-shm", "cap2.db", "cap2.db-shm",
+        "cap3.db", "cap3.db-shm", "idle_evict.db", "idle_evict.db-shm"
+    };
+    char fp[256];
+    for (size_t i = 0; i < sizeof(cleanup) / sizeof(cleanup[0]); i++) {
+        snprintf(fp, sizeof(fp), "%s/%s", dir, cleanup[i]);
+        unlink(fp);
+    }
+    rmdir(dir);
+}
+
 int main(void) {
     test_auth_and_security();
     test_tagged_values_chunked_keepalive();
@@ -2068,6 +2368,7 @@ int main(void) {
     test_edge_cases_interactive_and_branching();
     test_real_http_s3_and_cache();
     test_rich_types_over_http();
+    test_multitenant_hazards();
 
     printf("\nDaemon server E2E suite: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

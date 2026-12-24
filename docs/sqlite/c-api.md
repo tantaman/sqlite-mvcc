@@ -84,7 +84,7 @@ for (;;) {                                                   /* optimistic retry
 | Area | Functions |
 |:--|:--|
 | **Engine** | `db_engine_open`, `db_engine_open_object`, `db_engine_open_object_ex`, `db_engine_close`, `db_engine_checkpoint`, `db_engine_set_max_snapshot_lag`, `db_engine_stats`, `db_engine_reclaim_epoch` |
-| **Worker** (one per OS thread) | `db_worker_create(yield_quantum)`, `db_worker_create_async(yield_quantum, fiber_stack_bytes)`, `db_worker_set_wake_cb`, `db_worker_destroy`, `db_worker_tick`, `db_worker_run`, `db_worker_poll`, `db_worker_next_ready`, `db_worker_yield_count`, `db_worker_wait_count`, `db_worker_ready_count`, `db_worker_io_wait_count` |
+| **Worker** (one per OS thread) | `db_worker_create(yield_quantum)`, `db_worker_create_async(yield_quantum, fiber_stack_bytes)`, `db_worker_set_time_slice`, `db_worker_set_wake_cb`, `db_worker_destroy`, `db_worker_tick`, `db_worker_run`, `db_worker_poll`, `db_worker_next_ready`, `db_worker_yield_count`, `db_worker_wait_count`, `db_worker_ready_count`, `db_worker_io_wait_count` |
 | **Connection** | `db_conn_open(engine, worker, &conn)`, `db_conn_close`, `db_conn_sqlite3(conn)`, `db_begin(conn, DB_READ_ONLY \| DB_READ_WRITE)`, `db_commit`, `db_rollback`, `db_exec`, `db_errmsg`, `db_errcode`, `db_changes`, `db_last_insert_rowid` |
 | **Statements** | `db_prepare`, `db_bind_null` / `int64` / `double` / `text` / `blob` / `bool` / `uuid` / `json` / `array_json`, `db_step`, `db_step_blocking`, `db_reset`, `db_finalize` |
 | **Columns** | `db_column_count` / `name` / `type` / `subtype` (`DB_SUBTYPE_*`) / `int64` / `double` / `text` / `blob` / `bytes` / `bool` / `uuid`, and zero-copy `db_column_text_span` |
@@ -97,7 +97,7 @@ for (;;) {                                                   /* optimistic retry
 - **`DB_CONFLICT` (103):** Dedicated return code from `db_commit` (and autocommit `db_step`). On conflict, the transaction is already cleaned up so a subsequent `db_rollback` is a safe no-op.
 - **`db_stats` (`db_engine_stats`):** Exposes `commits`, `group_commits`, `conflicts`, `commit_seq`, `active_snapshots`, `fsyncs`, `checkpoints`, `wal_bytes`, `epoch_retired`, `epoch_reclaimed`, and `max_snapshot_lag`.
 - **`db_engine_set_max_snapshot_lag(engine, n)`:** Aborts transactions whose snapshot falls more than `n` commits behind.
-- **Cooperative stepping & async I/O:** `db_step` returns `DB_YIELD` (102) on quantum expiration and `DB_WAIT_IO` (104) on object-storage page misses when running on an async worker (`db_worker_create_async`). Use `db_step_blocking` if you do not need cooperative multiplexing. See [Concurrency & Transactions](concurrency.md#cooperative-stepping-and-async-fibers).
+- **Cooperative stepping & async I/O:** `db_step` returns `DB_YIELD` (102) on quantum expiration, or when a time slice (`db_worker_set_time_slice`) is used up, and `DB_WAIT_IO` (104) on object-storage page misses when running on an async worker (`db_worker_create_async`). Use `db_step_blocking` if you do not need cooperative multiplexing. See [Concurrency & Transactions](concurrency.md#cooperative-stepping-and-async-fibers).
 - **Zero-copy spans:** `db_column_text_span` and `sqlite3_column_text_span` return a direct `(ptr, len)` into the pinned B+Tree leaf page (valid until next `step`, `reset`, or `finalize`; not guaranteed NUL-terminated).
 - **Interop handle:** `db_conn_sqlite3(conn)` returns the underlying `sqlite3*` handle (for registering authorizers, UDFs, or calling `sqlite3_interrupt`).
 

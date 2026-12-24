@@ -13,7 +13,7 @@
     ObjDiskUnlink ObjDiskUnlinkPrefix ObjDiskWriteAtomic ObjGetenv ObjMemOpsPtr ObjMkdirP
     ObjVtableDelete ObjVtableGetHead ObjVtableGetRange ObjVtablePutCas ParseErr RecordAggregate
     RecordWindow ReplCorrupt ReplayDelta ReqInvokeWake S3CreateBackendClient
-    S3DestroyBackendClient ScalarCompare SqlAggInterrupt SqlCollate SqlCollateSlices SqlFinalize
+    S3DestroyBackendClient ScalarCompare SqlAggInterrupt SqlCheckInterrupt SqlCollate SqlCollateSlices SqlFinalize
     SqliteFormat Suspend TableNotFound TimerJoinThread TimerMonoNs TimerSpawnThread Track VmErr
     WriteInterrupted))
   (import-c (allow

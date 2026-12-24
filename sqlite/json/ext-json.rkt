@@ -6,12 +6,13 @@
 (require bedrock/std/vec bedrock/std/bytes-sugar
          "../common/bytes.rkt" "../common/sql-cell.rkt" "../common/ext-syntax.rkt" "ext-values.rkt"
          "ext-json-string.rkt" "ext-json-tree.rkt" "ext-json-path.rkt" "ext-jsonb.rkt")
-(provide ext-json! ext-json-valid? ext-jsonb-valid? ext-json-to-jsonb! ext-jsonb-to-text!)
+(provide ext-json! json-each! JsonCheckInterrupt ext-json-valid? ext-jsonb-valid? ext-json-to-jsonb! ext-jsonb-to-text!)
 
 (define-effect JsonBlob #:abort)
 (define-effect JsonLabel #:abort)
 (define-effect BadPath #:abort)
 (define-effect NullPath #:abort)
+(define-effect (JsonCheckInterrupt) -> bool #:call)
 
 (define-fn (json-is-jsonb? [a : (Ref SqlResultCell)]) -> bool #:inline always
   (and (= (field a tag) 4) (= (field a subtype) JSONB_SUBTYPE)))
@@ -386,6 +387,75 @@
                    (json-query-on-src! id nodes buf len args n arg arrow out err cap)))
                (let-view ([(buf len) (ext-slice doc)])
                  (json-query-on-src! id nodes buf len args n arg arrow out err cap))))]))))
+
+(define-fn (json-plain-label? [label : (Ref Bytes)]) -> bool
+  (let-view ([(s n) (bytes-slice label)])
+    (and (> n 0) (not (ext-digit? (ext-at s n 0)))
+         (loop ([i : u64 0])
+           (cond [(= i n) #t]
+                 [(let ([c (ext-lower (ext-at s n i))])
+                    (or (ext-digit? c) (and (>= c 97) (<= c 122))))
+                  (recur (+ i 1))]
+                 [else #f])))))
+
+;; The rows of `json_each(doc)`, eight cells for each: key, value, type, atom, id, parent, fullkey, path.
+;; False if it is not JSON or interrupted. `id` tells the rows of one document apart, and is not the number SQLite gives.
+(define-fn (json-each! [doc : (Ref SqlResultCell)] [out : (Mut (Vec SqlResultCell))]) -> bool
+  #:effects (JsonCheckInterrupt)
+  (when (= (field doc tag) 5) (return #t))
+  ;; Reject raw non-JSONB BLOBs as malformed JSON (only TEXT, numeric, NULL, or valid JSONB allowed).
+  (when (and (= (field doc tag) 4) (not (json-is-jsonb? doc))) (return #f))
+  (handle
+    (let* ([nodes (vec-new #:types (JsonNode))]
+           [src (json-arg-to-text doc)])
+      (let-view ([(buf len) (bytes-slice src)])
+        (let* ([root (json-parse! nodes buf len 0)]
+               [tag (field (json-node nodes root) tag)]
+               [nested (or (= tag (jt-array)) (= tag (jt-object)))])
+          (loop ([id : u64 (if nested (field (json-node nodes root) first) root)] [index : i64 0])
+            (when (!= id 0)
+              (when (and (= (bitand (zext u64 index) 255) 0) (perform JsonCheckInterrupt))
+                (return #f))
+              (let* ([v (json-node nodes id)] [vtag (field v tag)]
+                     [full (bytes-lit "$")] [path (bytes-lit "$")])
+                (var [key : SqlResultCell (sql-null-cell)])
+                (var [value : SqlResultCell (sql-null-cell)])
+                (var [type : SqlResultCell (sql-null-cell)])
+                (var [atom : SqlResultCell (sql-null-cell)])
+                (var [number : SqlResultCell (sql-null-cell)])
+                (var [full-cell : SqlResultCell (sql-null-cell)])
+                (var [path-cell : SqlResultCell (sql-null-cell)])
+                (cond
+                  [(= tag (jt-array))
+                   (ext-int! key index)
+                   (let ([digits (ext-to-text key)])
+                     (put-lit! full "[")
+                     (bytes-append! full digits)
+                     (put-lit! full "]"))]
+                  [(= tag (jt-object))
+                   (let ([label (json-decode buf len (field v key))])
+                     (put-lit! full ".")
+                     (if (json-plain-label? label) (bytes-append! full label) (json-quote! full label))
+                     (ext-text! key label #f))]
+                  [else (void)])
+                (json-result! value nodes buf len id #f #t)
+                (json-type! type v)
+                (unless (or (= vtag (jt-array)) (= vtag (jt-object)))
+                  (json-result! atom nodes buf len id #f #f))
+                (ext-int! number (sext i64 id))
+                (ext-text! full-cell full #f)
+                (ext-text! path-cell path #f)
+                (vec-push! out key)
+                (vec-push! out value)
+                (vec-push! out type)
+                (vec-push! out atom)
+                (vec-push! out number)
+                (vec-push! out (sql-null-cell))
+                (vec-push! out full-cell)
+                (vec-push! out path-cell)
+                (recur (if nested (field v next) 0) (+ index 1)))))
+          #t)))
+    [(BadJSON) #f]))
 
 (define-fn (json-wrong-arity? [id : i32] [n : u64]) -> bool
   (cond

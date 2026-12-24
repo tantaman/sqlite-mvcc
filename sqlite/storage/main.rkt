@@ -8,7 +8,8 @@
   (effects (allow
     Corrupt DiskIO FsClose FsFsync FsOpen FsPread FsPwrite FsSize FsTruncate ReplayDelta
     SqliteFormat Suspend SuspendWait))
-  (import-c (allow ("storage-io.rkt" "sqlite_io_*" "sqlite_shm_*" "sqlite_obj_*" "sqlite_os_backoff" "sqlite_thread_stripe")))
+  (import-c (allow ("storage-io.rkt" "sqlite_io_*" "sqlite_shm_*" "sqlite_obj_*" "sqlite_os_backoff" "sqlite_thread_stripe")
+                   ("time-slice.rkt" "bedrock_os_clock_monotonic_ns")))
   (exports
     (from "btree.rkt"
       Track TrackRange EmitKv EmitValSpan EmitKvSpan ScanKvSpan LoadBNode StoreBPage
@@ -43,7 +44,8 @@
       db-root-table-slot-bound db-root-table-epoch db-root-get-table-name db-root-get-schema
       db-root-index-slot-bound db-root-find-index db-root-index-table-id db-root-get-index-sql
       db-engine-new db-engine-open-cow db-engine-open-cow-ex db-engine-open-object-handle
-      db-engine-open-object-uri db-engine-is-cow? db-engine-is-object? db-engine-cow-read-only?
+      db-engine-open-object-handle-ex db-engine-open-object-uri db-engine-open-object-uri-ex
+      db-engine-is-cow? db-engine-is-object? db-engine-cow-read-only?
       db-engine-sync-cow! db-engine-sync-remote! db-engine-sync-remote-ex!
       db-engine-head-export db-engine-set-head-etag! db-engine-etag-matches?
       db-engine-apply-remote-head! db-engine-gc-objects! db-engine-gc-objects-ex!
@@ -116,7 +118,7 @@
       tx-index-cursor-leaf-gen tx-index-cursor-clone-leaf tx-index-cursor-next-kv!
       tx-index-cursor-scan-keys! tx-index-cursor-scan-rows! tx-index-cursor-scan-kv!
       tx-index-cursor-scan-clustered-rows! tx-index-cursor-valid? tx-table-fast-root tx-is-cow?
-      tx-truncate-table! tx-clear-writes! tx-rollback-to! tx-rollback-to-with-trunc!
+      tx-truncate-table! tx-clear-writes! tx-drop-writes! tx-rollback-to! tx-rollback-to-with-trunc!
       tx-find-table tx-find-index tx-stage-create-table! tx-stage-drop-table!
       tx-stage-update-schema! tx-stage-create-index! tx-stage-create-index-flags!
       tx-stage-create-clustered-index! (opaque IndexBuild) index-build-new index-build-add!
@@ -164,7 +166,7 @@
     CowWriterLockGuard (opaque CowPager) CowObjHeadExport CowObjStats CowPageAlloc
     cow-pager-open-io cow-pager-close-io cow-pager-read-chain-io cow-alloc-begin-io
     cow-pager-write-chain-io! cow-pager-load-bnode-io cow-pager-publish-meta-io!
-    cow-pager-truncate-and-sync-io! cow-pager-open cow-pager-read-chain
+    cow-pager-truncate-and-sync-io! cow-pager-open cow-pager-open-object-handle-ex cow-pager-read-chain
     cow-pager-collect-chain-pids! cow-alloc-begin cow-alloc-sequential cow-pager-stage-chain!
     cow-pager-stage-node! cow-pager-drain! cow-pager-write-chain-at! cow-pager-load-bnode
     cow-pager-publish-meta! cow-pager-cache-misses cow-pager-pages-written cow-pager-evict-all!
@@ -193,7 +195,8 @@
     db-root-table-slot-bound db-root-table-epoch db-root-get-table-name db-root-get-schema
     db-root-index-slot-bound db-root-find-index db-root-index-table-id db-root-get-index-sql
     db-engine-new db-engine-open-cow db-engine-open-cow-ex db-engine-open-object-handle
-    db-engine-open-object-uri db-engine-is-cow? db-engine-is-object? db-engine-cow-read-only?
+    db-engine-open-object-handle-ex db-engine-open-object-uri db-engine-open-object-uri-ex
+    db-engine-is-cow? db-engine-is-object? db-engine-cow-read-only?
     db-engine-sync-cow! db-engine-sync-remote! db-engine-sync-remote-ex! db-engine-head-export
     db-engine-set-head-etag! db-engine-etag-matches? db-engine-apply-remote-head!
     db-engine-gc-objects! db-engine-gc-objects-ex! ObjFlushStaged db-engine-cow-flushed-txid
@@ -263,7 +266,7 @@
     tx-index-cursor-reseek-all! tx-index-cursor-leaf-gen tx-index-cursor-clone-leaf
     tx-index-cursor-next-kv! tx-index-cursor-scan-keys! tx-index-cursor-scan-rows!
     tx-index-cursor-scan-kv! tx-index-cursor-scan-clustered-rows! tx-index-cursor-valid?
-    tx-table-fast-root tx-is-cow? tx-truncate-table! tx-clear-writes! tx-rollback-to!
+    tx-table-fast-root tx-is-cow? tx-truncate-table! tx-clear-writes! tx-drop-writes! tx-rollback-to!
     tx-rollback-to-with-trunc! tx-find-table tx-find-index tx-stage-create-table!
     tx-stage-drop-table! tx-stage-update-schema! tx-stage-create-index!
     tx-stage-create-index-flags! tx-stage-create-clustered-index! (opaque IndexBuild)
@@ -306,4 +309,9 @@
     sqlite_obj_peek_deferred_gc_seg sqlite_obj_seg_salt sqlite_obj_evict_page_cache
     sqlite_obj_get_stats_raw sqlite_obj_mono_ms sqlite_obj_wall_ms sqlite_obj_rand_u64
     sqlite-obj-set-ref-info sqlite_obj_get_ref_info sqlite_obj_peek_req_len
-    sqlite_obj_finish_get_meta))
+    sqlite_obj_finish_get_meta)
+  (entry "time-slice.rkt"
+    TIME_SLICE_TOKEN time-slice-begin! time-slice-end! time-slice-save-and-clear!
+    time-slice-restore-end! time-slice-get-holds time-slice-get-held-end
+    time-slice-restore-holds! time-slice-hold! time-slice-release! time-slice-check!
+    time-slice-check-nth! time-slice-tick! time-slice-interrupted?))

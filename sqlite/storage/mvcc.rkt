@@ -32,6 +32,7 @@
          "../format/log-index.rkt"
          "../common/bytes.rkt"
          "storage-io.rkt"
+         "time-slice.rkt"
          "btree.rkt"
          "../format/key-codec.rkt"
          "kbtree.rkt"
@@ -126,7 +127,9 @@
          db-engine-open-cow
          db-engine-open-cow-ex
          db-engine-open-object-handle
+         db-engine-open-object-handle-ex
          db-engine-open-object-uri
+         db-engine-open-object-uri-ex
          db-engine-is-cow?
          db-engine-is-object?
          db-engine-cow-read-only?
@@ -378,6 +381,7 @@
          tx-is-object?
          tx-truncate-table!
          tx-clear-writes!
+         tx-drop-writes!
          tx-rollback-to!
          tx-rollback-to-with-trunc!
          tx-find-table
@@ -655,7 +659,7 @@
         [s (field p shm-slot)])
     (when (and (!= h 0) (>= s 0))
       (set-field! p shm-slot -1)
-      (sqlite_shm_unpin_reader h s)))
+      (sqlite_shm_fast_unpin h s)))
   (let-view ([op (field p obj-pin)])
     (match op
       [(NoCowPager) (void)]
@@ -668,7 +672,7 @@
   (TxShmPin 0 -1 (NoCowPager)))
 
 (define-fn (tx-shm-pin-posix [shm : i64] [slot : i32]) -> TxShmPin
-  (TxShmPin shm slot (NoCowPager)))
+  (TxShmPin shm (if (>= slot 0) (bitor slot #x40000000) slot) (NoCowPager)))
 
 ;; Stack-local RAII guard for per-thread sticky `.shm` fast pin & object-store reader pin on autocommit reads.
 (define-struct FastShmPin #:layout c #:drop fast-shm-pin-drop
@@ -4644,9 +4648,10 @@
     (cow-vec-is-object? cv)))
 
 ;; Open or initialize a `DbEngine` backed by a pre-opened `sqlite_obj_*` handle (takes ownership).
-(define-fn (db-engine-open-object-handle [obj-handle : i64] [cache-sets : u64]) -> DbEngine
+(define-fn (db-engine-open-object-handle-ex [obj-handle : i64] [cache-sets : u64]
+                                            [allow-create? : bool]) -> DbEngine
   #:effects (DiskIO Corrupt)
-  (let* ([cp   (cow-pager-open-object-handle obj-handle cache-sets)]
+  (let* ([cp   (cow-pager-open-object-handle-ex obj-handle cache-sets allow-create?)]
          [cat  (handle
                  (cow-pager-load-catalog-obj cp (cow-pager-catalog-pid cp) (cow-pager-catalog-txid cp))
                  [(PageDiskIO) (perform DiskIO)])]
@@ -4674,13 +4679,22 @@
                 (atomic-u64-new 0)
                 (mutex-new (local-branch-store-empty))))))
 
+(define-fn (db-engine-open-object-handle [obj-handle : i64] [cache-sets : u64]) -> DbEngine
+  #:effects (DiskIO Corrupt)
+  (db-engine-open-object-handle-ex obj-handle cache-sets #t))
+
 ;; Open or initialize a `DbEngine` backed by an `s3://...` or `mem://...` object-storage URI.
-(define-fn (db-engine-open-object-uri [uri : (Ref Bytes)] [cache-sets : u64]) -> DbEngine
+(define-fn (db-engine-open-object-uri-ex [uri : (Ref Bytes)] [cache-sets : u64]
+                                         [allow-create? : bool]) -> DbEngine
   #:effects (DiskIO Corrupt)
   (let ([h (sqlite-obj-open-uri uri)])
     (when (<= h 0)
       (perform DiskIO))
-    (db-engine-open-object-handle h cache-sets)))
+    (db-engine-open-object-handle-ex h cache-sets allow-create?)))
+
+(define-fn (db-engine-open-object-uri [uri : (Ref Bytes)] [cache-sets : u64]) -> DbEngine
+  #:effects (DiskIO Corrupt)
+  (db-engine-open-object-uri-ex uri cache-sets #t))
 
 (define-fn (db-engine-cow-shm [eng : (Ref DbEngine)]) -> i64
   (let-view ([cv (field eng cow-pager)])
@@ -4954,7 +4968,7 @@
         (TxShmPin 0 -1 (NoCowPager))
         (let ([slot (sqlite_shm_pin_reader shm pin-ver)])
           (when (< slot 0) (perform DiskIO))
-          (TxShmPin shm slot (NoCowPager))))))
+          (TxShmPin shm (bitor slot #x40000000) (NoCowPager))))))
 ;; Atomically capture a consistent `(root, head-etag, flushed-ver)` triple for object-storage
 ;; commits, flushes, GC, and DDL under `cp.sync-lock` (~50 ns RAM copy, NEVER held across I/O).
 (define-fn (db-engine-object-capture-base [eng : (Ref DbEngine)]
@@ -9124,6 +9138,69 @@
     (cow-vec-is-object? cv)))
 
 ;; Outlined Path B CoW transaction begin so `:memory:` `tx-begin` keeps a lean stack frame.
+;; Slow path for `tx-begin-cow`: uses sticky per-thread `.shm` fast pin and updates
+;; `snap_ver` in place if `commit_seq` advances while `!vacuum_active`, avoiding
+;; mutex + `fcntl` + `sched_yield` convoys under multi-writer contention.
+(define-fn (tx-begin-cow-slow [eng : (Ref DbEngine)]
+                              [tid : u64]
+                              [read-only : bool]
+                              [shm : i64]
+                              [prev-err : i32]) -> TxState
+  #:inline never
+  (loop ([attempt : u64 0]) #:invariant (<= attempt 64)
+    (if (>= attempt 64)
+        (begin
+          (when (= (sqlite_io_peek_page_err) 0)
+            (sqlite_io_set_page_err 3))
+          (tx-begin-from-snapshot-cow tid (db-root-empty) read-only (cow-vec-empty) shm -1))
+        (let* ([pv0 (sqlite_shm_commit_seq shm)]
+               [tok (sqlite_shm_fast_pin shm pv0)])
+          (if (< tok 0)
+              (begin
+                (when (= (sqlite_io_peek_page_err) 0)
+                  (sqlite_io_set_page_err 3))
+                (tx-begin-from-snapshot-cow tid (db-root-empty) read-only (cow-vec-empty) shm -1))
+              (let ([res : (Option u64)
+                     (loop verify ([pv : u64 pv0] [step : u64 0]) #:invariant (<= step 64)
+                       (cond
+                         [(>= step 64) (None)]
+                         [(!= (sqlite_shm_is_vacuum_active shm) 0) (None)]
+                         [else
+                          (let ([cur (sqlite_shm_commit_seq shm)])
+                            (if (!= cur pv)
+                                (begin
+                                  (sqlite_shm_update_reader shm tok cur)
+                                  (recur verify cur (+! step 1)))
+                                (Some pv)))]))])
+                (match res
+                  [(None)
+                   (sqlite_shm_fast_unpin shm tok)
+                   (sqlite_os_backoff (+ 256 (* attempt 16)))
+                   (recur (+! attempt 1))]
+                  [(Some pv)
+                   (when (< (db-engine-commit-seq eng) pv)
+                     (let ([_sy (db-engine-sync-cow-pinned! eng)]) (void)))
+                   (if (!= (sqlite_io_peek_page_err) 0)
+                       (begin
+                         (sqlite_shm_fast_unpin shm tok)
+                         (tx-begin-from-snapshot-cow tid (db-root-empty) read-only (cow-vec-empty) shm -1))
+                       (let* ([snap (with-epoch
+                                      (let ([cur (epoch-load (field eng root-ptr))])
+                                        (retain cur)))]
+                              [sver (db-root-commit-seq snap)])
+                         (if (>= sver pv)
+                             (begin
+                               (when (> sver pv)
+                                 (sqlite_shm_update_reader shm tok sver))
+                               (when (!= prev-err 0)
+                                 (sqlite_io_set_page_err prev-err))
+                               (let ([cp-clone (let-view ([cv (field eng cow-pager)]) (cow-vec-clone cv))])
+                                 (tx-begin-from-snapshot-cow tid snap read-only cp-clone shm tok)))
+                             (begin
+                               (sqlite_shm_fast_unpin shm tok)
+                               (sqlite_os_backoff (+ 64 attempt))
+                               (recur (+! attempt 1))))))])))))))
+
 (define-fn (tx-begin-cow [eng : (Ref DbEngine)] [tid : u64] [read-only : bool]) -> TxState
   #:inline never
   (let ([shm (db-engine-cow-shm eng)])
@@ -9144,57 +9221,36 @@
                            (let ([cur (epoch-load (field eng root-ptr))])
                              (retain cur)))])
           (tx-begin-from-snapshot-cow-obj tid snap read-only cp-clone 0 -1 obj-pin))
-        ;; Pin-before-refresh protocol:
-        ;;   1. Read `pv = shm.commit_seq()` and pin `slot` at `pv` BEFORE refreshing from disk/SHM.
-        ;;   2. Check `!is_vacuum_active() && shm.commit_seq() == pv` after the `SeqCst` pin.
-        ;;   3. Refresh under the verified pin so pages alive at `>= pv` can never be recycled/truncated.
-        ;;   4. Fail closed (`slot = -1`, `page_err = 3` BUSY) if 64 retries are exhausted.
-        (let ([prev-err (sqlite_io_take_page_err)])
-          (loop ([attempt : u64 0]) #:invariant (<= attempt 64)
-            (if (>= attempt 64)
-                (begin
-                  (when (= (sqlite_io_peek_page_err) 0)
-                    (sqlite_io_set_page_err 3))
-                  (tx-begin-from-snapshot-cow tid (db-root-empty) read-only (cow-vec-empty) shm -1))
-                (let* ([pv   (sqlite_shm_commit_seq shm)]
-                       [slot (sqlite_shm_pin_reader shm pv)])
-                  (if (< slot 0)
-                      (begin
-                        (when (= (sqlite_io_peek_page_err) 0)
-                          (sqlite_io_set_page_err 3))
-                        (tx-begin-from-snapshot-cow tid (db-root-empty) read-only (cow-vec-empty) shm -1))
-                      (cond
-                        [(!= (sqlite_shm_is_vacuum_active shm) 0)
-                         (sqlite_shm_unpin_reader shm slot)
-                         (sqlite_os_backoff (+ 256 (* attempt 16)))
-                         (recur (+! attempt 1))]
-                        [(!= (sqlite_shm_commit_seq shm) pv)
-                         (sqlite_shm_unpin_reader shm slot)
-                         (sqlite_os_backoff (+ 64 attempt))
-                         (recur (+! attempt 1))]
-                        [else
-                         (when (< (db-engine-commit-seq eng) pv)
-                           (let ([_sy (db-engine-sync-cow-pinned! eng)]) (void)))
-                         (if (!= (sqlite_io_peek_page_err) 0)
-                             (begin
-                               (sqlite_shm_unpin_reader shm slot)
-                               (tx-begin-from-snapshot-cow tid (db-root-empty) read-only (cow-vec-empty) shm -1))
-                             (let* ([snap (with-epoch
-                                            (let ([cur (epoch-load (field eng root-ptr))])
-                                              (retain cur)))]
-                                    [sver (db-root-commit-seq snap)])
-                               (if (>= sver pv)
-                                   (begin
-                                     (when (> sver pv)
-                                       (sqlite_shm_update_reader shm slot sver))
-                                     (when (!= prev-err 0)
-                                       (sqlite_io_set_page_err prev-err))
-                                     (let ([cp-clone (let-view ([cv (field eng cow-pager)]) (cow-vec-clone cv))])
-                                       (tx-begin-from-snapshot-cow tid snap read-only cp-clone shm slot)))
-                                   (begin
-                                     (sqlite_shm_unpin_reader shm slot)
-                                     (sqlite_os_backoff (+ 64 attempt))
-                                     (recur (+! attempt 1))))))])))))))))
+        ;; Fast path: 1 sticky TLS `sqlite_shm_fast_pin_current` call verifying
+        ;; `!vacuum_active && commit_seq == local` in a single SHM guard (0 mutexes, 0 fcntl).
+        (let* ([prev-err (sqlite_io_take_page_err)]
+               [ver0     (db-engine-commit-seq eng)]
+               [tok0     (sqlite_shm_fast_pin_current shm ver0)])
+          (cond
+            [(>= tok0 0)
+             (let* ([snap (with-epoch
+                            (let ([cur (epoch-load (field eng root-ptr))])
+                              (retain cur)))]
+                    [sver (db-root-commit-seq snap)])
+               (if (>= sver ver0)
+                   (begin
+                     (when (> sver ver0)
+                       (sqlite_shm_update_reader shm tok0 sver))
+                     (when (!= prev-err 0)
+                       (sqlite_io_set_page_err prev-err))
+                     (let ([cp-clone (let-view ([cv (field eng cow-pager)]) (cow-vec-clone cv))])
+                       (tx-begin-from-snapshot-cow tid snap read-only cp-clone shm tok0)))
+                   (begin
+                     (sqlite_shm_fast_unpin shm tok0)
+                     (tx-begin-cow-slow eng tid read-only shm prev-err))))]
+            [(or (= tok0 -2) (= tok0 -3))
+             (when (= tok0 -2)
+               (sqlite_os_backoff 256))
+             (tx-begin-cow-slow eng tid read-only shm prev-err)]
+            [else
+             (when (= (sqlite_io_peek_page_err) 0)
+               (sqlite_io_set_page_err 3))
+             (tx-begin-from-snapshot-cow tid (db-root-empty) read-only (cow-vec-empty) shm -1)])))))
 
 ;; Wait-free transaction begin! Callable concurrently from any thread on `(Ref DbEngine)`.
 ;; For Path B CoW DBs, performs race-free sync + `.shm` reader pinning loop before snapshot capture.
@@ -10481,6 +10537,7 @@
            [diff (if (< (- hi lo) 256)
                      0
                      (loop ([i : u64 lo] [d : u64 0]) #:invariant (<= i hi)
+                       (time-slice-check-nth! i)
                        (if (< i hi)
                            (let ([h (if-let ([(Some r) (vec-get v i)]) (head r) 0)])
                              (recur (+! i 1) (bitor d (bitxor first h))))
@@ -10490,12 +10547,14 @@
             (when (<= hi n)
               (let ([len (- hi lo)])
                 (let-view #:mut ([run (sub-slice s lo len)])
+                  (time-slice-tick!)
                   (finish run len)))))
           (let* ([shift (radix-shift diff)]
                  [ends : (Array u64 256) (array-repeat 0 256)]
                  [next : (Array u64 256) (array-repeat 0 256)])
             (loop ([i : u64 lo]) #:invariant (<= i hi)
               (when (< i hi)
+                (time-slice-check-nth! i)
                 (let* ([h (if-let ([(Some r) (vec-get v i)]) (head r) 0)]
                        [b (radix-digit h shift)])
                   (array-set! ends b (+ (array-ref ends b) 1)))
@@ -10510,6 +10569,7 @@
             (loop ([b : u64 0]) #:invariant (<= b 256)
               (when (< b 256)
                 (let ([i (array-ref next b)])
+                  (time-slice-check-nth! i)
                   (if (< i (array-ref ends b))
                       (let* ([h   (if-let ([(Some r) (vec-get v i)]) (head r) 0)]
                              [d   (radix-digit h shift)]
@@ -10573,10 +10633,12 @@
         (when (> n 1)
           (loop ([i : u64 (shr n 1)]) #:invariant (<= i n)
             (when (> i 0)
+              (time-slice-check-nth! i)
               (bpacked-slice-sift-down! s n (- i 1) n)
               (recur (- i 1))))
           (loop ([end : u64 (- n 1)]) #:invariant (< end n)
             (when (> end 0)
+              (time-slice-check-nth! end)
               (let ([top (slice-ref s 0)])
                 (slice-set! s 0 (slice-ref s end))
                 (slice-set! s end top))
@@ -10653,10 +10715,12 @@
         (when (> n 1)
           (loop ([i : u64 (shr n 1)]) #:invariant (<= i n)
             (when (> i 0)
+              (time-slice-check-nth! i)
               (kpacked-slice-sift-down! arena s n (- i 1) n)
               (recur (- i 1))))
           (loop ([end : u64 (- n 1)]) #:invariant (< end n)
             (when (> end 0)
+              (time-slice-check-nth! end)
               (let ([top (slice-ref s 0)])
                 (slice-set! s 0 (slice-ref s end))
                 (slice-set! s end top))
@@ -10731,10 +10795,12 @@
         (when (> n 1)
           (loop ([i : u64 (shr n 1)]) #:invariant (<= i n)
             (when (> i 0)
+              (time-slice-check-nth! i)
               (kpacked-kv-slice-sift-down! arena s n (- i 1) n)
               (recur (- i 1))))
           (loop ([end : u64 (- n 1)]) #:invariant (< end n)
             (when (> end 0)
+              (time-slice-check-nth! end)
               (let ([top (slice-ref s 0)])
                 (slice-set! s 0 (slice-ref s end))
                 (slice-set! s end top))
@@ -10784,6 +10850,24 @@
                                   [build : (Mut IndexBuild)]) -> i32
   (tx-stage-built-index-flags! eng tx table-id (trunc u8 0) name sql build))
 
+;; Releases the write logs of a finished transaction, letting other statements run
+;; in between if they are long. The transaction can only be dropped after this.
+(define-fn (tx-drop-writes! [tx : (Mut TxState)]) -> Unit
+  (with-view #:mut ([ws tx -> writes])
+    (loop ()
+      (let ([n (vec-len ws)])
+        (when (> n 0)
+          (vec-truncate! ws (if (> n 1024) (- n 1024) 0))
+          (time-slice-check!)
+          (recur)))))
+  (with-view #:mut ([iws tx -> idx-writes])
+    (loop ()
+      (let ([n (vec-len iws)])
+        (when (> n 0)
+          (vec-truncate! iws (if (> n 1024) (- n 1024) 0))
+          (time-slice-check!)
+          (recur))))))
+
 ;; Collect active non-delete primary writes for `table-id` at index >= `min-idx`,
 ;; sort in-place, and bottom-up bulk-load a balanced `BNode` with ZERO per-row mallocs!
 (define-fn (build-bulk-table-tree [ws : (Ref (Vec WriteEntry))]
@@ -10817,6 +10901,7 @@
                     [items (vec-with-cap #:types (BPackedItem) cnt)])
                 (loop ([i : u64 min-idx]) #:invariant (and (>= i min-idx) (<= i wlen))
                   (when (< i wlen)
+                    (time-slice-tick!)
                     (with-view ([e s -> (slice-at i)])
                       (when (and (field e active)
                                  (not (field e is-delete))
@@ -10889,6 +10974,7 @@
                          [items  (vec-with-cap #:types (KPackedKvItem) cnt)])
                      (loop ([i : u64 min-idx]) #:invariant (and (>= i min-idx) (<= i iwlen))
                        (when (< i iwlen)
+                         (time-slice-tick!)
                          (with-view ([e s -> (slice-at i)])
                            (when (and (field e active)
                                       (not (field e is-delete))
@@ -10912,6 +10998,7 @@
                    (let ([acc (KTreeAcc (kbtree-empty-with-ver ver))])
                      (loop ([i : u64 min-idx]) #:invariant (and (>= i min-idx) (<= i iwlen))
                        (when (< i iwlen)
+                         (time-slice-tick!)
                          (with-view ([e s -> (slice-at i)])
                            (when (and (field e active)
                                       (not (field e is-delete))
@@ -14562,6 +14649,7 @@
   #:effects (LoadBNode)
   (let-view ([(s n) (vec-slice ws)])
     (loop ([i : u64 0]) #:invariant (<= i n)
+      (time-slice-tick!)
       (if (< i n)
           (let ([bad (with-view ([e s -> (slice-at i)])
                        (and (field e active)
@@ -14584,6 +14672,7 @@
   #:effects (LoadKBNode)
   (let-view ([(s n) (vec-slice iws)])
     (loop ([i : u64 0]) #:invariant (<= i n)
+      (time-slice-tick!)
       (if (< i n)
           (let ([bad (with-view ([e s -> (slice-at i)])
                        (and (field e active)
@@ -14607,6 +14696,7 @@
   #:effects (LoadBNode)
   (let-view ([(s n) (vec-slice rks)])
     (loop ([i : u64 0]) #:invariant (<= i n)
+      (time-slice-tick!)
       (if (< i n)
           (let ([bad (with-view ([e s -> (slice-at i)])
                        (if epoch-only
@@ -15161,6 +15251,7 @@
     (let ([mw (MergeWrites #t (bytes-with-cap 0) (vec-new #:types (BPackedItem)))])
       (loop ([i : u64 0]) #:invariant (<= i n)
         (when (< i n)
+          (time-slice-tick!)
           (with-view ([e s -> (slice-at i)])
             (when (and (field e active) (= (field e table-id) table-id))
               (if (field e is-delete)
@@ -15238,6 +15329,7 @@
     (let ([arena (bytes-with-cap 0)]
           [byidx (vec-new #:types (KPackedItem))])   ; `rowid` = index of the write
       (let ([ok (loop ([i : u64 0] [ok : bool #t]) #:invariant (<= i n)
+                  (time-slice-tick!)
                   (if (< i n)
                       (let ([ok2
                              (with-view ([e s -> (slice-at i)])
@@ -15267,6 +15359,7 @@
           (let-view ([(bs bn) (vec-slice byidx)])
             (loop ([j : u64 0]) #:invariant (<= j bn)
               (when (< j bn)
+                (time-slice-check-nth! j)
                 (with-view ([it bs -> (slice-at j)])
                   (let ([wi (zext u64 (field it rowid))])
                     (when (< wi n)
@@ -15290,6 +15383,7 @@
           [varena (bytes-with-cap 0)]
           [byidx  (vec-new #:types (KPackedKvItem))])
       (let ([ok (loop ([i : u64 0] [ok : bool #t]) #:invariant (<= i n)
+                  (time-slice-tick!)
                   (if (< i n)
                       (let ([ok2
                              (with-view ([e s -> (slice-at i)])
@@ -15321,6 +15415,7 @@
           (let-view ([(bs bn) (vec-slice byidx)])
             (loop ([j : u64 0]) #:invariant (<= j bn)
               (when (< j bn)
+                (time-slice-check-nth! j)
                 (with-view ([it bs -> (slice-at j)])
                   (let ([wi (zext u64 (field it rowid))])
                     (when (< wi n)
@@ -16015,6 +16110,7 @@
                            [(s n) (vec-slice ws)])
                   (loop ([i : u64 0]) #:invariant (<= i n)
                     (when (< i n)
+                      (time-slice-tick!)
                       (with-view ([w s -> (slice-at i)])
                         (when (field w active)
                           (let ([tid (field w table-id)])
@@ -16086,6 +16182,7 @@
                            [(s n) (vec-slice iws)])
                   (loop ([i : u64 0]) #:invariant (<= i n)
                     (when (< i n)
+                      (time-slice-tick!)
                       (with-view ([w s -> (slice-at i)])
                         (when (field w active)
                           (let ([iid (field w index-id)])

@@ -1103,6 +1103,169 @@ static void test_affine_index_matching(void) {
     sqlite3_close(db);
 }
 
+/* The set of an IN (SELECT ...) is built before the first row, when the type of a subquery about
+ * the row is not known yet. The answer has to be the same as with an IN that has a list. */
+static void test_correlated_subquery_in_select(void) {
+    sqlite3 *db = NULL;
+    CHECK(sqlite3_open(":memory:", &db) == SQLITE_OK, "open :memory:");
+    CHECK(sqlite3_exec(db,
+        "CREATE TABLE s(id INTEGER PRIMARY KEY, owner TEXT);"
+        "CREATE TABLE p(id TEXT PRIMARY KEY, name TEXT, rank INTEGER);"
+        "CREATE TABLE names(name TEXT, rank TEXT);"
+        "INSERT INTO s VALUES (1,'me'),(2,'me'),(3,'you'),(4,'nobody');"
+        "INSERT INTO p VALUES ('me','Mine',10),('you','Yours',20);"
+        "INSERT INTO names VALUES ('Mine','10');", NULL, NULL, NULL) == SQLITE_OK, "schema");
+    static const struct { const char *where; int want; } cases[] = {
+        {"(SELECT name FROM p WHERE p.id = s.owner) IN (SELECT name FROM names)", 2},
+        {"(SELECT name FROM p WHERE p.id = s.owner) NOT IN (SELECT name FROM names)", 1},
+        {"s.id > 1 AND (SELECT name FROM p WHERE p.id = s.owner) IN (SELECT name FROM names)", 1},
+        {"(SELECT name FROM p WHERE p.id = s.owner) COLLATE NOCASE IN (SELECT upper(name) FROM names)", 2},
+        {"(SELECT rank FROM p WHERE p.id = s.owner) IN (SELECT rank FROM names)", 2},
+        {"(SELECT name FROM p WHERE p.id = s.owner) IN (SELECT value FROM json_each('[\"Yours\"]'))", 1},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        char sql[256];
+        snprintf(sql, sizeof sql, "SELECT count(*) FROM s WHERE %s", cases[i].where);
+        sqlite3_stmt *st = NULL;
+        CHECK(sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW, "%s", sql);
+        CHECK(sqlite3_column_int(st, 0) == cases[i].want, "%s", sql);
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(db);
+}
+
+/* 22. Correlation detection (windows, WITHOUT ROWID/json_each rowid, volatile funcs) & IN (SELECT ...) parity */
+static void test_correlation_and_in_subq_semantics(void) {
+    sqlite3 *db = NULL;
+    CHECK(sqlite3_open(":memory:", &db) == SQLITE_OK, "open :memory:");
+    CHECK(exec_sql(db,
+        "CREATE TABLE outer_t(id INTEGER PRIMARY KEY, grp INTEGER, x INTEGER, s TEXT);"
+        "INSERT INTO outer_t VALUES (1, 10, 1, 'a'), (2, 20, 2, 'b'), (3, 30, 3, 'c');"
+        "CREATE TABLE win_in(k INTEGER PRIMARY KEY, v INTEGER);"
+        "INSERT INTO win_in VALUES (1, 10), (2, 20), (3, 30);"
+        "CREATE TABLE wr_t(k TEXT PRIMARY KEY, v INTEGER) WITHOUT ROWID;"
+        "INSERT INTO wr_t VALUES ('x', 1), ('y', 2);"
+        "CREATE TABLE in_rhs(c_txt TEXT, c_int INTEGER, c_nc TEXT COLLATE NOCASE);"
+        "INSERT INTO in_rhs VALUES ('1', 1, 'A'), ('2', 2, 'B');") == SQLITE_OK, "setup");
+
+    /* 22a. Window OVER (ORDER BY outer_col) / PARTITION BY / frame bound referencing outer col must be correlated */
+    CHECK(query_i64(db,
+        "SELECT sum((SELECT sum(v) OVER (ORDER BY CASE WHEN k = o.x THEN 0 ELSE k END) FROM win_in ORDER BY k LIMIT 1)) FROM outer_t o;",
+        NULL) == (10 + 30 + 40), "correlated window ORDER BY evaluates per outer row");
+    CHECK(query_i64(db,
+        "SELECT count(*) FROM outer_t o WHERE "
+        "(SELECT count(*) OVER (PARTITION BY (k = o.x)) FROM win_in ORDER BY k LIMIT 1) = CASE WHEN o.x = 1 THEN 1 ELSE 2 END;",
+        NULL) == 3, "correlated window PARTITION BY evaluates per outer row");
+    CHECK(query_i64(db,
+        "SELECT sum((SELECT sum(v) OVER (ORDER BY k ROWS BETWEEN o.x PRECEDING AND CURRENT ROW) FROM win_in ORDER BY k DESC LIMIT 1)) FROM outer_t o;",
+        NULL) == (50 + 60 + 60), "correlated window frame bound evaluates per outer row");
+
+    /* 22b. rowid in subquery over WITHOUT ROWID table resolves to outer table; json_each matches SQLite 3.51 */
+    CHECK(query_i64(db,
+        "SELECT count(*) FROM outer_t o WHERE EXISTS (SELECT 1 FROM wr_t WHERE wr_t.v = rowid);",
+        NULL) == 2, "rowid in WITHOUT ROWID subquery correlates to outer_t.rowid (rows 1 & 2)");
+    CHECK(query_i64(db,
+        "SELECT count(*) FROM outer_t o WHERE EXISTS (SELECT 1 FROM json_each('[1, 3]') WHERE value = o.rowid);",
+        NULL) == 2, "o.rowid in json_each subquery correlates to outer_t.rowid (rows 1 & 3)");
+    CHECK(query_i64(db,
+        "SELECT count(*) FROM outer_t o WHERE EXISTS (SELECT 1 FROM json_each('[1, 3]') WHERE value = rowid);",
+        NULL) == 0, "unqualified rowid in json_each resolves to json_each rowid (SQLite 3.51 parity)");
+
+    /* 22c. Volatile session functions (changes, total_changes, last_insert_rowid) never falsely hoisted as constant */
+    CHECK(exec_sql(db, "CREATE TABLE log_t(id INTEGER PRIMARY KEY, n INTEGER);") == SQLITE_OK, "log_t");
+    sqlite3_stmt *st = NULL;
+    CHECK(sqlite3_prepare_v2(db, "SELECT (SELECT last_insert_rowid())", -1, &st, NULL) == SQLITE_OK, "prep lir");
+    CHECK(exec_sql(db, "INSERT INTO log_t VALUES (101, 1);") == SQLITE_OK, "ins 101");
+    CHECK(sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int64(st, 0) == 101, "lir=101");
+    sqlite3_reset(st);
+    CHECK(exec_sql(db, "INSERT INTO log_t VALUES (202, 2);") == SQLITE_OK, "ins 202");
+    CHECK(sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int64(st, 0) == 202, "lir=202 after re-run");
+    sqlite3_finalize(st);
+
+    /* 22d. IN (SELECT ...) affinity & collation parity across hoisted, lazy-cached, and correlated paths
+     * Matches SQLite 3.51.0 semantics:
+     *   - RHS column affinity applies when subquery selects a column (e.g. c_txt TEXT), NOT for an expression (c_txt||'').
+     *   - LHS column collation (strength >= 1) overrides RHS collation; LHS expression (strength 0) falls back to RHS collation. */
+    /* Expression LHS (AFF_NONE) vs TEXT column RHS -> RHS TEXT affinity converts 1 -> '1', 2 -> '2' (2 matches) */
+    CHECK(query_i64(db, "SELECT count(*) FROM outer_t WHERE (x + 0) IN (SELECT c_txt FROM in_rhs);", NULL) == 2,
+          "hoisted (x+0) IN (SELECT text_col) -> 2");
+    CHECK(query_i64(db, "SELECT count(*) FROM outer_t WHERE (x + 0) IN (SELECT c_txt FROM in_rhs WHERE c_int = outer_t.x);", NULL) == 2,
+          "correlated (x+0) IN (SELECT text_col) -> 2");
+    /* Expression LHS (AFF_NONE) vs TEXT expression RHS (AFF_NONE) -> no conversion -> 0 matches */
+    CHECK(query_i64(db, "SELECT count(*) FROM outer_t WHERE (x + 0) IN (SELECT c_txt || '' FROM in_rhs);", NULL) == 0,
+          "hoisted (x+0) IN (SELECT text_expr) -> 0");
+    CHECK(query_i64(db, "SELECT count(*) FROM outer_t WHERE (x + 0) IN (SELECT c_txt || '' FROM in_rhs WHERE c_int = outer_t.x);", NULL) == 0,
+          "correlated (x+0) IN (SELECT text_expr) -> 0");
+    /* LHS INTEGER column applies INTEGER affinity to RHS '1'/'2' -> 2 matches */
+    CHECK(query_i64(db, "SELECT count(*) FROM outer_t WHERE x IN (SELECT c_txt FROM in_rhs);", NULL) == 2,
+          "hoisted int_col IN (SELECT text) -> 2");
+    CHECK(query_i64(db, "SELECT count(*) FROM outer_t WHERE x IN (SELECT c_txt FROM in_rhs WHERE c_int = outer_t.x);", NULL) == 2,
+          "correlated int_col IN (SELECT text) -> 2");
+    /* LHS BINARY column (strength 1) overrides RHS NOCASE column -> 0 matches */
+    CHECK(query_i64(db, "SELECT count(*) FROM outer_t WHERE s IN (SELECT c_nc FROM in_rhs);", NULL) == 0,
+          "hoisted binary_col IN (SELECT nocase_col) -> 0");
+    CHECK(query_i64(db, "SELECT count(*) FROM outer_t WHERE s IN (SELECT c_nc FROM in_rhs WHERE c_int = outer_t.x);", NULL) == 0,
+          "correlated binary_col IN (SELECT nocase_col) -> 0");
+    /* LHS expression (strength 0) falls back to RHS NOCASE column across ALL paths (hoisted, lazy-cached, correlated) -> 2 matches */
+    CHECK(query_i64(db, "SELECT count(*) FROM outer_t WHERE (s || '') IN (SELECT c_nc FROM in_rhs);", NULL) == 2,
+          "hoisted expr IN (SELECT nocase_col) -> 2");
+    CHECK(query_i64(db, "SELECT count(*) FROM outer_t WHERE (s || '') IN (SELECT c_nc FROM in_rhs WHERE c_int = outer_t.x);", NULL) == 2,
+          "correlated expr IN (SELECT nocase_col) -> 2");
+    /* Lazy-cached path in rt-eval.rkt (CASE short-circuit prevents eager hoist, hits EvSubqInCache) */
+    CHECK(query_i64(db, "SELECT count(*) FROM outer_t WHERE CASE WHEN id > 0 THEN (s || '') IN (SELECT c_nc FROM in_rhs) ELSE 0 END;", NULL) == 2,
+          "lazy-cached expr IN (SELECT nocase_col) -> 2");
+    /* LHS explicit COLLATE NOCASE DOES apply */
+    CHECK(query_i64(db, "SELECT count(*) FROM outer_t WHERE s COLLATE NOCASE IN (SELECT c_nc FROM in_rhs);", NULL) == 2,
+          "hoisted col COLLATE NOCASE IN (SELECT nocase_col) -> 2");
+    CHECK(query_i64(db, "SELECT count(*) FROM outer_t WHERE s COLLATE NOCASE IN (SELECT c_nc FROM in_rhs WHERE c_int = outer_t.x);", NULL) == 2,
+          "correlated col COLLATE NOCASE IN (SELECT nocase_col) -> 2");
+
+    sqlite3_close(db);
+}
+
+/* 23. PRAGMA database_list URI secret redaction & sqlite3_stmt_readonly for mutating pragmas */
+static void test_pragma_redaction_and_readonly(void) {
+    sqlite3 *db = NULL;
+    const char *uri = "mem://user:superpass@redact_bkt/app?access_key=AKIA123&secret_key=TOPSECRET&latency_us=1";
+    CHECK(sqlite3_open_v2(uri, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, NULL) == SQLITE_OK,
+          "open mem:// URI with query secrets");
+
+    sqlite3_stmt *st = NULL;
+    CHECK(sqlite3_prepare_v2(db, "PRAGMA database_list;", -1, &st, NULL) == SQLITE_OK, "prep database_list");
+    CHECK(sqlite3_step(st) == SQLITE_ROW, "step database_list");
+    const char *file_col = (const char *)sqlite3_column_text(st, 2);
+    CHECK(file_col != NULL && strcmp(file_col, "mem://redact_bkt/app") == 0,
+          "PRAGMA database_list redacted userinfo & query (got: %s)", file_col ? file_col : "(null)");
+    sqlite3_finalize(st);
+
+    static const struct { const char *sql; int want_ro; } ro_cases[] = {
+        { "PRAGMA wal_checkpoint", 0 },
+        { "PRAGMA branch_sweep(0)", 0 },
+        { "PRAGMA shrink_memory", 0 },
+        { "PRAGMA synchronous = OFF", 0 },
+        { "PRAGMA fullfsync = ON", 0 },
+        { "PRAGMA cache_size = 64", 0 },
+        { "PRAGMA journal_mode = WAL", 0 },
+        { "PRAGMA sync_ms = 50", 0 },
+        { "PRAGMA max_stale_ms = 50", 0 },
+        { "PRAGMA sync_remote", 0 },
+        { "VACUUM", 0 },
+        { "ANALYZE", 0 },
+        { "PRAGMA synchronous", 1 },
+        { "PRAGMA cache_size", 1 },
+        { "PRAGMA journal_mode", 1 },
+        { "PRAGMA user_version", 1 },
+        { "PRAGMA user_version = 5", 0 },
+    };
+    for (size_t i = 0; i < sizeof(ro_cases) / sizeof(ro_cases[0]); i++) {
+        CHECK(sqlite3_prepare_v2(db, ro_cases[i].sql, -1, &st, NULL) == SQLITE_OK, "prep %s", ro_cases[i].sql);
+        int ro = sqlite3_stmt_readonly(st);
+        CHECK(ro == ro_cases[i].want_ro, "stmt_readonly(%s) got %d want %d", ro_cases[i].sql, ro, ro_cases[i].want_ro);
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(db);
+}
+
 #define RUN_TEST(fn, label) do { \
     g_suite_failed = 0; \
     fn(); \
@@ -1137,6 +1300,9 @@ int main(void) {
     RUN_TEST(test_delete_only_index_scans,               "18. Delete-only index range-scan fast path & savepoint rollback");
     RUN_TEST(test_udf_aware_scalar_index,                "19. UDF-name-aware E.allow-scalar-index & reentrant UDF safety");
     RUN_TEST(test_affine_index_matching,                 "20. Sound affine index matching (PK, STRICT INT, non-STRICT '10abc' parity)");
+    RUN_TEST(test_correlated_subquery_in_select,         "21. Subquery about the row on the left of IN (SELECT ...)");
+    RUN_TEST(test_correlation_and_in_subq_semantics,     "22. Correlation (windows, WITHOUT ROWID/json_each rowid, volatile) & IN (SELECT ...)");
+    RUN_TEST(test_pragma_redaction_and_readonly,         "23. PRAGMA database_list URI redaction & stmt_readonly for mutating pragmas");
     printf("\nCorrectness Fixes Summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

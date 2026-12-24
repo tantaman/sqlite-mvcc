@@ -18,6 +18,7 @@
          "../storage/kbtree.rkt"
          "../storage/mvcc.rkt"
          "../storage/storage-io.rkt"
+         "../storage/time-slice.rkt"
          "../runtime/os-runtime.rkt"
          "../runtime/volcano-expr.rkt"
          "../grammar/sql-lexer-safe.rkt"
@@ -93,8 +94,10 @@
   rt-exec-set-error!
   rt-exec-set-error-bytes!
   rt-exec-set-error-slice!
+  rt-exec-clear-error!
   rt-exec-check-page-err!
   rt-env-check-interrupt!
+  rt-env-check-pause!
   rt-env-cat-clone
   rt-env-sdb-clone
   rt-env-has-tx?
@@ -244,6 +247,10 @@
   (set-field! env err code)
   (set-field! env errmsg (if (> n 0) (bytes-from-slice msg n) (bytes-empty))))
 
+(define-fn (rt-exec-clear-error! [env : (Mut RtExecEnv)]) -> Unit
+  (set-field! env err RT_SQLITE_OK)
+  (set-field! env errmsg (bytes-empty)))
+
 (define-fn (rt-exec-set-error-bytes! [env : (Mut RtExecEnv)] [code : i32] [msg : (Ref Bytes)]) -> Unit
   (let-view ([(s n) (bytes-slice msg)])
     (rt-exec-set-error-slice! env code s n)))
@@ -274,6 +281,13 @@
     (when cancelled
       (rt-exec-set-error! env RT_SQLITE_INTERRUPT (bytes-lit "interrupted")))
     cancelled))
+
+;; Lets other statements run if the time slice is used up, then checks as
+;; `rt-env-check-interrupt!` does. Not for the rows of a scan: an in-memory
+;; database is scanned inside `with-epoch`.
+(define-fn (rt-env-check-pause! [env : (Mut RtExecEnv)]) -> bool
+  (time-slice-check!)
+  (rt-env-check-interrupt! env))
 
 (define-fn (rt-opt-cat-clone [c : (Ref OptCatalogSnap)]) -> OptCatalogSnap #:inline always
   (match c [(CatSome sh) (CatSome (shared-clone sh))] [(CatNone) (CatNone)]))
@@ -361,6 +375,12 @@
     (match c
       [(CatSome sh) (CatSome (shared-clone sh))]
       [(CatNone) (CatNone)])))
+
+;; The schema for an evaluator, which only looks up enums in it. Every
+;; reference counts in a cell that all threads of the server share, so an
+;; evaluator that runs for each row must not take one without need.
+(define-fn (rt-env-enum-cat [env : (Ref RtExecEnv)] [has-enums : bool]) -> OptCatalogSnap #:inline always
+  (if has-enums (rt-env-cat-clone env) (CatNone)))
 
 (define-fn (rt-env-sdb-clone [env : (Ref RtExecEnv)]) -> OptSharedDb #:inline always
   (with-view ([s env -> sdb])
@@ -1215,6 +1235,43 @@
                          (sext i32 (field e bind-depth)) (sext i32 (field e bind-col-idx)) out)
       #t)))
 
+;; What a subquery's FROM entry names: 0 if it is unknown, 1 for the
+;; schema table, or else 10 + the table's id.
+(define-fn (rt-corr-table [cat-opt : (Ref OptCatalogSnap)] [ns : (Ref (Slice u8 nn))] [nn : u64]) -> u64
+  (when (slice-match-ci ns nn [("sqlite_master" "sqlite_schema") #t] [else #f]) (return 1))
+  (match cat-opt
+    [(CatNone) 0]
+    [(CatSome csh)
+     (let-view ([cat (shared-deref csh)])
+       (match (rt-catalog-find-table cat ns nn)
+         [(TmNone) 0]
+         [(TmSome tsh)
+          (let-view ([tm (shared-deref tsh)])
+            (+ (zext u64 (field tm table-id)) 10))]))]))
+
+(define-fn (rt-corr-has-col? [cat-opt : (Ref OptCatalogSnap)] [tok : u64] [col : (Ref CString)]) -> bool
+  (cond
+    [(cstring-null? col) #f]
+    [(= tok 1)
+     (let-view ([(cs cn) (cstring-view col)])
+       (slice-match-ci cs cn
+         [("type" "name" "tbl_name" "rootpage" "sql") #t]
+         [else #f]))]
+    [(>= tok 10)
+     (match cat-opt
+       [(CatNone) #f]
+       [(CatSome csh)
+        (let-view ([cat (shared-deref csh)])
+          (match (rt-catalog-table-at cat (trunc i32 (- tok 10)))
+            [(TmNone) #f]
+            [(TmSome tsh)
+             (let-view ([tm (shared-deref tsh)])
+               (with-view ([t tm -> owner])
+                 (or (rt-table-has-col-cstr? t col)
+                     (and (= (field (field t layout) without-rowid) 0)
+                          (sql-rowid-cstring? col)))))]))])]
+    [else #f]))
+
 (define-fn (rt-select-is-correlated? [env : (Ref RtExecEnv)] [subq : (Ref SqlSelect)]) -> bool
   (let ([cat-opt (rt-env-cat-clone env)])
     (handle
@@ -1223,45 +1280,8 @@
        (if (cstring-null? name)
            0
            (let-view ([(ns nn) (cstring-view name)])
-             (cond
-               [(match (rt-cte-lookup env ns nn) [(RsSome _) #t] [(RsNone) #f]) 0]
-               [(slice-match-ci ns nn [("sqlite_master" "sqlite_schema") #t] [else #f])
-                1]
-               [else
-                (match (rt-opt-cat-clone cat-opt)
-                  [(CatNone) 0]
-                  [(CatSome csh)
-                   (let-view ([cat (shared-deref csh)])
-                     (match (rt-catalog-find-table cat ns nn)
-                       [(TmNone) 0]
-                       [(TmSome tsh)
-                        (let-view ([tm (shared-deref tsh)])
-                          (+ (zext u64 (field tm table-id)) 10))]))])])))]
-      [(CorrTableHasCol tok col)
-       (cond
-         [(= tok 0) #f]
-         [(= tok 1)
-          (if (cstring-null? col)
-              #f
-              (let-view ([(cs cn) (cstring-view col)])
-                (slice-match-ci cs cn
-                  [("type" "name" "tbl_name" "rootpage" "sql") #t]
-                  [else #f])))]
-         [(>= tok 10)
-          (let ([tid (trunc i32 (- tok 10))])
-            (match (rt-opt-cat-clone cat-opt)
-              [(CatNone) #f]
-              [(CatSome csh)
-               (let-view ([cat (shared-deref csh)])
-                 (match (rt-catalog-table-at cat tid)
-                   [(TmNone) #f]
-                   [(TmSome tsh)
-                    (let-view ([tm (shared-deref tsh)])
-                      (with-view ([t tm -> owner])
-                        (or (rt-table-has-col-cstr? t col)
-                            (and (= (field (field t layout) without-rowid) 0)
-                                 (sql-rowid-cstring? col)))))]))]))]
-         [else #f])])))
+             (if (rt-opt-rs-some? (rt-cte-lookup env ns nn)) 0 (rt-corr-table cat-opt ns nn))))]
+      [(CorrTableHasCol tok col) (rt-corr-has-col? cat-opt tok col)])))
 
 ;; ============================================================================
 ;; 4. Subquery Hoisting Cache Helpers
@@ -1309,19 +1329,43 @@
           (let-view ([c (slice-at xs 0)])
             (sql-hoist-exists-find c (rt-ref-id e)))))))
 
-(define-fn (rt-plan-hoisted? [env : (Ref RtExecEnv)] [e : (Ref SqlExpr)]) -> bool
+(define-fn (rt-hoist-find-link [env : (Ref RtExecEnv)] [e : (Ref SqlExpr)]) -> i32
+  (with-view ([ec env -> exec-cache])
+    (let-view ([(xs xn) (optional-box-view ec)])
+      (if (= xn 0)
+          0
+          (let-view ([c (slice-at xs 0)])
+            (sql-hoist-link-find c (rt-ref-id e)))))))
+
+;; Answers `PlanHoisted`.
+(define-fn (rt-plan-hoisted? [env : (Ref RtExecEnv)] [e : (Ref SqlExpr)]) -> i32
   (let ([k (field e kind)])
     (cond
-      [(= k EXPR_SUBQ)    (rt-hoist-has-scalar? env e)]
-      [(= k EXPR_EXISTS)  (>= (rt-hoist-find-exists env e) 0)]
-      [(= k EXPR_IN_SUBQ) (rt-hoist-has-in-set? env e)]
-      [else #f])))
+      [(= k EXPR_SUBQ)    (if (rt-hoist-has-scalar? env e) 1 0)]
+      [(= k EXPR_EXISTS)  (if (>= (rt-hoist-find-exists env e) 0) 1 (rt-hoist-find-link env e))]
+      [(= k EXPR_IN_SUBQ) (if (rt-hoist-has-in-set? env e) 1 0)]
+      [else 0])))
 
 (define-fn (rt-expr-has-unhoisted-subquery? [env : (Ref RtExecEnv)] [e : (Ref SqlExpr)]) -> bool
   (handle (sql-unhoisted? e)
     [(PlanHoisted child) (rt-plan-hoisted? env child)]))
 
-(define-fn (rt-pre-hoist-where-slice! [env : (Mut RtExecEnv)] [e : (Ref SqlExpr)]
+;; Tokens for the columns of a common table, above those of any table.
+(define-const CORR_CTE : u64 #x100000000)
+
+(define-fn (rt-corr-cte-has-col? [ctes : (Ref (Vec OptSharedRs))] [i : u64] [col : (Ref CString)]) -> bool
+  (vec-with-ref ctes i
+    (lambda ([cte : (Ref OptSharedRs)])
+      (let ([emp-c (vec-new #:types (SqlResultColumn))] [emp-r (SqlResultRows (vec-new #:types (SqlResultRow)))]
+            [none (cstring-null)])
+        (let-view ([(cs cn _rows) (rt-opt-cte-cols-rows-view cte emp-c emp-r)])
+          (> (field (sql-scope-find-col cs cn #f none col) status) 0))))
+    #f))
+
+;; `all` is for a plan that needs every result before its first row. It
+;; also covers operands that may never be evaluated, and subqueries on the
+;; common tables of the statement, which are complete by then.
+(define-fn (rt-pre-hoist-where-slice! [env : (Mut RtExecEnv)] [e : (Ref SqlExpr)] [all : bool]
                                       [has0 : bool] [cols0 : (Ref (Slice SqlResultColumn nc0))] [nc0 : u64]
                                       [hr0 : bool]) -> Unit
   #:effects (RtExecSubq)
@@ -1332,12 +1376,14 @@
         [has-outer (or has0 (> (with-view ([os env -> outer-scopes]) (vec-len os)) 0))]
         [emp-r (vec-new #:types (SqlResultCell))]
         [emp-c (vec-new #:types (SqlResultColumn))]
-        [emp-cl (sql-collations)])
+        [emp-cl (sql-collations)]
+        [cat-opt (rt-env-cat-clone env)])
     (var [dummy-v : SqlResultCell (sql-null-cell)])
+    (var [ctes : (Vec OptSharedRs) (vec-new #:types (OptSharedRs))])
     (let-view ([(er en) (vec-slice emp-r)] [(ec ecn) (vec-slice emp-c)]
                [colls (rt-opt-colls-view dbh emp-cl)])
       (handle
-        (sql-pre-hoist-where! allow-h colls has-outer e)
+        (sql-pre-hoist-where! allow-h all colls has-outer e)
                    [(HoistExprKey ce) (rt-ref-id ce)]
                    [(HoistExecSubq subq esl out-cols out-rows)
                     (var [sub-rs : RtResultSet (rt-result-set-empty)])
@@ -1386,45 +1432,15 @@
                     (if (cstring-null? name)
                         0
                         (let-view ([(ns nn) (cstring-view name)])
-                          (cond
-                            [(match (rt-cte-lookup env ns nn) [(RsSome _) #t] [(RsNone) #f]) 0]
-                            [(slice-match-ci ns nn [("sqlite_master" "sqlite_schema") #t] [else #f])
-                             1]
-                            [else
-                             (match (rt-env-cat-clone env)
-                               [(CatNone) 0]
-                               [(CatSome csh)
-                                (let-view ([cat (shared-deref csh)])
-                                  (match (rt-catalog-find-table cat ns nn)
-                                    [(TmNone) 0]
-                                    [(TmSome tsh)
-                                     (let-view ([tm (shared-deref tsh)])
-                                       (+ (zext u64 (field tm table-id)) 10))]))])])))]
+                          (let ([cte (rt-cte-lookup env ns nn)])
+                            (cond
+                              [(not (rt-opt-rs-some? cte)) (rt-corr-table cat-opt ns nn)]
+                              [all (vec-push! ctes cte) (+ CORR_CTE (vec-len ctes))]
+                              [else 0]))))]
                    [(CorrTableHasCol tok col)
-                    (cond
-                      [(= tok 0) #f]
-                      [(= tok 1)
-                       (if (cstring-null? col)
-                           #f
-                           (let-view ([(cs cn) (cstring-view col)])
-                             (slice-match-ci cs cn
-                               [("type" "name" "tbl_name" "rootpage" "sql") #t]
-                               [else #f])))]
-                      [(>= tok 10)
-                       (let ([tid (trunc i32 (- tok 10))])
-                         (match (rt-env-cat-clone env)
-                           [(CatNone) #f]
-                           [(CatSome csh)
-                            (let-view ([cat (shared-deref csh)])
-                              (match (rt-catalog-table-at cat tid)
-                                [(TmNone) #f]
-                                [(TmSome tsh)
-                                 (let-view ([tm (shared-deref tsh)])
-                                   (with-view ([t tm -> owner])
-                                     (or (rt-table-has-col-cstr? t col)
-                                         (and (= (field (field t layout) without-rowid) 0)
-                                              (sql-rowid-cstring? col)))))]))]))]
-                      [else #f])]
+                    (if (> tok CORR_CTE)
+                        (rt-corr-cte-has-col? ctes (- tok (+ CORR_CTE 1)) col)
+                        (rt-corr-has-col? cat-opt tok col))]
                    [(ScopeColBind ce oaff ocoll)
                     (> (rt-scope-resolve-col-fast! env ce
                          has0 cols0 nc0 #f er en 0 hr0 0
@@ -1432,11 +1448,11 @@
                          #f dummy-v oaff ocoll) 0)]))))
 
 (define-fn (rt-pre-hoist-where! [env : (Mut RtExecEnv)] [e : (Ref SqlExpr)]
-                                [cols : (Ref SqlResultColumns)] [hr : bool]) -> Unit
+                                [all : bool] [cols : (Ref SqlResultColumns)] [hr : bool]) -> Unit
   #:effects (RtExecSubq)
   (with-view ([vs cols -> values])
     (let-view ([(cs cn) (boxed-slice-view vs)])
-      (rt-pre-hoist-where-slice! env e #t cs cn hr))))
+      (rt-pre-hoist-where-slice! env e all #t cs cn hr))))
 
 ;; ============================================================================
 ;; 5. FTS / Vector Index Lookup, Predicate Detection & Scalar Evaluator
@@ -2084,7 +2100,15 @@
                                                              (let-view ([c0 (slice-at cs 0)])
                                                                (sql-cmp-column-affinity (field c0 affinity)))
                                                              AFF_NONE))))]
-                                            [eff-c (if (> cstr 0) coll COLL_BINARY)])
+                                            [eff-c (if (>= cstr 1)
+                                                       coll
+                                                       (with-view ([sc sub-rs -> cols])
+                                                         (with-view ([sv sc -> values])
+                                                           (let-view ([(cs cn) (boxed-slice-view sv)])
+                                                             (if (> cn 0)
+                                                                 (let-view ([c0 (slice-at cs 0)])
+                                                                   (field c0 collation))
+                                                                 COLL_BINARY)))))])
                                         (rt-env-ensure-exec-cache! env)
                                         (with-view #:mut ([ec env -> exec-cache])
                                           (let-view ([(xs xn) (optional-box-mut-view ec)])
@@ -2270,7 +2294,7 @@
         (when pure-hit (return)))
       ;; 2. Full effectful evaluator (zero borrow of `env` via `pars-sh`/`cat-opt`/`dbh`!)
       (let ([pars-sh (shared-clone (field env params))]
-            [cat-opt (rt-env-cat-clone env)]
+            [cat-opt (rt-env-enum-cat env has-enums)]
             [emp-en (sql-enums-new)]
             [emp-cl (sql-collations)])
         (let-view ([pv (shared-deref pars-sh)])
@@ -2377,7 +2401,7 @@
       (when (>= pr 0) (return pr)))
     ;; 2. Full effectful evaluator
     (let ([pars-sh (shared-clone (field env params))]
-          [cat-opt (rt-env-cat-clone env)]
+          [cat-opt (rt-env-enum-cat env has-enums)]
           [emp-en (sql-enums-new)]
           [emp-cl (sql-collations)])
       (let-view ([pv (shared-deref pars-sh)])
@@ -2440,6 +2464,66 @@
         has0 cols0 nc0 has-r0 row0 nr0 rid0 hr0 sid0
         #f ec ecn #f er ern 0 #f))))
 
+;; Cold fallback for `rt-eval-expr-nosubq!` when `sql-eval-pure-expr!` cannot
+;; evaluate `e` directly (e.g. unresolved columns, custom collations, UDFs).
+(define-fn (rt-eval-expr-nosubq-slow!
+             [env : (Mut RtExecEnv)] [e : (Ref SqlExpr)]
+             [has0 : bool] [cols0 : (Ref (Slice SqlResultColumn nc0))] [nc0 : u64]
+             [has-r0 : bool] [row0 : (Ref (Slice SqlResultCell nr0))] [nr0 : u64]
+             [rid0 : i64] [hr0 : bool] [sid0 : u64]
+             [ctx : SqlEvalCtx] [depth : i32] [has-enums : bool]
+             [out : (Mut SqlResultCell)]) -> Unit
+  #:inline never
+  (let ([dbh (field env db-handle)]
+        [eff-nr0 (if has-r0 nr0 0)]
+        [emp-c (vec-new #:types (SqlResultColumn))]
+        [emp-r (vec-new #:types (SqlResultCell))]
+        [pars-sh (shared-clone (field env params))]
+        [cat-opt (rt-env-enum-cat env has-enums)]
+        [emp-en (sql-enums-new)]
+        [emp-cl (sql-collations)])
+    (let-view ([pv (shared-deref pars-sh)])
+      (let-view ([(ec ecn) (vec-slice emp-c)]
+                 [(er ern) (vec-slice emp-r)]
+                 [(ps pn) (vec-slice pv)]
+                 [r0 (sub-slice row0 0 eff-nr0)]
+                 [colls (rt-opt-colls-view dbh emp-cl)]
+                 [enums (rt-opt-enums-view cat-opt emp-en)])
+        (let ([sm (RtEvalScopeMeta has0 has-r0 rid0 hr0 sid0 #f #f 0 #f)])
+          (let ([ok
+                 (handle
+                   (sql-eval-expr! e r0 eff-nr0 er ern ps pn colls enums ctx depth out)
+                   [(ScopeColBind ce oaff ocoll)
+                    (var [dummy-v : SqlResultCell (sql-null-cell)])
+                    (> (rt-scope-resolve-col-fast! env ce
+                         (field sm has0) cols0 nc0 (field sm has-r0) row0 nr0 (field sm rid0) (field sm hr0) (field sm sid0)
+                         #f ec ecn #f er ern 0 #f
+                         #f dummy-v oaff ocoll) 0)]
+                   [(SqlCollateSlices sa na sb nb cl) (rt-custom-collate sa na sb nb cl)]
+                   [(ExtClockMillis) (rt-clock-millis)]
+                   [(ExtLocalOffset ts) (rt-local-offset-sec ts)]
+                   [(EvalResolveCol ce out-c)
+                    (var [dummy-aff : u8 0])
+                    (var [dummy-coll : u8 0])
+                    (rt-scope-resolve-col-fast! env ce
+                      (field sm has0) cols0 nc0 (field sm has-r0) row0 nr0 (field sm rid0) (field sm hr0) (field sm sid0)
+                      #f ec ecn #f er ern 0 #f
+                      #t out-c dummy-aff dummy-coll)]
+                   [(EvalAggOrWin ce out-c) (rt-eval-agg-or-win! env ce out-c)]
+                   [(EvalSubq _ce _d out-c) (mut-set! out-c (sql-null-cell)) #f]
+                   [(EvalCallSpecial ce args ac d out-c)
+                    (rt-eval-call-special-nosubq! env ce args ac d out-c)]
+                   [(EvalCallSpecial2 ce a0 a1 d out-c)
+                    (var [av : (Vec SqlResultCell) (vec-with-cap #:types (SqlResultCell) 2)])
+                    (vec-push! av (sql-cell-clone a0))
+                    (vec-push! av (sql-cell-clone a1))
+                    (let-view ([(as an) (vec-slice av)])
+                      (rt-eval-call-special-nosubq! env ce as an d out-c))]
+                   [(EvalSetError code msg mn rb)
+                    (when rb (set-field! env raise-rollback #t))
+                    (rt-exec-set-error-slice! env code msg mn)])])
+            (when (not ok) (mut-set! out (sql-null-cell)))))))))
+
 ;; Zero-`RtExecSubq`, zero-`Suspend` single-scope evaluators for `with-epoch` non-object scans.
 ;; Callers verify `(field (field e facts) subquery) == #f` before dispatching here.
 (define-fn (rt-eval-expr-nosubq!
@@ -2448,15 +2532,14 @@
              [has-r0 : bool] [row0 : (Ref (Slice SqlResultCell nr0))] [nr0 : u64]
              [rid0 : i64] [hr0 : bool] [sid0 : u64]
              [out : (Mut SqlResultCell)]) -> Unit
-  (when (!= (field env err) RT_SQLITE_OK)
+  (when (unlikely (!= (field env err) RT_SQLITE_OK))
     (mut-set! out (sql-null-cell))
     (return))
   (let ([has-agg (with-view ([ag env -> agg-results]) (not (box-empty? ag)))]
         [has-win (with-view ([wn env -> win-results]) (not (box-empty? wn)))]
         [ckey : u64 (if has0 (rt-result-cols-ptr-key cols0 nc0) 0)]
-        [emp-c (vec-new #:types (SqlResultColumn))]
         [emp-r (vec-new #:types (SqlResultCell))])
-    (let-view ([(ec ecn) (vec-slice emp-c)] [(er ern) (vec-slice emp-r)])
+    (let-view ([(er ern) (vec-slice emp-r)])
       (when (not has-agg)
         (let ([k (field e kind)])
           (when (= k EXPR_LIT)
@@ -2468,8 +2551,7 @@
             (rt-scope-read-at! env has0 has-r0 row0 nr0 rid0 hr0 #f #f er ern 0 #f
                                (sext i32 (field e bind-depth)) (sext i32 (field e bind-col-idx)) out)
             (return))))
-      (let* ([dbh (field env db-handle)]
-             [udf-mask (field env udf-mask)]
+      (let* ([udf-mask (field env udf-mask)]
              [has-enums (with-view ([c env -> cat]) (rt-opt-cat-has-enums? c))]
              [ctx (SqlEvalCtx sid0 ckey rid0 0 RT_MVCC_MAX_LENGTH udf-mask
                               (and has0 hr0) #f has-enums (or has-agg has-win) #t)]
@@ -2481,50 +2563,9 @@
                    (let-view ([(ps pn) (vec-slice pv)]
                               [r0 (sub-slice row0 0 eff-nr0)])
                      (sql-eval-pure-expr! e r0 eff-nr0 er ern ps pn ctx depth out))))])
-          (when pure-hit (return)))
-        (let ([pars-sh (shared-clone (field env params))]
-              [cat-opt (rt-env-cat-clone env)]
-              [emp-en (sql-enums-new)]
-              [emp-cl (sql-collations)])
-          (let-view ([pv (shared-deref pars-sh)])
-            (let-view ([(ps pn) (vec-slice pv)]
-                       [r0 (sub-slice row0 0 eff-nr0)]
-                       [colls (rt-opt-colls-view dbh emp-cl)]
-                       [enums (rt-opt-enums-view cat-opt emp-en)])
-              (let ([sm (RtEvalScopeMeta has0 has-r0 rid0 hr0 sid0 #f #f 0 #f)])
-                (let ([ok
-                       (handle
-                         (sql-eval-expr! e r0 eff-nr0 er ern ps pn colls enums ctx depth out)
-                         [(ScopeColBind ce oaff ocoll)
-                          (var [dummy-v : SqlResultCell (sql-null-cell)])
-                          (> (rt-scope-resolve-col-fast! env ce
-                               (field sm has0) cols0 nc0 (field sm has-r0) row0 nr0 (field sm rid0) (field sm hr0) (field sm sid0)
-                               #f ec ecn #f er ern 0 #f
-                               #f dummy-v oaff ocoll) 0)]
-                         [(SqlCollateSlices sa na sb nb cl) (rt-custom-collate sa na sb nb cl)]
-                         [(ExtClockMillis) (rt-clock-millis)]
-                         [(ExtLocalOffset ts) (rt-local-offset-sec ts)]
-                         [(EvalResolveCol ce out-c)
-                          (var [dummy-aff : u8 0])
-                          (var [dummy-coll : u8 0])
-                          (rt-scope-resolve-col-fast! env ce
-                            (field sm has0) cols0 nc0 (field sm has-r0) row0 nr0 (field sm rid0) (field sm hr0) (field sm sid0)
-                            #f ec ecn #f er ern 0 #f
-                            #t out-c dummy-aff dummy-coll)]
-                         [(EvalAggOrWin ce out-c) (rt-eval-agg-or-win! env ce out-c)]
-                         [(EvalSubq _ce _d out-c) (mut-set! out-c (sql-null-cell)) #f]
-                         [(EvalCallSpecial ce args ac d out-c)
-                          (rt-eval-call-special-nosubq! env ce args ac d out-c)]
-                         [(EvalCallSpecial2 ce a0 a1 d out-c)
-                          (var [av : (Vec SqlResultCell) (vec-with-cap #:types (SqlResultCell) 2)])
-                          (vec-push! av (sql-cell-clone a0))
-                          (vec-push! av (sql-cell-clone a1))
-                          (let-view ([(as an) (vec-slice av)])
-                            (rt-eval-call-special-nosubq! env ce as an d out-c))]
-                         [(EvalSetError code msg mn rb)
-                          (when rb (set-field! env raise-rollback #t))
-                          (rt-exec-set-error-slice! env code msg mn)])])
-                  (when (not ok) (mut-set! out (sql-null-cell))))))))))))
+          (when (likely pure-hit) (return)))
+        (rt-eval-expr-nosubq-slow! env e has0 cols0 nc0 has-r0 row0 nr0 rid0 hr0 sid0
+                                   ctx depth has-enums out)))))
 
 (define-fn (rt-eval-where-truthy-nosubq!
              [env : (Mut RtExecEnv)] [e : (Ref SqlExpr)]
@@ -2553,7 +2594,7 @@
                    (sql-eval-pure-where! e r0 eff-nr0 er ern ps pn ctx depth))))])
         (when (>= pr 0) (return pr)))
       (let ([pars-sh (shared-clone (field env params))]
-            [cat-opt (rt-env-cat-clone env)]
+            [cat-opt (rt-env-enum-cat env has-enums)]
             [emp-en (sql-enums-new)]
             [emp-cl (sql-collations)])
         (let-view ([pv (shared-deref pars-sh)])
@@ -3037,7 +3078,7 @@
                                  [(ExPreHoist we cols hr)
                                   (when has-outer
                                     (rt-env-push-outer-scope! env ocols onc has-orow orow orl orowid ohas-rowid outer-sid))
-                                  (rt-pre-hoist-where! env we cols hr)
+                                  (rt-pre-hoist-where! env we #f cols hr)
                                   (when has-outer (rt-env-pop-outer-scope! env))
                                   (field env err)]
                                  [(ExIndexFanout slot)

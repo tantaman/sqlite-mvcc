@@ -34,7 +34,7 @@
          "../sql-core/sql-compile.rkt"
          "../sql-core/sql-plan.rkt")
 
-(provide PlanHasUdf
+(provide PlanHasUdf PlanExprKey BindScopeHit bind-scope-find bind-cmp-aff bind-cmp-coll
          sql-plan-bind-filter!
          sql-plan-bind-output!
          sql-plan-bind-nested!
@@ -44,6 +44,9 @@
 
 ;; Query whether `(name, argc)` is shadowed by a connection scalar UDF.
 (define-effect (PlanHasUdf [name : (Ref (Slice u8 n))] [n : u64] [argc : i32]) -> bool #:call)
+
+;; The key under which the caller recorded a subquery's result in the plan.
+(define-effect (PlanExprKey [e : (Ref SqlExpr)]) -> u64 #:call)
 
 (define-const BV_PRED   : u8 0)
 (define-const BV_OUTPUT : u8 1)
@@ -270,7 +273,7 @@
                            [colls : (Ref SqlCollations)]
                            [enums : (Ref SqlEnums)] [has-enums : bool]
                            [depth : i32]) -> bool
-  #:effects (PlanHasUdf)
+  #:effects (PlanHasUdf PlanExprKey)
   (when (> depth 96) (return #f))
   (let ([kind (field e kind)])
     (when agg-mode
@@ -445,6 +448,21 @@
                (bind-expr-rec! eb p sc0 n0 hr0 sc1 n1 hr1 has1 split-lnc dmap dml
                                agg-mode agg-nodes na grp-exprs ng params np colls enums has-enums d))
              #t)]
+        [(EXPR_SUBQ EXPR_EXISTS EXPR_IN_SUBQ)
+         (let ([known (sql-plan-known! p (perform PlanExprKey e) (field e negated))])
+           (cond
+             [(<= known 0) (= known 0)]
+             [(= known 1)
+              (use-view [(xs cnt) (optional-box-view (field e a))])
+              (and (> cnt 0)
+                   (let-view ([ea (slice-at xs 0)])
+                     (bind-expr-rec! ea p sc0 n0 hr0 sc1 n1 hr1 has1 split-lnc dmap dml
+                                     agg-mode agg-nodes na grp-exprs ng params np colls enums has-enums d)))]
+             [else
+              (handle (sql-exists-link! e known)
+                [(SqlLink outer)
+                 (bind-expr-rec! outer p sc0 n0 hr0 sc1 n1 hr1 has1 split-lnc dmap dml
+                                 agg-mode agg-nodes na grp-exprs ng params np colls enums has-enums d)])]))]
         [else #f]))))
 
 (define-fn (bind-one-expr! [e : (Ref SqlExpr)] [p : (Mut SqlPlan)] [group : u8]
@@ -458,7 +476,7 @@
                            [params : (Ref (Slice SqlResultCell np))] [np : u64]
                            [colls : (Ref SqlCollations)]
                            [enums : (Ref SqlEnums)] [has-enums : bool]) -> bool
-  #:effects (PlanHasUdf)
+  #:effects (PlanHasUdf PlanExprKey)
   (and (bind-expr-rec! e p sc0 n0 hr0 sc1 n1 hr1 has1 split-lnc dmap dml
                        agg-mode agg-nodes na grp-exprs ng params np colls enums has-enums 0)
        (sql-plan-expr! p group)))
@@ -470,7 +488,7 @@
                               [params : (Ref (Slice SqlResultCell np))] [np : u64]
                               [colls : (Ref SqlCollations)]
                               [enums : (Ref SqlEnums)] [has-enums : bool]) -> bool
-  #:effects (PlanHasUdf)
+  #:effects (PlanHasUdf PlanExprKey)
   (let ([empty-dm (vec-new #:types (i32))]
         [empty-ex (vec-new #:types ((OptionalBox SqlExpr)))])
     (let-view ([(dm dml) (vec-slice empty-dm)]
@@ -485,7 +503,7 @@
                                [params : (Ref (Slice SqlResultCell np))] [np : u64]
                                [colls : (Ref SqlCollations)]
                                [enums : (Ref SqlEnums)] [has-enums : bool]) -> bool
-  #:effects (PlanHasUdf)
+  #:effects (PlanHasUdf PlanExprKey)
   (for-index ([i ne])
     (let-view ([slot (slice-at exprs i)])
       (use-view [(xs cnt) (optional-box-view slot)])
@@ -541,7 +559,7 @@
                                   [params : (Ref (Slice SqlResultCell npar))] [npar : u64]
                                   [colls : (Ref SqlCollations)]
                                   [enums : (Ref SqlEnums)] [has-enums : bool]) -> bool
-  #:effects (PlanHasUdf)
+  #:effects (PlanHasUdf PlanExprKey)
   (let ([count (if use-ids nid np)])
     (when (= count 0) (return #t))
     (let ([hr (sql-plan-node-preserves-rowid? p 0)]
@@ -577,7 +595,7 @@
                             [params : (Ref (Slice SqlResultCell npar))] [npar : u64]
                             [colls : (Ref SqlCollations)]
                             [enums : (Ref SqlEnums)] [has-enums : bool]) -> bool
-  #:effects (PlanHasUdf)
+  #:effects (PlanHasUdf PlanExprKey)
   (let ([empty-ex (vec-new #:types ((OptionalBox SqlExpr)))])
     (let-view ([(ex exl) (vec-slice empty-ex)])
       (for-index ([i no])
@@ -604,7 +622,7 @@
                                   [params : (Ref (Slice SqlResultCell npar))] [npar : u64]
                                   [colls : (Ref SqlCollations)]
                                   [enums : (Ref SqlEnums)] [has-enums : bool]) -> bool
-  #:effects (PlanHasUdf)
+  #:effects (PlanHasUdf PlanExprKey)
   (when (and (= npr 0) (not distinct) (= no 0) (= limit #xffffffffffffffff) (= offset 0))
     (return #t))
   (let* ([has-projs (> npr 0)]
@@ -688,7 +706,7 @@
                                   [params : (Ref (Slice SqlResultCell npar))] [npar : u64]
                                   [colls : (Ref SqlCollations)]
                                   [enums : (Ref SqlEnums)] [has-enums : bool]) -> bool
-  #:effects (PlanHasUdf)
+  #:effects (PlanHasUdf PlanExprKey)
   (when (> npairs 32) (return #f))
   (let ([lw (sql-plan-node-width p 1)]
         [rw (sql-plan-node-width p 0)])
@@ -726,7 +744,7 @@
                                   [params : (Ref (Slice SqlResultCell npar))] [npar : u64]
                                   [colls : (Ref SqlCollations)]
                                   [enums : (Ref SqlEnums)] [has-enums : bool]) -> bool
-  #:effects (PlanHasUdf)
+  #:effects (PlanHasUdf PlanExprKey)
   (let ([lw (sql-plan-node-width p 0)]
         [lhr (sql-plan-node-preserves-rowid? p 0)]
         [rncols (field (field tm layout) ncols)]
@@ -811,7 +829,7 @@
                                 [params : (Ref (Slice SqlResultCell npar))] [npar : u64]
                                 [colls : (Ref SqlCollations)]
                                 [enums : (Ref SqlEnums)] [has-enums : bool]) -> bool
-  #:effects (PlanHasUdf)
+  #:effects (PlanHasUdf PlanExprKey)
   (when (or (= ne 0) (> ne 16)) (return #f))
   (let ([lw (sql-plan-node-width p 1)]
         [rw (sql-plan-node-width p 0)]
@@ -867,7 +885,7 @@
                                [params : (Ref (Slice SqlResultCell npar))] [npar : u64]
                                [colls : (Ref SqlCollations)]
                                [enums : (Ref SqlEnums)] [has-enums : bool]) -> bool
-  #:effects (PlanHasUdf)
+  #:effects (PlanHasUdf PlanExprKey)
   (let ([ch-w (sql-plan-node-width p 0)]
         [ch-hr (sql-plan-node-preserves-rowid? p 0)]
         [ch-cols (clone-node-cols p 0)]

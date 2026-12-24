@@ -187,8 +187,9 @@ fn an_authored_sentence_goes_when_its_code_changes() {
     let keys = ws.ok(&["verify-index", "--keys"]);
     let key = keys.lines().find(|l| l.ends_with("#pile-len")).unwrap().split('\t').nth(1).unwrap().to_string();
     fs::create_dir_all(ws.0.join("scripts/duplicates")).unwrap();
-    let text = format!("{{\"{key}\": \"Counts the boxes in a pile.\"}}");
-    fs::write(ws.0.join("scripts/duplicates/descriptions.json"), text).unwrap();
+    // JSONL format with duplicate keys (as produced by `merge=union`) takes the latest entry.
+    let text = format!("[\"{key}\",\"Old text.\"]\n[\"{key}\",\"Counts the boxes in a pile.\"]\n");
+    fs::write(ws.0.join("scripts/duplicates/descriptions.jsonl"), text).unwrap();
     ws.has(&["def", "pile-len"], &["Counts the boxes in a pile."]);
     // A new local name keeps it, new code does not.
     fs::write(ws.0.join("shapes/shapes.rkt"), SHAPES.replace("[p : (Ref Pile)]) -> u64\n  (field p", "[q : (Ref Pile)]) -> u64\n  (field q")).unwrap();

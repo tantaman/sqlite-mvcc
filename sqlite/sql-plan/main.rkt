@@ -5,13 +5,13 @@
   (deps bedrock/std sqlite/common sqlite/grammar sqlite/storage sqlite/runtime sqlite/sql-core sqlite/sql-rows)
   (cone-excludes sqlite/s3 sqlite/search sqlite/sql-search sqlite/sql-exec sqlite/sql-write sqlite/sql-branch sqlite/sql-repl sqlite/rt sqlite/ext-abi sqlite daemon)
   (unsafe none)
-  (effects (allow PlanColumn PlanHoisted PlanOuter ScopeColBind SqlCollate))
+  (effects (allow CorrResolveFrom CorrTableHasCol PlanColumn PlanHoisted PlanOuter ScanTerm ScopeColBind SqlCollate SqlLink))
   (import-c none)
   (exports
     (from "sql-plan-base.rkt"
       SqlBaseRequest SqlBasePlan BaseEmit sql-base! SCAN_MODE_COUNT)
     (from "sql-volcano-plan.rkt"
-      sql-volcano-schema-table? sql-volcano-select-route! sql-volcano-point-probe?
+      sql-volcano-schema-table? sql-volcano-select-route! sql-volcano-ctes sql-volcano-point-probe?
       sql-volcano-note-range! sql-volcano-emit-base-node! sql-volcano-emit-ordered-node!
       sql-volcano-emit-loose-skip! sql-volcano-build-canonical-join-cols!
       sql-volcano-projection-plan! sql-volcano-join-remap! sql-volcano-join-combine!
@@ -37,8 +37,10 @@
   (entry "sql-plan-base.rkt"
     SqlBaseRequest SqlBasePlan BaseEmit sql-base! SCAN_MODE_COUNT)
   (entry "sql-plan-bind.rkt"
-    PlanHasUdf sql-plan-bind-filter! sql-plan-bind-output! sql-plan-bind-nested!
+    PlanHasUdf PlanExprKey sql-plan-bind-filter! sql-plan-bind-output! sql-plan-bind-nested!
     sql-plan-bind-lookup! sql-plan-bind-hash! sql-plan-bind-agg!)
+  (entry "sql-plan-exists.rkt"
+    SqlExistsSet sql-exists-set-new sql-exists-shape? sql-exists-set! ExistsTerm sql-exists-inner!)
   (entry "sql-plan-graph.rkt"
     SqlJoinGraph SqlJoinKey SqlJoinPlanStep JoinKey sql-join-graph sql-join-solve!)
   (entry "sql-plan-index.rkt"
@@ -70,8 +72,6 @@
   (entry "sql-plan-steps.rkt"
     SqlJoinOperator sql-join-stream! JoinFacts JoinEstimate JoinMerge JoinPrimary JoinIndex
     JoinRows JoinCombine JoinRemap JoinFilter)
-  (entry "sql-plan-terms.rkt"
-    ScanTerm sql-walk-terms!)
   (entry "sql-volcano-compile.rkt"
     VcSetError VcCheckPageErr VcClearErr VcGetErr VcEvalOuterExpr VcResolveTable
     VcBuildTableCols VcBindProj VcFreeProj VcProjMask VcExprMask VcProjOrderOk VcBindOutput
@@ -80,7 +80,7 @@
     VcJoinBuildCols VcJoinMasks VcJoinRunStream VcJoinEmpty VcProjectJoin VcJoinCleanup
     VcGroupLoose VcGroupFinish sql-vc-build-table-cols! sql-vc-compile-stream!)
   (entry "sql-volcano-plan.rkt"
-    sql-volcano-schema-table? sql-volcano-select-route! sql-volcano-point-probe?
+    sql-volcano-schema-table? sql-volcano-select-route! sql-volcano-ctes sql-volcano-point-probe?
     sql-volcano-note-range! sql-volcano-emit-base-node! sql-volcano-emit-ordered-node!
     sql-volcano-emit-loose-skip! sql-volcano-build-canonical-join-cols!
     sql-volcano-projection-plan! sql-volcano-join-remap! sql-volcano-join-combine!

@@ -849,6 +849,9 @@
 (export-c (db_worker_create_async [yield_quantum : u32] [fiber_stack_bytes : u64]) -> (Ptr u8)
   (unsafe (ptr-cast u8 (sql-worker-create-async yield_quantum fiber_stack_bytes))))
 
+(export-c (db_worker_set_time_slice [worker : (Ptr u8)] [slice_us : u64]) -> Unit
+  (sql-worker-set-time-slice! (unsafe (ptr-cast SqlWorker worker)) slice_us))
+
 (export-c (db_worker_set_wake_cb [worker : (Ptr u8)]
                                  [cb : (CFn ((Ptr u8)) -> Unit)]
                                  [user_data : (Ptr u8)]) -> Unit

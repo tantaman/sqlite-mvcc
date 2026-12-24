@@ -81,7 +81,7 @@
 
 ;; Derive the RANGE direction from the rules that sorted the rows.
 (define-fn (sql-windows-order! [s : (Mut SqlWindows)] [order : (Ref SqlOrder)] [np : u64]) -> bool
-  #:effects (SqlCollate)
+  #:effects (SqlCollate SqlCheckInterrupt)
   (unless (with-view #:mut ([frames s -> frames])
             (let-view ([(xs n) (vec-mut-slice frames)])
               (sql-window-order! order np xs n)))
