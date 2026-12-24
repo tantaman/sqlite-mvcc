@@ -111,6 +111,10 @@ Annotate bindings when no outer context fixes the width (e.g. `(loop ([i : u64 0
 `(continue outer ...)` can target enclosing loops directly without splitting into helper functions.
 Mutable `var` locals cannot appear in contracts or slice length indices; snapshot into `let` first.
 
+Write a state machine as a loop that starts with a `switch` on one of its variables, with the arms
+in the order the states usually follow each other: `(recur 2 ...)` jumps straight to the arm for 2
+if it comes later in the `switch`, like falling through a `case` in C.
+
 ### Integers
 
 | Operation | Meaning |

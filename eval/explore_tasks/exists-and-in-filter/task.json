@@ -1,0 +1,15 @@
+{
+  "id": "exists-and-in-filter",
+  "title": "Fix correlated EXISTS residual caching and WITHOUT ROWID IN-list filter dropping rows",
+  "category": "multi-package-bugfix",
+  "difficulty": "medium",
+  "source_commit": "c242d4c",
+  "code_files": [
+    "sqlite/sql-exec/sql-exists.rkt",
+    "sqlite/sql-plan/sql-volcano-plan.rkt"
+  ],
+  "test_files": [
+    "tests/test_read_paths.c"
+  ],
+  "grade_cmd": "make test-read-paths && ./build/test_read_paths"
+}

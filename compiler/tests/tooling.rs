@@ -36,13 +36,6 @@ fn run_bedrockc(args: &[&str]) -> Output {
         .expect("run bedrockc")
 }
 
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .to_path_buf()
-}
-
 fn assert_ok(out: &Output, label: &str) {
     if !out.status.success() {
         panic!(
@@ -244,180 +237,7 @@ fn fmt_check_in_place_stdout_width_and_dir() {
 }
 
 // ============================================================================
-// 3. `bedrockc show` CLI tests
-// ============================================================================
-
-#[test]
-fn show_overview_fn_struct_union_layout_proofs_calls() {
-    let dir = make_tmp_dir("show");
-    let file = write_file(
-        &dir,
-        "demo.rkt",
-        r#"#lang bedrock
-(provide Header Msg check-hdr)
-
-(define-effect BadHdr #:abort)
-
-(define-struct Header #:layout c
-  #:invariant (<= len 1024)
-  [tag : u8]
-  [len : u32]
-  [seq : u64])
-
-(define-union Msg
-  (Empty)
-  (Data [hdr : Header] [code : u32]))
-
-(define-fn (helper [x : u32]) -> u32
-  #:inline always
-  #:requires (< x 1000)
-  #:ensures (= result (+ x 1))
-  (+ x 1))
-
-(define-fn (check-hdr [h : (Ref Header)]) -> u32
-  #:effects (BadHdr)
-  (if (< (field h len) 500)
-      (helper (field h len))
-      (perform BadHdr)))
-"#,
-    );
-
-    // 1. Overview (no symbol)
-    let ov = run_bedrockc(&["show", "--no-cache", file.to_str().unwrap()]);
-    assert_ok(&ov, "show overview");
-    let ov_s = String::from_utf8_lossy(&ov.stdout);
-    assert!(ov_s.contains("Header"), "overview: {}", ov_s);
-    assert!(ov_s.contains("Msg"), "overview: {}", ov_s);
-    assert!(ov_s.contains("check-hdr"), "overview: {}", ov_s);
-    assert!(ov_s.contains("BadHdr"), "overview: {}", ov_s);
-
-    // 2. Single function with --proofs --calls --json
-    let fn_j = run_bedrockc(&[
-        "show",
-        "--no-cache",
-        file.to_str().unwrap(),
-        "check-hdr",
-        "--proofs",
-        "--calls",
-        "--json",
-    ]);
-    assert_ok(&fn_j, "show check-hdr --json");
-    let fn_s = String::from_utf8_lossy(&fn_j.stdout);
-    assert!(fn_s.contains("\"ok\": true"), "fn json: {}", fn_s);
-    assert!(fn_s.contains("\"BadHdr\""), "fn json: {}", fn_s);
-    assert!(fn_s.contains("\"helper\""), "expected callee helper: {}", fn_s);
-    assert!(fn_s.contains("\"proofs\""), "fn json: {}", fn_s);
-
-    // 3. Struct with --layout --json (tag@0 u8, len@4 u32, seq@8 u64 => size 16, align 8!)
-    let st_j = run_bedrockc(&[
-        "show",
-        "--no-cache",
-        file.to_str().unwrap(),
-        "Header",
-        "--layout",
-        "--json",
-    ]);
-    assert_ok(&st_j, "show Header --layout --json");
-    let st_s = String::from_utf8_lossy(&st_j.stdout);
-    assert!(st_s.contains("\"size\": 16"), "struct layout: {}", st_s);
-    assert!(st_s.contains("\"align\": 8"), "struct layout: {}", st_s);
-    assert!(st_s.contains("\"offset\": 4"), "len offset 4: {}", st_s);
-    assert!(st_s.contains("\"offset\": 8"), "seq offset 8: {}", st_s);
-    assert!(st_s.contains("(<= len 1024)"), "invariant: {}", st_s);
-
-    // 4. Union with --layout --json
-    let un_j = run_bedrockc(&[
-        "show",
-        "--no-cache",
-        file.to_str().unwrap(),
-        "Msg",
-        "--layout",
-        "--json",
-    ]);
-    assert_ok(&un_j, "show Msg --layout --json");
-    let un_s = String::from_utf8_lossy(&un_j.stdout);
-    assert!(un_s.contains("\"kind\": \"union\""), "union json: {}", un_s);
-    assert!(un_s.contains("\"tag_size\": 1"), "union json: {}", un_s);
-    assert!(un_s.contains("\"Empty\""), "union json: {}", un_s);
-    assert!(un_s.contains("\"Data\""), "union json: {}", un_s);
-
-    // 5. Missing symbol with --json exits 1 with clean error envelope
-    let miss = run_bedrockc(&[
-        "show",
-        "--no-cache",
-        file.to_str().unwrap(),
-        "does-not-exist",
-        "--json",
-    ]);
-    assert!(!miss.status.success());
-    let miss_s = String::from_utf8_lossy(&miss.stdout);
-    assert!(miss_s.contains("\"ok\":false"), "missing json: {}", miss_s);
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-// ============================================================================
-// 4. `bedrockc map` CLI tests (workspace & file modes)
-// ============================================================================
-
-#[test]
-fn map_workspace_and_file_modes() {
-    // 1. Workspace directory mode on real repo
-    let root = repo_root();
-    let ws = run_bedrockc(&[
-        "map",
-        root.to_str().unwrap(),
-        "--deps",
-        "--unsafe",
-        "--json",
-    ]);
-    assert_ok(&ws, "map repo --json");
-    let ws_s = String::from_utf8_lossy(&ws.stdout);
-    assert!(ws_s.contains("\"mode\": \"workspace\""), "ws json: {}", ws_s);
-    assert!(ws_s.contains("\"bedrock/std\""), "ws json: {}", ws_s);
-
-    // 2. File mode on multi-module program
-    let dir = make_tmp_dir("map-file");
-    write_file(
-        &dir,
-        "lib.rkt",
-        r#"#lang bedrock
-(provide lib-eff lib-fn)
-(define-effect lib-eff #:abort)
-(define-fn (lib-fn [x : u64]) -> u64
-  #:effects (lib-eff)
-  (if (= x 0) (perform lib-eff) x))
-"#,
-    );
-    let entry = write_file(
-        &dir,
-        "app.rkt",
-        r#"#lang bedrock
-(require "lib.rkt")
-(export-c (app_run [x : u64]) -> u64
-  (handle (lib-fn x)
-    [(lib-eff) 0]))
-"#,
-    );
-    let fm = run_bedrockc(&[
-        "map",
-        entry.to_str().unwrap(),
-        "--deps",
-        "--symbols",
-        "--json",
-    ]);
-    assert_ok(&fm, "map file --json");
-    let fm_s = String::from_utf8_lossy(&fm.stdout);
-    assert!(fm_s.contains("\"mode\": \"file\""), "file map: {}", fm_s);
-    assert!(fm_s.contains("\"module_count\": 2"), "file map: {}", fm_s);
-    assert!(fm_s.contains("\"lib-eff\""), "file map: {}", fm_s);
-    assert!(fm_s.contains("\"app_run\""), "file map: {}", fm_s);
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-// ============================================================================
-// 5. `bedrockc lint` CLI tests (all rules + --deny-warnings + --json + dir)
+// 3. `bedrockc lint` CLI tests (all rules + --deny-warnings + --json + dir)
 // ============================================================================
 
 #[test]
@@ -555,7 +375,7 @@ fn lint_catches_all_rules_and_honors_deny_warnings() {
 }
 
 // ============================================================================
-// 6. Real stdio `bedrockc lsp` JSON-RPC 2.0 integration test
+// 4. Real stdio `bedrockc lsp` JSON-RPC 2.0 integration test
 // ============================================================================
 
 #[test]

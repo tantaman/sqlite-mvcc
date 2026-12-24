@@ -1,0 +1,26 @@
+{
+  "id": "agg-filter-where",
+  "title": "Support FILTER (WHERE ...) on SQL aggregates and aggregate window functions",
+  "category": "cross-package-feature",
+  "difficulty": "hard",
+  "source_commit": "2df5423",
+  "code_files": [
+    "sqlite/grammar/sql-parser-ast.rkt",
+    "sqlite/grammar/sql-parser.rkt",
+    "sqlite/grammar/sql-syntax.rkt",
+    "sqlite/sql-core/main.rkt",
+    "sqlite/sql-core/sql-aggregate-expressions.rkt",
+    "sqlite/sql-core/sql-aggregate.rkt",
+    "sqlite/sql-core/sql-plan-expr.rkt",
+    "sqlite/sql-core/sql-resolve.rkt",
+    "sqlite/sql-exec/sql-agg-exec.rkt",
+    "sqlite/sql-exec/sql-exec-cache.rkt",
+    "sqlite/sql-exec/sql-expr-eval.rkt",
+    "sqlite/sql-exec/sql-select-exec.rkt",
+    "sqlite/sql-plan/sql-plan-bind.rkt"
+  ],
+  "test_files": [
+    "tests/test_read_paths.c"
+  ],
+  "grade_cmd": "make test-read-paths && ./build/test_read_paths"
+}

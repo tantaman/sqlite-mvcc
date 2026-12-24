@@ -29,21 +29,48 @@
  ;; Error type & constants
  OsError
  os-error-code
+ os-error-kind
+ os-error-would-block?
+ os-error-not-found?
+ os-error-permission-denied?
+ os-error-too-many-files?
+ os-error-message!
+ OS_ERR_OTHER
+ OS_ERR_NOT_FOUND
+ OS_ERR_PERMISSION_DENIED
+ OS_ERR_WOULD_BLOCK
+ OS_ERR_TOO_MANY_FILES
+ OS_ERR_INVALID_INPUT
+ OS_ERR_INTERRUPTED
+ OS_ERR_ALREADY_EXISTS
+ OS_ERR_BROKEN_PIPE
  OS_O_READ
  OS_O_WRITE
  OS_O_CREATE
  OS_O_TRUNC
  OS_O_APPEND
  OS_O_EXCL
+ OS_O_NONBLOCK
+ OS_FILE_UNKNOWN
+ OS_FILE_REG
+ OS_FILE_DIR
+ OS_FILE_OTHER
  OS_POLL_READ
  OS_POLL_WRITE
  OS_POLL_ERR
 
- ;; Clock, random, sleep, env, stdio
+ ;; Clock, random, sleep, time, args, env, stdio
  os-clock-realtime-s
  os-clock-monotonic-ns
  os-sleep-ns
  os-random-u64
+ OsDateTime
+ os-time-utc
+ os-time-local
+ OsArgs
+ os-args-from-c
+ os-args-count
+ os-arg-view
  os-env-get
  os-env-get-raw
  os-stdout-write!
@@ -51,8 +78,12 @@
  os-stdin-read!
  os-isatty?
 
- ;; Files & directories (RAII OsFile)
+ ;; Files & directories (RAII OsFile, OsDir, OsStat)
+ OsStat
  OsFile
+ OsDir
+ os-stat
+ os-lstat
  os-file-open
  os-file-close!
  os-file-read!
@@ -61,6 +92,7 @@
  os-file-pwrite!
  os-file-fsync!
  os-file-size
+ os-file-stat
  os-file-truncate!
  os-file-fd
  os-read-file
@@ -69,6 +101,9 @@
  os-mkdir
  os-unlink
  os-rename
+ os-dir-open
+ os-dir-next!
+ os-dir-next-typed!
 
  ;; Raw fs helpers for `with-os-fs`
  os-sys-fs-open
@@ -95,6 +130,8 @@
  tcp-read!
  tcp-write!
  tcp-write-all!
+ tcp-sendfile!
+ os-ignore-sigpipe!
  tcp-set-nonblock!
  tcp-set-nodelay!
  tcp-stream-fd
@@ -160,12 +197,28 @@
 (define-fn (os-err-from-neg64 [rc : i64]) -> OsError
   (if (< rc 0) (OsError (trunc i32 (- 0 rc))) (OsError (trunc i32 rc))))
 
-(define-const OS_O_READ   : u32 1)
-(define-const OS_O_WRITE  : u32 2)
-(define-const OS_O_CREATE : u32 4)
-(define-const OS_O_TRUNC  : u32 8)
-(define-const OS_O_APPEND : u32 16)
-(define-const OS_O_EXCL   : u32 32)
+(define-const OS_ERR_OTHER             : i32 0)
+(define-const OS_ERR_NOT_FOUND         : i32 1)
+(define-const OS_ERR_PERMISSION_DENIED : i32 2)
+(define-const OS_ERR_WOULD_BLOCK       : i32 3)
+(define-const OS_ERR_TOO_MANY_FILES    : i32 4)
+(define-const OS_ERR_INVALID_INPUT     : i32 5)
+(define-const OS_ERR_INTERRUPTED       : i32 6)
+(define-const OS_ERR_ALREADY_EXISTS    : i32 7)
+(define-const OS_ERR_BROKEN_PIPE       : i32 8)
+
+(define-const OS_O_READ     : u32 1)
+(define-const OS_O_WRITE    : u32 2)
+(define-const OS_O_CREATE   : u32 4)
+(define-const OS_O_TRUNC    : u32 8)
+(define-const OS_O_APPEND   : u32 16)
+(define-const OS_O_EXCL     : u32 32)
+(define-const OS_O_NONBLOCK : u32 64)
+
+(define-const OS_FILE_UNKNOWN : i32 -1)
+(define-const OS_FILE_REG     : i32 0)
+(define-const OS_FILE_DIR     : i32 1)
+(define-const OS_FILE_OTHER   : i32 2)
 
 (define-const OS_POLL_READ  : u32 1)
 (define-const OS_POLL_WRITE : u32 2)
@@ -175,11 +228,16 @@
 ;; 3. Granular C Runtime Imports (Independently Linked Only When Referenced!)
 ;; ============================================================================
 
-;; Clock & random
+;; Error classification & formatting (pure mappings from platform errno)
+(import-c (bedrock_os_error_kind [code : i32]) -> i32)
+(import-c (bedrock_os_strerror [code : i32] [out : (Ptr u8)] [cap : u64]) -> u64)
+
+;; Clock, random & calendar time conversion
 (import-c (bedrock_os_clock_realtime_s) -> i64 #:effects (OsClock))
 (import-c (bedrock_os_clock_monotonic_ns) -> u64 #:effects (OsClock))
 (import-c (bedrock_os_sleep_ns [ns : u64]) -> i32 #:effects (OsClock))
 (import-c (bedrock_os_random_u64) -> u64 #:effects (OsRandom))
+(import-c (bedrock_os_time_split [epoch-s : i64] [utc : i32] [out7 : (Ptr i32)]) -> i32)
 
 ;; Filesystem (close is used by RAII #:drop; acquisition/IO ops carry OsFs)
 (import-c (bedrock_os_open [path : (Ptr u8)] [plen : u64] [flags : u32] [mode : u32]) -> i32 #:effects (OsFs))
@@ -191,10 +249,16 @@
 (import-c (bedrock_os_fsync [fd : i32]) -> i32 #:effects (OsFs))
 (import-c (bedrock_os_fsize [fd : i32]) -> i64 #:effects (OsFs))
 (import-c (bedrock_os_ftruncate [fd : i32] [size : u64]) -> i32 #:effects (OsFs))
+(import-c (bedrock_os_stat [path : (Ptr u8)] [plen : u64] [follow : i32] [out-size : (Ptr i64)] [out-mtime : (Ptr i64)]) -> i32 #:effects (OsFs))
+(import-c (bedrock_os_fstat [fd : i32] [out-size : (Ptr i64)] [out-mtime : (Ptr i64)]) -> i32 #:effects (OsFs))
 (import-c (bedrock_os_exists [path : (Ptr u8)] [plen : u64]) -> i32 #:effects (OsFs))
 (import-c (bedrock_os_mkdir [path : (Ptr u8)] [plen : u64] [mode : u32]) -> i32 #:effects (OsFs))
 (import-c (bedrock_os_unlink [path : (Ptr u8)] [plen : u64]) -> i32 #:effects (OsFs))
 (import-c (bedrock_os_rename [oldp : (Ptr u8)] [olen : u64] [newp : (Ptr u8)] [nlen : u64]) -> i32 #:effects (OsFs))
+(import-c (bedrock_os_dir_open [path : (Ptr u8)] [plen : u64] [out-err : (Ptr i32)]) -> (Ptr u8) #:effects (OsFs))
+(import-c (bedrock_os_dir_next [dir : (Ptr u8)] [out : (Ptr u8)] [cap : u64]) -> i64 #:effects (OsFs))
+(import-c (bedrock_os_dir_next_typed [dir : (Ptr u8)] [out : (Ptr u8)] [cap : u64] [out-kind : (Ptr i32)]) -> i64 #:effects (OsFs))
+(import-c (bedrock_os_dir_close [dir : (Ptr u8)]) -> Unit)
 
 ;; Stdio & Env
 (import-c (bedrock_os_stdout_write [buf : (Ptr u8)] [n : u64]) -> i64 #:effects (OsStdio))
@@ -220,6 +284,8 @@
 (import-c (bedrock_os_sock_close [fd : i32]) -> i32)
 (import-c (bedrock_os_sock_set_nonblock [fd : i32] [nb : i32]) -> i32 #:effects (OsNet))
 (import-c (bedrock_os_sock_set_nodelay [fd : i32] [nd : i32]) -> i32 #:effects (OsNet))
+(import-c (bedrock_os_sendfile [sock-fd : i32] [file-fd : i32] [off : i64] [n : u64]) -> i64 #:effects (OsNet OsFs))
+(import-c (bedrock_os_ignore_sigpipe) -> Unit #:effects (OsNet))
 (import-c (bedrock_os_pipe [out-fds : (Ptr i32)]) -> i32 #:effects (OsNet))
 
 (import-c (bedrock_os_poller_new) -> i32 #:effects (OsNet))
@@ -248,6 +314,78 @@
 (define-fn (os-random-u64) -> u64
   #:effects (OsRandom)
   (bedrock_os_random_u64))
+
+;; Portable error classification & formatting
+(define-fn (os-error-kind [e : (Ref OsError)]) -> i32
+  (bedrock_os_error_kind (field e code)))
+
+(define-fn (os-error-would-block? [e : (Ref OsError)]) -> bool
+  (= (bedrock_os_error_kind (field e code)) OS_ERR_WOULD_BLOCK))
+
+(define-fn (os-error-not-found? [e : (Ref OsError)]) -> bool
+  (= (bedrock_os_error_kind (field e code)) OS_ERR_NOT_FOUND))
+
+(define-fn (os-error-permission-denied? [e : (Ref OsError)]) -> bool
+  (= (bedrock_os_error_kind (field e code)) OS_ERR_PERMISSION_DENIED))
+
+(define-fn (os-error-too-many-files? [e : (Ref OsError)]) -> bool
+  (= (bedrock_os_error_kind (field e code)) OS_ERR_TOO_MANY_FILES))
+
+(define-fn (os-error-message! [code : i32] [out : (Mut (Slice u8 cap))] [cap : u64]) -> u64
+  #:ensures (<= result cap)
+  (unsafe
+    (let ([n (bedrock_os_strerror code (slice-as-ptr out) cap)])
+      (if (<= n cap) n cap))))
+
+;; Broken-down calendar time (month 1..12, day 1..31, hour 0..23, minute 0..59, second 0..60, weekday 0..6 Sun..Sat)
+(define-struct OsDateTime #:layout c
+  [year    : i32]
+  [month   : u8]
+  [day     : u8]
+  [hour    : u8]
+  [minute  : u8]
+  [second  : u8]
+  [weekday : u8])
+
+(define-fn (os-time-split [epoch-s : i64] [utc : i32]) -> (Option OsDateTime)
+  (var ([parts : (Array i32 7) (array-repeat (trunc i32 0) 7)])
+    (let ([ok (let-view #:mut ([sl (array-slice parts)])
+                (unsafe (bedrock_os_time_split epoch-s utc (slice-as-ptr sl))))])
+      (if (!= ok 0)
+          (Some (OsDateTime (array-ref parts 0)
+                            (trunc u8 (array-ref parts 1))
+                            (trunc u8 (array-ref parts 2))
+                            (trunc u8 (array-ref parts 3))
+                            (trunc u8 (array-ref parts 4))
+                            (trunc u8 (array-ref parts 5))
+                            (trunc u8 (array-ref parts 6))))
+          (None)))))
+
+(define-fn (os-time-utc [epoch-s : i64]) -> (Option OsDateTime)
+  (os-time-split epoch-s 1))
+
+(define-fn (os-time-local [epoch-s : i64]) -> (Option OsDateTime)
+  (os-time-split epoch-s 0))
+
+;; Safe command-line argument wrapper over C (argc, argv)
+(define-struct OsArgs #:layout c
+  [count : u64]
+  [argv  : (Ptr (Ptr u8))])
+
+(define-fn (os-args-from-c [argc : i32] [argv : (Ptr (Ptr u8))]) -> OsArgs
+  (OsArgs (if (< argc 0) 0 (zext u64 argc)) argv))
+
+(define-fn (os-args-count [a : (Ref OsArgs)]) -> u64
+  (field a count))
+
+(define-view (os-arg-view [a : (Ref OsArgs)] [i : u64]) -> ([s : (Ref (Slice u8 n))] [n : u64])
+  (unsafe
+    (let* ([p (if (< i (field a count)) (ptr-read (ptr-add (field a argv) i)) (null-ptr u8))]
+           [n (if (ptr-null? p)
+                  0
+                  (loop ([k : u64 0]) (if (= (ptr-read (ptr-add p k)) 0) k (recur (+ k 1)))))]
+           [s (slice-from-raw-parts p n)])
+      (yield s n))))
 
 (define-fn (os-env-get-raw [key : (Ref (Slice u8 klen))] [klen : u64]
                            [out : (Mut (Slice u8 cap))] [cap : u64]) -> i64
@@ -298,8 +436,29 @@
   (!= (bedrock_os_isatty fd) 0))
 
 ;; ============================================================================
-;; 5. Files & Directories (`OsFile` RAII Handle)
+;; 5. Files & Directories (`OsStat`, `OsFile`, `OsDir` RAII Handles)
 ;; ============================================================================
+
+(define-struct OsStat #:layout c
+  [kind  : i32]
+  [size  : i64]
+  [mtime : i64])
+
+(define-fn (os-stat-impl [path : (Ref (Slice u8 plen))] [plen : u64] [follow : i32]) -> (Result OsStat OsError)
+  #:effects (OsFs)
+  (var ([size : i64 0] [mtime : i64 0])
+    (let ([rc (unsafe (bedrock_os_stat (slice-as-ptr path) plen follow (mut-as-ptr size) (mut-as-ptr mtime)))])
+      (if (< rc 0)
+          (Err (os-err-from-neg32 rc))
+          (Ok (OsStat rc size mtime))))))
+
+(define-fn (os-stat [path : (Ref (Slice u8 plen))] [plen : u64]) -> (Result OsStat OsError)
+  #:effects (OsFs)
+  (os-stat-impl path plen 1))
+
+(define-fn (os-lstat [path : (Ref (Slice u8 plen))] [plen : u64]) -> (Result OsStat OsError)
+  #:effects (OsFs)
+  (os-stat-impl path plen 0))
 
 (define-struct OsFile #:layout c #:drop os-file-drop #:send
   [fd : i32])
@@ -372,6 +531,14 @@
   #:effects (OsFs)
   (let ([rc (bedrock_os_fsize (field f fd))])
     (if (< rc 0) (Err (os-err-from-neg64 rc)) (Ok (zext u64 rc)))))
+
+(define-fn (os-file-stat [f : (Ref OsFile)]) -> (Result OsStat OsError)
+  #:effects (OsFs)
+  (var ([size : i64 0] [mtime : i64 0])
+    (let ([rc (unsafe (bedrock_os_fstat (field f fd) (mut-as-ptr size) (mut-as-ptr mtime)))])
+      (if (< rc 0)
+          (Err (os-err-from-neg32 rc))
+          (Ok (OsStat rc size mtime))))))
 
 (define-fn (os-file-truncate! [f : (Mut OsFile)] [size : u64]) -> (Result Unit OsError)
   #:effects (OsFs)
@@ -452,6 +619,50 @@
   (unsafe
     (let ([rc (bedrock_os_rename (slice-as-ptr oldp) olen (slice-as-ptr newp) nlen)])
       (if (< rc 0) (Err (os-err-from-neg32 rc)) (Ok (void))))))
+
+;; RAII directory iterator (`OsDir`) skipping "." and "..".
+(define-struct OsDir #:layout c #:drop os-dir-drop #:send
+  [raw : (Ptr u8)])
+
+(define-fn (os-dir-drop [d : (Mut OsDir)]) -> Unit
+  (unsafe
+    (let ([p (field d raw)])
+      (set-field! d raw (null-ptr u8))
+      (unless (ptr-null? p)
+        (bedrock_os_dir_close p)))))
+
+(define-fn (os-dir-open [path : (Ref (Slice u8 plen))] [plen : u64]) -> (Result OsDir OsError)
+  #:effects (OsFs)
+  (var ([err : i32 0])
+    (unsafe
+      (let ([p (bedrock_os_dir_open (slice-as-ptr path) plen (mut-as-ptr err))])
+        (if (ptr-null? p)
+            (Err (OsError err))
+            (Ok (OsDir p)))))))
+
+(define-fn (os-dir-next! [d : (Mut OsDir)] [out : (Mut (Slice u8 cap))] [cap : u64]) -> (Option u64)
+  #:effects (OsFs)
+  (unsafe
+    (let ([p (field d raw)])
+      (if (ptr-null? p)
+          (None)
+          (let ([rc (bedrock_os_dir_next p (slice-as-ptr out) cap)])
+            (if (and (>= rc 0) (<= (sext u64 rc) cap))
+                (Some (sext u64 rc))
+                (None)))))))
+
+(define-fn (os-dir-next-typed! [d : (Mut OsDir)] [out : (Mut (Slice u8 cap))] [cap : u64]
+                               [out-kind : (Mut i32)]) -> (Option u64)
+  #:effects (OsFs)
+  (mut-set! out-kind OS_FILE_UNKNOWN)
+  (unsafe
+    (let ([p (field d raw)])
+      (if (ptr-null? p)
+          (None)
+          (let ([rc (bedrock_os_dir_next_typed p (slice-as-ptr out) cap (mut-as-ptr out-kind))])
+            (if (and (>= rc 0) (<= (sext u64 rc) cap))
+                (Some (sext u64 rc))
+                (None)))))))
 
 ;; Bridge helpers for `with-os-fs` (matching `bedrock/std/sys` effect signatures)
 (define-fn (os-sys-fs-open [path : (Ref (Slice u8 plen))] [plen : u64]) -> i32
@@ -622,6 +833,15 @@
   #:effects (OsNet)
   (let ([rc (bedrock_os_sock_set_nonblock (field s fd) (if nonblock? 1 0))])
     (if (< rc 0) (Err (os-err-from-neg32 rc)) (Ok (void)))))
+
+(define-fn (tcp-sendfile! [s : (Mut TcpStream)] [f : (Ref OsFile)] [off : u64] [n : u64]) -> (Result u64 OsError)
+  #:effects (OsNet OsFs)
+  (let ([rc (bedrock_os_sendfile (field s fd) (field f fd) (sext i64 off) n)])
+    (if (< rc 0) (Err (os-err-from-neg64 rc)) (Ok (zext u64 rc)))))
+
+(define-fn (os-ignore-sigpipe!) -> Unit
+  #:effects (OsNet)
+  (bedrock_os_ignore_sigpipe))
 
 (define-fn (tcp-set-nodelay! [s : (Mut TcpStream)] [nodelay? : bool]) -> (Result Unit OsError)
   #:effects (OsNet)

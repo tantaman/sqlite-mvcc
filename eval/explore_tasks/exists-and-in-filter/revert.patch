@@ -1,0 +1,104 @@
+diff --git b/sqlite/sql-exec/sql-exists.rkt a/sqlite/sql-exec/sql-exists.rkt
+index 27f47ad..854b669 100644
+--- b/sqlite/sql-exec/sql-exists.rkt
++++ a/sqlite/sql-exec/sql-exists.rkt
+@@ -554,8 +554,6 @@
+   (if need-all #xffffffffffffffff mask))
+ 
+ ;; Try compiling a single residual conjunct (`n-res == 1`) into `inner_col op const_int`.
+-;; The value is cached with the plan and reused for every outer row, so a
+-;; column, which here can only be an outer one, does not count as constant.
+ (define-fn (ex-compile-fast-int! [where-slot : (Ref (OptionalBox SqlExpr))] [res-mask : u32]
+                                  [tm : (Ref SqlTable)] [lbl : (Ref CString)] [is-inner : bool]
+                                  [out-col : (Mut i32)] [out-op : (Mut i32)] [out-val : (Mut i64)]) -> bool
+@@ -583,10 +581,10 @@
+                        (when (and (> an 0) (> bn 0))
+                          (let-view ([ea (slice-at ax 0)] [eb (slice-at bx 0)])
+                            (let ([ci-a (ex-inner-col-idx ea tm lbl)])
+-                             (if (and (>= ci-a 0) (not (sql-column? eb)) (perform ExConstIntBound eb is-inner rval))
++                             (if (and (>= ci-a 0) (perform ExConstIntBound eb is-inner rval))
+                                  (begin (set! rci ci-a) (set! ok #t))
+                                  (let ([ci-b (ex-inner-col-idx eb tm lbl)])
+-                                   (when (and (>= ci-b 0) (not (sql-column? ea)) (perform ExConstIntBound ea is-inner rval))
++                                   (when (and (>= ci-b 0) (perform ExConstIntBound ea is-inner rval))
+                                      (set! rci ci-b)
+                                      (set! rop (ex-flip-cmp-op rop))
+                                      (set! ok #t))))))))
+diff --git b/sqlite/sql-plan/sql-volcano-plan.rkt a/sqlite/sql-plan/sql-volcano-plan.rkt
+index 84a670f..a48e020 100644
+--- b/sqlite/sql-plan/sql-volcano-plan.rkt
++++ a/sqlite/sql-plan/sql-volcano-plan.rkt
+@@ -424,7 +424,7 @@
+       (unless (and ok (sql-plan-set-top-table-schema! plan tm label ll colls (not without)))
+         (return #f))
+       (when (> nid 0)
+-        (unless (sql-plan-bind-filter! plan terms nt ids nid #t params np colls enums has-enums)
++        (unless (sql-plan-bind-filter! plan terms nt ids nid (not without) params np colls enums has-enums)
+           (return #f)))
+       #t)))
+ 
+@@ -470,7 +470,7 @@
+     (unless (and ok (sql-plan-set-top-table-schema! plan tm label ll colls (not without)))
+       (return #f))
+     (when (> nid 0)
+-      (unless (sql-plan-bind-filter! plan terms nt ids nid #t params np colls enums has-enums)
++      (unless (sql-plan-bind-filter! plan terms nt ids nid (not without) params np colls enums has-enums)
+         (return #f)))
+     (when has-proj
+       (let ([emp-o (vec-new #:types (SqlTerm))]
+diff --git a/tests/test_read_paths.c b/tests/test_read_paths.c
+index be24fc5..32a3f88 100644
+--- a/tests/test_read_paths.c
++++ b/tests/test_read_paths.c
+@@ -1680,42 +1680,6 @@ static void bare_columns_follow_extreme(sqlite3 *db) {
+     query(db, "SELECT substr(body,1,5) FROM (SELECT max(id), body FROM log)", "4000:");
+ }
+ 
+-static void in_list_with_other_terms(sqlite3 *db) {
+-    /* WITHOUT ROWID tables checked the listed column a second time without
+-     * having read it, and so lost every row. */
+-    exec(db, "CREATE TABLE wr(k INTEGER, n INTEGER, g INTEGER, u INTEGER UNIQUE, PRIMARY KEY(k)) WITHOUT ROWID;"
+-             "INSERT INTO wr VALUES(1,5,7,10),(2,6,8,20),(3,0,9,30),(4,7,4,40)");
+-    static const struct { const char *sql, *expected; } cases[] = {
+-        {"SELECT group_concat(g,'|') FROM (SELECT g FROM wr WHERE k IN (1,3,4,5) AND n > 0 ORDER BY g)", "4|7"},
+-        {"SELECT g FROM wr WHERE k IN (1,3) AND n > 0", "7"},
+-        {"SELECT group_concat(g,'|') FROM (SELECT g FROM wr WHERE u IN (10,30,40) AND n IS NOT NULL ORDER BY g)", "4|7|9"},
+-        {"SELECT group_concat(g,'|') FROM (SELECT g FROM wr WHERE (k = 1 OR k = 4) AND n > 0 ORDER BY g)", "4|7"},
+-        {"SELECT g FROM wr WHERE k IN (1,3,4) AND n > 0 ORDER BY k DESC LIMIT 1", "4"},
+-    };
+-    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) query(db, cases[i].sql, cases[i].expected);
+-}
+-
+-static void exists_compares_current_row(sqlite3 *db) {
+-    /* The plan kept the first outer row's value for the comparison that the
+-     * index does not cover. */
+-    exec(db, "CREATE TABLE eo(id INTEGER PRIMARY KEY, n INTEGER);"
+-             "CREATE TABLE ei(fk INTEGER, tag TEXT, n INTEGER);"
+-             "CREATE INDEX ei_tag ON ei(tag);"
+-             "INSERT INTO eo VALUES(1,1),(2,2),(3,3),(4,4);"
+-             "INSERT INTO ei VALUES(2,'2',20),(4,'2',40),(1,'9',10)");
+-    query(db, "SELECT group_concat(id,'|') FROM (SELECT id FROM eo WHERE EXISTS "
+-              "(SELECT 1 FROM ei WHERE ei.fk = eo.id AND ei.tag = '2') ORDER BY id)", "2|4");
+-    query(db, "SELECT group_concat(id,'|') FROM (SELECT id FROM eo WHERE NOT EXISTS "
+-              "(SELECT 1 FROM ei WHERE ei.tag = '2' AND ei.fk = eo.id) ORDER BY id)", "1|3");
+-    sqlite3_stmt *st = prepare(db, "SELECT count(*) FROM eo WHERE EXISTS "
+-                                   "(SELECT 1 FROM ei WHERE ei.tag = '2' AND ei.n = ?1)");
+-    CHECK(sqlite3_bind_int(st, 1, 20) == SQLITE_OK);
+-    expect_text(st, "4");
+-    CHECK(sqlite3_bind_int(st, 1, 21) == SQLITE_OK);
+-    expect_text(st, "0");
+-    CHECK(sqlite3_finalize(st) == SQLITE_OK);
+-}
+-
+ static void numeric_aggregates(sqlite3 *db) {
+     exec(db, "CREATE TABLE samples(a INTEGER, b REAL, label);"
+              "INSERT INTO samples VALUES(1,1.5,'aé'),(2,2.5,x'0077'),"
+@@ -1816,8 +1780,6 @@ int main(void) {
+     decimal_rounding(db);
+     formatted_aggregates(db);
+     bare_columns_follow_extreme(db);
+-    in_list_with_other_terms(db);
+-    exists_compares_current_row(db);
+     numeric_aggregates(db);
+     CHECK(sqlite3_close(writer) == SQLITE_OK);
+     CHECK(sqlite3_close(db) == SQLITE_OK);

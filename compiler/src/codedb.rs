@@ -708,7 +708,7 @@ fn join_doc_and_form(doc: &str, form: &str) -> String {
 
 #[derive(Default)]
 pub struct ExprSignals {
-    calls: BTreeSet<String>, // callee qnames (relative mod_path::name)
+    pub calls: BTreeSet<String>, // callee qnames (relative mod_path::name)
     is_unsafe: bool,
     uses_simd: bool,
     uses_atomics: bool,
@@ -725,7 +725,7 @@ fn resolve_kref_qname(r: &KRef, cur_rel_mod: &str, repo_root: &Path) -> String {
     }
 }
 
-fn walk_expr_signals(
+pub fn walk_expr_signals(
     e: &Expr,
     cur_rel_mod: &str,
     repo_root: &Path,
@@ -741,10 +741,28 @@ fn walk_expr_signals(
         | ExprKind::Bool(_)
         | ExprKind::Unit
         | ExprKind::SizeOf(_)
-        | ExprKind::StructMakeNamed { .. }
-        | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
         | ExprKind::StaticRef { .. }
         | ExprKind::TlsGet { .. } => {}
+        // Present only before elaboration.
+        ExprKind::StructMakeNamed { struct_ref, named_fields, .. } => {
+            sig.calls
+                .insert(resolve_kref_qname(struct_ref, cur_rel_mod, repo_root));
+            for (_, f) in named_fields {
+                walk_expr_signals(f, cur_rel_mod, repo_root, sig);
+            }
+        }
+        ExprKind::LetElse { target, body, else_br, .. } => {
+            walk_expr_signals(target, cur_rel_mod, repo_root, sig);
+            walk_expr_signals(body, cur_rel_mod, repo_root, sig);
+            walk_expr_signals(else_br, cur_rel_mod, repo_root, sig);
+        }
+        ExprKind::Try(inner) => walk_expr_signals(inner, cur_rel_mod, repo_root, sig),
+        ExprKind::TryOr { expr, eff_ref } => {
+            sig.effects_performed.insert(eff_ref.name.to_string());
+            sig.calls
+                .insert(resolve_kref_qname(eff_ref, cur_rel_mod, repo_root));
+            walk_expr_signals(expr, cur_rel_mod, repo_root, sig);
+        }
         ExprKind::TlsSet { val, .. } => walk_expr_signals(val, cur_rel_mod, repo_root, sig),
         ExprKind::DestructStruct { target, body, .. } => {
             walk_expr_signals(target, cur_rel_mod, repo_root, sig);

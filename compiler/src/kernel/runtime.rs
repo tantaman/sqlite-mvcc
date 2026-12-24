@@ -69,10 +69,13 @@ pub const ALL_RUNTIME_SYMBOLS: &[&str] = &[
     "bedrock_rwlock_trywrlock",
     "bedrock_rwlock_unlock",
     "bedrock_sync_trap",
+    "bedrock_os_error_kind",
+    "bedrock_os_strerror",
     "bedrock_os_clock_realtime_s",
     "bedrock_os_clock_monotonic_ns",
     "bedrock_os_sleep_ns",
     "bedrock_os_random_u64",
+    "bedrock_os_time_split",
     "bedrock_os_open",
     "bedrock_os_close",
     "bedrock_os_read",
@@ -82,10 +85,16 @@ pub const ALL_RUNTIME_SYMBOLS: &[&str] = &[
     "bedrock_os_fsync",
     "bedrock_os_fsize",
     "bedrock_os_ftruncate",
+    "bedrock_os_stat",
+    "bedrock_os_fstat",
     "bedrock_os_exists",
     "bedrock_os_mkdir",
     "bedrock_os_unlink",
     "bedrock_os_rename",
+    "bedrock_os_dir_open",
+    "bedrock_os_dir_next",
+    "bedrock_os_dir_next_typed",
+    "bedrock_os_dir_close",
     "bedrock_os_stdout_write",
     "bedrock_os_stderr_write",
     "bedrock_os_stdin_read",
@@ -105,6 +114,8 @@ pub const ALL_RUNTIME_SYMBOLS: &[&str] = &[
     "bedrock_os_sock_close",
     "bedrock_os_sock_set_nonblock",
     "bedrock_os_sock_set_nodelay",
+    "bedrock_os_sendfile",
+    "bedrock_os_ignore_sigpipe",
     "bedrock_os_pipe",
     "bedrock_os_poller_new",
     "bedrock_os_poller_close",
@@ -609,10 +620,13 @@ pub fn emit_c_runtime_source(symbols: &HashSet<String>) -> Option<String> {
         || syms.contains("bedrock_rwlock_unlock")
         || syms.contains("bedrock_sync_trap");
 
+    let need_os_err = syms.contains("bedrock_os_error_kind")
+        || syms.contains("bedrock_os_strerror");
     let need_os_clock = syms.contains("bedrock_os_clock_realtime_s")
         || syms.contains("bedrock_os_clock_monotonic_ns")
         || syms.contains("bedrock_os_sleep_ns")
-        || syms.contains("bedrock_os_random_u64");
+        || syms.contains("bedrock_os_random_u64")
+        || syms.contains("bedrock_os_time_split");
     let need_os_fs = syms.contains("bedrock_os_open")
         || syms.contains("bedrock_os_close")
         || syms.contains("bedrock_os_read")
@@ -622,10 +636,16 @@ pub fn emit_c_runtime_source(symbols: &HashSet<String>) -> Option<String> {
         || syms.contains("bedrock_os_fsync")
         || syms.contains("bedrock_os_fsize")
         || syms.contains("bedrock_os_ftruncate")
+        || syms.contains("bedrock_os_stat")
+        || syms.contains("bedrock_os_fstat")
         || syms.contains("bedrock_os_exists")
         || syms.contains("bedrock_os_mkdir")
         || syms.contains("bedrock_os_unlink")
         || syms.contains("bedrock_os_rename");
+    let need_os_dir = syms.contains("bedrock_os_dir_open")
+        || syms.contains("bedrock_os_dir_next")
+        || syms.contains("bedrock_os_dir_next_typed")
+        || syms.contains("bedrock_os_dir_close");
     let need_os_stdio = syms.contains("bedrock_os_stdout_write")
         || syms.contains("bedrock_os_stderr_write")
         || syms.contains("bedrock_os_stdin_read")
@@ -645,13 +665,15 @@ pub fn emit_c_runtime_source(symbols: &HashSet<String>) -> Option<String> {
         || syms.contains("bedrock_os_sock_close")
         || syms.contains("bedrock_os_sock_set_nonblock")
         || syms.contains("bedrock_os_sock_set_nodelay")
+        || syms.contains("bedrock_os_sendfile")
+        || syms.contains("bedrock_os_ignore_sigpipe")
         || syms.contains("bedrock_os_pipe");
     let need_os_poll = syms.contains("bedrock_os_poller_new")
         || syms.contains("bedrock_os_poller_close")
         || syms.contains("bedrock_os_poller_add")
         || syms.contains("bedrock_os_poller_del")
         || syms.contains("bedrock_os_poller_wait");
-    let need_os_cstr = need_os_fs || need_os_env || need_os_net;
+    let need_os_cstr = need_os_fs || need_os_dir || need_os_env || need_os_net;
     let need_dst = syms.contains("bedrock_dst_state")
         || syms.contains("bedrock_dst_maximize")
         || syms.contains("bedrock_dst_minimize")
@@ -674,7 +696,7 @@ pub fn emit_c_runtime_source(symbols: &HashSet<String>) -> Option<String> {
     if need_epoch || need_sync || need_os_thread {
         out.push_str("#include <pthread.h>\n");
     }
-    if need_sync || need_os_clock || need_os_fs || need_os_stdio || need_os_thread || need_os_net || need_os_poll {
+    if need_sync || need_os_err || need_os_clock || need_os_fs || need_os_dir || need_os_stdio || need_os_thread || need_os_net || need_os_poll {
         out.push_str("#include <errno.h>\n");
     }
     if need_sync || need_os_clock {
@@ -692,8 +714,11 @@ pub fn emit_c_runtime_source(symbols: &HashSet<String>) -> Option<String> {
     if need_os_fs {
         out.push_str("#include <sys/stat.h>\n");
     }
+    if need_os_dir {
+        out.push_str("#include <dirent.h>\n");
+    }
     if need_os_net {
-        out.push_str("#include <sys/types.h>\n#include <sys/socket.h>\n#include <sys/un.h>\n#include <netinet/in.h>\n#include <netinet/tcp.h>\n#include <arpa/inet.h>\n#include <netdb.h>\n");
+        out.push_str("#include <signal.h>\n#include <sys/types.h>\n#include <sys/socket.h>\n#include <sys/un.h>\n#include <netinet/in.h>\n#include <netinet/tcp.h>\n#include <arpa/inet.h>\n#include <netdb.h>\n#if defined(__linux__)\n#include <sys/sendfile.h>\n#elif defined(__APPLE__)\n#include <sys/uio.h>\n#endif\n");
     }
     if need_os_poll {
         out.push_str("#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)\n#include <sys/types.h>\n#include <sys/event.h>\n#include <sys/time.h>\n#elif defined(__linux__)\n#include <sys/epoll.h>\n#else\n#include <poll.h>\n#endif\n");
@@ -761,12 +786,20 @@ pub fn emit_c_runtime_source(symbols: &HashSet<String>) -> Option<String> {
         out.push_str(OS_CSTR_HELPER_C);
         out.push('\n');
     }
+    if need_os_err {
+        out.push_str(OS_ERR_C);
+        out.push('\n');
+    }
     if need_os_clock {
         out.push_str(OS_CLOCK_C);
         out.push('\n');
     }
     if need_os_fs {
         out.push_str(OS_FS_C);
+        out.push('\n');
+    }
+    if need_os_dir {
+        out.push_str(OS_DIR_C);
         out.push('\n');
     }
     if need_os_stdio {
@@ -2195,11 +2228,45 @@ static void bedrock_os_free_cstr(char *buf, char *sbuf) {
 #endif
 "#;
 
+const OS_ERR_C: &str = r#"#if defined(BEDROCK_FREESTANDING_WASM)
+int32_t bedrock_os_error_kind(int32_t code) { (void)code; return 0; }
+uint64_t bedrock_os_strerror(int32_t code, uint8_t *out, uint64_t cap) { (void)code; (void)out; (void)cap; return 0; }
+#else
+int32_t bedrock_os_error_kind(int32_t code) {
+    if (code == ENOENT) return 1;
+    if (code == EACCES || code == EPERM) return 2;
+    if (code == EAGAIN || code == EWOULDBLOCK) return 3;
+    if (code == EMFILE || code == ENFILE) return 4;
+    if (code == EINVAL) return 5;
+    if (code == EINTR) return 6;
+    if (code == EEXIST) return 7;
+    if (code == EPIPE || code == ECONNRESET) return 8;
+    return 0;
+}
+uint64_t bedrock_os_strerror(int32_t code, uint8_t *out, uint64_t cap) {
+    if (!out || cap == 0) return 0;
+    char tmp[256];
+    const char *msg = NULL;
+#if defined(__GLIBC__) && (defined(_GNU_SOURCE) || !defined(_POSIX_C_SOURCE) || (_POSIX_C_SOURCE < 200112L))
+    msg = strerror_r(code, tmp, sizeof(tmp));
+#else
+    if (strerror_r(code, tmp, sizeof(tmp)) == 0) msg = tmp;
+#endif
+    if (!msg) msg = "Unknown error";
+    size_t n = strlen(msg);
+    if ((uint64_t)n > cap) n = (size_t)cap;
+    memcpy(out, msg, n);
+    return (uint64_t)n;
+}
+#endif
+"#;
+
 const OS_CLOCK_C: &str = r#"#if defined(BEDROCK_FREESTANDING_WASM)
 int64_t bedrock_os_clock_realtime_s(void) { return -1; }
 uint64_t bedrock_os_clock_monotonic_ns(void) { return 0; }
 int32_t bedrock_os_sleep_ns(uint64_t ns) { (void)ns; return -38; }
 uint64_t bedrock_os_random_u64(void) { return 0; }
+int32_t bedrock_os_time_split(int64_t epoch_s, int32_t utc, int32_t *out7) { (void)epoch_s; (void)utc; (void)out7; return 0; }
 #else
 int64_t bedrock_os_clock_realtime_s(void) {
     struct timespec ts;
@@ -2244,6 +2311,25 @@ uint64_t bedrock_os_random_u64(void) {
 #endif
     return val;
 }
+int32_t bedrock_os_time_split(int64_t epoch_s, int32_t utc, int32_t *out7) {
+    if (!out7) return 0;
+    struct tm tm;
+    time_t t = (time_t)epoch_s;
+    if (!utc) {
+        tzset();
+        if (localtime_r(&t, &tm) == NULL) return 0;
+    } else {
+        if (gmtime_r(&t, &tm) == NULL) return 0;
+    }
+    out7[0] = (int32_t)(tm.tm_year + 1900);
+    out7[1] = (int32_t)(tm.tm_mon + 1);
+    out7[2] = (int32_t)tm.tm_mday;
+    out7[3] = (int32_t)tm.tm_hour;
+    out7[4] = (int32_t)tm.tm_min;
+    out7[5] = (int32_t)tm.tm_sec;
+    out7[6] = (int32_t)tm.tm_wday;
+    return 1;
+}
 #endif
 "#;
 
@@ -2257,6 +2343,8 @@ int64_t bedrock_os_pwrite(int32_t fd, const uint8_t *buf, uint64_t n, uint64_t o
 int32_t bedrock_os_fsync(int32_t fd) { (void)fd; return -38; }
 int64_t bedrock_os_fsize(int32_t fd) { (void)fd; return -38; }
 int32_t bedrock_os_ftruncate(int32_t fd, uint64_t size) { (void)fd; (void)size; return -38; }
+int32_t bedrock_os_stat(const uint8_t *path, uint64_t plen, int32_t follow, int64_t *out_size, int64_t *out_mtime) { (void)path; (void)plen; (void)follow; (void)out_size; (void)out_mtime; return -38; }
+int32_t bedrock_os_fstat(int32_t fd, int64_t *out_size, int64_t *out_mtime) { (void)fd; (void)out_size; (void)out_mtime; return -38; }
 int32_t bedrock_os_exists(const uint8_t *path, uint64_t plen) { (void)path; (void)plen; return -38; }
 int32_t bedrock_os_mkdir(const uint8_t *path, uint64_t plen, uint32_t mode) { (void)path; (void)plen; (void)mode; return -38; }
 int32_t bedrock_os_unlink(const uint8_t *path, uint64_t plen) { (void)path; (void)plen; return -38; }
@@ -2276,6 +2364,7 @@ int32_t bedrock_os_open(const uint8_t *path, uint64_t plen, uint32_t flags, uint
     if (flags & 8U) oflags |= O_TRUNC;
     if (flags & 16U) oflags |= O_APPEND;
     if (flags & 32U) oflags |= O_EXCL;
+    if (flags & 64U) oflags |= O_NONBLOCK;
 #ifdef O_CLOEXEC
     oflags |= O_CLOEXEC;
 #endif
@@ -2343,6 +2432,26 @@ int32_t bedrock_os_ftruncate(int32_t fd, uint64_t size) {
     } while (rc < 0 && errno == EINTR);
     return (rc < 0) ? -errno : 0;
 }
+static int32_t bedrock_os_stat_fill(const struct stat *st, int64_t *out_size, int64_t *out_mtime) {
+    if (out_size) *out_size = (int64_t)st->st_size;
+    if (out_mtime) *out_mtime = (int64_t)st->st_mtime;
+    return S_ISREG(st->st_mode) ? 0 : S_ISDIR(st->st_mode) ? 1 : 2;
+}
+int32_t bedrock_os_stat(const uint8_t *path, uint64_t plen, int32_t follow, int64_t *out_size, int64_t *out_mtime) {
+    char sbuf[512];
+    char *cpath = bedrock_os_copy_cstr(path, plen, sbuf, sizeof(sbuf));
+    if (!cpath) return -EINVAL;
+    struct stat st;
+    int rc = (follow ? stat : lstat)(cpath, &st);
+    int res = (rc != 0) ? -errno : bedrock_os_stat_fill(&st, out_size, out_mtime);
+    bedrock_os_free_cstr(cpath, sbuf);
+    return (int32_t)res;
+}
+int32_t bedrock_os_fstat(int32_t fd, int64_t *out_size, int64_t *out_mtime) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) return -errno;
+    return bedrock_os_stat_fill(&st, out_size, out_mtime);
+}
 int32_t bedrock_os_exists(const uint8_t *path, uint64_t plen) {
     char sbuf[512];
     char *cpath = bedrock_os_copy_cstr(path, plen, sbuf, sizeof(sbuf));
@@ -2388,6 +2497,56 @@ int32_t bedrock_os_rename(const uint8_t *oldp, uint64_t olen, const uint8_t *new
     bedrock_os_free_cstr(cn, sbuf2);
     bedrock_os_free_cstr(co, sbuf1);
     return (int32_t)res;
+}
+#endif
+"#;
+
+const OS_DIR_C: &str = r#"#if defined(BEDROCK_FREESTANDING_WASM)
+void *bedrock_os_dir_open(const uint8_t *path, uint64_t plen, int32_t *out_err) { (void)path; (void)plen; if (out_err) *out_err = 38; return NULL; }
+int64_t bedrock_os_dir_next(void *dir, uint8_t *out, uint64_t cap) { (void)dir; (void)out; (void)cap; return -1; }
+int64_t bedrock_os_dir_next_typed(void *dir, uint8_t *out, uint64_t cap, int32_t *out_kind) { (void)dir; (void)out; (void)cap; if (out_kind) *out_kind = -1; return -1; }
+void bedrock_os_dir_close(void *dir) { (void)dir; }
+#else
+void *bedrock_os_dir_open(const uint8_t *path, uint64_t plen, int32_t *out_err) {
+    char sbuf[512];
+    char *cpath = bedrock_os_copy_cstr(path, plen, sbuf, sizeof(sbuf));
+    if (!cpath) {
+        if (out_err) *out_err = EINVAL;
+        return NULL;
+    }
+    DIR *d = opendir(cpath);
+    int err = d ? 0 : errno;
+    bedrock_os_free_cstr(cpath, sbuf);
+    if (!d && out_err) *out_err = err;
+    return (void *)d;
+}
+int64_t bedrock_os_dir_next_typed(void *dir, uint8_t *out, uint64_t cap, int32_t *out_kind) {
+    if (!dir || !out) return -1;
+    struct dirent *e;
+    while ((e = readdir((DIR *)dir)) != NULL) {
+        if (e->d_name[0] == '.' && (e->d_name[1] == '\0' || (e->d_name[1] == '.' && e->d_name[2] == '\0'))) continue;
+        size_t n = strlen(e->d_name);
+        if ((uint64_t)n > cap) continue;
+        memcpy(out, e->d_name, n);
+        if (out_kind) {
+#if defined(DT_REG) && defined(DT_DIR) && defined(DT_UNKNOWN)
+            if (e->d_type == DT_REG) *out_kind = 0;
+            else if (e->d_type == DT_DIR) *out_kind = 1;
+            else if (e->d_type == DT_UNKNOWN) *out_kind = -1;
+            else *out_kind = 2;
+#else
+            *out_kind = -1;
+#endif
+        }
+        return (int64_t)n;
+    }
+    return -1;
+}
+int64_t bedrock_os_dir_next(void *dir, uint8_t *out, uint64_t cap) {
+    return bedrock_os_dir_next_typed(dir, out, cap, NULL);
+}
+void bedrock_os_dir_close(void *dir) {
+    if (dir) closedir((DIR *)dir);
 }
 #endif
 "#;
@@ -2514,6 +2673,8 @@ int64_t bedrock_os_sock_write(int32_t fd, const uint8_t *buf, uint64_t n) { (voi
 int32_t bedrock_os_sock_close(int32_t fd) { (void)fd; return -38; }
 int32_t bedrock_os_sock_set_nonblock(int32_t fd, int32_t nb) { (void)fd; (void)nb; return -38; }
 int32_t bedrock_os_sock_set_nodelay(int32_t fd, int32_t nd) { (void)fd; (void)nd; return -38; }
+int64_t bedrock_os_sendfile(int32_t sock_fd, int32_t file_fd, int64_t off, uint64_t n) { (void)sock_fd; (void)file_fd; (void)off; (void)n; return -38; }
+void bedrock_os_ignore_sigpipe(void) {}
 int32_t bedrock_os_pipe(int32_t *out_fds) { (void)out_fds; return -38; }
 #else
 static void bedrock_os_sock_nosigpipe(int fd) {
@@ -2753,6 +2914,38 @@ int32_t bedrock_os_sock_set_nodelay(int32_t fd, int32_t nd) {
     return (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &v, sizeof(v)) < 0) ? -errno : 0;
 }
 
+int64_t bedrock_os_sendfile(int32_t sock_fd, int32_t file_fd, int64_t off, uint64_t n) {
+    if (n == 0) return 0;
+#if defined(__linux__)
+    off_t at = (off_t)off;
+    ssize_t r;
+    do {
+        r = sendfile(sock_fd, file_fd, &at, (size_t)n);
+    } while (r < 0 && errno == EINTR);
+    return (r < 0) ? -(int64_t)errno : (int64_t)r;
+#elif defined(__APPLE__)
+    off_t len = (off_t)n;
+    int rc = sendfile(file_fd, sock_fd, (off_t)off, &len, NULL, 0);
+    if (rc == 0 || (len > 0 && (errno == EAGAIN || errno == EINTR))) return (int64_t)len;
+    return -(int64_t)errno;
+#else
+    uint8_t buf[16384];
+    size_t chunk = (n < sizeof(buf)) ? (size_t)n : sizeof(buf);
+    ssize_t rd;
+    do {
+        rd = pread(file_fd, buf, chunk, (off_t)off);
+    } while (rd < 0 && errno == EINTR);
+    if (rd <= 0) return (rd < 0) ? -(int64_t)errno : 0;
+    return bedrock_os_sock_write(sock_fd, buf, (uint64_t)rd);
+#endif
+}
+
+void bedrock_os_ignore_sigpipe(void) {
+#ifdef SIGPIPE
+    signal(SIGPIPE, SIG_IGN);
+#endif
+}
+
 int32_t bedrock_os_pipe(int32_t *out_fds) {
     if (!out_fds) return -EINVAL;
     int fds[2];
@@ -2780,6 +2973,24 @@ int32_t bedrock_os_poller_close(int32_t pfd) {
     return (close(pfd) < 0) ? -errno : 0;
 }
 int32_t bedrock_os_poller_add(int32_t pfd, int32_t fd, uint32_t interests, uint64_t token) {
+#ifdef EV_RECEIPT
+    struct kevent evs[2], out[2];
+    EV_SET(&evs[0], (uintptr_t)fd, EVFILT_READ,
+           (interests & 1U) ? (EV_ADD | EV_ENABLE | EV_RECEIPT) : (EV_DELETE | EV_RECEIPT),
+           0, 0, (void *)(uintptr_t)token);
+    EV_SET(&evs[1], (uintptr_t)fd, EVFILT_WRITE,
+           (interests & 2U) ? (EV_ADD | EV_ENABLE | EV_RECEIPT) : (EV_DELETE | EV_RECEIPT),
+           0, 0, (void *)(uintptr_t)token);
+    int rc = kevent(pfd, evs, 2, out, 2, NULL);
+    if (rc < 0) return -errno;
+    for (int i = 0; i < rc; i++) {
+        if ((out[i].flags & EV_ERROR) && out[i].data != 0) {
+            int want = (out[i].filter == EVFILT_READ) ? (interests & 1U) : (interests & 2U);
+            if (want || out[i].data != ENOENT) return -(int32_t)out[i].data;
+        }
+    }
+    return 0;
+#else
     struct kevent evs[2];
     int n = 0;
     if (interests & 1U) {
@@ -2788,9 +2999,22 @@ int32_t bedrock_os_poller_add(int32_t pfd, int32_t fd, uint32_t interests, uint6
     if (interests & 2U) {
         EV_SET(&evs[n++], (uintptr_t)fd, EVFILT_WRITE, EV_ADD | EV_ENABLE, 0, 0, (void *)(uintptr_t)token);
     }
-    if (n == 0) return 0;
-    int rc = kevent(pfd, evs, n, NULL, 0, NULL);
-    return (rc < 0) ? -errno : 0;
+    if (n > 0) {
+        int rc = kevent(pfd, evs, n, NULL, 0, NULL);
+        if (rc < 0) return -errno;
+    }
+    if (!(interests & 1U)) {
+        struct kevent del;
+        EV_SET(&del, (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+        (void)kevent(pfd, &del, 1, NULL, 0, NULL);
+    }
+    if (!(interests & 2U)) {
+        struct kevent del;
+        EV_SET(&del, (uintptr_t)fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+        (void)kevent(pfd, &del, 1, NULL, 0, NULL);
+    }
+    return 0;
+#endif
 }
 int32_t bedrock_os_poller_del(int32_t pfd, int32_t fd) {
     struct kevent ev;

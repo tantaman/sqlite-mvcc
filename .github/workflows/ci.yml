@@ -109,6 +109,24 @@ jobs:
           cargo build --release --manifest-path compiler/Cargo.toml
           cargo test --manifest-path compiler/Cargo.toml
 
+      - name: Verify code explorer index against kernel parser
+        run: |
+          bridges=(
+            sqlite/core_bridge.rkt
+            sqlite/s3_bridge.rkt
+            daemon/bridge.rkt
+            daemon/server_bridge.rkt
+            raft/bridge.rkt
+          )
+          for f in */bridge.rkt */server_bridge.rkt; do
+            [ -f "$f" ] || continue
+            case " ${bridges[*]} " in
+              *" $f "*) ;;
+              *) bridges+=("$f") ;;
+            esac
+          done
+          ./bin/lang-maker verify-index "${bridges[@]}"
+
       - name: Audit safety invariants (0 bedrock/unsafe in core modules)
         run: |
           if grep -nE 'bedrock/unsafe|\((unsafe|import-c)([[:space:]]|$)' \

@@ -22,6 +22,7 @@
          "../sql-core/sql-tree.rkt"
          "../sql-core/sql-table.rkt"
          "../sql-core/sql-functions.rkt"
+         (only-in "../sql-core/sql-aggregate-expressions.rkt" sql-has-aggregate?)
          "../sql-plan/sql-cte.rkt"
          "../sql-plan/sql-cte-plan.rkt"
          (only-in "../grammar/sql-parser-ast.rkt"
@@ -256,6 +257,35 @@
 ;; 1. Recursive CTE Evaluation (`cte-eval-recursive`)
 ;; ============================================================================
 
+(define-fn (cte-validate-rec-core! #:forall (T) [udfs : (Ref (SqlFunctions T))]
+                                   [c : (Ref SqlCore)] [name : (Ref CString)]) -> i32
+  #:effects (CteSetError)
+  (when (or (> (with-view ([gb c -> group-by]) (boxed-slice-len gb)) 0)
+            (not (box-empty? (field c having-expr))))
+    (return (cte-err-lit! CTE_ERROR (bytes-lit "recursive aggregate queries not supported"))))
+  (var [has-agg : bool #f])
+  (var [has-win : bool #f])
+  (with-view ([its c -> items])
+    (let-view ([(is in) (boxed-slice-view its)])
+      (for-index ([i in])
+        (let-view ([it (slice-at is i)])
+          (with-view ([ex it -> expr])
+            (let-view ([(es en) (optional-box-view ex)])
+              (when (> en 0)
+                (let-view ([e (slice-at es 0)])
+                  (when (sql-has-aggregate? udfs e) (set! has-agg #t))
+                  (when (field (field e facts) window) (set! has-win #t))))))))))
+  (when has-agg
+    (return (cte-err-lit! CTE_ERROR (bytes-lit "recursive aggregate queries not supported"))))
+  (when has-win
+    (return (cte-err-lit! CTE_ERROR (bytes-lit "cannot use window functions in recursive queries"))))
+  (when (cte-core-subq-refs? c name 0)
+    (let ([b (bytes-empty)])
+      (bytes-append-lit! b "multiple recursive references: ")
+      (cte-append-cstr! b name)
+      (return (cte-err-lit! CTE_ERROR b))))
+  CTE_OK)
+
 (define-fn (sql-cte-eval-recursive! #:forall (T)
                                     [udfs : (Ref (SqlFunctions T))]
                                     [scope-tok : u64]
@@ -274,6 +304,21 @@
       (bytes-append-lit! b "circular reference: ")
       (with-view ([nm cd -> name]) (cte-append-cstr! b nm))
       (return (cte-err-lit! CTE_ERROR b))))
+  ;; Validate all recursive terms before executing seed/anchor queries
+  (let ([first-v (field plan first)]
+        [vname (with-view ([nm cd -> name]) (cstring-clone nm))])
+    (var [vrc : i32 CTE_OK])
+    (with-view ([qopt cd -> query])
+      (let-view ([(qs qn) (optional-box-view qopt)])
+        (when (> qn 0)
+          (let-view ([q (slice-at qs 0)])
+            (with-view ([cs q -> cores])
+              (let-view ([(cxs cn) (boxed-slice-view cs)])
+                (for-index ([ci cn])
+                  (when (and (= vrc CTE_OK) (>= ci first-v))
+                    (let-view ([c (slice-at cxs ci)])
+                      (set! vrc (cte-validate-rec-core! udfs c vname)))))))))))
+    (when (!= vrc CTE_OK) (return vrc)))
   (let ([saved-hoist (perform CteSetAllowHoist #f)])
     (var [rc : i32 CTE_OK])
     (var [init-cols : SqlResultColumns (cte-empty-cols)])
@@ -310,12 +355,34 @@
                            (set! init-rows prows)]
                           [else
                            (let ([pn (with-view ([vs pcols -> values]) (boxed-slice-len vs))]
-                                 [in (with-view ([vs init-cols -> values]) (boxed-slice-len vs))])
+                                 [in (with-view ([vs init-cols -> values]) (boxed-slice-len vs))]
+                                 [op (with-view ([cs q -> cores])
+                                       (let-view ([(cxs cn) (boxed-slice-view cs)])
+                                         (if (and (> ci 0) (< (-! ci 1) cn))
+                                             (let-view ([prev (slice-at cxs (-! ci 1))])
+                                               (field prev next-op))
+                                             COMP_UNION_ALL)))])
                              (if (!= pn in)
                                  (set! rc (cte-err-lit! CTE_ERROR
                                             (bytes-lit "SELECTs to the left and right of UNION do not have the same number of result columns")))
-                                 (unless (sql-results-append! init-rows prows 0 #f)
-                                   (set! rc CTE_CORRUPT))))]))))))))))
+                                 (cond
+                                   [(or (= op COMP_UNION_ALL) (= op COMP_UNION))
+                                    (if (not (sql-results-append! init-rows prows 0 #f))
+                                        (set! rc CTE_CORRUPT)
+                                        (when (and (= op COMP_UNION)
+                                                   (> (with-view ([rs init-rows -> rows]) (vec-len rs)) 1))
+                                          (let ([dok (with-view ([vs init-cols -> values])
+                                                       (let-view ([(cs cn) (boxed-slice-view vs)])
+                                                         (sql-results-distinct! init-rows cs cn #t)))])
+                                            (unless dok (set! rc CTE_CORRUPT)))))]
+                                   [(or (= op COMP_INTERSECT) (= op COMP_EXCEPT))
+                                    (let ([frc (with-view ([vs init-cols -> values])
+                                                 (let-view ([(cs cn) (boxed-slice-view vs)])
+                                                   (sql-results-filter! init-rows prows cs cn (= op COMP_INTERSECT))))])
+                                      (when (< frc 0) (set! rc CTE_CORRUPT)))]
+                                   [else
+                                    (unless (sql-results-append! init-rows prows 0 #f)
+                                      (set! rc CTE_CORRUPT))])))]))))))))))
       (unless has-q
         (ignore (perform CteSetAllowHoist saved-hoist))
         (return CTE_ERROR))
@@ -490,8 +557,7 @@
              CtePrepareDirect CteRunDirect CteDropDirect CteEnqueueScope SqlCollate)
   (let ([n-ctes (with-view ([cs s -> ctes]) (boxed-slice-len cs))])
     (when (= n-ctes 0) (return CTE_OK))
-    (let ([saved-esl (perform CteSetEarlyStop 0)]
-          [is-recursive (field s recursive)])
+    (let ([saved-esl (perform CteSetEarlyStop 0)])
       (var [rc : i32 CTE_OK])
       (with-view #:mut ([ctes s -> ctes])
         (let-view #:mut ([(ds dn) (boxed-slice-mut-view ctes)])
@@ -499,7 +565,7 @@
             (when (= rc CTE_OK)
               (let-view #:mut ([cd (slice-at ds i)])
                 (var [plan : SqlCtePlan (SqlCtePlan 0 #f #f #f #f #f)])
-                (let ([rec (and is-recursive (sql-cte-plan! cd plan))])
+                (let ([rec (sql-cte-plan! cd plan)])
                   (if (not (perform CteScopeBegin scope-tok rec))
                       (set! rc CTE_CORRUPT)
                       (begin

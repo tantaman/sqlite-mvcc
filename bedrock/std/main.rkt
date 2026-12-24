@@ -64,20 +64,30 @@
     str-ascii-lower! str-ascii-upper!)
   (entry "os.rkt"
     OsClock OsRandom OsEnv OsFs OsStdio (opaque OsThread) OsNet
-    OsError os-error-code
-    OS_O_READ OS_O_WRITE OS_O_CREATE OS_O_TRUNC OS_O_APPEND OS_O_EXCL
+    OsError os-error-code os-error-kind os-error-would-block? os-error-not-found?
+    os-error-permission-denied? os-error-too-many-files? os-error-message!
+    OS_ERR_OTHER OS_ERR_NOT_FOUND OS_ERR_PERMISSION_DENIED OS_ERR_WOULD_BLOCK
+    OS_ERR_TOO_MANY_FILES OS_ERR_INVALID_INPUT OS_ERR_INTERRUPTED
+    OS_ERR_ALREADY_EXISTS OS_ERR_BROKEN_PIPE
+    OS_O_READ OS_O_WRITE OS_O_CREATE OS_O_TRUNC OS_O_APPEND OS_O_EXCL OS_O_NONBLOCK
+    OS_FILE_UNKNOWN OS_FILE_REG OS_FILE_DIR OS_FILE_OTHER
     OS_POLL_READ OS_POLL_WRITE OS_POLL_ERR
     os-clock-realtime-s os-clock-monotonic-ns os-sleep-ns os-random-u64
+    OsDateTime os-time-utc os-time-local
+    (opaque OsArgs) os-args-from-c os-args-count os-arg-view
     os-env-get os-env-get-raw os-stdout-write! os-stderr-write! os-stdin-read! os-isatty?
-    (opaque OsFile) os-file-open os-file-close! os-file-read! os-file-pread os-file-write!
-    os-file-pwrite! os-file-fsync! os-file-size os-file-truncate! os-file-fd
+    OsStat (opaque OsFile) (opaque OsDir) os-stat os-lstat
+    os-file-open os-file-close! os-file-read! os-file-pread os-file-write!
+    os-file-pwrite! os-file-fsync! os-file-size os-file-stat os-file-truncate! os-file-fd
     os-read-file os-write-file! os-file-exists? os-mkdir os-unlink os-rename
+    os-dir-open os-dir-next! os-dir-next-typed!
     os-sys-fs-open os-sys-fs-close os-sys-fs-pread os-sys-fs-pwrite os-sys-fs-fsync
     os-sys-fs-size os-sys-fs-truncate os-sys-fs-write-atomic
     (opaque TcpListener) (opaque TcpStream) (opaque UnixListener) (opaque UnixStream)
     (opaque OsPipe) (opaque OsPoller)
     tcp-listen tcp-local-port tcp-accept tcp-listener-fd
-    tcp-connect tcp-read! tcp-write! tcp-write-all! tcp-set-nonblock! tcp-set-nodelay!
+    tcp-connect tcp-read! tcp-write! tcp-write-all! tcp-sendfile! os-ignore-sigpipe!
+    tcp-set-nonblock! tcp-set-nodelay!
     tcp-stream-fd
     unix-listen unix-accept unix-connect unix-read! unix-write!
     os-pipe os-pipe-read! os-pipe-write! os-pipe-read-fd os-pipe-write-fd
@@ -198,8 +208,10 @@
     (opaque Vec) BoxedSlice boxed-slice-init vec-into-boxed-slice boxed-slice-len boxed-slice-swap!
     boxed-slice-view boxed-slice-mut-view boxed-slice-at boxed-slice-at-mut
     boxed-slice-get boxed-slice-get-mut VecOutOfBounds
-    VecOpt VecNone VecSome vec-new vec-try-with-cap vec-try-zeroed-u8 vec-try-zeroed-i64
-    vec-with-cap vec-len vec-cap vec-is-empty vec-ensure-cap! vec-reserve! vec-push! vec-pop!
+    VecOpt VecNone VecSome vec-new vec-try-with-cap vec-try-zeroed-u8 vec-try-zeroed-i32
+    vec-try-zeroed-u32 vec-try-zeroed-i64 vec-try-zeroed-u64
+    vec-zeroed-u8 vec-zeroed-i32 vec-zeroed-u32 vec-zeroed-i64 vec-zeroed-u64
+    vec-init vec-with-cap vec-len vec-cap vec-is-empty vec-ensure-cap! vec-reserve! vec-push! vec-pop!
     vec-swap-remove! vec-retain! vec-replace! vec-set! vec-swap! vec-clear! vec-truncate!
     vec-with-ref vec-with-mut vec-with-slice vec-with-mut-slice vec-slice vec-mut-slice vec-at
     vec-at-mut vec-get vec-get-mut vec-repeat-u8 vec-append-slice-u8! vec-append-slice-u8-nul!

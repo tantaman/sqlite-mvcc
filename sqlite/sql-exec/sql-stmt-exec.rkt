@@ -24,7 +24,7 @@
                   STMT_DROP_VIEW STMT_ALTER_ADD_COL STMT_ALTER_RENAME_TABLE STMT_ALTER_RENAME_COL
                   STMT_ATTACH STMT_DETACH STMT_INSERT STMT_UPDATE STMT_DELETE
                   STMT_BEGIN STMT_COMMIT STMT_ROLLBACK STMT_SAVEPOINT STMT_RELEASE
-                  STMT_ROLLBACK_TO STMT_PRAGMA STMT_VACUUM STMT_ANALYZE STMT_EXPLAIN
+                  STMT_ROLLBACK_TO STMT_PRAGMA STMT_VACUUM STMT_ANALYZE STMT_REINDEX STMT_EXPLAIN
                   STMT_EXPLAIN_QP STMT_CREATE_BRANCH STMT_DROP_BRANCH STMT_USE_BRANCH
                   STMT_RESET_BRANCH STMT_PROMOTE_BRANCH STMT_MERGE_BRANCH
                   STMT_CREATE_SNAPSHOT STMT_DROP_SNAPSHOT STMT_ALTER_DROP_COL STMT_ALTER_COL
@@ -522,6 +522,34 @@
           (return RC_ERROR))))
   RC_OK)
 
+(define-fn (sql-stmt-exec-reindex! [st : (Ref SqlStatement)] [db-readonly : bool]) -> i32
+  #:effects (StmtSetDbError StmtAnalyzeHas)
+  (when db-readonly
+    (stmt-err-lit! RC_READONLY (bytes-lit "attempt to write a readonly database"))
+    (return RC_READONLY))
+  (with-view ([sc st -> schema-name] [tb st -> table-name])
+    (if (not (cstring-null? sc))
+        (begin
+          (when (and (not (let-view ([(cs cn) (cstring-view sc)])
+                            (slice-match-ci cs cn [("main" "temp") #t] [else #f])))
+                     (not (perform StmtAnalyzeHas 0 sc)))
+            (var [msg : Bytes (bytes-lit "unknown database ")])
+            (let-view ([(ss sn) (cstring-view sc)]) (bytes-append-slice! msg ss sn))
+            (stmt-err-lit! RC_ERROR msg)
+            (return RC_ERROR))
+          (when (and (not (cstring-null? tb))
+                     (not (perform StmtAnalyzeHas 1 tb)))
+            (stmt-err-lit! RC_ERROR (bytes-lit "unable to identify the object to be reindexed"))
+            (return RC_ERROR)))
+        (when (and (not (cstring-null? tb))
+                   (not (let-view ([(ts tn) (cstring-view tb)])
+                          (slice-match-ci ts tn [("binary" "nocase" "rtrim") #t] [else #f])))
+                   (not (perform StmtAnalyzeHas 2 tb))
+                   (not (perform StmtAnalyzeHas 1 tb)))
+          (stmt-err-lit! RC_ERROR (bytes-lit "unable to identify the object to be reindexed"))
+          (return RC_ERROR))))
+  RC_OK)
+
 (define-fn (sql-stmt-exec-vacuum! [has-tx : bool] [db-readonly : bool]) -> i32
   #:effects (StmtSetDbError StmtCheckInterrupt StmtInvokeBusy StmtVacuumOnce)
   (when db-readonly
@@ -785,6 +813,7 @@
            (= kind STMT_PRAGMA) (stmt-is-branch? kind))
        (perform StmtExecDelegate kind)]
       [(= kind STMT_ANALYZE) (sql-stmt-exec-analyze! st)]
+      [(= kind STMT_REINDEX) (sql-stmt-exec-reindex! st db-readonly)]
       [(= kind STMT_VACUUM) (sql-stmt-exec-vacuum! has-tx db-readonly)]
       [(or (= kind STMT_SELECT) (= kind STMT_EXPLAIN_QP) (= kind STMT_EXPLAIN))
        (sql-stmt-exec-read! st has-tx has-multi-db has-cached-pipe has-progress has-colls has-udfs)]

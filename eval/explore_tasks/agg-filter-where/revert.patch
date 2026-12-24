@@ -1,0 +1,536 @@
+diff --git b/sqlite/grammar/sql-parser-ast.rkt a/sqlite/grammar/sql-parser-ast.rkt
+index 7968cb4..e5e57bc 100644
+--- b/sqlite/grammar/sql-parser-ast.rkt
++++ a/sqlite/grammar/sql-parser-ast.rkt
+@@ -482,7 +482,7 @@
+   [tbl       : AstSpan]
+   [col       : AstSpan]
+   [raw-sql   : AstSpan]
+-  [a         : i32]   ; of a function call: the FILTER condition
++  [a         : i32]
+   [b         : i32]
+   [c         : i32]
+   [list-off  : i32]
+diff --git b/sqlite/grammar/sql-parser.rkt a/sqlite/grammar/sql-parser.rkt
+index e041876..3626b7f 100644
+--- b/sqlite/grammar/sql-parser.rkt
++++ a/sqlite/grammar/sql-parser.rkt
+@@ -476,12 +476,18 @@
+           (var [e : AstExpr (ast-expr-empty EXPR_FUNC)])
+           (set-field! e col name)
+           (when (sp-match! sql slen ps a TOK_RPAREN)
+-            (return (parse-call-end! sql slen ps a e)))
++            (when (sp-match! sql slen ps a TOK_OVER)
++              (set-field! e kind EXPR_WINDOW)
++              (set-field! e win (parse-window-spec! sql slen ps a)))
++            (return (ast-push-expr! sql slen a e)))
+           (when (= (sp-cur-kind ps) TOK_STAR)
+             (set-field! e flags (bitor (field e flags) EXPR_FLAG_STAR))
+             (sp-advance! sql slen ps a)
+             (sp-expect-lit! sql slen ps a TOK_RPAREN "')'")
+-            (return (parse-call-end! sql slen ps a e)))
++            (when (sp-match! sql slen ps a TOK_OVER)
++              (set-field! e kind EXPR_WINDOW)
++              (set-field! e win (parse-window-spec! sql slen ps a)))
++            (return (ast-push-expr! sql slen a e)))
+           (if (sp-match! sql slen ps a TOK_DISTINCT)
+               (set-field! e flags (bitor (field e flags) EXPR_FLAG_DISTINCT))
+               (let ([_a (sp-match! sql slen ps a TOK_ALL)]) (void)))
+@@ -500,7 +506,10 @@
+                      (!= (field e list-len) 1))
+             (let ([msg (bytes-lit "DISTINCT aggregates must have exactly one argument")])
+               (sp-error-msg! ps a msg)))
+-          (return (parse-call-end! sql slen ps a e)))
++          (when (sp-match! sql slen ps a TOK_OVER)
++            (set-field! e kind EXPR_WINDOW)
++            (set-field! e win (parse-window-spec! sql slen ps a)))
++          (return (ast-push-expr-h! sql slen ps a e)))
+         (when (sp-match! sql slen ps a TOK_DOT)
+           (let ([col (sp-parse-ident-lit! sql slen ps a "column name")])
+             (var [e : AstExpr (ast-expr-empty EXPR_COL)])
+@@ -541,31 +550,6 @@
+       (sp-error-near! sql slen ps a pfx))
+     (ast-push-expr! sql slen a (ast-expr-empty EXPR_LIT))))
+ 
+-;; What may follow the closing parenthesis of a call: FILTER, then OVER.
+-;; FILTER is a keyword only here, so it stays usable as a name. Its
+-;; condition is the call's operand `a`.
+-(define-fn (parse-call-end! [sql : (Ref (Slice u8 slen))] [slen : u64]
+-                            [ps : (Mut SafeParserState)] [a : (Mut SqlAstArena)]
+-                            [e : AstExpr]) -> i32
+-  (when (and (sp-cur-is-ident-ci-lit? sql slen ps a "FILTER")
+-             (= (sp-peek-kind! sql slen ps a) TOK_LPAREN))
+-    (sp-advance! sql slen ps a)
+-    (sp-advance! sql slen ps a)
+-    (sp-expect-lit! sql slen ps a TOK_WHERE "WHERE")
+-    (set-field! e a (parse-expr! sql slen ps a))
+-    (sp-expect-lit! sql slen ps a TOK_RPAREN "')'"))
+-  (let ([window (sp-match! sql slen ps a TOK_OVER)])
+-    (unless (or (< (field e a) 0) (ast-filterable? sql slen a e window))
+-      (if window
+-          (let ([msg (bytes-lit "FILTER clause may only be used with aggregate window functions")])
+-            (sp-error-msg! ps a msg))
+-          (let ([prefix (bytes-lit "FILTER may not be used with non-aggregate ")] [suffix (bytes-lit "()")])
+-            (sp-error-prefix-span-suffix! sql slen ps a prefix (field e col) suffix))))
+-    (when window
+-      (set-field! e kind EXPR_WINDOW)
+-      (set-field! e win (parse-window-spec! sql slen ps a))))
+-  (ast-push-expr-h! sql slen ps a e))
+-
+ (define-fn (parse-primary! [sql : (Ref (Slice u8 slen))] [slen : u64]
+                            [ps : (Mut SafeParserState)] [a : (Mut SqlAstArena)]) -> i32
+   (when (!= (field a err) 0)
+diff --git b/sqlite/grammar/sql-syntax.rkt a/sqlite/grammar/sql-syntax.rkt
+index 869416e..c1c16f5 100644
+--- b/sqlite/grammar/sql-syntax.rkt
++++ a/sqlite/grammar/sql-syntax.rkt
+@@ -9,7 +9,7 @@
+          (only-in "sql-lexer-safe.rkt" TOK_ARROW TOK_ARROW2 TOK_AT_GT TOK_CONCAT TOK_PLUS
+                   TOK_EQ TOK_NE TOK_LT TOK_LE TOK_GT TOK_GE)
+          (only-in "../common/sql-builtin-ids.rkt" sql-fn-id-from-slice sql-agg-id))
+-(provide ast-push-expr! ast-push-expr-h! ast-filterable? ast-push-select-core! ast-push-select-stmt!
++(provide ast-push-expr! ast-push-expr-h! ast-push-select-core! ast-push-select-stmt!
+          ast-replace-expr! ast-capture-expr! ast-refresh-aggregates! rowid-name-bit)
+ 
+ ;; An output alias can hide an unqualified rowid name in GROUP or ORDER BY.
+@@ -80,11 +80,7 @@
+             (with-view ([slab a -> slab])
+               (let-view ([(s len) (bytes-slice slab)]) (builtin! f s len name star argc)))
+             (builtin! f sql n name star argc))))
+-    ;; A COLLATE inside FILTER says nothing about the aggregate's value.
+-    (when (>= (field e a) 0)
+-      (var [child : ExprFacts (expr-facts a (field e a))])
+-      (when (or (= k EXPR_FUNC) (= k EXPR_WINDOW)) (set-field! child collate 0))
+-      (include! f child))
++    (when (>= (field e a) 0) (include! f (expr-facts a (field e a))))
+     ;; ELSE comes last: the first COLLATE in source order applies.
+     (when (and (!= k EXPR_CASE) (>= (field e b) 0)) (include! f (expr-facts a (field e b))))
+     (when (>= (field e c) 0) (include! f (expr-facts a (field e c))))
+@@ -109,14 +105,6 @@
+       (when (query-rowids? a (field e subq)) (set-field! f rowids SCOPED_ROWID)))
+     f))
+ 
+-;; Whether a call may have a FILTER. Outside a window, an unknown name may
+-;; be an application-defined aggregate.
+-(define-fn (ast-filterable? [sql : (Ref (Slice u8 n))] [n : u64] [a : (Ref SqlAstArena)]
+-                            [e : (Ref AstExpr)] [window : bool]) -> bool
+-  (let ([f (summarize-expr a sql n e)])
+-    (or (!= (field f aggregate-id) 0)
+-        (not (or window (!= (field f scalar-id) 0) (!= (field f extension-id) 0))))))
+-
+ ;; `a || 'k' COLLATE NOCASE` parses as `a || ('k' COLLATE NOCASE)`, yet
+ ;; the whole value compares with NOCASE. Where a value is compared,
+ ;; grouped or sorted, put that COLLATE around it, so that later stages
+diff --git b/sqlite/sql-core/main.rkt a/sqlite/sql-core/main.rkt
+index 5d4a28b..99116d5 100644
+--- b/sqlite/sql-core/main.rkt
++++ a/sqlite/sql-core/main.rkt
+@@ -34,7 +34,7 @@
+     sql-user-groups sql-user-bind! sql-user-finish! sql-user-visit!)
+   (entry "sql-aggregate-expressions.rkt"
+     sql-aggregate-id sql-has-aggregate? sql-custom-aggregates? sql-bare-aggregate-column?
+-    sql-collect-aggregates! sql-collect-fixed! sql-filtered? RecordAggregate RecordWindow sql-bind-node!
++    sql-collect-aggregates! sql-collect-fixed! RecordAggregate RecordWindow sql-bind-node!
+     sql-bind-fixed!)
+   (entry "sql-aggregate-groups.rkt"
+     (opaque SqlGroups) sql-groups-new sql-groups-rule! sql-groups-key! sql-groups-route!
+diff --git b/sqlite/sql-core/sql-aggregate-expressions.rkt a/sqlite/sql-core/sql-aggregate-expressions.rkt
+index 9e0bc75..0b38f29 100644
+--- b/sqlite/sql-core/sql-aggregate-expressions.rkt
++++ a/sqlite/sql-core/sql-aggregate-expressions.rkt
+@@ -9,7 +9,7 @@
+          (only-in "sql-plan-expr.rkt" SqlProjected sql-column-index sql-name=? sql-rowid-name?)
+          (only-in "sql-table.rkt" SqlTable))
+ (provide sql-aggregate-id sql-aggregate-arity sql-has-aggregate? sql-custom-aggregates?
+-         sql-bare-aggregate-column? sql-collect-aggregates! sql-collect-fixed! sql-filtered?
++         sql-bare-aggregate-column? sql-collect-aggregates! sql-collect-fixed!
+          RecordAggregate RecordWindow sql-bind-node! sql-bind-fixed!)
+ 
+ (define-fn (sql-aggregate-arity [e : (Ref SqlExpr)]) -> i32 #:inline always
+@@ -161,19 +161,14 @@
+          [(OnExpression e)
+           (if (= (field e kind) EXPR_WINDOW) (begin (perform RecordWindow e) PRUNE) DESCEND)])))
+ 
+-;; Whether a call has a FILTER clause.
+-(define-fn (sql-filtered? [e : (Ref SqlExpr)]) -> bool #:inline always
+-  (and (= (field e kind) EXPR_FUNC) (with-view ([a e -> a]) (not (box-empty? a)))))
+-
+-;; A bounded fast path declines any window, FILTER or overflow, leaving
+-;; the materializing SELECT path to handle the full set of expressions.
++;; A bounded fast path declines any window or overflow, leaving the
++;; materializing SELECT path to handle the full set of expressions.
+ (define-fn (sql-collect-fixed! [e : (Ref SqlExpr)]) -> bool
+   #:effects (RecordAggregate)
+   (handle (visit e #f)
+     [(OnExpression child)
+      (cond [(= (field child kind) EXPR_WINDOW) STOP]
+            [(= (builtin-id child) 0) DESCEND]
+-           [(sql-filtered? child) STOP]
+            [(perform RecordAggregate child) PRUNE]
+            [else STOP])]))
+ 
+diff --git b/sqlite/sql-core/sql-aggregate.rkt a/sqlite/sql-core/sql-aggregate.rkt
+index 059fd9f..60bd601 100644
+--- b/sqlite/sql-core/sql-aggregate.rkt
++++ a/sqlite/sql-core/sql-aggregate.rkt
+@@ -416,7 +416,6 @@
+ ;; `best`, the rows that can still become the extreme, in frame order from
+ ;; `head`. The remaining aggregates extend the frame in place while its start
+ ;; is fixed, and start again when it moves.
+-;; An argument with tag 0 belongs to a row that FILTER rejected.
+ (define-struct SqlFrame
+   [acc : Accumulator] [sets : (Vec SqlRowSet)] [lo : u64] [hi : u64]
+   [best : (Vec u64)] [head : u64])
+@@ -459,7 +458,7 @@
+ ;; Undo the step that added `v` to COUNT, SUM, TOTAL or AVG.
+ (define-fn (frame-unstep! [a : (Mut Accumulator)] [v : (Ref SqlAggResult)]) -> Unit
+   (let ([tag (field v tag)])
+-    (when (and (!= tag 5) (!= tag 0))
++    (when (!= tag 5)
+       (set-field! a count (- (field a count) 1))
+       (when (!= (field (field a spec) id) (AGG_COUNT))
+         (with-view ([buf v -> data])
+@@ -478,7 +477,7 @@
+   (let ([pos (* j width)] [spec (field (field s acc) spec)])
+     (when (< pos n)
+       (let-view ([v (slice-at args pos)])
+-        (when (and (!= (field v tag) 5) (!= (field v tag) 0))
++        (when (!= (field v tag) 5)
+           (loop ()
+             (let* ([len (vec-len (field s best))]
+                    [last (if (> len (field s head))
+@@ -504,10 +503,9 @@
+         (when (< pos n)
+           (with-view #:mut ([a s -> acc] [sets s -> sets])
+             (let-view ([v (slice-at args pos)])
+-              (unless (= (field v tag) 0)
+-                (if (and (> width 1) (< (+ pos 1) n))
+-                    (let-view ([sep (slice-at args (+ pos 1))]) (frame-step! a sets v sep))
+-                    (frame-step! a sets v no-sep)))))))))
++              (if (and (> width 1) (< (+ pos 1) n))
++                  (let-view ([sep (slice-at args (+ pos 1))]) (frame-step! a sets v sep))
++                  (frame-step! a sets v no-sep))))))))
+ 
+ ;; Drop the rows before `to`. Extremes only skip candidates that left.
+ (define-fn (frame-drop! [s : (Mut SqlFrame)] [args : (Ref (Slice SqlAggResult n))] [n : u64]
+@@ -552,7 +550,7 @@
+ 
+ (define-fn (promotes? [v : (Ref SqlAggResult)]) -> bool
+   (var [iv : i64 0])
+-  (and (!= (field v tag) 5) (!= (field v tag) 0)
++  (and (!= (field v tag) 5)
+        (with-view ([data v -> data])
+          (let-view ([(s n) (bytes-slice data)])
+            (not (sql-agg-int! (field v tag) (field v i) s n iv))))))
+diff --git b/sqlite/sql-core/sql-plan-expr.rkt a/sqlite/sql-core/sql-plan-expr.rkt
+index f4fd70a..5093660 100644
+--- b/sqlite/sql-core/sql-plan-expr.rkt
++++ a/sqlite/sql-core/sql-plan-expr.rkt
+@@ -303,7 +303,6 @@
+        (and (sql-name=? (field a col) (field b col))
+             (= (field a star) (field b star))
+             (= (field a distinct) (field b distinct))
+-            (opt-expr-eq? (field a a) (field b a) d)
+             (expr-slice-eq? (field a args) (field b args) d))]
+       [else #f])))
+ 
+@@ -509,7 +508,6 @@
+            (corr-opt-expr? (field e b) scope ob-items ni has-ob d))]
+       [EXPR_FUNC
+        (or (is-volatile-func-name? (field e col))
+-           (corr-opt-expr? (field e a) scope ob-items ni has-ob d)
+            (corr-slice-exprs? (field e args) scope ob-items ni has-ob d))]
+       [(EXPR_SUBQ EXPR_EXISTS)
+        (use-view [(sx sc) (optional-box-view (field e subq))])
+diff --git b/sqlite/sql-core/sql-resolve.rkt a/sqlite/sql-core/sql-resolve.rkt
+index ff1f1ee..7ec906e 100644
+--- b/sqlite/sql-core/sql-resolve.rkt
++++ a/sqlite/sql-core/sql-resolve.rkt
+@@ -280,18 +280,15 @@
+ 
+ ;; An aggregate belongs to the innermost query whose columns it reads. If
+ ;; that is an outer query, resolve its arguments there and let the
+-;; subquery receive its value. FILTER counts as an argument. Arguments
+-;; with a subquery are not moved.
++;; subquery receive its value. Arguments with a subquery are not moved.
+ (define-fn (outer-aggregate! [a : (Ref SqlAstArena)] [sql : (Ref (Slice u8 n))] [n : u64]
+                              [ctx : (Mut Resolution)] [scope : u64] [idx : i32] [e : (Ref AstExpr)]) -> bool
+   #:effects (LacksColumn NameError)
+   (let ([facts (field e facts)])
+     (when (or (!= (field e kind) EXPR_FUNC) (= (field facts aggregate-id) 0) (field facts subquery))
+       (return #f)))
+-  (let ([home (max (list-scope a sql n ctx scope (field e list-off) (field e list-len))
+-                   (expr-scope a sql n ctx scope (field e a)))])
++  (let ([home (list-scope a sql n ctx scope (field e list-off) (field e list-len))])
+     (when (or (= home 0) (= home scope)) (return #f))
+-    (visit-expr! a sql n ctx home (field e a))
+     (visit-list! a sql n ctx home (field e list-off) (field e list-len))
+     (record-use! ctx (AliasUse idx idx (subquery-in ctx scope home) #f))
+     #t))
+diff --git b/sqlite/sql-exec/sql-agg-exec.rkt a/sqlite/sql-exec/sql-agg-exec.rkt
+index 62824e2..93cfb49 100644
+--- b/sqlite/sql-exec/sql-agg-exec.rkt
++++ a/sqlite/sql-exec/sql-agg-exec.rkt
+@@ -216,10 +216,8 @@
+             (if composite (bytes-lit "composite skip-scan error")
+                           (bytes-lit "index skip-scan error")))]))
+ 
+-;; The builtin aggregate that a fast path may compute, or 0. No fast path
+-;; applies a FILTER.
+ (define-fn (ae-expr-agg-id [e : (Ref SqlExpr)]) -> u32 #:inline always
+-  (if (and (= (field e kind) EXPR_FUNC) (not (sql-filtered? e)) (not (cstring-null? (field e col))))
++  (if (and (= (field e kind) EXPR_FUNC) (not (cstring-null? (field e col))))
+       (field (field e facts) aggregate-id)
+       0))
+ 
+@@ -1302,7 +1300,7 @@
+             (= (field e kind) EXPR_RAISE))
+     (return #f))
+   (when (= (field e kind) EXPR_FUNC)
+-    (when (or (!= (ae-expr-agg-id e) 0) (sql-filtered? e)) (return #f))
++    (when (!= (ae-expr-agg-id e) 0) (return #f))
+     (when (and has-udfs (not (cstring-null? (field e col))))
+       (let ([argc (trunc i32 (boxed-slice-len (field e args)))])
+         (let-view ([(s n) (cstring-view (field e col))])
+@@ -2031,7 +2029,7 @@
+               (when (= en 0) (return 0))
+               (let-view ([agg (slice-at es 0)])
+                 (let ([id (if has-udfs (sql-aggregate-id udfs agg) (ae-expr-agg-id agg))])
+-                  (when (or (= id 0) (> id 7) (field agg distinct) (sql-filtered? agg) (not (box-empty? (field agg win))))
++                  (when (or (= id 0) (> id 7) (field agg distinct) (not (box-empty? (field agg win))))
+                     (return 0))
+                   (var [coll : u8 COLL_BINARY])
+                   (unless (field agg star)
+diff --git b/sqlite/sql-exec/sql-exec-cache.rkt a/sqlite/sql-exec/sql-exec-cache.rkt
+index 791eb50..30d6c19 100644
+--- b/sqlite/sql-exec/sql-exec-cache.rkt
++++ a/sqlite/sql-exec/sql-exec-cache.rkt
+@@ -647,7 +647,6 @@
+          (let-view ([slot (slice-at xs i)])
+            (sql-pre-hoist-opt! allow-hoist colls has-scope slot))))]
+     [EXPR_FUNC
+-     (sql-pre-hoist-opt! allow-hoist colls has-scope (field e a))
+      (let-view ([(xs n) (boxed-slice-view (field e args))])
+        (for-index ([i n])
+          (when (!= (perform HoistGetErr) 0) (return))
+diff --git b/sqlite/sql-exec/sql-expr-eval.rkt a/sqlite/sql-exec/sql-expr-eval.rkt
+index 6d2f10d..a2f8775 100644
+--- b/sqlite/sql-exec/sql-expr-eval.rkt
++++ a/sqlite/sql-exec/sql-expr-eval.rkt
+@@ -1381,11 +1381,6 @@
+   #:effects (ScopeColBind SqlCollateSlices ExtClockMillis ExtLocalOffset
+              EvalResolveCol EvalAggOrWin EvalSubq EvalCallSpecial EvalCallSpecial2 EvalSetError)
+   #:inline never
+-  ;; The parser cannot tell an application's scalar function from its
+-  ;; aggregates, which never get here.
+-  (unless (box-empty? (field e a))
+-    (emit-fn-err! (bytes-lit "FILTER may not be used with non-aggregate ") (field e col) (bytes-lit "()"))
+-    (return #f))
+   (use-view [(arg-slots argc) (boxed-slice-view (field e args))])
+   (let* ([id (zext u32 (field (field e facts) scalar-id))]
+          [ext-id (sext i32 (field (field e facts) extension-id))]
+diff --git b/sqlite/sql-plan/sql-plan-bind.rkt a/sqlite/sql-plan/sql-plan-bind.rkt
+index c293f59..af80dd0 100644
+--- b/sqlite/sql-plan/sql-plan-bind.rkt
++++ a/sqlite/sql-plan/sql-plan-bind.rkt
+@@ -248,7 +248,6 @@
+        (and (sql-name=? (field a col) (field b col))
+             (= (field a star) (field b star))
+             (= (field a distinct) (field b distinct))
+-            (opt-expr-exact-eq? (field a a) (field b a) d)
+             (slice-expr-exact-eq? (field a args) (field b args) d))]
+       [EXPR_CASE
+        (and (opt-expr-exact-eq? (field a a) (field b a) d)
+diff --git a/sqlite/sql-exec/sql-select-exec.rkt b/sqlite/sql-exec/sql-select-exec.rkt
+index 6bbcd30..3935ee5 100644
+--- a/sqlite/sql-exec/sql-select-exec.rkt
++++ b/sqlite/sql-exec/sql-select-exec.rkt
+@@ -1438,30 +1438,13 @@
+       (perform SelEvalExpr jcols #t jcol-hr #t jrow jnr jrid jrhr sid
+                            ec #f #f #f ers ern 0 #f 0 0 ar #f ar arg #t out))))
+ 
+-;; Whether an input row passes the FILTER of an aggregate: 1, 0, or -1
+-;; after an error.
+-(define-fn (sel-filter-row! [e : (Ref SqlExpr)] [cols : (Ref SqlResultColumns)]
+-                            [has-row : bool] [row : (Ref (Slice SqlResultCell nr))] [nr : u64]
+-                            [rowid : i64] [has-rowid : bool] [sid : u64]
+-                            [agg-mode : i32] [agg-row : (Ref SqlResultRow)]) -> i32
+-  #:effects (SelEvalWhere)
+-  (with-view ([slot e -> a])
+-    (let-view ([(xs n) (optional-box-view slot)])
+-      (if (= n 0) 1
+-          (let-view ([f (slice-at xs 0)])
+-            (perform SelEvalWhere cols #t #f has-row row nr rowid has-rowid sid agg-mode agg-row f))))))
+-
+-(define-fn (sel-filter-error) -> i32
+-  #:effects (SelGetErr)
+-  (let ([err (perform SelGetErr)]) (if (= err SEL_OK) SEL_ERROR err)))
+-
+ (define-fn (sql-sel-eval-windows! [wins : (Ref (Slice (OptionalBox SqlExpr) nw))] [nw : u64]
+                                   [n-aggs : u64] [entries-row : (Mut SqlResultRow)]
+                                   [joined-cols : (Ref SqlResultColumns)] [jcol-hr : bool]
+                                   [joined-rows : (Ref SqlResultRows)]
+                                   [wsid : u64]
+                                   [win-in : (Mut SqlWindows)]) -> i32
+-  #:effects (SelSetError SelGetErr SelEvalExpr SelEvalWhere SelExprMeta SqlCollate)
++  #:effects (SelSetError SelEvalExpr SelExprMeta SqlCollate)
+   (let ([n-rows (sql-windows-len win-in)]
+         [ec (sel-empty-cols)]
+         [er (vec-new #:types (SqlResultCell))]
+@@ -1477,11 +1460,8 @@
+               (let-view ([we (slice-at ws0 0)])
+                 (var [wname : Bytes (bytes-empty)])
+                 (with-view ([wc we -> col]) (sel-append-cstr! wname wc))
+-                ;; COUNT(*) with a FILTER counts a 1 for each row that passes.
+-                (let* ([filtered (with-view ([f we -> a]) (not (box-empty? f)))]
+-                       [ones (and filtered (field we star))]
+-                       [argc (if ones 1 (with-view ([as we -> args]) (trunc i32 (boxed-slice-len as))))]
+-                       [aid (if (> (bytes-len wname) 0) (sql-window-id wname (and (field we star) (not ones))) 0)]
++                (let* ([argc (with-view ([as we -> args]) (trunc i32 (boxed-slice-len as)))]
++                       [aid (if (> (bytes-len wname) 0) (sql-window-id wname (field we star)) 0)]
+                        [np (with-view ([wob we -> win])
+                              (let-view ([(wxs wxn) (optional-box-view wob)])
+                                (if (> wxn 0) (let-view ([ws (slice-at wxs 0)]) (with-view ([pb ws -> partition-by]) (boxed-slice-len pb))) 0)))]
+@@ -1633,22 +1613,7 @@
+                                     (with-view ([jrs joined-rows -> rows] [as we -> args])
+                                       (let-view ([(jxs jn) (vec-slice jrs)] [(axs axn) (boxed-slice-view as)]
+                                                  [(ers ern) (vec-slice er)])
+-                                        (var [pass : i32 1])
+-                                        (when filtered
+-                                          (set! pass
+-                                            (if (< jr jn)
+-                                                (let-view ([jrow (slice-at jxs jr)])
+-                                                  (with-view ([jvs jrow -> values])
+-                                                    (let-view ([(jcs jcn) (boxed-slice-view jvs)])
+-                                                      (sel-filter-row! we joined-cols #t jcs jcn (field jrow rowid) (field jrow has-rowid)
+-                                                                       wsid agg-mode entries-row))))
+-                                                (sel-filter-row! we joined-cols #f ers ern 0 #f wsid agg-mode entries-row))))
+-                                        (when (< pass 0) (set! rc (sel-filter-error)))
+-                                        (when (and (= rc SEL_OK) (or ones (= pass 0)))
+-                                          (let-view ([(none _n) (bytes-slice wname)])
+-                                            (for-index ([_j ac])
+-                                              (ignore (sql-windows-argument! win-in (if (= pass 0) 0 1) 0 1 0.0 none _n)))))
+-                                        (let ([has-jr (< jr jn)] [alim (if (or ones (= pass 0)) 0 (min ac axn))])
++                                        (let ([has-jr (< jr jn)] [alim (min ac axn)])
+                                           (for-index ([j alim])
+                                             (when (= rc SEL_OK)
+                                               (let-view ([ab (slice-at axs j)])
+@@ -1836,9 +1801,7 @@
+                                             (let-view ([(as0 an0) (optional-box-view ab)])
+                                               (when (> an0 0)
+                                                 (let-view ([an (slice-at as0 0)])
+-                                                  (let ([pass (sel-filter-row! an joined-cols #t cs cn rid rhr gstep-sid 0 entries-row)]) (cond
+-                                                    [(< pass 0) (set! rc (sel-filter-error))]
+-                                                    [(= pass 0) (void)]
++                                                  (cond
+                                                     [(and has-custom (sql-aggs-custom? groups a))
+                                                      (let ([ac (if (field an star) 0 (with-view ([args-b an -> args]) (boxed-slice-len args-b)))])
+                                                        (var [av : (Vec SqlResultCell) (vec-with-cap #:types (SqlResultCell) ac)])
+@@ -1907,7 +1870,7 @@
+                                                                          (set! rc (perform SelEvalExpr joined-cols #t #f #t cs cn rid rhr gstep-sid
+                                                                                                        ec #f #f #f ers ern 0 #f 0 0 entries-row #f wentries-row e1 #t v1))))))))
+                                                            (when (= rc SEL_OK)
+-                                                             (ignore (sel-agg-step-cell! groups gi a v0 (>= argc 2) v1))))))]))))))))
++                                                             (ignore (sel-agg-step-cell! groups gi a v0 (>= argc 2) v1))))))])))))))
+                                       (sql-aggs-settle! groups gi r)))))))))))))))
+           ;; Top-K group ORDER BY optimization
+           (var [group-lim : i64 -1])
+diff --git b/tests/test_read_paths.c a/tests/test_read_paths.c
+index 211d38b..bdca140 100644
+--- b/tests/test_read_paths.c
++++ a/tests/test_read_paths.c
+@@ -410,86 +410,6 @@ static void outer_aggregates(sqlite3 *db) {
+     exec(db, "DROP TABLE agg_t;DROP TABLE agg_u");
+ }
+ 
+-static void filter_step(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+-    (void)argc;
+-    int *digits = sqlite3_aggregate_context(ctx, sizeof(int));
+-    *digits = *digits * 10 + sqlite3_value_int(argv[0]);
+-}
+-
+-static void filter_final(sqlite3_context *ctx) {
+-    sqlite3_result_int(ctx, *(int *)sqlite3_aggregate_context(ctx, sizeof(int)));
+-}
+-
+-static void filter_scalar(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+-    (void)argc;
+-    sqlite3_result_value(ctx, argv[0]);
+-}
+-
+-/* FILTER chooses the rows that one aggregate sees. The fast paths for
+- * indexed and range aggregates have to leave it to the general one. */
+-static void filtered_aggregates(sqlite3 *db) {
+-    exec(db, "CREATE TABLE filter_t(id INTEGER PRIMARY KEY,a TEXT COLLATE NOCASE,n INTEGER);"
+-             "CREATE INDEX filter_n ON filter_t(n);"
+-             "INSERT INTO filter_t VALUES(1,'x',1),(2,'X',2),(3,'y',3);"
+-             "CREATE TABLE filter_u(z INTEGER);INSERT INTO filter_u VALUES(1),(2),(10)");
+-    const char *sql[][2] = {
+-        {"SELECT count(*) FILTER (WHERE n>1) FROM filter_t", "2"},
+-        {"SELECT count(*) filter (where n>1)+count(*) FROM filter_t", "5"},
+-        {"SELECT max(n) FILTER (WHERE n<3) FROM filter_t", "2"},
+-        {"SELECT min(n) FILTER (WHERE n>1) FROM filter_t", "2"},
+-        {"SELECT sum(n) FILTER (WHERE n<>2) FROM filter_t WHERE id BETWEEN 1 AND 3", "4"},
+-        {"SELECT count(*) FILTER (WHERE a='x') FROM filter_t WHERE n>=1", "2"},
+-        {"SELECT ifnull(sum(n) FILTER (WHERE n>9),'none') FROM filter_t", "none"},
+-        {"SELECT count(*) FILTER (WHERE NULL) FROM filter_t", "0"},
+-        {"SELECT count(DISTINCT a) FILTER (WHERE n<3) FROM filter_t", "1"},
+-        {"SELECT min(a) FILTER (WHERE n<3) FROM filter_t", "x"},
+-        {"SELECT array_agg(n) FILTER (WHERE n>1) FROM filter_t", "[2,3]"},
+-        {"SELECT group_concat(a,'+') FILTER (WHERE n<>2) FROM filter_t", "x+y"},
+-        /* Different filters make different aggregates. */
+-        {"SELECT sum(n) FILTER (WHERE n>1)||' '||sum(n) FILTER (WHERE n<3)||' '||sum(n) FROM filter_t", "5 3 6"},
+-        {"SELECT n%2 FROM filter_t GROUP BY n%2 HAVING count(*) FILTER (WHERE n>1)<count(*)", "1"},
+-        {"SELECT n%2 FROM filter_t GROUP BY n%2 ORDER BY sum(n) FILTER (WHERE n<3) LIMIT 1", "1"},
+-        {"SELECT count(*) FILTER (WHERE n IN (SELECT z FROM filter_u)) FROM filter_t", "2"},
+-        {"SELECT count(*) FILTER (WHERE EXISTS (SELECT 1 FROM filter_u WHERE z=n)) FROM filter_t", "2"},
+-        {"SELECT sum(n) FILTER (WHERE z>1) FROM filter_t JOIN filter_u ON z=n", "2"},
+-        /* The filter counts when choosing the query that owns an aggregate. */
+-        {"SELECT (SELECT count(*) FILTER (WHERE filter_t.n>1) FROM filter_u) FROM filter_t", "2"},
+-        {"SELECT (SELECT count(z) FILTER (WHERE filter_t.n>1) FROM filter_u) FROM filter_t WHERE n=3", "3"},
+-        /* A window sees only the rows of its frame that pass. */
+-        {"SELECT group_concat(s) FROM (SELECT ifnull(sum(n) FILTER (WHERE n<>2) OVER (ORDER BY n),'-') AS s"
+-         " FROM filter_t ORDER BY n)", "1,1,4"},
+-        {"SELECT group_concat(s) FROM (SELECT count(*) FILTER (WHERE n<>2) OVER"
+-         " (ORDER BY n ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM filter_t ORDER BY n)", "1,1,1"},
+-        {"SELECT DISTINCT array_agg(n) FILTER (WHERE n>1) OVER () FROM filter_t", "[2,3]"},
+-        /* FILTER stays an ordinary name everywhere else. */
+-        {"SELECT n AS filter FROM filter_t WHERE filter>2", "3"},
+-        {"SELECT max(n) filter FROM filter_t", "3"},
+-    };
+-    for (size_t i = 0; i < sizeof(sql)/sizeof(*sql); i++) query(db, sql[i][0], sql[i][1]);
+-    const char *bad[] = {
+-        "SELECT abs(n) FILTER (WHERE n>1) FROM filter_t",
+-        "SELECT max(n,2) FILTER (WHERE n>1) FROM filter_t",
+-        "SELECT row_number() FILTER (WHERE n>1) OVER (ORDER BY n) FROM filter_t",
+-        "SELECT count(*) FILTER (WHERE count(*)>1) FROM filter_t",
+-        "SELECT count(*) FILTER (WHERE nosuch) FROM filter_t",
+-        "SELECT count(*) FILTER (n>1) FROM filter_t",
+-    };
+-    for (size_t i = 0; i < sizeof(bad)/sizeof(*bad); i++)
+-        CHECK(sqlite3_exec(db, bad[i], NULL, NULL, NULL) == SQLITE_ERROR);
+-    /* Application-defined aggregates take a FILTER; scalar functions do not. */
+-    CHECK(sqlite3_create_function(db, "filter_digits", 1, SQLITE_UTF8, NULL, NULL,
+-                                  filter_step, filter_final) == SQLITE_OK);
+-    CHECK(sqlite3_create_function(db, "filter_same", 1, SQLITE_UTF8, NULL, filter_scalar,
+-                                  NULL, NULL) == SQLITE_OK);
+-    query(db, "SELECT filter_digits(n) FILTER (WHERE n<>2) FROM filter_t", "13");
+-    query(db, "SELECT count(*) FILTER (WHERE n>1) FROM filter_t", "2");
+-    CHECK(sqlite3_exec(db, "SELECT filter_same(n) FILTER (WHERE n>1) FROM filter_t",
+-                       NULL, NULL, NULL) == SQLITE_ERROR);
+-    CHECK(sqlite3_create_function(db, "filter_digits", 1, SQLITE_UTF8, NULL, NULL, NULL, NULL) == SQLITE_OK);
+-    CHECK(sqlite3_create_function(db, "filter_same", 1, SQLITE_UTF8, NULL, NULL, NULL, NULL) == SQLITE_OK);
+-    exec(db, "DROP TABLE filter_t;DROP TABLE filter_u");
+-}
+-
+ /* EXISTS over an outer column, in each shape that the single-table fast
+  * path does not handle. */
+ static void correlated_exists(sqlite3 *db) {
+@@ -1663,7 +1583,6 @@ int main(void) {
+     clause_aliases(db);
+     outer_aliases(db);
+     outer_aggregates(db);
+-    filtered_aggregates(db);
+     correlated_exists(db);
+     distinct_names(db);
+     order_positions(db);

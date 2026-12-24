@@ -7,6 +7,7 @@ mod codedb;
 mod diag;
 mod dl;
 mod expand;
+mod explore;
 mod fmt;
 mod inspect;
 mod json;
@@ -36,7 +37,7 @@ use crate::cache::{
 use crate::kernel::check_cache::CheckSession;
 use crate::kernel::runtime::{emit_all_c_runtime_source, is_runtime_symbol};
 use crate::kernel::smt::SmtStats;
-use crate::target::{find_clang, find_exe, resolve_target, BuildTarget};
+use crate::target::{find_clang, find_exe, resolve_target, BuildTarget, NO_DFA_JUMP_THREADING};
 
 #[derive(Default)]
 struct BuildArgs {
@@ -164,12 +165,6 @@ fn print_usage(subcmd: Option<&str>) {
         Some("fmt") => {
             println!("Usage: bedrockc fmt [--check] [--stdout] [--width N] [--json] <file|dir>...");
         }
-        Some("show") => {
-            println!("Usage: bedrockc show <file.rkt> [<symbol>] [--layout] [--proofs] [--calls] [--json]");
-        }
-        Some("map") => {
-            println!("Usage: bedrockc map [<dir|entry.rkt>] [--deps] [--symbols] [--unsafe] [--json]");
-        }
         Some("lint") => {
             println!("Usage: bedrockc lint <file.rkt|dir> [--json] [--deny-warnings]");
         }
@@ -177,7 +172,9 @@ fn print_usage(subcmd: Option<&str>) {
             println!("Usage: bedrockc lsp");
         }
         _ => {
-            println!("Usage: bedrockc <build|check|audit|profile|test|interp|fmt|show|map|lint|lsp|codedb|metadata|emit-runtime|emit-artifact> [args...]");
+            println!("Usage: bedrockc <build|check|audit|profile|test|interp|fmt|lint|lsp|codedb|metadata|emit-runtime|emit-artifact> [args...]");
+            println!();
+            println!("{}", crate::explore::USAGE);
         }
     }
 }
@@ -927,6 +924,18 @@ fn build_clang_flags(
     let mut obj_flags = base_flags.clone();
     if !tgt.wasm {
         obj_flags.push("-fPIC".to_string());
+    }
+    if tgt.no_dfa_jump_threading {
+        obj_flags.extend(["-mllvm".to_string(), NO_DFA_JUMP_THREADING.to_string()]);
+        // Thin LTO optimizes again in the linker, which clang does not pass `-mllvm` on to.
+        if a.lto.as_deref() == Some("thin") {
+            let to_linker = if tgt.wasm || cfg!(target_os = "macos") {
+                "-Wl,-mllvm,"
+            } else {
+                "-Wl,-plugin-opt="
+            };
+            base_flags.push(format!("{}{}", to_linker, NO_DFA_JUMP_THREADING));
+        }
     }
     let mut cache_key_flags = obj_flags.clone();
     cache_key_flags.extend(pgo_cache_tag);
@@ -3756,11 +3765,12 @@ fn run_main() -> Result<(), String> {
         Some("codedb") => return crate::codedb::run_codedb_cli(&raw_args[2..]),
         Some("metadata") => return run_metadata_cli(&raw_args[2..]),
         Some("fmt") => return crate::fmt::run_fmt_cli(&raw_args[2..]),
-        Some("show") => return crate::inspect::run_show_cli(&raw_args[2..]),
-        Some("map") => return crate::inspect::run_map_cli(&raw_args[2..]),
         Some("lint") => return crate::lint::run_lint_cli(&raw_args[2..]),
         Some("lsp") => return crate::lsp::run_lsp_stdio(),
         _ => {}
+    }
+    if raw_args.get(1).is_some_and(|s| crate::explore::is_command(s)) {
+        return crate::explore::run(&raw_args[1..]);
     }
     let Some(args) = parse_cli()? else {
         return Ok(());

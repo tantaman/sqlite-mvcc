@@ -157,6 +157,7 @@ pub fn emit_core_prog_llvm(
             &all_fn_idxs,
             &empty_set,
             &empty_set,
+            &empty_set,
             &[],
             &ext_imp_decls,
             true,
@@ -180,19 +181,17 @@ pub fn emit_core_prog_llvm(
     let fn_count = prog.fns.len();
     let mut direct_fn_refs: Vec<Vec<usize>> = Vec::with_capacity(fn_count);
     let mut direct_imp_refs: Vec<Vec<usize>> = Vec::with_capacity(fn_count);
-    let mut inline_eligible: Vec<bool> = Vec::with_capacity(fn_count);
+    let mut self_rec: Vec<bool> = Vec::with_capacity(fn_count);
+    let mut caller_counts: Vec<usize> = vec![0; fn_count];
 
     for (idx, f) in prog.fns.iter().enumerate() {
         let (fr_set, ir_set) = collect_expr_refs(&f.body, &tables);
-        let self_recursive = fr_set.contains(&idx);
-        let eligible = !f.export
-            && (f.attrs.inline == Some(InlineAttr::Always)
-                || (opts.inline_small_limit > 0
-                    && f.attrs.inline != Some(InlineAttr::Never)
-                    && !f.attrs.cold
-                    && !self_recursive
-                    && core_expr_size_at_most(&f.body, opts.inline_small_limit)));
-        inline_eligible.push(eligible);
+        self_rec.push(fr_set.contains(&idx));
+        for &callee in &fr_set {
+            if callee != idx {
+                caller_counts[callee] += 1;
+            }
+        }
 
         let mut fr: Vec<usize> = fr_set.into_iter().collect();
         fr.sort_unstable();
@@ -201,6 +200,30 @@ pub fn emit_core_prog_llvm(
         let mut ir_v: Vec<usize> = ir_set.into_iter().collect();
         ir_v.sort_unstable();
         direct_imp_refs.push(ir_v);
+    }
+
+    let mut inline_eligible: Vec<bool> = Vec::with_capacity(fn_count);
+    let mut sole_caller_hint: HashSet<usize> = HashSet::new();
+    for (idx, f) in prog.fns.iter().enumerate() {
+        let is_sole_caller = caller_counts[idx] == 1
+            && !self_rec[idx]
+            && tables.fastcc_fns.contains(f.name.as_str());
+        let size_limit = if is_sole_caller {
+            opts.inline_small_limit.saturating_mul(6)
+        } else {
+            opts.inline_small_limit
+        };
+        let eligible = !f.export
+            && (f.attrs.inline == Some(InlineAttr::Always)
+                || (size_limit > 0
+                    && f.attrs.inline != Some(InlineAttr::Never)
+                    && !f.attrs.cold
+                    && !self_rec[idx]
+                    && core_expr_size_at_most(&f.body, size_limit)));
+        if eligible && is_sole_caller && f.attrs.inline.is_none() && !f.attrs.cold {
+            sole_caller_hint.insert(idx);
+        }
+        inline_eligible.push(eligible);
     }
 
     let raw_cgus = partition_fns_into_cgus(&prog.fns, &direct_fn_refs, max_per);
@@ -225,6 +248,7 @@ pub fn emit_core_prog_llvm(
             opts,
             "all",
             &all_fn_idxs,
+            &empty_set,
             &empty_set,
             &empty_set,
             &[],
@@ -427,6 +451,7 @@ pub fn emit_core_prog_llvm(
                 &plan.id,
                 &plan.all_unit_fns,
                 &plan.inline_ext_set,
+                &sole_caller_hint,
                 &cross_cgu_fns,
                 &plan.ext_fn_decls,
                 &plan.ext_imp_decls,
@@ -445,6 +470,7 @@ pub fn emit_core_prog_llvm(
         let chunk_sz = (num_plans + max_threads - 1) / max_threads;
         let tables_ref = &tables;
         let cross_ref = &cross_cgu_fns;
+        let hint_ref = &sole_caller_hint;
         let indexed_plans: Vec<(usize, &CguPlan)> = plans.iter().enumerate().collect();
         let mut chunk_results: Vec<Result<Vec<EmittedKernelCgu>, String>> =
             Vec::with_capacity(max_threads);
@@ -466,6 +492,7 @@ pub fn emit_core_prog_llvm(
                                 &plan.id,
                                 &plan.all_unit_fns,
                                 &plan.inline_ext_set,
+                                hint_ref,
                                 cross_ref,
                                 &plan.ext_fn_decls,
                                 &plan.ext_imp_decls,
@@ -1683,9 +1710,70 @@ impl BasicBlock {
 struct LoopFrame {
     label: Option<String>,
     hdr_lbl: String,
+    latch_lbl: Option<String>,
     exit_lbl: String,
     cont_sites: Vec<(String, Vec<String>)>,
     brk_sites: Vec<(String, Vec<String>)>,
+    dispatch: Option<LoopDispatch>,
+}
+
+/// The arms of the `switch` on a loop variable that a loop starts with, if it does. A `continue`
+/// that sets the variable to a constant branches straight to the arm for it, as long as that
+/// arm comes later in the source. It is what falling through a `case` does in C.
+///
+/// Jumps to earlier arms still go through the header, so that it stays the loop's only entry.
+struct LoopDispatch {
+    state: usize,
+    arms: Vec<DispatchArm>,
+    /// Arms before this one have been emitted, or are being emitted.
+    next: usize,
+}
+
+struct DispatchArm {
+    label: String,
+    /// The constants that select the arm. Empty for the default, which is last.
+    constants: Vec<String>,
+    /// Blocks that branch here directly, with the loop variables' new values.
+    entries: Vec<(String, Vec<String>)>,
+}
+
+impl LoopDispatch {
+    /// The arm that a `continue` with these values can branch to, if it is still to come.
+    fn later_arm(&mut self, vals: &[String]) -> Option<&mut DispatchArm> {
+        let v = vals.get(self.state)?;
+        let i = match self.arms.iter().position(|a| a.constants.contains(v)) {
+            Some(i) => i,
+            None if v.parse::<u64>().is_ok() => self.arms.len() - 1,
+            None => return None,
+        };
+        if i < self.next {
+            return None;
+        }
+        Some(&mut self.arms[i])
+    }
+}
+
+/// The `switch` that `body` evaluates before anything else, and the index of the loop variable
+/// it is on.
+fn leading_switch<'a>(
+    bindings: &[(String, CoreType, CoreExpr)],
+    body: &'a CoreExpr,
+) -> Option<(&'a CoreExpr, usize)> {
+    match body {
+        CoreExpr::Let { rhs, .. } | CoreExpr::LetValues { rhs, .. } => {
+            leading_switch(bindings, rhs)
+        }
+        CoreExpr::Begin { exprs, .. }
+        | CoreExpr::Break { vals: exprs, .. }
+        | CoreExpr::Return { vals: exprs, .. } => leading_switch(bindings, exprs.first()?),
+        CoreExpr::Switch { val, .. } => {
+            let CoreExpr::Atom(CoreAtom::Var(v, _)) = val.as_ref() else {
+                return None;
+            };
+            Some((body, bindings.iter().rposition(|(name, _, _)| name == v)?))
+        }
+        _ => None,
+    }
 }
 
 struct ActiveSlot {
@@ -1725,6 +1813,13 @@ struct FnEmitter<'a> {
 
     env: HashMap<String, String>,
     loop_stack: Vec<LoopFrame>,
+    /// Depth of the void loop whose body we are currently in tail position of (`Some(depth)`).
+    /// Used to emit direct conditional loop latches (`br i1 %c, %hdr, %exit`) without an
+    /// intervening unconditional latch block so LLVM does not over-rotate post-tested loops.
+    loop_tail: Option<usize>,
+    /// The `switch` that starts the innermost loop, until it is emitted, with the index of the
+    /// loop variable it is on, and the loop variables with their registers in the header.
+    leading_switch: Option<(*const CoreExpr, usize, Vec<(String, CoreType, String)>)>,
     active_slots: Vec<ActiveSlot>,
     ret_sites: Vec<(String, Vec<String>)>,
 
@@ -2590,10 +2685,133 @@ impl<'a> FnEmitter<'a> {
         }
     }
 
+    fn is_empty_void_expr(e: &CoreExpr) -> bool {
+        matches!(e, CoreExpr::Begin { exprs, .. } if exprs.is_empty())
+    }
+
+    fn unwrap_pure_continue<'b>(
+        mut e: &'b CoreExpr,
+    ) -> Option<(Vec<(&'b str, &'b CoreExpr)>, &'b Option<String>, &'b [CoreExpr])> {
+        let mut lets: Vec<(&'b str, &'b CoreExpr)> = Vec::new();
+        loop {
+            match e {
+                CoreExpr::Continue { label, args, .. } => {
+                    return Some((lets, label, args));
+                }
+                CoreExpr::Let {
+                    name,
+                    ty,
+                    rhs,
+                    body,
+                    ..
+                } if *ty != CoreType::Void && lets.len() < 8 => {
+                    lets.push((name.as_str(), rhs.as_ref()));
+                    e = body.as_ref();
+                }
+                CoreExpr::Begin { exprs, .. } if exprs.len() == 1 => {
+                    e = &exprs[0];
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn match_conditional_continue<'b>(
+        then_br: &'b CoreExpr,
+        else_br: &'b CoreExpr,
+    ) -> Option<(
+        bool,
+        Vec<(&'b str, &'b CoreExpr)>,
+        &'b Option<String>,
+        &'b [CoreExpr],
+    )> {
+        if Self::is_empty_void_expr(else_br) {
+            if let Some((lets, label, args)) = Self::unwrap_pure_continue(then_br) {
+                return Some((true, lets, label, args));
+            }
+        }
+        if Self::is_empty_void_expr(then_br) {
+            if let Some((lets, label, args)) = Self::unwrap_pure_continue(else_br) {
+                return Some((false, lets, label, args));
+            }
+        }
+        None
+    }
+
+    fn is_speculatable_pure_scalar(&self, e: &CoreExpr) -> bool {
+        match e {
+            CoreExpr::Atom(CoreAtom::Int(_, _) | CoreAtom::Null) => true,
+            CoreExpr::Atom(CoreAtom::Var(v, _)) => !self.nibble_vars.contains(v),
+            CoreExpr::BinOp {
+                op,
+                ty,
+                lhs,
+                rhs,
+                ..
+            } => {
+                matches!(
+                    ty,
+                    CoreType::I8 | CoreType::I16 | CoreType::I32 | CoreType::I64
+                ) && matches!(
+                    op,
+                    CoreBinOp::Add
+                        | CoreBinOp::Sub
+                        | CoreBinOp::Mul
+                        | CoreBinOp::AddNuw
+                        | CoreBinOp::AddNsw
+                        | CoreBinOp::SubNuw
+                        | CoreBinOp::SubNsw
+                        | CoreBinOp::MulNuw
+                        | CoreBinOp::MulNsw
+                        | CoreBinOp::And
+                        | CoreBinOp::Or
+                        | CoreBinOp::Xor
+                ) && self.is_speculatable_pure_scalar(lhs)
+                    && self.is_speculatable_pure_scalar(rhs)
+            }
+            _ => false,
+        }
+    }
+
+    /// Emit a pure, non-trapping scalar expression speculatively (stripping `nuw`/`nsw` so
+    /// evaluating it before a branch never produces poison on the untaken path).
+    fn emit_speculative_scalar(&mut self, e: &CoreExpr) -> Result<String, String> {
+        match e {
+            CoreExpr::Atom(atom) => self.emit_atom(atom),
+            CoreExpr::BinOp {
+                op,
+                ty,
+                lhs,
+                rhs,
+                loc,
+            } => {
+                let lv = self.emit_speculative_scalar(lhs)?;
+                let rv = self.emit_speculative_scalar(rhs)?;
+                let (opc, prefix) = match op {
+                    CoreBinOp::Add | CoreBinOp::AddNuw | CoreBinOp::AddNsw => ("add", "add"),
+                    CoreBinOp::Sub | CoreBinOp::SubNuw | CoreBinOp::SubNsw => ("sub", "sub"),
+                    CoreBinOp::Mul | CoreBinOp::MulNuw | CoreBinOp::MulNsw => ("mul", "mul"),
+                    CoreBinOp::And => ("and", "and"),
+                    CoreBinOp::Or => ("or", "or"),
+                    CoreBinOp::Xor => ("xor", "xor"),
+                    _ => unreachable!("guarded by is_speculatable_pure_scalar"),
+                };
+                let r = self.fresh_reg(prefix);
+                self.emit(
+                    format!("{} = {} {} {}, {}", r, opc, ty.llvm_name(), lv, rv),
+                    Some(loc),
+                );
+                Ok(r)
+            }
+            _ => unreachable!("guarded by is_speculatable_pure_scalar"),
+        }
+    }
+
     /// Emit a Core IR expression, returning 0 values (void/terminated), 1 value (scalar),
     /// or N values (multi-value tuple). Uses an iterative tail loop for `Let`/`LetValues`/
     /// `Begin` so deeply nested ANF chains never overflow the host call stack.
     fn emit_expr(&mut self, mut expr: &CoreExpr) -> Result<Vec<String>, String> {
+        let outer_tail = self.loop_tail;
         let mut saved_env: Vec<(String, Option<String>)> = Vec::new();
         let result: Result<Vec<String>, String> = loop {
             if self.cur_terminated() {
@@ -2607,6 +2825,7 @@ impl<'a> FnEmitter<'a> {
                     body,
                     ..
                 } => {
+                    self.loop_tail = None;
                     let rvals = if self.is_arm64 && self.nibble_vars.contains(name) {
                         if let CoreExpr::UnOp {
                             op: CoreUnOp::VMovemask,
@@ -2635,6 +2854,7 @@ impl<'a> FnEmitter<'a> {
                             Err(e) => break Err(e),
                         }
                     };
+                    self.loop_tail = outer_tail;
                     if self.cur_terminated() {
                         break Ok(Vec::new());
                     }
@@ -2658,10 +2878,12 @@ impl<'a> FnEmitter<'a> {
                     body,
                     ..
                 } => {
+                    self.loop_tail = None;
                     let rvals = match self.emit_expr(rhs) {
                         Ok(v) => v,
                         Err(e) => break Err(e),
                     };
+                    self.loop_tail = outer_tail;
                     if self.cur_terminated() {
                         break Ok(Vec::new());
                     }
@@ -2686,8 +2908,30 @@ impl<'a> FnEmitter<'a> {
                     if exprs.is_empty() {
                         break Ok(Vec::new());
                     }
+                    // `lower.rs` terminates void loops with `Begin([..., body, Break(lbl, [])])`.
+                    // When the final expression is an empty `Break` targeting `outer_tail`,
+                    // the immediately preceding expression is also in loop-tail position
+                    // (nothing runs between it and exiting the loop).
+                    let penult_is_tail = exprs.len() >= 2
+                        && outer_tail.is_some_and(|tgt_depth| {
+                            matches!(
+                                exprs.last(),
+                                Some(CoreExpr::Break { label, vals, .. })
+                                    if vals.is_empty()
+                                        && self
+                                            .find_loop_target(label.as_deref(), "break")
+                                            .ok()
+                                            == Some(tgt_depth - 1)
+                            )
+                        });
+                    let prefix_end = if penult_is_tail {
+                        exprs.len() - 2
+                    } else {
+                        exprs.len() - 1
+                    };
                     let mut early_err = None;
-                    for e in &exprs[..exprs.len() - 1] {
+                    self.loop_tail = None;
+                    for e in &exprs[..prefix_end] {
                         if let Err(err) = self.emit_expr(e) {
                             early_err = Some(err);
                             break;
@@ -2696,6 +2940,13 @@ impl<'a> FnEmitter<'a> {
                             break;
                         }
                     }
+                    if early_err.is_none() && !self.cur_terminated() && penult_is_tail {
+                        self.loop_tail = outer_tail;
+                        if let Err(err) = self.emit_expr(&exprs[exprs.len() - 2]) {
+                            early_err = Some(err);
+                        }
+                    }
+                    self.loop_tail = outer_tail;
                     if let Some(err) = early_err {
                         break Err(err);
                     }
@@ -2711,6 +2962,7 @@ impl<'a> FnEmitter<'a> {
             }
         };
 
+        self.loop_tail = outer_tail;
         for (k, prev) in saved_env.into_iter().rev() {
             match prev {
                 Some(v) => {
@@ -2725,6 +2977,13 @@ impl<'a> FnEmitter<'a> {
     }
 
     fn emit_expr_inner(&mut self, e: &CoreExpr) -> Result<Vec<String>, String> {
+        let my_tail = self.loop_tail;
+        if !matches!(
+            e,
+            CoreExpr::If { .. } | CoreExpr::Switch { .. } | CoreExpr::ScopedSlot { .. }
+        ) {
+            self.loop_tail = None;
+        }
         match e {
             CoreExpr::Let { .. } | CoreExpr::LetValues { .. } | CoreExpr::Begin { .. } => {
                 unreachable!("handled in emit_expr tail loop")
@@ -2739,6 +2998,97 @@ impl<'a> FnEmitter<'a> {
                 tys,
                 loc,
             } => {
+                if !self.cov_instrument && normalize_res_tys(tys).is_empty() {
+                    if let Some((cont_on_true, lets, label, args)) =
+                        Self::match_conditional_continue(then_br, else_br)
+                    {
+                        if let Ok(tgt_idx) = self.find_loop_target(label.as_deref(), "continue") {
+                            let tgt_depth = tgt_idx + 1;
+                            let is_innermost = tgt_depth == self.loop_stack.len();
+                            let no_dispatch = self.loop_stack[tgt_idx].dispatch.is_none();
+                            let slots_clear =
+                                self.active_slots.iter().all(|s| s.loop_depth < tgt_depth);
+                            let is_tail_of_target = my_tail == Some(tgt_depth);
+                            let lets_ok = lets.iter().all(|(name, rhs)| {
+                                !self.nibble_vars.contains(*name)
+                                    && self.is_speculatable_pure_scalar(rhs)
+                            });
+                            if is_innermost
+                                && no_dispatch
+                                && (is_tail_of_target || slots_clear)
+                                && lets_ok
+                                && args.iter().all(|a| self.is_speculatable_pure_scalar(a))
+                            {
+                                self.loop_tail = None;
+                                let Some(cstr) = self.emit_scalar(cond)? else {
+                                    return Ok(Vec::new());
+                                };
+                                let mut let_saved: Vec<(String, Option<String>)> =
+                                    Vec::with_capacity(lets.len());
+                                let eval_res: Result<Vec<String>, String> = (|| {
+                                    for (name, rhs) in &lets {
+                                        let v = self.emit_speculative_scalar(rhs)?;
+                                        let prev = self.env.insert((*name).to_string(), v);
+                                        let_saved.push(((*name).to_string(), prev));
+                                    }
+                                    let mut avals = Vec::with_capacity(args.len());
+                                    for a in args {
+                                        avals.push(self.emit_speculative_scalar(a)?);
+                                    }
+                                    Ok(avals)
+                                })();
+                                for (k, prev) in let_saved.into_iter().rev() {
+                                    match prev {
+                                        Some(v) => {
+                                            self.env.insert(k, v);
+                                        }
+                                        None => {
+                                            self.env.remove(&k);
+                                        }
+                                    }
+                                }
+                                let avals = eval_res?;
+                                if is_tail_of_target {
+                                    self.emit_exit_lifetimes(tgt_depth, loc);
+                                    let pred_lbl = self.cur_label();
+                                    let frame = &mut self.loop_stack[tgt_idx];
+                                    let hdr_lbl = frame.hdr_lbl.clone();
+                                    let exit_lbl = frame.exit_lbl.clone();
+                                    frame.cont_sites.push((pred_lbl.clone(), avals));
+                                    frame.brk_sites.push((pred_lbl, Vec::new()));
+                                    let (t_lbl, f_lbl) = if cont_on_true {
+                                        (&hdr_lbl, &exit_lbl)
+                                    } else {
+                                        (&exit_lbl, &hdr_lbl)
+                                    };
+                                    self.emit_term(
+                                        format!("br i1 {}, label %{}, label %{}", cstr, t_lbl, f_lbl),
+                                        Some(loc),
+                                    );
+                                    return Ok(Vec::new());
+                                } else {
+                                    let pred_lbl = self.cur_label();
+                                    let merge_lbl = self.fresh_label("merge");
+                                    let frame = &mut self.loop_stack[tgt_idx];
+                                    let hdr_lbl = frame.hdr_lbl.clone();
+                                    frame.cont_sites.push((pred_lbl, avals));
+                                    let (t_lbl, f_lbl) = if cont_on_true {
+                                        (&hdr_lbl, &merge_lbl)
+                                    } else {
+                                        (&merge_lbl, &hdr_lbl)
+                                    };
+                                    self.emit_term(
+                                        format!("br i1 {}, label %{}, label %{}", cstr, t_lbl, f_lbl),
+                                        Some(loc),
+                                    );
+                                    self.start_bb(merge_lbl);
+                                    return Ok(Vec::new());
+                                }
+                            }
+                        }
+                    }
+                }
+                self.loop_tail = None;
                 let Some(cstr) = self.emit_scalar(cond)? else {
                     return Ok(Vec::new());
                 };
@@ -2753,6 +3103,7 @@ impl<'a> FnEmitter<'a> {
                 // Emit then branch
                 self.start_bb(then_lbl);
                 self.emit_cov_edge(loc);
+                self.loop_tail = my_tail;
                 let tvals = self.emit_expr(then_br)?;
                 let then_alive = !self.cur_terminated();
                 let then_end_lbl = self.cur_label();
@@ -2763,7 +3114,9 @@ impl<'a> FnEmitter<'a> {
                 // Emit else branch
                 self.start_bb(else_lbl);
                 self.emit_cov_edge(loc);
+                self.loop_tail = my_tail;
                 let evals = self.emit_expr(else_br)?;
+                self.loop_tail = None;
                 let else_alive = !self.cur_terminated();
                 let else_end_lbl = self.cur_label();
                 if else_alive {
@@ -2824,96 +3177,7 @@ impl<'a> FnEmitter<'a> {
                 }
             }
 
-            CoreExpr::Switch {
-                ty,
-                val,
-                cases,
-                default,
-                res_tys,
-                loc,
-            } => {
-                let Some(vstr) = self.emit_scalar(val)? else {
-                    return Ok(Vec::new());
-                };
-                let lt = ty.llvm_name();
-                let mut case_lbls = Vec::with_capacity(cases.len());
-                for _ in cases {
-                    case_lbls.push(self.fresh_label("sw.case"));
-                }
-                let def_lbl = self.fresh_label("sw.def");
-                let merge_lbl = self.fresh_label("sw.merge");
-
-                let mut arm_str = String::new();
-                for ((cvals, _), lbl) in cases.iter().zip(case_lbls.iter()) {
-                    for cval in cvals {
-                        if !arm_str.is_empty() {
-                            arm_str.push(' ');
-                        }
-                        let fv = format_llvm_int(*ty, *cval)?;
-                        let _ = write!(arm_str, "{} {}, label %{}", lt, fv, lbl);
-                    }
-                }
-                self.emit_term(
-                    format!("switch {} {}, label %{} [ {} ]", lt, vstr, def_lbl, arm_str),
-                    Some(loc),
-                );
-
-                let mut alive: Vec<(String, Vec<String>)> = Vec::new();
-                for ((_, cbody), lbl) in cases.iter().zip(case_lbls.into_iter()) {
-                    self.start_bb(lbl);
-                    self.emit_cov_edge(loc);
-                    let cvals = self.emit_expr(cbody)?;
-                    if !self.cur_terminated() {
-                        let end_lbl = self.cur_label();
-                        alive.push((end_lbl, cvals));
-                        self.emit_term(format!("br label %{}", merge_lbl), Some(loc));
-                    }
-                }
-
-                self.start_bb(def_lbl);
-                self.emit_cov_edge(loc);
-                let dvals = self.emit_expr(default)?;
-                if !self.cur_terminated() {
-                    let end_lbl = self.cur_label();
-                    alive.push((end_lbl, dvals));
-                    self.emit_term(format!("br label %{}", merge_lbl), Some(loc));
-                }
-
-                if alive.is_empty() {
-                    return Ok(Vec::new());
-                }
-                self.start_bb(merge_lbl);
-                let norm_res = normalize_res_tys(res_tys);
-                if norm_res.is_empty() {
-                    return Ok(Vec::new());
-                }
-                if alive.len() == 1 {
-                    return Ok(alive.into_iter().next().unwrap().1);
-                }
-                let mut out = Vec::with_capacity(norm_res.len());
-                for (idx, rt) in norm_res.iter().enumerate() {
-                    let r = self.fresh_reg("sphi");
-                    let mut incoming = String::new();
-                    for (ai, (lbl, vals)) in alive.iter().enumerate() {
-                        if ai > 0 {
-                            incoming.push_str(", ");
-                        }
-                        let v = vals.get(idx).ok_or_else(|| {
-                            format!(
-                                "llvm-emit: switch arm arity mismatch in `{}`",
-                                self.cur_fn.name
-                            )
-                        })?;
-                        let _ = write!(incoming, "[ {}, %{} ]", v, lbl);
-                    }
-                    self.emit(
-                        format!("{} = phi {} {}", r, rt.llvm_name(), incoming),
-                        Some(loc),
-                    );
-                    out.push(r);
-                }
-                Ok(out)
-            }
+            CoreExpr::Switch { .. } => self.emit_switch(e),
 
             CoreExpr::Loop {
                 label,
@@ -2949,24 +3213,49 @@ impl<'a> FnEmitter<'a> {
 
                 // Bind loop variables to their header phi SSA registers.
                 let mut phi_regs: Vec<String> = Vec::with_capacity(bindings.len());
+                let mut vars = Vec::with_capacity(bindings.len());
                 let mut saved_env: Vec<(String, Option<String>)> =
                     Vec::with_capacity(bindings.len());
-                for (bn, _, _) in bindings {
+                for (bn, bt, _) in bindings {
                     let r = self.fresh_reg(&sanitize_ident(bn));
                     let prev = self.env.insert(bn.clone(), r.clone());
+                    vars.push((bn.clone(), *bt, r.clone()));
                     saved_env.push((bn.clone(), prev));
                     phi_regs.push(r);
                 }
 
+                let leading_sw = leading_switch(bindings, body);
+                // Multi-variable state-machine loops (`switch` on state) merge all
+                // backedges through a single latch block so LLVM's `LoopSimplify`
+                // cannot falsely split a cold state cycle into a nested "inner" loop
+                // above the hot state transitions.
+                let latch_lbl = if leading_sw.is_some() && bindings.len() >= 2 {
+                    Some(self.fresh_label("loop.latch"))
+                } else {
+                    None
+                };
+
                 self.loop_stack.push(LoopFrame {
                     label: label.clone(),
                     hdr_lbl: hdr_lbl.clone(),
+                    latch_lbl,
                     exit_lbl: exit_lbl.clone(),
                     cont_sites: Vec::new(),
                     brk_sites: Vec::new(),
+                    dispatch: None,
                 });
 
+                let outer_leading = self.leading_switch.take();
+                self.leading_switch = leading_sw
+                    .map(|(switch, state)| (std::ptr::from_ref(switch), state, vars));
+                self.loop_tail = if normalize_res_tys(res_tys).is_empty() {
+                    Some(self.loop_stack.len())
+                } else {
+                    None
+                };
                 let body_res = self.emit_expr(body);
+                self.loop_tail = None;
+                self.leading_switch = outer_leading;
 
                 // Restore env and pop loop frame even on error.
                 for (k, prev) in saved_env.into_iter().rev() {
@@ -2992,29 +3281,85 @@ impl<'a> FnEmitter<'a> {
                 // Backfill header phi nodes now that all continue backedges are known.
                 let dbg = self.dbg_suffix(Some(loc));
                 let mut phi_lines: Vec<String> = Vec::with_capacity(bindings.len());
-                for (idx, (((_, bt, _), reg), init_v)) in bindings
-                    .iter()
-                    .zip(phi_regs.iter())
-                    .zip(init_vals.iter())
-                    .enumerate()
-                {
-                    let mut incoming = format!("[ {}, %{} ]", init_v, preheader_lbl);
-                    for (pred_lbl, cargs) in &frame.cont_sites {
-                        let cv = cargs.get(idx).ok_or_else(|| {
-                            format!(
-                                "llvm-emit: continue arg arity mismatch in `{}`",
-                                self.cur_fn.name
-                            )
-                        })?;
-                        let _ = write!(incoming, ", [ {}, %{} ]", cv, pred_lbl);
+                if let (Some(latch_lbl), false) = (&frame.latch_lbl, frame.cont_sites.is_empty()) {
+                    self.start_bb(latch_lbl.clone());
+                    let mut latch_vals: Vec<String> = Vec::with_capacity(bindings.len());
+                    if frame.cont_sites.len() == 1 {
+                        let (_, cargs) = &frame.cont_sites[0];
+                        for idx in 0..bindings.len() {
+                            let cv = cargs.get(idx).ok_or_else(|| {
+                                format!(
+                                    "llvm-emit: continue arg arity mismatch in `{}`",
+                                    self.cur_fn.name
+                                )
+                            })?;
+                            latch_vals.push(cv.clone());
+                        }
+                    } else {
+                        for (idx, (bn, bt, _)) in bindings.iter().enumerate() {
+                            let r = self.fresh_reg(&format!("{}.latch", sanitize_ident(bn)));
+                            let mut incoming = String::new();
+                            for (ci, (pred_lbl, cargs)) in frame.cont_sites.iter().enumerate() {
+                                if ci > 0 {
+                                    incoming.push_str(", ");
+                                }
+                                let cv = cargs.get(idx).ok_or_else(|| {
+                                    format!(
+                                        "llvm-emit: continue arg arity mismatch in `{}`",
+                                        self.cur_fn.name
+                                    )
+                                })?;
+                                let _ = write!(incoming, "[ {}, %{} ]", cv, pred_lbl);
+                            }
+                            self.emit(
+                                format!("{} = phi {} {}", r, bt.llvm_name(), incoming),
+                                Some(loc),
+                            );
+                            latch_vals.push(r);
+                        }
                     }
-                    phi_lines.push(format!(
-                        "  {} = phi {} {}{}",
-                        reg,
-                        bt.llvm_name(),
-                        incoming,
-                        dbg
-                    ));
+                    self.emit_term(format!("br label %{}", hdr_lbl), Some(loc));
+                    for (((_, bt, _), reg), (init_v, latch_v)) in bindings
+                        .iter()
+                        .zip(phi_regs.iter())
+                        .zip(init_vals.iter().zip(latch_vals.iter()))
+                    {
+                        phi_lines.push(format!(
+                            "  {} = phi {} [ {}, %{} ], [ {}, %{} ]{}",
+                            reg,
+                            bt.llvm_name(),
+                            init_v,
+                            preheader_lbl,
+                            latch_v,
+                            latch_lbl,
+                            dbg
+                        ));
+                    }
+                } else {
+                    for (idx, (((_, bt, _), reg), init_v)) in bindings
+                        .iter()
+                        .zip(phi_regs.iter())
+                        .zip(init_vals.iter())
+                        .enumerate()
+                    {
+                        let mut incoming = format!("[ {}, %{} ]", init_v, preheader_lbl);
+                        for (pred_lbl, cargs) in &frame.cont_sites {
+                            let cv = cargs.get(idx).ok_or_else(|| {
+                                format!(
+                                    "llvm-emit: continue arg arity mismatch in `{}`",
+                                    self.cur_fn.name
+                                )
+                            })?;
+                            let _ = write!(incoming, ", [ {}, %{} ]", cv, pred_lbl);
+                        }
+                        phi_lines.push(format!(
+                            "  {} = phi {} {}{}",
+                            reg,
+                            bt.llvm_name(),
+                            incoming,
+                            dbg
+                        ));
+                    }
                 }
                 self.blocks[hdr_bb_idx].phis = phi_lines;
 
@@ -3069,9 +3414,21 @@ impl<'a> FnEmitter<'a> {
                 if !self.cur_terminated() {
                     self.emit_exit_lifetimes(tgt_depth, loc);
                     let pred_lbl = self.cur_label();
-                    let hdr_lbl = self.loop_stack[tgt_idx].hdr_lbl.clone();
-                    self.loop_stack[tgt_idx].cont_sites.push((pred_lbl, avals));
-                    self.emit_term(format!("br label %{}", hdr_lbl), Some(loc));
+                    let frame = &mut self.loop_stack[tgt_idx];
+                    let to = match frame.dispatch.as_mut().and_then(|d| d.later_arm(&avals)) {
+                        Some(arm) => {
+                            arm.entries.push((pred_lbl, avals));
+                            arm.label.clone()
+                        }
+                        None => {
+                            frame.cont_sites.push((pred_lbl, avals));
+                            frame
+                                .latch_lbl
+                                .clone()
+                                .unwrap_or_else(|| frame.hdr_lbl.clone())
+                        }
+                    };
+                    self.emit_term(format!("br label %{}", to), Some(loc));
                 }
                 Ok(Vec::new())
             }
@@ -4308,6 +4665,177 @@ impl<'a> FnEmitter<'a> {
         }
     }
 
+    fn emit_switch(&mut self, e: &CoreExpr) -> Result<Vec<String>, String> {
+        let CoreExpr::Switch {
+            ty,
+            val,
+            cases,
+            default,
+            res_tys,
+            loc,
+        } = e
+        else {
+            return Err("llvm-emit: emit_switch needs a switch".to_string());
+        };
+        let my_tail = self.loop_tail;
+        let leading = self.leading_switch.take_if(|(switch, _, _)| std::ptr::eq(*switch, e));
+        self.loop_tail = None;
+        let Some(vstr) = self.emit_scalar(val)? else {
+            return Ok(Vec::new());
+        };
+        let lt = ty.llvm_name();
+        let mut arms: Vec<DispatchArm> = Vec::with_capacity(cases.len() + 1);
+        for (cvals, _) in cases {
+            arms.push(DispatchArm {
+                label: self.fresh_label("sw.case"),
+                constants: cvals
+                    .iter()
+                    .map(|c| format_llvm_int(*ty, *c))
+                    .collect::<Result<_, _>>()?,
+                entries: Vec::new(),
+            });
+        }
+        arms.push(DispatchArm {
+            label: self.fresh_label("sw.def"),
+            constants: Vec::new(),
+            entries: Vec::new(),
+        });
+        let merge_lbl = self.fresh_label("sw.merge");
+
+        let mut arm_str = String::new();
+        for arm in &arms {
+            for c in &arm.constants {
+                if !arm_str.is_empty() {
+                    arm_str.push(' ');
+                }
+                let _ = write!(arm_str, "{} {}, label %{}", lt, c, arm.label);
+            }
+        }
+        let switch_lbl = self.cur_label();
+        let def_lbl = &arms[cases.len()].label;
+        self.emit_term(
+            format!("switch {} {}, label %{} [ {} ]", lt, vstr, def_lbl, arm_str),
+            Some(loc),
+        );
+
+        let labels: Vec<String> = arms.iter().map(|a| a.label.clone()).collect();
+        let vars = match (leading, self.loop_stack.last_mut()) {
+            (Some((_, state, vars)), Some(frame)) => {
+                frame.dispatch = Some(LoopDispatch { state, arms, next: 0 });
+                vars
+            }
+            _ => Vec::new(),
+        };
+
+        // The blocks that reach the end, with the result and the loop variables' values there.
+        let mut alive: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
+        let bodies = cases.iter().map(|(_, body)| body).chain([default.as_ref()]);
+        for (i, (body, lbl)) in bodies.zip(labels).enumerate() {
+            self.start_bb(lbl);
+            let regs = self.enter_dispatch_arm(i, &switch_lbl, &vars, loc)?;
+            self.emit_cov_edge(loc);
+            self.loop_tail = my_tail;
+            let vals = self.emit_expr(body)?;
+            self.loop_tail = None;
+            if !self.cur_terminated() {
+                let end_lbl = self.cur_label();
+                alive.push((end_lbl, vals, regs));
+                self.emit_term(format!("br label %{}", merge_lbl), Some(loc));
+            }
+        }
+
+        if alive.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.start_bb(merge_lbl);
+        let norm_res = normalize_res_tys(res_tys);
+        if alive.len() == 1 {
+            let (_, vals, regs) = alive.remove(0);
+            for ((name, _, _), reg) in vars.iter().zip(regs) {
+                self.env.insert(name.clone(), reg);
+            }
+            return Ok(if norm_res.is_empty() { Vec::new() } else { vals });
+        }
+        for (idx, (name, vt, _)) in vars.iter().enumerate() {
+            let mut reg = alive[0].2[idx].clone();
+            if alive.iter().any(|(_, _, regs)| regs[idx] != reg) {
+                let incoming: Vec<String> =
+                    alive.iter().map(|(l, _, regs)| format!("[ {}, %{} ]", regs[idx], l)).collect();
+                reg = self.fresh_reg(&sanitize_ident(name));
+                self.emit(
+                    format!("{} = phi {} {}", reg, vt.llvm_name(), incoming.join(", ")),
+                    Some(loc),
+                );
+            }
+            self.env.insert(name.clone(), reg);
+        }
+        let mut out = Vec::with_capacity(norm_res.len());
+        for (idx, rt) in norm_res.iter().enumerate() {
+            let r = self.fresh_reg("sphi");
+            let mut incoming = String::new();
+            for (ai, (lbl, vals, _)) in alive.iter().enumerate() {
+                if ai > 0 {
+                    incoming.push_str(", ");
+                }
+                let v = vals.get(idx).ok_or_else(|| {
+                    format!("llvm-emit: switch arm arity mismatch in `{}`", self.cur_fn.name)
+                })?;
+                let _ = write!(incoming, "[ {}, %{} ]", v, lbl);
+            }
+            self.emit(
+                format!("{} = phi {} {}", r, rt.llvm_name(), incoming),
+                Some(loc),
+            );
+            out.push(r);
+        }
+        Ok(out)
+    }
+
+    /// Starts arm `i` of the innermost loop's dispatch on `vars`, and returns their registers in
+    /// it. Where other arms branch to it, that is a merge of the values from there and from the
+    /// `switch`. All those branches come from earlier arms, so they are all known by now.
+    fn enter_dispatch_arm(
+        &mut self,
+        i: usize,
+        switch_lbl: &str,
+        vars: &[(String, CoreType, String)],
+        loc: &Loc,
+    ) -> Result<Vec<String>, String> {
+        if vars.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(d) = self.loop_stack.last_mut().and_then(|f| f.dispatch.as_mut()) else {
+            return Err(format!("llvm-emit: no loop dispatch in `{}`", self.cur_fn.name));
+        };
+        d.next = i + 1;
+        let entries = std::mem::take(&mut d.arms[i].entries);
+        // A phi has one input per edge. The switch has one to the default, and one per constant.
+        let is_default = i + 1 == d.arms.len();
+        let switch_edges = if is_default { 1 } else { d.arms[i].constants.len() };
+        let mut regs = Vec::with_capacity(vars.len());
+        for (idx, (name, ty, header_reg)) in vars.iter().enumerate() {
+            let mut reg = header_reg.clone();
+            if !entries.is_empty() {
+                let mut incoming =
+                    vec![format!("[ {}, %{} ]", header_reg, switch_lbl); switch_edges];
+                for (pred, vals) in &entries {
+                    let v = vals.get(idx).ok_or_else(|| {
+                        format!("llvm-emit: continue arg arity mismatch in `{}`", self.cur_fn.name)
+                    })?;
+                    incoming.push(format!("[ {}, %{} ]", v, pred));
+                }
+                reg = self.fresh_reg(&sanitize_ident(name));
+                self.emit(
+                    format!("{} = phi {} {}", reg, ty.llvm_name(), incoming.join(", ")),
+                    Some(loc),
+                );
+            }
+            self.env.insert(name.clone(), reg.clone());
+            regs.push(reg);
+        }
+        Ok(regs)
+    }
+
     fn find_loop_target(&self, label: Option<&str>, kind: &str) -> Result<usize, String> {
         if self.loop_stack.is_empty() {
             return Err(format!(
@@ -5112,6 +5640,7 @@ fn emit_single_fn(
     f: &CoreFn,
     fn_di_scope: Option<usize>,
     raw_linkage: &str,
+    inline_hint: bool,
 ) -> Result<FnEmitResult, String> {
     let is_x86 = tgt.is_x86();
     let is_arm64 = tgt.is_arm64();
@@ -5161,6 +5690,8 @@ fn emit_single_fn(
         entry_allocas: Vec::new(),
         env: init_env,
         loop_stack: Vec::new(),
+        loop_tail: None,
+        leading_switch: None,
         active_slots: Vec::new(),
         ret_sites: Vec::new(),
         used_trap: false,
@@ -5285,7 +5816,11 @@ fn emit_single_fn(
     match f.attrs.inline {
         Some(InlineAttr::Always) => fn_attrs.push("alwaysinline".to_string()),
         Some(InlineAttr::Never) => fn_attrs.push("noinline".to_string()),
-        None => {}
+        None => {
+            if inline_hint && !f.attrs.cold {
+                fn_attrs.push("inlinehint".to_string());
+            }
+        }
     }
     if f.attrs.cold {
         fn_attrs.push("cold".to_string());
@@ -5577,6 +6112,7 @@ fn emit_llvm_unit(
     unit_id: &str,
     unit_fns: &[usize],
     inline_ext_set: &HashSet<usize>,
+    sole_caller_hint: &HashSet<usize>,
     cross_cgu_fns: &HashSet<usize>,
     extern_fn_decls: &[usize],
     extern_imp_decls: &[usize],
@@ -5660,6 +6196,7 @@ fn emit_llvm_unit(
                                 f,
                                 unit_ref.fn_di_scopes[pos],
                                 lk,
+                                false,
                             )?);
                         }
                         Ok(local)
@@ -5686,6 +6223,9 @@ fn emit_llvm_unit(
         for (pos, &fi) in unit_fns.iter().enumerate() {
             let f = &prog.fns[fi];
             let lk = linkage_for(fi);
+            let hint = !monolithic
+                && inline_ext_set.contains(&fi)
+                && sole_caller_hint.contains(&fi);
             all.push(emit_single_fn(
                 prog,
                 tables,
@@ -5696,6 +6236,7 @@ fn emit_llvm_unit(
                 f,
                 unit_res.fn_di_scopes[pos],
                 lk,
+                hint,
             )?);
         }
         all
@@ -5846,6 +6387,7 @@ mod tests {
             static_cpu_features: static_mask,
             possible_cpu_features: 0,
             preserve_none: true,
+            no_dfa_jump_threading: false,
         }
     }
 
@@ -5861,6 +6403,7 @@ mod tests {
             static_cpu_features: None,
             possible_cpu_features: 0,
             preserve_none: false,
+            no_dfa_jump_threading: false,
         }
     }
 
@@ -5875,6 +6418,7 @@ mod tests {
             static_cpu_features: Some(0),
             possible_cpu_features: 0,
             preserve_none: false,
+            no_dfa_jump_threading: false,
         }
     }
 
@@ -7415,6 +7959,370 @@ mod tests {
         let ir_linux_arm64 = &emit_core_prog_llvm(&prog, &linux_arm64, &opts).unwrap().cgus[0].ir;
         assert!(ir_linux_arm64.contains("define i8 @exported_u8(i8 %p.x.0)"));
         assert!(ir_linux_arm64.contains("declare i8 @c_helper(i1)"));
+    }
+
+    #[test]
+    fn test_loop_dispatch_branches_forward_only() {
+        let loc = test_loc("machine.rkt", 1, 1);
+        let int = |v| CoreExpr::Atom(CoreAtom::Int(v, CoreType::I8));
+        let var = |v: &str| CoreExpr::Atom(CoreAtom::Var(v.into(), CoreType::I8));
+        let go = |to: CoreExpr| CoreExpr::Continue {
+            label: None,
+            args: vec![to],
+            loc: loc.clone(),
+        };
+        // 0 goes to 1, 1 back to 0, 2 to the default, and the default to an unknown state.
+        // What 3 returns is read after the switch.
+        let switch = CoreExpr::Switch {
+            ty: CoreType::I8,
+            val: Box::new(var("s")),
+            cases: vec![
+                (vec![0], go(int(1))),
+                (vec![1], go(int(0))),
+                (vec![2], go(int(-1))),
+                (vec![3, 4], int(9)),
+            ],
+            default: Box::new(go(var("x"))),
+            res_tys: vec![CoreType::I8],
+            loc: loc.clone(),
+        };
+        let prog = CoreProg {
+            dispatch_tables: vec![],
+            imports: vec![],
+            fns: vec![CoreFn {
+                name: "machine".into(),
+                export: true,
+                params: vec![("x".into(), CoreType::I8)],
+                ret_types: vec![CoreType::I8],
+                body: CoreExpr::Loop {
+                    label: None,
+                    bindings: vec![("s".into(), CoreType::I8, var("x"))],
+                    body: Box::new(CoreExpr::Let {
+                        name: "r".into(),
+                        ty: CoreType::I8,
+                        rhs: Box::new(switch),
+                        body: Box::new(CoreExpr::Break {
+                            label: None,
+                            vals: vec![var("r")],
+                            loc: loc.clone(),
+                        }),
+                        loc: loc.clone(),
+                    }),
+                    res_tys: vec![CoreType::I8],
+                    loc: loc.clone(),
+                },
+                loc: loc.clone(),
+                attrs: CoreFnAttrs::default(),
+            }],
+        };
+        let out = emit_core_prog_llvm(&prog, &x86_target(), &LlvmEmitOptions::default()).unwrap();
+        let ir = &out.cgus[0].ir;
+        // The label after `sw.case.` or `sw.def.` in the switch, by position, and what each
+        // arm's block ends with.
+        let block = |label: &str| {
+            let at = ir.find(&format!("\n{}:\n", label)).expect(label);
+            ir[at + 1..].lines().skip(1).take_while(|l| l.starts_with("  ")).collect::<Vec<_>>()
+        };
+        let labels: Vec<&str> = ["sw.case.", "sw.def."]
+            .iter()
+            .flat_map(|p| ir.lines().filter(move |l| l.starts_with(p)))
+            .map(|l| l.trim_end_matches(':'))
+            .collect();
+        let [zero, one, two, _, other] = labels[..] else { panic!("{:?}", labels) };
+        let header = ir.lines().find(|l| l.starts_with("loop.hdr.")).unwrap().trim_end_matches(':');
+        let ends = |l: &str| block(l).last().unwrap().trim_start().to_string();
+        assert_eq!(ends(zero), format!("br label %{}", one));
+        assert_eq!(ends(one), format!("br label %{}", header));
+        assert_eq!(ends(two), format!("br label %{}", other));
+        assert_eq!(ends(other), format!("br label %{}", header));
+        assert!(block(one)[0].contains(&format!("%{} ], [ 1, %{} ]", header, zero)), "{}", ir);
+        assert!(block(other)[0].contains(&format!("%{} ], [ 255, %{} ]", header, two)), "{}", ir);
+        assert!(!block(zero).iter().any(|l| l.contains(" = phi ")), "{}", ir);
+    }
+
+    #[test]
+    fn test_conditional_loop_latch_let_chain_and_scoped_slot_safety() {
+        let loc = test_loc("latch.rkt", 1, 1);
+        let var64 = |v: &str| CoreExpr::Atom(CoreAtom::Var(v.into(), CoreType::I64));
+        let int64 = |n: i128| CoreExpr::Atom(CoreAtom::Int(n, CoreType::I64));
+
+        // Positive case: void Loop with ScopedSlot + trailing Break + tail If with Let(SubNuw) -> Continue.
+        let tail_if = CoreExpr::If {
+            cond: Box::new(CoreExpr::BinOp {
+                op: CoreBinOp::UGt,
+                ty: CoreType::I64,
+                lhs: Box::new(var64("i")),
+                rhs: Box::new(var64("m")),
+                loc: loc.clone(),
+            }),
+            then_br: Box::new(CoreExpr::Let {
+                name: "next_i".into(),
+                ty: CoreType::I64,
+                rhs: Box::new(CoreExpr::BinOp {
+                    op: CoreBinOp::SubNuw,
+                    ty: CoreType::I64,
+                    lhs: Box::new(var64("i")),
+                    rhs: Box::new(var64("m")),
+                    loc: loc.clone(),
+                }),
+                body: Box::new(CoreExpr::Continue {
+                    label: Some("sift".into()),
+                    args: vec![var64("next_i")],
+                    loc: loc.clone(),
+                }),
+                loc: loc.clone(),
+            }),
+            else_br: Box::new(CoreExpr::Begin {
+                exprs: vec![],
+                loc: loc.clone(),
+            }),
+            tys: vec![],
+            loc: loc.clone(),
+        };
+
+        let pos_fn = CoreFn {
+            name: "tail_latch".into(),
+            export: true,
+            params: vec![
+                ("j".into(), CoreType::I64),
+                ("m".into(), CoreType::I64),
+            ],
+            ret_types: vec![],
+            body: CoreExpr::Loop {
+                label: Some("sift".into()),
+                bindings: vec![("i".into(), CoreType::I64, var64("j"))],
+                body: Box::new(CoreExpr::Begin {
+                    exprs: vec![
+                        CoreExpr::ScopedSlot {
+                            name: "tmp".into(),
+                            size: 8,
+                            align: 8,
+                            body: Box::new(tail_if.clone()),
+                            loc: loc.clone(),
+                        },
+                        CoreExpr::Break {
+                            label: Some("sift".into()),
+                            vals: vec![],
+                            loc: loc.clone(),
+                        },
+                    ],
+                    loc: loc.clone(),
+                }),
+                res_tys: vec![],
+                loc: loc.clone(),
+            },
+            loc: loc.clone(),
+            attrs: CoreFnAttrs::default(),
+        };
+
+        // Negative case: non-tail If inside ScopedSlot followed by a store to the slot before Break
+        // MUST NOT fold into a conditional latch or end `tmp`'s lifetime before the store!
+        let neg_fn = CoreFn {
+            name: "nontail_slot".into(),
+            export: true,
+            params: vec![
+                ("j".into(), CoreType::I64),
+                ("m".into(), CoreType::I64),
+            ],
+            ret_types: vec![],
+            body: CoreExpr::Loop {
+                label: Some("sift".into()),
+                bindings: vec![("i".into(), CoreType::I64, var64("j"))],
+                body: Box::new(CoreExpr::Begin {
+                    exprs: vec![
+                        CoreExpr::ScopedSlot {
+                            name: "tmp".into(),
+                            size: 8,
+                            align: 8,
+                            body: Box::new(CoreExpr::Begin {
+                                exprs: vec![
+                                    tail_if,
+                                    CoreExpr::Store {
+                                        ty: CoreType::I64,
+                                        addr: Box::new(CoreExpr::Atom(CoreAtom::Var(
+                                            "tmp".into(),
+                                            CoreType::Ptr,
+                                        ))),
+                                        val: Box::new(int64(42)),
+                                        align: 8,
+                                        loc: loc.clone(),
+                                    },
+                                ],
+                                loc: loc.clone(),
+                            }),
+                            loc: loc.clone(),
+                        },
+                        CoreExpr::Break {
+                            label: Some("sift".into()),
+                            vals: vec![],
+                            loc: loc.clone(),
+                        },
+                    ],
+                    loc: loc.clone(),
+                }),
+                res_tys: vec![],
+                loc: loc.clone(),
+            },
+            loc: loc.clone(),
+            attrs: CoreFnAttrs::default(),
+        };
+
+        let prog = CoreProg {
+            dispatch_tables: vec![],
+            imports: vec![],
+            fns: vec![pos_fn, neg_fn],
+        };
+        let out = emit_core_prog_llvm(&prog, &x86_target(), &LlvmEmitOptions::default()).unwrap();
+        let ir = &out.cgus[0].ir;
+
+        // In `tail_latch`: speculative `sub i64` (no `nuw`), lifetime.end before direct br i1 to loop.hdr/loop.exit!
+        let pos_start = ir.find("define void @tail_latch(").unwrap();
+        let neg_start = ir.find("define void @nontail_slot(").unwrap();
+        let pos_ir = &ir[pos_start..neg_start];
+        let neg_ir = &ir[neg_start..];
+
+        assert!(pos_ir.contains(" = sub i64 "), "expected poison-free sub:\n{}", pos_ir);
+        assert!(!pos_ir.contains("sub nuw"), "must strip nuw on speculative sub:\n{}", pos_ir);
+        assert!(
+            pos_ir.contains("label %loop.hdr.0, label %loop.exit.1"),
+            "expected direct conditional latch branch:\n{}",
+            pos_ir
+        );
+
+        // In `nontail_slot`: `store i64 42` MUST occur BEFORE `lifetime.end` on the fallthrough path!
+        assert!(
+            !neg_ir.contains("label %loop.hdr.0, label %loop.exit.1"),
+            "non-tail If with active ScopedSlot must not fold into latch:\n{}",
+            neg_ir
+        );
+        assert!(neg_ir.contains("store i64 42, ptr %slot."), "{}", neg_ir);
+    }
+
+    #[test]
+    fn test_multi_var_dispatch_loop_shared_latch_and_sole_caller_inlinehint() {
+        let loc_a = test_loc("a.rkt", 1, 1);
+        let loc_b = test_loc("b.rkt", 1, 1);
+        let int8 = |v| CoreExpr::Atom(CoreAtom::Int(v, CoreType::I8));
+        let int64 = |v| CoreExpr::Atom(CoreAtom::Int(v, CoreType::I64));
+        let var8 = |v: &str| CoreExpr::Atom(CoreAtom::Var(v.into(), CoreType::I8));
+        let var64 = |v: &str| CoreExpr::Atom(CoreAtom::Var(v.into(), CoreType::I64));
+
+        // 2-variable state machine with 2 backedges: arm 1 updates both (st, acc), arm 2 keeps acc invariant.
+        let sw = CoreExpr::Switch {
+            ty: CoreType::I8,
+            val: Box::new(var8("st")),
+            cases: vec![
+                (
+                    vec![0],
+                    CoreExpr::Continue {
+                        label: None,
+                        args: vec![int8(1), var64("acc")],
+                        loc: loc_a.clone(),
+                    },
+                ),
+                (
+                    vec![1],
+                    CoreExpr::Continue {
+                        label: None,
+                        args: vec![
+                            int8(0),
+                            CoreExpr::BinOp {
+                                op: CoreBinOp::Add,
+                                ty: CoreType::I64,
+                                lhs: Box::new(var64("acc")),
+                                rhs: Box::new(int64(1)),
+                                loc: loc_a.clone(),
+                            },
+                        ],
+                        loc: loc_a.clone(),
+                    },
+                ),
+                (
+                    vec![2],
+                    CoreExpr::Continue {
+                        label: None,
+                        args: vec![int8(0), var64("acc")],
+                        loc: loc_a.clone(),
+                    },
+                ),
+            ],
+            default: Box::new(CoreExpr::Break {
+                label: None,
+                vals: vec![var64("acc")],
+                loc: loc_a.clone(),
+            }),
+            res_tys: vec![CoreType::I64],
+            loc: loc_a.clone(),
+        };
+
+        let prog = CoreProg {
+            dispatch_tables: vec![],
+            imports: vec![],
+            fns: vec![
+                CoreFn {
+                    name: "helper_state".into(),
+                    export: false,
+                    params: vec![("s".into(), CoreType::I8)],
+                    ret_types: vec![CoreType::I64],
+                    body: CoreExpr::Loop {
+                        label: None,
+                        bindings: vec![
+                            ("st".into(), CoreType::I8, var8("s")),
+                            ("acc".into(), CoreType::I64, int64(0)),
+                        ],
+                        body: Box::new(sw),
+                        res_tys: vec![CoreType::I64],
+                        loc: loc_a.clone(),
+                    },
+                    loc: loc_a,
+                    attrs: CoreFnAttrs::default(),
+                },
+                CoreFn {
+                    name: "run_state".into(),
+                    export: true,
+                    params: vec![("s".into(), CoreType::I8)],
+                    ret_types: vec![CoreType::I64],
+                    body: CoreExpr::Call {
+                        fn_name: "helper_state".into(),
+                        args: vec![var8("s")],
+                        ret_types: vec![CoreType::I64],
+                        musttail: false,
+                        loc: loc_b.clone(),
+                    },
+                    loc: loc_b,
+                    attrs: CoreFnAttrs::default(),
+                },
+            ],
+        };
+
+        let opts = LlvmEmitOptions {
+            inline_small_limit: 96,
+            ..Default::default()
+        };
+        let out = emit_core_prog_llvm(&prog, &x86_target(), &opts).unwrap();
+        assert_eq!(out.cgus.len(), 2, "expected 2 CGUs");
+        let caller_cgu = out.cgus.iter().find(|c| c.ir.contains("define i64 @run_state(")).unwrap();
+        assert!(
+            caller_cgu.ir.contains("define available_externally fastcc noundef i64 @helper_state(")
+                && caller_cgu.ir.contains("inlinehint"),
+            "expected sole-caller available_externally with inlinehint:\n{}",
+            caller_cgu.ir
+        );
+        assert!(
+            caller_cgu.ir.contains("loop.latch."),
+            "expected shared loop.latch for multi-var dispatch loop:\n{}",
+            caller_cgu.ir
+        );
+        let hdr_phi_line = caller_cgu
+            .ir
+            .lines()
+            .find(|l| l.contains(" = phi i8 ") && l.contains("%entry"))
+            .unwrap();
+        assert!(
+            hdr_phi_line.contains("%loop.latch.") && !hdr_phi_line.contains("sw.case."),
+            "loop header should receive a single backedge from loop.latch:\n{}",
+            hdr_phi_line
+        );
     }
 
     #[test]

@@ -1510,7 +1510,7 @@ impl PackageRegistry {
     }
 }
 
-fn shortest_dep_path(
+pub fn shortest_dep_path(
     pkgs: &HashMap<String, PackageDef>,
     from: &str,
     target: &str,
@@ -2074,7 +2074,7 @@ fn json_str(s: &str) -> String {
     out
 }
 
-fn repo_rel(root: &Path, p: &Path) -> String {
+pub fn repo_rel(root: &Path, p: &Path) -> String {
     p.strip_prefix(root)
         .unwrap_or(p)
         .to_string_lossy()

@@ -1220,4 +1220,5 @@ web: $(WASM_BIN) $(WASM_BEDROCKC)
 clean:
 	rm -rf $(BUILD_DIR)
 
+-include tests/sql_suites/suites.mk
 -include Makefile.local

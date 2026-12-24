@@ -1892,3 +1892,294 @@ fn scoped_threads_and_linear_scoped_task_native_asan_and_tsan() {
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn std_os_extensions_poller_replace_vec_zeroed_and_abort_reg_ret() {
+    let ws = make_tmp_workspace("os-ext-vec-zeroed");
+    let data_dir = ws.join("sample_dir");
+    fs::create_dir_all(data_dir.join("sub")).expect("mkdir sub");
+    fs::write(data_dir.join("hello.txt"), b"hello world!").expect("write hello.txt");
+
+    let dir_s = data_dir.to_str().unwrap().replace('\\', "\\\\").replace('"', "\\\"");
+    let dir_len = data_dir.to_str().unwrap().len();
+    let file_path = data_dir.join("hello.txt");
+    let file_s = file_path
+        .to_str()
+        .unwrap()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let file_len = file_path.to_str().unwrap().len();
+    let miss_path = data_dir.join("does_not_exist.txt");
+    let missing_s = miss_path
+        .to_str()
+        .unwrap()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let miss_len = miss_path.to_str().unwrap().len();
+
+    let os_src = format!(
+        r#"#lang bedrock
+(require bedrock/std/os
+         bedrock/std/vec
+         bedrock/std/option
+         bedrock/std/result)
+
+(define-test os-stat-and-file-stat
+  (let-view ([p-file (slice-lit "{file_s}")]
+             [p-dir  (slice-lit "{dir_s}")]
+             [p-miss (slice-lit "{missing_s}")])
+    (let ([ok-file
+           (match (os-stat p-file {file_len})
+             [(Err _e) #f]
+             [(Ok st)
+              (and (= (field st kind) OS_FILE_REG)
+                   (= (field st size) 12)
+                   (> (field st mtime) 0))])]
+          [ok-fstat
+           (match (os-file-open p-file {file_len} (bitor OS_O_READ OS_O_NONBLOCK) 0)
+             [(Err _e) #f]
+             [(Ok f)
+              (match (os-file-stat f)
+                [(Err _e) #f]
+                [(Ok st) (and (= (field st kind) OS_FILE_REG) (= (field st size) 12))])])]
+          [ok-dir
+           (match (os-lstat p-dir {dir_len})
+             [(Err _e) #f]
+             [(Ok st) (= (field st kind) OS_FILE_DIR)])]
+          [ok-miss
+           (match (os-stat p-miss {miss_len})
+             [(Ok _st) #f]
+             [(Err e)
+              (let ([is-nf (and (os-error-not-found? e)
+                                (= (os-error-kind e) OS_ERR_NOT_FOUND))])
+                (var ([buf : (Array u8 128) (array-repeat (trunc u8 0) 128)])
+                  (let ([mlen (let-view #:mut ([sl (array-slice buf)])
+                                (os-error-message! (os-error-code e) sl 128))])
+                    (and is-nf (> mlen 0)))))])])
+      (and ok-file ok-fstat ok-dir ok-miss))))
+
+(define-test os-dir-next-and-typed
+  (let-view ([p-dir (slice-lit "{dir_s}")])
+    (match (os-dir-open p-dir {dir_len})
+      [(Err _e) #f]
+      [(Ok d)
+       (var ([buf : (Array u8 256) (array-repeat (trunc u8 0) 256)]
+             [kind : i32 OS_FILE_UNKNOWN]
+             [regs : u64 0]
+             [dirs : u64 0]
+             [total : u64 0])
+         (loop ()
+           (let ([got (let-view #:mut ([sl (array-slice buf)])
+                        (os-dir-next-typed! d sl 256 kind))])
+             (match got
+               [(None) (void)]
+               [(Some nlen)
+                (when (> nlen 0)
+                  (set! total (+ total 1))
+                  (when (= kind OS_FILE_REG) (set! regs (+ regs 1)))
+                  (when (= kind OS_FILE_DIR) (set! dirs (+ dirs 1))))
+                (recur)])))
+         (and (= total 2)
+              (or (= regs 1) (= regs 0))
+              (or (= dirs 1) (= dirs 0))
+              ;; On macOS/Linux tmpfs/APFS/ext4 d_type reports both reg and dir.
+              (= (+ regs dirs) 2)))])))
+
+(define-test os-time-utc-and-local
+  (let ([ok0
+         (match (os-time-utc 0)
+           [(None) #f]
+           [(Some dt)
+            (and (= (field dt year) 1970)
+                 (= (field dt month) 1)
+                 (= (field dt day) 1)
+                 (= (field dt hour) 0)
+                 (= (field dt minute) 0)
+                 (= (field dt second) 0)
+                 (= (field dt weekday) 4))])]
+        [ok1
+         (match (os-time-utc 1700000000)
+           [(None) #f]
+           [(Some dt)
+            (and (= (field dt year) 2023)
+                 (= (field dt month) 11)
+                 (= (field dt day) 14)
+                 (= (field dt hour) 22)
+                 (= (field dt minute) 13)
+                 (= (field dt second) 20)
+                 (= (field dt weekday) 2))])]
+        [ok-local
+         (match (os-time-local 1700000000)
+           [(None) #f]
+           [(Some dt) (>= (field dt year) 2023)])])
+    (and ok0 ok1 ok-local)))
+
+;; Verifies `os-poller-add!` replaces interest mask (fixes macOS kqueue stale EVFILT_WRITE).
+(define-test os-poller-replaces-interests
+  (os-ignore-sigpipe!)
+  (match (os-pipe)
+    [(Err _e) #f]
+    [(Ok pipe)
+     (match (os-poller-new)
+       [(Err _e) #f]
+       [(Ok poller)
+        (let ([wfd (os-pipe-write-fd pipe)])
+          (var ([toks : (Array u64 4) (array-repeat (trunc u64 0) 4)]
+                [evs  : (Array u32 4) (array-repeat (trunc u32 0) 4)])
+            ;; 1. Arm WRITE on empty pipe write end -> immediately writable.
+            (let ([ok1
+                   (match (os-poller-add! poller wfd OS_POLL_WRITE 10)
+                     [(Err _e) #f]
+                     [(Ok _u)
+                      (let-view #:mut ([ts (array-slice toks)] [es (array-slice evs)])
+                        (match (os-poller-wait! poller ts es 4 100)
+                          [(Err _e) #f]
+                          [(Ok cnt)
+                           (and (= cnt 1)
+                                (= (slice-ref ts 0) 10)
+                                (!= (bitand (slice-ref es 0) OS_POLL_WRITE) 0))]))])])
+              ;; 2. Replace with READ ONLY on write end -> WRITE must be cleared (0 events!).
+              (let ([ok2
+                     (match (os-poller-add! poller wfd OS_POLL_READ 20)
+                       [(Err _e) #f]
+                       [(Ok _u)
+                        (let-view #:mut ([ts (array-slice toks)] [es (array-slice evs)])
+                          (match (os-poller-wait! poller ts es 4 20)
+                            [(Err _e) #f]
+                            [(Ok cnt) (= cnt 0)]))])])
+                ;; 3. Replace back to WRITE -> immediately writable with new token 30.
+                (let ([ok3
+                       (match (os-poller-add! poller wfd OS_POLL_WRITE 30)
+                         [(Err _e) #f]
+                         [(Ok _u)
+                          (let-view #:mut ([ts (array-slice toks)] [es (array-slice evs)])
+                            (match (os-poller-wait! poller ts es 4 100)
+                              [(Err _e) #f]
+                              [(Ok cnt)
+                               (and (= cnt 1)
+                                    (= (slice-ref ts 0) 30)
+                                    (!= (bitand (slice-ref es 0) OS_POLL_WRITE) 0))]))])])
+                  (and ok1 ok2 ok3))))))])]))
+"#
+    );
+
+    let os_file = write_file(&ws, "os_ext_tests.rkt", &os_src);
+    let out_nat = run_bedrockc_no_racket(&[
+        "test",
+        "--mode",
+        "native",
+        "--no-cache",
+        os_file.to_str().unwrap(),
+    ]);
+    assert_ok(&out_nat, "os extensions (native)");
+    let s_nat = String::from_utf8_lossy(&out_nat.stdout);
+    assert!(s_nat.contains("4 passed, 0 failed"), "unexpected output:\n{s_nat}");
+
+    let out_asan = run_bedrockc_no_racket(&[
+        "test",
+        "--mode",
+        "native",
+        "--sanitize=address",
+        "--no-cache",
+        os_file.to_str().unwrap(),
+    ]);
+    assert_ok(&out_asan, "os extensions (--sanitize=address)");
+    let s_asan = String::from_utf8_lossy(&out_asan.stdout);
+    assert!(s_asan.contains("4 passed, 0 failed"), "unexpected ASan output:\n{s_asan}");
+
+    // Pure vec-zeroed / vec-init + aborting <=16B struct reg_ret parity (native + interp + ASan!)
+    let pure_src = r#"#lang bedrock
+(require bedrock/std/vec)
+
+(define-struct Pair16 #:layout c [a : u64] [b : u64])
+(define-effect (Fail [code : i32]) #:abort)
+
+;; Internal aborting function returning a 16-byte struct (hits `reg_ret` optimization!).
+(define-fn (make-pair-checked [x : u64]) -> Pair16
+  #:effects (Fail)
+  #:inline never
+  (if (= x 0)
+      (perform Fail -7)
+      (Pair16 (+ x 10) (* x 3))))
+
+(define-test abort-reg-ret-struct-parity
+  (let ([ok1
+         (handle
+           (let ([p (make-pair-checked 5)])
+             (and (= (field p a) 15) (= (field p b) 15)))
+           [(Fail _c) #f])]
+        [ok2
+         (= (handle
+              (let ([p (make-pair-checked 0)])
+                (trunc i32 (field p a)))
+              [(Fail c) c])
+            -7)])
+    (and ok1 ok2)))
+
+(define-test vec-zeroed-and-vec-init
+  (let ([vu8  (vec-zeroed-u8 8)]
+        [vi32 (vec-zeroed-i32 6)]
+        [vu32 (vec-zeroed-u32 5)]
+        [vi64 (vec-zeroed-i64 4)]
+        [vu64 (vec-zeroed-u64 3)]
+        [v0   (vec-zeroed-i32 0)]
+        [vi   (vec-init 5 (lambda ([i : u64]) (trunc i32 (* i 7))))]
+        [vp   (vec-init 3 (lambda ([i : u64]) (Pair16 i (+ i 100))))])
+    (let ([ok-zero
+           (and (= (vec-len vu8) 8)
+                (= (vec-len vi32) 6)
+                (= (vec-len vu32) 5)
+                (= (vec-len vi64) 4)
+                (= (vec-len vu64) 3)
+                (= (vec-len v0) 0)
+                (let-view ([(s n) (vec-slice vi32)])
+                  (and (= n 6) (= (slice-ref s 0) 0) (= (slice-ref s 5) 0)))
+                (let-view ([(s n) (vec-slice vu32)])
+                  (and (= n 5) (= (slice-ref s 0) 0) (= (slice-ref s 4) 0)))
+                (let-view ([(s n) (vec-slice vu64)])
+                  (and (= n 3) (= (slice-ref s 0) 0) (= (slice-ref s 2) 0))))]
+          [ok-try
+           (and (match (vec-try-zeroed-i32 4)
+                  [(VecNone) #f]
+                  [(VecSome v) (= (vec-len v) 4)])
+                (match (vec-try-zeroed-u32 4)
+                  [(VecNone) #f]
+                  [(VecSome v) (= (vec-len v) 4)])
+                (match (vec-try-zeroed-u64 4)
+                  [(VecNone) #f]
+                  [(VecSome v) (= (vec-len v) 4)]))]
+          [ok-init
+           (and (= (vec-len vi) 5)
+                (let-view ([(s n) (vec-slice vi)])
+                  (and (= n 5) (= (slice-ref s 0) 0) (= (slice-ref s 4) 28)))
+                (= (vec-len vp) 3)
+                (let-view ([(s n) (vec-slice vp)])
+                  (let ([p2 (slice-ref s 2)])
+                    (and (= n 3) (= (field p2 a) 2) (= (field p2 b) 102)))))])
+      (and ok-zero ok-try ok-init))))
+"#;
+    let pure_file = write_file(&ws, "pure_vec_regret.rkt", pure_src);
+    for mode in ["native", "interp"] {
+        let out = run_bedrockc_no_racket(&[
+            "test",
+            "--mode",
+            mode,
+            "--no-cache",
+            pure_file.to_str().unwrap(),
+        ]);
+        assert_ok(&out, &format!("pure vec & abort reg_ret ({mode})"));
+        let s = String::from_utf8_lossy(&out.stdout);
+        assert!(s.contains("2 passed, 0 failed"), "unexpected {mode} output:\n{s}");
+    }
+    let out_pure_asan = run_bedrockc_no_racket(&[
+        "test",
+        "--mode",
+        "native",
+        "--sanitize=address",
+        "--no-cache",
+        pure_file.to_str().unwrap(),
+    ]);
+    assert_ok(&out_pure_asan, "pure vec & abort reg_ret (--sanitize=address)");
+
+    let _ = fs::remove_dir_all(&ws);
+}

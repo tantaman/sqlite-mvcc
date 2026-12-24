@@ -85,15 +85,30 @@
 (define-struct SqlCtePlan #:layout c
   [first : u64] [dedup : bool] [valid : bool] [batch : bool] [direct : bool] [fifo : bool])
 
-(define-fn (names-table? [c : (Ref SqlCore)] [name : (Ref CString)]) -> bool
+(define-fn (count-table-refs [c : (Ref SqlCore)] [name : (Ref CString)]) -> u64
+  (var [cnt : u64 0])
   (with-view ([sources c -> from])
     (let-view ([(xs n) (boxed-slice-view sources)])
-      (loop ([i : u64 0])
-        (and (< i n)
-             (or (let-view ([src (slice-at xs i)])
-                   (with-view ([tbl src -> table-name] [schema src -> schema-name])
-                     (and (cstring-null? schema) (sql-name=? name tbl))))
-                 (recur (+! i 1))))))))
+      (for-index ([i n])
+        (let-view ([src (slice-at xs i)])
+          (with-view ([tbl src -> table-name] [schema src -> schema-name])
+            (when (and (cstring-null? schema) (sql-name=? name tbl))
+              (set! cnt (+ cnt 1))))))))
+  cnt)
+
+(define-fn (names-table? [c : (Ref SqlCore)] [name : (Ref CString)]) -> bool
+  (> (count-table-refs c name) 0))
+
+(define-fn (shadowed-by-inner-cte? [q : (Ref SqlSelect)] [name : (Ref CString)]) -> bool
+  (var [hit : bool #f])
+  (with-view ([cs q -> ctes])
+    (let-view ([(ds dn) (boxed-slice-view cs)])
+      (for-index ([i dn])
+        (when (not hit)
+          (let-view ([d (slice-at ds i)])
+            (with-view ([dn2 d -> name])
+              (when (sql-name=? name dn2) (set! hit #t))))))))
+  hit)
 
 (define-fn (first-recursive [cores : (Ref (Slice SqlCore n))] [n : u64] [name : (Ref CString)]) -> u64
   (loop ([i : u64 0])
@@ -104,8 +119,10 @@
   (with-view ([query def -> query] [name def -> name])
     (let-view ([(qs m) (optional-box-view query)])
       (and (> m 0)
-           (let-view ([q (slice-at qs 0)] [cores (field q cores)] [(xs n) (boxed-slice-view cores)])
-             (< (first-recursive xs n name) n))))))
+           (let-view ([q (slice-at qs 0)])
+             (and (not (shadowed-by-inner-cte? q name))
+                  (let-view ([cores (field q cores)] [(xs n) (boxed-slice-view cores)])
+                    (< (first-recursive xs n name) n))))))))
 
 (define-fn (system-source? [src : (Ref SqlFrom)]) -> bool
   (with-view ([name src -> table-name])
@@ -140,19 +157,35 @@
   (let ([first (first-recursive cores n name)])
     (when (>= first n) (return #f))
     (mut-set! plan (SqlCtePlan first #f (> first 0) #f #f #f))
+    (var [rec-op : i32 0])
     (for-index ([i (- n 1)])
       (let-view ([c (slice-at cores i)])
         (let ([op (field c next-op)])
-          (when (and (!= op COMP_UNION) (!= op COMP_UNION_ALL)) (set-field! plan valid #f))
-          (when (= (+ i 1) first) (set-field! plan dedup (= op COMP_UNION))))))
+          (cond
+            [(= (+ i 1) first)
+             (set! rec-op op)
+             (if (or (= op COMP_UNION) (= op COMP_UNION_ALL))
+                 (set-field! plan dedup (= op COMP_UNION))
+                 (set-field! plan valid #f))]
+            [(>= i first)
+             (when (!= op rec-op) (set-field! plan valid #f))]
+            [else (void)]))))
+    ;; Every term at or after `first` must reference `name` exactly once in FROM
+    (for-index ([i n])
+      (when (>= i first)
+        (let-view ([c (slice-at cores i)])
+          (when (!= (count-table-refs c name) 1)
+            (set-field! plan valid #f)))))
     #t))
 
 (define-fn (sql-cte-plan! [def : (Ref SqlCte)] [plan : (Mut SqlCtePlan)]) -> bool
   (with-view ([query def -> query] [name def -> name])
     (let-view ([(qs m) (optional-box-view query)])
       (and (> m 0)
-           (let-view ([q (slice-at qs 0)] [cores (field q cores)] [(xs n) (boxed-slice-view cores)])
-             (plan-recursion! name xs n plan))))))
+           (let-view ([q (slice-at qs 0)])
+             (and (not (shadowed-by-inner-cte? q name))
+                  (let-view ([cores (field q cores)] [(xs n) (boxed-slice-view cores)])
+                    (plan-recursion! name xs n plan))))))))
 
 ;; Seed evaluation may itself register function callbacks. Resolve the
 ;; recursive projection against the current registry after those calls.
@@ -182,7 +215,7 @@
              [functions : (Ref (SqlFunctions T))] [q : (Ref SqlSelect)]) -> bool
   (with-view ([defs q -> ctes] [cores q -> cores] [order q -> order-by] [lim q -> limit-expr])
     (let-view ([(ds count) (boxed-slice-view defs)] [(cs n) (boxed-slice-view cores)])
-      (and (field q recursive) (> count 0) (= n 1)
+      (and (> count 0) (= n 1)
            (= (boxed-slice-len order) 0) (not (box-empty? lim))
            (let-view ([last (slice-at ds (- count 1))] [name (field last name)] [c (slice-at cs 0)])
              (and (plain-core? c) (single-table? c) (names-table? c name) (recursive? last)

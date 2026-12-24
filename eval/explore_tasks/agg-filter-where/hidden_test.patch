@@ -1,0 +1,99 @@
+diff --git a/tests/test_read_paths.c b/tests/test_read_paths.c
+index bdca140..211d38b 100644
+--- a/tests/test_read_paths.c
++++ b/tests/test_read_paths.c
+@@ -410,6 +410,86 @@ static void outer_aggregates(sqlite3 *db) {
+     exec(db, "DROP TABLE agg_t;DROP TABLE agg_u");
+ }
+ 
++static void filter_step(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
++    (void)argc;
++    int *digits = sqlite3_aggregate_context(ctx, sizeof(int));
++    *digits = *digits * 10 + sqlite3_value_int(argv[0]);
++}
++
++static void filter_final(sqlite3_context *ctx) {
++    sqlite3_result_int(ctx, *(int *)sqlite3_aggregate_context(ctx, sizeof(int)));
++}
++
++static void filter_scalar(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
++    (void)argc;
++    sqlite3_result_value(ctx, argv[0]);
++}
++
++/* FILTER chooses the rows that one aggregate sees. The fast paths for
++ * indexed and range aggregates have to leave it to the general one. */
++static void filtered_aggregates(sqlite3 *db) {
++    exec(db, "CREATE TABLE filter_t(id INTEGER PRIMARY KEY,a TEXT COLLATE NOCASE,n INTEGER);"
++             "CREATE INDEX filter_n ON filter_t(n);"
++             "INSERT INTO filter_t VALUES(1,'x',1),(2,'X',2),(3,'y',3);"
++             "CREATE TABLE filter_u(z INTEGER);INSERT INTO filter_u VALUES(1),(2),(10)");
++    const char *sql[][2] = {
++        {"SELECT count(*) FILTER (WHERE n>1) FROM filter_t", "2"},
++        {"SELECT count(*) filter (where n>1)+count(*) FROM filter_t", "5"},
++        {"SELECT max(n) FILTER (WHERE n<3) FROM filter_t", "2"},
++        {"SELECT min(n) FILTER (WHERE n>1) FROM filter_t", "2"},
++        {"SELECT sum(n) FILTER (WHERE n<>2) FROM filter_t WHERE id BETWEEN 1 AND 3", "4"},
++        {"SELECT count(*) FILTER (WHERE a='x') FROM filter_t WHERE n>=1", "2"},
++        {"SELECT ifnull(sum(n) FILTER (WHERE n>9),'none') FROM filter_t", "none"},
++        {"SELECT count(*) FILTER (WHERE NULL) FROM filter_t", "0"},
++        {"SELECT count(DISTINCT a) FILTER (WHERE n<3) FROM filter_t", "1"},
++        {"SELECT min(a) FILTER (WHERE n<3) FROM filter_t", "x"},
++        {"SELECT array_agg(n) FILTER (WHERE n>1) FROM filter_t", "[2,3]"},
++        {"SELECT group_concat(a,'+') FILTER (WHERE n<>2) FROM filter_t", "x+y"},
++        /* Different filters make different aggregates. */
++        {"SELECT sum(n) FILTER (WHERE n>1)||' '||sum(n) FILTER (WHERE n<3)||' '||sum(n) FROM filter_t", "5 3 6"},
++        {"SELECT n%2 FROM filter_t GROUP BY n%2 HAVING count(*) FILTER (WHERE n>1)<count(*)", "1"},
++        {"SELECT n%2 FROM filter_t GROUP BY n%2 ORDER BY sum(n) FILTER (WHERE n<3) LIMIT 1", "1"},
++        {"SELECT count(*) FILTER (WHERE n IN (SELECT z FROM filter_u)) FROM filter_t", "2"},
++        {"SELECT count(*) FILTER (WHERE EXISTS (SELECT 1 FROM filter_u WHERE z=n)) FROM filter_t", "2"},
++        {"SELECT sum(n) FILTER (WHERE z>1) FROM filter_t JOIN filter_u ON z=n", "2"},
++        /* The filter counts when choosing the query that owns an aggregate. */
++        {"SELECT (SELECT count(*) FILTER (WHERE filter_t.n>1) FROM filter_u) FROM filter_t", "2"},
++        {"SELECT (SELECT count(z) FILTER (WHERE filter_t.n>1) FROM filter_u) FROM filter_t WHERE n=3", "3"},
++        /* A window sees only the rows of its frame that pass. */
++        {"SELECT group_concat(s) FROM (SELECT ifnull(sum(n) FILTER (WHERE n<>2) OVER (ORDER BY n),'-') AS s"
++         " FROM filter_t ORDER BY n)", "1,1,4"},
++        {"SELECT group_concat(s) FROM (SELECT count(*) FILTER (WHERE n<>2) OVER"
++         " (ORDER BY n ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM filter_t ORDER BY n)", "1,1,1"},
++        {"SELECT DISTINCT array_agg(n) FILTER (WHERE n>1) OVER () FROM filter_t", "[2,3]"},
++        /* FILTER stays an ordinary name everywhere else. */
++        {"SELECT n AS filter FROM filter_t WHERE filter>2", "3"},
++        {"SELECT max(n) filter FROM filter_t", "3"},
++    };
++    for (size_t i = 0; i < sizeof(sql)/sizeof(*sql); i++) query(db, sql[i][0], sql[i][1]);
++    const char *bad[] = {
++        "SELECT abs(n) FILTER (WHERE n>1) FROM filter_t",
++        "SELECT max(n,2) FILTER (WHERE n>1) FROM filter_t",
++        "SELECT row_number() FILTER (WHERE n>1) OVER (ORDER BY n) FROM filter_t",
++        "SELECT count(*) FILTER (WHERE count(*)>1) FROM filter_t",
++        "SELECT count(*) FILTER (WHERE nosuch) FROM filter_t",
++        "SELECT count(*) FILTER (n>1) FROM filter_t",
++    };
++    for (size_t i = 0; i < sizeof(bad)/sizeof(*bad); i++)
++        CHECK(sqlite3_exec(db, bad[i], NULL, NULL, NULL) == SQLITE_ERROR);
++    /* Application-defined aggregates take a FILTER; scalar functions do not. */
++    CHECK(sqlite3_create_function(db, "filter_digits", 1, SQLITE_UTF8, NULL, NULL,
++                                  filter_step, filter_final) == SQLITE_OK);
++    CHECK(sqlite3_create_function(db, "filter_same", 1, SQLITE_UTF8, NULL, filter_scalar,
++                                  NULL, NULL) == SQLITE_OK);
++    query(db, "SELECT filter_digits(n) FILTER (WHERE n<>2) FROM filter_t", "13");
++    query(db, "SELECT count(*) FILTER (WHERE n>1) FROM filter_t", "2");
++    CHECK(sqlite3_exec(db, "SELECT filter_same(n) FILTER (WHERE n>1) FROM filter_t",
++                       NULL, NULL, NULL) == SQLITE_ERROR);
++    CHECK(sqlite3_create_function(db, "filter_digits", 1, SQLITE_UTF8, NULL, NULL, NULL, NULL) == SQLITE_OK);
++    CHECK(sqlite3_create_function(db, "filter_same", 1, SQLITE_UTF8, NULL, NULL, NULL, NULL) == SQLITE_OK);
++    exec(db, "DROP TABLE filter_t;DROP TABLE filter_u");
++}
++
+ /* EXISTS over an outer column, in each shape that the single-table fast
+  * path does not handle. */
+ static void correlated_exists(sqlite3 *db) {
+@@ -1583,6 +1663,7 @@ int main(void) {
+     clause_aliases(db);
+     outer_aliases(db);
+     outer_aggregates(db);
++    filtered_aggregates(db);
+     correlated_exists(db);
+     distinct_names(db);
+     order_positions(db);

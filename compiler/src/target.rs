@@ -23,7 +23,14 @@ pub struct BuildTarget {
     pub possible_cpu_features: u64,
     /// Whether this clang can compile `preserve_nonecc` functions for this target.
     pub preserve_none: bool,
+    /// Whether this clang knows [`NO_DFA_JUMP_THREADING`].
+    pub no_dfa_jump_threading: bool,
 }
+
+/// Turns off LLVM's DFA jump threading, which sends some state machines to the wrong `switch`
+/// case (LLVM issues 239409 and 247035). It is off by default up to LLVM 22, and on from 23.
+/// The LLVM emitter does the useful part of it: see `LoopDispatch` there.
+pub const NO_DFA_JUMP_THREADING: &str = "-enable-dfa-jump-thread=false";
 
 impl BuildTarget {
     pub fn is_x86(&self) -> bool {
@@ -117,6 +124,7 @@ struct ClangTargetProbe {
     datalayout: String,
     static_cpu_features: Option<u64>,
     preserve_none: bool,
+    no_dfa_jump_threading: bool,
 }
 
 // `preserve_none` needs LLVM 19+, and older clangs reject the IR outright. It is never used on
@@ -139,6 +147,16 @@ int bedrock_probe_pmull;
 "#;
 
 fn probe_clang_target(clang: &Path, extra_flags: &[String]) -> Result<ClangTargetProbe, String> {
+    // Clang rejects LLVM options it does not know, so ask with the option first.
+    let mut flags = extra_flags.to_vec();
+    flags.extend(["-mllvm".to_string(), NO_DFA_JUMP_THREADING.to_string()]);
+    if let Ok(probe) = run_target_probe(clang, &flags) {
+        return Ok(ClangTargetProbe { no_dfa_jump_threading: true, ..probe });
+    }
+    run_target_probe(clang, extra_flags)
+}
+
+fn run_target_probe(clang: &Path, extra_flags: &[String]) -> Result<ClangTargetProbe, String> {
     let mut cmd = Command::new(clang);
     for f in extra_flags {
         cmd.arg(f);
@@ -199,6 +217,7 @@ fn probe_clang_target(clang: &Path, extra_flags: &[String]) -> Result<ClangTarge
             datalayout,
             static_cpu_features: static_mask,
             preserve_none: txt.contains("@bedrock_probe_preserve_none"),
+            no_dfa_jump_threading: false,
         }),
         _ => Err("could not parse clang target triple/datalayout".to_string()),
     }
@@ -280,7 +299,13 @@ pub fn resolve_target(
             probe = cached_probe_target(clang, &final_flags)?;
         }
     }
-    let ClangTargetProbe { triple, datalayout, static_cpu_features, preserve_none } = probe;
+    let ClangTargetProbe {
+        triple,
+        datalayout,
+        static_cpu_features,
+        preserve_none,
+        no_dfa_jump_threading,
+    } = probe;
 
     let pointer_size = parse_pointer_size(&datalayout, &triple)?;
     let possible_cpu_features = possible_cpu_mask_for_triple(&triple);
@@ -295,6 +320,7 @@ pub fn resolve_target(
         static_cpu_features,
         possible_cpu_features,
         preserve_none,
+        no_dfa_jump_threading,
     })
 }
 
@@ -333,6 +359,7 @@ fn wasm_host_probe(flags: &[String]) -> Result<ClangTargetProbe, String> {
         datalayout: "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20".to_string(),
         static_cpu_features: Some(0),
         preserve_none: false,
+        no_dfa_jump_threading: false,
     })
 }
 
@@ -348,7 +375,7 @@ fn cached_probe_target(clang: &Path, flags: &[String]) -> Result<ClangTargetProb
         .unwrap_or((0, 0));
     let dev_dir = std::env::var("DEVELOPER_DIR").unwrap_or_default();
     let key_input = format!(
-        "v3|{}|{}.{}|{}|{:?}",
+        "v4|{}|{}.{}|{}|{:?}",
         clang.display(),
         mtime.0,
         mtime.1,
@@ -359,8 +386,8 @@ fn cached_probe_target(clang: &Path, flags: &[String]) -> Result<ClangTargetProb
     let cache_path = std::env::temp_dir().join(format!("bedrockc-target-{}.txt", &key[..16]));
     if let Ok(txt) = std::fs::read_to_string(&cache_path) {
         let mut lines = txt.lines();
-        if let (Some(tr), Some(dl), Some(ms), Some(pn)) =
-            (lines.next(), lines.next(), lines.next(), lines.next())
+        if let (Some(tr), Some(dl), Some(ms), Some(pn), Some(nj)) =
+            (lines.next(), lines.next(), lines.next(), lines.next(), lines.next())
         {
             if !tr.is_empty() && !dl.is_empty() {
                 let mask = if ms == "none" {
@@ -374,6 +401,7 @@ fn cached_probe_target(clang: &Path, flags: &[String]) -> Result<ClangTargetProb
                         datalayout: dl.to_string(),
                         static_cpu_features: parsed_mask,
                         preserve_none: pn == "1",
+                        no_dfa_jump_threading: nj == "1",
                     });
                 }
             }
@@ -387,8 +415,12 @@ fn cached_probe_target(clang: &Path, flags: &[String]) -> Result<ClangTargetProb
     write_file_atomic(
         &cache_path,
         format!(
-            "{}\n{}\n{}\n{}\n",
-            probe.triple, probe.datalayout, mask_s, probe.preserve_none as u8
+            "{}\n{}\n{}\n{}\n{}\n",
+            probe.triple,
+            probe.datalayout,
+            mask_s,
+            probe.preserve_none as u8,
+            probe.no_dfa_jump_threading as u8
         )
         .as_bytes(),
     );

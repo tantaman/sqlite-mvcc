@@ -31,7 +31,16 @@
          vec-new
          vec-try-with-cap
          vec-try-zeroed-u8
+         vec-try-zeroed-i32
+         vec-try-zeroed-u32
          vec-try-zeroed-i64
+         vec-try-zeroed-u64
+         vec-zeroed-u8
+         vec-zeroed-i32
+         vec-zeroed-u32
+         vec-zeroed-i64
+         vec-zeroed-u64
+         vec-init
          vec-with-cap
          vec-len
          vec-cap
@@ -190,10 +199,67 @@
 
 ;; Construct an empty `(Vec T)` with pre-allocated capacity for `cap` elements.
 (define-fn (vec-with-cap #:forall (T) [cap : u64]) -> (Vec T)
+  #:inline always
+  #:ensures (and (= (field result len) 0) (= (field result cap) cap))
   (unsafe
     (if (= cap 0)
         (Vec (null-ptr T) 0 0)
         (Vec (ptr-alloc-uninit T cap) 0 cap))))
+
+;; Construct a `(Vec T)` of exact length `n`, initialized element-by-element via `init`
+;; with zero per-element capacity checks.
+(define-fn (vec-init #:forall (T)
+                     [n : u64]
+                     [init : (Fn #:no-suspend ([i : u64]) -> T)]) -> (Vec T)
+  #:ensures (and (= (field result len) n) (= (field result cap) n))
+  (unsafe
+    (if (= n 0)
+        (Vec (null-ptr T) 0 0)
+        (let ([p (ptr-alloc-uninit T n)])
+          (for-index ([i n])
+            (ptr-write! (ptr-add p i) (init i)))
+          (Vec p n n)))))
+
+;; Allocate a zero-filled vector of length `n` via `calloc` (`ptr-alloc`).
+(define-fn (vec-zeroed-u8 [n : u64]) -> (Vec u8)
+  #:inline always
+  #:ensures (and (= (field result len) n) (= (field result cap) n))
+  (unsafe
+    (if (= n 0)
+        (Vec (null-ptr u8) 0 0)
+        (Vec (ptr-alloc u8 n) n n))))
+
+(define-fn (vec-zeroed-i32 [n : u64]) -> (Vec i32)
+  #:inline always
+  #:ensures (and (= (field result len) n) (= (field result cap) n))
+  (unsafe
+    (if (= n 0)
+        (Vec (null-ptr i32) 0 0)
+        (Vec (ptr-alloc i32 n) n n))))
+
+(define-fn (vec-zeroed-u32 [n : u64]) -> (Vec u32)
+  #:inline always
+  #:ensures (and (= (field result len) n) (= (field result cap) n))
+  (unsafe
+    (if (= n 0)
+        (Vec (null-ptr u32) 0 0)
+        (Vec (ptr-alloc u32 n) n n))))
+
+(define-fn (vec-zeroed-i64 [n : u64]) -> (Vec i64)
+  #:inline always
+  #:ensures (and (= (field result len) n) (= (field result cap) n))
+  (unsafe
+    (if (= n 0)
+        (Vec (null-ptr i64) 0 0)
+        (Vec (ptr-alloc i64 n) n n))))
+
+(define-fn (vec-zeroed-u64 [n : u64]) -> (Vec u64)
+  #:inline always
+  #:ensures (and (= (field result len) n) (= (field result cap) n))
+  (unsafe
+    (if (= n 0)
+        (Vec (null-ptr u64) 0 0)
+        (Vec (ptr-alloc u64 n) n n))))
 
 ;; Optional work buffers can decline an allocation on size overflow or
 ;; allocator failure. Only expose initialized elements for types whose
@@ -212,11 +278,32 @@
         (let ([p (ptr-try-alloc u8 n)])
           (if (ptr-null? p) (VecNone) (VecSome (Vec p n n)))))))
 
+(define-fn (vec-try-zeroed-i32 [n : u64]) -> (VecOpt (Vec i32))
+  (if (= n 0)
+      (VecSome (vec-new #:types (i32)))
+      (unsafe
+        (let ([p (ptr-try-alloc i32 n)])
+          (if (ptr-null? p) (VecNone) (VecSome (Vec p n n)))))))
+
+(define-fn (vec-try-zeroed-u32 [n : u64]) -> (VecOpt (Vec u32))
+  (if (= n 0)
+      (VecSome (vec-new #:types (u32)))
+      (unsafe
+        (let ([p (ptr-try-alloc u32 n)])
+          (if (ptr-null? p) (VecNone) (VecSome (Vec p n n)))))))
+
 (define-fn (vec-try-zeroed-i64 [n : u64]) -> (VecOpt (Vec i64))
   (if (= n 0)
       (VecSome (vec-new #:types (i64)))
       (unsafe
         (let ([p (ptr-try-alloc i64 n)])
+          (if (ptr-null? p) (VecNone) (VecSome (Vec p n n)))))))
+
+(define-fn (vec-try-zeroed-u64 [n : u64]) -> (VecOpt (Vec u64))
+  (if (= n 0)
+      (VecSome (vec-new #:types (u64)))
+      (unsafe
+        (let ([p (ptr-try-alloc u64 n)])
           (if (ptr-null? p) (VecNone) (VecSome (Vec p n n)))))))
 
 ;; Return current number of live elements.
@@ -242,6 +329,7 @@
 ;; Construct a `(Vec u8)` of exact length `n`, bulk-filled with byte `v`.
 ;; Uses zeroed `ptr-alloc` (`calloc`) when `v == 0`, otherwise `ptr-alloc-uninit` + `slice-fill!` (`llvm.memset`).
 (define-fn (vec-repeat-u8 [n : u64] [v : u8]) -> (Vec u8)
+  #:ensures (and (= (field result len) n) (= (field result cap) n))
   (unsafe
     (if (= n 0)
         (Vec (null-ptr u8) 0 0)

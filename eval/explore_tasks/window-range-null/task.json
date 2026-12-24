@@ -1,0 +1,14 @@
+{
+  "id": "window-range-null",
+  "title": "Include NULL and TEXT keys on an unbounded RANGE window side",
+  "category": "localization",
+  "difficulty": "medium",
+  "source_commit": "fa0a3e5",
+  "code_files": [
+    "sqlite/sql-core/sql-window.rkt"
+  ],
+  "test_files": [
+    "tests/test_production.c"
+  ],
+  "grade_cmd": "make test-production && ./build/test_production"
+}

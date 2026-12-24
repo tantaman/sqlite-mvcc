@@ -1,0 +1,40 @@
+diff --git b/tests/test_production.c a/tests/test_production.c
+index 19cebbf..1801def 100644
+--- b/tests/test_production.c
++++ a/tests/test_production.c
+@@ -1970,6 +1970,35 @@ static int suite_9_sqlite_parity(void) {
+                    "max(i%1000) OVER (ORDER BY i ROWS BETWEEN 30000 PRECEDING AND CURRENT ROW) c,"
+                    "count(*) OVER (ORDER BY i ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) d FROM t)",
+                "60000,36001800020000,31501800025000,59441499,1800030000");
++    /* An unbounded RANGE side also takes the NULL and TEXT keys. */
++#define RANGE_SUM(order, bounds) \
++    "WITH t(i,k,v) AS (VALUES(1,NULL,1),(2,1,10),(3,2,100),(4,4,1000),(5,'x',10000),(6,NULL,100000)) " \
++    "SELECT sum(v) OVER (ORDER BY " order " RANGE BETWEEN " bounds ") FROM t ORDER BY i"
++    CHECK_ROWS(db, RANGE_SUM("k", "UNBOUNDED PRECEDING AND 1 FOLLOWING"),
++               "100001;100111;100111;101111;111111;100001");
++    CHECK_ROWS(db, RANGE_SUM("k", "UNBOUNDED PRECEDING AND 1 PRECEDING"),
++               "100001;100001;100011;100111;111111;100001");
++    CHECK_ROWS(db, RANGE_SUM("k", "1 PRECEDING AND UNBOUNDED FOLLOWING"),
++               "111111;11110;11110;11000;10000;111111");
++    CHECK_ROWS(db, RANGE_SUM("k", "1 FOLLOWING AND UNBOUNDED FOLLOWING"),
++               "111111;11100;11000;10000;10000;111111");
++    CHECK_ROWS(db, RANGE_SUM("k", "1 PRECEDING AND 1 FOLLOWING"),
++               "100001;110;110;1000;10000;100001");
++    CHECK_ROWS(db, RANGE_SUM("k DESC", "UNBOUNDED PRECEDING AND 1 FOLLOWING"),
++               "111111;11110;11110;11000;10000;111111");
++    CHECK_ROWS(db, RANGE_SUM("k DESC", "UNBOUNDED PRECEDING AND 1 PRECEDING"),
++               "111111;11100;11000;10000;10000;111111");
++    CHECK_ROWS(db, RANGE_SUM("k DESC", "1 PRECEDING AND UNBOUNDED FOLLOWING"),
++               "100001;100111;100111;101111;111111;100001");
++    CHECK_ROWS(db, RANGE_SUM("k DESC", "1 FOLLOWING AND UNBOUNDED FOLLOWING"),
++               "100001;100001;100011;100111;111111;100001");
++    CHECK_ROWS(db, RANGE_SUM("k DESC", "1 PRECEDING AND 1 FOLLOWING"),
++               "100001;110;110;1000;10000;100001");
++    CHECK_ROWS(db, RANGE_SUM("k NULLS LAST", "UNBOUNDED PRECEDING AND 1 PRECEDING"),
++               "111111;NULL;10;110;11110;111111");
++    CHECK_ROWS(db, RANGE_SUM("k DESC NULLS FIRST", "1 FOLLOWING AND UNBOUNDED FOLLOWING"),
++               "111111;NULL;10;110;11110;111111");
++#undef RANGE_SUM
+     /* Aggregates decide comparisons of numeric columns from the record. The
+      * expected values are SQLite's. */
+     CHECK(sqlite3_exec(db, "CREATE TABLE flt(id INTEGER PRIMARY KEY,k INTEGER,r REAL,n INTEGER);"

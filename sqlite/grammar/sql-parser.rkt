@@ -1037,6 +1037,125 @@
           (set-field! fi not-indexed 1))))
   fi)
 
+(define-fn (parse-from-unit! [sql : (Ref (Slice u8 slen))] [slen : u64]
+                             [ps : (Mut SafeParserState)] [a : (Mut SqlAstArena)]
+                             [jk : i32] [natural : bool] [depth : i32]) -> Unit
+  (when (>= depth 64)
+    (let ([msg (bytes-lit "FROM clause nested too deeply")])
+      (sp-error-msg! ps a msg))
+    (return))
+  (if (sp-match! sql slen ps a TOK_LPAREN)
+      (let ([k (sp-cur-kind ps)])
+        (if (or (= k TOK_SELECT) (= k TOK_VALUES) (= k TOK_WITH))
+            (begin
+              (var [fi : AstFromItem (ast-from-item-empty)])
+              (set-field! fi join-kind jk)
+              (set-field! fi natural (if natural 1 0))
+              (set-field! fi subq (parse-select-stmt! sql slen ps a))
+              (sp-expect-lit! sql slen ps a TOK_RPAREN "')'")
+              (if (sp-match! sql slen ps a TOK_AS)
+                  (set-field! fi alias (sp-parse-ident-lit! sql slen ps a "table alias"))
+                  (when (tok-is-implicit-alias? (sp-cur-kind ps))
+                    (set-field! fi alias (with-view ([cur (field ps cur)]) (span-from-tok cur)))
+                    (sp-advance! sql slen ps a)))
+              (with-view #:mut ([sc (field a scr-from-items)]) (vec-push! sc fi)))
+            (let ([start-len (with-view ([sc (field a scr-from-items)]) (vec-len sc))])
+              (parse-from-list! sql slen ps a jk natural (+ depth 1))
+              (sp-expect-lit! sql slen ps a TOK_RPAREN "')'")
+              ;; Allow `((SELECT ...)) AS alias` when parenthesized unit wraps a single unaliased subquery
+              (let ([end-len (with-view ([sc (field a scr-from-items)]) (vec-len sc))])
+                (when (and (= (field a err) 0) (= end-len (+ start-len 1)))
+                  (let ([is-unaliased-subq
+                         (with-view ([sc (field a scr-from-items)])
+                           (vec-with-ref sc start-len
+                             (lambda (it)
+                               (and (>= (field it subq) 0) (span-is-null? (field it alias))))
+                             #f))])
+                    (when is-unaliased-subq
+                      (var [al : AstSpan (span-null)])
+                      (if (sp-match! sql slen ps a TOK_AS)
+                          (set! al (sp-parse-ident-lit! sql slen ps a "table alias"))
+                          (when (tok-is-implicit-alias? (sp-cur-kind ps))
+                            (set! al (with-view ([cur (field ps cur)]) (span-from-tok cur)))
+                            (sp-advance! sql slen ps a)))
+                      (unless (span-is-null? al)
+                        (with-view #:mut ([sc (field a scr-from-items)])
+                          (vec-with-mut #:types (AstFromItem Unit) sc start-len
+                            (lambda ([it : (Mut AstFromItem)]) (set-field! it alias al))
+                            (void)))))))))))
+      (let ([fi (parse-single-from! sql slen ps a jk natural)])
+        (with-view #:mut ([sc (field a scr-from-items)]) (vec-push! sc fi)))))
+
+(define-fn (parse-from-list! [sql : (Ref (Slice u8 slen))] [slen : u64]
+                             [ps : (Mut SafeParserState)] [a : (Mut SqlAstArena)]
+                             [first-jk : i32] [first-nat : bool] [depth : i32]) -> Unit
+  (parse-from-unit! sql slen ps a first-jk first-nat depth)
+  (while (= (field a err) 0)
+    (var [jk   : i32  JOIN_NONE])
+    (var [nat  : bool #f])
+    (var [stop : bool #f])
+    (if (sp-match! sql slen ps a TOK_COMMA)
+        (set! jk JOIN_CROSS)
+        (begin
+          (when (sp-match! sql slen ps a TOK_NATURAL) (set! nat #t))
+          (cond
+            [(sp-match! sql slen ps a TOK_INNER)
+             (sp-expect-lit! sql slen ps a TOK_JOIN "JOIN")
+             (set! jk JOIN_INNER)]
+            [(sp-match! sql slen ps a TOK_LEFT)
+             (let ([_o (sp-match! sql slen ps a TOK_OUTER)]) (void))
+             (sp-expect-lit! sql slen ps a TOK_JOIN "JOIN")
+             (set! jk JOIN_LEFT)]
+            [(sp-match! sql slen ps a TOK_CROSS)
+             (sp-expect-lit! sql slen ps a TOK_JOIN "JOIN")
+             (set! jk JOIN_CROSS)]
+            [(sp-match! sql slen ps a TOK_JOIN)
+             (set! jk JOIN_INNER)]
+            [else
+             (when nat
+               (let ([msg (bytes-lit "expected JOIN after NATURAL")])
+                 (sp-error-msg! ps a msg)))
+             (set! stop #t)])))
+    (when stop (break))
+    (parse-from-unit! sql slen ps a jk nat depth)
+    (let ([n-items (with-view ([sc (field a scr-from-items)]) (vec-len sc))])
+      (when (and (= (field a err) 0) (> n-items 0))
+        (let ([last-i (-! n-items 1)])
+          (if (sp-match! sql slen ps a TOK_ON)
+              (let* ([new-on (parse-expr! sql slen ps a)]
+                     [prev-on (with-view ([sc (field a scr-from-items)])
+                                (vec-with-ref sc last-i (lambda (it) (field it on-expr)) -1))])
+                (var [final-on : i32 new-on])
+                (when (and (>= prev-on 0) (>= new-on 0))
+                  (var [bin : AstExpr (ast-expr-empty EXPR_BIN)])
+                  (set-field! bin op TOK_AND)
+                  (set-field! bin a prev-on)
+                  (set-field! bin b new-on)
+                  (let ([idx (ast-push-expr! sql slen a bin)])
+                    (ast-expr-update-height! ps a idx)
+                    (set! final-on idx)))
+                (with-view #:mut ([sc (field a scr-from-items)])
+                  (vec-with-mut #:types (AstFromItem Unit) sc last-i
+                    (lambda ([it : (Mut AstFromItem)]) (set-field! it on-expr final-on))
+                    (void))))
+              (when (sp-match! sql slen ps a TOK_USING)
+                (sp-expect-lit! sql slen ps a TOK_LPAREN "'(' after USING")
+                (let ([umark (with-view ([sc (field a scr-spans)]) (vec-len sc))])
+                  (while (= (field a err) 0)
+                    (let ([cn (sp-parse-ident-lit! sql slen ps a "column name")])
+                      (with-view #:mut ([sc (field a scr-spans)]) (vec-push! sc cn)))
+                    (when (not (sp-match! sql slen ps a TOK_COMMA)) (break)))
+                  (var [uoff : i32 0])
+                  (var [ulen : i32 0])
+                  (ast-commit-span-scratch! a umark uoff ulen)
+                  (with-view #:mut ([sc (field a scr-from-items)])
+                    (vec-with-mut #:types (AstFromItem Unit) sc last-i
+                      (lambda ([it : (Mut AstFromItem)])
+                        (set-field! it using-off uoff)
+                        (set-field! it n-using ulen))
+                      (void))))
+                (sp-expect-lit! sql slen ps a TOK_RPAREN "')'"))))))))
+
 (define-fn (parse-select-item-alias! [sql : (Ref (Slice u8 slen))] [slen : u64]
                                      [ps : (Mut SafeParserState)] [a : (Mut SqlAstArena)]
                                      [allow-string : bool]) -> AstSpan
@@ -1138,52 +1257,7 @@
   ;; FROM clause
   (when (sp-match! sql slen ps a TOK_FROM)
     (let ([fmark (with-view ([sc (field a scr-from-items)]) (vec-len sc))])
-      (let ([f0 (parse-single-from! sql slen ps a JOIN_NONE #f)])
-        (with-view #:mut ([sc (field a scr-from-items)]) (vec-push! sc f0)))
-      (while (= (field a err) 0)
-        (var [jk  : i32 JOIN_NONE])
-        (var [nat : bool #f])
-        (var [stop : bool #f])
-        (if (sp-match! sql slen ps a TOK_COMMA)
-            (set! jk JOIN_CROSS)
-            (begin
-              (when (sp-match! sql slen ps a TOK_NATURAL) (set! nat #t))
-              (cond
-                [(sp-match! sql slen ps a TOK_INNER)
-                 (sp-expect-lit! sql slen ps a TOK_JOIN "JOIN")
-                 (set! jk JOIN_INNER)]
-                [(sp-match! sql slen ps a TOK_LEFT)
-                 (let ([_o (sp-match! sql slen ps a TOK_OUTER)]) (void))
-                 (sp-expect-lit! sql slen ps a TOK_JOIN "JOIN")
-                 (set! jk JOIN_LEFT)]
-                [(sp-match! sql slen ps a TOK_CROSS)
-                 (sp-expect-lit! sql slen ps a TOK_JOIN "JOIN")
-                 (set! jk JOIN_CROSS)]
-                [(sp-match! sql slen ps a TOK_JOIN)
-                 (set! jk JOIN_INNER)]
-                [else
-                 (when nat
-                   (let ([msg (bytes-lit "expected JOIN after NATURAL")])
-                     (sp-error-msg! ps a msg)))
-                 (set! stop #t)])))
-        (when stop (break))
-        (var [fi : AstFromItem (parse-single-from! sql slen ps a jk nat)])
-        (if (sp-match! sql slen ps a TOK_ON)
-            (set-field! fi on-expr (parse-expr! sql slen ps a))
-            (when (sp-match! sql slen ps a TOK_USING)
-              (sp-expect-lit! sql slen ps a TOK_LPAREN "'(' after USING")
-              (let ([umark (with-view ([sc (field a scr-spans)]) (vec-len sc))])
-                (while (= (field a err) 0)
-                  (let ([cn (sp-parse-ident-lit! sql slen ps a "column name")])
-                    (with-view #:mut ([sc (field a scr-spans)]) (vec-push! sc cn)))
-                  (when (not (sp-match! sql slen ps a TOK_COMMA)) (break)))
-                (var [uoff : i32 0])
-                (var [ulen : i32 0])
-                (ast-commit-span-scratch! a umark uoff ulen)
-                (set-field! fi using-off uoff)
-                (set-field! fi n-using ulen))
-              (sp-expect-lit! sql slen ps a TOK_RPAREN "')'")))
-        (with-view #:mut ([sc (field a scr-from-items)]) (vec-push! sc fi)))
+      (parse-from-list! sql slen ps a JOIN_NONE #f 0)
       (var [foff : i32 0])
       (var [flen : i32 0])
       (ast-commit-from-items-scratch! a fmark foff flen)
@@ -1541,6 +1615,17 @@
     (when (tok-is-ident-like? (sp-cur-kind ps))
       (var [sn : AstSpan (span-null)])
       (set-field! st table-name (sp-parse-schema-ident-lit! sql slen ps a "table name" sn))
+      (set-field! st schema-name sn))
+    (set-field! st raw-sql (span-trim-sql sql slen stmt-start (sp-cur-start ps)))
+    (return (ast-push-stmt! a st)))
+
+  ;; REINDEX [schema.][name]
+  (when (sp-cur-is-ident-ci-lit? sql slen ps a "REINDEX")
+    (sp-advance! sql slen ps a)
+    (set-field! st kind STMT_REINDEX)
+    (when (tok-is-ident-like? (sp-cur-kind ps))
+      (var [sn : AstSpan (span-null)])
+      (set-field! st table-name (sp-parse-schema-ident-lit! sql slen ps a "table or index name" sn))
       (set-field! st schema-name sn))
     (set-field! st raw-sql (span-trim-sql sql slen stmt-start (sp-cur-start ps)))
     (return (ast-push-stmt! a st)))

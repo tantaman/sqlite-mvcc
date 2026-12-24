@@ -10082,15 +10082,23 @@ impl<'a> LowerCtx<'a> {
 
                             // Callee can abort
                             let tag_var = ctx.fresh_tmp("tag");
+                            let reg_ret_names: Option<Vec<String>> = cabi_cl
+                                .reg_ret
+                                .as_ref()
+                                .map(|chunks| {
+                                    chunks.iter().map(|_| ctx.fresh_tmp("rres_w")).collect()
+                                });
                             let val_var = if has_scalar_ret {
                                 Some(ctx.fresh_tmp("val"))
                             } else {
                                 None
                             };
-                            let bind_names = match &val_var {
-                                Some(vv) => vec![tag_var.clone(), vv.clone()],
-                                None => vec![tag_var.clone()],
-                            };
+                            let mut bind_names = vec![tag_var.clone()];
+                            if let Some(ref rns) = reg_ret_names {
+                                bind_names.extend(rns.iter().cloned());
+                            } else if let Some(ref vv) = val_var {
+                                bind_names.push(vv.clone());
+                            }
                             let ap_slot_atom = ap_name.as_ref().map(|n| var_atom(n, CoreType::Ptr));
                             let mut abort_branch: Option<CoreExpr> = None;
                             for ab in cabi_cl.aborts.iter().rev() {
@@ -10165,14 +10173,41 @@ impl<'a> LowerCtx<'a> {
                                 loc: loc_cl.clone(),
                             };
 
+                            let make_reg_ret_stores = |dst: &CoreExpr| -> Vec<CoreExpr> {
+                                let mut stores = Vec::new();
+                                if let (Some(ref chunks), Some(ref rns)) =
+                                    (&cabi_cl.reg_ret, &reg_ret_names)
+                                {
+                                    for (&(off, cty, cal), rn) in chunks.iter().zip(rns.iter()) {
+                                        let addr =
+                                            inbounds_off(dst.clone(), off, loc_cl.clone());
+                                        stores.push(CoreExpr::Store {
+                                            ty: cty,
+                                            addr: Box::new(addr),
+                                            val: Box::new(var_atom(rn, cty)),
+                                            align: cal,
+                                            loc: loc_cl.clone(),
+                                        });
+                                    }
+                                }
+                                stores
+                            };
+
                             if let Some(ap_n) = ap_name {
                                 let ap_body_tys = match scalar_ret_ty {
                                     Some(sct) => vec![sct],
                                     None => Vec::new(),
                                 };
-                                let ap_ok_val = match (&val_var, scalar_ret_ty) {
-                                    (Some(vv), Some(sct)) => var_atom(vv, sct),
-                                    _ => empty_begin(loc_cl.clone()),
+                                let ap_ok_val = if cabi_cl.reg_ret.is_some() {
+                                    c_seq(
+                                        make_reg_ret_stores(sret_for_inner.as_ref().unwrap()),
+                                        loc_cl.clone(),
+                                    )
+                                } else {
+                                    match (&val_var, scalar_ret_ty) {
+                                        (Some(vv), Some(sct)) => var_atom(vv, sct),
+                                        _ => empty_begin(loc_cl.clone()),
+                                    }
                                 };
                                 let scoped_ce = CoreExpr::ScopedSlot {
                                     name: ap_n,
@@ -10207,7 +10242,7 @@ impl<'a> LowerCtx<'a> {
                                         body: Box::new(ok),
                                         loc: loc_cl,
                                     })
-                                } else if cabi_cl.sret {
+                                } else if cabi_cl.sret || cabi_cl.reg_ret.is_some() {
                                     let ok = deliver_ok(ctx, sret_for_inner.unwrap(), finish)?;
                                     Ok(c_seq(vec![scoped_ce, ok], loc_cl))
                                 } else {
@@ -10216,31 +10251,32 @@ impl<'a> LowerCtx<'a> {
                                     Ok(c_seq(vec![scoped_ce, ok], loc_cl))
                                 }
                             } else {
-                                let ok_val = if cabi_cl.sret {
-                                    sret_for_inner.unwrap()
+                                let ok_val = if cabi_cl.sret || cabi_cl.reg_ret.is_some() {
+                                    sret_for_inner.clone().unwrap()
                                 } else if let (Some(vv), Some(sct)) = (&val_var, scalar_ret_ty) {
                                     var_atom(vv, sct)
                                 } else {
                                     empty_begin(loc_cl.clone())
                                 };
                                 let ok_branch = deliver_ok(ctx, ok_val, finish)?;
+                                let mut seq = vec![CoreExpr::If {
+                                    cond: Box::new(tag_nonzero_cond),
+                                    then_br: Box::new(abort_branch),
+                                    else_br: Box::new(empty_begin(loc_cl.clone())),
+                                    tys: Vec::new(),
+                                    loc: loc_cl.clone(),
+                                }];
+                                if cabi_cl.reg_ret.is_some() {
+                                    seq.extend(make_reg_ret_stores(
+                                        sret_for_inner.as_ref().unwrap(),
+                                    ));
+                                }
+                                seq.push(ok_branch);
                                 Ok(CoreExpr::LetValues {
                                     names: bind_names,
                                     tys: cabi_cl.ret_types.clone(),
                                     rhs: Box::new(call_ce),
-                                    body: Box::new(c_seq(
-                                        vec![
-                                            CoreExpr::If {
-                                                cond: Box::new(tag_nonzero_cond),
-                                                then_br: Box::new(abort_branch),
-                                                else_br: Box::new(empty_begin(loc_cl.clone())),
-                                                tys: Vec::new(),
-                                                loc: loc_cl.clone(),
-                                            },
-                                            ok_branch,
-                                        ],
-                                        loc_cl.clone(),
-                                    )),
+                                    body: Box::new(c_seq(seq, loc_cl.clone())),
                                     loc: loc_cl,
                                 })
                             }
@@ -22447,8 +22483,14 @@ pub fn lower_to_core_ir(
         }
         let apayload = ap_sz > 0;
         let allow_reg_abi = !f.is_export && !f.name.contains("__on__");
-        let max_ret_reg_bytes = if tgt.is_arm64() { 32 } else { 16 };
-        let reg_ret = if allow_reg_abi && f.ret_ty.is_aggregate() && tag_ty.is_none() {
+        let max_ret_reg_bytes = if tag_ty.is_some() {
+            16
+        } else if tgt.is_arm64() {
+            32
+        } else {
+            16
+        };
+        let reg_ret = if allow_reg_abi && f.ret_ty.is_aggregate() {
             small_agg_reg_chunks(&layout, &f.ret_ty, max_ret_reg_bytes)?
         } else {
             None

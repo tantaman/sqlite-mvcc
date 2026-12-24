@@ -1639,12 +1639,16 @@
                                        [(xs xn) (rt-handle-mut-view #:types (RtConn) dbh)])
                               (and (> xn 0)
                                    (let-view #:mut ([db (slice-at xs 0)])
-                                     (if (= what 0)
-                                         (>= (rt-db-find-attached-idx db ns nn) 0)
-                                         (let ([csh (rt-db-get-catalog! db)])
-                                           (let-view ([cat (shared-deref csh)])
-                                             (or (rt-opt-tm-some? (rt-catalog-find-table cat ns nn))
-                                                 (>= (rt-catalog-find-index-slot cat ns nn) 0)))))))))]
+                                     (cond
+                                       [(= what 0) (>= (rt-db-find-attached-idx db ns nn) 0)]
+                                       [(= what 2)
+                                        (with-view ([cl db -> coll-names])
+                                          (!= (sql-find-collation cl ns nn) (trunc u8 255)))]
+                                       [else
+                                        (let ([csh (rt-db-get-catalog! db)])
+                                          (let-view ([cat (shared-deref csh)])
+                                            (or (rt-opt-tm-some? (rt-catalog-find-table cat ns nn))
+                                                (>= (rt-catalog-find-index-slot cat ns nn) 0))))])))))]
                        [(StmtInvokeBusy attempt)
                         (var [cont : bool #f])
                         (let-view ([(xs xn) (rt-handle-view #:types (RtConn) dbh)])
