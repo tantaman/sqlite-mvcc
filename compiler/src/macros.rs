@@ -618,6 +618,40 @@ pub fn populate_macro_def_macros(mdef: &mut MacroDef, all_macros: &HashMap<Strin
     }
 }
 
+fn collect_match_pattern_syms(
+    pat: &Template,
+    bound: &HashSet<String>,
+    inner: &mut HashSet<String>,
+    out: &mut HashSet<String>,
+) {
+    match pat {
+        Template::Sym(s) if s == "_" || s == "else" => {}
+        Template::Sym(s) => {
+            if !bound.contains(s) && !is_kernel_keyword(s) {
+                out.insert(s.clone());
+            }
+            if !s.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                inner.insert(s.clone());
+            }
+        }
+        Template::List(pl) if !pl.is_empty() => {
+            if let Template::Sym(h) = &pl[0].tmpl {
+                if h == "or" || h == "box" {
+                    for sub in &pl[1..] {
+                        collect_match_pattern_syms(&sub.tmpl, bound, inner, out);
+                    }
+                    return;
+                }
+            }
+            collect_free_template_syms(&pl[0].tmpl, bound, out);
+            for sub in &pl[1..] {
+                collect_match_pattern_syms(&sub.tmpl, bound, inner, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Collect free template symbols (ignoring template-introduced binders, field names, etc.)
 /// so `def_refs` and `def_macros` remain minimal and accurate for `check_cache` hashing.
 fn collect_free_template_syms(tmpl: &Template, bound: &HashSet<String>, out: &mut HashSet<String>) {
@@ -715,23 +749,13 @@ fn collect_free_template_syms(tmpl: &Template, bound: &HashSet<String>, out: &mu
                             if let Template::List(al) = &arm.tmpl {
                                 if !al.is_empty() {
                                     let mut inner = bound.clone();
-                                    match &al[0].tmpl {
-                                        Template::Sym(tag) if tag != "_" && tag != "else" => {
-                                            if !bound.contains(tag) && !is_kernel_keyword(tag) {
-                                                out.insert(tag.clone());
-                                            }
-                                        }
-                                        Template::List(pl) if !pl.is_empty() => {
-                                            collect_free_template_syms(&pl[0].tmpl, bound, out);
-                                            for v in &pl[1..] {
-                                                if let Template::Sym(vn) = &v.tmpl {
-                                                    inner.insert(vn.clone());
-                                                }
-                                            }
-                                        }
-                                        _ => {}
+                                    collect_match_pattern_syms(&al[0].tmpl, bound, &mut inner, out);
+                                    if al.len() >= 4 && matches!(&al[1].tmpl, Template::Keyword(k) if k == "when") {
+                                        collect_free_template_syms(&al[2].tmpl, &inner, out);
+                                        collect_body_seq_free_syms(&al[3..], &inner, out);
+                                    } else {
+                                        collect_body_seq_free_syms(&al[1..], &inner, out);
                                     }
-                                    collect_body_seq_free_syms(&al[1..], &inner, out);
                                 }
                             } else {
                                 collect_free_template_syms(&arm.tmpl, bound, out);
@@ -2657,21 +2681,99 @@ impl MacroExpander {
         mdef: &MacroDef,
         use_loc: &Loc,
     ) -> Result<SExpr, String> {
+        self.instantiate_match_pattern_rec(pat, true, match_env, outer_hyg, arm_hyg, mdef, use_loc)
+    }
+
+    fn instantiate_match_pattern_rec(
+        &mut self,
+        pat: &Template,
+        top_level: bool,
+        match_env: &HashMap<String, MatchVal<'_>>,
+        outer_hyg: &HygieneEnv,
+        arm_hyg: &mut HygieneEnv,
+        mdef: &MacroDef,
+        use_loc: &Loc,
+    ) -> Result<SExpr, String> {
         match pat {
-            Template::Sym(s) if s == "_" || s == "else" => Ok(sym_sexpr(s, use_loc)),
-            Template::Sym(_) => {
-                // 0-arg variant tag: resolve via def_refs (not a binder!)
-                self.instantiate_template(pat, match_env, outer_hyg, mdef, use_loc, false)
+            Template::Sym(s) if s == "_" || (top_level && s == "else") => {
+                Ok(sym_sexpr(s, use_loc))
+            }
+            Template::Sym(s) => {
+                // Known definition-site variant or constant resolves via def_refs;
+                // otherwise treat as a pattern variable binder.
+                if top_level
+                    || matches!(
+                        mdef.def_refs.get(s),
+                        Some(DefRef::Variant(_, _) | DefRef::Const(_))
+                    )
+                {
+                    if matches!(
+                        mdef.def_refs.get(s),
+                        Some(DefRef::Variant(_, _) | DefRef::Const(_))
+                    ) || (top_level && s.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+                    {
+                        return self.instantiate_template(
+                            pat, match_env, outer_hyg, mdef, use_loc, false,
+                        );
+                    }
+                }
+                self.bind_template_var(pat, match_env, arm_hyg, mdef, use_loc)
             }
             Template::List(pl) if !pl.is_empty() && pl[0].ellipsis_depth == 0 => {
+                if let Template::Sym(head) = &pl[0].tmpl {
+                    if head == "or" {
+                        let mut out = vec![sym_sexpr("or", use_loc)];
+                        for alt in &pl[1..] {
+                            if alt.ellipsis_depth == 0 {
+                                out.push(self.instantiate_match_pattern_rec(
+                                    &alt.tmpl, top_level, match_env, outer_hyg, arm_hyg, mdef,
+                                    use_loc,
+                                )?);
+                            } else {
+                                self.instantiate_item(
+                                    alt, alt.ellipsis_depth, match_env, arm_hyg, mdef, use_loc,
+                                    true, &mut out,
+                                )?;
+                            }
+                        }
+                        return Ok(SExpr {
+                            kind: SExprKind::List(out),
+                            loc: use_loc.clone(),
+                        });
+                    }
+                    if head == "box"
+                        && !matches!(
+                            mdef.def_refs.get("box"),
+                            Some(DefRef::Variant(_, _) | DefRef::Struct(_))
+                        )
+                    {
+                        let mut out = vec![sym_sexpr("box", use_loc)];
+                        for sub in &pl[1..] {
+                            if sub.ellipsis_depth == 0 {
+                                out.push(self.instantiate_match_pattern_rec(
+                                    &sub.tmpl, false, match_env, outer_hyg, arm_hyg, mdef, use_loc,
+                                )?);
+                            } else {
+                                self.instantiate_item(
+                                    sub, sub.ellipsis_depth, match_env, arm_hyg, mdef, use_loc,
+                                    true, &mut out,
+                                )?;
+                            }
+                        }
+                        return Ok(SExpr {
+                            kind: SExprKind::List(out),
+                            loc: use_loc.clone(),
+                        });
+                    }
+                }
                 let tag = self.instantiate_template(
                     &pl[0].tmpl, match_env, outer_hyg, mdef, use_loc, false,
                 )?;
                 let mut out = vec![tag];
                 for v in &pl[1..] {
                     if v.ellipsis_depth == 0 {
-                        out.push(self.bind_template_var(
-                            &v.tmpl, match_env, arm_hyg, mdef, use_loc,
+                        out.push(self.instantiate_match_pattern_rec(
+                            &v.tmpl, false, match_env, outer_hyg, arm_hyg, mdef, use_loc,
                         )?);
                     } else {
                         self.instantiate_item(
@@ -2743,14 +2845,42 @@ impl MacroExpander {
                             use_loc,
                         )?;
                         let mut arm_out = vec![pat];
-                        self.instantiate_body_seq(
-                            &al[1..],
-                            match_env,
-                            &arm_hyg,
-                            mdef,
-                            use_loc,
-                            &mut arm_out,
-                        )?;
+                        if al.len() >= 4
+                            && al[1].ellipsis_depth == 0
+                            && matches!(&al[1].tmpl, Template::Keyword(k) if k == "when")
+                        {
+                            arm_out.push(SExpr {
+                                kind: SExprKind::Keyword("when".to_string()),
+                                loc: use_loc.clone(),
+                            });
+                            self.instantiate_item(
+                                &al[2],
+                                al[2].ellipsis_depth,
+                                match_env,
+                                &arm_hyg,
+                                mdef,
+                                use_loc,
+                                false,
+                                &mut arm_out,
+                            )?;
+                            self.instantiate_body_seq(
+                                &al[3..],
+                                match_env,
+                                &arm_hyg,
+                                mdef,
+                                use_loc,
+                                &mut arm_out,
+                            )?;
+                        } else {
+                            self.instantiate_body_seq(
+                                &al[1..],
+                                match_env,
+                                &arm_hyg,
+                                mdef,
+                                use_loc,
+                                &mut arm_out,
+                            )?;
+                        }
                         out.push(SExpr {
                             kind: SExprKind::List(arm_out),
                             loc: use_loc.clone(),

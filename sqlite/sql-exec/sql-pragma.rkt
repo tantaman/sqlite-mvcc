@@ -272,6 +272,29 @@
         (meta-push-lit! meta "journal_mode")]
        [(slice-ci-eq-lit? pname pn "busy_timeout")
         (meta-push-lit! meta "timeout")]
+       [(slice-ci-eq-lit? pname pn "integrity_check")
+        (meta-push-lit! meta "integrity_check")]
+       [(slice-ci-eq-lit? pname pn "quick_check")
+        (meta-push-lit! meta "quick_check")]
+       [(slice-ci-eq-lit? pname pn "fts_optimize")
+        (meta-push-lit! meta "wand_blocks")]
+       [(slice-ci-eq-lit? pname pn "fts_info")
+        (meta-push-lit! meta "name")
+        (meta-push-lit! meta "stemmer")
+        (meta-push-lit! meta "docs")
+        (meta-push-lit! meta "wand_blocks")
+        (meta-push-lit! meta "dirty_overrides")]
+       [(slice-ci-eq-lit? pname pn "vec_info")
+        (meta-push-lit! meta "name")
+        (meta-push-lit! meta "kind")
+        (meta-push-lit! meta "dims")
+        (meta-push-lit! meta "metric")
+        (meta-push-lit! meta "quant")
+        (meta-push-lit! meta "lists")
+        (meta-push-lit! meta "nprobe")
+        (meta-push-lit! meta "centroids")
+        (meta-push-lit! meta "clustered_rows")
+        (meta-push-lit! meta "delta_rows")]
        [(slice-ci-eq-lit? pname pn "sync_remote")
         (meta-push-lit! meta "updated")
         (meta-push-lit! meta "commit_seq")]
@@ -286,11 +309,18 @@
         (meta-push-lit! meta "source_branch")
         (meta-push-lit! meta "txid")
         (meta-push-lit! meta "created_at_ms")]
+       [(slice-ci-eq-lit? pname pn "branch_sweep")
+        (meta-push-lit! meta "branches_scanned")
+        (meta-push-lit! meta "snapshots_scanned")
+        (meta-push-lit! meta "live_segs")
+        (meta-push-lit! meta "segs_deleted")
+        (meta-push-lit! meta "heads_deleted")]
        [(and (not has-arg)
              (or (slice-ci-eq-lit? pname pn "cache_size")
                  (slice-ci-eq-lit? pname pn "synchronous")
                  (slice-ci-eq-lit? pname pn "fullfsync")
                  (slice-ci-eq-lit? pname pn "foreign_keys")
+                 (slice-ci-eq-lit? pname pn "defer_foreign_keys")
                  (slice-ci-eq-lit? pname pn "user_version")
                  (slice-ci-eq-lit? pname pn "page_size")
                  (slice-ci-eq-lit? pname pn "encoding")

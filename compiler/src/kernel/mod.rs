@@ -371,6 +371,17 @@ fn collect_expr_used_effects(
                 collect_expr_used_effects(a, fn_effs, dt_effs, out);
             }
         }
+        ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+            out.push(KRef::local("Suspend"));
+            collect_expr_used_effects(actor, fn_effs, dt_effs, out);
+            if let Some(t) = timeout {
+                collect_expr_used_effects(t, fn_effs, dt_effs, out);
+            }
+            collect_expr_used_effects(fallback, fn_effs, dt_effs, out);
+            for a in args {
+                collect_expr_used_effects(a, fn_effs, dt_effs, out);
+            }
+        }
         _ => {}
     }
 }

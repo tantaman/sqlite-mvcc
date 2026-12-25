@@ -192,14 +192,14 @@
   (NoBytes)
   (SomeBytes [val : Bytes]))
 
-(define-union OptNode
+(define-union OptNode #:derive (clone)
   (NoNode)
   (SomeNode [node : (Shared BNode)]))
 
 ;; Compact 32-byte inline child slot inside `InternalNode.children`: avoids allocating
 ;; 1.6 KiB `(Shared BNode)` stubs for unloaded on-disk children (~33x RSS reduction on
 ;; cached internal pages, 0 heap allocations on internal decode, and 1 fewer pointer chase).
-(define-union BChild
+(define-union BChild #:derive (clone)
   (BChildNone)
   (BChildNode [node : (Shared BNode)])
   (BChildDisk [pid : u64] [txid : u64] [max-ver : u64]))
@@ -330,17 +330,6 @@
 
 (define-fn (internal-empty) -> InternalNode
   (InternalNode 0 0 0 0 0 (array-repeat 0 32) (array-repeat 0 31) (empty-nodes-32)))
-
-(define-fn (opt-node-clone [on : (Ref OptNode)]) -> OptNode
-  (match on
-    [(NoNode) (NoNode)]
-    [(SomeNode sh) (SomeNode (shared-clone sh))]))
-
-(define-fn (bchild-clone [c : (Ref BChild)]) -> BChild
-  (match c
-    [(BChildNone) (BChildNone)]
-    [(BChildNode sh) (BChildNode (shared-clone sh))]
-    [(BChildDisk pid txid mv) (BChildDisk pid txid mv)]))
 
 (define-fn (bchild-from-node [ch : (Shared BNode)]) -> BChild
   (let ([disk (with-view ([bn (shared-deref ch)])
@@ -657,7 +646,7 @@
   #:requires (and (< di 32) (< si 32))
   (let ([cc (internal-get-child-subtree-count src si)]
         [ch (with-view ([item src -> (field children) array-slice (slice-at si)])
-              (bchild-clone item))])
+              (b-child-clone item))])
     (with-view #:mut ([dccs (field dst child-counts)])
       (array-set! dccs di cc))
     (with-view #:mut ([dcs (field dst children)])
@@ -687,7 +676,7 @@
     (loop ([i : u64 start]) #:invariant (and (>= i start) (<= i end))
       (when (< i end)
         (let ([ch (with-view ([item (slice-at scs i)])
-                    (bchild-clone item))])
+                    (b-child-clone item))])
           (with-view #:mut ([dcs (field dst children)])
             (array-set! dcs i ch)))
         (recur (+! i 1))))))

@@ -57,7 +57,8 @@
   RT_SQLITE_OK)
 
 (export-c (sqlite3_shutdown) -> i32
-  (sql-lib-shutdown))
+  (sql-runtime-shutdown!)
+  RT_SQLITE_OK)
 
 (export-c (mvcc_v_sqlite3_config [op : i32] [ap : (Ptr u8)]) -> i32
   (sql-lib-config op ap))
@@ -792,6 +793,9 @@
 
 (export-c (db_commit [conn : (Ptr u8)]) -> i32
   (rt-db-conn-commit! (rt-handle-from-ptr conn)))
+
+(export-c (db_conn_is_async_commit [conn : (Ptr u8)]) -> i32
+  (if (rt-db-conn-is-async-commit? (rt-handle-from-ptr conn)) 1 0))
 
 (export-c (db_rollback [conn : (Ptr u8)]) -> i32
   (rt-db-conn-rollback-full! (rt-handle-from-ptr conn)))

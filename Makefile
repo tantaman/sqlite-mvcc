@@ -493,7 +493,7 @@ $(DAEMON_BIN): daemon/main.c daemon/core.h daemon/http_server.h raft/raft_store.
 
 daemon: $(DAEMON_BIN)
 
-test-daemon-server: $(DAEMON_LIB) $(RAFT_LIB) $(STATIC_LIB) tests/test_daemon_server.c | $(BUILD_DIR)
+test-daemon-server: $(DAEMON_LIB) $(RAFT_LIB) $(STATIC_LIB) tests/test_daemon_server.c tests/http_client.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_server.c $(DAEMON_LIB) $(RAFT_LIB) $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_daemon_server
 
 test-daemon-raft: $(DAEMON_LIB) $(RAFT_LIB) $(STATIC_LIB) tests/test_daemon_raft.c | $(BUILD_DIR)
@@ -600,7 +600,7 @@ test-correctness: $(STATIC_LIB) tests/test_correctness_fixes.c | $(BUILD_DIR)
 test-volcano: $(STATIC_LIB) tests/test_volcano.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) tests/test_volcano.c $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_volcano
 
-test-s3: $(STATIC_LIB) tests/test_s3_backend.c | $(BUILD_DIR)
+test-s3: $(STATIC_LIB) tests/test_s3_backend.c tests/s3_server.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) tests/test_s3_backend.c $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_s3_backend
 
 test-time-slice: $(STATIC_LIB) tests/test_time_slice.c | $(BUILD_DIR)
@@ -728,7 +728,7 @@ test-native-sim: $(STATIC_LIB) tests/test_native_sim.c | $(BUILD_DIR)
 test-drivers: $(SHARED_LIB)
 	bash tests/drivers/run_drivers.sh --audit
 
-fuzz-diff: $(STATIC_LIB) tests/fuzz_diff.c | $(BUILD_DIR)
+fuzz-diff: $(STATIC_LIB) tests/fuzz_diff.c tests/fuzz_common.h | $(BUILD_DIR)
 	$(CC) -O2 -std=c11 -Wall -Wextra -Iinclude tests/fuzz_diff.c $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/fuzz_diff
 
 fuzz-concurrent: $(STATIC_LIB) tests/fuzz_concurrent.c | $(BUILD_DIR)
@@ -746,6 +746,27 @@ fuzz-seeds: fuzz-diff
 .PHONY: fuzz-object
 fuzz-object: $(STATIC_LIB) tests/fuzz_object_store.c | $(BUILD_DIR)
 	$(CC) -O2 -std=c11 -Wall -Wextra -Iinclude tests/fuzz_object_store.c $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/fuzz_object
+
+# Fuzzing that records what every case costs: one connection, many threads, and
+# the daemon. See docs/sqlite/perf-fuzzing.md.
+PERF_FUZZ_SRCS  := $(wildcard tests/perf_fuzz/*.c)
+PERF_FUZZ_SEED  ?= 1
+PERF_FUZZ_CASES ?= 300
+PERF_FUZZ_OUT   ?= $(BUILD_DIR)/perf_fuzz_$(PERF_FUZZ_SEED).jsonl
+PERF_FUZZ_STORAGE ?= file
+PERF_FUZZ_ARGS  ?=
+
+.PHONY: perf-fuzz perf-fuzz-run
+perf-fuzz: $(DAEMON_LIB) $(RAFT_LIB) $(STATIC_LIB) $(PERF_FUZZ_SRCS) $(wildcard tests/perf_fuzz/*.h) tests/fuzz_common.h tests/http_client.h tests/s3_server.h | $(BUILD_DIR)
+	$(CC) -O2 -g -std=c11 -Wall -Wextra -Iinclude -Iraft -I$(BUILD_DIR) $(PERF_FUZZ_SRCS) $(DAEMON_LIB) $(RAFT_LIB) $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/perf_fuzz
+
+# Runs every ring and prints the report. PERF_FUZZ_BASE=<file> compares it with
+# an earlier run. PERF_FUZZ_STORAGE is file, memory, object or all, and
+# PERF_FUZZ_ARGS adds other options, such as --dir or --object.
+perf-fuzz-run: perf-fuzz
+	PERF_FUZZ_REV=$$(git rev-parse --short HEAD 2>/dev/null) $(BUILD_DIR)/perf_fuzz --seed $(PERF_FUZZ_SEED) --cases $(PERF_FUZZ_CASES) --storage $(PERF_FUZZ_STORAGE) --out $(PERF_FUZZ_OUT) $(PERF_FUZZ_ARGS); \
+	status=$$?; \
+	python3 tests/perf_fuzz/report.py $(PERF_FUZZ_OUT) $(if $(PERF_FUZZ_BASE),--base $(PERF_FUZZ_BASE)) && exit $$status
 
 # Link only the extension exports. The test needs the system sqlite3_*
 # symbols as its independent reference implementation.
@@ -790,7 +811,7 @@ $(TSAN_STATIC_LIB): $(TSAN_C_API_OBJ) $(TSAN_S3_STORE_OBJ) $(TSAN_S3_RT_OBJ) $(T
 $(BUILD_DIR)/bench_mvcc_tsan: $(TSAN_STATIC_LIB) tests/bench_mvcc.c | $(BUILD_DIR)
 	$(CC) $(TSAN_CFLAGS) tests/bench_mvcc.c $(TSAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/bench_mvcc_tsan
 
-$(BUILD_DIR)/test_s3_backend_tsan: $(TSAN_STATIC_LIB) tests/test_s3_backend.c | $(BUILD_DIR)
+$(BUILD_DIR)/test_s3_backend_tsan: $(TSAN_STATIC_LIB) tests/test_s3_backend.c tests/s3_server.h | $(BUILD_DIR)
 	$(CC) $(TSAN_CFLAGS) tests/test_s3_backend.c $(TSAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_s3_backend_tsan
 
 $(BUILD_DIR)/test_time_slice_tsan: $(TSAN_STATIC_LIB) tests/test_time_slice.c | $(BUILD_DIR)
@@ -819,7 +840,7 @@ $(TSAN_DIR)/daemon_core_br.o: $(DAEMON_CORE_BR_SRCS) | $(TSAN_DIR)
 	./bin/lang-maker build daemon/server_bridge.rkt \
 		-o $@ --external-runtime --whole-program --sanitize=thread $(BEDROCK_CORE_FLAGS)
 
-$(BUILD_DIR)/test_daemon_server_tsan: $(TSAN_DIR)/daemon_core_br.o $(DAEMON_CORE_BR_HDR) $(TSAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(TSAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_server.c | $(BUILD_DIR)
+$(BUILD_DIR)/test_daemon_server_tsan: $(TSAN_DIR)/daemon_core_br.o $(DAEMON_CORE_BR_HDR) $(TSAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(TSAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_server.c tests/http_client.h | $(BUILD_DIR)
 	$(CC) $(TSAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_server.c daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(TSAN_DIR)/daemon_core_br.o $(TSAN_DIR)/raft_core.o $(TSAN_STATIC_LIB) $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/test_daemon_raft_tsan: $(TSAN_DIR)/daemon_core_br.o $(DAEMON_CORE_BR_HDR) $(TSAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(TSAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_raft.c | $(BUILD_DIR)
@@ -863,7 +884,7 @@ $(ASAN_STATIC_LIB): $(ASAN_C_API_OBJ) $(ASAN_S3_STORE_OBJ) $(ASAN_S3_RT_OBJ) $(A
 	@rm -f $@
 	$(AR) rcs $@ $^
 
-$(BUILD_DIR)/fuzz_diff_asan: $(ASAN_STATIC_LIB) tests/fuzz_diff.c | $(BUILD_DIR)
+$(BUILD_DIR)/fuzz_diff_asan: $(ASAN_STATIC_LIB) tests/fuzz_diff.c tests/fuzz_common.h | $(BUILD_DIR)
 	$(CC) $(ASAN_CFLAGS) tests/fuzz_diff.c $(ASAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/fuzz_diff_asan
 
 $(BUILD_DIR)/fuzz_concurrent_asan: $(ASAN_STATIC_LIB) tests/fuzz_concurrent.c | $(BUILD_DIR)
@@ -902,7 +923,7 @@ $(BUILD_DIR)/test_volcano_asan: $(ASAN_STATIC_LIB) tests/test_volcano.c | $(BUIL
 $(BUILD_DIR)/test_crash_torture_asan: $(ASAN_STATIC_LIB) tests/test_crash_torture.c | $(BUILD_DIR)
 	$(CC) $(ASAN_CFLAGS) tests/test_crash_torture.c $(ASAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_crash_torture_asan
 
-$(BUILD_DIR)/test_s3_backend_asan: $(ASAN_STATIC_LIB) tests/test_s3_backend.c | $(BUILD_DIR)
+$(BUILD_DIR)/test_s3_backend_asan: $(ASAN_STATIC_LIB) tests/test_s3_backend.c tests/s3_server.h | $(BUILD_DIR)
 	$(CC) $(ASAN_CFLAGS) tests/test_s3_backend.c $(ASAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_s3_backend_asan
 
 $(BUILD_DIR)/test_time_slice_asan: $(ASAN_STATIC_LIB) tests/test_time_slice.c | $(BUILD_DIR)
@@ -931,7 +952,7 @@ $(ASAN_DIR)/daemon_core_br.o: $(DAEMON_CORE_BR_SRCS) | $(ASAN_DIR)
 	./bin/lang-maker build daemon/server_bridge.rkt \
 		-o $@ --external-runtime --whole-program --sanitize=address $(BEDROCK_CORE_FLAGS)
 
-$(BUILD_DIR)/test_daemon_server_asan: $(ASAN_DIR)/daemon_core_br.o $(DAEMON_CORE_BR_HDR) $(ASAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(ASAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_server.c | $(BUILD_DIR)
+$(BUILD_DIR)/test_daemon_server_asan: $(ASAN_DIR)/daemon_core_br.o $(DAEMON_CORE_BR_HDR) $(ASAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(ASAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_server.c tests/http_client.h | $(BUILD_DIR)
 	$(CC) $(ASAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_server.c daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(ASAN_DIR)/daemon_core_br.o $(ASAN_DIR)/raft_core.o $(ASAN_STATIC_LIB) $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/test_daemon_raft_asan: $(ASAN_DIR)/daemon_core_br.o $(DAEMON_CORE_BR_HDR) $(ASAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(ASAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_raft.c | $(BUILD_DIR)
@@ -970,7 +991,7 @@ $(UBSAN_STATIC_LIB): $(UBSAN_C_API_OBJ) $(UBSAN_S3_STORE_OBJ) $(UBSAN_S3_RT_OBJ)
 	@rm -f $@
 	$(AR) rcs $@ $^
 
-$(BUILD_DIR)/test_s3_backend_ubsan: $(UBSAN_STATIC_LIB) tests/test_s3_backend.c | $(BUILD_DIR)
+$(BUILD_DIR)/test_s3_backend_ubsan: $(UBSAN_STATIC_LIB) tests/test_s3_backend.c tests/s3_server.h | $(BUILD_DIR)
 	$(CC) $(UBSAN_CFLAGS) tests/test_s3_backend.c $(UBSAN_STATIC_LIB) $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/test_branching_ubsan: $(UBSAN_STATIC_LIB) tests/test_branching.c | $(BUILD_DIR)
@@ -1003,7 +1024,7 @@ $(UBSAN_DIR)/raft_core.o: $(RAFT_BEDROCK_SRCS) | $(UBSAN_DIR)
 	./bin/lang-maker build raft/bridge.rkt \
 		-o $@ --external-runtime --whole-program --sanitize=undefined $(BEDROCK_CORE_FLAGS)
 
-$(BUILD_DIR)/test_daemon_server_ubsan: $(UBSAN_DIR)/daemon_core_br.o $(DAEMON_CORE_BR_HDR) $(UBSAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(UBSAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_server.c | $(BUILD_DIR)
+$(BUILD_DIR)/test_daemon_server_ubsan: $(UBSAN_DIR)/daemon_core_br.o $(DAEMON_CORE_BR_HDR) $(UBSAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(UBSAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_server.c tests/http_client.h | $(BUILD_DIR)
 	$(CC) $(UBSAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_server.c daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(UBSAN_DIR)/daemon_core_br.o $(UBSAN_DIR)/raft_core.o $(UBSAN_STATIC_LIB) $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/fuzz_daemon_proto_ubsan: $(UBSAN_DIR)/daemon_proto.o $(DAEMON_PROTO_HDR) $(UBSAN_STATIC_LIB) tests/fuzz_daemon_proto.c | $(BUILD_DIR)

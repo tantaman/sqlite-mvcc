@@ -158,7 +158,7 @@ pub fn extract_lang_from_source(src: &str) -> Option<String> {
 /// even parsing the full file as pure Bedrock S-expressions.
 pub fn raw_source_needs_racket(raw_src: &str) -> bool {
     if let Some(lang) = extract_lang_from_source(raw_src) {
-        if lang != "bedrock" && lang != "bedrock/abi" && lang != "bedrock/package" {
+        if lang != "bedrock" && lang != "bedrock/abi" && lang != "bedrock/package" && lang != "actor" {
             return true;
         }
     }
@@ -174,9 +174,9 @@ pub fn needs_racket_expansion(
     sources: &mut SourceIndex,
 ) -> bool {
     match parsed.lang.as_deref() {
-        Some("bedrock") | Some("bedrock/abi") => {}
+        Some("bedrock") | Some("bedrock/abi") | Some("actor") => {}
         Some("bedrock/package") => return false,
-        Some(_) => return true, // `#lang db/*`, `#lang actor`, etc.
+        Some(_) => return true, // `#lang db/*`, etc.
         None => return false,
     }
     let mut visiting = HashSet::new();
@@ -783,7 +783,7 @@ fn direct_macro_deps(canon: &Path, repo_root: &Path, sources: &mut SourceIndex) 
     if let Some(file) = sources.get(canon) {
         // 1. The `#lang` module itself, and its lang/reader.rkt
         if let Some(lang) = file.lang.as_deref() {
-            if lang != "bedrock" && lang != "bedrock/abi" {
+            if lang != "bedrock" && lang != "bedrock/abi" && lang != "actor" {
                 if let Some(lang_path) = resolve_collection_path(lang, repo_root) {
                     // Also include sibling `lang/reader.rkt` if present (e.g. `db/query/lang/reader.rkt`)
                     let reader = lang_path.parent().map(|d| d.join("lang").join("reader.rkt"));

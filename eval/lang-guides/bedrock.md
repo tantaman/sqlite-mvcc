@@ -195,10 +195,10 @@ Custom containers can define zero-overhead scoped borrow projections using `defi
 (with-view ([a w -> (wrapper-pair) (pair-first)]) (deref a))
 ```
 
-### Structs, unions, match, alignment
+### Structs, unions, derive, match, alignment
 
 ```racket
-(define-struct Point #:layout c [x : i64] [y : i64])
+(define-struct Point #:layout c #:derive (clone eq hash) [x : i64] [y : i64])
 (define-struct CachePadded #:layout c #:align 64   ; explicit power-of-2 alignment (<= 4096)
   [a : AtomicU64]
   [b : AtomicU64 #:align 64])                      ; field-level alignment separates cache lines
@@ -206,13 +206,30 @@ Custom containers can define zero-overhead scoped borrow projections using `defi
 (set-field! p x 5)                       ; p must be an owned local or Mut
 (replace-field! p x 6)                   ; returns the previous x by value
 
-(define-union Shape
+(define-union Shape #:derive (clone eq hash)
   (Circle [r : u32])
   (Rect [w : u32] [h : u32]))
 (define-fn (area [s : (Ref Shape)]) -> u64
   (match s
     [(Circle r) (* (zext u64 r) (zext u64 r))]
     [(Rect w h) (* (zext u64 w) (zext u64 h))]))
+```
+
+`#:derive (clone eq hash)` (or single `#:derive eq`) on `define-struct` and `define-union`
+generates checked `<kebab-name>-clone`, `<kebab-name>-eq?`, and `<kebab-name>-hash` functions
+(matching `HashMap`'s callback signatures directly, and accepting per-type-arg callbacks on
+`#:forall` types; works across nested `Vec`/`Option`/`Result`/`StrBuf`/`ByteBuf`/`CString`/`Box`/`Shared`/arrays and recursive types).
+
+`match` (as well as `if-let`, `when-let`, and `let-else`) supports rich patterns: nested union
+and struct destructuring `(Point 0 y)`, `(box pat)` dereferencing, integer/char/bool/`define-const`
+literals, `(or p1 p2 ...)` alternations, and `#:when guard` arm guards (where non-scalar pattern
+bindings are read-only `Ref` borrows inside the guard):
+
+```racket
+(match #:ref expr
+  [(Add (box (Lit 0)) (box r)) (eval-expr r)]
+  [(or (Add (box l) (box r)) (Sub (box l) (box r))) #:when (same? l r) ...]
+  [_ ...])
 ```
 
 A struct is a convenient way to return two or three values from a helper.
@@ -348,20 +365,22 @@ length that exists only for checking (no runtime parameter).
 
 All `bedrock/std/*` modules load with zero Racket (native `syntax-rules` expansion):
 
-- `bedrock/std/vec`: `(Vec T)` — owned growable array with automatic drop, `(let-view ([(s n) (vec-slice v)]) ...)`, `(let-view ([(s n) (vec-mut-slice v)]) ...)`, `vec-get` / `vec-get-mut` (`#:from` returning 8-byte niche `(Option (Ref/Mut T))`), `vec-push!`, `vec-pop!`, `vec-set!`, `vec-reserve!`, `vec-with-ref`, `vec-with-mut`, `vec-with-slice`, `vec-with-mut-slice`.
-- `bedrock/std/hashmap`: `(HashMap K V)` — open-addressed generic hash map (`hashmap-new`, `hashmap-insert!`, `hashmap-contains?`, `hashmap-get-ref`, `hashmap-get-mut`, `hashmap-with-ref`, `hashmap-with-mut`, `hashmap-remove!`, `hashmap-for-each`, `hash-u64`, `eq-u64`, ...). Pass `hash-u64` / `eq-u64` directly (auto eta-expansion!).
+- `bedrock/std/vec`: `(Vec T)` — owned growable array with automatic drop, `(let-view ([(s n) (vec-slice v)]) ...)`, `(let-view ([(s n) (vec-mut-slice v)]) ...)`, `vec-get` / `vec-get-mut` (`#:from` returning 8-byte niche `(Option (Ref/Mut T))`), `vec-push!`, `vec-pop!`, `vec-set!`, `vec-reserve!`, `vec-clone`, `vec-eq?`, `vec-hash`, `vec-with-ref`, `vec-with-mut`, `vec-with-slice`, `vec-with-mut-slice`.
+- `bedrock/std/hashmap`: `(HashMap K V)` — open-addressed generic hash map (`hashmap-new`, `hashmap-insert!`, `hashmap-contains?`, `hashmap-get-ref`, `hashmap-get-mut`, `hashmap-with-ref`, `hashmap-with-mut`, `hashmap-remove!`, `hashmap-for-each`, `hash-u64`, `eq-u64`, ...). Pass `hash-u64` / `eq-u64` (or `#:derive`-generated `*-hash` / `*-eq?`) directly (auto eta-expansion!).
 - `bedrock/std/optional-box`: pointer-sized ownership for recursive structures (`box-empty`, `box-present`, `box-empty?`, `box-as-ref`, `box-as-mut`, `box-with-ref`, `box-with-mut`, `optional-box-view`, `optional-box-mut-view`). Dropping a chain visits its children recursively, so bound its depth or use a vector for unbounded input.
-- `bedrock/std/option`: `(Option T)` (`None`, `Some`, `option-is-some?`, `option-is-none?`, `option-as-ref`, `option-as-mut`, `option-unwrap-or`, `option-unwrap-or-else`, `option-map`, `option-and-then`, `option-with-ref`, `option-with-mut`). Zero `unsafe`.
-- `bedrock/std/result`: `(Result T E)` (`Ok`, `Err`, `result-is-ok?`, `result-is-err?`, `result-unwrap-or`, `result-unwrap-or-else`, `result-map`, `result-map-err`, `result-and-then`). Zero `unsafe`.
-- `bedrock/std/bytes`: `ByteBuf` (`bytebuf-new`, `bytebuf-push!`, `bytebuf-push-u16-le!`, `bytebuf-push-u32-le!`, `bytebuf-push-u64-le!`, `bytebuf-append-slice!`, `bytebuf-clear!`, `bytebuf-slice`, `bytebuf-mut-slice`) + `bytes-eq?`, `bytes-cmp`, `bytes-starts-with?`, `bytes-find-byte`. Zero `unsafe`.
-- `bedrock/std/str`: safe freestanding UTF-8 string buffer `StrBuf` (`strbuf-new`, `strbuf-from-utf8`, `strbuf-push-char!`, `strbuf-push-str!`, `strbuf-slice`) and UTF-8 / ASCII slice utilities (`str-utf8-validate`, `str-decode-char`, `str-find`, `str-trim-view`, `str-parse-i64`, `str-parse-u64`). Zero `unsafe`.
+- `bedrock/std/option`: `(Option T)` (`None`, `Some`, `option-is-some?`, `option-is-none?`, `option-as-ref`, `option-as-mut`, `option-unwrap-or`, `option-unwrap-or-else`, `option-map`, `option-and-then`, `option-with-ref`, `option-with-mut`, `option-clone`, `option-eq?`, `option-hash`). Zero `unsafe`.
+- `bedrock/std/result`: `(Result T E)` (`Ok`, `Err`, `result-is-ok?`, `result-is-err?`, `result-unwrap-or`, `result-unwrap-or-else`, `result-map`, `result-map-err`, `result-and-then`, `result-clone`, `result-eq?`, `result-hash`). Zero `unsafe`.
+- `bedrock/std/bytes`: `ByteBuf` (`bytebuf-new`, `bytebuf-push!`, `bytebuf-push-u16-le!`, `bytebuf-push-u32-le!`, `bytebuf-push-u64-le!`, `bytebuf-append-slice!`, `bytebuf-clear!`, `bytebuf-slice`, `bytebuf-mut-slice`, `bytebuf-clone`, `bytebuf-eq?`, `bytebuf-hash`) + `bytes-eq?`, `bytes-hash`, `bytes-cmp`, `bytes-starts-with?`, `bytes-find-byte`. Zero `unsafe`.
+- `bedrock/std/str`: safe freestanding UTF-8 string buffer `StrBuf` (`strbuf-new`, `strbuf-from-utf8`, `strbuf-push-char!`, `strbuf-push-str!`, `strbuf-push-buf!`, `strbuf-push-lit!`, `strbuf-slice`, `strbuf-clone`, `strbuf-eq?`, `strbuf-hash`) and UTF-8 / ASCII slice utilities (`str-utf8-validate`, `str-decode-char`, `str-find`, `str-trim-view`, `str-parse-i64`, `str-parse-u64`). Zero `unsafe`.
+- `bedrock/std/fmt`: safe freestanding multi-part text/IR formatter built on `StrBuf` — native `syntax-rules` `(fmt! out "lit" (u64 x) (i64 y) (hex h) (hex0x h) (bool b) (char c) (str s n) (buf b) (esc s n) (pad-u64 v w cp) (custom fn x))` and `(fmt-new ...)`. Zero `unsafe`, zero Racket.
+- `bedrock/std/intern`: safe freestanding data-oriented string interner (`SymId` with derived `clone`/`eq?`/`hash`, `Interner`, `intern!`, `intern-lit!`, `intern-lookup`, `intern-slice`, `intern-fmt!`), dense `u32`-indexed arena `(IdPool T)`, and packed variable-length list store `(SpanPool T)` / `IdSpan`. Zero `unsafe`, zero Racket.
 - `bedrock/std/once`: `(OnceBox T)` — thread-safe once-initialized heap cell (`once-box-new`, `once-box-is-init?`, `once-box-set!`, `once-box-as-ref`, `once-box-as-mut`, `once-box-get-or-init` scoped view, `once-box-with-ref`, `once-box-with-mut`), TSan-clean and ASan-clean with zero `unsafe` for callers.
 - `bedrock/std/sync`: safe OS synchronization primitives (`Mutex`, `ReentrantMutex`, `RwLock`, `Condvar`, plus 0-`unsafe` `Semaphore`, `Barrier`, `Latch`, `WaitFlag`) with `#:send` bounds and non-`#:send` RAII lock tokens.
 - `bedrock/std/channel`: 0-`unsafe` bounded and unbounded MPMC channels (`ChanPair`, `Sender`, `Receiver`, `channel-bounded`, `channel-unbounded`, `sender-send!`, `sender-try-send!`, `sender-send-timeout-ns!`, `receiver-recv!`, `receiver-try-recv!`, `receiver-recv-timeout-ns!`).
 - `bedrock/std/pool`: opt-in `ThreadPool`, `PoolFuture<R>`, `PoolScope` (`#:scoped-to`), and Z3-checked data parallelism (`par-for`, `par-for-chunks`, `par-for-chunks-mut`, `par-map`).
 - `bedrock/std/task`: cooperative stackful fiber scheduler (`SimSched`, virtual clock, `SimChan`, `SimMutex`, `TaskYield`/`TaskNowNs`/`TaskSleepNs`, `with-os-tasks`/`with-sim-tasks`) wired to `bedrock/std/prop` choice-tape shrinking (`sim-run-with-tape!`).
 - `bedrock/std/sys`: standard `Clock`, `ClockNanos`, `Random`, `EnvGet`, `Fs*` (`FsWriteAtomic` / `fs-write-atomic!`, `IoError`), and `Obj*` system effects plus deterministic in-memory handlers and hygienic `with-*` / `with-sys` handler macros.
-- `bedrock/std/os`: opt-in `#:taint` capability-gated OS files (`OsFile`), TCP/Unix sockets (`TcpListener`, `TcpStream`, `UnixListener`, `UnixStream`), pipes (`OsPipe`), `OsPoller`, threads (`OsThread` with `#:static`), scoped threads (`os-thread-scope` / `os-scope-spawn!` with `#:scoped-to`, plus linear `ScopedTask` via `os-scope-fork!` / `os-task-join` / `os-task-detach!`), and `with-os` / `with-os-*` bridges. Pulls in zero OS runtime symbols unless required.
+- `bedrock/std/os`: opt-in `#:taint` capability-gated OS files (`OsFile`), TCP/Unix sockets (`TcpListener`, `TcpStream`, `UnixListener`, `UnixStream`), pipes (`OsPipe`), `OsPoller`, threads (`OsThread` with `#:static`), scoped threads (`os-thread-scope` / `os-scope-spawn!` with `#:scoped-to`, plus linear `ScopedTask` via `os-scope-fork!` / `os-task-join` / `os-task-detach!`), subprocesses (`OsProc` taint, `OsCmd`, `os-cmd-lit`, `os-cmd-arg-lit!`, `os-spawn`, RAII `OsChild`, `os-cmd-status`, `os-cmd-output`), and `with-os` / `with-os-*` bridges. Pulls in zero OS runtime symbols unless required.
 - `bedrock/std/prop`: pure-Bedrock choice-sequence property testing (`Tape`, `prop-u64`, `prop-range-u64`, `prop-bytes`, `prop-vec-u64`, `prop-assume!`, `with-prop-tape`) with deterministic 3-stage shrinking and `--replay tape:<hex> --trace`.
 - `bedrock/std/dst`: first-class Deterministic Simulation Testing toolkit — Antithesis-style assertion/guidance/event hooks (`dst-always!`, `dst-never!`, `dst-sometimes!`, `dst-expect-sometimes!`, `dst-reachable!`, `dst-expect-reachable!`, `dst-unreachable!`, `dst-state!`, `dst-maximize!`, `dst-minimize!`, `dst-event!`, `dst-swarm-mask`), `SwarmProfile`, 0-`unsafe` `SimNet`, crash-consistent 512-byte sector-tearing `SimDisk` (with `with-sim-disk-fs`), and `SimCluster`.
 - `bedrock/std/oracle`: 0-`unsafe`, freestanding, WebAssembly-compatible Wing-Gong linearizability (`LinHistory`, `lin-check-kv`) and MVCC strict-serializability (`SerHistory`, `ser-check-strict`, `ser-check-strict-final`) history checkers.

@@ -92,7 +92,8 @@
  arena-alloc arena-alloc-slice
  atomic-u64-new atomic-load atomic-store! atomic-fetch-add! atomic-fetch-sub! atomic-fetch-or! atomic-fetch-and! atomic-fetch-xor! atomic-swap! atomic-cas!
  atomic-ptr-new atomic-ptr-load atomic-ptr-store! atomic-ptr-cas! atomic-ptr-swap! atomic-shared-swap!
- actor-spawn actor-send! actor-ask!)
+ actor-spawn actor-send! actor-ask! actor-ask-or! actor-ask-timeout-or!
+ actor-clone actor-self actor-stop! actor-is-stopped? actor-drain! actor-set-workers!)
 
 (define-syntax (define-kernel-stubs stx)
   (syntax-case stx ()
@@ -143,7 +144,8 @@
   arena-alloc arena-alloc-slice
   atomic-u64-new atomic-load atomic-store! atomic-fetch-add! atomic-fetch-sub! atomic-fetch-or! atomic-fetch-and! atomic-fetch-xor! atomic-swap! atomic-cas!
   atomic-ptr-new atomic-ptr-load atomic-ptr-store! atomic-ptr-cas! atomic-ptr-swap! atomic-shared-swap!
-  actor-spawn actor-send! actor-ask!)
+  actor-spawn actor-send! actor-ask! actor-ask-or! actor-ask-timeout-or!
+  actor-clone actor-self actor-stop! actor-is-stopped? actor-drain! actor-set-workers!)
 
 ;; Hygienic chained borrow projection & sequential view sugar:
 ;;   (with-view [#:mut]

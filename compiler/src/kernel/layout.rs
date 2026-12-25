@@ -372,7 +372,7 @@ impl<'a> LayoutEnv<'a> {
                 } else {
                     pf.ty.subst_types(&tenv)
                 };
-                let is_nonnull_ptr = matches!(pty, Type::Box(_) | Type::Shared(_))
+                let is_nonnull_ptr = matches!(pty, Type::Box(_) | Type::Shared(_) | Type::Actor(_))
                     || matches!(
                         &pty,
                         Type::In(_, inner) | Type::Ref(inner) | Type::Mut(inner)
@@ -467,6 +467,7 @@ impl<'a> LayoutEnv<'a> {
         match ty {
             Type::Box(_)
             | Type::Shared(_)
+            | Type::Actor(_)
             | Type::AtomicU64
             | Type::AtomicPtr(_)
             | Type::Mut(_)
@@ -552,6 +553,7 @@ impl<'a> LayoutEnv<'a> {
             Type::MaybeUninit(_) => false,
             Type::Box(_)
             | Type::Shared(_)
+            | Type::Actor(_)
             | Type::AtomicU64
             | Type::AtomicPtr(_)
             | Type::Var(_) => true,
@@ -1372,6 +1374,7 @@ mod tests {
             static_zero: false,
             align: None,
             invariant: None,
+            derives: Vec::new(),
             loc: Loc::unknown(),
         };
         (kr, d)

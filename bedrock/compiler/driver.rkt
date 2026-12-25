@@ -340,7 +340,9 @@
     bedrock_arena_create bedrock_arena_alloc bedrock_arena_alloc_uninit bedrock_arena_reset bedrock_arena_destroy
     bedrock_shared_alloc bedrock_shared_inc bedrock_shared_dec bedrock_shared_ptr bedrock_shared_free
     bedrock_epoch_enter bedrock_epoch_exit bedrock_epoch_retire bedrock_epoch_reclaim bedrock_epoch_collect bedrock_epoch_stats
-    bedrock_actor_init bedrock_actor_msg_new bedrock_actor_post bedrock_actor_enter bedrock_actor_exit
+    bedrock_actor_init bedrock_actor_retain bedrock_actor_release bedrock_actor_stop bedrock_actor_is_stopped
+    bedrock_actor_msg_new bedrock_actor_post bedrock_actor_ask bedrock_actor_drain bedrock_actor_set_workers
+    bedrock_actor_sim_begin bedrock_actor_sim_end
     bedrock_cpu_features bedrock_suspend_yield bedrock_fiber_park bedrock_in_fiber
     bedrock_mutex_new bedrock_mutex_free bedrock_mutex_lock bedrock_mutex_trylock bedrock_mutex_unlock
     bedrock_cond_new bedrock_cond_free bedrock_cond_wait bedrock_cond_timedwait_ns bedrock_cond_signal bedrock_cond_broadcast))

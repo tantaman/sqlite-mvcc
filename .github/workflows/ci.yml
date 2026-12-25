@@ -127,207 +127,31 @@ jobs:
           done
           ./bin/lang-maker verify-index "${bridges[@]}"
 
-      - name: Audit safety invariants (0 bedrock/unsafe in core modules)
+      - name: Audit safety invariants (unsafe code only in the files listed here)
         run: |
-          if grep -nE 'bedrock/unsafe|\((unsafe|import-c)([[:space:]]|$)' \
-            sqlite/bytes.rkt \
-            sqlite/ext-api.rkt \
-            sqlite/ext-values.rkt \
-            sqlite/ext-result.rkt \
-            sqlite/ext-date.rkt \
-            sqlite/ext-format.rkt \
-            sqlite/ext-json.rkt \
-            sqlite/ext-json-path.rkt \
-            sqlite/ext-json-string.rkt \
-            sqlite/ext-json-tree.rkt \
-            sqlite/ext-syntax.rkt \
-            sqlite/format.rkt \
-            sqlite/cow-format.rkt \
-            sqlite/branch-format.rkt \
-            sqlite/repl-format.rkt \
-            sqlite/btree.rkt \
-            sqlite/kbtree.rkt \
-            sqlite/cow-pager.rkt \
-            sqlite/mvcc.rkt \
-            sqlite/fts.rkt \
-            sqlite/vec.rkt \
-            sqlite/vec-ivf.rkt \
-            sqlite/branch.rkt \
-            sqlite/funcs.rkt \
-            sqlite/ext-jsonb.rkt \
-            sqlite/vm.rkt \
-            sqlite/s3-crypto.rkt \
-            sqlite/s3-http.rkt \
-            sqlite/s3-cache.rkt \
-            sqlite/sql-lexer-safe.rkt \
-            sqlite/sql-parser-ast.rkt \
-            sqlite/sql-parser.rkt \
-            sqlite/sql-parser-ddl.rkt \
-            sqlite/value.rkt \
-            sqlite/key-codec.rkt \
-            sqlite/log-index.rkt \
-            sqlite/volcano-expr.rkt \
-            sqlite/volcano.rkt \
-            sqlite/aggregate.rkt \
-            sqlite/aggregate-scan.rkt \
-            sqlite/sql-buffer.rkt \
-            sqlite/sql-compile.rkt \
-            sqlite/sql-plan-pipeline.rkt \
-            sqlite/sql-plan-graph.rkt \
-            sqlite/sql-plan-join.rkt \
-            sqlite/sql-plan-steps.rkt \
-            sqlite/sql-plan-select.rkt \
-            sqlite/sql-plan-order.rkt \
-            sqlite/sql-plan-expr.rkt \
-            sqlite/sql-plan-source.rkt \
-            sqlite/sql-plan-predicate.rkt \
-            sqlite/sql-plan-terms.rkt \
-            sqlite/sql-plan-index.rkt \
-            sqlite/sql-plan-probe.rkt \
-            sqlite/sql-plan-or.rkt \
-            sqlite/sql-plan-base.rkt \
-            sqlite/sql-plan-scan.rkt \
-            sqlite/sql-plan-ordered.rkt \
-            sqlite/sql-read-scan.rkt \
-            sqlite/sql-plan-columns.rkt \
-            sqlite/sql-stream.rkt \
-            sqlite/sql-plan.rkt \
-            sqlite/sql-plan-meta.rkt \
-            sqlite/sql-join.rkt \
-            sqlite/sql-hash-join.rkt \
-            sqlite/sql-rename.rkt \
-            sqlite/sql-scalar.rkt \
-            sqlite/sql-in.rkt \
-            sqlite/sql-stats.rkt \
-            sqlite/sql-backup.rkt \
-            sqlite/sql-point.rkt \
-            sqlite/sql-parameters.rkt \
-            sqlite/sql-builtin.rkt \
-            sqlite/sql-prepare.rkt \
-            sqlite/sql-eval.rkt \
-            sqlite/sql-tree.rkt \
-            sqlite/sql-collation.rkt \
-            sqlite/sql-alter.rkt \
-            sqlite/sql-reopen.rkt \
-            sqlite/sql-ddl.rkt \
-            sqlite/sql-schema.rkt \
-            sqlite/sql-index.rkt \
-            sqlite/sql-bind.rkt \
-            sqlite/sql-catalog.rkt \
-            sqlite/sql-table.rkt \
-            sqlite/sql-resolve.rkt \
-            sqlite/sql-syntax.rkt \
-            sqlite/sql-write-scan.rkt \
-            sqlite/sql-write-ddl.rkt \
-            sqlite/sql-write-update.rkt \
-            sqlite/sql-write-insert.rkt \
-            sqlite/sql-write-select.rkt \
-            sqlite/sql-write-values.rkt \
-            sqlite/sql-write-candidate.rkt \
-            sqlite/sql-write-unique.rkt \
-            sqlite/sql-write-fk.rkt \
-            sqlite/sql-integrity.rkt \
-            sqlite/sql-integrity-packed.rkt \
-            sqlite/sql-write-trigger.rkt \
-            sqlite/sql-write-plan.rkt \
-            sqlite/sql-write-returning.rkt \
-            sqlite/sql-write-index.rkt \
-            sqlite/sql-write-target.rkt \
-            sqlite/sql-write-cascade.rkt \
-            sqlite/sql-write-rows.rkt \
-            sqlite/sql-write-check.rkt \
-            sqlite/sql-write-batch.rkt \
-            sqlite/sql-write-rowid.rkt \
-            sqlite/sql-write-bulk.rkt \
-            sqlite/sql-write-int.rkt \
-            sqlite/sql-write-record.rkt \
-            sqlite/sql-key-buffer.rkt \
-            sqlite/sql-range.rkt \
-            sqlite/sql-order.rkt \
-            sqlite/sql-queue.rkt \
-            sqlite/sql-cte.rkt \
-            sqlite/sql-cell.rkt \
-            sqlite/sql-cte-plan.rkt \
-            sqlite/sql-exec-cache.rkt \
-            sqlite/sql-scope.rkt \
-            sqlite/sql-repl-codec.rkt \
-            sqlite/sql-join-scratch.rkt \
-            sqlite/sql-value-cache.rkt \
-            sqlite/sql-results.rkt \
-            sqlite/sql-result-columns.rkt \
-            sqlite/sql-rows.rkt \
-            sqlite/sql-sets.rkt \
-            sqlite/sql-text.rkt \
-            sqlite/sql-uri.rkt \
-            sqlite/sql-aggregate.rkt \
-            sqlite/sql-aggregate-scan.rkt \
-            sqlite/sql-aggregate-groups.rkt \
-            sqlite/sql-aggregate-plan.rkt \
-            sqlite/sql-aggregate-product.rkt \
-            sqlite/sql-aggregate-window.rkt \
-            sqlite/sql-aggregate-callbacks.rkt \
-            sqlite/sql-aggregate-expressions.rkt \
-            sqlite/sql-functions.rkt \
-            sqlite/sql-window.rkt \
-            sqlite/crc32.rkt \
-            sqlite/crc32-tables.rkt \
-            sqlite/decimal.rkt \
-            sqlite/decimal-api.rkt \
-            sqlite/decimal-exact.rkt \
-            sqlite/decimal-tables.rkt \
-            sqlite/grammar.rkt \
-            sqlite/rewrite.rkt \
-            sqlite/s3-mem.rkt \
-            sqlite/s3-registry.rkt \
-            sqlite/s3-runtime.rkt \
-            sqlite/sql-agg-exec.rkt \
-            sqlite/sql-alter-rewrite.rkt \
-            sqlite/sql-branch-merge.rkt \
-            sqlite/sql-control-plane.rkt \
-            sqlite/sql-cte-exec.rkt \
-            sqlite/sql-ddl-engine.rkt \
-            sqlite/sql-dml-engine.rkt \
-            sqlite/sql-enums.rkt \
-            sqlite/sql-exec-scans.rkt \
-            sqlite/sql-exists.rkt \
-            sqlite/sql-explain.rkt \
-            sqlite/sql-expr-eval.rkt \
-            sqlite/sql-fts-funcs.rkt \
-            sqlite/sql-plan-bind.rkt \
-            sqlite/sql-pragma.rkt \
-            sqlite/sql-repl-engine.rkt \
-            sqlite/sql-rich-types.rkt \
-            sqlite/sql-savepoints.rkt \
-            sqlite/sql-scan-exec.rkt \
-            sqlite/sql-search-engine.rkt \
-            sqlite/sql-search-sql.rkt \
-            sqlite/sql-select-exec.rkt \
-            sqlite/sql-stmt-exec.rkt \
-            sqlite/sql-vec-funcs.rkt \
-            sqlite/sql-volcano-compile.rkt \
-            sqlite/sql-volcano-plan.rkt \
-            sqlite/rt-admin.rkt \
-            sqlite/rt-conn.rkt \
-            sqlite/rt-dml-ddl.rkt \
-            sqlite/rt-eval.rkt \
-            sqlite/rt-query.rkt \
-            sqlite/rt-shared-db.rkt \
-            sqlite/rt-stmt.rkt \
-            sqlite/rt-types.rkt \
-            sqlite/rt-udf.rkt \
-            daemon/baton.rkt \
-            daemon/http.rkt \
-            daemon/json.rkt \
-            daemon/bridge.rkt \
-            daemon/core.rkt \
-            daemon/dispatch.rkt \
-            daemon/server_bridge.rkt
-          then
-            exit 1
-          else
-            test "$?" -eq 1
-          fi
-          if grep -n "(unsafe " sqlite/page-cache.rkt; then exit 1; else test "$?" -eq 1; fi
+          # Every other Bedrock file of the engine and the daemon must be safe.
+          # main.rkt files are package manifests, and `;` starts a comment.
+          git grep -lE '^[^;]*(bedrock/unsafe|\((unsafe|import-c)([[:space:]]|$))' \
+            -- 'sqlite/*.rkt' 'daemon/*.rkt' ':!*/main.rkt' | LC_ALL=C sort > /tmp/unsafe_files.txt
+          LC_ALL=C sort > /tmp/unsafe_files_allowed.txt <<'EOF'
+          daemon/sqlite-client.rkt
+          sqlite/core_bridge.rkt
+          sqlite/core_test_bridge.rkt
+          sqlite/ext-abi/ext-abi.rkt
+          sqlite/ext-abi/ext-exports.rkt
+          sqlite/ext-abi/ext.rkt
+          sqlite/rt/rt-ffi.rkt
+          sqlite/rt/sql-library.rkt
+          sqlite/rt/sql-worker.rkt
+          sqlite/runtime/os-runtime.rkt
+          sqlite/s3_bridge.rkt
+          sqlite/sql-branch/sql-branch-api.rkt
+          sqlite/sql-branch/sql-branch-helpers.rkt
+          sqlite/sql-repl/sql-repl-decode.rkt
+          sqlite/storage/storage-io.rkt
+          sqlite/storage/time-slice.rkt
+          EOF
+          diff -u /tmp/unsafe_files_allowed.txt /tmp/unsafe_files.txt
 
       - name: Z3 formal verification profile (--rlimit 500000)
         run: |
@@ -511,7 +335,7 @@ jobs:
           rustup target add wasm32-wasip1
           make test-wasm-bedrock
 
-      - name: Check epoch cache cleanup on shared library unload (LSan)
+      - name: Check that the shared library leaves no memory behind on unload (LSan)
         if: matrix.platform == 'linux'
         run: |
           ASAN_OPTIONS="halt_on_error=1:detect_leaks=1" \

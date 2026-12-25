@@ -18,9 +18,12 @@
          option-with-ref
          option-with-mut
          option-as-ref
-         option-as-mut)
+         option-as-mut
+         option-clone
+         option-eq?
+         option-hash)
 
-(define-union Option #:forall (T)
+(define-union Option #:forall (T) #:derive (clone eq hash)
   (None)
   (Some [val : T]))
 

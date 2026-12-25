@@ -2517,9 +2517,9 @@ fn run_test_one_file(
     };
     use crate::kernel::{check_program, CheckOptions};
     use crate::prop_runner::{
-        effective_root_seed, make_alloc_stats_imports, run_prop_test_interp,
-        synthesize_prop_test_wrapper, PropFuzzMode, PropReplay, PropRunConfig,
-        C_DST_RUNTIME_PRELUDE, C_PROP_HARNESS_PRELUDE,
+        effective_root_seed, make_actor_sim_imports, make_alloc_stats_imports,
+        run_prop_test_interp, synthesize_prop_test_wrapper, PropFuzzMode, PropReplay,
+        PropRunConfig, C_DST_RUNTIME_PRELUDE, C_PROP_HARNESS_PRELUDE,
     };
 
     let t_total = Instant::now();
@@ -2721,6 +2721,8 @@ fn run_test_one_file(
     let mut test_exports: Vec<DExportC> = Vec::with_capacity(to_run_indices.len());
     let mut any_prop_tests = false;
     let mut added_alloc_stats_imports = false;
+    let prog_uses_actors = arts.iter().any(|a| !a.actors.is_empty());
+    let mut added_actor_sim_imports = false;
     for (run_idx, &plan_idx) in to_run_indices.iter().enumerate() {
         let t = &plans[plan_idx].test;
         if let Some(ref prop_param) = t.prop_param {
@@ -2731,21 +2733,65 @@ fn run_test_one_file(
                     .extend(make_alloc_stats_imports(&t.loc));
                 added_alloc_stats_imports = true;
             }
-            let (body_fn, export_c, body_fn_name) =
-                synthesize_prop_test_wrapper(&entry_mod_path, run_idx, t, prop_param)?;
+            let enable_actor_sim = t.deterministic && prog_uses_actors;
+            if enable_actor_sim && !added_actor_sim_imports {
+                arts[root_idx]
+                    .imports_c
+                    .extend(make_actor_sim_imports(&t.loc));
+                added_actor_sim_imports = true;
+            }
+            let (body_fn, export_c, body_fn_name) = synthesize_prop_test_wrapper(
+                &entry_mod_path,
+                run_idx,
+                t,
+                prop_param,
+                enable_actor_sim,
+            )?;
             test_name_map.insert(t.name.clone(), body_fn_name);
             arts[root_idx].fns.push(body_fn);
             test_exports.push(export_c);
         } else {
             let cname = format!("__bedrock_test_{}", run_idx);
-            test_name_map.insert(t.name.clone(), cname.clone());
+            let body_fn_name = format!("__bedrock_test_body_{}", run_idx);
+            test_name_map.insert(t.name.clone(), body_fn_name.clone());
+            let body_ret_ty = t.body.ty_ref().clone();
+            arts[root_idx].fns.push(crate::kernel::ast::DFn {
+                name: body_fn_name.clone(),
+                forall: Vec::new(),
+                send_tyvars: Vec::new(),
+                linear_tyvars: Vec::new(),
+                regions: Vec::new(),
+                ghosts: Vec::new(),
+                params: Vec::new(),
+                ret_ty: body_ret_ty.clone(),
+                borrow_from: None,
+                requires: Vec::new(),
+                ensures: Vec::new(),
+                effects: Vec::new(),
+                body: t.body.clone(),
+                loc: t.loc.clone(),
+                attrs: FnAttrs::default(),
+                derived_for: None,
+            });
+            let body_call = Expr::new(
+                ExprKind::Call {
+                    callee: crate::kernel::ast::Callee::TopLevel(
+                        crate::kernel::ast::KRef::qualified(&entry_mod_path, &body_fn_name),
+                    ),
+                    type_args: Vec::new(),
+                    ghost_args: Vec::new(),
+                    args: Vec::new(),
+                },
+                Some(body_ret_ty.clone()),
+                t.loc.clone(),
+            );
             let ty_i32 = Type::Int(32, true);
             let one = Expr::new(ExprKind::Int(1), Some(ty_i32.clone()), t.loc.clone());
             let zero = Expr::new(ExprKind::Int(0), Some(ty_i32.clone()), t.loc.clone());
-            let wrapped_body = if t.body.ty_ref() == &Type::Bool {
+            let wrapped_body = if body_ret_ty == Type::Bool {
                 Expr::new(
                     ExprKind::If {
-                        cond: Box::new(t.body.clone()),
+                        cond: Box::new(body_call),
                         then_br: Box::new(one),
                         else_br: Box::new(zero),
                     },
@@ -2754,7 +2800,7 @@ fn run_test_one_file(
                 )
             } else {
                 Expr::new(
-                    ExprKind::Begin(vec![t.body.clone(), one]),
+                    ExprKind::Begin(vec![body_call, one]),
                     Some(ty_i32.clone()),
                     t.loc.clone(),
                 )
@@ -2790,6 +2836,7 @@ fn run_test_one_file(
             body: ex.body,
             loc: ex.loc,
             attrs: ex.attrs,
+            derived_for: None,
         });
     }
     for obl in &mut arts[root_idx].deferred_obls {

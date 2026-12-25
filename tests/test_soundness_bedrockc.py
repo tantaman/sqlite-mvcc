@@ -1601,6 +1601,163 @@ int main(void) {
             rc, _, err = run_cmd([cap_bin])
             record("7i.3 sibling Mut+Ref #:call handlers observe writes at -O2", rc == 0, f"rc={rc} {err[:200]}")
 
+    # 7j. Early return in plain define-test & sound static abort upper bound on recursive ancestors
+    s7j_ret = os.path.join(tmp, "s7j_ret.rkt")
+    with open(s7j_ret, "w") as f:
+        f.write("""#lang bedrock
+(define-test early-ret-bool
+  (when #t (return #t))
+  #f)
+(define-test early-ret-unit
+  (when #t (return (void)))
+  (void))
+""")
+    rc, _, err = run_cmd([BEDROCKC, "test", s7j_ret, "--mode", "native", "--checked"])
+    record("7j.1 early return inside plain define-test (bool & Unit)", rc == 0, err[:200])
+
+    s7j_rec = os.path.join(tmp, "s7j_rec.rkt")
+    with open(s7j_rec, "w") as f:
+        f.write("""#lang bedrock
+(require bedrock/std/os bedrock/std/result)
+(define-effect UnrelatedAbort #:abort)
+(define-fn (rec-a [n : u64]) -> u64
+  (if (= n 0) 0 (+ 1 (rec-b (- n 1)))))
+(define-fn (rec-b [n : u64]) -> u64
+  (if (= n 0) 0 (+ 1 (rec-a (- n 1)))))
+(define-fn (unused-abort [x : u64]) -> u64
+  #:effects (UnrelatedAbort)
+  (when (= x 0) (perform UnrelatedAbort))
+  x)
+(define-test pure-mutrec-in-thread
+  (match (os-thread-spawn #:types (u64 u64) 8 (lambda ([n : u64]) (rec-a n)))
+    [(Ok th)
+     (match (os-thread-join th)
+       [(Ok v) (= v 8)]
+       [(Err _e) #f])]
+    [(Err _e) #f]))
+""")
+    rc, _, err = run_cmd([BEDROCKC, "test", s7j_rec, "--mode", "native", "--checked"])
+    record("7j.2 pure mutually-recursive functions allowed inside closure-pack-cfn / os-thread-spawn", rc == 0, err[:200])
+
+    check_error(tmp, "s7j_bad_rec.rkt", """#lang bedrock
+(require bedrock/std/os bedrock/std/result)
+(define-effect Boom #:abort)
+(define-fn (bad-rec [n : u64]) -> u64
+  #:effects (Boom)
+  (if (= n 0) (perform Boom) (bad-rec (- n 1))))
+(export-c (bad_spawn) -> i64
+  (handle
+    (match (os-thread-spawn #:types (u64 u64) 3 (lambda ([n : u64]) (bad-rec n)))
+      [(Ok _th) 1]
+      [(Err _e) 0])
+    [(Boom) -1]))
+""", "7j.3 aborting recursive function still rejected inside closure-pack-cfn",
+        build=True, expect_substrings=["closure-pack-cfn", "abort"])
+
+    # 7k. Multi-core refcounted actors, non-Send field rejection, Option niche, timeout ask, & DST
+    check_error(tmp, "s7k_nonsend_field.rkt", """#lang actor
+(define-struct NotSend #:layout c [p : (Ptr u8)])
+(define-actor BadActor
+  [raw : NotSend]
+  (on (Ping) -> i64 1))
+""", "7k.1 non-sendable actor field rejected by ownership checker",
+        expect_substrings=["sendable"])
+
+    check_error(tmp, "s7k_use_after_move.rkt", """#lang actor
+(define-actor C
+  [n : i64]
+  (on (Get) -> i64 (field self n)))
+(define-actor Relay
+  [n : i64]
+  (on (Take [c : (Actor C)]) -> i64 (ask! c Get)))
+(export-c (bad_move) -> i64
+  (let ([c (spawn C 7)]
+        [r (spawn Relay 0)])
+    (let ([_a (ask! r Take c)])
+      (ask! c Get))))
+""", "7k.2 actor handle is affine resource (use after move rejected)",
+        expect_substrings=["use after move"])
+
+    s7k_life = os.path.join(tmp, "s7k_life.rkt")
+    with open(s7k_life, "w") as f:
+        f.write("""#lang actor
+(require bedrock/std/option bedrock/std/os)
+
+(define-actor Worker
+  [b : (Box i64)]
+  (on (SlowAdd [v : i64]) -> Unit
+    #:effects (OsClock)
+    (os-sleep-ns 40000000)
+    (let-view #:mut ([x (box-deref (field self b))])
+      (mut-set! x (+ (deref x) v))))
+  (on (GetBox [k : (Box i64)]) -> (Box i64)
+    (let ([kv (box-unbox k)])
+      (let-view ([x (box-deref (field self b))])
+        (box-new (+ (deref x) kv))))))
+
+(define-test actor-niche-and-timeout-and-drop
+  (let ([sz (sizeof (Option (Actor Worker)))])
+    (when (!= sz 8) (return #f)))
+  (let ([w (spawn Worker (box-new 10))])
+    ;; Kick off a 40ms background handler, then ask with a 2ms timeout & resource arg/reply.
+    (send! w SlowAdd 5)
+    (let ([res (ask-timeout-or! w GetBox (box-new 100)
+                                #:timeout 2000000
+                                #:or (box-new -7))])
+      (let ([rv (box-unbox res)])
+        (actor-drain!)
+        ;; Wait for slow handler to finish and check real state!
+        (let ([final (box-unbox (ask! w GetBox (box-new 1)))])
+          (and (= rv -7) (= final 16)))))))
+""")
+    rc, _, err = run_cmd([BEDROCKC, "test", s7k_life, "--mode", "native", "--sanitize", "address"])
+    record("7k.3 zero-Racket #lang actor Option niche (8B) + timed ask-timeout-or! + Box drop ASan",
+           rc == 0, err[:240])
+    rc, _, err = run_cmd([BEDROCKC, "test", s7k_life, "--mode", "native", "--sanitize", "thread"])
+    record("7k.4 zero-Racket #lang actor timed ask-timeout-or! clean under TSan",
+           rc == 0, err[:240])
+
+    s7k_dst = os.path.join(tmp, "s7k_dst.rkt")
+    with open(s7k_dst, "w") as f:
+        f.write("""#lang actor
+(require bedrock/std/prop bedrock/std/dst)
+
+(define-actor Acc
+  [bal : i64]
+  (on (Debit [amt : i64] [dst : (Actor Acc)]) -> Unit
+    (when (>= (field self bal) amt)
+      (set-field! self bal (- (field self bal) amt))
+      (send! dst Credit amt)))
+  (on (Credit [amt : i64]) -> Unit
+    (set-field! self bal (+ (field self bal) amt)))
+  (on (Get) -> i64 (field self bal)))
+
+(define-actor Driver
+  [n : i64]
+  (on (Go [a : (Actor Acc)] [b : (Actor Acc)] [x : i64] [y : i64]) -> Unit
+    (send! a Debit x (clone-actor b))
+    (send! b Debit y (clone-actor a))))
+
+(define-dst (dst-actor-conservation [t : (Mut Tape)])
+  (let* ([a (spawn Acc 100)]
+         [b (spawn Acc 100)]
+         [d (spawn Driver 0)]
+         [x (zext i64 (prop-draw! t 80))]
+         [y (zext i64 (prop-draw! t 80))])
+    (send! d Go (clone-actor a) (clone-actor b) x y)
+    (actor-drain!)
+    (let ([tot (+ (ask! a Get) (ask! b Get))])
+      (let-view ([(s n) (slice-lit "total-conserved")])
+        (dst-always! (= tot 200) s n))
+      (= tot 200))))
+""")
+    rc, _, err = run_cmd([BEDROCKC, "test", s7k_dst, "--mode", "native", "--seeds", "15", "--sanitize", "address"])
+    record("7k.5 native define-dst deterministic actor simulation passes ASan",
+           rc == 0, err[:240])
+    rc, _, err = run_cmd([BEDROCKC, "test", s7k_dst, "--mode", "interp", "--seeds", "5"])
+    record("7k.6 Core IR interp define-dst deterministic actor simulation passes",
+           rc == 0, err[:240])
+
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 

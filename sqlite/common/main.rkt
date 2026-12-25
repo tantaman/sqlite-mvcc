@@ -14,8 +14,8 @@
       bytes-append-u64-text! bytes-clone bytes-len bytes-is-empty bytes-get bytes-set!
       bytes-reserve! bytes-push! bytes-push-be-u16! bytes-push-be-u32! bytes-push-be-u64!
       bytes-push-be-i64! bytes-append-slice! bytes-append! bytes-append-zeros! bytes-clear!
-      bytes-eq bytes-cmp bytes-cmp-nocase bytes-cmp-rtrim slice-cmp-collated
-      slice-contains-nocase slice-rtrim-space-len bytes-hash64 slice-hash64 bytes-hash64-prefix
+      bytes-eq bytes-eq? bytes-cmp bytes-cmp-nocase bytes-cmp-rtrim slice-cmp-collated
+      slice-contains-nocase slice-rtrim-space-len bytes-hash64 bytes-hash slice-hash64 bytes-hash64-prefix
       bytes-hash64-sub bytes-crc32 bytes-crc32-range bytes-concat bytes-substr bytes-lower
       bytes-upper bytes-trim bytes-ltrim bytes-rtrim bytes-instr slice-instr slice-utf8-pos
       bytes-utf8-instr bytes-utf8-len bytes-utf8-substr bytes-utf8-sub-count
@@ -52,8 +52,8 @@
     bytes-append-u64-text! bytes-clone bytes-len bytes-is-empty bytes-get bytes-set!
     bytes-reserve! bytes-push! bytes-push-be-u16! bytes-push-be-u32! bytes-push-be-u64!
     bytes-push-be-i64! bytes-append-slice! bytes-append! bytes-append-zeros! bytes-clear!
-    bytes-eq bytes-cmp bytes-cmp-nocase bytes-cmp-rtrim slice-cmp-collated
-    slice-contains-nocase slice-rtrim-space-len bytes-hash64 slice-hash64 bytes-hash64-prefix
+    bytes-eq bytes-eq? bytes-cmp bytes-cmp-nocase bytes-cmp-rtrim slice-cmp-collated
+    slice-contains-nocase slice-rtrim-space-len bytes-hash64 bytes-hash slice-hash64 bytes-hash64-prefix
     bytes-hash64-sub bytes-crc32 bytes-crc32-range bytes-concat bytes-substr bytes-lower
     bytes-upper bytes-trim bytes-ltrim bytes-rtrim bytes-instr slice-instr slice-utf8-pos
     bytes-utf8-instr bytes-utf8-len bytes-utf8-substr bytes-utf8-sub-count bytes-utf8-sub-skip

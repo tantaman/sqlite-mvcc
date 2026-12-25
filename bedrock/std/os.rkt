@@ -25,6 +25,7 @@
  OsStdio
  OsThread
  OsNet
+ OsProc
 
  ;; Error type & constants
  OsError
@@ -167,7 +168,41 @@
  with-os-random
  with-os-env
  with-os-fs
- with-os)
+ with-os
+
+ ;; Subprocesses (`OsProc` capability, RAII `OsChild`)
+ OS_STDIO_INHERIT
+ OS_STDIO_PIPE
+ OS_STDIO_NULL
+ OsExitStatus
+ os-exit-status-clone
+ os-exit-status-eq?
+ os-exit-status-hash
+ os-exit-success?
+ os-exit-code
+ os-exit-signal
+ OsCmd
+ os-cmd-new
+ os-cmd-arg!
+ os-cmd-cwd!
+ os-cmd-stdin!
+ os-cmd-stdout!
+ os-cmd-stderr!
+ os-cmd-lit
+ os-cmd-arg-lit!
+ OsChild
+ os-spawn
+ os-child-pid
+ os-child-write-stdin!
+ os-child-close-stdin!
+ os-child-read-stdout!
+ os-child-read-stderr!
+ os-child-wait!
+ os-child-try-wait!
+ os-child-kill!
+ OsOutput
+ os-cmd-status
+ os-cmd-output)
 
 ;; ============================================================================
 ;; 1. Un-swallowable `#:taint` Capability Effects
@@ -180,6 +215,7 @@
 (define-effect OsStdio  #:taint)
 (define-effect OsThread #:taint)
 (define-effect OsNet    #:taint)
+(define-effect OsProc   #:taint)
 
 ;; ============================================================================
 ;; 2. Error Representation & Portable Flag Constants
@@ -223,6 +259,10 @@
 (define-const OS_POLL_READ  : u32 1)
 (define-const OS_POLL_WRITE : u32 2)
 (define-const OS_POLL_ERR   : u32 4)
+
+(define-const OS_STDIO_INHERIT : i32 0)
+(define-const OS_STDIO_PIPE    : i32 1)
+(define-const OS_STDIO_NULL    : i32 2)
 
 ;; ============================================================================
 ;; 3. Granular C Runtime Imports (Independently Linked Only When Referenced!)
@@ -293,6 +333,20 @@
 (import-c (bedrock_os_poller_add [pfd : i32] [fd : i32] [interests : u32] [token : u64]) -> i32 #:effects (OsNet))
 (import-c (bedrock_os_poller_del [pfd : i32] [fd : i32]) -> i32 #:effects (OsNet))
 (import-c (bedrock_os_poller_wait [pfd : i32] [out-tokens : (Ptr u64)] [out-events : (Ptr u32)] [max-events : u32] [timeout-ms : i32]) -> i32 #:effects (OsNet))
+
+;; Subprocesses (wait & close used by RAII #:drop; spawn/try_wait/kill/io carry OsProc)
+(import-c (bedrock_os_proc_spawn [prog : (Ptr u8)] [prog-len : u64]
+                                 [args-packed : (Ptr u8)] [args-len : u64] [argc : u64]
+                                 [cwd : (Ptr u8)] [cwd-len : u64]
+                                 [stdin-mode : i32] [stdout-mode : i32] [stderr-mode : i32]
+                                 [out-pid : (Ptr i64)] [out-fds : (Ptr i32)]) -> i32 #:effects (OsProc))
+(import-c (bedrock_os_proc_wait [pid : i64] [out-code : (Ptr i32)] [out-sig : (Ptr i32)]) -> i32)
+(import-c (bedrock_os_proc_try_wait [pid : i64] [out-done : (Ptr i32)] [out-code : (Ptr i32)] [out-sig : (Ptr i32)]) -> i32 #:effects (OsProc))
+(import-c (bedrock_os_proc_kill [pid : i64] [sig : i32]) -> i32 #:effects (OsProc))
+(import-c (bedrock_os_proc_read [fd : i32] [buf : (Ptr u8)] [n : u64]) -> i64 #:effects (OsProc))
+(import-c (bedrock_os_proc_write [fd : i32] [buf : (Ptr u8)] [n : u64]) -> i64 #:effects (OsProc))
+(import-c (bedrock_os_proc_close [fd : i32]) -> i32)
+(import-c (bedrock_os_proc_poll2 [fd0 : i32] [fd1 : i32] [timeout-ms : i32]) -> i32 #:effects (OsProc))
 
 ;; ============================================================================
 ;; 4. Clock, Random, Sleep, Env & Stdio Wrappers
@@ -1292,3 +1346,246 @@
      (with-os-env (with-os (rest ...) body0 body ...))]
     [(_ (#:fs rest ...) body0 body ...)
      (with-os-fs (with-os (rest ...) body0 body ...))]))
+
+;; ============================================================================
+;; 9. Subprocess Spawning (`OsProc`, `OsCmd`, RAII `OsChild`, `OsOutput`)
+;; ============================================================================
+
+(define-struct OsExitStatus #:layout c #:derive (clone eq hash)
+  [code   : i32]
+  [signal : i32])
+
+(define-fn (os-exit-success? [st : (Ref OsExitStatus)]) -> bool
+  (and (= (field st code) 0) (= (field st signal) 0)))
+
+(define-fn (os-exit-code [st : (Ref OsExitStatus)]) -> i32
+  (field st code))
+
+(define-fn (os-exit-signal [st : (Ref OsExitStatus)]) -> i32
+  (field st signal))
+
+(define-struct OsCmd #:layout c
+  [prog        : (Vec u8)]
+  [args-packed : (Vec u8)]
+  [argc        : u64]
+  [cwd         : (Vec u8)]
+  [stdin-mode  : i32]
+  [stdout-mode : i32]
+  [stderr-mode : i32])
+
+(define-fn (os-cmd-new [prog : (Ref (Slice u8 n))] [n : u64]) -> OsCmd
+  (let ([p : (Vec u8) (vec-with-cap n)])
+    (vec-append-slice-u8! p prog n)
+    (OsCmd p (vec-new #:types (u8)) 0 (vec-new #:types (u8))
+           OS_STDIO_INHERIT OS_STDIO_INHERIT OS_STDIO_INHERIT)))
+
+(define-fn (os-cmd-arg! [cmd : (Mut OsCmd)] [arg : (Ref (Slice u8 n))] [n : u64]) -> Unit
+  (let-view #:mut ([ap (field cmd args-packed)])
+    (vec-append-slice-u8-nul! ap arg n))
+  (set-field! cmd argc (+ (field cmd argc) 1)))
+
+(define-fn (os-cmd-cwd! [cmd : (Mut OsCmd)] [dir : (Ref (Slice u8 n))] [n : u64]) -> Unit
+  (let-view #:mut ([c (field cmd cwd)])
+    (vec-clear! c)
+    (vec-append-slice-u8! c dir n)))
+
+(define-fn (os-cmd-stdin! [cmd : (Mut OsCmd)] [mode : i32]) -> Unit
+  (set-field! cmd stdin-mode mode))
+
+(define-fn (os-cmd-stdout! [cmd : (Mut OsCmd)] [mode : i32]) -> Unit
+  (set-field! cmd stdout-mode mode))
+
+(define-fn (os-cmd-stderr! [cmd : (Mut OsCmd)] [mode : i32]) -> Unit
+  (set-field! cmd stderr-mode mode))
+
+(define-syntax-rule (os-cmd-lit prog)
+  (let-view ([(s n) (slice-lit prog)])
+    (os-cmd-new s n)))
+
+(define-syntax-rule (os-cmd-arg-lit! cmd arg)
+  (let-view ([(s n) (slice-lit arg)])
+    (os-cmd-arg! cmd s n)))
+
+(define-struct OsChild #:layout c #:drop os-child-drop #:send
+  [pid       : i64]
+  [stdin-fd  : i32]
+  [stdout-fd : i32]
+  [stderr-fd : i32])
+
+(define-fn (os-child-drop [c : (Mut OsChild)]) -> Unit
+  (let ([in-fd (field c stdin-fd)]
+        [out-fd (field c stdout-fd)]
+        [err-fd (field c stderr-fd)]
+        [pid (field c pid)])
+    (set-field! c stdin-fd -1)
+    (set-field! c stdout-fd -1)
+    (set-field! c stderr-fd -1)
+    (set-field! c pid -1)
+    (when (>= in-fd 0)  (ignore (bedrock_os_proc_close in-fd)))
+    (when (>= out-fd 0) (ignore (bedrock_os_proc_close out-fd)))
+    (when (>= err-fd 0) (ignore (bedrock_os_proc_close err-fd)))
+    (when (> pid 0)
+      (var ([code : i32 0] [sig : i32 0])
+        (ignore (unsafe (bedrock_os_proc_wait pid (mut-as-ptr code) (mut-as-ptr sig))))))))
+
+(define-fn (os-spawn [cmd : (Ref OsCmd)]) -> (Result OsChild OsError)
+  #:effects (OsProc)
+  (var ([pid : i64 -1]
+        [fds : (Array i32 3) (array-make (trunc i32 -1) (trunc i32 -1) (trunc i32 -1))])
+    (let ([rc
+           (let-view ([pv (field cmd prog)]
+                      [(ps pn) (vec-slice pv)]
+                      [av (field cmd args-packed)]
+                      [(as an) (vec-slice av)]
+                      [cv (field cmd cwd)]
+                      [(cs cn) (vec-slice cv)])
+             (let-view #:mut ([fd-sl (array-slice fds)])
+               (unsafe
+                 (bedrock_os_proc_spawn
+                   (slice-as-ptr ps) pn
+                   (slice-as-ptr as) an (field cmd argc)
+                   (slice-as-ptr cs) cn
+                   (field cmd stdin-mode) (field cmd stdout-mode) (field cmd stderr-mode)
+                   (mut-as-ptr pid) (slice-as-ptr fd-sl)))))])
+      (if (< rc 0)
+          (Err (os-err-from-neg32 rc))
+          (Ok (OsChild pid (array-ref fds 0) (array-ref fds 1) (array-ref fds 2)))))))
+
+(define-fn (os-child-pid [c : (Ref OsChild)]) -> i64
+  (field c pid))
+
+(define-fn (os-child-write-stdin! [c : (Mut OsChild)]
+                                  [buf : (Ref (Slice u8 n))] [n : u64]) -> (Result u64 OsError)
+  #:effects (OsProc)
+  (let ([fd (field c stdin-fd)])
+    (if (< fd 0)
+        (Err (OsError 9))
+        (unsafe
+          (let ([rc (bedrock_os_proc_write fd (slice-as-ptr buf) n)])
+            (if (< rc 0) (Err (os-err-from-neg64 rc)) (Ok (zext u64 rc))))))))
+
+(define-fn (os-child-close-stdin! [c : (Mut OsChild)]) -> Unit
+  #:effects (OsProc)
+  (perform OsProc)
+  (let ([fd (field c stdin-fd)])
+    (when (>= fd 0)
+      (set-field! c stdin-fd -1)
+      (ignore (bedrock_os_proc_close fd)))))
+
+(define-fn (os-child-read-stdout! [c : (Mut OsChild)]
+                                  [buf : (Mut (Slice u8 n))] [n : u64]) -> (Result u64 OsError)
+  #:effects (OsProc)
+  (let ([fd (field c stdout-fd)])
+    (if (< fd 0)
+        (Err (OsError 9))
+        (unsafe
+          (let ([rc (bedrock_os_proc_read fd (slice-as-ptr buf) n)])
+            (if (< rc 0) (Err (os-err-from-neg64 rc)) (Ok (zext u64 rc))))))))
+
+(define-fn (os-child-read-stderr! [c : (Mut OsChild)]
+                                  [buf : (Mut (Slice u8 n))] [n : u64]) -> (Result u64 OsError)
+  #:effects (OsProc)
+  (let ([fd (field c stderr-fd)])
+    (if (< fd 0)
+        (Err (OsError 9))
+        (unsafe
+          (let ([rc (bedrock_os_proc_read fd (slice-as-ptr buf) n)])
+            (if (< rc 0) (Err (os-err-from-neg64 rc)) (Ok (zext u64 rc))))))))
+
+(define-fn (os-child-wait! [c : (Mut OsChild)]) -> (Result OsExitStatus OsError)
+  #:effects (OsProc)
+  (perform OsProc)
+  (let ([pid (field c pid)])
+    (if (<= pid 0)
+        (Err (OsError 22))
+        (var ([code : i32 0] [sig : i32 0])
+          (let ([rc (unsafe (bedrock_os_proc_wait pid (mut-as-ptr code) (mut-as-ptr sig)))])
+            (if (< rc 0)
+                (Err (os-err-from-neg32 rc))
+                (begin
+                  (set-field! c pid -1)
+                  (Ok (OsExitStatus code sig)))))))))
+
+(define-fn (os-child-try-wait! [c : (Mut OsChild)]) -> (Result (Option OsExitStatus) OsError)
+  #:effects (OsProc)
+  (let ([pid (field c pid)])
+    (if (<= pid 0)
+        (Err (OsError 22))
+        (var ([done : i32 0] [code : i32 0] [sig : i32 0])
+          (let ([rc (unsafe (bedrock_os_proc_try_wait pid (mut-as-ptr done)
+                                                      (mut-as-ptr code) (mut-as-ptr sig)))])
+            (cond
+              [(< rc 0) (Err (os-err-from-neg32 rc))]
+              [(= done 0) (Ok (None))]
+              [else
+               (set-field! c pid -1)
+               (Ok (Some (OsExitStatus code sig)))]))))))
+
+(define-fn (os-child-kill! [c : (Ref OsChild)] [sig : i32]) -> (Result Unit OsError)
+  #:effects (OsProc)
+  (let ([pid (field c pid)])
+    (if (<= pid 0)
+        (Err (OsError 22))
+        (let ([rc (bedrock_os_proc_kill pid sig)])
+          (if (< rc 0) (Err (os-err-from-neg32 rc)) (Ok (void)))))))
+
+(define-struct OsOutput #:layout c
+  [status : OsExitStatus]
+  [stdout : (Vec u8)]
+  [stderr : (Vec u8)])
+
+(define-fn (os-cmd-status [cmd : (Ref OsCmd)]) -> (Result OsExitStatus OsError)
+  #:effects (OsProc)
+  (var ([child : OsChild (try? (os-spawn cmd))])
+    (os-child-wait! child)))
+
+(define-fn (os-cmd-output [cmd : (Mut OsCmd)]) -> (Result OsOutput OsError)
+  #:effects (OsProc)
+  (let ([prev-out (field cmd stdout-mode)]
+        [prev-err (field cmd stderr-mode)])
+    (set-field! cmd stdout-mode OS_STDIO_PIPE)
+    (set-field! cmd stderr-mode OS_STDIO_PIPE)
+    (let ([spawn-res (os-spawn cmd)])
+      (set-field! cmd stdout-mode prev-out)
+      (set-field! cmd stderr-mode prev-err)
+      (var ([child : OsChild (try? spawn-res)]
+            [out-buf : (Vec u8) (vec-new #:types (u8))]
+            [err-buf : (Vec u8) (vec-new #:types (u8))]
+            [tmp : (Array u8 4096) (array-repeat (trunc u8 0) 4096)])
+        (os-child-close-stdin! child)
+        (loop ()
+          (let ([ofd (field child stdout-fd)]
+                [efd (field child stderr-fd)])
+            (when (or (>= ofd 0) (>= efd 0))
+              (let ([mask (bedrock_os_proc_poll2 ofd efd -1)])
+                (when (< mask 0)
+                  (return (Err (os-err-from-neg32 mask))))
+                (when (and (>= ofd 0) (!= (bitand mask 1) 0))
+                  (let ([got (let-view #:mut ([sl (array-slice tmp)])
+                               (unsafe (bedrock_os_proc_read ofd (slice-as-ptr sl) 4096)))])
+                    (cond
+                      [(< got 0) (return (Err (os-err-from-neg64 got)))]
+                      [(= got 0)
+                       (set-field! child stdout-fd -1)
+                       (ignore (bedrock_os_proc_close ofd))]
+                      [else
+                       (let ([k (min (zext u64 got) 4096)])
+                         (let-view ([sl (array-slice tmp)]
+                                    [sub (sub-slice sl 0 k)])
+                           (vec-append-slice-u8! out-buf sub k)))])))
+                (when (and (>= efd 0) (!= (bitand mask 2) 0))
+                  (let ([got (let-view #:mut ([sl (array-slice tmp)])
+                               (unsafe (bedrock_os_proc_read efd (slice-as-ptr sl) 4096)))])
+                    (cond
+                      [(< got 0) (return (Err (os-err-from-neg64 got)))]
+                      [(= got 0)
+                       (set-field! child stderr-fd -1)
+                       (ignore (bedrock_os_proc_close efd))]
+                      [else
+                       (let ([k (min (zext u64 got) 4096)])
+                         (let-view ([sl (array-slice tmp)]
+                                    [sub (sub-slice sl 0 k)])
+                           (vec-append-slice-u8! err-buf sub k)))])))
+                (recur)))))
+        (let ([st (try? (os-child-wait! child))])
+          (Ok (OsOutput st out-buf err-buf)))))))

@@ -434,6 +434,15 @@ impl ScopeTracker {
                     self.visit_expr(v);
                 }
             }
+            ExprKind::RichMatch { target, arms, .. } => {
+                self.visit_expr(target);
+                for arm in arms {
+                    if let Some(ref g) = arm.guard {
+                        self.visit_expr(g);
+                    }
+                    self.visit_expr(&arm.body);
+                }
+            }
             ExprKind::LetElse { target, body, else_br, .. } => {
                 self.visit_expr(target);
                 self.visit_expr(body);
@@ -480,6 +489,16 @@ impl ScopeTracker {
             }
             ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
                 self.visit_expr(actor);
+                for a in args {
+                    self.visit_expr(a);
+                }
+            }
+            ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+                self.visit_expr(actor);
+                if let Some(t) = timeout {
+                    self.visit_expr(t);
+                }
+                self.visit_expr(fallback);
                 for a in args {
                     self.visit_expr(a);
                 }
@@ -768,7 +787,26 @@ fn collect_expr_krefs(e: &Expr, cur_mod: &str, refs: &mut HashSet<(String, Strin
                 collect_expr_krefs(v, cur_mod, refs);
             }
         }
-        ExprKind::LetElse { target, body, else_br, .. } => {
+        ExprKind::RichMatch { target, arms, .. } => {
+            collect_expr_krefs(target, cur_mod, refs);
+            for arm in arms {
+                let mut krs = Vec::new();
+                arm.pat.collect_krefs(&mut krs);
+                for kr in krs {
+                    refs.insert(kref_pair(&kr, cur_mod));
+                }
+                if let Some(ref g) = arm.guard {
+                    collect_expr_krefs(g, cur_mod, refs);
+                }
+                collect_expr_krefs(&arm.body, cur_mod, refs);
+            }
+        }
+        ExprKind::LetElse { target, pat, body, else_br, .. } => {
+            let mut krs = Vec::new();
+            pat.collect_krefs(&mut krs);
+            for kr in krs {
+                refs.insert(kref_pair(&kr, cur_mod));
+            }
             collect_expr_krefs(target, cur_mod, refs);
             collect_expr_krefs(body, cur_mod, refs);
             collect_expr_krefs(else_br, cur_mod, refs);
@@ -936,6 +974,16 @@ fn collect_expr_krefs(e: &Expr, cur_mod: &str, refs: &mut HashSet<(String, Strin
         }
         ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
             collect_expr_krefs(actor, cur_mod, refs);
+            for a in args {
+                collect_expr_krefs(a, cur_mod, refs);
+            }
+        }
+        ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+            collect_expr_krefs(actor, cur_mod, refs);
+            if let Some(t) = timeout {
+                collect_expr_krefs(t, cur_mod, refs);
+            }
+            collect_expr_krefs(fallback, cur_mod, refs);
             for a in args {
                 collect_expr_krefs(a, cur_mod, refs);
             }
@@ -1278,6 +1326,13 @@ impl<'a> UnsafeCtx<'a> {
                 self.is_foreign_drop_struct(struct_ref)
                     || named_fields.iter().any(|(_, v)| self.expr_needs_unsafe(v))
             }
+            ExprKind::RichMatch { target, arms, .. } => {
+                self.expr_needs_unsafe(target)
+                    || arms.iter().any(|a| {
+                        a.guard.as_ref().is_some_and(|g| self.expr_needs_unsafe(g))
+                            || self.expr_needs_unsafe(&a.body)
+                    })
+            }
             ExprKind::LetElse { target, body, else_br, .. } => {
                 self.expr_needs_unsafe(target)
                     || self.expr_needs_unsafe(body)
@@ -1376,6 +1431,12 @@ impl<'a> UnsafeCtx<'a> {
             ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
                 self.expr_needs_unsafe(actor) || args.iter().any(|a| self.expr_needs_unsafe(a))
             }
+            ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+                self.expr_needs_unsafe(actor)
+                    || timeout.as_deref().is_some_and(|t| self.expr_needs_unsafe(t))
+                    || self.expr_needs_unsafe(fallback)
+                    || args.iter().any(|a| self.expr_needs_unsafe(a))
+            }
             _ => false,
         }
     }
@@ -1452,6 +1513,15 @@ impl<'a> UnsafeCtx<'a> {
             ExprKind::StructMakeNamed { named_fields, .. } => {
                 for (_, v) in named_fields {
                     self.walk_for_unnecessary_unsafe(v, found_any_needed, out);
+                }
+            }
+            ExprKind::RichMatch { target, arms, .. } => {
+                self.walk_for_unnecessary_unsafe(target, found_any_needed, out);
+                for arm in arms {
+                    if let Some(ref g) = arm.guard {
+                        self.walk_for_unnecessary_unsafe(g, found_any_needed, out);
+                    }
+                    self.walk_for_unnecessary_unsafe(&arm.body, found_any_needed, out);
                 }
             }
             ExprKind::LetElse { target, body, else_br, .. } => {
@@ -1532,6 +1602,16 @@ impl<'a> UnsafeCtx<'a> {
             }
             ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
                 self.walk_for_unnecessary_unsafe(actor, found_any_needed, out);
+                for a in args {
+                    self.walk_for_unnecessary_unsafe(a, found_any_needed, out);
+                }
+            }
+            ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+                self.walk_for_unnecessary_unsafe(actor, found_any_needed, out);
+                if let Some(t) = timeout {
+                    self.walk_for_unnecessary_unsafe(t, found_any_needed, out);
+                }
+                self.walk_for_unnecessary_unsafe(fallback, found_any_needed, out);
                 for a in args {
                     self.walk_for_unnecessary_unsafe(a, found_any_needed, out);
                 }
@@ -1847,6 +1927,17 @@ impl EffectLookup {
                     self.collect_expr_effects(a, cur_mod, self_fn, declared, out);
                 }
             }
+            ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+                out.insert(KRef::local("Suspend"));
+                self.collect_expr_effects(actor, cur_mod, self_fn, declared, out);
+                if let Some(t) = timeout {
+                    self.collect_expr_effects(t, cur_mod, self_fn, declared, out);
+                }
+                self.collect_expr_effects(fallback, cur_mod, self_fn, declared, out);
+                for a in args {
+                    self.collect_expr_effects(a, cur_mod, self_fn, declared, out);
+                }
+            }
             ExprKind::Call { callee, args, .. } => {
                 match callee {
                     Callee::TopLevel(r) => {
@@ -1966,6 +2057,15 @@ impl EffectLookup {
             ExprKind::StructMakeNamed { named_fields, .. } => {
                 for (_, v) in named_fields {
                     self.collect_expr_effects(v, cur_mod, self_fn, declared, out);
+                }
+            }
+            ExprKind::RichMatch { target, arms, .. } => {
+                self.collect_expr_effects(target, cur_mod, self_fn, declared, out);
+                for arm in arms {
+                    if let Some(ref g) = arm.guard {
+                        self.collect_expr_effects(g, cur_mod, self_fn, declared, out);
+                    }
+                    self.collect_expr_effects(&arm.body, cur_mod, self_fn, declared, out);
                 }
             }
             ExprKind::LetElse { target, body, else_br, .. } => {

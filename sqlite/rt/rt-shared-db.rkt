@@ -93,6 +93,7 @@
   rt-sdb-sync-cow-if-needed!
 
   ;; SharedDb registry, acquire, open-object, retain, release
+  rt-registry-shutdown!
   rt-is-object-uri?
   rt-sdb-acquire-ex!
   rt-sdb-acquire!
@@ -526,27 +527,47 @@
        (recur)]
       [(VecNone) (void)])))
 
+;; Waits a moment for something that wakes nobody. Other fibers of the thread go on.
+(define-fn (rt-obj-nap!) -> Unit
+  (let ([tok (if (fiber-in-fiber?) (rt-obj-timer-create 1) 0)])
+    (if (!= tok 0)
+        (begin
+          (ignore (fiber-park! tok))
+          (rt-obj-barrier-release! tok))
+        (rt-nanosleep-us! 200))))
+
+;; Takes the lane for `who` if it is free and not the others' turn.
+(define-fn (rt-lane-claim! [q : (Mut RtCommitQueue)] [who : i32]) -> bool
+  (if (or (field q leader-active)
+          (and (!= (field q turn) RT_LANE_ANY)
+               (!= (field q turn) who)
+               (< (sqlite_obj_mono_ms) (field q turn-end-ms))))
+      #f
+      (begin
+        (set-field! q leader-active #t)
+        (set-field! q turn RT_LANE_ANY)
+        #t)))
+
 (define-fn (rt-sdb-obj-lane-lock! [sdb : (Ref RtSharedDb)]) -> Unit
   (loop ()
     (var [acquired : bool #f])
     (var [wait-tok : u64 0])
     (with-view ([qmu sdb -> commit-q])
       (let-view ([q (mutex-lock-view qmu)])
-        (if (not (field q leader-active))
-            (begin
-              (set-field! q leader-active #t)
-              (set! acquired #t))
-            (let ([tok (rt-obj-barrier-create)])
-              (set! wait-tok tok)
-              (when (!= tok 0)
-                (with-view #:mut ([lw q -> lane-waiters])
-                  (vec-push! lw tok)))))))
+        (if (rt-lane-claim! q RT_LANE_OTHERS)
+            (set! acquired #t)
+            (when (field q leader-active)
+              (let ([tok (rt-obj-barrier-create)])
+                (set! wait-tok tok)
+                (when (!= tok 0)
+                  (with-view #:mut ([lw q -> lane-waiters])
+                    (vec-push! lw tok))))))))
     (when acquired (return))
     (if (!= wait-tok 0)
         (begin
           (ignore (fiber-park! wait-tok))
           (rt-obj-barrier-release! wait-tok))
-        (rt-nanosleep-us! 200))
+        (rt-obj-nap!))
     (recur)))
 
 (define-fn (rt-sdb-obj-flush-lock! [sdb : (Ref RtSharedDb)]) -> Unit
@@ -933,14 +954,11 @@
                                             (with-view ([fw q -> flush-waiters])
                                               (= (vec-len fw) 0)))))])
                          (when busy
-                           (if (fiber-in-fiber?)
-                               (let ([ttok (rt-obj-timer-create 1)])
-                                 (when (!= ttok 0)
-                                   (ignore (fiber-park! ttok))
-                                   (rt-obj-barrier-release! ttok)))
-                               (rt-nanosleep-us! 200))
+                           (rt-obj-nap!)
                            (set! ftx2 (with-view ([eng sdb -> engine]) (db-engine-cow-flushed-txid eng)))
-                           (recur (+ waits 1)))))))
+                           (recur (+ waits 1))))))
+                   ;; The leader may have published just before it freed the lane.
+                   (set! ftx2 (with-view ([eng sdb -> engine]) (db-engine-cow-flushed-txid eng))))
                  (if (> ftx2 ftx)
                      (recur (+ pass 1))
                      (set! rc RT_SQLITE_BUSY_SNAPSHOT))]
@@ -1055,10 +1073,15 @@
      crc]
     [else 0]))
 
-;; Precondition: caller just set `leader-active = #t` (or inherited it on handoff)
-;; and `commit-q.queue` is non-empty, and `commit-q` mutex is NOT currently held.
-(define-fn (rt-sdb-run-object-commit-leader! [sdb : (Ref RtSharedDb)]
-                                             [self-slot-id : u64]) -> Unit
+;; A leader goes on with commits that arrived meanwhile only until the millisecond
+;; clock ticks. Its own client gets no answer before it stops, and there may always
+;; be more commits. Fast commits still share a leader.
+(define-fn (rt-commit-leader-goes-on? [start-ms : u64]) -> bool #:inline always
+  (= (sqlite_obj_mono_ms) start-ms))
+
+;; Commits everything queued. The caller holds the lane, and frees it afterwards.
+(define-fn (rt-sdb-commit-queued-objects! [sdb : (Ref RtSharedDb)]) -> Unit
+  (var [start-ms : u64 (sqlite_obj_mono_ms)])
   (loop ()
     ;; Tier-2 linger when flush_ms == 0, linger_ms > 0, and queue has a single request
     (let ([flush-ms0 (with-view ([fm sdb -> obj-flush-ms]) (atomic-load fm #:order acquire))]
@@ -1096,45 +1119,50 @@
           (let-view ([(xs n) (vec-slice batch-slots)])
             (for-index ([i n])
               (let-view ([sh (slice-at xs i)] [sl (shared-deref sh)])
-                (let ([is-self (= (rt-ref-id sl) self-slot-id)])
-                  (var [wtok : u64 0])
-                  (with-view ([smu sl -> mu])
-                    (let-view ([inner (mutex-lock-view smu)])
-                      (when (and (!= io-err-rc RT_SQLITE_OK) (= (field inner status) RT_SQLITE_OK))
-                        (set-field! inner status io-err-rc))
-                      (set-field! inner new-ver batch-new-ver)
-                      (set-field! inner done #t)
-                      (set! wtok (field inner wait-tok))))
-                  (when (and (not is-self) (!= wtok 0))
-                    (rt-obj-barrier-complete! wtok 0)))))))))
-    ;; Check if more commits arrived; if empty, release leader & wake lane waiters
-    (var [more : bool #f])
-    (var [lane-wakes : (Vec u64) (vec-new #:types (u64))])
-    (with-view ([qmu sdb -> commit-q])
-      (let-view ([q (mutex-lock-view qmu)])
-        (if (with-view ([qu q -> queue]) (> (vec-len qu) 0))
-            (set! more #t)
-            (begin
-              (set-field! q leader-active #f)
-              (set! lane-wakes (replace-field! q lane-waiters (vec-new #:types (u64))))))))
-    (if more
-        (recur)
-        (rt-obj-wake-waiters! lane-wakes))))
+                (with-view ([smu sl -> mu] [w sl -> wait])
+                  (let-view ([inner (mutex-lock-view smu)])
+                    (when (and (!= io-err-rc RT_SQLITE_OK) (= (field inner status) RT_SQLITE_OK))
+                      (set-field! inner status io-err-rc))
+                    (set-field! inner new-ver batch-new-ver))
+                  (rt-obj-barrier-complete! (atomic-swap! w RT_COMMIT_DONE #:order acq-rel) 0))))))))
+    (when (and (with-view ([qmu sdb -> commit-q])
+                 (let-view ([q (mutex-lock-view qmu)])
+                   (with-view ([qu q -> queue]) (> (vec-len qu) 0))))
+               (rt-commit-leader-goes-on? start-ms))
+      (recur))))
 
-(define-fn (rt-sdb-obj-lane-unlock! [sdb : (Ref RtSharedDb)]) -> Unit
-  (var [handoff : bool #f])
-  (var [lane-wakes : (Vec u64) (vec-new #:types (u64))])
+;; Frees the lane that `who` held and wakes everyone who waits for it, queued commits
+;; included. Whoever runs first takes it, the other side having the first turn. A commit
+;; that takes it commits the whole queue.
+;; Handing the lane to one waiter could deadlock: a fiber cannot run while its
+;; thread is blocked, and the thread may be blocked waiting for this lane.
+(define-fn (rt-sdb-obj-lane-unlock! [sdb : (Ref RtSharedDb)] [who : i32]) -> Unit
+  (var [wakes : (Vec u64) (vec-new #:types (u64))])
+  (var [queued : (Vec (Shared RtCommitSlot)) (vec-new #:types ((Shared RtCommitSlot)))])
   (with-view ([qmu sdb -> commit-q])
     (let-view ([q (mutex-lock-view qmu)])
-      (if (with-view ([qu q -> queue]) (> (vec-len qu) 0))
-          ;; Keep leader-active = #t and hand off directly so queued commits are never stranded!
-          (set! handoff #t)
-          (begin
-            (set-field! q leader-active #f)
-            (set! lane-wakes (replace-field! q lane-waiters (vec-new #:types (u64))))))))
-  (if handoff
-      (rt-sdb-run-object-commit-leader! sdb 0)
-      (rt-obj-wake-waiters! lane-wakes)))
+      (set-field! q leader-active #f)
+      (set! wakes (replace-field! q lane-waiters (vec-new #:types (u64))))
+      (with-view ([qu q -> queue])
+        (let-view ([(xs n) (vec-slice qu)])
+          (for-index ([i n])
+            (let-view ([sh (slice-at xs i)])
+              (vec-push! queued (shared-clone sh))))))
+      (set-field! q turn
+        (cond
+          [(and (= who RT_LANE_COMMITS) (> (vec-len wakes) 0)) RT_LANE_OTHERS]
+          [(and (= who RT_LANE_OTHERS) (> (vec-len queued) 0)) RT_LANE_COMMITS]
+          [else RT_LANE_ANY]))
+      (when (!= (field q turn) RT_LANE_ANY)
+        (set-field! q turn-end-ms (+ (sqlite_obj_mono_ms) RT_LANE_TURN_MS)))))
+  (let-view ([(xs n) (vec-slice queued)])
+    (for-index ([i n])
+      (let-view ([sh (slice-at xs i)] [sl (shared-deref sh)])
+        (with-view ([w sl -> wait])
+          (let ([tok (atomic-load w #:order acquire)])
+            (when (!= tok RT_COMMIT_DONE)
+              (vec-push! wakes tok)))))))
+  (rt-obj-wake-waiters! wakes))
 
 (define-fn (rt-sdb-lane-lock! [sdb : (Ref RtSharedDb)]) -> Unit
   (if (field sdb is-object)
@@ -1143,7 +1171,7 @@
 
 (define-fn (rt-sdb-lane-unlock! [sdb : (Ref RtSharedDb)]) -> Unit
   (if (field sdb is-object)
-      (rt-sdb-obj-lane-unlock! sdb)
+      (rt-sdb-obj-lane-unlock! sdb RT_LANE_OTHERS)
       (with-view ([lk sdb -> commit-exec-mu]) (rt-manual-unlock! lk))))
 
 (define-fn (rt-commit-exec-lock! [sdb : (Ref RtSharedDb)]) -> Unit
@@ -1212,7 +1240,7 @@
             (when (= frc RT_SQLITE_OK)
               (with-view ([fm sdb -> obj-flush-ms])
                 (atomic-store! fm 0 #:order release)))
-            (rt-sdb-obj-lane-unlock! sdb)
+            (rt-sdb-obj-lane-unlock! sdb RT_LANE_OTHERS)
             (when (and (!= frc RT_SQLITE_OK) (> prev-flush-ms 0))
               (with-view ([pmu sdb -> obj-policy])
                 (let-view ([pol (mutex-lock-view pmu)])
@@ -1225,58 +1253,130 @@
                                    (trunc u32 prev-flush-ms)))))))
             frc)))))
 
+;; The result of a finished commit. Its transaction goes back to the submitter.
+(define-fn (rt-commit-slot-take! [inner : (Mut RtCommitSlotInner)]
+                                 [tx-slot : (Mut (OptionalBox TxState))]
+                                 [out-ver : (Mut u64)]) -> i32
+  (mut-set! out-ver (field inner new-ver))
+  (mut-set! tx-slot (replace-field! inner tx (box-empty #:types (TxState))))
+  (field inner status))
+
+(define-fn (rt-commit-done? [slot : (Ref (Shared RtCommitSlot))]) -> bool #:inline always
+  (let-view ([sl (shared-deref slot)])
+    (with-view ([w sl -> wait])
+      (= (atomic-load w #:order acquire) RT_COMMIT_DONE))))
+
 (define-fn (rt-sdb-commit-tx-object! [sdb : (Ref RtSharedDb)]
                                      [tx-slot : (Mut (OptionalBox TxState))]
                                      [out-ver : (Mut u64)]) -> i32
-  (let ([wtok (rt-obj-barrier-create)])
-    (when (= wtok 0) (return RT_SQLITE_NOMEM))
+  (let ([first-tok (rt-obj-barrier-create)])
+    (when (= first-tok 0) (return RT_SQLITE_NOMEM))
     (var [moved-tx : (OptionalBox TxState) (box-empty #:types (TxState))])
     (swap! moved-tx tx-slot)
-    (let* ([slot (share (RtCommitSlot (mutex-new (RtCommitSlotInner moved-tx RT_SQLITE_OK 0 #f wtok))
-                                      (condvar-new)))]
-           [self-id (let-view ([sl (shared-deref slot)]) (rt-ref-id sl))])
-      (var [is-leader : bool #f])
+    (let ([slot (share (RtCommitSlot (mutex-new (RtCommitSlotInner moved-tx RT_SQLITE_OK 0 #f #f))
+                                     (condvar-new)
+                                     (atomic-u64-new first-tok)))])
       (with-view ([qmu sdb -> commit-q])
         (let-view ([q (mutex-lock-view qmu)])
           (with-view #:mut ([qu q -> queue])
-            (vec-push! qu (shared-clone slot)))
-          (when (not (field q leader-active))
-            (set-field! q leader-active #t)
-            (set! is-leader #t))))
-      (if is-leader
-          (begin
-            (rt-sdb-run-object-commit-leader! sdb self-id)
-            (rt-obj-barrier-complete! wtok 0)
-            (rt-obj-barrier-release! wtok))
-          (begin
-            (ignore (fiber-park! wtok))
-            (rt-obj-barrier-release! wtok)))
+            (vec-push! qu (shared-clone slot)))))
+      ;; `tok` is in `wait` before the lane is tried, so whoever frees the lane after
+      ;; a failed try sees it.
+      (loop ([tok : u64 first-tok])
+        (if (rt-commit-done? slot)
+            (rt-obj-barrier-release! tok)
+            (begin
+              (var [claimed : bool #f])
+              (var [busy : bool #f])
+              (with-view ([qmu sdb -> commit-q])
+                (let-view ([q (mutex-lock-view qmu)])
+                  (set! claimed (rt-lane-claim! q RT_LANE_COMMITS))
+                  (set! busy (field q leader-active))))
+              (cond
+                [claimed
+                 ;; The last leader may have finished this commit before it freed the lane.
+                 (unless (rt-commit-done? slot)
+                   (rt-sdb-commit-queued-objects! sdb))
+                 (rt-sdb-obj-lane-unlock! sdb RT_LANE_COMMITS)
+                 (recur tok)]
+                [(not busy)
+                 ;; It is the others' turn. If they do not take it, nobody wakes this commit.
+                 (rt-obj-nap!)
+                 (recur tok)]
+                [else
+                 (ignore (fiber-park! tok))
+                 (if (rt-commit-done? slot)
+                     (recur tok)
+                     (let* ([next (rt-obj-barrier-create)]
+                            [armed (let-view ([sl (shared-deref slot)])
+                                     (with-view ([w sl -> wait])
+                                       (atomic-cas! w tok next #:order acq-rel)))])
+                       (unless armed
+                         (rt-obj-barrier-complete! next 0))
+                       (rt-obj-barrier-release! tok)
+                       (recur next)))]))))
       ;; Extract result and return ownership of TxState back into `tx-slot`
       (var [rc : i32 RT_SQLITE_OK])
       (let-view ([sl (shared-deref slot)])
         (with-view ([smu sl -> mu])
           (let-view ([inner (mutex-lock-view smu)])
-            (set! rc (field inner status))
-            (mut-set! out-ver (field inner new-ver))
-            (mut-set! tx-slot (replace-field! inner tx (box-empty #:types (TxState)))))))
+            (set! rc (rt-commit-slot-take! inner tx-slot out-ver)))))
       rc)))
 
-;; Helper: drain queued local/CoW follower batches until `commit-q` is empty,
-;; locking `commit-q` once per batch and signaling each follower's slot condvar.
-(define-fn (rt-sdb-drain-local-commit-queue! [sdb : (Ref RtSharedDb)] [self-id : u64]) -> Unit
-  (loop ()
+(define-fn (rt-sdb-wake-local-committer! [sdb : (Ref RtSharedDb)]) -> Unit
+  (with-view ([pmu sdb -> obj-policy])
+    (let-view ([pol (mutex-lock-view pmu)])
+      (rt-bg-wake! (field pol local-committer)))))
+
+;; Commits the batches queued on local storage, locking `commit-q` once per batch and
+;; completing each follower (either via async fiber barrier `wait != 0` or condvar `cv`).
+;; When `is-bg?` is `#t` (background local committer thread), keeps draining until the
+;; queue is empty. When `is-bg?` is `#f` (inline OS-thread leader), stops after the
+;; millisecond clock ticks and hands off leadership to a queued sync follower (or wakes
+;; the background committer if the next queued commit is an async fiber).
+(define-fn (rt-sdb-drain-local-commit-queue! [sdb : (Ref RtSharedDb)]
+                                             [self-id : u64]
+                                             [start-ms : u64]
+                                             [is-bg? : bool]) -> Unit
+  (loop ([self-queued : bool (!= self-id 0)])
     (var [batch-slots : (Vec (Shared RtCommitSlot)) (vec-new #:types ((Shared RtCommitSlot)))])
     (var [has-batch : bool #f])
+    (var [heir : (Vec (Shared RtCommitSlot)) (vec-new #:types ((Shared RtCommitSlot)))])
+    (var [wake-bg : bool #f])
     (with-view ([qmu sdb -> commit-q])
       (let-view ([q (mutex-lock-view qmu)])
-        (if (with-view ([qu q -> queue]) (> (vec-len qu) 0))
-            (begin
-              (set! batch-slots (replace-field! q queue (vec-new #:types ((Shared RtCommitSlot)))))
-              (set! has-batch #t))
-            (begin
-              (set-field! q leader-active #f)
-              (with-view ([ca sdb -> commit-active])
-                (atomic-store! ca 0 #:order release))))))
+        (cond
+          [(with-view ([qu q -> queue]) (= (vec-len qu) 0))
+           (set-field! q leader-active #f)
+           (with-view ([ca sdb -> commit-active])
+             (atomic-store! ca 0 #:order release))]
+          [(or is-bg? self-queued (rt-commit-leader-goes-on? start-ms))
+           (set! batch-slots (replace-field! q queue (vec-new #:types ((Shared RtCommitSlot)))))
+           (set! has-batch #t)]
+          [else
+           (with-view ([qu q -> queue])
+             (let-view ([(xs n) (vec-slice qu)])
+               (when (> n 0)
+                 (let-view ([sh (slice-at xs 0)] [sl (shared-deref sh)])
+                   (let ([wtok (with-view ([w sl -> wait]) (atomic-load w #:order acquire))])
+                     (if (= wtok 0)
+                         (vec-push! heir (shared-clone sh))
+                         (begin
+                           ;; Next queued commit is an async fiber parked on its barrier:
+                           ;; release leadership and wake the dedicated background committer.
+                           (set-field! q leader-active #f)
+                           (with-view ([ca sdb -> commit-active])
+                             (atomic-store! ca 0 #:order release))
+                           (set! wake-bg #t))))))))])))
+    (when wake-bg
+      (rt-sdb-wake-local-committer! sdb))
+    (let-view ([(hs hn) (vec-slice heir)])
+      (when (> hn 0)
+        (let-view ([sh (slice-at hs 0)] [sl (shared-deref sh)])
+          (with-view ([smu sl -> mu] [scv sl -> cv])
+            (let-view ([inner (mutex-lock-view smu)])
+              (set-field! inner lead #t))
+            (condvar-signal! scv)))))
     (when has-batch
       (let ([bn (vec-len batch-slots)])
         (when (> bn 0)
@@ -1298,16 +1398,86 @@
           (let-view ([(xs n) (vec-slice batch-slots)])
             (for-index ([i n])
               (let-view ([sh (slice-at xs i)] [sl (shared-deref sh)])
-                (let ([is-self (= (rt-ref-id sl) self-id)])
-                  (with-view ([smu sl -> mu] [scv sl -> cv])
+                (let ([is-self (= (rt-ref-id sl) self-id)]
+                      [wtok (with-view ([w sl -> wait]) (atomic-load w #:order acquire))])
+                  (with-view ([smu sl -> mu])
                     (let-view ([inner (mutex-lock-view smu)])
                       (when (and (!= io-err-rc RT_SQLITE_OK) (= (field inner status) RT_SQLITE_OK))
                         (set-field! inner status io-err-rc))
                       (set-field! inner new-ver batch-new-ver)
-                      (set-field! inner done #t))
-                    (unless is-self
-                      (condvar-signal! scv)))))))))
-      (recur))))
+                      (set-field! inner done #t)))
+                  (if (!= wtok 0)
+                      (rt-obj-barrier-complete! wtok 0)
+                      (unless is-self
+                        (with-view ([scv sl -> cv])
+                          (condvar-signal! scv))))))))))
+      (recur #f))))
+
+(define-fn (rt-sdb-bg-local-commit-cb [ctx : (Ptr u8)]) -> Unit
+  (let-view ([(xs xn) (rt-opaque-view #:types (RtSharedDb) ctx)])
+    (when (> xn 0)
+      (let-view ([sdb (slice-at xs 0)])
+        (var [claimed : bool #f])
+        (with-view ([qmu sdb -> commit-q])
+          (let-view ([q (mutex-lock-view qmu)])
+            (when (and (not (field q leader-active))
+                       (with-view ([qu q -> queue]) (> (vec-len qu) 0)))
+              (set-field! q leader-active #t)
+              (with-view ([ca sdb -> commit-active])
+                (atomic-store! ca 1 #:order release))
+              (set! claimed #t))))
+        (when claimed
+          (rt-sdb-drain-local-commit-queue! sdb 0 (sqlite_obj_mono_ms) #t))))))
+
+(define-fn (rt-sdb-ensure-local-committer! [sdb : (Ref RtSharedDb)]) -> bool
+  (when (!= (with-view ([r sdb -> local-committer-ready]) (atomic-load r #:order acquire)) 0)
+    (return #t))
+  (var [ok : bool #f])
+  (with-view ([pmu sdb -> obj-policy])
+    (let-view ([pol (mutex-lock-view pmu)])
+      (if (rt-bg-null? (field pol local-committer))
+          (let ([h (rt-bg-start (cfn-ref rt-sdb-bg-local-commit-cb)
+                                (rt-ref-opaque-ptr sdb)
+                                60000)])
+            (when (not (rt-bg-null? h))
+              (set-field! pol local-committer h)
+              (with-view ([r sdb -> local-committer-ready])
+                (atomic-store! r 1 #:order release))
+              (set! ok #t)))
+          (set! ok #t))))
+  ok)
+
+;; Async fiber commit for local CoW files in `synchronous=FULL` / `EXTRA`:
+;; enqueues into `commit-q`, wakes the lazy background committer thread, and parks
+;; the fiber on its barrier token so reactor workers never block inside `fsync`
+;; and hundreds of concurrent clients coalesce into one group-commit `fsync` batch.
+(define-fn (rt-sdb-commit-tx-local-async! [sdb : (Ref RtSharedDb)]
+                                          [tx-slot : (Mut (OptionalBox TxState))]
+                                          [out-ver : (Mut u64)]) -> i32
+  (let ([tok (rt-obj-barrier-create)])
+    (when (= tok 0) (return RT_SQLITE_NOMEM))
+    (var [moved-tx : (OptionalBox TxState) (box-empty #:types (TxState))])
+    (swap! moved-tx tx-slot)
+    (let ([slot (share (RtCommitSlot (mutex-new (RtCommitSlotInner moved-tx RT_SQLITE_OK 0 #f #f))
+                                     (condvar-new)
+                                     (atomic-u64-new tok)))])
+      (var [need-wake : bool #f])
+      (with-view ([qmu sdb -> commit-q])
+        (let-view ([q (mutex-lock-view qmu)])
+          (with-view #:mut ([qu q -> queue])
+            (vec-push! qu (shared-clone slot)))
+          (when (not (field q leader-active))
+            (set! need-wake #t))))
+      (when need-wake
+        (rt-sdb-wake-local-committer! sdb))
+      (ignore (fiber-park! tok))
+      (rt-obj-barrier-release! tok)
+      (var [rc : i32 RT_SQLITE_OK])
+      (let-view ([sl (shared-deref slot)])
+        (with-view ([smu sl -> mu])
+          (let-view ([inner (mutex-lock-view smu)])
+            (set! rc (rt-commit-slot-take! inner tx-slot out-ver)))))
+      rc)))
 
 (define-fn (rt-sdb-commit-local-direct! [sdb : (Ref RtSharedDb)]
                                         [tx-slot : (Mut (OptionalBox TxState))]
@@ -1380,6 +1550,14 @@
     (return RT_SQLITE_OK))
   (when (field sdb is-object)
     (return (rt-sdb-commit-tx-object! sdb tx-slot out-ver)))
+  ;; Local CoW `synchronous=FULL`/`EXTRA` inside an async fiber: offload fsync to the
+  ;; lazy background committer thread and park the fiber so reactor workers stay free
+  ;; and concurrent clients coalesce into one group-commit `fsync` batch.
+  (when (and (field sdb is-cow)
+             (>= (with-view ([eng sdb -> engine]) (db-engine-get-sync-mode eng)) 2)
+             (fiber-in-fiber?))
+    (when (rt-sdb-ensure-local-committer! sdb)
+      (return (rt-sdb-commit-tx-local-async! sdb tx-slot out-ver))))
   ;; Local / CoW group commit via Mutex + Condvar. Followers block their thread
   ;; until the leader is done, so nobody pauses here.
   (time-slice-hold!)
@@ -1396,15 +1574,17 @@
             (atomic-store! ca 1 #:order release))
           (set! became-leader #t))))
     (when became-leader
-      (let ([rc (rt-sdb-commit-local-direct! sdb tx-slot out-ver)])
-        (rt-sdb-drain-local-commit-queue! sdb 0)
+      (let* ([start-ms (sqlite_obj_mono_ms)]
+             [rc (rt-sdb-commit-local-direct! sdb tx-slot out-ver)])
+        (rt-sdb-drain-local-commit-queue! sdb 0 start-ms #f)
         (time-slice-release!)
         (return rc))))
   ;; Contended path: enqueue slot with a single `commit-q` lock acquisition.
   (var [moved-tx : (OptionalBox TxState) (box-empty #:types (TxState))])
   (swap! moved-tx tx-slot)
-  (let* ([slot (share (RtCommitSlot (mutex-new (RtCommitSlotInner moved-tx RT_SQLITE_OK 0 #f 0))
-                                    (condvar-new)))]
+  (let* ([slot (share (RtCommitSlot (mutex-new (RtCommitSlotInner moved-tx RT_SQLITE_OK 0 #f #f))
+                                    (condvar-new)
+                                    (atomic-u64-new 0)))]
          [self-id (let-view ([sl (shared-deref slot)]) (rt-ref-id sl))])
     (var [is-leader : bool #f])
     (with-view ([qmu sdb -> commit-q])
@@ -1417,26 +1597,23 @@
             (atomic-store! ca 1 #:order release))
           (set! is-leader #t))))
     (var [rc : i32 RT_SQLITE_OK])
-    (if is-leader
-        (begin
-          (rt-sdb-drain-local-commit-queue! sdb self-id)
-          (let-view ([sl (shared-deref slot)])
-            (with-view ([smu sl -> mu])
-              (let-view ([inner (mutex-lock-view smu)])
-                (set! rc (field inner status))
-                (mut-set! out-ver (field inner new-ver))
-                (mut-set! tx-slot (replace-field! inner tx (box-empty #:types (TxState))))))))
-        ;; Follower waits on its own slot condvar and extracts result under the same lock.
-        (let-view ([sl (shared-deref slot)])
-          (with-view ([smu sl -> mu] [scv sl -> cv])
-            (let-view ([(inner tok) (mutex-lock-cond-view smu)])
-              (loop ()
-                (when (not (field inner done))
-                  (condvar-wait! scv tok inner)
-                  (recur)))
-              (set! rc (field inner status))
-              (mut-set! out-ver (field inner new-ver))
-              (mut-set! tx-slot (replace-field! inner tx (box-empty #:types (TxState))))))))
+    (let-view ([sl (shared-deref slot)])
+      (with-view ([smu sl -> mu] [scv sl -> cv])
+        ;; Follower waits on its own slot condvar until it is committed or made leader,
+        ;; and extracts the result under the same lock.
+        (unless is-leader
+          (let-view ([(inner tok) (mutex-lock-cond-view smu)])
+            (loop ()
+              (when (not (or (field inner done) (field inner lead)))
+                (condvar-wait! scv tok inner)
+                (recur)))
+            (if (field inner done)
+                (set! rc (rt-commit-slot-take! inner tx-slot out-ver))
+                (set! is-leader #t))))
+        (when is-leader
+          (rt-sdb-drain-local-commit-queue! sdb self-id (sqlite_obj_mono_ms) #f)
+          (let-view ([inner (mutex-lock-view smu)])
+            (set! rc (rt-commit-slot-take! inner tx-slot out-ver))))))
     (time-slice-release!)
     rc))
 
@@ -1540,7 +1717,7 @@
                   (mutex-new (RtDdlState (share (rt-catalog-new-empty))))
                   (atomic-u64-new 1)
                   (mutex-new (RtCommitQueue (vec-new #:types ((Shared RtCommitSlot)))
-                                            #f (vec-new #:types (u64))
+                                            #f RT_LANE_ANY 0 (vec-new #:types (u64))
                                             #f (vec-new #:types (u64))))
                   (atomic-u64-new 0)
                   (rt-manual-lock-new)
@@ -1557,8 +1734,9 @@
                   (atomic-u64-new 0)
                   (atomic-u64-new 0)
                   (atomic-u64-new 0)
-                  (mutex-new (RtObjPolicy (rt-bg-null) (rt-bg-null)
+                  (mutex-new (RtObjPolicy (rt-bg-null) (rt-bg-null) (rt-bg-null)
                                           (rt-head-notify-null) (rt-head-notify-null)))
+                  (atomic-u64-new 0)
                   (atomic-u64-new 0)
                   (atomic-u64-new RT_DB_SYNC_STALE_DISABLED)
                   (atomic-u64-new now-ms)))))
@@ -1608,6 +1786,17 @@
             (mut-set! out-sdb (SdbSome (shared-clone (field e sdb))))
             (set! found #t))))))
   found)
+
+;; Frees the registry if no database is in it. No other thread may use the
+;; library at the same time.
+(define-fn (rt-registry-shutdown!) -> Unit
+  (when (once-box-with-ref #:types ((Mutex RtDbRegistry) bool) (static-ref RT_DB_REGISTRY)
+          (lambda ([mu : (Ref (Mutex RtDbRegistry))])
+            (let-view ([reg (mutex-lock-view mu)])
+              (with-view ([es reg -> entries] [os reg -> opening])
+                (and (= (vec-len es) 0) (= (vec-len os) 0)))))
+          #f)
+    (rt-once-box-free! (static-ref RT_DB_REGISTRY))))
 
 (define-fn (rt-registry-opening-idx [reg : (Ref RtDbRegistry)] [key : (Ref CString)]) -> i64
   (var [at : i64 -1])
@@ -1842,17 +2031,23 @@
           (shared-clone sdb-sh)))))
 
 (define-fn (rt-sdb-shutdown-final! [sdb : (Ref RtSharedDb)]) -> Unit
+  (var [stop-sy : RtBgHandle (rt-bg-null)])
+  (var [stop-fl : RtBgHandle (rt-bg-null)])
+  (var [stop-lc : RtBgHandle (rt-bg-null)])
+  (with-view ([pmu sdb -> obj-policy])
+    (let-view ([pol (mutex-lock-view pmu)])
+      (set! stop-sy (field pol syncer))
+      (set-field! pol syncer (rt-bg-null))
+      (set! stop-fl (field pol flusher))
+      (set-field! pol flusher (rt-bg-null))
+      (set! stop-lc (field pol local-committer))
+      (set-field! pol local-committer (rt-bg-null))))
+  (with-view ([r sdb -> local-committer-ready])
+    (atomic-store! r 0 #:order release))
+  (when (not (rt-bg-null? stop-sy)) (rt-bg-stop! stop-sy))
+  (when (not (rt-bg-null? stop-fl)) (rt-bg-stop! stop-fl))
+  (when (not (rt-bg-null? stop-lc)) (rt-bg-stop! stop-lc))
   (when (field sdb is-object)
-    (var [stop-sy : RtBgHandle (rt-bg-null)])
-    (var [stop-fl : RtBgHandle (rt-bg-null)])
-    (with-view ([pmu sdb -> obj-policy])
-      (let-view ([pol (mutex-lock-view pmu)])
-        (set! stop-sy (field pol syncer))
-        (set-field! pol syncer (rt-bg-null))
-        (set! stop-fl (field pol flusher))
-        (set-field! pol flusher (rt-bg-null))))
-    (when (not (rt-bg-null? stop-sy)) (rt-bg-stop! stop-sy))
-    (when (not (rt-bg-null? stop-fl)) (rt-bg-stop! stop-fl))
     (ignore (rt-sdb-flush-object! sdb #t))))
 
 (define-fn (rt-drop-sdb! [_s : (Shared RtSharedDb)]) -> Unit

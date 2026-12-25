@@ -857,7 +857,30 @@ impl<'a> ReachWalker<'a> {
                     self.visit_expr(f, cur_mod);
                 }
             }
-            ExprKind::LetElse { target, body, else_br, .. } => {
+            ExprKind::RichMatch { target, arms, .. } => {
+                self.visit_expr(target, cur_mod);
+                for arm in arms {
+                    let mut krs = Vec::new();
+                    arm.pat.collect_krefs(&mut krs);
+                    for kr in krs {
+                        self.enqueue_union(&kr, cur_mod);
+                        self.enqueue_struct(&kr, cur_mod);
+                        self.enqueue_const(&kr, cur_mod);
+                    }
+                    if let Some(ref g) = arm.guard {
+                        self.visit_expr(g, cur_mod);
+                    }
+                    self.visit_expr(&arm.body, cur_mod);
+                }
+            }
+            ExprKind::LetElse { target, pat, body, else_br, .. } => {
+                let mut krs = Vec::new();
+                pat.collect_krefs(&mut krs);
+                for kr in krs {
+                    self.enqueue_union(&kr, cur_mod);
+                    self.enqueue_struct(&kr, cur_mod);
+                    self.enqueue_const(&kr, cur_mod);
+                }
                 self.visit_expr(target, cur_mod);
                 self.visit_expr(body, cur_mod);
                 self.visit_expr(else_br, cur_mod);
@@ -1050,6 +1073,17 @@ impl<'a> ReachWalker<'a> {
             | ExprKind::ActorAsk { actor, msg: _, args } => {
                 self.mark_impure("uses actor messaging");
                 self.visit_expr(actor, cur_mod);
+                for a in args {
+                    self.visit_expr(a, cur_mod);
+                }
+            }
+            ExprKind::ActorAskOr { actor, msg: _, args, timeout, fallback } => {
+                self.mark_impure("uses actor messaging");
+                self.visit_expr(actor, cur_mod);
+                if let Some(t) = timeout {
+                    self.visit_expr(t, cur_mod);
+                }
+                self.visit_expr(fallback, cur_mod);
                 for a in args {
                     self.visit_expr(a, cur_mod);
                 }

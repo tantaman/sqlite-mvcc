@@ -362,7 +362,7 @@ impl<'i> Walker<'i> {
                             self.scope.truncate(mark);
                             2
                         }
-                        Some("#:layout" | "#:align") => 2,
+                        Some("#:layout" | "#:align" | "#:derive") => 2,
                         Some(_) => 1,
                         None => {
                             let l = kids[i].list().unwrap();
@@ -955,13 +955,25 @@ impl<'i> Walker<'i> {
                     let mark = self.scope.len();
                     if head == "match" {
                         self.pattern(pattern, &of);
-                    } else if let Node::List(keys) = pattern {
-                        keys.kids.iter().for_each(|k| drop(self.expr(k)));
+                        let arm_body = if rest.len() >= 3
+                            && self.f.sym(&rest[0]) == Some("#:when")
+                        {
+                            self.expr(&rest[1]);
+                            &rest[2..]
+                        } else {
+                            rest
+                        };
+                        let arm_ty = self.body(arm_body);
+                        ty = ty.or(arm_ty);
                     } else {
-                        self.expr(pattern);
+                        if let Node::List(keys) = pattern {
+                            keys.kids.iter().for_each(|k| drop(self.expr(k)));
+                        } else {
+                            self.expr(pattern);
+                        }
+                        let arm_ty = self.body(rest);
+                        ty = ty.or(arm_ty);
                     }
-                    let arm_ty = self.body(rest);
-                    ty = ty.or(arm_ty);
                     self.scope.truncate(mark);
                 }
                 ty
@@ -1122,7 +1134,7 @@ impl<'i> Walker<'i> {
                 args[1..].iter().for_each(|a| drop(self.expr(a)));
                 Ty::Unknown
             }
-            // `send!` and `ask!` are how `#lang actor` spells them.
+            // `send!`, `ask!`, `ask-or!`, `ask-timeout-or!` are how `#lang actor` spells them.
             "actor-send!" | "actor-ask!" | "send!" | "ask!" if args.len() > 1 => {
                 let actor = self.expr(&args[0]);
                 if let (Ty::Def(owner, _), Some(name)) = (&actor, f.sym(&args[1])) {
@@ -1132,6 +1144,31 @@ impl<'i> Walker<'i> {
                     }
                 }
                 args[2..].iter().for_each(|a| drop(self.expr(a)));
+                Ty::Unknown
+            }
+            "actor-ask-or!" | "ask-or!" if args.len() > 2 => {
+                let actor = self.expr(&args[0]);
+                let _fb = self.expr(&args[1]);
+                if let (Ty::Def(owner, _), Some(name)) = (&actor, f.sym(&args[2])) {
+                    let sent = self.index.children(*owner).find(|c| self.index.defs[*c].name == name);
+                    if let Some(id) = sent {
+                        self.add(id, args[2].first_tok(), Use::Send, true);
+                    }
+                }
+                args[3..].iter().for_each(|a| drop(self.expr(a)));
+                Ty::Unknown
+            }
+            "actor-ask-timeout-or!" | "ask-timeout-or!" if args.len() > 3 => {
+                let actor = self.expr(&args[0]);
+                let _to = self.expr(&args[1]);
+                let _fb = self.expr(&args[2]);
+                if let (Ty::Def(owner, _), Some(name)) = (&actor, f.sym(&args[3])) {
+                    let sent = self.index.children(*owner).find(|c| self.index.defs[*c].name == name);
+                    if let Some(id) = sent {
+                        self.add(id, args[3].first_tok(), Use::Send, true);
+                    }
+                }
+                args[4..].iter().for_each(|a| drop(self.expr(a)));
                 Ty::Unknown
             }
             _ if TYPE_FIRST.contains(&head) && !args.is_empty() => {
@@ -1200,23 +1237,97 @@ impl<'i> Walker<'i> {
 
     /// Bind the names in a match pattern.
     fn pattern(&mut self, node: &'static Node, of: &Ty) {
-        let (tag, vars): (&Node, &'static [Node]) = match node {
-            Node::Atom(_) => (node, &[]),
-            Node::List(l) if !l.kids.is_empty() => (&l.kids[0], &l.kids[1..]),
-            Node::List(_) => return,
-        };
-        let id = self.f.sym(tag).and_then(|t| self.pick(t, |k| (k != Kind::Variant) as u8));
-        let Some(id) = id.filter(|id| self.index.defs[*id].kind == Kind::Variant) else {
-            return vars.iter().for_each(|v| self.bind(v, Ty::Unknown));
-        };
-        self.add(id, tag.first_tok(), Use::Match, true);
-        let bound = match (of, self.index.defs[id].parent) {
-            (Ty::Def(union, args), Some(parent)) if *union == parent => type_args(self.index, parent, args),
-            _ => HashMap::new(),
-        };
-        let payload = member_types(self.index, id);
-        for (i, v) in vars.iter().enumerate() {
-            self.bind(v, payload.get(i).map_or(Ty::Unknown, |t| subst(t, &bound)));
+        match node {
+            Node::Atom(_) => {
+                if let Some(sym) = self.f.sym(node) {
+                    if sym == "_" || sym == "else" {
+                        return;
+                    }
+                    if let Some(id) = self.pick(sym, |k| match k {
+                        Kind::Variant => 0,
+                        Kind::Const => 1,
+                        _ => 2,
+                    }) {
+                        let k = self.index.defs[id].kind;
+                        if k == Kind::Variant {
+                            self.add(id, node.first_tok(), Use::Match, true);
+                            return;
+                        }
+                        if k == Kind::Const
+                            && sym.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                        {
+                            self.add(id, node.first_tok(), Use::Read, true);
+                            return;
+                        }
+                    }
+                    self.bind(node, of.clone());
+                }
+            }
+            Node::List(l) if !l.kids.is_empty() => {
+                let head = &l.kids[0];
+                let args = &l.kids[1..];
+                if let Some(hs) = self.f.sym(head) {
+                    if hs == "or" {
+                        for alt in args {
+                            self.pattern(alt, of);
+                        }
+                        return;
+                    }
+                    if hs == "box" && args.len() == 1 {
+                        let inner_ty = match of {
+                            Ty::Name("Box", ts) => ts.first().cloned().unwrap_or(Ty::Unknown),
+                            _ => Ty::Unknown,
+                        };
+                        self.pattern(&args[0], &inner_ty);
+                        return;
+                    }
+                    if let Some(id) = self.pick(hs, |k| match k {
+                        Kind::Variant => 0,
+                        Kind::Struct => 1,
+                        _ => 2,
+                    }) {
+                        let kind = self.index.defs[id].kind;
+                        if kind == Kind::Variant {
+                            self.add(id, head.first_tok(), Use::Match, true);
+                            let bound = match (of, self.index.defs[id].parent) {
+                                (Ty::Def(union, targs), Some(parent)) if *union == parent => {
+                                    type_args(self.index, parent, targs)
+                                }
+                                _ => HashMap::new(),
+                            };
+                            let payload = member_types(self.index, id);
+                            for (i, a) in args.iter().enumerate() {
+                                let aty = payload
+                                    .get(i)
+                                    .map_or(Ty::Unknown, |t| subst(t, &bound));
+                                self.pattern(a, &aty);
+                            }
+                            return;
+                        }
+                        if kind == Kind::Struct {
+                            self.add(id, head.first_tok(), Use::Match, true);
+                            let bound = match of {
+                                Ty::Def(sr, targs) if *sr == id => {
+                                    type_args(self.index, id, targs)
+                                }
+                                _ => HashMap::new(),
+                            };
+                            let payload = member_types(self.index, id);
+                            for (i, a) in args.iter().enumerate() {
+                                let aty = payload
+                                    .get(i)
+                                    .map_or(Ty::Unknown, |t| subst(t, &bound));
+                                self.pattern(a, &aty);
+                            }
+                            return;
+                        }
+                    }
+                }
+                for a in args {
+                    self.pattern(a, &Ty::Unknown);
+                }
+            }
+            Node::List(_) => {}
         }
     }
 
@@ -1498,6 +1609,23 @@ pub fn signature(index: &Index, id: DefId) -> Sig {
     let file = index.defs[id].file;
     let f = index.def_file(id);
     let form = index.def_form(id);
+    if index.defs[id].kind == Kind::Fn && matches!(f.head(form), Some("define-struct" | "define-union")) {
+        let vars = type_vars(index, id);
+        let type_def = index.in_file[file]
+            .iter()
+            .copied()
+            .find(|d| index.defs[*d].form == index.defs[id].form && index.defs[*d].kind.is_type());
+        let self_ty = type_def.map_or(Ty::Unknown, |td| {
+            Ty::Def(td, vars.iter().map(|v| Ty::Name(v, Vec::new())).collect())
+        });
+        let ret = match f.text(index.defs[id].name_tok) {
+            "clone" => self_ty.clone(),
+            "eq" => Ty::Name("bool", Vec::new()),
+            "hash" => Ty::Name("u64", Vec::new()),
+            _ => Ty::Unknown,
+        };
+        return Sig { vars, params: Vec::new(), ret, outs: Vec::new() };
+    }
     let named = |l: &'static List| match f.sym_at(l, 1) {
         Some(":") if l.kids.len() > 2 => Some((f.sym(&l.kids[0])?, parse_ty(index, file, &l.kids[2]))),
         _ => None,

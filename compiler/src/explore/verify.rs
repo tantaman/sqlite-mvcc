@@ -41,7 +41,7 @@ pub fn run(index: &Index, uses: &[FileUses], entry: &Path) -> Result<(), String>
     for m in &modules {
         let rel = rel_mod_path(&m.mod_path, &index.root);
         let Some(file) = index.file_at(Path::new(&m.mod_path)) else { continue };
-        let bodies = (m.fns.iter().map(|f| (f.name.as_str(), &f.body)))
+        let bodies = (m.fns.iter().filter(|f| f.derived_for.is_none()).map(|f| (f.name.as_str(), &f.body)))
             .chain(m.exports_c.iter().map(|f| (f.name.as_str(), &f.body)))
             .chain(m.consts.iter().map(|c| (c.name.as_str(), &c.init)))
             .chain(m.actors.iter().flat_map(|a| a.handlers.iter().map(|h| (h.msg_name.as_str(), &h.body))))

@@ -774,6 +774,16 @@ static void check_integer_result(sqlite3 *db, const char *sql, int expected) {
     CHECK(sqlite3_step(st) == SQLITE_DONE && sqlite3_finalize(st) == SQLITE_OK);
 }
 
+/* Stock SQLite refuses these with the same words. */
+static void check_nested_recursion(sqlite3 *db, const char *sql) {
+    sqlite3_stmt *st = NULL;
+    int rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
+    if (rc == SQLITE_OK) rc = sqlite3_step(st);
+    CHECK(rc == SQLITE_ERROR);
+    CHECK(strstr(sqlite3_errmsg(db), "multiple recursive references: r"));
+    sqlite3_finalize(st);
+}
+
 static void function_registration_transfer(void) {
     uint8_t name[] = "direct";
     SqlFunctions functions = {0}, closing = {0};
@@ -1505,7 +1515,7 @@ static void cte_scope(void) {
     CHECK(!mvcc_cte_publish(scope, &cols, &rows));
     mvcc_cte_scope_free(scope);
 
-    /* Check lazy retries and nested reads of the active recursive input. */
+    /* Check lazy retries, and that a subquery may not read the active input. */
     sqlite3 *db = NULL;
     CHECK(sqlite3_open(":memory:", &db) == SQLITE_OK);
     check_integer_result(db,
@@ -1521,15 +1531,15 @@ static void cte_scope(void) {
     check_integer_result(db,
         "with recursive r(n) as (values(0) union all select n+1 from r) "
         "select n from r where n%100=7 limit 1 offset 10", 1007);
-    check_integer_result(db,
+    check_nested_recursion(db,
         "with recursive r(n) as (values(1) union all "
-        "select (select n+1 from r) from r where n<3 limit 5) select sum(n) from r", 6);
-    check_integer_result(db,
+        "select (select n+1 from r) from r where n<3 limit 5) select sum(n) from r");
+    check_nested_recursion(db,
         "with recursive r(n) as (values(1) union all "
-        "select n+1 from r where exists(select n from r where n<3) limit 5) select sum(n) from r", 6);
-    check_integer_result(db,
+        "select n+1 from r where exists(select n from r where n<3) limit 5) select sum(n) from r");
+    check_nested_recursion(db,
         "with recursive r(v,n) as (values(0,1) union all "
-        "select (select count(*) from r),n+1 from r where n<3 limit 5) select sum(v) from r", 2);
+        "select (select count(*) from r),n+1 from r where n<3 limit 5) select sum(v) from r");
     CHECK(sqlite3_close(db) == SQLITE_OK);
 }
 

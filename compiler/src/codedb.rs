@@ -751,6 +751,15 @@ pub fn walk_expr_signals(
                 walk_expr_signals(f, cur_rel_mod, repo_root, sig);
             }
         }
+        ExprKind::RichMatch { target, arms, .. } => {
+            walk_expr_signals(target, cur_rel_mod, repo_root, sig);
+            for arm in arms {
+                if let Some(ref g) = arm.guard {
+                    walk_expr_signals(g, cur_rel_mod, repo_root, sig);
+                }
+                walk_expr_signals(&arm.body, cur_rel_mod, repo_root, sig);
+            }
+        }
         ExprKind::LetElse { target, body, else_br, .. } => {
             walk_expr_signals(target, cur_rel_mod, repo_root, sig);
             walk_expr_signals(body, cur_rel_mod, repo_root, sig);
@@ -978,6 +987,16 @@ pub fn walk_expr_signals(
         }
         ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
             walk_expr_signals(actor, cur_rel_mod, repo_root, sig);
+            for a in args {
+                walk_expr_signals(a, cur_rel_mod, repo_root, sig);
+            }
+        }
+        ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+            walk_expr_signals(actor, cur_rel_mod, repo_root, sig);
+            if let Some(t) = timeout {
+                walk_expr_signals(t, cur_rel_mod, repo_root, sig);
+            }
+            walk_expr_signals(fallback, cur_rel_mod, repo_root, sig);
             for a in args {
                 walk_expr_signals(a, cur_rel_mod, repo_root, sig);
             }

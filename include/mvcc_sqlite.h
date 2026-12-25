@@ -960,6 +960,7 @@ int db_begin(db_conn *conn, int mode);
 /* On `DB_CONFLICT`, the aborted transaction is cleaned up automatically;
  * calling `db_rollback(conn)` afterwards is a safe no-op returning `DB_OK`. */
 int db_commit(db_conn *conn);
+int db_conn_is_async_commit(db_conn *conn);
 int db_rollback(db_conn *conn);
 int db_exec(db_conn *conn, const char *sql, char **errmsg);
 

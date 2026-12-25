@@ -3762,190 +3762,160 @@
                             [ctx : (Mut BvExecCtx)]) -> i32
   (match node
     [(NEmpty _) 0]
-    [(NPkPoint b)
-     (let-view #:mut ([n (box-deref b)])
-       (set-field! n done #f)
-       0)]
-    [(NTableScan b)
-     (let-view #:mut ([n (box-deref b)])
-       (bv-table-scan-rewind! n tx ctx))]
-    [(NIdxScan b)
-     (let-view #:mut ([n (box-deref b)])
-       (bv-idx-scan-rewind! n tx ctx))]
-    [(NInListScan b)
-     (let-view #:mut ([n (box-deref b)])
-       (bv-in-list-rewind! n))]
-    [(NOrUnionScan b)
-     (let-view #:mut ([n (box-deref b)])
-       (set-field! n br-idx 0)
-       (set-field! n dedup-count 0)
-       (when (field n without-rowid)
-         (set-field! n dedup-pks (sql-unique-keys-new)))
-       (with-view #:mut ([(s m) n -> dedup-used (vec-mut-slice)])
-         (when (> m 0) (slice-fill! s 0 m (trunc u8 0))))
-       (let ([nb (with-view ([brs n -> branches]) (vec-len brs))])
-         (loop ([i : u64 0]) #:invariant (<= i nb)
-           (if (< i nb)
-               (let ([rc (with-view #:mut ([brs n -> branches])
-                           (if-let ([(Some ch) (vec-get-mut brs i)])
-                             (bv-node-rewind! ch tx ctx)
-                             0))])
-                 (if (!= rc 0) rc (recur (+! i 1))))
-               0))))]
-    [(NLooseSkip b)
-     (let-view #:mut ([n (box-deref b)])
-       (bv-loose-skip-rewind! n))]
-    [(NFilter b)
-     (let-view #:mut ([n (box-deref b)])
-       (with-view #:mut ([chb n -> child])
-         (let-view #:mut ([ch (box-deref chb)])
-           (bv-node-rewind! ch tx ctx))))]
-    [(NRemapCols b)
-     (let-view #:mut ([n (box-deref b)])
-       (with-view #:mut ([chb n -> child])
-         (let-view #:mut ([ch (box-deref chb)])
-           (bv-node-rewind! ch tx ctx))))]
-    [(NProject b)
-     (let-view #:mut ([n (box-deref b)])
-       (with-view #:mut ([chb n -> child])
-         (let-view #:mut ([ch (box-deref chb)])
-           (bv-node-rewind! ch tx ctx))))]
-    [(NLimitOffset b)
-     (let-view #:mut ([n (box-deref b)])
-       (set-field! n offset (field n init-offset))
-       (set-field! n limit (field n init-limit))
-       (with-view #:mut ([chb n -> child])
-         (let-view #:mut ([ch (box-deref chb)])
-           (bv-node-rewind! ch tx ctx))))]
-    [(NDistinct b)
-     (let-view #:mut ([n (box-deref b)])
-       (let ([ns (field n n-seen)])
-         (when (> ns 0)
-           (bv-ctx-buf-sub! ctx ns)
-           (set-field! n n-seen 0)
-           (set-field! n small-ints (array-repeat 0 32))
-           (with-view #:mut ([sc n -> seen-cells] [ss n -> seen-slab]
-                             [hs n -> hashes] [nx n -> next] [hd n -> head])
-             (vec-clear! sc)
-             (bytes-clear! ss)
-             (vec-clear! hs)
-             (vec-clear! nx)
-             (let-view #:mut ([(s m) (vec-mut-slice hd)])
-               (when (> m 0) (slice-fill! s 0 m -1))))))
-       (with-view #:mut ([chb n -> child])
-         (let-view #:mut ([ch (box-deref chb)])
-           (bv-node-rewind! ch tx ctx))))]
-    [(NTopK b)
-     (let-view #:mut ([n (box-deref b)])
-       (let ([live (if (field n built)
-                       (if (> (field n emit-end) (field n emit-pos))
-                           (- (field n emit-end) (field n emit-pos))
-                           0)
-                       (with-view ([hp n -> heap]) (vec-len hp)))])
-         (bv-ctx-buf-sub! ctx live))
-       (with-view #:mut ([hp n -> heap]) (vec-clear! hp))
-       (set-field! n next-orig-idx 0)
-       (set-field! n emit-pos 0)
-       (set-field! n emit-end 0)
-       (set-field! n built #f)
-       (with-view #:mut ([chb n -> child])
-         (let-view #:mut ([ch (box-deref chb)])
-           (bv-node-rewind! ch tx ctx))))]
-    [(NUnionAll b)
-     (let-view #:mut ([n (box-deref b)])
-       (set-field! n cur-idx 0)
-       (let ([nb (with-view ([brs n -> branches]) (vec-len brs))])
-         (loop ([i : u64 0]) #:invariant (<= i nb)
-           (if (< i nb)
-               (let ([rc (with-view #:mut ([brs n -> branches])
-                           (if-let ([(Some ch) (vec-get-mut brs i)])
-                             (bv-node-rewind! ch tx ctx)
-                             0))])
-                 (if (!= rc 0) rc (recur (+! i 1))))
-               0))))]
-    [(NNlj b)
-     (let-view #:mut ([n (box-deref b)])
-       (when (field n has-outer)
-         (set-field! n has-outer #f)
-         (bv-ctx-buf-sub! ctx 1))
-       (set-field! n outer-matched #f)
-       (set-field! n outer-eof #f)
-       (set-field! n inner-needs-rewind #f)
-       (let ([rc1 (with-view #:mut ([lb n -> left])
-                    (let-view #:mut ([l (box-deref lb)])
-                      (bv-node-rewind! l tx ctx)))])
-         (if (!= rc1 0)
-             rc1
-             (with-view #:mut ([rb n -> right])
-               (let-view #:mut ([r (box-deref rb)])
-                 (bv-node-rewind! r tx ctx))))))]
-    [(NPkInlj b)
-     (let-view #:mut ([n (box-deref b)])
-       (set-field! n outer-eof #f)
-       (with-view #:mut ([ob n -> outer])
-         (let-view #:mut ([o (box-deref ob)])
-           (bv-node-rewind! o tx ctx))))]
-    [(NIdxInlj b)
-     (let-view #:mut ([n (box-deref b)])
-       (set-field! n cur-active #f)
-       (set-field! n single-match #f)
-       (when (field n has-outer)
-         (set-field! n has-outer #f)
-         (bv-ctx-buf-sub! ctx 1))
-       (set-field! n outer-matched #f)
-       (set-field! n outer-eof #f)
-       (with-view #:mut ([ob n -> outer])
-         (let-view #:mut ([o (box-deref ob)])
-           (bv-node-rewind! o tx ctx))))]
-    [(NHashJoin b)
-     (let-view #:mut ([n (box-deref b)])
-       (when (field n has-probe)
-         (set-field! n has-probe #f)
-         (bv-ctx-buf-sub! ctx 1))
-       (set-field! n has-probe-keys #f)
-       (set-field! n bucket-idx -1)
-       (set-field! n probe-matched #f)
-       (set-field! n probe-eof #f)
-       (let ([bir (field n build-is-right)])
-         (let ([brc (if (not (field n built))
-                        (begin
-                          (when (> (field n build-nrows) 0)
-                            (bv-ctx-buf-sub! ctx (field n build-nrows))
-                            (set-field! n build-nrows 0)
-                            (with-view #:mut ([bc n -> build-cells] [bs n -> build-slab])
-                              (vec-clear! bc) (bytes-clear! bs)))
-                          (if bir
-                              (with-view #:mut ([rb n -> right]) (let-view #:mut ([r (box-deref rb)]) (bv-node-rewind! r tx ctx)))
-                              (with-view #:mut ([lb n -> left])  (let-view #:mut ([l (box-deref lb)]) (bv-node-rewind! l tx ctx)))))
-                        0)])
-           (if (!= brc 0)
-               brc
-               (if bir
-                   (with-view #:mut ([lb n -> left])  (let-view #:mut ([l (box-deref lb)]) (bv-node-rewind! l tx ctx)))
-                   (with-view #:mut ([rb n -> right]) (let-view #:mut ([r (box-deref rb)]) (bv-node-rewind! r tx ctx))))))))]
-    [(NConstRows b)
-     (let-view #:mut ([n (box-deref b)])
-       (set-field! n pos 0)
-       0)]
-    [(NAgg b)
-     (let-view #:mut ([n (box-deref b)])
-       (let ([rem (if (> (field n n-groups) (field n emit-pos))
-                      (- (field n n-groups) (field n emit-pos))
+    [(NPkPoint (box n))
+     (set-field! n done #f)
+     0]
+    [(NTableScan (box n))
+     (bv-table-scan-rewind! n tx ctx)]
+    [(NIdxScan (box n))
+     (bv-idx-scan-rewind! n tx ctx)]
+    [(NInListScan (box n))
+     (bv-in-list-rewind! n)]
+    [(NOrUnionScan (box n))
+     (set-field! n br-idx 0)
+     (set-field! n dedup-count 0)
+     (when (field n without-rowid)
+       (set-field! n dedup-pks (sql-unique-keys-new)))
+     (with-view #:mut ([(s m) n -> dedup-used (vec-mut-slice)])
+       (when (> m 0) (slice-fill! s 0 m (trunc u8 0))))
+     (let ([nb (with-view ([brs n -> branches]) (vec-len brs))])
+       (loop ([i : u64 0]) #:invariant (<= i nb)
+         (if (< i nb)
+             (let ([rc (with-view #:mut ([brs n -> branches])
+                         (if-let ([(Some ch) (vec-get-mut brs i)])
+                           (bv-node-rewind! ch tx ctx)
+                           0))])
+               (if (!= rc 0) rc (recur (+! i 1))))
+             0)))]
+    [(NLooseSkip (box n))
+     (bv-loose-skip-rewind! n)]
+    [(NFilter (box n))
+     (with-view #:mut ([ch n -> child box-deref])
+       (bv-node-rewind! ch tx ctx))]
+    [(NRemapCols (box n))
+     (with-view #:mut ([ch n -> child box-deref])
+       (bv-node-rewind! ch tx ctx))]
+    [(NProject (box n))
+     (with-view #:mut ([ch n -> child box-deref])
+       (bv-node-rewind! ch tx ctx))]
+    [(NLimitOffset (box n))
+     (set-field! n offset (field n init-offset))
+     (set-field! n limit (field n init-limit))
+     (with-view #:mut ([ch n -> child box-deref])
+       (bv-node-rewind! ch tx ctx))]
+    [(NDistinct (box n))
+     (let ([ns (field n n-seen)])
+       (when (> ns 0)
+         (bv-ctx-buf-sub! ctx ns)
+         (set-field! n n-seen 0)
+         (set-field! n small-ints (array-repeat 0 32))
+         (with-view #:mut ([sc n -> seen-cells] [ss n -> seen-slab]
+                           [hs n -> hashes] [nx n -> next] [hd n -> head])
+           (vec-clear! sc)
+           (bytes-clear! ss)
+           (vec-clear! hs)
+           (vec-clear! nx)
+           (let-view #:mut ([(s m) (vec-mut-slice hd)])
+             (when (> m 0) (slice-fill! s 0 m -1))))))
+     (with-view #:mut ([ch n -> child box-deref])
+       (bv-node-rewind! ch tx ctx))]
+    [(NTopK (box n))
+     (let ([live (if (field n built)
+                     (if (> (field n emit-end) (field n emit-pos))
+                         (- (field n emit-end) (field n emit-pos))
+                         0)
+                     (with-view ([hp n -> heap]) (vec-len hp)))])
+       (bv-ctx-buf-sub! ctx live))
+     (with-view #:mut ([hp n -> heap]) (vec-clear! hp))
+     (set-field! n next-orig-idx 0)
+     (set-field! n emit-pos 0)
+     (set-field! n emit-end 0)
+     (set-field! n built #f)
+     (with-view #:mut ([ch n -> child box-deref])
+       (bv-node-rewind! ch tx ctx))]
+    [(NUnionAll (box n))
+     (set-field! n cur-idx 0)
+     (let ([nb (with-view ([brs n -> branches]) (vec-len brs))])
+       (loop ([i : u64 0]) #:invariant (<= i nb)
+         (if (< i nb)
+             (let ([rc (with-view #:mut ([brs n -> branches])
+                         (if-let ([(Some ch) (vec-get-mut brs i)])
+                           (bv-node-rewind! ch tx ctx)
+                           0))])
+               (if (!= rc 0) rc (recur (+! i 1))))
+             0)))]
+    [(NNlj (box n))
+     (when (field n has-outer)
+       (set-field! n has-outer #f)
+       (bv-ctx-buf-sub! ctx 1))
+     (set-field! n outer-matched #f)
+     (set-field! n outer-eof #f)
+     (set-field! n inner-needs-rewind #f)
+     (let ([rc1 (with-view #:mut ([l n -> left box-deref])
+                  (bv-node-rewind! l tx ctx))])
+       (if (!= rc1 0)
+           rc1
+           (with-view #:mut ([r n -> right box-deref])
+             (bv-node-rewind! r tx ctx))))]
+    [(NPkInlj (box n))
+     (set-field! n outer-eof #f)
+     (with-view #:mut ([o n -> outer box-deref])
+       (bv-node-rewind! o tx ctx))]
+    [(NIdxInlj (box n))
+     (set-field! n cur-active #f)
+     (set-field! n single-match #f)
+     (when (field n has-outer)
+       (set-field! n has-outer #f)
+       (bv-ctx-buf-sub! ctx 1))
+     (set-field! n outer-matched #f)
+     (set-field! n outer-eof #f)
+     (with-view #:mut ([o n -> outer box-deref])
+       (bv-node-rewind! o tx ctx))]
+    [(NHashJoin (box n))
+     (when (field n has-probe)
+       (set-field! n has-probe #f)
+       (bv-ctx-buf-sub! ctx 1))
+     (set-field! n has-probe-keys #f)
+     (set-field! n bucket-idx -1)
+     (set-field! n probe-matched #f)
+     (set-field! n probe-eof #f)
+     (let ([bir (field n build-is-right)])
+       (let ([brc (if (not (field n built))
+                      (begin
+                        (when (> (field n build-nrows) 0)
+                          (bv-ctx-buf-sub! ctx (field n build-nrows))
+                          (set-field! n build-nrows 0)
+                          (with-view #:mut ([bc n -> build-cells] [bs n -> build-slab])
+                            (vec-clear! bc) (bytes-clear! bs)))
+                        (if bir
+                            (with-view #:mut ([r n -> right box-deref]) (bv-node-rewind! r tx ctx))
+                            (with-view #:mut ([l n -> left box-deref])  (bv-node-rewind! l tx ctx))))
                       0)])
-         (bv-ctx-buf-sub! ctx rem))
-       (set-field! n built #f)
-       (set-field! n n-groups 0)
-       (set-field! n nbuckets 0)
-       (set-field! n emit-pos 0)
-       (with-view #:mut ([hd n -> head] [nx n -> next] [hs n -> hashes]
-                         [gkc n -> grp-key-cells] [gs n -> grp-slab]
-                         [rc n -> grp-rep-cells] [slots n -> agg-slots] [aslab n -> agg-slab])
-         (vec-clear! hd) (vec-clear! nx) (vec-clear! hs)
-         (vec-clear! gkc) (bytes-clear! gs) (vec-clear! rc)
-         (vec-clear! slots) (bytes-clear! aslab))
-       (with-view #:mut ([chb n -> child])
-         (let-view #:mut ([ch (box-deref chb)])
-           (bv-node-rewind! ch tx ctx))))]))
+         (if (!= brc 0)
+             brc
+             (if bir
+                 (with-view #:mut ([l n -> left box-deref])  (bv-node-rewind! l tx ctx))
+                 (with-view #:mut ([r n -> right box-deref]) (bv-node-rewind! r tx ctx))))))]
+    [(NConstRows (box n))
+     (set-field! n pos 0)
+     0]
+    [(NAgg (box n))
+     (let ([rem (if (> (field n n-groups) (field n emit-pos))
+                    (- (field n n-groups) (field n emit-pos))
+                    0)])
+       (bv-ctx-buf-sub! ctx rem))
+     (set-field! n built #f)
+     (set-field! n n-groups 0)
+     (set-field! n nbuckets 0)
+     (set-field! n emit-pos 0)
+     (with-view #:mut ([hd n -> head] [nx n -> next] [hs n -> hashes]
+                       [gkc n -> grp-key-cells] [gs n -> grp-slab]
+                       [rc n -> grp-rep-cells] [slots n -> agg-slots] [aslab n -> agg-slab])
+       (vec-clear! hd) (vec-clear! nx) (vec-clear! hs)
+       (vec-clear! gkc) (bytes-clear! gs) (vec-clear! rc)
+       (vec-clear! slots) (bytes-clear! aslab))
+     (with-view #:mut ([ch n -> child box-deref])
+       (bv-node-rewind! ch tx ctx))]))
 
 (define-fn (bv-node-next! [node : (Mut BvNode)]
                           [tx : (Mut TxState)]
@@ -3961,12 +3931,10 @@
                      [ctx : (Mut BvExecCtx)]
                      [out : (Mut BvRowBuf)] [private : bool]) -> i32
   (let ([rc (match node
-              [(NTableScan b)
-               (let-view #:mut ([n (box-deref b)])
-                 (bv-table-scan-next! n tx ctx out private))]
-              [(NIdxScan b)
-               (let-view #:mut ([n (box-deref b)])
-                 (bv-idx-scan-next! n tx ctx out))]
+              [(NTableScan (box n))
+               (bv-table-scan-next! n tx ctx out private)]
+              [(NIdxScan (box n))
+               (bv-idx-scan-next! n tx ctx out)]
               [_ (BV_NOT_SCAN)])])
     (if (= rc (BV_NOT_SCAN))
         (bv-node-next-other! node tx ctx out)
@@ -5252,26 +5220,25 @@
                                 [ctx : (Mut BvExecCtx)]
                                 [out : (Mut BvRowBuf)]) -> i32 #:inline never
   (match node
-    [(NEmpty _)       (BV_RC_DONE)]
-    [(NTableScan _)   (BV_RC_ERROR)] ; handled in bv-pull!
-    [(NIdxScan _)     (BV_RC_ERROR)]
-    [(NPkPoint b)     (let-view #:mut ([n (box-deref b)]) (bv-pk-point-next! n tx ctx out))]
-    [(NInListScan b)  (let-view #:mut ([n (box-deref b)]) (bv-in-list-next! n tx ctx out))]
-    [(NOrUnionScan b) (let-view #:mut ([n (box-deref b)]) (bv-or-union-next! n tx ctx out))]
-    [(NLooseSkip b)   (let-view #:mut ([n (box-deref b)]) (bv-loose-skip-next! n tx ctx out))]
-    [(NFilter b)      (let-view #:mut ([n (box-deref b)]) (bv-filter-next! n tx ctx out))]
-    [(NRemapCols b)   (let-view #:mut ([n (box-deref b)]) (bv-remap-cols-next! n tx ctx out))]
-    [(NProject b)     (let-view #:mut ([n (box-deref b)]) (bv-project-next! n tx ctx out))]
-    [(NLimitOffset b) (let-view #:mut ([n (box-deref b)]) (bv-limit-offset-next! n tx ctx out))]
-    [(NDistinct b)    (let-view #:mut ([n (box-deref b)]) (bv-distinct-next! n tx ctx out))]
-    [(NTopK b)        (let-view #:mut ([n (box-deref b)]) (bv-topk-next! n tx ctx out))]
-    [(NUnionAll b)    (let-view #:mut ([n (box-deref b)]) (bv-union-all-next! n tx ctx out))]
-    [(NNlj b)         (let-view #:mut ([n (box-deref b)]) (bv-nlj-next! n tx ctx out))]
-    [(NPkInlj b)      (let-view #:mut ([n (box-deref b)]) (bv-pk-inlj-next! n tx ctx out))]
-    [(NIdxInlj b)     (let-view #:mut ([n (box-deref b)]) (bv-idx-inlj-next! n tx ctx out))]
-    [(NHashJoin b)    (let-view #:mut ([n (box-deref b)]) (bv-hash-join-next! n tx ctx out))]
-    [(NConstRows b)   (let-view #:mut ([n (box-deref b)]) (bv-const-rows-next! n ctx out))]
-    [(NAgg b)         (let-view #:mut ([n (box-deref b)]) (bv-agg-next! n tx ctx out))]))
+    [(NEmpty _)              (BV_RC_DONE)]
+    [(or (NTableScan _) (NIdxScan _)) (BV_RC_ERROR)] ; handled in bv-pull!
+    [(NPkPoint (box n))      (bv-pk-point-next! n tx ctx out)]
+    [(NInListScan (box n))   (bv-in-list-next! n tx ctx out)]
+    [(NOrUnionScan (box n))  (bv-or-union-next! n tx ctx out)]
+    [(NLooseSkip (box n))    (bv-loose-skip-next! n tx ctx out)]
+    [(NFilter (box n))       (bv-filter-next! n tx ctx out)]
+    [(NRemapCols (box n))    (bv-remap-cols-next! n tx ctx out)]
+    [(NProject (box n))      (bv-project-next! n tx ctx out)]
+    [(NLimitOffset (box n))  (bv-limit-offset-next! n tx ctx out)]
+    [(NDistinct (box n))     (bv-distinct-next! n tx ctx out)]
+    [(NTopK (box n))         (bv-topk-next! n tx ctx out)]
+    [(NUnionAll (box n))     (bv-union-all-next! n tx ctx out)]
+    [(NNlj (box n))          (bv-nlj-next! n tx ctx out)]
+    [(NPkInlj (box n))       (bv-pk-inlj-next! n tx ctx out)]
+    [(NIdxInlj (box n))      (bv-idx-inlj-next! n tx ctx out)]
+    [(NHashJoin (box n))     (bv-hash-join-next! n tx ctx out)]
+    [(NConstRows (box n))    (bv-const-rows-next! n ctx out)]
+    [(NAgg (box n))          (bv-agg-next! n tx ctx out)]))
 
 ;; ============================================================================
 ;; 9. Top-Level Plan Step and Range Rebinding

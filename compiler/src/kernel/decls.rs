@@ -97,6 +97,7 @@ pub fn fn_signature(d: &DFn) -> DFn {
         body: Expr::new(ExprKind::Unit, Some(d.ret_ty.clone()), d.loc.clone()),
         loc: d.loc.clone(),
         attrs: d.attrs.clone(),
+        derived_for: d.derived_for.clone(),
     }
 }
 

@@ -447,6 +447,16 @@ fn collect_mutated_struct_roots(e: &Expr, env: &CheckEnv, out: &mut HashSet<Stri
                 collect_mutated_struct_roots(a, env, out);
             }
         }
+        ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+            collect_mutated_struct_roots(actor, env, out);
+            if let Some(t) = timeout {
+                collect_mutated_struct_roots(t, env, out);
+            }
+            collect_mutated_struct_roots(fallback, env, out);
+            for a in args {
+                collect_mutated_struct_roots(a, env, out);
+            }
+        }
         ExprKind::Var { .. }
         | ExprKind::Int(_)
         | ExprKind::Float(_)
@@ -454,7 +464,7 @@ fn collect_mutated_struct_roots(e: &Expr, env: &CheckEnv, out: &mut HashSet<Stri
         | ExprKind::Unit
         | ExprKind::SizeOf(_)
         | ExprKind::StructMakeNamed { .. }
-        | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
+        | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
         | ExprKind::StaticRef { .. }
         | ExprKind::TlsGet { .. }
         | ExprKind::CfnRef { .. }
@@ -481,6 +491,12 @@ fn expr_may_mutate_unknown_outer(e: &Expr) -> bool {
         }
         ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
             expr_may_mutate_unknown_outer(actor) || args.iter().any(expr_may_mutate_unknown_outer)
+        }
+        ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+            expr_may_mutate_unknown_outer(actor)
+                || timeout.as_deref().is_some_and(expr_may_mutate_unknown_outer)
+                || expr_may_mutate_unknown_outer(fallback)
+                || args.iter().any(expr_may_mutate_unknown_outer)
         }
         ExprKind::Let { bindings, body, .. } | ExprKind::Loop { bindings, body, .. } => {
             bindings.iter().any(|b| expr_may_mutate_unknown_outer(&b.init))
@@ -846,6 +862,16 @@ fn collect_mutated_vars_expr(e: &Expr, env: &CheckEnv) -> (HashSet<String>, bool
                     go(a, env, shadowed, out, may_all);
                 }
             }
+            ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+                go(actor, env, shadowed, out, may_all);
+                if let Some(t) = timeout {
+                    go(t, env, shadowed, out, may_all);
+                }
+                go(fallback, env, shadowed, out, may_all);
+                for a in args {
+                    go(a, env, shadowed, out, may_all);
+                }
+            }
             ExprKind::Return(x)
             | ExprKind::Break { expr: x, .. }
             | ExprKind::TlsSet { val: x, .. }
@@ -882,7 +908,7 @@ fn collect_mutated_vars_expr(e: &Expr, env: &CheckEnv) -> (HashSet<String>, bool
             | ExprKind::Unit
             | ExprKind::SizeOf(_)
             | ExprKind::StructMakeNamed { .. }
-            | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
+            | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
             | ExprKind::StaticRef { .. }
             | ExprKind::TlsGet { .. }
             | ExprKind::CfnRef { .. }
@@ -5253,7 +5279,7 @@ impl<'a> OblGen<'a> {
             | ExprKind::Unit
             | ExprKind::SizeOf(_)
             | ExprKind::StructMakeNamed { .. }
-            | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
+            | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
             | ExprKind::StaticRef { .. }
             | ExprKind::TlsGet { .. }
             | ExprKind::CfnRef { .. } => {
@@ -7608,6 +7634,20 @@ impl<'a> OblGen<'a> {
                 self.flush_all_dirty(ctx, loc);
                 self.check_tail_ensures(e, ctx, check_ensures);
             }
+
+            ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+                self.walk_expr(actor, ctx, &[]);
+                if let Some(t) = timeout {
+                    self.walk_expr(t, ctx, &[]);
+                }
+                for a in args {
+                    self.walk_expr(a, ctx, &[]);
+                }
+                self.flush_all_dirty(ctx, loc);
+                let mut fb_ctx = ctx.clone();
+                self.walk_expr(fallback, &mut fb_ctx, check_ensures);
+                self.check_tail_ensures(e, ctx, check_ensures);
+            }
         }
     }
 
@@ -8199,7 +8239,7 @@ impl<'a> OblGen<'a> {
                 | ExprKind::Var { .. }
                 | ExprKind::SizeOf(_)
                 | ExprKind::StructMakeNamed { .. }
-                | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
+                | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
                 | ExprKind::StaticRef { .. }
                 | ExprKind::TlsGet { .. }
                 | ExprKind::CfnRef { .. } => true,
@@ -8981,6 +9021,16 @@ impl<'a> OblGen<'a> {
 
                 ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
                     collect(cenv, actor, shadowed_unnamed, immut, used_names, shadowed_names, cur_vars, path_facts)
+                        && args.iter().all(|a| {
+                            collect(cenv, a, shadowed_unnamed, immut, used_names, shadowed_names, cur_vars, path_facts)
+                        })
+                }
+                ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+                    collect(cenv, actor, shadowed_unnamed, immut, used_names, shadowed_names, cur_vars, path_facts)
+                        && timeout.as_deref().map_or(true, |t| {
+                            collect(cenv, t, shadowed_unnamed, immut, used_names, shadowed_names, cur_vars, path_facts)
+                        })
+                        && collect(cenv, fallback, shadowed_unnamed, immut, used_names, shadowed_names, cur_vars, path_facts)
                         && args.iter().all(|a| {
                             collect(cenv, a, shadowed_unnamed, immut, used_names, shadowed_names, cur_vars, path_facts)
                         })

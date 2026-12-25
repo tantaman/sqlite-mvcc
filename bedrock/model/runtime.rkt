@@ -271,6 +271,13 @@
  br:actor-spawn!
  br:actor-send!
  br:actor-ask!
+ br:actor-ask-or!
+ br:actor-clone
+ br:actor-self
+ br:actor-stop!
+ br:actor-is-stopped?
+ br:actor-drain!
+ br:actor-set-workers!
 
  ;; Reach recording for the affected-test runner (bedrock/test-runner)
  br:note-reach!
@@ -3181,7 +3188,7 @@
 (struct sim-msg (sender-id msg-name args reply-cell) #:transparent)
 
 ;; status : 'idle | 'runnable | 'waiting-reply
-(struct sim-actor (id desc state mailbox status current-msg cont wait-token)
+(struct sim-actor (id desc state mailbox status current-msg cont wait-token stopped?)
   #:mutable #:transparent)
 
 (struct actor-sim
@@ -3270,19 +3277,40 @@
   (define state (br:make-struct (br:actor-desc-name actor-desc) fnames init-vec #f))
   (define id (actor-sim-next-id sim))
   (set-actor-sim-next-id! sim (+ id 1))
-  (define act (sim-actor id actor-desc state '() 'idle #f #f #f))
+  (define act (sim-actor id actor-desc state '() 'idle #f #f #f #f))
   (hash-set! (actor-sim-actors sim) id act)
   id)
 
+(define (resolve-reply-stopped! sim rc)
+  (when (and rc (not (reply-cell-resolved? rc)))
+    (set-reply-cell-resolved?! rc #t)
+    (set-reply-cell-failed?! rc #t)
+    (set-reply-cell-exn!
+     rc (exn:fail:bedrock "actor stopped: ask! to a stopped actor"
+                          (current-continuation-marks) 'actor-stopped))
+    (define wid (reply-cell-waiter-id rc))
+    (when (exact-nonnegative-integer? wid)
+      (define wact (hash-ref (actor-sim-actors sim) wid #f))
+      (when (and wact (eq? (sim-actor-status wact) 'waiting-reply)
+                 (eq? (sim-actor-wait-token wact) rc))
+        (set-sim-actor-wait-token! wact #f)
+        (set-sim-actor-status! wact 'runnable)
+        (enqueue-ready! sim wid)))))
+
 (define (enqueue-msg! sim target-id sender-id msg-name args rc)
   (define act (lookup-sim-actor sim target-id))
-  (define transferred (map transfer-msg-arg args))
-  (define msg (sim-msg sender-id msg-name transferred rc))
-  (set-sim-actor-mailbox! act (append (sim-actor-mailbox act) (list msg)))
-  ;; Only enqueue in ready-queue if idle (non-reentrant: busy/suspended actors wait until idle!)
-  (when (eq? (sim-actor-status act) 'idle)
-    (enqueue-ready! sim target-id))
-  (void))
+  (cond
+    [(sim-actor-stopped? act)
+     (resolve-reply-stopped! sim rc)
+     (void)]
+    [else
+     (define transferred (map transfer-msg-arg args))
+     (define msg (sim-msg sender-id msg-name transferred rc))
+     (set-sim-actor-mailbox! act (append (sim-actor-mailbox act) (list msg)))
+     ;; Only enqueue in ready-queue if idle (non-reentrant: busy/suspended actors wait until idle!)
+     (when (eq? (sim-actor-status act) 'idle)
+       (enqueue-ready! sim target-id))
+     (void)]))
 
 (define (sim-send! sim actor-id msg-name . args)
   (define sender (or (and (eq? (current-actor-sim) sim) (current-actor-id)) 'external))
@@ -3499,3 +3527,49 @@
   (unless sim
     (br:trap 'no-actor-sim "actor ask called outside with-actor-sim"))
   (apply sim-ask! sim actor-id msg-name args))
+
+(define (br:actor-ask-or! actor-id msg-name fallback-thunk . args)
+  (define sim (current-actor-sim))
+  (unless sim
+    (br:trap 'no-actor-sim "actor ask-or called outside with-actor-sim"))
+  (with-handlers ([exn:fail:bedrock?
+                   (lambda (e)
+                     (if (eq? (exn:fail:bedrock-kind e) 'actor-stopped)
+                         (fallback-thunk)
+                         (raise e)))])
+    (apply sim-ask! sim actor-id msg-name args)))
+
+(define (br:actor-clone actor-id)
+  (br:read-val actor-id))
+
+(define (br:actor-self)
+  (define aid (current-actor-id))
+  (unless aid
+    (br:trap 'no-actor-sim "actor-self called outside an actor handler"))
+  aid)
+
+(define (br:actor-stop! actor-id)
+  (define sim (current-actor-sim))
+  (unless sim
+    (br:trap 'no-actor-sim "actor-stop! called outside with-actor-sim"))
+  (define act (lookup-sim-actor sim (br:read-val actor-id)))
+  (set-sim-actor-stopped?! act #t)
+  (define pending (sim-actor-mailbox act))
+  (set-sim-actor-mailbox! act '())
+  (for ([m (in-list pending)])
+    (resolve-reply-stopped! sim (sim-msg-reply-cell m)))
+  (void))
+
+(define (br:actor-is-stopped? actor-id)
+  (define sim (current-actor-sim))
+  (unless sim
+    (br:trap 'no-actor-sim "actor-is-stopped? called outside with-actor-sim"))
+  (sim-actor-stopped? (lookup-sim-actor sim (br:read-val actor-id))))
+
+(define (br:actor-drain!)
+  (define sim (current-actor-sim))
+  (when sim (sim-run-all! sim))
+  (void))
+
+(define (br:actor-set-workers! _n)
+  (void))

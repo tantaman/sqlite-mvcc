@@ -24,7 +24,11 @@
          bytebuf-clear!
          bytebuf-slice
          bytebuf-mut-slice
+         bytebuf-clone
+         bytebuf-eq?
+         bytebuf-hash
          bytes-eq?
+         bytes-hash
          bytes-cmp
          bytes-starts-with?
          bytes-find-byte)
@@ -110,6 +114,36 @@
                       [b : (Ref (Slice u8 nb))] [nb : u64]) -> bool
   (and (= na nb)
        (slice-equal? a 0 b 0 na)))
+
+;; Fast 64-bit byte-slice hash (8-byte word stride + byte tail, finalized).
+(define-fn (bytes-hash [s : (Ref (Slice u8 n))] [n : u64]) -> u64
+  (let ([h0 (bitxor #x517cc1b727220a95 n)])
+    (let ([h1
+           (loop ([i : u64 0] [h : u64 h0]) #:invariant (<= i n)
+             (if (and (>= n 8) (<= i (- n 8)))
+                 (let ([w (load-le u64 s i)])
+                   (recur (+! i 8) (rotr (* (bitxor h w) #x9e3779b97f4a7c15) 27)))
+                 (loop ([j : u64 i] [ht : u64 h]) #:invariant (<= j n)
+                   (if (< j n)
+                       (recur (+! j 1)
+                              (rotr (* (bitxor ht (zext u64 (slice-ref s j))) #x9e3779b97f4a7c15) 27))
+                       ht))))])
+      (rotr (* h1 #xd1342543de82ef95) 32))))
+
+(define-fn (bytebuf-clone [b : (Ref ByteBuf)]) -> ByteBuf
+  (let-view ([(s n) (bytebuf-slice b)])
+    (let ([out (bytebuf-with-cap n)])
+      (bytebuf-append-slice! out s n)
+      out)))
+
+(define-fn (bytebuf-eq? [a : (Ref ByteBuf)] [b : (Ref ByteBuf)]) -> bool
+  (let-view ([(sa na) (bytebuf-slice a)]
+             [(sb nb) (bytebuf-slice b)])
+    (bytes-eq? sa na sb nb)))
+
+(define-fn (bytebuf-hash [b : (Ref ByteBuf)]) -> u64
+  (let-view ([(s n) (bytebuf-slice b)])
+    (bytes-hash s n)))
 
 (define-fn (bytes-cmp [a : (Ref (Slice u8 na))] [na : u64]
                       [b : (Ref (Slice u8 nb))] [nb : u64]) -> i64

@@ -31,13 +31,14 @@
          bytes-append-zeros!
          bytes-clear!
          bytes-eq
+         bytes-eq?
          bytes-cmp
          bytes-cmp-nocase
          bytes-cmp-rtrim
          slice-cmp-collated
          slice-contains-nocase
          slice-rtrim-space-len
-         bytes-hash64 slice-hash64
+         bytes-hash64 bytes-hash slice-hash64
          bytes-hash64-prefix
          bytes-hash64-sub
          bytes-crc32
@@ -574,6 +575,10 @@
                         (slice-equal? sa 0 sb 0 an)
                         (= an bn))))))))))
 
+(define-fn (bytes-eq? [a : (Ref Bytes)] [b : (Ref Bytes)]) -> bool
+  #:inline always
+  (bytes-eq a b))
+
 (define-fn (slice-rtrim-space-len [s : (Ref (Slice u8 n))] [n : u64]
                                    [off : u64] [len : u64]) -> u64 #:inline always
   #:requires (and (<= off n) (<= len (- n off)))
@@ -632,6 +637,10 @@
   (bytes-with-slice b
     (lambda ([s : (Ref (Slice u8 n))] [n : u64])
       (slice-hash64 s n))))
+
+(define-fn (bytes-hash [b : (Ref Bytes)]) -> u64
+  #:inline always
+  (bytes-hash64 b))
 
 ;; `bytes-hash64` of the first `min(m, len)` bytes of `b`.
 (define-fn (bytes-hash64-prefix [b : (Ref Bytes)] [m : u64]) -> u64

@@ -6,7 +6,7 @@
 //! recursive `require` module loading.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -128,6 +128,12 @@ const ATOMIC_ORDER_OPS: &[&str] = &[
     "atomic-ptr-cas!",
     "atomic-ptr-swap!",
     "atomic-shared-swap!",
+    "actor-clone",
+    "actor-self",
+    "actor-stop!",
+    "actor-is-stopped?",
+    "actor-drain!",
+    "actor-set-workers!",
 ];
 
 const SAFE_PRIMS: &[&str] = &[
@@ -277,6 +283,12 @@ const SAFE_PRIMS: &[&str] = &[
     "atomic-ptr-cas!",
     "atomic-ptr-swap!",
     "atomic-shared-swap!",
+    "actor-clone",
+    "actor-self",
+    "actor-stop!",
+    "actor-is-stopped?",
+    "actor-drain!",
+    "actor-set-workers!",
 ];
 
 const BUILTIN_VIEWS: &[&str] = &[
@@ -746,6 +758,7 @@ impl ModuleLoader {
         }
         let owner_pkg_name = self.pkg_reg.owner_of_file(&canon, &self.repo_root)?;
 
+        let is_actor_lang = parsed.lang.as_deref() == Some("actor");
         let mut pm = parse_module_decls(
             &key,
             &canon,
@@ -754,6 +767,7 @@ impl ModuleLoader {
             &provide_specs,
             has_unsafe,
             has_bytes_sugar,
+            is_actor_lang,
             &imp_syms,
             &trans_types,
             &imp_by_mod,
@@ -1588,6 +1602,7 @@ struct ModParser<'a> {
     mod_path: &'a str,
     has_unsafe: bool,
     has_bytes_sugar: bool,
+    is_actor_lang: bool,
     sugar_counter: Cell<usize>,
     imp: &'a ImportedSymbols,
     trans_types: &'a ImportedSymbols,
@@ -1661,6 +1676,7 @@ fn parse_module_decls(
     provide_specs: &[SExpr],
     has_unsafe_import: bool,
     has_bytes_sugar: bool,
+    is_actor_lang: bool,
     imp: &ImportedSymbols,
     trans_types: &ImportedSymbols,
     imp_by_mod: &HashMap<String, ImportedSymbols>,
@@ -1830,6 +1846,7 @@ fn parse_module_decls(
         mod_path,
         has_unsafe: has_unsafe_import,
         has_bytes_sugar,
+        is_actor_lang,
         sugar_counter: Cell::new(0),
         imp,
         trans_types,
@@ -1858,15 +1875,24 @@ fn parse_module_decls(
             "define-struct" => {
                 if let Some(n) = xs.get(1).and_then(|x| x.as_sym()) {
                     mp.local_structs.insert(n.to_string());
+                    for dk in scan_derive_kinds(xs) {
+                        mp.local_fns.insert(derived_fn_name(n, dk));
+                    }
                 }
             }
             "define-union" => {
                 if let Some(n) = xs.get(1).and_then(|x| x.as_sym()) {
                     mp.local_unions.insert(n.to_string());
+                    for dk in scan_derive_kinds(xs) {
+                        mp.local_fns.insert(derived_fn_name(n, dk));
+                    }
                     let uref = KRef::qualified(mod_path, n);
                     let mut i = 2;
-                    if xs.get(i).and_then(|x| x.as_kw()) == Some("forall") {
-                        i += 2;
+                    while i < xs.len() {
+                        match xs[i].as_kw() {
+                            Some("forall") | Some("derive") => i += 2,
+                            _ => break,
+                        }
                     }
                     for v in &xs[i..] {
                         if let Some(tag) = v.as_sym() {
@@ -2039,6 +2065,7 @@ fn parse_module_decls(
     let mut actors = Vec::new();
     let mut tests = Vec::new();
 
+    let mut user_fn_names: HashSet<String> = HashSet::new();
     for f in &expanded_decls {
         let Some(xs) = f.as_list() else { continue };
         let Some(head) = xs.first().and_then(|x| x.as_sym()) else {
@@ -2057,8 +2084,16 @@ fn parse_module_decls(
             "define-dispatch-table" => {
                 dispatch_tables.push(mp.parse_define_dispatch_table(xs, &f.loc)?)
             }
-            "define-fn" => fns.push(mp.parse_define_fn(xs, &f.loc)?),
-            "define-view" => fns.push(mp.parse_define_view(xs, &f.loc)?),
+            "define-fn" => {
+                let d = mp.parse_define_fn(xs, &f.loc)?;
+                user_fn_names.insert(d.name.clone());
+                fns.push(d);
+            }
+            "define-view" => {
+                let d = mp.parse_define_view(xs, &f.loc)?;
+                user_fn_names.insert(d.name.clone());
+                fns.push(d);
+            }
             "export-c" => exports_c.push(mp.parse_export_c(xs, &f.loc)?),
             "import-c" => imports_c.push(mp.parse_import_c(xs, &f.loc)?),
             "define-actor" => actors.push(mp.parse_define_actor(xs, &f.loc)?),
@@ -2070,6 +2105,48 @@ fn parse_module_decls(
                     f.loc, other
                 ));
             }
+        }
+    }
+
+    // Synthesize stub `DFn` declarations for every `#:derive` on structs and unions
+    // (their bodies are synthesized and type/ownership/Z3-checked during elaboration).
+    let mut derived_names: HashSet<String> = HashSet::new();
+    for s in &structs {
+        let sref = KRef::qualified(mod_path, &s.name);
+        for &dk in &s.derives {
+            let fname = derived_fn_name(&s.name, dk);
+            if user_fn_names.contains(&fname) || !derived_names.insert(fname.clone()) {
+                return Err(format!(
+                    "bedrock [parse]: {}: derived function `{}` for struct `{}` conflicts with an existing definition",
+                    s.loc, fname, s.name
+                ));
+            }
+            fns.push(make_derived_fn_stub(
+                fname,
+                dk,
+                DerivedTarget::Struct(sref),
+                &s.forall,
+                &s.loc,
+            ));
+        }
+    }
+    for u in &unions {
+        let uref = KRef::qualified(mod_path, &u.name);
+        for &dk in &u.derives {
+            let fname = derived_fn_name(&u.name, dk);
+            if user_fn_names.contains(&fname) || !derived_names.insert(fname.clone()) {
+                return Err(format!(
+                    "bedrock [parse]: {}: derived function `{}` for union `{}` conflicts with an existing definition",
+                    u.loc, fname, u.name
+                ));
+            }
+            fns.push(make_derived_fn_stub(
+                fname,
+                dk,
+                DerivedTarget::Union(uref),
+                &u.forall,
+                &u.loc,
+            ));
         }
     }
 
@@ -3542,6 +3619,7 @@ impl<'a> ModParser<'a> {
         let mut send = false;
         let mut static_zero = false;
         let mut align = None;
+        let mut derives: Vec<DeriveKind> = Vec::new();
         let mut inv_sexpr: Option<&SExpr> = None;
         let mut i = 2;
         while i < xs.len() {
@@ -3611,6 +3689,13 @@ impl<'a> ModParser<'a> {
                         format!("bedrock [parse]: {}: #:align requires integer", loc)
                     })?;
                     align = Some(self.parse_align_val(v)?);
+                    i += 2;
+                }
+                Some("derive") => {
+                    let dv = xs.get(i + 1).ok_or_else(|| {
+                        format!("bedrock [parse]: {}: #:derive expects derive name or list (clone eq hash)", loc)
+                    })?;
+                    parse_derive_spec(dv, &mut derives, loc)?;
                     i += 2;
                 }
                 Some("invariant") => {
@@ -3705,6 +3790,25 @@ impl<'a> ModParser<'a> {
                 ));
             }
         }
+        if !derives.is_empty() {
+            if matches!(layout, StructLayoutKind::Union | StructLayoutKind::Opaque) {
+                let lay_str = match layout {
+                    StructLayoutKind::Union => "union",
+                    StructLayoutKind::Opaque => "opaque",
+                    _ => unreachable!(),
+                };
+                return Err(format!(
+                    "bedrock [parse]: {}: #:derive is not allowed on #:layout {} struct `{}`",
+                    loc, lay_str, name
+                ));
+            }
+            if linear && derives.contains(&DeriveKind::Clone) {
+                return Err(format!(
+                    "bedrock [parse]: {}: cannot #:derive `clone` on #:linear struct `{}` (linear types cannot be duplicated)",
+                    loc, name
+                ));
+            }
+        }
         Ok(DStruct {
             name,
             forall,
@@ -3716,6 +3820,7 @@ impl<'a> ModParser<'a> {
             send,
             static_zero,
             align,
+            derives,
             loc: loc.clone(),
         })
     }
@@ -3728,20 +3833,33 @@ impl<'a> ModParser<'a> {
             .to_string();
         let mut pctx = PCtx::new();
         let mut forall = Vec::new();
+        let mut derives: Vec<DeriveKind> = Vec::new();
         let mut i = 2;
-        if xs.get(i).and_then(|x| x.as_kw()) == Some("forall") {
-            let fl = xs
-                .get(i + 1)
-                .and_then(|x| x.as_list())
-                .ok_or_else(|| format!("bedrock [parse]: {}: #:forall expects list", loc))?;
-            for v in fl {
-                let s = v.as_sym().ok_or_else(|| {
-                    format!("bedrock [parse]: {}: type var must be symbol", v.loc)
-                })?;
-                forall.push(s.to_string());
-                pctx.type_vars.insert(s.to_string());
+        while i < xs.len() {
+            match xs[i].as_kw() {
+                Some("forall") => {
+                    let fl = xs
+                        .get(i + 1)
+                        .and_then(|x| x.as_list())
+                        .ok_or_else(|| format!("bedrock [parse]: {}: #:forall expects list", loc))?;
+                    for v in fl {
+                        let s = v.as_sym().ok_or_else(|| {
+                            format!("bedrock [parse]: {}: type var must be symbol", v.loc)
+                        })?;
+                        forall.push(s.to_string());
+                        pctx.type_vars.insert(s.to_string());
+                    }
+                    i += 2;
+                }
+                Some("derive") => {
+                    let dv = xs.get(i + 1).ok_or_else(|| {
+                        format!("bedrock [parse]: {}: #:derive expects derive name or list (clone eq hash)", loc)
+                    })?;
+                    parse_derive_spec(dv, &mut derives, loc)?;
+                    i += 2;
+                }
+                _ => break,
             }
-            i += 2;
         }
         let mut variants = Vec::new();
         for v in &xs[i..] {
@@ -3773,6 +3891,7 @@ impl<'a> ModParser<'a> {
             name,
             forall,
             variants,
+            derives,
             loc: loc.clone(),
         })
     }
@@ -4441,6 +4560,7 @@ impl<'a> ModParser<'a> {
             body,
             loc: loc.clone(),
             attrs,
+            derived_for: None,
         })
     }
 
@@ -4647,6 +4767,7 @@ impl<'a> ModParser<'a> {
             body,
             loc: loc.clone(),
             attrs,
+            derived_for: None,
         })
     }
 
@@ -7024,7 +7145,29 @@ impl<'a> ModParser<'a> {
                         None,
                         loc.clone(),
                     )),
-                    "actor-spawn" if !args.is_empty() => {
+                    "yield" if self.is_actor_lang && args.is_empty() => Ok(Expr::new(
+                        ExprKind::Perform {
+                            eff_ref: KRef::local("Suspend"),
+                            args: Vec::new(),
+                        },
+                        None,
+                        loc.clone(),
+                    )),
+                    "self-actor" if self.is_actor_lang && args.is_empty() => {
+                        self.parse_prim("actor-self", args, pctx, loc)
+                    }
+                    "clone-actor" if self.is_actor_lang && args.len() == 1 => {
+                        self.parse_prim("actor-clone", args, pctx, loc)
+                    }
+                    "stop!" if self.is_actor_lang && args.len() == 1 => {
+                        self.parse_prim("actor-stop!", args, pctx, loc)
+                    }
+                    "stopped?" if self.is_actor_lang && args.len() == 1 => {
+                        self.parse_prim("actor-is-stopped?", args, pctx, loc)
+                    }
+                    "actor-spawn" | "spawn"
+                        if (head == "actor-spawn" || self.is_actor_lang) && !args.is_empty() =>
+                    {
                         let aref = self.resolve_actor_sexpr(&args[0]).ok_or_else(|| {
                             format!("bedrock [parse]: {}: actor-spawn needs actor name", loc)
                         })?;
@@ -7041,7 +7184,10 @@ impl<'a> ModParser<'a> {
                             loc.clone(),
                         ))
                     }
-                    "actor-send!" | "actor-ask!" if args.len() >= 2 => {
+                    "actor-send!" | "actor-ask!" | "send!" | "ask!"
+                        if (matches!(head, "actor-send!" | "actor-ask!") || self.is_actor_lang)
+                            && args.len() >= 2 =>
+                    {
                         let actor = self.parse_expr(&args[0], pctx)?;
                         let msg = args[1]
                             .as_sym()
@@ -7053,7 +7199,7 @@ impl<'a> ModParser<'a> {
                         for a in &args[2..] {
                             margs.push(self.parse_expr(a, pctx)?);
                         }
-                        let kind = if head == "actor-send!" {
+                        let kind = if matches!(head, "actor-send!" | "send!") {
                             ExprKind::ActorSend {
                                 actor: Box::new(actor),
                                 msg,
@@ -7067,6 +7213,17 @@ impl<'a> ModParser<'a> {
                             }
                         };
                         Ok(Expr::new(kind, None, loc.clone()))
+                    }
+                    "actor-ask-or!" | "ask-or!"
+                        if (head == "actor-ask-or!" || self.is_actor_lang) && args.len() >= 4 =>
+                    {
+                        self.parse_actor_ask_or(head, args, false, pctx, loc)
+                    }
+                    "actor-ask-timeout-or!" | "ask-timeout-or!"
+                        if (head == "actor-ask-timeout-or!" || self.is_actor_lang)
+                            && args.len() >= 6 =>
+                    {
+                        self.parse_actor_ask_or(head, args, true, pctx, loc)
                     }
                     _ if SAFE_PRIMS.contains(&head) => self.parse_prim(head, args, pctx, loc),
                     _ => {
@@ -7179,6 +7336,77 @@ impl<'a> ModParser<'a> {
                 x.short_desc()
             )),
         }
+    }
+
+    #[inline(never)]
+    fn parse_actor_ask_or(
+        &self,
+        head: &str,
+        args: &[SExpr],
+        require_timeout: bool,
+        pctx: &mut PCtx,
+        loc: &Loc,
+    ) -> Result<Expr, String> {
+        let actor = self.parse_expr(&args[0], pctx)?;
+        let msg = args[1]
+            .as_sym()
+            .ok_or_else(|| format!("bedrock [parse]: {}: expected message name", args[1].loc))?
+            .to_string();
+        let mut margs = Vec::new();
+        let mut timeout_opt: Option<Expr> = None;
+        let mut fallback_opt: Option<Expr> = None;
+        let mut i = 2;
+        while i < args.len() {
+            if require_timeout && args[i].as_kw() == Some("timeout") {
+                if i + 1 >= args.len() {
+                    return Err(format!(
+                        "bedrock [parse]: {}: #:timeout expects duration in ns",
+                        args[i].loc
+                    ));
+                }
+                timeout_opt = Some(self.parse_expr(&args[i + 1], pctx)?);
+                i += 2;
+            } else if args[i].as_kw() == Some("or") {
+                if i + 1 >= args.len() {
+                    return Err(format!(
+                        "bedrock [parse]: {}: #:or expects fallback expression",
+                        args[i].loc
+                    ));
+                }
+                fallback_opt = Some(self.parse_expr(&args[i + 1], pctx)?);
+                i += 2;
+            } else {
+                margs.push(self.parse_expr(&args[i], pctx)?);
+                i += 1;
+            }
+        }
+        let timeout = if require_timeout {
+            Some(Box::new(timeout_opt.ok_or_else(|| {
+                format!(
+                    "bedrock [parse]: {}: `{}` requires `#:timeout <ns>`",
+                    loc, head
+                )
+            })?))
+        } else {
+            None
+        };
+        let fallback = fallback_opt.ok_or_else(|| {
+            format!(
+                "bedrock [parse]: {}: `{}` requires `#:or <fallback>`",
+                loc, head
+            )
+        })?;
+        Ok(Expr::new(
+            ExprKind::ActorAskOr {
+                actor: Box::new(actor),
+                msg,
+                args: margs,
+                timeout,
+                fallback: Box::new(fallback),
+            },
+            None,
+            loc.clone(),
+        ))
     }
 
     fn parse_let_view_chain(
@@ -7694,67 +7922,23 @@ impl<'a> ModParser<'a> {
         let (pat_s, target_s) = Self::unwrap_pat_binding(&rest[0], "let-else")?;
         let target = self.parse_expr(target_s, pctx)?;
         let else_br = self.parse_expr(&rest[1], pctx)?;
-        let (tag, vars, mut bctx) = match &pat_s.kind {
-            SExprKind::Symbol(s) if s == "_" || s == "else" => {
-                return Err(format!(
-                    "bedrock [parse]: {}: `let-else` requires a variant pattern, not wildcard `{}`",
-                    pat_s.loc, s
-                ));
-            }
-            SExprKind::ResolvedSym(s, dref) => {
-                let orig_tag = match dref {
-                    DefRef::Variant(_, t) => t.clone(),
-                    _ => s.clone(),
-                };
-                (orig_tag, Vec::new(), pctx.clone())
-            }
-            SExprKind::Symbol(s) => {
-                let orig_tag = self
-                    .resolve_variant(s)
-                    .map(|(_, t)| t)
-                    .unwrap_or_else(|| s.clone());
-                (orig_tag, Vec::new(), pctx.clone())
-            }
-            SExprKind::List(pl) if !pl.is_empty() => {
-                let orig_tag = match &pl[0].kind {
-                    SExprKind::ResolvedSym(_, DefRef::Variant(_, t)) => t.clone(),
-                    _ => {
-                        let t = pl[0].as_sym().ok_or_else(|| {
-                            format!("bedrock [parse]: {}: invalid `let-else` pattern tag", pl[0].loc)
-                        })?;
-                        self.resolve_variant(t)
-                            .map(|(_, orig)| orig)
-                            .unwrap_or_else(|| t.to_string())
-                    }
-                };
-                let mut bc = pctx.clone();
-                let mut vs = Vec::new();
-                for v in &pl[1..] {
-                    let vn = v.as_sym().ok_or_else(|| {
-                        format!(
-                            "bedrock [parse]: {}: `let-else` pattern var must be symbol",
-                            v.loc
-                        )
-                    })?;
-                    vs.push(bc.bind_fresh(vn));
-                }
-                (orig_tag, vs, bc)
-            }
-            _ => {
-                return Err(format!(
-                    "bedrock [parse]: {}: invalid `let-else` pattern",
-                    pat_s.loc
-                ));
-            }
-        };
+        if matches!(pat_s.as_sym(), Some("_" | "else")) {
+            return Err(format!(
+                "bedrock [parse]: {}: `let-else` requires a refutable pattern, not wildcard `{}`",
+                pat_s.loc,
+                pat_s.as_sym().unwrap()
+            ));
+        }
+        let mut bctx = pctx.clone();
+        let mut bound_map = BTreeMap::new();
+        let pat = self.parse_pattern(pat_s, true, None, &mut bound_map, &mut bctx)?;
         let body_forms = trailing_forms.unwrap_or(&rest[2..]);
         let body = self.parse_body(body_forms, &mut bctx, loc)?;
         Ok(Expr::new(
             ExprKind::LetElse {
                 target: Box::new(target),
                 target_mode,
-                tag,
-                vars,
+                pat,
                 body: Box::new(body),
                 else_br: Box::new(else_br),
             },
@@ -8015,6 +8199,293 @@ impl<'a> ModParser<'a> {
         }
     }
 
+    fn bind_pattern_var(
+        raw: &str,
+        loc: &Loc,
+        reuse: Option<&BTreeMap<String, String>>,
+        bound_map: &mut BTreeMap<String, String>,
+        pctx: &mut PCtx,
+    ) -> Result<String, String> {
+        if raw == "_" {
+            return Ok("_".to_string());
+        }
+        if bound_map.contains_key(raw) {
+            return Err(format!(
+                "bedrock [parse]: {}: duplicate pattern variable `{}`",
+                loc, raw
+            ));
+        }
+        let unique = if let Some(prev) = reuse.and_then(|m| m.get(raw)) {
+            pctx.locals.insert(raw.to_string(), prev.clone());
+            prev.clone()
+        } else {
+            pctx.bind_fresh(raw)
+        };
+        bound_map.insert(raw.to_string(), unique.clone());
+        Ok(unique)
+    }
+
+    fn parse_pattern(
+        &self,
+        s: &SExpr,
+        top_level: bool,
+        reuse: Option<&BTreeMap<String, String>>,
+        bound_map: &mut BTreeMap<String, String>,
+        pctx: &mut PCtx,
+    ) -> Result<MatchPat, String> {
+        match &s.kind {
+            SExprKind::Int(n) => Ok(MatchPat::Int(*n, s.loc.clone())),
+            SExprKind::Bool(b) => Ok(MatchPat::Bool(*b, s.loc.clone())),
+            SExprKind::Char(c) => Ok(MatchPat::Char(*c as u32, s.loc.clone())),
+            SExprKind::Symbol(sym) if sym == "_" || (top_level && sym == "else") => {
+                Ok(MatchPat::Wild)
+            }
+            SExprKind::ResolvedSym(sym, dref) => match dref {
+                DefRef::Variant(u, orig) => Ok(MatchPat::Ident {
+                    raw: sym.clone(),
+                    bound: orig.clone(),
+                    variant: Some((*u, orig.clone())),
+                    const_ref: None,
+                    loc: s.loc.clone(),
+                }),
+                DefRef::Const(c) => Ok(MatchPat::Ident {
+                    raw: sym.clone(),
+                    bound: sym.clone(),
+                    variant: None,
+                    const_ref: Some(*c),
+                    loc: s.loc.clone(),
+                }),
+                _ => {
+                    let bound = Self::bind_pattern_var(sym, &s.loc, reuse, bound_map, pctx)?;
+                    Ok(MatchPat::Ident {
+                        raw: sym.clone(),
+                        bound,
+                        variant: None,
+                        const_ref: None,
+                        loc: s.loc.clone(),
+                    })
+                }
+            },
+            SExprKind::Symbol(sym) => {
+                if let Some((u, orig)) = self.resolve_variant(sym) {
+                    return Ok(MatchPat::Ident {
+                        raw: sym.clone(),
+                        bound: orig.clone(),
+                        variant: Some((u, orig)),
+                        const_ref: None,
+                        loc: s.loc.clone(),
+                    });
+                }
+                if let Some(c) = self.resolve_const(sym) {
+                    // Only treat bare constant symbols as constant patterns if they are
+                    // uppercase/constant-named (or at top-level), avoiding collisions with
+                    // lowercase local pattern variables like `k` or `n`.
+                    let looks_const = sym
+                        .chars()
+                        .next()
+                        .is_some_and(|ch| ch.is_ascii_uppercase());
+                    if looks_const || top_level {
+                        return Ok(MatchPat::Ident {
+                            raw: sym.clone(),
+                            bound: sym.clone(),
+                            variant: None,
+                            const_ref: Some(c),
+                            loc: s.loc.clone(),
+                        });
+                    }
+                }
+                let bound = Self::bind_pattern_var(sym, &s.loc, reuse, bound_map, pctx)?;
+                Ok(MatchPat::Ident {
+                    raw: sym.clone(),
+                    bound,
+                    variant: None,
+                    const_ref: None,
+                    loc: s.loc.clone(),
+                })
+            }
+            SExprKind::List(pl) if !pl.is_empty() => {
+                // Or-pattern: `(or pat1 pat2 ...)`
+                if pl[0].as_sym() == Some("or")
+                    && !matches!(pl[0].kind, SExprKind::ResolvedSym(_, _))
+                {
+                    if pl.len() < 2 {
+                        return Err(format!(
+                            "bedrock [parse]: {}: `or` pattern requires at least one alternative",
+                            s.loc
+                        ));
+                    }
+                    let mut alts = Vec::with_capacity(pl.len() - 1);
+                    let mut first_binds = BTreeMap::new();
+                    let p0 = self.parse_pattern(&pl[1], top_level, reuse, &mut first_binds, pctx)?;
+                    alts.push(p0);
+                    for alt_s in &pl[2..] {
+                        let mut alt_binds = BTreeMap::new();
+                        let mut alt_ctx = pctx.clone();
+                        let pa = self.parse_pattern(
+                            alt_s,
+                            top_level,
+                            Some(&first_binds),
+                            &mut alt_binds,
+                            &mut alt_ctx,
+                        )?;
+                        if alt_binds.len() != first_binds.len()
+                            || alt_binds.keys().any(|k| !first_binds.contains_key(k))
+                        {
+                            return Err(format!(
+                                "bedrock [parse]: {}: all alternatives in `or` pattern must bind the same variables",
+                                alt_s.loc
+                            ));
+                        }
+                        alts.push(pa);
+                    }
+                    for (k, v) in first_binds {
+                        if bound_map.contains_key(&k) {
+                            return Err(format!(
+                                "bedrock [parse]: {}: duplicate pattern variable `{}`",
+                                s.loc, k
+                            ));
+                        }
+                        bound_map.insert(k, v);
+                    }
+                    return Ok(MatchPat::Or(alts, s.loc.clone()));
+                }
+                // Box deref pattern: `(box pat)`
+                if pl[0].as_sym() == Some("box")
+                    && !matches!(pl[0].kind, SExprKind::ResolvedSym(_, _))
+                    && self.resolve_variant("box").is_none()
+                    && self.resolve_struct("box").is_none()
+                {
+                    if pl.len() != 2 {
+                        return Err(format!(
+                            "bedrock [parse]: {}: `box` pattern expects exactly 1 subpattern",
+                            s.loc
+                        ));
+                    }
+                    let inner = self.parse_pattern(&pl[1], false, reuse, bound_map, pctx)?;
+                    return Ok(MatchPat::Box(Box::new(inner), s.loc.clone()));
+                }
+                // Constructor pattern: `(Tag p1 ...)` or `(StructName p1 ...)`
+                let (name, variant, struct_ref) = match &pl[0].kind {
+                    SExprKind::ResolvedSym(_sym, DefRef::Variant(u, orig)) => {
+                        (orig.clone(), Some((*u, orig.clone())), None)
+                    }
+                    SExprKind::ResolvedSym(sym, DefRef::Struct(sr)) => {
+                        (sym.clone(), None, Some(*sr))
+                    }
+                    _ => {
+                        let head = pl[0].as_sym().ok_or_else(|| {
+                            format!(
+                                "bedrock [parse]: {}: invalid pattern constructor",
+                                pl[0].loc
+                            )
+                        })?;
+                        let v = self.resolve_variant(head);
+                        let sr = self.resolve_struct(head);
+                        let cname = v
+                            .as_ref()
+                            .map(|(_, orig)| orig.clone())
+                            .unwrap_or_else(|| head.to_string());
+                        (cname, v, sr)
+                    }
+                };
+                let mut args = Vec::with_capacity(pl.len() - 1);
+                for a in &pl[1..] {
+                    args.push(self.parse_pattern(a, false, reuse, bound_map, pctx)?);
+                }
+                Ok(MatchPat::Ctor {
+                    name,
+                    variant,
+                    struct_ref,
+                    args,
+                    loc: s.loc.clone(),
+                })
+            }
+            _ => Err(format!(
+                "bedrock [parse]: {}: invalid match pattern",
+                s.loc
+            )),
+        }
+    }
+
+    fn try_lower_flat_match_arms(rich_arms: &[RichMatchArm]) -> Option<Vec<MatchArm>> {
+        let mut out = Vec::with_capacity(rich_arms.len());
+        let mut seen_tags: HashSet<String> = HashSet::new();
+        let mut seen_wild = false;
+        for arm in rich_arms {
+            if arm.guard.is_some() {
+                return None;
+            }
+            match &arm.pat {
+                MatchPat::Wild => {
+                    if seen_wild {
+                        return None;
+                    }
+                    seen_wild = true;
+                    out.push(MatchArm {
+                        tag: None,
+                        vars: Vec::new(),
+                        var_modes: Vec::new(),
+                        var_types: Vec::new(),
+                        body: arm.body.clone(),
+                        drops: Vec::new(),
+                        loc: arm.loc.clone(),
+                    });
+                }
+                MatchPat::Ident {
+                    variant: Some((_, orig)),
+                    ..
+                } => {
+                    if !seen_tags.insert(orig.clone()) {
+                        return None;
+                    }
+                    out.push(MatchArm {
+                        tag: Some(orig.clone()),
+                        vars: Vec::new(),
+                        var_modes: Vec::new(),
+                        var_types: Vec::new(),
+                        body: arm.body.clone(),
+                        drops: Vec::new(),
+                        loc: arm.loc.clone(),
+                    });
+                }
+                MatchPat::Ctor {
+                    variant: Some((_, orig)),
+                    struct_ref: None,
+                    args,
+                    ..
+                } => {
+                    if !seen_tags.insert(orig.clone()) {
+                        return None;
+                    }
+                    let mut vars = Vec::with_capacity(args.len());
+                    for a in args {
+                        match a {
+                            MatchPat::Wild => vars.push("_".to_string()),
+                            MatchPat::Ident {
+                                bound,
+                                variant: None,
+                                const_ref: None,
+                                ..
+                            } => vars.push(bound.clone()),
+                            _ => return None,
+                        }
+                    }
+                    out.push(MatchArm {
+                        tag: Some(orig.clone()),
+                        vars,
+                        var_modes: Vec::new(),
+                        var_types: Vec::new(),
+                        body: arm.body.clone(),
+                        drops: Vec::new(),
+                        loc: arm.loc.clone(),
+                    });
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
     #[inline(never)]
     fn parse_match_expr(&self, args: &[SExpr], pctx: &mut PCtx, loc: &Loc) -> Result<Expr, String> {
         let (explicit_mode, rest) = match args.first().and_then(|x| x.as_kw()) {
@@ -8029,7 +8500,7 @@ impl<'a> ModParser<'a> {
             ));
         }
         let target = self.parse_expr(&rest[0], pctx)?;
-        let mut arms = Vec::new();
+        let mut rich_arms = Vec::with_capacity(rest.len() - 1);
         for arm_s in &rest[1..] {
             let al = arm_s.as_list().ok_or_else(|| {
                 format!("bedrock [parse]: {}: malformed match arm", arm_s.loc)
@@ -8040,69 +8511,45 @@ impl<'a> ModParser<'a> {
                     arm_s.loc
                 ));
             }
-            let (tag, vars, mut actx) = match &al[0].kind {
-                SExprKind::Symbol(s) if s == "_" || s == "else" => {
-                    (None, Vec::new(), pctx.clone())
-                }
-                SExprKind::ResolvedSym(s, dref) => {
-                    let orig_tag = match dref {
-                        DefRef::Variant(_, t) => t.clone(),
-                        _ => s.clone(),
-                    };
-                    (Some(orig_tag), Vec::new(), pctx.clone())
-                }
-                SExprKind::Symbol(s) => {
-                    let orig_tag = self
-                        .resolve_variant(s)
-                        .map(|(_, t)| t)
-                        .unwrap_or_else(|| s.clone());
-                    (Some(orig_tag), Vec::new(), pctx.clone())
-                }
-                SExprKind::List(pl) if !pl.is_empty() => {
-                    let orig_tag = match &pl[0].kind {
-                        SExprKind::ResolvedSym(_, DefRef::Variant(_, t)) => t.clone(),
-                        _ => {
-                            let t = pl[0].as_sym().ok_or_else(|| {
-                                format!("bedrock [parse]: {}: invalid match tag", pl[0].loc)
-                            })?;
-                            self.resolve_variant(t)
-                                .map(|(_, orig)| orig)
-                                .unwrap_or_else(|| t.to_string())
-                        }
-                    };
-                    let mut ac = pctx.clone();
-                    let mut vs = Vec::new();
-                    for v in &pl[1..] {
-                        let vn = v.as_sym().ok_or_else(|| {
-                            format!("bedrock [parse]: {}: pattern var must be symbol", v.loc)
-                        })?;
-                        vs.push(ac.bind_fresh(vn));
-                    }
-                    (Some(orig_tag), vs, ac)
-                }
-                _ => {
+            let mut actx = pctx.clone();
+            let mut bound_map = BTreeMap::new();
+            let pat = self.parse_pattern(&al[0], true, None, &mut bound_map, &mut actx)?;
+            let (guard, body_slice) = if al.get(1).and_then(|x| x.as_kw()) == Some("when") {
+                if al.len() < 4 {
                     return Err(format!(
-                        "bedrock [parse]: {}: invalid match pattern",
-                        al[0].loc
-                    ))
+                        "bedrock [parse]: {}: match arm `#:when` expects guard expression and body",
+                        arm_s.loc
+                    ));
                 }
+                let g = self.parse_expr(&al[2], &mut actx)?;
+                (Some(g), &al[3..])
+            } else {
+                (None, &al[1..])
             };
-            let abody = self.parse_body(&al[1..], &mut actx, &arm_s.loc)?;
-            arms.push(MatchArm {
-                tag,
-                vars,
-                var_modes: Vec::new(),
-                var_types: Vec::new(),
+            let abody = self.parse_body(body_slice, &mut actx, &arm_s.loc)?;
+            rich_arms.push(RichMatchArm {
+                pat,
+                guard,
                 body: abody,
-                drops: Vec::new(),
                 loc: arm_s.loc.clone(),
             });
         }
+        if let Some(flat_arms) = Self::try_lower_flat_match_arms(&rich_arms) {
+            return Ok(Expr::new(
+                ExprKind::Match {
+                    target: Box::new(target),
+                    target_mode: explicit_mode,
+                    arms: flat_arms,
+                },
+                None,
+                loc.clone(),
+            ));
+        }
         Ok(Expr::new(
-            ExprKind::Match {
+            ExprKind::RichMatch {
                 target: Box::new(target),
                 target_mode: explicit_mode,
-                arms,
+                arms: rich_arms,
             },
             None,
             loc.clone(),
@@ -8430,6 +8877,209 @@ impl<'a> ModParser<'a> {
             None,
             loc.clone(),
         ))
+    }
+}
+
+fn parse_one_derive_kind(s: &str, loc: &Loc) -> Result<DeriveKind, String> {
+    match s {
+        "clone" => Ok(DeriveKind::Clone),
+        "eq" => Ok(DeriveKind::Eq),
+        "hash" => Ok(DeriveKind::Hash),
+        other => Err(format!(
+            "bedrock [parse]: {}: unknown #:derive `{}` (expected `clone`, `eq`, or `hash`)",
+            loc, other
+        )),
+    }
+}
+
+fn parse_derive_spec(dv: &SExpr, out: &mut Vec<DeriveKind>, loc: &Loc) -> Result<(), String> {
+    if let Some(s) = dv.as_sym() {
+        let dk = parse_one_derive_kind(s, &dv.loc)?;
+        if out.contains(&dk) {
+            return Err(format!(
+                "bedrock [parse]: {}: duplicate #:derive `{}`",
+                dv.loc, s
+            ));
+        }
+        out.push(dk);
+        return Ok(());
+    }
+    let Some(list) = dv.as_list() else {
+        return Err(format!(
+            "bedrock [parse]: {}: #:derive expects derive name or list (clone eq hash)",
+            loc
+        ));
+    };
+    if list.is_empty() {
+        return Err(format!(
+            "bedrock [parse]: {}: #:derive list cannot be empty",
+            dv.loc
+        ));
+    }
+    for item in list {
+        let Some(s) = item.as_sym() else {
+            return Err(format!(
+                "bedrock [parse]: {}: #:derive entry must be symbol (`clone`, `eq`, or `hash`)",
+                item.loc
+            ));
+        };
+        let dk = parse_one_derive_kind(s, &item.loc)?;
+        if out.contains(&dk) {
+            return Err(format!(
+                "bedrock [parse]: {}: duplicate #:derive `{}`",
+                item.loc, s
+            ));
+        }
+        out.push(dk);
+    }
+    Ok(())
+}
+
+/// Best-effort pre-pass scan of `#:derive` clauses on `define-struct` / `define-union`
+/// so generated function names are registered before parsing function bodies and `(provide ...)`.
+fn scan_derive_kinds(xs: &[SExpr]) -> Vec<DeriveKind> {
+    let mut out = Vec::new();
+    let mut i = 2;
+    while i < xs.len() {
+        match xs[i].as_kw() {
+            Some("derive") => {
+                if let Some(dv) = xs.get(i + 1) {
+                    let _ = parse_derive_spec(dv, &mut out, &xs[i].loc);
+                }
+                i += 2;
+            }
+            Some("forall" | "layout" | "drop" | "align" | "invariant") => i += 2,
+            Some("linear" | "send" | "static-zero") => i += 1,
+            _ => break,
+        }
+    }
+    out
+}
+
+fn make_derived_fn_stub(
+    fname: String,
+    kind: DeriveKind,
+    target: DerivedTarget,
+    forall: &[String],
+    loc: &Loc,
+) -> DFn {
+    let tv_args: Vec<Type> = forall.iter().map(|tv| Type::Var(tv.clone())).collect();
+    let self_ty = match target {
+        DerivedTarget::Struct(r) => Type::Struct(r, tv_args),
+        DerivedTarget::Union(r) => Type::Union(r, tv_args),
+    };
+    let mut params = Vec::new();
+    let ret_ty = match kind {
+        DeriveKind::Clone => {
+            params.push(KParam {
+                name: "__self".to_string(),
+                mode: Mode::Ref,
+                ty: self_ty.clone(),
+                scoped_to: None,
+            });
+            for tv in forall {
+                params.push(KParam {
+                    name: format!("__clone_{}", tv),
+                    mode: Mode::Owned,
+                    ty: Type::Fn(
+                        vec![KParam {
+                            name: "v".to_string(),
+                            mode: Mode::Ref,
+                            ty: Type::Var(tv.clone()),
+                            scoped_to: None,
+                        }],
+                        Box::new(Type::Var(tv.clone())),
+                        FnQual::NONE,
+                    ),
+                    scoped_to: None,
+                });
+            }
+            self_ty
+        }
+        DeriveKind::Eq => {
+            params.push(KParam {
+                name: "__lhs".to_string(),
+                mode: Mode::Ref,
+                ty: self_ty.clone(),
+                scoped_to: None,
+            });
+            params.push(KParam {
+                name: "__rhs".to_string(),
+                mode: Mode::Ref,
+                ty: self_ty,
+                scoped_to: None,
+            });
+            for tv in forall {
+                params.push(KParam {
+                    name: format!("__eq_{}", tv),
+                    mode: Mode::Owned,
+                    ty: Type::Fn(
+                        vec![
+                            KParam {
+                                name: "a".to_string(),
+                                mode: Mode::Ref,
+                                ty: Type::Var(tv.clone()),
+                                scoped_to: None,
+                            },
+                            KParam {
+                                name: "b".to_string(),
+                                mode: Mode::Ref,
+                                ty: Type::Var(tv.clone()),
+                                scoped_to: None,
+                            },
+                        ],
+                        Box::new(Type::Bool),
+                        FnQual::NONE,
+                    ),
+                    scoped_to: None,
+                });
+            }
+            Type::Bool
+        }
+        DeriveKind::Hash => {
+            params.push(KParam {
+                name: "__self".to_string(),
+                mode: Mode::Ref,
+                ty: self_ty,
+                scoped_to: None,
+            });
+            for tv in forall {
+                params.push(KParam {
+                    name: format!("__hash_{}", tv),
+                    mode: Mode::Owned,
+                    ty: Type::Fn(
+                        vec![KParam {
+                            name: "v".to_string(),
+                            mode: Mode::Ref,
+                            ty: Type::Var(tv.clone()),
+                            scoped_to: None,
+                        }],
+                        Box::new(Type::U64),
+                        FnQual::NONE,
+                    ),
+                    scoped_to: None,
+                });
+            }
+            Type::U64
+        }
+    };
+    DFn {
+        name: fname,
+        forall: forall.to_vec(),
+        send_tyvars: Vec::new(),
+        linear_tyvars: Vec::new(),
+        regions: Vec::new(),
+        ghosts: Vec::new(),
+        params,
+        ret_ty,
+        borrow_from: None,
+        requires: Vec::new(),
+        ensures: Vec::new(),
+        effects: Vec::new(),
+        body: Expr::new(ExprKind::Unit, None, loc.clone()),
+        loc: loc.clone(),
+        attrs: FnAttrs::default(),
+        derived_for: Some((kind, target)),
     }
 }
 

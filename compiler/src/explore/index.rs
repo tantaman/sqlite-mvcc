@@ -783,9 +783,13 @@ fn collect_defs(f: &SourceFile, file: usize, defs: &mut Vec<Def>) {
                 (Kind::Union, Node::Atom(t)) if !f.text(*t).starts_with("#:") => (Kind::Variant, Some(*t)),
                 _ => continue,
             };
-            // The list after `#:forall` names type variables, not variants.
-            let before = kid.first_tok() - 1;
-            if f.text(before) == "#:forall" {
+            // Clauses after `#:forall`, `#:derive`, `#:layout`, `#:align`, `#:drop`, `#:invariant`
+            // are not struct fields or union variants.
+            let before = kid.first_tok().saturating_sub(1);
+            if matches!(
+                f.text(before),
+                "#:forall" | "#:derive" | "#:layout" | "#:align" | "#:drop" | "#:invariant"
+            ) {
                 continue;
             }
             let Some(name_tok) = name else { continue };
@@ -799,6 +803,39 @@ fn collect_defs(f: &SourceFile, file: usize, defs: &mut Vec<Def>) {
                 to: kid.last_tok(),
                 form,
             });
+        }
+        if matches!(kind, Kind::Struct | Kind::Union) {
+            let type_name = defs[id].name;
+            for (ci, kid) in list.kids[2..].iter().enumerate() {
+                if f.sym(kid) != Some("#:derive") {
+                    continue;
+                }
+                let Some(arg) = list.kids.get(2 + ci + 1) else { continue };
+                let toks: Vec<u32> = match arg {
+                    Node::Atom(t) => vec![*t],
+                    Node::List(l) => l.kids.iter().filter_map(Node::atom).collect(),
+                };
+                for tok in toks {
+                    let dk = match f.text(tok) {
+                        "clone" => crate::kernel::ast::DeriveKind::Clone,
+                        "eq" => crate::kernel::ast::DeriveKind::Eq,
+                        "hash" => crate::kernel::ast::DeriveKind::Hash,
+                        _ => continue,
+                    };
+                    let fn_name: &'static str =
+                        Box::leak(crate::kernel::ast::derived_fn_name(type_name, dk).into_boxed_str());
+                    defs.push(Def {
+                        file,
+                        kind: Kind::Fn,
+                        name: fn_name,
+                        parent: None,
+                        name_tok: tok,
+                        from: list.open,
+                        to: list.close,
+                        form,
+                    });
+                }
+            }
         }
     }
 }

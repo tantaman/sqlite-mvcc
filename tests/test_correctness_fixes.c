@@ -4,6 +4,7 @@
  * live in tests/test_s3_backend.c).
  */
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +13,10 @@
 #include <stdatomic.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <time.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include "mvcc_sqlite.h"
 
 static int g_pass = 0;
@@ -1266,6 +1271,306 @@ static void test_pragma_redaction_and_readonly(void) {
     sqlite3_close(db);
 }
 
+/* A term on a derived table or CTE that is pushed below the join must still filter it. */
+static void test_join_filters_derived_table(void) {
+    static const struct { const char *sql, *want; } q[] = {
+        { "SELECT a.id, x.h FROM a JOIN (SELECT id, h FROM b) x ON x.id=a.id WHERE x.h=5 ORDER BY 1", "1,5 3,5 " },
+        { "SELECT a.id, x.h FROM a, (SELECT id, h FROM b) x WHERE x.id=a.id AND x.h=5 ORDER BY 1", "1,5 3,5 " },
+        { "SELECT a.id, x.h FROM a LEFT JOIN (SELECT id, h FROM b) x ON x.id=a.id AND x.h=5 ORDER BY 1",
+          "1,5 2,NULL 3,5 4,NULL 5,NULL " },
+        { "SELECT a.id, x.h FROM a LEFT JOIN (SELECT id, h FROM b) x ON x.id=a.id WHERE x.h=5 ORDER BY 1", "1,5 3,5 " },
+        { "SELECT x.id, a.k FROM (SELECT id, h FROM b) x LEFT JOIN a ON x.id=a.id WHERE x.h=5 ORDER BY 1", "1,10 3,30 " },
+        { "WITH c AS (SELECT id, h, s FROM b) SELECT a.id, c.h FROM a JOIN c ON c.id=a.id WHERE c.s='y' ORDER BY 1",
+          "2,6 3,5 " },
+        { "SELECT a.id, x.h FROM a JOIN (SELECT id, h FROM b) x ON x.id>a.id WHERE x.h=5 ORDER BY 1", "1,5 2,5 " },
+        { "SELECT a.id, x.h FROM a JOIN (SELECT id, h FROM b) x ON x.id=a.id WHERE x.h IS NULL ORDER BY 1", "4,NULL " },
+        { "SELECT a.id, x.h FROM a JOIN (SELECT id, h FROM b) x ON x.id=a.id WHERE x.h IN (SELECT 5) ORDER BY 1",
+          "1,5 3,5 " },
+        { "SELECT a.id, y.id FROM a JOIN (SELECT id, h FROM b) x ON x.id=a.id JOIN (SELECT id, h FROM b) y ON y.h=x.h "
+          "WHERE x.h=5 AND y.id>1 ORDER BY 1, 2", "1,3 3,3 " },
+        { "SELECT a.id, x.n FROM a JOIN (SELECT h, count(*) n FROM b GROUP BY h) x ON x.h=a.id WHERE x.n>1", "5,2 " },
+        { "SELECT count(*), sum(x.h) FROM a JOIN (SELECT id, h FROM b) x ON x.id=a.id WHERE x.h=5", "2,10 " },
+    };
+    sqlite3 *db = NULL;
+    CHECK(sqlite3_open(":memory:", &db) == SQLITE_OK, "open mem");
+    CHECK(exec_sql(db,
+        "CREATE TABLE a(id INTEGER PRIMARY KEY, k INT);"
+        "CREATE TABLE b(id INTEGER PRIMARY KEY, h INT, s TEXT COLLATE NOCASE);"
+        "INSERT INTO a VALUES(1,10),(2,20),(3,30),(4,40),(5,NULL);"
+        "INSERT INTO b VALUES(1,5,'x'),(2,6,'Y'),(3,5,'y'),(4,NULL,'z');") == SQLITE_OK, "seed");
+    for (size_t i = 0; i < sizeof(q) / sizeof(q[0]); i++) {
+        char got[256] = "";
+        size_t n = 0;
+        sqlite3_stmt *st = NULL;
+        int rc = sqlite3_prepare_v2(db, q[i].sql, -1, &st, NULL);
+        while (rc == SQLITE_OK || rc == SQLITE_ROW) {
+            rc = sqlite3_step(st);
+            for (int c = 0; rc == SQLITE_ROW && c < 2 && n < sizeof(got); c++) {
+                const char *t = (const char *)sqlite3_column_text(st, c);
+                n += (size_t)snprintf(got + n, sizeof(got) - n, "%s%c", t ? t : "NULL", c ? ' ' : ',');
+            }
+        }
+        sqlite3_finalize(st);
+        CHECK(rc == SQLITE_DONE && strcmp(got, q[i].want) == 0, "rc %d, got \"%s\", want \"%s\": %s",
+              rc, got, q[i].want, q[i].sql);
+    }
+    sqlite3_close(db);
+}
+
+/* Set to make every sync slow. It replaces the libc calls for this program only. */
+static atomic_int g_slow_sync_us;
+#ifdef __linux__
+static int slow_sync(long nr, int fd) {
+    int us = atomic_load(&g_slow_sync_us);
+    if (us == 0) return (int)syscall(nr, fd);
+    struct timespec ts = { 0, us * 1000L };
+    nanosleep(&ts, NULL);
+    return 0;
+}
+int fsync(int fd) { return slow_sync(SYS_fsync, fd); }
+int fdatasync(int fd) { return slow_sync(SYS_fdatasync, fd); }
+#endif
+
+typedef struct { const char *path; int id; atomic_int *ready, *stop; int commits, rc; } FairWriter;
+
+static void *fair_writer_fn(void *arg) {
+    FairWriter *w = arg;
+    sqlite3 *db = NULL;
+    char sql[64];
+    w->rc = sqlite3_open(w->path, &db);
+    if (w->rc == SQLITE_OK) w->rc = exec_sql(db, "PRAGMA synchronous=FULL");
+    snprintf(sql, sizeof(sql), "UPDATE t SET v=v+1 WHERE id=%d", w->id);
+    atomic_fetch_add(w->ready, 1);
+    while (atomic_load(w->ready) > 0 && !atomic_load(w->stop)) usleep(100);
+    while (w->rc == SQLITE_OK && !atomic_load(w->stop)) {
+        w->rc = exec_sql(db, sql);
+        if (w->rc == SQLITE_OK) w->commits++;
+    }
+    sqlite3_close(db);
+    return NULL;
+}
+
+/* The writer that commits for a group must get its own answer while others keep committing. */
+static void test_group_commit_is_fair(void) {
+    enum { N = 8 };
+    char path[128];
+    sqlite3 *db = NULL;
+    pthread_t th[N];
+    FairWriter w[N];
+    atomic_int ready = 0, stop = 0;
+    make_tmp_path(path, sizeof(path), "fair");
+    CHECK(sqlite3_open(path, &db) == SQLITE_OK, "open file");
+    CHECK(exec_sql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);"
+                       "INSERT INTO t VALUES(0,0),(1,0),(2,0),(3,0),(4,0),(5,0),(6,0),(7,0);") == SQLITE_OK, "seed");
+    for (int i = 0; i < N; i++) {
+        w[i] = (FairWriter){ path, i, &ready, &stop, 0, 0 };
+        pthread_create(&th[i], NULL, fair_writer_fn, &w[i]);
+    }
+    while (atomic_load(&ready) < N) usleep(100);
+    atomic_store(&g_slow_sync_us, 1000);
+    atomic_store(&ready, 0);
+    usleep(1000 * 1000);
+    atomic_store(&stop, 1);
+    int total = 0, least = 1 << 30, most = 0;
+    for (int i = 0; i < N; i++) {
+        pthread_join(th[i], NULL);
+        CHECK(w[i].rc == SQLITE_OK, "writer %d failed with %d", i, w[i].rc);
+        total += w[i].commits;
+        if (w[i].commits < least) least = w[i].commits;
+        if (w[i].commits > most) most = w[i].commits;
+    }
+    atomic_store(&g_slow_sync_us, 0);
+    CHECK(query_i64(db, "SELECT sum(v) FROM t", NULL) == total, "every answered commit is stored once");
+    CHECK(least > 0 && least * 4 >= most, "one writer committed %d times while another committed %d times", least, most);
+    sqlite3_close(db);
+    rm_db_files(path);
+}
+
+/* A PRAGMA must name its columns before the first step, as SQLite does: drivers
+ * decide from sqlite3_column_count whether a statement returns rows. */
+static void test_pragma_columns_before_step(void) {
+    static const char *const pragmas[] = {
+        "table_info(t)", "table_xinfo(t)", "index_list(t)", "foreign_key_list(t)", "database_list",
+        "integrity_check", "INTEGRITY_CHECK(5)", "main.integrity_check", "quick_check",
+        "foreign_keys", "defer_foreign_keys", "user_version", "busy_timeout", "cache_size",
+        "synchronous", "fullfsync", "page_size", "encoding", "journal_mode", "sync_ms",
+        "max_stale_ms", "sync_remote", "wal_checkpoint", "mvcc_stats", "page_cache_stats",
+        "branches", "snapshots", "branch_sweep", "fts_info(fx)", "fts_optimize(fx)", "vec_info(vx)",
+        "defer_foreign_keys = 1", "user_version = 3", "cache_size = 100", "shrink_memory",
+    };
+    sqlite3 *db = NULL;
+    CHECK(sqlite3_open(":memory:", &db) == SQLITE_OK, "open");
+    CHECK(exec_sql(db, "CREATE TABLE t(a INTEGER PRIMARY KEY, body TEXT, e BLOB);"
+                       "CREATE INDEX fx ON t USING fts(body);"
+                       "CREATE INDEX vx ON t USING vec_flat(e) WITH (dims=2);") == SQLITE_OK,
+          "schema: %s", sqlite3_errmsg(db));
+    for (size_t i = 0; i < sizeof(pragmas) / sizeof(*pragmas); i++) {
+        char sql[96], before[256] = "", after[256] = "";
+        sqlite3_stmt *st = NULL;
+        snprintf(sql, sizeof(sql), "PRAGMA %s", pragmas[i]);
+        CHECK(sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK, "%s: %s", sql, sqlite3_errmsg(db));
+        for (int pass = 0; pass < 2; pass++) {
+            char *out = pass ? after : before;
+            size_t len = 0;
+            for (int c = 0; c < sqlite3_column_count(st) && len < 256; c++)
+                len += (size_t)snprintf(out + len, 256 - len, "%s,", sqlite3_column_name(st, c));
+            if (pass == 0) {
+                int rc = sqlite3_step(st);
+                CHECK(rc == SQLITE_ROW || rc == SQLITE_DONE, "%s: step failed: %s", sql, sqlite3_errmsg(db));
+            }
+        }
+        CHECK(strcmp(before, after) == 0, "%s: columns '%s' before the first step, '%s' after it", sql, before, after);
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(db);
+}
+
+/* sqlite3_shutdown frees what the library keeps for the whole process. The
+ * library must work again afterwards, and a database that is still open must
+ * stay the one that later connections to the same file share. */
+static void test_shutdown_and_reuse(void) {
+    char path[128];
+    sqlite3 *a = NULL, *b = NULL;
+    make_tmp_path(path, sizeof(path), "shutdown");
+    for (int i = 0; i < 3; i++) {
+        CHECK(sqlite3_open(path, &a) == SQLITE_OK, "open %d", i);
+        CHECK(exec_sql(a, "CREATE TABLE IF NOT EXISTS t(v); INSERT INTO t VALUES(1);") == SQLITE_OK, "write %d", i);
+        sqlite3_close(a);
+        CHECK(sqlite3_shutdown() == SQLITE_OK, "shutdown %d", i);
+        CHECK(sqlite3_shutdown() == SQLITE_OK, "second shutdown %d", i);
+    }
+    CHECK(sqlite3_open(path, &a) == SQLITE_OK, "open a");
+    CHECK(query_i64(a, "SELECT count(*) FROM t", NULL) == 3, "rows from before the shutdowns");
+    CHECK(exec_sql(a, "BEGIN; INSERT INTO t VALUES(2);") == SQLITE_OK, "begin on a");
+    CHECK(sqlite3_shutdown() == SQLITE_OK, "shutdown with an open database");
+    CHECK(sqlite3_open(path, &b) == SQLITE_OK, "open b");
+    CHECK(query_i64(b, "SELECT count(*) FROM t", NULL) == 3, "b does not see a's transaction");
+    CHECK(exec_sql(a, "COMMIT") == SQLITE_OK, "commit on a");
+    CHECK(query_i64(b, "SELECT count(*) FROM t", NULL) == 4, "b sees a's commit");
+    sqlite3_close(b);
+    sqlite3_close(a);
+    rm_db_files(path);
+}
+
+/* 28. INTERSECT/EXCEPT & recursive CTE progress-handler interrupts (N=1 and N>1) + SQLITE_REINDEX authorizer */
+typedef struct {
+    int calls;
+    int trip_at;      /* >0: return 1 when calls == trip_at (one-shot) or >= trip_at */
+    int one_shot;
+} ProgressCtx;
+
+static int progress_trip_cb(void *arg) {
+    ProgressCtx *ctx = (ProgressCtx *)arg;
+    ctx->calls++;
+    if (ctx->trip_at <= 0) return 0;
+    return ctx->one_shot ? (ctx->calls == ctx->trip_at) : (ctx->calls >= ctx->trip_at);
+}
+
+typedef struct {
+    int deny_reindex;
+    int reindex_calls;
+    char last_arg1[64];
+} ReindexAuthCtx;
+
+static int reindex_auth_cb(void *arg, int action, const char *a1, const char *a2,
+                           const char *dbn, const char *trig) {
+    (void)a2; (void)dbn; (void)trig;
+    ReindexAuthCtx *ctx = (ReindexAuthCtx *)arg;
+    if (action == SQLITE_REINDEX) {
+        ctx->reindex_calls++;
+        snprintf(ctx->last_arg1, sizeof(ctx->last_arg1), "%s", a1 ? a1 : "");
+        return ctx->deny_reindex ? SQLITE_DENY : SQLITE_OK;
+    }
+    return SQLITE_OK;
+}
+
+static void test_compound_progress_interrupt_and_reindex_auth(void) {
+    sqlite3 *db = NULL;
+    CHECK(sqlite3_open(":memory:", &db) == SQLITE_OK, "open :memory:");
+    CHECK(exec_sql(db,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);"
+        "CREATE INDEX idx_t_v ON t(v);"
+        "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 300) "
+        "INSERT INTO t SELECT i, (i * 73) % 300 FROM c;") == SQLITE_OK, "seed t");
+
+    /* 28a. INTERSECT, EXCEPT (ordered PK & unordered col), and recursive CTEs with progress handler N=1 and N>1 */
+    const char *queries[] = {
+        "SELECT id FROM t INTERSECT SELECT id FROM t",
+        "SELECT id FROM t EXCEPT SELECT id + 1000 FROM t",
+        "SELECT v FROM t INTERSECT SELECT v FROM t",
+        "SELECT v FROM t EXCEPT SELECT v + 1000 FROM t",
+        "WITH RECURSIVE c(i) AS (SELECT id FROM t INTERSECT SELECT id FROM t UNION ALL SELECT i + 1000 FROM c WHERE i < 5) SELECT count(*) FROM c",
+        "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 2000) SELECT count(*) FROM c",
+    };
+    const int nops_list[] = { 1, 3, 5 };
+
+    for (size_t qi = 0; qi < sizeof(queries) / sizeof(queries[0]); qi++) {
+        for (size_t ni = 0; ni < sizeof(nops_list) / sizeof(nops_list[0]); ni++) {
+            int nops = nops_list[ni];
+
+            /* First count how many progress callbacks occur during an uninterrupted run */
+            ProgressCtx count_ctx = { 0, 0, 0 };
+            sqlite3_progress_handler(db, nops, progress_trip_cb, &count_ctx);
+            sqlite3_stmt *st = NULL;
+            CHECK(sqlite3_prepare_v2(db, queries[qi], -1, &st, NULL) == SQLITE_OK, "prep count q[%zu]", qi);
+            int rc = SQLITE_OK;
+            while ((rc = sqlite3_step(st)) == SQLITE_ROW) {}
+            CHECK(rc == SQLITE_DONE, "uninterrupted q[%zu] nops=%d rc=%d", qi, nops, rc);
+            sqlite3_finalize(st);
+            CHECK(count_ctx.calls > 0, "expected >=1 progress callback for q[%zu] nops=%d", qi, nops);
+
+            /* Trip on every callback index (both persistent and one-shot) up to 48 */
+            int limit = count_ctx.calls < 48 ? count_ctx.calls : 48;
+            for (int one_shot = 0; one_shot <= 1; one_shot++) {
+                for (int trip = 1; trip <= limit; trip++) {
+                    ProgressCtx ctx = { 0, trip, one_shot };
+                    sqlite3_progress_handler(db, nops, progress_trip_cb, &ctx);
+                    st = NULL;
+                    CHECK(sqlite3_prepare_v2(db, queries[qi], -1, &st, NULL) == SQLITE_OK, "prep q[%zu]", qi);
+                    int rows = 0;
+                    while ((rc = sqlite3_step(st)) == SQLITE_ROW) rows++;
+                    sqlite3_finalize(st);
+                    if (ctx.calls >= trip) {
+                        CHECK(rc == SQLITE_INTERRUPT,
+                              "q[%zu] nops=%d one_shot=%d trip=%d/%d expected SQLITE_INTERRUPT(9), got rc=%d (rows=%d)",
+                              qi, nops, one_shot, trip, count_ctx.calls, rc, rows);
+                        if (trip == 1) {
+                            CHECK(rows == 0,
+                                  "q[%zu] nops=%d one_shot=%d trip=1 yielded %d rows",
+                                  qi, nops, one_shot, rows);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sqlite3_progress_handler(db, 0, NULL, NULL);
+
+    /* 28b. SQLITE_REINDEX authorizer callback */
+    CHECK(SQLITE_REINDEX == 27, "SQLITE_REINDEX constant == 27");
+    ReindexAuthCtx actx = { 1, 0, "" };
+    CHECK(sqlite3_set_authorizer(db, reindex_auth_cb, &actx) == SQLITE_OK, "set authorizer");
+
+    const char *reindexes[] = { "REINDEX;", "REINDEX t;", "REINDEX idx_t_v;" };
+    for (size_t i = 0; i < sizeof(reindexes) / sizeof(reindexes[0]); i++) {
+        int before = actx.reindex_calls;
+        int rc = exec_sql(db, reindexes[i]);
+        CHECK(rc == SQLITE_AUTH, "denied %s expected SQLITE_AUTH(23), got %d", reindexes[i], rc);
+        CHECK(actx.reindex_calls == before + 1, "authorizer received SQLITE_REINDEX for %s", reindexes[i]);
+    }
+
+    actx.deny_reindex = 0;
+    for (size_t i = 0; i < sizeof(reindexes) / sizeof(reindexes[0]); i++) {
+        int before = actx.reindex_calls;
+        int rc = exec_sql(db, reindexes[i]);
+        CHECK(rc == SQLITE_OK, "allowed %s expected SQLITE_OK, got %d", reindexes[i], rc);
+        CHECK(actx.reindex_calls == before + 1, "authorizer received SQLITE_REINDEX (allow) for %s", reindexes[i]);
+    }
+    CHECK(strcmp(actx.last_arg1, "idx_t_v") == 0, "REINDEX authorizer arg1='idx_t_v' (got '%s')", actx.last_arg1);
+
+    sqlite3_set_authorizer(db, NULL, NULL);
+    sqlite3_close(db);
+}
 #define RUN_TEST(fn, label) do { \
     g_suite_failed = 0; \
     fn(); \
@@ -1303,6 +1608,11 @@ int main(void) {
     RUN_TEST(test_correlated_subquery_in_select,         "21. Subquery about the row on the left of IN (SELECT ...)");
     RUN_TEST(test_correlation_and_in_subq_semantics,     "22. Correlation (windows, WITHOUT ROWID/json_each rowid, volatile) & IN (SELECT ...)");
     RUN_TEST(test_pragma_redaction_and_readonly,         "23. PRAGMA database_list URI redaction & stmt_readonly for mutating pragmas");
+    RUN_TEST(test_join_filters_derived_table,            "24. WHERE and ON terms on a derived table or CTE in a join");
+    RUN_TEST(test_group_commit_is_fair,                  "25. Group commit answers every writer while others keep committing");
+    RUN_TEST(test_pragma_columns_before_step,            "26. PRAGMA column names before the first step");
+    RUN_TEST(test_shutdown_and_reuse,                    "27. sqlite3_shutdown, and using the library after it");
+    RUN_TEST(test_compound_progress_interrupt_and_reindex_auth, "28. INTERSECT/EXCEPT & recursive CTE progress-handler interrupts + SQLITE_REINDEX authorizer");
     printf("\nCorrectness Fixes Summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

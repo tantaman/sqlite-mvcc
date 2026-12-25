@@ -37,6 +37,7 @@ pub fn is_deterministic_runtime_symbol(c_name: &str) -> bool {
         || c_name.starts_with("bedrock_arena_")
         || c_name.starts_with("bedrock_epoch_")
         || c_name.starts_with("bedrock_fiber_")
+        || c_name.starts_with("bedrock_actor_")
         || c_name == "bedrock_suspend_yield"
         || c_name == "bedrock_set_yield_hook"
         || c_name == "bedrock_set_wait_hook"
@@ -282,7 +283,7 @@ fn expr_suspend_kind<'a>(
             args.iter()
                 .find_map(|a| expr_suspend_kind(a, susp_fns, dt_susp, env, actor_only))
         }
-        ExprKind::ActorAsk { .. } => Some("Suspend"),
+        ExprKind::ActorAsk { .. } | ExprKind::ActorAskOr { .. } => Some("Suspend"),
         ExprKind::Call { callee, args, .. } => {
             if let Callee::TopLevel(r) = callee {
                 if let Some((cref, _)) = env.lookup_fn(r) {
@@ -435,6 +436,7 @@ fn expr_suspend_kind<'a>(
         | ExprKind::Assert(_)
         | ExprKind::SizeOf(_)
         | ExprKind::StructMakeNamed { .. }
+        | ExprKind::RichMatch { .. }
         | ExprKind::LetElse { .. }
         | ExprKind::Try(_)
         | ExprKind::TryOr { .. }
@@ -835,6 +837,15 @@ fn expr_impure_c_reason(
                     .find_map(|a| expr_impure_c_reason(a, impure_fns, dt_impure, env, check_taint))
             })
         }
+        ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+            expr_impure_c_reason(actor, impure_fns, dt_impure, env, check_taint)
+                .or_else(|| timeout.as_deref().and_then(|t| expr_impure_c_reason(t, impure_fns, dt_impure, env, check_taint)))
+                .or_else(|| expr_impure_c_reason(fallback, impure_fns, dt_impure, env, check_taint))
+                .or_else(|| {
+                    args.iter()
+                        .find_map(|a| expr_impure_c_reason(a, impure_fns, dt_impure, env, check_taint))
+                })
+        }
         ExprKind::Var { .. }
         | ExprKind::Int(_)
         | ExprKind::Float(_)
@@ -842,6 +853,7 @@ fn expr_impure_c_reason(
         | ExprKind::Unit
         | ExprKind::Assert(_)
         | ExprKind::SizeOf(_)
+        | ExprKind::RichMatch { .. }
         | ExprKind::LetElse { .. }
         | ExprKind::Try(_)
         | ExprKind::TryOr { .. }
@@ -999,6 +1011,7 @@ fn check_expr_effects(
         | ExprKind::Assert(_)
         | ExprKind::SizeOf(_)
         | ExprKind::StructMakeNamed { .. }
+        | ExprKind::RichMatch { .. }
         | ExprKind::LetElse { .. }
         | ExprKind::Try(_)
         | ExprKind::TryOr { .. }
@@ -2188,6 +2201,34 @@ fn check_expr_effects(
             // Colourless: `actor-ask!` does not require `#:effects (Suspend)` or a root handler.
             Ok(())
         }
+        ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+            check_expr_effects(
+                actor, avail, barrier, epoch_safe_lams, susp_fns, dt_susp, pctx, env, ctx_kind, ctx_name, call_acc,
+            )?;
+            if let Some(t) = timeout {
+                check_expr_effects(
+                    t, avail, barrier, epoch_safe_lams, susp_fns, dt_susp, pctx, env, ctx_kind, ctx_name, call_acc,
+                )?;
+            }
+            check_expr_effects(
+                fallback, avail, barrier, epoch_safe_lams, susp_fns, dt_susp, pctx, env, ctx_kind, ctx_name, call_acc,
+            )?;
+            for a in args {
+                check_expr_effects(
+                    a, avail, barrier, epoch_safe_lams, susp_fns, dt_susp, pctx, env, ctx_kind, ctx_name, call_acc,
+                )?;
+            }
+            let susp = KRef::local("Suspend");
+            check_effect_policy(env, pctx.policy, &susp, loc, ctx_name)?;
+            if barrier.is_active() {
+                return Err(format!(
+                    "bedrock [effects]: {}: cannot perform `actor-ask!` (`Suspend`) inside {}",
+                    loc,
+                    barrier.describe()
+                ));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -2352,6 +2393,16 @@ fn collect_direct_view_calls(e: &Expr, env: &CheckEnv<'_>, out: &mut HashSet<KRe
         }
         ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
             collect_direct_view_calls(actor, env, out);
+            for a in args {
+                collect_direct_view_calls(a, env, out);
+            }
+        }
+        ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+            collect_direct_view_calls(actor, env, out);
+            if let Some(t) = timeout {
+                collect_direct_view_calls(t, env, out);
+            }
+            collect_direct_view_calls(fallback, env, out);
             for a in args {
                 collect_direct_view_calls(a, env, out);
             }

@@ -463,7 +463,7 @@
 ;; Data Structures
 ;; ============================================================================
 
-(define-struct TableSlot #:layout c
+(define-struct TableSlot #:layout c #:derive (clone)
   [active      : bool]
   [table-id    : u32]
   [table-epoch : u64]
@@ -479,7 +479,7 @@
   [slots : (Array TableSlot 16)]
   [next  : OptTableChunk])
 
-(define-struct IndexSlot #:layout c
+(define-struct IndexSlot #:layout c #:derive (clone)
   [active      : bool]
   [index-id    : u32]
   [index-epoch : u64]
@@ -515,7 +515,7 @@
   [lineage     : u64])
 
 ;; Primary write-log entry with `prev-idx` back-link (-1 if first write to (tid, key) in tx).
-(define-struct WriteEntry #:layout c
+(define-struct WriteEntry #:layout c #:derive (clone)
   [active      : bool]
   [table-id    : u32]
   [table-epoch : u64]
@@ -606,7 +606,7 @@
 
 ;; Staged transactional DDL operation (100% owned & structurally `#:send`).
 ;; Applied privately to `TxState.snapshot` until atomic COMMIT.
-(define-struct TxDdlOp #:layout c
+(define-struct TxDdlOp #:layout c #:derive (clone)
   [kind     : u8]     ;; 1=CreateTable, 2=DropTable, 3=UpdateSchema, 4=CreateIndex, 5=DropIndex
   [slot-id  : u32]    ;; allocated tid (CreateTable/DropTable/UpdateSchema) or iid (CreateIndex/DropIndex)
   [table-id : u32]    ;; parent tid for CreateIndex (0 otherwise)
@@ -1262,25 +1262,13 @@
 ;; Unbounded TableChunk Helpers
 ;; ============================================================================
 
-(define-fn (table-slot-clone [s : (Ref TableSlot)]) -> TableSlot
-  (with-view ([nm (field s name)]
-              [sc (field s schema-blob)]
-              [tr (field s tree)])
-    (TableSlot (field s active)
-               (field s table-id)
-               (field s table-epoch)
-               (bytes-clone nm)
-               (bytes-clone sc)
-               (shared-clone tr))))
-
 (define-fn (table-chunk-clone [src : (Ref TableChunk)]) -> TableChunk
   (let ([next-cloned
          (let-view ([nx (field src next)])
            (match nx
              [(NoTableChunk) (NoTableChunk)]
-             [(SomeTableChunk b)
-              (let-view ([nch (box-deref b)])
-                (SomeTableChunk (box-new (table-chunk-clone nch))))]))])
+             [(SomeTableChunk (box nch))
+              (SomeTableChunk (box-new (table-chunk-clone nch)))]))])
     (let ([dst (TableChunk (empty-table-slots-16) next-cloned)])
       (with-view ([src-sl src -> (field slots) array-slice])
         (let-view #:mut ([dst-arr (field dst slots)])
@@ -1312,9 +1300,8 @@
         (let-view ([nx (field ch next)])
           (match nx
             [(NoTableChunk) -1]
-            [(SomeTableChunk b)
-             (let-view ([nch (box-deref b)])
-               (table-chunk-find-by-name nch name (+ base-id 16)))])))))
+            [(SomeTableChunk (box nch))
+             (table-chunk-find-by-name nch name (+ base-id 16))])))))
 
 (define-fn (table-chunk-find-free [ch : (Ref TableChunk)] [base-id : u64]) -> u64
   (let ([local
@@ -1331,9 +1318,8 @@
         (let-view ([nx (field ch next)])
           (match nx
             [(NoTableChunk) (+ base-id 16)]
-            [(SomeTableChunk b)
-             (let-view ([nch (box-deref b)])
-               (table-chunk-find-free nch (+ base-id 16)))])))))
+            [(SomeTableChunk (box nch))
+             (table-chunk-find-free nch (+ base-id 16))])))))
 
 (define-fn (table-chunk-active? [ch : (Ref TableChunk)] [rel-idx : u64]) -> bool
   (if (< rel-idx 16)
@@ -1342,9 +1328,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) #f]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-active? nch (- rel-idx 16)))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-active? nch (- rel-idx 16))]))))
 
 (define-fn (table-chunk-epoch [ch : (Ref TableChunk)] [rel-idx : u64]) -> u64
   (if (< rel-idx 16)
@@ -1355,9 +1340,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) 0]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-epoch nch (- rel-idx 16)))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-epoch nch (- rel-idx 16))]))))
 
 (define-fn (table-chunk-get-name [ch : (Ref TableChunk)] [rel-idx : u64]) -> OptBytes
   (if (< rel-idx 16)
@@ -1369,9 +1353,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (NoBytes)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-get-name nch (- rel-idx 16)))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-get-name nch (- rel-idx 16))]))))
 
 (define-fn (table-chunk-get-schema [ch : (Ref TableChunk)] [rel-idx : u64]) -> OptBytes
   (if (< rel-idx 16)
@@ -1383,9 +1366,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (NoBytes)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-get-schema nch (- rel-idx 16)))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-get-schema nch (- rel-idx 16))]))))
 
 (define-fn (table-chunk-slot-bound [ch : (Ref TableChunk)] [base-id : u64]) -> u64
   (let ([local-max
@@ -1399,9 +1381,8 @@
            (let-view ([nx (field ch next)])
              (match nx
                [(NoTableChunk) 0]
-               [(SomeTableChunk b)
-                (let-view ([nch (box-deref b)])
-                  (table-chunk-slot-bound nch (+ base-id 16)))]))])
+               [(SomeTableChunk (box nch))
+                (table-chunk-slot-bound nch (+ base-id 16))]))])
       (if (> rest-max local-max) rest-max local-max))))
 
 (define-fn (table-chunk-lookup-info [ch : (Ref TableChunk)] [rel-idx : u64]) -> OptTableInfo
@@ -1414,9 +1395,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (NoTableInfo)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-lookup-info nch (- rel-idx 16)))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-lookup-info nch (- rel-idx 16))]))))
 
 (define-fn (table-chunk-get-untracked [ch : (Ref TableChunk)] [rel-idx : u64] [key : i64]) -> OptBytes
   (if (< rel-idx 16)
@@ -1428,9 +1408,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (NoBytes)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-get-untracked nch (- rel-idx 16) key))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-get-untracked nch (- rel-idx 16) key)]))))
 
 ;; Zero-copy, zero-shared-clone point lookup on a TableChunk (untracked).
 (define-fn (table-chunk-get-span-untracked [ch : (Ref TableChunk)]
@@ -1446,9 +1425,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (perform TableNotFound)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-get-span-untracked nch (- rel-idx 16) key))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-get-span-untracked nch (- rel-idx 16) key)]))))
 
 ;; Zero-copy, zero-shared-clone point lookup on a TableChunk (SSI-tracked).
 (define-fn (table-chunk-get-span [ch : (Ref TableChunk)]
@@ -1464,9 +1442,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (perform TableNotFound)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-get-span nch (- rel-idx 16) key))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-get-span nch (- rel-idx 16) key)]))))
 
 ;; Zero-copy, zero-shared-clone range scan on a TableChunk (untracked).
 (define-fn (table-chunk-scan-range-span-untracked [ch : (Ref TableChunk)]
@@ -1483,9 +1460,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (perform TableNotFound)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-scan-range-span-untracked nch (- rel-idx 16) lo hi))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-scan-range-span-untracked nch (- rel-idx 16) lo hi)]))))
 
 ;; Zero-copy, zero-shared-clone range scan on a TableChunk (SSI-tracked).
 (define-fn (table-chunk-scan-range-span [ch : (Ref TableChunk)]
@@ -1502,9 +1478,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (perform TableNotFound)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-scan-range-span nch (- rel-idx 16) lo hi))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-scan-range-span nch (- rel-idx 16) lo hi)]))))
 
 (define-fn (table-chunk-set-slot! [ch : (Mut TableChunk)] [rel-idx : u64] [slot : TableSlot]) -> Unit
   (if (< rel-idx 16)
@@ -1520,9 +1495,8 @@
         (let-view #:mut ([nx (field ch next)])
           (match nx
             [(NoTableChunk) (let ([_drop slot]) (void))]
-            [(SomeTableChunk b)
-             (let-view #:mut ([nch (box-deref b)])
-               (table-chunk-set-slot! nch (- rel-idx 16) slot))])))))
+            [(SomeTableChunk (box nch))
+             (table-chunk-set-slot! nch (- rel-idx 16) slot)])))))
 
 ;; A table write depends on the table definition and all indexes it must
 ;; maintain. In particular, a writer predating CREATE INDEX cannot have
@@ -1536,9 +1510,8 @@
       (let-view #:mut ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (void)]
-          [(SomeTableChunk b)
-           (let-view #:mut ([nch (box-deref b)])
-             (table-chunk-set-epoch! nch (- idx 16) epoch))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-set-epoch! nch (- idx 16) epoch)]))))
 
 (define-fn (db-root-set-table-epoch! [dst : (Mut DbRoot)] [tid : u32] [epoch : u64]) -> Unit
   (when (> epoch 0)
@@ -1563,9 +1536,8 @@
       (let-view #:mut ([nx (field ch next)])
         (match nx
           [(NoTableChunk) #f]
-          [(SomeTableChunk b)
-           (let-view #:mut ([nch (box-deref b)])
-             (table-chunk-update-schema! nch (- rel-idx 16) schema-blob))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-update-schema! nch (- rel-idx 16) schema-blob)]))))
 
 (define-fn (table-chunk-apply-write! [ch : (Mut TableChunk)]
                                      [rel-idx : u64]
@@ -1585,9 +1557,8 @@
       (let-view #:mut ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (void)]
-          [(SomeTableChunk b)
-           (let-view #:mut ([nch (box-deref b)])
-             (table-chunk-apply-write! nch (- rel-idx 16) is-del key val ver))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-apply-write! nch (- rel-idx 16) is-del key val ver)]))))
 
 (define-fn (table-chunk-is-tree-empty? [ch : (Ref TableChunk)] [rel-idx : u64]) -> bool
   (if (< rel-idx 16)
@@ -1597,9 +1568,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) #f]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-is-tree-empty? nch (- rel-idx 16)))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-is-tree-empty? nch (- rel-idx 16))]))))
 
 ;; Rows in slot `rel-idx`'s tree (0 when inactive).
 (define-fn (table-chunk-tree-count [ch : (Ref TableChunk)] [rel-idx : u64]) -> u64
@@ -1610,9 +1580,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) 0]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-tree-count nch (- rel-idx 16)))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-tree-count nch (- rel-idx 16))]))))
 
 ;; Replaces slot `rel-idx`'s tree by `btree-merge-rebuild-paged` with the sorted writes `ws`
 ;; (values in `warena`), retiring every page of the old tree.
@@ -1632,9 +1601,8 @@
       (let-view #:mut ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (void)]
-          [(SomeTableChunk b)
-           (let-view #:mut ([nch (box-deref b)])
-             (table-chunk-rebuild-slot! nch (- rel-idx 16) warena ws est ver))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-rebuild-slot! nch (- rel-idx 16) warena ws est ver)]))))
 
 ;; Structure check of table slot `rel-idx`'s tree (`btree-verify-invariants-paged`).
 (define-fn (table-chunk-verify-paged [ch : (Ref TableChunk)] [rel-idx : u64]) -> bool
@@ -1648,9 +1616,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (perform TableNotFound)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-verify-paged nch (- rel-idx 16)))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-verify-paged nch (- rel-idx 16))]))))
 
 (define-fn (table-chunk-row-count [ch : (Ref TableChunk)] [rel-idx : u64]) -> u64
   #:effects (TableNotFound)
@@ -1663,9 +1630,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (perform TableNotFound)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-row-count nch (- rel-idx 16)))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-row-count nch (- rel-idx 16))]))))
 
 (define-fn (table-chunk-range-count [ch : (Ref TableChunk)] [rel-idx : u64]
                                     [lo : i64] [hi : i64]) -> u64
@@ -1679,9 +1645,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (perform TableNotFound)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-range-count nch (- rel-idx 16) lo hi))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-range-count nch (- rel-idx 16) lo hi)]))))
 
 (define-fn (table-chunk-nth-span [ch : (Ref TableChunk)] [rel-idx : u64] [k : u64]) -> bool
   #:effects (TableNotFound EmitKvSpan)
@@ -1694,9 +1659,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (perform TableNotFound)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-nth-span nch (- rel-idx 16) k))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-nth-span nch (- rel-idx 16) k)]))))
 
 (define-fn (table-chunk-scan-range-offset-span-untracked [ch : (Ref TableChunk)]
                                                          [rel-idx : u64]
@@ -1714,9 +1678,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (perform TableNotFound)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-scan-range-offset-span-untracked nch (- rel-idx 16) lo hi offset limit))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-scan-range-offset-span-untracked nch (- rel-idx 16) lo hi offset limit)]))))
 
 (define-fn (table-chunk-scan-range-offset-desc-span-untracked [ch : (Ref TableChunk)]
                                                               [rel-idx : u64]
@@ -1734,9 +1697,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (perform TableNotFound)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-scan-range-offset-desc-span-untracked nch (- rel-idx 16) lo hi offset limit))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-scan-range-offset-desc-span-untracked nch (- rel-idx 16) lo hi offset limit)]))))
 
 (define-fn (table-chunk-range-edge-span-untracked [ch : (Ref TableChunk)]
                                                   [rel-idx : u64]
@@ -1753,9 +1715,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (perform TableNotFound)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-range-edge-span-untracked nch (- rel-idx 16) lo hi want-last))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-range-edge-span-untracked nch (- rel-idx 16) lo hi want-last)]))))
 
 (define-fn (table-chunk-set-tree! [ch : (Mut TableChunk)] [rel-idx : u64]
                                   [tree : (Shared BNode)]) -> Unit
@@ -1766,9 +1727,8 @@
       (let-view #:mut ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (let ([_drop tree]) (void))]
-          [(SomeTableChunk b)
-           (let-view #:mut ([nch (box-deref b)])
-             (table-chunk-set-tree! nch (- rel-idx 16) tree))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-set-tree! nch (- rel-idx 16) tree)]))))
 
 (define-fn (table-chunk-truncate-slot! [ch : (Mut TableChunk)] [rel-idx : u64] [ver : u64]) -> Unit
   (if (< rel-idx 16)
@@ -1778,9 +1738,8 @@
       (let-view #:mut ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (void)]
-          [(SomeTableChunk b)
-           (let-view #:mut ([nch (box-deref b)])
-             (table-chunk-truncate-slot! nch (- rel-idx 16) ver))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-truncate-slot! nch (- rel-idx 16) ver)]))))
 
 ;; Paged variants of TableChunk operations (`LoadBNode` / `RetireBPage` / `StoreBPage`).
 (define-fn (table-chunk-get-untracked-paged [ch : (Ref TableChunk)] [rel-idx : u64] [key : i64]) -> OptBytes
@@ -1794,9 +1753,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (NoBytes)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-get-untracked-paged nch (- rel-idx 16) key))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-get-untracked-paged nch (- rel-idx 16) key)]))))
 
 (define-fn (table-chunk-get-span-untracked-paged [ch : (Ref TableChunk)]
                                                  [rel-idx : u64]
@@ -1811,9 +1769,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (perform TableNotFound)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-get-span-untracked-paged nch (- rel-idx 16) key))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-get-span-untracked-paged nch (- rel-idx 16) key)]))))
 
 (define-fn (table-chunk-get-span-untracked-cow-fast [ch : (Ref TableChunk)]
                                                     [nc : (Ref (NodeCache BNode))]
@@ -1829,9 +1786,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (perform TableNotFound)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-get-span-untracked-cow-fast nch nc (- rel-idx 16) key))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-get-span-untracked-cow-fast nch nc (- rel-idx 16) key)]))))
 
 (define-fn (table-chunk-get-span-paged [ch : (Ref TableChunk)]
                                        [rel-idx : u64]
@@ -1846,9 +1802,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (perform TableNotFound)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-get-span-paged nch (- rel-idx 16) key))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-get-span-paged nch (- rel-idx 16) key)]))))
 
 (define-fn (table-chunk-scan-range-span-untracked-paged [ch : (Ref TableChunk)]
                                                         [rel-idx : u64]
@@ -1864,9 +1819,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (perform TableNotFound)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-scan-range-span-untracked-paged nch (- rel-idx 16) lo hi))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-scan-range-span-untracked-paged nch (- rel-idx 16) lo hi)]))))
 
 (define-fn (table-chunk-scan-range-span-untracked-cow-fast [ch : (Ref TableChunk)]
                                                            [nc : (Ref (NodeCache BNode))]
@@ -1883,9 +1837,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (perform TableNotFound)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-scan-range-span-untracked-cow-fast nch nc (- rel-idx 16) lo hi))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-scan-range-span-untracked-cow-fast nch nc (- rel-idx 16) lo hi)]))))
 
 (define-fn (table-chunk-scan-range-span-untracked-prefetch-paged [ch : (Ref TableChunk)]
                                                                  [rel-idx : u64]
@@ -1901,9 +1854,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (perform TableNotFound)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-scan-range-span-untracked-prefetch-paged nch (- rel-idx 16) lo hi))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-scan-range-span-untracked-prefetch-paged nch (- rel-idx 16) lo hi)]))))
 
 (define-fn (table-chunk-prefetch-key-cached [ch : (Ref TableChunk)]
                                             [rel-idx : u64]
@@ -1917,9 +1869,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (void)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-prefetch-key-cached nch (- rel-idx 16) key))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-prefetch-key-cached nch (- rel-idx 16) key)]))))
 
 (define-fn (table-chunk-scan-range-span-paged [ch : (Ref TableChunk)]
                                               [rel-idx : u64]
@@ -1935,9 +1886,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (perform TableNotFound)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-scan-range-span-paged nch (- rel-idx 16) lo hi))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-scan-range-span-paged nch (- rel-idx 16) lo hi)]))))
 
 (define-fn (table-chunk-range-count-paged [ch : (Ref TableChunk)] [rel-idx : u64]
                                           [lo : i64] [hi : i64]) -> u64
@@ -1951,9 +1901,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (perform TableNotFound)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-range-count-paged nch (- rel-idx 16) lo hi))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-range-count-paged nch (- rel-idx 16) lo hi)]))))
 
 (define-fn (table-chunk-nth-span-paged [ch : (Ref TableChunk)] [rel-idx : u64] [k : u64]) -> bool
   #:effects (TableNotFound EmitKvSpan LoadBNode)
@@ -1966,9 +1915,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (perform TableNotFound)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-nth-span-paged nch (- rel-idx 16) k))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-nth-span-paged nch (- rel-idx 16) k)]))))
 
 (define-fn (table-chunk-scan-range-offset-span-untracked-paged [ch : (Ref TableChunk)]
                                                                [rel-idx : u64]
@@ -1986,9 +1934,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (perform TableNotFound)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-scan-range-offset-span-untracked-paged nch (- rel-idx 16) lo hi offset limit))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-scan-range-offset-span-untracked-paged nch (- rel-idx 16) lo hi offset limit)]))))
 
 (define-fn (table-chunk-scan-range-offset-desc-span-untracked-paged [ch : (Ref TableChunk)]
                                                                     [rel-idx : u64]
@@ -2006,9 +1953,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (perform TableNotFound)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-scan-range-offset-desc-span-untracked-paged nch (- rel-idx 16) lo hi offset limit))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-scan-range-offset-desc-span-untracked-paged nch (- rel-idx 16) lo hi offset limit)]))))
 
 (define-fn (table-chunk-range-edge-span-untracked-paged [ch : (Ref TableChunk)]
                                                         [rel-idx : u64]
@@ -2025,9 +1971,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (perform TableNotFound)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-range-edge-span-untracked-paged nch (- rel-idx 16) lo hi want-last))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-range-edge-span-untracked-paged nch (- rel-idx 16) lo hi want-last)]))))
 
 (define-fn (table-chunk-apply-write-paged! [ch : (Mut TableChunk)]
                                            [rel-idx : u64]
@@ -2048,9 +1993,8 @@
       (let-view #:mut ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (void)]
-          [(SomeTableChunk b)
-           (let-view #:mut ([nch (box-deref b)])
-             (table-chunk-apply-write-paged! nch (- rel-idx 16) is-del key val ver))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-apply-write-paged! nch (- rel-idx 16) is-del key val ver)]))))
 
 (define-fn (table-chunk-retire-slot-paged! [ch : (Ref TableChunk)] [rel-idx : u64]) -> Unit
   #:effects (LoadBNode RetireBPage)
@@ -2062,9 +2006,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (void)]
-          [(SomeTableChunk b)
-           (let-view ([nch (box-deref b)])
-             (table-chunk-retire-slot-paged! nch (- rel-idx 16)))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-retire-slot-paged! nch (- rel-idx 16))]))))
 
 (define-fn (table-chunk-truncate-slot-paged! [ch : (Mut TableChunk)] [rel-idx : u64] [ver : u64]) -> Unit
   #:effects (LoadBNode RetireBPage)
@@ -2077,9 +2020,8 @@
       (let-view #:mut ([nx (field ch next)])
         (match nx
           [(NoTableChunk) (void)]
-          [(SomeTableChunk b)
-           (let-view #:mut ([nch (box-deref b)])
-             (table-chunk-truncate-slot-paged! nch (- rel-idx 16) ver))]))))
+          [(SomeTableChunk (box nch))
+           (table-chunk-truncate-slot-paged! nch (- rel-idx 16) ver)]))))
 
 ;; Flush every dirty B+Tree node in `ch` to CoW pages, replacing each active slot's tree
 ;; with its dehydrated `BOnDisk` root (or `btree-empty-with-ver` when count==0 && pid==0),
@@ -2132,35 +2074,20 @@
   (let-view #:mut ([nx (field ch next)])
     (match nx
       [(NoTableChunk) (void)]
-      [(SomeTableChunk b)
-       (let-view #:mut ([nch (box-deref b)])
-         (table-chunk-flush-cow! nch cp alloc new-txid cat-tables))])))
+      [(SomeTableChunk (box nch))
+       (table-chunk-flush-cow! nch cp alloc new-txid cat-tables)])))
 
 ;; ============================================================================
 ;; Unbounded IndexChunk Helpers (MVCC CoW `kbtree` Secondary Indexes)
 ;; ============================================================================
-
-(define-fn (index-slot-clone [s : (Ref IndexSlot)]) -> IndexSlot
-  (with-view ([nm (field s name)]
-              [sq (field s sql)]
-              [tr (field s tree)])
-    (IndexSlot (field s active)
-               (field s index-id)
-               (field s index-epoch)
-               (field s table-id)
-               (field s flags)
-               (bytes-clone nm)
-               (bytes-clone sq)
-               (shared-clone tr))))
 
 (define-fn (index-chunk-clone [src : (Ref IndexChunk)]) -> IndexChunk
   (let ([next-cloned
          (let-view ([nx (field src next)])
            (match nx
              [(NoIndexChunk) (NoIndexChunk)]
-             [(SomeIndexChunk b)
-              (let-view ([nch (box-deref b)])
-                (SomeIndexChunk (box-new (index-chunk-clone nch))))]))])
+             [(SomeIndexChunk (box nch))
+              (SomeIndexChunk (box-new (index-chunk-clone nch)))]))])
     (let ([dst (IndexChunk (empty-index-slots-16) next-cloned)])
       (with-view ([src-sl src -> (field slots) array-slice])
         (let-view #:mut ([dst-arr (field dst slots)])
@@ -2192,9 +2119,8 @@
         (let-view ([nx (field ch next)])
           (match nx
             [(NoIndexChunk) -1]
-            [(SomeIndexChunk b)
-             (let-view ([nch (box-deref b)])
-               (index-chunk-find-by-name nch name (+ base-id 16)))])))))
+            [(SomeIndexChunk (box nch))
+             (index-chunk-find-by-name nch name (+ base-id 16))])))))
 
 (define-fn (index-chunk-find-free [ch : (Ref IndexChunk)] [base-id : u64]) -> u64
   (let ([local
@@ -2211,9 +2137,8 @@
         (let-view ([nx (field ch next)])
           (match nx
             [(NoIndexChunk) (+ base-id 16)]
-            [(SomeIndexChunk b)
-             (let-view ([nch (box-deref b)])
-               (index-chunk-find-free nch (+ base-id 16)))])))))
+            [(SomeIndexChunk (box nch))
+             (index-chunk-find-free nch (+ base-id 16))])))))
 
 (define-fn (index-chunk-active? [ch : (Ref IndexChunk)] [rel-idx : u64]) -> bool
   (if (< rel-idx 16)
@@ -2222,9 +2147,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) #f]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-active? nch (- rel-idx 16)))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-active? nch (- rel-idx 16))]))))
 
 (define-fn (index-chunk-epoch [ch : (Ref IndexChunk)] [rel-idx : u64]) -> u64
   (if (< rel-idx 16)
@@ -2235,9 +2159,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) 0]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-epoch nch (- rel-idx 16)))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-epoch nch (- rel-idx 16))]))))
 
 (define-fn (index-chunk-table-id [ch : (Ref IndexChunk)] [rel-idx : u64]) -> i32
   (if (< rel-idx 16)
@@ -2248,9 +2171,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) -1]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-table-id nch (- rel-idx 16)))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-table-id nch (- rel-idx 16))]))))
 
 (define-fn (index-chunk-flags [ch : (Ref IndexChunk)] [rel-idx : u64]) -> u8
   (if (< rel-idx 16)
@@ -2261,9 +2183,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (trunc u8 0)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-flags nch (- rel-idx 16)))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-flags nch (- rel-idx 16))]))))
 
 (define-fn (index-chunk-find-clustered-for-table [ch : (Ref IndexChunk)] [table-id : u32]) -> i32
   (let ([hit (with-view ([is ch -> (field slots) array-slice])
@@ -2284,9 +2205,8 @@
         (let-view ([nx (field ch next)])
           (match nx
             [(NoIndexChunk) -1]
-            [(SomeIndexChunk b)
-             (let-view ([nch (box-deref b)])
-               (index-chunk-find-clustered-for-table nch table-id))])))))
+            [(SomeIndexChunk (box nch))
+             (index-chunk-find-clustered-for-table nch table-id)])))))
 
 (define-fn (index-chunk-get-name [ch : (Ref IndexChunk)] [rel-idx : u64]) -> OptBytes
   (if (< rel-idx 16)
@@ -2298,9 +2218,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (NoBytes)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-get-name nch (- rel-idx 16)))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-get-name nch (- rel-idx 16))]))))
 
 (define-fn (index-chunk-get-sql [ch : (Ref IndexChunk)] [rel-idx : u64]) -> OptBytes
   (if (< rel-idx 16)
@@ -2312,9 +2231,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (NoBytes)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-get-sql nch (- rel-idx 16)))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-get-sql nch (- rel-idx 16))]))))
 
 (define-fn (index-chunk-slot-bound [ch : (Ref IndexChunk)] [base-id : u64]) -> u64
   (let ([local-max
@@ -2328,9 +2246,8 @@
            (let-view ([nx (field ch next)])
              (match nx
                [(NoIndexChunk) 0]
-               [(SomeIndexChunk b)
-                (let-view ([nch (box-deref b)])
-                  (index-chunk-slot-bound nch (+ base-id 16)))]))])
+               [(SomeIndexChunk (box nch))
+                (index-chunk-slot-bound nch (+ base-id 16))]))])
       (if (> rest-max local-max) rest-max local-max))))
 
 (define-fn (index-chunk-collect-for-table! [ch : (Ref IndexChunk)] [table-id : u32]
@@ -2345,9 +2262,8 @@
   (let-view ([nx (field ch next)])
     (match nx
       [(NoIndexChunk) (void)]
-      [(SomeIndexChunk b)
-       (let-view ([nch (box-deref b)])
-         (index-chunk-collect-for-table! nch table-id out))])))
+      [(SomeIndexChunk (box nch))
+       (index-chunk-collect-for-table! nch table-id out)])))
 
 (define-fn (index-chunk-lookup-info [ch : (Ref IndexChunk)] [rel-idx : u64]) -> OptIndexInfo
   (if (< rel-idx 16)
@@ -2359,9 +2275,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (NoIndexInfo)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-lookup-info nch (- rel-idx 16)))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-lookup-info nch (- rel-idx 16))]))))
 
 (define-fn (index-chunk-scan-range-untracked [ch : (Ref IndexChunk)]
                                              [rel-idx : u64]
@@ -2379,9 +2294,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-scan-range-untracked nch (- rel-idx 16) lo hi))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-scan-range-untracked nch (- rel-idx 16) lo hi)]))))
 
 (define-fn (index-chunk-scan-range-span-untracked [ch : (Ref IndexChunk)]
                                                   [rel-idx : u64]
@@ -2397,9 +2311,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-scan-range-span-untracked nch (- rel-idx 16) lo hi))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-scan-range-span-untracked nch (- rel-idx 16) lo hi)]))))
 
 (define-fn (index-chunk-first-in-range [ch : (Ref IndexChunk)]
                                        [rel-idx : u64]
@@ -2415,9 +2328,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-first-in-range nch (- rel-idx 16) lo hi))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-first-in-range nch (- rel-idx 16) lo hi)]))))
 
 ;; Structure check of index slot `rel-idx`'s tree (`kbtree-verify-invariants-paged`).
 (define-fn (index-chunk-verify-paged [ch : (Ref IndexChunk)] [rel-idx : u64]) -> bool
@@ -2431,9 +2343,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-verify-paged nch (- rel-idx 16)))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-verify-paged nch (- rel-idx 16))]))))
 
 (define-fn (index-chunk-count [ch : (Ref IndexChunk)] [rel-idx : u64]) -> u64
   #:effects (TableNotFound)
@@ -2446,9 +2357,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-count nch (- rel-idx 16)))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-count nch (- rel-idx 16))]))))
 
 (define-fn (index-chunk-range-count [ch : (Ref IndexChunk)]
                                     [rel-idx : u64]
@@ -2464,9 +2374,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-range-count nch (- rel-idx 16) lo hi))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-range-count nch (- rel-idx 16) lo hi)]))))
 
 (define-fn (index-chunk-scan-range-offset-span [ch : (Ref IndexChunk)]
                                                [rel-idx : u64]
@@ -2484,9 +2393,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-scan-range-offset-span nch (- rel-idx 16) lo hi offset limit))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-scan-range-offset-span nch (- rel-idx 16) lo hi offset limit)]))))
 
 (define-fn (index-chunk-scan-range-offset-desc-span [ch : (Ref IndexChunk)]
                                                     [rel-idx : u64]
@@ -2504,9 +2412,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-scan-range-offset-desc-span nch (- rel-idx 16) lo hi offset limit))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-scan-range-offset-desc-span nch (- rel-idx 16) lo hi offset limit)]))))
 
 (define-fn (index-chunk-range-edge-span [ch : (Ref IndexChunk)]
                                         [rel-idx : u64]
@@ -2523,9 +2430,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-range-edge-span nch (- rel-idx 16) lo hi want-last))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-range-edge-span nch (- rel-idx 16) lo hi want-last)]))))
 
 (define-fn (index-chunk-get-span-untracked [ch : (Ref IndexChunk)]
                                            [rel-idx : u64]
@@ -2540,9 +2446,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-get-span-untracked nch (- rel-idx 16) key))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-get-span-untracked nch (- rel-idx 16) key)]))))
 
 (define-fn (index-chunk-scan-kv-span-untracked [ch : (Ref IndexChunk)]
                                                [rel-idx : u64]
@@ -2558,9 +2463,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-scan-kv-span-untracked nch (- rel-idx 16) lo hi))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-scan-kv-span-untracked nch (- rel-idx 16) lo hi)]))))
 
 (define-fn (index-chunk-scan-all-kv-span-untracked [ch : (Ref IndexChunk)]
                                                    [rel-idx : u64]) -> Unit
@@ -2574,9 +2478,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-scan-all-kv-span-untracked nch (- rel-idx 16)))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-scan-all-kv-span-untracked nch (- rel-idx 16))]))))
 
 (define-fn (index-chunk-scan-kv-offset-span [ch : (Ref IndexChunk)]
                                             [rel-idx : u64]
@@ -2594,9 +2497,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-scan-kv-offset-span nch (- rel-idx 16) lo hi offset limit))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-scan-kv-offset-span nch (- rel-idx 16) lo hi offset limit)]))))
 
 (define-fn (index-chunk-scan-kv-offset-desc-span [ch : (Ref IndexChunk)]
                                                  [rel-idx : u64]
@@ -2614,9 +2516,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-scan-kv-offset-desc-span nch (- rel-idx 16) lo hi offset limit))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-scan-kv-offset-desc-span nch (- rel-idx 16) lo hi offset limit)]))))
 
 (define-fn (index-chunk-scan-all-kv-offset-span [ch : (Ref IndexChunk)]
                                                 [rel-idx : u64]
@@ -2632,9 +2533,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-scan-all-kv-offset-span nch (- rel-idx 16) offset limit))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-scan-all-kv-offset-span nch (- rel-idx 16) offset limit)]))))
 
 (define-fn (index-chunk-scan-all-kv-offset-desc-span [ch : (Ref IndexChunk)]
                                                      [rel-idx : u64]
@@ -2650,9 +2550,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-scan-all-kv-offset-desc-span nch (- rel-idx 16) offset limit))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-scan-all-kv-offset-desc-span nch (- rel-idx 16) offset limit)]))))
 
 (define-fn (index-chunk-range-edge-kv-span [ch : (Ref IndexChunk)]
                                            [rel-idx : u64]
@@ -2669,9 +2568,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-range-edge-kv-span nch (- rel-idx 16) lo hi want-last))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-range-edge-kv-span nch (- rel-idx 16) lo hi want-last)]))))
 
 (define-fn (index-chunk-all-edge-kv-span [ch : (Ref IndexChunk)]
                                          [rel-idx : u64]
@@ -2686,9 +2584,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-all-edge-kv-span nch (- rel-idx 16) want-last))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-all-edge-kv-span nch (- rel-idx 16) want-last)]))))
 
 ;; Live 16-quantile unbiased harmonic-mean NDV / fanout / skew sampler over a counted KBTree.
 ;; Computes exact multiplicity `m_i` of the leading column at up to 16 evenly spaced quantiles:
@@ -2763,9 +2660,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (IdxSampleStats #f 0 0 100 0)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-sample-stats nch (- rel-idx 16) col0-desc))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-sample-stats nch (- rel-idx 16) col0-desc)]))))
 
 (define-fn (index-chunk-set-slot! [ch : (Mut IndexChunk)] [rel-idx : u64] [slot : IndexSlot]) -> Unit
   (if (< rel-idx 16)
@@ -2781,9 +2677,8 @@
         (let-view #:mut ([nx (field ch next)])
           (match nx
             [(NoIndexChunk) (let ([_drop slot]) (void))]
-            [(SomeIndexChunk b)
-             (let-view #:mut ([nch (box-deref b)])
-               (index-chunk-set-slot! nch (- rel-idx 16) slot))])))))
+            [(SomeIndexChunk (box nch))
+             (index-chunk-set-slot! nch (- rel-idx 16) slot)])))))
 
 (define-fn (index-chunk-clear-slot! [ch : (Mut IndexChunk)]
                                     [rel-idx : u64]
@@ -2799,9 +2694,8 @@
       (let-view #:mut ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) #f]
-          [(SomeIndexChunk b)
-           (let-view #:mut ([nch (box-deref b)])
-             (index-chunk-clear-slot! nch (- rel-idx 16) new-epoch))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-clear-slot! nch (- rel-idx 16) new-epoch)]))))
 
 ;; Deactivate all active indexes belonging to `table-id`, returning count dropped.
 (define-fn (index-chunk-drop-for-table! [ch : (Mut IndexChunk)] [table-id : u32]) -> u32
@@ -2822,9 +2716,8 @@
            (let-view #:mut ([nx (field ch next)])
              (match nx
                [(NoIndexChunk) (trunc u32 0)]
-               [(SomeIndexChunk b)
-                (let-view #:mut ([nch (box-deref b)])
-                  (index-chunk-drop-for-table! nch table-id))]))])
+               [(SomeIndexChunk (box nch))
+                (index-chunk-drop-for-table! nch table-id)]))])
       (+ local-dropped rest-dropped))))
 
 (define-fn (index-chunk-apply-write! [ch : (Mut IndexChunk)]
@@ -2846,9 +2739,8 @@
       (let-view #:mut ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (void)]
-          [(SomeIndexChunk b)
-           (let-view #:mut ([nch (box-deref b)])
-             (index-chunk-apply-write! nch (- rel-idx 16) is-del key rowid val ver))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-apply-write! nch (- rel-idx 16) is-del key rowid val ver)]))))
 
 (define-fn (index-chunk-is-tree-empty? [ch : (Ref IndexChunk)] [rel-idx : u64]) -> bool
   (if (< rel-idx 16)
@@ -2858,9 +2750,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) #f]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-is-tree-empty? nch (- rel-idx 16)))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-is-tree-empty? nch (- rel-idx 16))]))))
 
 ;; Entries in slot `rel-idx`'s tree (0 when inactive).
 (define-fn (index-chunk-tree-count [ch : (Ref IndexChunk)] [rel-idx : u64]) -> u64
@@ -2871,9 +2762,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) 0]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-tree-count nch (- rel-idx 16)))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-tree-count nch (- rel-idx 16))]))))
 
 ;; Replaces slot `rel-idx`'s tree by `kbtree-merge-rebuild-paged` with the sorted writes,
 ;; retiring every page of the old tree.
@@ -2893,9 +2783,8 @@
       (let-view #:mut ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (void)]
-          [(SomeIndexChunk b)
-           (let-view #:mut ([nch (box-deref b)])
-             (index-chunk-rebuild-slot! nch (- rel-idx 16) warena ws wdel est ver))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-rebuild-slot! nch (- rel-idx 16) warena ws wdel est ver)]))))
 
 (define-fn (index-chunk-rebuild-slot-kv! [ch : (Mut IndexChunk)] [rel-idx : u64]
                                          [karena : (Ref Bytes)] [varena : (Ref Bytes)]
@@ -2914,9 +2803,8 @@
       (let-view #:mut ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (void)]
-          [(SomeIndexChunk b)
-           (let-view #:mut ([nch (box-deref b)])
-             (index-chunk-rebuild-slot-kv! nch (- rel-idx 16) karena varena ws wdel est ver))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-rebuild-slot-kv! nch (- rel-idx 16) karena varena ws wdel est ver)]))))
 
 (define-fn (index-chunk-set-tree! [ch : (Mut IndexChunk)] [rel-idx : u64]
                                   [tree : (Shared KBNode)]) -> Unit
@@ -2927,9 +2815,8 @@
       (let-view #:mut ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (let ([_drop tree]) (void))]
-          [(SomeIndexChunk b)
-           (let-view #:mut ([nch (box-deref b)])
-             (index-chunk-set-tree! nch (- rel-idx 16) tree))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-set-tree! nch (- rel-idx 16) tree)]))))
 
 ;; Replace `tree` with `(kbtree-empty-with-ver ver)` on every active index belonging to `table-id`.
 (define-fn (index-chunk-clear-for-table! [ch : (Mut IndexChunk)]
@@ -2945,9 +2832,8 @@
   (let-view #:mut ([nx (field ch next)])
     (match nx
       [(NoIndexChunk) (void)]
-      [(SomeIndexChunk b)
-       (let-view #:mut ([nch (box-deref b)])
-         (index-chunk-clear-for-table! nch table-id ver))])))
+      [(SomeIndexChunk (box nch))
+       (index-chunk-clear-for-table! nch table-id ver)])))
 
 (define-fn (index-chunk-prefetch-range-cached [ch : (Ref IndexChunk)]
                                               [rel-idx : u64]
@@ -2962,9 +2848,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (void)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-prefetch-range-cached nch (- rel-idx 16) lo hi))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-prefetch-range-cached nch (- rel-idx 16) lo hi)]))))
 
 (define-fn (index-chunk-prefetch-key-cached [ch : (Ref IndexChunk)]
                                             [rel-idx : u64]
@@ -2978,9 +2863,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (void)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-prefetch-key-cached nch (- rel-idx 16) key))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-prefetch-key-cached nch (- rel-idx 16) key)]))))
 
 ;; Paged variants of IndexChunk operations (`LoadKBNode` / `RetireKBPage` / `StoreKBPage`).
 (define-fn (index-chunk-scan-range-untracked-paged [ch : (Ref IndexChunk)]
@@ -2999,9 +2883,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-scan-range-untracked-paged nch (- rel-idx 16) lo hi))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-scan-range-untracked-paged nch (- rel-idx 16) lo hi)]))))
 
 (define-fn (index-chunk-scan-range-span-untracked-paged [ch : (Ref IndexChunk)]
                                                         [rel-idx : u64]
@@ -3017,9 +2900,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-scan-range-span-untracked-paged nch (- rel-idx 16) lo hi))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-scan-range-span-untracked-paged nch (- rel-idx 16) lo hi)]))))
 
 (define-fn (index-chunk-scan-range-span-untracked-cow-fast [ch : (Ref IndexChunk)]
                                                            [nc : (Ref (NodeCache KBNode))]
@@ -3036,9 +2918,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-scan-range-span-untracked-cow-fast nch nc (- rel-idx 16) lo hi))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-scan-range-span-untracked-cow-fast nch nc (- rel-idx 16) lo hi)]))))
 
 (define-fn (index-chunk-first-in-range-paged [ch : (Ref IndexChunk)]
                                              [rel-idx : u64]
@@ -3054,9 +2935,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-first-in-range-paged nch (- rel-idx 16) lo hi))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-first-in-range-paged nch (- rel-idx 16) lo hi)]))))
 
 (define-fn (index-chunk-first-in-range-cow-fast [ch : (Ref IndexChunk)]
                                                 [nc : (Ref (NodeCache KBNode))]
@@ -3073,9 +2953,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-first-in-range-cow-fast nch nc (- rel-idx 16) lo hi))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-first-in-range-cow-fast nch nc (- rel-idx 16) lo hi)]))))
 
 (define-fn (index-chunk-scan-key-blocks-paged [ch : (Ref IndexChunk)]
                                               [rel-idx : u64]
@@ -3091,9 +2970,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-scan-key-blocks-paged nch (- rel-idx 16) lo hi))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-scan-key-blocks-paged nch (- rel-idx 16) lo hi)]))))
 
 (define-fn (index-chunk-range-count-paged [ch : (Ref IndexChunk)]
                                           [rel-idx : u64]
@@ -3109,9 +2987,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-range-count-paged nch (- rel-idx 16) lo hi))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-range-count-paged nch (- rel-idx 16) lo hi)]))))
 
 (define-fn (index-chunk-scan-range-offset-span-paged [ch : (Ref IndexChunk)]
                                                      [rel-idx : u64]
@@ -3129,9 +3006,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-scan-range-offset-span-paged nch (- rel-idx 16) lo hi offset limit))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-scan-range-offset-span-paged nch (- rel-idx 16) lo hi offset limit)]))))
 
 (define-fn (index-chunk-scan-range-offset-desc-span-paged [ch : (Ref IndexChunk)]
                                                           [rel-idx : u64]
@@ -3149,9 +3025,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-scan-range-offset-desc-span-paged nch (- rel-idx 16) lo hi offset limit))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-scan-range-offset-desc-span-paged nch (- rel-idx 16) lo hi offset limit)]))))
 
 (define-fn (index-chunk-range-edge-span-paged [ch : (Ref IndexChunk)]
                                               [rel-idx : u64]
@@ -3168,9 +3043,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-range-edge-span-paged nch (- rel-idx 16) lo hi want-last))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-range-edge-span-paged nch (- rel-idx 16) lo hi want-last)]))))
 
 (define-fn (index-chunk-get-span-untracked-paged [ch : (Ref IndexChunk)]
                                                  [rel-idx : u64]
@@ -3185,9 +3059,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-get-span-untracked-paged nch (- rel-idx 16) key))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-get-span-untracked-paged nch (- rel-idx 16) key)]))))
 
 (define-fn (index-chunk-get-span-untracked-cow-fast [ch : (Ref IndexChunk)]
                                                     [nc : (Ref (NodeCache KBNode))]
@@ -3203,9 +3076,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-get-span-untracked-cow-fast nch nc (- rel-idx 16) key))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-get-span-untracked-cow-fast nch nc (- rel-idx 16) key)]))))
 
 (define-fn (index-chunk-scan-kv-span-untracked-paged [ch : (Ref IndexChunk)]
                                                      [rel-idx : u64]
@@ -3221,9 +3093,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-scan-kv-span-untracked-paged nch (- rel-idx 16) lo hi))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-scan-kv-span-untracked-paged nch (- rel-idx 16) lo hi)]))))
 
 (define-fn (index-chunk-scan-kv-span-untracked-cow-fast [ch : (Ref IndexChunk)]
                                                         [nc : (Ref (NodeCache KBNode))]
@@ -3240,9 +3111,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-scan-kv-span-untracked-cow-fast nch nc (- rel-idx 16) lo hi))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-scan-kv-span-untracked-cow-fast nch nc (- rel-idx 16) lo hi)]))))
 
 (define-fn (index-chunk-scan-all-kv-span-untracked-paged [ch : (Ref IndexChunk)]
                                                          [rel-idx : u64]) -> Unit
@@ -3256,9 +3126,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-scan-all-kv-span-untracked-paged nch (- rel-idx 16)))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-scan-all-kv-span-untracked-paged nch (- rel-idx 16))]))))
 
 (define-fn (index-chunk-scan-all-kv-span-untracked-cow-fast [ch : (Ref IndexChunk)]
                                                             [nc : (Ref (NodeCache KBNode))]
@@ -3273,9 +3142,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-scan-all-kv-span-untracked-cow-fast nch nc (- rel-idx 16)))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-scan-all-kv-span-untracked-cow-fast nch nc (- rel-idx 16))]))))
 
 (define-fn (index-chunk-scan-kv-offset-span-paged [ch : (Ref IndexChunk)]
                                                   [rel-idx : u64]
@@ -3293,9 +3161,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-scan-kv-offset-span-paged nch (- rel-idx 16) lo hi offset limit))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-scan-kv-offset-span-paged nch (- rel-idx 16) lo hi offset limit)]))))
 
 (define-fn (index-chunk-scan-kv-offset-desc-span-paged [ch : (Ref IndexChunk)]
                                                        [rel-idx : u64]
@@ -3313,9 +3180,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-scan-kv-offset-desc-span-paged nch (- rel-idx 16) lo hi offset limit))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-scan-kv-offset-desc-span-paged nch (- rel-idx 16) lo hi offset limit)]))))
 
 (define-fn (index-chunk-scan-all-kv-offset-span-paged [ch : (Ref IndexChunk)]
                                                       [rel-idx : u64]
@@ -3331,9 +3197,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-scan-all-kv-offset-span-paged nch (- rel-idx 16) offset limit))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-scan-all-kv-offset-span-paged nch (- rel-idx 16) offset limit)]))))
 
 (define-fn (index-chunk-scan-all-kv-offset-desc-span-paged [ch : (Ref IndexChunk)]
                                                            [rel-idx : u64]
@@ -3349,9 +3214,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-scan-all-kv-offset-desc-span-paged nch (- rel-idx 16) offset limit))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-scan-all-kv-offset-desc-span-paged nch (- rel-idx 16) offset limit)]))))
 
 (define-fn (index-chunk-range-edge-kv-span-paged [ch : (Ref IndexChunk)]
                                                  [rel-idx : u64]
@@ -3368,9 +3232,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-range-edge-kv-span-paged nch (- rel-idx 16) lo hi want-last))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-range-edge-kv-span-paged nch (- rel-idx 16) lo hi want-last)]))))
 
 (define-fn (index-chunk-all-edge-kv-span-paged [ch : (Ref IndexChunk)]
                                                [rel-idx : u64]
@@ -3385,9 +3248,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (perform TableNotFound)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-all-edge-kv-span-paged nch (- rel-idx 16) want-last))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-all-edge-kv-span-paged nch (- rel-idx 16) want-last)]))))
 
 ;; Paged live 16-quantile unbiased harmonic-mean NDV / fanout / skew sampler over a counted KBTree.
 (define-fn (kbtree-sample-stats-paged [root : (Ref (Shared KBNode))] [col0-desc : bool]) -> IdxSampleStats
@@ -3462,9 +3324,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (IdxSampleStats #f 0 0 100 0)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-sample-stats-paged nch (- rel-idx 16) col0-desc))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-sample-stats-paged nch (- rel-idx 16) col0-desc)]))))
 
 (define-fn (index-chunk-apply-write-paged! [ch : (Mut IndexChunk)]
                                            [rel-idx : u64]
@@ -3486,9 +3347,8 @@
       (let-view #:mut ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (void)]
-          [(SomeIndexChunk b)
-           (let-view #:mut ([nch (box-deref b)])
-             (index-chunk-apply-write-paged! nch (- rel-idx 16) is-del key rowid val ver))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-apply-write-paged! nch (- rel-idx 16) is-del key rowid val ver)]))))
 
 (define-fn (index-chunk-retire-slot-paged! [ch : (Ref IndexChunk)] [rel-idx : u64]) -> Unit
   #:effects (LoadKBNode RetireKBPage)
@@ -3500,9 +3360,8 @@
       (let-view ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) (void)]
-          [(SomeIndexChunk b)
-           (let-view ([nch (box-deref b)])
-             (index-chunk-retire-slot-paged! nch (- rel-idx 16)))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-retire-slot-paged! nch (- rel-idx 16))]))))
 
 (define-fn (index-chunk-clear-slot-paged! [ch : (Mut IndexChunk)]
                                           [rel-idx : u64]
@@ -3521,9 +3380,8 @@
       (let-view #:mut ([nx (field ch next)])
         (match nx
           [(NoIndexChunk) #f]
-          [(SomeIndexChunk b)
-           (let-view #:mut ([nch (box-deref b)])
-             (index-chunk-clear-slot-paged! nch (- rel-idx 16) new-epoch))]))))
+          [(SomeIndexChunk (box nch))
+           (index-chunk-clear-slot-paged! nch (- rel-idx 16) new-epoch)]))))
 
 (define-fn (index-chunk-drop-for-table-paged! [ch : (Mut IndexChunk)] [table-id : u32]) -> u32
   #:effects (LoadKBNode RetireKBPage)
@@ -3547,9 +3405,8 @@
            (let-view #:mut ([nx (field ch next)])
              (match nx
                [(NoIndexChunk) (trunc u32 0)]
-               [(SomeIndexChunk b)
-                (let-view #:mut ([nch (box-deref b)])
-                  (index-chunk-drop-for-table-paged! nch table-id))]))])
+               [(SomeIndexChunk (box nch))
+                (index-chunk-drop-for-table-paged! nch table-id)]))])
       (+ local-dropped rest-dropped))))
 
 (define-fn (index-chunk-clear-for-table-paged! [ch : (Mut IndexChunk)]
@@ -3568,9 +3425,8 @@
   (let-view #:mut ([nx (field ch next)])
     (match nx
       [(NoIndexChunk) (void)]
-      [(SomeIndexChunk b)
-       (let-view #:mut ([nch (box-deref b)])
-         (index-chunk-clear-for-table-paged! nch table-id ver))])))
+      [(SomeIndexChunk (box nch))
+       (index-chunk-clear-for-table-paged! nch table-id ver)])))
 
 ;; Flush every dirty KB+Tree node in `ch` to CoW pages, replacing each active slot's tree
 ;; with its dehydrated `KBOnDisk` root (or `kbtree-empty-with-ver` when count==0 && pid==0),
@@ -3625,9 +3481,8 @@
   (let-view #:mut ([nx (field ch next)])
     (match nx
       [(NoIndexChunk) (void)]
-      [(SomeIndexChunk b)
-       (let-view #:mut ([nch (box-deref b)])
-         (index-chunk-flush-cow! nch cp alloc new-txid cat-indexes))])))
+      [(SomeIndexChunk (box nch))
+       (index-chunk-flush-cow! nch cp alloc new-txid cat-indexes)])))
 
 ;; ============================================================================
 ;; DbRoot Operations (Tables & Secondary Indexes)
@@ -6297,9 +6152,8 @@
          (let-view ([nx (field src next)])
            (match nx
              [(NoTableChunk) (NoTableChunk)]
-             [(SomeTableChunk b)
-              (let-view ([nch (box-deref b)])
-                (SomeTableChunk (box-new (table-chunk-compact-cow nch cp))))]))])
+             [(SomeTableChunk (box nch))
+              (SomeTableChunk (box-new (table-chunk-compact-cow nch cp)))]))])
     (let ([dst (TableChunk (empty-table-slots-16) next-compacted)])
       (with-view ([src-sl src -> (field slots) array-slice])
         (let-view #:mut ([dst-arr (field dst slots)])
@@ -6329,9 +6183,8 @@
          (let-view ([nx (field src next)])
            (match nx
              [(NoIndexChunk) (NoIndexChunk)]
-             [(SomeIndexChunk b)
-              (let-view ([nch (box-deref b)])
-                (SomeIndexChunk (box-new (index-chunk-compact-cow nch cp))))]))])
+             [(SomeIndexChunk (box nch))
+              (SomeIndexChunk (box-new (index-chunk-compact-cow nch cp)))]))])
     (let ([dst (IndexChunk (empty-index-slots-16) next-compacted)])
       (with-view ([src-sl src -> (field slots) array-slice])
         (let-view #:mut ([dst-arr (field dst slots)])
@@ -9017,23 +8870,6 @@
                     res)))))))
 
 ;; ============================================================================
-;; Entry Clone & WAL Batch Helpers
-;; ============================================================================
-
-(define-fn (write-entry-clone [e : (Ref WriteEntry)]) -> WriteEntry
-  (WriteEntry (field e active)
-              (field e table-id)
-              (field e table-epoch)
-              (field e is-delete)
-              (field e key)
-              (let-view ([v (field e val)]) (bytes-clone v))
-              (field e prev-idx)
-              (field e repl-op)
-              (field e repl-seq)
-              (field e repl-skey)
-              (let-view ([pk (field e old-pk)]) (bytes-clone pk))))
-
-;; ============================================================================
 ;; Transaction Lifecycle, O(1) Write-Log, Rollback & Tracked Read-Sets
 ;; ============================================================================
 
@@ -9479,18 +9315,6 @@
                 (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b)))])
     (void)))
 
-(define-fn (ddl-op-clone [op : (Ref TxDdlOp)]) -> TxDdlOp
-  (with-view ([nm (field op name)]
-              [bl (field op blob)]
-              [tr (field op initial)])
-    (TxDdlOp (field op kind)
-             (field op slot-id)
-             (field op table-id)
-             (field op flags)
-             (bytes-clone nm)
-             (bytes-clone bl)
-             (kopt-node-clone tr))))
-
 (define-fn (ddl-index-tree [op : (Ref TxDdlOp)]) -> (Shared KBNode)
   (let-view ([tr (field op initial)])
     (match tr
@@ -9499,7 +9323,7 @@
 
 (define-fn (ddl-ops-get [ops : (Ref (Vec TxDdlOp))] [idx : u64]) -> TxDdlOp
   (if-let ([(Some op) (vec-get ops idx)])
-    (ddl-op-clone op)
+    (tx-ddl-op-clone op)
     (TxDdlOp (trunc u8 0) (trunc u32 0) (trunc u32 0) (trunc u8 0) (bytes-empty) (bytes-empty) (KNoNode))))
 
 (define-fn (ddl-ops-uses-slot? [ops : (Ref (Vec TxDdlOp))]

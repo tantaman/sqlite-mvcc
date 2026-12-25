@@ -884,12 +884,6 @@
   [doc-len : u32]
   [terms   : (HashMap Bytes FtsTermAcc)])
 
-(define-fn (fts-bytes-hash [b : (Ref Bytes)]) -> u64 #:inline always
-  (bytes-hash64 b))
-
-(define-fn (fts-bytes-eq [a : (Ref Bytes)] [b : (Ref Bytes)]) -> bool #:inline always
-  (bytes-eq a b))
-
 (define-fn (fts-doc-builder-new [stemmer : u8]) -> FtsDocBuilder
   (FtsDocBuilder stemmer 0 (hashmap-new #:types (Bytes FtsTermAcc))))
 
@@ -899,7 +893,7 @@
     (set-field! b doc-len (+ (field b doc-len) 1)))
   (with-view #:mut ([m (field b terms)])
     (let ([updated
-           (if-let ([(Some acc) (hashmap-get-mut m tok fts-bytes-hash fts-bytes-eq)])
+           (if-let ([(Some acc) (hashmap-get-mut m tok bytes-hash bytes-eq?)])
              (begin
                (when (< (field acc tf) #xFFFF)
                  (set-field! acc tf (+ (field acc tf) 1)))
@@ -907,7 +901,7 @@
                #t)
              #f)])
       (unless updated
-        (let ([_prev (hashmap-insert! m tok (FtsTermAcc 1 bit) fts-bytes-hash fts-bytes-eq)])
+        (let ([_prev (hashmap-insert! m tok (FtsTermAcc 1 bit) bytes-hash bytes-eq?)])
           (void))))))
 
 (define-fn (fts-doc-builder-add-col! [b : (Mut FtsDocBuilder)] [col-idx : u8]

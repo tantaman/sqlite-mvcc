@@ -74,7 +74,7 @@ should_route_test_to_bedrockc() {
       --state=*)
         use_bedrockc=0
         ;;
-      --filter|--extra-c|--sanitize|--rlimit|--target|--march|--cpu|--opt|-O|--jobs|-j|--unknown|--step-limit|--max-specializations)
+      --filter|--extra-c|--sanitize|--rlimit|--target|--march|--cpu|--opt|-O|--jobs|-j|--unknown|--step-limit|--max-specializations|--seeds|--fuzz|--corpus-dir|--replay)
         skip_next=1
         ;;
       -*)

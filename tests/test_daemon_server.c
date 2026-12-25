@@ -30,6 +30,7 @@
 
 #include "../daemon/core.h"
 #include "../daemon/http_server.h"
+#include "http_client.h"
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -37,6 +38,7 @@
 #include <inttypes.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -62,214 +64,6 @@ static int g_fail = 0;
         fprintf(stderr, "  [FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg)); \
     } \
 } while (0)
-
-/* =========================================================================
- * Minimal HTTP/1.1 Client Helper (TCP & Unix, Keep-Alive & Fresh Sockets)
- * ========================================================================= */
-
-typedef struct HttpResp {
-    int   status;
-    char *headers;
-    char *body;
-    size_t body_len;
-} HttpResp;
-
-static void http_resp_free(HttpResp *r) {
-    if (!r) return;
-    free(r->headers);
-    free(r->body);
-    memset(r, 0, sizeof(*r));
-}
-
-static int connect_tcp(uint16_t port) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    struct sockaddr_in sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons(port);
-    inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
-    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
-        close(fd);
-        return -1;
-    }
-    /* Headers and body go out in separate writes: without this, Linux stalls every keep-alive
-     * request for ~40 ms (Nagle waiting on a delayed ACK). */
-    int one = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    return fd;
-}
-
-static int connect_unix(const char *path) {
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    struct sockaddr_un sun;
-    memset(&sun, 0, sizeof(sun));
-    sun.sun_family = AF_UNIX;
-    snprintf(sun.sun_path, sizeof(sun.sun_path), "%s", path);
-    if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) != 0) {
-        close(fd);
-        return -1;
-    }
-    return fd;
-}
-
-static bool write_all(int fd, const void *buf, size_t n) {
-    const uint8_t *p = (const uint8_t *)buf;
-    size_t sent = 0;
-    while (sent < n) {
-        ssize_t w = write(fd, p + sent, n - sent);
-        if (w > 0) { sent += (size_t)w; continue; }
-        if (w < 0 && errno == EINTR) continue;
-        return false;
-    }
-    return true;
-}
-
-static int read_http_response(int fd, HttpResp *out) {
-    memset(out, 0, sizeof(*out));
-    size_t cap = 4096, len = 0;
-    char *buf = (char *)malloc(cap);
-    if (!buf) return -1;
-    buf[0] = '\0';
-
-    char *hdr_end = NULL;
-    size_t content_len = 0;
-    bool have_cl = false;
-
-    for (;;) {
-        if (!hdr_end) {
-            hdr_end = strstr(buf, "\r\n\r\n");
-            if (hdr_end) {
-                size_t hlen = (size_t)(hdr_end - buf);
-                out->headers = (char *)malloc(hlen + 1);
-                memcpy(out->headers, buf, hlen);
-                out->headers[hlen] = '\0';
-                /* Parse status code */
-                const char *sp = strchr(out->headers, ' ');
-                out->status = sp ? atoi(sp + 1) : 0;
-                /* Parse Content-Length */
-                const char *cl = strstr(out->headers, "Content-Length:");
-                if (!cl) cl = strstr(out->headers, "content-length:");
-                if (cl) {
-                    content_len = (size_t)strtoull(cl + 15, NULL, 10);
-                    have_cl = true;
-                }
-                size_t body_start = hlen + 4;
-                if (have_cl && len >= body_start + content_len) {
-                    out->body = (char *)malloc(content_len + 1);
-                    memcpy(out->body, buf + body_start, content_len);
-                    out->body[content_len] = '\0';
-                    out->body_len = content_len;
-                    free(buf);
-                    return 0;
-                }
-            }
-        } else if (have_cl) {
-            size_t body_start = (size_t)(hdr_end - buf) + 4;
-            if (len >= body_start + content_len) {
-                out->body = (char *)malloc(content_len + 1);
-                memcpy(out->body, buf + body_start, content_len);
-                out->body[content_len] = '\0';
-                out->body_len = content_len;
-                free(buf);
-                return 0;
-            }
-        }
-
-        if (len + 4096 >= cap) {
-            cap *= 2;
-            char *nb = (char *)realloc(buf, cap);
-            if (!nb) { free(buf); return -1; }
-            if (hdr_end) hdr_end = nb + (hdr_end - buf);
-            buf = nb;
-        }
-        ssize_t r = read(fd, buf + len, cap - len - 1);
-        if (r > 0) {
-            len += (size_t)r;
-            buf[len] = '\0';
-            continue;
-        }
-        if (r < 0 && errno == EINTR) continue;
-        /* EOF */
-        if (hdr_end) {
-            size_t body_start = (size_t)(hdr_end - buf) + 4;
-            size_t blen = len > body_start ? len - body_start : 0;
-            out->body = (char *)malloc(blen + 1);
-            memcpy(out->body, buf + body_start, blen);
-            out->body[blen] = '\0';
-            out->body_len = blen;
-            free(buf);
-            return 0;
-        }
-        free(buf);
-        return -1;
-    }
-}
-
-static int http_req_fd(int fd, const char *method, const char *path,
-                       const char *bearer, const char *body, bool keep_alive,
-                       HttpResp *out) {
-    memset(out, 0, sizeof(*out));
-    size_t blen = body ? strlen(body) : 0;
-    char req_hdr[2048];
-    int hlen = snprintf(req_hdr, sizeof(req_hdr),
-        "%s %s HTTP/1.1\r\n"
-        "Host: 127.0.0.1\r\n"
-        "%s%s%s"
-        "Content-Type: application/json\r\n"
-        "Content-Length: %zu\r\n"
-        "Connection: %s\r\n"
-        "\r\n",
-        method, path,
-        bearer ? "Authorization: Bearer " : "",
-        bearer ? bearer : "",
-        bearer ? "\r\n" : "",
-        blen,
-        keep_alive ? "keep-alive" : "close");
-    if (hlen < 0) return -1;
-    if (!write_all(fd, req_hdr, (size_t)hlen)) return -1;
-    if (blen > 0 && !write_all(fd, body, blen)) return -1;
-    return read_http_response(fd, out);
-}
-
-static int http_req(uint16_t port, const char *method, const char *path,
-                    const char *bearer, const char *body, HttpResp *out) {
-    memset(out, 0, sizeof(*out));
-    int fd = connect_tcp(port);
-    if (fd < 0) return -1;
-    int rc = http_req_fd(fd, method, path, bearer, body, false, out);
-    close(fd);
-    return rc;
-}
-
-static int http_req_unix(const char *sock_path, const char *method, const char *path,
-                         const char *bearer, const char *body, HttpResp *out) {
-    memset(out, 0, sizeof(*out));
-    int fd = connect_unix(sock_path);
-    if (fd < 0) return -1;
-    int rc = http_req_fd(fd, method, path, bearer, body, false, out);
-    close(fd);
-    return rc;
-}
-
-/* Extract JSON string field `"key":"value"` from response body */
-static bool extract_json_str_field(const char *json, const char *key,
-                                   char *out, size_t cap) {
-    if (!json || !key) return false;
-    char pat[128];
-    snprintf(pat, sizeof(pat), "\"%s\":\"", key);
-    const char *p = strstr(json, pat);
-    if (!p) return false;
-    p += strlen(pat);
-    const char *q = strchr(p, '"');
-    if (!q) return false;
-    size_t len = (size_t)(q - p);
-    if (len >= cap) return false;
-    memcpy(out, p, len);
-    out[len] = '\0';
-    return true;
-}
 
 /* Extract first `"type":"integer","value":"<num>"` from response body */
 static bool extract_first_tagged_i64(const char *json, int64_t *out) {
@@ -390,9 +184,12 @@ static void test_auth_and_security(void) {
         {"tok-admin-333", "PROMOTE BRANCH b1 TO main FORCE", 200},
         {"tok-admin-333", "DROP BRANCH b1", 200},
         {"tok-admin-333", "DROP SNAPSHOT s1", 200},
-        /* Authorizer hardening: ANALYZE, database_list, RW pragma allowlist, compound SQL DSQL_AUTH */
+        /* Authorizer hardening: ANALYZE, REINDEX, database_list, RW pragma allowlist, compound SQL DSQL_AUTH */
         {"tok-ro-111",    "ANALYZE", 403},
         {"tok-rw-222",    "ANALYZE", 200},
+        {"tok-ro-111",    "REINDEX", 403},
+        {"tok-rw-222",    "REINDEX", 200},
+        {"tok-ro-111",    "SELECT 1; REINDEX", 403},
         {"tok-ro-111",    "PRAGMA database_list", 403},
         {"tok-rw-222",    "PRAGMA database_list", 403},
         {"tok-admin-333", "PRAGMA database_list", 200},
@@ -1407,8 +1204,18 @@ static void test_disconnects_backpressure_and_limits(void) {
 
         /* max_conns = 3 saturation -> 4th simultaneous connection gets 503 */
         int held[3];
-        for (int i = 0; i < 3; i++) held[i] = connect_tcp(port);
-        usleep(30 * 1000); /* allow acceptor to accept all 3 */
+        for (int i = 0; i < 3; i++) {
+            /* The server may still count the connection of an earlier request.
+             * Then it answers one of these with 503 at once, so open it again. */
+            for (int tries = 0; tries < 100; tries++) {
+                held[i] = connect_tcp(port);
+                struct pollfd pfd = { .fd = held[i], .events = POLLIN };
+                if (held[i] < 0 || poll(&pfd, 1, 30) == 0) break;
+                close(held[i]);
+                held[i] = -1;
+            }
+            CHECK(held[i] >= 0, "hold a connection within max_conns");
+        }
         int extra = connect_tcp(port);
         if (extra >= 0) {
             CHECK(read_http_response(extra, &r) == 0 && r.status == 503,
@@ -2355,6 +2162,180 @@ static void test_multitenant_hazards(void) {
     rmdir(dir);
 }
 
+typedef struct FullSyncWorkerCtx {
+    uint16_t    port;
+    int         id;
+    int         iters;
+    _Atomic int *ok_commits;
+    _Atomic int *errs;
+} FullSyncWorkerCtx;
+
+static void *full_sync_worker_fn(void *arg) {
+    FullSyncWorkerCtx *ctx = (FullSyncWorkerCtx *)arg;
+    int fd = connect_tcp(ctx->port);
+    if (fd < 0) {
+        atomic_fetch_add(ctx->errs, 1);
+        return NULL;
+    }
+    for (int i = 0; i < ctx->iters; i++) {
+        char req1[256], hdr[256], baton[128];
+        int key = ctx->id + 1;
+        snprintf(req1, sizeof(req1),
+                 "{\"requests\":[{\"type\":\"begin\",\"mode\":\"read_write\"},"
+                 "{\"type\":\"execute\",\"stmt\":{\"sql\":\"SELECT v FROM fs WHERE id = %d\"}}]}",
+                 key);
+        int hlen = snprintf(hdr, sizeof(hdr),
+                            "POST /v1/dbs/default/pipeline HTTP/1.1\r\nHost: localhost\r\n"
+                            "Connection: keep-alive\r\nContent-Type: application/json\r\n"
+                            "Content-Length: %zu\r\n\r\n", strlen(req1));
+        HttpResp r;
+        if (!write_all(fd, hdr, (size_t)hlen) || !write_all(fd, req1, strlen(req1)) ||
+            read_http_response(fd, &r) != 0 || r.status != 200 ||
+            !extract_json_str_field(r.body, "baton", baton, sizeof(baton))) {
+            http_resp_free(&r);
+            atomic_fetch_add(ctx->errs, 1);
+            break;
+        }
+        http_resp_free(&r);
+
+        char req2[384];
+        snprintf(req2, sizeof(req2),
+                 "{\"baton\":\"%s\",\"requests\":[{\"type\":\"execute\",\"stmt\":"
+                 "{\"sql\":\"UPDATE fs SET v = v + 1 WHERE id = %d\"}},{\"type\":\"commit\"}]}",
+                 baton, key);
+        hlen = snprintf(hdr, sizeof(hdr),
+                        "POST /v1/dbs/default/pipeline HTTP/1.1\r\nHost: localhost\r\n"
+                        "Connection: keep-alive\r\nContent-Type: application/json\r\n"
+                        "Content-Length: %zu\r\n\r\n", strlen(req2));
+        if (!write_all(fd, hdr, (size_t)hlen) || !write_all(fd, req2, strlen(req2)) ||
+            read_http_response(fd, &r) != 0 || r.status != 200) {
+            http_resp_free(&r);
+            atomic_fetch_add(ctx->errs, 1);
+            break;
+        }
+        http_resp_free(&r);
+        atomic_fetch_add(ctx->ok_commits, 1);
+    }
+    close(fd);
+    return NULL;
+}
+
+static void test_high_concurrency_fixes(void) {
+    printf("--- [14/14] Single-conn global max_sessions (>254 local disk txns) & async synchronous=FULL commits ---\n");
+    char dbpath[256], shmpath[280];
+    snprintf(dbpath, sizeof(dbpath), "/tmp/mvccd_t14_%d.db", (int)getpid());
+    snprintf(shmpath, sizeof(shmpath), "%s-shm", dbpath);
+    unlink(dbpath);
+    unlink(shmpath);
+
+    DaemonConfig cfg;
+    daemon_config_init_defaults(&cfg);
+    cfg.storage_mode = DAEMON_STORAGE_SINGLE_DB;
+    snprintf(cfg.single_db_uri, sizeof(cfg.single_db_uri), "%s", dbpath);
+    snprintf(cfg.single_db_alias, sizeof(cfg.single_db_alias), "default");
+    snprintf(cfg.listen_addr, sizeof(cfg.listen_addr), "127.0.0.1:0");
+    cfg.num_workers = 4;
+    cfg.max_sessions = 300; /* > 254 .shm slots AND > 300/4=75 per worker! */
+    cfg.quiet = true;
+
+    DaemonCore *core = daemon_core_create(&cfg);
+    char err[256] = {0};
+    DaemonHttpServer *srv = daemon_http_server_create(core, err, sizeof(err));
+    CHECK(srv != NULL, "t14 daemon created");
+    daemon_http_server_start(srv);
+    uint16_t port = daemon_http_server_bound_port(srv);
+
+    HttpResp r;
+    CHECK(http_req(port, "POST", "/v1/dbs/default/execute", NULL,
+                   "{\"sql\":\"CREATE TABLE fs(id INTEGER PRIMARY KEY, v INTEGER); "
+                   "INSERT INTO fs VALUES (1,0),(2,0),(3,0),(4,0),(5,0),(6,0),(7,0),(8,0),"
+                   "(9,0),(10,0),(11,0),(12,0),(13,0),(14,0),(15,0),(16,0)\"}", &r) == 0
+          && r.status == 200, "t14 seed table");
+    http_resp_free(&r);
+
+    /* 14a: Open 300 simultaneous interactive transactions over ONE Keep-Alive socket on 4 workers */
+    char (*batons)[128] = calloc(300, 128);
+    CHECK(batons != NULL, "alloc batons");
+    int kafd = connect_tcp(port);
+    CHECK(kafd >= 0, "connect single keep-alive socket for 300 sessions");
+    int opened = 0;
+    for (int i = 0; i < 300 && kafd >= 0; i++) {
+        const char *body = "{\"begin\":\"read_write\",\"sql\":\"SELECT v FROM fs WHERE id = 1\"}";
+        char hdr[256];
+        int hlen = snprintf(hdr, sizeof(hdr),
+                            "POST /v1/dbs/default/execute HTTP/1.1\r\nHost: localhost\r\n"
+                            "Connection: keep-alive\r\nContent-Type: application/json\r\n"
+                            "Content-Length: %zu\r\n\r\n", strlen(body));
+        if (!write_all(kafd, hdr, (size_t)hlen) || !write_all(kafd, body, strlen(body)) ||
+            read_http_response(kafd, &r) != 0) {
+            http_resp_free(&r);
+            break;
+        }
+        if (r.status == 200 && extract_json_str_field(r.body, "baton", batons[i], 128)) {
+            opened++;
+        }
+        http_resp_free(&r);
+    }
+    CHECK(opened == 300, "all 300 (>254 SHM & >75/worker) open interactive local-disk sessions succeeded on 1 KA socket");
+
+    /* 301st session MUST hit global 503 MAX_SESSIONS */
+    CHECK(http_req(port, "POST", "/v1/dbs/default/execute", NULL,
+                   "{\"begin\":\"read_only\",\"sql\":\"SELECT 1\"}", &r) == 0
+          && r.status == 503 && r.body && strstr(r.body, "MAX_SESSIONS") != NULL,
+          "301st session rejected with global 503 MAX_SESSIONS");
+    http_resp_free(&r);
+
+    /* Close all 300 sessions cleanly */
+    int closed = 0;
+    for (int i = 0; i < opened && kafd >= 0; i++) {
+        char body[256], hdr[256];
+        snprintf(body, sizeof(body), "{\"baton\":\"%s\",\"close\":true}", batons[i]);
+        int hlen = snprintf(hdr, sizeof(hdr),
+                            "POST /v1/dbs/default/execute HTTP/1.1\r\nHost: localhost\r\n"
+                            "Connection: keep-alive\r\nContent-Type: application/json\r\n"
+                            "Content-Length: %zu\r\n\r\n", strlen(body));
+        if (write_all(kafd, hdr, (size_t)hlen) && write_all(kafd, body, strlen(body)) &&
+            read_http_response(kafd, &r) == 0 && r.status == 200) {
+            closed++;
+        }
+        http_resp_free(&r);
+    }
+    if (kafd >= 0) close(kafd);
+    free(batons);
+    CHECK(closed == 300, "all 300 sessions closed cleanly");
+    CHECK(daemon_core_metric_get(core, DAEMON_METRIC_SESSIONS_ACTIVE) == 0, "sessions_active returned to 0");
+
+    /* 14b: Switch local disk DB to synchronous=FULL and hammer with 16 concurrent interactive threads */
+    CHECK(http_req(port, "POST", "/v1/dbs/default/execute", NULL,
+                   "{\"sql\":\"PRAGMA synchronous=FULL\"}", &r) == 0 && r.status == 200,
+          "enable PRAGMA synchronous=FULL");
+    http_resp_free(&r);
+
+    _Atomic int ok_commits = 0, errs = 0;
+    pthread_t th[16];
+    FullSyncWorkerCtx wctx[16];
+    for (int i = 0; i < 16; i++) {
+        wctx[i] = (FullSyncWorkerCtx){ port, i, 8, &ok_commits, &errs };
+        pthread_create(&th[i], NULL, full_sync_worker_fn, &wctx[i]);
+    }
+    for (int i = 0; i < 16; i++) pthread_join(th[i], NULL);
+    CHECK(atomic_load(&errs) == 0 && atomic_load(&ok_commits) == 128,
+          "16 concurrent threads x 8 async synchronous=FULL interactive commits succeeded with 0 errors");
+
+    int64_t fsum = -1;
+    CHECK(http_req(port, "POST", "/v1/dbs/default/execute", NULL,
+                   "{\"sql\":\"SELECT sum(v) FROM fs\"}", &r) == 0
+          && r.status == 200 && extract_first_tagged_i64(r.body, &fsum) && fsum == 128,
+          "async synchronous=FULL sum strictly equals 128");
+    http_resp_free(&r);
+
+    daemon_http_server_stop(srv);
+    daemon_http_server_destroy(srv);
+    daemon_core_destroy(core);
+    unlink(dbpath);
+    unlink(shmpath);
+}
+
 int main(void) {
     test_auth_and_security();
     test_tagged_values_chunked_keepalive();
@@ -2369,6 +2350,7 @@ int main(void) {
     test_real_http_s3_and_cache();
     test_rich_types_over_http();
     test_multitenant_hazards();
+    test_high_concurrency_fixes();
 
     printf("\nDaemon server E2E suite: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

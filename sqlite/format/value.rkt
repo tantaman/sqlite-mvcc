@@ -35,7 +35,7 @@
          sql-val-neg
          sql-val-concat)
 
-(define-union SqlVal
+(define-union SqlVal #:derive (clone)
   (SqlNull)
   (SqlInt  [v : i64])
   (SqlReal [v : f64])
@@ -56,14 +56,6 @@
 (define-fn (AFF_INTEGER) -> u8 3)
 (define-fn (AFF_REAL)    -> u8 4)
 
-(define-fn (sql-val-clone [v : (Ref SqlVal)]) -> SqlVal
-  (match v
-    [(SqlNull)   (SqlNull)]
-    [(SqlInt x)  (SqlInt (deref x))]
-    [(SqlReal r) (SqlReal (deref r))]
-    [(SqlText s) (SqlText (bytes-clone s))]
-    [(SqlBlob b) (SqlBlob (bytes-clone b))]))
-
 (define-fn (sql-val-type-code [v : (Ref SqlVal)]) -> i32
   (match v
     [(SqlNull)   5]
@@ -82,41 +74,37 @@
     [(SqlNull)   0]
     [(SqlInt x)  (deref x)]
     [(SqlReal r) (decimal-f64-to-i64 (deref r))]
-    [(SqlText s) (bytes-parse-i64 s)]
-    [(SqlBlob b) (bytes-parse-i64 b)]))
+    [(or (SqlText s) (SqlBlob s)) (bytes-parse-i64 s)]))
 
 (define-fn (sql-val-to-f64 [v : (Ref SqlVal)]) -> f64
   (match v
     [(SqlNull)   0.0]
     [(SqlInt x)  (i64->f64 (deref x))]
     [(SqlReal r) (deref r)]
-    [(SqlText s) (bytes-parse-f64 s)]
-    [(SqlBlob b) (bytes-parse-f64 b)]))
+    [(or (SqlText s) (SqlBlob s)) (bytes-parse-f64 s)]))
 
 (define-fn (sql-val-to-text [v : (Ref SqlVal)]) -> Bytes
   (match v
     [(SqlNull)   (bytes-empty)]
     [(SqlInt x)  (bytes-from-i64-text (deref x))]
     [(SqlReal r) (bytes-from-f64-text (deref r))]
-    [(SqlText s) (bytes-clone s)]
-    [(SqlBlob b) (bytes-clone b)]))
+    [(or (SqlText s) (SqlBlob s)) (bytes-clone s)]))
 
 (define-fn (sql-val-truthy? [v : (Ref SqlVal)]) -> bool
   (match v
     [(SqlNull)   #f]
     [(SqlInt x)  (!= (deref x) 0)]
     [(SqlReal r) (f!= (deref r) 0.0)]
-    [(SqlText s) (f!= (bytes-parse-f64 s) 0.0)]
-    [(SqlBlob b) (f!= (bytes-parse-f64 b) 0.0)]))
+    [(or (SqlText s) (SqlBlob s)) (f!= (bytes-parse-f64 s) 0.0)]))
 
 (define-fn (sql-val-apply-affinity [v : (Ref SqlVal)] [aff : u8]) -> SqlVal
   (match v
     [(SqlNull) (SqlNull)]
     [_
-     (cond
-       [(= aff 0) (sql-val-clone v)] ; BLOB: no conversion
-       [(= aff 1) (SqlText (sql-val-to-text v))] ; TEXT
-       [(= aff 3) ; INTEGER
+     (match aff
+       [0 (sql-val-clone v)] ; BLOB: no conversion
+       [1 (SqlText (sql-val-to-text v))] ; TEXT
+       [3 ; INTEGER
         (match v
           [(SqlInt x) (SqlInt (deref x))]
           [(SqlReal r)
@@ -129,13 +117,13 @@
                  (SqlReal rv)))]
           [(SqlText s) (SqlInt (bytes-parse-i64 s))]
           [_ (sql-val-clone v)])]
-       [(= aff 4) ; REAL
+       [4 ; REAL
         (match v
           [(SqlReal r) (SqlReal (deref r))]
           [(SqlInt x)  (SqlReal (i64->f64 (deref x)))]
           [(SqlText s) (SqlReal (bytes-parse-f64 s))]
           [_ (sql-val-clone v)])]
-       [else (sql-val-clone v)])]))
+       [_ (sql-val-clone v)])]))
 
 ;; Numeric comparison helper (handles i64 vs f64 cleanly)
 (define-fn (cmp-i64 [a : i64] [b : i64]) -> i32
@@ -212,9 +200,10 @@
          [(SqlText sa)
           (match b
             [(SqlText sb)
-             (cond [(= coll 1) (bytes-cmp-nocase sa sb)]
-                   [(= coll 2) (bytes-cmp-rtrim sa sb)]
-                   [else       (bytes-cmp sa sb)])]
+             (match coll
+               [1 (bytes-cmp-nocase sa sb)]
+               [2 (bytes-cmp-rtrim sa sb)]
+               [_ (bytes-cmp sa sb)])]
             [_ 0])]
          [_ 0])]
       [else ; BLOB

@@ -1212,6 +1212,92 @@ BEDROCK
                        (= (hash-ref step3-res 'native-failed) 0))
                   (format "~v" (hash-ref step3-res 'native-results)))
 
+      ;; Every alternative of an `or` pattern binds the same variables. Loading the module
+      ;; runs the Racket expander, which renames them; the native build does not run it.
+      (define or-pat-mod
+        (compile-temp-module tmp "ergo_or_pat.rkt" #<<BEDROCK
+#lang bedrock
+(provide or_pat_passed)
+
+(define-union Shape
+  (Sq [side : u64])
+  (Circ [r : u64])
+  (Rect [w : u64] [h : u64])
+  (Tall [h : u64] [w : u64])
+  (Held [b : (Box u64)])
+  (Lent [b : (Box u64)])
+  (Wrap [in : (Box Shape)])
+  (Dot))
+
+;; `x` is a name that is taken already, so the pattern variables get another one.
+(define-fn (size [s : (Ref Shape)] [x : u64]) -> u64
+  (match #:ref s
+    [(or (Sq x) (Circ x)) #:when (> x 100) 100]
+    [(or (Sq x) (Circ x)) x]
+    [(or (Rect a b) (Tall b a)) (+ (* 10 a) b)]
+    [(or (Held b) (Lent b)) (box-deref b)]
+    [(or (Wrap (box (or (Sq x) (Circ x)))) (Wrap (box (Rect x _)))) (+ 1000 x)]
+    [_ x]))
+
+(define-fn (take-box [s : Shape]) -> u64
+  (match s
+    [(or (Held b) (Lent b)) (box-unbox b)]
+    [_ 0]))
+
+(define-fn (side [s : (Ref Shape)]) -> u64
+  (let-else #:ref ([(or (Sq x) (Circ x)) s]) (return 7))
+  (+ x 1))
+
+(define-fn (wrapped-three? [s : (Ref Shape)]) -> bool
+  (let-else #:ref ([(Wrap (box (Rect 3 _))) s]) (return #f))
+  #t)
+
+;; Adds one to `n`, the number of checks that passed, if `ok`.
+(define-fn (check! [n : (Mut u64)] [ok : bool]) -> Unit
+  (when ok (mut-set! n (+ (deref n) 1))))
+
+(export-c (or_pat_passed) -> u64
+  (var [n : u64 0])
+  (let ([sq (Sq 4)] [circ (Circ 500)] [rect (Rect 3 2)] [tall (Tall 2 3)] [dot (Dot)])
+    (check! n (= (size sq 9) 4))
+    (check! n (= (size circ 9) 100))
+    (check! n (= (size rect 9) 32))
+    (check! n (= (size tall 9) 32))
+    (check! n (= (size dot 9) 9))
+    (check! n (= (if-let #:ref ([(or (Sq x) (Circ x)) circ]) x 0) 500))
+    (check! n (= (side sq) 5))
+    (check! n (= (side rect) 7)))
+  (let ([w1 (Wrap (box-new (Circ 5)))] [w2 (Wrap (box-new (Rect 3 8)))] [w3 (Wrap (box-new (Dot)))])
+    (check! n (= (size w1 9) 1005))
+    (check! n (= (size w2 9) 1003))
+    (check! n (= (size w3 9) 9))
+    (check! n (wrapped-three? w2))
+    (check! n (not (wrapped-three? w1))))
+  (let ([h (Held (box-new 11))] [l (Lent (box-new 12))])
+    (check! n (= (size h 0) 11))
+    (check! n (= (take-box h) 11))
+    (check! n (= (take-box l) 12)))
+  n)
+BEDROCK
+        ))
+      (define or-pat-so (build-path tmp (string-append "ergo_or_pat" so-ext)))
+      (build-bedrock-program or-pat-mod #:output or-pat-so #:shared-lib? #t)
+      (check-equal "`or` patterns with variables, native"
+                   ((get-ffi-obj "or_pat_passed" (ffi-lib or-pat-so) (_fun -> _uint64))) 16)
+      (check-equal "`or` patterns with variables, through the Racket expander"
+                   ((dynamic-require or-pat-mod 'or_pat_passed)) 16)
+
+      (check-temp-module-error
+       tmp "neg_or_pat_vars.rkt"
+       #<<BEDROCK
+#lang bedrock
+(define-union V (A [x : u64]) (B [x : u64]))
+(define-fn (bad [v : V]) -> u64
+  (match v
+    [(or (A x) (B y)) x]))
+BEDROCK
+       '("must bind the same variables"))
+
       ;; Negative tests for Step 3
       (check-temp-module-error
        tmp "neg_shared_deref_mut.rkt"

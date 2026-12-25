@@ -82,7 +82,7 @@
 (define-const OBJ_MAX_ETAG_LEN : u64 255)
 (define-const TIMER_MAX_SLEEP  : u64 3600000000000)
 
-(define-struct S3ClientKey #:layout c
+(define-struct S3ClientKey #:layout c #:derive (eq)
   [is-https      : i32]
   [path-style    : i32]
   [port          : i32]
@@ -126,19 +126,6 @@
     (let ([id (atomic-fetch-add! a 1 #:order relaxed)])
       (if (= id 0) (atomic-fetch-add! a 1 #:order relaxed) id))))
 
-(define-fn (s3-client-key-eq [a : (Ref S3ClientKey)] [b : (Ref S3ClientKey)]) -> bool
-  (and (= (field a is-https) (field b is-https))
-       (= (field a path-style) (field b path-style))
-       (= (field a port) (field b port))
-       (with-view ([x a -> host]          [y b -> host])          (bytes-eq x y))
-       (with-view ([x a -> host-hdr]      [y b -> host-hdr])      (bytes-eq x y))
-       (with-view ([x a -> base-path]     [y b -> base-path])     (bytes-eq x y))
-       (with-view ([x a -> bucket]        [y b -> bucket])        (bytes-eq x y))
-       (with-view ([x a -> region]        [y b -> region])        (bytes-eq x y))
-       (with-view ([x a -> access-key]    [y b -> access-key])    (bytes-eq x y))
-       (with-view ([x a -> secret-key]    [y b -> secret-key])    (bytes-eq x y))
-       (with-view ([x a -> session-token] [y b -> session-token]) (bytes-eq x y))))
-
 (define-fn (shared-find-and-retain-locked! [v : (Mut (Vec S3SharedClient))]
                                            [key : (Ref S3ClientKey)]
                                            [out-ops : (Mut u64)]
@@ -150,7 +137,7 @@
         (vec-with-mut #:types (S3SharedClient Unit) v i
           (lambda ([c : (Mut S3SharedClient)])
             (with-view ([ck c -> key])
-              (when (s3-client-key-eq ck key)
+              (when (s3-client-key-eq? ck key)
                 (set-field! c refs (+ (field c refs) 1))
                 (set! hit-id (field c id))
                 (mut-set! out-ops (field c inner-ops))

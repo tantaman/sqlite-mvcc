@@ -557,15 +557,23 @@ _Static_assert(sizeof(MvccShmRegion) == MVCC_SHM_SIZE, "unexpected MvccShmRegion
  * per (dev, ino) inside a process guarantees both multi-thread and
  * multi-process mutual exclusion with zero fcntl close hazards.
  */
-#define MVCC_SHM_STICKY_MAX     64
-#define SHM_STICKY_COUNT_MASK   0x3FFFFFFFu
-#define SHM_STICKY_DETACHED     0x40000000u
-#define SHM_STICKY_BUSY         0x80000000u
+#define MVCC_SHM_STICKY_MAX        64
+#define MVCC_SHM_PER_PROC_SOFT_CAP 64u
+#define MVCC_SHM_OVF_MAX           (1u << 20)
+#define SHM_STICKY_COUNT_MASK      0x3FFFFFFFu
+#define SHM_STICKY_DETACHED        0x40000000u
+#define SHM_STICKY_BUSY            0x80000000u
 
 typedef struct {
   _Atomic uint32_t state; /* bits 0..29: refcount; bit 30: DETACHED; bit 31: BUSY */
   uint8_t pad[124];       /* isolate each sticky slot to its own 128B cache-line pair */
 } ShmStickyState;
+
+typedef struct {
+  uint64_t snap_ver; /* UINT64_MAX if no active snapshot; else pinned commit_seq */
+  int32_t  next_free;
+  uint32_t active;   /* 1 = pinned entry, 0 = on free-list */
+} ShmOvfEntry;
 
 typedef struct MvccShmInode {
   dev_t dev;
@@ -579,6 +587,13 @@ typedef struct MvccShmInode {
   pthread_mutex_t writer_mu;
   pthread_mutex_t slot_mu;
   uint64_t owned_slots[4]; /* 256-bit mask of reader slots locked by this process */
+  uint32_t owned_slot_count;
+  int32_t  overflow_slot;  /* -1 if inactive; else OS .shm anchor slot [0..253] publishing ovf_min_ver */
+  ShmOvfEntry *ovf_entries;
+  uint32_t ovf_cap;
+  uint32_t ovf_active;
+  int32_t  ovf_free_head;
+  uint64_t ovf_min_ver;
   char *shm_path;          /* saved path for reopening a fresh OFD in forked children */
   int inherited_ofd;       /* 1 if post-fork OFD reopen failed (fall back to kill check) */
   struct MvccShmInode *next;
@@ -696,6 +711,8 @@ static uint64_t g_shm_inode_gen = 1;
 #define MVCC_SHM_TLS_MAX        4
 #define MVCC_SHM_TLS_POOL_SIZE  256
 #define MVCC_SHM_NONSTICKY_FLAG 0x40000000
+#define MVCC_SHM_OVERFLOW_FLAG  0x20000000
+#define MVCC_SHM_OVF_IDX_MASK   (~(MVCC_SHM_NONSTICKY_FLAG | MVCC_SHM_OVERFLOW_FLAG))
 
 typedef struct {
   dev_t dev;
@@ -789,11 +806,19 @@ static inline int shm_inode_owns_slot_locked(const MvccShmInode *inode, int32_t 
 }
 
 static inline void shm_inode_set_slot_locked(MvccShmInode *inode, int32_t slot) {
-  inode->owned_slots[slot >> 6] |= (1ULL << (slot & 63));
+  uint64_t bit = 1ULL << (slot & 63);
+  if ((inode->owned_slots[slot >> 6] & bit) == 0ULL) {
+    inode->owned_slots[slot >> 6] |= bit;
+    inode->owned_slot_count++;
+  }
 }
 
 static inline void shm_inode_clr_slot_locked(MvccShmInode *inode, int32_t slot) {
-  inode->owned_slots[slot >> 6] &= ~(1ULL << (slot & 63));
+  uint64_t bit = 1ULL << (slot & 63);
+  if ((inode->owned_slots[slot >> 6] & bit) != 0ULL) {
+    inode->owned_slots[slot >> 6] &= ~bit;
+    if (inode->owned_slot_count > 0) inode->owned_slot_count--;
+  }
 }
 
 static inline uint64_t shm_meta_be64(const uint8_t *p) {
@@ -1055,6 +1080,13 @@ static int64_t shm_open_impl(const uint8_t *db_path, uint64_t path_len, int read
   inode->region   = reg;
   inode->shm_path = strdup(shm_path);
   inode->inherited_ofd = 0;
+  inode->owned_slot_count = 0;
+  inode->overflow_slot = -1;
+  inode->ovf_entries = NULL;
+  inode->ovf_cap = 0;
+  inode->ovf_active = 0;
+  inode->ovf_free_head = -1;
+  inode->ovf_min_ver = UINT64_MAX;
   atomic_init(&inode->refcount, 1ULL);
   atomic_init(&inode->dead, 0u);
   pthread_mutex_init(&inode->writer_mu, NULL);
@@ -1119,6 +1151,7 @@ void sqlite_shm_close(int64_t handle) {
 
   if (target->region) munmap(target->region, MVCC_SHM_SIZE);
   if (target->fd >= 0) close(target->fd);
+  free(target->ovf_entries);
   free(target->shm_path);
   pthread_mutex_destroy(&target->slot_mu);
   pthread_mutex_destroy(&target->writer_mu);
@@ -1488,18 +1521,13 @@ void sqlite_shm_note_durable(int64_t handle, uint64_t txid) {
   } SHM_GUARD_END();
 }
 
-int32_t sqlite_shm_pin_reader(int64_t handle, uint64_t snap_ver) {
-  if (handle == 0) return -1;
-  MvccShmInode *inode = (MvccShmInode *)(uintptr_t)handle;
-  if (!shm_inode_fast_alive(inode)) return -1;
+/* Claim one OS .shm reader slot [0..253]. Caller holds `inode->slot_mu`. */
+static int32_t shm_claim_os_slot_locked(MvccShmInode *inode, uint32_t my_pid, uint64_t snap_ver) {
   MvccShmRegion *reg = inode->region;
-  uint32_t my_pid = shm_my_pid();
   uint32_t act = (snap_ver != UINT64_MAX) ? 1u : 0u;
   int32_t claimed = -1;
 
-  pthread_mutex_lock(&inode->slot_mu);
   SHM_GUARD_BEGIN(inode) {
-    pthread_mutex_unlock(&inode->slot_mu);
     return -1;
   } SHM_GUARD_BODY {
     /* Claim sticky-eligible even slots [0, 2, ..., 126] FIRST (64 slots, stride
@@ -1560,6 +1588,126 @@ int32_t sqlite_shm_pin_reader(int64_t handle, uint64_t snap_ver) {
       }
     }
   } SHM_GUARD_END();
+  return claimed;
+}
+
+static void shm_ovf_publish_locked(MvccShmInode *inode, uint64_t min_ver) {
+  int32_t oslot = inode->overflow_slot;
+  if (oslot < 0 || !shm_inode_fast_alive(inode)) return;
+  MvccShmRegion *reg = inode->region;
+  SHM_GUARD_BEGIN(inode) {
+    return;
+  } SHM_GUARD_BODY {
+    MvccShmReaderSlot *s = &reg->readers[oslot];
+    if (min_ver == UINT64_MAX) {
+      atomic_store_explicit(&s->active, 0u, memory_order_seq_cst);
+      atomic_store_explicit(&s->snap_ver, UINT64_MAX, memory_order_seq_cst);
+    } else {
+      atomic_store_explicit(&s->snap_ver, min_ver, memory_order_seq_cst);
+      atomic_store_explicit(&s->active, 1u, memory_order_seq_cst);
+    }
+  } SHM_GUARD_END();
+}
+
+static uint64_t shm_ovf_recompute_min_locked(const MvccShmInode *inode) {
+  uint64_t mv = UINT64_MAX;
+  for (uint32_t i = 0; i < inode->ovf_cap; i++) {
+    if (inode->ovf_entries[i].active && inode->ovf_entries[i].snap_ver < mv) {
+      mv = inode->ovf_entries[i].snap_ver;
+    }
+  }
+  return mv;
+}
+
+/* Multiplex >MVCC_SHM_PER_PROC_SOFT_CAP in-process snapshots onto one OS .shm anchor slot,
+ * publishing the exact minimum pinned snap_ver across all overflow entries without changing
+ * the 24 KiB MVCCSHM3 layout or starving other OS processes. Caller holds `inode->slot_mu`. */
+static int32_t shm_ovf_pin_locked(MvccShmInode *inode, uint32_t my_pid, uint64_t snap_ver) {
+  int just_claimed_anchor = 0;
+  if (inode->overflow_slot < 0) {
+    int32_t anchor = shm_claim_os_slot_locked(inode, my_pid, snap_ver);
+    if (anchor < 0) return -1;
+    inode->overflow_slot = anchor;
+    inode->ovf_min_ver = snap_ver;
+    just_claimed_anchor = 1;
+  }
+  int32_t idx = inode->ovf_free_head;
+  if (idx < 0) {
+    uint32_t old_cap = inode->ovf_cap;
+    if (old_cap >= MVCC_SHM_OVF_MAX) {
+      if (just_claimed_anchor) {
+        int32_t oslot = inode->overflow_slot;
+        inode->overflow_slot = -1;
+        inode->ovf_min_ver = UINT64_MAX;
+        SHM_GUARD_BEGIN(inode) { } SHM_GUARD_BODY {
+          MvccShmReaderSlot *s = &inode->region->readers[oslot];
+          atomic_store_explicit(&s->active, 0u, memory_order_release);
+          atomic_store_explicit(&s->snap_ver, UINT64_MAX, memory_order_release);
+          atomic_store_explicit(&s->pid, 0u, memory_order_release);
+        } SHM_GUARD_END();
+        shm_inode_clr_slot_locked(inode, oslot);
+        (void)shm_fcntl_lock_slot(inode, oslot, F_UNLCK);
+      }
+      return -1;
+    }
+    uint32_t new_cap = old_cap ? (old_cap * 2u) : 128u;
+    if (new_cap > MVCC_SHM_OVF_MAX) new_cap = MVCC_SHM_OVF_MAX;
+    ShmOvfEntry *nb = (ShmOvfEntry *)realloc(inode->ovf_entries, (size_t)new_cap * sizeof(ShmOvfEntry));
+    if (!nb) {
+      if (just_claimed_anchor) {
+        int32_t oslot = inode->overflow_slot;
+        inode->overflow_slot = -1;
+        inode->ovf_min_ver = UINT64_MAX;
+        SHM_GUARD_BEGIN(inode) { } SHM_GUARD_BODY {
+          MvccShmReaderSlot *s = &inode->region->readers[oslot];
+          atomic_store_explicit(&s->active, 0u, memory_order_release);
+          atomic_store_explicit(&s->snap_ver, UINT64_MAX, memory_order_release);
+          atomic_store_explicit(&s->pid, 0u, memory_order_release);
+        } SHM_GUARD_END();
+        shm_inode_clr_slot_locked(inode, oslot);
+        (void)shm_fcntl_lock_slot(inode, oslot, F_UNLCK);
+      }
+      return -1;
+    }
+    for (uint32_t i = old_cap; i < new_cap; i++) {
+      nb[i].snap_ver = UINT64_MAX;
+      nb[i].active = 0u;
+      nb[i].next_free = (i + 1u < new_cap) ? (int32_t)(i + 1u) : -1;
+    }
+    inode->ovf_entries = nb;
+    inode->ovf_cap = new_cap;
+    idx = (int32_t)old_cap;
+    inode->ovf_free_head = nb[idx].next_free;
+  } else {
+    inode->ovf_free_head = inode->ovf_entries[idx].next_free;
+  }
+
+  inode->ovf_entries[idx].snap_ver = snap_ver;
+  inode->ovf_entries[idx].active = 1u;
+  inode->ovf_entries[idx].next_free = -1;
+  inode->ovf_active++;
+  if (!just_claimed_anchor && snap_ver < inode->ovf_min_ver) {
+    inode->ovf_min_ver = snap_ver;
+    shm_ovf_publish_locked(inode, snap_ver);
+  }
+  return (int32_t)(MVCC_SHM_OVERFLOW_FLAG | (uint32_t)idx);
+}
+
+int32_t sqlite_shm_pin_reader(int64_t handle, uint64_t snap_ver) {
+  if (handle == 0) return -1;
+  MvccShmInode *inode = (MvccShmInode *)(uintptr_t)handle;
+  if (!shm_inode_fast_alive(inode)) return -1;
+  MvccShmRegion *reg = inode->region;
+  uint32_t my_pid = shm_my_pid();
+  uint32_t act = (snap_ver != UINT64_MAX) ? 1u : 0u;
+  int32_t claimed = -1;
+
+  pthread_mutex_lock(&inode->slot_mu);
+  if (inode->overflow_slot >= 0 || inode->owned_slot_count >= MVCC_SHM_PER_PROC_SOFT_CAP) {
+    claimed = shm_ovf_pin_locked(inode, my_pid, snap_ver);
+  } else {
+    claimed = shm_claim_os_slot_locked(inode, my_pid, snap_ver);
+  }
   pthread_mutex_unlock(&inode->slot_mu);
   if (claimed < 0) {
     /* Never let a thread starve itself against its own idle sticky TLS slot. */
@@ -1620,10 +1768,30 @@ static inline uint32_t shm_sticky_lock(_Atomic uint32_t *st_atom) {
 
 void sqlite_shm_update_reader(int64_t handle, int32_t slot, uint64_t snap_ver) {
   if (handle == 0 || slot < 0) return;
-  int32_t idx = slot & ~MVCC_SHM_NONSTICKY_FLAG;
-  if (idx >= MVCC_SHM_SLOTS) return;
   MvccShmInode *inode = (MvccShmInode *)(uintptr_t)handle;
   if (!shm_inode_fast_alive(inode)) return;
+  if ((slot & MVCC_SHM_OVERFLOW_FLAG) != 0) {
+    uint32_t idx = (uint32_t)(slot & MVCC_SHM_OVF_IDX_MASK);
+    pthread_mutex_lock(&inode->slot_mu);
+    if (idx < inode->ovf_cap && inode->ovf_entries[idx].active) {
+      uint64_t old_ver = inode->ovf_entries[idx].snap_ver;
+      inode->ovf_entries[idx].snap_ver = snap_ver;
+      if (snap_ver < inode->ovf_min_ver) {
+        inode->ovf_min_ver = snap_ver;
+        shm_ovf_publish_locked(inode, snap_ver);
+      } else if (old_ver == inode->ovf_min_ver && snap_ver > old_ver) {
+        uint64_t mv = shm_ovf_recompute_min_locked(inode);
+        if (mv != inode->ovf_min_ver) {
+          inode->ovf_min_ver = mv;
+          shm_ovf_publish_locked(inode, mv);
+        }
+      }
+    }
+    pthread_mutex_unlock(&inode->slot_mu);
+    return;
+  }
+  int32_t idx = slot & ~MVCC_SHM_NONSTICKY_FLAG;
+  if (idx >= MVCC_SHM_SLOTS) return;
   MvccShmRegion *reg = inode->region;
   int is_sticky = (!(slot & MVCC_SHM_NONSTICKY_FLAG)) && ((idx & 1) == 0) && (idx < MVCC_SHM_STICKY_MAX * 2);
   if (is_sticky) {
@@ -1665,9 +1833,51 @@ void sqlite_shm_update_reader(int64_t handle, int32_t slot, uint64_t snap_ver) {
   } SHM_GUARD_END();
 }
 
+static void shm_ovf_unpin(MvccShmInode *inode, int32_t token) {
+  uint32_t idx = (uint32_t)(token & MVCC_SHM_OVF_IDX_MASK);
+  pthread_mutex_lock(&inode->slot_mu);
+  if (idx < inode->ovf_cap && inode->ovf_entries[idx].active) {
+    uint64_t old_ver = inode->ovf_entries[idx].snap_ver;
+    inode->ovf_entries[idx].active = 0u;
+    inode->ovf_entries[idx].snap_ver = UINT64_MAX;
+    inode->ovf_entries[idx].next_free = inode->ovf_free_head;
+    inode->ovf_free_head = (int32_t)idx;
+    if (inode->ovf_active > 0) inode->ovf_active--;
+    if (inode->ovf_active == 0) {
+      int32_t oslot = inode->overflow_slot;
+      inode->overflow_slot = -1;
+      inode->ovf_min_ver = UINT64_MAX;
+      if (oslot >= 0) {
+        if (shm_inode_fast_alive(inode)) {
+          SHM_GUARD_BEGIN(inode) { } SHM_GUARD_BODY {
+            MvccShmReaderSlot *s = &inode->region->readers[oslot];
+            atomic_store_explicit(&s->active, 0u, memory_order_release);
+            atomic_store_explicit(&s->snap_ver, UINT64_MAX, memory_order_release);
+            atomic_store_explicit(&s->pid, 0u, memory_order_release);
+          } SHM_GUARD_END();
+        }
+        shm_inode_clr_slot_locked(inode, oslot);
+        (void)shm_fcntl_lock_slot(inode, oslot, F_UNLCK);
+      }
+    } else if (old_ver == inode->ovf_min_ver) {
+      uint64_t mv = shm_ovf_recompute_min_locked(inode);
+      if (mv != inode->ovf_min_ver) {
+        inode->ovf_min_ver = mv;
+        shm_ovf_publish_locked(inode, mv);
+      }
+    }
+  }
+  pthread_mutex_unlock(&inode->slot_mu);
+}
+
 void sqlite_shm_unpin_reader(int64_t handle, int32_t slot) {
-  if (handle == 0 || slot < 0 || slot >= MVCC_SHM_SLOTS) return;
+  if (handle == 0 || slot < 0) return;
   MvccShmInode *inode = (MvccShmInode *)(uintptr_t)handle;
+  if ((slot & MVCC_SHM_OVERFLOW_FLAG) != 0) {
+    shm_ovf_unpin(inode, slot);
+    return;
+  }
+  if (slot >= MVCC_SHM_SLOTS) return;
   if (!shm_inode_fast_alive(inode)) return;
   MvccShmRegion *reg = inode->region;
   pthread_mutex_lock(&inode->slot_mu);
@@ -1748,6 +1958,13 @@ static void shm_atfork_child(void) {
   }
   for (MvccShmInode *it = g_shm_table; it != NULL; it = it->next) {
     memset(it->owned_slots, 0, sizeof(it->owned_slots));
+    it->owned_slot_count = 0;
+    it->overflow_slot = -1;
+    it->ovf_entries = NULL;
+    it->ovf_cap = 0;
+    it->ovf_active = 0;
+    it->ovf_free_head = -1;
+    it->ovf_min_ver = UINT64_MAX;
     for (int i = 0; i < MVCC_SHM_STICKY_MAX; i++) {
       atomic_store_explicit(&it->sticky[i].state, 0u, memory_order_relaxed);
     }
@@ -2021,6 +2238,10 @@ int32_t sqlite_shm_fast_pin_current(int64_t handle, uint64_t expected_ver) {
 
 void sqlite_shm_fast_unpin(int64_t handle, int32_t token) {
   if (handle == 0 || token < 0) return;
+  if ((token & MVCC_SHM_OVERFLOW_FLAG) != 0) {
+    shm_ovf_unpin((MvccShmInode *)(uintptr_t)handle, token);
+    return;
+  }
   if (token & MVCC_SHM_NONSTICKY_FLAG) {
     sqlite_shm_unpin_reader(handle, token & ~MVCC_SHM_NONSTICKY_FLAG);
     return;

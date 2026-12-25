@@ -206,6 +206,8 @@ When the engines disagree, the driver asks again before it reports a mismatch. I
 
 The 30,000 workloads used the first command with seeds `0x77eda3`, `0x20261212`, `0x93b536ac`, and `0x5ead54e1`, and the second with `0x7a915e2`, `0xcab22178`, `0x38a11ce`, and `0x4f8dd90a`.
 
+`perf_fuzz` generates queries too, but records their cost and how they behave with many readers. See [Performance fuzzing](perf-fuzzing.md).
+
 ## Hybrid Search Benchmarks & Feature Torture Suites
 
 In addition to `speedtest1` and `bakeoff`, the repository includes dedicated benchmarks and adversarial torture suites for hybrid search, SQL branching/merge, and rich types/`ALTER TABLE`:

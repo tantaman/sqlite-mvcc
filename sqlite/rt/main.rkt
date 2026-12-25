@@ -129,7 +129,7 @@
       rt-sqlite3-column-int rt-sqlite3-column-int64 rt-sqlite3-column-double
       rt-sqlite3-column-text! rt-sqlite3-column-text-span! rt-sqlite3-column-blob!
       rt-sqlite3-column-bytes! rt-sqlite3-column-value! rt-sqlite3-exec! rt-db-conn-commit!
-      rt-db-conn-exec! rt-db-conn-is-object?)
+      rt-db-conn-exec! rt-db-conn-is-object? rt-db-conn-is-async-commit?)
     (from "rt-admin.rkt"
       rt-sqlite3-backup-remaining rt-sqlite3-backup-pagecount rt-sqlite-rc-to-db-rc
       rt-db-repl-durable-lsn rt-db-repl-db-id rt-db-repl-slot-create! rt-db-repl-slot-get
@@ -138,7 +138,7 @@
       rt-db-repl-snapshot-close! rt-db-repl-read! rt-db-repl-applied-lsn rt-db-repl-apply!)
     (from "sql-worker.rkt"
       SqlWorker (opaque SqlWorkerStmt) sql-worker-create sql-worker-create-async sql-worker-set-time-slice!
-      sql-worker-set-wake-cb! sql-worker-destroy! sql-worker-tick! sql-worker-run!
+      sql-worker-set-wake-cb! sql-worker-destroy! sql-runtime-shutdown! sql-worker-tick! sql-worker-run!
       sql-worker-yield-count sql-worker-poll! sql-worker-next-ready! sql-worker-wait-count
       sql-worker-ready-count sql-worker-io-wait-count sql-worker-run-yield-vdbe! sql-wstmt-new
       sql-wstmt-bind-null sql-wstmt-bind-int64 sql-wstmt-bind-double sql-wstmt-bind-text
@@ -193,7 +193,7 @@
     rt-sqlite3-column-subtype rt-sqlite3-column-int rt-sqlite3-column-int64
     rt-sqlite3-column-double rt-sqlite3-column-text! rt-sqlite3-column-text-span!
     rt-sqlite3-column-blob! rt-sqlite3-column-bytes! rt-sqlite3-column-value! rt-sqlite3-exec!
-    rt-db-conn-commit! rt-db-conn-exec! rt-db-conn-is-object?)
+    rt-db-conn-commit! rt-db-conn-exec! rt-db-conn-is-object? rt-db-conn-is-async-commit?)
   (entry "rt-types.rkt"
     RT_SQLITE_OK RT_SQLITE_OPEN_READWRITE RT_SQLITE_OPEN_CREATE RT_DB_OK RT_DB_MISUSE RtDbConn)
   (entry "rt-udf.rkt"
@@ -222,13 +222,13 @@
     rt-db-conn-errmsg rt-db-conn-errcode rt-db-conn-last-insert-rowid rt-db-conn-changes
     rt-db-conn-sqlite3)
   (entry "sql-library.rkt"
-    sql-lib-shutdown sql-lib-config sql-lib-version sql-lib-version-number sql-lib-sourceid
+    sql-lib-config sql-lib-version sql-lib-version-number sql-lib-sourceid
     sql-lib-threadsafe sql-lib-compileoption-get sql-lib-compileoption-used sql-lib-sleep
     sql-lib-enable-shared-cache sql-lib-stricmp sql-lib-strnicmp sql-lib-complete
     sql-lib-vmprintf sql-lib-vsnprintf sql-lib-errstr)
   (entry "sql-worker.rkt"
     SqlWorker (opaque SqlWorkerStmt) sql-worker-create sql-worker-create-async sql-worker-set-time-slice!
-    sql-worker-set-wake-cb! sql-worker-destroy! sql-worker-tick! sql-worker-run!
+    sql-worker-set-wake-cb! sql-worker-destroy! sql-runtime-shutdown! sql-worker-tick! sql-worker-run!
     sql-worker-yield-count sql-worker-poll! sql-worker-next-ready! sql-worker-wait-count
     sql-worker-ready-count sql-worker-io-wait-count sql-worker-run-yield-vdbe! sql-wstmt-new
     sql-wstmt-bind-null sql-wstmt-bind-int64 sql-wstmt-bind-double sql-wstmt-bind-text

@@ -142,7 +142,8 @@
   rt-sqlite3-exec!
   rt-db-conn-commit!
   rt-db-conn-exec!
-  rt-db-conn-is-object?)
+  rt-db-conn-is-object?
+  rt-db-conn-is-async-commit?)
 
 ;; ============================================================================
 ;; 0. Small Helpers & Statement Resource Management
@@ -4675,3 +4676,17 @@
          (let-view ([e (slice-at xs 0)])
            (let-view ([sdb (shared-deref (field e sdb))])
              (field sdb is-object))))))
+
+(define-fn (rt-db-conn-is-async-commit? [ch : u64]) -> bool
+  (when (= ch 0) (return #f))
+  (var [eh : u64 0])
+  (let-view ([(xs xn) (rt-handle-view #:types (RtDbConn) ch)])
+    (when (> xn 0) (let-view ([c (slice-at xs 0)]) (set! eh (field c engine-handle)))))
+  (when (= eh 0) (return #f))
+  (let-view ([(xs xn) (rt-handle-view #:types (RtDbEngine) eh)])
+    (and (> xn 0)
+         (let-view ([e (slice-at xs 0)])
+           (let-view ([sdb (shared-deref (field e sdb))])
+             (or (field sdb is-object)
+                 (and (field sdb is-cow)
+                      (>= (with-view ([eng sdb -> engine]) (db-engine-get-sync-mode eng)) 2))))))))

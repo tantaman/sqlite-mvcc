@@ -93,7 +93,8 @@
   RtTableMeta OptTableMeta TmNone TmSome
   RtCatalogSnap OptCatalogSnap CatNone CatSome
   RtDdlState
-  RtCommitSlotInner RtCommitSlot RtCommitQueue
+  RtCommitSlotInner RtCommitSlot RtCommitQueue RT_COMMIT_DONE
+  RT_LANE_ANY RT_LANE_COMMITS RT_LANE_OTHERS RT_LANE_TURN_MS
   RtObjPolicy
   RtManualLock
   ActiveSnapStripe
@@ -305,31 +306,49 @@
   [current-cat : (Shared RtCatalogSnap)])
 
 ;; Per-request group-commit slot shared between submitter and leader.
+;; On local storage the submitter blocks on `cv` until `done`, or until `lead`
+;; makes it the next leader.
 (define-struct RtCommitSlotInner
   [tx       : (OptionalBox TxState)]
   [status   : i32]
   [new-ver  : u64]
   [done     : bool]
-  [wait-tok : u64])
+  [lead     : bool])
 
+;; On object storage the submitter waits on the barrier in `wait`, which is
+;; `RT_COMMIT_DONE` once the commit is finished. It is not behind `mu`, because the
+;; leader may hold `mu` while its fiber is parked on a page read.
+(define-const RT_COMMIT_DONE : u64 #xffffffffffffffff)
 (define-struct RtCommitSlot
-  [mu : (Mutex RtCommitSlotInner)]
-  [cv : Condvar])
+  [mu   : (Mutex RtCommitSlotInner)]
+  [cv   : Condvar]
+  [wait : AtomicU64])
+
+;; Whose turn it is to take the free lane on object storage: queued commits, or others
+;; such as DDL. Without turns, whoever polls last would lose to every new commit. A turn
+;; ends after a few milliseconds, because the waiter's thread may be busy or blocked.
+(define-const RT_LANE_ANY     : i32 0)
+(define-const RT_LANE_COMMITS : i32 1)
+(define-const RT_LANE_OTHERS  : i32 2)
+(define-const RT_LANE_TURN_MS : u64 3)
 
 ;; Group-commit FIFO queue and fiber-aware lane/flush waiter lists.
 (define-struct RtCommitQueue
   [queue         : (Vec (Shared RtCommitSlot))]
   [leader-active : bool]
+  [turn          : i32]
+  [turn-end-ms   : u64]
   [lane-waiters  : (Vec u64)]
   [flush-active  : bool]
   [flush-waiters : (Vec u64)])
 
-;; Background flusher/syncer handles and head-change notification hooks.
+;; Background flusher/syncer/local-committer handles and head-change notification hooks.
 (define-struct RtObjPolicy
-  [flusher   : RtBgHandle]
-  [syncer    : RtBgHandle]
-  [commit-cb : RtHeadNotifyHook]
-  [sync-cb   : RtHeadNotifyHook])
+  [flusher         : RtBgHandle]
+  [syncer          : RtBgHandle]
+  [local-committer : RtBgHandle]
+  [commit-cb       : RtHeadNotifyHook]
+  [sync-cb         : RtHeadNotifyHook])
 
 ;; 0-unsafe manual lock/unlock mutex for cross-effect commit-lane locking.
 (define-struct RtManualLock
@@ -368,6 +387,7 @@
   [obj-flush-max-commits : AtomicU64]
   [obj-dirty-commits     : AtomicU64]
   [obj-policy            : (Mutex RtObjPolicy)]
+  [local-committer-ready : AtomicU64]
   [obj-sync-ms           : AtomicU64]
   [obj-max-stale-ms      : AtomicU64]
   [obj-last-sync-ms      : AtomicU64])

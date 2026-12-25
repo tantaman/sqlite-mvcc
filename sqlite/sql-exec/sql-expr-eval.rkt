@@ -205,16 +205,16 @@
                           [tmp : (Ref SqlResultCell)] [idx : u64]
                           [k : (Fn ([v : (Ref SqlResultCell)]) -> R)]) -> R
   #:inline always
-  (cond
-    [(and (= src 3) (< idx n0)) (let-view ([c (slice-at row0 idx)]) (k c))]
-    [(and (= src 4) (< idx n1)) (let-view ([c (slice-at row1 idx)]) (k c))]
-    [(and (= src 2) (< idx np)) (let-view ([c (slice-at params idx)]) (k c))]
-    [(= src 1)
+  (match src
+    [3 #:when (< idx n0) (let-view ([c (slice-at row0 idx)]) (k c))]
+    [4 #:when (< idx n1) (let-view ([c (slice-at row1 idx)]) (k c))]
+    [2 #:when (< idx np) (let-view ([c (slice-at params idx)]) (k c))]
+    [1
      (let-view ([(xs n) (optional-box-view slot)])
        (if (> n 0)
            (let-view ([e (slice-at xs 0)]) (with-view ([lit e -> lit]) (k lit)))
            (k tmp)))]
-    [else (k tmp)]))
+    [_ (k tmp)]))
 
 (define-fn (with-expr-leaf #:forall (R)
                            [src : i32] [e : (Ref SqlExpr)]
@@ -224,12 +224,12 @@
                            [tmp : (Ref SqlResultCell)] [idx : u64]
                            [k : (Fn ([v : (Ref SqlResultCell)]) -> R)]) -> R
   #:inline always
-  (cond
-    [(and (= src 3) (< idx n0)) (let-view ([c (slice-at row0 idx)]) (k c))]
-    [(and (= src 4) (< idx n1)) (let-view ([c (slice-at row1 idx)]) (k c))]
-    [(and (= src 2) (< idx np)) (let-view ([c (slice-at params idx)]) (k c))]
-    [(= src 1) (with-view ([lit e -> lit]) (k lit))]
-    [else (k tmp)]))
+  (match src
+    [3 #:when (< idx n0) (let-view ([c (slice-at row0 idx)]) (k c))]
+    [4 #:when (< idx n1) (let-view ([c (slice-at row1 idx)]) (k c))]
+    [2 #:when (< idx np) (let-view ([c (slice-at params idx)]) (k c))]
+    [1 (with-view ([lit e -> lit]) (k lit))]
+    [_ (k tmp)]))
 
 (define-fn (take-opt-cell [src : i32] [slot : (Ref (OptionalBox SqlExpr))]
                           [row0 : (Ref (Slice SqlResultCell n0))] [n0 : u64]
@@ -237,16 +237,16 @@
                           [params : (Ref (Slice SqlResultCell np))] [np : u64]
                           [tmp : SqlResultCell] [idx : u64]) -> SqlResultCell
   #:inline always
-  (cond
-    [(and (= src 3) (< idx n0)) (let-view ([c (slice-at row0 idx)]) (sql-cell-clone c))]
-    [(and (= src 4) (< idx n1)) (let-view ([c (slice-at row1 idx)]) (sql-cell-clone c))]
-    [(and (= src 2) (< idx np)) (let-view ([c (slice-at params idx)]) (sql-cell-clone c))]
-    [(= src 1)
+  (match src
+    [3 #:when (< idx n0) (let-view ([c (slice-at row0 idx)]) (sql-cell-clone c))]
+    [4 #:when (< idx n1) (let-view ([c (slice-at row1 idx)]) (sql-cell-clone c))]
+    [2 #:when (< idx np) (let-view ([c (slice-at params idx)]) (sql-cell-clone c))]
+    [1
      (let-view ([(xs n) (optional-box-view slot)])
        (if (> n 0)
            (let-view ([e (slice-at xs 0)]) (with-view ([lit e -> lit]) (sql-cell-clone lit)))
            (sql-null-cell)))]
-    [else tmp]))
+    [_ tmp]))
 
 (define-fn (cell-tag-fast [src : i32] [slot : (Ref (OptionalBox SqlExpr))]
                           [row0 : (Ref (Slice SqlResultCell n0))] [n0 : u64]
@@ -533,11 +533,11 @@
                                [idx : u64]
                                [k : (Fn ([v : (Ref SqlResultCell)]) -> R)]) -> R
   #:inline always
-  (cond
-    [(and (= src 3) (< idx n0)) (let-view ([c (slice-at row0 idx)]) (k c))]
-    [(and (= src 4) (< idx n1)) (let-view ([c (slice-at row1 idx)]) (k c))]
-    [(and (= src 2) (< idx np)) (let-view ([c (slice-at params idx)]) (k c))]
-    [else (with-view ([lit e -> lit]) (k lit))]))
+  (match src
+    [3 #:when (< idx n0) (let-view ([c (slice-at row0 idx)]) (k c))]
+    [4 #:when (< idx n1) (let-view ([c (slice-at row1 idx)]) (k c))]
+    [2 #:when (< idx np) (let-view ([c (slice-at params idx)]) (k c))]
+    [_ (with-view ([lit e -> lit]) (k lit))]))
 
 ;; Evaluate integer arithmetic trees (`+`, `-`, `*`, `/`, `%`) in unboxed `i64`.
 ;; On overflow, division by zero, or non-integer leaves, returns `(PureInt #f 0)`.
@@ -1080,11 +1080,10 @@
 (define-fn (fast-expr-affinity [e : (Ref SqlExpr)] [ctx : (Ref SqlEvalCtx)]) -> u8
   #:effects (ScopeColBind)
   #:inline always
-  (let ([k (field e kind)])
-    (cond
-      [(or (= k EXPR_LIT) (= k EXPR_PARAM)) AFF_NONE]
-      [(fast-col-bound? e ctx) (field e bind-aff)]
-      [else (sql-expr-affinity e #t)])))
+  (match (field e kind)
+    [(or EXPR_LIT EXPR_PARAM) AFF_NONE]
+    [_ #:when (fast-col-bound? e ctx) (field e bind-aff)]
+    [_ (sql-expr-affinity e #t)]))
 
 ;; Under a cast or a unary plus the column may already be bound too.
 (define-fn (operand-collation [colls : (Ref SqlCollations)] [e : (Ref SqlExpr)]

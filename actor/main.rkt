@@ -1,35 +1,34 @@
 #lang racket/base
 
-;; #lang actor — Cooperative Non-Reentrant Actor Surface Language over #lang bedrock.
+;; #lang actor — Multi-Core Refcounted Non-Reentrant Actor Surface Language over #lang bedrock.
 ;;
 ;; Re-exports all of #lang bedrock plus concise actor surface syntax:
-;;   - `(yield)`                      -> `(perform Suspend)`
-;;   - `(spawn ActorName init ...)`   -> `(actor-spawn ActorName init ...)`
-;;   - `(send! actor Msg arg ...)`    -> `(actor-send! actor Msg arg ...)`
-;;   - `(ask! actor Msg arg ...)`     -> `(actor-ask! actor Msg arg ...)`
+;;   - `(yield)`                                         -> `(perform Suspend)`
+;;   - `(spawn ActorName init ...)`                      -> `(actor-spawn ActorName init ...)`
+;;   - `(send! actor Msg arg ...)`                       -> `(actor-send! actor Msg arg ...)`
+;;   - `(ask! actor Msg arg ...)`                        -> `(actor-ask! actor Msg arg ...)`
+;;   - `(ask-or! actor Msg arg ... #:or fallback)`       -> `(actor-ask-or! actor Msg arg ... #:or fallback)`
+;;   - `(ask-timeout-or! actor Msg arg ... #:timeout ns #:or fallback)`
+;;                                                       -> `(actor-ask-timeout-or! actor Msg arg ... #:timeout ns #:or fallback)`
+;;   - `(self-actor)`                                    -> `(actor-self)`
+;;   - `(clone-actor actor)`                             -> `(actor-clone actor)`
+;;   - `(stop! actor)`                                   -> `(actor-stop! actor)`
+;;   - `(stopped? actor)`                                -> `(actor-is-stopped? actor)`
 ;;
-;; All actor declarations, handlers, message sendability, epoch-pinning
-;; (no `yield`/`ask!`/`Suspend` inside `with-epoch`, `#:no-suspend`, or `#:drop`),
-;; and non-recursive `Suspend` constraints are enforced by Bedrock's single
-;; trusted kernel checker.
-;; Suspension is colourless: functions, actor handlers, tests, and `export-c`
-;; entry points may `yield` or `ask!` without declaring `#:effects (Suspend)` or
-;; installing root `handle` wrappers, while `#:no-suspend` opts into a static
-;; no-suspension guarantee. An actor's fields are reachable only through `self`
-;; in its own handlers.
-;;
-;; Native code runs actors on the thread that spawned them, each handler to
-;; completion: `send!` queues, `ask!` runs the target in place after the messages
-;; already queued for it, and an `ask!` to an actor whose handler is running
-;; aborts as a deadlock (see actor-runtime-c-source in bedrock/compiler/c-runtime.rkt).
+;; All actor declarations, handlers, message & field sendability, refcounted lifecycle,
+;; epoch-pinning (no `yield`/`ask!`/`Suspend` inside `with-epoch`, `#:no-suspend`, or `#:drop`),
+;; and non-recursive `Suspend` constraints are enforced by Bedrock's single trusted kernel checker.
 
 (module impl racket/base
   (require (for-syntax racket/base)
            (only-in bedrock
                     perform Suspend
-                    actor-spawn actor-send! actor-ask!))
+                    actor-spawn actor-send! actor-ask!
+                    actor-ask-or! actor-ask-timeout-or!
+                    actor-clone actor-self actor-stop! actor-is-stopped?))
 
-  (provide yield spawn send! ask!)
+  (provide yield spawn send! ask! ask-or! ask-timeout-or!
+           self-actor clone-actor stop! stopped?)
 
   (define-syntax (yield stx)
     (syntax-case stx ()
@@ -72,7 +71,51 @@
         'bedrock-context
         (format "actor `(ask! ... ~a ...)`" (syntax-e #'msg-name)))]
       [_
-       (raise-syntax-error 'ask! "expected `(ask! actor-ref MsgName arg ...)`" stx)])))
+       (raise-syntax-error 'ask! "expected `(ask! actor-ref MsgName arg ...)`" stx)]))
+
+  (define-syntax (ask-or! stx)
+    (syntax-case stx ()
+      [(_ actor-ref msg-name rest ...)
+       (identifier? #'msg-name)
+       (syntax-property
+        (syntax/loc stx (actor-ask-or! actor-ref msg-name rest ...))
+        'bedrock-context
+        (format "actor `(ask-or! ... ~a ...)`" (syntax-e #'msg-name)))]
+      [_
+       (raise-syntax-error 'ask-or! "expected `(ask-or! actor-ref MsgName arg ... #:or fallback)`" stx)]))
+
+  (define-syntax (ask-timeout-or! stx)
+    (syntax-case stx ()
+      [(_ actor-ref msg-name rest ...)
+       (identifier? #'msg-name)
+       (syntax-property
+        (syntax/loc stx (actor-ask-timeout-or! actor-ref msg-name rest ...))
+        'bedrock-context
+        (format "actor `(ask-timeout-or! ... ~a ...)`" (syntax-e #'msg-name)))]
+      [_
+       (raise-syntax-error 'ask-timeout-or!
+                           "expected `(ask-timeout-or! actor-ref MsgName arg ... #:timeout ns #:or fallback)`"
+                           stx)]))
+
+  (define-syntax (self-actor stx)
+    (syntax-case stx ()
+      [(_) (syntax/loc stx (actor-self))]
+      [_ (raise-syntax-error 'self-actor "expected `(self-actor)` with no arguments" stx)]))
+
+  (define-syntax (clone-actor stx)
+    (syntax-case stx ()
+      [(_ a) (syntax/loc stx (actor-clone a))]
+      [_ (raise-syntax-error 'clone-actor "expected `(clone-actor actor)`" stx)]))
+
+  (define-syntax (stop! stx)
+    (syntax-case stx ()
+      [(_ a) (syntax/loc stx (actor-stop! a))]
+      [_ (raise-syntax-error 'stop! "expected `(stop! actor)`" stx)]))
+
+  (define-syntax (stopped? stx)
+    (syntax-case stx ()
+      [(_ a) (syntax/loc stx (actor-is-stopped? a))]
+      [_ (raise-syntax-error 'stopped? "expected `(stopped? actor)`" stx)])))
 
 (require (only-in bedrock
                   [#%module-begin br:#%module-begin]
@@ -91,4 +134,10 @@
          yield
          spawn
          send!
-         ask!)
+         ask!
+         ask-or!
+         ask-timeout-or!
+         self-actor
+         clone-actor
+         stop!
+         stopped?)

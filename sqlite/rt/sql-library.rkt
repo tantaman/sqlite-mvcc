@@ -18,7 +18,6 @@
 
 (provide sql-lib-uri-enabled
          sql-lib-shared-cache-enabled
-         sql-lib-shutdown
          sql-lib-config
          sql-lib-version
          sql-lib-version-number
@@ -126,9 +125,6 @@
 
 (define-fn (sql-lib-shared-cache-enabled) -> i32
   (trunc i32 (atomic-load (static-ref G_SHARED_CACHE_ENABLED) #:order acquire)))
-
-(define-fn (sql-lib-shutdown) -> i32
-  LIB_OK)
 
 (define-fn (sql-lib-config [op : i32] [ap : (Ptr u8)]) -> i32
   (switch op

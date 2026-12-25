@@ -14,9 +14,12 @@
          result-unwrap-or-else
          result-map
          result-map-err
-         result-and-then)
+         result-and-then
+         result-clone
+         result-eq?
+         result-hash)
 
-(define-union Result #:forall (T E)
+(define-union Result #:forall (T E) #:derive (clone eq hash)
   (Ok [val : T])
   (Err [err : E]))
 

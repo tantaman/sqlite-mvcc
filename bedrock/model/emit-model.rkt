@@ -384,6 +384,10 @@
       [(e-actor-spawn _ inits _ _) (for/fold ([m h]) ([a (in-list inits)]) (walk a m))]
       [(e-actor-send a _ args _ _) (for/fold ([m (walk a h)]) ([x (in-list args)]) (walk x m))]
       [(e-actor-ask a _ args _ _) (for/fold ([m (walk a h)]) ([x (in-list args)]) (walk x m))]
+      [(e-actor-ask-or a _ args t fb _ _)
+       (define h1 (for/fold ([m (walk a h)]) ([x (in-list args)]) (walk x m)))
+       (define h2 (if t (walk t h1) h1))
+       (walk fb h2)]
       [_ h]))
   (define (walk-view v h)
     (match v
@@ -490,6 +494,11 @@
       [(e-actor-spawn _ inits _ _) (for/or ([a (in-list inits)]) (walk a #t))]
       [(e-actor-send a _ args _ _) (or (walk a #f) (for/or ([x (in-list args)]) (walk x #t)))]
       [(e-actor-ask a _ args _ _) (or (walk a #f) (for/or ([x (in-list args)]) (walk x #t)))]
+      [(e-actor-ask-or a _ args t fb _ _)
+       (or (walk a #f)
+           (for/or ([x (in-list args)]) (walk x #t))
+           (and t (walk t #t))
+           (walk fb #t))]
       [_ #f]))
   (walk e #t))
 
@@ -1140,6 +1149,18 @@
                       #,(quote-datum msg-name)
                       #,@arg-stxs)]
 
+    [(e-actor-ask-or actor-expr msg-name args timeout-expr fallback-expr _ _)
+     (define arg-stxs (map (lambda (x) (emit-arg x 'owned lenv ectx)) args))
+     (define fb-stx (emit-expr fallback-expr lenv ectx))
+     (define call-stx
+       #`(br:actor-ask-or! (br:read-val #,(emit-expr actor-expr lenv ectx))
+                           #,(quote-datum msg-name)
+                           (lambda () #,fb-stx)
+                           #,@arg-stxs))
+     (if timeout-expr
+         #`(begin (void (br:read-val #,(emit-expr timeout-expr lenv ectx))) #,call-stx)
+         call-stx)]
+
     [_ (error 'emit-model "unsupported kernel expression: ~v" e)]))
 
 ;; ============================================================================
@@ -1706,6 +1727,14 @@
      #`(br:maybe-uninit-take! #,(emit-arg (list-ref args 0) 'mut lenv ectx))]
     [(maybe-uninit-drop-in-place!)
      #`(br:maybe-uninit-drop-in-place! #,(emit-arg (list-ref args 0) 'mut lenv ectx))]
+
+    ;; --- Actors ---
+    [(actor-clone) #`(br:actor-clone #,(ea 0))]
+    [(actor-self) #'(br:actor-self)]
+    [(actor-stop!) #`(br:actor-stop! #,(ea 0))]
+    [(actor-is-stopped?) #`(br:actor-is-stopped? #,(ea 0))]
+    [(actor-drain!) #'(br:actor-drain!)]
+    [(actor-set-workers!) #`(br:actor-set-workers! #,(ea 0))]
 
     ;; --- Shared + Epochs ---
     [(share) #`(br:share #,(ea 0))]

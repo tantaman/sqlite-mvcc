@@ -2470,9 +2470,15 @@ impl<'a> ElabCtx<'a> {
                     Some(ed.ret_ty.clone())
                 }
             }
-            ExprKind::ActorAsk { actor, msg, .. } => {
-                let Type::Actor(aref) = self.guess_expr_ty(actor, local_tys, exclude_var)? else {
-                    return None;
+            ExprKind::ActorAsk { actor, msg, .. } | ExprKind::ActorAskOr { actor, msg, .. } => {
+                let actor_ty = self.guess_expr_ty(actor, local_tys, exclude_var)?;
+                let aref = match actor_ty {
+                    Type::Actor(r) => r,
+                    Type::Ref(inner) | Type::Mut(inner) => match *inner {
+                        Type::Actor(r) => r,
+                        _ => return None,
+                    },
+                    _ => return None,
                 };
                 let (_, ad) = self.env.lookup_actor(&aref)?;
                 ad.handlers
@@ -3075,12 +3081,50 @@ impl<'a> ElabCtx<'a> {
                     let handler_params = ctx
                         .guess_expr_ty(actor, local_tys, var_name)
                         .and_then(|t| match t {
-                            Type::Actor(aref) => ctx
-                                .env
+                            Type::Actor(aref) => Some(aref),
+                            Type::Ref(inner) | Type::Mut(inner) => match *inner {
+                                Type::Actor(aref) => Some(aref),
+                                _ => None,
+                            },
+                            _ => None,
+                        })
+                        .and_then(|aref| {
+                            ctx.env
                                 .lookup_actor(&aref)
                                 .and_then(|(_, ad)| ad.handlers.iter().find(|h| h.msg_name == *msg))
-                                .map(|h| h.params.clone()),
+                                .map(|h| h.params.clone())
+                        });
+                    if let Some(ps) = handler_params {
+                        for (a, p) in args.iter().zip(ps.iter()) {
+                            collect_expr(ctx, var_name, a, Some(&p.ty), local_tys, ws, acc);
+                        }
+                    } else {
+                        for a in args {
+                            collect_expr(ctx, var_name, a, None, local_tys, ws, acc);
+                        }
+                    }
+                }
+                ExprKind::ActorAskOr { actor, msg, args, timeout, fallback } => {
+                    collect_expr(ctx, var_name, actor, None, local_tys, ws, acc);
+                    if let Some(t) = timeout {
+                        collect_expr(ctx, var_name, t, Some(&Type::U64), local_tys, ws, acc);
+                    }
+                    collect_expr(ctx, var_name, fallback, expected, local_tys, ws, acc);
+                    let handler_params = ctx
+                        .guess_expr_ty(actor, local_tys, var_name)
+                        .and_then(|t| match t {
+                            Type::Actor(aref) => Some(aref),
+                            Type::Ref(inner) | Type::Mut(inner) => match *inner {
+                                Type::Actor(aref) => Some(aref),
+                                _ => None,
+                            },
                             _ => None,
+                        })
+                        .and_then(|aref| {
+                            ctx.env
+                                .lookup_actor(&aref)
+                                .and_then(|(_, ad)| ad.handlers.iter().find(|h| h.msg_name == *msg))
+                                .map(|h| h.params.clone())
                         });
                     if let Some(ps) = handler_params {
                         for (a, p) in args.iter().zip(ps.iter()) {
@@ -3537,42 +3581,41 @@ impl<'a> ElabCtx<'a> {
                         collect_expr(ctx, var_name, &arm.body, expected, &inner_tys, ws, acc);
                     }
                 }
+                ExprKind::RichMatch { target, arms, .. } => {
+                    collect_expr(ctx, var_name, target, None, local_tys, ws, acc);
+                    for arm in arms {
+                        let mut bvars = Vec::new();
+                        arm.pat.collect_bound_vars(&mut bvars);
+                        if bvars.iter().any(|v| v == var_name) {
+                            continue;
+                        }
+                        let mut inner_tys = local_tys.clone();
+                        for vn in bvars {
+                            inner_tys.insert(vn, None);
+                        }
+                        if let Some(ref g) = arm.guard {
+                            collect_expr(ctx, var_name, g, Some(&Type::Bool), &inner_tys, ws, acc);
+                        }
+                        collect_expr(ctx, var_name, &arm.body, expected, &inner_tys, ws, acc);
+                    }
+                }
                 ExprKind::LetElse {
                     target,
-                    tag,
-                    vars,
+                    pat,
                     body,
                     else_br,
                     ..
                 } => {
                     collect_expr(ctx, var_name, target, None, local_tys, ws, acc);
                     collect_expr(ctx, var_name, else_br, None, local_tys, ws, acc);
-                    if vars.iter().any(|v| v == var_name) {
+                    let mut bvars = Vec::new();
+                    pat.collect_bound_vars(&mut bvars);
+                    if bvars.iter().any(|v| v == var_name) {
                         return;
                     }
                     let mut inner_tys = local_tys.clone();
-                    let union_info = ctx
-                        .guess_expr_ty(target, local_tys, var_name)
-                        .and_then(|t| match t {
-                            Type::Union(r, ta) => {
-                                ctx.env.lookup_union(&r).map(|(_, ud)| {
-                                    let tenv: HashMap<String, Type> = ud
-                                        .forall
-                                        .iter()
-                                        .cloned()
-                                        .zip(ta.into_iter())
-                                        .collect();
-                                    (ud.clone(), tenv)
-                                })
-                            }
-                            _ => None,
-                        });
-                    for (idx, vn) in vars.iter().enumerate() {
-                        let fty = union_info.as_ref().and_then(|(ud, tenv)| {
-                            let vd = ud.variants.iter().find(|v| v.tag == *tag)?;
-                            vd.fields.get(idx).map(|f| f.ty.subst_types(tenv))
-                        });
-                        inner_tys.insert(vn.clone(), fty);
+                    for vn in bvars {
+                        inner_tys.insert(vn, None);
                     }
                     collect_expr(ctx, var_name, body, expected, &inner_tys, ws, acc);
                 }
@@ -3981,6 +4024,1996 @@ impl<'a> ElabCtx<'a> {
                 _ => Mode::Owned,
             }),
         }
+    }
+
+    /// Elaborate a rich `match` (or `let-else`) with nested union/struct/box patterns,
+    /// integer/bool/char/const literals, `(or ...)` alternations, and `#:when` guards,
+    /// compiling via Maranget decision-tree specialization into canonical Bedrock AST.
+    fn elab_rich_match(
+        &mut self,
+        target: &Expr,
+        parsed_mode: Mode,
+        arms: &[RichMatchArm],
+        expected: Option<&Type>,
+        pre_elab_arm: Option<(usize, Expr)>,
+        loc: &Loc,
+    ) -> Result<Expr, String> {
+        if arms.is_empty() {
+            return Err(format!(
+                "bedrock [elaborate]: {}: match must have at least one arm",
+                loc
+            ));
+        }
+        let t2 = self.elab_expr(target, None)?;
+        let (t_bmode, t_inner_ref) = Self::unwrap_borrow_ty(t2.ty_ref());
+        let t_inner_ty = t_inner_ref.clone();
+        let target_mode = self.resolve_match_target_mode(
+            parsed_mode,
+            &t2,
+            loc,
+            if pre_elab_arm.is_some() {
+                "let-else"
+            } else {
+                "match"
+            },
+        )?;
+
+        // Bind scrutinee once so every decision-tree branch reads a stable variable.
+        // If the scrutinee is a union/struct/box that will be split immediately on column 0
+        // (and no arm binds the whole scrutinee by name), pass `t2` directly to the outer
+        // `Match`/`DestructStruct`/`LetView` without an intermediate `Let` (preserving direct
+        // `#:from` borrow provenance on `(Option (Ref/Mut T))` calls!).
+        let root_bound_by_name = arms.iter().any(|a| {
+            let mut pat = &a.pat;
+            fn pat_binds_root(p: &MatchPat) -> bool {
+                match p {
+                    MatchPat::Ident {
+                        variant: None,
+                        const_ref: None,
+                        ..
+                    } => true,
+                    MatchPat::Or(alts, _) => alts.iter().any(pat_binds_root),
+                    _ => false,
+                }
+            }
+            let _ = &mut pat;
+            pat_binds_root(&a.pat)
+        });
+        let root_has_split = arms.first().is_some_and(|a| {
+            !matches!(a.pat, MatchPat::Wild)
+                && !matches!(
+                    a.pat,
+                    MatchPat::Ident {
+                        variant: None,
+                        const_ref: None,
+                        ..
+                    }
+                )
+        });
+        let can_inline_root = !root_bound_by_name
+            && root_has_split
+            && matches!(t_inner_ty, Type::Union(_, _) | Type::Box(_));
+
+        enum RootWrap {
+            None,
+            Direct(Expr),
+            Let(String, Expr, Type),
+            LetView {
+                is_mut: bool,
+                var: String,
+                view: ViewExpr,
+                ty: Type,
+            },
+        }
+        let (root_var, root_mode, root_wrap) = if can_inline_root {
+            let rv = self.fresh_sym("__rm");
+            (rv, target_mode, RootWrap::Direct(t2.clone()))
+        } else {
+            match &t2.kind {
+                ExprKind::Var {
+                    name,
+                    top_ref: None,
+                } if !self.vars.get(name).is_some_and(|v| v.is_var) => {
+                    (name.clone(), target_mode, RootWrap::None)
+                }
+                ExprKind::Field {
+                    target: ftarget,
+                    field_name,
+                } if matches!(target_mode, Mode::Ref | Mode::Mut) && t_bmode.is_none() => {
+                    let rv = self.fresh_sym("__rm");
+                    (
+                        rv.clone(),
+                        target_mode,
+                        RootWrap::LetView {
+                            is_mut: target_mode == Mode::Mut,
+                            var: rv,
+                            view: ViewExpr::Field(ftarget.clone(), field_name.clone()),
+                            ty: t_inner_ty.clone(),
+                        },
+                    )
+                }
+                ExprKind::Prim { op, args, .. }
+                    if op == "box-deref"
+                        && args.len() == 1
+                        && matches!(target_mode, Mode::Ref | Mode::Mut)
+                        && t_bmode.is_none() =>
+                {
+                    let rv = self.fresh_sym("__rm");
+                    (
+                        rv.clone(),
+                        target_mode,
+                        RootWrap::LetView {
+                            is_mut: target_mode == Mode::Mut,
+                            var: rv,
+                            view: ViewExpr::BoxDeref(Box::new(args[0].clone())),
+                            ty: t_inner_ty.clone(),
+                        },
+                    )
+                }
+                _ => {
+                    let rv = self.fresh_sym("__rm");
+                    let bound_ty = t2.ty_ref().clone();
+                    (
+                        rv.clone(),
+                        target_mode,
+                        RootWrap::Let(rv, t2.clone(), bound_ty),
+                    )
+                }
+            }
+        };
+
+        let saved_vars = self.vars.clone();
+        match &root_wrap {
+            RootWrap::None | RootWrap::Direct(_) => {}
+            RootWrap::Let(rv, _, bty) => match bty {
+                Type::Ref(inner) => {
+                    self.bind_var(rv.clone(), Mode::Ref, (**inner).clone(), false, false);
+                }
+                Type::Mut(inner) => {
+                    let m = if root_mode == Mode::Ref {
+                        Mode::Ref
+                    } else {
+                        Mode::Mut
+                    };
+                    self.bind_var(rv.clone(), m, (**inner).clone(), false, false);
+                }
+                _ => {
+                    self.bind_var(rv.clone(), Mode::Owned, bty.clone(), false, false);
+                }
+            },
+            RootWrap::LetView {
+                is_mut, var, ty, ..
+            } => {
+                let m = if *is_mut { Mode::Mut } else { Mode::Ref };
+                self.bind_var(var.clone(), m, ty.clone(), false, false);
+            }
+        }
+
+        let direct_expr = match &root_wrap {
+            RootWrap::Direct(e) => Some(e.clone()),
+            _ => None,
+        };
+        let cols = vec![MatchCol {
+            var: root_var.clone(),
+            mode: root_mode,
+            ty: t_inner_ty.clone(),
+            is_root: true,
+            direct_expr,
+        }];
+        let rows: Vec<MatchRow> = arms
+            .iter()
+            .enumerate()
+            .map(|(idx, a)| MatchRow {
+                pats: vec![a.pat.clone()],
+                guard: a.guard.clone(),
+                bindings: Vec::new(),
+                arm_idx: idx,
+            })
+            .collect();
+
+        // Pass 1 (with optional 1-time retry if an untyped int arm defaulted to `i64`
+        // before a later arm revealed a narrower/unsigned concrete integer type).
+        let mut state = RichMatchState {
+            arms,
+            pre_elab_arm: pre_elab_arm.as_ref(),
+            expected,
+            res_ty: None,
+            saw_untyped_int_default: false,
+            retry_hint: None,
+            leaf_budget: 256,
+            match_loc: loc.clone(),
+        };
+        let compiled_res = self.compile_match_matrix(&cols, &rows, &mut state, &[]);
+        let (compiled, final_ty) = match compiled_res {
+            Ok(expr) => {
+                if expected.is_none() {
+                    if let Some(hint_ty) = state.retry_hint.clone() {
+                        let mut state2 = RichMatchState {
+                            arms,
+                            pre_elab_arm: pre_elab_arm.as_ref(),
+                            expected: Some(&hint_ty),
+                            res_ty: None,
+                            saw_untyped_int_default: false,
+                            retry_hint: None,
+                            leaf_budget: 256,
+                            match_loc: loc.clone(),
+                        };
+                        let expr2 = match self.compile_match_matrix(&cols, &rows, &mut state2, &[])
+                        {
+                            Ok(e) => e,
+                            Err(err) => {
+                                self.vars = saved_vars;
+                                return Err(err);
+                            }
+                        };
+                        let ft = state2.res_ty.unwrap_or(Type::Never);
+                        (expr2, ft)
+                    } else {
+                        let ft = state.res_ty.unwrap_or(Type::Never);
+                        (expr, ft)
+                    }
+                } else {
+                    let ft = state.res_ty.unwrap_or(Type::Never);
+                    (expr, ft)
+                }
+            }
+            Err(err) => {
+                if expected.is_none() {
+                    if let Some(hint_ty) = state.retry_hint.clone() {
+                        let mut state2 = RichMatchState {
+                            arms,
+                            pre_elab_arm: pre_elab_arm.as_ref(),
+                            expected: Some(&hint_ty),
+                            res_ty: None,
+                            saw_untyped_int_default: false,
+                            retry_hint: None,
+                            leaf_budget: 256,
+                            match_loc: loc.clone(),
+                        };
+                        match self.compile_match_matrix(&cols, &rows, &mut state2, &[]) {
+                            Ok(expr2) => {
+                                let ft = state2.res_ty.unwrap_or(Type::Never);
+                                (expr2, ft)
+                            }
+                            Err(err2) => {
+                                self.vars = saved_vars;
+                                return Err(err2);
+                            }
+                        }
+                    } else {
+                        self.vars = saved_vars;
+                        return Err(err);
+                    }
+                } else {
+                    self.vars = saved_vars;
+                    return Err(err);
+                }
+            }
+        };
+        self.vars = saved_vars;
+
+        if final_ty != Type::Never {
+            check_expected(&final_ty, expected, loc, "match")?;
+        }
+
+        let wrapped = match root_wrap {
+            RootWrap::None | RootWrap::Direct(_) => compiled,
+            RootWrap::Let(rv, init, bty) => Expr::new(
+                ExprKind::Let {
+                    bindings: vec![LetBinding {
+                        name: rv,
+                        mode: Mode::Owned,
+                        ty_ann: Some(bty),
+                        init,
+                    }],
+                    kind: LetKind::Sequential,
+                    body: Box::new(compiled),
+                    drops: Vec::new(),
+                },
+                Some(final_ty),
+                loc.clone(),
+            ),
+            RootWrap::LetView {
+                is_mut, var, view, ..
+            } => Expr::new(
+                ExprKind::LetView {
+                    is_mut,
+                    names: vec![var],
+                    view,
+                    body: Box::new(compiled),
+                },
+                Some(final_ty),
+                loc.clone(),
+            ),
+        };
+        Ok(wrapped)
+    }
+
+    fn classify_ident_pattern(
+        &self,
+        raw: &str,
+        bound: &str,
+        variant: &Option<(KRef, String)>,
+        const_ref: &Option<KRef>,
+        ploc: &Loc,
+        col: &MatchCol,
+        arm: &RichMatchArm,
+    ) -> Result<IdentPatClass, String> {
+        match &col.ty {
+            Type::Union(uref, _) => {
+                if let Some((u2, orig)) = variant {
+                    let (cr1, ud1) = self.env.lookup_union(uref).ok_or_else(|| {
+                        format!(
+                            "bedrock [elaborate]: {}: unknown union `{}`",
+                            ploc, uref.name
+                        )
+                    })?;
+                    let (cr2, ud2) = self.env.lookup_union(u2).ok_or_else(|| {
+                        format!(
+                            "bedrock [elaborate]: {}: unknown union `{}`",
+                            ploc, u2.name
+                        )
+                    })?;
+                    if !k_ref_same(&cr1, &cr2) {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: variant `{}` belongs to union `{}`, not `{}`",
+                            ploc, raw, ud2.name, ud1.name
+                        ));
+                    }
+                    let vd = ud1.variants.iter().find(|v| v.tag == *orig).ok_or_else(|| {
+                        format!(
+                            "bedrock [elaborate]: {}: unknown variant `{}` in union `{}`",
+                            ploc, orig, ud1.name
+                        )
+                    })?;
+                    if !vd.fields.is_empty() {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: variant `{}` has {} field(s), but pattern binds 0",
+                            ploc,
+                            orig,
+                            vd.fields.len()
+                        ));
+                    }
+                    return Ok(IdentPatClass::NullaryVariant(orig.clone()));
+                }
+                // Also resolve unimported variant tags directly against the scrutinee's union
+                // (e.g. matching `None` on a returned `(Option T)` without explicit `(require bedrock/std/option)`).
+                if let Some((_, ud1)) = self.env.lookup_union(uref) {
+                    if let Some(vd) = ud1.variants.iter().find(|v| v.tag == raw) {
+                        if !vd.fields.is_empty() {
+                            return Err(format!(
+                                "bedrock [elaborate]: {}: variant `{}` has {} field(s), but pattern binds 0",
+                                ploc,
+                                raw,
+                                vd.fields.len()
+                            ));
+                        }
+                        return Ok(IdentPatClass::NullaryVariant(raw.to_string()));
+                    }
+                }
+                if col.is_root
+                    && raw.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                    && !expr_mentions_var(&arm.body, bound)
+                    && arm
+                        .guard
+                        .as_ref()
+                        .map_or(true, |g| !expr_mentions_var(g, bound))
+                {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: unknown variant `{}` in union `{}`",
+                        ploc, raw, uref.name
+                    ));
+                }
+                Ok(IdentPatClass::Bind(bound.to_string()))
+            }
+            Type::Int(w, signed) => {
+                if let Some(cref) = const_ref {
+                    let (_, cdecl) = self.env.lookup_const(cref).ok_or_else(|| {
+                        format!(
+                            "bedrock [elaborate]: {}: unknown constant `{}` in match pattern",
+                            ploc, cref.name
+                        )
+                    })?;
+                    if !cdecl.ty.is_int() {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: match constant `{}` has type `{}`, expected `{}`",
+                            ploc, cref.name, cdecl.ty, col.ty
+                        ));
+                    }
+                    let ExprKind::Int(v) = cdecl.init.kind else {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: match constant `{}` did not fold to an integer literal",
+                            ploc, cref.name
+                        ));
+                    };
+                    check_pat_int_range(v, *w, *signed, &col.ty, ploc)?;
+                    return Ok(IdentPatClass::IntLit(v));
+                }
+                if variant.is_some() {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: variant pattern `{}` cannot match integer type `{}`",
+                        ploc, raw, col.ty
+                    ));
+                }
+                Ok(IdentPatClass::Bind(bound.to_string()))
+            }
+            Type::Bool => {
+                if let Some(cref) = const_ref {
+                    let (_, cdecl) = self.env.lookup_const(cref).ok_or_else(|| {
+                        format!(
+                            "bedrock [elaborate]: {}: unknown constant `{}` in match pattern",
+                            ploc, cref.name
+                        )
+                    })?;
+                    if cdecl.ty != Type::Bool {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: match constant `{}` has type `{}`, expected `bool`",
+                            ploc, cref.name, cdecl.ty
+                        ));
+                    }
+                    let ExprKind::Bool(b) = cdecl.init.kind else {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: match constant `{}` did not fold to a boolean literal",
+                            ploc, cref.name
+                        ));
+                    };
+                    return Ok(IdentPatClass::BoolLit(b));
+                }
+                if variant.is_some() {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: variant pattern `{}` cannot match `bool`",
+                        ploc, raw
+                    ));
+                }
+                Ok(IdentPatClass::Bind(bound.to_string()))
+            }
+            _ => {
+                if variant.is_some() {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: variant pattern `{}` cannot match type `{}`",
+                        ploc, raw, col.ty
+                    ));
+                }
+                if const_ref.is_some() {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: constant pattern `{}` cannot match type `{}`",
+                        ploc, raw, col.ty
+                    ));
+                }
+                Ok(IdentPatClass::Bind(bound.to_string()))
+            }
+        }
+    }
+
+    fn pat_is_wild_or_bind(&self, pat: &MatchPat, col: &MatchCol, arm: &RichMatchArm) -> Result<Option<Option<String>>, String> {
+        match pat {
+            MatchPat::Wild => Ok(Some(None)),
+            MatchPat::Ident {
+                raw,
+                bound,
+                variant,
+                const_ref,
+                loc,
+            } => match self.classify_ident_pattern(raw, bound, variant, const_ref, loc, col, arm)? {
+                IdentPatClass::Bind(b) => Ok(Some(Some(b))),
+                IdentPatClass::NullaryVariant(_)
+                | IdentPatClass::IntLit(_)
+                | IdentPatClass::BoolLit(_) => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+
+    fn col_scalar_val(col: &MatchCol, loc: &Loc) -> Expr {
+        let vexpr = Expr::new(
+            ExprKind::Var {
+                name: col.var.clone(),
+                top_ref: None,
+            },
+            Some(col.ty.clone()),
+            loc.clone(),
+        );
+        if col.mode == Mode::Owned {
+            vexpr
+        } else {
+            Expr::new(
+                ExprKind::Prim {
+                    op: "deref".to_string(),
+                    type_arg: None,
+                    order: None,
+                    args: vec![vexpr],
+                },
+                Some(col.ty.clone()),
+                loc.clone(),
+            )
+        }
+    }
+
+    fn expand_or_in_col(
+        rows: &[MatchRow],
+        col_idx: usize,
+        budget: &mut usize,
+        loc: &Loc,
+    ) -> Result<Vec<MatchRow>, String> {
+        let mut out = Vec::with_capacity(rows.len());
+        fn push_expanded(
+            row: &MatchRow,
+            pat: &MatchPat,
+            col_idx: usize,
+            out: &mut Vec<MatchRow>,
+            budget: &mut usize,
+            loc: &Loc,
+        ) -> Result<(), String> {
+            match pat {
+                MatchPat::Or(alts, _) => {
+                    for a in alts {
+                        push_expanded(row, a, col_idx, out, budget, loc)?;
+                    }
+                    Ok(())
+                }
+                other => {
+                    if *budget == 0 {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: rich `match` pattern expansion exceeded complexity budget",
+                            loc
+                        ));
+                    }
+                    *budget -= 1;
+                    let mut nr = row.clone();
+                    nr.pats[col_idx] = other.clone();
+                    out.push(nr);
+                    Ok(())
+                }
+            }
+        }
+        for r in rows {
+            if matches!(r.pats[col_idx], MatchPat::Or(_, _)) {
+                push_expanded(r, &r.pats[col_idx], col_idx, &mut out, budget, loc)?;
+            } else {
+                out.push(r.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    fn compile_match_matrix(
+        &mut self,
+        cols: &[MatchCol],
+        rows: &[MatchRow],
+        state: &mut RichMatchState<'_>,
+        ctx_path: &[String],
+    ) -> Result<Expr, String> {
+        if rows.is_empty() {
+            let under = if ctx_path.is_empty() {
+                String::new()
+            } else {
+                format!(" (under `{}`)", ctx_path.join(" -> "))
+            };
+            return Err(format!(
+                "bedrock [elaborate]: {}: non-exhaustive match{}: add a wildcard `_` or missing case",
+                state.match_loc, under
+            ));
+        }
+
+        // Find the first column where row 0 has a non-wildcard/non-binding pattern.
+        let mut split_col: Option<usize> = None;
+        let mut row0_binds: Vec<(String, usize)> = Vec::new();
+        let row0_arm = &state.arms[rows[0].arm_idx];
+        for (c_idx, pat) in rows[0].pats.iter().enumerate() {
+            match self.pat_is_wild_or_bind(pat, &cols[c_idx], row0_arm)? {
+                Some(Some(bname)) => row0_binds.push((bname, c_idx)),
+                Some(None) => {}
+                None => {
+                    split_col = Some(c_idx);
+                    break;
+                }
+            }
+        }
+
+        // Base case: row 0 matches all remaining columns unconditionally (modulo guard).
+        if split_col.is_none() {
+            if state.leaf_budget == 0 {
+                return Err(format!(
+                    "bedrock [elaborate]: {}: rich `match` decision tree exceeded leaf budget",
+                    state.match_loc
+                ));
+            }
+            state.leaf_budget -= 1;
+
+            let row0 = &rows[0];
+            let arm = &state.arms[row0.arm_idx];
+
+            // Pre-elaborated arm (used for `let-else` fallback `else_br`).
+            if let Some((pre_idx, pre_expr)) = state.pre_elab_arm {
+                if row0.arm_idx == *pre_idx && row0.guard.is_none() {
+                    let at = pre_expr.ty_ref().clone();
+                    state.res_ty = Some(match state.res_ty.take() {
+                        Some(prev) => reconcile_types(&prev, &at, &arm.loc)?,
+                        None => at,
+                    });
+                    return Ok(pre_expr.clone());
+                }
+            }
+
+            let mut all_bindings = row0.bindings.clone();
+            for (bname, c_idx) in row0_binds {
+                all_bindings.push(PatBinding::Var {
+                    pat_var: bname,
+                    col_var: cols[c_idx].var.clone(),
+                    mode: cols[c_idx].mode,
+                    ty: cols[c_idx].ty.clone(),
+                });
+            }
+
+            // Build rename map (pat_var -> col_var) and any reconstructed owned bindings.
+            let mut ren: HashMap<String, String> = HashMap::new();
+            let mut rebuilt: Vec<(String, Expr, Type)> = Vec::new();
+            for b in &all_bindings {
+                match b {
+                    PatBinding::Var {
+                        pat_var, col_var, ..
+                    } => {
+                        if pat_var != "_" && pat_var != col_var {
+                            ren.insert(pat_var.clone(), col_var.clone());
+                        }
+                    }
+                    PatBinding::Rebuilt { pat_var, expr, ty } => {
+                        if pat_var != "_" {
+                            rebuilt.push((pat_var.clone(), expr.clone(), ty.clone()));
+                        }
+                    }
+                }
+            }
+
+            // Helper to run an elaboration closure with bound pattern modes active.
+            let saved_vars = self.vars.clone();
+            for (rv, _, rty) in &rebuilt {
+                self.bind_var(rv.clone(), Mode::Owned, rty.clone(), false, false);
+            }
+
+            // Guarded arm: elaborate guard with non-scalar bindings narrowed to `Ref`,
+            // and reject any move or mutable borrow of a pattern binding inside `#:when`.
+            if let Some(ref guard_raw) = row0.guard {
+                let guard_sub = subst_vars_in_expr(guard_raw, &ren);
+                let saved_for_guard = self.vars.clone();
+                let mut guard_ref_vars: HashSet<String> = HashSet::new();
+                for b in &all_bindings {
+                    match b {
+                        PatBinding::Var { col_var, ty, .. } => {
+                            let is_prim_scalar = matches!(
+                                ty,
+                                Type::Int(_, _) | Type::Bool | Type::F64 | Type::Unit
+                            );
+                            if !is_prim_scalar {
+                                guard_ref_vars.insert(col_var.clone());
+                                if let Some(vb) = self.vars.get_mut(col_var) {
+                                    vb.mode = Mode::Ref;
+                                }
+                            }
+                        }
+                        PatBinding::Rebuilt { pat_var, ty, .. } => {
+                            let is_prim_scalar = matches!(
+                                ty,
+                                Type::Int(_, _) | Type::Bool | Type::F64 | Type::Unit
+                            );
+                            if !is_prim_scalar {
+                                guard_ref_vars.insert(pat_var.clone());
+                                if let Some(vb) = self.vars.get_mut(pat_var) {
+                                    vb.mode = Mode::Ref;
+                                }
+                            }
+                        }
+                    }
+                }
+                let g_res = self.elab_expr(&guard_sub, Some(&Type::Bool));
+                self.vars = saved_for_guard;
+                let g2 = match g_res {
+                    Ok(g) => g,
+                    Err(e) => {
+                        self.vars = saved_vars;
+                        return Err(e);
+                    }
+                };
+                if let Err(e) = check_guard_no_move_or_mut(&g2, &guard_ref_vars, self.env) {
+                    self.vars = saved_vars;
+                    return Err(e);
+                }
+
+                // Narrow any `Ref` bindings for body elaboration (e.g. `match #:ref (tmp)`).
+                let saved_for_body = self.vars.clone();
+                for b in &all_bindings {
+                    if let PatBinding::Var { col_var, mode, .. } = b {
+                        if *mode == Mode::Ref {
+                            if let Some(vb) = self.vars.get_mut(col_var) {
+                                vb.mode = Mode::Ref;
+                            }
+                        }
+                    }
+                }
+                let body_sub = subst_vars_in_expr(&arm.body, &ren);
+                let arm_is_untyped_int =
+                    state.expected.is_none() && self.is_untyped_int_expr(&body_sub);
+                let arm_exp = state
+                    .expected
+                    .or_else(|| state.res_ty.as_ref().filter(|t| **t != Type::Never));
+                let then_res = self.elab_expr(&body_sub, arm_exp);
+                self.vars = saved_for_body;
+                let mut then2 = match then_res {
+                    Ok(e) => e,
+                    Err(e) => {
+                        self.vars = saved_vars;
+                        return Err(e);
+                    }
+                };
+                if arm_is_untyped_int && state.res_ty.is_none() {
+                    state.saw_untyped_int_default = true;
+                }
+                let then_ty = then2.ty_ref().clone();
+                self.reconcile_rich_arm_ty(state, &then_ty, arm_is_untyped_int, &arm.loc)?;
+                // Restore outer vars before compiling fallback rows (else branch).
+                self.vars = saved_vars;
+
+                let else2 = self.compile_match_matrix(cols, &rows[1..], state, ctx_path)?;
+                let if_ty = reconcile_types(then2.ty_ref(), else2.ty_ref(), &arm.loc)?;
+                // If rebuilt bindings were needed for this arm, wrap `then` (or both if guard used them).
+                if !rebuilt.is_empty() {
+                    // Guard may reference rebuilt bindings, so wrap the whole `If` in the `Let`
+                    // ONLY when `else` does not move the underlying fields — actually rebuilt bindings
+                    // consume the union's fields, so for guarded arms with rebuilt bindings, reject
+                    // cleanly (guarded fallback binding after owned destructure).
+                    let _ = &mut then2;
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: cannot use `#:when` guard on a catch-all binding after destructuring an owned non-copyable value; use `#:ref` or match variants explicitly",
+                        arm.loc
+                    ));
+                }
+                return Ok(Expr::new(
+                    ExprKind::If {
+                        cond: Box::new(g2),
+                        then_br: Box::new(then2),
+                        else_br: Box::new(else2),
+                    },
+                    Some(if_ty),
+                    arm.loc.clone(),
+                ));
+            }
+
+            // Unguarded leaf arm: narrow `Ref` column bindings if needed and elaborate body.
+            for b in &all_bindings {
+                if let PatBinding::Var { col_var, mode, .. } = b {
+                    if *mode == Mode::Ref {
+                        if let Some(vb) = self.vars.get_mut(col_var) {
+                            vb.mode = Mode::Ref;
+                        }
+                    }
+                }
+            }
+            let body_sub = subst_vars_in_expr(&arm.body, &ren);
+            let arm_is_untyped_int =
+                state.expected.is_none() && self.is_untyped_int_expr(&body_sub);
+            let arm_exp = state
+                .expected
+                .or_else(|| state.res_ty.as_ref().filter(|t| **t != Type::Never));
+            let body_res = self.elab_expr(&body_sub, arm_exp);
+            self.vars = saved_vars;
+            let mut body2 = body_res?;
+            if arm_is_untyped_int && state.res_ty.is_none() {
+                state.saw_untyped_int_default = true;
+            }
+            let bty = body2.ty_ref().clone();
+            self.reconcile_rich_arm_ty(state, &bty, arm_is_untyped_int, &arm.loc)?;
+            for (rv, rexpr, rty) in rebuilt.into_iter().rev() {
+                body2 = Expr::new(
+                    ExprKind::Let {
+                        bindings: vec![LetBinding {
+                            name: rv,
+                            mode: Mode::Owned,
+                            ty_ann: Some(rty),
+                            init: rexpr,
+                        }],
+                        kind: LetKind::Sequential,
+                        body: Box::new(body2),
+                        drops: Vec::new(),
+                    },
+                    Some(bty.clone()),
+                    arm.loc.clone(),
+                );
+            }
+            return Ok(body2);
+        }
+
+        // Recursive step: split on column `j`.
+        let j = split_col.unwrap();
+        let rows = Self::expand_or_in_col(rows, j, &mut state.leaf_budget, &state.match_loc)?;
+        let col = cols[j].clone();
+
+        match &col.ty {
+            Type::Union(uref, targs) => {
+                let (cr, udecl) = self.env.lookup_union(uref).ok_or_else(|| {
+                    format!(
+                        "bedrock [elaborate]: {}: unknown union `{}`",
+                        state.match_loc, uref.name
+                    )
+                })?;
+                if let Some(pkg) = self.foreign_opaque_union(&cr) {
+                    return Err(format!(
+                        "bedrock [package]: {}: cannot pattern-match opaque union `{}` outside its defining package `{}` (use its public API)",
+                        state.match_loc, udecl.name, pkg
+                    ));
+                }
+                let udecl = udecl.clone();
+                let tenv: HashMap<String, Type> = udecl
+                    .forall
+                    .iter()
+                    .cloned()
+                    .zip(targs.iter().cloned())
+                    .collect();
+
+                // Validate all patterns in column `j` and collect mentioned variant tags in source order.
+                let mut mentioned: Vec<String> = Vec::new();
+                let mut mentioned_set: HashSet<String> = HashSet::new();
+                let mut row_classes: Vec<UnionColClass> = Vec::with_capacity(rows.len());
+                for r in &rows {
+                    let r_arm = &state.arms[r.arm_idx];
+                    match &r.pats[j] {
+                        MatchPat::Wild => row_classes.push(UnionColClass::Wild),
+                        MatchPat::Ident {
+                            raw,
+                            bound,
+                            variant,
+                            const_ref,
+                            loc,
+                        } => match self.classify_ident_pattern(
+                            raw, bound, variant, const_ref, loc, &col, r_arm,
+                        )? {
+                            IdentPatClass::NullaryVariant(tag) => {
+                                if mentioned_set.insert(tag.clone()) {
+                                    mentioned.push(tag.clone());
+                                }
+                                row_classes.push(UnionColClass::Variant(tag, Vec::new()));
+                            }
+                            IdentPatClass::Bind(b) => row_classes.push(UnionColClass::Bind(b)),
+                            _ => unreachable!(),
+                        },
+                        MatchPat::Ctor {
+                            name,
+                            variant,
+                            args,
+                            loc,
+                            ..
+                        } => {
+                            let tag = if let Some((u2, orig)) = variant {
+                                let (cr2, ud2) = self.env.lookup_union(u2).ok_or_else(|| {
+                                    format!(
+                                        "bedrock [elaborate]: {}: unknown union `{}`",
+                                        loc, u2.name
+                                    )
+                                })?;
+                                if !k_ref_same(&cr, &cr2) {
+                                    // If another union in scope has the same tag name (e.g. local `Ok` vs `Result::Ok`),
+                                    // allow matching `udecl`'s variant with the same tag name!
+                                    if udecl.variants.iter().any(|v| v.tag == *name) {
+                                        name.clone()
+                                    } else {
+                                        return Err(format!(
+                                            "bedrock [elaborate]: {}: variant `{}` belongs to union `{}`, not `{}`",
+                                            loc, name, ud2.name, udecl.name
+                                        ));
+                                    }
+                                } else {
+                                    orig.clone()
+                                }
+                            } else if udecl.variants.iter().any(|v| v.tag == *name) {
+                                name.clone()
+                            } else {
+                                return Err(format!(
+                                    "bedrock [elaborate]: {}: unknown variant `{}` in union `{}`",
+                                    loc, name, udecl.name
+                                ));
+                            };
+                            let vd = udecl.variants.iter().find(|v| v.tag == tag).ok_or_else(|| {
+                                format!(
+                                    "bedrock [elaborate]: {}: unknown variant `{}` in union `{}`",
+                                    loc, tag, udecl.name
+                                )
+                            })?;
+                            if args.len() != vd.fields.len() {
+                                return Err(format!(
+                                    "bedrock [elaborate]: {}: variant `{}` has {} field(s), but pattern binds {}",
+                                    loc,
+                                    tag,
+                                    vd.fields.len(),
+                                    args.len()
+                                ));
+                            }
+                            if mentioned_set.insert(tag.clone()) {
+                                mentioned.push(tag.clone());
+                            }
+                            row_classes.push(UnionColClass::Variant(tag, args.clone()));
+                        }
+                        other => {
+                            return Err(format!(
+                                "bedrock [elaborate]: {}: pattern cannot match union `{}`",
+                                pat_loc(other, &r_arm.loc),
+                                udecl.name
+                            ));
+                        }
+                    }
+                }
+
+                let unmentioned: Vec<&KVariant> = udecl
+                    .variants
+                    .iter()
+                    .filter(|v| !mentioned_set.contains(&v.tag))
+                    .collect();
+                let col_is_resource = self.env.layout(8).is_resource(&col.ty);
+                let col_is_linear = col.mode == Mode::Owned && self.env.layout(8).is_linear(&col.ty);
+
+                // If `col` is an owned linear union, we cannot emit a wildcard `_` arm
+                // (ownership.rs rejects discarding owned linear unions via `_`), so expand
+                // all remaining variants explicitly.
+                let tags_to_emit: Vec<String> = if col_is_linear && !unmentioned.is_empty() {
+                    let mut all = mentioned.clone();
+                    for v in &unmentioned {
+                        all.push(v.tag.clone());
+                    }
+                    all
+                } else {
+                    mentioned.clone()
+                };
+                let emit_default_arm = !col_is_linear && !unmentioned.is_empty();
+
+                let mut match_arms: Vec<MatchArm> = Vec::new();
+                let mut arm_res_ty: Option<Type> = None;
+
+                for tag in &tags_to_emit {
+                    let vd = udecl.variants.iter().find(|v| v.tag == *tag).unwrap();
+                    let mut fvars = Vec::with_capacity(vd.fields.len());
+                    let mut fmodes = Vec::with_capacity(vd.fields.len());
+                    let mut ftypes = Vec::with_capacity(vd.fields.len());
+                    let mut sub_cols: Vec<MatchCol> = Vec::with_capacity(cols.len() - 1 + vd.fields.len());
+
+                    let saved = self.vars.clone();
+                    for (fi, f) in vd.fields.iter().enumerate() {
+                        let fv = self.fresh_sym(&format!("__mf{}", fi));
+                        let fty = f.ty.subst_types(&tenv);
+                        let (eff_mode, eff_ty) = match &fty {
+                            Type::Ref(inner) => (Mode::Ref, (**inner).clone()),
+                            Type::Mut(inner) => {
+                                let m = if col.mode == Mode::Ref {
+                                    Mode::Ref
+                                } else {
+                                    Mode::Mut
+                                };
+                                (m, (**inner).clone())
+                            }
+                            _ => (col.mode, fty.clone()),
+                        };
+                        self.bind_var(fv.clone(), eff_mode, eff_ty.clone(), false, false);
+                        sub_cols.push(MatchCol {
+                            var: fv.clone(),
+                            mode: eff_mode,
+                            ty: eff_ty,
+                            is_root: false,
+                            direct_expr: None,
+                        });
+                        fvars.push(fv);
+                        fmodes.push(col.mode);
+                        ftypes.push(fty);
+                    }
+                    for (ci, c) in cols.iter().enumerate() {
+                        if ci != j {
+                            sub_cols.push(c.clone());
+                        }
+                    }
+
+                    let mut sub_rows: Vec<MatchRow> = Vec::new();
+                    for (r, rc) in rows.iter().zip(row_classes.iter()) {
+                        match rc {
+                            UnionColClass::Variant(rtag, rargs) if rtag == tag => {
+                                let mut npats = rargs.clone();
+                                for (ci, p) in r.pats.iter().enumerate() {
+                                    if ci != j {
+                                        npats.push(p.clone());
+                                    }
+                                }
+                                sub_rows.push(MatchRow {
+                                    pats: npats,
+                                    guard: r.guard.clone(),
+                                    bindings: r.bindings.clone(),
+                                    arm_idx: r.arm_idx,
+                                });
+                            }
+                            UnionColClass::Wild => {
+                                let mut npats = vec![MatchPat::Wild; vd.fields.len()];
+                                for (ci, p) in r.pats.iter().enumerate() {
+                                    if ci != j {
+                                        npats.push(p.clone());
+                                    }
+                                }
+                                sub_rows.push(MatchRow {
+                                    pats: npats,
+                                    guard: r.guard.clone(),
+                                    bindings: r.bindings.clone(),
+                                    arm_idx: r.arm_idx,
+                                });
+                            }
+                            UnionColClass::Bind(bname) => {
+                                let mut npats = vec![MatchPat::Wild; vd.fields.len()];
+                                for (ci, p) in r.pats.iter().enumerate() {
+                                    if ci != j {
+                                        npats.push(p.clone());
+                                    }
+                                }
+                                let mut nbinds = r.bindings.clone();
+                                if col.mode == Mode::Owned && col_is_resource {
+                                    // Reconstruct the owned union value from the bound field temps
+                                    // so fallback arms like `[other (consume other)]` remain sound!
+                                    let field_exprs: Vec<Expr> = fvars
+                                        .iter()
+                                        .zip(ftypes.iter())
+                                        .map(|(fv, ft)| {
+                                            Expr::new(
+                                                ExprKind::Var {
+                                                    name: fv.clone(),
+                                                    top_ref: None,
+                                                },
+                                                Some(ft.clone()),
+                                                state.match_loc.clone(),
+                                            )
+                                        })
+                                        .collect();
+                                    let rebuilt_expr = Expr::new(
+                                        ExprKind::UnionMake {
+                                            union_ref: cr,
+                                            type_args: targs.clone(),
+                                            tag: tag.clone(),
+                                            field_exprs,
+                                        },
+                                        Some(col.ty.clone()),
+                                        state.match_loc.clone(),
+                                    );
+                                    nbinds.push(PatBinding::Rebuilt {
+                                        pat_var: bname.clone(),
+                                        expr: rebuilt_expr,
+                                        ty: col.ty.clone(),
+                                    });
+                                } else if col.mode == Mode::Mut {
+                                    self.vars = saved;
+                                    return Err(format!(
+                                        "bedrock [elaborate]: {}: cannot bind whole mutable union `{}` in fallback arm after destructuring another arm; use `_` or match variants explicitly",
+                                        state.arms[r.arm_idx].loc, bname
+                                    ));
+                                } else {
+                                    nbinds.push(PatBinding::Var {
+                                        pat_var: bname.clone(),
+                                        col_var: col.var.clone(),
+                                        mode: col.mode,
+                                        ty: col.ty.clone(),
+                                    });
+                                }
+                                sub_rows.push(MatchRow {
+                                    pats: npats,
+                                    guard: r.guard.clone(),
+                                    bindings: nbinds,
+                                    arm_idx: r.arm_idx,
+                                });
+                            }
+                            UnionColClass::Variant(_, _) => {}
+                        }
+                    }
+
+                    let mut next_path = ctx_path.to_vec();
+                    next_path.push(tag.clone());
+                    let body_res = self.compile_match_matrix(&sub_cols, &sub_rows, state, &next_path);
+                    self.vars = saved;
+                    let arm_body = body_res?;
+                    let at = arm_body.ty_ref().clone();
+                    arm_res_ty = Some(match arm_res_ty {
+                        Some(prev) => reconcile_types(&prev, &at, &state.match_loc)?,
+                        None => at,
+                    });
+                    match_arms.push(MatchArm {
+                        tag: Some(tag.clone()),
+                        vars: fvars,
+                        var_modes: fmodes,
+                        var_types: ftypes,
+                        body: arm_body,
+                        drops: Vec::new(),
+                        loc: state.match_loc.clone(),
+                    });
+                }
+
+                if emit_default_arm {
+                    let mut def_cols = Vec::with_capacity(cols.len() - 1);
+                    for (ci, c) in cols.iter().enumerate() {
+                        if ci != j {
+                            def_cols.push(c.clone());
+                        }
+                    }
+                    let mut def_rows = Vec::new();
+                    for (r, rc) in rows.iter().zip(row_classes.iter()) {
+                        match rc {
+                            UnionColClass::Wild => {
+                                let mut npats = Vec::with_capacity(r.pats.len() - 1);
+                                for (ci, p) in r.pats.iter().enumerate() {
+                                    if ci != j {
+                                        npats.push(p.clone());
+                                    }
+                                }
+                                def_rows.push(MatchRow {
+                                    pats: npats,
+                                    guard: r.guard.clone(),
+                                    bindings: r.bindings.clone(),
+                                    arm_idx: r.arm_idx,
+                                });
+                            }
+                            UnionColClass::Bind(bname) => {
+                                if col.mode == Mode::Owned && col_is_resource {
+                                    // For unmentioned variants in a wildcard arm, we cannot
+                                    // reconstruct `col` because `_` does not unpack fields.
+                                    // Expand unmentioned variants individually instead!
+                                    // Handle cleanly by returning a clear message or expanding:
+                                    // (Handled below by checking `has_owned_bind`!)
+                                    return Err(format!(
+                                        "bedrock [elaborate]: {}: catch-all binding `{}` on owned non-copyable union `{}` cannot follow destructured arms; use `#:ref` or match remaining variants explicitly",
+                                        state.arms[r.arm_idx].loc, bname, udecl.name
+                                    ));
+                                }
+                                if col.mode == Mode::Mut {
+                                    return Err(format!(
+                                        "bedrock [elaborate]: {}: catch-all binding `{}` on mutable union `{}` cannot follow destructured arms; use `_` or match remaining variants explicitly",
+                                        state.arms[r.arm_idx].loc, bname, udecl.name
+                                    ));
+                                }
+                                let mut npats = Vec::with_capacity(r.pats.len() - 1);
+                                for (ci, p) in r.pats.iter().enumerate() {
+                                    if ci != j {
+                                        npats.push(p.clone());
+                                    }
+                                }
+                                let mut nbinds = r.bindings.clone();
+                                nbinds.push(PatBinding::Var {
+                                    pat_var: bname.clone(),
+                                    col_var: col.var.clone(),
+                                    mode: col.mode,
+                                    ty: col.ty.clone(),
+                                });
+                                def_rows.push(MatchRow {
+                                    pats: npats,
+                                    guard: r.guard.clone(),
+                                    bindings: nbinds,
+                                    arm_idx: r.arm_idx,
+                                });
+                            }
+                            UnionColClass::Variant(_, _) => {}
+                        }
+                    }
+                    if def_rows.is_empty() {
+                        let missing = &unmentioned[0].tag;
+                        let under = if ctx_path.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (under `{}`)", ctx_path.join(" -> "))
+                        };
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: non-exhaustive match on union `{}`{}: missing variant `{}`",
+                            state.match_loc, udecl.name, under, missing
+                        ));
+                    }
+                    let def_body = self.compile_match_matrix(&def_cols, &def_rows, state, ctx_path)?;
+                    let dt = def_body.ty_ref().clone();
+                    arm_res_ty = Some(match arm_res_ty {
+                        Some(prev) => reconcile_types(&prev, &dt, &state.match_loc)?,
+                        None => dt,
+                    });
+                    match_arms.push(MatchArm {
+                        tag: None,
+                        vars: Vec::new(),
+                        var_modes: Vec::new(),
+                        var_types: Vec::new(),
+                        body: def_body,
+                        drops: Vec::new(),
+                        loc: state.match_loc.clone(),
+                    });
+                }
+
+                let target_expr = col.direct_expr.clone().unwrap_or_else(|| {
+                    Expr::new(
+                        ExprKind::Var {
+                            name: col.var.clone(),
+                            top_ref: None,
+                        },
+                        Some(col.ty.clone()),
+                        state.match_loc.clone(),
+                    )
+                });
+                Ok(Expr::new(
+                    ExprKind::Match {
+                        target: Box::new(target_expr),
+                        target_mode: col.mode,
+                        arms: match_arms,
+                    },
+                    Some(arm_res_ty.unwrap_or(Type::Never)),
+                    state.match_loc.clone(),
+                ))
+            }
+
+            Type::Struct(sref, targs) => {
+                let (cr, sdecl) = self.env.lookup_struct(sref).ok_or_else(|| {
+                    format!(
+                        "bedrock [elaborate]: {}: unknown struct `{}`",
+                        state.match_loc, sref.name
+                    )
+                })?;
+                if let Some(pkg) = self.foreign_opaque_struct(&cr) {
+                    return Err(format!(
+                        "bedrock [package]: {}: cannot pattern-match opaque struct `{}` outside its defining package `{}`",
+                        state.match_loc, sdecl.name, pkg
+                    ));
+                }
+                let sdecl = sdecl.clone();
+                if matches!(sdecl.layout, StructLayoutKind::Opaque | StructLayoutKind::Union) {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: cannot pattern-match `#:layout {:?}` struct `{}`",
+                        state.match_loc, sdecl.layout, sdecl.name
+                    ));
+                }
+                let tenv: HashMap<String, Type> = sdecl
+                    .forall
+                    .iter()
+                    .cloned()
+                    .zip(targs.iter().cloned())
+                    .collect();
+
+                let mut sub_rows: Vec<MatchRow> = Vec::with_capacity(rows.len());
+                let mut fvars = Vec::with_capacity(sdecl.fields.len());
+                let mut ftypes = Vec::with_capacity(sdecl.fields.len());
+                let mut sub_cols = Vec::with_capacity(cols.len() - 1 + sdecl.fields.len());
+
+                let col_is_resource = self.env.layout(8).is_resource(&col.ty);
+                if col.mode == Mode::Owned && col_is_resource {
+                    if sdecl.drop_fn.is_some() {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: cannot destructure `#:drop` struct `{}` by value in `match`; use `#:ref` or `#:mut`",
+                            state.match_loc, sdecl.name
+                        ));
+                    }
+                    if sdecl.linear && cr.mod_path.as_deref() != Some(self.env.mod_path.as_str()) {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: cannot destructure `#:linear` struct `{}` outside its defining module",
+                            state.match_loc, sdecl.name
+                        ));
+                    }
+                }
+
+                let saved = self.vars.clone();
+                for (fi, f) in sdecl.fields.iter().enumerate() {
+                    let fv = self.fresh_sym(&format!("__sf{}", fi));
+                    let fty = f.ty.subst_types(&tenv);
+                    self.bind_var(fv.clone(), col.mode, fty.clone(), false, false);
+                    sub_cols.push(MatchCol {
+                        var: fv.clone(),
+                        mode: col.mode,
+                        ty: fty.clone(),
+                        is_root: false,
+                        direct_expr: None,
+                    });
+                    fvars.push(fv);
+                    ftypes.push(fty);
+                }
+                for (ci, c) in cols.iter().enumerate() {
+                    if ci != j {
+                        sub_cols.push(c.clone());
+                    }
+                }
+
+                for r in &rows {
+                    let r_arm = &state.arms[r.arm_idx];
+                    match &r.pats[j] {
+                        MatchPat::Wild => {
+                            let mut npats = vec![MatchPat::Wild; sdecl.fields.len()];
+                            for (ci, p) in r.pats.iter().enumerate() {
+                                if ci != j {
+                                    npats.push(p.clone());
+                                }
+                            }
+                            sub_rows.push(MatchRow {
+                                pats: npats,
+                                guard: r.guard.clone(),
+                                bindings: r.bindings.clone(),
+                                arm_idx: r.arm_idx,
+                            });
+                        }
+                        MatchPat::Ident {
+                            raw,
+                            bound,
+                            variant,
+                            const_ref,
+                            loc,
+                        } => {
+                            let IdentPatClass::Bind(bname) = self.classify_ident_pattern(
+                                raw, bound, variant, const_ref, loc, &col, r_arm,
+                            )? else {
+                                unreachable!()
+                            };
+                            if (col.mode == Mode::Owned && col_is_resource)
+                                || col.mode == Mode::Mut
+                            {
+                                self.vars = saved;
+                                return Err(format!(
+                                    "bedrock [elaborate]: {}: cannot bind whole struct `{}` after destructuring its fields in `match`; use `#:ref` or `_`",
+                                    loc, bname
+                                ));
+                            }
+                            let mut npats = vec![MatchPat::Wild; sdecl.fields.len()];
+                            for (ci, p) in r.pats.iter().enumerate() {
+                                if ci != j {
+                                    npats.push(p.clone());
+                                }
+                            }
+                            let mut nbinds = r.bindings.clone();
+                            nbinds.push(PatBinding::Var {
+                                pat_var: bname,
+                                col_var: col.var.clone(),
+                                mode: col.mode,
+                                ty: col.ty.clone(),
+                            });
+                            sub_rows.push(MatchRow {
+                                pats: npats,
+                                guard: r.guard.clone(),
+                                bindings: nbinds,
+                                arm_idx: r.arm_idx,
+                            });
+                        }
+                        MatchPat::Ctor {
+                            name,
+                            struct_ref,
+                            args,
+                            loc,
+                            ..
+                        } => {
+                            let Some(sr2) = struct_ref else {
+                                self.vars = saved;
+                                return Err(format!(
+                                    "bedrock [elaborate]: {}: expected struct pattern `{}`, got `{}`",
+                                    loc, sdecl.name, name
+                                ));
+                            };
+                            let (cr2, sd2) = self.env.lookup_struct(sr2).ok_or_else(|| {
+                                format!("bedrock [elaborate]: {}: unknown struct `{}`", loc, name)
+                            })?;
+                            if !k_ref_same(&cr, &cr2) {
+                                self.vars = saved;
+                                return Err(format!(
+                                    "bedrock [elaborate]: {}: struct pattern `{}` does not match `{}`",
+                                    loc, sd2.name, sdecl.name
+                                ));
+                            }
+                            if args.len() != sdecl.fields.len() {
+                                self.vars = saved;
+                                return Err(format!(
+                                    "bedrock [elaborate]: {}: struct `{}` has {} field(s), but pattern binds {}",
+                                    loc,
+                                    sdecl.name,
+                                    sdecl.fields.len(),
+                                    args.len()
+                                ));
+                            }
+                            let mut npats = args.clone();
+                            for (ci, p) in r.pats.iter().enumerate() {
+                                if ci != j {
+                                    npats.push(p.clone());
+                                }
+                            }
+                            sub_rows.push(MatchRow {
+                                pats: npats,
+                                guard: r.guard.clone(),
+                                bindings: r.bindings.clone(),
+                                arm_idx: r.arm_idx,
+                            });
+                        }
+                        other => {
+                            self.vars = saved;
+                            return Err(format!(
+                                "bedrock [elaborate]: {}: pattern cannot match struct `{}`",
+                                pat_loc(other, &r_arm.loc),
+                                sdecl.name
+                            ));
+                        }
+                    }
+                }
+
+                let mut next_path = ctx_path.to_vec();
+                next_path.push(sdecl.name.clone());
+                let body_res = self.compile_match_matrix(&sub_cols, &sub_rows, state, &next_path);
+                self.vars = saved;
+                let body = body_res?;
+                let bty = body.ty_ref().clone();
+
+                let target_expr = Expr::new(
+                    ExprKind::Var {
+                        name: col.var.clone(),
+                        top_ref: None,
+                    },
+                    Some(col.ty.clone()),
+                    state.match_loc.clone(),
+                );
+
+                if col.mode == Mode::Owned && col_is_resource {
+                    Ok(Expr::new(
+                        ExprKind::DestructStruct {
+                            struct_ref: cr,
+                            type_args: targs.clone(),
+                            fields: fvars,
+                            field_types: ftypes,
+                            target: Box::new(target_expr),
+                            body: Box::new(body),
+                            drops: Vec::new(),
+                        },
+                        Some(bty),
+                        state.match_loc.clone(),
+                    ))
+                } else if col.mode == Mode::Owned {
+                    // Copy struct: bind each field via sequential `Let`.
+                    let bindings: Vec<LetBinding> = fvars
+                        .into_iter()
+                        .zip(sdecl.fields.iter())
+                        .zip(ftypes.into_iter())
+                        .map(|((fv, sf), ft)| LetBinding {
+                            name: fv,
+                            mode: Mode::Owned,
+                            ty_ann: Some(ft.clone()),
+                            init: Expr::new(
+                                ExprKind::Field {
+                                    target: Box::new(target_expr.clone()),
+                                    field_name: sf.name.clone(),
+                                },
+                                Some(ft),
+                                state.match_loc.clone(),
+                            ),
+                        })
+                        .collect();
+                    Ok(Expr::new(
+                        ExprKind::Let {
+                            bindings,
+                            kind: LetKind::Sequential,
+                            body: Box::new(body),
+                            drops: Vec::new(),
+                        },
+                        Some(bty),
+                        state.match_loc.clone(),
+                    ))
+                } else {
+                    // `Ref` or `Mut` struct: nested split-field `LetView(Field)`.
+                    let is_mut = col.mode == Mode::Mut;
+                    let mut cur = body;
+                    for (fv, sf) in fvars.into_iter().zip(sdecl.fields.iter()).rev() {
+                        cur = Expr::new(
+                            ExprKind::LetView {
+                                is_mut,
+                                names: vec![fv],
+                                view: ViewExpr::Field(
+                                    Box::new(target_expr.clone()),
+                                    sf.name.clone(),
+                                ),
+                                body: Box::new(cur),
+                            },
+                            Some(bty.clone()),
+                            state.match_loc.clone(),
+                        );
+                    }
+                    Ok(cur)
+                }
+            }
+
+            Type::Box(inner_ty) => {
+                let inner_ty = (**inner_ty).clone();
+                let bx_var = self.fresh_sym("__bx");
+                let saved = self.vars.clone();
+                self.bind_var(bx_var.clone(), col.mode, inner_ty.clone(), false, false);
+                let mut sub_cols = Vec::with_capacity(cols.len());
+                sub_cols.push(MatchCol {
+                    var: bx_var.clone(),
+                    mode: col.mode,
+                    ty: inner_ty.clone(),
+                    is_root: false,
+                    direct_expr: None,
+                });
+                for (ci, c) in cols.iter().enumerate() {
+                    if ci != j {
+                        sub_cols.push(c.clone());
+                    }
+                }
+
+                let mut sub_rows = Vec::with_capacity(rows.len());
+                for r in &rows {
+                    let r_arm = &state.arms[r.arm_idx];
+                    match &r.pats[j] {
+                        MatchPat::Box(sub_pat, _) => {
+                            let mut npats = vec![(**sub_pat).clone()];
+                            for (ci, p) in r.pats.iter().enumerate() {
+                                if ci != j {
+                                    npats.push(p.clone());
+                                }
+                            }
+                            sub_rows.push(MatchRow {
+                                pats: npats,
+                                guard: r.guard.clone(),
+                                bindings: r.bindings.clone(),
+                                arm_idx: r.arm_idx,
+                            });
+                        }
+                        MatchPat::Wild => {
+                            let mut npats = vec![MatchPat::Wild];
+                            for (ci, p) in r.pats.iter().enumerate() {
+                                if ci != j {
+                                    npats.push(p.clone());
+                                }
+                            }
+                            sub_rows.push(MatchRow {
+                                pats: npats,
+                                guard: r.guard.clone(),
+                                bindings: r.bindings.clone(),
+                                arm_idx: r.arm_idx,
+                            });
+                        }
+                        MatchPat::Ident {
+                            raw,
+                            bound,
+                            variant,
+                            const_ref,
+                            loc,
+                        } => {
+                            let IdentPatClass::Bind(bname) = self.classify_ident_pattern(
+                                raw, bound, variant, const_ref, loc, &col, r_arm,
+                            )? else {
+                                unreachable!()
+                            };
+                            if col.mode != Mode::Ref {
+                                self.vars = saved;
+                                return Err(format!(
+                                    "bedrock [elaborate]: {}: cannot bind whole `(Box ...)` `{}` after `(box ...)` pattern in owned/mut match; use `#:ref` or `_`",
+                                    loc, bname
+                                ));
+                            }
+                            let mut npats = vec![MatchPat::Wild];
+                            for (ci, p) in r.pats.iter().enumerate() {
+                                if ci != j {
+                                    npats.push(p.clone());
+                                }
+                            }
+                            let mut nbinds = r.bindings.clone();
+                            nbinds.push(PatBinding::Var {
+                                pat_var: bname,
+                                col_var: col.var.clone(),
+                                mode: col.mode,
+                                ty: col.ty.clone(),
+                            });
+                            sub_rows.push(MatchRow {
+                                pats: npats,
+                                guard: r.guard.clone(),
+                                bindings: nbinds,
+                                arm_idx: r.arm_idx,
+                            });
+                        }
+                        other => {
+                            self.vars = saved;
+                            return Err(format!(
+                                "bedrock [elaborate]: {}: expected `(box ...)` pattern for `{}`",
+                                pat_loc(other, &r_arm.loc),
+                                col.ty
+                            ));
+                        }
+                    }
+                }
+
+                let mut next_path = ctx_path.to_vec();
+                next_path.push("box".to_string());
+                let body_res = self.compile_match_matrix(&sub_cols, &sub_rows, state, &next_path);
+                self.vars = saved;
+                let body = body_res?;
+                let bty = body.ty_ref().clone();
+                let target_expr = col.direct_expr.clone().unwrap_or_else(|| {
+                    Expr::new(
+                        ExprKind::Var {
+                            name: col.var.clone(),
+                            top_ref: None,
+                        },
+                        Some(col.ty.clone()),
+                        state.match_loc.clone(),
+                    )
+                });
+                if col.mode == Mode::Owned {
+                    let unbox = Expr::new(
+                        ExprKind::Prim {
+                            op: "box-unbox".to_string(),
+                            type_arg: None,
+                            order: None,
+                            args: vec![target_expr],
+                        },
+                        Some(inner_ty.clone()),
+                        state.match_loc.clone(),
+                    );
+                    Ok(Expr::new(
+                        ExprKind::Let {
+                            bindings: vec![LetBinding {
+                                name: bx_var,
+                                mode: Mode::Owned,
+                                ty_ann: Some(inner_ty),
+                                init: unbox,
+                            }],
+                            kind: LetKind::Sequential,
+                            body: Box::new(body),
+                            drops: Vec::new(),
+                        },
+                        Some(bty),
+                        state.match_loc.clone(),
+                    ))
+                } else {
+                    Ok(Expr::new(
+                        ExprKind::LetView {
+                            is_mut: col.mode == Mode::Mut,
+                            names: vec![bx_var],
+                            view: ViewExpr::BoxDeref(Box::new(target_expr)),
+                            body: Box::new(body),
+                        },
+                        Some(bty),
+                        state.match_loc.clone(),
+                    ))
+                }
+            }
+
+            Type::Bool => {
+                let mut rest_cols = Vec::with_capacity(cols.len() - 1);
+                for (ci, c) in cols.iter().enumerate() {
+                    if ci != j {
+                        rest_cols.push(c.clone());
+                    }
+                }
+                let mut true_rows = Vec::new();
+                let mut false_rows = Vec::new();
+                for r in &rows {
+                    let r_arm = &state.arms[r.arm_idx];
+                    let drop_j = |extra_bind: Option<String>| {
+                        let mut npats = Vec::with_capacity(r.pats.len() - 1);
+                        for (ci, p) in r.pats.iter().enumerate() {
+                            if ci != j {
+                                npats.push(p.clone());
+                            }
+                        }
+                        let mut nbinds = r.bindings.clone();
+                        if let Some(bname) = extra_bind {
+                            nbinds.push(PatBinding::Var {
+                                pat_var: bname,
+                                col_var: col.var.clone(),
+                                mode: col.mode,
+                                ty: col.ty.clone(),
+                            });
+                        }
+                        MatchRow {
+                            pats: npats,
+                            guard: r.guard.clone(),
+                            bindings: nbinds,
+                            arm_idx: r.arm_idx,
+                        }
+                    };
+                    match &r.pats[j] {
+                        MatchPat::Bool(true, _) => true_rows.push(drop_j(None)),
+                        MatchPat::Bool(false, _) => false_rows.push(drop_j(None)),
+                        MatchPat::Wild => {
+                            true_rows.push(drop_j(None));
+                            false_rows.push(drop_j(None));
+                        }
+                        MatchPat::Ident {
+                            raw,
+                            bound,
+                            variant,
+                            const_ref,
+                            loc,
+                        } => match self.classify_ident_pattern(
+                            raw, bound, variant, const_ref, loc, &col, r_arm,
+                        )? {
+                            IdentPatClass::BoolLit(true) => true_rows.push(drop_j(None)),
+                            IdentPatClass::BoolLit(false) => false_rows.push(drop_j(None)),
+                            IdentPatClass::Bind(b) => {
+                                true_rows.push(drop_j(Some(b.clone())));
+                                false_rows.push(drop_j(Some(b)));
+                            }
+                            _ => unreachable!(),
+                        },
+                        other => {
+                            return Err(format!(
+                                "bedrock [elaborate]: {}: pattern cannot match `bool`",
+                                pat_loc(other, &r_arm.loc)
+                            ));
+                        }
+                    }
+                }
+                if true_rows.is_empty() {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: non-exhaustive match on `bool`: missing `#t`",
+                        state.match_loc
+                    ));
+                }
+                if false_rows.is_empty() {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: non-exhaustive match on `bool`: missing `#f`",
+                        state.match_loc
+                    ));
+                }
+                let mut t_path = ctx_path.to_vec();
+                t_path.push("#t".to_string());
+                let mut f_path = ctx_path.to_vec();
+                f_path.push("#f".to_string());
+                let then_br = self.compile_match_matrix(&rest_cols, &true_rows, state, &t_path)?;
+                let else_br = self.compile_match_matrix(&rest_cols, &false_rows, state, &f_path)?;
+                let if_ty = reconcile_types(then_br.ty_ref(), else_br.ty_ref(), &state.match_loc)?;
+                Ok(Expr::new(
+                    ExprKind::If {
+                        cond: Box::new(Self::col_scalar_val(&col, &state.match_loc)),
+                        then_br: Box::new(then_br),
+                        else_br: Box::new(else_br),
+                    },
+                    Some(if_ty),
+                    state.match_loc.clone(),
+                ))
+            }
+
+            Type::Int(w, signed) => {
+                let w = *w;
+                let signed = *signed;
+                let mut vals: Vec<i128> = Vec::new();
+                let mut vals_set: HashSet<i128> = HashSet::new();
+                let mut row_classes: Vec<IntColClass> = Vec::with_capacity(rows.len());
+                for r in &rows {
+                    let r_arm = &state.arms[r.arm_idx];
+                    match &r.pats[j] {
+                        MatchPat::Int(v, loc) => {
+                            check_pat_int_range(*v, w, signed, &col.ty, loc)?;
+                            if vals_set.insert(*v) {
+                                vals.push(*v);
+                            }
+                            row_classes.push(IntColClass::Lit(*v));
+                        }
+                        MatchPat::Char(c, loc) => {
+                            let v = *c as i128;
+                            check_pat_int_range(v, w, signed, &col.ty, loc)?;
+                            if vals_set.insert(v) {
+                                vals.push(v);
+                            }
+                            row_classes.push(IntColClass::Lit(v));
+                        }
+                        MatchPat::Wild => row_classes.push(IntColClass::Wild),
+                        MatchPat::Ident {
+                            raw,
+                            bound,
+                            variant,
+                            const_ref,
+                            loc,
+                        } => match self.classify_ident_pattern(
+                            raw, bound, variant, const_ref, loc, &col, r_arm,
+                        )? {
+                            IdentPatClass::IntLit(v) => {
+                                if vals_set.insert(v) {
+                                    vals.push(v);
+                                }
+                                row_classes.push(IntColClass::Lit(v));
+                            }
+                            IdentPatClass::Bind(b) => row_classes.push(IntColClass::Bind(b)),
+                            _ => unreachable!(),
+                        },
+                        other => {
+                            return Err(format!(
+                                "bedrock [elaborate]: {}: pattern cannot match integer type `{}`",
+                                pat_loc(other, &r_arm.loc),
+                                col.ty
+                            ));
+                        }
+                    }
+                }
+
+                let mut rest_cols = Vec::with_capacity(cols.len() - 1);
+                for (ci, c) in cols.iter().enumerate() {
+                    if ci != j {
+                        rest_cols.push(c.clone());
+                    }
+                }
+                let mk_row = |r: &MatchRow, extra_bind: Option<String>| {
+                    let mut npats = Vec::with_capacity(r.pats.len() - 1);
+                    for (ci, p) in r.pats.iter().enumerate() {
+                        if ci != j {
+                            npats.push(p.clone());
+                        }
+                    }
+                    let mut nbinds = r.bindings.clone();
+                    if let Some(bname) = extra_bind {
+                        nbinds.push(PatBinding::Var {
+                            pat_var: bname,
+                            col_var: col.var.clone(),
+                            mode: col.mode,
+                            ty: col.ty.clone(),
+                        });
+                    }
+                    MatchRow {
+                        pats: npats,
+                        guard: r.guard.clone(),
+                        bindings: nbinds,
+                        arm_idx: r.arm_idx,
+                    }
+                };
+
+                // Build default branch first (required for exhaustiveness on integer types).
+                let mut def_rows = Vec::new();
+                for (r, rc) in rows.iter().zip(row_classes.iter()) {
+                    match rc {
+                        IntColClass::Wild => def_rows.push(mk_row(r, None)),
+                        IntColClass::Bind(b) => def_rows.push(mk_row(r, Some(b.clone()))),
+                        IntColClass::Lit(_) => {}
+                    }
+                }
+                if def_rows.is_empty() {
+                    let under = if ctx_path.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (under `{}`)", ctx_path.join(" -> "))
+                    };
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: non-exhaustive match on integer type `{}`{}: add a wildcard `_` or catch-all binding arm",
+                        state.match_loc, col.ty, under
+                    ));
+                }
+                let mut acc = self.compile_match_matrix(&rest_cols, &def_rows, state, ctx_path)?;
+
+                // Fold distinct literal cases into `If (= col v) then_v else acc` from back to front.
+                for &v in vals.iter().rev() {
+                    let mut sub_rows = Vec::new();
+                    let mut first_is_lit = false;
+                    let mut lit_count = 0usize;
+                    for (r, rc) in rows.iter().zip(row_classes.iter()) {
+                        match rc {
+                            IntColClass::Lit(rv) if *rv == v => {
+                                if sub_rows.is_empty() {
+                                    first_is_lit = true;
+                                }
+                                lit_count += 1;
+                                sub_rows.push(mk_row(r, None));
+                            }
+                            IntColClass::Wild => sub_rows.push(mk_row(r, None)),
+                            IntColClass::Bind(b) => sub_rows.push(mk_row(r, Some(b.clone()))),
+                            IntColClass::Lit(_) => {}
+                        }
+                    }
+                    let eq_cond = Expr::new(
+                        ExprKind::Prim {
+                            op: "=".to_string(),
+                            type_arg: None,
+                            order: None,
+                            args: vec![
+                                Self::col_scalar_val(&col, &state.match_loc),
+                                Expr::new(
+                                    ExprKind::Int(v),
+                                    Some(col.ty.clone()),
+                                    state.match_loc.clone(),
+                                ),
+                            ],
+                        },
+                        Some(Type::Bool),
+                        state.match_loc.clone(),
+                    );
+                    // Zero-duplication fast path for guarded literal arms `[V #:when g body]`:
+                    // when no earlier wildcard precedes `V`, no other arm matches `V`, and no
+                    // remaining columns or outer bindings exist, emit short-circuit
+                    // `(if (if (= col V) g #f) body acc)` so `def_rows` (which may invoke a
+                    // CPS lambda or large fallback) is never duplicated per guarded arm.
+                    if rest_cols.is_empty()
+                        && first_is_lit
+                        && lit_count == 1
+                        && sub_rows[0].guard.is_some()
+                        && sub_rows[0].bindings.is_empty()
+                    {
+                        if state.leaf_budget == 0 {
+                            return Err(format!(
+                                "bedrock [elaborate]: {}: rich `match` decision tree exceeded leaf budget",
+                                state.match_loc
+                            ));
+                        }
+                        state.leaf_budget -= 1;
+                        let row0 = &sub_rows[0];
+                        let arm = &state.arms[row0.arm_idx];
+                        let guard_raw = row0.guard.as_ref().unwrap();
+                        let g2 = self.elab_expr(guard_raw, Some(&Type::Bool))?;
+                        check_guard_no_move_or_mut(&g2, &HashSet::new(), self.env)?;
+                        let arm_is_untyped_int =
+                            state.expected.is_none() && self.is_untyped_int_expr(&arm.body);
+                        let arm_exp = state
+                            .expected
+                            .or_else(|| state.res_ty.as_ref().filter(|t| **t != Type::Never));
+                        let then_br = self.elab_expr(&arm.body, arm_exp)?;
+                        if arm_is_untyped_int && state.res_ty.is_none() {
+                            state.saw_untyped_int_default = true;
+                        }
+                        let then_ty = then_br.ty_ref().clone();
+                        self.reconcile_rich_arm_ty(state, &then_ty, arm_is_untyped_int, &arm.loc)?;
+                        let if_ty =
+                            reconcile_types(then_br.ty_ref(), acc.ty_ref(), &state.match_loc)?;
+                        let short_and = Expr::new(
+                            ExprKind::Prim {
+                                op: "and".to_string(),
+                                type_arg: None,
+                                order: None,
+                                args: vec![eq_cond, g2],
+                            },
+                            Some(Type::Bool),
+                            arm.loc.clone(),
+                        );
+                        acc = Expr::new(
+                            ExprKind::If {
+                                cond: Box::new(short_and),
+                                then_br: Box::new(then_br),
+                                else_br: Box::new(acc),
+                            },
+                            Some(if_ty),
+                            state.match_loc.clone(),
+                        );
+                        continue;
+                    }
+                    let mut v_path = ctx_path.to_vec();
+                    v_path.push(v.to_string());
+                    let then_br =
+                        self.compile_match_matrix(&rest_cols, &sub_rows, state, &v_path)?;
+                    let if_ty =
+                        reconcile_types(then_br.ty_ref(), acc.ty_ref(), &state.match_loc)?;
+                    acc = Expr::new(
+                        ExprKind::If {
+                            cond: Box::new(eq_cond),
+                            then_br: Box::new(then_br),
+                            else_br: Box::new(acc),
+                        },
+                        Some(if_ty),
+                        state.match_loc.clone(),
+                    );
+                }
+                Ok(acc)
+            }
+
+            other => Err(format!(
+                "bedrock [elaborate]: {}: cannot pattern-match value of type `{}` with constructor/literal pattern",
+                state.match_loc, other
+            )),
+        }
+    }
+
+    fn reconcile_rich_arm_ty(
+        &self,
+        state: &mut RichMatchState<'_>,
+        at: &Type,
+        arm_is_untyped_int: bool,
+        loc: &Loc,
+    ) -> Result<(), String> {
+        if state.expected.is_none()
+            && state.saw_untyped_int_default
+            && !arm_is_untyped_int
+            && at.is_int()
+            && *at != Type::I64
+            && state.retry_hint.is_none()
+        {
+            state.retry_hint = Some(at.clone());
+        }
+        state.res_ty = Some(match state.res_ty.take() {
+            Some(prev) => match reconcile_types(&prev, at, loc) {
+                Ok(t) => t,
+                Err(e) => {
+                    if state.retry_hint.is_some() {
+                        prev
+                    } else {
+                        return Err(e);
+                    }
+                }
+            },
+            None => at.clone(),
+        });
+        Ok(())
     }
 
     fn elab_expr(&mut self, e: &Expr, expected: Option<&Type>) -> Result<Expr, String> {
@@ -5636,58 +7669,18 @@ impl<'a> ElabCtx<'a> {
                     loc.clone(),
                 ))
             }
+            ExprKind::RichMatch {
+                target,
+                target_mode: parsed_mode,
+                arms,
+            } => self.elab_rich_match(target, *parsed_mode, arms, expected, None, loc),
             ExprKind::LetElse {
                 target,
                 target_mode: parsed_mode,
-                tag,
-                vars,
+                pat,
                 body,
                 else_br,
             } => {
-                let t2 = self.elab_expr(target, None)?;
-                let (_, t_inner_ty) = Self::unwrap_borrow_ty(t2.ty_ref());
-                let target_mode =
-                    self.resolve_match_target_mode(*parsed_mode, &t2, loc, "let-else")?;
-                let (uref, targs) = match t_inner_ty {
-                    Type::Union(r, ta) => (r.clone(), ta.clone()),
-                    other => {
-                        return Err(format!(
-                            "bedrock [elaborate]: {}: `let-else` expects a union, got `{}`",
-                            loc, other
-                        ))
-                    }
-                };
-                let (cr, udecl) = self.env.lookup_union(&uref).ok_or_else(|| {
-                    format!("bedrock [elaborate]: {}: unknown union `{}`", loc, uref.name)
-                })?;
-                if let Some(pkg) = self.foreign_opaque_union(&cr) {
-                    return Err(format!(
-                        "bedrock [package]: {}: cannot pattern-match opaque union `{}` outside its defining package `{}` (use its public API)",
-                        loc, udecl.name, pkg
-                    ));
-                }
-                let udecl = udecl.clone();
-                let tenv: HashMap<String, Type> = udecl
-                    .forall
-                    .iter()
-                    .cloned()
-                    .zip(targs.into_iter())
-                    .collect();
-                let vd = udecl.variants.iter().find(|v| v.tag == *tag).ok_or_else(|| {
-                    format!(
-                        "bedrock [elaborate]: {}: unknown variant `{}` in union `{}`",
-                        loc, tag, udecl.name
-                    )
-                })?;
-                if vars.len() != vd.fields.len() {
-                    return Err(format!(
-                        "bedrock [elaborate]: {}: variant `{}` has {} field(s), but `let-else` pattern binds {}",
-                        loc,
-                        tag,
-                        vd.fields.len(),
-                        vars.len()
-                    ));
-                }
                 // Strictly verify `else_br` diverges (`Never`) without using `type_equal`
                 // (because `type_equal` accepts any type against `Never`).
                 let else2 = self.elab_expr(else_br, None)?;
@@ -5698,66 +7691,21 @@ impl<'a> ElabCtx<'a> {
                         else2.ty_ref()
                     ));
                 }
-                let mut vmodes = Vec::with_capacity(vars.len());
-                let mut vtypes = Vec::with_capacity(vars.len());
-                let saved = self.vars.clone();
-                for (vn, f) in vars.iter().zip(vd.fields.iter()) {
-                    let fty = f.ty.subst_types(&tenv);
-                    match &fty {
-                        Type::Ref(inner) => {
-                            self.bind_var(vn.clone(), Mode::Ref, (**inner).clone(), false, false);
-                        }
-                        Type::Mut(inner) => {
-                            let eff_mode = if target_mode == Mode::Ref {
-                                Mode::Ref
-                            } else {
-                                Mode::Mut
-                            };
-                            self.bind_var(vn.clone(), eff_mode, (**inner).clone(), false, false);
-                        }
-                        _ => {
-                            self.bind_var(vn.clone(), target_mode, fty.clone(), false, false);
-                        }
-                    }
-                    vmodes.push(target_mode);
-                    vtypes.push(fty);
-                }
-                let body2_res = self.elab_expr(body, expected);
-                self.vars = saved;
-                let body2 = body2_res?;
-                let res_ty = body2.ty_ref().clone();
-                if res_ty != Type::Never {
-                    check_expected(&res_ty, expected, loc, "let-else")?;
-                }
-                let else_loc = else2.loc.clone();
-                Ok(Expr::new(
-                    ExprKind::Match {
-                        target: Box::new(t2),
-                        target_mode,
-                        arms: vec![
-                            MatchArm {
-                                tag: Some(tag.clone()),
-                                vars: vars.clone(),
-                                var_modes: vmodes,
-                                var_types: vtypes,
-                                body: body2,
-                                drops: Vec::new(),
-                                loc: loc.clone(),
-                            },
-                            MatchArm {
-                                tag: None,
-                                vars: Vec::new(),
-                                var_modes: Vec::new(),
-                                var_types: Vec::new(),
-                                body: else2,
-                                drops: Vec::new(),
-                                loc: else_loc,
-                            },
-                        ],
+                let arms = vec![
+                    RichMatchArm {
+                        pat: pat.clone(),
+                        guard: None,
+                        body: (**body).clone(),
+                        loc: loc.clone(),
                     },
-                    Some(res_ty),
-                    loc.clone(),
-                ))
+                    RichMatchArm {
+                        pat: MatchPat::Wild,
+                        guard: None,
+                        body: Expr::new(ExprKind::Unit, None, else2.loc.clone()),
+                        loc: else2.loc.clone(),
+                    },
+                ];
+                self.elab_rich_match(target, *parsed_mode, &arms, expected, Some((1, else2)), loc)
             }
             ExprKind::Try(inner) => {
                 if self
@@ -7472,6 +9420,16 @@ impl<'a> ElabCtx<'a> {
                 let a2 = self.elab_expr(actor, None)?;
                 let aref = match a2.ty_ref() {
                     Type::Actor(r) => r.clone(),
+                    Type::Ref(inner) | Type::Mut(inner) => match inner.as_ref() {
+                        Type::Actor(r) => r.clone(),
+                        _ => {
+                            return Err(format!(
+                                "bedrock [elaborate]: {}: actor-send! expects Actor, got {}",
+                                loc,
+                                a2.ty_ref()
+                            ))
+                        }
+                    },
                     other => {
                         return Err(format!(
                             "bedrock [elaborate]: {}: actor-send! expects Actor, got {}",
@@ -7521,6 +9479,16 @@ impl<'a> ElabCtx<'a> {
                 let a2 = self.elab_expr(actor, None)?;
                 let aref = match a2.ty_ref() {
                     Type::Actor(r) => r.clone(),
+                    Type::Ref(inner) | Type::Mut(inner) => match inner.as_ref() {
+                        Type::Actor(r) => r.clone(),
+                        _ => {
+                            return Err(format!(
+                                "bedrock [elaborate]: {}: actor-ask! expects Actor, got {}",
+                                loc,
+                                a2.ty_ref()
+                            ))
+                        }
+                    },
                     other => {
                         return Err(format!(
                             "bedrock [elaborate]: {}: actor-ask! expects Actor, got {}",
@@ -7567,7 +9535,93 @@ impl<'a> ElabCtx<'a> {
                     loc.clone(),
                 ))
             }
+            ExprKind::ActorAskOr {
+                actor,
+                msg,
+                args,
+                timeout,
+                fallback,
+            } => self.elab_actor_ask_or(actor, msg, args, timeout.as_deref(), fallback, expected, loc),
         }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn elab_actor_ask_or(
+        &mut self,
+        actor: &Expr,
+        msg: &str,
+        args: &[Expr],
+        timeout: Option<&Expr>,
+        fallback: &Expr,
+        expected: Option<&Type>,
+        loc: &Loc,
+    ) -> Result<Expr, String> {
+        let a2 = self.elab_expr(actor, None)?;
+        let aref = match a2.ty_ref() {
+            Type::Actor(r) => *r,
+            Type::Ref(inner) | Type::Mut(inner) => match inner.as_ref() {
+                Type::Actor(r) => *r,
+                _ => {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: actor-ask-or! expects Actor, got {}",
+                        loc,
+                        a2.ty_ref()
+                    ))
+                }
+            },
+            other => {
+                return Err(format!(
+                    "bedrock [elaborate]: {}: actor-ask-or! expects Actor, got {}",
+                    loc, other
+                ))
+            }
+        };
+        let (_, adecl) = self.env.lookup_actor(&aref).ok_or_else(|| {
+            format!("bedrock [elaborate]: {}: unknown actor `{}`", loc, aref.name)
+        })?;
+        let h = adecl
+            .handlers
+            .iter()
+            .find(|h| h.msg_name == msg)
+            .ok_or_else(|| {
+                format!(
+                    "bedrock [elaborate]: {}: actor `{}` has no handler `{}`",
+                    loc, adecl.name, msg
+                )
+            })?
+            .clone();
+        if args.len() != h.params.len() {
+            return Err(format!(
+                "bedrock [elaborate]: {}: message `{}` expects {} argument(s), got {}",
+                loc,
+                msg,
+                h.params.len(),
+                args.len()
+            ));
+        }
+        let eto = match timeout {
+            Some(t) => Some(Box::new(self.elab_expr(t, Some(&Type::U64))?)),
+            None => None,
+        };
+        let rty = h.ret_ty.clone();
+        let efb = self.elab_expr(fallback, Some(&rty))?;
+        let mut eargs = Vec::with_capacity(args.len());
+        for (a, p) in args.iter().zip(h.params.iter()) {
+            eargs.push(self.elab_expr(a, Some(&p.ty))?);
+        }
+        check_expected(&rty, expected, loc, &format!("actor-ask-or! {}", msg))?;
+        Ok(Expr::new(
+            ExprKind::ActorAskOr {
+                actor: Box::new(a2),
+                msg: msg.to_string(),
+                args: eargs,
+                timeout: eto,
+                fallback: Box::new(efb),
+            },
+            Some(rty),
+            loc.clone(),
+        ))
     }
 
     fn elab_lambda(
@@ -9395,6 +11449,84 @@ impl<'a> ElabCtx<'a> {
                 }
                 check_expected(&Type::U64, expected, loc, "shared-ref-count")?;
                 Ok(mk(vec![a2], Type::U64, None))
+            }
+            "actor-clone" => {
+                require_arity(1)?;
+                let a2 = self.elab_expr(&args[0], None)?;
+                let act_ty = match a2.ty_ref() {
+                    Type::Actor(r) => Type::Actor(r.clone()),
+                    Type::Ref(inner) | Type::Mut(inner) => match inner.as_ref() {
+                        Type::Actor(r) => Type::Actor(r.clone()),
+                        _ => {
+                            return Err(format!(
+                                "bedrock [elaborate]: {}: `actor-clone` requires an `(Actor T)`, got `{}`",
+                                loc,
+                                a2.ty_ref()
+                            ))
+                        }
+                    },
+                    other => {
+                        return Err(format!(
+                            "bedrock [elaborate]: {}: `actor-clone` requires an `(Actor T)`, got `{}`",
+                            loc, other
+                        ))
+                    }
+                };
+                check_expected(&act_ty, expected, loc, "actor-clone")?;
+                Ok(mk(vec![a2], act_ty, None))
+            }
+            "actor-self" => {
+                require_arity(0)?;
+                let Some(cur) = self.current_actor.clone() else {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: `actor-self` may only be used inside an actor `on` handler",
+                        loc
+                    ));
+                };
+                let act_ty = Type::Actor(cur);
+                check_expected(&act_ty, expected, loc, "actor-self")?;
+                Ok(mk(Vec::new(), act_ty, None))
+            }
+            "actor-stop!" => {
+                require_arity(1)?;
+                let a2 = self.elab_expr(&args[0], None)?;
+                let is_act = matches!(a2.ty_ref(), Type::Actor(_))
+                    || matches!(a2.ty_ref(), Type::Ref(inner) | Type::Mut(inner) if matches!(inner.as_ref(), Type::Actor(_)));
+                if !is_act {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: `actor-stop!` requires an `(Actor T)`, got `{}`",
+                        loc,
+                        a2.ty_ref()
+                    ));
+                }
+                check_expected(&Type::Unit, expected, loc, "actor-stop!")?;
+                Ok(mk(vec![a2], Type::Unit, None))
+            }
+            "actor-is-stopped?" => {
+                require_arity(1)?;
+                let a2 = self.elab_expr(&args[0], None)?;
+                let is_act = matches!(a2.ty_ref(), Type::Actor(_))
+                    || matches!(a2.ty_ref(), Type::Ref(inner) | Type::Mut(inner) if matches!(inner.as_ref(), Type::Actor(_)));
+                if !is_act {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: `actor-is-stopped?` requires an `(Actor T)`, got `{}`",
+                        loc,
+                        a2.ty_ref()
+                    ));
+                }
+                check_expected(&Type::Bool, expected, loc, "actor-is-stopped?")?;
+                Ok(mk(vec![a2], Type::Bool, None))
+            }
+            "actor-drain!" => {
+                require_arity(0)?;
+                check_expected(&Type::Unit, expected, loc, "actor-drain!")?;
+                Ok(mk(Vec::new(), Type::Unit, None))
+            }
+            "actor-set-workers!" => {
+                require_arity(1)?;
+                let n2 = self.elab_expr(&args[0], Some(&Type::U64))?;
+                check_expected(&Type::Unit, expected, loc, "actor-set-workers!")?;
+                Ok(mk(vec![n2], Type::Unit, None))
             }
             "epoch-load" => {
                 require_arity(1)?;
@@ -11861,6 +13993,7 @@ pub fn elaborate_module<'a>(
             linear: s.linear,
             fields: fields2,
             invariant: s.invariant.clone(),
+            derives: s.derives.clone(),
             loc: s.loc.clone(),
         });
     }
@@ -11987,6 +14120,7 @@ pub fn elaborate_module<'a>(
             name: u.name.clone(),
             forall: u.forall.clone(),
             variants: variants2,
+            derives: u.derives.clone(),
             loc: u.loc.clone(),
         });
     }
@@ -12419,6 +14553,7 @@ pub fn elaborate_module<'a>(
             body: Expr::new(ExprKind::Unit, None, f.body.loc.clone()), // elaborated in pass 1B
             loc: f.loc.clone(),
             attrs: f.attrs.clone(),
+            derived_for: f.derived_for.clone(),
         });
     }
 
@@ -12734,7 +14869,12 @@ pub fn elaborate_module<'a>(
         }
         ctx.current_fn = Some(f.clone());
         ctx.fn_ret_ty = Some(FnRetTarget::Typed(f.ret_ty.clone()));
-        f.body = ctx.elab_expr(&src.body, Some(&f.ret_ty))?;
+        let body_src = if let Some((dk, ref target)) = f.derived_for {
+            ctx.synth_derived_body(dk, target, f)?
+        } else {
+            src.body.clone()
+        };
+        f.body = ctx.elab_expr(&body_src, Some(&f.ret_ty))?;
         let allow_tail = f.view_sig().is_none() && f.regions.is_empty() && f.ghosts.is_empty();
         check_tail_positions(&f.body, allow_tail, !allow_tail, &f.name)?;
     }
@@ -12955,6 +15095,17 @@ fn check_tail_positions(
             }
             Ok(())
         }
+        ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+            check_tail_positions(actor, false, in_barrier, fn_name)?;
+            if let Some(t) = timeout {
+                check_tail_positions(t, false, in_barrier, fn_name)?;
+            }
+            check_tail_positions(fallback, false, in_barrier, fn_name)?;
+            for a in args {
+                check_tail_positions(a, false, in_barrier, fn_name)?;
+            }
+            Ok(())
+        }
         ExprKind::StructMake { field_exprs, .. }
         | ExprKind::UnionMake { field_exprs, .. }
         | ExprKind::ArrayMake(field_exprs)
@@ -13002,6 +15153,7 @@ fn check_tail_positions(
         | ExprKind::Assert(_)
         | ExprKind::SizeOf(_)
         | ExprKind::StructMakeNamed { .. }
+        | ExprKind::RichMatch { .. }
         | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
         | ExprKind::StaticRef { .. }
         | ExprKind::TlsGet { .. }
@@ -13215,5 +15367,2099 @@ fn type_contains_atomic(ty: &Type, env: &CheckEnv<'_>, vis: &mut HashSet<KRef>) 
             has
         }
         _ => false,
+    }
+}
+
+// ============================================================================
+// Rich Pattern Matching (`match` / `let-else`) Helpers & Decision-Tree Support
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct MatchCol {
+    var: String,
+    mode: Mode,
+    ty: Type,
+    is_root: bool,
+    direct_expr: Option<Expr>,
+}
+
+#[derive(Clone, Debug)]
+enum PatBinding {
+    Var {
+        pat_var: String,
+        col_var: String,
+        mode: Mode,
+        ty: Type,
+    },
+    Rebuilt {
+        pat_var: String,
+        expr: Expr,
+        ty: Type,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct MatchRow {
+    pats: Vec<MatchPat>,
+    guard: Option<Expr>,
+    bindings: Vec<PatBinding>,
+    arm_idx: usize,
+}
+
+struct RichMatchState<'a> {
+    arms: &'a [RichMatchArm],
+    pre_elab_arm: Option<&'a (usize, Expr)>,
+    expected: Option<&'a Type>,
+    res_ty: Option<Type>,
+    saw_untyped_int_default: bool,
+    retry_hint: Option<Type>,
+    leaf_budget: usize,
+    match_loc: Loc,
+}
+
+enum IdentPatClass {
+    NullaryVariant(String),
+    IntLit(i128),
+    BoolLit(bool),
+    Bind(String),
+}
+
+enum UnionColClass {
+    Wild,
+    Bind(String),
+    Variant(String, Vec<MatchPat>),
+}
+
+enum IntColClass {
+    Wild,
+    Bind(String),
+    Lit(i128),
+}
+
+fn pat_loc<'a>(pat: &'a MatchPat, fallback: &'a Loc) -> &'a Loc {
+    match pat {
+        MatchPat::Wild => fallback,
+        MatchPat::Ident { loc, .. }
+        | MatchPat::Int(_, loc)
+        | MatchPat::Bool(_, loc)
+        | MatchPat::Char(_, loc)
+        | MatchPat::Ctor { loc, .. }
+        | MatchPat::Box(_, loc)
+        | MatchPat::Or(_, loc) => loc,
+    }
+}
+
+fn check_pat_int_range(
+    v: i128,
+    w: u32,
+    signed: bool,
+    ty: &Type,
+    loc: &Loc,
+) -> Result<(), String> {
+    let (lo, hi): (i128, i128) = if signed {
+        let half = 1i128 << (w - 1);
+        (-half, half - 1)
+    } else if w == 64 {
+        (0, u64::MAX as i128)
+    } else {
+        (0, (1i128 << w) - 1)
+    };
+    if v < lo || v > hi {
+        return Err(format!(
+            "bedrock [elaborate]: {}: match literal {} does not fit in type `{}` ([{}, {}])",
+            loc, v, ty, lo, hi
+        ));
+    }
+    Ok(())
+}
+
+fn expr_mentions_var(e: &Expr, target: &str) -> bool {
+    match &e.kind {
+        ExprKind::Var { name, top_ref: None } => name == target,
+        ExprKind::Var { .. }
+        | ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Unit
+        | ExprKind::SizeOf(_)
+        | ExprKind::StaticRef { .. }
+        | ExprKind::TlsGet { .. }
+        | ExprKind::CfnRef { .. } => false,
+        ExprKind::Assert(ip) => ip_mentions_var(ip, target),
+        ExprKind::Let { bindings, body, .. } => {
+            bindings.iter().any(|b| expr_mentions_var(&b.init, target))
+                || expr_mentions_var(body, target)
+        }
+        ExprKind::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            expr_mentions_var(cond, target)
+                || expr_mentions_var(then_br, target)
+                || expr_mentions_var(else_br, target)
+        }
+        ExprKind::Begin(es) | ExprKind::ArrayMake(es) | ExprKind::Recur { args: es, .. } => {
+            es.iter().any(|x| expr_mentions_var(x, target))
+        }
+        ExprKind::Break { expr, .. } => expr_mentions_var(expr, target),
+        ExprKind::Return(v)
+        | ExprKind::Unsafe(v)
+        | ExprKind::WithEpoch(v)
+        | ExprKind::Try(v)
+        | ExprKind::TryOr { expr: v, .. }
+        | ExprKind::TlsSet { val: v, .. }
+        | ExprKind::ArrayRepeat { val: v, .. } => expr_mentions_var(v, target),
+        ExprKind::Defer { cleanup, body } => {
+            expr_mentions_var(cleanup, target) || expr_mentions_var(body, target)
+        }
+        ExprKind::Call { callee, args, .. } => {
+            matches!(callee, Callee::Local(n) if n == target)
+                || args.iter().any(|a| expr_mentions_var(a, target))
+        }
+        ExprKind::TailCall { args, .. } => args.iter().any(|a| expr_mentions_var(a, target)),
+        ExprKind::ViewJoin {
+            view_body,
+            cont_body,
+            ..
+        } => expr_mentions_var(view_body, target) || expr_mentions_var(cont_body, target),
+        ExprKind::Prim { args, .. }
+        | ExprKind::StructMake {
+            field_exprs: args, ..
+        }
+        | ExprKind::UnionMake {
+            field_exprs: args, ..
+        }
+        | ExprKind::Perform { args, .. }
+        | ExprKind::ActorSpawn { inits: args, .. }
+        | ExprKind::ViewYield { args, .. } => args.iter().any(|a| expr_mentions_var(a, target)),
+        ExprKind::StructMakeNamed { named_fields, .. } => {
+            named_fields.iter().any(|(_, v)| expr_mentions_var(v, target))
+        }
+        ExprKind::Dispatch { index, args, .. } => {
+            expr_mentions_var(index, target) || args.iter().any(|a| expr_mentions_var(a, target))
+        }
+        ExprKind::Lambda { body, .. } | ExprKind::WithArena { body, .. } => {
+            expr_mentions_var(body, target)
+        }
+        ExprKind::Field { target: t, .. } => expr_mentions_var(t, target),
+        ExprKind::SetField {
+            target: t, val: v, ..
+        }
+        | ExprKind::ArrayRef {
+            target: t,
+            index: v,
+        }
+        | ExprKind::SliceRef {
+            target: t,
+            index: v,
+        } => expr_mentions_var(t, target) || expr_mentions_var(v, target),
+        ExprKind::ArraySet {
+            target: t,
+            index,
+            val,
+        }
+        | ExprKind::SliceSet {
+            target: t,
+            index,
+            val,
+        } => {
+            expr_mentions_var(t, target)
+                || expr_mentions_var(index, target)
+                || expr_mentions_var(val, target)
+        }
+        ExprKind::Match { target: t, arms, .. } => {
+            expr_mentions_var(t, target) || arms.iter().any(|a| expr_mentions_var(&a.body, target))
+        }
+        ExprKind::RichMatch { target: t, arms, .. } => {
+            expr_mentions_var(t, target)
+                || arms.iter().any(|a| {
+                    a.guard.as_ref().is_some_and(|g| expr_mentions_var(g, target))
+                        || expr_mentions_var(&a.body, target)
+                })
+        }
+        ExprKind::LetElse {
+            target: t,
+            body,
+            else_br,
+            ..
+        } => {
+            expr_mentions_var(t, target)
+                || expr_mentions_var(body, target)
+                || expr_mentions_var(else_br, target)
+        }
+        ExprKind::Switch {
+            target: t,
+            arms,
+            default,
+        } => {
+            expr_mentions_var(t, target)
+                || arms.iter().any(|a| expr_mentions_var(&a.body, target))
+                || expr_mentions_var(default, target)
+        }
+        ExprKind::Loop {
+            bindings,
+            invariant,
+            body,
+            ..
+        } => {
+            bindings.iter().any(|b| expr_mentions_var(&b.init, target))
+                || invariant.as_ref().is_some_and(|ip| ip_mentions_var(ip, target))
+                || expr_mentions_var(body, target)
+        }
+        ExprKind::ForIndex { bound, body, .. } => {
+            expr_mentions_var(bound, target) || expr_mentions_var(body, target)
+        }
+        ExprKind::LetView { view, body, .. } => {
+            view_mentions_var(view, target) || expr_mentions_var(body, target)
+        }
+        ExprKind::LetViewCall { args, body, .. } => {
+            args.iter().any(|a| expr_mentions_var(a, target)) || expr_mentions_var(body, target)
+        }
+        ExprKind::Handle { body, clauses } => {
+            expr_mentions_var(body, target)
+                || clauses.iter().any(|c| expr_mentions_var(&c.body, target))
+        }
+        ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
+            expr_mentions_var(actor, target) || args.iter().any(|a| expr_mentions_var(a, target))
+        }
+        ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+            expr_mentions_var(actor, target)
+                || args.iter().any(|a| expr_mentions_var(a, target))
+                || timeout.as_deref().is_some_and(|t| expr_mentions_var(t, target))
+                || expr_mentions_var(fallback, target)
+        }
+        ExprKind::DestructStruct { target: t, body, .. } => {
+            expr_mentions_var(t, target) || expr_mentions_var(body, target)
+        }
+    }
+}
+
+fn view_mentions_var(v: &ViewExpr, target: &str) -> bool {
+    match v {
+        ViewExpr::Field(t, _)
+        | ViewExpr::ArraySlice(t)
+        | ViewExpr::BoxDeref(t)
+        | ViewExpr::SharedDeref(t)
+        | ViewExpr::InDeref(t)
+        | ViewExpr::MaybeUninitDeref(t)
+        | ViewExpr::Alias(t) => expr_mentions_var(t, target),
+        ViewExpr::SliceAt(a, b) | ViewExpr::SplitAt(a, b) => {
+            expr_mentions_var(a, target) || expr_mentions_var(b, target)
+        }
+        ViewExpr::SubSlice(a, b, c) => {
+            expr_mentions_var(a, target)
+                || expr_mentions_var(b, target)
+                || expr_mentions_var(c, target)
+        }
+        ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => false,
+    }
+}
+
+fn ix_mentions_var(ix: &Ix, target: &str) -> bool {
+    match ix {
+        Ix::Var(n, _, _) => n == target,
+        Ix::Field(f) => f.root == target,
+        Ix::Lit(_, _) | Ix::SizeOf(_) => false,
+        Ix::BinOp(_, l, r, _) => ix_mentions_var(l, target) || ix_mentions_var(r, target),
+        Ix::UnOp(_, a, _) | Ix::Cast(_, a, _, _) => ix_mentions_var(a, target),
+    }
+}
+
+fn ip_mentions_var(ip: &Ip, target: &str) -> bool {
+    match ip {
+        Ip::Bool(_) => false,
+        Ip::Cmp(_, l, r, _) | Ip::NoOvf(_, l, r, _, _) => {
+            ix_mentions_var(l, target) || ix_mentions_var(r, target)
+        }
+        Ip::And(ps) | Ip::Or(ps) => ps.iter().any(|p| ip_mentions_var(p, target)),
+        Ip::Not(p) => ip_mentions_var(p, target),
+    }
+}
+
+fn subst_vars_in_ix(ix: &Ix, ren: &HashMap<String, String>) -> Ix {
+    match ix {
+        Ix::Var(n, w, s) => Ix::Var(ren.get(n).cloned().unwrap_or_else(|| n.clone()), *w, *s),
+        Ix::Field(f) => {
+            let mut f2 = (**f).clone();
+            if let Some(r) = ren.get(&f2.root) {
+                f2.root = r.clone();
+            }
+            Ix::Field(Box::new(f2))
+        }
+        Ix::Lit(_, _) | Ix::SizeOf(_) => ix.clone(),
+        Ix::BinOp(op, l, r, w) => Ix::BinOp(
+            *op,
+            Box::new(subst_vars_in_ix(l, ren)),
+            Box::new(subst_vars_in_ix(r, ren)),
+            *w,
+        ),
+        Ix::UnOp(op, a, w) => Ix::UnOp(*op, Box::new(subst_vars_in_ix(a, ren)), *w),
+        Ix::Cast(op, a, fw, tw) => Ix::Cast(*op, Box::new(subst_vars_in_ix(a, ren)), *fw, *tw),
+    }
+}
+
+fn subst_vars_in_ip(ip: &Ip, ren: &HashMap<String, String>) -> Ip {
+    match ip {
+        Ip::Bool(b) => Ip::Bool(*b),
+        Ip::Cmp(op, l, r, s) => Ip::Cmp(*op, subst_vars_in_ix(l, ren), subst_vars_in_ix(r, ren), *s),
+        Ip::And(ps) => Ip::And(ps.iter().map(|p| subst_vars_in_ip(p, ren)).collect()),
+        Ip::Or(ps) => Ip::Or(ps.iter().map(|p| subst_vars_in_ip(p, ren)).collect()),
+        Ip::Not(p) => Ip::Not(Box::new(subst_vars_in_ip(p, ren))),
+        Ip::NoOvf(op, l, r, w, s) => {
+            Ip::NoOvf(*op, subst_vars_in_ix(l, ren), subst_vars_in_ix(r, ren), *w, *s)
+        }
+    }
+}
+
+fn subst_vars_in_ty(ty: &Type, ren: &HashMap<String, String>) -> Type {
+    match ty {
+        Type::Slice(e, len) => {
+            Type::Slice(Box::new(subst_vars_in_ty(e, ren)), Box::new(subst_vars_in_ix(len, ren)))
+        }
+        Type::Array(e, n) => Type::Array(Box::new(subst_vars_in_ty(e, ren)), *n),
+        Type::Simd(e, n) => Type::Simd(Box::new(subst_vars_in_ty(e, ren)), *n),
+        Type::Struct(r, ta) => {
+            Type::Struct(*r, ta.iter().map(|t| subst_vars_in_ty(t, ren)).collect())
+        }
+        Type::Union(r, ta) => {
+            Type::Union(*r, ta.iter().map(|t| subst_vars_in_ty(t, ren)).collect())
+        }
+        Type::Ptr(e) => Type::Ptr(Box::new(subst_vars_in_ty(e, ren))),
+        Type::Box(e) => Type::Box(Box::new(subst_vars_in_ty(e, ren))),
+        Type::Shared(e) => Type::Shared(Box::new(subst_vars_in_ty(e, ren))),
+        Type::In(r, e) => Type::In(r.clone(), Box::new(subst_vars_in_ty(e, ren))),
+        Type::AtomicPtr(e) => Type::AtomicPtr(Box::new(subst_vars_in_ty(e, ren))),
+        Type::MaybeUninit(e) => Type::MaybeUninit(Box::new(subst_vars_in_ty(e, ren))),
+        Type::Ref(e) => Type::Ref(Box::new(subst_vars_in_ty(e, ren))),
+        Type::Mut(e) => Type::Mut(Box::new(subst_vars_in_ty(e, ren))),
+        _ => ty.clone(),
+    }
+}
+
+fn subst_vars_in_view(v: &ViewExpr, ren: &HashMap<String, String>) -> ViewExpr {
+    match v {
+        ViewExpr::Field(t, f) => ViewExpr::Field(Box::new(subst_vars_in_expr(t, ren)), f.clone()),
+        ViewExpr::SliceAt(a, b) => ViewExpr::SliceAt(
+            Box::new(subst_vars_in_expr(a, ren)),
+            Box::new(subst_vars_in_expr(b, ren)),
+        ),
+        ViewExpr::SubSlice(a, b, c) => ViewExpr::SubSlice(
+            Box::new(subst_vars_in_expr(a, ren)),
+            Box::new(subst_vars_in_expr(b, ren)),
+            Box::new(subst_vars_in_expr(c, ren)),
+        ),
+        ViewExpr::SplitAt(a, b) => ViewExpr::SplitAt(
+            Box::new(subst_vars_in_expr(a, ren)),
+            Box::new(subst_vars_in_expr(b, ren)),
+        ),
+        ViewExpr::ArraySlice(t) => ViewExpr::ArraySlice(Box::new(subst_vars_in_expr(t, ren))),
+        ViewExpr::BoxDeref(t) => ViewExpr::BoxDeref(Box::new(subst_vars_in_expr(t, ren))),
+        ViewExpr::SharedDeref(t) => ViewExpr::SharedDeref(Box::new(subst_vars_in_expr(t, ren))),
+        ViewExpr::InDeref(t) => ViewExpr::InDeref(Box::new(subst_vars_in_expr(t, ren))),
+        ViewExpr::MaybeUninitDeref(t) => {
+            ViewExpr::MaybeUninitDeref(Box::new(subst_vars_in_expr(t, ren)))
+        }
+        ViewExpr::Alias(t) => ViewExpr::Alias(Box::new(subst_vars_in_expr(t, ren))),
+        ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => v.clone(),
+    }
+}
+
+fn subst_vars_in_expr(e: &Expr, ren: &HashMap<String, String>) -> Expr {
+    if ren.is_empty() {
+        return e.clone();
+    }
+    let ty = e.ty.as_ref().map(|t| subst_vars_in_ty(t, ren));
+    let loc = e.loc.clone();
+    let kind = match &e.kind {
+        ExprKind::Var { name, top_ref: None } => ExprKind::Var {
+            name: ren.get(name).cloned().unwrap_or_else(|| name.clone()),
+            top_ref: None,
+        },
+        ExprKind::Var { .. }
+        | ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Unit
+        | ExprKind::StaticRef { .. }
+        | ExprKind::TlsGet { .. }
+        | ExprKind::CfnRef { .. } => e.kind.clone(),
+        ExprKind::SizeOf(t) => ExprKind::SizeOf(subst_vars_in_ty(t, ren)),
+        ExprKind::Assert(ip) => ExprKind::Assert(subst_vars_in_ip(ip, ren)),
+        ExprKind::Let {
+            bindings,
+            kind,
+            body,
+            drops,
+        } => ExprKind::Let {
+            bindings: bindings
+                .iter()
+                .map(|b| LetBinding {
+                    name: b.name.clone(),
+                    mode: b.mode,
+                    ty_ann: b.ty_ann.as_ref().map(|t| subst_vars_in_ty(t, ren)),
+                    init: subst_vars_in_expr(&b.init, ren),
+                })
+                .collect(),
+            kind: *kind,
+            body: Box::new(subst_vars_in_expr(body, ren)),
+            drops: drops.clone(),
+        },
+        ExprKind::If {
+            cond,
+            then_br,
+            else_br,
+        } => ExprKind::If {
+            cond: Box::new(subst_vars_in_expr(cond, ren)),
+            then_br: Box::new(subst_vars_in_expr(then_br, ren)),
+            else_br: Box::new(subst_vars_in_expr(else_br, ren)),
+        },
+        ExprKind::Begin(es) => {
+            ExprKind::Begin(es.iter().map(|x| subst_vars_in_expr(x, ren)).collect())
+        }
+        ExprKind::ArrayMake(es) => {
+            ExprKind::ArrayMake(es.iter().map(|x| subst_vars_in_expr(x, ren)).collect())
+        }
+        ExprKind::ArrayRepeat { val, count } => ExprKind::ArrayRepeat {
+            val: Box::new(subst_vars_in_expr(val, ren)),
+            count: *count,
+        },
+        ExprKind::Call {
+            callee,
+            type_args,
+            ghost_args,
+            args,
+        } => ExprKind::Call {
+            callee: match callee {
+                Callee::Local(n) => Callee::Local(ren.get(n).cloned().unwrap_or_else(|| n.clone())),
+                Callee::TopLevel(r) => Callee::TopLevel(*r),
+            },
+            type_args: type_args.iter().map(|t| subst_vars_in_ty(t, ren)).collect(),
+            ghost_args: ghost_args.iter().map(|g| subst_vars_in_ix(g, ren)).collect(),
+            args: args.iter().map(|a| subst_vars_in_expr(a, ren)).collect(),
+        },
+        ExprKind::TailCall {
+            callee,
+            type_args,
+            args,
+        } => ExprKind::TailCall {
+            callee: *callee,
+            type_args: type_args.iter().map(|t| subst_vars_in_ty(t, ren)).collect(),
+            args: args.iter().map(|a| subst_vars_in_expr(a, ren)).collect(),
+        },
+        ExprKind::Dispatch {
+            table,
+            index,
+            args,
+            tail,
+        } => ExprKind::Dispatch {
+            table: *table,
+            index: Box::new(subst_vars_in_expr(index, ren)),
+            args: args.iter().map(|a| subst_vars_in_expr(a, ren)).collect(),
+            tail: *tail,
+        },
+        ExprKind::Prim {
+            op,
+            type_arg,
+            order,
+            args,
+        } => ExprKind::Prim {
+            op: op.clone(),
+            type_arg: type_arg.as_ref().map(|t| subst_vars_in_ty(t, ren)),
+            order: order.clone(),
+            args: args.iter().map(|a| subst_vars_in_expr(a, ren)).collect(),
+        },
+        ExprKind::Lambda {
+            params,
+            body,
+            captures,
+        } => ExprKind::Lambda {
+            params: params.clone(),
+            body: Box::new(subst_vars_in_expr(body, ren)),
+            captures: captures.clone(),
+        },
+        ExprKind::StructMake {
+            struct_ref,
+            type_args,
+            field_exprs,
+            union_field,
+        } => ExprKind::StructMake {
+            struct_ref: *struct_ref,
+            type_args: type_args.iter().map(|t| subst_vars_in_ty(t, ren)).collect(),
+            field_exprs: field_exprs
+                .iter()
+                .map(|x| subst_vars_in_expr(x, ren))
+                .collect(),
+            union_field: union_field.clone(),
+        },
+        ExprKind::StructMakeNamed {
+            struct_ref,
+            type_args,
+            named_fields,
+            zero_rest,
+        } => ExprKind::StructMakeNamed {
+            struct_ref: *struct_ref,
+            type_args: type_args.iter().map(|t| subst_vars_in_ty(t, ren)).collect(),
+            named_fields: named_fields
+                .iter()
+                .map(|(n, v)| (n.clone(), subst_vars_in_expr(v, ren)))
+                .collect(),
+            zero_rest: *zero_rest,
+        },
+        ExprKind::UnionMake {
+            union_ref,
+            type_args,
+            tag,
+            field_exprs,
+        } => ExprKind::UnionMake {
+            union_ref: *union_ref,
+            type_args: type_args.iter().map(|t| subst_vars_in_ty(t, ren)).collect(),
+            tag: tag.clone(),
+            field_exprs: field_exprs
+                .iter()
+                .map(|x| subst_vars_in_expr(x, ren))
+                .collect(),
+        },
+        ExprKind::Field { target, field_name } => ExprKind::Field {
+            target: Box::new(subst_vars_in_expr(target, ren)),
+            field_name: field_name.clone(),
+        },
+        ExprKind::SetField {
+            target,
+            field_name,
+            val,
+            return_old,
+        } => ExprKind::SetField {
+            target: Box::new(subst_vars_in_expr(target, ren)),
+            field_name: field_name.clone(),
+            val: Box::new(subst_vars_in_expr(val, ren)),
+            return_old: *return_old,
+        },
+        ExprKind::ArrayRef { target, index } => ExprKind::ArrayRef {
+            target: Box::new(subst_vars_in_expr(target, ren)),
+            index: Box::new(subst_vars_in_expr(index, ren)),
+        },
+        ExprKind::ArraySet { target, index, val } => ExprKind::ArraySet {
+            target: Box::new(subst_vars_in_expr(target, ren)),
+            index: Box::new(subst_vars_in_expr(index, ren)),
+            val: Box::new(subst_vars_in_expr(val, ren)),
+        },
+        ExprKind::SliceRef { target, index } => ExprKind::SliceRef {
+            target: Box::new(subst_vars_in_expr(target, ren)),
+            index: Box::new(subst_vars_in_expr(index, ren)),
+        },
+        ExprKind::SliceSet { target, index, val } => ExprKind::SliceSet {
+            target: Box::new(subst_vars_in_expr(target, ren)),
+            index: Box::new(subst_vars_in_expr(index, ren)),
+            val: Box::new(subst_vars_in_expr(val, ren)),
+        },
+        ExprKind::Match {
+            target,
+            target_mode,
+            arms,
+        } => ExprKind::Match {
+            target: Box::new(subst_vars_in_expr(target, ren)),
+            target_mode: *target_mode,
+            arms: arms
+                .iter()
+                .map(|a| MatchArm {
+                    tag: a.tag.clone(),
+                    vars: a.vars.clone(),
+                    var_modes: a.var_modes.clone(),
+                    var_types: a.var_types.clone(),
+                    body: subst_vars_in_expr(&a.body, ren),
+                    drops: a.drops.clone(),
+                    loc: a.loc.clone(),
+                })
+                .collect(),
+        },
+        ExprKind::RichMatch {
+            target,
+            target_mode,
+            arms,
+        } => ExprKind::RichMatch {
+            target: Box::new(subst_vars_in_expr(target, ren)),
+            target_mode: *target_mode,
+            arms: arms
+                .iter()
+                .map(|a| RichMatchArm {
+                    pat: a.pat.clone(),
+                    guard: a.guard.as_ref().map(|g| subst_vars_in_expr(g, ren)),
+                    body: subst_vars_in_expr(&a.body, ren),
+                    loc: a.loc.clone(),
+                })
+                .collect(),
+        },
+        ExprKind::LetElse {
+            target,
+            target_mode,
+            pat,
+            body,
+            else_br,
+        } => ExprKind::LetElse {
+            target: Box::new(subst_vars_in_expr(target, ren)),
+            target_mode: *target_mode,
+            pat: pat.clone(),
+            body: Box::new(subst_vars_in_expr(body, ren)),
+            else_br: Box::new(subst_vars_in_expr(else_br, ren)),
+        },
+        ExprKind::Switch {
+            target,
+            arms,
+            default,
+        } => ExprKind::Switch {
+            target: Box::new(subst_vars_in_expr(target, ren)),
+            arms: arms
+                .iter()
+                .map(|a| SwitchArm {
+                    keys: a.keys.clone(),
+                    body: subst_vars_in_expr(&a.body, ren),
+                    loc: a.loc.clone(),
+                })
+                .collect(),
+            default: Box::new(subst_vars_in_expr(default, ren)),
+        },
+        ExprKind::Loop {
+            label,
+            bindings,
+            invariant,
+            decreases,
+            body,
+        } => ExprKind::Loop {
+            label: label.clone(),
+            bindings: bindings
+                .iter()
+                .map(|b| LetBinding {
+                    name: b.name.clone(),
+                    mode: b.mode,
+                    ty_ann: b.ty_ann.as_ref().map(|t| subst_vars_in_ty(t, ren)),
+                    init: subst_vars_in_expr(&b.init, ren),
+                })
+                .collect(),
+            invariant: invariant.as_ref().map(|ip| subst_vars_in_ip(ip, ren)),
+            decreases: decreases.as_ref().map(|ix| subst_vars_in_ix(ix, ren)),
+            body: Box::new(subst_vars_in_expr(body, ren)),
+        },
+        ExprKind::Recur { label, args } => ExprKind::Recur {
+            label: label.clone(),
+            args: args.iter().map(|a| subst_vars_in_expr(a, ren)).collect(),
+        },
+        ExprKind::Break { label, expr } => ExprKind::Break {
+            label: label.clone(),
+            expr: Box::new(subst_vars_in_expr(expr, ren)),
+        },
+        ExprKind::ForIndex { var, bound, body } => ExprKind::ForIndex {
+            var: var.clone(),
+            bound: Box::new(subst_vars_in_expr(bound, ren)),
+            body: Box::new(subst_vars_in_expr(body, ren)),
+        },
+        ExprKind::LetView {
+            is_mut,
+            names,
+            view,
+            body,
+        } => ExprKind::LetView {
+            is_mut: *is_mut,
+            names: names.clone(),
+            view: subst_vars_in_view(view, ren),
+            body: Box::new(subst_vars_in_expr(body, ren)),
+        },
+        ExprKind::LetViewCall {
+            callee,
+            type_args,
+            args,
+            names,
+            var_modes,
+            var_types,
+            body,
+            drops,
+        } => ExprKind::LetViewCall {
+            callee: *callee,
+            type_args: type_args.iter().map(|t| subst_vars_in_ty(t, ren)).collect(),
+            args: args.iter().map(|a| subst_vars_in_expr(a, ren)).collect(),
+            names: names.clone(),
+            var_modes: var_modes.clone(),
+            var_types: var_types.clone(),
+            body: Box::new(subst_vars_in_expr(body, ren)),
+            drops: drops.clone(),
+        },
+        ExprKind::ViewJoin {
+            label,
+            view_body,
+            names,
+            var_modes,
+            var_types,
+            cont_body,
+        } => ExprKind::ViewJoin {
+            label: label.clone(),
+            view_body: Box::new(subst_vars_in_expr(view_body, ren)),
+            names: names.clone(),
+            var_modes: var_modes.clone(),
+            var_types: var_types.clone(),
+            cont_body: Box::new(subst_vars_in_expr(cont_body, ren)),
+        },
+        ExprKind::ViewYield {
+            label,
+            args,
+            arg_modes,
+        } => ExprKind::ViewYield {
+            label: label.clone(),
+            args: args.iter().map(|a| subst_vars_in_expr(a, ren)).collect(),
+            arg_modes: arg_modes.clone(),
+        },
+        ExprKind::Perform { eff_ref, args } => ExprKind::Perform {
+            eff_ref: *eff_ref,
+            args: args.iter().map(|a| subst_vars_in_expr(a, ren)).collect(),
+        },
+        ExprKind::Handle { body, clauses } => ExprKind::Handle {
+            body: Box::new(subst_vars_in_expr(body, ren)),
+            clauses: clauses
+                .iter()
+                .map(|c| HandleClause {
+                    eff_ref: c.eff_ref,
+                    vars: c.vars.clone(),
+                    body: subst_vars_in_expr(&c.body, ren),
+                    captures: c.captures.clone(),
+                    loc: c.loc.clone(),
+                })
+                .collect(),
+        },
+        ExprKind::WithArena { region, body } => ExprKind::WithArena {
+            region: region.clone(),
+            body: Box::new(subst_vars_in_expr(body, ren)),
+        },
+        ExprKind::WithEpoch(b) => ExprKind::WithEpoch(Box::new(subst_vars_in_expr(b, ren))),
+        ExprKind::Unsafe(b) => ExprKind::Unsafe(Box::new(subst_vars_in_expr(b, ren))),
+        ExprKind::Return(b) => ExprKind::Return(Box::new(subst_vars_in_expr(b, ren))),
+        ExprKind::Defer { cleanup, body } => ExprKind::Defer {
+            cleanup: Box::new(subst_vars_in_expr(cleanup, ren)),
+            body: Box::new(subst_vars_in_expr(body, ren)),
+        },
+        ExprKind::Try(b) => ExprKind::Try(Box::new(subst_vars_in_expr(b, ren))),
+        ExprKind::TryOr { expr, eff_ref } => ExprKind::TryOr {
+            expr: Box::new(subst_vars_in_expr(expr, ren)),
+            eff_ref: *eff_ref,
+        },
+        ExprKind::TlsSet { global_ref, val } => ExprKind::TlsSet {
+            global_ref: *global_ref,
+            val: Box::new(subst_vars_in_expr(val, ren)),
+        },
+        ExprKind::ActorSpawn { actor_ref, inits } => ExprKind::ActorSpawn {
+            actor_ref: *actor_ref,
+            inits: inits.iter().map(|a| subst_vars_in_expr(a, ren)).collect(),
+        },
+        ExprKind::ActorSend { actor, msg, args } => ExprKind::ActorSend {
+            actor: Box::new(subst_vars_in_expr(actor, ren)),
+            msg: msg.clone(),
+            args: args.iter().map(|a| subst_vars_in_expr(a, ren)).collect(),
+        },
+        ExprKind::ActorAsk { actor, msg, args } => ExprKind::ActorAsk {
+            actor: Box::new(subst_vars_in_expr(actor, ren)),
+            msg: msg.clone(),
+            args: args.iter().map(|a| subst_vars_in_expr(a, ren)).collect(),
+        },
+        ExprKind::ActorAskOr { actor, msg, args, timeout, fallback } => ExprKind::ActorAskOr {
+            actor: Box::new(subst_vars_in_expr(actor, ren)),
+            msg: msg.clone(),
+            args: args.iter().map(|a| subst_vars_in_expr(a, ren)).collect(),
+            timeout: timeout.as_ref().map(|t| Box::new(subst_vars_in_expr(t, ren))),
+            fallback: Box::new(subst_vars_in_expr(fallback, ren)),
+        },
+        ExprKind::DestructStruct {
+            struct_ref,
+            type_args,
+            fields,
+            field_types,
+            target,
+            body,
+            drops,
+        } => ExprKind::DestructStruct {
+            struct_ref: *struct_ref,
+            type_args: type_args.iter().map(|t| subst_vars_in_ty(t, ren)).collect(),
+            fields: fields.clone(),
+            field_types: field_types.clone(),
+            target: Box::new(subst_vars_in_expr(target, ren)),
+            body: Box::new(subst_vars_in_expr(body, ren)),
+            drops: drops.clone(),
+        },
+    };
+    Expr::new(kind, ty, loc)
+}
+
+// ============================================================================
+// `#:derive (clone eq hash)` Synthesis
+// ============================================================================
+
+const DERIVE_HASH_SEED: i128 = 0x517cc1b727220a95u64 as i128;
+const DERIVE_HASH_MUL: i128 = 0x9e3779b97f4a7c15u64 as i128;
+const DERIVE_HASH_FINAL: i128 = 0xd1342543de82ef95u64 as i128;
+
+impl<'a> ElabCtx<'a> {
+    fn synth_derived_body(
+        &mut self,
+        kind: DeriveKind,
+        target: &DerivedTarget,
+        dfn: &DFn,
+    ) -> Result<Expr, String> {
+        let loc = &dfn.loc;
+        match target {
+            DerivedTarget::Struct(sref) => {
+                let (cr, sdecl) = self.env.lookup_struct(sref).ok_or_else(|| {
+                    format!(
+                        "bedrock [elaborate]: {}: unknown struct `{}` in #:derive",
+                        loc, sref.name
+                    )
+                })?;
+                let sdecl = sdecl.clone();
+                let tv_args: Vec<Type> = sdecl
+                    .forall
+                    .iter()
+                    .map(|tv| Type::Var(tv.clone()))
+                    .collect();
+                match kind {
+                    DeriveKind::Clone => {
+                        if sdecl.fields.is_empty() {
+                            return Ok(Expr::new(
+                                ExprKind::StructMake {
+                                    struct_ref: cr,
+                                    type_args: tv_args,
+                                    field_exprs: Vec::new(),
+                                    union_field: None,
+                                },
+                                None,
+                                loc.clone(),
+                            ));
+                        }
+                        let mut bindings = Vec::with_capacity(sdecl.fields.len());
+                        let mut field_vars = Vec::with_capacity(sdecl.fields.len());
+                        for f in &sdecl.fields {
+                            let fv = self.fresh_sym(&format!("__cf_{}", f.name));
+                            let borrowed = self.fresh_sym(&format!("__rf_{}", f.name));
+                            let clone_e = self.synth_clone_ref_var(
+                                &borrowed,
+                                &f.ty,
+                                &sdecl.name,
+                                &f.name,
+                                loc,
+                            )?;
+                            let init = Expr::new(
+                                ExprKind::LetView {
+                                    is_mut: false,
+                                    names: vec![borrowed],
+                                    view: ViewExpr::Field(
+                                        Box::new(mk_var_expr("__self", loc)),
+                                        f.name.clone(),
+                                    ),
+                                    body: Box::new(clone_e),
+                                },
+                                None,
+                                loc.clone(),
+                            );
+                            bindings.push(LetBinding {
+                                name: fv.clone(),
+                                mode: Mode::Owned,
+                                ty_ann: None,
+                                init,
+                            });
+                            field_vars.push(mk_var_expr(&fv, loc));
+                        }
+                        let make = Expr::new(
+                            ExprKind::StructMake {
+                                struct_ref: cr,
+                                type_args: tv_args,
+                                field_exprs: field_vars,
+                                union_field: None,
+                            },
+                            None,
+                            loc.clone(),
+                        );
+                        Ok(Expr::new(
+                            ExprKind::Let {
+                                bindings,
+                                kind: LetKind::Sequential,
+                                body: Box::new(make),
+                                drops: Vec::new(),
+                            },
+                            None,
+                            loc.clone(),
+                        ))
+                    }
+                    DeriveKind::Eq => {
+                        if sdecl.fields.is_empty() {
+                            return Ok(Expr::new(ExprKind::Bool(true), None, loc.clone()));
+                        }
+                        let mut checks = Vec::with_capacity(sdecl.fields.len());
+                        for f in &sdecl.fields {
+                            let fa = self.fresh_sym(&format!("__ea_{}", f.name));
+                            let fb = self.fresh_sym(&format!("__eb_{}", f.name));
+                            let eq_e = self.synth_eq_ref_vars(
+                                &fa,
+                                &fb,
+                                &f.ty,
+                                &sdecl.name,
+                                &f.name,
+                                loc,
+                            )?;
+                            let wrapped = Expr::new(
+                                ExprKind::LetView {
+                                    is_mut: false,
+                                    names: vec![fa],
+                                    view: ViewExpr::Field(
+                                        Box::new(mk_var_expr("__lhs", loc)),
+                                        f.name.clone(),
+                                    ),
+                                    body: Box::new(Expr::new(
+                                        ExprKind::LetView {
+                                            is_mut: false,
+                                            names: vec![fb],
+                                            view: ViewExpr::Field(
+                                                Box::new(mk_var_expr("__rhs", loc)),
+                                                f.name.clone(),
+                                            ),
+                                            body: Box::new(eq_e),
+                                        },
+                                        None,
+                                        loc.clone(),
+                                    )),
+                                },
+                                None,
+                                loc.clone(),
+                            );
+                            checks.push(wrapped);
+                        }
+                        Ok(fold_and_exprs(checks, loc))
+                    }
+                    DeriveKind::Hash => {
+                        let mut acc = mk_u64_lit(DERIVE_HASH_SEED, loc);
+                        for f in &sdecl.fields {
+                            let fv = self.fresh_sym(&format!("__hf_{}", f.name));
+                            let fh = self.synth_hash_ref_var(
+                                &fv,
+                                &f.ty,
+                                &sdecl.name,
+                                &f.name,
+                                loc,
+                            )?;
+                            let h_expr = Expr::new(
+                                ExprKind::LetView {
+                                    is_mut: false,
+                                    names: vec![fv],
+                                    view: ViewExpr::Field(
+                                        Box::new(mk_var_expr("__self", loc)),
+                                        f.name.clone(),
+                                    ),
+                                    body: Box::new(fh),
+                                },
+                                None,
+                                loc.clone(),
+                            );
+                            acc = mk_hash_mix(acc, h_expr, loc);
+                        }
+                        Ok(mk_hash_finalize(acc, loc))
+                    }
+                }
+            }
+            DerivedTarget::Union(uref) => {
+                let (cr, udecl) = self.env.lookup_union(uref).ok_or_else(|| {
+                    format!(
+                        "bedrock [elaborate]: {}: unknown union `{}` in #:derive",
+                        loc, uref.name
+                    )
+                })?;
+                let udecl = udecl.clone();
+                let tv_args: Vec<Type> = udecl
+                    .forall
+                    .iter()
+                    .map(|tv| Type::Var(tv.clone()))
+                    .collect();
+                match kind {
+                    DeriveKind::Clone => {
+                        let mut arms = Vec::with_capacity(udecl.variants.len());
+                        for v in &udecl.variants {
+                            let mut vars = Vec::with_capacity(v.fields.len());
+                            let mut bindings = Vec::with_capacity(v.fields.len());
+                            let mut field_exprs = Vec::with_capacity(v.fields.len());
+                            for (fi, f) in v.fields.iter().enumerate() {
+                                let pv = self.fresh_sym(&format!("__uf{}", fi));
+                                let cv = self.fresh_sym(&format!("__uc{}", fi));
+                                let ce = self.synth_clone_ref_var(
+                                    &pv,
+                                    &f.ty,
+                                    &udecl.name,
+                                    &format!("{}.{}", v.tag, f.name),
+                                    loc,
+                                )?;
+                                vars.push(pv);
+                                bindings.push(LetBinding {
+                                    name: cv.clone(),
+                                    mode: Mode::Owned,
+                                    ty_ann: None,
+                                    init: ce,
+                                });
+                                field_exprs.push(mk_var_expr(&cv, loc));
+                            }
+                            let make = Expr::new(
+                                ExprKind::UnionMake {
+                                    union_ref: cr,
+                                    type_args: tv_args.clone(),
+                                    tag: v.tag.clone(),
+                                    field_exprs,
+                                },
+                                None,
+                                loc.clone(),
+                            );
+                            let body = if bindings.is_empty() {
+                                make
+                            } else {
+                                Expr::new(
+                                    ExprKind::Let {
+                                        bindings,
+                                        kind: LetKind::Sequential,
+                                        body: Box::new(make),
+                                        drops: Vec::new(),
+                                    },
+                                    None,
+                                    loc.clone(),
+                                )
+                            };
+                            arms.push(MatchArm {
+                                tag: Some(v.tag.clone()),
+                                vars,
+                                var_modes: Vec::new(),
+                                var_types: Vec::new(),
+                                body,
+                                drops: Vec::new(),
+                                loc: loc.clone(),
+                            });
+                        }
+                        Ok(Expr::new(
+                            ExprKind::Match {
+                                target: Box::new(mk_var_expr("__self", loc)),
+                                target_mode: Mode::Ref,
+                                arms,
+                            },
+                            None,
+                            loc.clone(),
+                        ))
+                    }
+                    DeriveKind::Eq => {
+                        let single_variant = udecl.variants.len() == 1;
+                        let mut outer_arms = Vec::with_capacity(udecl.variants.len());
+                        for v in &udecl.variants {
+                            let mut lvars = Vec::with_capacity(v.fields.len());
+                            let mut rvars = Vec::with_capacity(v.fields.len());
+                            let mut checks = Vec::with_capacity(v.fields.len());
+                            for (fi, f) in v.fields.iter().enumerate() {
+                                let lv = self.fresh_sym(&format!("__la{}", fi));
+                                let rv = self.fresh_sym(&format!("__rb{}", fi));
+                                let eq_e = self.synth_eq_ref_vars(
+                                    &lv,
+                                    &rv,
+                                    &f.ty,
+                                    &udecl.name,
+                                    &format!("{}.{}", v.tag, f.name),
+                                    loc,
+                                )?;
+                                lvars.push(lv);
+                                rvars.push(rv);
+                                checks.push(eq_e);
+                            }
+                            let match_body = fold_and_exprs(checks, loc);
+                            let mut inner_arms = vec![MatchArm {
+                                tag: Some(v.tag.clone()),
+                                vars: rvars,
+                                var_modes: Vec::new(),
+                                var_types: Vec::new(),
+                                body: match_body,
+                                drops: Vec::new(),
+                                loc: loc.clone(),
+                            }];
+                            if !single_variant {
+                                inner_arms.push(MatchArm {
+                                    tag: None,
+                                    vars: Vec::new(),
+                                    var_modes: Vec::new(),
+                                    var_types: Vec::new(),
+                                    body: Expr::new(ExprKind::Bool(false), None, loc.clone()),
+                                    drops: Vec::new(),
+                                    loc: loc.clone(),
+                                });
+                            }
+                            let inner_match = Expr::new(
+                                ExprKind::Match {
+                                    target: Box::new(mk_var_expr("__rhs", loc)),
+                                    target_mode: Mode::Ref,
+                                    arms: inner_arms,
+                                },
+                                None,
+                                loc.clone(),
+                            );
+                            outer_arms.push(MatchArm {
+                                tag: Some(v.tag.clone()),
+                                vars: lvars,
+                                var_modes: Vec::new(),
+                                var_types: Vec::new(),
+                                body: inner_match,
+                                drops: Vec::new(),
+                                loc: loc.clone(),
+                            });
+                        }
+                        Ok(Expr::new(
+                            ExprKind::Match {
+                                target: Box::new(mk_var_expr("__lhs", loc)),
+                                target_mode: Mode::Ref,
+                                arms: outer_arms,
+                            },
+                            None,
+                            loc.clone(),
+                        ))
+                    }
+                    DeriveKind::Hash => {
+                        let mut arms = Vec::with_capacity(udecl.variants.len());
+                        for (vi, v) in udecl.variants.iter().enumerate() {
+                            let mut vars = Vec::with_capacity(v.fields.len());
+                            let mut acc = mk_hash_mix(
+                                mk_u64_lit(DERIVE_HASH_SEED, loc),
+                                mk_u64_lit((vi as i128) + 1, loc),
+                                loc,
+                            );
+                            for (fi, f) in v.fields.iter().enumerate() {
+                                let pv = self.fresh_sym(&format!("__uh{}", fi));
+                                let fh = self.synth_hash_ref_var(
+                                    &pv,
+                                    &f.ty,
+                                    &udecl.name,
+                                    &format!("{}.{}", v.tag, f.name),
+                                    loc,
+                                )?;
+                                vars.push(pv);
+                                acc = mk_hash_mix(acc, fh, loc);
+                            }
+                            arms.push(MatchArm {
+                                tag: Some(v.tag.clone()),
+                                vars,
+                                var_modes: Vec::new(),
+                                var_types: Vec::new(),
+                                body: mk_hash_finalize(acc, loc),
+                                drops: Vec::new(),
+                                loc: loc.clone(),
+                            });
+                        }
+                        Ok(Expr::new(
+                            ExprKind::Match {
+                                target: Box::new(mk_var_expr("__self", loc)),
+                                target_mode: Mode::Ref,
+                                arms,
+                            },
+                            None,
+                            loc.clone(),
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    fn lookup_derive_helper(
+        &self,
+        kind: DeriveKind,
+        type_ref: &KRef,
+        type_args_len: usize,
+    ) -> Option<KRef> {
+        let base_params = match kind {
+            DeriveKind::Clone | DeriveKind::Hash => 1,
+            DeriveKind::Eq => 2,
+        };
+        let kebab = derived_fn_name(&type_ref.name, kind);
+        let flat = format!("{}-{}", type_ref.name.to_ascii_lowercase(), kind.suffix());
+        let mut cands = Vec::with_capacity(4);
+        if let Some(ref mp) = type_ref.mod_path {
+            cands.push(KRef::qualified(mp, &kebab));
+            if flat != kebab {
+                cands.push(KRef::qualified(mp, &flat));
+            }
+        }
+        cands.push(KRef::local(&kebab));
+        if flat != kebab {
+            cands.push(KRef::local(&flat));
+        }
+        for c in cands {
+            if let Some((fcr, FnCalleeDecl::Fn(fd))) = self.env.lookup_fn(&c) {
+                if fd.forall.len() == type_args_len
+                    && fd.params.len() == base_params + type_args_len
+                {
+                    return Some(fcr);
+                }
+            }
+        }
+        None
+    }
+
+    fn synth_clone_ref_var(
+        &mut self,
+        var: &str,
+        ty: &Type,
+        owner: &str,
+        field: &str,
+        loc: &Loc,
+    ) -> Result<Expr, String> {
+        match ty {
+            Type::Int(_, _) | Type::Bool | Type::F64 => Ok(mk_prim_expr("deref", vec![mk_var_expr(var, loc)], loc)),
+            Type::Unit => Ok(Expr::new(ExprKind::Unit, None, loc.clone())),
+            Type::Var(tv) => Ok(Expr::new(
+                ExprKind::Call {
+                    callee: Callee::Local(format!("__clone_{}", tv)),
+                    type_args: Vec::new(),
+                    ghost_args: Vec::new(),
+                    args: vec![mk_var_expr(var, loc)],
+                },
+                None,
+                loc.clone(),
+            )),
+            Type::Box(inner) => {
+                let iv = self.fresh_sym("__bc");
+                let inner_e = self.synth_clone_ref_var(&iv, inner, owner, field, loc)?;
+                let deref_view = Expr::new(
+                    ExprKind::LetView {
+                        is_mut: false,
+                        names: vec![iv],
+                        view: ViewExpr::BoxDeref(Box::new(mk_var_expr(var, loc))),
+                        body: Box::new(inner_e),
+                    },
+                    None,
+                    loc.clone(),
+                );
+                Ok(mk_prim_expr("box-new", vec![deref_view], loc))
+            }
+            Type::Shared(_) => Ok(mk_prim_expr("shared-clone", vec![mk_var_expr(var, loc)], loc)),
+            Type::Actor(_) => Ok(mk_prim_expr("actor-clone", vec![mk_var_expr(var, loc)], loc)),
+            Type::Array(elem, n) => {
+                if !self.env.layout(8).is_resource(ty) {
+                    return Ok(mk_prim_expr("deref", vec![mk_var_expr(var, loc)], loc));
+                }
+                if *n == 0 || *n > 64 {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: cannot #:derive `clone` on `{}` field `{}` of non-copy array type `{}` (size > 64)",
+                        loc, owner, field, ty
+                    ));
+                }
+                let sl = self.fresh_sym("__as");
+                let mut elem_exprs = Vec::with_capacity(*n);
+                for idx in 0..*n {
+                    let ev = self.fresh_sym("__ae");
+                    let ce = self.synth_clone_ref_var(&ev, elem, owner, field, loc)?;
+                    elem_exprs.push(Expr::new(
+                        ExprKind::LetView {
+                            is_mut: false,
+                            names: vec![ev],
+                            view: ViewExpr::SliceAt(
+                                Box::new(mk_var_expr(&sl, loc)),
+                                Box::new(mk_u64_lit(idx as i128, loc)),
+                            ),
+                            body: Box::new(ce),
+                        },
+                        None,
+                        loc.clone(),
+                    ));
+                }
+                Ok(Expr::new(
+                    ExprKind::LetView {
+                        is_mut: false,
+                        names: vec![sl],
+                        view: ViewExpr::ArraySlice(Box::new(mk_var_expr(var, loc))),
+                        body: Box::new(Expr::new(ExprKind::ArrayMake(elem_exprs), None, loc.clone())),
+                    },
+                    None,
+                    loc.clone(),
+                ))
+            }
+            Type::Struct(r, targs) | Type::Union(r, targs) => {
+                let canonical = if matches!(ty, Type::Struct(_, _)) {
+                    self.env.lookup_struct(r).map(|(c, _)| c)
+                } else {
+                    self.env.lookup_union(r).map(|(c, _)| c)
+                }
+                .unwrap_or(*r);
+                if let Some(fcr) = self.lookup_derive_helper(DeriveKind::Clone, &canonical, targs.len()) {
+                    let mut args = vec![mk_var_expr(var, loc)];
+                    for ta in targs {
+                        let p = self.fresh_sym("__cp");
+                        let b = self.synth_clone_ref_var(&p, ta, owner, field, loc)?;
+                        args.push(Expr::new(
+                            ExprKind::Lambda {
+                                params: vec![KParam {
+                                    name: p,
+                                    mode: Mode::Ref,
+                                    ty: ta.clone(),
+                                    scoped_to: None,
+                                }],
+                                body: Box::new(b),
+                                captures: Vec::new(),
+                            },
+                            None,
+                            loc.clone(),
+                        ));
+                    }
+                    return Ok(Expr::new(
+                        ExprKind::Call {
+                            callee: Callee::TopLevel(fcr),
+                            type_args: targs.clone(),
+                            ghost_args: Vec::new(),
+                            args,
+                        },
+                        None,
+                        loc.clone(),
+                    ));
+                }
+                if !self.env.layout(8).is_resource(ty) {
+                    return Ok(mk_prim_expr("deref", vec![mk_var_expr(var, loc)], loc));
+                }
+                Err(format!(
+                    "bedrock [elaborate]: {}: cannot #:derive `clone` for `{}`: field `{}` of type `{}` has no `{}` function (add `#:derive (clone)` to `{}` or define `{}`)",
+                    loc,
+                    owner,
+                    field,
+                    ty,
+                    derived_fn_name(&canonical.name, DeriveKind::Clone),
+                    canonical.name,
+                    derived_fn_name(&canonical.name, DeriveKind::Clone),
+                ))
+            }
+            _ => Err(format!(
+                "bedrock [elaborate]: {}: cannot #:derive `clone` for `{}`: field `{}` has unsupported type `{}`",
+                loc, owner, field, ty
+            )),
+        }
+    }
+
+    fn synth_eq_ref_vars(
+        &mut self,
+        a: &str,
+        b: &str,
+        ty: &Type,
+        owner: &str,
+        field: &str,
+        loc: &Loc,
+    ) -> Result<Expr, String> {
+        match ty {
+            Type::Int(_, _) | Type::Bool => Ok(mk_prim_expr(
+                "=",
+                vec![
+                    mk_prim_expr("deref", vec![mk_var_expr(a, loc)], loc),
+                    mk_prim_expr("deref", vec![mk_var_expr(b, loc)], loc),
+                ],
+                loc,
+            )),
+            Type::F64 => Ok(mk_prim_expr(
+                "f=",
+                vec![
+                    mk_prim_expr("deref", vec![mk_var_expr(a, loc)], loc),
+                    mk_prim_expr("deref", vec![mk_var_expr(b, loc)], loc),
+                ],
+                loc,
+            )),
+            Type::Unit => Ok(Expr::new(ExprKind::Bool(true), None, loc.clone())),
+            Type::Var(tv) => Ok(Expr::new(
+                ExprKind::Call {
+                    callee: Callee::Local(format!("__eq_{}", tv)),
+                    type_args: Vec::new(),
+                    ghost_args: Vec::new(),
+                    args: vec![mk_var_expr(a, loc), mk_var_expr(b, loc)],
+                },
+                None,
+                loc.clone(),
+            )),
+            Type::Box(inner) => {
+                let ia = self.fresh_sym("__ba");
+                let ib = self.fresh_sym("__bb");
+                let body = self.synth_eq_ref_vars(&ia, &ib, inner, owner, field, loc)?;
+                Ok(Expr::new(
+                    ExprKind::LetView {
+                        is_mut: false,
+                        names: vec![ia],
+                        view: ViewExpr::BoxDeref(Box::new(mk_var_expr(a, loc))),
+                        body: Box::new(Expr::new(
+                            ExprKind::LetView {
+                                is_mut: false,
+                                names: vec![ib],
+                                view: ViewExpr::BoxDeref(Box::new(mk_var_expr(b, loc))),
+                                body: Box::new(body),
+                            },
+                            None,
+                            loc.clone(),
+                        )),
+                    },
+                    None,
+                    loc.clone(),
+                ))
+            }
+            Type::Shared(inner) => {
+                let ia = self.fresh_sym("__sa");
+                let ib = self.fresh_sym("__sb");
+                let body = self.synth_eq_ref_vars(&ia, &ib, inner, owner, field, loc)?;
+                Ok(Expr::new(
+                    ExprKind::LetView {
+                        is_mut: false,
+                        names: vec![ia],
+                        view: ViewExpr::SharedDeref(Box::new(mk_var_expr(a, loc))),
+                        body: Box::new(Expr::new(
+                            ExprKind::LetView {
+                                is_mut: false,
+                                names: vec![ib],
+                                view: ViewExpr::SharedDeref(Box::new(mk_var_expr(b, loc))),
+                                body: Box::new(body),
+                            },
+                            None,
+                            loc.clone(),
+                        )),
+                    },
+                    None,
+                    loc.clone(),
+                ))
+            }
+            Type::Array(elem, n) => {
+                let sa = self.fresh_sym("__asa");
+                let sb = self.fresh_sym("__asb");
+                let iv = self.fresh_sym("__ai");
+                let ea = self.fresh_sym("__aea");
+                let eb = self.fresh_sym("__aeb");
+                let eq_elem = self.synth_eq_ref_vars(&ea, &eb, elem, owner, field, loc)?;
+                let n_lit = mk_u64_lit(*n as i128, loc);
+                let step_body = Expr::new(
+                    ExprKind::If {
+                        cond: Box::new(mk_prim_expr(
+                            "<",
+                            vec![mk_var_expr(&iv, loc), n_lit.clone()],
+                            loc,
+                        )),
+                        then_br: Box::new(Expr::new(
+                            ExprKind::If {
+                                cond: Box::new(Expr::new(
+                                    ExprKind::LetView {
+                                        is_mut: false,
+                                        names: vec![ea],
+                                        view: ViewExpr::SliceAt(
+                                            Box::new(mk_var_expr(&sa, loc)),
+                                            Box::new(mk_var_expr(&iv, loc)),
+                                        ),
+                                        body: Box::new(Expr::new(
+                                            ExprKind::LetView {
+                                                is_mut: false,
+                                                names: vec![eb],
+                                                view: ViewExpr::SliceAt(
+                                                    Box::new(mk_var_expr(&sb, loc)),
+                                                    Box::new(mk_var_expr(&iv, loc)),
+                                                ),
+                                                body: Box::new(eq_elem),
+                                            },
+                                            None,
+                                            loc.clone(),
+                                        )),
+                                    },
+                                    None,
+                                    loc.clone(),
+                                )),
+                                then_br: Box::new(Expr::new(
+                                    ExprKind::Recur {
+                                        label: None,
+                                        args: vec![mk_prim_expr(
+                                            "+!",
+                                            vec![mk_var_expr(&iv, loc), mk_u64_lit(1, loc)],
+                                            loc,
+                                        )],
+                                    },
+                                    None,
+                                    loc.clone(),
+                                )),
+                                else_br: Box::new(Expr::new(ExprKind::Bool(false), None, loc.clone())),
+                            },
+                            None,
+                            loc.clone(),
+                        )),
+                        else_br: Box::new(Expr::new(ExprKind::Bool(true), None, loc.clone())),
+                    },
+                    None,
+                    loc.clone(),
+                );
+                let inv = Ip::Cmp(
+                    IxCmpOp::Le,
+                    Ix::Var(iv.clone(), 64, false),
+                    Ix::Lit(*n as i128, 64),
+                    false,
+                );
+                let lp = Expr::new(
+                    ExprKind::Loop {
+                        label: None,
+                        bindings: vec![LetBinding {
+                            name: iv,
+                            mode: Mode::Owned,
+                            ty_ann: Some(Type::U64),
+                            init: mk_u64_lit(0, loc),
+                        }],
+                        invariant: Some(inv),
+                        decreases: None,
+                        body: Box::new(step_body),
+                    },
+                    None,
+                    loc.clone(),
+                );
+                Ok(Expr::new(
+                    ExprKind::LetView {
+                        is_mut: false,
+                        names: vec![sa],
+                        view: ViewExpr::ArraySlice(Box::new(mk_var_expr(a, loc))),
+                        body: Box::new(Expr::new(
+                            ExprKind::LetView {
+                                is_mut: false,
+                                names: vec![sb],
+                                view: ViewExpr::ArraySlice(Box::new(mk_var_expr(b, loc))),
+                                body: Box::new(lp),
+                            },
+                            None,
+                            loc.clone(),
+                        )),
+                    },
+                    None,
+                    loc.clone(),
+                ))
+            }
+            Type::Struct(r, targs) | Type::Union(r, targs) => {
+                let canonical = if matches!(ty, Type::Struct(_, _)) {
+                    self.env.lookup_struct(r).map(|(c, _)| c)
+                } else {
+                    self.env.lookup_union(r).map(|(c, _)| c)
+                }
+                .unwrap_or(*r);
+                if let Some(fcr) = self.lookup_derive_helper(DeriveKind::Eq, &canonical, targs.len()) {
+                    let mut args = vec![mk_var_expr(a, loc), mk_var_expr(b, loc)];
+                    for ta in targs {
+                        let pa = self.fresh_sym("__epa");
+                        let pb = self.fresh_sym("__epb");
+                        let body = self.synth_eq_ref_vars(&pa, &pb, ta, owner, field, loc)?;
+                        args.push(Expr::new(
+                            ExprKind::Lambda {
+                                params: vec![
+                                    KParam {
+                                        name: pa,
+                                        mode: Mode::Ref,
+                                        ty: ta.clone(),
+                                        scoped_to: None,
+                                    },
+                                    KParam {
+                                        name: pb,
+                                        mode: Mode::Ref,
+                                        ty: ta.clone(),
+                                        scoped_to: None,
+                                    },
+                                ],
+                                body: Box::new(body),
+                                captures: Vec::new(),
+                            },
+                            None,
+                            loc.clone(),
+                        ));
+                    }
+                    return Ok(Expr::new(
+                        ExprKind::Call {
+                            callee: Callee::TopLevel(fcr),
+                            type_args: targs.clone(),
+                            ghost_args: Vec::new(),
+                            args,
+                        },
+                        None,
+                        loc.clone(),
+                    ));
+                }
+                Err(format!(
+                    "bedrock [elaborate]: {}: cannot #:derive `eq` for `{}`: field `{}` of type `{}` has no `{}` function (add `#:derive (eq)` to `{}` or define `{}`)",
+                    loc,
+                    owner,
+                    field,
+                    ty,
+                    derived_fn_name(&canonical.name, DeriveKind::Eq),
+                    canonical.name,
+                    derived_fn_name(&canonical.name, DeriveKind::Eq),
+                ))
+            }
+            _ => Err(format!(
+                "bedrock [elaborate]: {}: cannot #:derive `eq` for `{}`: field `{}` has unsupported type `{}`",
+                loc, owner, field, ty
+            )),
+        }
+    }
+
+    fn synth_hash_ref_var(
+        &mut self,
+        var: &str,
+        ty: &Type,
+        owner: &str,
+        field: &str,
+        loc: &Loc,
+    ) -> Result<Expr, String> {
+        match ty {
+            Type::Int(64, false) => Ok(mk_prim_expr("deref", vec![mk_var_expr(var, loc)], loc)),
+            Type::Int(_, _) | Type::Bool => Ok(Expr::new(
+                ExprKind::Prim {
+                    op: "zext".to_string(),
+                    type_arg: Some(Type::U64),
+                    order: None,
+                    args: vec![mk_prim_expr("deref", vec![mk_var_expr(var, loc)], loc)],
+                },
+                None,
+                loc.clone(),
+            )),
+            Type::F64 => Ok(mk_prim_expr(
+                "f64->bits",
+                vec![mk_prim_expr("deref", vec![mk_var_expr(var, loc)], loc)],
+                loc,
+            )),
+            Type::Unit => Ok(mk_u64_lit(0, loc)),
+            Type::Var(tv) => Ok(Expr::new(
+                ExprKind::Call {
+                    callee: Callee::Local(format!("__hash_{}", tv)),
+                    type_args: Vec::new(),
+                    ghost_args: Vec::new(),
+                    args: vec![mk_var_expr(var, loc)],
+                },
+                None,
+                loc.clone(),
+            )),
+            Type::Box(inner) => {
+                let iv = self.fresh_sym("__hb");
+                let body = self.synth_hash_ref_var(&iv, inner, owner, field, loc)?;
+                Ok(Expr::new(
+                    ExprKind::LetView {
+                        is_mut: false,
+                        names: vec![iv],
+                        view: ViewExpr::BoxDeref(Box::new(mk_var_expr(var, loc))),
+                        body: Box::new(body),
+                    },
+                    None,
+                    loc.clone(),
+                ))
+            }
+            Type::Shared(inner) => {
+                let iv = self.fresh_sym("__hs");
+                let body = self.synth_hash_ref_var(&iv, inner, owner, field, loc)?;
+                Ok(Expr::new(
+                    ExprKind::LetView {
+                        is_mut: false,
+                        names: vec![iv],
+                        view: ViewExpr::SharedDeref(Box::new(mk_var_expr(var, loc))),
+                        body: Box::new(body),
+                    },
+                    None,
+                    loc.clone(),
+                ))
+            }
+            Type::Array(elem, n) => {
+                let sl = self.fresh_sym("__has");
+                let iv = self.fresh_sym("__hi");
+                let hv = self.fresh_sym("__hh");
+                let ev = self.fresh_sym("__he");
+                let eh = self.synth_hash_ref_var(&ev, elem, owner, field, loc)?;
+                let n_lit = mk_u64_lit(*n as i128, loc);
+                let step = Expr::new(
+                    ExprKind::If {
+                        cond: Box::new(mk_prim_expr(
+                            "<",
+                            vec![mk_var_expr(&iv, loc), n_lit],
+                            loc,
+                        )),
+                        then_br: Box::new(Expr::new(
+                            ExprKind::Recur {
+                                label: None,
+                                args: vec![
+                                    mk_prim_expr(
+                                        "+!",
+                                        vec![mk_var_expr(&iv, loc), mk_u64_lit(1, loc)],
+                                        loc,
+                                    ),
+                                    mk_hash_mix(
+                                        mk_var_expr(&hv, loc),
+                                        Expr::new(
+                                            ExprKind::LetView {
+                                                is_mut: false,
+                                                names: vec![ev],
+                                                view: ViewExpr::SliceAt(
+                                                    Box::new(mk_var_expr(&sl, loc)),
+                                                    Box::new(mk_var_expr(&iv, loc)),
+                                                ),
+                                                body: Box::new(eh),
+                                            },
+                                            None,
+                                            loc.clone(),
+                                        ),
+                                        loc,
+                                    ),
+                                ],
+                            },
+                            None,
+                            loc.clone(),
+                        )),
+                        else_br: Box::new(mk_var_expr(&hv, loc)),
+                    },
+                    None,
+                    loc.clone(),
+                );
+                let inv = Ip::Cmp(
+                    IxCmpOp::Le,
+                    Ix::Var(iv.clone(), 64, false),
+                    Ix::Lit(*n as i128, 64),
+                    false,
+                );
+                let lp = Expr::new(
+                    ExprKind::Loop {
+                        label: None,
+                        bindings: vec![
+                            LetBinding {
+                                name: iv,
+                                mode: Mode::Owned,
+                                ty_ann: Some(Type::U64),
+                                init: mk_u64_lit(0, loc),
+                            },
+                            LetBinding {
+                                name: hv,
+                                mode: Mode::Owned,
+                                ty_ann: Some(Type::U64),
+                                init: mk_u64_lit(DERIVE_HASH_SEED, loc),
+                            },
+                        ],
+                        invariant: Some(inv),
+                        decreases: None,
+                        body: Box::new(step),
+                    },
+                    None,
+                    loc.clone(),
+                );
+                Ok(Expr::new(
+                    ExprKind::LetView {
+                        is_mut: false,
+                        names: vec![sl],
+                        view: ViewExpr::ArraySlice(Box::new(mk_var_expr(var, loc))),
+                        body: Box::new(lp),
+                    },
+                    None,
+                    loc.clone(),
+                ))
+            }
+            Type::Struct(r, targs) | Type::Union(r, targs) => {
+                let canonical = if matches!(ty, Type::Struct(_, _)) {
+                    self.env.lookup_struct(r).map(|(c, _)| c)
+                } else {
+                    self.env.lookup_union(r).map(|(c, _)| c)
+                }
+                .unwrap_or(*r);
+                if let Some(fcr) =
+                    self.lookup_derive_helper(DeriveKind::Hash, &canonical, targs.len())
+                {
+                    let mut args = vec![mk_var_expr(var, loc)];
+                    for ta in targs {
+                        let p = self.fresh_sym("__hp");
+                        let b = self.synth_hash_ref_var(&p, ta, owner, field, loc)?;
+                        args.push(Expr::new(
+                            ExprKind::Lambda {
+                                params: vec![KParam {
+                                    name: p,
+                                    mode: Mode::Ref,
+                                    ty: ta.clone(),
+                                    scoped_to: None,
+                                }],
+                                body: Box::new(b),
+                                captures: Vec::new(),
+                            },
+                            None,
+                            loc.clone(),
+                        ));
+                    }
+                    return Ok(Expr::new(
+                        ExprKind::Call {
+                            callee: Callee::TopLevel(fcr),
+                            type_args: targs.clone(),
+                            ghost_args: Vec::new(),
+                            args,
+                        },
+                        None,
+                        loc.clone(),
+                    ));
+                }
+                Err(format!(
+                    "bedrock [elaborate]: {}: cannot #:derive `hash` for `{}`: field `{}` of type `{}` has no `{}` function (add `#:derive (hash)` to `{}` or define `{}`)",
+                    loc,
+                    owner,
+                    field,
+                    ty,
+                    derived_fn_name(&canonical.name, DeriveKind::Hash),
+                    canonical.name,
+                    derived_fn_name(&canonical.name, DeriveKind::Hash),
+                ))
+            }
+            _ => Err(format!(
+                "bedrock [elaborate]: {}: cannot #:derive `hash` for `{}`: field `{}` has unsupported type `{}`",
+                loc, owner, field, ty
+            )),
+        }
+    }
+}
+
+fn mk_var_expr(name: &str, loc: &Loc) -> Expr {
+    Expr::new(
+        ExprKind::Var {
+            name: name.to_string(),
+            top_ref: None,
+        },
+        None,
+        loc.clone(),
+    )
+}
+
+fn mk_u64_lit(v: i128, loc: &Loc) -> Expr {
+    Expr::new(ExprKind::Int(v), Some(Type::U64), loc.clone())
+}
+
+fn mk_prim_expr(op: &str, args: Vec<Expr>, loc: &Loc) -> Expr {
+    Expr::new(
+        ExprKind::Prim {
+            op: op.to_string(),
+            type_arg: None,
+            order: None,
+            args,
+        },
+        None,
+        loc.clone(),
+    )
+}
+
+fn fold_and_exprs(mut exprs: Vec<Expr>, loc: &Loc) -> Expr {
+    if exprs.is_empty() {
+        return Expr::new(ExprKind::Bool(true), None, loc.clone());
+    }
+    let mut acc = exprs.pop().unwrap();
+    while let Some(e) = exprs.pop() {
+        acc = Expr::new(
+            ExprKind::If {
+                cond: Box::new(e),
+                then_br: Box::new(acc),
+                else_br: Box::new(Expr::new(ExprKind::Bool(false), None, loc.clone())),
+            },
+            None,
+            loc.clone(),
+        );
+    }
+    acc
+}
+
+fn mk_hash_mix(acc: Expr, val: Expr, loc: &Loc) -> Expr {
+    let xored = mk_prim_expr("bitxor", vec![acc, val], loc);
+    let mulled = mk_prim_expr("*", vec![xored, mk_u64_lit(DERIVE_HASH_MUL, loc)], loc);
+    mk_prim_expr("rotr", vec![mulled, mk_u64_lit(27, loc)], loc)
+}
+
+fn mk_hash_finalize(acc: Expr, loc: &Loc) -> Expr {
+    let mulled = mk_prim_expr("*", vec![acc, mk_u64_lit(DERIVE_HASH_FINAL, loc)], loc);
+    mk_prim_expr("rotr", vec![mulled, mk_u64_lit(32, loc)], loc)
+}
+
+/// Reject moving or taking a `Mut` borrow of a pattern binding inside a `#:when` guard.
+fn check_guard_no_move_or_mut(
+    e: &Expr,
+    ref_vars: &HashSet<String>,
+    env: &CheckEnv<'_>,
+) -> Result<(), String> {
+    if ref_vars.is_empty() {
+        return Ok(());
+    }
+    fn root_var(e: &Expr) -> Option<&str> {
+        match &e.kind {
+            ExprKind::Var { name, top_ref: None } => Some(name.as_str()),
+            ExprKind::Field { target, .. } => root_var(target),
+            ExprKind::Prim { op, args, .. }
+                if matches!(op.as_str(), "box-deref" | "shared-deref" | "in-deref")
+                    && args.len() == 1 =>
+            {
+                root_var(&args[0])
+            }
+            _ => None,
+        }
+    }
+    let check_not_moved = |arg: &Expr, mode: Mode, loc: &Loc| -> Result<(), String> {
+        if let Some(rv) = root_var(arg) {
+            if ref_vars.contains(rv) {
+                if mode == Mode::Mut {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: cannot mutably borrow pattern binding inside `#:when` guard",
+                        loc
+                    ));
+                }
+                if mode == Mode::Owned && env.layout(8).is_resource(arg.ty_ref()) {
+                    return Err(format!(
+                        "bedrock [elaborate]: {}: cannot move owned pattern binding inside `#:when` guard",
+                        loc
+                    ));
+                }
+            }
+        }
+        Ok(())
+    };
+    match &e.kind {
+        ExprKind::SetField { target, val, .. } => {
+            check_not_moved(target, Mode::Mut, &e.loc)?;
+            check_not_moved(val, Mode::Owned, &e.loc)?;
+            check_guard_no_move_or_mut(target, ref_vars, env)?;
+            check_guard_no_move_or_mut(val, ref_vars, env)
+        }
+        ExprKind::LetView {
+            is_mut, view, body, ..
+        } => {
+            if *is_mut {
+                match view {
+                    ViewExpr::Field(t, _)
+                    | ViewExpr::ArraySlice(t)
+                    | ViewExpr::BoxDeref(t)
+                    | ViewExpr::InDeref(t)
+                    | ViewExpr::MaybeUninitDeref(t)
+                    | ViewExpr::SliceAt(t, _)
+                    | ViewExpr::SplitAt(t, _)
+                    | ViewExpr::SubSlice(t, _, _) => check_not_moved(t, Mode::Mut, &e.loc)?,
+                    _ => {}
+                }
+            }
+            match view {
+                ViewExpr::Field(t, _)
+                | ViewExpr::ArraySlice(t)
+                | ViewExpr::BoxDeref(t)
+                | ViewExpr::SharedDeref(t)
+                | ViewExpr::InDeref(t)
+                | ViewExpr::MaybeUninitDeref(t)
+                | ViewExpr::Alias(t) => check_guard_no_move_or_mut(t, ref_vars, env)?,
+                ViewExpr::SliceAt(a, b) | ViewExpr::SplitAt(a, b) => {
+                    check_guard_no_move_or_mut(a, ref_vars, env)?;
+                    check_guard_no_move_or_mut(b, ref_vars, env)?;
+                }
+                ViewExpr::SubSlice(a, b, c) => {
+                    check_guard_no_move_or_mut(a, ref_vars, env)?;
+                    check_guard_no_move_or_mut(b, ref_vars, env)?;
+                    check_guard_no_move_or_mut(c, ref_vars, env)?;
+                }
+                ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => {}
+            }
+            check_guard_no_move_or_mut(body, ref_vars, env)
+        }
+        ExprKind::Call { callee, args, .. } => {
+            if let Callee::TopLevel(kr) = callee {
+                if let Some((_, decl)) = env.lookup_fn(kr) {
+                    let params: &[KParam] = match decl {
+                        FnCalleeDecl::Fn(f) => &f.params,
+                        FnCalleeDecl::ExportC(ex) => &ex.params,
+                        FnCalleeDecl::ImportC(im) => &im.params,
+                    };
+                    for (a, p) in args.iter().zip(params.iter()) {
+                        check_not_moved(a, p.mode, &a.loc)?;
+                    }
+                }
+            }
+            for a in args {
+                check_guard_no_move_or_mut(a, ref_vars, env)?;
+            }
+            Ok(())
+        }
+        ExprKind::Let { bindings, body, .. } => {
+            for b in bindings {
+                check_not_moved(&b.init, Mode::Owned, &b.init.loc)?;
+                check_guard_no_move_or_mut(&b.init, ref_vars, env)?;
+            }
+            check_guard_no_move_or_mut(body, ref_vars, env)
+        }
+        ExprKind::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            check_guard_no_move_or_mut(cond, ref_vars, env)?;
+            check_guard_no_move_or_mut(then_br, ref_vars, env)?;
+            check_guard_no_move_or_mut(else_br, ref_vars, env)
+        }
+        ExprKind::Begin(es)
+        | ExprKind::ArrayMake(es)
+        | ExprKind::Prim { args: es, .. }
+        | ExprKind::StructMake {
+            field_exprs: es, ..
+        }
+        | ExprKind::UnionMake {
+            field_exprs: es, ..
+        }
+        | ExprKind::Perform { args: es, .. } => {
+            for x in es {
+                check_guard_no_move_or_mut(x, ref_vars, env)?;
+            }
+            Ok(())
+        }
+        ExprKind::Match {
+            target,
+            target_mode,
+            arms,
+        } => {
+            check_not_moved(target, *target_mode, &e.loc)?;
+            check_guard_no_move_or_mut(target, ref_vars, env)?;
+            for a in arms {
+                check_guard_no_move_or_mut(&a.body, ref_vars, env)?;
+            }
+            Ok(())
+        }
+        ExprKind::DestructStruct { target, body, .. } => {
+            check_not_moved(target, Mode::Owned, &e.loc)?;
+            check_guard_no_move_or_mut(target, ref_vars, env)?;
+            check_guard_no_move_or_mut(body, ref_vars, env)
+        }
+        ExprKind::Field { target, .. }
+        | ExprKind::Return(target)
+        | ExprKind::Unsafe(target)
+        | ExprKind::WithEpoch(target)
+        | ExprKind::WithArena { body: target, .. } => {
+            check_guard_no_move_or_mut(target, ref_vars, env)
+        }
+        ExprKind::ArrayRef { target, index } | ExprKind::SliceRef { target, index } => {
+            check_guard_no_move_or_mut(target, ref_vars, env)?;
+            check_guard_no_move_or_mut(index, ref_vars, env)
+        }
+        ExprKind::ArraySet { target, index, val } | ExprKind::SliceSet { target, index, val } => {
+            check_not_moved(target, Mode::Mut, &e.loc)?;
+            check_guard_no_move_or_mut(target, ref_vars, env)?;
+            check_guard_no_move_or_mut(index, ref_vars, env)?;
+            check_guard_no_move_or_mut(val, ref_vars, env)
+        }
+        ExprKind::Switch {
+            target,
+            arms,
+            default,
+        } => {
+            check_guard_no_move_or_mut(target, ref_vars, env)?;
+            for a in arms {
+                check_guard_no_move_or_mut(&a.body, ref_vars, env)?;
+            }
+            check_guard_no_move_or_mut(default, ref_vars, env)
+        }
+        ExprKind::Loop { bindings, body, .. } => {
+            for b in bindings {
+                check_guard_no_move_or_mut(&b.init, ref_vars, env)?;
+            }
+            check_guard_no_move_or_mut(body, ref_vars, env)
+        }
+        ExprKind::ForIndex { bound, body, .. } => {
+            check_guard_no_move_or_mut(bound, ref_vars, env)?;
+            check_guard_no_move_or_mut(body, ref_vars, env)
+        }
+        ExprKind::Handle { body, clauses } => {
+            check_guard_no_move_or_mut(body, ref_vars, env)?;
+            for c in clauses {
+                check_guard_no_move_or_mut(&c.body, ref_vars, env)?;
+            }
+            Ok(())
+        }
+        ExprKind::Defer { cleanup, body } => {
+            check_guard_no_move_or_mut(cleanup, ref_vars, env)?;
+            check_guard_no_move_or_mut(body, ref_vars, env)
+        }
+        _ => Ok(()),
     }
 }

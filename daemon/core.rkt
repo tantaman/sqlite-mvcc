@@ -1477,6 +1477,7 @@
   [active          : (HashMap u64 DaemonTask)]
   [stmt-to-req     : (HashMap u64 u64)]
   [slots           : (Vec SessionSlot)]
+  [free-slots      : (Vec u32)]
   [completed       : (Vec CompletedTask)]
   [watchdog        : (Shared (Mutex WatchdogSlot))]
   [dbw             : DSqlWorker]
@@ -1484,14 +1485,10 @@
 
 (define-fn (daemon-worker-state-new [core-sh : (Ref (Shared DaemonCoreState))]
                                     [worker-id : u16]) -> DaemonWorkerState
-  (let* ([nw (let-view ([c (shared-deref core-sh)]) (field (field c cfg) num-workers))]
-         [nw-safe : u32 (if (= nw 0) 1 nw)]
-         [max-s (let-view ([c (shared-deref core-sh)]) (field (field c cfg) max-sessions))]
-         [pw0 (/ (+ max-s (- nw-safe 1)) nw-safe)]
-         [pw : u32 (if (< pw0 16) 16 pw0)]
-         [slots (vec-with-cap #:types (SessionSlot) (zext u64 pw))])
-    (for-index ([i (zext u64 pw)])
-      (vec-push! slots (session-slot-empty (trunc u32 i))))
+  (let* ([max-s (let-view ([c (shared-deref core-sh)]) (field (field c cfg) max-sessions))]
+         [init-cap : u64 (let ([m (zext u64 max-s)]) (if (< m 64) m 64))]
+         [slots (vec-with-cap #:types (SessionSlot) init-cap)]
+         [free-slots (vec-with-cap #:types (u32) init-cap)])
     (let ([wd (let-view ([c (shared-deref core-sh)])
                 (let-view ([wds (field c watchdogs)])
                   (vec-with-ref #:types ((Shared (Mutex WatchdogSlot)) (Shared (Mutex WatchdogSlot)))
@@ -1500,10 +1497,11 @@
                     (share (mutex-new (WatchdogSlot 0 -1 #f #f 0))))))]
           [gen (+ 1 (shl (zext u64 worker-id) 32))])
       (DaemonWorkerState
-        worker-id pw gen
+        worker-id max-s gen
         (hashmap-new #:types (u64 DaemonTask))
         (hashmap-new #:types (u64 u64))
         slots
+        free-slots
         (vec-new #:types (CompletedTask))
         wd
         (let-view ([c (shared-deref core-sh)])
@@ -1564,23 +1562,48 @@
               (set-field! s busy? #f)))
           (void))))
     (when was-in-use
+      (let-view #:mut ([fs (field w free-slots)])
+        (vec-push! fs sid))
       (let-view ([core (shared-deref (field w core))])
         (let-view ([sa (field (field core metrics) sessions-active)])
-          (atomic-fetch-sub! sa 1 #:order relaxed))
+          (atomic-fetch-sub! sa 1 #:order acq-rel))
         (when expired?
           (let-view ([se (field (field core metrics) sessions-expired)])
             (atomic-fetch-add! se 1 #:order relaxed)))))))
 
-(define-fn (worker-alloc-slot-id [w : (Ref DaemonWorkerState)]) -> i64
-  (let-view ([slots (field w slots)])
-    (let ([n (vec-len slots)])
-      (loop ([i : u64 0]) #:invariant (<= i n)
-        (if (= i n)
-            -1
-            (let ([free? (vec-with-ref #:types (SessionSlot bool) slots i
-                           (lambda ([s : (Ref SessionSlot)]) (not (field s in-use?)))
-                           #f)])
-              (if free? (zext i64 i) (recur (+ i 1)))))))))
+(define-fn (core-try-reserve-session! [core : (Ref DaemonCoreState)]) -> bool
+  (let ([lim (zext u64 (field (field core cfg) max-sessions))])
+    (let-view ([sa (field (field core metrics) sessions-active)])
+      (loop ()
+        (let ([cur (atomic-load sa #:order acquire)])
+          (if (>= cur lim)
+              #f
+              (if (atomic-cas! sa cur (+ cur 1) #:order acq-rel)
+                  #t
+                  (recur))))))))
+
+(define-fn (worker-alloc-slot-id! [w : (Mut DaemonWorkerState)]) -> i64
+  (let ([reserved (let-view ([core (shared-deref (field w core))])
+                    (core-try-reserve-session! core))])
+    (unless reserved (return -1)))
+  ;; O(1) pop from recycled free-slots stack first
+  (var [reused : i64 -1])
+  (let-view #:mut ([fs (field w free-slots)])
+    (match (vec-pop! fs)
+      [(VecSome sid) (set! reused (zext i64 sid))]
+      [(VecNone) (void)]))
+  (when (>= reused 0) (return reused))
+  ;; Otherwise grow `w.slots` lazily by 1 (up to u32::MAX)
+  (let ([idx (let-view ([slots (field w slots)]) (vec-len slots))])
+    (when (>= idx 4294967295)
+      (let-view ([core (shared-deref (field w core))])
+        (let-view ([sa (field (field core metrics) sessions-active)])
+          (atomic-fetch-sub! sa 1 #:order acq-rel)))
+      (return -1))
+    (let ([sid (trunc u32 idx)])
+      (let-view #:mut ([slots (field w slots)])
+        (vec-push! slots (session-slot-empty sid)))
+      (zext i64 sid))))
 
 ;; ============================================================================
 ;; Async Pipeline Execution State Machine
@@ -1731,7 +1754,7 @@
         (begin
           (if (not (field t has-session?))
               ;; Promote temporary connection to a pinned interactive SessionSlot
-              (let ([free-sid (worker-alloc-slot-id w)])
+              (let ([free-sid (worker-alloc-slot-id! w)])
                 (when (< free-sid 0)
                   (task-finish-error-envelope! w t 503 (bytes-lit "MAX_SESSIONS") 0
                                                (bytes-lit "maximum concurrent interactive sessions reached"))
@@ -1786,10 +1809,8 @@
                             (match (vec-swap-remove! ebox 0)  [(VecSome v) (set-field! s engine v)] [(VecNone) (void)]))
                           (void))))
                     (let-view ([core (shared-deref (field w core))])
-                      (let-view ([sc (field (field core metrics) sessions-created)]
-                                 [sa (field (field core metrics) sessions-active)])
-                        (atomic-fetch-add! sc 1 #:order relaxed)
-                        (atomic-fetch-add! sa 1 #:order relaxed))
+                      (let-view ([sc (field (field core metrics) sessions-created)])
+                        (atomic-fetch-add! sc 1 #:order relaxed))
                       (let* ([raft-nid : u32 (if (daemon-core-raft-enabled? core)
                                                  (trunc u32 (field (field core cfg) raft-id))
                                                  0)]
@@ -2440,7 +2461,7 @@
                           (set-field! t op-idx (+ oidx 1)))))])]
 
               [OP_COMMIT
-               (if (task-is-object-db? w t)
+               (if (let-view ([cn (field t conn)]) (dsql-conn-async-commit? cn))
                    (begin
                      (var [pr : PrepareRes (let-view ([cn (field t conn)])
                                              (dsql-prepare-at cn (bytes-lit #"COMMIT\0") 6 0))])
@@ -2604,8 +2625,9 @@
       (return #f)))
 
   (if (field t has-baton?)
-      (let ([sid (field (field t baton-info) slot-id)])
-        (when (>= sid (field w slot-cap))
+      (let ([sid (field (field t baton-info) slot-id)]
+            [n-slots (let-view ([slots (field w slots)]) (vec-len slots))])
+        (when (>= (zext u64 sid) n-slots)
           (task-finish-error-envelope! w t 410 (bytes-lit "SESSION_EXPIRED") 0
                                        (bytes-lit "session expired or invalid"))
           (return #f))
@@ -2799,7 +2821,7 @@
         [stmt-to  (let-view ([core (shared-deref (field w core))]) (field (field core cfg) stmt-timeout-ms))])
     ;; 1. Reap idle interactive sessions past idle_tx_ms
     (when (> idle-ttl 0)
-      (let ([n (zext u64 (field w slot-cap))])
+      (let ([n (let-view ([slots (field w slots)]) (vec-len slots))])
         (for-index ([i n])
           (let ([expired (let-view ([slots (field w slots)])
                            (vec-with-ref #:types (SessionSlot bool) slots i
@@ -2854,7 +2876,7 @@
         (daemon-worker-cancel-req! w rid))))
   (let-view #:mut ([sm (field w stmt-to-req)])
     (hashmap-clear! sm))
-  (let ([n (zext u64 (field w slot-cap))])
+  (let ([n (let-view ([slots (field w slots)]) (vec-len slots))])
     (for-index ([i n])
       (worker-close-slot-at! w (trunc u32 i) #f))))
 

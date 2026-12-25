@@ -13,6 +13,7 @@
          bedrock/std/vec
          bedrock/std/cstring
          bedrock/std/fiber
+         bedrock/std/once
          "../common/bytes.rkt"
          "../common/sql-cell.rkt"
          "../sql-core/sql-value-cache.rkt"
@@ -34,11 +35,13 @@
   ;; Opaque heap handle lifecycle & effect-friendly views
   rt-handle-alloc
   rt-handle-free!
+  rt-once-box-free!
   rt-handle-from-ptr
   rt-handle-to-ptr
   rt-handle-view
   rt-handle-mut-view
   rt-shared-opaque-ptr
+  rt-ref-opaque-ptr
   rt-shared-unique-view
   rt-opaque-view
   rt-with-mut-handle
@@ -360,6 +363,11 @@
         (ptr-drop! p)
         (ptr-free! p)))))
 
+;; Frees the value of a static `OnceBox`. Its drop leaves it empty, so the next
+;; use fills it again. No thread may use the value at the same time.
+(define-fn (rt-once-box-free! #:forall (T) [cell : (Ref (OnceBox T))]) -> Unit
+  (unsafe (ptr-drop! (ref-as-ptr cell))))
+
 (define-fn (rt-handle-from-ptr [p : (Ptr u8)]) -> u64 #:inline always
   (unsafe (ptr-to-int p)))
 
@@ -388,6 +396,9 @@
 (define-fn (rt-shared-opaque-ptr #:forall (T) [s : (Ref (Shared T))]) -> (Ptr u8)
   (let-view ([r (shared-deref s)])
     (unsafe (ptr-cast u8 (ref-as-ptr r)))))
+
+(define-fn (rt-ref-opaque-ptr #:forall (T) [r : (Ref T)]) -> (Ptr u8)
+  (unsafe (ptr-cast u8 (ref-as-ptr r))))
 
 ;; Lends the T inside `s` for writing if `s` is its only reference (`n` is 1),
 ;; and nothing (`n` is 0) if others can still read it. No reference can appear

@@ -596,6 +596,7 @@
 (struct e-actor-spawn (actor-ref init-exprs ty loc) #:prefab)
 (struct e-actor-send (actor-expr msg-name args ty loc) #:prefab)
 (struct e-actor-ask (actor-expr msg-name args ty loc) #:prefab)
+(struct e-actor-ask-or (actor-expr msg-name args timeout-expr fallback-expr ty loc) #:prefab)
 (struct e-static-ref (global-ref ty loc) #:prefab)
 (struct e-tls-get (global-ref ty loc) #:prefab)
 (struct e-tls-set (global-ref val ty loc) #:prefab)
@@ -647,6 +648,7 @@
     [(e-actor-spawn? e) (e-actor-spawn-ty e)]
     [(e-actor-send? e) (e-actor-send-ty e)]
     [(e-actor-ask? e) (e-actor-ask-ty e)]
+    [(e-actor-ask-or? e) (e-actor-ask-or-ty e)]
     [(e-static-ref? e) (e-static-ref-ty e)]
     [(e-tls-get? e) (e-tls-get-ty e)]
     [(e-tls-set? e) (e-tls-set-ty e)]
@@ -698,6 +700,7 @@
     [(e-actor-spawn? e) (e-actor-spawn-loc e)]
     [(e-actor-send? e) (e-actor-send-loc e)]
     [(e-actor-ask? e) (e-actor-ask-loc e)]
+    [(e-actor-ask-or? e) (e-actor-ask-or-loc e)]
     [(e-static-ref? e) (e-static-ref-loc e)]
     [(e-tls-get? e) (e-tls-get-loc e)]
     [(e-tls-set? e) (e-tls-set-loc e)]

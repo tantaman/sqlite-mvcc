@@ -1188,7 +1188,7 @@ impl<'a> OwnChecker<'a> {
             | ExprKind::Assert(_)
             | ExprKind::SizeOf(_)
             | ExprKind::StructMakeNamed { .. }
-            | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
+            | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
             | ExprKind::StaticRef { .. }
             | ExprKind::TlsGet { .. }
             | ExprKind::CfnRef { .. } => {}
@@ -1493,6 +1493,22 @@ impl<'a> OwnChecker<'a> {
                     self.walk_captures(ex, bset, oenv, caps, ov_caps);
                 }
             }
+            ExprKind::ActorAskOr {
+                actor,
+                args,
+                timeout,
+                fallback,
+                ..
+            } => {
+                self.walk_captures(actor, bset, oenv, caps, ov_caps);
+                if let Some(t) = timeout {
+                    self.walk_captures(t, bset, oenv, caps, ov_caps);
+                }
+                self.walk_captures(fallback, bset, oenv, caps, ov_caps);
+                for ex in args {
+                    self.walk_captures(ex, bset, oenv, caps, ov_caps);
+                }
+            }
         }
     }
 
@@ -1783,7 +1799,7 @@ impl<'a> OwnChecker<'a> {
             | ExprKind::Assert(_)
             | ExprKind::SizeOf(_)
             | ExprKind::StructMakeNamed { .. }
-            | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
+            | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
             | ExprKind::TlsGet { .. }
             | ExprKind::CfnRef { .. } => Ok((e.clone(), moved, BorrowProv::default())),
             ExprKind::StaticRef { global_ref } => Err(format!(
@@ -4843,10 +4859,12 @@ impl<'a> OwnChecker<'a> {
             }
 
             ExprKind::ActorSend { actor, msg, args } => {
-                let (a2, mut mv) = self.check_expr(actor, ctx, moved)?;
+                let ap = self.expr_place(actor, &ctx.oenv).map(|p| p.1);
+                let (a2, mut mv) = self.check_expr_borrowed(actor, Mode::Ref, ctx, moved)?;
+                let ctx1 = self.ctx_with_loan(ctx, Mode::Ref, ap, loc);
                 let mut args2 = Vec::with_capacity(args.len());
                 for ex in args {
-                    let (ex2, mv2) = self.check_expr(ex, ctx, mv)?;
+                    let (ex2, mv2) = self.check_expr(ex, &ctx1, mv)?;
                     mv = mv2;
                     args2.push(ex2);
                 }
@@ -4866,10 +4884,12 @@ impl<'a> OwnChecker<'a> {
             }
 
             ExprKind::ActorAsk { actor, msg, args } => {
-                let (a2, mut mv) = self.check_expr(actor, ctx, moved)?;
+                let ap = self.expr_place(actor, &ctx.oenv).map(|p| p.1);
+                let (a2, mut mv) = self.check_expr_borrowed(actor, Mode::Ref, ctx, moved)?;
+                let ctx1 = self.ctx_with_loan(ctx, Mode::Ref, ap, loc);
                 let mut args2 = Vec::with_capacity(args.len());
                 for ex in args {
-                    let (ex2, mv2) = self.check_expr(ex, ctx, mv)?;
+                    let (ex2, mv2) = self.check_expr(ex, &ctx1, mv)?;
                     mv = mv2;
                     args2.push(ex2);
                 }
@@ -4889,7 +4909,86 @@ impl<'a> OwnChecker<'a> {
                     BorrowProv::default(),
                 ))
             }
+
+            ExprKind::ActorAskOr {
+                actor,
+                msg,
+                args,
+                timeout,
+                fallback,
+            } => self.check_actor_ask_or(
+                actor,
+                msg,
+                args,
+                timeout.as_deref(),
+                fallback,
+                ty,
+                ctx,
+                moved,
+                loc,
+            ),
         }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn check_actor_ask_or(
+        &mut self,
+        actor: &Expr,
+        msg: &str,
+        args: &[Expr],
+        timeout: Option<&Expr>,
+        fallback: &Expr,
+        ty: Type,
+        ctx: &OwnCtx,
+        moved: HashSet<usize>,
+        loc: &Loc,
+    ) -> Result<(Expr, HashSet<usize>, BorrowProv), String> {
+        let ap = self.expr_place(actor, &ctx.oenv).map(|p| p.1);
+        let (a2, mut mv) = self.check_expr_borrowed(actor, Mode::Ref, ctx, moved)?;
+        let ctx1 = self.ctx_with_loan(ctx, Mode::Ref, ap, loc);
+        let to2 = if let Some(t) = timeout {
+            let (te, mv2) = self.check_expr(t, &ctx1, mv)?;
+            mv = mv2;
+            Some(Box::new(te))
+        } else {
+            None
+        };
+        let mut args2 = Vec::with_capacity(args.len());
+        for ex in args {
+            let (ex2, mv2) = self.check_expr(ex, &ctx1, mv)?;
+            mv = mv2;
+            args2.push(ex2);
+        }
+        self.record_abort(None, &mv, ctx, loc)?;
+        let (fb2, mv_fb) = self.check_expr(fallback, ctx, mv.clone())?;
+        let mv_out: HashSet<usize> = mv.union(&mv_fb).copied().collect();
+        for (vname, ov) in ctx.oenv.iter() {
+            if self.is_linear(&ov.ty)
+                && (mv.contains(&ov.id) != mv_fb.contains(&ov.id))
+                && *fb2.ty_ref() != Type::Never
+            {
+                return Err(format!(
+                    "bedrock [ownership]: {}: linear variable `{}` must be consumed on both success and fallback paths of `actor-ask-or!`",
+                    loc, vname
+                ));
+            }
+        }
+        Ok((
+            Expr::new(
+                ExprKind::ActorAskOr {
+                    actor: Box::new(a2),
+                    msg: msg.to_string(),
+                    args: args2,
+                    timeout: to2,
+                    fallback: Box::new(fb2),
+                },
+                Some(ty),
+                loc.clone(),
+            ),
+            mv_out,
+            BorrowProv::default(),
+        ))
     }
 
     fn check_lambda_with_caps(
@@ -5160,7 +5259,7 @@ impl<'a> OwnChecker<'a> {
                     loc
                 ))
             }
-            "shared-clone" | "shared-ref-count" | "retain" | "slice-as-ptr" | "ref-as-ptr"
+            "shared-clone" | "shared-ref-count" | "retain" | "actor-clone" | "actor-stop!" | "actor-is-stopped?" | "slice-as-ptr" | "ref-as-ptr"
             | "mut-from-ref" | "atomic-load" | "atomic-store!" | "atomic-fetch-add!"
             | "atomic-fetch-sub!" | "atomic-fetch-or!" | "atomic-fetch-and!"
             | "atomic-fetch-xor!" | "atomic-swap!" | "atomic-cas!" | "atomic-ptr-load"
@@ -5433,6 +5532,14 @@ pub fn check_ownership_module(mut m: ParsedModule, env: &CheckEnv<'_>) -> Result
                 .effects
                 .iter()
                 .any(|e| env.lookup_effect(e).is_some_and(|(_, d)| d.kind == EffectKind::Abort));
+            for fld in &a.fields {
+                if !chk.is_sendable(&fld.ty) {
+                    return Err(format!(
+                        "bedrock [ownership]: {}: actor `{}` field `{}` of type `{}` is not sendable (actors migrate across worker threads)",
+                        a.loc, a.name, fld.name, fld.ty
+                    ));
+                }
+            }
             for p in &h.params {
                 if p.mode != Mode::Owned {
                     return Err(format!(
@@ -5467,6 +5574,14 @@ pub fn check_ownership_module(mut m: ParsedModule, env: &CheckEnv<'_>) -> Result
                 oenv.insert(fld.name.clone(), fov);
             }
             let mut param_ids: Vec<(String, usize, Type)> = Vec::with_capacity(h.params.len());
+            for fld in &a.fields {
+                if !chk.is_sendable(&fld.ty) {
+                    return Err(format!(
+                        "bedrock [ownership]: {}: actor `{}` field `{}` of type `{}` is not sendable (actors migrate across worker threads)",
+                        a.loc, a.name, fld.name, fld.ty
+                    ));
+                }
+            }
             for p in &h.params {
                 let mut ov = chk.mk_var(&p.name, p.mode, p.ty.clone(), vec![PlaceSeg::Root(p.name.clone())], HashSet::new());
                 ov.is_param = true;

@@ -1,27 +1,30 @@
 #lang bedrock/package
 
 (package bedrock/std
-  (description "Bedrock standard library: Vec, HashMap, Option, Result, Bytes, Str, CString, Sync, Channel, Pool, OnceBox, Fiber, Task, Dst, Oracle, Sys, Os")
+  (description "Bedrock standard library: Vec, HashMap, Option, Result, Bytes, Str, Fmt, Intern, CString, Sync, Channel, Pool, OnceBox, Fiber, Task, Dst, Oracle, Sys, Os")
   (deps)
   (cone-excludes sqlite/common sqlite/s3 sqlite/json sqlite/format sqlite/grammar sqlite/storage sqlite/search sqlite/ext sqlite/runtime sqlite/sql-core sqlite/sql-rows sqlite/sql-search sqlite/sql-plan sqlite/sql-exec sqlite/sql-write sqlite/sql-branch sqlite/sql-repl sqlite/rt sqlite/ext-abi sqlite daemon)
   (unsafe (allow "vec.rkt" "cstring.rkt" "fiber.rkt" "once.rkt" "optional-box.rkt" "sync.rkt" "os.rkt" "task.rkt" "pool.rkt" "dst.rkt"))
   (exports
     (from "option.rkt"
       Option None Some option-is-some? option-is-none? option-unwrap-or option-unwrap-or-else
-      option-map option-and-then option-with-ref option-with-mut option-as-ref option-as-mut)
+      option-map option-and-then option-with-ref option-with-mut option-as-ref option-as-mut
+      option-clone option-eq? option-hash)
     (from "result.rkt"
       Result Ok Err result-is-ok? result-is-err? result-unwrap-or result-unwrap-or-else
-      result-map result-map-err result-and-then))
+      result-map result-map-err result-and-then result-clone result-eq? result-hash))
   (entry "bytes.rkt"
     (opaque ByteBuf) bytebuf-new bytebuf-with-cap bytebuf-len bytebuf-cap bytebuf-is-empty?
     bytebuf-reserve! bytebuf-push! bytebuf-push-u16-le! bytebuf-push-u32-le!
     bytebuf-push-u64-le! bytebuf-append-slice! bytebuf-clear! bytebuf-slice bytebuf-mut-slice
-    bytes-eq? bytes-cmp bytes-starts-with? bytes-find-byte)
+    bytebuf-clone bytebuf-eq? bytebuf-hash
+    bytes-eq? bytes-hash bytes-cmp bytes-starts-with? bytes-find-byte)
   (entry "bytes-sugar.rkt"
     bytes-lit bytes-append-lit! bytebuf-append-lit! bytes-eq-lit? bytes-eq-ci-lit? bytes-match
     bytes-match-ci slice-eq-lit? slice-eq-ci-lit? slice-match slice-match-ci)
   (entry "cstring.rkt"
-    CString cstring-null cstring-null? cstring-copy cstring-clone cstring-len cstring-view)
+    CString cstring-null cstring-null? cstring-copy cstring-clone cstring-eq? cstring-hash
+    cstring-len cstring-view)
   (entry "fiber.rkt"
     (opaque Fiber) FiberResume fiber-new fiber-new-no-arg fiber-reset! fiber-reset-no-arg!
     fiber-resume! fiber-park! fiber-in-fiber? fiber-set-tls-hooks! fiber-valid?)
@@ -36,7 +39,8 @@
     once-box-with-ref once-box-with-mut once-box-as-ref once-box-as-mut)
   (entry "option.rkt"
     Option None Some option-is-some? option-is-none? option-unwrap-or option-unwrap-or-else
-    option-map option-and-then option-with-ref option-with-mut option-as-ref option-as-mut)
+    option-map option-and-then option-with-ref option-with-mut option-as-ref option-as-mut
+    option-clone option-eq? option-hash)
   (entry "optional-box.rkt"
     (opaque OptionalBox) box-empty box-present box-empty? box-with-ref box-with-mut
     box-as-ref box-as-mut optional-box-view optional-box-mut-view)
@@ -49,21 +53,35 @@
     prop-span-end! prop-trace-enabled? PropDraw PropDiscard with-prop-tape)
   (entry "result.rkt"
     Result Ok Err result-is-ok? result-is-err? result-unwrap-or result-unwrap-or-else
-    result-map result-map-err result-and-then)
+    result-map result-map-err result-and-then result-clone result-eq? result-hash)
   (entry "str.rkt"
     Utf8Error Utf8Step ParseIntError (opaque StrBuf)
     UTF8_ERR_UNEXPECTED_CONT UTF8_ERR_TRUNCATED UTF8_ERR_OVERLONG UTF8_ERR_SURROGATE
     UTF8_ERR_OUT_OF_RANGE UTF8_ERR_INVALID_LEAD
     PARSE_INT_EMPTY PARSE_INT_INVALID_DIGIT PARSE_INT_OVERFLOW
     strbuf-new strbuf-with-cap strbuf-from-utf8 strbuf-push-char! strbuf-push-str!
-    strbuf-push-i64! strbuf-push-u64! strbuf-len strbuf-char-count strbuf-slice
-    strbuf-clear! strbuf-into-bytes
+    strbuf-push-buf! strbuf-push-lit! strbuf-push-i64! strbuf-push-u64! strbuf-len
+    strbuf-char-count strbuf-slice strbuf-clear! strbuf-into-bytes
+    strbuf-clone strbuf-eq? strbuf-hash
     str-utf8-valid? str-utf8-validate str-decode-char str-encode-char! str-char-count
     str-is-char-boundary? str-eq? str-eq-ascii-ci? str-cmp str-starts-with? str-ends-with?
     str-find str-contains? str-trim-view str-parse-i64 str-parse-u64
     str-ascii-lower! str-ascii-upper!)
+  (entry "fmt.rkt"
+    fmt-u64! fmt-i64! fmt-hex-u64! fmt-hex-u64-prefixed! fmt-bool! fmt-char!
+    fmt-str! fmt-strbuf! fmt-repeat-char! fmt-u64-padded! fmt-escaped-str!
+    fmt! fmt-new)
+  (entry "intern.rkt"
+    SymId sym-id-clone sym-id-eq? sym-id-hash SYM_INVALID sym-id-raw sym-id-from-raw sym-id-valid?
+    (opaque Interner) interner-new interner-with-cap interner-len interner-is-empty?
+    intern! intern-lit! intern-lookup intern-slice intern-str-eq? intern-fmt! intern-to-strbuf
+    (opaque IdPool) id-pool-new id-pool-with-cap id-pool-len id-pool-is-empty?
+    id-pool-push! id-pool-get id-pool-get-mut id-pool-set! id-pool-slice id-pool-mut-slice id-pool-clear!
+    IdSpan id-span-clone id-span-eq? id-span-hash id-span-empty id-span-start id-span-len id-span-is-empty?
+    (opaque SpanPool) span-pool-new span-pool-with-cap span-pool-len
+    span-pool-begin span-pool-push! span-pool-finish span-pool-slice span-pool-mut-slice span-pool-clear!)
   (entry "os.rkt"
-    OsClock OsRandom OsEnv OsFs OsStdio (opaque OsThread) OsNet
+    OsClock OsRandom OsEnv OsFs OsStdio (opaque OsThread) OsNet OsProc
     OsError os-error-code os-error-kind os-error-would-block? os-error-not-found?
     os-error-permission-denied? os-error-too-many-files? os-error-message!
     OS_ERR_OTHER OS_ERR_NOT_FOUND OS_ERR_PERMISSION_DENIED OS_ERR_WOULD_BLOCK
@@ -95,7 +113,15 @@
     (opaque OsScope) (opaque ScopedTask)
     os-cpu-count os-thread-spawn os-thread-join os-thread-scope os-scope-spawn!
     os-scope-fork! os-task-join os-task-detach!
-    with-os-clock with-os-random with-os-env with-os-fs with-os)
+    with-os-clock with-os-random with-os-env with-os-fs with-os
+    OS_STDIO_INHERIT OS_STDIO_PIPE OS_STDIO_NULL
+    OsExitStatus os-exit-status-clone os-exit-status-eq? os-exit-status-hash
+    os-exit-success? os-exit-code os-exit-signal
+    OsCmd os-cmd-new os-cmd-arg! os-cmd-cwd! os-cmd-stdin! os-cmd-stdout! os-cmd-stderr!
+    os-cmd-lit os-cmd-arg-lit!
+    (opaque OsChild) os-spawn os-child-pid os-child-write-stdin! os-child-close-stdin!
+    os-child-read-stdout! os-child-read-stderr! os-child-wait! os-child-try-wait! os-child-kill!
+    OsOutput os-cmd-status os-cmd-output)
   (entry "channel.rkt"
     ChanPair (opaque Sender) (opaque Receiver)
     ChanTrySendErr ChanFull ChanSendClosed ChanTryRecvErr ChanEmpty ChanRecvClosed
@@ -214,7 +240,7 @@
     vec-init vec-with-cap vec-len vec-cap vec-is-empty vec-ensure-cap! vec-reserve! vec-push! vec-pop!
     vec-swap-remove! vec-retain! vec-replace! vec-set! vec-swap! vec-clear! vec-truncate!
     vec-with-ref vec-with-mut vec-with-slice vec-with-mut-slice vec-slice vec-mut-slice vec-at
-    vec-at-mut vec-get vec-get-mut vec-repeat-u8 vec-append-slice-u8! vec-append-slice-u8-nul!
+    vec-at-mut vec-get vec-get-mut vec-clone vec-eq? vec-hash vec-repeat-u8 vec-append-slice-u8! vec-append-slice-u8-nul!
     vec-append-repeat-u8! CtrlBuckets ctrl-buckets-new ctrl-buckets-with-cap ctrl-buckets-cap
     ctrl-buckets-ctrl ctrl-buckets-prefetch ctrl-buckets-val-at ctrl-buckets-val-at-mut
     ctrl-buckets-val-get ctrl-buckets-val-get-mut

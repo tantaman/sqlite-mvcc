@@ -460,7 +460,7 @@ fn rename_vars_in_expr(e: &Expr, ren: &HashMap<String, String>) -> Expr {
         | ExprKind::Unit
         | ExprKind::SizeOf(_)
         | ExprKind::StructMakeNamed { .. }
-        | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
+        | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
         | ExprKind::StaticRef { .. }
         | ExprKind::TlsGet { .. }
         | ExprKind::CfnRef { .. } => e.kind.clone(),
@@ -823,6 +823,13 @@ fn rename_vars_in_expr(e: &Expr, ren: &HashMap<String, String>) -> Expr {
             msg: msg.clone(),
             args: args.iter().map(|x| rename_vars_in_expr(x, ren)).collect(),
         },
+        ExprKind::ActorAskOr { actor, msg, args, timeout, fallback } => ExprKind::ActorAskOr {
+            actor: Box::new(rename_vars_in_expr(actor, ren)),
+            msg: msg.clone(),
+            args: args.iter().map(|x| rename_vars_in_expr(x, ren)).collect(),
+            timeout: timeout.as_ref().map(|t| Box::new(rename_vars_in_expr(t, ren))),
+            fallback: Box::new(rename_vars_in_expr(fallback, ren)),
+        },
     };
     Expr::new(kind, e.ty.clone(), e.loc.clone())
 }
@@ -866,7 +873,7 @@ fn free_vars_ordered(e: &Expr, bound: &HashSet<String>) -> Vec<String> {
             | ExprKind::Assert(_)
             | ExprKind::SizeOf(_)
             | ExprKind::StructMakeNamed { .. }
-            | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
+            | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
             | ExprKind::StaticRef { .. }
             | ExprKind::TlsGet { .. }
             | ExprKind::CfnRef { .. } => {}
@@ -1043,6 +1050,16 @@ fn free_vars_ordered(e: &Expr, bound: &HashSet<String>) -> Vec<String> {
                     walk(x, bnd, seen, acc);
                 }
             }
+            ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+                walk(actor, bnd, seen, acc);
+                if let Some(t) = timeout {
+                    walk(t, bnd, seen, acc);
+                }
+                walk(fallback, bnd, seen, acc);
+                for x in args {
+                    walk(x, bnd, seen, acc);
+                }
+            }
         }
     }
     walk(e, bound, &mut seen, &mut acc);
@@ -1199,12 +1216,17 @@ impl AbortSet {
 }
 
 struct ActiveFrame {
+    spec_name: String,
     fn_ref: KRef,
     type_args: Vec<Type>,
     closure_key: Vec<(String, String)>,
     handler_key: Vec<(KRef, String)>,
     handler_sharing: Vec<Vec<usize>>,
     callee_active_retags: AbortSet,
+    /// Sound static upper bound on `#:abort` effects this unfinished ancestor can
+    /// raise (declared `#:abort` effects + passed closure/handler aborts + active
+    /// retags), or `None` when any passed closure/handler itself lacks a known bound.
+    abort_upper_bound: Option<AbortSet>,
 }
 
 struct Specializer<'a> {
@@ -1499,8 +1521,18 @@ impl<'a> Specializer<'a> {
                     if self_fn != Some(name.as_str()) && !self.used_imports_c.contains_key(name) {
                         if let Some(ab) = self.spec_fn_may_abort_map.get(name) {
                             out.union(ab);
+                        } else if let Some(ub) = active_stack
+                            .iter()
+                            .find(|f| f.spec_name == *name)
+                            .and_then(|f| f.abort_upper_bound.as_ref())
+                        {
+                            // Unfinished ancestor on active_stack with a sound static
+                            // upper bound (declared #:abort effects + closure/handler
+                            // aborts + active retags): avoids falsely poisoning pure
+                            // recursive cycles with unrelated program-wide aborts.
+                            out.union(ub);
                         } else {
-                            // Unfinished ancestor: over-approximate soundly
+                            // Unfinished ancestor without a tighter bound: over-approximate soundly
                             out.union(&self.all_abort_effects_set);
                             for f in active_stack {
                                 out.union(&f.callee_active_retags);
@@ -1629,6 +1661,16 @@ impl<'a> Specializer<'a> {
                     self.add_may_aborts(a, active_stack, self_fn, out);
                 }
             }
+            ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+                self.add_may_aborts(actor, active_stack, self_fn, out);
+                if let Some(t) = timeout {
+                    self.add_may_aborts(t, active_stack, self_fn, out);
+                }
+                self.add_may_aborts(fallback, active_stack, self_fn, out);
+                for a in args {
+                    self.add_may_aborts(a, active_stack, self_fn, out);
+                }
+            }
             _ => {}
         }
     }
@@ -1745,6 +1787,14 @@ impl<'a> Specializer<'a> {
                     ));
                 }
                 self.walk_concrete_type(r, pending_drops)?;
+            }
+            Type::Actor(aref) => {
+                let akey = resolve_ref_key(aref, None, &self.actor_by_ref, &self.actor_by_name);
+                if let Some((_, adecl)) = self.actor_by_ref.get(&akey).cloned() {
+                    for f in &adecl.fields {
+                        self.walk_concrete_type(&f.ty, pending_drops)?;
+                    }
+                }
             }
             Type::Array(e, _)
             | Type::Simd(e, _)
@@ -2461,8 +2511,23 @@ impl<'a> Specializer<'a> {
                 }
                 out.push(')');
             }
+            ExprKind::ActorAskOr { actor, msg, args, timeout, fallback } => {
+                out.push_str(&format!("AkO({};", msg));
+                self.canon_expr(actor, env, next_id, cur_mod, out);
+                if let Some(t) = timeout {
+                    out.push(':');
+                    self.canon_expr(t, env, next_id, cur_mod, out);
+                }
+                out.push('|');
+                self.canon_expr(fallback, env, next_id, cur_mod, out);
+                for x in args {
+                    out.push(',');
+                    self.canon_expr(x, env, next_id, cur_mod, out);
+                }
+                out.push(')');
+            }
             ExprKind::Lambda { .. } | ExprKind::SizeOf(_) | ExprKind::StructMakeNamed { .. }
-            | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. } => {}
+            | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. } => {}
             ExprKind::StaticRef { global_ref } => {
                 out.push_str("SR:");
                 out.push_str(global_ref.mod_path.as_deref().unwrap_or(""));
@@ -2853,14 +2918,56 @@ impl<'a> Specializer<'a> {
                 callee_active_retags.union(rs);
             }
         }
+        let mut abort_ub = callee_active_retags.clone();
+        let mut abort_ub_exact = true;
+        for eff_ref in &decl.effects {
+            if eff_ref.is_suspend() {
+                continue;
+            }
+            match self.effect_by_ref.get(eff_ref) {
+                Some(de) if de.is_taint => {}
+                Some(de) if de.kind == EffectKind::Abort => {
+                    abort_ub.insert(self.abort_id(eff_ref));
+                }
+                Some(de) if de.kind == EffectKind::Call => {
+                    if let Some(hb) = handler_map.get(eff_ref) {
+                        if let Some(ab) = self.spec_fn_may_abort_map.get(&hb.lifted_fn_name) {
+                            abort_ub.union(ab);
+                        } else {
+                            abort_ub_exact = false;
+                        }
+                    } else {
+                        abort_ub_exact = false;
+                    }
+                }
+                _ => {
+                    abort_ub_exact = false;
+                }
+            }
+        }
+        for p in &decl.params {
+            if matches!(p.ty, Type::Fn(_, _, _)) {
+                if let Some(cb) = closure_map.get(&p.name) {
+                    if let Some(ab) = self.spec_fn_may_abort_map.get(&cb.lifted_fn_name) {
+                        abort_ub.union(ab);
+                    } else {
+                        abort_ub_exact = false;
+                    }
+                } else {
+                    abort_ub_exact = false;
+                }
+            }
+        }
         let mut next_stack = active_stack.to_vec();
         next_stack.push(Rc::new(ActiveFrame {
+            spec_name: spec_name.clone(),
             fn_ref: fn_ref.clone(),
             type_args: type_args.to_vec(),
             closure_key,
             handler_key,
             handler_sharing: cap_sharing.clone(),
             callee_active_retags: callee_active_retags.clone(),
+            abort_upper_bound: if abort_ub_exact { Some(abort_ub) } else { None },
         }));
 
         let mut tenv: HashMap<String, Type> = HashMap::new();
@@ -3130,7 +3237,7 @@ impl<'a> Specializer<'a> {
                 Ok(Expr::new(ExprKind::Int(sz), Some(Type::U64), loc.clone()))
             }
             ExprKind::StructMakeNamed { .. }
-            | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. } => {
+            | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. } => {
                 unreachable!("parse-only form must be desugared in elaborate")
             }
             ExprKind::StaticRef { global_ref } => {
@@ -4099,6 +4206,7 @@ impl<'a> Specializer<'a> {
                     static_zero: false,
                     linear: false,
                     align: None,
+                    derives: Vec::new(),
                     loc: loc.clone(),
                 };
                 self.struct_by_ref.insert(env_struct_ref, env_decl);
@@ -5210,7 +5318,15 @@ impl<'a> Specializer<'a> {
 
             ExprKind::ActorSend { actor, msg, args } => {
                 let sa = self.specialize_expr(actor, cur_mod, tenv, var_env, fn_env, call_env, active_stack, active_retags)?;
-                if let Type::Actor(aref) = sa.ty_ref().clone() {
+                let actor_ref_opt = match sa.ty_ref() {
+                    Type::Actor(aref) => Some(aref.clone()),
+                    Type::Ref(inner) | Type::Mut(inner) => match inner.as_ref() {
+                        Type::Actor(aref) => Some(aref.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(aref) = actor_ref_opt {
                     let akey = resolve_ref_key(&aref, Some(cur_mod), &self.actor_by_ref, &self.actor_by_name);
                     self.ensure_actor_compiled(&akey)?;
                 }
@@ -5231,7 +5347,15 @@ impl<'a> Specializer<'a> {
 
             ExprKind::ActorAsk { actor, msg, args } => {
                 let sa = self.specialize_expr(actor, cur_mod, tenv, var_env, fn_env, call_env, active_stack, active_retags)?;
-                if let Type::Actor(aref) = sa.ty_ref().clone() {
+                let actor_ref_opt = match sa.ty_ref() {
+                    Type::Actor(aref) => Some(aref.clone()),
+                    Type::Ref(inner) | Type::Mut(inner) => match inner.as_ref() {
+                        Type::Actor(aref) => Some(aref.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(aref) = actor_ref_opt {
                     let akey = resolve_ref_key(&aref, Some(cur_mod), &self.actor_by_ref, &self.actor_by_name);
                     self.ensure_actor_compiled(&akey)?;
                 }
@@ -5244,6 +5368,42 @@ impl<'a> Specializer<'a> {
                         actor: Box::new(sa),
                         msg: msg.clone(),
                         args: args2,
+                    },
+                    Some(conc_ty),
+                    loc.clone(),
+                ))
+            }
+
+            ExprKind::ActorAskOr { actor, msg, args, timeout, fallback } => {
+                let sa = self.specialize_expr(actor, cur_mod, tenv, var_env, fn_env, call_env, active_stack, active_retags)?;
+                let actor_ref_opt = match sa.ty_ref() {
+                    Type::Actor(aref) => Some(aref.clone()),
+                    Type::Ref(inner) | Type::Mut(inner) => match inner.as_ref() {
+                        Type::Actor(aref) => Some(aref.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(aref) = actor_ref_opt {
+                    let akey = resolve_ref_key(&aref, Some(cur_mod), &self.actor_by_ref, &self.actor_by_name);
+                    self.ensure_actor_compiled(&akey)?;
+                }
+                let sto = match timeout {
+                    Some(t) => Some(Box::new(self.specialize_expr(t, cur_mod, tenv, var_env, fn_env, call_env, active_stack, active_retags)?)),
+                    None => None,
+                };
+                let sfb = self.specialize_expr(fallback, cur_mod, tenv, var_env, fn_env, call_env, active_stack, active_retags)?;
+                let mut args2 = Vec::with_capacity(args.len());
+                for x in args {
+                    args2.push(self.specialize_expr(x, cur_mod, tenv, var_env, fn_env, call_env, active_stack, active_retags)?);
+                }
+                Ok(Expr::new(
+                    ExprKind::ActorAskOr {
+                        actor: Box::new(sa),
+                        msg: msg.clone(),
+                        args: args2,
+                        timeout: sto,
+                        fallback: Box::new(sfb),
                     },
                     Some(conc_ty),
                     loc.clone(),
@@ -5721,6 +5881,12 @@ fn expr_has_return(e: &Expr) -> bool {
         ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
             expr_has_return(actor) || args.iter().any(expr_has_return)
         }
+        ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+            expr_has_return(actor)
+                || timeout.as_deref().is_some_and(expr_has_return)
+                || expr_has_return(fallback)
+                || args.iter().any(expr_has_return)
+        }
         _ => false,
     }
 }
@@ -5749,7 +5915,7 @@ fn alpha_prefix_view_expr(
         | ExprKind::Assert(_)
         | ExprKind::SizeOf(_)
         | ExprKind::StructMakeNamed { .. }
-        | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
+        | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
         | ExprKind::StaticRef { .. }
         | ExprKind::TlsGet { .. }
         | ExprKind::CfnRef { .. } => e.kind.clone(),
@@ -6235,6 +6401,16 @@ fn alpha_prefix_view_expr(
                 .iter()
                 .map(|x| alpha_prefix_view_expr(x, prefix, ren, lbl_ren, view_ctrl, loop_seq))
                 .collect(),
+        },
+        ExprKind::ActorAskOr { actor, msg, args, timeout, fallback } => ExprKind::ActorAskOr {
+            actor: Box::new(alpha_prefix_view_expr(actor, prefix, ren, lbl_ren, view_ctrl, loop_seq)),
+            msg: msg.clone(),
+            args: args
+                .iter()
+                .map(|x| alpha_prefix_view_expr(x, prefix, ren, lbl_ren, view_ctrl, loop_seq))
+                .collect(),
+            timeout: timeout.as_ref().map(|t| Box::new(alpha_prefix_view_expr(t, prefix, ren, lbl_ren, view_ctrl, loop_seq))),
+            fallback: Box::new(alpha_prefix_view_expr(fallback, prefix, ren, lbl_ren, view_ctrl, loop_seq)),
         },
         ExprKind::ViewJoin { label, view_body, names, var_modes, var_types, cont_body } => {
             let mut r = ren.clone();
@@ -7153,6 +7329,16 @@ fn add_expr_aborts(e: &Expr, aborts: &FnAborts, out: &mut AbortSet) {
                 add_expr_aborts(a, aborts, out);
             }
         }
+        ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+            add_expr_aborts(actor, aborts, out);
+            if let Some(t) = timeout {
+                add_expr_aborts(t, aborts, out);
+            }
+            add_expr_aborts(fallback, aborts, out);
+            for a in args {
+                add_expr_aborts(a, aborts, out);
+            }
+        }
         _ => {}
     }
 }
@@ -7408,6 +7594,13 @@ fn prune_dead_abort_clauses(e: Expr, aborts: &FnAborts) -> Expr {
             msg,
             args: args.into_iter().map(|x| prune_dead_abort_clauses(x, aborts)).collect(),
         },
+        ExprKind::ActorAskOr { actor, msg, args, timeout, fallback } => ExprKind::ActorAskOr {
+            actor: Box::new(prune_dead_abort_clauses(*actor, aborts)),
+            msg,
+            args: args.into_iter().map(|x| prune_dead_abort_clauses(x, aborts)).collect(),
+            timeout: timeout.map(|t| Box::new(prune_dead_abort_clauses(*t, aborts))),
+            fallback: Box::new(prune_dead_abort_clauses(*fallback, aborts)),
+        },
         other => other,
     };
     Expr::new(kind, ty, loc)
@@ -7495,7 +7688,7 @@ fn expr_suspend_witness(
             args.iter()
                 .find_map(|a| expr_suspend_witness(a, susp_by_fn, used_imports_c, dt_entries))
         }
-        ExprKind::ActorAsk { .. } => Some("actor-ask!".to_string()),
+        ExprKind::ActorAsk { .. } | ExprKind::ActorAskOr { .. } => Some("actor-ask!".to_string()),
         ExprKind::Let { bindings, body, .. } | ExprKind::Loop { bindings, body, .. } => bindings
             .iter()
             .find_map(|b| expr_suspend_witness(&b.init, susp_by_fn, used_imports_c, dt_entries))
@@ -7632,7 +7825,7 @@ fn expr_suspend_witness(
         | ExprKind::Assert(_)
         | ExprKind::SizeOf(_)
         | ExprKind::StructMakeNamed { .. }
-        | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
+        | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
         | ExprKind::StaticRef { .. }
         | ExprKind::TlsGet { .. }
         | ExprKind::CfnRef { .. } => None,
@@ -7907,6 +8100,17 @@ fn check_no_suspend_in_epoch(
             }
             Ok(())
         }
+        ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+            check_no_suspend_in_epoch(actor, fn_name, susp_map, susp_why, used_imports_c, dt_entries)?;
+            if let Some(t) = timeout {
+                check_no_suspend_in_epoch(t, fn_name, susp_map, susp_why, used_imports_c, dt_entries)?;
+            }
+            check_no_suspend_in_epoch(fallback, fn_name, susp_map, susp_why, used_imports_c, dt_entries)?;
+            for x in args {
+                check_no_suspend_in_epoch(x, fn_name, susp_map, susp_why, used_imports_c, dt_entries)?;
+            }
+            Ok(())
+        }
         ExprKind::Var { .. }
         | ExprKind::Int(_)
         | ExprKind::Float(_)
@@ -7915,7 +8119,7 @@ fn check_no_suspend_in_epoch(
         | ExprKind::Assert(_)
         | ExprKind::SizeOf(_)
         | ExprKind::StructMakeNamed { .. }
-        | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
+        | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
         | ExprKind::StaticRef { .. }
         | ExprKind::TlsGet { .. }
         | ExprKind::CfnRef { .. } => Ok(()),
@@ -8111,6 +8315,16 @@ fn scan_direct_call_effs(
                 scan_direct_call_effs(x, cur_mod, handled, effect_by_ref, effect_by_name, fn_by_ref, fn_by_name, effs, callees, total_source_sites);
             }
         }
+        ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+            scan_direct_call_effs(actor, cur_mod, handled, effect_by_ref, effect_by_name, fn_by_ref, fn_by_name, effs, callees, total_source_sites);
+            if let Some(t) = timeout {
+                scan_direct_call_effs(t, cur_mod, handled, effect_by_ref, effect_by_name, fn_by_ref, fn_by_name, effs, callees, total_source_sites);
+            }
+            scan_direct_call_effs(fallback, cur_mod, handled, effect_by_ref, effect_by_name, fn_by_ref, fn_by_name, effs, callees, total_source_sites);
+            for x in args {
+                scan_direct_call_effs(x, cur_mod, handled, effect_by_ref, effect_by_name, fn_by_ref, fn_by_name, effs, callees, total_source_sites);
+            }
+        }
         _ => {}
     }
 }
@@ -8188,6 +8402,7 @@ pub fn specialize_program_with_limits(
                     attrs: ex.attrs.clone(),
                     body: ex.body.clone(),
                     loc: ex.loc.clone(),
+                    derived_for: None,
                 },
             )
         })
@@ -8358,6 +8573,7 @@ pub fn specialize_program_with_limits(
                     static_zero: false,
                     align: None,
                     invariant: None,
+                    derives: Vec::new(),
                     loc: ac.loc.clone(),
                 };
                 sp.struct_by_ref.insert(r.clone(), synth_s);

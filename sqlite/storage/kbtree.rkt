@@ -59,7 +59,7 @@
          RetireKBPage
          KOptEntry KNoEntry KSomeEntry
          KOptNode KNoNode KSomeNode
-         kopt-node-clone
+         k-opt-node-clone
          KLeafNode
          KInternalNode
          KBNode KBLeaf KBInternal KBOnDisk
@@ -246,14 +246,14 @@
   (KNoEntry)
   (KSomeEntry [rowid : i64] [val : Bytes]))
 
-(define-union KOptNode
+(define-union KOptNode #:derive (clone)
   (KNoNode)
   (KSomeNode [node : (Shared KBNode)]))
 
 ;; Compact 32-byte inline child slot inside `KInternalNode.children`: avoids allocating
 ;; 2.7 KiB `(Shared KBNode)` stubs for unloaded on-disk children (~17x RSS reduction on
 ;; cached internal pages, 0 heap allocations on internal decode, and 1 fewer pointer chase).
-(define-union KBChild
+(define-union KBChild #:derive (clone)
   (KBChildNone)
   (KBChildNode [node : (Shared KBNode)])
   (KBChildDisk [pid : u64] [txid : u64] [max-ver : u64]))
@@ -566,17 +566,6 @@
                  (array-repeat 0 15)
                  (share (bytes-empty))
                  (empty-knodes-16)))
-
-(define-fn (kopt-node-clone [on : (Ref KOptNode)]) -> KOptNode
-  (match on
-    [(KNoNode) (KNoNode)]
-    [(KSomeNode sh) (KSomeNode (shared-clone sh))]))
-
-(define-fn (kbchild-clone [c : (Ref KBChild)]) -> KBChild
-  (match c
-    [(KBChildNone) (KBChildNone)]
-    [(KBChildNode sh) (KBChildNode (shared-clone sh))]
-    [(KBChildDisk pid txid mv) (KBChildDisk pid txid mv)]))
 
 (define-fn (kbchild-from-node [ch : (Shared KBNode)]) -> KBChild
   (let ([disk (with-view ([bn ch -> shared-deref])
@@ -1050,7 +1039,7 @@
   #:requires (and (< di 16) (< si 16))
   (let ([cnt (with-view ([scc src -> child-counts]) (array-ref scc si))]
         [ch  (with-view ([item src -> children array-slice (slice-at si)])
-               (kbchild-clone item))])
+               (kb-child-clone item))])
     (with-view #:mut ([dcc dst -> child-counts])
       (array-set! dcc di cnt))
     (with-view #:mut ([dcs dst -> children])
@@ -1123,7 +1112,7 @@
     (loop ([i : u64 start]) #:invariant (and (>= i start) (<= i end))
       (when (< i end)
         (let ([ch (with-view ([item scs -> (slice-at i)])
-                    (kbchild-clone item))])
+                    (kb-child-clone item))])
           (with-view #:mut ([dcs dst -> children])
             (array-set! dcs i ch)))
         (recur (+! i 1))))))
@@ -5051,7 +5040,7 @@
   (let ([d (field cur depth)])
     (if (and (> d 0) (<= d 24))
         (with-view ([slot cur -> nodes array-slice (slice-at (- d 1))])
-          (kopt-node-clone slot))
+          (k-opt-node-clone slot))
         (KNoNode))))
 
 (define-fn (kbtree-cursor-clear-from! [cur : (Mut KBTreeCursor)] [from : u64]) -> Unit

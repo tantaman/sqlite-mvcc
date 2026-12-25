@@ -351,7 +351,7 @@
                                            (cte-exec-core-plain! c pcols prows))
                                          CTE_ERROR)))])
                         (cond
-                          [(!= erc CTE_OK) (set! rc CTE_ERROR)]
+                          [(!= erc CTE_OK) (set! rc erc)]
                           [(= ci 0)
                            (set! init-cols pcols)
                            (set! init-rows prows)]
@@ -378,20 +378,24 @@
                                                        (let-view ([(cs cn) (boxed-slice-view vs)])
                                                          (handle (sql-results-distinct! init-rows cs cn #t)
                                                            [(SqlCheckInterrupt)
-                                                            (let ([stop (perform CteCheckInterrupt)])
-                                                              (when stop (set! intr #t))
-                                                              stop)])))])
-                                            (unless dok (set! rc (if intr CTE_INTERRUPT CTE_CORRUPT))))))]
+                                                            (if intr
+                                                                #t
+                                                                (let ([stop (perform CteCheckInterrupt)])
+                                                                  (when stop (set! intr #t))
+                                                                  stop))])))])
+                                            (when (or intr (not dok)) (set! rc (if intr CTE_INTERRUPT CTE_CORRUPT))))))]
                                    [(or (= op COMP_INTERSECT) (= op COMP_EXCEPT))
                                     (var [intr : bool #f])
                                     (let ([frc (with-view ([vs init-cols -> values])
                                                  (let-view ([(cs cn) (boxed-slice-view vs)])
                                                    (handle (sql-results-filter! init-rows prows cs cn (= op COMP_INTERSECT))
                                                      [(SqlCheckInterrupt)
-                                                      (let ([stop (perform CteCheckInterrupt)])
-                                                        (when stop (set! intr #t))
-                                                        stop)])))])
-                                      (when (< frc 0) (set! rc (if intr CTE_INTERRUPT CTE_CORRUPT))))]
+                                                      (if intr
+                                                          #t
+                                                          (let ([stop (perform CteCheckInterrupt)])
+                                                            (when stop (set! intr #t))
+                                                            stop))])))])
+                                      (when (or intr (< frc 0)) (set! rc (if intr CTE_INTERRUPT CTE_CORRUPT))))]
                                    [else
                                     (unless (sql-results-append! init-rows prows 0 #f)
                                       (set! rc CTE_CORRUPT))])))]))))))))))
@@ -429,7 +433,7 @@
                       [has-o (not (box-empty? (field q offset-expr)))])
                   (when (or has-l has-o)
                     (let ([erc (perform CteEvalLimitOffset q has-o lim off)])
-                      (when (!= erc CTE_OK) (set! rc CTE_ERROR))
+                      (when (!= erc CTE_OK) (set! rc erc))
                       (when (< lim 0) (set! lim -1))
                       (when (< off 0) (set! off 0)))))
                 (when (= rc CTE_OK)
@@ -486,7 +490,7 @@
                                (loop ()
                                (when (and (= rc CTE_OK) (> (sql-recursion-len queue) 0))
                                  (if (perform CteCheckInterrupt)
-                                     (set! rc CTE_ERROR)
+                                     (set! rc CTE_INTERRUPT)
                                      (let ([action (sql-recursion-next! queue work-rows batch)])
                                        (cond
                                          [(< action 0) (set! rc CTE_CORRUPT)]
@@ -523,7 +527,7 @@
                                                                                (cte-exec-core-plain! c dcols drows))
                                                                              CTE_ERROR)))])
                                                             (cond
-                                                              [(!= drc CTE_OK) (set! rc CTE_ERROR)]
+                                                              [(!= drc CTE_OK) (set! rc drc)]
                                                               [(!= (with-view ([vs dcols -> values]) (boxed-slice-len vs)) ncols)
                                                                (set! rc (cte-err-lit! CTE_ERROR
                                                                           (bytes-lit "SELECTs to the left and right of UNION do not have the same number of result columns")))]
@@ -702,10 +706,12 @@
                                 (let-view ([(cs cn) (boxed-slice-view vs)])
                                   (handle (sql-results-distinct! out-rows cs cn #t)
                                     [(SqlCheckInterrupt)
-                                     (let ([stop (perform CteCheckInterrupt)])
-                                       (when stop (set! intr #t))
-                                       stop)])))])
-                     (unless dok
+                                     (if intr
+                                         #t
+                                         (let ([stop (perform CteCheckInterrupt)])
+                                           (when stop (set! intr #t))
+                                           stop))])))])
+                     (when (or intr (not dok))
                        (sql-columns-drop! out-cols) (sql-results-drop! out-rows)
                        (return (if intr CTE_INTERRUPT CTE_CORRUPT)))))]
                 [(or (= op COMP_INTERSECT) (= op COMP_EXCEPT))
@@ -714,10 +720,12 @@
                               (let-view ([(cs cn) (boxed-slice-view vs)])
                                 (handle (sql-results-filter! out-rows rrows cs cn (= op COMP_INTERSECT))
                                   [(SqlCheckInterrupt)
-                                   (let ([stop (perform CteCheckInterrupt)])
-                                     (when stop (set! intr #t))
-                                     stop)])))])
-                   (when (< frc 0)
+                                   (if intr
+                                       #t
+                                       (let ([stop (perform CteCheckInterrupt)])
+                                         (when stop (set! intr #t))
+                                         stop))])))])
+                   (when (or intr (< frc 0))
                      (sql-columns-drop! out-cols) (sql-results-drop! out-rows)
                      (return (if intr CTE_INTERRUPT CTE_CORRUPT)))
                    (set! merged (= frc 1)))]

@@ -54,32 +54,9 @@
 (define-const S3_MAX_SEG_PAGES   : u64 65536)
 (define-const S3_NONE_IDX        : i64 -1)
 
-(define-struct ChunkKey #:layout c
+(define-struct ChunkKey #:layout c #:derive (eq hash)
   [seg-id    : u64]
   [chunk-idx : u64])
-
-(define-fn (hash-chunk-key [k : (Ref ChunkKey)]) -> u64
-  #:inline always
-  (let* ([a  (field k seg-id)]
-         [b  (field k chunk-idx)]
-         [h0 (* a #x9e3779b97f4a7c15)]
-         [h1 (bitxor h0 (+ (+ (+ b #x9e3779b97f4a7c15) (shl h0 6)) (shr h0 2)))]
-         [h2 (bitxor h1 (shr h1 33))]
-         [h3 (* h2 #xff51afd7ed558ccd)])
-    (bitxor h3 (shr h3 33))))
-
-(define-fn (eq-chunk-key [a : (Ref ChunkKey)] [b : (Ref ChunkKey)]) -> bool
-  #:inline always
-  (and (= (field a seg-id) (field b seg-id))
-       (= (field a chunk-idx) (field b chunk-idx))))
-
-(define-fn (hash-bytes-key [b : (Ref Bytes)]) -> u64
-  #:inline always
-  (bytes-hash64 b))
-
-(define-fn (eq-bytes-key [a : (Ref Bytes)] [b : (Ref Bytes)]) -> bool
-  #:inline always
-  (bytes-eq a b))
 
 ;; ============================================================================
 ;; 1. O(1) SwissTable-Indexed LRU Ring Cache (`S3RingCache`)
@@ -162,7 +139,7 @@
   (let ([ck (ChunkKey seg-id chunk-idx)])
     (with-view ([idx-map (field rc index)])
       (hashmap-with-ref #:types (ChunkKey u64 i64) idx-map ck
-        hash-chunk-key eq-chunk-key
+        chunk-key-hash chunk-key-eq?
         (lambda ([slot-id : (Ref u64)]) (zext i64 (deref slot-id)))
         S3_NONE_IDX))))
 
@@ -185,7 +162,7 @@
   (when was-alive
     (let ([ck (ChunkKey seg-id chunk-idx)])
       (with-view #:mut ([idx-map (field rc index)])
-        (let ([_rm (hashmap-remove! idx-map ck hash-chunk-key eq-chunk-key)])
+        (let ([_rm (hashmap-remove! idx-map ck chunk-key-hash chunk-key-eq?)])
           (void))))
     (ring-lru-unlink! rc idx)
     (let ([cnt (field rc count)])
@@ -276,7 +253,7 @@
     (let ([ck (ChunkKey seg-id chunk-idx)])
       (with-view #:mut ([idx-map (field rc index)])
         (let ([_prev (hashmap-insert-or-replace! idx-map ck slot-idx
-                       hash-chunk-key eq-chunk-key)])
+                       chunk-key-hash chunk-key-eq?)])
           (void))))
     (ring-lru-push-front! rc slot-idx)
     (set-field! rc count (+ (field rc count) 1))
@@ -373,7 +350,7 @@
 (define-fn (disk-find-idx [di : (Ref S3DiskIndex)] [fname : (Ref Bytes)]) -> i64
   (with-view ([idx-map (field di index)])
     (hashmap-with-ref #:types (Bytes u64 i64) idx-map fname
-      hash-bytes-key eq-bytes-key
+      bytes-hash bytes-eq?
       (lambda ([slot-id : (Ref u64)]) (zext i64 (deref slot-id)))
       S3_NONE_IDX)))
 
@@ -425,7 +402,7 @@
                              n)])])
                  (with-view #:mut ([idx-map (field di index)])
                    (let ([_prev (hashmap-insert-or-replace! idx-map key slot-idx
-                                  hash-bytes-key eq-bytes-key)])
+                                  bytes-hash bytes-eq?)])
                      (void)))
                  (disk-lru-push-front! di slot-idx)
                  (set-field! di total-bytes (+ (field di total-bytes) size))
@@ -449,7 +426,7 @@
                     (with-view #:mut ([fn (field s filename)]) (bytes-clear! fn)))
                   (void)))
               (with-view #:mut ([idx-map (field di index)])
-                (let ([_rm (hashmap-remove! idx-map vname hash-bytes-key eq-bytes-key)])
+                (let ([_rm (hashmap-remove! idx-map vname bytes-hash bytes-eq?)])
                   (void)))
               (disk-lru-unlink! di vidx)
               (let ([tb (field di total-bytes)])
@@ -602,7 +579,7 @@
   (let ([ck (ChunkKey seg-id chunk-idx)])
     (with-view ([sfm (field c sf)])
       (hashmap-with-ref #:types (ChunkKey u64 u64) sfm ck
-        hash-chunk-key eq-chunk-key
+        chunk-key-hash chunk-key-eq?
         (lambda ([v : (Ref u64)]) (deref v))
         0))))
 
@@ -612,7 +589,7 @@
   (let ([ck (ChunkKey seg-id chunk-idx)])
     (with-view #:mut ([sfm (field c sf)])
       (let ([_prev (hashmap-insert-or-replace! sfm ck req-tag
-                     hash-chunk-key eq-chunk-key)])
+                     chunk-key-hash chunk-key-eq?)])
         (void)))))
 
 (define-fn (s3-cache-sf-remove-if! [c : (Mut S3StoreCache)]
@@ -621,7 +598,7 @@
   (when (= (s3-cache-sf-find c seg-id chunk-idx) expected-tag)
     (let ([ck (ChunkKey seg-id chunk-idx)])
       (with-view #:mut ([sfm (field c sf)])
-        (let ([_rm (hashmap-remove! sfm ck hash-chunk-key eq-chunk-key)])
+        (let ([_rm (hashmap-remove! sfm ck chunk-key-hash chunk-key-eq?)])
           (void))))))
 
 ;; --- Disk Cache Index API ---

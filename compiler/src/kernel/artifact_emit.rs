@@ -1409,6 +1409,28 @@ impl SExprWriter {
                 self.write_list(args, Self::write_expr);
                 self.write_expr_tail(e);
             }
+            ExprKind::ActorAskOr {
+                actor,
+                msg,
+                args,
+                timeout,
+                fallback,
+            } => {
+                self.out.push_str("#s(e-actor-ask-or ");
+                self.write_expr(actor);
+                self.out.push(' ');
+                self.write_sym(msg);
+                self.out.push(' ');
+                self.write_list(args, Self::write_expr);
+                self.out.push(' ');
+                match timeout {
+                    Some(t) => self.write_expr(t),
+                    None => self.out.push_str("#f"),
+                }
+                self.out.push(' ');
+                self.write_expr(fallback);
+                self.write_expr_tail(e);
+            }
             ExprKind::SizeOf(target_ty) => {
                 // Target-independent concrete sizeof expressions are folded to
                 // `ExprKind::Int` during elaboration; any remaining deferred or
@@ -1422,7 +1444,7 @@ impl SExprWriter {
                 self.write_expr_tail(e);
             }
             ExprKind::StructMakeNamed { .. }
-            | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. } => {
+            | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. } => {
                 unreachable!("parse-only form must be desugared in elaborate")
             }
             ExprKind::StaticRef { global_ref } => {
@@ -2155,6 +2177,7 @@ mod tests {
             static_zero: false,
             align: Some(16),
             invariant: None,
+            derives: Vec::new(),
             loc: loc.clone(),
         });
 
@@ -2176,6 +2199,7 @@ mod tests {
                     }],
                 },
             ],
+            derives: Vec::new(),
             loc: loc.clone(),
         });
 
@@ -2566,6 +2590,7 @@ mod tests {
                 cc: CallConv::Default,
                 no_suspend: false,
             },
+            derived_for: None,
         });
 
         art.exports_c.push(DExportC {

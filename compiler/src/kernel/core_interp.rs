@@ -188,7 +188,10 @@ impl<'a> InterpSession<'a> {
         self.interp.epoch_reclaimed_cnt = 0;
         self.interp.actors.clear();
         self.interp.actor_depth = 0;
+        self.interp.actor_cur = None;
         self.interp.actor_ready.clear();
+        self.interp.actor_sim_mode = false;
+        self.interp.actor_sim_rng = 0x9e3779b97f4a7c15;
         // Reset per-trial coverage and DST signals (preserving campaign-wide `dst_seen_true`
         // and `dst_expected`, plus `cov_enabled` and `dst_trace`).
         if !self.interp.cov_map.is_empty() {
@@ -1056,11 +1059,28 @@ fn int_to_usize_checked(v: i128, who: &str) -> Result<usize, Flow> {
 // Native Single-Threaded Actor State
 // ============================================================================
 
+struct ActorMsg {
+    deliver: u64,
+    env_ptr: u64,
+    reply_buf: u64,
+}
+
 struct ActorState {
     self_ptr: u64,
+    drop_fn: u64,
+    refcount: u64,
+    stopped: bool,
     busy: bool,
-    queue: VecDeque<(u64, u64)>, // (deliver_fn_addr, env_ptr)
+    queue: VecDeque<ActorMsg>,
     ready: bool,
+}
+
+fn actor_splitmix64(x: &mut u64) -> u64 {
+    *x = x.wrapping_add(0x9e3779b97f4a7c15);
+    let mut z = *x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
 }
 
 // ============================================================================
@@ -1083,7 +1103,10 @@ struct Interpreter<'a> {
     epoch_reclaimed_cnt: u64,
     actors: HashMap<u64, ActorState>,
     actor_depth: usize,
-    actor_ready: VecDeque<u64>,
+    actor_cur: Option<u64>,
+    actor_ready: Vec<u64>,
+    actor_sim_mode: bool,
+    actor_sim_rng: u64,
     c_import_cb: Option<CImportHandler<'a>>,
     // Coverage-guided & DST state
     cov_enabled: bool,
@@ -1149,7 +1172,10 @@ impl<'a> Interpreter<'a> {
             epoch_reclaimed_cnt: 0,
             actors: HashMap::new(),
             actor_depth: 0,
-            actor_ready: VecDeque::new(),
+            actor_cur: None,
+            actor_ready: Vec::new(),
+            actor_sim_mode: false,
+            actor_sim_rng: 0x9e3779b97f4a7c15,
             c_import_cb: None,
             cov_enabled: false,
             cov_map: Vec::new(),
@@ -3289,47 +3315,114 @@ impl<'a> Interpreter<'a> {
         if let Some(a) = self.actors.get_mut(&hdr) {
             if !a.ready {
                 a.ready = true;
-                self.actor_ready.push_back(hdr);
+                a.refcount += 1;
+                self.actor_ready.push(hdr);
             }
         }
     }
 
+    fn actor_release(&mut self, hdr: u64) -> Result<(), Flow> {
+        if hdr == 0 {
+            return Ok(());
+        }
+        let destroy = match self.actors.get_mut(&hdr) {
+            Some(a) => {
+                if a.refcount == 0 {
+                    return Err(Flow::Trap(format!(
+                        "bedrock_actor_release: refcount underflow for 0x{:x}",
+                        hdr
+                    )));
+                }
+                a.refcount -= 1;
+                a.refcount == 0
+            }
+            None => {
+                return Err(Flow::Trap(format!(
+                    "bedrock_actor_release: unknown actor header 0x{:x}",
+                    hdr
+                )));
+            }
+        };
+        if destroy {
+            let mut st = self.actors.remove(&hdr).unwrap();
+            while let Some(msg) = st.queue.pop_front() {
+                let res = self.invoke_callback(
+                    msg.deliver,
+                    &[
+                        InterpVal::Ptr(st.self_ptr),
+                        InterpVal::Ptr(msg.env_ptr),
+                        InterpVal::Ptr(0),
+                        InterpVal::Int(0, CoreType::I32),
+                    ],
+                    "bedrock_actor_drop_msg",
+                );
+                let _ = self.mem.free_block(msg.env_ptr);
+                self.mem.record_heap_free();
+                res?;
+            }
+            if st.drop_fn != 0 {
+                self.invoke_callback(
+                    st.drop_fn,
+                    &[InterpVal::Ptr(st.self_ptr)],
+                    "bedrock_actor_drop",
+                )?;
+            } else {
+                let _ = self.mem.free_block(st.self_ptr);
+                self.mem.record_heap_free();
+            }
+        }
+        Ok(())
+    }
+
     fn actor_run_one(&mut self, hdr: u64) -> Result<(), Flow> {
-        let (self_ptr, deliver_addr, env_ptr) = {
+        let (self_ptr, msg, is_stopped) = {
             let a = self.actors.get_mut(&hdr).ok_or_else(|| {
                 Flow::Trap(format!("bedrock_actor: unknown actor header 0x{:x}", hdr))
             })?;
-            let Some((deliver, env)) = a.queue.pop_front() else {
+            let Some(msg) = a.queue.pop_front() else {
                 return Ok(());
             };
             a.busy = true;
-            (a.self_ptr, deliver, env)
+            (a.self_ptr, msg, a.stopped)
         };
+        let prev_cur = self.actor_cur.replace(hdr);
         self.actor_depth += 1;
+        let run_flag = if is_stopped { 0 } else { 1 };
+        let reply_out = if is_stopped { 0 } else { msg.reply_buf };
         let call_res = self.invoke_callback(
-            deliver_addr,
-            &[InterpVal::Ptr(self_ptr), InterpVal::Ptr(env_ptr)],
+            msg.deliver,
+            &[
+                InterpVal::Ptr(self_ptr),
+                InterpVal::Ptr(msg.env_ptr),
+                InterpVal::Ptr(reply_out),
+                InterpVal::Int(run_flag, CoreType::I32),
+            ],
             "bedrock_actor",
         );
         self.actor_depth -= 1;
+        self.actor_cur = prev_cur;
         if let Some(a) = self.actors.get_mut(&hdr) {
             a.busy = false;
         }
-        call_res?;
-        self.mem.free_block(env_ptr)?;
+        self.mem.free_block(msg.env_ptr)?;
         self.mem.record_heap_free();
+        call_res?;
         Ok(())
     }
 
     fn actor_run_ready(&mut self) -> Result<(), Flow> {
-        while self.actor_depth == 0 {
-            let Some(hdr) = self.actor_ready.pop_front() else {
-                break;
+        while self.actor_depth == 0 && !self.actor_ready.is_empty() {
+            let hdr = if self.actor_sim_mode {
+                let idx = (actor_splitmix64(&mut self.actor_sim_rng) as usize)
+                    % self.actor_ready.len();
+                self.actor_ready.swap_remove(idx)
+            } else {
+                self.actor_ready.remove(0)
             };
             let has_msg = {
-                let a = self.actors.get_mut(&hdr).ok_or_else(|| {
-                    Flow::Trap(format!("bedrock_actor: unknown actor header 0x{:x}", hdr))
-                })?;
+                let Some(a) = self.actors.get_mut(&hdr) else {
+                    continue;
+                };
                 a.ready = false;
                 !a.queue.is_empty()
             };
@@ -3344,6 +3437,7 @@ impl<'a> Interpreter<'a> {
                     self.actor_mark_ready(hdr);
                 }
             }
+            self.actor_release(hdr)?;
         }
         Ok(())
     }
@@ -3813,21 +3907,73 @@ impl<'a> Interpreter<'a> {
                 Ok(InterpVal::Void)
             }
 
-            // -- Native single-threaded actors --
+            // -- Native actors (refcounted + deterministic DST scheduling) --
             "bedrock_actor_init" => {
-                check_arity(2)?;
+                check_arity(3)?;
                 let hdr = extract_ptr(&args[0])?;
                 let self_ptr = extract_ptr(&args[1])?;
+                let drop_fn = extract_ptr(&args[2])?;
                 self.actors.insert(
                     hdr,
                     ActorState {
                         self_ptr,
+                        drop_fn,
+                        refcount: 1,
+                        stopped: false,
                         busy: false,
                         queue: VecDeque::new(),
                         ready: false,
                     },
                 );
                 Ok(InterpVal::Void)
+            }
+            "bedrock_actor_retain" => {
+                check_arity(1)?;
+                let hdr = extract_ptr(&args[0])?;
+                if hdr != 0 {
+                    let a = self.actors.get_mut(&hdr).ok_or_else(|| {
+                        Flow::Trap(format!(
+                            "bedrock_actor_retain: unknown actor header 0x{:x}",
+                            hdr
+                        ))
+                    })?;
+                    a.refcount += 1;
+                }
+                Ok(InterpVal::Void)
+            }
+            "bedrock_actor_release" => {
+                check_arity(1)?;
+                let hdr = extract_ptr(&args[0])?;
+                self.actor_release(hdr)?;
+                Ok(InterpVal::Void)
+            }
+            "bedrock_actor_stop" => {
+                check_arity(1)?;
+                let hdr = extract_ptr(&args[0])?;
+                if hdr != 0 {
+                    let a = self.actors.get_mut(&hdr).ok_or_else(|| {
+                        Flow::Trap(format!(
+                            "bedrock_actor_stop: unknown actor header 0x{:x}",
+                            hdr
+                        ))
+                    })?;
+                    a.stopped = true;
+                    if !a.queue.is_empty() {
+                        self.actor_mark_ready(hdr);
+                        self.actor_run_ready()?;
+                    }
+                }
+                Ok(InterpVal::Void)
+            }
+            "bedrock_actor_is_stopped" => {
+                check_arity(1)?;
+                let hdr = extract_ptr(&args[0])?;
+                let st = if hdr == 0 {
+                    1
+                } else {
+                    self.actors.get(&hdr).map_or(1, |a| if a.stopped { 1 } else { 0 })
+                };
+                Ok(InterpVal::Int(st, CoreType::I32))
             }
             "bedrock_actor_msg_new" => {
                 check_arity(2)?;
@@ -3842,36 +3988,112 @@ impl<'a> Interpreter<'a> {
                 let hdr = extract_ptr(&args[0])?;
                 let deliver = extract_ptr(&args[1])?;
                 let env_ptr = extract_ptr(&args[2])?;
-                let a = self.actors.get_mut(&hdr).ok_or_else(|| {
-                    Flow::Trap(format!(
-                        "bedrock_actor_post: unknown actor header 0x{:x}",
-                        hdr
-                    ))
-                })?;
-                a.queue.push_back((deliver, env_ptr));
+                let (self_ptr, stopped) = {
+                    let a = self.actors.get_mut(&hdr).ok_or_else(|| {
+                        Flow::Trap(format!(
+                            "bedrock_actor_post: unknown actor header 0x{:x}",
+                            hdr
+                        ))
+                    })?;
+                    if !a.stopped {
+                        a.queue.push_back(ActorMsg {
+                            deliver,
+                            env_ptr,
+                            reply_buf: 0,
+                        });
+                    }
+                    (a.self_ptr, a.stopped)
+                };
+                if stopped {
+                    let res = self.invoke_callback(
+                        deliver,
+                        &[
+                            InterpVal::Ptr(self_ptr),
+                            InterpVal::Ptr(env_ptr),
+                            InterpVal::Ptr(0),
+                            InterpVal::Int(0, CoreType::I32),
+                        ],
+                        "bedrock_actor_post_stopped",
+                    );
+                    self.mem.free_block(env_ptr)?;
+                    self.mem.record_heap_free();
+                    res?;
+                    return Ok(InterpVal::Void);
+                }
                 self.actor_mark_ready(hdr);
                 self.actor_run_ready()?;
                 Ok(InterpVal::Void)
             }
-            "bedrock_actor_enter" => {
-                check_arity(1)?;
+            "bedrock_actor_ask" => {
+                check_arity(9)?;
                 let hdr = extract_ptr(&args[0])?;
-                let busy = self
-                    .actors
-                    .get(&hdr)
-                    .ok_or_else(|| {
+                let deliver = extract_ptr(&args[1])?;
+                let env_ptr = extract_ptr(&args[2])?;
+                let reply_buf = extract_ptr(&args[3])?;
+                let _reply_sz = extract_int(&args[4])?;
+                let _reply_al = extract_int(&args[5])?;
+                let _reply_drop = extract_ptr(&args[6])?;
+                let _timeout_ns = extract_int(&args[7])?;
+                let raw_flags = extract_int(&args[8])?;
+                let allow_fail = (raw_flags & 1) != 0;
+                let env_on_stack = (raw_flags & 2) != 0;
+
+                let (self_ptr, stopped, busy) = {
+                    let a = self.actors.get(&hdr).ok_or_else(|| {
                         Flow::Trap(format!(
-                            "bedrock_actor_enter: unknown actor header 0x{:x}",
+                            "bedrock_actor_ask: unknown actor header 0x{:x}",
                             hdr
                         ))
-                    })?
-                    .busy;
-                if busy {
+                    })?;
+                    (a.self_ptr, a.stopped, a.busy)
+                };
+                if stopped {
+                    let res = self.invoke_callback(
+                        deliver,
+                        &[
+                            InterpVal::Ptr(self_ptr),
+                            InterpVal::Ptr(env_ptr),
+                            InterpVal::Ptr(0),
+                            InterpVal::Int(0, CoreType::I32),
+                        ],
+                        "bedrock_actor_ask_stopped",
+                    );
+                    if !env_on_stack {
+                        self.mem.free_block(env_ptr)?;
+                        self.mem.record_heap_free();
+                    }
+                    res?;
+                    if allow_fail {
+                        return Ok(InterpVal::Int(1, CoreType::I32));
+                    }
+                    return Err(Flow::Trap(
+                        "actor stopped: ask! to a stopped actor".to_string(),
+                    ));
+                }
+                if busy || self.actor_cur == Some(hdr) {
+                    let _ = self.invoke_callback(
+                        deliver,
+                        &[
+                            InterpVal::Ptr(self_ptr),
+                            InterpVal::Ptr(env_ptr),
+                            InterpVal::Ptr(0),
+                            InterpVal::Int(0, CoreType::I32),
+                        ],
+                        "bedrock_actor_ask_deadlock",
+                    );
+                    if !env_on_stack {
+                        let _ = self.mem.free_block(env_ptr);
+                        self.mem.record_heap_free();
+                    }
                     return Err(Flow::Trap(
                         "actor deadlock: ask! to an actor whose handler is still running"
                             .to_string(),
                     ));
                 }
+                if let Some(a) = self.actors.get_mut(&hdr) {
+                    a.refcount += 1;
+                }
+                // Drain earlier queued messages on `hdr` first (FIFO order).
                 while self
                     .actors
                     .get(&hdr)
@@ -3880,31 +4102,96 @@ impl<'a> Interpreter<'a> {
                 {
                     self.actor_run_one(hdr)?;
                 }
+                let stopped_now = self.actors.get(&hdr).map_or(true, |a| a.stopped);
+                if stopped_now {
+                    let res = self.invoke_callback(
+                        deliver,
+                        &[
+                            InterpVal::Ptr(self_ptr),
+                            InterpVal::Ptr(env_ptr),
+                            InterpVal::Ptr(0),
+                            InterpVal::Int(0, CoreType::I32),
+                        ],
+                        "bedrock_actor_ask_stopped",
+                    );
+                    if !env_on_stack {
+                        self.mem.free_block(env_ptr)?;
+                        self.mem.record_heap_free();
+                    }
+                    self.actor_release(hdr)?;
+                    self.actor_run_ready()?;
+                    res?;
+                    if allow_fail {
+                        return Ok(InterpVal::Int(1, CoreType::I32));
+                    }
+                    return Err(Flow::Trap(
+                        "actor stopped: ask! to a stopped actor".to_string(),
+                    ));
+                }
                 if let Some(a) = self.actors.get_mut(&hdr) {
                     a.busy = true;
                 }
+                let prev_cur = self.actor_cur.replace(hdr);
                 self.actor_depth += 1;
-                Ok(InterpVal::Void)
-            }
-            "bedrock_actor_exit" => {
-                check_arity(1)?;
-                let hdr = extract_ptr(&args[0])?;
-                if !self.actors.contains_key(&hdr) {
-                    return Err(Flow::Trap(format!(
-                        "bedrock_actor_exit: unknown actor header 0x{:x}",
-                        hdr
-                    )));
-                }
-                if self.actor_depth == 0 {
-                    return Err(Flow::Trap(
-                        "bedrock_actor_exit: actor depth underflow".to_string(),
-                    ));
-                }
+                let call_res = self.invoke_callback(
+                    deliver,
+                    &[
+                        InterpVal::Ptr(self_ptr),
+                        InterpVal::Ptr(env_ptr),
+                        InterpVal::Ptr(reply_buf),
+                        InterpVal::Int(1, CoreType::I32),
+                    ],
+                    "bedrock_actor_ask",
+                );
                 self.actor_depth -= 1;
+                self.actor_cur = prev_cur;
                 if let Some(a) = self.actors.get_mut(&hdr) {
                     a.busy = false;
                 }
+                if !env_on_stack {
+                    self.mem.free_block(env_ptr)?;
+                    self.mem.record_heap_free();
+                }
+                let more = self
+                    .actors
+                    .get(&hdr)
+                    .map(|a| !a.queue.is_empty())
+                    .unwrap_or(false);
+                if more {
+                    self.actor_mark_ready(hdr);
+                }
+                self.actor_release(hdr)?;
+                call_res?;
                 self.actor_run_ready()?;
+                Ok(InterpVal::Int(0, CoreType::I32))
+            }
+            "bedrock_actor_drain" => {
+                check_arity(0)?;
+                self.actor_run_ready()?;
+                Ok(InterpVal::Void)
+            }
+            "bedrock_actor_set_workers" => {
+                check_arity(1)?;
+                let _ = extract_int(&args[0])?;
+                Ok(InterpVal::Void)
+            }
+            "bedrock_actor_sim_begin" => {
+                check_arity(1)?;
+                let seed = extract_int(&args[0])? as u64;
+                self.actor_sim_mode = true;
+                self.actor_sim_rng = if seed != 0 {
+                    seed
+                } else {
+                    0x9e3779b97f4a7c15
+                };
+                self.actor_depth = 0;
+                self.actor_ready.clear();
+                Ok(InterpVal::Void)
+            }
+            "bedrock_actor_sim_end" => {
+                check_arity(0)?;
+                self.actor_run_ready()?;
+                self.actor_sim_mode = false;
                 Ok(InterpVal::Void)
             }
 
@@ -5130,7 +5417,12 @@ mod tests {
         // Native actor init + msg_new + post -> deliver callback updates self state
         let deliver_fn = make_fn(
             "deliver_add",
-            vec![("self_p", CoreType::Ptr), ("env_p", CoreType::Ptr)],
+            vec![
+                ("self_p", CoreType::Ptr),
+                ("env_p", CoreType::Ptr),
+                ("reply_p", CoreType::Ptr),
+                ("run_flag", CoreType::I32),
+            ],
             vec![],
             CoreExpr::Let {
                 name: "cur".into(),
@@ -5199,7 +5491,11 @@ mod tests {
                             },
                             CoreExpr::CallC {
                                 fn_name: "bedrock_actor_init".into(),
-                                args: vec![var_e("hdr", CoreType::Ptr), var_e("st", CoreType::Ptr)],
+                                args: vec![
+                                    var_e("hdr", CoreType::Ptr),
+                                    var_e("st", CoreType::Ptr),
+                                    CoreExpr::Atom(CoreAtom::Null),
+                                ],
                                 ret_type: CoreType::Void,
                                 loc: loc(),
                             },

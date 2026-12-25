@@ -1,22 +1,23 @@
 #lang racket/base
 
-;; Native actors behave like the actor simulator.
+;; Native actors behave like the actor simulator, with refcounted handles & multi-core workers.
 ;;   1. The same `#lang actor` program runs natively and under actor/sim:
 ;;      ask!, send! from outside and inside handlers, a send! to an actor that is
-;;      queued before a later ask! to it, a send! to the sender itself, struct and
-;;      Box arguments, and a dropped Box reply. Results agree, and the Core IR
-;;      interpreter, which models the same runtime, agrees too.
+;;      queued before a later ask! to it, a send! to the sender itself via clone-actor /
+;;      self-actor, struct and Box arguments, a dropped Box reply, Box-owning actor field
+;;      destruction, and stop! + ask-or!. Results agree natively, in actor/sim, and in the
+;;      Core IR interpreter.
 ;;   2. Deadlocks: an ask! cycle (A asks B, B asks A) and an ask! to oneself
-;;      abort natively and trap in the simulator. Before, native code ran the
-;;      second handler inside the first, on state the first held as `Mut`.
-;;   3. Actors stay on the thread that spawned them: use from another thread aborts.
+;;      abort natively and trap in the simulator.
+;;   3. Multi-core & cross-thread safety: actors work from other OS threads and under
+;;      concurrent multi-thread hammering, verified clean under ThreadSanitizer (TSan).
 ;;   4. The same program on wasm32 under Node (single-threaded, freestanding
 ;;      runtime), when node and wasm-ld are installed.
-;;   5. The native build runs clean under AddressSanitizer.
+;;   5. The native build runs clean under AddressSanitizer (no leak suppression needed!).
 ;;   6. Checker: `ask!` is colourless by default, rejected inside `with-epoch`
 ;;      and `#:no-suspend`, non-recursive even without `#:effects (Suspend)`,
-;;      actor fields are reachable only through `self`, and a message whose
-;;      handler can abort is a clear build error.
+;;      actor fields are reachable only through `self`, non-sendable actor fields
+;;      are rejected, and a message whose handler can abort is a clear build error.
 
 (require racket/file
          racket/list
@@ -86,8 +87,10 @@
 
 (define program-src #<<RKT
 #lang actor
-(provide counter_ask send_external queued_before_ask self_send struct_msg box_msg
-         box_reply_dropped reenter_deadlock self_ask_deadlock make_counter counter_get)
+(provide counter_ask send_external queued_before_ask self_send self_actor_send
+         struct_msg box_msg box_reply_dropped actor_owns_box stop_and_ask_or
+         reenter_deadlock self_ask_deadlock
+         make_counter clone_counter counter_send_add counter_drain counter_get)
 
 (define-struct Pair #:layout c
   [a : i64]
@@ -103,12 +106,19 @@
     (set-field! self n (+ (field self n) (box-unbox b))))
   (on (MakeBox [v : i64]) -> (Box i64) (box-new v)))
 
+(define-actor BoxHolder
+  [b : (Box i64)]
+  (on (Read) -> i64 (let-view ([v (box-deref (field self b))]) (deref v))))
+
 (define-actor Kicker
   [n : i64]
   (on (SendThenAsk [c : (Actor Counter)]) -> i64
     (begin (send! c Add 5) (ask! c Get)))
   (on (Start [me : (Actor Kicker)]) -> i64
     (begin (send! me Inc) (field self n)))
+  (on (StartSelf) -> i64
+    (let ([me (self-actor)])
+      (begin (send! me Inc) (field self n))))
   (on (Inc) -> Unit (set-field! self n (+ (field self n) 1)))
   (on (Get) -> i64 (field self n))
   (on (AskSelf [me : (Actor Kicker)]) -> i64
@@ -147,7 +157,13 @@
 ;; n = 0 and the later Get sees 1, so 0 * 10 + 1 = 1.
 (export-c (self_send) -> i64
   (let ([kk (spawn Kicker 0)])
-    (let ([s (ask! kk Start kk)])
+    (let ([s (ask! kk Start (clone-actor kk))])
+      (+ (* s 10) (ask! kk Get)))))
+
+;; Using `(self-actor)` inside a handler works identically without passing `kk`.
+(export-c (self_actor_send) -> i64
+  (let ([kk (spawn Kicker 0)])
+    (let ([s (ask! kk StartSelf)])
       (+ (* s 10) (ask! kk Get)))))
 
 (export-c (struct_msg) -> i64
@@ -168,18 +184,46 @@
     (begin (send! c MakeBox 7)
            (box-unbox (ask! c MakeBox 9)))))
 
+;; An actor owning a `(Box i64)` field drops it automatically when released.
+(export-c (actor_owns_box) -> i64
+  (let ([h (spawn BoxHolder (box-new 77))])
+    (ask! h Read)))
+
+;; Stopping an actor makes `stopped?` true, `send!` drops moved args cleanly,
+;; and `ask-or!` evaluates the fallback.
+(export-c (stop_and_ask_or) -> i64
+  (let ([c (spawn Counter 10)])
+    (let ([v1 (ask-or! c Get #:or -1)])
+      (stop! c)
+      (let ([st (if (stopped? c) 100 0)])
+        (send! c AddBox (box-new 999))
+        (let ([v2 (ask-or! c Get #:or 7)])
+          (+ v1 (+ st v2)))))))
+
 ;; Ponger.Run asks Pinger.Ping, which asks Ponger.Bump while Run is still running.
 (export-c (reenter_deadlock) -> i64
   (let ([a (spawn Ponger 0)]
         [b (spawn Pinger 0)])
-    (let ([d (ask! a Run a b)]) (+ (* d 100) (ask! a Get)))))
+    (let ([d (ask! a Run (clone-actor a) b)]) (+ (* d 100) (ask! a Get)))))
 
 (export-c (self_ask_deadlock) -> i64
   (let ([kk (spawn Kicker 0)])
-    (ask! kk AskSelf kk)))
+    (ask! kk AskSelf (clone-actor kk))))
 
 (export-c (make_counter) -> (Actor Counter)
   (spawn Counter 0))
+
+(export-c (clone_counter [c : (Ref (Actor Counter))]) -> (Actor Counter)
+  (clone-actor c))
+
+(export-c (counter_send_add [c : (Actor Counter)] [n : i64]) -> Unit
+  (loop ([i : i64 0])
+    (if (< i n)
+        (begin (send! c Add 1) (recur (+ i 1)))
+        (void))))
+
+(export-c (counter_drain) -> Unit
+  (actor-drain!))
 
 (export-c (counter_get [c : (Actor Counter)]) -> i64
   (ask! c Get))
@@ -196,16 +240,27 @@ int64_t counter_ask(int64_t k);
 int64_t send_external(int64_t k);
 int64_t queued_before_ask(void);
 int64_t self_send(void);
+int64_t self_actor_send(void);
 int64_t struct_msg(void);
 int64_t box_msg(void);
 int64_t box_reply_dropped(void);
+int64_t actor_owns_box(void);
+int64_t stop_and_ask_or(void);
 int64_t reenter_deadlock(void);
 int64_t self_ask_deadlock(void);
 void *make_counter(void);
+void *clone_counter(void **c);
+void counter_send_add(void *c, int64_t n);
+void counter_drain(void);
 int64_t counter_get(void *c);
 
 static void *other_thread(void *c) {
     printf("%lld\n", (long long)counter_get(c));
+    return NULL;
+}
+
+static void *hammer_thread(void *c) {
+    counter_send_add(c, 2500);
     return NULL;
 }
 
@@ -216,9 +271,12 @@ int main(int argc, char **argv) {
     else if (!strcmp(t, "send_external")) printf("%lld\n", (long long)send_external(41));
     else if (!strcmp(t, "queued_before_ask")) printf("%lld\n", (long long)queued_before_ask());
     else if (!strcmp(t, "self_send")) printf("%lld\n", (long long)self_send());
+    else if (!strcmp(t, "self_actor_send")) printf("%lld\n", (long long)self_actor_send());
     else if (!strcmp(t, "struct_msg")) printf("%lld\n", (long long)struct_msg());
     else if (!strcmp(t, "box_msg")) printf("%lld\n", (long long)box_msg());
     else if (!strcmp(t, "box_reply_dropped")) printf("%lld\n", (long long)box_reply_dropped());
+    else if (!strcmp(t, "actor_owns_box")) printf("%lld\n", (long long)actor_owns_box());
+    else if (!strcmp(t, "stop_and_ask_or")) printf("%lld\n", (long long)stop_and_ask_or());
     else if (!strcmp(t, "reenter_deadlock")) printf("%lld\n", (long long)reenter_deadlock());
     else if (!strcmp(t, "self_ask_deadlock")) printf("%lld\n", (long long)self_ask_deadlock());
     else if (!strcmp(t, "same_thread")) printf("%lld\n", (long long)counter_get(make_counter()));
@@ -227,6 +285,16 @@ int main(int argc, char **argv) {
         pthread_t th;
         pthread_create(&th, NULL, other_thread, c);
         pthread_join(th, NULL);
+    } else if (!strcmp(t, "mt_stress")) {
+        void *c = make_counter();
+        pthread_t th[4];
+        for (int i = 0; i < 4; i++) {
+            void *cl = clone_counter(&c);
+            pthread_create(&th[i], NULL, hammer_thread, cl);
+        }
+        for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);
+        counter_drain();
+        printf("%lld\n", (long long)counter_get(c));
     } else return 2;
     fflush(stdout);
     return 0;
@@ -240,9 +308,12 @@ C
     (send_external     (41)  42)
     (queued_before_ask ()    5)
     (self_send         ()    1)
+    (self_actor_send   ()    1)
     (struct_msg        ()    37)
     (box_msg           ()    42)
-    (box_reply_dropped ()    9)))
+    (box_reply_dropped ()    9)
+    (actor_owns_box    ()    77)
+    (stop_and_ask_or   ()    117)))
 
 ;; (name simulator-trap-kind)
 (define deadlock-cases
@@ -298,9 +369,11 @@ C
       (check-true "send! queues through bedrock_actor_post with a generated deliver function"
                   (and (regexp-match? #rx"call void @bedrock_actor_post\\(ptr [^,]+, ptr @Counter__on__Add__deliver" ll-txt)
                        (regexp-match? #rx"define internal void @Counter__on__Add__deliver\\(ptr" ll-txt)))
-      (check-true "ask! brackets the handler call with bedrock_actor_enter / bedrock_actor_exit"
-                  (regexp-match? #px"call void @bedrock_actor_enter\\([^\n]*\n[^\n]*call (?:fastcc )?i64 @Counter__on__Get\\([^\n]*\n[^\n]*call void @bedrock_actor_exit"
+      (check-true "ask! routes through bedrock_actor_ask with the deliver function"
+                  (regexp-match? #rx"call i32 @bedrock_actor_ask\\(ptr [^,]+, ptr @Counter__on__Get__deliver"
                                  ll-txt))
+      (check-true "leaving scope releases actor handles via bedrock_actor_release"
+                  (regexp-match? #rx"call void @bedrock_actor_release\\(ptr" ll-txt))
       (check-true "the deliver function for a Box-returning handler frees the reply"
                   (regexp-match? #rx"define internal void @Counter__on__MakeBox__deliver[^}]*call void @bedrock_free"
                                  ll-txt))
@@ -323,14 +396,36 @@ C
                     (and interp-msg (regexp-match? #rx"actor deadlock" interp-msg))
                     (format "(got ~v)" interp-msg)))
 
-      (printf "\n=== 3. Actors stay on their spawning thread ===\n")
+      (printf "\n=== 3. Multi-core & cross-thread actor safety (native + TSan) ===\n")
       (let-values ([(ok? out err) (run-native "same_thread")])
         (check-true "ask! from the spawning thread works" (and ok? (string=? (string-trim out) "0"))
                     (format "(out=~v err=~v)" out err)))
       (let-values ([(ok? out err) (run-native "other_thread")])
-        (check-true "ask! from another thread aborts"
-                    (and (not ok?) (regexp-match? #rx"other than the one that spawned it" err))
+        (check-true "ask! from another OS thread succeeds"
+                    (and ok? (string=? (string-trim out) "0"))
                     (format "(ok=~a out=~v err=~v)" ok? out err)))
+      (let-values ([(ok? out err) (run-native "mt_stress")])
+        (check-true "4 concurrent OS threads hammering 10,000 sends to 1 actor = 10000"
+                    (and ok? (string=? (string-trim out) "10000"))
+                    (format "(ok=~a out=~v err=~v)" ok? out err)))
+
+      (define tsan-obj (build-path tmp "actors_native_tsan.o"))
+      (define tsan-exe (build-path tmp "harness_tsan"))
+      (define tsan-built?
+        (with-handlers ([exn:fail? (lambda (e) (printf "  (TSan build failed: ~a)\n" (exn-message e)) #f)])
+          (build-bedrock-program src #:output tsan-obj #:sanitize 'thread #:opt-level "-O1")
+          (define-values (ok? _o err)
+            (run-cmd-out clang "-fsanitize=thread" (path->string harness) (path->string tsan-obj)
+                         "-lpthread" "-o" (path->string tsan-exe)))
+          (unless ok? (printf "  (TSan link failed: ~a)\n" err))
+          ok?))
+      (check-true "TSan build of the multi-core actor program links" tsan-built?)
+      (when tsan-built?
+        (for ([tc (in-list '(("other_thread" . "0") ("mt_stress" . "10000") ("stop_and_ask_or" . "117")))])
+          (define-values (ok? out err) (run-native (car tc) #:exe tsan-exe))
+          (check-true (format "TSan clean: ~a = ~a" (car tc) (cdr tc))
+                      (and ok? (equal? (string-trim out) (cdr tc)))
+                      (format "(ok=~a out=~v err=~v)" ok? out err))))
 
       (printf "\n=== 4. The same program on wasm32 ===\n")
       (define node-exe (find-executable-path "node"))
@@ -376,11 +471,14 @@ C
         (for ([c (in-list value-cases)])
           (define name (car c))
           (define-values (ok? out err)
-            ;; Actors are never freed, so leak checking would report every spawn.
-            (run-native (symbol->string name) #:exe asan-exe #:env '(("ASAN_OPTIONS" . "detect_leaks=0"))))
-          (check-true (format "ASan clean: ~a = ~a" name (caddr c))
+            (run-native (symbol->string name) #:exe asan-exe))
+          (check-true (format "ASan clean (no leak suppression): ~a = ~a" name (caddr c))
                       (and ok? (equal? (string-trim out) (number->string (caddr c))))
-                      (format "(ok=~a err=~v)" ok? err))))
+                      (format "(ok=~a err=~v)" ok? err)))
+        (let-values ([(ok? out err) (run-native "mt_stress" #:exe asan-exe)])
+          (check-true "ASan clean: mt_stress = 10000"
+                      (and ok? (equal? (string-trim out) "10000"))
+                      (format "(ok=~a out=~v err=~v)" ok? out err))))
 
       (printf "\n=== 6. Checker rules ===\n")
       (expect-compile-error

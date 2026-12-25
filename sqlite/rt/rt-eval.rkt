@@ -268,6 +268,7 @@
     #f))
 
 (define-fn (rt-env-check-interrupt! [env : (Mut RtExecEnv)]) -> bool
+  (when (= (field env err) RT_SQLITE_INTERRUPT) (return #t))
   (let ([dbh (field env db-handle)])
     (when (= dbh 0) (return #f))
     (var [cancelled : bool #f])

@@ -24,7 +24,9 @@
          sql-index-none sql-index-candidate! sql-index-choice! sql-index-join!)
 
 (define-fn (comparison? [op : i32]) -> bool #:inline always
-  (or (= op TOK_EQ) (= op TOK_GE) (= op TOK_GT) (= op TOK_LE) (= op TOK_LT)))
+  (match op
+    [(or TOK_EQ TOK_GE TOK_GT TOK_LE TOK_LT) #t]
+    [_ #f]))
 
 (define-effect (PrimaryRows [lo : i64] [hi : i64]) -> i64 #:call)
 (define-effect (TableRows) -> i64 #:call)
@@ -56,9 +58,12 @@
   #t)
 
 (define-fn (flip-cmp [op : i32]) -> i32 #:inline always
-  (cond [(= op TOK_LT) TOK_GT] [(= op TOK_LE) TOK_GE]
-        [(= op TOK_GT) TOK_LT] [(= op TOK_GE) TOK_LE]
-        [else op]))
+  (match op
+    [TOK_LT TOK_GT]
+    [TOK_LE TOK_GE]
+    [TOK_GT TOK_LT]
+    [TOK_GE TOK_LE]
+    [_ op]))
 
 ;; Match affine integer expressions over PK/rowid:
 ;;   pk + K, K + pk -> k = K, neg = #f
@@ -75,22 +80,22 @@
               (let ([op (field e op)])
                 (var [k : i64 0])
                 (with-view ([a e -> a] [b e -> b])
-                  (cond
-                    [(= op TOK_PLUS)
+                  (match op
+                    [TOK_PLUS
                      (cond
                        [(and (primary? p tm a) (integer! p tm b k))
                         (mut-set! out-k k) (mut-set! out-neg #f) #t]
                        [(and (primary? p tm b) (integer! p tm a k))
                         (mut-set! out-k k) (mut-set! out-neg #f) #t]
                        [else #f])]
-                    [(= op TOK_MINUS)
+                    [TOK_MINUS
                      (cond
                        [(and (primary? p tm a) (integer! p tm b k) (!= k -9223372036854775808))
                         (mut-set! out-k (- 0 k)) (mut-set! out-neg #f) #t]
                        [(and (primary? p tm b) (integer! p tm a k))
                         (mut-set! out-k k) (mut-set! out-neg #t) #t]
                        [else #f])]
-                    [else #f]))))))))
+                    [_ #f]))))))))
 
 ;; 1 = integer in (INT64_MIN, INT64_MAX), -1 = NULL leaf, 0 = unusable.
 (define-fn (affine-pk-rhs! [p : (Ref SqlPredicates)] [tm : (Ref SqlTable)]
@@ -207,8 +212,9 @@
        (with-view ([cols tm -> cols])
          (vec-with-ref cols (zext u64 ci)
            (lambda (f)
-             (let ([st (field f strict-type)])
-               (or (= st STRICT_INT) (= st STRICT_INTEGER))))
+             (match (field f strict-type)
+               [(or STRICT_INT STRICT_INTEGER) #t]
+               [_ #f]))
            #f))))
 
 ;; 1 = usable i64, -1 = NULL, -2 = eval error, 0 = unusable.
@@ -250,8 +256,8 @@
               (let ([op (field e op)] [key (SqlBoundColumn column coll #t #f 0)])
                 (var [k : i64 0])
                 (with-view ([a e -> a] [b e -> b])
-                  (cond
-                    [(= op TOK_PLUS)
+                  (match op
+                    [TOK_PLUS
                      (cond
                        [(sql-bound-column! p tm a #f key)
                         (let ([rc (affine-idx-int! p tm b #f k)])
@@ -262,7 +268,7 @@
                           (cond [(= rc 1) (mut-set! out-k k) (mut-set! out-neg #f) 1]
                                 [(< rc -1) -2] [else 0]))]
                        [else 0])]
-                    [(= op TOK_MINUS)
+                    [TOK_MINUS
                      (cond
                        [(sql-bound-column! p tm a #f key)
                         (let ([rc (affine-idx-int! p tm b #f k)])
@@ -274,7 +280,7 @@
                           (cond [(= rc 1) (mut-set! out-k k) (mut-set! out-neg #t) 1]
                                 [(< rc -1) -2] [else 0]))]
                        [else 0])]
-                    [else 0]))))))))
+                    [_ 0]))))))))
 
 ;; Sound affine rewrite on STRICT INT/INTEGER indexed columns.
 ;; Always merges with pred = -1 and returns 0 (or -1 on empty, -2 on error)

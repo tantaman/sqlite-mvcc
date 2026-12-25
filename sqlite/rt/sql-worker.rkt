@@ -19,6 +19,7 @@
          bedrock/std/once
          "../storage/time-slice.rkt"
          "rt-ffi.rkt"
+         (only-in "rt-shared-db.rkt" rt-registry-shutdown!)
          "rt-stmt.rkt")
 
 (provide SqlWorker
@@ -28,6 +29,7 @@
          sql-worker-set-time-slice!
          sql-worker-set-wake-cb!
          sql-worker-destroy!
+         sql-runtime-shutdown!
          sql-worker-tick!
          sql-worker-run!
          sql-worker-yield-count
@@ -151,6 +153,17 @@
 
 (define-fn (live-workers-init) -> (Mutex (Vec u64))
   (mutex-new (vec-new #:types (u64))))
+
+;; Frees what the library keeps for the whole process, unless a database is
+;; still open or a worker still exists. The tables of object storage stay. No
+;; other thread may use the library at the same time.
+(define-fn (sql-runtime-shutdown!) -> Unit
+  (rt-registry-shutdown!)
+  (when (once-box-with-ref #:types ((Mutex (Vec u64)) bool) (static-ref G_LIVE_WORKERS)
+          (lambda ([mu : (Ref (Mutex (Vec u64)))])
+            (let-view ([ids (mutex-lock-view mu)]) (= (vec-len ids) 0)))
+          #f)
+    (rt-once-box-free! (static-ref G_LIVE_WORKERS))))
 
 (define-fn (live-worker-idx [ids : (Ref (Vec u64))] [id : u64]) -> i64
   (let-view ([(xs n) (vec-slice ids)])

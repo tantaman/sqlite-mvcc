@@ -45,7 +45,11 @@ Autocommit `SELECT` statements also execute wait-free against an epoch-pinned `(
 
 ## Group commit and inline logical deltas
 
-Write commits coalesce through a lock-free MPSC queue. A group-commit leader validates queued transactions sequentially against the advancing root and publishes a single copy-on-write root:
+Write commits coalesce through a queue. A group-commit leader validates queued transactions sequentially against the advancing root and publishes a single copy-on-write root.
+
+Any waiting writer can become the leader. A leader starts further batches for at most a millisecond and then lets a waiting writer take over, so its own caller is not kept waiting while others keep committing. On object storage, commits and other work that needs exclusive access, such as schema changes, take turns.
+
+How long a commit waits for the disk depends on `PRAGMA synchronous`:
 
 - **`PRAGMA synchronous=FULL` / `EXTRA`:** Every group commit syncs to disk (`fsync` / `F_FULLFSYNC`) before returning success to any waiting writer in the batch.
 - **`PRAGMA synchronous=NORMAL` (default):** Returns once published to the checksummed metadata without per-commit `fsync`. The pager syncs periodically (every 256 written pages) and on close, keeping the last durable recovery point intact across power loss.

@@ -6839,6 +6839,30 @@
                            (when (> (field path offset) 0)
                              (mut-set! out-skip #t))))))))))))))
 
+;; Filters the top node of `plan` by the terms in `ids`. Returns #f if one of them
+;; cannot be compiled.
+(define-fn (rt-vc-filter-top! [env : (Mut RtExecEnv)] [plan : (Mut SqlPlan)]
+                              [terms : (Ref (Slice RtExprRef nt))] [nt : u64]
+                              [ids : (Ref (Slice i32 np))] [np : u64]) -> bool
+  (when (= np 0) (return #t))
+  (let ([dbh (field env db-handle)]
+        [cat-opt (rt-env-cat-clone env)]
+        [pars-sh (shared-clone (field env params))]
+        [picked (rt-vc-gather-terms terms nt ids np)]
+        [emp-cl (sql-collations)]
+        [emp-en (sql-enums-new)]
+        [emp-i  (vec-new #:types (i32))])
+    (let-view ([pv (shared-deref pars-sh)]
+               [colls (rt-opt-colls-view dbh emp-cl)]
+               [enums (rt-opt-enums-view cat-opt emp-en)]
+               [(ts tn) (vec-slice picked)] [(eis ein) (vec-slice emp-i)])
+      (let-view ([(pars m-par) (vec-slice pv)] [preds (rt-expr-opt-box-view ts tn)])
+        (handle
+          (sql-plan-bind-filter! plan preds tn eis ein #f pars m-par colls enums
+                                 (rt-opt-cat-has-enums? cat-opt))
+          [(PlanExprKey ke) (rt-ref-id ke)]
+          [(PlanHasUdf name n argc) (rt-vc-has-udf? dbh name n argc)])))))
+
 (define-fn (rt-vc-join-child! [env : (Mut RtExecEnv)] [plan : (Mut SqlPlan)]
                               [c : (Ref SqlCore)] [src : i32]
                               [terms : (Ref (Slice RtExprRef nt))] [nt : u64]
@@ -6864,7 +6888,7 @@
                    (with-view ([cv sc -> values])
                      (let-view ([(cds cdn) (boxed-slice-view cv)])
                        (set! ok (sql-plan-values-rows! plan sr cds cdn #f)))))))))
-         (if ok 1 0)]
+         (if (and ok (rt-vc-filter-top! env plan terms nt ids np)) 1 0)]
         [(TmSome tsh)
          (with-view ([fr c -> from])
            (let-view ([tm (shared-deref tsh)] [(fs fn) (boxed-slice-view fr)])
@@ -6904,7 +6928,6 @@
         [emp-ix (sql-schema-indexes-new)]
         [emp-cl (sql-collations)]
         [emp-en (sql-enums-new)]
-        [emp-i  (vec-new #:types (i32))]
         [eb     (bytes-empty)])
     (var [j-proj-cols : SqlResultColumns (rt-empty-cols)])
     (var [j-proj : RtBoundProj (rt-bound-proj-empty)])
@@ -7317,15 +7340,8 @@
                  (mut-set! out-decl #t)))]
             [(JoinFilter ids n)
              (unless (deref out-decl)
-               (when (> n 0)
-                 (let ([fv (rt-vc-gather-terms ts m-t ids n)])
-                   (let-view ([(fvs fvn) (vec-slice fv)] [(eis ein) (vec-slice emp-i)])
-                     (let-view ([fs2 (rt-expr-opt-box-view fvs fvn)])
-                       (unless (handle
-                                 (sql-plan-bind-filter! plan fs2 fvn eis ein #f pars m-par colls enums has-en)
-                                 [(PlanExprKey ke) (rt-ref-id ke)]
-                                 [(PlanHasUdf name n2 argc) (rt-vc-has-udf? dbh name n2 argc)])
-                         (mut-set! out-decl #t)))))))]))))))
+               (unless (rt-vc-filter-top! env plan ts m-t ids n)
+                 (mut-set! out-decl #t)))]))))))
 
 (define-fn (rt-vc-same-expr-ref? [a : (Ref RtExprRef)] [b : (Ref RtExprRef)]) -> bool #:inline always
   (= (rt-expr-ref-id (deref a)) (rt-expr-ref-id (deref b))))

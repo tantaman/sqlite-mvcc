@@ -13,6 +13,7 @@
 ;; maintaining the RFC 3629 UTF-8 validity invariant across every mutating operation.
 
 (require bedrock/std/vec
+         bedrock/std/bytes
          bedrock/std/option
          bedrock/std/result)
 
@@ -34,6 +35,8 @@
          strbuf-from-utf8
          strbuf-push-char!
          strbuf-push-str!
+         strbuf-push-buf!
+         strbuf-push-lit!
          strbuf-push-i64!
          strbuf-push-u64!
          strbuf-len
@@ -41,6 +44,9 @@
          strbuf-slice
          strbuf-clear!
          strbuf-into-bytes
+         strbuf-clone
+         strbuf-eq?
+         strbuf-hash
          str-utf8-valid?
          str-utf8-validate
          str-decode-char
@@ -520,3 +526,29 @@
 (define-fn (strbuf-into-bytes [b : StrBuf]) -> (Vec u8)
   (let ([owned b])
     (replace-field! owned data (vec-new #:types (u8)))))
+
+;; Append another validated `StrBuf` without re-validating UTF-8.
+(define-fn (strbuf-push-buf! [dst : (Mut StrBuf)] [src : (Ref StrBuf)]) -> Unit
+  (let-view ([(s n) (strbuf-slice src)])
+    (let-view #:mut ([v (field dst data)])
+      (vec-append-slice-u8! v s n))))
+
+;; Hygienic zero-Racket literal append macro: `(strbuf-push-lit! buf "hello")`.
+(define-syntax-rule (strbuf-push-lit! buf lit)
+  (let-view ([(s n) (slice-lit lit)])
+    (ignore (strbuf-push-str! buf s n))))
+
+(define-fn (strbuf-clone [b : (Ref StrBuf)]) -> StrBuf
+  (let-view ([(s n) (strbuf-slice b)])
+    (let ([v : (Vec u8) (vec-with-cap n)])
+      (vec-append-slice-u8! v s n)
+      (StrBuf v))))
+
+(define-fn (strbuf-eq? [a : (Ref StrBuf)] [b : (Ref StrBuf)]) -> bool
+  (let-view ([(sa na) (strbuf-slice a)]
+             [(sb nb) (strbuf-slice b)])
+    (bytes-eq? sa na sb nb)))
+
+(define-fn (strbuf-hash [b : (Ref StrBuf)]) -> u64
+  (let-view ([(s n) (strbuf-slice b)])
+    (bytes-hash s n)))

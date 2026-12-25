@@ -66,6 +66,9 @@
          vec-at-mut
          vec-get
          vec-get-mut
+         vec-clone
+         vec-eq?
+         vec-hash
          vec-repeat-u8
          vec-append-slice-u8!
          vec-append-slice-u8-nul!
@@ -688,6 +691,46 @@
             (let-view #:mut ([elem (slice-at s idx)])
               (Some elem))))
         (None))))
+
+;; Deep clone of `(Vec T)` given an element clone callback (compatible with `#:derive (clone)`).
+(define-fn (vec-clone #:forall (T)
+                      [v : (Ref (Vec T))]
+                      [clone-elem : (Fn ([x : (Ref T)]) -> T)]) -> (Vec T)
+  (let-view ([(s n) (vec-slice v)])
+    (let ([out (vec-with-cap #:types (T) n)])
+      (for-index ([i n])
+        (let-view ([e (slice-at s i)])
+          (vec-push! out (clone-elem e))))
+      out)))
+
+;; Structural equality on `(Vec T)` given an element equality callback (compatible with `#:derive (eq)`).
+(define-fn (vec-eq? #:forall (T)
+                    [a : (Ref (Vec T))]
+                    [b : (Ref (Vec T))]
+                    [eq-elem : (Fn ([x : (Ref T)] [y : (Ref T)]) -> bool)]) -> bool
+  (let-view ([(sa na) (vec-slice a)]
+             [(sb nb) (vec-slice b)])
+    (if (!= na nb)
+        #f
+        (loop ([i : u64 0]) #:invariant (<= i na)
+          (if (< i na)
+              (let ([same (let-view ([ea (slice-at sa i)]
+                                     [eb (slice-at sb i)])
+                            (eq-elem ea eb))])
+                (if same (recur (+! i 1)) #f))
+              #t)))))
+
+;; Structural 64-bit hash on `(Vec T)` given an element hash callback (compatible with `#:derive (hash)`).
+(define-fn (vec-hash #:forall (T)
+                     [v : (Ref (Vec T))]
+                     [hash-elem : (Fn ([x : (Ref T)]) -> u64)]) -> u64
+  (let-view ([(s n) (vec-slice v)])
+    (let ([acc (loop ([i : u64 0] [h : u64 (bitxor #x517cc1b727220a95 n)]) #:invariant (<= i n)
+                 (if (< i n)
+                     (let ([eh (let-view ([e (slice-at s i)]) (hash-elem e))])
+                       (recur (+! i 1) (rotr (* (bitxor h eh) #x9e3779b97f4a7c15) 27)))
+                     h))])
+      (rotr (* acc #xd1342543de82ef95) 32))))
 
 ;; ============================================================================
 ;; Control-Byte Indexed Uninitialized Bucket Table (`CtrlBuckets<K, V>`)

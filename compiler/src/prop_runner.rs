@@ -357,6 +357,35 @@ pub fn make_alloc_stats_imports(loc: &Loc) -> Vec<DImportC> {
     ]
 }
 
+pub fn make_actor_sim_imports(loc: &Loc) -> Vec<DImportC> {
+    let u64_ty = Type::Int(64, false);
+    vec![
+        DImportC {
+            name: "__bedrock_test_actor_sim_begin".into(),
+            c_name: "bedrock_actor_sim_begin".into(),
+            params: vec![KParam {
+                name: "seed".into(),
+                mode: Mode::Owned,
+                ty: u64_ty,
+                scoped_to: None,
+            }],
+            ret_ty: Type::Unit,
+            effects: Vec::new(),
+            loc: loc.clone(),
+            attrs: ImportCAttrs::default(),
+        },
+        DImportC {
+            name: "__bedrock_test_actor_sim_end".into(),
+            c_name: "bedrock_actor_sim_end".into(),
+            params: Vec::new(),
+            ret_ty: Type::Unit,
+            effects: Vec::new(),
+            loc: loc.clone(),
+            attrs: ImportCAttrs::default(),
+        },
+    ]
+}
+
 /// Synthesize:
 ///   1. A helper `DFn` `__bedrock_prop_body_{run_idx}([param : (Mut Tape)]) -> <body_ty>`
 ///      containing the user's test body verbatim (preserving early `return`s and local drops).
@@ -370,6 +399,7 @@ pub fn synthesize_prop_test_wrapper(
     run_idx: usize,
     test: &DTest,
     prop_param: &KParam,
+    enable_actor_sim: bool,
 ) -> Result<(DFn, DExportC, String), String> {
     let prop_mod_path = match &prop_param.ty {
         Type::Struct(r, _) => r.mod_path.as_deref().ok_or_else(|| {
@@ -409,6 +439,7 @@ pub fn synthesize_prop_test_wrapper(
         body: test.body.clone(),
         loc: loc.clone(),
         attrs: FnAttrs::default(),
+        derived_for: None,
     };
 
     let slice_rlen_ty = Type::Slice(
@@ -538,6 +569,19 @@ pub fn synthesize_prop_test_wrapper(
         ty_i32.clone(),
     );
 
+    let mut post_body_exprs = Vec::new();
+    if enable_actor_sim {
+        post_body_exprs.push(call_e(
+            entry_mod_path,
+            "__bedrock_test_actor_sim_end",
+            Vec::new(),
+            Type::Unit,
+        ));
+    }
+    post_body_exprs.push(set_allocs);
+    post_body_exprs.push(set_bytes);
+    post_body_exprs.push(export_call);
+
     let inner_let = Expr::new(
         ExprKind::Let {
             bindings: vec![LetBinding {
@@ -548,7 +592,7 @@ pub fn synthesize_prop_test_wrapper(
             }],
             kind: LetKind::Sequential,
             body: Box::new(Expr::new(
-                ExprKind::Begin(vec![set_allocs, set_bytes, export_call]),
+                ExprKind::Begin(post_body_exprs),
                 Some(ty_i32.clone()),
                 loc.clone(),
             )),
@@ -557,6 +601,31 @@ pub fn synthesize_prop_test_wrapper(
         Some(ty_i32.clone()),
         loc.clone(),
     );
+
+    let mut pre_body_exprs = Vec::new();
+    if enable_actor_sim {
+        let sim_seed_call = call_e(
+            prop_mod_path,
+            "prop-draw!",
+            vec![
+                var_e("__prop_tape", tape_ty.clone()),
+                Expr::new(
+                    ExprKind::Int(u64::MAX as i128),
+                    Some(ty_u64.clone()),
+                    loc.clone(),
+                ),
+            ],
+            ty_u64.clone(),
+        );
+        pre_body_exprs.push(call_e(
+            entry_mod_path,
+            "__bedrock_test_actor_sim_begin",
+            vec![sim_seed_call],
+            Type::Unit,
+        ));
+    }
+    pre_body_exprs.push(reset_call);
+    pre_body_exprs.push(inner_let);
 
     let wrapper_body = Expr::new(
         ExprKind::Let {
@@ -568,7 +637,7 @@ pub fn synthesize_prop_test_wrapper(
             }],
             kind: LetKind::Sequential,
             body: Box::new(Expr::new(
-                ExprKind::Begin(vec![reset_call, inner_let]),
+                ExprKind::Begin(pre_body_exprs),
                 Some(ty_i32.clone()),
                 loc.clone(),
             )),
@@ -3889,7 +3958,7 @@ mod tests {
             .imports_c
             .extend(make_alloc_stats_imports(&test.loc));
         let (body_fn, export_c, _) =
-            synthesize_prop_test_wrapper(&entry_mp, 0, &test, &prop_param).unwrap();
+            synthesize_prop_test_wrapper(&entry_mp, 0, &test, &prop_param, false).unwrap();
         arts[root_idx].fns.push(body_fn);
         arts[root_idx].exports_c = vec![export_c];
 

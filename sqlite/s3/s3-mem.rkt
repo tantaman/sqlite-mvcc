@@ -154,12 +154,6 @@
 ;; Table & Registry Initialization
 ;; ============================================================================
 
-(define-fn (mem-hash-bytes [b : (Ref Bytes)]) -> u64 #:inline always
-  (bytes-hash64 b))
-
-(define-fn (mem-eq-bytes [a : (Ref Bytes)] [b : (Ref Bytes)]) -> bool #:inline always
-  (bytes-eq a b))
-
 (define-fn (mem-init-table) -> MemTable
   (let ([shards (vec-with-cap #:types (MemShard) MEM_SHARDS)])
     (loop ([i : u64 0]) #:invariant (<= i MEM_SHARDS)
@@ -259,8 +253,8 @@
           (set-field! st active-in-flight (- act 1)))))
     (when (mem-consume-fault! m)
       (return (MemExecResult S3_OBJ_ERR (bytes-empty) (bytes-empty) cb-fn cb-ctx)))
-    (cond
-      [(= kind MEM_OP_GET_RANGE)
+    (match kind
+      [MEM_OP_GET_RANGE
        (with-view #:mut ([st m -> stats])
          (set-field! st gets (+ (field st gets) 1)))
        (var [status : i32 S3_OBJ_NOT_FOUND])
@@ -271,7 +265,7 @@
              [want-len (field op length)])
          (with-view ([objs m -> objs] [key op -> key])
            (hashmap-with-ref #:types (Bytes MemObject Unit) objs key
-             mem-hash-bytes mem-eq-bytes
+             bytes-hash bytes-eq?
              (lambda ([obj : (Ref MemObject)])
                (set! status S3_OBJ_OK)
                (with-view ([et obj -> etag]) (set! out-etag (bytes-clone et)))
@@ -288,7 +282,7 @@
            (set-field! st bytes-read (+ (field st bytes-read) got-bytes))))
        (MemExecResult status out-data out-etag cb-fn cb-ctx)]
 
-      [(= kind MEM_OP_GET_HEAD)
+      [MEM_OP_GET_HEAD
        (with-view #:mut ([st m -> stats])
          (set-field! st gets (+ (field st gets) 1)))
        (var [status : i32 S3_OBJ_NOT_FOUND])
@@ -299,7 +293,7 @@
          (with-view ([objs m -> objs] [key op -> key] [inm op -> if-none-match])
            (let ([inm-len (bytes-len inm)])
              (hashmap-with-ref #:types (Bytes MemObject Unit) objs key
-               mem-hash-bytes mem-eq-bytes
+               bytes-hash bytes-eq?
                (lambda ([obj : (Ref MemObject)])
                  (with-view ([et obj -> etag])
                    (set! out-etag (bytes-clone et))
@@ -318,7 +312,7 @@
            (set-field! st bytes-read (+ (field st bytes-read) got-bytes))))
        (MemExecResult status out-data out-etag cb-fn cb-ctx)]
 
-      [(= kind MEM_OP_PUT)
+      [MEM_OP_PUT
        (with-view #:mut ([st m -> stats])
          (set-field! st puts (+ (field st puts) 1)))
        (let* ([seq (+ (field m next-etag-seq) 1)]
@@ -329,12 +323,12 @@
               [dcopy (with-view ([d op -> data]) (bytes-clone d))])
          (set-field! m next-etag-seq seq)
          (with-view #:mut ([objs m -> objs])
-           (hashmap-insert! objs kcopy (MemObject dcopy etag) mem-hash-bytes mem-eq-bytes))
+           (hashmap-insert! objs kcopy (MemObject dcopy etag) bytes-hash bytes-eq?))
          (with-view #:mut ([st m -> stats])
            (set-field! st bytes-written (+ (field st bytes-written) wlen)))
          (MemExecResult S3_OBJ_OK (bytes-empty) etag-ret cb-fn cb-ctx))]
 
-      [(= kind MEM_OP_PUT_CAS)
+      [MEM_OP_PUT_CAS
        (with-view #:mut ([st m -> stats])
          (set-field! st cas-puts (+ (field st cas-puts) 1)))
        (let* ([has-im (field op has-if-match)]
@@ -343,9 +337,9 @@
               [cas-ok : bool
                (with-view ([objs m -> objs] [key op -> key] [im op -> if-match])
                  (if expect-absent
-                     (not (hashmap-contains? objs key mem-hash-bytes mem-eq-bytes))
+                     (not (hashmap-contains? objs key bytes-hash bytes-eq?))
                      (hashmap-with-ref #:types (Bytes MemObject bool) objs key
-                       mem-hash-bytes mem-eq-bytes
+                       bytes-hash bytes-eq?
                        (lambda ([obj : (Ref MemObject)])
                          (with-view ([et obj -> etag]) (bytes-eq et im)))
                        #f)))])
@@ -362,17 +356,17 @@
                     [dcopy (with-view ([d op -> data]) (bytes-clone d))])
                (set-field! m next-etag-seq seq)
                (with-view #:mut ([objs m -> objs])
-                 (hashmap-insert! objs kcopy (MemObject dcopy etag) mem-hash-bytes mem-eq-bytes))
+                 (hashmap-insert! objs kcopy (MemObject dcopy etag) bytes-hash bytes-eq?))
                (with-view #:mut ([st m -> stats])
                  (set-field! st bytes-written (+ (field st bytes-written) wlen)))
                (MemExecResult S3_OBJ_OK (bytes-empty) etag-ret cb-fn cb-ctx))))]
 
-      [else ;; MEM_OP_DELETE
+      [_ ;; MEM_OP_DELETE
        (with-view #:mut ([st m -> stats])
          (set-field! st deletes (+ (field st deletes) 1)))
        (with-view #:mut ([objs m -> objs])
          (with-view ([key op -> key])
-           (let ([_rm (hashmap-remove! objs key mem-hash-bytes mem-eq-bytes)])
+           (let ([_rm (hashmap-remove! objs key bytes-hash bytes-eq?)])
              (void))))
        (MemExecResult S3_OBJ_OK (bytes-empty) (bytes-empty) cb-fn cb-ctx)])))
 
@@ -765,7 +759,7 @@
           (set! need-atexit #t))
         (with-view ([ent reg -> entries])
           (set! found-id
-            (hashmap-with-ref #:types (Bytes u64 u64) ent k mem-hash-bytes mem-eq-bytes
+            (hashmap-with-ref #:types (Bytes u64 u64) ent k bytes-hash bytes-eq?
               (lambda ([id-ref : (Ref u64)]) (deref id-ref))
               0)))
         (if (!= found-id 0)
@@ -778,7 +772,7 @@
                 ;; 1 ref held by registry, 1 ref returned to caller
                 (s3-mem-retain! nid)
                 (with-view #:mut ([ent reg -> entries])
-                  (hashmap-insert! ent k nid mem-hash-bytes mem-eq-bytes))
+                  (hashmap-insert! ent k nid bytes-hash bytes-eq?))
                 (set! found-id nid))))))
     (when need-atexit
       (perform MemInstallAtexit))

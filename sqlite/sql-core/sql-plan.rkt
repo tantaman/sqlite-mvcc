@@ -519,34 +519,31 @@
 
 (define-fn (seal-scan! [node : (Mut BvNode)]) -> Unit
   (match node
-    [(NTableScan b)
-     (let-view #:mut ([s (box-deref b)])
-       (when (field s has-filter)
-         (let ([mask (field s col-mask)] [fm (field s filter-mask)])
-           (set-field! s filter-mask (with-view ([tm s -> tm]) (decode-mask tm mask fm)))))
-       (when (or (field s has-filter) (field s has-proj))
-         (let ([n (with-view ([tm s -> tm]) (field tm ncols))])
-           (set-field! s tmp-row (bv-rowbuf-new (zext u64 n))))))]
-    [(NIdxScan b)
-     (let-view #:mut ([s (box-deref b)])
+    [(NTableScan (box s))
+     (when (field s has-filter)
        (let ([mask (field s col-mask)] [fm (field s filter-mask)])
-         (when (field s is-covering)
-           (set-field! s is-covering (with-view ([im s -> im]) (covered? im mask))))
-         (when (field s has-filter)
-           (set-field! s filter-mask (with-view ([tm s -> tm]) (decode-mask tm mask fm)))))
-       (when (or (field s has-filter) (field s has-proj))
-         (let ([n (with-view ([tm s -> tm]) (field tm ncols))])
-           (set-field! s tmp-row (bv-rowbuf-new (zext u64 n))))))]
-    [(NInListScan b)
-     (let-view #:mut ([s (box-deref b)])
+         (set-field! s filter-mask (with-view ([tm s -> tm]) (decode-mask tm mask fm)))))
+     (when (or (field s has-filter) (field s has-proj))
+       (let ([n (with-view ([tm s -> tm]) (field tm ncols))])
+         (set-field! s tmp-row (bv-rowbuf-new (zext u64 n)))))]
+    [(NIdxScan (box s))
+     (let ([mask (field s col-mask)] [fm (field s filter-mask)])
        (when (field s is-covering)
-         (let ([mask (field s col-mask)])
-           (set-field! s is-covering (with-view ([im s -> im]) (covered? im mask)))))
-       (when (field s has-proj)
-         (let ([n (with-view ([tm s -> tm]) (field tm ncols))])
-           (set-field! s tmp-row (bv-rowbuf-new (zext u64 n))))))]
-    [(NOrUnionScan b)
-     (with-view #:mut ([branches b -> box-deref branches])
+         (set-field! s is-covering (with-view ([im s -> im]) (covered? im mask))))
+       (when (field s has-filter)
+         (set-field! s filter-mask (with-view ([tm s -> tm]) (decode-mask tm mask fm)))))
+     (when (or (field s has-filter) (field s has-proj))
+       (let ([n (with-view ([tm s -> tm]) (field tm ncols))])
+         (set-field! s tmp-row (bv-rowbuf-new (zext u64 n)))))]
+    [(NInListScan (box s))
+     (when (field s is-covering)
+       (let ([mask (field s col-mask)])
+         (set-field! s is-covering (with-view ([im s -> im]) (covered? im mask)))))
+     (when (field s has-proj)
+       (let ([n (with-view ([tm s -> tm]) (field tm ncols))])
+         (set-field! s tmp-row (bv-rowbuf-new (zext u64 n)))))]
+    [(NOrUnionScan (box s))
+     (with-view #:mut ([branches s -> branches])
        (let-view ([(xs n) (vec-mut-slice branches)])
          (for-index ([j n])
            (let-view #:mut ([branch (slice-at xs j)]) (seal-scan! branch)))))]
@@ -559,24 +556,22 @@
 (define-fn (fuse-filter! [node : (Mut BvNode)] [preds : (Mut SqlPrograms)]) -> bool
   (let ([mask (field preds mask)])
     (match node
-      [(NTableScan b)
-       (let-view #:mut ([s (box-deref b)])
-         (if (or (field s has-filter) (field s has-proj)) #f
-             (begin
-               (set-field! s has-filter #t)
-               (set-field! s preds (take-code! preds))
-               (set-field! s col-mask (bitor (field s col-mask) mask))
-               (set-field! s filter-mask mask)
-               #t)))]
-      [(NIdxScan b)
-       (let-view #:mut ([s (box-deref b)])
-         (if (or (field s has-filter) (field s has-proj)) #f
-             (begin
-               (set-field! s has-filter #t)
-               (set-field! s preds (take-code! preds))
-               (set-field! s col-mask (bitor (field s col-mask) mask))
-               (set-field! s filter-mask mask)
-               #t)))]
+      [(NTableScan (box s))
+       (if (or (field s has-filter) (field s has-proj)) #f
+           (begin
+             (set-field! s has-filter #t)
+             (set-field! s preds (take-code! preds))
+             (set-field! s col-mask (bitor (field s col-mask) mask))
+             (set-field! s filter-mask mask)
+             #t))]
+      [(NIdxScan (box s))
+       (if (or (field s has-filter) (field s has-proj)) #f
+           (begin
+             (set-field! s has-filter #t)
+             (set-field! s preds (take-code! preds))
+             (set-field! s col-mask (bitor (field s col-mask) mask))
+             (set-field! s filter-mask mask)
+             #t))]
       [_ #f])))
 
 (define-fn (sql-plan-filter! [p : (Mut SqlPlan)]) -> bool
@@ -630,39 +625,36 @@
 
 (define-fn (supports-map? [node : (Ref BvNode)] [direct : bool]) -> bool
   (match node
-    [(NTableScan b) (let-view ([s (box-deref b)]) (not (field s has-proj)))]
-    [(NIdxScan b) (let-view ([s (box-deref b)]) (not (field s has-proj)))]
-    [(NInListScan b) (let-view ([s (box-deref b)]) (and direct (not (field s has-proj))))]
+    [(NTableScan (box s)) (not (field s has-proj))]
+    [(NIdxScan (box s)) (not (field s has-proj))]
+    [(NInListScan (box s)) (and direct (not (field s has-proj)))]
     [_ #f]))
 
 (define-fn (map-scan! [node : (Mut BvNode)] [cols : (Ref (Slice i32 n))] [n : u64]
                      [preserve : bool] [m : SqlMapping] [out : (Mut SqlPrograms)]) -> Unit
   (let ([mask (field m mask)] [expr (> (field m expressions) 0)])
     (match node
-      [(NTableScan b)
-       (let-view #:mut ([s (box-deref b)])
-         (unless (field m identity)
-           (set-field! s col-mask (bitand (field s col-mask) (bitor mask (field s filter-mask))))
-           (set-field! s has-proj #t)
-           (set-field! s has-expr-proj expr)
-           (set-field! s proj-preserves-rowid preserve)
-           (set-field! s proj-cols (column-map cols n))
-           (when expr (set-field! s proj-progs (project-code! cols n out)))))]
-      [(NIdxScan b)
-       (let-view #:mut ([s (box-deref b)])
-         (unless (field m identity)
-           (set-field! s col-mask (bitand (field s col-mask) (bitor mask (field s filter-mask))))
-           (set-field! s has-proj #t)
-           (set-field! s has-expr-proj expr)
-           (set-field! s proj-preserves-rowid preserve)
-           (set-field! s proj-cols (column-map cols n))
-           (when expr (set-field! s proj-progs (project-code! cols n out)))))]
-      [(NInListScan b)
-       (let-view #:mut ([s (box-deref b)])
-         (set-field! s col-mask (bitand (field s col-mask) mask))
+      [(NTableScan (box s))
+       (unless (field m identity)
+         (set-field! s col-mask (bitand (field s col-mask) (bitor mask (field s filter-mask))))
          (set-field! s has-proj #t)
+         (set-field! s has-expr-proj expr)
          (set-field! s proj-preserves-rowid preserve)
-         (set-field! s proj-cols (column-map cols n)))]
+         (set-field! s proj-cols (column-map cols n))
+         (when expr (set-field! s proj-progs (project-code! cols n out))))]
+      [(NIdxScan (box s))
+       (unless (field m identity)
+         (set-field! s col-mask (bitand (field s col-mask) (bitor mask (field s filter-mask))))
+         (set-field! s has-proj #t)
+         (set-field! s has-expr-proj expr)
+         (set-field! s proj-preserves-rowid preserve)
+         (set-field! s proj-cols (column-map cols n))
+         (when expr (set-field! s proj-progs (project-code! cols n out))))]
+      [(NInListScan (box s))
+       (set-field! s col-mask (bitand (field s col-mask) mask))
+       (set-field! s has-proj #t)
+       (set-field! s proj-preserves-rowid preserve)
+       (set-field! s proj-cols (column-map cols n))]
       [_ (void)])))
 
 ;; OR deduplicates by rowid, so every branch must keep it until the
@@ -692,9 +684,8 @@
     (if (supports-map? node direct)
         (begin (map-scan! node cols n preserve m out) #t)
         (match node
-          [(NOrUnionScan b)
-           (let-view #:mut ([s (box-deref b)])
-             (and direct (map-branches! s cols n preserve m out)))]
+          [(NOrUnionScan (box s))
+           (and direct (map-branches! s cols n preserve m out))]
           [_ #f]))))
 
 (define-fn (compose-remap-map [inner : (Ref (Vec i32))]
@@ -723,12 +714,11 @@
        (let ([fused-remap
               (with-view #:mut ([node ch -> node])
                 (match node
-                  [(NRemapCols b)
-                   (let-view #:mut ([r (box-deref b)])
-                     (let ([composed (with-view ([im r -> col-map])
-                                       (compose-remap-map im cols n))])
-                       (set-field! r col-map composed)
-                       #t))]
+                  [(NRemapCols (box r))
+                   (let ([composed (with-view ([im r -> col-map])
+                                     (compose-remap-map im cols n))])
+                     (set-field! r col-map composed)
+                     #t)]
                   [_ #f]))])
          (if fused-remap
              (push-node-schema! p (take-node! ch) width d sc preserve)
@@ -770,15 +760,15 @@
 
 (define-fn (branch-without-rowid? [node : (Ref BvNode)]) -> bool
   (match node
-    [(NIdxScan b) (let-view ([s (box-deref b)]) (with-view ([tm s -> tm]) (field tm without-rowid)))]
-    [(NInListScan b) (let-view ([s (box-deref b)]) (with-view ([tm s -> tm]) (field tm without-rowid)))]
-    [(NTableScan b) (let-view ([s (box-deref b)]) (with-view ([tm s -> tm]) (field tm without-rowid)))]
+    [(NIdxScan (box s)) (with-view ([tm s -> tm]) (field tm without-rowid))]
+    [(NInListScan (box s)) (with-view ([tm s -> tm]) (field tm without-rowid))]
+    [(NTableScan (box s)) (with-view ([tm s -> tm]) (field tm without-rowid))]
     [_ #f]))
 
 (define-fn (mark-branch-need-pk! [node : (Mut BvNode)]) -> Unit
   (match node
-    [(NIdxScan b) (let-view #:mut ([s (box-deref b)]) (set-field! s need-pk #t))]
-    [(NInListScan b) (let-view #:mut ([s (box-deref b)]) (set-field! s need-pk #t))]
+    [(NIdxScan (box s)) (set-field! s need-pk #t)]
+    [(NInListScan (box s)) (set-field! s need-pk #t)]
     [_ (void)]))
 
 (define-fn (sql-plan-union! [p : (Mut SqlPlan)] [width : i32] [count : u64] [or-scan : bool]) -> bool
@@ -879,125 +869,115 @@
   (let ([all : u64 #xffffffffffffffff]
         [one : u64 1])
     (match node
-      [(NTableScan b)
-       (let-view #:mut ([s (box-deref b)])
-         (when (and (not (field s has-proj)) (!= live all))
-           (set-field! s col-mask (bitand (field s col-mask) (bitor live (field s filter-mask))))))]
-      [(NIdxScan b)
-       (let-view #:mut ([s (box-deref b)])
-         (when (and (not (field s has-proj)) (!= live all))
-           (set-field! s col-mask (bitand (field s col-mask) (bitor live (field s filter-mask))))))]
-      [(NRemapCols b)
-       (let-view #:mut ([r (box-deref b)])
-         (let ([need (with-view ([cm r -> col-map]) (i32-cols-mask cm))])
-           (with-view #:mut ([ch r -> child box-deref])
-             (prune-live-cols! ch need))))]
-      [(NProject b)
-       (let-view #:mut ([pr (box-deref b)])
-         (let ([need (bitor (with-view ([dc pr -> direct-col]) (i32-cols-mask dc))
-                            (with-view ([ps pr -> projs]) (progs-col-mask ps 0)))])
-           (with-view #:mut ([ch pr -> child box-deref])
-             (prune-live-cols! ch need))))]
-      [(NFilter b)
-       (let-view #:mut ([f (box-deref b)])
-         (let ([need (if (= live all) all
-                         (bitor live (with-view ([ps f -> preds]) (progs-col-mask ps 0))))])
-           (with-view #:mut ([ch f -> child box-deref])
-             (prune-live-cols! ch need))))]
-      [(NLimitOffset b)
-       (let-view #:mut ([lo (box-deref b)])
-         (with-view #:mut ([ch lo -> child box-deref])
-           (prune-live-cols! ch live)))]
-      [(NPkInlj b)
-       (let-view #:mut ([j (box-deref b)])
-         (let ([lw (zext u64 (field j lnc))]
-               [rw (zext u64 (field j rnc))])
-           (if (and (!= live all) (< lw 64) (<= (+ lw rw) 64))
-               (let* ([kl (bitand live (low-bits-mask lw))]
-                      [kr (bitand (shr live lw) (low-bits-mask rw))]
-                      [dc (field j drv-col)]
-                      [dcm (if (and (>= dc 0) (< dc 64)) (shl one (zext u64 dc)) 0)]
-                      [nl (bitor kl (bitor dcm
-                            (bitor (with-view ([dp j -> drv-prog]) (prog-col-mask dp 0))
-                                   (with-view ([ep j -> extra-preds]) (progs-col-mask ep 0)))))]
-                      [nr (bitor kr
-                            (bitor (with-view ([pi j -> pushed-inner]) (progs-col-mask pi 0))
-                                   (with-view ([ep j -> extra-preds]) (progs-col-mask ep 1))))])
-                 (set-field! j keep-left kl)
-                 (set-field! j keep-right kr)
-                 (set-field! j col-mask (bitand (field j col-mask) nr))
-                 (with-view #:mut ([o j -> outer box-deref])
-                   (prune-live-cols! o nl)))
+      [(NTableScan (box s))
+       (when (and (not (field s has-proj)) (!= live all))
+         (set-field! s col-mask (bitand (field s col-mask) (bitor live (field s filter-mask)))))]
+      [(NIdxScan (box s))
+       (when (and (not (field s has-proj)) (!= live all))
+         (set-field! s col-mask (bitand (field s col-mask) (bitor live (field s filter-mask)))))]
+      [(NRemapCols (box r))
+       (let ([need (with-view ([cm r -> col-map]) (i32-cols-mask cm))])
+         (with-view #:mut ([ch r -> child box-deref])
+           (prune-live-cols! ch need)))]
+      [(NProject (box pr))
+       (let ([need (bitor (with-view ([dc pr -> direct-col]) (i32-cols-mask dc))
+                          (with-view ([ps pr -> projs]) (progs-col-mask ps 0)))])
+         (with-view #:mut ([ch pr -> child box-deref])
+           (prune-live-cols! ch need)))]
+      [(NFilter (box f))
+       (let ([need (if (= live all) all
+                       (bitor live (with-view ([ps f -> preds]) (progs-col-mask ps 0))))])
+         (with-view #:mut ([ch f -> child box-deref])
+           (prune-live-cols! ch need)))]
+      [(NLimitOffset (box lo))
+       (with-view #:mut ([ch lo -> child box-deref])
+         (prune-live-cols! ch live))]
+      [(NPkInlj (box j))
+       (let ([lw (zext u64 (field j lnc))]
+             [rw (zext u64 (field j rnc))])
+         (if (and (!= live all) (< lw 64) (<= (+ lw rw) 64))
+             (let* ([kl (bitand live (low-bits-mask lw))]
+                    [kr (bitand (shr live lw) (low-bits-mask rw))]
+                    [dc (field j drv-col)]
+                    [dcm (if (and (>= dc 0) (< dc 64)) (shl one (zext u64 dc)) 0)]
+                    [nl (bitor kl (bitor dcm
+                          (bitor (with-view ([dp j -> drv-prog]) (prog-col-mask dp 0))
+                                 (with-view ([ep j -> extra-preds]) (progs-col-mask ep 0)))))]
+                    [nr (bitor kr
+                          (bitor (with-view ([pi j -> pushed-inner]) (progs-col-mask pi 0))
+                                 (with-view ([ep j -> extra-preds]) (progs-col-mask ep 1))))])
+               (set-field! j keep-left kl)
+               (set-field! j keep-right kr)
+               (set-field! j col-mask (bitand (field j col-mask) nr))
                (with-view #:mut ([o j -> outer box-deref])
-                 (prune-live-cols! o all)))))]
-      [(NIdxInlj b)
-       (let-view #:mut ([j (box-deref b)])
-         (let ([lw (zext u64 (field j lnc))]
-               [rw (zext u64 (field j rnc))])
-           (if (and (!= live all) (< lw 64) (<= (+ lw rw) 64))
-               (let* ([kl (bitand live (low-bits-mask lw))]
-                      [kr (bitand (shr live lw) (low-bits-mask rw))]
-                      [dc (field j drv-col)]
-                      [dcm (if (and (>= dc 0) (< dc 64)) (shl one (zext u64 dc)) 0)]
-                      [rc (field j drv-r-ci)]
-                      [rcm (if (and (>= rc 0) (< rc 64)) (shl one (zext u64 rc)) 0)]
-                      [nl (bitor kl (bitor dcm
-                            (bitor (with-view ([dp j -> drv-prog]) (prog-col-mask dp 0))
-                                   (with-view ([ep j -> extra-preds]) (progs-col-mask ep 0)))))]
-                      [nr (bitor kr (bitor rcm
-                            (bitor (with-view ([pi j -> pushed-inner]) (progs-col-mask pi 0))
-                                   (with-view ([ep j -> extra-preds]) (progs-col-mask ep 1)))))])
-                 (set-field! j keep-left kl)
-                 (set-field! j keep-right kr)
-                 (set-field! j col-mask (bitand (field j col-mask) nr))
-                 (with-view #:mut ([o j -> outer box-deref])
-                   (prune-live-cols! o nl)))
+                 (prune-live-cols! o nl)))
+             (with-view #:mut ([o j -> outer box-deref])
+               (prune-live-cols! o all))))]
+      [(NIdxInlj (box j))
+       (let ([lw (zext u64 (field j lnc))]
+             [rw (zext u64 (field j rnc))])
+         (if (and (!= live all) (< lw 64) (<= (+ lw rw) 64))
+             (let* ([kl (bitand live (low-bits-mask lw))]
+                    [kr (bitand (shr live lw) (low-bits-mask rw))]
+                    [dc (field j drv-col)]
+                    [dcm (if (and (>= dc 0) (< dc 64)) (shl one (zext u64 dc)) 0)]
+                    [rc (field j drv-r-ci)]
+                    [rcm (if (and (>= rc 0) (< rc 64)) (shl one (zext u64 rc)) 0)]
+                    [nl (bitor kl (bitor dcm
+                          (bitor (with-view ([dp j -> drv-prog]) (prog-col-mask dp 0))
+                                 (with-view ([ep j -> extra-preds]) (progs-col-mask ep 0)))))]
+                    [nr (bitor kr (bitor rcm
+                          (bitor (with-view ([pi j -> pushed-inner]) (progs-col-mask pi 0))
+                                 (with-view ([ep j -> extra-preds]) (progs-col-mask ep 1)))))])
+               (set-field! j keep-left kl)
+               (set-field! j keep-right kr)
+               (set-field! j col-mask (bitand (field j col-mask) nr))
                (with-view #:mut ([o j -> outer box-deref])
-                 (prune-live-cols! o all)))))]
-      [(NHashJoin b)
-       (let-view #:mut ([j (box-deref b)])
-         (let ([lw (zext u64 (field j lnc))]
-               [rw (zext u64 (field j rnc))]
-               [bir (field j build-is-right)])
-           (if (and (!= live all) (< lw 64) (<= (+ lw rw) 64))
-               (let* ([kl (bitand live (low-bits-mask lw))]
-                      [kr (bitand (shr live lw) (low-bits-mask rw))]
-                      [kb-base (if bir kr kl)]
-                      [kp-base (if bir kl kr)]
-                      [kb (bitor kb-base
-                            (bitor (with-view ([bp j -> equi-build-progs]) (progs-col-mask bp 0))
-                                   (with-view ([sr j -> step-res]) (progs-col-mask sr (if bir 1 0)))))]
-                      [kp (bitor kp-base
-                            (bitor (with-view ([pp j -> equi-probe-progs]) (progs-col-mask pp 0))
-                                   (with-view ([sr j -> step-res]) (progs-col-mask sr (if bir 0 1)))))])
-                 (set-field! j keep-left kl)
-                 (set-field! j keep-right kr)
-                 (set-field! j keep-build kb)
-                 (with-view #:mut ([l j -> left box-deref] [r j -> right box-deref])
-                   (prune-live-cols! l (if bir kp kb))
-                   (prune-live-cols! r (if bir kb kp))))
+                 (prune-live-cols! o nl)))
+             (with-view #:mut ([o j -> outer box-deref])
+               (prune-live-cols! o all))))]
+      [(NHashJoin (box j))
+       (let ([lw (zext u64 (field j lnc))]
+             [rw (zext u64 (field j rnc))]
+             [bir (field j build-is-right)])
+         (if (and (!= live all) (< lw 64) (<= (+ lw rw) 64))
+             (let* ([kl (bitand live (low-bits-mask lw))]
+                    [kr (bitand (shr live lw) (low-bits-mask rw))]
+                    [kb-base (if bir kr kl)]
+                    [kp-base (if bir kl kr)]
+                    [kb (bitor kb-base
+                          (bitor (with-view ([bp j -> equi-build-progs]) (progs-col-mask bp 0))
+                                 (with-view ([sr j -> step-res]) (progs-col-mask sr (if bir 1 0)))))]
+                    [kp (bitor kp-base
+                          (bitor (with-view ([pp j -> equi-probe-progs]) (progs-col-mask pp 0))
+                                 (with-view ([sr j -> step-res]) (progs-col-mask sr (if bir 0 1)))))])
+               (set-field! j keep-left kl)
+               (set-field! j keep-right kr)
+               (set-field! j keep-build kb)
                (with-view #:mut ([l j -> left box-deref] [r j -> right box-deref])
-                 (prune-live-cols! l all)
-                 (prune-live-cols! r all)))))]
-      [(NNlj b)
-       (let-view #:mut ([j (box-deref b)])
-         (let ([lw (zext u64 (field j lnc))]
-               [rw (zext u64 (field j rnc))])
-           (if (and (!= live all) (= (field j skip-right-mask) 0) (< lw 64) (<= (+ lw rw) 64))
-               (let* ([kl (bitand live (low-bits-mask lw))]
-                      [kr (bitand (shr live lw) (low-bits-mask rw))]
-                      [nl (bitor kl (bitor (with-view ([ml j -> match-l]) (u32-cols-mask ml))
-                                           (with-view ([ps j -> preds]) (progs-col-mask ps 0))))]
-                      [nr (bitor kr (bitor (with-view ([mr j -> match-r]) (u32-cols-mask mr))
-                                           (with-view ([ps j -> preds]) (progs-col-mask ps 1))))])
-                 (set-field! j keep-left kl)
-                 (set-field! j keep-right kr)
-                 (with-view #:mut ([l j -> left box-deref] [r j -> right box-deref])
-                   (prune-live-cols! l nl)
-                   (prune-live-cols! r nr)))
+                 (prune-live-cols! l (if bir kp kb))
+                 (prune-live-cols! r (if bir kb kp))))
+             (with-view #:mut ([l j -> left box-deref] [r j -> right box-deref])
+               (prune-live-cols! l all)
+               (prune-live-cols! r all))))]
+      [(NNlj (box j))
+       (let ([lw (zext u64 (field j lnc))]
+             [rw (zext u64 (field j rnc))])
+         (if (and (!= live all) (= (field j skip-right-mask) 0) (< lw 64) (<= (+ lw rw) 64))
+             (let* ([kl (bitand live (low-bits-mask lw))]
+                    [kr (bitand (shr live lw) (low-bits-mask rw))]
+                    [nl (bitor kl (bitor (with-view ([ml j -> match-l]) (u32-cols-mask ml))
+                                         (with-view ([ps j -> preds]) (progs-col-mask ps 0))))]
+                    [nr (bitor kr (bitor (with-view ([mr j -> match-r]) (u32-cols-mask mr))
+                                         (with-view ([ps j -> preds]) (progs-col-mask ps 1))))])
+               (set-field! j keep-left kl)
+               (set-field! j keep-right kr)
                (with-view #:mut ([l j -> left box-deref] [r j -> right box-deref])
-                 (prune-live-cols! l all)
-                 (prune-live-cols! r all)))))]
+                 (prune-live-cols! l nl)
+                 (prune-live-cols! r nr)))
+             (with-view #:mut ([l j -> left box-deref] [r j -> right box-deref])
+               (prune-live-cols! l all)
+               (prune-live-cols! r all))))]
       [_ (void)])))
 
 (define-fn (sql-plan-finish! [p : (Mut SqlPlan)] [width : i32] [ok : (Mut bool)]) -> BvPlan

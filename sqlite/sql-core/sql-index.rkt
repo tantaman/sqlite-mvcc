@@ -12,7 +12,7 @@
          sql-index-drop-table-non-clustered!
          AutoIndex LegacyChoice sql-index-autos! sql-index-rename!)
 
-(define-struct SqlIndex #:layout c
+(define-struct SqlIndex #:layout c #:derive (clone)
   [name : Bytes] [lower-name : Bytes] [tbl-name : Bytes] [tbl-lower : Bytes] [sql : Bytes]
   [is-unique : bool] [is-autoindex : bool] [is-pk-autoindex : bool] [is-clustered-pk : bool]
   [engine-idx-id : i32]
@@ -109,29 +109,6 @@
           (and (not (field x is-clustered-pk))
                (with-view ([table x -> tbl-lower] [name t -> lower-name])
                  (bytes-eq table name))))))))
-
-(define-fn (sql-index-clone [im : (Ref SqlIndex)]) -> SqlIndex
-  (let ([cols (vec-new #:types (Bytes))])
-    (with-view ([src im -> cols])
-      (let ([n (vec-len src)])
-        (for-index ([i n])
-          (vec-push! cols (vec-with-ref src i (lambda (b) (bytes-clone b)) (bytes-empty))))))
-    (let ([name (with-view ([b im -> name]) (bytes-clone b))]
-          [lower (with-view ([b im -> lower-name]) (bytes-clone b))]
-          [tbl (with-view ([b im -> tbl-name]) (bytes-clone b))]
-          [tlow (with-view ([b im -> tbl-lower]) (bytes-clone b))]
-          [sql (with-view ([b im -> sql]) (bytes-clone b))])
-      (SqlIndex name lower tbl tlow sql
-                (field im is-unique) (field im is-autoindex) (field im is-pk-autoindex)
-                (field im is-clustered-pk)
-                (field im engine-idx-id)
-                (field im index-kind) (field im fts-stemmer) (field im fts-n-weights)
-                (field im vec-metric) (field im vec-quant)
-                (field im vec-dims) (field im vec-lists) (field im vec-nprobe)
-                (field im ncols) cols
-                (field im col-idxs) (field im colls)
-                (field im has-explicit-coll) (field im desc)
-                (field im fts-weights)))))
 
 (define-fn (index-new [name : Bytes] [table : Bytes] [source : Bytes] [unique : bool]
                        [auto : bool] [pk : bool] [cols : (Vec Bytes)]) -> SqlIndex

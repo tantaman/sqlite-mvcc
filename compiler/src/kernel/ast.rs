@@ -885,6 +885,63 @@ pub enum InlineAttr {
     Never,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DeriveKind {
+    Clone,
+    Eq,
+    Hash,
+}
+
+impl DeriveKind {
+    pub fn suffix(self) -> &'static str {
+        match self {
+            DeriveKind::Clone => "clone",
+            DeriveKind::Eq => "eq?",
+            DeriveKind::Hash => "hash",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DerivedTarget {
+    Struct(KRef),
+    Union(KRef),
+}
+
+/// Convert a PascalCase or snake_case type name (e.g. `SqlCell`, `SymId`, `ASTNode`)
+/// into Bedrock's idiomatic kebab-case function prefix (`sql-cell`, `sym-id`, `ast-node`).
+pub fn type_name_to_kebab(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let mut out = String::with_capacity(name.len() + 4);
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '_' {
+            out.push('-');
+        } else if c.is_ascii_uppercase() {
+            if i > 0 {
+                let prev = chars[i - 1];
+                let next = chars.get(i + 1).copied();
+                let split = prev != '-'
+                    && prev != '_'
+                    && (prev.is_ascii_lowercase()
+                        || prev.is_ascii_digit()
+                        || (prev.is_ascii_uppercase()
+                            && next.is_some_and(|n| n.is_ascii_lowercase())));
+                if split {
+                    out.push('-');
+                }
+            }
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+pub fn derived_fn_name(type_name: &str, kind: DeriveKind) -> String {
+    format!("{}-{}", type_name_to_kebab(type_name), kind.suffix())
+}
+
 // ============================================================================
 // Declarations
 // ============================================================================
@@ -901,6 +958,7 @@ pub struct DStruct {
     pub send: bool,
     pub static_zero: bool,
     pub align: Option<usize>,
+    pub derives: Vec<DeriveKind>,
     pub loc: Loc,
 }
 
@@ -932,6 +990,7 @@ pub struct DUnion {
     pub name: String,
     pub forall: Vec<String>,
     pub variants: Vec<KVariant>,
+    pub derives: Vec<DeriveKind>,
     pub loc: Loc,
 }
 
@@ -1002,6 +1061,7 @@ pub struct DFn {
     pub body: Expr,
     pub loc: Loc,
     pub attrs: FnAttrs,
+    pub derived_for: Option<(DeriveKind, DerivedTarget)>,
 }
 
 impl DFn {
@@ -1116,6 +1176,110 @@ pub struct MatchArm {
     pub var_types: Vec<Type>,
     pub body: Expr,
     pub drops: Vec<KDrop>,
+    pub loc: Loc,
+}
+
+/// Parse-only rich pattern supporting nested union/struct/box patterns,
+/// literals (`Int`/`Bool`/`Char`), scalar `define-const` values, and `(or ...)`.
+/// Desugared by `elaborate.rs` into canonical `Match`/`If`/`Let`/`LetView`/`DestructStruct`.
+#[derive(Clone, Debug)]
+pub enum MatchPat {
+    Wild,
+    Ident {
+        raw: String,
+        bound: String,
+        variant: Option<(KRef, String)>,
+        const_ref: Option<KRef>,
+        loc: Loc,
+    },
+    Int(i128, Loc),
+    Bool(bool, Loc),
+    Char(u32, Loc),
+    Ctor {
+        name: String,
+        variant: Option<(KRef, String)>,
+        struct_ref: Option<KRef>,
+        args: Vec<MatchPat>,
+        loc: Loc,
+    },
+    Box(Box<MatchPat>, Loc),
+    Or(Vec<MatchPat>, Loc),
+}
+
+impl MatchPat {
+    pub fn collect_bound_vars(&self, out: &mut Vec<String>) {
+        match self {
+            MatchPat::Wild | MatchPat::Int(_, _) | MatchPat::Bool(_, _) | MatchPat::Char(_, _) => {}
+            MatchPat::Ident {
+                bound,
+                variant,
+                const_ref,
+                ..
+            } => {
+                if variant.is_none() && const_ref.is_none() && !out.iter().any(|v| v == bound) {
+                    out.push(bound.clone());
+                }
+            }
+            MatchPat::Ctor { args, .. } => {
+                for a in args {
+                    a.collect_bound_vars(out);
+                }
+            }
+            MatchPat::Box(inner, _) => inner.collect_bound_vars(out),
+            MatchPat::Or(alts, _) => {
+                if let Some(first) = alts.first() {
+                    first.collect_bound_vars(out);
+                }
+            }
+        }
+    }
+
+    pub fn collect_krefs(&self, out: &mut Vec<KRef>) {
+        match self {
+            MatchPat::Wild | MatchPat::Int(_, _) | MatchPat::Bool(_, _) | MatchPat::Char(_, _) => {}
+            MatchPat::Ident {
+                variant,
+                const_ref,
+                ..
+            } => {
+                if let Some((u, _)) = variant {
+                    out.push(*u);
+                }
+                if let Some(c) = const_ref {
+                    out.push(*c);
+                }
+            }
+            MatchPat::Ctor {
+                variant,
+                struct_ref,
+                args,
+                ..
+            } => {
+                if let Some((u, _)) = variant {
+                    out.push(*u);
+                }
+                if let Some(s) = struct_ref {
+                    out.push(*s);
+                }
+                for a in args {
+                    a.collect_krefs(out);
+                }
+            }
+            MatchPat::Box(inner, _) => inner.collect_krefs(out),
+            MatchPat::Or(alts, _) => {
+                for a in alts {
+                    a.collect_krefs(out);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RichMatchArm {
+    pub pat: MatchPat,
+    pub guard: Option<Expr>,
+    pub body: Expr,
     pub loc: Loc,
 }
 
@@ -1384,6 +1548,15 @@ pub enum ExprKind {
         msg: String,
         args: Vec<Expr>,
     },
+    /// Fallible / timed actor ask: evaluates `fallback` lazily if target is stopped
+    /// (or if optional `timeout` in nanoseconds expires).
+    ActorAskOr {
+        actor: Box<Expr>,
+        msg: String,
+        args: Vec<Expr>,
+        timeout: Option<Box<Expr>>,
+        fallback: Box<Expr>,
+    },
     /// Compile-time sizeof expression (folded in elaborate or deferred for generic/target-dep)
     SizeOf(Type),
     StaticRef {
@@ -1406,13 +1579,19 @@ pub enum ExprKind {
         body: Box<Expr>,
         drops: Vec<KDrop>,
     },
+    /// Parse-only rich `match` with nested/struct/box/literal/or patterns and `#:when` guards.
+    /// Desugared by `elaborate.rs` into canonical `Match`/`If`/`Let`/`LetView`/`DestructStruct`.
+    RichMatch {
+        target: Box<Expr>,
+        target_mode: Mode,
+        arms: Vec<RichMatchArm>,
+    },
     /// Parse-only `(let-else [#:ref|#:mut] ([pat expr]) else-expr body ...)`.
     /// Desugared by `elaborate.rs` into canonical `ExprKind::Match` after checking `else_br : Never`.
     LetElse {
         target: Box<Expr>,
         target_mode: Mode,
-        tag: String,
-        vars: Vec<String>,
+        pat: MatchPat,
         body: Box<Expr>,
         else_br: Box<Expr>,
     },

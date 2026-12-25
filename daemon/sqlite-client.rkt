@@ -133,6 +133,7 @@
          dsql-conn-install-authorizer!
          dsql-conn-begin!
          dsql-conn-commit!
+         dsql-conn-async-commit?
          dsql-conn-rollback!
          dsql-conn-errcode
          dsql-conn-errmsg
@@ -499,6 +500,7 @@
 (import-c (db_conn_sqlite3 [conn : (Ptr u8)]) -> (Ptr u8))
 (import-c (db_begin [conn : (Ptr u8)] [mode : i32]) -> i32)
 (import-c (db_commit [conn : (Ptr u8)]) -> i32)
+(import-c (db_conn_is_async_commit [conn : (Ptr u8)]) -> i32)
 (import-c (db_rollback [conn : (Ptr u8)]) -> i32)
 (import-c (db_errmsg [conn : (Ptr u8)]) -> (Ptr u8))
 (import-c (db_errcode [conn : (Ptr u8)]) -> i32)
@@ -1270,6 +1272,11 @@
   (unsafe
     (let ([p (field c ptr)])
       (if (ptr-null? p) DSQL_ERROR (db_commit p)))))
+
+(define-fn (dsql-conn-async-commit? [c : (Ref DSqlConn)]) -> bool
+  (unsafe
+    (let ([p (field c ptr)])
+      (and (not (ptr-null? p)) (!= (db_conn_is_async_commit p) 0)))))
 
 (define-fn (dsql-conn-rollback! [c : (Ref DSqlConn)]) -> i32
   (unsafe

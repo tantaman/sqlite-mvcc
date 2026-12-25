@@ -5,10 +5,11 @@
 ;; module constructs owners, and a read-only view cannot erase the NUL.
 ;; C callers passing an owner across the ABI must uphold that invariant
 ;; and use the Bedrock allocator. There is no adoption of borrowed pointers.
-(require bedrock/unsafe)
+(require bedrock/unsafe
+         bedrock/std/bytes)
 
 (provide CString cstring-null cstring-null? cstring-copy cstring-clone
-         cstring-len cstring-view)
+         cstring-eq? cstring-hash cstring-len cstring-view)
 
 (define-struct CString #:layout c #:drop cstring-drop #:send [ptr : (Ptr u8)])
 
@@ -56,3 +57,20 @@
   (if (cstring-null? s)
       (cstring-null)
       (let-view ([(src n) (cstring-view s)]) (cstring-copy src n))))
+
+(define-fn (cstring-eq? [a : (Ref CString)] [b : (Ref CString)]) -> bool
+  (let ([na? (cstring-null? a)]
+        [nb? (cstring-null? b)])
+    (if (!= na? nb?)
+        #f
+        (if na?
+            #t
+            (let-view ([(sa na) (cstring-view a)]
+                       [(sb nb) (cstring-view b)])
+              (bytes-eq? sa na sb nb))))))
+
+(define-fn (cstring-hash [s : (Ref CString)]) -> u64
+  (if (cstring-null? s)
+      0
+      (let-view ([(src n) (cstring-view s)])
+        (bytes-hash src n))))

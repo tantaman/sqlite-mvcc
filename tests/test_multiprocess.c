@@ -1044,8 +1044,34 @@ static void *sticky_idle_worker(void *arg) {
 }
 
 /* ============================================================================
- * Test 7: SHM 254-Slot Exhaustion Fail-Closed & Sticky TLS Slot Cap
+ * Test 7: Per-Process SHM Overflow (>254 tx), Cross-Process 254-Slot Fail-Closed & Sticky Cap
  * ============================================================================ */
+static void test7_shm_holder_child(const char *path, int max_pins, int report_fd, int stop_fd) {
+    sqlite3 *dbs[64];
+    int n_open = 0, n_pinned = 0;
+    if (max_pins > 64) max_pins = 64;
+    for (int i = 0; i < max_pins; i++) {
+        sqlite3 *db = NULL;
+        if (sqlite3_open(path, &db) != SQLITE_OK) break;
+        dbs[n_open++] = db;
+        sqlite3_busy_timeout(db, 0);
+        if (exec_sql(db, "BEGIN READONLY;") != SQLITE_OK) break;
+        n_pinned++;
+    }
+    ssize_t wr = write(report_fd, &n_pinned, sizeof(n_pinned));
+    (void)wr;
+    close(report_fd);
+    uint8_t b = 0;
+    ssize_t rd = read(stop_fd, &b, 1);
+    (void)rd;
+    close(stop_fd);
+    for (int i = 0; i < n_open; i++) {
+        (void)exec_sql(dbs[i], "ROLLBACK;");
+        sqlite3_close(dbs[i]);
+    }
+    _exit(0);
+}
+
 static int test7_shm_slot_exhaustion_and_sticky_cap(void) {
     int ok = 1;
     char path_a[256], path_b[256];
@@ -1054,10 +1080,9 @@ static int test7_shm_slot_exhaustion_and_sticky_cap(void) {
     unlink_db(path_a);
     unlink_db(path_b);
 
-    enum { SHM_MAX_SLOTS = 254 };
-    sqlite3 *holders[SHM_MAX_SLOTS];
-    memset(holders, 0, sizeof(holders));
-    int n_holders = 0;
+    enum { NUM_HOLDER_PROCS = 6, PINS_PER_PROC = 46 };
+    pid_t hpids[NUM_HOLDER_PROCS] = { -1, -1, -1, -1, -1, -1 };
+    int hstop[NUM_HOLDER_PROCS]   = { -1, -1, -1, -1, -1, -1 };
     sqlite3 *setup = NULL;
     sqlite3 *c255 = NULL;
     sqlite3 *dest_mem = NULL;
@@ -1080,7 +1105,7 @@ static int test7_shm_slot_exhaustion_and_sticky_cap(void) {
         }
         CHECK(exec_sql(setup, "COMMIT;") == SQLITE_OK, "Part A COMMIT failed");
 
-        enum { NUM_STICKY_THREADS = 80, NUM_CONC_TX = 180 };
+        enum { NUM_STICKY_THREADS = 80, NUM_CONC_TX = 400 };
         pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
         pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
         int ready_count = 0;
@@ -1119,9 +1144,9 @@ static int test7_shm_slot_exhaustion_and_sticky_cap(void) {
             }
         }
 
-        /* With sticky slots capped at 64, 180 concurrent explicit transactions
-         * (64 + 180 = 244 <= 254) must ALL succeed while all 80 threads stay idle.
-         * Without the cap, 80 + 180 = 260 > 254 would exhaust the SHM table. */
+        /* With sticky slots capped at 64 and per-process SHM overflow multiplexing
+         * onto a single anchor slot, 400 (>254!) concurrent explicit transactions
+         * in one process must ALL succeed while all 80 threads stay idle. */
         sqlite3 *conns[NUM_CONC_TX];
         memset(conns, 0, sizeof(conns));
         int opened = 0;
@@ -1179,15 +1204,42 @@ static int test7_shm_slot_exhaustion_and_sticky_cap(void) {
         setup = NULL;
     }
 
-    for (int i = 0; i < SHM_MAX_SLOTS; i++) {
-        CHECK(sqlite3_open(path_b, &holders[i]) == SQLITE_OK, "holder %d open failed", i);
-        n_holders++;
-        int rc = exec_sql(holders[i], "BEGIN READONLY;");
-        CHECK(rc == SQLITE_OK && sqlite3_get_autocommit(holders[i]) == 0,
-              "holder %d BEGIN READONLY failed (rc=%d: %s)", i, rc, sqlite3_errmsg(holders[i]));
-    }
-
+    /* Open c255 and db_conn BEFORE children saturate all 254 OS .shm slots so their
+     * catalog is loaded and we exercise every read/write/begin/backup fail-closed path. */
     CHECK(sqlite3_open(path_b, &c255) == SQLITE_OK, "c255 open failed");
+    CHECK(db_engine_open(path_b, SQLITE_OPEN_READWRITE, &deng) == DB_OK, "db_engine_open failed");
+    CHECK(db_conn_open(deng, NULL, &dconn) == DB_OK, "db_conn_open failed");
+
+    /* Fill all 254 OS .shm reader slots across 6 child processes (46 slots each, <64 soft cap)
+     * so the parent process observes genuine cross-process 254/254 table exhaustion! */
+    int hrep[NUM_HOLDER_PROCS] = { -1, -1, -1, -1, -1, -1 };
+    for (int i = 0; i < NUM_HOLDER_PROCS; i++) {
+        int rfd[2], sfd[2];
+        CHECK(pipe(rfd) == 0 && pipe(sfd) == 0, "Part B pipe failed");
+        pid_t pid = fork();
+        CHECK(pid >= 0, "Part B fork failed");
+        if (pid == 0) {
+            close(rfd[0]); close(sfd[1]);
+            for (int j = 0; j < i; j++) {
+                if (hrep[j] >= 0) close(hrep[j]);
+                if (hstop[j] >= 0) close(hstop[j]);
+            }
+            test7_shm_holder_child(path_b, PINS_PER_PROC, rfd[1], sfd[0]);
+        }
+        close(rfd[1]); close(sfd[0]);
+        hpids[i] = pid;
+        hrep[i]  = rfd[0];
+        hstop[i] = sfd[1];
+    }
+    int total_pinned = 0;
+    for (int i = 0; i < NUM_HOLDER_PROCS; i++) {
+        int np = 0;
+        ssize_t got = read(hrep[i], &np, sizeof(np));
+        close(hrep[i]);
+        hrep[i] = -1;
+        if (got == (ssize_t)sizeof(np)) total_pinned += np;
+    }
+    CHECK(total_pinned == 254, "expected 254 cross-process pinned SHM slots, got %d", total_pinned);
 
     /* 1. Explicit BEGIN READONLY / BEGIN / SAVEPOINT must return SQLITE_BUSY and stay autocommit. */
     CHECK(exec_sql(c255, "BEGIN READONLY;") == SQLITE_BUSY && sqlite3_get_autocommit(c255) == 1,
@@ -1245,8 +1297,6 @@ static int test7_shm_slot_exhaustion_and_sticky_cap(void) {
     }
 
     /* 7. Concurrency-first db_* API (`db_begin`). */
-    CHECK(db_engine_open(path_b, SQLITE_OPEN_READWRITE, &deng) == DB_OK, "db_engine_open failed");
-    CHECK(db_conn_open(deng, NULL, &dconn) == DB_OK, "db_conn_open failed");
     {
         int rc = db_begin(dconn, DB_READ_ONLY);
         CHECK(rc == SQLITE_BUSY, "db_begin must fail closed with SQLITE_BUSY, got %d", rc);
@@ -1261,8 +1311,18 @@ static int test7_shm_slot_exhaustion_and_sticky_cap(void) {
               (void *)bk, sqlite3_errcode(dest_mem));
     }
 
-    /* --- Part C: Free 1 slot -> c255 immediately recovers across read & write paths --- */
-    CHECK(exec_sql(holders[0], "ROLLBACK;") == SQLITE_OK, "holder[0] ROLLBACK failed");
+    /* --- Part C: Release 1 child process's slots -> c255 immediately recovers across read & write paths --- */
+    {
+        uint8_t b = 1;
+        ssize_t wr = write(hstop[0], &b, 1);
+        (void)wr;
+        close(hstop[0]);
+        hstop[0] = -1;
+        if (hpids[0] > 0) {
+            (void)waitpid(hpids[0], NULL, 0);
+            hpids[0] = -1;
+        }
+    }
 
     {
         int64_t v = 0;
@@ -1289,9 +1349,9 @@ static int test7_shm_slot_exhaustion_and_sticky_cap(void) {
               "recovery read-back of row 999 failed (v=%" PRId64 ")", v);
     }
 
-    printf("  [PASS] Test 7: SHM 254-Slot Exhaustion Fail-Closed (80 idle threads + 180 tx OK; "
-           "254/254 -> #255 SQLITE_BUSY across BEGIN/point/range/idx-cnt/min-max/INSERT/db_begin/backup; "
-           "free 1 -> immediate recovery)\n");
+    printf("  [PASS] Test 7: SHM Per-Process Overflow + 254-Slot Fail-Closed (80 idle threads + 400 in-proc tx OK; "
+           "6-proc 254/254 -> #255 SQLITE_BUSY across BEGIN/point/range/idx-cnt/min-max/INSERT/db_begin/backup; "
+           "release -> immediate recovery)\n");
 
 cleanup:
     if (st) sqlite3_finalize(st);
@@ -1300,10 +1360,17 @@ cleanup:
     if (dconn) db_conn_close(dconn);
     if (deng) db_engine_close(deng);
     if (c255) sqlite3_close(c255);
-    for (int i = 0; i < n_holders; i++) {
-        if (holders[i]) {
-            (void)exec_sql(holders[i], "ROLLBACK;");
-            sqlite3_close(holders[i]);
+    for (int i = 0; i < NUM_HOLDER_PROCS; i++) {
+        if (hstop[i] >= 0) {
+            uint8_t b = 1;
+            ssize_t wr = write(hstop[i], &b, 1);
+            (void)wr;
+            close(hstop[i]);
+            hstop[i] = -1;
+        }
+        if (hpids[i] > 0) {
+            (void)waitpid(hpids[i], NULL, 0);
+            hpids[i] = -1;
         }
     }
     db_engine_reclaim_epoch();

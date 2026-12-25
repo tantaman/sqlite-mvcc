@@ -424,19 +424,23 @@
                     0)))))
         0)))
 
+;; Return 1 if rows are ordered with matching width, 0 if unordered or
+;; mismatched width, and -1 if interrupted.
 (define-fn (ordered-rows? [rows : (Ref (Vec SqlResultRow))]
-                          [cols : (Ref (Slice SqlResultColumn width))] [width : u64]) -> bool
+                          [cols : (Ref (Slice SqlResultColumn width))] [width : u64]) -> i32
   #:effects (SqlCheckInterrupt)
   (let-view ([(xs n) (vec-slice rows)])
     (loop ([i : u64 0])
       (time-slice-tick!)
       (when (and (= (bitand i 63) 0) (perform SqlCheckInterrupt))
-        (return #f))
-      (or (>= i n)
-          (and (let-view ([row (slice-at xs i)])
-                 (with-view ([vs row -> values]) (= (boxed-slice-len vs) width)))
-               (or (= i 0) (<= (compare-rows rows (- i 1) rows i cols width) 0))
-               (recur (+ i 1)))))))
+        (return -1))
+      (cond
+        [(>= i n) 1]
+        [(and (let-view ([row (slice-at xs i)])
+                (with-view ([vs row -> values]) (= (boxed-slice-len vs) width)))
+              (or (= i 0) (<= (compare-rows rows (- i 1) rows i cols width) 0)))
+         (recur (+ i 1))]
+        [else 0]))))
 
 (define-fn (merge-rows! [left : (Mut (Vec SqlResultRow))] [right : (Ref (Vec SqlResultRow))]
                         [cols : (Ref (Slice SqlResultColumn width))] [width : u64] [keep-found : bool]) -> bool
@@ -481,23 +485,27 @@
           (begin (drop-rows-from! left w) #t)))))
 
 ;; Return 1 for an ordered merge, 0 for a hash filter and -1 for invalid
-;; row shapes. The caller can omit a redundant ascending positional sort.
+;; row shapes or interrupt. The caller can omit a redundant ascending positional sort.
 (define-fn (sql-results-filter! [dst : (Mut SqlResultRows)] [src : (Ref SqlResultRows)]
                                 [cols : (Ref (Slice SqlResultColumn width))] [width : u64]
                                 [keep-found : bool]) -> i32
   #:effects (SqlCollate SqlCheckInterrupt)
   (with-view #:mut ([left dst -> rows])
     (with-view ([right src -> rows])
-      (cond
-        [(and (loop ([i : u64 0])
-                (or (>= i width)
-                    (and (let-view ([col (slice-at cols i)]) (<= (field col collation) 2))
-                         (recur (+ i 1)))))
-              (ordered-rows? left cols width)
-              (ordered-rows? right cols width))
-         (if (merge-rows! left right cols width keep-found) 1 -1)]
-        [(hash-filter! left right cols width keep-found)
-         (let ([empty (sql-order-new 0 0)])
-           (if (or (<= (vec-len left) 1)
-                   (distinct-rows! left cols width #f empty #f)) 0 -1))]
-        [else -1]))))
+      (let ([builtin-coll
+             (loop ([i : u64 0])
+               (or (>= i width)
+                   (and (let-view ([col (slice-at cols i)]) (<= (field col collation) 2))
+                        (recur (+ i 1)))))])
+        (let ([ord (if builtin-coll
+                       (let ([lo (ordered-rows? left cols width)])
+                         (if (= lo 1) (ordered-rows? right cols width) lo))
+                       0)])
+          (cond
+            [(< ord 0) -1]
+            [(= ord 1) (if (merge-rows! left right cols width keep-found) 1 -1)]
+            [(hash-filter! left right cols width keep-found)
+             (let ([empty (sql-order-new 0 0)])
+               (if (or (<= (vec-len left) 1)
+                       (distinct-rows! left cols width #f empty #f)) 0 -1))]
+            [else -1]))))))

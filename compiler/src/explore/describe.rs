@@ -62,6 +62,10 @@ pub fn signature(index: &Index, id: DefId) -> String {
     let from = |i: usize| list.kids.get(i).map_or(def.to, Node::first_tok);
     match def.kind {
         Kind::Field | Kind::Variant | Kind::Generated => whole,
+        Kind::Fn if matches!(f.head(list), Some("define-struct" | "define-union")) => {
+            let ty_name = list.kids.get(1).and_then(|k| f.sym(k)).unwrap_or("");
+            format!("(#:derive {} for {})", f.text(def.name_tok), ty_name)
+        }
         Kind::Fn | Kind::View | Kind::ExportC | Kind::ImportC | Kind::Message | Kind::Test => {
             f.flat(from(1), header_end(f, &list.kids))
         }

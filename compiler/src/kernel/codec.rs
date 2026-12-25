@@ -354,8 +354,8 @@ codec_struct! {
     IxField { root, fields, width, signed }
     FnAttrs { inline, cold, no_suspend, target, cc }
     ImportCAttrs { nounwind, readonly, pure, alloc }
-    DStruct { name, forall, layout, drop_fn, linear, invariant, fields, send, static_zero, align, loc }
-    DUnion { name, forall, variants, loc }
+    DStruct { name, forall, layout, drop_fn, linear, invariant, fields, send, static_zero, align, derives, loc }
+    DUnion { name, forall, variants, derives, loc }
     DEffect { name, kind, is_taint, params, ret_ty, requires, loc }
     DConst { name, ty, init, loc }
     DGlobal { name, scope, ty, init, loc }
@@ -363,7 +363,7 @@ codec_struct! {
         name, cc, cc_explicit, entries, params, ret_ty, requires, ensures, effects, target, loc,
     }
     DFn {
-        name, forall, send_tyvars, linear_tyvars, regions, ghosts, params, ret_ty, borrow_from, requires, ensures, effects, body, loc, attrs,
+        name, forall, send_tyvars, linear_tyvars, regions, ghosts, params, ret_ty, borrow_from, requires, ensures, effects, body, loc, attrs, derived_for,
     }
     DExportC { name, params, ret_ty, body, loc, attrs }
     DImportC { name, c_name, params, ret_ty, effects, loc, attrs }
@@ -383,6 +383,7 @@ codec_struct! {
     KDrop { var_name, ty, loc }
     LetBinding { name, mode, ty_ann, init }
     MatchArm { tag, vars, var_modes, var_types, body, drops, loc }
+    RichMatchArm { pat, guard, body, loc }
     SwitchArm { keys, body, loc }
     HandleClause { eff_ref, vars, body, captures, loc }
     Expr { kind, ty, loc }
@@ -395,9 +396,21 @@ codec_struct! {
 }
 
 codec_enum! {
+    DeriveKind { 0 Clone, 1 Eq, 2 Hash }
+    DerivedTarget { 0 Struct(r), 1 Union(r) }
     DefRef {
         0 Struct(r), 1 Union(r), 2 Variant(r, tag), 3 Effect(r), 4 Const(r),
         5 Global(r), 6 DispatchTable(r), 7 Fn(r), 8 Actor(r), 9 Local(name),
+    }
+    MatchPat {
+        0 Wild,
+        1 Ident { raw, bound, variant, const_ref, loc },
+        2 Int(v, loc),
+        3 Bool(b, loc),
+        4 Char(c, loc),
+        5 Ctor { name, variant, struct_ref, args, loc },
+        6 Box(inner, loc),
+        7 Or(alts, loc),
     }
     Pattern {
         0 Wildcard, 1 Literal(s), 2 Var(s), 3 Keyword(k), 4 Int(v), 5 Float(v),
@@ -494,9 +507,11 @@ codec_enum! {
         47 StaticRef { global_ref },
         48 TlsGet { global_ref },
         49 TlsSet { global_ref, val },
-        50 LetElse { target, target_mode, tag, vars, body, else_br },
+        50 LetElse { target, target_mode, pat, body, else_br },
         51 Try(e),
         52 TryOr { expr, eff_ref },
+        53 RichMatch { target, target_mode, arms },
         55 DestructStruct { struct_ref, type_args, fields, field_types, target, body, drops },
+        56 ActorAskOr { actor, msg, args, timeout, fallback },
     }
 }

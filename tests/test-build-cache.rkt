@@ -70,13 +70,16 @@
           (file-or-directory-modify-seconds f t)))
 
       ;; Multi-module program (>50 fns so multi-CGU partitioning activates):
+      ;; A function that another CGU may inline is compiled into that CGU as well, and
+      ;; one with a single caller is inlined up to a larger size. So `a-sum` is marked
+      ;; `#:inline never`, and `a-copied` is one that entry.rkt gets a copy of.
       ;;   - mod_a.rkt: 30 fns + #:inline always helper + multi-abort handler + Shared/epoch-retire (c-fn-ptr!)
       ;;   - mod_b.rkt: 30 fns + closure specialization
       ;;   - entry.rkt: exports calling both mod_a and mod_b
-      (define (mod-a-src [bias 10] [extra-abort? #f])
+      (define (mod-a-src [bias 10] [extra-abort? #f] [copied 5])
         (string-append
          "#lang bedrock\n"
-         "(provide hot-mix a-sum a-multi-abort a-retire-shared"
+         "(provide hot-mix a-sum a-copied a-multi-abort a-retire-shared"
          (if extra-abort? " a-extra-abort" "")
          ")\n\n"
          "(define-effect ErrA #:abort)\n"
@@ -85,7 +88,8 @@
          "(define-struct Payload #:layout c [v : u64] [inner : (Box u64)])\n\n"
          "(define-fn (hot-mix [x : u64]) -> u64 #:inline always (bitxor (+ x 7) 3))\n\n"
          (make-helper-fns "fa" 28 1) "\n\n"
-         (format "(define-fn (a-sum [x : u64]) -> u64 (+ ~a ~a))\n\n" bias (make-helper-sum "fa" 28 "x"))
+         (format "(define-fn (a-sum [x : u64]) -> u64 #:inline never (+ ~a ~a))\n\n" bias (make-helper-sum "fa" 28 "x"))
+         (format "(define-fn (a-copied [x : u64]) -> u64 (* x ~a))\n\n" copied)
          "(define-fn (a-may-fail [k : u64]) -> u64 #:effects (ErrA ErrB)\n"
          "  (cond [(= k 1) (perform ErrA)]\n"
          "        [(= k 2) (perform ErrB)]\n"
@@ -117,10 +121,11 @@
         (string-append
          "#lang bedrock\n"
          "(require \"mod_a.rkt\" \"mod_b.rkt\")\n"
-         "(provide run_a run_b run_abort run_retire)\n\n"
+         "(provide run_a run_b run_copied run_abort run_retire)\n\n"
          "(export-c (run_a [x : u64]) -> u64 (a-sum x))\n"
          "(export-c (run_b [x : u64]) -> u64\n"
          "  (+ (b-sum x) (b-apply x (lambda ([v : u64]) (+ v 5)))))\n"
+         "(export-c (run_copied [x : u64]) -> u64 (a-copied x))\n"
          "(export-c (run_abort [k : u64]) -> u64\n"
          (if use-extra?
              "  (+ (a-multi-abort k) (a-extra-abort k)))\n"
@@ -197,10 +202,20 @@
       (check-equal "rebuilt binary reflects mod_a edit (+990)" (call-u64 lib3 "run_a" 5) (+ base-a 990))
       (check-equal "untouched mod_b result unchanged" (call-u64 lib3 "run_b" 5) base-b)
 
+      ;; An edit to a function that entry.rkt holds a copy of must reach that copy too.
+      (backdate-all!)
+      (write-mod! "mod_a.rkt" (mod-a-src 1000 #f 7))
+      (define so-3b (build-path tmp (format "app3b.~a" shlib-ext)))
+      (define res3b (build-bedrock-program entry-p #:output so-3b #:shared-lib? #t))
+      (check-equal "edit of a function that entry inlines recompiles mod_a and entry only"
+                   (hash-ref (hash-ref res3b 'profile) 'obj-cache-misses) 2)
+      (check-equal "entry's copy of the function is up to date"
+                   (call-u64 (ffi-lib so-3b) "run_copied" 6) 42)
+
       (printf "\n=== 3. Adding New Abort Effect Keeps Unrelated CGUs Cached ===\n")
       (backdate-all!)
       ;; Adding ErrExtra + a-extra-abort in mod_a + entry should NOT invalidate mod_b or synth-drops or runtime!
-      (write-mod! "mod_a.rkt" (mod-a-src 1000 #t))
+      (write-mod! "mod_a.rkt" (mod-a-src 1000 #t 7))
       (write-mod! "entry.rkt" (entry-src #t))
       (define so-4 (build-path tmp (format "app4.~a" shlib-ext)))
       (define res4 (build-bedrock-program entry-p #:output so-4 #:shared-lib? #t))

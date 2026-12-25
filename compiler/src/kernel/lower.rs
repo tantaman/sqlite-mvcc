@@ -724,7 +724,18 @@ fn rt_c_import(name: &str) -> Option<CoreImport> {
         "bedrock_epoch_reclaim" => (Vec::new(), CoreType::Void),
         "bedrock_suspend_yield" => (Vec::new(), CoreType::Void),
         "bedrock_fiber_park" => (vec![p("token", CoreType::I64)], CoreType::I64),
-        "bedrock_actor_init" => (vec![p("hdr", CoreType::Ptr), p("self", CoreType::Ptr)], CoreType::Void),
+        "bedrock_actor_init" => (
+            vec![
+                p("hdr", CoreType::Ptr),
+                p("self", CoreType::Ptr),
+                p("drop_fn", CoreType::Ptr),
+            ],
+            CoreType::Void,
+        ),
+        "bedrock_actor_retain" => (vec![p("hdr", CoreType::Ptr)], CoreType::Void),
+        "bedrock_actor_release" => (vec![p("hdr", CoreType::Ptr)], CoreType::Void),
+        "bedrock_actor_stop" => (vec![p("hdr", CoreType::Ptr)], CoreType::Void),
+        "bedrock_actor_is_stopped" => (vec![p("hdr", CoreType::Ptr)], CoreType::I32),
         "bedrock_actor_msg_new" => (vec![p("size", CoreType::I64), p("align", CoreType::I64)], CoreType::Ptr),
         "bedrock_actor_post" => (
             vec![
@@ -734,8 +745,24 @@ fn rt_c_import(name: &str) -> Option<CoreImport> {
             ],
             CoreType::Void,
         ),
-        "bedrock_actor_enter" => (vec![p("hdr", CoreType::Ptr)], CoreType::Void),
-        "bedrock_actor_exit" => (vec![p("hdr", CoreType::Ptr)], CoreType::Void),
+        "bedrock_actor_ask" => (
+            vec![
+                p("hdr", CoreType::Ptr),
+                p("deliver", CoreType::Ptr),
+                p("env", CoreType::Ptr),
+                p("reply_buf", CoreType::Ptr),
+                p("reply_sz", CoreType::I64),
+                p("reply_al", CoreType::I64),
+                p("reply_drop", CoreType::Ptr),
+                p("timeout_ns", CoreType::I64),
+                p("allow_fail", CoreType::I32),
+            ],
+            CoreType::I32,
+        ),
+        "bedrock_actor_drain" => (Vec::new(), CoreType::Void),
+        "bedrock_actor_set_workers" => (vec![p("n", CoreType::I64)], CoreType::Void),
+        "bedrock_actor_sim_begin" => (vec![p("seed", CoreType::I64)], CoreType::Void),
+        "bedrock_actor_sim_end" => (Vec::new(), CoreType::Void),
         "bedrock_cpu_features" => (Vec::new(), CoreType::I64),
         _ => return None,
     };
@@ -889,6 +916,16 @@ fn collect_all_aborts_in_expr(e: &Expr, out: &mut Vec<KRef>) {
                 collect_all_aborts_in_expr(a, out);
             }
         }
+        ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+            collect_all_aborts_in_expr(actor, out);
+            for a in args {
+                collect_all_aborts_in_expr(a, out);
+            }
+            if let Some(t) = timeout {
+                collect_all_aborts_in_expr(t, out);
+            }
+            collect_all_aborts_in_expr(fallback, out);
+        }
         ExprKind::Var { .. }
         | ExprKind::Int(_)
         | ExprKind::Float(_)
@@ -896,7 +933,7 @@ fn collect_all_aborts_in_expr(e: &Expr, out: &mut Vec<KRef>) {
         | ExprKind::Unit
         | ExprKind::Assert(_)
         | ExprKind::SizeOf(_) | ExprKind::StructMakeNamed { .. }
-        | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
+        | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
         | ExprKind::StaticRef { .. } | ExprKind::TlsGet { .. } | ExprKind::CfnRef { .. } => {}
         ExprKind::TlsSet { val, .. } => collect_all_aborts_in_expr(val, out),
     }
@@ -1142,6 +1179,16 @@ fn find_addr_taken_vars(
                     walk(a, fn_abi_map, import_c_map, dt_map, taken);
                 }
             }
+            ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+                walk(actor, fn_abi_map, import_c_map, dt_map, taken);
+                for a in args {
+                    walk(a, fn_abi_map, import_c_map, dt_map, taken);
+                }
+                if let Some(t) = timeout {
+                    walk(t, fn_abi_map, import_c_map, dt_map, taken);
+                }
+                walk(fallback, fn_abi_map, import_c_map, dt_map, taken);
+            }
             ExprKind::Var { .. }
             | ExprKind::Int(_)
             | ExprKind::Float(_)
@@ -1149,7 +1196,7 @@ fn find_addr_taken_vars(
             | ExprKind::Unit
             | ExprKind::Assert(_)
             | ExprKind::SizeOf(_) | ExprKind::StructMakeNamed { .. }
-            | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
+            | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
             | ExprKind::StaticRef { .. } | ExprKind::TlsGet { .. } | ExprKind::CfnRef { .. } => {}
             ExprKind::TlsSet { val, .. } => walk(val, fn_abi_map, import_c_map, dt_map, taken),
         }
@@ -1183,7 +1230,7 @@ fn expr_contains_unsafe(e: &Expr) -> bool {
         | ExprKind::Unit
         | ExprKind::Assert(_)
         | ExprKind::SizeOf(_) | ExprKind::StructMakeNamed { .. }
-        | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
+        | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
         | ExprKind::StaticRef { .. } | ExprKind::TlsGet { .. } | ExprKind::CfnRef { .. } => false,
         ExprKind::TlsSet { val, .. } => expr_contains_unsafe(val),
         ExprKind::Let { bindings, body, .. } | ExprKind::Loop { bindings, body, .. } => {
@@ -1269,6 +1316,12 @@ fn expr_contains_unsafe(e: &Expr) -> bool {
         ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
             expr_contains_unsafe(actor) || args.iter().any(expr_contains_unsafe)
         }
+        ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+            expr_contains_unsafe(actor)
+                || args.iter().any(expr_contains_unsafe)
+                || timeout.as_deref().map_or(false, expr_contains_unsafe)
+                || expr_contains_unsafe(fallback)
+        }
         ExprKind::Lambda { .. } => true,
     }
 }
@@ -1294,7 +1347,7 @@ fn scan_expr_calls(
             | ExprKind::Unit
             | ExprKind::Assert(_)
             | ExprKind::SizeOf(_) | ExprKind::StructMakeNamed { .. }
-            | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
+            | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
             | ExprKind::StaticRef { .. } | ExprKind::TlsGet { .. } | ExprKind::CfnRef { .. } => {}
             ExprKind::TlsSet { val, .. } => walk(val, import_c_map, callees, hits_extern),
             ExprKind::Call { callee, args, .. } => {
@@ -1327,6 +1380,17 @@ fn scan_expr_calls(
                 for a in args {
                     walk(a, import_c_map, callees, hits_extern);
                 }
+            }
+            ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+                *hits_extern = true;
+                walk(actor, import_c_map, callees, hits_extern);
+                for a in args {
+                    walk(a, import_c_map, callees, hits_extern);
+                }
+                if let Some(t) = timeout {
+                    walk(t, import_c_map, callees, hits_extern);
+                }
+                walk(fallback, import_c_map, callees, hits_extern);
             }
             ExprKind::Let { bindings, body, .. } | ExprKind::Loop { bindings, body, .. } => {
                 for b in bindings {
@@ -1638,6 +1702,16 @@ fn compute_ref_may_mutate_fns(
                     scan(a, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
                 }
             }
+            ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+                scan(actor, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
+                for a in args {
+                    scan(a, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
+                }
+                if let Some(t) = timeout {
+                    scan(t, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
+                }
+                scan(fallback, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
+            }
             ExprKind::Var { .. }
             | ExprKind::Int(_)
             | ExprKind::Float(_)
@@ -1645,7 +1719,7 @@ fn compute_ref_may_mutate_fns(
             | ExprKind::Unit
             | ExprKind::Assert(_)
             | ExprKind::SizeOf(_) | ExprKind::StructMakeNamed { .. }
-            | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
+            | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
             | ExprKind::StaticRef { .. } | ExprKind::TlsGet { .. } | ExprKind::CfnRef { .. } => {}
             ExprKind::TlsSet { val, .. } => {
                 *saw_write_or_ffi = true;
@@ -1740,6 +1814,7 @@ fn canonicalize_ty(
         Type::MaybeUninit(e) => Type::MaybeUninit(Box::new(canonicalize_ty(e, structs, unions))),
         Type::Ref(e) => Type::Ref(Box::new(canonicalize_ty(e, structs, unions))),
         Type::Mut(e) => Type::Mut(Box::new(canonicalize_ty(e, structs, unions))),
+        Type::Actor(r) => Type::Actor(canonical_struct_ref(r, structs)),
         _ => ty.clone(),
     }
 }
@@ -2026,6 +2101,16 @@ fn compute_packed_inner_types(sp: &SpecProg, layout: &LayoutEnv<'_>) -> HashSet<
                         scan_expr(a, sp, layout, scanned, seen);
                     }
                 }
+                ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+                    scan_expr(actor, sp, layout, scanned, seen);
+                    for a in args {
+                        scan_expr(a, sp, layout, scanned, seen);
+                    }
+                    if let Some(t) = timeout {
+                        scan_expr(t, sp, layout, scanned, seen);
+                    }
+                    scan_expr(fallback, sp, layout, scanned, seen);
+                }
                 ExprKind::Var { .. }
                 | ExprKind::Int(_)
                 | ExprKind::Float(_)
@@ -2033,7 +2118,7 @@ fn compute_packed_inner_types(sp: &SpecProg, layout: &LayoutEnv<'_>) -> HashSet<
                 | ExprKind::Unit
                 | ExprKind::Assert(_)
                 | ExprKind::SizeOf(_) | ExprKind::StructMakeNamed { .. }
-                | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
+                | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
                 | ExprKind::StaticRef { .. } | ExprKind::TlsGet { .. } | ExprKind::CfnRef { .. } => {}
                 ExprKind::TlsSet { val, .. } => scan_expr(val, sp, layout, scanned, seen),
             }
@@ -2364,6 +2449,12 @@ fn expr_accesses_any_field(e: &Expr, var_name: &str, top_fields: &HashSet<String
         ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
             expr_accesses_any_field(actor, var_name, top_fields)
                 || args.iter().any(|a| expr_accesses_any_field(a, var_name, top_fields))
+        }
+        ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+            expr_accesses_any_field(actor, var_name, top_fields)
+                || args.iter().any(|a| expr_accesses_any_field(a, var_name, top_fields))
+                || timeout.as_deref().map_or(false, |t| expr_accesses_any_field(t, var_name, top_fields))
+                || expr_accesses_any_field(fallback, var_name, top_fields)
         }
         ExprKind::Dispatch { index, args, .. } => {
             expr_accesses_any_field(index, var_name, top_fields)
@@ -2778,7 +2869,7 @@ impl<'a> LowerCtx<'a> {
                 | ExprKind::Unit
                 | ExprKind::Assert(_)
                 | ExprKind::SizeOf(_) | ExprKind::StructMakeNamed { .. }
-                | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
+                | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
                 | ExprKind::StaticRef { .. } | ExprKind::TlsGet { .. } | ExprKind::CfnRef { .. } => true,
                 ExprKind::TlsSet { val, .. } => walk(ctx, val, handled, in_loop, loop_labels),
                 ExprKind::Return(_) => false,
@@ -2953,6 +3044,16 @@ impl<'a> LowerCtx<'a> {
                             .iter()
                             .all(|a| walk(ctx, a, handled, in_loop, loop_labels))
                 }
+                ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+                    walk(ctx, actor, handled, in_loop, loop_labels)
+                        && args
+                            .iter()
+                            .all(|a| walk(ctx, a, handled, in_loop, loop_labels))
+                        && timeout
+                            .as_deref()
+                            .map_or(true, |t| walk(ctx, t, handled, in_loop, loop_labels))
+                        && walk(ctx, fallback, handled, in_loop, loop_labels)
+                }
                 ExprKind::Lambda { .. } => false,
             }
         }
@@ -3015,7 +3116,14 @@ impl<'a> LowerCtx<'a> {
 // Native Actors, Drop Synthesis, Byte-Swap, Equality, Predicates, & Facts
 // ============================================================================
 
-const ACTOR_HDR_BYTES: usize = 64;
+const ACTOR_HDR_BYTES: usize = 512;
+
+fn unwrap_actor_ref(ty: &Type) -> Option<&KRef> {
+    match unwrap_borrow_ty(ty) {
+        Type::Actor(r) => Some(r),
+        _ => None,
+    }
+}
 
 impl<'a> LowerCtx<'a> {
     // ------------------------------------------------------------------------
@@ -3076,6 +3184,99 @@ impl<'a> LowerCtx<'a> {
         Ok((offs, off, al))
     }
 
+    /// Synthesize/reuse a `CoreFn` destructor for `(Actor aref)`:
+    /// drops all resource fields in reverse declaration order and frees the actor allocation.
+    /// Returns `None` if no fields need dropping (runtime falls back to `bedrock_free(self)`).
+    fn get_or_make_actor_drop(&mut self, aref: &KRef) -> Result<Option<String>, String> {
+        self.need_rt("bedrock_free");
+        let decl = self.layout().resolve_struct(aref)?.clone();
+        let sinfo = self.layout().struct_layout(aref, &[])?;
+        let any_drop = decl.fields.iter().any(|f| {
+            sinfo
+                .field_types
+                .get(&f.name)
+                .map_or(false, |fty| self.layout().needs_drop(fty))
+        });
+        if !any_drop {
+            return Ok(None);
+        }
+        let aref_cl = aref.clone();
+        let hname = self.get_or_make_synth_drop(&Type::Actor(aref.clone()), move |ctx, p_atom| {
+            let dloc = Loc::unknown();
+            let decl = ctx.layout().resolve_struct(&aref_cl)?.clone();
+            let sinfo = ctx.layout().struct_layout(&aref_cl, &[])?;
+            let mut exprs = Vec::new();
+            for f in decl.fields.iter().rev() {
+                let fty = sinfo.field_types[&f.name].clone();
+                if !ctx.layout().needs_drop(&fty) {
+                    continue;
+                }
+                let foff = sinfo.field_offsets[&f.name];
+                let faddr = inbounds_off(p_atom.clone(), foff, dloc.clone());
+                let fd = if fty.is_aggregate() {
+                    ctx.emit_drop_value(faddr, &fty, dloc.clone(), None)?
+                } else {
+                    let fv = ctx.fresh_tmp("af_drop");
+                    let cty = type_to_core_scalar(&fty)?;
+                    let fal = ctx.layout().type_align(&fty)?.max(1);
+                    let d_fv =
+                        ctx.emit_drop_value(var_atom(&fv, cty), &fty, dloc.clone(), None)?;
+                    CoreExpr::Let {
+                        name: fv,
+                        ty: cty,
+                        rhs: Box::new(CoreExpr::Load {
+                            ty: cty,
+                            addr: Box::new(faddr),
+                            align: fal,
+                            loc: dloc.clone(),
+                        }),
+                        body: Box::new(d_fv),
+                        loc: dloc.clone(),
+                    }
+                };
+                exprs.push(fd);
+            }
+            exprs.push(CoreExpr::CallC {
+                fn_name: "bedrock_free".to_string(),
+                args: vec![p_atom],
+                ret_type: CoreType::Void,
+                loc: dloc.clone(),
+            });
+            Ok(c_seq(exprs, dloc))
+        })?;
+        Ok(Some(hname))
+    }
+
+    /// Synthesize/reuse a `CoreFn` destructor for an orphaned timed-ask reply slot
+    /// holding a value of type `ty` at `__drop_ptr`.
+    fn get_or_make_reply_drop(&mut self, ty: &Type) -> Result<String, String> {
+        let key_ty = Type::Ptr(Box::new(ty.clone()));
+        let rty = ty.clone();
+        self.get_or_make_synth_drop(&key_ty, move |ctx, p_atom| {
+            let dloc = Loc::unknown();
+            if rty.is_aggregate() {
+                ctx.emit_drop_value(p_atom, &rty, dloc, None)
+            } else {
+                let rv = ctx.fresh_tmp("rep_drop");
+                let cty = type_to_core_scalar(&rty)?;
+                let ral = ctx.layout().type_align(&rty)?.max(1);
+                let d_rv = ctx.emit_drop_value(var_atom(&rv, cty), &rty, dloc.clone(), None)?;
+                Ok(CoreExpr::Let {
+                    name: rv,
+                    ty: cty,
+                    rhs: Box::new(CoreExpr::Load {
+                        ty: cty,
+                        addr: Box::new(p_atom),
+                        align: ral,
+                        loc: dloc.clone(),
+                    }),
+                    body: Box::new(d_rv),
+                    loc: dloc,
+                })
+            }
+        })
+    }
+
     fn get_or_make_deliver(
         &mut self,
         hname: &str,
@@ -3092,7 +3293,10 @@ impl<'a> LowerCtx<'a> {
         let saved_tmp = std::mem::replace(&mut self.tmp_counter, 0);
         let saved_res = std::mem::replace(
             &mut self.reserved_names,
-            ["__actor", "__env"].into_iter().map(String::from).collect(),
+            ["__actor", "__env", "__reply_out", "__run"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
         );
         let saved_fn = std::mem::replace(&mut self.cur_fn_name, String::new());
 
@@ -3105,6 +3309,8 @@ impl<'a> LowerCtx<'a> {
             let (offs, _sz, _al) = self.msg_env_layout(mparams)?;
             let self_atom = var_atom("__actor", CoreType::Ptr);
             let env_atom = var_atom("__env", CoreType::Ptr);
+            let reply_out_atom = var_atom("__reply_out", CoreType::Ptr);
+            let run_atom = var_atom("__run", CoreType::I32);
             let rty = cabi.ret_type.clone();
 
             let mut arg_atoms: Vec<CoreExpr> = Vec::with_capacity(mparams.len());
@@ -3137,23 +3343,52 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
+            // Build the `run == 0` branch: drop every resource argument unpacked from `__env`.
+            let mut arg_drops = Vec::new();
+            for (p, aa) in mparams.iter().zip(arg_atoms.iter()).rev() {
+                if self.layout().needs_drop(&p.ty) {
+                    arg_drops.push(self.emit_drop_value(aa.clone(), &p.ty, loc.clone(), None)?);
+                }
+            }
+            let drop_args_br = if arg_drops.is_empty() {
+                empty_begin(loc.clone())
+            } else {
+                c_seq(arg_drops, loc.clone())
+            };
+
             let mut call_args = Vec::with_capacity(1 + arg_atoms.len());
             call_args.push(self_atom);
             call_args.extend(arg_atoms);
 
             let is_res = self.layout().needs_drop(&rty);
-            let inner = if cabi.sret {
+            let has_reply_cond = CoreExpr::BinOp {
+                op: CoreBinOp::Ne,
+                ty: CoreType::Ptr,
+                lhs: Box::new(reply_out_atom.clone()),
+                rhs: Box::new(CoreExpr::Atom(CoreAtom::Null)),
+                loc: loc.clone(),
+            };
+            let run_br = if cabi.sret {
+                let mut direct_args = call_args.clone();
+                direct_args.push(reply_out_atom.clone());
+                let direct_call = CoreExpr::Call {
+                    fn_name: hname.to_string(),
+                    args: direct_args,
+                    ret_types: Vec::new(),
+                    musttail: false,
+                    loc: loc.clone(),
+                };
                 let sl = self.fresh_tmp("dsret");
                 let rsz = self.layout().type_size(&rty)?.max(1);
                 let ral = self.layout().type_align(&rty)?.max(1);
-                let mut full = call_args;
-                full.push(var_atom(&sl, CoreType::Ptr));
+                let mut discard_args = call_args;
+                discard_args.push(var_atom(&sl, CoreType::Ptr));
                 let drop_ce = if is_res {
                     self.emit_drop_value(var_atom(&sl, CoreType::Ptr), &rty, loc.clone(), None)?
                 } else {
                     empty_begin(loc.clone())
                 };
-                CoreExpr::Let {
+                let discard_br = CoreExpr::Let {
                     name: sl,
                     ty: CoreType::Ptr,
                     rhs: Box::new(CoreExpr::StackSlot {
@@ -3165,41 +3400,43 @@ impl<'a> LowerCtx<'a> {
                         vec![
                             CoreExpr::Call {
                                 fn_name: hname.to_string(),
-                                args: full,
+                                args: discard_args,
                                 ret_types: Vec::new(),
                                 musttail: false,
                                 loc: loc.clone(),
                             },
                             drop_ce,
-                            CoreExpr::Return {
-                                vals: Vec::new(),
-                                loc: loc.clone(),
-                            },
                         ],
                         loc.clone(),
                     )),
                     loc: loc.clone(),
+                };
+                CoreExpr::If {
+                    cond: Box::new(has_reply_cond),
+                    then_br: Box::new(direct_call),
+                    else_br: Box::new(discard_br),
+                    tys: Vec::new(),
+                    loc: loc.clone(),
                 }
             } else if cabi.ret_types.is_empty() {
-                c_seq(
-                    vec![
-                        CoreExpr::Call {
-                            fn_name: hname.to_string(),
-                            args: call_args,
-                            ret_types: Vec::new(),
-                            musttail: false,
-                            loc: loc.clone(),
-                        },
-                        CoreExpr::Return {
-                            vals: Vec::new(),
-                            loc: loc.clone(),
-                        },
-                    ],
-                    loc.clone(),
-                )
+                CoreExpr::Call {
+                    fn_name: hname.to_string(),
+                    args: call_args,
+                    ret_types: Vec::new(),
+                    musttail: false,
+                    loc: loc.clone(),
+                }
             } else {
                 let rcty = cabi.ret_types[0];
+                let ral = self.layout().type_align(&rty)?.max(1);
                 let r = self.fresh_tmp("dres");
+                let store_ce = CoreExpr::Store {
+                    ty: rcty,
+                    addr: Box::new(reply_out_atom),
+                    val: Box::new(var_atom(&r, rcty)),
+                    align: ral,
+                    loc: loc.clone(),
+                };
                 let drop_ce = if is_res {
                     self.emit_drop_value(var_atom(&r, rcty), &rty, loc.clone(), None)?
                 } else {
@@ -3215,19 +3452,39 @@ impl<'a> LowerCtx<'a> {
                         musttail: false,
                         loc: loc.clone(),
                     }),
-                    body: Box::new(c_seq(
-                        vec![
-                            drop_ce,
-                            CoreExpr::Return {
-                                vals: Vec::new(),
-                                loc: loc.clone(),
-                            },
-                        ],
-                        loc.clone(),
-                    )),
+                    body: Box::new(CoreExpr::If {
+                        cond: Box::new(has_reply_cond),
+                        then_br: Box::new(store_ce),
+                        else_br: Box::new(drop_ce),
+                        tys: Vec::new(),
+                        loc: loc.clone(),
+                    }),
                     loc: loc.clone(),
                 }
             };
+
+            let inner = c_seq(
+                vec![
+                    CoreExpr::If {
+                        cond: Box::new(CoreExpr::BinOp {
+                            op: CoreBinOp::Ne,
+                            ty: CoreType::I32,
+                            lhs: Box::new(run_atom),
+                            rhs: Box::new(int_atom(0, CoreType::I32)),
+                            loc: loc.clone(),
+                        }),
+                        then_br: Box::new(run_br),
+                        else_br: Box::new(drop_args_br),
+                        tys: Vec::new(),
+                        loc: loc.clone(),
+                    },
+                    CoreExpr::Return {
+                        vals: Vec::new(),
+                        loc: loc.clone(),
+                    },
+                ],
+                loc.clone(),
+            );
 
             let mut body = inner;
             for (bn, bt, brhs) in bindings.into_iter().rev() {
@@ -3246,6 +3503,8 @@ impl<'a> LowerCtx<'a> {
                 params: vec![
                     ("__actor".to_string(), CoreType::Ptr),
                     ("__env".to_string(), CoreType::Ptr),
+                    ("__reply_out".to_string(), CoreType::Ptr),
+                    ("__run".to_string(), CoreType::I32),
                 ],
                 ret_types: Vec::new(),
                 body,
@@ -3543,6 +3802,43 @@ impl<'a> LowerCtx<'a> {
                 })
             }
             Type::AtomicPtr(_) => Ok(empty_begin(loc)),
+            Type::Actor(aref) => {
+                self.need_rt("bedrock_actor_release");
+                let ap_var = self.fresh_tmp("act_drop");
+                let hv = self.fresh_tmp("act_hdr");
+                let hdr_addr =
+                    self.actor_hdr_addr(&var_atom(&ap_var, CoreType::Ptr), aref, loc.clone())?;
+                Ok(CoreExpr::Let {
+                    name: ap_var.clone(),
+                    ty: CoreType::Ptr,
+                    rhs: Box::new(val_expr),
+                    body: Box::new(CoreExpr::If {
+                        cond: Box::new(CoreExpr::BinOp {
+                            op: CoreBinOp::Ne,
+                            ty: CoreType::Ptr,
+                            lhs: Box::new(var_atom(&ap_var, CoreType::Ptr)),
+                            rhs: Box::new(CoreExpr::Atom(CoreAtom::Null)),
+                            loc: loc.clone(),
+                        }),
+                        then_br: Box::new(CoreExpr::Let {
+                            name: hv.clone(),
+                            ty: CoreType::Ptr,
+                            rhs: Box::new(hdr_addr),
+                            body: Box::new(CoreExpr::CallC {
+                                fn_name: "bedrock_actor_release".to_string(),
+                                args: vec![var_atom(&hv, CoreType::Ptr)],
+                                ret_type: CoreType::Void,
+                                loc: loc.clone(),
+                            }),
+                            loc: loc.clone(),
+                        }),
+                        else_br: Box::new(empty_begin(loc.clone())),
+                        tys: Vec::new(),
+                        loc: loc.clone(),
+                    }),
+                    loc,
+                })
+            }
             Type::Box(elem) => {
                 self.need_rt("bedrock_free");
                 if self.layout().needs_drop(elem) {
@@ -7033,32 +7329,420 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    fn lower_actor_ptr_k(
+    fn pack_actor_msg_stores(
+        &self,
+        mparams: &[KParam],
+        offs: &[Option<usize>],
+        margs: Vec<CoreExpr>,
+        env_atom: &CoreExpr,
+        loc: &Loc,
+    ) -> Result<Vec<CoreExpr>, String> {
+        let mut exprs = Vec::with_capacity(margs.len());
+        for ((p, o_opt), ma) in mparams.iter().zip(offs.iter()).zip(margs.into_iter()) {
+            let Some(o) = *o_opt else {
+                continue;
+            };
+            let pty = &p.ty;
+            let pal = self.layout().type_align(pty)?.max(1);
+            let addr = inbounds_off(env_atom.clone(), o, loc.clone());
+            if pty.is_aggregate() {
+                let psz = self.layout().type_size(pty)?;
+                if psz > 0 {
+                    exprs.push(CoreExpr::Memcpy {
+                        dst: Box::new(addr),
+                        src: Box::new(ma),
+                        nbytes: Box::new(int_atom(psz as i128, CoreType::I64)),
+                        align: pal,
+                        loc: loc.clone(),
+                    });
+                }
+            } else {
+                let cty = type_to_core_scalar(pty)?;
+                exprs.push(CoreExpr::Store {
+                    ty: cty,
+                    addr: Box::new(addr),
+                    val: Box::new(ma),
+                    align: pal,
+                    loc: loc.clone(),
+                });
+            }
+        }
+        Ok(exprs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_actor_ask_k(
         &mut self,
-        aexpr: &'a Expr,
+        actor: &'a Expr,
+        msg: &str,
+        args: &'a [Expr],
+        timeout: Option<&'a Expr>,
+        fallback: Option<&'a Expr>,
         env: &VarEnv,
         state: LState<'a>,
+        return_slot: Option<CoreExpr>,
         loc: Loc,
         k: Cont<'a>,
     ) -> Result<CoreExpr, String> {
-        self.lower_k(
-            aexpr,
+        let Some(aref) = unwrap_actor_ref(actor.ty_ref()) else {
+            return Err(format!(
+                "bedrock [lower]: {}: actor-ask on non-actor: {}",
+                loc,
+                actor.ty_ref()
+            ));
+        };
+        let aref_cl = aref.clone();
+        let (hname, cabi) = self.actor_handler_abi(aref, msg, &loc)?;
+        let mparams = cabi.k_params[1..].to_vec();
+        let (offs, env_sz, env_al) = self.msg_env_layout(&mparams)?;
+        let dname = self.get_or_make_deliver(&hname, &cabi, &loc)?;
+        let env_on_stack = timeout.is_none();
+        if !env_on_stack {
+            self.need_rt("bedrock_actor_msg_new");
+        }
+        self.need_rt("bedrock_actor_ask");
+
+        let rty = cabi.ret_type.clone();
+        let has_reply = !matches!(rty, Type::Unit | Type::Never);
+        let (rsz, ral, rdrop_atom) = if has_reply {
+            let sz = self.layout().type_size(&rty)?.max(1);
+            let al = self.layout().type_align(&rty)?.max(1);
+            let rd = if timeout.is_some() && self.layout().needs_drop(&rty) {
+                CoreExpr::Atom(CoreAtom::FnPtr(self.get_or_make_reply_drop(&rty)?))
+            } else {
+                CoreExpr::Atom(CoreAtom::Null)
+            };
+            (sz, al, rd)
+        } else {
+            (0usize, 1usize, CoreExpr::Atom(CoreAtom::Null))
+        };
+
+        let outer_cls = state.cleanups.clone();
+        let env_cl = env.clone();
+        self.lower_k_borrow_ptr_scoped(
+            actor,
             env,
             state,
-            None,
-            Box::new(move |ctx, aptr, st1| {
-                if matches!(aptr, CoreExpr::Atom(CoreAtom::Var(_, _))) {
-                    k(ctx, aptr, st1)
+            Box::new(move |ctx, ap_raw, st1, act_temps| {
+                let (bind_ap, ap_atom) = if is_atom(&ap_raw) {
+                    (None, ap_raw)
                 } else {
-                    let ap = ctx.fresh_tmp("act_p");
-                    let body = k(ctx, var_atom(&ap, CoreType::Ptr), st1)?;
+                    let apn = ctx.fresh_tmp("act_p");
+                    (Some((apn.clone(), ap_raw)), var_atom(&apn, CoreType::Ptr))
+                };
+                let mparams_cl = mparams.clone();
+                let env_cl2 = env_cl.clone();
+                let loc_outer = loc.clone();
+                let inner = ctx.lower_call_args_k(
+                    mparams,
+                    args,
+                    &env_cl,
+                    st1,
+                    loc.clone(),
+                    false,
+                    None,
+                    Box::new(move |ctx2, margs, st2, btemps| {
+                        let env_cl3 = env_cl2.clone();
+                        let finish_ask = move |ctx3: &mut LowerCtx<'a>,
+                                               tval: CoreExpr,
+                                               st3: LState<'a>|
+                              -> Result<CoreExpr, String> {
+                            let mut st_after = st3;
+                            st_after.cleanups = outer_cls;
+                            let drop_b = if btemps.is_empty() {
+                                empty_begin(loc.clone())
+                            } else {
+                                ctx3.run_cleanups(&btemps, &st_after.live_vars, loc.clone())?
+                            };
+                            let drop_a = if act_temps.is_empty() {
+                                empty_begin(loc.clone())
+                            } else {
+                                ctx3.run_cleanups(&act_temps, &st_after.live_vars, loc.clone())?
+                            };
+
+                            let ev = ctx3.fresh_tmp("msg_env");
+                            let env_atom = if env_on_stack && env_sz == 0 {
+                                CoreExpr::Atom(CoreAtom::Null)
+                            } else {
+                                var_atom(&ev, CoreType::Ptr)
+                            };
+                            let hv = ctx3.fresh_tmp("act_hdr");
+                            let rc_var = ctx3.fresh_tmp("ask_rc");
+
+                            let use_rslot = return_slot.is_some() && rty.is_aggregate();
+                            let (alloc_slot, reply_ptr_atom) = if !has_reply {
+                                (None, CoreExpr::Atom(CoreAtom::Null))
+                            } else if use_rslot {
+                                (None, return_slot.clone().unwrap())
+                            } else {
+                                let sl = ctx3.fresh_tmp("ask_rep");
+                                (Some(sl.clone()), var_atom(&sl, CoreType::Ptr))
+                            };
+
+                            let mut seq = ctx3.pack_actor_msg_stores(
+                                &mparams_cl,
+                                &offs,
+                                margs,
+                                &env_atom,
+                                &loc,
+                            )?;
+                            let hdr_addr = ctx3.actor_hdr_addr(&ap_atom, &aref_cl, loc.clone())?;
+                            let ask_flags: i128 = (if fallback.is_some() { 1 } else { 0 })
+                                | (if env_on_stack { 2 } else { 0 });
+                            let ask_call = CoreExpr::CallC {
+                                fn_name: "bedrock_actor_ask".to_string(),
+                                args: vec![
+                                    var_atom(&hv, CoreType::Ptr),
+                                    CoreExpr::Atom(CoreAtom::FnPtr(dname)),
+                                    env_atom,
+                                    reply_ptr_atom.clone(),
+                                    int_atom(rsz as i128, CoreType::I64),
+                                    int_atom(ral as i128, CoreType::I64),
+                                    rdrop_atom,
+                                    tval,
+                                    int_atom(ask_flags, CoreType::I32),
+                                ],
+                                ret_type: CoreType::I32,
+                                loc: loc.clone(),
+                            };
+
+                            let after_ask = if let Some(fb) = fallback {
+                                let res_tys = expr_result_core_tys(&rty)?;
+                                let res_cty = expr_result_core_ty(&rty)?;
+                                let if_cty = if use_rslot { CoreType::Void } else { res_cty };
+                                let rslot_ref = if use_rslot {
+                                    return_slot.as_ref()
+                                } else {
+                                    None
+                                };
+                                let agg_ref = if use_rslot { Some(&rty) } else { None };
+                                let t_exited = matches!(rty, Type::Never);
+                                let t_live = st_after.live_vars.clone();
+                                let t_ce = if t_exited {
+                                    CoreExpr::Trap {
+                                        msg: "unreachable return from Never actor handler"
+                                            .to_string(),
+                                        loc: loc.clone(),
+                                    }
+                                } else if use_rslot || !has_reply {
+                                    empty_begin(loc.clone())
+                                } else if rty.is_aggregate() {
+                                    reply_ptr_atom.clone()
+                                } else {
+                                    CoreExpr::Load {
+                                        ty: res_cty,
+                                        addr: Box::new(reply_ptr_atom.clone()),
+                                        align: ral,
+                                        loc: loc.clone(),
+                                    }
+                                };
+                                let (f_ce, f_exited, f_live) = ctx3.lower_branch(
+                                    fb,
+                                    &env_cl3,
+                                    st_after.clone(),
+                                    &res_tys,
+                                    rslot_ref,
+                                    agg_ref,
+                                )?;
+                                let ok_cond = CoreExpr::BinOp {
+                                    op: CoreBinOp::Eq,
+                                    ty: CoreType::I32,
+                                    lhs: Box::new(var_atom(&rc_var, CoreType::I32)),
+                                    rhs: Box::new(int_atom(0, CoreType::I32)),
+                                    loc: loc.clone(),
+                                };
+                                if t_exited && f_exited {
+                                    CoreExpr::If {
+                                        cond: Box::new(ok_cond),
+                                        then_br: Box::new(t_ce),
+                                        else_br: Box::new(f_ce),
+                                        tys: Vec::new(),
+                                        loc: loc.clone(),
+                                    }
+                                } else {
+                                    let (t_final, f_final, join_live) = if t_exited {
+                                        (t_ce, f_ce, f_live)
+                                    } else if f_exited {
+                                        (t_ce, f_ce, t_live)
+                                    } else {
+                                        let common_live: BTreeSet<String> =
+                                            t_live.intersection(&f_live).cloned().collect();
+                                        let t_drops: BTreeSet<String> =
+                                            t_live.difference(&common_live).cloned().collect();
+                                        let f_drops: BTreeSet<String> =
+                                            f_live.difference(&common_live).cloned().collect();
+                                        let tf = ctx3.append_branch_drops(
+                                            t_ce,
+                                            if_cty,
+                                            &t_drops,
+                                            loc.clone(),
+                                        )?;
+                                        let ff = ctx3.append_branch_drops(
+                                            f_ce,
+                                            if_cty,
+                                            &f_drops,
+                                            loc.clone(),
+                                        )?;
+                                        (tf, ff, common_live)
+                                    };
+                                    let mut st_join = st_after;
+                                    st_join.live_vars = join_live;
+                                    if use_rslot {
+                                        let if_ce = CoreExpr::If {
+                                            cond: Box::new(ok_cond),
+                                            then_br: Box::new(t_final),
+                                            else_br: Box::new(f_final),
+                                            tys: Vec::new(),
+                                            loc: loc.clone(),
+                                        };
+                                        let cont = k(ctx3, return_slot.unwrap(), st_join)?;
+                                        c_seq(vec![if_ce, cont], loc.clone())
+                                    } else if res_cty == CoreType::Void {
+                                        let if_ce = CoreExpr::If {
+                                            cond: Box::new(ok_cond),
+                                            then_br: Box::new(t_final),
+                                            else_br: Box::new(f_final),
+                                            tys: Vec::new(),
+                                            loc: loc.clone(),
+                                        };
+                                        let cont = k(ctx3, empty_begin(loc.clone()), st_join)?;
+                                        c_seq(vec![if_ce, cont], loc.clone())
+                                    } else {
+                                        let r = ctx3.fresh_tmp("ask_res");
+                                        let cont = k(ctx3, var_atom(&r, res_cty), st_join)?;
+                                        CoreExpr::Let {
+                                            name: r,
+                                            ty: res_cty,
+                                            rhs: Box::new(CoreExpr::If {
+                                                cond: Box::new(ok_cond),
+                                                then_br: Box::new(t_final),
+                                                else_br: Box::new(f_final),
+                                                tys: vec![res_cty],
+                                                loc: loc.clone(),
+                                            }),
+                                            body: Box::new(cont),
+                                            loc: loc.clone(),
+                                        }
+                                    }
+                                }
+                            } else if matches!(rty, Type::Never) {
+                                CoreExpr::Trap {
+                                    msg: "unreachable return from Never actor handler".to_string(),
+                                    loc: loc.clone(),
+                                }
+                            } else if !has_reply {
+                                k(ctx3, empty_begin(loc.clone()), st_after)?
+                            } else if rty.is_aggregate() {
+                                k(ctx3, reply_ptr_atom, st_after)?
+                            } else {
+                                let rcty = type_to_core_scalar(&rty)?;
+                                let rv = ctx3.fresh_tmp("ares");
+                                let cont = k(ctx3, var_atom(&rv, rcty), st_after)?;
+                                CoreExpr::Let {
+                                    name: rv,
+                                    ty: rcty,
+                                    rhs: Box::new(CoreExpr::Load {
+                                        ty: rcty,
+                                        addr: Box::new(reply_ptr_atom),
+                                        align: ral,
+                                        loc: loc.clone(),
+                                    }),
+                                    body: Box::new(cont),
+                                    loc: loc.clone(),
+                                }
+                            };
+
+                            seq.push(CoreExpr::Let {
+                                name: hv,
+                                ty: CoreType::Ptr,
+                                rhs: Box::new(hdr_addr),
+                                body: Box::new(CoreExpr::Let {
+                                    name: rc_var,
+                                    ty: CoreType::I32,
+                                    rhs: Box::new(ask_call),
+                                    body: Box::new(c_seq(
+                                        vec![drop_b, drop_a, after_ask],
+                                        loc.clone(),
+                                    )),
+                                    loc: loc.clone(),
+                                }),
+                                loc: loc.clone(),
+                            });
+
+                            let with_env = if env_on_stack {
+                                if env_sz == 0 {
+                                    c_seq(seq, loc.clone())
+                                } else {
+                                    CoreExpr::Let {
+                                        name: ev,
+                                        ty: CoreType::Ptr,
+                                        rhs: Box::new(CoreExpr::StackSlot {
+                                            size: env_sz,
+                                            align: env_al.max(1),
+                                            loc: loc.clone(),
+                                        }),
+                                        body: Box::new(c_seq(seq, loc.clone())),
+                                        loc: loc.clone(),
+                                    }
+                                }
+                            } else {
+                                CoreExpr::Let {
+                                    name: ev,
+                                    ty: CoreType::Ptr,
+                                    rhs: Box::new(CoreExpr::CallC {
+                                        fn_name: "bedrock_actor_msg_new".to_string(),
+                                        args: vec![
+                                            int_atom(env_sz as i128, CoreType::I64),
+                                            int_atom(env_al as i128, CoreType::I64),
+                                        ],
+                                        ret_type: CoreType::Ptr,
+                                        loc: loc.clone(),
+                                    }),
+                                    body: Box::new(c_seq(seq, loc.clone())),
+                                    loc: loc.clone(),
+                                }
+                            };
+
+                            if let Some(sl) = alloc_slot {
+                                Ok(CoreExpr::Let {
+                                    name: sl,
+                                    ty: CoreType::Ptr,
+                                    rhs: Box::new(CoreExpr::StackSlot {
+                                        size: rsz,
+                                        align: ral,
+                                        loc: loc.clone(),
+                                    }),
+                                    body: Box::new(with_env),
+                                    loc: loc.clone(),
+                                })
+                            } else {
+                                Ok(with_env)
+                            }
+                        };
+
+                        if let Some(texpr) = timeout {
+                            ctx2.lower_k(
+                                texpr,
+                                &env_cl2,
+                                st2,
+                                None,
+                                Box::new(move |ctx3, tval, st3| finish_ask(ctx3, tval, st3)),
+                            )
+                        } else {
+                            finish_ask(ctx2, int_atom(0, CoreType::I64), st2)
+                        }
+                    }),
+                )?;
+                if let Some((apn, rhs)) = bind_ap {
                     Ok(CoreExpr::Let {
-                        name: ap,
+                        name: apn,
                         ty: CoreType::Ptr,
-                        rhs: Box::new(aptr),
-                        body: Box::new(body),
-                        loc,
+                        rhs: Box::new(rhs),
+                        body: Box::new(inner),
+                        loc: loc_outer,
                     })
+                } else {
+                    Ok(inner)
                 }
             }),
         )
@@ -9111,7 +9795,7 @@ impl<'a> LowerCtx<'a> {
                 k(self, int_atom(sz as i128, cty), state)
             }
             ExprKind::StructMakeNamed { .. }
-            | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. } => {
+            | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. } => {
                 unreachable!("parse-only form must be desugared in elaborate")
             }
             ExprKind::CfnRef { callee } => {
@@ -15578,6 +16262,10 @@ impl<'a> LowerCtx<'a> {
             ExprKind::ActorSpawn { actor_ref, inits } => {
                 self.need_rt("bedrock_alloc_uninit");
                 self.need_rt("bedrock_actor_init");
+                let drop_fn_atom = match self.get_or_make_actor_drop(actor_ref)? {
+                    Some(dn) => CoreExpr::Atom(CoreAtom::FnPtr(dn)),
+                    None => CoreExpr::Atom(CoreAtom::Null),
+                };
                 let decl = self.layout().resolve_struct(actor_ref)?;
                 let sinfo = self.layout().struct_layout(actor_ref, &[])?;
                 let sz = self.actor_hdr_offset(actor_ref)? + ACTOR_HDR_BYTES;
@@ -15633,7 +16321,11 @@ impl<'a> LowerCtx<'a> {
                             rhs: Box::new(hdr_addr),
                             body: Box::new(CoreExpr::CallC {
                                 fn_name: "bedrock_actor_init".to_string(),
-                                args: vec![var_atom(&hv, CoreType::Ptr), ap_atom.clone()],
+                                args: vec![
+                                    var_atom(&hv, CoreType::Ptr),
+                                    ap_atom.clone(),
+                                    drop_fn_atom,
+                                ],
                                 ret_type: CoreType::Void,
                                 loc: loc.clone(),
                             }),
@@ -15659,7 +16351,7 @@ impl<'a> LowerCtx<'a> {
                 )
             }
             ExprKind::ActorSend { actor, msg, args } => {
-                let Type::Actor(aref) = actor.ty_ref() else {
+                let Some(aref) = unwrap_actor_ref(actor.ty_ref()) else {
                     return Err(format!(
                         "bedrock [lower]: {}: actor-send on non-actor: {}",
                         loc,
@@ -15673,16 +16365,22 @@ impl<'a> LowerCtx<'a> {
                 let dname = self.get_or_make_deliver(&hname, &cabi, &loc)?;
                 self.need_rt("bedrock_actor_msg_new");
                 self.need_rt("bedrock_actor_post");
+                let outer_cls = state.cleanups.clone();
                 let env_cl = env.clone();
-                self.lower_actor_ptr_k(
+                self.lower_k_borrow_ptr_scoped(
                     actor,
                     env,
                     state,
-                    loc.clone(),
-                    Box::new(move |ctx, ap_atom, st1| {
-                        let outer_cls = st1.cleanups.clone();
+                    Box::new(move |ctx, ap_raw, st1, act_temps| {
+                        let (bind_ap, ap_atom) = if is_atom(&ap_raw) {
+                            (None, ap_raw)
+                        } else {
+                            let apn = ctx.fresh_tmp("act_p");
+                            (Some((apn.clone(), ap_raw)), var_atom(&apn, CoreType::Ptr))
+                        };
                         let mparams_cl = mparams.clone();
-                        ctx.lower_call_args_k(
+                        let loc_outer = loc.clone();
+                        let inner = ctx.lower_call_args_k(
                             mparams,
                             args,
                             &env_cl,
@@ -15693,51 +16391,30 @@ impl<'a> LowerCtx<'a> {
                             Box::new(move |ctx2, margs, st2, btemps| {
                                 let mut st_after = st2;
                                 st_after.cleanups = outer_cls;
-                                let drop_ce = if btemps.is_empty() {
+                                let drop_b = if btemps.is_empty() {
                                     empty_begin(loc.clone())
                                 } else {
                                     ctx2.run_cleanups(&btemps, &st_after.live_vars, loc.clone())?
                                 };
+                                let drop_a = if act_temps.is_empty() {
+                                    empty_begin(loc.clone())
+                                } else {
+                                    ctx2.run_cleanups(
+                                        &act_temps,
+                                        &st_after.live_vars,
+                                        loc.clone(),
+                                    )?
+                                };
                                 let ev = ctx2.fresh_tmp("msg_env");
                                 let env_atom = var_atom(&ev, CoreType::Ptr);
                                 let hv = ctx2.fresh_tmp("act_hdr");
-                                let mut exprs = Vec::with_capacity(margs.len() + 3);
-                                for ((p, o_opt), ma) in mparams_cl
-                                    .iter()
-                                    .zip(offs.iter())
-                                    .zip(margs.into_iter())
-                                {
-                                    let Some(o) = *o_opt else {
-                                        continue;
-                                    };
-                                    let pty = &p.ty;
-                                    let pal = ctx2.layout().type_align(pty)?.max(1);
-                                    let addr = inbounds_off(env_atom.clone(), o, loc.clone());
-                                    if pty.is_aggregate() {
-                                        let psz = ctx2.layout().type_size(pty)?;
-                                        if psz > 0 {
-                                            exprs.push(CoreExpr::Memcpy {
-                                                dst: Box::new(addr),
-                                                src: Box::new(ma),
-                                                nbytes: Box::new(int_atom(
-                                                    psz as i128,
-                                                    CoreType::I64,
-                                                )),
-                                                align: pal,
-                                                loc: loc.clone(),
-                                            });
-                                        }
-                                    } else {
-                                        let cty = type_to_core_scalar(pty)?;
-                                        exprs.push(CoreExpr::Store {
-                                            ty: cty,
-                                            addr: Box::new(addr),
-                                            val: Box::new(ma),
-                                            align: pal,
-                                            loc: loc.clone(),
-                                        });
-                                    }
-                                }
+                                let mut exprs = ctx2.pack_actor_msg_stores(
+                                    &mparams_cl,
+                                    &offs,
+                                    margs,
+                                    &env_atom,
+                                    &loc,
+                                )?;
                                 let hdr_addr =
                                     ctx2.actor_hdr_addr(&ap_atom, &aref_cl, loc.clone())?;
                                 exprs.push(CoreExpr::Let {
@@ -15756,7 +16433,8 @@ impl<'a> LowerCtx<'a> {
                                     }),
                                     loc: loc.clone(),
                                 });
-                                exprs.push(drop_ce);
+                                exprs.push(drop_b);
+                                exprs.push(drop_a);
                                 exprs.push(k(ctx2, empty_begin(loc.clone()), st_after)?);
                                 Ok(CoreExpr::Let {
                                     name: ev,
@@ -15771,169 +16449,54 @@ impl<'a> LowerCtx<'a> {
                                         loc: loc.clone(),
                                     }),
                                     body: Box::new(c_seq(exprs, loc.clone())),
-                                    loc,
+                                    loc: loc.clone(),
                                 })
                             }),
-                        )
+                        )?;
+                        if let Some((apn, rhs)) = bind_ap {
+                            Ok(CoreExpr::Let {
+                                name: apn,
+                                ty: CoreType::Ptr,
+                                rhs: Box::new(rhs),
+                                body: Box::new(inner),
+                                loc: loc_outer,
+                            })
+                        } else {
+                            Ok(inner)
+                        }
                     }),
                 )
             }
-            ExprKind::ActorAsk { actor, msg, args } => {
-                let Type::Actor(aref) = actor.ty_ref() else {
-                    return Err(format!(
-                        "bedrock [lower]: {}: actor-ask on non-actor: {}",
-                        loc,
-                        actor.ty_ref()
-                    ));
-                };
-                let aref_cl = aref.clone();
-                let (hname, cabi) = self.actor_handler_abi(aref, msg, &loc)?;
-                self.need_rt("bedrock_actor_enter");
-                self.need_rt("bedrock_actor_exit");
-                let env_cl = env.clone();
-                self.lower_actor_ptr_k(
-                    actor,
-                    env,
-                    state,
-                    loc.clone(),
-                    Box::new(move |ctx, ap_atom, st1| {
-                        let outer_cls = st1.cleanups.clone();
-                        let mparams = cabi.k_params[1..].to_vec();
-                        ctx.lower_call_args_k(
-                            mparams,
-                            args,
-                            &env_cl,
-                            st1,
-                            loc.clone(),
-                            false,
-                            None,
-                            Box::new(move |ctx2, margs, st2, btemps| {
-                                let mut st_after = st2;
-                                st_after.cleanups = outer_cls;
-                                let drop_ce = if btemps.is_empty() {
-                                    empty_begin(loc.clone())
-                                } else {
-                                    ctx2.run_cleanups(&btemps, &st_after.live_vars, loc.clone())?
-                                };
-                                let hv = ctx2.fresh_tmp("act_hdr");
-                                let hdr_atom = var_atom(&hv, CoreType::Ptr);
-                                let enter_ce = CoreExpr::CallC {
-                                    fn_name: "bedrock_actor_enter".to_string(),
-                                    args: vec![hdr_atom.clone()],
-                                    ret_type: CoreType::Void,
-                                    loc: loc.clone(),
-                                };
-                                let exit_ce = CoreExpr::CallC {
-                                    fn_name: "bedrock_actor_exit".to_string(),
-                                    args: vec![hdr_atom],
-                                    ret_type: CoreType::Void,
-                                    loc: loc.clone(),
-                                };
-                                let mut full_args = vec![ap_atom.clone()];
-                                full_args.extend(margs);
-                                let finish = |ctx3: &mut LowerCtx<'a>,
-                                              sret_slot: Option<CoreExpr>,
-                                              call_args: Vec<CoreExpr>|
-                                 -> Result<CoreExpr, String> {
-                                    let call_ce = CoreExpr::Call {
-                                        fn_name: hname,
-                                        args: call_args,
-                                        ret_types: cabi.ret_types.clone(),
-                                        musttail: false,
-                                        loc: loc.clone(),
-                                    };
-                                    if matches!(cabi.ret_type, Type::Never) {
-                                        Ok(c_seq(
-                                            vec![
-                                                enter_ce,
-                                                call_ce,
-                                                exit_ce,
-                                                drop_ce,
-                                                CoreExpr::Trap {
-                                                    msg: "unreachable return from Never actor handler"
-                                                        .to_string(),
-                                                    loc: loc.clone(),
-                                                },
-                                            ],
-                                            loc.clone(),
-                                        ))
-                                    } else if cabi.sret {
-                                        let cont = k(ctx3, sret_slot.unwrap(), st_after)?;
-                                        Ok(c_seq(
-                                            vec![enter_ce, call_ce, exit_ce, drop_ce, cont],
-                                            loc.clone(),
-                                        ))
-                                    } else if cabi.ret_types.is_empty() {
-                                        let cont =
-                                            k(ctx3, empty_begin(loc.clone()), st_after)?;
-                                        Ok(c_seq(
-                                            vec![enter_ce, call_ce, exit_ce, drop_ce, cont],
-                                            loc.clone(),
-                                        ))
-                                    } else {
-                                        let rty = cabi.ret_types[0];
-                                        let r = ctx3.fresh_tmp("ares");
-                                        let cont = k(ctx3, var_atom(&r, rty), st_after)?;
-                                        Ok(c_seq(
-                                            vec![
-                                                enter_ce,
-                                                CoreExpr::Let {
-                                                    name: r,
-                                                    ty: rty,
-                                                    rhs: Box::new(call_ce),
-                                                    body: Box::new(c_seq(
-                                                        vec![exit_ce, drop_ce, cont],
-                                                        loc.clone(),
-                                                    )),
-                                                    loc: loc.clone(),
-                                                },
-                                            ],
-                                            loc.clone(),
-                                        ))
-                                    }
-                                };
-                                let hdr_addr =
-                                    ctx2.actor_hdr_addr(&ap_atom, &aref_cl, loc.clone())?;
-                                let inner = if cabi.sret {
-                                    if let Some(rs) = return_slot {
-                                        full_args.push(rs.clone());
-                                        finish(ctx2, Some(rs), full_args)?
-                                    } else {
-                                        let sz =
-                                            ctx2.layout().type_size(&cabi.ret_type)?.max(1);
-                                        let al =
-                                            ctx2.layout().type_align(&cabi.ret_type)?.max(1);
-                                        let sl = ctx2.fresh_tmp("asret");
-                                        let sl_atom = var_atom(&sl, CoreType::Ptr);
-                                        full_args.push(sl_atom.clone());
-                                        let b = finish(ctx2, Some(sl_atom), full_args)?;
-                                        CoreExpr::Let {
-                                            name: sl,
-                                            ty: CoreType::Ptr,
-                                            rhs: Box::new(CoreExpr::StackSlot {
-                                                size: sz,
-                                                align: al,
-                                                loc: loc.clone(),
-                                            }),
-                                            body: Box::new(b),
-                                            loc: loc.clone(),
-                                        }
-                                    }
-                                } else {
-                                    finish(ctx2, None, full_args)?
-                                };
-                                Ok(CoreExpr::Let {
-                                    name: hv,
-                                    ty: CoreType::Ptr,
-                                    rhs: Box::new(hdr_addr),
-                                    body: Box::new(inner),
-                                    loc,
-                                })
-                            }),
-                        )
-                    }),
-                )
-            }
+            ExprKind::ActorAsk { actor, msg, args } => self.lower_actor_ask_k(
+                actor,
+                msg,
+                args,
+                None,
+                None,
+                env,
+                state,
+                return_slot,
+                loc,
+                k,
+            ),
+            ExprKind::ActorAskOr {
+                actor,
+                msg,
+                args,
+                timeout,
+                fallback,
+            } => self.lower_actor_ask_k(
+                actor,
+                msg,
+                args,
+                timeout.as_deref(),
+                Some(fallback.as_ref()),
+                env,
+                state,
+                return_slot,
+                loc,
+                k,
+            ),
             ExprKind::Lambda { .. } => Err(format!(
                 "bedrock [lower]: {}: unspecialized lambda reached Core IR lowering in `{}`",
                 loc, self.cur_fn_name
@@ -20843,6 +21406,271 @@ impl<'a> LowerCtx<'a> {
                 }),
             ),
 
+            "actor-clone" => {
+                let Some(aref) = unwrap_actor_ref(args[0].ty_ref()) else {
+                    return Err(format!(
+                        "bedrock [lower]: {}: actor-clone on non-actor: {}",
+                        loc,
+                        args[0].ty_ref()
+                    ));
+                };
+                let aref_cl = aref.clone();
+                self.need_rt("bedrock_actor_retain");
+                let outer_cls = state.cleanups.clone();
+                self.lower_k_borrow_ptr_scoped(
+                    &args[0],
+                    env,
+                    state,
+                    Box::new(move |ctx, ap_raw, st1, act_temps| {
+                        let mut st_after = st1;
+                        st_after.cleanups = outer_cls;
+                        let drop_a = if act_temps.is_empty() {
+                            empty_begin(loc.clone())
+                        } else {
+                            ctx.run_cleanups(&act_temps, &st_after.live_vars, loc.clone())?
+                        };
+                        let ap_v = ctx.fresh_tmp("act_cl");
+                        let ap_atom = var_atom(&ap_v, CoreType::Ptr);
+                        let hv = ctx.fresh_tmp("act_hdr");
+                        let hdr_addr = ctx.actor_hdr_addr(&ap_atom, &aref_cl, loc.clone())?;
+                        let cont = k(ctx, ap_atom.clone(), st_after)?;
+                        Ok(CoreExpr::Let {
+                            name: ap_v,
+                            ty: CoreType::Ptr,
+                            rhs: Box::new(ap_raw),
+                            body: Box::new(c_seq(
+                                vec![
+                                    CoreExpr::Let {
+                                        name: hv.clone(),
+                                        ty: CoreType::Ptr,
+                                        rhs: Box::new(hdr_addr),
+                                        body: Box::new(CoreExpr::CallC {
+                                            fn_name: "bedrock_actor_retain".to_string(),
+                                            args: vec![var_atom(&hv, CoreType::Ptr)],
+                                            ret_type: CoreType::Void,
+                                            loc: loc.clone(),
+                                        }),
+                                        loc: loc.clone(),
+                                    },
+                                    drop_a,
+                                    cont,
+                                ],
+                                loc.clone(),
+                            )),
+                            loc,
+                        })
+                    }),
+                )
+            }
+
+            "actor-self" => {
+                let Type::Actor(aref) = ty else {
+                    return Err(format!(
+                        "bedrock [lower]: {}: actor-self expects Actor result type, got {}",
+                        loc, ty
+                    ));
+                };
+                let self_cname = self
+                    .cur_abi
+                    .as_ref()
+                    .and_then(|abi| abi.c_params.first())
+                    .map(|(n, _)| n.clone())
+                    .ok_or_else(|| {
+                        format!(
+                            "bedrock [lower]: {}: actor-self used outside actor handler",
+                            loc
+                        )
+                    })?;
+                self.need_rt("bedrock_actor_retain");
+                let self_atom = var_atom(&self_cname, CoreType::Ptr);
+                let hv = self.fresh_tmp("act_hdr");
+                let hdr_addr = self.actor_hdr_addr(&self_atom, aref, loc.clone())?;
+                let cont = k(self, self_atom, state)?;
+                Ok(c_seq(
+                    vec![
+                        CoreExpr::Let {
+                            name: hv.clone(),
+                            ty: CoreType::Ptr,
+                            rhs: Box::new(hdr_addr),
+                            body: Box::new(CoreExpr::CallC {
+                                fn_name: "bedrock_actor_retain".to_string(),
+                                args: vec![var_atom(&hv, CoreType::Ptr)],
+                                ret_type: CoreType::Void,
+                                loc: loc.clone(),
+                            }),
+                            loc: loc.clone(),
+                        },
+                        cont,
+                    ],
+                    loc,
+                ))
+            }
+
+            "actor-stop!" => {
+                let Some(aref) = unwrap_actor_ref(args[0].ty_ref()) else {
+                    return Err(format!(
+                        "bedrock [lower]: {}: actor-stop! on non-actor: {}",
+                        loc,
+                        args[0].ty_ref()
+                    ));
+                };
+                let aref_cl = aref.clone();
+                self.need_rt("bedrock_actor_stop");
+                let outer_cls = state.cleanups.clone();
+                self.lower_k_borrow_ptr_scoped(
+                    &args[0],
+                    env,
+                    state,
+                    Box::new(move |ctx, ap_raw, st1, act_temps| {
+                        let mut st_after = st1;
+                        st_after.cleanups = outer_cls;
+                        let drop_a = if act_temps.is_empty() {
+                            empty_begin(loc.clone())
+                        } else {
+                            ctx.run_cleanups(&act_temps, &st_after.live_vars, loc.clone())?
+                        };
+                        let ap_v = ctx.fresh_tmp("act_st");
+                        let hv = ctx.fresh_tmp("act_hdr");
+                        let hdr_addr = ctx.actor_hdr_addr(
+                            &var_atom(&ap_v, CoreType::Ptr),
+                            &aref_cl,
+                            loc.clone(),
+                        )?;
+                        let cont = k(ctx, empty_begin(loc.clone()), st_after)?;
+                        Ok(CoreExpr::Let {
+                            name: ap_v,
+                            ty: CoreType::Ptr,
+                            rhs: Box::new(ap_raw),
+                            body: Box::new(c_seq(
+                                vec![
+                                    CoreExpr::Let {
+                                        name: hv.clone(),
+                                        ty: CoreType::Ptr,
+                                        rhs: Box::new(hdr_addr),
+                                        body: Box::new(CoreExpr::CallC {
+                                            fn_name: "bedrock_actor_stop".to_string(),
+                                            args: vec![var_atom(&hv, CoreType::Ptr)],
+                                            ret_type: CoreType::Void,
+                                            loc: loc.clone(),
+                                        }),
+                                        loc: loc.clone(),
+                                    },
+                                    drop_a,
+                                    cont,
+                                ],
+                                loc.clone(),
+                            )),
+                            loc,
+                        })
+                    }),
+                )
+            }
+
+            "actor-is-stopped?" => {
+                let Some(aref) = unwrap_actor_ref(args[0].ty_ref()) else {
+                    return Err(format!(
+                        "bedrock [lower]: {}: actor-is-stopped? on non-actor: {}",
+                        loc,
+                        args[0].ty_ref()
+                    ));
+                };
+                let aref_cl = aref.clone();
+                self.need_rt("bedrock_actor_is_stopped");
+                let outer_cls = state.cleanups.clone();
+                self.lower_k_borrow_ptr_scoped(
+                    &args[0],
+                    env,
+                    state,
+                    Box::new(move |ctx, ap_raw, st1, act_temps| {
+                        let mut st_after = st1;
+                        st_after.cleanups = outer_cls;
+                        let drop_a = if act_temps.is_empty() {
+                            empty_begin(loc.clone())
+                        } else {
+                            ctx.run_cleanups(&act_temps, &st_after.live_vars, loc.clone())?
+                        };
+                        let ap_v = ctx.fresh_tmp("act_is");
+                        let hv = ctx.fresh_tmp("act_hdr");
+                        let rv = ctx.fresh_tmp("act_st_rc");
+                        let bv = ctx.fresh_tmp("act_st_b");
+                        let hdr_addr = ctx.actor_hdr_addr(
+                            &var_atom(&ap_v, CoreType::Ptr),
+                            &aref_cl,
+                            loc.clone(),
+                        )?;
+                        let cont = k(ctx, var_atom(&bv, CoreType::I1), st_after)?;
+                        Ok(CoreExpr::Let {
+                            name: ap_v,
+                            ty: CoreType::Ptr,
+                            rhs: Box::new(ap_raw),
+                            body: Box::new(CoreExpr::Let {
+                                name: hv.clone(),
+                                ty: CoreType::Ptr,
+                                rhs: Box::new(hdr_addr),
+                                body: Box::new(CoreExpr::Let {
+                                    name: rv.clone(),
+                                    ty: CoreType::I32,
+                                    rhs: Box::new(CoreExpr::CallC {
+                                        fn_name: "bedrock_actor_is_stopped".to_string(),
+                                        args: vec![var_atom(&hv, CoreType::Ptr)],
+                                        ret_type: CoreType::I32,
+                                        loc: loc.clone(),
+                                    }),
+                                    body: Box::new(CoreExpr::Let {
+                                        name: bv,
+                                        ty: CoreType::I1,
+                                        rhs: Box::new(CoreExpr::BinOp {
+                                            op: CoreBinOp::Ne,
+                                            ty: CoreType::I32,
+                                            lhs: Box::new(var_atom(&rv, CoreType::I32)),
+                                            rhs: Box::new(int_atom(0, CoreType::I32)),
+                                            loc: loc.clone(),
+                                        }),
+                                        body: Box::new(c_seq(vec![drop_a, cont], loc.clone())),
+                                        loc: loc.clone(),
+                                    }),
+                                    loc: loc.clone(),
+                                }),
+                                loc: loc.clone(),
+                            }),
+                            loc,
+                        })
+                    }),
+                )
+            }
+
+            "actor-drain!" => {
+                self.need_rt("bedrock_actor_drain");
+                let call = CoreExpr::CallC {
+                    fn_name: "bedrock_actor_drain".to_string(),
+                    args: Vec::new(),
+                    ret_type: CoreType::Void,
+                    loc: loc.clone(),
+                };
+                let cont = k(self, empty_begin(loc.clone()), state)?;
+                Ok(c_seq(vec![call, cont], loc))
+            }
+
+            "actor-set-workers!" => {
+                self.need_rt("bedrock_actor_set_workers");
+                self.lower_k(
+                    &args[0],
+                    env,
+                    state,
+                    None,
+                    Box::new(move |ctx, nv, st1| {
+                        let call = CoreExpr::CallC {
+                            fn_name: "bedrock_actor_set_workers".to_string(),
+                            args: vec![nv],
+                            ret_type: CoreType::Void,
+                            loc: loc.clone(),
+                        };
+                        let cont = k(ctx, empty_begin(loc.clone()), st1)?;
+                        Ok(c_seq(vec![call, cont], loc))
+                    }),
+                )
+            }
+
             // Epoch-based reclamation
             "epoch-load" => self.lower_addr_k(
                 &args[0],
@@ -22749,6 +23577,16 @@ pub fn lower_to_core_ir(
                     collect_cfn_refs(a, out);
                 }
             }
+            ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+                collect_cfn_refs(actor, out);
+                for a in args {
+                    collect_cfn_refs(a, out);
+                }
+                if let Some(t) = timeout {
+                    collect_cfn_refs(t, out);
+                }
+                collect_cfn_refs(fallback, out);
+            }
             ExprKind::Var { .. }
             | ExprKind::Int(_)
             | ExprKind::Float(_)
@@ -22757,7 +23595,7 @@ pub fn lower_to_core_ir(
             | ExprKind::Assert(_)
             | ExprKind::SizeOf(_)
             | ExprKind::StructMakeNamed { .. }
-            | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
+            | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
             | ExprKind::StaticRef { .. }
             | ExprKind::TlsGet { .. } => {}
         }
