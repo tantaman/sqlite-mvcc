@@ -96,7 +96,12 @@
          daemon-handle-metrics-prometheus
          daemon-handle-cluster-info
          daemon-handle-cluster-member-upsert
-         daemon-handle-cluster-member-delete)
+         daemon-handle-cluster-member-delete
+         daemon-handle-manifests-upload
+         daemon-handle-manifests-list
+         daemon-handle-manifest-delete
+         daemon-handle-db-exec
+         daemon-handle-db-exec-ex)
 
 ;; ============================================================================
 ;; Constants
@@ -421,6 +426,17 @@
              (= (let-view ([al (field cfg single-db-alias)]) (bytes-len al)) 0))
     (let ([derived (let-view ([u (field cfg single-db-uri)]) (derive-single-db-alias u))])
       (set-field! cfg single-db-alias derived)))
+  ;; Configure on-disk exec manifest persistence under `<data-dir>/exec_manifests` or `<cache-dir>/exec_manifests`
+  (let ([base-mdir (let-view ([dd (field cfg data-dir)] [cd (field cfg cache-dir)])
+                     (cond
+                       [(> (bytes-len dd) 0) (bytes-clone dd)]
+                       [(> (bytes-len cd) 0) (bytes-clone cd)]
+                       [else (bytes-empty)]))])
+    (when (> (bytes-len base-mdir) 0)
+      (let ([mdir (bytes-with-cap (+ (bytes-len base-mdir) 20))])
+        (bytes-append! mdir base-mdir)
+        (bytes-append-lit! mdir "/exec_manifests")
+        (let ([_rc (dsql-exec-lane-set-manifest-dir! mdir)]) (void)))))
   (let ([nw (zext u64 (field cfg num-workers))]
         [wds (vec-new #:types ((Shared (Mutex WatchdogSlot))))])
     (for-index ([_i nw])
@@ -970,11 +986,26 @@
         (void)))
     best-idx))
 
-(define-fn (daemon-registry-acquire [core : (Ref DaemonCoreState)]
-                                    [db-name : (Ref Bytes)]
-                                    [ref-kind : i32]
-                                    [ref-name : (Ref Bytes)]
-                                    [readonly-req? : bool]) -> AcquireRes
+(define-fn (compute-raft-prefix [cfg : (Ref DaemonCoreCfg)] [canon-db : (Ref Bytes)]) -> Bytes
+  (let-view ([rbp (field cfg raft-base-prefix)])
+    (cond
+      [(= (field cfg storage-mode) STORAGE_SINGLE_DB)
+       (bytes-clone rbp)]
+      [(> (bytes-len rbp) 0)
+       (let ([p (bytes-with-cap (+ (+ (bytes-len rbp) (bytes-len canon-db)) 1))])
+         (bytes-append! p rbp)
+         (bytes-push! p 47)
+         (bytes-append! p canon-db)
+         p)]
+      [else
+       (bytes-clone canon-db)])))
+
+(define-fn (daemon-registry-acquire-ex [core : (Ref DaemonCoreState)]
+                                       [db-name : (Ref Bytes)]
+                                       [ref-kind : i32]
+                                       [ref-name : (Ref Bytes)]
+                                       [readonly-req? : bool]
+                                       [skip-raft-sync? : bool]) -> AcquireRes
   (let ([rt (resolve-target-uri core db-name ref-kind ref-name readonly-req?)])
     (unless (field rt ok?)
       (return (AcquireRes #f (field rt http-status) (EngNone)
@@ -1005,7 +1036,8 @@
                         (EngNone)))))])
         (match cached
           [(EngSome hit)
-           (sync-raft-engine-if-needed! core hit #f)
+           (unless skip-raft-sync?
+             (sync-raft-engine-if-needed! core hit #f))
            (return (AcquireRes #t 200 (EngSome hit) (bytes-empty)))]
           [(EngNone) (void)]))
       (when cap-full-fast
@@ -1030,18 +1062,7 @@
                          (let-view ([cfg (field core cfg)]
                                     [cdb (field rt canon-db)]
                                     [crf (field rt canon-ref)])
-                           (let-view ([rbp (field cfg raft-base-prefix)])
-                             (cond
-                               [(= (field cfg storage-mode) STORAGE_SINGLE_DB)
-                                (set! raft-pfx (bytes-clone rbp))]
-                               [(> (bytes-len rbp) 0)
-                                (let ([p (bytes-with-cap (+ (+ (bytes-len rbp) (bytes-len cdb)) 1))])
-                                  (bytes-append! p rbp)
-                                  (bytes-push! p 47)
-                                  (bytes-append! p cdb)
-                                  (set! raft-pfx p))]
-                               [else
-                                (set! raft-pfx (bytes-clone cdb))]))
+                           (set! raft-pfx (compute-raft-prefix cfg cdb))
                            (when (and (= canon-rk DSQL_REF_BRANCH) (bytes-eq crf (bytes-lit "main")))
                              (if (> (bytes-len raft-pfx) 0)
                                  (let ([hk (bytes-with-cap (+ (bytes-len raft-pfx) 10))])
@@ -1155,6 +1176,13 @@
                  (if cap-exceeded
                      (AcquireRes #f 503 (EngNone) (bytes-lit "maximum open database engines reached"))
                      (AcquireRes #t 200 (EngSome fresh) (bytes-empty)))]))))))))
+
+(define-fn (daemon-registry-acquire [core : (Ref DaemonCoreState)]
+                                    [db-name : (Ref Bytes)]
+                                    [ref-kind : i32]
+                                    [ref-name : (Ref Bytes)]
+                                    [readonly-req? : bool]) -> AcquireRes
+  (daemon-registry-acquire-ex core db-name ref-kind ref-name readonly-req? #f))
 
 (define-fn (daemon-registry-evict-idle! [core : (Ref DaemonCoreState)]) -> Unit
   (let ([idle-ms (field (field core cfg) engine-idle-ms)])
@@ -3054,7 +3082,35 @@
 (define-fn (daemon-handle-sync [core : (Ref DaemonCoreState)]
                                [db-name : (Ref Bytes)] [ref-kind : i32] [ref-name : (Ref Bytes)]
                                [out : (Mut BoundedBuf)]) -> i32
-  (begin (var [ar : AcquireRes (daemon-registry-acquire core db-name ref-kind ref-name #t)])
+  (let ([rt (resolve-target-uri core db-name ref-kind ref-name #t)])
+    (unless (field rt ok?)
+      (let ([st (field rt http-status)])
+        (let-view ([em (field rt err-msg)])
+          (daemon-format-error-json! out (acquire-err-code st) 0 em))
+        (return st)))
+    (unless (field rt is-object?)
+      (daemon-format-error-json! out (bytes-lit "BAD_REQUEST") 0
+                                 (bytes-lit "sync is only supported on object-storage databases"))
+      (return 400))
+    ;; In Raft mode, evict stale clean `TierState` entries for `{db}/` across leader + followers
+    ;; before syncing from S3 so cross-shard ping-pong rehydration never hits stale cached heads/ETags.
+    (when (daemon-core-raft-enabled? core)
+      (let ([rptr (daemon-core-raft-ptr core)])
+        (unless (dsql-raft-is-leader? rptr)
+          (daemon-format-not-leader-json! core out (bytes-lit "sync requires the Raft leader"))
+          (return 503))
+        (let ([raft-pfx (let-view ([cfg (field core cfg)] [cdb (field rt canon-db)])
+                          (compute-raft-prefix cfg cdb))])
+          (when (!= (dsql-raft-invalidate-prefix! rptr raft-pfx 5000) 0)
+            (if (not (dsql-raft-is-leader? rptr))
+                (begin
+                  (daemon-format-not-leader-json! core out (bytes-lit "lost leadership during sync cache invalidation"))
+                  (return 503))
+                (begin
+                  (daemon-format-error-json! out (bytes-lit "INTERNAL") 0
+                                             (bytes-lit "failed to invalidate Raft cache before sync"))
+                  (return 500))))))))
+  (begin (var [ar : AcquireRes (daemon-registry-acquire-ex core db-name ref-kind ref-name #t #t)])
     (unless (field ar ok?)
       (let ([st (field ar http-status)])
         (let-view ([em (field ar err-msg)])
@@ -3072,6 +3128,13 @@
        (let ([rc (let-view ([me (shared-deref sh)])
                    (let-view ([e (field me engine)])
                      (dsql-engine-sync-remote! e updated)))])
+         (when (and (= rc DSQL_OK) (daemon-core-raft-enabled? core))
+           (let ([rptr (daemon-core-raft-ptr core)])
+             (let-view ([me (shared-deref sh)])
+               (let-view ([ai (field me last-synced-raft-index)]
+                          [at (field me last-synced-term)])
+                 (atomic-store! ai (dsql-raft-last-applied rptr) #:order release)
+                 (atomic-store! at (dsql-raft-term rptr) #:order release)))))
          (registry-touch-engine! sh (dsql-os-now-ms))
          (if (!= rc DSQL_OK)
              (begin
@@ -3870,3 +3933,102 @@
     (bbuf-append-u64! out node-id)
     (bbuf-push! out 125)
     200))
+
+;; ============================================================================
+;; Colocated Execution Lane Handlers (`/v1/manifests`, `/v1/dbs/{db}/exec`)
+;; ============================================================================
+
+(define-fn (append-exec-lane-resp! [resp : (Ref ExecLaneResp)] [out : (Mut BoundedBuf)]) -> i32
+  (let ([st (field resp status)])
+    (let-view ([rb (field resp body)])
+      (if (> (bytes-len rb) 0)
+          (begin (bbuf-append-bytes! out rb) (void))
+          (daemon-format-error-json! out (bytes-lit "INTERNAL") 0
+                                     (bytes-lit "colocated execution returned empty response"))))
+    st))
+
+(define-fn (daemon-handle-manifests-upload [body : (Ref Bytes)] [out : (Mut BoundedBuf)]) -> i32
+  (let ([resp (dsql-exec-lane-register-manifest! body)])
+    (append-exec-lane-resp! resp out)))
+
+(define-fn (daemon-handle-manifests-list [out : (Mut BoundedBuf)]) -> i32
+  (let ([resp (dsql-exec-lane-list-manifests)])
+    (append-exec-lane-resp! resp out)))
+
+(define-fn (daemon-handle-manifest-delete [sha : (Ref Bytes)] [out : (Mut BoundedBuf)]) -> i32
+  (let ([resp (dsql-exec-lane-delete-manifest! sha)])
+    (append-exec-lane-resp! resp out)))
+
+(define-fn (daemon-handle-db-exec-ex [core : (Ref DaemonCoreState)]
+                                     [db-name : (Ref Bytes)]
+                                     [ref-kind : i32]
+                                     [ref-name : (Ref Bytes)]
+                                     [body : (Ref Bytes)]
+                                     [readonly-token? : bool]
+                                     [force-raft-sync? : bool]
+                                     [out : (Mut BoundedBuf)]
+                                     [out-lost-leadership : (Mut i32)]) -> i32
+  (mut-set! out-lost-leadership 0)
+  (let* ([is-tx (= (dsql-exec-lane-req-is-tx body) 1)]
+         [eff-ro (or readonly-token? (not is-tx) (= ref-kind DSQL_REF_SNAPSHOT))])
+    (begin (var [ar : AcquireRes (daemon-registry-acquire core db-name ref-kind ref-name eff-ro)])
+      (unless (field ar ok?)
+        (let ([st (field ar http-status)])
+          (let-view ([em (field ar err-msg)])
+            (daemon-format-error-json! out (acquire-err-code st) 0 em))
+          (let-view ([et (field (field core metrics) errors-total)])
+            (atomic-fetch-add! et 1 #:order relaxed))
+          (return st)))
+      (match (replace-field! ar eng (EngNone))
+        [(EngSome sh)
+         (when force-raft-sync?
+           (sync-raft-engine-if-needed! core sh #t))
+         (let ([timeout-ms (field (field core cfg) stmt-timeout-ms)]
+               [slice-us   (field (field core cfg) time-slice-us)])
+           (let ([resp (let-view ([me (shared-deref sh)])
+                         (let-view ([e (field me engine)])
+                           (dsql-exec-lane-exec! e body eff-ro timeout-ms slice-us)))])
+             (registry-touch-engine! sh (dsql-os-now-ms))
+             (let ([http-st (field resp status)]
+                   [exec-st (field resp exec-status)])
+               (when (and (daemon-core-raft-enabled? core)
+                          is-tx
+                          (not eff-ro)
+                          (or (>= http-st 500) (>= exec-st 500))
+                          (not (dsql-raft-is-leader? (daemon-core-raft-ptr core))))
+                 (bbuf-reset! out 0)
+                 (daemon-format-not-leader-json! core out
+                   (bytes-lit "leadership lost while executing colocated transaction"))
+                 (mut-set! out-lost-leadership 1)
+                 (let-view ([nl (field (field core metrics) raft-not-leader-total)]
+                            [et (field (field core metrics) errors-total)])
+                   (atomic-fetch-add! nl 1 #:order relaxed)
+                   (atomic-fetch-add! et 1 #:order relaxed))
+                 (return 503))
+               (let ([st (append-exec-lane-resp! resp out)])
+                 (when (field out overflow?)
+                   (bbuf-reset! out 0)
+                   (daemon-format-error-json! out (bytes-lit "LIMIT_EXCEEDED") 0
+                                              (bytes-lit "response exceeded limit"))
+                   (let-view ([et (field (field core metrics) errors-total)])
+                     (atomic-fetch-add! et 1 #:order relaxed))
+                   (return 422))
+                 (when (or (>= st 400) (>= exec-st 500))
+                   (let-view ([et (field (field core metrics) errors-total)])
+                     (atomic-fetch-add! et 1 #:order relaxed)))
+                 st))))]
+        [(EngNone)
+         (daemon-format-error-json! out (bytes-lit "INTERNAL") 0 (bytes-lit "engine unavailable"))
+         (let-view ([et (field (field core metrics) errors-total)])
+           (atomic-fetch-add! et 1 #:order relaxed))
+         500]))))
+
+(define-fn (daemon-handle-db-exec [core : (Ref DaemonCoreState)]
+                                  [db-name : (Ref Bytes)]
+                                  [ref-kind : i32]
+                                  [ref-name : (Ref Bytes)]
+                                  [body : (Ref Bytes)]
+                                  [readonly-token? : bool]
+                                  [out : (Mut BoundedBuf)]) -> i32
+  (var [lost : i32 0])
+  (daemon-handle-db-exec-ex core db-name ref-kind ref-name body readonly-token? #f out lost))

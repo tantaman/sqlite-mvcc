@@ -536,6 +536,11 @@
         [bd (slice-to-bytes data dlen)])
     (box-new (tier-cache-cold-meta-checked! t bk bs bd))))
 
+(export-c (raft_br_tier_evict_clean_prefix [t : (Mut TierState)]
+                                           [prefix : (Ref (Slice u8 plen))] [plen : u64]) -> u64
+  (let ([bp (slice-to-bytes prefix plen)])
+    (tier-evict-clean-prefix! t bp)))
+
 (export-c (raft_br_key_is_mutable_meta [key : (Ref (Slice u8 klen))] [klen : u64]) -> i32
   (let ([bk (slice-to-bytes key klen)])
     (if (key-is-mutable-meta? (classify-object-key bk)) 1 0)))

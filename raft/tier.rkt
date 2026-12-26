@@ -55,6 +55,7 @@
   tier-has-key?
   tier-cache-cold-meta!
   tier-cache-cold-meta-checked!
+  tier-evict-clean-prefix!
   tier-build-flush-plan
   tier-build-checkpoint-payload)
 
@@ -299,6 +300,42 @@
                    (TierLookup LOOKUP_MISS (bytes-empty) (bytes-empty))))])))
       (TierLookup LOOKUP_MISS (bytes-empty) (bytes-empty)))))
 
+;; Check whether `key` belongs to tenant prefix `prefix`:
+;;   - empty `prefix` matches all keys (single-DB mode),
+;;   - non-empty `prefix` matches `key == prefix` or `key` starting with `<prefix>/`
+;;     (preventing `"app1"` from matching `"app10/meta/head"`).
+(define-fn (tier-key-matches-prefix? [key : (Ref Bytes)] [prefix : (Ref Bytes)]) -> bool
+  (let-view ([(ks kn) (bytes-slice key)])
+    (let-view ([(ps pn) (bytes-slice prefix)])
+      (cond
+        [(= pn 0) #t]
+        [(= kn pn) (slice-equal? ks 0 ps 0 pn)]
+        [(> kn pn)
+         (and (= (slice-ref ks pn) (trunc u8 47)) ;; '/'
+              (slice-equal? ks 0 ps 0 pn))]
+        [else #f]))))
+
+;; Evict all CLEAN (`dirty == 0`) cached entries under `prefix` (replicated via `OP_NOOP`
+;; flags bit 0 so cross-shard `POST /v1/dbs/{db}/sync` rehydration clears stale `TierState`
+;; entries on both leader and followers without losing unflushed dirty writes).
+(define-fn (tier-evict-clean-prefix! [t : (Mut TierState)] [prefix : (Ref Bytes)]) -> u64
+  (let ([to-remove (vec-new #:types (Bytes))])
+    (let-view ([m (field t objects)])
+      (hashmap-for-each m
+        (lambda ([k : (Ref Bytes)] [v : (Ref TierObj)])
+          (when (and (= (field v dirty) 0)
+                     (tier-key-matches-prefix? k prefix))
+            (vec-push! to-remove (bytes-clone k)))
+          (void))))
+    (let-view ([(rs rn) (vec-slice to-remove)])
+      (loop ([i : u64 0]) #:invariant (<= i rn)
+        (when (< i rn)
+          (let-view ([rk (slice-at rs i)])
+            (let-view #:mut ([m (field t objects)])
+              (ignore (hashmap-remove! m rk bytes-hash64 bytes-eq))))
+          (recur (+! i 1))))
+      rn)))
+
 ;; ============================================================================
 ;; Applying Checkpoint & S3 Snapshot Install
 ;; ============================================================================
@@ -489,6 +526,8 @@
 
     (cond
       [(= op OP_NOOP)
+       (when (!= (bitand flags (trunc u8 1)) 0)
+         (ignore (tier-evict-clean-prefix! t (field e key))))
        (RaftApplyResult OBJ_OK req-id idx OP_NOOP (trunc u8 0) (bytes-empty) (bytes-empty))]
 
       [(= op OP_PUT_OBJ)
@@ -974,3 +1013,34 @@
     (and (= short OBJ_ERR) (= over OBJ_ERR) (= wrong OBJ_ERR)
          (not aborted-open) orphan-open (not after-open) (= orphan OBJ_ERR)
          (= (tier-object-count ts) 0))))
+
+(define-test test-tier-evict-clean-prefix
+  (var [ts : TierState (tier-state-new)])
+  (let* ([a1-arr  : (Array u8 16) (array-make 97 49 47 109 101 116 97 47 104 101 97 100 0 0 0 0)]       ;; "a1/meta/head"
+         [a10-arr : (Array u8 16) (array-make 97 49 48 47 109 101 116 97 47 104 101 97 100 0 0 0)]      ;; "a10/meta/head"
+         [a1d-arr : (Array u8 16) (array-make 97 49 47 109 101 116 97 47 114 101 103 0 0 0 0 0)]        ;; "a1/meta/reg"
+         [pfx-arr : (Array u8 16) (array-make 97 49 0 0 0 0 0 0 0 0 0 0 0 0 0 0)]                       ;; "a1"
+         [ka1  (test-mk-bytes a1-arr 12)]
+         [ka10 (test-mk-bytes a10-arr 13)]
+         [ka1d (test-mk-bytes a1d-arr 11)]
+         [pfx  (test-mk-bytes pfx-arr 2)]
+         [cp   (checkpoint-payload-new 2 1)])
+    ;; Seed a1/meta/head and a10/meta/head as clean TSTATE_META_ONLY via snapshot install
+    (let-view #:mut ([ms (field cp metas)])
+      (vec-push! ms (MetaEtagPair (bytes-clone ka1)  (bytes-from-u8 (trunc u8 104)) (bytes-from-u8 (trunc u8 83)) (trunc u8 1)))
+      (vec-push! ms (MetaEtagPair (bytes-clone ka10) (bytes-from-u8 (trunc u8 105)) (bytes-from-u8 (trunc u8 84)) (trunc u8 1))))
+    (tier-install-s3-snapshot! ts 2 1 cp)
+    ;; Add one dirty write under a1/ so we verify dirty entries are preserved
+    (let* ([_w (test-apply ts (raft-entry-new 3 1 OP_PUT_OBJ (trunc u8 0) 3 (bytes-clone ka1d)
+                                              (bytes-empty) (bytes-empty) (bytes-from-u8 (trunc u8 7))))]
+           ;; Replicated OP_NOOP with flags=1, key="a1" evicts clean a1/* only!
+           [ev (tier-apply-entry! ts (raft-entry-new 4 1 OP_NOOP (trunc u8 1) 4 (bytes-clone pfx)
+                                                     (bytes-empty) (bytes-empty) (bytes-empty)))]
+           [lu-a1  (tier-lookup ts ka1)]
+           [lu-a10 (tier-lookup ts ka10)]
+           [lu-a1d (tier-lookup ts ka1d)])
+      (and (= (field ev status) OBJ_OK)
+           (= (field lu-a1 kind) LOOKUP_MISS)
+           (= (field lu-a10 kind) LOOKUP_META_ONLY)
+           (= (field lu-a1d kind) LOOKUP_HIT)
+           (= (tier-dirty-count ts) 1)))))

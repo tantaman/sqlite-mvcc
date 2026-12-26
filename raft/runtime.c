@@ -1185,7 +1185,7 @@ static int propose_sync(RaftNodeHandle *n, uint8_t op, uint8_t flags,
     prop.term = raft_br_node_term(n->raft);
     prop.deadline_ms = now + (timeout_ms > 0 ? timeout_ms : n->propose_timeout_ms);
 
-    uint64_t idx = (op == R_OP_NOOP)
+    uint64_t idx = (op == R_OP_NOOP && flags == 0 && klen == 0)
         ? raft_br_node_propose_noop(n->raft, prop.req_id, now)
         : raft_br_node_propose(n->raft, op, flags, prop.req_id,
                                safe_ptr(key, klen), klen,
@@ -3616,6 +3616,22 @@ int raft_node_wait_applied(RaftNodeHandle *n, uint64_t min_index, uint32_t timeo
 int raft_node_flush_s3(RaftNodeHandle *n) {
     if (!n) return -1;
     return run_one_s3_flush(n);
+}
+
+/* Replicate a clean-prefix TierState cache invalidation (`OP_NOOP` flags=1, key=prefix)
+ * so cross-shard tenant rehydration (`POST /v1/dbs/{db}/sync`) clears stale clean entries
+ * on leader and followers without disturbing unflushed dirty writes. */
+int32_t raft_node_invalidate_prefix_c(uint64_t raft_ptr,
+                                      const uint8_t *prefix, uint64_t prefix_len,
+                                      uint32_t timeout_ms) {
+    if (raft_ptr == 0) return -1;
+    RaftNodeHandle *n = (RaftNodeHandle *)(uintptr_t)raft_ptr;
+    if (atomic_load_explicit(&n->disk_faulted, memory_order_acquire) != 0) return -1;
+    int st = propose_sync(n, R_OP_NOOP, 1u,
+                          prefix, prefix_len,
+                          NULL, 0, NULL, 0, NULL, 0,
+                          timeout_ms > 0 ? timeout_ms : 5000);
+    return (st == DB_OBJ_OK) ? 0 : -1;
 }
 
 int raft_node_read_barrier(RaftNodeHandle *n, uint32_t timeout_ms) {

@@ -37,6 +37,7 @@ typedef enum {
 #define DAEMON_DISPATCH_READY_LEADER 3
 #define DAEMON_DISPATCH_RYW_WAIT     4
 #define DAEMON_DISPATCH_STRONG_TASK  5
+#define DAEMON_DISPATCH_EXEC_LANE    6
 
 #define DAEMON_HTTP_UNKNOWN          0
 #define DAEMON_HTTP_GET              1

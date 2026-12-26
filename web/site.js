@@ -151,7 +151,7 @@ const $btnClear = document.getElementById("pg-btn-clear");
 const $btnReset = document.getElementById("pg-btn-reset");
 const $fullLink = document.getElementById("pg-fullscreen-link");
 
-const worker = new Worker("./worker.js?v=6", { type: "module" });
+const worker = new Worker("./worker.js?v=7", { type: "module" });
 let nextMsgId = 1;
 const pending = new Map();
 let busy = true;

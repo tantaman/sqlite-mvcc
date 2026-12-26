@@ -38,12 +38,16 @@
          ROUTE_CLUSTER
          ROUTE_CLUSTER_MEMBERS
          ROUTE_CLUSTER_MEMBER_DELETE
+         ROUTE_MANIFESTS_LIST
+         ROUTE_MANIFESTS_UPLOAD
+         ROUTE_MANIFEST_DELETE
          ROUTE_DB_PIPELINE
          ROUTE_DB_EXECUTE
          ROUTE_DB_STATS
          ROUTE_DB_CHECKPOINT
          ROUTE_DB_SYNC
          ROUTE_DB_SWEEP
+         ROUTE_DB_EXEC
          ROUTE_BRANCH_LIST
          ROUTE_BRANCH_CREATE
          ROUTE_BRANCH_DELETE
@@ -62,6 +66,7 @@
          http-req-extract-bearer
          DaemonRoute
          daemon-valid-db-name?
+         valid-ref-name-bytes?
          daemon-parse-route)
 
 ;; ============================================================================
@@ -105,12 +110,16 @@
 (define-const ROUTE_CLUSTER               : i32 14)
 (define-const ROUTE_CLUSTER_MEMBERS       : i32 15)
 (define-const ROUTE_CLUSTER_MEMBER_DELETE : i32 16)
+(define-const ROUTE_MANIFESTS_LIST        : i32 17)
+(define-const ROUTE_MANIFESTS_UPLOAD      : i32 18)
+(define-const ROUTE_MANIFEST_DELETE       : i32 19)
 (define-const ROUTE_DB_PIPELINE           : i32 20)
 (define-const ROUTE_DB_EXECUTE         : i32 21)
 (define-const ROUTE_DB_STATS           : i32 22)
 (define-const ROUTE_DB_CHECKPOINT      : i32 23)
 (define-const ROUTE_DB_SYNC            : i32 24)
 (define-const ROUTE_DB_SWEEP           : i32 25)
+(define-const ROUTE_DB_EXEC            : i32 26)
 (define-const ROUTE_BRANCH_LIST        : i32 30)
 (define-const ROUTE_BRANCH_CREATE      : i32 31)
 (define-const ROUTE_BRANCH_DELETE      : i32 32)
@@ -714,6 +723,20 @@
     (lambda ([s : (Ref (Slice u8 n))] [n : u64])
       (s3-valid-ref-name-slice? s n))))
 
+(define-fn (is-hex-lower [c : u8]) -> bool #:inline always
+  (or (and (>= c 48) (<= c 57))
+      (and (>= c 97) (<= c 102))))
+
+(define-fn (is-sha256-hex-bytes? [b : (Ref Bytes)]) -> bool
+  (let ([n (bytes-len b)])
+    (if (!= n 64)
+        #f
+        (loop ([i : u64 0]) #:invariant (<= i 64)
+          (cond
+            [(= i 64) #t]
+            [(not (is-hex-lower (bytes-get b i))) #f]
+            [else (recur (+ i 1))])))))
+
 (define-struct DaemonRoute #:layout c
   [route-id           : i32]
   [ref-kind           : i32]   ;; 0 = branch (default main), 1 = snapshot
@@ -886,6 +909,28 @@
            (set-field! r route-id
              (if (= method HTTP_METHOD_POST) ROUTE_CLUSTER_MEMBERS ROUTE_METHOD_NOT_ALLOWED))
            (return r)]
+          [(sub-eq-exact target 0 pe (bytes-lit #"/v1/manifests"))
+           (set-field! r route-id
+             (cond [(= method HTTP_METHOD_GET)  ROUTE_MANIFESTS_LIST]
+                   [(= method HTTP_METHOD_POST) ROUTE_MANIFESTS_UPLOAD]
+                   [else ROUTE_METHOD_NOT_ALLOWED]))
+           (return r)]
+          [(and (> pe 14) (sub-eq-exact target 0 14 (bytes-lit #"/v1/manifests/")))
+           (let* ([sha-end (next-slash target 14 pe)]
+                  [sha-dec (url-decode-sub target 14 (- sha-end 14))])
+             (if (!= sha-end pe)
+                 (set-field! r route-id ROUTE_NOT_FOUND)
+                 (if (is-sha256-hex-bytes? sha-dec)
+                     (begin
+                       (let-view #:mut ([rn (field r ref-name)])
+                         (bytes-clear! rn)
+                         (bytes-append! rn sha-dec))
+                       (set-field! r route-id
+                         (if (= method HTTP_METHOD_DELETE)
+                             ROUTE_MANIFEST_DELETE
+                             ROUTE_METHOD_NOT_ALLOWED)))
+                     (set-field! r route-id ROUTE_BAD_REQUEST))))
+           (return r)]
           [(and (> pe 20) (sub-eq-exact target 0 20 (bytes-lit #"/v1/cluster/members/")))
            (let* ([id-end (next-slash target 20 pe)]
                   [id-len (- id-end 20)])
@@ -928,6 +973,9 @@
                      [(sub-eq-exact target s2-start s2-len (bytes-lit #"execute"))
                       (set-field! r route-id
                         (if (= method HTTP_METHOD_POST) ROUTE_DB_EXECUTE ROUTE_METHOD_NOT_ALLOWED))]
+                     [(sub-eq-exact target s2-start s2-len (bytes-lit #"exec"))
+                      (set-field! r route-id
+                        (if (= method HTTP_METHOD_POST) ROUTE_DB_EXEC ROUTE_METHOD_NOT_ALLOWED))]
                      [(sub-eq-exact target s2-start s2-len (bytes-lit #"stats"))
                       (set-field! r route-id
                         (if (= method HTTP_METHOD_GET) ROUTE_DB_STATS ROUTE_METHOD_NOT_ALLOWED))]

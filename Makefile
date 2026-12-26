@@ -88,9 +88,12 @@ DAEMON_CORE_BR_SRCS := daemon/baton.rkt daemon/http.rkt daemon/json.rkt daemon/s
 DAEMON_CORE_BR_OBJ  := $(BUILD_DIR)/daemon_core_br.o
 DAEMON_CORE_BR_HDR  := $(BUILD_DIR)/daemon_core_br.h
 DAEMON_CORE_BR_AUDIT := $(BUILD_DIR)/daemon_core_br.audit
-DAEMON_CORE_OBJ     := $(BUILD_DIR)/daemon_core.o
-DAEMON_HTTP_OBJ     := $(BUILD_DIR)/daemon_http_server.o
-DAEMON_LIB          := $(BUILD_DIR)/libsqlite_mvccd.a
+DAEMON_CORE_OBJ          := $(BUILD_DIR)/daemon_core.o
+DAEMON_HTTP_OBJ          := $(BUILD_DIR)/daemon_http_server.o
+DAEMON_EXEC_LANE_OBJ     := $(BUILD_DIR)/daemon_exec_lane.o
+DAEMON_EXEC_LANE_STUB_OBJ := $(BUILD_DIR)/daemon_exec_lane_stub.o
+EXEC_LANE_LIB            ?= $(DAEMON_EXEC_LANE_STUB_OBJ)
+DAEMON_LIB               := $(BUILD_DIR)/libsqlite_mvccd.a
 
 # Raft Write-Back `db_object_store_ops` Tier (`raft/`)
 RAFT_BEDROCK_SRCS := raft/types.rkt raft/codec.rkt raft/consensus.rkt raft/tier.rkt raft/bridge.rkt
@@ -346,7 +349,7 @@ dev:
 # Profile-Guided Optimization + LTO + native CPU tuning build (override with PGO_LTO=full)
 PGO_LTO ?= thin
 pgo:
-	@rm -rf $(BUILD_DIR)/pgo $(BUILD_DIR)/sqlite_core.o $(BUILD_DIR)/sqlite_core.a $(BUILD_DIR)/c_api.o $(BUILD_DIR)/c_mem.o $(BUILD_DIR)/s3_store.o $(BUILD_DIR)/s3_runtime.o $(BUILD_DIR)/libsqlite_mvcc.a $(BUILD_DIR)/libsqlite_mvcc.dylib $(BUILD_DIR)/libsqlite_mvcc.so $(BUILD_DIR)/daemon_core_br.o $(BUILD_DIR)/daemon_core.o $(BUILD_DIR)/daemon_http_server.o $(BUILD_DIR)/libsqlite_mvccd.a $(BUILD_DIR)/raft_core.o $(BUILD_DIR)/raft_runtime.o $(BUILD_DIR)/raft_tls.o $(BUILD_DIR)/raft_s3_http.o $(BUILD_DIR)/libmvcc_raft.a
+	@rm -rf $(BUILD_DIR)/pgo $(BUILD_DIR)/sqlite_core.o $(BUILD_DIR)/sqlite_core.a $(BUILD_DIR)/c_api.o $(BUILD_DIR)/c_mem.o $(BUILD_DIR)/s3_store.o $(BUILD_DIR)/s3_runtime.o $(BUILD_DIR)/libsqlite_mvcc.a $(BUILD_DIR)/libsqlite_mvcc.dylib $(BUILD_DIR)/libsqlite_mvcc.so $(BUILD_DIR)/daemon_core_br.o $(BUILD_DIR)/daemon_core.o $(BUILD_DIR)/daemon_http_server.o $(DAEMON_EXEC_LANE_OBJ) $(DAEMON_EXEC_LANE_STUB_OBJ) $(BUILD_DIR)/libsqlite_mvccd.a $(BUILD_DIR)/raft_core.o $(BUILD_DIR)/raft_runtime.o $(BUILD_DIR)/raft_tls.o $(BUILD_DIR)/raft_s3_http.o $(BUILD_DIR)/libmvcc_raft.a
 	@mkdir -p $(PGO_RAW_DIR)
 	$(MAKE) LTO=$(PGO_LTO) NATIVE=1 PGO=gen all bakeoff speedtest1 volcano-bench
 	./$(BUILD_DIR)/speedtest1_mvcc --size 25 --testset main :memory: >/dev/null
@@ -360,7 +363,7 @@ pgo:
 	./$(BUILD_DIR)/bakeoff_mvcc --mem --scale 50 --speedtest --counted >/dev/null
 	./$(BUILD_DIR)/volcano_bench --runs 1 --scale 25 >/dev/null
 	$(LLVM_PROFDATA) merge -output=$(PGO_PROFDATA) $(PGO_RAW_DIR)/*.profraw
-	@rm -f $(BUILD_DIR)/sqlite_core.o $(BUILD_DIR)/sqlite_core.a $(BUILD_DIR)/c_api.o $(BUILD_DIR)/c_mem.o $(BUILD_DIR)/s3_store.o $(BUILD_DIR)/s3_runtime.o $(BUILD_DIR)/libsqlite_mvcc.a $(BUILD_DIR)/libsqlite_mvcc.dylib $(BUILD_DIR)/libsqlite_mvcc.so $(BUILD_DIR)/daemon_core_br.o $(BUILD_DIR)/daemon_core.o $(BUILD_DIR)/daemon_http_server.o $(BUILD_DIR)/libsqlite_mvccd.a $(BUILD_DIR)/raft_core.o $(BUILD_DIR)/raft_runtime.o $(BUILD_DIR)/raft_tls.o $(BUILD_DIR)/raft_s3_http.o $(BUILD_DIR)/libmvcc_raft.a
+	@rm -f $(BUILD_DIR)/sqlite_core.o $(BUILD_DIR)/sqlite_core.a $(BUILD_DIR)/c_api.o $(BUILD_DIR)/c_mem.o $(BUILD_DIR)/s3_store.o $(BUILD_DIR)/s3_runtime.o $(BUILD_DIR)/libsqlite_mvcc.a $(BUILD_DIR)/libsqlite_mvcc.dylib $(BUILD_DIR)/libsqlite_mvcc.so $(BUILD_DIR)/daemon_core_br.o $(BUILD_DIR)/daemon_core.o $(BUILD_DIR)/daemon_http_server.o $(DAEMON_EXEC_LANE_OBJ) $(DAEMON_EXEC_LANE_STUB_OBJ) $(BUILD_DIR)/libsqlite_mvccd.a $(BUILD_DIR)/raft_core.o $(BUILD_DIR)/raft_runtime.o $(BUILD_DIR)/raft_tls.o $(BUILD_DIR)/raft_s3_http.o $(BUILD_DIR)/libmvcc_raft.a
 	$(MAKE) LTO=$(PGO_LTO) NATIVE=1 PGO=use all bakeoff speedtest1 volcano-bench
 
 $(BUILD_DIR):
@@ -484,20 +487,26 @@ $(DAEMON_CORE_OBJ): daemon/core.c daemon/core.h raft/raft_store.h include/mvcc_s
 $(DAEMON_HTTP_OBJ): daemon/http_server.c daemon/http_server.h daemon/poller.h daemon/core.h raft/raft_store.h include/mvcc_sqlite.h $(DAEMON_CORE_BR_HDR) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Iraft -I$(BUILD_DIR) -c daemon/http_server.c -o $@
 
-$(DAEMON_LIB): $(DAEMON_CORE_OBJ) $(DAEMON_HTTP_OBJ) $(DAEMON_CORE_BR_OBJ)
+$(DAEMON_EXEC_LANE_OBJ): daemon/exec_lane.c daemon/exec_lane.h include/mvcc_sqlite.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -I$(BUILD_DIR) -c daemon/exec_lane.c -o $@
+
+$(DAEMON_EXEC_LANE_STUB_OBJ): daemon/exec_lane_stub.c daemon/exec_lane.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -I$(BUILD_DIR) -c daemon/exec_lane_stub.c -o $@
+
+$(DAEMON_LIB): $(DAEMON_CORE_OBJ) $(DAEMON_HTTP_OBJ) $(DAEMON_EXEC_LANE_OBJ) $(DAEMON_CORE_BR_OBJ)
 	@rm -f $@
 	$(AR) rcs $@ $^
 
-$(DAEMON_BIN): daemon/main.c daemon/core.h daemon/http_server.h raft/raft_store.h $(DAEMON_LIB) $(RAFT_LIB) $(STATIC_LIB)
-	$(CC) $(CFLAGS) -Iraft -I$(BUILD_DIR) daemon/main.c $(DAEMON_LIB) $(RAFT_LIB) $(STATIC_LIB) $(LDFLAGS) -o $@
+$(DAEMON_BIN): daemon/main.c daemon/core.h daemon/http_server.h raft/raft_store.h $(DAEMON_LIB) $(RAFT_LIB) $(STATIC_LIB) $(EXEC_LANE_LIB)
+	$(CC) $(CFLAGS) -Iraft -I$(BUILD_DIR) daemon/main.c $(DAEMON_LIB) $(RAFT_LIB) $(STATIC_LIB) $(EXEC_LANE_LIB) $(LDFLAGS) -o $@
 
 daemon: $(DAEMON_BIN)
 
-test-daemon-server: $(DAEMON_LIB) $(RAFT_LIB) $(STATIC_LIB) tests/test_daemon_server.c tests/http_client.h | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_server.c $(DAEMON_LIB) $(RAFT_LIB) $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_daemon_server
+test-daemon-server: $(DAEMON_LIB) $(RAFT_LIB) $(STATIC_LIB) $(EXEC_LANE_LIB) tests/test_daemon_server.c tests/http_client.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_server.c $(DAEMON_LIB) $(RAFT_LIB) $(STATIC_LIB) $(EXEC_LANE_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_daemon_server
 
-test-daemon-raft: $(DAEMON_LIB) $(RAFT_LIB) $(STATIC_LIB) tests/test_daemon_raft.c | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_raft.c $(DAEMON_LIB) $(RAFT_LIB) $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_daemon_raft
+test-daemon-raft: $(DAEMON_LIB) $(RAFT_LIB) $(STATIC_LIB) $(EXEC_LANE_LIB) tests/test_daemon_raft.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_raft.c $(DAEMON_LIB) $(RAFT_LIB) $(STATIC_LIB) $(EXEC_LANE_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_daemon_raft
 
 # Bedrock-Verified Raft Write-Back `db_object_store_ops` Tier
 $(RAFT_CORE_OBJ): $(RAFT_BEDROCK_SRCS) sqlite/common/bytes.rkt sqlite/common/crc32.rkt | $(BUILD_DIR)
@@ -757,8 +766,8 @@ PERF_FUZZ_STORAGE ?= file
 PERF_FUZZ_ARGS  ?=
 
 .PHONY: perf-fuzz perf-fuzz-run
-perf-fuzz: $(DAEMON_LIB) $(RAFT_LIB) $(STATIC_LIB) $(PERF_FUZZ_SRCS) $(wildcard tests/perf_fuzz/*.h) tests/fuzz_common.h tests/http_client.h tests/s3_server.h | $(BUILD_DIR)
-	$(CC) -O2 -g -std=c11 -Wall -Wextra -Iinclude -Iraft -I$(BUILD_DIR) $(PERF_FUZZ_SRCS) $(DAEMON_LIB) $(RAFT_LIB) $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/perf_fuzz
+perf-fuzz: $(DAEMON_LIB) $(RAFT_LIB) $(STATIC_LIB) $(EXEC_LANE_LIB) $(PERF_FUZZ_SRCS) $(wildcard tests/perf_fuzz/*.h) tests/fuzz_common.h tests/http_client.h tests/s3_server.h | $(BUILD_DIR)
+	$(CC) -O2 -g -std=c11 -Wall -Wextra -Iinclude -Iraft -I$(BUILD_DIR) $(PERF_FUZZ_SRCS) $(DAEMON_LIB) $(RAFT_LIB) $(STATIC_LIB) $(EXEC_LANE_LIB) $(LDFLAGS) -o $(BUILD_DIR)/perf_fuzz
 
 # Runs every ring and prints the report. PERF_FUZZ_BASE=<file> compares it with
 # an earlier run. PERF_FUZZ_STORAGE is file, memory, object or all, and
@@ -840,11 +849,16 @@ $(TSAN_DIR)/daemon_core_br.o: $(DAEMON_CORE_BR_SRCS) | $(TSAN_DIR)
 	./bin/lang-maker build daemon/server_bridge.rkt \
 		-o $@ --external-runtime --whole-program --sanitize=thread $(BEDROCK_CORE_FLAGS)
 
-$(BUILD_DIR)/test_daemon_server_tsan: $(TSAN_DIR)/daemon_core_br.o $(DAEMON_CORE_BR_HDR) $(TSAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(TSAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_server.c tests/http_client.h | $(BUILD_DIR)
-	$(CC) $(TSAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_server.c daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(TSAN_DIR)/daemon_core_br.o $(TSAN_DIR)/raft_core.o $(TSAN_STATIC_LIB) $(LDFLAGS) -o $@
+$(TSAN_DIR)/daemon_exec_lane_stub.o: daemon/exec_lane_stub.c daemon/exec_lane.h | $(TSAN_DIR)
+	$(CC) $(TSAN_CFLAGS) -I$(BUILD_DIR) -c daemon/exec_lane_stub.c -o $@
 
-$(BUILD_DIR)/test_daemon_raft_tsan: $(TSAN_DIR)/daemon_core_br.o $(DAEMON_CORE_BR_HDR) $(TSAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(TSAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_raft.c | $(BUILD_DIR)
-	$(CC) $(TSAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_raft.c daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(TSAN_DIR)/daemon_core_br.o $(TSAN_DIR)/raft_core.o $(TSAN_STATIC_LIB) $(LDFLAGS) -o $@
+TSAN_EXEC_LANE_LIB ?= $(TSAN_DIR)/daemon_exec_lane_stub.o
+
+$(BUILD_DIR)/test_daemon_server_tsan: $(TSAN_DIR)/daemon_core_br.o $(DAEMON_CORE_BR_HDR) $(TSAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(TSAN_STATIC_LIB) $(TSAN_EXEC_LANE_LIB) daemon/core.c daemon/http_server.c daemon/exec_lane.c daemon/exec_lane.h raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_server.c tests/http_client.h | $(BUILD_DIR)
+	$(CC) $(TSAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_server.c daemon/core.c daemon/http_server.c daemon/exec_lane.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(TSAN_DIR)/daemon_core_br.o $(TSAN_DIR)/raft_core.o $(TSAN_STATIC_LIB) $(TSAN_EXEC_LANE_LIB) $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/test_daemon_raft_tsan: $(TSAN_DIR)/daemon_core_br.o $(DAEMON_CORE_BR_HDR) $(TSAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(TSAN_STATIC_LIB) $(TSAN_EXEC_LANE_LIB) daemon/core.c daemon/http_server.c daemon/exec_lane.c daemon/exec_lane.h raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_raft.c | $(BUILD_DIR)
+	$(CC) $(TSAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_raft.c daemon/core.c daemon/http_server.c daemon/exec_lane.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(TSAN_DIR)/daemon_core_br.o $(TSAN_DIR)/raft_core.o $(TSAN_STATIC_LIB) $(TSAN_EXEC_LANE_LIB) $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/test_replication_tsan: $(TSAN_STATIC_LIB) tests/test_replication.c | $(BUILD_DIR)
 	$(CC) $(TSAN_CFLAGS) tests/test_replication.c $(TSAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_replication_tsan
@@ -952,11 +966,16 @@ $(ASAN_DIR)/daemon_core_br.o: $(DAEMON_CORE_BR_SRCS) | $(ASAN_DIR)
 	./bin/lang-maker build daemon/server_bridge.rkt \
 		-o $@ --external-runtime --whole-program --sanitize=address $(BEDROCK_CORE_FLAGS)
 
-$(BUILD_DIR)/test_daemon_server_asan: $(ASAN_DIR)/daemon_core_br.o $(DAEMON_CORE_BR_HDR) $(ASAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(ASAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_server.c tests/http_client.h | $(BUILD_DIR)
-	$(CC) $(ASAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_server.c daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(ASAN_DIR)/daemon_core_br.o $(ASAN_DIR)/raft_core.o $(ASAN_STATIC_LIB) $(LDFLAGS) -o $@
+$(ASAN_DIR)/daemon_exec_lane_stub.o: daemon/exec_lane_stub.c daemon/exec_lane.h | $(ASAN_DIR)
+	$(CC) $(ASAN_CFLAGS) -I$(BUILD_DIR) -c daemon/exec_lane_stub.c -o $@
 
-$(BUILD_DIR)/test_daemon_raft_asan: $(ASAN_DIR)/daemon_core_br.o $(DAEMON_CORE_BR_HDR) $(ASAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(ASAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_raft.c | $(BUILD_DIR)
-	$(CC) $(ASAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_raft.c daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(ASAN_DIR)/daemon_core_br.o $(ASAN_DIR)/raft_core.o $(ASAN_STATIC_LIB) $(LDFLAGS) -o $@
+ASAN_EXEC_LANE_LIB ?= $(ASAN_DIR)/daemon_exec_lane_stub.o
+
+$(BUILD_DIR)/test_daemon_server_asan: $(ASAN_DIR)/daemon_core_br.o $(DAEMON_CORE_BR_HDR) $(ASAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(ASAN_STATIC_LIB) $(ASAN_EXEC_LANE_LIB) daemon/core.c daemon/http_server.c daemon/exec_lane.c daemon/exec_lane.h raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_server.c tests/http_client.h | $(BUILD_DIR)
+	$(CC) $(ASAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_server.c daemon/core.c daemon/http_server.c daemon/exec_lane.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(ASAN_DIR)/daemon_core_br.o $(ASAN_DIR)/raft_core.o $(ASAN_STATIC_LIB) $(ASAN_EXEC_LANE_LIB) $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/test_daemon_raft_asan: $(ASAN_DIR)/daemon_core_br.o $(DAEMON_CORE_BR_HDR) $(ASAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(ASAN_STATIC_LIB) $(ASAN_EXEC_LANE_LIB) daemon/core.c daemon/http_server.c daemon/exec_lane.c daemon/exec_lane.h raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_raft.c | $(BUILD_DIR)
+	$(CC) $(ASAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_raft.c daemon/core.c daemon/http_server.c daemon/exec_lane.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(ASAN_DIR)/daemon_core_br.o $(ASAN_DIR)/raft_core.o $(ASAN_STATIC_LIB) $(ASAN_EXEC_LANE_LIB) $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/fuzz_daemon_proto_asan: $(ASAN_DIR)/daemon_proto.o $(DAEMON_PROTO_HDR) $(ASAN_STATIC_LIB) tests/fuzz_daemon_proto.c | $(BUILD_DIR)
 	$(CC) $(ASAN_CFLAGS) -DFUZZ_STANDALONE tests/fuzz_daemon_proto.c $(ASAN_DIR)/daemon_proto.o $(ASAN_STATIC_LIB) $(LDFLAGS) -o $@
@@ -1024,8 +1043,13 @@ $(UBSAN_DIR)/raft_core.o: $(RAFT_BEDROCK_SRCS) | $(UBSAN_DIR)
 	./bin/lang-maker build raft/bridge.rkt \
 		-o $@ --external-runtime --whole-program --sanitize=undefined $(BEDROCK_CORE_FLAGS)
 
-$(BUILD_DIR)/test_daemon_server_ubsan: $(UBSAN_DIR)/daemon_core_br.o $(DAEMON_CORE_BR_HDR) $(UBSAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(UBSAN_STATIC_LIB) daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_server.c tests/http_client.h | $(BUILD_DIR)
-	$(CC) $(UBSAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_server.c daemon/core.c daemon/http_server.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(UBSAN_DIR)/daemon_core_br.o $(UBSAN_DIR)/raft_core.o $(UBSAN_STATIC_LIB) $(LDFLAGS) -o $@
+$(UBSAN_DIR)/daemon_exec_lane_stub.o: daemon/exec_lane_stub.c daemon/exec_lane.h | $(UBSAN_DIR)
+	$(CC) $(UBSAN_CFLAGS) -I$(BUILD_DIR) -c daemon/exec_lane_stub.c -o $@
+
+UBSAN_EXEC_LANE_LIB ?= $(UBSAN_DIR)/daemon_exec_lane_stub.o
+
+$(BUILD_DIR)/test_daemon_server_ubsan: $(UBSAN_DIR)/daemon_core_br.o $(DAEMON_CORE_BR_HDR) $(UBSAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(UBSAN_STATIC_LIB) $(UBSAN_EXEC_LANE_LIB) daemon/core.c daemon/http_server.c daemon/exec_lane.c daemon/exec_lane.h raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_server.c tests/http_client.h | $(BUILD_DIR)
+	$(CC) $(UBSAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_server.c daemon/core.c daemon/http_server.c daemon/exec_lane.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(UBSAN_DIR)/daemon_core_br.o $(UBSAN_DIR)/raft_core.o $(UBSAN_STATIC_LIB) $(UBSAN_EXEC_LANE_LIB) $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/fuzz_daemon_proto_ubsan: $(UBSAN_DIR)/daemon_proto.o $(DAEMON_PROTO_HDR) $(UBSAN_STATIC_LIB) tests/fuzz_daemon_proto.c | $(BUILD_DIR)
 	$(CC) $(UBSAN_CFLAGS) -DFUZZ_STANDALONE tests/fuzz_daemon_proto.c $(UBSAN_DIR)/daemon_proto.o $(UBSAN_STATIC_LIB) $(LDFLAGS) -o $@
@@ -1247,12 +1271,13 @@ cf-deploy: pages-site
 test-wasm-sqlite: $(WASM_BIN)
 	node tests/wasm/sqlite-cli-test.mjs $(WASM_BIN)
 	node tests/wasm/agents-demo-test.mjs $(WASM_BIN)
+	node tests/wasm/worker-rpc-test.mjs $(WASM_BIN)
 
 web: $(WASM_BIN) $(WASM_BEDROCKC)
 	node web/serve.mjs
 
 clean:
-	rm -rf $(BUILD_DIR)
+	rm -rf $(BUILD_DIR) $(CLEAN_EXTRA)
 
 -include tests/sql_suites/suites.mk
 -include Makefile.local

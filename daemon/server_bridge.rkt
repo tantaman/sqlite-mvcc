@@ -311,12 +311,12 @@
                        (format-http-wire-resp-raft core (field ct http-status)
                                                    (bytes-lit "application/json")
                                                    b (!= keep_alive 0) #f #f
-                                                   (field ct lost-leadership?)
+                                                   (field ct lost-leadership?) #f
                                                    raft-on (field ct out-raft-index))
                        (format-http-wire-resp-raft core (field ct http-status)
                                                    (bytes-lit "application/json")
                                                    (bytes-lit "{}") (!= keep_alive 0) #f #f
-                                                   (field ct lost-leadership?)
+                                                   (field ct lost-leadership?) #f
                                                    raft-on (field ct out-raft-index))))])
       (box-new (WireBuf wire)))))
 
@@ -438,6 +438,60 @@
 (export-c (daemon_br_dispatch_wire_copy [dr : (Ref DispatchResult)]
                                         [dst : (Mut (Slice u8 cap))] [cap : u64]) -> u64
   (let-view ([w (field dr wire-resp)]) (copy-bytes-out w dst cap)))
+
+(export-c (daemon_br_dispatch_exec_ref_kind [dr : (Ref DispatchResult)]) -> i32
+  (field dr exec-ref-kind))
+
+(export-c (daemon_br_dispatch_exec_consistency [dr : (Ref DispatchResult)]) -> i32
+  (field dr exec-consistency))
+
+(export-c (daemon_br_dispatch_exec_readonly [dr : (Ref DispatchResult)]) -> i32
+  (if (field dr exec-readonly?) 1 0))
+
+(export-c (daemon_br_dispatch_exec_is_tx [dr : (Ref DispatchResult)]) -> i32
+  (if (field dr exec-is-tx?) 1 0))
+
+(export-c (daemon_br_dispatch_exec_db_len [dr : (Ref DispatchResult)]) -> u64
+  (let-view ([b (field dr exec-db-name)]) (bytes-len b)))
+
+(export-c (daemon_br_dispatch_exec_db_copy [dr : (Ref DispatchResult)]
+                                           [dst : (Mut (Slice u8 cap))] [cap : u64]) -> u64
+  (let-view ([b (field dr exec-db-name)]) (copy-bytes-out b dst cap)))
+
+(export-c (daemon_br_dispatch_exec_ref_len [dr : (Ref DispatchResult)]) -> u64
+  (let-view ([b (field dr exec-ref-name)]) (bytes-len b)))
+
+(export-c (daemon_br_dispatch_exec_ref_copy [dr : (Ref DispatchResult)]
+                                            [dst : (Mut (Slice u8 cap))] [cap : u64]) -> u64
+  (let-view ([b (field dr exec-ref-name)]) (copy-bytes-out b dst cap)))
+
+(export-c (daemon_br_dispatch_exec_body_len [dr : (Ref DispatchResult)]) -> u64
+  (let-view ([b (field dr exec-body)]) (bytes-len b)))
+
+(export-c (daemon_br_dispatch_exec_body_copy [dr : (Ref DispatchResult)]
+                                             [dst : (Mut (Slice u8 cap))] [cap : u64]) -> u64
+  (let-view ([b (field dr exec-body)]) (copy-bytes-out b dst cap)))
+
+(export-c (daemon_br_exec_lane [h : (Ref DaemonCoreHandle)]
+                               [db : (Ref (Slice u8 dlen))] [dlen : u64]
+                               [ref_kind : i32]
+                               [ref : (Ref (Slice u8 rlen))] [rlen : u64]
+                               [body : (Ref (Slice u8 blen))] [blen : u64]
+                               [readonly : i32]
+                               [force_sync : i32]
+                               [out_meta : (Mut (Slice i32 mlen))] [mlen : u64]) -> (Box WireBuf)
+  (let-view ([core (shared-deref (field h sh))])
+    (let ([dbn  (slice-to-bytes db dlen)]
+          [refn (slice-to-bytes ref rlen)]
+          [bod  (slice-to-bytes body blen)])
+      (var [out : BoundedBuf (bbuf-new 512 (field (field core cfg) max-response-bytes))])
+      (var [lost : i32 0])
+      (let ([st (daemon-handle-db-exec-ex core dbn ref_kind refn bod
+                                          (!= readonly 0) (!= force_sync 0)
+                                          out lost)])
+        (when (>= mlen 1) (slice-set! out_meta 0 st))
+        (when (>= mlen 2) (slice-set! out_meta 1 lost))
+        (box-new (WireBuf (replace-field! out buf (bytes-empty))))))))
 
 (export-c (daemon_br_dispatch_take_task [dr : (Mut DispatchResult)]) -> (Box DaemonTask)
   (let ([opt (replace-field! dr task (TaskNone))])

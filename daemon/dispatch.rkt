@@ -18,6 +18,7 @@
          DISPATCH_READY_LEADER
          DISPATCH_RYW_WAIT
          DISPATCH_STRONG_TASK
+         DISPATCH_EXEC_LANE
          ROUTING_DEFAULT
          ROUTING_FORWARD
          ROUTING_REJECT
@@ -38,6 +39,7 @@
 (define-const DISPATCH_READY_LEADER : i32 3)
 (define-const DISPATCH_RYW_WAIT     : i32 4)
 (define-const DISPATCH_STRONG_TASK  : i32 5)
+(define-const DISPATCH_EXEC_LANE    : i32 6)
 
 (define-const ROUTING_DEFAULT : i32 0)
 (define-const ROUTING_FORWARD : i32 1)
@@ -48,31 +50,39 @@
   (TaskSome [val : DaemonTask]))
 
 (define-struct DispatchResult #:layout c
-  [kind             : i32]
-  [keep-alive-out?  : bool]
-  [close-after?     : bool]
-  [is-head?         : bool]
-  [allow-forward?   : bool]
-  [has-fwd?         : bool]
-  [target-worker-id : u16]
-  [min-raft-index   : u64]
-  [peer-url         : Bytes]
-  [fwd-method       : i32]
-  [fwd-consistency  : i32]
-  [fwd-routing      : i32]
-  [fwd-hop          : u64]
-  [fwd-min-raft     : u64]
-  [fwd-target       : Bytes]
-  [fwd-bearer       : Bytes]
-  [fwd-body         : Bytes]
-  [wire-resp        : Bytes]
-  [task             : OptTask])
+  [kind              : i32]
+  [keep-alive-out?   : bool]
+  [close-after?      : bool]
+  [is-head?          : bool]
+  [allow-forward?    : bool]
+  [has-fwd?          : bool]
+  [target-worker-id  : u16]
+  [min-raft-index    : u64]
+  [peer-url          : Bytes]
+  [fwd-method        : i32]
+  [fwd-consistency   : i32]
+  [fwd-routing       : i32]
+  [fwd-hop           : u64]
+  [fwd-min-raft      : u64]
+  [fwd-target        : Bytes]
+  [fwd-bearer        : Bytes]
+  [fwd-body          : Bytes]
+  [wire-resp         : Bytes]
+  [task              : OptTask]
+  [exec-ref-kind     : i32]
+  [exec-consistency  : i32]
+  [exec-readonly?    : bool]
+  [exec-is-tx?       : bool]
+  [exec-db-name      : Bytes]
+  [exec-ref-name     : Bytes]
+  [exec-body         : Bytes])
 
 (define-fn (make-sync-result [keep-alive? : bool] [close-after? : bool] [wire : Bytes]) -> DispatchResult
   (DispatchResult DISPATCH_SYNC_RESP keep-alive? close-after? #f #f #f 0 0
                   (bytes-empty) 0 0 0 0 0
                   (bytes-empty) (bytes-empty) (bytes-empty)
-                  wire (TaskNone)))
+                  wire (TaskNone)
+                  0 0 #f #f (bytes-empty) (bytes-empty) (bytes-empty)))
 
 (define-fn (make-forward-result [peer-url : Bytes]
                                 [keep-alive? : bool]
@@ -87,7 +97,8 @@
   (DispatchResult DISPATCH_FORWARD keep-alive? #f (= method HTTP_METHOD_HEAD) #t #t 0 min-raft
                   peer-url method consistency routing hop min-raft
                   target bearer body
-                  (bytes-empty) (TaskNone)))
+                  (bytes-empty) (TaskNone)
+                  0 0 #f #f (bytes-empty) (bytes-empty) (bytes-empty)))
 
 (define-fn (http-reason-phrase [status : i32]) -> Bytes
   (switch status
@@ -155,6 +166,7 @@
 
 (define-fn (build-raft-extra-hdrs [core : (Ref DaemonCoreState)]
                                   [retry-after? : bool]
+                                  [retry-safe? : bool]
                                   [has-raft-idx? : bool]
                                   [raft-idx : u64]) -> Bytes
   (unless (daemon-core-raft-enabled? core)
@@ -163,7 +175,7 @@
          [role (daemon-raft-role-str core)]
          [lurl (daemon-raft-leader-url core)]
          [idx  (if has-raft-idx? raft-idx (dsql-raft-last-applied rptr))]
-         [out  (bytes-with-cap 256)])
+         [out  (bytes-with-cap 288)])
     (bytes-append-lit! out "X-MVCC-Role: ")
     (bytes-append! out role)
     (bytes-append-lit! out "\r\nX-MVCC-Raft-Index: ")
@@ -175,6 +187,8 @@
       (bytes-append-lit! out "\r\n"))
     (when retry-after?
       (bytes-append-lit! out "Retry-After: 1\r\n"))
+    (when retry-safe?
+      (bytes-append-lit! out "X-MVCC-Retry-Safe: 1\r\n"))
     out))
 
 (define-fn (format-http-wire-resp-raft [core : (Ref DaemonCoreState)]
@@ -185,9 +199,10 @@
                                        [add-www-auth? : bool]
                                        [is-head? : bool]
                                        [retry-after? : bool]
+                                       [retry-safe? : bool]
                                        [has-raft-idx? : bool]
                                        [raft-idx : u64]) -> Bytes
-  (let ([eh (build-raft-extra-hdrs core retry-after? has-raft-idx? raft-idx)])
+  (let ([eh (build-raft-extra-hdrs core retry-after? retry-safe? has-raft-idx? raft-idx)])
     (format-http-wire-resp-ex status content-type body keep-alive? add-www-auth? is-head? eh)))
 
 (define-fn (format-http-wire-error [status : i32]
@@ -208,7 +223,7 @@
   (daemon-format-error-json! eb code 0 msg)
   (let-view ([b (field eb buf)])
     (format-http-wire-resp-raft core status (bytes-lit "application/json")
-                                b keep-alive? (= status 401) #f #f #f 0)))
+                                b keep-alive? (= status 401) #f #f #f #f 0)))
 
 (define-fn (sync-error-result! [core : (Ref DaemonCoreState)]
                                [status : i32]
@@ -229,9 +244,10 @@
     (atomic-fetch-add! et 1 #:order relaxed))
   (var [eb : BoundedBuf (bbuf-new 256 0)])
   (daemon-format-not-leader-json! core eb msg)
+  ;; Pre-execution rejection: request never touched SQLite, so client may safely retry on leader.
   (let ([wire (let-view ([b (field eb buf)])
                 (format-http-wire-resp-raft core 503 (bytes-lit "application/json")
-                                            b keep-alive? #f #f #t #f 0))])
+                                            b keep-alive? #f #f #t #t #f 0))])
     (make-sync-result keep-alive? (not keep-alive?) wire)))
 
 (define-fn (daemon-dispatch-http! [core : (Ref DaemonCoreState)]
@@ -269,7 +285,7 @@
       (when (= rid ROUTE_HEALTHZ)
         (let ([wire (format-http-wire-resp-raft core 200 (bytes-lit "application/json")
                                                 (bytes-lit "{\"status\":\"ok\"}")
-                                                keep-alive-in? #f is-head? #f #f 0)])
+                                                keep-alive-in? #f is-head? #f #f #f 0)])
           (return (make-sync-result keep-alive-in? (not keep-alive-in?) wire))))
 
       (when (= rid ROUTE_READYZ)
@@ -278,33 +294,34 @@
           (when down
             (let ([wire (format-http-wire-resp-raft core 503 (bytes-lit "application/json")
                                                     (bytes-lit "{\"status\":\"shutting_down\"}")
-                                                    #f #f is-head? #f #f 0)])
+                                                    #f #f is-head? #f #f #f 0)])
               (return (make-sync-result #f #t wire))))
           (when raft-on
             (unless (dsql-raft-is-healthy? rptr)
               (let ([wire (format-http-wire-resp-raft core 503 (bytes-lit "application/json")
                                                       (bytes-lit "{\"status\":\"unhealthy\"}")
-                                                      keep-alive-in? #f is-head? #f #f 0)])
+                                                      keep-alive-in? #f is-head? #f #f #f 0)])
                 (return (make-sync-result keep-alive-in? (not keep-alive-in?) wire))))
             (when ready-leader
               (unless (dsql-raft-is-leader? rptr)
                 (let ([wire (format-http-wire-resp-raft core 503 (bytes-lit "application/json")
                                                         (bytes-lit "{\"status\":\"not_leader\"}")
-                                                        keep-alive-in? #f is-head? #f #f 0)])
+                                                        keep-alive-in? #f is-head? #f #f #f 0)])
                   (return (make-sync-result keep-alive-in? (not keep-alive-in?) wire))))
               ;; Confirm live quorum leadership off the reactor thread via Raft §8 ReadIndex
               (return (DispatchResult DISPATCH_READY_LEADER keep-alive-in? #f is-head? #f #f 0 0
                                       (bytes-empty) 0 0 0 0 0
                                       (bytes-empty) (bytes-empty) (bytes-empty)
-                                      (bytes-empty) (TaskNone))))
+                                      (bytes-empty) (TaskNone)
+                                      0 0 #f #f (bytes-empty) (bytes-empty) (bytes-empty))))
             (when (= (dsql-raft-leader-id rptr) 0)
               (let ([wire (format-http-wire-resp-raft core 503 (bytes-lit "application/json")
                                                       (bytes-lit "{\"status\":\"no_leader\"}")
-                                                      keep-alive-in? #f is-head? #f #f 0)])
+                                                      keep-alive-in? #f is-head? #f #f #f 0)])
                 (return (make-sync-result keep-alive-in? (not keep-alive-in?) wire)))))
           (let ([wire (format-http-wire-resp-raft core 200 (bytes-lit "application/json")
                                                   (bytes-lit "{\"status\":\"ready\"}")
-                                                  keep-alive-in? #f is-head? #f #f 0)])
+                                                  keep-alive-in? #f is-head? #f #f #f 0)])
             (return (make-sync-result keep-alive-in? (not keep-alive-in?) wire)))))
 
       (when (= rid ROUTE_BAD_REQUEST)
@@ -332,7 +349,10 @@
                               (= rid ROUTE_DB_CHECKPOINT)
                               (= rid ROUTE_DB_SWEEP)
                               (= rid ROUTE_CLUSTER_MEMBERS)
-                              (= rid ROUTE_CLUSTER_MEMBER_DELETE))])
+                              (= rid ROUTE_CLUSTER_MEMBER_DELETE)
+                              (= rid ROUTE_MANIFESTS_LIST)
+                              (= rid ROUTE_MANIFESTS_UPLOAD)
+                              (= rid ROUTE_MANIFEST_DELETE))])
           (when (or (and need-admin (< role ROLE_ADMIN))
                     (and need-rw    (< role ROLE_READWRITE)))
             (return (sync-error-result! core 403 (bytes-lit "FORBIDDEN")
@@ -495,45 +515,105 @@
                             (if need-fwd-copy bearer (bytes-empty))
                             (if need-fwd-copy body (bytes-empty))
                             (bytes-empty)
-                            (TaskSome task)))))))
+                            (TaskSome task)
+                            0 0 #f #f (bytes-empty) (bytes-empty) (bytes-empty)))))))
 
-          ;; 4. Control Plane / Admin / Branching / Cluster / Snapshot / Diff / Metrics Routes
-          (cond
-            [(and raft-on (not is-leader))
-             (let ([is-mut-admin (or (= rid ROUTE_BRANCH_CREATE)
-                                     (= rid ROUTE_BRANCH_DELETE)
-                                     (= rid ROUTE_BRANCH_PROMOTE)
-                                     (= rid ROUTE_BRANCH_RESET)
-                                     (= rid ROUTE_SNAP_CREATE)
-                                     (= rid ROUTE_SNAP_DELETE)
-                                     (= rid ROUTE_DB_CHECKPOINT)
-                                     (= rid ROUTE_DB_SWEEP)
-                                     (= rid ROUTE_CLUSTER_MEMBERS)
-                                     (= rid ROUTE_CLUSTER_MEMBER_DELETE))]
-                   [is-strong-ro (and (= req-consistency CONSISTENCY_STRONG)
-                                      (or (= rid ROUTE_DB_STATS)
-                                          (= rid ROUTE_BRANCH_LIST)
-                                          (= rid ROUTE_SNAP_LIST)
-                                          (= rid ROUTE_DB_DIFF)))])
-               (when (or is-mut-admin is-strong-ro)
-                 (let ([lurl (daemon-raft-leader-url core)])
-                   (when (and allow-forward (= req-hop 0)
-                              (> (bytes-len lurl) 0)
-                              (!= (dsql-raft-leader-id rptr) self-id))
-                     (return (make-forward-result lurl keep-alive-in? method req-consistency
-                                                  req-routing req-hop req-min-raft
-                                                  target bearer body))))
+          ;; 4. Control Plane / Admin / Branching / Cluster / Snapshot / Diff / Metrics / Exec Routes
+          (when (and (= rid ROUTE_DB_EXEC) (not (dsql-exec-lane-enabled?)))
+            (return (sync-error-result! core 501 (bytes-lit "NOT_IMPLEMENTED")
+                                        (bytes-lit "colocated exec lane is not linked in this build")
+                                        keep-alive-in?)))
+
+          (let ([exec-is-tx (and (= rid ROUTE_DB_EXEC) (= (dsql-exec-lane-req-is-tx body) 1))])
+            (cond
+              [(and raft-on (not is-leader))
+               (let ([is-mut-admin (or (= rid ROUTE_BRANCH_CREATE)
+                                       (= rid ROUTE_BRANCH_DELETE)
+                                       (= rid ROUTE_BRANCH_PROMOTE)
+                                       (= rid ROUTE_BRANCH_RESET)
+                                       (= rid ROUTE_SNAP_CREATE)
+                                       (= rid ROUTE_SNAP_DELETE)
+                                       (= rid ROUTE_DB_CHECKPOINT)
+                                       (= rid ROUTE_DB_SYNC)
+                                       (= rid ROUTE_DB_SWEEP)
+                                       (= rid ROUTE_CLUSTER_MEMBERS)
+                                       (= rid ROUTE_CLUSTER_MEMBER_DELETE)
+                                       (and exec-is-tx (>= role ROLE_READWRITE)))]
+                     [is-strong-ro (and (= req-consistency CONSISTENCY_STRONG)
+                                        (or (= rid ROUTE_DB_STATS)
+                                            (= rid ROUTE_BRANCH_LIST)
+                                            (= rid ROUTE_SNAP_LIST)
+                                            (= rid ROUTE_DB_DIFF)
+                                            (= rid ROUTE_DB_EXEC)))])
+                 (when (or is-mut-admin is-strong-ro)
+                   (let ([lurl (daemon-raft-leader-url core)])
+                     (when (and allow-forward (= req-hop 0)
+                                (> (bytes-len lurl) 0)
+                                (!= (dsql-raft-leader-id rptr) self-id))
+                       (return (make-forward-result lurl keep-alive-in? method req-consistency
+                                                    req-routing req-hop req-min-raft
+                                                    target bearer body))))
+                   (return (sync-not-leader-result! core
+                             (cond
+                               [exec-is-tx
+                                (bytes-lit "colocated write transactions require the Raft leader")]
+                               [(not is-mut-admin)
+                                (bytes-lit "strong consistency reads require the Raft leader")]
+                               [else
+                                (bytes-lit "administrative mutation requires the Raft leader")])
+                             keep-alive-in?))))]
+              [(and raft-on is-leader (= req-consistency CONSISTENCY_STRONG)
+                    (or (= rid ROUTE_DB_STATS) (= rid ROUTE_BRANCH_LIST)
+                        (= rid ROUTE_SNAP_LIST) (= rid ROUTE_DB_DIFF)))
+               (when (!= (dsql-raft-read-barrier! rptr 1500) 0)
                  (return (sync-not-leader-result! core
-                           (bytes-lit "administrative mutation requires the Raft leader")
-                           keep-alive-in?))))]
-            [(and raft-on is-leader (= req-consistency CONSISTENCY_STRONG)
-                  (or (= rid ROUTE_DB_STATS) (= rid ROUTE_BRANCH_LIST)
-                      (= rid ROUTE_SNAP_LIST) (= rid ROUTE_DB_DIFF)))
-             (when (!= (dsql-raft-read-barrier! rptr 1500) 0)
-               (return (sync-not-leader-result! core
-                         (bytes-lit "quorum leadership check (ReadIndex) failed")
-                         keep-alive-in?)))]
-            [else (void)])
+                           (bytes-lit "quorum leadership check (ReadIndex) failed")
+                           keep-alive-in?)))]
+              [else (void)])
+
+            ;; Offload `POST /v1/dbs/{db}/exec` onto the background pool (`BGJOB_EXEC_LANE`)
+            ;; so colocated VM/SQLite execution NEVER blocks `http_worker_main` or shares
+            ;; a thread with `hw->dw` (`TL_WORKER`).
+            (when (= rid ROUTE_DB_EXEC)
+              (var [eff-rk : i32 (field route ref-kind)])
+              (var [eff-rn : Bytes (let-view ([rn (field route ref-name)]) (bytes-clone rn))])
+              (let ([br (dsql-exec-lane-req-branch body)])
+                (when (= (field br status) -2)
+                  (return (sync-error-result! core 400 (bytes-lit "BAD_REQUEST")
+                                              (bytes-lit "invalid JSON or 'branch' field in exec request")
+                                              keep-alive-in?)))
+                (when (= (field br status) 0)
+                  (let-view ([bref (field br name)])
+                    (unless (valid-ref-name-bytes? bref)
+                      (return (sync-error-result! core 400 (bytes-lit "BAD_REQUEST")
+                                                  (bytes-lit "invalid 'branch' name in exec request")
+                                                  keep-alive-in?)))
+                    (when (and (> (bytes-len eff-rn) 0)
+                               (or (!= eff-rk DSQL_REF_BRANCH) (not (bytes-eq eff-rn bref))))
+                      (return (sync-error-result! core 400 (bytes-lit "BAD_REQUEST")
+                                                  (bytes-lit "conflicting branch/snapshot between URL query and JSON body")
+                                                  keep-alive-in?)))
+                    (set! eff-rk DSQL_REF_BRANCH)
+                    (set! eff-rn (bytes-clone bref)))))
+              (let* ([need-fwd-copy (and raft-on (or (> req-min-raft 0)
+                                                     (= req-consistency CONSISTENCY_STRONG)))]
+                     [dbn (let-view ([dn (field route db-name)]) (bytes-clone dn))]
+                     [exec-ro (or (= role ROLE_READONLY) (and raft-on (not is-leader)))])
+                (return (DispatchResult
+                          DISPATCH_EXEC_LANE keep-alive-in? #f is-head? allow-forward need-fwd-copy
+                          0 req-min-raft
+                          (bytes-empty)
+                          (if need-fwd-copy method 0)
+                          (if need-fwd-copy req-consistency 0)
+                          (if need-fwd-copy req-routing 0)
+                          (if need-fwd-copy req-hop 0)
+                          (if need-fwd-copy req-min-raft 0)
+                          (if need-fwd-copy target (bytes-empty))
+                          (if need-fwd-copy bearer (bytes-empty))
+                          (if need-fwd-copy (bytes-clone body) (bytes-empty))
+                          (bytes-empty)
+                          (TaskNone)
+                          eff-rk req-consistency exec-ro exec-is-tx dbn eff-rn body)))))
 
           (var [out : BoundedBuf (bbuf-new 512 (field (field core cfg) max-response-bytes))])
           (var [st : i32 200])
@@ -581,6 +661,12 @@
                (set! st (daemon-handle-diff core dbn (field route from-kind) fromn
                                             (field route to-kind) ton
                                             (!= (field route include-add-drop) 0) out))]
+              [(= rid ROUTE_MANIFESTS_LIST)
+               (set! st (daemon-handle-manifests-list out))]
+              [(= rid ROUTE_MANIFESTS_UPLOAD)
+               (set! st (daemon-handle-manifests-upload body out))]
+              [(= rid ROUTE_MANIFEST_DELETE)
+               (set! st (daemon-handle-manifest-delete refn out))]
               [else
                ;; Admin POST routes accepting optional/required JSON body
                (let ([ar (daemon-parse-admin-json body)])
@@ -618,5 +704,5 @@
               (atomic-fetch-add! et 1 #:order relaxed)))
           (let ([wire (let-view ([b (field out buf)])
                         (format-http-wire-resp-raft core st ctype b keep-alive-in? #f is-head?
-                                                    (and raft-on (= st 503)) #f 0))])
+                                                    (and raft-on (= st 503)) #f #f 0))])
             (make-sync-result keep-alive-in? (not keep-alive-in?) wire)))))))

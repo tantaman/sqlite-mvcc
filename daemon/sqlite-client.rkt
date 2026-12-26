@@ -99,6 +99,7 @@
          dsql-raft-last-applied
          dsql-raft-flush-s3!
          dsql-raft-read-barrier!
+         dsql-raft-invalidate-prefix!
          dsql-raft-peer-url
          dsql-raft-get-stats
          dsql-raft-list-members
@@ -167,7 +168,17 @@
          dsql-col-f64
          dsql-col-text
          dsql-col-rich-text
-         dsql-col-blob)
+         dsql-col-blob
+         ExecLaneResp
+         ExecBranchReq
+         dsql-exec-lane-enabled?
+         dsql-exec-lane-set-manifest-dir!
+         dsql-exec-lane-register-manifest!
+         dsql-exec-lane-list-manifests
+         dsql-exec-lane-delete-manifest!
+         dsql-exec-lane-req-is-tx
+         dsql-exec-lane-req-branch
+         dsql-exec-lane-exec!)
 
 ;; ============================================================================
 ;; Constants matching `include/mvcc_sqlite.h`
@@ -449,6 +460,9 @@
             [timeout_ms : u32]) -> i32)
 (import-c (daemon_raft_member_remove_c
             [raft_ptr : u64] [node_id : u64] [timeout_ms : u32]) -> i32)
+(import-c (raft_node_invalidate_prefix_c
+            [raft_ptr : u64] [prefix : (Ptr u8)] [prefix_len : u64]
+            [timeout_ms : u32]) -> i32)
 (import-c (db_engine_set_max_snapshot_lag [eng : (Ptr u8)] [max_lag : u64]) -> i32)
 (import-c (db_engine_set_commit_policy [eng : (Ptr u8)] [linger_ms : u32]
                                        [flush_ms : u32] [flush_max_commits : u32]) -> i32)
@@ -544,6 +558,32 @@
 (import-c (db_column_bytes [stmt : (Ptr u8)] [col : i32]) -> i32)
 (import-c (db_column_text_span [stmt : (Ptr u8)] [col : i32]
                                [out_ptr : (Ptr (Ptr u8))] [out_len : (Ptr u64)]) -> i32)
+
+;; Colocated Execution Lane shims (`daemon/exec_lane.c` -> linked exec-lane plugin or stub)
+(import-c (daemon_exec_lane_is_enabled_c) -> i32)
+(import-c (daemon_exec_lane_set_manifest_dir_c [dir : (Ptr u8)] [dlen : u64]) -> i32)
+(import-c (daemon_exec_lane_register_manifest_c
+            [body : (Ptr u8)] [blen : u64]
+            [out_ptr : (Ptr (Ptr u8))] [out_len : (Ptr u64)]) -> i32)
+(import-c (daemon_exec_lane_list_manifests_c
+            [out_ptr : (Ptr (Ptr u8))] [out_len : (Ptr u64)]) -> i32)
+(import-c (daemon_exec_lane_delete_manifest_c
+            [sha : (Ptr u8)] [slen : u64]
+            [out_ptr : (Ptr (Ptr u8))] [out_len : (Ptr u64)]) -> i32)
+(import-c (daemon_exec_lane_req_is_tx_c [body : (Ptr u8)] [blen : u64]) -> i32)
+(import-c (daemon_exec_lane_req_branch_c
+            [body : (Ptr u8)] [blen : u64]
+            [dst : (Ptr u8)] [cap : u64]) -> i64)
+(import-c (daemon_exec_lane_exec_c
+            [eng : (Ptr u8)]
+            [body : (Ptr u8)] [blen : u64]
+            [readonly_token : i32]
+            [stmt_timeout_ms : u64]
+            [time_slice_us : u64]
+            [out_exec_status : (Ptr i32)]
+            [out_ptr : (Ptr (Ptr u8))] [out_len : (Ptr u64)]) -> i32)
+(import-c (daemon_exec_lane_free_c [ptr : (Ptr u8)] [len : u64]) -> Unit)
+(import-c (daemon_exec_lane_evict_engine_c [eng : (Ptr u8)]) -> Unit)
 
 ;; ============================================================================
 ;; C-String / Raw-Buffer Helpers
@@ -685,6 +725,7 @@
     (let ([p (field e ptr)])
       (set-field! e ptr (null-ptr u8))
       (unless (ptr-null? p)
+        (daemon_exec_lane_evict_engine_c p)
         (let ([_rc (db_engine_close p)]) (void))))))
 
 (define-fn (dsql-engine-null) -> DSqlEngine
@@ -906,6 +947,15 @@
 
 (define-fn (dsql-raft-read-barrier! [raft-ptr : u64] [timeout-ms : u32]) -> i32
   (if (= raft-ptr 0) -1 (daemon_raft_read_barrier raft-ptr timeout-ms)))
+
+(define-fn (dsql-raft-invalidate-prefix! [raft-ptr : u64] [prefix : (Ref Bytes)] [timeout-ms : u32]) -> i32
+  (when (= raft-ptr 0) (return -1))
+  (let ([plen (bytes-len prefix)])
+    (unsafe
+      (if (= plen 0)
+          (raft_node_invalidate_prefix_c raft-ptr (null-ptr u8) 0 timeout-ms)
+          (let-view ([(sl _sn) (bytes-slice prefix)])
+            (raft_node_invalidate_prefix_c raft-ptr (slice-as-ptr sl) plen timeout-ms))))))
 
 (define-fn (dsql-raft-peer-url [raft-ptr : u64] [node-id : u64]) -> Bytes
   (when (or (= raft-ptr 0) (= node-id 0))
@@ -1550,3 +1600,112 @@
             (if (or (<= nb 0) (ptr-null? bp))
                 (bytes-empty)
                 (bytes-from-raw-len bp (zext u64 nb))))))))
+
+;; ============================================================================
+;; Colocated Execution Lane Safe Wrappers
+;; ============================================================================
+
+(define-struct ExecLaneResp #:layout c
+  [status      : i32]
+  [exec-status : i32]
+  [body        : Bytes])
+
+(define-struct ExecBranchReq #:layout c
+  [status : i32]
+  [name   : Bytes])
+
+(define-fn (dsql-exec-lane-enabled?) -> bool
+  (unsafe (!= (daemon_exec_lane_is_enabled_c) 0)))
+
+(define-fn (dsql-exec-lane-set-manifest-dir! [dir : (Ref Bytes)]) -> i32
+  (let ([n (bytes-len dir)])
+    (unsafe
+      (if (= n 0)
+          (daemon_exec_lane_set_manifest_dir_c (null-ptr u8) 0)
+          (let-view ([(sl _sn) (bytes-slice dir)])
+            (daemon_exec_lane_set_manifest_dir_c (slice-as-ptr sl) n))))))
+
+(define-fn (exec-lane-copy-and-free [p : (Ptr u8)] [n : u64]) -> Bytes
+  (unsafe
+    (if (ptr-null? p)
+        (bytes-empty)
+        (let ([out (if (> n 0) (bytes-from-raw-len p n) (bytes-empty))])
+          (daemon_exec_lane_free_c p n)
+          out))))
+
+(define-fn (dsql-exec-lane-register-manifest! [body : (Ref Bytes)]) -> ExecLaneResp
+  (let ([n (bytes-len body)])
+    (unsafe
+      (var [rp : (Ptr u8) (null-ptr u8)])
+      (var [rl : u64 0])
+      (let ([st (if (= n 0)
+                    (daemon_exec_lane_register_manifest_c (null-ptr u8) 0 (mut-as-ptr rp) (mut-as-ptr rl))
+                    (let-view ([(sl _sn) (bytes-slice body)])
+                      (daemon_exec_lane_register_manifest_c (slice-as-ptr sl) n (mut-as-ptr rp) (mut-as-ptr rl))))])
+        (ExecLaneResp st st (exec-lane-copy-and-free rp rl))))))
+
+(define-fn (dsql-exec-lane-list-manifests) -> ExecLaneResp
+  (unsafe
+    (var [rp : (Ptr u8) (null-ptr u8)])
+    (var [rl : u64 0])
+    (let ([st (daemon_exec_lane_list_manifests_c (mut-as-ptr rp) (mut-as-ptr rl))])
+      (ExecLaneResp st st (exec-lane-copy-and-free rp rl)))))
+
+(define-fn (dsql-exec-lane-delete-manifest! [sha : (Ref Bytes)]) -> ExecLaneResp
+  (let ([n (bytes-len sha)])
+    (unsafe
+      (var [rp : (Ptr u8) (null-ptr u8)])
+      (var [rl : u64 0])
+      (let ([st (if (= n 0)
+                    (daemon_exec_lane_delete_manifest_c (null-ptr u8) 0 (mut-as-ptr rp) (mut-as-ptr rl))
+                    (let-view ([(sl _sn) (bytes-slice sha)])
+                      (daemon_exec_lane_delete_manifest_c (slice-as-ptr sl) n (mut-as-ptr rp) (mut-as-ptr rl))))])
+        (ExecLaneResp st st (exec-lane-copy-and-free rp rl))))))
+
+(define-fn (dsql-exec-lane-req-is-tx [body : (Ref Bytes)]) -> i32
+  (let ([n (bytes-len body)])
+    (if (= n 0)
+        -1
+        (unsafe
+          (let-view ([(sl _sn) (bytes-slice body)])
+            (daemon_exec_lane_req_is_tx_c (slice-as-ptr sl) n))))))
+
+(define-fn (dsql-exec-lane-req-branch [body : (Ref Bytes)]) -> ExecBranchReq
+  (let ([n (bytes-len body)])
+    (when (= n 0)
+      (return (ExecBranchReq -2 (bytes-empty))))
+    (let ([buf (bytes-zeroed 256)])
+      (var [got : i64 -2])
+      (unsafe
+        (let-view ([(sl _sn) (bytes-slice body)]
+                   [(dl dcap) (bytes-mut-slice buf)])
+          (set! got (daemon_exec_lane_req_branch_c (slice-as-ptr sl) n (slice-as-ptr dl) dcap))))
+      (cond
+        [(= got -1) (ExecBranchReq -1 (bytes-empty))]
+        [(or (< got 0) (> got 256)) (ExecBranchReq -2 (bytes-empty))]
+        [else
+         (let ([gl (zext u64 got)])
+           (ExecBranchReq 0 (bytes-sub-copy buf 0 gl)))]))))
+
+(define-fn (dsql-exec-lane-exec! [e : (Ref DSqlEngine)]
+                                 [body : (Ref Bytes)]
+                                 [readonly-token? : bool]
+                                 [stmt-timeout-ms : u64]
+                                 [time-slice-us : u64]) -> ExecLaneResp
+  (let ([n (bytes-len body)]
+        [ro : i32 (if readonly-token? 1 0)])
+    (unsafe
+      (let ([ep (field e ptr)])
+        (if (ptr-null? ep)
+            (ExecLaneResp 500 500 (bytes-lit "{\"ok\":false,\"status\":500,\"error_code\":\"E_INTERNAL\",\"body\":{\"error\":\"E_INTERNAL\",\"message\":\"engine unavailable\"}}"))
+            (begin
+              (var [est : i32 500])
+              (var [rp : (Ptr u8) (null-ptr u8)])
+              (var [rl : u64 0])
+              (let ([st (if (= n 0)
+                            (daemon_exec_lane_exec_c ep (null-ptr u8) 0 ro stmt-timeout-ms time-slice-us
+                                                     (mut-as-ptr est) (mut-as-ptr rp) (mut-as-ptr rl))
+                            (let-view ([(sl _sn) (bytes-slice body)])
+                              (daemon_exec_lane_exec_c ep (slice-as-ptr sl) n ro stmt-timeout-ms time-slice-us
+                                                       (mut-as-ptr est) (mut-as-ptr rp) (mut-as-ptr rl))))])
+                (ExecLaneResp st est (exec-lane-copy-and-free rp rl)))))))))

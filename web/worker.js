@@ -17,7 +17,7 @@ const COW_PAGE_SIZE = 4096;
 const LEGACY_LEADER_LOCKS = ["lang-maker-sqlite-mvcc-leader-v1"];
 const LEADER_LOCK = `lang-maker-sqlite-mvcc-leader-v${COW_FORMAT_VERSION}`;
 const RPC_CHANNEL = `lang-maker-sqlite-mvcc-rpc-v${COW_FORMAT_VERSION}`;
-const WORKER_PROTOCOL_VERSION = 3;
+const WORKER_PROTOCOL_VERSION = 4;
 export const WORKER_COORD_CONFIG = Object.freeze({
   leaderLock: LEADER_LOCK,
   rpcChannel: RPC_CHANNEL,
@@ -1300,11 +1300,15 @@ let bc = null;
 let leaderReadyPromise = null;
 let leaderQueue = Promise.resolve();
 const sessions = new Map(); // peerId -> { sid, dbPath, mode }
+const LEADER_RPC_CACHE_MAX = 256;
+const leaderRpcCache = new Map(); // reqId -> { state: "pending" } | { state: "done", ok: boolean, res?, error? }
 
 // Follower RPC tracking.
 let nextFollowerReqId = 1;
-const followerPending = new Map(); // reqId -> { type, payload, resolve, reject, timer }
+const followerPending = new Map(); // reqId -> { type, payload, resolve, reject, acked, timer, sendAndSchedule }
 let onLeaderElectedResolve = null;
+let activeLeaderId = null;
+let leaderConnected = false;
 
 function readStr(ptr, len) {
   return td.decode(new Uint8Array(memory.buffer, ptr, len));
@@ -1652,18 +1656,31 @@ function enqueueLeaderOp(fn) {
 function broadcastDbState(sourcePeerId, reason) {
   if (!bc || role !== "leader") return;
   const peers = Math.max(1, sessions.size);
-  // Push updated status to the leader's own UI if another tab triggered the change.
+  // Push updated status to the leader's own UI if peer count changed or another
+  // tab mutated the same shared local OPFS/IndexedDB database.
   if (sourcePeerId !== TAB_ID && sessions.has(TAB_ID)) {
-    self.postMessage({
-      type: "event",
-      event: "statusUpdate",
-      reason,
-      status: collectStatusFor(TAB_ID),
-    });
+    const srcSess = sessions.get(sourcePeerId);
+    const leaderSess = sessions.get(TAB_ID);
+    const sameSharedLocal =
+      srcSess &&
+      leaderSess &&
+      srcSess.dbPath === leaderSess.dbPath &&
+      !isObjectPath(leaderSess.dbPath) &&
+      !isMemoryPath(leaderSess.dbPath);
+    if (reason === "peers" || sameSharedLocal) {
+      self.postMessage({
+        type: "event",
+        event: "statusUpdate",
+        reason,
+        status: collectStatusFor(TAB_ID),
+      });
+    }
   }
-  // Notify follower tabs with a snapshot of each shared DB's stats.
+  // Notify follower tabs with a snapshot of each shared local DB's stats.
+  // Remote s3:// / :memory: sessions own independent engines per tab.
   const dbSnapshots = {};
   for (const [pid, s] of sessions.entries()) {
+    if (isObjectPath(s.dbPath) || isMemoryPath(s.dbPath)) continue;
     if (dbSnapshots[s.dbPath]) continue;
     const st = collectStatusFor(pid);
     dbSnapshots[s.dbPath] = {
@@ -2015,6 +2032,16 @@ async function leaderHandleCommand(peerId, type, data = {}) {
 // Follower RPC Client & Leader Election
 // ============================================================================
 
+function pruneLeaderRpcCache() {
+  if (leaderRpcCache.size <= LEADER_RPC_CACHE_MAX) return;
+  for (const [k, v] of leaderRpcCache.entries()) {
+    if (v.state === "done") {
+      leaderRpcCache.delete(k);
+      if (leaderRpcCache.size <= LEADER_RPC_CACHE_MAX) break;
+    }
+  }
+}
+
 function sendFollowerRpc(type, payload = {}) {
   const reqId = `${TAB_ID}:${nextFollowerReqId++}`;
   const fullPayload = { ...payload, dbPath: payload.dbPath || myDbPath, mode: payload.mode || myMode };
@@ -2024,14 +2051,16 @@ function sendFollowerRpc(type, payload = {}) {
       payload: fullPayload,
       resolve,
       reject,
+      acked: false,
       timer: null,
+      sendAndSchedule: null,
     };
     const sendOnce = () => {
       if (!followerPending.has(reqId)) return;
       if (role === "leader") {
         // We were promoted to leader while waiting — execute locally!
         followerPending.delete(reqId);
-        if (entry.timer) clearTimeout(entry.timer);
+        if (entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
         leaderHandleCommand(TAB_ID, type, fullPayload).then(resolve, reject);
         return;
       }
@@ -2043,24 +2072,35 @@ function sendFollowerRpc(type, payload = {}) {
         payload: fullPayload,
       });
     };
-    followerPending.set(reqId, entry);
-    // Retry briefly during initial leader boot or failover handoff.
-    let attempts = 0;
-    const scheduleRetry = () => {
+    // Only retry unacknowledged RPCs before the leader channel is confirmed up
+    // (initial leader boot / failover handoff) — never blindly resend live commands
+    // every 250 ms while a slow synchronous R2 XHR is executing on the leader.
+    const scheduleRetry = (attempt = 0) => {
+      if (!followerPending.has(reqId) || entry.acked || (leaderConnected && type !== "openSession")) {
+        return;
+      }
+      const delayMs = attempt === 0 ? 250 : attempt === 1 ? 500 : 1000;
       entry.timer = setTimeout(() => {
-        if (!followerPending.has(reqId)) return;
-        attempts++;
-        if (attempts > 40) {
+        entry.timer = null;
+        if (!followerPending.has(reqId) || entry.acked) return;
+        if (leaderConnected && type !== "openSession") return;
+        if (attempt >= 60) {
           followerPending.delete(reqId);
           reject(new Error("Timed out waiting for OPFS leader tab"));
           return;
         }
         sendOnce();
-        scheduleRetry();
-      }, 250);
+        scheduleRetry(attempt + 1);
+      }, delayMs);
     };
-    sendOnce();
-    scheduleRetry();
+    entry.sendAndSchedule = () => {
+      if (entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
+      entry.acked = false;
+      sendOnce();
+      scheduleRetry(0);
+    };
+    followerPending.set(reqId, entry);
+    entry.sendAndSchedule();
   });
 }
 
@@ -2068,16 +2108,10 @@ function replayPendingFollowerRpcs() {
   for (const [reqId, entry] of Array.from(followerPending.entries())) {
     if (role === "leader") {
       followerPending.delete(reqId);
-      if (entry.timer) clearTimeout(entry.timer);
+      if (entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
       leaderHandleCommand(TAB_ID, entry.type, entry.payload).then(entry.resolve, entry.reject);
     } else if (role === "follower") {
-      bc.postMessage({
-        kind: "rpc",
-        reqId,
-        from: TAB_ID,
-        type: entry.type,
-        payload: entry.payload,
-      });
+      entry.sendAndSchedule();
     }
   }
 }
@@ -2101,16 +2135,56 @@ function setupBroadcastChannel() {
         return;
       }
       if (msg.kind === "rpc" && msg.from && msg.reqId) {
+        // Acknowledge receipt immediately before any async await or blocking sync XHR
+        // so the follower cancels any unacked boot/failover retry timer.
+        bc.postMessage({ kind: "rpcAck", reqId: msg.reqId, to: msg.from, leaderId: TAB_ID });
+
+        // Deduplicate by reqId so retried or replayed BroadcastChannel messages can
+        // never execute the same write statement twice.
+        const cached = leaderRpcCache.get(msg.reqId);
+        if (cached) {
+          if (cached.state === "done") {
+            bc.postMessage({
+              kind: "rpcRes",
+              reqId: msg.reqId,
+              to: msg.from,
+              leaderId: TAB_ID,
+              ok: cached.ok,
+              ...(cached.ok ? { res: cached.res } : { error: cached.error }),
+            });
+          }
+          return;
+        }
+
+        const cacheEntry = { state: "pending" };
+        leaderRpcCache.set(msg.reqId, cacheEntry);
         try {
           const res = await leaderHandleCommand(msg.from, msg.type, msg.payload || {});
-          bc.postMessage({ kind: "rpcRes", reqId: msg.reqId, to: msg.from, ok: true, res });
-        } catch (err) {
+          cacheEntry.state = "done";
+          cacheEntry.ok = true;
+          cacheEntry.res = res;
+          pruneLeaderRpcCache();
           bc.postMessage({
             kind: "rpcRes",
             reqId: msg.reqId,
             to: msg.from,
+            leaderId: TAB_ID,
+            ok: true,
+            res,
+          });
+        } catch (err) {
+          const error = err instanceof Error ? err.message : String(err);
+          cacheEntry.state = "done";
+          cacheEntry.ok = false;
+          cacheEntry.error = error;
+          pruneLeaderRpcCache();
+          bc.postMessage({
+            kind: "rpcRes",
+            reqId: msg.reqId,
+            to: msg.from,
+            leaderId: TAB_ID,
             ok: false,
-            error: err instanceof Error ? err.message : String(err),
+            error,
           });
         }
       }
@@ -2118,32 +2192,68 @@ function setupBroadcastChannel() {
     }
 
     // Follower or electing:
-    if (msg.kind === "pong" || msg.kind === "leaderReady") {
+    if (msg.kind === "pong") {
+      if (msg.leaderId && !activeLeaderId) activeLeaderId = msg.leaderId;
       if (onLeaderElectedResolve) {
         const fn = onLeaderElectedResolve;
         onLeaderElectedResolve = null;
         fn("follower");
       }
-      if (msg.kind === "leaderReady" && role === "follower") {
-        // Previous leader closed and a new leader took over: re-open our session.
-        try {
-          const res = await sendFollowerRpc("openSession", { dbPath: myDbPath, mode: myMode });
-          self.postMessage({
-            type: "event",
-            event: "failover",
-            status: res.status,
-          });
-        } catch {}
-        replayPendingFollowerRpcs();
+      return;
+    }
+
+    if (msg.kind === "leaderReady") {
+      if (onLeaderElectedResolve) {
+        const fn = onLeaderElectedResolve;
+        onLeaderElectedResolve = null;
+        fn("follower");
+      }
+      if (role === "follower") {
+        const isFailover =
+          leaderConnected &&
+          (!activeLeaderId || (msg.leaderId && msg.leaderId !== activeLeaderId));
+        if (msg.leaderId) activeLeaderId = msg.leaderId;
+        if (isFailover) {
+          // Previous leader closed and a new leader took over: re-open our session,
+          // then replay any commands that were still pending when the old leader died.
+          leaderConnected = false;
+          try {
+            const res = await sendFollowerRpc("openSession", { dbPath: myDbPath, mode: myMode });
+            self.postMessage({
+              type: "event",
+              event: "failover",
+              status: res.status,
+            });
+          } catch {}
+          replayPendingFollowerRpcs();
+        } else if (!leaderConnected) {
+          // Initial leader finished booting while our first openSession was waiting.
+          replayPendingFollowerRpcs();
+        }
+      } else if (msg.leaderId && !activeLeaderId) {
+        activeLeaderId = msg.leaderId;
+      }
+      return;
+    }
+
+    if (msg.kind === "rpcAck" && msg.to === TAB_ID && msg.reqId) {
+      leaderConnected = true;
+      if (msg.leaderId) activeLeaderId = msg.leaderId;
+      const entry = followerPending.get(msg.reqId);
+      if (entry) {
+        entry.acked = true;
+        if (entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
       }
       return;
     }
 
     if (msg.kind === "rpcRes" && msg.to === TAB_ID && msg.reqId) {
+      leaderConnected = true;
+      if (msg.leaderId) activeLeaderId = msg.leaderId;
       const entry = followerPending.get(msg.reqId);
       if (!entry) return;
       followerPending.delete(msg.reqId);
-      if (entry.timer) clearTimeout(entry.timer);
+      if (entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
       if (msg.ok) entry.resolve(msg.res);
       else entry.reject(new Error(msg.error || "Leader worker error"));
       return;
@@ -2183,10 +2293,20 @@ async function initWithCoordination(wasmUrl, dbPath, mode) {
     onLeaderElectedResolve = resolve;
   });
 
+  // Check if another tab already holds the leader lock BEFORE calling request()
+  // so we never mistake our own newly-granted lock for a remote leader.
+  let alreadyHeldBeforeRequest = false;
+  try {
+    const state = await navigator.locks.query();
+    alreadyHeldBeforeRequest = (state.held || []).some((l) => l.name === LEADER_LOCK);
+  } catch {}
+
   // Request the exclusive leader lock and hold it until this worker terminates.
   navigator.locks.request(LEADER_LOCK, () => {
     const wasFollower = (role === "follower");
     role = "leader";
+    leaderConnected = true;
+    activeLeaderId = TAB_ID;
     leaderReadyPromise = bootLeaderEngine(myWasmUrl);
 
     if (onLeaderElectedResolve) {
@@ -2220,24 +2340,25 @@ async function initWithCoordination(wasmUrl, dbPath, mode) {
     return new Promise(() => {});
   });
 
-  // Check if another tab already holds the leader lock so followers don't wait.
-  try {
-    const state = await navigator.locks.query();
-    const alreadyHeld = (state.held || []).some((l) => l.name === LEADER_LOCK);
-    if (alreadyHeld && role === "electing") {
-      if (onLeaderElectedResolve) {
-        const fn = onLeaderElectedResolve;
-        onLeaderElectedResolve = null;
-        fn("follower");
-      }
+  if (alreadyHeldBeforeRequest && role === "electing") {
+    if (onLeaderElectedResolve) {
+      const fn = onLeaderElectedResolve;
+      onLeaderElectedResolve = null;
+      fn("follower");
     }
-  } catch {}
+  }
 
+  let pingTimer = null;
   if (role === "electing") {
     bc.postMessage({ kind: "ping", from: TAB_ID });
+    pingTimer = setInterval(() => {
+      if (role === "electing") bc.postMessage({ kind: "ping", from: TAB_ID });
+      else { clearInterval(pingTimer); pingTimer = null; }
+    }, 200);
   }
 
   const chosen = await electionDone;
+  if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
   if (chosen === "leader") {
     const res = await leaderHandleCommand(TAB_ID, "openSession", { dbPath: myDbPath, mode: myMode });
     bc.postMessage({ kind: "leaderReady", leaderId: TAB_ID });

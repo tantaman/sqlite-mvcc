@@ -42,6 +42,10 @@
 #define BG_STRONG_TIMEOUT_MS 1500ULL
 #define BG_READY_TIMEOUT_MS  500ULL
 
+#ifndef DAEMON_DISPATCH_EXEC_LANE
+#define DAEMON_DISPATCH_EXEC_LANE 6
+#endif
+
 static int set_nonblock(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0) return -1;
@@ -109,6 +113,7 @@ typedef struct BgResp {
     size_t   body_len;
     bool     forwarded;
     bool     retry_after;
+    bool     retry_safe;
     bool     is_head;
     bool     has_raft_index;
     uint64_t raft_index;
@@ -132,7 +137,8 @@ typedef enum {
     BGJOB_FORWARD      = 1,
     BGJOB_RYW_WAIT     = 2,
     BGJOB_STRONG_TASK  = 3,
-    BGJOB_READY_LEADER = 4
+    BGJOB_READY_LEADER = 4,
+    BGJOB_EXEC_LANE    = 5
 } BgJobKind;
 
 typedef struct BgJob {
@@ -149,6 +155,15 @@ typedef struct BgJob {
     bool              is_head;
     SavedForwardReq  *fwd;
     DaemonTask       *task;
+    uint8_t          *exec_db;
+    size_t            exec_db_len;
+    int32_t           exec_ref_kind;
+    uint8_t          *exec_ref;
+    size_t            exec_ref_len;
+    uint8_t          *exec_body;
+    size_t            exec_body_len;
+    bool              exec_readonly;
+    int               exec_consistency;
     struct BgJob     *next;
 } BgJob;
 
@@ -337,6 +352,9 @@ static void bg_job_free(BgJob *j) {
     if (!j) return;
     saved_fwd_free(j->fwd);
     if (j->task) daemon_br_task_free(j->task);
+    free(j->exec_db);
+    free(j->exec_ref);
+    free(j->exec_body);
     free(j);
 }
 
@@ -550,7 +568,7 @@ static bool conn_queue_dispatch_wire(HttpConn *c, const DispatchResult *dr, bool
 }
 
 static void format_raft_headers(const DaemonCore *core,
-                                bool forwarded, bool retry_after,
+                                bool forwarded, bool retry_after, bool retry_safe,
                                 bool has_raft_idx, uint64_t raft_idx,
                                 const char *override_leader_url,
                                 char *out, size_t cap) {
@@ -584,6 +602,13 @@ static void format_raft_headers(const DaemonCore *core,
         n = snprintf(out + pos, cap - pos, "Retry-After: 1\r\n");
         if (n > 0 && pos + (size_t)n < cap) pos += (size_t)n;
     }
+    if (retry_safe && pos < cap) {
+        n = snprintf(out + pos, cap - pos, "X-MVCC-Retry-Safe: 1\r\n");
+        if (n > 0 && pos + (size_t)n < cap) pos += (size_t)n;
+    } else if (retry_after && pos < cap) {
+        n = snprintf(out + pos, cap - pos, "X-MVCC-Retry-Safe: 0\r\n");
+        if (n > 0 && pos + (size_t)n < cap) pos += (size_t)n;
+    }
 }
 
 static bool conn_queue_response_ex(HttpWorker *hw, HttpConn *c, int status,
@@ -594,7 +619,7 @@ static bool conn_queue_response_ex(HttpWorker *hw, HttpConn *c, int status,
     char auto_raft[512];
     const char *eh = extra_hdrs;
     if (!eh && hw && hw->srv && hw->srv->core && hw->srv->core->raft) {
-        format_raft_headers(hw->srv->core, false, false, false, 0, NULL,
+        format_raft_headers(hw->srv->core, false, false, false, false, 0, NULL,
                             auto_raft, sizeof(auto_raft));
         eh = auto_raft;
     }
@@ -629,7 +654,7 @@ static bool conn_queue_response_ex(HttpWorker *hw, HttpConn *c, int status,
 }
 
 static void conn_queue_not_leader(HttpWorker *hw, HttpConn *c,
-                                  const char *msg, bool keep_alive) {
+                                  const char *msg, bool keep_alive, bool retry_safe) {
     DaemonCore *core = hw->srv->core;
     const char *m = msg ? msg : "node is not the Raft leader";
     WireBuf *jb = daemon_br_format_not_leader_json(
@@ -656,7 +681,7 @@ static void conn_queue_not_leader(HttpWorker *hw, HttpConn *c,
         daemon_br_wire_free(jb);
     }
     char eh[512];
-    format_raft_headers(core, false, true, false, 0, NULL, eh, sizeof(eh));
+    format_raft_headers(core, false, true, retry_safe, false, 0, NULL, eh, sizeof(eh));
     conn_queue_response_ex(hw, c, 503, "application/json",
                            blen > 0 ? body_ptr : "{}", blen > 0 ? blen : 2,
                            keep_alive, false, false, eh);
@@ -739,7 +764,8 @@ static void bg_post_resp(DaemonHttpServer *srv, uint16_t origin_worker,
     http_worker_push_msg(&srv->workers[origin_worker], m);
 }
 
-static BgResp *bg_make_not_leader_resp(const DaemonCore *core, const char *msg, bool is_head) {
+static BgResp *bg_make_not_leader_resp(const DaemonCore *core, const char *msg,
+                                       bool is_head, bool retry_safe) {
     BgResp *r = (BgResp *)calloc(1, sizeof(*r));
     if (!r) return NULL;
     const char *m = msg ? msg : "node is not the Raft leader";
@@ -758,11 +784,13 @@ static BgResp *bg_make_not_leader_resp(const DaemonCore *core, const char *msg, 
         daemon_br_wire_free(jb);
     }
     r->retry_after = true;
+    r->retry_safe = retry_safe;
     r->is_head = is_head;
     return r;
 }
 
-static BgResp *bg_make_json_resp(int status, const char *json, bool retry_after, bool is_head) {
+static BgResp *bg_make_json_resp(int status, const char *json,
+                                 bool retry_after, bool retry_safe, bool is_head) {
     BgResp *r = (BgResp *)calloc(1, sizeof(*r));
     if (!r) return NULL;
     r->status = status;
@@ -775,6 +803,7 @@ static BgResp *bg_make_json_resp(int status, const char *json, bool retry_after,
         r->body_len = len;
     }
     r->retry_after = retry_after;
+    r->retry_safe = retry_safe;
     r->is_head = is_head;
     return r;
 }
@@ -973,13 +1002,13 @@ static BgResp *forward_http_to_peer(DaemonHttpServer *srv, const char *peer_url,
     char host[256] = {0}, port[32] = {0}, base_path[256] = {0};
     if (!parse_http_peer_url(peer_url, host, sizeof(host), port, sizeof(port),
                              base_path, sizeof(base_path))) {
-        return bg_make_not_leader_resp(core, "invalid Raft leader HTTP URL", req->is_head);
+        return bg_make_not_leader_resp(core, "invalid Raft leader HTTP URL", req->is_head, true);
     }
 
     uint64_t deadline = daemon_now_ms() + BG_FWD_TIMEOUT_MS;
     int fd = connect_peer_nonblock(srv, host, port, deadline);
     if (fd < 0) {
-        return bg_make_not_leader_resp(core, "failed to connect to Raft leader", req->is_head);
+        return bg_make_not_leader_resp(core, "failed to connect to Raft leader", req->is_head, true);
     }
 
     FwdBuf hbuf = {0};
@@ -1026,7 +1055,7 @@ static BgResp *forward_http_to_peer(DaemonHttpServer *srv, const char *peer_url,
     free(hbuf.data);
     if (!ok) {
         close(fd);
-        return bg_make_not_leader_resp(core, "failed to send request to Raft leader", req->is_head);
+        return bg_make_not_leader_resp(core, "failed to send request to Raft leader", req->is_head, false);
     }
 
     size_t max_resp = (size_t)core->cfg.max_response_bytes + 65536;
@@ -1036,7 +1065,7 @@ static BgResp *forward_http_to_peer(DaemonHttpServer *srv, const char *peer_url,
     if (!raw) {
         close(fd);
         return bg_make_json_resp(500, "{\"error\":{\"code\":\"NOMEM\",\"message\":\"out of memory\"}}",
-                                 false, req->is_head);
+                                 false, false, req->is_head);
     }
 
     bool hdr_done = false;
@@ -1048,6 +1077,7 @@ static BgResp *forward_http_to_peer(DaemonHttpServer *srv, const char *peer_url,
     bool has_ridx = false;
     uint64_t ridx = 0;
     char lurl[256] = {0};
+    bool peer_retry_safe = false;
 
     for (;;) {
         if (hdr_done && has_cl && len >= hdr_end + content_len) break;
@@ -1103,6 +1133,8 @@ static BgResp *forward_http_to_peer(DaemonHttpServer *srv, const char *peer_url,
                             } else if (nlen == 17 && strncasecmp(line, "X-MVCC-Leader-URL", 17) == 0) {
                                 size_t cl = vlen < sizeof(lurl) - 1 ? vlen : sizeof(lurl) - 1;
                                 memcpy(lurl, v, cl); lurl[cl] = '\0';
+                            } else if (nlen == 17 && strncasecmp(line, "X-MVCC-Retry-Safe", 17) == 0) {
+                                if (vlen == 1 && v[0] == '1') peer_retry_safe = true;
                             }
                         }
                         line = eol;
@@ -1126,7 +1158,7 @@ static BgResp *forward_http_to_peer(DaemonHttpServer *srv, const char *peer_url,
     if (!ok || !hdr_done || status == 0) {
         free(raw);
         return bg_make_not_leader_resp(core, "Raft leader closed connection while forwarding",
-                                       req->is_head);
+                                       req->is_head, false);
     }
 
     size_t blen = (len > hdr_end) ? (len - hdr_end) : 0;
@@ -1147,6 +1179,7 @@ static BgResp *forward_http_to_peer(DaemonHttpServer *srv, const char *peer_url,
     free(raw);
     resp->forwarded = true;
     resp->retry_after = (status == 503);
+    resp->retry_safe = peer_retry_safe;
     resp->is_head = req->is_head;
     resp->has_raft_index = has_ridx;
     resp->raft_index = ridx;
@@ -1191,7 +1224,7 @@ static void *bg_pool_main(void *arg) {
             BgResp *resp = bg_make_json_resp(
                 ok ? 200 : 503,
                 ok ? "{\"status\":\"ready\",\"role\":\"leader\"}" : "{\"status\":\"not_leader\"}",
-                !ok, job->is_head);
+                !ok, !ok, job->is_head);
             bg_post_resp(srv, job->origin_worker, job->conn_id, job->req_id, resp);
             bg_job_free(job);
             continue;
@@ -1239,7 +1272,7 @@ static void *bg_pool_main(void *arg) {
                     503,
                     "{\"error\":{\"code\":\"NOT_CAUGHT_UP\","
                     "\"message\":\"follower did not reach min_raft_index within timeout\"}}",
-                    true, false);
+                    true, true, false);
                 bg_post_resp(srv, job->origin_worker, job->conn_id, job->req_id, resp);
             }
             bg_job_free(job);
@@ -1281,9 +1314,126 @@ static void *bg_pool_main(void *arg) {
             } else {
                 daemon_core_metric_add(core, DAEMON_METRIC_RAFT_NOT_LEADER_TOTAL, 1);
                 BgResp *resp = bg_make_not_leader_resp(core,
-                    "quorum leadership check (ReadIndex) failed", false);
+                    "quorum leadership check (ReadIndex) failed", false, true);
                 bg_post_resp(srv, job->origin_worker, job->conn_id, job->req_id, resp);
             }
+            bg_job_free(job);
+            continue;
+        }
+
+        if (job->kind == BGJOB_EXEC_LANE) {
+            if (atomic_load_explicit(&srv->stopping, memory_order_acquire) != 0) {
+                BgResp *resp = bg_make_json_resp(
+                    503,
+                    "{\"error\":{\"code\":\"SHUTTING_DOWN\",\"message\":\"server shutting down\"}}",
+                    true, true, job->is_head);
+                bg_post_resp(srv, job->origin_worker, job->conn_id, job->req_id, resp);
+                bg_job_free(job);
+                continue;
+            }
+            /* (a) Read-your-writes barrier when `min_raft_index > 0` */
+            if (core->raft != NULL && job->min_raft_index > 0 &&
+                raft_node_last_applied(core->raft) < job->min_raft_index) {
+                daemon_core_metric_add(core, DAEMON_METRIC_RAFT_RYW_WAITS_TOTAL, 1);
+                uint64_t deadline = daemon_now_ms() + BG_RYW_TIMEOUT_MS;
+                int caught_up = -1;
+                while (atomic_load_explicit(&srv->stopping, memory_order_acquire) == 0) {
+                    uint64_t now = daemon_now_ms();
+                    if (now >= deadline) break;
+                    uint32_t step = (deadline - now > 100) ? 100 : (uint32_t)(deadline - now);
+                    if (raft_node_wait_applied(core->raft, job->min_raft_index, step) == 0) {
+                        caught_up = 0;
+                        break;
+                    }
+                }
+                if (caught_up != 0) {
+                    char lurl[256] = {0};
+                    if (atomic_load_explicit(&srv->stopping, memory_order_acquire) == 0 &&
+                        job->allow_forward && job->fwd && job->fwd->hop == 0 &&
+                        daemon_raft_leader_url(core, lurl, sizeof(lurl)) &&
+                        raft_node_leader_id(core->raft) != core->cfg.raft_id) {
+                        BgResp *resp = forward_http_to_peer(srv, lurl, job->fwd);
+                        bg_post_resp(srv, job->origin_worker, job->conn_id, job->req_id, resp);
+                    } else {
+                        daemon_core_metric_add(core, DAEMON_METRIC_ERRORS_TOTAL, 1);
+                        BgResp *resp = bg_make_json_resp(
+                            503,
+                            "{\"error\":{\"code\":\"NOT_CAUGHT_UP\","
+                            "\"message\":\"follower did not reach min_raft_index within timeout\"}}",
+                            true, true, job->is_head);
+                        bg_post_resp(srv, job->origin_worker, job->conn_id, job->req_id, resp);
+                    }
+                    bg_job_free(job);
+                    continue;
+                }
+            }
+            /* (b) Strong consistency linearizable ReadIndex barrier */
+            if (core->raft != NULL && job->exec_consistency == DAEMON_CONSISTENCY_STRONG) {
+                int ok = 0;
+                if (atomic_load_explicit(&srv->stopping, memory_order_acquire) == 0 &&
+                    raft_node_is_leader(core->raft) &&
+                    raft_node_read_barrier(core->raft, BG_STRONG_TIMEOUT_MS) == 0) {
+                    ok = 1;
+                }
+                if (!ok) {
+                    char lurl[256] = {0};
+                    if (atomic_load_explicit(&srv->stopping, memory_order_acquire) == 0 &&
+                        job->allow_forward && job->fwd && job->fwd->hop == 0 &&
+                        daemon_raft_leader_url(core, lurl, sizeof(lurl)) &&
+                        raft_node_leader_id(core->raft) != core->cfg.raft_id) {
+                        BgResp *resp = forward_http_to_peer(srv, lurl, job->fwd);
+                        bg_post_resp(srv, job->origin_worker, job->conn_id, job->req_id, resp);
+                    } else {
+                        daemon_core_metric_add(core, DAEMON_METRIC_RAFT_NOT_LEADER_TOTAL, 1);
+                        daemon_core_metric_add(core, DAEMON_METRIC_ERRORS_TOTAL, 1);
+                        BgResp *resp = bg_make_not_leader_resp(core,
+                            "quorum leadership check (ReadIndex) failed", job->is_head, true);
+                        bg_post_resp(srv, job->origin_worker, job->conn_id, job->req_id, resp);
+                    }
+                    bg_job_free(job);
+                    continue;
+                }
+            }
+            /* (c) Execute colocated VM/SQLite transaction on this bg thread (never http_worker_main!) */
+            static const uint8_t kEmpty[1] = {0};
+            int32_t meta[2] = {500, 0};
+            int32_t force_sync = (core->raft != NULL &&
+                                  (job->min_raft_index > 0 ||
+                                   job->exec_consistency == DAEMON_CONSISTENCY_STRONG)) ? 1 : 0;
+            WireBuf *wb = daemon_br_exec_lane(
+                core->br,
+                job->exec_db ? job->exec_db : kEmpty, (uint64_t)job->exec_db_len,
+                job->exec_ref_kind,
+                job->exec_ref ? job->exec_ref : kEmpty, (uint64_t)job->exec_ref_len,
+                job->exec_body ? job->exec_body : kEmpty, (uint64_t)job->exec_body_len,
+                job->exec_readonly ? 1 : 0,
+                force_sync,
+                meta, 2);
+            int http_st = meta[0];
+            bool lost_leadership = (meta[1] != 0);
+            BgResp *resp = (BgResp *)calloc(1, sizeof(*resp));
+            if (resp) {
+                resp->status = http_st;
+                snprintf(resp->content_type, sizeof(resp->content_type), "application/json");
+                if (wb) {
+                    uint64_t n = daemon_br_wire_len(wb);
+                    resp->body = (char *)malloc((size_t)n + 1);
+                    if (resp->body) {
+                        if (n > 0) daemon_br_wire_copy(wb, (uint8_t *)resp->body, n);
+                        resp->body[n] = '\0';
+                        resp->body_len = (size_t)n;
+                    }
+                }
+                resp->retry_after = (core->raft != NULL && (http_st == 503 || lost_leadership));
+                resp->retry_safe = false; /* Execution already ran: never mark retry-safe on post-exec failure */
+                resp->is_head = job->is_head;
+                if (core->raft != NULL) {
+                    resp->has_raft_index = true;
+                    resp->raft_index = raft_node_last_applied(core->raft);
+                }
+            }
+            if (wb) daemon_br_wire_free(wb);
+            bg_post_resp(srv, job->origin_worker, job->conn_id, job->req_id, resp);
             bg_job_free(job);
             continue;
         }
@@ -1352,7 +1502,7 @@ static void worker_deliver_bg_resp(HttpWorker *hw, uint64_t conn_id,
         bool ka = c->keep_alive &&
                   atomic_load_explicit(&hw->srv->stopping, memory_order_relaxed) == 0;
         char eh[512];
-        format_raft_headers(hw->srv->core, resp->forwarded, resp->retry_after,
+        format_raft_headers(hw->srv->core, resp->forwarded, resp->retry_after, resp->retry_safe,
                             resp->has_raft_index, resp->raft_index,
                             resp->leader_url[0] ? resp->leader_url : NULL,
                             eh, sizeof(eh));
@@ -1436,7 +1586,7 @@ static void worker_deliver_completed(HttpWorker *hw, CompletedTask *ct) {
             }
             bool ka = c->keep_alive &&
                       atomic_load_explicit(&hw->srv->stopping, memory_order_relaxed) == 0;
-            conn_queue_not_leader(hw, c, "writes must be executed on the Raft leader", ka);
+            conn_queue_not_leader(hw, c, "writes must be executed on the Raft leader", ka, true);
             conn_flush_write(hw, c);
             daemon_br_completed_free(ct);
             if (!c->closing && !c->waiting_task && !c->in_rx_loop && c->rx_len > 0) {
@@ -1562,9 +1712,80 @@ static int worker_process_rx(HttpWorker *hw, HttpConn *c) {
             SavedForwardReq *fwd = saved_fwd_from_dispatch(dr, c->keep_alive);
             daemon_br_dispatch_free(dr);
             if (!fwd || !purl[0] || !worker_submit_forward(hw, c, purl, fwd, true)) {
-                conn_queue_not_leader(hw, c, "failed to forward request to Raft peer", c->keep_alive);
+                conn_queue_not_leader(hw, c, "failed to forward request to Raft peer", c->keep_alive, true);
                 conn_flush_write(hw, c);
             }
+        } else if (dkind == DAEMON_DISPATCH_EXEC_LANE) {
+            bool is_head       = (daemon_br_dispatch_is_head(dr) != 0);
+            bool allow_fwd     = (daemon_br_dispatch_allow_forward(dr) != 0);
+            uint64_t min_raft  = daemon_br_dispatch_min_raft_index(dr);
+            int32_t ref_kind   = daemon_br_dispatch_exec_ref_kind(dr);
+            int consistency    = daemon_br_dispatch_exec_consistency(dr);
+            bool exec_ro       = (daemon_br_dispatch_exec_readonly(dr) != 0);
+            uint64_t dlen      = daemon_br_dispatch_exec_db_len(dr);
+            uint64_t rlen      = daemon_br_dispatch_exec_ref_len(dr);
+            uint64_t blen      = daemon_br_dispatch_exec_body_len(dr);
+            SavedForwardReq *fwd = saved_fwd_from_dispatch(dr, c->keep_alive);
+
+            BgJob *job = (BgJob *)calloc(1, sizeof(*job));
+            bool ok_alloc = (job != NULL);
+            if (ok_alloc) {
+                job->kind = BGJOB_EXEC_LANE;
+                job->origin_worker = hw->worker_id;
+                job->conn_id = c->conn_id;
+                job->req_id = req_id;
+                job->min_raft_index = min_raft;
+                job->allow_forward = allow_fwd;
+                job->keep_alive = c->keep_alive;
+                job->is_head = is_head;
+                job->fwd = fwd;
+                job->exec_ref_kind = ref_kind;
+                job->exec_consistency = consistency;
+                job->exec_readonly = exec_ro;
+                if (dlen > 0) {
+                    job->exec_db = (uint8_t *)malloc((size_t)dlen);
+                    if (!job->exec_db) ok_alloc = false;
+                    else {
+                        daemon_br_dispatch_exec_db_copy(dr, job->exec_db, dlen);
+                        job->exec_db_len = (size_t)dlen;
+                    }
+                }
+                if (ok_alloc && rlen > 0) {
+                    job->exec_ref = (uint8_t *)malloc((size_t)rlen);
+                    if (!job->exec_ref) ok_alloc = false;
+                    else {
+                        daemon_br_dispatch_exec_ref_copy(dr, job->exec_ref, rlen);
+                        job->exec_ref_len = (size_t)rlen;
+                    }
+                }
+                if (ok_alloc && blen > 0) {
+                    job->exec_body = (uint8_t *)malloc((size_t)blen);
+                    if (!job->exec_body) ok_alloc = false;
+                    else {
+                        daemon_br_dispatch_exec_body_copy(dr, job->exec_body, blen);
+                        job->exec_body_len = (size_t)blen;
+                    }
+                }
+            }
+            daemon_br_dispatch_free(dr);
+
+            if (ok_alloc) {
+                c->waiting_task = true;
+                c->pending_worker_id = hw->worker_id;
+                c->pending_req_id = req_id;
+                c->in_flight_counted = true;
+                daemon_core_metric_add(core, DAEMON_METRIC_REQUESTS_IN_FLIGHT, 1);
+                if (bg_enqueue(hw->srv, job)) continue;
+                c->waiting_task = false;
+                c->in_flight_counted = false;
+                daemon_core_metric_sub(core, DAEMON_METRIC_REQUESTS_IN_FLIGHT, 1);
+                bg_job_free(job);
+            } else {
+                if (job) bg_job_free(job);
+                else saved_fwd_free(fwd);
+            }
+            conn_queue_error(hw, c, 503, "SHUTTING_DOWN", "server unavailable", false);
+            conn_flush_write(hw, c);
         } else if (dkind == DAEMON_DISPATCH_READY_LEADER) {
             bool is_head = (daemon_br_dispatch_is_head(dr) != 0);
             daemon_br_dispatch_free(dr);
@@ -2146,11 +2367,10 @@ DaemonHttpServer *daemon_http_server_create(DaemonCore *core, char *err_buf, siz
                                   (uint64_t)(uintptr_t)hw);
     }
 
-    if (core->raft != NULL) {
-        pthread_mutex_init(&srv->bg_mu, NULL);
-        pthread_cond_init(&srv->bg_cv, NULL);
-        srv->bg_enabled = true;
-    }
+    /* Always enable background pool so `BGJOB_EXEC_LANE` (and Raft jobs) never run on `http_worker_main`. */
+    pthread_mutex_init(&srv->bg_mu, NULL);
+    pthread_cond_init(&srv->bg_cv, NULL);
+    srv->bg_enabled = true;
     return srv;
 }
 
