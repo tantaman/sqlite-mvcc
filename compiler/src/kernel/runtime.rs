@@ -2228,9 +2228,9 @@ int32_t bedrock_actor_ask(void *hdr, void *deliver, void *env,
         rc = 1;
     } else {
         h->busy = 1;
-        bedrock_actor_depth_wasm++;
+        bedrock_actor_depth++;
         dfn(h->self, env, reply_buf, 1);
-        bedrock_actor_depth_wasm--;
+        bedrock_actor_depth--;
         h->busy = 0;
     }
     if (!env_on_stack) { BEDROCK_TRACK_FREE(); free(((BedrockActorMsg **)env)[-1]); }
