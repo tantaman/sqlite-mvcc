@@ -83,17 +83,25 @@
 (define-const TIMER_MAX_SLEEP  : u64 3600000000000)
 
 (define-struct S3ClientKey #:layout c #:derive (eq)
-  [is-https      : i32]
-  [path-style    : i32]
-  [port          : i32]
-  [host          : Bytes]
-  [host-hdr      : Bytes]
-  [base-path     : Bytes]
-  [bucket        : Bytes]
-  [region        : Bytes]
-  [access-key    : Bytes]
-  [secret-key    : Bytes]
-  [session-token : Bytes])
+  [is-https         : i32]
+  [path-style       : i32]
+  [port             : i32]
+  [is-gcs           : i32]
+  [force-curl       : i32]
+  [host             : Bytes]
+  [host-hdr         : Bytes]
+  [base-path        : Bytes]
+  [bucket           : Bytes]
+  [region           : Bytes]
+  [access-key       : Bytes]
+  [secret-key       : Bytes]
+  [session-token    : Bytes]
+  [gcs-auth-mode    : Bytes]
+  [gcs-bearer-token : Bytes]
+  [gcs-token-file   : Bytes]
+  [gcs-user-project : Bytes]
+  [gcs-adc-path     : Bytes]
+  [gcs-meta-host    : Bytes])
 
 (define-effect (S3CreateBackendClient [key : (Ref S3ClientKey)]
                                       [out-ops : (Mut u64)]

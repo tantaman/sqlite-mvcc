@@ -1,10 +1,10 @@
-# Object Storage (S3 / R2)
+# Object Storage (S3 / R2 / GCS)
 
-MVCC SQLite databases can live directly in S3-compatible object storage (AWS S3, Cloudflare R2, MinIO, GCS S3 interop, or a custom async backend) with **concurrent readers and writers across independent processes and machines** — no central coordinator or lock server required.
+MVCC SQLite databases can live directly in S3-compatible object storage (AWS S3, Cloudflare R2, MinIO) or **natively in Google Cloud Storage (`gs://`)** with **concurrent readers and writers across independent processes and machines** — no central coordinator or lock server required.
 
 ## Opening an object-backed database
 
-Pass an `s3://` or `mem://` URI directly to `sqlite3_open`, `sqlite3_open_v2`, `db_engine_open`, `sqlite-mvcc`, or `sqlite-mvccd` (no `SQLITE_OPEN_URI` flag required):
+Pass an `s3://`, `gs://`, or `mem://` URI directly to `sqlite3_open`, `sqlite3_open_v2`, `db_engine_open`, `sqlite-mvcc`, or `sqlite-mvccd` (no `SQLITE_OPEN_URI` flag required):
 
 ```c
 sqlite3 *db;
@@ -18,9 +18,13 @@ sqlite3_open(
 ```
 
 ```sh
-# Uses AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_REGION / AWS_ENDPOINT_URL by default:
+# S3/R2 (uses AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_REGION / AWS_ENDPOINT_URL):
 ./bin/sqlite-mvcc "s3://my-bucket/app/prod" "SELECT count(*) FROM events;"
 ./bin/sqlite-mvcc --sync-ms 500 "s3://my-bucket/app/prod"
+
+# Native Google Cloud Storage (uses OAuth2 Bearer / token_file / ADC / GCE metadata server):
+./bin/sqlite-mvcc "gs://my-gcs-bucket/app/prod?cache_dir=/tmp/kvist&flush_ms=250" "SELECT count(*) FROM events;"
+./bin/sqlite-mvccd --gcs "gs://my-gcs-bucket/prod" --cache-dir /tmp/mvcc-cache --listen 127.0.0.1:8080
 ```
 
 - **Transport & signing:** `http://` endpoints use a built-in async HTTP/1.1 client; `https://` endpoints (including default AWS S3 `https://s3.<region>.amazonaws.com`) dynamically load `libcurl` via `dlopen` for `curl_multi` + HTTP/2 multiplexing with no compile-time `libcurl` dependency. AWS SigV4 signing, HTTP/1.1 & URI parsing, and chunk-cache state are implemented in zero-unsafe `#lang bedrock` modules ([`s3-crypto.rkt`](../../sqlite/s3-crypto.rkt), [`s3-http.rkt`](../../sqlite/s3-http.rkt), [`s3-cache.rkt`](../../sqlite/s3-cache.rkt)).
@@ -43,6 +47,29 @@ sqlite3_open(
 | `sync_ms` | Background conditional-GET (`If-None-Match` / 304) polling interval (ms) | `0` (disabled) |
 | `max_stale_ms` | Lazy freshness bound checked before top-level reads and `BEGIN` (`0`, `N`, or `off`) | `off` in C API; `0` in CLI |
 | `latency_us` | Simulated per-request latency in microseconds (`mem://` only) | `0` |
+| `auth` | (`gs://`) Auth mode: `auto`, `bearer`, `token_file`, `metadata`, `adc`, `hmac`, `none` | `auto` |
+| `bearer_token` | (`gs://`) Explicit OAuth2 Bearer access token | `GCS_ACCESS_TOKEN` / `GOOGLE_OAUTH_ACCESS_TOKEN` |
+| `token_file` | (`gs://`) Path to rotating OAuth2 Bearer token file (auto re-read on mtime/size/60s/401) | `GCS_TOKEN_FILE` |
+| `user_project` | (`gs://`) Sent as `x-goog-user-project` for Requester Pays / quota billing | `GCS_USER_PROJECT` / `GOOGLE_CLOUD_QUOTA_PROJECT` |
+
+## Native Google Cloud Storage (`gs://`)
+
+`gs://` speaks the **GCS XML API** (`https://storage.googleapis.com/<bucket>/<key>`, always path-style) natively without any Google Cloud C++ SDK or gRPC dependency. Raft mode does not support `gs://` yet.
+
+- **Linearizable generation CAS:** Manifest updates (`meta/head`, `meta/registry`, `meta/heads/*`) and create-only immutable segments (`seg/*.cow`) use `x-goog-generation` and `x-goog-if-generation-match` (`0` for create-if-absent, `<generation>` for updates). Conditional polling (`PRAGMA sync_remote`, `sync_ms`) extracts the response `ETag` and sends `If-None-Match` for zero-body HTTP `304` hits. Range GETs send `Accept-Encoding: identity` to disable transparent gzip transcoding and guarantee exact byte offsets.
+- **Authentication resolution (`auth=auto`):**
+  1. Explicit Bearer token (`bearer_token=...` / `GCS_ACCESS_TOKEN` / `GOOGLE_OAUTH_ACCESS_TOKEN`)
+  2. Rotating token file (`token_file=...` / `GCS_TOKEN_FILE`) — ideal for downscoped IAM Credential Access Boundary sidecars
+  3. Application Default Credentials (`GOOGLE_APPLICATION_CREDENTIALS` or `~/.config/gcloud/application_default_credentials.json`), supporting both `authorized_user` (`refresh_token`) and `service_account` (RS256 JWT via `dlopen(libcrypto)`)
+  4. GCE / Cloud Run / GKE metadata server (`GCE_METADATA_HOST` or `metadata.google.internal` with `Metadata-Flavor: Google`)
+  5. Optional GCS HMAC SigV4 fallback (`GCS_HMAC_KEY_ID` + `GCS_HMAC_SECRET`, `region=auto`)
+  6. `auth=none` for public buckets or local emulators
+  OAuth2 refreshes run on a dedicated background helper thread (never blocking I/O reactors), proactively refresh 5 minutes before expiry, and coalesce concurrent HTTP `401` retries into a single refresh.
+- **GCS 1-write/sec per-object tuning:** GCS throttles sustained >1 write/s per object name (`meta/head`) with HTTP `429`. Native `gs://` automatically retries `408`/`429`/`5xx` with full-jitter exponential backoff (base 50 ms, cap 5 s, up to 6 retries, honoring `Retry-After`). If a conditional write gets a `408` or `5xx` and its retry then gets `412`, the first attempt may have been stored: `COMMIT` returns `SQLITE_IOERR`, the outcome is unknown, and its segments are kept. For **single-writer** workloads (e.g., per-user containers), set `flush_ms=250`–`1000&flush_max_commits=256`; for **multi-writer** workloads, set `linger_ms=100` to batch commits smoothly under GCS's rate limit.
+- **Local emulator testing (`fake-gcs-server`):** Point `STORAGE_EMULATOR_HOST=127.0.0.1:4443` (or `endpoint=http://127.0.0.1:4443&auth=none`) at any local GCS XML API emulator:
+  ```sh
+  ./bin/sqlite-mvcc "gs://my-bucket/dev?endpoint=http://127.0.0.1:4443&auth=none"
+  ```
 
 ## Storage layout and commit tiers
 
@@ -93,8 +120,11 @@ Standard `sqlite3_*` calls and `db_step_blocking` wait transparently for object-
 ### Tests
 
 ```sh
-# 15-test native S3 suite (fibers, coalescing, Tier-2 disk cache, ETag CAS + SSI, GC, SigV4 loopback)
+# Native S3 suite (fibers, coalescing, Tier-2 disk cache, ETag CAS + SSI, GC, SigV4 loopback)
 make test-s3 && ./build/test_s3_backend
+
+# Native GCS XML API suite (x-goog-if-generation-match CAS, 304, Range GETs, auth rotation, 429/503, branching/GC)
+make test-gcs
 
 # Statements that take turns on one thread: same results, and what stops them undoes them
 make test-time-slice && ./build/test_time_slice

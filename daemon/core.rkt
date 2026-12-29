@@ -245,6 +245,7 @@
 
 (define-fn (is-object-uri-bytes? [uri : (Ref Bytes)]) -> bool
   (or (bytes-starts-with? uri (bytes-lit "s3://"))
+      (bytes-starts-with? uri (bytes-lit "gs://"))
       (bytes-starts-with? uri (bytes-lit "mem://"))))
 
 ;; ============================================================================

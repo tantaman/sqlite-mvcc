@@ -563,7 +563,9 @@ static int sql_buffer_complete(const char *buf) {
 
 static bool is_object_storage_uri(const char *path) {
     if (!path) return false;
-    return (strncasecmp(path, "s3://", 5) == 0 || strncasecmp(path, "mem://", 6) == 0);
+    return (strncasecmp(path, "s3://", 5) == 0 ||
+            strncasecmp(path, "mem://", 6) == 0 ||
+            strncasecmp(path, "gs://", 5) == 0);
 }
 
 static bool uri_has_query_param(const char *uri, const char *key) {

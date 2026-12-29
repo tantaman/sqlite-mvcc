@@ -1680,6 +1680,13 @@
           (= (slice-ref path 3) 47)  ;; '/'
           (= (slice-ref path 4) 47)) ;; '/'
      #t]
+    [(and (>= n 5)
+          (= (slice-ref path 0) 103) ;; 'g'
+          (= (slice-ref path 1) 115) ;; 's'
+          (= (slice-ref path 2) 58)  ;; ':'
+          (= (slice-ref path 3) 47)  ;; '/'
+          (= (slice-ref path 4) 47)) ;; '/'
+     #t]
     [(and (>= n 6)
           (= (slice-ref path 0) 109) ;; 'm'
           (= (slice-ref path 1) 101) ;; 'e'

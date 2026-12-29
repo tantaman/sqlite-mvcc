@@ -46,6 +46,7 @@
 
 (import-c (s3_os_create_backend_client
             [is_https : i32] [path_style : i32] [port : i32]
+            [is_gcs : i32] [force_curl : i32]
             [host : (Ptr u8)] [host_len : u64]
             [host_hdr : (Ptr u8)] [host_hdr_len : u64]
             [base_path : (Ptr u8)] [base_path_len : u64]
@@ -54,6 +55,12 @@
             [ak : (Ptr u8)] [ak_len : u64]
             [sk : (Ptr u8)] [sk_len : u64]
             [st : (Ptr u8)] [st_len : u64]
+            [gcs_auth : (Ptr u8)] [gcs_auth_len : u64]
+            [gcs_tok : (Ptr u8)] [gcs_tok_len : u64]
+            [gcs_tf : (Ptr u8)] [gcs_tf_len : u64]
+            [gcs_proj : (Ptr u8)] [gcs_proj_len : u64]
+            [gcs_adc : (Ptr u8)] [gcs_adc_len : u64]
+            [gcs_meta : (Ptr u8)] [gcs_meta_len : u64]
             [out_ops : (Mut u64)] [out_ctx : (Mut u64)]) -> i32)
 (import-c (s3_os_destroy_backend_client [ops : u64] [ctx : u64]) -> Unit)
 (import-c (s3_os_validate_vtable [ops : u64]) -> i32)
@@ -128,7 +135,13 @@
                 [rg key -> region]
                 [ak key -> access-key]
                 [sk key -> secret-key]
-                [st key -> session-token])
+                [st key -> session-token]
+                [ga key -> gcs-auth-mode]
+                [gt key -> gcs-bearer-token]
+                [gf key -> gcs-token-file]
+                [gp key -> gcs-user-project]
+                [gd key -> gcs-adc-path]
+                [gm key -> gcs-meta-host])
       (let-view ([(hs hl)   (bytes-slice h)]
                  [(hhs hhl) (bytes-slice hh)]
                  [(bps bpl) (bytes-slice bp)]
@@ -136,9 +149,16 @@
                  [(rgs rgl) (bytes-slice rg)]
                  [(aks akl) (bytes-slice ak)]
                  [(sks skl) (bytes-slice sk)]
-                 [(sts stl) (bytes-slice st)])
+                 [(sts stl) (bytes-slice st)]
+                 [(gas gal) (bytes-slice ga)]
+                 [(gts gtl) (bytes-slice gt)]
+                 [(gfs gfl) (bytes-slice gf)]
+                 [(gps gpl) (bytes-slice gp)]
+                 [(gds gdl) (bytes-slice gd)]
+                 [(gms gml) (bytes-slice gm)])
         (= (s3_os_create_backend_client
              (field key is-https) (field key path-style) (field key port)
+             (field key is-gcs) (field key force-curl)
              (slice-as-ptr hs) hl
              (slice-as-ptr hhs) hhl
              (slice-as-ptr bps) bpl
@@ -147,6 +167,12 @@
              (slice-as-ptr aks) akl
              (slice-as-ptr sks) skl
              (slice-as-ptr sts) stl
+             (slice-as-ptr gas) gal
+             (slice-as-ptr gts) gtl
+             (slice-as-ptr gfs) gfl
+             (slice-as-ptr gps) gpl
+             (slice-as-ptr gds) gdl
+             (slice-as-ptr gms) gml
              out-ops out-ctx)
            0)))))
 
@@ -277,6 +303,13 @@
                                           [dst : (Mut (Slice u8 cap))] [cap : u64]) -> u64
   (s3-http-resp-copy-etag p dst cap))
 
+(export-c (bedrock_s3_http_resp_goog_gen_len [p : (Ref S3HttpRespParser)]) -> u64
+  (s3-http-resp-goog-gen-len p))
+
+(export-c (bedrock_s3_http_resp_copy_goog_gen [p : (Ref S3HttpRespParser)]
+                                              [dst : (Mut (Slice u8 cap))] [cap : u64]) -> u64
+  (s3-http-resp-copy-goog-gen p dst cap))
+
 (export-c (bedrock_s3_http_resp_is_pristine [p : (Ref S3HttpRespParser)]) -> i32
   (s3-http-resp-is-pristine p))
 
@@ -338,19 +371,26 @@
 (export-c (bedrock_s3_uri_is_mem [u : (Ref S3UriParsed)]) -> i32
   (field u is-mem))
 
+(export-c (bedrock_s3_uri_scheme [u : (Ref S3UriParsed)]) -> i32
+  (field u scheme))
+
 (export-c (bedrock_s3_uri_copy_field [u : (Ref S3UriParsed)] [field_id : i32]
                                      [dst : (Mut (Slice u8 cap))] [cap : u64]) -> u64
   (cond
-    [(= field_id 0) (with-view ([b (field u bucket)])        (copy-bytes-cstr-trunc! b dst cap))]
-    [(= field_id 1) (with-view ([b (field u prefix)])        (copy-bytes-cstr-trunc! b dst cap))]
-    [(= field_id 2) (with-view ([b (field u endpoint)])      (copy-bytes-cstr-trunc! b dst cap))]
-    [(= field_id 3) (with-view ([b (field u region)])        (copy-bytes-cstr-trunc! b dst cap))]
-    [(= field_id 4) (with-view ([b (field u access-key)])    (copy-bytes-cstr-trunc! b dst cap))]
-    [(= field_id 5) (with-view ([b (field u secret-key)])    (copy-bytes-cstr-trunc! b dst cap))]
-    [(= field_id 6) (with-view ([b (field u session-token)]) (copy-bytes-cstr-trunc! b dst cap))]
-    [(= field_id 7) (with-view ([b (field u cache-dir)])     (copy-bytes-cstr-trunc! b dst cap))]
-    [(= field_id 8) (with-view ([b (field u branch)])        (copy-bytes-cstr-trunc! b dst cap))]
-    [(= field_id 9) (with-view ([b (field u snapshot)])      (copy-bytes-cstr-trunc! b dst cap))]
+    [(= field_id 0)  (with-view ([b (field u bucket)])        (copy-bytes-cstr-trunc! b dst cap))]
+    [(= field_id 1)  (with-view ([b (field u prefix)])        (copy-bytes-cstr-trunc! b dst cap))]
+    [(= field_id 2)  (with-view ([b (field u endpoint)])      (copy-bytes-cstr-trunc! b dst cap))]
+    [(= field_id 3)  (with-view ([b (field u region)])        (copy-bytes-cstr-trunc! b dst cap))]
+    [(= field_id 4)  (with-view ([b (field u access-key)])    (copy-bytes-cstr-trunc! b dst cap))]
+    [(= field_id 5)  (with-view ([b (field u secret-key)])    (copy-bytes-cstr-trunc! b dst cap))]
+    [(= field_id 6)  (with-view ([b (field u session-token)]) (copy-bytes-cstr-trunc! b dst cap))]
+    [(= field_id 7)  (with-view ([b (field u cache-dir)])     (copy-bytes-cstr-trunc! b dst cap))]
+    [(= field_id 8)  (with-view ([b (field u branch)])        (copy-bytes-cstr-trunc! b dst cap))]
+    [(= field_id 9)  (with-view ([b (field u snapshot)])      (copy-bytes-cstr-trunc! b dst cap))]
+    [(= field_id 10) (with-view ([b (field u auth)])          (copy-bytes-cstr-trunc! b dst cap))]
+    [(= field_id 11) (with-view ([b (field u bearer-token)])  (copy-bytes-cstr-trunc! b dst cap))]
+    [(= field_id 12) (with-view ([b (field u token-file)])    (copy-bytes-cstr-trunc! b dst cap))]
+    [(= field_id 13) (with-view ([b (field u user-project)])  (copy-bytes-cstr-trunc! b dst cap))]
     [else
      (when (> cap 0) (slice-set! dst 0 0))
      0]))

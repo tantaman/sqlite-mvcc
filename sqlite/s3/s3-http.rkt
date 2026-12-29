@@ -18,7 +18,10 @@
          "s3-crypto.rkt"
          bedrock/std/bytes-sugar)
 
-(provide S3HttpRespParser
+(provide URI_SCHEME_S3
+         URI_SCHEME_MEM
+         URI_SCHEME_GCS
+         S3HttpRespParser
          s3-http-resp-new
          s3-http-resp-reset!
          s3-http-resp-feed!
@@ -28,6 +31,8 @@
          s3-http-resp-copy-body
          s3-http-resp-etag-len
          s3-http-resp-copy-etag
+         s3-http-resp-goog-gen-len
+         s3-http-resp-copy-goog-gen
          s3-http-resp-is-pristine
          s3-http-resp-eof-complete
          s3-http-resp-retry-after-ms
@@ -47,11 +52,17 @@
 ;; Constants
 ;; ============================================================================
 
-(define-const HTTP_MAX_HEADER_BYTES : u64 65536)
-(define-const HTTP_MAX_CHUNK_LINE   : u64 4096)
-(define-const HTTP_MAX_TRAILER_LINE : u64 8192)
-(define-const HTTP_MAX_ETAG_BYTES   : u64 255)
-(define-const DB_SYNC_STALE_DISABLED : u32 #xffffffff)
+(define-const HTTP_MAX_HEADER_BYTES   : u64 65536)
+(define-const HTTP_MAX_CHUNK_LINE     : u64 4096)
+(define-const HTTP_MAX_TRAILER_LINE   : u64 8192)
+(define-const HTTP_MAX_ETAG_BYTES     : u64 255)
+(define-const HTTP_MAX_GOOG_GEN_BYTES : u64 64)
+(define-const DB_SYNC_STALE_DISABLED  : u32 #xffffffff)
+
+;; Object-storage URI schemes
+(define-const URI_SCHEME_S3  : i32 0)
+(define-const URI_SCHEME_MEM : i32 1)
+(define-const URI_SCHEME_GCS : i32 2)
 
 ;; Response parser states
 (define-const RESP_RECV_HEADERS : i32 0)
@@ -276,6 +287,7 @@
   [hdr-buf            : Bytes]
   [body-buf           : Bytes]
   [etag-buf           : Bytes]
+  [goog-gen-buf       : Bytes]
   [chunk-line         : Bytes])
 
 (define-fn (s3-http-resp-new) -> S3HttpRespParser
@@ -283,6 +295,7 @@
     RESP_RECV_HEADERS
     0 0 0 0 0 0 0
     CHUNK_SIZE_LINE 0
+    (bytes-empty)
     (bytes-empty)
     (bytes-empty)
     (bytes-empty)
@@ -299,10 +312,11 @@
   (set-field! p retry-after-ms 0)
   (set-field! p chunk-state CHUNK_SIZE_LINE)
   (set-field! p chunk-rem 0)
-  (with-view #:mut ([hb (field p hdr-buf)])    (bytes-clear! hb))
-  (with-view #:mut ([bb (field p body-buf)])   (bytes-clear! bb))
-  (with-view #:mut ([eb (field p etag-buf)])   (bytes-clear! eb))
-  (with-view #:mut ([cl (field p chunk-line)]) (bytes-clear! cl)))
+  (with-view #:mut ([hb (field p hdr-buf)])      (bytes-clear! hb))
+  (with-view #:mut ([bb (field p body-buf)])     (bytes-clear! bb))
+  (with-view #:mut ([eb (field p etag-buf)])     (bytes-clear! eb))
+  (with-view #:mut ([gb (field p goog-gen-buf)]) (bytes-clear! gb))
+  (with-view #:mut ([cl (field p chunk-line)])   (bytes-clear! cl)))
 
 (define-fn (s3-http-resp-status [p : (Ref S3HttpRespParser)]) -> i64
   (field p http-status))
@@ -335,6 +349,25 @@
   (when (= cap 0) (return 0))
   (with-view ([eb (field p etag-buf)])
     (bytes-with-slice eb
+      (lambda ([s : (Ref (Slice u8 slen))] [slen : u64])
+        (let* ([max-copy (- cap 1)]
+               [n (if (< slen max-copy) slen max-copy)])
+          (loop ([i : u64 0]) #:invariant (<= i n)
+            (when (< i n)
+              (slice-set! dst i (slice-ref s i))
+              (recur (+ i 1))))
+          (slice-set! dst n 0)
+          n)))))
+
+(define-fn (s3-http-resp-goog-gen-len [p : (Ref S3HttpRespParser)]) -> u64
+  (with-view ([gb (field p goog-gen-buf)])
+    (bytes-len gb)))
+
+(define-fn (s3-http-resp-copy-goog-gen [p : (Ref S3HttpRespParser)]
+                                       [dst : (Mut (Slice u8 cap))] [cap : u64]) -> u64
+  (when (= cap 0) (return 0))
+  (with-view ([gb (field p goog-gen-buf)])
+    (bytes-with-slice gb
       (lambda ([s : (Ref (Slice u8 slen))] [slen : u64])
         (let* ([max-copy (- cap 1)]
                [n (if (< slen max-copy) slen max-copy)])
@@ -406,6 +439,7 @@
     (set-field! p is-chunked 0)
     (set-field! p retry-after-ms 0)
     (with-view #:mut ([eb (field p etag-buf)]) (bytes-clear! eb))
+    (with-view #:mut ([gb (field p goog-gen-buf)]) (bytes-clear! gb))
 
     ;; 3. Parse header lines after status line
     (loop ([cur0 : u64 eol]) #:invariant (<= cur0 hdr-end) #:decreases (- hdr-end cur0)
@@ -452,6 +486,14 @@
                                     (when (> copy-len 0)
                                       (with-view ([ev (sub-slice vl 0 copy-len)])
                                         (bytes-append-slice! eb ev copy-len)))))
+                                #t]
+                               [#"x-goog-generation"
+                                (let ([copy-len (if (< val-len HTTP_MAX_GOOG_GEN_BYTES) val-len HTTP_MAX_GOOG_GEN_BYTES)])
+                                  (with-view #:mut ([gb (field p goog-gen-buf)])
+                                    (bytes-clear! gb)
+                                    (when (> copy-len 0)
+                                      (with-view ([gv (sub-slice vl 0 copy-len)])
+                                        (bytes-append-slice! gb gv copy-len)))))
                                 #t]
                                [#"Retry-After"
                                 (var [ra-secs : u64 0])
@@ -839,7 +881,15 @@
   (cond
     [(let-view ([p (slice-lit #"s3://")]) (slice-starts-with-ci uri len p 5))  5]
     [(let-view ([p (slice-lit #"mem://")]) (slice-starts-with-ci uri len p 6)) 6]
+    [(let-view ([p (slice-lit #"gs://")]) (slice-starts-with-ci uri len p 5))  5]
     [else 0]))
+
+(define-fn (uri-scheme-kind [uri : (Ref (Slice u8 len))] [len : u64]) -> i32
+  (cond
+    [(let-view ([p (slice-lit #"s3://")]) (slice-starts-with-ci uri len p 5))  URI_SCHEME_S3]
+    [(let-view ([p (slice-lit #"mem://")]) (slice-starts-with-ci uri len p 6)) URI_SCHEME_MEM]
+    [(let-view ([p (slice-lit #"gs://")]) (slice-starts-with-ci uri len p 5))  URI_SCHEME_GCS]
+    [else -1]))
 
 (define-fn (find-byte-from [s : (Ref (Slice u8 len))] [len : u64]
                            [start : u64] [target : u8]) -> u64
@@ -927,10 +977,11 @@
                   (recur (+ amp 1))))))))))
   (S3CommitPolicy linger-ms flush-ms flush-max-commits))
 
-;; Full `s3://` or `mem://` URI parse result.
+;; Full `s3://`, `mem://`, or `gs://` URI parse result.
 (define-struct S3UriParsed #:layout c
   [ok             : i32]
   [is-mem         : i32]
+  [scheme         : i32]
   [bucket         : Bytes]
   [prefix         : Bytes]
   [endpoint       : Bytes]
@@ -941,6 +992,10 @@
   [cache-dir      : Bytes]
   [branch         : Bytes]
   [snapshot       : Bytes]
+  [auth           : Bytes]
+  [bearer-token   : Bytes]
+  [token-file     : Bytes]
+  [user-project   : Bytes]
   [cache-mb       : u64]
   [chunk-pages    : u64]
   [path-style-set : i32]
@@ -949,10 +1004,11 @@
   [latency-us     : u64])
 
 (define-fn (s3-uri-err) -> S3UriParsed
-  (S3UriParsed 0 0
+  (S3UriParsed 0 0 URI_SCHEME_S3
     (bytes-empty) (bytes-empty) (bytes-empty) (bytes-empty)
     (bytes-empty) (bytes-empty) (bytes-empty) (bytes-empty)
     (bytes-empty) (bytes-empty)
+    (bytes-empty) (bytes-empty) (bytes-empty) (bytes-empty)
     64 16 0 0 0 0))
 
 (define-fn (parse-u64-decoded [vs : (Ref (Slice u8 vlen))] [vlen : u64]) -> u64
@@ -962,10 +1018,11 @@
         (parse-u64-prefix-clamped s slen #xffffffffffffffff)))))
 
 (define-fn (s3-parse-open-uri [uri : (Ref (Slice u8 len))] [len : u64]) -> S3UriParsed
-  (let ([rest (uri-scheme-offset uri len)])
-    (when (or (= rest 0) (> rest len))
+  (let ([rest   (uri-scheme-offset uri len)]
+        [scheme (uri-scheme-kind uri len)])
+    (when (or (= rest 0) (> rest len) (< scheme 0))
       (return (s3-uri-err)))
-    (let* ([is-mem : i32 (if (= rest 6) 1 0)]
+    (let* ([is-mem : i32 (if (= scheme URI_SCHEME_MEM) 1 0)]
            [qpos     (scan-until-byte uri len rest len 63)]
            [path-end qpos]
            [slash    (scan-until-byte uri len rest path-end 47)]
@@ -982,7 +1039,11 @@
             [session-token (bytes-empty)]
             [cache-dir (bytes-empty)]
             [branch (bytes-empty)]
-            [snapshot (bytes-empty)])
+            [snapshot (bytes-empty)]
+            [auth (bytes-empty)]
+            [bearer-token (bytes-empty)]
+            [token-file (bytes-empty)]
+            [user-project (bytes-empty)])
         (when (< slash path-end)
           (let* ([ps0 (+ slash 1)]
                  [ps  (scan-while-byte uri len ps0 path-end 47)]
@@ -1047,6 +1108,22 @@
                              (bytes-clear! snapshot)
                              (let ([d (s3-url-decode-bytes vs vlen)])
                                (bytes-append! snapshot d))]
+                            [#"auth"
+                             (bytes-clear! auth)
+                             (let ([d (s3-url-decode-bytes vs vlen)])
+                               (bytes-append! auth d))]
+                            [#"bearer_token"
+                             (bytes-clear! bearer-token)
+                             (let ([d (s3-url-decode-bytes vs vlen)])
+                               (bytes-append! bearer-token d))]
+                            [#"token_file"
+                             (bytes-clear! token-file)
+                             (let ([d (s3-url-decode-bytes vs vlen)])
+                               (bytes-append! token-file d))]
+                            [#"user_project"
+                             (bytes-clear! user-project)
+                             (let ([d (s3-url-decode-bytes vs vlen)])
+                               (bytes-append! user-project d))]
                             [#"cache_mb"
                              (set! cache-mb (parse-u64-decoded vs vlen))]
                             [#"chunk_pages"
@@ -1074,8 +1151,8 @@
                          (s3-valid-ref-name-slice? s n)))])
             (when (not sok)
               (return (s3-uri-err)))))
-        (S3UriParsed 1 is-mem bucket prefix endpoint region
+        (S3UriParsed 1 is-mem scheme bucket prefix endpoint region
                      access-key secret-key session-token cache-dir
-                     branch snapshot
+                     branch snapshot auth bearer-token token-file user-project
                      cache-mb chunk-pages path-style-set path-style
                      has-latency latency-us)))))

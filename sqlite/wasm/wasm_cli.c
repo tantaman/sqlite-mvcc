@@ -56,6 +56,7 @@ static int32_t engine_acquire(const char *path, EngineEntry **out_entry) {
      * so each tab acts as its own distributed node racing R2 ETag CAS. */
     bool is_shared = (strcmp(path, ":memory:") != 0 &&
                       strncasecmp(path, "s3://", 5ULL) != 0 &&
+                      strncasecmp(path, "gs://", 5ULL) != 0 &&
                       strncasecmp(path, "mem://", 6ULL) != 0);
     if (is_shared) {
         for (EngineEntry *it = g_engines; it; it = it->next) {

@@ -67,6 +67,7 @@ CORE_TEST_HDR := $(BUILD_DIR)/sqlite_core_test.h
 C_API_OBJ    := $(BUILD_DIR)/c_api.o
 C_MEM_OBJ    := $(BUILD_DIR)/c_mem.o
 S3_STORE_OBJ := $(BUILD_DIR)/s3_store.o
+GCS_AUTH_OBJ := $(BUILD_DIR)/gcs_auth.o
 S3_RT_SRCS   := sqlite/s3/s3-crypto.rkt sqlite/s3/s3-http.rkt sqlite/s3/s3-cache.rkt \
                 sqlite/s3/s3-mem.rkt sqlite/s3/s3-registry.rkt sqlite/s3/s3-runtime.rkt \
                 sqlite/s3_bridge.rkt sqlite/common/bytes.rkt bedrock/std/vec.rkt \
@@ -123,6 +124,7 @@ TSAN_CORE_OBJ    := $(TSAN_DIR)/sqlite_core.o
 TSAN_C_API_OBJ   := $(TSAN_DIR)/c_api.o
 TSAN_C_MEM_OBJ   := $(TSAN_DIR)/c_mem.o
 TSAN_S3_STORE_OBJ := $(TSAN_DIR)/s3_store.o
+TSAN_GCS_AUTH_OBJ := $(TSAN_DIR)/gcs_auth.o
 TSAN_S3_RT_OBJ   := $(TSAN_DIR)/s3_runtime.o
 TSAN_STATIC_LIB  := $(TSAN_DIR)/libsqlite_mvcc.a
 TSAN_CFLAGS      := -O2 -g -fno-omit-frame-pointer -fsanitize=thread -std=c11 -Wall -Wextra -Wno-unused-parameter -Iinclude -I$(TSAN_DIR)
@@ -134,6 +136,7 @@ ASAN_CORE_TEST_HDR := $(ASAN_DIR)/sqlite_core_test.h
 ASAN_C_API_OBJ   := $(ASAN_DIR)/c_api.o
 ASAN_C_MEM_OBJ   := $(ASAN_DIR)/c_mem.o
 ASAN_S3_STORE_OBJ := $(ASAN_DIR)/s3_store.o
+ASAN_GCS_AUTH_OBJ := $(ASAN_DIR)/gcs_auth.o
 ASAN_S3_RT_OBJ   := $(ASAN_DIR)/s3_runtime.o
 ASAN_STATIC_LIB  := $(ASAN_DIR)/libsqlite_mvcc.a
 ASAN_CFLAGS      := -O2 -g -fno-omit-frame-pointer -fsanitize=address -std=c11 -Wall -Wextra -Wno-unused-parameter -Iinclude -I$(ASAN_DIR)
@@ -143,6 +146,7 @@ UBSAN_CORE_OBJ   := $(UBSAN_DIR)/sqlite_core.o
 UBSAN_C_API_OBJ  := $(UBSAN_DIR)/c_api.o
 UBSAN_C_MEM_OBJ  := $(UBSAN_DIR)/c_mem.o
 UBSAN_S3_STORE_OBJ := $(UBSAN_DIR)/s3_store.o
+UBSAN_GCS_AUTH_OBJ := $(UBSAN_DIR)/gcs_auth.o
 UBSAN_S3_RT_OBJ  := $(UBSAN_DIR)/s3_runtime.o
 UBSAN_STATIC_LIB := $(UBSAN_DIR)/libsqlite_mvcc.a
 UBSAN_CFLAGS     := -O2 -g -fno-omit-frame-pointer -fsanitize=undefined -fno-sanitize-recover=undefined -std=c11 -Wall -Wextra -Wno-unused-parameter -Iinclude -I$(UBSAN_DIR)
@@ -152,6 +156,7 @@ FUZZER_CORE_OBJ  := $(FUZZER_DIR)/sqlite_core.o
 FUZZER_C_API_OBJ := $(FUZZER_DIR)/c_api.o
 FUZZER_C_MEM_OBJ := $(FUZZER_DIR)/c_mem.o
 FUZZER_S3_STORE_OBJ := $(FUZZER_DIR)/s3_store.o
+FUZZER_GCS_AUTH_OBJ := $(FUZZER_DIR)/gcs_auth.o
 FUZZER_S3_RT_OBJ := $(FUZZER_DIR)/s3_runtime.o
 FUZZER_STATIC_LIB:= $(FUZZER_DIR)/libsqlite_mvcc.a
 FUZZER_CFLAGS    := -O2 -g -fno-omit-frame-pointer -fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=undefined -std=c11 -Wall -Wextra -Wno-unused-parameter -Iinclude -I$(FUZZER_DIR)
@@ -338,7 +343,7 @@ BEDROCK_SRCS := sqlite/core_bridge.rkt bedrock/std/cstring.rkt bedrock/std/optio
                 sqlite/runtime/vm.rkt \
                 sqlite/runtime/os-runtime.rkt
 
-.PHONY: all dev pgo sqlite-core lib cli daemon test-daemon-server fuzz-daemon-libfuzzer wasm wasm-lib wasm-fast wasm-bench pages-site test-wasm-sqlite web cf-deploy volcano-bench bakeoff speedtest1 planner-bakeoff slt test-multiprocess test-production test-volcano test-s3 test-time-slice test-branching test-replication test-crash-torture test-power-loss test-drivers fuzz-diff fuzz-concurrent fuzz-libfuzzer test-sql-ext bench tsan asan ubsan clean
+.PHONY: all dev pgo sqlite-core lib cli daemon test-daemon-server fuzz-daemon-libfuzzer wasm wasm-lib wasm-fast wasm-bench pages-site test-wasm-sqlite web cf-deploy volcano-bench bakeoff speedtest1 planner-bakeoff slt test-multiprocess test-production test-volcano test-s3 test-gcs test-time-slice test-branching test-replication test-crash-torture test-power-loss test-drivers fuzz-diff fuzz-concurrent fuzz-libfuzzer test-sql-ext bench tsan asan ubsan clean
 
 all: sqlite-core lib cli daemon
 
@@ -425,30 +430,33 @@ $(S3_RT_OBJ): $(S3_RT_SRCS) | $(BUILD_DIR)
 $(S3_RT_HDR) $(S3_RT_AUDIT): $(S3_RT_OBJ)
 	@test -f $@ || rm -f $(S3_RT_OBJ)
 
-$(S3_STORE_OBJ): sqlite/s3_store.c sqlite/s3_store.h | $(BUILD_DIR)
+$(S3_STORE_OBJ): sqlite/s3_store.c sqlite/s3_store.h sqlite/gcs_auth.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -fPIC -c sqlite/s3_store.c -o $@
 
-$(SHARED_LIB): $(C_API_OBJ) $(S3_STORE_OBJ) $(S3_RT_OBJ) $(C_MEM_OBJ) $(CORE_OBJ)
+$(GCS_AUTH_OBJ): sqlite/gcs_auth.c sqlite/gcs_auth.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -fPIC -c sqlite/gcs_auth.c -o $@
+
+$(SHARED_LIB): $(C_API_OBJ) $(S3_STORE_OBJ) $(GCS_AUTH_OBJ) $(S3_RT_OBJ) $(C_MEM_OBJ) $(CORE_OBJ)
 ifdef LTO
 ifeq ($(UNAME_S),Darwin)
 	$(CC) $(SHARED_LDFLAGS) $(LINK_CFLAGS) \
-		$(C_API_OBJ) $(S3_STORE_OBJ) $(S3_RT_OBJ) $(C_MEM_OBJ) -Wl,-force_load,$(CORE_OBJ) $(LDFLAGS) -o $(SHARED_LIB)
+		$(C_API_OBJ) $(S3_STORE_OBJ) $(GCS_AUTH_OBJ) $(S3_RT_OBJ) $(C_MEM_OBJ) -Wl,-force_load,$(CORE_OBJ) $(LDFLAGS) -o $(SHARED_LIB)
 else
 	$(CC) $(SHARED_LDFLAGS) $(LINK_CFLAGS) \
-		$(C_API_OBJ) $(S3_STORE_OBJ) $(S3_RT_OBJ) $(C_MEM_OBJ) -Wl,--whole-archive $(CORE_OBJ) -Wl,--no-whole-archive $(LDFLAGS) -o $(SHARED_LIB)
+		$(C_API_OBJ) $(S3_STORE_OBJ) $(GCS_AUTH_OBJ) $(S3_RT_OBJ) $(C_MEM_OBJ) -Wl,--whole-archive $(CORE_OBJ) -Wl,--no-whole-archive $(LDFLAGS) -o $(SHARED_LIB)
 endif
 else
 	$(CC) $(SHARED_LDFLAGS) \
-		$(C_API_OBJ) $(S3_STORE_OBJ) $(S3_RT_OBJ) $(C_MEM_OBJ) $(CORE_OBJ) $(LDFLAGS) -o $(SHARED_LIB)
+		$(C_API_OBJ) $(S3_STORE_OBJ) $(GCS_AUTH_OBJ) $(S3_RT_OBJ) $(C_MEM_OBJ) $(CORE_OBJ) $(LDFLAGS) -o $(SHARED_LIB)
 endif
 
-$(STATIC_LIB): $(C_API_OBJ) $(S3_STORE_OBJ) $(S3_RT_OBJ) $(C_MEM_OBJ) $(CORE_OBJ)
+$(STATIC_LIB): $(C_API_OBJ) $(S3_STORE_OBJ) $(GCS_AUTH_OBJ) $(S3_RT_OBJ) $(C_MEM_OBJ) $(CORE_OBJ)
 	@rm -f $@
 ifdef LTO
 	@set -e; tmpdir=$$(mktemp -d "$(BUILD_DIR)/ar_merge.XXXXXX"); \
 	  trap 'rm -rf "$$tmpdir"' EXIT; \
 	  (cd "$$tmpdir" && $(AR) x "$(abspath $(CORE_OBJ))"); \
-	  $(AR) rcs $@ $(C_API_OBJ) $(S3_STORE_OBJ) $(S3_RT_OBJ) $(C_MEM_OBJ) "$$tmpdir"/*.o
+	  $(AR) rcs $@ $(C_API_OBJ) $(S3_STORE_OBJ) $(GCS_AUTH_OBJ) $(S3_RT_OBJ) $(C_MEM_OBJ) "$$tmpdir"/*.o
 else
 	$(AR) rcs $@ $^
 endif
@@ -611,6 +619,12 @@ test-volcano: $(STATIC_LIB) tests/test_volcano.c | $(BUILD_DIR)
 
 test-s3: $(STATIC_LIB) tests/test_s3_backend.c tests/s3_server.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) tests/test_s3_backend.c $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_s3_backend
+
+$(BUILD_DIR)/test_gcs_backend: $(STATIC_LIB) tests/test_gcs_backend.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) tests/test_gcs_backend.c $(STATIC_LIB) $(LDFLAGS) -o $@
+
+test-gcs: $(BUILD_DIR)/test_gcs_backend
+	./$(BUILD_DIR)/test_gcs_backend
 
 test-time-slice: $(STATIC_LIB) tests/test_time_slice.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) tests/test_time_slice.c $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_time_slice
@@ -806,14 +820,17 @@ $(TSAN_C_API_OBJ): sqlite/c_api.c include/mvcc_sqlite.h | $(TSAN_DIR)
 $(TSAN_C_MEM_OBJ): sqlite/c_mem.c | $(TSAN_DIR)
 	$(CC) $(TSAN_CFLAGS) -fPIC -DSQLITE_NO_OBJ_WEAK_STUBS -c sqlite/c_mem.c -o $@
 
-$(TSAN_S3_STORE_OBJ): sqlite/s3_store.c sqlite/s3_store.h | $(TSAN_DIR)
+$(TSAN_S3_STORE_OBJ): sqlite/s3_store.c sqlite/s3_store.h sqlite/gcs_auth.h | $(TSAN_DIR)
 	$(CC) $(TSAN_CFLAGS) -fPIC -c sqlite/s3_store.c -o $@
+
+$(TSAN_GCS_AUTH_OBJ): sqlite/gcs_auth.c sqlite/gcs_auth.h | $(TSAN_DIR)
+	$(CC) $(TSAN_CFLAGS) -fPIC -c sqlite/gcs_auth.c -o $@
 
 $(TSAN_S3_RT_OBJ): $(S3_RT_SRCS) | $(TSAN_DIR)
 	./bin/lang-maker build sqlite/s3_bridge.rkt \
 		-o $@ --external-runtime --whole-program --sanitize=thread $(BEDROCK_CORE_FLAGS)
 
-$(TSAN_STATIC_LIB): $(TSAN_C_API_OBJ) $(TSAN_S3_STORE_OBJ) $(TSAN_S3_RT_OBJ) $(TSAN_C_MEM_OBJ) $(TSAN_CORE_OBJ)
+$(TSAN_STATIC_LIB): $(TSAN_C_API_OBJ) $(TSAN_S3_STORE_OBJ) $(TSAN_GCS_AUTH_OBJ) $(TSAN_S3_RT_OBJ) $(TSAN_C_MEM_OBJ) $(TSAN_CORE_OBJ)
 	@rm -f $@
 	$(AR) rcs $@ $^
 
@@ -822,6 +839,9 @@ $(BUILD_DIR)/bench_mvcc_tsan: $(TSAN_STATIC_LIB) tests/bench_mvcc.c | $(BUILD_DI
 
 $(BUILD_DIR)/test_s3_backend_tsan: $(TSAN_STATIC_LIB) tests/test_s3_backend.c tests/s3_server.h | $(BUILD_DIR)
 	$(CC) $(TSAN_CFLAGS) tests/test_s3_backend.c $(TSAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_s3_backend_tsan
+
+$(BUILD_DIR)/test_gcs_backend_tsan: $(TSAN_STATIC_LIB) tests/test_gcs_backend.c | $(BUILD_DIR)
+	$(CC) $(TSAN_CFLAGS) tests/test_gcs_backend.c $(TSAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_gcs_backend_tsan
 
 $(BUILD_DIR)/test_time_slice_tsan: $(TSAN_STATIC_LIB) tests/test_time_slice.c | $(BUILD_DIR)
 	$(CC) $(TSAN_CFLAGS) tests/test_time_slice.c $(TSAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_time_slice_tsan
@@ -863,7 +883,7 @@ $(BUILD_DIR)/test_daemon_raft_tsan: $(TSAN_DIR)/daemon_core_br.o $(DAEMON_CORE_B
 $(BUILD_DIR)/test_replication_tsan: $(TSAN_STATIC_LIB) tests/test_replication.c | $(BUILD_DIR)
 	$(CC) $(TSAN_CFLAGS) tests/test_replication.c $(TSAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_replication_tsan
 
-tsan: $(TSAN_STATIC_LIB) $(BUILD_DIR)/bench_mvcc_tsan $(BUILD_DIR)/test_s3_backend_tsan $(BUILD_DIR)/test_time_slice_tsan $(BUILD_DIR)/test_branching_tsan $(BUILD_DIR)/fuzz_concurrent_tsan $(BUILD_DIR)/fuzz_object_tsan $(BUILD_DIR)/test_correctness_fixes_tsan $(BUILD_DIR)/test_alter_and_types_tsan $(BUILD_DIR)/test_daemon_server_tsan $(BUILD_DIR)/test_replication_tsan
+tsan: $(TSAN_STATIC_LIB) $(BUILD_DIR)/bench_mvcc_tsan $(BUILD_DIR)/test_s3_backend_tsan $(BUILD_DIR)/test_gcs_backend_tsan $(BUILD_DIR)/test_time_slice_tsan $(BUILD_DIR)/test_branching_tsan $(BUILD_DIR)/fuzz_concurrent_tsan $(BUILD_DIR)/fuzz_object_tsan $(BUILD_DIR)/test_correctness_fixes_tsan $(BUILD_DIR)/test_alter_and_types_tsan $(BUILD_DIR)/test_daemon_server_tsan $(BUILD_DIR)/test_replication_tsan
 
 # AddressSanitizer static library (`build/asan/libsqlite_mvcc.a`)
 $(ASAN_CORE_OBJ): $(BEDROCK_SRCS) | $(ASAN_DIR)
@@ -887,14 +907,17 @@ $(ASAN_C_API_OBJ): sqlite/c_api.c include/mvcc_sqlite.h | $(ASAN_DIR)
 $(ASAN_C_MEM_OBJ): sqlite/c_mem.c | $(ASAN_DIR)
 	$(CC) $(ASAN_CFLAGS) -fPIC -DSQLITE_NO_OBJ_WEAK_STUBS -c sqlite/c_mem.c -o $@
 
-$(ASAN_S3_STORE_OBJ): sqlite/s3_store.c sqlite/s3_store.h | $(ASAN_DIR)
+$(ASAN_S3_STORE_OBJ): sqlite/s3_store.c sqlite/s3_store.h sqlite/gcs_auth.h | $(ASAN_DIR)
 	$(CC) $(ASAN_CFLAGS) -fPIC -c sqlite/s3_store.c -o $@
+
+$(ASAN_GCS_AUTH_OBJ): sqlite/gcs_auth.c sqlite/gcs_auth.h | $(ASAN_DIR)
+	$(CC) $(ASAN_CFLAGS) -fPIC -c sqlite/gcs_auth.c -o $@
 
 $(ASAN_S3_RT_OBJ): $(S3_RT_SRCS) | $(ASAN_DIR)
 	./bin/lang-maker build sqlite/s3_bridge.rkt \
 		-o $@ --external-runtime --whole-program --sanitize=address $(BEDROCK_CORE_FLAGS)
 
-$(ASAN_STATIC_LIB): $(ASAN_C_API_OBJ) $(ASAN_S3_STORE_OBJ) $(ASAN_S3_RT_OBJ) $(ASAN_C_MEM_OBJ) $(ASAN_CORE_OBJ)
+$(ASAN_STATIC_LIB): $(ASAN_C_API_OBJ) $(ASAN_S3_STORE_OBJ) $(ASAN_GCS_AUTH_OBJ) $(ASAN_S3_RT_OBJ) $(ASAN_C_MEM_OBJ) $(ASAN_CORE_OBJ)
 	@rm -f $@
 	$(AR) rcs $@ $^
 
@@ -940,6 +963,9 @@ $(BUILD_DIR)/test_crash_torture_asan: $(ASAN_STATIC_LIB) tests/test_crash_tortur
 $(BUILD_DIR)/test_s3_backend_asan: $(ASAN_STATIC_LIB) tests/test_s3_backend.c tests/s3_server.h | $(BUILD_DIR)
 	$(CC) $(ASAN_CFLAGS) tests/test_s3_backend.c $(ASAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_s3_backend_asan
 
+$(BUILD_DIR)/test_gcs_backend_asan: $(ASAN_STATIC_LIB) tests/test_gcs_backend.c | $(BUILD_DIR)
+	$(CC) $(ASAN_CFLAGS) tests/test_gcs_backend.c $(ASAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_gcs_backend_asan
+
 $(BUILD_DIR)/test_time_slice_asan: $(ASAN_STATIC_LIB) tests/test_time_slice.c | $(BUILD_DIR)
 	$(CC) $(ASAN_CFLAGS) tests/test_time_slice.c $(ASAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_time_slice_asan
 
@@ -984,7 +1010,7 @@ asan: $(ASAN_STATIC_LIB) $(BUILD_DIR)/fuzz_diff_asan $(BUILD_DIR)/fuzz_concurren
       $(BUILD_DIR)/test_safe_sql_asan $(BUILD_DIR)/test_safe_aggregate_asan $(BUILD_DIR)/test_safe_writes_asan \
       $(BUILD_DIR)/test_production_asan $(BUILD_DIR)/test_volcano_asan $(BUILD_DIR)/test_crash_torture_asan \
       $(BUILD_DIR)/test_read_paths_asan $(BUILD_DIR)/test_write_paths_asan $(BUILD_DIR)/test_integrity_asan \
-      $(BUILD_DIR)/test_s3_backend_asan $(BUILD_DIR)/test_time_slice_asan $(BUILD_DIR)/test_branching_asan $(BUILD_DIR)/test_correctness_fixes_asan $(BUILD_DIR)/test_alter_and_types_asan $(BUILD_DIR)/test_daemon_server_asan $(BUILD_DIR)/fuzz_daemon_proto_asan $(BUILD_DIR)/test_replication_asan
+      $(BUILD_DIR)/test_s3_backend_asan $(BUILD_DIR)/test_gcs_backend_asan $(BUILD_DIR)/test_time_slice_asan $(BUILD_DIR)/test_branching_asan $(BUILD_DIR)/test_correctness_fixes_asan $(BUILD_DIR)/test_alter_and_types_asan $(BUILD_DIR)/test_daemon_server_asan $(BUILD_DIR)/fuzz_daemon_proto_asan $(BUILD_DIR)/test_replication_asan
 
 # UndefinedBehaviorSanitizer static library (`build/ubsan/libsqlite_mvcc.a`)
 $(UBSAN_CORE_OBJ): $(BEDROCK_SRCS) | $(UBSAN_DIR)
@@ -999,19 +1025,25 @@ $(UBSAN_C_API_OBJ): sqlite/c_api.c include/mvcc_sqlite.h | $(UBSAN_DIR)
 $(UBSAN_C_MEM_OBJ): sqlite/c_mem.c | $(UBSAN_DIR)
 	$(CC) $(UBSAN_CFLAGS) -fPIC -DSQLITE_NO_OBJ_WEAK_STUBS -c sqlite/c_mem.c -o $@
 
-$(UBSAN_S3_STORE_OBJ): sqlite/s3_store.c sqlite/s3_store.h | $(UBSAN_DIR)
+$(UBSAN_S3_STORE_OBJ): sqlite/s3_store.c sqlite/s3_store.h sqlite/gcs_auth.h | $(UBSAN_DIR)
 	$(CC) $(UBSAN_CFLAGS) -fPIC -c sqlite/s3_store.c -o $@
+
+$(UBSAN_GCS_AUTH_OBJ): sqlite/gcs_auth.c sqlite/gcs_auth.h | $(UBSAN_DIR)
+	$(CC) $(UBSAN_CFLAGS) -fPIC -c sqlite/gcs_auth.c -o $@
 
 $(UBSAN_S3_RT_OBJ): $(S3_RT_SRCS) | $(UBSAN_DIR)
 	./bin/lang-maker build sqlite/s3_bridge.rkt \
 		-o $@ --external-runtime --whole-program --sanitize=undefined $(BEDROCK_CORE_FLAGS)
 
-$(UBSAN_STATIC_LIB): $(UBSAN_C_API_OBJ) $(UBSAN_S3_STORE_OBJ) $(UBSAN_S3_RT_OBJ) $(UBSAN_C_MEM_OBJ) $(UBSAN_CORE_OBJ)
+$(UBSAN_STATIC_LIB): $(UBSAN_C_API_OBJ) $(UBSAN_S3_STORE_OBJ) $(UBSAN_GCS_AUTH_OBJ) $(UBSAN_S3_RT_OBJ) $(UBSAN_C_MEM_OBJ) $(UBSAN_CORE_OBJ)
 	@rm -f $@
 	$(AR) rcs $@ $^
 
 $(BUILD_DIR)/test_s3_backend_ubsan: $(UBSAN_STATIC_LIB) tests/test_s3_backend.c tests/s3_server.h | $(BUILD_DIR)
 	$(CC) $(UBSAN_CFLAGS) tests/test_s3_backend.c $(UBSAN_STATIC_LIB) $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/test_gcs_backend_ubsan: $(UBSAN_STATIC_LIB) tests/test_gcs_backend.c | $(BUILD_DIR)
+	$(CC) $(UBSAN_CFLAGS) tests/test_gcs_backend.c $(UBSAN_STATIC_LIB) $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/test_branching_ubsan: $(UBSAN_STATIC_LIB) tests/test_branching.c | $(BUILD_DIR)
 	$(CC) $(UBSAN_CFLAGS) tests/test_branching.c $(UBSAN_STATIC_LIB) $(LDFLAGS) -o $@
@@ -1054,7 +1086,7 @@ $(BUILD_DIR)/test_daemon_server_ubsan: $(UBSAN_DIR)/daemon_core_br.o $(DAEMON_CO
 $(BUILD_DIR)/fuzz_daemon_proto_ubsan: $(UBSAN_DIR)/daemon_proto.o $(DAEMON_PROTO_HDR) $(UBSAN_STATIC_LIB) tests/fuzz_daemon_proto.c | $(BUILD_DIR)
 	$(CC) $(UBSAN_CFLAGS) -DFUZZ_STANDALONE tests/fuzz_daemon_proto.c $(UBSAN_DIR)/daemon_proto.o $(UBSAN_STATIC_LIB) $(LDFLAGS) -o $@
 
-ubsan: $(UBSAN_STATIC_LIB) $(BUILD_DIR)/test_s3_backend_ubsan $(BUILD_DIR)/test_branching_ubsan $(BUILD_DIR)/test_replication_ubsan \
+ubsan: $(UBSAN_STATIC_LIB) $(BUILD_DIR)/test_s3_backend_ubsan $(BUILD_DIR)/test_gcs_backend_ubsan $(BUILD_DIR)/test_branching_ubsan $(BUILD_DIR)/test_replication_ubsan \
        $(BUILD_DIR)/test_correctness_fixes_ubsan $(BUILD_DIR)/test_alter_and_types_ubsan $(BUILD_DIR)/fuzz_object_ubsan $(BUILD_DIR)/fuzz_libfuzzer_ubsan \
        $(BUILD_DIR)/test_daemon_server_ubsan $(BUILD_DIR)/fuzz_daemon_proto_ubsan
 
@@ -1071,14 +1103,17 @@ $(FUZZER_C_API_OBJ): sqlite/c_api.c include/mvcc_sqlite.h | $(FUZZER_DIR)
 $(FUZZER_C_MEM_OBJ): sqlite/c_mem.c | $(FUZZER_DIR)
 	$(CC) $(FUZZER_CFLAGS) -fPIC -DSQLITE_NO_OBJ_WEAK_STUBS -c sqlite/c_mem.c -o $@
 
-$(FUZZER_S3_STORE_OBJ): sqlite/s3_store.c sqlite/s3_store.h | $(FUZZER_DIR)
+$(FUZZER_S3_STORE_OBJ): sqlite/s3_store.c sqlite/s3_store.h sqlite/gcs_auth.h | $(FUZZER_DIR)
 	$(CC) $(FUZZER_CFLAGS) -fPIC -c sqlite/s3_store.c -o $@
+
+$(FUZZER_GCS_AUTH_OBJ): sqlite/gcs_auth.c sqlite/gcs_auth.h | $(FUZZER_DIR)
+	$(CC) $(FUZZER_CFLAGS) -fPIC -c sqlite/gcs_auth.c -o $@
 
 $(FUZZER_S3_RT_OBJ): $(S3_RT_SRCS) | $(FUZZER_DIR)
 	./bin/lang-maker build sqlite/s3_bridge.rkt \
 		-o $@ --external-runtime --whole-program --sanitize=fuzzer $(BEDROCK_CORE_FLAGS)
 
-$(FUZZER_STATIC_LIB): $(FUZZER_C_API_OBJ) $(FUZZER_S3_STORE_OBJ) $(FUZZER_S3_RT_OBJ) $(FUZZER_C_MEM_OBJ) $(FUZZER_CORE_OBJ)
+$(FUZZER_STATIC_LIB): $(FUZZER_C_API_OBJ) $(FUZZER_S3_STORE_OBJ) $(FUZZER_GCS_AUTH_OBJ) $(FUZZER_S3_RT_OBJ) $(FUZZER_C_MEM_OBJ) $(FUZZER_CORE_OBJ)
 	@rm -f $@
 	$(AR) rcs $@ $^
 
