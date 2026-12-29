@@ -36,7 +36,7 @@
   (entry "sql-write-batch.rkt"
     (opaque SqlWriteBatch) sql-batch-window sql-batch-window-clustered sql-batch-save
     sql-batch-tables sql-batch-tid sql-batch-rows sql-batch-bind! sql-batch-default!
-    sql-batch-index! sql-batch-replay!)
+    sql-batch-index! sql-batch-where! sql-batch-replay!)
   (entry "sql-write-bulk.rkt"
     SqlBulkPlan SqlBulk WriteInterrupted sql-bulk-column! sql-bulk-size! sql-bulk-prepare!
     sql-bulk-track! sql-bulk-track-buf! sql-bulk-clear!)
@@ -47,7 +47,7 @@
     sql-write-equal? sql-write-cols-equal? sql-conflicts-new sql-conflicts-count
     sql-conflict-primary! sql-conflict-clustered-pk! sql-conflict-index! sql-conflict-next!)
   (entry "sql-write-ddl.rkt"
-    sql-populate-index! (opaque SqlDropRules) sql-drop-rules-new sql-drop-key! sql-drop-check!)
+    sql-populate-index! sql-populate-index-partial! (opaque SqlDropRules) sql-drop-rules-new sql-drop-key! sql-drop-check!)
   (entry "sql-write-index.rkt"
     SqlWriteIndexes sql-indexes-new sql-indexes-bind! sql-indexes-mask sql-indexes-bind-schema!
     sql-indexes-collations! sql-indexes-targets! sql-indexes-lookup-slot sql-indexes-table!

@@ -223,6 +223,17 @@
 ;; Primary & Precedence-Climbing Expression Parser
 ;; ============================================================================
 
+(define-fn (make-bin-expr! [sql : (Ref (Slice u8 slen))] [slen : u64]
+                           [ps : (Mut SafeParserState)] [a : (Mut SqlAstArena)]
+                           [op : i32] [lhs : i32] [rhs : i32]) -> i32
+  (var [e : AstExpr (ast-expr-empty EXPR_BIN)])
+  (set-field! e op op)
+  (set-field! e a lhs)
+  (set-field! e b rhs)
+  (let ([idx (ast-push-expr! sql slen a e)])
+    (ast-expr-update-height! ps a idx)
+    idx))
+
 (define-fn (parse-primary-inner! [sql : (Ref (Slice u8 slen))] [slen : u64]
                                  [ps : (Mut SafeParserState)] [a : (Mut SqlAstArena)]) -> i32
   (when (!= (field a err) 0)
@@ -394,7 +405,7 @@
       (sp-expect-lit! sql slen ps a TOK_RPAREN "')'")
       (return (ast-push-expr-h! sql slen ps a e)))
 
-    ;; Parenthesized expression or scalar subquery
+    ;; Parenthesized expression, row-value comparison, or scalar subquery
     (when (= ck TOK_LPAREN)
       (sp-advance! sql slen ps a)
       (let ([nk (sp-cur-kind ps)])
@@ -405,8 +416,68 @@
             (set-field! e subq sq)
             (return (ast-push-expr! sql slen a e)))))
       (let ([inner (parse-expr! sql slen ps a)])
-        (sp-expect-lit! sql slen ps a TOK_RPAREN "')'")
-        (return inner)))
+        (if (not (sp-match! sql slen ps a TOK_COMMA))
+            (begin
+              (sp-expect-lit! sql slen ps a TOK_RPAREN "')'")
+              (return inner))
+            (let ([lhs-v (vec-new #:types (i32))]
+                  [rhs-v (vec-new #:types (i32))])
+              (vec-push! lhs-v inner)
+              (while (= (field a err) 0)
+                (vec-push! lhs-v (parse-expr! sql slen ps a))
+                (when (not (sp-match! sql slen ps a TOK_COMMA)) (break)))
+              (sp-expect-lit! sql slen ps a TOK_RPAREN "')'")
+              (let ([op (sp-cur-kind ps)])
+                (if (not (or (= op TOK_EQ) (= op TOK_NE) (= op TOK_LT)
+                             (= op TOK_LE) (= op TOK_GT) (= op TOK_GE)))
+                    (let ([msg (bytes-lit "row value misused")])
+                      (sp-error-msg! ps a msg)
+                      (return -1))
+                    (begin
+                      (sp-advance! sql slen ps a)
+                      (sp-expect-lit! sql slen ps a TOK_LPAREN "'(' after row-value comparison operator")
+                      (while (= (field a err) 0)
+                        (vec-push! rhs-v (parse-expr! sql slen ps a))
+                        (when (not (sp-match! sql slen ps a TOK_COMMA)) (break)))
+                      (sp-expect-lit! sql slen ps a TOK_RPAREN "')'")
+                      (let ([ln (vec-len lhs-v)]
+                            [rn (vec-len rhs-v)])
+                        (when (or (!= ln rn) (= ln 0) (!= (field a err) 0))
+                          (when (= (field a err) 0)
+                            (let ([msg (bytes-lit "row value misused")])
+                              (sp-error-msg! ps a msg)))
+                          (return -1))
+                        (let* ([last-i (- ln 1)]
+                               [li (vec-with-ref #:types (i32 i32) lhs-v last-i
+                                     (lambda ([x : (Ref i32)]) (deref x)) -1)]
+                               [ri (vec-with-ref #:types (i32 i32) rhs-v last-i
+                                     (lambda ([x : (Ref i32)]) (deref x)) -1)])
+                          (var [acc : i32 (make-bin-expr! sql slen ps a op li ri)])
+                          (let ([step-op (cond
+                                           [(or (= op TOK_LT) (= op TOK_LE)) TOK_LT]
+                                           [(or (= op TOK_GT) (= op TOK_GE)) TOK_GT]
+                                           [else op])])
+                            (loop ([k : u64 last-i]) #:invariant (<= k last-i)
+                              (when (> k 0)
+                                (let* ([i (- k 1)]
+                                       [lx (vec-with-ref #:types (i32 i32) lhs-v i
+                                             (lambda ([x : (Ref i32)]) (deref x)) -1)]
+                                       [rx (vec-with-ref #:types (i32 i32) rhs-v i
+                                             (lambda ([x : (Ref i32)]) (deref x)) -1)])
+                                  (cond
+                                    [(= op TOK_EQ)
+                                     (let ([eq (make-bin-expr! sql slen ps a TOK_EQ lx rx)])
+                                       (set! acc (make-bin-expr! sql slen ps a TOK_AND eq acc)))]
+                                    [(= op TOK_NE)
+                                     (let ([ne (make-bin-expr! sql slen ps a TOK_NE lx rx)])
+                                       (set! acc (make-bin-expr! sql slen ps a TOK_OR ne acc)))]
+                                    [else
+                                     (let* ([cmp (make-bin-expr! sql slen ps a step-op lx rx)]
+                                            [eq  (make-bin-expr! sql slen ps a TOK_EQ lx rx)]
+                                            [tie (make-bin-expr! sql slen ps a TOK_AND eq acc)])
+                                       (set! acc (make-bin-expr! sql slen ps a TOK_OR cmp tie)))])
+                                  (recur i)))))
+                          (return acc))))))))))
 
     ;; RAISE(IGNORE | ABORT|ROLLBACK|FAIL, msg)
     (when (and (= ck TOK_RAISE) (= (sp-peek-kind! sql slen ps a) TOK_LPAREN))
@@ -978,9 +1049,12 @@
      (sp-expect-lit! sql slen ps a TOK_RPAREN "')'")]
     [else
      (var [sn : AstSpan (span-null)])
-     (let ([tn (sp-parse-schema-ident-lit! sql slen ps a "table name" sn)])
+     ;; A pragma without arguments may be read as a table, with or without `()`.
+     (let* ([pragma (sp-cur-is-ident-ci-lit? sql slen ps a "pragma_encoding")]
+            [tn (sp-parse-schema-ident-lit! sql slen ps a "table name" sn)])
        (set-field! fi schema-name sn)
-       (set-field! fi table-name tn))
+       (set-field! fi table-name tn)
+       (when (and pragma (span-is-null? sn)) (set-field! fi is-tvf 1)))
      ;; Table-valued function call: `func(arg1, arg2, ...)`
      (when (and (span-is-null? sn) (sp-match! sql slen ps a TOK_LPAREN))
        (set-field! fi is-tvf 1)
@@ -1857,6 +1931,8 @@
               [(= (sp-cur-kind ps) TOK_RPAREN) (set! wdepth (- wdepth 1))]
               [else (void)])
             (sp-advance! sql slen ps a)))
+        (when (and (= (field a err) 0) (sp-match! sql slen ps a TOK_WHERE))
+          (let ([_we (parse-expr! sql slen ps a)]) (void)))
         (set-field! st raw-sql (span-trim-sql sql slen stmt-start (sp-cur-start ps)))
         (return (ast-push-stmt! a st)))
 

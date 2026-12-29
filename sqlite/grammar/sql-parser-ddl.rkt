@@ -1693,6 +1693,11 @@
     (when (and (= (field a err) 0) (= (field im vec-dims) 0))
       (let ([msg (bytes-lit "vector index requires WITH (dims=<positive integer>)")])
         (sp-error-msg! ps a msg))))
+  (when (and (= (field a err) 0) (sp-match! sql slen ps a TOK_WHERE))
+    (if (!= (field im index-kind) IDX_KIND_BTREE)
+        (let ([msg (bytes-lit "partial indexes are only supported on B-tree indexes")])
+          (sp-error-msg! ps a msg))
+        (set-field! im where-expr (parse-expr! sql slen ps a))))
   (set-field! a idx-schema im)
   (if (= (field a err) 0) 0 1))
 

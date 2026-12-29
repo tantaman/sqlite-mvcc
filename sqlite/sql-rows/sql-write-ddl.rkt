@@ -9,9 +9,10 @@
          (only-in "../format/cow-format.rkt" COW_IDX_FLAG_WITHOUT_ROWID_SEC)
          (only-in "../sql-core/sql-order.rkt" SqlOrder SqlCheckInterrupt sql-order-new sql-order-rule! sql-order!)
          (only-in "../runtime/sql-rows.rkt" SqlCollate sql-row-compare)
+         (only-in "../sql-core/sql-index.rkt" SqlPartialTerm sql-partial-mask sql-partial-match-row?)
          (only-in "sql-write-bulk.rkt" WriteInterrupted))
 
-(provide sql-populate-index! SqlDropRules sql-drop-rules-new sql-drop-key! sql-drop-check!)
+(provide sql-populate-index! sql-populate-index-partial! SqlDropRules sql-drop-rules-new sql-drop-key! sql-drop-check!)
 
 (define-struct IndexPopulation #:layout c
   [id : i32] [unique : bool] [not-null : bool] [without-rowid : bool]
@@ -92,8 +93,12 @@
 ;; The uniqueness directory and packed builder each own their bytes.
 (define-fn (add-row! [state : (Mut IndexPopulation)] [tx : (Mut TxState)]
                      [cols : (Ref (Slice SqlIndexColumn n))] [n : u64]
+                     [where-terms : (Ref (Vec SqlPartialTerm))]
                      [row : (Ref BvRowBuf)]) -> i32
   #:effects (Conflict)
+  (when (and (> (vec-len where-terms) 0)
+             (not (sql-partial-match-row? where-terms row)))
+    (return 0))
   (let ([iid (field state id)] [rid (field row rowid)])
     (var [has-null : bool #f])
     (with-view #:mut ([key state -> key])
@@ -130,11 +135,13 @@
 
 (define-fn (populate! [eng : (Ref DbEngine)] [tx : (Mut TxState)] [tm : (Ref BvTableMeta)]
                       [cols : (Ref (Slice SqlIndexColumn n))] [n : u64] [unique : bool] [not-null : bool]
+                      [where-terms : (Ref (Vec SqlPartialTerm))]
                       [name : (Ref Bytes)] [sql : (Ref Bytes)]) -> i32
   #:effects (WriteInterrupted SqlCollate)
-  (let ([mask (index-columns tm cols n)] [tid (field tm table-id)]
+  (let ([base-mask (index-columns tm cols n)] [tid (field tm table-id)]
         [without (field tm without-rowid)])
-    (when (= mask 0) (return -11))
+    (when (= base-mask 0) (return -11))
+    (let ([mask (bitor base-mask (sql-partial-mask where-terms))])
     (handle
       (let* ([flags : u8 (if without (COW_IDX_FLAG_WITHOUT_ROWID_SEC) 0)]
              [logged (truncated? tx tid)]
@@ -151,7 +158,7 @@
                [cur (sql-write-cursor tx tm)]
                [rc (handle
                      (sql-write-scan! cur tm mask)
-                     [(WriteRow row) (add-row! state tx cols n row)])]
+                     [(WriteRow row) (add-row! state tx cols n where-terms row)])]
                [checked (if (= rc 0)
                             (with-view ([order state -> order]) (check-sorted order))
                             rc)])
@@ -162,24 +169,35 @@
              (with-view #:mut ([tree state -> build])
                (tx-stage-built-index-flags! eng tx tid flags name sql tree))])))
       [(TableNotFound) -1]
-      [(Conflict) -1])))
+      [(Conflict) -1]))))
 
 ;; Return the new index id or a negated SQLite error. On failure even a
 ;; partially logged build leaves earlier writes and schema entries intact.
+(define-fn (sql-populate-index-partial! [eng : (Ref DbEngine)] [tx : (Mut TxState)]
+                                        [tm : (Ref BvTableMeta)]
+                                        [cols : (Ref (Slice SqlIndexColumn n))] [n : u64]
+                                        [unique : bool] [not-null : bool]
+                                        [where-terms : (Ref (Vec SqlPartialTerm))]
+                                        [name : (Ref (Slice u8 nn))] [nn : u64]
+                                        [sql : (Ref (Slice u8 ns))] [ns : u64]) -> i32
+  #:effects (WriteInterrupted SqlCollate)
+  (let* ([ddl (tx-ddl-savepoint tx)] [data (tx-write-count tx)]
+         [indexes (tx-idx-write-count tx)] [cuts (tx-trunc-count tx)]
+         [nb (bytes-from-slice name nn)] [sb (bytes-from-slice sql ns)]
+         [rc (populate! eng tx tm cols n unique not-null where-terms nb sb)])
+    (when (< rc 0)
+      (tx-rollback-to-with-trunc! tx data indexes cuts)
+      (tx-ddl-rollback-to! eng tx ddl))
+    rc))
+
 (define-fn (sql-populate-index! [eng : (Ref DbEngine)] [tx : (Mut TxState)]
                                 [tm : (Ref BvTableMeta)]
                                 [cols : (Ref (Slice SqlIndexColumn n))] [n : u64] [unique : bool] [not-null : bool]
                                 [name : (Ref (Slice u8 nn))] [nn : u64]
                                 [sql : (Ref (Slice u8 ns))] [ns : u64]) -> i32
   #:effects (WriteInterrupted SqlCollate)
-  (let* ([ddl (tx-ddl-savepoint tx)] [data (tx-write-count tx)]
-         [indexes (tx-idx-write-count tx)] [cuts (tx-trunc-count tx)]
-         [nb (bytes-from-slice name nn)] [sb (bytes-from-slice sql ns)]
-         [rc (populate! eng tx tm cols n unique not-null nb sb)])
-    (when (< rc 0)
-      (tx-rollback-to-with-trunc! tx data indexes cuts)
-      (tx-ddl-rollback-to! eng tx ddl))
-    rc))
+  (let ([empty-terms (vec-new #:types (SqlPartialTerm))])
+    (sql-populate-index-partial! eng tx tm cols n unique not-null empty-terms name nn sql ns)))
 
 ;; A table can have any number of foreign keys referencing the same parent.
 ;; Keep only the child column masks and the deferral policy, in catalog order.

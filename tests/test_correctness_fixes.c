@@ -1571,6 +1571,118 @@ static void test_compound_progress_interrupt_and_reindex_auth(void) {
     sqlite3_set_authorizer(db, NULL, NULL);
     sqlite3_close(db);
 }
+static int count_rows(sqlite3 *db, const char *sql) {
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return -1;
+    int n = sqlite3_step(st) == SQLITE_ROW ? sqlite3_column_int(st, 0) : -1;
+    sqlite3_finalize(st);
+    return n;
+}
+
+static void check_live_index(sqlite3 *db, const char *where) {
+    CHECK((sqlite3_exec(db, "INSERT INTO d VALUES (90, 'x', NULL, 1)", NULL, NULL, NULL) & 0xFF) == SQLITE_CONSTRAINT,
+          "%s: second live row refused", where);
+    CHECK(sqlite3_exec(db, "INSERT INTO d VALUES (91, 'x', 9, 1); DELETE FROM d WHERE id = 91", NULL, NULL, NULL) == SQLITE_OK,
+          "%s: retired row accepted", where);
+    CHECK(count_rows(db, "SELECT count(*) FROM d WHERE k = 'x'") == 3, "%s: rows outside the index are found", where);
+    sqlite3_stmt *st = NULL;
+    sqlite3_prepare_v2(db, "PRAGMA integrity_check", -1, &st, NULL);
+    CHECK(st && sqlite3_step(st) == SQLITE_ROW && strcmp((const char *)sqlite3_column_text(st, 0), "ok") == 0,
+          "%s: integrity_check", where);
+    sqlite3_finalize(st);
+}
+
+static void test_partial_indexes(void) {
+    static const char seed[] =
+        "CREATE TABLE d (id INTEGER PRIMARY KEY, k TEXT, retired INTEGER, n INTEGER%s;"
+        "CREATE UNIQUE INDEX live ON d (k) WHERE retired IS NULL;"
+        "INSERT INTO d VALUES (1, 'x', NULL, 1), (2, 'x', 5, 2), (3, 'x', 6, 3), (4, 'y', NULL, 4)";
+    static const char *const kinds[] = { ")", ") WITHOUT ROWID" };
+    for (int w = 0; w < 2; w++) {
+        char sql[512];
+        snprintf(sql, sizeof(sql), seed, kinds[w]);
+        sqlite3 *db = NULL, *dst = NULL;
+        CHECK(sqlite3_open(":memory:", &db) == SQLITE_OK && exec_sql(db, sql) == SQLITE_OK, "seed %s", kinds[w]);
+        check_live_index(db, "insert");
+        CHECK((sqlite3_exec(db, "UPDATE d SET retired = NULL WHERE id = 2", NULL, NULL, NULL) & 0xFF) == SQLITE_CONSTRAINT,
+              "un-retiring into a live key refused");
+        CHECK(exec_sql(db, "BEGIN; UPDATE d SET retired = 7 WHERE id = 1; INSERT INTO d VALUES (5, 'x', NULL, 5); ROLLBACK") == SQLITE_OK,
+              "retire, then reuse the key");
+        check_live_index(db, "rollback");
+        CHECK(exec_sql(db, "INSERT INTO d VALUES (6, 'x', NULL, 9) ON CONFLICT (k) WHERE retired IS NULL DO UPDATE SET n = 42") == SQLITE_OK &&
+              count_rows(db, "SELECT n FROM d WHERE id = 1") == 42, "upsert on the live row");
+        /* A copied table must bring its partial index along, filled. */
+        CHECK(sqlite3_open(":memory:", &dst) == SQLITE_OK, "open backup");
+        sqlite3_backup *b = sqlite3_backup_init(dst, "main", db, "main");
+        int step = b ? sqlite3_backup_step(b, -1) : SQLITE_ERROR;
+        CHECK(step == SQLITE_DONE && sqlite3_backup_finish(b) == SQLITE_OK, "backup");
+        check_live_index(dst, "backup");
+        sqlite3_close(dst);
+        CHECK(exec_sql(db, "ALTER TABLE d RENAME COLUMN retired TO gone") == SQLITE_OK, "rename the predicate column");
+        check_live_index(db, "rename");
+        CHECK(sqlite3_exec(db, "ALTER TABLE d DROP COLUMN gone", NULL, NULL, NULL) != SQLITE_OK, "drop the predicate column refused");
+        CHECK(exec_sql(db, "ALTER TABLE d DROP COLUMN n; ALTER TABLE d ADD COLUMN n INTEGER") == SQLITE_OK, "rebuild the table");
+        check_live_index(db, "rebuild");
+        sqlite3_close(db);
+    }
+
+    /* 2^53 and 2^53 + 1 are the same double, and must not be the same to a predicate. */
+    sqlite3 *big = NULL;
+    CHECK(sqlite3_open(":memory:", &big) == SQLITE_OK &&
+          exec_sql(big, "CREATE TABLE b (c INTEGER, d); CREATE UNIQUE INDEX i ON b(d) WHERE c > 9007199254740992.0;"
+                        "INSERT INTO b VALUES (9007199254740992, 1), (9007199254740993, 1)") == SQLITE_OK, "large integers");
+    CHECK((sqlite3_exec(big, "INSERT INTO b VALUES (9007199254740995, 1)", NULL, NULL, NULL) & 0xFF) == SQLITE_CONSTRAINT,
+          "large integer over a float limit is in the index");
+    sqlite3_close(big);
+
+    /* Predicates that would need a conversion or another collation are refused, not misread. */
+    static const char *const refused[] = {
+        "c TEXT COLLATE NOCASE) ; CREATE INDEX i ON r(c) WHERE c = 'A'", "c INTEGER); CREATE INDEX i ON r(c) WHERE c = '1'",
+        "c TEXT); CREATE INDEX i ON r(c) WHERE c = 1", "c TEXT); CREATE INDEX i ON r(c) WHERE c = 'a' OR c = 'b'",
+        "c TEXT); CREATE INDEX i ON r(c) WHERE c LIKE 'a%'", "c INTEGER); CREATE INDEX i ON r(c) WHERE c + 1 = 2",
+    };
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        sqlite3 *db = NULL;
+        char sql[256], *err = NULL;
+        sqlite3_open(":memory:", &db);
+        snprintf(sql, sizeof(sql), "CREATE TABLE r (%s", refused[i]);
+        CHECK(sqlite3_exec(db, sql, NULL, NULL, &err) == SQLITE_ERROR && err &&
+              strcmp(err, "unsupported partial index WHERE expression") == 0, "refused: %s (%s)", refused[i], err ? err : "ok");
+        sqlite3_free(err);
+        sqlite3_close(db);
+    }
+}
+
+static void test_row_value_comparisons(void) {
+    sqlite3 *db = NULL;
+    CHECK(sqlite3_open(":memory:", &db) == SQLITE_OK, "open");
+    CHECK(exec_sql(db, "CREATE TABLE p (a INTEGER, b TEXT);"
+                       "INSERT INTO p VALUES (1,'a'), (1,'b'), (1,'c'), (2,'a'), (NULL,'a'), (1,NULL)") == SQLITE_OK, "seed");
+    static const struct { const char *where; int n; } cases[] = {
+        { "(a, b) < (1, 'b')", 1 }, { "(a, b) <= (1, 'b')", 2 }, { "(a, b) > (1, 'b')", 2 }, { "(a, b) >= (1, 'b')", 3 },
+        { "(a, b) = (1, 'b')", 1 }, { "(a, b) <> (1, 'b')", 4 }, { "NOT (a, b) = (1, 'b')", 4 },
+        { "(a, b) < (2, NULL)", 4 }, { "(a, b) = (1, 'b') OR (a, b) = (2, 'a')", 2 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char sql[160];
+        snprintf(sql, sizeof(sql), "SELECT count(*) FROM p WHERE %s", cases[i].where);
+        int n = count_rows(db, sql);
+        CHECK(n == cases[i].n, "%s: %d, want %d", cases[i].where, n, cases[i].n);
+    }
+    sqlite3_stmt *st = NULL;
+    CHECK(sqlite3_prepare_v2(db, "SELECT b FROM p WHERE (a, b) < (?, ?) ORDER BY a DESC, b DESC LIMIT +?", -1, &st, NULL) == SQLITE_OK,
+          "keyset page");
+    sqlite3_bind_int(st, 1, 2);
+    sqlite3_bind_text(st, 2, "a", -1, SQLITE_STATIC);
+    sqlite3_bind_int(st, 3, 1);
+    CHECK(sqlite3_step(st) == SQLITE_ROW && strcmp((const char *)sqlite3_column_text(st, 0), "c") == 0 &&
+          sqlite3_step(st) == SQLITE_DONE, "keyset page row");
+    sqlite3_finalize(st);
+    CHECK(count_rows(db, "SELECT count(*) FROM p WHERE (a, b) = (1, 2, 3)") == -1, "size mismatch refused");
+    CHECK(count_rows(db, "SELECT (a, b) FROM p") == -1, "bare row value refused");
+    sqlite3_close(db);
+}
+
 #define RUN_TEST(fn, label) do { \
     g_suite_failed = 0; \
     fn(); \
@@ -1613,6 +1725,8 @@ int main(void) {
     RUN_TEST(test_pragma_columns_before_step,            "26. PRAGMA column names before the first step");
     RUN_TEST(test_shutdown_and_reuse,                    "27. sqlite3_shutdown, and using the library after it");
     RUN_TEST(test_compound_progress_interrupt_and_reindex_auth, "28. INTERSECT/EXCEPT & recursive CTE progress-handler interrupts + SQLITE_REINDEX authorizer");
+    RUN_TEST(test_partial_indexes,                       "29. Partial indexes: writes, rollback, upsert, backup, ALTER, refused predicates");
+    RUN_TEST(test_row_value_comparisons,                 "30. Row-value comparisons, NULLs & keyset pagination");
     printf("\nCorrectness Fixes Summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -125,9 +125,12 @@ Check these gaps before adopting the engine:
 - `INSTEAD OF` triggers on views (`CREATE [TEMP] VIEW` / `DROP VIEW` are supported)
 - Statistics: `ANALYZE` is accepted as a no-op and there is no `sqlite_stat1` table (the planner estimates index ranges directly)
 - Tables with more than 64 columns
+- Most `WHERE` clauses on partial indexes: `CREATE [UNIQUE] INDEX ... WHERE` takes terms joined by `AND`, each `column IS [NOT] NULL` or `column <op> literal`. Terms that need a type conversion or a collation other than `BINARY` are refused
+- Row values other than `(a, b, ...) <op> (x, y, ...)` with `=`, `<>`, `<`, `<=`, `>`, `>=`: no `IN`, `BETWEEN`, `IS`, or subqueries
 
 **Behavioral differences**
 
+- **Partial indexes** are kept up to date and enforce `UNIQUE`, but queries do not read them yet, so they do not make a `SELECT` faster. `INDEXED BY` one is ignored, and `ON CONFLICT (col)` matches one without repeating its `WHERE`.
 - **CTEs:** CTE rows are materialized (`MATERIALIZED` / `NOT MATERIALIZED` hints are accepted). Unbounded recursive CTEs fail with `SQLITE_NOMEM` once materialized rows exceed 1 GiB (`CTE_MEM_LIMIT` in [`sqlite/sql-cte-exec.rkt`](../../sqlite/sql-cte-exec.rkt)).
 - **Generated columns:** `[GENERATED ALWAYS] AS (expr) [VIRTUAL | STORED]` columns are computed on write (including `VIRTUAL`) and stored in the row; `PRAGMA table_info` hides them and `PRAGMA table_xinfo` reports `hidden=2` (`VIRTUAL`) or `hidden=3` (`STORED`).
 - **`WITHOUT ROWID` tables:** Stored natively as a PK-clustered CoW `kbtree` (with no hidden rowid allocation), so concurrent disjoint-PK transactions commit without false SSI conflicts, range scans read contiguous leaves, and small commits fit in Tier-1 inline `meta/head` deltas. Secondary indexes store the encoded primary key suffix; FTS indexes, vector indexes, and custom collations on primary-key columns are not supported on `WITHOUT ROWID` tables.

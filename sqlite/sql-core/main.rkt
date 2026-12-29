@@ -113,6 +113,8 @@
     sql-numbers-new sql-numbers-add! sql-numbers-has? sql-in-numbers! SqlProbes sql-probes-new
     sql-probes-add! sql-probes-import! sql-probes-finish! sql-probe-rowid sql-probe-bounds!)
   (entry "sql-index.rkt"
+    SqlPartialTerm sql-partial-terms-clone sql-partial-term-match? sql-partial-cell-match?
+    sql-partial-match-row? sql-partial-mask
     SqlIndex SqlIndexes sql-index-empty sql-index-clone sql-index-parse sql-index-bind!
     sql-schema-indexes-new sql-schema-indexes-copy! sql-schema-indexes-count sql-index-at
     sql-index-on-table? sql-unique-columns! sql-unique-pk-columns! sql-table-indexes

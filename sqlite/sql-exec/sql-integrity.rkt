@@ -27,9 +27,11 @@
 
 (define-struct SqlIntegrityIssue #:layout c [code : i32] [slot : i32] [id : i64])
 
+;; A partial index holds only the rows that satisfy `where-terms`; `matched` counts them.
 (define-struct IntegrityIndex #:layout c
   [slot : i32] [count : i64] [meta : BvIdxMeta] [unique : bool] [custom : bool]
-  [is-clustered-pk : bool] [keys : SqlRowSet])
+  [is-clustered-pk : bool] [keys : SqlRowSet]
+  [is-partial : bool] [where-terms : (Vec SqlPartialTerm)] [matched : i64])
 
 (define-struct SqlIntegrity #:layout c
   [indexes : (Vec IntegrityIndex)] [issues : (Vec SqlIntegrityIssue)]
@@ -77,13 +79,15 @@
       (when (or (< count 0) (!= fault 0)) (report! s BAD_INDEX slot) (return (void)))
       (when (!= (field im index-kind) IDX_KIND_BTREE) (return (void)))
       (when (field s full)
-        (when custom (set-field! s packed #f))
-        (set-field! s mask (bitor (field s mask) mask))
+        (when (or custom (field im is-partial)) (set-field! s packed #f))
+        (set-field! s mask (bitor (bitor (field s mask) mask)
+                                  (with-view ([terms im -> where-terms]) (sql-partial-mask terms))))
         (let* ([width : u64 (if custom n 0)]
                [keys (let-view ([a (array-slice (field meta colls))] [colls (sub-slice a 0 width)])
                        (sql-rowset-new colls width 0))])
           (with-view #:mut ([items s -> indexes])
-            (vec-push! items (IntegrityIndex slot count meta unique custom is-cpk keys))))))))
+            (vec-push! items (IntegrityIndex slot count meta unique custom is-cpk keys (field im is-partial)
+                                             (with-view ([terms im -> where-terms]) (sql-partial-terms-clone terms)) 0))))))))
 
 (define-fn (sql-integrity-new [tx : (Ref TxState)] [tid : u32] [t : (Ref SqlTable)]
                               [indexes : (Ref SqlIndexes)] [registry : (Ref SqlCollations)]
@@ -149,10 +153,23 @@
         (let-view ([part (sub-slice s off len)])
           (sql-rowset-key! keys tag (field v ival) (field v fval) part len))))))
 
+(define-fn (holds? [entry : (Ref IntegrityIndex)] [view : (Ref SqlWriteView)]) -> bool
+  (with-view ([terms entry -> where-terms] [slab view -> slab])
+    (let-view ([(ts n) (vec-slice terms)])
+      (loop ([k : u64 0])
+        (or (>= k n)
+            (and (let-view ([t (slice-at ts k)])
+                   (let ([c (zext u64 (field t col-idx))])
+                     (and (>= (field t col-idx) 0) (< c 64)
+                          (sql-partial-cell-match? t (field (array-ref (field view cells) c) value) slab))))
+                 (recur (+! k 1))))))))
+
 (define-fn (probe! [tx : (Mut TxState)] [entry : (Mut IntegrityIndex)] [view : (Ref SqlWriteView)]
                    [seen : (Mut SqlUniqueKeys)] [key : (Mut Bytes)]
                    [issues : (Mut (Vec SqlIntegrityIssue))]) -> Unit
   #:effects (SqlCollate)
+  (unless (holds? entry view) (return (void)))
+  (set-field! entry matched (+ (field entry matched) 1))
   (bytes-clear! key)
   (let ([id (field view id)] [slot (field entry slot)] [custom (field entry custom)])
     (var [has-null : bool #f])
@@ -217,5 +234,5 @@
           (let-view ([(xs n) (vec-slice items)])
             (for-index ([i n])
               (let-view ([entry (slice-at xs i)])
-                (when (!= count (field entry count))
+                (when (!= (if (field entry is-partial) (field entry matched) count) (field entry count))
                   (vec-push! issues (SqlIntegrityIssue INDEX_COUNT (field entry slot) 0)))))))))))
