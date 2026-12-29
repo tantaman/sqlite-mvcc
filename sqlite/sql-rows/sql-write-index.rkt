@@ -12,7 +12,9 @@
          (only-in "../sql-core/sql-table.rkt" SqlTable)
          (only-in "../sql-core/sql-collation.rkt" SqlCollations sql-column-collation)
          (only-in "../grammar/sql-parser-ast.rkt" COLL_CUSTOM_UNRESOLVED)
-         (only-in "../sql-core/sql-index.rkt" SqlIndex SqlIndexes)
+         (only-in "../sql-core/sql-index.rkt"
+                  SqlIndex SqlIndexes SqlPartialTerm sql-partial-terms-clone
+                  sql-partial-mask sql-partial-term-match? sql-partial-match-row?)
          (only-in "sql-write-target.rkt" SqlWriteTargets)
          (only-in "sql-write-bulk.rkt" WriteInterrupted SqlBulkPlan sql-bulk-column!)
          (only-in "../storage/storage-io.rkt" sqlite_io_peek_page_err))
@@ -32,7 +34,9 @@
 (define-struct IndexEdit #:layout c
   [meta : BvIdxMeta] [columns : u64] [unique : bool] [has-null : bool]
   [custom : bool] [selected : bool] [active : bool]
-  [before : Bytes] [after : Bytes])
+  [before : Bytes] [after : Bytes]
+  [is-partial : bool] [where-terms : (Vec SqlPartialTerm)]
+  [before-match : bool] [after-match : bool])
 
 (define-struct SqlWriteIndexes #:layout c
   [edits : (Vec IndexEdit)] [upper : Bytes] [table : BvTableMeta]
@@ -82,7 +86,9 @@
       (when custom (set-field! plan custom #t))
       (set-field! plan columns (bitor (field plan columns) mask))
       (with-view #:mut ([items plan -> edits])
-        (vec-push! items (IndexEdit meta mask unique #f custom selected selected (bytes-empty) (bytes-empty))))
+        (vec-push! items (IndexEdit meta mask unique #f custom selected selected
+                                    (bytes-empty) (bytes-empty)
+                                    #f (vec-new #:types (SqlPartialTerm)) #t #t)))
       #t)))
 
 (define-fn (bind-index! [plan : (Mut SqlWriteIndexes)] [im : (Ref SqlIndex)]) -> bool
@@ -94,14 +100,30 @@
         (when (or (field plan bound) (!= (field (field plan table) ncols) 0) (>= slot #x7fffffff))
           (return #f))
         (with-view #:mut ([items plan -> edits])
-          (vec-push! items (IndexEdit (bv-idx-meta-empty) 0 #f #f #f #f #f (bytes-empty) (bytes-empty))))
+          (vec-push! items (IndexEdit (bv-idx-meta-empty) 0 #f #f #f #f #f
+                                      (bytes-empty) (bytes-empty)
+                                      #f (vec-new #:types (SqlPartialTerm)) #t #t)))
         (return #t)))
-    (and (>= id 0) (<= n 16)
-         (let-view ([ci (array-slice (field im col-idxs))]
-                    [co (array-slice (field im colls))]
-                    [ds (array-slice (field im desc))])
-           (let-view ([cols (sub-slice ci 0 n)] [colls (sub-slice co 0 n)] [desc (sub-slice ds 0 n)])
-             (sql-indexes-bind! plan (trunc u32 id) cols colls desc n (field im is-unique) #t))))))
+    (let ([slot (with-view ([items plan -> edits]) (vec-len items))])
+      (and (>= id 0) (<= n 16)
+           (let-view ([ci (array-slice (field im col-idxs))]
+                      [co (array-slice (field im colls))]
+                      [ds (array-slice (field im desc))])
+             (let-view ([cols (sub-slice ci 0 n)] [colls (sub-slice co 0 n)] [desc (sub-slice ds 0 n)])
+               (sql-indexes-bind! plan (trunc u32 id) cols colls desc n (field im is-unique) #t)))
+           (begin
+             (when (field im is-partial)
+               (let ([wmask (with-view ([wt im -> where-terms]) (sql-partial-mask wt))])
+                 (set-field! plan columns (bitor (field plan columns) wmask))
+                 (with-view #:mut ([items plan -> edits])
+                   (vec-with-mut #:types (IndexEdit Unit) items slot
+                     (lambda ([item : (Mut IndexEdit)])
+                       (set-field! item is-partial #t)
+                       (set-field! item columns (bitor (field item columns) wmask))
+                       (set-field! item where-terms
+                         (with-view ([wt im -> where-terms]) (sql-partial-terms-clone wt))))
+                     (void)))))
+             #t)))))
 
 (define-fn (sql-indexes-bind-schema! [plan : (Mut SqlWriteIndexes)] [schema : (Ref SqlIndexes)]) -> bool
   (with-view ([items schema -> entries])
@@ -160,6 +182,7 @@
             best
             (let-view ([entry (slice-at refs i)] [im (shared-deref entry)])
               (if (and (= (field im index-kind) 0) (not (field im is-clustered-pk))
+                       (not (field im is-partial))
                        (= (field im ncols) 1) (= (array-ref (field im col-idxs) 0) col)
                        (= (array-ref (field im colls) 0) coll))
                   (if (field im is-unique) (trunc i32 i) (recur (+! i 1) (trunc i32 i)))
@@ -198,12 +221,13 @@
       (loop ([i : u64 0])
         (or (>= i n)
             (and (let-view ([item (slice-at edits i)])
-                   (or (not (field item unique))
-                       (with-view ([im item -> meta])
-                         (let* ([col (array-ref (field im col-idxs) 0)] [c (zext u64 col)])
-                           (and (= (field im ncols) 1) (< c 64) (< c (zext u64 (field tm ncols)))
-                                (sql-bulk-column! p (array-ref source c) col
-                                                  (array-ref (field tm col-affs) c)))))))
+                   (and (not (field item is-partial))
+                        (or (not (field item unique))
+                            (with-view ([im item -> meta])
+                              (let* ([col (array-ref (field im col-idxs) 0)] [c (zext u64 col)])
+                                (and (= (field im ncols) 1) (< c 64) (< c (zext u64 (field tm ncols)))
+                                     (sql-bulk-column! p (array-ref source c) col
+                                                       (array-ref (field tm col-affs) c))))))))
                  (recur (+! i 1))))))))
 
 ;; A decoded old row owns its complete payload, including any ALTER
@@ -325,7 +349,10 @@
       (for-index ([i count])
         (let-view ([item (slice-at edits i)])
           (with-view ([im item -> meta])
-            (when (> (field im ncols) 0)
+            (when (and (> (field im ncols) 0)
+                       (or (not (field item is-partial))
+                           (with-view ([wt item -> where-terms])
+                             (sql-partial-match-row? wt row))))
               (tx-idx-delete tx (field im index-id) (sql-index-key im row))))))))
   (with-view ([tm plan -> table])
     (if (field tm without-rowid)
@@ -355,10 +382,21 @@
               (when (= part 0)
                 (set-field! item has-null #f)
                 (if before
-                    (with-view #:mut ([b item -> before]) (bytes-clear! b))
-                    (with-view #:mut ([b item -> after]) (bytes-clear! b))))
-              (if (and (< part 16) (< part (zext u64 (field (field item meta) ncols))))
-                  (array-ref (field (field item meta) col-idxs) part) -2))
+                    (begin
+                      (set-field! item before-match #t)
+                      (with-view #:mut ([b item -> before]) (bytes-clear! b)))
+                    (begin
+                      (set-field! item after-match #t)
+                      (with-view #:mut ([b item -> after]) (bytes-clear! b)))))
+              (let ([cols (zext u64 (field (field item meta) ncols))])
+                (cond
+                  [(and (< part 16) (< part cols))
+                   (array-ref (field (field item meta) col-idxs) part)]
+                  [(field item is-partial)
+                   (let ([wi (- part cols)])
+                     (with-view ([wt item -> where-terms])
+                       (vec-with-ref wt wi (lambda (t) (field t col-idx)) -2)))]
+                  [else -2])))
             -2)))))
 
 (define-fn (sql-indexes-cell! [plan : (Mut SqlWriteIndexes)] [v : BvCell] [slab : (Ref Bytes)]) -> i32
@@ -476,18 +514,34 @@
           (with-view #:mut ([items plan -> edits])
             (vec-with-mut #:types (IndexEdit u64) items slot
               (lambda ([item : (Mut IndexEdit)])
-                (let ([cols (zext u64 (field (field item meta) ncols))])
-                  (if (and (< part cols) (< part 16))
-                      (let ([coll (array-ref (field (field item meta) colls) part)]
-                            [desc (!= (array-ref (field (field item meta) desc) part) 0)])
-                        (when (= tag 5) (set-field! item has-null #t))
-                        (if before
-                            (with-view #:mut ([key item -> before])
-                              (append-column! key tag subtype i f data n coll desc))
-                            (with-view #:mut ([key item -> after])
-                              (append-column! key tag subtype i f data n coll desc)))
-                        cols)
-                      0)))
+                (let* ([cols (zext u64 (field (field item meta) ncols))]
+                       [wn (if (field item is-partial)
+                               (with-view ([wt item -> where-terms]) (vec-len wt))
+                               0)]
+                       [total (+ cols wn)])
+                  (cond
+                    [(and (< part cols) (< part 16))
+                     (let ([coll (array-ref (field (field item meta) colls) part)]
+                           [desc (!= (array-ref (field (field item meta) desc) part) 0)])
+                       (when (= tag 5) (set-field! item has-null #t))
+                       (if before
+                           (with-view #:mut ([key item -> before])
+                             (append-column! key tag subtype i f data n coll desc))
+                           (with-view #:mut ([key item -> after])
+                             (append-column! key tag subtype i f data n coll desc)))
+                       total)]
+                    [(and (field item is-partial) (>= part cols) (< part total))
+                     (let* ([wi (- part cols)]
+                            [ok (with-view ([wt item -> where-terms])
+                                  (vec-with-ref wt wi
+                                    (lambda (t) (sql-partial-term-match? t tag i f data n))
+                                    #f))])
+                       (unless ok
+                         (if before
+                             (set-field! item before-match #f)
+                             (set-field! item after-match #f)))
+                       total)]
+                    [else 0])))
               0))])
     (when (= size 0) (return -2))
     (if (= (+ part 1) size)
@@ -511,9 +565,15 @@
         (let-view #:mut ([(edits count) (vec-mut-slice items)])
           (for-index ([j count])
             (let-view #:mut ([item (slice-at edits j)])
-              (when (and (field item active)
-                         (with-view ([a item -> before] [b item -> after]) (bytes-eq a b)))
-                (set-field! item active #f))))))))
+              (when (field item active)
+                (if (field item is-partial)
+                    (when (and (= (if (field item before-match) 1 0)
+                                  (if (field item after-match) 1 0))
+                               (or (not (field item after-match))
+                                   (with-view ([a item -> before] [b item -> after]) (bytes-eq a b))))
+                      (set-field! item active #f))
+                    (when (with-view ([a item -> before] [b item -> after]) (bytes-eq a b))
+                      (set-field! item active #f))))))))))
   #t)
 
 ;; UNIQUE probes consult the private log and register the whole prefix
@@ -522,7 +582,9 @@
 (define-fn (probe-pk! [tx : (Mut TxState)] [item : (Ref IndexEdit)] [hi : (Mut Bytes)]
                       [id : (Mut i64)] [out-pk : (Mut Bytes)]) -> i32
   #:effects (TableNotFound Corrupt SqlCollate WriteInterrupted)
-  (unless (and (field item active) (field item unique) (not (field item has-null))) (return 0))
+  (unless (and (field item active) (field item unique) (not (field item has-null))
+               (or (not (field item is-partial)) (field item after-match)))
+    (return 0))
   (with-view ([lo item -> after] [im item -> meta])
     (if (field item custom)
         (sql-custom-probe-pk! tx im lo id out-pk)
@@ -730,7 +792,9 @@
             (let-view #:mut ([(edits count) (vec-mut-slice items)])
               (for-index ([j count])
                 (let-view #:mut ([item (slice-at edits j)])
-                  (when (field item active)
+                  (when (and (field item active)
+                             (or (not (field item is-partial))
+                                 (if erase (field item before-match) (field item after-match))))
                     (let ([iid (field (field item meta) index-id)]
                           [key (if erase (replace-field! item before (bytes-empty))
                                         (replace-field! item after (bytes-empty)))])

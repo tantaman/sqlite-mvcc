@@ -79,7 +79,7 @@
              (or (sql-index-at indexes i
                    (lambda (im)
                      (and (>= (field im engine-idx-id) 0) (= (field im index-kind) IDX_KIND_BTREE)
-                          (field im is-unique) (= (field im ncols) 1)
+                          (field im is-unique) (not (field im is-partial)) (= (field im ncols) 1)
                           (= (array-ref (field im col-idxs) 0) ci) (= (array-ref (field im colls) 0) coll)
                           (with-view ([table im -> tbl-lower] [name tm -> lower-name]) (bytes-eq table name))
                           (begin

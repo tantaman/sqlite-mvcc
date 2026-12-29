@@ -769,7 +769,8 @@
   [colls             : (Array u8 16)]
   [has-explicit-coll : (Array u8 16)]
   [desc              : (Array u8 16)]
-  [fts-weights       : (Array f64 16)])
+  [fts-weights       : (Array f64 16)]
+  [where-expr        : i32])
 
 (define-fn (ast-index-schema-empty) -> AstIndexSchema
   (AstIndexSchema (span-null) (span-null) 0 0 0 0 0 0
@@ -777,7 +778,8 @@
                   (array-make 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)
                   (array-make 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)
                   (array-make 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)
-                  (array-repeat 1.0 16)))
+                  (array-repeat 1.0 16)
+                  -1))
 
 (define-struct AstTriggerSchema #:layout c
   [name            : AstSpan]

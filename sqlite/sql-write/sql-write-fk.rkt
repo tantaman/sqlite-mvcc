@@ -29,7 +29,7 @@
 ;; unique index must compare each term under its declared collation.
 (define-fn (parent-index? [t : (Ref SqlTable)] [im : (Ref SqlIndex)]
                           [target : (Ref SqlFkTarget)] [n : u64]) -> bool
-  (unless (and (field im is-unique) (<= n 16) (= n (zext u64 (field im ncols)))
+  (unless (and (field im is-unique) (not (field im is-partial)) (<= n 16) (= n (zext u64 (field im ncols)))
                (with-view ([table im -> tbl-lower] [name t -> lower-name]) (bytes-eq name table)))
     (return #f))
   (let-view ([all (array-slice (field im col-idxs))] [cols (sub-slice all 0 n)]

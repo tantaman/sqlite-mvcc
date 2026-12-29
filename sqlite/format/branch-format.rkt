@@ -534,4 +534,5 @@
     ["branch_diff" 5]
     ["branch_merge_preview" 6]
     ["json_each" 8]
+    ["pragma_encoding" 1]
     [else 0]))

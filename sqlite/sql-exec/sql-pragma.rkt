@@ -667,7 +667,7 @@
                   [(field im is-pk-autoindex) (text-cell-lit "pk")]
                   [(field im is-autoindex) (text-cell-lit "u")]
                   [else (text-cell-lit "c")]))
-              (vec-push! cells (int-cell 0))
+              (vec-push! cells (int-cell (if (field im is-partial) 1 0)))
               (push-cells-row! rows cells seq)
               (set! seq (+ seq 1)))))))))
 

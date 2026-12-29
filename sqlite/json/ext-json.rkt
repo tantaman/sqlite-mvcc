@@ -398,18 +398,21 @@
                   (recur (+ i 1))]
                  [else #f])))))
 
-;; The rows of `json_each(doc)`, eight cells for each: key, value, type, atom, id, parent, fullkey, path.
-;; False if it is not JSON or interrupted. `id` tells the rows of one document apart, and is not the number SQLite gives.
-(define-fn (json-each! [doc : (Ref SqlResultCell)] [out : (Mut (Vec SqlResultCell))]) -> bool
+;; The rows of `json_each(doc)` or `json_each(doc, path)`, eight cells for each: key, value, type, atom, id, parent, fullkey, path.
+;; False if it is not JSON, interrupted, or the path is wrong; only then `err` says why. `id` tells the rows of one document apart, and is not the number SQLite gives.
+(define-fn (json-each! [doc : (Ref SqlResultCell)] [at : (Ref SqlResultCell)] [out : (Mut (Vec SqlResultCell))]
+                       [err : (Mut (Slice u8 cap))] [cap : u64]) -> bool
   #:effects (JsonCheckInterrupt)
   (when (= (field doc tag) 5) (return #t))
   ;; Reject raw non-JSONB BLOBs as malformed JSON (only TEXT, numeric, NULL, or valid JSONB allowed).
   (when (and (= (field doc tag) 4) (not (json-is-jsonb? doc))) (return #f))
   (handle
     (let* ([nodes (vec-new #:types (JsonNode))]
-           [src (json-arg-to-text doc)])
+           [src (json-arg-to-text doc)]
+           [begin-path (ext-to-text at)])
       (let-view ([(buf len) (bytes-slice src)])
-        (let* ([root (json-parse! nodes buf len 0)]
+        (let* ([top (json-parse! nodes buf len 0)]
+               [root (json-find-arg nodes buf len top at #f err cap)]
                [tag (field (json-node nodes root) tag)]
                [nested (or (= tag (jt-array)) (= tag (jt-object)))])
           (loop ([id : u64 (if nested (field (json-node nodes root) first) root)] [index : i64 0])
@@ -417,7 +420,7 @@
               (when (and (= (bitand (zext u64 index) 255) 0) (perform JsonCheckInterrupt))
                 (return #f))
               (let* ([v (json-node nodes id)] [vtag (field v tag)]
-                     [full (bytes-lit "$")] [path (bytes-lit "$")])
+                     [full (bytes-clone begin-path)] [path (bytes-clone begin-path)])
                 (var [key : SqlResultCell (sql-null-cell)])
                 (var [value : SqlResultCell (sql-null-cell)])
                 (var [type : SqlResultCell (sql-null-cell)])
@@ -455,7 +458,8 @@
                 (vec-push! out path-cell)
                 (recur (if nested (field v next) 0) (+ index 1)))))
           #t)))
-    [(BadJSON) #f]))
+    [(BadJSON) #f]
+    [(BadPath) #f]))
 
 (define-fn (json-wrong-arity? [id : i32] [n : u64]) -> bool
   (cond

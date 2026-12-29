@@ -74,6 +74,7 @@
   (let ([n (zext u64 (field im ncols))] [width (field (field t layout) ncols)])
     (when (or (!= (field im index-kind) IDX_KIND_BTREE)
               (field im is-clustered-pk)
+              (field im is-partial)
               (> n 16) (< (field im engine-idx-id) 0) (> (zext u64 width) 64)) (return #f))
     (let ([columns (index-fields t im)] [pk (field (field t layout) int-pk-col)]
           [non-rich (bitnot (rich-mask t))])
@@ -88,7 +89,7 @@
 
 (define-fn (sql-schema-plan! [p : (Mut SqlPlan)] [t : (Ref SqlTable)] [im : (Ref SqlIndex)]) -> bool
   (let ([n (zext u64 (field im ncols))])
-    (when (or (!= (field im index-kind) IDX_KIND_BTREE) (= n 0) (> n 16)) (return #f))
+    (when (or (!= (field im index-kind) IDX_KIND_BTREE) (field im is-partial) (= n 0) (> n 16)) (return #f))
     (when (field im is-clustered-pk)
       (sql-plan-clustered! p (field im engine-idx-id)))
     (let ([columns (index-fields t im)])
@@ -112,15 +113,16 @@
               (when (= id COLL_CUSTOM_UNRESOLVED) (return (- -1 ci)))
               (set-field! col coll id)
               (array-set! columns k col)))))
-      (let ([id (with-view ([key im -> lower-name] [source im -> sql])
+      (let ([id (with-view ([key im -> lower-name] [source im -> sql] [wterms im -> where-terms])
                   (let-view ([all (array-slice columns)] [cols (sub-slice all 0 n)]
                              [(a na) (bytes-slice key)] [(b nb) (bytes-slice source)])
                     (if (= na 0) -11
                         (let ([sl (if (> nb 0) (- nb 1) 0)])
                           (let-view ([name (sub-slice a 0 (- na 1))] [sql (sub-slice b 0 sl)])
-                            (sql-populate-index! eng tx tm cols n (field im is-unique)
-                                                 (and (field im is-pk-autoindex) (!= (field (field t layout) without-rowid) 0))
-                                                 name (- na 1) sql sl))))))])
+                            (sql-populate-index-partial! eng tx tm cols n (field im is-unique)
+                                                         (and (field im is-pk-autoindex) (!= (field (field t layout) without-rowid) 0))
+                                                         wterms
+                                                         name (- na 1) sql sl))))))])
         (when (< id 0) (return (- 0 id)))
         (set-field! im engine-idx-id id)
         0))))
@@ -152,7 +154,10 @@
                                          [cols (sub-slice c 0 width)] [colls (sub-slice a 0 width)]
                                          [desc (sub-slice d 0 width)])
                                 (sql-batch-index! batch 0 (zext u32 (field im engine-idx-id))
-                                                  cols colls desc width)))))) #f)
+                                                  cols colls desc width))
+                              (or (not (field im is-partial))
+                                  (with-view ([terms im -> where-terms])
+                                    (sql-batch-where! batch 0 terms))))))) #f)
                (recur (+ i 1)))))))
 
 (define-fn (sql-schema-copy! [eng : (Ref DbEngine)] [tx : (Mut TxState)] [old : u32]

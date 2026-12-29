@@ -3,14 +3,100 @@
 ;; Index definitions are mutable while being bound. Once inserted into a
 ;; snapshot they are immutable. Plans borrow them until that snapshot retires.
 (require bedrock/std/vec bedrock/std/bytes-sugar "../common/bytes.rkt" "sql-catalog.rkt"
-         "../grammar/sql-parser-ast.rkt" "../grammar/sql-parser-ddl.rkt" "sql-table.rkt")
+         "../grammar/sql-lexer-safe.rkt" "../grammar/sql-parser-ast.rkt" "../grammar/sql-parser-ddl.rkt"
+         "../runtime/volcano-expr.rkt" "sql-table.rkt"
+         (only-in "../format/value.rkt" sql-cmp-fields))
 
-(provide SqlIndex SqlIndexes sql-index-empty sql-index-clone sql-index-parse sql-index-bind!
+(provide SqlPartialTerm sql-partial-terms-clone sql-partial-term-match? sql-partial-cell-match?
+         sql-partial-match-row? sql-partial-mask
+         SqlIndex SqlIndexes sql-index-empty sql-index-clone sql-index-parse sql-index-bind!
          sql-schema-indexes-new sql-schema-indexes-copy! sql-schema-indexes-count sql-index-at
          sql-index-on-table? sql-unique-columns! sql-unique-pk-columns! sql-table-indexes sql-table-clustered-idx
          sql-index-find sql-index-put! sql-index-drop! sql-index-drop-table-autos!
          sql-index-drop-table-non-clustered!
          AutoIndex LegacyChoice sql-index-autos! sql-index-rename!)
+
+(define-const PARTIAL_IS_NULL     : u8 1)
+(define-const PARTIAL_IS_NOT_NULL : u8 2)
+(define-const PARTIAL_EQ          : u8 3)
+(define-const PARTIAL_NE          : u8 4)
+(define-const PARTIAL_LT          : u8 5)
+(define-const PARTIAL_LE          : u8 6)
+(define-const PARTIAL_GT          : u8 7)
+(define-const PARTIAL_GE          : u8 8)
+
+;; `WHERE` of a partial index: every term must hold. A term compares one column with a literal
+;; (or tests it for NULL), so writers can decide membership without the expression evaluator.
+(define-struct SqlPartialTerm #:layout c #:derive (clone)
+  [op       : u8]
+  [col-idx  : i32]
+  [lit-tag  : i32]
+  [lit-i    : i64]
+  [lit-f    : f64]
+  [col-name : Bytes]
+  [lit-s    : Bytes])
+
+(define-fn (sql-partial-terms-clone [src : (Ref (Vec SqlPartialTerm))]) -> (Vec SqlPartialTerm)
+  (let ([out (vec-new #:types (SqlPartialTerm))]
+        [n (vec-len src)])
+    (for-index ([i n])
+      (vec-push! out
+        (vec-with-ref src i
+          (lambda (t) (sql-partial-term-clone t))
+          (SqlPartialTerm 0 -1 SQLITE_NULL 0 0.0 (bytes-empty) (bytes-empty)))))
+    out))
+
+(define-fn (sql-partial-mask [terms : (Ref (Vec SqlPartialTerm))]) -> u64
+  (var [mask : u64 0])
+  (let ([n (vec-len terms)])
+    (for-index ([i n])
+      (let ([ci (vec-with-ref terms i (lambda (t) (field t col-idx)) -1)])
+        (when (and (>= ci 0) (< ci 64))
+          (set! mask (bitor mask (shl 1 (zext u64 ci))))))))
+  mask)
+
+(define-fn (sql-partial-term-match? [t : (Ref SqlPartialTerm)]
+                                    [tag : i32] [i : i64] [f : f64]
+                                    [data : (Ref (Slice u8 n))] [n : u64]) -> bool
+  (let ([op (field t op)])
+    (cond
+      [(= op PARTIAL_IS_NULL) (= tag 5)]
+      [(= op PARTIAL_IS_NOT_NULL) (!= tag 5)]
+      [else
+       (let ([lt (field t lit-tag)])
+         (if (or (= tag 5) (= lt 5))
+             #f
+             (let ([cmp (with-view ([ls t -> lit-s])
+                          (let-view ([(bs bn) (bytes-slice ls)])
+                            (sql-cmp-fields tag i f data n lt (field t lit-i) (field t lit-f) bs bn COLL_BINARY)))])
+               (cond
+                 [(= op PARTIAL_EQ) (= cmp 0)]
+                 [(= op PARTIAL_NE) (!= cmp 0)]
+                 [(= op PARTIAL_LT) (< cmp 0)]
+                 [(= op PARTIAL_LE) (<= cmp 0)]
+                 [(= op PARTIAL_GT) (> cmp 0)]
+                 [(= op PARTIAL_GE) (>= cmp 0)]
+                 [else #f]))))])))
+
+;; The same test for a cell whose text or blob is a range of `slab`.
+(define-fn (sql-partial-cell-match? [t : (Ref SqlPartialTerm)] [v : BvCell] [slab : (Ref Bytes)]) -> bool
+  (let ([tag (field v tag)] [off (field v off)] [len (field v len)])
+    (let-view ([(s n) (bytes-slice slab)])
+      (if (and (or (= tag 3) (= tag 4)) (<= off n) (<= len (- n off)))
+          (let-view ([part (sub-slice s off len)])
+            (sql-partial-term-match? t tag (field v ival) (field v fval) part len))
+          (let-view ([none (sub-slice s 0 0)])
+            (sql-partial-term-match? t tag (field v ival) (field v fval) none 0))))))
+
+(define-fn (sql-partial-match-row? [terms : (Ref (Vec SqlPartialTerm))] [row : (Ref BvRowBuf)]) -> bool
+  (with-view ([slab row -> slab])
+    (let-view ([(ts n) (vec-slice terms)])
+      (loop ([k : u64 0])
+        (or (>= k n)
+            (and (let-view ([t (slice-at ts k)])
+                   (and (>= (field t col-idx) 0)
+                        (sql-partial-cell-match? t (bv-rowbuf-get row (zext u64 (field t col-idx))) slab)))
+                 (recur (+! k 1))))))))
 
 (define-struct SqlIndex #:layout c #:derive (clone)
   [name : Bytes] [lower-name : Bytes] [tbl-name : Bytes] [tbl-lower : Bytes] [sql : Bytes]
@@ -22,7 +108,9 @@
   [ncols : i32] [cols : (Vec Bytes)]
   [col-idxs : (Array i32 16)] [colls : (Array u8 16)]
   [has-explicit-coll : (Array bool 16)] [desc : (Array bool 16)]
-  [fts-weights : (Array f64 16)])
+  [fts-weights : (Array f64 16)]
+  [is-partial : bool]
+  [where-terms : (Vec SqlPartialTerm)])
 
 (define-struct SqlIndexes #:layout c [entries : (Vec (Shared SqlIndex))])
 
@@ -118,7 +206,117 @@
               (trunc i32 n) cols
               (array-repeat -1 16) (array-repeat 0 16)
               (array-repeat #f 16) (array-repeat #f 16)
-              (array-repeat 0.0 16))))
+              (array-repeat 0.0 16)
+              #f (vec-new #:types (SqlPartialTerm)))))
+
+(define-fn (partial-tok-to-op [tok : i32] [flip : bool]) -> u8
+  (cond
+    [(= tok TOK_EQ) PARTIAL_EQ]
+    [(= tok TOK_NE) PARTIAL_NE]
+    [(= tok TOK_LT) (if flip PARTIAL_GT PARTIAL_LT)]
+    [(= tok TOK_LE) (if flip PARTIAL_GE PARTIAL_LE)]
+    [(= tok TOK_GT) (if flip PARTIAL_LT PARTIAL_GT)]
+    [(= tok TOK_GE) (if flip PARTIAL_LE PARTIAL_GE)]
+    [else 0]))
+
+(define-fn (partial-extract-lit! [a : (Ref SqlAstArena)] [sql : (Ref (Slice u8 n))] [n : u64]
+                                 [idx : i32] [out-tag : (Mut i32)] [out-i : (Mut i64)]
+                                 [out-f : (Mut f64)] [out-s : (Mut Bytes)]) -> bool
+  (when (< idx 0) (return #f))
+  (let ([ek (with-view ([ev a -> exprs])
+              (vec-with-ref ev (zext u64 idx) (lambda (e) (field e kind)) -1))])
+    (cond
+      [(= ek EXPR_LIT)
+       (with-view ([ev a -> exprs] [sl a -> slab])
+         (vec-with-ref ev (zext u64 idx)
+           (lambda ([e : (Ref AstExpr)])
+             (let ([lt (field e lit-type)])
+               (mut-set! out-tag lt)
+               (mut-set! out-i (field e ival))
+               (mut-set! out-f (field e fval))
+               (bytes-clear! out-s)
+               (when (or (= lt SQLITE_TEXT) (= lt SQLITE_BLOB))
+                 (span-append-to-bytes! out-s sql n sl (field e lit-span)))
+               #t))
+           #f))]
+      [(= ek EXPR_UNARY)
+       (let ([uop (with-view ([ev a -> exprs])
+                    (vec-with-ref ev (zext u64 idx) (lambda (e) (field e op)) 0))]
+             [child (with-view ([ev a -> exprs])
+                      (vec-with-ref ev (zext u64 idx) (lambda (e) (field e a)) -1))])
+         (if (and (or (= uop TOK_MINUS) (= uop TOK_PLUS))
+                  (partial-extract-lit! a sql n child out-tag out-i out-f out-s))
+             (cond
+               [(and (= uop TOK_MINUS) (= (deref out-tag) SQLITE_INTEGER))
+                (mut-set! out-i (- 0 (deref out-i)))
+                #t]
+               [(and (= uop TOK_MINUS) (= (deref out-tag) SQLITE_FLOAT))
+                (mut-set! out-f (f- 0.0 (deref out-f)))
+                #t]
+               [(or (= (deref out-tag) SQLITE_INTEGER) (= (deref out-tag) SQLITE_FLOAT))
+                #t]
+               [else #f])
+             #f))]
+      [else #f])))
+
+(define-fn (partial-extract-col [a : (Ref SqlAstArena)] [sql : (Ref (Slice u8 n))] [n : u64]
+                                [idx : i32] [out-name : (Mut Bytes)]) -> bool
+  (when (< idx 0) (return #f))
+  (with-view ([ev a -> exprs] [sl a -> slab])
+    (vec-with-ref ev (zext u64 idx)
+      (lambda ([e : (Ref AstExpr)])
+        (if (= (field e kind) EXPR_COL)
+            (begin
+              (bytes-clear! out-name)
+              (span-append-to-bytes! out-name sql n sl (field e col))
+              (bytes-push! out-name 0)
+              #t)
+            #f))
+      #f)))
+
+(define-fn (partial-collect-terms! [a : (Ref SqlAstArena)] [sql : (Ref (Slice u8 n))] [n : u64]
+                                   [idx : i32] [depth : i32] [out : (Mut (Vec SqlPartialTerm))]) -> bool
+  (when (or (< idx 0) (> depth 16) (>= (vec-len out) 8)) (return #f))
+  (let ([ek (with-view ([ev a -> exprs])
+              (vec-with-ref ev (zext u64 idx) (lambda (e) (field e kind)) -1))]
+        [eop (with-view ([ev a -> exprs])
+               (vec-with-ref ev (zext u64 idx) (lambda (e) (field e op)) 0))]
+        [efl (with-view ([ev a -> exprs])
+               (vec-with-ref ev (zext u64 idx) (lambda (e) (field e flags)) (trunc u8 0)))]
+        [ea (with-view ([ev a -> exprs])
+              (vec-with-ref ev (zext u64 idx) (lambda (e) (field e a)) -1))]
+        [eb (with-view ([ev a -> exprs])
+              (vec-with-ref ev (zext u64 idx) (lambda (e) (field e b)) -1))])
+    (cond
+      [(and (= ek EXPR_BIN) (= eop TOK_AND))
+       (and (partial-collect-terms! a sql n ea (+ depth 1) out)
+            (partial-collect-terms! a sql n eb (+ depth 1) out))]
+      [(= ek EXPR_IS_NULL)
+       (let ([cname (bytes-empty)])
+         (if (partial-extract-col a sql n ea cname)
+             (let ([op (if (!= (bitand efl EXPR_FLAG_NEGATED) 0) PARTIAL_IS_NOT_NULL PARTIAL_IS_NULL)])
+               (vec-push! out (SqlPartialTerm op -1 SQLITE_NULL 0 0.0 cname (bytes-empty)))
+               #t)
+             #f))]
+      [(= ek EXPR_BIN)
+       (let ([op1 (partial-tok-to-op eop #f)])
+         (if (= op1 0)
+             #f
+             (let ([cname (bytes-empty)] [ls (bytes-empty)])
+               (var [lt : i32 SQLITE_NULL])
+               (var [li : i64 0])
+               (var [lf : f64 0.0])
+               (cond
+                 [(and (partial-extract-col a sql n ea cname)
+                       (partial-extract-lit! a sql n eb lt li lf ls))
+                  (vec-push! out (SqlPartialTerm op1 -1 lt li lf cname ls))
+                  #t]
+                 [(and (partial-extract-lit! a sql n ea lt li lf ls)
+                       (partial-extract-col a sql n eb cname))
+                  (vec-push! out (SqlPartialTerm (partial-tok-to-op eop #t) -1 lt li lf cname ls))
+                  #t]
+                 [else #f]))))]
+      [else #f])))
 
 (define-fn (sql-index-empty) -> SqlIndex
   (index-new (bytes-empty) (bytes-empty) (bytes-empty) #f #f #f (vec-new #:types (Bytes))))
@@ -149,6 +347,16 @@
             (for-index ([k 16])
               (array-set! (field im has-explicit-coll) k (!= (array-ref (field x has-explicit-coll) k) 0))
               (array-set! (field im desc) k (!= (array-ref (field x desc) k) 0)))
+            (when (>= (field x where-expr) 0)
+              (let ([wterms (vec-new #:types (SqlPartialTerm))])
+                (if (and (partial-collect-terms! a sql n (field x where-expr) 0 wterms)
+                         (> (vec-len wterms) 0))
+                    (begin
+                      (set-field! im is-partial #t)
+                      (set-field! im where-terms wterms))
+                    (begin
+                      (schema-put-error! err cap (bytes-lit "unsupported partial index WHERE expression"))
+                      (return (sql-index-empty))))))
             im)))))
 
 (define-fn (bind-column [t : (Ref SqlTable)] [name : (Ref Bytes)]
@@ -163,6 +371,32 @@
                 (slice-set! err len 0)))
             ci)))))
 
+(define-fn (schema-put-error! [err : (Mut (Slice u8 cap))] [cap : u64] [msg : Bytes]) -> Unit
+  (when (> cap 0)
+    (let-view ([(ms ml) (bytes-slice msg)])
+      (let ([n (min ml (- cap 1))])
+        (slice-copy! err 0 ms 0 n)
+        (slice-set! err n 0)))))
+
+;; Terms compare stored values as they are. Refuse the ones where SQL would first convert the
+;; literal or the column (affinity) or compare text by another collation than BINARY.
+(define-fn (partial-term-exact? [im : (Ref SqlIndex)] [k : u64] [t : (Ref SqlTable)] [ci : u64]) -> bool
+  (let ([op (with-view ([wt im -> where-terms]) (vec-with-ref wt k (lambda (x) (field x op)) (trunc u8 0)))]
+        [tag (with-view ([wt im -> where-terms]) (vec-with-ref wt k (lambda (x) (field x lit-tag)) 0))])
+    (or (= op PARTIAL_IS_NULL) (= op PARTIAL_IS_NOT_NULL)
+        (with-view ([fields t -> cols])
+          (vec-with-ref fields ci
+            (lambda (c)
+              (let ([aff (field c affinity)])
+                (and (= (field c rich-type) RICH_NONE)
+                     (cond
+                       [(= tag SQLITE_TEXT)
+                        (and (= (field c collation) COLL_BINARY)
+                             (or (= aff AFF_TEXT) (= aff AFF_BLOB) (= aff AFF_NONE)))]
+                       [(or (= tag SQLITE_INTEGER) (= tag SQLITE_FLOAT)) (!= aff AFF_TEXT)]
+                       [else #t]))))
+            #f)))))
+
 (define-fn (sql-index-bind! [im : (Mut SqlIndex)] [t : (Ref SqlTable)]
                             [err : (Mut (Slice u8 cap))] [cap : u64]) -> bool
   (let ([width (zext u64 (field im ncols))])
@@ -176,6 +410,24 @@
           (when (not (array-ref (field im has-explicit-coll) k))
             (array-set! (field im colls) k
               (vec-with-ref fields (zext u64 ci) (lambda (c) (field c collation)) 0)))))
+      (when (field im is-partial)
+        (let ([wn (with-view ([wt im -> where-terms]) (vec-len wt))])
+          (for-index ([k wn])
+            (let ([ci (with-view ([wt im -> where-terms])
+                        (vec-with-ref wt k
+                          (lambda ([term : (Ref SqlPartialTerm)])
+                            (with-view ([cname term -> col-name])
+                              (bind-column t cname err cap)))
+                          -1))])
+              (when (< ci 0) (return #f))
+              (unless (partial-term-exact? im k t (zext u64 ci))
+                (schema-put-error! err cap (bytes-lit "unsupported partial index WHERE expression"))
+                (return #f))
+              (with-view #:mut ([wt im -> where-terms])
+                (vec-with-mut wt k
+                  (lambda ([term : (Mut SqlPartialTerm)])
+                    (set-field! term col-idx ci))
+                  (void)))))))
       #t)))
 
 ;; The same column order and effective collation define one constraint.

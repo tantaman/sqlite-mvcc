@@ -4,19 +4,25 @@
 ;; live primary records across the snapshot change. Once the new catalog is
 ;; known, rebuild secondary keys in its column order and collation.
 (require bedrock/std/vec bedrock/std/hashmap "../common/bytes.rkt" "../storage/mvcc.rkt" "../storage/kbtree.rkt"
-         "../runtime/volcano-expr.rkt" "../runtime/sql-rows.rkt" "sql-write-index.rkt" "sql-write-scan.rkt" "../format/format.rkt")
+         "../runtime/volcano-expr.rkt" "../runtime/sql-rows.rkt" "sql-write-index.rkt" "sql-write-scan.rkt" "../format/format.rkt"
+         (only-in "../sql-core/sql-index.rkt"
+                  SqlPartialTerm sql-partial-terms-clone sql-partial-mask sql-partial-match-row?))
 
 (provide SqlWriteBatch sql-batch-window sql-batch-window-clustered
          sql-batch-save sql-batch-visible sql-batch-committed
          sql-batch-tables sql-batch-tid sql-batch-rows
          sql-batch-bind! sql-batch-bind-clustered!
-         sql-batch-default! sql-batch-index! sql-batch-replay!)
+         sql-batch-default! sql-batch-index! sql-batch-where! sql-batch-replay!)
 
 (define-struct BatchRow #:layout c
   [slot : u64] [id : i64] [delete : bool] [pk : Bytes] [data : Bytes])
 
+;; The WHERE of one partial index. `index` is its position in `indexes`.
+(define-struct BatchWhere #:layout c [index : u64] [terms : (Vec SqlPartialTerm)])
+
 (define-struct BatchTable #:layout c
-  [bound : bool] [meta : BvTableMeta] [indexes : (Vec BvIdxMeta)] [mask : u64])
+  [bound : bool] [meta : BvTableMeta] [indexes : (Vec BvIdxMeta)] [mask : u64]
+  [wheres : (Vec BatchWhere)])
 
 (define-struct SqlWriteBatch #:layout c
   [tables : (Vec BatchTable)] [truncs : (Vec u64)] [rows : (Vec BatchRow)]
@@ -41,7 +47,7 @@
   (let ([meta (bv-table-meta-empty)])
     (set-field! meta table-id tid)
     (with-view #:mut ([tables batch -> tables])
-      (vec-push! tables (BatchTable #f meta (vec-new #:types (BvIdxMeta)) 0)))))
+      (vec-push! tables (BatchTable #f meta (vec-new #:types (BvIdxMeta)) 0 (vec-new #:types (BatchWhere)))))))
 
 ;; Only tables touched by this transaction need catalog lookups.
 (define-fn (slot! [batch : (Mut SqlWriteBatch)] [directory : (Mut (HashMap u64 u64))]
@@ -224,6 +230,31 @@
     (vec-with-mut #:types (BatchTable bool) ts slot
       (lambda ([t : (Mut BatchTable)]) (index! t id cols colls desc n)) #f)))
 
+;; Limit the index added last to the rows that satisfy its WHERE.
+(define-fn (sql-batch-where! [batch : (Mut SqlWriteBatch)] [slot : u64]
+                             [terms : (Ref (Vec SqlPartialTerm))]) -> bool
+  (with-view #:mut ([ts batch -> tables])
+    (vec-with-mut #:types (BatchTable bool) ts slot
+      (lambda ([t : (Mut BatchTable)])
+        (let ([n (with-view ([is t -> indexes]) (vec-len is))])
+          (if (= n 0) #f
+              (begin
+                (set-field! t mask (bitor (field t mask) (sql-partial-mask terms)))
+                (with-view #:mut ([ws t -> wheres])
+                  (vec-push! ws (BatchWhere (- n 1) (sql-partial-terms-clone terms))))
+                #t))))
+      #f)))
+
+(define-fn (index-holds? [table : (Ref BatchTable)] [index : u64] [row : (Ref BvRowBuf)]) -> bool
+  (with-view ([wheres table -> wheres])
+    (let-view ([(ws n) (vec-slice wheres)])
+      (loop ([i : u64 0])
+        (if (>= i n) #t
+            (let-view ([w (slice-at ws i)])
+              (if (= (field w index) index)
+                  (with-view ([terms w -> terms]) (sql-partial-match-row? terms row))
+                  (recur (+! i 1)))))))))
+
 ;; The old row cannot remain borrowed from the transaction during index
 ;; writes. Decode only referenced cells into a reusable private row first.
 (define-fn (index-row! [tx : (Mut TxState)] [table : (Ref BatchTable)]
@@ -233,11 +264,12 @@
     (let-view ([(is ni) (vec-slice indexes)])
       (for-index ([i ni])
         (let-view ([im (slice-at is i)])
-          (var [tag : i64 0])
-          (let ([key (sql-index-key-pk im row tag)])
-            (if erase?
-                (tx-idx-delete tx (field im index-id) key)
-                (tx-idx-put tx (field im index-id) key tag))))))))
+          (when (index-holds? table i row)
+            (var [tag : i64 0])
+            (let ([key (sql-index-key-pk im row tag)])
+              (if erase?
+                  (tx-idx-delete tx (field im index-id) key)
+                  (tx-idx-put tx (field im index-id) key tag)))))))))
 
 (define-fn (replay-row! [tx : (Mut TxState)] [eng : (Ref DbEngine)]
                         [t : (Ref BatchTable)] [r : (Mut BatchRow)]

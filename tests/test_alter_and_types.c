@@ -1223,7 +1223,19 @@ static void test_array_type(void) {
     CHECK_ERR(db, "SELECT * FROM json_each('[1,')", SQLITE_ERROR, "malformed JSON");
     CHECK_ERR(db, "SELECT * FROM json_each(X'5b315d')", SQLITE_ERROR, "malformed JSON");
     CHECK_ERR(db, "SELECT * FROM json_each(X'deadbeef')", SQLITE_ERROR, "malformed JSON");
-    CHECK_ERR(db, "SELECT * FROM json_each('[1]', '$', 2)", SQLITE_ERROR, "1 argument");
+    CHECK_ERR(db, "SELECT * FROM json_each('[1]', '$', 2)", SQLITE_ERROR, "1 or 2 arguments");
+    /* json_each(doc, path) starts at the path; a wrong path is an error, a missing one gives no rows */
+    CHECK_ROWS(db, "SELECT key, value, fullkey, path FROM json_each('{\"n\":[1,[2]],\"s\":5}', '$.n')", "0,1,$.n[0],$.n;1,[2],$.n[1],$.n");
+    CHECK_ROWS(db, "SELECT key, value, fullkey, path FROM json_each('{\"n\":[1],\"s\":5}', '$.s')", "NULL,5,$.s,$.s");
+    CHECK_ROWS(db, "SELECT key, fullkey FROM json_each('{\"n\":{\"a b\":1}}', '$.n')", "a b,$.n.\"a b\"");
+    CHECK_ROWS(db, "SELECT value FROM json_each('[[7,8],[9]]', '$[0]')", "7;8");
+    CHECK_ROWS(db, "SELECT count(*) FROM json_each('[1]', '$.zz')", "0");
+    CHECK_ROWS(db, "SELECT count(*) FROM json_each('[1]', NULL)", "0");
+    CHECK_ERR(db, "SELECT * FROM json_each('[1,', NULL)", SQLITE_ERROR, "malformed JSON");
+    CHECK_ERR(db, "SELECT * FROM json_each('[1]', 'bad')", SQLITE_ERROR, "bad JSON path: 'bad'");
+    /* Clients ask for the encoding when they open a database, in either form */
+    CHECK_ROWS(db, "SELECT encoding FROM pragma_encoding", "UTF-8");
+    CHECK_ROWS(db, "SELECT p.encoding FROM pragma_encoding() AS p", "UTF-8");
 
     /* Correlated EXISTS over a rich-type CTE must preserve rich subtypes (ENUM/UUID/JSONB/BOOLEAN) */
     CHECK_OK(db,

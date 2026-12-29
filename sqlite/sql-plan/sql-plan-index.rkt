@@ -416,6 +416,7 @@
 
 (define-fn (sql-usable-index? [tm : (Ref SqlTable)] [im : (Ref SqlIndex)]) -> bool
   (and (= (field im index-kind) IDX_KIND_BTREE)
+       (not (field im is-partial))
        (>= (field im engine-idx-id) 0) (> (field im ncols) 0) (<= (field im ncols) 16)
        (with-view ([owner im -> tbl-lower] [name tm -> lower-name]) (bytes-eq owner name))))
 
