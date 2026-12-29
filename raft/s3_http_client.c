@@ -92,6 +92,7 @@ extern S3UriParsed *bedrock_s3_uri_parse(const uint8_t *uri, uint64_t len);
 extern void     bedrock_s3_uri_free(S3UriParsed *u);
 extern int32_t  bedrock_s3_uri_ok(const S3UriParsed *u);
 extern int32_t  bedrock_s3_uri_is_mem(const S3UriParsed *u);
+extern int32_t  bedrock_s3_uri_scheme(const S3UriParsed *u);
 extern uint64_t bedrock_s3_uri_copy_field(const S3UriParsed *u, int32_t field_id,
                                           uint8_t *dst, uint64_t cap);
 extern void     bedrock_s3_uri_numbers(const S3UriParsed *u,
@@ -820,7 +821,8 @@ void *raft_s3_http_open_uri(const char *uri,
                             size_t prefix_cap) {
     if (!uri || !out_ops) return NULL;
     S3UriParsed *pu = bedrock_s3_uri_parse((const uint8_t *)uri, (uint64_t)strlen(uri));
-    if (!pu || !bedrock_s3_uri_ok(pu) || bedrock_s3_uri_is_mem(pu)) {
+    /* This client speaks S3 only; the shared parser also accepts mem:// and gs://. */
+    if (!pu || !bedrock_s3_uri_ok(pu) || bedrock_s3_uri_scheme(pu) != 0) {
         if (pu) bedrock_s3_uri_free(pu);
         return NULL;
     }

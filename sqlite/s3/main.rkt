@@ -13,9 +13,11 @@
       s3-hex-val s3-hex-lower-slice s3-hex-lower-bytes s3-hmac-sha256-bytes
       s3-build-canonical-uri-bytes s3-sigv4-sign-into!)
     (from "s3-http.rkt"
+      URI_SCHEME_S3 URI_SCHEME_MEM URI_SCHEME_GCS
       (opaque S3HttpRespParser) s3-http-resp-new s3-http-resp-reset! s3-http-resp-feed!
       s3-http-resp-status s3-http-resp-conn-close s3-http-resp-body-len s3-http-resp-copy-body
-      s3-http-resp-etag-len s3-http-resp-copy-etag s3-http-resp-is-pristine
+      s3-http-resp-etag-len s3-http-resp-copy-etag
+      s3-http-resp-goog-gen-len s3-http-resp-copy-goog-gen s3-http-resp-is-pristine
       s3-http-resp-eof-complete s3-http-resp-retry-after-ms s3-url-decode-bytes
       S3EndpointParsed s3-parse-endpoint-url S3UriParsed s3-valid-ref-name-slice?
       s3-parse-open-uri S3SyncPolicy s3-parse-uri-sync-policy S3CommitPolicy
@@ -48,9 +50,11 @@
     s3-hex-val s3-hex-lower-slice s3-hex-lower-bytes s3-hmac-sha256-bytes
     s3-build-canonical-uri-bytes s3-sigv4-sign-into!)
   (entry "s3-http.rkt"
+    URI_SCHEME_S3 URI_SCHEME_MEM URI_SCHEME_GCS
     (opaque S3HttpRespParser) s3-http-resp-new s3-http-resp-reset! s3-http-resp-feed!
     s3-http-resp-status s3-http-resp-conn-close s3-http-resp-body-len s3-http-resp-copy-body
-    s3-http-resp-etag-len s3-http-resp-copy-etag s3-http-resp-is-pristine
+    s3-http-resp-etag-len s3-http-resp-copy-etag
+    s3-http-resp-goog-gen-len s3-http-resp-copy-goog-gen s3-http-resp-is-pristine
     s3-http-resp-eof-complete s3-http-resp-retry-after-ms s3-url-decode-bytes S3EndpointParsed
     s3-parse-endpoint-url S3UriParsed s3-valid-ref-name-slice? s3-parse-open-uri S3SyncPolicy
     s3-parse-uri-sync-policy S3CommitPolicy s3-parse-uri-commit-policy)

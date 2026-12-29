@@ -743,6 +743,7 @@
         [scheme-end : u64
           (cond
             [(and (>= n 5) (let-view ([p (sub-slice s 0 5)]) (slice-match-ci p 5 ["s3://" #t] [else #f]))) 5]
+            [(and (>= n 5) (let-view ([p (sub-slice s 0 5)]) (slice-match-ci p 5 ["gs://" #t] [else #f]))) 5]
             [(and (>= n 6) (let-view ([p (sub-slice s 0 6)]) (slice-match-ci p 6 ["mem://" #t] [else #f]))) 6]
             [(and (>= n 7) (let-view ([p (sub-slice s 0 7)]) (slice-match-ci p 7 ["http://" #t] [else #f]))) 7]
             [(and (>= n 8) (let-view ([p (sub-slice s 0 8)]) (slice-match-ci p 8 ["https://" #t] [else #f]))) 8]

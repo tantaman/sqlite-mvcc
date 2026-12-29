@@ -869,6 +869,7 @@
      (define stripped
        (cond [(string-prefix? uri "s3://") (substring uri 5)]
              [(string-prefix? uri "mem://") (substring uri 6)]
+             [(string-prefix? uri "gs://") (substring uri 5)]
              [else uri]))
      (define qparts (string-split stripped "?"))
      (define no-q (car qparts))

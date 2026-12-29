@@ -45,10 +45,11 @@ static void print_usage(FILE *fp, const char *prog) {
     fprintf(fp,
         "Usage: %s [options] [db-path-or-s3-uri]\n\n"
         "Storage Modes (pick one):\n"
-        "  --db <path|s3://...|mem://...>  Serve a single DB (alias: 'default' + basename)\n"
-        "  --data-dir <dir>                Serve multiple local MVCC SQLite DBs (<dir>/<db>.db)\n"
-        "  --s3 <s3://bucket/prefix[?q]>   Serve multiple object-backed DBs with full branching\n"
-        "  --no-auto-create                Do not auto-create missing DBs in --data-dir mode\n\n"
+        "  --db <path|s3://...|gs://...|mem://...>  Serve a single DB (alias: 'default' + basename)\n"
+        "  --data-dir <dir>                         Serve multiple local MVCC SQLite DBs (<dir>/<db>.db)\n"
+        "  --s3 <s3://|gs://|mem://bucket/prefix>   Serve multiple object-backed DBs with full branching\n"
+        "  --gcs <gs://bucket/prefix[?q]>           Alias for --s3 (native Google Cloud Storage)\n"
+        "  --no-auto-create                         Do not auto-create missing DBs in --data-dir mode\n\n"
         "Object Storage Options:\n"
         "  --cache-dir <dir>               Tier-2 local disk cache directory for S3 segments\n"
         "  --cache-mb <N>                  Disk cache cap in MiB (default: 64)\n"
@@ -259,7 +260,7 @@ int main(int argc, char **argv) {
             cfg.storage_mode = DAEMON_STORAGE_DATA_DIR;
             snprintf(cfg.data_dir, sizeof(cfg.data_dir), "%s", argv[++i]);
             storage_specified++;
-        } else if (strcmp(arg, "--s3") == 0 && i + 1 < argc) {
+        } else if ((strcmp(arg, "--s3") == 0 || strcmp(arg, "--gcs") == 0) && i + 1 < argc) {
             cfg.storage_mode = DAEMON_STORAGE_S3_PREFIX;
             snprintf(cfg.s3_base_uri, sizeof(cfg.s3_base_uri), "%s", argv[++i]);
             storage_specified++;
@@ -436,8 +437,9 @@ int main(int argc, char **argv) {
     }
     if (cfg.storage_mode == DAEMON_STORAGE_S3_PREFIX) {
         if (strncmp(cfg.s3_base_uri, "s3://", 5) != 0 &&
+            strncmp(cfg.s3_base_uri, "gs://", 5) != 0 &&
             strncmp(cfg.s3_base_uri, "mem://", 6) != 0) {
-            fprintf(stderr, "Error: --s3 must start with s3:// or mem://\n");
+            fprintf(stderr, "Error: --s3/--gcs must start with s3://, gs://, or mem://\n");
             return 2;
         }
     }
@@ -469,7 +471,7 @@ int main(int argc, char **argv) {
                         (cfg.storage_mode == DAEMON_STORAGE_SINGLE_DB &&
                          strncmp(cfg.single_db_uri, "s3://", 5) == 0);
         if (!valid_s3) {
-            fprintf(stderr, "Error: Raft mode requires --s3 s3://... or --db s3://...\n");
+            fprintf(stderr, "Error: Raft mode requires --s3 s3://... or --db s3://... (gs:// is not supported)\n");
             return 2;
         }
     }
@@ -526,7 +528,9 @@ int main(int argc, char **argv) {
         } else if (cfg.storage_mode == DAEMON_STORAGE_DATA_DIR) {
             fprintf(stderr, "data-dir(%s)", cfg.data_dir);
         } else {
-            fprintf(stderr, "s3(%s)", cfg.s3_base_uri);
+            fprintf(stderr, "%s(%s)",
+                    strncmp(cfg.s3_base_uri, "gs://", 5) == 0 ? "gcs" : "s3",
+                    cfg.s3_base_uri);
         }
         fprintf(stderr, " | auth=%s | idle_tx=%" PRIu64 "ms | stmt_timeout=%" PRIu64 "ms",
                 auth_on ? "bearer" : "open-dev", cfg.idle_tx_ms, cfg.stmt_timeout_ms);
