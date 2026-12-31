@@ -104,10 +104,9 @@ jobs:
           z3 --version
           sqlite3 --version
 
-      - name: Build and test Rust compiler (bedrockc)
+      - name: Build Rust compiler (bedrockc)
         run: |
           cargo build --release --manifest-path compiler/Cargo.toml
-          cargo test --manifest-path compiler/Cargo.toml
 
       - name: Verify code explorer index against kernel parser
         run: |
@@ -168,6 +167,15 @@ jobs:
         run: |
           make all test-production test-integrity test-alter-types test-multiprocess test-crash-torture test-power-loss test-native-sim test-branching test-replication test-daemon-server test-sql-ext fuzz-concurrent slt asan tsan ubsan
 
+      - name: Test Rust compiler (bedrockc)
+        run: |
+          if [ "${{ matrix.platform }}" = "linux" ]; then
+            # Disable ASLR for TSan child processes on Linux kernel 6.8+ (mmap_rnd_bits=32)
+            setarch "$(uname -m)" -R cargo test --manifest-path compiler/Cargo.toml
+          else
+            cargo test --manifest-path compiler/Cargo.toml
+          fi
+
       - name: Run Racket end-to-end verification suite
         run: |
           if [ "${{ matrix.platform }}" = "linux" ]; then
@@ -209,16 +217,19 @@ jobs:
       - name: Run object-storage, branching & logical replication suites (ASan & TSan)
         run: |
           ASAN_OPTIONS="halt_on_error=1" ./build/test_s3_backend_asan
+          ASAN_OPTIONS="halt_on_error=1" ./build/test_gcs_backend_asan
           ASAN_OPTIONS="halt_on_error=1" ./build/test_time_slice_asan
           ASAN_OPTIONS="halt_on_error=1" ./build/test_branching_asan
           ASAN_OPTIONS="halt_on_error=1" ./build/test_replication_asan
           if [ "${{ matrix.platform }}" = "linux" ]; then
             setarch "$(uname -m)" -R env TSAN_OPTIONS="halt_on_error=1" ./build/test_s3_backend_tsan
+            setarch "$(uname -m)" -R env TSAN_OPTIONS="halt_on_error=1" ./build/test_gcs_backend_tsan
             setarch "$(uname -m)" -R env TSAN_OPTIONS="halt_on_error=1" ./build/test_time_slice_tsan
             setarch "$(uname -m)" -R env TSAN_OPTIONS="halt_on_error=1" ./build/test_branching_tsan
             setarch "$(uname -m)" -R env TSAN_OPTIONS="halt_on_error=1" ./build/test_replication_tsan
           else
             TSAN_OPTIONS="halt_on_error=1" ./build/test_s3_backend_tsan
+            TSAN_OPTIONS="halt_on_error=1" ./build/test_gcs_backend_tsan
             TSAN_OPTIONS="halt_on_error=1" ./build/test_time_slice_tsan
             TSAN_OPTIONS="halt_on_error=1" ./build/test_branching_tsan
             TSAN_OPTIONS="halt_on_error=1" ./build/test_replication_tsan
@@ -298,6 +309,7 @@ jobs:
           ./build/test_correctness_fixes_ubsan
           ./build/test_alter_and_types_ubsan
           ./build/test_s3_backend_ubsan
+          ./build/test_gcs_backend_ubsan
           ./build/test_branching_ubsan
           ./build/test_replication_ubsan
           ./build/fuzz_object_ubsan --quick
