@@ -69,14 +69,17 @@ uint64_t obj_backoff_full_jitter(uint32_t attempt, uint64_t retry_after_ms, uint
 #define OBJ_CURLOPT_WRITEFUNCTION       20011
 #define OBJ_CURLOPT_READFUNCTION        20012
 #define OBJ_CURLOPT_TIMEOUT             13
+#define OBJ_CURLOPT_NOPROGRESS          43
 #define OBJ_CURLOPT_HTTPHEADER          10023
 #define OBJ_CURLOPT_HEADERDATA          10029
 #define OBJ_CURLOPT_CUSTOMREQUEST       10036
+#define OBJ_CURLOPT_XFERINFODATA        10057
 #define OBJ_CURLOPT_UPLOAD              46
 #define OBJ_CURLOPT_POST                47
 #define OBJ_CURLOPT_POSTFIELDSIZE       60
 #define OBJ_CURLOPT_CONNECTTIMEOUT      78
 #define OBJ_CURLOPT_HEADERFUNCTION      20079
+#define OBJ_CURLOPT_XFERINFOFUNCTION    20219
 #define OBJ_CURLOPT_HTTP_VERSION        84
 #define OBJ_CURLOPT_NOSIGNAL            99
 #define OBJ_CURLOPT_PRIVATE             10103

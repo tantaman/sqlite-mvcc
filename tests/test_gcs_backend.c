@@ -812,7 +812,12 @@ static void *mock_auth_thread(void *arg) {
         pthread_mutex_lock(&srv->mu);
         delay = srv->delay_ms;
         pthread_mutex_unlock(&srv->mu);
-        if (delay > 0) sleep_ms(delay);
+        while (delay > 0 && !atomic_load(&srv->stop)) {
+            int step = delay > 20 ? 20 : delay;
+            sleep_ms(step);
+            delay -= step;
+        }
+        if (atomic_load(&srv->stop)) { close(cfd); break; }
 
         char body[256];
         int status = 200;
@@ -1307,8 +1312,11 @@ static void run_test_auth_and_rotation(int force_curl) {
         char tf_tmp[300];
         snprintf(tf_tmp, sizeof(tf_tmp), "%s.tmp", tf_path);
         fp = fopen(tf_tmp, "wb");
-        fprintf(fp, "  file-tok-v2-rotated \r\n");
-        fclose(fp);
+        CHECK(fp != NULL, "create rotated token_file tmp");
+        if (fp) {
+            fprintf(fp, "  file-tok-v2-rotated \r\n");
+            fclose(fp);
+        }
         rename(tf_tmp, tf_path);
 
         pthread_mutex_lock(&srv.mu);
@@ -1412,15 +1420,18 @@ static void run_test_auth_and_rotation(int force_curl) {
         char adc_path[256];
         snprintf(adc_path, sizeof(adc_path), "/tmp/kvist_gcs_adc_%d_%d.json", (int)getpid(), force_curl);
         FILE *fp = fopen(adc_path, "wb");
-        fprintf(fp,
-                "{\n"
-                "  \"type\": \"authorized_user\",\n"
-                "  \"client_id\": \"cid-123\",\n"
-                "  \"client_secret\": \"csec-456\",\n"
-                "  \"refresh_token\": \"rtok-789\",\n"
-                "  \"token_uri\": \"http://127.0.0.1:%d/token\"\n"
-                "}\n", osrv.port);
-        fclose(fp);
+        CHECK(fp != NULL, "create ADC JSON file");
+        if (fp) {
+            fprintf(fp,
+                    "{\n"
+                    "  \"type\": \"authorized_user\",\n"
+                    "  \"client_id\": \"cid-123\",\n"
+                    "  \"client_secret\": \"csec-456\",\n"
+                    "  \"refresh_token\": \"rtok-789\",\n"
+                    "  \"token_uri\": \"http://127.0.0.1:%d/token\"\n"
+                    "}\n", osrv.port);
+            fclose(fp);
+        }
 
         char emu[64];
         snprintf(emu, sizeof(emu), "127.0.0.1:%d", srv.port);
@@ -1481,14 +1492,17 @@ static void run_test_auth_and_rotation(int force_curl) {
             char sa_path[256];
             snprintf(sa_path, sizeof(sa_path), "/tmp/kvist_gcs_sa_%d_%d.json", (int)getpid(), force_curl);
             FILE *fp = fopen(sa_path, "wb");
-            fprintf(fp,
-                    "{\n"
-                    "  \"type\": \"service_account\",\n"
-                    "  \"client_email\": \"kvist-test@example.iam.gserviceaccount.com\",\n"
-                    "  \"private_key\": \"%s\",\n"
-                    "  \"token_uri\": \"http://127.0.0.1:%d/token\"\n"
-                    "}\n", pem_esc, osrv.port);
-            fclose(fp);
+            CHECK(fp != NULL, "create SA JSON file");
+            if (fp) {
+                fprintf(fp,
+                        "{\n"
+                        "  \"type\": \"service_account\",\n"
+                        "  \"client_email\": \"kvist-test@example.iam.gserviceaccount.com\",\n"
+                        "  \"private_key\": \"%s\",\n"
+                        "  \"token_uri\": \"http://127.0.0.1:%d/token\"\n"
+                        "}\n", pem_esc, osrv.port);
+                fclose(fp);
+            }
 
             setenv("GOOGLE_APPLICATION_CREDENTIALS", sa_path, 1);
             char uri[512];
@@ -1760,11 +1774,36 @@ static void run_test_security_and_edge_cases(void) {
         if (db) sqlite3_close(db);
         CHECK(rc2 != SQLITE_OK, "CRLF in user_project rejected at open");
 
+        /* Embedded NUL (%00) must also be rejected rather than silently truncating */
+        db = NULL;
+        int rc3 = sqlite3_open_v2(
+            "gs://test-bucket/nul1?endpoint=http://127.0.0.1:4443&auth=bearer&bearer_token=good%00evil",
+            &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
+        if (db) sqlite3_close(db);
+        CHECK(rc3 != SQLITE_OK, "embedded NUL (%00) in bearer_token rejected at open");
+
+        db = NULL;
+        int rc4 = sqlite3_open_v2(
+            "gs://test-bucket/nul2?endpoint=http://127.0.0.1:4443&auth=none&user_project=proj%00evil",
+            &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
+        if (db) sqlite3_close(db);
+        CHECK(rc4 != SQLITE_OK, "embedded NUL (%00) in user_project rejected at open");
+
+        db = NULL;
+        int rc5 = sqlite3_open_v2(
+            "gs://test-bucket/nul3?endpoint=http://127.0.0.1:4443&auth=token_file&token_file=/tmp/ok%00.txt",
+            &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
+        if (db) sqlite3_close(db);
+        CHECK(rc5 != SQLITE_OK, "embedded NUL (%00) in token_file rejected at open");
+
         char tf[256];
         snprintf(tf, sizeof(tf), "/tmp/kvist_gcs_crlf_tf_%d.txt", (int)getpid());
         FILE *fp = fopen(tf, "wb");
-        fprintf(fp, "tok1\r\nX-Evil: 1\n");
-        fclose(fp);
+        CHECK(fp != NULL, "create CRLF token_file");
+        if (fp) {
+            fprintf(fp, "tok1\r\nX-Evil: 1\n");
+            fclose(fp);
+        }
 
         GcsAuthConfig gcfg;
         memset(&gcfg, 0, sizeof(gcfg));
@@ -1892,11 +1931,11 @@ static void run_test_security_and_edge_cases(void) {
         mock_auth_stop(&msrv);
     }
 
-    /* 9e. gcs_auth_destroy never invokes pending wake callbacks */
+    /* 9e. gcs_auth_destroy cancels in-flight HTTP quickly and never invokes pending wake callbacks */
     {
         MockAuthServer msrv;
         CHECK(mock_auth_start(&msrv, "stop-tok", 3600) == 0, "mock auth server started for shutdown-waker test");
-        msrv.delay_ms = 150;
+        msrv.delay_ms = 2000;
 
         GcsAuthConfig cfg;
         memset(&cfg, 0, sizeof(cfg));
@@ -1911,8 +1950,14 @@ static void run_test_security_and_edge_cases(void) {
         uint64_t tgen = 0;
         CHECK(gcs_auth_try_get_token(auth, tok, sizeof(tok), &tlen, &tgen, test_count_wake_cb, &woke) == GCS_AUTH_PENDING,
               "initial fetch pending with wake callback registered");
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
         gcs_auth_destroy(auth);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        int64_t elapsed_ms = (int64_t)(t1.tv_sec - t0.tv_sec) * 1000LL +
+                             (int64_t)(t1.tv_nsec - t0.tv_nsec) / 1000000LL;
         CHECK(atomic_load(&woke) == 0, "gcs_auth_destroy did not invoke pending wake callback");
+        CHECK(elapsed_ms < 800, "gcs_auth_destroy cancelled in-flight 2s auth fetch quickly");
 
         mock_auth_stop(&msrv);
     }
@@ -1938,6 +1983,157 @@ static void run_test_security_and_edge_cases(void) {
               "chunked metadata response decoded cleanly via verified Bedrock parser");
         gcs_auth_destroy(auth);
         mock_auth_stop(&msrv);
+    }
+
+    /* 9g. Proactive refresh failure respects cooldown (no unbounded refresh storm) */
+    {
+        MockAuthServer msrv;
+        CHECK(mock_auth_start(&msrv, "cool-tok", 2) == 0, "mock auth server started for proactive cooldown test");
+        msrv.fail_after_fetches = 1;
+
+        GcsAuthConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.mode = GCS_AUTH_METADATA;
+        snprintf(cfg.metadata_host, sizeof(cfg.metadata_host), "127.0.0.1:%d", msrv.port);
+        GcsAuthProvider *auth = gcs_auth_create(&cfg);
+        CHECK(auth != NULL, "auth provider created for proactive cooldown test");
+
+        char tok[128] = "";
+        size_t tlen = 0;
+        uint64_t tgen = 0;
+        CHECK(gcs_auth_get_token_sync(auth, tok, sizeof(tok), &tlen, &tgen) == GCS_AUTH_OK && tgen == 1,
+              "initial fetch succeeded before proactive cooldown test");
+
+        /* Enter proactive window (>1.0s of 2s TTL), then hammer try_get_token 20 times over 200ms */
+        sleep_ms(1100);
+        for (int i = 0; i < 20; i++) {
+            CHECK(gcs_auth_try_get_token(auth, tok, sizeof(tok), &tlen, &tgen, NULL, NULL) == GCS_AUTH_OK,
+                  "try_get_token still serves valid token during failing proactive refresh");
+            sleep_ms(10);
+        }
+        pthread_mutex_lock(&msrv.mu);
+        uint64_t mf = msrv.meta_fetches;
+        pthread_mutex_unlock(&msrv.mu);
+        CHECK(mf == 2, "proactive refresh failure respected cooldown (only 1 failed attempt, not a storm)");
+
+        gcs_auth_destroy(auth);
+        mock_auth_stop(&msrv);
+    }
+
+    /* 9h. Trailing slash on GCE_METADATA_HOST does not produce double-slash URL */
+    {
+        MockAuthServer msrv;
+        CHECK(mock_auth_start(&msrv, "slash-tok", 3600) == 0, "mock auth server started for trailing-slash test");
+        GcsAuthConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.mode = GCS_AUTH_METADATA;
+        snprintf(cfg.metadata_host, sizeof(cfg.metadata_host), "http://127.0.0.1:%d///", msrv.port);
+        GcsAuthProvider *auth = gcs_auth_create(&cfg);
+        CHECK(auth != NULL, "auth provider created for trailing-slash metadata_host");
+
+        char tok[128] = "";
+        size_t tlen = 0;
+        uint64_t tgen = 0;
+        CHECK(gcs_auth_get_token_sync(auth, tok, sizeof(tok), &tlen, &tgen) == GCS_AUTH_OK &&
+              strcmp(tok, "slash-tok-1") == 0,
+              "GCE_METADATA_HOST with trailing slashes fetched token cleanly");
+        gcs_auth_destroy(auth);
+        mock_auth_stop(&msrv);
+    }
+
+    /* 9i. Atomic rename of token_file with identical mtime & size detected via st_ino */
+    {
+        char tf[256], tf_tmp[300];
+        snprintf(tf, sizeof(tf), "/tmp/kvist_gcs_ino_%d.txt", (int)getpid());
+        snprintf(tf_tmp, sizeof(tf_tmp), "%s.tmp", tf);
+
+        FILE *fp = fopen(tf, "wb");
+        CHECK(fp != NULL, "create st_ino token_file");
+        if (fp) { fprintf(fp, "same-len-01\n"); fclose(fp); }
+        struct stat st1;
+        CHECK(stat(tf, &st1) == 0, "stat initial token_file");
+
+        GcsAuthConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.mode = GCS_AUTH_TOKEN_FILE;
+        snprintf(cfg.token_file, sizeof(cfg.token_file), "%s", tf);
+        GcsAuthProvider *auth = gcs_auth_create(&cfg);
+        CHECK(auth != NULL, "token_file provider created for st_ino test");
+
+        char tok[128] = "";
+        size_t tlen = 0;
+        uint64_t gen1 = 0, gen2 = 0;
+        CHECK(gcs_auth_get_token_sync(auth, tok, sizeof(tok), &tlen, &gen1) == GCS_AUTH_OK &&
+              strcmp(tok, "same-len-01") == 0,
+              "initial token read for st_ino test");
+
+        /* Atomic rename with exact same byte length AND preserved mtime -> only st_ino differs */
+        fp = fopen(tf_tmp, "wb");
+        CHECK(fp != NULL, "create rotated st_ino tmp");
+        if (fp) { fprintf(fp, "same-len-02\n"); fclose(fp); }
+        struct timespec times[2];
+#if defined(__APPLE__)
+        times[0] = st1.st_atimespec;
+        times[1] = st1.st_mtimespec;
+#else
+        times[0] = st1.st_atim;
+        times[1] = st1.st_mtim;
+#endif
+        (void)utimensat(AT_FDCWD, tf_tmp, times, 0);
+        CHECK(rename(tf_tmp, tf) == 0, "atomic rename token_file");
+
+        /* Wait past 1s background stat interval, then kick & observe background reload without 401 */
+        sleep_ms(1050);
+        int rotated = 0;
+        for (int tries = 0; tries < 25; tries++) {
+            if (gcs_auth_try_get_token(auth, tok, sizeof(tok), &tlen, &gen2, NULL, NULL) == GCS_AUTH_OK &&
+                strcmp(tok, "same-len-02") == 0) {
+                rotated = 1;
+                break;
+            }
+            sleep_ms(20);
+        }
+        CHECK(rotated == 1 && gen2 > gen1,
+              "token_file atomic rename with identical mtime & size detected via st_ino");
+
+        gcs_auth_destroy(auth);
+        unlink(tf);
+    }
+
+    /* 9j. Explicit GOOGLE_APPLICATION_CREDENTIALS fails fast on missing file;
+     *     explicit URI HMAC takes precedence over ambient ~/.config/gcloud ADC */
+    {
+        GcsAuthConfig bad_adc;
+        memset(&bad_adc, 0, sizeof(bad_adc));
+        bad_adc.mode = GCS_AUTH_AUTO;
+        bad_adc.adc_is_explicit = 1;
+        snprintf(bad_adc.adc_path, sizeof(bad_adc.adc_path), "/tmp/kvist_nonexistent_adc_%d.json", (int)getpid());
+        GcsAuthProvider *p_bad = gcs_auth_create(&bad_adc);
+        CHECK(p_bad == NULL, "explicit GOOGLE_APPLICATION_CREDENTIALS missing file fails fast in auth=auto");
+        if (p_bad) gcs_auth_destroy(p_bad);
+
+        /* Valid ambient ADC file on disk, but explicit URI HMAC credentials must win in auth=auto */
+        char amb_adc[256];
+        snprintf(amb_adc, sizeof(amb_adc), "/tmp/kvist_ambient_adc_%d.json", (int)getpid());
+        FILE *fp = fopen(amb_adc, "wb");
+        CHECK(fp != NULL, "create ambient ADC file");
+        if (fp) {
+            fprintf(fp,
+                    "{\"type\":\"authorized_user\",\"client_id\":\"c\",\"client_secret\":\"s\",\"refresh_token\":\"r\"}\n");
+            fclose(fp);
+        }
+        GcsAuthConfig uri_hmac;
+        memset(&uri_hmac, 0, sizeof(uri_hmac));
+        uri_hmac.mode = GCS_AUTH_AUTO;
+        uri_hmac.has_hmac = 1;
+        uri_hmac.hmac_from_uri = 1;
+        uri_hmac.adc_is_explicit = 0;
+        snprintf(uri_hmac.adc_path, sizeof(uri_hmac.adc_path), "%s", amb_adc);
+        GcsAuthProvider *p_hmac = gcs_auth_create(&uri_hmac);
+        CHECK(p_hmac != NULL && gcs_auth_resolved_mode(p_hmac) == GCS_AUTH_HMAC,
+              "explicit URI HMAC takes precedence over ambient gcloud ADC in auth=auto");
+        gcs_auth_destroy(p_hmac);
+        unlink(amb_adc);
     }
 }
 

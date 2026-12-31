@@ -38,14 +38,16 @@
 #include <time.h>
 #include <unistd.h>
 
-#define GCS_PROACTIVE_LEAD_NS   (300ULL * 1000000000ULL)
-#define GCS_TOKEN_FILE_TTL_NS   (60ULL  * 1000000000ULL)
-#define GCS_ERR_COOLDOWN_NS     (250ULL * 1000000ULL)
-#define GCS_META_CONNECT_MS     1500
-#define GCS_META_PROBE_MS       250
-#define GCS_HTTP_IO_TIMEOUT_MS  5000
-#define GCS_OAUTH_DEFAULT_URL   "https://oauth2.googleapis.com/token"
-#define GCS_OAUTH_SCOPE         "https://www.googleapis.com/auth/devstorage.read_write"
+#define GCS_PROACTIVE_LEAD_NS          (300ULL  * 1000000000ULL)
+#define GCS_PROACTIVE_ERR_COOLDOWN_NS  (2000ULL * 1000000ULL)
+#define GCS_TOKEN_FILE_TTL_NS          (60ULL   * 1000000000ULL)
+#define GCS_TOKEN_FILE_STAT_INTERVAL_NS (1000ULL * 1000000ULL)
+#define GCS_ERR_COOLDOWN_NS            (250ULL  * 1000000ULL)
+#define GCS_META_CONNECT_MS            1500
+#define GCS_META_PROBE_MS              250
+#define GCS_HTTP_IO_TIMEOUT_MS         5000
+#define GCS_OAUTH_DEFAULT_URL          "https://oauth2.googleapis.com/token"
+#define GCS_OAUTH_SCOPE                "https://www.googleapis.com/auth/devstorage.read_write"
 
 /* =========================================================================
  * Helpers: Secure Zero, Time, Case-Insensitive Compare, Growable Buffer
@@ -200,6 +202,31 @@ static int gcs_url_form_append(GcsBuf *out, const char *s) {
         } else {
             char enc[3] = { '%', hex[(c >> 4) & 0xF], hex[c & 0xF] };
             if (gcs_buf_append(out, enc, 3) != 0) return -1;
+        }
+    }
+    return 0;
+}
+
+static int gcs_json_append_escaped(GcsBuf *out, const char *s) {
+    static const char hex[] = "0123456789abcdef";
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        unsigned char c = *p;
+        switch (c) {
+        case '"':  if (gcs_buf_append(out, "\\\"", 2) != 0) return -1; break;
+        case '\\': if (gcs_buf_append(out, "\\\\", 2) != 0) return -1; break;
+        case '\b': if (gcs_buf_append(out, "\\b", 2)  != 0) return -1; break;
+        case '\f': if (gcs_buf_append(out, "\\f", 2)  != 0) return -1; break;
+        case '\n': if (gcs_buf_append(out, "\\n", 2)  != 0) return -1; break;
+        case '\r': if (gcs_buf_append(out, "\\r", 2)  != 0) return -1; break;
+        case '\t': if (gcs_buf_append(out, "\\t", 2)  != 0) return -1; break;
+        default:
+            if (c < 0x20U) {
+                char esc[6] = { '\\', 'u', '0', '0', hex[(c >> 4) & 0xF], hex[c & 0xF] };
+                if (gcs_buf_append(out, esc, 6) != 0) return -1;
+            } else {
+                if (gcs_buf_append_char(out, (char)c) != 0) return -1;
+            }
+            break;
         }
     }
     return 0;
@@ -494,13 +521,51 @@ static int gcs_set_nonblock(int fd) {
     return fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 }
 
+/* Poll `fd` for `events` until `deadline_ns`, aborting immediately if `stop_fd` becomes readable.
+ * Returns 1 if `fd` is ready, 0 on timeout, -1 on error or cancellation. */
+static int gcs_poll_until(int fd, short events, int stop_fd, uint64_t deadline_ns) {
+    for (;;) {
+        uint64_t now = gcs_mono_ns();
+        if (now >= deadline_ns) return 0;
+        uint64_t rem_ns = deadline_ns - now;
+        int rem_ms = (int)((rem_ns + 999999ULL) / 1000000ULL);
+        if (rem_ms < 1) rem_ms = 1;
+        struct pollfd pfds[2];
+        nfds_t nfds = 1;
+        pfds[0].fd = fd;
+        pfds[0].events = events;
+        pfds[0].revents = 0;
+        if (stop_fd >= 0) {
+            pfds[1].fd = stop_fd;
+            pfds[1].events = POLLIN;
+            pfds[1].revents = 0;
+            nfds = 2;
+        }
+        int prc = poll(pfds, nfds, rem_ms);
+        if (prc < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (prc == 0) continue;
+        if (stop_fd >= 0 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+            return -1;
+        }
+        if (pfds[0].revents != 0) return 1;
+    }
+}
+
 static int gcs_http_posix_request(const GcsParsedUrl *u,
                                   const char *method,
                                   const char *extra_headers,
                                   const char *body, size_t body_len,
                                   int connect_timeout_ms,
+                                  int stop_fd,
+                                  const atomic_int *stop_flag,
                                   long *out_status,
                                   GcsBuf *out_body) {
+    if (stop_flag && atomic_load_explicit(stop_flag, memory_order_acquire)) {
+        return -1;
+    }
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
@@ -515,6 +580,9 @@ static int gcs_http_posix_request(const GcsParsedUrl *u,
 
     int fd = -1;
     for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        if (stop_flag && atomic_load_explicit(stop_flag, memory_order_acquire)) {
+            break;
+        }
         fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (fd < 0) continue;
         (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
@@ -527,14 +595,19 @@ static int gcs_http_posix_request(const GcsParsedUrl *u,
         int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
         if (rc == 0) break;
         if (errno == EINPROGRESS) {
-            struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
-            int prc = poll(&pfd, 1, connect_timeout_ms);
+            uint64_t conn_deadline = gcs_mono_ns() + (uint64_t)connect_timeout_ms * 1000000ULL;
+            int prc = gcs_poll_until(fd, POLLOUT, stop_fd, conn_deadline);
             if (prc > 0) {
                 int so_err = 0;
                 socklen_t slen = sizeof(so_err);
                 if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
                     break;
                 }
+            } else if (prc < 0 && stop_flag &&
+                       atomic_load_explicit(stop_flag, memory_order_acquire)) {
+                close(fd);
+                fd = -1;
+                break;
             }
         }
         close(fd);
@@ -584,14 +657,8 @@ static int gcs_http_posix_request(const GcsParsedUrl *u,
     uint64_t deadline = gcs_mono_ns() + (uint64_t)GCS_HTTP_IO_TIMEOUT_MS * 1000000ULL;
     size_t sent = 0;
     while (sent < req.len) {
-        uint64_t now = gcs_mono_ns();
-        if (now >= deadline) { gcs_buf_free_zero(&req); close(fd); return -1; }
-        int rem_ms = (int)((deadline - now) / 1000000ULL);
-        if (rem_ms < 1) rem_ms = 1;
-        struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
-        int prc = poll(&pfd, 1, rem_ms);
+        int prc = gcs_poll_until(fd, POLLOUT, stop_fd, deadline);
         if (prc <= 0) {
-            if (prc < 0 && errno == EINTR) continue;
             gcs_buf_free_zero(&req);
             close(fd);
             return -1;
@@ -618,18 +685,8 @@ static int gcs_http_posix_request(const GcsParsedUrl *u,
     int done = 0;
     int parse_err = 0;
     for (;;) {
-        uint64_t now = gcs_mono_ns();
-        if (now >= deadline) { parse_err = 1; break; }
-        int rem_ms = (int)((deadline - now) / 1000000ULL);
-        if (rem_ms < 1) rem_ms = 1;
-        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
-        int prc = poll(&pfd, 1, rem_ms);
-        if (prc < 0) {
-            if (errno == EINTR) continue;
-            parse_err = 1;
-            break;
-        }
-        if (prc == 0) { parse_err = 1; break; }
+        int prc = gcs_poll_until(fd, POLLIN, stop_fd, deadline);
+        if (prc <= 0) { parse_err = 1; break; }
         ssize_t n = recv(fd, rbuf, sizeof(rbuf), 0);
         if (n > 0) {
             total_recv += (size_t)n;
@@ -701,13 +758,24 @@ static size_t gcs_curl_easy_write_cb(char *ptr, size_t size, size_t nmemb, void 
     return total;
 }
 
+static int gcs_curl_xferinfo_cb(void *clientp, int64_t dltotal, int64_t dlnow,
+                                int64_t ultotal, int64_t ulnow) {
+    (void)dltotal; (void)dlnow; (void)ultotal; (void)ulnow;
+    const atomic_int *sf = (const atomic_int *)clientp;
+    return (sf && atomic_load_explicit(sf, memory_order_acquire)) ? 1 : 0;
+}
+
 static int gcs_http_curl_request(const char *url,
                                  const char *method,
                                  const char *header1,
                                  const char *body, size_t body_len,
                                  long connect_timeout_ms,
+                                 const atomic_int *stop_flag,
                                  long *out_status,
                                  GcsBuf *out_body) {
+    if (stop_flag && atomic_load_explicit(stop_flag, memory_order_acquire)) {
+        return -1;
+    }
     const ObjCurlApi *curl = obj_curl_load();
     if (!curl || !curl->easy_perform) return -1;
     void *easy = curl->easy_init();
@@ -715,10 +783,21 @@ static int gcs_http_curl_request(const char *url,
 
     void *hdrs = NULL;
     if (header1 && header1[0]) {
-        hdrs = curl->slist_append(hdrs, header1);
+        void *nh = curl->slist_append(hdrs, header1);
+        if (!nh) {
+            curl->easy_cleanup(easy);
+            return -1;
+        }
+        hdrs = nh;
     }
     if (strcmp(method, "POST") == 0) {
-        hdrs = curl->slist_append(hdrs, "Expect:");
+        void *nh = curl->slist_append(hdrs, "Expect:");
+        if (!nh) {
+            if (hdrs) curl->slist_free_all(hdrs);
+            curl->easy_cleanup(easy);
+            return -1;
+        }
+        hdrs = nh;
     }
 
     curl->easy_setopt(easy, OBJ_CURLOPT_URL, url);
@@ -727,6 +806,11 @@ static int gcs_http_curl_request(const char *url,
     curl->easy_setopt(easy, OBJ_CURLOPT_NOSIGNAL, 1L);
     curl->easy_setopt(easy, OBJ_CURLOPT_CONNECTTIMEOUT_MS, connect_timeout_ms);
     curl->easy_setopt(easy, OBJ_CURLOPT_TIMEOUT, 15L);
+    if (stop_flag) {
+        curl->easy_setopt(easy, OBJ_CURLOPT_NOPROGRESS, 0L);
+        curl->easy_setopt(easy, OBJ_CURLOPT_XFERINFOFUNCTION, gcs_curl_xferinfo_cb);
+        curl->easy_setopt(easy, OBJ_CURLOPT_XFERINFODATA, (void *)stop_flag);
+    }
     if (hdrs) {
         curl->easy_setopt(easy, OBJ_CURLOPT_HTTPHEADER, hdrs);
     }
@@ -753,6 +837,8 @@ static int gcs_http_request(const char *url,
                             const char *single_header_no_crlf,
                             const char *body, size_t body_len,
                             int connect_timeout_ms,
+                            int stop_fd,
+                            const atomic_int *stop_flag,
                             long *out_status,
                             GcsBuf *out_body) {
     GcsParsedUrl pu;
@@ -764,10 +850,11 @@ static int gcs_http_request(const char *url,
             snprintf(hbuf, sizeof(hbuf), "%s\r\n", single_header_no_crlf);
         }
         return gcs_http_posix_request(&pu, method, hbuf, body, body_len,
-                                      connect_timeout_ms, out_status, out_body);
+                                      connect_timeout_ms, stop_fd, stop_flag,
+                                      out_status, out_body);
     }
     return gcs_http_curl_request(url, method, single_header_no_crlf, body, body_len,
-                                 (long)connect_timeout_ms, out_status, out_body);
+                                 (long)connect_timeout_ms, stop_flag, out_status, out_body);
 }
 
 /* =========================================================================
@@ -779,7 +866,8 @@ typedef struct GcsCryptoApi {
     int   loaded;
     void *(*BIO_new_mem_buf)(const void *buf, int len);
     int   (*BIO_free)(void *a);
-    void *(*PEM_read_bio_PrivateKey)(void *bp, void **x, void *cb, void *u);
+    void *(*PEM_read_bio_PrivateKey)(void *bp, void **x,
+                                     int (*cb)(char *, int, int, void *), void *u);
     void  (*EVP_PKEY_free)(void *pkey);
     void *(*EVP_MD_CTX_new)(void);
     void  (*EVP_MD_CTX_free)(void *ctx);
@@ -837,6 +925,11 @@ static void gcs_crypto_load_once(void) {
     }
 }
 
+static int gcs_pem_no_pass_cb(char *buf, int size, int rwflag, void *u) {
+    (void)buf; (void)size; (void)rwflag; (void)u;
+    return 0;
+}
+
 static int gcs_rs256_sign(const char *pem_key, size_t pem_len,
                           const uint8_t *msg, size_t msg_len,
                           GcsBuf *sig_out) {
@@ -845,7 +938,7 @@ static int gcs_rs256_sign(const char *pem_key, size_t pem_len,
 
     void *bio = g_gcs_crypto_api.BIO_new_mem_buf(pem_key, (int)pem_len);
     if (!bio) return -1;
-    void *pkey = g_gcs_crypto_api.PEM_read_bio_PrivateKey(bio, NULL, NULL, NULL);
+    void *pkey = g_gcs_crypto_api.PEM_read_bio_PrivateKey(bio, NULL, gcs_pem_no_pass_cb, NULL);
     g_gcs_crypto_api.BIO_free(bio);
     if (!pkey) return -1;
 
@@ -992,13 +1085,28 @@ static int gcs_adc_load(const char *path, GcsAdcCreds *out) {
         return -1;
     }
 
-    if (gcs_json_get_string(js, jlen, "token_uri", &uri_b) == 0 && uri_b.data && uri_b.len > 0 &&
-        uri_b.len < sizeof(out->token_uri)) {
+    if (gcs_json_get_string(js, jlen, "token_uri", &uri_b) == 0 && uri_b.data && uri_b.len > 0) {
+        if (uri_b.len >= sizeof(out->token_uri) ||
+            obj_str_has_ctrl((const char *)uri_b.data, uri_b.len)) {
+            gcs_buf_free_zero(&uri_b);
+            gcs_buf_free_zero(&type_b);
+            gcs_buf_free_zero(&raw);
+            return -1;
+        }
         memcpy(out->token_uri, uri_b.data, uri_b.len + 1);
     } else {
         snprintf(out->token_uri, sizeof(out->token_uri), "%s", GCS_OAUTH_DEFAULT_URL);
     }
     gcs_buf_free_zero(&uri_b);
+
+    {
+        GcsParsedUrl pu_chk;
+        if (gcs_parse_url(out->token_uri, &pu_chk) != 0) {
+            gcs_buf_free_zero(&type_b);
+            gcs_buf_free_zero(&raw);
+            return -1;
+        }
+    }
 
     int ok = 0;
     if (strcmp((const char *)type_b.data, "authorized_user") == 0) {
@@ -1021,7 +1129,9 @@ static int gcs_adc_load(const char *path, GcsAdcCreds *out) {
         GcsBuf email, pkey;
         gcs_buf_init(&email); gcs_buf_init(&pkey);
         if (gcs_json_get_string(js, jlen, "client_email", &email) == 0 &&
-            gcs_json_get_string(js, jlen, "private_key", &pkey) == 0) {
+            gcs_json_get_string(js, jlen, "private_key", &pkey) == 0 &&
+            email.data && email.len > 0 &&
+            !obj_str_has_ctrl((const char *)email.data, email.len)) {
             out->kind = GCS_ADC_SERVICE_ACCOUNT;
             out->client_email = gcs_buf_steal_cstr(&email);
             out->private_key_len = pkey.len;
@@ -1071,15 +1181,22 @@ static int gcs_parse_oauth_token_json(const char *json, size_t len,
 
 static int gcs_fetch_metadata_token(const char *metadata_host,
                                     int connect_timeout_ms,
+                                    int stop_fd,
+                                    const atomic_int *stop_flag,
                                     char *out_tok, size_t out_cap,
                                     size_t *out_len, uint64_t *out_expires_in) {
     char url[512];
     const char *host = (metadata_host && metadata_host[0]) ? metadata_host : "metadata.google.internal";
+    size_t hlen = strlen(host);
+    while (hlen > 0 && host[hlen - 1] == '/') hlen--;
+    if (hlen == 0) return -1;
     int un;
     if (gcs_strncasecmp(host, "http://", 7) == 0 || gcs_strncasecmp(host, "https://", 8) == 0) {
-        un = snprintf(url, sizeof(url), "%s/computeMetadata/v1/instance/service-accounts/default/token", host);
+        un = snprintf(url, sizeof(url), "%.*s/computeMetadata/v1/instance/service-accounts/default/token",
+                      (int)hlen, host);
     } else {
-        un = snprintf(url, sizeof(url), "http://%s/computeMetadata/v1/instance/service-accounts/default/token", host);
+        un = snprintf(url, sizeof(url), "http://%.*s/computeMetadata/v1/instance/service-accounts/default/token",
+                      (int)hlen, host);
     }
     if (un <= 0 || (size_t)un >= sizeof(url)) return -1;
 
@@ -1087,7 +1204,7 @@ static int gcs_fetch_metadata_token(const char *metadata_host,
     GcsBuf body;
     gcs_buf_init(&body);
     int rc = gcs_http_request(url, "GET", "Metadata-Flavor: Google", NULL, 0,
-                              connect_timeout_ms, &status, &body);
+                              connect_timeout_ms, stop_fd, stop_flag, &status, &body);
     if (rc != 0 || status != 200 || !body.data || body.len == 0) {
         gcs_buf_free_zero(&body);
         return -1;
@@ -1099,6 +1216,8 @@ static int gcs_fetch_metadata_token(const char *metadata_host,
 }
 
 static int gcs_fetch_adc_token(const GcsAdcCreds *adc,
+                               int stop_fd,
+                               const atomic_int *stop_flag,
                                char *out_tok, size_t out_cap,
                                size_t *out_len, uint64_t *out_expires_in) {
     GcsBuf form;
@@ -1120,25 +1239,36 @@ static int gcs_fetch_adc_token(const GcsAdcCreds *adc,
         static const char jwt_hdr[] = "{\"alg\":\"RS256\",\"typ\":\"JWT\"}";
         int64_t now_s = (int64_t)time(NULL);
         int64_t exp_s = now_s + 3600;
-        char jwt_pay[1024];
-        int pn = snprintf(jwt_pay, sizeof(jwt_pay),
-                          "{\"iss\":\"%s\",\"scope\":\"%s\",\"aud\":\"%s\",\"iat\":%lld,\"exp\":%lld}",
-                          adc->client_email, GCS_OAUTH_SCOPE, adc->token_uri,
+        char times_buf[96];
+        int tn = snprintf(times_buf, sizeof(times_buf), "\",\"iat\":%lld,\"exp\":%lld}",
                           (long long)now_s, (long long)exp_s);
-        if (pn <= 0 || (size_t)pn >= sizeof(jwt_pay)) {
+        if (tn <= 0 || (size_t)tn >= sizeof(times_buf)) {
             gcs_buf_free_zero(&form);
             return -1;
         }
 
-        GcsBuf signing_input, sig, jwt;
+        GcsBuf jwt_pay, signing_input, sig, jwt;
+        gcs_buf_init(&jwt_pay);
         gcs_buf_init(&signing_input);
         gcs_buf_init(&sig);
         gcs_buf_init(&jwt);
 
         int err = 0;
+        err |= gcs_buf_append_str(&jwt_pay, "{\"iss\":\"");
+        err |= gcs_json_append_escaped(&jwt_pay, adc->client_email);
+        err |= gcs_buf_append_str(&jwt_pay, "\",\"scope\":\"");
+        err |= gcs_json_append_escaped(&jwt_pay, GCS_OAUTH_SCOPE);
+        err |= gcs_buf_append_str(&jwt_pay, "\",\"aud\":\"");
+        err |= gcs_json_append_escaped(&jwt_pay, adc->token_uri);
+        err |= gcs_buf_append(&jwt_pay, times_buf, (size_t)tn);
+
         err |= gcs_base64url_encode((const uint8_t *)jwt_hdr, strlen(jwt_hdr), &signing_input);
         err |= gcs_buf_append_char(&signing_input, '.');
-        err |= gcs_base64url_encode((const uint8_t *)jwt_pay, (size_t)pn, &signing_input);
+        if (err == 0) {
+            err |= gcs_base64url_encode(jwt_pay.data, jwt_pay.len, &signing_input);
+        }
+        gcs_buf_free_zero(&jwt_pay);
+
         if (err != 0 || gcs_rs256_sign(adc->private_key, adc->private_key_len,
                                        signing_input.data, signing_input.len, &sig) != 0) {
             gcs_buf_free_zero(&signing_input);
@@ -1178,7 +1308,7 @@ static int gcs_fetch_adc_token(const GcsAdcCreds *adc,
     int rc = gcs_http_request(adc->token_uri, "POST",
                               "Content-Type: application/x-www-form-urlencoded",
                               (const char *)form.data, form.len,
-                              GCS_HTTP_IO_TIMEOUT_MS, &status, &body);
+                              GCS_HTTP_IO_TIMEOUT_MS, stop_fd, stop_flag, &status, &body);
     gcs_buf_free_zero(&form);
     if (rc != 0 || status != 200 || !body.data || body.len == 0) {
         gcs_buf_free_zero(&body);
@@ -1192,6 +1322,7 @@ static int gcs_fetch_adc_token(const GcsAdcCreds *adc,
 
 static int gcs_read_token_file(const char *path,
                                char *out_tok, size_t out_cap, size_t *out_len,
+                               uint64_t *out_dev, uint64_t *out_ino,
                                int64_t *out_mtime_sec, int64_t *out_mtime_nsec,
                                int64_t *out_size) {
     GcsBuf raw;
@@ -1220,6 +1351,8 @@ static int gcs_read_token_file(const char *path,
     memcpy(out_tok, raw.data + start, tlen);
     out_tok[tlen] = '\0';
     *out_len = tlen;
+    *out_dev = (uint64_t)st.st_dev;
+    *out_ino = (uint64_t)st.st_ino;
 #if defined(__APPLE__)
     *out_mtime_sec  = (int64_t)st.st_mtimespec.tv_sec;
     *out_mtime_nsec = (int64_t)st.st_mtimespec.tv_nsec;
@@ -1233,6 +1366,7 @@ static int gcs_read_token_file(const char *path,
 }
 
 static int gcs_stat_token_file_changed(const char *path,
+                                       uint64_t prev_dev, uint64_t prev_ino,
                                        int64_t prev_sec, int64_t prev_nsec, int64_t prev_size) {
     struct stat st;
     if (stat(path, &st) != 0) return 0;
@@ -1243,7 +1377,8 @@ static int gcs_stat_token_file_changed(const char *path,
     int64_t cur_sec  = (int64_t)st.st_mtim.tv_sec;
     int64_t cur_nsec = (int64_t)st.st_mtim.tv_nsec;
 #endif
-    return (cur_sec != prev_sec || cur_nsec != prev_nsec || (int64_t)st.st_size != prev_size);
+    return ((uint64_t)st.st_dev != prev_dev || (uint64_t)st.st_ino != prev_ino ||
+            cur_sec != prev_sec || cur_nsec != prev_nsec || (int64_t)st.st_size != prev_size);
 }
 
 /* =========================================================================
@@ -1267,6 +1402,8 @@ struct GcsAuthProvider {
     pthread_t       thread;
     int             thread_started;
     int             stop;
+    int             stop_pipe[2];
+    atomic_int      stop_flag;
 
     char            token[GCS_AUTH_MAX_TOKEN_LEN];
     size_t          token_len;
@@ -1274,7 +1411,10 @@ struct GcsAuthProvider {
     uint64_t        fetched_at_ns;
     uint64_t        expires_at_ns;       /* 0 = no fixed expiry (static bearer or token_file) */
     uint64_t        refresh_at_ns;       /* proactive refresh threshold */
+    uint64_t        next_stat_ns;        /* next background stat check for token_file */
 
+    uint64_t        file_dev;
+    uint64_t        file_ino;
     int64_t         file_mtime_sec;
     int64_t         file_mtime_nsec;
     int64_t         file_size;
@@ -1339,21 +1479,26 @@ static void gcs_compute_expiry_ns(uint64_t now_ns, uint64_t expires_in_s,
 static int gcs_perform_refresh_unlocked(GcsAuthProvider *p,
                                         char *new_tok, size_t cap, size_t *out_len,
                                         uint64_t *out_exp_in,
+                                        uint64_t *out_dev, uint64_t *out_ino,
                                         int64_t *out_msec, int64_t *out_mnsec, int64_t *out_fsize) {
     *out_len = 0;
     *out_exp_in = 0;
+    *out_dev = 0;
+    *out_ino = 0;
     *out_msec = 0;
     *out_mnsec = 0;
     *out_fsize = 0;
     switch (p->resolved_mode) {
     case GCS_AUTH_TOKEN_FILE:
         return gcs_read_token_file(p->token_file, new_tok, cap, out_len,
-                                   out_msec, out_mnsec, out_fsize);
+                                   out_dev, out_ino, out_msec, out_mnsec, out_fsize);
     case GCS_AUTH_METADATA:
         return gcs_fetch_metadata_token(p->metadata_host, GCS_META_CONNECT_MS,
+                                        p->stop_pipe[0], &p->stop_flag,
                                         new_tok, cap, out_len, out_exp_in);
     case GCS_AUTH_ADC:
-        return gcs_fetch_adc_token(&p->adc, new_tok, cap, out_len, out_exp_in);
+        return gcs_fetch_adc_token(&p->adc, p->stop_pipe[0], &p->stop_flag,
+                                   new_tok, cap, out_len, out_exp_in);
     default:
         return -1;
     }
@@ -1379,13 +1524,50 @@ static void *gcs_auth_helper_thread(void *arg) {
         p->refresh_needed = 0;
         p->refreshing = 1;
         uint64_t req_failed_gen = p->active_failed_gen;
+        int have_existing = (p->token_len > 0 && p->token_gen > 0);
+        uint64_t prev_refresh_at = p->refresh_at_ns;
+        uint64_t prev_dev = p->file_dev;
+        uint64_t prev_ino = p->file_ino;
+        int64_t prev_msec = p->file_mtime_sec;
+        int64_t prev_mnsec = p->file_mtime_nsec;
+        int64_t prev_fsize = p->file_size;
         pthread_mutex_unlock(&p->mu);
+
+        /* For token_file background checks before the 60s TTL, stat off the reactor thread
+         * first so unchanged files avoid unnecessary re-reads and token_gen churn. */
+        if (p->resolved_mode == GCS_AUTH_TOKEN_FILE && req_failed_gen == 0 && have_existing) {
+            uint64_t now_chk = gcs_mono_ns();
+            if (now_chk < prev_refresh_at &&
+                !gcs_stat_token_file_changed(p->token_file, prev_dev, prev_ino,
+                                             prev_msec, prev_mnsec, prev_fsize)) {
+                pthread_mutex_lock(&p->mu);
+                if (p->stop) {
+                    GcsWakeNode *w = gcs_waker_steal_all_locked(p);
+                    p->refreshing = 0;
+                    pthread_mutex_unlock(&p->mu);
+                    gcs_waker_free_only(w);
+                    break;
+                }
+                if (p->active_failed_gen == 0) {
+                    p->next_stat_ns = now_chk + GCS_TOKEN_FILE_STAT_INTERVAL_NS;
+                    p->refreshing = 0;
+                    GcsWakeNode *w = gcs_waker_steal_all_locked(p);
+                    pthread_cond_broadcast(&p->cv);
+                    pthread_mutex_unlock(&p->mu);
+                    gcs_waker_fire_and_free(w);
+                    continue;
+                }
+                req_failed_gen = p->active_failed_gen;
+                pthread_mutex_unlock(&p->mu);
+            }
+        }
 
         size_t new_len = 0;
         uint64_t exp_in = 0;
+        uint64_t fdev = 0, fino = 0;
         int64_t msec = 0, mnsec = 0, fsize = 0;
         int rc = gcs_perform_refresh_unlocked(p, new_tok, sizeof(new_tok), &new_len,
-                                              &exp_in, &msec, &mnsec, &fsize);
+                                              &exp_in, &fdev, &fino, &msec, &mnsec, &fsize);
         uint64_t now = gcs_mono_ns();
 
         pthread_mutex_lock(&p->mu);
@@ -1400,11 +1582,14 @@ static void *gcs_auth_helper_thread(void *arg) {
             p->last_err = 0;
             p->last_err_at_ns = 0;
             if (p->resolved_mode == GCS_AUTH_TOKEN_FILE) {
+                p->file_dev        = fdev;
+                p->file_ino        = fino;
                 p->file_mtime_sec  = msec;
                 p->file_mtime_nsec = mnsec;
                 p->file_size       = fsize;
                 p->expires_at_ns   = 0;
                 p->refresh_at_ns   = now + GCS_TOKEN_FILE_TTL_NS;
+                p->next_stat_ns    = now + GCS_TOKEN_FILE_STAT_INTERVAL_NS;
             } else {
                 gcs_compute_expiry_ns(now, exp_in, &p->expires_at_ns, &p->refresh_at_ns);
             }
@@ -1452,6 +1637,9 @@ GcsAuthProvider *gcs_auth_create(const GcsAuthConfig *cfg) {
     if (!cfg) return NULL;
     GcsAuthProvider *p = (GcsAuthProvider *)calloc(1, sizeof(GcsAuthProvider));
     if (!p) return NULL;
+    p->stop_pipe[0] = -1;
+    p->stop_pipe[1] = -1;
+    atomic_init(&p->stop_flag, 0);
 
     if (pthread_mutex_init(&p->mu, NULL) != 0) {
         free(p);
@@ -1462,6 +1650,16 @@ GcsAuthProvider *gcs_auth_create(const GcsAuthConfig *cfg) {
         free(p);
         return NULL;
     }
+    if (pipe(p->stop_pipe) != 0) {
+        p->stop_pipe[0] = -1;
+        p->stop_pipe[1] = -1;
+        gcs_auth_destroy(p);
+        return NULL;
+    }
+    (void)fcntl(p->stop_pipe[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(p->stop_pipe[1], F_SETFD, FD_CLOEXEC);
+    (void)gcs_set_nonblock(p->stop_pipe[0]);
+    (void)gcs_set_nonblock(p->stop_pipe[1]);
 
     snprintf(p->metadata_host, sizeof(p->metadata_host), "%s",
              cfg->metadata_host[0] ? cfg->metadata_host : "metadata.google.internal");
@@ -1472,6 +1670,16 @@ GcsAuthProvider *gcs_auth_create(const GcsAuthConfig *cfg) {
             mode = GCS_AUTH_BEARER;
         } else if (cfg->token_file[0]) {
             mode = GCS_AUTH_TOKEN_FILE;
+        } else if (cfg->adc_is_explicit && cfg->adc_path[0]) {
+            /* Explicit GOOGLE_APPLICATION_CREDENTIALS must load cleanly (fail fast on bad path/JSON). */
+            if (gcs_adc_load(cfg->adc_path, &p->adc) != 0) {
+                gcs_auth_destroy(p);
+                return NULL;
+            }
+            mode = GCS_AUTH_ADC;
+        } else if (cfg->hmac_from_uri && cfg->has_hmac) {
+            /* Explicit access_key/secret_key in gs:// URI takes precedence over ambient ~/.config/gcloud. */
+            mode = GCS_AUTH_HMAC;
         } else if (cfg->adc_path[0] && gcs_adc_load(cfg->adc_path, &p->adc) == 0) {
             mode = GCS_AUTH_ADC;
         } else if (cfg->metadata_host[0]) {
@@ -1484,6 +1692,7 @@ GcsAuthProvider *gcs_auth_create(const GcsAuthConfig *cfg) {
             size_t probe_len = 0;
             uint64_t exp_in = 0;
             if (gcs_fetch_metadata_token("169.254.169.254", GCS_META_PROBE_MS,
+                                         -1, NULL,
                                          probe_tok, sizeof(probe_tok),
                                          &probe_len, &exp_in) == 0 && probe_len > 0) {
                 uint64_t now = gcs_mono_ns();
@@ -1542,9 +1751,16 @@ void gcs_auth_destroy(GcsAuthProvider *p) {
     if (!p) return;
     pthread_mutex_lock(&p->mu);
     p->stop = 1;
+    atomic_store_explicit(&p->stop_flag, 1, memory_order_release);
     int started = p->thread_started;
     pthread_cond_broadcast(&p->cv);
     pthread_mutex_unlock(&p->mu);
+
+    if (p->stop_pipe[1] >= 0) {
+        uint8_t b = 1;
+        ssize_t wr = write(p->stop_pipe[1], &b, 1);
+        (void)wr;
+    }
 
     if (started) {
         pthread_join(p->thread, NULL);
@@ -1560,6 +1776,8 @@ void gcs_auth_destroy(GcsAuthProvider *p) {
         w = nxt;
     }
 
+    if (p->stop_pipe[0] >= 0) close(p->stop_pipe[0]);
+    if (p->stop_pipe[1] >= 0) close(p->stop_pipe[1]);
     gcs_adc_free(&p->adc);
     gcs_secure_zero(p->token, sizeof(p->token));
     pthread_cond_destroy(&p->cv);
@@ -1628,12 +1846,10 @@ int gcs_auth_try_get_token(GcsAuthProvider *p,
 
     if (have_token) {
         if (p->resolved_mode == GCS_AUTH_TOKEN_FILE) {
-            /* Re-read on mtime/size change or TTL > 60s */
-            if (now >= p->refresh_at_ns ||
-                gcs_stat_token_file_changed(p->token_file, p->file_mtime_sec,
-                                            p->file_mtime_nsec, p->file_size)) {
-                /* File changed on disk: trigger immediate refresh before using stale token */
-                expired = 1;
+            /* Never block the I/O reactor on stat(): kick a background stat/re-read on the
+             * helper thread once per stat interval (1s) or 60s TTL; 401s trigger immediate reload. */
+            if (now >= p->refresh_at_ns || now >= p->next_stat_ns) {
+                need_proactive = 1;
             }
         } else {
             if (p->expires_at_ns > 0 && now >= p->expires_at_ns) {
@@ -1654,7 +1870,9 @@ int gcs_auth_try_get_token(GcsAuthProvider *p,
         if (out_gen) *out_gen = p->token_gen;
 
         if (need_proactive && !p->refreshing && !p->refresh_needed && !p->stop) {
-            if (gcs_auth_ensure_thread_locked(p) == 0) {
+            int in_cooldown = (p->last_err != 0 && p->last_err_at_ns > 0 &&
+                               (now - p->last_err_at_ns) < GCS_PROACTIVE_ERR_COOLDOWN_NS);
+            if (!in_cooldown && gcs_auth_ensure_thread_locked(p) == 0) {
                 p->refresh_needed = 1;
                 pthread_cond_signal(&p->cv);
             }

@@ -2768,6 +2768,10 @@ int32_t obj_http_create_client(const ObjEndpointCfg *cfg,
     return 0;
 }
 
+static int s3_slice_has_ctrl(const uint8_t *s, uint64_t len) {
+    return (s && len > 0) ? obj_str_has_ctrl((const char *)s, (size_t)len) : 0;
+}
+
 int32_t s3_os_create_s3_client(
     int32_t is_https, int32_t path_style, int32_t port,
     const uint8_t *host, uint64_t host_len,
@@ -2785,6 +2789,25 @@ int32_t s3_os_create_s3_client(
     cfg.path_style = (int)path_style;
     cfg.port = (int)port;
     cfg.force_curl = 0;
+
+    if (host_len >= sizeof(cfg.host) || host_hdr_len >= sizeof(cfg.host_hdr) ||
+        base_path_len >= sizeof(cfg.base_path) || bucket_len >= sizeof(cfg.bucket) ||
+        region_len >= sizeof(cfg.region) || ak_len >= sizeof(cfg.access_key) ||
+        sk_len >= sizeof(cfg.secret_key) || st_len >= sizeof(cfg.session_token)) {
+        return -1;
+    }
+
+    if (s3_slice_has_ctrl(host, host_len) ||
+        s3_slice_has_ctrl(host_hdr, host_hdr_len) ||
+        s3_slice_has_ctrl(base_path, base_path_len) ||
+        s3_slice_has_ctrl(bucket, bucket_len) ||
+        s3_slice_has_ctrl(region, region_len) ||
+        s3_slice_has_ctrl(ak, ak_len) ||
+        s3_slice_has_ctrl(sk, sk_len) ||
+        s3_slice_has_ctrl(st, st_len)) {
+        return -1;
+    }
+
     obj_copy_slice_to_cstr(host, host_len, cfg.host, sizeof(cfg.host));
     obj_copy_slice_to_cstr(host_hdr, host_hdr_len, cfg.host_hdr, sizeof(cfg.host_hdr));
     obj_copy_slice_to_cstr(base_path, base_path_len, cfg.base_path, sizeof(cfg.base_path));
@@ -2794,13 +2817,6 @@ int32_t s3_os_create_s3_client(
     obj_copy_slice_to_cstr(sk, sk_len, cfg.secret_key, sizeof(cfg.secret_key));
     obj_copy_slice_to_cstr(st, st_len, cfg.session_token, sizeof(cfg.session_token));
 
-    if (obj_str_has_ctrl(cfg.host, strlen(cfg.host)) ||
-        obj_str_has_ctrl(cfg.host_hdr, strlen(cfg.host_hdr)) ||
-        obj_str_has_ctrl(cfg.session_token, strlen(cfg.session_token))) {
-        obj_secure_zero(&cfg, sizeof(cfg));
-        return -1;
-    }
-
     int32_t rc = obj_http_create_client(&cfg, &g_s3_dialect, NULL, out_ops, out_ctx);
     obj_secure_zero(&cfg, sizeof(cfg));
     return rc;
@@ -2808,7 +2824,7 @@ int32_t s3_os_create_s3_client(
 
 #ifdef SQLITE_DISABLE_GCS
 int32_t s3_os_create_gcs_client(
-    int32_t is_https, int32_t port, int32_t force_curl,
+    int32_t is_https, int32_t port, int32_t force_curl, int32_t gcs_flags,
     const uint8_t *host, uint64_t host_len,
     const uint8_t *host_hdr, uint64_t host_hdr_len,
     const uint8_t *base_path, uint64_t base_path_len,
@@ -2823,7 +2839,7 @@ int32_t s3_os_create_gcs_client(
     const uint8_t *gcs_adc, uint64_t gcs_adc_len,
     const uint8_t *gcs_meta, uint64_t gcs_meta_len,
     uint64_t *out_ops, uint64_t *out_ctx) {
-    (void)is_https; (void)port; (void)force_curl;
+    (void)is_https; (void)port; (void)force_curl; (void)gcs_flags;
     (void)host; (void)host_len; (void)host_hdr; (void)host_hdr_len;
     (void)base_path; (void)base_path_len; (void)bucket; (void)bucket_len;
     (void)region; (void)region_len; (void)ak; (void)ak_len; (void)sk; (void)sk_len;

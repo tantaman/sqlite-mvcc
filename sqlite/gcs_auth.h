@@ -47,6 +47,8 @@ typedef struct GcsAuthConfig {
     char        adc_path[4096];
     char        metadata_host[256];
     int         has_hmac;
+    int         adc_is_explicit;  /* 1 if GOOGLE_APPLICATION_CREDENTIALS was explicitly set */
+    int         hmac_from_uri;    /* 1 if access_key/secret_key came from the gs:// URI */
 } GcsAuthConfig;
 
 typedef struct GcsAuthProvider GcsAuthProvider;

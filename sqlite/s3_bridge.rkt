@@ -56,7 +56,7 @@
             [st : (Ptr u8)] [st_len : u64]
             [out_ops : (Mut u64)] [out_ctx : (Mut u64)]) -> i32)
 (import-c (s3_os_create_gcs_client
-            [is_https : i32] [port : i32] [force_curl : i32]
+            [is_https : i32] [port : i32] [force_curl : i32] [gcs_flags : i32]
             [host : (Ptr u8)] [host_len : u64]
             [host_hdr : (Ptr u8)] [host_hdr_len : u64]
             [base_path : (Ptr u8)] [base_path_len : u64]
@@ -168,7 +168,7 @@
                          [(gds gdl) (bytes-slice gd)]
                          [(gms gml) (bytes-slice gm)])
                 (= (s3_os_create_gcs_client
-                     (field key is-https) (field key port) (field key force-curl)
+                     (field key is-https) (field key port) (field key force-curl) (field g gcs-flags)
                      (slice-as-ptr hs) hl
                      (slice-as-ptr hhs) hhl
                      (slice-as-ptr bps) bpl

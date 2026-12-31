@@ -170,12 +170,12 @@ static int gcs_dialect_prepare_inm(void *dialect_ctx,
     (void)dialect_ctx;
     *out_inm = NULL;
     if (!etag || etag_len == 0) return DB_OBJ_OK;
+    if (obj_str_has_ctrl(etag, (size_t)etag_len)) return DB_OBJ_ERR;
     char ebuf[OBJ_MAX_ETAG_LEN + 1];
     if (!gcs_extract_etag(etag, (size_t)etag_len, ebuf, sizeof(ebuf))) {
         return DB_OBJ_OK;
     }
     size_t elen = strlen(ebuf);
-    if (obj_str_has_ctrl(ebuf, elen)) return DB_OBJ_ERR;
     *out_inm = obj_strdup_n(ebuf, elen);
     return *out_inm ? DB_OBJ_OK : DB_OBJ_ERR;
 }
@@ -341,8 +341,12 @@ static const ObjHttpDialect g_gcs_dialect = {
  * 3. Bedrock FFI Entrypoint: `s3_os_create_gcs_client`
  * ========================================================================= */
 
+static int gcs_slice_has_ctrl(const uint8_t *s, uint64_t len) {
+    return (s && len > 0) ? obj_str_has_ctrl((const char *)s, (size_t)len) : 0;
+}
+
 int32_t s3_os_create_gcs_client(
-    int32_t is_https, int32_t port, int32_t force_curl,
+    int32_t is_https, int32_t port, int32_t force_curl, int32_t gcs_flags,
     const uint8_t *host, uint64_t host_len,
     const uint8_t *host_hdr, uint64_t host_hdr_len,
     const uint8_t *base_path, uint64_t base_path_len,
@@ -364,12 +368,30 @@ int32_t s3_os_create_gcs_client(
     cfg.port = (int)port;
     cfg.force_curl = (int)force_curl;
 
+    char auth_mode_str[64] = "";
     if (host_len >= sizeof(cfg.host) || host_hdr_len >= sizeof(cfg.host_hdr) ||
         base_path_len >= sizeof(cfg.base_path) || bucket_len >= sizeof(cfg.bucket) ||
         region_len >= sizeof(cfg.region) || ak_len >= sizeof(cfg.access_key) ||
-        sk_len >= sizeof(cfg.secret_key) || gcs_tok_len >= GCS_AUTH_MAX_TOKEN_LEN ||
-        gcs_tf_len >= 4096U || gcs_adc_len >= 4096U || gcs_meta_len >= 256U ||
-        gcs_proj_len >= 128U) {
+        sk_len >= sizeof(cfg.secret_key) || gcs_auth_len >= sizeof(auth_mode_str) ||
+        gcs_tok_len >= GCS_AUTH_MAX_TOKEN_LEN || gcs_tf_len >= 4096U ||
+        gcs_adc_len >= 4096U || gcs_meta_len >= 256U || gcs_proj_len >= 128U) {
+        return -1;
+    }
+
+    /* Validate raw slices (including embedded NUL / CRLF) before C-string copy. */
+    if (gcs_slice_has_ctrl(host, host_len) ||
+        gcs_slice_has_ctrl(host_hdr, host_hdr_len) ||
+        gcs_slice_has_ctrl(base_path, base_path_len) ||
+        gcs_slice_has_ctrl(bucket, bucket_len) ||
+        gcs_slice_has_ctrl(region, region_len) ||
+        gcs_slice_has_ctrl(ak, ak_len) ||
+        gcs_slice_has_ctrl(sk, sk_len) ||
+        gcs_slice_has_ctrl(gcs_auth, gcs_auth_len) ||
+        gcs_slice_has_ctrl(gcs_tok, gcs_tok_len) ||
+        gcs_slice_has_ctrl(gcs_tf, gcs_tf_len) ||
+        gcs_slice_has_ctrl(gcs_proj, gcs_proj_len) ||
+        gcs_slice_has_ctrl(gcs_adc, gcs_adc_len) ||
+        gcs_slice_has_ctrl(gcs_meta, gcs_meta_len)) {
         return -1;
     }
 
@@ -381,13 +403,6 @@ int32_t s3_os_create_gcs_client(
     obj_copy_slice_to_cstr(ak, ak_len, cfg.access_key, sizeof(cfg.access_key));
     obj_copy_slice_to_cstr(sk, sk_len, cfg.secret_key, sizeof(cfg.secret_key));
 
-    if (obj_str_has_ctrl(cfg.host, strlen(cfg.host)) ||
-        obj_str_has_ctrl(cfg.host_hdr, strlen(cfg.host_hdr))) {
-        obj_secure_zero(&cfg, sizeof(cfg));
-        return -1;
-    }
-
-    char auth_mode_str[64] = "";
     obj_copy_slice_to_cstr(gcs_auth, gcs_auth_len, auth_mode_str, sizeof(auth_mode_str));
 
     GcsAuthConfig gcfg;
@@ -401,13 +416,8 @@ int32_t s3_os_create_gcs_client(
     obj_copy_slice_to_cstr(gcs_adc, gcs_adc_len, gcfg.adc_path, sizeof(gcfg.adc_path));
     obj_copy_slice_to_cstr(gcs_meta, gcs_meta_len, gcfg.metadata_host, sizeof(gcfg.metadata_host));
     gcfg.has_hmac = (cfg.access_key[0] && cfg.secret_key[0]) ? 1 : 0;
-
-    if (obj_str_has_ctrl(gcfg.bearer_token, strlen(gcfg.bearer_token)) ||
-        obj_str_has_ctrl(gcfg.metadata_host, strlen(gcfg.metadata_host))) {
-        obj_secure_zero(&gcfg, sizeof(gcfg));
-        obj_secure_zero(&cfg, sizeof(cfg));
-        return -1;
-    }
+    gcfg.adc_is_explicit = (gcs_flags & 1) ? 1 : 0;
+    gcfg.hmac_from_uri   = (gcs_flags & 2) ? 1 : 0;
 
     GcsDialectCtx *gctx = (GcsDialectCtx *)calloc(1, sizeof(GcsDialectCtx));
     if (!gctx) {
@@ -416,12 +426,6 @@ int32_t s3_os_create_gcs_client(
         return -1;
     }
     obj_copy_slice_to_cstr(gcs_proj, gcs_proj_len, gctx->user_project, sizeof(gctx->user_project));
-    if (obj_str_has_ctrl(gctx->user_project, strlen(gctx->user_project))) {
-        obj_secure_zero(&gcfg, sizeof(gcfg));
-        obj_secure_zero(&cfg, sizeof(cfg));
-        gcs_dialect_destroy_ctx(gctx);
-        return -1;
-    }
 
     gctx->auth = gcs_auth_create(&gcfg);
     obj_secure_zero(&gcfg, sizeof(gcfg));
