@@ -41,6 +41,32 @@ static void on_term_signal(int sig) {
     }
 }
 
+static void redact_uri_for_log(const char *uri, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!uri) return;
+    const char *q = strchr(uri, '?');
+    size_t len = q ? (size_t)(q - uri) : strlen(uri);
+    const char *scheme = strstr(uri, "://");
+    if (scheme && (size_t)(scheme - uri) < len) {
+        const char *auth_start = scheme + 3;
+        const char *slash = memchr(auth_start, '/', len - (size_t)(auth_start - uri));
+        const char *auth_end = slash ? slash : (uri + len);
+        const char *at = memchr(auth_start, '@', (size_t)(auth_end - auth_start));
+        if (at) {
+            size_t prefix_len = (size_t)(auth_start - uri);
+            size_t tail_len = (size_t)((uri + len) - (at + 1));
+            int n = snprintf(out, cap, "%.*s%.*s",
+                             (int)prefix_len, uri, (int)tail_len, at + 1);
+            if (n < 0) out[0] = '\0';
+            return;
+        }
+    }
+    if (len >= cap) len = cap - 1;
+    memcpy(out, uri, len);
+    out[len] = '\0';
+}
+
 static void print_usage(FILE *fp, const char *prog) {
     fprintf(fp,
         "Usage: %s [options] [db-path-or-s3-uri]\n\n"
@@ -523,14 +549,18 @@ int main(int argc, char **argv) {
         }
         fprintf(stderr, " | workers=%u | mode=", cfg.num_workers);
         if (cfg.storage_mode == DAEMON_STORAGE_SINGLE_DB) {
-            fprintf(stderr, "db(%s, alias=%s)", cfg.single_db_uri,
+            char safe_uri[512];
+            redact_uri_for_log(cfg.single_db_uri, safe_uri, sizeof(safe_uri));
+            fprintf(stderr, "db(%s, alias=%s)", safe_uri,
                     cfg.single_db_alias[0] ? cfg.single_db_alias : "default");
         } else if (cfg.storage_mode == DAEMON_STORAGE_DATA_DIR) {
             fprintf(stderr, "data-dir(%s)", cfg.data_dir);
         } else {
+            char safe_uri[512];
+            redact_uri_for_log(cfg.s3_base_uri, safe_uri, sizeof(safe_uri));
             fprintf(stderr, "%s(%s)",
                     strncmp(cfg.s3_base_uri, "gs://", 5) == 0 ? "gcs" : "s3",
-                    cfg.s3_base_uri);
+                    safe_uri);
         }
         fprintf(stderr, " | auth=%s | idle_tx=%" PRIu64 "ms | stmt_timeout=%" PRIu64 "ms",
                 auth_on ? "bearer" : "open-dev", cfg.idle_tx_ms, cfg.stmt_timeout_ms);

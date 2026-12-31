@@ -60,14 +60,16 @@ sqlite3_open(
 - **Authentication resolution (`auth=auto`):**
   1. Explicit Bearer token (`bearer_token=...` / `GCS_ACCESS_TOKEN` / `GOOGLE_OAUTH_ACCESS_TOKEN`)
   2. Rotating token file (`token_file=...` / `GCS_TOKEN_FILE`) — ideal for downscoped IAM Credential Access Boundary sidecars
-  3. Application Default Credentials (`GOOGLE_APPLICATION_CREDENTIALS` or `~/.config/gcloud/application_default_credentials.json`), supporting both `authorized_user` (`refresh_token`) and `service_account` (RS256 JWT via `dlopen(libcrypto)`)
-  4. GCE / Cloud Run / GKE metadata server (`GCE_METADATA_HOST` or `metadata.google.internal` with `Metadata-Flavor: Google`)
-  5. Optional GCS HMAC `GOOG4-HMAC-SHA256` fallback (`GCS_HMAC_KEY_ID` + `GCS_HMAC_SECRET`, `region=auto`, zero `x-amz-*` headers)
-  6. `auth=none` for public buckets or local emulators
+  3. Explicit Application Default Credentials (`GOOGLE_APPLICATION_CREDENTIALS`, fails fast if unreadable/invalid), supporting both `authorized_user` (`refresh_token`) and `service_account` (RS256 JWT via `dlopen(libcrypto)`)
+  4. Explicit URI HMAC keys (`access_key=...&secret_key=...`) using `GOOG4-HMAC-SHA256`
+  5. Ambient gcloud ADC (`~/.config/gcloud/application_default_credentials.json`)
+  6. GCE / Cloud Run / GKE metadata server (`GCE_METADATA_HOST` or `metadata.google.internal` with `Metadata-Flavor: Google`)
+  7. Optional env GCS HMAC `GOOG4-HMAC-SHA256` fallback (`GCS_HMAC_KEY_ID` + `GCS_HMAC_SECRET`, `region=auto`, zero `x-amz-*` headers)
+  8. `auth=none` for public buckets or local emulators
   OAuth2 refreshes run on a dedicated background helper thread (never blocking I/O reactors), proactively refresh 5 minutes before expiry, and coalesce concurrent HTTP `401` retries into a single refresh.
 - **Compile-time toggle:** GCS support (`gcs_backend.c` + `gcs_auth.c`) is compiled in by default (`ENABLE_GCS=1`). Pass `ENABLE_GCS=0` (e.g., `make clean && make ENABLE_GCS=0 lib cli daemon`) to omit GCS object files and link a minimal S3-only build where `gs://` URIs fail cleanly at open time.
 - **GCS 1-write/sec per-object tuning:** GCS throttles sustained >1 write/s per object name (`meta/head`) with HTTP `429`. Native `gs://` automatically retries `408`/`429`/`5xx` with full-jitter exponential backoff (base 50 ms, cap 5 s, up to 6 retries, honoring `Retry-After`). If a conditional write gets a `408` or `5xx` and its retry then gets `412`, the first attempt may have been stored: `COMMIT` returns `SQLITE_IOERR`, the outcome is unknown, and its segments are kept. For **single-writer** workloads (e.g., per-user containers), set `flush_ms=250`–`1000&flush_max_commits=256`; for **multi-writer** workloads, set `linger_ms=100` to batch commits smoothly under GCS's rate limit.
-- **Local emulator testing (`fake-gcs-server`):** Point `STORAGE_EMULATOR_HOST=127.0.0.1:4443` (or `endpoint=http://127.0.0.1:4443&auth=none`) at any local GCS XML API emulator:
+- **Local emulator testing (`fake-gcs-server`):** Point `STORAGE_EMULATOR_HOST=127.0.0.1:4443` with `?auth=none` (unless ADC/credentials are configured), or pass `endpoint=http://127.0.0.1:4443&auth=none`:
   ```sh
   ./bin/sqlite-mvcc "gs://my-bucket/dev?endpoint=http://127.0.0.1:4443&auth=none"
   ```

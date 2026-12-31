@@ -747,10 +747,13 @@
         (var [gcs-proj : Bytes (with-view ([b pu -> user-project]) (bytes-clone b))])
         (var [gcs-adc  : Bytes (bytes-empty)])
         (var [gcs-meta : Bytes (bytes-empty)])
+        (var [gcs-flags : i32 0])
         (var [force-curl : i32 0])
 
         (if (!= is-gcs 0)
             (begin
+              (when (and (> (bytes-len ak) 0) (> (bytes-len sk) 0))
+                (set! gcs-flags (bitor gcs-flags 2)))
               ;; GCS endpoint: URI > GCS_ENDPOINT_URL > STORAGE_EMULATOR_HOST (prepend http:// if bare)
               (getenv-if-empty! endpoint (bytes-lit "GCS_ENDPOINT_URL"))
               (when (= (bytes-len endpoint) 0)
@@ -784,12 +787,14 @@
                   (getenv-if-empty! ak (bytes-lit "AWS_ACCESS_KEY_ID"))
                   (getenv-if-empty! sk (bytes-lit "AWS_SECRET_ACCESS_KEY"))))
               (getenv-if-empty! gcs-adc (bytes-lit "GOOGLE_APPLICATION_CREDENTIALS"))
-              (when (= (bytes-len gcs-adc) 0)
-                (var [home : Bytes (bytes-empty)])
-                (getenv-if-empty! home (bytes-lit "HOME"))
-                (when (> (bytes-len home) 0)
-                  (bytes-append! gcs-adc home)
-                  (bytes-append-lit! gcs-adc "/.config/gcloud/application_default_credentials.json")))
+              (if (> (bytes-len gcs-adc) 0)
+                  (set! gcs-flags (bitor gcs-flags 1))
+                  (begin
+                    (var [home : Bytes (bytes-empty)])
+                    (getenv-if-empty! home (bytes-lit "HOME"))
+                    (when (> (bytes-len home) 0)
+                      (bytes-append! gcs-adc home)
+                      (bytes-append-lit! gcs-adc "/.config/gcloud/application_default_credentials.json"))))
               (getenv-if-empty! gcs-meta (bytes-lit "GCE_METADATA_HOST"))
               (var [fc : Bytes (bytes-empty)])
               (getenv-if-empty! fc (bytes-lit "KVIST_GCS_FORCE_CURL"))
@@ -865,7 +870,7 @@
                                      host host-hdr base-path
                                      (with-view ([b pu -> bucket]) (bytes-clone b))
                                      region ak sk st
-                                     (GcsClientOpts gcs-auth gcs-tok gcs-tf gcs-proj gcs-adc gcs-meta))])
+                                     (GcsClientOpts gcs-auth gcs-tok gcs-tf gcs-proj gcs-adc gcs-meta gcs-flags))])
               (var [iops : u64 0])
               (var [ictx : u64 0])
               (let ([shared-id (s3-shared-client-open! ckey iops ictx)])

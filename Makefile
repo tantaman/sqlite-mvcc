@@ -71,11 +71,17 @@ S3_STORE_OBJ    := $(BUILD_DIR)/s3_store.o
 GCS_AUTH_OBJ    := $(BUILD_DIR)/gcs_auth.o
 GCS_BACKEND_OBJ := $(BUILD_DIR)/gcs_backend.o
 ifeq ($(ENABLE_GCS),1)
-  GCS_OBJS       := $(GCS_AUTH_OBJ) $(GCS_BACKEND_OBJ)
-  S3_STORE_FLAGS :=
+  GCS_OBJS        := $(GCS_AUTH_OBJ) $(GCS_BACKEND_OBJ)
+  S3_STORE_FLAGS  :=
+  TSAN_GCS_TESTS  := $(BUILD_DIR)/test_gcs_backend_tsan
+  ASAN_GCS_TESTS  := $(BUILD_DIR)/test_gcs_backend_asan
+  UBSAN_GCS_TESTS := $(BUILD_DIR)/test_gcs_backend_ubsan
 else
-  GCS_OBJS       :=
-  S3_STORE_FLAGS := -DSQLITE_DISABLE_GCS
+  GCS_OBJS        :=
+  S3_STORE_FLAGS  := -DSQLITE_DISABLE_GCS
+  TSAN_GCS_TESTS  :=
+  ASAN_GCS_TESTS  :=
+  UBSAN_GCS_TESTS :=
 endif
 S3_RT_SRCS   := sqlite/s3/s3-crypto.rkt sqlite/s3/s3-http.rkt sqlite/s3/s3-cache.rkt \
                 sqlite/s3/s3-mem.rkt sqlite/s3/s3-registry.rkt sqlite/s3/s3-runtime.rkt \
@@ -643,8 +649,13 @@ test-s3: $(STATIC_LIB) tests/test_s3_backend.c tests/s3_server.h | $(BUILD_DIR)
 $(BUILD_DIR)/test_gcs_backend: $(STATIC_LIB) tests/test_gcs_backend.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) tests/test_gcs_backend.c $(STATIC_LIB) $(LDFLAGS) -o $@
 
+ifeq ($(ENABLE_GCS),1)
 test-gcs: $(BUILD_DIR)/test_gcs_backend
 	./$(BUILD_DIR)/test_gcs_backend
+else
+test-gcs:
+	@echo "Skipping test-gcs (ENABLE_GCS=$(ENABLE_GCS))"
+endif
 
 test-time-slice: $(STATIC_LIB) tests/test_time_slice.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) tests/test_time_slice.c $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_time_slice
@@ -906,7 +917,7 @@ $(BUILD_DIR)/test_daemon_raft_tsan: $(TSAN_DIR)/daemon_core_br.o $(DAEMON_CORE_B
 $(BUILD_DIR)/test_replication_tsan: $(TSAN_STATIC_LIB) tests/test_replication.c | $(BUILD_DIR)
 	$(CC) $(TSAN_CFLAGS) tests/test_replication.c $(TSAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_replication_tsan
 
-tsan: $(TSAN_STATIC_LIB) $(BUILD_DIR)/bench_mvcc_tsan $(BUILD_DIR)/test_s3_backend_tsan $(BUILD_DIR)/test_gcs_backend_tsan $(BUILD_DIR)/test_time_slice_tsan $(BUILD_DIR)/test_branching_tsan $(BUILD_DIR)/fuzz_concurrent_tsan $(BUILD_DIR)/fuzz_object_tsan $(BUILD_DIR)/test_correctness_fixes_tsan $(BUILD_DIR)/test_alter_and_types_tsan $(BUILD_DIR)/test_daemon_server_tsan $(BUILD_DIR)/test_replication_tsan
+tsan: $(TSAN_STATIC_LIB) $(BUILD_DIR)/bench_mvcc_tsan $(BUILD_DIR)/test_s3_backend_tsan $(TSAN_GCS_TESTS) $(BUILD_DIR)/test_time_slice_tsan $(BUILD_DIR)/test_branching_tsan $(BUILD_DIR)/fuzz_concurrent_tsan $(BUILD_DIR)/fuzz_object_tsan $(BUILD_DIR)/test_correctness_fixes_tsan $(BUILD_DIR)/test_alter_and_types_tsan $(BUILD_DIR)/test_daemon_server_tsan $(BUILD_DIR)/test_replication_tsan
 
 # AddressSanitizer static library (`build/asan/libsqlite_mvcc.a`)
 $(ASAN_CORE_OBJ): $(BEDROCK_SRCS) | $(ASAN_DIR)
@@ -1036,7 +1047,7 @@ asan: $(ASAN_STATIC_LIB) $(BUILD_DIR)/fuzz_diff_asan $(BUILD_DIR)/fuzz_concurren
       $(BUILD_DIR)/test_safe_sql_asan $(BUILD_DIR)/test_safe_aggregate_asan $(BUILD_DIR)/test_safe_writes_asan \
       $(BUILD_DIR)/test_production_asan $(BUILD_DIR)/test_volcano_asan $(BUILD_DIR)/test_crash_torture_asan \
       $(BUILD_DIR)/test_read_paths_asan $(BUILD_DIR)/test_write_paths_asan $(BUILD_DIR)/test_integrity_asan \
-      $(BUILD_DIR)/test_s3_backend_asan $(BUILD_DIR)/test_gcs_backend_asan $(BUILD_DIR)/test_time_slice_asan $(BUILD_DIR)/test_branching_asan $(BUILD_DIR)/test_correctness_fixes_asan $(BUILD_DIR)/test_alter_and_types_asan $(BUILD_DIR)/test_daemon_server_asan $(BUILD_DIR)/fuzz_daemon_proto_asan $(BUILD_DIR)/test_replication_asan
+      $(BUILD_DIR)/test_s3_backend_asan $(ASAN_GCS_TESTS) $(BUILD_DIR)/test_time_slice_asan $(BUILD_DIR)/test_branching_asan $(BUILD_DIR)/test_correctness_fixes_asan $(BUILD_DIR)/test_alter_and_types_asan $(BUILD_DIR)/test_daemon_server_asan $(BUILD_DIR)/fuzz_daemon_proto_asan $(BUILD_DIR)/test_replication_asan
 
 # UndefinedBehaviorSanitizer static library (`build/ubsan/libsqlite_mvcc.a`)
 $(UBSAN_CORE_OBJ): $(BEDROCK_SRCS) | $(UBSAN_DIR)
@@ -1115,7 +1126,7 @@ $(BUILD_DIR)/test_daemon_server_ubsan: $(UBSAN_DIR)/daemon_core_br.o $(DAEMON_CO
 $(BUILD_DIR)/fuzz_daemon_proto_ubsan: $(UBSAN_DIR)/daemon_proto.o $(DAEMON_PROTO_HDR) $(UBSAN_STATIC_LIB) tests/fuzz_daemon_proto.c | $(BUILD_DIR)
 	$(CC) $(UBSAN_CFLAGS) -DFUZZ_STANDALONE tests/fuzz_daemon_proto.c $(UBSAN_DIR)/daemon_proto.o $(UBSAN_STATIC_LIB) $(LDFLAGS) -o $@
 
-ubsan: $(UBSAN_STATIC_LIB) $(BUILD_DIR)/test_s3_backend_ubsan $(BUILD_DIR)/test_gcs_backend_ubsan $(BUILD_DIR)/test_branching_ubsan $(BUILD_DIR)/test_replication_ubsan \
+ubsan: $(UBSAN_STATIC_LIB) $(BUILD_DIR)/test_s3_backend_ubsan $(UBSAN_GCS_TESTS) $(BUILD_DIR)/test_branching_ubsan $(BUILD_DIR)/test_replication_ubsan \
        $(BUILD_DIR)/test_correctness_fixes_ubsan $(BUILD_DIR)/test_alter_and_types_ubsan $(BUILD_DIR)/fuzz_object_ubsan $(BUILD_DIR)/fuzz_libfuzzer_ubsan \
        $(BUILD_DIR)/test_daemon_server_ubsan $(BUILD_DIR)/fuzz_daemon_proto_ubsan
 

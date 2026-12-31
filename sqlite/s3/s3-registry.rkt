@@ -89,7 +89,8 @@
   [token-file   : Bytes]
   [user-project : Bytes]
   [adc-path     : Bytes]
-  [meta-host    : Bytes])
+  [meta-host    : Bytes]
+  [gcs-flags    : i32])
 
 (define-struct S3ClientKey #:layout c #:derive (eq)
   [is-https      : i32]
