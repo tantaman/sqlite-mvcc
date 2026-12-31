@@ -11,7 +11,7 @@
     (from "s3-crypto.rkt"
       S3Sha256Ctx s3-sha256-ctx-new s3-sha256-update! s3-sha256-final-into! s3-sha256-bytes
       s3-hex-val s3-hex-lower-slice s3-hex-lower-bytes s3-hmac-sha256-bytes
-      s3-build-canonical-uri-bytes s3-sigv4-sign-into!)
+      s3-build-canonical-uri-bytes s3-sigv4-sign-into! s3-goog4-sign-into!)
     (from "s3-http.rkt"
       URI_SCHEME_S3 URI_SCHEME_MEM URI_SCHEME_GCS
       (opaque S3HttpRespParser) s3-http-resp-new s3-http-resp-reset! s3-http-resp-feed!
@@ -48,7 +48,7 @@
   (entry "s3-crypto.rkt"
     S3Sha256Ctx s3-sha256-ctx-new s3-sha256-update! s3-sha256-final-into! s3-sha256-bytes
     s3-hex-val s3-hex-lower-slice s3-hex-lower-bytes s3-hmac-sha256-bytes
-    s3-build-canonical-uri-bytes s3-sigv4-sign-into!)
+    s3-build-canonical-uri-bytes s3-sigv4-sign-into! s3-goog4-sign-into!)
   (entry "s3-http.rkt"
     URI_SCHEME_S3 URI_SCHEME_MEM URI_SCHEME_GCS
     (opaque S3HttpRespParser) s3-http-resp-new s3-http-resp-reset! s3-http-resp-feed!
@@ -64,7 +64,7 @@
     s3-mem-get-stats s3-mem-submit-get-range! s3-mem-submit-get-head! s3-mem-submit-put!
     s3-mem-submit-put-cas! s3-mem-submit-delete! s3-mem-timer-loop! s3-mem-registry-shutdown!)
   (entry "s3-registry.rkt"
-    REQ_BARRIER S3ClientKey S3CreateBackendClient S3DestroyBackendClient ReqInvokeWake
+    REQ_BARRIER GcsClientOpts S3ClientKey S3CreateBackendClient S3DestroyBackendClient ReqInvokeWake
     TimerMonoNs TimerSpawnThread TimerJoinThread s3-shared-client-count s3-req-release!
     s3-req-register-waiter! s3-req-wait-blocking! s3-req-is-ready s3-req-peek-len!
     s3-req-barrier-create! s3-req-barrier-complete! s3-req-finish-op! s3-req-copy-window!

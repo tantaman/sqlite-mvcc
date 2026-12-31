@@ -415,7 +415,7 @@ int main(int argc, char **argv) {
     }
 
     if (storage_specified > 1) {
-        fprintf(stderr, "Error: specify only one of --db, --data-dir, or --s3\n");
+        fprintf(stderr, "Error: specify only one of --db, --data-dir, or --s3/--gcs\n");
         return 2;
     }
     if (storage_specified == 0) {

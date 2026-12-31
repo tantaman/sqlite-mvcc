@@ -818,7 +818,7 @@
               (when (= (field ep ok) 0) (return (sext i64 S3_OBJ_ERR)))
               (set! is-https (field ep is-https))
               (set! port (field ep port))
-              (set! path-style (if ps-set ps-val 1))
+              (set! path-style (if (!= is-gcs 0) 1 (if ps-set ps-val 1)))
               (with-view ([eh ep -> host] [eb ep -> base-path])
                 (set! host (bytes-clone eh))
                 (set! base-path (bytes-clone eb))))
@@ -861,11 +861,11 @@
               (bytes-push! scope 47)
               (bytes-append! scope pfx))
 
-            (let ([ckey (S3ClientKey is-https path-style port is-gcs force-curl
+            (let ([ckey (S3ClientKey is-https path-style port (field pu scheme) force-curl
                                      host host-hdr base-path
                                      (with-view ([b pu -> bucket]) (bytes-clone b))
                                      region ak sk st
-                                     gcs-auth gcs-tok gcs-tf gcs-proj gcs-adc gcs-meta)])
+                                     (GcsClientOpts gcs-auth gcs-tok gcs-tf gcs-proj gcs-adc gcs-meta))])
               (var [iops : u64 0])
               (var [ictx : u64 0])
               (let ([shared-id (s3-shared-client-open! ckey iops ictx)])

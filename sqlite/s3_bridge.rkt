@@ -44,9 +44,8 @@
 (import-c (s3_os_invoke_wake_cb [cb_fn : u64] [cb_ctx : u64] [req_id : u64] [status : i64]) -> Unit)
 (import-c (s3_os_spawn_obj_timer) -> u64)
 
-(import-c (s3_os_create_backend_client
+(import-c (s3_os_create_s3_client
             [is_https : i32] [path_style : i32] [port : i32]
-            [is_gcs : i32] [force_curl : i32]
             [host : (Ptr u8)] [host_len : u64]
             [host_hdr : (Ptr u8)] [host_hdr_len : u64]
             [base_path : (Ptr u8)] [base_path_len : u64]
@@ -55,6 +54,16 @@
             [ak : (Ptr u8)] [ak_len : u64]
             [sk : (Ptr u8)] [sk_len : u64]
             [st : (Ptr u8)] [st_len : u64]
+            [out_ops : (Mut u64)] [out_ctx : (Mut u64)]) -> i32)
+(import-c (s3_os_create_gcs_client
+            [is_https : i32] [port : i32] [force_curl : i32]
+            [host : (Ptr u8)] [host_len : u64]
+            [host_hdr : (Ptr u8)] [host_hdr_len : u64]
+            [base_path : (Ptr u8)] [base_path_len : u64]
+            [bucket : (Ptr u8)] [bucket_len : u64]
+            [region : (Ptr u8)] [region_len : u64]
+            [ak : (Ptr u8)] [ak_len : u64]
+            [sk : (Ptr u8)] [sk_len : u64]
             [gcs_auth : (Ptr u8)] [gcs_auth_len : u64]
             [gcs_tok : (Ptr u8)] [gcs_tok_len : u64]
             [gcs_tf : (Ptr u8)] [gcs_tf_len : u64]
@@ -135,13 +144,7 @@
                 [rg key -> region]
                 [ak key -> access-key]
                 [sk key -> secret-key]
-                [st key -> session-token]
-                [ga key -> gcs-auth-mode]
-                [gt key -> gcs-bearer-token]
-                [gf key -> gcs-token-file]
-                [gp key -> gcs-user-project]
-                [gd key -> gcs-adc-path]
-                [gm key -> gcs-meta-host])
+                [st key -> session-token])
       (let-view ([(hs hl)   (bytes-slice h)]
                  [(hhs hhl) (bytes-slice hh)]
                  [(bps bpl) (bytes-slice bp)]
@@ -149,39 +152,57 @@
                  [(rgs rgl) (bytes-slice rg)]
                  [(aks akl) (bytes-slice ak)]
                  [(sks skl) (bytes-slice sk)]
-                 [(sts stl) (bytes-slice st)]
-                 [(gas gal) (bytes-slice ga)]
-                 [(gts gtl) (bytes-slice gt)]
-                 [(gfs gfl) (bytes-slice gf)]
-                 [(gps gpl) (bytes-slice gp)]
-                 [(gds gdl) (bytes-slice gd)]
-                 [(gms gml) (bytes-slice gm)])
-        (= (s3_os_create_backend_client
-             (field key is-https) (field key path-style) (field key port)
-             (field key is-gcs) (field key force-curl)
-             (slice-as-ptr hs) hl
-             (slice-as-ptr hhs) hhl
-             (slice-as-ptr bps) bpl
-             (slice-as-ptr bks) bkl
-             (slice-as-ptr rgs) rgl
-             (slice-as-ptr aks) akl
-             (slice-as-ptr sks) skl
-             (slice-as-ptr sts) stl
-             (slice-as-ptr gas) gal
-             (slice-as-ptr gts) gtl
-             (slice-as-ptr gfs) gfl
-             (slice-as-ptr gps) gpl
-             (slice-as-ptr gds) gdl
-             (slice-as-ptr gms) gml
-             out-ops out-ctx)
-           0)))))
+                 [(sts stl) (bytes-slice st)])
+        (if (= (field key scheme) URI_SCHEME_GCS)
+            (with-view ([g  key -> gcs]
+                        [ga g -> auth-mode]
+                        [gt g -> bearer-token]
+                        [gf g -> token-file]
+                        [gp g -> user-project]
+                        [gd g -> adc-path]
+                        [gm g -> meta-host])
+              (let-view ([(gas gal) (bytes-slice ga)]
+                         [(gts gtl) (bytes-slice gt)]
+                         [(gfs gfl) (bytes-slice gf)]
+                         [(gps gpl) (bytes-slice gp)]
+                         [(gds gdl) (bytes-slice gd)]
+                         [(gms gml) (bytes-slice gm)])
+                (= (s3_os_create_gcs_client
+                     (field key is-https) (field key port) (field key force-curl)
+                     (slice-as-ptr hs) hl
+                     (slice-as-ptr hhs) hhl
+                     (slice-as-ptr bps) bpl
+                     (slice-as-ptr bks) bkl
+                     (slice-as-ptr rgs) rgl
+                     (slice-as-ptr aks) akl
+                     (slice-as-ptr sks) skl
+                     (slice-as-ptr gas) gal
+                     (slice-as-ptr gts) gtl
+                     (slice-as-ptr gfs) gfl
+                     (slice-as-ptr gps) gpl
+                     (slice-as-ptr gds) gdl
+                     (slice-as-ptr gms) gml
+                     out-ops out-ctx)
+                   0)))
+            (= (s3_os_create_s3_client
+                 (field key is-https) (field key path-style) (field key port)
+                 (slice-as-ptr hs) hl
+                 (slice-as-ptr hhs) hhl
+                 (slice-as-ptr bps) bpl
+                 (slice-as-ptr bks) bkl
+                 (slice-as-ptr rgs) rgl
+                 (slice-as-ptr aks) akl
+                 (slice-as-ptr sks) skl
+                 (slice-as-ptr sts) stl
+                 out-ops out-ctx)
+               0))))))
 
 (define-fn (br-getenv! [name : (Ref (Slice u8 nlen))] [nlen : u64] [out : (Mut Bytes)]) -> bool
-  (var [buf : (Array u8 2048) (array-repeat (trunc u8 0) 2048)])
+  (var [buf : (Array u8 4096) (array-repeat (trunc u8 0) 4096)])
   (let ([got (unsafe
                (let-view #:mut ([bs (array-slice buf)])
-                 (s3_os_getenv (slice-as-ptr name) nlen (slice-as-ptr bs) 2048)))])
-    (if (and (> got 0) (<= got 2048))
+                 (s3_os_getenv (slice-as-ptr name) nlen (slice-as-ptr bs) 4096)))])
+    (if (and (> got 0) (<= got 4096))
         (begin
           (let-view ([bs (array-slice buf)])
             (let-view ([sub (sub-slice bs 0 got)])
@@ -269,6 +290,28 @@
     region rlen access_key aklen secret_key sklen session_token stlen
     range_hdr rglen if_match imlen if_none_match inmlen body blen
     amz_date dlen out_payload_hex phcap out_auth acap))
+
+(export-c (bedrock_gcs_goog4_sign
+            [method          : (Ref (Slice u8 mlen))]   [mlen   : u64]
+            [canonical_uri   : (Ref (Slice u8 ulen))]   [ulen   : u64]
+            [canonical_query : (Ref (Slice u8 qlen))]   [qlen   : u64]
+            [host_hdr        : (Ref (Slice u8 hlen))]   [hlen   : u64]
+            [region          : (Ref (Slice u8 rlen))]   [rlen   : u64]
+            [access_key      : (Ref (Slice u8 aklen))]  [aklen  : u64]
+            [secret_key      : (Ref (Slice u8 sklen))]  [sklen  : u64]
+            [range_hdr       : (Ref (Slice u8 rglen))]  [rglen  : u64]
+            [if_none_match   : (Ref (Slice u8 inmlen))] [inmlen : u64]
+            [goog_gen_match  : (Ref (Slice u8 gmlen))]  [gmlen  : u64]
+            [goog_user_proj  : (Ref (Slice u8 uplen))]  [uplen  : u64]
+            [body            : (Ref (Slice u8 blen))]   [blen   : u64]
+            [goog_date       : (Ref (Slice u8 dlen))]   [dlen   : u64]
+            [out_payload_hex : (Mut (Slice u8 phcap))]  [phcap  : u64]
+            [out_auth        : (Mut (Slice u8 acap))]   [acap   : u64]) -> i32
+  (s3-goog4-sign-into!
+    method mlen canonical_uri ulen canonical_query qlen host_hdr hlen
+    region rlen access_key aklen secret_key sklen
+    range_hdr rglen if_none_match inmlen goog_gen_match gmlen goog_user_proj uplen
+    body blen goog_date dlen out_payload_hex phcap out_auth acap))
 
 (export-c (bedrock_s3_http_resp_new) -> (Box S3HttpRespParser)
   (box-new (s3-http-resp-new)))

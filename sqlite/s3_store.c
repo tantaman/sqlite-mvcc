@@ -35,11 +35,9 @@
 #endif
 
 #include "s3_store.h"
-#include "gcs_auth.h"
+#include "obj_http_internal.h"
 
 /* Verified 0-unsafe Bedrock S3 runtime exports (`sqlite/s3_bridge.rkt` -> `s3_runtime.o`). */
-typedef struct S3HttpRespParser S3HttpRespParser;
-
 extern int32_t bedrock_s3_canonical_uri(
     const uint8_t *base_path, uint64_t bplen,
     const uint8_t *bucket,    uint64_t bklen,
@@ -64,22 +62,6 @@ extern int32_t bedrock_s3_sigv4_sign(
     const uint8_t *amz_date,        uint64_t dlen,
     uint8_t *out_payload_hex,       uint64_t phcap,
     uint8_t *out_auth,              uint64_t acap);
-
-extern S3HttpRespParser *bedrock_s3_http_resp_new(void);
-extern void     bedrock_s3_http_resp_free(S3HttpRespParser *p);
-extern void     bedrock_s3_http_resp_reset(S3HttpRespParser *p);
-extern int32_t  bedrock_s3_http_resp_feed(S3HttpRespParser *p, const uint8_t *data, uint64_t len);
-extern int64_t  bedrock_s3_http_resp_status(const S3HttpRespParser *p);
-extern int32_t  bedrock_s3_http_resp_conn_close(const S3HttpRespParser *p);
-extern uint64_t bedrock_s3_http_resp_body_len(const S3HttpRespParser *p);
-extern uint64_t bedrock_s3_http_resp_copy_body(const S3HttpRespParser *p, uint8_t *dst, uint64_t cap);
-extern uint64_t bedrock_s3_http_resp_etag_len(const S3HttpRespParser *p);
-extern uint64_t bedrock_s3_http_resp_copy_etag(const S3HttpRespParser *p, uint8_t *dst, uint64_t cap);
-extern uint64_t bedrock_s3_http_resp_goog_gen_len(const S3HttpRespParser *p);
-extern uint64_t bedrock_s3_http_resp_copy_goog_gen(const S3HttpRespParser *p, uint8_t *dst, uint64_t cap);
-extern int32_t  bedrock_s3_http_resp_is_pristine(const S3HttpRespParser *p);
-extern int32_t  bedrock_s3_http_resp_eof_complete(const S3HttpRespParser *p);
-extern uint64_t bedrock_s3_http_resp_retry_after_ms(const S3HttpRespParser *p);
 
 /* Bedrock S3 runtime bridge entrypoints (`sqlite/s3_bridge.rkt`) */
 extern int32_t s3_br_mem_get_range(void *mem_ctx, const uint8_t *key, uint64_t klen,
@@ -127,22 +109,81 @@ extern void    s3_br_obj_req_complete(uint64_t req_id, int32_t status,
 #endif
 
 /* =========================================================================
- * Constants
+ * 1. Portable Time, Condvar, String, Buffer, Security & Filesystem Helpers
  * ========================================================================= */
 
-#define OBJ_MAX_ETAG_LEN              255U
+void obj_secure_zero(void *ptr, size_t len) {
+    if (!ptr || len == 0) return;
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len--) {
+        *p++ = 0;
+    }
+}
 
-#define HTTP_MAX_CONNS                64U
-#define HTTP_IDLE_TIMEOUT_NS          (30ULL * 1000000000ULL)
-#define HTTP_REQ_TIMEOUT_NS           (60ULL * 1000000000ULL)
-#define HTTP_THROTTLE_MAX_RETRIES     6U
-#define HTTP_THROTTLE_BASE_MS         50ULL
-#define HTTP_THROTTLE_MAX_MS          2000ULL
-#define HTTP_THROTTLE_RETRY_AFTER_CAP 5000ULL
+int obj_str_has_ctrl(const char *s, size_t len) {
+    if (!s) return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20U || c == 0x7FU) return 1;
+    }
+    return 0;
+}
 
-/* =========================================================================
- * 1. Portable Time, Condvar, String, Buffer & Filesystem Helpers
- * ========================================================================= */
+char *obj_strdup_n(const char *s, size_t n) {
+    char *out = (char *)malloc(n + 1);
+    if (!out) return NULL;
+    if (n > 0 && s) memcpy(out, s, n);
+    out[n] = '\0';
+    return out;
+}
+
+void obj_copy_slice_to_cstr(const uint8_t *src, uint64_t slen, char *dst, size_t dcap) {
+    if (dcap == 0) return;
+    if (!src || slen == 0) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t n = (size_t)slen < dcap - 1 ? (size_t)slen : dcap - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+uint64_t obj_rng_next(uint64_t *state) {
+    uint64_t z = (*state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+static uint64_t obj_apply_retry_after(uint64_t delay_ms, uint64_t retry_after_ms, uint64_t *rng_state) {
+    if (retry_after_ms > 0ULL) {
+        uint64_t ra = retry_after_ms > HTTP_THROTTLE_RETRY_AFTER_CAP
+                      ? HTTP_THROTTLE_RETRY_AFTER_CAP : retry_after_ms;
+        uint64_t ra_jitter = obj_rng_next(rng_state) % (HTTP_THROTTLE_BASE_MS + 1ULL);
+        uint64_t ra_total = ra + ra_jitter;
+        if (ra_total > HTTP_THROTTLE_RETRY_AFTER_CAP) ra_total = HTTP_THROTTLE_RETRY_AFTER_CAP;
+        if (ra_total > delay_ms) delay_ms = ra_total;
+    }
+    return delay_ms;
+}
+
+uint64_t obj_backoff_equal_jitter(uint32_t attempt, uint64_t retry_after_ms, uint64_t *rng_state) {
+    uint32_t shift = attempt < 16U ? attempt : 16U;
+    uint64_t cap = HTTP_THROTTLE_BASE_MS << shift;
+    if (cap > HTTP_THROTTLE_MAX_MS) cap = HTTP_THROTTLE_MAX_MS;
+    uint64_t half = cap >> 1;
+    uint64_t span = cap - half;
+    uint64_t jitter = span > 0ULL ? (obj_rng_next(rng_state) % (span + 1ULL)) : 0ULL;
+    return obj_apply_retry_after(half + jitter, retry_after_ms, rng_state);
+}
+
+uint64_t obj_backoff_full_jitter(uint32_t attempt, uint64_t retry_after_ms, uint64_t *rng_state) {
+    uint32_t shift = attempt < 16U ? attempt : 16U;
+    uint64_t cap = HTTP_THROTTLE_BASE_MS << shift;
+    if (cap > HTTP_THROTTLE_RETRY_AFTER_CAP) cap = HTTP_THROTTLE_RETRY_AFTER_CAP;
+    uint64_t delay_ms = cap > 0ULL ? (1ULL + (obj_rng_next(rng_state) % cap)) : 1ULL;
+    return obj_apply_retry_after(delay_ms, retry_after_ms, rng_state);
+}
 
 static uint64_t s3_mono_ns(void) {
     struct timespec ts;
@@ -197,11 +238,7 @@ static int s3_strncasecmp(const char *a, const char *b, size_t n) {
 }
 
 static char *s3_strdup_n(const char *s, size_t n) {
-    char *out = (char *)malloc(n + 1);
-    if (!out) return NULL;
-    if (n > 0 && s) memcpy(out, s, n);
-    out[n] = '\0';
-    return out;
+    return obj_strdup_n(s, n);
 }
 
 /* Dynamic byte buffer (for HTTP/1.1 & libcurl transport clients) */
@@ -428,91 +465,10 @@ static const db_object_store_ops g_mem_store_ops = {
 };
 
 /* =========================================================================
- * 4. Shared S3 Endpoint Configuration & Request Builder
+ * 4. Shared Canonical URI Builder & Native S3 Dialect (`g_s3_dialect`)
  * ========================================================================= */
 
-typedef struct S3EndpointCfg {
-    int  is_https;
-    int  path_style;
-    int  port;
-    int  is_gcs;
-    int  force_curl;
-    char host[256];       /* TCP connect host (without port) */
-    char host_hdr[300];   /* HTTP Host header value (host or host:port) */
-    char base_path[256];  /* optional endpoint base path, no trailing slash */
-    char bucket[256];
-    char region[64];
-    char access_key[256];
-    char secret_key[256];
-    char session_token[2048];
-    char user_project[128];
-} S3EndpointCfg;
-
-/* Dual-token helpers for GCS XML API (`g:<generation>;e:<etag>`).
- * Keeps `db_object_store_ops` opaque etag ABI 100% unchanged while supporting
- * both `x-goog-if-generation-match` CAS PUTs and `If-None-Match` 304 GETs. */
-static size_t gcs_compose_token(const char *goog_gen, size_t gen_len,
-                                const char *etag, size_t etag_len,
-                                char *out, size_t cap) {
-    if (!out || cap == 0) return 0;
-    out[0] = '\0';
-    if (gen_len > 0) {
-        size_t need_g = 2U + gen_len;
-        if (need_g >= cap) return 0;
-        if (etag_len > 0 && need_g + 3U + etag_len < cap) {
-            int n = snprintf(out, cap, "g:%.*s;e:%.*s",
-                             (int)gen_len, goog_gen, (int)etag_len, etag);
-            return (n > 0 && (size_t)n < cap) ? (size_t)n : 0;
-        }
-        int n = snprintf(out, cap, "g:%.*s", (int)gen_len, goog_gen);
-        return (n > 0 && (size_t)n < cap) ? (size_t)n : 0;
-    }
-    if (etag_len > 0) {
-        size_t cp = etag_len < (cap - 1U) ? etag_len : (cap - 1U);
-        memcpy(out, etag, cp);
-        out[cp] = '\0';
-        return cp;
-    }
-    return 0;
-}
-
-static int gcs_extract_generation(const char *token, size_t tok_len, char *out, size_t cap) {
-    if (!token || tok_len < 3 || !out || cap < 2) return 0;
-    if (token[0] != 'g' || token[1] != ':') return 0;
-    const char *start = token + 2;
-    const char *end = token + tok_len;
-    const char *p = start;
-    while (p < end && *p != ';' && *p != '\0') p++;
-    size_t glen = (size_t)(p - start);
-    if (glen == 0 || glen >= cap) return 0;
-    memcpy(out, start, glen);
-    out[glen] = '\0';
-    return 1;
-}
-
-static int gcs_extract_etag(const char *token, size_t tok_len, char *out, size_t cap) {
-    if (!token || tok_len == 0 || !out || cap < 2) return 0;
-    if (tok_len >= 2 && token[0] == 'g' && token[1] == ':') {
-        const char *end = token + tok_len;
-        for (const char *p = token + 2; p + 3 <= end; p++) {
-            if (p[0] == ';' && p[1] == 'e' && p[2] == ':') {
-                const char *es = p + 3;
-                size_t elen = (size_t)(end - es);
-                if (elen == 0 || elen >= cap) return 0;
-                memcpy(out, es, elen);
-                out[elen] = '\0';
-                return 1;
-            }
-        }
-        return 0;
-    }
-    size_t cp = tok_len < (cap - 1U) ? tok_len : (cap - 1U);
-    memcpy(out, token, cp);
-    out[cp] = '\0';
-    return cp > 0 ? 1 : 0;
-}
-
-static int s3_build_canonical_uri(const S3EndpointCfg *cfg, const char *key, S3Buf *out) {
+static int s3_build_canonical_uri(const ObjEndpointCfg *cfg, const char *key, S3Buf *out) {
     s3_buf_init(out);
     uint8_t tmp[4096];
     uint64_t ulen = 0;
@@ -547,98 +503,147 @@ static int s3_build_canonical_uri(const S3EndpointCfg *cfg, const char *key, S3B
     return 0;
 }
 
-typedef enum HttpReqKind {
-    HTTP_REQ_GET_RANGE = 0,
-    HTTP_REQ_GET_HEAD  = 1,
-    HTTP_REQ_PUT       = 2,
-    HTTP_REQ_PUT_CAS   = 3,
-    HTTP_REQ_DELETE    = 4
-} HttpReqKind;
-
-static int s3_map_http_status_ex(long code, HttpReqKind kind, int is_gcs) {
-    if (code == 200 || code == 201 || code == 204 || code == 206) return DB_OBJ_OK;
-    if (code == 304) return DB_OBJ_NOT_MODIFIED;
-    if (code == 404) return (is_gcs && kind == HTTP_REQ_DELETE) ? DB_OBJ_OK : DB_OBJ_NOT_FOUND;
-    if (code == 412 || (!is_gcs && code == 409)) return DB_OBJ_CAS_CONFLICT;
-    return DB_OBJ_ERR;
-}
-
-static int s3_http_status_is_throttle_ex(long code, int is_gcs) {
-    if (is_gcs) {
-        return code == 408L || code == 429L ||
-               code == 500L || code == 502L || code == 503L || code == 504L;
-    }
-    return code == 429L || code == 503L;
-}
-
-/* GCS can store an object and still answer 408 or 5xx. After such an attempt a 412 may come from
- * our own write, and the engine deletes a commit's segments on a conflict, so report an error:
- * then it only defers them. A 429 is always rejected before the write. */
-static int s3_cas_retry_is_ambiguous(HttpReqKind kind, long code, int is_gcs) {
-    return is_gcs && kind == HTTP_REQ_PUT_CAS && code != 429L;
-}
-
 static int s3_cas_settle_status(int status, int cas_ambiguous) {
     return (status == DB_OBJ_CAS_CONFLICT && cas_ambiguous) ? DB_OBJ_ERR : status;
 }
 
-static uint64_t s3_rng_next(uint64_t *state) {
-    uint64_t z = (*state += 0x9E3779B97F4A7C15ULL);
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-    return z ^ (z >> 31);
-}
-
-/* Exponential backoff with jitter in ms for retryable HTTP statuses (429/503 on S3;
- * 408/429/5xx full jitter with 5s cap on GCS). Honors Retry-After if larger. */
-static uint64_t s3_throttle_backoff_ms_ex(uint32_t attempt, uint64_t retry_after_ms,
-                                          uint64_t *rng_state, int is_gcs) {
-    uint32_t shift = attempt < 16U ? attempt : 16U;
-    uint64_t max_ms = is_gcs ? HTTP_THROTTLE_RETRY_AFTER_CAP : HTTP_THROTTLE_MAX_MS;
-    uint64_t cap = HTTP_THROTTLE_BASE_MS << shift;
-    if (cap > max_ms) cap = max_ms;
-    uint64_t delay_ms;
-    if (is_gcs) {
-        delay_ms = cap > 0ULL ? (1ULL + (s3_rng_next(rng_state) % cap)) : 1ULL;
+static int s3_dialect_prepare_cas_precond(void *dialect_ctx,
+                                          const char *if_match_etag, uint64_t etag_len,
+                                          const char **out_hdr_name, char **out_hdr_val) {
+    (void)dialect_ctx;
+    if (if_match_etag && etag_len > 0) {
+        if (obj_str_has_ctrl(if_match_etag, (size_t)etag_len)) return DB_OBJ_ERR;
+        *out_hdr_name = "If-Match";
+        *out_hdr_val = obj_strdup_n(if_match_etag, (size_t)etag_len);
     } else {
-        uint64_t half = cap >> 1;
-        uint64_t span = cap - half;
-        uint64_t jitter = span > 0ULL ? (s3_rng_next(rng_state) % (span + 1ULL)) : 0ULL;
-        delay_ms = half + jitter;
+        *out_hdr_name = "If-None-Match";
+        *out_hdr_val = obj_strdup_n("*", 1);
+    }
+    return *out_hdr_val ? DB_OBJ_OK : DB_OBJ_ERR;
+}
+
+static int s3_dialect_prepare_inm(void *dialect_ctx,
+                                  const char *etag, uint64_t etag_len,
+                                  char **out_inm) {
+    (void)dialect_ctx;
+    *out_inm = NULL;
+    if (!etag || etag_len == 0) return DB_OBJ_OK;
+    if (obj_str_has_ctrl(etag, (size_t)etag_len)) return DB_OBJ_ERR;
+    *out_inm = obj_strdup_n(etag, (size_t)etag_len);
+    return *out_inm ? DB_OBJ_OK : DB_OBJ_ERR;
+}
+
+static int s3_dialect_emit_headers(void *dialect_ctx, const ObjSignReq *sreq,
+                                   obj_emit_header_fn emit, void *emit_ctx) {
+    (void)dialect_ctx;
+    const ObjEndpointCfg *cfg = sreq->cfg;
+    const char *if_match = (sreq->precond_name && strcmp(sreq->precond_name, "If-Match") == 0)
+                           ? sreq->precond_value : NULL;
+    const char *if_none_match = sreq->if_none_match;
+    if (!if_none_match && sreq->precond_name && strcmp(sreq->precond_name, "If-None-Match") == 0) {
+        if_none_match = sreq->precond_value;
     }
 
-    if (retry_after_ms > 0ULL) {
-        uint64_t ra = retry_after_ms > HTTP_THROTTLE_RETRY_AFTER_CAP
-                      ? HTTP_THROTTLE_RETRY_AFTER_CAP : retry_after_ms;
-        uint64_t ra_jitter = s3_rng_next(rng_state) % (HTTP_THROTTLE_BASE_MS + 1ULL);
-        uint64_t ra_total = ra + ra_jitter;
-        if (ra_total > HTTP_THROTTLE_RETRY_AFTER_CAP) ra_total = HTTP_THROTTLE_RETRY_AFTER_CAP;
-        if (ra_total > delay_ms) delay_ms = ra_total;
+    S3SigV4Input sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.method = sreq->method;
+    sin.canonical_uri = sreq->canonical_uri;
+    sin.canonical_query = "";
+    sin.host_hdr = cfg->host_hdr;
+    sin.region = cfg->region;
+    sin.access_key = cfg->access_key;
+    sin.secret_key = cfg->secret_key;
+    sin.session_token = cfg->session_token;
+    sin.range_hdr = sreq->range_hdr;
+    sin.if_match = if_match;
+    sin.if_none_match = if_none_match;
+    sin.body = sreq->body;
+    sin.body_len = sreq->body_len;
+
+    S3SigV4Output sout;
+    if (s3_sigv4_sign(&sin, &sout) != 0) return -1;
+
+    int err = 0;
+    err |= emit(emit_ctx, "x-amz-content-sha256", sout.payload_hash);
+    err |= emit(emit_ctx, "x-amz-date", sout.amz_date);
+    if (cfg->session_token[0]) {
+        err |= emit(emit_ctx, "x-amz-security-token", cfg->session_token);
     }
-    return delay_ms;
+    if (sout.has_auth) {
+        err |= emit(emit_ctx, "Authorization", sout.auth_header);
+    }
+    obj_secure_zero(&sout, sizeof(sout));
+    return err == 0 ? 0 : -1;
 }
+
+static int s3_dialect_map_status(long code, ObjHttpReqKind kind) {
+    (void)kind;
+    if (code == 200 || code == 204 || code == 206) return DB_OBJ_OK;
+    if (code == 304) return DB_OBJ_NOT_MODIFIED;
+    if (code == 404) return DB_OBJ_NOT_FOUND;
+    if (code == 412 || code == 409) return DB_OBJ_CAS_CONFLICT;
+    return DB_OBJ_ERR;
+}
+
+static int s3_dialect_is_retryable(long code) {
+    return code == 429L || code == 503L;
+}
+
+static int s3_dialect_cas_retry_is_ambiguous(ObjHttpReqKind kind, long code) {
+    (void)kind;
+    (void)code;
+    return 0;
+}
+
+static size_t s3_dialect_compose_token(const char *raw_etag, size_t etag_len,
+                                       const char *raw_gen, size_t gen_len,
+                                       char *out, size_t cap) {
+    (void)raw_gen;
+    (void)gen_len;
+    if (!out || cap == 0) return 0;
+    out[0] = '\0';
+    if (!raw_etag || etag_len == 0) return 0;
+    size_t cp = etag_len < (cap - 1U) ? etag_len : (cap - 1U);
+    memcpy(out, raw_etag, cp);
+    out[cp] = '\0';
+    return cp;
+}
+
+static const ObjHttpDialect g_s3_dialect = {
+    .prepare_cas_precond    = s3_dialect_prepare_cas_precond,
+    .prepare_inm_value      = s3_dialect_prepare_inm,
+    .try_get_bearer         = NULL,
+    .on_401                 = NULL,
+    .emit_request_headers   = s3_dialect_emit_headers,
+    .map_status             = s3_dialect_map_status,
+    .is_retryable           = s3_dialect_is_retryable,
+    .cas_retry_is_ambiguous = s3_dialect_cas_retry_is_ambiguous,
+    .backoff_ms             = obj_backoff_equal_jitter,
+    .compose_token          = s3_dialect_compose_token,
+    .destroy_ctx            = NULL
+};
 
 /* =========================================================================
- * 5. Real Async HTTP/1.1 S3/GCS Reactor Client (http:// endpoints)
+ * 5. Backend-Agnostic Async HTTP/1.1 Reactor Client (http:// endpoints)
  * ========================================================================= */
 
 typedef struct S3HttpReq {
-    HttpReqKind         kind;
+    ObjHttpReqKind      kind;
     char               *key;
     uint64_t            offset;
     uint64_t            length;
     uint8_t            *body;
     uint64_t            body_len;
-    char               *if_match;
-    char               *if_none_match;
-    char               *goog_if_gen_match;
+    const char         *precond_name;   /* static header name or NULL */
+    char               *precond_value;  /* heap value or NULL */
+    char               *if_none_match;  /* heap value for conditional GET or NULL */
     db_obj_complete_cb  cb;
     void               *cb_ctx;
     uint32_t            throttle_retries;
     uint64_t            retry_at_ns;
     uint64_t            auth_token_gen;
     uint8_t             auth_retried;
-    uint8_t             cas_ambiguous; /* an earlier attempt may have been stored */
+    uint8_t             cas_ambiguous;  /* an earlier attempt may have been stored */
     struct S3HttpReq   *next;
 } S3HttpReq;
 
@@ -671,16 +676,17 @@ typedef struct HttpIdleConn {
 } HttpIdleConn;
 
 typedef struct S3HttpClient {
-    S3EndpointCfg    cfg;
-    GcsAuthProvider *gcs_auth;
-    pthread_mutex_t  mu;
-    pthread_t        thread;
-    int              wake_pipe[2];
-    int              stop;
-    atomic_int       auth_woke;
+    ObjEndpointCfg        cfg;
+    const ObjHttpDialect *dialect;
+    void                 *dialect_ctx;
+    pthread_mutex_t       mu;
+    pthread_t             thread;
+    int                   wake_pipe[2];
+    int                   stop;
+    atomic_int            auth_woke;
 
-    S3HttpReq       *pending_head;
-    S3HttpReq       *pending_tail;
+    S3HttpReq            *pending_head;
+    S3HttpReq            *pending_tail;
 
     /* Reactor-thread-only state */
     int                     addr_valid;
@@ -731,9 +737,8 @@ static void http_req_free(S3HttpReq *r) {
     if (!r) return;
     free(r->key);
     free(r->body);
-    free(r->if_match);
+    free(r->precond_value);
     free(r->if_none_match);
-    free(r->goog_if_gen_match);
     free(r);
 }
 
@@ -749,6 +754,10 @@ static void http_slot_clear(HttpSlot *s) {
     if (s->fd >= 0) {
         close(s->fd);
         s->fd = -1;
+    }
+    if (s->send_buf.data && s->send_buf.len > 0) {
+        size_t hdr_wipe = s->send_buf.len < 8192U ? s->send_buf.len : 8192U;
+        obj_secure_zero(s->send_buf.data, hdr_wipe);
     }
     s->state = HTTP_SLOT_IDLE;
     s->reused_conn = 0;
@@ -824,16 +833,31 @@ static void http_prune_idle(S3HttpClient *c, uint64_t now_ns) {
     c->idle_count = dst;
 }
 
-static int http_build_request(const S3EndpointCfg *cfg, const S3HttpReq *req,
-                              int use_sigv4, const char *bearer_tok, S3Buf *out) {
+static int http_emit_header_cb(void *emit_ctx, const char *name, const char *value) {
+    S3Buf *out = (S3Buf *)emit_ctx;
+    if (!name || !name[0] || !value) return -1;
+    size_t nlen = strlen(name);
+    size_t vlen = strlen(value);
+    if (obj_str_has_ctrl(name, nlen) || obj_str_has_ctrl(value, vlen)) return -1;
+    int err = 0;
+    err |= s3_buf_append(out, name, nlen);
+    err |= s3_buf_append_str(out, ": ");
+    err |= s3_buf_append(out, value, vlen);
+    err |= s3_buf_append_str(out, "\r\n");
+    return err == 0 ? 0 : -1;
+}
+
+static int http_build_request(const S3HttpClient *c, const S3HttpReq *req,
+                              const char *bearer_tok, S3Buf *out) {
     out->len = 0;
+    const ObjEndpointCfg *cfg = &c->cfg;
     const char *method = "GET";
     switch (req->kind) {
-    case HTTP_REQ_GET_RANGE:
-    case HTTP_REQ_GET_HEAD: method = "GET"; break;
-    case HTTP_REQ_PUT:
-    case HTTP_REQ_PUT_CAS:  method = "PUT"; break;
-    case HTTP_REQ_DELETE:   method = "DELETE"; break;
+    case OBJ_REQ_GET_RANGE:
+    case OBJ_REQ_GET_HEAD: method = "GET"; break;
+    case OBJ_REQ_PUT:
+    case OBJ_REQ_PUT_CAS:  method = "PUT"; break;
+    case OBJ_REQ_DELETE:   method = "DELETE"; break;
     }
 
     S3Buf uri;
@@ -841,103 +865,55 @@ static int http_build_request(const S3EndpointCfg *cfg, const S3HttpReq *req,
 
     char range_buf[64];
     range_buf[0] = '\0';
-    if (req->kind == HTTP_REQ_GET_RANGE && req->length > 0) {
+    if (req->kind == OBJ_REQ_GET_RANGE && req->length > 0) {
         uint64_t end = req->offset + req->length - 1ULL;
         snprintf(range_buf, sizeof(range_buf), "bytes=%llu-%llu",
                  (unsigned long long)req->offset, (unsigned long long)end);
     }
 
-    S3SigV4Output sout;
-    memset(&sout, 0, sizeof(sout));
-    if (use_sigv4) {
-        S3SigV4Input sin;
-        memset(&sin, 0, sizeof(sin));
-        sin.method = method;
-        sin.canonical_uri = (const char *)uri.data;
-        sin.canonical_query = "";
-        sin.host_hdr = cfg->host_hdr;
-        sin.region = cfg->region;
-        sin.access_key = cfg->access_key;
-        sin.secret_key = cfg->secret_key;
-        sin.session_token = cfg->session_token;
-        sin.range_hdr = range_buf[0] ? range_buf : NULL;
-        sin.if_match = req->if_match;
-        sin.if_none_match = req->if_none_match;
-        sin.body = req->body;
-        sin.body_len = (size_t)req->body_len;
-
-        if (s3_sigv4_sign(&sin, &sout) != 0) {
-            s3_buf_free(&uri);
-            return -1;
-        }
-    }
-
-    char line[512];
     int err = 0;
     err |= s3_buf_append_str(out, method);
     err |= s3_buf_append_char(out, ' ');
     err |= s3_buf_append(out, uri.data, uri.len);
     err |= s3_buf_append_str(out, " HTTP/1.1\r\n");
-
-    snprintf(line, sizeof(line), "Host: %s\r\nConnection: keep-alive\r\n", cfg->host_hdr);
-    err |= s3_buf_append_str(out, line);
+    err |= http_emit_header_cb(out, "Host", cfg->host_hdr);
+    err |= http_emit_header_cb(out, "Connection", "keep-alive");
 
     if (range_buf[0]) {
-        snprintf(line, sizeof(line), "Range: %s\r\n", range_buf);
-        err |= s3_buf_append_str(out, line);
-        if (cfg->is_gcs) {
-            err |= s3_buf_append_str(out, "Accept-Encoding: identity\r\n");
-        }
+        err |= http_emit_header_cb(out, "Range", range_buf);
     }
-    if (req->goog_if_gen_match && req->goog_if_gen_match[0]) {
-        err |= s3_buf_append_str(out, "x-goog-if-generation-match: ");
-        err |= s3_buf_append_str(out, req->goog_if_gen_match);
-        err |= s3_buf_append_str(out, "\r\n");
-    }
-    if (req->if_match && req->if_match[0]) {
-        err |= s3_buf_append_str(out, "If-Match: ");
-        err |= s3_buf_append_str(out, req->if_match);
-        err |= s3_buf_append_str(out, "\r\n");
+    if (req->precond_name && req->precond_value && req->precond_value[0]) {
+        err |= http_emit_header_cb(out, req->precond_name, req->precond_value);
     }
     if (req->if_none_match && req->if_none_match[0]) {
-        err |= s3_buf_append_str(out, "If-None-Match: ");
-        err |= s3_buf_append_str(out, req->if_none_match);
-        err |= s3_buf_append_str(out, "\r\n");
+        err |= http_emit_header_cb(out, "If-None-Match", req->if_none_match);
     }
-    if (cfg->is_gcs && cfg->user_project[0]) {
-        err |= s3_buf_append_str(out, "x-goog-user-project: ");
-        err |= s3_buf_append_str(out, cfg->user_project);
-        err |= s3_buf_append_str(out, "\r\n");
-    }
-    if (req->kind == HTTP_REQ_PUT || req->kind == HTTP_REQ_PUT_CAS) {
-        snprintf(line, sizeof(line), "Content-Length: %llu\r\n",
-                 (unsigned long long)req->body_len);
-        err |= s3_buf_append_str(out, line);
+    if (req->kind == OBJ_REQ_PUT || req->kind == OBJ_REQ_PUT_CAS) {
+        char clbuf[32];
+        snprintf(clbuf, sizeof(clbuf), "%llu", (unsigned long long)req->body_len);
+        err |= http_emit_header_cb(out, "Content-Length", clbuf);
     }
 
-    if (use_sigv4) {
-        snprintf(line, sizeof(line), "x-amz-content-sha256: %s\r\nx-amz-date: %s\r\n",
-                 sout.payload_hash, sout.amz_date);
-        err |= s3_buf_append_str(out, line);
+    ObjSignReq sreq;
+    memset(&sreq, 0, sizeof(sreq));
+    sreq.cfg = cfg;
+    sreq.kind = req->kind;
+    sreq.method = method;
+    sreq.canonical_uri = (const char *)uri.data;
+    sreq.range_hdr = range_buf[0] ? range_buf : NULL;
+    sreq.precond_name = req->precond_name;
+    sreq.precond_value = req->precond_value;
+    sreq.if_none_match = req->if_none_match;
+    sreq.body = req->body;
+    sreq.body_len = (size_t)req->body_len;
+    sreq.bearer_tok = bearer_tok;
 
-        if (cfg->session_token[0]) {
-            err |= s3_buf_append_str(out, "x-amz-security-token: ");
-            err |= s3_buf_append_str(out, cfg->session_token);
-            err |= s3_buf_append_str(out, "\r\n");
-        }
-        if (sout.has_auth) {
-            err |= s3_buf_append_str(out, "Authorization: ");
-            err |= s3_buf_append_str(out, sout.auth_header);
-            err |= s3_buf_append_str(out, "\r\n");
-        }
-    } else if (bearer_tok && bearer_tok[0]) {
-        err |= s3_buf_append_str(out, "Authorization: Bearer ");
-        err |= s3_buf_append_str(out, bearer_tok);
-        err |= s3_buf_append_str(out, "\r\n");
+    if (err == 0) {
+        err |= c->dialect->emit_request_headers(c->dialect_ctx, &sreq, http_emit_header_cb, out);
     }
     err |= s3_buf_append_str(out, "\r\n");
 
-    if (req->body_len > 0 && req->body) {
+    if (err == 0 && req->body_len > 0 && req->body) {
         err |= s3_buf_append(out, req->body, (size_t)req->body_len);
     }
 
@@ -986,7 +962,7 @@ static void http_slot_complete(S3HttpClient *c, HttpSlot *s, int status, int reu
     size_t etag_len = 0;
 
     if (status == DB_OBJ_OK && s->resp) {
-        if (req->kind == HTTP_REQ_GET_RANGE || req->kind == HTTP_REQ_GET_HEAD) {
+        if (req->kind == OBJ_REQ_GET_RANGE || req->kind == OBJ_REQ_GET_HEAD) {
             uint64_t blen = bedrock_s3_http_resp_body_len(s->resp);
             if (blen > 0) {
                 resp_data = (uint8_t *)malloc((size_t)blen);
@@ -1006,22 +982,17 @@ static void http_slot_complete(S3HttpClient *c, HttpSlot *s, int status, int reu
         } else {
             raw_etag[0] = '\0';
         }
-        if (c->cfg.is_gcs) {
-            char raw_gen[65];
-            size_t raw_gen_len = 0;
-            uint64_t glen = bedrock_s3_http_resp_goog_gen_len(s->resp);
-            if (glen > 0) {
-                raw_gen_len = (size_t)bedrock_s3_http_resp_copy_goog_gen(
-                    s->resp, (uint8_t *)raw_gen, (uint64_t)sizeof(raw_gen));
-            } else {
-                raw_gen[0] = '\0';
-            }
-            etag_len = gcs_compose_token(raw_gen, raw_gen_len, raw_etag, raw_etag_len,
-                                         etag_copy, sizeof(etag_copy));
-        } else if (raw_etag_len > 0) {
-            memcpy(etag_copy, raw_etag, raw_etag_len + 1);
-            etag_len = raw_etag_len;
+        char raw_gen[65];
+        size_t raw_gen_len = 0;
+        uint64_t glen = bedrock_s3_http_resp_goog_gen_len(s->resp);
+        if (glen > 0) {
+            raw_gen_len = (size_t)bedrock_s3_http_resp_copy_goog_gen(
+                s->resp, (uint8_t *)raw_gen, (uint64_t)sizeof(raw_gen));
+        } else {
+            raw_gen[0] = '\0';
         }
+        etag_len = c->dialect->compose_token(raw_etag, raw_etag_len, raw_gen, raw_gen_len,
+                                             etag_copy, sizeof(etag_copy));
     }
 
     http_slot_clear(s);
@@ -1036,12 +1007,14 @@ static void http_slot_complete(S3HttpClient *c, HttpSlot *s, int status, int reu
 
 static int http_slot_maybe_retry_auth(S3HttpClient *c, HttpSlot *s,
                                       long http_code, int reuse_ok, uint64_t now_ns) {
-    if (http_code != 401L || !c->gcs_auth ||
-        gcs_auth_uses_hmac(c->gcs_auth) || gcs_auth_is_none(c->gcs_auth)) {
+    if (http_code != 401L || !c->dialect->on_401) {
         return 0;
     }
     S3HttpReq *req = s->req;
     if (!req || req->auth_retried) return 0;
+
+    int arc = c->dialect->on_401(c->dialect_ctx, req->auth_token_gen, http_auth_wake_cb, c);
+    if (arc == OBJ_AUTH_NO_HEADER) return 0;
 
     int conn_close = s->resp ? bedrock_s3_http_resp_conn_close(s->resp) : 1;
     if (reuse_ok && !conn_close && s->fd >= 0) {
@@ -1052,14 +1025,12 @@ static int http_slot_maybe_retry_auth(S3HttpClient *c, HttpSlot *s,
     req->auth_retried = 1;
     http_slot_clear(s);
 
-    int arc = gcs_auth_invalidate_and_refresh(c->gcs_auth, req->auth_token_gen,
-                                              http_auth_wake_cb, c);
-    if (arc == GCS_AUTH_OK) {
+    if (arc == OBJ_AUTH_OK) {
         http_auth_wait_push(c, req);
         c->auth_retry_now = 1;
         return 1;
     }
-    if (arc == GCS_AUTH_PENDING) {
+    if (arc == OBJ_AUTH_PENDING) {
         http_auth_wait_push(c, req);
         return 1;
     }
@@ -1071,7 +1042,7 @@ static int http_slot_maybe_retry_auth(S3HttpClient *c, HttpSlot *s,
 /* Schedule a non-blocking jittered backoff retry on retryable HTTP status if retries remain. */
 static int http_slot_maybe_retry_throttle(S3HttpClient *c, HttpSlot *s,
                                           long http_code, int reuse_ok, uint64_t now_ns) {
-    if (!s3_http_status_is_throttle_ex(http_code, c->cfg.is_gcs)) return 0;
+    if (!c->dialect->is_retryable(http_code)) return 0;
     S3HttpReq *req = s->req;
     if (!req || req->throttle_retries >= HTTP_THROTTLE_MAX_RETRIES) return 0;
 
@@ -1084,9 +1055,9 @@ static int http_slot_maybe_retry_throttle(S3HttpClient *c, HttpSlot *s,
 
     http_slot_clear(s);
 
-    if (s3_cas_retry_is_ambiguous(req->kind, http_code, c->cfg.is_gcs)) req->cas_ambiguous = 1;
-    uint64_t delay_ms = s3_throttle_backoff_ms_ex(
-        req->throttle_retries, retry_after_ms, &c->rng_state, c->cfg.is_gcs);
+    if (c->dialect->cas_retry_is_ambiguous(req->kind, http_code)) req->cas_ambiguous = 1;
+    uint64_t delay_ms = c->dialect->backoff_ms(
+        req->throttle_retries, retry_after_ms, &c->rng_state);
     req->throttle_retries++;
     req->retry_at_ns = now_ns + delay_ms * 1000000ULL;
     http_backoff_insert(&c->backoff_head, req);
@@ -1111,28 +1082,29 @@ static int http_slot_reconnect_and_send(S3HttpClient *c, HttpSlot *s, uint64_t n
     return 0;
 }
 
-static void http_slot_start(S3HttpClient *c, HttpSlot *s, S3HttpReq *req, uint64_t now_ns) {
-    int use_sigv4 = (!c->cfg.is_gcs) || (c->gcs_auth && gcs_auth_uses_hmac(c->gcs_auth));
-    char bearer_tok[GCS_AUTH_MAX_TOKEN_LEN];
+/* Returns 1 if deferred to auth_wait queue (auth refresh in flight), 0 otherwise. */
+static int http_slot_start(S3HttpClient *c, HttpSlot *s, S3HttpReq *req, uint64_t now_ns) {
+    char bearer_tok[OBJ_MAX_AUTH_TOKEN_LEN];
     bearer_tok[0] = '\0';
 
-    if (c->cfg.is_gcs && c->gcs_auth && !use_sigv4 && !gcs_auth_is_none(c->gcs_auth)) {
+    if (c->dialect->try_get_bearer) {
         size_t tlen = 0;
         uint64_t tgen = 0;
-        int arc = gcs_auth_try_get_token(c->gcs_auth, bearer_tok, sizeof(bearer_tok),
-                                         &tlen, &tgen, http_auth_wake_cb, c);
-        if (arc == GCS_AUTH_PENDING) {
-            gcs_secure_zero(bearer_tok, sizeof(bearer_tok));
+        int arc = c->dialect->try_get_bearer(c->dialect_ctx, bearer_tok, sizeof(bearer_tok),
+                                             &tlen, &tgen, http_auth_wake_cb, c);
+        if (arc == OBJ_AUTH_PENDING) {
+            obj_secure_zero(bearer_tok, sizeof(bearer_tok));
             http_auth_wait_push(c, req);
-            return;
+            return 1;
         }
-        if (arc != GCS_AUTH_OK) {
-            gcs_secure_zero(bearer_tok, sizeof(bearer_tok));
+        if (arc == OBJ_AUTH_OK) {
+            req->auth_token_gen = tgen;
+        } else if (arc != OBJ_AUTH_NO_HEADER) {
+            obj_secure_zero(bearer_tok, sizeof(bearer_tok));
             if (req->cb) req->cb(req->cb_ctx, DB_OBJ_ERR, NULL, 0, NULL, 0);
             http_req_free(req);
-            return;
+            return 0;
         }
-        req->auth_token_gen = tgen;
     }
 
     s->req = req;
@@ -1141,11 +1113,11 @@ static void http_slot_start(S3HttpClient *c, HttpSlot *s, S3HttpReq *req, uint64
     s->start_ns = now_ns;
     http_slot_reset_io(s);
 
-    int brc = http_build_request(&c->cfg, req, use_sigv4, bearer_tok[0] ? bearer_tok : NULL, &s->send_buf);
-    gcs_secure_zero(bearer_tok, sizeof(bearer_tok));
+    int brc = http_build_request(c, req, bearer_tok[0] ? bearer_tok : NULL, &s->send_buf);
+    obj_secure_zero(bearer_tok, sizeof(bearer_tok));
     if (brc != 0) {
         http_slot_complete(c, s, DB_OBJ_ERR, 0, now_ns);
-        return;
+        return 0;
     }
 
     int fd = http_pop_idle_fd(c, now_ns);
@@ -1153,12 +1125,13 @@ static void http_slot_start(S3HttpClient *c, HttpSlot *s, S3HttpReq *req, uint64
         s->fd = fd;
         s->reused_conn = 1;
         s->state = HTTP_SLOT_SENDING;
-        return;
+        return 0;
     }
 
     if (http_slot_reconnect_and_send(c, s, now_ns) != 0) {
         http_slot_complete(c, s, DB_OBJ_ERR, 0, now_ns);
     }
+    return 0;
 }
 
 /* Feed newly received bytes into slot via verified 0-unsafe Bedrock HTTP/1.1 parser.
@@ -1244,10 +1217,17 @@ static void *s3_http_reactor_thread(void *arg) {
         }
 
         int any_immediate_free = 0;
+        int any_auth_pending = 0;
         for (size_t k = 0; k < n_start; k++) {
             HttpSlot *s = &c->slots[to_start_slot[k]];
-            http_slot_start(c, s, to_start[k], now);
+            if (http_slot_start(c, s, to_start[k], now) == 1) {
+                any_auth_pending = 1;
+            }
             if (s->state == HTTP_SLOT_IDLE) any_immediate_free = 1;
+        }
+        if (any_auth_pending) {
+            /* Token refresh is still in flight; sleep in poll() until auth_woke fires. */
+            c->auth_retry_now = 0;
         }
         int more_backoff_due = (c->backoff_head != NULL && c->backoff_head->retry_at_ns <= now);
         if ((more_pending || more_backoff_due || c->auth_retry_now) && any_immediate_free) {
@@ -1353,7 +1333,7 @@ static void *s3_http_reactor_thread(void *arg) {
                 }
                 if (send_failed) {
                     int can_retry = s->reused_conn && s->retries == 0 &&
-                                    (!s->req || s->req->kind != HTTP_REQ_PUT_CAS || s->send_pos == 0);
+                                    (!s->req || s->req->kind != OBJ_REQ_PUT_CAS || s->send_pos == 0);
                     if (can_retry) {
                         s->retries++;
                         if (http_slot_reconnect_and_send(c, s, now) != 0) {
@@ -1380,7 +1360,7 @@ static void *s3_http_reactor_thread(void *arg) {
                             if (!http_slot_maybe_retry_auth(c, s, http_code, 1, now) &&
                                 !http_slot_maybe_retry_throttle(c, s, http_code, 1, now)) {
                                 int st = s3_cas_settle_status(
-                                    s3_map_http_status_ex(http_code, s->req->kind, c->cfg.is_gcs),
+                                    c->dialect->map_status(http_code, s->req->kind),
                                     s->req->cas_ambiguous);
                                 http_slot_complete(c, s, st, 1, now);
                             }
@@ -1391,11 +1371,11 @@ static void *s3_http_reactor_thread(void *arg) {
                         }
                     } else if (n == 0) {
                         /* Peer closed connection. NEVER auto-retry non-idempotent PUT_CAS once
-                         * bytes were sent: S3 may have already committed meta/head, so a retry
+                         * bytes were sent: remote may have already committed meta/head, so a retry
                          * would manufacture a false 412 and trigger orphan deletion of live segments! */
                         int can_retry = s->resp && bedrock_s3_http_resp_is_pristine(s->resp) &&
                                         s->reused_conn && s->retries == 0 &&
-                                        (!s->req || s->req->kind != HTTP_REQ_PUT_CAS || s->send_pos == 0);
+                                        (!s->req || s->req->kind != OBJ_REQ_PUT_CAS || s->send_pos == 0);
                         if (can_retry) {
                             /* Stale keep-alive connection: retry once on a fresh socket */
                             s->retries++;
@@ -1407,7 +1387,7 @@ static void *s3_http_reactor_thread(void *arg) {
                             if (!http_slot_maybe_retry_auth(c, s, http_code, 0, now) &&
                                 !http_slot_maybe_retry_throttle(c, s, http_code, 0, now)) {
                                 int st = s3_cas_settle_status(
-                                    s3_map_http_status_ex(http_code, s->req->kind, c->cfg.is_gcs),
+                                    c->dialect->map_status(http_code, s->req->kind),
                                     s->req->cas_ambiguous);
                                 http_slot_complete(c, s, st, 0, now);
                             }
@@ -1420,7 +1400,7 @@ static void *s3_http_reactor_thread(void *arg) {
                         if (errno == EAGAIN || errno == EWOULDBLOCK) break;
                         int can_retry = s->resp && bedrock_s3_http_resp_is_pristine(s->resp) &&
                                         s->reused_conn && s->retries == 0 &&
-                                        (!s->req || s->req->kind != HTTP_REQ_PUT_CAS || s->send_pos == 0);
+                                        (!s->req || s->req->kind != OBJ_REQ_PUT_CAS || s->send_pos == 0);
                         if (can_retry) {
                             s->retries++;
                             if (http_slot_reconnect_and_send(c, s, now) != 0) {
@@ -1519,7 +1499,7 @@ static int s3_http_get_range_async(void *ctx, const char *key, uint64_t offset, 
     if (!key) return DB_OBJ_ERR;
     S3HttpReq *r = (S3HttpReq *)calloc(1, sizeof(S3HttpReq));
     if (!r) return DB_OBJ_ERR;
-    r->kind = HTTP_REQ_GET_RANGE;
+    r->kind = OBJ_REQ_GET_RANGE;
     r->key = s3_strdup_n(key, strlen(key));
     if (!r->key) { free(r); return DB_OBJ_ERR; }
     r->offset = offset;
@@ -1534,7 +1514,7 @@ static int s3_http_get_head_async(void *ctx, const char *key,
     if (!key) return DB_OBJ_ERR;
     S3HttpReq *r = (S3HttpReq *)calloc(1, sizeof(S3HttpReq));
     if (!r) return DB_OBJ_ERR;
-    r->kind = HTTP_REQ_GET_HEAD;
+    r->kind = OBJ_REQ_GET_HEAD;
     r->key = s3_strdup_n(key, strlen(key));
     if (!r->key) { free(r); return DB_OBJ_ERR; }
     r->cb = cb;
@@ -1549,19 +1529,14 @@ static int s3_http_get_head_if_none_match_async(void *ctx, const char *key,
     S3HttpClient *c = (S3HttpClient *)ctx;
     S3HttpReq *r = (S3HttpReq *)calloc(1, sizeof(S3HttpReq));
     if (!r) return DB_OBJ_ERR;
-    r->kind = HTTP_REQ_GET_HEAD;
+    r->kind = OBJ_REQ_GET_HEAD;
     r->key = s3_strdup_n(key, strlen(key));
     if (!r->key) { free(r); return DB_OBJ_ERR; }
     if (if_none_match_etag && etag_len > 0) {
-        if (c->cfg.is_gcs) {
-            char ebuf[OBJ_MAX_ETAG_LEN + 1];
-            if (gcs_extract_etag(if_none_match_etag, (size_t)etag_len, ebuf, sizeof(ebuf))) {
-                r->if_none_match = s3_strdup_n(ebuf, strlen(ebuf));
-                if (!r->if_none_match) { http_req_free(r); return DB_OBJ_ERR; }
-            }
-        } else {
-            r->if_none_match = s3_strdup_n(if_none_match_etag, (size_t)etag_len);
-            if (!r->if_none_match) { http_req_free(r); return DB_OBJ_ERR; }
+        if (c->dialect->prepare_inm_value(c->dialect_ctx, if_none_match_etag, etag_len,
+                                          &r->if_none_match) != DB_OBJ_OK) {
+            http_req_free(r);
+            return DB_OBJ_ERR;
         }
     }
     r->cb = cb;
@@ -1574,7 +1549,7 @@ static int s3_http_put_async(void *ctx, const char *key, const uint8_t *data, ui
     if (!key) return DB_OBJ_ERR;
     S3HttpReq *r = (S3HttpReq *)calloc(1, sizeof(S3HttpReq));
     if (!r) return DB_OBJ_ERR;
-    r->kind = HTTP_REQ_PUT;
+    r->kind = OBJ_REQ_PUT;
     r->key = s3_strdup_n(key, strlen(key));
     if (!r->key) { free(r); return DB_OBJ_ERR; }
     if (len > 0) {
@@ -1597,29 +1572,13 @@ static int s3_http_put_cas_async(void *ctx, const char *key,
     S3HttpClient *c = (S3HttpClient *)ctx;
     S3HttpReq *r = (S3HttpReq *)calloc(1, sizeof(S3HttpReq));
     if (!r) return DB_OBJ_ERR;
-    r->kind = HTTP_REQ_PUT_CAS;
+    r->kind = OBJ_REQ_PUT_CAS;
     r->key = s3_strdup_n(key, strlen(key));
     if (!r->key) { free(r); return DB_OBJ_ERR; }
-    if (c->cfg.is_gcs) {
-        if (!if_match_etag || etag_len == 0) {
-            r->goog_if_gen_match = s3_strdup_n("0", 1);
-            if (!r->goog_if_gen_match) { http_req_free(r); return DB_OBJ_ERR; }
-        } else {
-            char gbuf[65];
-            if (gcs_extract_generation(if_match_etag, (size_t)etag_len, gbuf, sizeof(gbuf))) {
-                r->goog_if_gen_match = s3_strdup_n(gbuf, strlen(gbuf));
-                if (!r->goog_if_gen_match) { http_req_free(r); return DB_OBJ_ERR; }
-            } else {
-                r->if_match = s3_strdup_n(if_match_etag, (size_t)etag_len);
-                if (!r->if_match) { http_req_free(r); return DB_OBJ_ERR; }
-            }
-        }
-    } else if (if_match_etag && etag_len > 0) {
-        r->if_match = s3_strdup_n(if_match_etag, (size_t)etag_len);
-        if (!r->if_match) { http_req_free(r); return DB_OBJ_ERR; }
-    } else {
-        r->if_none_match = s3_strdup_n("*", 1);
-        if (!r->if_none_match) { http_req_free(r); return DB_OBJ_ERR; }
+    if (c->dialect->prepare_cas_precond(c->dialect_ctx, if_match_etag, etag_len,
+                                        &r->precond_name, &r->precond_value) != DB_OBJ_OK) {
+        http_req_free(r);
+        return DB_OBJ_ERR;
     }
     if (len > 0) {
         if (!data) { http_req_free(r); return DB_OBJ_ERR; }
@@ -1638,7 +1597,7 @@ static int s3_http_delete_async(void *ctx, const char *key,
     if (!key) return DB_OBJ_ERR;
     S3HttpReq *r = (S3HttpReq *)calloc(1, sizeof(S3HttpReq));
     if (!r) return DB_OBJ_ERR;
-    r->kind = HTTP_REQ_DELETE;
+    r->kind = OBJ_REQ_DELETE;
     r->key = s3_strdup_n(key, strlen(key));
     if (!r->key) { free(r); return DB_OBJ_ERR; }
     r->cb = cb;
@@ -1656,14 +1615,14 @@ static void s3_http_destroy(void *ctx) {
     ssize_t wr = write(c->wake_pipe[1], &b, 1);
     (void)wr;
     pthread_join(c->thread, NULL);
-    if (c->gcs_auth) {
-        gcs_auth_destroy(c->gcs_auth);
-        c->gcs_auth = NULL;
+    if (c->dialect && c->dialect->destroy_ctx) {
+        c->dialect->destroy_ctx(c->dialect_ctx);
+        c->dialect_ctx = NULL;
     }
     close(c->wake_pipe[0]);
     close(c->wake_pipe[1]);
     pthread_mutex_destroy(&c->mu);
-    gcs_secure_zero(&c->cfg, sizeof(c->cfg));
+    obj_secure_zero(&c->cfg, sizeof(c->cfg));
     free(c);
 }
 
@@ -1677,11 +1636,15 @@ static const db_object_store_ops g_s3_http_ops = {
     .get_head_if_none_match_async = s3_http_get_head_if_none_match_async
 };
 
-static S3HttpClient *s3_http_client_create(const S3EndpointCfg *cfg, GcsAuthProvider *gcs_auth) {
+static S3HttpClient *s3_http_client_create(const ObjEndpointCfg *cfg,
+                                           const ObjHttpDialect *dialect,
+                                           void *dialect_ctx) {
+    if (!cfg || !dialect) return NULL;
     S3HttpClient *c = (S3HttpClient *)calloc(1, sizeof(S3HttpClient));
     if (!c) return NULL;
     c->cfg = *cfg;
-    c->gcs_auth = gcs_auth;
+    c->dialect = dialect;
+    c->dialect_ctx = dialect_ctx;
     atomic_init(&c->auth_woke, 0);
     for (size_t i = 0; i < HTTP_MAX_CONNS; i++) {
         c->slots[i].fd = -1;
@@ -1689,6 +1652,7 @@ static S3HttpClient *s3_http_client_create(const S3EndpointCfg *cfg, GcsAuthProv
         c->slots[i].resp = NULL;
     }
     if (pipe(c->wake_pipe) != 0) {
+        obj_secure_zero(&c->cfg, sizeof(c->cfg));
         free(c);
         return NULL;
     }
@@ -1700,6 +1664,7 @@ static S3HttpClient *s3_http_client_create(const S3EndpointCfg *cfg, GcsAuthProv
     if (pthread_mutex_init(&c->mu, NULL) != 0) {
         close(c->wake_pipe[0]);
         close(c->wake_pipe[1]);
+        obj_secure_zero(&c->cfg, sizeof(c->cfg));
         free(c);
         return NULL;
     }
@@ -1707,6 +1672,7 @@ static S3HttpClient *s3_http_client_create(const S3EndpointCfg *cfg, GcsAuthProv
         pthread_mutex_destroy(&c->mu);
         close(c->wake_pipe[0]);
         close(c->wake_pipe[1]);
+        obj_secure_zero(&c->cfg, sizeof(c->cfg));
         free(c);
         return NULL;
     }
@@ -1714,78 +1680,11 @@ static S3HttpClient *s3_http_client_create(const S3EndpointCfg *cfg, GcsAuthProv
 }
 
 /* =========================================================================
- * 6. Optional dlopen() libcurl Async HTTPS Reactor Client (https:// endpoints)
+ * 6. Shared dlopen() libcurl Loader & Async HTTPS Reactor Client
  * ========================================================================= */
 
-/* Stable public libcurl ABI constants (no <curl/curl.h> compile dependency!) */
-#define S3_CURL_GLOBAL_ALL             3L
-#define S3_CURLOPT_WRITEDATA           10001
-#define S3_CURLOPT_URL                 10002
-#define S3_CURLOPT_READDATA            10009
-#define S3_CURLOPT_WRITEFUNCTION       20011
-#define S3_CURLOPT_READFUNCTION        20012
-#define S3_CURLOPT_TIMEOUT             13
-#define S3_CURLOPT_HTTPHEADER          10023
-#define S3_CURLOPT_HEADERDATA          10029
-#define S3_CURLOPT_CUSTOMREQUEST       10036
-#define S3_CURLOPT_UPLOAD              46
-#define S3_CURLOPT_CONNECTTIMEOUT      78
-#define S3_CURLOPT_HEADERFUNCTION      20079
-#define S3_CURLOPT_HTTP_VERSION        84
-#define S3_CURLOPT_NOSIGNAL            99
-#define S3_CURLOPT_PRIVATE             10103
-#define S3_CURLOPT_INFILESIZE_LARGE    30115
-#define S3_CURLOPT_PIPEWAIT            237
-
-#define S3_CURL_HTTP_VERSION_2TLS      4L
-#define S3_CURLINFO_RESPONSE_CODE      0x200002
-#define S3_CURLINFO_PRIVATE            (0x100000 + 21)
-#define S3_CURLMOPT_PIPELINING         3
-#define S3_CURLMOPT_MAX_TOTAL_CONNS    13
-#define S3_CURLPIPE_MULTIPLEX          2L
-#define S3_CURLMSG_DONE                1
-#define S3_CURL_WAIT_POLLIN            0x0001
-
-typedef struct S3CurlWaitFd {
-    int   fd;
-    short events;
-    short revents;
-} S3CurlWaitFd;
-
-typedef struct S3CurlMsg {
-    int   msg;
-    void *easy_handle;
-    union {
-        void *whatever;
-        int   result;
-    } data;
-} S3CurlMsg;
-
-typedef struct S3CurlApi {
-    void *dl_handle;
-    int   loaded;
-    int   (*global_init)(long flags);
-    void *(*easy_init)(void);
-    int   (*easy_setopt)(void *curl, int option, ...);
-    void  (*easy_cleanup)(void *curl);
-    int   (*easy_getinfo)(void *curl, int info, ...);
-    void *(*slist_append)(void *list, const char *str);
-    void  (*slist_free_all)(void *list);
-    void *(*multi_init)(void);
-    int   (*multi_cleanup)(void *multi);
-    int   (*multi_add_handle)(void *multi, void *easy);
-    int   (*multi_remove_handle)(void *multi, void *easy);
-    int   (*multi_perform)(void *multi, int *running_handles);
-    S3CurlMsg *(*multi_info_read)(void *multi, int *msgs_in_queue);
-    int   (*multi_setopt)(void *multi, int option, ...);
-    int   (*multi_poll)(void *multi, S3CurlWaitFd extra_fds[], unsigned int extra_nfds,
-                        int timeout_ms, int *numfds);
-    int   (*multi_wait)(void *multi, S3CurlWaitFd extra_fds[], unsigned int extra_nfds,
-                        int timeout_ms, int *numfds);
-} S3CurlApi;
-
 static pthread_once_t g_curl_once = PTHREAD_ONCE_INIT;
-static S3CurlApi      g_curl_api;
+static ObjCurlApi     g_curl_api;
 
 static int s3_load_sym(void *handle, const char *name, void *fn_out, size_t fn_size) {
     void *sym = dlsym(handle, name);
@@ -1810,6 +1709,7 @@ static void s3_curl_load_once(void) {
     err |= s3_load_sym(h, "curl_global_init", &g_curl_api.global_init, sizeof(g_curl_api.global_init));
     err |= s3_load_sym(h, "curl_easy_init", &g_curl_api.easy_init, sizeof(g_curl_api.easy_init));
     err |= s3_load_sym(h, "curl_easy_setopt", &g_curl_api.easy_setopt, sizeof(g_curl_api.easy_setopt));
+    err |= s3_load_sym(h, "curl_easy_perform", &g_curl_api.easy_perform, sizeof(g_curl_api.easy_perform));
     err |= s3_load_sym(h, "curl_easy_cleanup", &g_curl_api.easy_cleanup, sizeof(g_curl_api.easy_cleanup));
     err |= s3_load_sym(h, "curl_easy_getinfo", &g_curl_api.easy_getinfo, sizeof(g_curl_api.easy_getinfo));
     err |= s3_load_sym(h, "curl_slist_append", &g_curl_api.slist_append, sizeof(g_curl_api.slist_append));
@@ -1832,13 +1732,18 @@ static void s3_curl_load_once(void) {
         return;
     }
 
-    if (g_curl_api.global_init(S3_CURL_GLOBAL_ALL) != 0) {
+    if (g_curl_api.global_init(OBJ_CURL_GLOBAL_ALL) != 0) {
         dlclose(h);
         memset(&g_curl_api, 0, sizeof(g_curl_api));
         return;
     }
     g_curl_api.dl_handle = h;
     g_curl_api.loaded = 1;
+}
+
+const ObjCurlApi *obj_curl_load(void) {
+    pthread_once(&g_curl_once, s3_curl_load_once);
+    return g_curl_api.loaded ? &g_curl_api : NULL;
 }
 
 typedef struct CurlXfer {
@@ -1857,25 +1762,26 @@ typedef struct CurlXfer {
 } CurlXfer;
 
 typedef struct S3CurlClient {
-    S3EndpointCfg    cfg;
-    GcsAuthProvider *gcs_auth;
-    pthread_mutex_t  mu;
-    pthread_t        thread;
-    int              wake_pipe[2];
-    int              stop;
-    atomic_int       auth_woke;
+    ObjEndpointCfg        cfg;
+    const ObjHttpDialect *dialect;
+    void                 *dialect_ctx;
+    pthread_mutex_t       mu;
+    pthread_t             thread;
+    int                   wake_pipe[2];
+    int                   stop;
+    atomic_int            auth_woke;
 
-    S3HttpReq       *pending_head;
-    S3HttpReq       *pending_tail;
+    S3HttpReq            *pending_head;
+    S3HttpReq            *pending_tail;
 
     /* Reactor-thread-only */
-    void            *multi;
-    CurlXfer        *active_head;
-    S3HttpReq       *backoff_head;
-    S3HttpReq       *auth_wait_head;
-    S3HttpReq       *auth_wait_tail;
-    int              auth_retry_now;
-    uint64_t         rng_state;
+    void                 *multi;
+    CurlXfer             *active_head;
+    S3HttpReq            *backoff_head;
+    S3HttpReq            *auth_wait_head;
+    S3HttpReq            *auth_wait_tail;
+    int                   auth_retry_now;
+    uint64_t              rng_state;
 } S3CurlClient;
 
 static void curl_auth_wake_cb(void *ctx) {
@@ -1900,7 +1806,7 @@ static void curl_auth_wait_push(S3CurlClient *c, S3HttpReq *req) {
 static size_t s3_curl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
     CurlXfer *x = (CurlXfer *)userdata;
     size_t total = size * nmemb;
-    if (x->req->kind == HTTP_REQ_GET_RANGE || x->req->kind == HTTP_REQ_GET_HEAD) {
+    if (x->req->kind == OBJ_REQ_GET_RANGE || x->req->kind == OBJ_REQ_GET_HEAD) {
         if (s3_buf_append(&x->resp_body, ptr, total) != 0) return 0;
     }
     return total;
@@ -1989,32 +1895,58 @@ static void s3_curl_xfer_free(S3CurlClient *c, CurlXfer *x) {
     free(x);
 }
 
+static int curl_emit_header_cb(void *emit_ctx, const char *name, const char *value) {
+    void **hdrs_pp = (void **)emit_ctx;
+    if (!name || !name[0] || !value) return -1;
+    size_t nlen = strlen(name);
+    size_t vlen = strlen(value);
+    if (obj_str_has_ctrl(name, nlen) || obj_str_has_ctrl(value, vlen)) return -1;
+
+    S3Buf line;
+    s3_buf_init(&line);
+    int err = 0;
+    err |= s3_buf_append(&line, name, nlen);
+    err |= s3_buf_append_str(&line, ": ");
+    err |= s3_buf_append(&line, value, vlen);
+    int ok = 0;
+    if (err == 0 && line.data) {
+        void *next = g_curl_api.slist_append(*hdrs_pp, (const char *)line.data);
+        if (next) {
+            *hdrs_pp = next;
+            ok = 1;
+        }
+    }
+    if (line.data) obj_secure_zero(line.data, line.cap);
+    s3_buf_free(&line);
+    return ok ? 0 : -1;
+}
+
 /* Returns 0 on started, 1 if deferred to auth_wait queue, -1 on fatal error. */
 static int s3_curl_start_req(S3CurlClient *c, S3HttpReq *req) {
-    int use_sigv4 = (!c->cfg.is_gcs) || (c->gcs_auth && gcs_auth_uses_hmac(c->gcs_auth));
-    char bearer_tok[GCS_AUTH_MAX_TOKEN_LEN];
+    char bearer_tok[OBJ_MAX_AUTH_TOKEN_LEN];
     bearer_tok[0] = '\0';
 
-    if (c->cfg.is_gcs && c->gcs_auth && !use_sigv4 && !gcs_auth_is_none(c->gcs_auth)) {
+    if (c->dialect->try_get_bearer) {
         size_t tlen = 0;
         uint64_t tgen = 0;
-        int arc = gcs_auth_try_get_token(c->gcs_auth, bearer_tok, sizeof(bearer_tok),
-                                         &tlen, &tgen, curl_auth_wake_cb, c);
-        if (arc == GCS_AUTH_PENDING) {
-            gcs_secure_zero(bearer_tok, sizeof(bearer_tok));
+        int arc = c->dialect->try_get_bearer(c->dialect_ctx, bearer_tok, sizeof(bearer_tok),
+                                             &tlen, &tgen, curl_auth_wake_cb, c);
+        if (arc == OBJ_AUTH_PENDING) {
+            obj_secure_zero(bearer_tok, sizeof(bearer_tok));
             curl_auth_wait_push(c, req);
             return 1;
         }
-        if (arc != GCS_AUTH_OK) {
-            gcs_secure_zero(bearer_tok, sizeof(bearer_tok));
+        if (arc == OBJ_AUTH_OK) {
+            req->auth_token_gen = tgen;
+        } else if (arc != OBJ_AUTH_NO_HEADER) {
+            obj_secure_zero(bearer_tok, sizeof(bearer_tok));
             return -1;
         }
-        req->auth_token_gen = tgen;
     }
 
     CurlXfer *x = (CurlXfer *)calloc(1, sizeof(CurlXfer));
     if (!x) {
-        gcs_secure_zero(bearer_tok, sizeof(bearer_tok));
+        obj_secure_zero(bearer_tok, sizeof(bearer_tok));
         return -1;
     }
     x->req = req;
@@ -2022,16 +1954,16 @@ static int s3_curl_start_req(S3CurlClient *c, S3HttpReq *req) {
 
     const char *method = "GET";
     switch (req->kind) {
-    case HTTP_REQ_GET_RANGE:
-    case HTTP_REQ_GET_HEAD: method = "GET"; break;
-    case HTTP_REQ_PUT:
-    case HTTP_REQ_PUT_CAS:  method = "PUT"; break;
-    case HTTP_REQ_DELETE:   method = "DELETE"; break;
+    case OBJ_REQ_GET_RANGE:
+    case OBJ_REQ_GET_HEAD: method = "GET"; break;
+    case OBJ_REQ_PUT:
+    case OBJ_REQ_PUT_CAS:  method = "PUT"; break;
+    case OBJ_REQ_DELETE:   method = "DELETE"; break;
     }
 
     S3Buf uri, url;
     if (s3_build_canonical_uri(&c->cfg, req->key, &uri) != 0) {
-        gcs_secure_zero(bearer_tok, sizeof(bearer_tok));
+        obj_secure_zero(bearer_tok, sizeof(bearer_tok));
         free(x);
         return -1;
     }
@@ -2043,133 +1975,87 @@ static int s3_curl_start_req(S3CurlClient *c, S3HttpReq *req) {
 
     char range_buf[64];
     range_buf[0] = '\0';
-    if (req->kind == HTTP_REQ_GET_RANGE && req->length > 0) {
+    if (req->kind == OBJ_REQ_GET_RANGE && req->length > 0) {
         uint64_t end = req->offset + req->length - 1ULL;
         snprintf(range_buf, sizeof(range_buf), "bytes=%llu-%llu",
                  (unsigned long long)req->offset, (unsigned long long)end);
     }
 
-    S3SigV4Output sout;
-    memset(&sout, 0, sizeof(sout));
-    if (use_sigv4) {
-        S3SigV4Input sin;
-        memset(&sin, 0, sizeof(sin));
-        sin.method = method;
-        sin.canonical_uri = (const char *)uri.data;
-        sin.canonical_query = "";
-        sin.host_hdr = c->cfg.host_hdr;
-        sin.region = c->cfg.region;
-        sin.access_key = c->cfg.access_key;
-        sin.secret_key = c->cfg.secret_key;
-        sin.session_token = c->cfg.session_token;
-        sin.range_hdr = range_buf[0] ? range_buf : NULL;
-        sin.if_match = req->if_match;
-        sin.if_none_match = req->if_none_match;
-        sin.body = req->body;
-        sin.body_len = (size_t)req->body_len;
+    void *hdrs = NULL;
+    if (err == 0 && range_buf[0]) {
+        err |= curl_emit_header_cb(&hdrs, "Range", range_buf);
+    }
+    if (err == 0 && req->precond_name && req->precond_value && req->precond_value[0]) {
+        err |= curl_emit_header_cb(&hdrs, req->precond_name, req->precond_value);
+    }
+    if (err == 0 && req->if_none_match && req->if_none_match[0]) {
+        err |= curl_emit_header_cb(&hdrs, "If-None-Match", req->if_none_match);
+    }
 
-        if (err != 0 || s3_sigv4_sign(&sin, &sout) != 0) {
-            gcs_secure_zero(bearer_tok, sizeof(bearer_tok));
-            s3_buf_free(&uri);
-            s3_buf_free(&url);
-            free(x);
-            return -1;
-        }
-    } else if (err != 0) {
-        gcs_secure_zero(bearer_tok, sizeof(bearer_tok));
-        s3_buf_free(&uri);
+    ObjSignReq sreq;
+    memset(&sreq, 0, sizeof(sreq));
+    sreq.cfg = &c->cfg;
+    sreq.kind = req->kind;
+    sreq.method = method;
+    sreq.canonical_uri = (const char *)uri.data;
+    sreq.range_hdr = range_buf[0] ? range_buf : NULL;
+    sreq.precond_name = req->precond_name;
+    sreq.precond_value = req->precond_value;
+    sreq.if_none_match = req->if_none_match;
+    sreq.body = req->body;
+    sreq.body_len = (size_t)req->body_len;
+    sreq.bearer_tok = bearer_tok[0] ? bearer_tok : NULL;
+
+    if (err == 0) {
+        err |= c->dialect->emit_request_headers(c->dialect_ctx, &sreq, curl_emit_header_cb, &hdrs);
+    }
+    obj_secure_zero(bearer_tok, sizeof(bearer_tok));
+    s3_buf_free(&uri);
+
+    if (err != 0) {
+        if (hdrs) g_curl_api.slist_free_all(hdrs);
         s3_buf_free(&url);
         free(x);
         return -1;
     }
-    s3_buf_free(&uri);
+
+    /* Suppress 100-continue delay on PUT */
+    void *next_hdr = g_curl_api.slist_append(hdrs, "Expect:");
+    if (!next_hdr) {
+        if (hdrs) g_curl_api.slist_free_all(hdrs);
+        s3_buf_free(&url);
+        free(x);
+        return -1;
+    }
+    hdrs = next_hdr;
 
     void *easy = g_curl_api.easy_init();
     if (!easy) {
-        gcs_secure_zero(bearer_tok, sizeof(bearer_tok));
+        g_curl_api.slist_free_all(hdrs);
         s3_buf_free(&url);
         free(x);
         return -1;
     }
 
-    void *hdrs = NULL;
-    char hline[1280];
-    if (use_sigv4) {
-        snprintf(hline, sizeof(hline), "x-amz-content-sha256: %s", sout.payload_hash);
-        hdrs = g_curl_api.slist_append(hdrs, hline);
-        snprintf(hline, sizeof(hline), "x-amz-date: %s", sout.amz_date);
-        hdrs = g_curl_api.slist_append(hdrs, hline);
+    g_curl_api.easy_setopt(easy, OBJ_CURLOPT_URL, (const char *)url.data);
+    g_curl_api.easy_setopt(easy, OBJ_CURLOPT_CUSTOMREQUEST, method);
+    g_curl_api.easy_setopt(easy, OBJ_CURLOPT_HTTPHEADER, hdrs);
+    g_curl_api.easy_setopt(easy, OBJ_CURLOPT_WRITEFUNCTION, s3_curl_write_cb);
+    g_curl_api.easy_setopt(easy, OBJ_CURLOPT_WRITEDATA, x);
+    g_curl_api.easy_setopt(easy, OBJ_CURLOPT_HEADERFUNCTION, s3_curl_header_cb);
+    g_curl_api.easy_setopt(easy, OBJ_CURLOPT_HEADERDATA, x);
+    g_curl_api.easy_setopt(easy, OBJ_CURLOPT_NOSIGNAL, 1L);
+    g_curl_api.easy_setopt(easy, OBJ_CURLOPT_HTTP_VERSION, OBJ_CURL_HTTP_VERSION_2TLS);
+    g_curl_api.easy_setopt(easy, OBJ_CURLOPT_PIPEWAIT, 1L);
+    g_curl_api.easy_setopt(easy, OBJ_CURLOPT_CONNECTTIMEOUT, 15L);
+    g_curl_api.easy_setopt(easy, OBJ_CURLOPT_TIMEOUT, 60L);
+    g_curl_api.easy_setopt(easy, OBJ_CURLOPT_PRIVATE, x);
 
-        if (c->cfg.session_token[0]) {
-            S3Buf tok;
-            s3_buf_init(&tok);
-            if (s3_buf_append_str(&tok, "x-amz-security-token: ") == 0 &&
-                s3_buf_append_str(&tok, c->cfg.session_token) == 0) {
-                hdrs = g_curl_api.slist_append(hdrs, (const char *)tok.data);
-            }
-            s3_buf_free(&tok);
-        }
-        if (sout.has_auth) {
-            snprintf(hline, sizeof(hline), "Authorization: %s", sout.auth_header);
-            hdrs = g_curl_api.slist_append(hdrs, hline);
-        }
-    } else if (bearer_tok[0]) {
-        S3Buf ahdr;
-        s3_buf_init(&ahdr);
-        if (s3_buf_append_str(&ahdr, "Authorization: Bearer ") == 0 &&
-            s3_buf_append_str(&ahdr, bearer_tok) == 0) {
-            hdrs = g_curl_api.slist_append(hdrs, (const char *)ahdr.data);
-        }
-        if (ahdr.data) gcs_secure_zero(ahdr.data, ahdr.cap);
-        s3_buf_free(&ahdr);
-    }
-    gcs_secure_zero(bearer_tok, sizeof(bearer_tok));
-
-    if (range_buf[0]) {
-        snprintf(hline, sizeof(hline), "Range: %s", range_buf);
-        hdrs = g_curl_api.slist_append(hdrs, hline);
-        if (c->cfg.is_gcs) {
-            hdrs = g_curl_api.slist_append(hdrs, "Accept-Encoding: identity");
-        }
-    }
-    if (req->goog_if_gen_match && req->goog_if_gen_match[0]) {
-        snprintf(hline, sizeof(hline), "x-goog-if-generation-match: %s", req->goog_if_gen_match);
-        hdrs = g_curl_api.slist_append(hdrs, hline);
-    }
-    if (req->if_match && req->if_match[0]) {
-        snprintf(hline, sizeof(hline), "If-Match: %s", req->if_match);
-        hdrs = g_curl_api.slist_append(hdrs, hline);
-    }
-    if (req->if_none_match && req->if_none_match[0]) {
-        snprintf(hline, sizeof(hline), "If-None-Match: %s", req->if_none_match);
-        hdrs = g_curl_api.slist_append(hdrs, hline);
-    }
-    if (c->cfg.is_gcs && c->cfg.user_project[0]) {
-        snprintf(hline, sizeof(hline), "x-goog-user-project: %s", c->cfg.user_project);
-        hdrs = g_curl_api.slist_append(hdrs, hline);
-    }
-    /* Suppress 100-continue delay on PUT */
-    hdrs = g_curl_api.slist_append(hdrs, "Expect:");
-
-    g_curl_api.easy_setopt(easy, S3_CURLOPT_URL, (const char *)url.data);
-    g_curl_api.easy_setopt(easy, S3_CURLOPT_CUSTOMREQUEST, method);
-    g_curl_api.easy_setopt(easy, S3_CURLOPT_HTTPHEADER, hdrs);
-    g_curl_api.easy_setopt(easy, S3_CURLOPT_WRITEFUNCTION, s3_curl_write_cb);
-    g_curl_api.easy_setopt(easy, S3_CURLOPT_WRITEDATA, x);
-    g_curl_api.easy_setopt(easy, S3_CURLOPT_HEADERFUNCTION, s3_curl_header_cb);
-    g_curl_api.easy_setopt(easy, S3_CURLOPT_HEADERDATA, x);
-    g_curl_api.easy_setopt(easy, S3_CURLOPT_NOSIGNAL, 1L);
-    g_curl_api.easy_setopt(easy, S3_CURLOPT_HTTP_VERSION, S3_CURL_HTTP_VERSION_2TLS);
-    g_curl_api.easy_setopt(easy, S3_CURLOPT_PIPEWAIT, 1L);
-    g_curl_api.easy_setopt(easy, S3_CURLOPT_CONNECTTIMEOUT, 15L);
-    g_curl_api.easy_setopt(easy, S3_CURLOPT_TIMEOUT, 60L);
-    g_curl_api.easy_setopt(easy, S3_CURLOPT_PRIVATE, x);
-
-    if (req->kind == HTTP_REQ_PUT || req->kind == HTTP_REQ_PUT_CAS) {
-        g_curl_api.easy_setopt(easy, S3_CURLOPT_UPLOAD, 1L);
-        g_curl_api.easy_setopt(easy, S3_CURLOPT_READFUNCTION, s3_curl_read_cb);
-        g_curl_api.easy_setopt(easy, S3_CURLOPT_READDATA, x);
-        g_curl_api.easy_setopt(easy, S3_CURLOPT_INFILESIZE_LARGE, (int64_t)req->body_len);
+    if (req->kind == OBJ_REQ_PUT || req->kind == OBJ_REQ_PUT_CAS) {
+        g_curl_api.easy_setopt(easy, OBJ_CURLOPT_UPLOAD, 1L);
+        g_curl_api.easy_setopt(easy, OBJ_CURLOPT_READFUNCTION, s3_curl_read_cb);
+        g_curl_api.easy_setopt(easy, OBJ_CURLOPT_READDATA, x);
+        g_curl_api.easy_setopt(easy, OBJ_CURLOPT_INFILESIZE_LARGE, (int64_t)req->body_len);
     }
 
     s3_buf_free(&url);
@@ -2193,8 +2079,8 @@ static void *s3_curl_reactor_thread(void *arg) {
     S3CurlClient *c = (S3CurlClient *)arg;
     c->multi = g_curl_api.multi_init();
     if (!c->multi) return NULL;
-    g_curl_api.multi_setopt(c->multi, S3_CURLMOPT_PIPELINING, S3_CURLPIPE_MULTIPLEX);
-    g_curl_api.multi_setopt(c->multi, S3_CURLMOPT_MAX_TOTAL_CONNS, (long)HTTP_MAX_CONNS);
+    g_curl_api.multi_setopt(c->multi, OBJ_CURLMOPT_PIPELINING, OBJ_CURLPIPE_MULTIPLEX);
+    g_curl_api.multi_setopt(c->multi, OBJ_CURLMOPT_MAX_TOTAL_CONNS, (long)HTTP_MAX_CONNS);
     c->rng_state = sqlite_obj_rand_u64();
 
     for (;;) {
@@ -2262,54 +2148,55 @@ static void *s3_curl_reactor_thread(void *arg) {
 
         /* Reap completed transfers */
         int msgs_left = 0;
-        S3CurlMsg *msg;
+        ObjCurlMsg *msg;
         while ((msg = g_curl_api.multi_info_read(c->multi, &msgs_left)) != NULL) {
-            if (msg->msg != S3_CURLMSG_DONE) continue;
+            if (msg->msg != OBJ_CURLMSG_DONE) continue;
             CurlXfer *x = NULL;
-            g_curl_api.easy_getinfo(msg->easy_handle, S3_CURLINFO_PRIVATE, &x);
+            g_curl_api.easy_getinfo(msg->easy_handle, OBJ_CURLINFO_PRIVATE, &x);
             if (!x) continue;
 
             int status = DB_OBJ_ERR;
             if (msg->data.result == 0) {
                 long http_code = 0;
-                g_curl_api.easy_getinfo(msg->easy_handle, S3_CURLINFO_RESPONSE_CODE, &http_code);
-                if (http_code == 401L && c->gcs_auth &&
-                    !gcs_auth_uses_hmac(c->gcs_auth) && !gcs_auth_is_none(c->gcs_auth) &&
+                g_curl_api.easy_getinfo(msg->easy_handle, OBJ_CURLINFO_RESPONSE_CODE, &http_code);
+                if (http_code == 401L && c->dialect->on_401 &&
                     x->req && !x->req->auth_retried) {
-                    S3HttpReq *req = x->req;
-                    req->auth_retried = 1;
-                    x->req = NULL;
-                    s3_curl_xfer_free(c, x);
-                    int arc = gcs_auth_invalidate_and_refresh(c->gcs_auth, req->auth_token_gen,
-                                                              curl_auth_wake_cb, c);
-                    if (arc == GCS_AUTH_OK) {
-                        curl_auth_wait_push(c, req);
-                        c->auth_retry_now = 1;
-                    } else if (arc == GCS_AUTH_PENDING) {
-                        curl_auth_wait_push(c, req);
-                    } else {
-                        if (req->cb) req->cb(req->cb_ctx, DB_OBJ_ERR, NULL, 0, NULL, 0);
-                        http_req_free(req);
+                    int arc = c->dialect->on_401(c->dialect_ctx, x->req->auth_token_gen,
+                                                 curl_auth_wake_cb, c);
+                    if (arc != OBJ_AUTH_NO_HEADER) {
+                        S3HttpReq *req = x->req;
+                        req->auth_retried = 1;
+                        x->req = NULL;
+                        s3_curl_xfer_free(c, x);
+                        if (arc == OBJ_AUTH_OK) {
+                            curl_auth_wait_push(c, req);
+                            c->auth_retry_now = 1;
+                        } else if (arc == OBJ_AUTH_PENDING) {
+                            curl_auth_wait_push(c, req);
+                        } else {
+                            if (req->cb) req->cb(req->cb_ctx, DB_OBJ_ERR, NULL, 0, NULL, 0);
+                            http_req_free(req);
+                        }
+                        continue;
                     }
-                    continue;
                 }
-                if (s3_http_status_is_throttle_ex(http_code, c->cfg.is_gcs) &&
+                if (c->dialect->is_retryable(http_code) &&
                     x->req && x->req->throttle_retries < HTTP_THROTTLE_MAX_RETRIES) {
                     S3HttpReq *req = x->req;
                     uint64_t retry_after_ms = x->retry_after_ms;
                     x->req = NULL;
                     s3_curl_xfer_free(c, x);
-                    if (s3_cas_retry_is_ambiguous(req->kind, http_code, c->cfg.is_gcs)) req->cas_ambiguous = 1;
+                    if (c->dialect->cas_retry_is_ambiguous(req->kind, http_code)) req->cas_ambiguous = 1;
                     uint64_t now_r = s3_mono_ns();
-                    uint64_t delay_ms = s3_throttle_backoff_ms_ex(
-                        req->throttle_retries, retry_after_ms, &c->rng_state, c->cfg.is_gcs);
+                    uint64_t delay_ms = c->dialect->backoff_ms(
+                        req->throttle_retries, retry_after_ms, &c->rng_state);
                     req->throttle_retries++;
                     req->retry_at_ns = now_r + delay_ms * 1000000ULL;
                     http_backoff_insert(&c->backoff_head, req);
                     continue;
                 }
                 status = s3_cas_settle_status(
-                    s3_map_http_status_ex(http_code, x->req->kind, c->cfg.is_gcs),
+                    c->dialect->map_status(http_code, x->req->kind),
                     x->req->cas_ambiguous);
             }
 
@@ -2321,20 +2208,15 @@ static void *s3_curl_reactor_thread(void *arg) {
             size_t elen = 0;
 
             if (status == DB_OBJ_OK) {
-                if ((x->req->kind == HTTP_REQ_GET_RANGE || x->req->kind == HTTP_REQ_GET_HEAD) &&
+                if ((x->req->kind == OBJ_REQ_GET_RANGE || x->req->kind == OBJ_REQ_GET_HEAD) &&
                     x->resp_body.len > 0) {
                     data = x->resp_body.data;
                     len = (uint64_t)x->resp_body.len;
                     s3_buf_init(&x->resp_body);
                 }
-                if (c->cfg.is_gcs) {
-                    elen = gcs_compose_token(x->goog_gen, x->goog_gen_len,
-                                             x->etag, x->etag_len,
-                                             etag, sizeof(etag));
-                } else if (x->etag_len > 0) {
-                    memcpy(etag, x->etag, x->etag_len + 1);
-                    elen = x->etag_len;
-                }
+                elen = c->dialect->compose_token(x->etag, x->etag_len,
+                                                 x->goog_gen, x->goog_gen_len,
+                                                 etag, sizeof(etag));
             }
 
             s3_curl_xfer_free(c, x);
@@ -2346,9 +2228,9 @@ static void *s3_curl_reactor_thread(void *arg) {
 
         if (c->auth_retry_now) continue;
 
-        S3CurlWaitFd wfd;
+        ObjCurlWaitFd wfd;
         wfd.fd = c->wake_pipe[0];
-        wfd.events = S3_CURL_WAIT_POLLIN;
+        wfd.events = OBJ_CURL_WAIT_POLLIN;
         wfd.revents = 0;
         int numfds = 0;
         int timeout_ms = running > 0 ? 100 : 500;
@@ -2368,7 +2250,7 @@ static void *s3_curl_reactor_thread(void *arg) {
         } else {
             g_curl_api.multi_wait(c->multi, &wfd, 1, timeout_ms, &numfds);
         }
-        if (wfd.revents & S3_CURL_WAIT_POLLIN) {
+        if (wfd.revents & OBJ_CURL_WAIT_POLLIN) {
             uint8_t drain[64];
             while (read(c->wake_pipe[0], drain, sizeof(drain)) > 0) {}
         }
@@ -2432,7 +2314,7 @@ static int s3_curl_get_range_async(void *ctx, const char *key, uint64_t offset, 
     if (!key) return DB_OBJ_ERR;
     S3HttpReq *r = (S3HttpReq *)calloc(1, sizeof(S3HttpReq));
     if (!r) return DB_OBJ_ERR;
-    r->kind = HTTP_REQ_GET_RANGE;
+    r->kind = OBJ_REQ_GET_RANGE;
     r->key = s3_strdup_n(key, strlen(key));
     if (!r->key) { free(r); return DB_OBJ_ERR; }
     r->offset = offset;
@@ -2447,7 +2329,7 @@ static int s3_curl_get_head_async(void *ctx, const char *key,
     if (!key) return DB_OBJ_ERR;
     S3HttpReq *r = (S3HttpReq *)calloc(1, sizeof(S3HttpReq));
     if (!r) return DB_OBJ_ERR;
-    r->kind = HTTP_REQ_GET_HEAD;
+    r->kind = OBJ_REQ_GET_HEAD;
     r->key = s3_strdup_n(key, strlen(key));
     if (!r->key) { free(r); return DB_OBJ_ERR; }
     r->cb = cb;
@@ -2462,19 +2344,14 @@ static int s3_curl_get_head_if_none_match_async(void *ctx, const char *key,
     S3CurlClient *c = (S3CurlClient *)ctx;
     S3HttpReq *r = (S3HttpReq *)calloc(1, sizeof(S3HttpReq));
     if (!r) return DB_OBJ_ERR;
-    r->kind = HTTP_REQ_GET_HEAD;
+    r->kind = OBJ_REQ_GET_HEAD;
     r->key = s3_strdup_n(key, strlen(key));
     if (!r->key) { free(r); return DB_OBJ_ERR; }
     if (if_none_match_etag && etag_len > 0) {
-        if (c->cfg.is_gcs) {
-            char ebuf[OBJ_MAX_ETAG_LEN + 1];
-            if (gcs_extract_etag(if_none_match_etag, (size_t)etag_len, ebuf, sizeof(ebuf))) {
-                r->if_none_match = s3_strdup_n(ebuf, strlen(ebuf));
-                if (!r->if_none_match) { http_req_free(r); return DB_OBJ_ERR; }
-            }
-        } else {
-            r->if_none_match = s3_strdup_n(if_none_match_etag, (size_t)etag_len);
-            if (!r->if_none_match) { http_req_free(r); return DB_OBJ_ERR; }
+        if (c->dialect->prepare_inm_value(c->dialect_ctx, if_none_match_etag, etag_len,
+                                          &r->if_none_match) != DB_OBJ_OK) {
+            http_req_free(r);
+            return DB_OBJ_ERR;
         }
     }
     r->cb = cb;
@@ -2487,7 +2364,7 @@ static int s3_curl_put_async(void *ctx, const char *key, const uint8_t *data, ui
     if (!key) return DB_OBJ_ERR;
     S3HttpReq *r = (S3HttpReq *)calloc(1, sizeof(S3HttpReq));
     if (!r) return DB_OBJ_ERR;
-    r->kind = HTTP_REQ_PUT;
+    r->kind = OBJ_REQ_PUT;
     r->key = s3_strdup_n(key, strlen(key));
     if (!r->key) { free(r); return DB_OBJ_ERR; }
     if (len > 0) {
@@ -2510,29 +2387,13 @@ static int s3_curl_put_cas_async(void *ctx, const char *key,
     S3CurlClient *c = (S3CurlClient *)ctx;
     S3HttpReq *r = (S3HttpReq *)calloc(1, sizeof(S3HttpReq));
     if (!r) return DB_OBJ_ERR;
-    r->kind = HTTP_REQ_PUT_CAS;
+    r->kind = OBJ_REQ_PUT_CAS;
     r->key = s3_strdup_n(key, strlen(key));
     if (!r->key) { free(r); return DB_OBJ_ERR; }
-    if (c->cfg.is_gcs) {
-        if (!if_match_etag || etag_len == 0) {
-            r->goog_if_gen_match = s3_strdup_n("0", 1);
-            if (!r->goog_if_gen_match) { http_req_free(r); return DB_OBJ_ERR; }
-        } else {
-            char gbuf[65];
-            if (gcs_extract_generation(if_match_etag, (size_t)etag_len, gbuf, sizeof(gbuf))) {
-                r->goog_if_gen_match = s3_strdup_n(gbuf, strlen(gbuf));
-                if (!r->goog_if_gen_match) { http_req_free(r); return DB_OBJ_ERR; }
-            } else {
-                r->if_match = s3_strdup_n(if_match_etag, (size_t)etag_len);
-                if (!r->if_match) { http_req_free(r); return DB_OBJ_ERR; }
-            }
-        }
-    } else if (if_match_etag && etag_len > 0) {
-        r->if_match = s3_strdup_n(if_match_etag, (size_t)etag_len);
-        if (!r->if_match) { http_req_free(r); return DB_OBJ_ERR; }
-    } else {
-        r->if_none_match = s3_strdup_n("*", 1);
-        if (!r->if_none_match) { http_req_free(r); return DB_OBJ_ERR; }
+    if (c->dialect->prepare_cas_precond(c->dialect_ctx, if_match_etag, etag_len,
+                                        &r->precond_name, &r->precond_value) != DB_OBJ_OK) {
+        http_req_free(r);
+        return DB_OBJ_ERR;
     }
     if (len > 0) {
         if (!data) { http_req_free(r); return DB_OBJ_ERR; }
@@ -2551,7 +2412,7 @@ static int s3_curl_delete_async(void *ctx, const char *key,
     if (!key) return DB_OBJ_ERR;
     S3HttpReq *r = (S3HttpReq *)calloc(1, sizeof(S3HttpReq));
     if (!r) return DB_OBJ_ERR;
-    r->kind = HTTP_REQ_DELETE;
+    r->kind = OBJ_REQ_DELETE;
     r->key = s3_strdup_n(key, strlen(key));
     if (!r->key) { free(r); return DB_OBJ_ERR; }
     r->cb = cb;
@@ -2569,14 +2430,14 @@ static void s3_curl_destroy(void *ctx) {
     ssize_t wr = write(c->wake_pipe[1], &b, 1);
     (void)wr;
     pthread_join(c->thread, NULL);
-    if (c->gcs_auth) {
-        gcs_auth_destroy(c->gcs_auth);
-        c->gcs_auth = NULL;
+    if (c->dialect && c->dialect->destroy_ctx) {
+        c->dialect->destroy_ctx(c->dialect_ctx);
+        c->dialect_ctx = NULL;
     }
     close(c->wake_pipe[0]);
     close(c->wake_pipe[1]);
     pthread_mutex_destroy(&c->mu);
-    gcs_secure_zero(&c->cfg, sizeof(c->cfg));
+    obj_secure_zero(&c->cfg, sizeof(c->cfg));
     free(c);
 }
 
@@ -2590,16 +2451,19 @@ static const db_object_store_ops g_s3_curl_ops = {
     .get_head_if_none_match_async = s3_curl_get_head_if_none_match_async
 };
 
-static S3CurlClient *s3_curl_client_create(const S3EndpointCfg *cfg, GcsAuthProvider *gcs_auth) {
-    pthread_once(&g_curl_once, s3_curl_load_once);
-    if (!g_curl_api.loaded) return NULL;
+static S3CurlClient *s3_curl_client_create(const ObjEndpointCfg *cfg,
+                                           const ObjHttpDialect *dialect,
+                                           void *dialect_ctx) {
+    if (!cfg || !dialect || !obj_curl_load()) return NULL;
 
     S3CurlClient *c = (S3CurlClient *)calloc(1, sizeof(S3CurlClient));
     if (!c) return NULL;
     c->cfg = *cfg;
-    c->gcs_auth = gcs_auth;
+    c->dialect = dialect;
+    c->dialect_ctx = dialect_ctx;
     atomic_init(&c->auth_woke, 0);
     if (pipe(c->wake_pipe) != 0) {
+        obj_secure_zero(&c->cfg, sizeof(c->cfg));
         free(c);
         return NULL;
     }
@@ -2611,6 +2475,7 @@ static S3CurlClient *s3_curl_client_create(const S3EndpointCfg *cfg, GcsAuthProv
     if (pthread_mutex_init(&c->mu, NULL) != 0) {
         close(c->wake_pipe[0]);
         close(c->wake_pipe[1]);
+        obj_secure_zero(&c->cfg, sizeof(c->cfg));
         free(c);
         return NULL;
     }
@@ -2618,6 +2483,7 @@ static S3CurlClient *s3_curl_client_create(const S3EndpointCfg *cfg, GcsAuthProv
         pthread_mutex_destroy(&c->mu);
         close(c->wake_pipe[0]);
         close(c->wake_pipe[1]);
+        obj_secure_zero(&c->cfg, sizeof(c->cfg));
         free(c);
         return NULL;
     }
@@ -2881,20 +2747,29 @@ void s3_os_invoke_wake_cb(uint64_t cb_fn, uint64_t cb_ctx, uint64_t req_id, int6
     cb((void *)(uintptr_t)cb_ctx, req_id, status);
 }
 
-static void copy_slice_to_cstr(const uint8_t *src, uint64_t slen, char *dst, size_t dcap) {
-    if (dcap == 0) return;
-    if (!src || slen == 0) {
-        dst[0] = '\0';
-        return;
+int32_t obj_http_create_client(const ObjEndpointCfg *cfg,
+                               const ObjHttpDialect *dialect,
+                               void *dialect_ctx,
+                               uint64_t *out_ops,
+                               uint64_t *out_ctx) {
+    if (!cfg || !dialect || !out_ops || !out_ctx) return -1;
+    const db_object_store_ops *iops = NULL;
+    void *ictx = NULL;
+    if (cfg->is_https || cfg->force_curl) {
+        ictx = s3_curl_client_create(cfg, dialect, dialect_ctx);
+        iops = &g_s3_curl_ops;
+    } else {
+        ictx = s3_http_client_create(cfg, dialect, dialect_ctx);
+        iops = &g_s3_http_ops;
     }
-    size_t n = (size_t)slen < dcap - 1 ? (size_t)slen : dcap - 1;
-    memcpy(dst, src, n);
-    dst[n] = '\0';
+    if (!ictx) return -1;
+    *out_ops = (uint64_t)(uintptr_t)iops;
+    *out_ctx = (uint64_t)(uintptr_t)ictx;
+    return 0;
 }
 
-int32_t s3_os_create_backend_client(
+int32_t s3_os_create_s3_client(
     int32_t is_https, int32_t path_style, int32_t port,
-    int32_t is_gcs, int32_t force_curl,
     const uint8_t *host, uint64_t host_len,
     const uint8_t *host_hdr, uint64_t host_hdr_len,
     const uint8_t *base_path, uint64_t base_path_len,
@@ -2903,6 +2778,44 @@ int32_t s3_os_create_backend_client(
     const uint8_t *ak, uint64_t ak_len,
     const uint8_t *sk, uint64_t sk_len,
     const uint8_t *st, uint64_t st_len,
+    uint64_t *out_ops, uint64_t *out_ctx) {
+    ObjEndpointCfg cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.is_https = (int)is_https;
+    cfg.path_style = (int)path_style;
+    cfg.port = (int)port;
+    cfg.force_curl = 0;
+    obj_copy_slice_to_cstr(host, host_len, cfg.host, sizeof(cfg.host));
+    obj_copy_slice_to_cstr(host_hdr, host_hdr_len, cfg.host_hdr, sizeof(cfg.host_hdr));
+    obj_copy_slice_to_cstr(base_path, base_path_len, cfg.base_path, sizeof(cfg.base_path));
+    obj_copy_slice_to_cstr(bucket, bucket_len, cfg.bucket, sizeof(cfg.bucket));
+    obj_copy_slice_to_cstr(region, region_len, cfg.region, sizeof(cfg.region));
+    obj_copy_slice_to_cstr(ak, ak_len, cfg.access_key, sizeof(cfg.access_key));
+    obj_copy_slice_to_cstr(sk, sk_len, cfg.secret_key, sizeof(cfg.secret_key));
+    obj_copy_slice_to_cstr(st, st_len, cfg.session_token, sizeof(cfg.session_token));
+
+    if (obj_str_has_ctrl(cfg.host, strlen(cfg.host)) ||
+        obj_str_has_ctrl(cfg.host_hdr, strlen(cfg.host_hdr)) ||
+        obj_str_has_ctrl(cfg.session_token, strlen(cfg.session_token))) {
+        obj_secure_zero(&cfg, sizeof(cfg));
+        return -1;
+    }
+
+    int32_t rc = obj_http_create_client(&cfg, &g_s3_dialect, NULL, out_ops, out_ctx);
+    obj_secure_zero(&cfg, sizeof(cfg));
+    return rc;
+}
+
+#ifdef SQLITE_DISABLE_GCS
+int32_t s3_os_create_gcs_client(
+    int32_t is_https, int32_t port, int32_t force_curl,
+    const uint8_t *host, uint64_t host_len,
+    const uint8_t *host_hdr, uint64_t host_hdr_len,
+    const uint8_t *base_path, uint64_t base_path_len,
+    const uint8_t *bucket, uint64_t bucket_len,
+    const uint8_t *region, uint64_t region_len,
+    const uint8_t *ak, uint64_t ak_len,
+    const uint8_t *sk, uint64_t sk_len,
     const uint8_t *gcs_auth, uint64_t gcs_auth_len,
     const uint8_t *gcs_tok, uint64_t gcs_tok_len,
     const uint8_t *gcs_tf, uint64_t gcs_tf_len,
@@ -2910,65 +2823,17 @@ int32_t s3_os_create_backend_client(
     const uint8_t *gcs_adc, uint64_t gcs_adc_len,
     const uint8_t *gcs_meta, uint64_t gcs_meta_len,
     uint64_t *out_ops, uint64_t *out_ctx) {
-    S3EndpointCfg cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.is_https = (int)is_https;
-    cfg.path_style = (int)path_style;
-    cfg.port = (int)port;
-    cfg.is_gcs = (int)is_gcs;
-    cfg.force_curl = (int)force_curl;
-    copy_slice_to_cstr(host, host_len, cfg.host, sizeof(cfg.host));
-    copy_slice_to_cstr(host_hdr, host_hdr_len, cfg.host_hdr, sizeof(cfg.host_hdr));
-    copy_slice_to_cstr(base_path, base_path_len, cfg.base_path, sizeof(cfg.base_path));
-    copy_slice_to_cstr(bucket, bucket_len, cfg.bucket, sizeof(cfg.bucket));
-    copy_slice_to_cstr(region, region_len, cfg.region, sizeof(cfg.region));
-    copy_slice_to_cstr(ak, ak_len, cfg.access_key, sizeof(cfg.access_key));
-    copy_slice_to_cstr(sk, sk_len, cfg.secret_key, sizeof(cfg.secret_key));
-    copy_slice_to_cstr(st, st_len, cfg.session_token, sizeof(cfg.session_token));
-    copy_slice_to_cstr(gcs_proj, gcs_proj_len, cfg.user_project, sizeof(cfg.user_project));
-
-    GcsAuthProvider *gauth = NULL;
-    if (cfg.is_gcs) {
-        char auth_mode_str[64] = "";
-        copy_slice_to_cstr(gcs_auth, gcs_auth_len, auth_mode_str, sizeof(auth_mode_str));
-        GcsAuthConfig gcfg;
-        memset(&gcfg, 0, sizeof(gcfg));
-        if (gcs_auth_parse_mode(auth_mode_str, &gcfg.mode) != 0) {
-            gcs_secure_zero(&cfg, sizeof(cfg));
-            return -1;
-        }
-        copy_slice_to_cstr(gcs_tok, gcs_tok_len, gcfg.bearer_token, sizeof(gcfg.bearer_token));
-        copy_slice_to_cstr(gcs_tf, gcs_tf_len, gcfg.token_file, sizeof(gcfg.token_file));
-        copy_slice_to_cstr(gcs_adc, gcs_adc_len, gcfg.adc_path, sizeof(gcfg.adc_path));
-        copy_slice_to_cstr(gcs_meta, gcs_meta_len, gcfg.metadata_host, sizeof(gcfg.metadata_host));
-        gcfg.has_hmac = (cfg.access_key[0] && cfg.secret_key[0]) ? 1 : 0;
-
-        gauth = gcs_auth_create(&gcfg);
-        gcs_secure_zero(&gcfg, sizeof(gcfg));
-        if (!gauth) {
-            gcs_secure_zero(&cfg, sizeof(cfg));
-            return -1;
-        }
-    }
-
-    const db_object_store_ops *iops = NULL;
-    void *ictx = NULL;
-    if (cfg.is_https || cfg.force_curl) {
-        ictx = s3_curl_client_create(&cfg, gauth);
-        iops = &g_s3_curl_ops;
-    } else {
-        ictx = s3_http_client_create(&cfg, gauth);
-        iops = &g_s3_http_ops;
-    }
-    gcs_secure_zero(&cfg, sizeof(cfg));
-    if (!ictx) {
-        gcs_auth_destroy(gauth);
-        return -1;
-    }
-    *out_ops = (uint64_t)(uintptr_t)iops;
-    *out_ctx = (uint64_t)(uintptr_t)ictx;
-    return 0;
+    (void)is_https; (void)port; (void)force_curl;
+    (void)host; (void)host_len; (void)host_hdr; (void)host_hdr_len;
+    (void)base_path; (void)base_path_len; (void)bucket; (void)bucket_len;
+    (void)region; (void)region_len; (void)ak; (void)ak_len; (void)sk; (void)sk_len;
+    (void)gcs_auth; (void)gcs_auth_len; (void)gcs_tok; (void)gcs_tok_len;
+    (void)gcs_tf; (void)gcs_tf_len; (void)gcs_proj; (void)gcs_proj_len;
+    (void)gcs_adc; (void)gcs_adc_len; (void)gcs_meta; (void)gcs_meta_len;
+    (void)out_ops; (void)out_ctx;
+    return -1;
 }
+#endif
 
 void s3_os_destroy_backend_client(uint64_t ops_u, uint64_t ctx_u) {
     const db_object_store_ops *ops = (const db_object_store_ops *)(uintptr_t)ops_u;
@@ -3081,7 +2946,7 @@ uint64_t s3_os_getenv(const uint8_t *name, uint64_t nlen, uint8_t *out, uint64_t
     const char *v = getenv(nbuf);
     if (!v || v[0] == '\0') return 0;
     size_t vl = strlen(v);
-    if (vl > (size_t)cap) vl = (size_t)cap;
+    if (vl > (size_t)cap) return 0;
     memcpy(out, v, vl);
     return (uint64_t)vl;
 }

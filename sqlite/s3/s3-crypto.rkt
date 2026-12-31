@@ -25,7 +25,8 @@
          s3-hmac-sha256-bytes
          s3-sigv4-uri-encode-append!
          s3-build-canonical-uri-bytes
-         s3-sigv4-sign-into!)
+         s3-sigv4-sign-into!
+         s3-goog4-sign-into!)
 
 ;; ============================================================================
 ;; Static .rodata Constants
@@ -548,6 +549,151 @@
                  [sig-hex  (s3-hex-lower-bytes sig)]
                  [auth     (bytes-with-cap 512)])
             (bytes-append-lit! auth #"AWS4-HMAC-SHA256 Credential=")
+            (bytes-append-slice! auth access-key aklen)
+            (bytes-push! auth 47)
+            (bytes-append! auth scope)
+            (bytes-append-lit! auth #", SignedHeaders=")
+            (bytes-append! auth sh)
+            (bytes-append-lit! auth #", Signature=")
+            (bytes-append! auth sig-hex)
+            (if (copy-bytes-cstr! auth out-auth acap)
+                1
+                -1)))))))
+
+;; Sign a native GCS XML API request with GOOG4-HMAC-SHA256.
+;; Uses native `x-goog-content-sha256` and `x-goog-date` headers (never `x-amz-*`),
+;; signs `x-goog-if-generation-match` and `x-goog-user-project` whenever present,
+;; and derives the key with `"GOOG4" + secret` / `<region>` (default `"auto"`) / `"storage"` / `"goog4_request"`.
+(define-fn (s3-goog4-sign-into!
+             [method          : (Ref (Slice u8 mlen))]   [mlen  : u64]
+             [canonical-uri   : (Ref (Slice u8 ulen))]   [ulen  : u64]
+             [canonical-query : (Ref (Slice u8 qlen))]   [qlen  : u64]
+             [host-hdr        : (Ref (Slice u8 hlen))]   [hlen  : u64]
+             [region          : (Ref (Slice u8 rlen))]   [rlen  : u64]
+             [access-key      : (Ref (Slice u8 aklen))]  [aklen : u64]
+             [secret-key      : (Ref (Slice u8 sklen))]  [sklen : u64]
+             [range-hdr       : (Ref (Slice u8 rglen))]  [rglen : u64]
+             [if-none-match   : (Ref (Slice u8 inmlen))] [inmlen : u64]
+             [goog-gen-match  : (Ref (Slice u8 gmlen))]  [gmlen : u64]
+             [goog-user-proj  : (Ref (Slice u8 uplen))]  [uplen : u64]
+             [body            : (Ref (Slice u8 blen))]   [blen  : u64]
+             [goog-date       : (Ref (Slice u8 dlen))]   [dlen  : u64]
+             [out-payload-hex : (Mut (Slice u8 phcap))]  [phcap : u64]
+             [out-auth        : (Mut (Slice u8 acap))]   [acap  : u64]) -> i32
+  (when (or (< dlen 16) (< phcap 65) (= acap 0))
+    (return -1))
+  ;; 1. Payload SHA-256 hex
+  (let ([p-digest : (Array u8 32) (array-repeat 0 32)]
+        [p-hex    (bytes-with-cap 64)])
+    (with-view #:mut ([pds (array-slice p-digest)])
+      (s3-sha256-slice body blen pds 32))
+    (with-view ([pds (array-slice p-digest)])
+      (s3-hex-lower-slice pds 32 out-payload-hex phcap)
+      (slice-set! out-payload-hex 64 0)
+      (loop ([i : u64 0]) #:invariant (<= i 32)
+        (when (< i 32)
+          (let* ([b (slice-ref pds i)]
+                 [hi (zext u64 (bitand (shr b 4) 15))]
+                 [lo (zext u64 (bitand b 15))])
+            (bytes-push! p-hex (array-ref S3_HEX_LOWER hi))
+            (bytes-push! p-hex (array-ref S3_HEX_LOWER lo))
+            (recur (+ i 1))))))
+    (when (or (= aklen 0) (= sklen 0))
+      (slice-set! out-auth 0 0)
+      (return 0))
+
+    ;; 2. Canonical headers & signed headers (strict lexicographical order)
+    (let ([ch (bytes-with-cap 320)]
+          [sh (bytes-with-cap 192)]
+          [creq (bytes-with-cap 512)])
+      (bytes-append-lit! ch #"host:")
+      (bytes-append-slice! ch host-hdr hlen)
+      (bytes-push! ch 10)
+      (bytes-append-lit! sh #"host")
+
+      (when (> inmlen 0)
+        (bytes-append-lit! ch #"if-none-match:")
+        (bytes-append-slice! ch if-none-match inmlen)
+        (bytes-push! ch 10)
+        (bytes-append-lit! sh #";if-none-match"))
+      (when (> rglen 0)
+        (bytes-append-lit! ch #"range:")
+        (bytes-append-slice! ch range-hdr rglen)
+        (bytes-push! ch 10)
+        (bytes-append-lit! sh #";range"))
+
+      (bytes-append-lit! ch #"x-goog-content-sha256:")
+      (bytes-append! ch p-hex)
+      (bytes-push! ch 10)
+      (bytes-append-lit! sh #";x-goog-content-sha256")
+
+      (bytes-append-lit! ch #"x-goog-date:")
+      (with-view ([gd16 (sub-slice goog-date 0 16)])
+        (bytes-append-slice! ch gd16 16))
+      (bytes-push! ch 10)
+      (bytes-append-lit! sh #";x-goog-date")
+
+      (when (> gmlen 0)
+        (bytes-append-lit! ch #"x-goog-if-generation-match:")
+        (bytes-append-slice! ch goog-gen-match gmlen)
+        (bytes-push! ch 10)
+        (bytes-append-lit! sh #";x-goog-if-generation-match"))
+      (when (> uplen 0)
+        (bytes-append-lit! ch #"x-goog-user-project:")
+        (bytes-append-slice! ch goog-user-proj uplen)
+        (bytes-push! ch 10)
+        (bytes-append-lit! sh #";x-goog-user-project"))
+
+      ;; 3. Canonical request
+      (bytes-append-slice! creq method mlen)
+      (bytes-push! creq 10)
+      (bytes-append-slice! creq canonical-uri ulen)
+      (bytes-push! creq 10)
+      (bytes-append-slice! creq canonical-query qlen)
+      (bytes-push! creq 10)
+      (bytes-append! creq ch)
+      (bytes-push! creq 10)
+      (bytes-append! creq sh)
+      (bytes-push! creq 10)
+      (bytes-append! creq p-hex)
+
+      (let* ([creq-digest (s3-sha256-bytes creq)]
+             [creq-hex    (s3-hex-lower-bytes creq-digest)]
+             [reg-bytes   (if (> rlen 0)
+                              (bytes-from-slice region rlen)
+                              (bytes-lit #"auto"))]
+             [date8       (with-view ([d8 (sub-slice goog-date 0 8)])
+                            (bytes-from-slice d8 8))]
+             [scope       (bytes-with-cap 96)]
+             [sts         (bytes-with-cap 256)])
+        ;; 4. Scope & string to sign
+        (bytes-append! scope date8)
+        (bytes-push! scope 47)
+        (bytes-append! scope reg-bytes)
+        (bytes-append-lit! scope #"/storage/goog4_request")
+
+        (bytes-append-lit! sts #"GOOG4-HMAC-SHA256\n")
+        (with-view ([gd16 (sub-slice goog-date 0 16)])
+          (bytes-append-slice! sts gd16 16))
+        (bytes-push! sts 10)
+        (bytes-append! sts scope)
+        (bytes-push! sts 10)
+        (bytes-append! sts creq-hex)
+
+        ;; 5. Derive signing key & signature
+        (let ([ksecret (bytes-with-cap 64)])
+          (bytes-append-lit! ksecret #"GOOG4")
+          (bytes-append-slice! ksecret secret-key sklen)
+          (let* ([kdate    (s3-hmac-sha256-bytes ksecret date8)]
+                 [kregion  (s3-hmac-sha256-bytes kdate reg-bytes)]
+                 [kservice (let-view ([s (slice-lit #"storage")])
+                             (s3-hmac-sha256-bytes-slice kregion s 7))]
+                 [ksigning (let-view ([s (slice-lit #"goog4_request")])
+                             (s3-hmac-sha256-bytes-slice kservice s 13))]
+                 [sig      (s3-hmac-sha256-bytes ksigning sts)]
+                 [sig-hex  (s3-hex-lower-bytes sig)]
+                 [auth     (bytes-with-cap 512)])
+            (bytes-append-lit! auth #"GOOG4-HMAC-SHA256 Credential=")
             (bytes-append-slice! auth access-key aklen)
             (bytes-push! auth 47)
             (bytes-append! auth scope)
